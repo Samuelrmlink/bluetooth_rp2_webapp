@@ -16,14 +16,17 @@ Items 4–6 and 8–12 are not.
 checks the running host with `pex_has`:
 
 - PIO RX and pin setup: `(pex_has(15) & 0xffff) >= 3`. The four new symbols
-  are `since` 3. `pex_pio_dma_listen` stays `since` 2.
+  are `since` 3. `pex_pio_dma_listen` stays `since` 2. A ring from
+  `pex_alloc_ex` needs minor at least 4.
+- That allocation: `(pex_has(3) & 0xffff) >= 1` (mem group 1.1).
 - Web pane: `pex_has(17) == 0x00010000` (group 17, v1.0).
 
 The ESP32-C5 image does not register either group, so both calls return 0.
 
 ## API
 
-PIO group 15 is v1.3. Signatures:
+PIO group 15 is v1.4. The 1.3 symbols are unchanged. 1.4 is the pool ring
+below. Signatures:
 
 ```c
 typedef struct {
@@ -129,6 +132,8 @@ emits nothing.
 - The entry path is only `js/pexui/<name>/index.js`.
 - Titles reject control characters so the event JSON stays bounded.
 - Schmitt trigger and slew were not added.
+- The loader does not honour an ELF section alignment. Module RW stays
+  8-byte aligned. A ring uses `pex_alloc_ex` (below).
 
 ## Tests
 
@@ -137,14 +142,17 @@ emits nothing.
 | `gen_host_api.py check` | api 1.0, 17 groups, 219 symbols, no collisions |
 | `t_pio_res` (host fake of the claim, pins, and RX ring) | pass, 227 checks |
 | `t_pex_ui` (pane table and `ui.list` JSON) | pass, 31 checks |
-| `t_pex_host` (runtime, including `on_stop`) | pass, xip 24976/24976 |
-| `web` `uihost.test.js` + `extensions.test.js` | 8 pass, 0 fail |
+| `t_pex_mem_align` (pool alignment and which block a ring may use) | pass, 18 checks |
+| `t_pex_host` (runtime, including `on_stop` and the pool) | pass, xip 24976/24976 |
+| `web` `uihost.test.js` + `extensions.test.js` | 9 pass, 0 fail |
 
 Not flashed and not run on a board. A Pico SDK build of
-`configs/pico2w_defconfig` does compile, including `src/io/pio_port_pico.c`,
-and it links. The host fake covers the pin order (input, SIO latch 0, pull,
-then PIO) and the RX head sample. The browser was not opened. `uihost` was
-exercised by injecting `call`, `on`, and `importModule` in Node.
+`configs/pico2w_defconfig` compiles `src/io/pio_port_pico.c`,
+`src/pex/pex_gw_pio.c`, and `pex/runtime/pex_mem.c`, and it links. The host
+fake covers the pin order (input, SIO latch 0, pull, then PIO) and the RX
+head sample. The browser was not opened. Node checks the pane host,
+including the default importer: one request for
+`http://gw.local/js/pexui/pe128128/index.js`.
 
 ## pico2w RAM
 
@@ -162,10 +170,39 @@ stays 64 KB. A fresh SDK 2.3.0 build (`PICO_TOOLCHAIN_PATH` 15.2 Rel1,
 | `__end__` | `0x20078604` |
 | `__HeapLimit` | `0x20080000` |
 | heap gap (`__HeapLimit - __end__`) | **31228 bytes** |
-| text / bss | 849528 / 477860 |
+| text / bss | 849744 / 477860 |
 
 The project floor is 8192 bytes (`include/btstack_config.h`, and
 `RAM_GAP_FLOOR` in `tools/run_tests.py`). This image is 23036 bytes above
-that floor. Tier 1 runs the build and fails the suite if the gap is under
+that floor. The follow-up below adds 216 bytes of text. `__end__` and the
+gap are unchanged. Tier 1 runs the build and fails the suite if the gap is under
 8192: `tools/run_tests.py --tier 1`, step `build pico2w_defconfig`. Tier 0
 does not build the firmware.
+
+## Follow-ups
+
+`web/js/uihost.js` passes the entry path (`js/pexui/<name>/index.js`) to
+the importer. The default importer builds one absolute URL from that path.
+An absolute URL is not wrapped again. A test sets `globalThis.__btgwUiImport`
+and checks the URL the default importer requests. The page does not set
+that hook.
+
+A 16 KB ring does not go in `.bss`. The file format is initialised data
+followed by bss, and the loader aligns the whole RW block to 8 bytes, so
+`ALIGN(16384)` on a section still cannot put the ring on a 16 KB boundary
+without a second 16 KB of padding inside the image. Instead, mem group 1.1:
+
+```c
+uint32_t *ring = pex_alloc_ex(16384, PEX_MEM_DMA | 16384);
+```
+
+`align` is one power of two from 8 to 32768. `PEX_MEM_DMA` with no
+alignment is still 32 bytes. Any other bit returns NULL. The pointer is
+16384-byte aligned. `pex_pio_dma_rx` accepts it when
+`(pex_has(15) & 0xffff) >= 4` and the block belongs to the calling module.
+Scratch, a runtime block, and another module's block are refused. The pool
+may insert up to one alignment of padding in front of the block, so a
+16 KB ring wants a free run of about 32 KB in the worst case. The pico2w
+pool is 64 KB. Do not `pex_free` the ring while the DMA is running. Unload
+aborts the DMA first, then frees the block. Stop aborts the DMA and leaves
+the block allocated.

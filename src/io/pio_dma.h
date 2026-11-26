@@ -27,7 +27,9 @@ int pio_dma_zero(int handle, const char *owner, uint32_t nwords);
 /* TX completion, or RX half-full, runs on the main loop. fn NULL clears it. */
 int pio_dma_listen(int handle, const char *owner, pio_dma_fn fn, void *arg, void *mod);
 /* Continuous RX into a power-of-two ring (2..8192 words) in the caller's RAM.
- * buf is aligned to nwords*4. head is a monotonic word count. */
+ * buf is aligned to nwords*4 and lies in the caller's range. The gateway
+ * passes the module RW, or the one long-term block that holds buf.
+ * head is a monotonic word count. */
 int pio_dma_rx(int handle, const char *owner, uint32_t *buf, uint32_t nwords,
                uintptr_t rw, uintptr_t rw_end);
 int pio_dma_rx_head(int handle, const char *owner, uint32_t *head);

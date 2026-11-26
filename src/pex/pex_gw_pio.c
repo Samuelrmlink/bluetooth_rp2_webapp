@@ -9,6 +9,7 @@
 #include "autoconf.h"
 #include "io/pio_dma.h"
 #include "io/pio_res.h"
+#include "pex_internal.h"
 
 _Static_assert(PIO_EINVAL == PEX_EINVAL, "pio EINVAL");
 _Static_assert(PIO_ENOMEM == PEX_ENOMEM, "pio ENOMEM");
@@ -230,6 +231,22 @@ int pex_pio_dma_listen(int handle, pex_pio_dma_fn fn, void *arg) {
 int pex_pio_dma_rx(int handle, uint32_t *buf, uint32_t nwords) {
     uintptr_t lo, hi;
     rw_span(&lo, &hi);
+    /* A static ring is only 8-byte aligned. A long-term block from
+     * pex_alloc_ex can be aligned to the ring, and it is this module's
+     * memory for as long as the module is loaded. DMA is aborted before
+     * that block is freed. */
+    if (buf && nwords >= 2u && nwords <= 8192u && (nwords & (nwords - 1u)) == 0u) {
+        uint32_t bytes = nwords * 4u;
+        uintptr_t p = (uintptr_t)buf;
+        int in_rw = hi >= lo && p >= lo && (uint64_t)(p - lo) + bytes <= (uint64_t)(hi - lo);
+        if (!in_rw) {
+            pex_mod_t *m = pex_self();
+            if (m && pex__owned_long(buf, bytes, m->id)) {
+                lo = p;
+                hi = p + bytes;
+            }
+        }
+    }
     return pio_dma_rx(handle, mod_name(), buf, nwords, lo, hi);
 }
 

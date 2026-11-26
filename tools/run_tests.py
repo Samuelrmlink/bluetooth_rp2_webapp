@@ -750,8 +750,8 @@ def t_pio_res():
     groups = [g for g in api["groups"] if g.get("name") == "pio"]
     if len(groups) != 1 or groups[0].get("id") != 15:
         return False, "pex/host_api.json needs one pio group, id 15"
-    if groups[0].get("minor") != 3:
-        return False, "pio group minor is 3"
+    if groups[0].get("minor") != 4:
+        return False, "pio group minor is 4"
     names = {f["name"] for f in groups[0].get("functions", [])}
     for need in ("pex_pio_dma_tx", "pex_pio_dma_arm", "pex_pio_dma_idle",
                  "pex_pio_dma_zero", "pex_pio_dma_listen",
@@ -773,6 +773,21 @@ def t_pio_res():
                    ["test/host/pio_res_test.c", "test/host/pio_port_fake.c",
                     "src/io/pio_res.c", "src/io/pio_dma.c"],
                    "btgw_pio_res", defs="")
+
+def t_pex_mem_align():
+    """pex_alloc_ex(size, PEX_MEM_DMA | align) up to 32 KB, and the span a
+    PIO RX ring may use. Scratch and another module's block are not it."""
+    d = f"{BUILD_PREFIX}pexmem"
+    os.makedirs(d, exist_ok=True)
+    rc, out = sh(f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h && "
+                 f"gcc -O1 -Wall -Wextra -Werror -Ipex/runtime -Ipex/sdk/include -I{d} "
+                 f"pex/test/unit/pex_mem_align.c pex/runtime/pex_mem.c -o {d}/pex_mem_align && "
+                 f"{d}/pex_mem_align")
+    if rc:
+        bad = [l for l in out.splitlines() if l.startswith("FAIL") or "error:" in l]
+        return False, (bad[-1] if bad else (out.strip().splitlines() or ["failed"])[-1])[:140]
+    last = [l for l in out.splitlines() if "checks" in l]
+    return True, (last[-1] if last else "ok")[:80]
 
 def t_pex_ui():
     """A PEX pane table: safe ids and paths, one owner, the ui.list shape."""
@@ -1665,6 +1680,7 @@ def main():
     step(0, "peer forward envelope is one hop", t_peer_fwd_msg)
     step(0, "PIO claim ledger shadows instruction words", t_pio_res)
     step(0, "PEX pane table copies strings and emits ui.added", t_pex_ui)
+    step(0, "PEX pool alignment for a PIO RX ring", t_pex_mem_align)
     step(0, "batch tar and delete path lists", t_fs_batch)
     step(0, "file module on the SD card: binding -> jobs -> worker -> FatFs", t_lfile_sd)
     step(0, "HTTP client: response parser, URLs, redirects", t_httpc_parse)

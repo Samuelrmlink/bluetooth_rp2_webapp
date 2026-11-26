@@ -211,7 +211,7 @@
       "name": "mem",
       "id": 3,
       "major": 1,
-      "minor": 0,
+      "minor": 1,
       "doc": "lifetime-separated memory (spec 7.2): long-term from the top of the PEX pool, LIFO scratch arenas from the bottom, fixed-size pools; all of a module's long-term blocks are freed at unload",
       "types": [
         "typedef struct pex_arena pex_arena_t;",
@@ -235,7 +235,7 @@
         {
           "name": "pex_alloc_ex",
           "proto": "void *pex_alloc_ex(size_t size, uint32_t flags)",
-          "doc": "PEX_MEM_DMA: 32-byte aligned, never scratch"
+          "doc": "Long-term, never scratch. flags 0 is 8-byte aligned. PEX_MEM_DMA alone is 32-byte aligned. Since mem 1.1, OR PEX_MEM_DMA with one power of two from 8 to 32768 to ask for that alignment: a 16 KB ring is pex_alloc_ex(16384, PEX_MEM_DMA | 16384). The pool may insert up to one alignment of padding in front of the block. Any other bit, or an alignment outside that range, returns NULL. Unload frees the block after DMA has been aborted. pex_pio_dma_rx accepts the pointer"
         },
         {
           "name": "pex_free",
@@ -1177,8 +1177,8 @@
       "name": "pio",
       "id": 15,
       "major": 1,
-      "minor": 3,
-      "doc": "RP2040/RP2350 PIO claim ledger. Instruction words are shadowed here because INSTR_MEM is write-only. A Pico build registers it; other chips do not, so import it weak and check pex_has. A refusal returns a negative PEX_E* and the ledger prints one console line. This wrapper does not print another. pex_pio_load places a program in a free gap and will not rewrite a program that is already loaded. A protected program (the CYW43439 bus) cannot be released or reconfigured, and its block keeps its GPIO base. A module cannot mark its own program protected. Group 1.2 feeds a machine the caller owns from a buffer in that module's RAM. The module does not name a DMA channel. A protected machine is refused. At most four module channels. The completion callback runs on the main loop. Group 1.3 adds a continuous RX ring in that same RAM and an open-drain pin setup. The ring is a power of two, 2 to 8192 words, aligned to its own byte length. On RP2350 the channel self-triggers every half ring and the write address wraps; RP2040 re-arms that half from the DMA interrupt. pex_pio_dma_rx_head is a monotonic word count. A sample that covers a whole ring or more under-counts, so drain before the ring fills. pex_pio_dma_listen is the half-full callback while a ring runs, and the TX completion callback otherwise. pex_pio_pins sets direction and pulls before the machine drives. Masks are GPIO numbers (bit i is GP i, GP0-GP31 only), not indexes into the claim. Without that call, out/set/sideset pins are outputs, which a WS2812 program needs. A stop, unload, or fault aborts the module's DMA.",
+      "minor": 4,
+      "doc": "RP2040/RP2350 PIO claim ledger. Instruction words are shadowed here because INSTR_MEM is write-only. A Pico build registers it; other chips do not, so import it weak and check pex_has. A refusal returns a negative PEX_E* and the ledger prints one console line. This wrapper does not print another. pex_pio_load places a program in a free gap and will not rewrite a program that is already loaded. A protected program (the CYW43439 bus) cannot be released or reconfigured, and its block keeps its GPIO base. A module cannot mark its own program protected. Group 1.2 feeds a machine the caller owns from a buffer in that module's RAM. The module does not name a DMA channel. A protected machine is refused. At most four module channels. The completion callback runs on the main loop. Group 1.3 adds a continuous RX ring in that same RAM and an open-drain pin setup. The ring is a power of two, 2 to 8192 words, aligned to its own byte length. On RP2350 the channel self-triggers every half ring and the write address wraps; RP2040 re-arms that half from the DMA interrupt. pex_pio_dma_rx_head is a monotonic word count. A sample that covers a whole ring or more under-counts, so drain before the ring fills. pex_pio_dma_listen is the half-full callback while a ring runs, and the TX completion callback otherwise. pex_pio_pins sets direction and pulls before the machine drives. Masks are GPIO numbers (bit i is GP i, GP0-GP31 only), not indexes into the claim. Without that call, out/set/sideset pins are outputs, which a WS2812 program needs. A stop, unload, or fault aborts the module's DMA. Group 1.4 also accepts a ring allocated with pex_alloc_ex. The loader still aligns a module's RW to 8 bytes, so a ring longer than two words is that allocation, not a static buffer.",
       "types": [
         "typedef struct {",
         "    int32_t gpio_base;       /* -1 until a machine sets it, else 0 or 16 */",
@@ -1332,7 +1332,7 @@
           "name": "pex_pio_dma_rx",
           "proto": "int pex_pio_dma_rx(int handle, uint32_t *buf, uint32_t nwords)",
           "since": 3,
-          "doc": "continuous read of this machine's RX FIFO into buf. nwords is a power of two from 2 to 8192. buf is 32-bit words in this module's RAM, aligned to nwords*4 bytes, and the whole ring must fit there. The channel wraps. PEX_EBUSY when a TX transfer or an RX ring is already running on this handle. PEX_ENOMEM when four module channels are taken or the chip has none free. A protected machine is refused. On RP2350 the count self-triggers every half ring. RP2040 re-arms that half from the DMA interrupt. Stop, unload, and fault abort it"
+          "doc": "continuous read of this machine's RX FIFO into buf. nwords is a power of two from 2 to 8192. buf is 32-bit words aligned to nwords*4 bytes, and the whole ring must fit in one place: this module's RW, or one long-term block from pex_alloc_ex (group 1.4). Scratch and another module's block are refused. The channel wraps. PEX_EBUSY when a TX transfer or an RX ring is already running on this handle. PEX_ENOMEM when four module channels are taken or the chip has none free. A protected machine is refused. On RP2350 the count self-triggers every half ring. RP2040 re-arms that half from the DMA interrupt. Stop, unload, and fault abort it"
         },
         {
           "name": "pex_pio_dma_rx_head",

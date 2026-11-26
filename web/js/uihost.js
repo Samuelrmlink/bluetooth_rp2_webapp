@@ -13,14 +13,31 @@ import { apiUrl } from './fs.js';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,31}$/;
 
+// One absolute URL for a registered entry. An entry is a device path
+// (js/pexui/<name>/index.js). An absolute URL is left alone, so a second
+// pass does not ask for http://host/http://host/js/pexui/...
+export function uiModuleUrl(entry) {
+  const s = String(entry || '');
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
+  const path = '/' + s.replace(/^\/+/, '');
+  return new URL(apiUrl(path), location.href).href;
+}
+
+function loadUrl(url) {
+  // The page never sets this. Unit tests do, so the default importer can
+  // be checked without a device.
+  const hook = globalThis.__btgwUiImport;
+  if (typeof hook === 'function') return hook(url);
+  return import(url);
+}
+
 export function startUiHost(app, { call, on, importModule } = {}) {
   const ws = app.ws;
   const doCall = call || ((op, params) => ws.call(op, params));
   const doOn = on || ((topic, fn) => ws.on(topic, fn));
-  const doImport = importModule || ((entry) => {
-    const path = '/' + String(entry || '').replace(/^\/+/, '');
-    return import(new URL(apiUrl(path), location.href).href);
-  });
+  // importModule, when a test supplies one, receives the entry path.
+  // The default builds the URL once and imports that.
+  const doImport = importModule || ((entry) => loadUrl(uiModuleUrl(entry)));
   const loaded = new Map();   // id -> entry that register() finished for
   const gen = new Map();      // id -> token, so a remove during import wins
   const inflight = new Map(); // id -> { entry, token, done }
@@ -39,11 +56,9 @@ export function startUiHost(app, { call, on, importModule } = {}) {
     const token = bump(row.id);
     if (loaded.has(row.id)) app.removeWindow(row.id);
     loaded.delete(row.id);
-    const path = '/' + row.entry.replace(/^\/+/, '');
-    const url = new URL(apiUrl(path), location.href).href;
     const done = (async () => {
       try {
-        const mod = await doImport(url);
+        const mod = await doImport(row.entry);
         if (gen.get(row.id) !== token) return;
         if (typeof mod.register !== 'function') throw new Error('index.js exports no register(app)');
         await mod.register(app);
