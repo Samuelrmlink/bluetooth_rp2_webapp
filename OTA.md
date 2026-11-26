@@ -97,14 +97,14 @@ tools/make_provision_uf2.sh              # -> build/btgw-provision.uf2
 
 Hold BOOTSEL while plugging the board in, then copy `btgw-provision.uf2`
 onto the `RP2350` drive (or `picotool load build/btgw-provision.uf2`). Its
-blocks are absolute-addressed, so they write the same bytes to the same
-offsets as `provision.sh` — the partition table at `0x10000000`, the
-firmware at `0x10010000` (slot A) and the blob at `0x101C0000` — and the
-board reboots into the new firmware. LittleFS (`0x200000`+) is untouched, so
-a reprovision keeps `cfg/`, `lua/` and the web assets. (A board provisioned
-before the PEX partition gets the new table this way; its LittleFS is then
-migrated by the firmware on the next boot, through the SD card:
-[docs/flash-layout.md](docs/flash-layout.md).)
+blocks are absolute-addressed, and both scripts take those addresses from
+`partitions.json`: the partition table at the start of flash (`0x10000000`),
+the firmware at the start of Main A, and the blob at the start of the
+partition whose family is `cyw43-firmware`. The radio finds the blob by that
+partition. LittleFS is not written, so a reprovision keeps `cfg/`, `lua/`
+and the web assets. (A board provisioned before the PEX partition gets the
+new table this way; its LittleFS is then migrated by the firmware on the
+next boot, through the SD card: [docs/flash-layout.md](docs/flash-layout.md).)
 
 Confirm it came up:
 

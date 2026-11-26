@@ -1615,6 +1615,56 @@ def t_ota_partition_layout():
                   f"PEX {d['FS_PEX_SIZE'] // 1024} KB @ {d['FS_PEX_OFF'] // 1024} KB")
 
 
+def t_provision_offsets():
+    """provision.sh and make_provision_uf2.sh write where partitions.json says.
+
+    The app goes at Main A's start. The CYW43 blob goes at the partition
+    whose family is cyw43-firmware. A leftover literal from the 864 KB slot
+    map programs the blob inside Main B, and cyw43_arch_init then finds an
+    empty Wi-Fi partition."""
+    import json
+    parts = json.load(open(os.path.join(ROOT, "partitions.json")))["partitions"]
+    mains = [p for p in parts if p.get("name") == "Main A"]
+    blobs = [p for p in parts if "cyw43-firmware" in p.get("families", [])]
+    if len(mains) != 1 or "start" not in mains[0]:
+        return False, "partitions.json needs one Main A with a start"
+    if len(blobs) != 1 or "start" not in blobs[0]:
+        return False, "partitions.json needs one cyw43-firmware partition"
+    xip = 0x10000000
+    app = xip + _kb(mains[0]["start"])
+    blob = xip + _kb(blobs[0]["start"])
+    erase = _kb(mains[0]["start"])
+    rc, out = sh("python3 tools/provision_layout.py")
+    if rc:
+        return False, (out.strip().splitlines() or ["provision_layout.py failed"])[-1][:120]
+    got = {}
+    for line in out.splitlines():
+        if not line:
+            continue
+        m = re.fullmatch(r"(PROV_[A-Z_]+)=(0x[0-9a-f]+)", line)
+        if not m:
+            return False, f"provision_layout.py: {line[:80]}"
+        got[m.group(1)] = int(m.group(2), 16)
+    for key, want in (("PROV_PT", xip), ("PROV_PT_BYTES", erase),
+                      ("PROV_APP", app), ("PROV_BLOB", blob)):
+        if got.get(key) != want:
+            have = got.get(key)
+            shown = f"{have:#x}" if isinstance(have, int) else "missing"
+            return False, f"{key} is {shown}, partitions.json says {want:#x}"
+    for rel in ("tools/provision.sh", "tools/make_provision_uf2.sh"):
+        raw = open(os.path.join(ROOT, rel)).read()
+        code = "\n".join(l.split("#", 1)[0] for l in raw.splitlines())
+        if "provision_layout.py" not in code:
+            return False, f"{rel} does not read partitions.json"
+        if "$PROV_APP" not in code or "$PROV_BLOB" not in code:
+            return False, f"{rel} does not use the partition addresses"
+        if re.search(r"0x[0-9A-Fa-f]+", code):
+            return False, f"{rel} still has a hardcoded flash address"
+        if re.search(r"1[Cc]0000", raw):
+            return False, f"{rel} still names the old blob offset inside Main B"
+    return True, f"app {app:#x}, blob {blob:#x}"
+
+
 def t_ota_keys():
     """Only the public key is in the tree; nothing tracked holds private material."""
     hdr = open(os.path.join(ROOT, "src/ota/ota_pubkey.h")).read()
@@ -1707,6 +1757,7 @@ def main():
     step(0, "wg_is_confirmed is declared, reported and consulted", t_wg_confirmed_exists)
     step(0, "DHCP servers bind their own address", t_dhcp_binds_specific_ip)
     step(0, "OTA flash layout is consistent", t_ota_partition_layout)
+    step(0, "provision scripts follow partitions.json", t_provision_offsets)
     step(0, "OTA keys: public in tree, private out", t_ota_keys)
     step(0, "SMP writes flash from the loop only", t_ota_flash_from_loop_only)
     step(0, "anker model tables name A1761 and A2687", t_anker_model_schemas)
