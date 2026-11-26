@@ -750,13 +750,22 @@ def t_pio_res():
     groups = [g for g in api["groups"] if g.get("name") == "pio"]
     if len(groups) != 1 or groups[0].get("id") != 15:
         return False, "pex/host_api.json needs one pio group, id 15"
-    if groups[0].get("minor") != 2:
-        return False, "pio group minor is 2"
+    if groups[0].get("minor") != 3:
+        return False, "pio group minor is 3"
     names = {f["name"] for f in groups[0].get("functions", [])}
     for need in ("pex_pio_dma_tx", "pex_pio_dma_arm", "pex_pio_dma_idle",
-                 "pex_pio_dma_zero", "pex_pio_dma_listen"):
+                 "pex_pio_dma_zero", "pex_pio_dma_listen",
+                 "pex_pio_dma_rx", "pex_pio_dma_rx_head", "pex_pio_dma_rx_stop",
+                 "pex_pio_pins"):
         if need not in names:
             return False, "pio group is missing " + need
+    ui = [g for g in api["groups"] if g.get("name") == "ui"]
+    if len(ui) != 1 or ui[0].get("id") != 17 or ui[0].get("major") != 1 or ui[0].get("minor") != 0:
+        return False, "pex/host_api.json needs one ui group, id 17, v1.0"
+    uinames = {f["name"] for f in ui[0].get("functions", [])}
+    for need in ("pex_ui_register", "pex_ui_unregister"):
+        if need not in uinames:
+            return False, "ui group is missing " + need
     text = open(os.path.join(ROOT, "src/pex/pex_gw_pio.c")).read()
     if "printf(" in text:
         return False, "pex_gw_pio.c prints; the ledger already logs the one line"
@@ -764,6 +773,12 @@ def t_pio_res():
                    ["test/host/pio_res_test.c", "test/host/pio_port_fake.c",
                     "src/io/pio_res.c", "src/io/pio_dma.c"],
                    "btgw_pio_res", defs="")
+
+def t_pex_ui():
+    """A PEX pane table: safe ids and paths, one owner, the ui.list shape."""
+    return _host_c("pex_ui",
+                   ["test/host/pex_ui_test.c", "src/pex/pex_ui_tab.c", "src/api/json_escape.c"],
+                   "btgw_pex_ui", defs="")
 
 def t_ws_link():
     """Websocket file chunks leave a reserve for telemetry. A 2 MiB transfer
@@ -1620,6 +1635,7 @@ def main():
     step(0, "websocket file chunks leave room for telemetry", t_ws_link)
     step(0, "peer forward envelope is one hop", t_peer_fwd_msg)
     step(0, "PIO claim ledger shadows instruction words", t_pio_res)
+    step(0, "PEX pane table copies strings and emits ui.added", t_pex_ui)
     step(0, "batch tar and delete path lists", t_fs_batch)
     step(0, "file module on the SD card: binding -> jobs -> worker -> FatFs", t_lfile_sd)
     step(0, "HTTP client: response parser, URLs, redirects", t_httpc_parse)

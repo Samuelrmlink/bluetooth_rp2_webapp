@@ -49,6 +49,13 @@ call `app.addLauncher({id, label, href})` or `{id, label, onClick}` instead
 of `addWindow`. `href` is a path on this device. `onClick` is used only when
 there is no `href`. `app.removeLauncher(id)` takes the button away.
 
+A PEX module registers its pane with `pex_ui_register`. The file lives at
+`js/pexui/<name>/index.js` and is not imported with the extensions.
+`js/uihost.js` asks `ui.list` when the websocket opens, imports each entry,
+and calls `register(app)`. `ui.added` does the same for one id.
+`ui.removed` calls `app.removeWindow(id)`. The window id is the registration
+id.
+
 ## A window
 
 A class, `constructor(el, ctx)` — `ctx` has `app`, `ws`, and `bus` (a scope:

@@ -43,6 +43,14 @@ void pex_gw_pio_poll(void) {
     pio_dma_poll(deliver_dma);
 }
 
+static void pio_stop_dma(pex_mod_t *m) {
+    pex_info_t in;
+    if (!m || pex_info(m, &in) != PEX_OK || !in.name) { return; }
+    pio_dma_abort_owner(in.name);
+}
+
+void pex_gw_pio_stop(pex_mod_t *m) { pio_stop_dma(m); }
+
 void pex_gw_pio_unload(pex_mod_t *m) {
     pex_info_t in;
     if (!m || pex_info(m, &in) != PEX_OK || !in.name) { return; }
@@ -217,4 +225,31 @@ int pex_pio_dma_listen(int handle, pex_pio_dma_fn fn, void *arg) {
     int rc = gate(handle);
     if (rc < 0) { return rc; }
     return pio_dma_listen(handle, mod_name(), fn, arg, pex_self());
+}
+
+int pex_pio_dma_rx(int handle, uint32_t *buf, uint32_t nwords) {
+    uintptr_t lo, hi;
+    rw_span(&lo, &hi);
+    return pio_dma_rx(handle, mod_name(), buf, nwords, lo, hi);
+}
+
+int pex_pio_dma_rx_head(int handle, uint32_t *head) {
+    return pio_dma_rx_head(handle, mod_name(), head);
+}
+
+int pex_pio_dma_rx_stop(int handle) {
+    return pio_dma_rx_stop(handle, mod_name());
+}
+
+int pex_pio_pins(int handle, const pex_pio_pins_cfg_t *cfg) {
+    int rc = gate(handle);
+    if (rc < 0) { return rc; }
+    if (!cfg) { return pio_res_pins(handle, NULL); }
+    pio_res_pins_t c;
+    c.pindirs_init = cfg->pindirs_init;
+    c.pull_up_mask = cfg->pull_up_mask;
+    c.pull_down_mask = cfg->pull_down_mask;
+    c.pull_none_mask = cfg->pull_none_mask;
+    c.pull_up_on_release = cfg->pull_up_on_release;
+    return pio_res_pins(handle, &c);
 }

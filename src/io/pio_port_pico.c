@@ -179,7 +179,38 @@ static void pio_drive_outputs(PIO pio, uint sm, int base, int count) {
     pio_sm_set_consecutive_pindirs(pio, sm, (uint)base, (uint)count, true);
 }
 
-int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg) {
+static uint32_t pin_run_mask(int base, int count) {
+    if (count <= 0 || base < 0 || base >= 32) { return 0; }
+    int n = count;
+    if (base + n > 32) { n = 32 - base; }
+    return n >= 32 ? 0xffffffffu : ((1u << n) - 1u) << base;
+}
+
+/* Direction and pulls while the pin is still SIO, then hand it to PIO.
+ * The output latch is 0 before a pin becomes an output, so an open-drain
+ * line is never driven high by the setup itself. */
+static void apply_pin_setup(PIO pio, uint sm, const pio_port_smcfg_t *cfg,
+                            const pio_port_pincfg_t *pins) {
+    uint32_t mapped = pin_run_mask(cfg->out_base, cfg->out_count) |
+                      pin_run_mask(cfg->set_base, cfg->set_count) |
+                      pin_run_mask(cfg->sideset_base, cfg->sideset_count);
+    uint32_t touch = pins->claimed | mapped | pins->pull_up | pins->pull_down | pins->pull_none;
+    for (int pin = 0; pin < 32; pin++) {
+        if ((touch & (1u << pin)) == 0) { continue; }
+        pio_sm_set_consecutive_pindirs(pio, sm, (uint)pin, 1, false);
+        gpio_set_function((uint)pin, GPIO_FUNC_SIO);
+        gpio_put((uint)pin, 0);
+        int out = (mapped & (1u << pin)) && (pins->pindirs_init & (1u << pin));
+        gpio_set_dir((uint)pin, out ? GPIO_OUT : GPIO_IN);
+        if (pins->pull_up & (1u << pin)) { gpio_pull_up((uint)pin); }
+        else if (pins->pull_down & (1u << pin)) { gpio_pull_down((uint)pin); }
+        else { gpio_disable_pulls((uint)pin); }
+        pio_gpio_init(pio, (uint)pin);
+    }
+}
+
+int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg,
+                     const pio_port_pincfg_t *pins) {
     PIO pio = pio_of(block);
     if (!pio || !cfg) { return -1; }
     pio_sm_config c = pio_get_default_sm_config();
@@ -201,7 +232,17 @@ int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg) {
     else if (cfg->fifo_join == 2) { join = PIO_FIFO_JOIN_RX; }
     sm_config_set_fifo_join(&c, join);
     sm_config_set_clkdiv_int_frac(&c, cfg->div_int ? cfg->div_int : 1u, cfg->div_frac);
+    if (pins) { apply_pin_setup(pio, (uint)sm, cfg, pins); }
     pio_sm_init(pio, (uint)sm, cfg->wrap_target, &c);
+    if (pins) {
+        uint32_t mapped = pin_run_mask(cfg->out_base, cfg->out_count) |
+                          pin_run_mask(cfg->set_base, cfg->set_count) |
+                          pin_run_mask(cfg->sideset_base, cfg->sideset_count);
+        if (mapped) {
+            pio_sm_set_pindirs_with_mask(pio, (uint)sm, pins->pindirs_init & mapped, mapped);
+        }
+        return 0;
+    }
     /* The config names out/set/sideset pins but does not enable them.
      * A sideset program (WS2812) otherwise leaves the pin an input. */
     if (cfg->out_count) { pio_drive_outputs(pio, (uint)sm, cfg->out_base, cfg->out_count); }
@@ -291,15 +332,37 @@ void pio_port_gpio_release(int pin) {
     gpio_disable_pulls((uint)pin);
 }
 
-/* DMA_IRQ_0, shared. DMA_IRQ_1 belongs to the SPI bus. */
+void pio_port_gpio_release_up(int pin) {
+    if (pin < 0) { return; }
+    gpio_set_function((uint)pin, GPIO_FUNC_SIO);
+    gpio_set_dir((uint)pin, GPIO_IN);
+    gpio_pull_up((uint)pin);
+}
+
+/* DMA_IRQ_0, shared. DMA_IRQ_1 belongs to the SPI bus.
+ * s_dma_rx marks a continuous RX ring. On RP2040 the IRQ re-arms the next
+ * half, because that chip has no self-triggering transfer count. RP2350
+ * reloads the count itself; rewriting it here would reset a live ring. */
 static uint32_t s_dma_ours;
+static uint32_t s_dma_rx;
+static uint16_t s_dma_rx_half[16];
 static uint8_t s_dma_irq;
+
+static void dma_rx_clear(int ch) {
+    if (ch < 0 || ch >= 16) { return; }
+    s_dma_rx &= ~(1u << ch);
+}
 
 static void dma_irq(void) {
     for (int ch = 0; ch < 16; ch++) {
         if ((s_dma_ours & (1u << ch)) == 0) { continue; }
         if (!dma_irqn_get_channel_status(0, (uint)ch)) { continue; }
         dma_irqn_acknowledge_channel(0, (uint)ch);
+#if PICO_RP2040
+        if (s_dma_rx & (1u << ch)) {
+            dma_channel_set_trans_count((uint)ch, s_dma_rx_half[ch], true);
+        }
+#endif
         pio_dma_hw_done(ch);
     }
 }
@@ -322,6 +385,7 @@ int pio_port_dma_claim(void) {
 
 void pio_port_dma_unclaim(int ch) {
     if (ch < 0 || ch >= 16) { return; }
+    dma_rx_clear(ch);
     dma_irqn_set_channel_enabled(0, (uint)ch, false);
     dma_channel_unclaim((uint)ch);
     s_dma_ours &= ~(1u << ch);
@@ -332,6 +396,7 @@ int pio_port_dma_start(int ch, int block, int sm, const uint32_t *src, uint32_t 
     if (ch < 0 || ch >= 16 || !pio || sm < 0 || sm >= 4 || !src || nwords < 1 || nwords > 65535u) {
         return -1;
     }
+    dma_rx_clear(ch);
     dma_channel_config c = dma_channel_get_default_config((uint)ch);
     channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
     channel_config_set_read_increment(&c, inc ? true : false);
@@ -341,8 +406,47 @@ int pio_port_dma_start(int ch, int block, int sm, const uint32_t *src, uint32_t 
     return 0;
 }
 
+static int ring_bits(uint32_t nwords) {
+    uint32_t bytes = nwords * 4u;
+    int bits = 0;
+    while (bits < 31 && (1u << bits) < bytes) { bits++; }
+    return bits;
+}
+
+int pio_port_dma_rx_start(int ch, int block, int sm, uint32_t *dest, uint32_t nwords) {
+    PIO pio = pio_of(block);
+    if (ch < 0 || ch >= 16 || !pio || sm < 0 || sm >= 4 || !dest) { return -1; }
+    if (nwords < 2 || nwords > 8192u || (nwords & (nwords - 1u)) != 0) { return -1; }
+    uintptr_t bytes = (uintptr_t)nwords * 4u;
+    if (((uintptr_t)dest & (bytes - 1u)) != 0) { return -1; }
+    int bits = ring_bits(nwords);
+    if (bits < 3 || bits > 15) { return -1; }
+    dma_channel_config c = dma_channel_get_default_config((uint)ch);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_32);
+    channel_config_set_read_increment(&c, false);
+    channel_config_set_write_increment(&c, true);
+    channel_config_set_ring(&c, true, (uint)bits);
+    channel_config_set_dreq(&c, pio_get_dreq(pio, (uint)sm, false));
+    uint32_t half = nwords / 2u;
+#if PICO_RP2040
+    uint32_t count = half;
+#else
+    uint32_t count = dma_encode_transfer_count_with_self_trigger(half);
+#endif
+    dma_channel_configure((uint)ch, &c, dest, &pio->rxf[sm], count, true);
+    s_dma_rx_half[ch] = (uint16_t)half;
+    s_dma_rx |= 1u << ch;
+    return 0;
+}
+
+uintptr_t pio_port_dma_write_addr(int ch) {
+    if (ch < 0 || ch >= 16 || (s_dma_rx & (1u << ch)) == 0) { return 0; }
+    return (uintptr_t)dma_channel_hw_addr((uint)ch)->write_addr;
+}
+
 void pio_port_dma_abort(int ch) {
     if (ch < 0 || ch >= 16) { return; }
+    dma_rx_clear(ch);
     dma_channel_abort((uint)ch);
 }
 

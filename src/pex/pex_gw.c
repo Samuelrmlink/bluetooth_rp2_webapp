@@ -117,6 +117,14 @@ static void on_unload(pex_mod_t *m) {
     pex_gw_classic_unload(m);
 #endif
     pex_gw_pio_unload(m);
+    pex_gw_ui_release(m);
+}
+
+/* Stop keeps the PIO claim. DMA must not keep writing a ring the module
+ * has stopped draining, and the pane goes away with the running app. */
+static void on_stop(pex_mod_t *m) {
+    pex_gw_pio_stop(m);
+    pex_gw_ui_release(m);
 }
 
 /* Append one record to var/pex_faults.json. Autostart skips that build.
@@ -220,6 +228,7 @@ bool pex_gw_ensure(void) {
         .host_name = "btgw",
         .trace = &PEX_REC->trace,
         .on_unload = on_unload,
+        .on_stop = on_stop,
         .on_slice = on_slice,
         .slice_ms = CONFIG_PEX_SLICE_MS,
         .max_stack = 2048,
@@ -242,6 +251,7 @@ bool pex_gw_ensure(void) {
     pex_register_group(&pex_group_sys);
     pex_register_group(&pex_group_board);
     pex_register_group(&pex_group_pio);
+    pex_register_group(&pex_group_ui);
     pex_register_group(&pex_group_bus);
     pex_register_group(&pex_group_fs);
 #if CONFIG_NET_HTTP_CLIENT

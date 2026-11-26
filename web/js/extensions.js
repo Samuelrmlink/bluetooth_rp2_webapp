@@ -14,6 +14,10 @@
 //
 // A module that fails to load or register is reported in the Console and
 // skipped; it never stops the app or the other modules.
+//
+// PEX panes are not loaded from here. A module registers one with
+// pex_ui_register, and uihost.js imports js/pexui/<name>/index.js only
+// after that registration (or ui.list on connect).
 
 import { list, apiUrl } from './fs.js';
 

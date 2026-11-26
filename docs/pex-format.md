@@ -587,10 +587,13 @@ without stranding modules.
 | 10 | `fs` | gateway | `lfs:/` and `sd:/` files: open/read/write/seek/size/close/stat/list/mkdir/remove/rename/media |
 | 11 | `net` | gateway | the HTTP(S) client: start (into a buffer or a `lfs:/` file), status, cancel, completion callback |
 | 12 | `bt` | gateway | LE central: scan table (filter by name prefix / 128-bit UUID), connect, GATT lookup by service + characteristic UUID + instance, read, write with/without response with completion, notify/indicate, MTU; events through a listener |
-| 15 | `pio` | gateway, Pico only | claim or load a state machine, FIFOs, one handler per CPU IRQ line, a paced DMA feed into a machine the module owns. A protected machine cannot be rewritten or fed |
+| 15 | `pio` | gateway, Pico only | claim or load a state machine, FIFOs, one handler per CPU IRQ line, a paced DMA feed into a machine the module owns, a continuous RX ring (group 1.3), and open-drain pin direction and pulls. A protected machine cannot be rewritten or fed |
 | 16 | `lua` | Lua layer, optional | `pexlua` (§7.3, §9) |
+| 17 | `ui` | gateway, Pico only | one web pane per registration. The page imports `js/pexui/<name>/index.js` only after `ui.added` or `ui.list` |
 
-Group 15 is the claim ledger: a query reads the recorded instruction words, offset, and owner, because `INSTR_MEM` is write-only, and the C5 image does not register the group, so `pex_has(15)` is 0. `pex_pio_load` (group 1.1) allocates a machine and writes a program into a free gap. It does not rewrite a program that is already there. The CYW43439 bus is protected, so a load that would change its instructions, its machine, or its block's GPIO base is refused. A module program such as WS2812 is not protected, and its owner can release it. A module cannot mark its own program protected. Group 1.2 feeds that machine from the module's own RAM. The firmware owns the DMA channel (at most four module channels), refuses a protected machine, and delivers each completion on the main loop. The interrupt only starts the one armed section.
+Group 15 is the claim ledger: a query reads the recorded instruction words, offset, and owner, because `INSTR_MEM` is write-only, and the C5 image does not register the group, so `pex_has(15)` is 0. `pex_pio_load` (group 1.1) allocates a machine and writes a program into a free gap. It does not rewrite a program that is already there. The CYW43439 bus is protected, so a load that would change its instructions, its machine, or its block's GPIO base is refused. A module program such as WS2812 is not protected, and its owner can release it. A module cannot mark its own program protected. Group 1.2 feeds that machine from the module's own RAM. The firmware owns the DMA channel (at most four module channels), refuses a protected machine, and delivers each completion on the main loop. The interrupt only starts the one armed section. Group 1.3 (`pex_has(15)` minor at least 3) adds `pex_pio_dma_rx`: a power-of-two ring, 2 to 8192 words, in that same RAM, aligned to its byte length. On RP2350 the channel self-triggers every half ring and the write address wraps. RP2040 re-arms that half from the DMA interrupt. `pex_pio_dma_rx_head` is a monotonic word count (it wraps at 2^32). A sample that spans a whole ring or more under-counts, so the module drains before the ring fills. The same `pex_pio_dma_listen` (still since 1.2) is the half-full callback while a ring runs. `pex_pio_pins` sets direction and pulls before the machine is enabled. The masks are GPIO numbers, bit i for GP i, and only GP0–GP31. A pin left out of every pull mask has its pulls turned off, which clears the RP2350 pad reset pull-down. `pull_up_on_release` keeps a pull-up after the claim is released. Without `pex_pio_pins`, out, set, and sideset pins are still driven as outputs. Stop, unload, and fault abort the module's DMA. Stop leaves the PIO claim in place; unload and fault release it.
+
+Group 17 (`pex_has(17)`, v1.0, Pico only) is `pex_ui_register` / `pex_ui_unregister`. The entry path is exactly `js/pexui/<name>/index.js`. The page does not import that directory at startup. The websocket op `ui.list` returns `{"ui":[{"id","title","entry","module"}, ...]}`. `ui.added` is `{id,title,entry,module}` and `ui.removed` is `{id}`. A stop, unload, or fault removes that module's rows and emits `ui.removed` once.
 
 Exact signatures: **appendix A** (generated from `host_api.json`).
 Asynchronous results (the card, HTTP, BLE) arrive as **callbacks from the
@@ -684,6 +687,10 @@ compiled only into firmware that has Lua.
   Ops, listeners, open files and requests it registered with host groups do
   **not** block unload: the host releases them (`on_unload`), and leaked
   long-term blocks, pools and open scratch arenas are reclaimed (and logged).
+  A real stop (not a fault, and not a second stop of a module that is already
+  stopped) runs the host's `on_stop` first. On the gateway that aborts the
+  module's PIO DMA and drops its web panes. The PIO claim stays until unload
+  or fault.
   A refused unload says why (which stack / which reference). A module loaded
   only to run once (an app) can be marked `UNLOAD_ON_EXIT`.
 - Faults: a HardFault with the PC inside a PEX image is reported as
@@ -953,7 +960,7 @@ The runtime and the groups are in the gateway firmware behind `CONFIG_PEX`
 |---|---|
 | `CMakeLists.txt` | the `if(CONFIG_PEX)` block (runtime, groups, pexlua, -Os for Lua's compile-time half and the HTTP server: below) |
 | `Kconfig` | `source "src/pex/Kconfig"` |
-| `src/api/ops.c` | `&op_module_pex` in `modules[]` |
+| `src/api/ops.c` | `&op_module_pex` and `&op_module_ui` in `modules[]` |
 | `src/api/api.c` | `pex_gw_dispatch()` tried after the built-in ops, before `lbind_dispatch` (native modules' ops) |
 | `src/main.c` | `crumb(CRUMB_LOOP_PEX); pex_gw_poll();` in the main loop |
 | `src/util/crumb.c/.h` | `CRUMB_LOOP_PEX`; a weak `crumb_fault_hook(frame)` called from the HardFault handler |
@@ -968,7 +975,11 @@ C-heap headroom, the previous boot's fault, modules), `pex.info {name}`,
 (`cfg` an object or a JSON string), `pex.stop`, `pex.unload`, `pex.call {name,
 fn, args:[..4]}`, `pex.files` (lfs:/pex/), `pex.autostart [{set:{...}}]`,
 `pex.faults`, `pex.faults_clear`, `pex.ops` (ops registered by modules).
-Events `pex.*`.
+Events `pex.*`. The `ui` module (group 17) adds `ui.list`, whose reply is
+`{"ui":[{"id","title","entry","module"}, ...]}`, and the events `ui.added`
+and `ui.removed`. The page's `js/uihost.js` imports each entry from
+`js/pexui/` and calls `register(app)`. `js/extensions.js` does not load that
+directory.
 
 **Autostart**: `cfg/pex_autostart.json`, read 3 s after boot:
 `{"modules":[{"name":"app","path":"pex/app.m33.pex","start":true,"cfg":{..}}]}`
@@ -1840,9 +1851,9 @@ typedef struct {
 | `int pex_bt_classic_state(int handle, pex_cl_info_t *out)` | `66a31654` | 1.0 |  |
 | `int pex_bt_classic_forget(const uint8_t *addr)` | `f4eb47c2` | 1.0 | drop that address's link key. Does not close a session |
 
-### A.15 `pio` -- group 15, v1.2
+### A.15 `pio` -- group 15, v1.3
 
-RP2040/RP2350 PIO claim ledger. Instruction words are shadowed here because INSTR_MEM is write-only. A Pico build registers it; other chips do not, so import it weak and check pex_has. A refusal returns a negative PEX_E* and the ledger prints one console line. This wrapper does not print another. pex_pio_load places a program in a free gap and will not rewrite a program that is already loaded. A protected program (the CYW43439 bus) cannot be released or reconfigured, and its block keeps its GPIO base. A module cannot mark its own program protected. Group 1.2 feeds a machine the caller owns from a buffer in that module's RAM. The module does not name a DMA channel. A protected machine is refused. At most four module channels. The completion callback runs on the main loop.
+RP2040/RP2350 PIO claim ledger. Instruction words are shadowed here because INSTR_MEM is write-only. A Pico build registers it; other chips do not, so import it weak and check pex_has. A refusal returns a negative PEX_E* and the ledger prints one console line. This wrapper does not print another. pex_pio_load places a program in a free gap and will not rewrite a program that is already loaded. A protected program (the CYW43439 bus) cannot be released or reconfigured, and its block keeps its GPIO base. A module cannot mark its own program protected. Group 1.2 feeds a machine the caller owns from a buffer in that module's RAM. The module does not name a DMA channel. A protected machine is refused. At most four module channels. The completion callback runs on the main loop. Group 1.3 adds a continuous RX ring in that same RAM and an open-drain pin setup. The ring is a power of two, 2 to 8192 words, aligned to its own byte length. On RP2350 the channel self-triggers every half ring and the write address wraps; RP2040 re-arms that half from the DMA interrupt. pex_pio_dma_rx_head is a monotonic word count. A sample that covers a whole ring or more under-counts, so drain before the ring fills. pex_pio_dma_listen is the half-full callback while a ring runs, and the TX completion callback otherwise. pex_pio_pins sets direction and pulls before the machine drives. Masks are GPIO numbers (bit i is GP i, GP0-GP31 only), not indexes into the claim. Without that call, out/set/sideset pins are outputs, which a WS2812 program needs. A stop, unload, or fault aborts the module's DMA.
 
 ```c
 typedef struct {
@@ -1883,6 +1894,13 @@ typedef void (*pex_pio_irq_fn)(void *arg);
 #define PEX_PIO_JOIN_TX   1u
 #define PEX_PIO_JOIN_RX   2u
 typedef void (*pex_pio_dma_fn)(void *arg);
+typedef struct {
+    uint32_t pindirs_init;       /* GPIO number bit: 1 = output. 0 leaves that pin an input */
+    uint32_t pull_up_mask;
+    uint32_t pull_down_mask;
+    uint32_t pull_none_mask;
+    uint32_t pull_up_on_release; /* pull-up when the claim is released. Others: input, pulls off */
+} pex_pio_pins_cfg_t;
 ```
 
 | symbol | FNV-1a | since | |
@@ -1903,9 +1921,13 @@ typedef void (*pex_pio_dma_fn)(void *arg);
 | `int pex_pio_release(int handle)` | `a20fcb4b` | 1.0 | gives this handle back. The instruction shadow is cleared when the last machine on that range is gone. A DMA feed on this handle is aborted first |
 | `int pex_pio_dma_tx(int handle, const uint32_t *src, uint32_t nwords)` | `ab92436d` | 1.2 | start a paced copy of nwords (1..65535) into this machine's TX FIFO. src is 32-bit words in this module's RAM. PEX_EBUSY when a transfer is already running (arm the next section). PEX_ENOMEM when four module channels are already taken or the chip has none free. A protected machine is refused |
 | `int pex_pio_dma_arm(int handle, const uint32_t *src, uint32_t nwords)` | `4a199629` | 1.2 | store one next section. If a transfer is running, the DMA interrupt starts it when the current one finishes. If nothing is running, it starts now. A second arm while one is stored is PEX_EAGAIN |
-| `int pex_pio_dma_idle(int handle)` | `b87c615f` | 1.2 | 1 when nothing is running and nothing is armed on this handle |
+| `int pex_pio_dma_idle(int handle)` | `b87c615f` | 1.2 | 1 when nothing is running and nothing is armed on this handle. A running RX ring is not idle. After pex_pio_dma_rx_stop the handle is idle and head still returns the frozen count |
 | `int pex_pio_dma_zero(int handle, uint32_t nwords)` | `60d6bf17` | 1.2 | abort the current color transfer, clear the TX FIFO, and shift nwords zeros from one firmware word. The read address does not advance. Used to blank a strip without a buffer the size of the string |
-| `int pex_pio_dma_listen(int handle, pex_pio_dma_fn fn, void *arg)` | `bca9e81a` | 1.2 | one completion callback for this handle. The DMA interrupt does not enter the module. The callback runs on the main loop, once per finished section, including a section that started an armed buffer. fn NULL clears it |
+| `int pex_pio_dma_listen(int handle, pex_pio_dma_fn fn, void *arg)` | `bca9e81a` | 1.2 | one callback for this handle. While a TX section runs, it fires on the main loop once per finished section, including a section that started an armed buffer. While an RX ring runs, it fires once per half ring; a late poll can deliver more than one. The DMA interrupt does not enter the module. fn NULL clears it |
+| `int pex_pio_dma_rx(int handle, uint32_t *buf, uint32_t nwords)` | `9f8c205b` | 1.3 | continuous read of this machine's RX FIFO into buf. nwords is a power of two from 2 to 8192. buf is 32-bit words in this module's RAM, aligned to nwords*4 bytes, and the whole ring must fit there. The channel wraps. PEX_EBUSY when a TX transfer or an RX ring is already running on this handle. PEX_ENOMEM when four module channels are taken or the chip has none free. A protected machine is refused. On RP2350 the count self-triggers every half ring. RP2040 re-arms that half from the DMA interrupt. Stop, unload, and fault abort it |
+| `int pex_pio_dma_rx_head(int handle, uint32_t *head)` | `ad81be2e` | 1.3 | monotonic count of words stored in the ring. The module's fill is head minus the tail it has consumed. More than nwords unread is an overrun, which the module detects. The count wraps at 2^32. A sample that spans a whole ring or more under-counts. After stop, the last sample stays. PEX_EINVAL when this handle has no ring |
+| `int pex_pio_dma_rx_stop(int handle)` | `a37e2884` | 1.3 | stop the ring, sample the head once more, and release the DMA channel. A later head call returns that frozen count. Stopping again is success. The count is dropped when the handle is released, the module stops or unloads, or a TX transfer reuses the handle |
+| `int pex_pio_pins(int handle, const pex_pio_pins_cfg_t *cfg)` | `6043a406` | 1.3 | direction and pulls for this claim. Call it before pex_pio_enable. A later pex_pio_init applies the same masks. Calling it again after init applies them at once and re-runs state-machine init, which resets the program counter. Masks use GPIO numbers: bit i is GP i, and only GP0-GP31 can be named. A 1 in pindirs_init makes that out, set, or sideset pin an output; a 0 leaves it an input. Pull masks apply to any claimed pin, and a claimed pin in no pull mask has its pulls turned off (that clears the RP2350 pad's reset pull-down). Two pull masks on one pin, or a set bit outside the claim, is PEX_EINVAL. pull_up_on_release puts a pull-up on those pins when the claim is released; every other released pin is an input with pulls off. When this is never called, out, set, and sideset pins are driven as outputs |
 
 ### A.16 `lua` -- group 16, v1.0
 
@@ -1953,4 +1975,13 @@ typedef struct { const char *name; pexlua_fn fn; } pexlua_reg_t;
 | `void pexlua_register(lua_State *L, const pexlua_reg_t *fns, uint32_t n)` | `f63d32fc` | 1.0 | adds n functions to the table on top; each call enters the module through the trampoline and holds a reference until collected |
 | `int pexlua_error(lua_State *L, const char *msg)` | `b1415ad5` | 1.0 | raises a Lua error; does not return |
 | `int pexlua_argerror(lua_State *L, int arg, const char *msg)` | `9334d3fb` | 1.0 |  |
+
+### A.17 `ui` -- group 17, v1.0
+
+A module registers one web pane. The entry is a file on the gateway, js/pexui/<name>/index.js, which the page imports and calls register(app) on. The page does not load that directory at startup. The strings are copied out of the module. At most eight panes. ui.added is {id,title,entry,module} and ui.removed is {id}. The websocket op ui.list returns {"ui":[{"id","title","entry","module"}, ...]}. Registration is removed when the module stops, unloads, or faults, and a second removal emits nothing. A Pico build registers the group; other chips do not, so import it weak and check pex_has.
+
+| symbol | FNV-1a | since | |
+|---|---|---|---|
+| `int pex_ui_register(const char *id, const char *title, const char *entry)` | `e750ddcf` | 1.0 | id is 1 to 31 of [A-Za-z0-9_-]. title is 1 to 48 characters and has no control characters. entry is exactly js/pexui/<name>/index.js, and name is that same set, 1 to 32 characters. The same module may register the same id again, which updates the row and emits ui.added. Another module's id is PEX_EEXIST. A full table is PEX_ENOMEM. A bad string is PEX_EINVAL. register(app) must add its window under this same id |
+| `int pex_ui_unregister(const char *id)` | `663cc9a0` | 1.0 | drops this module's row and emits ui.removed. An id this module does not hold is success and emits nothing when the row is absent, or PEX_ENOENT when another module holds it |
 

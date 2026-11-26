@@ -103,6 +103,12 @@ typedef struct {
                                    return address into the image. The trampoline's active count is the
                                    real check; live frames can hold STALE return addresses, so this
                                    safety net gives false refusals and is off by default. */
+    /* After a module actually stops: pex_stop's transition to STOPPED, or
+     * pex_app_exit once the scheduler has cancelled its tasks. Not called
+     * when the module was already stopped or faulted. Unload and a slice
+     * fault use on_unload / on_slice instead. NULL when the host has nothing
+     * to release on stop. */
+    void (*on_stop)(pex_mod_t *m);
 } pex_config_t;
 
 int pex_init(const pex_config_t *cfg);
