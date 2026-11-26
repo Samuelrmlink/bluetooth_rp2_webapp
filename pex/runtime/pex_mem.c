@@ -416,8 +416,40 @@ int pex_pool_stats(pex_mem_stats_t *out) {
 
 /* ---- the mem group (module-facing) ----------------------------------------- */
 void *pex_alloc_long(size_t size) { return pex__alloc((uint32_t)size, 8, pex__current_owner(), 0); }
+
+/* flags 0 -> 8. PEX_MEM_DMA alone -> 32. Otherwise the remaining bits are
+ * one power of two, 8..32768, and that is the alignment. */
+static int align_of(uint32_t flags, uint32_t *align_out) {
+    uint32_t rest = flags & ~PEX_MEM_DMA;
+    if (rest == 0) {
+        *align_out = (flags & PEX_MEM_DMA) ? 32u : 8u;
+        return 0;
+    }
+    if (rest < 8u || rest > 32768u || (rest & (rest - 1u)) != 0) { return -1; }
+    *align_out = rest;
+    return 0;
+}
+
 void *pex_alloc_ex(size_t size, uint32_t flags) {
-    return pex__alloc((uint32_t)size, (flags & PEX_MEM_DMA) ? 32 : 8, pex__current_owner(), 0);
+    uint32_t align;
+    if (align_of(flags, &align)) { return NULL; }
+    return pex__alloc((uint32_t)size, align, pex__current_owner(), 0);
+}
+
+int pex__owned_long(const void *p, uint32_t n, uint8_t owner) {
+    if (!p || !n || !s_base) { return 0; }
+    const uint8_t *q = p;
+    if (q < s_base || q >= s_end) { return 0; }
+    for (uint8_t *b = s_base; b + sizeof(blk_t) <= s_ord;) {
+        blk_t *f = (blk_t *)b;
+        if (!block_ok(f)) { return 0; }
+        uint8_t *next = b + f->size;
+        uint8_t *payload = b + sizeof(blk_t);
+        int live = !(f->flags & (BLK_FREE | BLK_SCRATCH | BLK_SYS)) && f->owner == owner;
+        if (live && q >= payload && q < next && n <= (uint32_t)(next - q)) { return 1; }
+        b = next;
+    }
+    return 0;
 }
 void pex_free(void *p) { pex__free(p); }
 void *pex_alloc_host(size_t size) { return pex__alloc((uint32_t)size, 8, PEX_OWNER_HOST, 0); }

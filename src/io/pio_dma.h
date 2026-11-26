@@ -1,10 +1,12 @@
 #ifndef BTGW_PIO_DMA_H
 #define BTGW_PIO_DMA_H
 /*
- * Paced DMA into a PIO TX FIFO the caller already owns.
+ * Paced DMA for a PIO state machine the caller already owns.
  * pio_dma.c keeps the arm / idle / abort state. The port claims the
- * channel and programs the transfer. The interrupt only acknowledges
- * the channel and starts an armed section. The module hears about it
+ * channel and programs the transfer. A TX interrupt only acknowledges
+ * the channel and starts an armed section. An RX ring wraps in the
+ * caller's buffer; the interrupt samples how far the write pointer
+ * moved and counts half-ring callbacks. The module hears about either
  * from pio_dma_poll, on the main loop.
  */
 #include <stdint.h>
@@ -22,8 +24,16 @@ int pio_dma_arm(int handle, const char *owner, const uint32_t *src, uint32_t nwo
 int pio_dma_idle(int handle, const char *owner);
 /* Abort a color transfer, resync the machine, and shift nwords zeros. */
 int pio_dma_zero(int handle, const char *owner, uint32_t nwords);
-/* Completion runs on the main loop. fn NULL clears it. */
+/* TX completion, or RX half-full, runs on the main loop. fn NULL clears it. */
 int pio_dma_listen(int handle, const char *owner, pio_dma_fn fn, void *arg, void *mod);
+/* Continuous RX into a power-of-two ring (2..8192 words) in the caller's RAM.
+ * buf is aligned to nwords*4 and lies in the caller's range. The gateway
+ * passes the module RW, or the one long-term block that holds buf.
+ * head is a monotonic word count. */
+int pio_dma_rx(int handle, const char *owner, uint32_t *buf, uint32_t nwords,
+               uintptr_t rw, uintptr_t rw_end);
+int pio_dma_rx_head(int handle, const char *owner, uint32_t *head);
+int pio_dma_rx_stop(int handle, const char *owner);
 
 const char *pio_dma_last_error(void);
 

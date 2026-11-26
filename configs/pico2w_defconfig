@@ -10,7 +10,10 @@ CONFIG_LWIP_MEM_SIZE_KB=32
 CONFIG_BT_LE=y
 CONFIG_BT_MAX_LINKS=4
 CONFIG_LUA_ENABLE=y
-CONFIG_LUA_HEAP_KB=100
+# 64 KB, same as the SD images. 100 KB puts __end__ past SRAM: the link
+# reports RAM overflowed, and the heap gap under __end__ has to stay
+# at least 8 KB (tools/run_tests.py, the pico2w build).
+CONFIG_LUA_HEAP_KB=64
 CONFIG_PEX_POOL_KB=64
 CONFIG_NET_TLS_POOL_KB=40
 CONFIG_LUA_HOOK_BUDGET=20000

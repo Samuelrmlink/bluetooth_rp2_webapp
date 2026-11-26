@@ -44,7 +44,7 @@ Shipped defconfigs:
 
 | File | What it turns on |
 |---|---|
-| `pico2w_defconfig` | Wi-Fi, USB-NCM, mDNS, BLE, Lua, OTA. No Ethernet, no SD |
+| `pico2w_defconfig` | Wi-Fi, USB-NCM, mDNS, BLE, Lua, OTA. No Ethernet, no SD. Lua arena 64 KB so the heap gap stays at least 8 KB |
 | `pico2w_eth_defconfig` | `pico2w` plus the W5500 |
 | `pico2w_sd_defconfig` | `pico2w_eth` plus an SD card on SDIO. The image used with the card |
 | `pico2w_sdspi_defconfig` | The same card on SPI |

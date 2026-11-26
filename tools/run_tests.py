@@ -750,13 +750,22 @@ def t_pio_res():
     groups = [g for g in api["groups"] if g.get("name") == "pio"]
     if len(groups) != 1 or groups[0].get("id") != 15:
         return False, "pex/host_api.json needs one pio group, id 15"
-    if groups[0].get("minor") != 2:
-        return False, "pio group minor is 2"
+    if groups[0].get("minor") != 4:
+        return False, "pio group minor is 4"
     names = {f["name"] for f in groups[0].get("functions", [])}
     for need in ("pex_pio_dma_tx", "pex_pio_dma_arm", "pex_pio_dma_idle",
-                 "pex_pio_dma_zero", "pex_pio_dma_listen"):
+                 "pex_pio_dma_zero", "pex_pio_dma_listen",
+                 "pex_pio_dma_rx", "pex_pio_dma_rx_head", "pex_pio_dma_rx_stop",
+                 "pex_pio_pins"):
         if need not in names:
             return False, "pio group is missing " + need
+    ui = [g for g in api["groups"] if g.get("name") == "ui"]
+    if len(ui) != 1 or ui[0].get("id") != 17 or ui[0].get("major") != 1 or ui[0].get("minor") != 0:
+        return False, "pex/host_api.json needs one ui group, id 17, v1.0"
+    uinames = {f["name"] for f in ui[0].get("functions", [])}
+    for need in ("pex_ui_register", "pex_ui_unregister"):
+        if need not in uinames:
+            return False, "ui group is missing " + need
     text = open(os.path.join(ROOT, "src/pex/pex_gw_pio.c")).read()
     if "printf(" in text:
         return False, "pex_gw_pio.c prints; the ledger already logs the one line"
@@ -764,6 +773,27 @@ def t_pio_res():
                    ["test/host/pio_res_test.c", "test/host/pio_port_fake.c",
                     "src/io/pio_res.c", "src/io/pio_dma.c"],
                    "btgw_pio_res", defs="")
+
+def t_pex_mem_align():
+    """pex_alloc_ex(size, PEX_MEM_DMA | align) up to 32 KB, and the span a
+    PIO RX ring may use. Scratch and another module's block are not it."""
+    d = f"{BUILD_PREFIX}pexmem"
+    os.makedirs(d, exist_ok=True)
+    rc, out = sh(f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h && "
+                 f"gcc -O1 -Wall -Wextra -Werror -Ipex/runtime -Ipex/sdk/include -I{d} "
+                 f"pex/test/unit/pex_mem_align.c pex/runtime/pex_mem.c -o {d}/pex_mem_align && "
+                 f"{d}/pex_mem_align")
+    if rc:
+        bad = [l for l in out.splitlines() if l.startswith("FAIL") or "error:" in l]
+        return False, (bad[-1] if bad else (out.strip().splitlines() or ["failed"])[-1])[:140]
+    last = [l for l in out.splitlines() if "checks" in l]
+    return True, (last[-1] if last else "ok")[:80]
+
+def t_pex_ui():
+    """A PEX pane table: safe ids and paths, one owner, the ui.list shape."""
+    return _host_c("pex_ui",
+                   ["test/host/pex_ui_test.c", "src/pex/pex_ui_tab.c", "src/api/json_escape.c"],
+                   "btgw_pex_ui", defs="")
 
 def t_ws_link():
     """Websocket file chunks leave a reserve for telemetry. A 2 MiB transfer
@@ -1211,7 +1241,26 @@ def t_w5500_pins_reserved():
 # building into, and wiping, each other's directories.
 BUILD_PREFIX = os.environ.get("BTGW_BUILD_PREFIX", "/tmp/btgw_")
 
-def build(cfg):
+# SRAM ends at __HeapLimit. The linker only reserves a 2 KB heap spacer, so a
+# link can succeed with almost no malloc room. Classic's radio malloc, and
+# this image's own C heap, need 8 KB between __end__ and __HeapLimit.
+RAM_GAP_FLOOR = 8192
+
+def elf_heap_gap(elf):
+    nm = os.path.expanduser("~/.pico-sdk/toolchain/15_2_Rel1/bin/arm-none-eabi-nm")
+    rc, out = sh(f"{nm} {elf}")
+    if rc:
+        return None
+    syms = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[-1] in ("__end__", "__HeapLimit"):
+            syms[parts[-1]] = int(parts[0], 16)
+    if "__end__" not in syms or "__HeapLimit" not in syms:
+        return None
+    return syms["__HeapLimit"] - syms["__end__"]
+
+def build(cfg, min_gap=0):
     def fn():
         bdir = f"{BUILD_PREFIX}{cfg}"
         env = ('PICO_SDK_PATH=$HOME/.pico-sdk/sdk/2.3.0 '
@@ -1222,11 +1271,21 @@ def build(cfg):
         if rc: return False, out.strip().splitlines()[-1] if out.strip() else "configure failed"
         rc, out = sh(f"{env} cmake --build {bdir}")
         if rc:
-            errs = [l for l in out.splitlines() if "error:" in l]
-            return False, errs[0][:100] if errs else "build failed"
-        rc, sz = sh(f"{os.path.expanduser('~/.pico-sdk/toolchain/15_2_Rel1')}/bin/arm-none-eabi-size {bdir}/btgw.elf")
+            bad = [l for l in out.splitlines() if "error:" in l or "overflowed" in l]
+            return False, (bad[-1] if bad else "build failed")[:140]
+        size = os.path.expanduser("~/.pico-sdk/toolchain/15_2_Rel1/bin/arm-none-eabi-size")
+        rc, sz = sh(f"{size} {bdir}/btgw.elf")
         last = sz.strip().splitlines()[-1].split()
-        return True, f"{last[0]} text / {last[2]} bss"
+        detail = f"{last[0]} text / {last[2]} bss"
+        gap = elf_heap_gap(f"{bdir}/btgw.elf")
+        if gap is None:
+            if min_gap:
+                return False, "no __end__ or __HeapLimit in the elf"
+            return True, detail
+        detail += f", heap gap {gap}"
+        if min_gap and gap < min_gap:
+            return False, f"heap gap {gap} is under {min_gap}"
+        return True, detail
     return fn
 
 def t_w5500_symbols():
@@ -1620,6 +1679,8 @@ def main():
     step(0, "websocket file chunks leave room for telemetry", t_ws_link)
     step(0, "peer forward envelope is one hop", t_peer_fwd_msg)
     step(0, "PIO claim ledger shadows instruction words", t_pio_res)
+    step(0, "PEX pane table copies strings and emits ui.added", t_pex_ui)
+    step(0, "PEX pool alignment for a PIO RX ring", t_pex_mem_align)
     step(0, "batch tar and delete path lists", t_fs_batch)
     step(0, "file module on the SD card: binding -> jobs -> worker -> FatFs", t_lfile_sd)
     step(0, "HTTP client: response parser, URLs, redirects", t_httpc_parse)
@@ -1667,7 +1728,11 @@ def main():
         # Both configs, because a compile gate that is never exercised rots:
         # a module that only ever builds with its neighbours enabled is a
         # module that will not build when you need it off.
-        step(1, "build pico2w (everything)", build("pico2w"))
+        # pico2w_defconfig is the Wi-Fi image for the PE128128 board. The gap
+        # check is what keeps a later static-RAM add from linking with no
+        # malloc room. 8 KB is the floor in include/btstack_config.h.
+        step(1, "build pico2w_defconfig (Wi-Fi image, heap gap at least 8 KB)",
+             build("pico2w", min_gap=RAM_GAP_FLOOR))
         step(1, "build pico2w_minimal (no wifi/lua/io/anker)", build("pico2w_minimal"))
         # The combination neither of the other two reaches: Lua present, the
         # device codec absent. Without it the #if in lbind.c that skips

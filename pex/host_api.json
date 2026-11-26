@@ -211,7 +211,7 @@
       "name": "mem",
       "id": 3,
       "major": 1,
-      "minor": 0,
+      "minor": 1,
       "doc": "lifetime-separated memory (spec 7.2): long-term from the top of the PEX pool, LIFO scratch arenas from the bottom, fixed-size pools; all of a module's long-term blocks are freed at unload",
       "types": [
         "typedef struct pex_arena pex_arena_t;",
@@ -235,7 +235,7 @@
         {
           "name": "pex_alloc_ex",
           "proto": "void *pex_alloc_ex(size_t size, uint32_t flags)",
-          "doc": "PEX_MEM_DMA: 32-byte aligned, never scratch"
+          "doc": "Long-term, never scratch. flags 0 is 8-byte aligned. PEX_MEM_DMA alone is 32-byte aligned. Since mem 1.1, OR PEX_MEM_DMA with one power of two from 8 to 32768 to ask for that alignment: a 16 KB ring is pex_alloc_ex(16384, PEX_MEM_DMA | 16384). The pool may insert up to one alignment of padding in front of the block. Any other bit, or an alignment outside that range, returns NULL. Unload frees the block after DMA has been aborted. pex_pio_dma_rx accepts the pointer"
         },
         {
           "name": "pex_free",
@@ -1177,8 +1177,8 @@
       "name": "pio",
       "id": 15,
       "major": 1,
-      "minor": 2,
-      "doc": "RP2040/RP2350 PIO claim ledger. Instruction words are shadowed here because INSTR_MEM is write-only. A Pico build registers it; other chips do not, so import it weak and check pex_has. A refusal returns a negative PEX_E* and the ledger prints one console line. This wrapper does not print another. pex_pio_load places a program in a free gap and will not rewrite a program that is already loaded. A protected program (the CYW43439 bus) cannot be released or reconfigured, and its block keeps its GPIO base. A module cannot mark its own program protected. Group 1.2 feeds a machine the caller owns from a buffer in that module's RAM. The module does not name a DMA channel. A protected machine is refused. At most four module channels. The completion callback runs on the main loop.",
+      "minor": 4,
+      "doc": "RP2040/RP2350 PIO claim ledger. Instruction words are shadowed here because INSTR_MEM is write-only. A Pico build registers it; other chips do not, so import it weak and check pex_has. A refusal returns a negative PEX_E* and the ledger prints one console line. This wrapper does not print another. pex_pio_load places a program in a free gap and will not rewrite a program that is already loaded. A protected program (the CYW43439 bus) cannot be released or reconfigured, and its block keeps its GPIO base. A module cannot mark its own program protected. Group 1.2 feeds a machine the caller owns from a buffer in that module's RAM. The module does not name a DMA channel. A protected machine is refused. At most four module channels. The completion callback runs on the main loop. Group 1.3 adds a continuous RX ring in that same RAM and an open-drain pin setup. The ring is a power of two, 2 to 8192 words, aligned to its own byte length. On RP2350 the channel self-triggers every half ring and the write address wraps; RP2040 re-arms that half from the DMA interrupt. pex_pio_dma_rx_head is a monotonic word count. A sample that covers a whole ring or more under-counts, so drain before the ring fills. pex_pio_dma_listen is the half-full callback while a ring runs, and the TX completion callback otherwise. pex_pio_pins sets direction and pulls before the machine drives. Masks are GPIO numbers (bit i is GP i, GP0-GP31 only), not indexes into the claim. Without that call, out/set/sideset pins are outputs, which a WS2812 program needs. A stop, unload, or fault aborts the module's DMA. Group 1.4 also accepts a ring allocated with pex_alloc_ex. The loader still aligns a module's RW to 8 bytes, so a ring longer than two words is that allocation, not a static buffer.",
       "types": [
         "typedef struct {",
         "    int32_t gpio_base;       /* -1 until a machine sets it, else 0 or 16 */",
@@ -1217,7 +1217,14 @@
         "#define PEX_PIO_JOIN_NONE 0u",
         "#define PEX_PIO_JOIN_TX   1u",
         "#define PEX_PIO_JOIN_RX   2u",
-        "typedef void (*pex_pio_dma_fn)(void *arg);"
+        "typedef void (*pex_pio_dma_fn)(void *arg);",
+        "typedef struct {",
+        "    uint32_t pindirs_init;       /* GPIO number bit: 1 = output. 0 leaves that pin an input */",
+        "    uint32_t pull_up_mask;",
+        "    uint32_t pull_down_mask;",
+        "    uint32_t pull_none_mask;",
+        "    uint32_t pull_up_on_release; /* pull-up when the claim is released. Others: input, pulls off */",
+        "} pex_pio_pins_cfg_t;"
       ],
       "functions": [
         {
@@ -1307,7 +1314,7 @@
           "name": "pex_pio_dma_idle",
           "proto": "int pex_pio_dma_idle(int handle)",
           "since": 2,
-          "doc": "1 when nothing is running and nothing is armed on this handle"
+          "doc": "1 when nothing is running and nothing is armed on this handle. A running RX ring is not idle. After pex_pio_dma_rx_stop the handle is idle and head still returns the frozen count"
         },
         {
           "name": "pex_pio_dma_zero",
@@ -1319,7 +1326,31 @@
           "name": "pex_pio_dma_listen",
           "proto": "int pex_pio_dma_listen(int handle, pex_pio_dma_fn fn, void *arg)",
           "since": 2,
-          "doc": "one completion callback for this handle. The DMA interrupt does not enter the module. The callback runs on the main loop, once per finished section, including a section that started an armed buffer. fn NULL clears it"
+          "doc": "one callback for this handle. While a TX section runs, it fires on the main loop once per finished section, including a section that started an armed buffer. While an RX ring runs, it fires once per half ring; a late poll can deliver more than one. The DMA interrupt does not enter the module. fn NULL clears it"
+        },
+        {
+          "name": "pex_pio_dma_rx",
+          "proto": "int pex_pio_dma_rx(int handle, uint32_t *buf, uint32_t nwords)",
+          "since": 3,
+          "doc": "continuous read of this machine's RX FIFO into buf. nwords is a power of two from 2 to 8192. buf is 32-bit words aligned to nwords*4 bytes, and the whole ring must fit in one place: this module's RW, or one long-term block from pex_alloc_ex (group 1.4). Scratch and another module's block are refused. The channel wraps. PEX_EBUSY when a TX transfer or an RX ring is already running on this handle. PEX_ENOMEM when four module channels are taken or the chip has none free. A protected machine is refused. On RP2350 the count self-triggers every half ring. RP2040 re-arms that half from the DMA interrupt. Stop, unload, and fault abort it"
+        },
+        {
+          "name": "pex_pio_dma_rx_head",
+          "proto": "int pex_pio_dma_rx_head(int handle, uint32_t *head)",
+          "since": 3,
+          "doc": "monotonic count of words stored in the ring. The module's fill is head minus the tail it has consumed. More than nwords unread is an overrun, which the module detects. The count wraps at 2^32. A sample that spans a whole ring or more under-counts. After stop, the last sample stays. PEX_EINVAL when this handle has no ring"
+        },
+        {
+          "name": "pex_pio_dma_rx_stop",
+          "proto": "int pex_pio_dma_rx_stop(int handle)",
+          "since": 3,
+          "doc": "stop the ring, sample the head once more, and release the DMA channel. A later head call returns that frozen count. Stopping again is success. The count is dropped when the handle is released, the module stops or unloads, or a TX transfer reuses the handle"
+        },
+        {
+          "name": "pex_pio_pins",
+          "proto": "int pex_pio_pins(int handle, const pex_pio_pins_cfg_t *cfg)",
+          "since": 3,
+          "doc": "direction and pulls for this claim. Call it before pex_pio_enable. A later pex_pio_init applies the same masks. Calling it again after init applies them at once and re-runs state-machine init, which resets the program counter. Masks use GPIO numbers: bit i is GP i, and only GP0-GP31 can be named. A 1 in pindirs_init makes that out, set, or sideset pin an output; a 0 leaves it an input. Pull masks apply to any claimed pin, and a claimed pin in no pull mask has its pulls turned off (that clears the RP2350 pad's reset pull-down). Two pull masks on one pin, or a set bit outside the claim, is PEX_EINVAL. pull_up_on_release puts a pull-up on those pins when the claim is released; every other released pin is an input with pulls off. When this is never called, out, set, and sideset pins are driven as outputs"
         }
       ]
     },
@@ -1450,6 +1481,25 @@
         {
           "name": "pexlua_argerror",
           "proto": "int pexlua_argerror(lua_State *L, int arg, const char *msg)"
+        }
+      ]
+    },
+    {
+      "name": "ui",
+      "id": 17,
+      "major": 1,
+      "minor": 0,
+      "doc": "A module registers one web pane. The entry is a file on the gateway, js/pexui/<name>/index.js, which the page imports and calls register(app) on. The page does not load that directory at startup. The strings are copied out of the module. At most eight panes. ui.added is {id,title,entry,module} and ui.removed is {id}. The websocket op ui.list returns {\"ui\":[{\"id\",\"title\",\"entry\",\"module\"}, ...]}. Registration is removed when the module stops, unloads, or faults, and a second removal emits nothing. A Pico build registers the group; other chips do not, so import it weak and check pex_has.",
+      "functions": [
+        {
+          "name": "pex_ui_register",
+          "proto": "int pex_ui_register(const char *id, const char *title, const char *entry)",
+          "doc": "id is 1 to 31 of [A-Za-z0-9_-]. title is 1 to 48 characters and has no control characters. entry is exactly js/pexui/<name>/index.js, and name is that same set, 1 to 32 characters. The same module may register the same id again, which updates the row and emits ui.added. Another module's id is PEX_EEXIST. A full table is PEX_ENOMEM. A bad string is PEX_EINVAL. register(app) must add its window under this same id"
+        },
+        {
+          "name": "pex_ui_unregister",
+          "proto": "int pex_ui_unregister(const char *id)",
+          "doc": "drops this module's row and emits ui.removed. An id this module does not hold is success and emits nothing when the row is absent, or PEX_ENOENT when another module holds it"
         }
       ]
     }

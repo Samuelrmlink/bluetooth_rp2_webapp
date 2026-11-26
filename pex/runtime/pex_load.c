@@ -847,7 +847,10 @@ int pex_stop(pex_mod_t *m) {
     if (m->tasks == 0 && m->state != PEX_ST_RUNNING) { return PEX_OK; }
     if (m->state != PEX_ST_FAULTED && m->entry) { pex_entry(m, PEX_APP_STOP, NULL); }
     uint32_t n = pex__sched_cancel_owner(m);
-    if (m->state != PEX_ST_FAULTED) { m->state = PEX_ST_STOPPED; }
+    if (m->state != PEX_ST_FAULTED) {
+        m->state = PEX_ST_STOPPED;
+        if (pex__cfg.on_stop) { pex__cfg.on_stop(m); }
+    }
     pex__logf(PEX_LOG_INFO, "pex: stopped %s%s", m->name, n ? " (cancelled its remaining tasks)" : "");
     return PEX_OK;
 }

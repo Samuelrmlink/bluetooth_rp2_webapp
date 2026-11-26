@@ -1,5 +1,5 @@
 /*
- * Arm / idle / abort for a paced PIO TX feed.
+ * Arm / idle / abort for a paced PIO feed, TX or a continuous RX ring.
  * The port owns the DMA registers. A refusal prints one line here.
  * Success prints nothing. The PEX wrapper does not print another.
  */
@@ -32,6 +32,13 @@ typedef struct {
     pio_dma_fn fn;
     void *arg;
     void *mod;
+    uint8_t rx;
+    uint8_t rx_stopped;
+    uint32_t *rx_buf;
+    uint32_t rx_nwords;
+    uint32_t rx_head;
+    uint32_t rx_last_off;
+    uint32_t rx_halves;
 } slot_t;
 
 static slot_t s_slot[SLOTS];
@@ -80,17 +87,43 @@ static int length_ok(const char *owner, uint32_t nwords) {
 }
 
 static int range_ok(const char *owner, const uint32_t *src, uint32_t nwords,
-                    uintptr_t rw, uintptr_t rw_end) {
-    if (!src) { return fail(PIO_EINVAL, owner, "dma source is missing"); }
+                    uintptr_t rw, uintptr_t rw_end, const char *what) {
+    if (!src) { return fail(PIO_EINVAL, owner, "%s is missing", what); }
     uintptr_t p = (uintptr_t)src;
     if ((p & 3u) != 0) {
-        return fail(PIO_EINVAL, owner, "dma source is outside module memory");
+        return fail(PIO_EINVAL, owner, "%s is outside module memory", what);
     }
     uint64_t bytes = (uint64_t)nwords * 4u;
     if (rw_end < rw || p < rw || (uint64_t)(p - rw) + bytes > (uint64_t)(rw_end - rw)) {
-        return fail(PIO_EINVAL, owner, "dma source is outside module memory");
+        return fail(PIO_EINVAL, owner, "%s is outside module memory", what);
     }
     return PIO_OK;
+}
+
+static void clear_rx(slot_t *s) {
+    s->rx = 0;
+    s->rx_stopped = 0;
+    s->rx_buf = NULL;
+    s->rx_nwords = 0;
+    s->rx_head = 0;
+    s->rx_last_off = 0;
+    s->rx_halves = 0;
+}
+
+/* The write pointer wraps inside the ring. One sample that covers a whole
+ * ring or more looks like no movement and under-counts. The half-ring IRQ
+ * keeps samples inside one ring when the buffer is larger than the IRQ delay. */
+static void sample_head(slot_t *s) {
+    if (!s->rx || s->ch < 0 || !s->rx_buf || s->rx_nwords < 2) { return; }
+    uintptr_t addr = pio_port_dma_write_addr(s->ch);
+    uintptr_t base = (uintptr_t)s->rx_buf;
+    uintptr_t bytes = (uintptr_t)s->rx_nwords * 4u;
+    if (!addr || addr < base || addr >= base + bytes) { return; }
+    uint32_t off = (uint32_t)((addr - base) / 4u);
+    if (off >= s->rx_nwords) { return; }
+    if (off < s->rx_last_off) { s->rx_head += s->rx_nwords - s->rx_last_off + off; }
+    else { s->rx_head += off - s->rx_last_off; }
+    s->rx_last_off = off;
 }
 
 /* Owner and protected checks already printed when they fail.
@@ -155,7 +188,7 @@ int pio_dma_tx(int handle, const char *owner, const uint32_t *src, uint32_t nwor
                uintptr_t rw, uintptr_t rw_end) {
     int nrc = length_ok(owner, nwords);
     if (nrc < 0) { return nrc; }
-    int rrc = range_ok(owner, src, nwords, rw, rw_end);
+    int rrc = range_ok(owner, src, nwords, rw, rw_end, "dma source");
     if (rrc < 0) { return rrc; }
     slot_t *s = NULL;
     int created = 0;
@@ -168,6 +201,7 @@ int pio_dma_tx(int handle, const char *owner, const uint32_t *src, uint32_t nwor
         drop_new(s, created);
         return fail(PIO_EBUSY, owner, "dma busy on pio%d", block);
     }
+    if (s->rx) { clear_rx(s); }
     if (ensure_ch(s) < 0) {
         pio_port_unlock(key);
         drop_new(s, created);
@@ -188,13 +222,20 @@ int pio_dma_arm(int handle, const char *owner, const uint32_t *src, uint32_t nwo
                 uintptr_t rw, uintptr_t rw_end) {
     int nrc = length_ok(owner, nwords);
     if (nrc < 0) { return nrc; }
-    int rrc = range_ok(owner, src, nwords, rw, rw_end);
+    int rrc = range_ok(owner, src, nwords, rw, rw_end, "dma source");
     if (rrc < 0) { return rrc; }
     slot_t *s = NULL;
     int created = 0;
     int rc = open_slot(handle, owner, &s, &created);
     if (rc < 0) { return rc; }
     uint32_t key = pio_port_lock();
+    if (s->rx && s->running) {
+        int block = s->block;
+        pio_port_unlock(key);
+        drop_new(s, created);
+        return fail(PIO_EBUSY, owner, "dma busy on pio%d", block);
+    }
+    if (s->rx) { clear_rx(s); }
     if (s->armed) {
         int block = s->block;
         pio_port_unlock(key);
@@ -251,6 +292,7 @@ int pio_dma_zero(int handle, const char *owner, uint32_t nwords) {
     s->armed_n = 0;
     s->running = 0;
     s->pending = 0;
+    clear_rx(s);
     int block = s->block;
     int sm = s->sm;
     int pc = s->pc;
@@ -310,10 +352,109 @@ void pio_dma_abort_owner(const char *owner) {
     pio_port_unlock(key);
 }
 
+int pio_dma_rx(int handle, const char *owner, uint32_t *buf, uint32_t nwords,
+               uintptr_t rw, uintptr_t rw_end) {
+    if (nwords < 2 || nwords > 8192u || (nwords & (nwords - 1u)) != 0) {
+        return fail(PIO_EINVAL, owner, "dma ring length %u is not a power of two from 2 to 8192", nwords);
+    }
+    uintptr_t bytes = (uintptr_t)nwords * 4u;
+    if (!buf || ((uintptr_t)buf & (bytes - 1u)) != 0) {
+        return fail(PIO_EINVAL, owner, "dma ring is not aligned");
+    }
+    int rrc = range_ok(owner, buf, nwords, rw, rw_end, "dma ring");
+    if (rrc < 0) { return rrc; }
+    slot_t *s = NULL;
+    int created = 0;
+    int rc = open_slot(handle, owner, &s, &created);
+    if (rc < 0) { return rc; }
+    uint32_t key = pio_port_lock();
+    if (s->running || s->armed) {
+        int block = s->block;
+        pio_port_unlock(key);
+        drop_new(s, created);
+        return fail(PIO_EBUSY, owner, "dma busy on pio%d", block);
+    }
+    if (ensure_ch(s) < 0) {
+        pio_port_unlock(key);
+        drop_new(s, created);
+        return fail(PIO_ENOMEM, owner, "no free dma channel");
+    }
+    clear_rx(s);
+    s->rx = 1;
+    s->rx_buf = buf;
+    s->rx_nwords = nwords;
+    if (pio_port_dma_rx_start(s->ch, s->block, s->sm, buf, nwords) != 0) {
+        int block = s->block;
+        int sm = s->sm;
+        s->rx = 0;
+        s->rx_buf = NULL;
+        pio_port_unlock(key);
+        drop_new(s, created);
+        return fail(PIO_ENOMEM, owner, "dma did not start on pio%d sm%d", block, sm);
+    }
+    s->running = 1;
+    pio_port_unlock(key);
+    return PIO_OK;
+}
+
+int pio_dma_rx_head(int handle, const char *owner, uint32_t *head) {
+    clear_err();
+    if (!head) { return fail(PIO_EINVAL, owner, "dma head is missing"); }
+    int rc = pio_res_check(handle, owner);
+    if (rc < 0) { return rc; }
+    uint32_t key = pio_port_lock();
+    slot_t *s = find_handle(handle);
+    if (!s || !s->rx) {
+        pio_port_unlock(key);
+        return fail(PIO_EINVAL, owner, "no dma ring");
+    }
+    if (s->running && s->ch >= 0) { sample_head(s); }
+    *head = s->rx_head;
+    pio_port_unlock(key);
+    return PIO_OK;
+}
+
+int pio_dma_rx_stop(int handle, const char *owner) {
+    clear_err();
+    int rc = pio_res_check(handle, owner);
+    if (rc < 0) { return rc; }
+    uint32_t key = pio_port_lock();
+    slot_t *s = find_handle(handle);
+    if (!s || !s->rx) {
+        pio_port_unlock(key);
+        return fail(PIO_EINVAL, owner, "no dma ring");
+    }
+    if (s->running && s->ch >= 0) { sample_head(s); }
+    if (s->ch >= 0) {
+        pio_port_dma_abort(s->ch);
+        pio_port_dma_ack(s->ch);
+        pio_port_dma_unclaim(s->ch);
+        s->ch = -1;
+    }
+    s->running = 0;
+    s->armed = NULL;
+    s->armed_n = 0;
+    s->pending = 0;
+    s->rx_stopped = 1;
+    pio_port_unlock(key);
+    return PIO_OK;
+}
+
 void pio_dma_hw_done(int ch) {
     uint32_t key = pio_port_lock();
     slot_t *s = find_ch(ch);
     if (!s || !s->running) { pio_port_unlock(key); return; }
+    if (s->rx) {
+        sample_head(s);
+        uint32_t half = s->rx_nwords >> 1;
+        uint32_t halves = half ? s->rx_head / half : 0;
+        uint32_t delta = halves >= s->rx_halves ? halves - s->rx_halves : 0;
+        s->rx_halves = halves;
+        if (delta > (uint32_t)(255u - s->pending)) { delta = (uint32_t)(255u - s->pending); }
+        s->pending = (uint8_t)(s->pending + delta);
+        pio_port_unlock(key);
+        return;
+    }
     s->running = 0;
     if (s->armed && s->armed_n) {
         const uint32_t *src = s->armed;

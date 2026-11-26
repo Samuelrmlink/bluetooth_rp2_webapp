@@ -65,6 +65,15 @@ typedef struct {
                               * Bits 23:8 are the integer, bits 7:0 the fraction. */
 } pio_res_cfg_t;
 
+/* GPIO-number masks. Bit i is GP i. Only GP0-GP31 can be named. */
+typedef struct {
+    uint32_t pindirs_init;
+    uint32_t pull_up_mask;
+    uint32_t pull_down_mask;
+    uint32_t pull_none_mask;
+    uint32_t pull_up_on_release;
+} pio_res_pins_t;
+
 typedef void (*pio_res_irq_fn)(void *arg);
 
 /* *n is how many blocks the chip has. The array receives min(cap, *n). */
@@ -95,6 +104,9 @@ int pio_res_load(const char *owner, const uint8_t *pins, size_t npins,
                  const uint16_t *words, size_t nwords, uint32_t flags);
 int pio_res_program(int handle, const uint16_t *words, size_t nwords);
 int pio_res_init(int handle, const pio_res_cfg_t *cfg);
+/* Stored on the claim and applied by init. After init, applied immediately.
+ * A set bit that is not in the claim, or two pull masks on one pin, is EINVAL. */
+int pio_res_pins(int handle, const pio_res_pins_t *cfg);
 int pio_res_enable(int handle, int on);
 int pio_res_put(int handle, uint32_t word);          /* PIO_EAGAIN when full */
 int pio_res_get(int handle, uint32_t *word);         /* PIO_EAGAIN when empty */

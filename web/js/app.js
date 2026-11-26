@@ -29,6 +29,7 @@ import { HelpModal } from './modals/help.js';
 import { readLayoutStore, writeLayoutStore, readPrefs, writePrefs } from './prefs.js';
 import { BUILTIN_WINDOWS, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions } from './extensions.js';
+import { startUiHost } from './uihost.js';
 import { createRegistry, loadFolderLaunchers, normalizeLauncher } from './launchers.js';
 import { SETTINGS_SECTIONS } from './settings/index.js';
 import { GattLog } from './gattlog.js';
@@ -122,6 +123,9 @@ class App {
     // Windows from other projects, uploaded to js/ext/ on the gateway
     // (extensions.js). The same promise for anyone who waits on them.
     this.extensions = loadExtensions(this);
+    // PEX panes (js/pexui/), loaded when a module registers and removed when
+    // it stops. Not part of the js/ext startup scan.
+    this.pexUi = startUiHost(this);
     // Toolbar links to other web apps (launchers.js): a manifest under
     // apps/ or sd/apps/, or addLauncher from code already on this page.
     this._launchers = createRegistry();

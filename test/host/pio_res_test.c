@@ -13,6 +13,12 @@ int pio_port_fake_dma_last(void);
 const uint32_t *pio_port_fake_dma_src(int ch);
 int pio_port_fake_dma_inc(int ch);
 int pio_port_fake_dma_active(int ch);
+void pio_port_fake_dma_rx_advance(int ch, uint32_t words);
+int pio_port_fake_pin_func(int pin);
+int pio_port_fake_pin_dir(int pin);
+int pio_port_fake_pin_pull(int pin);
+int pio_port_fake_pin_ever_out(int pin);
+int pio_port_fake_forced_outputs(void);
 void pio_port_fake_drop_instr(void);
 int pio_port_fake_dropped(void);
 uint16_t pio_port_fake_mem(int block, int offset);
@@ -552,6 +558,153 @@ static void test_dma(void) {
     pio_res_release(idle_h);
 }
 
+static uint32_t ring8[8] __attribute__((aligned(32)));
+static uint32_t rings2[4][2] __attribute__((aligned(8)));
+
+static int dma_rx(int handle, const char *owner, uint32_t *buf, uint32_t n) {
+    return pio_dma_rx(handle, owner, buf, n, (uintptr_t)buf, (uintptr_t)(buf + n));
+}
+
+static void test_dma_rx(void) {
+    drop_hw();
+    release_all();
+    for (int h = 1; h <= 12; h++) { pio_dma_abort(h); }
+    uint16_t prog[4] = { 0x6321, 0x1223, 0x1200, 0xa242 };
+    uint8_t pin = 21;
+    int h = pio_res_load("ws", &pin, 1, prog, 4, 0);
+    expect(h > 0, "rx machine loads");
+    uint32_t head = 99;
+    expect(pio_dma_rx_head(h, "ws", &head) == PIO_EINVAL &&
+           strstr(pio_dma_last_error(), "no dma ring") != NULL,
+           "head before a ring is refused");
+    expect(dma_rx(h, "ws", ring8, 6) == PIO_EINVAL &&
+           strstr(pio_dma_last_error(), "power of two") != NULL,
+           "a ring that is not a power of two is refused");
+    expect(dma_rx(h, "ws", ring8, 1) == PIO_EINVAL, "a one-word ring is refused");
+    expect(dma_rx(h, "ws", ring8 + 1, 8) == PIO_EINVAL &&
+           strstr(pio_dma_last_error(), "not aligned") != NULL,
+           "a misaligned ring is refused");
+    expect(pio_dma_rx(h, "ws", ring8, 8, (uintptr_t)ring8 + 64, (uintptr_t)ring8 + 128) == PIO_EINVAL &&
+           strstr(pio_dma_last_error(), "outside module memory") != NULL,
+           "a ring outside the module is refused");
+
+    s_dma_hits = 0;
+    expect(pio_dma_listen(h, "ws", on_dma, 0, 0) == PIO_OK, "rx listen records a callback");
+    int starts = pio_port_fake_dma_starts();
+    expect(dma_rx(h, "ws", ring8, 8) == PIO_OK, "rx ring starts");
+    expect(pio_dma_idle(h, "ws") == 0, "a running ring is not idle");
+    expect(pio_port_fake_dma_starts() == starts + 1, "rx starts one channel");
+    int ch = pio_port_fake_dma_last();
+    uint32_t word = 1;
+    expect(dma_tx(h, "ws", &word, 1) == PIO_EBUSY, "tx while a ring runs is refused");
+    expect(pio_dma_rx_head(h, "ws", &head) == PIO_OK && head == 0, "a fresh ring has written nothing");
+    pio_port_fake_dma_rx_advance(ch, 4);
+    pio_dma_hw_done(ch);
+    expect(pio_dma_rx_head(h, "ws", &head) == PIO_OK && head == 4, "half a ring is four words");
+    pio_dma_poll(deliver_dma);
+    expect(s_dma_hits == 1, "half-full runs the listen callback");
+    pio_port_fake_dma_rx_advance(ch, 4);
+    pio_dma_hw_done(ch);
+    expect(pio_dma_rx_head(h, "ws", &head) == PIO_OK && head == 8, "the write pointer wrapped once");
+    pio_dma_poll(deliver_dma);
+    expect(s_dma_hits == 2, "the second half is delivered too");
+    pio_port_fake_dma_rx_advance(ch, 1);
+    expect(pio_dma_rx_head(h, "ws", &head) == PIO_OK && head == 9, "head samples between interrupts");
+    expect(pio_dma_rx_stop(h, "ws") == PIO_OK, "stop freezes the ring");
+    expect(pio_dma_rx_stop(h, "ws") == PIO_OK, "stopping again is success");
+    expect(pio_dma_idle(h, "ws") == 1, "a stopped ring is idle");
+    pio_port_fake_dma_rx_advance(ch, 4);
+    expect(pio_dma_rx_head(h, "ws", &head) == PIO_OK && head == 9, "the frozen head ignores later writes");
+    expect(pio_port_fake_dma_active(ch) == 0, "stop released the channel");
+
+    expect(dma_tx(h, "ws", &word, 1) == PIO_OK, "tx can reuse a stopped ring");
+    expect(pio_dma_rx_head(h, "ws", &head) == PIO_EINVAL, "tx clears the frozen ring");
+    pio_dma_abort(h);
+    pio_res_release(h);
+
+    uint8_t pins[4] = { 16, 17, 18, 19 };
+    int handles[4];
+    int got = 0;
+    for (int i = 0; i < 4; i++) {
+        handles[i] = pio_res_load("many", &pins[i], 1, prog, 4, 0);
+        if (handles[i] > 0 && dma_rx(handles[i], "many", rings2[i], 2) == PIO_OK) { got++; }
+    }
+    expect(got == 4, "four rx rings start");
+    pin = 15;
+    int fifth = pio_res_load("many", &pin, 1, prog, 4, 0);
+    expect(fifth > 0 && dma_rx(fifth, "many", ring8, 8) == PIO_ENOMEM &&
+           strstr(pio_dma_last_error(), "limited to 4") != NULL,
+           "a fifth ring is refused");
+    pio_dma_abort_owner("many");
+    expect(handles[0] > 0 && pio_dma_rx_head(handles[0], "many", &head) == PIO_EINVAL,
+           "aborting the owner drops the ring");
+    for (int i = 0; i < 4; i++) { if (handles[i] > 0) { pio_res_release(handles[i]); } }
+    if (fifth > 0) { pio_res_release(fifth); }
+}
+
+static void test_open_drain(void) {
+    release_all();
+    int forced = pio_port_fake_forced_outputs();
+    uint8_t one = 7;
+    uint16_t w = 0;
+    int plain = pio_res_load("ws", &one, 1, &w, 1, 0);
+    pio_res_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.out_base = 7;
+    cfg.out_count = 1;
+    cfg.in_base = -1;
+    cfg.jmp_pin = -1;
+    expect(plain > 0 && pio_res_init(plain, &cfg) == PIO_OK, "init without pins still runs");
+    expect(pio_port_fake_forced_outputs() == forced + 1 && pio_port_fake_pin_ever_out(7) == 1,
+           "the default still forces the output");
+    pio_res_release(plain);
+    expect(pio_port_fake_pin_func(7) == 1 && pio_port_fake_pin_dir(7) == 0 &&
+           pio_port_fake_pin_pull(7) == 0,
+           "a normal release is an input with pulls off");
+
+    uint8_t pins[3] = { 0, 16, 17 };
+    int h = pio_res_load("od", pins, 3, &w, 1, 0);
+    expect(h > 0, "open-drain claim");
+    pio_res_pins_t pc;
+    memset(&pc, 0, sizeof pc);
+    pc.pindirs_init = 1u << 0;
+    pc.pull_up_mask = (1u << 16) | (1u << 17);
+    pc.pull_up_on_release = 1u << 0;
+    expect(pio_res_pins(h, &pc) == PIO_OK, "pins are stored before init");
+    pc.pull_down_mask = 1u << 16;
+    expect(pio_res_pins(h, &pc) == PIO_EINVAL &&
+           strstr(pio_res_last_error(), "pull masks overlap") != NULL,
+           "two pulls on one pin are refused");
+    pc.pull_down_mask = 0;
+    pc.pull_up_mask = 1u << 3;
+    expect(pio_res_pins(h, &pc) == PIO_EINVAL &&
+           strstr(pio_res_last_error(), "outside claim") != NULL,
+           "a pull on a pin that was not claimed is refused");
+    pc.pull_up_mask = (1u << 16) | (1u << 17);
+    expect(pio_res_pins(h, &pc) == PIO_OK, "the good masks are stored");
+    memset(&cfg, 0, sizeof cfg);
+    cfg.out_base = 0;
+    cfg.out_count = 1;
+    cfg.in_base = 16;
+    cfg.jmp_pin = -1;
+    int forced_now = pio_port_fake_forced_outputs();
+    expect(pio_res_init(h, &cfg) == PIO_OK, "init applies the pin masks");
+    expect(pio_port_fake_forced_outputs() == forced_now, "open-drain init does not force outputs");
+    expect(pio_port_fake_pin_func(0) == 2 && pio_port_fake_pin_dir(0) == 1, "GP0 is a PIO output");
+    expect(pio_port_fake_pin_func(16) == 2 && pio_port_fake_pin_dir(16) == 0 &&
+           pio_port_fake_pin_pull(16) == 1 && pio_port_fake_pin_ever_out(16) == 0,
+           "GP16 stays an input with a pull-up");
+    expect(pio_port_fake_pin_dir(17) == 0 && pio_port_fake_pin_pull(17) == 1 &&
+           pio_port_fake_pin_ever_out(17) == 0,
+           "GP17 stays an input with a pull-up");
+    pio_res_release(h);
+    expect(pio_port_fake_pin_func(0) == 1 && pio_port_fake_pin_dir(0) == 0 &&
+           pio_port_fake_pin_pull(0) == 1,
+           "release can leave a pull-up");
+    expect(pio_port_fake_pin_func(16) == 1 && pio_port_fake_pin_pull(16) == 0,
+           "a pin without a release pull has pulls off");
+}
+
 int main(void) {
     test_empty_and_fit();
     test_load_and_shadow();
@@ -562,6 +715,8 @@ int main(void) {
     test_protect();
     test_sd_protect();
     test_dma();
+    test_dma_rx();
+    test_open_drain();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

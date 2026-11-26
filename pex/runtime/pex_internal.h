@@ -105,6 +105,9 @@ void pex__logf(int level, const char *fmt, ...) __attribute__((format(printf, 2,
 /* mem */
 void pex__mem_init(void *pool, uint32_t size);
 void *pex__alloc(uint32_t size, uint32_t align, uint8_t owner, uint8_t sys);
+/* 1 when [p, p+n) sits in one live long-term block of owner. Scratch,
+ * runtime blocks, and a free hole are not. */
+int pex__owned_long(const void *p, uint32_t n, uint8_t owner);
 void pex__free(void *p);
 uint32_t pex__free_owner(uint8_t owner, uint32_t *bytes);   /* frees all of an owner's blocks */
 uint32_t pex__scratch_release_owner(uint8_t owner);
