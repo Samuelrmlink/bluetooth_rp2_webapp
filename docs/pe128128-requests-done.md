@@ -5,8 +5,8 @@ Branch: `feature/pex-pio-rx-dma-ui` (off `dev` at `d184612`). Not merged.
 Implementation commit: `5cf71fe50761e8b4ca4dbebea12d5ce43b7b23f2`
 (`Add a PIO RX ring, open-drain pin setup, and PEX web panes.`).
 
-This note is the next commit on the same branch. The full list is
-`git log --oneline d184612..HEAD`.
+Later commits on this same branch are in `git log --oneline d184612..HEAD`.
+The Lua-arena cut that makes `pico2w_defconfig` link is one of them.
 
 Required items 1, 2, 3, and the `ui.list` reply from item 7 are in.
 Items 4–6 and 8–12 are not.
@@ -140,8 +140,32 @@ emits nothing.
 | `t_pex_host` (runtime, including `on_stop`) | pass, xip 24976/24976 |
 | `web` `uihost.test.js` + `extensions.test.js` | 8 pass, 0 fail |
 
-Not tested on hardware. There is no board for this project, and
-`src/io/pio_port_pico.c` was not compiled with the Pico SDK. The host fake
-covers the pin order (input, SIO latch 0, pull, then PIO) and the RX head
-sample. The browser was not opened. `uihost` was exercised by injecting
-`call`, `on`, and `importModule` in Node.
+Not flashed and not run on a board. A Pico SDK build of
+`configs/pico2w_defconfig` does compile, including `src/io/pio_port_pico.c`,
+and it links. The host fake covers the pin order (input, SIO latch 0, pull,
+then PIO) and the RX head sample. The browser was not opened. `uihost` was
+exercised by injecting `call`, `on`, and `importModule` in Node.
+
+## pico2w RAM
+
+`configs/pico2w_defconfig` is the Wi-Fi image for this board. With the Lua
+arena at 100 KB the link failed: `region RAM overflowed` by 7684 bytes on
+this branch, and by 5644 bytes on `dev` at `d184612`. The new static RAM
+(the pane table, the pin masks, the RX ring state) is about 2 KB of that.
+
+`CONFIG_LUA_HEAP_KB` is now 64, the same as the SD images. The PEX pool
+stays 64 KB. A fresh SDK 2.3.0 build (`PICO_TOOLCHAIN_PATH` 15.2 Rel1,
+`-DAPP_DEFCONFIG=configs/pico2w_defconfig`) links:
+
+| | |
+|---|---|
+| `__end__` | `0x20078604` |
+| `__HeapLimit` | `0x20080000` |
+| heap gap (`__HeapLimit - __end__`) | **31228 bytes** |
+| text / bss | 849528 / 477860 |
+
+The project floor is 8192 bytes (`include/btstack_config.h`, and
+`RAM_GAP_FLOOR` in `tools/run_tests.py`). This image is 23036 bytes above
+that floor. Tier 1 runs the build and fails the suite if the gap is under
+8192: `tools/run_tests.py --tier 1`, step `build pico2w_defconfig`. Tier 0
+does not build the firmware.

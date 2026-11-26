@@ -1226,7 +1226,26 @@ def t_w5500_pins_reserved():
 # building into, and wiping, each other's directories.
 BUILD_PREFIX = os.environ.get("BTGW_BUILD_PREFIX", "/tmp/btgw_")
 
-def build(cfg):
+# SRAM ends at __HeapLimit. The linker only reserves a 2 KB heap spacer, so a
+# link can succeed with almost no malloc room. Classic's radio malloc, and
+# this image's own C heap, need 8 KB between __end__ and __HeapLimit.
+RAM_GAP_FLOOR = 8192
+
+def elf_heap_gap(elf):
+    nm = os.path.expanduser("~/.pico-sdk/toolchain/15_2_Rel1/bin/arm-none-eabi-nm")
+    rc, out = sh(f"{nm} {elf}")
+    if rc:
+        return None
+    syms = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[-1] in ("__end__", "__HeapLimit"):
+            syms[parts[-1]] = int(parts[0], 16)
+    if "__end__" not in syms or "__HeapLimit" not in syms:
+        return None
+    return syms["__HeapLimit"] - syms["__end__"]
+
+def build(cfg, min_gap=0):
     def fn():
         bdir = f"{BUILD_PREFIX}{cfg}"
         env = ('PICO_SDK_PATH=$HOME/.pico-sdk/sdk/2.3.0 '
@@ -1237,11 +1256,21 @@ def build(cfg):
         if rc: return False, out.strip().splitlines()[-1] if out.strip() else "configure failed"
         rc, out = sh(f"{env} cmake --build {bdir}")
         if rc:
-            errs = [l for l in out.splitlines() if "error:" in l]
-            return False, errs[0][:100] if errs else "build failed"
-        rc, sz = sh(f"{os.path.expanduser('~/.pico-sdk/toolchain/15_2_Rel1')}/bin/arm-none-eabi-size {bdir}/btgw.elf")
+            bad = [l for l in out.splitlines() if "error:" in l or "overflowed" in l]
+            return False, (bad[-1] if bad else "build failed")[:140]
+        size = os.path.expanduser("~/.pico-sdk/toolchain/15_2_Rel1/bin/arm-none-eabi-size")
+        rc, sz = sh(f"{size} {bdir}/btgw.elf")
         last = sz.strip().splitlines()[-1].split()
-        return True, f"{last[0]} text / {last[2]} bss"
+        detail = f"{last[0]} text / {last[2]} bss"
+        gap = elf_heap_gap(f"{bdir}/btgw.elf")
+        if gap is None:
+            if min_gap:
+                return False, "no __end__ or __HeapLimit in the elf"
+            return True, detail
+        detail += f", heap gap {gap}"
+        if min_gap and gap < min_gap:
+            return False, f"heap gap {gap} is under {min_gap}"
+        return True, detail
     return fn
 
 def t_w5500_symbols():
@@ -1683,7 +1712,11 @@ def main():
         # Both configs, because a compile gate that is never exercised rots:
         # a module that only ever builds with its neighbours enabled is a
         # module that will not build when you need it off.
-        step(1, "build pico2w (everything)", build("pico2w"))
+        # pico2w_defconfig is the Wi-Fi image for the PE128128 board. The gap
+        # check is what keeps a later static-RAM add from linking with no
+        # malloc room. 8 KB is the floor in include/btstack_config.h.
+        step(1, "build pico2w_defconfig (Wi-Fi image, heap gap at least 8 KB)",
+             build("pico2w", min_gap=RAM_GAP_FLOOR))
         step(1, "build pico2w_minimal (no wifi/lua/io/anker)", build("pico2w_minimal"))
         # The combination neither of the other two reaches: Lua present, the
         # device codec absent. Without it the #if in lbind.c that skips
