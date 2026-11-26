@@ -12,3 +12,8 @@ keys/
 
 tools/__pycache__/
 __pycache__/
+
+# Local toolchain pin and Vim crash-recovery files
+mise.toml
+*.swp
+*.swo
