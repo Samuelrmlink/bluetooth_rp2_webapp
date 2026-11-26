@@ -19,11 +19,11 @@ import { ScannerWindow } from './scanner.js';
 import { GattWindow } from './gatt.js';
 import { GattEventsWindow } from './gattevents.js';
 import { HardwareWindow } from './hardware.js';
-import { peerRoles, peerVisible, roleTitle, scopeOf, toolGroup } from './peercaps.js';
+import { peerRoles, roleTitle, scopeOf, toolGroup } from './peercaps.js';
+import { applyPeerMap } from './peertrack.js';
 
-const GONE_MS = 30000;
-const POLL_MS = 2000;
-const BROWSE_MS = 20000;
+const SAFETY_MS = 60000;
+const BROWSE_MS = 60000;
 const LEARN_RETRY_MS = 8000;
 
 const TOOLS = {
@@ -158,7 +158,9 @@ export class PeerHost {
   constructor(app) {
     this.app = app;
     this.peers = new Map();
+    this._table = {};
     this._timer = null;
+    this._offPeer = null;
     this._flight = false;
     this._learning = false;
     this._browseAt = 0;
@@ -172,17 +174,20 @@ export class PeerHost {
 
   _start() {
     if (this._timer) return;
+    this._offPeer = this.app.ws.on('mdns.peer', (data) => this._apply(data));
     this._browse();
     this._refresh();
     this._timer = setInterval(() => {
       this._refresh();
       if (Date.now() - this._browseAt >= BROWSE_MS) this._browse();
-    }, POLL_MS);
+    }, SAFETY_MS);
   }
 
   _stop() {
     clearInterval(this._timer);
     this._timer = null;
+    this._offPeer?.();
+    this._offPeer = null;
   }
 
   async _browse() {
@@ -199,32 +204,38 @@ export class PeerHost {
     this._flight = true;
     try {
       const r = await this.app.ws.call('mdns.peers');
-      const peers = Array.isArray(r?.peers) ? r.peers : [];
-      const now = Date.now();
-      const live = new Set();
-      for (const p of peers) {
-        if (!peerVisible(p)) continue;
-        live.add(p.name);
-        let row = this.peers.get(p.name);
-        if (!row) {
-          row = { ids: [], session: new PeerSession(this.app, p.name), info: null, tried: 0 };
-          this.peers.set(p.name, row);
-          this._addRoles(p.name, row, peerRoles(null));
-        }
-        row.seen = now;
-      }
-      for (const [name, row] of this.peers) {
-        if (live.has(name) || now - (row.seen || 0) < GONE_MS) continue;
-        if (this._onScreen(row)) continue;
-        this._drop(name, row);
-      }
-      this._announce();
-      this._scheduleLearn();
+      this._apply({ peers: Array.isArray(r?.peers) ? r.peers : [] });
     } catch {
       // Not connected yet, or this image has no peer list.
     } finally {
       this._flight = false;
     }
+  }
+
+  // `msg` is one mdns.peer event, or `{ peers }` from mdns.peers.
+  // A board with no address never gets a session. `down` removes one
+  // immediately unless a tool window is on screen; the next snapshot
+  // removes it once that window is gone.
+  _apply(msg) {
+    const next = applyPeerMap(this._table, msg, Date.now());
+    const kept = { ...next.peers };
+    for (const [name, row] of this.peers) {
+      if (kept[name]) continue;
+      if (this._onScreen(row) && this._table[name]) {
+        kept[name] = this._table[name];
+        continue;
+      }
+      this._drop(name, row);
+    }
+    for (const name of Object.keys(kept)) {
+      if (this.peers.has(name)) continue;
+      const row = { ids: [], session: new PeerSession(this.app, name), info: null, tried: 0 };
+      this.peers.set(name, row);
+      this._addRoles(name, row, peerRoles(null));
+    }
+    this._table = kept;
+    this._announce();
+    this._scheduleLearn();
   }
 
   _announce() {

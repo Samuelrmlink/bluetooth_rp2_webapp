@@ -21,6 +21,9 @@
 #include "bt/le/bond.h"
 #include "fs/fs.h"
 #include "autoconf.h"
+#if CONFIG_PEX && CONFIG_BT_LE
+#include "pex/pex_scan_sched.h"
+#endif
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"   /* wifi_bt_hold(): keep the BT controller off the bus during WiFi's boot join */
 #endif
@@ -551,7 +554,16 @@ static void op_scan_start(const char *params, api_reply_fn reply, void *ctx, lon
 
     le_scan_filter_t f;
     parse_filter(params, &f);
+#if CONFIG_PEX && CONFIG_BT_LE
+    /* The scheduler owns the radio. Stop drops this request only, so a
+     * module that still has a burst keeps scanning afterward. */
+    if (pex_scan_sched_gateway((uint32_t)(dur < 0 ? 0 : dur), f.active ? 1 : 0, &f) != PEX_OK) {
+        api_reply_err(reply, ctx, id, "busy", "scan scheduler is full");
+        return;
+    }
+#else
     le_scan_start(&f, (uint32_t)dur);
+#endif
 
     char r[96];
     snprintf(r, sizeof(r), "{\"scanning\":true,\"active\":%s,\"duration_ms\":%ld}",
@@ -561,7 +573,11 @@ static void op_scan_start(const char *params, api_reply_fn reply, void *ctx, lon
 
 static void op_scan_stop(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
+#if CONFIG_PEX && CONFIG_BT_LE
+    pex_scan_sched_gateway_stop();
+#else
     le_scan_stop();
+#endif
     api_reply_ok(reply, ctx, id, "{\"scanning\":false}");
 }
 

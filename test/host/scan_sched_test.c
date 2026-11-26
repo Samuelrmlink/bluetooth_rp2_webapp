@@ -1,7 +1,7 @@
 /* The PEX scan scheduler (src/pex/pex_scan_sched.c) against a fake radio,
  * clock, and module table: priorities, one request per module, scans that
  * outlive a session, the quiet slot's policy (10-minute cap, one holder,
- * the 25 s guard), and unload. */
+ * the 25 s guard), unload, and the gateway's own scan. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,12 +21,14 @@ static void at_ms(uint32_t ms) { g_us = (uint64_t)ms * 1000u; }
 
 /* ---- the radio (central.c's scan calls) ---- */
 static bool g_scanning, g_busy, g_refuse, g_active;
+static int g_rssi;
 static uint32_t g_gen, g_starts, g_stops;
 bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
     (void)duration_ms;
     if (g_refuse) { return false; }
     g_scanning = true;
     g_active = f->active;
+    g_rssi = f->rssi_min;
     g_gen++;
     g_starts++;
     return true;
@@ -54,7 +56,9 @@ static void as(struct pex_mod *m) { g_cur = (pex_mod_t *)m; }
 static void tick(void) { pex_scan_sched_apply(); }
 
 static void reset_all(void) {
-    /* Drop every request and slot the last test left. */
+    /* Drop every request and slot the last test left. Unload does not drop
+     * the gateway request (mod == NULL), so stop that first. */
+    pex_scan_sched_gateway_stop();
     pex_scan_sched_unload((pex_mod_t *)&m_iti);
     pex_scan_sched_unload((pex_mod_t *)&m_anker);
     pex_scan_sched_unload((pex_mod_t *)&m_other);
@@ -256,11 +260,54 @@ static void test_guard_owed(void) {
     CHECK(pex_bt_quiet(60000) > 0, "guard ends once anker no longer wants a scan");
 }
 
+/* The gateway (web) scan is the NULL-mod request. While it drives, its filter
+ * is on the radio. A module's stop drops only that module. Stopping the
+ * gateway leaves a module burst on the open filter (rssi -127). */
+static void test_gateway(void) {
+    reset_all();
+    at_ms(8000000);
+    le_scan_filter_t f; memset(&f, 0, sizeof f); f.active = true; f.rssi_min = -40;
+    CHECK(pex_scan_sched_gateway(0, 1, &f) == PEX_OK, "gateway scan accepted");
+    CHECK(g_scanning && g_active && g_rssi == -40, "gateway filter is on the radio");
+    as(&m_anker);
+    pex_bt_scan_periodic(25000, 60000, 1);
+    /* Anker's own stop would drop the burst gateway_stop is supposed to hand
+     * the radio to. Prove a module stop against a different requester. */
+    as(&m_iti);
+    pex_bt_scan(0, 1);
+    pex_bt_scan_stop();
+    CHECK(g_scanning && g_rssi == -40, "a module stop does not end the gateway scan");
+    pex_scan_sched_gateway_stop();
+    CHECK(g_scanning, "a module burst keeps scanning after the gateway stops");
+    CHECK(g_rssi == -127, "the filter opens back up for the module");
+    as(&m_anker);
+    pex_bt_scan_stop();
+    CHECK(!g_scanning, "with nobody left the scan ends");
+    at_ms(8100000);
+    CHECK(pex_scan_sched_gateway(5000, 0, &f) == PEX_OK, "timed gateway scan");
+    CHECK(g_scanning && !g_active, "passive gateway scan");
+    at_ms(8105001); tick();
+    CHECK(!g_scanning, "gateway duration ends the scan");
+    /* SREQS is 8, one request per module. Fill every slot, then the gateway. */
+    struct pex_mod extra[8];
+    int filled = 0;
+    for (int i = 0; i < 8; i++) {
+        extra[i].name = "full";
+        as(&extra[i]);
+        if (pex_bt_scan(0, 0) == PEX_OK) { filled++; }
+    }
+    CHECK(filled == 8, "eight module requests fill the table");
+    CHECK(pex_scan_sched_gateway(0, 1, &f) == PEX_ENOMEM, "a full request table refuses the gateway");
+    pex_scan_sched_gateway_stop();
+    for (int i = 0; i < 8; i++) { pex_scan_sched_unload((pex_mod_t *)&extra[i]); }
+}
+
 int main(void) {
     test_guard_owed();
     test_high();
     test_low();
     test_quiet();
+    test_gateway();
     printf("scan_sched: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

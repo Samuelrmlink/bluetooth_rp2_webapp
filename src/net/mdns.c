@@ -27,12 +27,36 @@
 #include "util/crumb.h"
 #include "api/api.h"
 #include "config/config.h"
+#include "net/gw_lan.h"
 
 #define MDNS_NAME_PATH "cfg/hostname.json"
 
 static bool host_dirty;
+static bool host_from_file;
+static bool host_request_pending;
 static char host_pending[64];
+static char host_request[64];
 static void send_hostname_goodbye(const char *old);
+
+/* Letters, digits, and hyphens, folded to lower case. The same rule as
+ * mdns_set_hostname. An underscore is a service type, not a hostname. */
+static bool hostname_label(const char *name, char *out, size_t cap) {
+    if (!name || !name[0] || !out || cap < 2 || strlen(name) > 63 || name[0] == '-') {
+        return false;
+    }
+    size_t n = 0;
+    for (const char *p = name; *p; p++) {
+        char c = *p;
+        if (isupper((unsigned char)c)) { c = (char)tolower((unsigned char)c); }
+        if (!(islower((unsigned char)c) || isdigit((unsigned char)c) || c == '-')) {
+            return false;
+        }
+        if (n + 1 >= cap) { return false; }
+        out[n++] = c;
+    }
+    out[n] = 0;
+    return n > 0 && out[0] != '-';
+}
 
 /* Larger first: tools/run_tests.py reads the first numeric define. The
  * companion netif is the fifth binding, and only while the gateway LAN
@@ -112,22 +136,11 @@ static void unbind_service(int si, int ni) {
 }
 
 bool mdns_set_hostname(const char *name) {
-    if (!name || !name[0] || strlen(name) > 63 || name[0] == '-') { return false; }
+    /* A DNS label is letters, digits and hyphens. Underscores are legal
+     * in a SERVICE type ("_http") and not in a hostname, which is why
+     * the project's own name has to be spelled with hyphens here. */
     char tmp[64];
-    size_t n = 0;
-    for (const char *p = name; *p && n + 1 < sizeof(tmp); p++) {
-        char c = *p;
-        if (isupper((unsigned char)c)) { c = (char)tolower((unsigned char)c); }
-        /* A DNS label is letters, digits and hyphens. Underscores are legal
-         * in a SERVICE type ("_http") and not in a hostname, which is why
-         * the project's own name has to be spelled with hyphens here. */
-        if (!(islower((unsigned char)c) || isdigit((unsigned char)c) || c == '-')) {
-            return false;
-        }
-        tmp[n++] = c;
-    }
-    tmp[n] = 0;
-    if (!tmp[0] || tmp[0] == '-') { return false; }
+    if (!hostname_label(name, tmp, sizeof tmp)) { return false; }
     if (strcmp(hostname, tmp) == 0) { return true; }
 
     /* lwIP's rename restarts probing and does not send a goodbye, so peers
@@ -182,6 +195,7 @@ static void load_hostname(void) {
     if (!cfg_file_read(MDNS_NAME_PATH, buf, sizeof buf)) { return; }
     if (!json_name(buf, name, sizeof name)) { return; }
     if (mdns_set_hostname(name)) {
+        host_from_file = true;
         printf("mdns: hostname %s from %s\n", hostname, MDNS_NAME_PATH);
     }
 }
@@ -252,11 +266,20 @@ static void responder_apply(void);
 void mdns_poll(void) {
     responder_apply();
     mdns_drop_log();
+    /* The websocket op only copies the label. Rename and the LittleFS write
+     * both run here, on the main loop, not inside the lwIP callback. */
+    if (host_request_pending) {
+        host_request_pending = false;
+        if (mdns_set_hostname(host_request)) {
+            mdns_hostname_remember();
+        }
+    }
     if (!host_dirty) { return; }
     char body[96];
     snprintf(body, sizeof body, "{\"name\":\"%s\"}", host_pending);
     if (!cfg_file_write(MDNS_NAME_PATH, body)) { return; }
     host_dirty = false;
+    host_from_file = true;
     printf("mdns: hostname %s stored\n", host_pending);
 }
 
@@ -637,6 +660,39 @@ int mdns_release_all_owned(void) {
 #define mops_buf      api_scratch()
 #define mops_buf_size api_scratch_size()
 
+/* No "name" reads the live hostname. source is "file" once cfg/hostname.json
+ * has been applied, and "default" while the board is still on the name it
+ * was built with (CONFIG_NET_HOSTNAME). A "name" stores that file and
+ * renames on the next main-loop poll. */
+static void op_mdns_hostname(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char buf[160];
+    char name[64];
+    if (!params) { params = "{}"; }
+    if (!api_json_str(params, "name", name, sizeof name)) {
+        const char *cur = mdns_hostname();
+        snprintf(buf, sizeof buf,
+                 "{\"name\":\"%s\",\"fqdn\":\"%s.local\",\"source\":\"%s\"}",
+                 cur, cur, host_from_file ? "file" : "default");
+        api_reply_ok(reply, ctx, id, buf);
+        return;
+    }
+    char norm[64];
+    if (!hostname_label(name, norm, sizeof norm)) {
+        api_reply_err(reply, ctx, id, "bad_request",
+                      "a hostname may contain only letters, digits and hyphens");
+        return;
+    }
+    snprintf(host_request, sizeof host_request, "%s", norm);
+    host_request_pending = true;
+    /* Gateway LAN keeps its own copy of the active name. This is a no-op
+     * in an image built without that feature. */
+    gw_hostname_written(norm);
+    snprintf(buf, sizeof buf,
+             "{\"name\":\"%s\",\"fqdn\":\"%s.local\",\"source\":\"file\",\"staged\":true}",
+             norm, norm);
+    api_reply_ok(reply, ctx, id, buf);
+}
+
 static void op_mdns_status(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
     mdns_status_json(mops_buf, mops_buf_size);
@@ -666,6 +722,20 @@ static void op_mdns_browse(const char *params, api_reply_fn reply, void *ctx, lo
     api_reply_ok(reply, ctx, id, mops_buf);
 }
 
+static void op_mdns_peer(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char name[64];
+    if (!params) { params = "{}"; }
+    if (!api_json_str(params, "name", name, sizeof name) || !name[0]) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"name\"");
+        return;
+    }
+    if (!mdns_peer_one_json(name, mops_buf, mops_buf_size)) {
+        api_reply_err(reply, ctx, id, "not_found", "no such peer");
+        return;
+    }
+    api_reply_ok(reply, ctx, id, mops_buf);
+}
+
 static void op_mdns_responder(const char *params, api_reply_fn reply, void *ctx, long id) {
     bool en = mdns_responder_on();
     if (api_json_bool(params, "enabled", &en)) { mdns_responder_set(en); }
@@ -675,16 +745,22 @@ static void op_mdns_responder(const char *params, api_reply_fn reply, void *ctx,
 }
 
 static const op_def_t mdns_ops[] = {
+    { "mdns.hostname", op_mdns_hostname },
     { "mdns.status", op_mdns_status },
     { "mdns.groups", op_mdns_groups },
     { "mdns.peers", op_mdns_peers },
     { "mdns.browse", op_mdns_browse },
+    { "mdns.peer", op_mdns_peer },
     { "mdns.responder", op_mdns_responder },
     { NULL, NULL }
 };
 
+static const char *const mdns_topics[] = {
+    "mdns.peer", NULL
+};
+
 const op_module_t op_module_mdns = {
-    .ns = "mdns", .ops = mdns_ops, .topics = NULL, .init = NULL
+    .ns = "mdns", .ops = mdns_ops, .topics = mdns_topics, .init = NULL
 };
 
 void mdns_start(void) {

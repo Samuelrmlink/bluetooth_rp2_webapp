@@ -313,6 +313,44 @@ struct netif *wifi_fallback_netif(void) {
     return (cyw43_state.itf_state & (1 << CYW43_ITF_STA)) ? sta_netif() : NULL;
 }
 
+/* Board defconfigs turn the station and the SoftAP on separately. With both
+ * built, active_mode is the stored mode. With one role left out, a stored
+ * mode that needs the missing role is read as the role this image has, so
+ * an old cfg/wifi.json cannot start a radio that was not linked. */
+#if CONFIG_NET_WIFI_STA && CONFIG_NET_WIFI_AP
+#define active_mode cfg_mode
+#else
+static const char *active_mode(void) {
+    const char *m = cfg_mode();
+    if (strcmp(m, "off") == 0) return "off";
+#if CONFIG_NET_WIFI_STA
+    if (strcmp(m, "sta") == 0 || strcmp(m, "auto") == 0) return m;
+    return "sta";
+#elif CONFIG_NET_WIFI_AP
+    if (strcmp(m, "ap") == 0) return m;
+    return "ap";
+#else
+    (void)m;
+    return "off";
+#endif
+}
+#endif
+
+bool wifi_mode_built(const char *m) {
+    if (!m) return false;
+    if (strcmp(m, "off") == 0) return true;
+#if CONFIG_NET_WIFI_STA
+    if (strcmp(m, "sta") == 0 || strcmp(m, "auto") == 0) return true;
+#endif
+#if CONFIG_NET_WIFI_AP
+    if (strcmp(m, "ap") == 0) return true;
+#endif
+#if CONFIG_NET_WIFI_STA && CONFIG_NET_WIFI_AP
+    if (strcmp(m, "both") == 0) return true;
+#endif
+    return false;
+}
+
 /*
  * THE AP POLICY. Evaluated every pass; wifi_poll() drives ap_up toward it.
  *
@@ -330,6 +368,10 @@ struct netif *wifi_fallback_netif(void) {
  *                call): the AP behaves the same on the bench as in the field.
  */
 static bool ap_wanted(uint32_t now) {
+#if !CONFIG_NET_WIFI_AP
+    (void)now;
+    return false;
+#else
     if (!timed_out(now, boot_start, WIFI_AP_BOOT_MIN_MS)) return false;   /* see WIFI_AP_BOOT_MIN_MS */
 #if CONFIG_BT_LE
     /* And not until the Bluetooth core has finished coming up on the shared
@@ -337,11 +379,12 @@ static bool ap_wanted(uint32_t now) {
      * the mechanism it stands in for. */
     if (!bt_ready()) return false;
 #endif
-    const char *m = cfg_mode();
+    const char *m = active_mode();
     if (strcmp(m, "ap") == 0 || strcmp(m, "both") == 0) return true;
     if (strcmp(m, "auto") != 0) return false;
     if (!timed_out(now, boot_start, WIFI_AP_GRACE_MS)) return false;
     return state != ST_UP;
+#endif
 }
 
 /*
@@ -757,7 +800,9 @@ static bool adopt_firmware_rejoin(uint32_t now) {
  * second gpio_add_raw_irq_handler for GPIO 24. */
 bool wifi_init(void) {
     driver_up = true;
+#if CONFIG_NET_WIFI_STA
     cyw43_arch_enable_sta_mode();
+#endif
     apply_radio_power();
     boot_start = now_ms();
     sta_down_at = boot_start ? boot_start : 1;
@@ -791,7 +836,7 @@ static void go_off(void) {
     printf("wifi: off -- the radio is Bluetooth's now\n");
 }
 
-bool wifi_is_off(void) { return strcmp(cfg_mode(), "off") == 0; }
+bool wifi_is_off(void) { return strcmp(active_mode(), "off") == 0; }
 
 void wifi_apply_mode(void) {
     if (wifi_is_off()) {
@@ -803,7 +848,7 @@ void wifi_apply_mode(void) {
      * that protects against the POLICY flapping. */
     ap_changed = 0;
 
-    if (strcmp(cfg_mode(), "ap") == 0) {
+    if (strcmp(active_mode(), "ap") == 0) {
         /* AP only: the station is deliberately down. This is the one place
          * that still disables it, and it is a user's explicit choice. */
         if (state == ST_UP) { mdns_remove_netif(sta_netif()); }
@@ -820,6 +865,7 @@ void wifi_apply_mode(void) {
      * nothing else turns it on again. A scan issued against a disabled
      * station finds nothing, so the machine sat at "idle 0.0.0.0" forever and
      * off became a one-way door. */
+#if CONFIG_NET_WIFI_STA
     printf("wifi: on: enable_sta_mode begin @%lu ms\n", (unsigned long)now_ms());
     cyw43_arch_enable_sta_mode();
     printf("wifi: on: enable_sta_mode end   @%lu ms\n", (unsigned long)now_ms());
@@ -828,9 +874,16 @@ void wifi_apply_mode(void) {
 
     /* sta, auto and both all start by looking at what's on the air. */
     pending_scan = true;
+#else
+    pending_scan = false;
+    pending_join = false;
+#endif
 }
 
 bool wifi_scan_start(void) {
+#if !CONFIG_NET_WIFI_STA
+    return false;
+#endif
     if (!driver_up || scanning) return false;
     pending_scan = true;
     return true;
@@ -865,6 +918,11 @@ bool wifi_scanning(void) { return scanning; }
  * the poll arch, and neither belongs in a bug fix.
  */
 bool wifi_connect(const char *ssid, const char *psk) {
+#if !CONFIG_NET_WIFI_STA
+    (void)ssid;
+    (void)psk;
+    return false;
+#endif
     /* Save the credential FIRST, unconditionally. Adding a known network must
      * not depend on the shared radio being free -- Bluetooth is often busy
      * (scanning or holding a link), and gating the save on that was silently
@@ -1042,7 +1100,7 @@ void wifi_poll(void) {
         }
     }
 
-    const bool ap_only = strcmp(cfg_mode(), "ap") == 0;
+    const bool ap_only = strcmp(active_mode(), "ap") == 0;
 
     /*
      * The AP, driven toward the policy. One radio action per pass, never on
@@ -1094,6 +1152,7 @@ void wifi_poll(void) {
     switch (state) {
     case ST_IDLE:
         if (ap_only) break;                 /* the station stays down on purpose */
+#if CONFIG_NET_WIFI_STA
         /* SAFETY NET: no interface up at all means no scan can ever run, so no
          * network can ever be found -- the dead end above, by any route. Bring
          * the station back; scanning (and so recovery) needs an interface. */
@@ -1103,6 +1162,7 @@ void wifi_poll(void) {
             apply_radio_power();
             break;
         }
+#endif
         if (ap_settling(now)) break;        /* the AP just came up; see WIFI_AP_SETTLE_MS */
         if (sta_parked) {
             /* Parked for an AP start. Stay down until the AP is actually UP
@@ -1111,7 +1171,7 @@ void wifi_poll(void) {
              * parked and unparked the station every pass, never let the AP
              * start, and the ioctl churn tripped the watchdog. */
             if (!ap_up) break;
-            if (strcmp(cfg_mode(), "both") == 0) {
+            if (strcmp(active_mode(), "both") == 0) {
                 /* EXPERIMENTAL, and the reason `both` exists: the station
                  * comes back under the live AP and joins over it. It wedges
                  * the driver more often than not (see start_ap); the
@@ -1136,7 +1196,7 @@ void wifi_poll(void) {
          * init, and that pair is flaky (it wedged one boot in three). The AP
          * on a never-associated station, then a join over it, has not failed
          * once since Bluetooth is up. So in `both` the first join waits. */
-        if (strcmp(cfg_mode(), "both") == 0 && !ap_up) break;
+        if (strcmp(active_mode(), "both") == 0 && !ap_up) break;
         if (scan_done && !scanning) {
             scan_done = false;
             const cfg_net_t *k = known_in_scan();
@@ -1320,7 +1380,7 @@ static const char *mode_name(void) {
     switch (state) {
     case ST_UP: return "sta";
     case ST_JOIN: return "connecting";
-    default: return (ap_up && (strcmp(cfg_mode(), "ap") == 0 || sta_parked)) ? "ap" : "idle";
+    default: return (ap_up && (strcmp(active_mode(), "ap") == 0 || sta_parked)) ? "ap" : "idle";
     }
 }
 

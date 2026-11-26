@@ -4,6 +4,10 @@
 #   export PICO_TOOLCHAIN_PATH=$HOME/.pico-sdk/toolchain/15_2_Rel1
 #   cmake -S . -B build -G Ninja && cmake --build build
 #
+# The defconfig's CONFIG_BOARD_* symbol selects the header in boards/, and
+# that header selects the chip. A Pico W image uses its own directory:
+#   cmake -S . -B build-picow -G Ninja -DAPP_DEFCONFIG=configs/picow_defconfig
+#
 # Build options are NOT declared here -- they live in Kconfig, which is why
 # this file stays short. tools/genconfig.py turns Kconfig + configs/*_defconfig
 # into build/autoconf.h (included by our sources AND by the third-party
@@ -14,12 +18,49 @@ cmake_minimum_required(VERSION 3.13)
 # SDK 2.3.0 hard-requires picotool 2.3.0; ~/.pico-sdk ships 2.2.0-a4.
 set(PICOTOOL_FORCE_FETCH_FROM_GIT ON CACHE BOOL "" FORCE)
 
-set(PICO_BOARD pico2_w CACHE STRING "Board type")
 option(BTGW_ROLE_CON "UART console for the BLE role-swap simulator" OFF)
 option(BTGW_ROLE_NET "HTTP role console; leave Wi-Fi up" OFF)
-set(PICO_PLATFORM rp2350-arm-s CACHE STRING "Platform")
 set(APP_DEFCONFIG "${CMAKE_CURRENT_LIST_DIR}/configs/pico2w_defconfig"
     CACHE FILEPATH "Kconfig defaults used when build/.config does not exist yet")
+# Ignored unless CONFIG_OTA_RP2040. Each slot is a separate link.
+set(BTGW_RP2040_SLOT "0" CACHE STRING "RP2040 OTA image slot (0 or 1)")
+
+# The board header sets PICO_PLATFORM. Setting it here would reject a header
+# whose chip does not match (pico_pre_load_platform.cmake).
+set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
+if(EXISTS "${CMAKE_BINARY_DIR}/.config")
+    set(_btgw_board_src "${CMAKE_BINARY_DIR}/.config")
+else()
+    set(_btgw_board_src "${APP_DEFCONFIG}")
+endif()
+if(NOT EXISTS "${_btgw_board_src}")
+    message(FATAL_ERROR "board config not found: ${_btgw_board_src}")
+endif()
+file(STRINGS "${_btgw_board_src}" _btgw_board_lines)
+set(_btgw_board_sym "")
+foreach(_line IN LISTS _btgw_board_lines)
+    if(_line MATCHES "^CONFIG_BOARD_([A-Z0-9_]+)=y$")
+        if(_btgw_board_sym)
+            message(FATAL_ERROR "more than one CONFIG_BOARD_*=y in ${_btgw_board_src}")
+        endif()
+        set(_btgw_board_sym "${CMAKE_MATCH_1}")
+    endif()
+endforeach()
+if(_btgw_board_sym STREQUAL "PICO2_W")
+    set(_btgw_pico_board pico2_w)
+elseif(_btgw_board_sym STREQUAL "PICO_W")
+    set(_btgw_pico_board pico_w)
+elseif(_btgw_board_sym STREQUAL "ESP32_C5")
+    message(FATAL_ERROR "CONFIG_BOARD_ESP32_C5 is the esp32c5/ IDF project, not this Pico build")
+elseif(_btgw_board_sym STREQUAL "")
+    message(FATAL_ERROR "no CONFIG_BOARD_*=y in ${_btgw_board_src}")
+else()
+    message(FATAL_ERROR "unknown board symbol CONFIG_BOARD_${_btgw_board_sym} in ${_btgw_board_src}")
+endif()
+if(DEFINED PICO_BOARD AND NOT PICO_BOARD STREQUAL "${_btgw_pico_board}")
+    message(FATAL_ERROR "PICO_BOARD=${PICO_BOARD} but ${_btgw_board_src} selects ${_btgw_pico_board}")
+endif()
+set(PICO_BOARD "${_btgw_pico_board}" CACHE STRING "Board type")
 
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 set(CMAKE_C_STANDARD 11)
@@ -59,6 +100,21 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${APP_DEFCONFIG})
 
 pico_sdk_init()
+if(CONFIG_OTA AND PICO_RP2040)
+    message(FATAL_ERROR "CONFIG_OTA is the RP2350 boot ROM. Pico W images leave it off.")
+endif()
+if(CONFIG_OTA AND CONFIG_OTA_RP2040)
+    message(FATAL_ERROR "CONFIG_OTA and CONFIG_OTA_RP2040 are different OTA implementations")
+endif()
+if(CONFIG_OTA_RP2040 AND NOT PICO_RP2040)
+    message(FATAL_ERROR "CONFIG_OTA_RP2040 is the RP2040 second-stage slot pair")
+endif()
+if(PICO_RP2040 AND NOT CONFIG_BOARD_PICO_W)
+    message(FATAL_ERROR "RP2040 toolchain but CONFIG_BOARD_PICO_W is off")
+endif()
+if(PICO_RP2350 AND NOT CONFIG_BOARD_PICO2_W)
+    message(FATAL_ERROR "RP2350 toolchain but CONFIG_BOARD_PICO2_W is off")
+endif()
 
 add_executable(btgw
     src/main.c
@@ -417,6 +473,46 @@ if(CONFIG_OTA)
         target_compile_definitions(btgw PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
     endif()
     target_compile_definitions(btgw PRIVATE BTGW_VERSION_STR=\"${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}\")
+elseif(CONFIG_OTA_RP2040)
+    # RP2040 dual static slots. Not the RP2350 ROM path above: no partition
+    # table, no QMI translation, no TBYB image flag, no wifi-firmware partition.
+    if(NOT (BTGW_RP2040_SLOT EQUAL 0 OR BTGW_RP2040_SLOT EQUAL 1))
+        message(FATAL_ERROR "BTGW_RP2040_SLOT must be 0 or 1")
+    endif()
+    target_sources(btgw PRIVATE
+        src/ota/cbor.c src/ota/smp.c src/ota/smp_udp.c
+        src/ota/rp2040_slot.c src/ota/rp2040_logic.c src/ota/rp2040_img.c
+        src/ota/os_mgmt.c src/ota/fs_mgmt.c src/ota/stat_mgmt.c
+        src/ota/ota_ops.c)
+    if(NOT CONFIG_PROTO_ANKER_CRYPTO)
+        target_sources(btgw PRIVATE src/crypto/sha256.c)
+    endif()
+    target_include_directories(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc)
+    if(NOT CONFIG_BT_LE)
+        target_sources(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc/uECC.c)
+    endif()
+    target_compile_definitions(btgw PRIVATE
+        ENABLE_MICRO_ECC_ECDSA=1 ENABLE_MICO_ECC_ECDSA=1
+        "CYW43_CHIPSET_FIRMWARE_INCLUDE_FILE=\"net/cyw43_rp2040_fw.h\"")
+    # cyw43_ll.c polls this between firmware blocks. The header defines the hook.
+    set_source_files_properties(
+        ${PICO_SDK_PATH}/lib/cyw43-driver/src/cyw43_ll.c
+        PROPERTIES COMPILE_OPTIONS
+        "-include;${CMAKE_CURRENT_LIST_DIR}/src/net/btgw_boot_service.h")
+    set(BTGW_VERSION_MAJOR 1)
+    if(NOT BTGW_VERSION_MINOR)
+        execute_process(COMMAND git rev-list --count HEAD
+            WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
+            OUTPUT_VARIABLE BTGW_VERSION_MINOR OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(NOT BTGW_VERSION_MINOR)
+            set(BTGW_VERSION_MINOR 0)
+        endif()
+    endif()
+    message(STATUS "btgw RP2040 slot ${BTGW_RP2040_SLOT} version ${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}")
+    target_compile_definitions(btgw PRIVATE
+        BTGW_VERSION_MAJOR=${BTGW_VERSION_MAJOR}
+        BTGW_VERSION_MINOR=${BTGW_VERSION_MINOR}
+        BTGW_VERSION_STR=\"${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}\")
 endif()
 
 # PEX native modules (docs/pex-format.md): the standalone runtime in pex/,
@@ -523,11 +619,126 @@ else()
 endif()
 pico_enable_stdio_usb(btgw 0)
 
-# Caps FLASH at one A/B slot (864 KiB, partitions.json) so the firmware can
-# never silently grow over the other slot or the filesystem. NOT pico_override_flash_size(), which also redefines
-# PICO_FLASH_SIZE_BYTES and would then stop hardware_flash writing past it.
-pico_add_linker_script_override_path(btgw ${CMAKE_CURRENT_LIST_DIR}/linker
-    FILES pico_flash_region.ld)
+# Pico W flash map, 2 MB. linker/pico_w_flash_region.ld is the firmware region.
+# HTTP on:  LittleFS 752 KiB, PEX 256 KiB, one file at most 256 KiB.
+# HTTP off: LittleFS 256 KiB, PEX 752 KiB, one file at most 64 KiB.
+set(BTGW_PICOW_FW_KB 1024)
+set(BTGW_PICOW_BT_KB 16)
+set(BTGW_PICOW_REGION_KB 1008)
+set(BTGW_PICOW_HTTP_FS_KB 752)
+set(BTGW_PICOW_HTTP_PEX_KB 256)
+set(BTGW_PICOW_HTTP_FILE_KB 256)
+set(BTGW_PICOW_NOHTTP_FS_KB 256)
+set(BTGW_PICOW_NOHTTP_PEX_KB 752)
+set(BTGW_PICOW_NOHTTP_FILE_KB 64)
+
+# Caps the linker's view of FLASH so the image cannot grow over LittleFS.
+# NOT pico_override_flash_size(), which also redefines PICO_FLASH_SIZE_BYTES
+# and would then stop hardware_flash writing past the cap. The override file
+# must be named pico_flash_region.ld; the Pico W script is copied to that name.
+if(PICO_RP2040)
+    math(EXPR _picow_http_sum "${BTGW_PICOW_HTTP_FS_KB} + ${BTGW_PICOW_HTTP_PEX_KB}")
+    math(EXPR _picow_nohttp_sum "${BTGW_PICOW_NOHTTP_FS_KB} + ${BTGW_PICOW_NOHTTP_PEX_KB}")
+    math(EXPR _picow_total "${BTGW_PICOW_FW_KB} + ${BTGW_PICOW_REGION_KB} + ${BTGW_PICOW_BT_KB}")
+    if(NOT _picow_http_sum EQUAL BTGW_PICOW_REGION_KB)
+        message(FATAL_ERROR "Pico W HTTP flash split does not add up")
+    endif()
+    if(NOT _picow_nohttp_sum EQUAL BTGW_PICOW_REGION_KB)
+        message(FATAL_ERROR "Pico W headless flash split does not add up")
+    endif()
+    if(NOT _picow_total EQUAL 2048)
+        message(FATAL_ERROR "Pico W flash map is not 2 MB")
+    endif()
+    math(EXPR _picow_off "${BTGW_PICOW_FW_KB} * 1024")
+    math(EXPR _picow_tail "${BTGW_PICOW_BT_KB} * 1024")
+    math(EXPR _picow_region "${BTGW_PICOW_REGION_KB} * 1024")
+    if(CONFIG_NET_HTTP_SERVER)
+        math(EXPR _picow_pex "${BTGW_PICOW_HTTP_PEX_KB} * 1024")
+        math(EXPR _picow_file "${BTGW_PICOW_HTTP_FILE_KB} * 1024")
+    else()
+        math(EXPR _picow_pex "${BTGW_PICOW_NOHTTP_PEX_KB} * 1024")
+        math(EXPR _picow_file "${BTGW_PICOW_NOHTTP_FILE_KB} * 1024")
+    endif()
+    if(CONFIG_OTA_RP2040)
+        # One map for this symbol. Numbers are read from src/ota/rp2040_map.h
+        # so the linker, the bootloader, and the packer cannot drift.
+        file(READ "${CMAKE_CURRENT_LIST_DIR}/src/ota/rp2040_map.h" _rp2040_map)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            ${CMAKE_CURRENT_LIST_DIR}/src/ota/rp2040_map.h)
+        foreach(_name RP2040_BOOT_CODE_BYTES RP2040_SLOT0_OFF RP2040_SLOT1_OFF RP2040_SLOT_BYTES RP2040_FS_OFF RP2040_PEX_OFF RP2040_CYW43_OFF)
+            string(REGEX MATCH "#define ${_name}[ \t]+\\(?(0x[0-9A-Fa-f]+)u?" _hit "${_rp2040_map}")
+            if(NOT _hit)
+                message(FATAL_ERROR "rp2040_map.h has no ${_name}")
+            endif()
+            math(EXPR ${_name} "${CMAKE_MATCH_1}")
+        endforeach()
+        foreach(_name RP2040_FS_BYTES RP2040_PEX_BYTES RP2040_BT_BYTES)
+            string(REGEX MATCH "#define ${_name}[ \t]+\\(([0-9]+)u \\* 1024u\\)" _hit "${_rp2040_map}")
+            if(NOT _hit)
+                message(FATAL_ERROR "rp2040_map.h has no ${_name}")
+            endif()
+            math(EXPR ${_name} "${CMAKE_MATCH_1} * 1024")
+        endforeach()
+        math(EXPR RP2040_IMAGE_MAX "${RP2040_SLOT_BYTES} - 4096")
+        math(EXPR _rp2040_fs_region "${RP2040_FS_BYTES} + ${RP2040_PEX_BYTES}")
+        math(EXPR _rp2040_end "${RP2040_FS_OFF} + ${_rp2040_fs_region} + ${RP2040_BT_BYTES}")
+        if(NOT _rp2040_end EQUAL 2097152)
+            message(FATAL_ERROR "RP2040 OTA map does not end at 2 MB")
+        endif()
+        if(BTGW_RP2040_SLOT EQUAL 0)
+            set(_rp2040_slot_off ${RP2040_SLOT0_OFF})
+        else()
+            set(_rp2040_slot_off ${RP2040_SLOT1_OFF})
+        endif()
+        math(EXPR _rp2040_origin "0x10000000 + ${_rp2040_slot_off}" OUTPUT_FORMAT HEXADECIMAL)
+        target_compile_definitions(btgw PRIVATE
+            FS_FLASH_OFF=${RP2040_FS_OFF}
+            FS_BT_TAIL=${RP2040_BT_BYTES}
+            FS_REGION_SIZE=${_rp2040_fs_region}
+            FS_PEX_SIZE=${RP2040_PEX_BYTES}
+            FS_FILE_MAX=262144)
+        file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/rp2040_slot_link)
+        file(WRITE ${CMAKE_BINARY_DIR}/rp2040_slot_link/pico_flash_region.ld
+            "/* Generated from src/ota/rp2040_map.h for slot ${BTGW_RP2040_SLOT}. */\nFLASH(rx) : ORIGIN = ${_rp2040_origin}, LENGTH = ${RP2040_IMAGE_MAX}\n")
+        pico_add_linker_script_override_path(btgw ${CMAKE_BINARY_DIR}/rp2040_slot_link
+            FILES pico_flash_region.ld)
+        file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/rp2040_boot_link)
+        file(WRITE ${CMAKE_BINARY_DIR}/rp2040_boot_link/pico_flash_region.ld
+            "/* Generated from src/ota/rp2040_map.h. Code stops at the state sectors. */\nFLASH(rx) : ORIGIN = 0x10000000, LENGTH = ${RP2040_BOOT_CODE_BYTES}\n")
+        add_executable(btgw_boot
+            src/ota/rp2040_boot.c
+            src/ota/rp2040_logic.c
+            src/ota/crc32.c
+            src/crypto/sha256.c)
+        target_include_directories(btgw_boot PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src)
+        target_compile_options(btgw_boot PRIVATE -Os)
+        target_link_libraries(btgw_boot pico_stdlib hardware_flash hardware_watchdog pico_bootrom)
+        pico_enable_stdio_usb(btgw_boot 0)
+        pico_enable_stdio_uart(btgw_boot 0)
+        pico_enable_stdio_rtt(btgw_boot 0)
+        pico_add_linker_script_override_path(btgw_boot ${CMAKE_BINARY_DIR}/rp2040_boot_link
+            FILES pico_flash_region.ld)
+        pico_add_extra_outputs(btgw_boot)
+        add_dependencies(btgw btgw_boot)
+    else()
+        target_compile_definitions(btgw PRIVATE
+            FS_FLASH_OFF=${_picow_off}
+            FS_BT_TAIL=${_picow_tail}
+            FS_REGION_SIZE=${_picow_region}
+            FS_PEX_SIZE=${_picow_pex}
+            FS_FILE_MAX=${_picow_file})
+        file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/pico_w_link)
+        configure_file(${CMAKE_CURRENT_LIST_DIR}/linker/pico_w_flash_region.ld
+            ${CMAKE_BINARY_DIR}/pico_w_link/pico_flash_region.ld COPYONLY)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            ${CMAKE_CURRENT_LIST_DIR}/linker/pico_w_flash_region.ld)
+        pico_add_linker_script_override_path(btgw ${CMAKE_BINARY_DIR}/pico_w_link
+            FILES pico_flash_region.ld)
+    endif()
+else()
+    pico_add_linker_script_override_path(btgw ${CMAKE_CURRENT_LIST_DIR}/linker
+        FILES pico_flash_region.ld)
+endif()
 
 # Flash, measured: the SD build's slot is 864 KiB and HTTPS (mbedTLS) took
 # most of what was left. BTstack (~105 KB at -O3) and FatFs (~27 KB) go -Os:

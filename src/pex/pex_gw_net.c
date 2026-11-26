@@ -207,7 +207,11 @@ int pex_http_start(const pex_http_req_t *q, pex_http_cb done, void *arg) {
         } else
 #endif
         if (v != LFILE_LFS || !h->fpath[0]) {
-            pex_seterr(PEX_EINVAL, CONFIG_SD ? "to_file must be lfs:/... or sd:/..." : "to_file must be lfs:/... (no SD card in this build)");
+#if CONFIG_SD
+            pex_seterr(PEX_EINVAL, "to_file must be lfs:/... or sd:/...");
+#else
+            pex_seterr(PEX_EINVAL, "to_file must be lfs:/... (no SD card in this build)");
+#endif
             memset(h, 0, sizeof *h);
             return PEX_EINVAL;
         }

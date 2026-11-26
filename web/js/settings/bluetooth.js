@@ -95,7 +95,6 @@ export class BluetoothSection extends PolledSection {
   }
 
   async poll() {
-    this._syncClassic();
     const jobs = [
       this.ws.call('bt.state').catch(() => ({})),
       this.ws.call('bond.list').catch(() => ({ bonds: [] })),

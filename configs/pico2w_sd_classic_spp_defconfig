@@ -1,9 +1,13 @@
-# SD image with Classic SPP, NAP, and peripheral advertising. Lua is off so
-# HTTPS (the 40 KB TLS pool), the W5500, and the SD card still link.
-# The product image stays configs/pico2w_sd_defconfig. The Lua Classic bench
-# stays configs/pico2w_sd_classic_defconfig.
+# Pico 2 W board defconfig. Each line below turns on a Kconfig symbol.
+# This one enables the W5500, the SD card, the Wi-Fi station, the SoftAP,
+# LE central, LE peripheral, Classic RFCOMM, and NAP. Lua is off so the
+# 40 KB HTTPS pool still leaves an 8 KB heap gap.
+# wifi.mode "both" runs the station and the SoftAP at once. "auto" is the
+# station with the SoftAP as fallback.
 CONFIG_BOARD_PICO2_W=y
 CONFIG_NET_WIFI=y
+CONFIG_NET_WIFI_STA=y
+CONFIG_NET_WIFI_AP=y
 CONFIG_NET_USB_NCM=y
 CONFIG_NET_NCM_IP0=192
 CONFIG_NET_NCM_IP1=168

@@ -1065,6 +1065,8 @@ def t_classic_contract():
     sd = open(os.path.join(ROOT, "configs/pico2w_sd_classic_defconfig")).read()
     if "CONFIG_BT_CLASSIC=y" not in sd or "CONFIG_NET_WIFI=y" not in sd or "CONFIG_NET_WIREGUARD=y" not in sd:
         return False, "the SD Classic image drops Classic, Wi-Fi, or WireGuard"
+    if "CONFIG_NET_WIFI_STA=y" not in sd or "CONFIG_NET_WIFI_AP=y" not in sd:
+        return False, "the SD Classic image drops the station or the SoftAP"
     if "# CONFIG_NET_HTTP_TLS is not set" not in sd:
         return False, "SD + Classic keeps the TLS pool, which misses the 8 KiB heap floor"
     if "# CONFIG_BT_CLASSIC_NAP is not set" not in sd:
@@ -1577,6 +1579,57 @@ def t_ota_partition_layout():
                   f"PEX {d['FS_PEX_SIZE'] // 1024} KB @ {d['FS_PEX_OFF'] // 1024} KB")
 
 
+def t_rp2040_ota_boot():
+    """Boot-record, trailer, and slot pick for the RP2040 second stage.
+
+    The packer uses the same CRC. The non-OTA Pico W map is a different test."""
+    ok, msg = _host_c("rp2040_boot",
+                      ["test/host/rp2040_boot_test.c", "src/ota/rp2040_logic.c", "src/ota/crc32.c"],
+                      "btgw_rp2040_boot", defs="")
+    if not ok:
+        return ok, msg
+    rc, out = sh("python3 tools/rp2040_pack.py --self-check")
+    if rc or "self-check ok" not in out:
+        line = (out.strip().splitlines() or ["pack self-check failed"])[-1]
+        return False, line[:90]
+    return True, msg
+
+
+def t_picow_flash_layout():
+    """The Pico W linker script and the two CMake splits fill 2 MB.
+
+    HTTP on keeps 752 KiB of LittleFS for the web tree and 256 KiB of PEX.
+    HTTP off swaps those sizes. fs.h stays the 4 MB map; the Pico W image
+    passes its own numbers."""
+    cm = open(os.path.join(ROOT, "CMakeLists.txt")).read()
+    nums = {}
+    for name, val in re.findall(r"^set\(BTGW_PICOW_([A-Z0-9_]+)\s+(\d+)\)", cm, re.M):
+        nums[name] = int(val)
+    need = ("FW_KB", "BT_KB", "REGION_KB", "HTTP_FS_KB", "HTTP_PEX_KB",
+            "HTTP_FILE_KB", "NOHTTP_FS_KB", "NOHTTP_PEX_KB", "NOHTTP_FILE_KB")
+    missing = [k for k in need if k not in nums]
+    if missing:
+        return False, "CMakeLists missing " + ", ".join(missing)
+    if nums["FW_KB"] + nums["REGION_KB"] + nums["BT_KB"] != 2048:
+        return False, "Pico W regions do not add to 2 MB"
+    if nums["HTTP_FS_KB"] + nums["HTTP_PEX_KB"] != nums["REGION_KB"]:
+        return False, "HTTP split does not fill the region"
+    if nums["NOHTTP_FS_KB"] + nums["NOHTTP_PEX_KB"] != nums["REGION_KB"]:
+        return False, "headless split does not fill the region"
+    if nums["HTTP_FILE_KB"] > nums["HTTP_FS_KB"] or nums["NOHTTP_FILE_KB"] > nums["NOHTTP_FS_KB"]:
+        return False, "FS_FILE_MAX is larger than LittleFS"
+    if nums["HTTP_FS_KB"] != 752 or nums["NOHTTP_PEX_KB"] != 752:
+        return False, "the web volume and the headless PEX partition are not 752 KiB"
+    ld = open(os.path.join(ROOT, "linker/pico_w_flash_region.ld")).read()
+    m = re.search(r"LENGTH\s*=\s*(\d+)\s*\*\s*1024", ld)
+    if not m or int(m.group(1)) != nums["FW_KB"]:
+        return False, "pico_w linker LENGTH != firmware region"
+    if "FS_FLASH_OFF=${_picow_off}" not in cm or "FS_PEX_SIZE=${_picow_pex}" not in cm:
+        return False, "Pico W build does not pass FS_FLASH_OFF / FS_PEX_SIZE"
+    return True, (f"firmware {nums['FW_KB']} KiB, HTTP {nums['HTTP_FS_KB']}/{nums['HTTP_PEX_KB']} KiB, "
+                  f"headless {nums['NOHTTP_FS_KB']}/{nums['NOHTTP_PEX_KB']} KiB")
+
+
 def t_ota_keys():
     """Only the public key is in the tree; nothing tracked holds private material."""
     hdr = open(os.path.join(ROOT, "src/ota/ota_pubkey.h")).read()
@@ -1667,6 +1720,8 @@ def main():
     step(0, "wg_is_confirmed is declared, reported and consulted", t_wg_confirmed_exists)
     step(0, "DHCP servers bind their own address", t_dhcp_binds_specific_ip)
     step(0, "OTA flash layout is consistent", t_ota_partition_layout)
+    step(0, "Pico W flash splits fill 2 MB", t_picow_flash_layout)
+    step(0, "RP2040 OTA boot record and packer CRC", t_rp2040_ota_boot)
     step(0, "OTA keys: public in tree, private out", t_ota_keys)
     step(0, "SMP writes flash from the loop only", t_ota_flash_from_loop_only)
     step(0, "anker model tables name A1761 and A2687", t_anker_model_schemas)

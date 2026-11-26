@@ -1,5 +1,6 @@
-/* WiFi: station mode with a SoftAP fallback, backed by a LittleFS credential
- * store (src/config/config.c). Compiled only when CONFIG_NET_WIFI is on.
+/* WiFi: station (CONFIG_NET_WIFI_STA) and SoftAP (CONFIG_NET_WIFI_AP),
+ * backed by a LittleFS credential store (src/config/config.c). The file is
+ * compiled when CONFIG_NET_WIFI is on. A board defconfig turns each role on.
  *
  * The contract every caller has to respect: NOTHING here touches the radio
  * synchronously. Every entry point sets a pending flag that wifi_poll() drains
@@ -55,6 +56,11 @@ bool wifi_connect(const char *ssid, const char *psk);
 /* Re-reads cfg_mode() and moves to the arrangement it asks for. Call after
  * changing the mode or the AP credentials. */
 void wifi_apply_mode(void);
+
+/* True when this image built the role that mode needs. "off" is always
+ * true. "sta" and "auto" need NET_WIFI_STA. "ap" needs NET_WIFI_AP.
+ * "both" needs both. The store still accepts every name. */
+bool wifi_mode_built(const char *mode);
 
 /* Bluetooth coexistence for joins (saved in cfg/wifi.json, default "window"):
  *   window  a join under open BLE links takes a bounded radio window (links closed)

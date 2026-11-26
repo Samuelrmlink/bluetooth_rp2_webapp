@@ -81,7 +81,11 @@ static int h_info(const smp_req_t *req, cbor_enc_t *e) {
     int me = ota_slot_active();
     if (me >= 0) ota_slot_version_str(me, v, sizeof v);
     char out[96];
+#if CONFIG_OTA_RP2040
+    snprintf(out, sizeof out, "btgw %s rp2040 slot %c", v, me >= 0 ? "01"[me] : '-');
+#else
     snprintf(out, sizeof out, "btgw %s rp2350 slot %c", v, me >= 0 ? "AB"[me] : '-');
+#endif
     cbor_kv_tstr(e, "output", out);
     return 0;
 }
@@ -90,7 +94,11 @@ static int h_bootloader_info(const smp_req_t *req, cbor_enc_t *e) {
     char q[16] = "";
     cbor_get_tstr(req->payload, req->plen, "query", q, sizeof q);
     if (q[0] == 0) {
+#if CONFIG_OTA_RP2040
+        cbor_kv_tstr(e, "bootloader", "btgw-rp2040");
+#else
         cbor_kv_tstr(e, "bootloader", "RP2350 ROM");
+#endif
     } else if (strcmp(q, "mode") == 0) {
         /* 5 = direct XIP with revert: the honest MCUboot analogue of the
          * ROM's A/B pick plus try-before-you-buy. */

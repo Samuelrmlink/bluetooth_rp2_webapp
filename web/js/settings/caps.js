@@ -8,6 +8,7 @@ const ALWAYS = new Set(['sect-ui', 'sect-system']);
 
 // A section is shown when any listed module or transport is present.
 const RULES = {
+  'sect-name': { modules: ['mdns'] },
   'sect-wifi': { modules: ['wifi'] },
   'sect-nap': { transports: ['bnep'] },
   'sect-ethernet': { modules: ['eth'] },

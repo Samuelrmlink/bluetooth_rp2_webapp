@@ -1331,9 +1331,16 @@ static int l_mdns_peers(lua_State *L) {
     lua_newtable(L);
     mdns_peer_view_t v;
     for (int i = 0; mdns_peer_at(i, &v); i++) {
-        lua_createtable(L, 0, 7);
+        lua_createtable(L, 0, 8);
         lua_pushstring(L, v.name); lua_setfield(L, -2, "name");
         lua_pushstring(L, v.ip); lua_setfield(L, -2, "ip");
+        lua_createtable(L, v.n_ips > 0 ? v.n_ips : 0, 0);
+        for (int j = 0; j < v.n_ips && j < 4; j++) {
+            if (!v.ips[j]) { continue; }
+            lua_pushstring(L, v.ips[j]);
+            lua_rawseti(L, -2, j + 1);
+        }
+        lua_setfield(L, -2, "ips");
         lua_pushinteger(L, v.port); lua_setfield(L, -2, "port");
         lua_pushstring(L, v.board); lua_setfield(L, -2, "board");
         if (v.assets < 0) { lua_pushnil(L); } else { lua_pushinteger(L, v.assets); }

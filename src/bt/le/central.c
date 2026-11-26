@@ -146,6 +146,8 @@ static void merge_ad(bt_device_t *d, const uint8_t *data, uint8_t len) {
     }
 }
 
+static bool scan_emit_ok(const bt_device_t *d);
+
 static void on_advertisement(uint8_t *pkt) {
     bd_addr_t addr;
     gap_event_advertising_report_get_address(pkt, addr);
@@ -173,6 +175,13 @@ static void on_advertisement(uint8_t *pkt) {
     else         { memcpy(d->adv, data, dlen); d->adv_len = dlen; }
 
     if (!passes_filter(d)) {
+        return;
+    }
+    /* One report per advertisement flooded every websocket. Emit the first
+     * sighting of a scan session, a change of name / services / connectable,
+     * or an RSSI step of 10 dB, and not an RSSI step more often than 2 s.
+     * scan.list still returns the registry, so a missed event can be queried. */
+    if (!scan_emit_ok(d)) {
         return;
     }
     /* static: with the raw payloads a device's JSON outgrew what this
@@ -206,6 +215,61 @@ void le_central_init(void) {
 static bool s_scan_live;
 static uint32_t s_scan_gen;      /* counts scan sessions: one per le_scan_start */
 uint32_t le_scan_gen(void) { return s_scan_gen; }
+
+/* One report per advertisement flooded every websocket. Emit the first
+ * sighting of a scan session, a change of name / services / connectable,
+ * or an RSSI step of 10 dB, and not an RSSI step more often than 2 s.
+ * scan.list still returns the registry, so a missed event can be queried. */
+#define SCAN_EMIT_SLOTS 32
+typedef struct {
+    bool used;
+    uint8_t addr[6];
+    uint32_t gen;
+    uint32_t ms;
+    uint32_t fp;
+    int8_t rssi;
+} scan_emit_t;
+static scan_emit_t scan_emit[SCAN_EMIT_SLOTS];
+
+static uint32_t scan_fp(const bt_device_t *d) {
+    uint32_t h = 2166136261u;
+    for (const char *p = d->name; *p; p++) { h = (h ^ (uint8_t)*p) * 16777619u; }
+    h ^= d->connectable ? 1u : 0u;
+    h ^= (uint32_t)d->n_uuid16 << 8;
+    for (uint8_t i = 0; i < d->n_uuid16 && i < BT_UUIDS_MAX; i++) { h = (h ^ d->uuid16[i]) * 16777619u; }
+    h ^= d->mfg_len;
+    for (uint8_t i = 0; i < d->mfg_len && i < 4; i++) { h = (h ^ d->mfg[i]) * 16777619u; }
+    return h;
+}
+
+static bool scan_emit_ok(const bt_device_t *d) {
+    uint32_t gen = s_scan_gen;
+    uint32_t fp = scan_fp(d);
+    scan_emit_t *slot = NULL;
+    scan_emit_t *free_s = NULL;
+    scan_emit_t *old = NULL;
+    for (int i = 0; i < SCAN_EMIT_SLOTS; i++) {
+        scan_emit_t *s = &scan_emit[i];
+        if (s->used && memcmp(s->addr, d->addr, 6) == 0) { slot = s; break; }
+        if (!s->used && !free_s) { free_s = s; }
+        if (s->used && (!old || (int32_t)(s->ms - old->ms) < 0)) { old = s; }
+    }
+    if (!slot) { slot = free_s ? free_s : old; }
+    if (!slot) { return true; }
+    bool fresh = !slot->used || slot->gen != gen || memcmp(slot->addr, d->addr, 6) != 0;
+    int dr = (int)d->rssi - (int)slot->rssi;
+    if (dr < 0) { dr = -dr; }
+    bool rssi = !fresh && slot->fp == fp && dr >= 10 && (uint32_t)(d->last_seen_ms - slot->ms) >= 2000u;
+    bool ident = !fresh && slot->fp != fp;
+    if (!fresh && !rssi && !ident) { return false; }
+    slot->used = true;
+    memcpy(slot->addr, d->addr, 6);
+    slot->gen = gen;
+    slot->ms = d->last_seen_ms;
+    slot->fp = fp;
+    slot->rssi = d->rssi;
+    return true;
+}
 static uint8_t s_scan_duty;      /* SCAN_DUTY_* last given to the controller */
 static bool s_scan_active_set;   /* active flag last given to the controller */
 

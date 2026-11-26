@@ -1,0 +1,33 @@
+# Pico W without the HTTP server. LittleFS shrinks to 256 KiB and the PEX
+# partition grows to 752 KiB. No browser, so a module cannot be installed
+# from the editor on this image.
+CONFIG_BOARD_PICO_W=y
+CONFIG_NET_WIFI=y
+CONFIG_NET_WIFI_STA=y
+CONFIG_NET_WIFI_AP=y
+CONFIG_NET_USB_NCM=y
+CONFIG_NET_NCM_IP0=192
+CONFIG_NET_NCM_IP1=168
+CONFIG_NET_NCM_IP2=8
+CONFIG_NET_MDNS=y
+CONFIG_NET_HOSTNAME="bluetooth-rp2-webapp"
+# CONFIG_NET_HTTP_SERVER is not set
+# No connection table, so the 32 KB lwIP heap and PEX pool still leave a
+# C heap. The HTTP images drop both to 16 KB.
+CONFIG_LWIP_MEM_SIZE_KB=32
+CONFIG_BT_LE=y
+CONFIG_BT_MAX_LINKS=2
+# CONFIG_BT_CLASSIC is not set
+CONFIG_PEX_POOL_KB=32
+CONFIG_IO_PINS=y
+CONFIG_IO_GPIO=y
+CONFIG_IO_ADC=y
+CONFIG_IO_I2C=y
+CONFIG_IO_SPI=y
+# Development loads unsigned PEX modules. A release image turns this off.
+CONFIG_PEX_ALLOW_UNSIGNED=y
+# CONFIG_LUA_ENABLE is not set
+# CONFIG_NET_WIREGUARD is not set
+# CONFIG_NET_ETH_W5500 is not set
+# CONFIG_SD is not set
+# CONFIG_OTA is not set

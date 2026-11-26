@@ -62,7 +62,7 @@
 #include "net/sntp_time.h"
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
 #include "ota/smp.h"
 #endif
 #endif
@@ -86,7 +86,26 @@
  * It is evidence only when the board rebooted on its own. */
 bool boot_after_watchdog;
 
+/* Set once TinyUSB is running. The filesystem format and the CYW43
+ * firmware download both call btgw_boot_service() so a slow first boot
+ * keeps the USB pull-up answered and the watchdog fed. */
+bool btgw_usb_started;
+
+void btgw_boot_service(void) {
+#if CONFIG_NET_USB_NCM
+    if (btgw_usb_started) {
+        tud_task();
+    }
+#endif
+    watchdog_update();
+}
+
 int main(void) {
+    /* The slot bootloader clears PRIMASK and jumps here. A hardware reset
+     * leaves interrupts enabled; this jump does not, and nothing in the
+     * startup path turns them back on. USB and the radio then sit until the
+     * watchdog fires. */
+    __asm volatile("cpsie i" ::: "memory");
     crumb_boot();
     stackmark_paint();
     stdio_init_all();
@@ -118,6 +137,21 @@ int main(void) {
         printf("main: REBOOTED BY WATCHDOG -- the previous boot's loop stopped running\n");
     }
 
+#if CONFIG_NET_USB_NCM
+    /* Before LittleFS and the radio. Those two run with the watchdog already
+     * armed, and USB used to start only after both. A reset in that window
+     * never enables the pull-up, so a plugged-in board looks absent. */
+    usb_ncm_ensure_mac();
+    tud_init(0);
+    btgw_usb_started = true;
+    /* Let the host finish enumeration before the filesystem erase stalls
+     * tud_task() for a sector time. */
+    absolute_time_t usb_up = make_timeout_time_ms(400);
+    while (!time_reached(usb_up)) {
+        btgw_boot_service();
+    }
+#endif
+
     /* Nothing here is fatal. A board with a corrupt filesystem should still
      * come up far enough to be talked to and fixed, so every failure is a log
      * line and the loop still runs. */
@@ -143,9 +177,12 @@ int main(void) {
     if (cyw43_arch_init()) {
         printf("cyw43: init failed -- no Wi-Fi and no Bluetooth this boot\n");
     } else {
+#if CONFIG_OTA || CONFIG_OTA_RP2040
         /* Before bt_init / wifi: the radio just freed its 4 KB work area,
-         * and the buy buffer has to come from that heap. See ota_slot.c. */
+         * and the buy buffer has to come from that heap. See ota_slot.c.
+         * Images without OTA do not link ota_slot.c. */
         ota_reserve_buy_buf();
+#endif
         printf("cyw43: up\n");
 #if CONFIG_BT_LE
         bt_init();
@@ -174,11 +211,8 @@ int main(void) {
     gw_lan_init();
 
 #if CONFIG_NET_USB_NCM
-    /* Explicit, because pico_stdio_usb is off: nothing else brings TinyUSB up,
-     * and without this the host sees the pull-up but every control transfer
-     * times out ("device not accepting address, error -71"). tud_task() is
-     * then pumped from the loop below -- never from an IRQ. */
-    tud_init(0);
+    /* tud_init() already ran, before the filesystem. The netif waits until
+     * lwIP exists. tud_task() is pumped from the loop below, never from an IRQ. */
     usb_ncm_init();
     printf("ncm: device %d.%d.%d.%d\n", USB_IP0, USB_IP1, USB_IP2, USB_IP3);
 #endif
@@ -220,7 +254,7 @@ int main(void) {
     http_server_start();
 #endif
     ops_init_all();
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
     /* After the network: the SMP socket serves every interface, and the
      * try-before-you-buy gate inside ota_tick() counts loop passes from here. */
     ota_init();
@@ -259,7 +293,7 @@ int main(void) {
         watchdog_update();
         if (api_reboot_due()) {
             printf("main: reboot requested over the API\n");
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
             ota_reboot(false);          /* powers the radio down first */
 #else
             launch_mark_requested();
@@ -361,7 +395,7 @@ int main(void) {
         crumb(CRUMB_LOOP_WG);
         wg_tick();
 #endif
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
         crumb(CRUMB_LOOP_OTA);
         ota_tick();
 #endif

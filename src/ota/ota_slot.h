@@ -1,4 +1,12 @@
 /*
+ * The two firmware slots.
+ *
+ * CONFIG_OTA (RP2350) implements this header in ota_slot.c. The boot ROM
+ * translates either slot onto 0x10000000. CONFIG_OTA_RP2040 implements the
+ * same calls in rp2040_slot.c. That chip does not translate, so each slot
+ * is a separate link and a second-stage bootloader picks one. The ESP32-C5
+ * image does not use this header.
+ *
  * The two firmware slots, as the RP2350 boot ROM sees them.
  *
  * There is no bootloader of ours: the ROM reads the partition table at the

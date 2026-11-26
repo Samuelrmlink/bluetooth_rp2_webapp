@@ -29,10 +29,12 @@
  * get QUIET_GUARD_MS of scanning before another slot is granted. The
  * holder's own requests still run during its slot.
  *
- * The requests outlive any one scan session: a scan the web page or Lua
- * started, a timeout, or WiFi taking the radio ends that session, and the
- * next poll starts a scan again for whoever still wants one. A scan the web
- * page or Lua started is never stopped from here. */
+ * The requests outlive any one scan session: a timeout or WiFi taking the
+ * radio ends that session, and the next poll starts a scan again for whoever
+ * still wants one. The web Scanner's scan.start is the gateway request
+ * (mod == NULL) and scan.stop drops only that request. A scan Lua started
+ * with le_scan_start directly is still not one of these requests, so a
+ * module's stop does not end it. */
 #define SREQS 8
 #define LOW_BURST_MAX_MS 30000u
 #define LOW_BURST_MIN_MS 1000u
@@ -55,6 +57,8 @@ typedef struct {
 static sreq_t s_req[SREQS];
 static uint32_t s_ours_gen;      /* le_scan_gen() of the scan started here; 0 none */
 static uint8_t s_ours_active;
+static le_scan_filter_t s_gw_filter;   /* used while the gateway request is driving */
+static le_scan_filter_t s_applied;
 
 static struct {
     bool on;
@@ -129,6 +133,7 @@ void pex_scan_sched_apply(void) {
     uint32_t now = sched_now();
     if (s_quiet.on && after_or_at(now, s_quiet.end_ms)) { quiet_end(now); }
     bool want = false;
+    bool gw_driving = false;
     uint8_t active = 0;
     for (int i = 0; i < SREQS; i++) {
         sreq_t *r = &s_req[i];
@@ -138,6 +143,7 @@ void pex_scan_sched_apply(void) {
             if (held_off(r)) { continue; }
             want = true;
             active |= r->active;
+            if (!r->mod) { gw_driving = true; }
             continue;
         }
         if (held_off(r)) {
@@ -151,20 +157,56 @@ void pex_scan_sched_apply(void) {
         }
         if (r->burst_end_ms) { want = true; active |= r->active; }
     }
+    le_scan_filter_t f;
+    if (gw_driving) {
+        f = s_gw_filter;
+    } else {
+        memset(&f, 0, sizeof f);
+        f.active = active != 0;
+        f.rssi_min = -127;
+    }
     bool ours = s_ours_gen && le_scanning() && le_scan_gen() == s_ours_gen;
     if (want) {
-        if (!le_scanning() || (ours && active != s_ours_active)) {
-            le_scan_filter_t f;
-            memset(&f, 0, sizeof f);
-            f.active = active != 0;
-            f.rssi_min = -127;
+        /* A scan someone else started (Lua's le_scan_start) is left alone.
+         * A scan this scheduler started is restarted when its filter changes,
+         * which is how Stop hands the radio back to a module's open burst. */
+        if (!le_scanning() || (ours && (f.active != s_ours_active || memcmp(&f, &s_applied, sizeof f) != 0))) {
             /* Refused while WiFi holds the radio: the next poll asks again. */
-            if (le_scan_start(&f, 0)) { s_ours_gen = le_scan_gen(); s_ours_active = active; }
+            if (le_scan_start(&f, 0)) {
+                s_ours_gen = le_scan_gen();
+                s_ours_active = f.active;
+                s_applied = f;
+            }
         }
     } else if (ours) {
         le_scan_stop();
         s_ours_gen = 0;
     }
+}
+
+int pex_scan_sched_gateway(uint32_t duration_ms, int active, const le_scan_filter_t *filter) {
+    sreq_t *r = req_new(NULL);
+    if (!r) { return PEX_ENOMEM; }
+    r->prio = PRIO_HIGH;
+    r->active = active != 0;
+    r->until_ms = duration_ms ? sched_now() + duration_ms : 0;
+    r->burst_end_ms = 0;
+    if (filter) {
+        s_gw_filter = *filter;
+    } else {
+        memset(&s_gw_filter, 0, sizeof s_gw_filter);
+        s_gw_filter.active = active != 0;
+        s_gw_filter.rssi_min = -127;
+    }
+    s_gw_filter.active = active != 0;
+    pex_scan_sched_apply();
+    return PEX_OK;
+}
+
+void pex_scan_sched_gateway_stop(void) {
+    sreq_t *r = req_of(NULL);
+    if (r) { r->used = false; }
+    pex_scan_sched_apply();
 }
 
 static void req_drop(pex_mod_t *m) {

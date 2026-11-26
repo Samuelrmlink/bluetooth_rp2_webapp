@@ -29,7 +29,7 @@ import { HelpModal } from './modals/help.js';
 import { readLayoutStore, writeLayoutStore, readPrefs, writePrefs } from './prefs.js';
 import { BUILTIN_WINDOWS, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions } from './extensions.js';
-import { createRegistry, loadFolderLaunchers, normalizeLauncher } from './launchers.js';
+import { createRegistry, loadFolderLaunchers, loadHostLaunchers, normalizeLauncher } from './launchers.js';
 import { SETTINGS_SECTIONS } from './settings/index.js';
 import { GattLog } from './gattlog.js';
 import { DeviceStore } from './gattdb.js';
@@ -353,10 +353,18 @@ class App {
       });
     } catch (e) {
       this.log('!', `launchers: ${e?.message || e}`);
-      return;
+      found = null;
+    }
+    let hostApps = null;
+    try {
+      hostApps = await loadHostLaunchers();
+    } catch (e) {
+      this.log('!', `launchers: ${e?.message || e}`);
     }
     if (gen !== this._scanGen) return;
-    for (const volume of ['lfs', 'sd']) {
+    found = found || {};
+    found.host = hostApps;
+    for (const volume of ['lfs', 'sd', 'host']) {
       const apps = found[volume];
       if (!apps) continue;
       for (const id of this._launchers.replaceVolume(volume, apps)) {
@@ -710,10 +718,11 @@ class App {
         this.sysInfo = s;
         setSd((s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
         info.textContent = s.firmware ? `firmware ${s.firmware}` : '';
-        this._scanLaunchers();
       } catch {
         info.textContent = '';
       }
+      // Host apps are on this machine. Scan them even when no board answered.
+      this._scanLaunchers();
       for (const [, w] of this.windows) {
         // A remote tool's socket is not this page's. Its own session tells it.
         if (w.win.ws && w.win.ws !== this.ws) continue;

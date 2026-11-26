@@ -15,18 +15,30 @@
  * the current one: fs_init mounts it and does not treat it as legacy. */
 /* 4 MB part (docs/flash-layout.md). LittleFS (FS_SIZE), then the PEX
  * partition (FS_PEX_SIZE). The last 16 KiB is BTstack's NVM (bonds and the
- * LE device DB) via pico_btstack_flash_bank. Stay below it. */
+ * LE device DB) via pico_btstack_flash_bank. Stay below it. A Pico W build
+ * overrides FS_FLASH_OFF, FS_BT_TAIL, FS_REGION_SIZE and FS_PEX_SIZE; the
+ * numbers below stay the Pico 2 W map. */
+/* A Pico W build passes FS_FLASH_OFF on the command line. Host tests do the
+ * same and are not PICO_ON_DEVICE, so the test below stays false and they
+ * never include the SDK header. */
+#if defined(PICO_ON_DEVICE) || !defined(FS_FLASH_OFF)
+#define FS_NEED_READ_BASE 1
+#endif
 #ifndef FS_FLASH_OFF
 #define FS_FLASH_OFF (2368u * 1024u)
+#endif
+#ifdef FS_NEED_READ_BASE
 /* See the read hook in fs.c: on RP2350 flash is read through the alias that
  * ignores QMI address translation, so the filesystem stays reachable when
- * the firmware is booted from an A/B slot (src/ota/). */
+ * the firmware is booted from an A/B slot (src/ota/). RP2040 has no such
+ * window; its address map leaves the alias undefined and reads use XIP_BASE. */
 #include "hardware/regs/addressmap.h"   /* the #ifdef below is false without it: that fault was found on the bench */
 #ifdef XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE
 #define FS_READ_BASE XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE
 #else
 #define FS_READ_BASE XIP_BASE
 #endif
+#undef FS_NEED_READ_BASE
 #endif
 #ifndef FS_BT_TAIL
 #define FS_BT_TAIL   (16u * 1024u)
@@ -53,8 +65,11 @@
  * write. 128 KiB until the Lua file API arrived; 1 MiB lets a browser drop a
  * firmware image for a peripheral into LittleFS. Nothing in LittleFS or in
  * the streaming paths cares (a 1 MiB file is a CTZ skip-list of 257 blocks);
- * the limit only keeps one file from eating the 2 MiB volume by accident. */
+ * the limit only keeps one file from eating the volume by accident. A Pico W
+ * build passes a smaller FS_FILE_MAX, because that volume is not 2 MiB. */
+#ifndef FS_FILE_MAX
 #define FS_FILE_MAX (1024u * 1024u)
+#endif
 #define FS_READS 8
 
 bool fs_init(void);

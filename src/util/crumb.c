@@ -66,6 +66,21 @@ void crumb_hardfault_c(uint32_t *frame, uint32_t exc_lr) {
 }
 
 __attribute__((naked)) void isr_hardfault(void) {
+#if defined(__ARM_ARCH_6M__)
+    /* Thumb-1 has no IT block and no tst-immediate. Bit 2 of EXC_RETURN
+     * still selects PSP (1) or MSP (0), same as on M33. */
+    __asm volatile(
+        "movs r0, #4\n"
+        "mov  r1, lr\n"
+        "tst  r1, r0\n"
+        "beq  .Lhf_msp\n"
+        "mrs  r0, psp\n"
+        "b    .Lhf_go\n"
+        ".Lhf_msp:\n"
+        "mrs  r0, msp\n"
+        ".Lhf_go:\n"
+        "b    crumb_hardfault_c\n");
+#else
     __asm volatile(
         "mov r1, lr\n"
         "tst lr, #4\n"
@@ -73,4 +88,5 @@ __attribute__((naked)) void isr_hardfault(void) {
         "mrseq r0, msp\n"
         "mrsne r0, psp\n"
         "b crumb_hardfault_c\n");
+#endif
 }

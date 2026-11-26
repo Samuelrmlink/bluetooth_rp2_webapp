@@ -1,23 +1,38 @@
 mainmenu "bluetooth_rp2_webapp configuration"
 
 comment "Board / platform"
+comment "The choice selects the header in boards/. That header selects the chip."
+
+choice
+    prompt "Board"
+    default BOARD_PICO2_W
+    help
+      One board per image. CMake reads this symbol from the defconfig and
+      sets PICO_BOARD before the SDK picks the toolchain. The header in
+      boards/ sets the chip (RP2040 or RP2350). Feature options below are
+      independent of that.
 
 config BOARD_PICO2_W
-    bool "Target: Raspberry Pi Pico 2 W (RP2350A)"
-    default y
+    bool "Raspberry Pi Pico 2 W (RP2350A)"
     help
-      The validated target. RP2350A, 520 KB SRAM, 4 MB flash, CYW43439
-      dual-mode radio. Unset only when building for an RP2040 Pico W, which
-      is supported in principle but not validated.
+      The product image. RP2350A, 520 KB SRAM, 4 MB flash, CYW43439.
+      boards/pico2_w.h sets rp2350-arm-s.
+
+config BOARD_PICO_W
+    bool "Raspberry Pi Pico W (RP2040)"
+    help
+      RP2040, 264 KB SRAM, 2 MB flash, CYW43439. boards/pico_w.h sets
+      rp2040. The images under configs/picow_*_defconfig are the small
+      ones: PEX and BLE, with Classic, Ethernet, and the HTTP server
+      each optional. Not the product image.
 
 config BOARD_ESP32_C5
-    bool "Target: ESP32-C5"
-    default n
-    depends on !BOARD_PICO2_W
+    bool "ESP32-C5"
     help
-      ESP32-C5, for 5 GHz Wi-Fi. Specified and not built. Pico cmake still
-      configures a Pico board. configs/esp32c5_defconfig waits until an
-      ESP-IDF build exists. The order is in docs/Feature-Roadmap.md.
+      ESP32-C5, for 5 GHz Wi-Fi. This Pico CMake tree refuses the symbol.
+      The image is the ESP-IDF project in esp32c5/.
+
+endchoice
 
 source "src/radio/Kconfig"
 source "src/can/Kconfig"
