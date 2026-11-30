@@ -37,6 +37,10 @@ The `xiao-c5` image (`CONFIG_SPIRAM=y`, quad PSRAM, 8 MiB flash) aborts at boot 
 
 mcusim `dev` booted the `waveshare-c5-mini` BLE image to `app_main` with mock Wi-Fi and mock BLE. It showed that the 4 MiB, no-PSRAM C5 runs out of heap with BLE plus a 72 KB PEX pool (6 KB free, `httpd did not start`). That is a firmware problem, being fixed on the firmware side. It's recorded here as the kind of result C5-3 should make easy to gate on.
 
+### C5-6. Mock Wi-Fi heap fidelity
+
+`wifi = "mock"` replaces the closed driver, so its heap use is missing from the simulation. Calibration (2026-11-30): the same no-BLE btgw-esp32c5 image with a W5500 reports about 115 KB free in mcusim and about 75 KB free on a real Waveshare C5 (`tel.sample` heap). A BLE + Anker image that kept 21.5 KB free in mcusim lost its network on hardware. Gap: have the mock allocate what the real driver does at init and while associated (static and dynamic RX/TX buffers per sdkconfig, the driver tasks' stacks, the WPA supplicant), or report an estimate, so heap gates in C5-3 mean the same thing as on silicon.
+
 ## From the C6 work
 
 Checked read-only by the C6 session. `feature/esp32c6` in mcusim has no commits beyond `dev`. The C6 work is uncommitted in `~/Work/mcusim-agents/c6-base` (`agent/c6-base`). `crates/chip-esp32c6` there has `regs.rs`, `rom.rs`, `image.rs`, `hooks.rs`, `intmtx.rs`, `builder.rs` and `lib.rs`, and no `periph/` or `boards/` yet.
