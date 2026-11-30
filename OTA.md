@@ -323,5 +323,23 @@ boots the previous slot. `state-write` also refuses an image whose
 `esp_app_desc` version is not strictly newer. That string is `PROJECT_VER`
 in `esp32c5/CMakeLists.txt`, currently `1.0.0`.
 
+### ESP32-C6
+
+The same project builds the ESP32-C6 image. The target picks the chip, the
+image name (`btgw-esp32c6`), the board string, and the PEX arch (`c6`). Give
+each chip its own build directory and sdkconfig so the two do not overwrite
+each other:
+
+```sh
+cd esp32c5
+idf.py -B build-esp32c6 -DIDF_TARGET=esp32c6 -DSDKCONFIG=build-esp32c6/sdkconfig build
+idf.py -B build-esp32c6 -p /dev/ttyACM0 flash monitor
+python3 ../tools/ota_release.py build-esp32c6/btgw-esp32c6.bin --out btgw-c6.smp.bin
+```
+
+Partitions, rollback, the signature, and the confirm step are the C5 ones.
+Uploading a C5 file to a C6 fails at `esp_ota_end`, because the ESP image
+header carries the chip id.
+
 The image joins a station at boot (default SSID `mcusim`) and listens on
 UDP 1337. It does not include the W5500, WireGuard, or the gateway LAN.

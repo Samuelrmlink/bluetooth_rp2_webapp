@@ -39,6 +39,7 @@ endif()
 idf_component_register(
     SRCS
         "app_main.c"
+        "board_init.c"
         "smp_udp.c"
         "img_mgmt.c"
         "os_mgmt.c"
@@ -98,11 +99,21 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     LFS_NAME_MAX=64
     SPIBUS_C5=1)
 
+# The PEX target id follows the chip: the loader accepts only its own.
+if(IDF_TARGET STREQUAL "esp32c6")
+    set(btgw_pex_arch c6)
+    set(btgw_pex_target 0x0104u)
+else()
+    set(btgw_pex_arch c5)
+    set(btgw_pex_target 0x0103u)
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE PEX_HOST_TARGET=${btgw_pex_target})
+
 include(${CMAKE_CURRENT_LIST_DIR}/../../pex/runtime/pex_runtime.cmake)
 pex_runtime_add(${COMPONENT_LIB} NO_PICO_PORT GROUPS bt)
 pex_add_module(hello
     SOURCES ${CMAKE_CURRENT_LIST_DIR}/../modules/hello/hello.c
-    TARGETS c5
+    TARGETS ${btgw_pex_arch}
     MODEL reloc
     KIND app
     VERSION 0.1.0

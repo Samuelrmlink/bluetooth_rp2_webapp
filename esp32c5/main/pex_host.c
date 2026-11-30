@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "sdkconfig.h"
+#include "board.h"
 #include "esp_cache.h"
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -101,7 +102,7 @@ void pex_host_init(void) {
     pex_config_t c = {
         .pool = pool, .pool_size = sizeof pool,
         .policy = PEX_POLICY_ALLOW_UNSIGNED,
-        .verify = pex_verify, .host_name = "esp32c5", .flash = fp,
+        .verify = pex_verify, .host_name = BTGW_BOARD, .flash = fp,
         .on_unload = ble_pex_unload,
     };
     if (pex_init(&c) != PEX_OK) {
@@ -278,14 +279,14 @@ static int file_read(void *ctx, uint32_t off, void *dst, uint32_t n) {
     return fs_pread(*(fs_rd_t **)ctx, off, dst, n);
 }
 
-/* Installed copy first, then pex/<name>.c5.pex. Starts it. */
+/* Installed copy first, then pex/<name>.<arch>.pex. Starts it. */
 static int load_installed_or_file(const char *name) {
     int err = 0;
     pex_load_opts_t opt = { .name = name };
     pex_mod_t *m = pex_load_installed(name, &opt, &err);
     if (!m) {
         char path[64];
-        snprintf(path, sizeof path, "pex/%s.c5.pex", name);
+        snprintf(path, sizeof path, "pex/%s." BTGW_PEX_ARCH ".pex", name);
         if (load_from_path(path, name, true, &err)) return err ? err : PEX_EIO;
         return PEX_OK;
     }
@@ -326,7 +327,7 @@ static int op_load(const char *frame, char *dst, size_t cap, const char **err) {
                 return 0;
             }
         }
-        snprintf(path, sizeof path, "pex/%s.c5.pex", name);
+        snprintf(path, sizeof path, "pex/%s." BTGW_PEX_ARCH ".pex", name);
     }
     if (load_from_path(path, name, false, &lerr)) {
         *err = pex_errmsg();
@@ -351,7 +352,7 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
                      (unsigned long)st.entries, (unsigned long)st.rw_area, (unsigned long)st.rw_room);
         }
         int n = snprintf(dst, cap,
-            "{\"runtime\":\"%s\",\"api\":\"%d.%d\",\"arch\":\"c5\",\"up\":true,\"policy\":\"%s\","
+            "{\"runtime\":\"%s\",\"api\":\"%d.%d\",\"arch\":\"" BTGW_PEX_ARCH "\",\"up\":true,\"policy\":\"%s\","
             "\"pool\":{\"size\":%lu,\"free\":%lu,\"largest\":%lu,\"configured_kb\":32,\"static\":true},"
             "\"xip\":%s,\"c_heap_free\":0,\"c_heap_top\":0,\"prev_fault\":null,\"modules\":",
             PEX_RT_VERSION, PEX_API_MAJOR, PEX_API_MINOR,
@@ -390,7 +391,7 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
         char name[24] = "", path[96] = "";
         pex_json_str(frame, "params.name", name, sizeof name);
         pex_json_str(frame, "params.path", path, sizeof path);
-        if (!path[0] && name[0]) snprintf(path, sizeof path, "pex/%s.c5.pex", name);
+        if (!path[0] && name[0]) snprintf(path, sizeof path, "pex/%s." BTGW_PEX_ARCH ".pex", name);
         uint32_t sz = 0;
         fs_rd_t *rd = path[0] ? fs_open_read(path, &sz) : NULL;
         if (!rd) { *err = "not found"; rc = -1; }
