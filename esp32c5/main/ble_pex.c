@@ -108,6 +108,9 @@ int pex_bt_set_addr(const uint8_t addr[6], int random) { (void)addr; (void)rando
 
 void ble_pex_start(void) {}
 void ble_pex_poll(void) {}
+int ble_scan_count(void) { return 0; }
+int ble_scan_json(int i, char *dst, size_t cap) { (void)i; (void)dst; (void)cap; return -1; }
+int ble_scan_next_dirty(char *dst, size_t cap) { (void)dst; (void)cap; return 0; }
 void ble_pex_unload(pex_mod_t *m) { (void)m; }
 
 #else
@@ -142,7 +145,7 @@ static const char *TAG = "ble";
 #define LISTENERS 8
 #define QDEPTH    8
 #define QDATA     252
-#define NSCAN     16
+#define NSCAN     CONFIG_BTGW_BLE_SCAN_SLOTS
 #define NLINK     3
 #define DB_SVC    8
 #define DB_CHR    24
@@ -188,6 +191,10 @@ typedef struct {
     uint8_t mfg_len;
     uint8_t mfg[31];
     uint32_t last_ms;
+    /* Raw payloads for the web scanner (scan.device, scan.list), as the
+     * RP2350 registry keeps them. dirty: changed since the last event. */
+    uint8_t adv_len, rsp_len, dirty;
+    uint8_t adv[31], rsp[31];
 } scan_t;
 
 typedef struct {
@@ -386,6 +393,10 @@ static link_t *link_by_addr(const uint8_t *addr) {
     }
     return NULL;
 }
+static int link_up_for(const uint8_t *addr) {
+    link_t *l = link_by_addr(addr);
+    return l && !l->connecting;
+}
 static link_t *link_by_handle(uint16_t h) {
     for (int i = 0; i < NLINK; i++) {
         if (s_link[i].used && !s_link[i].connecting && s_link[i].handle == h) return &s_link[i];
@@ -541,7 +552,11 @@ static void start_dsc(link_t *l) {
         }
         if (c->val_h == 0 || c->val_h >= end) { l->disc_i++; continue; }
         l->disc = DISC_DSC;
-        int rc = ble_gattc_disc_all_dscs(l->handle, (uint16_t)(c->val_h + 1), end, on_dsc, (void *)(intptr_t)link_index(l));
+        /* NimBLE takes the characteristic VALUE handle and searches from
+         * the next one. Passing val_h + 1 skipped the first descriptor (the
+         * CCCD), and with one descriptor the range was empty (rc 3), so
+         * notifications could not be enabled. */
+        int rc = ble_gattc_disc_all_dscs(l->handle, c->val_h, end, on_dsc, (void *)(intptr_t)link_index(l));
         if (rc) { l->disc_i++; continue; }
         return;
     }
@@ -652,8 +667,17 @@ static void note_adv(const struct ble_gap_disc_desc *d) {
     }
     int rsp = d->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP;
     if (!s) {
-        if (s_nscan >= NSCAN || rsp) { taskEXIT_CRITICAL(&s_mux); return; }
-        s = &s_scan[s_nscan++];
+        if (rsp) { taskEXIT_CRITICAL(&s_mux); return; }
+        if (s_nscan < NSCAN) {
+            s = &s_scan[s_nscan++];
+        } else {
+            /* Full: the entry heard from longest ago gives way, so a new
+             * device (the charger a driver is hunting) is never shut out. */
+            s = &s_scan[0];
+            for (int i = 1; i < s_nscan; i++) {
+                if ((int32_t)(s_scan[i].last_ms - s->last_ms) < 0) s = &s_scan[i];
+            }
+        }
         memset(s, 0, sizeof *s);
         memcpy(s->addr, disp, 6);
         s->used = 1;
@@ -686,7 +710,106 @@ static void note_adv(const struct ble_gap_disc_desc *d) {
         s->mfg_len = f.mfg_data_len > 31 ? 31 : f.mfg_data_len;
         memcpy(s->mfg, f.mfg_data, s->mfg_len);
     }
+    uint8_t dl = d->length_data > 31 ? 31 : d->length_data;
+    if (rsp) { memcpy(s->rsp, d->data, dl); s->rsp_len = dl; }
+    else { memcpy(s->adv, d->data, dl); s->adv_len = dl; }
+    s->dirty = 1;
     taskEXIT_CRITICAL(&s_mux);
+}
+
+/* ---- scan table as JSON (the RP2350's bt_device_json shape) ---------------- */
+
+static size_t hex_put(char *dst, size_t cap, const uint8_t *b, size_t n) {
+    static const char H[] = "0123456789abcdef";
+    size_t w = 0;
+    for (size_t i = 0; i < n && w + 2 < cap; i++) {
+        dst[w++] = H[b[i] >> 4];
+        dst[w++] = H[b[i] & 15];
+    }
+    if (w < cap) dst[w] = 0;
+    return w;
+}
+
+/* A device name is whatever the peripheral broadcast: escape it. */
+static size_t name_put(char *dst, size_t cap, const char *name) {
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p && w + 7 < cap; p++) {
+        if (*p == '"' || *p == '\\') { dst[w++] = '\\'; dst[w++] = (char)*p; }
+        else if (*p < 0x20 || *p >= 0x7f) w += (size_t)snprintf(dst + w, cap - w, "\\u%04x", *p);
+        else dst[w++] = (char)*p;
+    }
+    if (w < cap) dst[w] = 0;
+    return w;
+}
+
+/* Caller holds s_mux or owns a copy. */
+static size_t scan_json(const scan_t *d, char *dst, size_t cap) {
+    size_t n = (size_t)snprintf(dst, cap,
+        "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"transport\":\"le\","
+        "\"addr_type\":%u,\"rssi\":%d,\"connectable\":%s,\"connected\":%s",
+        d->addr[0], d->addr[1], d->addr[2], d->addr[3], d->addr[4], d->addr[5],
+        d->addr_type, d->rssi, d->connectable ? "true" : "false",
+        link_up_for(d->addr) ? "true" : "false");
+    if (d->name[0] && n + 80 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"name\":\"");
+        n += name_put(dst + n, cap - n, d->name);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (d->mfg_len && n + 2u * d->mfg_len + 16 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"mfg_data\":\"");
+        n += hex_put(dst + n, cap - n, d->mfg, d->mfg_len);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (d->n_uuid16 && n + 24 + 7u * d->n_uuid16 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"service_uuids\":[");
+        for (int i = 0; i < d->n_uuid16; i++)
+            n += (size_t)snprintf(dst + n, cap - n, "%s\"%04x\"", i ? "," : "", d->uuid16[i]);
+        n += (size_t)snprintf(dst + n, cap - n, "]");
+    }
+    if (d->n_uuid128 && n + 16 + 40u * d->n_uuid128 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"uuids128\":[");
+        for (int i = 0; i < d->n_uuid128; i++) {
+            const uint8_t *b = d->uuid128[i];
+            n += (size_t)snprintf(dst + n, cap - n,
+                "%s\"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X\"", i ? "," : "",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        }
+        n += (size_t)snprintf(dst + n, cap - n, "]");
+    }
+    if (d->adv_len && n + 2u * d->adv_len + 12 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"adv\":\"");
+        n += hex_put(dst + n, cap - n, d->adv, d->adv_len);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (d->rsp_len && n + 2u * d->rsp_len + 12 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"rsp\":\"");
+        n += hex_put(dst + n, cap - n, d->rsp, d->rsp_len);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (n + 2 < cap) n += (size_t)snprintf(dst + n, cap - n, "}");
+    return n;
+}
+
+int ble_scan_count(void) { return s_nscan; }
+
+int ble_scan_json(int i, char *dst, size_t cap) {
+    scan_t copy;
+    taskENTER_CRITICAL(&s_mux);
+    int ok = i >= 0 && i < s_nscan;
+    if (ok) copy = s_scan[i];
+    taskEXIT_CRITICAL(&s_mux);
+    return ok ? (int)scan_json(&copy, dst, cap) : -1;
+}
+
+int ble_scan_next_dirty(char *dst, size_t cap) {
+    scan_t copy;
+    int found = 0;
+    taskENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < s_nscan; i++) {
+        if (s_scan[i].dirty) { s_scan[i].dirty = 0; copy = s_scan[i]; found = 1; break; }
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return found ? (int)scan_json(&copy, dst, cap) : 0;
 }
 
 static void after_connect(link_t *l) {
