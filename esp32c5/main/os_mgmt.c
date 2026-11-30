@@ -1,5 +1,5 @@
 /*
- * MCUmgr OS group for the C5 image: echo, reset, params, os info, and the
+ * MCUmgr OS group for the C5/C6 image: echo, reset, params, os info, and the
  * bootloader name. Reset is deferred until the UDP reply has been sent.
  */
 #include "ota/smp.h"
@@ -10,6 +10,7 @@
 
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
+#include "board.h"
 
 bool img_mgmt_test_armed(void);
 
@@ -49,7 +50,7 @@ static int h_info(const smp_req_t *req, cbor_enc_t *e) {
     const esp_app_desc_t *d = esp_app_get_description();
     int me = slot_of_running();
     char out[96];
-    snprintf(out, sizeof out, "btgw %s esp32c5 slot %c",
+    snprintf(out, sizeof out, "btgw %s " BTGW_BOARD " slot %c",
              d && d->version[0] ? d->version : "0.0.0",
              me >= 0 ? "AB"[me] : '-');
     cbor_kv_tstr(e, "output", out);

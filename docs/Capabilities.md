@@ -14,6 +14,8 @@ A cell is the state of this tree.
 
 The Pico 2 W column is the RP2350 images under `configs/pico2w_*_defconfig`. The ESP32-C5 column is `esp32c5/`. That project is a station and an MCUmgr endpoint. It has been linked and it has not been flashed.
 
+The same project builds an ESP32-C6 image (`idf.py -DIDF_TARGET=esp32c6`, steps in [OTA.md](../OTA.md#esp32-c6)). Every ESP32-C5 cell below applies to it, except that its PEX target is `c6` (`0x0104`), its 2.4 GHz radio has no 5 GHz band, and its W5500 pins are the ones in [network.md](network.md).
+
 | Feature | Pico 2 W (RP2350) | RP2040 | ESP32-C5 |
 |---|---|---|---|
 | Station Wi-Fi, 2.4 GHz | yes (CYW43439) | no image | yes, one SSID compiled in |
@@ -28,7 +30,7 @@ The Pico 2 W column is the RP2350 images under `configs/pico2w_*_defconfig`. The
 | mDNS responder | yes | no image | absent |
 | HTTP server and websocket | yes | no image | absent |
 | Lua | yes, except the minimal image | no image | default off; the port still includes it |
-| PEX modules | yes, target `m33` (`0x0002`) | target `m0p` (`0x0001`) only; no firmware image | required on C5 builds; target `c5` (`0x0103`) reserved, loader not built |
+| PEX modules | yes, target `m33` (`0x0002`) | target `m0p` (`0x0001`) only; no firmware image | required on C5 builds; target `c5` (`0x0103`), runs from a RAM copy. A C6 image takes `c6` (`0x0104`) |
 | SD card | some images | no image | absent |
 | Config store | LittleFS | no image | NVS, OTA slot hashes only |
 | BLE central | yes (BTstack on the CYW43439) | no image | absent; the chip has its own controller |

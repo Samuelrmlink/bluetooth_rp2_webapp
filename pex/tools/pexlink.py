@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pexlink -- ELF (linked with a PEX linker script) -> .pex  (spec docs/pex-format.md)
 
-  pexlink.py link  <module.elf> -o <out.pex> --target m33|m0p|c5 --model reloc|pic
+  pexlink.py link  <module.elf> -o <out.pex> --target m33|m0p|c5|c6 --model reloc|pic
                    --api pex/host_api.json [--name N] [--version 1.2.3]
                    [--kind lib|app|lua] [--desc TEXT] [--flags reentrant,unload-on-exit,
                    needs-sig,ram-only,xip-ok] [--su FILE.su ...] [--stack-hint N]
@@ -35,9 +35,11 @@ FORMAT_MAJOR, FORMAT_MINOR = 1, 1
 HEADER_SIZE = 92
 CRC_OFF = 72
 
-TARGETS = {"m0p": 0x0001, "m33": 0x0002, "m23": 0x0003, "m4f": 0x0004, "c5": 0x0103}
+TARGETS = {"m0p": 0x0001, "m33": 0x0002, "m23": 0x0003, "m4f": 0x0004, "c5": 0x0103, "c6": 0x0104}
 TARGET_NAMES = {v: k for k, v in TARGETS.items()}
-FEATURES = {"m33": 0b101, "m0p": 0, "c5": 0}   # FPU_SP | DSP for the M33 build; c5 has no FPU
+FEATURES = {"m33": 0b101, "m0p": 0, "c5": 0, "c6": 0}   # FPU_SP | DSP for the M33 build; c5/c6 have no FPU
+# The Espressif RISC-V targets: one ISA and ABI, a separate id per chip.
+RISCV = ("c5", "c6")
 FEAT_NAMES = ["fpu-sp", "fpu-dp", "dsp", "cmse"]
 
 F = dict(pic=1 << 0, xip_ok=1 << 1, ram_only=1 << 2, lua_module=1 << 3, app=1 << 4,
@@ -307,8 +309,8 @@ def build(a):
     bss_size = rw_end - rw_vma - data_size
     if model == "reloc" and rw_vma < code_end:
         raise LinkError("model A: RW overlaps the code")
-    if a.target == "c5" and rw_vma != code_end:
-        raise LinkError(f"c5: .data must start where the code ends "
+    if a.target in RISCV and rw_vma != code_end:
+        raise LinkError(f"{a.target}: .data must start where the code ends "
                         f"(0x{rw_vma:x} != 0x{code_end:x}); the load is one contiguous span")
     rw_size = data_size + bss_size
 
@@ -499,7 +501,7 @@ def build(a):
             v = struct.unpack_from("<I", b, i)[0]
             if v in (0, 0xFFFFFFFF):
                 continue
-            if a.target == "c5":
+            if a.target in RISCV:
                 if v & 3 or not (0 < v < code_end):
                     raise LinkError(f"{name}: entry 0x{v:08x} is not a 4-byte-aligned function in the code")
             elif seg_of_addr(v & ~1, 1) != "code" or not (v & 1):
@@ -512,10 +514,10 @@ def build(a):
     entry = 0
     if main and main["shndx"] and main["shndx"] < 0xFF00:
         entry = main["value"]
-        if a.target == "c5":
+        if a.target in RISCV:
             if entry & 3 or entry == 0:
-                raise LinkError("c5 pex_main must be 4-byte aligned and not at address 0 "
-                                "(the c5 linker script puts a nop first)")
+                raise LinkError(f"{a.target} pex_main must be 4-byte aligned and not at address 0 "
+                                f"(the {a.target} linker script puts a nop first)")
         elif not entry & 1:
             raise LinkError("pex_main is not a Thumb function")
 
@@ -839,7 +841,7 @@ def main():
     l = sp.add_parser("link")
     l.add_argument("elf")
     l.add_argument("-o", "--output", required=True)
-    l.add_argument("--target", choices=["m33", "m0p", "c5"], required=True)
+    l.add_argument("--target", choices=["m33", "m0p", "c5", "c6"], required=True)
     l.add_argument("--model", choices=["reloc", "pic"], required=True)
     l.add_argument("--api", default=os.path.join(HERE, "..", "host_api.json"))
     l.add_argument("--name")

@@ -1,4 +1,4 @@
-menu "BTGW ESP32-C5"
+menu "BTGW ESP32-C5 / ESP32-C6"
 
 comment "Station credentials are cfg/wifi.json on the littlefs partition, the same file the RP2350 store writes. This image does not compile a network in. An empty store does not join."
 
@@ -49,7 +49,36 @@ config C5_BLE
       effect on it, so the BLE image also sets CONFIG_BT_NIMBLE_ENABLED.
       The controller choice already defaults to enabled once Bluetooth is on.
 
+config BTGW_BOARD_RF_SWITCH
+    bool "Board drives an RF antenna switch at boot"
+    default n
+    help
+      For boards whose antenna path goes through a GPIO-controlled switch,
+      such as the Seeed XIAO ESP32-C6. Set in boards/<board>/sdkconfig.defaults.
+      The pins are driven before Wi-Fi or BLE starts.
+
+config BTGW_BOARD_RF_SWITCH_EN_GPIO
+    int "RF switch power GPIO (driven low)"
+    depends on BTGW_BOARD_RF_SWITCH
+    range 0 30
+    default 3
+
+config BTGW_BOARD_RF_ANT_SEL_GPIO
+    int "Antenna select GPIO (low = on-board, high = external)"
+    depends on BTGW_BOARD_RF_SWITCH
+    range 0 30
+    default 14
+
+config BTGW_BOARD_RF_ANT_EXTERNAL
+    bool "Use the external (U.FL) antenna"
+    depends on BTGW_BOARD_RF_SWITCH
+    default n
+
 comment "W5500 on SPI2. These pins are the ESP32-C5-DevKitC-1 header, not the Pico wiring. GPIO13/14 are USB, GPIO11/12 are UART0, and GPIO2/3/7/25/26/27/28 are strapping or the RGB LED."
+    depends on IDF_TARGET_ESP32C5
+
+comment "W5500 on SPI2. These pins are the ESP32-C6-DevKitC-1 header: SCK/MOSI/MISO are the SPI2 IO_MUX pins. GPIO12/13 are USB, GPIO16/17 are UART0, GPIO4/5/8/9/15 are strapping (GPIO8 is also the RGB LED), and GPIO24-30 are the module flash."
+    depends on IDF_TARGET_ESP32C6
 
 config ETH_W5500_SPI
     int "SPI host (1 = SPI2, the only general-purpose SPI)"
@@ -58,32 +87,44 @@ config ETH_W5500_SPI
 
 config ETH_W5500_SCK
     int "SCK GPIO"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 6 if IDF_TARGET_ESP32C6
     default 8
 
 config ETH_W5500_MOSI
     int "MOSI GPIO"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 7 if IDF_TARGET_ESP32C6
     default 23
 
 config ETH_W5500_MISO
     int "MISO GPIO"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 2 if IDF_TARGET_ESP32C6
     default 24
 
 config ETH_W5500_CS
     int "CS GPIO (driven as a plain GPIO)"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 18 if IDF_TARGET_ESP32C6
     default 10
 
 config ETH_W5500_INT
     int "INT GPIO (-1 = poll only)"
-    range -1 28
+    range -1 28 if IDF_TARGET_ESP32C5
+    range -1 30
+    default 19 if IDF_TARGET_ESP32C6
     default 4
 
 config ETH_W5500_RST
     int "RST GPIO (-1 = soft reset through MR)"
-    range -1 28
+    range -1 28 if IDF_TARGET_ESP32C5
+    range -1 30
+    default 20 if IDF_TARGET_ESP32C6
     default 5
 
 config ETH_W5500_BAUD

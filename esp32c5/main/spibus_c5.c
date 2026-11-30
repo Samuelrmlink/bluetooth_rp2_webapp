@@ -62,7 +62,7 @@ void spibus_port_sem_give(spibus_sem_t *s) { xSemaphoreGive((SemaphoreHandle_t)s
 
 bool spibus_port_open(spibus_t *b) {
     if (!b || b->index != SPI2_HOST) {
-        printf("spibus: spi%d is not the C5 general-purpose SPI (SPI2)\n", b ? b->index : -1);
+        printf("spibus: spi%d is not the general-purpose SPI (SPI2)\n", b ? b->index : -1);
         return false;
     }
     spi_bus_config_t bus = {

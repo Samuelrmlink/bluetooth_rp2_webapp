@@ -18,6 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "board_init.h"
 #include "cfg_wifi.h"
 #include "eth_c5.h"
 #include "fs_lfs.h"
@@ -71,6 +72,7 @@ static void poll_task(void *arg) {
 }
 
 void app_main(void) {
+    board_init();
     esp_err_t nvs = nvs_flash_init();
     if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());

@@ -15,6 +15,8 @@ static uint32_t s_ngroups;
 uint32_t pex__host_target(void) {
 #if defined(PEX_FORCE_TARGET)           /* the runtime's unit tests on the build host */
     return PEX_FORCE_TARGET;
+#elif defined(PEX_HOST_TARGET)          /* one ISA, several chips: the build names the chip */
+    return PEX_HOST_TARGET;
 #elif defined(__ARM_ARCH_8M_MAIN__)
     return PEX_TARGET_ARMV8M_MAIN;
 #elif defined(__ARM_ARCH_6M__)

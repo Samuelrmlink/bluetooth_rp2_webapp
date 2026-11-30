@@ -133,6 +133,10 @@ void pex_sha256_update(pex_sha256_t *s, const void *p, uint32_t n);
 void pex_sha256_final(pex_sha256_t *s, uint8_t out[32]);
 
 uint32_t pex__host_target(void);
+/* The Espressif RISC-V targets run from a contiguous RAM copy, never in place. */
+static inline bool pex__target_ram_only(uint32_t t) {
+    return t == PEX_TARGET_RV32IMAC_C5 || t == PEX_TARGET_RV32IMAC_C6;
+}
 uint32_t pex__host_features(void);
 
 #endif

@@ -5,6 +5,7 @@
  * one WS_FILE_RAW chunk at a time. A chunk waits (`busy`) while a telemetry
  * event is queued, and that event is flushed first. */
 #include "http_api.h"
+#include "board.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -250,7 +251,7 @@ static void reboot_timer(void *arg) { (void)arg; esp_restart(); }
 static int op_sys(const char *op, const char *frame, char *dst, size_t cap, const char **err) {
     if (!strcmp(op, "sys.info")) {
         snprintf(dst, cap,
-                 "{\"firmware\":\"btgw-esp32c5\",\"board\":\"esp32c5\",\"uptime_ms\":%llu,"
+                 "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"uptime_ms\":%llu,"
                  "\"assets\":0,\"hostname\":\"%s\",\"transports\":[\"wifi\"],"
                  "\"modules\":[\"fs\",\"wifi\",\"pex\",\"ota\",\"launch\"],"
                  "\"fs\":{\"mounted\":true,\"block\":4096}}",

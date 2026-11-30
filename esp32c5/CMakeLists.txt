@@ -8,5 +8,11 @@ if(NOT BTGW_PROJECT_VER)
 endif()
 set(PROJECT_VER "${BTGW_PROJECT_VER}")
 
+# One project builds the ESP32-C5 and the ESP32-C6 image. The target names
+# the image (btgw-esp32c5, btgw-esp32c6). An upload of the other chip's file
+# fails at esp_ota_end: the image header carries the chip id.
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(btgw-esp32c5)
+if(NOT IDF_TARGET MATCHES "^esp32c[56]$")
+    message(FATAL_ERROR "btgw: IDF_TARGET must be esp32c5 or esp32c6, not '${IDF_TARGET}'")
+endif()
+project(btgw-${IDF_TARGET})
