@@ -74,6 +74,81 @@ config BTGW_BOARD_RF_ANT_EXTERNAL
     depends on BTGW_BOARD_RF_SWITCH
     default n
 
+menu "Buffer sizes (per board)"
+
+comment "The defaults are the sizes the 8 MB / PSRAM boards use. A 4 MB board without PSRAM sets smaller values in its boards/<board>/sdkconfig.defaults."
+
+config BTGW_HTTP_REQ_BUF
+    int "Websocket request frame (bytes)"
+    range 2048 16384
+    default 8192
+    help
+      The largest websocket request accepted. A file chunk is 480 bytes
+      (640 in base64), sys.secret_put carries up to 1 KB, launch.set a list.
+
+config BTGW_HTTP_RESULT_BUF
+    int "Op result (bytes)"
+    range 2048 16384
+    default 7000
+    help
+      The JSON an op or a PEX module's bus op writes, before the envelope.
+      pex.list and scan.list page or truncate to fit.
+
+config BTGW_HTTP_OUT_BUF
+    int "Websocket reply frame (bytes)"
+    range 2304 16640
+    default 8192
+    help
+      The reply envelope around an op result, and the /api/fs directory
+      listing. At least the op result plus 256.
+
+config BTGW_EVENT_QUEUE
+    int "Websocket event queue (bytes)"
+    range 3584 32768
+    default 6144
+    help
+      Events waiting for the websocket: tel.sample, scan.device and a PEX
+      module's bus events. An Anker telemetry event is up to about 3 KB, so
+      the minimum holds one of those. When full, the oldest events go first.
+
+config BTGW_BLE_SCAN_SLOTS
+    int "BLE scan table (devices)"
+    range 8 64
+    default 16
+    help
+      Devices remembered from advertising, for scan.list and for a PEX
+      driver hunting its device. When full, the one heard from longest ago
+      gives way. About 220 bytes each.
+
+config BTGW_ROLE_LOG_LINES
+    int "Role console log (lines)"
+    range 4 64
+    default 32
+    help
+      The HTTP role console's line buffer (BLE images). Each line costs
+      192 bytes: the log and the snapshot that serves it.
+
+config BTGW_BUFS_IN_PSRAM
+    bool "Put the websocket buffers and event queue in PSRAM"
+    depends on SPIRAM
+    default y
+    help
+      Allocate them from PSRAM at boot, so internal RAM stays for Wi-Fi,
+      NimBLE and the PEX pool. Falls back to internal RAM when PSRAM is
+      short.
+
+endmenu
+
+config BTGW_PEX_POOL_KB
+    int "PEX module pool (KB of internal RAM)"
+    range 16 256
+    default 32
+    help
+      c5 and c6 modules run from a RAM copy: image plus bss. The pool is
+      taken from the internal heap at boot, so a board that never loads a
+      large module keeps the RAM. anker.c5.pex needs about 60 KB; a board
+      fragment that runs it raises this.
+
 comment "W5500 on SPI2. These pins are the ESP32-C5-DevKitC-1 header, not the Pico wiring. GPIO13/14 are USB, GPIO11/12 are UART0, and GPIO2/3/7/25/26/27/28 are strapping or the RGB LED."
     depends on IDF_TARGET_ESP32C5
 

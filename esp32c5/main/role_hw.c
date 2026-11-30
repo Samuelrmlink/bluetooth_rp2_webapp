@@ -39,7 +39,7 @@ void role_hw_restart(void) {}
 #define ROLE_PERIPH 1
 #define ROLE_CENTRAL 2
 
-#define LOG_N 32
+#define LOG_N CONFIG_BTGW_ROLE_LOG_LINES
 #define LOG_L 96
 #define IN_N 8
 
