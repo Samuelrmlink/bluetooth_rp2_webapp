@@ -16,6 +16,7 @@
  * drained on the httpd task. Dial failures abort the pcb (it does not stay
  * in SYN_SENT) and do not retry inside that attempt.
  */
+#include "sdkconfig.h"
 #include "peer_fwd.h"
 
 #include "mdns_adv.h"
@@ -35,7 +36,7 @@
 
 static const char *TAG = "peer";
 
-#define NFWD 2
+#define NFWD CONFIG_BTGW_PEER_FWD_LINKS
 #define NMAP 8
 #define DIAL_US (300 * 1000)
 #define CALL_US (10 * 1000 * 1000)
@@ -44,7 +45,7 @@ static const char *TAG = "peer";
 #define HDR 240
 #define ERR_N NMAP
 #define ERR_LINE 256
-#define BIG_N 3
+#define BIG_N CONFIG_BTGW_PEER_FWD_BIG
 #define BIG_LINE (RX + 96)
 
 enum { ST_SYN = 1, ST_HS = 2, ST_UP = 3 };

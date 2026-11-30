@@ -151,8 +151,8 @@ static const char *TAG = "ble";
 #define DB_CHR    24
 #define NU16      4
 #define NU128     4
-#define SVC_MAX   4
-#define CHR_MAX   6
+#define SVC_MAX   CONFIG_BTGW_BLE_GATTS_SERVICES
+#define CHR_MAX   CONFIG_BTGW_BLE_GATTS_CHARS
 #define GATT_VAL  244
 #define ADV_LO    0x0020
 #define ADV_HI    0x4000

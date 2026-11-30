@@ -95,7 +95,7 @@ void app_main(void) {
     LOCK_TCPIP_CORE();
     bool eth_up = eth_init();
     UNLOCK_TCPIP_CORE();
-    if (eth_up && xTaskCreate(eth_task, "eth", 12288, NULL, 4, NULL) != pdPASS) {
+    if (eth_up && xTaskCreate(eth_task, "eth", CONFIG_BTGW_ETH_TASK_STACK, NULL, 4, NULL) != pdPASS) {
         ESP_LOGW(TAG, "ethernet poll task was not created");
     }
     pex_host_init();
@@ -106,7 +106,7 @@ void app_main(void) {
     /* 1.0.11 had 6524 bytes free and a 6144-byte hole, so an 8192 stack
      * cannot be created. 4096 fits that hole and the TCB. */
     note_poll("HEAP");
-    if (xTaskCreate(poll_task, "poll", 4096, NULL, 4, NULL) == pdPASS)
+    if (xTaskCreate(poll_task, "poll", CONFIG_BTGW_POLL_TASK_STACK, NULL, 4, NULL) == pdPASS)
         note_poll("POLL created");
     else
         note_poll("POLL absent");

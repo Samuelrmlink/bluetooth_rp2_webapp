@@ -128,6 +128,55 @@ config BTGW_ROLE_LOG_LINES
       The HTTP role console's line buffer (BLE images). Each line costs
       192 bytes: the log and the snapshot that serves it.
 
+config BTGW_BLE_GATTS_SERVICES
+    int "BLE GATT server: services a PEX module can publish"
+    range 1 8
+    default 4
+    help
+      The peripheral role's tables (pex_gatt_service). Each characteristic
+      keeps two 244-byte value copies, so services x characteristics x ~500
+      bytes. A board that runs central drivers only can set this low.
+
+config BTGW_BLE_GATTS_CHARS
+    int "BLE GATT server: characteristics per service"
+    range 1 12
+    default 6
+
+config BTGW_PEER_FWD_LINKS
+    int "Peer websocket forwarding: links at once"
+    range 1 4
+    default 2
+    help
+      Calls from this board's websocket to another board's (peer_fwd). Each
+      link keeps a receive and a pending buffer, about 2.5 KB.
+
+config BTGW_PEER_FWD_BIG
+    int "Peer websocket forwarding: large replies queued"
+    range 1 8
+    default 3
+    help
+      Replies too long for one line, about 1.4 KB each.
+
+config BTGW_ETH_TASK_STACK
+    int "Ethernet (W5500) poll task stack (bytes)"
+    range 4096 16384
+    default 12288
+
+config BTGW_SMP_TASK_STACK
+    int "MCUmgr SMP task stack (bytes)"
+    range 4096 16384
+    default 8192
+
+config BTGW_HTTPD_STACK
+    int "HTTP server task stack (bytes)"
+    range 4096 16384
+    default 8192
+
+config BTGW_POLL_TASK_STACK
+    int "Poll task stack (bytes): PEX modules run on it"
+    range 3072 16384
+    default 4096
+
 config BTGW_BUFS_IN_PSRAM
     bool "Put the websocket buffers and event queue in PSRAM"
     depends on SPIRAM

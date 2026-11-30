@@ -20,6 +20,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "ble_pex.h"
 #include "cfg_wifi.h"
@@ -290,6 +291,28 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap, cons
             return -1;
         }
         snprintf(dst, cap, "{\"rebooting\":true}");
+        return 0;
+    }
+    if (!strcmp(op, "sys.mem")) {
+        /* Read-only sizing data for the per-board Kconfig: internal heap now,
+         * its low-water mark, the largest block, and each task's least free
+         * stack since boot (bytes). */
+        static const char *const TASKS[] = { "poll", "eth", "smp", "httpd", "nimble_host", "tiT", "wifi", "main" };
+        size_t n = (size_t)snprintf(dst, cap,
+            "{\"heap_free\":%u,\"heap_min\":%u,\"heap_largest\":%u,\"psram_free\":%u,\"stack_free\":{",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        bool first = true;
+        for (size_t i = 0; i < sizeof TASKS / sizeof TASKS[0] && n + 40 < cap; i++) {
+            TaskHandle_t t = xTaskGetHandle(TASKS[i]);
+            if (!t) continue;
+            n += (size_t)snprintf(dst + n, cap - n, "%s\"%s\":%u", first ? "" : ",", TASKS[i],
+                                  (unsigned)uxTaskGetStackHighWaterMark(t));
+            first = false;
+        }
+        snprintf(dst + n, cap - n, "}}");
         return 0;
     }
     if (!strcmp(op, "sys.secret_put")) {
@@ -803,7 +826,7 @@ void http_api_start(void) {
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.max_uri_handlers = 16;
     cfg.lru_purge_enable = true;
-    cfg.stack_size = 8192;
+    cfg.stack_size = CONFIG_BTGW_HTTPD_STACK;
     /* Peer dials are raw lwIP pcbs, not httpd client sockets. */
     cfg.max_open_sockets = 6;
     if (httpd_start(&srv, &cfg) != ESP_OK) {

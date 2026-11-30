@@ -39,3 +39,16 @@ CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12
 CONFIG_BT_NIMBLE_ACL_BUF_COUNT=12
 CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=12
 CONFIG_BT_NIMBLE_HCI_EVT_HI_BUF_COUNT=16
+
+# The Anker and Pinecil drivers are BLE centrals; keep a small GATT server
+# for peripheral modules rather than none. One peer websocket link.
+CONFIG_BTGW_BLE_GATTS_SERVICES=2
+CONFIG_BTGW_BLE_GATTS_CHARS=4
+CONFIG_BTGW_PEER_FWD_LINKS=1
+CONFIG_BTGW_PEER_FWD_BIG=1
+
+# Task stacks from sys.mem high-water marks in mcusim (W5500 + Wi-Fi + BLE,
+# 2026-11-30): eth used ~0.9 KB of 12 KB, httpd ~1.8 KB of 8 KB. SMP stays at
+# the default: an OTA upload is its deepest path.
+CONFIG_BTGW_ETH_TASK_STACK=4096
+CONFIG_BTGW_HTTPD_STACK=6144
