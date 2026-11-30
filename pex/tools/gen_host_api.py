@@ -152,6 +152,7 @@ def stubs(api, target, model):
          ".syntax unified", ".thumb", ""]
     for g in api["groups"]:
         for f in g.get("functions", []):
+            if "targets" in f and target not in f["targets"]: continue
             n, got = f["name"], "__pex_got_" + f["name"]
             o += [f".section .text.pex_imp.{n},\"ax\",%progbits", ".balign 4", f".global {n}",
                   f".type {n}, %function", ".thumb_func", f"{n}:"]

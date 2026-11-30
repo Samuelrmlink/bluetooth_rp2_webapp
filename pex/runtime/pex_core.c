@@ -219,3 +219,35 @@ void pex_app_exit(int code) {
         m->exit_pending = 1;
     }
 }
+
+/* Core 1.1: soft-float double and 64-bit integer helpers for modules whose
+ * compiler calls libgcc (c5/c6: libgcc is medlow, which a reloc module cannot
+ * carry). Each is plain C, so the host's own compiler picks its helper (ROM
+ * or libgcc on ESP-IDF, __aeabi_* on ARM). The comparison helpers follow
+ * libgcc's contract, including the unordered (NaN) results. */
+double pexh_adddf3(double a, double b) { return a + b; }
+double pexh_subdf3(double a, double b) { return a - b; }
+double pexh_muldf3(double a, double b) { return a * b; }
+double pexh_divdf3(double a, double b) { return a / b; }
+int pexh_eqdf2(double a, double b) { return a == b ? 0 : 1; }
+int pexh_nedf2(double a, double b) { return a == b ? 0 : 1; }
+int pexh_ltdf2(double a, double b) { return a < b ? -1 : 0; }
+int pexh_ledf2(double a, double b) { return a <= b ? 0 : 1; }
+int pexh_gtdf2(double a, double b) { return a > b ? 1 : 0; }
+int pexh_gedf2(double a, double b) { return a >= b ? 0 : -1; }
+int pexh_unorddf2(double a, double b) { return a != a || b != b; }
+int32_t pexh_fixdfsi(double a) { return (int32_t)a; }
+uint32_t pexh_fixunsdfsi(double a) { return (uint32_t)a; }
+int64_t pexh_fixdfdi(double a) { return (int64_t)a; }
+uint64_t pexh_fixunsdfdi(double a) { return (uint64_t)a; }
+double pexh_floatsidf(int32_t a) { return (double)a; }
+double pexh_floatunsidf(uint32_t a) { return (double)a; }
+double pexh_floatdidf(int64_t a) { return (double)a; }
+double pexh_floatundidf(uint64_t a) { return (double)a; }
+double pexh_extendsfdf2(float a) { return (double)a; }
+float pexh_truncdfsf2(double a) { return (float)a; }
+int64_t pexh_divdi3(int64_t a, int64_t b) { return a / b; }
+int64_t pexh_moddi3(int64_t a, int64_t b) { return a % b; }
+uint64_t pexh_udivdi3(uint64_t a, uint64_t b) { return a / b; }
+uint64_t pexh_umoddi3(uint64_t a, uint64_t b) { return a % b; }
+int pexh_clzsi2(uint32_t a) { return a ? __builtin_clz(a) : 32; }
