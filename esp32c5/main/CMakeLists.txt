@@ -53,6 +53,7 @@ idf_component_register(
         "../../src/net/peer_fwd_msg.c"
         "pex_host.c"
         "ble_pex.c"
+        "ble_web.c"
         "pex_esp_groups.c"
         "web_static.c"
         "crypto_psa/crypto_psa.c"
