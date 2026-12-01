@@ -135,6 +135,10 @@ static esp_err_t fs_get(httpd_req_t *req) {
     if (!fs_rel(req, path, sizeof path, &as_dir)) return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
     if (cfg_hidden(path)) return send_json(req, "403 Forbidden", "{\"ok\":false,\"error\":\"cfg is not served\"}");
     if (!path[0] || as_dir || fs_is_dir(path)) {
+        /* A folder that isn't there is a 404, as on the RP2350: the web app
+         * treats 404 as "empty" (apps/, js/ext/) and anything else as a fault. */
+        if (path[0] && !fs_is_dir(path))
+            return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
         xSemaphoreTakeRecursive(mu, portMAX_DELAY);
         int n = fs_list_json(path, out_buf, OUT_SZ);
         esp_err_t e = n < 0
@@ -683,6 +687,26 @@ static int op_scan(const char *op, const char *frame, char *dst, size_t cap, con
     return -1;
 }
 
+/* The RP2350's error codes (src/api/api.c, src/pex/pex_gw.c) for this image's
+ * messages. The web app acts on the code, not the text: it skips an optional
+ * feature on "unknown_op" (ui.list, script.list), and loads a module before
+ * starting it on "not_loaded" (editor/pexrun.js). */
+static const char *err_code(const char *msg) {
+    static const struct { const char *msg; const char *code; bool prefix; } map[] = {
+        { "not supported on this image", "unknown_op", false },
+        { "not loaded", "not_loaded", false },
+        { "not found", "not_found", false },
+        { "need ", "bad_request", true },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if (map[i].prefix ? !strncmp(msg, map[i].msg, strlen(map[i].msg)) : !strcmp(msg, map[i].msg))
+            return map[i].code;
+    }
+    size_t n = strlen(msg);
+    if (n > 9 && !strcmp(msg + n - 9, "too large")) return "too_large";
+    return "error";
+}
+
 static int dispatch_op(const char *frame, char *dst, size_t cap) {
     long id = json_id(frame);
     char op[48];
@@ -712,6 +736,7 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
         err = "not supported on this image";
         rc = -1;
     }
+    if (rc && err && !strcmp(code, "error")) code = err_code(err);
     if (rc) reply_err(dst, cap, id, code, err ? err : "failed");
     else reply_ok(dst, cap, id, result);
     return (int)strlen(dst);
@@ -827,8 +852,13 @@ void http_api_start(void) {
     cfg.max_uri_handlers = 16;
     cfg.lru_purge_enable = true;
     cfg.stack_size = CONFIG_BTGW_HTTPD_STACK;
-    /* Peer dials are raw lwIP pcbs, not httpd client sockets. */
-    cfg.max_open_sockets = 6;
+    /* Peer dials are raw lwIP pcbs, not httpd client sockets. httpd also takes
+     * a listen and a control socket; SMP and mDNS take one UDP socket each.
+     * A browser keeps up to 6 keep-alive connections to a host beside the
+     * websocket, so 6 sessions out of 10 lwIP sockets left the websocket
+     * handshake refused (accept fails, the connection is reset). */
+    cfg.max_open_sockets = CONFIG_LWIP_MAX_SOCKETS - 6;
+    _Static_assert(CONFIG_LWIP_MAX_SOCKETS - 6 >= 7, "CONFIG_LWIP_MAX_SOCKETS too small for httpd + websocket");
     if (httpd_start(&srv, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "httpd did not start");
         return;
