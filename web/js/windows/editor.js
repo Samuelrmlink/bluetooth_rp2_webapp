@@ -3387,12 +3387,17 @@ export class EditorWindow {
 
   // The label on the right of the bar: how many rows are highlighted in the
   // file list, and a menu of what can be done with them.
+  // Only a selection made with Ctrl or Shift (tree.deliberate): the row a
+  // plain click lands on is the cursor, not something to act on.
   _renderSelection() {
-    const n = this.tree?.picked?.size || 0;
-    if (n === this._selShown) return;
-    this._selShown = n;
+    const tree = this.tree;
+    const n = tree?.deliberate ? tree.picked.size : 0;
+    const folders = n ? [...tree.picked].filter((p) => tree.find(p)?.dir).length : 0;
+    const key = `${n}/${folders}`;
+    if (key === this._selShown) return;
+    this._selShown = key;
     this._sel.hidden = !n;
-    this._selN.textContent = selectionLabel(n);
+    this._selN.textContent = selectionLabel(n, folders);
   }
 
   openSelectionMenu() {
@@ -3409,6 +3414,7 @@ export class EditorWindow {
         case 'delete-set': return this.deletePicked();
         case 'clear':
           this.tree.picked.clear();
+          this.tree.deliberate = false;
           this.tree.invalidate();
           this._renderSelection();
           return null;
@@ -3417,7 +3423,7 @@ export class EditorWindow {
     };
     const items = selectionItems(picked).map((it) => ({ label: it.label, cls: it.danger ? 'sm-danger' : '', fn: () => run(it.id) }));
     this._menu = openCellMenu(this.app, {
-      anchor: this._sel, menuEl: this._fileMenu, title: selectionLabel(picked.length), items,
+      anchor: this._sel, menuEl: this._fileMenu, title: selectionLabel(picked.length, picked.filter((p) => p.dir).length), items,
       info: picked.map((p) => p.path).slice(0, 4).join(', ') + (picked.length > 4 ? ` and ${picked.length - 4} more` : ''),
       wrap: this.el, paneId: 'editor-selection',
       onClose: () => { this._menu = null; },

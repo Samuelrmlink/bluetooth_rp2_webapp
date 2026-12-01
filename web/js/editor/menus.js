@@ -125,13 +125,23 @@ export function selectionItems(picked) {
       { id: 'clear', label: 'Deselect' },
     ];
   }
+  const folders = picked.filter((p) => p.dir).length;
+  const what = folders ? selectionLabel(picked.length, folders).replace(/ selected$/, '') : String(picked.length);
   return [
-    { id: 'tar-set', label: `Download ${picked.length} as an archive (.tar)` },
-    { id: 'delete-set', label: `Delete ${picked.length}…`, danger: true },
+    { id: 'tar-set', label: `Download ${what} as an archive (.tar)` },
+    { id: 'delete-set', label: `Delete ${what}…`, danger: true },
     { id: 'clear', label: 'Clear the selection' },
   ];
 }
 
-export function selectionLabel(n) {
-  return n ? `${n} ${n === 1 ? 'file' : 'files'} selected` : '';
+// "2 files selected", "2 files, 1 folder selected": a folder is named as
+// one, so a Delete that would take a whole folder never reads as files.
+export function selectionLabel(n, folders = 0) {
+  if (!n) return '';
+  const files = n - folders;
+  const part = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+  const bits = [];
+  if (files) bits.push(part(files, 'file', 'files'));
+  if (folders) bits.push(part(folders, 'folder', 'folders'));
+  return `${bits.join(', ')} selected`;
 }

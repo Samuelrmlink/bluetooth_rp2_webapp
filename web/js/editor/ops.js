@@ -20,7 +20,16 @@ export function applySelect(rows, state, gesture, path) {
   let open = false;
   if (gesture === 'toggle') {
     if (picked.has(path)) picked.delete(path);
-    else picked.add(path);
+    else {
+      // A row and the folder holding it are never picked together: Ctrl on
+      // a file inside the folder just opened means that file, not the folder
+      // too (a Delete would otherwise take the whole folder). Picking a
+      // folder likewise takes back the rows inside it, which it covers.
+      for (const p of [...picked]) {
+        if (path.startsWith(`${p}/`) || p.startsWith(`${path}/`)) picked.delete(p);
+      }
+      picked.add(path);
+    }
     if (!anchor) anchor = path;
   } else if (gesture === 'range') {
     const from = anchor && rows.includes(anchor) ? anchor

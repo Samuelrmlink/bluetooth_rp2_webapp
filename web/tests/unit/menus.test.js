@@ -18,4 +18,6 @@ test('the selection menu: one file, one folder, several', () => {
   assert.deepEqual(many.map((i) => i.id), ['tar-set', 'delete-set', 'clear']);
   assert.equal(selectionLabel(1), '1 file selected');
   assert.equal(selectionLabel(3), '3 files selected');
+  assert.equal(selectionLabel(3, 1), '2 files, 1 folder selected');
+  assert.equal(selectionItems([{ path: 'pex', dir: true }, { path: 'lua/a.lua' }]).find((i) => i.id === 'delete-set').label, 'Delete 1 file, 1 folder…');
 });

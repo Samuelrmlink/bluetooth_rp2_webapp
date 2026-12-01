@@ -125,6 +125,9 @@ export class FileTree {
     this.sel = next.cursor;
     this.anchor = next.anchor;
     this.picked = next.picked;
+    // Ctrl or Shift: a selection the user made. A plain click only moves the
+    // cursor (its row is highlighted, but nothing is offered for it).
+    this.deliberate = gesture === 'toggle' || gesture === 'range' ? this.picked.size > 0 : false;
     this._dirty = true;
     this._scroll = true;
     return next;

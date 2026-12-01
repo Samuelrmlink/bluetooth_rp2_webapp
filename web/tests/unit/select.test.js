@@ -47,3 +47,15 @@ test('shift is a range, ctrl or cmd toggles, and a bare click is plain', () => {
   assert.equal(gestureOf({ metaKey: true }), 'toggle');
   assert.equal(gestureOf({}), 'plain');
 });
+
+// Opening a folder picks it (a plain click); Ctrl on files inside it then
+// means those files, and never the folder with them.
+test('a Ctrl-pick drops the folder holding it, and a picked folder drops what is inside', () => {
+  const rows = ['pex', 'pex/a.pex', 'pex/b.pex', 'lua'];
+  let st = applySelect(rows, {}, 'plain', 'pex');
+  st = applySelect(rows, st, 'toggle', 'pex/a.pex');
+  st = applySelect(rows, st, 'toggle', 'pex/b.pex');
+  assert.deepEqual([...st.picked].sort(), ['pex/a.pex', 'pex/b.pex']);
+  st = applySelect(rows, st, 'toggle', 'pex');
+  assert.deepEqual([...st.picked], ['pex']);
+});
