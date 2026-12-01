@@ -143,8 +143,17 @@ void ble_store_config_init(void);
 static const char *TAG = "ble";
 
 #define LISTENERS 8
-#define QDEPTH    8
+/* One queued stack event per slot. A slot holds a whole notification at the
+ * MTU NimBLE asks for: with ATT_PREFERRED_MTU 256 that is 253 bytes, and a
+ * 252-byte slot cut the last byte (the Anker frame checksum) off a full
+ * C1000 report. The depth covers a fragmented report arriving between two
+ * 50 ms polls. */
+#define QDEPTH    CONFIG_BTGW_BLE_EVENT_QUEUE
+#if (CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU - 3) > 252
+#define QDATA     (CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU - 3)
+#else
 #define QDATA     252
+#endif
 #define NSCAN     CONFIG_BTGW_BLE_SCAN_SLOTS
 #define NLINK     3
 #define DB_SVC    8
@@ -252,7 +261,8 @@ static int s_next = 1;
  * pool, and unload cannot free a buffer the poll still reads. */
 static qent_t s_qbuf[QDEPTH];
 static qent_t *s_q = s_qbuf;
-static uint32_t s_qhead, s_qtail, s_dropped;
+static uint32_t s_qhead, s_qtail, s_dropped, s_trunc;
+static uint32_t s_dropped_seen, s_trunc_seen, s_loss_ms;
 
 static scan_t s_scan[NSCAN];
 static int s_nscan;
@@ -897,7 +907,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         }
         uint8_t buf[QDATA];
         uint16_t n = 0;
-        if (ev->notify_rx.om) ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, sizeof buf, &n);
+        if (ev->notify_rx.om) {
+            if (OS_MBUF_PKTLEN(ev->notify_rx.om) > sizeof buf) s_trunc++;
+            ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, sizeof buf, &n);
+        }
         emit(l->addr, ev->notify_rx.indication ? PEX_BT_INDICATE : PEX_BT_NOTIFY, chr, buf, n, 0);
         return 0;
     }
@@ -1203,6 +1216,14 @@ void ble_pex_start(void) {
 }
 
 void ble_pex_poll(void) {
+    /* Say when notifications were lost, at most every 5 s. */
+    if ((s_dropped != s_dropped_seen || s_trunc != s_trunc_seen) && pex_port_ms() - s_loss_ms >= 5000u) {
+        ESP_LOGW(TAG, "notifications lost: %u dropped (queue %d), %u cut to %d bytes",
+                 (unsigned)(s_dropped - s_dropped_seen), QDEPTH, (unsigned)(s_trunc - s_trunc_seen), QDATA);
+        s_dropped_seen = s_dropped;
+        s_trunc_seen = s_trunc;
+        s_loss_ms = pex_port_ms();
+    }
     /* The poll task has a few kilobytes of stack. These buffers used to sit
      * on that stack. launch.now can re-enter from the HTTP task; skip then. */
     static int busy;
