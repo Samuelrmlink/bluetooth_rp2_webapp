@@ -14,7 +14,8 @@
     "windows   { id, title, group, module, export, needs? }: placed at once, filled in on load;",
     "          with needs, offered only while the board's sys.info meets them.",
     "sections  { id, module, export }: Settings sections, in the order of SECTION_ORDER.",
-    "files     globs under web/ (except: taken back out). Every js/ file is in exactly one."
+    "files     globs under web/ (except: taken back out). Every js/ file is in exactly one.",
+    "hostOnly  for the page the BTGW host serves: left out of the full profile (boards)."
   ],
   "features": {
     "core": {
@@ -124,6 +125,7 @@
     },
     "host-assets": {
       "title": "Web assets the BTGW host serves (Settings -> Web assets); for a page the host serves, not a board",
+      "hostOnly": true,
       "files": ["js/settings/assets.js"],
       "sections": [{ "id": "sect-assets", "module": "js/settings/assets.js", "export": "AssetsSection" }]
     },
