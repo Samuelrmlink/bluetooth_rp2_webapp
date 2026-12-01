@@ -111,6 +111,16 @@ config BTGW_EVENT_QUEUE
       module's bus events. An Anker telemetry event is up to about 3 KB, so
       the minimum holds one of those. When full, the oldest events go first.
 
+config BTGW_BLE_EVENT_QUEUE
+    int "BLE events queued for PEX modules"
+    range 4 64
+    default 16
+    help
+      Notifications and link events between the NimBLE task and the 50 ms
+      poll that hands them to a module. A fragmented report (the C1000's
+      0x0840) arrives as a burst; a full queue drops the oldest. Each slot
+      is one MTU of data, about 260 bytes.
+
 config BTGW_BLE_SCAN_SLOTS
     int "BLE scan table (devices)"
     range 8 64
