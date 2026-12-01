@@ -153,6 +153,7 @@ void fs_on_watch(fs_watch_fn fn);
  * Returns >= 0 (a handle) or a negative LFS_ERR_* / FS_ERR_* code. */
 #define FS_FILES 4
 #define FS_ERR_BUSY    (-16)
+#define FS_ERR_NOSPC   (-28)   /* littlefs LFS_ERR_NOSPC */
 #define FS_ERR_NOHANDLE (-1000)
 #define FS_ERR_TOOLARGE (-1001)
 enum { FS_O_READ = 0, FS_O_WRITE = 1, FS_O_APPEND = 2, FS_O_UPDATE = 3 };
