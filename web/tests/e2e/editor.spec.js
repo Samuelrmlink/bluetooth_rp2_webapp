@@ -1,7 +1,7 @@
 // The editor's four states, Save vs Run, vim, and undo -- the walkthrough
 // first done by hand on the bench gateway, against the mock device.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const state = (page) => page.locator('.ed-state');
 const row = (page, p) => page.locator(`.ft-row[data-path="${p}"]`);
@@ -147,4 +147,57 @@ test('the selection label: how many files, and what to do with them', async ({ p
   // the bar has no title, notice or file buttons any more: those are in the status line and the menus
   await expect(page.locator('#pane-editor .ed-titlebar .ed-name')).toHaveCount(0);
   await expect(page.locator('#pane-editor .ed-status .ed-name')).toHaveText('lua/ac_pulse.lua');
+});
+
+// Customize toolbar: place items left / center / right, kept across a reload.
+test('the bar can be arranged: add, move, remove, reset, and it is remembered', async ({ page }) => {
+  await ready(page);
+  const bar = page.locator('#pane-editor .ed-titlebar');
+  const zone = (z) => bar.locator(`.ed-zone[data-zone="${z}"]`);
+  await page.click('.ed-m[data-menu="view"]');
+  await page.locator('.ed-menu[data-for="view"] [data-act="custombar"]').click();
+  const dlg = page.locator('#editor-bar-dlg');
+  await expect(dlg).toBeVisible();
+
+  // Save into the center: a button with the save icon, off until a file is open
+  await dlg.locator('.bc-pick').selectOption('save');
+  await dlg.locator('.bc-to[data-zone="center"]').click();
+  const save = zone('center').locator('[data-bar-act="save"]');
+  await expect(save).toBeVisible();
+  await expect(save).toBeDisabled();
+
+  // Vim keys on the right, a toggle that follows the pref
+  await dlg.locator('.bc-pick').selectOption('vim');
+  await dlg.locator('.bc-to[data-zone="right"]').click();
+  const vim = zone('right').locator('[data-bar-act="vim"]');
+  await expect(vim).toHaveText('VIM');
+  const was = await vim.getAttribute('aria-pressed');
+  await vim.click();
+  await expect(vim).toHaveAttribute('aria-pressed', was === 'true' ? 'false' : 'true');
+
+  // File menu one step later, then off the bar; View cannot come off
+  await dlg.locator('[data-id="m:file"] [data-do="down"]').click();
+  await expect(zone('left').locator('.ed-m').nth(1)).toHaveAttribute('data-menu', 'file');
+  await dlg.locator('[data-id="m:file"] [data-do="remove"]').click();
+  await expect(bar.locator('.ed-m[data-menu="file"]')).toBeHidden();
+  await expect(dlg.locator('[data-id="m:view"] [data-do="remove"]')).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  await page.evaluate(() => window.__btgwApp.openFile('lua/ac_pulse.lua'));
+  await expect(save).toBeEnabled();
+
+  // remembered
+  await page.reload();
+  await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
+  await expect(zone('center').locator('[data-bar-act="save"]')).toBeVisible();
+  await expect(bar.locator('.ed-m[data-menu="file"]')).toBeHidden();
+
+  // right-click the bar: the same dialog; Reset brings the default back
+  await bar.click({ button: 'right', position: { x: 200, y: 8 } });
+  await expect(dlg).toBeVisible();
+  await dlg.locator('.bc-reset').click();
+  await expect(bar.locator('[data-bar-act="save"]')).toBeHidden();
+  await expect(zone('left').locator('.ed-m').first()).toHaveAttribute('data-menu', 'file');
+  await expect(zone('left').locator('[data-bar-act="sidebar"]')).toBeVisible();
 });
