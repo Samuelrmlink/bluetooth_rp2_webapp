@@ -1,6 +1,6 @@
 // Editor tabs and the split: mouse, keyboard (Alt+[ ] \ O Q), vim, touch.
 import { test, expect } from '@playwright/test';
-import { ready, settled } from './helpers.js';
+import { ready, settled, edMenu, edItem } from './helpers.js';
 
 const row = (page, p) => page.locator(`.ft-row[data-path="${p}"]`);
 const tab = (page, p, half = '.ed-group') => page.locator(`${half} .ed-ftab[data-path="${p}"]`);
@@ -74,7 +74,9 @@ test('Alt+\\ splits: the same file twice, edits mirrored; Alt+O moves between; A
   await page.keyboard.press('Alt+Backslash');
   await expect(page.locator('.ed-group')).toHaveCount(2);
   await expect(page.locator('.ed-groups')).toHaveClass(/is-split/);
-  await expect(page.locator('.ed-b-split')).toHaveAttribute('aria-pressed', 'true');
+  await edMenu(page, 'view');
+  await expect(edItem(page, 'view', 'split')).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');
   expect(await tabsOf(page, 0)).toEqual(['[lua/ac_pulse.lua]']);
   expect(await tabsOf(page, 1)).toEqual(['[lua/ac_pulse.lua]']);
   // the focus is the new half; typing there shows in the other
@@ -116,7 +118,7 @@ test('Alt+Shift+O moves a tab into the other half, and back (which unsplits)', a
 
 test('clicking into a half focuses it: the title, status and toolbar follow', async ({ page }) => {
   await editor(page);
-  await page.locator('.ed-b-split').click();                       // the touch / mouse way
+  await edMenu(page, 'view', 'split');                            // the touch / mouse way
   await openFile(page, 'lua/pinecil.lua');
   await page.locator('.ed-group').nth(0).locator('.ed-input').click();
   await expect(name(page)).toHaveText('lua/ac_pulse.lua');
@@ -154,7 +156,7 @@ test('vim: gt / gT, :tabnew, :vs and :only, :tabc', async ({ page }) => {
 test('tabs and the split come back after a reload', async ({ page }) => {
   await editor(page);
   await openFile(page, 'lua/pinecil.lua');
-  await page.locator('.ed-b-split').click();
+  await edMenu(page, 'view', 'split');
   await openFile(page, 'lua/note.lua');
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
@@ -212,14 +214,16 @@ test.describe('touch', () => {
     expect(box.width).toBeGreaterThanOrEqual(28);                  // finger-sized
     await x.tap();
     expect(await tabsOf(page)).toEqual(['[lua/ac_pulse.lua]']);
-    await page.locator('.ed-b-split').tap();
+    await page.locator('.ed-m[data-menu="view"]').tap();
+    await edItem(page, 'view', 'split').tap();
     await expect(page.locator('.ed-group')).toHaveCount(2);
-    await page.locator('.ed-b-split').tap();
+    await page.locator('.ed-m[data-menu="view"]').tap();
+    await edItem(page, 'view', 'split').tap();
     await expect(page.locator('.ed-group')).toHaveCount(1);
   });
 });
 
-test('the editor\'s own key list: Alt+/ from the text, the ? button, a filter, and the way to the main list', async ({ page }) => {
+test('the editor\'s own key list: Alt+/ from the text, Help → Keybinds, a filter, and the way to the main list', async ({ page }) => {
   await editor(page);
   await focusedTa(page).focus();
   await page.keyboard.press('Alt+Slash');
@@ -235,7 +239,7 @@ test('the editor\'s own key list: Alt+/ from the text, the ? button, a filter, a
   await expect(dlg.locator('tr[data-id="editor-save"]')).toBeHidden();
   await page.keyboard.press('?');                                   // ? closes it, as it does the main list
   await expect(dlg).toBeHidden();
-  await page.locator('.ed-b-help').click();
+  await edMenu(page, 'help', 'help');
   await expect(dlg).toBeVisible();
   await dlg.getByRole('button', { name: 'All shortcuts…' }).click();
   await expect(dlg).toBeHidden();
@@ -344,7 +348,7 @@ test('tabs drag between the halves: onto the other row at a place, or onto its t
 
 test('the line between the halves drags to resize; a double-click evens them', async ({ page }) => {
   await editor(page);
-  await page.locator('.ed-b-split').click();
+  await edMenu(page, 'view', 'split');
   const sp = page.locator('.ed-splitter');
   await expect(sp).toBeVisible();
   const g = await page.locator('.ed-groups').boundingBox();

@@ -210,7 +210,8 @@ table.s-table td:first-child { padding: 3px 4px; }
   color: var(--dim);
 }
 .ed-titlebar .ed-b-keys.on { color: var(--green); }
-/* File / PEX / Lua / View: words, not icons, each opening its menu. */
+/* File / PEX / Lua / View / Help: words, each opening its menu. A little
+   room after the sidebar button, so it does not read as part of File. */
 .ed-menus { display: flex; gap: 1px; margin-left: 4px; }
 .ed-titlebar .ed-m {
   width: auto;
@@ -218,17 +219,34 @@ table.s-table td:first-child { padding: 3px 4px; }
   font-size: 12px;
 }
 .ed-titlebar .ed-m[hidden],
-.ed-titlebar .ed-b-build[hidden],
-.ed-titlebar .ed-b-brun[hidden] { display: none; }
-/* A menu: one item per line, as the file row's menu (.s-menu). */
-.ed-menu { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-width: 220px; }
-.ed-menu .pane-btn { text-align: left; border: 1px solid transparent; padding: 4px 10px; white-space: nowrap; }
-.ed-menu .pane-btn:hover:not(:disabled), .ed-menu .pane-btn:focus-visible { border-color: var(--border); }
+.ed-titlebar .ed-sel[hidden] { display: none; }
+/* The selection: "3 files selected ▾", on the right, only while rows are picked. */
+.ed-titlebar .ed-sel { width: auto; padding: 0 8px; gap: 6px; font-size: 12px; color: var(--fg); }
+.ed-sel-tri { font-size: 10px; color: var(--dim); }
+
+/* A menu row: icon or tickbox, the label, its key on the right. */
+.ed-menu { display: flex; flex-direction: column; align-items: stretch; gap: 1px; min-width: 240px; }
+.ed-menu .ed-mi {
+  display: grid; grid-template-columns: 18px 1fr auto; align-items: center; column-gap: 8px;
+  text-align: left; border: 1px solid transparent; padding: 3px 10px 3px 8px; white-space: nowrap;
+}
+.ed-menu .ed-mi:hover:not(:disabled), .ed-menu .ed-mi:focus-visible { border-color: var(--border); }
+.ed-menu .mi-icon { display: inline-flex; width: 16px; height: 16px; color: var(--dim); }
+.ed-menu .mi-icon svg { width: 16px; height: 16px; }
+.ed-menu .mi-keys { font-size: 11px; padding-left: 16px; }
+.ed-menu .mi-tick {
+  width: 12px; height: 12px; margin: 0 2px; border: 1px solid var(--dim); border-radius: 2px;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 10px; line-height: 1;
+}
+.ed-menu .ed-mi.is-on .mi-tick { background: var(--green); border-color: var(--green); color: #111; }
+.ed-menu .ed-mi.is-on .mi-tick::after { content: '✓'; }
+.ed-menu .ed-mi.is-on .mi-label { color: var(--fg); }
 .ed-menu hr { border: 0; border-top: 1px solid var(--border); margin: 3px 0; width: 100%; }
-.ed-menu .pane-btn[hidden],
-.ed-menu hr[hidden] { display: none; }
-.ed-menu .pane-btn:disabled { opacity: 0.45; cursor: default; }
-.ed-titlebar .ed-b-svg[hidden] { display: none; }
+.ed-menu .ed-mi[hidden], .ed-menu hr[hidden] { display: none; }
+.ed-menu .ed-mi:disabled { opacity: 0.45; cursor: default; }
+/* The open file's name, its state and the editor's notices: in the status line. */
+.ed-status .ed-title { padding: 0; font-size: inherit; flex: 0 1 auto; }
+.ed-status .ed-notice { flex: 0 1 auto; padding-left: 10px; }
 .ed-titlebar .ed-b-build,
 .ed-titlebar .ed-b-brun {
   width: auto;
