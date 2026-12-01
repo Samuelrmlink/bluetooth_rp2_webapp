@@ -20,3 +20,7 @@ CONFIG_ETH_W5500_RST=0
 # -Og (the IDF default) leaves the BLE image within a few KB of the 1.5 MB
 # slot. -Os is what the C5 boards use too.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+# The C6 has no PSRAM and about 29 KB of heap at its low point with Anker
+# running: a smaller client GATT database than the 16/48 default (3 links).
+CONFIG_BTGW_BLE_GATT_SERVICES=12
+CONFIG_BTGW_BLE_GATT_CHARS=40

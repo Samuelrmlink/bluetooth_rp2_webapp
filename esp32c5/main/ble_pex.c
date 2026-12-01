@@ -169,8 +169,8 @@ static const char *TAG = "ble";
 #endif
 #define NSCAN     CONFIG_BTGW_BLE_SCAN_SLOTS
 #define NLINK     3
-#define DB_SVC    8
-#define DB_CHR    24
+#define DB_SVC    CONFIG_BTGW_BLE_GATT_SERVICES
+#define DB_CHR    CONFIG_BTGW_BLE_GATT_CHARS
 #define NU16      4
 #define NU128     4
 #define SVC_MAX   CONFIG_BTGW_BLE_GATTS_SERVICES
