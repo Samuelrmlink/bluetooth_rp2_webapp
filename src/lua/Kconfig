@@ -44,13 +44,13 @@ config LUA_HEAP_KB
       which is how you tell the two apart. A first-fit arena cannot do much
       about that except have room to breathe.
 
-      That profile is gone. pico2w sets this arena to 64 KB, the same as
-      pico2w_sd, pico2w_sdspi, and pico2w_pexcc. 100 KB does not link on
-      pico2w: static RAM was already past the end of SRAM, and the heap
-      gap under __end__ has to stay at least 8 KB. pico2w_eth,
-      pico2w_classic, and pico2w_sd_bnep still say 100 KB. pico2w_noanker
-      stays at 96 KB with the pool taken from the C heap. The default
-      above is still 160.
+      That profile is gone. pico2w and pico2w_classic set this arena to
+      64 KB, the same as pico2w_sd, pico2w_sdspi, and pico2w_pexcc. 100 KB
+      does not link on pico2w or pico2w_classic: static RAM was already
+      past the end of SRAM, and the heap gap under __end__ has to stay at
+      least 8 KB. pico2w_eth and pico2w_sd_bnep still say 100 KB.
+      pico2w_noanker stays at 96 KB with the pool taken from the C heap.
+      The default above is still 160.
 
 config LUA_HOOK_BUDGET
     int "Instructions per scheduler slice before a script is forced to yield"
