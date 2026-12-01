@@ -3,7 +3,7 @@
 // source. A second m33 board is listed and is not the one the button runs
 // while sys.info has no board name.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, edMenu, edItem } from './helpers.js';
 
 const FLASH = `#include "pex.h"
 #ifndef PEX_TARGET_m33
@@ -96,22 +96,22 @@ async function seed(page) {
 
 async function openSource(page) {
   await page.evaluate(() => window.__btgwApp.openFile('sd/projects/blink/src/main.c'));
-  await expect(page.locator('.ed-b-build')).toHaveAttribute('aria-label', 'Build blink · pico2_w', { timeout: 15000 });
+  await expect(edItem(page, 'pex', 'build')).toHaveAttribute('aria-label', 'Build blink · pico2_w', { timeout: 15000 });
 }
 
 test('a file with no Pexfile cannot build, and a second board is not selected', async ({ page }) => {
   await ready(page);
   await page.evaluate(() => window.__btgwApp.openFile('lua/ac_pulse.lua'));
-  await expect(page.locator('.ed-b-build')).toHaveAttribute('title', /not in a project/, { timeout: 15000 });
-  await expect(page.locator('.ed-b-build')).toBeDisabled();
-  await expect(page.locator('.ed-b-brun')).toBeDisabled();
+  await expect(edItem(page, 'pex', 'build')).toHaveAttribute('title', /not in a project/, { timeout: 15000 });
+  await expect(edItem(page, 'pex', 'build')).toBeDisabled();
+  await expect(edItem(page, 'pex', 'brun')).toBeDisabled();
   await expect(page.locator('#build-dlg')).toHaveCount(0);
 
   await seed(page);
   await openSource(page);
-  await expect(page.locator('.ed-b-build')).toBeEnabled();
-  await expect(page.locator('.ed-b-build')).toHaveAttribute('title', /board name is not reported/);
-  await expect(page.locator('.ed-b-brun')).toHaveAttribute('aria-label', /Build and run blink · pico2_w/);
+  await expect(edItem(page, 'pex', 'build')).toBeEnabled();
+  await expect(edItem(page, 'pex', 'build')).toHaveAttribute('title', /board name is not reported/);
+  await expect(edItem(page, 'pex', 'brun')).toHaveAttribute('aria-label', /Build and run blink · pico2_w/);
 
   const labels = await page.evaluate(async () => {
     const ed = window.__btgwApp.windows.get('editor').win;
@@ -141,7 +141,7 @@ test('Build writes the default target, and Build ram compiles the other source',
   await ready(page);
   await seed(page);
   await openSource(page);
-  await page.click('.ed-b-build');
+  await edMenu(page, 'pex', 'build');
   const log = page.locator('.ed-log-body');
   await expect(log).toContainText('sd/projects/blink/build/pico2_w/blink.m33.pex', { timeout: 180000 });
   await expect(log).toContainText('source src/main.c');
@@ -180,10 +180,10 @@ test('Build writes the default target, and Build ram compiles the other source',
     return ed._buildPin.get('sd/projects/blink');
   });
   expect(pinned.target).toBe('ram');
-  await expect(page.locator('.ed-b-build')).toHaveAttribute('aria-label', 'Build blink · ram');
-  await expect(page.locator('.ed-b-build')).toHaveAttribute('title', /pinned/);
+  await expect(edItem(page, 'pex', 'build')).toHaveAttribute('aria-label', 'Build blink · ram');
+  await expect(edItem(page, 'pex', 'build')).toHaveAttribute('title', /pinned/);
   await page.evaluate(() => window.__btgwApp.openFile('sd/projects/blink/src/ram_main.c'));
-  await expect(page.locator('.ed-b-build')).toHaveAttribute('aria-label', 'Build blink · ram');
+  await expect(edItem(page, 'pex', 'build')).toHaveAttribute('aria-label', 'Build blink · ram');
 });
 
 test('Build and run asks before installing the flash target', async ({ page }) => {
@@ -196,7 +196,7 @@ test('Build and run asks before installing the flash target', async ({ page }) =
     expect(d.message()).not.toMatch(/signed module/);
     await d.accept();
   });
-  await page.click('.ed-b-brun');
+  await edMenu(page, 'pex', 'brun');
   const log = page.locator('.ed-log-body');
   await expect(log).toContainText('Installed blink.', { timeout: 180000 });
   await expect(log).toContainText('Started blink.');

@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ready } from './helpers.js';
+import { ready, edMenu, edItem } from './helpers.js';
 import { parseTar } from '../../js/tar.js';
 
 const row = (page, p) => page.locator(`.ft-row[data-path="${p}"]`);
@@ -155,10 +155,12 @@ test('pictures: a PNG shows with its pixel size; an SVG (.svg.gz) toggles to tex
   await expect(page.locator('.ed-pv-info')).toContainText('3 × 2 px');
   await page.evaluate(() => window.__btgwApp.openFile('www/logo.svg.gz'));
   await expect(page.locator('.ed-pv-info')).toContainText('40 × 20 px');
-  await page.locator('.ed-b-svg').click();
+  await edMenu(page, 'view', 'svgtext');                          // View → SVG as text
   await expect(page.locator('.ed-preview')).toBeHidden();
   await expect(page.locator('.ed-surface textarea')).toHaveValue(/<svg/);
-  await page.locator('.ed-b-svg').click();
+  await edMenu(page, 'view');
+  await expect(edItem(page, 'view', 'svgtext')).toHaveAttribute('aria-checked', 'true');
+  await edItem(page, 'view', 'svgtext').click();
   await expect(page.locator('.ed-preview')).toBeVisible();
   await page.evaluate(() => window.__btgwApp.openFile('lua/ac_pulse.lua'));
   await expect(page.locator('.ed-preview')).toBeHidden();

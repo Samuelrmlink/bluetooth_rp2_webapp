@@ -84,7 +84,7 @@ test('menus: File, PEX, Lua and View, their items enabled for the open file', as
   await ready(page);
   const menu = (m) => page.locator(`.ed-menu[data-for="${m}"]`);
   const open = (m) => page.click(`.ed-m[data-menu="${m}"]`);
-  for (const m of ['file', 'pex', 'lua', 'view']) await expect(page.locator(`.ed-m[data-menu="${m}"]`)).toBeVisible();
+  for (const m of ['file', 'pex', 'lua', 'view', 'help']) await expect(page.locator(`.ed-m[data-menu="${m}"]`)).toBeVisible();
 
   // nothing open: the file's own actions are off
   await open('file');
@@ -114,7 +114,29 @@ test('menus: File, PEX, Lua and View, their items enabled for the open file', as
   await menu('view').locator('[data-act="sidebar"]').click();
   await expect(page.locator('#pane-editor .ed-sidebar')).toBeHidden();
   await open('view');
-  await expect(menu('view').locator('[data-act="sidebar"]')).toContainText('Show');
+  await expect(menu('view').locator('[data-act="sidebar"]')).toHaveAttribute('aria-checked', 'false');
+  await expect(menu('view').locator('[data-act="sidebar"]')).toHaveText(/^File list/);   // the label stays; the tick says
   await menu('view').locator('[data-act="sidebar"]').click();
   await expect(page.locator('#pane-editor .ed-sidebar')).toBeVisible();
+});
+
+// Rows highlighted in the file list: a label on the right of the bar says
+// how many, and its menu acts on them. None highlighted, no label.
+test('the selection label: how many files, and what to do with them', async ({ page }) => {
+  await ready(page);
+  const sel = page.locator('#pane-editor .ed-sel');
+  await expect(sel).toBeHidden();
+  await page.evaluate(() => window.__btgwApp.openFile('lua/ac_pulse.lua'));
+  await page.locator('.ft-row[data-path="lua/note.lua"]').click({ modifiers: ['Control'] });
+  await page.locator('.ft-row[data-path="lua/pinecil.lua"]').click({ modifiers: ['Control'] });
+  await expect(sel).toBeVisible();
+  await expect(sel).toContainText(/\d+ files selected/);
+  await sel.click();
+  const menu = page.locator('#pane-popover .ed-file-menu');
+  await expect(menu.getByRole('button', { name: /as an archive/ })).toBeVisible();
+  await menu.getByRole('button', { name: /Clear the selection/ }).click();
+  await expect(sel).toBeHidden();
+  // the bar has no title, notice or file buttons any more: those are in the status line and the menus
+  await expect(page.locator('#pane-editor .ed-titlebar .ed-name')).toHaveCount(0);
+  await expect(page.locator('#pane-editor .ed-status .ed-name')).toHaveText('lua/ac_pulse.lua');
 });

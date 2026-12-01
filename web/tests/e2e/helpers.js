@@ -15,3 +15,11 @@ export async function settled(page) {
 }
 
 export const app = (page, fn, arg) => page.evaluate(fn, arg);
+
+// The Editor's menus (js/editor/menus.js): a row, and opening its menu to
+// pick it. The rows keep their state while the menu is closed.
+export const edItem = (page, menu, act) => page.locator(`.ed-menu[data-for="${menu}"] [data-act="${act}"]`);
+export async function edMenu(page, menu, act) {
+  await page.click(`.ed-m[data-menu="${menu}"]`);
+  if (act) await edItem(page, menu, act).click();
+}

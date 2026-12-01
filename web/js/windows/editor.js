@@ -50,6 +50,7 @@ import { createJobs, byteLine, byteFrac, fileLine, jobError } from '../editor/jo
 import { readChunks, writeChunks } from '../xfer/wsfile.js';
 import { JobList } from '../editor/joblist.js';
 import { archivePlan, pruneCovered } from '../editor/archive.js';
+import { menuBarHtml, menusHtml, setItem, tidySeparators, selectionItems, selectionLabel } from '../editor/menus.js';
 
 const ARENA_POLL_MS = 3000;
 const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
@@ -117,24 +118,9 @@ export class EditorWindow {
     el.innerHTML = `
       <div class="ed-titlebar">
         <button type="button" class="tool-btn ed-b-sidebar" title="Files (Alt+B)" aria-label="Toggle file sidebar">${icon('sidebar')}</button>
-        <button type="button" class="tool-btn ed-b-keys" aria-pressed="false" title="Vim keys on/off — off, the text behaves like any text box (also Settings → UI)">VIM</button>
-        <span class="ed-menus">
-          <button type="button" class="tool-btn ed-m" data-menu="file" aria-haspopup="menu" title="Files: new, upload, download, rename, delete, archives">File</button>
-          <button type="button" class="tool-btn ed-m" data-menu="pex" aria-haspopup="menu" title="PEX modules: the partition, build, start and stop">PEX</button>
-          <button type="button" class="tool-btn ed-m" data-menu="lua" aria-haspopup="menu" title="Lua scripts: run, stop, stage, commit, revert">Lua</button>
-          <button type="button" class="tool-btn ed-m" data-menu="view" aria-haspopup="menu" title="Split, the file list, vim keys, the key list">View</button>
-        </span>
-        <span class="ed-title"><span class="ed-name">No file open</span><span class="ed-state"></span></span>
-        <span class="ed-notice"></span>
+        <span class="ed-menus">${menuBarHtml()}</span>
         <span class="spacer"></span>
-        <button type="button" class="tool-btn ed-b-save" title="Save to the device (Ctrl+S)" aria-label="Save">${icon('save')}</button>
-        <button type="button" class="tool-btn ed-b-run" title="Run as a draft — nothing is written to flash (F5)" aria-label="Run">${icon('run')}</button>
-        <button type="button" class="tool-btn ed-b-stop" title="Stop the script (Shift+F5)" aria-label="Stop">${icon('stop')}</button>
-        <button type="button" class="tool-btn ed-b-build" title="This file is not in a project" aria-label="Build" disabled><span class="ed-build-label">Build</span></button>
-        <button type="button" class="tool-btn ed-b-brun" title="Build and run" aria-label="Build and run" disabled>and run</button>
-        <button type="button" class="tool-btn ed-b-svg" title="Show the SVG as a picture or as text" hidden>Text</button>
-        <button type="button" class="tool-btn ed-b-split" title="Split the editor: the file in a second half, side by side (Alt+\\) — again to unsplit" aria-label="Split editor" aria-pressed="false">${icon('split')}</button>
-        <button type="button" class="tool-btn ed-b-help" title="The editor's keys (Alt+/)" aria-label="Editor keys">?</button>
+        <button type="button" class="tool-btn ed-sel" aria-haspopup="menu" hidden title="What to do with the selected files"><span class="ed-sel-n"></span><span class="ed-sel-tri" aria-hidden="true">▾</span></button>
         <input type="file" class="ed-upload-input" multiple hidden>
         <input type="file" class="ed-tar-input" accept=".tar,application/x-tar" hidden>
       </div>
@@ -159,54 +145,15 @@ export class EditorWindow {
       </div>
       <div class="ed-status">
         <span class="ed-s-mode"></span>
-        <span class="ed-s-path dim"></span>
+        <span class="ed-title"><span class="ed-name">No file open</span><span class="ed-state"></span></span>
         <span class="ed-s-size dim"></span>
+        <span class="ed-notice"></span>
         <span class="spacer"></span>
         <span class="ed-s-pos"></span>
         <span class="ed-s-lang dim"></span>
         <span class="ed-s-arena dim"></span>
       </div>
-      <div class="ed-menu pane-settings" data-for="file" role="menu" hidden>
-        <button type="button" class="pane-btn" data-act="new">New file…</button>
-        <button type="button" class="pane-btn" data-act="upload">Upload files…</button>
-        <button type="button" class="pane-btn" data-act="restore">Upload archive (.tar)…</button>
-        <hr>
-        <button type="button" class="pane-btn" data-act="save">Save (Ctrl+S)</button>
-        <button type="button" class="pane-btn" data-act="download">Download this file</button>
-        <button type="button" class="pane-btn" data-act="tarall">Download everything (.tar)</button>
-        <hr>
-        <button type="button" class="pane-btn" data-act="rename">Rename / move…</button>
-        <button type="button" class="pane-btn" data-act="delete">Delete…</button>
-        <button type="button" class="pane-btn" data-act="reload">Reload from the device</button>
-      </div>
-      <div class="ed-menu pane-settings" data-for="pex" role="menu" hidden>
-        <button type="button" class="pane-btn" data-act="pexpart">PEX partition…</button>
-        <hr>
-        <button type="button" class="pane-btn" data-act="build">Build</button>
-        <button type="button" class="pane-btn" data-act="brun">Build and run</button>
-        <hr>
-        <button type="button" class="pane-btn" data-act="pexstart">Start module</button>
-        <button type="button" class="pane-btn" data-act="pexstop">Stop module</button>
-      </div>
-      <div class="ed-menu pane-settings" data-for="lua" role="menu" hidden>
-        <button type="button" class="pane-btn" data-act="luarun">Run as a draft (F5)</button>
-        <button type="button" class="pane-btn" data-act="luastop">Stop the script (Shift+F5)</button>
-        <hr>
-        <button type="button" class="pane-btn" data-act="stage">Stage (to staged/)</button>
-        <button type="button" class="pane-btn" data-act="commit">Commit staged or draft to lua/</button>
-        <button type="button" class="pane-btn" data-act="revert">Revert: drop the draft or staged copy</button>
-      </div>
-      <div class="ed-menu pane-settings" data-for="view" role="menu" hidden>
-        <button type="button" class="pane-btn" data-act="split">Split / unsplit the editor (Alt+\\)</button>
-        <button type="button" class="pane-btn" data-act="flip">Side by side ↔ one above the other (Alt+Shift+\\)</button>
-        <button type="button" class="pane-btn" data-act="other">Move this tab to the other half (Alt+Shift+O)</button>
-        <hr>
-        <button type="button" class="pane-btn" data-act="sidebar">File list (Alt+B)</button>
-        <button type="button" class="pane-btn" data-act="vim">Vim keys</button>
-        <button type="button" class="pane-btn" data-act="buildlog">Build log</button>
-        <button type="button" class="pane-btn" data-act="help">The editor's keys (Alt+/)</button>
-      </div>
-      </div>`;
+      ${menusHtml(icon)}`;
     const q = (s) => el.querySelector(s);
     this.el = el;
     this._name = q('.ed-name');
@@ -215,7 +162,6 @@ export class EditorWindow {
     this._sidebar = q('.ed-sidebar');
     this._files = q('.ed-files');
     this._sMode = q('.ed-s-mode');
-    this._sPath = q('.ed-s-path');
     this._sSize = q('.ed-s-size');
     this._sPos = q('.ed-s-pos');
     this._sLang = q('.ed-s-lang');
@@ -223,7 +169,6 @@ export class EditorWindow {
     this._menus = new Map([...el.querySelectorAll('.ed-menu')].map((m) => [m.dataset.for, m]));
     this._upload = q('.ed-upload-input');
     this._tarInput = q('.ed-tar-input');
-    this._svgBtn = q('.ed-b-svg');
 
     this._groups = q('.ed-groups');
     // Between the halves: drag it (or double-click: even halves); from the
@@ -247,7 +192,6 @@ export class EditorWindow {
       onOpen: (p, m) => this.openAt(p, m),
     });
     for (const t of el.querySelectorAll('.ed-tab')) t.addEventListener('click', () => this.sidebarTab(t.dataset.tab));
-    this._splitBtn = q('.ed-b-split');
     this.restorer = new RestoreDialog(this.app, {
       onDone: async ({ target }) => { await this.tree.refresh(); if (target) this.tree.reveal(target); this._poll(); },
       track: (title) => this._job(title, { onAbort: () => { this.restorer.stop = true; } }),
@@ -330,27 +274,15 @@ export class EditorWindow {
     });
 
     q('.ed-b-sidebar').addEventListener('click', () => this.toggleSidebar());
-    this._keysBtn = q('.ed-b-keys');
-    this._keysBtn.addEventListener('click', () => this.app.setPref('vim', !this.vimOn));
-    q('.ed-b-save').addEventListener('click', () => this.save());
-    this._runBtn = q('.ed-b-run');
-    this._stopBtn = q('.ed-b-stop');
-    this._runBtn.addEventListener('click', () => this.run());
-    this._stopBtn.addEventListener('click', () => this.stop());
-    this._buildBtn = q('.ed-b-build');
-    this._buildLabel = q('.ed-build-label');
-    this._brunBtn = q('.ed-b-brun');
-    this._buildBtn.addEventListener('click', () => this.build());
-    this._brunBtn.addEventListener('click', () => this.build({ run: true }));
     this._upload.addEventListener('change', () => this.upload([...this._upload.files], this._uploadDir));
     this._tarInput.addEventListener('change', () => {
       const f = this._tarInput.files[0];
       this._tarInput.value = '';
       if (f) this.restorer.open(f, this._tarTarget || '');
     });
-    this._svgBtn.addEventListener('click', () => this._toggleSvg());
-    this._splitBtn.addEventListener('click', () => this.toggleSplit());
-    q('.ed-b-help').addEventListener('click', () => this.help.toggle());
+    this._sel = q('.ed-sel');
+    this._selN = q('.ed-sel-n');
+    this._sel.addEventListener('click', () => this.openSelectionMenu());
     for (const btn of el.querySelectorAll('.ed-m')) {
       btn.addEventListener('click', () => this.openMenu(btn.dataset.menu));
     }
@@ -574,8 +506,6 @@ export class EditorWindow {
     this._applyRatio();
     this._groups.classList.toggle('is-split', this.tabs.split);
     this._groups.classList.toggle('ed-stacked', this.tabs.orient === 'v');
-    this._splitBtn.setAttribute('aria-pressed', String(this.tabs.split));
-    this._splitBtn.classList.toggle('on', this.tabs.split);
   }
 
   // The halves' shares of the room.
@@ -3428,39 +3358,71 @@ export class EditorWindow {
   }
 
   _menuState(which, menu) {
-    const item = (act) => menu.querySelector(`[data-act="${act}"]`);
-    const set = (act, { disabled = false, hidden = false, label, title } = {}) => {
-      const b = item(act);
-      if (!b) return;
-      b.disabled = disabled;
-      b.hidden = hidden;
-      if (label != null) b.textContent = label;
-      if (title != null) b.title = title;
-    };
+    const set = (act, st) => setItem(menu, act, st);
     const file = !!this.path && this.path !== PEX_PART;
     if (which === 'file') {
       for (const act of ['save', 'download', 'rename', 'delete', 'reload']) set(act, { disabled: !file });
     } else if (which === 'pex') {
-      const build = this._canBuild();
-      set('build', { hidden: !build, disabled: this._buildBtn.disabled, label: this._buildLabel.textContent, title: this._buildBtn.title });
-      set('brun', { hidden: !build, disabled: this._brunBtn.disabled, title: this._brunBtn.title,
-        label: `${this._buildLabel.textContent} and run` });
+      // build / brun keep their state as the file changes (_applyBuildButton)
       const name = this._activePex();
-      set('pexstart', { disabled: !name, label: name ? `Start ${name} (F5)` : 'Start module (select a .pex)' });
-      set('pexstop', { disabled: !name, label: name ? `Stop ${name} (Shift+F5)` : 'Stop module' });
+      set('pexstart', { disabled: !name, label: name ? `Start ${name}` : 'Start module (select a .pex)' });
+      set('pexstop', { disabled: !name, label: name ? `Stop ${name}` : 'Stop module' });
     } else if (which === 'lua') {
       const name = file ? scriptNameOf(this.path) : null;
-      set('luarun', { disabled: !name, label: name ? `Run ${name} as a draft (F5)` : 'Run as a draft (open a script in lua/ or staged/)' });
-      set('luastop', { disabled: !name, label: name ? `Stop ${name} (Shift+F5)` : 'Stop the script' });
-      for (const act of ['stage', 'commit', 'revert']) set(act, { disabled: !name });
+      set('luarun', { disabled: !name, label: name ? `Run ${name} as a draft` : 'Run as a draft (open a script in lua/ or staged/)' });
+      set('luastop', { disabled: !name, label: name ? `Stop ${name}` : 'Stop the script' });
+      for (const act of ['stage', 'commit', 'revert']) set(act, { disabled: !name, hidden: !this._luaUsable() });
     } else if (which === 'view') {
-      const views = this.views?.size || 0;
-      set('flip', { disabled: views < 2 });
-      set('other', { disabled: !file || views < 2 });
-      set('sidebar', { label: `${this._sidebar.hidden ? 'Show' : 'Hide'} the file list (Alt+B)` });
-      set('vim', { label: `Vim keys: ${this.vimOn ? 'on' : 'off'}` });
-      set('buildlog', { hidden: !this._canBuild(), label: `${this._log.hidden ? 'Show' : 'Hide'} the build log` });
+      const b = this.path && this.buffers.get(this.path);
+      set('split', { checked: !!this.tabs?.split });
+      set('flip', { disabled: !this.tabs?.split });
+      set('other', { disabled: !file || !this.tabs?.split });
+      set('sidebar', { checked: !this._sidebar.hidden });
+      set('vim', { checked: this.vimOn });
+      set('buildlog', { hidden: !this._canBuild(), checked: !this._log.hidden });
+      set('svgtext', { hidden: b?.image !== 'svg', checked: !!b?.showText });
     }
+    tidySeparators(menu);
+  }
+
+  // The label on the right of the bar: how many rows are highlighted in the
+  // file list, and a menu of what can be done with them.
+  _renderSelection() {
+    const n = this.tree?.picked?.size || 0;
+    if (n === this._selShown) return;
+    this._selShown = n;
+    this._sel.hidden = !n;
+    this._selN.textContent = selectionLabel(n);
+  }
+
+  openSelectionMenu() {
+    const picked = [...this.tree.picked].map((path) => ({ path, dir: !!this.tree.find(path)?.dir }));
+    if (!picked.length) return null;
+    const one = picked.length === 1 ? picked[0] : null;
+    const run = (id) => {
+      switch (id) {
+        case 'download': return this.download(one.path);
+        case 'tar': return this.downloadTar(one.path);
+        case 'rename': return this.renameFile(one.path);
+        case 'delete': return this.deleteFile(one.path);
+        case 'tar-set': return this.downloadArchive(picked.map((p) => p.path));
+        case 'delete-set': return this.deletePicked();
+        case 'clear':
+          this.tree.picked.clear();
+          this.tree.invalidate();
+          this._renderSelection();
+          return null;
+      }
+      return null;
+    };
+    const items = selectionItems(picked).map((it) => ({ label: it.label, cls: it.danger ? 'sm-danger' : '', fn: () => run(it.id) }));
+    this._menu = openCellMenu(this.app, {
+      anchor: this._sel, menuEl: this._fileMenu, title: selectionLabel(picked.length), items,
+      info: picked.map((p) => p.path).slice(0, 4).join(', ') + (picked.length > 4 ? ` and ${picked.length - 4} more` : ''),
+      wrap: this.el, paneId: 'editor-selection',
+      onClose: () => { this._menu = null; },
+    });
+    return this._menu;
   }
 
   _act_new() { return this.newFile(); }
@@ -3475,6 +3437,7 @@ export class EditorWindow {
   _act_luastop() { return this.stop({ lua: true }); }
   _act_sidebar() { return this.toggleSidebar(); }
   _act_vim() { this.app.setPref('vim', !this.vimOn); }
+  _act_svgtext() { return this._toggleSvg(); }
   _act_buildlog() { this._log.hidden = !this._log.hidden; }
   _act_help() { return this.help.toggle(); }
 
@@ -3505,7 +3468,8 @@ export class EditorWindow {
     }
     this.el.querySelector('.ed-m[data-menu="lua"]').hidden = !this._luaUsable();
     this.el.querySelector('.ed-m[data-menu="pex"]').hidden = !this._pexUsable();
-    this._buildBtn.hidden = this._brunBtn.hidden = !this._canBuild();
+    const pexMenu = this._menus.get('pex');
+    for (const act of ['build', 'brun']) setItem(pexMenu, act, { ...this._buildState(act), hidden: !this._canBuild() });
     const b = this.path && this.buffers.get(this.path);
     const part = this.path === PEX_PART;
     this._name.textContent = part ? 'PEX partition' : (this.path || 'No file open');
@@ -3527,17 +3491,8 @@ export class EditorWindow {
     const pexClass = app === 'running' ? ' ed-loaded' : app === 'faulted' ? ' ed-stale' : app ? ' ed-idle' : '';
     const runState = m.arena ? ' ed-' + m.arena : pexClass;
     this._state.className = `ed-state${runState}${m.dirty ? ' is-dirty' : ''}`;
-    if (this._runBtn) {
-      this._runBtn.title = pex
-        ? `Start the ${pex} PEX app (F5)`
-        : 'Run as a draft — nothing is written to flash (F5)';
-      this._stopBtn.title = pex
-        ? `Stop the ${pex} PEX app (Shift+F5)`
-        : 'Stop the script (Shift+F5)';
-    }
     this._scheduleProject();
     this._applyBuildButton();
-    this._sPath.textContent = part ? 'PEX partition' : (this.path || '');
     // the open file's size and what it takes on flash, as listed (saved state)
     const n = this.path && this.tree.find(this.path);
     this._sSize.textContent = n && !n.dir ? fileInfo(n) : '';
@@ -3545,15 +3500,13 @@ export class EditorWindow {
     this._sArena.textContent = this.runtime
       ? `arena ${Math.round(this.runtime.used / 1024)}/${Math.round(this.runtime.arena_bytes / 1024)} KB` : '';
     this._sMode.textContent = this.vimOn ? modeLabel(this.vst) : '';
-    this._svgBtn.hidden = b?.image !== 'svg';
-    this._svgBtn.textContent = b?.showText ? 'Preview' : 'Text';
     this._renderTabs();
-    this._keysBtn.setAttribute('aria-pressed', String(this.vimOn));
-    this._keysBtn.classList.toggle('on', this.vimOn);
+    this._renderSelection();
   }
 
+  // Build / Build and run, for the open file: kept on the PEX menu's rows
+  // (enabled, label, title) as the file and its Pexfile change.
   _applyBuildButton() {
-    if (!this._buildBtn) return;
     const spec = this._proj;
     const here = spec && spec.filePath === this.path && spec.ready;
     let st;
@@ -3564,19 +3517,26 @@ export class EditorWindow {
         ? { disabled: true, label: 'Build', title: spec.errors[0] }
         : buildButtonState(null, null);
     } else st = buildButtonState(spec.project, spec.selection, { boardKnown: !!this._boardName() });
-    this._buildBtn.disabled = st.disabled;
-    this._brunBtn.disabled = st.disabled;
-    this._buildLabel.textContent = st.label;
-    this._buildBtn.title = st.title;
-    this._buildBtn.setAttribute('aria-label', st.label);
-    const runTitle = st.disabled ? st.title : st.title.replace(/^Build /, 'Build and run ');
-    this._brunBtn.title = runTitle;
-    this._brunBtn.setAttribute('aria-label', runTitle);
+    this._build = st;
+    const menu = this._menus?.get('pex');
+    if (!menu) return;
+    for (const act of ['build', 'brun']) setItem(menu, act, { ...this._buildState(act), hidden: !this._canBuild() });
+  }
+
+  _buildState(act) {
+    const st = this._build || { disabled: true, label: 'Build', title: 'This file is not in a project' };
+    if (act === 'build') return { disabled: st.disabled, label: st.label, title: st.title };
+    return {
+      disabled: st.disabled,
+      label: `${st.label.replace(/^Build\b/, 'Build and run')}`,
+      title: st.disabled ? st.title : st.title.replace(/^Build /, 'Build and run '),
+    };
   }
 
   render() {
     for (const v of this.views.values()) v.core.render();
     this.tree.render();
+    this._renderSelection();
     this._paintPartition();
   }
 }
