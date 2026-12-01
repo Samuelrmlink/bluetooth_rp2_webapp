@@ -23,6 +23,7 @@
 #include "freertos/task.h"
 
 #include "ble_pex.h"
+#include "ble_web.h"
 #include "cfg_wifi.h"
 #include "fs_lfs.h"
 #include "mdns_adv.h"
@@ -37,6 +38,12 @@
 static const char *TAG = "http";
 static httpd_handle_t srv;
 static SemaphoreHandle_t mu;
+/* The event queue's own lock. http_api_emit takes only this one, so a PEX
+ * module emitting from the poll task (which holds pex_host_lock) never waits
+ * for mu, which the websocket handler holds while it takes pex_host_lock for
+ * a pex.* or module op. One lock for both was an ABBA deadlock. Order: mu,
+ * then evq_mu; nothing takes another lock while holding evq_mu. */
+static SemaphoreHandle_t evq_mu;
 /* Sized per board (Kconfig "Buffer sizes"); allocated in http_api_start,
  * from PSRAM when the board has it and BTGW_BUFS_IN_PSRAM is on. */
 #define REQ_SZ ((size_t)CONFIG_BTGW_HTTP_REQ_BUF)
@@ -441,7 +448,7 @@ static int ws_file_frame(const char *frame) {
     return strcmp(op, "fs.read") == 0 || strcmp(op, "fs.write") == 0;
 }
 
-/* Caller holds mu. */
+/* Caller holds evq_mu. */
 static void evq_drop_first(void) {
     if (tel_n <= 0 || evq_used < 2) { evq_used = 0; tel_n = 0; return; }
     size_t n = 2 + ((size_t)evq[0] | ((size_t)evq[1] << 8));
@@ -459,13 +466,17 @@ static void flush_one_locked(void) {
     size_t i;
     httpd_ws_frame_t frame;
     int sent = 0;
-    if (tel_n <= 0 || !srv) return;
+    if (tel_n <= 0 || !srv || !evq_mu) return;
     if (httpd_get_client_list(srv, &nfd, fds) != ESP_OK) return;
     for (i = 0; i < nfd && nw < 6; i++) {
         if (httpd_ws_get_fd_info(srv, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) wsfd[nw++] = fds[i];
     }
+    /* Held across the send: the frame points into evq. */
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    if (tel_n <= 0) { xSemaphoreGiveRecursive(evq_mu); return; }
     if (nw == 0) {
         evq_drop_first();
+        xSemaphoreGiveRecursive(evq_mu);
         return;
     }
     memset(&frame, 0, sizeof frame);
@@ -476,6 +487,7 @@ static void flush_one_locked(void) {
         if (httpd_ws_send_frame_async(srv, wsfd[i], &frame) == ESP_OK) sent = 1;
     }
     if (sent) evq_drop_first();
+    xSemaphoreGiveRecursive(evq_mu);
 }
 
 static void tel_work(void *arg) {
@@ -488,12 +500,12 @@ static void tel_work(void *arg) {
 }
 
 void http_api_emit(const char *topic, const char *json) {
-    if (!topic || !mu || !evq) return;
+    if (!topic || !evq_mu || !evq) return;
     if (!json || !*json) json = "null";
     /* {"evt":"<topic>","data":<json>} */
     size_t len = 18 + strlen(topic) + strlen(json);
     if (len > 0xffff || len + 2 > EVQ_BYTES) return;
-    xSemaphoreTakeRecursive(mu, portMAX_DELAY);
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
     while (tel_n > 0 && evq_used + 2 + len + 1 > EVQ_BYTES) evq_drop_first();
     uint8_t *at = evq + evq_used;
     /* +1: snprintf's NUL lands past the line and is not counted. */
@@ -504,7 +516,7 @@ void http_api_emit(const char *topic, const char *json) {
         evq_used += 2 + len;
         tel_n++;
     }
-    xSemaphoreGiveRecursive(mu);
+    xSemaphoreGiveRecursive(evq_mu);
 }
 
 void http_api_poll(void) {
@@ -729,6 +741,7 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
     } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, RESULT_SZ, &err);
     else if (!strncmp(op, "wifi.", 5)) rc = op_wifi(op, frame, result, RESULT_SZ, &err);
     else if (!strncmp(op, "scan.", 5)) rc = op_scan(op, frame, result, RESULT_SZ, &err);
+    else if (ble_web_owns(op)) rc = ble_web_op(op, frame, result, RESULT_SZ, &err, &code);
     else if (!strcmp(op, "fs.stat")) rc = op_fs_stat(frame, result, RESULT_SZ, &err);
     else if (!strcmp(op, "fs.read")) rc = op_fs_read(frame, result, RESULT_SZ, &err, &code);
     else if (!strcmp(op, "fs.write")) rc = op_fs_write(frame, result, RESULT_SZ, &err, &code);
@@ -845,6 +858,8 @@ void http_api_start(void) {
         evq = NULL;
         return;
     }
+    evq_mu = xSemaphoreCreateRecursiveMutex();
+    ble_web_start();
     mu = xSemaphoreCreateRecursiveMutex();
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;

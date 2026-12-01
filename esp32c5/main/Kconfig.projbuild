@@ -130,6 +130,23 @@ config BTGW_BLE_SCAN_SLOTS
       driver hunting its device. When full, the one heard from longest ago
       gives way. About 220 bytes each.
 
+config BTGW_BLE_GATT_SERVICES
+    int "BLE client GATT database (services per link)"
+    range 4 32
+    default 16
+    help
+      Services remembered per connected device, for PEX drivers and the web
+      GATT window. A device with more is marked "truncated" in gatt.tree.
+      About 28 bytes each, times 3 links.
+
+config BTGW_BLE_GATT_CHARS
+    int "BLE client GATT database (characteristics per link)"
+    range 8 128
+    default 48
+    help
+      Characteristics remembered per connected device, across all its
+      services. About 28 bytes each, times 3 links.
+
 config BTGW_ROLE_LOG_LINES
     int "Role console log (lines)"
     range 4 64

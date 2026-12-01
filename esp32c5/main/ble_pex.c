@@ -19,6 +19,7 @@
 #include "ble_pex.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -120,6 +121,18 @@ int ble_scan_count(void) { return 0; }
 int ble_scan_json(int i, char *dst, size_t cap) { (void)i; (void)dst; (void)cap; return -1; }
 int ble_scan_next_dirty(char *dst, size_t cap) { (void)dst; (void)cap; return 0; }
 void ble_pex_unload(pex_mod_t *m) { (void)m; }
+int ble_link_view(const uint8_t *addr, ble_link_view_t *v) { (void)addr; (void)v; return PEX_ENOTSUP; }
+int ble_link_max(void) { return 0; }
+int ble_state(char *addr18) { addr18[0] = 0; return 0; }
+int ble_link_at(int i, uint8_t addr[6]) { (void)i; (void)addr; return PEX_ENOTSUP; }
+int ble_web_connect(const uint8_t *addr) { (void)addr; return PEX_ENOTSUP; }
+int ble_web_disconnect(const uint8_t *addr) { (void)addr; return PEX_ENOTSUP; }
+int ble_gatt_summary_json(const uint8_t *addr, char *dst, size_t cap) { (void)addr; (void)dst; (void)cap; return PEX_ENOTSUP; }
+int ble_gatt_service_json(const uint8_t *addr, int si, char *dst, size_t cap) { (void)addr; (void)si; (void)dst; (void)cap; return PEX_ENOTSUP; }
+int ble_gatt_resolve(const uint8_t *addr, const char *path) { (void)addr; (void)path; return PEX_ENOTSUP; }
+int ble_gatt_where(const uint8_t *addr, int chr, int *si, int *k, char *uuid, size_t ucap) {
+    (void)addr; (void)chr; (void)si; (void)k; (void)uuid; (void)ucap; return PEX_ENOTSUP;
+}
 
 #else
 
@@ -164,8 +177,8 @@ static const char *TAG = "ble";
 #endif
 #define NSCAN     CONFIG_BTGW_BLE_SCAN_SLOTS
 #define NLINK     3
-#define DB_SVC    8
-#define DB_CHR    24
+#define DB_SVC    CONFIG_BTGW_BLE_GATT_SERVICES
+#define DB_CHR    CONFIG_BTGW_BLE_GATT_CHARS
 #define NU16      4
 #define NU128     4
 #define SVC_MAX   CONFIG_BTGW_BLE_GATTS_SERVICES
@@ -260,6 +273,12 @@ typedef struct {
      * reports a restore, or asks the poll to delete the bond and pair. */
     int had_bond;
     int rekey;
+    /* Who drives the link. web: opened by dev.connect (ble_web.c); owner: the
+     * module that called pex_bt_connect. Each side gets PEX_EBUSY on the
+     * other's link, so a GATT window and a driver never interleave ops. */
+    int web;
+    pex_mod_t *owner;
+    int trunc;           /* discovery found more than DB_SVC/DB_CHR */
 } link_t;
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -485,6 +504,7 @@ static int on_svc(uint16_t conn, const struct ble_gatt_error *err, const struct 
     link_t *l = &s_link[(int)(intptr_t)arg];
     if (!l->used || l->disc != DISC_SVC) return 0;
     if (err->status == 0 && svc) {
+        if (l->nsvc >= DB_SVC) l->trunc = 1;
         if (l->nsvc < DB_SVC) {
             db_svc_t *s = &l->svc[l->nsvc++];
             memset(s, 0, sizeof *s);
@@ -507,6 +527,7 @@ static int on_chr(uint16_t conn, const struct ble_gatt_error *err, const struct 
     link_t *l = &s_link[(int)(intptr_t)arg];
     if (!l->used || l->disc != DISC_CHR) return 0;
     if (err->status == 0 && chr) {
+        if (l->nchr >= DB_CHR) l->trunc = 1;
         if (l->disc_i < l->nsvc && l->nchr < DB_CHR) {
             db_chr_t *c = &l->chr[l->nchr];
             memset(c, 0, sizeof *c);
@@ -594,6 +615,7 @@ static void start_chr(link_t *l) {
 static void start_svc(link_t *l) {
     l->nsvc = 0;
     l->nchr = 0;
+    l->trunc = 0;
     l->disc = DISC_SVC;
     l->ready = 0;
     int rc = ble_gattc_disc_all_svcs(l->handle, on_svc, (void *)(intptr_t)link_index(l));
@@ -1329,6 +1351,10 @@ void ble_pex_unload(pex_mod_t *m) {
     for (int i = 0; i < LISTENERS; i++) {
         if (s_l[i].fn && s_l[i].mod == m) memset(&s_l[i], 0, sizeof s_l[i]);
     }
+    /* A link its module left open is nobody's: the web may use it. */
+    for (int i = 0; i < NLINK; i++) {
+        if (s_link[i].used && s_link[i].owner == m) s_link[i].owner = NULL;
+    }
     taskEXIT_CRITICAL(&s_mux);
 }
 
@@ -1464,6 +1490,7 @@ int pex_bt_connect(const uint8_t *addr) {
     if (!addr) return PEX_EINVAL;
     if (!s_synced) return PEX_ESTATE;
     link_t *have = link_by_addr(addr);
+    if (have && have->web && pex_self()) return PEX_EBUSY;
     if (have && !have->connecting) return PEX_OK;
     if (any_busy()) return PEX_EBUSY;
     uint8_t at = 0xff;
@@ -1480,6 +1507,7 @@ int pex_bt_connect(const uint8_t *addr) {
     memset(l, 0, sizeof *l);
     l->used = 1;
     l->connecting = 1;
+    l->owner = pex_self();
     memcpy(l->addr, addr, 6);
     l->addr_type = at;
     ble_addr_t peer;
@@ -1504,6 +1532,7 @@ int pex_bt_connect(const uint8_t *addr) {
 int pex_bt_disconnect(const uint8_t *addr) {
     link_t *l = link_by_addr(addr);
     if (!l) return PEX_ENOENT;
+    if (l->web && pex_self()) return PEX_EBUSY;
     if (l->connecting) {
         int rc = ble_gap_conn_cancel();
         return rc == 0 || rc == BLE_HS_EALREADY ? PEX_OK : nim_rc(rc);
@@ -1554,6 +1583,7 @@ static int queue_op(const uint8_t *addr, int chr, int kind, const void *data, ui
     if (!l || l->connecting) return PEX_ESTATE;
     if (!l->ready) return PEX_ESTATE;
     if (chr < 0 || chr >= l->nchr) return PEX_ENOENT;
+    if (l->web && pex_self()) return PEX_EBUSY;
     if (l->op.kind != OP_NONE || l->wait_sec) return PEX_EBUSY;
     memset(&l->op, 0, sizeof l->op);
     l->op.kind = kind;
@@ -1801,4 +1831,152 @@ int pex_bt_set_addr(const uint8_t addr[6], int random) {
     return PEX_OK;
 }
 
+/* ---- The web front-end's view of links and GATT databases (ble_web.c).
+ * Callers hold pex_host_lock, so pex_self() is NULL: these are host calls. */
+
+int ble_link_view(const uint8_t *addr, ble_link_view_t *v) {
+    link_t *l = link_by_addr(addr);
+    if (!l || !v) return PEX_ENOENT;
+    memset(v, 0, sizeof *v);
+    v->up = !l->connecting;
+    v->ready = l->ready;
+    v->discovering = l->disc != DISC_IDLE;
+    v->web = l->web;
+    v->module = l->owner != NULL;
+    v->mtu = l->connecting ? 0 : (l->mtu ? l->mtu : (int)ble_att_mtu(l->handle));
+    return PEX_OK;
+}
+
+int ble_link_max(void) { return NLINK; }
+
+int ble_link_at(int i, uint8_t addr[6]) {
+    if (i < 0 || i >= NLINK) return PEX_EINVAL;
+    if (!s_link[i].used || s_link[i].connecting) return PEX_ENOENT;
+    memcpy(addr, s_link[i].addr, 6);
+    return PEX_OK;
+}
+
+int ble_web_connect(const uint8_t *addr) {
+    link_t *have = link_by_addr(addr);
+    if (have && have->owner) return PEX_EBUSY;
+    if (have) {
+        have->web = 1;          /* an incoming or orphaned link: the web takes it */
+        return have->connecting ? PEX_EPENDING : PEX_OK;
+    }
+    int rc = pex_bt_connect(addr);
+    link_t *l = link_by_addr(addr);
+    if (l && (rc == PEX_EPENDING || rc == PEX_OK)) l->web = 1;
+    return rc;
+}
+
+int ble_web_disconnect(const uint8_t *addr) {
+    link_t *l = link_by_addr(addr);
+    if (!l) return PEX_ENOENT;
+    if (l->owner) return PEX_EBUSY;
+    return pex_bt_disconnect(addr);
+}
+
+static size_t props_put(uint8_t p, char *dst, size_t cap) {
+    static const struct { uint8_t bit; const char *name; } tbl[] = {
+        { 0x01, "broadcast" }, { 0x02, "read" }, { 0x04, "write_no_response" },
+        { 0x08, "write" }, { 0x10, "notify" }, { 0x20, "indicate" },
+        { 0x40, "authenticated_signed_writes" }, { 0x80, "extended" },
+    };
+    size_t n = (size_t)snprintf(dst, cap, "[");
+    int first = 1;
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0] && n < cap; i++) {
+        if (!(p & tbl[i].bit)) continue;
+        n += (size_t)snprintf(dst + n, cap - n, "%s\"%s\"", first ? "" : ",", tbl[i].name);
+        first = 0;
+    }
+    if (n < cap) n += (size_t)snprintf(dst + n, cap - n, "]");
+    return n;
+}
+
+/* The RP2350's gattdb_summary_json shape. Descriptors: this database keeps
+ * only each characteristic's CCCD, so that is all it lists. */
+int ble_gatt_summary_json(const uint8_t *addr, char *dst, size_t cap) {
+    link_t *l = link_by_addr(addr);
+    if (!l || l->connecting) return PEX_ENOENT;
+    int ndsc = 0;
+    for (int i = 0; i < l->nchr; i++) ndsc += l->chr[i].cccd != 0;
+    char u[40];
+    size_t n = (size_t)snprintf(dst, cap,
+        "{\"mtu\":%d,\"ready\":%s,\"truncated\":%s,\"counts\":"
+        "{\"services\":%d,\"characteristics\":%d,\"descriptors\":%d},\"services\":[",
+        l->mtu ? l->mtu : 23, l->ready ? "true" : "false", l->trunc ? "true" : "false",
+        l->nsvc, l->nchr, ndsc);
+    for (int si = 0; si < l->nsvc && n + 96 < cap; si++) {
+        uuid_pex(&l->svc[si].uuid.u, u, sizeof u);
+        n += (size_t)snprintf(dst + n, cap - n, "%s{\"id\":\"%d\",\"uuid\":\"%s\",\"characteristics\":%d}",
+                              si ? "," : "", si, u, l->svc[si].nchr);
+    }
+    if (n + 3 < cap) n += (size_t)snprintf(dst + n, cap - n, "]}");
+    return (int)n;
+}
+
+int ble_gatt_service_json(const uint8_t *addr, int si, char *dst, size_t cap) {
+    link_t *l = link_by_addr(addr);
+    if (!l || l->connecting || si < 0 || si >= l->nsvc) return PEX_ENOENT;
+    const db_svc_t *s = &l->svc[si];
+    char u[40], pj[120];
+    uuid_pex(&s->uuid.u, u, sizeof u);
+    size_t n = (size_t)snprintf(dst, cap, "{\"id\":\"%d\",\"uuid\":\"%s\",\"characteristics\":[", si, u);
+    for (int k = 0; k < s->nchr && n + 200 < cap; k++) {
+        const db_chr_t *c = &l->chr[s->first + k];
+        uuid_pex(&c->uuid.u, u, sizeof u);
+        props_put(c->props, pj, sizeof pj);
+        n += (size_t)snprintf(dst + n, cap - n,
+            "%s{\"id\":\"%d.%d\",\"uuid\":\"%s\",\"properties\":%u,\"flags\":%s,\"descriptors\":[",
+            k ? "," : "", si, k, u, c->props, pj);
+        if (c->cccd) n += (size_t)snprintf(dst + n, cap - n, "{\"id\":\"%d.%d.0\",\"uuid\":\"2902\"}", si, k);
+        n += (size_t)snprintf(dst + n, cap - n, "]}");
+    }
+    if (n + 3 < cap) n += (size_t)snprintf(dst + n, cap - n, "]}");
+    return (int)n;
+}
+
+/* "s.k" (service index, characteristic within it) to a link chr index. */
+int ble_gatt_resolve(const uint8_t *addr, const char *path) {
+    link_t *l = link_by_addr(addr);
+    if (!l || !l->ready || !path) return PEX_ENOENT;
+    char *end;
+    long si = strtol(path, &end, 10);
+    if (end == path || *end != '.' || si < 0 || si >= l->nsvc) return PEX_ENOENT;
+    const char *p = end + 1;
+    long k = strtol(p, &end, 10);
+    if (end == p || *end || k < 0 || k >= l->svc[si].nchr) return PEX_ENOENT;
+    return l->svc[si].first + (int)k;
+}
+
+/* The other way, for events: chr index to "s.k" and its UUID. */
+int ble_gatt_where(const uint8_t *addr, int chr, int *si, int *k, char *uuid, size_t ucap) {
+    link_t *l = link_by_addr(addr);
+    if (!l || chr < 0 || chr >= l->nchr) return PEX_ENOENT;
+    for (int s = 0; s < l->nsvc; s++) {
+        if (chr >= l->svc[s].first && chr < l->svc[s].first + l->svc[s].nchr) {
+            *si = s;
+            *k = chr - l->svc[s].first;
+            uuid_pex(&l->chr[chr].uuid.u, uuid, ucap);
+            return PEX_OK;
+        }
+    }
+    return PEX_ENOENT;
+}
+
+/* bt.state: 1 once NimBLE has synced, with the identity address it uses. */
+int ble_state(char *addr18) {
+    addr18[0] = 0;
+    if (!s_synced) return 0;
+    uint8_t le[6], disp[6];
+    uint8_t t = s_own == BLE_OWN_ADDR_RANDOM ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
+    if (ble_hs_id_copy_addr(t, le, NULL) == 0) {
+        addr_from_le(disp, le);
+        pex_bt_addr_str(disp, addr18);
+    }
+    return 1;
+}
+
 #endif
+
+
