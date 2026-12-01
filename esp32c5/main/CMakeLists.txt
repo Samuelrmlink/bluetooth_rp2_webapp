@@ -58,6 +58,7 @@ idf_component_register(
         "web_static.c"
         "crypto_psa/crypto_psa.c"
         "../../src/pex/pex_gw_codec.c"
+        "../../src/pex/pex_scan_sched.c"
         "../../src/codec/anker_frame.c"
         "../../src/codec/anker_tlv.c"
         "../../src/crypto/anker_crypto.c"
@@ -78,6 +79,10 @@ idf_component_register(
         "../../src/fs/littlefs/lfs_util.c"
     INCLUDE_DIRS
         "."
+        # ESP versions of the few RP2350 headers that shared src/ files include
+        # (bt/le/central.h for the scan scheduler, pico/time.h, autoconf.h).
+        # Ahead of ../../src so they win.
+        "gw_compat"
         "../../src"
         "../../src/fs/littlefs"
     REQUIRES ${c5_reqs}
