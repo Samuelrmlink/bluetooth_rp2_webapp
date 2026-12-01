@@ -15,7 +15,8 @@ uncompressed copies too would just waste flash on the 6MiB LittleFS
 region for no benefit — matching how the device is actually served.
 
 Usage:
-    python3 tools/upload_fw_assets.py                    # upload web-dist/*.gz
+    python3 tools/upload_fw_assets.py                    # upload web-dist/*.gz that differ
+    python3 tools/upload_fw_assets.py --src web-dist/esp32c6-noble --base http://<board>
     python3 tools/upload_fw_assets.py --sync              # + delete remote .gz files not in web-dist/
     python3 tools/upload_fw_assets.py --list               # just list what's on the device
     python3 tools/upload_fw_assets.py --base http://btgw.local
@@ -47,7 +48,7 @@ def valid_path(rel: str) -> bool:
     return bool(rel) and all(valid_segment(seg) for seg in rel.split("/"))
 
 
-def request(url: str, method: str = "GET", data: bytes | None = None, timeout: float = 30):
+def request(url: str, method: str = "GET", data: bytes | None = None, timeout: float = 30, check: bool = True):
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/octet-stream")
@@ -56,6 +57,8 @@ def request(url: str, method: str = "GET", data: bytes | None = None, timeout: f
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         body = e.read() if e.fp else b""
+        if not check:
+            return e.code, body
         raise SystemExit(f"{method} {url} -> {e.code} {body.decode('utf-8', 'replace')}") from e
     except urllib.error.URLError as e:
         raise SystemExit(f"{method} {url} failed: {e.reason}") from e
@@ -69,6 +72,8 @@ def local_gz_files(src: Path) -> dict[str, Path]:
         if not path.is_file():
             continue
         rel = path.relative_to(src).as_posix()
+        if not is_asset(rel):
+            raise SystemExit(f"{rel}: not a web-app file this tool manages (see is_asset)")
         if not valid_path(rel):
             raise SystemExit(f"{rel}: not a valid device fs path (see src/fs/fs.c valid_segment)")
         size = path.stat().st_size
@@ -80,12 +85,34 @@ def local_gz_files(src: Path) -> dict[str, Path]:
     return out
 
 
+# What this tool owns on the device: the web app's own files. Everything
+# else -- cfg/ (secrets, and the ESP firmware refuses to list it), pex/,
+# lua/, apps/, a module's js/pexui/, an add-on's js/ext/, a user's notes --
+# is never listed, compared or deleted here.
+ASSET_ROOT_FILES = {"index.html.gz", "pack.json.gz", "features.json.gz"}
+ASSET_DIRS = ("p", "js", "css")
+NOT_ASSETS = ("js/ext", "js/pexui")
+
+
+def is_asset(rel: str) -> bool:
+    if any(rel == d or rel.startswith(d + "/") for d in NOT_ASSETS):
+        return False
+    if "/" not in rel:
+        return rel in ASSET_ROOT_FILES
+    return rel.split("/", 1)[0] in ASSET_DIRS
+
+
 def remote_gz_files(base: str, dir_rel: str = "") -> dict[str, int]:
-    """Recursively lists every *.gz file under dir_rel on the device,
-    keyed by its path relative to the fs root. http.c's /api/fs listing
-    is per-directory only (not recursive), so this walks it manually."""
-    url = f"{base}/api/fs" if not dir_rel else f"{base}/api/fs/{dir_rel}"
-    _, body = request(url)
+    """Every web-app *.gz on the device (is_asset), keyed by its path from
+    the fs root. The /api/fs listing is one level, so this walks it, into
+    the asset folders only. A folder that cannot be listed (404: not there;
+    403: kept by the firmware) is taken as empty."""
+    url = f"{base}/api/fs/" if not dir_rel else f"{base}/api/fs/{dir_rel}/"
+    status, body = request(url, check=False)
+    if status != 200:
+        if dir_rel and status in (403, 404):
+            return {}
+        raise SystemExit(f"GET {url} -> {status} {body.decode('utf-8', 'replace')}")
     listing = json.loads(body.decode())
     out: dict[str, int] = {}
     for entry in listing.get("files", []):
@@ -94,18 +121,55 @@ def remote_gz_files(base: str, dir_rel: str = "") -> dict[str, int]:
             continue
         rel = f"{dir_rel}/{name}" if dir_rel else name
         if entry.get("dir"):
-            out.update(remote_gz_files(base, rel))
-        elif name.endswith(".gz"):
+            if (dir_rel or name in ASSET_DIRS) and not any(rel == d for d in NOT_ASSETS):
+                out.update(remote_gz_files(base, rel))
+        elif name.endswith(".gz") and is_asset(rel):
             out[rel] = int(entry.get("size", 0))
     return out
 
 
-def upload(base: str, files: dict[str, Path]) -> None:
-    print(f"uploading {len(files)} files to {base}")
-    for rel, path in files.items():
-        data = path.read_bytes()
-        status, body = request(f"{base}/api/fs/{rel}", method="PUT", data=data)
-        print(f"  PUT {rel} {len(data)}B -> {status} {body.decode()}")
+def upload_order(files: dict[str, Path]) -> list[str]:
+    """The pages last. A packed index.html names its packs by hash, so it
+    goes up only once they are there: a browser that loads in between gets
+    the old page and the old packs, never the new page with an old pack."""
+    return sorted(files, key=lambda rel: (rel.endswith(".html.gz"), rel))
+
+
+def same_on_device(base: str, rel: str, data: bytes, remote: dict[str, int]) -> bool:
+    if remote.get(rel) != len(data):
+        return False
+    status, body = request(f"{base}/api/fs/{rel}", check=False)
+    return status == 200 and body == data
+
+
+def put(base: str, rel: str, data: bytes) -> None:
+    url = f"{base}/api/fs/{rel}"
+    status, body = request(url, method="PUT", data=data, check=False)
+    if status >= 500:
+        # LittleFS writes the new copy before it drops the old one, so
+        # replacing a file needs its size free again. Drop the old copy
+        # first and try once more (the page that names it goes up last).
+        print(f"  PUT {rel} {len(data)}B -> {status} {body.decode('utf-8', 'replace')}; "
+              "deleting the old copy and retrying")
+        request(url, method="DELETE", check=False)
+        status, body = request(url, method="PUT", data=data, check=False)
+    if status >= 300:
+        raise SystemExit(f"PUT {url} -> {status} {body.decode('utf-8', 'replace')}")
+    print(f"  PUT {rel} {len(data)}B -> {status} {body.decode()}")
+
+
+def upload(base: str, files: dict[str, Path], force: bool = False) -> None:
+    remote = {} if force else remote_gz_files(base)
+    todo = []
+    for rel in upload_order(files):
+        data = files[rel].read_bytes()
+        if not force and same_on_device(base, rel, data, remote):
+            print(f"  same {rel}")
+            continue
+        todo.append((rel, data))
+    print(f"uploading {len(todo)} of {len(files)} files to {base}")
+    for rel, data in todo:
+        put(base, rel, data)
 
 
 def sync(base: str, files: dict[str, Path]) -> None:
@@ -134,7 +198,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src", type=Path, default=DIST, help="local packed dir (default web-dist/)")
     ap.add_argument("--base", default=DEFAULT_BASE, help=f"device HTTP base URL (default {DEFAULT_BASE})")
-    ap.add_argument("--sync", action="store_true", help="also DELETE remote .gz files not present locally")
+    ap.add_argument("--sync", action="store_true",
+                    help="also DELETE the device's web-app .gz files (index/pack/features.json, p/, js/, css/; "
+                         "never js/ext/, js/pexui/, cfg/, pex/ or anything else) that are not in --src")
+    ap.add_argument("--force", action="store_true", help="upload every file, even those already the same on the device")
     ap.add_argument("--list", action="store_true", help="list files already on the device and exit")
     args = ap.parse_args()
 
@@ -144,9 +211,9 @@ def main() -> int:
         return 0
 
     files = local_gz_files(args.src)
-    upload(base, files)
     if args.sync:
-        sync(base, files)
+        sync(base, files)       # first: the space it frees is what the upload may need
+    upload(base, files, force=args.force)
     return 0
 
 

@@ -1,0 +1,4 @@
+{
+  "//": "Everything: the RP2350 gateway with SD card, Lua, BLE, Wi-Fi, Ethernet, WireGuard.",
+  "features": ["files", "lua", "pex", "ble", "devices", "dev-anker", "dev-pinecil", "dev-ws2812", "peers", "sd", "wifi", "ethernet", "wireguard"]
+}

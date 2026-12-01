@@ -92,8 +92,8 @@ test('Restore archive… at the root: overwrites are named first, cache/ skipped
   await editor(page);
   const before = await (await page.request.get('/api/fs/lua/pinecil.lua')).text();
   const tar = linuxTar([['lua/ac_pulse.lua', '-- restored\n'], ['cache/x.luac', 'junk'], ['lua/new.lua', 'return 1\n']]);
-  await page.locator('.ed-b-more').click();
-  await page.locator('.ed-more-menu [data-act="restore"]').click();
+  await page.locator('.ed-m[data-menu="file"]').click();
+  await page.locator('.ed-menu[data-for="file"] [data-act="restore"]').click();
   await page.locator('.ed-tar-input').setInputFiles({ name: 'btgw.tar', mimeType: 'application/x-tar', buffer: tar });
   await expect(dlg(page).locator('.rs-summary')).toContainText('1 new, 1 overwritten');
   await expect(dlg(page).locator('.rs-list.rs-warn')).toContainText('lua/ac_pulse.lua');
@@ -107,8 +107,8 @@ test('Restore archive… at the root: overwrites are named first, cache/ skipped
 
 test('a .tar.gz or a non-tar is refused before anything is written', async ({ page }) => {
   await editor(page);
-  await page.locator('.ed-b-more').click();
-  await page.locator('.ed-more-menu [data-act="restore"]').click();
+  await page.locator('.ed-m[data-menu="file"]').click();
+  await page.locator('.ed-menu[data-for="file"] [data-act="restore"]').click();
   await page.locator('.ed-tar-input').setInputFiles({ name: 'x.tar.gz', mimeType: 'application/gzip', buffer: Buffer.from([0x1f, 0x8b, 8, 0]) });
   await expect(dlg(page).locator('.rs-summary')).toContainText('only plain .tar');
   await expect(dlg(page).getByRole('button', { name: /^Restore/ })).toBeHidden();

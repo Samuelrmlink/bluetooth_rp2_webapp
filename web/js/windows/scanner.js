@@ -427,6 +427,7 @@ export class ScannerWindow {
       this._driverState = {
         ...this._driverState,
         runningPex, loadedPex, runningLua,
+        arch: pex?.arch || (pex?.modules || []).find((m) => m.arch)?.arch || this._driverState.arch,
         installed: new Set((inst?.modules || []).map((m) => m.name)),
       };
       this._dirty = true;

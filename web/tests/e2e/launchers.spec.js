@@ -2,7 +2,7 @@
 // The card folder's app.json is the manifest. A js/ext module can also call
 // addLauncher. Neither path has to add a window.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 async function put(page, path, body) {
   const r = await page.evaluate(async ([p, b]) => (await fetch('/api/fs/' + p, { method: 'PUT', body: b })).status, [path, body]);
@@ -28,6 +28,7 @@ test('a card manifest and an extension each add a toolbar button', async ({ page
   await put(page, 'js/ext/tool/index.js', EXT);
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   const printer = page.locator('#launchers a[data-launcher="printer"]');
   await expect(printer).toHaveText('Printer');
   await expect(printer).toHaveAttribute('href', '/sd/apps/printer/');

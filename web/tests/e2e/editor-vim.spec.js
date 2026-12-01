@@ -1,7 +1,7 @@
 // The editor's vim additions -- search with highlighting, : commands, visual
 // mode with the clipboard -- plus Ctrl+H/L and the VIM on/off button.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const ta = (page) => page.locator('.ed-input');
 const mode = (page) => page.locator('.ed-s-mode');
@@ -123,6 +123,7 @@ test('the VIM button turns vim keys off (a plain text box), and it is remembered
   expect((await ta(page).inputValue()).startsWith('jk')).toBe(true);   // typed, not motions
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await expect(page.locator('.ed-b-keys')).toHaveAttribute('aria-pressed', 'false');
 });
 

@@ -27,18 +27,14 @@ import { Popover } from './popover.js';
 import { SettingsModal } from './modals/settings.js';
 import { HelpModal } from './modals/help.js';
 import { readLayoutStore, writeLayoutStore, readPrefs, writePrefs } from './prefs.js';
-import { BUILTIN_WINDOWS, DEFAULT_TREE } from './windows/index.js';
+import { CORE_WINDOWS, WINDOW_ORDER, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions } from './extensions.js';
 import { startUiHost } from './uihost.js';
 import { createRegistry, loadFolderLaunchers, normalizeLauncher } from './launchers.js';
-import { SETTINGS_SECTIONS } from './settings/index.js';
-import { GattLog } from './gattlog.js';
-import { DeviceStore } from './gattdb.js';
-import { DeviceHost } from './devices/host.js';
-import { PeerHost } from './windows/peers.js';
-import { LOCAL_TOOLS, localToolTitle } from './windows/peercaps.js';
-import { PairingPrompt } from './pairing.js';
-import { list, readText, setSd } from './fs.js';
+import { CORE_SECTIONS, placeSection } from './settings/index.js';
+import { Features, needsMet } from './features.js';
+import { LazyWindow } from './lazywin.js';
+import { list, readText, setSd, absentAtRoot } from './fs.js';
 
 // A frame opened for one other board. The outer window already has the title
 // and the connection line, so this page is only the editor.
@@ -73,32 +69,38 @@ function waitOpen(ws, ms = 8000) {
   });
 }
 
+// A default arrangement with only the windows this build has: a missing
+// window's tile is dropped and its sibling takes the space.
+function pruneTree(node, known) {
+  if (Array.isArray(node)) {
+    const [dir, ratio, a, b] = node;
+    const pa = pruneTree(a, known);
+    const pb = pruneTree(b, known);
+    if (pa == null) return pb;
+    if (pb == null) return pa;
+    return [dir, ratio, pa, pb];
+  }
+  return known.includes(node) ? node : null;
+}
+
 class App {
-  constructor() {
+  constructor(features = new Features()) {
+    this.features = features;
     this.prefs = readPrefs();
     this.ws = new WsApi(wsUrl(), pagePeer());
     this.bus = new Bus(this.ws);
-    // One mirror of the devices the gateway knows, shared by every window
-    // that shows them, so the Scanner and GATT can never disagree.
-    this.devices = new DeviceStore().bind(this.ws);
+    // The device mirror, the GATT log and the pairing prompt are the ble
+    // feature's (ble/feature.js); device windows are the devices feature's.
     this._fitViewport();
-    // Every GATT value and operation result, for every window that shows them
-    // (GATT, GATT Events, and the events split inside GATT in tabbed view).
-    this.gattLog = new GattLog(500);
-    const gl = this.bus.owner();
-    gl.on('char.value', (d) => this.gattLog.add({ addr: d.addr, id: d.id, uuid: d.uuid, src: d.source || 'notify', hex: d.value || '' }));
-    gl.on('gatt.op_failed', (d) => this.gattLog.add({ addr: d.addr, src: 'error', note: `${d.op} failed, ATT error 0x${Number(d.att_error).toString(16).padStart(2, '0')} (characteristic #${d.chr})` }));
     this.windows = new Map();       // pane id -> window instance
     this._visible = new Set();      // pane ids currently in a tile or float
 
     this._buildWindows();
     this.settingsModal = new SettingsModal(this);
-    // Passkey / comparison prompts whenever pairing needs a person (pairing.js).
-    this.pairing = new PairingPrompt(this);
     // Every Settings-shaped dialog (js/modals/dialog.js). Windows are built
     // first and may already have registered theirs.
     this.dialogs = [this.settingsModal, ...(this.dialogs || [])];
-    this.sections = SETTINGS_SECTIONS.map((S) => new S(this, this.settingsModal));
+    this.sections = CORE_SECTIONS.map((S) => new S(this, this.settingsModal));
     this.settingsModal.applyCapabilities(null);
     this.helpModal = new HelpModal();
     this.popover = new Popover();
@@ -115,11 +117,9 @@ class App {
       if (ev.data?.type !== 'btgw-open' || typeof ev.data.path !== 'string') return;
       this.openFile?.(ev.data.path);
     });
-    this.deviceHost = new DeviceHost(this);
-    // Other boards join the window list under their own Tools heading. The
-    // embed frame must not do this, or each board would open another frame of itself.
+    // Other boards join the window list under their own Tools heading
+    // (the peers feature, windows/peers-feature.js).
     this._settingsHold = '';
-    if (!document.documentElement.classList.contains('is-embed')) this.peerHost = new PeerHost(this);
     // Windows from other projects, uploaded to js/ext/ on the gateway
     // (extensions.js). The same promise for anyone who waits on them.
     this.extensions = loadExtensions(this);
@@ -134,19 +134,132 @@ class App {
 
     this.ws.connect();
     requestAnimationFrame((t) => this._frame(t));
+    this._startFeatures();
+  }
+
+  // --- features (js/features.js) ---------------------------------------------
+
+  // Every feature this build has loads now, one after another, the ones
+  // with a window on screen first. Windows fill in and Settings sections
+  // appear as each arrives; the toolbar shows how far along it is.
+  _startFeatures() {
+    this._featureBar = document.getElementById('feature-progress');
+    this.features.onChange((id, st) => this._onFeature(id, st));
+    const onScreen = [];
+    for (const id of this._visible) {
+      const f = this.windows.get(id)?.def.feature;
+      if (f && !onScreen.includes(f)) onScreen.push(f);
+    }
+    this.featuresReady = this.features.loadAll(this, onScreen).then(() => this._renderFeatureBar());
+  }
+
+  _onFeature(id, st) {
+    for (const [, w] of this.windows) {
+      if (w.def.feature === id && w.win?.lazy) w.win.progress(st);
+    }
+    if (st.state === 'failed') this.log('!', `feature ${id}: ${st.error}`);
+    this._renderFeatureBar();
+  }
+
+  // Called by Features.load once a feature's code is here (and installed):
+  // its windows and Settings sections, built before it counts as ready.
+  async featureLoaded(id) {
+    const fills = [];
+    for (const [wid, w] of this.windows) {
+      if (w.def.feature === id && w.win?.lazy) fills.push(this._fillWindow(wid));
+    }
+    await Promise.all(fills);
+    await this._addSections(id);
+  }
+
+  _renderFeatureBar() {
+    const bar = this._featureBar;
+    if (!bar) return;
+    const s = this.features.summary();
+    const busy = s.total > 0 && s.done < s.total;
+    bar.hidden = !busy;
+    if (!busy) return;
+    const frac = (s.done + (s.current?.frac || 0)) / s.total;
+    bar.querySelector('.fp-fill').style.width = `${Math.round(frac * 100)}%`;
+    bar.querySelector('.fp-text').textContent = s.current
+      ? `Loading ${s.current.title} (${s.done + 1} of ${s.total})`
+      : `Loading (${s.done} of ${s.total})`;
+  }
+
+  // The real window into a LazyWindow's place, in the state it was left in.
+  async _fillWindow(id) {
+    const rec = this.windows.get(id);
+    if (!rec?.win?.lazy) return;
+    const shell = rec.win;
+    try {
+      const m = await this.features.import(rec.def.module);
+      const Cls = m[rec.def.export];
+      if (typeof Cls !== 'function') throw new Error(`${rec.def.module} has no ${rec.def.export}`);
+      if (this.windows.get(id) !== rec || rec.win !== shell) return;
+      rec.el.replaceChildren();
+      const win = new Cls(rec.el, this._ctx(id));
+      rec.win = win;
+      if (this.keys) win.attachKeys?.(this.keys);
+      if (this._visible.has(id)) { win.onShow?.(); win.onResize?.(); }
+      if (this.ws.connected && !(win.ws && win.ws !== this.ws)) win.onConnect?.();
+      rec.ready?.resolve(win);
+    } catch (e) {
+      shell.progress({ state: 'failed', error: e.message });
+      this.log('!', `window ${id}: ${e.message}`);
+    }
+  }
+
+  // A window, once its feature has loaded (now, if it has).
+  windowReady(id) {
+    const rec = this.windows.get(id);
+    if (!rec) return Promise.resolve(null);
+    if (!rec.win?.lazy) return Promise.resolve(rec.win);
+    return rec.ready.promise;
+  }
+
+  async _addSections(feature) {
+    for (const def of this.features.table[feature]?.sections || []) {
+      if (this.sections.some((s) => s.id === def.id)) continue;
+      try {
+        const m = await this.features.import(def.module);
+        const S = m[def.export];
+        const sec = new S(this, this.settingsModal);
+        this.sections.push(sec);
+        placeSection(document.getElementById(sec.id));
+        if (this.ws.connected) sec.onConnect?.();
+      } catch (e) {
+        this.log('!', `settings ${def.id}: ${e.message}`);
+      }
+    }
+    if (!this._settingsPeer) this.settingsModal.applyCapabilities(this.sysInfo || null);
+    else this.settingsModal.applyCapabilities(this._deviceInfo);
   }
 
   // --- windows ---------------------------------------------------------------
 
+  // The core windows, built now, and a LazyWindow for each window a
+  // feature of this build brings (filled in by _fillWindow), in WINDOW_ORDER.
   _buildWindows() {
     const park = document.getElementById('pane-park');
-    for (const def of BUILTIN_WINDOWS) {
+    const defs = [
+      ...CORE_WINDOWS.map((d) => ({ ...d, feature: 'core' })),
+      ...this.features.defs('windows').filter((d) => d.feature !== 'core'),
+    ];
+    const rank = (id) => { const i = WINDOW_ORDER.indexOf(id); return i < 0 ? WINDOW_ORDER.length : i; };
+    defs.sort((a, b) => rank(a.id) - rank(b.id));
+    for (const def of defs) {
+      if (this.windows.has(def.id)) continue;
       const el = document.createElement('section');
       el.className = `pane pane-${def.id}`;
       el.id = `pane-${def.id}`;
       park.appendChild(el);
-      const win = new def.create(el, this._ctx(def.id));
-      this.windows.set(def.id, { def, el, win });
+      if (def.create) {
+        this.windows.set(def.id, { def, el, win: new def.create(el, this._ctx(def.id)) });
+        continue;
+      }
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      this.windows.set(def.id, { def, el, win: new LazyWindow(el, def), ready: { promise, resolve } });
     }
   }
 
@@ -195,8 +308,9 @@ class App {
   peersChanged(names) {
     const list = Array.isArray(names) ? names : [];
     const remote = list.length > 0;
-    for (const [id, role] of LOCAL_TOOLS) {
-      this._layout.setPaneTitle(id, localToolTitle(role, remote));
+    for (const [id, w] of this.windows) {
+      if (w.def.group !== 'Tools' || id.includes('@')) continue;
+      this._layout.setPaneTitle(id, remote ? `${w.def.title} [Local]` : w.def.title);
     }
     this.settingsModal.setDevices(list);
     if (this._settingsPeer && !list.includes(this._settingsPeer)) {
@@ -351,6 +465,7 @@ class App {
     try {
       found = await loadFolderLaunchers({
         listDir: list,
+        absent: absentAtRoot,
         readText,
         sd: (this.sysInfo?.modules || []).includes('sd'),
         log: (src, text) => this.log(src, text),
@@ -376,8 +491,16 @@ class App {
     this.window('console')?.add('info', src, text, level);
   }
 
+  // A file in the editor. The Editor replaces this with its own once it
+  // has loaded (windows/editor.js); until then the request waits for it.
+  openFile(path) {
+    if (!this.show('editor')) return Promise.resolve(false);
+    return this.windowReady('editor').then((w) => w?.open?.(path));
+  }
+
   showDevice(addr) {
-    this.show('gatt')?.showDevice(addr);
+    if (!this.show('gatt')) return;
+    this.windowReady('gatt').then((w) => w?.showDevice?.(addr));
   }
 
   // --- layout ----------------------------------------------------------------
@@ -389,7 +512,7 @@ class App {
     const stored = embed
       ? { mode: 'auto', layout: Layout.single('editor', known), active: 0 }
       : readLayoutStore(
-          { mode: 'auto', layout: () => Layout.fromJSON({ tree: DEFAULT_TREE, floating: [] }, known) },
+          { mode: 'auto', layout: () => Layout.fromJSON({ tree: pruneTree(DEFAULT_TREE, known) ?? known[0], floating: [] }, known) },
           known,
         );
     this._layout = new LayoutManager({
@@ -701,6 +824,22 @@ class App {
     this._persistLayout();
   }
 
+  // A window whose def names `needs` (features.json) is offered only while
+  // this board's sys.info meets them -- the Hardware window wants the io
+  // module. It leaves the pickers otherwise; a tile that held it keeps its
+  // place for when a board that has it connects.
+  _gateWindows(info) {
+    for (const [id, w] of this.windows) {
+      if (!w.def.needs || id.includes('@')) continue;
+      const on = needsMet(w.def.needs, info);
+      if (on && !this._layout.hasPane(id)) {
+        this._layout.addPane({ id, title: w.def.title, group: w.def.group, short: w.def.short || w.def.title, el: w.el });
+      } else if (!on && this._layout.hasPane(id)) {
+        this._layout.removePane(id);
+      }
+    }
+  }
+
   // --- connection ----------------------------------------------------------------
 
   _wireConnection() {
@@ -713,6 +852,7 @@ class App {
         const s = await this.ws.call('sys.info');
         this.sysInfo = s;
         setSd((s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
+        this._gateWindows(s);
         info.textContent = s.firmware ? `firmware ${s.firmware}` : '';
         this._scanLaunchers();
       } catch {
@@ -758,4 +898,9 @@ class App {
   }
 }
 
-window.__btgwApp = new App();
+// The feature table first (packed: already in the page; unpacked: one fetch
+// of features.json), then the app. The page waits on __btgwReady.
+window.__btgwReady = Features.boot().then((features) => {
+  window.__btgwApp = new App(features);
+  return window.__btgwApp;
+});

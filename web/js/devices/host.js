@@ -23,6 +23,7 @@
 
 import { pluginFor, deviceKey, DEFAULT_WINDOWS } from './registry.js';
 import { BUILTIN_KINDS } from './windows.js';
+import { packedUrl } from '../packurl.js';
 
 const GONE_MS = 30000;
 
@@ -92,7 +93,11 @@ export class DeviceHost {
   load(entry) {
     if (!entry.module) return Promise.resolve(entry);
     if (!this._modules.has(entry.id)) {
-      this._modules.set(entry.id, import(new URL(entry.module, import.meta.url).href)
+      // Through app.features when there is one: packed, a plugin is its own
+      // feature (dev-anker, ...) and its pack is fetched now.
+      const url = new URL(entry.module, import.meta.url).href;
+      const imp = this.app.features ? this.app.features.import(url) : import(url);
+      this._modules.set(entry.id, imp
         .then((m) => ({ ...entry, ...m }))
         .catch((e) => {
           this._modules.delete(entry.id);   // let a later open retry
@@ -109,7 +114,7 @@ export class DeviceHost {
     if (!c) {
       const link = document.createElement('link');
       link.rel = 'stylesheet';
-      link.href = new URL(plugin.css, new URL(entry.module, import.meta.url)).href;
+      link.href = packedUrl(new URL(plugin.css, new URL(entry.module, import.meta.url)).href);
       link.dataset.plugin = entry.id;
       document.head.appendChild(link);
       c = { link, count: 0 };

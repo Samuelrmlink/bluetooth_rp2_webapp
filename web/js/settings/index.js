@@ -1,14 +1,23 @@
-// Settings sections, in the order they appear.
+// Settings sections. The core ones are built at once; the rest come with
+// their feature (web/features.json "sections") and take their place in
+// SECTION_ORDER whenever they arrive.
 import { UiSection } from './ui.js';
-import { WifiSection } from './wifi.js';
-import { NapSection } from './nap.js';
-import { EthernetSection } from './ethernet.js';
-import { UplinksSection } from './uplinks.js';
-import { WireguardSection } from './wireguard.js';
-import { BluetoothSection } from './bluetooth.js';
 import { FirmwareSection } from './firmware.js';
-import { SdCardSection } from './sdcard.js';
 import { StartupSection } from './startup.js';
 import { SystemSection } from './system.js';
 
-export const SETTINGS_SECTIONS = [UiSection, WifiSection, NapSection, EthernetSection, UplinksSection, WireguardSection, BluetoothSection, SdCardSection, FirmwareSection, StartupSection, SystemSection];
+export const CORE_SECTIONS = [UiSection, FirmwareSection, StartupSection, SystemSection];
+
+export const SECTION_ORDER = ['sect-ui', 'sect-wifi', 'sect-nap', 'sect-ethernet', 'sect-uplinks',
+  'sect-wireguard', 'sect-bluetooth', 'sect-sd', 'sect-firmware', 'sect-startup', 'sect-system'];
+
+// Moves a section's element to its place among the ones already there.
+export function placeSection(el, order = SECTION_ORDER) {
+  const parent = el?.parentElement;
+  if (!parent) return;
+  const rank = (id) => { const i = order.indexOf(id); return i < 0 ? order.length : i; };
+  const mine = rank(el.id);
+  const next = [...parent.children].find((c) => c !== el && c.classList.contains('sect') && rank(c.id) > mine);
+  if (next) parent.insertBefore(el, next);
+  else parent.appendChild(el);
+}

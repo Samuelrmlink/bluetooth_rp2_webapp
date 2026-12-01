@@ -20,11 +20,11 @@
 import * as fs from '../fs.js';
 import { fnv1a } from '../fnv.js';
 import { freshnessAction, changeAction, FRESH_MS, nextFreshDelay } from '../editor/freshness.js';
-import { ScriptIO } from '../scriptio.js';
 import { EditorCore } from '../editor/core.js';
 import { FileTree } from '../editor/filetree.js';
 import { languageOf } from '../editor/highlight.js';
-import { arenaMarks, shownArena, scriptNameOf, shadowedBy } from '../editor/status.js';
+import { scriptNameOf } from '../scriptname.js';
+import { luaShown } from '../settings/caps.js';
 import { initialState, handle as vimHandle, modeLabel, clampNormal, searchMatches } from '../editor/vim.js';
 import { copyText } from '../clipboard.js';
 import { openCellMenu } from '../controls/cellmenu.js';
@@ -72,14 +72,19 @@ export class EditorWindow {
   constructor(el, ctx) {
     this.app = ctx.app;
     this.ws = ctx.ws;
-    this.io = new ScriptIO(ctx.ws);
+    // Lua (js/lua/editor.js), when the lua feature is in this build: arena
+    // markers, Run as a draft, the tiers. Null until it loads, and for good
+    // on a build without it -- the Editor is then a file editor.
+    // The lua feature hands it over (lua/feature.js, attachLua), or it is
+    // already here when this window is built after that feature.
+    this.lua = ctx.app.luaEditor ? ctx.app.luaEditor(ctx.ws) : null;
     this.buffers = new Map();       // path -> { text, base, lang, binary }, shared by every tab and half
     // Tabs and the split (editor/tabs.js); each half is a view with its own
     // text surface, cursor, undo and vim state (_makeView). `this.path`,
     // `this.core` and the vim state are always the FOCUSED half's.
     this.tabs = new TabState();
     this.views = new Map();         // group id -> view
-    this.marks = new Map();         // path -> { state, tier, hash } (editor/status.js)
+    this.marks = new Map();         // path -> { state, tier, hash } (lua/status.js)
     this.pexStates = {};            // pex/<name>.<arch>.pex -> pex.list state
     this.pexInstalled = new Set();  // names pex.installed reports
     this.pexPart = null;            // last pex.installed reply, for the partition tab
@@ -113,6 +118,12 @@ export class EditorWindow {
       <div class="ed-titlebar">
         <button type="button" class="tool-btn ed-b-sidebar" title="Files (Alt+B)" aria-label="Toggle file sidebar">${icon('sidebar')}</button>
         <button type="button" class="tool-btn ed-b-keys" aria-pressed="false" title="Vim keys on/off — off, the text behaves like any text box (also Settings → UI)">VIM</button>
+        <span class="ed-menus">
+          <button type="button" class="tool-btn ed-m" data-menu="file" aria-haspopup="menu" title="Files: new, upload, download, rename, delete, archives">File</button>
+          <button type="button" class="tool-btn ed-m" data-menu="pex" aria-haspopup="menu" title="PEX modules: the partition, build, start and stop">PEX</button>
+          <button type="button" class="tool-btn ed-m" data-menu="lua" aria-haspopup="menu" title="Lua scripts: run, stop, stage, commit, revert">Lua</button>
+          <button type="button" class="tool-btn ed-m" data-menu="view" aria-haspopup="menu" title="Split, the file list, vim keys, the key list">View</button>
+        </span>
         <span class="ed-title"><span class="ed-name">No file open</span><span class="ed-state"></span></span>
         <span class="ed-notice"></span>
         <span class="spacer"></span>
@@ -121,14 +132,9 @@ export class EditorWindow {
         <button type="button" class="tool-btn ed-b-stop" title="Stop the script (Shift+F5)" aria-label="Stop">${icon('stop')}</button>
         <button type="button" class="tool-btn ed-b-build" title="This file is not in a project" aria-label="Build" disabled><span class="ed-build-label">Build</span></button>
         <button type="button" class="tool-btn ed-b-brun" title="Build and run" aria-label="Build and run" disabled>and run</button>
-        <button type="button" class="tool-btn ed-b-new" title="New file" aria-label="New file">${icon('new')}</button>
-        <button type="button" class="tool-btn ed-b-upload" title="Upload files from this computer" aria-label="Upload">${icon('upload')}</button>
-        <button type="button" class="tool-btn ed-b-download" title="Download this file" aria-label="Download">${icon('download')}</button>
         <button type="button" class="tool-btn ed-b-svg" title="Show the SVG as a picture or as text" hidden>Text</button>
         <button type="button" class="tool-btn ed-b-split" title="Split the editor: the file in a second half, side by side (Alt+\\) — again to unsplit" aria-label="Split editor" aria-pressed="false">${icon('split')}</button>
         <button type="button" class="tool-btn ed-b-help" title="The editor's keys (Alt+/)" aria-label="Editor keys">?</button>
-        <button type="button" class="tool-btn ed-b-pex" title="PEX partition" aria-label="PEX partition">PEX</button>
-        <button type="button" class="tool-btn ed-b-more" title="More" aria-label="More actions">${icon('more')}</button>
         <input type="file" class="ed-upload-input" multiple hidden>
         <input type="file" class="ed-tar-input" accept=".tar,application/x-tar" hidden>
       </div>
@@ -160,22 +166,46 @@ export class EditorWindow {
         <span class="ed-s-lang dim"></span>
         <span class="ed-s-arena dim"></span>
       </div>
-      <div class="ed-more-menu pane-settings" hidden>
-        <button type="button" class="pane-btn" data-act="stage">Stage (to staged/)</button>
-        <button type="button" class="pane-btn" data-act="commit">Commit staged or draft to lua/</button>
-        <button type="button" class="pane-btn" data-act="revert">Revert: drop the draft or staged copy</button>
+      <div class="ed-menu pane-settings" data-for="file" role="menu" hidden>
+        <button type="button" class="pane-btn" data-act="new">New file…</button>
+        <button type="button" class="pane-btn" data-act="upload">Upload files…</button>
+        <button type="button" class="pane-btn" data-act="restore">Upload archive (.tar)…</button>
+        <hr>
+        <button type="button" class="pane-btn" data-act="save">Save (Ctrl+S)</button>
+        <button type="button" class="pane-btn" data-act="download">Download this file</button>
+        <button type="button" class="pane-btn" data-act="tarall">Download everything (.tar)</button>
         <hr>
         <button type="button" class="pane-btn" data-act="rename">Rename / move…</button>
         <button type="button" class="pane-btn" data-act="delete">Delete…</button>
         <button type="button" class="pane-btn" data-act="reload">Reload from the device</button>
+      </div>
+      <div class="ed-menu pane-settings" data-for="pex" role="menu" hidden>
         <button type="button" class="pane-btn" data-act="pexpart">PEX partition…</button>
         <hr>
+        <button type="button" class="pane-btn" data-act="build">Build</button>
+        <button type="button" class="pane-btn" data-act="brun">Build and run</button>
+        <hr>
+        <button type="button" class="pane-btn" data-act="pexstart">Start module</button>
+        <button type="button" class="pane-btn" data-act="pexstop">Stop module</button>
+      </div>
+      <div class="ed-menu pane-settings" data-for="lua" role="menu" hidden>
+        <button type="button" class="pane-btn" data-act="luarun">Run as a draft (F5)</button>
+        <button type="button" class="pane-btn" data-act="luastop">Stop the script (Shift+F5)</button>
+        <hr>
+        <button type="button" class="pane-btn" data-act="stage">Stage (to staged/)</button>
+        <button type="button" class="pane-btn" data-act="commit">Commit staged or draft to lua/</button>
+        <button type="button" class="pane-btn" data-act="revert">Revert: drop the draft or staged copy</button>
+      </div>
+      <div class="ed-menu pane-settings" data-for="view" role="menu" hidden>
         <button type="button" class="pane-btn" data-act="split">Split / unsplit the editor (Alt+\\)</button>
         <button type="button" class="pane-btn" data-act="flip">Side by side ↔ one above the other (Alt+Shift+\\)</button>
         <button type="button" class="pane-btn" data-act="other">Move this tab to the other half (Alt+Shift+O)</button>
         <hr>
-        <button type="button" class="pane-btn" data-act="tarall">Download everything (.tar)</button>
-        <button type="button" class="pane-btn" data-act="restore">Restore archive… (.tar)</button>
+        <button type="button" class="pane-btn" data-act="sidebar">File list (Alt+B)</button>
+        <button type="button" class="pane-btn" data-act="vim">Vim keys</button>
+        <button type="button" class="pane-btn" data-act="buildlog">Build log</button>
+        <button type="button" class="pane-btn" data-act="help">The editor's keys (Alt+/)</button>
+      </div>
       </div>`;
     const q = (s) => el.querySelector(s);
     this.el = el;
@@ -190,8 +220,7 @@ export class EditorWindow {
     this._sPos = q('.ed-s-pos');
     this._sLang = q('.ed-s-lang');
     this._sArena = q('.ed-s-arena');
-    this._more = q('.ed-more-menu');
-    this._moreBtn = q('.ed-b-more');
+    this._menus = new Map([...el.querySelectorAll('.ed-menu')].map((m) => [m.dataset.for, m]));
     this._upload = q('.ed-upload-input');
     this._tarInput = q('.ed-tar-input');
     this._svgBtn = q('.ed-b-svg');
@@ -249,6 +278,9 @@ export class EditorWindow {
       onOpen: (p) => this._activateFile(p),
       mark: (p) => this._mark(p),
       onError: (m) => this.app.log('!', m),
+      // A folder the firmware does not serve (cfg/ on the ESP32 boards): said
+      // here, as a fact about the board, not logged as a failure.
+      onLocked: (node) => this._say(`${node.path}/ is kept by the firmware (${node.locked}); it holds secrets. Change these settings in Settings.`, 'warn'),
     });
     // Right-click a file or folder: its menu (openFileMenu). The keyboard
     // equivalent is m / Shift+F10 / the Menu key in the list (attachKeys);
@@ -310,9 +342,6 @@ export class EditorWindow {
     this._brunBtn = q('.ed-b-brun');
     this._buildBtn.addEventListener('click', () => this.build());
     this._brunBtn.addEventListener('click', () => this.build({ run: true }));
-    q('.ed-b-new').addEventListener('click', () => this.newFile());
-    q('.ed-b-upload').addEventListener('click', () => { this._uploadVia = ''; this._uploadDir = undefined; this._upload.click(); });
-    q('.ed-b-download').addEventListener('click', () => this.download());
     this._upload.addEventListener('change', () => this.upload([...this._upload.files], this._uploadDir));
     this._tarInput.addEventListener('change', () => {
       const f = this._tarInput.files[0];
@@ -322,14 +351,17 @@ export class EditorWindow {
     this._svgBtn.addEventListener('click', () => this._toggleSvg());
     this._splitBtn.addEventListener('click', () => this.toggleSplit());
     q('.ed-b-help').addEventListener('click', () => this.help.toggle());
-    q('.ed-b-pex').addEventListener('click', () => this.open(PEX_PART));
-    this._moreBtn.addEventListener('click', () => this.app.popover.toggle(this._moreBtn, this._more, 'editor-more'));
-    this._more.addEventListener('click', (e) => {
-      const act = e.target.closest('[data-act]')?.dataset.act;
-      if (!act) return;
-      this.app.popover.close();
-      this[`_act_${act}`]?.();
-    });
+    for (const btn of el.querySelectorAll('.ed-m')) {
+      btn.addEventListener('click', () => this.openMenu(btn.dataset.menu));
+    }
+    for (const menu of this._menus.values()) {
+      menu.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-act]');
+        if (!b || b.disabled) return;
+        this.app.popover.close();
+        this[`_act_${b.dataset.act}`]?.();
+      });
+    }
 
     this._applySidebar(this.app.prefs.sidebar);
     this._renderTitle();
@@ -1276,7 +1308,7 @@ export class EditorWindow {
   // --- visibility and polling ------------------------------------------------------
 
   onShow() {
-    if (!this.tree.root.children) this.tree.load();
+    if (!this.tree.root.children) this.tree.load(this.tree.root, { recent: true });
     this._bootP = this._restoreTabs().then(() => this._freshAll());
     this._poll();
     clearInterval(this._pollTimer);
@@ -1299,7 +1331,10 @@ export class EditorWindow {
       }
     }
     this._proj = null;
-    if (this._pollTimer) { this.tree.refresh(); this._poll(); }
+    // Not while the first listing is still out (the Editor arrived after the
+    // connection, and onShow has just asked); a root listed a moment ago at
+    // startup is taken as it is.
+    if (this._pollTimer) { if (this.tree.root.children) this.tree.refresh(this.tree.root, { recent: true }); this._poll(); }
     this._adoptFresh();
     this._scheduleProject();
   }
@@ -1491,18 +1526,21 @@ export class EditorWindow {
     try {
       while (this.ws.connected) {
         this._pollAgain = false;
-        // pex.list is absent on firmware built before PEX. A failure leaves the
-        // Lua marks updating exactly as they did.
-        const [loaded, list, pex, inst] = await Promise.all([
-          this.ws.call('script.loaded'),
-          this.ws.call('script.list'),
+        // Each half on its own: a board without Lua (or a build without the
+        // lua feature) still gets PEX markers, and firmware built before PEX
+        // still gets Lua's.
+        const [lua, pex, inst] = await Promise.all([
+          this._luaUsable() ? this.lua.poll().catch(() => null) : null,
           this.ws.call('pex.list').catch(() => null),
           this.ws.call('pex.installed').catch(() => null),
         ]);
-        this.marks = arenaMarks(loaded.units);
-        this.list = list;
-        this.runtime = list.runtime || null;
+        if (lua) {
+          this.marks = lua.marks;
+          this.list = lua.list;
+          this.runtime = lua.runtime;
+        }
         this.pexStates = pexRunningPaths(pex);
+        this.pexList = pex;
         this.pexArch = pex?.arch || this.pexArch;
         this.pexPool = pex?.pool || this.pexPool;
         this.pexPolicy = pex?.policy || this.pexPolicy;
@@ -1534,7 +1572,7 @@ export class EditorWindow {
     const b = this.buffers.get(path);
     return {
       dirty: !!b && this._isDirty(b),
-      arena: shownArena(this.marks.get(path), b?.base),
+      arena: this.lua ? this.lua.arena(this.marks.get(path), b?.base) : undefined,
       pex: this.pexStates[path],
     };
   }
@@ -1741,7 +1779,7 @@ export class EditorWindow {
     this._say(`Saved ${path}${packed}${bak ? ` — the previous version is ${bak.split('/').pop()}` : ''}`);
     await this._poll();
     // Saved, but is it what will run? draft > staged > committed.
-    const by = shadowedBy(this.path, this.list);
+    const by = this.lua?.shadowedBy(this.path, this.list);
     if (by) this._say(`Saved — but a ${by} copy runs instead of this file. Revert it from ⋯ to use the saved file.`, 'warn');
     // Refresh re-lists only directories already expanded; a first save into
     // a closed one (every new file, in a fresh session) would not appear.
@@ -1763,11 +1801,14 @@ export class EditorWindow {
     return true;
   }
 
-  async run() {
-    const pex = this._activePex();
+  // lua: the Lua menu's Run, for the open script even while a .pex row is selected.
+  async run({ lua = false } = {}) {
+    const pex = lua ? null : this._activePex();
     if (pex) return this._pexStart(pex);
     if (this.path === PEX_PART) { this._say('Select an installed module. Run starts it from the partition.', 'warn'); return; }
     const name = this.path && scriptNameOf(this.path);
+    // Without Lua, that is the answer for any file that is not a PEX module.
+    if (!this._luaUsable()) { this._say(this._noLua(), 'warn'); return; }
     if (!name) {
       this._say(this.path?.endsWith('.lua')
         ? 'This is a module: run the script that requires it.'
@@ -1780,7 +1821,7 @@ export class EditorWindow {
       return;
     }
     try {
-      await this.io.draft(name, text, { run: true });
+      await this.lua.draft(name, text, { run: true });
       this._say(`Running ${name} from the buffer (draft — flash untouched)`);
     } catch (e) {
       this._say(`Run failed: ${e.message}`, 'err');
@@ -1788,12 +1829,13 @@ export class EditorWindow {
     this._poll();
   }
 
-  async stop() {
-    const pex = this._activePex();
+  async stop({ lua = false } = {}) {
+    const pex = lua ? null : this._activePex();
     if (pex) return this._pexStop(pex);
     if (this.path === PEX_PART) return;
     const name = this.path && scriptNameOf(this.path);
     if (!name) return;
+    if (!this._luaUsable()) { this._say(this._noLua(), 'warn'); return; }
     try {
       await this.ws.call('script.stop', { script: name });
       this._say(`Stopped ${name}`);
@@ -2056,11 +2098,12 @@ export class EditorWindow {
       const name = pexNameOf(path);
       if (name) states[name] = state;
     }
-    const sig = JSON.stringify([this.pexPart, selected, states]);
+    const list = this.pexList || null;
+    const sig = JSON.stringify([this.pexPart, selected, states, list]);
     if (sig === this._partSig) return;
     this._partSig = sig;
     for (const v of this.views.values()) {
-      if (v.shown === PEX_PART && v.part) v.part.show(this.pexPart, { selected, states });
+      if (v.shown === PEX_PART && v.part) v.part.show(this.pexPart, { selected, states, list });
     }
   }
 
@@ -2266,8 +2309,9 @@ export class EditorWindow {
   async _tier(op, done) {
     const name = this.path && scriptNameOf(this.path);
     if (!name) { this._say('Only a top-level script has a staged tier.', 'warn'); return; }
+    if (!this._luaUsable()) { this._say(this._noLua(), 'warn'); return; }
     try {
-      if (op === 'script.stage') await this.io.draft(name, this.core.value, { run: false });
+      if (op === 'script.stage') await this.lua.draft(name, this.core.value, { run: false });
       await this.ws.call(op, { script: name });
       this._say(done(name));
     } catch (e) {
@@ -2507,7 +2551,8 @@ export class EditorWindow {
     }
     let r;
     try {
-      r = await this.ws.call('script.eval', { chunk: lfsFreeChunk() });
+      if (!this._luaUsable()) throw new Error('no Lua');
+      r = await this.lua.evalChunk(lfsFreeChunk());
     } catch {
       return { free: null, error: 'Could not read LittleFS free space, so the copy was not started.' };
     }
@@ -2834,6 +2879,7 @@ export class EditorWindow {
   async scriptOp(op, path, done) {
     const name = scriptNameOf(path);
     if (!name) return;
+    if (!this._luaUsable()) { this._say(this._noLua(), 'warn'); return; }
     try {
       await this.ws.call(op, { script: name });
       this._say(done(name));
@@ -2884,7 +2930,7 @@ export class EditorWindow {
     const items = fileMenuItems(node, {
       card: node.dir && path === fs.SD_ROOT && fs.sdAvailable(),
       isOpen: this.path === path,
-      script: scriptNameOf(path),
+      script: this._luaUsable() ? scriptNameOf(path) : null,
       pex: pexNameOf(path),
       installed: this.pexInstalled.has(pexNameOf(path)),
       empty: node.dir && node.children?.length === 0,
@@ -3351,7 +3397,115 @@ export class EditorWindow {
     this._notice.className = `ed-notice${kind ? ' ' + kind : ''}`;
   }
 
+  // Lua is usable when its feature has loaded and this board runs scripts
+  // (sys.info lists the script module). Before the board has said, assume
+  // it does: the calls fail quietly if not.
+  _luaUsable() {
+    return !!this.lua && (!this.app.sysInfo || luaShown(this.app.sysInfo));
+  }
+
+  // The board runs PEX modules (sys.info lists "pex"; an image that does not
+  // answer sys.info is given the benefit of the doubt).
+  _pexUsable() {
+    return !this.app.sysInfo || (this.app.sysInfo.modules || []).includes('pex');
+  }
+
+  // Building from source needs the pex feature (the compiler and linker).
+  _canBuild() {
+    return this._pexUsable() && (this.app.features?.has?.('pex') ?? true);
+  }
+
+  // --- the toolbar's menus ------------------------------------------------------
+
+  // File / PEX / Lua / View. Each item is enabled for what is open (or
+  // selected) at the moment the menu opens.
+  openMenu(which) {
+    const menu = this._menus.get(which);
+    const btn = this.el.querySelector(`.ed-m[data-menu="${which}"]`);
+    if (!menu || !btn || btn.hidden) return;
+    this._menuState(which, menu);
+    this.app.popover.toggle(btn, menu, `editor-menu-${which}`);
+  }
+
+  _menuState(which, menu) {
+    const item = (act) => menu.querySelector(`[data-act="${act}"]`);
+    const set = (act, { disabled = false, hidden = false, label, title } = {}) => {
+      const b = item(act);
+      if (!b) return;
+      b.disabled = disabled;
+      b.hidden = hidden;
+      if (label != null) b.textContent = label;
+      if (title != null) b.title = title;
+    };
+    const file = !!this.path && this.path !== PEX_PART;
+    if (which === 'file') {
+      for (const act of ['save', 'download', 'rename', 'delete', 'reload']) set(act, { disabled: !file });
+    } else if (which === 'pex') {
+      const build = this._canBuild();
+      set('build', { hidden: !build, disabled: this._buildBtn.disabled, label: this._buildLabel.textContent, title: this._buildBtn.title });
+      set('brun', { hidden: !build, disabled: this._brunBtn.disabled, title: this._brunBtn.title,
+        label: `${this._buildLabel.textContent} and run` });
+      const name = this._activePex();
+      set('pexstart', { disabled: !name, label: name ? `Start ${name} (F5)` : 'Start module (select a .pex)' });
+      set('pexstop', { disabled: !name, label: name ? `Stop ${name} (Shift+F5)` : 'Stop module' });
+    } else if (which === 'lua') {
+      const name = file ? scriptNameOf(this.path) : null;
+      set('luarun', { disabled: !name, label: name ? `Run ${name} as a draft (F5)` : 'Run as a draft (open a script in lua/ or staged/)' });
+      set('luastop', { disabled: !name, label: name ? `Stop ${name} (Shift+F5)` : 'Stop the script' });
+      for (const act of ['stage', 'commit', 'revert']) set(act, { disabled: !name });
+    } else if (which === 'view') {
+      const views = this.views?.size || 0;
+      set('flip', { disabled: views < 2 });
+      set('other', { disabled: !file || views < 2 });
+      set('sidebar', { label: `${this._sidebar.hidden ? 'Show' : 'Hide'} the file list (Alt+B)` });
+      set('vim', { label: `Vim keys: ${this.vimOn ? 'on' : 'off'}` });
+      set('buildlog', { hidden: !this._canBuild(), label: `${this._log.hidden ? 'Show' : 'Hide'} the build log` });
+    }
+  }
+
+  _act_new() { return this.newFile(); }
+  _act_upload() { this._uploadVia = ''; this._uploadDir = undefined; this._upload.click(); }
+  _act_save() { return this.save(); }
+  _act_download() { return this.download(); }
+  _act_build() { return this.build(); }
+  _act_brun() { return this.build({ run: true }); }
+  _act_pexstart() { return this._pexStart(this._activePex()); }
+  _act_pexstop() { return this._pexStop(this._activePex()); }
+  _act_luarun() { return this.run({ lua: true }); }
+  _act_luastop() { return this.stop({ lua: true }); }
+  _act_sidebar() { return this.toggleSidebar(); }
+  _act_vim() { this.app.setPref('vim', !this.vimOn); }
+  _act_buildlog() { this._log.hidden = !this._log.hidden; }
+  _act_help() { return this.help.toggle(); }
+
+  _noLua() {
+    if (!this.app.features?.has('lua')) return 'This build of the web app has no Lua support.';
+    if (!this.lua) return 'Lua support is still loading.';
+    return 'This board does not run Lua scripts.';
+  }
+
+  // The lua feature arrived: highlight open .lua buffers, show its menu
+  // entries, and fetch the markers.
+  attachLua(factory) {
+    if (this.lua) return;
+    this.lua = factory(this.ws);
+    this._luaArrived();
+  }
+
+  _luaArrived() {
+    for (const v of this.views.values()) if (v.core) v.core._dirty = true;
+    this._renderTitle();
+    this._poll();
+  }
+
   _renderTitle() {
+    for (const act of ['stage', 'commit', 'revert']) {
+      const btn = this.el.querySelector(`[data-act="${act}"]`);
+      if (btn) btn.hidden = !this._luaUsable();
+    }
+    this.el.querySelector('.ed-m[data-menu="lua"]').hidden = !this._luaUsable();
+    this.el.querySelector('.ed-m[data-menu="pex"]').hidden = !this._pexUsable();
+    this._buildBtn.hidden = this._brunBtn.hidden = !this._canBuild();
     const b = this.path && this.buffers.get(this.path);
     const part = this.path === PEX_PART;
     this._name.textContent = part ? 'PEX partition' : (this.path || 'No file open');

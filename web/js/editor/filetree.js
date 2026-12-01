@@ -20,11 +20,12 @@ export function listsWithSpinner(path) {
 
 export class FileTree {
   // mark(path) -> { dirty: bool, arena: 'loaded'|'stale'|undefined }
-  constructor(host, { onOpen, mark, onError }) {
+  constructor(host, { onOpen, mark, onError, onLocked }) {
     this.host = host;
     this.onOpen = onOpen;
     this.mark = mark;
     this.onError = onError || (() => {});
+    this.onLocked = onLocked || ((node) => this.onError(`${node.path}/ is kept by the firmware (${node.locked})`));
     this.root = { path: '', name: '', dir: true, open: true, children: null };
     this.sel = null;              // the cursor
     this.picked = new Set();     // highlighted rows; the cursor may be one of them
@@ -32,7 +33,9 @@ export class FileTree {
     this._dirty = true;
   }
 
-  async load(node = this.root) {
+  // recent: the root may come from a listing a moment old (fs.recentRoot),
+  // as on the first look, when the startup scans have just listed it.
+  async load(node = this.root, { recent = false } = {}) {
     // The frame loop paints while the listing is in flight. The card's own
     // listing is left alone: this spinner is for LittleFS.
     const spin = listsWithSpinner(node.path);
@@ -41,8 +44,17 @@ export class FileTree {
       this._dirty = true;
     }
     try {
-      const r = await fs.list(node.path);
+      const r = await (recent && !node.path ? fs.recentRoot() : fs.list(node.path));
       if (!r.ok) {
+        // A folder the firmware keeps to itself (the ESP32 boards refuse
+        // cfg/, which holds the Wi-Fi password): shown locked, not an error.
+        if (r.status === 403) {
+          node.locked = r.error || 'not served';
+          node.open = false;
+          node.children = [];
+          this.onLocked(node);
+          return;
+        }
         this.onError(`list ${node.path || '/'}: ${r.error}`);
         node.children = node.children || [];
         return;
@@ -62,9 +74,10 @@ export class FileTree {
   }
 
   // Re-list every expanded directory -- after a save, upload, rename or delete.
-  async refresh(node = this.root) {
+  // recent: as for load(), the root only.
+  async refresh(node = this.root, { recent = false } = {}) {
     if (!node.dir || !node.open) return;
-    await this.load(node);
+    await this.load(node, { recent });
     await Promise.all((node.children || []).filter((c) => c.dir && c.open).map((c) => this.refresh(c)));
   }
 
@@ -78,6 +91,10 @@ export class FileTree {
 
   async toggle(node, open = !node.open) {
     if (!node.dir) return;
+    if (node.locked) {
+      this.onLocked(node);
+      return;
+    }
     node.open = open;
     if (open && !node.children) await this.load(node);
     this._dirty = true;
@@ -188,6 +205,11 @@ export class FileTree {
       name.className = 'ft-name';
       name.textContent = node.name;
       row.append(tw, name);
+      if (node.locked) {
+        row.classList.add('is-locked');
+        tw.textContent = '🔒';
+        row.title = `Kept by the firmware: ${node.locked}. Change these settings in Settings.`;
+      }
       if (!node.dir) {
         const m = this.mark(node.path);
         if (m.dirty) row.classList.add('is-dirty');

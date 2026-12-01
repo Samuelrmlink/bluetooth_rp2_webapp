@@ -124,3 +124,17 @@ test('a change under pex or lua/profiles reloads drivers, and other trees do not
   assert.equal(driverWatchPath(null), false);
   assert.equal(driverWatchPath(undefined), false);
 });
+
+test('a PEX driver is present when the board has its own arch file, whatever the manifest names', async () => {
+  const { driverStatus, pexFileFor } = await import('../../js/drivers.js');
+  const anker = { id: 'anker', kind: 'pex', file: 'pex/anker.m33.pex', match: [] };
+  const empty = { installed: new Set(), loadedPex: new Set() };
+  const c5 = new Set(['pex/anker.c5.pex', 'pex/sample.c5.pex']);
+  assert.equal(driverStatus(anker, { ...empty, pexFiles: c5 }).present, true);
+  assert.equal(driverStatus(anker, { ...empty, pexFiles: c5, arch: 'c5' }).present, true);
+  assert.equal(driverStatus(anker, { ...empty, pexFiles: c5, arch: 'c6' }).present, false);
+  assert.equal(driverStatus(anker, { ...empty, pexFiles: new Set(['sd/pex/anker.c6.pex']), arch: 'c6' }).present, true);
+  assert.equal(pexFileFor('anker', new Set(['pex/ankerx.c5.pex', 'pex/sub/anker.c5.pex', 'lua/anker.c5.pex'])), false);
+  assert.equal(pexFileFor('anker', new Set(['pex/anker.driver.json'])), false);
+  assert.equal(driverStatus(anker, { ...empty, pexFiles: new Set(['pex/anker.m33.pex']), arch: 'c5' }).present, false);
+});

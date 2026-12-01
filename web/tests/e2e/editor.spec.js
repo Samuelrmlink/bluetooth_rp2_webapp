@@ -10,7 +10,8 @@ test('grey -> modified -> saved -> loaded -> changed since -> loaded -> stopped'
   await ready(page);
   await page.evaluate(() => window.__btgwApp.setPref('vim', false));
   page.on('dialog', (d) => d.accept('lua/zz_edit.lua'));
-  await page.click('.ed-b-new');
+  await page.click('.ed-m[data-menu="file"]');
+  await page.click('.ed-menu[data-for="file"] [data-act="new"]');
   await page.click('.ed-input');
   await page.keyboard.type('-- v1\nwhile true do sys.sleep(1000) end\n');
   await expect(state(page)).toContainText('modified');
@@ -76,4 +77,44 @@ test('undo groups a typed word even with the highlight redrawing between keys', 
   await page.keyboard.type('hello', { delay: 120 });
   await page.keyboard.press('Control+KeyZ');
   expect(await ta.inputValue()).toBe(orig);
+});
+
+// The toolbar's File / PEX / Lua / View menus: each item for what is open now.
+test('menus: File, PEX, Lua and View, their items enabled for the open file', async ({ page }) => {
+  await ready(page);
+  const menu = (m) => page.locator(`.ed-menu[data-for="${m}"]`);
+  const open = (m) => page.click(`.ed-m[data-menu="${m}"]`);
+  for (const m of ['file', 'pex', 'lua', 'view']) await expect(page.locator(`.ed-m[data-menu="${m}"]`)).toBeVisible();
+
+  // nothing open: the file's own actions are off
+  await open('file');
+  await expect(menu('file')).toBeVisible();
+  await expect(menu('file').locator('[data-act="download"]')).toBeDisabled();
+  await expect(menu('file').locator('[data-act="new"]')).toBeEnabled();
+  await page.keyboard.press('Escape');
+
+  await page.evaluate(() => window.__btgwApp.openFile('lua/ac_pulse.lua'));
+  await open('lua');
+  await expect(menu('lua').locator('[data-act="luarun"]')).toBeEnabled();
+  await expect(menu('lua').locator('[data-act="luarun"]')).toContainText('ac_pulse');
+  await menu('lua').locator('[data-act="luarun"]').click();
+  await expect(page.locator('.ed-state')).toContainText('loaded', { timeout: 8000 });
+  await open('lua');
+  await menu('lua').locator('[data-act="luastop"]').click();
+  await expect(page.locator('.ed-state')).toHaveText('', { timeout: 8000 });
+
+  // PEX: no module selected, Start/Stop say how to get one; the partition opens
+  await open('pex');
+  await expect(menu('pex').locator('[data-act="pexstart"]')).toBeDisabled();
+  await menu('pex').locator('[data-act="pexpart"]').click();
+  await expect(page.locator('#pane-editor .ed-name')).toHaveText('PEX partition');
+
+  // View: the file list hides and comes back
+  await open('view');
+  await menu('view').locator('[data-act="sidebar"]').click();
+  await expect(page.locator('#pane-editor .ed-sidebar')).toBeHidden();
+  await open('view');
+  await expect(menu('view').locator('[data-act="sidebar"]')).toContainText('Show');
+  await menu('view').locator('[data-act="sidebar"]').click();
+  await expect(page.locator('#pane-editor .ed-sidebar')).toBeVisible();
 });

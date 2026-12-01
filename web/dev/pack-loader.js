@@ -1,0 +1,162 @@
+// Inlined into the packed index.html by tools/make_pack.mjs, after the
+// manifest (<script id="btgw-manifest">). Not used by the unpacked tree,
+// which loads js/app.js directly. See make_pack.mjs for the scheme.
+//
+// Core (pack.json) now: blob: URLs, the import map, the stylesheets, the
+// entry. Feature packs (p/<id>.json) when js/features.js asks: fetched with
+// progress, each module linked to its dependencies' blob: URLs. Every pack is
+// kept in IndexedDB under its hash.
+(function () {
+  'use strict';
+  var M = JSON.parse(document.getElementById('btgw-manifest').textContent);
+  var DB = 'btgw-pack';
+  var urls = {};
+  var loads = {};
+
+  function idb() {
+    return new Promise(function (ok, no) {
+      if (!window.indexedDB) return no(new Error('no IndexedDB'));
+      var r = indexedDB.open(DB, 2);
+      r.onupgradeneeded = function () {
+        if (r.result.objectStoreNames.contains('p')) r.result.deleteObjectStore('p');
+        r.result.createObjectStore('p');
+      };
+      r.onsuccess = function () { ok(r.result); };
+      r.onerror = function () { no(r.error); };
+    });
+  }
+  function cached(name, v) {
+    return idb().then(function (db) {
+      return new Promise(function (ok) {
+        var g = db.transaction('p').objectStore('p').get(name);
+        g.onsuccess = function () { var x = g.result; ok(x && x.v === v ? x.text : null); };
+        g.onerror = function () { ok(null); };
+      });
+    }).catch(function () { return null; });
+  }
+  function keep(name, v, text) {
+    idb().then(function (db) {
+      db.transaction('p', 'readwrite').objectStore('p').put({ v: v, text: text }, name);
+    }).catch(function () {});
+  }
+  // The pack's text, from IndexedDB or one GET. onProgress(got, total) as
+  // the body arrives (total: the manifest's uncompressed size).
+  function get(name, v, total, onProgress) {
+    return cached(name, v).then(function (t) {
+      if (t != null) { if (onProgress) onProgress(total, total); return t; }
+      return fetch(name + '?v=' + v).then(function (r) {
+        if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
+        if (!r.body || !r.body.getReader || !onProgress) return r.text();
+        var reader = r.body.getReader();
+        var parts = [];
+        var got = 0;
+        var pump = function () {
+          return reader.read().then(function (x) {
+            if (x.done) return;
+            parts.push(x.value);
+            got += x.value.length;
+            onProgress(Math.min(got, total), total);
+            return pump();
+          });
+        };
+        return pump().then(function () { return new Blob(parts).text(); });
+      }).then(function (text) {
+        // Every pack starts {"v":"<hash>", (make_pack.mjs). A different hash
+        // is an older copy: this index.html arrived before its packs did (an
+        // upload under way, or one that failed). Never keep it under this hash.
+        var got = /^\{"v":"([0-9a-f]+)"/.exec(text);
+        if (!got || got[1] !== v) {
+          throw new Error(name + ' on the device is not the one this page was built with' +
+            ' (an upload not finished?). Reload once the upload is done');
+        }
+        keep(name, v, text);
+        return text;
+      });
+    });
+  }
+
+  function blob(p, src) {
+    var js = /\.js$/.test(p);
+    var tail = js ? '\n//# sourceURL=' + p + '\n' : '\n/*# sourceURL=' + p + ' */\n';
+    return URL.createObjectURL(new Blob([src + tail], { type: js ? 'text/javascript' : 'text/css' }));
+  }
+
+  // A feature's pack: what it requires first, then its modules in the order
+  // written, each with its feature dependencies' specifiers made blob: URLs.
+  function load(id, onProgress) {
+    if (loads[id]) return loads[id];
+    var f = M.table[id];
+    if (!f || !f.pack || M.shipped.indexOf(id) < 0) return Promise.reject(new Error('the ' + id + ' feature is not in this build'));
+    loads[id] = Promise.all((f.requires || []).filter(function (r) { return r !== 'core'; }).map(function (r) { return load(r); }))
+      .then(function () { return get(f.pack, f.v, f.bytes, onProgress); })
+      .then(function (text) {
+        var pack = JSON.parse(text);
+        pack.modules.forEach(function (m) {
+          var src = m[1];
+          m[2].forEach(function (dep) {
+            if (!urls[dep]) throw new Error(m[0] + ': ' + dep + ' is not loaded');
+            src = src.split(JSON.stringify('@btgw/' + dep)).join(JSON.stringify(urls[dep]));
+          });
+          urls[m[0]] = blob(m[0], src);
+        });
+      });
+    loads[id].catch(function () { delete loads[id]; });
+    return loads[id];
+  }
+
+  // Any module of this build by its web path ('js/x.js').
+  function imp(p) {
+    var owner = M.owner[p];
+    if (!owner) return import('@btgw/' + p);           // core, or not packed: the import map decides
+    return load(owner).then(function () { return import(urls[p]); });
+  }
+
+  window.__btgwImport = imp;
+
+  function boot(text) {
+    var pack = JSON.parse(text);
+    var files = pack.files;
+    var imports = { '@btgw/': './' };
+    Object.keys(files).forEach(function (p) {
+      var u = blob(p, files[p]);
+      urls[p] = u;
+      if (/\.js$/.test(p)) {
+        imports['@btgw/' + p] = u;
+        imports['./' + p] = u;
+      }
+    });
+    // js/features.js and js/packurl.js read this.
+    window.btgwPack = {
+      v: pack.v,
+      urls: urls,
+      features: { table: M.table, shipped: M.shipped },
+      load: load,
+      import: imp,
+    };
+    var map = document.createElement('script');
+    map.type = 'importmap';
+    map.textContent = JSON.stringify({ imports: imports });
+    document.head.appendChild(map);
+    (pack.css || []).forEach(function (p) {
+      var s = document.createElement('style');
+      s.dataset.pack = p;
+      s.textContent = files[p];
+      document.head.appendChild(s);
+    });
+    var hide = document.getElementById('btgw-pack-hide');
+    if (hide) hide.remove();
+    var m = document.createElement('script');
+    m.type = 'module';
+    m.textContent = 'import "@btgw/' + pack.entry + '";';
+    document.body.appendChild(m);
+  }
+
+  function fail(e) {
+    var hide = document.getElementById('btgw-pack-hide');
+    if (hide) hide.remove();
+    document.body.textContent = 'Could not load the app: ' + (e && e.message || e) +
+      '. The page needs ' + M.core.pack + ' from this device.';
+  }
+
+  get(M.core.pack, M.core.v, M.core.bytes).then(boot).catch(fail);
+})();
