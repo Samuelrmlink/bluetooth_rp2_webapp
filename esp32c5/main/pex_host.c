@@ -16,6 +16,7 @@
 #include "ble_pex.h"
 #include "esp_heap_caps.h"
 #include "pex_esp_groups.h"
+#include "pex/pex_scan_sched.h"
 #include "fs_lfs.h"
 #include "ota/ota_pubkey.h"
 #include "pex_rt.h"
@@ -234,6 +235,7 @@ void pex_host_poll(void) {
     if (!up) return;
     pex_host_lock();
     pex_poll();
+    pex_scan_sched_apply();
     ble_pex_poll();
     launch_step();
     pex_host_unlock();
@@ -464,6 +466,13 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
         } else {
             snprintf(dst, cap, "{\"prev_boot\":null,\"last\":null,\"skip\":null}");
         }
+    } else if (!strcmp(op, "pex.radio")) {
+        /* The shared scan scheduler's state, as on the RP2350. */
+        if (pex_gw_bt_sched_json(dst, cap) < 0) { *err = "radio too large"; rc = -1; }
+    } else if (!strcmp(op, "pex.radio_revoke")) {
+        /* RP2350 shape: not_found when no slot is held (err_code maps "no quiet slot"). */
+        if (pex_gw_bt_quiet_revoke() < 0) { *err = "no quiet slot"; rc = -1; }
+        else snprintf(dst, cap, "{\"revoked\":true}");
     } else if (!strcmp(op, "pex.autostart")) {
         char buf[800];
         size_t got = 0;

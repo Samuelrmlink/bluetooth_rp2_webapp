@@ -31,6 +31,7 @@
 #include "peer_fwd.h"
 #include "pex_esp_groups.h"
 #include "pex_host.h"
+#include "pex/pex_scan_sched.h"
 #include "role_hw.h"
 #include "web_static.h"
 #include "wifi_sta.h"
@@ -655,17 +656,26 @@ static int op_scan(const char *op, const char *frame, char *dst, size_t cap, con
         int active = 1;
         pex_json_int(frame, "params.duration_ms", &dur);
         pex_json_bool(frame, "params.active", &active);
+#if !CONFIG_C5_BLE
+        *err = "BLE is not in this image";
+        return -1;
+#endif
+        /* The gateway's request in the shared scan scheduler, as the RP2350's
+         * scan.start (src/bt/bt.c): it shares the radio with module scans. */
+        le_scan_filter_t f;
+        memset(&f, 0, sizeof f);
+        f.active = active != 0;
         pex_host_lock();
-        int rc = pex_bt_scan(dur > 0 ? (uint32_t)dur : 0, active);
+        int rc = pex_scan_sched_gateway(dur > 0 ? (uint32_t)dur : 0, active, &f);
         pex_host_unlock();
-        if (rc < 0) { *err = rc == PEX_ENOTSUP ? "BLE is not in this image" : "controller is not up"; return -1; }
+        if (rc < 0) { *err = "controller is not up"; return -1; }
         snprintf(dst, cap, "{\"scanning\":true,\"active\":%s,\"duration_ms\":%lld}",
                  active ? "true" : "false", (long long)dur);
         return 0;
     }
     if (!strcmp(op, "scan.stop")) {
         pex_host_lock();
-        pex_bt_scan_stop();
+        pex_scan_sched_gateway_stop();
         pex_host_unlock();
         snprintf(dst, cap, "{\"scanning\":false}");
         return 0;
@@ -708,6 +718,7 @@ static const char *err_code(const char *msg) {
         { "not supported on this image", "unknown_op", false },
         { "not loaded", "not_loaded", false },
         { "not found", "not_found", false },
+        { "no quiet slot", "not_found", false },
         { "need ", "bad_request", true },
     };
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {

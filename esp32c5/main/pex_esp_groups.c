@@ -26,6 +26,7 @@
 #include "http_api.h"
 #include "mdns_adv.h"
 #include "pex_host.h"
+#include "pex/pex_scan_sched.h"
 
 extern const pex_group_t pex_group_sys, pex_group_bus, pex_group_codec;
 
@@ -199,6 +200,7 @@ void pex_esp_groups_register(void) {
 }
 
 void pex_esp_unload(pex_mod_t *m) {
+    pex_scan_sched_unload(m);
     ble_pex_unload(m);
     for (int i = 0; i < BUS_OPS; i++) {
         if (s_ops[i].fn && s_ops[i].mod == m) memset(&s_ops[i], 0, sizeof s_ops[i]);

@@ -17,6 +17,7 @@
  * pair_initiate and pair_req_rx before the procedure starts.
  */
 #include "ble_pex.h"
+#include "bt/le/central.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,17 +50,13 @@ void pex_bt_addr_str(const uint8_t *a, char *out) {
 
 static int off(void) { return PEX_ENOTSUP; }
 
-int pex_bt_scan(uint32_t duration_ms, int active) { (void)duration_ms; (void)active; return off(); }
-void pex_bt_scan_stop(void) {}
-int pex_bt_scanning(void) { return off(); }
-int pex_bt_scan_periodic(uint32_t burst_ms, uint32_t period_ms, int active) {
-    (void)burst_ms; (void)period_ms; (void)active; return off();
-}
-int pex_bt_scan_state(void) { return PEX_BT_SCAN_NONE; }
-int pex_bt_quiet(uint32_t ms) { (void)ms; return off(); }
-int pex_bt_quiet_extend(int id, uint32_t ms) { (void)id; (void)ms; return PEX_ENOENT; }
-int pex_bt_quiet_release(int id) { (void)id; return PEX_ENOENT; }
-int pex_bt_quiet_left(int id) { (void)id; return PEX_ENOENT; }
+/* The scan scheduler (src/pex/pex_scan_sched.c) owns pex_bt_scan*. Its
+ * radio layer has no BLE here. */
+bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) { (void)f; (void)duration_ms; return false; }
+void le_scan_stop(void) {}
+bool le_scanning(void) { return false; }
+uint32_t le_scan_gen(void) { return 0; }
+bool le_bringup_busy(void) { return false; }
 int pex_bt_devices(pex_bt_dev_t *out, uint32_t max, const char *name_prefix, const char *uuid128) {
     (void)out; (void)max; (void)name_prefix; (void)uuid128; return off();
 }
@@ -1392,9 +1389,16 @@ int pex_bt_unlisten(int id) {
     return rc;
 }
 
-int pex_bt_scan(uint32_t duration_ms, int active) {
-    if (!s_synced) return PEX_ESTATE;
-    if (ble_gap_disc_active()) return PEX_OK;
+/* The radio layer under the shared scan scheduler (src/pex/pex_scan_sched.c),
+ * which owns pex_bt_scan, pex_bt_scan_periodic and the quiet slots, as on the
+ * RP2350. A start restarts the scan with the new parameters. Only f->active
+ * is applied; the web page and pex_bt_devices filter. */
+static uint32_t s_scan_gen;
+
+bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
+    if (!s_synced) return false;
+    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    int active = f ? f->active : 1;
     struct ble_gap_disc_params p;
     memset(&p, 0, sizeof p);
     p.itvl = BLE_GAP_SCAN_FAST_INTERVAL_MIN;
@@ -1403,24 +1407,17 @@ int pex_bt_scan(uint32_t duration_ms, int active) {
     p.filter_duplicates = 0;
     int32_t dur = duration_ms == 0 ? BLE_HS_FOREVER : (int32_t)duration_ms;
     uint8_t own = s_own ? s_own : BLE_OWN_ADDR_PUBLIC;
-    return nim_rc(ble_gap_disc(own, dur, &p, gap_event, NULL));
+    if (ble_gap_disc(own, dur, &p, gap_event, NULL) != 0) return false;
+    s_scan_gen++;
+    if (!s_scan_gen) s_scan_gen = 1;
+    return true;
 }
-void pex_bt_scan_stop(void) {
+void le_scan_stop(void) {
     if (s_synced && ble_gap_disc_active()) ble_gap_disc_cancel();
 }
-int pex_bt_scanning(void) { return s_synced && ble_gap_disc_active() ? 1 : 0; }
-
-/* This port has no scan scheduler yet. A low-priority request scans the way
- * pex_bt_scan(0) does, and quiet slots are not offered. */
-int pex_bt_scan_periodic(uint32_t burst_ms, uint32_t period_ms, int active) {
-    (void)burst_ms; (void)period_ms;
-    return pex_bt_scan(0, active);
-}
-int pex_bt_scan_state(void) { return pex_bt_scanning() ? PEX_BT_SCAN_ON : PEX_BT_SCAN_NONE; }
-int pex_bt_quiet(uint32_t ms) { (void)ms; return PEX_ENOTSUP; }
-int pex_bt_quiet_extend(int id, uint32_t ms) { (void)id; (void)ms; return PEX_ENOENT; }
-int pex_bt_quiet_release(int id) { (void)id; return PEX_ENOENT; }
-int pex_bt_quiet_left(int id) { (void)id; return PEX_ENOENT; }
+bool le_scanning(void) { return s_synced && ble_gap_disc_active(); }
+uint32_t le_scan_gen(void) { return s_scan_gen; }
+bool le_bringup_busy(void) { return any_busy() != 0; }
 
 int pex_bt_devices(pex_bt_dev_t *out, uint32_t max, const char *name_prefix, const char *uuid128) {
     if (max && !out) return PEX_EINVAL;
