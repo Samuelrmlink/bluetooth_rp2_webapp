@@ -14,7 +14,8 @@
     "windows   { id, title, group, module, export, needs? }: placed at once, filled in on load;",
     "          with needs, offered only while the board's sys.info meets them.",
     "sections  { id, module, export }: Settings sections, in the order of SECTION_ORDER.",
-    "files     globs under web/ (except: taken back out). Every js/ file is in exactly one."
+    "files     globs under web/ (except: taken back out). Every js/ file is in exactly one.",
+    "hostOnly  for the page the BTGW host serves: left out of the full profile (boards)."
   ],
   "features": {
     "core": {
@@ -77,16 +78,22 @@
       "install": "js/ble/feature.js",
       "files": ["js/ble/*.js", "js/windows/scanner.js", "js/windows/gatt.js", "js/windows/gattevents.js",
                 "js/adparse.js", "js/gattdb.js", "js/gattfmt.js", "js/gattlog.js",
-                "js/pairing.js", "js/drivers.js", "js/settings/bluetooth.js", "js/settings/nap.js"],
+                "js/pairing.js", "js/drivers.js", "js/settings/bluetooth.js"],
       "windows": [
         { "id": "scanner", "title": "Scanner", "group": "Tools", "module": "js/windows/scanner.js", "export": "ScannerWindow" },
         { "id": "gatt", "title": "GATT", "group": "Tools", "module": "js/windows/gatt.js", "export": "GattWindow" },
         { "id": "gatt-events", "title": "GATT Events", "group": "Tools", "module": "js/windows/gattevents.js", "export": "GattEventsWindow" }
       ],
       "sections": [
-        { "id": "sect-bluetooth", "module": "js/settings/bluetooth.js", "export": "BluetoothSection" },
-        { "id": "sect-nap", "module": "js/settings/nap.js", "export": "NapSection" }
+        { "id": "sect-bluetooth", "module": "js/settings/bluetooth.js", "export": "BluetoothSection" }
       ]
+    },
+    "nap": {
+      "title": "Phone network (Bluetooth Classic PAN over BNEP)",
+      "needs": { "transports": ["bnep"] },
+      "kconfig": ["CONFIG_BT_CLASSIC_NAP"],
+      "files": ["js/settings/nap.js"],
+      "sections": [{ "id": "sect-nap", "module": "js/settings/nap.js", "export": "NapSection" }]
     },
     "devices": {
       "title": "Device windows",
@@ -118,6 +125,7 @@
     },
     "host-assets": {
       "title": "Web assets the BTGW host serves (Settings -> Web assets); for a page the host serves, not a board",
+      "hostOnly": true,
       "files": ["js/settings/assets.js"],
       "sections": [{ "id": "sect-assets", "module": "js/settings/assets.js", "export": "AssetsSection" }]
     },

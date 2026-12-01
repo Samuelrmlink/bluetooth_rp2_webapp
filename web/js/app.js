@@ -227,6 +227,7 @@ class App {
         this.sections.push(sec);
         placeSection(document.getElementById(sec.id));
         if (this.ws.connected) sec.onConnect?.();
+        this.settingsModal.arrived(sec.id);
       } catch (e) {
         this.log('!', `settings ${def.id}: ${e.message}`);
       }
@@ -474,9 +475,11 @@ class App {
       this.log('!', `launchers: ${e?.message || e}`);
       found = null;
     }
+    // Only a build for the BTGW host (or the whole tree) asks the host for
+    // its apps: a board's own pack leaves host-assets out, and saves the 404.
     let hostApps = null;
     try {
-      hostApps = await loadHostLaunchers();
+      if (this.features?.has('host-assets') ?? true) hostApps = await loadHostLaunchers();
     } catch (e) {
       this.log('!', `launchers: ${e?.message || e}`);
     }

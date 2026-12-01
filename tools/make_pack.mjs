@@ -146,7 +146,9 @@ function kconfigFeatures(table, file) {
 function chooseFeatures(a, table) {
   if (a.features) return { name: a.features.join('+'), ids: a.features };
   if (a.kconfig) return { name: path.basename(a.kconfig), ids: kconfigFeatures(table, a.kconfig) };
-  if (a.profile === 'full') return { name: 'full', ids: Object.keys(table).filter((id) => id !== 'core') };
+  // full: every feature a board can use. hostOnly ones (the BTGW host's own
+  // sections) come only with the host profile.
+  if (a.profile === 'full') return { name: 'full', ids: Object.keys(table).filter((id) => id !== 'core' && !table[id].hostOnly) };
   const file = a.profile.endsWith('.json') ? path.resolve(a.profile) : path.join(WEB, 'profiles', `${a.profile}.json`);
   const p = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (p.kconfig) return { name: a.profile, ids: kconfigFeatures(table, path.resolve(path.dirname(file), p.kconfig)) };

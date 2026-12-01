@@ -1,0 +1,4 @@
+{
+  "//": "ESP32-C5 / C6 BLE image (dev.*, gatt.*, bt.state, bt.mtu; no Classic or BNEP): the Scanner, GATT and the Anker/Pinecil device windows.",
+  "features": ["files", "pex", "wifi", "ble", "devices", "dev-anker", "dev-pinecil"]
+}

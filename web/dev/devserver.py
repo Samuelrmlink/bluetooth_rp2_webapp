@@ -510,7 +510,7 @@ class MockGateway:
         if op == "sys.info":
             if BOARD:   # --board: another board's sys.info shape (no SD, no Lua, ...)
                 return {"firmware": "bluetooth_rp2_webapp (mock)", "uptime_ms": int(time.time() * 1000) % 10**7,
-                        "clients": 1, **BOARD}
+                        "clients": 1, **{k: v for k, v in BOARD.items() if k != "mtu_fixed"}}
             return {"firmware": "bluetooth_rp2_webapp (mock)", "uptime_ms": int(time.time() * 1000) % 10**7,
                     "transports": ["le"], "clients": 1,
                     "modules": ["sys", "bt", "lua", "io", "wifi", "wg", "ota", "eth", "uplink", "mdns", "net", "pex", "fs"]
@@ -579,6 +579,11 @@ class MockGateway:
                 v = int(p["max_mtu"])
                 if v < 23 or v > 255: raise ApiError("bad_request", "max_mtu is 23..255 on this build")
                 STATE["max_mtu"] = v
+            if (BOARD or {}).get("mtu_fixed"):   # an ESP image: the MTU is a build setting
+                if "max_mtu" in p and int(p["max_mtu"]) != BOARD["mtu_fixed"]:
+                    raise ApiError("bad_request", f"max_mtu is {BOARD['mtu_fixed']} on this build")
+                m = BOARD["mtu_fixed"]
+                return {"max_mtu": m, "ceiling": m, "saved": m, "fixed": True, "reboot_needed": False, "links": []}
             m = STATE.get("max_mtu", 255)
             return {"max_mtu": m, "ceiling": 255, "saved": STATE.get("max_mtu", 0), "reboot_needed": False,
                     "links": [{"addr": d["addr"], "mtu": MOCK_TREE["mtu"]} for d in self.devices.values() if d["connected"]]}
@@ -997,7 +1002,7 @@ STATS = {"static": []}
 # --board esp32c6: what that board's sys.info says (as reported on hardware).
 BOARDS = {
     "esp32c6": {"board": "esp32c6", "modules": ["fs", "wifi", "pex", "ota", "launch", "io"], "transports": ["wifi"]},
-    "esp32c5-ble": {"board": "esp32c5", "modules": ["fs", "wifi", "pex", "ota", "launch", "bt", "scan"], "transports": ["wifi", "le"]},
+    "esp32-ble": {"board": "esp32c5", "modules": ["fs", "wifi", "pex", "ota", "launch", "bt", "scan"], "transports": ["wifi"], "mtu_fixed": 256},
 }
 BOARD = None
 

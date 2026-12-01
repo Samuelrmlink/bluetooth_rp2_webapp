@@ -32,13 +32,14 @@ module under one).
 | files | the Editor: file tree, text editor, JSON highlighting, vim, transfers, archives, PEX partition view | `fs` | 80 KB |
 | lua | Run / Stop / Stage / Commit / Revert, arena markers, Lua highlighting | `script` | 3 KB |
 | pex | build from source (pexcc), link, Pexfile projects, driver manifests | `pex` | 21 KB |
-| ble | Scanner, GATT, GATT Events, pairing, Bluetooth and NAP settings | `bt` | 29 KB |
+| ble | Scanner, GATT, GATT Events, pairing, Bluetooth settings | `bt` | 27 KB |
+| nap | Phone network settings (Classic PAN) | `bnep` transport | 3 KB |
 | devices, dev-* | device windows from driver telemetry; one feature per plugin family | `bt` / `io` | 7 + 19 KB |
 | peers | other boards' tools | `mdns` | 4 KB |
 | sd, wifi, ethernet, wireguard | their Settings sections | `sd`, `wifi`, `eth`/`uplink`, `wg` | 1–4 KB each |
 
-Profiles (`web/profiles/*.json`) are named feature lists: `full`,
-`esp32c6-noble` (5 files, 213 KB, about 55 blocks), `esp32c5-ble`.
+Profiles (`web/profiles/*.json`) are named feature lists: `full` (the RP2350), `host` (the page the BTGW host serves: full plus its Web assets section and /api/host/apps),
+`esp32c6-noble` (the C6 without BLE: 5 files, 213 KB, about 55 blocks), `esp32-ble` (the C5 or C6 BLE image).
 
 ## Loading
 
