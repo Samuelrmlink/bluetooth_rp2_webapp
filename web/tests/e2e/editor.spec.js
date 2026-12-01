@@ -136,6 +136,14 @@ test('the selection label: how many files, and what to do with them', async ({ p
   await expect(menu.getByRole('button', { name: /as an archive/ })).toBeVisible();
   await menu.getByRole('button', { name: /Clear the selection/ }).click();
   await expect(sel).toBeHidden();
+  // a plain click (here, opening a folder) is not a selection; Ctrl on two
+  // files inside it selects those two, not the folder as well
+  await page.locator('.ft-row[data-path="lua"]').click();
+  await expect(sel).toBeHidden();
+  await page.locator('.ft-row[data-path="lua"]').click();         // open it again
+  await page.locator('.ft-row[data-path="lua/note.lua"]').click({ modifiers: ['Control'] });
+  await page.locator('.ft-row[data-path="lua/pinecil.lua"]').click({ modifiers: ['Control'] });
+  await expect(sel).toHaveText(/^2 files selected/);
   // the bar has no title, notice or file buttons any more: those are in the status line and the menus
   await expect(page.locator('#pane-editor .ed-titlebar .ed-name')).toHaveCount(0);
   await expect(page.locator('#pane-editor .ed-status .ed-name')).toHaveText('lua/ac_pulse.lua');
