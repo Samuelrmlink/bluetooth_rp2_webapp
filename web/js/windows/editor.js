@@ -50,7 +50,11 @@ import { createJobs, byteLine, byteFrac, fileLine, jobError } from '../editor/jo
 import { readChunks, writeChunks } from '../xfer/wsfile.js';
 import { JobList } from '../editor/joblist.js';
 import { archivePlan, pruneCovered } from '../editor/archive.js';
-import { menuBarHtml, menusHtml, setItem, tidySeparators, selectionItems, selectionLabel } from '../editor/menus.js';
+import {
+  MENUS, ZONES, menuBarHtml, menusHtml, setItem, tidySeparators, selectionItems, selectionLabel,
+  barLayout, sameLayout, barButtonHtml, setBarButton, actionOf,
+} from '../editor/menus.js';
+import { BarCustomizer } from '../editor/barcustom.js';
 
 const ARENA_POLL_MS = 3000;
 const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
@@ -117,10 +121,12 @@ export class EditorWindow {
 
     el.innerHTML = `
       <div class="ed-titlebar">
-        <button type="button" class="tool-btn ed-b-sidebar" title="Files (Alt+B)" aria-label="Toggle file sidebar">${icon('sidebar')}</button>
-        <span class="ed-menus">${menuBarHtml()}</span>
+        <span class="ed-zone" data-zone="left"></span>
         <span class="spacer"></span>
-        <button type="button" class="tool-btn ed-sel" aria-haspopup="menu" hidden title="What to do with the selected files"><span class="ed-sel-n"></span><span class="ed-sel-tri" aria-hidden="true">▾</span></button>
+        <span class="ed-zone" data-zone="center"></span>
+        <span class="spacer"></span>
+        <span class="ed-zone" data-zone="right"></span>
+        <span class="ed-bar-park" hidden>${menuBarHtml()}<button type="button" class="tool-btn ed-sel" aria-haspopup="menu" hidden title="What to do with the selected files"><span class="ed-sel-n"></span><span class="ed-sel-tri" aria-hidden="true">▾</span></button></span>
         <input type="file" class="ed-upload-input" multiple hidden>
         <input type="file" class="ed-tar-input" accept=".tar,application/x-tar" hidden>
       </div>
@@ -273,7 +279,6 @@ export class EditorWindow {
       this._renderTitle();
     });
 
-    q('.ed-b-sidebar').addEventListener('click', () => this.toggleSidebar());
     this._upload.addEventListener('change', () => this.upload([...this._upload.files], this._uploadDir));
     this._tarInput.addEventListener('change', () => {
       const f = this._tarInput.files[0];
@@ -291,11 +296,37 @@ export class EditorWindow {
         const b = e.target.closest('[data-act]');
         if (!b || b.disabled) return;
         this.app.popover.close();
-        this[`_act_${b.dataset.act}`]?.();
+        this._runAct(b.dataset.act);
       });
     }
+    // The bar: each person's own arrangement (View > Customize toolbar…, or
+    // right-click the bar).
+    this._titlebar = q('.ed-titlebar');
+    this._barEls = new Map([
+      ...[...el.querySelectorAll('.ed-m')].map((b) => [`m:${b.dataset.menu}`, b]),
+      ['sel', this._sel],
+    ]);
+    this._titlebar.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-bar-act]');
+      if (b && !b.disabled) this._runAct(b.dataset.barAct);
+    });
+    this._titlebar.addEventListener('contextmenu', (e) => {
+      if (e.target.closest('input')) return;
+      e.preventDefault();
+      this._act_custombar();
+    });
+    this.barCustom = new BarCustomizer(this.app, {
+      get: () => barLayout(this.app.prefs.edBar),
+      set: (layout) => {
+        this.app.setPref('edBar', sameLayout(layout, barLayout(null)) ? null : layout);
+        this._layoutBar();
+      },
+      icon,
+    });
+    this._layoutBar();
 
     this._applySidebar(this.app.prefs.sidebar);
+    this._barLive = true;
     this._renderTitle();
     // Unsaved work is not lost to a stray reload.
     window.addEventListener('beforeunload', (e) => {
@@ -963,6 +994,7 @@ export class EditorWindow {
   // --- vim ---------------------------------------------------------------------
 
   onPrefs(prefs) {
+    this._renderBar();
     if (!!prefs.vim === this.vimOn) return;
     this.vimOn = !!prefs.vim;
     for (const v of this.views.values()) {
@@ -3317,6 +3349,7 @@ export class EditorWindow {
   _applySidebar(open) {
     this._sidebar.hidden = !open;
     this.el.classList.toggle('ed-no-sidebar', !open);
+    this._renderBar();
   }
 
   // --- rendering -------------------------------------------------------------------
@@ -3351,39 +3384,97 @@ export class EditorWindow {
   // selected) at the moment the menu opens.
   openMenu(which) {
     const menu = this._menus.get(which);
-    const btn = this.el.querySelector(`.ed-m[data-menu="${which}"]`);
-    if (!menu || !btn || btn.hidden) return;
+    const btn = this._barEls.get(`m:${which}`);
+    if (!menu || !btn || btn.hidden || !btn.isConnected) return;
     this._menuState(which, menu);
     this.app.popover.toggle(btn, menu, `editor-menu-${which}`);
   }
 
   _menuState(which, menu) {
-    const set = (act, st) => setItem(menu, act, st);
-    const file = !!this.path && this.path !== PEX_PART;
-    if (which === 'file') {
-      for (const act of ['save', 'download', 'rename', 'delete', 'reload']) set(act, { disabled: !file });
-    } else if (which === 'pex') {
-      // build / brun keep their state as the file changes (_applyBuildButton)
-      const name = this._activePex();
-      set('pexstart', { disabled: !name, label: name ? `Start ${name}` : 'Start module (select a .pex)' });
-      set('pexstop', { disabled: !name, label: name ? `Stop ${name}` : 'Stop module' });
-    } else if (which === 'lua') {
-      const name = file ? scriptNameOf(this.path) : null;
-      set('luarun', { disabled: !name, label: name ? `Run ${name} as a draft` : 'Run as a draft (open a script in lua/ or staged/)' });
-      set('luastop', { disabled: !name, label: name ? `Stop ${name}` : 'Stop the script' });
-      for (const act of ['stage', 'commit', 'revert']) set(act, { disabled: !name, hidden: !this._luaUsable() });
-    } else if (which === 'view') {
-      const b = this.path && this.buffers.get(this.path);
-      set('split', { checked: !!this.tabs?.split });
-      set('flip', { disabled: !this.tabs?.split });
-      set('other', { disabled: !file || !this.tabs?.split });
-      set('sidebar', { checked: !this._sidebar.hidden });
-      set('vim', { checked: this.vimOn });
-      set('buildlog', { hidden: !this._canBuild(), checked: !this._log.hidden });
-      set('svgtext', { hidden: b?.image !== 'svg', checked: !!b?.showText });
+    const states = this._actStates();
+    for (const it of MENUS.find((m) => m.id === which).items) {
+      if (it !== '-' && states.has(it.act)) setItem(menu, it.act, states.get(it.act));
     }
     tidySeparators(menu);
   }
+
+  // Every action's state now: enabled, shown, ticked, and (where the wording
+  // follows the file) its label and title. The menus and the bar's buttons
+  // both take it from here.
+  _actStates() {
+    const s = new Map();
+    const file = !!this.path && this.path !== PEX_PART;
+    for (const act of ['save', 'download', 'rename', 'delete', 'reload']) s.set(act, { disabled: !file });
+    const pexOff = !this._pexUsable();
+    const name = this._activePex();
+    s.set('pexpart', { hidden: pexOff });
+    for (const act of ['build', 'brun']) s.set(act, { ...this._buildState(act), hidden: !this._canBuild() });
+    s.set('pexstart', { hidden: pexOff, disabled: !name, label: name ? `Start ${name}` : 'Start module (select a .pex)' });
+    s.set('pexstop', { hidden: pexOff, disabled: !name, label: name ? `Stop ${name}` : 'Stop module' });
+    const luaOff = !this._luaUsable();
+    const script = file ? scriptNameOf(this.path) : null;
+    s.set('luarun', { hidden: luaOff, disabled: !script, label: script ? `Run ${script} as a draft` : 'Run as a draft (open a script in lua/ or staged/)' });
+    s.set('luastop', { hidden: luaOff, disabled: !script, label: script ? `Stop ${script}` : 'Stop the script' });
+    for (const act of ['stage', 'commit', 'revert']) s.set(act, { disabled: !script, hidden: luaOff });
+    const b = this.path && this.buffers.get(this.path);
+    s.set('split', { checked: !!this.tabs?.split });
+    s.set('flip', { disabled: !this.tabs?.split });
+    s.set('other', { disabled: !file || !this.tabs?.split });
+    s.set('sidebar', { checked: !this._sidebar.hidden });
+    s.set('vim', { checked: this.vimOn });
+    s.set('buildlog', { hidden: !this._canBuild(), checked: !this._log.hidden });
+    s.set('svgtext', { hidden: b?.image !== 'svg', checked: !!b?.showText });
+    return s;
+  }
+
+  _runAct(act) {
+    const r = this[`_act_${act}`]?.();
+    this._renderBar();
+    return r;
+  }
+
+  // Lay the bar out from the pref: each zone's items in order; what is not
+  // placed waits, listeners and all, in a hidden park.
+  _layoutBar() {
+    const layout = barLayout(this.app.prefs.edBar);
+    const park = this.el.querySelector('.ed-bar-park');
+    const placed = new Set();
+    for (const z of ZONES) {
+      const zone = this._titlebar.querySelector(`.ed-zone[data-zone="${z}"]`);
+      for (const id of layout[z]) {
+        let node = this._barEls.get(id);
+        if (!node) {
+          const tmp = document.createElement('span');
+          tmp.innerHTML = barButtonHtml(id, icon);
+          node = tmp.firstElementChild;
+          if (!node) continue;
+          this._barEls.set(id, node);
+        }
+        zone.appendChild(node);
+        placed.add(id);
+      }
+    }
+    for (const [id, node] of this._barEls) if (!placed.has(id)) park.appendChild(node);
+    // the spacers keep the center centered only when there is a center
+    this._titlebar.classList.toggle('ed-bar-centered', layout.center.length > 0);
+    this._renderBar();
+  }
+
+  // The action buttons on the bar follow the same state as the menu rows.
+  _renderBar() {
+    if (!this._barLive) return;
+    let states = null;
+    for (const [id, node] of this._barEls) {
+      if (!node.dataset.barAct || !node.isConnected) continue;
+      states ||= this._actStates();
+      const st = states.get(id) || {};
+      const it = actionOf(id);
+      const tip = st.title || st.label || it.label;
+      setBarButton(node, { ...st, title: it.keys && !st.title ? `${tip} (${it.keys})` : tip });
+    }
+  }
+
+  _act_custombar() { return this.barCustom.toggle(); }
 
   // The label on the right of the bar: how many rows are highlighted in the
   // file list, and a menu of what can be done with them.
@@ -3469,11 +3560,11 @@ export class EditorWindow {
 
   _renderTitle() {
     for (const act of ['stage', 'commit', 'revert']) {
-      const btn = this.el.querySelector(`[data-act="${act}"]`);
+      const btn = this._menus.get('lua').querySelector(`[data-act="${act}"]`);
       if (btn) btn.hidden = !this._luaUsable();
     }
-    this.el.querySelector('.ed-m[data-menu="lua"]').hidden = !this._luaUsable();
-    this.el.querySelector('.ed-m[data-menu="pex"]').hidden = !this._pexUsable();
+    this._barEls.get('m:lua').hidden = !this._luaUsable();
+    this._barEls.get('m:pex').hidden = !this._pexUsable();
     const pexMenu = this._menus.get('pex');
     for (const act of ['build', 'brun']) setItem(pexMenu, act, { ...this._buildState(act), hidden: !this._canBuild() });
     const b = this.path && this.buffers.get(this.path);
@@ -3508,6 +3599,7 @@ export class EditorWindow {
     this._sMode.textContent = this.vimOn ? modeLabel(this.vst) : '';
     this._renderTabs();
     this._renderSelection();
+    this._renderBar();
   }
 
   // Build / Build and run, for the open file: kept on the PEX menu's rows
@@ -3527,6 +3619,7 @@ export class EditorWindow {
     const menu = this._menus?.get('pex');
     if (!menu) return;
     for (const act of ['build', 'brun']) setItem(menu, act, { ...this._buildState(act), hidden: !this._canBuild() });
+    this._renderBar();
   }
 
   _buildState(act) {
