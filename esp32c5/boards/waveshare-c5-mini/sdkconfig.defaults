@@ -52,3 +52,7 @@ CONFIG_BTGW_PEER_FWD_BIG=1
 # the default: an OTA upload is its deepest path.
 CONFIG_BTGW_ETH_TASK_STACK=4096
 CONFIG_BTGW_HTTPD_STACK=6144
+# No PSRAM, and BLE + Wi-Fi + W5500 does not fit here anyway: keep the
+# client GATT database at the old fixed size (3 links).
+CONFIG_BTGW_BLE_GATT_SERVICES=8
+CONFIG_BTGW_BLE_GATT_CHARS=24
