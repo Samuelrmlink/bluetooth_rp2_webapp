@@ -1,4 +1,0 @@
-{
-  "//": "ESP32-C5 BLE image (CONFIG_C5_BLE): adds the Scanner, GATT and the Anker/Pinecil device windows.",
-  "features": ["files", "pex", "wifi", "ble", "devices", "dev-anker", "dev-pinecil"]
-}

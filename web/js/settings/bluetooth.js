@@ -45,7 +45,8 @@ export class BluetoothSection extends PolledSection {
     // link actually gets (bt.mtu, fw 1.84+).
     this._mtu = d.querySelector('#bt-mtu');
     this._mtuNote = d.querySelector('.bt-mtu-note');
-    d.querySelector('.bt-mtu-save').addEventListener('click', () => this._saveMtu());
+    this._mtuSave = d.querySelector('.bt-mtu-save');
+    this._mtuSave.addEventListener('click', () => this._saveMtu());
     this._mtu.addEventListener('keydown', (e) => { if (e.key === 'Enter') this._saveMtu(); });
     // What the gateway declares when pairing (bond.io, fw 1.89+). The web UI
     // is its display and keyboard: passkeys and comparisons come up as prompts.
@@ -81,6 +82,7 @@ export class BluetoothSection extends PolledSection {
   }
 
   async _saveMtu() {
+    if (this._mtu.readOnly) return;
     const v = Number(this._mtu.value);
     try {
       const r = await this.ws.call('bt.mtu', { max_mtu: v });
@@ -118,8 +120,14 @@ export class BluetoothSection extends PolledSection {
       this._mtu.max = String(mtu.ceiling);
       if (document.activeElement !== this._mtu) this._mtu.value = String(mtu.max_mtu);
       const links = (mtu.links || []).map((l) => `${l.addr.slice(-5)}: ${l.mtu}`).join(', ');
-      this._mtuNote.textContent = this._mtuSaid
-        || `23–${mtu.ceiling} on this firmware. Each connection negotiates up to this${links ? ` — now ${links}` : ''}.`;
+      // fixed: this build's MTU is set at compile time (the ESP images): shown, not editable.
+      // ceiling === max_mtu is not that: it is also an RP2 board left at its default.
+      const fixed = mtu.fixed === true;
+      this._mtu.readOnly = fixed;
+      this._mtuSave.hidden = fixed;
+      this._mtuNote.textContent = this._mtuSaid || (fixed
+        ? `${mtu.max_mtu}, set when this firmware was built. Each connection negotiates up to this${links ? ` — now ${links}` : ''}.`
+        : `23–${mtu.ceiling} on this firmware. Each connection negotiates up to this${links ? ` — now ${links}` : ''}.`);
     } else {
       this._mtu.disabled = true;
       this._mtuNote.textContent = 'This firmware cannot set the MTU (1.84 or later can).';

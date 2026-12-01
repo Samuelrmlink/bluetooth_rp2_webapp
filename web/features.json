@@ -77,16 +77,22 @@
       "install": "js/ble/feature.js",
       "files": ["js/ble/*.js", "js/windows/scanner.js", "js/windows/gatt.js", "js/windows/gattevents.js",
                 "js/adparse.js", "js/gattdb.js", "js/gattfmt.js", "js/gattlog.js",
-                "js/pairing.js", "js/drivers.js", "js/settings/bluetooth.js", "js/settings/nap.js"],
+                "js/pairing.js", "js/drivers.js", "js/settings/bluetooth.js"],
       "windows": [
         { "id": "scanner", "title": "Scanner", "group": "Tools", "module": "js/windows/scanner.js", "export": "ScannerWindow" },
         { "id": "gatt", "title": "GATT", "group": "Tools", "module": "js/windows/gatt.js", "export": "GattWindow" },
         { "id": "gatt-events", "title": "GATT Events", "group": "Tools", "module": "js/windows/gattevents.js", "export": "GattEventsWindow" }
       ],
       "sections": [
-        { "id": "sect-bluetooth", "module": "js/settings/bluetooth.js", "export": "BluetoothSection" },
-        { "id": "sect-nap", "module": "js/settings/nap.js", "export": "NapSection" }
+        { "id": "sect-bluetooth", "module": "js/settings/bluetooth.js", "export": "BluetoothSection" }
       ]
+    },
+    "nap": {
+      "title": "Phone network (Bluetooth Classic PAN over BNEP)",
+      "needs": { "transports": ["bnep"] },
+      "kconfig": ["CONFIG_BT_CLASSIC_NAP"],
+      "files": ["js/settings/nap.js"],
+      "sections": [{ "id": "sect-nap", "module": "js/settings/nap.js", "export": "NapSection" }]
     },
     "devices": {
       "title": "Device windows",
