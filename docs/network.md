@@ -8,8 +8,8 @@ and switched, and the two script-facing features built on top of it.
 | netif | what | built when | addressing |
 |---|---|---|---|
 | `us` | USB-NCM (Ethernet over the USB cable) | `CONFIG_NET_USB_NCM` | 192.168.8.1/24, DHCP server for the host |
-| `w0` | WiFi station | `CONFIG_NET_WIFI` | DHCP, then AutoIP after 8 s with no lease |
-| `w1` | WiFi SoftAP | `CONFIG_NET_WIFI` | 192.168.4.1/24, DHCP server |
+| `w0` | WiFi station | `CONFIG_NET_WIFI_STA` | DHCP, then AutoIP after 8 s with no lease |
+| `w1` | WiFi SoftAP | `CONFIG_NET_WIFI_AP` | 192.168.4.1/24, DHCP server |
 | `e0` | W5500 Ethernet on SPI | `CONFIG_NET_ETH_W5500` (default **n**) | DHCP, or manual from `cfg/eth.json` |
 | `wg` | WireGuard tunnel | `CONFIG_NET_WIREGUARD` | `cfg/wireguard.json`; never the default route |
 | `lo` | loopback | `CONFIG_NET_FORWARD` | 127.0.0.1 |

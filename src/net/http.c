@@ -41,7 +41,14 @@
 /* A request path. /api/peer/<name>/api/... and percent-encoded SD names
  * both need more than a bare file path. 223 characters plus the NUL. */
 #define HTTP_PATH 224
+/* Eight connections on the RP2350. Four on the RP2040: each slot is about
+ * 3 KB, and the HTTP images need that half back so cyw43's boot malloc
+ * still has a C heap. */
+#if PICO_RP2040
+#define HTTP_CONNS 4
+#else
 #define HTTP_CONNS 8
+#endif
 #define FILE_CHUNK 1460
 #define HTTP_POLL_INT 2
 #define HTTP_MAX_RETRIES 20
@@ -1144,6 +1151,12 @@ static int wifi_routes(struct tcp_pcb *tpcb, const char *method, const char *pat
             bool ok = true;
             char mode[8];
             if (json_str_field(body, "mode", mode, sizeof(mode))) {
+#if !(CONFIG_NET_WIFI_STA && CONFIG_NET_WIFI_AP)
+                if (!wifi_mode_built(mode)) {
+                    return http_reply(tpcb, 400, "application/json",
+                                      "{\"ok\":false,\"error\":\"this image did not build that Wi-Fi role\"}");
+                }
+#endif
                 ok = cfg_set_mode(mode);
             }
             /* An absent key means "leave it alone"; an empty string is a real
@@ -1151,7 +1164,12 @@ static int wifi_routes(struct tcp_pcb *tpcb, const char *method, const char *pat
             bool have_ssid = json_str_field(body, "ap_ssid", ssid, sizeof(ssid));
             bool have_psk = json_str_field(body, "ap_psk", psk, sizeof(psk));
             if (ok && (have_ssid || have_psk)) {
+#if !CONFIG_NET_WIFI_AP
+                return http_reply(tpcb, 400, "application/json",
+                                  "{\"ok\":false,\"error\":\"this image has no SoftAP\"}");
+#else
                 ok = cfg_set_ap(have_ssid ? ssid : NULL, have_psk ? psk : NULL);
+#endif
             }
             if (!ok) {
                 return http_reply(tpcb, 400, "application/json",
@@ -1167,12 +1185,17 @@ static int wifi_routes(struct tcp_pcb *tpcb, const char *method, const char *pat
 
     if (path_is(path, "/api/wifi/scan")) {
         if (strcmp(method, "POST") == 0) {
+#if !CONFIG_NET_WIFI_STA
+            return http_reply(tpcb, 400, "application/json",
+                              "{\"ok\":false,\"error\":\"this image has no Wi-Fi station\"}");
+#else
             if (!wifi_scan_start()) {
                 return http_reply(tpcb, 409, "application/json",
                                   "{\"ok\":false,\"error\":\"scan busy or radio down\"}");
             }
             return http_reply(tpcb, 200, "application/json",
                               "{\"ok\":true,\"scanning\":true}");
+#endif
         }
         wifi_scan_json(json_buf, sizeof(json_buf));
         return http_reply(tpcb, 200, "application/json", json_buf);
@@ -1213,12 +1236,18 @@ static int wifi_routes(struct tcp_pcb *tpcb, const char *method, const char *pat
                               "{\"ok\":false,\"error\":\"ssid required\"}");
         }
         bool have_psk = json_str_field(body, "psk", psk, sizeof(psk));
+#if !CONFIG_NET_WIFI_STA
+        (void)have_psk;
+        return http_reply(tpcb, 400, "application/json",
+                          "{\"ok\":false,\"error\":\"this image has no Wi-Fi station\"}");
+#else
         if (!wifi_connect(ssid, have_psk ? psk : NULL)) {
             return http_reply(tpcb, 400, "application/json",
                               "{\"ok\":false,\"error\":\"invalid ssid or password\"}");
         }
         return http_reply(tpcb, 200, "application/json",
                           "{\"ok\":true,\"connecting\":true}");
+#endif
     }
 
     return -1;

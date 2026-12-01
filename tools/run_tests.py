@@ -1095,6 +1095,8 @@ def t_classic_contract():
     sd = open(os.path.join(ROOT, "configs/pico2w_sd_classic_defconfig")).read()
     if "CONFIG_BT_CLASSIC=y" not in sd or "CONFIG_NET_WIFI=y" not in sd or "CONFIG_NET_WIREGUARD=y" not in sd:
         return False, "the SD Classic image drops Classic, Wi-Fi, or WireGuard"
+    if "CONFIG_NET_WIFI_STA=y" not in sd or "CONFIG_NET_WIFI_AP=y" not in sd:
+        return False, "the SD Classic image drops the station or the SoftAP"
     if "# CONFIG_NET_HTTP_TLS is not set" not in sd:
         return False, "SD + Classic keeps the TLS pool, which misses the 8 KiB heap floor"
     if "# CONFIG_BT_CLASSIC_NAP is not set" not in sd:
@@ -1512,6 +1514,27 @@ def t_pex_lua_unload():
     return True, (last[-1] if last else "ok")[:90]
 
 
+def t_scan_sched():
+    """The PEX scan scheduler (src/pex/pex_scan_sched.c) against a fake radio
+    and clock: high and low priority, one request per module, requests that
+    outlive a scan session, and the quiet slot's policy (one holder, the
+    10-minute cap, the 25 s guard, revoke, unload)."""
+    d = f"{BUILD_PREFIX}scansched"
+    os.makedirs(d, exist_ok=True)
+    gatt = "-DCONFIG_GATT_MAX_SVCS=8 -DCONFIG_GATT_MAX_CHRS=8 -DCONFIG_GATT_MAX_DSCS=8 -DCONFIG_GATT_MAX_UUID128=8"
+    rc, out = sh(f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h && "
+                 f"gcc -O1 -Wall -Wextra -Werror {gatt} -Itest/host -Itest/host/stub -Isrc -Ipex/runtime "
+                 f"-Ipex/sdk/include -I{d} test/host/scan_sched_test.c src/pex/pex_scan_sched.c -o {d}/scan_sched")
+    if rc:
+        errs = [l for l in out.splitlines() if "error" in l]
+        return False, (errs[0] if errs else out.strip()[-90:])[:100]
+    rc, out = sh(f"{d}/scan_sched")
+    last = out.strip().splitlines()[-1] if out.strip() else ""
+    if rc:
+        first = next((l.strip() for l in out.splitlines() if l.startswith("FAIL")), last)
+        return False, first[:100]
+    return True, last.replace("scan_sched: ", "")
+
 def t_pex_host():
     """pex/: the host API source is consistent and the portable runtime parts
     (json group, CRC-32, SHA-256) pass on the build host."""
@@ -1665,6 +1688,57 @@ def t_provision_offsets():
     return True, f"app {app:#x}, blob {blob:#x}"
 
 
+def t_rp2040_ota_boot():
+    """Boot-record, trailer, and slot pick for the RP2040 second stage.
+
+    The packer uses the same CRC. The non-OTA Pico W map is a different test."""
+    ok, msg = _host_c("rp2040_boot",
+                      ["test/host/rp2040_boot_test.c", "src/ota/rp2040_logic.c", "src/ota/crc32.c"],
+                      "btgw_rp2040_boot", defs="")
+    if not ok:
+        return ok, msg
+    rc, out = sh("python3 tools/rp2040_pack.py --self-check")
+    if rc or "self-check ok" not in out:
+        line = (out.strip().splitlines() or ["pack self-check failed"])[-1]
+        return False, line[:90]
+    return True, msg
+
+
+def t_picow_flash_layout():
+    """The Pico W linker script and the two CMake splits fill 2 MB.
+
+    HTTP on keeps 752 KiB of LittleFS for the web tree and 256 KiB of PEX.
+    HTTP off swaps those sizes. fs.h stays the 4 MB map; the Pico W image
+    passes its own numbers."""
+    cm = open(os.path.join(ROOT, "CMakeLists.txt")).read()
+    nums = {}
+    for name, val in re.findall(r"^set\(BTGW_PICOW_([A-Z0-9_]+)\s+(\d+)\)", cm, re.M):
+        nums[name] = int(val)
+    need = ("FW_KB", "BT_KB", "REGION_KB", "HTTP_FS_KB", "HTTP_PEX_KB",
+            "HTTP_FILE_KB", "NOHTTP_FS_KB", "NOHTTP_PEX_KB", "NOHTTP_FILE_KB")
+    missing = [k for k in need if k not in nums]
+    if missing:
+        return False, "CMakeLists missing " + ", ".join(missing)
+    if nums["FW_KB"] + nums["REGION_KB"] + nums["BT_KB"] != 2048:
+        return False, "Pico W regions do not add to 2 MB"
+    if nums["HTTP_FS_KB"] + nums["HTTP_PEX_KB"] != nums["REGION_KB"]:
+        return False, "HTTP split does not fill the region"
+    if nums["NOHTTP_FS_KB"] + nums["NOHTTP_PEX_KB"] != nums["REGION_KB"]:
+        return False, "headless split does not fill the region"
+    if nums["HTTP_FILE_KB"] > nums["HTTP_FS_KB"] or nums["NOHTTP_FILE_KB"] > nums["NOHTTP_FS_KB"]:
+        return False, "FS_FILE_MAX is larger than LittleFS"
+    if nums["HTTP_FS_KB"] != 752 or nums["NOHTTP_PEX_KB"] != 752:
+        return False, "the web volume and the headless PEX partition are not 752 KiB"
+    ld = open(os.path.join(ROOT, "linker/pico_w_flash_region.ld")).read()
+    m = re.search(r"LENGTH\s*=\s*(\d+)\s*\*\s*1024", ld)
+    if not m or int(m.group(1)) != nums["FW_KB"]:
+        return False, "pico_w linker LENGTH != firmware region"
+    if "FS_FLASH_OFF=${_picow_off}" not in cm or "FS_PEX_SIZE=${_picow_pex}" not in cm:
+        return False, "Pico W build does not pass FS_FLASH_OFF / FS_PEX_SIZE"
+    return True, (f"firmware {nums['FW_KB']} KiB, HTTP {nums['HTTP_FS_KB']}/{nums['HTTP_PEX_KB']} KiB, "
+                  f"headless {nums['NOHTTP_FS_KB']}/{nums['NOHTTP_PEX_KB']} KiB")
+
+
 def t_ota_keys():
     """Only the public key is in the tree; nothing tracked holds private material."""
     hdr = open(os.path.join(ROOT, "src/ota/ota_pubkey.h")).read()
@@ -1758,6 +1832,8 @@ def main():
     step(0, "DHCP servers bind their own address", t_dhcp_binds_specific_ip)
     step(0, "OTA flash layout is consistent", t_ota_partition_layout)
     step(0, "provision scripts follow partitions.json", t_provision_offsets)
+    step(0, "Pico W flash splits fill 2 MB", t_picow_flash_layout)
+    step(0, "RP2040 OTA boot record and packer CRC", t_rp2040_ota_boot)
     step(0, "OTA keys: public in tree, private out", t_ota_keys)
     step(0, "SMP writes flash from the loop only", t_ota_flash_from_loop_only)
     step(0, "anker model tables name A1761 and A2687", t_anker_model_schemas)
@@ -1773,6 +1849,7 @@ def main():
     step(0, "the cyw43 wait hook stays USB-only", t_cyw43_wait_stays_usb_only)
     step(0, "W5500 pins are reserved", t_w5500_pins_reserved)
     step(0, "PEX: host API source + portable runtime parts (json, CRC, SHA-256)", t_pex_host)
+    step(0, "PEX scan scheduler: priorities, quiet slots, guard", t_scan_sched)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
 
     if a.tier >= 1:

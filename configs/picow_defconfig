@@ -1,0 +1,37 @@
+# Pico W (RP2040). PEX, BLE, Classic RFCOMM, Wi-Fi, USB-NCM, and the HTTP server.
+# No Lua, TLS, WireGuard, Classic NAP, W5500, or SD.
+# OTA on this image is the RP2040 slot pair, not the RP2350 boot ROM.
+# Classic is on so the SPP printer modules (nelko_tspl, phomemo_d30) can load.
+CONFIG_BOARD_PICO_W=y
+CONFIG_NET_WIFI=y
+CONFIG_NET_WIFI_STA=y
+CONFIG_NET_WIFI_AP=y
+CONFIG_NET_USB_NCM=y
+CONFIG_NET_NCM_IP0=192
+CONFIG_NET_NCM_IP1=168
+CONFIG_NET_NCM_IP2=8
+CONFIG_NET_MDNS=y
+CONFIG_NET_HOSTNAME="bluetooth-rp2-webapp"
+CONFIG_NET_HTTP_SERVER=y
+# 16 KB, not 32: with the connection table, 32 KB here and a 32 KB PEX pool
+# leave no C heap for cyw43's boot malloc. The headless image keeps 32.
+CONFIG_LWIP_MEM_SIZE_KB=16
+CONFIG_BT_LE=y
+CONFIG_BT_CLASSIC=y
+# CONFIG_BT_CLASSIC_NAP is not set
+# CONFIG_BT_PERIPHERAL is not set
+CONFIG_BT_MAX_LINKS=2
+CONFIG_PEX_POOL_KB=16
+CONFIG_IO_PINS=y
+CONFIG_IO_GPIO=y
+CONFIG_IO_ADC=y
+CONFIG_IO_I2C=y
+CONFIG_IO_SPI=y
+# Development loads unsigned PEX modules. A release image turns this off.
+CONFIG_PEX_ALLOW_UNSIGNED=y
+# CONFIG_LUA_ENABLE is not set
+# CONFIG_NET_WIREGUARD is not set
+# CONFIG_NET_ETH_W5500 is not set
+# CONFIG_SD is not set
+# CONFIG_OTA is not set
+CONFIG_OTA_RP2040=y

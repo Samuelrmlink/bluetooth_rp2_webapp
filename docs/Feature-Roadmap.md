@@ -18,7 +18,7 @@ Parked means we are not doing it. Out of scope means it was considered and rejec
 
 These are part of the architecture. They are not tasks.
 
-- **Slots.** On RP2350 the QSPI XIP controller maps either slot onto `0x10000000`, so both slots are the same linked image. On RP2040 each slot executes at its own flash offset, so each slot is a separate image linked for that address. This tree builds the RP2350 image. The bench Pico 2 W uses 1 MiB slots, 1200 KiB LittleFS, and a 512 KiB PEX partition. See [../README.md](../README.md) layer 0, [../OTA.md](../OTA.md), and [flash-layout.md](flash-layout.md).
+- **Slots.** On RP2350 the QSPI XIP controller maps either slot onto `0x10000000`, so both slots are the same linked image. On RP2040 each slot executes at its own flash offset, so each slot is a separate image linked for that address. `CONFIG_OTA` is the RP2350 boot ROM. `CONFIG_OTA_RP2040` on `picow_defconfig` is the Pico W second-stage bootloader and the two static slots. The ESP32-C5 image swaps `ota_0` and `ota_1` in `esp32c5/`. The bench Pico 2 W uses 1 MiB slots, 1200 KiB LittleFS, and a 512 KiB PEX partition. See [../README.md](../README.md) layer 0, [../OTA.md](../OTA.md), and [flash-layout.md](flash-layout.md).
 
 ## ESP32-C5 and the gateway LAN
 

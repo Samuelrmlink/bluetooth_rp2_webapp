@@ -99,10 +99,13 @@ void mdns_announce_all(void);
 size_t mdns_status_json(char *dst, size_t cap);
 
 /* _btgw._tcp peers heard on any interface. The table is the querier in
- * mdns_browse.c. age_ms is how long since the last record of that peer. */
+ * mdns_browse.c. age_ms is how long since the last record of that peer.
+ * ip is the primary address (most recently refreshed); ips holds up to
+ * four addresses, most recent first. */
 void mdns_browse_poll(void);
 void mdns_browse_kick(void);
 size_t mdns_peers_json(char *dst, size_t cap);
+size_t mdns_peer_one_json(const char *name, char *dst, size_t cap);
 /* ip is a dotted quad. False when the name is unknown or has gone quiet. */
 bool mdns_peer_endpoint(const char *name, char *ip, size_t ip_cap, uint16_t *port);
 /* Drop one name now. A rename otherwise leaves the old name, with an empty
@@ -111,6 +114,8 @@ void mdns_peers_drop_name(const char *name);
 typedef struct {
     const char *name;
     const char *ip;
+    const char *ips[4];
+    int n_ips;
     uint16_t port;
     const char *board;
     int assets;
@@ -160,6 +165,9 @@ static inline void mdns_browse_kick(void) {}
 static inline size_t mdns_peers_json(char *dst, size_t cap) {
     (void)dst; (void)cap; return 0;
 }
+static inline size_t mdns_peer_one_json(const char *name, char *dst, size_t cap) {
+    (void)name; (void)dst; (void)cap; return 0;
+}
 static inline bool mdns_peer_endpoint(const char *name, char *ip, size_t ip_cap, uint16_t *port) {
     (void)name; (void)ip; (void)ip_cap; (void)port; return false;
 }
@@ -167,6 +175,8 @@ static inline void mdns_peers_drop_name(const char *name) { (void)name; }
 typedef struct {
     const char *name;
     const char *ip;
+    const char *ips[4];
+    int n_ips;
     uint16_t port;
     const char *board;
     int assets;

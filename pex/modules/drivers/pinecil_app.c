@@ -316,9 +316,12 @@ static int tick(void *arg) {
     (void)arg;
     if (s_stop) { return PEX_TASK_DONE; }
     tick_body();
+    /* A hunt used to hold the radio continuously. The scheduler's low
+     * priority burst leaves it free between looks; the same call each tick
+     * keeps that schedule. */
     if (s_st == ST_HUNT) {
-        if (!pex_bt_scanning()) { pex_bt_scan(0, 1); }
-    } else if (pex_bt_scanning()) {
+        pex_bt_scan_periodic(10000, 30000, 1);
+    } else if (pex_bt_scan_state() != PEX_BT_SCAN_NONE) {
         pex_bt_scan_stop();
     }
     return PEX_TASK_AGAIN;

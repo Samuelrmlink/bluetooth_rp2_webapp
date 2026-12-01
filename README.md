@@ -1,6 +1,6 @@
 # bluetooth_rp2_webapp
 
-Gateway for a Raspberry Pi Pico 2 W (`PICO_BOARD=pico2_w`, RP2350). The boot ROM, the firmware image, native PEX modules, the Lua VM, and a browser session are separate layers. A higher layer can be left out of a build. The product image is the RP2350 one. An RP2040 Pico W build of this firmware is supported in principle and is not a validated product image. `pex/test/host` also builds for `rp2040` / `pico`, which is how an `m0p` module is exercised.
+Gateway for a Raspberry Pi Pico 2 W (`PICO_BOARD=pico2_w`, RP2350). The boot ROM, the firmware image, native PEX modules, the Lua VM, and a browser session are separate layers. A higher layer can be left out of a build. The product image is the RP2350 one. `configs/picow_*_defconfig` builds the same firmware for a Pico W (`boards/pico_w.h`, RP2040). Those images keep PEX and BLE and leave Lua, WireGuard, and SD out. `picow_defconfig` turns on the RP2040 slot-pair OTA (`CONFIG_OTA_RP2040`). `picow_classic`, `picow_eth`, and `picow_nohttp` stay one image. `pex/test/host` also builds for `rp2040` / `pico`, which is how an `m0p` module is exercised.
 
 ## Layers
 
@@ -10,7 +10,7 @@ The RP2350 image uses the chip's boot ROM. Flash holds two application slots. A 
 
 The two slots hold the same image. The linker places it at `0x10000000` (`linker/pico_flash_region.ld`). The boot ROM points the QSPI XIP controller (QMI address translation) at whichever slot it picked, so that slot's bytes execute at `0x10000000`. Slot A is stored at `0x010000` and slot B at `0x0E8000`. Those are storage offsets. They are not the addresses the code runs at.
 
-An RP2040 build uses that chip's second-stage (`boot2`). Its XIP window is a straight map of the flash, with no translation: the byte at flash offset N executes at `0x10000000 + N`. An image linked for slot A has slot A's addresses in it, and the same bytes in slot B would run at the wrong addresses. An RP2040 A/B update is a different image for each slot, each linked for that slot. This tree builds the one RP2350 image. It does not build the pair of RP2040 slot images.
+An RP2040 build uses that chip's second-stage (`boot2`). Its XIP window is a straight map of the flash, with no translation: the byte at flash offset N executes at `0x10000000 + N`. An image linked for one slot has that slot's addresses in it, and the same bytes in the other slot would run at the wrong addresses. `CONFIG_OTA_RP2040` (on `picow_defconfig` only) builds a second-stage selector and two static images, slot 0 at `0x10008000` and slot 1 at `0x10098000`. `tools/build_rp2040_ota.sh` builds both and packs the provision UF2. The other Pico W defconfigs stay a single image linked at `0x10000000`, with the CYW43439 blob embedded. This is not the RP2350 boot ROM and not the ESP32-C5 IDF swap. The 2 MB map is in [docs/flash-layout.md](docs/flash-layout.md).
 
 The confirm step is in [OTA.md](OTA.md). The 4 MB map is in [docs/flash-layout.md](docs/flash-layout.md).
 
@@ -117,7 +117,7 @@ The signing key is `~/.config/btgw/ota-signing.pem`, or `$BTGW_OTA_KEY`. A firmw
 
 The editor can compile a `Pexfile` on the SD card with the `pexcc` toolchain stored on the card. That output is unsigned. An OTA image refuses it until `pexlink sign` has been run. `pexcc` emits Cortex-M33 only. An `m0p` module is built with the host cmake and `TARGETS m0p`.
 
-The signed file is uploaded to LittleFS as `pex/<name>.<arch>.pex`, then `pex.install`, `pex.load`, and `pex.start`. Stop is `pex.stop` then `pex.unload`. Uninstall removes the partition copy. The file in `pex/` stays until it is deleted.
+The signed file is uploaded to LittleFS as `pex/<name>.<arch>.pex`, then `pex.install`, `pex.load`, and `pex.start`. On a Pico W that name is `pex/<name>.m0p.pex`. The HTTP images install it from the editor. `picow_nohttp_defconfig` has no HTTP server, so it has no browser install. Stop is `pex.stop` then `pex.unload`. Uninstall removes the partition copy. The file in `pex/` stays until it is deleted.
 
 ### Lua script or module
 

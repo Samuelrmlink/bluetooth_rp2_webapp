@@ -12,7 +12,7 @@
 #include "fs/fs.h"
 #include "pico/stdlib.h"
 #include "util/crumb.h"
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
 #include "ota/ota_pubkey.h"
 #endif
 
@@ -46,9 +46,10 @@ int pexlua_before_unload(pex_mod_t *m);
 #define FAULTS_MAX 1024
 
 /* ---- the record that survives a reset (SCRATCH_X, after crumb_rec_t) ------
- * 0x20080100..0x20080184 is the crumb record. This 64-byte record sits in
- * the gap under the file-watch paths at 0x20080200. stackmark paints from
- * 0x20080E00, above those paths. */
+ * The crumb record occupies CRUMB_REC_ADDR for 0x84 bytes. This 64-byte
+ * record sits in the gap under the file-watch paths at WATCH_PATH_ADDR.
+ * stackmark paints from STACKMARK_PAINT_FROM, above those paths. On RP2350
+ * those addresses are 0x20080100, 0x20080200 and 0x20080E00. */
 typedef struct {
     uint32_t magic;
     uint32_t trace;              /* first build-id word of the module executing (0 = none) */
@@ -58,9 +59,9 @@ typedef struct {
     uint32_t offset, pc;
     uint32_t in_host;
 } pex_boot_rec_t;
-#define PEX_REC ((volatile pex_boot_rec_t *)0x20080188u)
+#define PEX_REC ((volatile pex_boot_rec_t *)PEX_REC_ADDR)
 #define PEX_REC_MAGIC 0x50455852u
-_Static_assert(0x20080188u + sizeof(pex_boot_rec_t) <= 0x20080200u, "PEX record overlaps the stack paint");
+_Static_assert(PEX_REC_ADDR + sizeof(pex_boot_rec_t) <= WATCH_PATH_ADDR, "PEX record overlaps the file-watch paths");
 
 static pex_boot_rec_t s_prev;       /* the previous boot's record */
 static bool s_prev_valid, s_prev_logged;
@@ -216,13 +217,13 @@ bool pex_gw_ensure(void) {
     }
 #endif
     s_pool_size = (uint32_t)need;
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
     pex_sig_uecc_set_keys(&OTA_PUBKEY, 1);
 #endif
     pex_config_t cfg = {
         .pool = s_pool, .pool_size = (uint32_t)need,
         .policy = ALLOW_UNSIGNED ? PEX_POLICY_ALLOW_UNSIGNED : 0,
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
         .verify = pex_sig_uecc_verify,
 #endif
         .host_name = "btgw",
@@ -682,6 +683,24 @@ static void op_uninstall(const char *params, api_reply_fn reply, void *ctx, long
     api_reply_ok(reply, ctx, id, "{\"uninstalled\":true}");
 }
 
+#if CONFIG_BT_LE
+/* The shared scan's schedule: who wants it at which priority, and the quiet
+ * slot, if one is held. */
+static void op_radio(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    char b[900];
+    if (pex_gw_bt_sched_json(b, sizeof b) < 0) { api_reply_err(reply, ctx, id, "too_large", "radio"); return; }
+    api_reply_ok(reply, ctx, id, b);
+}
+
+/* End the quiet slot now: the holder's pex_bt_quiet_left answers PEX_ENOENT. */
+static void op_radio_revoke(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    if (pex_gw_bt_quiet_revoke() < 0) { api_reply_err(reply, ctx, id, "not_found", "no quiet slot"); return; }
+    api_reply_ok(reply, ctx, id, "{\"revoked\":true}");
+}
+#endif
+
 static void op_compact(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
     if (!xip_up(reply, ctx, id)) { return; }
@@ -842,6 +861,9 @@ static const op_def_t pex_ops_tbl[] = {
     { "pex.autostart", op_autostart }, { "pex.faults", op_faults }, { "pex.faults_clear", op_faults_clear },
     { "pex.ops", op_ops },       { "pex.install", op_install }, { "pex.installed", op_installed },
     { "pex.uninstall", op_uninstall }, { "pex.compact", op_compact }, { "pex.verify", op_verify },
+#if CONFIG_BT_LE
+    { "pex.radio", op_radio },   { "pex.radio_revoke", op_radio_revoke },
+#endif
     { NULL, NULL }
 };
 static const char *const pex_topics[] = { "pex.*", NULL };

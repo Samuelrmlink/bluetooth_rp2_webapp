@@ -16,7 +16,7 @@
 #ifndef BTGW_STACKMARK_H
 #define BTGW_STACKMARK_H
 #include <stdint.h>
-#define STACKMARK_PAINT_FROM 0x20080E00u
+#include "util/scratch_layout.h"
 void stackmark_paint(void);
 /* Bytes below __StackTop ever used. */
 uint32_t stackmark_max_used(void);

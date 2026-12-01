@@ -32,7 +32,7 @@
 #include "pico/stdlib.h"
 #include "pico/unique_id.h"
 #include "ota/crc32.h"
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
 #include "ota/ota_slot.h"
 #endif
 #if CONFIG_SD
@@ -968,7 +968,7 @@ void fs_migrate_boot(void) {
     if (legacy) { set_pending("no SD card support in this build"); }
     else if (inprog) { set_pending("restore incomplete; no SD card support in this build"); }
 #else
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
     if (legacy) {
         /* Not on a try-before-you-buy boot: until it is bought, any reboot
          * goes back to the old firmware, which would format a filesystem in
@@ -988,7 +988,7 @@ void fs_migrate_boot(void) {
 }
 
 void fs_migrate_tick(void) {
-#if CONFIG_OTA && CONFIG_SD
+#if (CONFIG_OTA || CONFIG_OTA_RP2040) && CONFIG_SD
     if (s_wait_buy && ota_bought()) {
         s_wait_buy = false;
         printf("migrate: the image is bought; rebooting in 3 s to migrate the filesystem\n");

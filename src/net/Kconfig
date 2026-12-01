@@ -1,14 +1,35 @@
 menu "Networking"
 
 config NET_WIFI
-    bool "Wi-Fi (station + SoftAP)"
+    bool "Wi-Fi"
     default y
     depends on RADIO_CYW43
     help
-      Compiles the cyw43 station/AP state machine, the /api/wifi routes and
-      the credential store in or out entirely. The Bluetooth stack shares the
-      same CYW43439 but does not depend on this: a BLE-only build is valid and
+      Compiles src/net/wifi.c, the /api/wifi routes, and the credential
+      store. The station and the SoftAP are the two options below. A board
+      defconfig turns each one on. The Bluetooth stack shares the same
+      CYW43439 but does not depend on this: a BLE-only build is valid and
       is reachable over USB-NCM.
+
+if NET_WIFI
+
+config NET_WIFI_STA
+    bool "Wi-Fi station"
+    default y
+    help
+      Station interface w0: scan, join, and DHCP. Networks live in
+      cfg/wifi.json. wifi.mode "sta" and "auto" need this. "both" also
+      needs the SoftAP option.
+
+config NET_WIFI_AP
+    bool "Wi-Fi SoftAP"
+    default y
+    help
+      SoftAP interface w1 at 192.168.4.1/24. wifi.mode "ap" needs this.
+      "auto" uses it as the fallback when the station is not associated.
+      "both" runs it beside the station and also needs the station option.
+
+endif
 
 config NET_USB_NCM
     bool "USB-NCM (Ethernet over the USB cable)"
@@ -57,8 +78,10 @@ config NET_HTTP_SERVER
     help
       The page on port 80 and the websocket at /ws (src/net/http.c and
       src/net/ws.c). The op table in src/api/ops.c stays in every image.
-      This server is one caller of it. On in every current RP2350 image.
-      A later target can leave it off.
+      This server is one caller of it. On in the RP2350 images and in the
+      Pico W images that install a module from the browser.
+      configs/picow_nohttp_defconfig leaves it off, and that image gives
+      the unused web volume to the PEX partition.
 
 config NET_HTTP_CLIENT
     bool "HTTP client (Lua http.start and PEX net.http)"

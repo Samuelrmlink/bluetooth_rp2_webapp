@@ -382,6 +382,46 @@ def _seed_pexcc(sd):
                 sd["dirs"].add("/".join(parts[:i]))
 
 
+# The firmware's built-in hostname. cfg/hostname.json replaces it.
+DEFAULT_HOSTNAME = "bluetooth-rp2-webapp"
+
+def hostname_label(name):
+    if not isinstance(name, str) or not name or len(name) > 63 or name[0] == "-":
+        return None
+    out = []
+    for c in name:
+        if "A" <= c <= "Z":
+            c = c.lower()
+        if not (("a" <= c <= "z") or ("0" <= c <= "9") or c == "-"):
+            return None
+        out.append(c)
+    label = "".join(out)
+    if not label or label[0] == "-":
+        return None
+    return label
+
+def _hostname_state():
+    raw = STATE["fs"].get("cfg/hostname.json") if "fs" in STATE else None
+    if raw:
+        try:
+            saved = json.loads(raw.decode()).get("name")
+        except (ValueError, AttributeError):
+            saved = None
+        label = hostname_label(saved) if isinstance(saved, str) else None
+        if label:
+            return label, "file"
+    return DEFAULT_HOSTNAME, "default"
+
+def mdns_hostname(p):
+    if "name" not in (p or {}):
+        name, source = _hostname_state()
+        return {"name": name, "fqdn": name + ".local", "source": source}
+    label = hostname_label(p.get("name"))
+    if not label:
+        raise ApiError("bad_request", "a hostname may contain only letters, digits and hyphens")
+    STATE["fs"]["cfg/hostname.json"] = json.dumps({"name": label}).encode()
+    return {"name": label, "fqdn": label + ".local", "source": "file", "staged": True}
+
 def reset_state():
     # Built aside and swapped in: a request served while a test resets must
     # see the old state or the new one, never a half-built one (a KeyError
@@ -665,10 +705,13 @@ class MockGateway:
             if "enabled" in p:
                 STATE["mdns_responder"] = bool(p["enabled"])
             return {"responder": bool(STATE.get("mdns_responder", True))}
+        if op == "mdns.hostname":
+            return mdns_hostname(p)
         if op == "mdns.status":
-            return {"hostname": "bluetooth-rp2-webapp", "fqdn": "bluetooth-rp2-webapp.local", "netifs": 2,
+            host, _source = _hostname_state()
+            return {"hostname": host, "fqdn": host + ".local", "netifs": 2,
                     "responder": bool(STATE.get("mdns_responder", True)),
-                    "services": [{"instance": "bluetooth-rp2-webapp", "type": "_http", "proto": "tcp",
+                    "services": [{"instance": host, "type": "_http", "proto": "tcp",
                                   "port": 80, "owner": -1, "txt": ["path=/"]}]}
         if op == "net.forwards":
             return {"rules": STATE.get("forwards", []), "udp_sessions": 0}

@@ -124,7 +124,12 @@ static void __not_in_flash_func(flash_job_run)(void *p) {
  * 45–400 ms an erase takes. The fallback below runs without the park (core1
  * never armed: the diag/test builds); it is not safe with a USB host
  * running and is only reached then. */
+/* main.c supplies the real one. A host tool that links fs.c gets this. */
+__attribute__((weak)) void btgw_boot_service(void) {}
+
 static void flash_do(flash_job_t *j) {
+    /* Between erases, not inside the RAM routine: XIP is down in there. */
+    btgw_boot_service();
     int rc = flash_safe_execute(flash_job_run, j, 2000);
     if (rc == PICO_OK) {
         return;

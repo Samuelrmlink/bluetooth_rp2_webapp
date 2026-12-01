@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "hardware/structs/watchdog.h"
+#include "util/scratch_layout.h"
 
 #define CRUMB_RING 16
 typedef struct {
@@ -31,7 +32,7 @@ typedef struct {
     uint32_t cfsr, hfsr, mmfar, bfar;
 } crumb_rec_t;
 
-#define CRUMB_REC   ((volatile crumb_rec_t *)0x20080100u)
+#define CRUMB_REC   ((volatile crumb_rec_t *)CRUMB_REC_ADDR)
 #define CRUMB_MAGIC 0xC5B0C5B0u
 
 static inline void crumb(uint32_t where) { watchdog_hw->scratch[0] = where; }

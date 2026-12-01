@@ -66,6 +66,7 @@
 
 #include "pico/time.h"
 #include "hardware/exception.h"
+#include "hardware/watchdog.h"
 #include "tusb.h"
 
 #include "net/cyw43_wait.h"
@@ -101,6 +102,7 @@ void __wrap_cyw43_await_background_or_timeout_us(uint32_t timeout_us) {
      * returns within timeout_us because time_reached() reads the free-running
      * timer, which keeps advancing regardless of any lost IRQ/SEV wake. USB is
      * pumped throughout so it never dies with the radio. */
+    watchdog_update();
     absolute_time_t t0 = get_absolute_time();
     tud_task();
     absolute_time_t t1 = get_absolute_time();

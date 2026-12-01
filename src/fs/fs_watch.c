@@ -24,6 +24,7 @@
 
 #include "api/api.h"
 #include "autoconf.h"
+#include "util/scratch_layout.h"
 #include "util/stackmark.h"
 
 #if CONFIG_SD
@@ -57,10 +58,10 @@ _Static_assert(sizeof(row_t) == 12, "stat row size is part of the RAM budget");
 /* 23 of the 32 stat paths live in scratch so the C heap can still satisfy
  * the radio's 4 KB boot allocation. The rest stay in BSS. */
 #define WATCH_SCRATCH_PATHS 23
-#define WATCH_PATH_AT 0x20080200u
+#define WATCH_PATH_AT WATCH_PATH_ADDR
 #define WATCH_PATH_BYTES (WATCH_PATH + 1)
 _Static_assert(WATCH_SCRATCH_PATHS < FS_STAT_MAX, "scratch paths");
-_Static_assert(WATCH_PATH_AT >= 0x20080200u, "paths overlap the PEX boot record");
+_Static_assert(WATCH_PATH_AT >= PEX_REC_ADDR + 64u, "paths overlap the PEX boot record");
 _Static_assert(WATCH_PATH_AT + WATCH_SCRATCH_PATHS * WATCH_PATH_BYTES <= STACKMARK_PAINT_FROM,
                "stat paths overlap the stack paint");
 

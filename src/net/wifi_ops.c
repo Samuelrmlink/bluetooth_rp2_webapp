@@ -42,6 +42,10 @@ static void op_wifi_status(const char *params, api_reply_fn reply, void *ctx, lo
 
 static void op_wifi_scan(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
+#if !CONFIG_NET_WIFI_STA
+    api_reply_err(reply, ctx, id, "not_built", "this image has no Wi-Fi station");
+    return;
+#endif
     bool started = wifi_scan_start();
     snprintf(buf, sizeof buf, "{\"started\":%s,\"scanning\":%s}",
              started ? "true" : "false", wifi_scanning() ? "true" : "false");
@@ -69,6 +73,11 @@ static void op_wifi_networks(const char *params, api_reply_fn reply, void *ctx, 
 }
 
 static void op_wifi_connect(const char *params, api_reply_fn reply, void *ctx, long id) {
+#if !CONFIG_NET_WIFI_STA
+    (void)params;
+    api_reply_err(reply, ctx, id, "not_built", "this image has no Wi-Fi station");
+    return;
+#endif
     char ssid[CFG_SSID_MAX + 1], psk[CFG_PSK_MAX + 1];
     if (!api_json_str(params, "ssid", ssid, sizeof ssid) || !ssid[0]) {
         api_reply_err(reply, ctx, id, "bad_request", "need \"ssid\"");
@@ -106,6 +115,13 @@ static void op_wifi_forget(const char *params, api_reply_fn reply, void *ctx, lo
 static void op_wifi_mode(const char *params, api_reply_fn reply, void *ctx, long id) {
     char mode[16];
     if (api_json_str(params, "mode", mode, sizeof mode)) {
+#if !(CONFIG_NET_WIFI_STA && CONFIG_NET_WIFI_AP)
+        if (!wifi_mode_built(mode)) {
+            api_reply_err(reply, ctx, id, "not_built",
+                          "this image did not build that Wi-Fi role");
+            return;
+        }
+#endif
         if (!cfg_set_mode(mode)) {
             api_reply_err(reply, ctx, id, "bad_request",
                           "mode must be one of auto, sta, ap, both, off");
@@ -124,6 +140,11 @@ static void op_wifi_mode(const char *params, api_reply_fn reply, void *ctx, long
 }
 
 static void op_wifi_ap(const char *params, api_reply_fn reply, void *ctx, long id) {
+#if !CONFIG_NET_WIFI_AP
+    (void)params;
+    api_reply_err(reply, ctx, id, "not_built", "this image has no SoftAP");
+    return;
+#endif
     char ssid[CFG_SSID_MAX + 1], psk[CFG_PSK_MAX + 1];
     if (api_json_str(params, "ssid", ssid, sizeof ssid)) {
         bool have_psk = api_json_str(params, "psk", psk, sizeof psk);

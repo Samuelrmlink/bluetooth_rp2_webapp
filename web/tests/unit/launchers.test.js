@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 const {
   appNames, cleanLabel, parseLabel, collate, validHref, normalizeLauncher,
-  createRegistry, loadFolderLaunchers, hrefFor,
+  createRegistry, loadFolderLaunchers, hrefFor, hostLaunchers, loadHostLaunchers,
 } = await import('../../js/launchers.js');
 
 test('launchers: folder names only, safe, in order', () => {
@@ -140,4 +140,26 @@ test('launchers: a missing apps directory is nothing; a failed listing is kept',
   assert.equal(failed.lfs, null);
   assert.equal(failed.sd[0].id, 'printer');
   assert.match(logs[0][1], /apps: busy/);
+});
+
+test('launchers: host apps become buttons, and a missing host API is an empty list', async () => {
+  assert.deepEqual(hostLaunchers({
+    ok: true,
+    apps: [
+      { id: 'printer', label: 'Printer', href: '/apps/printer/', source: 'embedded' },
+      { id: '../x', label: 'no', href: '/apps/x/' },
+      { id: 'gauge', href: 'https://evil.example' },
+    ],
+  }), [
+    { id: 'printer', label: 'Printer', href: '/apps/printer/', onClick: null, volume: 'host' },
+    { id: 'gauge', label: 'gauge', href: '/apps/gauge/', onClick: null, volume: 'host' },
+  ]);
+  const gone = await loadHostLaunchers({
+    fetchJson: async () => ({ ok: false, status: 404, error: 'not found' }),
+  });
+  assert.deepEqual(gone, []);
+  const kept = await loadHostLaunchers({
+    fetchJson: async () => { throw new Error('down'); },
+  });
+  assert.equal(kept, null);
 });

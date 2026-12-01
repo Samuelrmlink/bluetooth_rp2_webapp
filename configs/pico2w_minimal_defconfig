@@ -3,6 +3,7 @@
 # a module that will not build when you need it off.
 CONFIG_BOARD_PICO2_W=y
 # CONFIG_NET_WIFI is not set
+# Station and SoftAP (NET_WIFI_STA, NET_WIFI_AP) stay off with Wi-Fi.
 CONFIG_NET_USB_NCM=y
 CONFIG_NET_NCM_IP0=192
 CONFIG_NET_NCM_IP1=168

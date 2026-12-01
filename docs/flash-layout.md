@@ -168,3 +168,47 @@ failing writes, a pulled card, power cuts at eight points through the
 migration, two cuts in a row, and an unbought TBYB image. Its host tools
 `test/sim/lfs_tool.c` and `test/sim/sd_tool.c` read and write LittleFS and
 FAT/exFAT images with the firmware's own littlefs and FatFs.
+
+## Pico W (2 MB)
+
+`configs/picow_*_defconfig` does not use the 4 MB table. There is no
+RP2350 partition table. `picow_classic`, `picow_eth`, and `picow_nohttp`
+are one image: `boot2` and the embedded CYW43439 blob sit in the firmware
+region (`linker/pico_w_flash_region.ld`, 1024 KiB at `0x10000000`). The
+last 16 KiB is still BTstack's NVM. CMake picks the LittleFS/PEX split
+from `CONFIG_NET_HTTP_SERVER`:
+
+| | HTTP on | HTTP off (`picow_nohttp_defconfig`) |
+|---|---|---|
+| LittleFS | 752 KiB at `0x100000` | 256 KiB at `0x100000` |
+| PEX | 256 KiB at `0x1BC000` | 752 KiB at `0x140000` |
+
+The HTTP images need the larger volume for the web tree (about 386 KiB
+gzipped). One file is capped at 256 KiB with HTTP and 64 KiB without.
+`src/fs/fs.h` keeps the 4 MB numbers as the defaults; the Pico W build
+passes its own `FS_*` on the command line. `tools/run_tests.py` checks
+both splits against the linker script and a 2 MB total.
+
+### `picow_defconfig` slot pair
+
+`CONFIG_OTA_RP2040` replaces that single image with a second-stage
+bootloader and two static slots. The RP2040 cannot remap a slot onto
+`0x10000000`, so slot 0 is linked at `0x10008000` and slot 1 at
+`0x10098000`. `tools/build_rp2040_ota.sh` builds both. The Wi-Fi firmware
+is one shared blob, not a copy inside each image. LittleFS shrinks so the
+two slots fit. PEX stays 256 KiB at `0x1BC000`. BTstack NVM stays the last
+16 KiB.
+
+| Region | Offset | Size |
+|---|---|---|
+| Bootloader (`boot2` plus the selector; state in the last 8 KB) | `0x000000` | 32 KiB |
+| Slot 0 (last 4 KB is the trailer) | `0x008000` | 576 KiB |
+| Slot 1 (last 4 KB is the trailer) | `0x098000` | 576 KiB |
+| CYW43439 blob | `0x128000` | 256 KiB |
+| LittleFS | `0x168000` | 336 KiB |
+| PEX | `0x1BC000` | 256 KiB |
+| BTstack NVM | `0x1FC000` | 16 KiB |
+
+The first provision is `build-picow-slot0/btgw-provision.uf2`. It overlaps
+the old LittleFS, which used to start at `0x100000`. The other three Pico
+W defconfigs do not use this table.

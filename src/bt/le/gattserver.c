@@ -17,7 +17,7 @@
 #include "btstack.h"
 #include "bt/le/gattserver.h"
 #include "autoconf.h"
-#if CONFIG_BT_PERIPHERAL && CONFIG_OTA
+#if CONFIG_BT_PERIPHERAL && (CONFIG_OTA || CONFIG_OTA_RP2040)
 #include "ota/smp.h"
 #endif
 
@@ -28,7 +28,7 @@ static char s_device_name[32];
  * when bt.smp does. Writes land in att_write_cb only if the property bit
  * ATT_PROPERTY_DYNAMIC is set, so that bit is forced on for this UUID. */
 static uint16_t s_smp_value;
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
 static uint8_t s_smp_rsp[512];
 #endif
 
@@ -53,7 +53,7 @@ static uint16_t att_read_cb(hci_con_handle_t c, uint16_t handle, uint16_t off,
 static int att_write_cb(hci_con_handle_t c, uint16_t handle, uint16_t mode,
                         uint16_t off, uint8_t *buf, uint16_t sz) {
     (void)mode;
-#if CONFIG_BT_PERIPHERAL && CONFIG_OTA
+#if CONFIG_BT_PERIPHERAL && (CONFIG_OTA || CONFIG_OTA_RP2040)
     if (s_smp_value && handle == s_smp_value) {
         if (off != 0) { return ATT_ERROR_INVALID_OFFSET; }
         if (sz > sizeof s_smp_rsp) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }

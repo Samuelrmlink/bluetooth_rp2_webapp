@@ -107,7 +107,19 @@
       "kconfig": ["CONFIG_NET_MDNS"],
       "requires": ["ble"],
       "install": "js/windows/peers-feature.js",
-      "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peers-feature.js"]
+      "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peertrack.js", "js/windows/peers-feature.js"]
+    },
+    "name": {
+      "title": "Hostname (Settings -> Name)",
+      "needs": { "modules": ["mdns"] },
+      "kconfig": ["CONFIG_NET_MDNS"],
+      "files": ["js/settings/name.js"],
+      "sections": [{ "id": "sect-name", "module": "js/settings/name.js", "export": "NameSection" }]
+    },
+    "host-assets": {
+      "title": "Web assets the BTGW host serves (Settings -> Web assets); for a page the host serves, not a board",
+      "files": ["js/settings/assets.js"],
+      "sections": [{ "id": "sect-assets", "module": "js/settings/assets.js", "export": "AssetsSection" }]
     },
     "sd": {
       "title": "SD card",

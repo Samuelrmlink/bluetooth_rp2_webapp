@@ -2,7 +2,7 @@ menu "Radios"
 
 config RADIO_CYW43
     bool "CYW43439 radio (Pico W Wi-Fi and Bluetooth)"
-    default y if BOARD_PICO2_W
+    default y if BOARD_PICO2_W || BOARD_PICO_W
     help
       Links pico_cyw43_arch_lwip_poll and the USB-servicing wrap of
       cyw43_await_background_or_timeout_us. NET_WIFI and BT_LE on the Pico

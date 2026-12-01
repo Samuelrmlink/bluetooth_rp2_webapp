@@ -165,6 +165,52 @@ async function loadVolume(listDir, readText, dir, log, absent) {
 
 // lfs and sd are the new records for that volume, or null when that
 // listing failed and the caller should keep what it already showed.
+// Apps the BTGW host is serving from its own disk. A board that is serving
+// this page itself answers 404, which is an empty list. A failed request
+// leaves the buttons the caller already has.
+export function hostLaunchers(body) {
+  const apps = body && Array.isArray(body.apps) ? body.apps : [];
+  const out = [];
+  for (const app of apps) {
+    if (!app || typeof app.id !== 'string' || !APP_ID.test(app.id)) continue;
+    const href = validHref(app.href) ? app.href : hrefFor('lfs', app.id);
+    out.push({
+      id: app.id,
+      label: cleanLabel(app.label, app.id),
+      href,
+      onClick: null,
+      volume: 'host',
+    });
+  }
+  return out;
+}
+
+async function fetchHostApps(url) {
+  const res = await fetch(url, { cache: 'no-store' });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) return { ok: false, status: res.status, error: data?.error || `HTTP ${res.status}` };
+  return data && typeof data === 'object' ? data : { ok: false, status: res.status };
+}
+
+export async function loadHostLaunchers({ fetchJson = fetchHostApps } = {}) {
+  let body;
+  try {
+    body = await fetchJson('/api/host/apps');
+  } catch {
+    return null;
+  }
+  if (!body || body.ok === false) {
+    if (body?.status === 404) return [];
+    return null;
+  }
+  return hostLaunchers(body);
+}
+
 // absent(dir): true when the folder is known not to exist (fs.absentAtRoot).
 export async function loadFolderLaunchers({ listDir, readText, sd = false, log = () => {}, absent = null } = {}) {
   const lfs = await loadVolume(listDir, readText, 'apps', log, absent);

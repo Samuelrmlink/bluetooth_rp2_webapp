@@ -19,11 +19,46 @@ slot B at `0x0E8000`. Code in the running image sees its own slot at
 offset and reads it through the NOTRANSLATE alias (`src/ota/ota_slot.h`).
 
 An RP2040 has no such translation. XIP is a straight map: flash offset N
-executes at `0x10000000 + N`. Slot A and slot B are different addresses, so
-each slot needs an image linked for that slot. Copying the slot A image
-into slot B runs it at the wrong addresses. This tree's partition table is
-the RP2350 family (`rp2350-arm-s`) and the linker origin is the one shared
-window. It does not produce the two RP2040 slot images.
+executes at `0x10000000 + N`. Slot 0 and slot 1 are different addresses, so
+each slot needs an image linked for that slot. Copying one image into the
+other slot runs it at the wrong addresses. `CONFIG_OTA` stays the RP2350
+boot ROM (`partitions.json`, family `rp2350-arm-s`) and Pico W defconfigs
+leave it off. `CONFIG_OTA_RP2040` is a separate implementation, on
+`picow_defconfig` only, because the RP2040 has no address map and no
+RP2350 bootloader. The ESP32-C5 image is still the IDF project in
+`esp32c5/`, which swaps `ota_0` and `ota_1`.
+
+## RP2040 (`CONFIG_OTA_RP2040`)
+
+`tools/build_rp2040_ota.sh` configures `build-picow-slot0` and
+`build-picow-slot1` and packs `build-picow-slot0/btgw-provision.uf2`.
+The first install is that UF2. Dragging a slot UF2 alone does not replace
+the bootloader at the start of flash. The map, in `src/ota/rp2040_map.h`:
+
+| Region | Flash |
+|---|---|
+| Second stage (SDK `boot2` plus the selector) | 32 KB at `0x000000`. Code is capped at 24 KB. Two boot-record sectors occupy the last 8 KB. |
+| Slot 0, linked at `0x10008000` | 576 KB at `0x008000`. The last 4 KB is the trailer. |
+| Slot 1, linked at `0x10098000` | 576 KB at `0x098000`. Same trailer rule. |
+| Shared CYW43439 blob | 256 KB at `0x128000`. Not inside either image. |
+| LittleFS | 336 KB at `0x168000`. |
+| PEX | 256 KB at `0x1BC000`. |
+| BTstack NVM | 16 KB at `0x1FC000`. |
+
+`picow_classic`, `picow_eth`, and `picow_nohttp` do not set the symbol.
+They keep the single-image map in [docs/flash-layout.md](docs/flash-layout.md).
+
+The selector checks the trailer (magic, CRC, vectors, SHA-256) and does
+not check the ECDSA signature. The running image checks the signature
+before it writes the trailer. Upload does not change the boot record.
+`image state-write` without confirm arms a trial; `os reset` writes
+`pending` and `tries = 1`, then the selector decrements `tries` before the
+jump. `image state-write --confirm` makes the running slot the permanent
+one. A reboot before that confirm boots the previous slot. The SMP file
+for slot 1 is `btgw.bin` with the same 64-byte signature the RP2350
+release uses (`tools/ota_sign.py`). The factory image in the provision
+UF2 is already confirmed in slot 0. Installing it over an older single-image
+Pico W replaces the LittleFS that used to start at `0x100000`.
 
 The RP2350 ROM picks the slot whose image carries the **higher version number**
 (`pico_set_binary_version`), so **every update must have a larger version

@@ -28,7 +28,7 @@ extern const op_module_t op_module_wifi;
 #if CONFIG_NET_WIREGUARD
 extern const op_module_t op_module_wg;
 #endif
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
 extern const op_module_t op_module_ota;
 #endif
 #if CONFIG_NET_ETH_W5500
@@ -72,7 +72,7 @@ static const op_module_t *const modules[] = {
 #if CONFIG_NET_WIREGUARD
     &op_module_wg,
 #endif
-#if CONFIG_OTA
+#if CONFIG_OTA || CONFIG_OTA_RP2040
     &op_module_ota,
 #endif
 #if CONFIG_NET_ETH_W5500

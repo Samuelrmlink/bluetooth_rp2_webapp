@@ -31,8 +31,14 @@
  * nested call or parser level raises "C stack overflow" (once, so the error's
  * own handling can run); below HARD it is "error in error handling". */
 #if defined(__arm__)
+/* Offsets 0x500 and 0x900 into SCRATCH_X/Y. RP2040 banks start at 0x20040000. */
+#if PICO_RP2040
+#define LUAI_CSTACK_SOFT 0x20040900u
+#define LUAI_CSTACK_HARD 0x20040500u
+#else
 #define LUAI_CSTACK_SOFT 0x20080900u
 #define LUAI_CSTACK_HARD 0x20080500u
+#endif
 #endif
 
 #endif

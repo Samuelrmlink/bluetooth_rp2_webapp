@@ -30,7 +30,7 @@ import { readLayoutStore, writeLayoutStore, readPrefs, writePrefs } from './pref
 import { CORE_WINDOWS, WINDOW_ORDER, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions } from './extensions.js';
 import { startUiHost } from './uihost.js';
-import { createRegistry, loadFolderLaunchers, normalizeLauncher } from './launchers.js';
+import { createRegistry, loadFolderLaunchers, loadHostLaunchers, normalizeLauncher } from './launchers.js';
 import { CORE_SECTIONS, placeSection } from './settings/index.js';
 import { Features, needsMet } from './features.js';
 import { LazyWindow } from './lazywin.js';
@@ -472,10 +472,18 @@ class App {
       });
     } catch (e) {
       this.log('!', `launchers: ${e?.message || e}`);
-      return;
+      found = null;
+    }
+    let hostApps = null;
+    try {
+      hostApps = await loadHostLaunchers();
+    } catch (e) {
+      this.log('!', `launchers: ${e?.message || e}`);
     }
     if (gen !== this._scanGen) return;
-    for (const volume of ['lfs', 'sd']) {
+    found = found || {};
+    found.host = hostApps;
+    for (const volume of ['lfs', 'sd', 'host']) {
       const apps = found[volume];
       if (!apps) continue;
       for (const id of this._launchers.replaceVolume(volume, apps)) {
@@ -854,10 +862,11 @@ class App {
         setSd((s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
         this._gateWindows(s);
         info.textContent = s.firmware ? `firmware ${s.firmware}` : '';
-        this._scanLaunchers();
       } catch {
         info.textContent = '';
       }
+      // Host apps are on this machine. Scan them even when no board answered.
+      this._scanLaunchers();
       for (const [, w] of this.windows) {
         // A remote tool's socket is not this page's. Its own session tells it.
         if (w.win.ws && w.win.ws !== this.ws) continue;

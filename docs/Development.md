@@ -50,10 +50,25 @@ Shipped defconfigs:
 | `pico2w_sdspi_defconfig` | The same card on SPI |
 | `pico2w_classic_defconfig` | Wi-Fi, WireGuard, and Classic. No SD card and no NAP |
 | `pico2w_sd_classic_defconfig` | The SD image plus Classic. HTTPS and NAP stay off |
-| `pico2w_sd_classic_spp_defconfig` | The SD image plus Classic SPP, NAP, peripheral advertising, and HTTPS. Lua is off |
+| `pico2w_sd_classic_spp_defconfig` | Enables `NET_ETH_W5500`, `SD`, `NET_WIFI_STA`, `NET_WIFI_AP`, `BT_LE`, `BT_PERIPHERAL`, `BT_CLASSIC`, `BT_CLASSIC_NAP`, and HTTPS. Lua is off |
 | `pico2w_pexcc_defconfig` | The SD image, same unsigned-module default, used with the browser compiler |
 | `pico2w_minimal_defconfig` | BLE over USB-NCM. No Wi-Fi, no Lua, no OTA |
 | `pico2w_noanker_defconfig` | Wi-Fi and Lua, with the Anker codec left out. OTA is off, so unsigned PEX modules load |
+| `picow_defconfig` | Pico W. Wi-Fi, USB-NCM, mDNS, BLE, Classic RFCOMM, PEX, HTTP, and the RP2040 slot-pair OTA. No Lua, NAP, or Ethernet |
+| `picow_classic_defconfig` | The same radios without the slot-pair OTA. NAP stays off |
+| `picow_eth_defconfig` | `picow` plus the W5500 on SPI1 GP14/15/8, CS 13, INT 10, RST 11 |
+| `picow_nohttp_defconfig` | `picow` without the HTTP server. LittleFS 256 KiB, PEX partition 752 KiB |
+
+A Pico W image needs its own build directory. The defconfig selects `boards/pico_w.h`, and that header selects the RP2040. Do not pass `-DPICO_PLATFORM`.
+
+```sh
+cmake -S . -B build-picow -G Ninja -DAPP_DEFCONFIG=configs/picow_defconfig
+cmake --build build-picow -j
+```
+
+A module for that image is built on the host with `TARGETS m0p` and uploaded as `pex/<name>.m0p.pex`. The three HTTP images install it from the editor. The in-browser compiler emits `m33` only, and that file does not load on the RP2040. `picow_nohttp_defconfig` has no page and no websocket, so it cannot install from a browser. `picow_classic` and `picow_eth` keep a 752 KiB LittleFS and a 256 KiB PEX partition. `picow_defconfig` uses the slot map in [flash-layout.md](flash-layout.md), with a 336 KiB LittleFS.
+
+Those three also set the PEX pool and the lwIP heap to 16 KB, and the RP2040 HTTP server keeps four connections. The headless image has no connection table, so it keeps both at 32 KB. That is the room left on the 264 KB chip after BTstack, once cyw43's boot allocation still has a C heap.
 
 `stdio` over UART and over USB are both off. `pico_enable_stdio_rtt` is on, so logs come out of the SWD probe.
 

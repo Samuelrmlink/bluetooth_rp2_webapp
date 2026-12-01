@@ -1,0 +1,118 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'com.chaquo.python'
+}
+
+def repoRoot = rootProject.projectDir.parentFile.parentFile
+def generatedAssets = layout.buildDirectory.dir("generated/btgwAssets")
+
+android {
+    namespace 'com.btgw.host'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.btgw.host'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '0.1'
+        ndk {
+            abiFilters "arm64-v8a", "x86_64"
+        }
+    }
+
+    sourceSets {
+        main {
+            assets.srcDir(generatedAssets)
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+    buildTypes {
+        debug { }
+        release {
+            minifyEnabled false
+        }
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        buildPython "/usr/bin/python3"
+    }
+    sourceSets {
+        getByName("main") {
+            srcDir("src/main/python")
+        }
+    }
+}
+
+def stageWeb = tasks.register("stageWebAssets") {
+    def webDir = new File(repoRoot, "web")
+    def printerDir = new File(repoRoot.parentFile, "btgw_printer/web")
+    def outDir = generatedAssets.get().asFile
+    inputs.dir(webDir)
+    if (printerDir.isDirectory()) {
+        inputs.dir(printerDir)
+    }
+    outputs.dir(outDir)
+    doLast {
+        delete(outDir)
+        // The pages the browser loads. node_modules, tests and the dev server
+        // stay out of the APK.
+        copy {
+            from webDir
+            into new File(outDir, "www")
+            include "index.html"
+            include "css/**"
+            include "js/**"
+        }
+        if (new File(printerDir, "index.html").isFile()) {
+            def printerOut = new File(outDir, "apps/printer")
+            copy {
+                from printerDir
+                into printerOut
+            }
+            def manifest = new File(printerOut, "app.json")
+            if (!manifest.isFile()) {
+                manifest.text = '{"label":"Printer"}\n'
+            }
+        }
+        def md = java.security.MessageDigest.getInstance("SHA-256")
+        outDir.eachFileRecurse { f ->
+            if (f.isFile()) {
+                md.update(f.absolutePath.substring(outDir.absolutePath.length()).getBytes("UTF-8"))
+                md.update(String.valueOf(f.length()).getBytes("UTF-8"))
+            }
+        }
+        new File(outDir, "btgw-stamp.txt").text = md.digest().encodeHex().toString()
+    }
+}
+
+def syncPy = tasks.register("syncHostPython", Sync) {
+    from(new File(repoRoot, "host")) {
+        include "*.py"
+    }
+    into("src/main/python/host")
+}
+
+tasks.configureEach { t ->
+    if (t.name == "stageWebAssets" || t.name == "syncHostPython") {
+        return
+    }
+    if (t.name == "preBuild" || t.name.contains("Python") || t.name.endsWith("Assets")) {
+        t.dependsOn(stageWeb, syncPy)
+    }
+}
+
+dependencies {
+    implementation 'androidx.activity:activity:1.8.2'
+}

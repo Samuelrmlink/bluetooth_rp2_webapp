@@ -1,7 +1,9 @@
 /* Browse _btgw._tcp on each up interface, one lwIP search slot at a time.
  * The callback only updates the table. mdns_browse_poll, from the main loop,
- * rotates the interface every two seconds. A peer that is not refreshed
- * within 15 seconds drops out of mdns.peers. */
+ * rotates the interface every two seconds and is the only place that tells
+ * clients about a peer. A repeated answer for the same name and address set
+ * refreshes the timeout and sends nothing. A peer that is not refreshed
+ * within 15 seconds, or whose last address has aged out, drops out. */
 #include "net/mdns.h"
 
 #if CONFIG_NET_MDNS
@@ -10,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "api/api.h"
 #include "lwip/apps/mdns.h"
 #include "lwip/ip_addr.h"
 #include "lwip/netif.h"
@@ -17,16 +20,26 @@
 #include "pico/time.h"
 
 #define PEERS 8
+#define ADDRS 4
 #define DROP_MS 15000u
 
 typedef struct {
     bool used;
-    char name[64];
     char ip[16];
+    uint32_t seen;
+} addr_t;
+
+typedef struct {
+    bool used;
+    bool told;             /* an up has been sent; a later loss sends down */
+    bool down_pending;     /* goodbye or "this is us": emit down, then free */
+    char name[64];
+    addr_t addr[ADDRS];
     uint16_t port;
     char board[16];
     int assets;
     uint32_t seen;
+    char published[128];   /* sorted address set, port, board, assets */
 } peer_t;
 
 static peer_t peers[PEERS];
@@ -34,6 +47,7 @@ static u8_t req_id;
 static bool req_on;
 static int rot;
 static uint32_t next_ms;
+static bool flushing;
 
 static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
@@ -56,13 +70,133 @@ static bool our_name(const char *name) {
     return name && name[0] && h && h[0] && strcasecmp(name, h) == 0;
 }
 
+static int addr_count(const peer_t *s) {
+    int n = 0;
+    for (int i = 0; i < ADDRS; i++) { if (s->addr[i].used) { n++; } }
+    return n;
+}
+
+static const char *primary_ip(const peer_t *s) {
+    const addr_t *best = NULL;
+    for (int i = 0; i < ADDRS; i++) {
+        if (!s->addr[i].used) { continue; }
+        if (!best || (int32_t)(s->addr[i].seen - best->seen) > 0) { best = &s->addr[i]; }
+    }
+    return best ? best->ip : "";
+}
+
+/* Lexicographic, so a refresh that only changes which address was last
+ * heard does not look like a new set. */
+static void signature(const peer_t *s, char *dst, size_t cap) {
+    const char *ips[ADDRS];
+    int n = 0;
+    for (int i = 0; i < ADDRS; i++) {
+        if (s->addr[i].used) { ips[n++] = s->addr[i].ip; }
+    }
+    for (int i = 1; i < n; i++) {
+        const char *v = ips[i];
+        int j = i;
+        while (j > 0 && strcmp(ips[j - 1], v) > 0) { ips[j] = ips[j - 1]; j--; }
+        ips[j] = v;
+    }
+    size_t o = 0;
+    for (int i = 0; i < n && o + 1 < cap; i++) {
+        int w = snprintf(dst + o, cap - o, "%s%s", i ? "," : "", ips[i]);
+        if (w < 0 || (size_t)w >= cap - o) { dst[0] = 0; return; }
+        o += (size_t)w;
+    }
+    snprintf(dst + o, cap - o, "|%u|%s|%d", (unsigned)(s->port ? s->port : 80), s->board, s->assets);
+}
+
+static void ips_json(const peer_t *s, char *dst, size_t cap) {
+    int idx[ADDRS];
+    int n = 0;
+    for (int i = 0; i < ADDRS; i++) { if (s->addr[i].used) { idx[n++] = i; } }
+    for (int i = 1; i < n; i++) {
+        int v = idx[i];
+        int j = i;
+        while (j > 0 && (int32_t)(s->addr[idx[j - 1]].seen - s->addr[v].seen) < 0) {
+            idx[j] = idx[j - 1];
+            j--;
+        }
+        idx[j] = v;
+    }
+    size_t o = 0;
+    int w = snprintf(dst, cap, "[");
+    if (w < 0 || (size_t)w >= cap) { dst[0] = 0; return; }
+    o = (size_t)w;
+    for (int i = 0; i < n && o + 1 < cap; i++) {
+        w = snprintf(dst + o, cap - o, "%s\"%s\"", i ? "," : "", s->addr[idx[i]].ip);
+        if (w < 0 || (size_t)w >= cap - o) { dst[0] = 0; return; }
+        o += (size_t)w;
+    }
+    snprintf(dst + o, cap - o, "]");
+}
+
+static void emit_peer(peer_t *s, const char *event) {
+    char ips[96];
+    char body[384];
+    ips_json(s, ips, sizeof ips);
+    int n = snprintf(body, sizeof body,
+                     "{\"name\":\"%s\",\"event\":\"%s\",\"ips\":%s,\"ip\":\"%s\",\"port\":%u,"
+                     "\"board\":\"%s\",\"assets\":%d,\"age_ms\":%lu}",
+                     s->name, event, ips[0] ? ips : "[]", primary_ip(s),
+                     (unsigned)(s->port ? s->port : 80), s->board, s->assets,
+                     (unsigned long)(now_ms() - s->seen));
+    if (n > 0 && (size_t)n < sizeof body) { api_emit("mdns.peer", body); }
+    if (strcmp(event, "down") == 0) {
+        s->told = false;
+        s->published[0] = 0;
+    } else {
+        s->told = true;
+        signature(s, s->published, sizeof s->published);
+    }
+}
+
+static void peers_flush(uint32_t now) {
+    if (flushing) { return; }
+    flushing = true;
+    for (int i = 0; i < PEERS; i++) {
+        peer_t *s = &peers[i];
+        if (s->down_pending) {
+            if (s->told) { emit_peer(s, "down"); }
+            memset(s, 0, sizeof *s);
+            continue;
+        }
+        if (!s->used) { continue; }
+        bool dropped = false;
+        for (int a = 0; a < ADDRS; a++) {
+            if (!s->addr[a].used) { continue; }
+            if ((uint32_t)(now - s->addr[a].seen) > DROP_MS) {
+                s->addr[a].used = false;
+                dropped = true;
+            }
+        }
+        bool last_addr = dropped && addr_count(s) == 0;
+        bool quiet = (uint32_t)(now - s->seen) > DROP_MS;
+        if (last_addr || quiet) {
+            if (s->told) { emit_peer(s, "down"); }
+            memset(s, 0, sizeof *s);
+            continue;
+        }
+        char sig[128];
+        signature(s, sig, sizeof sig);
+        if (!s->told) { emit_peer(s, "up"); }
+        else if (strcmp(s->published, sig) != 0) { emit_peer(s, "update"); }
+    }
+    flushing = false;
+}
+
 static bool skip_us(peer_t *s) {
     if (!s) return true;
-    if ((s->ip[0] && ours(s->ip)) || (!s->ip[0] && our_name(s->name))) {
-        s->used = false;
-        return true;
+    bool self = addr_count(s) == 0 && our_name(s->name);
+    for (int i = 0; i < ADDRS && !self; i++) {
+        if (s->addr[i].used && ours(s->addr[i].ip)) { self = true; }
     }
-    return false;
+    if (!self) { return false; }
+    if (s->told) { s->down_pending = true; }
+    s->used = false;
+    return true;
 }
 
 static void label0(const u8_t *name, int len, char *dst, size_t cap) {
@@ -78,21 +212,52 @@ static peer_t *slot_for(const char *name) {
     if (!name[0]) return NULL;
     peer_t *free_s = NULL, *old = NULL;
     for (int i = 0; i < PEERS; i++) {
+        if (peers[i].down_pending) { continue; }
         if (peers[i].used && strcasecmp(peers[i].name, name) == 0) return &peers[i];
         if (!peers[i].used && !free_s) free_s = &peers[i];
         if (peers[i].used && (!old || (int32_t)(peers[i].seen - old->seen) < 0)) old = &peers[i];
     }
     peer_t *s = free_s ? free_s : old;
     if (!s) return NULL;
-    memset(s, 0, sizeof *s);
-    snprintf(s->name, sizeof s->name, "%s", name);
-    s->port = 80;
-    s->assets = -1;
-    s->used = true;
+    if (s->used && strcasecmp(s->name, name) != 0) {
+        /* The table is full. A name the client was told about still owes a
+         * down, so park that and refuse this answer rather than renaming
+         * the slot under them. A name never announced can be replaced. */
+        if (s->told) {
+            s->down_pending = true;
+            s->used = false;
+            return NULL;
+        }
+        s->used = false;
+    }
+    if (!s->used) {
+        memset(s, 0, sizeof *s);
+        snprintf(s->name, sizeof s->name, "%s", name);
+        s->port = 80;
+        s->assets = -1;
+        s->used = true;
+    }
     return s;
 }
 
 static void touch(peer_t *s) { if (s) s->seen = now_ms(); }
+
+static void note_addr(peer_t *s, const char *ip) {
+    if (!s || !ip || !ip[0]) { return; }
+    addr_t *have = NULL, *free_a = NULL, *old = NULL;
+    for (int i = 0; i < ADDRS; i++) {
+        if (s->addr[i].used && strcmp(s->addr[i].ip, ip) == 0) { have = &s->addr[i]; }
+        if (!s->addr[i].used && !free_a) { free_a = &s->addr[i]; }
+        if (s->addr[i].used && (!old || (int32_t)(s->addr[i].seen - old->seen) < 0)) { old = &s->addr[i]; }
+    }
+    addr_t *a = have ? have : (free_a ? free_a : old);
+    if (!a) { return; }
+    if (!have) {
+        snprintf(a->ip, sizeof a->ip, "%s", ip);
+        a->used = true;
+    }
+    a->seen = now_ms();
+}
 
 static void on_answer(struct mdns_answer *ans, const char *varpart, int varlen, int flags, void *arg) {
     (void)flags;
@@ -124,9 +289,11 @@ static void on_answer(struct mdns_answer *ans, const char *varpart, int varlen, 
     if (!s) return;
     touch(s);
     if (ans->info.type == DNS_RRTYPE_A && varlen >= 4) {
-        snprintf(s->ip, sizeof s->ip, "%u.%u.%u.%u",
+        char ip[16];
+        snprintf(ip, sizeof ip, "%u.%u.%u.%u",
                  (unsigned)(uint8_t)varpart[0], (unsigned)(uint8_t)varpart[1],
                  (unsigned)(uint8_t)varpart[2], (unsigned)(uint8_t)varpart[3]);
+        note_addr(s, ip);
     } else if (ans->info.type == DNS_RRTYPE_SRV && varlen >= 6) {
         s->port = (uint16_t)(((uint8_t)varpart[4] << 8) | (uint8_t)varpart[5]);
     } else if (ans->info.type == DNS_RRTYPE_TXT) {
@@ -167,6 +334,7 @@ static void search_next(void) {
 
 void mdns_browse_poll(void) {
     uint32_t now = now_ms();
+    peers_flush(now);
     if (next_ms && (int32_t)(now - next_ms) < 0) return;
     next_ms = now + 2000;
     search_next();
@@ -176,13 +344,14 @@ void mdns_browse_kick(void) { next_ms = 0; mdns_browse_poll(); }
 
 bool mdns_peer_endpoint(const char *name, char *ip, size_t ip_cap, uint16_t *port) {
     if (!name || !name[0] || !ip || ip_cap < 8) return false;
-    uint32_t now = now_ms();
+    peers_flush(now_ms());
     for (int i = 0; i < PEERS; i++) {
         peer_t *s = &peers[i];
-        if (!s->used || !s->ip[0] || strcasecmp(s->name, name) != 0) continue;
+        if (!s->used || strcasecmp(s->name, name) != 0) continue;
         if (skip_us(s)) return false;
-        if ((uint32_t)(now - s->seen) > DROP_MS) return false;
-        snprintf(ip, ip_cap, "%s", s->ip);
+        const char *p = primary_ip(s);
+        if (!p[0]) return false;
+        snprintf(ip, ip_cap, "%s", p);
         if (port) *port = s->port ? s->port : 80;
         return true;
     }
@@ -193,48 +362,103 @@ void mdns_peers_drop_name(const char *name) {
     if (!name || !name[0]) { return; }
     for (int i = 0; i < PEERS; i++) {
         if (peers[i].used && strcasecmp(peers[i].name, name) == 0) {
+            if (peers[i].told) { peers[i].down_pending = true; }
             peers[i].used = false;
         }
     }
 }
 
+static void fill_view(const peer_t *s, mdns_peer_view_t *out) {
+    int idx[ADDRS];
+    int n = 0;
+    for (int i = 0; i < ADDRS; i++) { if (s->addr[i].used) { idx[n++] = i; } }
+    for (int i = 1; i < n; i++) {
+        int v = idx[i];
+        int j = i;
+        while (j > 0 && (int32_t)(s->addr[idx[j - 1]].seen - s->addr[v].seen) < 0) {
+            idx[j] = idx[j - 1];
+            j--;
+        }
+        idx[j] = v;
+    }
+    memset(out, 0, sizeof *out);
+    out->name = s->name;
+    out->ip = primary_ip(s);
+    out->n_ips = n;
+    for (int i = 0; i < n && i < 4; i++) { out->ips[i] = s->addr[idx[i]].ip; }
+    out->port = s->port ? s->port : 80;
+    out->board = s->board;
+    out->assets = s->assets;
+    out->age_ms = now_ms() - s->seen;
+    out->self = ours(out->ip);
+}
+
 bool mdns_peer_at(int index, mdns_peer_view_t *out) {
     if (!out || index < 0) { return false; }
-    uint32_t now = now_ms();
+    peers_flush(now_ms());
     int n = 0;
     for (int i = 0; i < PEERS; i++) {
         peer_t *s = &peers[i];
         if (!s->used) { continue; }
-        if ((uint32_t)(now - s->seen) > DROP_MS) { s->used = false; continue; }
         if (skip_us(s)) { continue; }
         if (n++ != index) { continue; }
-        out->name = s->name;
-        out->ip = s->ip;
-        out->port = s->port ? s->port : 80;
-        out->board = s->board;
-        out->assets = s->assets;
-        out->age_ms = now - s->seen;
-        out->self = ours(s->ip);
+        fill_view(s, out);
         return true;
     }
     return false;
 }
 
+static peer_t *live_named(const char *name) {
+    if (!name || !name[0]) { return NULL; }
+    for (int i = 0; i < PEERS; i++) {
+        if (peers[i].used && strcasecmp(peers[i].name, name) == 0 && !skip_us(&peers[i])) {
+            return &peers[i];
+        }
+    }
+    return NULL;
+}
+
+static size_t write_peer(char *dst, size_t cap, const peer_t *s, const char *event) {
+    char ips[96];
+    ips_json(s, ips, sizeof ips);
+    const char *ip = primary_ip(s);
+    unsigned port = s->port ? s->port : 80;
+    unsigned long age = (unsigned long)(now_ms() - s->seen);
+    if (event) {
+        return (size_t)snprintf(dst, cap,
+                                "{\"name\":\"%s\",\"event\":\"%s\",\"ips\":%s,\"ip\":\"%s\",\"port\":%u,"
+                                "\"board\":\"%s\",\"assets\":%d,\"age_ms\":%lu}",
+                                s->name, event, ips[0] ? ips : "[]", ip, port, s->board, s->assets, age);
+    }
+    return (size_t)snprintf(dst, cap,
+                            "{\"name\":\"%s\",\"ip\":\"%s\",\"ips\":%s,\"port\":%u,\"board\":\"%s\","
+                            "\"assets\":%d,\"age_ms\":%lu,\"self\":%s}",
+                            s->name, ip, ips[0] ? ips : "[]", port, s->board, s->assets, age,
+                            ours(ip) ? "true" : "false");
+}
+
+size_t mdns_peer_one_json(const char *name, char *dst, size_t cap) {
+    if (!dst || cap < 8) { return 0; }
+    peers_flush(now_ms());
+    peer_t *s = live_named(name);
+    if (!s) { dst[0] = 0; return 0; }
+    size_t n = write_peer(dst, cap, s, "up");
+    if (n >= cap) { dst[0] = 0; return 0; }
+    return n;
+}
+
 size_t mdns_peers_json(char *dst, size_t cap) {
-    uint32_t now = now_ms();
+    peers_flush(now_ms());
     size_t n = (size_t)snprintf(dst, cap, "{\"peers\":[");
     bool first = true;
-    for (int i = 0; i < PEERS && n + 160 < cap; i++) {
+    for (int i = 0; i < PEERS; i++) {
         peer_t *s = &peers[i];
-        if (!s->used) continue;
-        uint32_t age = now - s->seen;
-        if (age > DROP_MS) { s->used = false; continue; }
-        if (skip_us(s)) continue;
-        n += (size_t)snprintf(dst + n, cap - n,
-                              "%s{\"name\":\"%s\",\"ip\":\"%s\",\"port\":%u,\"board\":\"%s\","
-                              "\"assets\":%d,\"age_ms\":%lu,\"self\":%s}",
-                              first ? "" : ",", s->name, s->ip, (unsigned)(s->port ? s->port : 80),
-                              s->board, s->assets, (unsigned long)age, ours(s->ip) ? "true" : "false");
+        if (!s->used || skip_us(s)) { continue; }
+        char one[320];
+        size_t w = write_peer(one, sizeof one, s, NULL);
+        if (w == 0 || w >= sizeof one) { continue; }
+        if (n + w + 2 >= cap) { break; }
+        n += (size_t)snprintf(dst + n, cap - n, "%s%s", first ? "" : ",", one);
         first = false;
     }
     n += (size_t)snprintf(dst + n, cap - n, "]}");

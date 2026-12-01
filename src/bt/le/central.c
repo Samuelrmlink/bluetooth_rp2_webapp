@@ -45,12 +45,14 @@ void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type
  * chr is the absolute index into the link's gattdb (-1 for link events). */
 void le_pex_event(int kind, const uint8_t *addr, int chr, const uint8_t *data, uint16_t len, int status)
     __attribute__((weak));
+#define LE_SUPERVISION_TIMEOUT_10MS 500u     /* 5 s */
 #define LE_PEX(...) do { if (le_pex_event) { le_pex_event(__VA_ARGS__); } } while (0)
-void le_on_disconnected(uint16_t con_handle);
+void le_on_disconnected(uint16_t con_handle, uint8_t reason);
 
 static btstack_packet_callback_registration_t adv_cb;
 static le_scan_filter_t s_filter;
 static bool s_scanning;
+static uint8_t s_connect_addr[BT_ADDR_LEN];   /* the connect in flight, for its timeout */
 static uint32_t s_scan_until_ms;
 static bool s_connecting;
 static uint32_t s_connect_deadline_ms;
@@ -144,6 +146,8 @@ static void merge_ad(bt_device_t *d, const uint8_t *data, uint8_t len) {
     }
 }
 
+static bool scan_emit_ok(const bt_device_t *d);
+
 static void on_advertisement(uint8_t *pkt) {
     bd_addr_t addr;
     gap_event_advertising_report_get_address(pkt, addr);
@@ -173,6 +177,13 @@ static void on_advertisement(uint8_t *pkt) {
     if (!passes_filter(d)) {
         return;
     }
+    /* One report per advertisement flooded every websocket. Emit the first
+     * sighting of a scan session, a change of name / services / connectable,
+     * or an RSSI step of 10 dB, and not an RSSI step more often than 2 s.
+     * scan.list still returns the registry, so a missed event can be queried. */
+    if (!scan_emit_ok(d)) {
+        return;
+    }
     /* static: with the raw payloads a device's JSON outgrew what this
      * callback path should put on core0's small stack. */
     static char json[768];
@@ -199,6 +210,112 @@ void le_central_init(void) {
     hci_add_event_handler(&adv_cb);
 }
 
+/* What the radio is doing, as opposed to s_scanning (what was asked for).
+ * The two differ while a connect or discovery holds the scan paused. */
+static bool s_scan_live;
+static uint32_t s_scan_gen;      /* counts scan sessions: one per le_scan_start */
+uint32_t le_scan_gen(void) { return s_scan_gen; }
+
+/* One report per advertisement flooded every websocket. Emit the first
+ * sighting of a scan session, a change of name / services / connectable,
+ * or an RSSI step of 10 dB, and not an RSSI step more often than 2 s.
+ * scan.list still returns the registry, so a missed event can be queried. */
+#define SCAN_EMIT_SLOTS 32
+typedef struct {
+    bool used;
+    uint8_t addr[6];
+    uint32_t gen;
+    uint32_t ms;
+    uint32_t fp;
+    int8_t rssi;
+} scan_emit_t;
+static scan_emit_t scan_emit[SCAN_EMIT_SLOTS];
+
+static uint32_t scan_fp(const bt_device_t *d) {
+    uint32_t h = 2166136261u;
+    for (const char *p = d->name; *p; p++) { h = (h ^ (uint8_t)*p) * 16777619u; }
+    h ^= d->connectable ? 1u : 0u;
+    h ^= (uint32_t)d->n_uuid16 << 8;
+    for (uint8_t i = 0; i < d->n_uuid16 && i < BT_UUIDS_MAX; i++) { h = (h ^ d->uuid16[i]) * 16777619u; }
+    h ^= d->mfg_len;
+    for (uint8_t i = 0; i < d->mfg_len && i < 4; i++) { h = (h ^ d->mfg[i]) * 16777619u; }
+    return h;
+}
+
+static bool scan_emit_ok(const bt_device_t *d) {
+    uint32_t gen = s_scan_gen;
+    uint32_t fp = scan_fp(d);
+    scan_emit_t *slot = NULL;
+    scan_emit_t *free_s = NULL;
+    scan_emit_t *old = NULL;
+    for (int i = 0; i < SCAN_EMIT_SLOTS; i++) {
+        scan_emit_t *s = &scan_emit[i];
+        if (s->used && memcmp(s->addr, d->addr, 6) == 0) { slot = s; break; }
+        if (!s->used && !free_s) { free_s = s; }
+        if (s->used && (!old || (int32_t)(s->ms - old->ms) < 0)) { old = s; }
+    }
+    if (!slot) { slot = free_s ? free_s : old; }
+    if (!slot) { return true; }
+    bool fresh = !slot->used || slot->gen != gen || memcmp(slot->addr, d->addr, 6) != 0;
+    int dr = (int)d->rssi - (int)slot->rssi;
+    if (dr < 0) { dr = -dr; }
+    bool rssi = !fresh && slot->fp == fp && dr >= 10 && (uint32_t)(d->last_seen_ms - slot->ms) >= 2000u;
+    bool ident = !fresh && slot->fp != fp;
+    if (!fresh && !rssi && !ident) { return false; }
+    slot->used = true;
+    memcpy(slot->addr, d->addr, 6);
+    slot->gen = gen;
+    slot->ms = d->last_seen_ms;
+    slot->fp = fp;
+    slot->rssi = d->rssi;
+    return true;
+}
+static uint8_t s_scan_duty;      /* SCAN_DUTY_* last given to the controller */
+static bool s_scan_active_set;   /* active flag last given to the controller */
+
+enum { SCAN_DUTY_FULL = 1, SCAN_DUTY_LOW = 2 };
+
+/* Scan timing in 0.625 ms units. With no link up the scan has the radio:
+ * window = interval. With a link up, a 30 ms window every 150 ms (20%)
+ * leaves the connection events, and WiFi, their airtime. */
+#define SCAN_FULL_INTERVAL 0x0030
+#define SCAN_FULL_WINDOW   0x0030
+#define SCAN_LOW_INTERVAL  0x00F0
+#define SCAN_LOW_WINDOW    0x0030
+
+static void scan_radio_off(void) {
+    if (s_scan_live) {
+        gap_stop_scan();
+        s_scan_live = false;
+    }
+}
+
+/* Bring the radio in line with s_scanning: paused while a link is coming
+ * up (or WiFi holds the radio), and at the duty the link count calls for.
+ * A change of duty or of the active flag restarts the scan. */
+static void scan_apply(void) {
+    bool want = s_scanning && !le_bringup_busy();
+#if CONFIG_NET_WIFI
+    if (want && (wifi_bt_hold() || wifi_scanning())) { want = false; }
+#endif
+    if (!want) { scan_radio_off(); return; }
+    uint8_t duty = le_link_count() > 0 ? SCAN_DUTY_LOW : SCAN_DUTY_FULL;
+    bool active = s_filter.active;
+    if (s_scan_live && duty == s_scan_duty && active == s_scan_active_set) { return; }
+    scan_radio_off();
+    /* Active scanning solicits SCAN_RSP, which is where most peripherals put
+     * the complete local name. A passive scan often sees no names at all. */
+    if (duty == SCAN_DUTY_LOW) {
+        gap_set_scan_parameters(active ? 1 : 0, SCAN_LOW_INTERVAL, SCAN_LOW_WINDOW);
+    } else {
+        gap_set_scan_parameters(active ? 1 : 0, SCAN_FULL_INTERVAL, SCAN_FULL_WINDOW);
+    }
+    gap_start_scan();
+    s_scan_live = true;
+    s_scan_duty = duty;
+    s_scan_active_set = active;
+}
+
 bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
 #if CONFIG_NET_WIFI
     /* Give WiFi the shared radio first (wifi_bt_hold), and never run a BLE
@@ -209,12 +326,16 @@ bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
     /* Reachable straight from a script (bt.scan) on a boot with no BTstack. */
     if (!bt_stack_up()) { return false; }
     s_filter = *f;
-    /* Active scanning solicits SCAN_RSP, which is where most peripherals put
-     * the complete local name. A passive scan often sees no names at all. */
-    gap_set_scan_parameters(f->active ? 1 : 0, 0x0030, 0x0030);
-    gap_start_scan();
+    /* Every start is a new session, also one that joins a running scan (the
+     * web Scanner or Lua while a module scans). A PEX module's claim is on
+     * the session it started, so it never ends a scan someone else asked for. */
+    s_scan_gen++;
     s_scanning = true;
     s_scan_until_ms = duration_ms ? now_ms() + duration_ms : 0;
+    /* During a connect or GATT discovery the scan is held paused: it is
+     * wanted (le_scanning() is true) but the radio is not scanning. The
+     * tick starts it once bring-up is over. */
+    scan_apply();
     return true;
 }
 
@@ -222,7 +343,7 @@ void le_scan_stop(void) {
     if (!s_scanning || !bt_stack_up()) {
         return;
     }
-    gap_stop_scan();
+    scan_radio_off();
     s_scanning = false;
     s_scan_until_ms = 0;
     api_emit("scan.done", "{\"reason\":\"stopped\"}");
@@ -249,15 +370,20 @@ void le_central_tick(void) {
          * every later connect is refused. */
         gap_connect_cancel();
         s_connecting = false;
-        api_emit("dev.connect_failed", "{\"reason\":\"timeout\"}");
-        LE_PEX(19, NULL, -1, NULL, 0, -1);
+        char ev[72];
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"timeout\"}", bd_addr_to_str(s_connect_addr));
+        printf("bt: connect to %s timed out (15 s, no answer)\n", bd_addr_to_str(s_connect_addr));
+        api_emit("dev.connect_failed", ev);
+        LE_PEX(19, s_connect_addr, -1, NULL, 0, -1);
     }
     if (s_scanning && s_scan_until_ms && (int32_t)(now_ms() - s_scan_until_ms) >= 0) {
-        gap_stop_scan();
+        scan_radio_off();
         s_scanning = false;
         s_scan_until_ms = 0;
         api_emit("scan.done", "{\"reason\":\"timeout\"}");
     }
+    /* Resume a paused scan once bring-up is over, and follow the link count. */
+    scan_apply();
 
     discovery_tick();
     op_tick();
@@ -423,7 +549,7 @@ int le_link_count(void) {
 int le_release_radio(const char *why) {
     if (!bt_stack_up()) { return 0; }
     if (s_scanning) {
-        gap_stop_scan();
+        scan_radio_off();
         s_scanning = false;
         s_scan_until_ms = 0;
         api_emit("scan.done", "{\"reason\":\"wifi\"}");
@@ -1012,7 +1138,7 @@ void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type
     start_discovery(l);
 }
 
-void le_on_disconnected(uint16_t con_handle) {
+void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
     le_link_t *l = link_by_handle(con_handle);
     bt_device_t *d = bt_registry_by_handle(con_handle);
     /* A Classic ACL drop, or a phone that connected to the peripheral, uses
@@ -1049,7 +1175,21 @@ void le_on_disconnected(uint16_t con_handle) {
         le_notify_flush(a);
     }
 #endif
-    emit_device_event("dev.disconnected", addr);
+    /* The HCI reason says who ended it: 0x08 the supervision timeout (the
+     * peer went silent), 0x13 the peer, 0x16 this side, 0x3e a link that
+     * never established. */
+    printf("bt: %s disconnected, reason 0x%02x\n", bd_addr_to_str(addr), reason);
+    {
+        bt_device_t *e = bt_registry_find(addr, BT_TRANSPORT_LE);
+        static char json[800];
+        int n = e ? bt_device_json(e, json, sizeof json - 24) : 0;
+        if (n <= 1 || n >= (int)sizeof json - 24 || json[n - 1] != '}') {
+            n = snprintf(json, sizeof json, "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\"}",
+                         addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+        }
+        snprintf(json + n - 1, sizeof json - (size_t)(n - 1), ",\"reason\":%u}", (unsigned)reason);
+        api_emit("dev.disconnected", json);
+    }
     LE_PEX(17, addr, -1, NULL, 0, 0);
 }
 
@@ -1067,13 +1207,20 @@ bool le_connect(const uint8_t *addr, uint8_t addr_type) {
     if (wifi_bt_hold()) { return false; }
 #endif
     /* Scanning and connecting at once is asking the controller to do two
-     * things with one radio; stop first. */
-    if (s_scanning) {
-        gap_stop_scan();
-        s_scanning = false;
-    }
+     * things with one radio. Pause the scan: it stays wanted, so a module
+     * does not start it again mid-discovery, and the tick resumes it (at the
+     * lower duty, as a link is then up) once bring-up is over. */
+    scan_radio_off();
     s_connecting = true;
+    memcpy(s_connect_addr, addr, BT_ADDR_LEN);
     s_connect_deadline_ms = now_ms() + 15000;
+    /* Android's link defaults, which is what the phone apps flash iTi units
+     * with: interval 30-50 ms, latency 0, supervision timeout 5 s. BTstack's
+     * own (10-30 ms, latency 4, 720 ms) dropped an NXP OTAP peer while it
+     * erased flash for an offered image. A peer may still ask for other
+     * values; BTstack accepts any in its default range. */
+    gap_set_connection_parameters(0x0060, 0x0030, 24, 40, 0,
+                                  LE_SUPERVISION_TIMEOUT_10MS, 0, 0);
     gap_connect((uint8_t *)addr, (bd_addr_type_t)addr_type);
     return true;
 }
@@ -1088,7 +1235,7 @@ bool le_disconnect(const uint8_t *addr) {
          * is gone (or never was). Tear it down here -- no event will. */
         printf("bt: %s: handle 0x%04x unknown to the controller; dropping the link\n",
                bd_addr_to_str((uint8_t *)addr), d->con_handle);
-        le_on_disconnected(d->con_handle);
+        le_on_disconnected(d->con_handle, ERROR_CODE_CONNECTION_TERMINATED_BY_LOCAL_HOST);
     }
     return true;
 }
@@ -1356,7 +1503,17 @@ static const char *op_kind_name(uint8_t kind) {
  * trust -- an out-of-range index read past the end of db.chr[]. */
 static int op_link_for(const uint8_t *addr, uint8_t chr_i, le_link_t **out) {
     bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
-    if (!d || !d->connected) { return -1; }
+    if (!d || !d->connected) {
+        /* Logged: a module told "not connected" while it believes the link
+         * is up needs to see which address it asked about. */
+        static uint32_t last;
+        if (now_ms() - last > 1000) {
+            last = now_ms();
+            printf("bt: op on %s refused: %s\n", bd_addr_to_str((uint8_t *)addr),
+                   d ? "not connected" : "not in the registry");
+        }
+        return -1;
+    }
     le_link_t *l = link_by_handle(d->con_handle);
     if (!l || !l->db.ready) { return -2; }
     if (chr_i >= l->db.n_chr) { return -2; }
