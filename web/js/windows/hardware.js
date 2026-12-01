@@ -2,12 +2,17 @@
 // bus scan -- the gateway's own GPIO, as opposed to the devices it talks to.
 // Logic (pin states, formatting) is hw.js, unit-tested; this renders.
 //
+// What to draw comes from io.caps (docs/io-caps.md): a section for each
+// peripheral the board reports, sized and labelled from the report. No chip
+// or board facts live here -- an image without io.caps gets a note, not a
+// guess.
+//
 // It polls, because the pin map and the ADC have no events. Only while the
 // window is on screen: the old Hardware page polled every five seconds
 // whether or not anyone was looking, which is twelve pointless round trips
 // a minute over a link that may be a Starlink tunnel.
 
-import { ADC_CHANNELS, pinClass, pinTitle, summarise, fmtVolts, fmtCelsius, fmtI2cResults, pioView, pioProgLine } from '../hw.js';
+import { adcRows, i2cForm, pinClass, pinTitle, summarise, fmtVolts, fmtCelsius, fmtI2cResults, pioView, pioProgLine } from '../hw.js';
 
 const POLL_MS = 5000;
 const PIO_COLORS = ['#4fd07f', '#7eb6ff', '#e0b45c', '#d07adf', '#5ec8c8', '#e07a62'];
@@ -20,6 +25,7 @@ export class HardwareWindow {
     this.selected = null;
     this._timer = 0;
 
+    this.caps = undefined;          // io.caps: undefined not asked yet, null not reported
     el.innerHTML = `
       <div class="pane-bar">
         <span class="dim h-sum"></span>
@@ -27,19 +33,22 @@ export class HardwareWindow {
         <button type="button" class="pane-btn h-refresh">Refresh</button>
       </div>
       <div class="hw-body">
-        <section><h4>Pins</h4><div class="hw-pins"></div><div class="hw-detail dim">Select a pin.</div></section>
-        <section><h4>PIO</h4><div class="hw-pio dim">…</div></section>
-        <section><h4>ADC</h4><div class="hw-adc kv-list"></div></section>
-        <section><h4>I2C scan</h4>
+        <div class="dim hw-note" hidden></div>
+        <section class="hw-s-pins" hidden><h4>Pins</h4><div class="hw-pins"></div><div class="hw-detail dim">Select a pin.</div></section>
+        <section class="hw-s-pio" hidden><h4>PIO</h4><div class="hw-pio dim">…</div></section>
+        <section class="hw-s-adc" hidden><h4>ADC</h4><div class="hw-adc kv-list"></div></section>
+        <section class="hw-s-i2c" hidden><h4>I2C scan</h4>
           <form class="hw-i2c-form">
-            <label>bus <input class="h-bus" type="number" value="0" min="0" max="1"></label>
-            <label>sda <input class="h-sda" type="number" value="4" min="0" max="29"></label>
-            <label>scl <input class="h-scl" type="number" value="5" min="0" max="29"></label>
+            <label>bus <input class="h-bus" type="number" min="0"></label>
+            <label>sda <input class="h-sda" type="number" min="0"></label>
+            <label>scl <input class="h-scl" type="number" min="0"></label>
             <button type="submit" class="pane-btn">Scan</button>
           </form>
           <div class="dim hw-i2c-note"></div><div class="hw-i2c"></div>
         </section>
       </div>`;
+    this._el = el;
+    this._note = el.querySelector('.hw-note');
     this._sum = el.querySelector('.h-sum');
     this._grid = el.querySelector('.hw-pins');
     this._detail = el.querySelector('.hw-detail');
@@ -63,13 +72,51 @@ export class HardwareWindow {
     this._timer = 0;
   }
 
-  onConnect() { if (this._timer) this.refresh(); }
+  // Another board, or the same one reflashed: ask again.
+  onConnect() {
+    this.caps = undefined;
+    if (this._timer) this.refresh();
+  }
 
-  refresh() {
+  async refresh() {
     if (!this.ws.connected) return;
-    this.refreshPins();
-    this.refreshAdc();
-    this.refreshPio();
+    if (this.caps === undefined) await this.loadCaps();
+    const c = this.caps;
+    if (!c) return;
+    if (c.gpio) this.refreshPins();
+    if (c.adc) this.refreshAdc();
+    if (c.pio) this.refreshPio();
+  }
+
+  // io.caps, once per connection. Each section is shown only when its key
+  // is in the report; the I2C form takes its ranges and defaults from it.
+  async loadCaps() {
+    let caps = null;
+    let why = '';
+    try {
+      caps = await this.ws.call('io.caps');
+    } catch (e) {
+      why = e.code === 'unknown_op' || /unknown_op/.test(e.message)
+        ? 'This firmware does not report its I/O (no io.caps); update it to use this window.'
+        : `io.caps: ${e.message}`;
+    }
+    this.caps = caps;
+    const show = (cls, on) => { this._el.querySelector(cls).hidden = !on; };
+    show('.hw-s-pins', !!caps?.gpio);
+    show('.hw-s-pio', !!caps?.pio);
+    show('.hw-s-adc', !!caps?.adc);
+    show('.hw-s-i2c', !!caps?.i2c);
+    this._note.hidden = !!caps;
+    this._note.textContent = why;
+    if (!caps) { this._sum.textContent = ''; return; }
+    const form = i2cForm(caps);
+    if (form) {
+      for (const k of ['bus', 'sda', 'scl']) {
+        this._f[k].max = String(form[k].max);
+        if (this._f[k].value === '') this._f[k].value = String(form[k].value);
+      }
+    }
+    this._sum.textContent = [caps.mcu, caps.board].filter(Boolean).join(' · ');
   }
 
   async refreshPins() {
@@ -80,7 +127,8 @@ export class HardwareWindow {
       return;
     }
     const s = summarise(this.pins);
-    this._sum.textContent = `${s.total} pins · ${s.free} free · ${s.claimed} claimed · ${s.reserved} reserved`;
+    const who = [this.caps?.mcu, this.caps?.board].filter(Boolean).join(' · ');
+    this._sum.textContent = `${who ? `${who} · ` : ''}${s.total} pins · ${s.free} free · ${s.claimed} claimed · ${s.reserved} reserved`;
     this._grid.replaceChildren(...this.pins.map((p) => {
       const b = document.createElement('button');
       b.type = 'button';
@@ -190,23 +238,23 @@ export class HardwareWindow {
 
   async refreshAdc() {
     const frag = document.createDocumentFragment();
-    for (const c of ADC_CHANNELS) {
+    for (const c of adcRows(this.caps)) {
       const k = document.createElement('div');
       k.className = 'k';
-      k.textContent = c.pin !== null ? `${c.label} (GPIO ${c.pin})` : c.label;
+      k.textContent = c.name;
       const v = document.createElement('div');
       v.className = 'v';
-      try {
-        const r = await this.ws.call('adc.read', { channel: c.ch });
-        v.textContent = c.ch === 4 ? `${fmtCelsius(r.celsius)}   ${fmtVolts(r.volts)}` : `${fmtVolts(r.volts)}   raw ${r.raw}`;
-      } catch (e) {
-        v.textContent = e.message;
-      }
-      if (c.note) {
-        const n = document.createElement('span');
-        n.className = 'dim';
-        n.textContent = `  ${c.note}`;
-        v.appendChild(n);
+      if (c.reserved) {
+        k.classList.add('dim');
+        v.className = 'v dim';
+        v.textContent = `reserved: ${c.reserved}`;
+      } else {
+        try {
+          const r = await this.ws.call('adc.read', { channel: c.ch });
+          v.textContent = c.temp ? `${fmtCelsius(r.celsius)}   ${fmtVolts(r.volts)}` : `${fmtVolts(r.volts)}   raw ${r.raw}`;
+        } catch (e) {
+          v.textContent = e.message;
+        }
       }
       frag.append(k, v);
     }

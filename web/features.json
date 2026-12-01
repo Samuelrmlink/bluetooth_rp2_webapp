@@ -1,0 +1,144 @@
+{
+  "//": [
+    "The web app's features: what each ships, the windows and Settings sections it",
+    "adds, and the firmware it is for. tools/make_pack.mjs builds one pack per feature",
+    "(core first, the rest loaded after the page is up); web/profiles/*.json choose",
+    "which features a device carries. The page reads this file too (unpacked: fetched;",
+    "packed: inlined), to know what windows exist before their code has arrived.",
+    "",
+    "needs     what the firmware must have for the feature to be useful: any listed",
+    "          sys.info module or transport. kconfig names the symbols behind them,",
+    "          for choosing features from a firmware build.",
+    "requires  features this one's modules import statically; loaded first.",
+    "install   a module whose install(app) runs once the feature has loaded.",
+    "windows   { id, title, group, module, export, needs? }: placed at once, filled in on load;",
+    "          with needs, offered only while the board's sys.info meets them.",
+    "sections  { id, module, export }: Settings sections, in the order of SECTION_ORDER.",
+    "files     globs under web/ (except: taken back out). Every js/ file is in exactly one."
+  ],
+  "features": {
+    "core": {
+      "title": "Shell",
+      "files": [
+        "js/app.js", "js/wsapi.js", "js/bus.js", "js/tiles.js", "js/layout.js", "js/keys.js",
+        "js/nav.js", "js/dropdown.js", "js/popover.js", "js/sheet.js", "js/splitter.js",
+        "js/draggable.js", "js/prefs.js", "js/toast.js", "js/clipboard.js", "js/fs.js", "js/fnv.js",
+        "js/gz.js", "js/launchers.js", "js/extensions.js", "js/uihost.js", "js/packurl.js",
+        "js/features.js", "js/lazywin.js", "js/scriptname.js", "js/hw.js", "js/editor/pexrun.js",
+        "js/modals/*.js", "js/controls/*.js", "js/xfer/*.js",
+        "js/windows/index.js", "js/windows/console.js", "js/windows/hardware.js",
+        "js/settings/index.js", "js/settings/common.js", "js/settings/caps.js",
+        "js/settings/ui.js", "js/settings/system.js", "js/settings/firmware.js", "js/settings/startup.js"
+      ],
+      "windows": [
+        { "id": "console", "title": "Console", "group": "Tools", "module": "js/windows/console.js", "export": "ConsoleWindow" },
+        { "id": "hardware", "title": "Hardware", "group": "Tools", "module": "js/windows/hardware.js", "export": "HardwareWindow",
+          "needs": { "modules": ["io"] } }
+      ],
+      "sections": [
+        { "id": "sect-ui", "module": "js/settings/ui.js", "export": "UiSection" },
+        { "id": "sect-firmware", "module": "js/settings/firmware.js", "export": "FirmwareSection" },
+        { "id": "sect-startup", "module": "js/settings/startup.js", "export": "StartupSection" },
+        { "id": "sect-system", "module": "js/settings/system.js", "export": "SystemSection" }
+      ]
+    },
+    "files": {
+      "title": "Editor",
+      "needs": { "modules": ["fs"] },
+      "files": ["js/windows/editor.js", "js/editor/*.js", "js/tar.js"],
+      "except": ["js/editor/pexrun.js", "js/editor/pexbuild.js", "js/editor/pexbuilddlg.js", "js/editor/pexcc_run.js",
+                 "js/editor/pexlink.js", "js/editor/pexmod.js", "js/editor/pexproj.js",
+                 "js/editor/wasi.js", "js/editor/sha256.js", "js/editor/drivermanifests.js"],
+      "windows": [
+        { "id": "editor", "title": "Editor", "group": "Tools", "module": "js/windows/editor.js", "export": "EditorWindow" }
+      ]
+    },
+    "lua": {
+      "title": "Lua",
+      "needs": { "modules": ["script", "lua"] },
+      "kconfig": ["CONFIG_LUA_ENABLE"],
+      "requires": ["files"],
+      "install": "js/lua/feature.js",
+      "files": ["js/lua/*.js"]
+    },
+    "pex": {
+      "title": "PEX build",
+      "needs": { "modules": ["pex"] },
+      "kconfig": ["CONFIG_PEX"],
+      "requires": ["files"],
+      "files": ["js/editor/pexbuild.js", "js/editor/pexbuilddlg.js", "js/editor/pexcc_run.js",
+                "js/editor/pexlink.js", "js/editor/pexmod.js", "js/editor/pexproj.js",
+                "js/editor/wasi.js", "js/editor/sha256.js", "js/editor/drivermanifests.js"]
+    },
+    "ble": {
+      "title": "Bluetooth",
+      "needs": { "modules": ["bt"], "transports": ["le", "classic", "bnep"] },
+      "kconfig": ["CONFIG_BT_LE"],
+      "install": "js/ble/feature.js",
+      "files": ["js/ble/*.js", "js/windows/scanner.js", "js/windows/gatt.js", "js/windows/gattevents.js",
+                "js/adparse.js", "js/gattdb.js", "js/gattfmt.js", "js/gattlog.js",
+                "js/pairing.js", "js/drivers.js", "js/settings/bluetooth.js", "js/settings/nap.js"],
+      "windows": [
+        { "id": "scanner", "title": "Scanner", "group": "Tools", "module": "js/windows/scanner.js", "export": "ScannerWindow" },
+        { "id": "gatt", "title": "GATT", "group": "Tools", "module": "js/windows/gatt.js", "export": "GattWindow" },
+        { "id": "gatt-events", "title": "GATT Events", "group": "Tools", "module": "js/windows/gattevents.js", "export": "GattEventsWindow" }
+      ],
+      "sections": [
+        { "id": "sect-bluetooth", "module": "js/settings/bluetooth.js", "export": "BluetoothSection" },
+        { "id": "sect-nap", "module": "js/settings/nap.js", "export": "NapSection" }
+      ]
+    },
+    "devices": {
+      "title": "Device windows",
+      "needs": { "modules": ["bt", "io"] },
+      "requires": ["ble"],
+      "install": "js/devices/feature.js",
+      "files": ["js/devices/*.js"]
+    },
+    "dev-anker": { "title": "Anker devices", "needs": { "modules": ["bt"] }, "requires": ["devices"],
+                   "files": ["js/devices/anker-pps/*", "js/devices/anker-scp/*"] },
+    "dev-pinecil": { "title": "Pinecil", "needs": { "modules": ["bt"] }, "requires": ["devices"],
+                     "files": ["js/devices/pinecil/*"] },
+    "dev-ws2812": { "title": "WS2812", "needs": { "modules": ["io"] }, "requires": ["devices"],
+                    "files": ["js/devices/ws2812/*"] },
+    "peers": {
+      "title": "Other boards",
+      "needs": { "modules": ["mdns"] },
+      "kconfig": ["CONFIG_NET_MDNS"],
+      "requires": ["ble"],
+      "install": "js/windows/peers-feature.js",
+      "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peers-feature.js"]
+    },
+    "sd": {
+      "title": "SD card",
+      "needs": { "modules": ["sd"] },
+      "kconfig": ["CONFIG_SD"],
+      "files": ["js/settings/sdcard.js", "js/settings/sd-format.js"],
+      "sections": [{ "id": "sect-sd", "module": "js/settings/sdcard.js", "export": "SdCardSection" }]
+    },
+    "wifi": {
+      "title": "Wi-Fi",
+      "needs": { "modules": ["wifi"] },
+      "kconfig": ["CONFIG_NET_WIFI"],
+      "files": ["js/settings/wifi.js"],
+      "sections": [{ "id": "sect-wifi", "module": "js/settings/wifi.js", "export": "WifiSection" }]
+    },
+    "ethernet": {
+      "title": "Ethernet and uplinks",
+      "needs": { "modules": ["eth", "uplink"] },
+      "kconfig": ["CONFIG_NET_ETH_W5500", "CONFIG_NET_UPLINK"],
+      "files": ["js/settings/ethernet.js", "js/settings/uplinks.js"],
+      "sections": [
+        { "id": "sect-ethernet", "module": "js/settings/ethernet.js", "export": "EthernetSection" },
+        { "id": "sect-uplinks", "module": "js/settings/uplinks.js", "export": "UplinksSection" }
+      ]
+    },
+    "wireguard": {
+      "title": "WireGuard",
+      "needs": { "modules": ["wg"] },
+      "kconfig": ["CONFIG_NET_WIREGUARD"],
+      "files": ["js/settings/wireguard.js"],
+      "sections": [{ "id": "sect-wireguard", "module": "js/settings/wireguard.js", "export": "WireguardSection" }]
+    }
+  }
+}

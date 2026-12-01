@@ -2,7 +2,7 @@
 // formats remembered per UUID, the shared events log, UUID display, keys,
 // MTU, and the events split in tabbed view.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const HRM = '7C:E9:13:60:1F:D8';      // overwritten below from the mock's list
 
@@ -62,6 +62,7 @@ test('Read shows the value in the remembered format, here and in GATT Events', a
   await expect(p.locator('.tp-val')).toHaveText('6d 6f 63 6b');
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await connectFirst(page);
   await row(page, '0.0').click();
   await panel(page, '0.0').getByRole('button', { name: 'Read' }).click();
@@ -184,6 +185,7 @@ test('tabbed view: an Events split with a resize handle and an axis switch', asy
   await expect(page.locator('.gatt-events-host')).toBeVisible();
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await page.evaluate(() => window.__btgwApp.show('gatt'));
   await expect(page.locator('.gatt-events-host')).toBeVisible();
   await expect(page.locator('.gatt-body')).toHaveAttribute('data-axis', 'y');

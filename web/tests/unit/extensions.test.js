@@ -23,6 +23,7 @@ test('extensions: each index.js registers; a broken one is reported and skipped'
   };
   let listed;
   const loaded = await loadExtensions(app, {
+    absent: async () => false,
     listDir: async (d) => { listed = d; return { ok: true, files: ['throws', 'noreg', 'good', 'missing'].map((name) => ({ name, dir: true })) }; },
     importModule: async (u) => { if (!mods[u]) throw new Error(`404 ${u}`); return mods[u]; },
   });
@@ -39,6 +40,7 @@ test('extensions: each index.js registers; a broken one is reported and skipped'
 test('extensions: no js/ext/ or no device means nothing, quietly', async () => {
   const logs = [];
   const loaded = await loadExtensions({ log: (...a) => logs.push(a) }, {
+    absent: async () => false,
     listDir: async () => ({ ok: false, error: 'not found', status: 404 }),
     importModule: async () => { throw new Error('must not import'); },
   });

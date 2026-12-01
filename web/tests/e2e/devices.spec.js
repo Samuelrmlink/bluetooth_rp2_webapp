@@ -10,14 +10,21 @@ test('discovered but not fetched; opened, fetched and live; closed, taken apart'
   const fetched = [];
   page.on('request', (r) => { if (/\/js\/devices\/[^/]+\/plugin\.(js|css)/.test(r.url())) fetched.push(r.url().replace(/^.*\/js\//, '')); });
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), CONTROLS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   const groups = await page.$$eval('#tiles .tile .pane-pick >> nth=0', (s) => [...s[0].querySelectorAll('optgroup')].map((g) => g.label));
   expect(groups).toContain('C1000');
   expect(fetched).toEqual([]);
 
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
   await expect(control(page, 'Battery').locator('.ctl-readout')).toHaveText('87 %');
-  expect(fetched.sort()).toEqual(['devices/anker-pps/plugin.css', 'devices/anker-pps/plugin.js']);
+  // Unpacked, the plugin is two requests. Packed (tools/make_pack.mjs), it is
+  // already in memory: no request, and its stylesheet is a blob: URL.
+  if (await page.evaluate(() => !!window.btgwPack)) {
+    expect(fetched).toEqual([]);
+    expect(await page.locator('link[data-plugin="anker-pps"]').getAttribute('href')).toMatch(/^blob:/);
+  } else {
+    expect(fetched.sort()).toEqual(['devices/anker-pps/plugin.css', 'devices/anker-pps/plugin.js']);
+  }
   await expect(page.locator('link[data-plugin="anker-pps"]')).toHaveCount(1);
 
   await page.evaluate((id) => {
@@ -30,7 +37,7 @@ test('discovered but not fetched; opened, fetched and live; closed, taken apart'
 
 test('a write is pending until the device confirms it', async ({ page }) => {
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), CONTROLS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
   const car = control(page, 'Car output');
   await expect(car.locator('.ctl-switch')).toHaveText('Off');
@@ -42,7 +49,7 @@ test('a write is pending until the device confirms it', async ({ page }) => {
 
 test('unverified and uncaptured setters are shown, disabled, with the reason', async ({ page }) => {
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), CONTROLS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
   await expect(control(page, 'AC frequency').locator('select')).toBeDisabled();
   await expect(control(page, 'AC frequency').locator('.ctl-note')).toContainText('payload not yet captured');
@@ -50,7 +57,7 @@ test('unverified and uncaptured setters are shown, disabled, with the reason', a
 
 test('AC timer: +1 h, +15 m, -15 m from the time left, a typed time, Cancel', async ({ page }) => {
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), CONTROLS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
   const t = control(page, 'AC timer');
   const box = t.locator('.ctl-timer');
@@ -86,7 +93,7 @@ test('AC timer: +1 h, +15 m, -15 m from the time left, a typed time, Cancel', as
 
 test('a countdown that runs out switches its output off (mock), and -15 m stops at 0', async ({ page }) => {
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), CONTROLS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
   const car = control(page, 'Car output').locator('.ctl-switch');
   const t = control(page, 'DC timer');
@@ -102,7 +109,7 @@ test('a countdown that runs out switches its output off (mock), and -15 m stops 
 
 test('AC charge limit writes watts and follows the device', async ({ page }) => {
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), CONTROLS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
   const c = control(page, 'AC charge limit');
   const box = c.locator('input');
@@ -122,7 +129,7 @@ test('AC charge limit writes watts and follows the device', async ({ page }) => 
 test('Telemetry: every field and what shows it; "Unclassified only" keeps the rest; binary as hex', async ({ page }) => {
   await ready(page);
   const id = CONTROLS.replace('.controls@', '.unclassified@');
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), id);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), id);
   await page.evaluate((x) => window.__btgwApp.show(x), id);
   const fields = page.locator('.dev-fields tbody tr td:first-child');
   const rowOf = (f) => page.locator('.dev-fields tbody tr').filter({ has: page.locator('td:first-child', { hasText: new RegExp(`^${f}$`) }) });
@@ -135,7 +142,7 @@ test('Telemetry: every field and what shows it; "Unclassified only" keeps the re
   await expect(fields.filter({ hasText: /^battery_pct$/ })).toHaveCount(0);
   await expect(fields.filter({ hasText: 'unknown_b1' })).toHaveCount(1);
   await page.reload();                                                                   // remembered
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), id);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), id);
   await page.evaluate((x) => window.__btgwApp.show(x), id);
   await expect(page.locator('.dev-only input')).toBeChecked();
   await expect(fields.filter({ hasText: /^battery_pct$/ })).toHaveCount(0);
@@ -144,7 +151,7 @@ test('Telemetry: every field and what shows it; "Unclassified only" keeps the re
 
 test('AC output asks before switching off, and a No sends nothing', async ({ page }) => {
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), CONTROLS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
   const ac = control(page, 'AC output').locator('.ctl-switch');
   await expect(ac).toHaveText('On');
@@ -169,7 +176,7 @@ test('Unclassified: Copy all puts the table, as shown, on the clipboard', async 
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await ready(page);
   const id = CONTROLS.replace('.controls@', '.unclassified@');
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), id);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), id);
   await page.evaluate((x) => window.__btgwApp.show(x), id);
   await expect(page.locator('.dev-fields tbody tr').first()).toBeVisible();
   await page.click('.dev-copy');
@@ -184,7 +191,7 @@ test('Unclassified: Copy all puts the table, as shown, on the clipboard', async 
 test('two devices at once: each its own windows and tabs, named in the picker', async ({ page }) => {
   const SCP = 'anker-scp.controls@7CE913601FD8';
   await ready(page);
-  await page.waitForFunction((ids) => ids.every((id) => window.__btgwApp.windows.has(id)), [CONTROLS, SCP]);
+  await page.waitForFunction((ids) => ids.every((id) => window.__btgwApp?.windows.has(id)), [CONTROLS, SCP]);
   const groups = await page.$$eval('#tiles .tile .pane-pick >> nth=0', (s) => [...s[0].querySelectorAll('optgroup')].map((g) => g.label));
   expect(groups).toEqual(expect.arrayContaining(['C1000', 'A2687']));
   await page.evaluate((id) => window.__btgwApp.show(id), SCP);
@@ -210,7 +217,7 @@ test('two devices at once: each its own windows and tabs, named in the picker', 
 test('A2687 Screensaver: a picture is cropped, sent in windows, and a resend is a cache hit', async ({ page }) => {
   const SS = 'anker-scp.screensaver@7CE913601FD8';
   await ready(page);
-  await page.waitForFunction((id) => window.__btgwApp.windows.has(id), SS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), SS);
   await page.evaluate((id) => window.__btgwApp.show(id), SS);
   const win = page.locator('.ss');
   await expect(win.locator('.ss-send')).toBeDisabled();
@@ -237,7 +244,7 @@ test('A2687 Screensaver: a picture is cropped, sent in windows, and a resend is 
 // opens it with the whole value in a wrapping box that copies on a tap.
 async function openUnclassified(page, controlsId) {
   const id = controlsId.replace('.controls@', '.unclassified@');
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), id);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), id);
   await page.evaluate((x) => window.__btgwApp.show(x), id);
   await expect(page.locator(`.pane-device .dev-fields tbody tr`).first()).toBeVisible();
 }
@@ -285,7 +292,7 @@ test('Unclassified: from the keyboard -- Space into the table, l to the value, E
 test('the A2687\'s Unclassified window has the same cell menu', async ({ page }) => {
   await ready(page);
   // (the mock registers the A2687 a moment after load)
-  const handle = await page.waitForFunction(() => [...window.__btgwApp.windows.entries()]
+  const handle = await page.waitForFunction(() => [...(window.__btgwApp?.windows.entries() ?? [])]
     .find(([k, w]) => /unclassified@/.test(k) && /^A2687 · /.test(w.def.title || ''))?.[0]);
   const id = await handle.jsonValue();
   await page.evaluate((x) => window.__btgwApp.show(x), id);
@@ -297,7 +304,7 @@ test('the A2687\'s Unclassified window has the same cell menu', async ({ page })
 // --- the device windows from the keyboard alone ---------------------------------
 const A2687 = 'anker-scp.controls@7CE913601FD8';
 async function focusWindow(page, id) {
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), id);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), id);
   await page.evaluate((x) => window.__btgwApp.show(x), id);
   await page.locator('#tiles .tile[data-active]').focus();       // as Alt+HJKL leaves it
 }
@@ -367,7 +374,7 @@ test('the Screensaver window: j reaches its controls', async ({ page }) => {
 test('Telemetry columns, as every table\'s: drag to reorder, drag the edge to resize, Columns hides one', async ({ page }) => {
   await ready(page);
   const id = CONTROLS.replace('.controls@', '.unclassified@');
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), id);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), id);
   await page.evaluate((x) => window.__btgwApp.show(x), id);
   const heads = () => page.locator('.dev-fields thead th').evaluateAll((ths) => ths.map((t) => t.textContent.trim()).filter(Boolean));
   expect((await heads()).slice(0, 4)).toEqual(['Field', 'Value', 'Shown as', 'Changed']);

@@ -1,20 +1,20 @@
-// The built-in windows. Device windows are not listed here: they come and go
-// with devices (devices/host.js).
+// The core windows: every build has them, so they are built at once. The
+// others are listed in web/features.json under their feature and placed as
+// LazyWindows until that feature loads (js/features.js, js/lazywin.js).
+// Device windows come and go with devices (devices/host.js).
 import { ConsoleWindow } from './console.js';
-import { ScannerWindow } from './scanner.js';
-import { GattWindow } from './gatt.js';
-import { GattEventsWindow } from './gattevents.js';
 import { HardwareWindow } from './hardware.js';
-import { EditorWindow } from './editor.js';
 
-export const BUILTIN_WINDOWS = [
-  { id: 'editor', title: 'Editor', group: 'Tools', create: EditorWindow },
-  { id: 'scanner', title: 'Scanner', group: 'Tools', create: ScannerWindow },
-  { id: 'gatt', title: 'GATT', group: 'Tools', create: GattWindow },
-  { id: 'gatt-events', title: 'GATT Events', group: 'Tools', create: GattEventsWindow },
+export const CORE_WINDOWS = [
   { id: 'console', title: 'Console', group: 'Tools', create: ConsoleWindow },
-  { id: 'hardware', title: 'Hardware', group: 'Tools', create: HardwareWindow },
+  // needs: offered only while sys.info lists the io module (docs/io-caps.md)
+  { id: 'hardware', title: 'Hardware', group: 'Tools', create: HardwareWindow, needs: { modules: ['io'] } },
 ];
 
-// First visit: the editor beside the scanner over the console.
+// Where the Tools windows sit in the pickers, whichever feature brings them.
+export const WINDOW_ORDER = ['editor', 'scanner', 'gatt', 'gatt-events', 'console', 'hardware'];
+
+// First visit: the editor beside the scanner over the console. A window this
+// build lacks leaves its tile empty (tiles.js), so the tree is only kept
+// where every window in it exists; otherwise the first window the build has.
 export const DEFAULT_TREE = ['row', 0.6, 'editor', ['col', 0.55, 'scanner', 'console']];

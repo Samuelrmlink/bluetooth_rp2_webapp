@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Bluetooth Gateway</title>
+<!-- Inline, so the browser does not ask the device for /favicon.ico (a 404 on every first load). -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23246'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="css/shell.css">
 <link rel="stylesheet" href="css/app.css">
 <!-- Most of what is on screen is addresses, UUIDs, hex and Lua: detectors
@@ -47,6 +49,10 @@
   <span id="conn-status" class="disconnected">Disconnected</span>
   <span id="conn-info" translate="no"></span>
   <nav id="launchers" translate="no" aria-label="Apps"></nav>
+  <!-- The features still loading after the page is up (js/features.js). -->
+  <div id="feature-progress" role="progressbar" aria-label="Loading features" hidden>
+    <span class="fp-text"></span><span class="fp-bar"><span class="fp-fill"></span></span>
+  </div>
   <span class="spacer"></span>
   <button id="jobs-btn" class="tool-btn jobs-btn" type="button" hidden
           title="Operations" aria-label="Operations">

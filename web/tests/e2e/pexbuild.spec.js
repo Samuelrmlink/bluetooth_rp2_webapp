@@ -201,7 +201,7 @@ test('Build and run asks before installing the flash target', async ({ page }) =
   await expect(log).toContainText('Installed blink.', { timeout: 180000 });
   await expect(log).toContainText('Started blink.');
   const listed = await page.evaluate(async () => window.__btgwApp.ws.call('pex.list'));
-  expect(listed.modules).toContainEqual({ name: 'blink', state: 'running' });
+  expect(listed.modules).toContainEqual(expect.objectContaining({ name: 'blink', state: 'running' }));
   const internal = await page.evaluate(async () => {
     const r = await fetch('/api/fs/pex/blink.m33.pex');
     return r.status;

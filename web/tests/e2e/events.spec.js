@@ -1,7 +1,7 @@
 // GATT Events: the Scanner's table behaviour (resize, reorder, Columns,
 // keyboard cells, the cell menu) plus search with n / Shift+N.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const rows = (page) => page.locator('.ge-table tbody tr');
 const heads = (page) => page.$$eval('.ge-table thead th[data-key]', (t) => t.map((x) => x.dataset.key));
@@ -74,6 +74,7 @@ test('Columns dialog: optional columns, remembered', async ({ page }) => {
   await page.keyboard.press('Escape');
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await page.evaluate(() => window.__btgwApp.show('gatt-events'));
   await expect(col(page, 'hex')).toHaveCount(1);
   await expect(col(page, 'dev')).toHaveCount(0);

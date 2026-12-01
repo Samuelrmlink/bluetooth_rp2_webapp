@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { highlightLua, highlightJson, highlight, languageOf } from '../../js/editor/highlight.js';
+import { highlightJson, highlight, languageOf } from '../../js/editor/highlight.js';
+import { highlightLua } from '../../js/lua/highlight.js';
 
 // The text a highlighter produces must be the text it was given: every
 // character, once, in order. Anything else and the <pre> under the

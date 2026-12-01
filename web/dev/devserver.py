@@ -383,28 +383,34 @@ def _seed_pexcc(sd):
 
 
 def reset_state():
-    STATE.clear()
-    STATE["fs"] = _seed_fs()
+    # Built aside and swapped in: a request served while a test resets must
+    # see the old state or the new one, never a half-built one (a KeyError
+    # and a 500 on /api/fs).
+    new = {}
+    new["fs"] = _seed_fs()
     # The flag name "anker" stands in for the running PEX module. Telemetry
     # is published while it is set. It is not a Lua file in the tree.
-    STATE["scripts"] = {"anker": {"running": True, "draft": None, "tier": "committed",
+    new["scripts"] = {"anker": {"running": True, "draft": None, "tier": "committed",
                                   "hash": fnv1a(b"pex-anker")}}
-    STATE["modules"] = {}
-    STATE["c1000"] = dict(C1000_BASE)
-    STATE["a2687"] = json.loads(json.dumps(A2687_BASE))
-    STATE["drafts"] = {}
-    STATE["pex"] = {}          # name -> {state}
-    STATE["eth"] = json.loads(json.dumps(ETH_BASE))
-    STATE["wifi"] = {"driver": True, "mode": "sta", "want": "auto", "ssid": "bench", "ip": "192.168.1.50",
+    new["modules"] = {}
+    new["c1000"] = dict(C1000_BASE)
+    new["a2687"] = json.loads(json.dumps(A2687_BASE))
+    new["drafts"] = {}
+    new["pex"] = {}          # name -> {state}
+    new["eth"] = json.loads(json.dumps(ETH_BASE))
+    new["wifi"] = {"driver": True, "mode": "sta", "want": "auto", "ssid": "bench", "ip": "192.168.1.50",
                      "ap": False, "ap_ssid": "BTGW-Setup", "ap_psk": "", "error": "", "coex": "window",
                      "last_join_ms": 4200, "last_join_links": 1}
-    STATE["uplink"] = json.loads(json.dumps(UPLINK_BASE))
-    STATE["sd"] = {"state": "ok", "fs": "fat32", "files": {"logs/2026-10-01.csv": b"t,v\n0,1\n", "readme.txt": b"on the card\n"},
+    new["uplink"] = json.loads(json.dumps(UPLINK_BASE))
+    new["sd"] = {"state": "ok", "fs": "fat32", "files": {"logs/2026-10-01.csv": b"t,v\n0,1\n", "readme.txt": b"on the card\n"},
                    "dirs": {"logs", "empty"},
                    "format": {"available": True, "state": "idle", "phase": "", "done": 0, "total": 0, "fs": "", "cluster": 0, "error": ""},
                    "bench": {"state": "idle", "mb": 0, "chunk": 4096, "done_kb": 0, "write_kBps": 0, "read_kBps": 0,
                              "card_busy_max_us": 0, "error": ""}}
-    _seed_pexcc(STATE["sd"])
+    _seed_pexcc(new["sd"])
+    STATE.update(new)
+    for k in [k for k in STATE if k not in new]:
+        del STATE[k]
     MOCK_VALUES.clear(); MOCK_VALUES.update(MOCK_VALUES_BASE)
 reset_state()
 
@@ -462,9 +468,12 @@ class MockGateway:
 
     def op(self, op, p):
         if op == "sys.info":
+            if BOARD:   # --board: another board's sys.info shape (no SD, no Lua, ...)
+                return {"firmware": "bluetooth_rp2_webapp (mock)", "uptime_ms": int(time.time() * 1000) % 10**7,
+                        "clients": 1, **BOARD}
             return {"firmware": "bluetooth_rp2_webapp (mock)", "uptime_ms": int(time.time() * 1000) % 10**7,
                     "transports": ["le"], "clients": 1,
-                    "modules": ["sys", "bt", "lua", "io", "wifi", "wg", "ota", "eth", "uplink", "mdns", "net"]
+                    "modules": ["sys", "bt", "lua", "io", "wifi", "wg", "ota", "eth", "uplink", "mdns", "net", "pex", "fs"]
                     + (["sd"] if STATE["sd"].get("module", True) else [])}
         if op == "bt.state":
             return {"ready": True, "address": "2C:CF:67:C7:DB:56", "max_links": 4}
@@ -676,6 +685,9 @@ class MockGateway:
             return STATE["eth"]
         if op == "test.answers":
             return {"answers": STATE.get("answers", [])}
+        if op in ("io.caps", "pins.map", "pins.release", "adc.read", "gpio.get", "gpio.set", "i2c.scan") \
+                or (op == "pio.status" and "pio" not in _io_caps()):
+            return _io_op(op, p)
         if op == "pio.status":
             return {"blocks": [
                 {"pio": 0, "gpio_base": 0, "instr_used": 28, "instr_free": 4,
@@ -690,6 +702,10 @@ class MockGateway:
                      {"owner": "sd", "offset": 6, "length": 11, "origin": -1, "sm": 4, "irq": 0, "prot": 1},
                  ]},
             ]}
+        if op == "test.static_log":   # mock only: static paths asked for since the last clear
+            log = list(STATS["static"])
+            if p.get("clear"): STATS["static"].clear()
+            return {"paths": log}
         if op.startswith("pex."):
             return self._pex_op(op, p)
         if (op.startswith("script.") and op not in ("script.heap", "script.arena", "script.vm_restart")) \
@@ -703,7 +719,9 @@ class MockGateway:
         mods = STATE.setdefault("pex", {})
         if op == "pex.list":
             return {"arch": "m33", "policy": "signed-only",
-                    "modules": [{"name": n, "state": s["state"]} for n, s in mods.items()]}
+                    "pool": {"size": 73728, "free": 70200, "largest": 69200, "configured_kb": 72, "static": False},
+                    "modules": [{"name": n, "state": s["state"], "version": "0.1.0", "model": "reloc",
+                                 "xip": bool(s.get("xip", False)), "code": 180, "rw": 4} for n, s in mods.items()]}
         if op == "pex.info":
             s = mods.get(name)
             if not s:
@@ -931,6 +949,82 @@ def ws_recv(sock):
     if (h[0] & 0x0F) == 0x8: return None      # close
     return data.decode(errors="replace")
 
+STATIC = None
+STATS = {"static": []}
+# --board esp32c6: what that board's sys.info says (as reported on hardware).
+BOARDS = {
+    "esp32c6": {"board": "esp32c6", "modules": ["fs", "wifi", "pex", "ota", "launch", "io"], "transports": ["wifi"]},
+    "esp32c5-ble": {"board": "esp32c5", "modules": ["fs", "wifi", "pex", "ota", "launch", "bt", "scan"], "transports": ["wifi", "le"]},
+}
+BOARD = None
+
+# io.caps per board (docs/io-caps.md), and the pins each board keeps.
+IO_CAPS = {
+    None: {"mcu": "rp2350a", "board": "pico2_w",
+           "gpio": {"count": 30, "ops": ["get", "set"]},
+           "adc": {"bits": 12, "vref": 3.3, "channels": [
+               {"ch": 0, "pin": 26, "label": "ADC0"}, {"ch": 1, "pin": 27, "label": "ADC1"},
+               {"ch": 2, "pin": 28, "label": "ADC2"}, {"ch": 3, "pin": 29, "label": "ADC3", "reserved": "cyw43"},
+               {"ch": 4, "pin": None, "label": "temp", "temp": True}]},
+           "pio": {"blocks": 3, "sm": 4, "instr": 32},
+           "i2c": {"buses": 2, "default": {"bus": 0, "sda": 4, "scl": 5}},
+           "spi": {"buses": 2}, "uart": {"count": 2}, "pwm": {"channels": 24}},
+    "esp32c6": {"mcu": "esp32c6", "board": "xiao-c6",
+                "gpio": {"count": 31, "ops": ["get", "set"]},
+                "adc": {"bits": 12, "vref": 3.3, "channels": [
+                    {"ch": c, "pin": c, "label": f"ADC{c}", **({"reserved": "rf-switch"} if c == 3 else {})} for c in range(7)]
+                    + [{"ch": 7, "pin": None, "label": "temp", "temp": True}]},
+                "i2c": {"buses": 1, "default": {"bus": 0, "sda": 22, "scl": 23}},
+                "uart": {"count": 2}, "pwm": {"channels": 6}},
+}
+IO_KEPT = {
+    None: {23: "cyw43", 24: "cyw43", 25: "cyw43", 29: "cyw43"},
+    "esp32c6": {3: "rf-switch", 12: "usb", 13: "usb", 24: "flash", 25: "flash", 26: "flash", 27: "flash",
+                28: "flash", 29: "flash", 30: "flash", 14: "rf-switch"},
+}
+
+
+def _board_key():
+    return BOARD.get("board") if BOARD else None
+
+
+def _io_caps():
+    return IO_CAPS.get(_board_key(), {})
+
+
+def _io_op(op, p):
+    caps = _io_caps()
+    if not caps or (op == "pio.status"):
+        raise ApiError("unknown_op", op)
+    if op == "io.caps":
+        return caps
+    kept = IO_KEPT.get(_board_key(), {})
+    if op == "pins.map":
+        return {"pins": [{"pin": i, "state": "reserved", "owner": kept[i]} if i in kept
+                         else {"pin": i, "state": "free"} for i in range(caps["gpio"]["count"])]}
+    if op == "pins.release":
+        return {}
+    if op in ("gpio.get", "gpio.set"):
+        pin = int(p.get("pin", -1))
+        if not 0 <= pin < caps["gpio"]["count"]:
+            raise ApiError("bad_request", "no such pin")
+        if pin in kept:
+            raise ApiError("reserved", kept[pin])
+        return {"pin": pin, "value": False} if op == "gpio.get" else {}
+    if op == "adc.read":
+        ch = next((c for c in caps["adc"]["channels"] if c["ch"] == p.get("channel")), None)
+        if not ch:
+            raise ApiError("bad_request", "no such channel")
+        if ch.get("reserved"):
+            raise ApiError("reserved", ch["reserved"])
+        if ch.get("temp"):
+            return {"channel": ch["ch"], "raw": 876, "volts": 0.706, "celsius": 27.4}
+        return {"channel": ch["ch"], "raw": 1234 + ch["ch"], "volts": round((1234 + ch["ch"]) * 3.3 / 4095, 3)}
+    if op == "i2c.scan":
+        return {"bus": int(p.get("id", 0)), "sda": int(p.get("sda", 0)), "scl": int(p.get("scl", 0)), "found": [0x3C]}
+    raise ApiError("unknown_op", op)
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw): super().__init__(*a, directory=WEB, **kw)
     def log_message(self, fmt, *args):
@@ -953,7 +1047,35 @@ class Handler(SimpleHTTPRequestHandler):
             if body is None: return self._reply(404, {"ok": False, "error": "not found"})
             ctype = "text/javascript" if self.path.split("?")[0].endswith(".js") else "text/css"
             return self._reply(200, body if isinstance(body, bytes) else body.encode(), ctype)
+        if STATIC:
+            return self._static()
         return super().do_GET()
+
+    # --static DIR: serve pages the way the device does -- only what is in DIR,
+    # <name>.gz first (Content-Encoding: gzip), a folder's index.html, one
+    # response per connection. STATS counts what a page load asked for.
+    def _static(self):
+        from urllib.parse import unquote
+        rel = unquote(self.path.split("?")[0].split("#")[0]).lstrip("/") or "index.html"
+        STATS["static"].append(rel)
+        cands = [rel, rel.rstrip("/") + "/index.html"]
+        for c in cands:
+            for name, gz in ((c + ".gz", True), (c, False)):
+                f = os.path.join(STATIC, name)
+                if os.path.isfile(f) and os.path.realpath(f).startswith(os.path.realpath(STATIC)):
+                    data = open(f, "rb").read()
+                    ctype = self.guess_type(c)
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    if gz: self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.close_connection = True
+                    return
+        return self._reply(404, {"ok": False, "error": "not found"})
 
     def do_PUT(self): self._sd("PUT") if _sd_request(self.path) else self._fs("PUT")
     def do_DELETE(self): self._sd("DELETE") if _sd_request(self.path) else self._fs("DELETE")
@@ -985,6 +1107,10 @@ class Handler(SimpleHTTPRequestHandler):
         from urllib.parse import unquote
         fs = STATE["fs"]
         path = unquote(self.path.split("?")[0][len("/api/fs"):]).strip("/")
+        # The ESP32 boards refuse cfg/ outright (it holds the Wi-Fi PSK);
+        # writes go through sys.secret_put and wifi.* instead.
+        if BOARD and BOARD.get("board", "").startswith("esp32") and (path == "cfg" or path.startswith("cfg/")):
+            return self._reply(403, {"ok": False, "error": "cfg is not served"})
         if method == "POST" and path == "rename":
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             src, dst = req.get("from"), req.get("to")
@@ -1234,8 +1360,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--bind", default="127.0.0.1")
+    ap.add_argument("--static", help="serve pages from this folder (a built web-dist), as the device would")
+    ap.add_argument("--board", choices=sorted(BOARDS), help="answer sys.info as this board does")
     a = ap.parse_args()
-    print(f"serving {WEB} on http://{a.bind}:{a.port}  (mock gateway on /ws)")
+    global STATIC, BOARD
+    BOARD = BOARDS[a.board] if a.board else None
+    STATIC = os.path.abspath(a.static) if a.static else None
+    print(f"serving {STATIC or WEB} on http://{a.bind}:{a.port}  (mock gateway on /ws)")
     ThreadingHTTPServer((a.bind, a.port), Handler).serve_forever()
 
 if __name__ == "__main__":

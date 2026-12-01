@@ -65,6 +65,35 @@ export function partitionActions(mod, state) {
   return { start: live !== 'running', stop: resident, remove: true, state: live };
 }
 
+/** The modules in RAM now (pex.list), installed or not: a module loaded
+ *  from its file in pex/ never reaches the partition, so the partition map
+ *  alone missed it. `where` is how it runs: in place from flash (xip) or
+ *  copied into the RAM pool. */
+export function loadedRows(list, installed = new Set()) {
+  const mods = Array.isArray(list?.modules) ? list.modules : [];
+  return mods
+    .filter((m) => m && m.name && !String(m.name).includes('#'))
+    .map((m) => ({
+      name: String(m.name),
+      state: m.state || '',
+      version: m.version || '',
+      where: m.xip === true ? 'flash (in place)' : m.xip === false ? 'RAM pool' : '',
+      code: Number(m.code) || 0,
+      rw: Number(m.rw) || 0,
+      installed: installed.has(String(m.name)),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** The RAM pool line, from pex.list.pool; '' when the firmware has none. */
+export function poolLine(pool) {
+  if (!pool || !Number(pool.size)) return '';
+  const free = Number(pool.free) || 0;
+  const largest = Number(pool.largest) || 0;
+  return `RAM pool ${bytes(Number(pool.size))} · free ${bytes(free)} · largest block ${bytes(largest)}`
+    + (pool.static === false ? ' · allocated at boot' : '');
+}
+
 function el(tag, cls, text) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -103,9 +132,41 @@ export class PexPartition {
 
   hide() { this.el.hidden = true; }
 
-  show(info, { selected = null, states = null } = {}) {
+  // list: pex.list (the modules in RAM and the pool), shown under the map.
+  show(info, { selected = null, states = null, list = null } = {}) {
     this.el.hidden = false;
-    this.el.replaceChildren(...this._nodes(info, selected, states || {}));
+    this.el.replaceChildren(...this._nodes(info, selected, states || {}), ...this._loaded(info, list, selected));
+  }
+
+  _loaded(info, list, selected) {
+    if (!list) return [];
+    const installed = new Set((info?.modules || []).map((x) => x.name));
+    const rows = loadedRows(list, installed);
+    const out = [el('h4', 'ed-px-h', 'Loaded')];
+    const pool = poolLine(list.pool);
+    if (pool) out.push(el('div', 'ed-px-note dim ed-px-pool', pool));
+    if (!rows.length) {
+      out.push(el('div', 'ed-px-note dim', 'No module is loaded. Start one from its file in pex/ or from the partition above.'));
+      return out;
+    }
+    const table = el('table', 'ed-px-table ed-px-loaded');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    for (const h of ['Name', 'State', 'Version', 'Runs from', 'Code', 'RW', 'Installed']) hr.appendChild(el('th', '', h));
+    thead.appendChild(hr);
+    const tbody = document.createElement('tbody');
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+      tr.dataset.pex = r.name;
+      if (r.name === selected) tr.classList.add('is-sel');
+      for (const v of [r.name, r.state || '—', r.version || '—', r.where || '—', bytes(r.code), bytes(r.rw), r.installed ? 'yes' : 'no']) {
+        tr.appendChild(el('td', '', String(v)));
+      }
+      tbody.appendChild(tr);
+    }
+    table.append(thead, tbody);
+    out.push(table);
+    return out;
   }
 
   _nodes(info, selected, states) {
@@ -114,8 +175,12 @@ export class PexPartition {
     }
     const m = partitionModel(info);
     const head = el('div', 'ed-px-head');
-    const mod = m.modules.find((x) => x.name === selected);
+    // The selection may be installed, or only loaded (from its file): Start
+    // and Stop act on either; Uninstall only on an installed one.
+    const inst = m.modules.find((x) => x.name === selected);
+    const mod = inst || (selected && states[selected] ? { name: selected, loaded: true } : null);
     const act = partitionActions(mod, mod ? states[mod.name] : '');
+    if (!inst) act.remove = false;
     head.append(
       el('div', 'ed-px-sum',
         `${bytes(m.size)} partition · index ${bytes(m.indexBytes)} · used ${bytes(m.used)} · free ${bytes(m.free)} · largest run ${bytes(m.largest)} · RW area ${bytes(m.rwArea)} · RW room ${bytes(m.rwRoom)}`),
@@ -132,14 +197,14 @@ export class PexPartition {
       btn.title = title;
     };
     bind('.ed-px-start', act.start, mod
-      ? (act.state === 'running' ? `${mod.name} is already running.` : `Load and start ${mod.name} from the partition.`)
-      : 'Select an installed module in the table.');
+      ? (act.state === 'running' ? `${mod.name} is already running.` : `Start ${mod.name}${inst ? ' (loading it from the partition if it is not loaded)' : ''}.`)
+      : 'Select a module in a table.');
     bind('.ed-px-stop', act.stop, mod
       ? `Stop and unload ${mod.name}.`
-      : 'Select an installed module in the table.');
-    bind('.ed-px-remove', act.remove, mod
-      ? `Remove ${mod.name} from the partition. The file in pex/ stays. A running copy has to be stopped and unloaded first.`
-      : 'Select an installed module in the table.');
+      : 'Select a module in a table.');
+    bind('.ed-px-remove', act.remove, inst
+      ? `Remove ${inst.name} from the partition. The file in pex/ stays. A running copy has to be stopped and unloaded first.`
+      : mod ? `${mod.name} is not installed in the partition.` : 'Select an installed module in the table.');
     head.querySelector('.ed-px-pack').type = 'button';
     head.querySelector('.ed-px-pack').title = 'Slide installed files together. A running module stays where it is.';
     const noteText = m.fragmented
@@ -190,8 +255,11 @@ export class PexPartition {
     table.append(thead, tbody);
     const detail = el('div', 'ed-px-detail');
     if (!selected) detail.textContent = 'Select an installed module. Start and Stop run it from the partition, with no file in the list. Uninstall removes that copy. The file in pex/, if there is one, stays.';
-    else if (!mod) detail.textContent = `${selected} is not in the partition. Install it from the file's menu. The copy in pex/ stays either way.`;
-    else {
+    else if (!inst) {
+      detail.textContent = mod
+        ? `${selected} is loaded (${states[selected]}) from its file, not from the partition. Start and Stop act on it; install it from the file's menu to keep a copy here.`
+        : `${selected} is not in the partition. Install it from the file's menu. The copy in pex/ stays either way.`;
+    } else {
       detail.textContent = `${mod.name} ${mod.version} · ${mod.model} · offset ${bytes(mod.offset)} · ${bytes(mod.size)} · code ${bytes(mod.code)} · RW ${bytes(mod.rw)} · ${mod.signed ? 'signed' : 'unsigned'} · ${act.state || 'not loaded'} · ${mod.xip_ready ? 'runs from flash' : 'loads into RAM'}. Start and Stop use this installed copy.`;
     }
     const meta = el('div', 'ed-px-note dim', `index #${m.seq ?? '—'} · ${m.moves} move${m.moves === 1 ? '' : 's'}`);

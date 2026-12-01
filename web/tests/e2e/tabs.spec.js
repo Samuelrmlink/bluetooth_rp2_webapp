@@ -1,6 +1,6 @@
 // Editor tabs and the split: mouse, keyboard (Alt+[ ] \ O Q), vim, touch.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const row = (page, p) => page.locator(`.ft-row[data-path="${p}"]`);
 const tab = (page, p, half = '.ed-group') => page.locator(`${half} .ed-ftab[data-path="${p}"]`);
@@ -158,6 +158,7 @@ test('tabs and the split come back after a reload', async ({ page }) => {
   await openFile(page, 'lua/note.lua');
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await page.evaluate(() => window.__btgwApp.show('editor'));
   await expect(page.locator('.ed-group')).toHaveCount(2);
   expect(await tabsOf(page, 0)).toEqual(['lua/ac_pulse.lua', '[lua/pinecil.lua]']);

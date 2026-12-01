@@ -34,6 +34,7 @@
 .console-line.lvl-warn { color: var(--orange); }
 .console-src { color: var(--dim); }
 
+.console-eval[hidden], .pane-bar label[hidden] { display: none; }
 .console-eval {
   display: flex;
   gap: 6px;
@@ -209,12 +210,25 @@ table.s-table td:first-child { padding: 3px 4px; }
   color: var(--dim);
 }
 .ed-titlebar .ed-b-keys.on { color: var(--green); }
-.ed-titlebar .ed-b-pex {
+/* File / PEX / Lua / View: words, not icons, each opening its menu. */
+.ed-menus { display: flex; gap: 1px; margin-left: 4px; }
+.ed-titlebar .ed-m {
   width: auto;
-  padding: 0 6px;
-  font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  letter-spacing: 0.04em;
+  padding: 0 7px;
+  font-size: 12px;
 }
+.ed-titlebar .ed-m[hidden],
+.ed-titlebar .ed-b-build[hidden],
+.ed-titlebar .ed-b-brun[hidden] { display: none; }
+/* A menu: one item per line, as the file row's menu (.s-menu). */
+.ed-menu { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-width: 220px; }
+.ed-menu .pane-btn { text-align: left; border: 1px solid transparent; padding: 4px 10px; white-space: nowrap; }
+.ed-menu .pane-btn:hover:not(:disabled), .ed-menu .pane-btn:focus-visible { border-color: var(--border); }
+.ed-menu hr { border: 0; border-top: 1px solid var(--border); margin: 3px 0; width: 100%; }
+.ed-menu .pane-btn[hidden],
+.ed-menu hr[hidden] { display: none; }
+.ed-menu .pane-btn:disabled { opacity: 0.45; cursor: default; }
+.ed-titlebar .ed-b-svg[hidden] { display: none; }
 .ed-titlebar .ed-b-build,
 .ed-titlebar .ed-b-brun {
   width: auto;
@@ -775,6 +789,7 @@ table.grid td.is-menu-cell { outline: 2px solid var(--orange); outline-offset: -
 .ed-px-cell.is-sel { background: var(--green); }
 .ed-px-legend { display: flex; gap: 12px; padding: 0 10px 8px; font-size: 11px; }
 .ed-px-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.ed-px-h { margin: 10px 10px 2px; font-size: 12px; font-weight: 600; }
 .ed-px-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .ed-px-table th, .ed-px-table td { text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .ed-px-table tr[data-pex] { cursor: pointer; }
@@ -920,3 +935,15 @@ table.grid td.is-menu-cell { outline: 2px solid var(--orange); outline-offset: -
 .cf-body .pane-btn { border: 1px solid var(--border); border-radius: 4px; padding: 4px 14px; }
 .cf-body .cf-ok.cf-danger { color: #fff; background: #8c2a24; border-color: #b13a32; }
 #confirm-dlg .modal { width: min(460px, 94vw); }
+
+/* --- features still loading (js/features.js, js/lazywin.js) ------------- */
+#feature-progress { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; font-size: 12px; opacity: .85; }
+#feature-progress[hidden] { display: none; }
+#feature-progress .fp-bar { display: inline-block; width: 80px; height: 4px; border-radius: 2px; background: color-mix(in srgb, currentColor 20%, transparent); overflow: hidden; }
+#feature-progress .fp-fill { display: block; height: 100%; width: 0; background: currentColor; transition: width .15s; }
+.lazy-pane { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; height: 100%; padding: 16px; text-align: center; }
+.lazy-pane.err { color: var(--err, #c44); }
+.lazy-pane .lazy-bar { width: min(240px, 70%); height: 4px; border-radius: 2px; background: color-mix(in srgb, currentColor 20%, transparent); overflow: hidden; }
+.lazy-pane .lazy-fill { height: 100%; width: 0; background: currentColor; transition: width .15s; }
+.ft-row.is-locked { opacity: .65; cursor: not-allowed; }
+.ft-row.is-locked .ft-twisty { font-size: 10px; }

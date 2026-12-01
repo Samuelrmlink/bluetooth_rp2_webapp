@@ -41,7 +41,7 @@ test('Run and Stop on a .pex file start and stop the app; Lua Start is unchanged
   await page.click('.ed-b-run');
   await expect(page.locator('.ed-notice')).toContainText('already running');
   const mods = await page.evaluate(async () => (await window.__btgwApp.ws.call('pex.list')).modules);
-  expect(mods).toEqual([{ name: 'anker', state: 'running' }]);
+  expect(mods.map(({ name, state }) => ({ name, state }))).toEqual([{ name: 'anker', state: 'running' }]);
 
   await page.click('.ed-b-stop');
   await expect(page.locator('.ed-notice')).toContainText('Stopped and unloaded anker');
@@ -53,4 +53,27 @@ test('Run and Stop on a .pex file start and stop the app; Lua Start is unchanged
     return r.text();
   });
   expect(lua.length).toBeGreaterThan(20);
+});
+
+// A module started from its file is in RAM, not in the partition: the
+// partition view lists it under Loaded, and Stop acts on it from there.
+test('the partition view lists a module loaded from its file, and stops it', async ({ page }) => {
+  await ready(page);
+  await page.evaluate(async () => {
+    const ws = window.__btgwApp.ws;
+    await ws.call('pex.load', { name: 'anker' });
+    await ws.call('pex.start', { name: 'anker' });
+  });
+  await page.evaluate(() => window.__btgwApp.openFile('pex://partition'));
+  const loaded = page.locator('.ed-px-loaded tr[data-pex="anker"]');
+  await expect(loaded).toBeVisible();
+  await expect(loaded).toContainText('running');
+  await expect(loaded).toContainText('RAM pool');
+  await expect(loaded.locator('td').last()).toHaveText('no');
+  await expect(page.locator('.ed-px-pool')).toContainText('RAM pool');
+  await loaded.click();
+  await expect(page.locator('.ed-px-remove')).toBeDisabled();
+  await page.locator('.ed-px-stop').click();
+  await expect(page.locator('.ed-notice')).toContainText('Stopped and unloaded anker');
+  await expect(loaded).toHaveCount(0);
 });
