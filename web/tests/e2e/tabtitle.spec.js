@@ -24,8 +24,7 @@ test('the tab shows the board name, follows a rename, and keeps it when the sock
   await expect(page).toHaveTitle('bench-c6');
 
   // a reload names the tab from sessionStorage
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => window.__btgwApp);
-  expect(await page.evaluate(() => sessionStorage.getItem('btgw.tabName'))).toBe('bench-c6');
-  await expect(page).toHaveTitle('bench-c6');
+  await page.reload({ waitUntil: 'commit' });
+  await page.waitForFunction(() => document.readyState !== 'loading' || document.title !== 'Bluetooth Gateway');
+  expect(await page.title()).toBe('bench-c6');
 });

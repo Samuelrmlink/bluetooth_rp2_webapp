@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Bluetooth Gateway</title>
+<!-- This tab's board name (js/tabtitle.js keeps it), before anything loads. -->
+<script>try { const n = sessionStorage.getItem('btgw.tabName'); if (n) document.title = n; } catch { /* no storage */ }</script>
 <!-- Inline, so the browser does not ask the device for /favicon.ico (a 404 on every first load). -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23246'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="css/shell.css">
