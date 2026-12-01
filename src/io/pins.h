@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pico.h"
+
 /*
  * The pin broker. Build this before anything that touches a GPIO.
  *
@@ -18,7 +20,8 @@
  * nothing works, which would undermine the whole point of hot-reloading.
  */
 
-#define PIN_COUNT 30
+/* 30 on RP2040 and RP2350A, 48 on RP2350B. */
+#define PIN_COUNT NUM_BANK0_GPIOS
 
 typedef enum {
     PIN_OWNER_NONE = 0,
