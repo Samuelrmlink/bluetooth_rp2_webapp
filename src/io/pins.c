@@ -13,9 +13,12 @@ typedef struct {
 
 static pin_slot_t slots[PIN_COUNT];
 
-/* Permanently unavailable on this board. Claiming one of these takes the radio
- * down, and with it both transports and the only way back in. */
+/* Permanently unavailable on a board that has the radio. Claiming one of
+ * these takes it down, and with it both transports and the only way back in.
+ * A build without the CYW43439 does not own these pins. */
+#if CONFIG_RADIO_CYW43
 static const uint8_t reserved[] = APP_RADIO_PINS;
+#endif
 
 /* Idempotent: a system driver (the W5500, through spibus) may reserve its
  * pins during network init, before the io module's init runs this from
@@ -26,6 +29,7 @@ void pins_init(void) {
     if (inited) { return; }
     inited = true;
     memset(slots, 0, sizeof(slots));
+#if CONFIG_RADIO_CYW43
     for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
         uint8_t p = reserved[i];
         if (p < PIN_COUNT) {
@@ -36,6 +40,9 @@ void pins_init(void) {
     }
     printf("io: pin broker up, %u reserved for the radio\n",
            (unsigned)(sizeof(reserved) / sizeof(reserved[0])));
+#else
+    printf("io: pin broker up\n");
+#endif
 }
 
 bool pins_reserve(uint8_t pin, pin_function_t fn, const char *owner) {

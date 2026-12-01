@@ -202,6 +202,9 @@ target_link_libraries(btgw hardware_pio hardware_gpio hardware_irq hardware_dma)
 if(CONFIG_IO_PINS)
     target_sources(btgw PRIVATE src/io/pins.c src/io/io_ops.c)
     target_link_libraries(btgw hardware_gpio)
+    # io.caps reports PWM outputs from hardware/pwm.h even when the PWM
+    # driver itself is not linked.
+    target_include_directories(btgw PRIVATE ${PICO_SDK_PATH}/src/rp2_common/hardware_pwm/include)
     if(CONFIG_IO_ADC)
         target_link_libraries(btgw hardware_adc)
     endif()
