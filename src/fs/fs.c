@@ -453,10 +453,17 @@ int fs_list_json(const char *dir, char *buf, size_t cap) {
         n += (size_t)snprintf(buf + n, cap - n, "{\"dir\":\"%s\",\"block\":%u,\"files\":[", shown, (unsigned)FS_BLOCK);
     } else {
         n += (size_t)snprintf(buf + n, cap - n, "{\"block\":%u,", (unsigned)FS_BLOCK);
-        if (g_note[0]) {
+        uint32_t used_b = 0, total_b = 0;
+        if (fs_usage(&used_b, &total_b) && total_b >= used_b && n < cap) {
+            n += (size_t)snprintf(buf + n, cap - n, "\"total\":%u,\"free\":%u,",
+                                  (unsigned)total_b, (unsigned)(total_b - used_b));
+        }
+        if (g_note[0] && n < cap) {
             n += (size_t)snprintf(buf + n, cap - n, "\"migration\":\"%s\",", g_note);
         }
-        n += (size_t)snprintf(buf + n, cap - n, "\"files\":[");
+        if (n < cap) {
+            n += (size_t)snprintf(buf + n, cap - n, "\"files\":[");
+        }
     }
     lfs_dir_t ldir;
     if (lfs_dir_open(&lfs, &ldir, open_path) < 0) {

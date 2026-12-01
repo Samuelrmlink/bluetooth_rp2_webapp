@@ -2133,9 +2133,13 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
                 conn_drop(tpcb);
                 return http_reply(tpcb, 413, "application/json", "{\"ok\":false,\"error\":\"file too large\"}");
             }
-            if (fs_begin_write(c->fs_name) < 0) {
+            int werr = fs_begin_write(c->fs_name);
+            if (werr < 0) {
                 pbuf_free(p);
                 conn_drop(tpcb);
+                if (werr == FS_ERR_NOSPC) {
+                    return http_reply(tpcb, 507, "application/json", "{\"ok\":false,\"error\":\"no space\"}");
+                }
                 return http_reply(tpcb, 409, "application/json", "{\"ok\":false,\"error\":\"fs write busy or failed\"}");
             }
             c->taking_fs_body = true;
@@ -2195,7 +2199,8 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             if (!chunk) {
                 break;
             }
-            if (fs_write(file_chunk, chunk) < 0) {
+            int werr = fs_write(file_chunk, chunk);
+            if (werr < 0) {
                 pbuf_free(p);
                 fs_abort_write();
                 if (c->fs_name[0]) {
@@ -2203,6 +2208,9 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
                 }
                 c->taking_fs_body = false;
                 conn_drop(tpcb);
+                if (werr == FS_ERR_NOSPC) {
+                    return http_reply(tpcb, 507, "application/json", "{\"ok\":false,\"error\":\"no space\"}");
+                }
                 return http_reply(tpcb, 500, "application/json", "{\"ok\":false,\"error\":\"write failed\"}");
             }
             c->body_got += chunk;
@@ -2218,6 +2226,9 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             conn_drop(tpcb);
             if (err2 < 0) {
                 fs_delete(name);
+                if (err2 == FS_ERR_NOSPC) {
+                    return http_reply(tpcb, 507, "application/json", "{\"ok\":false,\"error\":\"no space\"}");
+                }
                 return http_reply(tpcb, 500, "application/json", "{\"ok\":false,\"error\":\"close failed\"}");
             }
             snprintf(json_buf, sizeof(json_buf), "{\"ok\":true,\"name\":\"%s\",\"bytes\":%u}", name, (unsigned)len);
