@@ -25,7 +25,7 @@
         "js/nav.js", "js/dropdown.js", "js/popover.js", "js/sheet.js", "js/splitter.js",
         "js/draggable.js", "js/prefs.js", "js/toast.js", "js/clipboard.js", "js/fs.js", "js/fnv.js",
         "js/gz.js", "js/launchers.js", "js/extensions.js", "js/uihost.js", "js/packurl.js",
-        "js/features.js", "js/lazywin.js", "js/scriptname.js", "js/hw.js", "js/editor/pexrun.js",
+        "js/features.js", "js/lazywin.js", "js/scriptname.js", "js/hw.js", "js/tabtitle.js", "js/editor/pexrun.js",
         "js/modals/*.js", "js/controls/*.js", "js/xfer/*.js",
         "js/windows/index.js", "js/windows/console.js", "js/windows/hardware.js",
         "js/settings/index.js", "js/settings/common.js", "js/settings/caps.js",
