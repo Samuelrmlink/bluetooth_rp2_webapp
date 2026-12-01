@@ -10,6 +10,9 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/xiao-c5/partitions.csv"
 # MALLOC_CAP_INTERNAL, so modules still execute from internal SRAM.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_USE_MALLOC=y
+# Boot without PSRAM rather than abort, so a board variant without it (or a
+# line-mode mismatch) still comes up and says so in its log.
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 
 CONFIG_C5_BLE=y
 CONFIG_BT_ENABLED=y
@@ -19,3 +22,14 @@ CONFIG_BTGW_PEX_POOL_KB=72
 # -Os: the BLE image is ~125 KB smaller than the -Og default and fits the
 # 1.5 MB slot of the shared 4 MB table (0x164070 of 0x180000 on 2026-11-30).
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Internal SRAM is still the limit with PSRAM: the IDF defaults keep Wi-Fi,
+# lwIP and NimBLE buffers internal, and with the 72 KB PEX pool (which must
+# stay internal: modules execute from it) Wi-Fi init got 4 of 10 static RX
+# buffers and aborted (Xiao C5, 2026-12-01). Let those pools use PSRAM, and
+# send ordinary allocations over 4 KB there too.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+# The 72 KB module pool in PSRAM as well (executable through the cache).
+CONFIG_BTGW_PEX_POOL_IN_PSRAM=y

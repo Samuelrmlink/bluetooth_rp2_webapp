@@ -105,7 +105,12 @@ void pex_host_init(void) {
         ESP_LOGW(TAG, "no PEX partition; install is unavailable");
     }
     size_t pool_size = (size_t)CONFIG_BTGW_PEX_POOL_KB * 1024;
-    pool = heap_caps_aligned_alloc(8, pool_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    pool = NULL;
+#if CONFIG_BTGW_PEX_POOL_IN_PSRAM
+    pool = heap_caps_aligned_alloc(8, pool_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (pool) ESP_LOGI(TAG, "PEX pool %u KB in PSRAM at %p", (unsigned)CONFIG_BTGW_PEX_POOL_KB, pool);
+#endif
+    if (!pool) pool = heap_caps_aligned_alloc(8, pool_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!pool) {
         ESP_LOGE(TAG, "no %u KB for the PEX pool (largest free %u)", (unsigned)CONFIG_BTGW_PEX_POOL_KB,
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));

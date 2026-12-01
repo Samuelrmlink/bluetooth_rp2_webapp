@@ -177,6 +177,16 @@ config BTGW_POLL_TASK_STACK
     range 3072 16384
     default 4096
 
+config BTGW_PEX_POOL_IN_PSRAM
+    bool "Put the PEX module pool in PSRAM"
+    depends on SPIRAM
+    default n
+    help
+      Modules execute from the pool. On the C5/C6 PSRAM sits in the same
+      cache-mapped window as flash, so code there runs; this frees
+      BTGW_PEX_POOL_KB of internal SRAM for Wi-Fi and BLE. Falls back to
+      internal RAM when the PSRAM allocation fails.
+
 config BTGW_BUFS_IN_PSRAM
     bool "Put the websocket buffers and event queue in PSRAM"
     depends on SPIRAM
