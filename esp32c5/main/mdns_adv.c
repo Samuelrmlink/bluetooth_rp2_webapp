@@ -1,6 +1,10 @@
 /* Advertises _btgw._tcp on UDP/5353. There is no ESP-IDF mDNS component in
- * this image, so nothing else binds the port. The name is ESP32C5-<STA MAC>
+ * this image, so nothing else binds the port. The name is ESP32C5-<STA MAC> (ESP32C6- on a C6)
  * with no file behind it: a stored name is a later feature.
+ *
+ * Records and replies follow RFC 6762: shared PTRs, cache-flush on this
+ * board's own records, 120/4500 s TTLs, three announcements after start or an
+ * address change, then answers only (multicast, QU unicast, or legacy).
  *
  * The announcement goes out each interface that has an address: the station,
  * otherwise Ethernet e0, and the link-local companion only while e0 has
@@ -15,6 +19,7 @@
  * The same socket fills a small _btgw._tcp cache (name, A, SRV port) for
  * the peer forwarder. The announce send path is unchanged. */
 #include "mdns_adv.h"
+#include "board.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -43,6 +48,8 @@ static const char *TAG = "mdns";
 static int fd = -1;
 static char host[32];
 static int64_t next_us;
+static int64_t next_announce_us;
+static int announced;
 
 #define ADV_MAX 3
 struct adv_addr {
@@ -54,7 +61,7 @@ static int njoined;
 static uint32_t logged_ip[ADV_MAX];
 static int nlogged;
 
-const char *mdns_adv_hostname(void) { return host[0] ? host : "ESP32C5"; }
+const char *mdns_adv_hostname(void) { return host[0] ? host : BTGW_HOST_PREFIX; }
 
 static int put_name(uint8_t *p, int cap, const char *dotted) {
     int n = 0;
@@ -77,17 +84,6 @@ static int put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uin
 static int put32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
     return 4;
-}
-
-static int rr(uint8_t *p, int cap, const char *name, uint16_t type, uint32_t ttl, const uint8_t *rdata, int rdlen) {
-    int n = put_name(p, cap, name);
-    if (n < 0 || n + 10 + rdlen > cap) return -1;
-    n += put16(p + n, type);
-    n += put16(p + n, 0x8001);
-    n += put32(p + n, ttl);
-    n += put16(p + n, (uint16_t)rdlen);
-    memcpy(p + n, rdata, (size_t)rdlen);
-    return n + rdlen;
 }
 
 static void note_netif(struct adv_addr *o, int *n, int cap, struct netif *nif) {
@@ -126,52 +122,138 @@ static int collect(struct adv_addr *o, int cap) {
     return n;
 }
 
-static int build_answers(uint8_t *pkt, int cap, uint16_t id, uint16_t flags, uint32_t ip) {
-    if (!ip || !host[0]) return 0;
-    char inst[80], fqdn[48];
-    snprintf(inst, sizeof inst, "%s._btgw._tcp.local", host);
-    snprintf(fqdn, sizeof fqdn, "%s.local", host);
-    uint8_t body[400];
-    int n = 0;
-    uint8_t name[80];
-    int nl = put_name(name, sizeof name, inst);
-    if (nl < 0) return 0;
-    int k = rr(body + n, (int)sizeof body - n, "_btgw._tcp.local", 12, 10, name, nl);
-    if (k < 0) return 0;
-    n += k;
-    uint8_t srv[96];
-    put16(srv, 0);
-    put16(srv + 2, 0);
-    put16(srv + 4, 80);
-    int tn = put_name(srv + 6, (int)sizeof srv - 6, fqdn);
-    if (tn < 0) return 0;
-    k = rr(body + n, (int)sizeof body - n, inst, 33, 10, srv, 6 + tn);
-    if (k < 0) return 0;
-    n += k;
-    const char *txts[] = { "board=esp32c5", "ws=/ws", "api=/api", "assets=0" };
-    uint8_t txt[96];
-    int to = 0;
-    for (int i = 0; i < 4; i++) {
-        size_t L = strlen(txts[i]);
-        txt[to++] = (uint8_t)L;
-        memcpy(txt + to, txts[i], L);
-        to += (int)L;
+/* ---- the responder (RFC 6762) --------------------------------------------
+ * Records, by bit: the _btgw._tcp PTR and the service-type PTR are shared
+ * (no cache-flush bit, other boards answer the same name). SRV, TXT, A, the
+ * reverse PTR and the host NSEC are this board's alone and carry cache-flush.
+ * TTLs follow 6762 section 10: 120 s for records tied to the host name, 4500 s
+ * for the rest. Legacy unicast replies (source port not 5353) drop the
+ * cache-flush bit, echo the question, and cap the TTL at 10 s (6.7). */
+enum { R_PTR = 1, R_SRV = 2, R_TXT = 4, R_A = 8, R_REV = 16, R_NSEC = 32, R_META = 64 };
+#define R_SERVICE (R_PTR | R_SRV | R_TXT | R_A)
+#define TTL_HOST 120
+#define TTL_OTHER 4500
+#define TTL_LEGACY 10
+
+struct names {
+    char inst[80];
+    char fqdn[48];
+    char rev[32];
+};
+
+static void our_names(struct names *nm, uint32_t ip) {
+    const uint8_t *b = (const uint8_t *)&ip;
+    snprintf(nm->inst, sizeof nm->inst, "%s._btgw._tcp.local", host);
+    snprintf(nm->fqdn, sizeof nm->fqdn, "%s.local", host);
+    snprintf(nm->rev, sizeof nm->rev, "%u.%u.%u.%u.in-addr.arpa", b[3], b[2], b[1], b[0]);
+}
+
+static int rr_full(uint8_t *p, int cap, const char *name, uint16_t type, bool flush, uint32_t ttl,
+                   const uint8_t *rdata, int rdlen) {
+    int n = put_name(p, cap, name);
+    if (n < 0 || n + 10 + rdlen > cap) return -1;
+    n += put16(p + n, type);
+    n += put16(p + n, flush ? 0x8001 : 0x0001);
+    n += put32(p + n, ttl);
+    n += put16(p + n, (uint16_t)rdlen);
+    memcpy(p + n, rdata, (size_t)rdlen);
+    return n + rdlen;
+}
+
+/* Appends the records in mask. Returns bytes written, or -1. *count gets the
+ * number of records. */
+static int put_records(uint8_t *p, int cap, uint32_t mask, uint32_t ip, const struct names *nm,
+                       bool legacy, int *count) {
+    uint8_t rd[96];
+    int n = 0, k, l;
+    *count = 0;
+#define TTL(t) (legacy && (t) > TTL_LEGACY ? TTL_LEGACY : (t))
+#define FL(f) ((f) && !legacy)
+#define EMIT(name, type, flush, ttl, data, dlen)                                          \
+    do {                                                                                  \
+        k = rr_full(p + n, cap - n, name, type, FL(flush), TTL(ttl), data, dlen);         \
+        if (k < 0) return -1;                                                             \
+        n += k;                                                                           \
+        (*count)++;                                                                       \
+    } while (0)
+    if (mask & R_PTR) {
+        l = put_name(rd, sizeof rd, nm->inst);
+        if (l < 0) return -1;
+        EMIT("_btgw._tcp.local", 12, false, TTL_OTHER, rd, l);
     }
-    k = rr(body + n, (int)sizeof body - n, inst, 16, 10, txt, to);
-    if (k < 0) return 0;
-    n += k;
-    uint8_t a[4];
-    memcpy(a, &ip, 4);
-    k = rr(body + n, (int)sizeof body - n, fqdn, 1, 10, a, 4);
-    if (k < 0) return 0;
-    n += k;
-    if (12 + n > cap) return 0;
+    if (mask & R_SRV) {
+        put16(rd, 0);
+        put16(rd + 2, 0);
+        put16(rd + 4, 80);
+        l = put_name(rd + 6, (int)sizeof rd - 6, nm->fqdn);
+        if (l < 0) return -1;
+        EMIT(nm->inst, 33, true, TTL_HOST, rd, 6 + l);
+    }
+    if (mask & R_TXT) {
+        const char *txts[] = { "board=" BTGW_BOARD, "ws=/ws", "api=/api", "assets=0" };
+        l = 0;
+        for (int i = 0; i < 4; i++) {
+            size_t L = strlen(txts[i]);
+            rd[l++] = (uint8_t)L;
+            memcpy(rd + l, txts[i], L);
+            l += (int)L;
+        }
+        EMIT(nm->inst, 16, true, TTL_OTHER, rd, l);
+    }
+    if (mask & R_A) {
+        memcpy(rd, &ip, 4);
+        EMIT(nm->fqdn, 1, true, TTL_HOST, rd, 4);
+    }
+    if (mask & R_REV) {
+        l = put_name(rd, sizeof rd, nm->fqdn);
+        if (l < 0) return -1;
+        EMIT(nm->rev, 12, true, TTL_HOST, rd, l);
+    }
+    if (mask & R_NSEC) {
+        /* The host has an A record and nothing else (6762 section 6.1). */
+        l = put_name(rd, sizeof rd, nm->fqdn);
+        if (l < 0 || l + 3 > (int)sizeof rd) return -1;
+        rd[l++] = 0;    /* window 0 */
+        rd[l++] = 1;    /* bitmap length */
+        rd[l++] = 0x40; /* type 1, A */
+        EMIT(nm->fqdn, 47, true, TTL_HOST, rd, l);
+    }
+    if (mask & R_META) {
+        l = put_name(rd, sizeof rd, "_btgw._tcp.local");
+        if (l < 0) return -1;
+        EMIT("_services._dns-sd._udp.local", 12, false, TTL_OTHER, rd, l);
+    }
+#undef EMIT
+#undef FL
+#undef TTL
+    return n;
+}
+
+/* A response: header, the echoed question (legacy only), answers, additionals. */
+static int build_reply(uint8_t *pkt, int cap, uint16_t id, uint32_t ip, uint32_t ans, uint32_t add,
+                       bool legacy, const uint8_t *q, int qlen) {
+    struct names nm;
+    int n = 12, na = 0, nadd = 0, k;
+    if (!ip || !host[0] || !ans) return 0;
+    our_names(&nm, ip);
     memset(pkt, 0, 12);
-    put16(pkt, id);
-    put16(pkt + 2, flags);
-    put16(pkt + 6, 4);
-    memcpy(pkt + 12, body, (size_t)n);
-    return 12 + n;
+    put16(pkt, legacy ? id : 0);
+    put16(pkt + 2, 0x8400);
+    if (legacy && q && qlen > 0) {
+        if (n + qlen > cap) return 0;
+        memcpy(pkt + n, q, (size_t)qlen);
+        n += qlen;
+        put16(pkt + 4, 1);
+    }
+    k = put_records(pkt + n, cap - n, ans, ip, &nm, legacy, &na);
+    if (k < 0) return 0;
+    n += k;
+    k = put_records(pkt + n, cap - n, add & ~ans, ip, &nm, legacy, &nadd);
+    if (k < 0) return 0;
+    n += k;
+    put16(pkt + 6, (uint16_t)na);
+    put16(pkt + 10, (uint16_t)nadd);
+    return n;
 }
 
 /* Source port 5353, not on the receive list. The BSD socket stays the only
@@ -222,7 +304,7 @@ static void send_owned(const uint8_t *pkt, int n, uint32_t src_ip, uint32_t dst_
 
 static void announce_one(uint32_t ip) {
     uint8_t pkt[512];
-    int n = build_answers(pkt, sizeof pkt, 0, 0x8400, ip);
+    int n = build_reply(pkt, sizeof pkt, 0, ip, R_SERVICE | R_REV, 0, false, NULL, 0);
     send_owned(pkt, n, ip, inet_addr("224.0.0.251"), 5353);
 }
 
@@ -491,55 +573,98 @@ bool mdns_adv_peer(const char *name, char *ip, size_t ip_cap, uint16_t *port) {
     return ok;
 }
 
-static bool name_is_ours(const uint8_t *p, const uint8_t *end) {
-    char tmp[96];
-    int o = 0;
-    while (p < end && *p) {
-        int n = *p++;
-        if (n > 63 || p + n > end || o + n + 1 >= (int)sizeof tmp) return false;
-        if (o) tmp[o++] = '.';
-        memcpy(tmp + o, p, (size_t)n);
-        o += n;
-        p += n;
+/* Which of our records a question asks for. *add gets the records that
+ * belong in the additional section with them. */
+static uint32_t match_question(const char *qn, uint16_t qtype, uint32_t ip, uint32_t *add) {
+    struct names nm;
+    bool any = qtype == 255;
+    our_names(&nm, ip);
+    if (!strcasecmp(qn, "_btgw._tcp.local") && (any || qtype == 12)) {
+        *add |= R_SRV | R_TXT | R_A;
+        return R_PTR;
     }
-    tmp[o] = 0;
-    return strstr(tmp, "_btgw._tcp.local") != NULL || (host[0] && strstr(tmp, host) != NULL);
+    if (!strcasecmp(qn, nm.inst)) {
+        uint32_t m = 0;
+        if (any || qtype == 33) m |= R_SRV;
+        if (any || qtype == 16) m |= R_TXT;
+        if (m & R_SRV) *add |= R_A;
+        return m;
+    }
+    if (!strcasecmp(qn, nm.fqdn)) {
+        if (any) return R_A | R_NSEC;
+        if (qtype == 1) { *add |= R_NSEC; return R_A; }
+        if (qtype == 28) { *add |= R_A; return R_NSEC; } /* no AAAA: say so */
+        return 0;
+    }
+    if (!strcasecmp(qn, nm.rev) && (any || qtype == 12)) return R_REV;
+    if (!strcasecmp(qn, "_services._dns-sd._udp.local") && (any || qtype == 12)) return R_META;
+    return 0;
 }
 
+static bool from_self(uint32_t src) {
+    struct adv_addr addrs[ADV_MAX];
+    int na = collect(addrs, ADV_MAX);
+    for (int i = 0; i < na; i++) if (addrs[i].ip == src) return true;
+    return false;
+}
+
+/* A query from port 5353 is answered by multicast, or by unicast when a
+ * question sets the QU bit. A query from any other port is a legacy
+ * resolver and gets a direct unicast reply (6762 sections 5.4 and 6.7). */
 static void on_query(const uint8_t *msg, int len, const struct sockaddr_in *from) {
-    if (len < 12 || (msg[2] & 0x80)) return;
-    int qd = (msg[4] << 8) | msg[5];
-    const uint8_t *p = msg + 12;
-    const uint8_t *end = msg + len;
-    bool hit = false;
-    for (int i = 0; i < qd && p < end; i++) {
-        const uint8_t *start = p;
-        while (p < end && *p) {
-            if ((*p & 0xc0) == 0xc0) { p += 2; break; }
-            p += 1 + *p;
-        }
-        if (p < end && *p == 0) p++;
-        if (name_is_ours(start, end)) hit = true;
-        p += 4;
-    }
-    if (!hit) return;
+    if (len < 12 || (msg[2] & 0x80) || !host[0]) return;
+    if (from_self(from->sin_addr.s_addr)) return;
     struct adv_addr addrs[ADV_MAX];
     int na = collect(addrs, ADV_MAX);
     uint32_t ip = pick(addrs, na, from->sin_addr.s_addr);
+    if (!ip) return;
+    bool legacy = ntohs(from->sin_port) != 5353;
+    bool qu = false;
+    int qd = (msg[4] << 8) | msg[5];
+    int off = 12, q0 = 12, q0_end = 12;
+    uint32_t ans = 0, add = 0;
+    for (int i = 0; i < qd; i++) {
+        char qn[96];
+        int name_off = off;
+        off = skip_name(msg, len, off);
+        if (off < 0 || off + 4 > len) return;
+        uint16_t qtype = (uint16_t)((msg[off] << 8) | msg[off + 1]);
+        uint16_t qclass = (uint16_t)((msg[off + 2] << 8) | msg[off + 3]);
+        off += 4;
+        if (i == 0) q0_end = off;
+        if ((qclass & 0x7fff) != 1 && (qclass & 0x7fff) != 255) continue;
+        if (!name_dot(msg, len, name_off, qn, sizeof qn)) continue;
+        uint32_t m = match_question(qn, qtype, ip, &add);
+        if (m && (qclass & 0x8000)) qu = true;
+        ans |= m;
+    }
+    if (!ans) return;
     uint8_t pkt[512];
     uint16_t id = (uint16_t)((msg[0] << 8) | msg[1]);
-    int n = build_answers(pkt, sizeof pkt, id, 0x8400, ip);
-    if (n > 0) send_owned(pkt, n, ip, from->sin_addr.s_addr, ntohs(from->sin_port));
+    /* A legacy reply echoes one question. Compressed names in it would point
+     * into the query, so echo only an uncompressed first question. */
+    const uint8_t *q = NULL;
+    int qlen = 0;
+    if (legacy && qd >= 1) {
+        bool compressed = false;
+        for (int o = q0; o < q0_end - 4 && msg[o]; o += 1 + msg[o])
+            if ((msg[o] & 0xc0) == 0xc0) { compressed = true; break; }
+        if (!compressed) { q = msg + q0; qlen = q0_end - q0; }
+    }
+    int n = build_reply(pkt, sizeof pkt, id, ip, ans, add, legacy, q, qlen);
+    if (n <= 0) return;
+    if (legacy || qu) send_owned(pkt, n, ip, from->sin_addr.s_addr, ntohs(from->sin_port));
+    else send_owned(pkt, n, ip, inet_addr("224.0.0.251"), 5353);
 }
 
 void mdns_adv_start(void) {
     uint8_t mac[6];
     if (!peer_mu) peer_mu = xSemaphoreCreateMutex();
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
-        snprintf(host, sizeof host, "ESP32C5-%02x%02x%02x%02x%02x%02x",
+        snprintf(host, sizeof host, BTGW_HOST_PREFIX "-%02x%02x%02x%02x%02x%02x",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     } else {
-        snprintf(host, sizeof host, "ESP32C5");
+        snprintf(host, sizeof host, BTGW_HOST_PREFIX);
     }
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) { ESP_LOGW(TAG, "socket failed"); return; }
@@ -579,6 +704,8 @@ void mdns_adv_poll(void) {
         for (int i = 0; i < na; i++) if (addrs[i].ip != logged_ip[i]) ips_changed = true;
     }
     if (ips_changed) {
+        announced = 0;
+        next_announce_us = 0;
         join_set(addrs, na);
         nlogged = na;
         for (int i = 0; i < na; i++) {
@@ -588,8 +715,16 @@ void mdns_adv_poll(void) {
         }
     }
     int64_t now = esp_timer_get_time();
-    if (now >= next_us) {
+    /* Announce three times, 1 s then 2 s apart, after start or an address
+     * change (6762 section 8.3). After that the board only answers. */
+    if (na && announced < 3 && now >= next_announce_us) {
         for (int i = 0; i < na; i++) announce_one(addrs[i].ip);
+        next_announce_us = now + (1000LL * 1000 << announced);
+        announced++;
+    }
+    /* The peer cache drops a name after DROP_US of silence, so the browse
+     * keeps its own 2 s period. */
+    if (now >= next_us) {
         mdns_adv_browse_kick();
         next_us = now + 2000 * 1000;
     }

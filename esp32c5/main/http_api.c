@@ -5,33 +5,48 @@
  * one WS_FILE_RAW chunk at a time. A chunk waits (`busy`) while a telemetry
  * event is queued, and that event is flushed first. */
 #include "http_api.h"
+#include "board.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "sdkconfig.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
+#include "ble_pex.h"
 #include "cfg_wifi.h"
 #include "fs_lfs.h"
 #include "mdns_adv.h"
 #include "net/ws_link.h"
 #include "peer_fwd.h"
+#include "pex_esp_groups.h"
 #include "pex_host.h"
 #include "role_hw.h"
+#include "web_static.h"
 #include "wifi_sta.h"
 
 static const char *TAG = "http";
 static httpd_handle_t srv;
 static SemaphoreHandle_t mu;
-static char req_buf[8192];
-static char out_buf[8192];
+/* Sized per board (Kconfig "Buffer sizes"); allocated in http_api_start,
+ * from PSRAM when the board has it and BTGW_BUFS_IN_PSRAM is on. */
+#define REQ_SZ ((size_t)CONFIG_BTGW_HTTP_REQ_BUF)
+#define OUT_SZ ((size_t)CONFIG_BTGW_HTTP_OUT_BUF)
+#define RESULT_SZ ((size_t)CONFIG_BTGW_HTTP_RESULT_BUF)
+#define EVQ_BYTES ((size_t)CONFIG_BTGW_EVENT_QUEUE)
+_Static_assert(CONFIG_BTGW_HTTP_OUT_BUF >= CONFIG_BTGW_HTTP_RESULT_BUF + 256,
+               "BTGW_HTTP_OUT_BUF must hold the op result plus its envelope");
+static char *req_buf;
+static char *out_buf;
 
 int pex_json_str(const char *json, const char *path, char *out, size_t cap);
 int pex_json_len(const char *json, const char *path);
@@ -120,8 +135,12 @@ static esp_err_t fs_get(httpd_req_t *req) {
     if (!fs_rel(req, path, sizeof path, &as_dir)) return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
     if (cfg_hidden(path)) return send_json(req, "403 Forbidden", "{\"ok\":false,\"error\":\"cfg is not served\"}");
     if (!path[0] || as_dir || fs_is_dir(path)) {
+        /* A folder that isn't there is a 404, as on the RP2350: the web app
+         * treats 404 as "empty" (apps/, js/ext/) and anything else as a fault. */
+        if (path[0] && !fs_is_dir(path))
+            return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
         xSemaphoreTakeRecursive(mu, portMAX_DELAY);
-        int n = fs_list_json(path, out_buf, sizeof out_buf);
+        int n = fs_list_json(path, out_buf, OUT_SZ);
         esp_err_t e = n < 0
             ? send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"fs unavailable\"}")
             : send_json(req, "200 OK", out_buf);
@@ -191,7 +210,7 @@ static esp_err_t fs_del(httpd_req_t *req) {
 
 static esp_err_t fs_rename_op(httpd_req_t *req) {
     int n = req->content_len;
-    if (n <= 0 || n >= (int)sizeof req_buf) return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
+    if (n <= 0 || n >= (int)REQ_SZ) return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
     int got = 0;
     while (got < n) {
         int r = httpd_req_recv(req, req_buf + got, n - got);
@@ -226,6 +245,10 @@ static esp_err_t no_assets(httpd_req_t *req) {
                      "{\"ok\":false,\"error\":\"this board has no web assets\",\"assets\":0,\"ws\":\"/ws\",\"api\":\"/api\"}");
 }
 
+static esp_err_t static_get(httpd_req_t *req) {
+    return web_static_get(req, no_assets);
+}
+
 static long json_id(const char *s) {
     const char *p = strstr(s ? s : "", "\"id\"");
     if (!p) return 0;
@@ -250,11 +273,18 @@ static void reboot_timer(void *arg) { (void)arg; esp_restart(); }
 static int op_sys(const char *op, const char *frame, char *dst, size_t cap, const char **err) {
     if (!strcmp(op, "sys.info")) {
         snprintf(dst, cap,
-                 "{\"firmware\":\"btgw-esp32c5\",\"board\":\"esp32c5\",\"uptime_ms\":%llu,"
-                 "\"assets\":0,\"hostname\":\"%s\",\"transports\":[\"wifi\"],"
-                 "\"modules\":[\"fs\",\"wifi\",\"pex\",\"ota\",\"launch\"],"
+                 "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"uptime_ms\":%llu,"
+                 "\"assets\":%d,\"hostname\":\"%s\",\"transports\":[\"wifi\"],"
+                 "\"modules\":[\"fs\",\"wifi\",\"pex\",\"ota\",\"launch\"%s],"
                  "\"fs\":{\"mounted\":true,\"block\":4096}}",
-                 (unsigned long long)(esp_timer_get_time() / 1000), mdns_adv_hostname());
+                 (unsigned long long)(esp_timer_get_time() / 1000), web_static_has_index() ? 1 : 0,
+                 mdns_adv_hostname(),
+#if CONFIG_C5_BLE
+                 ",\"bt\",\"scan\""
+#else
+                 ""
+#endif
+                 );
         return 0;
     }
     if (!strcmp(op, "sys.reboot")) {
@@ -267,7 +297,53 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap, cons
         snprintf(dst, cap, "{\"rebooting\":true}");
         return 0;
     }
-    (void)frame;
+    if (!strcmp(op, "sys.mem")) {
+        /* Read-only sizing data for the per-board Kconfig: internal heap now,
+         * its low-water mark, the largest block, and each task's least free
+         * stack since boot (bytes). */
+        static const char *const TASKS[] = { "poll", "eth", "smp", "httpd", "nimble_host", "tiT", "wifi", "main" };
+        size_t n = (size_t)snprintf(dst, cap,
+            "{\"heap_free\":%u,\"heap_min\":%u,\"heap_largest\":%u,\"psram_free\":%u,\"stack_free\":{",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        bool first = true;
+        for (size_t i = 0; i < sizeof TASKS / sizeof TASKS[0] && n + 40 < cap; i++) {
+            TaskHandle_t t = xTaskGetHandle(TASKS[i]);
+            if (!t) continue;
+            n += (size_t)snprintf(dst + n, cap - n, "%s\"%s\":%u", first ? "" : ",", TASKS[i],
+                                  (unsigned)uxTaskGetStackHighWaterMark(t));
+            first = false;
+        }
+        snprintf(dst + n, cap - n, "}}");
+        return 0;
+    }
+    if (!strcmp(op, "sys.secret_put")) {
+        /* Same op as the RP2350 (src/api/api.c): write cfg/<name>.json, which
+         * /api/fs never serves. The name is a bare identifier. The reply
+         * carries the length, not the content. */
+        char name[32];
+        static char body[1024];
+        if (!pex_json_str(frame, "params.name", name, sizeof name) || !name[0]) { *err = "need \"name\""; return -1; }
+        for (const char *q = name; *q; q++) {
+            bool ok = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
+                      (*q >= '0' && *q <= '9') || *q == '_' || *q == '-';
+            if (!ok) { *err = "name must be letters, digits, underscore or dash"; return -1; }
+        }
+        if (!pex_json_str(frame, "params.body", body, sizeof body)) {
+            *err = "need \"body\" (the file contents, as a JSON string)";
+            return -1;
+        }
+        char path[64];
+        snprintf(path, sizeof path, "cfg/%s.json", name);
+        size_t len = strlen(body);
+        int w = fs_write_file(path, body, len);
+        memset(body, 0, len);
+        if (w) { *err = "write failed"; return -1; }
+        snprintf(dst, cap, "{\"stored\":\"%s\",\"bytes\":%u,\"readable\":false}", path, (unsigned)len);
+        return 0;
+    }
     *err = "not supported on this image";
     return -1;
 }
@@ -344,13 +420,18 @@ static int op_fs_stat(const char *frame, char *dst, size_t cap, const char **err
     return 0;
 }
 
-/* Events the websocket pushes. tel.sample is one a second. A file op
- * answers busy while any of these are still queued, and the flush below
- * sends one before that busy reply. 192 bytes fits the poll task. */
-#define TEL_SLOTS 8
-#define TEL_LINE 192
-static char tel_q[TEL_SLOTS][TEL_LINE];
-static int tel_head, tel_n;
+/* Events the websocket pushes. tel.sample is one a second; a PEX module's
+ * bus events (profile.anker.telemetry) are up to a few KB. A file op answers
+ * busy while any of these are still queued, and the flush below sends one
+ * before that busy reply.
+ *
+ * The queue is one FIFO of lines, each stored as a 2-byte length and the
+ * text. A line that does not fit drops the oldest lines first; a line longer
+ * than the whole queue is dropped. http_api_emit writes in place, so the
+ * 4 KB poll task does not carry a line buffer. tel_n counts queued lines. */
+static uint8_t *evq;
+static size_t evq_used;
+static int tel_n;
 static int flush_posted;
 static int64_t next_tel;
 
@@ -358,6 +439,16 @@ static int ws_file_frame(const char *frame) {
     char op[48];
     if (!pex_json_str(frame, "op", op, sizeof op)) return 0;
     return strcmp(op, "fs.read") == 0 || strcmp(op, "fs.write") == 0;
+}
+
+/* Caller holds mu. */
+static void evq_drop_first(void) {
+    if (tel_n <= 0 || evq_used < 2) { evq_used = 0; tel_n = 0; return; }
+    size_t n = 2 + ((size_t)evq[0] | ((size_t)evq[1] << 8));
+    if (n > evq_used) n = evq_used;
+    memmove(evq, evq + n, evq_used - n);
+    evq_used -= n;
+    tel_n--;
 }
 
 static void flush_one_locked(void) {
@@ -374,21 +465,17 @@ static void flush_one_locked(void) {
         if (httpd_ws_get_fd_info(srv, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) wsfd[nw++] = fds[i];
     }
     if (nw == 0) {
-        tel_head = (tel_head + 1) % TEL_SLOTS;
-        tel_n--;
+        evq_drop_first();
         return;
     }
     memset(&frame, 0, sizeof frame);
     frame.type = HTTPD_WS_TYPE_TEXT;
-    frame.payload = (uint8_t *)tel_q[tel_head];
-    frame.len = strnlen(tel_q[tel_head], TEL_LINE - 1);
+    frame.payload = evq + 2;
+    frame.len = (size_t)evq[0] | ((size_t)evq[1] << 8);
     for (i = 0; i < (size_t)nw; i++) {
         if (httpd_ws_send_frame_async(srv, wsfd[i], &frame) == ESP_OK) sent = 1;
     }
-    if (sent) {
-        tel_head = (tel_head + 1) % TEL_SLOTS;
-        tel_n--;
-    }
+    if (sent) evq_drop_first();
 }
 
 static void tel_work(void *arg) {
@@ -401,20 +488,22 @@ static void tel_work(void *arg) {
 }
 
 void http_api_emit(const char *topic, const char *json) {
-    char line[TEL_LINE];
-    int n;
-    int slot;
-    if (!topic || !mu) return;
-    n = snprintf(line, sizeof line, "{\"evt\":\"%s\",\"data\":%s}", topic, json ? json : "null");
-    if (n <= 0 || (size_t)n >= sizeof line) return;
+    if (!topic || !mu || !evq) return;
+    if (!json || !*json) json = "null";
+    /* {"evt":"<topic>","data":<json>} */
+    size_t len = 18 + strlen(topic) + strlen(json);
+    if (len > 0xffff || len + 2 > EVQ_BYTES) return;
     xSemaphoreTakeRecursive(mu, portMAX_DELAY);
-    if (tel_n == TEL_SLOTS) {
-        tel_head = (tel_head + 1) % TEL_SLOTS;
-        tel_n--;
+    while (tel_n > 0 && evq_used + 2 + len + 1 > EVQ_BYTES) evq_drop_first();
+    uint8_t *at = evq + evq_used;
+    /* +1: snprintf's NUL lands past the line and is not counted. */
+    int n = snprintf((char *)at + 2, EVQ_BYTES - evq_used - 2, "{\"evt\":\"%s\",\"data\":%s}", topic, json);
+    if (n > 0 && (size_t)n == len) {
+        at[0] = (uint8_t)(len & 0xff);
+        at[1] = (uint8_t)(len >> 8);
+        evq_used += 2 + len;
+        tel_n++;
     }
-    slot = (tel_head + tel_n) % TEL_SLOTS;
-    memcpy(tel_q[slot], line, (size_t)n + 1);
-    tel_n++;
     xSemaphoreGiveRecursive(mu);
 }
 
@@ -429,6 +518,18 @@ void http_api_poll(void) {
                  (unsigned long long)(now / 1000));
         http_api_emit("tel.sample", data);
     }
+    /* scan.device for devices heard since the last pass (a few per pass, so
+     * a busy room does not push out everything else), and scan.done once
+     * when scanning stops. */
+    static int was_scanning;
+    static char dev[768];
+    int scanning = pex_bt_scanning() > 0;
+    for (int k = 0; k < 3 && scanning; k++) {
+        if (ble_scan_next_dirty(dev, sizeof dev) <= 0) break;
+        http_api_emit("scan.device", dev);
+    }
+    if (was_scanning && !scanning) http_api_emit("scan.done", "{}");
+    was_scanning = scanning;
     if (!srv || !mu || flush_posted || tel_n <= 0) return;
     flush_posted = 1;
     if (httpd_queue_work(srv, tel_work, NULL) != ESP_OK) flush_posted = 0;
@@ -527,7 +628,84 @@ static int op_fs_write(const char *frame, char *dst, size_t cap, const char **er
     return 0;
 }
 
-static char result_buf[7000];
+static char *result_buf;
+
+/* scan.* as on the RP2350 (src/bt/bt.c): start, stop, and a paged list of
+ * {devices, scanning, total, next}. scan.device events come from
+ * http_api_poll. Filters in scan.start are accepted and not applied: the
+ * page filters what it shows. */
+static int op_scan(const char *op, const char *frame, char *dst, size_t cap, const char **err) {
+    if (!strcmp(op, "scan.start")) {
+        char transport[12] = "le";
+        pex_json_str(frame, "params.transport", transport, sizeof transport);
+        if (strcmp(transport, "le")) { *err = "only \"le\" on this chip"; return -1; }
+        int64_t dur = 0;
+        int active = 1;
+        pex_json_int(frame, "params.duration_ms", &dur);
+        pex_json_bool(frame, "params.active", &active);
+        pex_host_lock();
+        int rc = pex_bt_scan(dur > 0 ? (uint32_t)dur : 0, active);
+        pex_host_unlock();
+        if (rc < 0) { *err = rc == PEX_ENOTSUP ? "BLE is not in this image" : "controller is not up"; return -1; }
+        snprintf(dst, cap, "{\"scanning\":true,\"active\":%s,\"duration_ms\":%lld}",
+                 active ? "true" : "false", (long long)dur);
+        return 0;
+    }
+    if (!strcmp(op, "scan.stop")) {
+        pex_host_lock();
+        pex_bt_scan_stop();
+        pex_host_unlock();
+        snprintf(dst, cap, "{\"scanning\":false}");
+        return 0;
+    }
+    if (!strcmp(op, "scan.list")) {
+        int64_t off = 0, lim = 1000;
+        pex_json_int(frame, "params.offset", &off);
+        pex_json_int(frame, "params.limit", &lim);
+        if (off < 0) off = 0;
+        if (lim < 1) lim = 1;
+        static char one[768];
+        int total = ble_scan_count();
+        size_t n = (size_t)snprintf(dst, cap, "{\"devices\":[");
+        int i = (int)off;
+        long sent = 0;
+        for (; i < total && sent < lim; i++) {
+            int k = ble_scan_json(i, one, sizeof one);
+            if (k <= 0) continue;
+            if (n + (size_t)k + 96 >= cap) break;
+            n += (size_t)snprintf(dst + n, cap - n, "%s%s", sent ? "," : "", one);
+            sent++;
+        }
+        char next[16];
+        if (i < total) snprintf(next, sizeof next, "%d", i);
+        else snprintf(next, sizeof next, "null");
+        snprintf(dst + n, cap - n, "],\"scanning\":%s,\"total\":%d,\"next\":%s}",
+                 pex_bt_scanning() > 0 ? "true" : "false", total, next);
+        return 0;
+    }
+    *err = "not supported on this image";
+    return -1;
+}
+
+/* The RP2350's error codes (src/api/api.c, src/pex/pex_gw.c) for this image's
+ * messages. The web app acts on the code, not the text: it skips an optional
+ * feature on "unknown_op" (ui.list, script.list), and loads a module before
+ * starting it on "not_loaded" (editor/pexrun.js). */
+static const char *err_code(const char *msg) {
+    static const struct { const char *msg; const char *code; bool prefix; } map[] = {
+        { "not supported on this image", "unknown_op", false },
+        { "not loaded", "not_loaded", false },
+        { "not found", "not_found", false },
+        { "need ", "bad_request", true },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if (map[i].prefix ? !strncmp(msg, map[i].msg, strlen(map[i].msg)) : !strcmp(msg, map[i].msg))
+            return map[i].code;
+    }
+    size_t n = strlen(msg);
+    if (n > 9 && !strcmp(msg + n - 9, "too large")) return "too_large";
+    return "error";
+}
 
 static int dispatch_op(const char *frame, char *dst, size_t cap) {
     long id = json_id(frame);
@@ -540,20 +718,25 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
     const char *err = NULL;
     const char *code = "error";
     int rc;
-    if (!strncmp(op, "pex.", 4)) rc = pex_host_op(op, frame, result, sizeof result_buf, &err);
-    else if (!strcmp(op, "launch.status")) { launch_status_json(result, sizeof result_buf); rc = 0; }
-    else if (!strcmp(op, "launch.set")) rc = launch_set_json(frame, result, sizeof result_buf, &err);
+    if (!strncmp(op, "pex.", 4)) rc = pex_host_op(op, frame, result, RESULT_SZ, &err);
+    else if (!strcmp(op, "launch.status")) { launch_status_json(result, RESULT_SZ); rc = 0; }
+    else if (!strcmp(op, "launch.set")) rc = launch_set_json(frame, result, RESULT_SZ, &err);
     else if (!strcmp(op, "launch.now")) {
         launch_now();
         pex_host_poll();
-        snprintf(result, sizeof result_buf, "{\"started\":true}");
+        snprintf(result, RESULT_SZ, "{\"started\":true}");
         rc = 0;
-    } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, sizeof result_buf, &err);
-    else if (!strncmp(op, "wifi.", 5)) rc = op_wifi(op, frame, result, sizeof result_buf, &err);
-    else if (!strcmp(op, "fs.stat")) rc = op_fs_stat(frame, result, sizeof result_buf, &err);
-    else if (!strcmp(op, "fs.read")) rc = op_fs_read(frame, result, sizeof result_buf, &err, &code);
-    else if (!strcmp(op, "fs.write")) rc = op_fs_write(frame, result, sizeof result_buf, &err, &code);
-    else { err = "not supported on this image"; rc = -1; }
+    } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, RESULT_SZ, &err);
+    else if (!strncmp(op, "wifi.", 5)) rc = op_wifi(op, frame, result, RESULT_SZ, &err);
+    else if (!strncmp(op, "scan.", 5)) rc = op_scan(op, frame, result, RESULT_SZ, &err);
+    else if (!strcmp(op, "fs.stat")) rc = op_fs_stat(frame, result, RESULT_SZ, &err);
+    else if (!strcmp(op, "fs.read")) rc = op_fs_read(frame, result, RESULT_SZ, &err, &code);
+    else if (!strcmp(op, "fs.write")) rc = op_fs_write(frame, result, RESULT_SZ, &err, &code);
+    else if ((rc = pex_bus_dispatch(op, frame, result, RESULT_SZ, &err)) == PEX_BUS_NO_OP) {
+        err = "not supported on this image";
+        rc = -1;
+    }
+    if (rc && err && !strcmp(code, "error")) code = err_code(err);
     if (rc) reply_err(dst, cap, id, code, err ? err : "failed");
     else reply_ok(dst, cap, id, result);
     return (int)strlen(dst);
@@ -563,7 +746,7 @@ static esp_err_t ws_handler(httpd_req_t *req) {
     if (req->method == HTTP_GET) return ESP_OK;
     httpd_ws_frame_t frame = { .type = HTTPD_WS_TYPE_TEXT };
     if (httpd_ws_recv_frame(req, &frame, 0) != ESP_OK) return ESP_FAIL;
-    if (frame.len == 0 || frame.len >= sizeof req_buf) return ESP_OK;
+    if (frame.len == 0 || frame.len >= REQ_SZ) return ESP_OK;
     frame.payload = (uint8_t *)req_buf;
     if (httpd_ws_recv_frame(req, &frame, frame.len) != ESP_OK) return ESP_FAIL;
     req_buf[frame.len] = 0;
@@ -576,7 +759,7 @@ static esp_err_t ws_handler(httpd_req_t *req) {
         !ws_link_allow_bulk(WS_LINK_SND_BUF, tel_n > 0 ? 0u : WS_LINK_SND_BUF, 900u)) {
         long id = json_id(req_buf);
         flush_one_locked();
-        reply_err(out_buf, sizeof out_buf, id, "busy", "telemetry has the link");
+        reply_err(out_buf, OUT_SZ, id, "busy", "telemetry has the link");
         httpd_ws_frame_t busy = {
             .type = HTTPD_WS_TYPE_TEXT,
             .payload = (uint8_t *)out_buf,
@@ -586,7 +769,7 @@ static esp_err_t ws_handler(httpd_req_t *req) {
         xSemaphoreGiveRecursive(mu);
         return be;
     }
-    int n = dispatch_op(req_buf, out_buf, sizeof out_buf);
+    int n = dispatch_op(req_buf, out_buf, OUT_SZ);
     httpd_ws_frame_t out = {
         .type = HTTPD_WS_TYPE_TEXT,
         .payload = (uint8_t *)out_buf,
@@ -641,16 +824,41 @@ static esp_err_t role_reset(httpd_req_t *req) {
 }
 #endif
 
+static void *buf_alloc(size_t n) {
+#if CONFIG_BTGW_BUFS_IN_PSRAM
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p) return p;
+#endif
+    return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
 void http_api_start(void) {
+    req_buf = buf_alloc(REQ_SZ);
+    out_buf = buf_alloc(OUT_SZ);
+    result_buf = buf_alloc(RESULT_SZ);
+    evq = buf_alloc(EVQ_BYTES);
+    if (!req_buf || !out_buf || !result_buf || !evq) {
+        ESP_LOGE(TAG, "no RAM for the websocket buffers (%u bytes); HTTP is off",
+                 (unsigned)(REQ_SZ + OUT_SZ + RESULT_SZ + EVQ_BYTES));
+        free(req_buf); free(out_buf); free(result_buf); free(evq);
+        req_buf = out_buf = result_buf = NULL;
+        evq = NULL;
+        return;
+    }
     mu = xSemaphoreCreateRecursiveMutex();
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.max_uri_handlers = 16;
     cfg.lru_purge_enable = true;
-    cfg.stack_size = 8192;
-    /* Peer dials are raw lwIP pcbs, not httpd client sockets. */
-    cfg.max_open_sockets = 6;
+    cfg.stack_size = CONFIG_BTGW_HTTPD_STACK;
+    /* Peer dials are raw lwIP pcbs, not httpd client sockets. httpd also takes
+     * a listen and a control socket; SMP and mDNS take one UDP socket each.
+     * A browser keeps up to 6 keep-alive connections to a host beside the
+     * websocket, so 6 sessions out of 10 lwIP sockets left the websocket
+     * handshake refused (accept fails, the connection is reset). */
+    cfg.max_open_sockets = CONFIG_LWIP_MAX_SOCKETS - 6;
+    _Static_assert(CONFIG_LWIP_MAX_SOCKETS - 6 >= 7, "CONFIG_LWIP_MAX_SOCKETS too small for httpd + websocket");
     if (httpd_start(&srv, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "httpd did not start");
         return;
@@ -658,8 +866,6 @@ void http_api_start(void) {
     peer_fwd_bind(srv);
     const httpd_uri_t routes[] = {
         { .uri = "/ws", .method = HTTP_GET, .handler = ws_handler, .is_websocket = true },
-        { .uri = "/", .method = HTTP_GET, .handler = no_assets },
-        { .uri = "/index.html", .method = HTTP_GET, .handler = no_assets },
         { .uri = "/api/fs", .method = HTTP_GET, .handler = fs_get },
         { .uri = "/api/fs/*", .method = HTTP_GET, .handler = fs_get },
         { .uri = "/api/fs/*", .method = HTTP_PUT, .handler = fs_put },
@@ -670,11 +876,14 @@ void http_api_start(void) {
         { .uri = "/input", .method = HTTP_POST, .handler = role_input },
         { .uri = "/reset", .method = HTTP_POST, .handler = role_reset },
 #endif
+        /* Last GET: the /ws and /api routes above match first. */
+        { .uri = "/*", .method = HTTP_GET, .handler = static_get },
         { .uri = "/*", .method = HTTP_OPTIONS, .handler = opt_any },
     };
     for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
         if (httpd_register_uri_handler(srv, &routes[i]) != ESP_OK)
             ESP_LOGW(TAG, "did not register %s", routes[i].uri);
     }
-    ESP_LOGI(TAG, "websocket /ws and /api/fs on port 80; no static assets");
+    ESP_LOGI(TAG, "websocket /ws, /api/fs and %s on port 80",
+             web_static_has_index() ? "web assets" : "no web assets yet");
 }

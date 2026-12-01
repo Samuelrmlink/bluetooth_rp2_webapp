@@ -7,10 +7,10 @@ if(NOT PEX_BLE_OUT)
     set(PEX_BLE_OUT ${CMAKE_BINARY_DIR}/pex)
 endif()
 
-# c5 reloc accepts R_RISCV_32 only. A switch jump table is ADD32/SUB32.
+# c5/c6 reloc accepts R_RISCV_32 only. A switch jump table is ADD32/SUB32.
 pex_add_module(ble_central
     SOURCES ${_d}/ble_central.c
-    TARGETS m33 c5
+    TARGETS m33 c5 c6
     MODEL reloc
     KIND app
     VERSION 1.0.0

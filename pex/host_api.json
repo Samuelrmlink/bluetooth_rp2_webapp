@@ -20,7 +20,7 @@
       "name": "core",
       "id": 1,
       "major": 1,
-      "minor": 0,
+      "minor": 1,
       "doc": "version and capability queries, time, libc string/memory helpers the compilers call implicitly",
       "types": [
         "#include <stddef.h>",
@@ -177,6 +177,293 @@
           "impl": "pexh_aeabi_memclr",
           "decl": false,
           "proto": "void __aeabi_memclr8(void *dst, size_t n)"
+        },
+        {
+          "name": "__adddf3",
+          "impl": "pexh_adddf3",
+          "decl": false,
+          "since": 1,
+          "proto": "double __adddf3(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ],
+          "doc": "Soft-float double and 64-bit integer helpers (core 1.1). A RISC-V module imports these instead of linking libgcc, whose members are medlow (HI20/LO12) and jump-table code that a c5/c6 reloc module cannot carry."
+        },
+        {
+          "name": "__subdf3",
+          "impl": "pexh_subdf3",
+          "decl": false,
+          "since": 1,
+          "proto": "double __subdf3(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__muldf3",
+          "impl": "pexh_muldf3",
+          "decl": false,
+          "since": 1,
+          "proto": "double __muldf3(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__divdf3",
+          "impl": "pexh_divdf3",
+          "decl": false,
+          "since": 1,
+          "proto": "double __divdf3(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__eqdf2",
+          "impl": "pexh_eqdf2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __eqdf2(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__nedf2",
+          "impl": "pexh_nedf2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __nedf2(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__ltdf2",
+          "impl": "pexh_ltdf2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __ltdf2(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__ledf2",
+          "impl": "pexh_ledf2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __ledf2(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__gtdf2",
+          "impl": "pexh_gtdf2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __gtdf2(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__gedf2",
+          "impl": "pexh_gedf2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __gedf2(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__unorddf2",
+          "impl": "pexh_unorddf2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __unorddf2(double a, double b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__fixdfsi",
+          "impl": "pexh_fixdfsi",
+          "decl": false,
+          "since": 1,
+          "proto": "int32_t __fixdfsi(double a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__fixunsdfsi",
+          "impl": "pexh_fixunsdfsi",
+          "decl": false,
+          "since": 1,
+          "proto": "uint32_t __fixunsdfsi(double a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__fixdfdi",
+          "impl": "pexh_fixdfdi",
+          "decl": false,
+          "since": 1,
+          "proto": "int64_t __fixdfdi(double a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__fixunsdfdi",
+          "impl": "pexh_fixunsdfdi",
+          "decl": false,
+          "since": 1,
+          "proto": "uint64_t __fixunsdfdi(double a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__floatsidf",
+          "impl": "pexh_floatsidf",
+          "decl": false,
+          "since": 1,
+          "proto": "double __floatsidf(int32_t a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__floatunsidf",
+          "impl": "pexh_floatunsidf",
+          "decl": false,
+          "since": 1,
+          "proto": "double __floatunsidf(uint32_t a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__floatdidf",
+          "impl": "pexh_floatdidf",
+          "decl": false,
+          "since": 1,
+          "proto": "double __floatdidf(int64_t a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__floatundidf",
+          "impl": "pexh_floatundidf",
+          "decl": false,
+          "since": 1,
+          "proto": "double __floatundidf(uint64_t a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__extendsfdf2",
+          "impl": "pexh_extendsfdf2",
+          "decl": false,
+          "since": 1,
+          "proto": "double __extendsfdf2(float a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__truncdfsf2",
+          "impl": "pexh_truncdfsf2",
+          "decl": false,
+          "since": 1,
+          "proto": "float __truncdfsf2(double a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__divdi3",
+          "impl": "pexh_divdi3",
+          "decl": false,
+          "since": 1,
+          "proto": "int64_t __divdi3(int64_t a, int64_t b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__moddi3",
+          "impl": "pexh_moddi3",
+          "decl": false,
+          "since": 1,
+          "proto": "int64_t __moddi3(int64_t a, int64_t b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__udivdi3",
+          "impl": "pexh_udivdi3",
+          "decl": false,
+          "since": 1,
+          "proto": "uint64_t __udivdi3(uint64_t a, uint64_t b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__umoddi3",
+          "impl": "pexh_umoddi3",
+          "decl": false,
+          "since": 1,
+          "proto": "uint64_t __umoddi3(uint64_t a, uint64_t b)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
+        },
+        {
+          "name": "__clzsi2",
+          "impl": "pexh_clzsi2",
+          "decl": false,
+          "since": 1,
+          "proto": "int __clzsi2(uint32_t a)",
+          "targets": [
+            "c5",
+            "c6"
+          ]
         }
       ]
     },

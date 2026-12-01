@@ -5,7 +5,7 @@
  *   gcc -DLFS_NAME_MAX=64 -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
  *       -I src/fs/littlefs tools/lfs_pack.c src/fs/littlefs/lfs.c \
  *       src/fs/littlefs/lfs_util.c -o lfs_pack
- *   lfs_pack out.bin hostfile:cfg/wifi.json ...
+ *   lfs_pack [--blocks=N] out.bin hostfile:cfg/wifi.json ...
  *
  * The image starts as 0xFF. A mount of a blank image formats; this tool
  * formats once and writes the named files so the first boot mounts.
@@ -24,7 +24,11 @@
 #include "lfs.h"
 
 #define BLOCK 4096
-#define BLOCKS 96
+/* The 4 MB table's littlefs partition (0x60000). --blocks=N for another
+ * partition: the firmware mounts with block_count = partition size / 4096,
+ * and a superblock with a different count does not mount. */
+#define BLOCKS_DEFAULT 96
+static unsigned BLOCKS = BLOCKS_DEFAULT;
 
 static uint8_t *image;
 
@@ -85,8 +89,13 @@ static int write_file(lfs_t *lfs, const char *path, const void *data, size_t n) 
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s out.bin [hostfile:volpath ...]\n", argv[0]);
+    if (argc >= 2 && !strncmp(argv[1], "--blocks=", 9)) {
+        BLOCKS = (unsigned)strtoul(argv[1] + 9, NULL, 0);
+        argv++;
+        argc--;
+    }
+    if (argc < 2 || BLOCKS < 2) {
+        fprintf(stderr, "usage: %s [--blocks=N] out.bin [hostfile:volpath ...]\n", argv[0]);
         return 2;
     }
     image = malloc((size_t)BLOCK * BLOCKS);

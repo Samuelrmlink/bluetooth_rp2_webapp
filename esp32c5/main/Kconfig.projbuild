@@ -1,4 +1,4 @@
-menu "BTGW ESP32-C5"
+menu "BTGW ESP32-C5 / ESP32-C6"
 
 comment "Station credentials are cfg/wifi.json on the littlefs partition, the same file the RP2350 store writes. This image does not compile a network in. An empty store does not join."
 
@@ -49,7 +49,170 @@ config C5_BLE
       effect on it, so the BLE image also sets CONFIG_BT_NIMBLE_ENABLED.
       The controller choice already defaults to enabled once Bluetooth is on.
 
+config BTGW_BOARD_RF_SWITCH
+    bool "Board drives an RF antenna switch at boot"
+    default n
+    help
+      For boards whose antenna path goes through a GPIO-controlled switch,
+      such as the Seeed XIAO ESP32-C6. Set in boards/<board>/sdkconfig.defaults.
+      The pins are driven before Wi-Fi or BLE starts.
+
+config BTGW_BOARD_RF_SWITCH_EN_GPIO
+    int "RF switch power GPIO (driven low)"
+    depends on BTGW_BOARD_RF_SWITCH
+    range 0 30
+    default 3
+
+config BTGW_BOARD_RF_ANT_SEL_GPIO
+    int "Antenna select GPIO (low = on-board, high = external)"
+    depends on BTGW_BOARD_RF_SWITCH
+    range 0 30
+    default 14
+
+config BTGW_BOARD_RF_ANT_EXTERNAL
+    bool "Use the external (U.FL) antenna"
+    depends on BTGW_BOARD_RF_SWITCH
+    default n
+
+menu "Buffer sizes (per board)"
+
+comment "The defaults are the sizes the 8 MB / PSRAM boards use. A 4 MB board without PSRAM sets smaller values in its boards/<board>/sdkconfig.defaults."
+
+config BTGW_HTTP_REQ_BUF
+    int "Websocket request frame (bytes)"
+    range 2048 16384
+    default 8192
+    help
+      The largest websocket request accepted. A file chunk is 480 bytes
+      (640 in base64), sys.secret_put carries up to 1 KB, launch.set a list.
+
+config BTGW_HTTP_RESULT_BUF
+    int "Op result (bytes)"
+    range 2048 16384
+    default 7000
+    help
+      The JSON an op or a PEX module's bus op writes, before the envelope.
+      pex.list and scan.list page or truncate to fit.
+
+config BTGW_HTTP_OUT_BUF
+    int "Websocket reply frame (bytes)"
+    range 2304 16640
+    default 8192
+    help
+      The reply envelope around an op result, and the /api/fs directory
+      listing. At least the op result plus 256.
+
+config BTGW_EVENT_QUEUE
+    int "Websocket event queue (bytes)"
+    range 3584 32768
+    default 6144
+    help
+      Events waiting for the websocket: tel.sample, scan.device and a PEX
+      module's bus events. An Anker telemetry event is up to about 3 KB, so
+      the minimum holds one of those. When full, the oldest events go first.
+
+config BTGW_BLE_SCAN_SLOTS
+    int "BLE scan table (devices)"
+    range 8 64
+    default 16
+    help
+      Devices remembered from advertising, for scan.list and for a PEX
+      driver hunting its device. When full, the one heard from longest ago
+      gives way. About 220 bytes each.
+
+config BTGW_ROLE_LOG_LINES
+    int "Role console log (lines)"
+    range 4 64
+    default 32
+    help
+      The HTTP role console's line buffer (BLE images). Each line costs
+      192 bytes: the log and the snapshot that serves it.
+
+config BTGW_BLE_GATTS_SERVICES
+    int "BLE GATT server: services a PEX module can publish"
+    range 1 8
+    default 4
+    help
+      The peripheral role's tables (pex_gatt_service). Each characteristic
+      keeps two 244-byte value copies, so services x characteristics x ~500
+      bytes. A board that runs central drivers only can set this low.
+
+config BTGW_BLE_GATTS_CHARS
+    int "BLE GATT server: characteristics per service"
+    range 1 12
+    default 6
+
+config BTGW_PEER_FWD_LINKS
+    int "Peer websocket forwarding: links at once"
+    range 1 4
+    default 2
+    help
+      Calls from this board's websocket to another board's (peer_fwd). Each
+      link keeps a receive and a pending buffer, about 2.5 KB.
+
+config BTGW_PEER_FWD_BIG
+    int "Peer websocket forwarding: large replies queued"
+    range 1 8
+    default 3
+    help
+      Replies too long for one line, about 1.4 KB each.
+
+config BTGW_ETH_TASK_STACK
+    int "Ethernet (W5500) poll task stack (bytes)"
+    range 4096 16384
+    default 12288
+
+config BTGW_SMP_TASK_STACK
+    int "MCUmgr SMP task stack (bytes)"
+    range 4096 16384
+    default 8192
+
+config BTGW_HTTPD_STACK
+    int "HTTP server task stack (bytes)"
+    range 4096 16384
+    default 8192
+
+config BTGW_POLL_TASK_STACK
+    int "Poll task stack (bytes): PEX modules run on it"
+    range 3072 16384
+    default 4096
+
+config BTGW_PEX_POOL_IN_PSRAM
+    bool "Put the PEX module pool in PSRAM"
+    depends on SPIRAM
+    default n
+    help
+      Modules execute from the pool. On the C5/C6 PSRAM sits in the same
+      cache-mapped window as flash, so code there runs; this frees
+      BTGW_PEX_POOL_KB of internal SRAM for Wi-Fi and BLE. Falls back to
+      internal RAM when the PSRAM allocation fails.
+
+config BTGW_BUFS_IN_PSRAM
+    bool "Put the websocket buffers and event queue in PSRAM"
+    depends on SPIRAM
+    default y
+    help
+      Allocate them from PSRAM at boot, so internal RAM stays for Wi-Fi,
+      NimBLE and the PEX pool. Falls back to internal RAM when PSRAM is
+      short.
+
+endmenu
+
+config BTGW_PEX_POOL_KB
+    int "PEX module pool (KB of internal RAM)"
+    range 16 256
+    default 32
+    help
+      c5 and c6 modules run from a RAM copy: image plus bss. The pool is
+      taken from the internal heap at boot, so a board that never loads a
+      large module keeps the RAM. anker.c5.pex needs about 60 KB; a board
+      fragment that runs it raises this.
+
 comment "W5500 on SPI2. These pins are the ESP32-C5-DevKitC-1 header, not the Pico wiring. GPIO13/14 are USB, GPIO11/12 are UART0, and GPIO2/3/7/25/26/27/28 are strapping or the RGB LED."
+    depends on IDF_TARGET_ESP32C5
+
+comment "W5500 on SPI2. These pins are the ESP32-C6-DevKitC-1 header: SCK/MOSI/MISO are the SPI2 IO_MUX pins. GPIO12/13 are USB, GPIO16/17 are UART0, GPIO4/5/8/9/15 are strapping (GPIO8 is also the RGB LED), and GPIO24-30 are the module flash."
+    depends on IDF_TARGET_ESP32C6
 
 config ETH_W5500_SPI
     int "SPI host (1 = SPI2, the only general-purpose SPI)"
@@ -58,32 +221,44 @@ config ETH_W5500_SPI
 
 config ETH_W5500_SCK
     int "SCK GPIO"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 6 if IDF_TARGET_ESP32C6
     default 8
 
 config ETH_W5500_MOSI
     int "MOSI GPIO"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 7 if IDF_TARGET_ESP32C6
     default 23
 
 config ETH_W5500_MISO
     int "MISO GPIO"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 2 if IDF_TARGET_ESP32C6
     default 24
 
 config ETH_W5500_CS
     int "CS GPIO (driven as a plain GPIO)"
-    range 0 28
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 18 if IDF_TARGET_ESP32C6
     default 10
 
 config ETH_W5500_INT
     int "INT GPIO (-1 = poll only)"
-    range -1 28
+    range -1 28 if IDF_TARGET_ESP32C5
+    range -1 30
+    default 19 if IDF_TARGET_ESP32C6
     default 4
 
 config ETH_W5500_RST
     int "RST GPIO (-1 = soft reset through MR)"
-    range -1 28
+    range -1 28 if IDF_TARGET_ESP32C5
+    range -1 30
+    default 20 if IDF_TARGET_ESP32C6
     default 5
 
 config ETH_W5500_BAUD

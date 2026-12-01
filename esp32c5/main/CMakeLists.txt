@@ -39,6 +39,7 @@ endif()
 idf_component_register(
     SRCS
         "app_main.c"
+        "board_init.c"
         "smp_udp.c"
         "img_mgmt.c"
         "os_mgmt.c"
@@ -52,6 +53,14 @@ idf_component_register(
         "../../src/net/peer_fwd_msg.c"
         "pex_host.c"
         "ble_pex.c"
+        "pex_esp_groups.c"
+        "web_static.c"
+        "crypto_psa/crypto_psa.c"
+        "../../src/pex/pex_gw_codec.c"
+        "../../src/codec/anker_frame.c"
+        "../../src/codec/anker_tlv.c"
+        "../../src/crypto/anker_crypto.c"
+        "../../src/crypto/ghash.c"
         "role_hw.c"
         "spibus_c5.c"
         "eth_c5.c"
@@ -86,8 +95,16 @@ endif()
 
 # wpa_supplicant already exports hmac_sha256. This image never calls the
 # copy in sha256.c; the Pico build is unchanged.
-set_source_files_properties(../../src/crypto/sha256.c PROPERTIES
+set_source_files_properties(../../src/crypto/sha256.c ../../src/crypto/anker_crypto.c PROPERTIES
     COMPILE_DEFINITIONS "hmac_sha256=btgw_hmac_sha256")
+# Shared sources compiled unchanged. -iquote is searched before -I for a
+# quoted include: anker_crypto.c gets aes.h/uECC.h on PSA Crypto (no
+# tiny-AES or micro-ecc), and pex_gw_codec.c gets a pex_gw.h and autoconf.h
+# without the RP2350 API layer.
+set_property(SOURCE ../../src/crypto/anker_crypto.c APPEND PROPERTY COMPILE_OPTIONS
+    "-iquote" "${CMAKE_CURRENT_LIST_DIR}/crypto_psa")
+set_property(SOURCE ../../src/pex/pex_gw_codec.c APPEND PROPERTY COMPILE_OPTIONS
+    "-iquote" "${CMAKE_CURRENT_LIST_DIR}/gw_compat")
 
 # Same on-disk name length the RP2350 volume uses. The host packer
 # (tools/lfs_pack.c) must pass the same LFS_NAME_MAX.
@@ -98,13 +115,30 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     LFS_NAME_MAX=64
     SPIBUS_C5=1)
 
+# The PEX target id follows the chip: the loader accepts only its own.
+if(IDF_TARGET STREQUAL "esp32c6")
+    set(btgw_pex_arch c6)
+    set(btgw_pex_target 0x0104u)
+else()
+    set(btgw_pex_arch c5)
+    set(btgw_pex_target 0x0103u)
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE PEX_HOST_TARGET=${btgw_pex_target})
+
 include(${CMAKE_CURRENT_LIST_DIR}/../../pex/runtime/pex_runtime.cmake)
-pex_runtime_add(${COMPONENT_LIB} NO_PICO_PORT GROUPS bt)
+pex_runtime_add(${COMPONENT_LIB} NO_PICO_PORT GROUPS bt sys bus codec)
 pex_add_module(hello
     SOURCES ${CMAKE_CURRENT_LIST_DIR}/../modules/hello/hello.c
-    TARGETS c5
+    TARGETS ${btgw_pex_arch}
     MODEL reloc
     KIND app
     VERSION 0.1.0
     OUTPUT_DIR ${CMAKE_BINARY_DIR}/pex)
 add_dependencies(${COMPONENT_LIB} pex_hello_reloc)
+
+# anker and pinecil for this chip, into build/pex next to hello. They are
+# uploaded to lfs:/pex/; they are not linked into the image.
+set(PEX_DRIVER_TARGETS ${btgw_pex_arch})
+set(PEX_DRIVER_OUT ${CMAKE_BINARY_DIR}/pex)
+include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/drivers/drivers.cmake)
+add_dependencies(${COMPONENT_LIB} pex_anker_reloc pex_pinecil_reloc)

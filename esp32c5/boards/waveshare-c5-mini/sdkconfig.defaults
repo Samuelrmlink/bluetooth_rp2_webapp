@@ -1,0 +1,54 @@
+# Waveshare ESP32-C5-MINI-KIT (ESP32-C5-MINI-1, 4 MB flash, no PSRAM) with a
+# hand-wired W5500. Layered on esp32c5/sdkconfig.defaults.
+# The W5500 pins are the Kconfig defaults (SPI2: SCK 8, MOSI 23, MISO 24,
+# CS 10, INT 4, RST 5), which is how this board is wired.
+
+# NimBLE central and peripheral, so the Anker and Pinecil PEX drivers run.
+# The BT host is a Kconfig choice that select cannot set (Kconfig.projbuild).
+CONFIG_C5_BLE=y
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+
+# anker.c5.pex runs from a RAM copy: 40 KB image plus 19 KB bss.
+CONFIG_BTGW_PEX_POOL_KB=72
+
+# -Os: the BLE image is ~125 KB smaller than the -Og default and fits the
+# 1.5 MB slot of the shared 4 MB table (0x164070 of 0x180000 on 2026-11-30).
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Smaller buffers than the 8 MB / PSRAM boards (Kconfig "Buffer sizes").
+# Without PSRAM, BLE + Wi-Fi + the 72 KB PEX pool leave too little internal
+# heap for the HTTP server at the default sizes (mcusim, 2026-11-30).
+CONFIG_BTGW_HTTP_REQ_BUF=4096
+CONFIG_BTGW_HTTP_RESULT_BUF=4096
+CONFIG_BTGW_HTTP_OUT_BUF=4352
+CONFIG_BTGW_EVENT_QUEUE=4096
+CONFIG_BTGW_BLE_SCAN_SLOTS=12
+CONFIG_BTGW_ROLE_LOG_LINES=8
+
+# ESP-IDF's own pools, trimmed for no PSRAM (the 8 MB / PSRAM boards keep the
+# IDF defaults). Lower Wi-Fi RX throughput; ample for the websocket API.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=16
+# Two links: the Anker driver's two sessions (slot 0, and slot 1 with target2).
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=12
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12
+CONFIG_BT_NIMBLE_ACL_BUF_COUNT=12
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=12
+CONFIG_BT_NIMBLE_HCI_EVT_HI_BUF_COUNT=16
+
+# The Anker and Pinecil drivers are BLE centrals; keep a small GATT server
+# for peripheral modules rather than none. One peer websocket link.
+CONFIG_BTGW_BLE_GATTS_SERVICES=2
+CONFIG_BTGW_BLE_GATTS_CHARS=4
+CONFIG_BTGW_PEER_FWD_LINKS=1
+CONFIG_BTGW_PEER_FWD_BIG=1
+
+# Task stacks from sys.mem high-water marks in mcusim (W5500 + Wi-Fi + BLE,
+# 2026-11-30): eth used ~0.9 KB of 12 KB, httpd ~1.8 KB of 8 KB. SMP stays at
+# the default: an OTA upload is its deepest path.
+CONFIG_BTGW_ETH_TASK_STACK=4096
+CONFIG_BTGW_HTTPD_STACK=6144

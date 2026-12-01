@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "sdkconfig.h"
+#include "board.h"
 #include "esp_cache.h"
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -13,6 +14,8 @@
 #include "psa/crypto.h"
 
 #include "ble_pex.h"
+#include "esp_heap_caps.h"
+#include "pex_esp_groups.h"
 #include "fs_lfs.h"
 #include "ota/ota_pubkey.h"
 #include "pex_rt.h"
@@ -21,9 +24,12 @@
 extern const pex_group_t pex_group_bt;
 
 static const char *TAG = "pex";
-/* DRAM, and executable only because CONFIG_ESP_SYSTEM_MEMPROT is off.
- * The IDRAM split would refuse instruction fetch from this pool. */
-static uint8_t pool[32 * 1024] __attribute__((aligned(8)));
+/* Internal DRAM from the heap, sized by CONFIG_BTGW_PEX_POOL_KB per board.
+ * Executable only because CONFIG_ESP_SYSTEM_MEMPROT is off: the IDRAM split
+ * would refuse instruction fetch from it. c5/c6 modules always run from a
+ * RAM copy (medany code reaches .data PC-relative), so the anker module needs
+ * its image plus bss here. */
+static uint8_t *pool;
 static const esp_partition_t *pex_part;
 static const void *pex_map;
 static esp_partition_mmap_handle_t pex_mmap;
@@ -98,11 +104,23 @@ void pex_host_init(void) {
     } else {
         ESP_LOGW(TAG, "no PEX partition; install is unavailable");
     }
+    size_t pool_size = (size_t)CONFIG_BTGW_PEX_POOL_KB * 1024;
+    pool = NULL;
+#if CONFIG_BTGW_PEX_POOL_IN_PSRAM
+    pool = heap_caps_aligned_alloc(8, pool_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (pool) ESP_LOGI(TAG, "PEX pool %u KB in PSRAM at %p", (unsigned)CONFIG_BTGW_PEX_POOL_KB, pool);
+#endif
+    if (!pool) pool = heap_caps_aligned_alloc(8, pool_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!pool) {
+        ESP_LOGE(TAG, "no %u KB for the PEX pool (largest free %u)", (unsigned)CONFIG_BTGW_PEX_POOL_KB,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        return;
+    }
     pex_config_t c = {
-        .pool = pool, .pool_size = sizeof pool,
+        .pool = pool, .pool_size = pool_size,
         .policy = PEX_POLICY_ALLOW_UNSIGNED,
-        .verify = pex_verify, .host_name = "esp32c5", .flash = fp,
-        .on_unload = ble_pex_unload,
+        .verify = pex_verify, .host_name = BTGW_BOARD, .flash = fp,
+        .on_unload = pex_esp_unload,
     };
     if (pex_init(&c) != PEX_OK) {
         ESP_LOGE(TAG, "pex_init failed: %s", pex_errmsg());
@@ -111,6 +129,7 @@ void pex_host_init(void) {
     if (pex_register_group(&pex_group_bt) != PEX_OK) {
         ESP_LOGE(TAG, "bt group: %s", pex_errmsg());
     }
+    pex_esp_groups_register();
     ble_pex_start();
     up = true;
 }
@@ -278,14 +297,14 @@ static int file_read(void *ctx, uint32_t off, void *dst, uint32_t n) {
     return fs_pread(*(fs_rd_t **)ctx, off, dst, n);
 }
 
-/* Installed copy first, then pex/<name>.c5.pex. Starts it. */
+/* Installed copy first, then pex/<name>.<arch>.pex. Starts it. */
 static int load_installed_or_file(const char *name) {
     int err = 0;
     pex_load_opts_t opt = { .name = name };
     pex_mod_t *m = pex_load_installed(name, &opt, &err);
     if (!m) {
         char path[64];
-        snprintf(path, sizeof path, "pex/%s.c5.pex", name);
+        snprintf(path, sizeof path, "pex/%s." BTGW_PEX_ARCH ".pex", name);
         if (load_from_path(path, name, true, &err)) return err ? err : PEX_EIO;
         return PEX_OK;
     }
@@ -326,7 +345,7 @@ static int op_load(const char *frame, char *dst, size_t cap, const char **err) {
                 return 0;
             }
         }
-        snprintf(path, sizeof path, "pex/%s.c5.pex", name);
+        snprintf(path, sizeof path, "pex/%s." BTGW_PEX_ARCH ".pex", name);
     }
     if (load_from_path(path, name, false, &lerr)) {
         *err = pex_errmsg();
@@ -351,12 +370,13 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
                      (unsigned long)st.entries, (unsigned long)st.rw_area, (unsigned long)st.rw_room);
         }
         int n = snprintf(dst, cap,
-            "{\"runtime\":\"%s\",\"api\":\"%d.%d\",\"arch\":\"c5\",\"up\":true,\"policy\":\"%s\","
-            "\"pool\":{\"size\":%lu,\"free\":%lu,\"largest\":%lu,\"configured_kb\":32,\"static\":true},"
+            "{\"runtime\":\"%s\",\"api\":\"%d.%d\",\"arch\":\"" BTGW_PEX_ARCH "\",\"up\":true,\"policy\":\"%s\","
+            "\"pool\":{\"size\":%lu,\"free\":%lu,\"largest\":%lu,\"configured_kb\":%d,\"static\":false},"
             "\"xip\":%s,\"c_heap_free\":0,\"c_heap_top\":0,\"prev_fault\":null,\"modules\":",
             PEX_RT_VERSION, PEX_API_MAJOR, PEX_API_MINOR,
             (pex_get_policy() & PEX_POLICY_ALLOW_UNSIGNED) ? "UNSIGNED ALLOWED (development)" : "signed-only",
-            (unsigned long)ps.pool_size, (unsigned long)ps.pool_free, (unsigned long)ps.pool_largest, xs);
+            (unsigned long)ps.pool_size, (unsigned long)ps.pool_free, (unsigned long)ps.pool_largest,
+            CONFIG_BTGW_PEX_POOL_KB, xs);
         int k = pex_list_json(dst + n, cap - (size_t)n - 2);
         if (k < 0) { *err = "list too large"; rc = -1; }
         else snprintf(dst + n + k, cap - (size_t)(n + k), "}");
@@ -390,7 +410,7 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
         char name[24] = "", path[96] = "";
         pex_json_str(frame, "params.name", name, sizeof name);
         pex_json_str(frame, "params.path", path, sizeof path);
-        if (!path[0] && name[0]) snprintf(path, sizeof path, "pex/%s.c5.pex", name);
+        if (!path[0] && name[0]) snprintf(path, sizeof path, "pex/%s." BTGW_PEX_ARCH ".pex", name);
         uint32_t sz = 0;
         fs_rd_t *rd = path[0] ? fs_open_read(path, &sz) : NULL;
         if (!rd) { *err = "not found"; rc = -1; }

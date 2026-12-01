@@ -1,0 +1,22 @@
+# Seeed Studio XIAO ESP32-C6: 4 MB flash, no PSRAM. Layered on
+# esp32c5/sdkconfig.defaults; uses the shared partitions.csv.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# GPIO3 low powers the RF switch; GPIO14 low selects the on-board antenna.
+CONFIG_BTGW_BOARD_RF_SWITCH=y
+CONFIG_BTGW_BOARD_RF_SWITCH_EN_GPIO=3
+CONFIG_BTGW_BOARD_RF_ANT_SEL_GPIO=14
+# CONFIG_BTGW_BOARD_RF_ANT_EXTERNAL is not set
+
+# W5500, if one is wired, on the XIAO header: D8 SCK, D10 MOSI, D9 MISO,
+# D2 CS, D1 INT, D0 RST. GPIO6/7 (the DevKitC-1 defaults) are not broken out.
+CONFIG_ETH_W5500_SCK=19
+CONFIG_ETH_W5500_MOSI=18
+CONFIG_ETH_W5500_MISO=20
+CONFIG_ETH_W5500_CS=2
+CONFIG_ETH_W5500_INT=1
+CONFIG_ETH_W5500_RST=0
+
+# -Og (the IDF default) leaves the BLE image within a few KB of the 1.5 MB
+# slot. -Os is what the C5 boards use too.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

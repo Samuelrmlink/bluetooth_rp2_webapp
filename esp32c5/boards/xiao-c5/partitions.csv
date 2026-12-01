@@ -1,0 +1,11 @@
+# Seeed Xiao ESP32-C5, 8 MB flash. Same partitions and subtypes as the 4 MB
+# table (littlefs 0x81, pex 0x82), with room for larger app slots and the
+# web assets this board serves.
+# Name,     Type, SubType, Offset,   Size,     Flags
+nvs,        data, nvs,     0x9000,   0x6000,
+otadata,    data, ota,     0xf000,   0x2000,
+phy_init,   data, phy,     0x11000,  0x1000,
+ota_0,      app,  ota_0,   0x20000,  0x200000,
+ota_1,      app,  ota_1,   0x220000, 0x200000,
+littlefs,   data, 0x81,    0x420000, 0x380000,
+pex,        data, 0x82,    0x7a0000, 0x60000,
