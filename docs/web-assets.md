@@ -38,7 +38,7 @@ module under one).
 | peers | other boards' tools | `mdns` | 4 KB |
 | sd, wifi, ethernet, wireguard | their Settings sections | `sd`, `wifi`, `eth`/`uplink`, `wg` | 1–4 KB each |
 
-Profiles (`web/profiles/*.json`) are named feature lists: `full`,
+Profiles (`web/profiles/*.json`) are named feature lists: `full` (the RP2350), `host` (the page the BTGW host serves: full plus its Web assets section and /api/host/apps),
 `esp32c6-noble` (the C6 without BLE: 5 files, 213 KB, about 55 blocks), `esp32-ble` (the C5 or C6 BLE image).
 
 ## Loading
