@@ -32,6 +32,7 @@ import { loadExtensions } from './extensions.js';
 import { startUiHost } from './uihost.js';
 import { createRegistry, loadFolderLaunchers, loadHostLaunchers, normalizeLauncher } from './launchers.js';
 import { CORE_SECTIONS, placeSection } from './settings/index.js';
+import { restoreTabName, showTabName, boardName } from './tabtitle.js';
 import { Features, needsMet } from './features.js';
 import { LazyWindow } from './lazywin.js';
 import { list, readText, setSd, absentAtRoot } from './fs.js';
@@ -865,6 +866,7 @@ class App {
         setSd((s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
         this._gateWindows(s);
         info.textContent = s.firmware ? `firmware ${s.firmware}` : '';
+        boardName(this.ws, s).then(showTabName);
       } catch {
         info.textContent = '';
       }
@@ -913,6 +915,7 @@ class App {
 // The feature table first (packed: already in the page; unpacked: one fetch
 // of features.json), then the app. The page waits on __btgwReady.
 window.__btgwReady = Features.boot().then((features) => {
+  restoreTabName();
   window.__btgwApp = new App(features);
   return window.__btgwApp;
 });
