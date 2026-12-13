@@ -95,7 +95,7 @@ python3 tools/swd_provision.py \
 ### Build & Version Metadata
 
 - **Date**: 2026-12-13 (`2026-12-13T17:01:09Z` / `11:01 CST`)
-- **Git Branch**: `feature/pex-swd` (target-CPU SRAM stub acceleration; default enabled, gated by `--no-flasher-stub` / `flasher_stub: false` / `CONFIG_SWD_FLASHER_STUB`)
+- **Git Branch / Commit**: `feature/pex-swd` @ [`3ed77df`](https://github.com/Samuelrmlink/bluetooth_rp2_webapp/commit/3ed77df) (target-CPU SRAM stub acceleration; default enabled, gated by `--no-flasher-stub` / `flasher_stub: false` / `CONFIG_SWD_FLASHER_STUB`)
 - **BTGW Host Board**: Waveshare RP2350B-Plus-W (`configs/waveshare_rp2350b_w_defconfig`, mDNS `btgw-swdtest.local` -> `192.168.1.192`, Wi-Fi station uplink)
 - **PEX Module**: `swd_rp2040.m33.pex` (`pex/modules/swd/configs/rp2040_defconfig`)
   - **Version**: `0.1.0` (`reloc` model, XIP installed at offset `8192`)
@@ -164,3 +164,60 @@ python3 tools/swd_provision.py \
     --verify-host btgw-rp2040-prov.local \
     --verify-timeout 40
 ```
+
+---
+
+## RP2350A Target (Pico 2 non-W) via BTGW RP2350 Host — ARM Cortex-M33 & Hazard3 RISC-V (2026-12-13)
+
+### Build & Version Metadata
+
+- **Date**: 2026-12-13 (ARM STUB benchmark `12:41 CST`; Hazard3 RISC-V live verification `15:58 CST`)
+- **Git Branch**: `feature/pex-swd`
+- **BTGW Host Board**: Waveshare RP2350B-Plus-W (`configs/waveshare_rp2350b_w_defconfig`, mDNS `btgw-swdtest.local` -> `192.168.1.192`, Wi-Fi station uplink)
+- **PEX Module**: `swd_rp2350.m33.pex` (`pex/modules/swd/configs/rp2350_defconfig`)
+  - **Version**: `0.1.0` (`reloc` model, XIP installed at offset `8192`)
+  - **ARM Benchmark Build**: `85,648 B` (`build_id: 0e158932ad4fb15144e330ff98e8b370`)
+  - **ARM + Hazard3 RISC-V Build**: `91,848 B` (`build_id: b5808814c079fed61775ae4e807fbefc`, `text 55904`, `ro 21004`, `data 244`, `bss 35344`; `RO relocs 878`, `RW relocs 0`, `59 imports`, `9 exports`)
+- **Target MCU**: Raspberry Pi RP2350A (standard non-W Pico 2 board)
+  - `DPIDR`: `1275147383` (`0x4C013477`, ADIv6 DPv3), `CHIP_ID`: `536889639` (`0x20004927`)
+  - Flash: `4,194,304 B` (4 MiB), RAM: `532,480 B` (520 KiB), `page_size`: `4,096 B` (`512 B` under `--no-flasher-stub`), `sector_size`: `4,096 B`
+- **Target Firmwares Verified Live**:
+  1. **ARM Cortex-M33**: `btgw.bin` built from `configs/pico2_defconfig` (`660,992 B` / `646 KiB`, non-W Pico 2, `_SEGGER_RTT @ 0x2003fe40`, `LFS2 @ 0x250000`, `300 × 4 KiB` = `1,200 KiB`)
+  2. **Hazard3 RISC-V**: `hazard3_demo.bin` built with Pico SDK 2.3.0 (`PICO_PLATFORM=rp2350-riscv`, `riscv32-pico-elf-gcc 16.1.0`, `23,632 B`, `crc32=0x31677d7e`, `_SEGGER_RTT @ 0x20002498`, PWM breathing on onboard `GP25` LED + SBA telemetry at `0x2007F000`)
+
+### ARM Cortex-M33 Provisioning Benchmark (Default STUB Mode, `150 MHz PLL_SYS`)
+
+- **SWD Configuration**: `SWD_CLK = GP21`, `SWD_DATA = GP20`, `nRESET = -1` (2-wire SWD), `gpio @ 8000 kHz`, `window = 10`, `flasher_stub = True`
+- **Payload**: `1,129,900 B` streamed across `2,207 × 512 B` chunks (`btgw.bin` `646 KiB` + `119`-asset trimmed LFS2 @ `0x250000`), plus `10,240 B` `btgw-rp2350_device.tar` (`cfg/hostname.json`)
+
+| Phase | Duration (s) | Throughput / Details |
+| --- | ---: | --- |
+| PC image, LFS2, UF2 & `.tar` pack (`pack_target_image.py`) | `0.147` | Builds `_lfs2.bin`, `_with_LFS2.bin`, `_with_LFS2.uf2`, `_base.tar`, `_device.tar` |
+| SWD connect + reset/halt | `0.014` | ADIv6 DPv3 (`0x4C013477`), Secure AHB5-AP `CSW.SProt=0`, `gpio @ 8000 kHz` |
+| Manifest parse | `0.006` | `5.8 ms` |
+| Flash erase (firmware + LFS2 regions) | `1.056` | `0xD8` 64 KiB block erase |
+| Base image SWD stream (`1,129,900 B`) | **`30.531`** | **`36.1 KiB/s`** sustained (`2,207` chunks, `window=10`, 4 KiB coalesced writes) |
+| `flash_finish` + CRC32 verification | **`3.548`** | Target SRAM Thumb-1 CRC32 stub @ `150 MHz PLL_SYS` |
+| Device tar upload (`lfs:/swd_dev.tar`) | `0.098` | `10,240 B` HTTP `PUT` to BTGW |
+| Device tar SWD execution (5 steps) | **`0.461`** | Target SRAM Thumb-1 LFS2 stub mount + write `cfg/hostname.json` + Watchdog reset |
+| **Combined `swd_provision.py` runtime** | **`35.775`** | Wrapper subprocess time: `35.920 s` |
+| **Total end-to-end (PC pack + flash + device cfg + reset)** | **`36.066`** | Uninterrupted script runtime |
+
+- **Post-Flash ARM Live Checks (all passed)**:
+  - Direct-register hardware PWM breathing on onboard `GP25` LED verified visually.
+  - Non-intrusive RTT attached to `_SEGGER_RTT @ 0x2003fe40` (`up: 3, down: 3`).
+  - `swd.lfs` mounted `300 × 4 KiB @ 0x250000` and read back `/cfg/hostname.json` = `{"name":"btgw-rp2350-prov"}`.
+  - `--no-flasher-stub` fallback (`flasher_stub: false`, `page_size = 512`, 4 KiB DAP readback CRC32) verified live.
+
+### Hazard3 RISC-V Live Verification (2 Back-to-Back End-to-End Runs)
+
+- **Debug Transport**: RISC-V Debug Module v0.13.2 behind ADIv6 APB-AP `0x0000A000` with System Bus Access (SBA) for non-intrusive memory/RTT reads and 2-word `PROGBUF` (`csrr`/`csrw` via `s0`) fallback for CSR access (`dpc`, `dcsr`, `misa`).
+- **Seamless Dual-Architecture Flashing**:
+  - Run 1 (from ARM Cortex-M33): flashed & CRC32-verified `23,632 B` `hazard3_demo.bin` in **`1.569 s`**, cleared `POWMAN_CHIP_RESET.RESCUE_FLAG`, and booted natively into Hazard3 via BootROM `PICOBIN IMAGE_DEF` using a 3 ms delayed Watchdog countdown.
+  - Run 2 (starting directly from a live running Hazard3 core): `Pre-flash connect` auto-detected `core=hazard3`, switched cleanly to ARM Cortex-M33 via `RP-AP` rescue (`0x00080000`) with BootROM `MPU_CTRL=0` & `MSPLIM=0` init, re-flashed & CRC32-verified `hazard3_demo.bin` in **`1.391 s`**, and rebooted back into Hazard3 RISC-V with zero SW-DP lockups.
+- **Verified Live Hazard3 Operations**:
+  - Auto-detected `core = "hazard3"` (`DP_SELECT` + AHB5-AP `CSW.DeviceEn == 0` -> APB-AP `0xA000` + `OTP_ARCHSEL_STATUS`).
+  - Non-intrusive SBA telemetry read at `0x2007F000`: `magic=0x48415a33`, `mhartid=0`, `misa=0x40901105`, `marchid=0x0000001b` (Hazard3), live incrementing `tick=2->3`.
+  - Non-intrusive RTT streaming over SBA (`_SEGGER_RTT @ 0x20002498`, `swd.rtt.up`): captured live `"Hazard3 RISC-V alive! mhartid=0 misa=0x40901105 marchid=0x0000001b tick=1..3"` lines.
+  - Core debug control: `halt`, `regs` (`core=hazard3`, `hart=0`, `dpc=0x10000c0e`, `dcsr=0x400006c3`, `misa=0x40901105`, `sp=0x20081fb0`, `ra=0x10000b98`, all 32 GPRs), `step` (`dpc 0x10000c0e -> 0x10000baa`), `resume` (`tick=3->5`), and interactive `set_arch arm` -> Watchdog reboot back to `hazard3`.
+  - Onboard green `GP25` LED visually confirmed smoothly breathing under Hazard3 RISC-V firmware.

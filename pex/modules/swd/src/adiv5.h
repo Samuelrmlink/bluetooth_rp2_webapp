@@ -60,10 +60,14 @@ typedef struct {
     uint32_t select_cache;
     uint32_t csw_base;
     uint32_t csw_cur;
+    uint32_t rv_csw_base;
     uint8_t  ap_sel;
     uint8_t  is_adiv6;
     uint8_t  connected;
     uint8_t  no_flasher_stub; /* 1 = disable SRAM flashloader & CRC32 stubs (--no-flasher-stub) */
+    uint8_t  use_sba;         /* 1 = route adiv5_mem_* via RISC-V Debug Module SBA */
+    uint8_t  rv_active;       /* 1 = active core is RISC-V (Hazard3 on RP2350) */
+    uint8_t  rv_hart;         /* selected RISC-V hart (0 or 1) */
 } adiv5_ctx_t;
 
 #ifdef CONFIG_SWD_FLASHER_STUB
@@ -76,6 +80,9 @@ int adiv5_connect(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy);
 int adiv5_connect_target(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy,
                          uint32_t targetsel, uint8_t dormant, uint32_t ap_base);
 void adiv5_disconnect(adiv5_ctx_t *ctx);
+#ifdef CONFIG_SWD_TARGET_RP2350
+int adiv5_rp2350_rescue(adiv5_ctx_t *ctx);
+#endif
 
 int adiv5_dp_read(adiv5_ctx_t *ctx, uint8_t addr, uint32_t *out);
 int adiv5_dp_write(adiv5_ctx_t *ctx, uint8_t addr, uint32_t val);

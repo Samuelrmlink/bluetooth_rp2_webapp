@@ -139,6 +139,9 @@ static int build_caps_json(char *dst, size_t cap) {
 #else
     pex_jw_bool(&w, "flasher_stub", 0);
 #endif
+#ifdef CONFIG_SWD_TARGET_RP2350
+    pex_jw_bool(&w, "hazard3", 1);
+#endif
     pex_jw_end(&w);
 
     pex_jw_obj(&w, "default_pins");
@@ -159,6 +162,9 @@ static int build_caps_json(char *dst, size_t cap) {
         pex_jw_int(&w, "page_size", (int64_t)s_tinfo.page_size);
         pex_jw_int(&w, "sector_size", (int64_t)s_tinfo.sector_size);
         pex_jw_bool(&w, "locked", s_tinfo.locked);
+        if (s_tgt && s_tgt->core_arch) {
+            pex_jw_str(&w, "core", s_tgt->core_arch(&s_dap));
+        }
     }
     pex_jw_end(&w);
     return pex_jw_finish(&w);
@@ -221,15 +227,25 @@ static int connect_with_json(const char *json, char *err_buf, size_t err_cap) {
                               s_tgt ? s_tgt->dormant : 0u,
                               s_tgt ? s_tgt->ap_base : 0u);
     if (rc < 0) {
+        uint32_t dpidr = s_dap.dpidr, apidr = s_dap.ap_idr;
         disconnect_all();
-        return reply_err(err_buf, err_cap, rc, "SWD connect failed (no target response)");
+        static char dmsg[96];
+        pex_snprintf(dmsg, sizeof dmsg, "SWD connect failed (rc=%d dpidr=0x%08x apidr=0x%08x)",
+                     rc, (unsigned)dpidr, (unsigned)apidr);
+        return reply_err(err_buf, err_cap, rc, dmsg);
     }
     s_dap.no_flasher_stub = (uint8_t)(!use_stub);
     if (s_tgt && s_tgt->probe) {
         rc = s_tgt->probe(&s_dap, &s_tinfo);
         if (rc < 0) {
+            uint32_t dpidr = s_dap.dpidr, apidr = s_dap.ap_idr;
+            uint8_t rv = s_dap.rv_active, sba = s_dap.use_sba;
             disconnect_all();
-            return reply_err(err_buf, err_cap, rc, "target probe failed");
+            static char pmsg[96];
+            pex_snprintf(pmsg, sizeof pmsg,
+                         "target probe failed (rc=%d rv=%u sba=%u dpidr=0x%08x apidr=0x%08x)",
+                         rc, (unsigned)rv, (unsigned)sba, (unsigned)dpidr, (unsigned)apidr);
+            return reply_err(err_buf, err_cap, rc, pmsg);
         }
     }
     return PEX_OK;
@@ -257,7 +273,7 @@ static int op_swd_ctl(void *arg, const char *params, char *reply, size_t cap) {
     if (!s_dap.connected) { return reply_err(reply, cap, PEX_ESTATE, "not connected"); }
 
     if (strcmp(act, "halt") == 0) {
-        int rc = cm_halt(&s_dap);
+        int rc = (s_tgt && s_tgt->halt) ? s_tgt->halt(&s_dap) : cm_halt(&s_dap);
         if (rc < 0) { return reply_err(reply, cap, rc, "halt failed"); }
         pex_snprintf(reply, cap, "{\"halted\":true}");
         return (int)strlen(reply);
@@ -265,16 +281,26 @@ static int op_swd_ctl(void *arg, const char *params, char *reply, size_t cap) {
     if (strcmp(act, "resume") == 0) {
         int detach = 0;
         pex_json_bool(params, "detach", &detach);
-        int rc = cm_resume(&s_dap, detach);
+        int rc = (s_tgt && s_tgt->resume) ? s_tgt->resume(&s_dap, detach) : cm_resume(&s_dap, detach);
         if (rc < 0) { return reply_err(reply, cap, rc, "resume failed"); }
         pex_snprintf(reply, cap, "{\"halted\":false}");
         return (int)strlen(reply);
     }
     if (strcmp(act, "step") == 0) {
-        int rc = cm_step(&s_dap);
+        int rc = (s_tgt && s_tgt->step) ? s_tgt->step(&s_dap) : cm_step(&s_dap);
         if (rc < 0) { return reply_err(reply, cap, rc, "step failed"); }
         pex_snprintf(reply, cap, "{\"halted\":true}");
         return (int)strlen(reply);
+    }
+    if (strcmp(act, "set_arch") == 0) {
+        if (!s_tgt || !s_tgt->set_arch) { return reply_err(reply, cap, PEX_ENOTSUP, "arch switch unsupported"); }
+        char arch[16] = "arm";
+        int halt = 1;
+        pex_json_str(params, "arch", arch, sizeof arch);
+        pex_json_bool(params, "halt", &halt);
+        int rc = s_tgt->set_arch(&s_dap, arch, halt);
+        if (rc < 0) { return reply_err(reply, cap, rc, "set_arch failed"); }
+        return build_caps_json(reply, cap);
     }
     if (strcmp(act, "reset") == 0) {
         int halt = 0, nreset = 0;
@@ -295,6 +321,11 @@ static int op_swd_ctl(void *arg, const char *params, char *reply, size_t cap) {
         return (int)strlen(reply);
     }
     if (strcmp(act, "regs") == 0) {
+        if (s_tgt && s_tgt->read_regs) {
+            int rc = s_tgt->read_regs(&s_dap, reply, cap);
+            if (rc < 0) { return reply_err(reply, cap, rc, "reg read failed"); }
+            return rc;
+        }
         int rc = cm_halt(&s_dap);
         if (rc < 0) { return reply_err(reply, cap, rc, "halt failed"); }
         pex_jw_t w;

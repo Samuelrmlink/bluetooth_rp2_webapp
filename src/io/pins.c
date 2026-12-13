@@ -15,7 +15,9 @@ static pin_slot_t slots[PIN_COUNT];
 
 /* Permanently unavailable on this board. Claiming one of these takes the radio
  * down, and with it both transports and the only way back in. */
+#ifdef APP_RADIO_PINS
 static const uint8_t reserved[] = APP_RADIO_PINS;
+#endif
 
 /* Idempotent: a system driver (the W5500, through spibus) may reserve its
  * pins during network init, before the io module's init runs this from
@@ -26,6 +28,7 @@ void pins_init(void) {
     if (inited) { return; }
     inited = true;
     memset(slots, 0, sizeof(slots));
+#ifdef APP_RADIO_PINS
     for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
         uint8_t p = reserved[i];
         if (p < PIN_COUNT) {
@@ -36,6 +39,9 @@ void pins_init(void) {
     }
     printf("io: pin broker up, %u reserved for the radio\n",
            (unsigned)(sizeof(reserved) / sizeof(reserved[0])));
+#else
+    printf("io: pin broker up, 0 reserved for the radio\n");
+#endif
 }
 
 bool pins_reserve(uint8_t pin, pin_function_t fn, const char *owner) {

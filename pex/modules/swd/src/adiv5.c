@@ -1,7 +1,15 @@
 #include "pex.h"
 #include "adiv5.h"
+#ifdef CONFIG_SWD_TARGET_RP2350
+#include "rv_debug.h"
+#endif
 
-#define SWD_WAIT_RETRIES 64
+#define SWD_WAIT_RETRIES 256
+
+static void spin_ms(uint32_t ms) {
+    uint32_t t0 = pex_ms();
+    for (uint32_t i = 0; i < 2000000u && (uint32_t)(pex_ms() - t0) < ms; i++) { }
+}
 
 const swd_phy_ops_t *swd_phy_select(const char *name) {
     if (!name || !name[0] || strcmp(name, "auto") == 0) {
@@ -142,19 +150,37 @@ int adiv5_connect_target(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy,
 
     rc = adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_ALL);
     if (rc < 0) { return rc; }
-    if (!ctx->is_adiv6) {
-        rc = set_select(ctx, 0, 0);
-        if (rc < 0) { return rc; }
-    } else {
-        ctx->select_cache = 0xFFFFFFFFu;
+
+    /* Try to zero DP_SELECT (DPBANKSEL=0); if an earlier AP write was mid-flight across
+     * reset, DP_SELECT may return WAIT — fall through to CTRL_STAT/abort recovery. */
+    uint32_t cs = 0;
+    adiv5_dp_read(ctx, ADIV5_DP_CTRL_STAT, &cs);
+    rc = adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0u);
+    if (rc < 0 && !ctx->is_adiv6) {
+        ctx->ap_idr = cs;
+        return rc;
     }
+    ctx->select_cache = ctx->is_adiv6 ? 0xFFFFFFFFu : 0u;
 
     uint32_t want = ADIV5_CS_CDBGPWRUPREQ | ADIV5_CS_CSYSPWRUPREQ;
     rc = adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, want);
-    if (rc < 0) { return rc; }
+    if (rc == PEX_EAGAIN && ctx->is_adiv6 && ctx->dpidr == 0x4C013477u) {
+        /* Release any lingering RP-AP RESCUE_RESTART or stalled AP before retrying CTRL_STAT */
+        adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_DAPABORT | ADIV5_ABORT_ALL);
+        adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0x00080000u);
+        uint32_t v0 = 0u;
+        xfer_retry(ctx, 1, 0, 0x00u, &v0);
+        spin_ms(5u);
+        adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_ALL);
+        adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0u);
+        rc = adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, want);
+    }
+    if (rc < 0) {
+        adiv5_dp_read(ctx, ADIV5_DP_CTRL_STAT, &ctx->ap_idr);
+        return rc;
+    }
 
     uint32_t ack_mask = ADIV5_CS_CDBGPWRUPACK | ADIV5_CS_CSYSPWRUPACK;
-    uint32_t cs = 0;
     for (int i = 0; i < 200; i++) {
         rc = adiv5_dp_read(ctx, ADIV5_DP_CTRL_STAT, &cs);
         if (rc < 0) { return rc; }
@@ -163,19 +189,118 @@ int adiv5_connect_target(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy,
     if ((cs & ack_mask) != ack_mask) { return PEX_EIO; }
 
     rc = adiv5_ap_read(ctx, 0, ADIV5_AP_IDR, &ctx->ap_idr);
+    uint32_t csw = 0;
+    int csw_rc = (rc == PEX_OK) ? adiv5_ap_read(ctx, 0, ADIV5_AP_CSW, &csw) : rc;
+#ifdef CONFIG_SWD_TARGET_RP2350
+    /* On RP2350, Core 0's AHB5-AP (0x2000) is disabled (CSW.DeviceEn bit 6 == 0, or
+     * IDR fails/reads 0) whenever Core 0 is switched to Hazard3 RISC-V mode. Probe
+     * the RISC-V Debug Module (APB-AP 0xA000) + SBA before considering rescue reset. */
+    if (ctx->is_adiv6 && ctx->dpidr == 0x4C013477u &&
+        (rc < 0 || ctx->ap_idr == 0u || ctx->ap_idr == 0xFFFFFFFFu ||
+         csw_rc < 0 || (csw != 0u && (csw & 0x40u) == 0u))) {
+        adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_DAPABORT | ADIV5_ABORT_ALL);
+        int rrc = rv_dm_init(ctx);
+        if (rrc == PEX_OK) {
+            ctx->connected = 1u;
+            uint32_t dmst = 0, arch_st = 0;
+            rv_dm_read(ctx, RV_DM_DMSTATUS, &dmst);
+            int arc = rv_sba_read32(ctx, 0x4012015Cu, &arch_st);
+            if ((arc == PEX_OK && (arch_st & 1u) != 0u) || !(dmst & RV_DMST_ALLUNAVAIL)) {
+                ctx->rv_active = 1u;
+                ctx->use_sba = (arc == PEX_OK) ? 1u : 0u;
+                return PEX_OK;
+            }
+            ctx->connected = 0u;
+        }
+    }
+#endif
+    if (rc == PEX_EAGAIN && ctx->is_adiv6 && ctx->dpidr == 0x4C013477u) {
+        /* RP2350 AHB5-AP stuck in WAIT and not in Hazard3 mode (e.g. frozen CLK_SYS):
+         * trigger RP-AP Rescue Reset (always retry v0=0 so RESCUE_RESTART is released). */
+        adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_DAPABORT | ADIV5_ABORT_ALL);
+        adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0x00080000u);
+        ctx->select_cache = 0x00080000u;
+        uint32_t v1 = 0x80000000u, v0 = 0u;
+        xfer_retry(ctx, 1, 0, 0x00u, &v1);
+        spin_ms(5u);
+        xfer_retry(ctx, 1, 0, 0x00u, &v0);
+        spin_ms(25u);
+        ctx->phy->line_reset();
+        adiv5_dp_read(ctx, ADIV5_DP_DPIDR, &ctx->dpidr);
+        adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_DAPABORT | ADIV5_ABORT_ALL);
+        adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0u);
+        ctx->select_cache = 0xFFFFFFFFu;
+        adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, want);
+        for (int i = 0; i < 200; i++) {
+            if (adiv5_dp_read(ctx, ADIV5_DP_CTRL_STAT, &cs) == PEX_OK && (cs & ack_mask) == ack_mask) {
+                break;
+            }
+        }
+        rc = adiv5_ap_read(ctx, 0, ADIV5_AP_IDR, &ctx->ap_idr);
+        csw_rc = (rc == PEX_OK) ? adiv5_ap_read(ctx, 0, ADIV5_AP_CSW, &csw) : rc;
+    }
     if (rc < 0) { return rc; }
 
-    /* Preserve device-specific CSW bits (Prot/Cache/DbgSwEnable) from initial CSW */
-    uint32_t csw = 0;
-    rc = adiv5_ap_read(ctx, 0, ADIV5_AP_CSW, &csw);
-    if (rc == PEX_OK && csw != 0u) {
-        ctx->csw_base = csw & ~(ADIV5_CSW_SIZE_MASK | ADIV5_CSW_ADDRINC_MASK);
+    /* Preserve device-specific CSW bits (Prot/Cache/DbgSwEnable) from initial CSW.
+     * Clear bit 30 (AHB5-AP SProt/HNONSEC; RES0 on AHB3-AP) so Cortex-M33 debug
+     * transfers (RP2350, EFR32 Series 2) execute with Secure privilege instead of
+     * tripping TrustZone/ACCESSCTRL faults. */
+    if (csw_rc == PEX_OK && csw != 0u) {
+        ctx->csw_base = csw & ~(ADIV5_CSW_SIZE_MASK | ADIV5_CSW_ADDRINC_MASK | (1u << 30));
+        if (ctx->is_adiv6) {
+            ctx->csw_base |= 0x23000000u; /* MasterType=1, HProt=Priv+Data */
+        }
     } else {
         ctx->csw_base = ADIV5_CSW_PROT_DEFAULT;
     }
     ctx->connected = 1;
     return PEX_OK;
 }
+
+#ifdef CONFIG_SWD_TARGET_RP2350
+/* Trigger RP2350 RP-AP (0x00080000) RESCUE_RESTART: resets the switched core into ARM
+ * Cortex-M33 BootROM rescue loop (sets POWMAN_CHIP_RESET.RESCUE_FLAG so BootROM does not
+ * scan flash or auto-switch to Hazard3), then re-syncs SW-DP and Secure AHB5-AP CSW. */
+int adiv5_rp2350_rescue(adiv5_ctx_t *ctx) {
+    if (!ctx || !ctx->phy || !ctx->is_adiv6) { return PEX_ENOTSUP; }
+    adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_DAPABORT | ADIV5_ABORT_ALL);
+    adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0x00080000u);
+    ctx->select_cache = 0x00080000u;
+    uint32_t v1 = 0x80000000u, v0 = 0u;
+    xfer_retry(ctx, 1, 0, 0x00u, &v1);
+    spin_ms(5u);
+    xfer_retry(ctx, 1, 0, 0x00u, &v0);
+    spin_ms(25u);
+
+    ctx->phy->line_reset();
+    adiv5_dp_read(ctx, ADIV5_DP_DPIDR, &ctx->dpidr);
+    adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_ALL);
+    adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0u);
+    ctx->select_cache = 0xFFFFFFFFu;
+    ctx->csw_cur = 0xFFFFFFFFu;
+    ctx->rv_active = 0u;
+    ctx->use_sba = 0u;
+
+    uint32_t want = ADIV5_CS_CDBGPWRUPREQ | ADIV5_CS_CSYSPWRUPREQ;
+    uint32_t ack_mask = ADIV5_CS_CDBGPWRUPACK | ADIV5_CS_CSYSPWRUPACK;
+    uint32_t cs = 0;
+    adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, want);
+    for (int i = 0; i < 200; i++) {
+        if (adiv5_dp_read(ctx, ADIV5_DP_CTRL_STAT, &cs) == PEX_OK && (cs & ack_mask) == ack_mask) {
+            break;
+        }
+    }
+    int rc = adiv5_ap_read(ctx, 0, ADIV5_AP_IDR, &ctx->ap_idr);
+    if (rc < 0) { return rc; }
+    uint32_t csw = 0;
+    if (adiv5_ap_read(ctx, 0, ADIV5_AP_CSW, &csw) == PEX_OK && csw != 0u) {
+        ctx->csw_base = (csw & ~(ADIV5_CSW_SIZE_MASK | ADIV5_CSW_ADDRINC_MASK | (1u << 30))) | 0x23000000u;
+    } else {
+        ctx->csw_base = ADIV5_CSW_PROT_DEFAULT;
+    }
+    return PEX_OK;
+}
+#endif
 
 int adiv5_connect(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy) {
     return adiv5_connect_target(ctx, phy, 0u, 0u, 0u);
@@ -184,6 +309,7 @@ int adiv5_connect(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy) {
 void adiv5_disconnect(adiv5_ctx_t *ctx) {
     if (!ctx) { return; }
     if (ctx->connected && ctx->phy) {
+        adiv5_dp_write(ctx, ADIV5_DP_SELECT, 0u);
         adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, 0u);
     }
     ctx->connected = 0;
@@ -199,6 +325,9 @@ static int ensure_csw(adiv5_ctx_t *ctx, uint32_t mode) {
 
 int adiv5_mem_read32(adiv5_ctx_t *ctx, uint32_t addr, uint32_t *out) {
     if (!ctx || !ctx->connected || !out) { return PEX_ESTATE; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_read32(ctx, addr, out); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_32 | ADIV5_CSW_ADDRINC_OFF);
     if (rc < 0) { return rc; }
     rc = adiv5_ap_write(ctx, ctx->ap_sel, ADIV5_AP_TAR, addr);
@@ -208,6 +337,9 @@ int adiv5_mem_read32(adiv5_ctx_t *ctx, uint32_t addr, uint32_t *out) {
 
 int adiv5_mem_write32(adiv5_ctx_t *ctx, uint32_t addr, uint32_t val) {
     if (!ctx || !ctx->connected) { return PEX_ESTATE; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_write32(ctx, addr, val); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_32 | ADIV5_CSW_ADDRINC_OFF);
     if (rc < 0) { return rc; }
     rc = adiv5_ap_write(ctx, ctx->ap_sel, ADIV5_AP_TAR, addr);
@@ -217,6 +349,9 @@ int adiv5_mem_write32(adiv5_ctx_t *ctx, uint32_t addr, uint32_t val) {
 
 int adiv5_mem_read16(adiv5_ctx_t *ctx, uint32_t addr, uint16_t *out) {
     if (!ctx || !ctx->connected || !out) { return PEX_ESTATE; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_read16(ctx, addr, out); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_16 | ADIV5_CSW_ADDRINC_OFF);
     if (rc < 0) { return rc; }
     rc = adiv5_ap_write(ctx, ctx->ap_sel, ADIV5_AP_TAR, addr);
@@ -230,6 +365,9 @@ int adiv5_mem_read16(adiv5_ctx_t *ctx, uint32_t addr, uint16_t *out) {
 
 int adiv5_mem_write16(adiv5_ctx_t *ctx, uint32_t addr, uint16_t val) {
     if (!ctx || !ctx->connected) { return PEX_ESTATE; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_write16(ctx, addr, val); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_16 | ADIV5_CSW_ADDRINC_OFF);
     if (rc < 0) { return rc; }
     rc = adiv5_ap_write(ctx, ctx->ap_sel, ADIV5_AP_TAR, addr);
@@ -240,6 +378,9 @@ int adiv5_mem_write16(adiv5_ctx_t *ctx, uint32_t addr, uint16_t val) {
 
 int adiv5_mem_read8(adiv5_ctx_t *ctx, uint32_t addr, uint8_t *out) {
     if (!ctx || !ctx->connected || !out) { return PEX_ESTATE; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_read8(ctx, addr, out); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_8 | ADIV5_CSW_ADDRINC_OFF);
     if (rc < 0) { return rc; }
     rc = adiv5_ap_write(ctx, ctx->ap_sel, ADIV5_AP_TAR, addr);
@@ -253,6 +394,9 @@ int adiv5_mem_read8(adiv5_ctx_t *ctx, uint32_t addr, uint8_t *out) {
 
 int adiv5_mem_write8(adiv5_ctx_t *ctx, uint32_t addr, uint8_t val) {
     if (!ctx || !ctx->connected) { return PEX_ESTATE; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_write8(ctx, addr, val); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_8 | ADIV5_CSW_ADDRINC_OFF);
     if (rc < 0) { return rc; }
     rc = adiv5_ap_write(ctx, ctx->ap_sel, ADIV5_AP_TAR, addr);
@@ -264,6 +408,9 @@ int adiv5_mem_write8(adiv5_ctx_t *ctx, uint32_t addr, uint8_t val) {
 int adiv5_mem_read_words(adiv5_ctx_t *ctx, uint32_t addr, uint32_t *dst, uint32_t nwords) {
     if (!ctx || !ctx->connected || (nwords && !dst)) { return PEX_ESTATE; }
     if (nwords == 0) { return PEX_OK; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_read_words(ctx, addr, dst, nwords); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_32 | ADIV5_CSW_ADDRINC_1);
     if (rc < 0) { return rc; }
 
@@ -299,6 +446,9 @@ int adiv5_mem_read_words(adiv5_ctx_t *ctx, uint32_t addr, uint32_t *dst, uint32_
 int adiv5_mem_write_words(adiv5_ctx_t *ctx, uint32_t addr, const uint32_t *src, uint32_t nwords) {
     if (!ctx || !ctx->connected || (nwords && !src)) { return PEX_ESTATE; }
     if (nwords == 0) { return PEX_OK; }
+#ifdef CONFIG_SWD_TARGET_RP2350
+    if (ctx->use_sba) { return rv_sba_write_words(ctx, addr, src, nwords); }
+#endif
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_32 | ADIV5_CSW_ADDRINC_1);
     if (rc < 0) { return rc; }
 

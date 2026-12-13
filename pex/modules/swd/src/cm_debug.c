@@ -104,6 +104,10 @@ int cm_reset(adiv5_ctx_t *ctx, int halt_after, int use_nreset) {
         if (rc < 0) { return rc; }
     }
 
+    /* Reset can clear AP CSW (e.g. RP2350 AHB5-AP SProt resets to Non-Secure) and DP SELECT */
+    ctx->select_cache = 0xFFFFFFFFu;
+    ctx->csw_cur = 0xFFFFFFFFu;
+
     uint32_t start = pex_ms();
     int saw_reset = 0;
     for (int tries = 0; ; tries++) {

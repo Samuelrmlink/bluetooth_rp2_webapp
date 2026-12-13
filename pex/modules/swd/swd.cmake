@@ -62,6 +62,7 @@ elseif(CONFIG_SWD_TARGET_RP2350)
     set(_swd_name swd_rp2350)
     set(_swd_desc "SWD debugger/flasher/RTT for RP2350")
     list(APPEND _swd_srcs
+        ${_swd_dir}/src/rv_debug.c
         ${_swd_dir}/src/targets/rp2_flash.c
         ${_swd_dir}/src/targets/target_rp2350.c)
 elseif(CONFIG_SWD_TARGET_EFR32MG21)

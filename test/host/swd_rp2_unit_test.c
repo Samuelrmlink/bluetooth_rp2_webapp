@@ -134,6 +134,24 @@ static struct {
     int      stub_crc_calls;
     int      stub_lfs_calls;
 
+#if SIM_IS_RP2350
+    uint32_t otp_archsel;
+    uint32_t otp_archsel_status;
+    uint32_t rv_ap_csw;
+    uint32_t rv_ap_tar;
+    uint32_t rv_dmcontrol;
+    uint32_t rv_data0;
+    uint32_t rv_sbcs;
+    uint32_t rv_sbaddr;
+    uint32_t rv_sbdata;
+    uint32_t rv_dpc;
+    uint32_t rv_dcsr;
+    uint32_t rv_misa;
+    uint32_t rv_regs[32];
+    int      rv_halted;
+    int      rv_sba_ops;
+#endif
+
     uint8_t  flash[256 * 1024];
     uint8_t  ram[64 * 1024];
 
@@ -163,6 +181,14 @@ static void mcu_init(void) {
     g_mcu.regs[13] = 0x20040000u;
     g_mcu.regs[15] = 0x10000100u;
     g_mcu.ap_csw = 0x23000002u;
+#if SIM_IS_RP2350
+    g_mcu.rv_ap_csw = 0x80000002u;
+    g_mcu.rv_dpc = 0x10000100u;
+    g_mcu.rv_dcsr = 0x40000003u;
+    g_mcu.rv_misa = 0x40901105u; /* RV32IMAC + X */
+    g_mcu.rv_regs[2] = 0x20082000u;
+    g_mcu.rv_regs[10] = 0x48415A33u; /* "HAZ3" */
+#endif
 }
 
 static uint32_t sim_ieee_crc32(uint32_t init_crc, const uint8_t *buf, uint32_t len) {
@@ -409,6 +435,10 @@ static uint32_t mcu_mem_read32(uint32_t addr) {
     if (addr == 0xE000EDF0u) { return g_mcu.dhcsr; }
     if (addr == 0xE000EDF8u) { return g_mcu.dcrdr; }
     if (addr == 0xE000ED00u) { return SIM_IS_RP2350 ? 0x411FD210u : 0x410CC601u; }
+#if SIM_IS_RP2350
+    if (addr == 0x40120158u) { return g_mcu.otp_archsel; }
+    if (addr == 0x4012015Cu) { return g_mcu.otp_archsel_status; }
+#endif
     return 0u;
 }
 
@@ -426,7 +456,7 @@ static void mcu_mem_write32_masked(uint32_t addr, uint32_t val, uint32_t mask) {
     if (addr == SIM_PSM_WDSEL_ADDR) { g_mcu.psm_wdsel = val; return; }
     if (addr == SIM_WD_SCR4_ADDR) { g_mcu.wd_scr4 = val; return; }
     if (addr == SIM_WD_CTRL_ADDR) {
-        if (val & (1u << 31)) {
+        if (val & ((1u << 31) | (1u << 30))) {
             expect(g_mcu.psm_wdsel == SIM_PSM_WDSEL_VAL, "Watchdog reset armed PSM_WDSEL");
             expect(g_mcu.wd_scr4 == 0u, "Watchdog cleared SCRATCH4 for clean flash boot");
             g_mcu.reset_count++;
@@ -453,13 +483,113 @@ static void mcu_mem_write32_masked(uint32_t addr, uint32_t val, uint32_t mask) {
         return;
     }
     if (addr == 0xE000EDF8u) { g_mcu.dcrdr = val; return; }
+#if SIM_IS_RP2350
+    if (addr == 0x40120158u) { g_mcu.otp_archsel = val & 3u; return; }
+    if (addr == 0x40018004u + 0x3000u && (val & (1u << 23))) {
+        g_mcu.otp_archsel_status = g_mcu.otp_archsel;
+        return;
+    }
+#endif
 }
+
+#if SIM_IS_RP2350
+static uint32_t rv_dm_sim_read(uint32_t byte_addr) {
+    uint32_t reg = byte_addr >> 2;
+    if (reg == 0x04u) { return g_mcu.rv_data0; }
+    if (reg == 0x10u) { return g_mcu.rv_dmcontrol; }
+    if (reg == 0x11u) {
+        uint32_t st = 2u; /* DM v0.13 */
+        if (g_mcu.rv_halted) { st |= (1u << 8) | (1u << 9); }
+        else                 { st |= (1u << 10) | (1u << 11) | (1u << 16) | (1u << 17); }
+        return st;
+    }
+    if (reg == 0x16u) { return 0u; } /* ABSTRACTCS: not busy, cmderr=0 */
+    if (reg == 0x38u) { return g_mcu.rv_sbcs & ~(7u << 12); }
+    if (reg == 0x39u) { return g_mcu.rv_sbaddr; }
+    if (reg == 0x3Cu) {
+        uint32_t v = g_mcu.rv_sbdata;
+        if (g_mcu.rv_sbcs & (1u << 16)) { g_mcu.rv_sbaddr += 4u; }
+        if (g_mcu.rv_sbcs & (1u << 15)) {
+            g_mcu.rv_sbdata = mcu_mem_read32(g_mcu.rv_sbaddr & ~3u);
+            g_mcu.rv_sba_ops++;
+        }
+        return v;
+    }
+    return 0u;
+}
+
+static void rv_dm_sim_write(uint32_t byte_addr, uint32_t val) {
+    uint32_t reg = byte_addr >> 2;
+    if (reg == 0x04u) { g_mcu.rv_data0 = val; return; }
+    if (reg == 0x10u) {
+        g_mcu.rv_dmcontrol = val & 0x03FF000Fu;
+        if (val & (1u << 31)) { g_mcu.rv_halted = 1; }
+        if (val & (1u << 30)) {
+            if (g_mcu.rv_dcsr & (1u << 2)) {
+                g_mcu.rv_dpc += 4u;
+                g_mcu.rv_halted = 1;
+            } else {
+                g_mcu.rv_halted = 0;
+            }
+        }
+        if ((val & (1u << 1)) && (val & (1u << 3))) {
+            g_mcu.rv_halted = 1;
+            g_mcu.reset_count++;
+        }
+        return;
+    }
+    if (reg == 0x17u) {
+        uint16_t regno = (uint16_t)(val & 0xFFFFu);
+        int wr = (val & (1u << 16)) != 0u;
+        uint32_t *slot = NULL;
+        if (regno >= 0x1000u && regno < 0x1020u) { slot = &g_mcu.rv_regs[regno - 0x1000u]; }
+        else if (regno == 0x07B1u) { slot = &g_mcu.rv_dpc; }
+        else if (regno == 0x07B0u) { slot = &g_mcu.rv_dcsr; }
+        else if (regno == 0x0301u) { slot = &g_mcu.rv_misa; }
+        if (slot) {
+            if (wr) { if (regno != 0x1000u) { *slot = g_mcu.rv_data0; } }
+            else    { g_mcu.rv_data0 = *slot; }
+        }
+        return;
+    }
+    if (reg == 0x38u) { g_mcu.rv_sbcs = val; return; }
+    if (reg == 0x39u) {
+        g_mcu.rv_sbaddr = val;
+        if (g_mcu.rv_sbcs & (1u << 20)) {
+            uint32_t acc = (g_mcu.rv_sbcs >> 17) & 7u;
+            uint32_t w = mcu_mem_read32(val & ~3u);
+            if (acc == 0u)      { g_mcu.rv_sbdata = (w >> ((val & 3u) * 8u)) & 0xFFu; }
+            else if (acc == 1u) { g_mcu.rv_sbdata = (w >> ((val & 2u) * 8u)) & 0xFFFFu; }
+            else                { g_mcu.rv_sbdata = w; }
+            g_mcu.rv_sba_ops++;
+        }
+        return;
+    }
+    if (reg == 0x3Cu) {
+        uint32_t acc = (g_mcu.rv_sbcs >> 17) & 7u;
+        uint32_t mask = 0xFFFFFFFFu, shifted = val;
+        if (acc == 0u)      { mask = 0xFFu << ((g_mcu.rv_sbaddr & 3u) * 8u); shifted = (val & 0xFFu) << ((g_mcu.rv_sbaddr & 3u) * 8u); }
+        else if (acc == 1u) { mask = 0xFFFFu << ((g_mcu.rv_sbaddr & 2u) * 8u); shifted = (val & 0xFFFFu) << ((g_mcu.rv_sbaddr & 2u) * 8u); }
+        mcu_mem_write32_masked(g_mcu.rv_sbaddr, shifted, mask);
+        g_mcu.rv_sba_ops++;
+        if (g_mcu.rv_sbcs & (1u << 16)) { g_mcu.rv_sbaddr += 4u; }
+        return;
+    }
+}
+#endif
 
 static int ap_bank_ok(uint8_t reg, uint8_t *full_out) {
 #if SIM_IS_RP2350
-    if ((g_mcu.dp_select & 0xFFFFFF00u) != (SIM_AP_BASE + 0xD00u)) { return 0; }
-    *full_out = (uint8_t)((g_mcu.dp_select & 0xF0u) | (reg & 0x0Cu));
-    return 1;
+    uint32_t hi = g_mcu.dp_select & 0xFFFFFF00u;
+    if (hi == (SIM_AP_BASE + 0xD00u)) {
+        *full_out = (uint8_t)((g_mcu.dp_select & 0xF0u) | (reg & 0x0Cu));
+        return 1;
+    }
+    if (hi == (0x0000A000u + 0xD00u)) {
+        *full_out = (uint8_t)((g_mcu.dp_select & 0xF0u) | (reg & 0x0Cu));
+        return 2; /* RISC-V Debug Module APB-AP */
+    }
+    return 0;
 #else
     if ((g_mcu.dp_select & 0xFF000000u) != 0u) { return 0; }
     *full_out = (uint8_t)((g_mcu.dp_select & 0xF0u) | (reg & 0x0Cu));
@@ -478,7 +608,17 @@ static void mcu_tar_inc(void) {
 
 static uint32_t mcu_ap_read(uint8_t reg) {
     uint8_t full = 0;
-    if (!ap_bank_ok(reg, &full)) { return 0u; }
+    int which = ap_bank_ok(reg, &full);
+    if (!which) { return 0u; }
+#if SIM_IS_RP2350
+    if (which == 2) {
+        if (full == 0x00u) { return g_mcu.rv_ap_csw; }
+        if (full == 0x04u) { return g_mcu.rv_ap_tar; }
+        if (full == 0x0Cu) { return rv_dm_sim_read(g_mcu.rv_ap_tar); }
+        if (full == 0xFCu) { return 0x04770002u; } /* APB-AP IDR */
+        return 0u;
+    }
+#endif
     if (full == 0x00u) { return g_mcu.ap_csw; }
     if (full == 0x04u) { return g_mcu.ap_tar; }
     if (full == 0x0Cu) {
@@ -492,7 +632,16 @@ static uint32_t mcu_ap_read(uint8_t reg) {
 
 static void mcu_ap_write(uint8_t reg, uint32_t val) {
     uint8_t full = 0;
-    if (!ap_bank_ok(reg, &full)) { return; }
+    int which = ap_bank_ok(reg, &full);
+    if (!which) { return; }
+#if SIM_IS_RP2350
+    if (which == 2) {
+        if (full == 0x00u) { g_mcu.rv_ap_csw = val; return; }
+        if (full == 0x04u) { g_mcu.rv_ap_tar = val; return; }
+        if (full == 0x0Cu) { rv_dm_sim_write(g_mcu.rv_ap_tar, val); return; }
+        return;
+    }
+#endif
     if (full == 0x00u) { g_mcu.ap_csw = val; return; }
     if (full == 0x04u) { g_mcu.ap_tar = val; return; }
     if (full == 0x0Cu) {
@@ -1102,6 +1251,39 @@ int main(void) {
     expect(call_op("swd.ctl", "{\"action\":\"reset\",\"halt\":false}", reply, sizeof reply) > 0,
            "2-wire SWD watchdog reset");
     expect(g_mcu.reset_count == prev_rst + 1, "Watchdog reset incremented reset_count");
+
+#if SIM_IS_RP2350
+    /* 7. RP2350 Hazard3 RISC-V core switch, DM halt/regs/step/resume, SBA mem, and back to ARM */
+    expect(call_op("swd.ctl", "{\"action\":\"set_arch\",\"arch\":\"riscv\",\"halt\":true}", reply, sizeof reply) > 0,
+           "switch RP2350 to Hazard3 RISC-V");
+    expect(strstr(reply, "\"core\":\"hazard3\"") != NULL, "caps reports core=hazard3");
+    expect(g_mcu.otp_archsel_status == 3u && g_mcu.rv_halted == 1, "OTP_ARCHSEL_STATUS=3 and Hazard3 halted");
+
+    int sba_before = g_mcu.rv_sba_ops;
+    expect(call_op("swd.mem", "{\"action\":\"write\",\"addr\":\"0x20001000\",\"val\":\"0x48415a33\"}", reply, sizeof reply) > 0,
+           "SBA write32 in Hazard3 mode");
+    expect(call_op("swd.mem", "{\"action\":\"read\",\"addr\":\"0x20001000\",\"len\":4}", reply, sizeof reply) > 0,
+           "SBA read32 in Hazard3 mode");
+    expect(strstr(reply, "0x48415a33") != NULL && g_mcu.rv_sba_ops > sba_before, "SBA readback matched via RISC-V DM");
+
+    expect(call_op("swd.ctl", "{\"action\":\"regs\"}", reply, sizeof reply) > 0, "Hazard3 regs read");
+    expect(strstr(reply, "\"core\":\"hazard3\"") != NULL && strstr(reply, "\"dpc\":\"0x10000100\"") != NULL &&
+           strstr(reply, "\"misa\":\"0x40901105\"") != NULL && strstr(reply, "0x48415a33") != NULL,
+           "Hazard3 regs reported dpc, misa, and x10");
+
+    expect(call_op("swd.ctl", "{\"action\":\"step\"}", reply, sizeof reply) > 0, "Hazard3 single-step");
+    expect(g_mcu.rv_dpc == 0x10000104u && g_mcu.rv_halted == 1, "Hazard3 step advanced dpc by 4");
+
+    expect(call_op("swd.ctl", "{\"action\":\"resume\"}", reply, sizeof reply) > 0, "Hazard3 resume");
+    expect(g_mcu.rv_halted == 0, "Hazard3 resumed");
+    expect(call_op("swd.ctl", "{\"action\":\"halt\"}", reply, sizeof reply) > 0, "Hazard3 halt");
+    expect(g_mcu.rv_halted == 1, "Hazard3 halted");
+
+    expect(call_op("swd.ctl", "{\"action\":\"set_arch\",\"arch\":\"arm\",\"halt\":true}", reply, sizeof reply) > 0,
+           "switch RP2350 back to Cortex-M33");
+    expect(strstr(reply, "\"core\":\"cortex-m33\"") != NULL && g_mcu.otp_archsel_status == 0u,
+           "caps reports core=cortex-m33 after switching back");
+#endif
 
     /* Verify app flash data remained intact after all lfs ops at 0x20000 */
     expect(memcmp(g_mcu.flash, fw, sizeof fw) == 0, "firmware at 0x000000 preserved after lfs ops at 0x20000");

@@ -48,6 +48,8 @@ foreach(_line IN LISTS _btgw_board_lines)
 endforeach()
 if(_btgw_board_sym STREQUAL "PICO2_W")
     set(_btgw_pico_board pico2_w)
+elseif(_btgw_board_sym STREQUAL "PICO2")
+    set(_btgw_pico_board pico2)
 elseif(_btgw_board_sym STREQUAL "WAVESHARE_RP2350B_PLUS_W")
     set(_btgw_pico_board waveshare_rp2350b_plus_w)
 elseif(_btgw_board_sym STREQUAL "PICO_W")
@@ -114,8 +116,8 @@ endif()
 if(PICO_RP2040 AND NOT CONFIG_BOARD_PICO_W)
     message(FATAL_ERROR "RP2040 toolchain but CONFIG_BOARD_PICO_W is off")
 endif()
-if(PICO_RP2350 AND NOT (CONFIG_BOARD_PICO2_W OR CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W))
-    message(FATAL_ERROR "RP2350 toolchain but no RP2350 board (CONFIG_BOARD_PICO2_W / CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W) is on")
+if(PICO_RP2350 AND NOT (CONFIG_BOARD_PICO2_W OR CONFIG_BOARD_PICO2 OR CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W))
+    message(FATAL_ERROR "RP2350 toolchain but no RP2350 board (CONFIG_BOARD_PICO2_W / CONFIG_BOARD_PICO2 / CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W) is on")
 endif()
 
 add_executable(btgw
@@ -181,6 +183,9 @@ if(CONFIG_RADIO_CYW43)
     set_source_files_properties(
         ${PICO_SDK_PATH}/src/rp2_common/pico_cyw43_driver/cyw43_bus_pio_spi.c
         PROPERTIES HEADER_FILE_ONLY TRUE)
+else()
+    target_sources(btgw PRIVATE src/net/lwip_sys_arch.c)
+    target_link_libraries(btgw pico_lwip_arch)
 endif()
 if(CONFIG_NET_HTTP_SERVER)
     target_sources(btgw PRIVATE src/net/http.c src/net/ws.c src/net/peer_proxy.c
@@ -325,12 +330,17 @@ endif()
 if(CONFIG_PROTO_ANKER)
     target_sources(btgw PRIVATE src/codec/anker_frame.c src/codec/anker_tlv.c)
     if(CONFIG_PROTO_ANKER_CRYPTO)
-        # uECC comes in with pico_btstack_ble already; we only add the AES.
+        # uECC comes in with pico_btstack_ble (or OTA); without those, compile it here.
         target_sources(btgw PRIVATE
             src/crypto/ghash.c
             src/crypto/anker_crypto.c
             src/crypto/sha256.c
             third_party/tiny-AES-c/aes.c)
+        if(NOT CONFIG_BT_LE AND NOT CONFIG_OTA AND NOT CONFIG_OTA_RP2040)
+            target_include_directories(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc)
+            target_sources(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc/uECC.c)
+            target_compile_definitions(btgw PRIVATE ENABLE_MICRO_ECC_ECDSA=1 ENABLE_MICO_ECC_ECDSA=1)
+        endif()
     endif()
 endif()
 

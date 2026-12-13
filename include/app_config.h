@@ -33,10 +33,12 @@
 /* Pins the CYW43439 owns on this board. Claiming any of these kills Wi-Fi AND
  * Bluetooth -- including the transport you would use to undo it -- so the pin
  * broker (phase 7) treats them as permanently unavailable. */
+#if CONFIG_RADIO_CYW43
 #ifdef CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W
 #define APP_RADIO_PINS { 36, 37, 38, 39 }
 #else
 #define APP_RADIO_PINS { 23, 24, 25, 29 }
+#endif
 #endif
 
 #endif

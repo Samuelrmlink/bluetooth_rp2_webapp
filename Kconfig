@@ -18,6 +18,13 @@ config BOARD_PICO2_W
       The product image. RP2350A, 520 KB SRAM, 4 MB flash, CYW43439.
       boards/pico2_w.h sets rp2350-arm-s.
 
+config BOARD_PICO2
+    bool "Raspberry Pi Pico 2 (RP2350A, no radio)"
+    help
+      Standard Raspberry Pi Pico 2 without CYW43439 radio. RP2350A,
+      520 KB SRAM, 4 MB flash, USB-NCM / W5500 networking.
+      boards/pico2.h sets rp2350-arm-s.
+
 config BOARD_WAVESHARE_RP2350B_PLUS_W
     bool "Waveshare RP2350B-Plus-W (RP2350B)"
     help

@@ -24,6 +24,9 @@
 #include "autoconf.h"
 #if CONFIG_RADIO_CYW43
 #include "pico/cyw43_arch.h"
+#else
+#include "lwip/init.h"
+#include "lwip/timeouts.h"
 #endif
 #include "app_config.h"
 #include "fs/fs.h"
@@ -193,6 +196,11 @@ int main(void) {
         }
 #endif
     }
+#else
+    lwip_init();
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+    ota_reserve_buy_buf();
+#endif
 #endif
 
 #if CONFIG_NET_MDNS
@@ -349,6 +357,8 @@ int main(void) {
         wifi_poll();
 #elif CONFIG_RADIO_CYW43
         cyw43_arch_poll();
+#else
+        sys_check_timeouts();
 #endif
 
         /* Before Bluetooth, so a WireGuard launch gate is already holding

@@ -1545,7 +1545,8 @@ def t_pex_swd():
                      ("rp2350", "pex/modules/swd/configs/rp2350_defconfig")):
         df = f"{d}/{fam}"
         os.makedirs(df, exist_ok=True)
-        srcs_rp = " ".join(rp_common + [f"pex/modules/swd/src/targets/target_{fam}.c"])
+        extra = ["pex/modules/swd/src/rv_debug.c"] if fam == "rp2350" else []
+        srcs_rp = " ".join(rp_common + extra + [f"pex/modules/swd/src/targets/target_{fam}.c"])
         rc2, out2 = sh(
             f"python3 pex/modules/swd/gen_swd_config.py pex/modules/swd {cfg} {df} && "
             f"gcc -O1 -Wall -Wextra -Werror -Wno-unused-parameter -no-pie "
