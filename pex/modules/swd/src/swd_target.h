@@ -1,0 +1,38 @@
+#ifndef SWD_TARGET_H
+#define SWD_TARGET_H
+
+#include <stdint.h>
+#include "adiv5.h"
+
+typedef struct {
+    const char *family;
+    uint32_t id_reg;       /* e.g. SAMD21 DSU.DID */
+    uint32_t flash_base;
+    uint32_t flash_size;
+    uint32_t ram_base;
+    uint32_t ram_size;
+    uint32_t page_size;    /* write granularity (64 on SAMD21) */
+    uint32_t sector_size;  /* erase granularity (row = 256 on SAMD21) */
+    uint8_t  locked;
+} swd_target_info_t;
+
+typedef struct {
+    const char *name;
+    uint32_t targetsel; /* 0 = single-drop; nonzero = ADIv5.2 multi-drop TARGETSEL */
+    uint32_t ap_base;   /* 0 = ADIv5 AP0; nonzero = ADIv6 AP base (e.g. 0x2000) */
+    uint8_t  dormant;   /* 1 = use ADIv5.2/ADIv6 Dormant-to-SWD wake sequence */
+    int (*probe)(adiv5_ctx_t *dap, swd_target_info_t *info);
+    int (*chip_erase)(adiv5_ctx_t *dap);
+    int (*flash_prep)(adiv5_ctx_t *dap, const swd_target_info_t *info);
+    int (*erase_sector)(adiv5_ctx_t *dap, const swd_target_info_t *info, uint32_t addr);
+    int (*erase_block)(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                       uint32_t addr, uint32_t max_bytes, uint32_t *erased_out);
+    int (*write_page)(adiv5_ctx_t *dap, const swd_target_info_t *info, uint32_t addr, const uint8_t *data, uint32_t len);
+    int (*flash_finish)(adiv5_ctx_t *dap, const swd_target_info_t *info);
+    int (*hw_crc32)(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t *crc_out);
+    int (*reset)(adiv5_ctx_t *dap, int halt_after, int use_nreset);
+} swd_target_ops_t;
+
+const swd_target_ops_t *swd_target_get(void);
+
+#endif

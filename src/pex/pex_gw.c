@@ -118,6 +118,9 @@ static void on_unload(pex_mod_t *m) {
     pex_gw_classic_unload(m);
 #endif
     pex_gw_pio_unload(m);
+#if CONFIG_IO_PINS
+    pex_gw_gpio_unload(m);
+#endif
 }
 
 /* Append one record to var/pex_faults.json. Autostart skips that build.
@@ -243,6 +246,9 @@ bool pex_gw_ensure(void) {
     pex_register_group(&pex_group_sys);
     pex_register_group(&pex_group_board);
     pex_register_group(&pex_group_pio);
+#if CONFIG_IO_PINS
+    pex_register_group(&pex_group_gpio);
+#endif
     pex_register_group(&pex_group_bus);
     pex_register_group(&pex_group_fs);
 #if CONFIG_NET_HTTP_CLIENT

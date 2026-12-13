@@ -1502,6 +1502,86 @@ def t_pex_host():
     return rc == 0, (out.strip().splitlines()[-1][:40] + "; xip " + (last[-1] if last else out2.strip()[-60:]))[:90]
 
 
+def t_pex_swd():
+    """pex/modules/swd: ADIv5/ADIv6 bit-bang SWD, SAMD21 + RP2040 + RP2350 +
+    EFR32MG21 + EFR32MG24 targets, flash, live LittleFS provisioning, jobs, and RTT."""
+    d = f"{BUILD_PREFIX}pexswd"
+    os.makedirs(d, exist_ok=True)
+    common = [
+        "pex/modules/swd/src/swd_app.c",
+        "pex/modules/swd/src/swd_phy_gpio.c",
+        "pex/modules/swd/src/swd_phy_pio.c",
+        "pex/modules/swd/src/adiv5.c",
+        "pex/modules/swd/src/cm_debug.c",
+        "pex/modules/swd/src/swd_tar.c",
+        "pex/modules/swd/src/swd_job.c",
+        "pex/modules/swd/src/rtt.c",
+        "pex/runtime/groups/pex_json.c",
+    ]
+    srcs_samd = " ".join(["test/host/swd_unit_test.c", "pex/modules/swd/src/targets/target_samd21.c"] + common)
+    rc, out = sh(
+        f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h && "
+        f"python3 pex/modules/swd/gen_swd_config.py pex/modules/swd "
+        f"pex/modules/swd/configs/samd21_defconfig {d} && "
+        f"gcc -O1 -Wall -Wextra -Werror -no-pie -Ipex/modules/swd/include "
+        f"-Ipex/modules/swd/src -Ipex/sdk/include -Ipex/runtime -I{d} "
+        f"-include {d}/swd_autoconf.h -include test/host/swd_host_shim.h "
+        f"{srcs_samd} -o {d}/swd_unit_test && {d}/swd_unit_test"
+    )
+    if rc != 0:
+        last = out.strip().splitlines()[-1] if out.strip() else "samd21 failed"
+        return False, last[:90]
+
+    rp_common = [
+        "test/host/swd_rp2_unit_test.c",
+        "pex/modules/swd/src/targets/rp2_flash.c",
+        "pex/modules/swd/src/swd_lfs.c",
+        "src/fs/littlefs/lfs.c",
+        "src/fs/littlefs/lfs_util.c",
+    ] + common
+    lfs_defs = "-DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NAME_MAX=255 -DLFS_COOPERATIVE_MOUNT -Isrc/fs/littlefs"
+
+    for fam, cfg in (("rp2040", "pex/modules/swd/configs/rp2040_defconfig"),
+                     ("rp2350", "pex/modules/swd/configs/rp2350_defconfig")):
+        df = f"{d}/{fam}"
+        os.makedirs(df, exist_ok=True)
+        srcs_rp = " ".join(rp_common + [f"pex/modules/swd/src/targets/target_{fam}.c"])
+        rc2, out2 = sh(
+            f"python3 pex/modules/swd/gen_swd_config.py pex/modules/swd {cfg} {df} && "
+            f"gcc -O1 -Wall -Wextra -Werror -Wno-unused-parameter -no-pie "
+            f"-Ipex/modules/swd/include -Ipex/modules/swd/src -Ipex/sdk/include "
+            f"-Ipex/runtime -I{d} -I{df} {lfs_defs} "
+            f"-include {df}/swd_autoconf.h -include test/host/swd_host_shim.h "
+            f"{srcs_rp} -o {df}/swd_{fam}_test && {df}/swd_{fam}_test"
+        )
+        if rc2 != 0:
+            last2 = out2.strip().splitlines()[-1] if out2.strip() else f"{fam} failed"
+            return False, f"{fam}: {last2}"[:90]
+
+    efr_common = [
+        "test/host/swd_efr32_unit_test.c",
+        "pex/modules/swd/src/targets/efr32s2_flash.c",
+    ] + common
+    for fam, cfg in (("efr32mg21", "pex/modules/swd/configs/efr32mg21_defconfig"),
+                     ("efr32mg24", "pex/modules/swd/configs/efr32mg24_defconfig")):
+        df = f"{d}/{fam}"
+        os.makedirs(df, exist_ok=True)
+        srcs_efr = " ".join(efr_common + [f"pex/modules/swd/src/targets/target_{fam}.c"])
+        rc3, out3 = sh(
+            f"python3 pex/modules/swd/gen_swd_config.py pex/modules/swd {cfg} {df} && "
+            f"gcc -O1 -Wall -Wextra -Werror -no-pie "
+            f"-Ipex/modules/swd/include -Ipex/modules/swd/src -Ipex/sdk/include "
+            f"-Ipex/runtime -I{d} -I{df} "
+            f"-include {df}/swd_autoconf.h -include test/host/swd_host_shim.h "
+            f"{srcs_efr} -o {df}/swd_{fam}_test && {df}/swd_{fam}_test"
+        )
+        if rc3 != 0:
+            last3 = out3.strip().splitlines()[-1] if out3.strip() else f"{fam} failed"
+            return False, f"{fam}: {last3}"[:90]
+
+    return True, "samd21 + rp2040 + rp2350 + efr32mg21 + efr32mg24 + lfs all passed"
+
+
 def t_pex_sim():
     """pex/test/run_sim.py: the runtime alone (no Lua) on RP2350 and RP2040 in
     mcusim, both code models, plus pexlink's refusals."""
@@ -1737,6 +1817,7 @@ def main():
     step(0, "the cyw43 wait hook stays USB-only", t_cyw43_wait_stays_usb_only)
     step(0, "W5500 pins are reserved", t_w5500_pins_reserved)
     step(0, "PEX: host API source + portable runtime parts (json, CRC, SHA-256)", t_pex_host)
+    step(0, "PEX SWD module: ADIv5, SAMD21 target, tar jobs, and RTT", t_pex_swd)
     step(0, "PEX scan scheduler: priorities, quiet slots, guard", t_scan_sched)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
 

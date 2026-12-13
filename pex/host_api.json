@@ -1493,6 +1493,57 @@
           "proto": "int pexlua_argerror(lua_State *L, int arg, const char *msg)"
         }
       ]
+    },
+    {
+      "name": "gpio",
+      "id": 17,
+      "major": 1,
+      "minor": 0,
+      "doc": "brokered GPIO access through the host pin registry; pins claimed by a module are released and returned to input on unload",
+      "types": [
+        "#define PEX_GPIO_IN         0u",
+        "#define PEX_GPIO_OUT        (1u << 0)",
+        "#define PEX_GPIO_PULL_UP    (1u << 1)",
+        "#define PEX_GPIO_PULL_DN    (1u << 2)",
+        "#define PEX_GPIO_INIT_HIGH  (1u << 3)"
+      ],
+      "functions": [
+        {
+          "name": "pex_gpio_claim",
+          "proto": "int pex_gpio_claim(uint8_t pin, uint32_t flags)",
+          "doc": "claim pin for this module (flags: PEX_GPIO_OUT, PEX_GPIO_PULL_UP, PEX_GPIO_PULL_DN); refuses reserved system pins"
+        },
+        {
+          "name": "pex_gpio_release",
+          "proto": "int pex_gpio_release(uint8_t pin)",
+          "doc": "release pin owned by this module and return it to hi-Z input"
+        },
+        {
+          "name": "pex_gpio_dir",
+          "proto": "int pex_gpio_dir(uint8_t pin, int out)"
+        },
+        {
+          "name": "pex_gpio_pulls",
+          "proto": "int pex_gpio_pulls(uint8_t pin, int up, int down)"
+        },
+        {
+          "name": "pex_gpio_put",
+          "proto": "int pex_gpio_put(uint8_t pin, int val)"
+        },
+        {
+          "name": "pex_gpio_get",
+          "proto": "int pex_gpio_get(uint8_t pin)"
+        },
+        {
+          "name": "pex_gpio_delay_ns",
+          "proto": "void pex_gpio_delay_ns(uint32_t ns)"
+        },
+        {
+          "name": "pex_gpio_shift",
+          "proto": "int pex_gpio_shift(uint8_t clk_pin, uint8_t io_pin, uint32_t half_ns, int drive_io, uint32_t tx, int nbits, uint32_t *rx)",
+          "doc": "clock nbits (1..32) LSB-first on clk_pin/io_pin; drive_io nonzero shifts tx out, zero samples io_pin into *rx"
+        }
+      ]
     }
   ]
 }

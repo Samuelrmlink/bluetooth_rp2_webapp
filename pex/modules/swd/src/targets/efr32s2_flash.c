@@ -1,0 +1,295 @@
+#include "pex.h"
+#include "cm_debug.h"
+#include "efr32s2_flash.h"
+
+/* Silicon Labs Series 2 DEVINFO page */
+#define EFR32_DEVINFO_BASE          0x0FE08000u
+#define EFR32_DEVINFO_PART          (EFR32_DEVINFO_BASE + 0x004u)
+#define EFR32_DEVINFO_MEMINFO       (EFR32_DEVINFO_BASE + 0x008u)
+#define EFR32_DEVINFO_MSIZE         (EFR32_DEVINFO_BASE + 0x00Cu)
+
+/* TrustZone Secure / Non-Secure peripheral aliases */
+#define EFR32_CMU_S_BASE            0x40008000u
+#define EFR32_CMU_NS_BASE           0x50008000u
+#define EFR32_CMU_CLKEN1_SET        0x1068u
+#define EFR32_CMU_CLKEN1_MSC        (1u << 17)
+
+#define EFR32_MSC_S_BASE            0x40030000u
+#define EFR32_MSC_NS_BASE           0x50030000u
+
+/* MSC register offsets (Series 2) */
+#define EFR32_MSC_IPVERSION         0x000u
+#define EFR32_MSC_READCTRL          0x008u
+#define EFR32_MSC_WRITECTRL         0x00Cu
+#define EFR32_MSC_WRITECMD          0x010u
+#define EFR32_MSC_ADDRB             0x014u
+#define EFR32_MSC_WDATA             0x018u
+#define EFR32_MSC_STATUS            0x01Cu
+#define EFR32_MSC_LOCK              0x03Cu
+#define EFR32_MSC_MISCLOCKWORD      0x040u
+
+#define EFR32_MSC_WRITECTRL_WREN    (1u << 0)
+
+#define EFR32_MSC_WRITECMD_ERASEPAGE  (1u << 1)
+#define EFR32_MSC_WRITECMD_WRITEEND   (1u << 2)
+#define EFR32_MSC_WRITECMD_ERASERANGE (1u << 8)
+#define EFR32_MSC_WRITECMD_ERASEMAIN0 (1u << 12)
+
+#define EFR32_MSC_STATUS_BUSY       (1u << 0)
+#define EFR32_MSC_STATUS_LOCKED     (1u << 1)
+#define EFR32_MSC_STATUS_INVADDR    (1u << 2)
+#define EFR32_MSC_STATUS_WDATAREADY (1u << 3)
+#define EFR32_MSC_STATUS_REGLOCK    (1u << 16)
+
+#define EFR32_MSC_UNLOCK_CODE       0x1B71u
+#define EFR32_MSC_PAGE_CHUNK        256u
+
+typedef struct {
+    uint32_t msc_base;
+    uint32_t cmu_base;
+} efr32_alias_t;
+
+static const efr32_alias_t k_aliases[2] = {
+    { EFR32_MSC_S_BASE,  EFR32_CMU_S_BASE  },
+    { EFR32_MSC_NS_BASE, EFR32_CMU_NS_BASE },
+};
+
+static struct {
+    uint32_t msc_base;
+    uint32_t cmu_base;
+    uint8_t  alias_known;
+    uint8_t  prepped;
+} s_msc;
+
+static int msc_alias_responds(adiv5_ctx_t *dap, uint32_t msc_base) {
+    uint32_t ipver = 0, status = 0, lock = 0;
+    if (adiv5_mem_read32(dap, msc_base + EFR32_MSC_IPVERSION, &ipver) < 0) { return 0; }
+    if (adiv5_mem_read32(dap, msc_base + EFR32_MSC_STATUS, &status) < 0) { return 0; }
+    if (adiv5_mem_read32(dap, msc_base + EFR32_MSC_LOCK, &lock) < 0) { return 0; }
+    if (ipver == 0xFFFFFFFFu || status == 0xFFFFFFFFu || lock == 0xFFFFFFFFu) { return 0; }
+    return (ipver != 0u || status != 0u || lock != 0u) ? 1 : 0;
+}
+
+static int msc_try_prep_alias(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg, const efr32_alias_t *al) {
+    if (cfg->has_cmu_clken1) {
+        if (adiv5_mem_write32(dap, al->cmu_base + EFR32_CMU_CLKEN1_SET, EFR32_CMU_CLKEN1_MSC) < 0) {
+            return 0;
+        }
+    }
+    uint32_t ipver = 0, status = 0;
+    if (adiv5_mem_read32(dap, al->msc_base + EFR32_MSC_IPVERSION, &ipver) < 0) { return 0; }
+    if (adiv5_mem_read32(dap, al->msc_base + EFR32_MSC_STATUS, &status) < 0) { return 0; }
+    if (ipver == 0xFFFFFFFFu || status == 0xFFFFFFFFu) { return 0; }
+
+    if (adiv5_mem_write32(dap, al->msc_base + EFR32_MSC_LOCK, EFR32_MSC_UNLOCK_CODE) < 0) { return 0; }
+    if (adiv5_mem_write32(dap, al->msc_base + EFR32_MSC_WRITECTRL, EFR32_MSC_WRITECTRL_WREN) < 0) { return 0; }
+
+    uint32_t wctrl = 0;
+    if (adiv5_mem_read32(dap, al->msc_base + EFR32_MSC_WRITECTRL, &wctrl) < 0) { return 0; }
+    return (wctrl & EFR32_MSC_WRITECTRL_WREN) != 0u;
+}
+
+static int msc_select_and_prep(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg) {
+    efr32_alias_t order[2];
+    if (s_msc.alias_known && s_msc.msc_base == EFR32_MSC_NS_BASE) {
+        order[0] = k_aliases[1];
+        order[1] = k_aliases[0];
+    } else {
+        order[0] = k_aliases[0];
+        order[1] = k_aliases[1];
+    }
+    for (int i = 0; i < 2; i++) {
+        if (msc_try_prep_alias(dap, cfg, &order[i])) {
+            s_msc.msc_base = order[i].msc_base;
+            s_msc.cmu_base = order[i].cmu_base;
+            s_msc.alias_known = 1u;
+            return PEX_OK;
+        }
+    }
+    return PEX_EIO;
+}
+
+static int msc_wait_status(adiv5_ctx_t *dap, uint32_t msc_base, uint32_t mask,
+                           uint32_t expect, uint32_t timeout_ms, int check_err) {
+    uint32_t t0 = pex_ms();
+    for (uint32_t i = 0; i < 200000u; i++) {
+        uint32_t st = 0;
+        int rc = adiv5_mem_read32(dap, msc_base + EFR32_MSC_STATUS, &st);
+        if (rc < 0) { return rc; }
+        if (check_err && (st & (EFR32_MSC_STATUS_LOCKED | EFR32_MSC_STATUS_INVADDR)) != 0u) {
+            return PEX_EIO;
+        }
+        if ((st & mask) == expect) { return PEX_OK; }
+        if ((uint32_t)(pex_ms() - t0) >= timeout_ms) { return PEX_EAGAIN; }
+    }
+    return PEX_EAGAIN;
+}
+
+int efr32s2_probe(adiv5_ctx_t *dap, swd_target_info_t *info, const efr32s2_cfg_t *cfg) {
+    if (!dap || !info || !cfg) { return PEX_EINVAL; }
+    if (!dap->connected) { return PEX_ESTATE; }
+    memset(info, 0, sizeof *info);
+    memset(&s_msc, 0, sizeof s_msc);
+    s_msc.msc_base = EFR32_MSC_S_BASE;
+    s_msc.cmu_base = EFR32_CMU_S_BASE;
+
+    info->family      = cfg->family;
+    info->flash_base  = cfg->flash_base;
+    info->flash_size  = cfg->default_flash_size;
+    info->ram_base    = cfg->ram_base;
+    info->ram_size    = cfg->default_ram_size;
+    info->page_size   = EFR32_MSC_PAGE_CHUNK;
+    info->sector_size = cfg->sector_size;
+
+    uint32_t part = 0;
+    int rc = adiv5_mem_read32(dap, EFR32_DEVINFO_PART, &part);
+    if (rc < 0 || part == 0u || part == 0xFFFFFFFFu) {
+        info->id_reg = (rc == PEX_OK) ? part : 0u;
+        info->locked = 1u;
+        return PEX_OK;
+    }
+    info->id_reg = part;
+
+    uint32_t meminfo = 0;
+    if (adiv5_mem_read32(dap, EFR32_DEVINFO_MEMINFO, &meminfo) == PEX_OK &&
+        meminfo != 0u && meminfo != 0xFFFFFFFFu) {
+        uint32_t exp = meminfo & 0xFFu;
+        if (exp <= 6u) {
+            info->sector_size = 1024u << exp;
+        }
+    }
+
+    uint32_t msize = 0;
+    if (adiv5_mem_read32(dap, EFR32_DEVINFO_MSIZE, &msize) == PEX_OK &&
+        msize != 0xFFFFFFFFu) {
+        uint32_t flash_kb = msize & 0xFFFFu;
+        uint32_t ram_kb   = (msize >> 16) & 0x7FFu;
+        if (flash_kb > 0u) { info->flash_size = flash_kb * 1024u; }
+        if (ram_kb > 0u)   { info->ram_size   = ram_kb * 1024u; }
+    }
+
+    for (int i = 0; i < 2; i++) {
+        if (msc_alias_responds(dap, k_aliases[i].msc_base)) {
+            s_msc.msc_base = k_aliases[i].msc_base;
+            s_msc.cmu_base = k_aliases[i].cmu_base;
+            s_msc.alias_known = 1u;
+            break;
+        }
+    }
+
+    return PEX_OK;
+}
+
+int efr32s2_flash_prep(adiv5_ctx_t *dap, const swd_target_info_t *info, const efr32s2_cfg_t *cfg) {
+    (void)info;
+    if (!dap || !cfg) { return PEX_EINVAL; }
+    if (!dap->connected) { return PEX_ESTATE; }
+
+    int rc = cm_halt(dap);
+    if (rc < 0) { return rc; }
+
+    rc = msc_select_and_prep(dap, cfg);
+    if (rc < 0) { return rc; }
+
+    rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 500u, 0);
+    if (rc < 0) { return rc; }
+    s_msc.prepped = 1u;
+    return PEX_OK;
+}
+
+int efr32s2_erase_sector(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                         const efr32s2_cfg_t *cfg, uint32_t addr) {
+    if (!dap || !cfg) { return PEX_EINVAL; }
+    if (!dap->connected) { return PEX_ESTATE; }
+    uint32_t ssz = (info && info->sector_size) ? info->sector_size : cfg->sector_size;
+    if (ssz == 0u || (addr & (ssz - 1u)) != 0u) { return PEX_EINVAL; }
+
+    if (!s_msc.prepped) {
+        int rc = efr32s2_flash_prep(dap, info, cfg);
+        if (rc < 0) { return rc; }
+    }
+
+    int rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 500u, 0);
+    if (rc < 0) { return rc; }
+    rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_ADDRB, addr);
+    if (rc < 0) { return rc; }
+    rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WRITECMD, EFR32_MSC_WRITECMD_ERASEPAGE);
+    if (rc < 0) { return rc; }
+    return msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 500u, 1);
+}
+
+int efr32s2_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                       const efr32s2_cfg_t *cfg, uint32_t addr,
+                       const uint8_t *data, uint32_t len) {
+    if (!dap || !cfg || !data || len == 0u) { return PEX_EINVAL; }
+    if (!dap->connected) { return PEX_ESTATE; }
+
+    uint32_t psz = (info && info->page_size && info->page_size <= EFR32_MSC_PAGE_CHUNK)
+                   ? info->page_size : EFR32_MSC_PAGE_CHUNK;
+    if (len > psz || (addr & (psz - 1u)) != 0u) { return PEX_EINVAL; }
+
+    if (!s_msc.prepped) {
+        int rc = efr32s2_flash_prep(dap, info, cfg);
+        if (rc < 0) { return rc; }
+    }
+
+    uint32_t words[EFR32_MSC_PAGE_CHUNK / 4u];
+    uint32_t nwords = (len + 3u) / 4u;
+    memset(words, 0xFF, nwords * 4u);
+    memcpy(words, data, len);
+
+    int rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 200u, 0);
+    if (rc < 0) { return rc; }
+    rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_ADDRB, addr);
+    if (rc < 0) { return rc; }
+
+    for (uint32_t i = 0; i < nwords; i++) {
+        rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_WDATAREADY,
+                             EFR32_MSC_STATUS_WDATAREADY, 200u, 1);
+        if (rc < 0) { return rc; }
+        rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WDATA, words[i]);
+        if (rc < 0) { return rc; }
+    }
+
+    rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WRITECMD, EFR32_MSC_WRITECMD_WRITEEND);
+    if (rc < 0) { return rc; }
+    return msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 200u, 1);
+}
+
+int efr32s2_flash_finish(adiv5_ctx_t *dap, const swd_target_info_t *info) {
+    (void)info;
+    if (!dap || !dap->connected) { return PEX_ESTATE; }
+    if (!s_msc.prepped) { return PEX_OK; }
+
+    int rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 500u, 0);
+    if (rc < 0) { return rc; }
+    rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WRITECTRL, 0u);
+    if (rc < 0) { return rc; }
+    rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_LOCK, 0u);
+    s_msc.prepped = 0u;
+    return rc;
+}
+
+int efr32s2_chip_erase(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg) {
+    if (!dap || !cfg) { return PEX_EINVAL; }
+    if (!dap->connected) { return PEX_ESTATE; }
+
+    int rc = efr32s2_flash_prep(dap, NULL, cfg);
+    if (rc < 0) { return rc; }
+
+    rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_MISCLOCKWORD, 0u);
+    if (rc == PEX_OK) {
+        rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WRITECMD, EFR32_MSC_WRITECMD_ERASEMAIN0);
+    }
+    if (rc == PEX_OK) {
+        rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 2000u, 1);
+    }
+    int frc = efr32s2_flash_finish(dap, NULL);
+    return (rc < 0) ? rc : frc;
+}
+
+int efr32s2_reset(adiv5_ctx_t *dap, int halt_after, int use_nreset) {
+    if (!dap || !dap->connected) { return PEX_ESTATE; }
+    s_msc.prepped = 0u;
+    return cm_reset(dap, halt_after, use_nreset);
+}

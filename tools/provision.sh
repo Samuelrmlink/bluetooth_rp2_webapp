@@ -26,5 +26,5 @@ tools/debug.sh \
   -c "flash erase_address 0x10000000 0x10000" \
   -c "program $B/pt.bin 0x10000000 verify" \
   -c "program $B/btgw.bin 0x10010000 verify" \
-  -c "program $B/btgw_wifi_firmware.bin 0x101C0000 verify reset" \
+  -c "program $B/btgw_wifi_firmware.bin 0x10210000 verify reset" \
   -c "exit"

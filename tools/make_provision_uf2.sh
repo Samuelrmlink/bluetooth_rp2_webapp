@@ -11,7 +11,7 @@
 # all three regions and reboots into the new firmware.
 #
 # Every block is ABSOLUTE-addressed (PT at 0x10000000, firmware at 0x10010000
-# = slot A, blob at 0x101C0000), so nothing depends on a partition table being
+# = slot A, blob at 0x10210000), so nothing depends on a partition table being
 # resident mid-transfer -- the bytes written are identical to the SWD path,
 # which tools/run's equivalence check in the repo history confirms. LittleFS
 # (0x200000+) is not touched, so a reprovision keeps cfg/, lua/ and web assets.
@@ -40,7 +40,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$PT" partition create partitions.json "$tmp/pt.uf2"   --family absolute -o 0x10000000 >/dev/null
 "$PT" uf2 convert "$B/btgw.bin"               -t bin "$tmp/app.uf2"  -o 0x10010000 --family absolute >/dev/null
-"$PT" uf2 convert "$B/btgw_wifi_firmware.bin" -t bin "$tmp/blob.uf2" -o 0x101C0000 --family absolute >/dev/null
+"$PT" uf2 convert "$B/btgw_wifi_firmware.bin" -t bin "$tmp/blob.uf2" -o 0x10210000 --family absolute >/dev/null
 "$PT" uf2 combine "$tmp/pt.uf2"  "$tmp/app.uf2"  "$tmp/mid.uf2"          >/dev/null
 "$PT" uf2 combine "$tmp/mid.uf2" "$tmp/blob.uf2" "$B/btgw-provision.uf2" >/dev/null
 

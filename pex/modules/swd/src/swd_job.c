@@ -1,0 +1,1153 @@
+#include "pex.h"
+#include "cm_debug.h"
+#include "swd_job.h"
+#include "swd_tar.h"
+#ifdef CONFIG_SWD_TARGET_LFS
+#include "swd_lfs.h"
+#endif
+
+#ifndef CONFIG_SWD_MAX_INFLIGHT
+#define CONFIG_SWD_MAX_INFLIGHT 4
+#endif
+#ifndef CONFIG_SWD_MAX_INLINE_STEPS
+#define CONFIG_SWD_MAX_INLINE_STEPS 16
+#endif
+#ifndef CONFIG_SWD_MAX_INLINE_BYTES
+#define CONFIG_SWD_MAX_INLINE_BYTES 1024
+#endif
+#ifndef CONFIG_SWD_FLASH_ROWS_PER_TICK
+#define CONFIG_SWD_FLASH_ROWS_PER_TICK 4
+#endif
+
+enum {
+    JOB_INLINE = 1,
+    JOB_TAR    = 2,
+    JOB_BIN    = 3,
+};
+
+enum {
+    ST_IDLE = 0,
+    ST_OPEN_FILE,
+    ST_TAR_INDEX,
+    ST_TAR_MANIFEST,
+    ST_FETCH_STEP,
+    ST_RUN_STEP,
+    ST_DELAY_WAIT,
+    ST_POLL_WAIT,
+    ST_ERASE_LOOP,
+    ST_WRITE_OPEN,
+    ST_WRITE_READ,
+    ST_WRITE_PROG,
+    ST_WRITE_DATA,
+    ST_READ_LOOP,
+    ST_VERIFY_PREP,
+    ST_VERIFY_READ,
+    ST_VERIFY_CHECK,
+#ifdef CONFIG_SWD_TARGET_LFS
+    ST_LFS_MOUNT_STEP,
+    ST_LFS_WRITE_READ,
+    ST_LFS_WRITE_PROG,
+#endif
+};
+
+typedef struct {
+    uint8_t  used;
+    uint8_t  kind;
+    char     ref_raw[40];
+    char     path[96];
+    /* Inline steps JSON array (heap allocated while queued) */
+    char    *inline_json;
+    uint32_t inline_len;
+    /* .bin options */
+    uint32_t bin_addr;
+    uint8_t  bin_verify;
+    uint8_t  bin_reset;
+} job_slot_t;
+
+static struct {
+    adiv5_ctx_t            *dap;
+    const swd_target_ops_t *tgt;
+    swd_target_info_t      *tinfo;
+    job_slot_t              q[CONFIG_SWD_MAX_INFLIGHT];
+    int                     head;
+    int                     count;
+    int                     running;
+    int                     state;
+    int                     task_id;
+    int                     step_idx;
+    int                     bin_phase; /* 0..4 synthetic steps for JOB_BIN */
+    /* Current step parameters */
+    char                    step_op[24];
+    uint32_t                cur_addr;
+    uint32_t                cur_size;
+    uint32_t                cur_done;
+    uint32_t                cur_val;
+    uint32_t                cur_clear;
+    uint32_t                cur_set;
+    uint32_t                cur_mask;
+    uint32_t                cur_expect;
+    uint32_t                cur_timeout_ms;
+    uint32_t                cur_interval_ms;
+    uint32_t                cur_start_ms;
+    int                     cur_halt;
+    int                     cur_nreset;
+    uint8_t                 cur_finish;
+    char                    cur_file[128];
+    /* Active file / tar state */
+    swd_tar_t               tar;
+    int                     bin_fd;
+    uint32_t                file_off;
+    uint32_t                file_size;
+    uint32_t                crc32;
+    uint32_t                verify_crc;
+    uint32_t                verify_done;
+    uint8_t                 io_buf[1024];
+    uint32_t                io_have;
+    char                    step_buf[1280];
+    /* Results accumulator for inline / step outputs */
+    char                    res_buf[1024];
+    pex_jw_t                res_jw;
+} s_job;
+
+static int b64_char_val(char c) {
+    if (c >= 'A' && c <= 'Z') { return c - 'A'; }
+    if (c >= 'a' && c <= 'z') { return c - 'a' + 26; }
+    if (c >= '0' && c <= '9') { return c - '0' + 52; }
+    if (c == '+') { return 62; }
+    if (c == '/') { return 63; }
+    return -1;
+}
+
+static int b64_decode_buf(const char *s, uint8_t *out, uint32_t cap) {
+    uint32_t acc = 0, out_n = 0;
+    int bits = 0;
+    for (; *s; s++) {
+        char c = *s;
+        if (c == '=' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (c == '=') { break; }
+            continue;
+        }
+        int v = b64_char_val(c);
+        if (v < 0) { return PEX_EINVAL; }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out_n >= cap) { return PEX_ENOSPC; }
+            out[out_n++] = (uint8_t)((acc >> bits) & 0xFFu);
+        }
+    }
+    return (int)out_n;
+}
+
+static int hex_decode_buf(const char *hex, uint8_t *out, uint32_t cap) {
+    size_t n = strlen(hex);
+    if ((n & 1u) != 0 || n / 2u > cap) { return PEX_EINVAL; }
+    for (size_t i = 0; i < n / 2u; i++) {
+        uint8_t b = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = hex[i * 2u + (size_t)j];
+            uint8_t d;
+            if (c >= '0' && c <= '9') { d = (uint8_t)(c - '0'); }
+            else if (c >= 'a' && c <= 'f') { d = (uint8_t)(c - 'a' + 10); }
+            else if (c >= 'A' && c <= 'F') { d = (uint8_t)(c - 'A' + 10); }
+            else { return PEX_EINVAL; }
+            b = (uint8_t)((b << 4) | d);
+        }
+        out[i] = b;
+    }
+    return (int)(n / 2u);
+}
+
+/* ---- helpers -------------------------------------------------------------- */
+static uint32_t swd_crc32_update(uint32_t crc, const void *buf, uint32_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    crc = ~crc;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+static int parse_u32(const char *json, const char *path, uint32_t *out) {
+    int64_t iv = 0;
+    if (pex_json_int(json, path, &iv)) {
+        *out = (uint32_t)iv;
+        return 1;
+    }
+    char buf[24];
+    if (!pex_json_str(json, path, buf, sizeof buf)) { return 0; }
+    const char *p = buf;
+    uint32_t v = 0;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+        if (!*p) { return 0; }
+        while (*p) {
+            char c = *p++;
+            uint32_t d;
+            if (c >= '0' && c <= '9') { d = (uint32_t)(c - '0'); }
+            else if (c >= 'a' && c <= 'f') { d = (uint32_t)(c - 'a' + 10); }
+            else if (c >= 'A' && c <= 'F') { d = (uint32_t)(c - 'A' + 10); }
+            else { return 0; }
+            v = (v << 4) | d;
+        }
+    } else {
+        if (!*p) { return 0; }
+        while (*p) {
+            if (*p < '0' || *p > '9') { return 0; }
+            v = v * 10u + (uint32_t)(*p++ - '0');
+        }
+    }
+    *out = v;
+    return 1;
+}
+
+static void emit_step(const job_slot_t *slot, int step, int rc, uint32_t done, uint32_t total) {
+    char buf[160];
+    pex_jw_t w;
+    pex_jw_init(&w, buf, sizeof buf);
+    pex_jw_obj(&w, NULL);
+    pex_jw_raw(&w, "ref", slot->ref_raw);
+    pex_jw_int(&w, "step", step);
+    pex_jw_int(&w, "rc", rc);
+    if (total > 0) {
+        pex_jw_int(&w, "bytes_done", (int64_t)done);
+        pex_jw_int(&w, "bytes_total", (int64_t)total);
+    }
+    pex_jw_end(&w);
+    if (pex_jw_finish(&w) > 0) { pex_bus_emit("swd.job.step", buf); }
+}
+
+static void close_active_files(void) {
+    if (s_job.bin_fd >= 0 && s_job.bin_fd != s_job.tar.fd) {
+        pex_fs_close(s_job.bin_fd);
+    }
+    s_job.bin_fd = -1;
+    swd_tar_close(&s_job.tar);
+}
+
+static void free_slot(job_slot_t *slot) {
+    if (slot->inline_json) {
+        pex_free(slot->inline_json);
+        slot->inline_json = NULL;
+    }
+    memset(slot, 0, sizeof *slot);
+}
+
+static void kick_next(void);
+
+static int step_task(void *arg);
+
+static void schedule_soon(uint32_t delay_ms) {
+    if (s_job.task_id > 0) {
+        pex_sched_cancel(s_job.task_id);
+        s_job.task_id = 0;
+    }
+    if (delay_ms == 0) {
+        s_job.task_id = pex_sched_post(step_task, NULL);
+    } else {
+        s_job.task_id = pex_sched_after(delay_ms, step_task, NULL);
+    }
+}
+
+static void finish_active(int rc) {
+    job_slot_t *slot = &s_job.q[s_job.head];
+    close_active_files();
+
+    pex_jw_end(&s_job.res_jw);
+    int rlen = pex_jw_finish(&s_job.res_jw);
+    static char ev[1200];
+    pex_jw_t w;
+    pex_jw_init(&w, ev, sizeof ev);
+    pex_jw_obj(&w, NULL);
+    pex_jw_raw(&w, "ref", slot->ref_raw);
+    pex_jw_int(&w, "rc", rc);
+    pex_jw_int(&w, "step", s_job.step_idx);
+    if (rlen > 0) { pex_jw_raw(&w, "results", s_job.res_buf); }
+    pex_jw_end(&w);
+    if (pex_jw_finish(&w) > 0) { pex_bus_emit("swd.job.done", ev); }
+
+    free_slot(slot);
+    s_job.head = (s_job.head + 1) % CONFIG_SWD_MAX_INFLIGHT;
+    s_job.count--;
+    s_job.running = 0;
+    s_job.state = ST_IDLE;
+    if (s_job.count > 0) { kick_next(); }
+}
+
+static void add_u32_result(int step, uint32_t val) {
+    char hex[12];
+    pex_snprintf(hex, sizeof hex, "0x%08x", (unsigned)val);
+    pex_jw_obj(&s_job.res_jw, NULL);
+    pex_jw_int(&s_job.res_jw, "step", step);
+    pex_jw_str(&s_job.res_jw, "val", hex);
+    pex_jw_end(&s_job.res_jw);
+}
+
+static void add_hex_result(int step, const uint8_t *data, uint32_t len) {
+    pex_jw_obj(&s_job.res_jw, NULL);
+    pex_jw_int(&s_job.res_jw, "step", step);
+    pex_jw_hex(&s_job.res_jw, "hex", data, len);
+    pex_jw_end(&s_job.res_jw);
+}
+
+static int parse_and_start_step(const char *step_json) {
+    job_slot_t *slot = &s_job.q[s_job.head];
+    if (!pex_json_str(step_json, "op", s_job.step_op, sizeof s_job.step_op)) {
+        return PEX_EINVAL;
+    }
+    s_job.cur_addr = 0;
+    s_job.cur_size = 0;
+    s_job.cur_done = 0;
+    s_job.cur_val = 0;
+    s_job.cur_clear = 0;
+    s_job.cur_set = 0;
+    s_job.cur_mask = 0;
+    s_job.cur_expect = 0;
+    s_job.cur_timeout_ms = 50;
+    s_job.cur_interval_ms = 5;
+    s_job.cur_halt = 0;
+    s_job.cur_nreset = 0;
+    s_job.cur_finish = 1;
+    s_job.cur_file[0] = 0;
+
+    if (slot->kind != JOB_INLINE) {
+        emit_step(slot, s_job.step_idx, 0, 0, 0);
+    }
+
+    const char *op = s_job.step_op;
+    if (strcmp(op, "halt") == 0) {
+        int rc = cm_halt(s_job.dap);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "resume") == 0) {
+        int detach = 0;
+        pex_json_bool(step_json, "detach", &detach);
+        int rc = cm_resume(s_job.dap, detach);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "step") == 0) {
+        int rc = cm_step(s_job.dap);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "reset") == 0) {
+        pex_json_bool(step_json, "halt", &s_job.cur_halt);
+        pex_json_bool(step_json, "nreset", &s_job.cur_nreset);
+        int rc = (s_job.tgt && s_job.tgt->reset) ? s_job.tgt->reset(s_job.dap, s_job.cur_halt, s_job.cur_nreset)
+                                                 : cm_reset(s_job.dap, s_job.cur_halt, s_job.cur_nreset);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "delay_ms") == 0) {
+        uint32_t ms = 1;
+        parse_u32(step_json, "ms", &ms);
+        s_job.cur_timeout_ms = ms;
+        s_job.cur_start_ms = pex_ms();
+        s_job.state = ST_DELAY_WAIT;
+        schedule_soon(ms);
+        return PEX_EPENDING;
+    }
+    if (strcmp(op, "read_u32") == 0) {
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr)) { return PEX_EINVAL; }
+        uint32_t v = 0;
+        int rc = adiv5_mem_read32(s_job.dap, s_job.cur_addr, &v);
+        if (rc < 0) { return rc; }
+        add_u32_result(s_job.step_idx, v);
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "write_u32") == 0) {
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr) ||
+            !parse_u32(step_json, "val", &s_job.cur_val)) { return PEX_EINVAL; }
+        int rc = adiv5_mem_write32(s_job.dap, s_job.cur_addr, s_job.cur_val);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "rmw_u32") == 0) {
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr)) { return PEX_EINVAL; }
+        parse_u32(step_json, "clear", &s_job.cur_clear);
+        parse_u32(step_json, "set", &s_job.cur_set);
+        uint32_t v = 0;
+        int rc = adiv5_mem_read32(s_job.dap, s_job.cur_addr, &v);
+        if (rc < 0) { return rc; }
+        v = (v & ~s_job.cur_clear) | s_job.cur_set;
+        rc = adiv5_mem_write32(s_job.dap, s_job.cur_addr, v);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "poll_mask") == 0) {
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr) ||
+            !parse_u32(step_json, "mask", &s_job.cur_mask) ||
+            !parse_u32(step_json, "expect", &s_job.cur_expect)) { return PEX_EINVAL; }
+        parse_u32(step_json, "timeout_ms", &s_job.cur_timeout_ms);
+        parse_u32(step_json, "interval_ms", &s_job.cur_interval_ms);
+        if (s_job.cur_interval_ms == 0) { s_job.cur_interval_ms = 1; }
+        s_job.cur_start_ms = pex_ms();
+        s_job.state = ST_POLL_WAIT;
+        return PEX_OK;
+    }
+    if (strcmp(op, "erase_chip") == 0) {
+        if (!s_job.tgt || !s_job.tgt->chip_erase) { return PEX_ENOTSUP; }
+        int rc = s_job.tgt->chip_erase(s_job.dap);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "erase_sectors") == 0) {
+        if (!s_job.tgt || !s_job.tgt->flash_prep || (!s_job.tgt->erase_sector && !s_job.tgt->erase_block)) {
+            return PEX_ENOTSUP;
+        }
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr) ||
+            !parse_u32(step_json, "size", &s_job.cur_size)) { return PEX_EINVAL; }
+        int fin = 1;
+        pex_json_bool(step_json, "finish", &fin);
+        s_job.cur_finish = (uint8_t)(fin != 0);
+        int rc = s_job.tgt->flash_prep(s_job.dap, s_job.tinfo);
+        if (rc < 0) { return rc; }
+        uint32_t ssz = s_job.tinfo->sector_size ? s_job.tinfo->sector_size : 256u;
+        s_job.cur_size = (s_job.cur_size + ssz - 1u) & ~(ssz - 1u);
+        s_job.cur_done = 0;
+        s_job.state = ST_ERASE_LOOP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "flash_finish") == 0) {
+        if (s_job.tgt && s_job.tgt->flash_finish) {
+            int rc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
+            if (rc < 0) { return rc; }
+        }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "write_data") == 0) {
+        if (!s_job.tgt || !s_job.tgt->write_page || !s_job.tgt->flash_prep) { return PEX_ENOTSUP; }
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr)) { return PEX_EINVAL; }
+        int fin = 1;
+        pex_json_bool(step_json, "finish", &fin);
+        s_job.cur_finish = (uint8_t)(fin != 0);
+        static char enc[1536];
+        int n = PEX_EINVAL;
+        if (pex_json_str(step_json, "b64", enc, sizeof enc)) {
+            n = b64_decode_buf(enc, s_job.io_buf, sizeof s_job.io_buf);
+        } else if (pex_json_str(step_json, "hex", enc, sizeof enc)) {
+            n = hex_decode_buf(enc, s_job.io_buf, sizeof s_job.io_buf);
+        }
+        if (n <= 0) { return (n < 0) ? n : PEX_EINVAL; }
+        int rc = s_job.tgt->flash_prep(s_job.dap, s_job.tinfo);
+        if (rc < 0) { return rc; }
+        s_job.io_have = (uint32_t)n;
+        s_job.cur_size = (uint32_t)n;
+        s_job.cur_done = 0;
+        s_job.state = ST_WRITE_DATA;
+        return PEX_OK;
+    }
+    if (strcmp(op, "verify_crc32") == 0) {
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr) ||
+            !parse_u32(step_json, "size", &s_job.cur_size) ||
+            !parse_u32(step_json, "crc32", &s_job.crc32)) { return PEX_EINVAL; }
+        s_job.verify_crc = 0;
+        s_job.verify_done = 0;
+        s_job.state = ST_VERIFY_CHECK;
+        return PEX_OK;
+    }
+    if (strcmp(op, "write_sectors") == 0 || strcmp(op, "verify") == 0) {
+        if (!s_job.tgt || !s_job.tgt->write_page) { return PEX_ENOTSUP; }
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr)) { return PEX_EINVAL; }
+        int fin = 1;
+        pex_json_bool(step_json, "finish", &fin);
+        s_job.cur_finish = (uint8_t)(fin != 0);
+        int is_verify = (strcmp(op, "verify") == 0);
+        if (slot->kind == JOB_TAR) {
+            if (!pex_json_str(step_json, "file", s_job.cur_file, sizeof s_job.cur_file)) {
+                return PEX_EINVAL;
+            }
+            const swd_tar_entry_t *e = swd_tar_find(&s_job.tar, s_job.cur_file);
+            if (!e) { return PEX_ENOENT; }
+            s_job.bin_fd = s_job.tar.fd;
+            s_job.file_off = e->data_off;
+            s_job.file_size = e->size;
+        } else if (slot->kind == JOB_BIN) {
+            s_job.file_off = 0;
+        } else {
+            return PEX_EINVAL;
+        }
+        uint32_t sub_off = 0, sub_sz = s_job.file_size;
+        parse_u32(step_json, "offset", &sub_off);
+        parse_u32(step_json, "size", &sub_sz);
+        if (sub_off > s_job.file_size || sub_sz > s_job.file_size - sub_off) { return PEX_EINVAL; }
+        s_job.file_off += sub_off;
+        s_job.cur_size = sub_sz;
+        s_job.cur_done = 0;
+        s_job.crc32 = 0;
+        s_job.verify_crc = 0;
+        s_job.verify_done = 0;
+        if (!is_verify) {
+            int rc = s_job.tgt->flash_prep(s_job.dap, s_job.tinfo);
+            if (rc < 0) { return rc; }
+            s_job.state = ST_WRITE_READ;
+        } else {
+            s_job.state = ST_VERIFY_READ;
+        }
+        return PEX_OK;
+    }
+    if (strcmp(op, "read_sectors") == 0) {
+        if (!parse_u32(step_json, "addr", &s_job.cur_addr) ||
+            !parse_u32(step_json, "size", &s_job.cur_size)) { return PEX_EINVAL; }
+        if (s_job.cur_size > CONFIG_SWD_MAX_INLINE_BYTES) { return PEX_EINVAL; }
+        s_job.cur_done = 0;
+        s_job.state = ST_READ_LOOP;
+        return PEX_OK;
+    }
+#ifdef CONFIG_SWD_TARGET_LFS
+    if (strcmp(op, "lfs_mount") == 0) {
+        uint32_t off = 0, bsz = 4096u, blocks = 0, nmax = 0;
+        if (!parse_u32(step_json, "offset", &off) && !parse_u32(step_json, "addr", &off)) {
+            return PEX_EINVAL;
+        }
+        parse_u32(step_json, "block_size", &bsz);
+        parse_u32(step_json, "blocks", &blocks);
+        parse_u32(step_json, "name_max", &nmax);
+        int rc = swd_lfs_job_mount_begin(off, bsz, blocks, nmax);
+        if (rc < 0) { return rc; }
+        s_job.state = ST_LFS_MOUNT_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "lfs_format") == 0) {
+        uint32_t off = 0, bsz = 4096u, blocks = 0, nmax = 64u;
+        if (!parse_u32(step_json, "offset", &off) && !parse_u32(step_json, "addr", &off)) {
+            return PEX_EINVAL;
+        }
+        parse_u32(step_json, "block_size", &bsz);
+        if (!parse_u32(step_json, "blocks", &blocks)) { return PEX_EINVAL; }
+        parse_u32(step_json, "name_max", &nmax);
+        int rc = swd_lfs_job_format(off, bsz, blocks, nmax);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "lfs_mkdir") == 0) {
+        char p[128];
+        if (!pex_json_str(step_json, "path", p, sizeof p)) { return PEX_EINVAL; }
+        int rc = swd_lfs_job_mkdir(p);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "lfs_rm") == 0) {
+        char p[128];
+        if (!pex_json_str(step_json, "path", p, sizeof p)) { return PEX_EINVAL; }
+        int rc = swd_lfs_job_rm(p);
+        if (rc < 0) { return rc; }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "lfs_unmount") == 0) {
+        swd_lfs_unmount();
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        return PEX_OK;
+    }
+    if (strcmp(op, "lfs_write") == 0) {
+        char dst[128];
+        char src[128];
+        int has_dst = pex_json_str(step_json, "dst", dst, sizeof dst);
+        if (slot->kind == JOB_TAR && pex_json_str(step_json, "file", src, sizeof src)) {
+            const swd_tar_entry_t *e = swd_tar_find(&s_job.tar, src);
+            if (!e) { return PEX_ENOENT; }
+            pex_snprintf(s_job.cur_file, sizeof s_job.cur_file, "%s", has_dst ? dst : src);
+            s_job.bin_fd = s_job.tar.fd;
+            s_job.file_off = e->data_off;
+            s_job.cur_size = e->size;
+            s_job.cur_done = 0;
+            if (s_job.cur_size == 0) {
+                int rc = swd_lfs_job_write_chunk(s_job.cur_file, 0, s_job.io_buf, 0, 1, NULL);
+                if (rc < 0) { return rc; }
+                s_job.step_idx++;
+                s_job.state = ST_FETCH_STEP;
+                return PEX_OK;
+            }
+            s_job.state = ST_LFS_WRITE_READ;
+            return PEX_OK;
+        }
+        return PEX_EINVAL;
+    }
+#endif
+    return PEX_EINVAL;
+}
+
+/* ---- FS callbacks for tar / bin / steps ----------------------------------- */
+static void on_next_step_read(void *arg, int rc) {
+    (void)arg;
+    if (rc < 0) { finish_active(rc); return; }
+    if (rc == 0) {
+        finish_active(PEX_OK);
+        return;
+    }
+    s_job.state = ST_RUN_STEP;
+    int prc = parse_and_start_step(s_job.step_buf);
+    if (prc == PEX_EPENDING) { return; }
+    if (prc < 0) { finish_active(prc); return; }
+    schedule_soon(0);
+}
+
+static void on_manifest_ready(void *arg, int rc) {
+    (void)arg;
+    if (rc < 0) { finish_active(rc); return; }
+    s_job.state = ST_FETCH_STEP;
+    schedule_soon(0);
+}
+
+static void on_tar_indexed(void *arg, int rc) {
+    (void)arg;
+    if (rc < 0) { finish_active(rc); return; }
+    const swd_tar_entry_t *m = swd_tar_find(&s_job.tar, "manifest.json");
+    if (!m) { m = swd_tar_find(&s_job.tar, "swd.json"); }
+    if (!m) { finish_active(PEX_ENOENT); return; }
+    s_job.state = ST_TAR_MANIFEST;
+    swd_tar_steps_begin(&s_job.tar, m, on_manifest_ready, NULL);
+}
+
+static void on_file_open(void *arg, int rc) {
+    (void)arg;
+    if (rc < 0) { finish_active(rc); return; }
+    job_slot_t *slot = &s_job.q[s_job.head];
+    int32_t sz = pex_fs_size(rc);
+    if (sz <= 0) { pex_fs_close(rc); finish_active(PEX_EFORMAT); return; }
+    s_job.file_size = (uint32_t)sz;
+    if (slot->kind == JOB_TAR) {
+        s_job.state = ST_TAR_INDEX;
+        swd_tar_index_start(&s_job.tar, rc, (uint32_t)sz, on_tar_indexed, NULL);
+    } else {
+        s_job.bin_fd = rc;
+        s_job.bin_phase = 0;
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+    }
+}
+
+static void on_chunk_read(void *arg, int rc) {
+    (void)arg;
+    if (rc <= 0) { finish_active(rc < 0 ? rc : PEX_EIO); return; }
+    s_job.io_have = (uint32_t)rc;
+    if (s_job.state == ST_WRITE_READ) {
+        s_job.state = ST_WRITE_PROG;
+    } else if (s_job.state == ST_VERIFY_READ) {
+        s_job.crc32 = swd_crc32_update(s_job.crc32, s_job.io_buf, s_job.io_have);
+        s_job.cur_done += s_job.io_have;
+        if (s_job.cur_done >= s_job.cur_size) {
+            s_job.state = ST_VERIFY_CHECK;
+        }
+#ifdef CONFIG_SWD_TARGET_LFS
+    } else if (s_job.state == ST_LFS_WRITE_READ) {
+        s_job.state = ST_LFS_WRITE_PROG;
+#endif
+    }
+    schedule_soon(0);
+}
+
+/* ---- cooperative job state machine ---------------------------------------- */
+static int step_task(void *arg) {
+    (void)arg;
+    s_job.task_id = 0;
+    if (!s_job.running) { return PEX_TASK_DONE; }
+    job_slot_t *slot = &s_job.q[s_job.head];
+
+    switch (s_job.state) {
+    case ST_FETCH_STEP: {
+        if (slot->kind == JOB_INLINE) {
+            char key[24];
+            size_t len = 0;
+            pex_snprintf(key, sizeof key, "%d", s_job.step_idx);
+            const char *elem = pex_json_find(slot->inline_json, key, &len);
+            if (!elem) {
+                finish_active(PEX_OK);
+                return PEX_TASK_DONE;
+            }
+            if (len >= sizeof s_job.step_buf) { finish_active(PEX_ENOSPC); return PEX_TASK_DONE; }
+            memcpy(s_job.step_buf, elem, len);
+            s_job.step_buf[len] = 0;
+            on_next_step_read(NULL, (int)len);
+            return PEX_TASK_DONE;
+        }
+        if (slot->kind == JOB_TAR) {
+            swd_tar_next_step(&s_job.tar, s_job.step_buf, sizeof s_job.step_buf, on_next_step_read, NULL);
+            return PEX_TASK_DONE;
+        }
+        if (slot->kind == JOB_BIN) {
+            if (s_job.bin_phase == 0) {
+                pex_snprintf(s_job.step_buf, sizeof s_job.step_buf, "{\"op\":\"halt\"}");
+            } else if (s_job.bin_phase == 1) {
+                pex_snprintf(s_job.step_buf, sizeof s_job.step_buf,
+                             "{\"op\":\"erase_sectors\",\"addr\":%u,\"size\":%u}",
+                             (unsigned)slot->bin_addr, (unsigned)s_job.file_size);
+            } else if (s_job.bin_phase == 2) {
+                pex_snprintf(s_job.step_buf, sizeof s_job.step_buf,
+                             "{\"op\":\"write_sectors\",\"addr\":%u}",
+                             (unsigned)slot->bin_addr);
+            } else if (s_job.bin_phase == 3 && slot->bin_verify) {
+                pex_snprintf(s_job.step_buf, sizeof s_job.step_buf,
+                             "{\"op\":\"verify\",\"addr\":%u}",
+                             (unsigned)slot->bin_addr);
+            } else if (s_job.bin_phase == 4 && slot->bin_reset) {
+                pex_snprintf(s_job.step_buf, sizeof s_job.step_buf,
+                             "{\"op\":\"reset\",\"halt\":false}");
+            } else if (s_job.bin_phase >= 5) {
+                finish_active(PEX_OK);
+                return PEX_TASK_DONE;
+            } else {
+                s_job.bin_phase++;
+                schedule_soon(0);
+                return PEX_TASK_DONE;
+            }
+            s_job.bin_phase++;
+            on_next_step_read(NULL, (int)strlen(s_job.step_buf));
+            return PEX_TASK_DONE;
+        }
+        finish_active(PEX_EINVAL);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_DELAY_WAIT:
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+
+    case ST_POLL_WAIT: {
+        uint32_t v = 0;
+        int rc = adiv5_mem_read32(s_job.dap, s_job.cur_addr, &v);
+        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        if ((v & s_job.cur_mask) == s_job.cur_expect) {
+            add_u32_result(s_job.step_idx, v);
+            s_job.step_idx++;
+            s_job.state = ST_FETCH_STEP;
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        if ((uint32_t)(pex_ms() - s_job.cur_start_ms) >= s_job.cur_timeout_ms) {
+            finish_active(PEX_EAGAIN);
+            return PEX_TASK_DONE;
+        }
+        schedule_soon(s_job.cur_interval_ms);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_ERASE_LOOP: {
+        uint32_t ssz = s_job.tinfo->sector_size ? s_job.tinfo->sector_size : 256u;
+        if (s_job.tgt->erase_block) {
+            uint32_t erased = 0;
+            int rc = s_job.tgt->erase_block(s_job.dap, s_job.tinfo,
+                                            s_job.cur_addr + s_job.cur_done,
+                                            s_job.cur_size - s_job.cur_done, &erased);
+            if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+            s_job.cur_done += (erased ? erased : ssz);
+        } else {
+            for (int r = 0; r < CONFIG_SWD_FLASH_ROWS_PER_TICK && s_job.cur_done < s_job.cur_size; r++) {
+                int rc = s_job.tgt->erase_sector(s_job.dap, s_job.tinfo, s_job.cur_addr + s_job.cur_done);
+                if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+                s_job.cur_done += ssz;
+            }
+        }
+        if (s_job.cur_done >= s_job.cur_size) {
+            if (s_job.cur_finish && s_job.tgt && s_job.tgt->flash_finish) {
+                int frc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
+                if (frc < 0) { finish_active(frc); return PEX_TASK_DONE; }
+            }
+            emit_step(slot, s_job.step_idx, 1, s_job.cur_done, s_job.cur_size);
+            s_job.step_idx++;
+            s_job.state = ST_FETCH_STEP;
+        } else {
+            emit_step(slot, s_job.step_idx, 0, s_job.cur_done, s_job.cur_size);
+        }
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_WRITE_DATA: {
+        uint32_t psz = s_job.tinfo->page_size ? s_job.tinfo->page_size : 64u;
+        uint32_t off = 0;
+        while (off < s_job.io_have) {
+            uint32_t plen = s_job.io_have - off;
+            if (plen > psz) { plen = psz; }
+            int rc = s_job.tgt->write_page(s_job.dap, s_job.tinfo,
+                                           s_job.cur_addr + off, s_job.io_buf + off, plen);
+            if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+            off += plen;
+        }
+        if (s_job.cur_finish && s_job.tgt && s_job.tgt->flash_finish) {
+            int frc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
+            if (frc < 0) { finish_active(frc); return PEX_TASK_DONE; }
+        }
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_WRITE_READ: {
+        if (s_job.cur_done >= s_job.cur_size) {
+            if (s_job.cur_finish && s_job.tgt && s_job.tgt->flash_finish) {
+                int frc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
+                if (frc < 0) { finish_active(frc); return PEX_TASK_DONE; }
+            }
+            emit_step(slot, s_job.step_idx, 1, s_job.cur_done, s_job.cur_size);
+            s_job.step_idx++;
+            s_job.state = ST_FETCH_STEP;
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        uint32_t ssz = s_job.tinfo->sector_size ? s_job.tinfo->sector_size : 256u;
+        uint32_t batch = ssz * CONFIG_SWD_FLASH_ROWS_PER_TICK;
+        if (batch > sizeof s_job.io_buf) { batch = sizeof s_job.io_buf; }
+        uint32_t rem = s_job.cur_size - s_job.cur_done;
+        if (batch > rem) { batch = rem; }
+        swd_fs_pread(s_job.bin_fd, s_job.file_off + s_job.cur_done, s_job.io_buf, batch, on_chunk_read, NULL);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_WRITE_PROG: {
+        uint32_t psz = s_job.tinfo->page_size ? s_job.tinfo->page_size : 64u;
+        uint32_t off = 0;
+        while (off < s_job.io_have) {
+            uint32_t plen = s_job.io_have - off;
+            if (plen > psz) { plen = psz; }
+            int rc = s_job.tgt->write_page(s_job.dap, s_job.tinfo,
+                                           s_job.cur_addr + s_job.cur_done + off,
+                                           s_job.io_buf + off, plen);
+            if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+            off += plen;
+        }
+        s_job.cur_done += s_job.io_have;
+        emit_step(slot, s_job.step_idx, 0, s_job.cur_done, s_job.cur_size);
+        s_job.state = ST_WRITE_READ;
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_READ_LOOP: {
+        uint32_t n = s_job.cur_size > sizeof s_job.io_buf ? sizeof s_job.io_buf : s_job.cur_size;
+        int rc = adiv5_mem_read(s_job.dap, s_job.cur_addr, s_job.io_buf, n);
+        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        add_hex_result(s_job.step_idx, s_job.io_buf, n);
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_VERIFY_READ: {
+        if (s_job.cur_done >= s_job.cur_size) {
+            s_job.state = ST_VERIFY_CHECK;
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        uint32_t batch = sizeof s_job.io_buf;
+        uint32_t rem = s_job.cur_size - s_job.cur_done;
+        if (batch > rem) { batch = rem; }
+        swd_fs_pread(s_job.bin_fd, s_job.file_off + s_job.cur_done, s_job.io_buf, batch, on_chunk_read, NULL);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_VERIFY_CHECK: {
+        uint32_t aligned_len = s_job.cur_size & ~3u;
+        uint32_t hw_crc = 0;
+        if (s_job.tgt && s_job.tgt->hw_crc32 && aligned_len == s_job.cur_size && aligned_len > 0) {
+            int rc = s_job.tgt->hw_crc32(s_job.dap, s_job.cur_addr, aligned_len, &hw_crc);
+            if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+            if (hw_crc != s_job.crc32) { finish_active(PEX_ECRC); return PEX_TASK_DONE; }
+        } else {
+            /* Cooperative chunked readback CRC so large flashes stay well under PEX hang limit */
+            if (s_job.verify_done < s_job.cur_size) {
+                uint32_t n = s_job.cur_size - s_job.verify_done;
+                if (n > sizeof s_job.io_buf) { n = sizeof s_job.io_buf; }
+                int rc = adiv5_mem_read(s_job.dap, s_job.cur_addr + s_job.verify_done, s_job.io_buf, n);
+                if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+                s_job.verify_crc = swd_crc32_update(s_job.verify_crc, s_job.io_buf, n);
+                s_job.verify_done += n;
+                if (s_job.verify_done < s_job.cur_size) {
+                    schedule_soon(0);
+                    return PEX_TASK_DONE;
+                }
+            }
+            if (s_job.verify_crc != s_job.crc32) { finish_active(PEX_ECRC); return PEX_TASK_DONE; }
+        }
+        emit_step(slot, s_job.step_idx, 1, s_job.cur_size, s_job.cur_size);
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+
+#ifdef CONFIG_SWD_TARGET_LFS
+    case ST_LFS_MOUNT_STEP: {
+        int rc = swd_lfs_job_mount_step();
+        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        if (rc > 0) {
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        emit_step(slot, s_job.step_idx, 1, 1, 1);
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_LFS_WRITE_READ: {
+        if (s_job.cur_done >= s_job.cur_size) {
+            emit_step(slot, s_job.step_idx, 1, s_job.cur_done, s_job.cur_size);
+            s_job.step_idx++;
+            s_job.state = ST_FETCH_STEP;
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        uint32_t batch = 256u;
+        uint32_t rem = s_job.cur_size - s_job.cur_done;
+        if (batch > rem) { batch = rem; }
+        swd_fs_pread(s_job.bin_fd, s_job.file_off + s_job.cur_done, s_job.io_buf, batch, on_chunk_read, NULL);
+        return PEX_TASK_DONE;
+    }
+
+    case ST_LFS_WRITE_PROG: {
+        int fin = (s_job.cur_done + s_job.io_have) >= s_job.cur_size;
+        int rc = swd_lfs_job_write_chunk(s_job.cur_file, s_job.cur_done,
+                                         s_job.io_buf, s_job.io_have, fin, NULL);
+        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        s_job.cur_done += s_job.io_have;
+        emit_step(slot, s_job.step_idx, fin ? 1 : 0, s_job.cur_done, s_job.cur_size);
+        if (fin) {
+            s_job.step_idx++;
+            s_job.state = ST_FETCH_STEP;
+        } else {
+            s_job.state = ST_LFS_WRITE_READ;
+        }
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+#endif
+
+    default:
+        finish_active(PEX_ESTATE);
+        return PEX_TASK_DONE;
+    }
+}
+
+static void kick_next(void) {
+    if (s_job.running || s_job.count <= 0) { return; }
+    job_slot_t *slot = &s_job.q[s_job.head];
+    s_job.running = 1;
+    s_job.step_idx = 0;
+    s_job.bin_phase = 0;
+    s_job.bin_fd = -1;
+    swd_tar_init(&s_job.tar);
+    pex_jw_init(&s_job.res_jw, s_job.res_buf, sizeof s_job.res_buf);
+    pex_jw_arr(&s_job.res_jw, NULL);
+
+    if (!s_job.dap || !s_job.dap->connected) {
+        finish_active(PEX_ESTATE);
+        return;
+    }
+    if (slot->kind == JOB_INLINE) {
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+        return;
+    }
+    s_job.state = ST_OPEN_FILE;
+    int rc = pex_fs_open(slot->path, PEX_FS_READ, on_file_open, NULL);
+    if (rc != PEX_EPENDING) {
+        on_file_open(NULL, rc);
+    }
+}
+
+/* ---- public API ----------------------------------------------------------- */
+void swd_job_init(adiv5_ctx_t *dap, const swd_target_ops_t *target, swd_target_info_t *tinfo) {
+    memset(&s_job, 0, sizeof s_job);
+    s_job.dap = dap;
+    s_job.tgt = target;
+    s_job.tinfo = tinfo;
+    s_job.bin_fd = -1;
+    swd_tar_init(&s_job.tar);
+}
+
+void swd_job_deinit(void) {
+    swd_job_abort(NULL);
+}
+
+static int ends_with(const char *s, const char *sfx) {
+    size_t sl = strlen(s), xl = strlen(sfx);
+    return sl >= xl && strcmp(s + sl - xl, sfx) == 0;
+}
+
+int swd_job_submit(const char *params_json, char *reply, size_t cap) {
+    if (!params_json) { return PEX_EINVAL; }
+    if (!s_job.dap || !s_job.dap->connected) {
+        pex_snprintf(reply, cap, "target not connected");
+        return PEX_ESTATE;
+    }
+    if (s_job.count >= CONFIG_SWD_MAX_INFLIGHT) {
+        pex_snprintf(reply, cap, "in-flight queue full (%d/%d)", s_job.count, CONFIG_SWD_MAX_INFLIGHT);
+        return PEX_EBUSY;
+    }
+
+    size_t rlen = 0;
+    const char *rraw = pex_json_find(params_json, "ref", &rlen);
+    if (!rraw || rlen == 0 || rlen >= sizeof s_job.q[0].ref_raw) {
+        pex_snprintf(reply, cap, "need scalar \"ref\"");
+        return PEX_EINVAL;
+    }
+    char ref_tok[40];
+    memcpy(ref_tok, rraw, rlen);
+    ref_tok[rlen] = 0;
+
+    /* Reject duplicate active ref */
+    for (int i = 0; i < s_job.count; i++) {
+        int idx = (s_job.head + i) % CONFIG_SWD_MAX_INFLIGHT;
+        if (strcmp(s_job.q[idx].ref_raw, ref_tok) == 0) {
+            pex_snprintf(reply, cap, "duplicate active ref");
+            return PEX_EEXIST;
+        }
+    }
+
+    int tail = (s_job.head + s_job.count) % CONFIG_SWD_MAX_INFLIGHT;
+    job_slot_t *slot = &s_job.q[tail];
+    memset(slot, 0, sizeof *slot);
+    memcpy(slot->ref_raw, ref_tok, rlen + 1);
+
+    char path[96];
+    size_t slen = 0;
+    const char *steps = pex_json_find(params_json, "steps", &slen);
+    if (steps && slen > 0 && steps[0] == '[') {
+        int nsteps = pex_json_len(params_json, "steps");
+        if (nsteps < 0 || nsteps > CONFIG_SWD_MAX_INLINE_STEPS) {
+            pex_snprintf(reply, cap, "inline steps exceed limit (%d)", CONFIG_SWD_MAX_INLINE_STEPS);
+            return PEX_EINVAL;
+        }
+        slot->inline_json = pex_malloc(slen + 1);
+        if (!slot->inline_json) { return PEX_ENOMEM; }
+        memcpy(slot->inline_json, steps, slen);
+        slot->inline_json[slen] = 0;
+        slot->inline_len = (uint32_t)slen;
+        slot->kind = JOB_INLINE;
+    } else if (pex_json_str(params_json, "path", path, sizeof path)) {
+        pex_snprintf(slot->path, sizeof slot->path, "%s", path);
+        if (ends_with(path, ".tar")) {
+#ifdef CONFIG_SWD_JOB_TAR
+            slot->kind = JOB_TAR;
+#else
+            pex_snprintf(reply, cap, "tar support disabled in Kconfig");
+            return PEX_ENOTSUP;
+#endif
+        } else {
+            slot->kind = JOB_BIN;
+            slot->bin_addr = (s_job.tinfo && s_job.tinfo->flash_base) ? s_job.tinfo->flash_base : 0u;
+            parse_u32(params_json, "addr", &slot->bin_addr);
+            int ver = 1, rst = 1;
+            pex_json_bool(params_json, "verify", &ver);
+            pex_json_bool(params_json, "reset", &rst);
+            slot->bin_verify = (uint8_t)(ver != 0);
+            slot->bin_reset = (uint8_t)(rst != 0);
+        }
+    } else {
+        pex_snprintf(reply, cap, "need \"steps\" or \"path\"");
+        return PEX_EINVAL;
+    }
+
+    slot->used = 1;
+    s_job.count++;
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "accepted", 1);
+    pex_jw_raw(&w, "ref", slot->ref_raw);
+    pex_jw_int(&w, "inflight", s_job.count);
+    pex_jw_int(&w, "max_inflight", CONFIG_SWD_MAX_INFLIGHT);
+    pex_jw_end(&w);
+    int outlen = pex_jw_finish(&w);
+
+    kick_next();
+    return outlen;
+}
+
+int swd_job_abort(const char *ref_raw) {
+    if (!ref_raw) {
+        if (s_job.task_id > 0) {
+            pex_sched_cancel(s_job.task_id);
+            s_job.task_id = 0;
+        }
+        close_active_files();
+        for (int i = 0; i < CONFIG_SWD_MAX_INFLIGHT; i++) {
+            free_slot(&s_job.q[i]);
+        }
+        s_job.head = 0;
+        s_job.count = 0;
+        s_job.running = 0;
+        s_job.state = ST_IDLE;
+        return PEX_OK;
+    }
+    for (int i = 0; i < s_job.count; i++) {
+        int idx = (s_job.head + i) % CONFIG_SWD_MAX_INFLIGHT;
+        if (strcmp(s_job.q[idx].ref_raw, ref_raw) == 0) {
+            if (i == 0 && s_job.running) {
+                if (s_job.task_id > 0) {
+                    pex_sched_cancel(s_job.task_id);
+                    s_job.task_id = 0;
+                }
+                finish_active(PEX_EINVAL);
+                return PEX_OK;
+            }
+            free_slot(&s_job.q[idx]);
+            for (int j = i; j + 1 < s_job.count; j++) {
+                int a = (s_job.head + j) % CONFIG_SWD_MAX_INFLIGHT;
+                int b = (s_job.head + j + 1) % CONFIG_SWD_MAX_INFLIGHT;
+                s_job.q[a] = s_job.q[b];
+                memset(&s_job.q[b], 0, sizeof s_job.q[b]);
+            }
+            s_job.count--;
+            return PEX_OK;
+        }
+    }
+    return PEX_ENOENT;
+}
+
+int swd_job_inflight(void) { return s_job.count; }
+int swd_job_max_inflight(void) { return CONFIG_SWD_MAX_INFLIGHT; }
+
+int swd_job_status_json(char *dst, size_t cap) {
+    pex_jw_t w;
+    pex_jw_init(&w, dst, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_int(&w, "inflight", s_job.count);
+    pex_jw_int(&w, "max_inflight", CONFIG_SWD_MAX_INFLIGHT);
+    pex_jw_bool(&w, "running", s_job.running);
+    if (s_job.running) {
+        pex_jw_raw(&w, "ref", s_job.q[s_job.head].ref_raw);
+        pex_jw_int(&w, "step", s_job.step_idx);
+        pex_jw_str(&w, "op", s_job.step_op);
+    }
+    pex_jw_end(&w);
+    return pex_jw_finish(&w);
+}

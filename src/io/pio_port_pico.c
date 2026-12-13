@@ -105,7 +105,7 @@ int pio_port_pin_check(int pin, const char *owner, char *who, size_t who_cap) {
     return 0;
 #else
     (void)owner; (void)who; (void)who_cap;
-    if (pin < 0 || pin >= 30) { return -2; }
+    if (pin < 0 || pin >= NUM_BANK0_GPIOS) { return -2; }
     return 0;
 #endif
 }
@@ -125,7 +125,7 @@ int pio_port_pin_take(int pin, const char *owner, int *took, char *who, size_t w
     return 0;
 #else
     (void)owner; (void)who; (void)who_cap;
-    if (pin < 0 || pin >= 30) { return -2; }
+    if (pin < 0 || pin >= NUM_BANK0_GPIOS) { return -2; }
     return 0;
 #endif
 }

@@ -3,7 +3,7 @@ menu "OTA updates"
 config OTA
     bool "MCUmgr/SMP server and A/B firmware slots (RP2350 boot ROM)"
     default n
-    depends on BOARD_PICO2_W
+    depends on BOARD_PICO2_W || BOARD_WAVESHARE_RP2350B_PLUS_W
     help
       Firmware updates over UDP port 1337 with the MCUmgr protocol (smpmgr,
       mcumgr-client, nRF Connect Device Manager). Images land in the other

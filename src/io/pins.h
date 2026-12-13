@@ -18,7 +18,13 @@
  * nothing works, which would undermine the whole point of hot-reloading.
  */
 
+#include "autoconf.h"
+
+#ifdef CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W
+#define PIN_COUNT 48
+#else
 #define PIN_COUNT 30
+#endif
 
 typedef enum {
     PIN_OWNER_NONE = 0,
