@@ -13,6 +13,7 @@ int  swd_lfs_op(const char *params, char *reply, size_t cap);
 /* Internal cooperative helpers used by swd_job manifest execution */
 int  swd_lfs_job_mount_begin(uint32_t off, uint32_t blk_sz, uint32_t blocks, uint32_t nmax);
 int  swd_lfs_job_mount_step(void);
+int  swd_lfs_job_poll(void);
 int  swd_lfs_job_format(uint32_t off, uint32_t blk_sz, uint32_t blocks, uint32_t nmax);
 int  swd_lfs_job_mkdir(const char *path);
 int  swd_lfs_job_rm(const char *path);

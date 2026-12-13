@@ -87,3 +87,80 @@ python3 tools/swd_provision.py \
     --verify-host btgw-rp2040-prov.local \
     --verify-timeout 40
 ```
+
+---
+
+## RP2040 Target via BTGW RP2350 Host — Target-CPU SRAM Stubs (2026-12-13)
+
+### Build & Version Metadata
+
+- **Date**: 2026-12-13 (`2026-12-13T17:01:09Z` / `11:01 CST`)
+- **Git Branch**: `feature/pex-swd` (target-CPU SRAM stub acceleration; default enabled, gated by `--no-flasher-stub` / `flasher_stub: false` / `CONFIG_SWD_FLASHER_STUB`)
+- **BTGW Host Board**: Waveshare RP2350B-Plus-W (`configs/waveshare_rp2350b_w_defconfig`, mDNS `btgw-swdtest.local` -> `192.168.1.192`, Wi-Fi station uplink)
+- **PEX Module**: `swd_rp2040.m33.pex` (`pex/modules/swd/configs/rp2040_defconfig`)
+  - **Version**: `0.1.0` (`reloc` model, XIP installed at offset `8192`)
+  - **Build ID**: `39778b6353d657bca323fe924459ece8`
+  - **Module Size**: `84,856 B` (`text 50024`, `ro 20820`, `data 244`, `bss 35144`; `RO relocs 846`, `RW relocs 0`, `59 imports`, `9 exports`)
+  - **Embedded Target Thumb-1 LFS2 Stub**: `17,812 B` text (`0 B` data, `1,372 B` BSS at `0x20002000..0x20006af0`, `4 KiB` mailbox buffer at `0x20000200`)
+  - **Sibling Target Builds (same tree)**: `swd_samd21.m33.pex` (`34,072 B`), `swd_rp2350.m33.pex` (`84,856 B`), `swd_efr32mg21.m33.pex` (`36,624 B`), `swd_efr32mg24.m33.pex` (`36,624 B`)
+- **Target MCU**: Raspberry Pi RP2040 (Pico W board)
+  - Flash: `2,097,152 B`, RAM: `270,336 B`, `page_size`: `4,096 B` (`512 B` under `--no-flasher-stub`), `sector_size`: `4,096 B`
+- **Target Firmware**: `btgw.bin` built from `configs/picow_classic_defconfig` (`789,440 B`)
+
+### Optimizations Enabled by Default
+
+- **RP2040 Target Clock Boost (`rp2040_boost_clk`)**: Switches cold-reset RP2040 from `~6 MHz` ROSC to `12 MHz XOSC -> 125 MHz PLL_SYS` (integer mode `DSMPD=1`) before BootROM flash and SRAM stub execution.
+- **4 KiB Coalesced Programming**: Coalesces consecutive `512 B` WebSocket stream chunks into `4,096 B` BootROM `flash_range_program` calls (`RP2_MAX_PROG = 4096`).
+- **Async Target-CPU Thumb-1 CRC32 Stub (`ST_VERIFY_POLL`)**: Runs a `152 B` Thumb-1 256-entry LUT IEEE 802.3 CRC32 stub in target SRAM over full flashed regions, polled every `5 ms` from BTGW without blocking the PEX slice watchdog.
+- **Async Target-CPU Thumb-1 LittleFS v2 Stub (`ST_LFS_POLL`)**: Uploads the `17,812 B` Thumb-1 LittleFS v2 stub into target SRAM to natively mount the pre-built LFS2 partition and write device-specific `cfg/` files (`cfg/hostname.json`, `cfg/wifi.json`).
+- **SWD & Pipeline Tuning**: `gpio` driver at `8000 kHz`, `CONFIG_SWD_MAX_INFLIGHT = 16`, streaming `window = 10`, `TCP_NODELAY`, and `step_task` fast-drain capped at `< 4` job completions per tick to stay within lwIP `TCP_SND_BUF`.
+- **Fallback Verification (`--no-flasher-stub`)**: Live smoke-tested on the same RP2040 (`connect` with `flasher_stub: false` reported `page_size = 512`, `verify_crc32` 4 KiB DAP readback passed).
+
+### Uninterrupted End-to-End Timing & Speedup vs. `2d47cab` Baseline
+
+| Phase | Baseline (`2d47cab`, s) | STUB Default (s) | Speedup / Delta | Notes |
+| --- | ---: | ---: | ---: | --- |
+| PC image, LFS2, UF2 & `.tar` pack | `0.135` | `0.134` | `1.01×` (`-0.001 s`) | `119` base assets + `2` device `cfg/` files |
+| SWD connect + reset/halt | `0.022` | `0.018` | `1.22×` (`-0.004 s`) | `gpio @ 8000 kHz`, `flasher_stub=True` |
+| Manifest parse | `0.005` | `0.004` | `1.02×` (`-0.000 s`) | `4.44 ms` |
+| Flash erase (firmware + LFS2) | `5.610` | `5.797` | `0.97×` (`+0.187 s`) | `0xD8` 64 KiB block erase (flash-chip limited) |
+| Base image SWD stream (`1,258,432 B`) | `51.848` | **`34.754`** | **`1.49×` (`-17.094 s`)** | **`35.4 KiB/s`** sustained (up from `23.7 KiB/s`), `2,458` chunks, `window=10`, 4 KiB coalesced writes |
+| `flash_finish` + CRC32 verify | `26.958` | **`5.368`** | **`5.02×` (`-21.590 s`)** | Target SRAM Thumb-1 CRC32 stub @ `125 MHz` |
+| Device tar upload (`lfs:/swd_dev.tar`) | `0.095` | `0.098` | `0.97×` (`+0.003 s`) | `10,240 B` HTTP `PUT` to BTGW |
+| Device tar SWD exec (6 steps) | `1.675` | **`0.750`** | **`2.23×` (`-0.925 s`)** | Target SRAM Thumb-1 LFS2 stub mount + write `cfg/wifi.json` & `cfg/hostname.json` + reset |
+| **SWD provisioning subtotal (excl. Wi-Fi boot)** | `86.309` | **`46.858`** | **`1.84×` (`-39.451 s`)** | Connect + erase + stream + verify + device tar |
+| Target boot + Wi-Fi join + HTTP verify | `18.083` | `18.459` | `0.98×` (`+0.376 s`) | Verified `HTTP 200` on `/`, `/api/fs/`, `/api/fs/cfg/hostname.json`, `/api/fs/cfg/wifi.json` |
+| **Combined `swd_provision.py` runtime** | `104.392` | **`65.317`** | **`1.60×` (`-39.075 s`)** | Wrapper subprocess time: `65.437 s` (down from `104.507 s`) |
+| **Total end-to-end (PC pack + provision + verify)** | `104.643` | **`65.571`** | **`1.60×` (`-39.072 s`)** | Uninterrupted script runtime (~`1m 5.6s`) |
+
+### Host Verification Suite Status
+
+All 4 PEX host verification suites passed (including both default `flasher_stub=true` and `--no-flasher-stub` fallback paths for RP2040, RP2350, EFR32MG21, and EFR32MG24):
+
+- `t_pex_swd`: passed (`samd21 + rp2040 + rp2350 + efr32mg21 + efr32mg24 + lfs all passed`)
+- `t_pex_host`: passed (`0 failed; xip 24976/24976 checks passed`)
+- `t_scan_sched`: passed (`74 checks, 0 failed`)
+- `t_pex_lua_unload`: passed (`88 checks, 0 failed`)
+
+### Reproducing
+
+```bash
+# Default fast STUB mode (gpio @ 8000 kHz, flasher_stub=True)
+python3 tools/swd_provision.py \
+    --base http://btgw-swdtest.local \
+    --base-tar /tmp/prov-live/btgw-rp2040_base.tar \
+    --device-tar /tmp/prov-live/btgw-rp2040_device.tar \
+    --disconnect \
+    --verify-host btgw-rp2040-prov.local \
+    --verify-timeout 40
+
+# Opt-out no-target-CPU fallback mode
+python3 tools/swd_provision.py \
+    --base http://btgw-swdtest.local \
+    --base-tar /tmp/prov-live/btgw-rp2040_base.tar \
+    --device-tar /tmp/prov-live/btgw-rp2040_device.tar \
+    --no-flasher-stub \
+    --disconnect \
+    --verify-host btgw-rp2040-prov.local \
+    --verify-timeout 40
+```

@@ -4,6 +4,11 @@
 
 #include "lfs.h"
 #include "swd_lfs.h"
+#include "cm_debug.h"
+#ifdef CONFIG_SWD_FLASHER_STUB
+#include "targets/cm_lfs_mbox.h"
+#include "targets/cm_lfs_stub_blob.h"
+#endif
 
 /* littlefs uses strspn/strcspn; provide freestanding definitions when built as a PEX module */
 #ifndef PEX_HOST_SIDE
@@ -84,11 +89,168 @@ static struct {
     uint8_t                  mounting;
     uint8_t                  mounted;
     uint8_t                  xip_dirty;
+#ifdef CONFIG_SWD_FLASHER_STUB
+    uint8_t                  stub_mode;
+    uint8_t                  stub_fmt;
+    uint8_t                  stub_busy;
+    uint8_t                  stub_pending_wr_open;
+    uint8_t                  stub_pending_wr_close;
+    uint32_t                 stub_stack;
+    uint32_t                 stub_upload_off;
+    uint32_t                 stub_blocks_hint;
+    uint32_t                 stub_nmax_hint;
+    cm_lfs_mbox_t            stub_mb;
+#endif
 } s_tlfs;
+
+static int map_lfs_err(int err);
+static void close_stream_if_open(void);
+
+#ifdef CONFIG_SWD_FLASHER_STUB
+static int stub_can_use(void) {
+    return s_tlfs.dap && s_tlfs.dap->connected && s_tlfs.tinfo && s_tlfs.tgt &&
+           s_tlfs.tgt->fill_lfs_stub && SWD_FLASHER_STUB_ENABLED(s_tlfs.dap);
+}
+
+static int stub_rpc_start(uint32_t op, uint32_t data_bytes) {
+    cm_lfs_mbox_t *mb = &s_tlfs.stub_mb;
+    mb->op = op;
+    mb->rc = -1;
+    uint32_t wr_bytes = (uint32_t)offsetof(cm_lfs_mbox_t, buf) + data_bytes;
+    uint32_t wr_words = (wr_bytes + 3u) / 4u;
+    int rc = adiv5_mem_write_words(s_tlfs.dap, CM_LFS_MBOX_ADDR,
+                                   (const uint32_t *)mb, wr_words);
+    if (rc < 0) { return rc; }
+    rc = cm_call_start(s_tlfs.dap, CM_LFS_TRAMP_ADDR, s_tlfs.stub_stack,
+                       CM_LFS_STUB_ENTRY_ADDR, 1, CM_LFS_MBOX_ADDR, 0u, 0u, 0u);
+    if (rc < 0) { return rc; }
+    s_tlfs.stub_busy = 1u;
+    return PEX_EPENDING;
+}
+
+static int stub_rpc_poll(void) {
+    if (!s_tlfs.stub_busy) { return PEX_OK; }
+    uint32_t r0 = 0u;
+    int rc = cm_call_poll(s_tlfs.dap, &r0);
+    if (rc == PEX_EPENDING) { return PEX_EPENDING; }
+    s_tlfs.stub_busy = 0u;
+    if (rc < 0) { return rc; }
+    cm_lfs_mbox_t *mb = &s_tlfs.stub_mb;
+    uint32_t res_words[4] = {0};
+    rc = adiv5_mem_read_words(s_tlfs.dap, CM_LFS_MBOX_ADDR + (uint32_t)offsetof(cm_lfs_mbox_t, rc),
+                              res_words, 4u);
+    if (rc < 0) { return rc; }
+    mb->rc        = (int32_t)res_words[0];
+    mb->out_len   = res_words[1];
+    mb->out_type  = res_words[2];
+    mb->out_total = res_words[3];
+    return map_lfs_err(mb->rc);
+}
+
+static int stub_rpc(uint32_t op, uint32_t data_bytes) {
+    int rc = stub_rpc_start(op, data_bytes);
+    if (rc != PEX_EPENDING) { return rc; }
+    uint32_t t0 = pex_ms();
+    for (;;) {
+        rc = stub_rpc_poll();
+        if (rc != PEX_EPENDING) { return rc; }
+        if ((uint32_t)(pex_ms() - t0) >= 400u) {
+            s_tlfs.stub_busy = 0u;
+            return PEX_EAGAIN;
+        }
+    }
+}
+
+static int stub_mount_begin(uint32_t off, uint32_t blk_sz, uint32_t blocks, uint32_t nmax, int fmt) {
+    memset(&s_tlfs.stub_mb, 0, sizeof s_tlfs.stub_mb);
+    int rc = s_tlfs.tgt->fill_lfs_stub(s_tlfs.dap, s_tlfs.tinfo, &s_tlfs.stub_mb, &s_tlfs.stub_stack);
+    if (rc < 0) { return rc; }
+    rc = cm_halt(s_tlfs.dap);
+    if (rc < 0) { return rc; }
+    adiv5_mem_write32(s_tlfs.dap, 0xE000E180u, 0xFFFFFFFFu);
+    rc = cm_write_trampoline(s_tlfs.dap, CM_LFS_TRAMP_ADDR);
+    if (rc < 0) { return rc; }
+    s_tlfs.stub_mb.fs_offset = off;
+    s_tlfs.stub_mb.block_size = blk_sz;
+    s_tlfs.stub_mb.block_count = blocks;
+    s_tlfs.stub_fmt = (uint8_t)(fmt != 0);
+    s_tlfs.stub_busy = 0u;
+    s_tlfs.stub_upload_off = 0u;
+    s_tlfs.stub_blocks_hint = blocks;
+    s_tlfs.stub_nmax_hint = nmax;
+    s_tlfs.flash_off = off;
+    s_tlfs.block_size = blk_sz;
+    s_tlfs.stub_mode = 1u;
+    s_tlfs.mounting = 1u;
+    s_tlfs.mount_err = 0;
+    s_tlfs.mount_steps = 0;
+    return PEX_OK;
+}
+
+static int stub_mount_step(void) {
+    if (!s_tlfs.mounting || !s_tlfs.stub_mode) {
+        return s_tlfs.mounted ? 0 : (s_tlfs.mount_err ? (int)s_tlfs.mount_err : PEX_ESTATE);
+    }
+    uint32_t total_words = (uint32_t)(sizeof k_cm_lfs_stub / sizeof k_cm_lfs_stub[0]);
+    if (s_tlfs.stub_upload_off < total_words) {
+        uint32_t nw = total_words - s_tlfs.stub_upload_off;
+        if (nw > 512u) { nw = 512u; } /* 2 KiB slice per tick keeps well under PEX_SLICE_MS */
+        int rc = adiv5_mem_write_words(s_tlfs.dap,
+                                       CM_LFS_STUB_BASE + s_tlfs.stub_upload_off * 4u,
+                                       k_cm_lfs_stub + s_tlfs.stub_upload_off, nw);
+        if (rc < 0) {
+            s_tlfs.mounting = 0u;
+            s_tlfs.stub_mode = 0u;
+            s_tlfs.mount_err = rc;
+            return rc;
+        }
+        s_tlfs.stub_upload_off += nw;
+        s_tlfs.mount_steps++;
+        return 1;
+    }
+    if (!s_tlfs.stub_busy) {
+        int rc = stub_rpc_start(s_tlfs.stub_fmt ? CM_LFS_OP_FORMAT : CM_LFS_OP_MOUNT, 0u);
+        if (rc != PEX_EPENDING) {
+            s_tlfs.mounting = 0u;
+            s_tlfs.stub_mode = 0u;
+            s_tlfs.mount_err = rc;
+            return rc;
+        }
+        s_tlfs.mount_steps++;
+        return 1;
+    }
+    int rc = stub_rpc_poll();
+    if (rc == PEX_EPENDING) {
+        s_tlfs.mount_steps++;
+        return 1;
+    }
+    s_tlfs.mount_steps++;
+    s_tlfs.mounting = 0u;
+    if (rc < 0) {
+        s_tlfs.stub_mode = 0u;
+        s_tlfs.mount_err = rc;
+        return rc;
+    }
+    s_tlfs.block_count = s_tlfs.stub_mb.out_len ? s_tlfs.stub_mb.out_len : s_tlfs.stub_blocks_hint;
+    if (s_tlfs.stub_mb.out_type) { s_tlfs.block_size = s_tlfs.stub_mb.out_type; }
+    s_tlfs.name_max = s_tlfs.stub_mb.out_total ? s_tlfs.stub_mb.out_total
+                    : (s_tlfs.stub_nmax_hint ? s_tlfs.stub_nmax_hint : 64u);
+    s_tlfs.mounted = 1u;
+    s_tlfs.mount_err = 0;
+    return 0;
+}
+#endif
 
 static void close_stream_if_open(void) {
     if (s_tlfs.wr_open) {
-        lfs_file_close(&s_tlfs.lfs, &s_tlfs.wr_file);
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            stub_rpc(CM_LFS_OP_FINISH_WR, 0u);
+        } else
+#endif
+        {
+            lfs_file_close(&s_tlfs.lfs, &s_tlfs.wr_file);
+        }
         s_tlfs.wr_open = 0;
         s_tlfs.wr_path[0] = 0;
         s_tlfs.wr_pos = 0;
@@ -436,9 +598,20 @@ void swd_lfs_unmount(void) {
     s_tlfs.mounting = 0;
     s_tlfs.last_valid = 0;
     if (s_tlfs.mounted) {
-        lfs_unmount(&s_tlfs.lfs);
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            s_tlfs.stub_busy = 0u;
+            stub_rpc(CM_LFS_OP_UNMOUNT, 0u);
+        } else
+#endif
+        {
+            lfs_unmount(&s_tlfs.lfs);
+        }
         s_tlfs.mounted = 0;
     }
+#ifdef CONFIG_SWD_FLASHER_STUB
+    s_tlfs.stub_mode = 0;
+#endif
     if (s_tlfs.xip_dirty && s_tlfs.dap && s_tlfs.dap->connected) {
         ensure_xip();
     }
@@ -521,7 +694,25 @@ static int on_mount_step(void *arg) {
         free_bufs();
         return PEX_TASK_DONE;
     }
-    int rc = lfs_mount_step(&s_tlfs.lfs, &s_tlfs.mnt_cur);
+    int rc;
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (s_tlfs.stub_mode) {
+        rc = stub_mount_step();
+        s_tlfs.mount_steps++;
+        if (rc > 0) {
+            s_tlfs.mount_tid = pex_sched_after(1, on_mount_step, arg);
+            return PEX_TASK_DONE;
+        }
+        s_tlfs.mount_tid = 0;
+        if (rc < 0) {
+            s_tlfs.mounting = 0;
+            s_tlfs.stub_mode = 0;
+            s_tlfs.mount_err = rc;
+        }
+        return PEX_TASK_DONE;
+    }
+#endif
+    rc = lfs_mount_step(&s_tlfs.lfs, &s_tlfs.mnt_cur);
     s_tlfs.mount_steps++;
     if (rc > 0) {
         s_tlfs.mount_tid = pex_sched_after(1, on_mount_step, arg);
@@ -581,6 +772,20 @@ static int mount_or_format(const char *params, int force_fmt, char *reply, size_
     swd_lfs_unmount();
     s_tlfs.mount_err = 0;
     s_tlfs.mount_steps = 0;
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (stub_can_use()) {
+        int rc = stub_mount_begin(off, blk_sz, blocks, nmax, fmt);
+        if (rc < 0) { return reply_msg(reply, cap, rc, "lfs stub init failed"); }
+        if (async_mount) {
+            uint32_t gen = ++s_tlfs.mount_gen;
+            s_tlfs.mount_tid = pex_sched_post(on_mount_step, (void *)(uintptr_t)gen);
+            return build_status_json(reply, cap);
+        }
+        while ((rc = stub_mount_step()) > 0) {}
+        if (rc < 0) { return reply_msg(reply, cap, rc, fmt ? "lfs format failed" : "lfs mount failed"); }
+        return build_status_json(reply, cap);
+    }
+#endif
     int rc = alloc_bufs(blk_sz);
     if (rc < 0) { return reply_msg(reply, cap, rc, "no PEX memory for lfs2 buffers"); }
 
@@ -652,6 +857,55 @@ static int open_with_cfg(lfs_file_t *f, const char *path, int flags) {
 static int write_chunk_impl(const char *path, uint32_t off, int app, int fin,
                             const uint8_t *io, uint32_t n, uint32_t *written_out,
                             uint32_t *size_out, const char **err_msg) {
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (s_tlfs.stub_mode) {
+        if (strlen(path) >= CM_LFS_PATH_MAX) {
+            if (err_msg) { *err_msg = "path too long"; }
+            return PEX_EINVAL;
+        }
+        int reopen = 1;
+        if (s_tlfs.wr_open && !app && strcmp(s_tlfs.wr_path, path) == 0 && off > 0u) {
+            reopen = 0;
+        } else {
+            close_stream_if_open();
+        }
+        uint32_t done = 0u;
+        while (done < n || (done == 0u && n == 0u)) {
+            uint32_t chunk = n - done;
+            if (chunk > CM_LFS_BUF_SIZE) { chunk = CM_LFS_BUF_SIZE; }
+            int is_first = (done == 0u && reopen);
+            int is_last  = (fin && (done + chunk >= n));
+            uint32_t flags = (is_first ? 1u : 0u) | (is_last ? 2u : 0u);
+            memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+            pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+            s_tlfs.stub_mb.arg_off = off + done;
+            s_tlfs.stub_mb.arg_len = chunk;
+            s_tlfs.stub_mb.arg_flags = flags;
+            if (chunk > 0u) { memcpy(s_tlfs.stub_mb.buf, io + done, chunk); }
+            int rc = stub_rpc(CM_LFS_OP_WRITE, chunk);
+            if (rc < 0) {
+                s_tlfs.wr_open = 0;
+                s_tlfs.wr_path[0] = 0;
+                s_tlfs.wr_pos = 0;
+                if (err_msg) { *err_msg = "stub write failed"; }
+                return rc;
+            }
+            if (is_first && !is_last) {
+                s_tlfs.wr_open = 1u;
+                pex_snprintf(s_tlfs.wr_path, sizeof s_tlfs.wr_path, "%s", path);
+            } else if (is_last) {
+                s_tlfs.wr_open = 0u;
+                s_tlfs.wr_path[0] = 0;
+            }
+            done += chunk;
+            if (n == 0u) { break; }
+        }
+        s_tlfs.wr_pos = off + done;
+        if (written_out) { *written_out = done; }
+        if (size_out) { *size_out = s_tlfs.wr_pos; }
+        return PEX_OK;
+    }
+#endif
     int reopen = 1;
     if (s_tlfs.wr_open && !app && strcmp(s_tlfs.wr_path, path) == 0 && off > 0) {
         reopen = 0;
@@ -747,6 +1001,11 @@ int swd_lfs_job_mount_begin(uint32_t off, uint32_t blk_sz, uint32_t blocks, uint
     swd_lfs_unmount();
     s_tlfs.mount_err = 0;
     s_tlfs.mount_steps = 0;
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (stub_can_use()) {
+        return stub_mount_begin(off, blk_sz, blocks, nmax, 0);
+    }
+#endif
     int rc = alloc_bufs(blk_sz);
     if (rc < 0) { return rc; }
 
@@ -772,6 +1031,11 @@ int swd_lfs_job_mount_step(void) {
     return PEX_ENOTSUP;
 #else
     if (!s_tlfs.mounting) { return s_tlfs.mounted ? 0 : (s_tlfs.mount_err ? (int)s_tlfs.mount_err : PEX_ESTATE); }
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (s_tlfs.stub_mode) {
+        return stub_mount_step();
+    }
+#endif
     int rc = lfs_mount_step(&s_tlfs.lfs, &s_tlfs.mnt_cur);
     s_tlfs.mount_steps++;
     if (rc > 0) { return 1; }
@@ -796,6 +1060,14 @@ int swd_lfs_job_format(uint32_t off, uint32_t blk_sz, uint32_t blocks, uint32_t 
     if (nmax == 0) { nmax = 64u; }
 
     swd_lfs_unmount();
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (stub_can_use()) {
+        int rc = stub_mount_begin(off, blk_sz, blocks, nmax, 1);
+        if (rc < 0) { return rc; }
+        while ((rc = stub_mount_step()) > 0) {}
+        return rc;
+    }
+#endif
     int rc = alloc_bufs(blk_sz);
     if (rc < 0) { return rc; }
     s_tlfs.flash_off = off;
@@ -811,9 +1083,46 @@ int swd_lfs_job_format(uint32_t off, uint32_t blk_sz, uint32_t blocks, uint32_t 
     return PEX_OK;
 }
 
+int swd_lfs_job_poll(void) {
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (!s_tlfs.stub_mode || !s_tlfs.stub_busy) { return PEX_OK; }
+    int rc = stub_rpc_poll();
+    if (rc == PEX_EPENDING) { return PEX_EPENDING; }
+    if (rc < 0) {
+        if (s_tlfs.stub_pending_wr_open || s_tlfs.stub_pending_wr_close) {
+            s_tlfs.wr_open = 0;
+            s_tlfs.wr_path[0] = 0;
+            s_tlfs.wr_pos = 0;
+        }
+    } else {
+        if (s_tlfs.stub_pending_wr_open && !s_tlfs.stub_pending_wr_close) {
+            s_tlfs.wr_open = 1u;
+            pex_snprintf(s_tlfs.wr_path, sizeof s_tlfs.wr_path, "%s", s_tlfs.stub_mb.path);
+        } else if (s_tlfs.stub_pending_wr_close) {
+            s_tlfs.wr_open = 0u;
+            s_tlfs.wr_path[0] = 0;
+        }
+    }
+    s_tlfs.stub_pending_wr_open = 0u;
+    s_tlfs.stub_pending_wr_close = 0u;
+    return rc;
+#else
+    return PEX_OK;
+#endif
+}
+
 int swd_lfs_job_mkdir(const char *path) {
     if (!s_tlfs.mounted) { return PEX_ESTATE; }
     close_stream_if_open();
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (s_tlfs.stub_mode) {
+        memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+        pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+        s_tlfs.stub_pending_wr_open = 0u;
+        s_tlfs.stub_pending_wr_close = 0u;
+        return stub_rpc_start(CM_LFS_OP_MKDIR, 0u);
+    }
+#endif
     int err = ensure_parent_dirs(path);
     if (err == 0) {
         err = lfs_mkdir(&s_tlfs.lfs, path);
@@ -826,6 +1135,15 @@ int swd_lfs_job_mkdir(const char *path) {
 int swd_lfs_job_rm(const char *path) {
     if (!s_tlfs.mounted) { return PEX_ESTATE; }
     close_stream_if_open();
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (s_tlfs.stub_mode) {
+        memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+        pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+        s_tlfs.stub_pending_wr_open = 0u;
+        s_tlfs.stub_pending_wr_close = 0u;
+        return stub_rpc_start(CM_LFS_OP_RM, 0u);
+    }
+#endif
     int err = lfs_remove(&s_tlfs.lfs, path);
     ensure_xip();
     return map_lfs_err(err);
@@ -834,6 +1152,25 @@ int swd_lfs_job_rm(const char *path) {
 int swd_lfs_job_write_chunk(const char *path, uint32_t off, const uint8_t *data,
                             uint32_t len, int fin, uint32_t *size_out) {
     if (!s_tlfs.mounted) { return PEX_ESTATE; }
+#ifdef CONFIG_SWD_FLASHER_STUB
+    if (s_tlfs.stub_mode) {
+        if (strlen(path) >= CM_LFS_PATH_MAX || len > CM_LFS_BUF_SIZE) { return PEX_EINVAL; }
+        int reopen = !(s_tlfs.wr_open && strcmp(s_tlfs.wr_path, path) == 0 && off > 0u);
+        if (reopen) { close_stream_if_open(); }
+        uint32_t flags = (reopen ? 1u : 0u) | (fin ? 2u : 0u);
+        memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+        pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+        s_tlfs.stub_mb.arg_off = off;
+        s_tlfs.stub_mb.arg_len = len;
+        s_tlfs.stub_mb.arg_flags = flags;
+        if (len > 0u) { memcpy(s_tlfs.stub_mb.buf, data, len); }
+        s_tlfs.stub_pending_wr_open = (uint8_t)reopen;
+        s_tlfs.stub_pending_wr_close = (uint8_t)(fin != 0);
+        s_tlfs.wr_pos = off + len;
+        if (size_out) { *size_out = s_tlfs.wr_pos; }
+        return stub_rpc_start(CM_LFS_OP_WRITE, len);
+    }
+#endif
     return write_chunk_impl(path, off, 0, fin, data, len, NULL, size_out, NULL);
 }
 
@@ -871,6 +1208,60 @@ int swd_lfs_op(const char *params, char *reply, size_t cap) {
         close_stream_if_open();
         char path[128] = "/";
         pex_json_str(params, "path", path, sizeof path);
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            if (strlen(path) >= CM_LFS_PATH_MAX) { return reply_msg(reply, cap, PEX_EINVAL, "path too long"); }
+            pex_jw_t w;
+            pex_jw_init(&w, reply, cap);
+            pex_jw_obj(&w, NULL);
+            pex_jw_str(&w, "dir", path);
+            pex_jw_arr(&w, "entries");
+            uint32_t skip = 0u;
+            for (;;) {
+                memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+                pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+                s_tlfs.stub_mb.arg_off = skip;
+                s_tlfs.stub_mb.arg_len = 0u;
+                int rc = stub_rpc(CM_LFS_OP_LS, 0u);
+                if (rc < 0) { return reply_msg(reply, cap, rc, "dir read failed"); }
+                uint32_t bytes = s_tlfs.stub_mb.out_len;
+                if (bytes > CM_LFS_BUF_SIZE) { bytes = CM_LFS_BUF_SIZE; }
+                if (bytes > 0u) {
+                    uint32_t nw = (bytes + 3u) / 4u;
+                    rc = adiv5_mem_read_words(s_tlfs.dap,
+                                              CM_LFS_MBOX_ADDR + (uint32_t)offsetof(cm_lfs_mbox_t, buf),
+                                              (uint32_t *)s_tlfs.stub_mb.buf, nw);
+                    if (rc < 0) { return reply_msg(reply, cap, rc, "dir buf read failed"); }
+                }
+                uint32_t pos = 0u, count = 0u;
+                while (pos + 6u <= bytes) {
+                    uint8_t etype = s_tlfs.stub_mb.buf[pos++];
+                    uint8_t nl    = s_tlfs.stub_mb.buf[pos++];
+                    uint32_t esz  = (uint32_t)s_tlfs.stub_mb.buf[pos] |
+                                    ((uint32_t)s_tlfs.stub_mb.buf[pos + 1] << 8) |
+                                    ((uint32_t)s_tlfs.stub_mb.buf[pos + 2] << 16) |
+                                    ((uint32_t)s_tlfs.stub_mb.buf[pos + 3] << 24);
+                    pos += 4u;
+                    if (pos + nl > bytes) { break; }
+                    char ename[256];
+                    memcpy(ename, &s_tlfs.stub_mb.buf[pos], nl);
+                    ename[nl] = 0;
+                    pos += nl;
+                    pex_jw_obj(&w, NULL);
+                    pex_jw_str(&w, "name", ename);
+                    pex_jw_bool(&w, "dir", etype == LFS_TYPE_DIR);
+                    pex_jw_int(&w, "size", (int64_t)esz);
+                    pex_jw_end(&w);
+                    count++;
+                }
+                skip += count;
+                if (skip >= s_tlfs.stub_mb.out_total || count == 0u) { break; }
+            }
+            pex_jw_end(&w);
+            pex_jw_end(&w);
+            return pex_jw_finish(&w);
+        }
+#endif
         lfs_dir_t d;
         int err = lfs_dir_open(&s_tlfs.lfs, &d, path);
         if (err < 0) { return reply_msg(reply, cap, map_lfs_err(err), "dir open failed"); }
@@ -901,6 +1292,22 @@ int swd_lfs_op(const char *params, char *reply, size_t cap) {
         if (!pex_json_str(params, "path", path, sizeof path)) {
             return reply_msg(reply, cap, PEX_EINVAL, "need path");
         }
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+            pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+            int rc = stub_rpc(CM_LFS_OP_STAT, 0u);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "stat failed"); }
+            pex_jw_t w;
+            pex_jw_init(&w, reply, cap);
+            pex_jw_obj(&w, NULL);
+            pex_jw_str(&w, "path", path);
+            pex_jw_str(&w, "type", s_tlfs.stub_mb.out_type == LFS_TYPE_DIR ? "dir" : "file");
+            pex_jw_int(&w, "size", (int64_t)s_tlfs.stub_mb.out_len);
+            pex_jw_end(&w);
+            return pex_jw_finish(&w);
+        }
+#endif
         struct lfs_info info;
         int err = lfs_stat(&s_tlfs.lfs, path, &info);
         if (err < 0) { return reply_msg(reply, cap, map_lfs_err(err), "stat failed"); }
@@ -920,6 +1327,16 @@ int swd_lfs_op(const char *params, char *reply, size_t cap) {
         if (!pex_json_str(params, "path", path, sizeof path)) {
             return reply_msg(reply, cap, PEX_EINVAL, "need path");
         }
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+            pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+            int rc = stub_rpc(CM_LFS_OP_MKDIR, 0u);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "mkdir failed"); }
+            pex_snprintf(reply, cap, "{\"ok\":true}");
+            return (int)strlen(reply);
+        }
+#endif
         int err = ensure_parent_dirs(path);
         if (err == 0) {
             err = lfs_mkdir(&s_tlfs.lfs, path);
@@ -937,6 +1354,16 @@ int swd_lfs_op(const char *params, char *reply, size_t cap) {
         if (!pex_json_str(params, "path", path, sizeof path)) {
             return reply_msg(reply, cap, PEX_EINVAL, "need path");
         }
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+            pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+            int rc = stub_rpc(CM_LFS_OP_RM, 0u);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "rm failed"); }
+            pex_snprintf(reply, cap, "{\"ok\":true}");
+            return (int)strlen(reply);
+        }
+#endif
         int err = lfs_remove(&s_tlfs.lfs, path);
         ensure_xip();
         if (err < 0) { return reply_msg(reply, cap, map_lfs_err(err), "rm failed"); }
@@ -957,6 +1384,42 @@ int swd_lfs_op(const char *params, char *reply, size_t cap) {
             return reply_msg(reply, cap, PEX_EINVAL, "len must be 1..512");
         }
 
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            static uint8_t io[SWD_LFS_IO_SZ + 1u];
+            memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+            pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", path);
+            int rc = stub_rpc(CM_LFS_OP_STAT, 0u);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "open failed"); }
+            uint32_t total_sz = s_tlfs.stub_mb.out_len;
+            s_tlfs.stub_mb.arg_off = off;
+            s_tlfs.stub_mb.arg_len = want;
+            rc = stub_rpc(CM_LFS_OP_READ, 0u);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "read failed"); }
+            uint32_t n = s_tlfs.stub_mb.out_len;
+            if (n > want) { n = want; }
+            if (n > 0u) {
+                rc = adiv5_mem_read(s_tlfs.dap,
+                                    CM_LFS_MBOX_ADDR + (uint32_t)offsetof(cm_lfs_mbox_t, buf),
+                                    io, n);
+                if (rc < 0) { return reply_msg(reply, cap, rc, "read failed"); }
+            }
+            pex_jw_t w;
+            pex_jw_init(&w, reply, cap);
+            pex_jw_obj(&w, NULL);
+            pex_jw_hex(&w, "hex", io, (size_t)n);
+            if (n > 0 && is_printable_ascii(io, n)) {
+                io[n] = 0;
+                pex_jw_str(&w, "text", (const char *)io);
+            }
+            pex_jw_int(&w, "bytes", (int64_t)n);
+            pex_jw_int(&w, "offset", (int64_t)off);
+            pex_jw_int(&w, "size", (int64_t)total_sz);
+            pex_jw_bool(&w, "eof", (off + n) >= total_sz);
+            pex_jw_end(&w);
+            return pex_jw_finish(&w);
+        }
+#endif
         lfs_file_t f;
         int err = open_with_cfg(&f, path, LFS_O_RDONLY);
         if (err < 0) { return reply_msg(reply, cap, map_lfs_err(err), "open failed"); }
@@ -1029,6 +1492,29 @@ int swd_lfs_op(const char *params, char *reply, size_t cap) {
         }
         int hfd = pex_fs_open(src, PEX_FS_READ, NULL, NULL);
         if (hfd < 0) { return reply_msg(reply, cap, hfd, "host open failed"); }
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            uint32_t total = 0u;
+            int rc = PEX_OK;
+            for (;;) {
+                int r = pex_fs_read(hfd, s_tlfs.stub_mb.buf, CM_LFS_BUF_SIZE, NULL, NULL);
+                if (r < 0) { rc = r; break; }
+                memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+                pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", dst);
+                s_tlfs.stub_mb.arg_off = total;
+                s_tlfs.stub_mb.arg_len = (uint32_t)r;
+                s_tlfs.stub_mb.arg_flags = (total == 0u ? 1u : 0u) | (r == 0 ? 2u : 0u);
+                rc = stub_rpc(CM_LFS_OP_WRITE, (uint32_t)r);
+                if (rc < 0) { break; }
+                total += (uint32_t)r;
+                if (r == 0) { break; }
+            }
+            pex_fs_close(hfd);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "push failed"); }
+            pex_snprintf(reply, cap, "{\"ok\":true,\"bytes\":%u}", (unsigned)total);
+            return (int)strlen(reply);
+        }
+#endif
         int err = ensure_parent_dirs(dst);
         if (err < 0) {
             pex_fs_close(hfd);
@@ -1068,6 +1554,40 @@ int swd_lfs_op(const char *params, char *reply, size_t cap) {
             !pex_json_str(params, "dst", dst, sizeof dst)) {
             return reply_msg(reply, cap, PEX_EINVAL, "need src and dst");
         }
+#ifdef CONFIG_SWD_FLASHER_STUB
+        if (s_tlfs.stub_mode) {
+            memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+            pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", src);
+            int rc = stub_rpc(CM_LFS_OP_STAT, 0u);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "target open failed"); }
+            int hfd = pex_fs_open(dst, PEX_FS_WRITE, NULL, NULL);
+            if (hfd < 0) { return reply_msg(reply, cap, hfd, "host open failed"); }
+            uint32_t total = 0u;
+            for (;;) {
+                memset(s_tlfs.stub_mb.path, 0, sizeof s_tlfs.stub_mb.path);
+                pex_snprintf(s_tlfs.stub_mb.path, sizeof s_tlfs.stub_mb.path, "%s", src);
+                s_tlfs.stub_mb.arg_off = total;
+                s_tlfs.stub_mb.arg_len = CM_LFS_BUF_SIZE;
+                rc = stub_rpc(CM_LFS_OP_READ, 0u);
+                if (rc < 0) { break; }
+                uint32_t r = s_tlfs.stub_mb.out_len;
+                if (r == 0u) { break; }
+                if (r > CM_LFS_BUF_SIZE) { r = CM_LFS_BUF_SIZE; }
+                rc = adiv5_mem_read(s_tlfs.dap,
+                                    CM_LFS_MBOX_ADDR + (uint32_t)offsetof(cm_lfs_mbox_t, buf),
+                                    s_tlfs.stub_mb.buf, r);
+                if (rc < 0) { break; }
+                int wr = pex_fs_write(hfd, s_tlfs.stub_mb.buf, r, NULL, NULL);
+                if (wr < 0) { rc = wr; break; }
+                total += r;
+                if (r < CM_LFS_BUF_SIZE) { break; }
+            }
+            pex_fs_close(hfd);
+            if (rc < 0) { return reply_msg(reply, cap, rc, "pull failed"); }
+            pex_snprintf(reply, cap, "{\"ok\":true,\"bytes\":%u}", (unsigned)total);
+            return (int)strlen(reply);
+        }
+#endif
         lfs_file_t tf;
         int err = open_with_cfg(&tf, src, LFS_O_RDONLY);
         if (err < 0) { return reply_msg(reply, cap, map_lfs_err(err), "target open failed"); }

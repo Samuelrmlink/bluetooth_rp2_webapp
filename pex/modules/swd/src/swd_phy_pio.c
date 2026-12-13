@@ -76,12 +76,15 @@ static int pio_apply_cfg(uint32_t khz) {
 }
 
 static int pio_put_wait(uint32_t word) {
+    int rc = pex_pio_put(s_handle, word);
+    if (rc == PEX_OK) { return PEX_OK; }
+    if (rc != PEX_EAGAIN) { return rc; }
     for (int i = 0; i < 100000; i++) {
         if (pex_avail(pex_pio_levels)) {
             uint32_t tx = 0;
             if (pex_pio_levels(s_handle, &tx, NULL) == PEX_OK && tx >= 4u) { continue; }
         }
-        int rc = pex_pio_put(s_handle, word);
+        rc = pex_pio_put(s_handle, word);
         if (rc == PEX_OK) { return PEX_OK; }
         if (rc != PEX_EAGAIN) { return rc; }
     }
@@ -239,9 +242,8 @@ static int pio_transfer_core(uint8_t req, uint32_t *data, uint8_t *ack_out, int 
         if (rc < 0) { return rc; }
         rc = pio_shift_out(val, 32);
         if (rc < 0) { return rc; }
-        rc = pio_shift_out(par, 1);
-        if (rc < 0) { return rc; }
-        pio_shift_out(0u, 4);
+        /* Parity bit + 4 zero idle cycles combined into one 5-bit FIFO command */
+        pio_shift_out(par & 1u, 5);
     }
     return PEX_OK;
 }

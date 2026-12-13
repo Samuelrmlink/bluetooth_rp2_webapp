@@ -101,7 +101,7 @@ config SWD_DEFAULT_NRESET_PIN
 
 config SWD_DEFAULT_CLK_KHZ
     int "Default SWD clock (kHz)"
-    range 50 8000
+    range 50 10000
     default 1000
 
 endmenu
@@ -134,6 +134,16 @@ config SWD_MEM_ACCESS
 config SWD_FLASHER
     bool "Target flash erase/program/verify support"
     default y
+
+config SWD_FLASHER_STUB
+    bool "Target-CPU SRAM flashloader & CRC32 stub acceleration (default)"
+    depends on SWD_FLASHER
+    default y
+    help
+      Enables target-side SRAM Thumb stubs (fast burst flasher and CRC32
+      verification) by default. May be disabled at runtime via
+      flasher_stub=false (--no-flasher-stub) to fall back to slower
+      non-CPU DAP register transfers where supported.
 
 config SWD_JOB_TAR
     bool "Zero-extraction ustar .tar manifest sequencer"

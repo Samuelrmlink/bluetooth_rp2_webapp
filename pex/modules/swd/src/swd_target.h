@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "adiv5.h"
+#include "targets/cm_lfs_mbox.h"
 
 typedef struct {
     const char *family;
@@ -30,6 +31,10 @@ typedef struct {
     int (*write_page)(adiv5_ctx_t *dap, const swd_target_info_t *info, uint32_t addr, const uint8_t *data, uint32_t len);
     int (*flash_finish)(adiv5_ctx_t *dap, const swd_target_info_t *info);
     int (*hw_crc32)(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t *crc_out);
+    int (*hw_crc32_seed)(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed, uint32_t *crc_out);
+    int (*hw_crc32_start)(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed);
+    int (*fill_lfs_stub)(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                         cm_lfs_mbox_t *mb, uint32_t *stack_out);
     int (*reset)(adiv5_ctx_t *dap, int halt_after, int use_nreset);
 } swd_target_ops_t;
 

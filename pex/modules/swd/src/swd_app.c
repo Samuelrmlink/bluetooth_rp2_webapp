@@ -134,6 +134,11 @@ static int build_caps_json(char *dst, size_t cap) {
     pex_jw_bool(&w, "lfs", 0);
 #endif
     pex_jw_bool(&w, "nreset_optional", 1);
+#ifdef CONFIG_SWD_FLASHER_STUB
+    pex_jw_bool(&w, "flasher_stub", 1);
+#else
+    pex_jw_bool(&w, "flasher_stub", 0);
+#endif
     pex_jw_end(&w);
 
     pex_jw_obj(&w, "default_pins");
@@ -142,6 +147,7 @@ static int build_caps_json(char *dst, size_t cap) {
     pex_jw_int(&w, "nreset", CONFIG_SWD_DEFAULT_NRESET_PIN);
     pex_jw_end(&w);
 
+    pex_jw_bool(&w, "flasher_stub", SWD_FLASHER_STUB_ENABLED(&s_dap));
     pex_jw_bool(&w, "connected", s_dap.connected);
     if (s_dap.connected && s_phy) {
         pex_jw_str(&w, "driver", s_phy->name);
@@ -177,6 +183,7 @@ static int connect_with_json(const char *json, char *err_buf, size_t err_cap) {
     int64_t swdio = CONFIG_SWD_DEFAULT_DIO_PIN;
     int64_t nreset = CONFIG_SWD_DEFAULT_NRESET_PIN;
     int64_t khz = CONFIG_SWD_DEFAULT_CLK_KHZ;
+    int use_stub = 1;
     if (json && json[0]) {
         pex_json_int(json, "swclk", &swclk);
         pex_json_int(json, "swdio", &swdio);
@@ -184,6 +191,7 @@ static int connect_with_json(const char *json, char *err_buf, size_t err_cap) {
         if (!pex_json_int(json, "khz", &khz)) {
             pex_json_int(json, "freq_khz", &khz);
         }
+        pex_json_bool(json, "flasher_stub", &use_stub);
     }
     if (swclk < 0 || swclk > 47 || swdio < 0 || swdio > 47) {
         return reply_err(err_buf, err_cap, PEX_EINVAL, "invalid swclk or swdio pin");
@@ -216,6 +224,7 @@ static int connect_with_json(const char *json, char *err_buf, size_t err_cap) {
         disconnect_all();
         return reply_err(err_buf, err_cap, rc, "SWD connect failed (no target response)");
     }
+    s_dap.no_flasher_stub = (uint8_t)(!use_stub);
     if (s_tgt && s_tgt->probe) {
         rc = s_tgt->probe(&s_dap, &s_tinfo);
         if (rc < 0) {

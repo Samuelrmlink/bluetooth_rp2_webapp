@@ -40,24 +40,40 @@ static int rp2350_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
     return rp2_write_page(dap, info, &s_cfg, addr, data, len);
 }
 
+static int rp2350_hw_crc32_seed(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed, uint32_t *crc_out) {
+    return rp2_hw_crc32_seed(dap, &s_cfg, addr, len, seed, crc_out);
+}
+
+static int rp2350_hw_crc32_start(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed) {
+    return rp2_hw_crc32_start(dap, &s_cfg, addr, len, seed);
+}
+
+static int rp2350_fill_lfs_stub(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                                cm_lfs_mbox_t *mb, uint32_t *stack_out) {
+    return rp2_fill_lfs_stub(dap, info, &s_cfg, mb, stack_out);
+}
+
 static int rp2350_reset(adiv5_ctx_t *dap, int halt_after, int use_nreset) {
     return rp2_reset(dap, &s_cfg, halt_after, use_nreset);
 }
 
 static const swd_target_ops_t s_rp2350 = {
-    .name         = "rp2350",
-    .targetsel    = 0u,
-    .ap_base      = 0x00002000u,
-    .dormant      = 1u,
-    .probe        = rp2350_probe,
-    .chip_erase   = rp2350_chip_erase,
-    .flash_prep   = rp2350_flash_prep,
-    .erase_sector = rp2350_erase_sector,
-    .erase_block  = rp2350_erase_block,
-    .write_page   = rp2350_write_page,
-    .flash_finish = rp2_flash_finish,
-    .hw_crc32     = NULL,
-    .reset        = rp2350_reset,
+    .name           = "rp2350",
+    .targetsel      = 0u,
+    .ap_base        = 0x00002000u,
+    .dormant        = 1u,
+    .probe          = rp2350_probe,
+    .chip_erase     = rp2350_chip_erase,
+    .flash_prep     = rp2350_flash_prep,
+    .erase_sector   = rp2350_erase_sector,
+    .erase_block    = rp2350_erase_block,
+    .write_page     = rp2350_write_page,
+    .flash_finish   = rp2_flash_finish,
+    .hw_crc32       = NULL,
+    .hw_crc32_seed  = rp2350_hw_crc32_seed,
+    .hw_crc32_start = rp2350_hw_crc32_start,
+    .fill_lfs_stub  = rp2350_fill_lfs_stub,
+    .reset          = rp2350_reset,
 };
 
 const swd_target_ops_t *swd_target_get(void) {

@@ -15,6 +15,8 @@
 
 #include "pex.h"
 #include "swd_pex.h"
+#include "lfs.h"
+#include "targets/cm_lfs_mbox.h"
 
 #ifdef CONFIG_SWD_TARGET_RP2350
 #define SIM_IS_RP2350      1
@@ -129,6 +131,8 @@ static struct {
     int      flush_calls;
     int      erase_calls;
     int      prog_calls;
+    int      stub_crc_calls;
+    int      stub_lfs_calls;
 
     uint8_t  flash[256 * 1024];
     uint8_t  ram[64 * 1024];
@@ -159,6 +163,167 @@ static void mcu_init(void) {
     g_mcu.regs[13] = 0x20040000u;
     g_mcu.regs[15] = 0x10000100u;
     g_mcu.ap_csw = 0x23000002u;
+}
+
+static uint32_t sim_ieee_crc32(uint32_t init_crc, const uint8_t *buf, uint32_t len) {
+    uint32_t crc = ~init_crc;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+static struct {
+    lfs_t lfs;
+    struct lfs_config cfg;
+    lfs_file_t wf;
+    struct lfs_file_config wf_cfg;
+    uint8_t rbuf[256], pbuf[256], lbuf[32], fbuf[256];
+    uint8_t mounted, wf_open;
+    uint32_t fs_off;
+} g_sim_lfs;
+
+static int sim_lfs_read(const struct lfs_config *c, lfs_block_t blk, lfs_off_t off, void *dst, lfs_size_t sz) {
+    uint32_t a = g_sim_lfs.fs_off + blk * c->block_size + off;
+    if (a + sz > sizeof g_mcu.flash) { return LFS_ERR_IO; }
+    memcpy(dst, g_mcu.flash + a, sz);
+    return 0;
+}
+static int sim_lfs_prog(const struct lfs_config *c, lfs_block_t blk, lfs_off_t off, const void *src, lfs_size_t sz) {
+    uint32_t a = g_sim_lfs.fs_off + blk * c->block_size + off;
+    if (a + sz > sizeof g_mcu.flash) { return LFS_ERR_IO; }
+    for (uint32_t i = 0; i < sz; i++) { g_mcu.flash[a + i] &= ((const uint8_t *)src)[i]; }
+    return 0;
+}
+static int sim_lfs_erase(const struct lfs_config *c, lfs_block_t blk) {
+    uint32_t a = g_sim_lfs.fs_off + blk * c->block_size;
+    if (a + c->block_size > sizeof g_mcu.flash) { return LFS_ERR_IO; }
+    memset(g_mcu.flash + a, 0xFF, c->block_size);
+    return 0;
+}
+static int sim_lfs_sync(const struct lfs_config *c) { (void)c; return 0; }
+
+static void exec_sim_lfs_mbox(void) {
+    cm_lfs_mbox_t *mb = (cm_lfs_mbox_t *)(g_mcu.ram + (CM_LFS_MBOX_ADDR - 0x20000000u));
+    expect(rd32_le(g_mcu.ram + (CM_LFS_STUB_BASE - 0x20000000u)) == CM_LFS_STUB_MAGIC,
+           "target LFS stub binary uploaded at 0x20002000");
+    g_mcu.stub_lfs_calls++;
+    if (mb->op == CM_LFS_OP_MOUNT || mb->op == CM_LFS_OP_FORMAT) {
+        if (g_sim_lfs.wf_open) { lfs_file_close(&g_sim_lfs.lfs, &g_sim_lfs.wf); }
+        if (g_sim_lfs.mounted) { lfs_unmount(&g_sim_lfs.lfs); }
+        memset(&g_sim_lfs, 0, sizeof g_sim_lfs);
+        g_sim_lfs.fs_off = mb->fs_offset;
+        g_sim_lfs.cfg.read = sim_lfs_read; g_sim_lfs.cfg.prog = sim_lfs_prog;
+        g_sim_lfs.cfg.erase = sim_lfs_erase; g_sim_lfs.cfg.sync = sim_lfs_sync;
+        g_sim_lfs.cfg.read_size = 256; g_sim_lfs.cfg.prog_size = 256;
+        g_sim_lfs.cfg.block_size = mb->block_size ? mb->block_size : 4096u;
+        g_sim_lfs.cfg.block_count = mb->block_count;
+        g_sim_lfs.cfg.block_cycles = 500; g_sim_lfs.cfg.cache_size = 256;
+        g_sim_lfs.cfg.lookahead_size = 32; g_sim_lfs.cfg.name_max = 64;
+        g_sim_lfs.cfg.read_buffer = g_sim_lfs.rbuf;
+        g_sim_lfs.cfg.prog_buffer = g_sim_lfs.pbuf;
+        g_sim_lfs.cfg.lookahead_buffer = g_sim_lfs.lbuf;
+        int rc = (mb->op == CM_LFS_OP_FORMAT) ? lfs_format(&g_sim_lfs.lfs, &g_sim_lfs.cfg) : 0;
+        if (rc == 0) { rc = lfs_mount(&g_sim_lfs.lfs, &g_sim_lfs.cfg); }
+        if (rc == 0) {
+            g_sim_lfs.mounted = 1;
+            struct lfs_fsinfo fi;
+            memset(&fi, 0, sizeof fi);
+            if (lfs_fs_stat(&g_sim_lfs.lfs, &fi) >= 0) {
+                mb->out_len = fi.block_count;
+                mb->out_type = fi.block_size;
+                mb->out_total = fi.name_max;
+            } else {
+                mb->out_len = mb->block_count;
+                mb->out_type = g_sim_lfs.cfg.block_size;
+                mb->out_total = g_sim_lfs.cfg.name_max;
+            }
+        }
+        mb->rc = rc;
+        g_mcu.regs[0] = (uint32_t)rc;
+        return;
+    }
+    if (!g_sim_lfs.mounted) { mb->rc = LFS_ERR_INVAL; g_mcu.regs[0] = (uint32_t)mb->rc; return; }
+    int rc = 0;
+    if (mb->op == CM_LFS_OP_UNMOUNT) {
+        if (g_sim_lfs.wf_open) { lfs_file_close(&g_sim_lfs.lfs, &g_sim_lfs.wf); g_sim_lfs.wf_open = 0; }
+        rc = lfs_unmount(&g_sim_lfs.lfs);
+        g_sim_lfs.mounted = 0;
+    } else if (mb->op == CM_LFS_OP_MKDIR) {
+        char tmp[CM_LFS_PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", mb->path);
+        for (char *p = tmp + 1; *p; p++) {
+            if (*p == '/') { *p = 0; lfs_mkdir(&g_sim_lfs.lfs, tmp); *p = '/'; }
+        }
+        rc = lfs_mkdir(&g_sim_lfs.lfs, mb->path);
+        if (rc == LFS_ERR_EXIST) { rc = 0; }
+    } else if (mb->op == CM_LFS_OP_RM) {
+        rc = lfs_remove(&g_sim_lfs.lfs, mb->path);
+    } else if (mb->op == CM_LFS_OP_STAT) {
+        struct lfs_info info;
+        rc = lfs_stat(&g_sim_lfs.lfs, mb->path, &info);
+        if (rc == 0) { mb->out_len = info.size; mb->out_type = info.type; }
+    } else if (mb->op == CM_LFS_OP_READ) {
+        lfs_file_t rf; struct lfs_file_config rcfg = {0}; rcfg.buffer = g_sim_lfs.fbuf;
+        rc = lfs_file_opencfg(&g_sim_lfs.lfs, &rf, mb->path, LFS_O_RDONLY, &rcfg);
+        if (rc == 0) {
+            if (mb->arg_off) { lfs_file_seek(&g_sim_lfs.lfs, &rf, (lfs_soff_t)mb->arg_off, LFS_SEEK_SET); }
+            lfs_ssize_t g = lfs_file_read(&g_sim_lfs.lfs, &rf, mb->buf, mb->arg_len);
+            if (g < 0) { rc = (int)g; } else { mb->out_len = (uint32_t)g; rc = 0; }
+            lfs_file_close(&g_sim_lfs.lfs, &rf);
+        }
+    } else if (mb->op == CM_LFS_OP_WRITE) {
+        if (mb->arg_flags & 1u) {
+            if (g_sim_lfs.wf_open) { lfs_file_close(&g_sim_lfs.lfs, &g_sim_lfs.wf); g_sim_lfs.wf_open = 0; }
+            char tmp[CM_LFS_PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", mb->path);
+            for (char *p = tmp + 1; *p; p++) {
+                if (*p == '/') { *p = 0; lfs_mkdir(&g_sim_lfs.lfs, tmp); *p = '/'; }
+            }
+            memset(&g_sim_lfs.wf_cfg, 0, sizeof g_sim_lfs.wf_cfg);
+            g_sim_lfs.wf_cfg.buffer = g_sim_lfs.fbuf;
+            rc = lfs_file_opencfg(&g_sim_lfs.lfs, &g_sim_lfs.wf, mb->path,
+                                  LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC, &g_sim_lfs.wf_cfg);
+            if (rc == 0) { g_sim_lfs.wf_open = 1; }
+        }
+        if (rc == 0 && mb->arg_len > 0) {
+            lfs_ssize_t w = lfs_file_write(&g_sim_lfs.lfs, &g_sim_lfs.wf, mb->buf, mb->arg_len);
+            if (w < 0) { rc = (int)w; }
+        }
+        if ((mb->arg_flags & 2u) || rc < 0) {
+            if (g_sim_lfs.wf_open) {
+                int crc = lfs_file_close(&g_sim_lfs.lfs, &g_sim_lfs.wf);
+                g_sim_lfs.wf_open = 0;
+                if (rc == 0) { rc = crc; }
+            }
+        }
+    } else if (mb->op == CM_LFS_OP_FINISH_WR) {
+        if (g_sim_lfs.wf_open) { rc = lfs_file_close(&g_sim_lfs.lfs, &g_sim_lfs.wf); g_sim_lfs.wf_open = 0; }
+    } else if (mb->op == CM_LFS_OP_LS) {
+        lfs_dir_t d;
+        rc = lfs_dir_open(&g_sim_lfs.lfs, &d, mb->path[0] ? mb->path : "/");
+        if (rc == 0) {
+            struct lfs_info info; uint32_t pos = 0, idx = 0; mb->out_total = 0;
+            while (lfs_dir_read(&g_sim_lfs.lfs, &d, &info) > 0) {
+                if (strcmp(info.name, ".") == 0 || strcmp(info.name, "..") == 0) { continue; }
+                mb->out_total++;
+                if (idx >= mb->arg_off) {
+                    uint8_t nl = (uint8_t)strlen(info.name);
+                    if (pos + 6u + nl <= CM_LFS_BUF_SIZE) {
+                        mb->buf[pos++] = info.type; mb->buf[pos++] = nl;
+                        wr32_le(mb->buf + pos, info.size); pos += 4u;
+                        memcpy(mb->buf + pos, info.name, nl); pos += nl;
+                    }
+                }
+                idx++;
+            }
+            mb->out_len = pos;
+            lfs_dir_close(&g_sim_lfs.lfs, &d);
+        }
+    }
+    mb->rc = rc;
+    g_mcu.regs[0] = (uint32_t)rc;
 }
 
 static void exec_rom_trampoline(void) {
@@ -209,6 +374,16 @@ static void exec_rom_trampoline(void) {
     } else if (fn == ROM_FN('C', 'X')) {
         g_mcu.xip_enabled = 1;
         g_mcu.regs[0] = 0;
+    } else if (fn == 0x20000020u) {
+        expect(g_mcu.xip_enabled == 1, "CRC32 SRAM stub called with XIP enabled");
+        uint32_t addr = g_mcu.regs[0], len = g_mcu.regs[1], seed = g_mcu.regs[3];
+        if (addr >= 0x10000000u && addr - 0x10000000u + len <= sizeof g_mcu.flash) {
+            g_mcu.regs[0] = sim_ieee_crc32(seed, g_mcu.flash + (addr - 0x10000000u), len);
+        }
+        g_mcu.stub_crc_calls++;
+    } else if (rd32_le(g_mcu.ram + (CM_LFS_STUB_BASE - 0x20000000u)) == CM_LFS_STUB_MAGIC &&
+               fn >= CM_LFS_STUB_BASE && fn < CM_LFS_STUB_BASE + 0x8000u) {
+        exec_sim_lfs_mbox();
     }
     /* Halt after bkpt #0 */
     g_mcu.dhcsr |= (1u << 17) | (1u << 1);
@@ -219,10 +394,7 @@ static uint32_t mcu_mem_read32(uint32_t addr) {
         return (SIM_CHIP_PART << 12) | 0x927u;
     }
     if (addr == 0x00000014u) {
-        return SIM_IS_RP2350 ? 0u : 0x0100u;
-    }
-    if (addr == 0x00000016u && SIM_IS_RP2350) {
-        return (0x0202u << 16);
+        return SIM_IS_RP2350 ? (0x0202u << 16) : 0x0100u;
     }
     if (addr == 0x00000018u && !SIM_IS_RP2350) {
         return 0x0200u;
@@ -241,11 +413,12 @@ static uint32_t mcu_mem_read32(uint32_t addr) {
 }
 
 static void mcu_mem_write32_masked(uint32_t addr, uint32_t val, uint32_t mask) {
-    uint32_t cur = mcu_mem_read32(addr);
+    uint32_t a4 = addr & ~3u;
+    uint32_t cur = mcu_mem_read32(a4);
     val = (cur & ~mask) | (val & mask);
 
-    if (addr >= 0x20000000u && addr + 4u <= 0x20000000u + sizeof g_mcu.ram) {
-        wr32_le(g_mcu.ram + (addr - 0x20000000u), val);
+    if (a4 >= 0x20000000u && a4 + 4u <= 0x20000000u + sizeof g_mcu.ram) {
+        wr32_le(g_mcu.ram + (a4 - 0x20000000u), val);
         return;
     }
     if (addr == 0xE000E180u) { g_mcu.nvic_icer0 |= val; return; }
@@ -309,7 +482,7 @@ static uint32_t mcu_ap_read(uint8_t reg) {
     if (full == 0x00u) { return g_mcu.ap_csw; }
     if (full == 0x04u) { return g_mcu.ap_tar; }
     if (full == 0x0Cu) {
-        uint32_t v = mcu_mem_read32(g_mcu.ap_tar);
+        uint32_t v = mcu_mem_read32(g_mcu.ap_tar & ~3u);
         mcu_tar_inc();
         return v;
     }
@@ -888,6 +1061,41 @@ int main(void) {
     expect(call_op("swd.lfs", "{\"action\":\"read\",\"path\":\"cfg/device.json\"}", reply, sizeof reply) > 0, "read cfg/device.json");
     expect(strstr(reply, "unit-rp2") != NULL, "device.tar wrote cfg/device.json to target lfs");
     expect(call_op("swd.lfs", "{\"action\":\"unmount\"}", reply, sizeof reply) > 0, "unmount after device.tar");
+    expect(g_mcu.stub_crc_calls >= 1, "default flasher_stub=true used target CRC32 stub");
+    expect(g_mcu.stub_lfs_calls >= 1, "default flasher_stub=true used target LFS2 stub");
+
+    /* 5d. Verify --no-flasher-stub fallback (flasher_stub=false -> DAP CRC32 + host swd_lfs) */
+    int prev_crc_stubs = g_mcu.stub_crc_calls;
+    int prev_lfs_stubs = g_mcu.stub_lfs_calls;
+    expect(call_op("swd.ctl", "{\"action\":\"disconnect\"}", reply, sizeof reply) > 0, "disconnect for no-stub");
+    expect(call_op("swd.ctl",
+                   "{\"action\":\"connect\",\"driver\":\"gpio\",\"swclk\":21,\"swdio\":20,\"freq_khz\":1000,\"flasher_stub\":false}",
+                   reply, sizeof reply) > 0, "connect flasher_stub=false");
+    expect(strstr(reply, "\"flasher_stub\":false") != NULL, "caps reports flasher_stub=false");
+    expect(strstr(reply, "\"page_size\":512") != NULL, "no-stub caps reports 512B page_size");
+    g_nevts = 0;
+    uint32_t exp_crc = sim_ieee_crc32(0u, fw, sizeof fw);
+    char vjob[128];
+    snprintf(vjob, sizeof vjob, "{\"action\":\"run\",\"ref\":14,\"steps\":[{\"op\":\"verify_crc32\",\"addr\":\"0x10000000\",\"size\":%u,\"crc32\":%u}]}",
+             (unsigned)sizeof fw, (unsigned)exp_crc);
+    expect(call_op("swd.job", vjob, reply, sizeof reply) > 0, "queue verify_crc32 no-stub");
+    sim_pump(200, 10);
+    int v_ok = 0;
+    for (int i = 0; i < g_nevts; i++) {
+        if (strcmp(g_evts[i].topic, "swd.job.done") == 0 && strstr(g_evts[i].json, "\"ref\":14") != NULL) {
+            v_ok = strstr(g_evts[i].json, "\"rc\":0") != NULL;
+        }
+    }
+    expect(v_ok == 1, "no-stub verify_crc32 passed via DAP readback");
+    expect(g_mcu.stub_crc_calls == prev_crc_stubs, "no-stub did not execute CRC32 stub");
+    expect(call_op("swd.lfs", "{\"action\":\"mount\",\"offset\":\"0x20000\",\"async\":true}", reply, sizeof reply) > 0,
+           "no-stub async cooperative mount");
+    sim_pump(500, 5);
+    expect(call_op("swd.lfs", "{\"action\":\"read\",\"path\":\"cfg/device.json\"}", reply, sizeof reply) > 0,
+           "no-stub read cfg/device.json");
+    expect(strstr(reply, "unit-rp2") != NULL, "no-stub read back stub-written file cleanly");
+    expect(g_mcu.stub_lfs_calls == prev_lfs_stubs, "no-stub did not execute target LFS stub");
+    expect(call_op("swd.lfs", "{\"action\":\"unmount\"}", reply, sizeof reply) > 0, "no-stub unmount");
 
     /* 6. Watchdog + PSM reset without nRESET */
     int prev_rst = g_mcu.reset_count;

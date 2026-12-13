@@ -63,7 +63,14 @@ typedef struct {
     uint8_t  ap_sel;
     uint8_t  is_adiv6;
     uint8_t  connected;
+    uint8_t  no_flasher_stub; /* 1 = disable SRAM flashloader & CRC32 stubs (--no-flasher-stub) */
 } adiv5_ctx_t;
+
+#ifdef CONFIG_SWD_FLASHER_STUB
+#define SWD_FLASHER_STUB_ENABLED(dap) (!(dap)->no_flasher_stub)
+#else
+#define SWD_FLASHER_STUB_ENABLED(dap) 0
+#endif
 
 int adiv5_connect(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy);
 int adiv5_connect_target(adiv5_ctx_t *ctx, const swd_phy_ops_t *phy,

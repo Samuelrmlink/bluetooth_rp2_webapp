@@ -251,6 +251,8 @@ def stream_base_tar(rpc: RpcClient, tar_path: Path, max_inflight: int, chunk_byt
         rpc.evts = keep
 
     last_log = time.monotonic()
+    last_prog = last_log
+    last_done_cnt = 0
     while next_idx < total_chunks or in_flight_jobs or in_flight_acks:
         drain_evts()
         while next_idx < total_chunks and len(in_flight_jobs) < window:
@@ -259,9 +261,12 @@ def stream_base_tar(rpc: RpcClient, tar_path: Path, max_inflight: int, chunk_byt
         if not in_flight_jobs and not in_flight_acks:
             break
 
-        msg = rpc.recv_msg(timeout=15.0)
+        msg = rpc.recv_msg(timeout=5.0)
         if msg is None:
-            raise TimeoutError(f"stream timed out ({next_idx}/{total_chunks} chunks, {len(in_flight_jobs)} in-flight)")
+            now = time.monotonic()
+            if now - last_prog >= 15.0:
+                raise TimeoutError(f"stream timed out ({next_idx}/{total_chunks} chunks, {len(in_flight_jobs)} in-flight)")
+            continue
         if "id" in msg and msg["id"] in in_flight_acks:
             rid = msg["id"]
             in_flight_acks.pop(rid)
@@ -278,9 +283,18 @@ def stream_base_tar(rpc: RpcClient, tar_path: Path, max_inflight: int, chunk_byt
             rpc.evts.append(msg)
 
         now = time.monotonic()
+        done_cnt = next_idx - len(in_flight_jobs)
+        if done_cnt != last_done_cnt:
+            last_done_cnt = done_cnt
+            last_prog = now
+        elif now - last_prog >= 12.0:
+            st = rpc.call("swd.job", {"action": "status"}, timeout=5.0)
+            if not st.get("running") and st.get("inflight", 0) == 0 and not in_flight_acks:
+                raise RuntimeError(f"stream stalled: {len(in_flight_jobs)} job.done event(s) dropped (queue empty)")
+            last_prog = now
         if now - last_log >= 5.0:
-            done_b = sum(len(write_items[k][1]) for k in range(next_idx - len(in_flight_jobs)))
-            print(f"  stream progress: {next_idx - len(in_flight_jobs)}/{total_chunks} chunks "
+            done_b = sum(len(write_items[k][1]) for k in range(done_cnt))
+            print(f"  stream progress: {done_cnt}/{total_chunks} chunks "
                   f"({done_b / 1024.0:.1f}/{total_bytes / 1024.0:.1f} KiB, {len(in_flight_jobs)} in-flight)")
             last_log = now
     t_prog = time.monotonic() - t_prog0
@@ -311,10 +325,13 @@ def main() -> int:
     ap.add_argument("--device-tar", type=Path, help="device-specific config .tar (applied after base)")
     ap.add_argument("--mode", default="auto", choices=("auto", "sd", "lfs", "stream"),
                     help="delivery mode for --base-tar (default auto)")
-    ap.add_argument("--driver", default="gpio", choices=("gpio", "pio"), help="SWD PHY driver (default gpio)")
+    ap.add_argument("--driver", default="gpio", choices=("auto", "gpio", "pio"),
+                    help="SWD PHY driver (default gpio; auto prefers pio)")
     ap.add_argument("--swclk", type=int, default=21)
     ap.add_argument("--swdio", type=int, default=20)
-    ap.add_argument("--khz", type=int, default=4000)
+    ap.add_argument("--khz", type=int, default=8000, help="SWD clock kHz (default 8000)")
+    ap.add_argument("--no-flasher-stub", action="store_true",
+                    help="disable target-CPU SRAM flasher/CRC32 stubs (use slower DAP-only transfers where supported)")
     ap.add_argument("--chunk-bytes", type=int, default=512, help="streaming payload size per chunk (max 512 for WS)")
     ap.add_argument("--inflight", type=int, default=0, help="override in-flight window (0 = use target max_inflight)")
     ap.add_argument("--disconnect", action="store_true", help="disconnect SWD when finished")
@@ -338,22 +355,31 @@ def main() -> int:
     try:
         t_conn0 = time.monotonic()
         caps = rpc.call("swd.ctl", {"action": "caps"})
-        if not caps.get("connected"):
+        want_stub = not args.no_flasher_stub
+        need_conn = (
+            not caps.get("connected")
+            or int(caps.get("khz", 0)) != args.khz
+            or bool(caps.get("flasher_stub", True)) != want_stub
+            or (args.driver != "auto" and caps.get("driver") != args.driver)
+        )
+        if need_conn:
             caps = rpc.call("swd.ctl", {
                 "action": "connect",
                 "driver": args.driver,
                 "swclk": args.swclk,
                 "swdio": args.swdio,
                 "khz": args.khz,
+                "flasher_stub": want_stub,
             })
         # Reset+halt before flashing so BootROM starts clean (stops Core1/DMA/XIP/WDT)
         if args.base_tar or args.device_tar:
             rpc.call("swd.ctl", {"action": "reset", "halt": True})
         timings["connect_s"] = round(time.monotonic() - t_conn0, 3)
         max_inflight = int(caps.get("max_inflight", 4))
-        window = args.inflight if args.inflight > 0 else max_inflight
+        window = args.inflight if args.inflight > 0 else min(max_inflight, 10)
         print(f"SWD ready: target={caps.get('target')} driver={caps.get('driver')} "
-              f"khz={caps.get('khz')} max_inflight={max_inflight} sd_card={sd_ok}")
+              f"khz={caps.get('khz')} flasher_stub={caps.get('flasher_stub')} "
+              f"max_inflight={max_inflight} sd_card={sd_ok}")
 
         if args.base_tar:
             tar_sz = args.base_tar.stat().st_size

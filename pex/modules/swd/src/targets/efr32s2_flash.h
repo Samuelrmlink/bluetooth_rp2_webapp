@@ -22,6 +22,12 @@ int efr32s2_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
                        const efr32s2_cfg_t *cfg, uint32_t addr,
                        const uint8_t *data, uint32_t len);
 int efr32s2_flash_finish(adiv5_ctx_t *dap, const swd_target_info_t *info);
+int efr32s2_hw_crc32_seed(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg,
+                          uint32_t addr, uint32_t len, uint32_t seed, uint32_t *crc_out);
+int efr32s2_hw_crc32_start(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg,
+                           uint32_t addr, uint32_t len, uint32_t seed);
+int efr32s2_fill_lfs_stub(adiv5_ctx_t *dap, const swd_target_info_t *info, const efr32s2_cfg_t *cfg,
+                          cm_lfs_mbox_t *mb, uint32_t *stack_out);
 int efr32s2_reset(adiv5_ctx_t *dap, int halt_after, int use_nreset);
 
 #endif

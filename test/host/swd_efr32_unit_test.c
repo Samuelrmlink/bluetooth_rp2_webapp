@@ -130,6 +130,8 @@ static struct {
     int      msc_writeend_calls;
     int      msc_wdata_writes;
     int      msc_erasemain0_calls;
+    int      sram_prog_calls;
+    int      sram_crc_calls;
     uint32_t last_msc_base;
     uint32_t last_cmu_base;
 
@@ -235,6 +237,45 @@ static uint32_t mcu_mem_read32(uint32_t addr) {
     return 0u;
 }
 
+static uint32_t sim_ieee_crc32(uint32_t init_crc, const uint8_t *buf, uint32_t len) {
+    uint32_t crc = ~init_crc;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+static void exec_sram_trampoline(void) {
+    uint32_t fn = g_mcu.regs[4] & ~1u;
+    if (fn == 0x200000C0u) {
+        uint32_t dst = g_mcu.regs[1];
+        uint32_t src = g_mcu.regs[2];
+        uint32_t nwords = g_mcu.regs[3];
+        uint32_t foff = 0u;
+        if (flash_off(dst, nwords * 4u, &foff) &&
+            src >= 0x20000000u && src + nwords * 4u <= 0x20000000u + sizeof g_mcu.ram) {
+            for (uint32_t i = 0; i < nwords * 4u; i++) {
+                g_mcu.flash[foff + i] &= g_mcu.ram[(src - 0x20000000u) + i];
+            }
+            g_mcu.regs[0] = g_mcu.msc_status;
+        } else {
+            g_mcu.regs[0] = (1u << 2); /* INVADDR */
+        }
+        g_mcu.sram_prog_calls++;
+    } else if (fn == 0x20000020u) {
+        uint32_t addr = g_mcu.regs[0], len = g_mcu.regs[1], seed = g_mcu.regs[3];
+        uint32_t foff = 0u;
+        if (flash_off(addr, len, &foff)) {
+            g_mcu.regs[0] = sim_ieee_crc32(seed, g_mcu.flash + foff, len);
+        }
+        g_mcu.sram_crc_calls++;
+    }
+    g_mcu.dhcsr |= (1u << 17) | (1u << 1);
+}
+
 static void mcu_mem_write32_masked(uint32_t addr, uint32_t val, uint32_t mask) {
     uint32_t cur = mcu_mem_read32(addr);
     val = (cur & ~mask) | (val & mask);
@@ -246,6 +287,9 @@ static void mcu_mem_write32_masked(uint32_t addr, uint32_t val, uint32_t mask) {
     if (addr == 0xE000EDF0u && ((val >> 16) == 0xA05Fu)) {
         uint32_t low = val & 0xFFFFu;
         g_mcu.dhcsr = low | ((low & (1u << 1)) ? (1u << 17) : 0u);
+        if (!(low & (1u << 1)) && (low & (1u << 0)) && g_mcu.regs[15] == 0x20000000u) {
+            exec_sram_trampoline();
+        }
         return;
     }
     if (addr == 0xE000EDF4u) {
@@ -750,7 +794,8 @@ int main(void) {
     expect(strstr(reply, "\"connected\":true") != NULL, "connect reports connected:true");
     expect(strstr(reply, "\"locked\":false") != NULL, "DEVINFO unlocked");
     expect(strstr(reply, "\"sector_size\":8192") != NULL, "DEVINFO_MEMINFO sector_size=8192");
-    expect(strstr(reply, "\"page_size\":256") != NULL, "page_size=256");
+    expect(strstr(reply, "\"flasher_stub\":true") != NULL, "default flasher_stub=true");
+    expect(strstr(reply, "\"page_size\":4096") != NULL, "fast stub page_size=4096");
     if (SIM_IS_MG24) {
         expect(strstr(reply, "\"flash_size\":1572864") != NULL, "MG24 DEVINFO_MSIZE flash_size=1536 KiB");
         expect(strstr(reply, "\"ram_size\":262144") != NULL, "MG24 DEVINFO_MSIZE ram_size=256 KiB");
@@ -783,8 +828,9 @@ int main(void) {
            "erased tail bytes remain 0xFF");
     expect(g_mcu.msc_unlock_calls >= 1, "MSC_LOCK unlocked with 0x1B71");
     expect(g_mcu.msc_erasepage_calls == 1, "MSC ERASEPAGE called for 1 sector (8192B)");
-    expect(g_mcu.msc_writeend_calls == 3, "MSC WRITEEND called once per 256B page chunk (3 chunks)");
-    expect(g_mcu.msc_wdata_writes == 150, "MSC WDATA wrote 150 32-bit words (600B)");
+    expect(g_mcu.sram_prog_calls == 1 && g_mcu.msc_wdata_writes == 0,
+           "default flasher_stub=true flashed 600B via single SRAM stub burst");
+    expect(g_mcu.sram_crc_calls >= 1, "default flasher_stub=true verified CRC32 via SRAM stub");
     expect(g_mcu.msc_lock == 1u && g_mcu.msc_writectrl == 0u, "flash_finish relocked MSC");
     expect(g_mcu.last_msc_base == 0x40030000u, "Secure MSC alias 0x40030000 used");
     if (SIM_IS_MG24) {
@@ -809,21 +855,26 @@ int main(void) {
     expect((g_mcu.msc_misclockword & 1u) == 0u, "MSC_MISCLOCKWORD.MELOCKBIT cleared");
     expect(g_mcu.flash[0] == 0xFFu && g_mcu.flash[599] == 0xFFu, "ERASEMAIN0 cleared flash");
 
-    /* ---- Scenario 2: Non-Secure TZ alias fallback (0x50030000 / 0x50008000) - */
+    /* ---- Scenario 2: Non-Secure TZ alias + --no-flasher-stub (DAP-only fallback) */
     expect(call_op("swd.ctl", "{\"action\":\"disconnect\"}", reply, sizeof reply) > 0, "disconnect");
     mcu_init(1, SIM_IS_MG24 ? 1 : 0, 0);
     expect(call_op("swd.ctl",
-                   "{\"action\":\"connect\",\"driver\":\"gpio\",\"swclk\":21,\"swdio\":20,\"freq_khz\":1000}",
-                   reply, sizeof reply) > 0, "connect NS target");
+                   "{\"action\":\"connect\",\"driver\":\"gpio\",\"swclk\":21,\"swdio\":20,\"freq_khz\":1000,\"flasher_stub\":false}",
+                   reply, sizeof reply) > 0, "connect NS target no-stub");
+    expect(strstr(reply, "\"flasher_stub\":false") != NULL, "no-stub caps reports flasher_stub=false");
+    expect(strstr(reply, "\"page_size\":256") != NULL, "no-stub caps reports page_size=256");
     uint8_t fw_ns[300];
     for (uint32_t i = 0; i < sizeof fw_ns; i++) { fw_ns[i] = (uint8_t)(0xC3u ^ i); }
     reg_mem_file("lfs:/ns.bin", fw_ns, sizeof fw_ns);
     g_nevts = 0;
     expect(call_op("swd.job", "{\"ref\":2,\"path\":\"lfs:/ns.bin\"}", reply, sizeof reply) > 0,
-           "queue NS .bin flash job");
+           "queue NS .bin flash job no-stub");
     sim_pump(200, 10);
-    check_last_job_done_ok("NS bin flash job rc=0");
+    check_last_job_done_ok("NS bin flash job no-stub rc=0");
     expect(memcmp(g_mcu.flash, fw_ns, sizeof fw_ns) == 0, "NS fallback programmed flash");
+    expect(g_mcu.msc_writeend_calls == 2 && g_mcu.msc_wdata_writes == 75 && g_mcu.sram_prog_calls == 0,
+           "no-stub used pure DAP MSC_WDATA (75 words, 2 chunks, zero CPU stub)");
+    expect(g_mcu.sram_crc_calls == 0, "no-stub verified CRC32 via DAP readback (zero CPU stub)");
     expect(g_mcu.last_msc_base == 0x50030000u, "NS MSC alias 0x50030000 selected");
     if (SIM_IS_MG24) {
         expect(g_mcu.last_cmu_base == 0x50008000u && (g_mcu.cmu_clken1 & (1u << 17)) != 0u,

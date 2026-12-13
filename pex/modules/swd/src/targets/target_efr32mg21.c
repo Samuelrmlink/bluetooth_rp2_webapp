@@ -32,19 +32,35 @@ static int efr32mg21_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
     return efr32s2_write_page(dap, info, &s_cfg, addr, data, len);
 }
 
+static int efr32mg21_hw_crc32_seed(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed, uint32_t *crc_out) {
+    return efr32s2_hw_crc32_seed(dap, &s_cfg, addr, len, seed, crc_out);
+}
+
+static int efr32mg21_hw_crc32_start(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed) {
+    return efr32s2_hw_crc32_start(dap, &s_cfg, addr, len, seed);
+}
+
+static int efr32mg21_fill_lfs_stub(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                                   cm_lfs_mbox_t *mb, uint32_t *stack_out) {
+    return efr32s2_fill_lfs_stub(dap, info, &s_cfg, mb, stack_out);
+}
+
 static const swd_target_ops_t s_efr32mg21 = {
-    .name         = "efr32mg21",
-    .targetsel    = 0u,
-    .ap_base      = 0u,
-    .dormant      = 0u,
-    .probe        = efr32mg21_probe,
-    .chip_erase   = efr32mg21_chip_erase,
-    .flash_prep   = efr32mg21_flash_prep,
-    .erase_sector = efr32mg21_erase_sector,
-    .write_page   = efr32mg21_write_page,
-    .flash_finish = efr32s2_flash_finish,
-    .hw_crc32     = NULL,
-    .reset        = efr32s2_reset,
+    .name           = "efr32mg21",
+    .targetsel      = 0u,
+    .ap_base        = 0u,
+    .dormant        = 0u,
+    .probe          = efr32mg21_probe,
+    .chip_erase     = efr32mg21_chip_erase,
+    .flash_prep     = efr32mg21_flash_prep,
+    .erase_sector   = efr32mg21_erase_sector,
+    .write_page     = efr32mg21_write_page,
+    .flash_finish   = efr32s2_flash_finish,
+    .hw_crc32       = NULL,
+    .hw_crc32_seed  = efr32mg21_hw_crc32_seed,
+    .hw_crc32_start = efr32mg21_hw_crc32_start,
+    .fill_lfs_stub  = efr32mg21_fill_lfs_stub,
+    .reset          = efr32s2_reset,
 };
 
 const swd_target_ops_t *swd_target_get(void) {
