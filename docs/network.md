@@ -43,6 +43,20 @@ strapping pins, or the RGB LED:
 | INT | GPIO4 (`CONFIG_ETH_W5500_INT`, -1 = poll only) |
 | RST | GPIO5 (`CONFIG_ETH_W5500_RST`, -1 = soft reset through MR) |
 
+The same project built for the ESP32-C6 has other defaults. On
+ESP32-C6-DevKitC-1, SCK, MOSI, and MISO are the SPI2 IO_MUX pins. GPIO12/13
+are USB, GPIO16/17 are UART0, GPIO4/5/8/9/15 are strapping pins (GPIO8 is
+also the RGB LED), and GPIO24–30 belong to the module flash:
+
+| W5500 | ESP32-C6 |
+|---|---|
+| SCK | GPIO6 |
+| MOSI | GPIO7 |
+| MISO | GPIO2 |
+| CS (plain GPIO) | GPIO18 |
+| INT | GPIO19 |
+| RST | GPIO20 |
+
 A missing `cfg/gw.json` keeps link-local on companion netif `el` for the
 life of the link, beside a DHCP lease on `e0`. `{"iface":"none"}` uses the
 Pico rule instead: link-local on `e0` after 8 s, and a lease replaces it.

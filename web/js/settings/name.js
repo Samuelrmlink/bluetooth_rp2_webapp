@@ -2,6 +2,7 @@
 // With no file, the firmware keeps the name it was built with. A saved name
 // is loaded from LittleFS on the next boot and announced as <name>.local.
 import { makeSection, kvRows, setNote, PolledSection } from './common.js';
+import { showTabName } from '../tabtitle.js';
 
 // Same label the firmware accepts: letters, digits, and hyphens. The board
 // folds capitals to lower case. An underscore is not a hostname.
@@ -47,6 +48,8 @@ export class NameSection extends PolledSection {
       const r = await this.ws.call('mdns.hostname', { name: name.trim() });
       if (document.activeElement !== this._name && r.name) this._name.value = r.name;
       setNote(this._note, r.name ? `Saved. This board is ${r.name}.local` : 'Saved.');
+      // Renamed the board serving this page (not a peer picked in Settings): the tab follows.
+      if (r.name && this.ws === this.app.ws) showTabName(r.name);
     } catch (e) {
       setNote(this._note, e.message, true);
     }

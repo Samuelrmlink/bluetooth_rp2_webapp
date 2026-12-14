@@ -23,6 +23,19 @@ typedef struct {
     uint16_t wrap_target, wrap;
 } pio_port_smcfg_t;
 
+/* Optional pin setup applied around state-machine init. NULL keeps the old
+ * behaviour: every out, set, and sideset pin is forced to an output.
+ * Masks are GPIO numbers, bit i = GP i, and only bits 0-31 are meaningful.
+ * claimed is every pin this machine owns. pindirs_init 1 makes an out, set,
+ * or sideset pin an output; other claimed pins stay inputs. */
+typedef struct {
+    uint32_t claimed;
+    uint32_t pindirs_init;
+    uint32_t pull_up;
+    uint32_t pull_down;
+    uint32_t pull_none;
+} pio_port_pincfg_t;
+
 int pio_port_nblocks(void);          /* 2 on RP2040, 3 on RP2350 */
 int pio_port_base_movable(void);     /* 0 when the GPIO base is fixed at 0 */
 /* SDK PIO*, or NULL. The header stays free of hardware/pio.h. */
@@ -40,7 +53,10 @@ int pio_port_sm_claim(int block, int sm);
 void pio_port_sm_unclaim(int block, int sm);
 void pio_port_write_instr(int block, int offset, const uint16_t *words, int n);
 void pio_port_clear_instr(int block, int offset, int n);
-int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg);
+/* pins NULL forces out/set/sideset to outputs. Otherwise direction and pulls
+ * are applied before the pin function is PIO and before the machine is enabled. */
+int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg,
+                     const pio_port_pincfg_t *pins);
 void pio_port_sm_enable(int block, int sm, int on);
 int pio_port_put(int block, int sm, uint32_t word);          /* 0, or -1 full */
 int pio_port_get(int block, int sm, uint32_t *word);         /* 0, or -1 empty */
@@ -53,7 +69,8 @@ void pio_port_irq_disarm(int block, int line);
 void pio_port_irq_unmask(int block, int line);
 
 void pio_port_gpio_init(int block, int pin);
-void pio_port_gpio_release(int pin);
+void pio_port_gpio_release(int pin);     /* SIO input, pulls off */
+void pio_port_gpio_release_up(int pin);  /* SIO input, pull-up */
 
 /* Module DMA. The ledger caps how many of these exist. The port only
  * claims an unused channel and paces it off the state machine's TX DREQ.
@@ -64,6 +81,12 @@ int pio_port_dma_claim(void);             /* channel, or -1 */
 void pio_port_dma_unclaim(int ch);
 int pio_port_dma_start(int ch, int block, int sm, const uint32_t *src,
                        uint32_t nwords, int inc);
+/* Continuous RX into dest. nwords is a power of two, 2..8192, and dest is
+ * aligned to nwords*4. The write address wraps inside that window. The
+ * channel interrupts every half ring. */
+int pio_port_dma_rx_start(int ch, int block, int sm, uint32_t *dest, uint32_t nwords);
+/* Current DMA write address, or 0 when the channel is not an RX ring. */
+uintptr_t pio_port_dma_write_addr(int ch);
 void pio_port_dma_abort(int ch);
 void pio_port_dma_ack(int ch);
 /* Halt, drop the FIFO, and jump to pc so the next word is bit-aligned. */

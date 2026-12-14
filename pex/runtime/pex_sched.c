@@ -130,6 +130,11 @@ void pex_poll(void) {
         if (m->exit_pending) {
             m->exit_pending = 0;
             pex__sched_cancel_owner(m);
+            /* pex_stop already released. A fault released through on_slice. */
+            if (m->state != PEX_ST_FAULTED && m->state != PEX_ST_STOPPED && m->state != PEX_ST_EXITED &&
+                pex__cfg.on_stop) {
+                pex__cfg.on_stop(m);
+            }
             m->state = PEX_ST_EXITED;
         }
         if ((m->flags & PEX_F_UNLOAD_ON_EXIT) && m->state == PEX_ST_EXITED && m->tasks == 0 && !m->active) {

@@ -31,6 +31,14 @@ typedef struct {
     char owner[OWNER_N];
     uint32_t pins;          /* bit (gpio - gpio_base) of each claimed pin */
     uint32_t pin_took;      /* bits this handle claimed in the pin broker */
+    uint8_t inited;
+    uint8_t pins_set;
+    uint32_t pindirs_init;
+    uint32_t pull_up;
+    uint32_t pull_down;
+    uint32_t pull_none;
+    uint32_t pull_up_on_release;
+    pio_res_cfg_t saved;
 } slot_t;
 
 typedef struct {
@@ -283,6 +291,7 @@ static void release_slot(int idx) {
     int base = s_blk[b].gpio_base;
     uint32_t pins = s->pins;
     uint32_t took = s->pin_took;
+    uint32_t rel_up = s->pull_up_on_release;
     char owner[OWNER_N];
     memcpy(owner, s->owner, sizeof owner);
 
@@ -314,7 +323,10 @@ static void release_slot(int idx) {
             if ((pins & (1u << bit)) == 0) { continue; }
             int pin = base + bit;
             if (took & (1u << bit)) { pio_port_pin_give(pin, owner); }
-            if (!pin_still_used(pin)) { pio_port_gpio_release(pin); }
+            if (!pin_still_used(pin)) {
+                if (pin < 32 && (rel_up & (1u << pin))) { pio_port_gpio_release_up(pin); }
+                else { pio_port_gpio_release(pin); }
+            }
         }
     }
     if (s_blk[b].sm_used == 0) { s_blk[b].gpio_base = -1; }
@@ -831,11 +843,69 @@ int pio_res_init(int handle, const pio_res_cfg_t *cfg) {
     hw.div_frac = div_frac;
     hw.wrap_target = p->offset;
     hw.wrap = (uint16_t)(p->offset + p->length - 1);
-    if (pio_port_sm_init(s->block, s->sm, &hw) != 0) {
+    pio_port_pincfg_t pc;
+    const pio_port_pincfg_t *pp = NULL;
+    if (s->pins_set) {
+        memset(&pc, 0, sizeof pc);
+        int base = s_blk[s->block].gpio_base;
+        if (base >= 0) {
+            for (int bit = 0; bit < WORDS; bit++) {
+                if ((s->pins & (1u << bit)) == 0) { continue; }
+                int pin = base + bit;
+                if (pin >= 0 && pin < 32) { pc.claimed |= 1u << pin; }
+            }
+        }
+        pc.pindirs_init = s->pindirs_init;
+        pc.pull_up = s->pull_up;
+        pc.pull_down = s->pull_down;
+        pc.pull_none = s->pull_none;
+        pp = &pc;
+    }
+    if (pio_port_sm_init(s->block, s->sm, &hw, pp) != 0) {
         return fail(PIO_EINVAL, s->owner, "state machine init refused on pio%d sm%d", s->block, s->sm);
     }
     s->join = cfg->fifo_join;
+    if (cfg != &s->saved) { s->saved = *cfg; }
+    s->inited = 1;
     return PIO_OK;
+}
+
+static int bits_in_claim(const slot_t *s, uint32_t mask, const char *what) {
+    if (!mask) { return 0; }
+    int base = s_blk[s->block].gpio_base;
+    for (int pin = 0; pin < 32; pin++) {
+        if ((mask & (1u << pin)) == 0) { continue; }
+        int rel = pin - base;
+        if (base < 0 || rel < 0 || rel >= WORDS || (s->pins & (1u << rel)) == 0) {
+            return fail(PIO_EINVAL, s->owner, "%s pin %d outside claim on pio%d", what, pin, s->block);
+        }
+    }
+    return 0;
+}
+
+int pio_res_pins(int handle, const pio_res_pins_t *cfg) {
+    clear_err();
+    slot_t *s = slot_of(handle);
+    if (!s) { return fail(PIO_EINVAL, "?", "bad handle %d", handle); }
+    if (slot_prot(s)) { return refuse_prot(s, "reconfigure"); }
+    if (!cfg) { return fail(PIO_EINVAL, s->owner, "pin config is missing"); }
+    uint32_t overlap = (cfg->pull_up_mask & cfg->pull_down_mask) |
+                       (cfg->pull_up_mask & cfg->pull_none_mask) |
+                       (cfg->pull_down_mask & cfg->pull_none_mask);
+    if (overlap) { return fail(PIO_EINVAL, s->owner, "pull masks overlap"); }
+    if (bits_in_claim(s, cfg->pindirs_init, "direction") < 0) { return PIO_EINVAL; }
+    if (bits_in_claim(s, cfg->pull_up_mask, "pull-up") < 0) { return PIO_EINVAL; }
+    if (bits_in_claim(s, cfg->pull_down_mask, "pull-down") < 0) { return PIO_EINVAL; }
+    if (bits_in_claim(s, cfg->pull_none_mask, "pull-none") < 0) { return PIO_EINVAL; }
+    if (bits_in_claim(s, cfg->pull_up_on_release, "release pull-up") < 0) { return PIO_EINVAL; }
+    s->pins_set = 1;
+    s->pindirs_init = cfg->pindirs_init;
+    s->pull_up = cfg->pull_up_mask;
+    s->pull_down = cfg->pull_down_mask;
+    s->pull_none = cfg->pull_none_mask;
+    s->pull_up_on_release = cfg->pull_up_on_release;
+    if (!s->inited) { return PIO_OK; }
+    return pio_res_init(handle, &s->saved);
 }
 
 int pio_res_enable(int handle, int on) {

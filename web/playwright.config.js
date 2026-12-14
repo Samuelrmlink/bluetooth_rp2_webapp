@@ -8,7 +8,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: 'tests/e2e',
-  testIgnore: '**/pexbuild.sim.spec.js',
+  testIgnore: ['**/pexbuild.sim.spec.js', '**/c6/**'],
   fullyParallel: false,
   workers: 1,
   timeout: 30000,

@@ -1,0 +1,4 @@
+{
+  "//": "Seeed XIAO ESP32-C6 (and C5) without BLE: sys.info modules fs, wifi, pex, ota, launch. File editor for cfg/, PEX run/build, Wi-Fi settings.",
+  "features": ["files", "pex", "wifi"]
+}

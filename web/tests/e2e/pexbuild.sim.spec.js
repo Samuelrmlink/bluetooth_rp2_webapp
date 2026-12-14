@@ -3,6 +3,7 @@
 // A tiny run-ram target is loaded from the card when that image allows
 // unsigned modules. The signed board is not this test.
 import { test, expect } from '@playwright/test';
+import { edMenu, edItem } from './helpers.js';
 
 const SRC = `#include "pex.h"
 #ifndef BLINK_RAM
@@ -49,8 +50,8 @@ test('sim: Build and run a tiny module from RAM', async ({ page }) => {
     expect(put.ok()).toBe(true);
   }
   await page.evaluate(() => window.__btgwApp.openFile('sd/projects/tiny/src/main.c'));
-  await expect(page.locator('.ed-b-brun')).toBeEnabled({ timeout: 15000 });
-  await page.click('.ed-b-brun');
+  await expect(edItem(page, 'pex', 'brun')).toBeEnabled({ timeout: 15000 });
+  await edMenu(page, 'pex', 'brun');
   await expect(page.locator('.ed-log-body')).toContainText('Started tiny.', { timeout: 240000 });
   const loaded = await page.evaluate(async () => window.__btgwApp.ws.call('pex.info', { name: 'tiny' }));
   expect(loaded.name).toBe('tiny');

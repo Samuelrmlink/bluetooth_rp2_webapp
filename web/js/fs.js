@@ -71,7 +71,10 @@ export const FILE_MAX = 1024 * 1024;
 // without a card shows no sd folder at all.
 export const SD_ROOT = 'sd';
 let sdOn = false;
-export function setSd(on) { sdOn = !!on; }
+export function setSd(on) {
+  if (sdOn !== !!on) rootSeen = null;   // the root lists the card's folder, or not
+  sdOn = !!on;
+}
 export function sdAvailable() { return sdOn; }
 export function isSd(path) {
   const p = String(path || '');
@@ -122,7 +125,37 @@ async function sendNow(method, url, body, as) {
 // alloc being the flash a file takes (fw 1.94+; 0 = inline in its folder).
 // Directories first, then files, each alphabetical -- the order a file tree
 // is read in.
-export async function list(dir = '') {
+export function list(dir = '') {
+  if (dir) return listNow(dir);
+  const p = listNow('');
+  rootSeen = { at: Date.now(), p };
+  p.then((r) => { if (!r.ok && rootSeen?.p === p) rootSeen = null; });
+  return p;
+}
+
+// The root listing, shared while it is fresh (recentRoot: the Editor's first
+// look at the tree takes it too). As the page starts it would
+// otherwise list three folders (the Editor's tree, js/ext/, apps/); on a
+// packed device the last two do not exist, and one root listing says so.
+const ROOT_FRESH_MS = 3000;
+let rootSeen = null;   // { at, p: Promise<list result> }
+export function recentRoot() {
+  if (rootSeen && Date.now() - rootSeen.at < ROOT_FRESH_MS) return rootSeen.p;
+  return list('');
+}
+
+// True when a fresh root listing has no folder `path` starts in: the caller
+// can skip listing it (as a 404 would have said). False when it may exist
+// or the root could not be listed. The card's folders are never ruled out.
+export async function absentAtRoot(path) {
+  const top = String(path || '').split('/')[0];
+  if (!top || isSd(path)) return false;
+  const r = await recentRoot();
+  if (!r.ok) return false;
+  return !r.files.some((f) => f.dir && f.name === top);
+}
+
+async function listNow(dir) {
   const sd = isSd(dir);
   const url = sd ? fsPath(dir) : dir ? fsPath(dir) + '/' : '/api/fs/';
   const r = await send('GET', url, undefined, 'json');

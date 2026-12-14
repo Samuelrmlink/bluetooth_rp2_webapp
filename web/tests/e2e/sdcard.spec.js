@@ -3,7 +3,7 @@
 // card. test.sd switches the card's state, or drops the module (a build
 // without CONFIG_SD).
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const row = (page, p) => page.locator(`.ft-row[data-path="${p}"]`);
 const menu = (page) => page.locator('#pane-popover .ed-file-menu');
@@ -97,6 +97,7 @@ test('a build without the card: no sd folder, no SD card settings', async ({ pag
   await page.evaluate(() => window.__btgwApp.ws.call('test.sd', { module: false }));
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await page.evaluate(() => window.__btgwApp.openFile('lua/ac_pulse.lua'));
   await expect(row(page, 'lua/ac_pulse.lua')).toBeVisible();
   await expect(row(page, 'sd')).toHaveCount(0);

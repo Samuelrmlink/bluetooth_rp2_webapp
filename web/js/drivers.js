@@ -8,7 +8,7 @@
 // Rules: mfg_company (first two bytes of manufacturer data), uuid16,
 // uuid128, name_contains. A rule with none of those keys fails closed.
 
-import { scriptNameOf } from './editor/status.js';
+import { scriptNameOf } from './scriptname.js';
 
 const RULE_KEYS = ['mfg_company', 'uuid16', 'uuid128', 'name_contains'];
 
@@ -54,13 +54,16 @@ export function matchingDrivers(manifests, facts) {
 /**
  * Whether Start should be offered. `state` holds the sets the scanner
  * filled from pex.list / pex.installed / script.list and the directory
- * listings: runningPex, runningLua, installed, loadedPex, pexFiles, luaFiles.
+ * listings: runningPex, runningLua, installed, loadedPex, pexFiles, luaFiles,
+ * and `arch`, the board's PEX arch from pex.list (m33, m0p, c5, c6), when known.
  */
 export function driverStatus(manifest, state = {}) {
   const has = (set, v) => !!(v && state[set] && state[set].has(v));
   if (manifest?.kind === 'pex') {
     const name = manifest.id;
-    const present = has('installed', name) || has('loadedPex', name) || has('pexFiles', manifest.file);
+    const present = has('installed', name) || has('loadedPex', name)
+      || (!state.arch && has('pexFiles', manifest.file))
+      || pexFileFor(name, state.pexFiles, state.arch);
     return { running: has('runningPex', name), present, startName: name || null };
   }
   if (manifest?.kind === 'lua') {
@@ -71,6 +74,21 @@ export function driverStatus(manifest, state = {}) {
     return { running: has('runningLua', startName), present, startName };
   }
   return { running: false, present: false, startName: null };
+}
+
+/** A module's file is per chip: pex/<id>.<arch>.pex, on flash or the card.
+ *  A manifest names one (pex/anker.m33.pex), but pex.load {name} picks the
+ *  board's own, so any arch counts -- or only the board's, once it is known. */
+export function pexFileFor(id, files, arch) {
+  if (!id || !files) return false;
+  const want = arch ? `.${arch}.pex` : null;
+  for (const f of files) {
+    const base = String(f).replace(/^(sd\/)?pex\//, '');
+    if (base === f || base.includes('/')) continue;
+    if (!base.toLowerCase().startsWith(`${id.toLowerCase()}.`)) continue;
+    if (want ? base.toLowerCase().endsWith(want) : /^[^.]+\.[a-z0-9]+\.pex$/i.test(base)) return true;
+  }
+  return false;
 }
 
 /** Cell text. A known driver is named even when its file is not on the device. */

@@ -11,9 +11,12 @@ const MAX_LINES = 1000;
 import { restartText } from '../settings/system.js';
 import { copyWithToast } from '../controls/cellmenu.js';
 import { toast } from '../toast.js';
+import { luaShown } from '../settings/caps.js';
+
 export class ConsoleWindow {
   constructor(el, ctx) {
     this.ws = ctx.ws;
+    this.app = ctx.app;
     this.lines = [];
     this._drawn = 0;
     this._dirty = false;
@@ -21,14 +24,14 @@ export class ConsoleWindow {
     el.innerHTML = `
       <div class="pane-bar">
         <label class="dim"><input type="checkbox" class="c-info" checked> info</label>
-        <label class="dim"><input type="checkbox" class="c-lua" checked> Lua</label>
-        <label class="dim" title="Classic link, pairing, and BNEP lines from the board, plus connect and bond events"><input type="checkbox" class="c-bt" checked> Bluetooth</label>
+        <label class="dim c-lua-f"><input type="checkbox" class="c-lua" checked> Lua</label>
+        <label class="dim c-bt-f" title="Classic link, pairing, and BNEP lines from the board, plus connect and bond events"><input type="checkbox" class="c-bt" checked> Bluetooth</label>
         <span class="spacer"></span>
         <button type="button" class="pane-btn c-copy" title="Copy every line shown (the filters apply) to the clipboard">Copy all</button>
         <button type="button" class="pane-btn c-clear" title="Clear">Clear</button>
       </div>
       <div class="console-log" tabindex="0" role="log" aria-live="off"></div>
-      <form class="console-eval">
+      <form class="console-eval" hidden>
         <select class="c-target" aria-label="Evaluate in"><option value="">global</option></select>
         <input class="c-chunk" type="text" spellcheck="false" autocomplete="off"
                enterkeyhint="send" placeholder="Lua expression or statement — Enter to run">
@@ -43,6 +46,7 @@ export class ConsoleWindow {
     for (const cb of Object.values(this._filters)) cb.addEventListener('change', () => this._redraw());
     el.querySelector('.c-clear').addEventListener('click', () => { this.lines = []; this._redraw(); });
     el.querySelector('.c-copy').addEventListener('click', () => this.copyAll());
+    this._el = el;
     this._target = el.querySelector('.c-target');
     this._chunk = el.querySelector('.c-chunk');
     el.querySelector('.console-eval').addEventListener('submit', (e) => { e.preventDefault(); this._eval(); });
@@ -95,7 +99,19 @@ export class ConsoleWindow {
 
   onConnect() {
     this.add('info', 'app', 'connected to the gateway');
-    this._refreshTargets();
+    this._applyCaps(this.app?.sysInfo);
+    if (this._lua) this._refreshTargets();
+  }
+
+  // What this board can be asked: the eval line and the Lua filter only with
+  // a Lua VM (sys.info lists "script"), the Bluetooth filter only with
+  // Bluetooth. Without sys.info (an old image, no answer) all are shown.
+  _applyCaps(info) {
+    const has = (names) => !info || (info.modules || []).some((m) => names.includes(m));
+    this._lua = !info || luaShown(info);
+    this._el.querySelector('.console-eval').hidden = !this._lua;
+    this._el.querySelector('.c-lua-f').hidden = !this._lua;
+    this._el.querySelector('.c-bt-f').hidden = !has(['bt']);
   }
 
   onDisconnect() { this.add('info', 'app', 'connection lost', 'warn'); }

@@ -18,6 +18,12 @@ static int s_base[BLOCKS];
 static uint8_t s_sm[BLOCKS];
 static char s_pin_owner[48][24];
 static uint8_t s_pin_sticky[48];
+/* func: 0 untouched, 1 SIO, 2 PIO. dir: 0 in, 1 out. pull: 0 none, 1 up, 2 down. */
+static uint8_t s_pin_func[48];
+static uint8_t s_pin_dir[48];
+static uint8_t s_pin_pull[48];
+static uint8_t s_pin_ever_out[48];
+static int s_forced_outputs;
 
 static uint8_t s_tx_n[BLOCKS][SMS];
 static uint8_t s_rx_n[BLOCKS][SMS];
@@ -124,7 +130,21 @@ void pio_port_clear_instr(int block, int offset, int n) {
     memset(&s_mem[block][offset], 0, (size_t)n * sizeof(uint16_t));
 }
 
-int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg) {
+static uint32_t pin_run_mask(int base, int count) {
+    if (count <= 0 || base < 0 || base >= 32) { return 0; }
+    int n = count;
+    if (base + n > 32) { n = 32 - base; }
+    return n >= 32 ? 0xffffffffu : ((1u << n) - 1u) << base;
+}
+
+static void note_out(int pin) {
+    if (pin < 0 || pin >= 48) { return; }
+    s_pin_dir[pin] = 1;
+    s_pin_ever_out[pin] = 1;
+}
+
+int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg,
+                     const pio_port_pincfg_t *pins) {
     ensure();
     if (block < 0 || block >= BLOCKS || sm < 0 || sm >= SMS || !cfg) { return -1; }
     if (cfg->fifo_join == 1) { s_tx_cap[block][sm] = 8; s_rx_cap[block][sm] = 0; }
@@ -132,6 +152,31 @@ int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg) {
     else { s_tx_cap[block][sm] = 4; s_rx_cap[block][sm] = 4; }
     s_tx_n[block][sm] = 0;
     s_rx_n[block][sm] = 0;
+    uint32_t mapped = pin_run_mask(cfg->out_base, cfg->out_count) |
+                      pin_run_mask(cfg->set_base, cfg->set_count) |
+                      pin_run_mask(cfg->sideset_base, cfg->sideset_count);
+    if (!pins) {
+        for (int pin = 0; pin < 32; pin++) {
+            if ((mapped & (1u << pin)) == 0) { continue; }
+            s_pin_func[pin] = 2;
+            note_out(pin);
+            s_forced_outputs++;
+        }
+        return 0;
+    }
+    uint32_t touch = pins->claimed | mapped | pins->pull_up | pins->pull_down | pins->pull_none;
+    for (int pin = 0; pin < 32; pin++) {
+        if ((touch & (1u << pin)) == 0) { continue; }
+        if (s_pin_func[pin] == 2) { s_pin_dir[pin] = 0; }
+        s_pin_func[pin] = 1;
+        int out = (mapped & (1u << pin)) && (pins->pindirs_init & (1u << pin));
+        if (out) { note_out(pin); }
+        else { s_pin_dir[pin] = 0; }
+        if (pins->pull_up & (1u << pin)) { s_pin_pull[pin] = 1; }
+        else if (pins->pull_down & (1u << pin)) { s_pin_pull[pin] = 2; }
+        else { s_pin_pull[pin] = 0; }
+        s_pin_func[pin] = 2;
+    }
     return 0;
 }
 
@@ -166,8 +211,29 @@ void pio_port_irq_arm(int block, int line, int sm, uint32_t sources, uint32_t in
 }
 void pio_port_irq_disarm(int block, int line) { (void)block; (void)line; }
 void pio_port_irq_unmask(int block, int line) { (void)block; (void)line; }
-void pio_port_gpio_init(int block, int pin) { (void)block; (void)pin; }
-void pio_port_gpio_release(int pin) { (void)pin; }
+void pio_port_gpio_init(int block, int pin) {
+    (void)block;
+    if (pin < 0 || pin >= 48) { return; }
+    s_pin_func[pin] = 2;
+}
+void pio_port_gpio_release(int pin) {
+    if (pin < 0 || pin >= 48) { return; }
+    s_pin_func[pin] = 1;
+    s_pin_dir[pin] = 0;
+    s_pin_pull[pin] = 0;
+}
+void pio_port_gpio_release_up(int pin) {
+    if (pin < 0 || pin >= 48) { return; }
+    s_pin_func[pin] = 1;
+    s_pin_dir[pin] = 0;
+    s_pin_pull[pin] = 1;
+}
+
+int pio_port_fake_pin_func(int pin) { return (pin >= 0 && pin < 48) ? s_pin_func[pin] : 0; }
+int pio_port_fake_pin_dir(int pin) { return (pin >= 0 && pin < 48) ? s_pin_dir[pin] : 0; }
+int pio_port_fake_pin_pull(int pin) { return (pin >= 0 && pin < 48) ? s_pin_pull[pin] : 0; }
+int pio_port_fake_pin_ever_out(int pin) { return (pin >= 0 && pin < 48) ? s_pin_ever_out[pin] : 0; }
+int pio_port_fake_forced_outputs(void) { return s_forced_outputs; }
 
 #define DMA_N 8
 
@@ -182,6 +248,10 @@ static int s_dma_starts;
 static int s_dma_aborts;
 static int s_dma_drains;
 static int s_dma_last = -1;
+static int s_dma_rx[DMA_N];
+static uint32_t *s_dma_dst[DMA_N];
+static uint32_t s_dma_ring[DMA_N];
+static uint32_t s_dma_woff[DMA_N];
 
 uint32_t pio_port_lock(void) { return 0; }
 void pio_port_unlock(uint32_t key) { (void)key; }
@@ -201,6 +271,7 @@ void pio_port_dma_unclaim(int ch) {
     if (ch < 0 || ch >= DMA_N) { return; }
     s_dma_used[ch] = 0;
     s_dma_active[ch] = 0;
+    s_dma_rx[ch] = 0;
 }
 
 int pio_port_dma_start(int ch, int block, int sm, const uint32_t *src, uint32_t nwords, int inc) {
@@ -210,15 +281,45 @@ int pio_port_dma_start(int ch, int block, int sm, const uint32_t *src, uint32_t 
     s_dma_src[ch] = src;
     s_dma_n[ch] = nwords;
     s_dma_inc[ch] = inc ? 1 : 0;
+    s_dma_rx[ch] = 0;
+    s_dma_dst[ch] = NULL;
     s_dma_active[ch] = 1;
     s_dma_starts++;
     s_dma_last = ch;
     return 0;
 }
 
+int pio_port_dma_rx_start(int ch, int block, int sm, uint32_t *dest, uint32_t nwords) {
+    if (ch < 0 || ch >= DMA_N || !s_dma_used[ch] || !dest || nwords < 2) { return -1; }
+    s_dma_block[ch] = block;
+    s_dma_sm[ch] = sm;
+    s_dma_src[ch] = NULL;
+    s_dma_n[ch] = nwords;
+    s_dma_inc[ch] = 0;
+    s_dma_rx[ch] = 1;
+    s_dma_dst[ch] = dest;
+    s_dma_ring[ch] = nwords;
+    s_dma_woff[ch] = 0;
+    s_dma_active[ch] = 1;
+    s_dma_starts++;
+    s_dma_last = ch;
+    return 0;
+}
+
+uintptr_t pio_port_dma_write_addr(int ch) {
+    if (ch < 0 || ch >= DMA_N || !s_dma_rx[ch] || !s_dma_dst[ch]) { return 0; }
+    return (uintptr_t)(s_dma_dst[ch] + s_dma_woff[ch]);
+}
+
+void pio_port_fake_dma_rx_advance(int ch, uint32_t words) {
+    if (ch < 0 || ch >= DMA_N || !s_dma_rx[ch] || !s_dma_ring[ch] || !s_dma_active[ch]) { return; }
+    s_dma_woff[ch] = (s_dma_woff[ch] + words) % s_dma_ring[ch];
+}
+
 void pio_port_dma_abort(int ch) {
     if (ch < 0 || ch >= DMA_N || !s_dma_used[ch]) { return; }
     s_dma_active[ch] = 0;
+    s_dma_rx[ch] = 0;
     s_dma_aborts++;
 }
 

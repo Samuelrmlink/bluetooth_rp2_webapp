@@ -130,9 +130,10 @@ async function readApp(readText, dir, id) {
   return { missing: true };
 }
 
-async function loadVolume(listDir, readText, dir, log) {
+async function loadVolume(listDir, readText, dir, log, absent) {
   let listed;
   try {
+    if (absent && await absent(dir)) return { ok: true, apps: [] };
     listed = await listDir(dir);
   } catch (e) {
     log('!', `launchers ${dir}: ${e?.message || e}`);
@@ -210,9 +211,10 @@ export async function loadHostLaunchers({ fetchJson = fetchHostApps } = {}) {
   return hostLaunchers(body);
 }
 
-export async function loadFolderLaunchers({ listDir, readText, sd = false, log = () => {} } = {}) {
-  const lfs = await loadVolume(listDir, readText, 'apps', log);
-  const card = sd ? await loadVolume(listDir, readText, 'sd/apps', log) : { ok: true, apps: [] };
+// absent(dir): true when the folder is known not to exist (fs.absentAtRoot).
+export async function loadFolderLaunchers({ listDir, readText, sd = false, log = () => {}, absent = null } = {}) {
+  const lfs = await loadVolume(listDir, readText, 'apps', log, absent);
+  const card = sd ? await loadVolume(listDir, readText, 'sd/apps', log, absent) : { ok: true, apps: [] };
   const both = collate(lfs.ok ? lfs.apps : [], card.ok ? card.apps : []);
   return {
     lfs: lfs.ok ? both.filter((a) => a.volume === 'lfs') : null,

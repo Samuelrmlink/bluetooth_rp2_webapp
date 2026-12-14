@@ -183,7 +183,8 @@ int main(void) {
 #if CONFIG_OTA || CONFIG_OTA_RP2040
         /* Before bt_init / wifi: the radio just freed its 4 KB work area,
          * and the buy buffer has to come from that heap. See ota_slot.c.
-         * Images without OTA do not link ota_slot.c. */
+         * RP2040 provides the same symbol from rp2040_slot.c. Neither file
+         * is linked when both OTA options are off. */
         ota_reserve_buy_buf();
 #endif
         printf("cyw43: up\n");

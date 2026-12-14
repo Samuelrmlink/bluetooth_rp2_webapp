@@ -14,8 +14,12 @@
 //
 // A module that fails to load or register is reported in the Console and
 // skipped; it never stops the app or the other modules.
+//
+// PEX panes are not loaded from here. A module registers one with
+// pex_ui_register, and uihost.js imports js/pexui/<name>/index.js only
+// after that registration (or ui.list on connect).
 
-import { list, apiUrl } from './fs.js';
+import { list, apiUrl, absentAtRoot } from './fs.js';
 
 export const EXT_DIR = 'js/ext';
 const NAME = /^[A-Za-z0-9_-]+$/;
@@ -25,7 +29,8 @@ export function extensionNames(files) {
   return (files || []).filter((f) => f && f.dir && NAME.test(f.name)).map((f) => f.name).sort();
 }
 
-export async function loadExtensions(app, { listDir = list, importModule = (u) => import(u) } = {}) {
+export async function loadExtensions(app, { listDir = list, importModule = (u) => import(u), absent = absentAtRoot } = {}) {
+  if (await absent(EXT_DIR)) return [];          // no js/ at all (a packed image): skip the 404
   const r = await listDir(EXT_DIR);
   if (!r.ok) return [];                          // no js/ext/ (404) or no device: nothing to load
   const loaded = [];

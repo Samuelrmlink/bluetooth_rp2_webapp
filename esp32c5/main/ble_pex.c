@@ -17,8 +17,10 @@
  * pair_initiate and pair_req_rx before the procedure starts.
  */
 #include "ble_pex.h"
+#include "bt/le/central.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -48,17 +50,13 @@ void pex_bt_addr_str(const uint8_t *a, char *out) {
 
 static int off(void) { return PEX_ENOTSUP; }
 
-int pex_bt_scan(uint32_t duration_ms, int active) { (void)duration_ms; (void)active; return off(); }
-void pex_bt_scan_stop(void) {}
-int pex_bt_scanning(void) { return off(); }
-int pex_bt_scan_periodic(uint32_t burst_ms, uint32_t period_ms, int active) {
-    (void)burst_ms; (void)period_ms; (void)active; return off();
-}
-int pex_bt_scan_state(void) { return PEX_BT_SCAN_NONE; }
-int pex_bt_quiet(uint32_t ms) { (void)ms; return off(); }
-int pex_bt_quiet_extend(int id, uint32_t ms) { (void)id; (void)ms; return PEX_ENOENT; }
-int pex_bt_quiet_release(int id) { (void)id; return PEX_ENOENT; }
-int pex_bt_quiet_left(int id) { (void)id; return PEX_ENOENT; }
+/* The scan scheduler (src/pex/pex_scan_sched.c) owns pex_bt_scan*. Its
+ * radio layer has no BLE here. */
+bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) { (void)f; (void)duration_ms; return false; }
+void le_scan_stop(void) {}
+bool le_scanning(void) { return false; }
+uint32_t le_scan_gen(void) { return 0; }
+bool le_bringup_busy(void) { return false; }
 int pex_bt_devices(pex_bt_dev_t *out, uint32_t max, const char *name_prefix, const char *uuid128) {
     (void)out; (void)max; (void)name_prefix; (void)uuid128; return off();
 }
@@ -116,7 +114,22 @@ int pex_bt_set_addr(const uint8_t addr[6], int random) { (void)addr; (void)rando
 
 void ble_pex_start(void) {}
 void ble_pex_poll(void) {}
+int ble_scan_count(void) { return 0; }
+int ble_scan_json(int i, char *dst, size_t cap) { (void)i; (void)dst; (void)cap; return -1; }
+int ble_scan_next_dirty(char *dst, size_t cap) { (void)dst; (void)cap; return 0; }
 void ble_pex_unload(pex_mod_t *m) { (void)m; }
+int ble_link_view(const uint8_t *addr, ble_link_view_t *v) { (void)addr; (void)v; return PEX_ENOTSUP; }
+int ble_link_max(void) { return 0; }
+int ble_state(char *addr18) { addr18[0] = 0; return 0; }
+int ble_link_at(int i, uint8_t addr[6]) { (void)i; (void)addr; return PEX_ENOTSUP; }
+int ble_web_connect(const uint8_t *addr) { (void)addr; return PEX_ENOTSUP; }
+int ble_web_disconnect(const uint8_t *addr) { (void)addr; return PEX_ENOTSUP; }
+int ble_gatt_summary_json(const uint8_t *addr, char *dst, size_t cap) { (void)addr; (void)dst; (void)cap; return PEX_ENOTSUP; }
+int ble_gatt_service_json(const uint8_t *addr, int si, char *dst, size_t cap) { (void)addr; (void)si; (void)dst; (void)cap; return PEX_ENOTSUP; }
+int ble_gatt_resolve(const uint8_t *addr, const char *path) { (void)addr; (void)path; return PEX_ENOTSUP; }
+int ble_gatt_where(const uint8_t *addr, int chr, int *si, int *k, char *uuid, size_t ucap) {
+    (void)addr; (void)chr; (void)si; (void)k; (void)uuid; (void)ucap; return PEX_ENOTSUP;
+}
 
 #else
 
@@ -148,16 +161,25 @@ void ble_store_config_init(void);
 static const char *TAG = "ble";
 
 #define LISTENERS 8
-#define QDEPTH    8
+/* One queued stack event per slot. A slot holds a whole notification at the
+ * MTU NimBLE asks for: with ATT_PREFERRED_MTU 256 that is 253 bytes, and a
+ * 252-byte slot cut the last byte (the Anker frame checksum) off a full
+ * C1000 report. The depth covers a fragmented report arriving between two
+ * 50 ms polls. */
+#define QDEPTH    CONFIG_BTGW_BLE_EVENT_QUEUE
+#if (CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU - 3) > 252
+#define QDATA     (CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU - 3)
+#else
 #define QDATA     252
-#define NSCAN     16
+#endif
+#define NSCAN     CONFIG_BTGW_BLE_SCAN_SLOTS
 #define NLINK     3
-#define DB_SVC    8
-#define DB_CHR    24
+#define DB_SVC    CONFIG_BTGW_BLE_GATT_SERVICES
+#define DB_CHR    CONFIG_BTGW_BLE_GATT_CHARS
 #define NU16      4
 #define NU128     4
-#define SVC_MAX   4
-#define CHR_MAX   6
+#define SVC_MAX   CONFIG_BTGW_BLE_GATTS_SERVICES
+#define CHR_MAX   CONFIG_BTGW_BLE_GATTS_CHARS
 #define GATT_VAL  244
 #define ADV_LO    0x0020
 #define ADV_HI    0x4000
@@ -196,6 +218,10 @@ typedef struct {
     uint8_t mfg_len;
     uint8_t mfg[31];
     uint32_t last_ms;
+    /* Raw payloads for the web scanner (scan.device, scan.list), as the
+     * RP2350 registry keeps them. dirty: changed since the last event. */
+    uint8_t adv_len, rsp_len, dirty;
+    uint8_t adv[31], rsp[31];
 } scan_t;
 
 typedef struct {
@@ -244,6 +270,12 @@ typedef struct {
      * reports a restore, or asks the poll to delete the bond and pair. */
     int had_bond;
     int rekey;
+    /* Who drives the link. web: opened by dev.connect (ble_web.c); owner: the
+     * module that called pex_bt_connect. Each side gets PEX_EBUSY on the
+     * other's link, so a GATT window and a driver never interleave ops. */
+    int web;
+    pex_mod_t *owner;
+    int trunc;           /* discovery found more than DB_SVC/DB_CHR */
 } link_t;
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -253,7 +285,8 @@ static int s_next = 1;
  * pool, and unload cannot free a buffer the poll still reads. */
 static qent_t s_qbuf[QDEPTH];
 static qent_t *s_q = s_qbuf;
-static uint32_t s_qhead, s_qtail, s_dropped;
+static uint32_t s_qhead, s_qtail, s_dropped, s_trunc;
+static uint32_t s_dropped_seen, s_trunc_seen, s_loss_ms;
 
 static scan_t s_scan[NSCAN];
 static int s_nscan;
@@ -394,6 +427,10 @@ static link_t *link_by_addr(const uint8_t *addr) {
     }
     return NULL;
 }
+static int link_up_for(const uint8_t *addr) {
+    link_t *l = link_by_addr(addr);
+    return l && !l->connecting;
+}
 static link_t *link_by_handle(uint16_t h) {
     for (int i = 0; i < NLINK; i++) {
         if (s_link[i].used && !s_link[i].connecting && s_link[i].handle == h) return &s_link[i];
@@ -464,6 +501,7 @@ static int on_svc(uint16_t conn, const struct ble_gatt_error *err, const struct 
     link_t *l = &s_link[(int)(intptr_t)arg];
     if (!l->used || l->disc != DISC_SVC) return 0;
     if (err->status == 0 && svc) {
+        if (l->nsvc >= DB_SVC) l->trunc = 1;
         if (l->nsvc < DB_SVC) {
             db_svc_t *s = &l->svc[l->nsvc++];
             memset(s, 0, sizeof *s);
@@ -486,6 +524,7 @@ static int on_chr(uint16_t conn, const struct ble_gatt_error *err, const struct 
     link_t *l = &s_link[(int)(intptr_t)arg];
     if (!l->used || l->disc != DISC_CHR) return 0;
     if (err->status == 0 && chr) {
+        if (l->nchr >= DB_CHR) l->trunc = 1;
         if (l->disc_i < l->nsvc && l->nchr < DB_CHR) {
             db_chr_t *c = &l->chr[l->nchr];
             memset(c, 0, sizeof *c);
@@ -549,7 +588,11 @@ static void start_dsc(link_t *l) {
         }
         if (c->val_h == 0 || c->val_h >= end) { l->disc_i++; continue; }
         l->disc = DISC_DSC;
-        int rc = ble_gattc_disc_all_dscs(l->handle, (uint16_t)(c->val_h + 1), end, on_dsc, (void *)(intptr_t)link_index(l));
+        /* NimBLE takes the characteristic VALUE handle and searches from
+         * the next one. Passing val_h + 1 skipped the first descriptor (the
+         * CCCD), and with one descriptor the range was empty (rc 3), so
+         * notifications could not be enabled. */
+        int rc = ble_gattc_disc_all_dscs(l->handle, c->val_h, end, on_dsc, (void *)(intptr_t)link_index(l));
         if (rc) { l->disc_i++; continue; }
         return;
     }
@@ -569,6 +612,7 @@ static void start_chr(link_t *l) {
 static void start_svc(link_t *l) {
     l->nsvc = 0;
     l->nchr = 0;
+    l->trunc = 0;
     l->disc = DISC_SVC;
     l->ready = 0;
     int rc = ble_gattc_disc_all_svcs(l->handle, on_svc, (void *)(intptr_t)link_index(l));
@@ -660,8 +704,17 @@ static void note_adv(const struct ble_gap_disc_desc *d) {
     }
     int rsp = d->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP;
     if (!s) {
-        if (s_nscan >= NSCAN || rsp) { taskEXIT_CRITICAL(&s_mux); return; }
-        s = &s_scan[s_nscan++];
+        if (rsp) { taskEXIT_CRITICAL(&s_mux); return; }
+        if (s_nscan < NSCAN) {
+            s = &s_scan[s_nscan++];
+        } else {
+            /* Full: the entry heard from longest ago gives way, so a new
+             * device (the charger a driver is hunting) is never shut out. */
+            s = &s_scan[0];
+            for (int i = 1; i < s_nscan; i++) {
+                if ((int32_t)(s_scan[i].last_ms - s->last_ms) < 0) s = &s_scan[i];
+            }
+        }
         memset(s, 0, sizeof *s);
         memcpy(s->addr, disp, 6);
         s->used = 1;
@@ -694,7 +747,106 @@ static void note_adv(const struct ble_gap_disc_desc *d) {
         s->mfg_len = f.mfg_data_len > 31 ? 31 : f.mfg_data_len;
         memcpy(s->mfg, f.mfg_data, s->mfg_len);
     }
+    uint8_t dl = d->length_data > 31 ? 31 : d->length_data;
+    if (rsp) { memcpy(s->rsp, d->data, dl); s->rsp_len = dl; }
+    else { memcpy(s->adv, d->data, dl); s->adv_len = dl; }
+    s->dirty = 1;
     taskEXIT_CRITICAL(&s_mux);
+}
+
+/* ---- scan table as JSON (the RP2350's bt_device_json shape) ---------------- */
+
+static size_t hex_put(char *dst, size_t cap, const uint8_t *b, size_t n) {
+    static const char H[] = "0123456789abcdef";
+    size_t w = 0;
+    for (size_t i = 0; i < n && w + 2 < cap; i++) {
+        dst[w++] = H[b[i] >> 4];
+        dst[w++] = H[b[i] & 15];
+    }
+    if (w < cap) dst[w] = 0;
+    return w;
+}
+
+/* A device name is whatever the peripheral broadcast: escape it. */
+static size_t name_put(char *dst, size_t cap, const char *name) {
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p && w + 7 < cap; p++) {
+        if (*p == '"' || *p == '\\') { dst[w++] = '\\'; dst[w++] = (char)*p; }
+        else if (*p < 0x20 || *p >= 0x7f) w += (size_t)snprintf(dst + w, cap - w, "\\u%04x", *p);
+        else dst[w++] = (char)*p;
+    }
+    if (w < cap) dst[w] = 0;
+    return w;
+}
+
+/* Caller holds s_mux or owns a copy. */
+static size_t scan_json(const scan_t *d, char *dst, size_t cap) {
+    size_t n = (size_t)snprintf(dst, cap,
+        "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"transport\":\"le\","
+        "\"addr_type\":%u,\"rssi\":%d,\"connectable\":%s,\"connected\":%s",
+        d->addr[0], d->addr[1], d->addr[2], d->addr[3], d->addr[4], d->addr[5],
+        d->addr_type, d->rssi, d->connectable ? "true" : "false",
+        link_up_for(d->addr) ? "true" : "false");
+    if (d->name[0] && n + 80 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"name\":\"");
+        n += name_put(dst + n, cap - n, d->name);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (d->mfg_len && n + 2u * d->mfg_len + 16 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"mfg_data\":\"");
+        n += hex_put(dst + n, cap - n, d->mfg, d->mfg_len);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (d->n_uuid16 && n + 24 + 7u * d->n_uuid16 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"service_uuids\":[");
+        for (int i = 0; i < d->n_uuid16; i++)
+            n += (size_t)snprintf(dst + n, cap - n, "%s\"%04x\"", i ? "," : "", d->uuid16[i]);
+        n += (size_t)snprintf(dst + n, cap - n, "]");
+    }
+    if (d->n_uuid128 && n + 16 + 40u * d->n_uuid128 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"uuids128\":[");
+        for (int i = 0; i < d->n_uuid128; i++) {
+            const uint8_t *b = d->uuid128[i];
+            n += (size_t)snprintf(dst + n, cap - n,
+                "%s\"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X\"", i ? "," : "",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        }
+        n += (size_t)snprintf(dst + n, cap - n, "]");
+    }
+    if (d->adv_len && n + 2u * d->adv_len + 12 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"adv\":\"");
+        n += hex_put(dst + n, cap - n, d->adv, d->adv_len);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (d->rsp_len && n + 2u * d->rsp_len + 12 < cap) {
+        n += (size_t)snprintf(dst + n, cap - n, ",\"rsp\":\"");
+        n += hex_put(dst + n, cap - n, d->rsp, d->rsp_len);
+        n += (size_t)snprintf(dst + n, cap - n, "\"");
+    }
+    if (n + 2 < cap) n += (size_t)snprintf(dst + n, cap - n, "}");
+    return n;
+}
+
+int ble_scan_count(void) { return s_nscan; }
+
+int ble_scan_json(int i, char *dst, size_t cap) {
+    scan_t copy;
+    taskENTER_CRITICAL(&s_mux);
+    int ok = i >= 0 && i < s_nscan;
+    if (ok) copy = s_scan[i];
+    taskEXIT_CRITICAL(&s_mux);
+    return ok ? (int)scan_json(&copy, dst, cap) : -1;
+}
+
+int ble_scan_next_dirty(char *dst, size_t cap) {
+    scan_t copy;
+    int found = 0;
+    taskENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < s_nscan; i++) {
+        if (s_scan[i].dirty) { s_scan[i].dirty = 0; copy = s_scan[i]; found = 1; break; }
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return found ? (int)scan_json(&copy, dst, cap) : 0;
 }
 
 static void after_connect(link_t *l) {
@@ -782,7 +934,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         }
         uint8_t buf[QDATA];
         uint16_t n = 0;
-        if (ev->notify_rx.om) ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, sizeof buf, &n);
+        if (ev->notify_rx.om) {
+            if (OS_MBUF_PKTLEN(ev->notify_rx.om) > sizeof buf) s_trunc++;
+            ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, sizeof buf, &n);
+        }
         emit(l->addr, ev->notify_rx.indication ? PEX_BT_INDICATE : PEX_BT_NOTIFY, chr, buf, n, 0);
         return 0;
     }
@@ -1088,6 +1243,14 @@ void ble_pex_start(void) {
 }
 
 void ble_pex_poll(void) {
+    /* Say when notifications were lost, at most every 5 s. */
+    if ((s_dropped != s_dropped_seen || s_trunc != s_trunc_seen) && pex_port_ms() - s_loss_ms >= 5000u) {
+        ESP_LOGW(TAG, "notifications lost: %u dropped (queue %d), %u cut to %d bytes",
+                 (unsigned)(s_dropped - s_dropped_seen), QDEPTH, (unsigned)(s_trunc - s_trunc_seen), QDATA);
+        s_dropped_seen = s_dropped;
+        s_trunc_seen = s_trunc;
+        s_loss_ms = pex_port_ms();
+    }
     /* The poll task has a few kilobytes of stack. These buffers used to sit
      * on that stack. launch.now can re-enter from the HTTP task; skip then. */
     static int busy;
@@ -1185,6 +1348,10 @@ void ble_pex_unload(pex_mod_t *m) {
     for (int i = 0; i < LISTENERS; i++) {
         if (s_l[i].fn && s_l[i].mod == m) memset(&s_l[i], 0, sizeof s_l[i]);
     }
+    /* A link its module left open is nobody's: the web may use it. */
+    for (int i = 0; i < NLINK; i++) {
+        if (s_link[i].used && s_link[i].owner == m) s_link[i].owner = NULL;
+    }
     taskEXIT_CRITICAL(&s_mux);
 }
 
@@ -1222,9 +1389,16 @@ int pex_bt_unlisten(int id) {
     return rc;
 }
 
-int pex_bt_scan(uint32_t duration_ms, int active) {
-    if (!s_synced) return PEX_ESTATE;
-    if (ble_gap_disc_active()) return PEX_OK;
+/* The radio layer under the shared scan scheduler (src/pex/pex_scan_sched.c),
+ * which owns pex_bt_scan, pex_bt_scan_periodic and the quiet slots, as on the
+ * RP2350. A start restarts the scan with the new parameters. Only f->active
+ * is applied; the web page and pex_bt_devices filter. */
+static uint32_t s_scan_gen;
+
+bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
+    if (!s_synced) return false;
+    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    int active = f ? f->active : 1;
     struct ble_gap_disc_params p;
     memset(&p, 0, sizeof p);
     p.itvl = BLE_GAP_SCAN_FAST_INTERVAL_MIN;
@@ -1233,24 +1407,17 @@ int pex_bt_scan(uint32_t duration_ms, int active) {
     p.filter_duplicates = 0;
     int32_t dur = duration_ms == 0 ? BLE_HS_FOREVER : (int32_t)duration_ms;
     uint8_t own = s_own ? s_own : BLE_OWN_ADDR_PUBLIC;
-    return nim_rc(ble_gap_disc(own, dur, &p, gap_event, NULL));
+    if (ble_gap_disc(own, dur, &p, gap_event, NULL) != 0) return false;
+    s_scan_gen++;
+    if (!s_scan_gen) s_scan_gen = 1;
+    return true;
 }
-void pex_bt_scan_stop(void) {
+void le_scan_stop(void) {
     if (s_synced && ble_gap_disc_active()) ble_gap_disc_cancel();
 }
-int pex_bt_scanning(void) { return s_synced && ble_gap_disc_active() ? 1 : 0; }
-
-/* This port has no scan scheduler yet. A low-priority request scans the way
- * pex_bt_scan(0) does, and quiet slots are not offered. */
-int pex_bt_scan_periodic(uint32_t burst_ms, uint32_t period_ms, int active) {
-    (void)burst_ms; (void)period_ms;
-    return pex_bt_scan(0, active);
-}
-int pex_bt_scan_state(void) { return pex_bt_scanning() ? PEX_BT_SCAN_ON : PEX_BT_SCAN_NONE; }
-int pex_bt_quiet(uint32_t ms) { (void)ms; return PEX_ENOTSUP; }
-int pex_bt_quiet_extend(int id, uint32_t ms) { (void)id; (void)ms; return PEX_ENOENT; }
-int pex_bt_quiet_release(int id) { (void)id; return PEX_ENOENT; }
-int pex_bt_quiet_left(int id) { (void)id; return PEX_ENOENT; }
+bool le_scanning(void) { return s_synced && ble_gap_disc_active(); }
+uint32_t le_scan_gen(void) { return s_scan_gen; }
+bool le_bringup_busy(void) { return any_busy() != 0; }
 
 int pex_bt_devices(pex_bt_dev_t *out, uint32_t max, const char *name_prefix, const char *uuid128) {
     if (max && !out) return PEX_EINVAL;
@@ -1320,6 +1487,7 @@ int pex_bt_connect(const uint8_t *addr) {
     if (!addr) return PEX_EINVAL;
     if (!s_synced) return PEX_ESTATE;
     link_t *have = link_by_addr(addr);
+    if (have && have->web && pex_self()) return PEX_EBUSY;
     if (have && !have->connecting) return PEX_OK;
     if (any_busy()) return PEX_EBUSY;
     uint8_t at = 0xff;
@@ -1336,6 +1504,7 @@ int pex_bt_connect(const uint8_t *addr) {
     memset(l, 0, sizeof *l);
     l->used = 1;
     l->connecting = 1;
+    l->owner = pex_self();
     memcpy(l->addr, addr, 6);
     l->addr_type = at;
     ble_addr_t peer;
@@ -1360,6 +1529,7 @@ int pex_bt_connect(const uint8_t *addr) {
 int pex_bt_disconnect(const uint8_t *addr) {
     link_t *l = link_by_addr(addr);
     if (!l) return PEX_ENOENT;
+    if (l->web && pex_self()) return PEX_EBUSY;
     if (l->connecting) {
         int rc = ble_gap_conn_cancel();
         return rc == 0 || rc == BLE_HS_EALREADY ? PEX_OK : nim_rc(rc);
@@ -1410,6 +1580,7 @@ static int queue_op(const uint8_t *addr, int chr, int kind, const void *data, ui
     if (!l || l->connecting) return PEX_ESTATE;
     if (!l->ready) return PEX_ESTATE;
     if (chr < 0 || chr >= l->nchr) return PEX_ENOENT;
+    if (l->web && pex_self()) return PEX_EBUSY;
     if (l->op.kind != OP_NONE || l->wait_sec) return PEX_EBUSY;
     memset(&l->op, 0, sizeof l->op);
     l->op.kind = kind;
@@ -1657,4 +1828,152 @@ int pex_bt_set_addr(const uint8_t addr[6], int random) {
     return PEX_OK;
 }
 
+/* ---- The web front-end's view of links and GATT databases (ble_web.c).
+ * Callers hold pex_host_lock, so pex_self() is NULL: these are host calls. */
+
+int ble_link_view(const uint8_t *addr, ble_link_view_t *v) {
+    link_t *l = link_by_addr(addr);
+    if (!l || !v) return PEX_ENOENT;
+    memset(v, 0, sizeof *v);
+    v->up = !l->connecting;
+    v->ready = l->ready;
+    v->discovering = l->disc != DISC_IDLE;
+    v->web = l->web;
+    v->module = l->owner != NULL;
+    v->mtu = l->connecting ? 0 : (l->mtu ? l->mtu : (int)ble_att_mtu(l->handle));
+    return PEX_OK;
+}
+
+int ble_link_max(void) { return NLINK; }
+
+int ble_link_at(int i, uint8_t addr[6]) {
+    if (i < 0 || i >= NLINK) return PEX_EINVAL;
+    if (!s_link[i].used || s_link[i].connecting) return PEX_ENOENT;
+    memcpy(addr, s_link[i].addr, 6);
+    return PEX_OK;
+}
+
+int ble_web_connect(const uint8_t *addr) {
+    link_t *have = link_by_addr(addr);
+    if (have && have->owner) return PEX_EBUSY;
+    if (have) {
+        have->web = 1;          /* an incoming or orphaned link: the web takes it */
+        return have->connecting ? PEX_EPENDING : PEX_OK;
+    }
+    int rc = pex_bt_connect(addr);
+    link_t *l = link_by_addr(addr);
+    if (l && (rc == PEX_EPENDING || rc == PEX_OK)) l->web = 1;
+    return rc;
+}
+
+int ble_web_disconnect(const uint8_t *addr) {
+    link_t *l = link_by_addr(addr);
+    if (!l) return PEX_ENOENT;
+    if (l->owner) return PEX_EBUSY;
+    return pex_bt_disconnect(addr);
+}
+
+static size_t props_put(uint8_t p, char *dst, size_t cap) {
+    static const struct { uint8_t bit; const char *name; } tbl[] = {
+        { 0x01, "broadcast" }, { 0x02, "read" }, { 0x04, "write_no_response" },
+        { 0x08, "write" }, { 0x10, "notify" }, { 0x20, "indicate" },
+        { 0x40, "authenticated_signed_writes" }, { 0x80, "extended" },
+    };
+    size_t n = (size_t)snprintf(dst, cap, "[");
+    int first = 1;
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0] && n < cap; i++) {
+        if (!(p & tbl[i].bit)) continue;
+        n += (size_t)snprintf(dst + n, cap - n, "%s\"%s\"", first ? "" : ",", tbl[i].name);
+        first = 0;
+    }
+    if (n < cap) n += (size_t)snprintf(dst + n, cap - n, "]");
+    return n;
+}
+
+/* The RP2350's gattdb_summary_json shape. Descriptors: this database keeps
+ * only each characteristic's CCCD, so that is all it lists. */
+int ble_gatt_summary_json(const uint8_t *addr, char *dst, size_t cap) {
+    link_t *l = link_by_addr(addr);
+    if (!l || l->connecting) return PEX_ENOENT;
+    int ndsc = 0;
+    for (int i = 0; i < l->nchr; i++) ndsc += l->chr[i].cccd != 0;
+    char u[40];
+    size_t n = (size_t)snprintf(dst, cap,
+        "{\"mtu\":%d,\"ready\":%s,\"truncated\":%s,\"counts\":"
+        "{\"services\":%d,\"characteristics\":%d,\"descriptors\":%d},\"services\":[",
+        l->mtu ? l->mtu : 23, l->ready ? "true" : "false", l->trunc ? "true" : "false",
+        l->nsvc, l->nchr, ndsc);
+    for (int si = 0; si < l->nsvc && n + 96 < cap; si++) {
+        uuid_pex(&l->svc[si].uuid.u, u, sizeof u);
+        n += (size_t)snprintf(dst + n, cap - n, "%s{\"id\":\"%d\",\"uuid\":\"%s\",\"characteristics\":%d}",
+                              si ? "," : "", si, u, l->svc[si].nchr);
+    }
+    if (n + 3 < cap) n += (size_t)snprintf(dst + n, cap - n, "]}");
+    return (int)n;
+}
+
+int ble_gatt_service_json(const uint8_t *addr, int si, char *dst, size_t cap) {
+    link_t *l = link_by_addr(addr);
+    if (!l || l->connecting || si < 0 || si >= l->nsvc) return PEX_ENOENT;
+    const db_svc_t *s = &l->svc[si];
+    char u[40], pj[120];
+    uuid_pex(&s->uuid.u, u, sizeof u);
+    size_t n = (size_t)snprintf(dst, cap, "{\"id\":\"%d\",\"uuid\":\"%s\",\"characteristics\":[", si, u);
+    for (int k = 0; k < s->nchr && n + 200 < cap; k++) {
+        const db_chr_t *c = &l->chr[s->first + k];
+        uuid_pex(&c->uuid.u, u, sizeof u);
+        props_put(c->props, pj, sizeof pj);
+        n += (size_t)snprintf(dst + n, cap - n,
+            "%s{\"id\":\"%d.%d\",\"uuid\":\"%s\",\"properties\":%u,\"flags\":%s,\"descriptors\":[",
+            k ? "," : "", si, k, u, c->props, pj);
+        if (c->cccd) n += (size_t)snprintf(dst + n, cap - n, "{\"id\":\"%d.%d.0\",\"uuid\":\"2902\"}", si, k);
+        n += (size_t)snprintf(dst + n, cap - n, "]}");
+    }
+    if (n + 3 < cap) n += (size_t)snprintf(dst + n, cap - n, "]}");
+    return (int)n;
+}
+
+/* "s.k" (service index, characteristic within it) to a link chr index. */
+int ble_gatt_resolve(const uint8_t *addr, const char *path) {
+    link_t *l = link_by_addr(addr);
+    if (!l || !l->ready || !path) return PEX_ENOENT;
+    char *end;
+    long si = strtol(path, &end, 10);
+    if (end == path || *end != '.' || si < 0 || si >= l->nsvc) return PEX_ENOENT;
+    const char *p = end + 1;
+    long k = strtol(p, &end, 10);
+    if (end == p || *end || k < 0 || k >= l->svc[si].nchr) return PEX_ENOENT;
+    return l->svc[si].first + (int)k;
+}
+
+/* The other way, for events: chr index to "s.k" and its UUID. */
+int ble_gatt_where(const uint8_t *addr, int chr, int *si, int *k, char *uuid, size_t ucap) {
+    link_t *l = link_by_addr(addr);
+    if (!l || chr < 0 || chr >= l->nchr) return PEX_ENOENT;
+    for (int s = 0; s < l->nsvc; s++) {
+        if (chr >= l->svc[s].first && chr < l->svc[s].first + l->svc[s].nchr) {
+            *si = s;
+            *k = chr - l->svc[s].first;
+            uuid_pex(&l->chr[chr].uuid.u, uuid, ucap);
+            return PEX_OK;
+        }
+    }
+    return PEX_ENOENT;
+}
+
+/* bt.state: 1 once NimBLE has synced, with the identity address it uses. */
+int ble_state(char *addr18) {
+    addr18[0] = 0;
+    if (!s_synced) return 0;
+    uint8_t le[6], disp[6];
+    uint8_t t = s_own == BLE_OWN_ADDR_RANDOM ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
+    if (ble_hs_id_copy_addr(t, le, NULL) == 0) {
+        addr_from_le(disp, le);
+        pex_bt_addr_str(disp, addr18);
+    }
+    return 1;
+}
+
 #endif
+
+

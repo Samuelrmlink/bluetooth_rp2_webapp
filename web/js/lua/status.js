@@ -1,3 +1,7 @@
+import { scriptNameOf } from '../scriptname.js';
+
+export { scriptNameOf };
+
 // What the editor shows about each file: saved or modified, and whether the
 // Lua arena is running it -- the rules, kept DOM-free so they are tested.
 //
@@ -51,13 +55,6 @@ export function shownArena(mark, savedHash) {
   return mark.state;
 }
 
-// The top-level script a path runs as, or null: lua/x.lua and staged/x.lua
-// are the script "x" (lua/x.lua.gz too: stored compressed, the same
-// script); anything deeper is a module and cannot be started.
-export function scriptNameOf(path) {
-  const m = /^(?:lua|staged)\/([A-Za-z0-9_-]+)\.lua(?:\.gz)?$/.exec(path);
-  return m ? m[1] : null;
-}
 
 // After saving lua/<name>.lua, is something else what actually runs? The
 // firmware resolves draft > staged > committed, so a staged copy or a RAM

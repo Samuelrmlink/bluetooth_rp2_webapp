@@ -2,7 +2,7 @@
 // grid, the cell menu, drag-to-reorder, and the clear buttons -- against the
 // mock, whose three devices carry real advertisement payloads.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const rows = (page) => page.locator('.s-table tbody tr');
 const heads = (page) => page.$$eval('.s-table thead th[data-key]', (t) => t.map((x) => x.dataset.key));
@@ -48,6 +48,7 @@ test('Filter dialog: live text filters, RSSI slider, Alt+N between boxes, Clear 
   await expect(dlg.locator('.sf-svc')).toBeFocused();
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await expect(rows(page)).toHaveCount(1);                  // remembered
   await page.click('.s-filter-btn');
   await dlg.locator('.sf-clear').click();
@@ -95,6 +96,7 @@ test('Columns dialog shows any advertisement field, raw included, and remembers'
   await page.keyboard.press('Escape');
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await expect(col(page, 'adv')).toHaveCount(1);
   await expect(col(page, 'mfg')).toHaveCount(0);
 });

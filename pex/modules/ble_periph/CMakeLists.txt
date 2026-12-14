@@ -1,4 +1,4 @@
-# Standalone build (m33 and c5):
+# Standalone build (m33, c5, and c6):
 #   cmake -S pex/modules/ble_periph -B $HOME/.cache/btgw-pex-ble/build-periph -G Ninja \
 #         -DPEX_BLE_OUT=$HOME/.cache/btgw-pex-ble
 #   cmake --build $HOME/.cache/btgw-pex-ble/build-periph

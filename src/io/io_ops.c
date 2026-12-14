@@ -13,9 +13,11 @@
 #include "api/ops.h"
 #include "io/pins.h"
 #include "io/pio_res.h"
+#include "net/ws.h"
 #include "autoconf.h"
 
 #include "hardware/gpio.h"
+#include "hardware/pwm.h"
 #if CONFIG_IO_ADC
 #include "hardware/adc.h"
 #endif
@@ -34,7 +36,11 @@
 
 #if CONFIG_IO_PINS
 
-static char io_buf[2048];
+/* One pin object is well under 80 bytes. The map has to fit in one websocket
+ * frame, envelope included, or the reply is dropped whole. */
+enum { IO_PIN_JSON = 80 };
+static char io_buf[PIN_COUNT * IO_PIN_JSON + 64];
+_Static_assert(sizeof io_buf + 64 <= WS_TX_MAX, "io reply exceeds one websocket frame");
 
 static bool pin_arg(const char *p, long *out) {
     return api_json_int(p, "pin", out) && *out >= 0 && *out < PIN_COUNT;
@@ -103,28 +109,42 @@ static void op_gpio_get(const char *params, api_reply_fn reply, void *ctx, long 
 /* --- adc ----------------------------------------------------------------- */
 #if CONFIG_IO_ADC
 static void op_adc_read(const char *params, api_reply_fn reply, void *ctx, long id) {
-    long ch = 4;
+    /* Omitted channel reads the die sensor. Its number is the last mux input,
+     * which is 4 on RP2040/RP2350A and 8 on RP2350B. */
+    long ch = ADC_TEMPERATURE_CHANNEL_NUM;
     (void)api_json_int(params, "channel", &ch);
-    /* ADC0..2 are GPIO 26..28. ADC3 is GPIO29, which on a Pico 2 W is wired to
-     * the radio -- reading it is not useful and claiming it is not allowed.
-     * ADC4 is the on-die temperature sensor and always available. */
-    if (ch == 3) {
-        api_reply_err(reply, ctx, id, "reserved",
-                      "ADC3 is GPIO29, which the radio owns on this board"); return;
+    if (ch < 0 || ch >= (long)NUM_ADC_CHANNELS) {
+        api_reply_err(reply, ctx, id, "bad_request", "no such ADC channel (see io.caps)");
+        return;
     }
-    if (ch < 0 || ch > 4) { api_reply_err(reply, ctx, id, "bad_request", "channel is 0-2 or 4"); return; }
+    pins_init();
     adc_init();
-    if (ch == 4) { adc_set_temp_sensor_enabled(true); }
-    else { adc_gpio_init((uint)(26 + ch)); }
+    if (ch == (long)ADC_TEMPERATURE_CHANNEL_NUM) {
+        adc_set_temp_sensor_enabled(true);
+    } else {
+        uint pin = ADC_BASE_PIN + (uint)ch;
+        /* Refuse only a pin this board has reserved. On a Pico W that is the
+         * CYW43 clock (GPIO 29, ADC3). An RP2350B's inputs start at GPIO 40,
+         * so the radio pin is not one of them. */
+        if (pin < PIN_COUNT && pins_is_reserved((uint8_t)pin)) {
+            const char *owner = pins_reserved_by((uint8_t)pin);
+            api_reply_err(reply, ctx, id, "reserved",
+                          owner && strcmp(owner, "cyw43") == 0
+                              ? "that ADC pin is owned by the radio on this board"
+                              : "that ADC pin is reserved on this board");
+            return;
+        }
+        adc_gpio_init(pin);
+    }
     adc_select_input((uint)ch);
     uint16_t raw = adc_read();
-    float volts = (float)raw * 3.3f / 4096.0f;
+    float volts = (float)raw * 3.3f / (float)(ADC_RESULT_BITS + 1u);
     char r[160];
-    if (ch == 4) {
+    if (ch == (long)ADC_TEMPERATURE_CHANNEL_NUM) {
         /* RP2350 datasheet conversion for the on-die sensor. */
         float t = 27.0f - (volts - 0.706f) / 0.001721f;
-        snprintf(r, sizeof(r), "{\"channel\":4,\"raw\":%u,\"volts\":%.4f,\"celsius\":%.2f}",
-                 raw, (double)volts, (double)t);
+        snprintf(r, sizeof(r), "{\"channel\":%ld,\"raw\":%u,\"volts\":%.4f,\"celsius\":%.2f}",
+                 ch, raw, (double)volts, (double)t);
     } else {
         snprintf(r, sizeof(r), "{\"channel\":%ld,\"raw\":%u,\"volts\":%.4f}", ch, raw, (double)volts);
     }
@@ -288,7 +308,77 @@ nospace:
     api_reply_err(reply, ctx, id, "pio", "pio status did not fit");
 }
 
+/* What this chip and this image can do. Counts are the SDK's, so an
+ * RP2350B build reports 48 GPIOs and 8 ADC inputs without a second table.
+ * A key is absent when this image does not serve that op. uart and pwm
+ * have no window yet; the chip still has them, so they stay informational. */
+static const char *io_mcu(void) {
+#if PICO_RP2040
+    return "rp2040";
+#elif defined(PICO_RP2350A) && PICO_RP2350A
+    return "rp2350a";
+#elif defined(PICO_RP2350)
+    return "rp2350b";
+#else
+#error "io.caps: unknown MCU"
+#endif
+}
+
+#if CONFIG_IO_ADC
+static const char *adc_reserved_tag(unsigned pin) {
+    if (pin >= PIN_COUNT || !pins_is_reserved((uint8_t)pin)) { return NULL; }
+    const char *owner = pins_reserved_by((uint8_t)pin);
+    if (owner && strcmp(owner, "cyw43") == 0) { return "radio"; }
+    return owner && owner[0] ? owner : "reserved";
+}
+#endif
+
+static void op_io_caps(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    pins_init();
+    size_t n = 0;
+    if (io_add(&n, "{\"mcu\":\"%s\",\"board\":\"%s\"", io_mcu(), PICO_BOARD) < 0) { goto nospace; }
+#if CONFIG_IO_GPIO
+    if (io_add(&n, ",\"gpio\":{\"count\":%u,\"ops\":[\"get\",\"set\"]}",
+               (unsigned)NUM_BANK0_GPIOS) < 0) { goto nospace; }
+#endif
+#if CONFIG_IO_ADC
+    if (io_add(&n, ",\"adc\":{\"bits\":%u,\"vref\":3.3,\"channels\":[",
+               (unsigned)(ADC_RESULT_MSB + 1u)) < 0) { goto nospace; }
+    for (unsigned ch = 0; ch < ADC_TEMPERATURE_CHANNEL_NUM; ch++) {
+        unsigned pin = ADC_BASE_PIN + ch;
+        const char *tag = adc_reserved_tag(pin);
+        if (io_add(&n, "%s{\"ch\":%u,\"pin\":%u,\"label\":\"ADC%u\"%s%s%s}",
+                   ch ? "," : "", ch, pin, ch,
+                   tag ? ",\"reserved\":\"" : "", tag ? tag : "", tag ? "\"" : "") < 0) {
+            goto nospace;
+        }
+    }
+    if (io_add(&n, ",{\"ch\":%u,\"pin\":null,\"label\":\"temp\",\"temp\":true}]}",
+               (unsigned)ADC_TEMPERATURE_CHANNEL_NUM) < 0) { goto nospace; }
+#endif
+    if (io_add(&n, ",\"pio\":{\"blocks\":%u,\"sm\":%u,\"instr\":%u}",
+               (unsigned)NUM_PIOS, (unsigned)NUM_PIO_STATE_MACHINES,
+               (unsigned)PIO_INSTRUCTION_COUNT) < 0) { goto nospace; }
+#if CONFIG_IO_I2C
+    if (io_add(&n, ",\"i2c\":{\"buses\":%u,\"default\":{\"bus\":%d,\"sda\":%d,\"scl\":%d}}",
+               (unsigned)NUM_I2CS, PICO_DEFAULT_I2C, PICO_DEFAULT_I2C_SDA_PIN,
+               PICO_DEFAULT_I2C_SCL_PIN) < 0) { goto nospace; }
+#endif
+#if CONFIG_IO_SPI
+    if (io_add(&n, ",\"spi\":{\"buses\":%u}", (unsigned)NUM_SPIS) < 0) { goto nospace; }
+#endif
+    if (io_add(&n, ",\"uart\":{\"count\":%u},\"pwm\":{\"channels\":%u}}",
+               (unsigned)NUM_UARTS,
+               (unsigned)(NUM_PWM_SLICES * (PWM_CHAN_B + 1u))) < 0) { goto nospace; }
+    api_reply_ok(reply, ctx, id, io_buf);
+    return;
+nospace:
+    api_reply_err(reply, ctx, id, "io", "io.caps did not fit");
+}
+
 static const op_def_t io_ops_tbl[] = {
+    { "io.caps",      op_io_caps },
     { "pins.map",     op_pins_map },
     { "pins.claim",   op_pins_claim },
     { "pins.release", op_pins_release },

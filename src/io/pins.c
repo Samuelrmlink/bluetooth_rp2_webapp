@@ -13,9 +13,10 @@ typedef struct {
 
 static pin_slot_t slots[PIN_COUNT];
 
-/* Permanently unavailable on this board. Claiming one of these takes the radio
- * down, and with it both transports and the only way back in. */
-#ifdef APP_RADIO_PINS
+/* Permanently unavailable on a board that has the radio. Claiming one of
+ * these takes it down, and with it both transports and the only way back in.
+ * A build without the CYW43439 does not own these pins. */
+#if CONFIG_RADIO_CYW43 && defined(APP_RADIO_PINS)
 static const uint8_t reserved[] = APP_RADIO_PINS;
 #endif
 
@@ -28,7 +29,7 @@ void pins_init(void) {
     if (inited) { return; }
     inited = true;
     memset(slots, 0, sizeof(slots));
-#ifdef APP_RADIO_PINS
+#if CONFIG_RADIO_CYW43 && defined(APP_RADIO_PINS)
     for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
         uint8_t p = reserved[i];
         if (p < PIN_COUNT) {
@@ -40,7 +41,7 @@ void pins_init(void) {
     printf("io: pin broker up, %u reserved for the radio\n",
            (unsigned)(sizeof(reserved) / sizeof(reserved[0])));
 #else
-    printf("io: pin broker up, 0 reserved for the radio\n");
+    printf("io: pin broker up\n");
 #endif
 }
 

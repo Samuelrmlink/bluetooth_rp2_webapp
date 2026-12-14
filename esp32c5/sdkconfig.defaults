@@ -12,6 +12,9 @@ CONFIG_IEEE802154_ENABLED=n
 CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=512
+# httpd gets LWIP_MAX_SOCKETS - 6 sessions (http_api.c): 10, so a browser's
+# 6 keep-alive connections, its websocket and a second tab all fit.
+CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # PEX modules are a contiguous RAM copy (medany). The PMP IDRAM split
 # marks DRAM non-executable, so a module in the DRAM pool faults on the

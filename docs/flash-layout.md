@@ -5,6 +5,9 @@ must agree, and `tools/run_tests.py` ("OTA flash layout is consistent")
 checks them against each other: `partitions.json` (what the boot ROM reads),
 `src/fs/fs.h` (`FS_FLASH_OFF`, `FS_SIZE`, `FS_PEX_OFF`, `FS_PEX_SIZE`,
 `FS_BT_TAIL`), `linker/pico_flash_region.ld` (one slot) and `fs.c`.
+`tools/provision.sh` and `tools/make_provision_uf2.sh` do not keep a fifth
+copy. They read Main A's start and the `cyw43-firmware` partition from
+`partitions.json`. The same suite fails if those scripts stop doing that.
 
 ## The map
 

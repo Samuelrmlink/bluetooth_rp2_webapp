@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { unitPath, arenaMarks, shownArena, scriptNameOf, shadowedBy } from '../../js/editor/status.js';
+import { unitPath, arenaMarks, shownArena, scriptNameOf, shadowedBy } from '../../js/lua/status.js';
 
 test('unitPath mirrors the firmware: scripts, modules, tiers', () => {
   assert.equal(unitPath({ kind: 'script', name: 'anker', tier: 'committed' }), 'lua/anker.lua');

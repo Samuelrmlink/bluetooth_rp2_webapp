@@ -47,6 +47,7 @@ extern const op_module_t op_module_net;
 
 #if CONFIG_PEX
 extern const op_module_t op_module_pex;
+extern const op_module_t op_module_ui;
 #endif
 #if CONFIG_NET_GW_LAN && CONFIG_NET_HTTP_SERVER
 extern const op_module_t op_module_gw;
@@ -89,6 +90,7 @@ static const op_module_t *const modules[] = {
     &op_module_net,
 #if CONFIG_PEX
     &op_module_pex,
+    &op_module_ui,
 #endif
 #if CONFIG_NET_GW_LAN && CONFIG_NET_HTTP_SERVER
     &op_module_gw,

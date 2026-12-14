@@ -25,8 +25,26 @@
 
 #define SEG_MAX 2048
 
-static uint8_t __attribute__((aligned(64))) zero_tx[SEG_MAX];
-static uint8_t __attribute__((aligned(64))) sink_rx[SEG_MAX];
+/* Every segment goes through these two buffers: internal, DMA-capable and
+ * aligned, so spi_device_transmit never allocates a bounce buffer of its
+ * own. An allocation there can fail when the heap is low (Wi-Fi + BLE +
+ * W5500), and IDF 6.0.2's cleanup after that failure faults in
+ * uninstall_priv_desc. Copying a segment costs far less than the transfer. */
+static uint8_t __attribute__((aligned(64))) tx_dma[SEG_MAX];
+static uint8_t __attribute__((aligned(64))) rx_dma[SEG_MAX];
+
+static esp_err_t xfer(spi_device_handle_t d, const uint8_t *tx, uint8_t *rx, size_t len) {
+    spi_transaction_t tr;
+    memset(&tr, 0, sizeof tr);
+    tr.length = len * 8u;
+    if (tx) memcpy(tx_dma, tx, len);
+    else memset(tx_dma, 0, len);
+    tr.tx_buffer = tx_dma;
+    tr.rx_buffer = rx_dma;
+    esp_err_t e = spi_device_transmit(d, &tr);
+    if (e == ESP_OK && rx) memcpy(rx, rx_dma, len);
+    return e;
+}
 
 static spi_device_handle_t dev_of[SPIBUS_COUNT];
 
@@ -62,7 +80,7 @@ void spibus_port_sem_give(spibus_sem_t *s) { xSemaphoreGive((SemaphoreHandle_t)s
 
 bool spibus_port_open(spibus_t *b) {
     if (!b || b->index != SPI2_HOST) {
-        printf("spibus: spi%d is not the C5 general-purpose SPI (SPI2)\n", b ? b->index : -1);
+        printf("spibus: spi%d is not the general-purpose SPI (SPI2)\n", b ? b->index : -1);
         return false;
     }
     spi_bus_config_t bus = {
@@ -114,12 +132,7 @@ void spibus_port_dma_start(spibus_t *b, const uint8_t *tx, uint8_t *rx, uint16_t
         if (b) { b->done = true; }
         return;
     }
-    spi_transaction_t tr;
-    memset(&tr, 0, sizeof tr);
-    tr.length = (size_t)len * 8u;
-    tr.tx_buffer = tx ? tx : zero_tx;
-    tr.rx_buffer = rx ? rx : sink_rx;
-    esp_err_t e = spi_device_transmit(dev_of[b->index], &tr);
+    esp_err_t e = xfer(dev_of[b->index], tx, rx, len);
     if (e != ESP_OK) {
         printf("spibus: spi%d transfer failed (%s)\n", b->index, esp_err_to_name(e));
         if (b->holder && b->holder->cs >= 0) { spibus_port_gpio_put(b->holder->cs, true); }
@@ -196,12 +209,7 @@ bool spibus_port_adhoc(int index, int sck, int mosi, int miso, int cs, uint32_t 
     spibus_port_gpio_out(cs, false);
     bool ok = dev_of[index] != NULL;
     if (ok) {
-        spi_transaction_t tr;
-        memset(&tr, 0, sizeof tr);
-        tr.length = len * 8u;
-        tr.tx_buffer = tx ? tx : zero_tx;
-        tr.rx_buffer = rx ? rx : sink_rx;
-        ok = spi_device_transmit(dev_of[index], &tr) == ESP_OK;
+        ok = xfer(dev_of[index], tx, rx, len) == ESP_OK;
     }
     spibus_port_gpio_put(cs, true);
     spibus_port_close(&tmp);

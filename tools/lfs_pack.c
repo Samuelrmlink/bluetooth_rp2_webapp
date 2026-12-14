@@ -5,7 +5,7 @@
  *   gcc -DLFS_NAME_MAX=64 -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
  *       -I src/fs/littlefs tools/lfs_pack.c src/fs/littlefs/lfs.c \
  *       src/fs/littlefs/lfs_util.c -o lfs_pack
- *   lfs_pack out.bin hostfile:cfg/wifi.json ...
+ *   lfs_pack [--blocks=N] out.bin hostfile:cfg/wifi.json ...
  *
  * The image starts as 0xFF. A mount of a blank image formats; this tool
  * formats once and writes the named files so the first boot mounts.
@@ -95,6 +95,8 @@ int main(int argc, char **argv) {
     while (argi < argc && argv[argi][0] == '-') {
         if (strcmp(argv[argi], "--blocks") == 0 && argi + 1 < argc) {
             g_blocks = (uint32_t)strtoul(argv[++argi], NULL, 0);
+        } else if (strncmp(argv[argi], "--blocks=", 9) == 0) {
+            g_blocks = (uint32_t)strtoul(argv[argi] + 9, NULL, 0);
         } else if (strcmp(argv[argi], "--block-size") == 0 && argi + 1 < argc) {
             g_block = (uint32_t)strtoul(argv[++argi], NULL, 0);
         } else if (strcmp(argv[argi], "--name-max") == 0 && argi + 1 < argc) {
@@ -104,8 +106,8 @@ int main(int argc, char **argv) {
         }
         argi++;
     }
-    if (argi >= argc) {
-        fprintf(stderr, "usage: %s [--blocks N] [--block-size N] [--name-max N] out.bin [hostfile:volpath ...]\n", argv[0]);
+    if (argi >= argc || g_blocks < 2) {
+        fprintf(stderr, "usage: %s [--blocks N|--blocks=N] [--block-size N] [--name-max N] out.bin [hostfile:volpath ...]\n", argv[0]);
         return 2;
     }
     const char *out_path = argv[argi++];

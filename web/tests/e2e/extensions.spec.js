@@ -2,7 +2,7 @@
 // (here, the mock's filesystem) is listed, imported and registered at
 // startup (js/extensions.js) -- no change to the app.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const GOOD = `
 import { buildControl } from '../../controls/kit.js';
@@ -27,6 +27,7 @@ test('an uploaded js/ext module adds its window; a broken one is reported and do
   await put(page, 'js/ext/empty/readme.txt', 'no index.js here');
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   expect(await page.evaluate(() => window.__btgwApp.extensions)).toEqual(['hello']);
   expect(await page.evaluate(() => window.__btgwApp.windows.has('ext-hello'))).toBe(true);
   await page.evaluate(() => window.__btgwApp.show('ext-hello'));
@@ -38,7 +39,7 @@ test('an uploaded js/ext module adds its window; a broken one is reported and do
   await expect(page.locator('#pane-console')).toContainText('extension empty:');
   // a saved arrangement keeps its place across a reload
   await page.reload();
-  await page.waitForFunction(() => window.__btgwApp.windows.has('ext-hello'));
+  await page.waitForFunction(() => window.__btgwApp?.windows.has('ext-hello'));
   await page.evaluate(() => window.__btgwApp.show('ext-hello'));
   await expect(page.locator('.ext-hello')).toBeVisible();
   await page.evaluate(() => window.__btgwApp.ws.call('test.reset'));

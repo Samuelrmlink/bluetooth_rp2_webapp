@@ -44,12 +44,12 @@ config LUA_HEAP_KB
       which is how you tell the two apart. A first-fit arena cannot do much
       about that except have room to breathe.
 
-      That profile is gone. Images without the SD card stay at 100 KB here
-      and 64 KB in CONFIG_PEX_POOL_KB. pico2w_sd, pico2w_sdspi, and
-      pico2w_pexcc keep the W5500 and set this arena to 64 KB, because
-      100 KB does not link on that image. On the images that stay at 100 KB,
-      16 KB moved to the PEX pool and the sum stays 164 KB. pico2w_noanker
-      stays at 96 KB with the pool taken from the C heap. The default above
+      That profile is gone. The Pico 2 W images set this arena to 64 KB:
+      pico2w, pico2w_classic, pico2w_eth, pico2w_sd, pico2w_sd_bnep,
+      pico2w_sdspi, and pico2w_pexcc. 100 KB does not link on those
+      images: static RAM was already past the end of SRAM, and the heap
+      gap under __end__ has to stay at least 8 KB. pico2w_noanker stays
+      at 96 KB with the pool taken from the C heap. The default above
       is still 160.
 
 config LUA_HOOK_BUDGET

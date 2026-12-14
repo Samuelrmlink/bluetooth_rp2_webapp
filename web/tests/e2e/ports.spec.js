@@ -3,7 +3,7 @@
 // that count down). Every write goes through anker.set and shows as pending
 // until the charger's telemetry confirms it.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 const PORTS = 'anker-scp.ports@7CE913601FD8';
 const CONTROLS = 'anker-scp.controls@7CE913601FD8';
@@ -14,7 +14,7 @@ const state = (page) => page.evaluate(async () => (await window.__btgwApp.ws.cal
 
 async function open(page, id = PORTS) {
   await ready(page);
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), id);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), id);
   await page.evaluate((x) => window.__btgwApp.show(x), id);
   await expect(page.locator('.scp-card, .dev-controls .ctl').first()).toBeVisible();
 }
@@ -114,7 +114,7 @@ test('Standard: the switch asks first, Cancel sends nothing; the option shows on
 test('Custom: the question names the stored profile and its risks; the editor shows only once confirmed', async ({ page }) => {
   await open(page);
   await mock(page, { lag: 2, set: { custom_power: CUSTOM_PROFILE } });
-  await page.waitForFunction((id) => window.__btgwApp.windows.get(id)?.win?.dev?.sample?.custom_power?.c1_w === 90, PORTS);
+  await page.waitForFunction((id) => window.__btgwApp?.windows.get(id)?.win?.dev?.sample?.custom_power?.c1_w === 90, PORTS);
   await modeSel(page).selectOption('2');
   const text = dlg(page).locator('.cf-text');
   await expect(text).toContainText('C1 90 W · C2 70 W · C3 0 W');
@@ -190,7 +190,8 @@ test('reloading the page in Custom leaves the charger in Custom and sends nothin
   for (let i = 0; i < 2; i++) {
     await page.reload();                                             // not open(): that resets the mock
     await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
-    await page.waitForFunction((x) => window.__btgwApp.windows.has(x), PORTS);
+    await settled(page);
+    await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), PORTS);
     await page.evaluate((x) => window.__btgwApp.show(x), PORTS);
     await expect(modeSel(page)).toHaveValue('2');
     await expect(editor(page)).toBeVisible();
@@ -286,7 +287,7 @@ const HISTORY = 'anker-scp.history@7CE913601FD8';
 
 test('History: read on open; Total and per-port views; hover tooltip; keyboard; table', async ({ page }) => {
   await ready(page);
-  await page.waitForFunction((x) => window.__btgwApp.windows.has(x), HISTORY);
+  await page.waitForFunction((x) => window.__btgwApp?.windows.has(x), HISTORY);
   await page.evaluate((x) => window.__btgwApp.show(x), HISTORY);
   await expect(page.locator('.hs-status')).toContainText('73 points, 5 min apart');
   await expect(page.locator('.hs-line')).toHaveCount(1);                       // Total: one series

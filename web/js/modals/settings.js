@@ -98,9 +98,18 @@ export class SettingsModal extends Dialog {
     this.app.dropSettingsPeer();
   }
 
+  // A section whose feature has not arrived yet opens when it does
+  // (arrived()), so a link straight to it is not lost to the lazy loader.
   expand(sectionId) {
     const section = document.getElementById(sectionId);
     if (section) section.open = true;
+    this._pendingExpand = section ? null : sectionId;
+  }
+
+  arrived(sectionId) {
+    if (this._pendingExpand !== sectionId) return;
+    this._pendingExpand = null;
+    if (this.isOpen) this.expand(sectionId);
   }
 
   // True only when this section's contents are actually on screen -- see the

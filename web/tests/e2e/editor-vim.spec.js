@@ -1,7 +1,7 @@
 // The editor's vim additions -- search with highlighting, : commands, visual
 // mode with the clipboard -- plus Ctrl+H/L and the VIM on/off button.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled, edMenu, edItem } from './helpers.js';
 
 const ta = (page) => page.locator('.ed-input');
 const mode = (page) => page.locator('.ed-s-mode');
@@ -109,13 +109,15 @@ test('Ctrl+H moves into the file list, Ctrl+L back into the text', async ({ page
   await expect(files).toBeFocused();
 });
 
-test('the VIM button turns vim keys off (a plain text box), and it is remembered', async ({ page }) => {
+test('View → Vim keys turns vim keys off (a plain text box), and it is remembered', async ({ page }) => {
   await ready(page);
   await open(page, 'lua/ac_pulse.lua');
-  const btn = page.locator('.ed-b-keys');
-  await expect(btn).toHaveAttribute('aria-pressed', 'true');
-  await btn.click();
-  await expect(btn).toHaveAttribute('aria-pressed', 'false');
+  await edMenu(page, 'view');
+  await expect(edItem(page, 'view', 'vim')).toHaveAttribute('aria-checked', 'true');
+  await edItem(page, 'view', 'vim').click();
+  await edMenu(page, 'view');
+  await expect(edItem(page, 'view', 'vim')).toHaveAttribute('aria-checked', 'false');
+  await page.keyboard.press('Escape');
   await expect(mode(page)).toHaveText('');
   await ta(page).focus();
   await page.keyboard.press('Control+Home');
@@ -123,7 +125,9 @@ test('the VIM button turns vim keys off (a plain text box), and it is remembered
   expect((await ta(page).inputValue()).startsWith('jk')).toBe(true);   // typed, not motions
   await page.reload();
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
-  await expect(page.locator('.ed-b-keys')).toHaveAttribute('aria-pressed', 'false');
+  await settled(page);
+  await edMenu(page, 'view');
+  await expect(edItem(page, 'view', 'vim')).toHaveAttribute('aria-checked', 'false');
 });
 
 test('a mouse drag is visual mode; y copies; a paste in normal mode inserts', async ({ page }) => {

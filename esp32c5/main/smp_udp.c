@@ -64,5 +64,5 @@ static void smp_task(void *arg) {
 }
 
 void smp_udp_start(void) {
-    xTaskCreate(smp_task, "smp", 8192, NULL, 5, NULL);
+    xTaskCreate(smp_task, "smp", CONFIG_BTGW_SMP_TASK_STACK, NULL, 5, NULL);
 }

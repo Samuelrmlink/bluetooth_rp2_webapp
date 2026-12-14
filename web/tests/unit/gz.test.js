@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { gunzipSync } from 'node:zlib';
 import { isGz, plainName, imageKind, imageType, isWebAsset, canCompress, shadowInfo, gzipText, gunzipText } from '../../js/gz.js';
 import { languageOf } from '../../js/editor/highlight.js';
-import { scriptNameOf } from '../../js/editor/status.js';
+import { scriptNameOf } from '../../js/scriptname.js';
 
 test('names: .gz is appended, the contents keep their own type', () => {
   assert.equal(isGz('lua/run.lua.gz'), true);

@@ -1,0 +1,4 @@
+{
+  "//": "The page the BTGW host serves from this machine: everything, plus its own Web assets section and the apps it hosts (/api/host/apps).",
+  "features": ["files", "lua", "pex", "ble", "nap", "devices", "dev-anker", "dev-pinecil", "dev-ws2812", "peers", "name", "host-assets", "sd", "wifi", "ethernet", "wireguard"]
+}

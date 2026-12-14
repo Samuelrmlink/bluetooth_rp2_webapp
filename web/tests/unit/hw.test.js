@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pinClass, pinTitle, summarise, fmtI2cResults, fmtVolts, fmtCelsius, ADC_CHANNELS, pioView, pioProgLine }
+import { pinClass, pinTitle, summarise, fmtI2cResults, fmtVolts, fmtCelsius, adcRows, i2cForm, pioView, pioProgLine }
   from '../../js/hw.js';
 
 /* The real map off the board: 30 pins, four reserved by the radio. */
@@ -56,12 +56,33 @@ test('one device is not "1 devices"', () => {
   assert.equal(fmtI2cResults([0x48]).note, '1 device');
 });
 
-test('adc channels name the contended one', () => {
-  const ch3 = ADC_CHANNELS.find((c) => c.ch === 3);
-  assert.equal(ch3.pin, 29);
-  assert.match(ch3.note, /radio/);
-  const temp = ADC_CHANNELS.find((c) => c.ch === 4);
-  assert.equal(temp.pin, null);
+// What io.caps reports is all there is: the C6's eight rows, one kept by the board.
+const C6 = {
+  gpio: { count: 31 },
+  adc: { channels: [
+    { ch: 3, pin: 3, label: 'ADC3', reserved: 'rf-switch' }, { ch: 0, pin: 0, label: 'ADC0' },
+    { ch: 7, pin: null, label: 'temp', temp: true },
+  ] },
+  i2c: { buses: 1, default: { bus: 0, sda: 22, scl: 23 } },
+};
+
+test('adc rows come from io.caps, in channel order, the board-kept ones marked', () => {
+  const rows = adcRows(C6);
+  assert.deepEqual(rows.map((r) => r.ch), [0, 3, 7]);
+  assert.equal(rows[0].name, 'ADC0 (GPIO 0)');
+  assert.equal(rows[1].reserved, 'rf-switch');
+  assert.equal(rows[2].name, 'temp');
+  assert.equal(rows[2].temp, true);
+  assert.deepEqual(adcRows({}), []);
+  assert.deepEqual(adcRows(null), []);
+});
+
+test('the i2c form ranges over the reported buses and pins, from the board default', () => {
+  assert.deepEqual(i2cForm(C6), { bus: { max: 0, value: 0 }, sda: { max: 30, value: 22 }, scl: { max: 30, value: 23 } });
+  const rp = i2cForm({ gpio: { count: 48 }, i2c: { buses: 2 } });
+  assert.equal(rp.bus.max, 1);
+  assert.equal(rp.sda.max, 47);
+  assert.equal(i2cForm({ gpio: { count: 30 } }), null);
 });
 
 test('pio status names the owner of each taken instruction word', () => {

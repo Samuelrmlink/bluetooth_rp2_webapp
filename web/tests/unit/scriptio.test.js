@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { draftChunks, ScriptIO, DRAFT_CHUNK, mergeScripts, isStartable }
-  from '../../js/scriptio.js';
+  from '../../js/lua/scriptio.js';
 
 /* A fake transport. Records every call so a test can assert on the SHAPE of
  * the conversation, not just its result -- the failure mode being guarded

@@ -1,6 +1,6 @@
 // Settings -> WiFi: the saved "Bluetooth during join" (coex) setting.
 import { test, expect } from '@playwright/test';
-import { ready } from './helpers.js';
+import { ready, settled } from './helpers.js';
 
 async function wifi(page) {
   await ready(page);
@@ -25,6 +25,7 @@ test('Bluetooth during join shows the device setting and saves a change', async 
   // a reload reads it back from the device, not from the page
   await page.reload();     // not ready(): that resets the mock
   await page.waitForFunction(() => document.getElementById('conn-status')?.textContent === 'Connected');
+  await settled(page);
   await page.keyboard.press('Alt+KeyS');
   await page.evaluate(() => window.__btgwApp.settingsModal.expand('sect-wifi'));
   await expect(page.getByLabel('Bluetooth during join')).toHaveValue('live');

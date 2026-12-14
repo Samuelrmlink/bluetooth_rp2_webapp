@@ -34,6 +34,7 @@
 .console-line.lvl-warn { color: var(--orange); }
 .console-src { color: var(--dim); }
 
+.console-eval[hidden], .pane-bar label[hidden] { display: none; }
 .console-eval {
   display: flex;
   gap: 6px;
@@ -209,12 +210,59 @@ table.s-table td:first-child { padding: 3px 4px; }
   color: var(--dim);
 }
 .ed-titlebar .ed-b-keys.on { color: var(--green); }
-.ed-titlebar .ed-b-pex {
+/* The bar: three zones (left, center, right), each the person's own list
+   (View > Customize toolbar…). A run of menus sits a little apart from the
+   buttons beside it, so the sidebar button does not read as part of File. */
+.ed-zone { display: flex; align-items: center; gap: 1px; min-width: 0; }
+.ed-zone:empty { display: none; }
+.ed-zone > :not(.ed-m) + .ed-m,
+.ed-zone > .ed-m + :not(.ed-m) { margin-left: 4px; }
+.ed-titlebar .ed-a[hidden] { display: none; }
+.ed-titlebar .ed-a:disabled { opacity: 0.45; cursor: default; }
+.ed-titlebar .ed-a:not(.ed-a-icon) { width: auto; padding: 0 6px; font-size: 12px; }
+.ed-titlebar .ed-a.on:not(.ed-b-sidebar) { color: var(--green); }
+/* The sidebar button keeps its plain look: the file list itself shows it is on. */
+.ed-titlebar .ed-b-sidebar[aria-pressed='true'] { border-color: transparent; color: var(--dim); }
+/* With something in the center, a grid keeps it centered however wide the sides are. */
+.ed-titlebar.ed-bar-centered { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+.ed-titlebar.ed-bar-centered > .spacer { display: none; }
+.ed-titlebar.ed-bar-centered > .ed-zone[data-zone="right"] { justify-self: end; }
+.ed-titlebar.ed-bar-centered > .ed-zone:empty { display: flex; }
+/* File / PEX / Lua / View / Help: words, each opening its menu. */
+.ed-titlebar .ed-m {
   width: auto;
-  padding: 0 6px;
-  font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  letter-spacing: 0.04em;
+  padding: 0 7px;
+  font-size: 12px;
 }
+.ed-titlebar .ed-m[hidden],
+.ed-titlebar .ed-sel[hidden] { display: none; }
+/* The selection: "3 files selected ▾", on the right, only while rows are picked. */
+.ed-titlebar .ed-sel { width: auto; padding: 0 8px; gap: 6px; font-size: 12px; color: var(--fg); }
+.ed-sel-tri { font-size: 10px; color: var(--dim); }
+
+/* A menu row: icon or tickbox, the label, its key on the right. */
+.ed-menu { display: flex; flex-direction: column; align-items: stretch; gap: 1px; min-width: 240px; }
+.ed-menu .ed-mi {
+  display: grid; grid-template-columns: 18px 1fr auto; align-items: center; column-gap: 8px;
+  text-align: left; border: 1px solid transparent; padding: 3px 10px 3px 8px; white-space: nowrap;
+}
+.ed-menu .ed-mi:hover:not(:disabled), .ed-menu .ed-mi:focus-visible { border-color: var(--border); }
+.ed-menu .mi-icon { display: inline-flex; width: 16px; height: 16px; color: var(--dim); }
+.ed-menu .mi-icon svg { width: 16px; height: 16px; }
+.ed-menu .mi-keys { font-size: 11px; padding-left: 16px; }
+.ed-menu .mi-tick {
+  width: 12px; height: 12px; margin: 0 2px; border: 1px solid var(--dim); border-radius: 2px;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 10px; line-height: 1;
+}
+.ed-menu .ed-mi.is-on .mi-tick { background: var(--green); border-color: var(--green); color: #111; }
+.ed-menu .ed-mi.is-on .mi-tick::after { content: '✓'; }
+.ed-menu .ed-mi.is-on .mi-label { color: var(--fg); }
+.ed-menu hr { border: 0; border-top: 1px solid var(--border); margin: 3px 0; width: 100%; }
+.ed-menu .ed-mi[hidden], .ed-menu hr[hidden] { display: none; }
+.ed-menu .ed-mi:disabled { opacity: 0.45; cursor: default; }
+/* The open file's name, its state and the editor's notices: in the status line. */
+.ed-status .ed-title { padding: 0; font-size: inherit; flex: 0 1 auto; }
+.ed-status .ed-notice { flex: 0 1 auto; padding-left: 10px; }
 .ed-titlebar .ed-b-build,
 .ed-titlebar .ed-b-brun {
   width: auto;
@@ -775,6 +823,7 @@ table.grid td.is-menu-cell { outline: 2px solid var(--orange); outline-offset: -
 .ed-px-cell.is-sel { background: var(--green); }
 .ed-px-legend { display: flex; gap: 12px; padding: 0 10px 8px; font-size: 11px; }
 .ed-px-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.ed-px-h { margin: 10px 10px 2px; font-size: 12px; font-weight: 600; }
 .ed-px-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .ed-px-table th, .ed-px-table td { text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .ed-px-table tr[data-pex] { cursor: pointer; }
@@ -920,3 +969,43 @@ table.grid td.is-menu-cell { outline: 2px solid var(--orange); outline-offset: -
 .cf-body .pane-btn { border: 1px solid var(--border); border-radius: 4px; padding: 4px 14px; }
 .cf-body .cf-ok.cf-danger { color: #fff; background: #8c2a24; border-color: #b13a32; }
 #confirm-dlg .modal { width: min(460px, 94vw); }
+
+/* --- features still loading (js/features.js, js/lazywin.js) ------------- */
+#feature-progress { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; font-size: 12px; opacity: .85; }
+#feature-progress[hidden] { display: none; }
+#feature-progress .fp-bar { display: inline-block; width: 80px; height: 4px; border-radius: 2px; background: color-mix(in srgb, currentColor 20%, transparent); overflow: hidden; }
+#feature-progress .fp-fill { display: block; height: 100%; width: 0; background: currentColor; transition: width .15s; }
+.lazy-pane { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; height: 100%; padding: 16px; text-align: center; }
+.lazy-pane.err { color: var(--err, #c44); }
+.lazy-pane .lazy-bar { width: min(240px, 70%); height: 4px; border-radius: 2px; background: color-mix(in srgb, currentColor 20%, transparent); overflow: hidden; }
+.lazy-pane .lazy-fill { height: 100%; width: 0; background: currentColor; transition: width .15s; }
+.ft-row.is-locked { opacity: .65; cursor: not-allowed; }
+.ft-row.is-locked .ft-twisty { font-size: 10px; }
+
+/* Customize toolbar: three zones of rows, an Add line, Reset. */
+.bc-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.bc-help { margin: 0; font-size: 12px; }
+.bc-zones { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 767px) { .bc-zones { grid-template-columns: 1fr; } }
+.bc-zone { border: 1px solid var(--border); border-radius: 4px; padding: 6px; min-width: 0; }
+.bc-zone h3 { margin: 0 0 6px; font-size: 12px; color: var(--dim); font-weight: 600; }
+.bc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; min-height: 28px; }
+.bc-list.bc-drop-end { box-shadow: inset 0 -2px 0 var(--green); }
+.bc-row {
+  display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 6px; row-gap: 2px;
+  padding: 3px 4px; border: 1px solid transparent; border-radius: 3px; cursor: grab; font-size: 12px;
+}
+.bc-row:hover { border-color: var(--border); }
+.bc-row.bc-over { box-shadow: inset 0 2px 0 var(--green); }
+.bc-row.bc-dragging { opacity: 0.4; }
+.bc-face { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 20px; color: var(--fg); }
+.bc-face svg { width: 16px; height: 16px; }
+.bc-face-text { padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; font-size: 11px; white-space: nowrap; }
+.bc-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bc-btns { grid-column: 1 / -1; display: flex; gap: 2px; justify-content: flex-end; }
+.bc-mv { width: 22px; height: 20px; padding: 0; border: 1px solid var(--border); border-radius: 3px; line-height: 1; }
+.bc-mv:disabled { opacity: 0.35; cursor: default; }
+.bc-empty { font-size: 12px; padding: 4px; }
+.bc-add, .bc-foot { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.bc-add select { max-width: 260px; }
+.bc-add .pane-btn, .bc-foot .pane-btn { border: 1px solid var(--border); border-radius: 4px; padding: 3px 10px; white-space: nowrap; }

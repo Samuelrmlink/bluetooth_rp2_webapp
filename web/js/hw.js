@@ -2,22 +2,46 @@
  * Shaping board I/O for display. No DOM, no socket.
  *
  * The one rule worth encoding here: a RESERVED pin is not a claimed pin.
- * GPIO 23, 24, 25 and 29 are the CYW43 interface, and driving one kills WiFi
- * and Bluetooth together -- including the websocket you would use to undo it.
+ * A board keeps some pins for itself (a Pico W's radio interface, flash, USB,
+ * an RF switch); driving one can kill the link you would use to undo it.
  * The pin broker already refuses them; the display must make it obvious why,
- * rather than showing them as merely busy.
+ * rather than showing them as merely busy. Which pins those are is the
+ * firmware's to say (pins.map), never this file's.
  */
 
-/* Which ADC channel sits on which pin, and which is the internal sensor.
- * Channel 3 is GPIO 29, which on a Pico 2 W is the radio's, so reading it is
- * not free the way 0-2 are. */
-export const ADC_CHANNELS = [
-  { ch: 0, pin: 26, label: 'ADC0', note: '' },
-  { ch: 1, pin: 27, label: 'ADC1', note: '' },
-  { ch: 2, pin: 28, label: 'ADC2', note: '' },
-  { ch: 3, pin: 29, label: 'ADC3', note: 'shared with the radio' },
-  { ch: 4, pin: null, label: 'temp', note: 'internal die sensor' },
-];
+/* The ADC rows io.caps reports (docs/io-caps.md), in channel order: a
+ * name for the row, and whether it is the die sensor or kept by the board.
+ * Nothing about the chip is known here; a board that reports no adc has no
+ * rows. */
+export function adcRows(caps) {
+  const chans = Array.isArray(caps?.adc?.channels) ? caps.adc.channels : [];
+  return chans
+    .filter((c) => c && Number.isInteger(c.ch))
+    .map((c) => ({
+      ch: c.ch,
+      name: c.pin !== null && c.pin !== undefined ? `${c.label || `ADC${c.ch}`} (GPIO ${c.pin})` : (c.label || `ADC${c.ch}`),
+      temp: !!c.temp,
+      reserved: typeof c.reserved === 'string' && c.reserved ? c.reserved : '',
+    }))
+    .sort((a, b) => a.ch - b.ch);
+}
+
+/* The I2C scan form's limits and defaults from io.caps: bus 0..buses-1,
+ * pins 0..gpio.count-1, the board's suggested bus and pins when it has one.
+ * Null when the board reports no i2c. */
+export function i2cForm(caps) {
+  const i2c = caps?.i2c;
+  if (!i2c) return null;
+  const buses = Math.max(1, Number(i2c.buses) || 1);
+  const pins = Math.max(1, Number(caps?.gpio?.count) || 1);
+  const d = i2c.default || {};
+  const clamp = (v, max) => (Number.isInteger(v) && v >= 0 && v <= max ? v : 0);
+  return {
+    bus: { max: buses - 1, value: clamp(d.bus, buses - 1) },
+    sda: { max: pins - 1, value: clamp(d.sda, pins - 1) },
+    scl: { max: pins - 1, value: clamp(d.scl, pins - 1) },
+  };
+}
 
 export function pinClass(p) {
   if (!p) return 'unknown';
