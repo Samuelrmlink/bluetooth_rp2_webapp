@@ -206,7 +206,7 @@ class BackendBar {
       if (r.active && this.backends.some((b) => b.module === r.active)) this._sel.value = r.active;
       else if (prev && this.backends.some((b) => b.module === prev)) this._sel.value = prev;
       else {
-        const inst = this.backends.find((b) => b.state === 'running' || b.state === 'installed');
+        const inst = this.backends.find((b) => b.state === 'running' || b.state === 'exited' || b.state === 'installed');
         if (inst) this._sel.value = inst.module;
       }
       this._sync();

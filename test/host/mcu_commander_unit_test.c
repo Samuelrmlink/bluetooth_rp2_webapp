@@ -41,7 +41,7 @@ static sim_mod_t g_mods[] = {
     { "swd_efr32mg21", "installed", 0 },
     { "swd_efr32mg24", "installed", 0 },
     { "swd_samd21",    "installed", 0 },
-    { "mcumgr_ble",    "installed", 0 },
+    { "mcumgr_ble",    "running",   0 },
 };
 static const int g_nmods = (int)(sizeof(g_mods) / sizeof(g_mods[0]));
 
@@ -267,7 +267,10 @@ int pex_bus_mod_launch(const char *name, const char *cfg) {
     (void)cfg;
     sim_mod_t *m = find_sim_mod(name);
     if (!m) { return PEX_ENOENT; }
-    snprintf(m->state, sizeof m->state, "running");
+    /* Match real pex_load.c: task-less SWD bus-op apps transition to "exited"
+     * right after PEX_APP_RUN returns while staying loaded and live. */
+    snprintf(m->state, sizeof m->state, "%s",
+             strncmp(name, "swd_", 4) == 0 ? "exited" : "running");
     g_launch_calls++;
     return PEX_OK;
 }
@@ -294,7 +297,7 @@ int pex_bus_mod_installed(char *out, size_t cap) {
 
 pex_mod_t *pex_find(const char *name) {
     sim_mod_t *m = find_sim_mod(name);
-    if (!m || strcmp(m->state, "running") != 0) { return NULL; }
+    if (!m || (strcmp(m->state, "running") != 0 && strcmp(m->state, "exited") != 0)) { return NULL; }
     return (pex_mod_t *)m;
 }
 void pex_ref(pex_mod_t *m)   { ((sim_mod_t *)m)->refs++; }

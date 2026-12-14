@@ -149,12 +149,19 @@ static int bind_active_mod(const mcu_backend_desc_t *desc) {
     return PEX_OK;
 }
 
+/* Bus-op PEX apps that spawn no background task when idle transition to
+ * "exited" right after PEX_APP_RUN returns while their bus ops and exports
+ * remain live. Treat both "running" and "exited" as active. */
+static int is_mod_active_state(const char *st) {
+    return strcmp(st, "running") == 0 || strcmp(st, "exited") == 0;
+}
+
 /* Auto-detect an already-running backend if none is selected yet. */
 static const mcu_backend_desc_t *ensure_active_backend(void) {
     if (s_mcu.active && s_mcu.mod) {
         char st[16] = "";
         if (pex_bus_mod_state(s_mcu.active->module_name, st, sizeof st) == PEX_OK &&
-            strcmp(st, "running") == 0) {
+            is_mod_active_state(st)) {
             return s_mcu.active;
         }
         release_mod_ref();
@@ -164,7 +171,7 @@ static const mcu_backend_desc_t *ensure_active_backend(void) {
     for (size_t i = 0; i < n; i++) {
         char st[16] = "";
         if (pex_bus_mod_state(tbl[i].module_name, st, sizeof st) == PEX_OK &&
-            strcmp(st, "running") == 0) {
+            is_mod_active_state(st)) {
             if (bind_active_mod(&tbl[i]) == PEX_OK) { return &tbl[i]; }
         }
     }
@@ -179,7 +186,7 @@ static void stop_other_swd_backends(const char *keep_name) {
         if (keep_name && strcmp(tbl[i].module_name, keep_name) == 0) { continue; }
         char st[16] = "";
         if (pex_bus_mod_state(tbl[i].module_name, st, sizeof st) == PEX_OK &&
-            (strcmp(st, "running") == 0 || strcmp(st, "loaded") == 0 || strcmp(st, "stopped") == 0)) {
+            (is_mod_active_state(st) || strcmp(st, "loaded") == 0 || strcmp(st, "stopped") == 0)) {
             if (s_mcu.active == &tbl[i]) { release_mod_ref(); s_mcu.active = NULL; }
             (void)pex_bus_mod_stop(tbl[i].module_name, 1);
         }
@@ -195,7 +202,7 @@ static int select_backend(const char *name, int auto_start, int stop_others) {
     char st[16] = "";
     int src = pex_bus_mod_state(d->module_name, st, sizeof st);
     if (src < 0) { return PEX_ENOENT; }
-    if (strcmp(st, "running") != 0) {
+    if (!is_mod_active_state(st)) {
         if (!auto_start) { return PEX_ESTATE; }
         int lrc = pex_bus_mod_launch(d->module_name, NULL);
         if (lrc < 0) { return lrc; }
