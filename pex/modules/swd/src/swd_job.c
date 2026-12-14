@@ -104,7 +104,7 @@ static struct {
     uint8_t                 cur_finish;
     uint8_t                 cur_on_error_continue;
 #ifdef SWD_HAS_EFR32_DCI
-    uint8_t                 dci_op;     /* 1=status,2=pubkey,3=aes128,4=otp_cfg,5=lock,6=dis_erase,7=erase */
+    uint8_t                 dci_op;     /* 1=status,2=pubkey,3=aes128,4=otp_cfg,5=lock,6=dis_erase,7=erase,8=en_sec_dbg */
     uint8_t                 dci_slot;   /* 1=sign, 2=command */
     uint8_t                 dci_verify;
 #endif
@@ -706,6 +706,7 @@ static int parse_and_start_step(const char *step_json) {
         strcmp(op, "dci_write_aes_key") == 0 ||
         strcmp(op, "dci_write_otp_config") == 0 ||
         strcmp(op, "dci_lock_debug") == 0 ||
+        strcmp(op, "dci_enable_secure_debug") == 0 ||
         strcmp(op, "dci_disable_device_erase") == 0 ||
         strcmp(op, "dci_erase_device") == 0) {
         int confirm = 0;
@@ -715,6 +716,7 @@ static int parse_and_start_step(const char *step_json) {
         if (strcmp(op, "dci_lock_debug") == 0) { s_job.dci_op = 5u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
         if (strcmp(op, "dci_disable_device_erase") == 0) { s_job.dci_op = 6u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
         if (strcmp(op, "dci_erase_device") == 0) { s_job.dci_op = 7u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
+        if (strcmp(op, "dci_enable_secure_debug") == 0) { s_job.dci_op = 8u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
 
         uint32_t need_len = 0u;
         int verify = 1;
@@ -1332,6 +1334,8 @@ static int step_task(void *arg) {
             rc = efr32_dci_disable_device_erase(s_job.dap, &se_st);
         } else if (s_job.dci_op == 7u) {
             rc = efr32_dci_erase_device(s_job.dap, &se_st);
+        } else if (s_job.dci_op == 8u) {
+            rc = efr32_dci_enable_secure_debug(s_job.dap, &se_st);
         }
         if (rc < 0) { fail_or_continue_step(rc, se_st, 1); return PEX_TASK_DONE; }
         emit_step(slot, s_job.step_idx, 1, 1, 1);

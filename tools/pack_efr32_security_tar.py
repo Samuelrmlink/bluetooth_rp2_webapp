@@ -333,13 +333,15 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
     steps: list[dict] = []
     blobs: dict[str, bytes] = {}
     warnings: list[str] = []
+    verify_flag = not args.no_verify
+    otp_oe = {"on_error": "continue"} if args.otp_on_error == "continue" else {}
 
     if args.read_only_check:
         steps.append({"op": "dci_se_status"})
         return {"target": args.target, "steps": steps}, blobs, warnings
 
     if args.erase_first:
-        steps.append({"op": "dci_erase_device", "confirm": True})
+        steps.append({"op": "dci_erase_device", "confirm": True, **otp_oe})
         steps.append({"op": "delay_ms", "ms": 300})
         warnings.append("dci_erase_device: mass-erases target main flash and user data")
 
@@ -387,9 +389,6 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
                 "size": len(data),
                 "crc32": f"0x{(zlib.crc32(data) & 0xFFFFFFFF):08x}",
             })
-
-    verify_flag = not args.no_verify
-    otp_oe = {"on_error": "continue"} if args.otp_on_error == "continue" else {}
 
     if args.command_pubkey:
         key64 = load_pubkey64(args.command_pubkey)
@@ -457,6 +456,10 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
         steps.append({"op": "dci_disable_device_erase", "confirm": True, **otp_oe})
         warnings.append("dci_disable_device_erase: IRREVERSIBLE — permanently disables mass-erase debug recovery!")
 
+    if args.enable_secure_debug:
+        steps.append({"op": "dci_enable_secure_debug", "confirm": True, **otp_oe})
+        warnings.append("dci_enable_secure_debug: enables Secure Debug unlock via Command key challenge-response")
+
     if args.lock_debug:
         steps.append({"op": "dci_lock_debug", "confirm": True, **otp_oe})
         steps.append({"op": "dci_se_status"})
@@ -494,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--otp-on-error", choices=("halt", "continue"), default="halt",
                     help="Error policy for OTP/lock DCI steps: 'halt' (default) or 'continue' (skip already-burned OTP)")
     ap.add_argument("--disable-device-erase", action="store_true", help="Permanently disable DCI Device Erase (IRREVERSIBLE)")
+    ap.add_argument("--enable-secure-debug", action="store_true", help="Enable Secure Debug challenge-response unlock before locking debug")
     ap.add_argument("--lock-debug", action="store_true", help="Lock SWD debug port at the end of provisioning")
     ap.add_argument("--reset-after", action="store_true", help="Reset target to run firmware (automatically placed before lock_debug)")
     ap.add_argument("--print-manifest", action="store_true", help="Print manifest.json to stdout")
