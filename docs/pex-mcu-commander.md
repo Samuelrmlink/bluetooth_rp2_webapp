@@ -12,7 +12,11 @@
   - **C `PEX_EXPORT` ABI (`mcu_commander.h`)**: Sibling PEX modules or Lua scripts running on BTGW can call `mcu_cmd_select`, `mcu_cmd_mem_read32/write32`, `mcu_cmd_gpio_*`, `mcu_cmd_spi_xfer`, `mcu_cmd_i2c_xfer`, and `mcu_cmd_rtt_*` directly.
 - **Dynamic Hierarchical Webapp Editor UI (`pex/modules/mcu_commander/web/index.js` -> installed on device at `js/pexui/mcu_commander/index.js`)**:
   - Registers via PEX Group `ui` (`pex_ui_register("mcu_commander", "MCU Commander", "js/pexui/mcu_commander/index.js")`) when enabled, and tears down cleanly on `ui.removed`.
-  - Adds a hierarchical **`MCU`** dropdown menu to the Editor bar (`MCU Flasher…`, `RTT Session…`, **`Target ▸`** submenu, **`Peripherals & Memory ▸`** submenu) alongside the **`MCU Commander`** and **`RTT Session`** windows.
+  - Adds a hierarchical **`MCU Commander ▸`** submenu directly inside the Editor's **`PEX`** dropdown menu, opening dedicated virtual Editor tabs (`pex://*`) that stay live across tab switches and split views:
+    - **`MCU Flasher…`** (`pex://mcu-flasher`): Works with any flash-capable installed backend (`swd_rp2040`, `swd_rp2350`, `swd_efr32mg21`, `swd_efr32mg24`, `swd_samd21`, `mcumgr_ble`), auto-launching & connecting the selected backend, browsing `lfs:/` or `sd:/` `.tar` / `.bin` images, and flashing with Verify/Reset/Test options and live progress.
+    - **`RTT Console…`** (`pex://mcu-rtt`): Universal SEGGER RTT console for any RTT-capable SWD backend with automatic target RAM bounds (plus optional manual override), channel mask & poll interval controls, live ANSI-stripped output, and interactive command input with history.
+    - **`Memory Inspector…`** (`pex://mcu-memory`): Target-aware memory region quick-jumps, arbitrary 32-bit Read/Write with interactive clickable 32-bit bitfield (`31..0`), arbitrary block Hex + ASCII dump, and arbitrary block hex write.
+    - **`Target Peripherals (GPIO / SPI / I2C)…`** (`pex://mcu-io`): Direct target GPIO (`PA07`, `GP17`, or index), Target SPI Master, and Target I2C Master (`scan` + `xfer`).
 
 ## Standardized Bus Ops (`mcu.*`)
 

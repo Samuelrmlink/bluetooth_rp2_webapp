@@ -1159,6 +1159,9 @@ static void stop_all(void) {
     pex_bus_op_remove("mcumgr.ctl");
     pex_bus_op_remove("mcumgr.cmd");
     pex_bus_op_remove("mcumgr.upload");
+    if (pex_has(17u) >= 0x00010000u) {
+        (void)pex_ui_unregister("mcumgr_ble");
+    }
     s_mc.ready = 0;
     s_mc.connecting = 0;
     s_mc.up_state = UP_IDLE;
@@ -1188,6 +1191,9 @@ int pex_main(const pex_host_t *host, uint32_t event, void *arg) {
             (rc = pex_bus_op("mcumgr.upload", op_upload, NULL)) < 0) {
             stop_all();
             return rc;
+        }
+        if (pex_has(17u) >= 0x00010000u) {
+            (void)pex_ui_register("mcumgr_ble", "MCUmgr BLE Flasher", "js/pexui/mcumgr_ble/index.js");
         }
         return PEX_OK;
     }

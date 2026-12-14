@@ -263,6 +263,10 @@ table.s-table td:first-child { padding: 3px 4px; }
 .ed-menu .ed-sub-items { display: flex; flex-direction: column; padding-left: 14px; border-left: 1px solid var(--border); margin-left: 12px; gap: 1px; }
 .ed-menu .ed-sub-items[hidden] { display: none; }
 .ed-menu .mi-chev { font-size: 11px; padding-left: 12px; }
+.ed-menu .ed-pex-ext { display: flex; flex-direction: column; gap: 1px; }
+.ed-vtab-host { position: absolute; inset: 0; overflow: hidden; background: var(--bg); z-index: 3; }
+.ed-vtab-host[hidden] { display: none; }
+.ed-vtab-pane { width: 100%; height: 100%; overflow: hidden; }
 .ed-menu .ed-mi[hidden], .ed-menu hr[hidden] { display: none; }
 .ed-menu .ed-mi:disabled { opacity: 0.45; cursor: default; }
 /* The open file's name, its state and the editor's notices: in the status line. */

@@ -321,6 +321,11 @@ int pex_sched_cancel(int id) {
 }
 
 /* BT host API stubs */
+uint32_t pex_has(uint32_t group) { (void)group; return 0x00010000u; }
+int pex_ui_register(const char *id, const char *title, const char *entry) {
+    (void)id; (void)title; (void)entry; return PEX_OK;
+}
+int pex_ui_unregister(const char *id) { (void)id; return PEX_OK; }
 int pex_bt_scan(uint32_t duration_ms, int active) { (void)duration_ms; (void)active; g_scanning = 1; return PEX_OK; }
 void pex_bt_scan_stop(void) { g_scanning = 0; }
 int pex_bt_scanning(void) { return g_scanning; }

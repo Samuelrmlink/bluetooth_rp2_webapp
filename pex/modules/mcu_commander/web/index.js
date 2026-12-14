@@ -1,43 +1,61 @@
-// MCU Commander PEX Web UI (loaded on demand by uihost.js when the
-// mcu_commander PEX module is enabled via pex_ui_register).
+// MCU Commander PEX UI (loaded on demand by uihost.js via pex_ui_register).
 //
-// Registers:
-//   - Hierarchical "MCU" dropdown menu in the Editor toolbar
-//     (MCU Flasher, RTT Session, Target submenu, Peripherals & Memory submenu)
-//   - "mcu_commander" workbench window (Backend launcher, .tar/.bin Flasher
-//     from SD or LittleFS, Raw Memory Inspector, Target GPIO / SPI / I2C)
-//   - "mcu_rtt" standardized bidirectional SEGGER RTT terminal window
+// Registers hierarchical tools under the Editor's PEX dropdown, each opening
+// in its own virtual tab inside the Editor window:
+//   - pex://mcu-flasher   MCU Flasher (.tar / .bin from SD or LittleFS, any backend)
+//   - pex://mcu-rtt       RTT Console (bidirectional SEGGER RTT, any SWD backend)
+//   - pex://mcu-memory    Memory Inspector (arbitrary 32-bit & block read/write + bitfield)
+//   - pex://mcu-io        Target Peripherals (GPIO / SPI / I2C across any target MCU)
 
 const STYLE_ID = 'mcu-commander-style';
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 
+const TABS = {
+  flasher: 'pex://mcu-flasher',
+  rtt:     'pex://mcu-rtt',
+  memory:  'pex://mcu-memory',
+  io:      'pex://mcu-io',
+};
+
+const TARGET_REGIONS = {
+  rp2040:    [['Flash', '0x10000000'], ['SRAM', '0x20000000'], ['IO_BANK0', '0x40014000'], ['PADS_BANK0', '0x4001C000'], ['SIO', '0xD0000000']],
+  rp2350:    [['Flash', '0x10000000'], ['SRAM', '0x20000000'], ['IO_BANK0', '0x40028000'], ['PADS_BANK0', '0x40038000'], ['SIO', '0xD0000000']],
+  efr32mg21: [['Flash', '0x00000000'], ['SRAM', '0x20000000'], ['DEVINFO', '0x0FE08000'], ['CMU', '0x40008000'], ['GPIO', '0x4003C000']],
+  efr32mg24: [['Flash', '0x08000000'], ['SRAM', '0x20000000'], ['DEVINFO', '0x0FE08000'], ['CMU', '0x40008000'], ['GPIO', '0x4003C000']],
+  samd21:    [['Flash', '0x00000000'], ['SRAM', '0x20000000'], ['PORTA', '0x41004400'], ['PORTB', '0x41004480'], ['DSU', '0x41002000']],
+};
+
 function ensureStyle() {
-  if (document.getElementById(STYLE_ID)) return;
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
   const st = document.createElement('style');
   st.id = STYLE_ID;
   st.textContent = `
 .mcu-pane { display: flex; flex-direction: column; height: 100%; overflow: hidden; font-size: 12px; }
 .mcu-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--bg2, transparent); }
 .mcu-bar select, .mcu-bar input { font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 6px; }
-.mcu-caps { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.mcu-caps { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
 .mcu-cap { font-size: 10px; padding: 1px 5px; border: 1px solid var(--border); border-radius: 3px; color: var(--dim); text-transform: uppercase; }
 .mcu-cap.on { color: var(--green); border-color: var(--green); }
-.mcu-tabs { display: flex; gap: 2px; padding: 4px 8px 0; border-bottom: 1px solid var(--border); }
-.mcu-tab { background: none; border: 1px solid transparent; border-bottom: 0; padding: 4px 10px; color: var(--dim); cursor: pointer; font: inherit; border-radius: 3px 3px 0 0; }
-.mcu-tab[aria-selected="true"] { color: var(--fg); border-color: var(--border); background: var(--bg); }
-.mcu-body { flex: 1 1 auto; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 10px; }
+.mcu-body { flex: 1 1 auto; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
 .mcu-sec { border: 1px solid var(--border); border-radius: 4px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
 .mcu-sec h4 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); }
 .mcu-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .mcu-row label { display: inline-flex; align-items: center; gap: 4px; color: var(--dim); }
 .mcu-row input[type="text"], .mcu-row input[type="number"], .mcu-row select { font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 6px; }
-.mcu-log { margin: 0; flex: 1 1 140px; min-height: 110px; overflow: auto; background: #0c0e12; color: #d8dee9; border: 1px solid var(--border); border-radius: 3px; padding: 6px 8px; font: 11.5px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
-.mcu-files { max-height: 130px; overflow: auto; border: 1px solid var(--border); border-radius: 3px; display: flex; flex-direction: column; }
+.mcu-log { margin: 0; flex: 1 1 130px; min-height: 110px; overflow: auto; background: #0c0e12; color: #d8dee9; border: 1px solid var(--border); border-radius: 3px; padding: 6px 8px; font: 11.5px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
+.mcu-files { max-height: 145px; overflow: auto; border: 1px solid var(--border); border-radius: 3px; display: flex; flex-direction: column; }
 .mcu-file { text-align: left; background: none; border: 0; border-bottom: 1px solid var(--border); padding: 4px 8px; color: var(--fg); cursor: pointer; font: 11.5px ui-monospace, monospace; display: flex; justify-content: space-between; gap: 8px; }
 .mcu-file:hover, .mcu-file.sel { background: rgba(126,182,255,0.14); }
+.mcu-prog { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }
+.mcu-prog > div { height: 100%; width: 0%; background: var(--green); transition: width 0.12s linear; }
 .mcu-rtt-out { margin: 0; flex: 1 1 auto; overflow: auto; background: #0b0d11; color: #d8dee9; padding: 8px; font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
 .mcu-rtt-in { display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); }
 .mcu-rtt-in input { flex: 1 1 auto; font: 12px ui-monospace, monospace; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 4px 8px; }
+.mcu-bits { display: grid; grid-template-columns: repeat(16, minmax(22px, 1fr)); gap: 2px; font: 10.5px ui-monospace, monospace; }
+.mcu-bit { display: flex; flex-direction: column; align-items: center; padding: 2px 0; border: 1px solid var(--border); border-radius: 2px; background: none; color: var(--dim); cursor: pointer; }
+.mcu-bit.on { background: rgba(79,208,127,0.22); border-color: var(--green); color: var(--fg); }
+.mcu-bit b { font-size: 11px; }
+.mcu-bit span { font-size: 9px; opacity: 0.7; }
 `;
   document.head.appendChild(st);
 }
@@ -56,6 +74,30 @@ function fmtBytes(n) {
   return `${v} B`;
 }
 
+function parseNum(s) {
+  const t = String(s || '').trim();
+  if (!t) return NaN;
+  return /^0x/i.test(t) ? parseInt(t.slice(2), 16) : Number(t);
+}
+
+function hasCap(bk, cap) {
+  if (!bk?.caps) return false;
+  return Array.isArray(bk.caps) ? bk.caps.includes(cap) : !!bk.caps[cap];
+}
+
+function formatHexDump(baseAddr, hexStr) {
+  const bytes = hexToBytes(hexStr);
+  const lines = [];
+  for (let off = 0; off < bytes.length; off += 16) {
+    const slice = bytes.subarray(off, Math.min(bytes.length, off + 16));
+    const addr = ((baseAddr + off) >>> 0).toString(16).padStart(8, '0');
+    const hex = [...slice].map((b) => b.toString(16).padStart(2, '0')).join(' ').padEnd(47, ' ');
+    const asc = [...slice].map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
+    lines.push(`0x${addr}:  ${hex}  |${asc}|`);
+  }
+  return lines.join('\n') || '(empty)';
+}
+
 async function listVolumeImages(prefix, apiRoot, out, depth = 0) {
   if (depth > 2) return;
   let r;
@@ -63,9 +105,7 @@ async function listVolumeImages(prefix, apiRoot, out, depth = 0) {
     const res = await fetch(apiRoot, { cache: 'no-store' });
     if (!res.ok) return;
     r = await res.json();
-  } catch {
-    return;
-  }
+  } catch { return; }
   for (const f of r?.files || []) {
     if (!f?.name) continue;
     if (f.dir) {
@@ -78,442 +118,311 @@ async function listVolumeImages(prefix, apiRoot, out, depth = 0) {
   }
 }
 
-/* ---- Standardized MCU Commander / Flasher Window -------------------------- */
-class McuCommanderWindow {
-  constructor(el, ctx) {
-    ensureStyle();
-    this.app = ctx.app;
-    this.ws = ctx.ws;
-    this.bus = ctx.bus;
-    this.el = el;
+/* ---- Shared Backend Selector & Target Connection Header Bar --------------- */
+class BackendBar {
+  constructor(root, ws, { filterCap = null, onLog = () => {}, onChange = () => {} } = {}) {
+    this.ws = ws;
+    this.filterCap = filterCap;
+    this.onLog = onLog;
+    this.onChange = onChange;
     this.backends = [];
-    this.active = null;
-    this.tab = 'flash';
-    this.files = [];
+    this.media = {};
 
-    el.innerHTML = `
-      <div class="mcu-pane">
-        <div class="mcu-bar">
-          <select class="m-backend" title="Target backend PEX module"></select>
-          <select class="m-driver" title="SWD transport driver">
-            <option value="pio">PIO SWD</option>
-            <option value="gpio">GPIO SWD</option>
-          </select>
-          <input class="m-swclk" type="number" value="21" style="width:52px" title="SWCLK GPIO">
-          <input class="m-swdio" type="number" value="20" style="width:52px" title="SWDIO GPIO">
-          <input class="m-khz" type="number" value="4000" style="width:66px" title="SWD clock kHz">
-          <input class="m-ble" type="text" placeholder="BLE name or MAC" style="width:130px" hidden>
-          <button type="button" class="pane-btn m-connect">Connect</button>
-          <button type="button" class="pane-btn m-reset">Reset</button>
-          <button type="button" class="pane-btn m-halt">Halt</button>
-          <button type="button" class="pane-btn m-resume">Resume</button>
-          <button type="button" class="pane-btn m-disc">Disconnect</button>
-          <button type="button" class="pane-btn m-rtt-open">RTT Session</button>
-          <button type="button" class="pane-btn m-refresh">Refresh</button>
-        </div>
-        <div class="mcu-caps"></div>
-        <div class="mcu-tabs" role="tablist">
-          <button type="button" class="mcu-tab" role="tab" data-tab="flash" aria-selected="true">MCU Flasher</button>
-          <button type="button" class="mcu-tab" role="tab" data-tab="mem" aria-selected="false">Memory</button>
-          <button type="button" class="mcu-tab" role="tab" data-tab="io" aria-selected="false">GPIO / SPI / I2C</button>
-        </div>
-        <div class="mcu-body">
-          <div class="mcu-panel" data-panel="flash">
-            <div class="mcu-sec">
-              <h4>Flash Bundle (.tar) or Raw Binary (.bin) from SD / LittleFS</h4>
-              <div class="mcu-row">
-                <button type="button" class="pane-btn m-scan-files">Scan SD &amp; LittleFS</button>
-                <span class="dim m-media-note"></span>
-              </div>
-              <div class="mcu-files"></div>
-              <div class="mcu-row">
-                <label>Path <input class="m-fpath" type="text" placeholder="sd:/firmware.tar or lfs:/firmware.tar" style="width:280px"></label>
-                <label>Addr (.bin) <input class="m-faddr" type="text" placeholder="auto" style="width:100px"></label>
-                <label><input class="m-fverify" type="checkbox" checked> Verify</label>
-                <label><input class="m-freset" type="checkbox" checked> Reset</label>
-                <button type="button" class="pane-btn m-flash-go">Flash Target</button>
-                <button type="button" class="pane-btn m-flash-abort">Abort</button>
-              </div>
-              <pre class="mcu-log m-flash-log">Ready.</pre>
-            </div>
-          </div>
-
-          <div class="mcu-panel" data-panel="mem" hidden>
-            <div class="mcu-sec">
-              <h4>Raw Target Memory (32-bit Word &amp; Block Dump)</h4>
-              <div class="mcu-row">
-                <label>Addr <input class="m-maddr" type="text" value="0x20000000" style="width:110px"></label>
-                <label>Val <input class="m-mval" type="text" value="0x00000000" style="width:110px"></label>
-                <button type="button" class="pane-btn m-mrd32">Read32</button>
-                <button type="button" class="pane-btn m-mwr32">Write32</button>
-                <label>Len <input class="m-mlen" type="number" value="64" min="4" max="256" style="width:64px"></label>
-                <button type="button" class="pane-btn m-mdump">Dump</button>
-              </div>
-              <pre class="mcu-log m-mem-log">Ready.</pre>
-            </div>
-          </div>
-
-          <div class="mcu-panel" data-panel="io" hidden>
-            <div class="mcu-sec">
-              <h4>Target GPIO (e.g. PA07, GP17, or pin index)</h4>
-              <div class="mcu-row">
-                <label>Pin <input class="m-gpin" type="text" value="PA07" style="width:74px"></label>
-                <label>Pull <select class="m-gpull"><option value="none">none</option><option value="up">up</option><option value="down">down</option></select></label>
-                <button type="button" class="pane-btn m-ghi">Set High</button>
-                <button type="button" class="pane-btn m-glo">Set Low</button>
-                <button type="button" class="pane-btn m-grd">Read</button>
-                <span class="m-gout dim"></span>
-              </div>
-            </div>
-            <div class="mcu-sec">
-              <h4>Target SPI Master</h4>
-              <div class="mcu-row">
-                <label>SCK <input class="m-ssck" type="text" value="2" style="width:52px"></label>
-                <label>MOSI <input class="m-smosi" type="text" value="3" style="width:52px"></label>
-                <label>MISO <input class="m-smiso" type="text" value="4" style="width:52px"></label>
-                <label>CS <input class="m-scs" type="text" value="5" style="width:52px"></label>
-                <label>Mode <select class="m-smode"><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
-                <label>TX hex <input class="m-stx" type="text" value="9f000000" style="width:120px"></label>
-                <button type="button" class="pane-btn m-sgo">Transfer</button>
-              </div>
-              <div class="m-sout dim"></div>
-            </div>
-            <div class="mcu-sec">
-              <h4>Target I2C Master</h4>
-              <div class="mcu-row">
-                <label>SDA <input class="m-isda" type="text" value="4" style="width:52px"></label>
-                <label>SCL <input class="m-iscl" type="text" value="5" style="width:52px"></label>
-                <button type="button" class="pane-btn m-iscan">Scan Bus</button>
-                <label>Addr <input class="m-iaddr" type="text" value="0x3c" style="width:60px"></label>
-                <label>TX hex <input class="m-itx" type="text" value="00" style="width:90px"></label>
-                <label>RX len <input class="m-irx" type="number" value="1" min="0" max="64" style="width:52px"></label>
-                <button type="button" class="pane-btn m-igo">Transfer</button>
-              </div>
-              <div class="m-iout dim"></div>
-            </div>
-          </div>
-        </div>
-      </div>`;
-
-    const q = (s) => el.querySelector(s);
-    this._bkSel = q('.m-backend');
-    this._drv = q('.m-driver');
-    this._swclk = q('.m-swclk');
-    this._swdio = q('.m-swdio');
-    this._khz = q('.m-khz');
-    this._ble = q('.m-ble');
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `
+      <div class="mcu-bar">
+        <select class="mb-sel" title="Target backend PEX module"></select>
+        <select class="mb-drv" title="SWD transport"><option value="pio">PIO SWD</option><option value="gpio">GPIO SWD</option></select>
+        <input class="mb-clk" type="number" value="21" style="width:48px" title="SWCLK GPIO">
+        <input class="mb-dio" type="number" value="20" style="width:48px" title="SWDIO GPIO">
+        <input class="mb-khz" type="number" value="4000" style="width:62px" title="SWD kHz">
+        <input class="mb-ble" type="text" placeholder="BLE name or MAC" style="width:130px" hidden>
+        <button type="button" class="pane-btn mb-conn">Connect</button>
+        <button type="button" class="pane-btn mb-rst">Reset</button>
+        <button type="button" class="pane-btn mb-halt">Halt</button>
+        <button type="button" class="pane-btn mb-res">Resume</button>
+        <button type="button" class="pane-btn mb-disc">Disconnect</button>
+        <button type="button" class="pane-btn mb-ref">Refresh</button>
+      </div>
+      <div class="mcu-caps"></div>`;
+    root.appendChild(wrap);
+    const q = (s) => wrap.querySelector(s);
+    this._sel = q('.mb-sel');
+    this._drv = q('.mb-drv');
+    this._clk = q('.mb-clk');
+    this._dio = q('.mb-dio');
+    this._khz = q('.mb-khz');
+    this._ble = q('.mb-ble');
     this._caps = q('.mcu-caps');
-    this._filesEl = q('.mcu-files');
-    this._mediaNote = q('.m-media-note');
-    this._fpath = q('.m-fpath');
-    this._faddr = q('.m-faddr');
-    this._fverify = q('.m-fverify');
-    this._freset = q('.m-freset');
-    this._flog = q('.m-flash-log');
-    this._mlog = q('.m-mem-log');
 
-    for (const tb of el.querySelectorAll('.mcu-tab')) {
-      tb.addEventListener('click', () => this.showTab(tb.dataset.tab));
-    }
-    this._bkSel.addEventListener('change', () => this._syncTransportFields());
-    q('.m-refresh').addEventListener('click', () => this.refresh());
-    q('.m-connect').addEventListener('click', () => this.connectSelected());
-    q('.m-reset').addEventListener('click', () => this.targetAction('reset', { halt: false }));
-    q('.m-halt').addEventListener('click', () => this.targetAction('halt'));
-    q('.m-resume').addEventListener('click', () => this.targetAction('resume'));
-    q('.m-disc').addEventListener('click', () => this.targetAction('disconnect'));
-    q('.m-rtt-open').addEventListener('click', () => this.app.show('mcu_rtt'));
-    q('.m-scan-files').addEventListener('click', () => this.scanFiles());
-    q('.m-flash-go').addEventListener('click', () => this.startFlash());
-    q('.m-flash-abort').addEventListener('click', () => this.abortFlash());
-
-    q('.m-mrd32').addEventListener('click', () => this.memRead32());
-    q('.m-mwr32').addEventListener('click', () => this.memWrite32());
-    q('.m-mdump').addEventListener('click', () => this.memDump());
-
-    q('.m-ghi').addEventListener('click', () => this.gpioOp('set', true));
-    q('.m-glo').addEventListener('click', () => this.gpioOp('set', false));
-    q('.m-grd').addEventListener('click', () => this.gpioOp('get'));
-    q('.m-sgo').addEventListener('click', () => this.spiXfer());
-    q('.m-iscan').addEventListener('click', () => this.i2cScan());
-    q('.m-igo').addEventListener('click', () => this.i2cXfer());
-
-    this.bus.on('swd.job.step', (d) => this._logFlash(`step: ${JSON.stringify(d)}`));
-    this.bus.on('swd.job.done', (d) => this._logFlash(`DONE: ${JSON.stringify(d)}`));
-    this.bus.on('mcumgr.progress', (d) => this._logFlash(`BLE OTA: ${d.off}/${d.total} (${d.pct}%)`));
-    this.bus.on('mcumgr.done', (d) => this._logFlash(`BLE OTA DONE: ${JSON.stringify(d)}`));
+    this._sel.addEventListener('change', () => this._sync());
+    q('.mb-ref').addEventListener('click', () => this.refresh());
+    q('.mb-conn').addEventListener('click', () => this.connect());
+    q('.mb-rst').addEventListener('click', () => this.action('reset', { halt: false }));
+    q('.mb-halt').addEventListener('click', () => this.action('halt'));
+    q('.mb-res').addEventListener('click', () => this.action('resume'));
+    q('.mb-disc').addEventListener('click', () => this.action('disconnect'));
   }
 
-  onShow() { this.refresh(); this.scanFiles(); }
-  onConnect() { this.refresh(); }
-  dispose() { this.bus?.dispose?.(); }
-
-  showTab(name) {
-    this.tab = name;
-    for (const tb of this.el.querySelectorAll('.mcu-tab')) {
-      tb.setAttribute('aria-selected', String(tb.dataset.tab === name));
-    }
-    for (const pn of this.el.querySelectorAll('.mcu-panel')) {
-      pn.hidden = pn.dataset.panel !== name;
-    }
+  selected() {
+    return this.backends.find((b) => b.module === this._sel.value) || null;
   }
 
-  _logFlash(line) {
-    this._flog.textContent = `${this._flog.textContent}\n${line}`.slice(-12000);
-    this._flog.scrollTop = this._flog.scrollHeight;
-  }
-
-  _logMem(line) {
-    this._mlog.textContent = `${this._mlog.textContent}\n${line}`.slice(-12000);
-    this._mlog.scrollTop = this._mlog.scrollHeight;
-  }
-
-  _syncTransportFields() {
-    const bk = this.backends.find((b) => b.module === this._bkSel.value);
+  _sync() {
+    const bk = this.selected();
     const isBle = bk?.transport === 'ble';
     this._drv.hidden = isBle;
-    this._swclk.hidden = isBle;
-    this._swdio.hidden = isBle;
+    this._clk.hidden = isBle;
+    this._dio.hidden = isBle;
     this._khz.hidden = isBle;
     this._ble.hidden = !isBle;
-    this._renderCaps(bk);
-  }
-
-  _renderCaps(bk) {
     this._caps.replaceChildren();
-    if (!bk?.caps) return;
-    const all = ['swd', 'flash_tar', 'flash_bin', 'lfs', 'rtt', 'dci', 'ble_ota', 'mem', 'gpio', 'spi', 'i2c', 'riscv'];
-    const has = Array.isArray(bk.caps) ? new Set(bk.caps) : new Set(Object.keys(bk.caps).filter((k) => bk.caps[k]));
-    for (const k of all) {
-      const s = document.createElement('span');
-      s.className = `mcu-cap${has.has(k) ? ' on' : ''}`;
-      s.textContent = k;
-      this._caps.appendChild(s);
+    if (bk) {
+      const all = ['swd', 'flash_tar', 'flash_bin', 'lfs', 'rtt', 'dci', 'ble_ota', 'mem', 'gpio', 'spi', 'i2c', 'riscv'];
+      for (const k of all) {
+        const s = document.createElement('span');
+        s.className = `mcu-cap${hasCap(bk, k) ? ' on' : ''}`;
+        s.textContent = k;
+        this._caps.appendChild(s);
+      }
     }
+    this.onChange(bk, this.media);
   }
 
   async refresh() {
     if (!this.ws.connected) return;
     try {
       const r = await this.ws.call('mcu.backends');
-      this.backends = r.backends || [];
-      this.active = r.active || null;
-      const prev = this._bkSel.value;
-      this._bkSel.replaceChildren(...this.backends.map((b) => {
+      const all = r.backends || [];
+      this.backends = this.filterCap ? all.filter((b) => hasCap(b, this.filterCap)) : all;
+      this.media = r.media || {};
+      const prev = this._sel.value;
+      this._sel.replaceChildren(...this.backends.map((b) => {
         const o = document.createElement('option');
         o.value = b.module;
         o.textContent = `${b.family} (${b.module}: ${b.state})`;
         return o;
       }));
-      if (this.active && this.backends.some((b) => b.module === this.active)) {
-        this._bkSel.value = this.active;
-      } else if (prev && this.backends.some((b) => b.module === prev)) {
-        this._bkSel.value = prev;
+      if (r.active && this.backends.some((b) => b.module === r.active)) this._sel.value = r.active;
+      else if (prev && this.backends.some((b) => b.module === prev)) this._sel.value = prev;
+      else {
+        const inst = this.backends.find((b) => b.state === 'running' || b.state === 'installed');
+        if (inst) this._sel.value = inst.module;
       }
-      const m = r.media || {};
-      this._mediaNote.textContent = `LFS: ${m.lfs_ok ? fmtBytes(m.lfs_free) + ' free' : 'off'} · SD: ${m.sd_state || 'none'}`;
-      this._syncTransportFields();
-    } catch (e) {
-      this._logFlash(`mcu.backends failed: ${e.message}`);
-    }
+      this._sync();
+    } catch (e) { this.onLog(`mcu.backends failed: ${e.message}`); }
   }
 
-  async connectSelected() {
-    const mod = this._bkSel.value;
-    const bk = this.backends.find((b) => b.module === mod);
+  async connect() {
+    const bk = this.selected();
+    if (!bk) { this.onLog('No backend selected.'); return; }
     try {
-      const params = { action: 'connect', backend: mod };
-      if (bk?.transport === 'ble') {
+      const params = { action: 'connect', backend: bk.module };
+      if (bk.transport === 'ble') {
         const v = this._ble.value.trim();
         if (v.includes(':')) params.addr = v;
         else if (v) params.name = v;
       } else {
         params.driver = this._drv.value;
-        params.swclk = Number(this._swclk.value);
-        params.swdio = Number(this._swdio.value);
+        params.swclk = Number(this._clk.value);
+        params.swdio = Number(this._dio.value);
         params.freq_khz = Number(this._khz.value);
       }
       const r = await this.ws.call('mcu.target', params);
-      this._logFlash(`connected (${mod}): ${JSON.stringify(r)}`);
+      this.onLog(`Connected (${bk.module}): ${JSON.stringify(r)}`);
       await this.refresh();
-    } catch (e) {
-      this._logFlash(`connect failed: ${e.message}`);
-    }
+    } catch (e) { this.onLog(`Connect failed: ${e.message}`); }
   }
 
-  async targetAction(action, extra = {}) {
+  async action(act, extra = {}) {
     try {
-      const r = await this.ws.call('mcu.target', { action, ...extra });
-      this._logFlash(`${action}: ${JSON.stringify(r)}`);
+      const r = await this.ws.call('mcu.target', { action: act, ...extra });
+      this.onLog(`${act}: ${JSON.stringify(r)}`);
       await this.refresh();
-    } catch (e) {
-      this._logFlash(`${action} failed: ${e.message}`);
-    }
+    } catch (e) { this.onLog(`${act} failed: ${e.message}`); }
+  }
+}
+
+/* ---- Tab 1: MCU Flasher (pex://mcu-flasher) ------------------------------- */
+class McuFlasherTab {
+  constructor(el, ctx) {
+    ensureStyle();
+    this.ws = ctx.ws;
+    this.bus = ctx.bus;
+    this.el = el;
+    el.innerHTML = '<div class="mcu-pane"><div class="mf-head"></div><div class="mcu-body">'
+      + '<div class="mcu-sec"><h4>Select Image from SD Card or LittleFS (.tar bundle or .bin)</h4>'
+      + '<div class="mcu-row"><button type="button" class="pane-btn mf-scan">Scan SD &amp; LittleFS</button><span class="dim mf-media"></span></div>'
+      + '<div class="mcu-files mf-files"></div>'
+      + '<div class="mcu-row">'
+      + '<label>Path <input class="mf-path" type="text" placeholder="sd:/firmware.tar or lfs:/firmware.tar" style="width:280px"></label>'
+      + '<label>Addr (.bin) <input class="mf-addr" type="text" placeholder="auto (flash_base)" style="width:120px"></label>'
+      + '<label><input class="mf-ver" type="checkbox" checked> Verify</label>'
+      + '<label><input class="mf-rst" type="checkbox" checked> Reset</label>'
+      + '<label><input class="mf-tst" type="checkbox" checked> Test (BLE)</label>'
+      + '<button type="button" class="pane-btn mf-go">Flash Target</button>'
+      + '<button type="button" class="pane-btn mf-abort">Abort</button>'
+      + '</div>'
+      + '<div class="mcu-prog"><div class="mf-bar"></div></div>'
+      + '<pre class="mcu-log mf-log">Select a backend and image to flash.</pre>'
+      + '</div></div></div>';
+
+    const q = (s) => el.querySelector(s);
+    this._media = q('.mf-media');
+    this._files = q('.mf-files');
+    this._path = q('.mf-path');
+    this._addr = q('.mf-addr');
+    this._bar = q('.mf-bar');
+    this._log = q('.mf-log');
+    this.bar = new BackendBar(q('.mf-head'), this.ws, {
+      filterCap: 'flash_bin',
+      onLog: (m) => this.log(m),
+      onChange: (bk, med) => {
+        this._media.textContent = `LFS: ${med.lfs_ok ? fmtBytes(med.lfs_free) + ' free' : 'off'} · SD: ${med.sd_state || 'none'}`;
+        if (bk?.flash_base != null && bk.transport !== 'ble') {
+          this._addr.placeholder = `0x${(bk.flash_base >>> 0).toString(16)}`;
+        }
+      },
+    });
+    q('.mf-scan').addEventListener('click', () => this.scanFiles());
+    q('.mf-go').addEventListener('click', () => this.startFlash());
+    q('.mf-abort').addEventListener('click', () => this.abortFlash());
+
+    this.bus.on('swd.job.step', (d) => {
+      this.log(`step: ${JSON.stringify(d)}`);
+      if (d.total > 0) this._bar.style.width = `${Math.min(100, Math.round((100 * (d.step || 0)) / d.total))}%`;
+    });
+    this.bus.on('swd.job.done', (d) => {
+      this._bar.style.width = d.rc === 0 || d.ok ? '100%' : '0%';
+      this.log(`DONE: ${JSON.stringify(d)}`);
+    });
+    this.bus.on('mcumgr.progress', (d) => {
+      this._bar.style.width = `${Math.min(100, Number(d.pct) || 0)}%`;
+    });
+    this.bus.on('mcumgr.done', (d) => {
+      this._bar.style.width = d.rc === 0 ? '100%' : '0%';
+      this.log(`BLE OTA DONE: ${JSON.stringify(d)}`);
+    });
+  }
+
+  onShow() { this.bar.refresh(); this.scanFiles(); }
+  dispose() { this.bus?.dispose?.(); }
+
+  log(line) {
+    this._log.textContent = `${this._log.textContent}\n${line}`.slice(-16000);
+    this._log.scrollTop = this._log.scrollHeight;
   }
 
   async scanFiles() {
     const found = [];
     await listVolumeImages('sd:/', '/api/sd/files/', found);
     await listVolumeImages('lfs:/', '/api/fs/', found);
-    this.files = found;
-    this._filesEl.replaceChildren();
+    this._files.replaceChildren();
     if (!found.length) {
-      const d = document.createElement('div');
-      d.className = 'dim';
-      d.style.padding = '6px 8px';
-      d.textContent = 'No .tar or .bin images found on SD or LittleFS (enter a path below).';
-      this._filesEl.appendChild(d);
+      this._files.innerHTML = '<div class="dim" style="padding:6px 8px">No .tar or .bin files found on SD or LittleFS.</div>';
       return;
     }
     for (const f of found) {
       const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'mcu-file';
+      b.type = 'button'; b.className = 'mcu-file';
       b.innerHTML = `<span>${f.path}</span><span class="dim">${fmtBytes(f.size)}</span>`;
       b.addEventListener('click', () => {
-        this._fpath.value = f.path;
-        for (const x of this._filesEl.querySelectorAll('.mcu-file')) x.classList.toggle('sel', x === b);
+        this._path.value = f.path;
+        for (const x of this._files.querySelectorAll('.mcu-file')) x.classList.toggle('sel', x === b);
       });
-      this._filesEl.appendChild(b);
+      this._files.appendChild(b);
     }
   }
 
   async startFlash() {
-    const path = this._fpath.value.trim();
-    if (!path) { this._logFlash('Enter or select a .tar or .bin path first.'); return; }
+    const path = this._path.value.trim();
+    if (!path) { this.log('Select or enter a .tar or .bin path first.'); return; }
+    const bk = this.bar.selected();
+    this._bar.style.width = '2%';
     const params = {
       action: 'start',
       path,
-      verify: this._fverify.checked,
-      reset: this._freset.checked,
+      verify: this.el.querySelector('.mf-ver').checked,
+      reset: this.el.querySelector('.mf-rst').checked,
+      test: this.el.querySelector('.mf-tst').checked,
     };
-    const addr = this._faddr.value.trim();
+    if (bk) params.backend = bk.module;
+    const addr = this._addr.value.trim();
     if (addr) params.addr = addr;
     try {
       const r = await this.ws.call('mcu.flash', params);
-      this._logFlash(`flash started (${path}): ${JSON.stringify(r)}`);
-    } catch (e) {
-      this._logFlash(`flash failed: ${e.message}`);
-    }
+      this.log(`Flash started (${bk?.module || 'active'} <- ${path}): ${JSON.stringify(r)}`);
+    } catch (e) { this.log(`Flash failed: ${e.message}`); }
   }
 
   async abortFlash() {
-    try {
-      const r = await this.ws.call('mcu.flash', { action: 'abort' });
-      this._logFlash(`abort: ${JSON.stringify(r)}`);
-    } catch (e) {
-      this._logFlash(`abort failed: ${e.message}`);
-    }
-  }
-
-  async memRead32() {
-    const addr = this.el.querySelector('.m-maddr').value.trim();
-    try {
-      const r = await this.ws.call('mcu.mem', { action: 'read32', addr });
-      this.el.querySelector('.m-mval').value = r.hex || '';
-      this._logMem(`RD32 ${addr} -> ${r.hex} (${r.val})`);
-    } catch (e) { this._logMem(`RD32 error: ${e.message}`); }
-  }
-
-  async memWrite32() {
-    const addr = this.el.querySelector('.m-maddr').value.trim();
-    const val = this.el.querySelector('.m-mval').value.trim();
-    try {
-      const r = await this.ws.call('mcu.mem', { action: 'write32', addr, val });
-      this._logMem(`WR32 ${addr} = ${val} -> ${JSON.stringify(r)}`);
-    } catch (e) { this._logMem(`WR32 error: ${e.message}`); }
-  }
-
-  async memDump() {
-    const addr = this.el.querySelector('.m-maddr').value.trim();
-    const len = Number(this.el.querySelector('.m-mlen').value) || 64;
-    try {
-      const r = await this.ws.call('mcu.mem', { action: 'read', addr, len });
-      this._logMem(`DUMP ${addr} (${len} B): ${r.hex || JSON.stringify(r)}`);
-    } catch (e) { this._logMem(`DUMP error: ${e.message}`); }
-  }
-
-  async gpioOp(op, value) {
-    const pin = this.el.querySelector('.m-gpin').value.trim();
-    const pull = this.el.querySelector('.m-gpull').value;
-    const out = this.el.querySelector('.m-gout');
-    try {
-      const params = { kind: 'gpio', op, pin };
-      if (op === 'set') params.value = !!value;
-      else params.pull = pull;
-      const r = await this.ws.call('mcu.io', params);
-      out.textContent = JSON.stringify(r);
-    } catch (e) { out.textContent = `error: ${e.message}`; }
-  }
-
-  async spiXfer() {
-    const q = (s) => this.el.querySelector(s).value.trim();
-    const out = this.el.querySelector('.m-sout');
-    try {
-      const r = await this.ws.call('mcu.io', {
-        kind: 'spi', op: 'xfer',
-        sck: q('.m-ssck'), mosi: q('.m-smosi'), miso: q('.m-smiso'), cs: q('.m-scs'),
-        mode: Number(q('.m-smode')), value: q('.m-stx'),
-      });
-      out.textContent = `RX: ${r.rx} (${r.target})`;
-    } catch (e) { out.textContent = `error: ${e.message}`; }
-  }
-
-  async i2cScan() {
-    const q = (s) => this.el.querySelector(s).value.trim();
-    const out = this.el.querySelector('.m-iout');
-    try {
-      const r = await this.ws.call('mcu.io', { kind: 'i2c', op: 'scan', sda: q('.m-isda'), scl: q('.m-iscl') });
-      out.textContent = `Found (${r.target}): ${(r.found || []).join(', ') || 'none'}`;
-    } catch (e) { out.textContent = `error: ${e.message}`; }
-  }
-
-  async i2cXfer() {
-    const q = (s) => this.el.querySelector(s).value.trim();
-    const out = this.el.querySelector('.m-iout');
-    try {
-      const r = await this.ws.call('mcu.io', {
-        kind: 'i2c', op: 'xfer',
-        sda: q('.m-isda'), scl: q('.m-iscl'), addr: q('.m-iaddr'),
-        tx: q('.m-itx'), rx_len: Number(q('.m-irx')) || 0,
-      });
-      out.textContent = `RX: ${r.rx} (${r.target})`;
-    } catch (e) { out.textContent = `error: ${e.message}`; }
+    try { this.log(`Abort: ${JSON.stringify(await this.ws.call('mcu.flash', { action: 'abort' }))}`); }
+    catch (e) { this.log(`Abort failed: ${e.message}`); }
   }
 }
 
-/* ---- Standardized SEGGER RTT Session Window ------------------------------- */
-class McuRttWindow {
+/* ---- Tab 2: Standardized RTT Console (pex://mcu-rtt) ---------------------- */
+class McuRttTab {
   constructor(el, ctx) {
     ensureStyle();
     this.ws = ctx.ws;
     this.bus = ctx.bus;
     this.el = el;
+    this._dec = new TextDecoder('utf-8', { fatal: false });
+    this._hist = [];
+    this._hix = -1;
+
     el.innerHTML = `
       <div class="mcu-pane">
+        <div class="mr-head"></div>
         <div class="mcu-bar">
-          <button type="button" class="pane-btn r-start">Start RTT</button>
-          <button type="button" class="pane-btn r-stop">Stop</button>
-          <button type="button" class="pane-btn r-clear">Clear</button>
-          <label class="dim">ch_mask <input class="r-mask" type="number" value="3" min="1" max="15" style="width:46px"></label>
-          <label class="dim">poll_ms <input class="r-poll" type="number" value="5" min="1" max="100" style="width:52px"></label>
-          <span class="r-status dim"></span>
+          <button type="button" class="pane-btn mr-start">Start RTT</button>
+          <button type="button" class="pane-btn mr-stop">Stop</button>
+          <button type="button" class="pane-btn mr-clear">Clear</button>
+          <button type="button" class="pane-btn mr-copy">Copy</button>
+          <label class="dim">ch_mask <input class="mr-mask" type="number" value="3" min="1" max="15" style="width:46px"></label>
+          <label class="dim">poll_ms <input class="mr-poll" type="number" value="5" min="1" max="100" style="width:52px"></label>
+          <label class="dim">RAM override <input class="mr-ram" type="text" placeholder="auto" style="width:92px"></label>
+          <label class="dim">Len <input class="mr-len" type="text" placeholder="auto" style="width:74px"></label>
+          <span class="mr-status dim"></span>
         </div>
         <pre class="mcu-rtt-out"></pre>
         <form class="mcu-rtt-in">
-          <input class="r-cmd" type="text" placeholder="Type RTT command (e.g. kernel version) and press Enter">
+          <input class="mr-cmd" type="text" placeholder="Send command to RTT ch0 (Up/Down for history)">
           <button type="submit" class="pane-btn">Send</button>
         </form>
       </div>`;
-    this._out = el.querySelector('.mcu-rtt-out');
-    this._st = el.querySelector('.r-status');
-    this._cmd = el.querySelector('.r-cmd');
-    this._dec = new TextDecoder('utf-8', { fatal: false });
 
-    el.querySelector('.r-start').addEventListener('click', () => this.start());
-    el.querySelector('.r-stop').addEventListener('click', () => this.stop());
-    el.querySelector('.r-clear').addEventListener('click', () => { this._out.textContent = ''; });
-    el.querySelector('.mcu-rtt-in').addEventListener('submit', (e) => { e.preventDefault(); this.send(); });
+    const q = (s) => el.querySelector(s);
+    this._out = q('.mcu-rtt-out');
+    this._st = q('.mr-status');
+    this._cmd = q('.mr-cmd');
+    this.bar = new BackendBar(q('.mr-head'), this.ws, {
+      filterCap: 'rtt',
+      onLog: (m) => { this._st.textContent = m; },
+      onChange: (bk) => {
+        if (bk?.ram_base != null) {
+          q('.mr-ram').placeholder = `0x${(bk.ram_base >>> 0).toString(16)}`;
+          q('.mr-len').placeholder = `${bk.ram_size}`;
+        }
+      },
+    });
+    q('.mr-start').addEventListener('click', () => this.start());
+    q('.mr-stop').addEventListener('click', () => this.stop());
+    q('.mr-clear').addEventListener('click', () => { this._out.textContent = ''; });
+    q('.mr-copy').addEventListener('click', () => navigator.clipboard?.writeText?.(this._out.textContent));
+    q('.mcu-rtt-in').addEventListener('submit', (e) => { e.preventDefault(); this.send(); });
+    this._cmd.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowUp' && this._hist.length) {
+        e.preventDefault();
+        this._hix = Math.min(this._hist.length - 1, this._hix + 1);
+        this._cmd.value = this._hist[this._hist.length - 1 - this._hix];
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        this._hix = Math.max(-1, this._hix - 1);
+        this._cmd.value = this._hix < 0 ? '' : this._hist[this._hist.length - 1 - this._hix];
+      }
+    });
 
     this.bus.on('swd.rtt.attached', (d) => {
       this._st.textContent = `attached @ 0x${(Number(d.addr) >>> 0).toString(16)} (${d.up} up / ${d.down} down)`;
@@ -525,109 +434,327 @@ class McuRttWindow {
     });
   }
 
+  onShow() { this.bar.refresh(); }
   dispose() { this.bus?.dispose?.(); }
 
-  _append(text) {
-    this._out.textContent = (this._out.textContent + text).slice(-32000);
+  _append(txt) {
+    this._out.textContent = (this._out.textContent + txt).slice(-48000);
     this._out.scrollTop = this._out.scrollHeight;
   }
 
   async start() {
+    const q = (s) => this.el.querySelector(s);
+    const params = {
+      action: 'start',
+      ch_mask: Number(q('.mr-mask').value) || 3,
+      poll_ms: Number(q('.mr-poll').value) || 5,
+      ws_emit: true,
+    };
+    const ram = q('.mr-ram').value.trim();
+    const len = q('.mr-len').value.trim();
+    if (ram) params.scan_start = ram;
+    if (len) params.scan_len = Number(len);
     try {
-      const r = await this.ws.call('mcu.rtt', {
-        action: 'start',
-        ch_mask: Number(this.el.querySelector('.r-mask').value) || 3,
-        poll_ms: Number(this.el.querySelector('.r-poll').value) || 5,
-        ws_emit: true,
-      });
-      this._st.textContent = r.attached ? `attached @ 0x${(r.cb_addr >>> 0).toString(16)}` : 'scanning SRAM for SEGGER RTT…';
-    } catch (e) {
-      this._st.textContent = `RTT start failed: ${e.message}`;
-    }
+      const r = await this.ws.call('mcu.rtt', params);
+      this._st.textContent = r.attached
+        ? `attached @ 0x${(r.cb_addr >>> 0).toString(16)}`
+        : 'scanning target SRAM for SEGGER RTT…';
+    } catch (e) { this._st.textContent = `RTT start failed: ${e.message}`; }
   }
 
   async stop() {
-    try {
-      await this.ws.call('mcu.rtt', { action: 'stop' });
-      this._st.textContent = 'stopped';
-    } catch (e) {
-      this._st.textContent = `RTT stop failed: ${e.message}`;
-    }
+    try { await this.ws.call('mcu.rtt', { action: 'stop' }); this._st.textContent = 'stopped'; }
+    catch (e) { this._st.textContent = `RTT stop failed: ${e.message}`; }
   }
 
   async send() {
     const line = this._cmd.value;
     this._cmd.value = '';
-    try {
-      await this.ws.call('mcu.rtt', { action: 'write', ch: 0, data: `${line}\r\n` });
-    } catch (e) {
-      this._append(`\n[RTT write error: ${e.message}]\n`);
-    }
+    if (line.trim()) { this._hist.push(line); this._hix = -1; }
+    try { await this.ws.call('mcu.rtt', { action: 'write', ch: 0, data: `${line}\r\n` }); }
+    catch (e) { this._append(`\n[RTT write error: ${e.message}]\n`); }
   }
 }
 
-/* ---- PEX UI Entry Points -------------------------------------------------- */
+/* ---- Tab 3: Arbitrary Address Space Memory Inspector (pex://mcu-memory) --- */
+class McuMemoryTab {
+  constructor(el, ctx) {
+    ensureStyle();
+    this.ws = ctx.ws;
+    this.el = el;
+    this._curVal = 0;
+
+    el.innerHTML = `
+      <div class="mcu-pane">
+        <div class="mm-head"></div>
+        <div class="mcu-body">
+          <div class="mcu-sec">
+            <h4>Quick Regions</h4>
+            <div class="mcu-row mm-regions"></div>
+          </div>
+          <div class="mcu-sec">
+            <h4>32-bit Word Read / Write &amp; Interactive Bitfield</h4>
+            <div class="mcu-row">
+              <label>Address <input class="mm-addr" type="text" value="0x20000000" style="width:116px"></label>
+              <label>Value <input class="mm-val" type="text" value="0x00000000" style="width:116px"></label>
+              <button type="button" class="pane-btn mm-rd32">Read32</button>
+              <button type="button" class="pane-btn mm-wr32">Write32</button>
+              <span class="dim mm-dec"></span>
+            </div>
+            <div class="mcu-bits mm-bits"></div>
+          </div>
+          <div class="mcu-sec" style="flex:1 1 auto">
+            <h4>Arbitrary Block Read (Hex + ASCII) &amp; Write</h4>
+            <div class="mcu-row">
+              <label>Start Addr <input class="mm-baddr" type="text" value="0x20000000" style="width:116px"></label>
+              <label>Length <input class="mm-blen" type="number" value="64" min="4" max="256" step="4" style="width:66px"></label>
+              <button type="button" class="pane-btn mm-dump">Read Block</button>
+              <label>Write Hex <input class="mm-bhex" type="text" placeholder="deadbeef..." style="width:180px"></label>
+              <button type="button" class="pane-btn mm-bwr">Write Block</button>
+            </div>
+            <pre class="mcu-log mm-log">Enter any target address to inspect or modify memory / registers.</pre>
+          </div>
+        </div>
+      </div>`;
+
+    const q = (s) => el.querySelector(s);
+    this._addr = q('.mm-addr');
+    this._val = q('.mm-val');
+    this._dec = q('.mm-dec');
+    this._bits = q('.mm-bits');
+    this._baddr = q('.mm-baddr');
+    this._blen = q('.mm-blen');
+    this._bhex = q('.mm-bhex');
+    this._log = q('.mm-log');
+    this._regions = q('.mm-regions');
+
+    this.bar = new BackendBar(q('.mm-head'), this.ws, {
+      filterCap: 'mem',
+      onLog: (m) => this.log(m),
+      onChange: (bk) => this._renderRegions(bk),
+    });
+    q('.mm-rd32').addEventListener('click', () => this.read32());
+    q('.mm-wr32').addEventListener('click', () => this.write32());
+    q('.mm-dump').addEventListener('click', () => this.readBlock());
+    q('.mm-bwr').addEventListener('click', () => this.writeBlock());
+    this._val.addEventListener('input', () => {
+      const v = parseNum(this._val.value);
+      if (Number.isFinite(v)) this._renderBits(v >>> 0);
+    });
+    this._renderBits(0);
+  }
+
+  onShow() { this.bar.refresh(); }
+
+  log(line) {
+    this._log.textContent = `${this._log.textContent}\n${line}`.slice(-24000);
+    this._log.scrollTop = this._log.scrollHeight;
+  }
+
+  _renderRegions(bk) {
+    const list = TARGET_REGIONS[bk?.family] || [['SRAM', '0x20000000'], ['Flash', '0x00000000']];
+    this._regions.replaceChildren(...list.map(([label, addr]) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'pane-btn';
+      b.textContent = `${label} (${addr})`;
+      b.addEventListener('click', () => { this._addr.value = addr; this._baddr.value = addr; });
+      return b;
+    }));
+  }
+
+  _renderBits(val) {
+    this._curVal = val >>> 0;
+    this._dec.textContent = `dec ${this._curVal}`;
+    const kids = [];
+    for (let bit = 31; bit >= 0; bit--) {
+      const on = ((this._curVal >>> bit) & 1) !== 0;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `mcu-bit${on ? ' on' : ''}`;
+      b.title = `Toggle bit ${bit}`;
+      b.innerHTML = `<span>${bit}</span><b>${on ? '1' : '0'}</b>`;
+      b.addEventListener('click', () => {
+        const next = (this._curVal ^ (1 << bit)) >>> 0;
+        this._val.value = `0x${next.toString(16).padStart(8, '0')}`;
+        this._renderBits(next);
+      });
+      kids.push(b);
+    }
+    this._bits.replaceChildren(...kids);
+  }
+
+  async read32() {
+    const addr = this._addr.value.trim();
+    try {
+      const r = await this.ws.call('mcu.mem', { action: 'read32', addr });
+      const v = (Number(r.val) >>> 0);
+      this._val.value = r.hex || `0x${v.toString(16).padStart(8, '0')}`;
+      this._renderBits(v);
+      this.log(`RD32 ${addr} -> ${this._val.value} (${v})`);
+    } catch (e) { this.log(`RD32 error: ${e.message}`); }
+  }
+
+  async write32() {
+    const addr = this._addr.value.trim();
+    const val = this._val.value.trim();
+    try {
+      const r = await this.ws.call('mcu.mem', { action: 'write32', addr, val });
+      this.log(`WR32 ${addr} = ${val} -> ${JSON.stringify(r)}`);
+    } catch (e) { this.log(`WR32 error: ${e.message}`); }
+  }
+
+  async readBlock() {
+    const addrStr = this._baddr.value.trim();
+    const base = parseNum(addrStr);
+    const len = Number(this._blen.value) || 64;
+    try {
+      const r = await this.ws.call('mcu.mem', { action: 'read', addr: addrStr, len });
+      this.log(`\n--- DUMP ${addrStr} (${len} B) ---\n${formatHexDump(Number.isFinite(base) ? base : 0, r.hex || '')}`);
+    } catch (e) { this.log(`Block read error: ${e.message}`); }
+  }
+
+  async writeBlock() {
+    const addr = this._baddr.value.trim();
+    const hex = this._bhex.value.trim().replace(/\s+/g, '');
+    if (!hex) { this.log('Enter hex bytes to write.'); return; }
+    try {
+      const r = await this.ws.call('mcu.mem', { action: 'write', addr, hex });
+      this.log(`WRBLK ${addr} (${hex.length / 2} B) -> ${JSON.stringify(r)}`);
+    } catch (e) { this.log(`Block write error: ${e.message}`); }
+  }
+}
+
+/* ---- Tab 4: Target GPIO / SPI / I2C Peripherals (pex://mcu-io) ------------ */
+class McuIoTab {
+  constructor(el, ctx) {
+    ensureStyle();
+    this.ws = ctx.ws;
+    this.el = el;
+    el.innerHTML = `
+      <div class="mcu-pane">
+        <div class="mio-head"></div>
+        <div class="mcu-body">
+          <div class="mcu-sec">
+            <h4>Target GPIO (PA07, GP17, or numeric index — also via gpio.set/get target:"mcu")</h4>
+            <div class="mcu-row">
+              <label>Pin <input class="g-pin" type="text" value="PA07" style="width:74px"></label>
+              <label>Pull <select class="g-pull"><option value="none">none</option><option value="up">up</option><option value="down">down</option></select></label>
+              <button type="button" class="pane-btn g-hi">Set High</button>
+              <button type="button" class="pane-btn g-lo">Set Low</button>
+              <button type="button" class="pane-btn g-rd">Read</button>
+              <span class="g-out dim"></span>
+            </div>
+          </div>
+          <div class="mcu-sec">
+            <h4>Target SPI Master (also via spi.xfer target:"mcu")</h4>
+            <div class="mcu-row">
+              <label>SCK <input class="s-sck" type="text" value="2" style="width:52px"></label>
+              <label>MOSI <input class="s-mosi" type="text" value="3" style="width:52px"></label>
+              <label>MISO <input class="s-miso" type="text" value="4" style="width:52px"></label>
+              <label>CS <input class="s-cs" type="text" value="5" style="width:52px"></label>
+              <label>Mode <select class="s-mode"><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
+              <label>TX hex <input class="s-tx" type="text" value="9f000000" style="width:120px"></label>
+              <button type="button" class="pane-btn s-go">Transfer</button>
+            </div>
+            <div class="s-out dim"></div>
+          </div>
+          <div class="mcu-sec">
+            <h4>Target I2C Master (also via i2c.scan / i2c.xfer target:"mcu")</h4>
+            <div class="mcu-row">
+              <label>SDA <input class="i-sda" type="text" value="4" style="width:52px"></label>
+              <label>SCL <input class="i-scl" type="text" value="5" style="width:52px"></label>
+              <button type="button" class="pane-btn i-scan">Scan Bus</button>
+              <label>Addr <input class="i-addr" type="text" value="0x3c" style="width:60px"></label>
+              <label>TX hex <input class="i-tx" type="text" value="00" style="width:90px"></label>
+              <label>RX len <input class="i-rx" type="number" value="1" min="0" max="64" style="width:52px"></label>
+              <button type="button" class="pane-btn i-go">Transfer</button>
+            </div>
+            <div class="i-out dim"></div>
+          </div>
+        </div>
+      </div>`;
+    const q = (s) => el.querySelector(s);
+    this.bar = new BackendBar(q('.mio-head'), this.ws, { filterCap: 'gpio', onLog: (m) => { q('.g-out').textContent = m; } });
+    q('.g-hi').addEventListener('click', () => this._gpio('set', true));
+    q('.g-lo').addEventListener('click', () => this._gpio('set', false));
+    q('.g-rd').addEventListener('click', () => this._gpio('get'));
+    q('.s-go').addEventListener('click', () => this._spi());
+    q('.i-scan').addEventListener('click', () => this._i2cScan());
+    q('.i-go').addEventListener('click', () => this._i2cXfer());
+  }
+
+  onShow() { this.bar.refresh(); }
+
+  async _gpio(op, val) {
+    const q = (s) => this.el.querySelector(s);
+    try {
+      const p = { kind: 'gpio', op, pin: q('.g-pin').value.trim() };
+      if (op === 'set') p.value = !!val;
+      else p.pull = q('.g-pull').value;
+      q('.g-out').textContent = JSON.stringify(await this.ws.call('mcu.io', p));
+    } catch (e) { q('.g-out').textContent = `error: ${e.message}`; }
+  }
+
+  async _spi() {
+    const q = (s) => this.el.querySelector(s);
+    try {
+      const r = await this.ws.call('mcu.io', {
+        kind: 'spi', op: 'xfer',
+        sck: q('.s-sck').value.trim(), mosi: q('.s-mosi').value.trim(),
+        miso: q('.s-miso').value.trim(), cs: q('.s-cs').value.trim(),
+        mode: Number(q('.s-mode').value), value: q('.s-tx').value.trim(),
+      });
+      q('.s-out').textContent = `RX: ${r.rx} (${r.target})`;
+    } catch (e) { q('.s-out').textContent = `error: ${e.message}`; }
+  }
+
+  async _i2cScan() {
+    const q = (s) => this.el.querySelector(s);
+    try {
+      const r = await this.ws.call('mcu.io', { kind: 'i2c', op: 'scan', sda: q('.i-sda').value.trim(), scl: q('.i-scl').value.trim() });
+      q('.i-out').textContent = `Found (${r.target}): ${(r.found || []).join(', ') || 'none'}`;
+    } catch (e) { q('.i-out').textContent = `error: ${e.message}`; }
+  }
+
+  async _i2cXfer() {
+    const q = (s) => this.el.querySelector(s);
+    try {
+      const r = await this.ws.call('mcu.io', {
+        kind: 'i2c', op: 'xfer',
+        sda: q('.i-sda').value.trim(), scl: q('.i-scl').value.trim(),
+        addr: q('.i-addr').value.trim(), tx: q('.i-tx').value.trim(), rx_len: Number(q('.i-rx').value) || 0,
+      });
+      q('.i-out').textContent = `RX: ${r.rx} (${r.target})`;
+    } catch (e) { q('.i-out').textContent = `error: ${e.message}`; }
+  }
+}
+
+/* ---- PEX UI Registration -------------------------------------------------- */
 export function register(app) {
   ensureStyle();
-  app.addWindow('mcu_commander', { title: 'MCU Commander', group: 'Tools', short: 'MCU' }, McuCommanderWindow);
-  app.addWindow('mcu_rtt', { title: 'RTT Session', group: 'Tools', short: 'RTT' }, McuRttWindow);
+  app.registerEditorTab?.(TABS.flasher, { title: 'MCU Flasher', create: (el, ctx) => new McuFlasherTab(el, ctx) });
+  app.registerEditorTab?.(TABS.rtt,     { title: 'RTT Console', create: (el, ctx) => new McuRttTab(el, ctx) });
+  app.registerEditorTab?.(TABS.memory,  { title: 'Memory Inspector', create: (el, ctx) => new McuMemoryTab(el, ctx) });
+  app.registerEditorTab?.(TABS.io,      { title: 'Target Peripherals', create: (el, ctx) => new McuIoTab(el, ctx) });
 
-  const openCmd = (tab) => {
-    app.show('mcu_commander');
-    const win = app.windows?.get?.('mcu_commander')?.win;
-    if (tab && win?.showTab) win.showTab(tab);
-    return win;
-  };
-
-  app.registerEditorMenu?.({
-    id: 'mcu',
-    label: 'MCU',
-    title: 'MCU Commander: Flasher, RTT Session, Target control, Memory & Peripherals',
-    items: [
-      { act: 'flasher', label: 'MCU Flasher…', icon: 'upload' },
-      { act: 'rtt', label: 'RTT Session…', icon: 'run' },
-      '-',
-      {
-        sub: 'target',
-        label: 'Target',
-        items: [
-          { act: 'connect', label: 'Select / Connect Backend…' },
-          { act: 'status', label: 'Probe / Capabilities' },
-          '-',
-          { act: 'reset', label: 'Reset Target' },
-          { act: 'halt', label: 'Halt CPU' },
-          { act: 'resume', label: 'Resume CPU' },
-          { act: 'disconnect', label: 'Disconnect' },
-        ],
-      },
-      {
-        sub: 'periph',
-        label: 'Peripherals & Memory',
-        items: [
-          { act: 'mem', label: 'Memory Inspector…' },
-          { act: 'io', label: 'Target GPIO / SPI / I2C…' },
-        ],
-      },
-    ],
-    onAction(act) {
-      switch (act) {
-        case 'flasher': openCmd('flash'); break;
-        case 'rtt': app.show('mcu_rtt'); break;
-        case 'connect': openCmd('flash')?.connectSelected?.(); break;
-        case 'status': openCmd('flash')?.targetAction?.('status'); break;
-        case 'reset': openCmd('flash')?.targetAction?.('reset', { halt: false }); break;
-        case 'halt': openCmd('flash')?.targetAction?.('halt'); break;
-        case 'resume': openCmd('flash')?.targetAction?.('resume'); break;
-        case 'disconnect': openCmd('flash')?.targetAction?.('disconnect'); break;
-        case 'mem': openCmd('mem'); break;
-        case 'io': openCmd('io'); break;
-        default: break;
-      }
+  app.registerPexMenuItems?.('mcu_commander', [
+    {
+      sub: 'mcu-tools',
+      label: 'MCU Commander',
+      open: true,
+      items: [
+        { act: 'flasher', label: 'MCU Flasher…', icon: 'upload' },
+        { act: 'rtt',     label: 'RTT Console…', icon: 'run' },
+        { act: 'memory',  label: 'Memory Inspector…' },
+        { act: 'io',      label: 'Target GPIO / SPI / I2C…' },
+      ],
     },
+  ], (act) => {
+    if (TABS[act]) app.openEditorTab?.(TABS[act]);
   });
 }
 
 export function unregister(app) {
-  app.unregisterEditorMenu?.('mcu');
-  app.removeWindow?.('mcu_rtt');
+  app.unregisterPexMenuItems?.('mcu_commander');
+  for (const path of Object.values(TABS)) app.unregisterEditorTab?.(path);
 }

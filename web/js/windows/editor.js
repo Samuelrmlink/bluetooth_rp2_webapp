@@ -51,7 +51,7 @@ import { readChunks, writeChunks } from '../xfer/wsfile.js';
 import { JobList } from '../editor/joblist.js';
 import { archivePlan, pruneCovered } from '../editor/archive.js';
 import {
-  MENUS, ZONES, menuBarHtml, menusHtml, dynamicMenuButtonHtml, dynamicMenuHtml,
+  MENUS, ZONES, menuBarHtml, menusHtml, renderMenuItemsHtml, dynamicMenuButtonHtml, dynamicMenuHtml,
   setItem, tidySeparators, selectionItems, selectionLabel,
   barLayout, sameLayout, barButtonHtml, setBarButton, actionOf,
 } from '../editor/menus.js';
@@ -175,6 +175,8 @@ export class EditorWindow {
     this._sArena = q('.ed-s-arena');
     this._menus = new Map([...el.querySelectorAll('.ed-menu')].map((m) => [m.dataset.for, m]));
     this._dynMenus = new Map();     // id -> { spec, btn, menu }
+    this._pexExtMenus = new Map();  // ownerId -> { items, onAction, el }
+    this._vtabs = new Map();        // path ('pex://...') -> { title, create, el, inst }
     this._upload = q('.ed-upload-input');
     this._tarInput = q('.ed-tar-input');
 
@@ -295,6 +297,7 @@ export class EditorWindow {
     }
     for (const menu of this._menus.values()) {
       menu.addEventListener('click', (e) => {
+        if (e.target.closest('.ed-pex-ext')) return;
         const b = e.target.closest('[data-act]');
         if (!b || b.disabled) return;
         this.app.popover.close();
@@ -323,11 +326,23 @@ export class EditorWindow {
         this.app.setPref('edBar', sameLayout(layout, barLayout(null)) ? null : layout);
         this._layoutBar();
     for (const spec of this.app._editorMenus?.values?.() || []) this.registerMenu(spec);
+    for (const [ownerId, entry] of this.app._pexMenuItems?.entries?.() || []) {
+      this.registerPexMenuItems(ownerId, entry.items, entry.onAction);
+    }
+    for (const [path, spec] of this.app._editorTabs?.entries?.() || []) {
+      this.registerVirtualTab(path, spec);
+    }
       },
       icon,
     });
     this._layoutBar();
     for (const spec of this.app._editorMenus?.values?.() || []) this.registerMenu(spec);
+    for (const [ownerId, entry] of this.app._pexMenuItems?.entries?.() || []) {
+      this.registerPexMenuItems(ownerId, entry.items, entry.onAction);
+    }
+    for (const [path, spec] of this.app._editorTabs?.entries?.() || []) {
+      this.registerVirtualTab(path, spec);
+    }
 
     this._applySidebar(this.app.prefs.sidebar);
     this._barLive = true;
@@ -479,6 +494,10 @@ export class EditorWindow {
       onStart: (name) => this._pexStart(name),
       onStop: (name) => this._pexStop(name),
     });
+    v.vtabHost = document.createElement('div');
+    v.vtabHost.className = 'ed-vtab-host';
+    v.vtabHost.hidden = true;
+    surface.appendChild(v.vtabHost);
     v.core.readOnly = true;
     const ta = v.core.ta;
     // Whichever half is touched or focused is the one keys and toolbar act on.
@@ -770,8 +789,11 @@ export class EditorWindow {
     if (!v) return;
     const p = this.tabs.activePath(gi);
     if (v.shown === p && !force) return;
-    if (v.shown && v.shown !== p && v.shown !== PEX_PART && g.tabs.includes(v.shown) && this.buffers.has(v.shown)) {
+    if (v.shown && v.shown !== p && !this._isVirtual(v.shown) && g.tabs.includes(v.shown) && this.buffers.has(v.shown)) {
       v.saved.set(v.shown, v.core.saveView());
+    }
+    if (v.shown && v.shown !== p && this._vtabs?.has(v.shown)) {
+      this._vtabs.get(v.shown).inst?.onHide?.();
     }
     v.shown = p;
     // A fresh vim state, but the last search survives a change of file, as in vim.
@@ -780,6 +802,7 @@ export class EditorWindow {
     v.painted = null;
     v.ins = null;
     if (p === PEX_PART) {
+      v.vtabHost.hidden = true;
       v.core.scroll.hidden = true;
       v.preview.hide();
       v.core.setFind(null);
@@ -787,6 +810,24 @@ export class EditorWindow {
       this._paintPartition();
       return;
     }
+    if (p && this._vtabs?.has(p)) {
+      v.part.hide();
+      v.preview.hide();
+      v.core.scroll.hidden = true;
+      v.core.setFind(null);
+      const vt = this._vtabs.get(p);
+      if (!vt.el) {
+        vt.el = document.createElement('div');
+        vt.el.className = 'ed-vtab-pane';
+        const ctx = { app: this.app, ws: this.ws, bus: this.app.bus.owner(), editor: this, path: p };
+        vt.inst = vt.create(vt.el, ctx);
+      }
+      if (vt.el.parentElement !== v.vtabHost) v.vtabHost.replaceChildren(vt.el);
+      v.vtabHost.hidden = false;
+      vt.inst?.onShow?.();
+      return;
+    }
+    v.vtabHost.hidden = true;
     v.part.hide();
     v.core.scroll.hidden = false;
     const b = p && this.buffers.get(p);
@@ -840,7 +881,7 @@ export class EditorWindow {
       if (this._tabDrag) return;
       v.sig = sig;
       v.bar.hidden = !g.tabs.length;
-      const base = (p) => (p === PEX_PART ? 'PEX partition' : p.split('/').pop());
+      const base = (p) => (this._isVirtual(p) ? this._virtualTitle(p) : p.split('/').pop());
       v.bar.innerHTML = g.tabs.map((p, i) => {
         const twin = g.tabs.some((o) => o !== p && base(o) === base(p));
         const dir = p.split('/').slice(0, -1).join('/');
@@ -893,7 +934,10 @@ export class EditorWindow {
         !confirm(`${path} has unsaved changes. Close it and lose them?`)) return false;
     this.views.get(g.id)?.saved.delete(path);
     this.tabs.close(path, gi);
-    if (!this.tabs.isOpen(path)) this.buffers.delete(path);
+    if (!this.tabs.isOpen(path)) {
+      if (this._vtabs?.has(path)) this._vtabs.get(path).inst?.onHide?.();
+      this.buffers.delete(path);
+    }
     this._layout();
     this._showAll();
     this._say(`Closed ${path}`);
@@ -1556,6 +1600,15 @@ export class EditorWindow {
       }
       return part;
     }
+    if (this._vtabs?.has(path)) {
+      let vb = this.buffers.get(path);
+      if (!vb) {
+        vb = { text: '', base: fnv1a(''), lang: '', binary: true, virtual: true, fresh: true };
+        this.buffers.set(path, vb);
+      }
+      return vb;
+    }
+    if (String(path).includes('://')) return null;
     let b = this.buffers.get(path);
     if (b) return b;
     const img = imageKind(path);
@@ -1681,7 +1734,7 @@ export class EditorWindow {
     this._updateFind();
     this._renderTitle();
     this._saveTabs();
-    this.core.focus();
+    if (!this._isVirtual(path)) this.core.focus();
   }
 
   // :q -- close the file's tab (unsaved changes too: the caller has already
@@ -3298,7 +3351,7 @@ export class EditorWindow {
   }
 
   async download(path = this.path) {
-    if (!path || path === PEX_PART) return;
+    if (!path || this._isVirtual(path)) return;
     const b = this.buffers.get(path);
     const name = (isGz(path) ? plainName(path) : path).split('/').pop();
     // The buffer if it is text (what you see is what you get, saved or not).
@@ -3325,7 +3378,7 @@ export class EditorWindow {
   // not put `node` on the frame: that socket is the board. A caller that
   // shares one socket across boards passes the other board's mDNS name.
   async downloadWs(path = this.path, node) {
-    if (!path || path === PEX_PART) return;
+    if (!path || this._isVirtual(path)) return;
     const name = (isGz(path) ? plainName(path) : path).split('/').pop();
     const job = this._job(`Downloading ${name}`);
     const r = await readChunks((op, params, n) => this.ws.call(op, params, n), path, {
@@ -3488,9 +3541,78 @@ export class EditorWindow {
   // Every action's state now: enabled, shown, ticked, and (where the wording
   // follows the file) its label and title. The menus and the bar's buttons
   // both take it from here.
+  _isVirtual(p) { return p === PEX_PART || !!this._vtabs?.has(p); }
+
+  _virtualTitle(p) {
+    if (p === PEX_PART) return 'PEX partition';
+    return this._vtabs?.get(p)?.title || p;
+  }
+
+  registerPexMenuItems(ownerId, items, onAction) {
+    if (!ownerId || !Array.isArray(items) || !items.length) return false;
+    this.unregisterPexMenuItems(ownerId);
+    const pexMenu = this._menus.get('pex');
+    if (!pexMenu) return false;
+    const box = document.createElement('div');
+    box.className = 'ed-pex-ext';
+    box.dataset.pexOwner = ownerId;
+    box.innerHTML = `<hr>${renderMenuItemsHtml(items, icon)}`;
+    box.addEventListener('click', (e) => {
+      const subBtn = e.target.closest('[data-sub-toggle]');
+      if (subBtn) {
+        const sub = subBtn.closest('.ed-sub');
+        const list = sub?.querySelector(':scope > .ed-sub-items');
+        if (list) {
+          const next = list.hidden;
+          list.hidden = !next;
+          sub.classList.toggle('open', next);
+          subBtn.setAttribute('aria-expanded', String(next));
+          const ch = subBtn.querySelector('.mi-chev');
+          if (ch) ch.textContent = next ? '▾' : '▸';
+          this.app.popover.reposition?.();
+        }
+        return;
+      }
+      const b = e.target.closest('[data-act]');
+      if (!b || b.disabled) return;
+      this.app.popover.close();
+      onAction?.(b.dataset.act, b);
+    });
+    pexMenu.appendChild(box);
+    this._pexExtMenus.set(ownerId, { items, onAction, el: box });
+    return true;
+  }
+
+  unregisterPexMenuItems(ownerId) {
+    const prev = this._pexExtMenus.get(ownerId);
+    if (!prev) return false;
+    prev.el.remove();
+    this._pexExtMenus.delete(ownerId);
+    return true;
+  }
+
+  registerVirtualTab(path, { title, create } = {}) {
+    if (!path || typeof create !== 'function') return false;
+    this.unregisterVirtualTab(path);
+    this._vtabs.set(path, { title: title || path, create, el: null, inst: null });
+    return true;
+  }
+
+  unregisterVirtualTab(path) {
+    const vt = this._vtabs.get(path);
+    if (!vt) return false;
+    for (let gi = this.tabs.groups.length - 1; gi >= 0; gi--) {
+      if (this.tabs.groups[gi].tabs.includes(path)) this.closeTab(path, gi, { force: true });
+    }
+    try { vt.inst?.dispose?.(); } catch { /* ignore */ }
+    vt.el?.remove();
+    this._vtabs.delete(path);
+    return true;
+  }
+
   _actStates() {
     const s = new Map();
-    const file = !!this.path && this.path !== PEX_PART;
+    const file = !!this.path && !this._isVirtual(this.path);
     for (const act of ['save', 'download', 'rename', 'delete', 'reload']) s.set(act, { disabled: !file });
     const pexOff = !this._pexUsable();
     const name = this._activePex();
@@ -3656,9 +3778,9 @@ export class EditorWindow {
     const pexMenu = this._menus.get('pex');
     for (const act of ['build', 'brun']) setItem(pexMenu, act, { ...this._buildState(act), hidden: !this._canBuild() });
     const b = this.path && this.buffers.get(this.path);
-    const part = this.path === PEX_PART;
-    this._name.textContent = part ? 'PEX partition' : (this.path || 'No file open');
-    const m = this.path && !part ? this._mark(this.path) : {};
+    const virt = this._isVirtual(this.path);
+    this._name.textContent = virt ? this._virtualTitle(this.path) : (this.path || 'No file open');
+    const m = this.path && !virt ? this._mark(this.path) : {};
     const pex = this._activePex();
     // A selected .pex is not the open buffer (a click opens its menu). The
     // status line still names that app, beside whatever the open file says.
@@ -3696,7 +3818,7 @@ export class EditorWindow {
     const spec = this._proj;
     const here = spec && spec.filePath === this.path && spec.ready;
     let st;
-    if (!this.path || this.path === PEX_PART) st = buildButtonState(null, null);
+    if (!this.path || this._isVirtual(this.path)) st = buildButtonState(null, null);
     else if (!here) st = { disabled: true, label: 'Build', title: 'Looking for a Pexfile…' };
     else if (!spec.project) {
       st = spec.errors?.length

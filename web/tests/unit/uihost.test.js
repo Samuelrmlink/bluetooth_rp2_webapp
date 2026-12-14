@@ -133,3 +133,33 @@ test('uihost: calls optional unregister(app) when a PEX pane is removed', async 
   events.get('ui.removed')({ id: 'mcu_commander' });
   assert.deepEqual(calls, ['reg', 'unreg', 'rm:mcu_commander']);
 });
+
+test('pex ui modules: mcumgr_ble and mcu_commander register/unregister PEX dropdown & virtual tabs cleanly', async () => {
+  const menus = new Map();
+  const tabs = new Map();
+  const mockApp = {
+    registerPexMenuItems(id, items, onAction) { menus.set(id, { items, onAction }); },
+    unregisterPexMenuItems(id) { menus.delete(id); },
+    registerEditorTab(path, spec) { tabs.set(path, spec); },
+    unregisterEditorTab(path) { tabs.delete(path); },
+    openEditorTab() {},
+    log() {},
+  };
+
+  const mcuMod = await import('../../../pex/modules/mcu_commander/web/index.js');
+  const bleMod = await import('../../../pex/modules/mcumgr_ble/web/index.js');
+
+  mcuMod.register(mockApp);
+  bleMod.register(mockApp);
+
+  assert.ok(menus.has('mcu_commander'), 'mcu_commander registers PEX dropdown items');
+  assert.ok(menus.has('mcumgr_ble'), 'mcumgr_ble registers PEX dropdown items');
+  for (const p of ['pex://mcumgr-ble', 'pex://mcu-flasher', 'pex://mcu-rtt', 'pex://mcu-memory', 'pex://mcu-io']) {
+    assert.ok(tabs.has(p), `registers virtual editor tab ${p}`);
+  }
+
+  mcuMod.unregister(mockApp);
+  bleMod.unregister(mockApp);
+  assert.equal(menus.size, 0, 'all PEX dropdown entries removed on unregister');
+  assert.equal(tabs.size, 0, 'all virtual editor tabs removed on unregister');
+});

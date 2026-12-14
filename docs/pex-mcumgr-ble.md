@@ -45,6 +45,15 @@ cmake --build /tmp/build-mcumgr-ble
 
 ---
 
+## Webapp Editor UI (`pex/modules/mcumgr_ble/web/index.js`)
+
+When `mcumgr_ble` is running on BTGW firmware with PEX Group `ui` (`17`), it calls `pex_ui_register("mcumgr_ble", "MCUmgr BLE Flasher", "js/pexui/mcumgr_ble/index.js")` automatically. The webapp loads `js/pexui/mcumgr_ble/index.js`, adds **`MCUmgr BLE Flasher…`** under the Editor's **`PEX`** dropdown, and opens a dedicated **`pex://mcumgr-ble`** virtual Editor tab providing:
+- BLE SMP peripheral scanner (`mcumgr.scan` + `scan.list` fallback) and Connect / Disconnect controls
+- Interactive SMP Echo, Parameters, MCUboot Slot List, Mark Test, Confirm, and OS Reset actions
+- Firmware flashing from either BTGW `sd:/` / `lfs:/` `.bin` files or a local browser `.bin` file streamed over WebSocket (`600 B` raw / `800 B` base64 chunks within `WS_RX_MAX`) with live progress & KiB/s telemetry.
+
+---
+
 ## Companion CLI (`tools/mcumgr_ble_ota.py`)
 
 ```bash
