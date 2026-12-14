@@ -1211,10 +1211,10 @@ int main(void) {
     expect(call_op("swd.dci", "{\"action\":\"erase_device\",\"confirm\":true}", reply, sizeof reply) < 0,
            "erase_device rejected after disable_device_erase");
 
-    /* Manifest step without confirm:true must fail cleanly */
+    /* Manifest step without confirm:true must fail cleanly even with on_error:continue */
     g_nevts = 0;
     expect(call_op("swd.job",
-                   "{\"ref\":\"dci-guard\",\"steps\":[{\"op\":\"dci_lock_debug\"}]}",
+                   "{\"ref\":\"dci-guard\",\"steps\":[{\"op\":\"dci_lock_debug\",\"on_error\":\"continue\"}]}",
                    reply, sizeof reply) > 0, "queue unconfirmed inline DCI job");
     sim_pump(100, 10);
     {
@@ -1225,7 +1225,60 @@ int main(void) {
                 break;
             }
         }
-        expect(found_err, "unconfirmed dci_lock_debug manifest step fails");
+        expect(found_err, "unconfirmed dci_lock_debug manifest step fails even with on_error:continue");
+    }
+
+    /* Per-step on_error:"continue" skips already-burned OTP slots and completes remaining steps */
+    const char *cont_manifest =
+        "{\"steps\":["
+        "{\"op\":\"dci_write_pubkey\",\"slot\":\"command\",\"file\":\"cmd_pubkey.bin\",\"confirm\":true,\"on_error\":\"continue\"},"
+        "{\"op\":\"dci_write_otp_config\",\"file\":\"otp_config.bin\",\"confirm\":true,\"on_error\":\"continue\"},"
+        "{\"op\":\"dci_se_status\"}"
+        "]}";
+    memset(tar_buf, 0, sizeof tar_buf);
+    toff = 0u;
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "manifest.json",
+                            cont_manifest, (uint32_t)strlen(cont_manifest));
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "cmd_pubkey.bin", cmd_pub, sizeof cmd_pub);
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "otp_config.bin", otp_raw, sizeof otp_raw);
+    toff += 1024u;
+    reg_mem_file("lfs:/sec_cont.tar", tar_buf, toff);
+
+    g_nevts = 0;
+    expect(call_op("swd.job", "{\"ref\":\"dci-cont\",\"path\":\"lfs:/sec_cont.tar\"}",
+                   reply, sizeof reply) > 0, "queue continue-on-error .tar job");
+    sim_pump(200, 10);
+    {
+        int found = 0;
+        for (int i = g_nevts - 1; i >= 0; i--) {
+            if (strcmp(g_evts[i].topic, "swd.job.done") == 0) {
+                expect(strstr(g_evts[i].json, "\"rc\":0") != NULL, "continue-on-error job finishes rc=0");
+                expect(strstr(g_evts[i].json, "\"continued\":true") != NULL, "continue-on-error logs continued:true");
+                expect(strstr(g_evts[i].json, "\"se_status\":4") != NULL, "continue-on-error logs se_status=4");
+                expect(strstr(g_evts[i].json, "\"se_fw\":\"1.2.13\"") != NULL, "subsequent dci_se_status ran");
+                found = 1;
+                break;
+            }
+        }
+        expect(found, "continue-on-error swd.job.done received");
+    }
+
+    /* Per-step on_error:"halt" (default) aborts on already-burned OTP slot */
+    g_nevts = 0;
+    expect(call_op("swd.job",
+                   "{\"ref\":\"dci-halt\",\"steps\":[{\"op\":\"dci_erase_device\",\"confirm\":true,\"on_error\":\"halt\"},{\"op\":\"dci_se_status\"}]}",
+                   reply, sizeof reply) > 0, "queue halt-on-error inline job");
+    sim_pump(100, 10);
+    {
+        int found_halt = 0;
+        for (int i = g_nevts - 1; i >= 0; i--) {
+            if (strcmp(g_evts[i].topic, "swd.job.done") == 0) {
+                found_halt = (strstr(g_evts[i].json, "\"rc\":-12") != NULL &&
+                              strstr(g_evts[i].json, "\"step\":0") != NULL);
+                break;
+            }
+        }
+        expect(found_halt, "on_error:halt aborts at failing step 0");
     }
 
     expect(pex_main(&host, PEX_APP_STOP, NULL) == PEX_OK, "PEX_APP_STOP");

@@ -102,6 +102,7 @@ static struct {
     int                     cur_halt;
     int                     cur_nreset;
     uint8_t                 cur_finish;
+    uint8_t                 cur_on_error_continue;
 #ifdef SWD_HAS_EFR32_DCI
     uint8_t                 dci_op;     /* 1=status,2=pubkey,3=aes128,4=otp_cfg,5=lock,6=dis_erase,7=erase */
     uint8_t                 dci_slot;   /* 1=sign, 2=command */
@@ -315,6 +316,25 @@ static void add_hex_result(int step, const uint8_t *data, uint32_t len) {
     pex_jw_end(&s_job.res_jw);
 }
 
+static void fail_or_continue_step(int rc, uint16_t se_st, int has_se) {
+    job_slot_t *slot = &s_job.q[s_job.head];
+    if (s_job.cur_on_error_continue) {
+        pex_jw_obj(&s_job.res_jw, NULL);
+        pex_jw_int(&s_job.res_jw, "step", s_job.step_idx);
+        pex_jw_str(&s_job.res_jw, "op", s_job.step_op);
+        pex_jw_int(&s_job.res_jw, "rc", rc);
+        if (has_se) { pex_jw_int(&s_job.res_jw, "se_status", (int64_t)se_st); }
+        pex_jw_bool(&s_job.res_jw, "continued", 1);
+        pex_jw_end(&s_job.res_jw);
+        emit_step(slot, s_job.step_idx, rc, 0, 0);
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
+        schedule_soon(0);
+        return;
+    }
+    finish_active(rc);
+}
+
 static int flush_write_coal(int finish) {
     if (s_job.coal_len > 0u) {
         if (!s_job.tgt || !s_job.tgt->write_page) { return PEX_ENOTSUP; }
@@ -359,7 +379,15 @@ static int parse_and_start_step(const char *step_json) {
     s_job.cur_halt = 0;
     s_job.cur_nreset = 0;
     s_job.cur_finish = 1;
+    s_job.cur_on_error_continue = 0;
     s_job.cur_file[0] = 0;
+
+    char oe[16];
+    if (pex_json_str(step_json, "on_error", oe, sizeof oe)) {
+        if (strcmp(oe, "continue") == 0) { s_job.cur_on_error_continue = 1u; }
+        else if (strcmp(oe, "halt") == 0) { s_job.cur_on_error_continue = 0u; }
+        else { return PEX_EINVAL; }
+    }
 
     if (slot->kind != JOB_INLINE) {
         emit_step(slot, s_job.step_idx, 0, 0, 0);
@@ -682,7 +710,7 @@ static int parse_and_start_step(const char *step_json) {
         strcmp(op, "dci_erase_device") == 0) {
         int confirm = 0;
         pex_json_bool(step_json, "confirm", &confirm);
-        if (!confirm) { return PEX_EINVAL; }
+        if (!confirm) { s_job.cur_on_error_continue = 0; return PEX_EINVAL; }
 
         if (strcmp(op, "dci_lock_debug") == 0) { s_job.dci_op = 5u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
         if (strcmp(op, "dci_disable_device_erase") == 0) { s_job.dci_op = 6u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
@@ -760,7 +788,7 @@ static void on_next_step_read(void *arg, int rc) {
     s_job.state = ST_RUN_STEP;
     int prc = parse_and_start_step(s_job.step_buf);
     if (prc == PEX_EPENDING) { return; }
-    if (prc < 0) { finish_active(prc); return; }
+    if (prc < 0) { fail_or_continue_step(prc, 0u, 0); return; }
     schedule_soon(0);
 }
 
@@ -859,7 +887,7 @@ static int step_task(void *arg) {
             s_job.state = ST_RUN_STEP;
             int prc = parse_and_start_step(s_job.step_buf);
             if (prc == PEX_EPENDING) { return PEX_TASK_DONE; }
-            if (prc < 0) { finish_active(prc); return PEX_TASK_DONE; }
+            if (prc < 0) { fail_or_continue_step(prc, 0u, 0); return PEX_TASK_DONE; }
             if ((s_job.state == ST_FETCH_STEP || s_job.state == ST_WRITE_DATA) &&
                 (uint32_t)(pex_ms() - t0) < 60u) {
                 continue;
@@ -914,7 +942,7 @@ static int step_task(void *arg) {
     case ST_POLL_WAIT: {
         uint32_t v = 0;
         int rc = adiv5_mem_read32(s_job.dap, s_job.cur_addr, &v);
-        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        if (rc < 0) { fail_or_continue_step(rc, 0u, 0); return PEX_TASK_DONE; }
         if ((v & s_job.cur_mask) == s_job.cur_expect) {
             add_u32_result(s_job.step_idx, v);
             s_job.step_idx++;
@@ -923,7 +951,7 @@ static int step_task(void *arg) {
             return PEX_TASK_DONE;
         }
         if ((uint32_t)(pex_ms() - s_job.cur_start_ms) >= s_job.cur_timeout_ms) {
-            finish_active(PEX_EAGAIN);
+            fail_or_continue_step(PEX_EAGAIN, 0u, 0);
             return PEX_TASK_DONE;
         }
         schedule_soon(s_job.cur_interval_ms);
@@ -937,19 +965,19 @@ static int step_task(void *arg) {
             int rc = s_job.tgt->erase_block(s_job.dap, s_job.tinfo,
                                             s_job.cur_addr + s_job.cur_done,
                                             s_job.cur_size - s_job.cur_done, &erased);
-            if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+            if (rc < 0) { fail_or_continue_step(rc, 0u, 0); return PEX_TASK_DONE; }
             s_job.cur_done += (erased ? erased : ssz);
         } else {
             for (int r = 0; r < CONFIG_SWD_FLASH_ROWS_PER_TICK && s_job.cur_done < s_job.cur_size; r++) {
                 int rc = s_job.tgt->erase_sector(s_job.dap, s_job.tinfo, s_job.cur_addr + s_job.cur_done);
-                if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+                if (rc < 0) { fail_or_continue_step(rc, 0u, 0); return PEX_TASK_DONE; }
                 s_job.cur_done += ssz;
             }
         }
         if (s_job.cur_done >= s_job.cur_size) {
             if (s_job.cur_finish && s_job.tgt && s_job.tgt->flash_finish) {
                 int frc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
-                if (frc < 0) { finish_active(frc); return PEX_TASK_DONE; }
+                if (frc < 0) { fail_or_continue_step(frc, 0u, 0); return PEX_TASK_DONE; }
             }
             emit_step(slot, s_job.step_idx, 1, s_job.cur_done, s_job.cur_size);
             s_job.step_idx++;
@@ -1052,7 +1080,7 @@ static int step_task(void *arg) {
     case ST_READ_LOOP: {
         uint32_t n = s_job.cur_size > sizeof s_job.io_buf ? sizeof s_job.io_buf : s_job.cur_size;
         int rc = adiv5_mem_read(s_job.dap, s_job.cur_addr, s_job.io_buf, n);
-        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        if (rc < 0) { fail_or_continue_step(rc, 0u, 0); return PEX_TASK_DONE; }
         add_hex_result(s_job.step_idx, s_job.io_buf, n);
         s_job.step_idx++;
         s_job.state = ST_FETCH_STEP;
@@ -1115,7 +1143,7 @@ static int step_task(void *arg) {
                 schedule_soon(0);
                 return PEX_TASK_DONE;
             }
-            if (s_job.verify_crc != s_job.crc32) { finish_active(PEX_ECRC); return PEX_TASK_DONE; }
+            if (s_job.verify_crc != s_job.crc32) { fail_or_continue_step(PEX_ECRC, 0u, 0); return PEX_TASK_DONE; }
         } else if (!s_job.use_readback_crc && s_job.tgt && s_job.tgt->hw_crc32 &&
                    aligned_len == s_job.cur_size && aligned_len > 0) {
             int rc = s_job.tgt->hw_crc32(s_job.dap, s_job.cur_addr, aligned_len, &hw_crc);
@@ -1126,15 +1154,15 @@ static int step_task(void *arg) {
                 schedule_soon(0);
                 return PEX_TASK_DONE;
             }
-            if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
-            if (hw_crc != s_job.crc32) { finish_active(PEX_ECRC); return PEX_TASK_DONE; }
+            if (rc < 0) { fail_or_continue_step(rc, 0u, 0); return PEX_TASK_DONE; }
+            if (hw_crc != s_job.crc32) { fail_or_continue_step(PEX_ECRC, 0u, 0); return PEX_TASK_DONE; }
         } else {
             /* Cooperative chunked readback CRC so large flashes stay well under PEX hang limit */
             if (s_job.verify_done < s_job.cur_size) {
                 uint32_t n = s_job.cur_size - s_job.verify_done;
                 if (n > sizeof s_job.io_buf) { n = sizeof s_job.io_buf; }
                 int rc = adiv5_mem_read(s_job.dap, s_job.cur_addr + s_job.verify_done, s_job.io_buf, n);
-                if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+                if (rc < 0) { fail_or_continue_step(rc, 0u, 0); return PEX_TASK_DONE; }
                 s_job.verify_crc = swd_crc32_update(s_job.verify_crc, s_job.io_buf, n);
                 s_job.verify_done += n;
                 if (s_job.verify_done < s_job.cur_size) {
@@ -1142,7 +1170,7 @@ static int step_task(void *arg) {
                     return PEX_TASK_DONE;
                 }
             }
-            if (s_job.verify_crc != s_job.crc32) { finish_active(PEX_ECRC); return PEX_TASK_DONE; }
+            if (s_job.verify_crc != s_job.crc32) { fail_or_continue_step(PEX_ECRC, 0u, 0); return PEX_TASK_DONE; }
         }
         emit_step(slot, s_job.step_idx, 1, s_job.cur_size, s_job.cur_size);
         s_job.step_idx++;
@@ -1159,14 +1187,14 @@ static int step_task(void *arg) {
         int rc = cm_call_poll(s_job.dap, &hw_crc);
         if (rc == PEX_EPENDING) {
             if ((uint32_t)(pex_ms() - s_job.cur_start_ms) >= 20000u) {
-                finish_active(PEX_EAGAIN);
+                fail_or_continue_step(PEX_EAGAIN, 0u, 0);
                 return PEX_TASK_DONE;
             }
             schedule_soon(5);
             return PEX_TASK_DONE;
         }
-        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
-        if (hw_crc != s_job.crc32) { finish_active(PEX_ECRC); return PEX_TASK_DONE; }
+        if (rc < 0) { fail_or_continue_step(rc, 0u, 0); return PEX_TASK_DONE; }
+        if (hw_crc != s_job.crc32) { fail_or_continue_step(PEX_ECRC, 0u, 0); return PEX_TASK_DONE; }
         emit_step(slot, s_job.step_idx, 1, s_job.cur_size, s_job.cur_size);
         s_job.step_idx++;
         s_job.state = ST_FETCH_STEP;
@@ -1305,7 +1333,7 @@ static int step_task(void *arg) {
         } else if (s_job.dci_op == 7u) {
             rc = efr32_dci_erase_device(s_job.dap, &se_st);
         }
-        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        if (rc < 0) { fail_or_continue_step(rc, se_st, 1); return PEX_TASK_DONE; }
         emit_step(slot, s_job.step_idx, 1, 1, 1);
         s_job.step_idx++;
         s_job.state = ST_FETCH_STEP;

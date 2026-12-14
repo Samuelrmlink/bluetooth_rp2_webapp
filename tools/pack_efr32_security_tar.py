@@ -389,6 +389,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
             })
 
     verify_flag = not args.no_verify
+    otp_oe = {"on_error": "continue"} if args.otp_on_error == "continue" else {}
 
     if args.command_pubkey:
         key64 = load_pubkey64(args.command_pubkey)
@@ -399,6 +400,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
             "file": "cmd_pubkey.bin",
             "confirm": True,
             "verify": verify_flag,
+            **otp_oe,
         })
         warnings.append("dci_write_pubkey(command): PERMANENT one-time OTP burn of Command ECDSA-P256 public key")
 
@@ -411,6 +413,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
             "file": "sign_pubkey.bin",
             "confirm": True,
             "verify": verify_flag,
+            **otp_oe,
         })
         warnings.append("dci_write_pubkey(sign): PERMANENT one-time OTP burn of Secure Boot Sign ECDSA-P256 public key")
 
@@ -421,6 +424,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
             "op": "dci_write_aes_key",
             "file": "aes128_key.bin",
             "confirm": True,
+            **otp_oe,
         })
         warnings.append("dci_write_aes_key: PERMANENT one-time OTP burn of write-only AES-128 key")
 
@@ -432,6 +436,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
             "file": "otp_config.bin",
             "confirm": True,
             "verify": verify_flag,
+            **otp_oe,
         })
         sb = "Secure Boot ENABLED" if (otp_words[0] & MCU_FLAG_SECURE_BOOT) else "Secure Boot disabled"
         warnings.append(
@@ -439,20 +444,22 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
             f"words={[f'0x{w:08x}' for w in otp_words]})"
         )
 
-    if len(steps) > 1:
+    if len(steps) > 1 and not args.reset_after:
         steps.append({"op": "dci_se_status"})
 
-    if args.reset_after and not args.lock_debug:
+    # Reset MUST run BEFORE dci_lock_debug (AP #0 AIRCR.SYSRESETREQ is unavailable once locked)
+    if args.reset_after:
         steps.append({"op": "reset", "halt": False})
         steps.append({"op": "delay_ms", "ms": 300})
         steps.append({"op": "dci_se_status"})
 
     if args.disable_device_erase:
-        steps.append({"op": "dci_disable_device_erase", "confirm": True})
+        steps.append({"op": "dci_disable_device_erase", "confirm": True, **otp_oe})
         warnings.append("dci_disable_device_erase: IRREVERSIBLE — permanently disables mass-erase debug recovery!")
 
     if args.lock_debug:
-        steps.append({"op": "dci_lock_debug", "confirm": True})
+        steps.append({"op": "dci_lock_debug", "confirm": True, **otp_oe})
+        steps.append({"op": "dci_se_status"})
         warnings.append("dci_lock_debug: locks SWD debug access (requires Command key challenge or Device Erase to reopen)")
 
     return {"target": args.target, "steps": steps}, blobs, warnings
@@ -484,9 +491,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--page-lock-full", action="store_true", help="Set SECURE_BOOT_PAGE_LOCK_FULL (bit 20) in OTP cfg[0]")
     ap.add_argument("--tamper-words", help="5 comma-separated 32-bit hex words for OTP cfg[1..5] (tamper levels + flags)")
     ap.add_argument("--no-verify", action="store_true", help="Skip DCI readback verification after pubkey/OTP writes")
+    ap.add_argument("--otp-on-error", choices=("halt", "continue"), default="halt",
+                    help="Error policy for OTP/lock DCI steps: 'halt' (default) or 'continue' (skip already-burned OTP)")
     ap.add_argument("--disable-device-erase", action="store_true", help="Permanently disable DCI Device Erase (IRREVERSIBLE)")
     ap.add_argument("--lock-debug", action="store_true", help="Lock SWD debug port at the end of provisioning")
-    ap.add_argument("--reset-after", action="store_true", help="Reset target to run firmware (when not locking debug)")
+    ap.add_argument("--reset-after", action="store_true", help="Reset target to run firmware (automatically placed before lock_debug)")
     ap.add_argument("--print-manifest", action="store_true", help="Print manifest.json to stdout")
     args = ap.parse_args(argv)
 
