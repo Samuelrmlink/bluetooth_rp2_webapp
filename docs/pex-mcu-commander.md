@@ -1,0 +1,26 @@
+# `mcu_commander` — Centralized MCU Commander, Flasher, RTT & Target Peripheral Extension
+
+`mcu_commander` (`pex/modules/mcu_commander/`) is a standalone BTGW PEX module that provides a single standardized control plane across all target MCU backends (`swd_rp2040`, `swd_rp2350`, `swd_efr32mg21`, `swd_efr32mg24`, `swd_samd21`, and `mcumgr_ble`).
+
+## Capabilities & Architecture
+
+- **Backend Module Launcher (`bus` 1.1)**: Uses `pex_bus_mod_launch` / `pex_bus_mod_stop` / `pex_bus_mod_state` to auto-start any installed target driver PEX module on demand (stopping competing SWD drivers so SWD pins and `swd.*` bus ops never conflict).
+- **Capability Normalization**: Abstracts differences across MCUs (flash base/size, RAM bounds for RTT, DCI support, LittleFS support, BLE OTA, RISC-V cores, and silicon GPIO register layouts).
+- **SD / LittleFS `.tar` & `.bin` Flashing**: Flashes `.tar` provisioning bundles or raw `.bin` files from `sd:/` (when mounted) or `lfs:/`, delegating to `swd.job` or `mcumgr.upload`.
+- **Target MCU as Main-MCU Hardware Extension (GPIO / SPI / I2C)**:
+  - **WebSocket integration**: Existing BTGW I/O ops (`gpio.set`, `gpio.get`, `spi.xfer`, `i2c.scan`, `i2c.xfer`) accept `"target": "mcu"` (or a family/backend name such as `"efr32mg24"` / `"rp2350"`) and delegate seamlessly to `mcu.io`.
+  - **C `PEX_EXPORT` ABI (`mcu_commander.h`)**: Sibling PEX modules or Lua scripts running on BTGW can call `mcu_cmd_select`, `mcu_cmd_mem_read32/write32`, `mcu_cmd_gpio_*`, `mcu_cmd_spi_xfer`, `mcu_cmd_i2c_xfer`, and `mcu_cmd_rtt_*` directly.
+- **Dynamic Hierarchical Webapp Editor UI (`pex/modules/mcu_commander/web/index.js` -> installed on device at `js/pexui/mcu_commander/index.js`)**:
+  - Registers via PEX Group `ui` (`pex_ui_register("mcu_commander", "MCU Commander", "js/pexui/mcu_commander/index.js")`) when enabled, and tears down cleanly on `ui.removed`.
+  - Adds a hierarchical **`MCU`** dropdown menu to the Editor bar (`MCU Flasher…`, `RTT Session…`, **`Target ▸`** submenu, **`Peripherals & Memory ▸`** submenu) alongside the **`MCU Commander`** and **`RTT Session`** windows.
+
+## Standardized Bus Ops (`mcu.*`)
+
+| Op | Actions / Fields | Description |
+|---|---|---|
+| `mcu.backends` | `{}` | Lists known target backends, install/run state, capabilities, and SD/LFS media status. |
+| `mcu.target` | `select`, `connect`, `disconnect`, `status`, `caps`, `halt`, `resume`, `reset`, `stop` | Auto-launches installed backend modules and controls target execution. |
+| `mcu.flash` | `start` (`path`: `sd:/...tar` or `lfs:/...tar` or `.bin`), `status`, `abort`, `media` | Unified flashing across SWD `.tar`/`.bin` and BLE MCUmgr OTA. |
+| `mcu.mem` | `read32`, `write32`, `read`, `write` | Standardized target memory inspection and poking. |
+| `mcu.io` | `kind`: `gpio` (`set`/`get`/`dir`/`pulls`), `spi` (`xfer`), `i2c` (`scan`/`xfer`) | Unified target GPIO (`PA07`, `GP17`, or index), SPI master, and I2C master. |
+| `mcu.rtt` | `start`, `stop`, `status`, `write`, `read` | Standardized SEGGER RTT session with automatic target RAM scan bounds. |

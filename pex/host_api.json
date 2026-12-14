@@ -840,8 +840,8 @@
       "name": "bus",
       "id": 9,
       "major": 1,
-      "minor": 0,
-      "doc": "serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload",
+      "minor": 1,
+      "doc": "serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload. 1.1: call sibling bus ops and launch/stop/inspect installed PEX modules.",
       "types": [
         "/* Write the reply (a JSON value) into reply[0..cap) and return its length;",
         "   or return a negative PEX_E* with an error message in reply. */",
@@ -861,6 +861,36 @@
           "name": "pex_bus_emit",
           "proto": "int pex_bus_emit(const char *topic, const char *json)",
           "doc": "broadcast {\"evt\":topic,\"data\":json} to every WebSocket client"
+        },
+        {
+          "name": "pex_bus_call",
+          "proto": "int pex_bus_call(const char *op, const char *params_json, char *reply, size_t cap)",
+          "since": 1,
+          "doc": "invoke a sibling module's registered bus op synchronously; returns reply length >= 0 or negative PEX_E*"
+        },
+        {
+          "name": "pex_bus_mod_launch",
+          "proto": "int pex_bus_mod_launch(const char *name, const char *cfg_json)",
+          "since": 1,
+          "doc": "load (if needed) and start an installed PEX module by name; PEX_OK if started or already running"
+        },
+        {
+          "name": "pex_bus_mod_stop",
+          "proto": "int pex_bus_mod_stop(const char *name, int unload)",
+          "since": 1,
+          "doc": "stop (and optionally unload) a sibling PEX module by name; refuses self"
+        },
+        {
+          "name": "pex_bus_mod_state",
+          "proto": "int pex_bus_mod_state(const char *name, char *state_out, size_t cap)",
+          "since": 1,
+          "doc": "write module state (\"running\", \"loaded\", \"stopped\", \"exited\", \"faulted\", \"installed\") into state_out, or PEX_ENOENT"
+        },
+        {
+          "name": "pex_bus_mod_installed",
+          "proto": "int pex_bus_mod_installed(char *json_out, size_t cap)",
+          "since": 1,
+          "doc": "write installed XIP PEX partition JSON into json_out; returns length or negative PEX_E*"
         }
       ]
     },

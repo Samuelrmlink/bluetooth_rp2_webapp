@@ -66,6 +66,7 @@ extern const pex_group_t pex_group_sys, pex_group_board, pex_group_bus, pex_grou
     pex_group_bt, pex_group_codec, pex_group_classic, pex_group_pio, pex_group_ui, pex_group_gpio;
 void pex_gw_bus_unload(pex_mod_t *m);
 size_t pex_gw_bus_ops_json(char *dst, size_t cap);
+bool pex_gw_bus_has(const char *name);
 void pex_gw_fs_unload(pex_mod_t *m);
 void pex_gw_fs_poll(void);
 void pex_gw_net_unload(pex_mod_t *m);

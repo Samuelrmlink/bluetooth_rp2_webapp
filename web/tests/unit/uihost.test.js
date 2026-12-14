@@ -116,3 +116,20 @@ test('uihost: reconnect drops a pane the list no longer has', async () => {
   await h.events.get('_open')();
   assert.deepEqual(h.removed, ['pe128128']);
 });
+
+test('uihost: calls optional unregister(app) when a PEX pane is removed', async () => {
+  const events = new Map();
+  const calls = [];
+  const app = { log() {}, removeWindow(id) { calls.push(`rm:${id}`); } };
+  startUiHost(app, {
+    call: async () => ({ ui: [{ id: 'mcu_commander', title: 'MCU Commander', entry: 'js/pexui/mcu_commander/index.js', module: 'mcu_commander' }] }),
+    on: (topic, fn) => events.set(topic, fn),
+    importModule: async () => ({
+      register() { calls.push('reg'); },
+      unregister() { calls.push('unreg'); },
+    }),
+  });
+  await events.get('_open')();
+  events.get('ui.removed')({ id: 'mcu_commander' });
+  assert.deepEqual(calls, ['reg', 'unreg', 'rm:mcu_commander']);
+});

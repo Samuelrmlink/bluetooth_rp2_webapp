@@ -1664,6 +1664,28 @@ def t_pex_mcumgr_ble():
     return rc == 0, last[:90]
 
 
+def t_pex_mcu_commander():
+    """Host unit tests for pex/modules/mcu_commander: backend auto-launch,
+    capabilities, .tar/.bin flash, raw memory, target GPIO/SPI/I2C HAL, RTT,
+    and PEX Group ui registration."""
+    d = f"{BUILD_PREFIX}pex_mcu_commander"
+    os.makedirs(d, exist_ok=True)
+    rc, out = sh(
+        f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h && "
+        f"gcc -O1 -Wall -Wextra -Werror -no-pie "
+        f"-Ipex/modules/mcu_commander/include -Ipex/modules/mcu_commander/src "
+        f"-Ipex/sdk/include -Ipex/runtime -I{d} "
+        f"-include test/host/swd_host_shim.h "
+        f"test/host/mcu_commander_unit_test.c "
+        f"pex/modules/mcu_commander/src/mcu_app.c "
+        f"pex/modules/mcu_commander/src/mcu_hal.c "
+        f"pex/runtime/groups/pex_json.c "
+        f"-o {d}/mcu_commander_test && {d}/mcu_commander_test"
+    )
+    last = out.strip().splitlines()[-1] if out.strip() else "no output"
+    return rc == 0, last[:90]
+
+
 def t_pex_sim():
     """pex/test/run_sim.py: the runtime alone (no Lua) on RP2350 and RP2040 in
     mcusim, both code models, plus pexlink's refusals."""
@@ -1954,6 +1976,7 @@ def main():
     step(0, "PEX: host API source + portable runtime parts (json, CRC, SHA-256)", t_pex_host)
     step(0, "PEX SWD module: ADIv5, SAMD21 target, tar jobs, and RTT", t_pex_swd)
     step(0, "PEX MCUmgr BLE module: GATT SMP OTA, CBOR, SHA-256, file & stream", t_pex_mcumgr_ble)
+    step(0, "PEX MCU Commander: launcher, capabilities, target GPIO/SPI/I2C, RTT, UI", t_pex_mcu_commander)
     step(0, "PEX scan scheduler: priorities, quiet slots, guard", t_scan_sched)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
 

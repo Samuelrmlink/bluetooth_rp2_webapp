@@ -258,6 +258,11 @@ table.s-table td:first-child { padding: 3px 4px; }
 .ed-menu .ed-mi.is-on .mi-tick::after { content: '✓'; }
 .ed-menu .ed-mi.is-on .mi-label { color: var(--fg); }
 .ed-menu hr { border: 0; border-top: 1px solid var(--border); margin: 3px 0; width: 100%; }
+.ed-menu .mi-group { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); padding: 5px 10px 2px; }
+.ed-menu .ed-sub { display: flex; flex-direction: column; }
+.ed-menu .ed-sub-items { display: flex; flex-direction: column; padding-left: 14px; border-left: 1px solid var(--border); margin-left: 12px; gap: 1px; }
+.ed-menu .ed-sub-items[hidden] { display: none; }
+.ed-menu .mi-chev { font-size: 11px; padding-left: 12px; }
 .ed-menu .ed-mi[hidden], .ed-menu hr[hidden] { display: none; }
 .ed-menu .ed-mi:disabled { opacity: 0.45; cursor: default; }
 /* The open file's name, its state and the editor's notices: in the status line. */

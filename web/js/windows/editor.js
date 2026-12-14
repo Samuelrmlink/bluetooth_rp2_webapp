@@ -51,7 +51,8 @@ import { readChunks, writeChunks } from '../xfer/wsfile.js';
 import { JobList } from '../editor/joblist.js';
 import { archivePlan, pruneCovered } from '../editor/archive.js';
 import {
-  MENUS, ZONES, menuBarHtml, menusHtml, setItem, tidySeparators, selectionItems, selectionLabel,
+  MENUS, ZONES, menuBarHtml, menusHtml, dynamicMenuButtonHtml, dynamicMenuHtml,
+  setItem, tidySeparators, selectionItems, selectionLabel,
   barLayout, sameLayout, barButtonHtml, setBarButton, actionOf,
 } from '../editor/menus.js';
 import { BarCustomizer } from '../editor/barcustom.js';
@@ -173,6 +174,7 @@ export class EditorWindow {
     this._sLang = q('.ed-s-lang');
     this._sArena = q('.ed-s-arena');
     this._menus = new Map([...el.querySelectorAll('.ed-menu')].map((m) => [m.dataset.for, m]));
+    this._dynMenus = new Map();     // id -> { spec, btn, menu }
     this._upload = q('.ed-upload-input');
     this._tarInput = q('.ed-tar-input');
 
@@ -320,10 +322,12 @@ export class EditorWindow {
       set: (layout) => {
         this.app.setPref('edBar', sameLayout(layout, barLayout(null)) ? null : layout);
         this._layoutBar();
+    for (const spec of this.app._editorMenus?.values?.() || []) this.registerMenu(spec);
       },
       icon,
     });
     this._layoutBar();
+    for (const spec of this.app._editorMenus?.values?.() || []) this.registerMenu(spec);
 
     this._applySidebar(this.app.prefs.sidebar);
     this._barLive = true;
@@ -3406,11 +3410,71 @@ export class EditorWindow {
   // File / PEX / Lua / View. Each item is enabled for what is open (or
   // selected) at the moment the menu opens.
   openMenu(which) {
+    const dyn = this._dynMenus.get(which);
+    if (dyn) {
+      if (typeof dyn.spec.onOpen === 'function') dyn.spec.onOpen(dyn.menu);
+      this.app.popover.toggle(dyn.btn, dyn.menu, `editor-menu-${which}`);
+      return;
+    }
     const menu = this._menus.get(which);
     const btn = this._barEls.get(`m:${which}`);
     if (!menu || !btn || btn.hidden || !btn.isConnected) return;
     this._menuState(which, menu);
     this.app.popover.toggle(btn, menu, `editor-menu-${which}`);
+  }
+
+  registerMenu(spec) {
+    if (!spec || typeof spec.id !== 'string' || !spec.id) return false;
+    this.unregisterMenu(spec.id);
+    const tmpB = document.createElement('span');
+    tmpB.innerHTML = dynamicMenuButtonHtml(spec);
+    const btn = tmpB.firstElementChild;
+    const tmpM = document.createElement('div');
+    tmpM.innerHTML = dynamicMenuHtml(spec, icon);
+    const menu = tmpM.firstElementChild;
+    if (!btn || !menu) return false;
+    btn.addEventListener('click', () => this.openMenu(spec.id));
+    menu.addEventListener('click', (e) => {
+      const subBtn = e.target.closest('[data-sub-toggle]');
+      if (subBtn) {
+        const sub = subBtn.closest('.ed-sub');
+        const list = sub?.querySelector(':scope > .ed-sub-items');
+        if (list) {
+          const next = list.hidden;
+          list.hidden = !next;
+          sub.classList.toggle('open', next);
+          subBtn.setAttribute('aria-expanded', String(next));
+          const ch = subBtn.querySelector('.mi-chev');
+          if (ch) ch.textContent = next ? '▾' : '▸';
+          this.app.popover.reposition?.();
+        }
+        return;
+      }
+      const b = e.target.closest('[data-act]');
+      if (!b || b.disabled) return;
+      this.app.popover.close();
+      spec.onAction?.(b.dataset.act, b);
+    });
+    this.el.appendChild(menu);
+    this._dynMenus.set(spec.id, { spec, btn, menu });
+    this._placeDynMenus();
+    return true;
+  }
+
+  unregisterMenu(id) {
+    const prev = this._dynMenus.get(id);
+    if (!prev) return false;
+    if (this.app.popover.pane === `editor-menu-${id}`) this.app.popover.close();
+    prev.btn.remove();
+    prev.menu.remove();
+    this._dynMenus.delete(id);
+    return true;
+  }
+
+  _placeDynMenus() {
+    const left = this._titlebar?.querySelector('.ed-zone[data-zone="left"]');
+    if (!left) return;
+    for (const { btn } of this._dynMenus.values()) left.appendChild(btn);
   }
 
   _menuState(which, menu) {
@@ -3478,6 +3542,7 @@ export class EditorWindow {
       }
     }
     for (const [id, node] of this._barEls) if (!placed.has(id)) park.appendChild(node);
+    this._placeDynMenus();
     // the spacers keep the center centered only when there is a center
     this._titlebar.classList.toggle('ed-bar-centered', layout.center.length > 0);
     this._renderBar();

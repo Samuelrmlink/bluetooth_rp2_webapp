@@ -420,6 +420,24 @@ class App {
     w.el.remove();
   }
 
+  // Dynamic hierarchical dropdown menus registered into the Editor toolbar
+  // by PEX UI modules (e.g. mcu_commander) or extensions.
+  registerEditorMenu(spec) {
+    if (!spec || typeof spec.id !== 'string' || !spec.id) return false;
+    if (!this._editorMenus) this._editorMenus = new Map();
+    this._editorMenus.set(spec.id, spec);
+    const ed = this.windows.get('editor')?.win;
+    ed?.registerMenu?.(spec);
+    return true;
+  }
+
+  unregisterEditorMenu(id) {
+    const had = !!this._editorMenus?.delete(id);
+    const ed = this.windows.get('editor')?.win;
+    ed?.unregisterMenu?.(id);
+    return had;
+  }
+
   // A toolbar button. href is a path on this device; onClick is for code
   // that is already running here and is used only when href is absent.
   // The same id replaces the previous button.

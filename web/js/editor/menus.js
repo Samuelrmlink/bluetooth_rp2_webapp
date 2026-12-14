@@ -64,20 +64,42 @@ export function menuBarHtml() {
   return MENUS.map((m) => `<button type="button" class="tool-btn ed-m" data-menu="${m.id}" aria-haspopup="menu" title="${esc(m.title)}">${esc(m.label)}</button>`).join('');
 }
 
-export function menusHtml(icon) {
-  return MENUS.map((m) => {
-    const rows = m.items.map((it) => {
-      if (it === '-') return '<hr>';
-      const lead = it.check
-        ? '<span class="mi-tick" aria-hidden="true"></span>'
-        : `<span class="mi-icon">${it.icon ? icon(it.icon) : ''}</span>`;
-      const role = it.check ? 'menuitemcheckbox' : 'menuitem';
-      const checked = it.check ? ' aria-checked="false"' : '';
-      return `<button type="button" class="pane-btn ed-mi" role="${role}"${checked} data-act="${it.act}">${lead}`
-        + `<span class="mi-label">${esc(it.label)}</span><span class="mi-keys dim">${esc(it.keys || '')}</span></button>`;
-    }).join('');
-    return `<div class="ed-menu pane-settings" data-for="${m.id}" role="menu" aria-label="${esc(m.label)}" hidden>${rows}</div>`;
+export function renderMenuItemsHtml(items, icon) {
+  return (items || []).map((it) => {
+    if (it === '-') return '<hr>';
+    if (it.group) return `<div class="mi-group" role="presentation">${esc(it.group)}</div>`;
+    if (it.sub) {
+      const open = !!it.open;
+      return `<div class="ed-sub${open ? ' open' : ''}" data-sub="${esc(it.sub)}">`
+        + `<button type="button" class="pane-btn ed-mi ed-sub-btn" role="menuitem" aria-haspopup="menu" aria-expanded="${open}" data-sub-toggle="${esc(it.sub)}">`
+        + `<span class="mi-icon">${it.icon && icon ? icon(it.icon) : ''}</span>`
+        + `<span class="mi-label">${esc(it.label)}</span>`
+        + `<span class="mi-chev dim" aria-hidden="true">${open ? '▾' : '▸'}</span></button>`
+        + `<div class="ed-sub-items"${open ? '' : ' hidden'}>${renderMenuItemsHtml(it.items, icon)}</div>`
+        + '</div>';
+    }
+    const lead = it.check
+      ? '<span class="mi-tick" aria-hidden="true"></span>'
+      : `<span class="mi-icon">${it.icon && icon ? icon(it.icon) : ''}</span>`;
+    const role = it.check ? 'menuitemcheckbox' : 'menuitem';
+    const checked = it.check ? ' aria-checked="false"' : '';
+    return `<button type="button" class="pane-btn ed-mi" role="${role}"${checked} data-act="${esc(it.act)}">${lead}`
+      + `<span class="mi-label">${esc(it.label)}</span><span class="mi-keys dim">${esc(it.keys || '')}</span></button>`;
   }).join('');
+}
+
+export function menusHtml(icon) {
+  return MENUS.map((m) => (
+    `<div class="ed-menu pane-settings" data-for="${m.id}" role="menu" aria-label="${esc(m.label)}" hidden>${renderMenuItemsHtml(m.items, icon)}</div>`
+  )).join('');
+}
+
+export function dynamicMenuButtonHtml(spec) {
+  return `<button type="button" class="tool-btn ed-m ed-m-dyn" data-menu="${esc(spec.id)}" aria-haspopup="menu" title="${esc(spec.title || spec.label)}">${esc(spec.label)}</button>`;
+}
+
+export function dynamicMenuHtml(spec, icon) {
+  return `<div class="ed-menu pane-settings" data-for="${esc(spec.id)}" role="menu" aria-label="${esc(spec.label)}" hidden>${renderMenuItemsHtml(spec.items, icon)}</div>`;
 }
 
 // One row's state: shown, enabled, ticked, and (for a row whose wording
