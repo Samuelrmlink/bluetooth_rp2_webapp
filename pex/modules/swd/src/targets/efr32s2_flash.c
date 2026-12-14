@@ -268,7 +268,12 @@ int efr32s2_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
     if (SWD_FLASHER_STUB_ENABLED(dap)) {
         int rc;
         if (!s_msc.stub_loaded) {
-            adiv5_mem_write32(dap, 0xE000E180u, 0xFFFFFFFFu);
+            /* Disable MPU/IRQs and force MSP with MSPLIM=0 so SRAM stubs never hit XN/PSP faults */
+            adiv5_mem_write32(dap, 0xE000ED94u, 0u); /* MPU_CTRL = 0 */
+            adiv5_mem_write32(dap, 0xE000E180u, 0xFFFFFFFFu); /* NVIC ICER0 */
+            adiv5_mem_write32(dap, 0xE000E184u, 0xFFFFFFFFu); /* NVIC ICER1 */
+            adiv5_mem_write32(dap, 0xE000E188u, 0xFFFFFFFFu); /* NVIC ICER2 */
+            cm_reg_write(dap, 20u, 1u); /* PRIMASK=1, CONTROL=0 (MSP) */
             if ((rc = cm_write_trampoline(dap, cfg->ram_base)) < 0) { return rc; }
             if ((rc = adiv5_mem_write_words(dap, cfg->ram_base + 0xC0u, k_cm_stub_efr32_prog,
                                             (uint32_t)(sizeof(k_cm_stub_efr32_prog) / 4u))) < 0) {
@@ -326,6 +331,8 @@ int efr32s2_hw_crc32_start(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg,
 #else
     if (!dap || !cfg) { return PEX_EINVAL; }
     if (!SWD_FLASHER_STUB_ENABLED(dap)) { return PEX_ENOTSUP; }
+    adiv5_mem_write32(dap, 0xE000ED94u, 0u);
+    cm_reg_write(dap, 20u, 1u);
     return cm_start_crc32_stub(dap, cfg->ram_base, cfg->ram_base + 0x4000u, addr, len, seed);
 #endif
 }
@@ -338,6 +345,8 @@ int efr32s2_hw_crc32_seed(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg,
 #else
     if (!dap || !cfg || !crc_out) { return PEX_EINVAL; }
     if (!SWD_FLASHER_STUB_ENABLED(dap)) { return PEX_ENOTSUP; }
+    adiv5_mem_write32(dap, 0xE000ED94u, 0u);
+    cm_reg_write(dap, 20u, 1u);
     return cm_run_crc32_stub(dap, cfg->ram_base, cfg->ram_base + 0x4000u,
                              addr, len, seed, crc_out);
 #endif

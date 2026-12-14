@@ -202,6 +202,124 @@ def load_otp_config(args: argparse.Namespace) -> list[int] | None:
     return words
 
 
+def parse_srec(text: str) -> list[tuple[int, bytes]]:
+    """Parse Motorola S-Record (.s37/.srec/.mot) into raw (addr, bytes) chunks."""
+    chunks: list[tuple[int, bytes]] = []
+    addr_bytes_map = {"1": 2, "2": 3, "3": 4}
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or not ln.startswith("S"):
+            continue
+        rtype = ln[1:2]
+        if rtype not in addr_bytes_map:
+            continue
+        ab = addr_bytes_map[rtype]
+        raw = bytes.fromhex(ln[2:])
+        count = raw[0]
+        if len(raw) != count + 1:
+            raise ValueError(f"S-record length mismatch: {ln[:24]}")
+        if (sum(raw) & 0xFF) != 0xFF:
+            raise ValueError(f"S-record checksum mismatch: {ln[:24]}")
+        addr = int.from_bytes(raw[1:1 + ab], "big")
+        data = raw[1 + ab:-1]
+        if data:
+            chunks.append((addr, data))
+    if not chunks:
+        raise ValueError("S-record file contained no data records")
+    return chunks
+
+
+def parse_ihex(text: str) -> list[tuple[int, bytes]]:
+    """Parse Intel HEX (.hex/.ihex) into raw (addr, bytes) chunks."""
+    chunks: list[tuple[int, bytes]] = []
+    upper = 0
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        if not ln.startswith(":"):
+            continue
+        raw = bytes.fromhex(ln[1:])
+        if (sum(raw) & 0xFF) != 0:
+            raise ValueError(f"Intel HEX checksum mismatch: {ln[:24]}")
+        n = raw[0]
+        addr16 = (raw[1] << 8) | raw[2]
+        rtype = raw[3]
+        data = raw[4:4 + n]
+        if rtype == 0x00 and data:
+            chunks.append((upper + addr16, data))
+        elif rtype == 0x02 and n == 2:
+            upper = ((data[0] << 8) | data[1]) << 4
+        elif rtype == 0x04 and n == 2:
+            upper = ((data[0] << 8) | data[1]) << 16
+        elif rtype == 0x01:
+            break
+    if not chunks:
+        raise ValueError("Intel HEX file contained no data records")
+    return chunks
+
+
+def merge_flash_segments(chunks: list[tuple[int, bytes]], sector_size: int = 8192) -> list[tuple[int, bytes]]:
+    """Sort and coalesce flash chunks; fill gaps <= sector_size with 0xFF, split larger gaps.
+    Aligns each segment start down to 4 bytes and pads tail to 4 bytes with 0xFF."""
+    chunks = sorted(chunks, key=lambda x: x[0])
+    segs: list[tuple[int, bytearray]] = []
+    for addr, data in chunks:
+        if not segs:
+            segs.append((addr, bytearray(data)))
+            continue
+        base, buf = segs[-1]
+        end = base + len(buf)
+        if addr < end:
+            # Overlap: overwrite existing bytes and extend if needed
+            off = addr - base
+            if off + len(data) > len(buf):
+                buf.extend(b"\xff" * (off + len(data) - len(buf)))
+            buf[off:off + len(data)] = data
+        elif addr - end <= sector_size:
+            buf.extend(b"\xff" * (addr - end))
+            buf.extend(data)
+        else:
+            segs.append((addr, bytearray(data)))
+
+    out: list[tuple[int, bytes]] = []
+    for base, buf in segs:
+        if base & 3:
+            pad = base & 3
+            base -= pad
+            buf = bytearray(b"\xff" * pad) + buf
+        if len(buf) & 3:
+            buf.extend(b"\xff" * (4 - (len(buf) & 3)))
+        out.append((base, bytes(buf)))
+    return out
+
+
+def load_firmware_segments(spec: str, default_base: int, sector_size: int) -> list[tuple[int, bytes]]:
+    """Load .bin, .s37/.srec, or .hex firmware (optional ':0xADDR' override for .bin)."""
+    override_addr: int | None = None
+    path_s = spec
+    if ":" in spec and not Path(spec).is_file():
+        p_part, a_part = spec.rsplit(":", 1)
+        if Path(p_part).is_file():
+            path_s = p_part
+            override_addr = _parse_int(a_part)
+    p = Path(path_s)
+    if not p.is_file():
+        raise SystemExit(f"firmware file not found: {p}")
+    ext = p.suffix.lower()
+    if ext in (".s37", ".srec", ".mot"):
+        chunks = parse_srec(p.read_text("ascii"))
+        return merge_flash_segments(chunks, sector_size=sector_size)
+    if ext in (".hex", ".ihex"):
+        chunks = parse_ihex(p.read_text("ascii"))
+        return merge_flash_segments(chunks, sector_size=sector_size)
+    raw = p.read_bytes()
+    if not raw:
+        raise SystemExit(f"firmware file is empty: {p}")
+    addr = override_addr if override_addr is not None else default_base
+    return merge_flash_segments([(addr, raw)], sector_size=sector_size)
+
+
 def tar_add_bytes(tf: tarfile.TarFile, name: str, data: bytes) -> None:
     ti = tarfile.TarInfo(name=name)
     ti.size = len(data)
@@ -222,29 +340,53 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
 
     if args.erase_first:
         steps.append({"op": "dci_erase_device", "confirm": True})
+        steps.append({"op": "delay_ms", "ms": 300})
         warnings.append("dci_erase_device: mass-erases target main flash and user data")
 
     steps.append({"op": "dci_se_status"})
 
+    if args.erase_chip:
+        steps.append({"op": "halt"})
+        steps.append({"op": "erase_chip"})
+
     if args.fw:
-        fw_path = Path(args.fw)
-        if not fw_path.is_file():
-            raise SystemExit(f"firmware file not found: {fw_path}")
-        fw_bytes = fw_path.read_bytes()
-        if not fw_bytes:
-            raise SystemExit(f"firmware file is empty: {fw_path}")
-        fw_addr = _parse_int(args.fw_addr) if args.fw_addr is not None else tgt["flash_base"]
         ssz = tgt["sector_size"]
-        erase_sz = ((len(fw_bytes) + ssz - 1) // ssz) * ssz
-        blobs["firmware.bin"] = fw_bytes
-        steps.extend([
-            {"op": "halt"},
-            {"op": "erase_sectors", "addr": f"0x{fw_addr:08x}", "size": erase_sz, "finish": False},
-            {"op": "write_sectors", "file": "firmware.bin", "offset": 0, "size": len(fw_bytes),
-             "addr": f"0x{fw_addr:08x}", "finish": True},
-            {"op": "verify_crc32", "addr": f"0x{fw_addr:08x}", "size": len(fw_bytes),
-             "crc32": f"0x{(zlib.crc32(fw_bytes) & 0xFFFFFFFF):08x}"},
-        ])
+        default_addr = _parse_int(args.fw_addr) if args.fw_addr is not None else tgt["flash_base"]
+        raw_chunks: list[tuple[int, bytes]] = []
+        for spec in args.fw:
+            raw_chunks.extend(load_firmware_segments(spec, default_addr, ssz))
+        segments = merge_flash_segments(raw_chunks, sector_size=ssz)
+        if not args.erase_chip:
+            steps.append({"op": "reset", "halt": True})
+            # Compute minimal non-overlapping sector-aligned erase ranges
+            erase_ranges: list[tuple[int, int]] = []
+            for base, data in segments:
+                s_start = (base // ssz) * ssz
+                s_end = ((base + len(data) + ssz - 1) // ssz) * ssz
+                if erase_ranges and s_start <= erase_ranges[-1][1]:
+                    erase_ranges[-1] = (erase_ranges[-1][0], max(erase_ranges[-1][1], s_end))
+                else:
+                    erase_ranges.append((s_start, s_end))
+            for s_start, s_end in erase_ranges:
+                steps.append({"op": "erase_sectors", "addr": f"0x{s_start:08x}", "size": s_end - s_start, "finish": False})
+        for idx, (base, data) in enumerate(segments):
+            fname = "firmware.bin" if len(segments) == 1 else f"fw_{idx}.bin"
+            blobs[fname] = data
+            steps.append({
+                "op": "write_sectors",
+                "file": fname,
+                "offset": 0,
+                "size": len(data),
+                "addr": f"0x{base:08x}",
+                "finish": (idx == len(segments) - 1),
+            })
+        for base, data in segments:
+            steps.append({
+                "op": "verify_crc32",
+                "addr": f"0x{base:08x}",
+                "size": len(data),
+                "crc32": f"0x{(zlib.crc32(data) & 0xFFFFFFFF):08x}",
+            })
 
     verify_flag = not args.no_verify
 
@@ -302,6 +444,8 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
 
     if args.reset_after and not args.lock_debug:
         steps.append({"op": "reset", "halt": False})
+        steps.append({"op": "delay_ms", "ms": 300})
+        steps.append({"op": "dci_se_status"})
 
     if args.disable_device_erase:
         steps.append({"op": "dci_disable_device_erase", "confirm": True})
@@ -322,8 +466,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--read-only-check", action="store_true",
                     help="Emit a safe read-only manifest containing only dci_se_status")
     ap.add_argument("--erase-first", action="store_true",
-                    help="Prepend dci_erase_device before provisioning")
-    ap.add_argument("--fw", help="Optional firmware .bin to flash & CRC32-verify before locking")
+                    help="Prepend dci_erase_device before provisioning (for locked chips)")
+    ap.add_argument("--erase-chip", action="store_true",
+                    help="Full MSC mass erase (ERASEMAIN0) before flashing (keeps SW-DP active)")
+    ap.add_argument("--fw", action="append",
+                    help="Firmware image (.bin[:0xADDR], .s37/.srec, or .hex); may be repeated for bootloader + app")
     ap.add_argument("--fw-addr", help="Firmware flash base address (default: 0x00000000 MG21, 0x08000000 MG24)")
     ap.add_argument("--command-pubkey", help="Command ECDSA-P256 public key (.bin 64B/65B, .pem, .der, or 128-hex)")
     ap.add_argument("--sign-pubkey", help="Secure Boot Sign ECDSA-P256 public key (.bin 64B/65B, .pem, .der, or 128-hex)")
