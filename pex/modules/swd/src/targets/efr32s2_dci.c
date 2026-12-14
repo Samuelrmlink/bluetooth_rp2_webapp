@@ -257,8 +257,63 @@ int efr32_dci_write_otp_config(adiv5_ctx_t *dap, const uint32_t cfg[6], int veri
     return PEX_OK;
 }
 
+int efr32_dci_get_challenge(adiv5_ctx_t *dap, uint8_t challenge_out[16], uint16_t *se_status_out) {
+    if (!challenge_out) { return PEX_EINVAL; }
+    uint32_t tx[2] = { 8u, EFR32_DCI_CMD_GET_CHALLENGE };
+    uint32_t rx[4] = { 0, 0, 0, 0 };
+    uint32_t n = 0;
+    int rc = efr32_dci_xfer(dap, tx, 2u, rx, 4u, &n, se_status_out, 1000u);
+    if (rc < 0) { return rc; }
+    if (n < 4u) { return PEX_EIO; }
+    for (uint32_t i = 0; i < 4u; i++) { wr32_le(challenge_out + i * 4u, rx[i]); }
+    return PEX_OK;
+}
+
+int efr32_dci_roll_challenge(adiv5_ctx_t *dap, uint8_t challenge_out[16], uint16_t *se_status_out) {
+    uint32_t tx[2] = { 8u, EFR32_DCI_CMD_ROLL_CHALLENGE };
+    uint32_t rx[4] = { 0, 0, 0, 0 };
+    uint32_t n = 0;
+    int rc = efr32_dci_xfer(dap, tx, 2u, rx, 4u, &n, se_status_out, 1500u);
+    if (rc < 0) { return rc; }
+    if (challenge_out) {
+        if (n < 4u) { return PEX_EIO; }
+        for (uint32_t i = 0; i < 4u; i++) { wr32_le(challenge_out + i * 4u, rx[i]); }
+    }
+    return PEX_OK;
+}
+
+int efr32_dci_open_debug(adiv5_ctx_t *dap, uint32_t unlock_bits,
+                         const uint8_t *token, uint32_t token_len, uint16_t *se_status_out) {
+    if (!token || token_len == 0u || (token_len & 3u) != 0u || token_len > 256u) {
+        return PEX_EINVAL;
+    }
+    uint32_t bits = unlock_bits ? (unlock_bits | (1u << 1)) : EFR32_DCI_DEBUG_UNLOCK_ALL;
+    uint32_t payload_words = token_len / 4u;
+    uint32_t tx_nwords = 3u + payload_words;
+    uint32_t tx[67];
+    tx[0] = tx_nwords * 4u;
+    tx[1] = EFR32_DCI_CMD_OPEN_DEBUG;
+    tx[2] = bits;
+    for (uint32_t i = 0; i < payload_words; i++) {
+        tx[3u + i] = rd32_le(token + i * 4u);
+    }
+    int rc = efr32_dci_xfer(dap, tx, tx_nwords, NULL, 0u, NULL, se_status_out, 2500u);
+    memset(tx, 0, tx_nwords * sizeof(uint32_t));
+    return rc;
+}
+
 int efr32_dci_lock_debug(adiv5_ctx_t *dap, uint16_t *se_status_out) {
     uint32_t tx[2] = { 8u, EFR32_DCI_CMD_LOCK_DEBUG };
+    return efr32_dci_xfer(dap, tx, 2u, NULL, 0u, NULL, se_status_out, 1500u);
+}
+
+int efr32_dci_enable_secure_debug(adiv5_ctx_t *dap, uint16_t *se_status_out) {
+    uint32_t tx[2] = { 8u, EFR32_DCI_CMD_ENABLE_SECURE_DEBUG };
+    return efr32_dci_xfer(dap, tx, 2u, NULL, 0u, NULL, se_status_out, 1500u);
+}
+
+int efr32_dci_disable_secure_debug(adiv5_ctx_t *dap, uint16_t *se_status_out) {
+    uint32_t tx[2] = { 8u, EFR32_DCI_CMD_DISABLE_SECURE_DEBUG };
     return efr32_dci_xfer(dap, tx, 2u, NULL, 0u, NULL, se_status_out, 1500u);
 }
 

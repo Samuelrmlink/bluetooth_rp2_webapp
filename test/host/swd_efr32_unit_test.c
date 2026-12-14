@@ -141,7 +141,7 @@ static struct {
     /* Simulated Series 2 HSE DCI (ADIv5 AP #1) */
     uint32_t dci_csw;
     uint32_t dci_tar;
-    uint32_t dci_tx[32];
+    uint32_t dci_tx[96];
     uint32_t dci_tx_len;
     uint32_t dci_rx[32];
     uint32_t dci_rx_len;
@@ -156,8 +156,12 @@ static struct {
     int      dci_otp_set;
     uint32_t dci_otp_cfg[6];
     int      dci_debug_locked;
+    int      dci_secure_debug_enabled;
     int      dci_erase_disabled;
     int      dci_erase_calls;
+    int      dci_open_debug_calls;
+    uint32_t dci_last_unlock_bits;
+    uint32_t dci_challenge_seq;
     int      dci_bad_parity_seen;
 
     int      phase;
@@ -449,8 +453,9 @@ static void dci_exec_cmd(void) {
             0x00000020u, 0u, 0u, 0u, 0x00000020u,
             0x0001020Du, /* SE FW 1.2.13 */
             0x00000000u,
-            (uint32_t)(g_mcu.dci_debug_locked ? 1u : 0u) |
-                (uint32_t)(g_mcu.dci_erase_disabled ? 2u : 0u),
+            (uint32_t)(g_mcu.dci_debug_locked ? ((1u << 0) | (1u << 5)) : 0u) |
+                (uint32_t)(g_mcu.dci_erase_disabled ? 0u : (1u << 1)) |
+                (uint32_t)(g_mcu.dci_secure_debug_enabled ? (1u << 2) : 0u),
             g_mcu.dci_otp_set ? ((g_mcu.dci_otp_cfg[0] & (1u << 16)) ? 1u : 0u) : 0xFFFFFFFFu
         };
         dci_set_resp(0u, st, 9u);
@@ -521,11 +526,47 @@ static void dci_exec_cmd(void) {
     }
     if (cmd == 0x430C0000u && n == 2u) { /* LOCK_DEBUG */
         g_mcu.dci_debug_locked = 1;
+        g_mcu.devinfo_locked = 1;
         dci_set_resp(0u, NULL, 0u);
         return;
     }
-    if (cmd == 0x430D0000u && n == 2u) { /* DISABLE_DEVICE_ERASE */
+    if (cmd == 0x430D0000u && n == 2u) { /* ENABLE_SECURE_DEBUG */
+        g_mcu.dci_secure_debug_enabled = 1;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0x430E0000u && n == 2u) { /* DISABLE_SECURE_DEBUG */
+        g_mcu.dci_secure_debug_enabled = 0;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0x43100000u && n == 2u) { /* DISABLE_DEVICE_ERASE */
         g_mcu.dci_erase_disabled = 1;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0xFD000001u && n == 2u) { /* GET_CHALLENGE */
+        uint32_t s = g_mcu.dci_challenge_seq;
+        uint32_t ch[4] = { 0x11223344u + s, 0x55667788u + s, 0x99AABBCCu + s, 0xDDEEFF00u + s };
+        dci_set_resp(0u, ch, 4u);
+        return;
+    }
+    if (cmd == 0xFD000101u && n == 2u) { /* ROLL_CHALLENGE */
+        g_mcu.dci_challenge_seq++;
+        uint32_t s = g_mcu.dci_challenge_seq;
+        uint32_t ch[4] = { 0x11223344u + s, 0x55667788u + s, 0x99AABBCCu + s, 0xDDEEFF00u + s };
+        dci_set_resp(0u, ch, 4u);
+        return;
+    }
+    if (cmd == 0xFD010001u && n == 58u) { /* OPEN_DEBUG (3 hdr + 39 cert + 16 sig) */
+        if (!g_mcu.dci_secure_debug_enabled || g_mcu.dci_tx[3] != 0xE5ECCE01u) {
+            dci_set_resp(0x0002u, NULL, 0u);
+            return;
+        }
+        g_mcu.dci_last_unlock_bits = g_mcu.dci_tx[2];
+        g_mcu.dci_open_debug_calls++;
+        g_mcu.dci_debug_locked = 0;
+        g_mcu.devinfo_locked = 0;
         dci_set_resp(0u, NULL, 0u);
         return;
     }
@@ -570,7 +611,7 @@ static void dci_ap_write(uint8_t full, uint32_t val) {
     if (full == 0x00u) { g_mcu.dci_csw = val; return; }
     if (full == 0x04u) { g_mcu.dci_tar = val; return; }
     if (full == 0x0Cu && g_mcu.dci_tar == 0x1000u) { /* DCI_WDATA */
-        if (g_mcu.dci_tx_len < 32u) {
+        if (g_mcu.dci_tx_len < 96u) {
             g_mcu.dci_tx[g_mcu.dci_tx_len++] = val;
         }
         g_mcu.dci_wpending_polls = 1;
@@ -1210,6 +1251,44 @@ int main(void) {
     /* Device erase must now be refused by SE since DISABLE_DEVICE_ERASE was burned */
     expect(call_op("swd.dci", "{\"action\":\"erase_device\",\"confirm\":true}", reply, sizeof reply) < 0,
            "erase_device rejected after disable_device_erase");
+
+    /* Secure Debug: enable_secure_debug, get_challenge, roll_challenge, and open_debug */
+    expect(call_op("swd.dci", "{\"action\":\"enable_secure_debug\",\"confirm\":true}", reply, sizeof reply) > 0,
+           "dci enable_secure_debug with confirm:true");
+    expect(call_op("swd.dci", "{\"action\":\"se_status\"}", reply, sizeof reply) > 0, "se_status with secure_debug");
+    expect(strstr(reply, "\"secure_debug_enabled\":true") != NULL, "se_status decodes secure_debug_enabled=true");
+    expect(strstr(reply, "\"debug_lock_active\":true") != NULL, "se_status decodes debug_lock_active=true");
+
+    expect(call_op("swd.dci", "{\"action\":\"get_challenge\"}", reply, sizeof reply) > 0, "dci get_challenge");
+    expect(strstr(reply, "4433221188776655ccbbaa9900ffeedd") != NULL, "get_challenge returned 16-byte nonce");
+
+    expect(call_op("swd.dci", "{\"action\":\"roll_challenge\"}", reply, sizeof reply) > 0, "dci roll_challenge");
+    expect(strstr(reply, "4533221189776655cdbbaa9901ffeedd") != NULL, "roll_challenge rotated 16-byte nonce");
+
+    {
+        /* Build 220-byte unlock token with AN1190 magic 0xE5ECCE01 and unlock_bits=0x3E */
+        uint8_t tok[220];
+        memset(tok, 0xA5, sizeof tok);
+        wr32_le(tok + 0, 0xE5ECCE01u);
+        wr32_le(tok + 4, 0x0000003Eu);
+        wr32_le(tok + 8, 0x00000000u);
+        char tok_hex[441];
+        static const char hx[] = "0123456789abcdef";
+        for (size_t i = 0; i < sizeof tok; i++) {
+            tok_hex[i * 2]     = hx[(tok[i] >> 4) & 0xFu];
+            tok_hex[i * 2 + 1] = hx[tok[i] & 0xFu];
+        }
+        tok_hex[440] = 0;
+        char open_params[560];
+        snprintf(open_params, sizeof open_params,
+                 "{\"action\":\"open_debug\",\"unlock_bits\":\"0x3e\",\"token_hex\":\"%s\"}", tok_hex);
+        expect(call_op("swd.dci", open_params, reply, sizeof reply) > 0, "dci open_debug succeeded");
+        expect(strstr(reply, "\"unlocked\":true") != NULL && strstr(reply, "\"locked\":false") != NULL,
+               "open_debug re-probed AHB-AP and reported unlocked=true");
+        expect(g_mcu.dci_open_debug_calls == 1 && g_mcu.dci_last_unlock_bits == 0x0000003Eu &&
+               g_mcu.dci_debug_locked == 0 && g_mcu.devinfo_locked == 0,
+               "open_debug unlocked simulated EFR32 debug port");
+    }
 
     /* Manifest step without confirm:true must fail cleanly even with on_error:continue */
     g_nevts = 0;

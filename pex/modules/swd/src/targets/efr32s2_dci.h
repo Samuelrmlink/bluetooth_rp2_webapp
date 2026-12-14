@@ -13,7 +13,7 @@
 #define EFR32_DCI_STATUS_WPENDING       (1u << 0)
 #define EFR32_DCI_STATUS_RDATAVALID     (1u << 8)
 
-/* Verified Series 2 HSE DCI command opcodes */
+/* Verified Series 2 HSE DCI command opcodes (sli_se_manager_mailbox.h / AN1303) */
 #define EFR32_DCI_CMD_READ_SE_SERIAL       0xFE000000u
 #define EFR32_DCI_CMD_READ_SE_STATUS       0xFE010000u
 #define EFR32_DCI_CMD_READ_OTP_CONFIG      0xFE040000u
@@ -24,8 +24,21 @@
 #define EFR32_DCI_CMD_READ_CMD_PUBKEY      0xFF080201u
 #define EFR32_DCI_CMD_WRITE_AES128_KEY     0xFF0B0501u
 #define EFR32_DCI_CMD_LOCK_DEBUG           0x430C0000u
-#define EFR32_DCI_CMD_DISABLE_DEVICE_ERASE 0x430D0000u
+#define EFR32_DCI_CMD_ENABLE_SECURE_DEBUG  0x430D0000u
+#define EFR32_DCI_CMD_DISABLE_SECURE_DEBUG 0x430E0000u
 #define EFR32_DCI_CMD_ERASE_DEVICE         0x430F0000u
+#define EFR32_DCI_CMD_DISABLE_DEVICE_ERASE 0x43100000u
+#define EFR32_DCI_CMD_GET_CHALLENGE        0xFD000001u
+#define EFR32_DCI_CMD_ROLL_CHALLENGE       0xFD000101u
+#define EFR32_DCI_CMD_OPEN_DEBUG           0xFD010001u
+
+/* Debug unlock option bitmask (sl_se_open_debug):
+ * bit 1 = unlock DAP, bit 2 = NS invasive, bit 3 = NS non-invasive,
+ * bit 4 = S invasive, bit 5 = S non-invasive. */
+#define EFR32_DCI_DEBUG_UNLOCK_ALL         0x0000003Eu
+#define EFR32_DCI_ACCESS_CERT_SIZE         156u
+#define EFR32_DCI_CHALLENGE_SIG_SIZE       64u
+#define EFR32_DCI_UNLOCK_TOKEN_SIZE        (EFR32_DCI_ACCESS_CERT_SIZE + EFR32_DCI_CHALLENGE_SIG_SIZE)
 
 /* Public key slot identifiers */
 #define EFR32_DCI_SLOT_SIGN             1u
@@ -50,6 +63,12 @@ int efr32_dci_read_otp_config(adiv5_ctx_t *dap, uint32_t cfg_out[6], uint16_t *s
 int efr32_dci_read_pubkey(adiv5_ctx_t *dap, uint8_t slot, uint8_t key_out[64],
                           uint16_t *se_status_out);
 
+/* Non-destructive Secure Debug challenge-response (AN1190 / AN1303) */
+int efr32_dci_get_challenge(adiv5_ctx_t *dap, uint8_t challenge_out[16], uint16_t *se_status_out);
+int efr32_dci_roll_challenge(adiv5_ctx_t *dap, uint8_t challenge_out[16], uint16_t *se_status_out);
+int efr32_dci_open_debug(adiv5_ctx_t *dap, uint32_t unlock_bits,
+                         const uint8_t *token, uint32_t token_len, uint16_t *se_status_out);
+
 /* Guarded OTP / Key / Lifecycle writes (caller must enforce explicit confirm=true!) */
 int efr32_dci_write_pubkey(adiv5_ctx_t *dap, uint8_t slot, const uint8_t key64[64],
                            int verify, uint16_t *se_status_out);
@@ -57,6 +76,8 @@ int efr32_dci_write_aes128(adiv5_ctx_t *dap, const uint8_t key16[16], uint16_t *
 int efr32_dci_write_otp_config(adiv5_ctx_t *dap, const uint32_t cfg[6], int verify,
                                uint16_t *se_status_out);
 int efr32_dci_lock_debug(adiv5_ctx_t *dap, uint16_t *se_status_out);
+int efr32_dci_enable_secure_debug(adiv5_ctx_t *dap, uint16_t *se_status_out);
+int efr32_dci_disable_secure_debug(adiv5_ctx_t *dap, uint16_t *se_status_out);
 int efr32_dci_disable_device_erase(adiv5_ctx_t *dap, uint16_t *se_status_out);
 int efr32_dci_erase_device(adiv5_ctx_t *dap, uint16_t *se_status_out);
 

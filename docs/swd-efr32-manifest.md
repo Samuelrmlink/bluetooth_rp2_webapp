@@ -202,3 +202,38 @@ python3 tools/swd_efr32_provision.py \
 - Combined 15-step archive (`440,320 B`: `425,984 B` ECDSA-signed Gecko Bootloader + App, Command/Sign pubkeys, AES-128 key, Secure Boot + tamper OTP config, `reset`, `DISABLE_DEVICE_ERASE`, `LOCK_DEBUG`): **`27.34 s`** total over Wi-Fi (`4000 kHz` PIO + MSC/CRC32 SRAM stubs).
 - On a board with previously burned OTP keys/config (`--otp-on-error continue`), each already-programmed OTP step returned `rc=-12` (`se_status=7` / `1`) with `"continued": true`, the freshly flashed image verified CRC32 and reset cleanly, and Phase 4 locked debug (`locked: true` on `AP #0`, `words[7]=0x00000027` on `AP #1` DCI).
 
+---
+
+## 7. Non-Destructive Secure Debug Unlock (`tools/efr32_secure_debug.py`)
+
+When an EFR32 Series 2 device has **Debug Lock** applied with **Secure Debug enabled** (`se_status` `debug_lock_active: true`, `secure_debug_enabled: true`) and an OTP `command` ECDSA P-256 public key provisioned, `swd.dci` supports Silicon Labs' AN1190 / AN1303 challenge-response unlock without erasing flash or OTP:
+
+| `swd.dci` Action | DCI Opcode | Description |
+|---|---|---|
+| `get_challenge` | `0xFD000001` | Reads the chip's active 16-byte challenge nonce (`challenge_hex`). |
+| `roll_challenge` | `0xFD000101` | Invalidates the current challenge and generates a fresh 16-byte nonce. |
+| `open_debug` | `0xFD010001` | Sends `unlock_bits` (default `0x0000003E`) + 220-byte `token_hex` (156 B signed Access Certificate + 64 B Challenge Signature) and re-probes AHB-AP #0 immediately. |
+| `enable_secure_debug` | `0x430D0000` | Enables Secure Debug (requires `confirm: true`, before lock). |
+| `disable_secure_debug` | `0x430E0000` | Disables Secure Debug (requires `confirm: true`). |
+
+All ECDSA P-256 signing happens **locally on the host PC** via `tools/efr32_secure_debug.py` (the `command` private key never leaves the PC):
+
+```bash
+# Inspect SE status, debug lock flags, 16-byte challenge, and provisioned keys over CDC-NCM:
+python3 tools/efr32_secure_debug.py --host 192.168.8.1 status
+
+# Non-destructively unlock AHB-AP debug using the command private key PEM:
+python3 tools/efr32_secure_debug.py --host 192.168.8.1 unlock \
+    --command-key /path/to/command_key.pem --roll-after
+
+# Or unlock using a pre-signed 156-byte Access Certificate + delegated cert key:
+python3 tools/efr32_secure_debug.py --host 192.168.8.1 unlock \
+    --cert access_certificate.bin --cert-key cert_key.pem
+
+# Generate a signed 156-byte Access Certificate offline:
+python3 tools/efr32_secure_debug.py gencert \
+    --serial 0000000000000000540f57fffec9d9ae \
+    --command-key /path/to/command_key.pem --out access_certificate.bin
+```
+
+

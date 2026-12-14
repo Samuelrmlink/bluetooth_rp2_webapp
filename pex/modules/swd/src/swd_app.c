@@ -573,6 +573,13 @@ static int op_swd_dci(void *arg, const char *params, char *reply, size_t cap) {
                          (unsigned)(v & 0xFFu));
             pex_jw_str(&w, "se_fw", fw);
         }
+        if (n >= 8u) {
+            uint32_t dbg = words[7];
+            pex_jw_bool(&w, "debug_lock_applied",   (dbg & (1u << 0)) != 0u);
+            pex_jw_bool(&w, "device_erase_enabled", (dbg & (1u << 1)) != 0u);
+            pex_jw_bool(&w, "secure_debug_enabled", (dbg & (1u << 2)) != 0u);
+            pex_jw_bool(&w, "debug_lock_active",    (dbg & (1u << 5)) != 0u);
+        }
         if (n >= 9u) {
             int otp_init = (words[8] != 0xFFFFFFFFu);
             pex_jw_bool(&w, "otp_init", otp_init);
@@ -648,6 +655,81 @@ static int op_swd_dci(void *arg, const char *params, char *reply, size_t cap) {
         return pex_jw_finish(&w);
     }
 
+    if (strcmp(act, "get_challenge") == 0) {
+        uint8_t chal[16];
+        int rc = efr32_dci_get_challenge(&s_dap, chal, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI get_challenge failed"); }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "se_status", (int64_t)se_st);
+        pex_jw_hex(&w, "challenge_hex", chal, 16u);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
+    if (strcmp(act, "roll_challenge") == 0) {
+        uint8_t chal[16];
+        int rc = efr32_dci_roll_challenge(&s_dap, chal, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI roll_challenge failed"); }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "se_status", (int64_t)se_st);
+        pex_jw_hex(&w, "challenge_hex", chal, 16u);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
+    if (strcmp(act, "open_debug") == 0) {
+        uint32_t unlock_bits = EFR32_DCI_DEBUG_UNLOCK_ALL;
+        (void)parse_u32_field(params, "unlock_bits", &unlock_bits);
+        char hexbuf[452];
+        uint8_t tok[EFR32_DCI_UNLOCK_TOKEN_SIZE];
+        int tok_len = 0;
+        if (pex_json_str(params, "token_hex", hexbuf, sizeof hexbuf) && hexbuf[0]) {
+            tok_len = hex_decode(hexbuf, tok, sizeof tok);
+            if (tok_len != (int)EFR32_DCI_UNLOCK_TOKEN_SIZE) {
+                memset(hexbuf, 0, sizeof hexbuf);
+                return reply_err(reply, cap, PEX_EINVAL,
+                                 "token_hex must be 220 bytes (440 hex chars: 156B access_cert + 64B challenge_sig)");
+            }
+        } else {
+            int ok_cert = pex_json_str(params, "cert_hex", hexbuf, sizeof hexbuf) &&
+                          hex_decode(hexbuf, tok, EFR32_DCI_ACCESS_CERT_SIZE) == (int)EFR32_DCI_ACCESS_CERT_SIZE;
+            int ok_sig = ok_cert && pex_json_str(params, "sig_hex", hexbuf, sizeof hexbuf) &&
+                         hex_decode(hexbuf, tok + EFR32_DCI_ACCESS_CERT_SIZE, EFR32_DCI_CHALLENGE_SIG_SIZE) == (int)EFR32_DCI_CHALLENGE_SIG_SIZE;
+            if (!ok_sig) {
+                memset(hexbuf, 0, sizeof hexbuf);
+                return reply_err(reply, cap, PEX_EINVAL,
+                                 "need token_hex (220B) or cert_hex (156B) + sig_hex (64B)");
+            }
+            tok_len = (int)EFR32_DCI_UNLOCK_TOKEN_SIZE;
+        }
+        memset(hexbuf, 0, sizeof hexbuf);
+
+        int rc = efr32_dci_open_debug(&s_dap, unlock_bits, tok, (uint32_t)tok_len, &se_st);
+        memset(tok, 0, sizeof tok);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI open_debug failed"); }
+
+        /* Re-probe AHB-AP #0 so s_tinfo reflects unlocked state immediately */
+        if (s_tgt && s_tgt->probe) {
+            (void)s_tgt->probe(&s_dap, &s_tinfo);
+        }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_bool(&w, "ok", 1);
+        pex_jw_int(&w, "se_status", (int64_t)se_st);
+        pex_jw_bool(&w, "unlocked", !s_tinfo.locked);
+        pex_jw_bool(&w, "locked", s_tinfo.locked ? 1 : 0);
+        pex_jw_int(&w, "id_reg", (int64_t)s_tinfo.id_reg);
+        pex_jw_int(&w, "flash_size", (int64_t)s_tinfo.flash_size);
+        pex_jw_int(&w, "ram_size", (int64_t)s_tinfo.ram_size);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
     /* All OTP / key / lifecycle mutations require explicit confirm: true */
     int confirm = 0;
     pex_json_bool(params, "confirm", &confirm);
@@ -712,6 +794,20 @@ static int op_swd_dci(void *arg, const char *params, char *reply, size_t cap) {
         int rc = efr32_dci_lock_debug(&s_dap, &se_st);
         if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI lock_debug failed"); }
         pex_snprintf(reply, cap, "{\"ok\":true,\"locked\":true,\"se_status\":0}");
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "enable_secure_debug") == 0) {
+        int rc = efr32_dci_enable_secure_debug(&s_dap, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI enable_secure_debug failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"secure_debug_enabled\":true,\"se_status\":0}");
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "disable_secure_debug") == 0) {
+        int rc = efr32_dci_disable_secure_debug(&s_dap, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI disable_secure_debug failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"secure_debug_enabled\":false,\"se_status\":0}");
         return (int)strlen(reply);
     }
 
