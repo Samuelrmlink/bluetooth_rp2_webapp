@@ -19,14 +19,16 @@ FLASH_TOOL    := $(REPO_ROOT)/tools/rl78_flash.py
 # User-configurable LCD parameters
 # VMODE: boost | cap_split | ext_res
 VMODE         ?= boost
-# VLCD: boost reference (0x04=1.00V -> 4.00V VL4 at 1/4 bias)
-VLCD          ?= 0x04
+# VLCD: boost reference (0x04=4.00V, 0x06=4.40V nominal / ~4.15V loaded at 1/4 bias)
+VLCD          ?= 0x06
 # USE_XT1: 0 = internal fIL 15 kHz (~58.6 Hz), 1 = XT1 32.768 kHz (64 Hz)
 USE_XT1       ?= 0
 # STEP_MS: dwell time per element (ms)
 STEP_MS       ?= 250
 # ALL_ON_MS: startup all-ON check (ms, 0 to skip)
 ALL_ON_MS     ?= 1000
+# ALL_ON_ONLY: 1 = hold all 8x32 elements continuously ON (diagnostic mode)
+ALL_ON_ONLY   ?= 0
 # SCAN_ORDER: com (COM0..7 outer) | seg (SEG4..35 outer)
 SCAN_ORDER    ?= com
 # SEG_FIRST / SEG_COUNT: physical segment range (default SEG4..SEG35)
@@ -73,6 +75,7 @@ CFLAGS := \
 	-DLCD_USE_XT1=$(USE_XT1)u \
 	-DLCD_STEP_MS=$(STEP_MS)u \
 	-DLCD_ALL_ON_MS=$(ALL_ON_MS)u \
+	-DLCD_ALL_ON_ONLY=$(ALL_ON_ONLY)u \
 	-DLCD_SCAN_SEG_FIRST=$(SCAN_SEG_FIRST)u \
 	-DLCD_SEG_FIRST=$(SEG_FIRST)u \
 	-DLCD_SEG_COUNT=$(SEG_COUNT)u

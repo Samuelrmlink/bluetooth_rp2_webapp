@@ -40,6 +40,7 @@
 #define PM6     RL78_REG8(0xFF26u)
 #define PM7     RL78_REG8(0xFF27u)
 #define PM12    RL78_REG8(0xFF2Cu)
+#define PM13    RL78_REG8(0xFF2Du)  /* RL78/L13 P130/SEG28 port mode register */
 
 /* LCD Controller/Driver 1st SFRs */
 #define LCDM0   RL78_REG8(0xFF40u)  /* LCD mode register 0 */
@@ -58,11 +59,17 @@
 /* Pull-up resistors (0 = off, 1 = on; reset = 0x00) */
 #define PU0     RL78_REG8(0x0030u)
 #define PU1     RL78_REG8(0x0031u)
+#define PU2     RL78_REG8(0x0032u)
 #define PU3     RL78_REG8(0x0033u)
 #define PU4     RL78_REG8(0x0034u)
 #define PU5     RL78_REG8(0x0035u)
 #define PU7     RL78_REG8(0x0037u)
 #define PU12    RL78_REG8(0x003Cu)
+
+/* Port mode control & A/D port config (1 = analog ANI mode [reset=0xFF], 0 = digital/SEG) */
+#define PMC1    RL78_REG8(0x0061u)  /* bit 0 = P10/ANI22/SEG35 */
+#define PMC2    RL78_REG8(0x0062u)  /* bits 2..7 = P22..P27/ANI16..ANI21/SEG29..SEG34 */
+#define ADPC    RL78_REG8(0x0076u)  /* 0x01 = all digital I/O */
 
 /* Subsystem / low-speed clock routing */
 #define PER0    RL78_REG8(0x00F0u)  /* Peripheral enable register 0 */

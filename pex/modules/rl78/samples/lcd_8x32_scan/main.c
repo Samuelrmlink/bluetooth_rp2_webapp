@@ -61,6 +61,10 @@
 #define LCD_ALL_ON_MS       1000u
 #endif
 
+#ifndef LCD_ALL_ON_ONLY
+#define LCD_ALL_ON_ONLY     0u
+#endif
+
 #ifndef LCD_SCAN_SEG_FIRST
 #define LCD_SCAN_SEG_FIRST  0u
 #endif
@@ -116,45 +120,112 @@ static uint8_t bit8(uint8_t idx) {
     return m;
 }
 
+/*
+ * Build a 51-bit segment enable mask covering [LCD_SEG_FIRST .. LCD_SEG_FIRST + LCD_SEG_COUNT - 1]
+ * and program PFSEG0..PFSEG6 + PMx + Px per RL78/L13 Hardware Manual Table 4-7:
+ *
+ *   PFSEGxx = 1, PMxx = 1 (reset default) -> Digital input invalid mode (Hi-Z / OFF!)
+ *   PFSEGxx = 1, PMxx = 0, Pxx = 0        -> Active LCD Segment output (SEGxx)
+ *
+ * 80-pin R5F10WMG port-to-SEG mapping for SEG4..SEG35:
+ *   SEG4..SEG11  -> P50..P57  (P5,  PM5  bits 0..7)
+ *   SEG12..SEG19 -> P70..P77  (P7,  PM7  bits 0..7)
+ *   SEG20..SEG25 -> P30..P35  (P3,  PM3  bits 0..5)
+ *   SEG26..SEG27 -> P46..P47  (P4,  PM4  bits 6..7)  [preserves P40=TOOL0, P41=LED1, P42=LED2]
+ *   SEG28        -> P130      (P13, PM13 bit  0)
+ *   SEG29..SEG34 -> P22..P27  (P2,  PM2, PMC2 bits 2..7) [PMC2 resets to 0xFF analog!]
+ *   SEG35        -> P10       (P1,  PM1, PMC1 bit  0)    [PMC1 resets to 0xFF analog!]
+ */
+static void lcd_enable_seg_port(uint8_t seg) {
+    if (seg >= 4u && seg <= 11u) {
+        uint8_t m = bit8((uint8_t)(seg - 4u));
+        P5  &= (uint8_t)~m;
+        PM5 &= (uint8_t)~m;
+    } else if (seg >= 12u && seg <= 19u) {
+        uint8_t m = bit8((uint8_t)(seg - 12u));
+        P7  &= (uint8_t)~m;
+        PM7 &= (uint8_t)~m;
+    } else if (seg >= 20u && seg <= 25u) {
+        uint8_t m = bit8((uint8_t)(seg - 20u));
+        P3  &= (uint8_t)~m;
+        PM3 &= (uint8_t)~m;
+    } else if (seg >= 26u && seg <= 27u) {
+        uint8_t m = bit8((uint8_t)(seg - 20u)); /* bits 6, 7 */
+        P4  &= (uint8_t)~m;
+        PM4 &= (uint8_t)~m;
+    } else if (seg == 28u) {
+        P13  &= (uint8_t)~0x01u;
+        PM13 &= (uint8_t)~0x01u;
+    } else if (seg >= 29u && seg <= 34u) {
+        uint8_t m = bit8((uint8_t)(seg - 27u)); /* bits 2..7 */
+        PMC2 &= (uint8_t)~m;
+        P2   &= (uint8_t)~m;
+        PM2  &= (uint8_t)~m;
+    } else if (seg == 35u) {
+        PMC1 &= (uint8_t)~0x01u;
+        P1   &= (uint8_t)~0x01u;
+        PM1  &= (uint8_t)~0x01u;
+    }
+}
+
+/*
+ * RL78/L13 silicon quirk (R01UH0382EJ):
+ * Slot 26 (PFSEG3 bit 2 = PFDEG, and SEG_RAM offset 0x1A = 0xF041A) is
+ * reserved ("Use prohibited"). Every physical segment >= 26 is shifted by +1
+ * in BOTH PFSEG0..PFSEG6 and SEG_RAM (0xF0400..0xF0433):
+ *   SEG0..SEG25  -> slot 0..25   (0xF0400..0xF0419)
+ *   slot 26      -> PFDEG = 0 / 0xF041A untouched
+ *   SEG26..SEG50 -> slot 27..51  (0xF041B..0xF0433)
+ */
+static uint8_t lcd_seg_slot(uint8_t seg) {
+    return (seg >= 26u) ? (uint8_t)(seg + 1u) : seg;
+}
+
 static void lcd_pins_init(void) {
     uint8_t pf[7] = { 0, 0, 0, 0, 0, 0, 0 };
-
-    for (uint8_t i = 0; i < LCD_SEG_COUNT; i++) {
-        uint8_t seg = (uint8_t)(LCD_SEG_FIRST + i);
-        if (seg >= 4u && seg <= 50u) {
-            pf[seg >> 3] |= bit8((uint8_t)(seg & 7u));
-        }
-    }
 
     /* Disable digital Schmitt trigger input buffers on VL3/P125 and CAPL/P126, CAPH/P127 */
     ISCLCD = 0x00u;
 
+    /* Switch A/D multiplexed pins to digital/SEG mode */
+    ADPC = 0x01u;
+
     /* Ensure no pull-ups interfere with LCD drive voltages */
     PU0 = 0x00u;
     PU1 = 0x00u;
+    PU2 = 0x00u;
     PU3 = 0x00u;
     PU5 = 0x00u;
     PU7 = 0x00u;
 
-    /* Route the selected 32 segment pins to the LCD controller */
+    for (uint8_t i = 0; i < LCD_SEG_COUNT; i++) {
+        uint8_t seg = (uint8_t)(LCD_SEG_FIRST + i);
+        if (seg >= 4u && seg <= 50u) {
+            uint8_t slot = lcd_seg_slot(seg);
+            pf[slot >> 3] |= bit8((uint8_t)(slot & 7u));
+            lcd_enable_seg_port(seg);
+        }
+    }
+
+    /* Route the selected segment pins to the LCD controller (PFSEG3 bit 2 = PFDEG = 0) */
     PFSEG0 = (uint8_t)(pf[0] & 0xF0u);
     PFSEG1 = pf[1];
     PFSEG2 = pf[2];
-    PFSEG3 = pf[3];
+    PFSEG3 = (uint8_t)(pf[3] & 0xFBu);
     PFSEG4 = pf[4];
     PFSEG5 = pf[5];
-    PFSEG6 = (uint8_t)(pf[6] & 0x07u);
+    PFSEG6 = (uint8_t)(pf[6] & 0x0Fu);
 }
 
 static void lcd_clear_all(void) {
     for (uint8_t i = 0; i < LCD_SEG_COUNT; i++) {
-        SEG_RAM[LCD_SEG_FIRST + i] = 0x00u;
+        SEG_RAM[lcd_seg_slot((uint8_t)(LCD_SEG_FIRST + i))] = 0x00u;
     }
 }
 
 static void lcd_fill_all(uint8_t pattern) {
     for (uint8_t i = 0; i < LCD_SEG_COUNT; i++) {
-        SEG_RAM[LCD_SEG_FIRST + i] = pattern;
+        SEG_RAM[lcd_seg_slot((uint8_t)(LCD_SEG_FIRST + i))] = pattern;
     }
 }
 
@@ -191,15 +262,15 @@ static void lcd_init_8x32(void) {
 
     /* 5. Configure LCDM0: voltage generation mode + A-waveform + 8-time slice + 1/4 bias */
 #if LCD_VOLTAGE_MODE == 1u
-    /* Internal voltage boosting requires VLCD set BEFORE MDSET = 01 */
-    VLCD = (uint8_t)(LCD_VLCD & 0x1Fu);
+    /* Select internal voltage boost + 8-time slice + 1/4 bias, then set VLCD */
     LCDM0 = (uint8_t)(LCDM0_MDSET_BOOST | LCDM0_LWAVE_A |
                       LCDM0_LDTY_8SLICE | LCDM0_LBAS_1_4);
-    /* Wait >= 5 ms after setting MDSET=01 before enabling VLCON */
+    VLCD  = (uint8_t)(LCD_VLCD & 0x1Fu);
+    /* Wait >= 5 ms (tVWAIT1) for reference voltage setup before VLCON=1 */
     delay_ms(10u);
-    /* Set LCDVLM and start internal boost circuit (BLON=0, LCDSEL=0 required for 8-COM) */
+    /* Start internal voltage boost circuit (BLON=0, LCDSEL=0 required for 8-COM) */
     LCDM1 = (uint8_t)(LCDM1_VLCON | (LCD_VLM_LOW_VDD ? LCDM1_LCDVLM : 0u));
-    /* Wait >= 500 ms for VL1..VL4 reference capacitors to charge and stabilize */
+    /* Wait >= 500 ms (tVWAIT2) for VL1..VL4 capacitors to charge and stabilize */
     delay_ms(500u);
 #elif LCD_VOLTAGE_MODE == 2u
     LCDM0 = (uint8_t)(LCDM0_MDSET_CAP_SPLIT | LCDM0_LWAVE_A |
@@ -218,19 +289,30 @@ static void lcd_init_8x32(void) {
     LCDM1 |= (uint8_t)(LCDM1_SCOC | LCDM1_LCDON);
 }
 
+#if !LCD_ALL_ON_ONLY
 /* Light exactly one element at (com in 0..7, seg_idx in 0..31 -> SEG4..SEG35). */
 static void lcd_set_single_element(uint8_t com, uint8_t seg_idx) {
-    SEG_RAM[LCD_SEG_FIRST + seg_idx] = bit8(com);
+    SEG_RAM[lcd_seg_slot((uint8_t)(LCD_SEG_FIRST + seg_idx))] = bit8(com);
 }
 
 static void lcd_clear_segment(uint8_t seg_idx) {
-    SEG_RAM[LCD_SEG_FIRST + seg_idx] = 0x00u;
+    SEG_RAM[lcd_seg_slot((uint8_t)(LCD_SEG_FIRST + seg_idx))] = 0x00u;
 }
+#endif
 
 int main(void) {
     leds_init();
     lcd_init_8x32();
 
+#if LCD_ALL_ON_ONLY
+    /* Continuous All-ON diagnostic mode: all 8x32 elements lit, slow LED1 heartbeat */
+    lcd_fill_all(0xFFu);
+    led2_set(1u);
+    for (;;) {
+        led1_toggle();
+        delay_ms(500u);
+    }
+#else
     for (;;) {
 #if LCD_ALL_ON_MS > 0u
         /* Full-panel sanity check: turn on all 256 elements, then blank briefly */
@@ -270,4 +352,5 @@ int main(void) {
         }
 #endif
     }
+#endif
 }

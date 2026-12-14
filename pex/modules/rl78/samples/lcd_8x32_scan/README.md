@@ -8,7 +8,7 @@ Bare-metal test firmware for the **Renesas RL78/L13 `R5F10WMG`** (80-pin, e.g. *
 |---|---|---|
 | Backplanes (`COM0..COM3`) | Dedicated `COM0..COM3` | `LCDM0.LDTY = 101b` (8-time slice), `LBAS = 10b` (1/4 bias) |
 | Backplanes (`COM4..COM7`) | Shared `SEG0..SEG3` pins | Automatically reassigned to `COM4..COM7` in 8-time-slice mode |
-| Segments (`SEG4..SEG35`) | 32 multiplexed pins | `PFSEG0=0xF0`, `PFSEG1..3=0xFF`, `PFSEG4=0x0F`, RAM `0xF0404..0xF0423` |
+| Segments (`SEG4..SEG35`) | 32 multiplexed pins | `PFSEG0=0xF0`, `PFSEG1..2=0xFF`, `PFSEG3=0xFB` (`PFDEG=0`), `PFSEG4=0x1F`; RAM `0xF0404..0xF0419` + `0xF041B..0xF0424` (skips reserved `0xF041A`) |
 | Status LEDs (`QB-R5F10WMG-TB`) | `P41` (`LED1`), `P42` (`LED2`) | `LED1` toggles each element; `LED2` pulses on each new backplane |
 
 Each segment byte `SEG_RAM[4 + seg]` (`seg = 0..31`) maps directly to the 8 backplanes:
@@ -26,16 +26,19 @@ Each segment byte `SEG_RAM[4 + seg]` (`seg = 0..31`) maps directly to the 8 back
 Requires **LLVM for Renesas RL78** (default path `~/.local/opt/llvm-for-renesas-rl78/bin`, override with `LLVM_RL78_BIN=...`).
 
 ```bash
-# Default: internal voltage boost (1/4 bias, VLCD=0x04 -> 4.00V VL4), fIL 15 kHz (~58.6 Hz frame)
+# Default: internal voltage boost (1/4 bias, VLCD=0x06 -> 4.40V nom / ~4.15V loaded), fIL 15 kHz (~58.6 Hz)
 make
 
-# Capacitor-split mode (VL1..VL4 caps, no flying cap on CAPH/CAPL)
+# Continuous All-ON diagnostic mode (hold all 256 elements ON for probing)
+make clean && make ALL_ON_ONLY=1
+
+# Capacitor-split mode (VL1..VL4 caps, VL4 tied to VDD)
 make clean && make VMODE=cap_split
 
 # External resistor divider mode, SEG-major order, 150 ms/element, 32.768 kHz XT1 (64 Hz frame)
 make clean && make VMODE=ext_res SCAN_ORDER=seg STEP_MS=150 USE_XT1=1
 
-# Flash directly to RL78/L13 via BTGW TOOL0 (default HOST=192.168.8.1)
+# Flash directly to RL78/L13 via BTGW TOOL0 (default HOST=192.168.8.1, GP21=TOOL0, GP20=/RESET)
 make flash HOST=192.168.8.1 VDD_MV=3300
 ```
 
