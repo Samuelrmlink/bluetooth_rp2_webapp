@@ -129,7 +129,10 @@ int pex_fs_open(const char *path, int mode, pex_fs_cb cb, void *arg) {
     for (int i = 0; i < g_nfiles; i++) {
         if (strcmp(g_files[i].path, path) == 0) { g_fd_pos[i] = 0; fd = i; break; }
     }
-    if (cb) { cb(arg, fd); }
+    if (strncmp(path, "sd:/", 4) == 0) {
+        if (cb) { cb(arg, fd); }
+        return PEX_EAGAIN;
+    }
     return fd;
 }
 int pex_fs_close(int fd) { (void)fd; return PEX_OK; }
@@ -140,16 +143,22 @@ int32_t pex_fs_size(int fd) {
 int pex_fs_seek(int fd, uint32_t off, pex_fs_cb cb, void *arg) {
     int rc = (fd < 0 || fd >= g_nfiles || off > g_files[fd].size) ? PEX_EINVAL : PEX_OK;
     if (rc == PEX_OK) { g_fd_pos[fd] = off; }
-    if (cb) { cb(arg, rc); }
+    if (fd >= 0 && fd < g_nfiles && strncmp(g_files[fd].path, "sd:/", 4) == 0) {
+        if (cb) { cb(arg, rc); }
+        return PEX_EAGAIN;
+    }
     return rc;
 }
 int pex_fs_read(int fd, void *buf, size_t n, pex_fs_cb cb, void *arg) {
-    if (fd < 0 || fd >= g_nfiles) { if (cb) { cb(arg, PEX_EINVAL); } return PEX_EINVAL; }
+    if (fd < 0 || fd >= g_nfiles) { return PEX_EINVAL; }
     uint32_t rem = g_files[fd].size - g_fd_pos[fd];
     if (n > rem) { n = rem; }
     memcpy(buf, g_files[fd].data + g_fd_pos[fd], n);
     g_fd_pos[fd] += (uint32_t)n;
-    if (cb) { cb(arg, (int)n); }
+    if (strncmp(g_files[fd].path, "sd:/", 4) == 0) {
+        if (cb) { cb(arg, (int)n); }
+        return PEX_EAGAIN;
+    }
     return (int)n;
 }
 

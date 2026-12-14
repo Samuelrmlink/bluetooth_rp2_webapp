@@ -135,7 +135,21 @@ def merge_rl78_segments(
                 s_buf[off:end_off] = data
                 continue
         segs.append((addr, bytearray(data)))
-    return [(a, bytes(b)) for a, b in segs]
+
+    # RL78 Protocol A (R01AN0815) Programming (0x40), Verify (0x13), and
+    # Checksum (0xB0) require 256-byte page alignment (SA[7:0]=0x00, EA[7:0]=0xFF).
+    # Pad leading/trailing partial pages with 0xFF (erased flash value).
+    aligned: list[tuple[int, bytes]] = []
+    for addr, buf in segs:
+        lead = addr & 0xFF
+        if lead:
+            addr -= lead
+            buf = bytearray(b"\xff" * lead) + buf
+        rem = len(buf) & 0xFF
+        if rem:
+            buf.extend(b"\xff" * (256 - rem))
+        aligned.append((addr, bytes(buf)))
+    return aligned
 
 
 def inspect_option_bytes(segments: list[tuple[int, bytes]]) -> str | None:

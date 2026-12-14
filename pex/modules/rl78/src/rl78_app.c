@@ -268,6 +268,19 @@ static void job_emit_progress(const char *stage) {
     pex_bus_emit("rl78.progress", ev);
 }
 
+static void job_fs_cb(void *arg, int rc);
+
+/*
+ * BTGW pex_fs_* contract (src/pex/pex_gw_fs.c):
+ *  - Async volumes (sd:/): return PEX_EAGAIN and invoke cb later.
+ *  - Sync volumes (lfs:/): return fd / bytes / 0 (>= 0) or error (< 0) directly
+ *    WITHOUT invoking cb.
+ */
+static void job_fs_dispatch(int rc) {
+    if (rc == PEX_EAGAIN) { return; }
+    job_fs_cb(NULL, rc);
+}
+
 static void job_fs_cb(void *arg, int rc) {
     (void)arg;
     if (s_app.phase == JOB_IDLE) { return; }
@@ -304,7 +317,7 @@ static void job_fs_cb(void *arg, int rc) {
         if (rc < 0) { job_finish(rc, "tar seek failed"); return; }
         s_app.phase = JOB_TAR_SCAN_READ;
         s_app.fs_pending = 1;
-        (void)pex_fs_read(s_app.job_fd, s_app.io_buf, 512u, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_read(s_app.job_fd, s_app.io_buf, 512u, job_fs_cb, NULL));
         return;
     }
 
@@ -380,7 +393,7 @@ static void job_fs_cb(void *arg, int rc) {
         if (rc < 0) { job_finish(rc, "manifest seek failed"); return; }
         s_app.phase = JOB_TAR_MAN_READ;
         s_app.fs_pending = 1;
-        (void)pex_fs_read(s_app.job_fd, s_app.io_buf, s_app.tar_man_sz, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_read(s_app.job_fd, s_app.io_buf, s_app.tar_man_sz, job_fs_cb, NULL));
         return;
     }
 
@@ -426,7 +439,7 @@ static void job_fs_cb(void *arg, int rc) {
         if (rc < 0) { job_finish(rc, "program seek failed"); return; }
         s_app.phase = JOB_PROG_READ;
         s_app.fs_pending = 1;
-        (void)pex_fs_read(s_app.job_fd, s_app.io_buf, s_app.chunk_len, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_read(s_app.job_fd, s_app.io_buf, s_app.chunk_len, job_fs_cb, NULL));
         return;
     }
 
@@ -451,7 +464,7 @@ static void job_fs_cb(void *arg, int rc) {
         if (rc < 0) { job_finish(rc, "verify seek failed"); return; }
         s_app.phase = JOB_VERIFY_READ;
         s_app.fs_pending = 1;
-        (void)pex_fs_read(s_app.job_fd, s_app.io_buf, s_app.chunk_len, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_read(s_app.job_fd, s_app.io_buf, s_app.chunk_len, job_fs_cb, NULL));
         return;
     }
 
@@ -479,12 +492,12 @@ static int job_tick_cb(void *arg) {
 
     if (s_app.phase == JOB_TAR_SCAN_SEEK) {
         s_app.fs_pending = 1;
-        (void)pex_fs_seek(s_app.job_fd, s_app.tar_pos, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_seek(s_app.job_fd, s_app.tar_pos, job_fs_cb, NULL));
         return PEX_TASK_DONE;
     }
     if (s_app.phase == JOB_TAR_MAN_SEEK) {
         s_app.fs_pending = 1;
-        (void)pex_fs_seek(s_app.job_fd, s_app.tar_man_off, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_seek(s_app.job_fd, s_app.tar_man_off, job_fs_cb, NULL));
         return PEX_TASK_DONE;
     }
 
@@ -536,7 +549,7 @@ static int job_tick_cb(void *arg) {
         if (chunk > sizeof s_app.io_buf) { chunk = sizeof s_app.io_buf; }
         s_app.chunk_len = chunk;
         s_app.fs_pending = 1;
-        (void)pex_fs_seek(s_app.job_fd, seg->data_off + s_app.seg_off, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_seek(s_app.job_fd, seg->data_off + s_app.seg_off, job_fs_cb, NULL));
         return PEX_TASK_DONE;
     }
 
@@ -551,7 +564,7 @@ static int job_tick_cb(void *arg) {
         if (chunk > sizeof s_app.io_buf) { chunk = sizeof s_app.io_buf; }
         s_app.chunk_len = chunk;
         s_app.fs_pending = 1;
-        (void)pex_fs_seek(s_app.job_fd, seg->data_off + s_app.seg_off, job_fs_cb, NULL);
+        job_fs_dispatch(pex_fs_seek(s_app.job_fd, seg->data_off + s_app.seg_off, job_fs_cb, NULL));
         return PEX_TASK_DONE;
     }
 
@@ -606,6 +619,9 @@ static int start_file_job(const char *path, uint32_t default_addr, int opt_erase
     if (rc < 0 && rc != PEX_EAGAIN) {
         job_cleanup();
         return rc;
+    }
+    if (rc >= 0) {
+        job_fs_cb(NULL, rc);
     }
     return PEX_OK;
 }

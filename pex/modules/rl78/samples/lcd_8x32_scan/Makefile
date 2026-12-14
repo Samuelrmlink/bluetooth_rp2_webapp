@@ -35,6 +35,8 @@ SEG_COUNT     ?= 32
 
 # Flashing defaults (BTGW over USB CDC-NCM)
 HOST          ?= 192.168.8.1
+TOOL0         ?= 21
+RESET_PIN     ?= 20
 BAUD          ?= 500000
 VDD_MV        ?= 3300
 
@@ -115,10 +117,10 @@ $(TARGET).tar: $(TARGET).mot
 	python3 $(PACK_TAR) $< --out $@ --target rl78_l13 --print-manifest
 
 flash: $(TARGET).mot
-	python3 $(FLASH_TOOL) --host $(HOST) flash $< --baud $(BAUD) --vdd-mv $(VDD_MV)
+	python3 $(FLASH_TOOL) --host $(HOST) --tool0 $(TOOL0) --reset-pin $(RESET_PIN) --baud $(BAUD) --vdd-mv $(VDD_MV) flash $<
 
 info:
-	python3 $(FLASH_TOOL) --host $(HOST) info --baud $(BAUD) --vdd-mv $(VDD_MV)
+	python3 $(FLASH_TOOL) --host $(HOST) --tool0 $(TOOL0) --reset-pin $(RESET_PIN) --baud $(BAUD) --vdd-mv $(VDD_MV) info
 
 clean:
 	rm -rf $(BUILD_DIR)

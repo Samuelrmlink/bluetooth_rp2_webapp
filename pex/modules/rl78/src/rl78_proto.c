@@ -279,7 +279,10 @@ int rl78_cmd_blank_check(rl78_ctx_t *ctx, uint32_t start_addr, uint32_t end_addr
 
 int rl78_cmd_program(rl78_ctx_t *ctx, uint32_t start_addr, const uint8_t *data, uint32_t len) {
     if (!ctx || !ctx->connected || !data || len == 0u) { return PEX_EINVAL; }
-    uint32_t end_addr = start_addr + len - 1u;
+    /* RL78 Protocol A requires 256-byte page alignment (EA[7:0] = 0xFF);
+     * pad any trailing partial page with 0xFF (erased flash value). */
+    uint32_t padded_len = (len + (RL78_MAX_FRAME_DATA - 1u)) & ~(uint32_t)(RL78_MAX_FRAME_DATA - 1u);
+    uint32_t end_addr = start_addr + padded_len - 1u;
     uint8_t p[6];
     put_u24_le(&p[0], start_addr);
     put_u24_le(&p[3], end_addr);
@@ -288,11 +291,18 @@ int rl78_cmd_program(rl78_ctx_t *ctx, uint32_t start_addr, const uint8_t *data, 
     rc = recv_status(ctx, NULL, 0u, NULL, 250u);
     if (rc < 0) { return rc; }
 
+    uint8_t pad[RL78_MAX_FRAME_DATA];
     uint32_t off = 0u;
-    while (off < len) {
-        size_t chunk = (len - off > RL78_MAX_FRAME_DATA) ? RL78_MAX_FRAME_DATA : (size_t)(len - off);
-        int is_last = (off + (uint32_t)chunk >= len);
-        rc = send_data_frame(ctx, data + off, chunk, is_last);
+    while (off < padded_len) {
+        uint32_t avail = (off < len) ? (len - off) : 0u;
+        const uint8_t *frame = data + off;
+        if (avail < RL78_MAX_FRAME_DATA) {
+            if (avail > 0u) { memcpy(pad, data + off, avail); }
+            memset(pad + avail, 0xFFu, RL78_MAX_FRAME_DATA - avail);
+            frame = pad;
+        }
+        int is_last = (off + RL78_MAX_FRAME_DATA >= padded_len);
+        rc = send_data_frame(ctx, frame, RL78_MAX_FRAME_DATA, is_last);
         if (rc < 0) { return rc; }
 
         /* Target returns [ST1, ST2] after each data frame */
@@ -304,7 +314,7 @@ int rl78_cmd_program(rl78_ctx_t *ctx, uint32_t start_addr, const uint8_t *data, 
             ctx->last_st2 = st[1];
             return PEX_EIO;
         }
-        off += (uint32_t)chunk;
+        off += RL78_MAX_FRAME_DATA;
     }
 
     /* Final completion status frame after ETX data block */
@@ -313,7 +323,8 @@ int rl78_cmd_program(rl78_ctx_t *ctx, uint32_t start_addr, const uint8_t *data, 
 
 int rl78_cmd_verify(rl78_ctx_t *ctx, uint32_t start_addr, const uint8_t *data, uint32_t len) {
     if (!ctx || !ctx->connected || !data || len == 0u) { return PEX_EINVAL; }
-    uint32_t end_addr = start_addr + len - 1u;
+    uint32_t padded_len = (len + (RL78_MAX_FRAME_DATA - 1u)) & ~(uint32_t)(RL78_MAX_FRAME_DATA - 1u);
+    uint32_t end_addr = start_addr + padded_len - 1u;
     uint8_t p[6];
     put_u24_le(&p[0], start_addr);
     put_u24_le(&p[3], end_addr);
@@ -322,11 +333,18 @@ int rl78_cmd_verify(rl78_ctx_t *ctx, uint32_t start_addr, const uint8_t *data, u
     rc = recv_status(ctx, NULL, 0u, NULL, 250u);
     if (rc < 0) { return rc; }
 
+    uint8_t pad[RL78_MAX_FRAME_DATA];
     uint32_t off = 0u;
-    while (off < len) {
-        size_t chunk = (len - off > RL78_MAX_FRAME_DATA) ? RL78_MAX_FRAME_DATA : (size_t)(len - off);
-        int is_last = (off + (uint32_t)chunk >= len);
-        rc = send_data_frame(ctx, data + off, chunk, is_last);
+    while (off < padded_len) {
+        uint32_t avail = (off < len) ? (len - off) : 0u;
+        const uint8_t *frame = data + off;
+        if (avail < RL78_MAX_FRAME_DATA) {
+            if (avail > 0u) { memcpy(pad, data + off, avail); }
+            memset(pad + avail, 0xFFu, RL78_MAX_FRAME_DATA - avail);
+            frame = pad;
+        }
+        int is_last = (off + RL78_MAX_FRAME_DATA >= padded_len);
+        rc = send_data_frame(ctx, frame, RL78_MAX_FRAME_DATA, is_last);
         if (rc < 0) { return rc; }
 
         uint8_t st[4];
@@ -337,7 +355,7 @@ int rl78_cmd_verify(rl78_ctx_t *ctx, uint32_t start_addr, const uint8_t *data, u
             ctx->last_st2 = st[1];
             return (st[1] == RL78_ST_ERR_VERIFY) ? PEX_ECRC : PEX_EIO;
         }
-        off += (uint32_t)chunk;
+        off += RL78_MAX_FRAME_DATA;
     }
     return PEX_OK;
 }
