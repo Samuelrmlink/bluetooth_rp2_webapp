@@ -67,15 +67,6 @@ static struct {
     uint8_t  stub_loaded;
 } s_msc;
 
-static int msc_alias_responds(adiv5_ctx_t *dap, uint32_t msc_base) {
-    uint32_t ipver = 0, status = 0, lock = 0;
-    if (adiv5_mem_read32(dap, msc_base + EFR32_MSC_IPVERSION, &ipver) < 0) { return 0; }
-    if (adiv5_mem_read32(dap, msc_base + EFR32_MSC_STATUS, &status) < 0) { return 0; }
-    if (adiv5_mem_read32(dap, msc_base + EFR32_MSC_LOCK, &lock) < 0) { return 0; }
-    if (ipver == 0xFFFFFFFFu || status == 0xFFFFFFFFu || lock == 0xFFFFFFFFu) { return 0; }
-    return (ipver != 0u || status != 0u || lock != 0u) ? 1 : 0;
-}
-
 static int msc_try_prep_alias(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg, const efr32_alias_t *al) {
     if (cfg->has_cmu_clken1) {
         if (adiv5_mem_write32(dap, al->cmu_base + EFR32_CMU_CLKEN1_SET, EFR32_CMU_CLKEN1_MSC) < 0) {
@@ -174,15 +165,10 @@ int efr32s2_probe(adiv5_ctx_t *dap, swd_target_info_t *info, const efr32s2_cfg_t
         if (ram_kb > 0u)   { info->ram_size   = ram_kb * 1024u; }
     }
 
-    for (int i = 0; i < 2; i++) {
-        if (msc_alias_responds(dap, k_aliases[i].msc_base)) {
-            s_msc.msc_base = k_aliases[i].msc_base;
-            s_msc.cmu_base = k_aliases[i].cmu_base;
-            s_msc.alias_known = 1u;
-            break;
-        }
-    }
-
+    /* Do NOT probe Secure vs Non-Secure MSC aliases during live connect:
+     * reading the wrong security alias on a running TrustZone/SMU firmware
+     * (e.g. Zephyr mapping MSC to NS 0x50030000) triggers SMU.PPUFS=9!
+     * msc_select_and_prep() resolves the active alias after halting the CPU. */
     return PEX_OK;
 }
 
