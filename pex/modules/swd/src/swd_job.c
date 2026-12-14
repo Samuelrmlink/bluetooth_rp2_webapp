@@ -5,6 +5,10 @@
 #ifdef CONFIG_SWD_TARGET_LFS
 #include "swd_lfs.h"
 #endif
+#if defined(CONFIG_SWD_TARGET_EFR32MG21) || defined(CONFIG_SWD_TARGET_EFR32MG24)
+#define SWD_HAS_EFR32_DCI 1
+#include "targets/efr32s2_dci.h"
+#endif
 
 #ifndef CONFIG_SWD_MAX_INFLIGHT
 #define CONFIG_SWD_MAX_INFLIGHT 4
@@ -50,6 +54,10 @@ enum {
     ST_LFS_WRITE_PROG,
     ST_LFS_POLL,
 #endif
+#ifdef SWD_HAS_EFR32_DCI
+    ST_DCI_READ,
+    ST_DCI_EXEC,
+#endif
 };
 
 typedef struct {
@@ -79,7 +87,7 @@ static struct {
     int                     step_idx;
     int                     bin_phase; /* 0..4 synthetic steps for JOB_BIN */
     /* Current step parameters */
-    char                    step_op[24];
+    char                    step_op[32];
     uint32_t                cur_addr;
     uint32_t                cur_size;
     uint32_t                cur_done;
@@ -94,6 +102,11 @@ static struct {
     int                     cur_halt;
     int                     cur_nreset;
     uint8_t                 cur_finish;
+#ifdef SWD_HAS_EFR32_DCI
+    uint8_t                 dci_op;     /* 1=status,2=pubkey,3=aes128,4=otp_cfg,5=lock,6=dis_erase,7=erase */
+    uint8_t                 dci_slot;   /* 1=sign, 2=command */
+    uint8_t                 dci_verify;
+#endif
     char                    cur_file[128];
     /* Active file / tar state */
     swd_tar_t               tar;
@@ -655,6 +668,84 @@ static int parse_and_start_step(const char *step_json) {
         return PEX_EINVAL;
     }
 #endif
+#ifdef SWD_HAS_EFR32_DCI
+    if (strcmp(op, "dci_se_status") == 0) {
+        s_job.dci_op = 1u;
+        s_job.state = ST_DCI_EXEC;
+        return PEX_OK;
+    }
+    if (strcmp(op, "dci_write_pubkey") == 0 ||
+        strcmp(op, "dci_write_aes_key") == 0 ||
+        strcmp(op, "dci_write_otp_config") == 0 ||
+        strcmp(op, "dci_lock_debug") == 0 ||
+        strcmp(op, "dci_disable_device_erase") == 0 ||
+        strcmp(op, "dci_erase_device") == 0) {
+        int confirm = 0;
+        pex_json_bool(step_json, "confirm", &confirm);
+        if (!confirm) { return PEX_EINVAL; }
+
+        if (strcmp(op, "dci_lock_debug") == 0) { s_job.dci_op = 5u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
+        if (strcmp(op, "dci_disable_device_erase") == 0) { s_job.dci_op = 6u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
+        if (strcmp(op, "dci_erase_device") == 0) { s_job.dci_op = 7u; s_job.state = ST_DCI_EXEC; return PEX_OK; }
+
+        uint32_t need_len = 0u;
+        int verify = 1;
+        pex_json_bool(step_json, "verify", &verify);
+        s_job.dci_verify = (uint8_t)(verify != 0);
+
+        if (strcmp(op, "dci_write_pubkey") == 0) {
+            char sl[16] = "";
+            if (!pex_json_str(step_json, "slot", sl, sizeof sl)) { return PEX_EINVAL; }
+            if (strcmp(sl, "sign") == 0) { s_job.dci_slot = EFR32_DCI_SLOT_SIGN; }
+            else if (strcmp(sl, "command") == 0 || strcmp(sl, "cmd") == 0) { s_job.dci_slot = EFR32_DCI_SLOT_COMMAND; }
+            else { return PEX_EINVAL; }
+            s_job.dci_op = 2u;
+            need_len = 64u;
+        } else if (strcmp(op, "dci_write_aes_key") == 0) {
+            s_job.dci_op = 3u;
+            need_len = 16u;
+        } else {
+            s_job.dci_op = 4u;
+            need_len = 24u;
+        }
+
+        char src[128];
+        if (slot->kind == JOB_TAR && pex_json_str(step_json, "file", src, sizeof src)) {
+            const swd_tar_entry_t *e = swd_tar_find(&s_job.tar, src);
+            if (!e) { return PEX_ENOENT; }
+            if (e->size != need_len) { return PEX_EINVAL; }
+            s_job.bin_fd = s_job.tar.fd;
+            s_job.file_off = e->data_off;
+            s_job.cur_size = need_len;
+            s_job.state = ST_DCI_READ;
+            return PEX_OK;
+        }
+        static char hbuf[140];
+        if (pex_json_str(step_json, "hex", hbuf, sizeof hbuf)) {
+            size_t hl = strlen(hbuf);
+            if (hl != need_len * 2u) { return PEX_EINVAL; }
+            for (uint32_t i = 0; i < need_len; i++) {
+                uint8_t b = 0;
+                for (int k = 0; k < 2; k++) {
+                    char c = hbuf[i * 2u + (uint32_t)k];
+                    uint8_t d;
+                    if (c >= '0' && c <= '9') { d = (uint8_t)(c - '0'); }
+                    else if (c >= 'a' && c <= 'f') { d = (uint8_t)(c - 'a' + 10); }
+                    else if (c >= 'A' && c <= 'F') { d = (uint8_t)(c - 'A' + 10); }
+                    else { return PEX_EINVAL; }
+                    b = (uint8_t)((b << 4) | d);
+                }
+                s_job.io_buf[i] = b;
+            }
+            memset(hbuf, 0, sizeof hbuf);
+            s_job.io_have = need_len;
+            s_job.cur_size = need_len;
+            s_job.state = ST_DCI_EXEC;
+            return PEX_OK;
+        }
+        return PEX_EINVAL;
+    }
+#endif
     return PEX_EINVAL;
 }
 
@@ -723,6 +814,10 @@ static void on_chunk_read(void *arg, int rc) {
 #ifdef CONFIG_SWD_TARGET_LFS
     } else if (s_job.state == ST_LFS_WRITE_READ) {
         s_job.state = ST_LFS_WRITE_PROG;
+#endif
+#ifdef SWD_HAS_EFR32_DCI
+    } else if (s_job.state == ST_DCI_READ) {
+        s_job.state = ST_DCI_EXEC;
 #endif
     }
     schedule_soon(0);
@@ -1156,6 +1251,64 @@ static int step_task(void *arg) {
             emit_step(slot, s_job.step_idx, 0, s_job.cur_done, s_job.cur_size);
         }
         s_job.state = s_job.lfs_poll_next;
+        schedule_soon(0);
+        return PEX_TASK_DONE;
+    }
+#endif
+#ifdef SWD_HAS_EFR32_DCI
+    case ST_DCI_READ:
+        swd_fs_pread(s_job.bin_fd, s_job.file_off, s_job.io_buf, s_job.cur_size, on_chunk_read, NULL);
+        return PEX_TASK_DONE;
+
+    case ST_DCI_EXEC: {
+        uint16_t se_st = 0;
+        int rc = PEX_EINVAL;
+        if (s_job.dci_op == 1u) {
+            uint32_t words[9];
+            uint32_t n = 0;
+            rc = efr32_dci_read_se_status(s_job.dap, words, &n, &se_st);
+            if (rc == PEX_OK) {
+                pex_jw_obj(&s_job.res_jw, NULL);
+                pex_jw_int(&s_job.res_jw, "step", s_job.step_idx);
+                if (n >= 6u) {
+                    char fw[24];
+                    uint32_t v = words[5];
+                    pex_snprintf(fw, sizeof fw, "%u.%u.%u",
+                                 (unsigned)((v >> 16) & 0xFFu),
+                                 (unsigned)((v >> 8) & 0xFFu),
+                                 (unsigned)(v & 0xFFu));
+                    pex_jw_str(&s_job.res_jw, "se_fw", fw);
+                }
+                if (n >= 9u) {
+                    int otp_init = (words[8] != 0xFFFFFFFFu);
+                    pex_jw_bool(&s_job.res_jw, "otp_init", otp_init);
+                    pex_jw_bool(&s_job.res_jw, "secure_boot", otp_init && ((words[8] & 1u) != 0u));
+                }
+                pex_jw_end(&s_job.res_jw);
+            }
+        } else if (s_job.dci_op == 2u && s_job.io_have == 64u) {
+            rc = efr32_dci_write_pubkey(s_job.dap, s_job.dci_slot, s_job.io_buf, s_job.dci_verify, &se_st);
+        } else if (s_job.dci_op == 3u && s_job.io_have == 16u) {
+            rc = efr32_dci_write_aes128(s_job.dap, s_job.io_buf, &se_st);
+            memset(s_job.io_buf, 0, 16u);
+        } else if (s_job.dci_op == 4u && s_job.io_have == 24u) {
+            uint32_t cfg[6];
+            for (uint32_t i = 0; i < 6u; i++) {
+                cfg[i] = (uint32_t)s_job.io_buf[i * 4u] | ((uint32_t)s_job.io_buf[i * 4u + 1u] << 8) |
+                         ((uint32_t)s_job.io_buf[i * 4u + 2u] << 16) | ((uint32_t)s_job.io_buf[i * 4u + 3u] << 24);
+            }
+            rc = efr32_dci_write_otp_config(s_job.dap, cfg, s_job.dci_verify, &se_st);
+        } else if (s_job.dci_op == 5u) {
+            rc = efr32_dci_lock_debug(s_job.dap, &se_st);
+        } else if (s_job.dci_op == 6u) {
+            rc = efr32_dci_disable_device_erase(s_job.dap, &se_st);
+        } else if (s_job.dci_op == 7u) {
+            rc = efr32_dci_erase_device(s_job.dap, &se_st);
+        }
+        if (rc < 0) { finish_active(rc); return PEX_TASK_DONE; }
+        emit_step(slot, s_job.step_idx, 1, 1, 1);
+        s_job.step_idx++;
+        s_job.state = ST_FETCH_STEP;
         schedule_soon(0);
         return PEX_TASK_DONE;
     }

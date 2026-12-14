@@ -1562,6 +1562,7 @@ def t_pex_swd():
     efr_common = [
         "test/host/swd_efr32_unit_test.c",
         "pex/modules/swd/src/targets/efr32s2_flash.c",
+        "pex/modules/swd/src/targets/efr32s2_dci.c",
     ] + common
     for fam, cfg in (("efr32mg21", "pex/modules/swd/configs/efr32mg21_defconfig"),
                      ("efr32mg24", "pex/modules/swd/configs/efr32mg24_defconfig")):

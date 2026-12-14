@@ -67,15 +67,17 @@ elseif(CONFIG_SWD_TARGET_RP2350)
         ${_swd_dir}/src/targets/target_rp2350.c)
 elseif(CONFIG_SWD_TARGET_EFR32MG21)
     set(_swd_name swd_efr32mg21)
-    set(_swd_desc "SWD debugger/flasher/RTT for EFR32MG21")
+    set(_swd_desc "SWD debugger/flasher/RTT/DCI for EFR32MG21")
     list(APPEND _swd_srcs
         ${_swd_dir}/src/targets/efr32s2_flash.c
+        ${_swd_dir}/src/targets/efr32s2_dci.c
         ${_swd_dir}/src/targets/target_efr32mg21.c)
 elseif(CONFIG_SWD_TARGET_EFR32MG24)
     set(_swd_name swd_efr32mg24)
-    set(_swd_desc "SWD debugger/flasher/RTT for EFR32MG24")
+    set(_swd_desc "SWD debugger/flasher/RTT/DCI for EFR32MG24")
     list(APPEND _swd_srcs
         ${_swd_dir}/src/targets/efr32s2_flash.c
+        ${_swd_dir}/src/targets/efr32s2_dci.c
         ${_swd_dir}/src/targets/target_efr32mg24.c)
 else()
     message(FATAL_ERROR "No SWD target MCU family selected in Kconfig")

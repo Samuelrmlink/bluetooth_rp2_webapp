@@ -77,7 +77,7 @@ static int g_next_tid = 1;
 typedef struct {
     int used;
     char path[64];
-    uint8_t data[4096];
+    uint8_t data[12288];
     uint32_t size;
 } mem_file_t;
 static mem_file_t g_mem_files[8];
@@ -137,6 +137,28 @@ static struct {
 
     uint8_t  flash[64 * 1024];
     uint8_t  ram[64 * 1024];
+
+    /* Simulated Series 2 HSE DCI (ADIv5 AP #1) */
+    uint32_t dci_csw;
+    uint32_t dci_tar;
+    uint32_t dci_tx[32];
+    uint32_t dci_tx_len;
+    uint32_t dci_rx[32];
+    uint32_t dci_rx_len;
+    uint32_t dci_rx_pos;
+    int      dci_wpending_polls;
+    int      dci_cmd_pubkey_set;
+    uint8_t  dci_cmd_pubkey[64];
+    int      dci_sign_pubkey_set;
+    uint8_t  dci_sign_pubkey[64];
+    int      dci_aes_key_set;
+    uint8_t  dci_aes_key[16];
+    int      dci_otp_set;
+    uint32_t dci_otp_cfg[6];
+    int      dci_debug_locked;
+    int      dci_erase_disabled;
+    int      dci_erase_calls;
+    int      dci_bad_parity_seen;
 
     int      phase;
     uint8_t  cur_req;
@@ -402,10 +424,162 @@ static void mcu_mem_write32_masked(uint32_t addr, uint32_t val, uint32_t mask) {
     }
 }
 
-static int ap_bank_ok(uint8_t reg, uint8_t *full_out) {
-    if ((g_mcu.dp_select & 0xFF000000u) != 0u) { return 0; }
-    *full_out = (uint8_t)((g_mcu.dp_select & 0xF0u) | (reg & 0x0Cu));
-    return 1;
+static uint32_t sim_xor_words(const uint32_t *w, uint32_t n) {
+    uint32_t a = 0u;
+    for (uint32_t i = 0; i < n; i++) { a ^= w[i]; }
+    return a;
+}
+
+static void dci_set_resp(uint16_t se_st, const uint32_t *payload, uint32_t nwords) {
+    g_mcu.dci_rx[0] = ((uint32_t)se_st << 16) | ((nwords + 1u) * 4u);
+    for (uint32_t i = 0; i < nwords && i + 1u < 32u; i++) {
+        g_mcu.dci_rx[1u + i] = payload[i];
+    }
+    g_mcu.dci_rx_len = 1u + nwords;
+    g_mcu.dci_rx_pos = 0u;
+}
+
+static void dci_exec_cmd(void) {
+    uint32_t n = g_mcu.dci_tx_len;
+    uint32_t cmd = g_mcu.dci_tx[1];
+    g_mcu.dci_tx_len = 0u;
+
+    if (cmd == 0xFE010000u && n == 2u) { /* READ_SE_STATUS */
+        uint32_t st[9] = {
+            0x00000020u, 0u, 0u, 0u, 0x00000020u,
+            0x0001020Du, /* SE FW 1.2.13 */
+            0x00000000u,
+            (uint32_t)(g_mcu.dci_debug_locked ? 1u : 0u) |
+                (uint32_t)(g_mcu.dci_erase_disabled ? 2u : 0u),
+            g_mcu.dci_otp_set ? ((g_mcu.dci_otp_cfg[0] & (1u << 16)) ? 1u : 0u) : 0xFFFFFFFFu
+        };
+        dci_set_resp(0u, st, 9u);
+        return;
+    }
+    if (cmd == 0xFE000000u && n == 2u) { /* READ_SE_SERIAL */
+        uint32_t ser[4] = { 0x44332211u, 0x88776655u, 0xCCBBAA99u, 0x00FFEEDDu };
+        dci_set_resp(0u, ser, 4u);
+        return;
+    }
+    if (cmd == 0xFE040000u && n == 2u) { /* READ_OTP_CONFIG */
+        if (!g_mcu.dci_otp_set) { dci_set_resp(0x0005u, NULL, 0u); return; }
+        dci_set_resp(0u, g_mcu.dci_otp_cfg, 6u);
+        return;
+    }
+    if ((cmd == 0xFF080101u || cmd == 0xFF080201u) && n == 2u) { /* READ_PUB_KEY */
+        int is_sign = (cmd == 0xFF080101u);
+        if (!(is_sign ? g_mcu.dci_sign_pubkey_set : g_mcu.dci_cmd_pubkey_set)) {
+            dci_set_resp(0x0005u, NULL, 0u);
+            return;
+        }
+        const uint8_t *src = is_sign ? g_mcu.dci_sign_pubkey : g_mcu.dci_cmd_pubkey;
+        uint32_t kw[16];
+        for (uint32_t i = 0; i < 16u; i++) { kw[i] = rd32_le(src + i * 4u); }
+        dci_set_resp(0u, kw, 16u);
+        return;
+    }
+    if ((cmd == 0xFF070101u || cmd == 0xFF070201u) && n == 19u) { /* WRITE_PUB_KEY */
+        if (g_mcu.dci_tx[2] != sim_xor_words(&g_mcu.dci_tx[3], 16u)) {
+            g_mcu.dci_bad_parity_seen++;
+            dci_set_resp(0x0002u, NULL, 0u);
+            return;
+        }
+        int is_sign = (cmd == 0xFF070101u);
+        if (is_sign ? g_mcu.dci_sign_pubkey_set : g_mcu.dci_cmd_pubkey_set) {
+            dci_set_resp(0x0004u, NULL, 0u);
+            return;
+        }
+        uint8_t *dst = is_sign ? g_mcu.dci_sign_pubkey : g_mcu.dci_cmd_pubkey;
+        for (uint32_t i = 0; i < 16u; i++) { wr32_le(dst + i * 4u, g_mcu.dci_tx[3u + i]); }
+        if (is_sign) { g_mcu.dci_sign_pubkey_set = 1; }
+        else { g_mcu.dci_cmd_pubkey_set = 1; }
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0xFF0B0501u && n == 7u) { /* WRITE_AES128_KEY */
+        if (g_mcu.dci_tx[2] != sim_xor_words(&g_mcu.dci_tx[3], 4u)) {
+            g_mcu.dci_bad_parity_seen++;
+            dci_set_resp(0x0002u, NULL, 0u);
+            return;
+        }
+        for (uint32_t i = 0; i < 4u; i++) { wr32_le(g_mcu.dci_aes_key + i * 4u, g_mcu.dci_tx[3u + i]); }
+        g_mcu.dci_aes_key_set = 1;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0xFF000001u && n == 10u) { /* WRITE_OTP_CONFIG */
+        if (g_mcu.dci_tx[3] != 24u || g_mcu.dci_tx[2] != sim_xor_words(&g_mcu.dci_tx[4], 6u)) {
+            g_mcu.dci_bad_parity_seen++;
+            dci_set_resp(0x0002u, NULL, 0u);
+            return;
+        }
+        if (g_mcu.dci_otp_set) { dci_set_resp(0x0004u, NULL, 0u); return; }
+        for (uint32_t i = 0; i < 6u; i++) { g_mcu.dci_otp_cfg[i] = g_mcu.dci_tx[4u + i]; }
+        g_mcu.dci_otp_set = 1;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0x430C0000u && n == 2u) { /* LOCK_DEBUG */
+        g_mcu.dci_debug_locked = 1;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0x430D0000u && n == 2u) { /* DISABLE_DEVICE_ERASE */
+        g_mcu.dci_erase_disabled = 1;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    if (cmd == 0x430F0000u && n == 2u) { /* ERASE_DEVICE */
+        if (g_mcu.dci_erase_disabled) { dci_set_resp(0x0007u, NULL, 0u); return; }
+        g_mcu.dci_debug_locked = 0;
+        memset(g_mcu.flash, 0xFF, sizeof g_mcu.flash);
+        g_mcu.dci_erase_calls++;
+        dci_set_resp(0u, NULL, 0u);
+        return;
+    }
+    dci_set_resp(0x0001u, NULL, 0u);
+}
+
+static uint32_t dci_ap_read(uint8_t full) {
+    if (full == 0x00u) { return g_mcu.dci_csw; }
+    if (full == 0x04u) { return g_mcu.dci_tar; }
+    if (full == 0x0Cu) {
+        if (g_mcu.dci_tar == 0x1008u) { /* DCI_STATUS */
+            uint32_t st = 0u;
+            if (g_mcu.dci_wpending_polls > 0) {
+                g_mcu.dci_wpending_polls--;
+                st |= (1u << 0); /* WPENDING */
+            }
+            if (g_mcu.dci_rx_pos < g_mcu.dci_rx_len) {
+                st |= (1u << 8); /* RDATAVALID */
+            }
+            return st;
+        }
+        if (g_mcu.dci_tar == 0x1004u) { /* DCI_RDATA */
+            if (g_mcu.dci_rx_pos < g_mcu.dci_rx_len) {
+                return g_mcu.dci_rx[g_mcu.dci_rx_pos++];
+            }
+            return 0u;
+        }
+    }
+    if (full == 0xFCu) { return 0x14770015u; } /* DCI AP IDR */
+    return 0u;
+}
+
+static void dci_ap_write(uint8_t full, uint32_t val) {
+    if (full == 0x00u) { g_mcu.dci_csw = val; return; }
+    if (full == 0x04u) { g_mcu.dci_tar = val; return; }
+    if (full == 0x0Cu && g_mcu.dci_tar == 0x1000u) { /* DCI_WDATA */
+        if (g_mcu.dci_tx_len < 32u) {
+            g_mcu.dci_tx[g_mcu.dci_tx_len++] = val;
+        }
+        g_mcu.dci_wpending_polls = 1;
+        uint32_t expect_words = (g_mcu.dci_tx_len >= 1u && g_mcu.dci_tx[0] >= 8u && (g_mcu.dci_tx[0] & 3u) == 0u)
+                                ? (g_mcu.dci_tx[0] / 4u) : 0u;
+        if (expect_words > 0u && g_mcu.dci_tx_len >= expect_words) {
+            dci_exec_cmd();
+        }
+    }
 }
 
 static void mcu_tar_inc(void) {
@@ -418,8 +592,10 @@ static void mcu_tar_inc(void) {
 }
 
 static uint32_t mcu_ap_read(uint8_t reg) {
-    uint8_t full = 0;
-    if (!ap_bank_ok(reg, &full)) { return 0u; }
+    uint8_t apsel = (uint8_t)((g_mcu.dp_select >> 24) & 0xFFu);
+    uint8_t full = (uint8_t)((g_mcu.dp_select & 0xF0u) | (reg & 0x0Cu));
+    if (apsel == 1u) { return dci_ap_read(full); }
+    if (apsel != 0u) { return 0u; }
     if (full == 0x00u) { return g_mcu.ap_csw; }
     if (full == 0x04u) { return g_mcu.ap_tar; }
     if (full == 0x0Cu) {
@@ -432,8 +608,10 @@ static uint32_t mcu_ap_read(uint8_t reg) {
 }
 
 static void mcu_ap_write(uint8_t reg, uint32_t val) {
-    uint8_t full = 0;
-    if (!ap_bank_ok(reg, &full)) { return; }
+    uint8_t apsel = (uint8_t)((g_mcu.dp_select >> 24) & 0xFFu);
+    uint8_t full = (uint8_t)((g_mcu.dp_select & 0xF0u) | (reg & 0x0Cu));
+    if (apsel == 1u) { dci_ap_write(full, val); return; }
+    if (apsel != 0u) { return; }
     if (full == 0x00u) { g_mcu.ap_csw = val; return; }
     if (full == 0x04u) { g_mcu.ap_tar = val; return; }
     if (full == 0x0Cu) {
@@ -763,6 +941,34 @@ static void sim_pump(int max_ms, int step_ms) {
     }
 }
 
+static uint32_t tar_append_entry(uint8_t *dst, uint32_t off, uint32_t cap,
+                                 const char *name, const void *data, uint32_t size) {
+    uint32_t padded = (size + 511u) & ~511u;
+    if (off + 512u + padded > cap) { return off; }
+    uint8_t *hdr = dst + off;
+    memset(hdr, 0, 512u);
+    snprintf((char *)hdr, 100, "%s", name);
+    memcpy(hdr + 100, "0000644", 7);
+    memcpy(hdr + 108, "0000000", 7);
+    memcpy(hdr + 116, "0000000", 7);
+    snprintf((char *)(hdr + 124), 12, "%011o", (unsigned)size);
+    memcpy(hdr + 136, "00000000000", 11);
+    memset(hdr + 148, ' ', 8);
+    hdr[156] = '0';
+    memcpy(hdr + 257, "ustar", 6);
+    memcpy(hdr + 263, "00", 2);
+    uint32_t sum = 0u;
+    for (uint32_t i = 0; i < 512u; i++) { sum += hdr[i]; }
+    snprintf((char *)(hdr + 148), 8, "%06o", (unsigned)sum);
+    hdr[154] = 0;
+    hdr[155] = ' ';
+    if (size > 0u) {
+        memcpy(dst + off + 512u, data, size);
+        if (padded > size) { memset(dst + off + 512u + size, 0, padded - size); }
+    }
+    return off + 512u + padded;
+}
+
 static void check_last_job_done_ok(const char *label) {
     int found = 0;
     for (int i = g_nevts - 1; i >= 0; i--) {
@@ -787,6 +993,7 @@ int main(void) {
     expect(call_op("swd.ctl", "{\"action\":\"caps\"}", reply, sizeof reply) > 0, "caps");
     expect(strstr(reply, SIM_FAMILY_STR) != NULL, "caps reports target family");
     expect(strstr(reply, "\"lfs\":false") != NULL, "caps reports lfs=false");
+    expect(strstr(reply, "\"dci\":true") != NULL, "caps reports dci=true");
 
     expect(call_op("swd.ctl",
                    "{\"action\":\"connect\",\"driver\":\"gpio\",\"swclk\":21,\"swdio\":20,\"freq_khz\":1000}",
@@ -889,6 +1096,137 @@ int main(void) {
                    reply, sizeof reply) > 0, "connect locked target");
     expect(strstr(reply, "\"locked\":true") != NULL, "locked DEVINFO sets locked=true");
     expect(strstr(reply, "\"sector_size\":8192") != NULL, "locked fallback sector_size=8192");
+
+    /* ---- Scenario 4: Series 2 HSE DCI (AP #1) bus ops + autonomous .tar ---- */
+    expect(call_op("swd.ctl", "{\"action\":\"disconnect\"}", reply, sizeof reply) > 0, "disconnect 3");
+    mcu_init(0, SIM_IS_MG24 ? 1 : 0, 0);
+    expect(call_op("swd.ctl",
+                   "{\"action\":\"connect\",\"driver\":\"gpio\",\"swclk\":21,\"swdio\":20,\"freq_khz\":1000}",
+                   reply, sizeof reply) > 0, "connect for DCI");
+
+    /* Read-only queries before OTP initialization */
+    expect(call_op("swd.dci", "{\"action\":\"se_status\"}", reply, sizeof reply) > 0, "dci se_status");
+    expect(strstr(reply, "\"se_fw\":\"1.2.13\"") != NULL, "dci se_status reports SE FW 1.2.13");
+    expect(strstr(reply, "\"otp_init\":false") != NULL, "dci se_status reports otp_init=false");
+    expect(strstr(reply, "\"secure_boot\":false") != NULL, "dci se_status reports secure_boot=false");
+
+    expect(call_op("swd.dci", "{\"action\":\"se_serial\"}", reply, sizeof reply) > 0, "dci se_serial");
+    expect(strstr(reply, "112233445566778899aabbccddeeff00") != NULL, "dci se_serial matches");
+
+    /* Uninitialized pubkey / OTP config read returns error with se_status=5 */
+    expect(call_op("swd.dci", "{\"action\":\"read_otp_config\"}", reply, sizeof reply) < 0,
+           "dci read_otp_config before init returns error");
+    expect(call_op("swd.dci", "{\"action\":\"read_pubkey\",\"slot\":\"sign\"}", reply, sizeof reply) < 0,
+           "dci read_pubkey before init returns error");
+
+    /* Confirm guard enforcement on all mutating DCI actions */
+    expect(call_op("swd.dci", "{\"action\":\"lock_debug\"}", reply, sizeof reply) == PEX_EINVAL,
+           "dci lock_debug rejected without confirm:true");
+    expect(call_op("swd.dci", "{\"action\":\"disable_device_erase\"}", reply, sizeof reply) == PEX_EINVAL,
+           "dci disable_device_erase rejected without confirm:true");
+    expect(call_op("swd.dci", "{\"action\":\"erase_device\"}", reply, sizeof reply) == PEX_EINVAL,
+           "dci erase_device rejected without confirm:true");
+    expect(g_mcu.dci_debug_locked == 0 && g_mcu.dci_erase_disabled == 0 && g_mcu.dci_erase_calls == 0,
+           "rejected DCI actions did not touch hardware");
+
+    /* Test erase_device with confirm:true */
+    g_mcu.flash[0] = 0x12u;
+    expect(call_op("swd.dci", "{\"action\":\"erase_device\",\"confirm\":true}", reply, sizeof reply) > 0,
+           "dci erase_device with confirm:true");
+    expect(g_mcu.dci_erase_calls == 1 && g_mcu.flash[0] == 0xFFu, "dci erase_device cleared flash");
+
+    /* Verify AP #0 memory access still works cleanly right after AP #1 DCI switch */
+    expect(call_op("swd.mem", "{\"action\":\"write\",\"addr\":\"0x20000500\",\"val\":\"0x13579BDF\"}",
+                   reply, sizeof reply) > 0, "AP #0 SRAM write after DCI");
+    expect(rd32_le(g_mcu.ram + 0x500u) == 0x13579BDFu, "AP #0 SRAM intact after DCI");
+
+    /* Build autonomous security .tar with all payloads and run via swd.job */
+    uint8_t cmd_pub[64], sign_pub[64], aes_key[16], otp_raw[24];
+    for (uint32_t i = 0; i < 64u; i++) {
+        cmd_pub[i] = (uint8_t)(0x10u + i);
+        sign_pub[i] = (uint8_t)(0xA0u ^ i);
+    }
+    for (uint32_t i = 0; i < 16u; i++) { aes_key[i] = (uint8_t)(0x55u + i * 3u); }
+    const uint32_t otp_words[6] = {
+        0x00010000u, 0x40440400u, 0x04040004u, 0x00000000u, 0x40040004u, 0x00000000u
+    };
+    for (uint32_t i = 0; i < 6u; i++) { wr32_le(otp_raw + i * 4u, otp_words[i]); }
+
+    const char *sec_manifest =
+        "{\"steps\":["
+        "{\"op\":\"dci_se_status\"},"
+        "{\"op\":\"dci_write_pubkey\",\"slot\":\"command\",\"file\":\"cmd_pubkey.bin\",\"confirm\":true,\"verify\":true},"
+        "{\"op\":\"dci_write_pubkey\",\"slot\":\"sign\",\"file\":\"sign_pubkey.bin\",\"confirm\":true,\"verify\":true},"
+        "{\"op\":\"dci_write_aes_key\",\"file\":\"aes128_key.bin\",\"confirm\":true},"
+        "{\"op\":\"dci_write_otp_config\",\"file\":\"otp_config.bin\",\"confirm\":true,\"verify\":true},"
+        "{\"op\":\"dci_se_status\"},"
+        "{\"op\":\"dci_disable_device_erase\",\"confirm\":true},"
+        "{\"op\":\"dci_lock_debug\",\"confirm\":true}"
+        "]}";
+
+    uint8_t tar_buf[12288];
+    memset(tar_buf, 0, sizeof tar_buf);
+    uint32_t toff = 0u;
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "manifest.json",
+                            sec_manifest, (uint32_t)strlen(sec_manifest));
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "cmd_pubkey.bin", cmd_pub, sizeof cmd_pub);
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "sign_pubkey.bin", sign_pub, sizeof sign_pub);
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "aes128_key.bin", aes_key, sizeof aes_key);
+    toff = tar_append_entry(tar_buf, toff, sizeof tar_buf, "otp_config.bin", otp_raw, sizeof otp_raw);
+    toff += 1024u; /* ustar EOF blocks */
+    reg_mem_file("lfs:/sec_prov.tar", tar_buf, toff);
+
+    g_nevts = 0;
+    expect(call_op("swd.job", "{\"ref\":\"dci-1\",\"path\":\"lfs:/sec_prov.tar\"}",
+                   reply, sizeof reply) > 0, "queue DCI security .tar job");
+    sim_pump(300, 10);
+    check_last_job_done_ok("DCI security .tar job rc=0");
+
+    expect(g_mcu.dci_bad_parity_seen == 0, "zero XOR parity errors across all DCI writes");
+    expect(g_mcu.dci_cmd_pubkey_set == 1 && memcmp(g_mcu.dci_cmd_pubkey, cmd_pub, 64u) == 0,
+           "Command pubkey burned bit-exact");
+    expect(g_mcu.dci_sign_pubkey_set == 1 && memcmp(g_mcu.dci_sign_pubkey, sign_pub, 64u) == 0,
+           "Sign pubkey burned bit-exact");
+    expect(g_mcu.dci_aes_key_set == 1 && memcmp(g_mcu.dci_aes_key, aes_key, 16u) == 0,
+           "AES-128 key burned bit-exact");
+    expect(g_mcu.dci_otp_set == 1 && memcmp(g_mcu.dci_otp_cfg, otp_words, sizeof otp_words) == 0,
+           "OTP config burned bit-exact");
+    expect(g_mcu.dci_erase_disabled == 1, "DISABLE_DEVICE_ERASE executed");
+    expect(g_mcu.dci_debug_locked == 1, "LOCK_DEBUG executed");
+
+    /* Readback queries now succeed and reflect OTP init + Secure Boot */
+    expect(call_op("swd.dci", "{\"action\":\"se_status\"}", reply, sizeof reply) > 0, "dci se_status post-prov");
+    expect(strstr(reply, "\"otp_init\":true") != NULL, "post-prov otp_init=true");
+    expect(strstr(reply, "\"secure_boot\":true") != NULL, "post-prov secure_boot=true");
+
+    expect(call_op("swd.dci", "{\"action\":\"read_otp_config\"}", reply, sizeof reply) > 0, "dci read_otp_config");
+    expect(strstr(reply, "\"secure_boot\":true") != NULL, "read_otp_config secure_boot=true");
+    expect(strstr(reply, "0x40440400") != NULL, "read_otp_config tamper word matches");
+
+    expect(call_op("swd.dci", "{\"action\":\"read_pubkey\",\"slot\":\"command\"}", reply, sizeof reply) > 0,
+           "dci read_pubkey command");
+    expect(strstr(reply, "1011121314151617") != NULL, "read_pubkey command bytes match");
+
+    /* Device erase must now be refused by SE since DISABLE_DEVICE_ERASE was burned */
+    expect(call_op("swd.dci", "{\"action\":\"erase_device\",\"confirm\":true}", reply, sizeof reply) < 0,
+           "erase_device rejected after disable_device_erase");
+
+    /* Manifest step without confirm:true must fail cleanly */
+    g_nevts = 0;
+    expect(call_op("swd.job",
+                   "{\"ref\":\"dci-guard\",\"steps\":[{\"op\":\"dci_lock_debug\"}]}",
+                   reply, sizeof reply) > 0, "queue unconfirmed inline DCI job");
+    sim_pump(100, 10);
+    {
+        int found_err = 0;
+        for (int i = g_nevts - 1; i >= 0; i--) {
+            if (strcmp(g_evts[i].topic, "swd.job.done") == 0) {
+                found_err = (strstr(g_evts[i].json, "\"rc\":0") == NULL);
+                break;
+            }
+        }
+        expect(found_err, "unconfirmed dci_lock_debug manifest step fails");
+    }
 
     expect(pex_main(&host, PEX_APP_STOP, NULL) == PEX_OK, "PEX_APP_STOP");
     expect(g_gpio_claimed == 0, "all claimed GPIOs released on stop");

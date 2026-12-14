@@ -7,6 +7,10 @@
 #include "swd_pex.h"
 #include "swd_phy.h"
 #include "swd_target.h"
+#if defined(CONFIG_SWD_TARGET_EFR32MG21) || defined(CONFIG_SWD_TARGET_EFR32MG24)
+#define SWD_HAS_EFR32_DCI 1
+#include "targets/efr32s2_dci.h"
+#endif
 
 #ifndef CONFIG_SWD_DEFAULT_CLK_PIN
 #define CONFIG_SWD_DEFAULT_CLK_PIN 20
@@ -141,6 +145,9 @@ static int build_caps_json(char *dst, size_t cap) {
 #endif
 #ifdef CONFIG_SWD_TARGET_RP2350
     pex_jw_bool(&w, "hazard3", 1);
+#endif
+#ifdef SWD_HAS_EFR32_DCI
+    pex_jw_bool(&w, "dci", 1);
 #endif
     pex_jw_end(&w);
 
@@ -522,6 +529,210 @@ static int op_swd_lfs(void *arg, const char *params, char *reply, size_t cap) {
 #endif
 }
 
+#ifdef SWD_HAS_EFR32_DCI
+static int parse_dci_slot(const char *params, uint8_t *slot_out) {
+    char s[16] = "";
+    if (!pex_json_str(params, "slot", s, sizeof s)) { return PEX_EINVAL; }
+    if (strcmp(s, "sign") == 0) { *slot_out = EFR32_DCI_SLOT_SIGN; return PEX_OK; }
+    if (strcmp(s, "command") == 0 || strcmp(s, "cmd") == 0) {
+        *slot_out = EFR32_DCI_SLOT_COMMAND;
+        return PEX_OK;
+    }
+    return PEX_EINVAL;
+}
+
+static int dci_err(char *reply, size_t cap, int rc, uint16_t se_st, const char *what) {
+    static char msg[96];
+    pex_snprintf(msg, sizeof msg, "%s (rc=%d se_status=0x%04x)", what, rc, (unsigned)se_st);
+    return reply_err(reply, cap, rc, msg);
+}
+
+static int op_swd_dci(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dap.connected) { return reply_err(reply, cap, PEX_ESTATE, "not connected"); }
+    char act[32] = "se_status";
+    pex_json_str(params, "action", act, sizeof act);
+    uint16_t se_st = 0;
+
+    if (strcmp(act, "se_status") == 0) {
+        uint32_t words[9];
+        uint32_t n = 0;
+        int rc = efr32_dci_read_se_status(&s_dap, words, &n, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI se_status failed"); }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "se_status", (int64_t)se_st);
+        pex_jw_int(&w, "boot_status", (int64_t)words[0]);
+        if (n >= 6u) {
+            char fw[24];
+            uint32_t v = words[5];
+            pex_snprintf(fw, sizeof fw, "%u.%u.%u",
+                         (unsigned)((v >> 16) & 0xFFu),
+                         (unsigned)((v >> 8) & 0xFFu),
+                         (unsigned)(v & 0xFFu));
+            pex_jw_str(&w, "se_fw", fw);
+        }
+        if (n >= 9u) {
+            int otp_init = (words[8] != 0xFFFFFFFFu);
+            pex_jw_bool(&w, "otp_init", otp_init);
+            pex_jw_bool(&w, "secure_boot", otp_init && ((words[8] & 1u) != 0u));
+        }
+        pex_jw_arr(&w, "words");
+        for (uint32_t i = 0; i < n; i++) {
+            char hex[12];
+            pex_snprintf(hex, sizeof hex, "0x%08x", (unsigned)words[i]);
+            pex_jw_str(&w, NULL, hex);
+        }
+        pex_jw_end(&w);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
+    if (strcmp(act, "se_serial") == 0) {
+        uint8_t ser[16];
+        int rc = efr32_dci_read_se_serial(&s_dap, ser, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI se_serial failed"); }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "se_status", (int64_t)se_st);
+        pex_jw_hex(&w, "serial_hex", ser, 16u);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
+    if (strcmp(act, "read_otp_config") == 0) {
+        uint32_t cfg[6];
+        int rc = efr32_dci_read_otp_config(&s_dap, cfg, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI read_otp_config failed"); }
+        uint8_t raw[24];
+        for (uint32_t i = 0; i < 6u; i++) {
+            raw[i * 4u + 0u] = (uint8_t)(cfg[i] & 0xFFu);
+            raw[i * 4u + 1u] = (uint8_t)((cfg[i] >> 8) & 0xFFu);
+            raw[i * 4u + 2u] = (uint8_t)((cfg[i] >> 16) & 0xFFu);
+            raw[i * 4u + 3u] = (uint8_t)((cfg[i] >> 24) & 0xFFu);
+        }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "se_status", (int64_t)se_st);
+        pex_jw_bool(&w, "secure_boot", (cfg[0] & (1u << 16)) != 0u);
+        pex_jw_hex(&w, "hex", raw, 24u);
+        pex_jw_arr(&w, "words");
+        for (uint32_t i = 0; i < 6u; i++) {
+            char hex[12];
+            pex_snprintf(hex, sizeof hex, "0x%08x", (unsigned)cfg[i]);
+            pex_jw_str(&w, NULL, hex);
+        }
+        pex_jw_end(&w);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
+    if (strcmp(act, "read_pubkey") == 0) {
+        uint8_t slot = 0;
+        if (parse_dci_slot(params, &slot) < 0) {
+            return reply_err(reply, cap, PEX_EINVAL, "slot must be 'sign' or 'command'");
+        }
+        uint8_t key[64];
+        int rc = efr32_dci_read_pubkey(&s_dap, slot, key, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI read_pubkey failed"); }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "slot", slot == EFR32_DCI_SLOT_SIGN ? "sign" : "command");
+        pex_jw_int(&w, "se_status", (int64_t)se_st);
+        pex_jw_hex(&w, "hex", key, 64u);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
+    /* All OTP / key / lifecycle mutations require explicit confirm: true */
+    int confirm = 0;
+    pex_json_bool(params, "confirm", &confirm);
+    if (!confirm) {
+        return reply_err(reply, cap, PEX_EINVAL, "OTP/lock operation requires confirm:true");
+    }
+
+    if (strcmp(act, "write_pubkey") == 0) {
+        uint8_t slot = 0;
+        if (parse_dci_slot(params, &slot) < 0) {
+            return reply_err(reply, cap, PEX_EINVAL, "slot must be 'sign' or 'command'");
+        }
+        static char hex[140];
+        uint8_t key[64];
+        if (!pex_json_str(params, "hex", hex, sizeof hex) || hex_decode(hex, key, 64u) != 64) {
+            return reply_err(reply, cap, PEX_EINVAL, "need 64-byte (128 hex char) raw ECDSA-P256 pubkey");
+        }
+        int verify = 1;
+        pex_json_bool(params, "verify", &verify);
+        int rc = efr32_dci_write_pubkey(&s_dap, slot, key, verify, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI write_pubkey failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"slot\":\"%s\",\"verified\":%s,\"se_status\":0}",
+                     slot == EFR32_DCI_SLOT_SIGN ? "sign" : "command", verify ? "true" : "false");
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "write_aes_key") == 0) {
+        char hex[40];
+        uint8_t key[16];
+        if (!pex_json_str(params, "hex", hex, sizeof hex) || hex_decode(hex, key, 16u) != 16) {
+            return reply_err(reply, cap, PEX_EINVAL, "need 16-byte (32 hex char) AES-128 key");
+        }
+        int rc = efr32_dci_write_aes128(&s_dap, key, &se_st);
+        memset(key, 0, sizeof key);
+        memset(hex, 0, sizeof hex);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI write_aes_key failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"se_status\":0}");
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "write_otp_config") == 0) {
+        char hex[64];
+        uint8_t raw[24];
+        if (!pex_json_str(params, "hex", hex, sizeof hex) || hex_decode(hex, raw, 24u) != 24) {
+            return reply_err(reply, cap, PEX_EINVAL, "need 24-byte (48 hex char) OTP config");
+        }
+        uint32_t cfg[6];
+        for (uint32_t i = 0; i < 6u; i++) {
+            cfg[i] = (uint32_t)raw[i * 4u] | ((uint32_t)raw[i * 4u + 1u] << 8) |
+                     ((uint32_t)raw[i * 4u + 2u] << 16) | ((uint32_t)raw[i * 4u + 3u] << 24);
+        }
+        int verify = 1;
+        pex_json_bool(params, "verify", &verify);
+        int rc = efr32_dci_write_otp_config(&s_dap, cfg, verify, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI write_otp_config failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"verified\":%s,\"se_status\":0}",
+                     verify ? "true" : "false");
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "lock_debug") == 0) {
+        int rc = efr32_dci_lock_debug(&s_dap, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI lock_debug failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"locked\":true,\"se_status\":0}");
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "disable_device_erase") == 0) {
+        int rc = efr32_dci_disable_device_erase(&s_dap, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI disable_device_erase failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"device_erase_disabled\":true,\"se_status\":0}");
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "erase_device") == 0) {
+        int rc = efr32_dci_erase_device(&s_dap, &se_st);
+        if (rc < 0) { return dci_err(reply, cap, rc, se_st, "DCI erase_device failed"); }
+        pex_snprintf(reply, cap, "{\"ok\":true,\"erased\":true,\"se_status\":0}");
+        return (int)strlen(reply);
+    }
+
+    return reply_err(reply, cap, PEX_EINVAL, "unknown dci action");
+}
+#endif
+
 /* ---- Exported C API for sibling PEX modules ------------------------------- */
 int swd_rtt_subscribe(const char *mod_name, uint32_t fn_addr, void *arg, uint32_t ch_mask) {
 #ifdef CONFIG_SWD_RTT
@@ -603,6 +814,10 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         if (rc < 0) { return rc; }
         rc = pex_bus_op("swd.lfs", op_swd_lfs, NULL);
         if (rc < 0) { return rc; }
+#ifdef SWD_HAS_EFR32_DCI
+        rc = pex_bus_op("swd.dci", op_swd_dci, NULL);
+        if (rc < 0) { return rc; }
+#endif
         const char *cfg = (const char *)arg;
         if (cfg && cfg[0]) {
             int64_t dummy = 0;
@@ -622,6 +837,9 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op_remove("swd.job");
         pex_bus_op_remove("swd.rtt");
         pex_bus_op_remove("swd.lfs");
+#ifdef SWD_HAS_EFR32_DCI
+        pex_bus_op_remove("swd.dci");
+#endif
         disconnect_all();
 #ifdef CONFIG_SWD_RTT
         swd_rtt_deinit();
