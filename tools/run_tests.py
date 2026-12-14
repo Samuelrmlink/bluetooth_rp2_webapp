@@ -1686,6 +1686,29 @@ def t_pex_mcu_commander():
     return rc == 0, last[:90]
 
 
+def t_pex_rl78():
+    """Host unit tests for pex/modules/rl78: 1-wire TOOL0 PIO program,
+    RL78/L13 Protocol A handshake, erase, blank check, multi-frame program,
+    verify, checksum, security get/set, and multi-segment .tar flashing."""
+    d = f"{BUILD_PREFIX}pex_rl78"
+    os.makedirs(d, exist_ok=True)
+    rc, out = sh(
+        f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h && "
+        f"gcc -O1 -Wall -Wextra -Werror -no-pie "
+        f"-Ipex/modules/rl78/include -Ipex/modules/rl78/src "
+        f"-Ipex/sdk/include -Ipex/runtime -I{d} "
+        f"-include test/host/swd_host_shim.h "
+        f"test/host/rl78_unit_test.c "
+        f"pex/modules/rl78/src/rl78_phy_pio.c "
+        f"pex/modules/rl78/src/rl78_proto.c "
+        f"pex/modules/rl78/src/rl78_app.c "
+        f"pex/runtime/groups/pex_json.c "
+        f"-o {d}/rl78_test && {d}/rl78_test"
+    )
+    last = out.strip().splitlines()[-1] if out.strip() else "no output"
+    return rc == 0, last[:90]
+
+
 def t_pex_sim():
     """pex/test/run_sim.py: the runtime alone (no Lua) on RP2350 and RP2040 in
     mcusim, both code models, plus pexlink's refusals."""
@@ -1977,6 +2000,7 @@ def main():
     step(0, "PEX SWD module: ADIv5, SAMD21 target, tar jobs, and RTT", t_pex_swd)
     step(0, "PEX MCUmgr BLE module: GATT SMP OTA, CBOR, SHA-256, file & stream", t_pex_mcumgr_ble)
     step(0, "PEX MCU Commander: launcher, capabilities, target GPIO/SPI/I2C, RTT, UI", t_pex_mcu_commander)
+    step(0, "PEX RL78 TOOL0: PIO half-duplex UART, Protocol A, flash & tar jobs", t_pex_rl78)
     step(0, "PEX scan scheduler: priorities, quiet slots, guard", t_scan_sched)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
 

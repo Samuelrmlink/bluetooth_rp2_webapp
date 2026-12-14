@@ -13,6 +13,7 @@ typedef enum {
     MCU_FAM_EFR32MG24,
     MCU_FAM_SAMD21,
     MCU_FAM_BLE_MCUMGR,
+    MCU_FAM_RL78_L13,
 } mcu_family_t;
 
 /* Capability bitmask exposed uniformly across all backends. */
@@ -28,6 +29,7 @@ typedef enum {
 #define MCU_CAP_SPI        (1u << 9)
 #define MCU_CAP_I2C        (1u << 10)
 #define MCU_CAP_RISCV      (1u << 11)
+#define MCU_CAP_TOOL0      (1u << 12)
 
 typedef struct {
     mcu_family_t family;

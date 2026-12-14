@@ -182,7 +182,7 @@ static void stop_other_swd_backends(const char *keep_name) {
     size_t n = 0;
     const mcu_backend_desc_t *tbl = mcu_backend_table(&n);
     for (size_t i = 0; i < n; i++) {
-        if (!(tbl[i].caps & MCU_CAP_SWD)) { continue; }
+        if (!(tbl[i].caps & (MCU_CAP_SWD | MCU_CAP_TOOL0))) { continue; }
         if (keep_name && strcmp(tbl[i].module_name, keep_name) == 0) { continue; }
         char st[16] = "";
         if (pex_bus_mod_state(tbl[i].module_name, st, sizeof st) == PEX_OK &&
@@ -196,7 +196,7 @@ static void stop_other_swd_backends(const char *keep_name) {
 static int select_backend(const char *name, int auto_start, int stop_others) {
     const mcu_backend_desc_t *d = mcu_backend_find(name);
     if (!d) { return PEX_ENOENT; }
-    if (stop_others && (d->caps & MCU_CAP_SWD)) {
+    if (stop_others && (d->caps & (MCU_CAP_SWD | MCU_CAP_TOOL0))) {
         stop_other_swd_backends(d->module_name);
     }
     char st[16] = "";
@@ -247,6 +247,7 @@ static void write_caps_json(pex_jw_t *w, uint32_t c) {
         { MCU_CAP_SPI,       "spi" },
         { MCU_CAP_I2C,       "i2c" },
         { MCU_CAP_RISCV,     "riscv" },
+        { MCU_CAP_TOOL0,     "tool0" },
     };
     pex_jw_arr(w, "caps");
     for (size_t i = 0; i < sizeof(k_caps) / sizeof(k_caps[0]); i++) {
@@ -363,7 +364,9 @@ static int op_target(void *arg, const char *params, char *reply, size_t cap) {
         }
         const mcu_backend_desc_t *cur = ensure_active_backend();
         if (!cur) { return reply_err(reply, cap, PEX_ESTATE, "no backend running; pass backend"); }
-        const char *op = (cur->caps & MCU_CAP_BLE_OTA) ? "mcumgr.ctl" : "swd.ctl";
+        const char *op = (cur->caps & MCU_CAP_BLE_OTA) ? "mcumgr.ctl"
+                       : (cur->caps & MCU_CAP_TOOL0)   ? "rl78.ctl"
+                                                       : "swd.ctl";
         int r = pex_bus_call(op, params, reply, cap);
         if (r < 0) { return r; }
         pex_snprintf(s_mcu.last_conn_json, sizeof s_mcu.last_conn_json, "%s", params ? params : "{}");
@@ -392,7 +395,9 @@ static int op_target(void *arg, const char *params, char *reply, size_t cap) {
         pex_jw_int(&w, "gpio_count", (int64_t)cur->gpio_count);
         write_caps_json(&w, cur->caps);
         static char sub[512];
-        const char *op = (cur->caps & MCU_CAP_BLE_OTA) ? "mcumgr.ctl" : "swd.ctl";
+        const char *op = (cur->caps & MCU_CAP_BLE_OTA) ? "mcumgr.ctl"
+                       : (cur->caps & MCU_CAP_TOOL0)   ? "rl78.ctl"
+                                                       : "swd.ctl";
         int sr = pex_bus_call(op, "{\"action\":\"status\"}", sub, sizeof sub);
         if (sr > 0) {
             int conn = 0;
@@ -417,6 +422,13 @@ static int op_target(void *arg, const char *params, char *reply, size_t cap) {
             return pex_bus_call("mcumgr.cmd", "{\"op\":\"reset\"}", reply, cap);
         }
         return reply_err(reply, cap, PEX_ENOTSUP, "action unsupported on ble_mcumgr backend");
+    }
+
+    if (cur->caps & MCU_CAP_TOOL0) {
+        if (strcmp(act, "disconnect") == 0 || strcmp(act, "reset") == 0) {
+            return pex_bus_call("rl78.ctl", params, reply, cap);
+        }
+        return reply_err(reply, cap, PEX_ENOTSUP, "action unsupported on rl78_tool0 backend");
     }
 
     if (strcmp(act, "disconnect") == 0 || strcmp(act, "halt") == 0 ||
@@ -461,6 +473,9 @@ static int op_flash(void *arg, const char *params, char *reply, size_t cap) {
 
     if (cur->caps & MCU_CAP_BLE_OTA) {
         return pex_bus_call("mcumgr.upload", params, reply, cap);
+    }
+    if (cur->caps & MCU_CAP_TOOL0) {
+        return pex_bus_call("rl78.flash", params, reply, cap);
     }
 
     if (strcmp(act, "start") == 0) {

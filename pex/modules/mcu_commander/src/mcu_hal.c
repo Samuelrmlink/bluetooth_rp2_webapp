@@ -94,6 +94,18 @@ static const mcu_backend_desc_t k_backends[] = {
         .gpio_count  = 0u,
         .caps        = MCU_CAP_BLE_OTA | MCU_CAP_FLASH_BIN,
     },
+    {
+        .family      = MCU_FAM_RL78_L13,
+        .family_name = "rl78_l13",
+        .module_name = "rl78_tool0",
+        .transport   = "tool0",
+        .flash_base  = 0x00000000u,
+        .flash_size  = 128u * 1024u,
+        .ram_base    = 0u,
+        .ram_size    = 0u,
+        .gpio_count  = 0u,
+        .caps        = MCU_CAP_TOOL0 | MCU_CAP_FLASH_TAR | MCU_CAP_FLASH_BIN,
+    },
 };
 
 const mcu_backend_desc_t *mcu_backend_table(size_t *count) {

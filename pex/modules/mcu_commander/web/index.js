@@ -178,7 +178,7 @@ class BackendBar {
     this._ble.hidden = !isBle;
     this._caps.replaceChildren();
     if (bk) {
-      const all = ['swd', 'flash_tar', 'flash_bin', 'lfs', 'rtt', 'dci', 'ble_ota', 'mem', 'gpio', 'spi', 'i2c', 'riscv'];
+      const all = ['swd', 'tool0', 'flash_tar', 'flash_bin', 'lfs', 'rtt', 'dci', 'ble_ota', 'mem', 'gpio', 'spi', 'i2c', 'riscv'];
       for (const k of all) {
         const s = document.createElement('span');
         s.className = `mcu-cap${hasCap(bk, k) ? ' on' : ''}`;
@@ -222,6 +222,11 @@ class BackendBar {
         const v = this._ble.value.trim();
         if (v.includes(':')) params.addr = v;
         else if (v) params.name = v;
+      } else if (bk.transport === 'tool0') {
+        params.tool0 = Number(this._dio.value);
+        params.reset = Number(this._clk.value);
+        params.baud = 500000;
+        params.vdd_mv = 3300;
       } else {
         params.driver = this._drv.value;
         params.swclk = Number(this._clk.value);
@@ -302,6 +307,15 @@ class McuFlasherTab {
     this.bus.on('mcumgr.done', (d) => {
       this._bar.style.width = d.rc === 0 ? '100%' : '0%';
       this.log(`BLE OTA DONE: ${JSON.stringify(d)}`);
+    });
+    this.bus.on('rl78.progress', (d) => {
+      const pct = d.total ? Math.min(100, Math.round((Number(d.done) * 100) / Number(d.total))) : 5;
+      this._bar.style.width = `${pct}%`;
+      this.log(`RL78 ${d.stage} seg ${d.seg}/${d.nsegs}: ${d.done}/${d.total} B`);
+    });
+    this.bus.on('rl78.done', (d) => {
+      this._bar.style.width = d.ok ? '100%' : '0%';
+      this.log(`RL78 DONE: ${JSON.stringify(d)}`);
     });
   }
 
