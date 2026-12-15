@@ -75,26 +75,37 @@
 #define PER0    RL78_REG8(0x00F0u)  /* Peripheral enable register 0 */
 #define OSMC    RL78_REG8(0x00F3u)  /* Operation speed mode control (bit4=WUTMMCK0) */
 
-/* LCD Port Function Registers (1 = SEG output, 0 = GPIO/alternate port) */
+/*
+ * LCD Port Function Registers (1 = SEG output, 0 = GPIO/alternate port).
+ *
+ * RL78/L13 silicon quirk (R01UH0382EJ): PFSEG3 bit 2 is PFDEG (not a segment
+ * bit; must be written 0). Every segment >= SEG26 is therefore shifted +1 bit
+ * in PFSEG3..PFSEG6 (matching the 1-byte reserved hole at 0xF041A in SEG_RAM):
+ *   PFSEG3: bit 0=SEG24, bit 1=SEG25, bit 2=PFDEG(0), bits 7..3=SEG30..SEG26
+ *   PFSEG4: bits 7..0 = SEG38..SEG31
+ *   PFSEG5: bits 7..0 = SEG46..SEG39
+ *   PFSEG6: bits 3..0 = SEG50..SEG47
+ */
 #define PFSEG0  RL78_REG8(0x0300u)  /* bits 7..4 -> SEG7..SEG4 (bits 3..0 unused) */
 #define PFSEG1  RL78_REG8(0x0301u)  /* bits 7..0 -> SEG15..SEG8 */
 #define PFSEG2  RL78_REG8(0x0302u)  /* bits 7..0 -> SEG23..SEG16 */
-#define PFSEG3  RL78_REG8(0x0303u)  /* bits 7..0 -> SEG31..SEG24 */
-#define PFSEG4  RL78_REG8(0x0304u)  /* bits 7..0 -> SEG39..SEG32 */
-#define PFSEG5  RL78_REG8(0x0305u)  /* bits 7..0 -> SEG47..SEG40 */
-#define PFSEG6  RL78_REG8(0x0306u)  /* bits 2..0 -> SEG50..SEG48 */
+#define PFSEG3  RL78_REG8(0x0303u)  /* bits 7..3=SEG30..SEG26, bit 2=PFDEG(0), bits 1..0=SEG25..SEG24 */
+#define PFSEG4  RL78_REG8(0x0304u)  /* bits 7..0 -> SEG38..SEG31 */
+#define PFSEG5  RL78_REG8(0x0305u)  /* bits 7..0 -> SEG46..SEG39 */
+#define PFSEG6  RL78_REG8(0x0306u)  /* bits 3..0 -> SEG50..SEG47 */
 #define ISCLCD  RL78_REG8(0x0308u)  /* bit 1=ISCVL3 (P125/VL3), bit 0=ISCCAP (P126/127) */
 
 /*
- * LCD Display Data Memory: SEG0..SEG55 at 0xF0400..0xF0437 (near 0x0400..0x0437).
+ * LCD Display Data Memory: 0xF0400..0xF0433 (near 0x0400..0x0433).
+ *
+ * NOTE: 0xF041A (offset 26) is "Use prohibited" (matches PFSEG3.PFDEG):
+ *   SEG0..SEG25  -> SEG_RAM[0..25]   (0xF0400..0xF0419)
+ *   0xF041A      -> reserved / do not access
+ *   SEG26..SEG50 -> SEG_RAM[27..51]  (0xF041B..0xF0433)
  *
  * In 8-time-slice (8-COM) mode (LCDM0.LDTY = 101b):
  *   - Pins SEG0..SEG3 are reassigned to COM4..COM7 (SEG_RAM[0..3] unused).
- *   - For each active segment pin SEGn (n = 4..50), SEG_RAM[n] holds 8 bits:
- *       bit 0 -> COM0
- *       bit 1 -> COM1
- *       ...
- *       bit 7 -> COM7
+ *   - Each active segment byte holds 8 bits: bit 0=COM0 .. bit 7=COM7.
  */
 #define SEG_RAM ((volatile uint8_t *)(uintptr_t)0x0400u)
 

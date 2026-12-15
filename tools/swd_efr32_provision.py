@@ -5,12 +5,12 @@ swd_efr32mg21.m33.pex or swd_efr32mg24.m33.pex.
 
 Execution modes (--mode):
   auto   : Execute directly from sd:/ (if SD card is mounted), or lfs:/ if the
-           archive is small (<= 64 KiB), otherwise stream write_sectors over
-           pipelined WebSocket chunks and execute the security/DCI tail as a
-           small autonomous .tar on lfs:/.
+           archive is small (<= 64 KiB), otherwise stream everything over
+           WebSocket RAM with zero writes to BTGW flash.
   sd     : Upload full .tar to BTGW SD card (/api/sd/files/...) and run sd:/...
   lfs    : Upload full .tar to BTGW LittleFS (/api/fs/...) and run lfs:/...
-  stream : Always stream write_sectors pipelined + run tail .tar on lfs:/.
+  stream : Stream firmware (pipelined write_data) and inline DCI/OTP/reset steps
+           directly over WebSocket RAM — ZERO writes to BTGW flash.
 
 Examples:
   # Inspect live EFR32 SE / OTP status (strictly read-only)
@@ -149,7 +149,37 @@ def run_onboard_tar(rpc: Rpc, base: str, tar_bytes: bytes, dest: str, remote_nam
     return done
 
 
+def _inline_step(step: dict, members: dict[str, bytes]) -> dict:
+    """Convert a tar-file-referenced DCI step into a RAM-only inline hex step."""
+    out = dict(step)
+    fname = out.pop("file", None)
+    if fname is not None:
+        if fname not in members:
+            raise RuntimeError(f"manifest references missing tar member: {fname}")
+        out["hex"] = members[fname].hex()
+    return out
+
+
+def _run_inline_steps(rpc: Rpc, steps: list[dict], members: dict[str, bytes], ref_prefix: str) -> dict:
+    """Execute steps strictly in BTGW RAM via inline swd.job calls (zero flash writes)."""
+    all_results: list = []
+    for i, raw_step in enumerate(steps):
+        step = _inline_step(raw_step, members)
+        ref = f"{ref_prefix}-{i}"
+        r = rpc.call("swd.job", {"action": "run", "ref": ref, "steps": [step]})
+        if not r.get("ok"):
+            raise RuntimeError(f"inline step {i} ({step.get('op')}) submit failed: {r}")
+        d = rpc.wait_done(ref, timeout=120.0)
+        if d.get("results"):
+            all_results.extend(d["results"])
+        if d.get("rc", -1) < 0:
+            return {"rc": d["rc"], "step": i, "results": all_results}
+    return {"rc": 0, "step": len(steps), "results": all_results}
+
+
 def run_stream_tar(rpc: Rpc, base: str, tar_path: Path, max_inflight: int, chunk_bytes: int) -> dict:
+    (void_base,) = (base,)
+    del void_base
     with tarfile.open(tar_path, "r") as tf:
         members = {m.name.lstrip("./"): tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
     manifest_raw = members.get("manifest.json") or members.get("swd.json")
@@ -172,10 +202,7 @@ def run_stream_tar(rpc: Rpc, base: str, tar_path: Path, max_inflight: int, chunk
 
     t0 = time.monotonic()
     if pre_steps:
-        r = rpc.call("swd.job", {"action": "run", "ref": "efr-pre", "steps": pre_steps})
-        if not r.get("ok"):
-            raise RuntimeError(f"pre-steps submit failed: {r}")
-        d_pre = rpc.wait_done("efr-pre", timeout=120.0)
+        d_pre = _run_inline_steps(rpc, pre_steps, members, "efr-pre")
         print(f"Pre-steps ({len(pre_steps)}) done in {time.monotonic() - t0:.2f}s: rc={d_pre['rc']} results={d_pre.get('results')}")
         if d_pre["rc"] < 0:
             return d_pre
@@ -232,10 +259,10 @@ def run_stream_tar(rpc: Rpc, base: str, tar_path: Path, max_inflight: int, chunk
     if not tail_with_fin:
         return {"rc": 0, "step": len(steps), "results": []}
 
-    referenced = {s["file"] for s in tail_with_fin if "file" in s}
-    tail_blobs = {k: members[k] for k in referenced if k in members}
-    tail_tar = make_ustar(tail_with_fin, tail_blobs)
-    return run_onboard_tar(rpc, base, tail_tar, "lfs", "efr32_tail.tar", "efr-tail", keep_remote=False)
+    t_tail = time.monotonic()
+    d_tail = _run_inline_steps(rpc, tail_with_fin, members, "efr-tail")
+    print(f"Tail steps ({len(tail_with_fin)}) streamed inline in {time.monotonic() - t_tail:.2f}s (zero BTGW flash writes)")
+    return d_tail
 
 
 def print_dci_status(rpc: Rpc) -> None:

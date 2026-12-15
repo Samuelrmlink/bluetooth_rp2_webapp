@@ -90,9 +90,14 @@ LDFLAGS := \
 	-T r5f10wmg.ld \
 	-Wl,-Map=$(TARGET).map
 
+ALL_OUTPUTS := $(TARGET).mot $(TARGET).hex $(TARGET).lst
+ifneq ($(wildcard $(PACK_TAR)),)
+  ALL_OUTPUTS += $(TARGET).tar
+endif
+
 .PHONY: all clean flash info
 
-all: $(TARGET).mot $(TARGET).hex $(TARGET).tar $(TARGET).lst
+all: $(ALL_OUTPUTS)
 	$(SIZE) $(TARGET).elf
 
 $(BUILD_DIR):
