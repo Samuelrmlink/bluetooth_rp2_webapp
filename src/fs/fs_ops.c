@@ -537,12 +537,31 @@ static void op_fs_write(const char *params, api_reply_fn reply, void *ctx, long 
     op_fs_write_lfs(path, offset, raw, n, trunc, reply, ctx, id);
 }
 
+static void op_fs_info(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    uint32_t used = 0, total = 0;
+    char *b = api_scratch();
+    if (!fs_usage(&used, &total)) {
+        snprintf(b, api_scratch_size(), "{\"mounted\":false,\"size\":0,\"used\":0,\"free\":0,\"block_size\":4096}");
+        api_reply_ok(reply, ctx, id, b);
+        return;
+    }
+    uint32_t free_b = total >= used ? total - used : 0;
+    snprintf(b, api_scratch_size(),
+             "{\"mounted\":true,\"size\":%lu,\"used\":%lu,\"free\":%lu,\"block_size\":4096,"
+             "\"blocks\":%lu,\"used_blocks\":%lu}",
+             (unsigned long)total, (unsigned long)used, (unsigned long)free_b,
+             (unsigned long)(total / 4096u), (unsigned long)(used / 4096u));
+    api_reply_ok(reply, ctx, id, b);
+}
+
 static bool fs_ops_init(void) {
     fs_on_watch(fs_watch_on_lfs);
     return true;
 }
 
 static const op_def_t fs_ops[] = {
+    { "fs.info", op_fs_info },
     { "fs.stat", op_fs_stat },
     { "fs.read", op_fs_read },
     { "fs.write", op_fs_write },

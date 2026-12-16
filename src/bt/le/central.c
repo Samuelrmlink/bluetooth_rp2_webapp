@@ -57,6 +57,33 @@ static uint32_t s_scan_until_ms;
 static bool s_connecting;
 static uint32_t s_connect_deadline_ms;
 
+/* Per-link live MTU renegotiation state (gatt.mtu). */
+static struct {
+    bool active;
+    uint8_t stage;              /* 1=wait_disc, 2=wait_reconn_delay, 3=reconnecting */
+    uint8_t addr[BT_ADDR_LEN];
+    uint8_t addr_type;
+    uint16_t old_mtu;
+    uint16_t want_mtu;
+    uint32_t deadline_ms;
+    uint32_t next_ms;
+} s_mtu_req;
+
+static void mtu_req_emit(const char *status, uint16_t new_mtu, bool changed, const char *msg) {
+    char ev[224];
+    snprintf(ev, sizeof ev,
+             "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
+             "\"previous\":%u,\"requested\":%u,\"mtu\":%u,"
+             "\"changed\":%s,\"status\":\"%s\",\"message\":\"%s\"}",
+             s_mtu_req.addr[0], s_mtu_req.addr[1], s_mtu_req.addr[2],
+             s_mtu_req.addr[3], s_mtu_req.addr[4], s_mtu_req.addr[5],
+             (unsigned)s_mtu_req.old_mtu, (unsigned)s_mtu_req.want_mtu,
+             (unsigned)new_mtu, changed ? "true" : "false", status, msg);
+    api_emit("gatt.mtu", ev);
+    s_mtu_req.active = false;
+    s_mtu_req.stage = 0;
+}
+
 static uint32_t now_ms(void) {
     return to_ms_since_boot(get_absolute_time());
 }
@@ -375,6 +402,17 @@ void le_central_tick(void) {
         printf("bt: connect to %s timed out (15 s, no answer)\n", bd_addr_to_str(s_connect_addr));
         api_emit("dev.connect_failed", ev);
         LE_PEX(19, s_connect_addr, -1, NULL, 0, -1);
+    }
+    if (s_mtu_req.active) {
+        uint32_t now = now_ms();
+        if (s_mtu_req.stage == 2 && (int32_t)(now - s_mtu_req.next_ms) >= 0) {
+            if (!le_bringup_busy() && le_connect(s_mtu_req.addr, s_mtu_req.addr_type)) {
+                s_mtu_req.stage = 3;
+            }
+        }
+        if ((int32_t)(now - s_mtu_req.deadline_ms) >= 0) {
+            mtu_req_emit("failed", 0, false, "Timed out waiting for device to reconnect");
+        }
     }
     if (s_scanning && s_scan_until_ms && (int32_t)(now_ms() - s_scan_until_ms) >= 0) {
         scan_radio_off();
@@ -735,6 +773,10 @@ static void discovery_failed(le_link_t *l, const char *reason, uint8_t att_statu
     l->disc_stage    = DISC_IDLE;
     l->disc_inflight = DISC_IN_NONE;
     l->disc_deadline_ms = 0;
+    if (s_mtu_req.active && s_mtu_req.stage == 3 &&
+        memcmp(l->addr, s_mtu_req.addr, BT_ADDR_LEN) == 0) {
+        mtu_req_emit("failed", 0, false, "GATT discovery failed after reconnect");
+    }
 }
 
 /* Characteristics of svc_i, then descriptors of each, then the next service.
@@ -831,6 +873,31 @@ static void discover_next(le_link_t *l) {
     LE_PEX(18, l->addr, -1, NULL, 0, 0);
     printf("bt: discovery done, %u svc / %u chr / %u dsc, mtu %u%s\n",
            db->n_svc, db->n_chr, db->n_dsc, db->mtu, db->truncated ? " (TRUNCATED)" : "");
+    if (s_mtu_req.active && s_mtu_req.stage == 3 &&
+        memcmp(l->addr, s_mtu_req.addr, BT_ADDR_LEN) == 0) {
+        uint16_t got = db->mtu;
+        uint16_t old = s_mtu_req.old_mtu;
+        uint16_t want = s_mtu_req.want_mtu;
+        bool changed = (got != old);
+        char msg[96];
+        const char *st;
+        if (got == want && changed) {
+            st = "ok";
+            snprintf(msg, sizeof msg, "MTU changed: %u -> %u", (unsigned)old, (unsigned)got);
+        } else if (got == want) {
+            st = "unchanged";
+            snprintf(msg, sizeof msg, "MTU confirmed at %u", (unsigned)got);
+        } else if (changed) {
+            st = "capped";
+            snprintf(msg, sizeof msg, "MTU changed: %u -> %u (device capped below %u)",
+                     (unsigned)old, (unsigned)got, (unsigned)want);
+        } else {
+            st = "unchanged";
+            snprintf(msg, sizeof msg, "MTU stayed at %u (device did not accept %u)",
+                     (unsigned)got, (unsigned)want);
+        }
+        mtu_req_emit(st, got, changed, msg);
+    }
 }
 
 /* ATT insufficient authentication / authorization / encryption / key size.
@@ -1092,6 +1159,10 @@ void le_on_connect_failed(uint8_t status, const uint8_t *addr) {
         api_emit("dev.connect_failed", ev);
         LE_PEX(19, addr, -1, NULL, 0, -1);
     }
+    if (s_mtu_req.active && s_mtu_req.stage == 3 &&
+        memcmp(addr, s_mtu_req.addr, BT_ADDR_LEN) == 0) {
+        mtu_req_emit("failed", 0, false, "Could not reconnect to negotiate MTU");
+    }
 }
 
 /* Called from bt.c's HCI handler. */
@@ -1191,6 +1262,11 @@ void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
         api_emit("dev.disconnected", json);
     }
     LE_PEX(17, addr, -1, NULL, 0, 0);
+    if (s_mtu_req.active && s_mtu_req.stage == 1 &&
+        memcmp(addr, s_mtu_req.addr, BT_ADDR_LEN) == 0) {
+        s_mtu_req.stage = 2;
+        s_mtu_req.next_ms = now_ms() + 150u;
+    }
 }
 
 bool le_connect(const uint8_t *addr, uint8_t addr_type) {
@@ -1711,6 +1787,39 @@ uint16_t le_mtu(const uint8_t *addr) {
      * answers 23 and an "in wrong state" error, which is not the MTU yet. */
     if (gatt_client_get_mtu(d->con_handle, &mtu) != ERROR_CODE_SUCCESS) { return 0; }
     return mtu;
+}
+
+int le_request_mtu(const uint8_t *addr, uint16_t want_mtu, uint16_t *old_mtu_out) {
+    if (!bt_stack_up()) { return -1; }
+    bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
+    if (!d || !d->connected) { return -1; }
+    if (s_mtu_req.active) { return -2; }
+    uint16_t ceil_mtu = l2cap_max_mtu();
+    if (want_mtu < ATT_DEFAULT_MTU || want_mtu > ceil_mtu) { return -3; }
+    uint16_t old_mtu = le_mtu(addr);
+    if (!old_mtu) {
+        le_link_t *l = link_by_handle(d->con_handle);
+        old_mtu = (l && l->db.mtu) ? l->db.mtu : ATT_DEFAULT_MTU;
+    }
+    if (old_mtu_out) { *old_mtu_out = old_mtu; }
+    if (want_mtu < ceil_mtu) {
+        l2cap_set_max_le_mtu(want_mtu);
+    } else if (l2cap_max_le_mtu() != ceil_mtu) {
+        return -4;
+    }
+    memset(&s_mtu_req, 0, sizeof s_mtu_req);
+    s_mtu_req.active = true;
+    s_mtu_req.stage = 1;
+    memcpy(s_mtu_req.addr, d->addr, BT_ADDR_LEN);
+    s_mtu_req.addr_type = d->addr_type;
+    s_mtu_req.old_mtu = old_mtu;
+    s_mtu_req.want_mtu = want_mtu;
+    s_mtu_req.deadline_ms = now_ms() + 20000u;
+    if (!le_disconnect(d->addr)) {
+        s_mtu_req.active = false;
+        return -1;
+    }
+    return 0;
 }
 
 int le_subscribe(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i, int mode) {

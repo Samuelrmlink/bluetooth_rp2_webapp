@@ -38,6 +38,9 @@ void pex_gw_record_boot_fault(void);
 /* Start one app. path NULL: installed copy, else pex/<name>.<arch>.pex.
  * cfg NULL: no JSON. 0 started, 1 already running, 2 skipped, -1 failed. */
 int pex_gw_launch_one(const char *name, const char *path_or_null, const char *cfg_or_null);
+/* Stop and unload one app if loaded (for launch.c stop_on_loss).
+ * 0 stopped/unloaded, 1 not loaded, -1 failed. */
+int pex_gw_stop_unload(const char *name);
 bool pex_gw_dispatch(const char *name, const char *params, api_reply_fn reply, void *ctx, long id);
 /* Binary HTTP stream bridge (POST /api/pex/stream/<name>[?<query>]) */
 int  pex_gw_stream_begin(const char *name, const char *query, uint32_t content_len);

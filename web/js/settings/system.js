@@ -6,6 +6,61 @@ import { luaShown } from './caps.js';
 
 const kb = (n) => (n == null ? '—' : `${(n / 1024).toFixed(1)} KB`);
 
+function fmtBytes(n) {
+  if (n == null || !Number.isFinite(n)) return '—';
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+function pct(part, total) {
+  if (!total || !Number.isFinite(part) || !Number.isFinite(total)) return '';
+  return ` (${((part / total) * 100).toFixed(1)}%)`;
+}
+
+// LittleFS storage rows from fs.info or GET /api/fs ({total, free, block}). Pure; tested.
+export function fsRows(info) {
+  if (!info) return [];
+  const total = Number(info.size ?? info.total);
+  if (!Number.isFinite(total) || total <= 0) {
+    return [['Status', info.mounted === false ? 'not mounted' : 'unavailable']];
+  }
+  const free = Number.isFinite(Number(info.free)) ? Number(info.free) : null;
+  const used = Number.isFinite(Number(info.used))
+    ? Number(info.used)
+    : (free != null ? Math.max(0, total - free) : null);
+  const block = Number(info.block_size ?? info.block) || 0;
+  const blkNote = block > 0 ? ` (${Math.round(total / block)} × ${Math.round(block / 1024)} KB blocks)` : '';
+  return [
+    ['Used', used != null ? `${fmtBytes(used)}${pct(used, total)}` : '—'],
+    ['Free', free != null ? `${fmtBytes(free)}${pct(free, total)}` : '—'],
+    ['Filesystem size', `${fmtBytes(total)}${blkNote}`],
+  ];
+}
+
+// External PSRAM rows from psram.info (shown only when present === true). Pure; tested.
+export function psramRows(info) {
+  if (!info || !info.present) return [];
+  const total = Number(info.size) || 0;
+  const used = Number(info.used) || 0;
+  const free = Number.isFinite(Number(info.free)) ? Number(info.free) : Math.max(0, total - used);
+  const largest = Number.isFinite(Number(info.largest_free)) ? Number(info.largest_free) : null;
+  const cs = Number.isFinite(Number(info.cs_pin)) && Number(info.cs_pin) >= 0 ? ` (GP${info.cs_pin})` : '';
+  const allocs = Number(info.alloc_count) || 0;
+  const cacheN = Number(info.cache_count) || 0;
+  const cacheB = Number(info.cache_bytes) || 0;
+  const cacheStr = cacheN
+    ? `${cacheN} ${cacheN === 1 ? 'entry' : 'entries'} (${fmtBytes(cacheB)})`
+    : 'empty';
+  return [
+    ['Used', `${fmtBytes(used)}${pct(used, total)}`],
+    ['Free', `${fmtBytes(free)}${pct(free, total)}${largest != null ? ` · largest block ${fmtBytes(largest)}` : ''}`],
+    ['Total size', `${fmtBytes(total)}${cs}`],
+    ['Allocations', allocs ? `${allocs} active` : 'none'],
+    ['Image cache', cacheStr],
+  ];
+}
+
 // Shown before sys.reboot. That reboot runs the Startup list. A hang, and a
 // second reset before the first one has settled, still start nothing.
 export const REBOOT_CONFIRM =
@@ -53,15 +108,28 @@ export class SystemSection extends PolledSection {
     const d = makeSection(this.id, 'System', `
       <div class="row sys-actions"></div>
       <div class="dim sys-note"></div>
+      <div class="sys-fs">
+        <div class="row"><strong>LittleFS storage</strong></div>
+        <div class="kv-list sys-fs-kv"></div>
+      </div>
+      <div class="sys-psram" hidden>
+        <div class="row"><strong>PSRAM</strong></div>
+        <div class="kv-list sys-psram-kv"></div>
+      </div>
       <div class="sys-lua" hidden>
         <div class="row sys-lua-actions"></div>
         <div class="row"><strong>Lua memory</strong></div>
         <div class="kv-list sys-heap"></div>
         <div class="row sys-dump"></div>
       </div>`);
+    this._fs = d.querySelector('.sys-fs-kv');
+    this._psramBox = d.querySelector('.sys-psram');
+    this._psram = d.querySelector('.sys-psram-kv');
     this._lua = d.querySelector('.sys-lua');
     this._heap = d.querySelector('.sys-heap');
     this._note = d.querySelector('.sys-note');
+    this._hasLua = false;
+    this._info = null;
     d.querySelector('.sys-actions').append(button('Reboot gateway', () => this.reboot()));
     d.querySelector('.sys-lua-actions').append(
       button('Restart Lua VM', () => this.restartVm()),
@@ -73,7 +141,13 @@ export class SystemSection extends PolledSection {
 
   // Reboot is every image. The Lua rows are only a board that runs scripts.
   onDevice(info) {
-    this._lua.hidden = !luaShown(info);
+    this._info = info;
+    this._hasLua = luaShown(info);
+    this._lua.hidden = !this._hasLua;
+    const p = info?.psram;
+    this._psramBox.hidden = !p?.present;
+    if (p?.present) kvRows(this._psram, psramRows(p));
+    this.soon();
   }
 
   async reboot() {
@@ -118,10 +192,39 @@ export class SystemSection extends PolledSection {
     }
   }
 
+  async _fetchFsInfo() {
+    const r = await this.ws.call('fs.info').catch(() => null);
+    if (r && (r.size != null || r.mounted === false)) return r;
+    // Fallback for older firmware without fs.info: GET /api/fs includes {block, total, free}.
+    try {
+      const fs = await import('../fs.js');
+      const lst = await fs.list('');
+      if (lst && lst.total != null) return lst;
+    } catch {}
+    if (this._info?.fs?.kb) {
+      return { size: this._info.fs.kb * 1024, block_size: 4096 };
+    }
+    return null;
+  }
+
   async poll() {
-    const h = await this.ws.call('script.heap').catch(() => null);
-    if (h) kvRows(this._heap, heapRows(h));
-    else kvRows(this._heap, [['Lua', 'this firmware has no heap census (1.90 or later)']]);
+    const [fsInfo, psramInfo, h] = await Promise.all([
+      this._fetchFsInfo(),
+      this.ws.call('psram.info').catch(() => this._info?.psram || null),
+      this._hasLua ? this.ws.call('script.heap').catch(() => null) : null,
+    ]);
+    if (fsInfo) kvRows(this._fs, fsRows(fsInfo));
+    else kvRows(this._fs, [['LittleFS', 'unavailable']]);
+    if (psramInfo?.present) {
+      this._psramBox.hidden = false;
+      kvRows(this._psram, psramRows(psramInfo));
+    } else {
+      this._psramBox.hidden = true;
+    }
+    if (this._hasLua) {
+      if (h) kvRows(this._heap, heapRows(h));
+      else kvRows(this._heap, [['Lua', 'this firmware has no heap census (1.90 or later)']]);
+    }
   }
 }
 

@@ -133,6 +133,12 @@ int le_write(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i,
 #define LE_WRITE_TIMEOUT 1
 /* The negotiated ATT MTU of a connected peer, 0 before the exchange. */
 uint16_t le_mtu(const uint8_t *addr);
+/* Request a new ATT MTU for a connected LE peer (renegotiates via a clean
+ * disconnect/reconnect so the BLE spec's once-per-connection ATT Exchange MTU
+ * runs with the new target). Completion arrives as a `gatt.mtu` event.
+ * Returns 0 on accepted, -1 not connected, -2 another MTU request busy,
+ * -3 out of range, -4 ceiling raise requires gateway reboot. */
+int le_request_mtu(const uint8_t *addr, uint16_t want_mtu, uint16_t *old_mtu_out);
 int le_subscribe(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i, int mode);
 void le_register_notifications(uint16_t con_handle);
 

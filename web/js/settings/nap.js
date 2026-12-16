@@ -47,7 +47,7 @@ export class NapSection extends PolledSection {
     super(app, settings, 'sect-nap', 2000);
     const d = makeSection(this.id, 'Phone network', `
       <div class="kv-list nap-status"></div>
-      <div class="row"><label><input id="nap-listen" type="checkbox" checked> Discoverable</label></div>
+      <div class="row"><label><input id="nap-listen" type="checkbox"> Bluetooth Classic discoverable</label></div>
       <div class="row">
         <label><input id="nap-fwd" type="checkbox"> Share internet</label>
         <select id="nap-fwd-if"></select>
@@ -60,7 +60,7 @@ export class NapSection extends PolledSection {
       <div class="row nap-scan"></div>
       <div class="kv-list nap-devs"></div>
       <div class="dim nap-note"></div>
-      <div class="dim">Scan finds phones. Connect joins the phone's Bluetooth tethering: this board places the call. Discoverable lets the phone find the board, pair, and start the link. The phone opens this web app at 192.168.44.1 when its own Wi-Fi and mobile data are off. Share internet sends the phone's other traffic out the interface you pick. The WireGuard tunnel is listed there when it is configured, and it stays off the board's default route. Turn the phone's Internet access off and on after changing it, so the phone picks up the new DNS. The address is kept on the device. A link this board placed shows an address here once the phone's DHCP server answers, and joins Uplinks as b0. A failed try stays on the Link line. Connect tries again.</div>`);
+      <div class="dim">Scan finds phones. Connect joins the phone's Bluetooth tethering: this board places the call. Bluetooth Classic discoverable lets the phone find the board, pair, and start a Classic (BR/EDR) link (synced with Settings → Bluetooth). The phone opens this web app at 192.168.44.1 when its own Wi-Fi and mobile data are off. Share internet sends the phone's other traffic out the interface you pick. The WireGuard tunnel is listed there when it is configured, and it stays off the board's default route. Turn the phone's Internet access off and on after changing it, so the phone picks up the new DNS. The address is kept on the device. A link this board placed shows an address here once the phone's DHCP server answers, and joins Uplinks as b0. A failed try stays on the Link line. Connect tries again.</div>`);
     this._d = d;
     d.hidden = true;
     const q = (s) => d.querySelector(s);
@@ -70,6 +70,7 @@ export class NapSection extends PolledSection {
       _fwd: q('#nap-fwd'), _fwdIf: q('#nap-fwd-if'),
     });
     this._dirty = false;
+    this._listenSaving = 0;
     this._addr.addEventListener('input', () => { this._dirty = true; });
     this._listen.addEventListener('change', () => this._setListen());
     this._fwd.addEventListener('change', () => this._share());
@@ -114,13 +115,18 @@ export class NapSection extends PolledSection {
 
   async _setListen() {
     const on = this._listen.checked;
+    this._listenSaving++;
     try {
       await this.ws.call('classic.nap', { listen: on });
       this._setNote(on
-        ? 'discoverable: a phone can start the link'
-        : 'not discoverable: use Scan and Connect');
+        ? 'Bluetooth Classic discoverable: a phone can start the link'
+        : 'Bluetooth Classic not discoverable: use Scan and Connect');
+      this.app.sections?.find((s) => s.id === 'sect-bluetooth')?.soon?.();
     } catch (e) {
       this._setNote(e.message, true);
+      if (this._listen.checked === on) this._listen.checked = !on;
+    } finally {
+      this._listenSaving--;
     }
     this.soon();
   }
@@ -134,6 +140,7 @@ export class NapSection extends PolledSection {
     try {
       await this.ws.call('classic.nap', { addr });
       this._dirty = false;
+    this._listenSaving = 0;
       this._setStatus(`connecting to ${addr}`);
     } catch (e) {
       this._setNote(e.message, true);
@@ -190,7 +197,7 @@ export class NapSection extends PolledSection {
     kvRows(this._status, napRows(st));
     this._syncNote(st);
     if (document.activeElement !== this._addr && !this._dirty && st.addr) this._addr.value = st.addr;
-    if (document.activeElement !== this._listen && typeof st.listen === 'boolean') {
+    if (document.activeElement !== this._listen && !this._listenSaving && typeof st.listen === 'boolean') {
       this._listen.checked = st.listen;
     }
     const tunnel = wg && wg.configured ? [{ name: 'wg', kind: 'wireguard' }] : [];

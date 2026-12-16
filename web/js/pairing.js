@@ -70,7 +70,8 @@ export class PairingPrompt {
     });
     bus.on('security.failed', (ev) => {
       if (ev?.addr === this.addr) this.done();
-      toast(`Pairing with ${ev?.addr || 'device'} failed (status ${ev?.status}, reason ${ev?.reason})`);
+      const hint = ev?.reason === 3 ? ' — check Settings → Bluetooth Pairing method' : '';
+      toast(`Pairing with ${ev?.addr || 'device'} failed (status ${ev?.status}, reason ${ev?.reason}${hint})`);
     });
   }
 

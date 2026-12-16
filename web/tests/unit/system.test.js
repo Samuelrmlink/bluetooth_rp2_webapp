@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { heapRows, fetchArena, restartText, REBOOT_CONFIRM } from '../../js/settings/system.js';
+import { heapRows, fsRows, psramRows, fetchArena, restartText, REBOOT_CONFIRM } from '../../js/settings/system.js';
 
 const heap = {
   arena: { bytes: 163840, used: 18016, peak: 133768, free_bytes: 145824, largest_free: 55120,
@@ -39,4 +39,40 @@ test('what a VM rebuild did, in words', () => {
   assert.equal(restartText({ stopped: 0, resumed: 0, before: 17560, after: 15640, largest_free_before: 61640, largest_free: 144000 }),
     'Lua VM rebuilt: 0 script(s) stopped; arena 17.1 KB → 15.3 KB, largest free block 60.2 KB → 140.6 KB.');
   assert.match(restartText({ stopped: 2, resumed: 2, before: 1, after: 1 }), /2 script\(s\) stopped and started again/);
+});
+
+test('LittleFS rows format used, free, and filesystem size from fs.info or /api/fs', () => {
+  const fromOp = Object.fromEntries(fsRows({ mounted: true, size: 1228800, used: 450560, free: 778240, block_size: 4096 }));
+  assert.equal(fromOp.Used, '440.0 KB (36.7%)');
+  assert.equal(fromOp.Free, '760.0 KB (63.3%)');
+  assert.equal(fromOp['Filesystem size'], '1.17 MB (300 × 4 KB blocks)');
+
+  const fromApi = Object.fromEntries(fsRows({ total: 1228800, free: 819200, block: 4096 }));
+  assert.equal(fromApi.Used, '400.0 KB (33.3%)');
+  assert.equal(fromApi.Free, '800.0 KB (66.7%)');
+
+  const unmounted = Object.fromEntries(fsRows({ mounted: false, size: 0 }));
+  assert.equal(unmounted.Status, 'not mounted');
+});
+
+test('PSRAM rows appear only when detected and format size, free, and cache', () => {
+  assert.deepEqual(psramRows(null), []);
+  assert.deepEqual(psramRows({ present: false, size: 0 }), []);
+
+  const rows = Object.fromEntries(psramRows({
+    present: true,
+    cs_pin: 47,
+    size: 8388608,
+    used: 430104,
+    free: 7958480,
+    largest_free: 7958480,
+    alloc_count: 1,
+    cache_count: 1,
+    cache_bytes: 430080,
+  }));
+  assert.equal(rows.Used, '420.0 KB (5.1%)');
+  assert.equal(rows.Free, '7.59 MB (94.9%) · largest block 7.59 MB');
+  assert.equal(rows['Total size'], '8.00 MB (GP47)');
+  assert.equal(rows.Allocations, '1 active');
+  assert.equal(rows['Image cache'], '1 entry (420.0 KB)');
 });

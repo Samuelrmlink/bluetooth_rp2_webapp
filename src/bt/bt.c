@@ -7,6 +7,7 @@
  */
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "btstack.h"
@@ -19,7 +20,7 @@
 #include "bt/le/central.h"
 #include "bt/le/gattdb.h"
 #include "bt/le/bond.h"
-#include "fs/fs.h"
+#include "config/config.h"
 #include "autoconf.h"
 #if CONFIG_PEX && CONFIG_BT_LE
 #include "pex/pex_scan_sched.h"
@@ -339,29 +340,61 @@ static void hci_handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t size) 
 #define BT_CFG_PATH "cfg/bt.json"
 #define MTU_MIN 23
 static uint16_t s_mtu_saved;           /* 0 = never set: BTstack's own default */
+static bool s_cfg_dirty;               /* flushed from main loop in bt_power_on_tick() */
+#if CONFIG_BT_CLASSIC && !CONFIG_BT_CLASSIC_NAP
+static bool s_classic_discoverable;    /* Classic GAP discoverable when NAP is not built */
+#endif
+
+#if CONFIG_BT_CLASSIC
+static bool classic_discoverable_get(void) {
+#if CONFIG_BT_CLASSIC_NAP
+    return nap_discoverable_get();
+#else
+    return s_classic_discoverable;
+#endif
+}
+
+static void classic_discoverable_set(bool on) {
+#if CONFIG_BT_CLASSIC_NAP
+    nap_discoverable_set(on);
+#else
+    if (s_classic_discoverable == on) { return; }
+    s_classic_discoverable = on;
+    gap_discoverable_control(on ? 1 : 0);
+    bt_log("info", "classic discoverable %s", on ? "on" : "off");
+    s_cfg_dirty = true;
+#endif
+}
+#endif
 
 static bool cfg_save(void) {
-    char j[128];
-    int len = s_mtu_saved
-        ? snprintf(j, sizeof j, "{\"max_mtu\":%u,\"io_capability\":\"%s\",\"mitm\":%s}\n",
-                   (unsigned)s_mtu_saved, bond_io_name(), bond_mitm() ? "true" : "false")
-        : snprintf(j, sizeof j, "{\"io_capability\":\"%s\",\"mitm\":%s}\n",
-                   bond_io_name(), bond_mitm() ? "true" : "false");
-    if (fs_begin_write(BT_CFG_PATH) < 0) { return false; }
-    if (fs_write((const uint8_t *)j, (size_t)len) < 0) { fs_abort_write(); return false; }
-    return fs_end_write() >= 0;
+    char j[256];
+    size_t n = 0;
+    n += (size_t)snprintf(j + n, sizeof j - n, "{");
+    if (s_mtu_saved) {
+        n += (size_t)snprintf(j + n, sizeof j - n, "\"max_mtu\":%u,", (unsigned)s_mtu_saved);
+    }
+    n += (size_t)snprintf(j + n, sizeof j - n, "\"io_capability\":\"%s\",\"mitm\":%s",
+                          bond_io_name(), bond_mitm() ? "true" : "false");
+#if CONFIG_BT_PERIPHERAL
+    n += (size_t)snprintf(j + n, sizeof j - n, ",\"ble_discoverable\":%s",
+                          bt_adv_is_discoverable() ? "true" : "false");
+#endif
+#if CONFIG_BT_CLASSIC && !CONFIG_BT_CLASSIC_NAP
+    n += (size_t)snprintf(j + n, sizeof j - n, ",\"classic_discoverable\":%s",
+                          s_classic_discoverable ? "true" : "false");
+#endif
+    n += (size_t)snprintf(j + n, sizeof j - n, "}\n");
+    if (n >= sizeof j) { return false; }
+    if (!cfg_file_write(BT_CFG_PATH, j)) { return false; }
+    s_cfg_dirty = false;
+    return true;
 }
 
 /* The pairing half of cfg/bt.json, applied once the SM is up (bond_init). */
 static void io_load(void) {
-    size_t size = 0;
-    int h = fs_begin_read(BT_CFG_PATH, &size);
-    if (h < 0) { return; }
-    char buf[160];
-    int n = fs_read(h, (uint8_t *)buf, sizeof buf - 1);
-    fs_end_read(h);
-    if (n <= 0) { return; }
-    buf[n] = 0;
+    char buf[256];
+    if (!cfg_file_read(BT_CFG_PATH, buf, sizeof buf)) { return; }
     char io[24];
     bool have_io = api_json_str(buf, "io_capability", io, sizeof io);
     bool mb = false;
@@ -372,19 +405,37 @@ static void io_load(void) {
 }
 
 static void mtu_load(void) {
-    size_t size = 0;
-    int h = fs_begin_read(BT_CFG_PATH, &size);
-    if (h < 0) { return; }
-    char buf[160];
-    int n = fs_read(h, (uint8_t *)buf, sizeof buf - 1);
-    fs_end_read(h);
-    if (n <= 0) { return; }
-    buf[n] = 0;
+    char buf[256];
+    if (!cfg_file_read(BT_CFG_PATH, buf, sizeof buf)) { return; }
     long v = 0;
     if (!api_json_int(buf, "max_mtu", &v) || v < MTU_MIN || v > l2cap_max_mtu()) { return; }
     s_mtu_saved = (uint16_t)v;
     if (v < l2cap_max_mtu()) { l2cap_set_max_le_mtu((uint16_t)v); }
     printf("bt: ATT MTU %u requested (cfg/bt.json)\n", (unsigned)l2cap_max_le_mtu());
+}
+
+static void discoverable_load(void) {
+#if CONFIG_BT_PERIPHERAL || (CONFIG_BT_CLASSIC && !CONFIG_BT_CLASSIC_NAP)
+    char buf[256];
+    bool have = cfg_file_read(BT_CFG_PATH, buf, sizeof buf);
+#if CONFIG_BT_PERIPHERAL
+    bool ble = false;
+    if (have && api_json_bool(buf, "ble_discoverable", &ble) && ble) {
+        bt_adv_set_discoverable(true);
+        printf("bt: BLE peripheral discoverable on (cfg/bt.json)\n");
+    }
+#endif
+#if CONFIG_BT_CLASSIC && !CONFIG_BT_CLASSIC_NAP
+    bool cl = false;
+    if (have && api_json_bool(buf, "classic_discoverable", &cl)) {
+        s_classic_discoverable = cl;
+    }
+    gap_discoverable_control(s_classic_discoverable ? 1 : 0);
+    if (s_classic_discoverable) {
+        printf("bt: Classic discoverable on (cfg/bt.json)\n");
+    }
+#endif
+#endif
 }
 
 static void op_bt_mtu(const char *params, api_reply_fn reply, void *ctx, long id) {
@@ -452,6 +503,7 @@ void bt_init(void) {
 #if CONFIG_BT_PERIPHERAL
     bt_peripheral_init(CONFIG_NET_HOSTNAME);
 #endif
+    discoverable_load();
 
     hci_cb.callback = &hci_handler;
     hci_add_event_handler(&hci_cb);
@@ -469,6 +521,7 @@ void bt_init(void) {
  * build there is nothing to wait for, so it powers on immediately.
  */
 void bt_power_on_tick(void) {
+    if (s_cfg_dirty && cfg_save()) { s_cfg_dirty = false; }
     static bool powered;
     /* No BTstack this boot: hci_power_control() would call through a NULL
      * run loop. The radio failing is survivable; faulting over it is not. */
@@ -486,13 +539,88 @@ void bt_power_on_tick(void) {
 
 static void op_bt_state(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
-    char result[160];
+    char result[256];
     bd_addr_t addr;
     gap_local_bd_addr(addr);
     snprintf(result, sizeof(result),
-             "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d}",
-             s_ready ? "true" : "false", bd_addr_to_str(addr), CONFIG_BT_MAX_LINKS);
+             "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d,\"ble_peripheral\":%s"
+#if CONFIG_BT_PERIPHERAL
+             ",\"ble_discoverable\":%s"
+#endif
+#if CONFIG_BT_CLASSIC
+             ",\"classic_discoverable\":%s"
+#endif
+             "}",
+             s_ready ? "true" : "false", bd_addr_to_str(addr), CONFIG_BT_MAX_LINKS,
+#if CONFIG_BT_PERIPHERAL
+             "true", bt_adv_is_discoverable() ? "true" : "false"
+#else
+             "false"
+#endif
+#if CONFIG_BT_CLASSIC
+             , classic_discoverable_get() ? "true" : "false"
+#endif
+             );
     api_reply_ok(reply, ctx, id, result);
+}
+
+static void op_bt_discoverable(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool want_ble = false;
+    bool has_ble = params && api_json_bool(params, "ble", &want_ble);
+    bool want_classic = false;
+    bool has_classic = params && api_json_bool(params, "classic", &want_classic);
+
+#if !CONFIG_BT_PERIPHERAL
+    if (has_ble) {
+        api_reply_err(reply, ctx, id, "unsupported", "BLE peripheral not enabled in this build");
+        return;
+    }
+#endif
+#if !CONFIG_BT_CLASSIC
+    if (has_classic) {
+        api_reply_err(reply, ctx, id, "unsupported", "Bluetooth Classic not enabled in this build");
+        return;
+    }
+#endif
+
+#if CONFIG_BT_PERIPHERAL
+    if (has_ble) {
+        bool was = bt_adv_is_discoverable();
+        bt_adv_set_discoverable(want_ble);
+        if (was != want_ble) { s_cfg_dirty = true; }
+    }
+#endif
+#if CONFIG_BT_CLASSIC
+    if (has_classic) {
+        classic_discoverable_set(want_classic);
+    }
+#endif
+
+    bool ble_supported = false;
+    bool ble = false;
+    bool ble_active = false;
+#if CONFIG_BT_PERIPHERAL
+    ble_supported = true;
+    ble = bt_adv_is_discoverable();
+    ble_active = bt_adv_is_active();
+#endif
+    bool classic_supported = false;
+    bool classic = false;
+#if CONFIG_BT_CLASSIC
+    classic_supported = true;
+    classic = classic_discoverable_get();
+#endif
+
+    char r[192];
+    snprintf(r, sizeof r,
+             "{\"ble_supported\":%s,\"ble\":%s,\"ble_active\":%s,"
+             "\"classic_supported\":%s,\"classic\":%s}",
+             ble_supported ? "true" : "false",
+             ble ? "true" : "false",
+             ble_active ? "true" : "false",
+             classic_supported ? "true" : "false",
+             classic ? "true" : "false");
+    api_reply_ok(reply, ctx, id, r);
 }
 
 /* One scratch buffer, filled and consumed within the call -- core0 is
@@ -964,6 +1092,60 @@ static void op_bt_trace(const char *params, api_reply_fn reply, void *ctx, long 
     api_reply_ok(reply, ctx, id, r);
 }
 
+static void op_gatt_mtu(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bt_device_t *d = dev_param(params);
+    if (!d) {
+        api_reply_err(reply, ctx, id, "unknown_device", "unknown device");
+        return;
+    }
+    if (!d->connected) {
+        api_reply_err(reply, ctx, id, "not_connected", "device is not connected");
+        return;
+    }
+    long want = 0;
+    if (!api_json_int(params, "mtu", &want)) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"mtu\": 23..ceiling");
+        return;
+    }
+    uint16_t ceil_mtu = l2cap_max_mtu();
+    if (want < MTU_MIN || want > ceil_mtu) {
+        char e[80];
+        snprintf(e, sizeof e, "mtu must be %d..%u on this build", MTU_MIN, (unsigned)ceil_mtu);
+        api_reply_err(reply, ctx, id, "bad_request", e);
+        return;
+    }
+    uint16_t old_mtu = 0;
+    int rc = le_request_mtu(d->addr, (uint16_t)want, &old_mtu);
+    if (rc == -1) {
+        api_reply_err(reply, ctx, id, "not_connected", "device is not connected");
+        return;
+    }
+    if (rc == -2) {
+        api_reply_err(reply, ctx, id, "busy", "an MTU request is already in progress");
+        return;
+    }
+    if (rc == -4) {
+        char b[288];
+        snprintf(b, sizeof b,
+                 "{\"requesting\":false,\"changed\":false,\"reboot_needed\":true,"
+                 "\"previous\":%u,\"requested\":%u,\"mtu\":%u,\"ceiling\":%u,"
+                 "\"message\":\"Raising back to ceiling (%u) requires a gateway reboot; 23..%u can be requested live\"}",
+                 (unsigned)old_mtu, (unsigned)want, (unsigned)old_mtu, (unsigned)ceil_mtu,
+                 (unsigned)ceil_mtu, (unsigned)(ceil_mtu - 1u));
+        api_reply_ok(reply, ctx, id, b);
+        return;
+    }
+    if (rc < 0) {
+        api_reply_err(reply, ctx, id, "failed", "could not request MTU");
+        return;
+    }
+    char b[160];
+    snprintf(b, sizeof b,
+             "{\"requesting\":true,\"previous\":%u,\"requested\":%u,\"ceiling\":%u}",
+             (unsigned)old_mtu, (unsigned)want, (unsigned)ceil_mtu);
+    api_reply_ok(reply, ctx, id, b);
+}
+
 static const op_def_t bt_ops[] = {
     { "gatt_server.describe", op_gattsrv_describe },
     { "bt.trace",             op_bt_trace },
@@ -977,12 +1159,14 @@ static const op_def_t bt_ops[] = {
     { "gatt.read",      op_gatt_read },
     { "gatt.write",     op_gatt_write },
     { "gatt.subscribe", op_gatt_subscribe },
+    { "gatt.mtu",       op_gatt_mtu },
     { "dev.connect",    op_dev_connect },
     { "dev.disconnect", op_dev_disconnect },
     { "dev.list",       op_dev_list },
     { "gatt.tree",      op_gatt_tree },
-    { "bt.state",   op_bt_state },
-    { "bt.mtu",     op_bt_mtu },
+    { "bt.state",        op_bt_state },
+    { "bt.discoverable", op_bt_discoverable },
+    { "bt.mtu",          op_bt_mtu },
     { "scan.start", op_scan_start },
     { "scan.stop",  op_scan_stop },
     { "scan.list",  op_scan_list },
@@ -1007,7 +1191,7 @@ static const op_def_t bt_ops[] = {
 
 static const char *const bt_topics[] = {
     "dev.connected", "dev.disconnected", "scan.device", "scan.done",
-    "gatt.discovered", "char.value",
+    "gatt.discovered", "gatt.mtu", "char.value",
     "security.required", "security.bonded", "security.failed",
     "security.passkey_request", "security.numeric_comparison",
     "security.passkey_display", "security.passkey_cancel", "security.answered",

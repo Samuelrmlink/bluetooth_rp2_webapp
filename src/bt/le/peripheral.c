@@ -25,7 +25,8 @@ static uint8_t s_custom_scan_len;
 static int s_have_custom;
 static int s_adv_on;
 static int s_hci_up;
-static int s_hold;          /* pex_adv_stop until the next pex_adv_start */
+static int s_discoverable;  /* default 0 (off) until enabled via config or RPC */
+static int s_hold;          /* pex_adv_stop until the next pex_adv_start or discoverable on */
 static int s_user_start;    /* the next enable uses the stored payload */
 static uint16_t s_imin;
 static uint16_t s_imax;
@@ -58,8 +59,8 @@ static void load_default(uint8_t *adv_len, uint8_t *scan_len) {
 /* gap_advertisements_* is not the scan path; the central scanner stays up. */
 static void enable_adv(int use_custom) {
     uint8_t adv_len, scan_len;
-    uint16_t imin = s_imin ? s_imin : ADV_INT_DEF_MIN;
-    uint16_t imax = s_imax ? s_imax : ADV_INT_DEF_MAX;
+    uint16_t imin = (use_custom && s_imin) ? s_imin : ADV_INT_DEF_MIN;
+    uint16_t imax = (use_custom && s_imax) ? s_imax : ADV_INT_DEF_MAX;
     int custom = use_custom && s_have_custom;
     if (custom) {
         if (s_custom_adv_len) { memcpy(s_adv, s_custom_adv, s_custom_adv_len); }
@@ -89,11 +90,38 @@ static void hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_
     if (hci_event_packet_get_type(packet) != BTSTACK_EVENT_STATE) { return; }
     if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
         s_hci_up = 1;
-        if (!s_adv_on && !s_hold) { enable_adv(s_user_start); }
+        if (!s_adv_on && !s_hold && (s_user_start || s_discoverable)) {
+            enable_adv(s_user_start);
+        }
     } else {
         s_hci_up = 0;
         s_adv_on = 0;
     }
+}
+
+void bt_adv_set_discoverable(bool on) {
+    s_discoverable = on ? 1 : 0;
+    if (s_discoverable) {
+        s_hold = 0;
+        if (!s_user_start && s_hci_up && !s_adv_on) {
+            enable_adv(0);
+        }
+    } else {
+        s_user_start = 0;
+        if (s_hci_up) { gap_advertisements_enable(0); }
+        if (s_adv_on) {
+            printf("bt: peripheral advertising off\n");
+        }
+        s_adv_on = 0;
+    }
+}
+
+bool bt_adv_is_discoverable(void) {
+    return s_discoverable != 0;
+}
+
+bool bt_adv_is_active(void) {
+    return s_adv_on != 0;
 }
 
 int bt_adv_data(const uint8_t *adv, uint16_t adv_len, const uint8_t *scan_rsp, uint16_t scan_len) {
@@ -136,7 +164,7 @@ void bt_peripheral_init(const char *name) {
     snprintf(s_name, sizeof s_name, "%s", name && *name ? name : "btgw");
     s_hci.callback = &hci_handler;
     hci_add_event_handler(&s_hci);
-    printf("bt: peripheral armed (advertises when the controller is up)\n");
+    printf("bt: peripheral ready (advertising off until enabled)\n");
 }
 
 void op_bt_smp(const char *params, api_reply_fn reply, void *ctx, long id) {

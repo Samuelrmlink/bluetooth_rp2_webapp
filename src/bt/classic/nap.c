@@ -674,6 +674,18 @@ struct netif *nap_uplink_netif(void) {
     return &s_nif;
 }
 
+bool nap_discoverable_get(void) {
+    return s_listen != 0;
+}
+
+void nap_discoverable_set(bool on) {
+    int want = on ? 1 : 0;
+    if (s_listen == want) { return; }
+    s_listen = want;
+    apply_listen();
+    s_cfg_dirty = 1;
+}
+
 void op_classic_nap(const char *params, api_reply_fn reply, void *ctx, long id) {
     bool listen = false;
     int has_listen = params && api_json_bool(params, "listen", &listen);

@@ -1,11 +1,24 @@
 #ifndef BTGW_BT_PERIPHERAL_H
 #define BTGW_BT_PERIPHERAL_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "api/api.h"
 
-/* Advertise beside the central. The controller must already be up before
- * advertisements actually start; this only registers for that moment. */
+/* Arm the BLE peripheral handler. Default advertising stays OFF until
+ * bt_adv_set_discoverable(true) or bt_adv_start() enables it and the
+ * controller reports HCI_STATE_WORKING. */
 void bt_peripheral_init(const char *name);
+
+/* Enable or disable default BLE peripheral discoverability (advertising).
+ * Default is false (off). Enabling starts default advertising immediately
+ * once HCI is working unless custom PEX advertising (bt_adv_start) is active.
+ * Disabling stops advertising immediately. */
+void bt_adv_set_discoverable(bool on);
+bool bt_adv_is_discoverable(void);
+/* Live controller advertising state. */
+bool bt_adv_is_active(void);
 
 /* 0..31 byte payload for the next bt_adv_start. 0 ok, -1 invalid.
  * Does not change an advertisement that is already on. */

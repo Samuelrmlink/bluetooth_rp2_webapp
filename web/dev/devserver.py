@@ -574,6 +574,27 @@ class MockGateway:
             return {"written": len(p.get("value", "")) // 2, "response": p.get("response", True)}
         if op == "test.gatt_writes":
             return {"writes": STATE.get("gatt_writes", [])}
+        if op == "bt.discoverable":
+            transports = (BOARD or {}).get("transports", ["le"])
+            ble_sup = "le" in transports
+            classic_sup = "classic" in transports or "bnep" in transports
+            if "ble" in p:
+                if not ble_sup:
+                    raise ApiError("unsupported", "BLE peripheral not supported")
+                STATE["ble_disc"] = bool(p["ble"])
+            if "classic" in p:
+                if not classic_sup:
+                    raise ApiError("unsupported", "Bluetooth Classic not supported")
+                STATE["classic_disc"] = bool(p["classic"])
+            ble_on = bool(STATE.get("ble_disc", False)) if ble_sup else False
+            classic_on = bool(STATE.get("classic_disc", False)) if classic_sup else False
+            return {
+                "ble_supported": ble_sup,
+                "ble": ble_on,
+                "ble_active": ble_on,
+                "classic_supported": classic_sup,
+                "classic": classic_on,
+            }
         if op == "bt.mtu":
             if "max_mtu" in p:
                 v = int(p["max_mtu"])
@@ -586,7 +607,36 @@ class MockGateway:
                 return {"max_mtu": m, "ceiling": m, "saved": m, "fixed": True, "reboot_needed": False, "links": []}
             m = STATE.get("max_mtu", 255)
             return {"max_mtu": m, "ceiling": 255, "saved": STATE.get("max_mtu", 0), "reboot_needed": False,
-                    "links": [{"addr": d["addr"], "mtu": MOCK_TREE["mtu"]} for d in self.devices.values() if d["connected"]]}
+                    "links": [{"addr": d["addr"], "mtu": d.get("mtu", MOCK_TREE["mtu"])} for d in self.devices.values() if d["connected"]]}
+        if op == "gatt.mtu":
+            addr = p.get("device")
+            d = self.devices.get(addr)
+            if not d or not d["connected"]: raise ApiError("not_connected", "device is not connected")
+            want = int(p.get("mtu", 0))
+            if want < 23 or want > 255: raise ApiError("bad_request", "mtu must be 23..255 on this build")
+            old = d.get("mtu", MOCK_TREE["mtu"])
+            peer_cap = d.get("mtu_cap", 247)
+            got = min(want, peer_cap)
+            d["mtu"] = got
+            changed = got != old
+            if got == want and changed:
+                st, msg = "ok", f"MTU changed: {old} -> {got}"
+            elif got == want:
+                st, msg = "unchanged", f"MTU confirmed at {got}"
+            elif changed:
+                st, msg = "capped", f"MTU changed: {old} -> {got} (device capped below {want})"
+            else:
+                st, msg = "unchanged", f"MTU stayed at {got} (device did not accept {want})"
+            def finish_mtu():
+                time.sleep(0.05)
+                tree = {**MOCK_TREE, "mtu": got}
+                self.send({"evt": "gatt.discovered", "data": {"addr": addr, "gatt": tree}})
+                self.send({"evt": "gatt.mtu", "data": {
+                    "addr": addr, "previous": old, "requested": want, "mtu": got,
+                    "changed": changed, "status": st, "message": msg,
+                }})
+            threading.Thread(target=finish_mtu, daemon=True).start()
+            return {"requesting": True, "previous": old, "requested": want, "ceiling": 255}
         if op == "gatt.subscribe":
             d = self.devices.get(p.get("device"))
             if not d or not d["connected"]: raise ApiError("not_connected", "not connected")

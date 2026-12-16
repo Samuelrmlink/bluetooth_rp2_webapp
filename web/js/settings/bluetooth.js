@@ -1,5 +1,6 @@
-// Settings -> Bluetooth: the radio, the bonding policy, how this gateway
-// pairs (its SMP IO capability and MITM request), and stored bonds.
+// Settings -> Bluetooth: the radio, BLE peripheral and Classic discoverability,
+// the bonding policy, how this gateway pairs (its SMP IO capability and MITM
+// request), and stored bonds.
 import { makeSection, kvRows, button, PolledSection } from './common.js';
 
 export class BluetoothSection extends PolledSection {
@@ -28,18 +29,29 @@ export class BluetoothSection extends PolledSection {
         <input id="bt-mtu" type="number" min="23" step="1" inputmode="numeric">
         <button type="button" class="pane-btn bt-mtu-save">Save</button></div>
       <div class="dim bt-mtu-note"></div>
-      <div class="row bt-listen-row" hidden><label for="bt-listen">Discoverable</label>
-        <input id="bt-listen" type="checkbox" checked></div>
-      <div class="dim bt-listen-note" hidden>A phone can find this board and start a Classic link. The same switch is under Phone network.</div>
+      <div class="row bt-ble-disc-row" hidden><label for="bt-ble-disc">BLE peripheral discoverable</label>
+        <input id="bt-ble-disc" type="checkbox"></div>
+      <div class="dim bt-ble-disc-note" hidden></div>
+      <div class="row bt-classic-disc-row" hidden><label for="bt-classic-disc">Bluetooth Classic discoverable</label>
+        <input id="bt-classic-disc" type="checkbox"></div>
+      <div class="dim bt-classic-disc-note" hidden></div>
       <div class="row"><strong>Bonded devices</strong></div>
       <div class="kv-list bt-bonds"></div>`);
     this._status = d.querySelector('.bt-status');
     this._bonds = d.querySelector('.bt-bonds');
-    this._listenRow = d.querySelector('.bt-listen-row');
-    this._listen = d.querySelector('#bt-listen');
-    this._listenNote = d.querySelector('.bt-listen-note');
+    this._bleDiscRow = d.querySelector('.bt-ble-disc-row');
+    this._bleDisc = d.querySelector('#bt-ble-disc');
+    this._bleDiscNote = d.querySelector('.bt-ble-disc-note');
+    this._classicDiscRow = d.querySelector('.bt-classic-disc-row');
+    this._classicDisc = d.querySelector('#bt-classic-disc');
+    this._classicDiscNote = d.querySelector('.bt-classic-disc-note');
     this._classic = false;
-    this._listen.addEventListener('change', () => this._setListen());
+    this._bnep = false;
+    this._hasDiscoverableOp = null;
+    this._bleSaving = 0;
+    this._classicSaving = 0;
+    this._bleDisc.addEventListener('change', () => this._setBleDiscoverable());
+    this._classicDisc.addEventListener('change', () => this._setClassicDiscoverable());
     this._policy = d.querySelector('#bt-policy');
     // The most a connection asks for; the peer's answer decides what each
     // link actually gets (bt.mtu, fw 1.84+).
@@ -70,14 +82,84 @@ export class BluetoothSection extends PolledSection {
   onDevice(info) {
     const t = info?.transports || [];
     this._classic = t.includes('classic') || t.includes('bnep');
-    this._listenRow.hidden = !this._classic;
-    this._listenNote.hidden = !this._classic;
+    this._bnep = t.includes('bnep');
+    this._hasDiscoverableOp = null;
+    this._bleDiscRow.hidden = true;
+    this._bleDiscNote.hidden = true;
+    this._bleDisc.checked = false;
+    this._bleDiscNote.textContent = '';
+    this._classicDiscRow.hidden = !this._classic;
+    this._classicDiscNote.hidden = !this._classic;
+    this._classicDisc.checked = false;
+    this._classicDiscNote.textContent = this._classic
+      ? discoverableView(null, null, { classic: this._classic, bnep: this._bnep }).classicNote
+      : '';
   }
 
-  async _setListen() {
+  _applyDiscoverable(disc, nap, { forceBle = false, forceClassic = false } = {}) {
+    const view = discoverableView(disc, nap, { classic: this._classic, bnep: this._bnep });
+    this._bleDiscRow.hidden = !view.showBle;
+    this._bleDiscNote.hidden = !view.showBle;
+    this._bleDiscNote.textContent = view.bleNote;
+    if (view.showBle && view.ble !== null && (forceBle || (document.activeElement !== this._bleDisc && !this._bleSaving))) {
+      this._bleDisc.checked = view.ble;
+    }
+    this._classicDiscRow.hidden = !view.showClassic;
+    this._classicDiscNote.hidden = !view.showClassic;
+    this._classicDiscNote.textContent = view.classicNote;
+    if (view.showClassic && view.classic !== null && (forceClassic || (document.activeElement !== this._classicDisc && !this._classicSaving))) {
+      this._classicDisc.checked = view.classic;
+    }
+    return view;
+  }
+
+  async _setBleDiscoverable() {
+    const want = this._bleDisc.checked;
+    this._bleSaving++;
     try {
-      await this.ws.call('classic.nap', { listen: this._listen.checked });
-    } catch (e) { this.app.log('!', e.message); }
+      const r = await this.ws.call('bt.discoverable', { ble: want });
+      if (r && typeof r === 'object') {
+        this._hasDiscoverableOp = true;
+        this._applyDiscoverable(r, null, { forceBle: true });
+      }
+    } catch (e) {
+      this.app.log('!', e.message);
+      if (this._bleDisc.checked === want) this._bleDisc.checked = !want;
+    } finally {
+      this._bleSaving--;
+    }
+    this.soon();
+  }
+
+  async _setClassicDiscoverable() {
+    const want = this._classicDisc.checked;
+    this._classicSaving++;
+    try {
+      if (this._hasDiscoverableOp !== false) {
+        try {
+          const r = await this.ws.call('bt.discoverable', { classic: want });
+          if (r && typeof r === 'object') {
+            this._hasDiscoverableOp = true;
+            this._applyDiscoverable(r, null, { forceClassic: true });
+          }
+        } catch (e) {
+          if (isUnknownOp(e)) {
+            this._hasDiscoverableOp = false;
+            await this.ws.call('classic.nap', { listen: want });
+          } else {
+            throw e;
+          }
+        }
+      } else {
+        await this.ws.call('classic.nap', { listen: want });
+      }
+      this.app.sections?.find((s) => s.id === 'sect-nap')?.soon?.();
+    } catch (e) {
+      this.app.log('!', e.message);
+      if (this._classicDisc.checked === want) this._classicDisc.checked = !want;
+    } finally {
+      this._classicSaving--;
+    }
     this.soon();
   }
 
@@ -97,17 +179,24 @@ export class BluetoothSection extends PolledSection {
   }
 
   async poll() {
-    const jobs = [
+    let discErr = null;
+    const [st, bonds, mtu, io, disc] = await Promise.all([
       this.ws.call('bt.state').catch(() => ({})),
       this.ws.call('bond.list').catch(() => ({ bonds: [] })),
       this.ws.call('bt.mtu').catch(() => null),
       this.ws.call('bond.io').catch(() => null),
-    ];
-    if (this._classic) jobs.push(this.ws.call('classic.nap', {}).catch(() => null));
-    const [st, bonds, mtu, io, nap] = await Promise.all(jobs);
-    if (nap && document.activeElement !== this._listen && typeof nap.listen === 'boolean') {
-      this._listen.checked = nap.listen;
+      this.ws.call('bt.discoverable', {}).catch((e) => { discErr = e; return null; }),
+    ]);
+    if (disc && typeof disc === 'object') {
+      this._hasDiscoverableOp = true;
+    } else if (isUnknownOp(discErr)) {
+      this._hasDiscoverableOp = false;
     }
+    let nap = null;
+    if (!disc && this._classic) {
+      nap = await this.ws.call('classic.nap', {}).catch(() => null);
+    }
+    const discView = this._applyDiscoverable(disc, nap);
     if (io) {
       if (document.activeElement !== this._io) this._io.value = io.io_capability;
       if (document.activeElement !== this._mitm) this._mitm.checked = !!io.mitm;
@@ -132,11 +221,14 @@ export class BluetoothSection extends PolledSection {
       this._mtu.disabled = true;
       this._mtuNote.textContent = 'This firmware cannot set the MTU (1.84 or later can).';
     }
-    kvRows(this._status, [
+    const statusRows = [
       ['Radio', st.ready ? 'ready' : 'not ready'],
       ['Address', st.address],
       ['Links', st.max_links != null ? `up to ${st.max_links}` : null],
-    ]);
+    ];
+    if (discView.showBle) statusRows.push(['BLE peripheral', discView.bleStatus]);
+    if (discView.showClassic) statusRows.push(['Classic discoverable', discView.classicStatus]);
+    kvRows(this._status, statusRows);
     if (document.activeElement !== this._policy && bonds.policy) this._policy.value = bonds.policy;
     const list = bondEntries(bonds.bonds);
     this._bonds.replaceChildren(...list.flatMap((b) => {
@@ -181,4 +273,72 @@ export function ioNote(io, mitm) {
   }[io];
   return `${mitm ? 'MITM protection is requested, so pairing' : 'Pairing'} can ${can} -- here, as a prompt, or from a Lua script (bt.on_pairing, profiles/pairing.lua).`
     + (mitm ? '' : ' Without MITM it only happens if the device asks for it; otherwise it stays Just Works.');
+}
+
+export function isUnknownOp(err) {
+  return err?.code === 'unknown_op' || /unknown_op|unknown op/i.test(String(err?.message || ''));
+}
+
+// Derive visibility, checkbox state, status label, and helper notes for the
+// separate BLE peripheral and Bluetooth Classic discoverable controls.
+export function discoverableView(disc, nap, caps = {}) {
+  const hasOp = !!(disc && typeof disc === 'object');
+  const showBle = hasOp && disc.ble_supported === true;
+  const ble = showBle && typeof disc.ble === 'boolean' ? disc.ble : null;
+  const bleActive = showBle && typeof disc.ble_active === 'boolean' ? disc.ble_active : null;
+
+  let bleStatus = null;
+  let bleNote = '';
+  if (showBle) {
+    if (ble && bleActive) {
+      bleStatus = 'advertising';
+      bleNote = 'Advertising as a BLE peripheral: phones and other centrals can discover and connect to this board. When off, scanning and outgoing BLE connections still work normally.';
+    } else if (ble && !bleActive) {
+      bleStatus = 'enabled (idle)';
+      bleNote = 'Enabled (currently idle, e.g. while a central is connected): this board advertises as a BLE peripheral so phones and other centrals can discover and connect to it. When off, scanning and outgoing BLE connections still work normally.';
+    } else if (!ble && bleActive) {
+      bleStatus = 'active (off)';
+      bleNote = 'Off (advertising still active). When enabled, this board advertises as a BLE peripheral so phones and other centrals can discover and connect to it; when off, scanning and outgoing BLE connections still work normally.';
+    } else {
+      bleStatus = 'off';
+      bleNote = 'Off. When enabled, this board advertises as a BLE peripheral so phones and other centrals can discover and connect to it; when off, scanning and outgoing BLE connections still work normally.';
+    }
+  }
+
+  const showClassic = hasOp ? disc.classic_supported === true : !!caps.classic;
+  const classic = !showClassic
+    ? null
+    : hasOp
+      ? (typeof disc.classic === 'boolean' ? disc.classic : null)
+      : (nap && typeof nap.listen === 'boolean' ? nap.listen : null);
+
+  let classicStatus = null;
+  let classicNote = '';
+  if (showClassic) {
+    const syncTail = caps.bnep
+      ? 'Synced with Phone network.'
+      : 'Synced with Phone network when BNEP is enabled.';
+    if (classic === true) {
+      classicStatus = 'on';
+      classicNote = `On. Phones and Classic hosts can discover this board and start a Classic (BR/EDR) link. ${syncTail}`;
+    } else if (classic === false) {
+      classicStatus = 'off';
+      classicNote = `Off. When enabled, phones and Classic hosts can discover this board and start a Classic (BR/EDR) link. ${syncTail}`;
+    } else {
+      classicNote = `When enabled, phones and Classic hosts can discover this board and start a Classic (BR/EDR) link. ${syncTail}`;
+    }
+  }
+
+  return {
+    hasOp,
+    showBle,
+    ble,
+    bleActive,
+    bleStatus,
+    bleNote,
+    showClassic,
+    classic,
+    classicStatus,
+    classicNote,
+  };
 }
