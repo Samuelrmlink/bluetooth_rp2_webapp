@@ -20,4 +20,9 @@ int swd_job_inflight(void);
 int swd_job_max_inflight(void);
 int swd_job_status_json(char *dst, size_t cap);
 
+/* Quadruple-buffered raw binary HTTP stream endpoint (POST /api/pex/stream/swd.write) */
+int  swd_stream_register(void);
+void swd_stream_unregister(void);
+int  swd_stream_available(void);
+
 #endif

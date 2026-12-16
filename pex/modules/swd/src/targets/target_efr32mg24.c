@@ -32,6 +32,15 @@ static int efr32mg24_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
     return efr32s2_write_page(dap, info, &s_cfg, addr, data, len);
 }
 
+static int efr32mg24_write_async_stage(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                                       uint32_t addr, const uint8_t *data, uint32_t len) {
+    return efr32s2_write_async_stage(dap, info, &s_cfg, addr, data, len);
+}
+
+static int efr32mg24_write_async_kick(adiv5_ctx_t *dap) {
+    return efr32s2_write_async_kick(dap, &s_cfg);
+}
+
 static int efr32mg24_hw_crc32_seed(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed, uint32_t *crc_out) {
     return efr32s2_hw_crc32_seed(dap, &s_cfg, addr, len, seed, crc_out);
 }
@@ -54,8 +63,11 @@ static const swd_target_ops_t s_efr32mg24 = {
     .chip_erase     = efr32mg24_chip_erase,
     .flash_prep     = efr32mg24_flash_prep,
     .erase_sector   = efr32mg24_erase_sector,
-    .write_page     = efr32mg24_write_page,
-    .flash_finish   = efr32s2_flash_finish,
+    .write_page        = efr32mg24_write_page,
+    .write_async_stage = efr32mg24_write_async_stage,
+    .write_async_poll  = efr32s2_write_async_poll,
+    .write_async_kick  = efr32mg24_write_async_kick,
+    .flash_finish      = efr32s2_flash_finish,
     .hw_crc32       = NULL,
     .hw_crc32_seed  = efr32mg24_hw_crc32_seed,
     .hw_crc32_start = efr32mg24_hw_crc32_start,

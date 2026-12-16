@@ -47,7 +47,8 @@
 #define EFR32_MSC_FAST_CHUNK        4096u
 #define EFR32_MSC_BURST_MAX         2048u
 
-static uint32_t s_efr_words[EFR32_MSC_FAST_CHUNK / 4u];
+#define EFR32_SRAM_BUF0_OFF         0x0200u
+#define EFR32_SRAM_BUF1_OFF         0x1200u
 
 typedef struct {
     uint32_t msc_base;
@@ -65,6 +66,12 @@ static struct {
     uint8_t  alias_known;
     uint8_t  prepped;
     uint8_t  stub_loaded;
+    uint8_t  async_busy;
+    uint8_t  async_staged;
+    uint8_t  stage_buf;
+    uint32_t stage_dst;
+    uint32_t stage_nwords;
+    uint32_t async_start_ms;
 } s_msc;
 
 static int msc_try_prep_alias(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg, const efr32_alias_t *al) {
@@ -176,6 +183,7 @@ int efr32s2_flash_prep(adiv5_ctx_t *dap, const swd_target_info_t *info, const ef
     (void)info;
     if (!dap || !cfg) { return PEX_EINVAL; }
     if (!dap->connected) { return PEX_ESTATE; }
+    if (s_msc.prepped) { return PEX_OK; }
 
     int rc = cm_halt(dap);
     if (rc < 0) { return rc; }
@@ -187,6 +195,9 @@ int efr32s2_flash_prep(adiv5_ctx_t *dap, const swd_target_info_t *info, const ef
     if (rc < 0) { return rc; }
     s_msc.prepped = 1u;
     s_msc.stub_loaded = 0u;
+    s_msc.async_busy = 0u;
+    s_msc.async_staged = 0u;
+    s_msc.stage_buf = 0u;
     return PEX_OK;
 }
 
@@ -211,23 +222,162 @@ int efr32s2_erase_sector(adiv5_ctx_t *dap, const swd_target_info_t *info,
     return msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 500u, 1);
 }
 
-static int efr32s2_write_dap(adiv5_ctx_t *dap, uint32_t addr, const uint32_t *words, uint32_t nwords) {
+static int efr32s2_write_dap(adiv5_ctx_t *dap, uint32_t addr, const uint8_t *data, uint32_t len) {
     int rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 200u, 0);
     if (rc < 0) { return rc; }
     rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_ADDRB, addr);
     if (rc < 0) { return rc; }
 
+    uint32_t nwords = (len + 3u) / 4u;
     for (uint32_t i = 0; i < nwords; i++) {
+        uint32_t w = 0xFFFFFFFFu;
+        uint32_t off = i * 4u;
+        uint32_t rem = len - off;
+        memcpy(&w, data + off, rem >= 4u ? 4u : rem);
         rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_WDATAREADY,
                              EFR32_MSC_STATUS_WDATAREADY, 200u, 1);
         if (rc < 0) { return rc; }
-        rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WDATA, words[i]);
+        rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WDATA, w);
         if (rc < 0) { return rc; }
     }
 
     rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_WRITECMD, EFR32_MSC_WRITECMD_WRITEEND);
     if (rc < 0) { return rc; }
     return msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 200u, 1);
+}
+
+#ifdef CONFIG_SWD_FLASHER_STUB
+static int efr32s2_upload_sram(adiv5_ctx_t *dap, uint32_t sram_buf, const uint8_t *data, uint32_t len) {
+    uint32_t full_words = len / 4u;
+    uint32_t tail_bytes = len & 3u;
+    if (((uintptr_t)data & 3u) == 0u) {
+        if (full_words > 0u) {
+            int rc = adiv5_mem_write_words(dap, sram_buf, (const uint32_t *)data, full_words);
+            if (rc < 0) { return rc; }
+        }
+        if (tail_bytes > 0u) {
+            uint32_t tw = 0xFFFFFFFFu;
+            memcpy(&tw, data + full_words * 4u, tail_bytes);
+            return adiv5_mem_write32(dap, sram_buf + full_words * 4u, tw);
+        }
+        return PEX_OK;
+    }
+    uint32_t tmp[32];
+    uint32_t off = 0u;
+    while (off < len) {
+        uint32_t chunk = len - off;
+        if (chunk > sizeof tmp) { chunk = sizeof tmp; }
+        uint32_t nw = (chunk + 3u) / 4u;
+        memset(tmp, 0xFF, nw * 4u);
+        memcpy(tmp, data + off, chunk);
+        int rc = adiv5_mem_write_words(dap, sram_buf + off, tmp, nw);
+        if (rc < 0) { return rc; }
+        off += chunk;
+    }
+    return PEX_OK;
+}
+#endif
+
+#ifdef CONFIG_SWD_FLASHER_STUB
+static int efr32s2_ensure_stub(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg) {
+    if (s_msc.stub_loaded) { return PEX_OK; }
+    int rc;
+    /* Disable MPU/IRQs and force MSP with MSPLIM=0 so SRAM stubs never hit XN/PSP faults */
+    adiv5_mem_write32(dap, 0xE000ED94u, 0u); /* MPU_CTRL = 0 */
+    adiv5_mem_write32(dap, 0xE000E180u, 0xFFFFFFFFu); /* NVIC ICER0 */
+    adiv5_mem_write32(dap, 0xE000E184u, 0xFFFFFFFFu); /* NVIC ICER1 */
+    adiv5_mem_write32(dap, 0xE000E188u, 0xFFFFFFFFu); /* NVIC ICER2 */
+    cm_reg_write(dap, 20u, 1u); /* PRIMASK=1, CONTROL=0 (MSP) */
+    if ((rc = cm_write_trampoline(dap, cfg->ram_base)) < 0) { return rc; }
+    if ((rc = adiv5_mem_write_words(dap, cfg->ram_base + 0xC0u, k_cm_stub_efr32_prog,
+                                    (uint32_t)(sizeof(k_cm_stub_efr32_prog) / 4u))) < 0) {
+        return rc;
+    }
+    s_msc.stub_loaded = 1u;
+    return PEX_OK;
+}
+#endif
+
+int efr32s2_write_async_poll(adiv5_ctx_t *dap) {
+#ifndef CONFIG_SWD_FLASHER_STUB
+    (void)dap;
+    return PEX_OK;
+#else
+    if (!dap) { return PEX_EINVAL; }
+    if (!s_msc.async_busy) { return PEX_OK; }
+    uint32_t st_out = 0u;
+    int rc = cm_call_poll(dap, &st_out);
+    if (rc == PEX_EPENDING) {
+        if ((uint32_t)(pex_ms() - s_msc.async_start_ms) >= 1000u) {
+            s_msc.async_busy = 0u;
+            return PEX_EAGAIN;
+        }
+        return PEX_EPENDING;
+    }
+    s_msc.async_busy = 0u;
+    if (rc < 0) { return rc; }
+    if ((st_out & (EFR32_MSC_STATUS_LOCKED | EFR32_MSC_STATUS_INVADDR)) != 0u) {
+        return PEX_EIO;
+    }
+    return PEX_OK;
+#endif
+}
+
+int efr32s2_write_async_stage(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                              const efr32s2_cfg_t *cfg, uint32_t addr,
+                              const uint8_t *data, uint32_t len) {
+#ifndef CONFIG_SWD_FLASHER_STUB
+    (void)dap; (void)info; (void)cfg; (void)addr; (void)data; (void)len;
+    return PEX_ENOTSUP;
+#else
+    if (!dap || !cfg || !data || len == 0u) { return PEX_EINVAL; }
+    if (!dap->connected) { return PEX_ESTATE; }
+    if (!SWD_FLASHER_STUB_ENABLED(dap)) { return PEX_ENOTSUP; }
+    if (s_msc.async_staged) { return PEX_EBUSY; }
+    if (len > EFR32_MSC_FAST_CHUNK || (addr & 3u) != 0u) { return PEX_EINVAL; }
+
+    if (!s_msc.prepped) {
+        int rc = efr32s2_flash_prep(dap, info, cfg);
+        if (rc < 0) { return rc; }
+    }
+    int rc = efr32s2_ensure_stub(dap, cfg);
+    if (rc < 0) { return rc; }
+
+    uint32_t nwords = (len + 3u) / 4u;
+
+    /* Upload into the inactive SRAM ping-pong buffer via AHB-AP (safe while target
+     * Cortex-M33 is simultaneously programming the other SRAM buffer into flash). */
+    uint32_t sram_buf = cfg->ram_base + (s_msc.stage_buf ? EFR32_SRAM_BUF1_OFF : EFR32_SRAM_BUF0_OFF);
+    rc = efr32s2_upload_sram(dap, sram_buf, data, len);
+    if (rc < 0) { return rc; }
+
+    s_msc.stage_dst = addr;
+    s_msc.stage_nwords = nwords;
+    s_msc.async_staged = 1u;
+    return PEX_OK;
+#endif
+}
+
+int efr32s2_write_async_kick(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg) {
+#ifndef CONFIG_SWD_FLASHER_STUB
+    (void)dap; (void)cfg;
+    return PEX_ENOTSUP;
+#else
+    if (!dap || !cfg) { return PEX_EINVAL; }
+    if (!s_msc.async_staged) { return PEX_OK; }
+    if (s_msc.async_busy) { return PEX_EBUSY; }
+
+    uint32_t sram_buf = cfg->ram_base + (s_msc.stage_buf ? EFR32_SRAM_BUF1_OFF : EFR32_SRAM_BUF0_OFF);
+    int rc = cm_call_start(dap, cfg->ram_base, cfg->ram_base + 0x4000u, cfg->ram_base + 0xC0u,
+                           4, s_msc.msc_base, s_msc.stage_dst, sram_buf, s_msc.stage_nwords);
+    if (rc < 0) { return rc; }
+
+    s_msc.stage_buf ^= 1u;
+    s_msc.async_staged = 0u;
+    s_msc.async_busy = 1u;
+    s_msc.async_start_ms = pex_ms();
+    return PEX_OK;
+#endif
 }
 
 int efr32s2_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
@@ -247,57 +397,44 @@ int efr32s2_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
     }
 
     uint32_t nwords = (len + 3u) / 4u;
-    memset(s_efr_words, 0xFF, nwords * 4u);
-    memcpy(s_efr_words, data, len);
 
 #ifdef CONFIG_SWD_FLASHER_STUB
     if (SWD_FLASHER_STUB_ENABLED(dap)) {
-        int rc;
-        if (!s_msc.stub_loaded) {
-            /* Disable MPU/IRQs and force MSP with MSPLIM=0 so SRAM stubs never hit XN/PSP faults */
-            adiv5_mem_write32(dap, 0xE000ED94u, 0u); /* MPU_CTRL = 0 */
-            adiv5_mem_write32(dap, 0xE000E180u, 0xFFFFFFFFu); /* NVIC ICER0 */
-            adiv5_mem_write32(dap, 0xE000E184u, 0xFFFFFFFFu); /* NVIC ICER1 */
-            adiv5_mem_write32(dap, 0xE000E188u, 0xFFFFFFFFu); /* NVIC ICER2 */
-            cm_reg_write(dap, 20u, 1u); /* PRIMASK=1, CONTROL=0 (MSP) */
-            if ((rc = cm_write_trampoline(dap, cfg->ram_base)) < 0) { return rc; }
-            if ((rc = adiv5_mem_write_words(dap, cfg->ram_base + 0xC0u, k_cm_stub_efr32_prog,
-                                            (uint32_t)(sizeof(k_cm_stub_efr32_prog) / 4u))) < 0) {
-                return rc;
-            }
-            s_msc.stub_loaded = 1u;
-        }
-        uint32_t sram_buf = cfg->ram_base + 0x200u;
-        if ((rc = adiv5_mem_write_words(dap, sram_buf, s_efr_words, nwords)) < 0) {
+        int rc = efr32s2_ensure_stub(dap, cfg);
+        if (rc < 0) { return rc; }
+        uint32_t sram_buf = cfg->ram_base + EFR32_SRAM_BUF0_OFF;
+        if ((rc = efr32s2_upload_sram(dap, sram_buf, data, len)) < 0) {
             return rc;
         }
-        uint32_t off = 0u;
-        while (off < nwords) {
-            uint32_t cur_dst = addr + off * 4u;
-            uint32_t burst_room = (EFR32_MSC_BURST_MAX - (cur_dst & (EFR32_MSC_BURST_MAX - 1u))) / 4u;
-            uint32_t cw = nwords - off;
-            if (cw > burst_room) { cw = burst_room; }
-            if (cw == 0u) { cw = 1u; }
-            uint32_t st_out = 0u;
-            rc = cm_call_fn(dap, cfg->ram_base, cfg->ram_base + 0x4000u, cfg->ram_base + 0xC0u,
-                            4, s_msc.msc_base, cur_dst, sram_buf + off * 4u, cw, &st_out, 300u);
-            if (rc < 0) { return rc; }
-            if ((st_out & (EFR32_MSC_STATUS_LOCKED | EFR32_MSC_STATUS_INVADDR)) != 0u) {
-                return PEX_EIO;
-            }
-            off += cw;
+        uint32_t st_out = 0u;
+        rc = cm_call_fn(dap, cfg->ram_base, cfg->ram_base + 0x4000u, cfg->ram_base + 0xC0u,
+                        4, s_msc.msc_base, addr, sram_buf, nwords, &st_out, 500u);
+        if (rc < 0) { return rc; }
+        if ((st_out & (EFR32_MSC_STATUS_LOCKED | EFR32_MSC_STATUS_INVADDR)) != 0u) {
+            return PEX_EIO;
         }
         return PEX_OK;
     }
 #endif
 
-    return efr32s2_write_dap(dap, addr, s_efr_words, nwords);
+    return efr32s2_write_dap(dap, addr, data, len);
 }
 
 int efr32s2_flash_finish(adiv5_ctx_t *dap, const swd_target_info_t *info) {
     (void)info;
     if (!dap || !dap->connected) { return PEX_ESTATE; }
     if (!s_msc.prepped) { return PEX_OK; }
+
+    while (s_msc.async_busy) {
+        int prc = efr32s2_write_async_poll(dap);
+        if (prc == PEX_EPENDING) { continue; }
+        if (prc < 0) {
+            s_msc.prepped = 0u;
+            s_msc.stub_loaded = 0u;
+            s_msc.async_staged = 0u;
+            return prc;
+        }
+    }
 
     int rc = msc_wait_status(dap, s_msc.msc_base, EFR32_MSC_STATUS_BUSY, 0u, 500u, 0);
     if (rc < 0) { return rc; }
@@ -306,6 +443,8 @@ int efr32s2_flash_finish(adiv5_ctx_t *dap, const swd_target_info_t *info) {
     rc = adiv5_mem_write32(dap, s_msc.msc_base + EFR32_MSC_LOCK, 0u);
     s_msc.prepped = 0u;
     s_msc.stub_loaded = 0u;
+    s_msc.async_busy = 0u;
+    s_msc.async_staged = 0u;
     return rc;
 }
 
@@ -360,6 +499,8 @@ int efr32s2_reset(adiv5_ctx_t *dap, int halt_after, int use_nreset) {
     if (!dap || !dap->connected) { return PEX_ESTATE; }
     s_msc.prepped = 0u;
     s_msc.stub_loaded = 0u;
+    s_msc.async_busy = 0u;
+    s_msc.async_staged = 0u;
     return cm_reset(dap, halt_after, use_nreset);
 }
 

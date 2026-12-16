@@ -160,26 +160,141 @@ def _inline_step(step: dict, members: dict[str, bytes]) -> dict:
     return out
 
 
-def _run_inline_steps(rpc: Rpc, steps: list[dict], members: dict[str, bytes], ref_prefix: str) -> dict:
+def _reconnect_after_erase(rpc: Rpc, connect_params: dict, timeout: float = 8.0) -> dict:
+    """Wait for SE dci_erase_device reset to finish, re-attach SWD DP + AHB-AP,
+    and verify AHB-AP unlock (locked=False).
+
+    Note: On blank Secure-Boot-enabled Series 2 chips, DCI READ_SE_STATUS can
+    return se_status=0x0005 (INTERNAL_ERROR) until a valid signed image is
+    flashed and reset — so we log se_status as non-fatal info and proceed as
+    soon as AHB-AP #0 is unlocked (locked=False).
+    """
+    time.sleep(1.0)
+    deadline = time.monotonic() + timeout
+    last_ci: dict | None = None
+    last_err: object = None
+    while time.monotonic() < deadline:
+        conn = rpc.call("swd.ctl", connect_params)
+        if not conn.get("ok"):
+            last_err = conn.get("error", conn)
+            time.sleep(0.3)
+            continue
+        ci = conn["result"]
+        last_ci = ci
+        if ci.get("locked"):
+            # SE mass erase + reboot can still be in progress; keep polling until unlocked
+            time.sleep(0.35)
+            continue
+        # Non-fatal informational DCI readback
+        st = rpc.call("swd.dci", {"action": "se_status"})
+        if st.get("ok"):
+            sr = st["result"]
+            print(
+                f"Reconnected after dci_erase_device: DPIDR=0x{ci['dpidr']:08x}, "
+                f"flash={ci['flash_size'] // 1024} KiB, page={ci['page_size']} B, "
+                f"locked={ci['locked']}, se_fw={sr.get('se_fw')}, "
+                f"debug_lock_active={sr.get('debug_lock_active')}, "
+                f"boot_status=0x{sr.get('boot_status', 0):x}"
+            )
+        else:
+            print(
+                f"Reconnected after dci_erase_device: DPIDR=0x{ci['dpidr']:08x}, "
+                f"flash={ci['flash_size'] // 1024} KiB, page={ci['page_size']} B, "
+                f"locked={ci['locked']} (DCI se_status non-fatal on blank chip: {st.get('error', st)})"
+            )
+        return ci
+
+    if last_ci is not None and last_ci.get("locked"):
+        st = rpc.call("swd.dci", {"action": "se_status"})
+        raise RuntimeError(
+            "Target is still debug-locked after dci_erase_device "
+            f"(se_status={st.get('result') if st.get('ok') else st.get('error')}; "
+            "Device Erase may be disabled in OTP — unlock with --command-key instead)"
+        )
+    raise RuntimeError(f"SWD reconnect after dci_erase_device failed: {last_err}")
+
+
+def _run_inline_steps(
+    rpc: Rpc,
+    steps: list[dict],
+    members: dict[str, bytes],
+    ref_prefix: str,
+    connect_params: dict | None = None,
+) -> dict:
     """Execute steps strictly in BTGW RAM via inline swd.job calls (zero flash writes)."""
     all_results: list = []
+    skip_next_delay = False
     for i, raw_step in enumerate(steps):
         step = _inline_step(raw_step, members)
+        op = step.get("op")
+        if skip_next_delay and op == "delay_ms":
+            skip_next_delay = False
+            continue
+        skip_next_delay = False
+
+        if op == "dci_erase_device":
+            st_before = rpc.call("swd.dci", {"action": "se_status"})
+            if st_before.get("ok"):
+                sb = st_before["result"]
+                print(
+                    f"Pre-erase SE status: se_fw={sb.get('se_fw')} "
+                    f"debug_lock_active={sb.get('debug_lock_active')} "
+                    f"device_erase_enabled={sb.get('device_erase_enabled')} "
+                    f"secure_boot={sb.get('secure_boot')}"
+                )
+                if sb.get("device_erase_enabled") is False:
+                    raise RuntimeError(
+                        "Device Erase is permanently disabled in OTP on this chip; "
+                        "cannot blank via --erase-first (use --command-key instead)"
+                    )
+
         ref = f"{ref_prefix}-{i}"
         r = rpc.call("swd.job", {"action": "run", "ref": ref, "steps": [step]})
         if not r.get("ok"):
-            raise RuntimeError(f"inline step {i} ({step.get('op')}) submit failed: {r}")
+            raise RuntimeError(f"inline step {i} ({op}) submit failed: {r}")
         d = rpc.wait_done(ref, timeout=120.0)
         if d.get("results"):
             all_results.extend(d["results"])
         if d.get("rc", -1) < 0:
-            return {"rc": d["rc"], "step": i, "results": all_results}
+            # If dci_erase_device reset the chip mid-response (rc=-12), still try reconnecting
+            if op == "dci_erase_device" and connect_params is not None:
+                print(f"Note: dci_erase_device returned rc={d['rc']} (expected if SE reset mid-response); reconnecting...")
+            elif op == "dci_se_status":
+                diag = rpc.call("swd.dci", {"action": "se_status"})
+                print(
+                    f"Note: informational step {i} (dci_se_status) returned rc={d['rc']} "
+                    f"(expected on blank Secure-Boot chip): {diag.get('result') if diag.get('ok') else diag.get('error')}"
+                )
+            else:
+                print(f"Inline step {i} ({op}) failed: rc={d['rc']} results={d.get('results')}")
+                return {"rc": d["rc"], "step": i, "op": op, "results": all_results}
+        if op == "dci_erase_device" and connect_params is not None:
+            # SE ERASE_DEVICE performs a full chip reset that drops the SWD DP;
+            # poll until SWD DP re-attaches, AHB-AP #0 unlocks, and DCI responds.
+            _reconnect_after_erase(rpc, connect_params)
+            skip_next_delay = True
     return {"rc": 0, "step": len(steps), "results": all_results}
 
 
-def run_stream_tar(rpc: Rpc, base: str, tar_path: Path, max_inflight: int, chunk_bytes: int) -> dict:
-    (void_base,) = (base,)
-    del void_base
+def _stream_write_http(base: str, addr: int, data: bytes, finish: bool) -> dict:
+    """Stream raw binary firmware directly over HTTP POST into BTGW's quadruple buffer."""
+    url = f"{base}/api/pex/stream/swd.write?addr=0x{addr:08x}&finish={1 if finish else 0}"
+    st, body = http_req(url, method="POST", data=data, timeout=180.0)
+    if st != 200:
+        raise RuntimeError(f"HTTP stream {url} failed (HTTP {st}): {body[:200]!r}")
+    return json.loads(body.decode("utf-8"))
+
+
+def run_stream_tar(
+    rpc: Rpc,
+    base: str,
+    tar_path: Path,
+    max_inflight: int,
+    chunk_bytes: int,
+    connect_params: dict | None = None,
+    initially_locked: bool = False,
+    http_stream: bool = False,
+) -> dict:
     with tarfile.open(tar_path, "r") as tf:
         members = {m.name.lstrip("./"): tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
     manifest_raw = members.get("manifest.json") or members.get("swd.json")
@@ -200,14 +315,44 @@ def run_stream_tar(rpc: Rpc, base: str, tar_path: Path, max_inflight: int, chunk
         else:
             tail_steps.append(s)
 
+    if initially_locked and write_steps and not any(s.get("op") == "dci_erase_device" for s in pre_steps):
+        raise RuntimeError(
+            "Target is debug-locked (locked=True) and manifest has no dci_erase_device step. "
+            "Re-run with --erase-first (to blank & unlock via DCI) or --command-key <cmd_priv.pem>."
+        )
+
     t0 = time.monotonic()
     if pre_steps:
-        d_pre = _run_inline_steps(rpc, pre_steps, members, "efr-pre")
+        d_pre = _run_inline_steps(rpc, pre_steps, members, "efr-pre", connect_params=connect_params)
         print(f"Pre-steps ({len(pre_steps)}) done in {time.monotonic() - t0:.2f}s: rc={d_pre['rc']} results={d_pre.get('results')}")
         if d_pre["rc"] < 0:
             return d_pre
 
-    if write_steps:
+    need_flash_finish = bool(write_steps)
+    if write_steps and http_stream:
+        t_wr = time.monotonic()
+        total_bytes = 0
+        last_meta: dict = {}
+        for idx_s, ws_step in enumerate(write_steps):
+            blob = members[ws_step["file"]]
+            off = int(ws_step.get("offset", 0))
+            sz = int(ws_step.get("size", len(blob) - off))
+            base_addr = int(ws_step["addr"], 0) if isinstance(ws_step["addr"], str) else int(ws_step["addr"])
+            data = blob[off:off + sz]
+            is_last = (idx_s == len(write_steps) - 1)
+            last_meta = _stream_write_http(base, base_addr, data, finish=is_last)
+            total_bytes += len(data)
+        dt = max(0.001, time.monotonic() - t_wr)
+        kibs = (total_bytes / 1024.0) / dt
+        print(
+            f"HTTP-streamed {total_bytes:,} B in {dt:.2f}s ({kibs:.1f} KiB/s, "
+            f"slots={last_meta.get('slots')}, async={last_meta.get('async')})"
+        )
+        need_flash_finish = False
+    elif write_steps:
+        if chunk_bytes > 512:
+            print(f"Note: clamping WS --chunk-bytes from {chunk_bytes} to 512 (BTGW WS_RX_MAX=1024 limit)")
+            chunk_bytes = 512
         t_wr = time.monotonic()
         items: list[tuple[int, bytes]] = []
         for ws_step in write_steps:
@@ -255,12 +400,12 @@ def run_stream_tar(rpc: Rpc, base: str, tar_path: Path, max_inflight: int, chunk
                     print(f"  flashed {idx * chunk_bytes:,}/{total_bytes:,} B ({time.monotonic() - t_wr:.2f}s)")
         print(f"Streamed {total_bytes:,} B in {time.monotonic() - t_wr:.2f}s")
 
-    tail_with_fin = ([{"op": "flash_finish"}] if write_steps else []) + tail_steps
+    tail_with_fin = ([{"op": "flash_finish"}] if need_flash_finish else []) + tail_steps
     if not tail_with_fin:
         return {"rc": 0, "step": len(steps), "results": []}
 
     t_tail = time.monotonic()
-    d_tail = _run_inline_steps(rpc, tail_with_fin, members, "efr-tail")
+    d_tail = _run_inline_steps(rpc, tail_with_fin, members, "efr-tail", connect_params=connect_params)
     print(f"Tail steps ({len(tail_with_fin)}) streamed inline in {time.monotonic() - t_tail:.2f}s (zero BTGW flash writes)")
     return d_tail
 
@@ -311,16 +456,18 @@ def main(argv: list[str] | None = None) -> int:
         c = caps["result"]
         if not c.get("features", {}).get("dci"):
             raise SystemExit(f"loaded module {c.get('target')!r} does not have DCI support enabled")
-        print(f"BTGW SWD module: {c['target']} (max_inflight={c['max_inflight']}, dci=True)")
+        has_http_stream = bool(c.get("features", {}).get("http_stream"))
+        print(f"BTGW SWD module: {c['target']} (max_inflight={c['max_inflight']}, dci=True, http_stream={has_http_stream})")
 
-        conn = rpc.call("swd.ctl", {
+        connect_params = {
             "action": "connect",
             "driver": args.driver,
             "swclk": args.swclk,
             "swdio": args.swdio,
             "freq_khz": args.freq_khz,
             "flasher_stub": not args.no_flasher_stub,
-        })
+        }
+        conn = rpc.call("swd.ctl", connect_params)
         if not conn.get("ok"):
             raise SystemExit(f"swd.ctl connect failed: {conn}")
         ci = conn["result"]
@@ -350,7 +497,16 @@ def main(argv: list[str] | None = None) -> int:
         if mode in ("sd", "lfs"):
             done = run_onboard_tar(rpc, base, tar_bytes, mode, tar_path.name, "efr-prov")
         else:
-            done = run_stream_tar(rpc, base, tar_path, c["max_inflight"], args.chunk_bytes)
+            done = run_stream_tar(
+                rpc,
+                base,
+                tar_path,
+                c["max_inflight"],
+                args.chunk_bytes,
+                connect_params=connect_params,
+                initially_locked=bool(ci.get("locked")),
+                http_stream=has_http_stream,
+            )
 
         print(f"Completed in {time.monotonic() - t_all:.2f}s: rc={done.get('rc')} step={done.get('step')}")
         if done.get("results"):

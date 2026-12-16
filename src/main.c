@@ -327,13 +327,13 @@ int main(void) {
         eth_poll();
 #endif
 #if CONFIG_SD
-        /* The storage worker's turn (it yields within ~2 ms), then whatever
-         * it produced or took for the HTTP side. */
+        /* The storage worker's turn (it yields within ~2 ms). */
         crumb(CRUMB_LOOP_SD);
         sd_poll();
-#if CONFIG_NET_HTTP_SERVER
-        http_sd_pump();
 #endif
+#if CONFIG_NET_HTTP_SERVER && (CONFIG_SD || CONFIG_PEX)
+        /* Pump SD transfers and raw binary PEX streams (POST /api/pex/stream/*). */
+        http_sd_pump();
 #endif
         /* After the worker's turn, so a note it just queued is in this pass.
          * LittleFS notes are queued on the write itself and leave here too. */

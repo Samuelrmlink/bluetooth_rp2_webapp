@@ -24,6 +24,9 @@
 #if CONFIG_SD
 #include "sd/sd_api.h"
 #endif
+#if CONFIG_PEX
+#include "pex/pex_gw.h"
+#endif
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"
 #include "config/config.h"
@@ -121,6 +124,15 @@ typedef struct {
     uint16_t sd_hold_off;
     uint32_t sd_acked_ahead;     /* held bytes already tcp_recved (they came with the headers) */
     size_t sd_put_got;
+#endif
+#if CONFIG_PEX
+    /* raw binary HTTP upload stream into a PEX module (POST /api/pex/stream/<name>) */
+    bool pex_stream_on;
+    int8_t pex_stream_h;
+    struct pbuf *pex_hold;
+    uint16_t pex_hold_off;
+    uint32_t pex_acked_ahead;
+    size_t pex_got;
 #endif
 } http_conn_t;
 
@@ -239,6 +251,16 @@ static void conn_cleanup(http_conn_t *c) {
         c->sd_hold = NULL;
     }
 #endif
+#if CONFIG_PEX
+    if (c->pex_stream_on) {
+        pex_gw_stream_abort(c->pex_stream_h);
+        c->pex_stream_on = false;
+    }
+    if (c->pex_hold) {
+        pbuf_free(c->pex_hold);
+        c->pex_hold = NULL;
+    }
+#endif
 }
 
 static uint32_t conn_epoch_next = 1;
@@ -254,6 +276,9 @@ static bool conn_held(const http_conn_t *c) {
     return c->sending_file || c->sending_tar || c->sending_remove || c->closing || c->pending_file || c->is_ws
 #if CONFIG_SD
            || c->sd_on || c->sd_wait
+#endif
+#if CONFIG_PEX
+           || c->pex_stream_on
 #endif
         ;
 }
@@ -1666,19 +1691,162 @@ static void sd_kick_waiters(void) {
         }
     }
 }
+#endif
+
+#if CONFIG_PEX
+static int pex_stream_feed(http_conn_t *c) {
+    if (!c->pex_hold) {
+        return 0;
+    }
+    size_t took = 0;
+    int err = 0;
+    struct pbuf *q = c->pex_hold;
+    size_t off = c->pex_hold_off;
+    while (q && off >= q->len) {
+        off -= q->len;
+        q = q->next;
+    }
+    for (; q; q = q->next, off = 0) {
+        size_t len = q->len - off;
+        size_t left = c->content_len - c->pex_got;
+        size_t want = len < left ? len : left;
+        if (want > 0) {
+            int k = pex_gw_stream_data(c->pex_stream_h, (const uint8_t *)q->payload + off, (uint32_t)want);
+            if (k < 0) {
+                err = k;
+                break;
+            }
+            c->pex_got += (size_t)k;
+            if ((size_t)k < want) {
+                took += (size_t)k;
+                break; /* module's buffer is full — hold TCP window */
+            }
+        }
+        took += len;
+    }
+    if (took > 0) {
+        size_t pre = took < c->pex_acked_ahead ? took : c->pex_acked_ahead;
+        c->pex_acked_ahead -= (uint32_t)pre;
+        for (size_t ack = took - pre; ack;) {
+            uint16_t n = ack > 0xFFFF ? 0xFFFF : (uint16_t)ack;
+            tcp_recved(c->pcb, n);
+            ack -= n;
+        }
+        size_t pos = c->pex_hold_off + took;
+        while (c->pex_hold && pos >= c->pex_hold->len) {
+            struct pbuf *head = c->pex_hold;
+            struct pbuf *next = head->next;
+            pos -= head->len;
+            if (next) {
+                pbuf_ref(next);
+                pbuf_dechain(head);
+            }
+            pbuf_free(head);
+            c->pex_hold = next;
+        }
+        c->pex_hold_off = (uint16_t)pos;
+    }
+    return err;
+}
+
+static err_t pex_stream_begin(http_conn_t *c, struct tcp_pcb *tpcb, const char *path,
+                              struct pbuf *p, size_t offset, bool *took_p) {
+    *took_p = false;
+    const char *rest = path + 16; /* past "/api/pex/stream/" */
+    size_t nlen = strcspn(rest, "?#");
+    char name[40];
+    if (nlen == 0 || nlen >= sizeof(name)) {
+        return http_reply(tpcb, 400, "application/json", "{\"ok\":false,\"error\":\"bad stream name\"}");
+    }
+    memcpy(name, rest, nlen);
+    name[nlen] = 0;
+    const char *query = "";
+    char qbuf[160];
+    if (rest[nlen] == '?') {
+        size_t qlen = strcspn(rest + nlen + 1, "#");
+        if (qlen >= sizeof(qbuf)) { qlen = sizeof(qbuf) - 1; }
+        memcpy(qbuf, rest + nlen + 1, qlen);
+        qbuf[qlen] = 0;
+        query = qbuf;
+    }
+    int h = pex_gw_stream_begin(name, query, (uint32_t)c->content_len);
+    if (h < 0) {
+        int code = (h == PEX_ENOENT) ? 404 : (h == PEX_EBUSY) ? 409 : 400;
+        snprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"rc\":%d,\"error\":\"%s\"}", h, pex_strerror(h));
+        return http_reply(tpcb, code, "application/json", json_buf);
+    }
+    c->pex_stream_on = true;
+    c->pex_stream_h = (int8_t)h;
+    c->pex_got = 0;
+    c->pex_hold = NULL;
+    c->pex_hold_off = 0;
+    c->pex_acked_ahead = 0;
+    if (offset < p->tot_len) {
+        c->pex_hold = p;
+        c->pex_hold_off = (uint16_t)offset;
+        c->pex_acked_ahead = (uint32_t)(p->tot_len - offset);
+        *took_p = true;
+        int ferr = pex_stream_feed(c);
+        if (ferr < 0) {
+            snprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"rc\":%d,\"error\":\"%s\"}", ferr, pex_strerror(ferr));
+            http_reply(tpcb, 500, "application/json", json_buf);
+            conn_cleanup(c);
+            conn_reset(c);
+            return ERR_OK;
+        }
+    }
+    return ERR_OK;
+}
+
+static void pex_stream_service(http_conn_t *c) {
+    struct tcp_pcb *tpcb = c->pcb;
+    int ferr = pex_stream_feed(c);
+    if (ferr < 0) {
+        snprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"rc\":%d,\"error\":\"%s\"}", ferr, pex_strerror(ferr));
+        http_reply(tpcb, 500, "application/json", json_buf);
+        conn_cleanup(c);
+        conn_reset(c);
+        return;
+    }
+    int eof = (!c->pex_hold && c->pex_got >= c->content_len) ? 1 : 0;
+    if (c->pex_hold || eof) {
+        c->retries = 0;
+    }
+    int r = pex_gw_stream_poll(c->pex_stream_h, eof, json_buf, sizeof(json_buf));
+    if (r == PEX_EPENDING) {
+        return;
+    }
+    c->pex_stream_on = false; /* already marked inactive in pex_gw_stream_poll */
+    if (r < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s", json_buf[0] ? json_buf : pex_strerror(r));
+        snprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"rc\":%d,\"error\":\"%s\"}", r, msg);
+        http_reply(tpcb, 500, "application/json", json_buf);
+    } else {
+        http_reply(tpcb, 200, "application/json", json_buf[0] ? json_buf : "{\"ok\":true}");
+    }
+    conn_cleanup(c);
+    conn_reset(c);
+}
+#endif
 
 void http_sd_pump(void) {
+#if CONFIG_SD
     for (int i = 0; i < HTTP_CONNS; i++) {
         if (conns[i].pcb && conns[i].sd_on) {
             sd_service(&conns[i]);
         }
     }
     sd_kick_waiters();
-}
-#else
-void http_sd_pump(void) {
-}
 #endif
+#if CONFIG_PEX
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && conns[i].pex_stream_on) {
+            pex_stream_service(&conns[i]);
+        }
+    }
+#endif
+}
 
 /* POST /api/op {"op":..,"params":{..}} -> the WebSocket's reply, as 200.
  * The same dispatcher (built-ins, then Lua-registered ops); the reply is
@@ -2028,6 +2196,27 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
         }
     }
 #endif
+#if CONFIG_PEX
+    {
+        http_conn_t *cx = conn_find(tpcb);
+        if (cx && cx->pex_stream_on) {
+            if (cx->pex_hold) {
+                pbuf_cat(cx->pex_hold, p);
+            } else {
+                cx->pex_hold = p;
+                cx->pex_hold_off = 0;
+            }
+            int ferr = pex_stream_feed(cx);
+            if (ferr < 0) {
+                snprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"rc\":%d,\"error\":\"%s\"}", ferr, pex_strerror(ferr));
+                http_reply(tpcb, 500, "application/json", json_buf);
+                conn_cleanup(cx);
+                conn_reset(cx);
+            }
+            return ERR_OK;
+        }
+    }
+#endif
     tcp_recved(tpcb, p->tot_len);
     http_conn_t *c = conn_for(tpcb);
     if (!c) {
@@ -2128,6 +2317,19 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
                 pbuf_free(p);
             }
             if (!c->sd_on) {
+                conn_drop(tpcb);
+            }
+            return e;
+        }
+#endif
+#if CONFIG_PEX
+        if (strcmp(method, "POST") == 0 && strncmp(path, "/api/pex/stream/", 16) == 0) {
+            bool took = false;
+            err_t e = pex_stream_begin(c, tpcb, path, p, offset, &took);
+            if (!took) {
+                pbuf_free(p);
+            }
+            if (!c->pex_stream_on) {
                 conn_drop(tpcb);
             }
             return e;

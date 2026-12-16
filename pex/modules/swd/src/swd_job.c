@@ -1554,3 +1554,348 @@ int swd_job_status_json(char *dst, size_t cap) {
     pex_jw_end(&w);
     return pex_jw_finish(&w);
 }
+
+/* ---- Quadruple-buffered raw binary HTTP stream (POST /api/pex/stream/swd.write) ----
+ * Overlaps:
+ *   1. Wi-Fi TCP RX -> 4 x 4 KiB = 16 KiB RAM ring buffer on BTGW (lwIP backpressure)
+ *   2. PIO SWD upload -> inactive target SRAM ping-pong buffer (write_async_stage)
+ *   3. Target Cortex-M33 flash programming <- active target SRAM buffer (write_async_kick/poll)
+ */
+#define SWD_STREAM_MAX_SLOTS 4u
+
+typedef struct {
+    uint8_t  registered;
+    uint8_t  active;
+    uint8_t  use_async;
+    uint8_t  finish;
+    uint8_t  staged;
+    uint8_t  busy;
+    uint8_t  n_slots;
+    uint32_t slot_sz;
+    uint8_t *extra_ring;                       /* heap-allocated extra slots (slots 2..n_slots-1) */
+    uint8_t *slot_ptr[SWD_STREAM_MAX_SLOTS];   /* 0=io_buf, 1=coal_buf, 2..3=extra_ring */
+    uint32_t slot_addr[SWD_STREAM_MAX_SLOTS];
+    uint32_t slot_len[SWD_STREAM_MAX_SLOTS];
+    uint32_t rd_idx;
+    uint32_t wr_idx;
+    uint32_t ready_cnt;
+    uint32_t fill_len;
+    uint32_t cur_addr;
+    uint32_t total_rx;
+    uint32_t total_prog;
+    uint32_t start_ms;
+} swd_stream_t;
+
+static swd_stream_t s_stream;
+
+static int parse_query_u32(const char *query, const char *key, uint32_t *out) {
+    if (!query || !key || !out) { return 0; }
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            uint32_t val = 0u;
+            int base = 10;
+            if (v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) {
+                base = 16;
+                v += 2;
+            }
+            int any = 0;
+            while (*v && *v != '&') {
+                int d = -1;
+                if (*v >= '0' && *v <= '9') { d = *v - '0'; }
+                else if (base == 16 && *v >= 'a' && *v <= 'f') { d = *v - 'a' + 10; }
+                else if (base == 16 && *v >= 'A' && *v <= 'F') { d = *v - 'A' + 10; }
+                else { return 0; }
+                val = val * (uint32_t)base + (uint32_t)d;
+                any = 1;
+                v++;
+            }
+            if (!any) { return 0; }
+            *out = val;
+            return 1;
+        }
+        while (*p && *p != '&') { p++; }
+        if (*p == '&') { p++; }
+    }
+    return 0;
+}
+
+static void swd_stream_cleanup(void) {
+    if (s_stream.extra_ring) {
+        pex_free(s_stream.extra_ring);
+        s_stream.extra_ring = NULL;
+    }
+    uint8_t reg = s_stream.registered;
+    memset(&s_stream, 0, sizeof s_stream);
+    s_stream.registered = reg;
+}
+
+static int swd_stream_begin(void *arg, const char *query, uint32_t content_len) {
+    (void)arg;
+    (void)content_len;
+    if (!s_job.dap || !s_job.dap->connected || !s_job.tgt || !s_job.tgt->write_page) {
+        return PEX_ESTATE;
+    }
+    if (s_job.running || s_stream.active) {
+        return PEX_EBUSY;
+    }
+    uint32_t addr = (s_job.tinfo) ? s_job.tinfo->flash_base : 0u;
+    (void)parse_query_u32(query, "addr", &addr);
+    if ((addr & 3u) != 0u) { return PEX_EINVAL; }
+
+    uint32_t fin = 1u;
+    (void)parse_query_u32(query, "finish", &fin);
+
+    uint32_t slot_sz = 4096u;
+    if (s_job.tinfo && s_job.tinfo->page_size >= 1024u && s_job.tinfo->page_size <= 4096u) {
+        slot_sz = s_job.tinfo->page_size;
+    }
+
+    /* Reuse idle s_job.io_buf & s_job.coal_buf as slots 0..1 (zero extra RAM for
+     * double buffering), and dynamically allocate 2 more slots (8 KiB) for full
+     * 4 x 4 KiB quadruple buffering! */
+    s_job.coal_len = 0u;
+    uint8_t *extra = NULL;
+    uint8_t n_slots = 2u;
+    for (uint8_t extra_n = SWD_STREAM_MAX_SLOTS - 2u; extra_n >= 1u; extra_n--) {
+        extra = (uint8_t *)pex_malloc((size_t)extra_n * slot_sz);
+        if (extra) {
+            n_slots = (uint8_t)(2u + extra_n);
+            break;
+        }
+    }
+
+    if (s_job.tgt->flash_prep) {
+        int rc = s_job.tgt->flash_prep(s_job.dap, s_job.tinfo);
+        if (rc < 0) {
+            if (extra) { pex_free(extra); }
+            return rc;
+        }
+    }
+
+    uint8_t reg = s_stream.registered;
+    memset(&s_stream, 0, sizeof s_stream);
+    s_stream.registered = reg;
+    s_stream.active = 1u;
+    s_stream.finish = (uint8_t)(fin != 0u);
+    s_stream.n_slots = n_slots;
+    s_stream.slot_sz = slot_sz;
+    s_stream.extra_ring = extra;
+    s_stream.slot_ptr[0] = s_job.io_buf;
+    s_stream.slot_ptr[1] = s_job.coal_buf;
+    for (uint8_t i = 2u; i < n_slots; i++) {
+        s_stream.slot_ptr[i] = extra + (size_t)(i - 2u) * slot_sz;
+    }
+    s_stream.cur_addr = addr;
+    s_stream.start_ms = pex_ms();
+    s_stream.use_async = (s_job.tgt->write_async_stage &&
+                          s_job.tgt->write_async_poll &&
+                          s_job.tgt->write_async_kick &&
+                          SWD_FLASHER_STUB_ENABLED(s_job.dap)) ? 1u : 0u;
+    return PEX_OK;
+}
+
+static int swd_stream_data(void *arg, const uint8_t *buf, uint32_t len) {
+    (void)arg;
+    if (!s_stream.active) { return PEX_ESTATE; }
+    uint32_t accepted = 0u;
+    while (accepted < len) {
+        if (s_stream.ready_cnt >= s_stream.n_slots) {
+            break; /* all slots full -> TCP backpressure */
+        }
+        uint32_t room = s_stream.slot_sz - s_stream.fill_len;
+        uint32_t rem = len - accepted;
+        uint32_t take = rem < room ? rem : room;
+        memcpy(s_stream.slot_ptr[s_stream.wr_idx] + s_stream.fill_len,
+               buf + accepted, take);
+        s_stream.fill_len += take;
+        accepted += take;
+        s_stream.total_rx += take;
+        if (s_stream.fill_len >= s_stream.slot_sz) {
+            s_stream.slot_addr[s_stream.wr_idx] = s_stream.cur_addr;
+            s_stream.slot_len[s_stream.wr_idx] = s_stream.slot_sz;
+            s_stream.cur_addr += s_stream.slot_sz;
+            s_stream.wr_idx = (s_stream.wr_idx + 1u) % s_stream.n_slots;
+            s_stream.fill_len = 0u;
+            s_stream.ready_cnt++;
+        }
+    }
+    return (int)accepted;
+}
+
+static int swd_stream_poll(void *arg, int eof, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_stream.active) { return PEX_ESTATE; }
+
+    if (eof && s_stream.fill_len > 0u && s_stream.ready_cnt < s_stream.n_slots) {
+        s_stream.slot_addr[s_stream.wr_idx] = s_stream.cur_addr;
+        s_stream.slot_len[s_stream.wr_idx] = s_stream.fill_len;
+        s_stream.cur_addr += s_stream.fill_len;
+        s_stream.wr_idx = (s_stream.wr_idx + 1u) % s_stream.n_slots;
+        s_stream.fill_len = 0u;
+        s_stream.ready_cnt++;
+    }
+
+    if (s_stream.use_async) {
+        /* 1. Poll any in-flight flash write on the active target SRAM buffer */
+        if (s_stream.busy) {
+            int prc = s_job.tgt->write_async_poll(s_job.dap);
+            if (prc < 0 && prc != PEX_EPENDING) {
+                pex_snprintf(reply, cap, "async poll failed (%d)", prc);
+                swd_stream_cleanup();
+                return prc;
+            }
+            if (prc == PEX_OK) {
+                s_stream.busy = 0u;
+            }
+        }
+
+        /* 2. If target is now idle and we already staged the next buffer, kick it immediately */
+        if (!s_stream.busy && s_stream.staged) {
+            int krc = s_job.tgt->write_async_kick(s_job.dap);
+            if (krc < 0) {
+                pex_snprintf(reply, cap, "async kick failed (%d)", krc);
+                swd_stream_cleanup();
+                return krc;
+            }
+            s_stream.staged = 0u;
+            s_stream.busy = 1u;
+        }
+
+        /* 3. Overlap: upload next ready quad-buffer slot into inactive target SRAM buffer
+         *    even while target CPU is busy programming the other SRAM buffer! */
+        if (!s_stream.staged && s_stream.ready_cnt > 0u) {
+            uint32_t idx = s_stream.rd_idx;
+            uint32_t addr = s_stream.slot_addr[idx];
+            uint32_t slen = s_stream.slot_len[idx];
+            const uint8_t *src = s_stream.slot_ptr[idx];
+            int src_rc = s_job.tgt->write_async_stage(s_job.dap, s_job.tinfo, addr, src, slen);
+            if (src_rc == PEX_ENOTSUP) {
+                s_stream.use_async = 0u;
+            } else if (src_rc < 0) {
+                pex_snprintf(reply, cap, "async stage failed (%d)", src_rc);
+                swd_stream_cleanup();
+                return src_rc;
+            } else {
+                s_stream.rd_idx = (idx + 1u) % s_stream.n_slots;
+                s_stream.ready_cnt--;
+                s_stream.total_prog += slen;
+                s_stream.staged = 1u;
+                if (!s_stream.busy) {
+                    int krc = s_job.tgt->write_async_kick(s_job.dap);
+                    if (krc < 0) {
+                        pex_snprintf(reply, cap, "async kick failed (%d)", krc);
+                        swd_stream_cleanup();
+                        return krc;
+                    }
+                    s_stream.staged = 0u;
+                    s_stream.busy = 1u;
+                }
+            }
+        }
+
+        if (eof && s_stream.fill_len == 0u && s_stream.ready_cnt == 0u &&
+            !s_stream.staged && !s_stream.busy) {
+            int frc = PEX_OK;
+            if (s_stream.finish && s_job.tgt->flash_finish) {
+                frc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
+            }
+            uint32_t bytes = s_stream.total_prog;
+            uint32_t elapsed = pex_ms() - s_stream.start_ms;
+            uint8_t nslots = s_stream.n_slots;
+            swd_stream_cleanup();
+            if (frc < 0) {
+                pex_snprintf(reply, cap, "flash_finish failed (%d)", frc);
+                return frc;
+            }
+            pex_snprintf(reply, cap,
+                         "{\"ok\":true,\"bytes\":%u,\"ms\":%u,\"slots\":%u,\"async\":true}",
+                         (unsigned)bytes, (unsigned)elapsed, (unsigned)nslots);
+            return (int)strlen(reply);
+        }
+        return PEX_EPENDING;
+    }
+
+    /* Synchronous fallback (no flasher stub or non-async target): 1 quad-buffer slot per tick */
+    if (s_stream.ready_cnt > 0u) {
+        uint32_t idx = s_stream.rd_idx;
+        uint32_t addr = s_stream.slot_addr[idx];
+        uint32_t slen = s_stream.slot_len[idx];
+        const uint8_t *src = s_stream.slot_ptr[idx];
+        uint32_t psz = (s_job.tinfo && s_job.tinfo->page_size) ? s_job.tinfo->page_size : 256u;
+        uint32_t off = 0u;
+        while (off < slen) {
+            uint32_t plen = slen - off;
+            if (plen > psz) { plen = psz; }
+            int rc = s_job.tgt->write_page(s_job.dap, s_job.tinfo, addr + off, src + off, plen);
+            if (rc < 0) {
+                pex_snprintf(reply, cap, "write_page failed (%d)", rc);
+                swd_stream_cleanup();
+                return rc;
+            }
+            off += plen;
+        }
+        s_stream.rd_idx = (idx + 1u) % s_stream.n_slots;
+        s_stream.ready_cnt--;
+        s_stream.total_prog += slen;
+    }
+
+    if (eof && s_stream.fill_len == 0u && s_stream.ready_cnt == 0u) {
+        int frc = PEX_OK;
+        if (s_stream.finish && s_job.tgt->flash_finish) {
+            frc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
+        }
+        uint32_t bytes = s_stream.total_prog;
+        uint32_t elapsed = pex_ms() - s_stream.start_ms;
+        uint8_t nslots = s_stream.n_slots;
+        swd_stream_cleanup();
+        if (frc < 0) {
+            pex_snprintf(reply, cap, "flash_finish failed (%d)", frc);
+            return frc;
+        }
+        pex_snprintf(reply, cap,
+                     "{\"ok\":true,\"bytes\":%u,\"ms\":%u,\"slots\":%u,\"async\":false}",
+                     (unsigned)bytes, (unsigned)elapsed, (unsigned)nslots);
+        return (int)strlen(reply);
+    }
+    return PEX_EPENDING;
+}
+
+static void swd_stream_abort(void *arg) {
+    (void)arg;
+    if (s_stream.active && s_job.tgt && s_job.tgt->flash_finish && s_job.dap && s_job.dap->connected) {
+        (void)s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
+    }
+    swd_stream_cleanup();
+}
+
+int swd_stream_register(void) {
+    if (!pex_avail(pex_bus_stream_reg)) {
+        return PEX_ENOTSUP;
+    }
+    static const pex_stream_ops_t ops = {
+        .begin = swd_stream_begin,
+        .data  = swd_stream_data,
+        .poll  = swd_stream_poll,
+        .abort = swd_stream_abort,
+    };
+    int rc = pex_bus_stream_reg("swd.write", &ops, NULL);
+    if (rc == PEX_OK) {
+        s_stream.registered = 1u;
+    }
+    return rc;
+}
+
+void swd_stream_unregister(void) {
+    swd_stream_abort(NULL);
+    if (s_stream.registered && pex_avail(pex_bus_stream_unreg)) {
+        pex_bus_stream_unreg("swd.write");
+    }
+    s_stream.registered = 0u;
+}
+
+int swd_stream_available(void) {
+    return s_stream.registered ? 1 : 0;
+}

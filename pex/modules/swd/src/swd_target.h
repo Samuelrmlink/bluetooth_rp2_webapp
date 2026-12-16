@@ -30,6 +30,11 @@ typedef struct {
     int (*erase_block)(adiv5_ctx_t *dap, const swd_target_info_t *info,
                        uint32_t addr, uint32_t max_bytes, uint32_t *erased_out);
     int (*write_page)(adiv5_ctx_t *dap, const swd_target_info_t *info, uint32_t addr, const uint8_t *data, uint32_t len);
+    /* Optional async double-buffered page writer (overlaps SWD SRAM upload with target flash programming) */
+    int (*write_async_stage)(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                             uint32_t addr, const uint8_t *data, uint32_t len);
+    int (*write_async_poll)(adiv5_ctx_t *dap);
+    int (*write_async_kick)(adiv5_ctx_t *dap);
     int (*flash_finish)(adiv5_ctx_t *dap, const swd_target_info_t *info);
     int (*hw_crc32)(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t *crc_out);
     int (*hw_crc32_seed)(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32_t seed, uint32_t *crc_out);

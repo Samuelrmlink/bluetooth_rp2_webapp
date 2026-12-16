@@ -27,17 +27,20 @@ static const uint32_t k_cm_stub_crc32[38] = {
     0xe7d44063u, 0xedb88320u,
 };
 
-/* Position-independent Thumb-1 (armv6m / Cortex-M33) EFR32 Series 2 MSC flash burst writer.
+/* Position-independent Thumb-1 (armv6m / Cortex-M33) EFR32 Series 2 MSC multi-burst flash writer.
  * Prototype: uint32_t stub_efr32_prog(uint32_t msc_base, uint32_t dst_addr, const uint32_t *src, uint32_t nwords);
- * Streams `nwords` from `src` into MSC_WDATA polling WDATAREADY, issues WRITEEND, waits !BUSY,
- * and returns final MSC_STATUS (nonzero bits 1..2 = LOCKED/INVADDR).
+ * Automatically splits across 2048-byte MSC burst boundaries, streams words into MSC_WDATA
+ * polling WDATAREADY, issues WRITEEND, waits !BUSY, and returns final MSC_STATUS
+ * (nonzero bits 1..2 = LOCKED/INVADDR). Programs an entire 4 KiB buffer in one async call.
  * Compiled with: arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -Os -ffreestanding -fno-builtin
  */
-static const uint32_t k_cm_stub_efr32_prog[19] = {
-    0x0006b5f0u, 0x25010004u, 0x6830361cu, 0xd1fc4228u, 0x00052706u, 0x4238403du,
-    0x2018d10bu, 0x61614684u, 0x429d44a4u, 0x2304d106u, 0x3b036123u, 0x42186830u,
-    0xbdf0d1fcu, 0x42386830u, 0x2108d1fbu, 0xd0f94208u, 0x00a84661u, 0x35015810u,
-    0xe7ea6008u,
+static const uint32_t k_cm_stub_efr32_prog[36] = {
+    0x2410b5f0u, 0x000446a4u, 0x3414b085u, 0x94014484u, 0x3404301cu, 0x00049402u,
+    0x2b002000u, 0xb005d101u, 0x2501bdf0u, 0x42286820u, 0x6820d1fbu, 0x42283505u,
+    0x2580d1f5u, 0x0d400548u, 0x1a2d012du, 0x429d08adu, 0x001dd900u, 0x00ae9801u,
+    0x19906001u, 0x90039200u, 0x9f009803u, 0xd10e4287u, 0x46672004u, 0x38036038u,
+    0x42076827u, 0x2706d1fcu, 0x42386820u, 0x1989d1d7u, 0x1b5b1992u, 0x2706e7d1u,
+    0x42386820u, 0x3702d1cfu, 0xd0f84238u, 0xcf019f00u, 0x9f029700u, 0xe7df6038u,
 };
 
 #endif

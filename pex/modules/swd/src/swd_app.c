@@ -138,6 +138,7 @@ static int build_caps_json(char *dst, size_t cap) {
     pex_jw_bool(&w, "lfs", 0);
 #endif
     pex_jw_bool(&w, "nreset_optional", 1);
+    pex_jw_bool(&w, "http_stream", swd_stream_available());
 #ifdef CONFIG_SWD_FLASHER_STUB
     pex_jw_bool(&w, "flasher_stub", 1);
 #else
@@ -910,6 +911,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         if (rc < 0) { return rc; }
         rc = pex_bus_op("swd.lfs", op_swd_lfs, NULL);
         if (rc < 0) { return rc; }
+        (void)swd_stream_register();
 #ifdef SWD_HAS_EFR32_DCI
         rc = pex_bus_op("swd.dci", op_swd_dci, NULL);
         if (rc < 0) { return rc; }
@@ -933,6 +935,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op_remove("swd.job");
         pex_bus_op_remove("swd.rtt");
         pex_bus_op_remove("swd.lfs");
+        swd_stream_unregister();
 #ifdef SWD_HAS_EFR32_DCI
         pex_bus_op_remove("swd.dci");
 #endif

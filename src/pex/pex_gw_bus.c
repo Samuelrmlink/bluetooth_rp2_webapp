@@ -14,6 +14,16 @@
 typedef struct { char name[40]; pex_mod_t *mod; pex_op_fn fn; void *arg; } bus_op_t;
 static bus_op_t s_ops[BUS_OPS];
 
+#define BUS_STREAMS 8
+typedef struct {
+    char             name[40];
+    pex_mod_t       *mod;
+    pex_stream_ops_t ops;
+    void            *arg;
+    bool             active;
+} bus_stream_t;
+static bus_stream_t s_streams[BUS_STREAMS];
+
 static bool valid_name(const char *n) {
     const char *dot = strchr(n, '.');
     if (!dot || dot == n || !dot[1] || strlen(n) >= sizeof s_ops[0].name) { return false; }
@@ -150,9 +160,107 @@ bool pex_gw_bus_has(const char *name) {
     return false;
 }
 
+int pex_bus_stream_reg(const char *name, const pex_stream_ops_t *ops, void *arg) {
+    pex_mod_t *m = pex_self();
+    if (!name || !ops || !ops->begin || !ops->data || !ops->poll || !valid_name(name)) {
+        return PEX_EINVAL;
+    }
+    bus_stream_t *free_slot = NULL;
+    for (int i = 0; i < BUS_STREAMS; i++) {
+        if (s_streams[i].mod && strcmp(s_streams[i].name, name) == 0) {
+            if (s_streams[i].mod != m) { return PEX_EEXIST; }
+            if (s_streams[i].active) { return PEX_EBUSY; }
+            s_streams[i].ops = *ops;
+            s_streams[i].arg = arg;
+            return PEX_OK;
+        }
+        if (!s_streams[i].mod && !free_slot) { free_slot = &s_streams[i]; }
+    }
+    if (!free_slot) { return PEX_ENOMEM; }
+    snprintf(free_slot->name, sizeof free_slot->name, "%s", name);
+    free_slot->mod = m;
+    free_slot->ops = *ops;
+    free_slot->arg = arg;
+    free_slot->active = false;
+    return PEX_OK;
+}
+
+int pex_bus_stream_unreg(const char *name) {
+    pex_mod_t *m = pex_self();
+    if (!name) { return PEX_EINVAL; }
+    for (int i = 0; i < BUS_STREAMS; i++) {
+        if (s_streams[i].mod == m && strcmp(s_streams[i].name, name) == 0) {
+            memset(&s_streams[i], 0, sizeof s_streams[i]);
+            return PEX_OK;
+        }
+    }
+    return PEX_ENOENT;
+}
+
+int pex_gw_stream_begin(const char *name, const char *query, uint32_t content_len) {
+    if (!name || !*name) { return PEX_EINVAL; }
+    for (int i = 0; i < BUS_STREAMS; i++) {
+        if (s_streams[i].mod && strcmp(s_streams[i].name, name) == 0) {
+            if (s_streams[i].active) { return PEX_EBUSY; }
+            const char *q = query ? query : "";
+            int r = (int)(uint32_t)pex_call(s_streams[i].mod,
+                                            (uint32_t)(uintptr_t)s_streams[i].ops.begin,
+                                            (uint32_t)(uintptr_t)s_streams[i].arg,
+                                            (uint32_t)(uintptr_t)q, content_len, 0u);
+            if (r < 0) { return r; }
+            s_streams[i].active = true;
+            return i;
+        }
+    }
+    return PEX_ENOENT;
+}
+
+int pex_gw_stream_data(int handle, const uint8_t *buf, uint32_t len) {
+    if (handle < 0 || handle >= BUS_STREAMS || !s_streams[handle].mod || !s_streams[handle].active) {
+        return PEX_ESTATE;
+    }
+    return (int)(uint32_t)pex_call(s_streams[handle].mod,
+                                   (uint32_t)(uintptr_t)s_streams[handle].ops.data,
+                                   (uint32_t)(uintptr_t)s_streams[handle].arg,
+                                   (uint32_t)(uintptr_t)buf, len, 0u);
+}
+
+int pex_gw_stream_poll(int handle, int eof, char *reply, size_t cap) {
+    if (handle < 0 || handle >= BUS_STREAMS || !s_streams[handle].mod || !s_streams[handle].active) {
+        return PEX_ESTATE;
+    }
+    if (reply && cap > 0) { reply[0] = 0; }
+    int r = (int)(uint32_t)pex_call(s_streams[handle].mod,
+                                    (uint32_t)(uintptr_t)s_streams[handle].ops.poll,
+                                    (uint32_t)(uintptr_t)s_streams[handle].arg,
+                                    (uint32_t)eof, (uint32_t)(uintptr_t)reply,
+                                    (uint32_t)(cap > 0 ? cap - 1u : 0u));
+    if (r != PEX_EPENDING) {
+        s_streams[handle].active = false;
+        if (reply && cap > 0) {
+            size_t end = (r >= 0 && (size_t)r < cap) ? (size_t)r : (cap - 1u);
+            reply[end] = 0;
+        }
+    }
+    return r;
+}
+
+void pex_gw_stream_abort(int handle) {
+    if (handle < 0 || handle >= BUS_STREAMS || !s_streams[handle].mod) { return; }
+    if (s_streams[handle].active && s_streams[handle].ops.abort) {
+        (void)pex_call(s_streams[handle].mod,
+                       (uint32_t)(uintptr_t)s_streams[handle].ops.abort,
+                       (uint32_t)(uintptr_t)s_streams[handle].arg, 0u, 0u, 0u);
+    }
+    s_streams[handle].active = false;
+}
+
 void pex_gw_bus_unload(pex_mod_t *m) {
     for (int i = 0; i < BUS_OPS; i++) {
         if (s_ops[i].fn && s_ops[i].mod == m) { memset(&s_ops[i], 0, sizeof s_ops[i]); }
+    }
+    for (int i = 0; i < BUS_STREAMS; i++) {
+        if (s_streams[i].mod == m) { memset(&s_streams[i], 0, sizeof s_streams[i]); }
     }
 }
 

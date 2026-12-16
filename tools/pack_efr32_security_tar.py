@@ -345,7 +345,8 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
         steps.append({"op": "delay_ms", "ms": 300})
         warnings.append("dci_erase_device: mass-erases target main flash and user data")
 
-    steps.append({"op": "dci_se_status"})
+    # Informational pre-flash SE status (non-fatal: blank Secure-Boot chips return se_status=0x0005)
+    steps.append({"op": "dci_se_status", "on_error": "continue"})
 
     if args.erase_chip:
         steps.append({"op": "halt"})
@@ -444,13 +445,13 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
         )
 
     if len(steps) > 1 and not args.reset_after:
-        steps.append({"op": "dci_se_status"})
+        steps.append({"op": "dci_se_status", "on_error": "continue"})
 
     # Reset MUST run BEFORE dci_lock_debug (AP #0 AIRCR.SYSRESETREQ is unavailable once locked)
     if args.reset_after:
         steps.append({"op": "reset", "halt": False})
         steps.append({"op": "delay_ms", "ms": 300})
-        steps.append({"op": "dci_se_status"})
+        steps.append({"op": "dci_se_status", "on_error": "continue"})
 
     if args.disable_device_erase:
         steps.append({"op": "dci_disable_device_erase", "confirm": True, **otp_oe})
@@ -462,7 +463,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
 
     if args.lock_debug:
         steps.append({"op": "dci_lock_debug", "confirm": True, **otp_oe})
-        steps.append({"op": "dci_se_status"})
+        steps.append({"op": "dci_se_status", "on_error": "continue"})
         warnings.append("dci_lock_debug: locks SWD debug access (requires Command key challenge or Device Erase to reopen)")
 
     return {"target": args.target, "steps": steps}, blobs, warnings

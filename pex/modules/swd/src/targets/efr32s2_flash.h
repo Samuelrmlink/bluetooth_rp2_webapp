@@ -21,6 +21,11 @@ int efr32s2_erase_sector(adiv5_ctx_t *dap, const swd_target_info_t *info,
 int efr32s2_write_page(adiv5_ctx_t *dap, const swd_target_info_t *info,
                        const efr32s2_cfg_t *cfg, uint32_t addr,
                        const uint8_t *data, uint32_t len);
+int efr32s2_write_async_stage(adiv5_ctx_t *dap, const swd_target_info_t *info,
+                              const efr32s2_cfg_t *cfg, uint32_t addr,
+                              const uint8_t *data, uint32_t len);
+int efr32s2_write_async_poll(adiv5_ctx_t *dap);
+int efr32s2_write_async_kick(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg);
 int efr32s2_flash_finish(adiv5_ctx_t *dap, const swd_target_info_t *info);
 int efr32s2_hw_crc32_seed(adiv5_ctx_t *dap, const efr32s2_cfg_t *cfg,
                           uint32_t addr, uint32_t len, uint32_t seed, uint32_t *crc_out);

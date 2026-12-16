@@ -840,12 +840,23 @@
       "name": "bus",
       "id": 9,
       "major": 1,
-      "minor": 1,
-      "doc": "serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload. 1.1: call sibling bus ops and launch/stop/inspect installed PEX modules.",
+      "minor": 2,
+      "doc": "serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload. 1.1: call sibling bus ops and launch/stop/inspect installed PEX modules. 1.2: raw binary HTTP streaming endpoints (POST /api/pex/stream/<name>) with TCP backpressure.",
       "types": [
         "/* Write the reply (a JSON value) into reply[0..cap) and return its length;",
         "   or return a negative PEX_E* with an error message in reply. */",
-        "typedef int (*pex_op_fn)(void *arg, const char *params_json, char *reply, size_t cap);"
+        "typedef int (*pex_op_fn)(void *arg, const char *params_json, char *reply, size_t cap);",
+        "/* Binary HTTP streaming handler for POST /api/pex/stream/<name>[?<query>].",
+        "   begin(): returns 0 or negative PEX_E*.",
+        "   data():  returns bytes accepted (0..len; 0 pauses TCP via backpressure) or negative PEX_E*.",
+        "   poll():  called every main-loop tick; returns PEX_EPENDING while draining, >= 0 JSON reply len on done, or negative PEX_E*.",
+        "   abort(): called if TCP disconnects or module unloads mid-stream. */",
+        "typedef struct {",
+        "    int  (*begin)(void *arg, const char *query, uint32_t content_len);",
+        "    int  (*data)(void *arg, const uint8_t *buf, uint32_t len);",
+        "    int  (*poll)(void *arg, int eof, char *reply, size_t cap);",
+        "    void (*abort)(void *arg);",
+        "} pex_stream_ops_t;"
       ],
       "functions": [
         {
@@ -891,6 +902,18 @@
           "proto": "int pex_bus_mod_installed(char *json_out, size_t cap)",
           "since": 1,
           "doc": "write installed XIP PEX partition JSON into json_out; returns length or negative PEX_E*"
+        },
+        {
+          "name": "pex_bus_stream_reg",
+          "proto": "int pex_bus_stream_reg(const char *name, const pex_stream_ops_t *ops, void *arg)",
+          "since": 2,
+          "doc": "register raw binary HTTP stream handler at POST /api/pex/stream/<name>"
+        },
+        {
+          "name": "pex_bus_stream_unreg",
+          "proto": "int pex_bus_stream_unreg(const char *name)",
+          "since": 2,
+          "doc": "unregister binary HTTP stream handler"
         }
       ]
     },

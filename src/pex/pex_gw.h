@@ -39,6 +39,11 @@ void pex_gw_record_boot_fault(void);
  * cfg NULL: no JSON. 0 started, 1 already running, 2 skipped, -1 failed. */
 int pex_gw_launch_one(const char *name, const char *path_or_null, const char *cfg_or_null);
 bool pex_gw_dispatch(const char *name, const char *params, api_reply_fn reply, void *ctx, long id);
+/* Binary HTTP stream bridge (POST /api/pex/stream/<name>[?<query>]) */
+int  pex_gw_stream_begin(const char *name, const char *query, uint32_t content_len);
+int  pex_gw_stream_data(int handle, const uint8_t *buf, uint32_t len);
+int  pex_gw_stream_poll(int handle, int eof, char *reply, size_t cap);
+void pex_gw_stream_abort(int handle);
 void crumb_fault_hook(const uint32_t *frame);
 
 /* "pex/x.m33.pex", "lfs:/pex/x.m33.pex", "xip:<name>" (installed, run in place) */
