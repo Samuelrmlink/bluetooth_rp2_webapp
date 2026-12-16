@@ -104,6 +104,12 @@ static struct {
     int                     cur_nreset;
     uint8_t                 cur_finish;
     uint8_t                 cur_on_error_continue;
+    uint8_t                 in_step;
+    uint8_t                 wr_use_async;
+    uint8_t                 wr_busy;
+    uint8_t                 wr_staged;
+    uint32_t                wr_io_off;
+    uint32_t                wr_last_emit;
 #ifdef SWD_HAS_EFR32_DCI
     uint8_t                 dci_op;     /* 1=status,2=pubkey,3=aes128,4=otp_cfg,5=lock,6=dis_erase,7=erase,8=en_sec_dbg */
     uint8_t                 dci_slot;   /* 1=sign, 2=command */
@@ -584,6 +590,14 @@ static int parse_and_start_step(const char *step_json) {
         if (!is_verify) {
             int rc = s_job.tgt->flash_prep(s_job.dap, s_job.tinfo);
             if (rc < 0) { return rc; }
+            s_job.wr_use_async = (s_job.tgt->write_async_stage &&
+                                  s_job.tgt->write_async_poll &&
+                                  s_job.tgt->write_async_kick &&
+                                  SWD_FLASHER_STUB_ENABLED(s_job.dap)) ? 1u : 0u;
+            s_job.wr_busy = 0u;
+            s_job.wr_staged = 0u;
+            s_job.wr_io_off = 0u;
+            s_job.wr_last_emit = 0u;
             s_job.state = ST_WRITE_READ;
         } else {
             s_job.state = ST_VERIFY_READ;
@@ -837,6 +851,7 @@ static void on_chunk_read(void *arg, int rc) {
     if (rc <= 0) { finish_active(rc < 0 ? rc : PEX_EIO); return; }
     s_job.io_have = (uint32_t)rc;
     if (s_job.state == ST_WRITE_READ) {
+        s_job.wr_io_off = 0u;
         s_job.state = ST_WRITE_PROG;
     } else if (s_job.state == ST_VERIFY_READ) {
         s_job.crc32 = swd_crc32_update(s_job.crc32, s_job.io_buf, s_job.io_have);
@@ -853,7 +868,9 @@ static void on_chunk_read(void *arg, int rc) {
         s_job.state = ST_DCI_EXEC;
 #endif
     }
-    schedule_soon(0);
+    if (!s_job.in_step) {
+        schedule_soon(0);
+    }
 }
 
 /* ---- cooperative job state machine ---------------------------------------- */
@@ -862,7 +879,7 @@ static int step_task(void *arg) {
     s_job.task_id = 0;
     uint32_t t0 = pex_ms();
     int iters = 0, done_jobs = 0;
-    while (s_job.running && iters++ < 64) {
+    while (s_job.running && iters++ < 256) {
     job_slot_t *slot = &s_job.q[s_job.head];
 
     switch (s_job.state) {
@@ -1044,6 +1061,30 @@ static int step_task(void *arg) {
 
     case ST_WRITE_READ: {
         if (s_job.cur_done >= s_job.cur_size) {
+            if (s_job.wr_use_async && (s_job.wr_busy || s_job.wr_staged)) {
+                if (s_job.wr_busy) {
+                    int prc = s_job.tgt->write_async_poll(s_job.dap);
+                    if (prc < 0 && prc != PEX_EPENDING) {
+                        finish_active(prc);
+                        return PEX_TASK_DONE;
+                    }
+                    if (prc == PEX_OK) { s_job.wr_busy = 0u; }
+                }
+                if (!s_job.wr_busy && s_job.wr_staged) {
+                    int krc = s_job.tgt->write_async_kick(s_job.dap);
+                    if (krc < 0) {
+                        finish_active(krc);
+                        return PEX_TASK_DONE;
+                    }
+                    s_job.wr_staged = 0u;
+                    s_job.wr_busy = 1u;
+                }
+                if (s_job.wr_busy || s_job.wr_staged) {
+                    if ((uint32_t)(pex_ms() - t0) < 25u) { continue; }
+                    schedule_soon(0);
+                    return PEX_TASK_DONE;
+                }
+            }
             if (s_job.cur_finish && s_job.tgt && s_job.tgt->flash_finish) {
                 int frc = s_job.tgt->flash_finish(s_job.dap, s_job.tinfo);
                 if (frc < 0) { finish_active(frc); return PEX_TASK_DONE; }
@@ -1051,6 +1092,7 @@ static int step_task(void *arg) {
             emit_step(slot, s_job.step_idx, 1, s_job.cur_done, s_job.cur_size);
             s_job.step_idx++;
             s_job.state = ST_FETCH_STEP;
+            if ((uint32_t)(pex_ms() - t0) < 25u) { continue; }
             schedule_soon(0);
             return PEX_TASK_DONE;
         }
@@ -1059,13 +1101,80 @@ static int step_task(void *arg) {
         if (batch > sizeof s_job.io_buf) { batch = sizeof s_job.io_buf; }
         uint32_t rem = s_job.cur_size - s_job.cur_done;
         if (batch > rem) { batch = rem; }
+        s_job.in_step = 1u;
         swd_fs_pread(s_job.bin_fd, s_job.file_off + s_job.cur_done, s_job.io_buf, batch, on_chunk_read, NULL);
+        s_job.in_step = 0u;
+        if (!s_job.running) { return PEX_TASK_DONE; }
+        if (s_job.state == ST_WRITE_PROG) {
+            if ((uint32_t)(pex_ms() - t0) < 25u) { continue; }
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        /* Async FS (e.g. sd:/): wait for on_chunk_read callback to schedule us */
         return PEX_TASK_DONE;
     }
 
     case ST_WRITE_PROG: {
         uint32_t psz = s_job.tinfo->page_size ? s_job.tinfo->page_size : 64u;
-        uint32_t off = 0;
+        if (s_job.wr_use_async) {
+            if (s_job.wr_busy) {
+                int prc = s_job.tgt->write_async_poll(s_job.dap);
+                if (prc < 0 && prc != PEX_EPENDING) {
+                    finish_active(prc);
+                    return PEX_TASK_DONE;
+                }
+                if (prc == PEX_OK) { s_job.wr_busy = 0u; }
+            }
+            if (!s_job.wr_busy && s_job.wr_staged) {
+                int krc = s_job.tgt->write_async_kick(s_job.dap);
+                if (krc < 0) {
+                    finish_active(krc);
+                    return PEX_TASK_DONE;
+                }
+                s_job.wr_staged = 0u;
+                s_job.wr_busy = 1u;
+            }
+            if (!s_job.wr_staged && s_job.wr_io_off < s_job.io_have) {
+                uint32_t plen = s_job.io_have - s_job.wr_io_off;
+                if (plen > psz) { plen = psz; }
+                int src_rc = s_job.tgt->write_async_stage(
+                    s_job.dap, s_job.tinfo,
+                    s_job.cur_addr + s_job.cur_done + s_job.wr_io_off,
+                    s_job.io_buf + s_job.wr_io_off, plen);
+                if (src_rc == PEX_ENOTSUP) {
+                    s_job.wr_use_async = 0u;
+                    continue;
+                }
+                if (src_rc < 0) {
+                    finish_active(src_rc);
+                    return PEX_TASK_DONE;
+                }
+                s_job.wr_io_off += plen;
+                s_job.wr_staged = 1u;
+                if (!s_job.wr_busy) {
+                    int krc = s_job.tgt->write_async_kick(s_job.dap);
+                    if (krc < 0) {
+                        finish_active(krc);
+                        return PEX_TASK_DONE;
+                    }
+                    s_job.wr_staged = 0u;
+                    s_job.wr_busy = 1u;
+                }
+            }
+            if (s_job.wr_io_off >= s_job.io_have) {
+                s_job.cur_done += s_job.io_have;
+                s_job.wr_io_off = 0u;
+                if (s_job.cur_done - s_job.wr_last_emit >= 65536u || s_job.cur_done >= s_job.cur_size) {
+                    s_job.wr_last_emit = s_job.cur_done;
+                    emit_step(slot, s_job.step_idx, 0, s_job.cur_done, s_job.cur_size);
+                }
+                s_job.state = ST_WRITE_READ;
+            }
+            if ((uint32_t)(pex_ms() - t0) < 25u) { continue; }
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        uint32_t off = s_job.wr_io_off;
         while (off < s_job.io_have) {
             uint32_t plen = s_job.io_have - off;
             if (plen > psz) { plen = psz; }
@@ -1076,6 +1185,7 @@ static int step_task(void *arg) {
             off += plen;
         }
         s_job.cur_done += s_job.io_have;
+        s_job.wr_io_off = 0u;
         emit_step(slot, s_job.step_idx, 0, s_job.cur_done, s_job.cur_size);
         s_job.state = ST_WRITE_READ;
         schedule_soon(0);
