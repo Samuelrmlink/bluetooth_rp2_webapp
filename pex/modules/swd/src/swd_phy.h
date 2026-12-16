@@ -24,6 +24,7 @@ typedef struct swd_phy_ops {
     int  (*swd_seq)(uint32_t bits, int nbits);
     int  (*transfer)(uint8_t req, uint32_t *data, uint8_t *ack);
     int  (*write_noack)(uint8_t req, uint32_t data);
+    int  (*write_burst)(uint8_t req, const uint32_t *words, uint32_t nwords);
     int  (*set_nreset)(int asserted);
     int  (*cold_plug)(void);
 } swd_phy_ops_t;

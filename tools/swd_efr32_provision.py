@@ -31,6 +31,7 @@ import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -149,6 +150,86 @@ def run_onboard_tar(rpc: Rpc, base: str, tar_bytes: bytes, dest: str, remote_nam
     return done
 
 
+def _query_psram_info(rpc: Rpc) -> dict | None:
+    """Return psram.info result dict if supported & present, else None."""
+    try:
+        r = rpc.call("psram.info", {}, timeout=5.0)
+    except Exception:
+        return None
+    if not r.get("ok"):
+        return None
+    res = r.get("result") or {}
+    if not res.get("present"):
+        return None
+    return res
+
+
+def _psram_upload_cache(
+    base: str,
+    name: str,
+    target: str,
+    tar_bytes: bytes,
+    sha256_hex: str,
+    pin: bool = False,
+) -> dict:
+    q = urllib.parse.urlencode({
+        "name": name,
+        "target": target,
+        "sha256": sha256_hex,
+        "pin": "1" if pin else "0",
+    })
+    url = f"{base}/api/psram/cache?{q}"
+    st, body = http_req(
+        url,
+        method="POST",
+        data=tar_bytes,
+        timeout=60.0,
+    )
+    if st != 200:
+        raise RuntimeError(f"PSRAM cache upload {url} failed (HTTP {st}): {body[:200]!r}")
+    return json.loads(body.decode("utf-8", errors="replace"))
+
+
+def run_psram_cached_tar(
+    rpc: Rpc,
+    base: str,
+    tar_bytes: bytes,
+    cache_name: str,
+    target: str,
+    ref: str,
+    pin: bool = False,
+) -> dict:
+    """Upload tar_bytes into BTGW PSRAM cache (deduped by SHA-256) and execute autonomously from psram:/<name>."""
+    sha_hex = hashlib.sha256(tar_bytes).hexdigest()
+    st_r = rpc.call("psram.stat", {"sha256": sha_hex}, timeout=5.0)
+    use_name = cache_name
+    if st_r.get("ok") and (st_r.get("result") or {}).get("found"):
+        entry = st_r["result"]["entry"]
+        use_name = entry["name"]
+        print(
+            f"PSRAM cache HIT: psram:/{use_name} ({entry['size']:,} B, "
+            f"sha256={sha_hex[:16]}..., uses={entry.get('use_count', 0)}) — skipping upload!"
+        )
+    else:
+        t0 = time.monotonic()
+        meta = _psram_upload_cache(base, cache_name, target, tar_bytes, sha_hex, pin=pin)
+        dt = max(time.monotonic() - t0, 1e-6)
+        use_name = meta.get("name", cache_name)
+        print(
+            f"PSRAM cache MISS: uploaded {len(tar_bytes):,} B -> psram:/{use_name} "
+            f"in {dt:.2f}s ({len(tar_bytes) / 1024.0 / dt:.1f} KiB/s, sha256={sha_hex[:16]}...)"
+        )
+
+    swd_path = f"psram:/{use_name}"
+    t1 = time.monotonic()
+    sub = rpc.call("swd.job", {"action": "run", "ref": ref, "path": swd_path})
+    if not sub.get("ok"):
+        raise RuntimeError(f"swd.job start ({swd_path}) failed: {sub}")
+    done = rpc.wait_done(ref, timeout=300.0)
+    print(f"Autonomous {swd_path} finished in {time.monotonic() - t1:.2f}s: rc={done.get('rc')} step={done.get('step')}")
+    return done
+
+
 def _inline_step(step: dict, members: dict[str, bytes]) -> dict:
     """Convert a tar-file-referenced DCI step into a RAM-only inline hex step."""
     out = dict(step)
@@ -164,12 +245,13 @@ def _reconnect_after_erase(rpc: Rpc, connect_params: dict, timeout: float = 8.0)
     """Wait for SE dci_erase_device reset to finish, re-attach SWD DP + AHB-AP,
     and verify AHB-AP unlock (locked=False).
 
-    Note: On blank Secure-Boot-enabled Series 2 chips, DCI READ_SE_STATUS can
-    return se_status=0x0005 (INTERNAL_ERROR) until a valid signed image is
-    flashed and reset — so we log se_status as non-fatal info and proceed as
-    soon as AHB-AP #0 is unlocked (locked=False).
+    If nreset is wired (connect_params['nreset'] >= 0) and the chip remains locked
+    (as on EFR32MG21 SE FW 1.2.6 where ERASE_DEVICE requires a hardware pin reset
+    to exit se_status=0x0005), automatically pulse nRESET and retry once.
     """
-    time.sleep(1.0)
+    time.sleep(0.8)
+    did_nreset = False
+    has_nreset = int(connect_params.get("nreset", -1)) >= 0
     deadline = time.monotonic() + timeout
     last_ci: dict | None = None
     last_err: object = None
@@ -182,6 +264,19 @@ def _reconnect_after_erase(rpc: Rpc, connect_params: dict, timeout: float = 8.0)
         ci = conn["result"]
         last_ci = ci
         if ci.get("locked"):
+            if has_nreset and not did_nreset:
+                did_nreset = True
+                print(f"Target still locked after dci_erase_device — pulsing nRESET (GP{connect_params['nreset']})...")
+                rpc.call("swd.ctl", {"action": "reset", "nreset": True, "halt": False})
+                time.sleep(0.35)
+                # Re-attach after hardware reset; if blank Secure Boot holds M33, issue one more erase_device
+                c2 = rpc.call("swd.ctl", connect_params)
+                if c2.get("ok") and c2["result"].get("locked"):
+                    st2 = rpc.call("swd.dci", {"action": "se_status"})
+                    if st2.get("ok") and not st2["result"].get("debug_lock_active"):
+                        rpc.call("swd.dci", {"action": "erase_device", "confirm": True})
+                        time.sleep(0.8)
+                continue
             # SE mass erase + reboot can still be in progress; keep polling until unlocked
             time.sleep(0.35)
             continue
@@ -438,9 +533,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--driver", choices=("pio", "gpio"), default="pio", help="SWD PHY driver (default: pio)")
     ap.add_argument("--swclk", type=int, default=21, help="SWDCLK GPIO pin (default: 21)")
     ap.add_argument("--swdio", type=int, default=20, help="SWDIO GPIO pin (default: 20)")
+    ap.add_argument("--nreset", type=int, default=-1, help="Optional target nRESET GPIO pin (default: -1 / unwired)")
     ap.add_argument("--freq-khz", type=int, default=4000, help="SWD clock kHz (default: 4000)")
     ap.add_argument("--no-flasher-stub", action="store_true", help="Disable SRAM flasher/CRC32 stubs (DAP-only fallback)")
     ap.add_argument("--chunk-bytes", type=int, default=512, help="Stream chunk size in bytes (default: 512)")
+    ap.add_argument("--psram-cache", action="store_true",
+                    help="Cache .tar in BTGW external PSRAM (deduped by SHA-256) and flash autonomously; silently ignored if PSRAM is absent")
+    ap.add_argument("--psram-name", help="Override PSRAM cache entry name (default: <tar filename>)")
+    ap.add_argument("--psram-pin", action="store_true",
+                    help="Pin the cached PSRAM entry so LRU eviction will not remove it")
     ap.add_argument("--status-only", action="store_true", help="Only connect and read SE/OTP status (no mutations)")
     args = ap.parse_args(argv)
 
@@ -464,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
             "driver": args.driver,
             "swclk": args.swclk,
             "swdio": args.swdio,
+            "nreset": args.nreset,
             "freq_khz": args.freq_khz,
             "flasher_stub": not args.no_flasher_stub,
         }
@@ -484,17 +586,34 @@ def main(argv: list[str] | None = None) -> int:
         tar_bytes = tar_path.read_bytes()
 
         mode = args.mode
-        if mode == "auto":
+        use_psram = False
+        if args.psram_cache:
+            pi = _query_psram_info(rpc)
+            if pi:
+                use_psram = True
+                print(
+                    f"BTGW PSRAM detected: {pi['size'] // 1024} KiB total, "
+                    f"{pi['free'] // 1024} KiB free, {pi.get('cache_count', 0)} cached entries"
+                )
+            else:
+                print(f"Note: PSRAM not detected on {args.host} — ignoring --psram-cache and streaming normally.")
+
+        if not use_psram and mode == "auto":
             if has_sd_card(base):
                 mode = "sd"
             elif len(tar_bytes) <= 65536:
                 mode = "lfs"
             else:
                 mode = "stream"
-        print(f"Provisioning {tar_path.name} ({len(tar_bytes):,} B) via mode={mode}")
+        print(f"Provisioning {tar_path.name} ({len(tar_bytes):,} B) via mode={'psram' if use_psram else mode}")
 
         t_all = time.monotonic()
-        if mode in ("sd", "lfs"):
+        if use_psram:
+            cname = args.psram_name or tar_path.name
+            done = run_psram_cached_tar(
+                rpc, base, tar_bytes, cname, c["target"], "efr-prov", pin=args.psram_pin
+            )
+        elif mode in ("sd", "lfs"):
             done = run_onboard_tar(rpc, base, tar_bytes, mode, tar_path.name, "efr-prov")
         else:
             done = run_stream_tar(

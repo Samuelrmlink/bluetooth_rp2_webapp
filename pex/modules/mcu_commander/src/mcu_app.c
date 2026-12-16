@@ -18,6 +18,21 @@
 #include <stdint.h>
 #include <string.h>
 
+PEX_WEAK_IMPORT(pex_psram_info);
+PEX_WEAK_IMPORT(pex_psram_cache_stat);
+PEX_WEAK_IMPORT(pex_psram_cache_list);
+PEX_WEAK_IMPORT(pex_psram_cache_delete);
+PEX_WEAK_IMPORT(pex_psram_cache_pin);
+
+static void sha256_to_hex(const uint8_t sha[32], char out[65]) {
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2]     = hx[(sha[i] >> 4) & 0xFu];
+        out[i * 2 + 1] = hx[sha[i] & 0xFu];
+    }
+    out[64] = '\0';
+}
+
 #define MCU_UI_ID    "mcu_commander"
 #define MCU_UI_TITLE "MCU Commander"
 #define MCU_UI_ENTRY "js/pexui/mcu_commander/index.js"
@@ -449,6 +464,9 @@ static int op_flash(void *arg, const char *params, char *reply, size_t cap) {
         memset(&med, 0, sizeof med);
         int rc = pex_fs_media(&med);
         if (rc < 0) { return reply_err(reply, cap, rc, "media query failed"); }
+        pex_psram_info_t pi;
+        memset(&pi, 0, sizeof pi);
+        if (pex_avail(pex_psram_info)) { (void)pex_psram_info(&pi); }
         pex_jw_t w;
         pex_jw_init(&w, reply, cap);
         pex_jw_obj(&w, NULL);
@@ -459,8 +477,97 @@ static int op_flash(void *arg, const char *params, char *reply, size_t cap) {
         pex_jw_bool(&w, "sd_ready", strcmp(med.sd_state, "ready") == 0);
         pex_jw_int(&w, "sd_free", (int64_t)med.sd_free);
         pex_jw_int(&w, "sd_total", (int64_t)med.sd_total);
+        pex_jw_bool(&w, "psram_ok", pi.present != 0u);
+        pex_jw_int(&w, "psram_free", (int64_t)pi.free);
+        pex_jw_int(&w, "psram_total", (int64_t)pi.size);
+        pex_jw_int(&w, "psram_cache_count", (int64_t)pi.cache_count);
+        pex_jw_int(&w, "psram_cache_bytes", (int64_t)pi.cache_bytes);
         pex_jw_end(&w);
         return pex_jw_finish(&w);
+    }
+
+    if (strcmp(act, "cache_list") == 0) {
+        pex_psram_info_t pi;
+        memset(&pi, 0, sizeof pi);
+        if (pex_avail(pex_psram_info)) { (void)pex_psram_info(&pi); }
+        pex_jw_t w;
+        pex_jw_init(&w, reply, cap);
+        pex_jw_obj(&w, NULL);
+        pex_jw_bool(&w, "present", pi.present != 0u);
+        pex_jw_int(&w, "size", (int64_t)pi.size);
+        pex_jw_int(&w, "free", (int64_t)pi.free);
+        pex_jw_arr(&w, "entries");
+        if (pi.present && pex_avail(pex_psram_cache_list)) {
+            pex_psram_cache_info_t ci;
+            char pbuf[80], sha[65], crcs[16];
+            for (uint32_t i = 0; i < 16u; i++) {
+                if (pex_psram_cache_list(i, &ci) != PEX_OK) { break; }
+                pex_snprintf(pbuf, sizeof pbuf, "psram:/%s", ci.name);
+                sha256_to_hex(ci.sha256, sha);
+                pex_snprintf(crcs, sizeof crcs, "0x%08x", (unsigned)ci.crc32);
+                pex_jw_obj(&w, NULL);
+                pex_jw_str(&w, "name", ci.name);
+                pex_jw_str(&w, "path", pbuf);
+                pex_jw_str(&w, "target", ci.target);
+                pex_jw_int(&w, "size", (int64_t)ci.size);
+                pex_jw_str(&w, "sha256", sha);
+                pex_jw_str(&w, "crc32", crcs);
+                pex_jw_bool(&w, "pinned", (ci.flags & PEX_PSRAM_CACHE_PINNED) != 0u);
+                pex_jw_int(&w, "use_count", (int64_t)ci.use_count);
+                pex_jw_end(&w);
+            }
+        }
+        pex_jw_end(&w);
+        pex_jw_end(&w);
+        return pex_jw_finish(&w);
+    }
+
+    if (strcmp(act, "cache_delete") == 0) {
+        if (!pex_avail(pex_psram_cache_delete)) {
+            return reply_err(reply, cap, PEX_ENOTSUP, "PSRAM cache API unavailable");
+        }
+        char cname[64] = "";
+        if (!pex_json_str(params, "name", cname, sizeof cname) || !cname[0]) {
+            return reply_err(reply, cap, PEX_EINVAL, "need name");
+        }
+        int rc = pex_psram_cache_delete(cname);
+        if (rc < 0) { return reply_err(reply, cap, rc, "cache delete failed"); }
+        pex_snprintf(reply, cap, "{\"deleted\":true,\"name\":\"%s\"}", cname);
+        return (int)strlen(reply);
+    }
+
+    if (strcmp(act, "cache_pin") == 0) {
+        if (!pex_avail(pex_psram_cache_pin)) {
+            return reply_err(reply, cap, PEX_ENOTSUP, "PSRAM cache API unavailable");
+        }
+        char cname[64] = "";
+        int pinned = 1;
+        if (!pex_json_str(params, "name", cname, sizeof cname) || !cname[0]) {
+            return reply_err(reply, cap, PEX_EINVAL, "need name");
+        }
+        pex_json_bool(params, "pinned", &pinned);
+        int rc = pex_psram_cache_pin(cname, pinned);
+        if (rc < 0) { return reply_err(reply, cap, rc, "cache pin failed"); }
+        pex_snprintf(reply, cap, "{\"pinned\":%s,\"name\":\"%s\"}", pinned ? "true" : "false", cname);
+        return (int)strlen(reply);
+    }
+
+    char cache_name[64] = "";
+    int is_cache_flash = (strcmp(act, "cache_flash") == 0);
+    if (is_cache_flash) {
+        if (!pex_avail(pex_psram_cache_stat)) {
+            return reply_err(reply, cap, PEX_ENOTSUP, "PSRAM cache API unavailable");
+        }
+        if (!pex_json_str(params, "name", cache_name, sizeof cache_name) || !cache_name[0]) {
+            return reply_err(reply, cap, PEX_EINVAL, "need cached image name");
+        }
+        pex_psram_cache_info_t ci;
+        int rc = pex_psram_cache_stat(cache_name, &ci);
+        if (rc < 0) { return reply_err(reply, cap, rc, "cached image not found in PSRAM"); }
+        char bk_hint[32] = "";
+        if ((!pex_json_str(params, "backend", bk_hint, sizeof bk_hint) || !bk_hint[0]) && ci.target[0]) {
+            (void)select_backend(ci.target, 1, 1);
+        }
     }
 
     char bk[32] = "";
@@ -478,10 +585,14 @@ static int op_flash(void *arg, const char *params, char *reply, size_t cap) {
         return pex_bus_call("rl78.flash", params, reply, cap);
     }
 
-    if (strcmp(act, "start") == 0) {
+    if (strcmp(act, "start") == 0 || is_cache_flash) {
         char path[128] = "";
-        if (!pex_json_str(params, "path", path, sizeof path) || !path[0]) {
-            return reply_err(reply, cap, PEX_EINVAL, "need path (sd:/...tar or lfs:/...tar)");
+        if (is_cache_flash) {
+            pex_snprintf(path, sizeof path, "psram:/%s", cache_name);
+        } else if (pex_json_str(params, "cache", cache_name, sizeof cache_name) && cache_name[0]) {
+            pex_snprintf(path, sizeof path, "psram:/%s", cache_name);
+        } else if (!pex_json_str(params, "path", path, sizeof path) || !path[0]) {
+            return reply_err(reply, cap, PEX_EINVAL, "need path (psram:/..., sd:/..., or lfs:/...)");
         }
         if (ends_with(path, ".tar")) {
             char jp[256];
@@ -853,6 +964,23 @@ int mcu_cmd_rtt_read(uint32_t ch, void *out, uint32_t cap) {
                                             ch, (uint32_t)(uintptr_t)out, cap, 0u);
 }
 PEX_EXPORT(mcu_cmd_rtt_read);
+
+int mcu_cmd_flash_cached(const char *cache_name, const char *backend) {
+    if (!cache_name || !cache_name[0]) { return PEX_EINVAL; }
+    char jp[256];
+    char rbuf[256];
+    pex_jw_t w;
+    pex_jw_init(&w, jp, sizeof jp);
+    pex_jw_obj(&w, NULL);
+    pex_jw_str(&w, "action", "cache_flash");
+    pex_jw_str(&w, "name", cache_name);
+    if (backend && backend[0]) { pex_jw_str(&w, "backend", backend); }
+    pex_jw_end(&w);
+    if (pex_jw_finish(&w) < 0) { return PEX_ENOSPC; }
+    int rc = op_flash(NULL, jp, rbuf, sizeof rbuf);
+    return (rc < 0) ? rc : PEX_OK;
+}
+PEX_EXPORT(mcu_cmd_flash_cached);
 
 /* ---- PEX Lifecycle -------------------------------------------------------- */
 static void stop_all(void) {

@@ -38,4 +38,9 @@ int mcu_cmd_i2c_xfer(uint32_t sda_scl_addr, const uint8_t *tx, uint32_t tx_len,
 int mcu_cmd_rtt_write(uint32_t ch, const void *data, uint32_t len);
 int mcu_cmd_rtt_read(uint32_t ch, void *out, uint32_t cap);
 
+/* Trigger an autonomous flash from a PSRAM-cached image (psram:/<cache_name>).
+ * If backend is NULL/empty, auto-selects from the cached entry's target metadata
+ * or the currently active backend. Designed for standalone/GPIO-button triggers. */
+int mcu_cmd_flash_cached(const char *cache_name, const char *backend);
+
 #endif

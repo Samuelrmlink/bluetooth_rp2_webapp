@@ -9,6 +9,8 @@ PEX_WEAK_IMPORT(pex_pio_put);
 PEX_WEAK_IMPORT(pex_pio_get);
 PEX_WEAK_IMPORT(pex_pio_levels);
 PEX_WEAK_IMPORT(pex_pio_release);
+PEX_WEAK_IMPORT(pex_pio_dma_tx);
+PEX_WEAK_IMPORT(pex_pio_dma_idle);
 PEX_WEAK_IMPORT(pex_board_cpu_hz);
 PEX_WEAK_IMPORT(pex_gpio_claim);
 PEX_WEAK_IMPORT(pex_gpio_release);
@@ -16,31 +18,59 @@ PEX_WEAK_IMPORT(pex_gpio_dir);
 PEX_WEAK_IMPORT(pex_gpio_put);
 PEX_WEAK_IMPORT(pex_gpio_delay_ns);
 
+#ifdef PEX_HOST_SIDE
+__attribute__((weak)) int pex_pio_dma_tx(int handle, const uint32_t *src, uint32_t nwords) {
+    (void)handle; (void)src; (void)nwords; return PEX_ENOTSUP;
+}
+__attribute__((weak)) int pex_pio_dma_idle(int handle) {
+    (void)handle; return PEX_ENOTSUP;
+}
+#endif
+
 /*
- * 14-word PIO SWD transceiver (.side_set 1 on SWCLK; out/set/in on SWDIO):
- *   0: pull block       side 0
- *   1: out x, 8         side 0      ; X = nbits - 1
- *   2: out y, 1         side 0      ; Y = 1 write, 0 read
- *   3: jmp !y, 9        side 0
- *   4: set pindirs, 1   side 0      ; write path
- *   5: pull block       side 0
- *   6: out pins, 1      side 0 [1]
- *   7: jmp x--, 6       side 1 [1]
- *   8: jmp 0            side 0
- *   9: set pindirs, 0   side 0      ; read path
- *  10: nop              side 0 [1]
- *  11: in pins, 1       side 0
- *  12: jmp x--, 10      side 1 [1]
- *  13: push block       side 0
+ * 21-word PIO SWD transceiver (.side_set 1 on SWCLK; out/set/in on SWDIO, shift_right=1):
+ *   Normal read:   word0 = (nbits - 1)                               -> pushes RX word
+ *   Normal write:  word0 = (nbits - 1) | (1 << 8), word1 = tx
+ *   Bulk SWD wr:   word0 = 7 | (3 << 8) | (req << 10), word1 = data  (8-bit req + 5-clk float + 32-bit data)
+ *                  word2 = 4 | (1 << 8), word3 = parity & 1          (1-bit parity + 4 idle zeros)
+ *
+ *   0: pull block         side 0      ; pull cmd word
+ *   1: out x, 8           side 0      ; X = nbits - 1 (bulk: 7)
+ *   2: out y, 1           side 0      ; bit 8: 0 = read (Y=0), 1 = write or bulk
+ *   3: jmp !y, 15         side 0      ; -> input path (Y=0 -> pushes RX)
+ *   4: out y, 1           side 0      ; bit 9: 0 = normal write (Y=0), 1 = bulk req+float+data (Y=1)
+ *   5: set pindirs, 1     side 0      ; SWDIO = output
+ *   6: jmp !y, 10         side 0      ; Y==0 -> pull TX word at 10
+ *   7: jmp 11             side 0      ; Y==1 -> shift 8-bit req inline from OSR[17:10]
+ *   8: set x, 31          side 0      ; [entry from 19 after 5-clk float, Y=0] 32 data bits
+ *   9: jmp 5              side 0      ; -> set pindirs,1 -> jmp !y,10 -> pull data -> write 32 bits
+ *  10: pull block         side 0      ; pull TX word (normal write, or bulk 32-bit data)
+ *  11: out pins, 1        side 0 [1]  ; write loop: SWCLK=0 (2 cyc)
+ *  12: jmp x--, 11        side 1 [1]  ; SWCLK=1 (2 cyc), X+1 bits (4 PIO cyc/bit)
+ *  13: jmp !y, 0          side 0      ; Y==0 -> done (normal write or bulk 32-bit data)
+ *  14: set x, 4           side 0      ; Y==1 -> 5 float clocks (1 Trn + 3 ACK + 1 Trn)
+ *  15: set pindirs, 0     side 0      ; input path (Y=0: read+push; Y=1: float no-push)
+ *  16: nop                side 0 [1]  ; SWCLK=0 (2 cyc)
+ *  17: in pins, 1         side 0      ; SWCLK=0 (3rd cyc low, sample SWDIO)
+ *  18: jmp x--, 16        side 1 [1]  ; SWCLK=1 (2 cyc), X+1 bits (5 PIO cyc/bit)
+ *  19: jmp y--, 8         side 0      ; Y==1 -> Y=0, jump to 8 (no push); Y==0 -> fall through
+ *  20: push block         side 0      ; normal read -> push ISR, wraps to 0
  *
  * pio_res_program() relocates JMP targets (w & 0xe000 == 0) automatically.
  */
-static const uint16_t SWD_PIO_PROG[14] = {
-    0x80a0, 0x6028, 0x6041, 0x0069,
-    0xe081, 0x80a0, 0x6101, 0x1146,
-    0x0000, 0xe080, 0xa142, 0x4001,
-    0x114a, 0x8020,
+static const uint16_t SWD_PIO_PROG[21] = {
+    0x80a0, 0x6028, 0x6041, 0x006f,
+    0x6041, 0xe081, 0x006a, 0x000b,
+    0xe03f, 0x0005, 0x80a0, 0x6101,
+    0x114b, 0x0060, 0xe024, 0xe080,
+    0xa142, 0x4001, 0x1150, 0x0088,
+    0x8020,
 };
+
+#define SWD_PIO_BURST_WORDS_PER_XFER 4u
+#define SWD_PIO_DMA_MAX_XFERS        64u
+/* Static RW/BSS DMA bounce buffer (1024 B): pio_dma_tx requires src inside module rw..rw_end. */
+static uint32_t s_dma_buf[SWD_PIO_DMA_MAX_XFERS * SWD_PIO_BURST_WORDS_PER_XFER];
 
 static int s_handle = -1;
 static swd_phy_cfg_t s_cfg;
@@ -256,6 +286,80 @@ static int pio_write_noack(uint8_t req, uint32_t data) {
     return pio_transfer_core(req, &data, NULL, 0);
 }
 
+static int pio_wait_dma_idle(void) {
+    uint32_t t0 = pex_ms();
+    for (uint32_t i = 0; i < 10000000u; i++) {
+        int idle = pex_pio_dma_idle(s_handle);
+        if (idle < 0) { return idle; }
+        if (idle == 1) { return PEX_OK; }
+        if ((i & 0xFFu) == 0xFFu && (uint32_t)(pex_ms() - t0) > 2000u) {
+            return PEX_EIO;
+        }
+    }
+    return PEX_EIO;
+}
+
+static int pio_wait_tx_empty(void) {
+    if (!pex_avail(pex_pio_levels)) { return PEX_OK; }
+    uint32_t t0 = pex_ms();
+    for (uint32_t i = 0; i < 10000000u; i++) {
+        uint32_t tx = 0;
+        int rc = pex_pio_levels(s_handle, &tx, NULL);
+        if (rc < 0) { return rc; }
+        if (tx == 0u) { return PEX_OK; }
+        if ((i & 0xFFu) == 0xFFu && (uint32_t)(pex_ms() - t0) > 2000u) {
+            return PEX_EIO;
+        }
+    }
+    return PEX_EIO;
+}
+
+static int pio_write_burst(uint8_t req, const uint32_t *words, uint32_t nwords) {
+    if (s_handle < 0) { return PEX_ESTATE; }
+    if (nwords == 0u) { return PEX_OK; }
+    if (!words) { return PEX_EINVAL; }
+    if (!pex_avail(pex_pio_dma_tx) || !pex_avail(pex_pio_dma_idle)) {
+        return PEX_ENOTSUP;
+    }
+
+    const uint32_t hdr_word = 7u | (3u << 8) | ((uint32_t)req << 10);
+    const uint32_t par_cmd  = 4u | (1u << 8);
+
+    uint32_t done = 0;
+    while (done < nwords) {
+        uint32_t batch = nwords - done;
+        if (batch > SWD_PIO_DMA_MAX_XFERS) { batch = SWD_PIO_DMA_MAX_XFERS; }
+        uint32_t *dst = s_dma_buf;
+        for (uint32_t i = 0; i < batch; i++) {
+            uint32_t v = words[done + i];
+            dst[0] = hdr_word;
+            dst[1] = v;
+            dst[2] = par_cmd;
+            dst[3] = (uint32_t)swd_parity32(v);
+            dst += SWD_PIO_BURST_WORDS_PER_XFER;
+        }
+        int rc = pex_pio_dma_tx(s_handle, s_dma_buf, batch * SWD_PIO_BURST_WORDS_PER_XFER);
+        if (rc < 0) { return rc; }
+        rc = pio_wait_dma_idle();
+        if (rc < 0) { return rc; }
+        done += batch;
+    }
+
+    /* Wait for TX FIFO to drain, then push 8 trailing idle zero clocks and wait
+     * for them to enter OSR and clock out onto SWCLK/SWDIO before DP_CTRL_STAT read. */
+    int rc = pio_wait_tx_empty();
+    if (rc < 0) { return rc; }
+    rc = pio_shift_out(0u, 8);
+    if (rc < 0) { return rc; }
+    rc = pio_wait_tx_empty();
+    if (rc < 0) { return rc; }
+    if (pex_avail(pex_gpio_delay_ns)) {
+        uint32_t khz = s_cfg.freq_khz ? s_cfg.freq_khz : 1000u;
+        pex_gpio_delay_ns(10000000u / khz);
+    }
+    return PEX_OK;
+}
+
 static int pio_set_nreset(int asserted) {
     if (s_handle < 0) { return PEX_ESTATE; }
     if (s_cfg.nreset_pin < 0) { return PEX_ENOTSUP; }
@@ -288,6 +392,7 @@ const swd_phy_ops_t swd_phy_pio = {
     .swd_seq = pio_seq,
     .transfer = pio_transfer,
     .write_noack = pio_write_noack,
+    .write_burst = pio_write_burst,
     .set_nreset = pio_set_nreset,
     .cold_plug = pio_cold_plug,
 };

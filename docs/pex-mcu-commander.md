@@ -6,7 +6,7 @@
 
 - **Backend Module Launcher (`bus` 1.1)**: Uses `pex_bus_mod_launch` / `pex_bus_mod_stop` / `pex_bus_mod_state` to auto-start any installed target driver PEX module on demand (stopping competing SWD drivers so SWD pins and `swd.*` bus ops never conflict).
 - **Capability Normalization**: Abstracts differences across MCUs (flash base/size, RAM bounds for RTT, DCI support, LittleFS support, BLE OTA, RISC-V cores, and silicon GPIO register layouts).
-- **SD / LittleFS `.tar` & `.bin` Flashing**: Flashes `.tar` provisioning bundles or raw `.bin` files from `sd:/` (when mounted) or `lfs:/`, delegating to `swd.job` or `mcumgr.upload`.
+- **SD / LittleFS / PSRAM Cache `.tar` & `.bin` Flashing**: Flashes `.tar` provisioning bundles or raw `.bin` files from `psram:/` (when external PSRAM is populated), `sd:/` (when mounted), or `lfs:/`, delegating to `swd.job`, `rl78.flash`, or `mcumgr.upload`. Also supports listing, pinning, deleting, and flashing PSRAM-cached images by name (auto-selecting the target backend from cache metadata) plus the `mcu_cmd_flash_cached()` C `PEX_EXPORT` for standalone GPIO-button triggers (see [pex-psram.md](pex-psram.md)).
 - **Target MCU as Main-MCU Hardware Extension (GPIO / SPI / I2C)**:
   - **WebSocket integration**: Existing BTGW I/O ops (`gpio.set`, `gpio.get`, `spi.xfer`, `i2c.scan`, `i2c.xfer`) accept `"target": "mcu"` (or a family/backend name such as `"efr32mg24"` / `"rp2350"`) and delegate seamlessly to `mcu.io`.
   - **C `PEX_EXPORT` ABI (`mcu_commander.h`)**: Sibling PEX modules or Lua scripts running on BTGW can call `mcu_cmd_select`, `mcu_cmd_mem_read32/write32`, `mcu_cmd_gpio_*`, `mcu_cmd_spi_xfer`, `mcu_cmd_i2c_xfer`, and `mcu_cmd_rtt_*` directly.
@@ -24,7 +24,7 @@
 |---|---|---|
 | `mcu.backends` | `{}` | Lists known target backends, install/run state, capabilities, and SD/LFS media status. |
 | `mcu.target` | `select`, `connect`, `disconnect`, `status`, `caps`, `halt`, `resume`, `reset`, `stop` | Auto-launches installed backend modules and controls target execution. |
-| `mcu.flash` | `start` (`path`: `sd:/...tar` or `lfs:/...tar` or `.bin`), `status`, `abort`, `media` | Unified flashing across SWD `.tar`/`.bin` and BLE MCUmgr OTA. |
+| `mcu.flash` | `start` (`path`: `psram:/...`, `sd:/...`, or `lfs:/...`, or `cache`: `<name>`), `cache_list`, `cache_flash`, `cache_delete`, `cache_pin`, `status`, `abort`, `media` | Unified flashing across SWD `.tar`/`.bin`, RL78, and BLE MCUmgr OTA, plus PSRAM cache management. |
 | `mcu.mem` | `read32`, `write32`, `read`, `write` | Standardized target memory inspection and poking. |
 | `mcu.io` | `kind`: `gpio` (`set`/`get`/`dir`/`pulls`), `spi` (`xfer`), `i2c` (`scan`/`xfer`) | Unified target GPIO (`PA07`, `GP17`, or index), SPI master, and I2C master. |
 | `mcu.rtt` | `start`, `stop`, `status`, `write`, `read` | Standardized SEGGER RTT session with automatic target RAM scan bounds. |

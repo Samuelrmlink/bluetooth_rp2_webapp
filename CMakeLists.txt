@@ -130,6 +130,8 @@ add_executable(btgw
     src/fs/fs_job.c
     src/fs/fs_watch.c
     src/fs/fs_ops.c
+    src/mem/psram.c
+    src/mem/psram_ops.c
     src/ota/crc32.c
     src/util/inflate.c
     src/fs/littlefs/lfs.c
@@ -141,6 +143,10 @@ add_executable(btgw
     src/util/stackmark.c
     src/launch.c
 )
+
+if(NOT CONFIG_PROTO_ANKER_CRYPTO AND NOT CONFIG_OTA AND NOT CONFIG_OTA_RP2040)
+    target_sources(btgw PRIVATE src/crypto/sha256.c)
+endif()
 
 # The pre-PEX filesystem move (fs_migrate.h). Off unless a defconfig asks.
 # One boot per old board, so size over speed.
@@ -534,7 +540,7 @@ endif()
 # the gateway's groups and ops in src/pex/, pexlua when there is Lua.
 if(CONFIG_PEX)
     include(${CMAKE_CURRENT_LIST_DIR}/pex/runtime/pex_runtime.cmake)
-    set(_pex_groups sys board bus fs net bt pio ui)
+    set(_pex_groups sys board bus fs net bt pio ui psram)
     if(CONFIG_IO_PINS)
         list(APPEND _pex_groups gpio)
     endif()
@@ -547,7 +553,7 @@ if(CONFIG_PEX)
     pex_runtime_add(btgw GROUPS ${_pex_groups} NO_PICO_PORT SIG_UECC)
     target_sources(btgw PRIVATE ${CMAKE_CURRENT_LIST_DIR}/pex/runtime/port/pico/pex_port_pico.c
         src/pex/pex_gw.c src/pex/pex_gw_sys.c src/pex/pex_gw_bus.c src/pex/pex_gw_fs.c src/pex/pex_gw_xip.c
-        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c)
+        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_gw_psram.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c)
     if(CONFIG_IO_PINS)
         target_sources(btgw PRIVATE src/pex/pex_gw_gpio.c)
         set_property(SOURCE src/pex/pex_gw_gpio.c APPEND PROPERTY COMPILE_OPTIONS -Os)
@@ -576,7 +582,8 @@ if(CONFIG_PEX)
     # micro-ecc: the OTA key checks module signatures (spec 10).
     target_include_directories(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc)
     set_property(SOURCE src/pex/pex_gw.c src/pex/pex_gw_sys.c src/pex/pex_gw_bus.c src/pex/pex_gw_fs.c src/pex/pex_gw_xip.c
-        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c
+        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_gw_psram.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c
+        src/mem/psram.c src/mem/psram_ops.c
         src/pex/pex_gw_net.c src/pex/pex_gw_bt.c src/pex/pex_scan_sched.c src/pex/pex_gw_classic.c src/pex/pex_gw_lua.c APPEND PROPERTY COMPILE_OPTIONS -Os)
     # Paying for PEX (~38 KB) in the 864 KiB slot, measured on the SD build
     # (2026-10-21; it had ~8 KB left): code that is not on a hot path goes

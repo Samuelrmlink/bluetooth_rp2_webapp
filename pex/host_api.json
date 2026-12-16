@@ -1934,6 +1934,109 @@
           "doc": "clock nbits (1..32) LSB-first on clk_pin/io_pin; drive_io nonzero shifts tx out, zero samples io_pin into *rx"
         }
       ]
+    },
+    {
+      "name": "psram",
+      "id": 19,
+      "major": 1,
+      "minor": 0,
+      "doc": "external QSPI PSRAM dynamic allocator (owner-tracked, freed on module unload) and system-wide named content-addressed cache (survives module reloads; LRU-evicts unpinned entries under pressure). Safe on boards without PSRAM: pex_psram_info() reports present=0 and allocations/cache calls return NULL or PEX_ENOTSUP. Import weak and check pex_has(PEX_GROUP_PSRAM).",
+      "types": [
+        "#define PEX_PSRAM_CACHE_PINNED (1u << 0)",
+        "typedef struct {",
+        "    uint8_t  present;",
+        "    int8_t   cs_pin;",
+        "    uint16_t cache_count;",
+        "    uint32_t size;",
+        "    uint32_t used;",
+        "    uint32_t free;",
+        "    uint32_t largest_free;",
+        "    uint32_t cache_bytes;",
+        "} pex_psram_info_t;",
+        "typedef struct {",
+        "    char     name[64];",
+        "    char     target[24];",
+        "    uint8_t  sha256[32];",
+        "    uint32_t crc32;",
+        "    uint32_t size;",
+        "    uint32_t flags;",
+        "    uint32_t created_ms;",
+        "    uint32_t last_used_ms;",
+        "    uint32_t use_count;",
+        "} pex_psram_cache_info_t;"
+      ],
+      "functions": [
+        {
+          "name": "pex_psram_info",
+          "proto": "int pex_psram_info(pex_psram_info_t *out)",
+          "doc": "query PSRAM hardware presence, size, free space, largest contiguous free block, and cache usage"
+        },
+        {
+          "name": "pex_psram_alloc",
+          "proto": "void *pex_psram_alloc(size_t n)",
+          "doc": "allocate n bytes from external PSRAM tagged to the calling module (auto-freed on unload); NULL if absent or OOM"
+        },
+        {
+          "name": "pex_psram_free",
+          "proto": "void pex_psram_free(void *p)",
+          "doc": "free a block previously returned by pex_psram_alloc()"
+        },
+        {
+          "name": "pex_psram_cache_begin",
+          "proto": "int pex_psram_cache_begin(const char *name, const char *target, uint32_t size, uint32_t flags)",
+          "doc": "start streaming a named blob into the system PSRAM cache (evicts unpinned LRU entries if needed); returns handle >= 0 or PEX_E*"
+        },
+        {
+          "name": "pex_psram_cache_write",
+          "proto": "int pex_psram_cache_write(int handle, const void *src, uint32_t len)",
+          "doc": "append bytes to an open cache write handle while incrementally computing SHA-256 and CRC32"
+        },
+        {
+          "name": "pex_psram_cache_commit",
+          "proto": "int pex_psram_cache_commit(int handle, const uint8_t *expect_sha256)",
+          "doc": "finalize SHA-256/CRC32, verify optional 32-byte expect_sha256 (PEX_ECRC on mismatch), and publish entry atomically"
+        },
+        {
+          "name": "pex_psram_cache_abort",
+          "proto": "void pex_psram_cache_abort(int handle)",
+          "doc": "abort an uncommitted cache write and free its PSRAM storage"
+        },
+        {
+          "name": "pex_psram_cache_stat",
+          "proto": "int pex_psram_cache_stat(const char *name, pex_psram_cache_info_t *out)",
+          "doc": "look up metadata for a committed cache entry by name"
+        },
+        {
+          "name": "pex_psram_cache_find_sha256",
+          "proto": "int pex_psram_cache_find_sha256(const uint8_t sha256[32], pex_psram_cache_info_t *out)",
+          "doc": "look up a committed cache entry by its 32-byte SHA-256 digest (for deduplication)"
+        },
+        {
+          "name": "pex_psram_cache_map",
+          "proto": "const void *pex_psram_cache_map(const char *name, uint32_t *size_out)",
+          "doc": "return a direct zero-copy read pointer into XIP-mapped PSRAM for a committed entry (updates LRU timestamp and use_count)"
+        },
+        {
+          "name": "pex_psram_cache_read",
+          "proto": "int pex_psram_cache_read(const char *name, uint32_t off, void *dst, uint32_t len)",
+          "doc": "bounds-checked copy of len bytes starting at off from a committed cache entry"
+        },
+        {
+          "name": "pex_psram_cache_list",
+          "proto": "int pex_psram_cache_list(uint32_t idx, pex_psram_cache_info_t *out)",
+          "doc": "enumerate committed cache entries by 0-based index; returns PEX_ENOENT past the end"
+        },
+        {
+          "name": "pex_psram_cache_delete",
+          "proto": "int pex_psram_cache_delete(const char *name)",
+          "doc": "delete a named cache entry and return its storage to the PSRAM heap"
+        },
+        {
+          "name": "pex_psram_cache_pin",
+          "proto": "int pex_psram_cache_pin(const char *name, int pinned)",
+          "doc": "set or clear PEX_PSRAM_CACHE_PINNED to protect an entry from LRU eviction"
+        }
+      ]
     }
   ]
 }

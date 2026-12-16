@@ -121,6 +121,7 @@ static void on_unload(pex_mod_t *m) {
 #if CONFIG_IO_PINS
     pex_gw_gpio_unload(m);
 #endif
+    pex_gw_psram_unload(m);
     pex_gw_ui_release(m);
 }
 
@@ -259,6 +260,7 @@ bool pex_gw_ensure(void) {
 #if CONFIG_IO_PINS
     pex_register_group(&pex_group_gpio);
 #endif
+    pex_register_group(&pex_group_psram);
     pex_register_group(&pex_group_bus);
     pex_register_group(&pex_group_fs);
 #if CONFIG_NET_HTTP_CLIENT

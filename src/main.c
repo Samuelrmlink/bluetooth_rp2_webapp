@@ -32,6 +32,7 @@
 #include "fs/fs.h"
 #include "fs/fs_migrate.h"
 #include "fs/fs_watch.h"
+#include "mem/psram.h"
 #include "config/config.h"
 #include "net/http.h"
 #include "net/peer_fwd.h"
@@ -168,6 +169,7 @@ int main(void) {
         fs_migrate_boot();
         cfg_load();
     }
+    psram_init();
 #if defined(BTGW_ROLE_CON) && !defined(BTGW_ROLE_NET)
     /* Simulator image. A station that never associates holds the controller
      * off for 60 s (wifi_bt_hold). Mode off releases it. The bench image

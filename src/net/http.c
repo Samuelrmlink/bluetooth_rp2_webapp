@@ -17,6 +17,7 @@
 #include "lwip/netif.h"
 #include "lwip/stats.h"
 #include "fs/fs.h"
+#include "mem/psram.h"
 #include "net/ws.h"
 #include "net/ws_link.h"
 #include "api/api.h"
@@ -134,6 +135,12 @@ typedef struct {
     uint32_t pex_acked_ahead;
     size_t pex_got;
 #endif
+    /* raw binary HTTP upload straight into the system PSRAM cache (POST /api/psram/cache) */
+    bool taking_psram_cache;
+    bool psram_has_sha;
+    int8_t psram_h;
+    char psram_name[PSRAM_CACHE_NAME_MAX];
+    uint8_t psram_expect_sha[32];
 } http_conn_t;
 
 static http_conn_t conns[HTTP_CONNS];
@@ -231,6 +238,10 @@ static void conn_cleanup(http_conn_t *c) {
             fs_delete(c->fs_name);
         }
     }
+    if (c->taking_psram_cache) {
+        psram_cache_abort(c->psram_h);
+        c->taking_psram_cache = false;
+    }
     if (c->sending_file) {
         fs_end_read(c->file_h);
     }
@@ -270,6 +281,42 @@ static void conn_reset(http_conn_t *c) {
     c->file_h = -1;
     c->epoch = conn_epoch_next++;
     if (conn_epoch_next == 0) conn_epoch_next = 1;
+}
+
+static bool psram_qparam(const char *path, const char *key, char *out, size_t cap) {
+    if (!path || !key || !out || cap == 0) { return false; }
+    const char *q = strchr(path, '?');
+    if (!q) { return false; }
+    q++;
+    size_t klen = strlen(key);
+    while (*q && *q != '#') {
+        const char *amp = strpbrk(q, "&#");
+        size_t seg = amp ? (size_t)(amp - q) : strlen(q);
+        if (seg > klen && strncmp(q, key, klen) == 0 && q[klen] == '=') {
+            const char *v = q + klen + 1;
+            size_t vlen = seg - klen - 1;
+            size_t o = 0;
+            for (size_t i = 0; i < vlen && o + 1 < cap; i++) {
+                if (v[i] == '%' && i + 2 < vlen) {
+                    int h = 0, l = 0;
+                    char c1 = v[i + 1], c2 = v[i + 2];
+                    h = (c1 >= '0' && c1 <= '9') ? c1 - '0' : (c1 >= 'a' && c1 <= 'f') ? c1 - 'a' + 10 : (c1 >= 'A' && c1 <= 'F') ? c1 - 'A' + 10 : -1;
+                    l = (c2 >= '0' && c2 <= '9') ? c2 - '0' : (c2 >= 'a' && c2 <= 'f') ? c2 - 'a' + 10 : (c2 >= 'A' && c2 <= 'F') ? c2 - 'A' + 10 : -1;
+                    if (h >= 0 && l >= 0) {
+                        out[o++] = (char)((h << 4) | l);
+                        i += 2;
+                        continue;
+                    }
+                }
+                out[o++] = v[i];
+            }
+            out[o] = '\0';
+            return true;
+        }
+        if (!amp || *amp == '#') { break; }
+        q = amp + 1;
+    }
+    return false;
 }
 
 static bool conn_held(const http_conn_t *c) {
@@ -2335,6 +2382,51 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             return e;
         }
 #endif
+        if (strcmp(method, "POST") == 0 && path_is(path, "/api/psram/cache")) {
+            if (!psram_available()) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 503, "application/json",
+                                  "{\"ok\":false,\"present\":false,\"error\":\"no psram\"}");
+            }
+            char cname[PSRAM_CACHE_NAME_MAX] = "";
+            char ctarget[PSRAM_CACHE_TARGET_MAX] = "";
+            char csha[72] = "";
+            char cpin[8] = "";
+            if (!psram_qparam(path, "name", cname, sizeof cname) || !cname[0] || c->content_len == 0) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 400, "application/json",
+                                  "{\"ok\":false,\"error\":\"need name query param and Content-Length\"}");
+            }
+            (void)psram_qparam(path, "target", ctarget, sizeof ctarget);
+            c->psram_has_sha = false;
+            if (psram_qparam(path, "sha256", csha, sizeof csha) && csha[0]) {
+                if (!psram_parse_sha256_hex(csha, c->psram_expect_sha)) {
+                    pbuf_free(p);
+                    conn_drop(tpcb);
+                    return http_reply(tpcb, 400, "application/json",
+                                      "{\"ok\":false,\"error\":\"invalid sha256\"}");
+                }
+                c->psram_has_sha = true;
+            }
+            uint32_t flags = 0u;
+            if (psram_qparam(path, "pin", cpin, sizeof cpin) && (cpin[0] == '1' || cpin[0] == 't' || cpin[0] == 'T')) {
+                flags |= PSRAM_CACHE_FLAG_PINNED;
+            }
+            int h = psram_cache_begin(cname, ctarget, (uint32_t)c->content_len, flags);
+            if (h < 0) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                int code = (h == PSRAM_ENOMEM || h == PSRAM_ENOSPC) ? 507 : 400;
+                snprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"rc\":%d,\"error\":\"psram cache begin failed\"}", h);
+                return http_reply(tpcb, code, "application/json", json_buf);
+            }
+            c->taking_psram_cache = true;
+            c->psram_h = (int8_t)h;
+            snprintf(c->psram_name, sizeof(c->psram_name), "%s", cname);
+            c->body_got = 0;
+        } else {
         bool want_fs_put = strcmp(method, "PUT") == 0 && strncmp(path, "/api/fs/", 8) == 0;
         bool want_post_body = c->content_len > 0 && !want_fs_put &&
                               (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 ||
@@ -2418,6 +2510,63 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             }
             return derr;
         }
+        }
+    }
+
+    if (c->taking_psram_cache) {
+        while (offset < p->tot_len && c->body_got < c->content_len) {
+            size_t room = c->content_len - c->body_got;
+            if (room > sizeof(file_chunk)) {
+                room = sizeof(file_chunk);
+            }
+            uint16_t chunk = pbuf_copy_partial(p, file_chunk, (uint16_t)room, (uint16_t)offset);
+            if (!chunk) {
+                break;
+            }
+            int w = psram_cache_write(c->psram_h, file_chunk, chunk);
+            if (w < 0) {
+                pbuf_free(p);
+                psram_cache_abort(c->psram_h);
+                c->taking_psram_cache = false;
+                conn_drop(tpcb);
+                return http_reply(tpcb, 500, "application/json", "{\"ok\":false,\"error\":\"psram write failed\"}");
+            }
+            c->body_got += chunk;
+            offset += chunk;
+        }
+        pbuf_free(p);
+        if (c->body_got >= c->content_len) {
+            int h = c->psram_h;
+            const uint8_t *exp = c->psram_has_sha ? c->psram_expect_sha : NULL;
+            char cname[PSRAM_CACHE_NAME_MAX];
+            memcpy(cname, c->psram_name, sizeof cname);
+            c->taking_psram_cache = false;
+            int crc = psram_cache_commit(h, exp);
+            conn_drop(tpcb);
+            if (crc < 0) {
+                int code = (crc == PSRAM_ECRC) ? 400 : 500;
+                snprintf(json_buf, sizeof(json_buf),
+                         "{\"ok\":false,\"rc\":%d,\"error\":\"%s\"}",
+                         crc, (crc == PSRAM_ECRC) ? "sha256 mismatch" : "psram commit failed");
+                return http_reply(tpcb, code, "application/json", json_buf);
+            }
+            psram_cache_info_t ci;
+            char sha[65] = "";
+            char esc[PSRAM_CACHE_NAME_MAX * 2 + 4];
+            api_json_escape(esc, sizeof esc, cname);
+            if (psram_cache_stat(cname, &ci) == PSRAM_OK) {
+                psram_sha256_hex(ci.sha256, sha);
+                snprintf(json_buf, sizeof(json_buf),
+                         "{\"ok\":true,\"name\":\"%s\",\"path\":\"psram:/%s\",\"size\":%lu,"
+                         "\"sha256\":\"%s\",\"crc32\":\"0x%08lx\",\"pinned\":%s}",
+                         esc, esc, (unsigned long)ci.size, sha, (unsigned long)ci.crc32,
+                         (ci.flags & PSRAM_CACHE_FLAG_PINNED) ? "true" : "false");
+            } else {
+                snprintf(json_buf, sizeof(json_buf), "{\"ok\":true,\"name\":\"%s\"}", esc);
+            }
+            return http_reply(tpcb, 200, "application/json", json_buf);
+        }
+        return ERR_OK;
     }
 
     if (c->taking_fs_body) {

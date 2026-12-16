@@ -374,6 +374,14 @@ int pex_bus_op_remove(const char *name) {
     }
     return PEX_ENOENT;
 }
+int pex_bus_stream_reg(const char *name, const pex_stream_ops_t *ops, void *arg) {
+    (void)name; (void)ops; (void)arg;
+    return PEX_OK;
+}
+int pex_bus_stream_unreg(const char *name) {
+    (void)name;
+    return PEX_OK;
+}
 int pex_bus_emit(const char *topic, const char *json) {
     if (g_nevts >= 64) { return PEX_ENOMEM; }
     snprintf(g_evts[g_nevts].topic, sizeof g_evts[0].topic, "%s", topic);

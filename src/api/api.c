@@ -27,6 +27,7 @@
 #include "api/ops.h"
 #include "fs/fs.h"
 #include "fs/fs_migrate.h"
+#include "mem/psram.h"
 #include "net/http.h"
 #include "net/ws.h"
 #include "net/cyw43_wait.h"
@@ -299,14 +300,16 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
     char timej[128];
     snprintf(timej, sizeof timej, "{\"valid\":%s,\"unix\":%lld,\"server\":\"%s\"}",
              sntp_time_valid() ? "true" : "false", (long long)sntp_time_unix(), sntp_time_server());
-    static char result[2048];
+    char psramj[256];
+    psram_info_json(psramj, sizeof psramj);
+    static char result[2304];
     snprintf(result, sizeof(result),
              "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"uptime_ms\":%lu,"
              "\"watchdog_reboot\":%s,\"safe_mode\":%s,\"radio_wait_max_us\":%lu,"
              "\"radio_wait_max_at_ms\":%lu,\"radio_wait_max_asked_us\":%lu,"
              "\"radio_wait_usb_max_us\":%lu,\"radio_wait_total_ms\":%lu,"
              "\"transports\":[\"le\"%s],\"clients\":%d,\"modules\":%s,"
-             "\"last_crumb\":%lu,\"last_fault_pc\":%lu,\"stack_max\":%lu,\"fs\":%s,\"lua_mem\":%s,\"httpc\":%s,\"time\":%s}",
+             "\"last_crumb\":%lu,\"last_fault_pc\":%lu,\"stack_max\":%lu,\"fs\":%s,\"lua_mem\":%s,\"httpc\":%s,\"time\":%s,\"psram\":%s}",
              PICO_BOARD,
              (unsigned long)to_ms_since_boot(get_absolute_time()),
              /* The previous boot's loop stopped running. Reported here
@@ -337,7 +340,7 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
              (unsigned long)stackmark_max_used(),
              /* The mounted LittleFS, its migration (fs_migrate.h) and the
               * PEX partition it makes room for. */
-             fsj, memj, httpcj, timej);
+             fsj, memj, httpcj, timej, psramj);
     api_reply_ok(reply, ctx, id, result);
 }
 

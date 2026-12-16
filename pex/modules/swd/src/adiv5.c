@@ -452,6 +452,7 @@ int adiv5_mem_write_words(adiv5_ctx_t *ctx, uint32_t addr, const uint32_t *src, 
     int rc = ensure_csw(ctx, ADIV5_CSW_SIZE_32 | ADIV5_CSW_ADDRINC_1);
     if (rc < 0) { return rc; }
 
+    int burst_unavail = 0;
     uint32_t done = 0;
     while (done < nwords) {
         uint32_t cur_addr = addr + done * 4u;
@@ -464,6 +465,40 @@ int adiv5_mem_write_words(adiv5_ctx_t *ctx, uint32_t addr, const uint32_t *src, 
         if (rc < 0) { return rc; }
         rc = set_select(ctx, ctx->ap_sel, ADIV5_AP_DRW);
         if (rc < 0) { return rc; }
+
+        if (ctx->phy->write_burst && !burst_unavail && chunk >= 4u) {
+            uint32_t cs_norm = ADIV5_CS_CDBGPWRUPREQ | ADIV5_CS_CSYSPWRUPREQ;
+            int orun_rc = adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, cs_norm | ADIV5_CS_ORUNDETECT);
+            int ab_rc = (orun_rc == PEX_OK)
+                ? adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_ALL)
+                : orun_rc;
+            if (orun_rc == PEX_OK && ab_rc == PEX_OK) {
+                uint8_t req = swd_make_req(1, 0, ADIV5_AP_DRW & 0x0Cu);
+                int brc = ctx->phy->write_burst(req, src + done, chunk);
+                if (brc == PEX_ENOTSUP) { burst_unavail = 1; }
+                uint32_t cs = 0;
+                int rd_rc = adiv5_dp_read(ctx, ADIV5_DP_CTRL_STAT, &cs);
+                uint32_t sticky = cs & (ADIV5_CS_STICKYORUN | ADIV5_CS_STICKYERR | ADIV5_CS_WDATAERR);
+                if (brc < 0 || rd_rc < 0 || sticky != 0u) {
+                    /* Clear sticky error flags before clearing ORUNDETECT so DP_CTRL_STAT
+                     * write does not receive ACK_FAULT on ARM SW-DP. */
+                    adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_ALL);
+                    adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, cs_norm);
+                    rc = adiv5_ap_write(ctx, ctx->ap_sel, ADIV5_AP_TAR, cur_addr);
+                    if (rc < 0) { return rc; }
+                    rc = set_select(ctx, ctx->ap_sel, ADIV5_AP_DRW);
+                    if (rc < 0) { return rc; }
+                } else {
+                    int cl_rc = adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, cs_norm);
+                    if (cl_rc < 0) { return cl_rc; }
+                    done += chunk;
+                    continue;
+                }
+            } else if (orun_rc == PEX_OK) {
+                adiv5_dp_write(ctx, ADIV5_DP_ABORT, ADIV5_ABORT_ALL);
+                adiv5_dp_write(ctx, ADIV5_DP_CTRL_STAT, cs_norm);
+            }
+        }
 
         for (uint32_t i = 0; i < chunk; i++) {
             uint32_t w = src[done + i];
