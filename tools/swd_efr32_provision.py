@@ -249,7 +249,7 @@ def _reconnect_after_erase(rpc: Rpc, connect_params: dict, timeout: float = 8.0)
     (as on EFR32MG21 SE FW 1.2.6 where ERASE_DEVICE requires a hardware pin reset
     to exit se_status=0x0005), automatically pulse nRESET and retry once.
     """
-    time.sleep(0.8)
+    time.sleep(0.10)
     did_nreset = False
     has_nreset = int(connect_params.get("nreset", -1)) >= 0
     deadline = time.monotonic() + timeout
@@ -259,7 +259,7 @@ def _reconnect_after_erase(rpc: Rpc, connect_params: dict, timeout: float = 8.0)
         conn = rpc.call("swd.ctl", connect_params)
         if not conn.get("ok"):
             last_err = conn.get("error", conn)
-            time.sleep(0.3)
+            time.sleep(0.03)
             continue
         ci = conn["result"]
         last_ci = ci
@@ -268,17 +268,24 @@ def _reconnect_after_erase(rpc: Rpc, connect_params: dict, timeout: float = 8.0)
                 did_nreset = True
                 print(f"Target still locked after dci_erase_device — pulsing nRESET (GP{connect_params['nreset']})...")
                 rpc.call("swd.ctl", {"action": "reset", "nreset": True, "halt": False})
-                time.sleep(0.35)
-                # Re-attach after hardware reset; if blank Secure Boot holds M33, issue one more erase_device
-                c2 = rpc.call("swd.ctl", connect_params)
-                if c2.get("ok") and c2["result"].get("locked"):
-                    st2 = rpc.call("swd.dci", {"action": "se_status"})
-                    if st2.get("ok") and not st2["result"].get("debug_lock_active"):
-                        rpc.call("swd.dci", {"action": "erase_device", "confirm": True})
-                        time.sleep(0.8)
+                time.sleep(0.04)
+                # Poll briefly until DP + DCI se_status respond; if blank Secure Boot holds M33, issue one more erase_device
+                st_deadline = time.monotonic() + 1.0
+                while time.monotonic() < st_deadline:
+                    c2 = rpc.call("swd.ctl", connect_params)
+                    if c2.get("ok"):
+                        if not c2["result"].get("locked"):
+                            break
+                        st2 = rpc.call("swd.dci", {"action": "se_status"})
+                        if st2.get("ok"):
+                            if not st2["result"].get("debug_lock_active"):
+                                rpc.call("swd.dci", {"action": "erase_device", "confirm": True})
+                                time.sleep(0.12)
+                            break
+                    time.sleep(0.03)
                 continue
             # SE mass erase + reboot can still be in progress; keep polling until unlocked
-            time.sleep(0.35)
+            time.sleep(0.03)
             continue
         # Non-fatal informational DCI readback
         st = rpc.call("swd.dci", {"action": "se_status"})
@@ -322,7 +329,7 @@ def _run_inline_steps(
     for i, raw_step in enumerate(steps):
         step = _inline_step(raw_step, members)
         op = step.get("op")
-        if skip_next_delay and op == "delay_ms":
+        if skip_next_delay and (op == "delay_ms" or (op == "wait_ready" and step.get("mode") == "unlocked")):
             skip_next_delay = False
             continue
         skip_next_delay = False

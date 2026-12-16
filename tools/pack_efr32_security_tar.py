@@ -342,7 +342,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
 
     if args.erase_first:
         steps.append({"op": "dci_erase_device", "confirm": True, **otp_oe})
-        steps.append({"op": "delay_ms", "ms": 300})
+        steps.append({"op": "wait_ready", "mode": "unlocked", "timeout_ms": 3000, "interval_ms": 25, "settle_ms": 0})
         warnings.append("dci_erase_device: mass-erases target main flash and user data")
 
     # Informational pre-flash SE status (non-fatal: blank Secure-Boot chips return se_status=0x0005)
@@ -450,7 +450,7 @@ def build_security_tar(args: argparse.Namespace) -> tuple[dict, dict[str, bytes]
     # Reset MUST run BEFORE dci_lock_debug (AP #0 AIRCR.SYSRESETREQ is unavailable once locked)
     if args.reset_after:
         steps.append({"op": "reset", "halt": False})
-        steps.append({"op": "delay_ms", "ms": 300})
+        steps.append({"op": "wait_ready", "mode": "dci", "timeout_ms": 2000, "interval_ms": 25, "settle_ms": 20})
         steps.append({"op": "dci_se_status", "on_error": "continue"})
 
     if args.disable_device_erase:

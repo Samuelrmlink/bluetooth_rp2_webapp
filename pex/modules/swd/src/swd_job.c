@@ -38,6 +38,7 @@ enum {
     ST_RUN_STEP,
     ST_DELAY_WAIT,
     ST_POLL_WAIT,
+    ST_WAIT_READY,
     ST_ERASE_LOOP,
     ST_WRITE_OPEN,
     ST_WRITE_READ,
@@ -108,6 +109,8 @@ static struct {
     uint8_t                 wr_use_async;
     uint8_t                 wr_busy;
     uint8_t                 wr_staged;
+    uint8_t                 wait_mode;    /* 0=swd, 1=unlocked, 2=dci */
+    uint32_t                wait_attempts;
     uint32_t                wr_io_off;
     uint32_t                wr_last_emit;
 #ifdef SWD_HAS_EFR32_DCI
@@ -443,6 +446,33 @@ static int parse_and_start_step(const char *step_json) {
         s_job.cur_start_ms = pex_ms();
         s_job.state = ST_DELAY_WAIT;
         schedule_soon(ms);
+        return PEX_EPENDING;
+    }
+    if (strcmp(op, "wait_ready") == 0) {
+        char mode[16] = "swd";
+        uint32_t timeout_ms = 2000u, interval_ms = 25u, settle_ms = 15u;
+        pex_json_str(step_json, "mode", mode, sizeof mode);
+        parse_u32(step_json, "timeout_ms", &timeout_ms);
+        parse_u32(step_json, "interval_ms", &interval_ms);
+        parse_u32(step_json, "settle_ms", &settle_ms);
+        if (interval_ms < 5u) { interval_ms = 5u; }
+        if (strcmp(mode, "swd") == 0) {
+            s_job.wait_mode = 0u;
+        } else if (strcmp(mode, "unlocked") == 0) {
+            s_job.wait_mode = 1u;
+#ifdef SWD_HAS_EFR32_DCI
+        } else if (strcmp(mode, "dci") == 0) {
+            s_job.wait_mode = 2u;
+#endif
+        } else {
+            return PEX_EINVAL;
+        }
+        s_job.cur_timeout_ms = timeout_ms;
+        s_job.cur_interval_ms = interval_ms;
+        s_job.cur_start_ms = pex_ms();
+        s_job.wait_attempts = 0u;
+        s_job.state = ST_WAIT_READY;
+        schedule_soon(settle_ms);
         return PEX_EPENDING;
     }
     if (strcmp(op, "read_u32") == 0) {
@@ -980,6 +1010,94 @@ static int step_task(void *arg) {
         return PEX_TASK_DONE;
     }
 
+    case ST_WAIT_READY: {
+        s_job.wait_attempts++;
+        int ready = 0;
+        if (s_job.wait_mode == 0u) {
+            /* "swd": verify DP responds; re-attach if reset dropped SWD DP */
+            uint32_t dpidr = 0;
+            if (s_job.dap->connected &&
+                adiv5_dp_read(s_job.dap, ADIV5_DP_DPIDR, &dpidr) == PEX_OK &&
+                dpidr != 0u && dpidr != 0xFFFFFFFFu) {
+                ready = 1;
+            } else {
+                uint8_t saved_no_stub = s_job.dap->no_flasher_stub;
+                int rc = adiv5_connect_target(s_job.dap, s_job.dap->phy,
+                                              s_job.tgt ? s_job.tgt->targetsel : 0u,
+                                              s_job.tgt ? s_job.tgt->dormant : 0u,
+                                              s_job.tgt ? s_job.tgt->ap_base : 0u);
+                s_job.dap->no_flasher_stub = saved_no_stub;
+                if (rc == PEX_OK && s_job.tgt && s_job.tgt->probe) {
+                    rc = s_job.tgt->probe(s_job.dap, s_job.tinfo);
+                }
+                if (rc == PEX_OK) { ready = 1; }
+            }
+        } else if (s_job.wait_mode == 1u) {
+            /* "unlocked": verify SWD DP + AHB-AP #0 is unlocked */
+            uint32_t dpidr = 0;
+            if (s_job.dap->connected && s_job.tinfo && !s_job.tinfo->locked &&
+                adiv5_dp_read(s_job.dap, ADIV5_DP_DPIDR, &dpidr) == PEX_OK &&
+                dpidr != 0u && dpidr != 0xFFFFFFFFu) {
+                ready = 1;
+            } else {
+                uint8_t saved_no_stub = s_job.dap->no_flasher_stub;
+                int rc = adiv5_connect_target(s_job.dap, s_job.dap->phy,
+                                              s_job.tgt ? s_job.tgt->targetsel : 0u,
+                                              s_job.tgt ? s_job.tgt->dormant : 0u,
+                                              s_job.tgt ? s_job.tgt->ap_base : 0u);
+                s_job.dap->no_flasher_stub = saved_no_stub;
+                if (rc == PEX_OK && s_job.tgt && s_job.tgt->probe) {
+                    rc = s_job.tgt->probe(s_job.dap, s_job.tinfo);
+                }
+                if (rc == PEX_OK && s_job.tinfo && !s_job.tinfo->locked) { ready = 1; }
+            }
+        }
+#ifdef SWD_HAS_EFR32_DCI
+        else if (s_job.wait_mode == 2u) {
+            /* "dci": wait for EFR32 SE DCI to respond with se_status == 0 (re-attaching DP if reset dropped it) */
+            uint32_t words[9];
+            uint32_t nw = 0;
+            uint16_t se_st = 0;
+            int rc = efr32_dci_read_se_status(s_job.dap, words, &nw, &se_st);
+            if (rc != PEX_OK) {
+                uint8_t saved_no_stub = s_job.dap->no_flasher_stub;
+                int crc = adiv5_connect_target(s_job.dap, s_job.dap->phy,
+                                               s_job.tgt ? s_job.tgt->targetsel : 0u,
+                                               s_job.tgt ? s_job.tgt->dormant : 0u,
+                                               s_job.tgt ? s_job.tgt->ap_base : 0u);
+                s_job.dap->no_flasher_stub = saved_no_stub;
+                if (crc == PEX_OK) {
+                    if (s_job.tgt && s_job.tgt->probe) {
+                        (void)s_job.tgt->probe(s_job.dap, s_job.tinfo);
+                    }
+                    rc = efr32_dci_read_se_status(s_job.dap, words, &nw, &se_st);
+                }
+            }
+            if (rc == PEX_OK && se_st == 0u) { ready = 1; }
+        }
+#endif
+        if (ready) {
+            uint32_t elapsed = pex_ms() - s_job.cur_start_ms;
+            pex_jw_obj(&s_job.res_jw, NULL);
+            pex_jw_int(&s_job.res_jw, "step", s_job.step_idx);
+            pex_jw_str(&s_job.res_jw, "op", "wait_ready");
+            pex_jw_int(&s_job.res_jw, "elapsed_ms", (int64_t)elapsed);
+            pex_jw_int(&s_job.res_jw, "attempts", (int64_t)s_job.wait_attempts);
+            pex_jw_end(&s_job.res_jw);
+            emit_step(slot, s_job.step_idx, 1, 1, 1);
+            s_job.step_idx++;
+            s_job.state = ST_FETCH_STEP;
+            schedule_soon(0);
+            return PEX_TASK_DONE;
+        }
+        if ((uint32_t)(pex_ms() - s_job.cur_start_ms) >= s_job.cur_timeout_ms) {
+            fail_or_continue_step(PEX_EAGAIN, 0u, 0);
+            return PEX_TASK_DONE;
+        }
+        schedule_soon(s_job.cur_interval_ms);
+        return PEX_TASK_DONE;
+    }
+
     case ST_ERASE_LOOP: {
         uint32_t ssz = s_job.tinfo->sector_size ? s_job.tinfo->sector_size : 256u;
         if (s_job.tgt->erase_block) {
@@ -1455,7 +1573,7 @@ static int step_task(void *arg) {
                 s_job.dci_reconn_phase = 0u;
                 s_job.dci_did_nreset = 0u;
                 s_job.state = ST_DCI_ERASE_RECONNECT;
-                schedule_soon(800);
+                schedule_soon(100);
                 return PEX_TASK_DONE;
             }
         } else if (s_job.dci_op == 8u) {
@@ -1491,23 +1609,24 @@ static int step_task(void *arg) {
                 s_job.dap->phy && s_job.dap->phy->set_nreset) {
                 if (s_job.dap->phy->set_nreset(1) == PEX_OK) {
                     uint32_t t0 = pex_ms();
-                    while ((uint32_t)(pex_ms() - t0) < 10u) { }
+                    while ((uint32_t)(pex_ms() - t0) < 5u) { }
                     (void)s_job.dap->phy->set_nreset(0);
                     s_job.dci_did_nreset = 1u;
                     s_job.dci_reconn_phase = 1u;
-                    schedule_soon(350);
+                    schedule_soon(40);
                     return PEX_TASK_DONE;
                 }
             } else if (s_job.dci_reconn_phase == 1u) {
                 uint32_t words[9];
                 uint32_t nw = 0;
                 uint16_t se_st = 0;
-                s_job.dci_reconn_phase = 2u;
-                if (efr32_dci_read_se_status(s_job.dap, words, &nw, &se_st) == PEX_OK &&
-                    nw >= 8u && (words[7] & (1u << 5)) == 0u) {
-                    (void)efr32_dci_erase_device(s_job.dap, &se_st);
-                    schedule_soon(800);
-                    return PEX_TASK_DONE;
+                if (efr32_dci_read_se_status(s_job.dap, words, &nw, &se_st) == PEX_OK && nw >= 8u) {
+                    s_job.dci_reconn_phase = 2u;
+                    if ((words[7] & (1u << 5)) == 0u) {
+                        (void)efr32_dci_erase_device(s_job.dap, &se_st);
+                        schedule_soon(120);
+                        return PEX_TASK_DONE;
+                    }
                 }
             }
         }
@@ -1515,7 +1634,7 @@ static int step_task(void *arg) {
             fail_or_continue_step(PEX_EIO, 0, 0);
             return PEX_TASK_DONE;
         }
-        schedule_soon(300);
+        schedule_soon(25);
         return PEX_TASK_DONE;
     }
 #endif
