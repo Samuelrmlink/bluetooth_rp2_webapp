@@ -10,6 +10,7 @@ PEX_WEAK_IMPORT(pex_gpio_put);
 PEX_WEAK_IMPORT(pex_gpio_get);
 PEX_WEAK_IMPORT(pex_gpio_delay_ns);
 PEX_WEAK_IMPORT(pex_gpio_shift);
+PEX_WEAK_IMPORT(pex_gpio_swd_write_burst);
 
 static swd_phy_cfg_t s_cfg;
 static uint32_t s_half_ns = 500;
@@ -172,6 +173,14 @@ static int gpio_cold_plug(void) {
     return rc;
 }
 
+static int gpio_write_burst(uint8_t req, const uint32_t *words, uint32_t nwords) {
+    if (!s_up) { return PEX_ESTATE; }
+    if (nwords == 0u) { return PEX_OK; }
+    if (!words) { return PEX_EINVAL; }
+    if (!pex_avail(pex_gpio_swd_write_burst)) { return PEX_ENOTSUP; }
+    return pex_gpio_swd_write_burst(s_cfg.swclk_pin, s_cfg.swdio_pin, s_half_ns, req, words, nwords);
+}
+
 const swd_phy_ops_t swd_phy_gpio = {
     .name = "gpio",
     .init = gpio_init_phy,
@@ -181,6 +190,7 @@ const swd_phy_ops_t swd_phy_gpio = {
     .swd_seq = gpio_seq,
     .transfer = gpio_transfer,
     .write_noack = gpio_write_noack,
+    .write_burst = gpio_write_burst,
     .set_nreset = gpio_set_nreset,
     .cold_plug = gpio_cold_plug,
 };

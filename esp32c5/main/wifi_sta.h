@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 void wifi_start_from_cfg(void);
 void wifi_apply_cfg(void);
@@ -10,6 +11,7 @@ void wifi_apply_cfg(void);
  * Called from the poll task. */
 void wifi_dhcp_poll(void);
 bool wifi_has_addr(void);
+bool wifi_sta_link_up(uint32_t *gw_ip_be_out);
 int wifi_ip(char *dst, size_t cap);
 const char *wifi_current_ssid(void);
 bool wifi_scanning(void);

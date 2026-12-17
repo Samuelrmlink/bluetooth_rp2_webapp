@@ -489,6 +489,7 @@ export class EditorWindow {
     v.preview = new ImagePreview(surface);
     v.part = new PexPartition(surface, {
       onPack: () => this._pexCompact(),
+      onUpload: (file) => this._pexUploadInstall(file),
       onSelect: (name) => this._selectPex(name),
       onRemove: (name) => this._pexUninstall(name),
       onStart: (name) => this._pexStart(name),
@@ -2075,6 +2076,18 @@ export class EditorWindow {
       const r = await this.ws.call('pex.compact', {});
       const n = Number(r?.moved) || 0;
       return `Packed the PEX partition: ${n} file${n === 1 ? '' : 's'} moved, ${bytes(r?.free)} free, largest run ${bytes(r?.largest)}.`;
+    });
+  }
+
+  async _pexUploadInstall(file) {
+    if (!file) return;
+    const label = file.name || 'module.pex';
+    return this._pexRun(`Installing ${label}`, async (job) => {
+      job.set(`Uploading ${label} (${bytes(file.size)}) to PEX partition`, 0.45);
+      const r = await fs.installPex(file);
+      if (!r?.ok) throw new Error(r?.error || `Install failed (HTTP ${r?.status || '?'})`);
+      const already = r.already ? ' (already installed)' : '';
+      return `Installed ${label} directly to PEX partition slot ${r.slot ?? '?'}${already} (${bytes(r.bytes ?? file.size)}, zero LittleFS used).`;
     });
   }
 

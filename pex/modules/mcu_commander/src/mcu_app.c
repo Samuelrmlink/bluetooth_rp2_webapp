@@ -23,6 +23,8 @@ PEX_WEAK_IMPORT(pex_psram_cache_stat);
 PEX_WEAK_IMPORT(pex_psram_cache_list);
 PEX_WEAK_IMPORT(pex_psram_cache_delete);
 PEX_WEAK_IMPORT(pex_psram_cache_pin);
+PEX_WEAK_IMPORT(pex_ui_register);
+PEX_WEAK_IMPORT(pex_ui_unregister);
 
 static void sha256_to_hex(const uint8_t sha[32], char out[65]) {
     static const char hx[] = "0123456789abcdef";
@@ -990,7 +992,7 @@ static void stop_all(void) {
     pex_bus_op_remove("mcu.mem");
     pex_bus_op_remove("mcu.io");
     pex_bus_op_remove("mcu.rtt");
-    if (s_mcu.ui_registered && pex_has(17u) >= 0x00010000u) {
+    if (s_mcu.ui_registered && pex_has(17u) >= 0x00010000u && pex_avail(pex_ui_unregister)) {
         (void)pex_ui_unregister(MCU_UI_ID);
     }
     s_mcu.ui_registered = 0;
@@ -1015,7 +1017,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
             stop_all();
             return rc;
         }
-        if (pex_has(17u) >= 0x00010000u) {
+        if (pex_has(17u) >= 0x00010000u && pex_avail(pex_ui_register)) {
             if (pex_ui_register(MCU_UI_ID, MCU_UI_TITLE, MCU_UI_ENTRY) == PEX_OK) {
                 s_mcu.ui_registered = 1;
             }

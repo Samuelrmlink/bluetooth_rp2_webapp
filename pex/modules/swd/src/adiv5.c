@@ -13,16 +13,22 @@ static void spin_ms(uint32_t ms) {
 
 const swd_phy_ops_t *swd_phy_select(const char *name) {
     if (!name || !name[0] || strcmp(name, "auto") == 0) {
-#ifdef CONFIG_SWD_PHY_PIO
+#if defined(CONFIG_SWD_PHY_PIO) && !defined(SWD_NO_PIO)
         if (pex_has(PEX_GROUP_PIO)) { return &swd_phy_pio; }
+#endif
+#ifdef CONFIG_SWD_PHY_SPI
+        if (pex_has(PEX_GROUP_GPIO)) { return &swd_phy_spi; }
 #endif
 #ifdef CONFIG_SWD_PHY_GPIO
         if (pex_has(PEX_GROUP_GPIO)) { return &swd_phy_gpio; }
 #endif
         return NULL;
     }
-#ifdef CONFIG_SWD_PHY_PIO
+#if defined(CONFIG_SWD_PHY_PIO) && !defined(SWD_NO_PIO)
     if (strcmp(name, "pio") == 0) { return &swd_phy_pio; }
+#endif
+#ifdef CONFIG_SWD_PHY_SPI
+    if (strcmp(name, "spi") == 0) { return &swd_phy_spi; }
 #endif
 #ifdef CONFIG_SWD_PHY_GPIO
     if (strcmp(name, "gpio") == 0) { return &swd_phy_gpio; }
@@ -32,8 +38,11 @@ const swd_phy_ops_t *swd_phy_select(const char *name) {
 
 int swd_phy_list_drivers(const char **out, int max) {
     int n = 0;
-#ifdef CONFIG_SWD_PHY_PIO
+#if defined(CONFIG_SWD_PHY_PIO) && !defined(SWD_NO_PIO)
     if (pex_has(PEX_GROUP_PIO) && n < max) { out[n++] = "pio"; }
+#endif
+#ifdef CONFIG_SWD_PHY_SPI
+    if (pex_has(PEX_GROUP_GPIO) && n < max) { out[n++] = "spi"; }
 #endif
 #ifdef CONFIG_SWD_PHY_GPIO
     if (pex_has(PEX_GROUP_GPIO) && n < max) { out[n++] = "gpio"; }

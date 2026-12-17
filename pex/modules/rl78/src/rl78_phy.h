@@ -32,6 +32,7 @@ typedef struct {
 } rl78_phy_ops_t;
 
 extern const rl78_phy_ops_t rl78_phy_pio;
+extern const rl78_phy_ops_t rl78_phy_gpio;
 
 /* Exposed for unit-test inspection of PIO instruction words */
 extern const uint16_t rl78_pio_prog_words[20];

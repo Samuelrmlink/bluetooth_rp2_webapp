@@ -841,7 +841,7 @@ static int sess_decide(pex_install_t *s) {
         pex__err(PEX_ENOSPC, "the PEX index is full (%d modules)", IX_MAX);
         return sess_fail(s, PEX_ENOSPC);
     }
-    if (!(s->hdr.flags & PEX_F_PIC)) {
+    if (!(s->hdr.flags & PEX_F_PIC) && !pex__target_ram_only(s->hdr.target)) {
         uint32_t rw_size = s->hdr.data + s->hdr.bss;
         s->aoff = assign_aoff(rw_size, s->old);
         s->rw_base = (uint32_t)(uintptr_t)(pex__pool_end() - s->aoff - rwsz(rw_size));
@@ -1138,7 +1138,7 @@ int pex_install_end(pex_install_t *s) {
         pex__err(PEX_EFORMAT, "the stream ended before META");
         rc = PEX_EFORMAT;
     } else if ((rc = finish_page(s)) == PEX_OK && (rc = check_stream(s)) == PEX_OK) {
-        int a = !(s->hdr.flags & PEX_F_PIC);
+        int a = !(s->hdr.flags & PEX_F_PIC) && !pex__target_ram_only(s->hdr.target);
         ix_ent_t ne;
         memset(&ne, 0, sizeof ne);
         memcpy(ne.build_id, s->hdr.build_id, 16);

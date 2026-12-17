@@ -1177,7 +1177,16 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_PUT(self): self._sd("PUT") if _sd_request(self.path) else self._fs("PUT")
     def do_DELETE(self): self._sd("DELETE") if _sd_request(self.path) else self._fs("DELETE")
-    def do_POST(self): self._sd("POST") if _sd_request(self.path) else self._fs("POST")
+    def do_POST(self):
+        if self.path.split("?")[0] == "/api/pex/install":
+            n = int(self.headers.get("Content-Length", 0))
+            if n <= 0:
+                return self._reply(400, {"ok": False, "error": "empty body"})
+            raw = self.rfile.read(n)
+            if len(raw) < 4 or raw[:4] != b"PEX!":
+                return self._reply(400, {"ok": False, "error": "bad PEX magic"})
+            return self._reply(200, {"ok": True, "installed": True, "slot": 0, "already": False, "bytes": len(raw)})
+        self._sd("POST") if _sd_request(self.path) else self._fs("POST")
 
     def do_OPTIONS(self):
         self.send_response(204)

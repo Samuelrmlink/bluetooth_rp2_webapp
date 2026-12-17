@@ -27,6 +27,7 @@
 #endif
 #if CONFIG_PEX
 #include "pex/pex_gw.h"
+#include "pex_rt.h"
 #endif
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"
@@ -134,6 +135,11 @@ typedef struct {
     uint16_t pex_hold_off;
     uint32_t pex_acked_ahead;
     size_t pex_got;
+    /* direct streaming install straight into the PEX flash partition (POST /api/pex/install) */
+    bool taking_pex_install;
+    bool pex_install_done;
+    int pex_install_err;
+    pex_install_t *pex_sess;
 #endif
     /* raw binary HTTP upload straight into the system PSRAM cache (POST /api/psram/cache) */
     bool taking_psram_cache;
@@ -266,6 +272,13 @@ static void conn_cleanup(http_conn_t *c) {
     if (c->pex_stream_on) {
         pex_gw_stream_abort(c->pex_stream_h);
         c->pex_stream_on = false;
+    }
+    if (c->taking_pex_install) {
+        if (c->pex_sess) {
+            pex_install_abort(c->pex_sess);
+            c->pex_sess = NULL;
+        }
+        c->taking_pex_install = false;
     }
     if (c->pex_hold) {
         pbuf_free(c->pex_hold);
@@ -2370,7 +2383,32 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
         }
 #endif
 #if CONFIG_PEX
-        if (strcmp(method, "POST") == 0 && strncmp(path, "/api/pex/stream/", 16) == 0) {
+        if (strcmp(method, "POST") == 0 && path_is(path, "/api/pex/install")) {
+            if (c->content_len == 0) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 400, "application/json", "{\"ok\":false,\"error\":\"empty body\"}");
+            }
+            if (!pex_gw_ensure()) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 503, "application/json", "{\"ok\":false,\"error\":\"pex runtime unavailable\"}");
+            }
+            pex_install_t *sess = pex_install_begin(0);
+            if (!sess) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                char esc[200];
+                api_json_escape(esc, sizeof esc, pex_errmsg());
+                snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"%s\"}", esc[0] ? esc : "install begin failed");
+                return http_reply(tpcb, 409, "application/json", json_buf);
+            }
+            c->taking_pex_install = true;
+            c->pex_install_done = false;
+            c->pex_install_err = PEX_OK;
+            c->pex_sess = sess;
+            c->body_got = 0;
+        } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/pex/stream/", 16) == 0) {
             bool took = false;
             err_t e = pex_stream_begin(c, tpcb, path, p, offset, &took);
             if (!took) {
@@ -2380,7 +2418,7 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
                 conn_drop(tpcb);
             }
             return e;
-        }
+        } else
 #endif
         if (strcmp(method, "POST") == 0 && path_is(path, "/api/psram/cache")) {
             if (!psram_available()) {
@@ -2512,6 +2550,65 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
         }
         }
     }
+
+#if CONFIG_PEX
+    if (c->taking_pex_install) {
+        while (offset < p->tot_len && c->body_got < c->content_len) {
+            size_t room = c->content_len - c->body_got;
+            if (room > sizeof(file_chunk)) {
+                room = sizeof(file_chunk);
+            }
+            uint16_t chunk = pbuf_copy_partial(p, file_chunk, (uint16_t)room, (uint16_t)offset);
+            if (!chunk) {
+                break;
+            }
+            if (!c->pex_install_done && c->pex_install_err == PEX_OK) {
+                int rc = pex_install_write(c->pex_sess, file_chunk, chunk);
+                if (rc == PEX_DONE) {
+                    c->pex_install_done = true;
+                } else if (rc != PEX_OK) {
+                    c->pex_install_err = rc;
+                }
+            }
+            c->body_got += chunk;
+            offset += chunk;
+        }
+        pbuf_free(p);
+        if (c->body_got >= c->content_len) {
+            pex_install_t *sess = c->pex_sess;
+            bool already = c->pex_install_done;
+            int werr = c->pex_install_err;
+            size_t total = c->body_got;
+            c->pex_sess = NULL;
+            c->taking_pex_install = false;
+            if (werr != PEX_OK) {
+                char esc[200];
+                api_json_escape(esc, sizeof esc, pex_errmsg());
+                pex_install_abort(sess);
+                conn_drop(tpcb);
+                int code = (werr == PEX_ENOSPC) ? 507 : (werr == PEX_EBUSY) ? 409 : 400;
+                snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"%s\"}",
+                         esc[0] ? esc : pex_strerror(werr));
+                return http_reply(tpcb, code, "application/json", json_buf);
+            }
+            int slot = pex_install_end(sess);
+            conn_drop(tpcb);
+            if (slot < 0) {
+                char esc[200];
+                api_json_escape(esc, sizeof esc, pex_errmsg());
+                int code = (slot == PEX_ENOSPC) ? 507 : (slot == PEX_EBUSY) ? 409 : 400;
+                snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"%s\"}",
+                         esc[0] ? esc : pex_strerror(slot));
+                return http_reply(tpcb, code, "application/json", json_buf);
+            }
+            snprintf(json_buf, sizeof json_buf,
+                     "{\"ok\":true,\"installed\":true,\"slot\":%d,\"already\":%s,\"bytes\":%u}",
+                     slot, already ? "true" : "false", (unsigned)total);
+            return http_reply(tpcb, 200, "application/json", json_buf);
+        }
+        return ERR_OK;
+    }
+#endif
 
     if (c->taking_psram_cache) {
         while (offset < p->tot_len && c->body_got < c->content_len) {

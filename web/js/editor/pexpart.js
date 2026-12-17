@@ -102,16 +102,28 @@ function el(tag, cls, text) {
 }
 
 export class PexPartition {
-  constructor(surface, { onPack, onSelect, onRemove, onStart, onStop } = {}) {
+  constructor(surface, { onPack, onUpload, onSelect, onRemove, onStart, onStop } = {}) {
     this.el = document.createElement('div');
     this.el.className = 'ed-pexpart';
     this.el.hidden = true;
     surface.appendChild(this.el);
     this.onPack = onPack || (() => {});
+    this.onUpload = onUpload || null;
     this.onSelect = onSelect || (() => {});
     this.onRemove = onRemove || (() => {});
     this.onStart = onStart || (() => {});
     this.onStop = onStop || (() => {});
+    this._fileIn = document.createElement('input');
+    this._fileIn.type = 'file';
+    this._fileIn.accept = '.pex';
+    this._fileIn.className = 'ed-px-file';
+    this._fileIn.hidden = true;
+    this._fileIn.addEventListener('change', () => {
+      const f = this._fileIn.files?.[0];
+      this._fileIn.value = '';
+      if (f && this.onUpload) this.onUpload(f);
+    });
+    surface.appendChild(this._fileIn);
     this.el.addEventListener('click', (e) => {
       const act = (cls, fn) => {
         const btn = e.target.closest(cls);
@@ -121,6 +133,7 @@ export class PexPartition {
       };
       if (act('.ed-px-start', (name) => this.onStart(name))) return;
       if (act('.ed-px-stop', (name) => this.onStop(name))) return;
+      if (e.target.closest('.ed-px-upload')) { this._fileIn.click(); return; }
       if (e.target.closest('.ed-px-pack')) { this.onPack(); return; }
       if (act('.ed-px-remove', (name) => this.onRemove(name))) return;
       const row = e.target.closest('[data-pex]');
@@ -187,6 +200,7 @@ export class PexPartition {
       el('button', 'pane-btn ed-px-start', 'Start'),
       el('button', 'pane-btn ed-px-stop', 'Stop'),
       el('button', 'pane-btn ed-px-remove', 'Uninstall'),
+      el('button', 'pane-btn ed-px-upload', 'Upload .pex'),
       el('button', 'pane-btn ed-px-pack', 'Pack'),
     );
     const bind = (cls, on, title) => {
@@ -205,6 +219,10 @@ export class PexPartition {
     bind('.ed-px-remove', act.remove, inst
       ? `Remove ${inst.name} from the partition. The file in pex/ stays. A running copy has to be stopped and unloaded first.`
       : mod ? `${mod.name} is not installed in the partition.` : 'Select an installed module in the table.');
+    const upBtn = head.querySelector('.ed-px-upload');
+    upBtn.type = 'button';
+    upBtn.hidden = !this.onUpload;
+    upBtn.title = 'Stream a .pex file directly into the PEX partition without using LittleFS.';
     head.querySelector('.ed-px-pack').type = 'button';
     head.querySelector('.ed-px-pack').title = 'Slide installed files together. A running module stays where it is.';
     const noteText = m.fragmented

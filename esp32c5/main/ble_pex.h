@@ -33,4 +33,49 @@ int ble_gatt_service_json(const uint8_t *addr, int si, char *dst, size_t cap);
 int ble_gatt_resolve(const uint8_t *addr, const char *path); /* "s.k" -> chr index */
 int ble_gatt_where(const uint8_t *addr, int chr, int *si, int *k, char *uuid, size_t ucap);
 
+/* BLE peripheral discoverability (default off until enabled or persisted). */
+void ble_pex_set_discoverable(bool on);
+bool ble_pex_is_discoverable(void);
+bool ble_pex_is_adv_active(void);
+
+/* Preferred ATT MTU (23..ceiling) and live per-link MTU request. */
+uint16_t ble_pex_mtu_ceiling(void);
+uint16_t ble_pex_mtu_get(void);
+uint16_t ble_pex_mtu_saved(void);
+int ble_pex_mtu_set(uint16_t mtu);
+void ble_pex_mtu_restore(uint16_t pref, uint16_t saved);
+int ble_pex_request_mtu(const uint8_t addr[6], uint16_t want_mtu, uint16_t *old_mtu_out);
+
+/* Persist cfg/bt.json (max_mtu, io_capability, mitm, ble_discoverable). */
+int ble_pex_cfg_save(void);
+
+/* Bonding/SM helpers for ble_web.c. */
+const char *ble_pex_policy_name(void);
+const char *ble_pex_io_name(void);
+bool ble_pex_mitm(void);
+int ble_pex_decline(const uint8_t addr[6]);
+int ble_pex_bonds_json(char *dst, size_t cap);
+
+/* Asynchronous completion callbacks invoked on the poll task with pex_host_lock held. */
+typedef struct {
+    uint8_t addr[6];
+    uint16_t previous;
+    uint16_t requested;
+    uint16_t mtu;
+    bool changed;
+    char status[16];
+    char message[96];
+} ble_mtu_result_t;
+
+enum {
+    BLE_SEC_CB_DISP = 1,      /* value = 6-digit passkey to display */
+    BLE_SEC_CB_REQUIRED = 2,  /* value = att_error, detail = policy name */
+    BLE_SEC_CB_ANSWERED = 3,  /* detail = "script" | "api" */
+};
+
+typedef void (*ble_mtu_cb_t)(const ble_mtu_result_t *res);
+typedef void (*ble_sec_cb_t)(const uint8_t addr[6], int kind, uint32_t value, const char *detail);
+void ble_pex_set_mtu_cb(ble_mtu_cb_t fn);
+void ble_pex_set_sec_cb(ble_sec_cb_t fn);
+
 #endif

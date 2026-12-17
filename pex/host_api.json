@@ -1888,7 +1888,7 @@
       "name": "gpio",
       "id": 18,
       "major": 1,
-      "minor": 0,
+      "minor": 2,
       "doc": "brokered GPIO access through the host pin registry; pins claimed by a module are released and returned to input on unload",
       "types": [
         "#define PEX_GPIO_IN         0u",
@@ -1932,6 +1932,36 @@
           "name": "pex_gpio_shift",
           "proto": "int pex_gpio_shift(uint8_t clk_pin, uint8_t io_pin, uint32_t half_ns, int drive_io, uint32_t tx, int nbits, uint32_t *rx)",
           "doc": "clock nbits (1..32) LSB-first on clk_pin/io_pin; drive_io nonzero shifts tx out, zero samples io_pin into *rx"
+        },
+        {
+          "name": "pex_gpio_swd_write_burst",
+          "proto": "int pex_gpio_swd_write_burst(uint8_t clk_pin, uint8_t io_pin, uint32_t half_ns, uint8_t req, const uint32_t *words, uint32_t nwords)",
+          "doc": "fused SWD ORUNDETECT AP-DRW write burst of nwords (8b req, 5b turnaround/ACK, 32b data, 1b parity, 4b idle per word + 8 trailing idle clocks)"
+        },
+        {
+          "name": "pex_gpio_spi_swd_open",
+          "proto": "int pex_gpio_spi_swd_open(uint8_t clk_pin, uint8_t mosi_pin, int16_t miso_pin, uint32_t freq_khz)",
+          "doc": "open hardware SPI controller in LSB-first SWD mode (4-wire resistor-bridged MOSI+MISO); returns PEX_EBUSY if SPI is in use by W5500 or PEX_ENOTSUP when unavailable"
+        },
+        {
+          "name": "pex_gpio_spi_swd_close",
+          "proto": "void pex_gpio_spi_swd_close(void)",
+          "doc": "release hardware SPI SWD controller and return its pins to hi-Z input"
+        },
+        {
+          "name": "pex_gpio_spi_swd_freq",
+          "proto": "int pex_gpio_spi_swd_freq(uint32_t freq_khz)",
+          "doc": "change hardware SPI SWD clock frequency in kHz"
+        },
+        {
+          "name": "pex_gpio_spi_swd_xfer",
+          "proto": "int pex_gpio_spi_swd_xfer(const uint8_t *tx, uint8_t *rx, uint32_t nbits)",
+          "doc": "full-duplex LSB-first hardware SPI bit transfer (nbits >= 1)"
+        },
+        {
+          "name": "pex_gpio_spi_swd_write_burst",
+          "proto": "int pex_gpio_spi_swd_write_burst(uint8_t req, const uint32_t *words, uint32_t nwords)",
+          "doc": "GDMA-backed hardware SPI SWD ORUNDETECT AP-DRW write burst (6 bytes/word: 8b req, 5b pull-up turn/ACK, 32b data, 1b parity, 2b idle + 8 trailing idle clocks)"
         }
       ]
     },

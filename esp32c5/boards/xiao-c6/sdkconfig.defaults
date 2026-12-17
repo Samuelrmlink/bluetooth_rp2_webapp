@@ -20,6 +20,19 @@ CONFIG_ETH_W5500_RST=0
 # -Og (the IDF default) leaves the BLE image within a few KB of the 1.5 MB
 # slot. -Os is what the C5 boards use too.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_C5_BLE=y
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+# 88 KB pool fits swd_efr32mg21/mg24.c6.pex (~73 KB RAM) PLUS 8 KB extra ring
+# buffers for full 4-slot quadruple-buffered HTTP->SWD streaming, as well as
+# swd_samd21, rl78_tool0, mcu_commander, mcumgr_ble, and anker.
+CONFIG_BTGW_PEX_POOL_KB=88
+CONFIG_BTGW_ROLE_LOG_LINES=8
+CONFIG_BTGW_BLE_GATTS_SERVICES=2
+CONFIG_BTGW_BLE_GATTS_CHARS=4
+CONFIG_BTGW_PEER_FWD_LINKS=1
+CONFIG_BTGW_PEER_FWD_BIG=1
+CONFIG_BTGW_ETH_TASK_STACK=4096
 # The C6 has no PSRAM and about 29 KB of heap at its low point with Anker
 # running: a smaller client GATT database than the 16/48 default (3 links).
 CONFIG_BTGW_BLE_GATT_SERVICES=12

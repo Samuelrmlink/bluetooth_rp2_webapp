@@ -164,3 +164,71 @@ int pex_gpio_shift(uint8_t clk_pin, uint8_t io_pin, uint32_t half_ns,
     }
     return PEX_OK;
 }
+
+static inline void gw_shift_out(uint64_t clk_mask, uint64_t io_mask, uint32_t half_cyc,
+                                uint32_t tx, int nbits) {
+    for (int i = 0; i < nbits; i++) {
+        if (tx & 1u) { gpio_set_mask64(io_mask); }
+        else         { gpio_clr_mask64(io_mask); }
+        if (half_cyc) { busy_wait_at_least_cycles(half_cyc); }
+        gpio_set_mask64(clk_mask);
+        if (half_cyc) { busy_wait_at_least_cycles(half_cyc); }
+        gpio_clr_mask64(clk_mask);
+        tx >>= 1;
+    }
+}
+
+int pex_gpio_swd_write_burst(uint8_t clk_pin, uint8_t io_pin, uint32_t half_ns,
+                             uint8_t req, const uint32_t *words, uint32_t nwords) {
+    if (nwords == 0u) { return PEX_OK; }
+    if (!words || clk_pin == io_pin) { return PEX_EINVAL; }
+    char own[24];
+    caller_owner(pex_self(), own, sizeof own);
+    if (clk_pin >= PIN_COUNT || io_pin >= PIN_COUNT ||
+        !pins_owned_by(clk_pin, own) || !pins_owned_by(io_pin, own)) {
+        return PEX_EINVAL;
+    }
+    uint32_t half_cyc = 0;
+    if (half_ns > 0) {
+        uint64_t cyc = ((uint64_t)half_ns * clock_get_hz(clk_sys)) / 1000000000ULL;
+        if (cyc > 0xffffffffULL) { cyc = 0xffffffffULL; }
+        half_cyc = (uint32_t)cyc;
+    }
+    uint64_t clk_mask = 1ull << clk_pin;
+    uint64_t io_mask = 1ull << io_pin;
+    gpio_clr_mask64(clk_mask);
+    gpio_set_dir_out_masked64(clk_mask);
+    for (uint32_t w = 0; w < nwords; w++) {
+        uint32_t val = words[w];
+        uint32_t par = (uint32_t)__builtin_parity(val);
+        gpio_set_dir_out_masked64(io_mask);
+        gw_shift_out(clk_mask, io_mask, half_cyc, (uint32_t)req, 8);
+        gpio_set_dir_in_masked64(io_mask);
+        for (int i = 0; i < 5; i++) {
+            if (half_cyc) { busy_wait_at_least_cycles(half_cyc); }
+            gpio_set_mask64(clk_mask);
+            if (half_cyc) { busy_wait_at_least_cycles(half_cyc); }
+            gpio_clr_mask64(clk_mask);
+        }
+        gpio_set_dir_out_masked64(io_mask);
+        gw_shift_out(clk_mask, io_mask, half_cyc, val, 32);
+        gw_shift_out(clk_mask, io_mask, half_cyc, par, 5); /* 1 parity + 4 idle low */
+    }
+    gw_shift_out(clk_mask, io_mask, half_cyc, 0u, 8);
+    return PEX_OK;
+}
+
+int pex_gpio_spi_swd_open(uint8_t clk_pin, uint8_t mosi_pin, int16_t miso_pin, uint32_t freq_khz) {
+    (void)clk_pin; (void)mosi_pin; (void)miso_pin; (void)freq_khz;
+    return PEX_ENOTSUP;
+}
+void pex_gpio_spi_swd_close(void) {}
+int pex_gpio_spi_swd_freq(uint32_t freq_khz) { (void)freq_khz; return PEX_ENOTSUP; }
+int pex_gpio_spi_swd_xfer(const uint8_t *tx, uint8_t *rx, uint32_t nbits) {
+    (void)tx; (void)rx; (void)nbits;
+    return PEX_ENOTSUP;
+}
+int pex_gpio_spi_swd_write_burst(uint8_t req, const uint32_t *words, uint32_t nwords) {
+    (void)req; (void)words; (void)nwords;
+    return PEX_ENOTSUP;
+}

@@ -13,7 +13,7 @@
 #define EFR32_CMU_S_BASE            0x40008000u
 #define EFR32_CMU_NS_BASE           0x50008000u
 #define EFR32_CMU_CLKEN1_SET        0x1068u
-#define EFR32_CMU_CLKEN1_MSC        (1u << 17)
+#define EFR32_CMU_CLKEN1_MSC        (1u << 16)
 
 #define EFR32_MSC_S_BASE            0x40030000u
 #define EFR32_MSC_NS_BASE           0x50030000u
@@ -33,8 +33,8 @@
 
 #define EFR32_MSC_WRITECMD_ERASEPAGE  (1u << 1)
 #define EFR32_MSC_WRITECMD_WRITEEND   (1u << 2)
-#define EFR32_MSC_WRITECMD_ERASERANGE (1u << 8)
-#define EFR32_MSC_WRITECMD_ERASEMAIN0 (1u << 12)
+#define EFR32_MSC_WRITECMD_ERASERANGE (1u << 4)
+#define EFR32_MSC_WRITECMD_ERASEMAIN0 (1u << 8)
 
 #define EFR32_MSC_STATUS_BUSY       (1u << 0)
 #define EFR32_MSC_STATUS_LOCKED     (1u << 1)

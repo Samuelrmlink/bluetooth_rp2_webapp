@@ -50,6 +50,23 @@ def http_put(url: str, data: bytes) -> None:
         r.read()
 
 
+def http_post_pex_install(host: str, data: bytes) -> tuple[int, dict]:
+    req = urllib.request.Request(
+        f"http://{host}/api/pex/install", data=data, method="POST",
+        headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(data))},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"ok": False, "error": raw or str(e)}
+        return e.code, body
+
+
 def http_delete(url: str) -> None:
     req = urllib.request.Request(url, method="DELETE")
     try:
@@ -112,12 +129,18 @@ class Rl78Client:
                 self.call("pex.stop", {"name": other})
                 self.call("pex.unload", {"name": other})
             self.call("pex.uninstall", {"name": "rl78_tool0"})
-            http_put(f"http://{self.host}/api/fs/pex/{p.name}", data)
-            inst = self.call("pex.install", {"name": "rl78_tool0"})
-            if not inst.get("ok") and "pool memory" in str(inst):
+            st, inst = http_post_pex_install(self.host, data)
+            if st in (404, 405):
+                http_put(f"http://{self.host}/api/fs/pex/{p.name}", data)
+                inst = self.call("pex.install", {"name": "rl78_tool0"})
+                if not inst.get("ok") and "pool memory" in str(inst):
+                    for other in ("swd_efr32mg21", "swd_efr32mg24", "swd_rp2040", "swd_rp2350", "swd_samd21"):
+                        self.call("pex.uninstall", {"name": other})
+                    inst = self.call("pex.install", {"name": "rl78_tool0"})
+            elif not inst.get("ok") and ("pool memory" in str(inst) or "RW reservation" in str(inst) or st == 507):
                 for other in ("swd_efr32mg21", "swd_efr32mg24", "swd_rp2040", "swd_rp2350", "swd_samd21"):
                     self.call("pex.uninstall", {"name": other})
-                inst = self.call("pex.install", {"name": "rl78_tool0"})
+                st, inst = http_post_pex_install(self.host, data)
             if not inst.get("ok"):
                 raise RuntimeError(f"pex.install rl78_tool0 failed: {inst}")
         # Ensure rl78_tool0 is loaded & started (free competing SWD module if active)

@@ -16,6 +16,9 @@
 #include <stdint.h>
 #include <string.h>
 
+PEX_WEAK_IMPORT(pex_pio_load);
+PEX_WEAK_IMPORT(pex_gpio_claim);
+
 #define RL78_DEFAULT_TOOL0_PIN 20u
 #define RL78_DEFAULT_RESET_PIN 21
 #define RL78_DEFAULT_BAUD      500000u
@@ -51,6 +54,7 @@ typedef enum {
 typedef struct {
     rl78_ctx_t            ctx;
     const rl78_phy_ops_t *phy;
+    const rl78_phy_ops_t *phy_override;
     int                   ops_registered;
 
     /* Async cooperative file/.tar flash job (supports both lfs:/ and async sd:/) */
@@ -84,11 +88,39 @@ static rl78_app_t s_app;
 
 /* Allow unit tests to inject a simulated PHY before PEX_APP_RUN */
 void rl78_set_phy_override(const rl78_phy_ops_t *phy) {
-    s_app.phy = phy;
+    s_app.phy_override = phy;
+}
+
+static const rl78_phy_ops_t *rl78_phy_select(const char *name) {
+    if (s_app.phy_override) {
+        return s_app.phy_override;
+    }
+    if (!name || !name[0] || strcmp(name, "auto") == 0) {
+        if (pex_has(PEX_GROUP_PIO) && pex_avail(pex_pio_load)) {
+            return &rl78_phy_pio;
+        }
+        if (pex_has(PEX_GROUP_GPIO) && pex_avail(pex_gpio_claim)) {
+            return &rl78_phy_gpio;
+        }
+        return NULL;
+    }
+    if (strcmp(name, "pio") == 0) {
+        return (pex_has(PEX_GROUP_PIO) && pex_avail(pex_pio_load)) ? &rl78_phy_pio : NULL;
+    }
+    if (strcmp(name, "gpio") == 0) {
+        return (pex_has(PEX_GROUP_GPIO) && pex_avail(pex_gpio_claim)) ? &rl78_phy_gpio : NULL;
+    }
+    return NULL;
 }
 
 static const rl78_phy_ops_t *active_phy(void) {
-    return s_app.phy ? s_app.phy : &rl78_phy_pio;
+    if (s_app.ctx.connected && s_app.ctx.phy) {
+        return s_app.ctx.phy;
+    }
+    if (s_app.phy) {
+        return s_app.phy;
+    }
+    return rl78_phy_select("auto");
 }
 
 /* ---- Helpers -------------------------------------------------------------- */
@@ -632,13 +664,16 @@ static int op_rl78_ctl(void *arg, const char *params, char *reply, size_t cap) {
     char act[24] = "status";
     pex_json_str(params, "action", act, sizeof act);
 
-    if (strcmp(act, "status") == 0) {
+    if (strcmp(act, "status") == 0 || strcmp(act, "info") == 0) {
+        const rl78_phy_ops_t *phy = active_phy();
+        const char *phy_name = phy ? phy->name : "none";
         pex_jw_t w;
         pex_jw_init(&w, reply, cap);
         pex_jw_obj(&w, NULL);
         pex_jw_str(&w, "target", "rl78_l13");
         pex_jw_str(&w, "transport", "tool0");
-        pex_jw_str(&w, "driver", active_phy()->name);
+        pex_jw_str(&w, "phy", phy_name);
+        pex_jw_str(&w, "driver", phy_name);
         pex_jw_bool(&w, "connected", s_app.ctx.connected);
         pex_jw_int(&w, "tool0", (int64_t)(s_app.ctx.connected ? s_app.ctx.cfg.tool0_pin : RL78_DEFAULT_TOOL0_PIN));
         pex_jw_int(&w, "reset", (int64_t)(s_app.ctx.connected ? s_app.ctx.cfg.reset_pin : RL78_DEFAULT_RESET_PIN));
@@ -653,6 +688,15 @@ static int op_rl78_ctl(void *arg, const char *params, char *reply, size_t cap) {
 
     if (strcmp(act, "connect") == 0) {
         if (s_app.phase != JOB_IDLE) { return reply_err(reply, cap, PEX_EBUSY, "flash job running"); }
+        char phy_name[16] = "auto";
+        if (!pex_json_str(params, "phy", phy_name, sizeof phy_name)) {
+            pex_json_str(params, "driver", phy_name, sizeof phy_name);
+        }
+        const rl78_phy_ops_t *phy = rl78_phy_select(phy_name);
+        if (!phy) {
+            return reply_err(reply, cap, PEX_ENOTSUP, "no matching RL78 TOOL0 PHY");
+        }
+
         rl78_phy_cfg_t cfg;
         cfg.tool0_pin = RL78_DEFAULT_TOOL0_PIN;
         cfg.reset_pin = RL78_DEFAULT_RESET_PIN;
@@ -669,17 +713,24 @@ static int op_rl78_ctl(void *arg, const char *params, char *reply, size_t cap) {
         uint16_t vdd_mv = RL78_DEFAULT_VDD_MV;
         if (pex_json_int(params, "vdd_mv", &iv) && iv >= 1800 && iv <= 5500) { vdd_mv = (uint16_t)iv; }
 
-        int rc = rl78_connect(&s_app.ctx, active_phy(), &cfg, vdd_mv);
+        if (s_app.ctx.connected) {
+            rl78_disconnect(&s_app.ctx);
+        }
+        s_app.phy = NULL;
+
+        int rc = rl78_connect(&s_app.ctx, phy, &cfg, vdd_mv);
         if (rc < 0) {
             char msg[80];
             pex_snprintf(msg, sizeof msg, "RL78 TOOL0 connect failed (rc=%d st1=0x%02x)", rc, s_app.ctx.last_st1);
             return reply_err(reply, cap, rc, msg);
         }
+        s_app.phy = phy;
         pex_jw_t w;
         pex_jw_init(&w, reply, cap);
         pex_jw_obj(&w, NULL);
         pex_jw_bool(&w, "connected", 1);
-        pex_jw_str(&w, "driver", active_phy()->name);
+        pex_jw_str(&w, "phy", phy->name);
+        pex_jw_str(&w, "driver", phy->name);
         pex_jw_int(&w, "tool0", (int64_t)s_app.ctx.cfg.tool0_pin);
         pex_jw_int(&w, "reset", (int64_t)s_app.ctx.cfg.reset_pin);
         pex_jw_int(&w, "baud", (int64_t)s_app.ctx.cfg.baud);
@@ -693,6 +744,7 @@ static int op_rl78_ctl(void *arg, const char *params, char *reply, size_t cap) {
     if (strcmp(act, "disconnect") == 0) {
         job_cleanup();
         rl78_disconnect(&s_app.ctx);
+        s_app.phy = NULL;
         pex_snprintf(reply, cap, "{\"connected\":false}");
         return (int)strlen(reply);
     }
@@ -890,14 +942,21 @@ static int op_rl78_flash(void *arg, const char *params, char *reply, size_t cap)
 
 /* ---- Exported C ABI ------------------------------------------------------- */
 int rl78_exp_connect(uint8_t tool0_pin, int8_t reset_pin, uint32_t baud, uint16_t vdd_mv) {
+    const rl78_phy_ops_t *phy = rl78_phy_select("auto");
+    if (!phy) { return PEX_ENOTSUP; }
+    if (s_app.ctx.connected) { rl78_disconnect(&s_app.ctx); }
+    s_app.phy = NULL;
     rl78_phy_cfg_t cfg = { tool0_pin, reset_pin, baud ? baud : RL78_DEFAULT_BAUD, 1u };
-    return rl78_connect(&s_app.ctx, active_phy(), &cfg, vdd_mv ? vdd_mv : RL78_DEFAULT_VDD_MV);
+    int rc = rl78_connect(&s_app.ctx, phy, &cfg, vdd_mv ? vdd_mv : RL78_DEFAULT_VDD_MV);
+    if (rc == PEX_OK) { s_app.phy = phy; }
+    return rc;
 }
 PEX_EXPORT(rl78_exp_connect);
 
 int rl78_exp_disconnect(void) {
     job_cleanup();
     rl78_disconnect(&s_app.ctx);
+    s_app.phy = NULL;
     return PEX_OK;
 }
 PEX_EXPORT(rl78_exp_disconnect);
@@ -932,6 +991,7 @@ PEX_EXPORT(rl78_exp_reset_run);
 static void stop_all(void) {
     job_cleanup();
     rl78_disconnect(&s_app.ctx);
+    s_app.phy = NULL;
     if (s_app.ops_registered) {
         pex_bus_op_remove("rl78.ctl");
         pex_bus_op_remove("rl78.flash");
@@ -944,9 +1004,9 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     switch (reason) {
     case PEX_INIT:
         {
-            const rl78_phy_ops_t *saved_phy = s_app.phy;
+            const rl78_phy_ops_t *saved_override = s_app.phy_override;
             memset(&s_app, 0, sizeof s_app);
-            s_app.phy = saved_phy;
+            s_app.phy_override = saved_override;
             s_app.job_fd = -1;
         }
         return PEX_OK;

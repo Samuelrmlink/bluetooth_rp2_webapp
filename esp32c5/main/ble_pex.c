@@ -130,14 +130,39 @@ int ble_gatt_resolve(const uint8_t *addr, const char *path) { (void)addr; (void)
 int ble_gatt_where(const uint8_t *addr, int chr, int *si, int *k, char *uuid, size_t ucap) {
     (void)addr; (void)chr; (void)si; (void)k; (void)uuid; (void)ucap; return PEX_ENOTSUP;
 }
+void ble_pex_set_discoverable(bool on) { (void)on; }
+bool ble_pex_is_discoverable(void) { return false; }
+bool ble_pex_is_adv_active(void) { return false; }
+uint16_t ble_pex_mtu_ceiling(void) { return 23; }
+uint16_t ble_pex_mtu_get(void) { return 23; }
+uint16_t ble_pex_mtu_saved(void) { return 23; }
+int ble_pex_mtu_set(uint16_t mtu) { (void)mtu; return PEX_ENOTSUP; }
+void ble_pex_mtu_restore(uint16_t pref, uint16_t saved) { (void)pref; (void)saved; }
+int ble_pex_request_mtu(const uint8_t addr[6], uint16_t want_mtu, uint16_t *old_mtu_out) {
+    (void)addr; (void)want_mtu; (void)old_mtu_out; return PEX_ENOTSUP;
+}
+int ble_pex_cfg_save(void) { return PEX_ENOTSUP; }
+const char *ble_pex_policy_name(void) { return "on_demand"; }
+const char *ble_pex_io_name(void) { return "keyboard_display"; }
+bool ble_pex_mitm(void) { return false; }
+int ble_pex_decline(const uint8_t addr[6]) { (void)addr; return PEX_ENOTSUP; }
+int ble_pex_bonds_json(char *dst, size_t cap) {
+    if (dst && cap) snprintf(dst, cap, "[]");
+    return dst && cap ? 2 : 0;
+}
+void ble_pex_set_mtu_cb(ble_mtu_cb_t fn) { (void)fn; }
+void ble_pex_set_sec_cb(ble_sec_cb_t fn) { (void)fn; }
 
 #else
 
 #include <stdint.h>
 
 #include "esp_log.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "fs_lfs.h"
+#include "mdns_adv.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -185,10 +210,18 @@ static const char *TAG = "ble";
 #define ADV_HI    0x4000
 #define ADV_DEF_MIN 0x00A0
 #define ADV_DEF_MAX 0x00F0
+#define BT_CFG_PATH "cfg/bt.json"
+#define BLE_MTU_MIN 23
+#if defined(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU)
+#define BLE_MTU_CEILING CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU
+#else
+#define BLE_MTU_CEILING 256
+#endif
 
 enum { POL_NEVER = 0, POL_ON_DEMAND = 1, POL_ALWAYS = 2 };
 enum { DISC_IDLE = 0, DISC_SEC, DISC_MTU, DISC_SVC, DISC_CHR, DISC_DSC };
 enum { OP_NONE = 0, OP_READ, OP_WRITE, OP_SUB };
+enum { MTU_IDLE = 0, MTU_WAIT_DISC = 1, MTU_WAIT_DELAY = 2, MTU_RECONNECTING = 3, MTU_DIRECT = 4 };
 
 typedef struct {
     int id;
@@ -265,6 +298,7 @@ typedef struct {
         uint8_t data[QDATA];
     } op;
     uint8_t io_action;
+    uint8_t io_disp_pin_valid;
     uint32_t io_numcmp;
     /* Set by pex_bt_pair when a bond is already stored. ENC_CHANGE then
      * reports a restore, or asks the poll to delete the bond and pair. */
@@ -294,8 +328,10 @@ static link_t s_link[NLINK];
 static volatile int s_synced;
 static volatile int s_policy = POL_ON_DEMAND;
 static volatile int s_store_pass;
-static uint8_t s_io = BLE_HS_IO_NO_INPUT_OUTPUT;
+static uint8_t s_io = BLE_HS_IO_KEYBOARD_DISPLAY;
 static int s_mitm;
+static uint16_t s_pref_mtu = BLE_MTU_CEILING;
+static uint16_t s_saved_mtu = BLE_MTU_CEILING;
 static uint8_t s_own;
 static int s_rnd_valid;
 static uint8_t s_rnd_le[6];
@@ -304,6 +340,44 @@ static uint8_t s_adv[31], s_rsp[31];
 static uint8_t s_adv_len, s_rsp_len;
 static uint16_t s_imin = ADV_DEF_MIN, s_imax = ADV_DEF_MAX;
 static int s_adv_want;
+static int s_discoverable;
+static int s_adv_hold;
+static char s_adv_name[32];
+
+/* Live per-link ATT MTU request state (gatt.mtu). */
+static struct {
+    bool active;
+    uint8_t stage;
+    uint8_t addr[6];
+    uint8_t addr_type;
+    int was_web;
+    uint16_t old_mtu;
+    uint16_t want_mtu;
+    uint32_t deadline_ms;
+    uint32_t next_ms;
+} s_mtu_req;
+static ble_mtu_result_t s_mtu_done;
+static int s_mtu_done_pending;
+static ble_mtu_cb_t s_mtu_cb;
+
+#define SECQ_DEPTH 8
+typedef struct {
+    uint8_t addr[6];
+    int kind;
+    uint32_t value;
+    char detail[16];
+} sec_ev_t;
+static sec_ev_t s_secq[SECQ_DEPTH];
+static uint32_t s_secq_head, s_secq_tail;
+static ble_sec_cb_t s_sec_cb;
+
+static const struct { const char *name; uint8_t cap; } IO_NAMES[] = {
+    { "no_input_no_output", BLE_HS_IO_NO_INPUT_OUTPUT },
+    { "display_only",       BLE_HS_IO_DISPLAY_ONLY },
+    { "display_yes_no",     BLE_HS_IO_DISPLAY_YESNO },
+    { "keyboard_only",      BLE_HS_IO_KEYBOARD_ONLY },
+    { "keyboard_display",   BLE_HS_IO_KEYBOARD_DISPLAY },
+};
 
 static ble_store_read_fn *s_orig_read;
 static ble_store_status_fn *s_orig_status;
@@ -451,6 +525,79 @@ static int any_busy(void) {
     }
     return 0;
 }
+static int free_link_exists(void) {
+    for (int i = 0; i < NLINK; i++) {
+        if (!s_link[i].used) return 1;
+    }
+    return 0;
+}
+
+static void sec_push(const uint8_t *addr, int kind, uint32_t value, const char *detail) {
+    taskENTER_CRITICAL(&s_mux);
+    if (s_secq_head - s_secq_tail >= SECQ_DEPTH) s_secq_tail++;
+    sec_ev_t *e = &s_secq[s_secq_head++ % SECQ_DEPTH];
+    memset(e, 0, sizeof *e);
+    if (addr) memcpy(e->addr, addr, 6);
+    e->kind = kind;
+    e->value = value;
+    if (detail) {
+        size_t n = strlen(detail);
+        if (n >= sizeof e->detail) n = sizeof e->detail - 1;
+        memcpy(e->detail, detail, n);
+        e->detail[n] = 0;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+static void mtu_req_finish(const char *status, uint16_t got, bool changed, const char *msg) {
+    ble_mtu_result_t res;
+    memset(&res, 0, sizeof res);
+    taskENTER_CRITICAL(&s_mux);
+    if (!s_mtu_req.active) { taskEXIT_CRITICAL(&s_mux); return; }
+    memcpy(res.addr, s_mtu_req.addr, 6);
+    res.previous = s_mtu_req.old_mtu;
+    res.requested = s_mtu_req.want_mtu;
+    res.mtu = got;
+    res.changed = changed;
+    s_mtu_req.active = false;
+    s_mtu_req.stage = MTU_IDLE;
+    taskEXIT_CRITICAL(&s_mux);
+    snprintf(res.status, sizeof res.status, "%s", status ? status : "failed");
+    snprintf(res.message, sizeof res.message, "%s", msg ? msg : "");
+    ble_att_set_preferred_mtu(s_pref_mtu);
+    taskENTER_CRITICAL(&s_mux);
+    s_mtu_done = res;
+    s_mtu_done_pending = 1;
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+static void mtu_req_finish_got(uint16_t got) {
+    uint16_t old = 0, want = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (!s_mtu_req.active) { taskEXIT_CRITICAL(&s_mux); return; }
+    old = s_mtu_req.old_mtu;
+    want = s_mtu_req.want_mtu;
+    taskEXIT_CRITICAL(&s_mux);
+    bool changed = (got != old);
+    char msg[96];
+    const char *st;
+    if (got == want && changed) {
+        st = "ok";
+        snprintf(msg, sizeof msg, "MTU changed: %u -> %u", (unsigned)old, (unsigned)got);
+    } else if (got == want) {
+        st = "unchanged";
+        snprintf(msg, sizeof msg, "MTU confirmed at %u", (unsigned)got);
+    } else if (changed) {
+        st = "capped";
+        snprintf(msg, sizeof msg, "MTU changed: %u -> %u (device capped below %u)",
+                 (unsigned)old, (unsigned)got, (unsigned)want);
+    } else {
+        st = "unchanged";
+        snprintf(msg, sizeof msg, "MTU stayed at %u (device did not accept %u)",
+                 (unsigned)got, (unsigned)want);
+    }
+    mtu_req_finish(st, got, changed, msg);
+}
 
 static void emit(const uint8_t *addr, int kind, int chr, const void *data, uint16_t len, int status) {
     taskENTER_CRITICAL(&s_mux);
@@ -479,6 +626,13 @@ static void fail_link(link_t *l) {
     l->ready = 0;
     l->op.kind = OP_NONE;
     emit(addr, PEX_BT_FAILED, -1, NULL, 0, 0);
+    int mtu_fail = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_mtu_req.active && s_mtu_req.stage == MTU_RECONNECTING && addr_is(addr, s_mtu_req.addr)) {
+        mtu_fail = 1;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (mtu_fail) mtu_req_finish("failed", 0, false, "GATT discovery failed after reconnect");
 }
 
 static int issue_op(link_t *l);
@@ -566,6 +720,17 @@ static void become_ready(link_t *l) {
     l->disc = DISC_IDLE;
     l->ready = 1;
     emit(addr, PEX_BT_READY, -1, NULL, 0, 0);
+    int mtu_done = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_mtu_req.active && s_mtu_req.stage == MTU_RECONNECTING && addr_is(addr, s_mtu_req.addr)) {
+        mtu_done = 1;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (mtu_done) {
+        uint16_t got = l->mtu ? l->mtu : ble_att_mtu(l->handle);
+        if (got < BLE_MTU_MIN) got = BLE_MTU_MIN;
+        mtu_req_finish_got(got);
+    }
 }
 static void start_dsc(link_t *l) {
     while (l->disc_i < l->nchr) {
@@ -680,11 +845,14 @@ static int on_gatt(uint16_t conn, const struct ble_gatt_error *err, struct ble_g
         return 0;
     }
     int att = att_of((uint16_t)err->status);
-    if (wants_sec(att) && s_policy == POL_ON_DEMAND && !l->op.retried) {
-        l->op.retried = 1;
-        l->wait_sec = 1;
-        if (ble_gap_security_initiate(l->handle) == 0) return 0;
-        l->wait_sec = 0;
+    if (wants_sec(att)) {
+        sec_push(l->addr, BLE_SEC_CB_REQUIRED, (uint32_t)att, ble_pex_policy_name());
+        if (s_policy == POL_ON_DEMAND && !l->op.retried) {
+            l->op.retried = 1;
+            l->wait_sec = 1;
+            if (ble_gap_security_initiate(l->handle) == 0) return 0;
+            l->wait_sec = 0;
+        }
     }
     int st = att ? att : (err->status & 0xff) << 8;
     complete_op(l, st, NULL, 0);
@@ -883,6 +1051,13 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
                 memcpy(addr, l->addr, 6);
                 link_clear(l);
                 emit(addr, PEX_BT_FAILED, -1, NULL, 0, ev->connect.status & 0xff);
+                int mtu_fail = 0;
+                taskENTER_CRITICAL(&s_mux);
+                if (s_mtu_req.active && s_mtu_req.stage == MTU_RECONNECTING && addr_is(addr, s_mtu_req.addr)) {
+                    mtu_fail = 1;
+                }
+                taskEXIT_CRITICAL(&s_mux);
+                if (mtu_fail) mtu_req_finish("failed", 0, false, "Could not reconnect to negotiate MTU");
             }
             return 0;
         }
@@ -892,6 +1067,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
             if (l) link_clear(l);
             return 0;
         }
+        if (desc.role == BLE_GAP_ROLE_SLAVE) l = NULL;
         if (!l) {
             for (int i = 0; i < NLINK; i++) if (!s_link[i].used) { l = &s_link[i]; break; }
             if (!l) {
@@ -918,6 +1094,21 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         link_clear(l);
         if (up) emit(addr, PEX_BT_LINK_DOWN, -1, NULL, 0, ev->disconnect.reason & 0xff);
         else emit(addr, PEX_BT_FAILED, -1, NULL, 0, ev->disconnect.reason & 0xff);
+        int mtu_stage = MTU_IDLE;
+        taskENTER_CRITICAL(&s_mux);
+        if (s_mtu_req.active && addr_is(addr, s_mtu_req.addr)) {
+            mtu_stage = s_mtu_req.stage;
+            if (mtu_stage == MTU_WAIT_DISC) {
+                s_mtu_req.stage = MTU_WAIT_DELAY;
+                s_mtu_req.next_ms = pex_port_ms() + 150u;
+            }
+        }
+        taskEXIT_CRITICAL(&s_mux);
+        if (mtu_stage == MTU_DIRECT) {
+            mtu_req_finish("failed", 0, false, "Disconnected during MTU exchange");
+        } else if (mtu_stage == MTU_RECONNECTING) {
+            mtu_req_finish("failed", 0, false, "Disconnected before MTU negotiation completed");
+        }
         return 0;
     }
     case BLE_GAP_EVENT_MTU: {
@@ -974,18 +1165,20 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         if (!l) return 0;
         l->asked = 1;
         l->io_action = ev->passkey.params.action;
+        l->io_disp_pin_valid = 0;
         l->io_numcmp = ev->passkey.params.numcmp;
         if (s_policy == POL_NEVER) {
             l->refuse = 1;
             emit(l->addr, PEX_BT_PAIR_FAIL, -1, NULL, 0, 0);
             return 0;
         }
-        {
-            int kind = 0;
-            if (l->io_action == BLE_SM_IOACT_INPUT) kind = PEX_BT_PASSKEY;
-            else if (l->io_action == BLE_SM_IOACT_DISP) kind = PEX_BT_PASSKEY_DISP;
-            else if (l->io_action == BLE_SM_IOACT_NUMCMP) kind = PEX_BT_CONFIRM;
-            if (kind) emit(l->addr, kind, -1, NULL, 0, 0);
+        if (l->io_action == BLE_SM_IOACT_INPUT) {
+            emit(l->addr, PEX_BT_PASSKEY, -1, NULL, 0, 0);
+        } else if (l->io_action == BLE_SM_IOACT_DISP) {
+            emit(l->addr, PEX_BT_PASSKEY_DISP, -1, NULL, 0, 0);
+        } else if (l->io_action == BLE_SM_IOACT_NUMCMP) {
+            uint32_t num = l->io_numcmp;
+            emit(l->addr, PEX_BT_CONFIRM, -1, &num, (uint16_t)sizeof num, 0);
         }
         return 0;
     }
@@ -1025,23 +1218,49 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
     }
 }
 
+static void apply_sm(void);
+
 static int adv_apply(void) {
+    static const uint8_t empty = 0;
     if (!s_synced) return PEX_OK;
     if (ble_gap_adv_active()) ble_gap_adv_stop();
-    if (s_adv_len) {
+    if (s_adv_want && s_adv_len) {
         int rc = ble_gap_adv_set_data(s_adv, s_adv_len);
         if (rc) return nim_rc(rc);
-    }
-    if (s_rsp_len) {
-        int rc = ble_gap_adv_rsp_set_data(s_rsp, s_rsp_len);
+        if (s_rsp_len) {
+            rc = ble_gap_adv_rsp_set_data(s_rsp, s_rsp_len);
+            if (rc) return nim_rc(rc);
+        } else {
+            ble_gap_adv_rsp_set_data(&empty, 0);
+        }
+    } else {
+        /* Default discoverable advertising: Flags (0x06) + board mDNS hostname
+         * (truncated to fit 31-byte AD: 3 B flags + 2 B name header + <=26 B). */
+        const char *hn = mdns_adv_hostname();
+        if (!hn || !hn[0]) hn = "btgw";
+        size_t hlen = strlen(hn);
+        bool trunc = hlen > 26;
+        size_t nlen = trunc ? 26 : hlen;
+        uint8_t def_adv[31];
+        def_adv[0] = 2;
+        def_adv[1] = 0x01; /* Flags */
+        def_adv[2] = 0x06; /* LE General Discoverable | BR/EDR Not Supported */
+        def_adv[3] = (uint8_t)(nlen + 1);
+        def_adv[4] = trunc ? 0x08 : 0x09; /* Shortened / Complete Local Name */
+        memcpy(def_adv + 5, hn, nlen);
+        uint8_t def_adv_len = (uint8_t)(5 + nlen);
+        ble_svc_gap_device_name_set(hn);
+        snprintf(s_adv_name, sizeof s_adv_name, "%s", hn);
+        int rc = ble_gap_adv_set_data(def_adv, def_adv_len);
         if (rc) return nim_rc(rc);
+        ble_gap_adv_rsp_set_data(&empty, 0);
     }
     struct ble_gap_adv_params p;
     memset(&p, 0, sizeof p);
     p.conn_mode = BLE_GAP_CONN_MODE_UND;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    p.itvl_min = s_imin;
-    p.itvl_max = s_imax;
+    p.itvl_min = s_adv_want ? s_imin : ADV_DEF_MIN;
+    p.itvl_max = s_adv_want ? s_imax : ADV_DEF_MAX;
     int rc = ble_gap_adv_start(s_own ? s_own : BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &p, gap_event, NULL);
     return rc == 0 || rc == BLE_HS_EALREADY ? PEX_OK : nim_rc(rc);
 }
@@ -1053,8 +1272,10 @@ static void on_sync(void) {
         ble_hs_util_ensure_addr(0);
         ble_hs_id_infer_auto(0, &s_own);
     }
+    apply_sm();
+    ble_att_set_preferred_mtu(s_pref_mtu);
     s_synced = 1;
-    if (s_adv_want) adv_apply();
+    if (s_adv_want || (s_discoverable && !s_adv_hold)) adv_apply();
 }
 static void on_reset(int reason) {
     s_synced = 0;
@@ -1211,15 +1432,52 @@ static void host_task(void *arg) {
     nimble_port_freertos_deinit();
 }
 
-static const struct { const char *name; uint8_t cap; } IO_NAMES[] = {
-    { "no_input_no_output", BLE_HS_IO_NO_INPUT_OUTPUT },
-    { "display_only",       BLE_HS_IO_DISPLAY_ONLY },
-    { "display_yes_no",     BLE_HS_IO_DISPLAY_YESNO },
-    { "keyboard_only",      BLE_HS_IO_KEYBOARD_ONLY },
-    { "keyboard_display",   BLE_HS_IO_KEYBOARD_DISPLAY },
-};
+static link_t *connected(const uint8_t *addr);
+static int connect_with_type(const uint8_t *addr, uint8_t at, int web);
+
+static void bt_cfg_load(void) {
+    char buf[256];
+    size_t got = 0;
+    if (fs_read_file(BT_CFG_PATH, buf, sizeof buf - 1, &got) != 0 || got == 0) {
+        return;
+    }
+    buf[got] = 0;
+    char io[24];
+    if (pex_json_str(buf, "io_capability", io, sizeof io)) {
+        for (size_t i = 0; i < sizeof IO_NAMES / sizeof IO_NAMES[0]; i++) {
+            if (strcmp(IO_NAMES[i].name, io) == 0) {
+                s_io = IO_NAMES[i].cap;
+                break;
+            }
+        }
+    }
+    int b = 0;
+    if (pex_json_bool(buf, "mitm", &b)) s_mitm = b != 0;
+    int64_t mtu = 0;
+    if (pex_json_int(buf, "max_mtu", &mtu) && mtu >= BLE_MTU_MIN && mtu <= BLE_MTU_CEILING) {
+        s_pref_mtu = (uint16_t)mtu;
+        s_saved_mtu = (uint16_t)mtu;
+    }
+    if (pex_json_bool(buf, "ble_discoverable", &b)) {
+        s_discoverable = b != 0;
+    }
+    ESP_LOGI(TAG, "cfg/bt.json: io=%s mitm=%d mtu=%u disc=%d",
+             ble_pex_io_name(), s_mitm, (unsigned)s_pref_mtu, s_discoverable);
+}
+
+int ble_pex_cfg_save(void) {
+    char buf[256];
+    int n = snprintf(buf, sizeof buf,
+        "{\"max_mtu\":%u,\"io_capability\":\"%s\",\"mitm\":%s,\"ble_discoverable\":%s}\n",
+        (unsigned)s_saved_mtu, ble_pex_io_name(),
+        s_mitm ? "true" : "false",
+        s_discoverable ? "true" : "false");
+    if (n <= 0 || (size_t)n >= sizeof buf) return PEX_ENOMEM;
+    return fs_write_file(BT_CFG_PATH, buf, (size_t)n) == 0 ? PEX_OK : PEX_EIO;
+}
 
 void ble_pex_start(void) {
+    bt_cfg_load();
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "nimble_port_init %d", (int)err);
@@ -1230,7 +1488,7 @@ void ble_pex_start(void) {
     apply_sm();
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    ble_svc_gap_device_name_set("btgw");
+    ble_svc_gap_device_name_set(mdns_adv_hostname());
     reserve_gatt();
     ble_store_config_init();
     s_orig_read = ble_hs_cfg.store_read_cb;
@@ -1257,6 +1515,8 @@ void ble_pex_poll(void) {
     static uint8_t req[512], rsp[512], data[QDATA];
     static qent_t copy;
     static listener_t snap[LISTENERS];
+    static ble_mtu_result_t mtu_res;
+    static sec_ev_t sec_copy;
     if (busy) return;
     busy = 1;
     for (int i = 0; i < NLINK; i++) {
@@ -1292,7 +1552,59 @@ void ble_pex_poll(void) {
             if (!l->connecting) ble_gap_terminate(l->handle, BLE_ERR_REM_USER_CONN_TERM);
         }
     }
-    if (s_adv_want && s_synced && !ble_gap_adv_active()) adv_apply();
+
+    /* Drive live ATT MTU renegotiation timers (reconnect delay & timeout). */
+    {
+        uint32_t now = pex_port_ms();
+        int do_reconn = 0, do_timeout = 0, was_direct = 0;
+        uint8_t raddr[6], rtype = 0;
+        int rweb = 0;
+        uint16_t rwant = 0;
+        taskENTER_CRITICAL(&s_mux);
+        if (s_mtu_req.active) {
+            if (s_mtu_req.stage == MTU_WAIT_DELAY && (int32_t)(now - s_mtu_req.next_ms) >= 0) {
+                do_reconn = 1;
+                memcpy(raddr, s_mtu_req.addr, 6);
+                rtype = s_mtu_req.addr_type;
+                rweb = s_mtu_req.was_web;
+                rwant = s_mtu_req.want_mtu;
+            }
+            if ((int32_t)(now - s_mtu_req.deadline_ms) >= 0) {
+                do_timeout = 1;
+                was_direct = (s_mtu_req.stage == MTU_DIRECT);
+            }
+        }
+        taskEXIT_CRITICAL(&s_mux);
+        if (do_reconn && !do_timeout && !any_busy()) {
+            taskENTER_CRITICAL(&s_mux);
+            if (s_mtu_req.active && s_mtu_req.stage == MTU_WAIT_DELAY) {
+                s_mtu_req.stage = MTU_RECONNECTING;
+            }
+            taskEXIT_CRITICAL(&s_mux);
+            ble_att_set_preferred_mtu(rwant);
+            int rc = connect_with_type(raddr, rtype, rweb);
+            if (rc != PEX_EPENDING && rc != PEX_OK) {
+                taskENTER_CRITICAL(&s_mux);
+                if (s_mtu_req.active && s_mtu_req.stage == MTU_RECONNECTING) {
+                    s_mtu_req.stage = MTU_WAIT_DELAY;
+                }
+                taskEXIT_CRITICAL(&s_mux);
+            }
+        }
+        if (do_timeout) {
+            mtu_req_finish("failed", 0, false,
+                           was_direct ? "Timed out waiting for MTU exchange"
+                                      : "Timed out waiting for device to reconnect");
+        }
+    }
+
+    {
+        int want_adv = s_adv_want || (s_discoverable && !s_adv_hold);
+        if (want_adv && s_synced && !link_connecting() && free_link_exists()) {
+            int name_changed = (!s_adv_want && strcmp(s_adv_name, mdns_adv_hostname()) != 0);
+            if (!ble_gap_adv_active() || name_changed) adv_apply();
+        }
+    }
 
     int pend = 0;
     uint16_t conn = 0, handle = 0, len = 0;
@@ -1339,7 +1651,52 @@ void ble_pex_poll(void) {
                 pex_call(snap[i].mod, (uint32_t)(uintptr_t)snap[i].fn,
                          (uint32_t)(uintptr_t)snap[i].arg, (uint32_t)(uintptr_t)&ev, 0, 0);
         }
+        /* For BLE_SM_IOACT_DISP, NimBLE expects the app to choose and inject a
+         * 6-digit passkey. If no listener (e.g. role_hw) injected one above,
+         * pick a random 6-digit passkey now and notify ble_web to display it. */
+        if (ev.kind == PEX_BT_PASSKEY_DISP) {
+            link_t *l = connected(ev.addr);
+            if (l && l->io_action == BLE_SM_IOACT_DISP) {
+                uint32_t pin = esp_random() % 1000000u;
+                struct ble_sm_io io;
+                memset(&io, 0, sizeof io);
+                io.action = BLE_SM_IOACT_DISP;
+                io.passkey = pin;
+                if (ble_sm_inject_io(l->handle, &io) == 0) {
+                    l->io_action = 0;
+                    l->io_numcmp = pin;
+                    if (s_sec_cb) s_sec_cb(ev.addr, BLE_SEC_CB_DISP, pin, NULL);
+                }
+            } else if (l && l->io_disp_pin_valid) {
+                uint32_t pin = l->io_numcmp;
+                l->io_disp_pin_valid = 0;
+                if (s_sec_cb) s_sec_cb(ev.addr, BLE_SEC_CB_DISP, pin, NULL);
+            }
+        }
     }
+
+    for (;;) {
+        int have = 0;
+        taskENTER_CRITICAL(&s_mux);
+        if (s_secq_tail != s_secq_head) {
+            sec_copy = s_secq[s_secq_tail++ % SECQ_DEPTH];
+            have = 1;
+        }
+        taskEXIT_CRITICAL(&s_mux);
+        if (!have) break;
+        if (s_sec_cb) s_sec_cb(sec_copy.addr, sec_copy.kind, sec_copy.value, sec_copy.detail);
+    }
+
+    int have_mtu = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_mtu_done_pending) {
+        mtu_res = s_mtu_done;
+        s_mtu_done_pending = 0;
+        have_mtu = 1;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (have_mtu && s_mtu_cb) s_mtu_cb(&mtu_res);
+
     busy = 0;
 }
 
@@ -1483,20 +1840,13 @@ int pex_bt_uuids128(const uint8_t *addr, char (*out)[37], int max) {
     return n;
 }
 
-int pex_bt_connect(const uint8_t *addr) {
+static int connect_with_type(const uint8_t *addr, uint8_t at, int web) {
     if (!addr) return PEX_EINVAL;
     if (!s_synced) return PEX_ESTATE;
     link_t *have = link_by_addr(addr);
     if (have && have->web && pex_self()) return PEX_EBUSY;
     if (have && !have->connecting) return PEX_OK;
     if (any_busy()) return PEX_EBUSY;
-    uint8_t at = 0xff;
-    taskENTER_CRITICAL(&s_mux);
-    for (int i = 0; i < s_nscan; i++) {
-        if (addr_is(s_scan[i].addr, addr)) { at = s_scan[i].addr_type; break; }
-    }
-    taskEXIT_CRITICAL(&s_mux);
-    if (at == 0xff) return PEX_ENOENT;
     if (ble_gap_disc_active()) ble_gap_disc_cancel();
     link_t *l = NULL;
     for (int i = 0; i < NLINK; i++) if (!s_link[i].used) { l = &s_link[i]; break; }
@@ -1504,7 +1854,8 @@ int pex_bt_connect(const uint8_t *addr) {
     memset(l, 0, sizeof *l);
     l->used = 1;
     l->connecting = 1;
-    l->owner = pex_self();
+    l->web = web ? 1 : 0;
+    l->owner = web ? NULL : pex_self();
     memcpy(l->addr, addr, 6);
     l->addr_type = at;
     ble_addr_t peer;
@@ -1524,6 +1875,23 @@ int pex_bt_connect(const uint8_t *addr) {
     int rc = ble_gap_connect(own, &peer, BLE_HS_FOREVER, &cp, gap_event, NULL);
     if (rc) { link_clear(l); return nim_rc(rc); }
     return PEX_EPENDING;
+}
+
+int pex_bt_connect(const uint8_t *addr) {
+    if (!addr) return PEX_EINVAL;
+    if (!s_synced) return PEX_ESTATE;
+    link_t *have = link_by_addr(addr);
+    if (have && have->web && pex_self()) return PEX_EBUSY;
+    if (have && !have->connecting) return PEX_OK;
+    if (any_busy()) return PEX_EBUSY;
+    uint8_t at = 0xff;
+    taskENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < s_nscan; i++) {
+        if (addr_is(s_scan[i].addr, addr)) { at = s_scan[i].addr_type; break; }
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (at == 0xff) return PEX_ENOENT;
+    return connect_with_type(addr, at, 0);
 }
 
 int pex_bt_disconnect(const uint8_t *addr) {
@@ -1686,12 +2054,14 @@ int pex_adv_start(uint16_t interval_min, uint16_t interval_max) {
     if (imin < ADV_LO || imax > ADV_HI || imin > imax) return PEX_EINVAL;
     s_imin = imin;
     s_imax = imax;
+    s_adv_hold = 0;
     s_adv_want = 1;
     if (!s_synced) return PEX_OK;
     return adv_apply();
 }
 int pex_adv_stop(void) {
     s_adv_want = 0;
+    s_adv_hold = 1;
     if (s_synced && ble_gap_adv_active()) {
         int rc = ble_gap_adv_stop();
         if (rc && rc != BLE_HS_EALREADY) return nim_rc(rc);
@@ -1734,12 +2104,21 @@ int pex_bt_passkey(const uint8_t *addr, uint32_t passkey) {
     link_t *l = connected(addr);
     if (!l) return PEX_ENOENT;
     if (l->io_action != BLE_SM_IOACT_INPUT && l->io_action != BLE_SM_IOACT_DISP) return PEX_EINVAL;
+    uint8_t act = l->io_action;
     struct ble_sm_io io;
     memset(&io, 0, sizeof io);
-    io.action = l->io_action;
+    io.action = act;
     io.passkey = passkey;
     int rc = ble_sm_inject_io(l->handle, &io);
-    if (rc == 0) l->io_action = 0;
+    if (rc == 0) {
+        l->io_action = 0;
+        if (act == BLE_SM_IOACT_DISP) {
+            l->io_numcmp = passkey;
+            l->io_disp_pin_valid = 1;
+        } else if (pex_self()) {
+            sec_push(addr, BLE_SEC_CB_ANSWERED, 0, "script");
+        }
+    }
     return rc == 0 ? PEX_OK : PEX_EINVAL;
 }
 int pex_bt_confirm(const uint8_t *addr, int accept) {
@@ -1752,7 +2131,10 @@ int pex_bt_confirm(const uint8_t *addr, int accept) {
     io.action = BLE_SM_IOACT_NUMCMP;
     io.numcmp_accept = accept ? 1 : 0;
     int rc = ble_sm_inject_io(l->handle, &io);
-    if (rc == 0) l->io_action = 0;
+    if (rc == 0) {
+        l->io_action = 0;
+        if (pex_self()) sec_push(addr, BLE_SEC_CB_ANSWERED, 0, "script");
+    }
     return rc == 0 ? PEX_OK : PEX_EIO;
 }
 int pex_bt_forget(const uint8_t *addr) {
@@ -1824,7 +2206,7 @@ int pex_bt_set_addr(const uint8_t addr[6], int random) {
     int rc = ble_hs_id_set_rnd(le);
     if (rc) return PEX_EINVAL;
     s_own = BLE_OWN_ADDR_RANDOM;
-    if (s_adv_want) adv_apply();
+    if (s_adv_want || (s_discoverable && !s_adv_hold)) adv_apply();
     return PEX_OK;
 }
 
@@ -1973,6 +2355,217 @@ int ble_state(char *addr18) {
     }
     return 1;
 }
+
+void ble_pex_set_discoverable(bool on) {
+    s_discoverable = on ? 1 : 0;
+    if (s_discoverable) {
+        s_adv_hold = 0;
+        if (!s_adv_want && s_synced && !ble_gap_adv_active() && !link_connecting()) {
+            adv_apply();
+        }
+    } else {
+        s_adv_want = 0;
+        s_adv_hold = 0;
+        if (s_synced && ble_gap_adv_active()) {
+            ble_gap_adv_stop();
+        }
+    }
+}
+
+bool ble_pex_is_discoverable(void) {
+    return s_discoverable != 0;
+}
+
+bool ble_pex_is_adv_active(void) {
+    return s_synced && ble_gap_adv_active() != 0;
+}
+
+uint16_t ble_pex_mtu_ceiling(void) {
+    return BLE_MTU_CEILING;
+}
+
+uint16_t ble_pex_mtu_get(void) {
+    return s_pref_mtu;
+}
+
+uint16_t ble_pex_mtu_saved(void) {
+    return s_saved_mtu;
+}
+
+int ble_pex_mtu_set(uint16_t mtu) {
+    if (mtu < BLE_MTU_MIN || mtu > BLE_MTU_CEILING) return PEX_EINVAL;
+    s_pref_mtu = mtu;
+    s_saved_mtu = mtu;
+    bool req_active = false;
+    taskENTER_CRITICAL(&s_mux);
+    req_active = s_mtu_req.active;
+    taskEXIT_CRITICAL(&s_mux);
+    if (s_synced && !req_active) {
+        ble_att_set_preferred_mtu(mtu);
+    }
+    return PEX_OK;
+}
+
+void ble_pex_mtu_restore(uint16_t pref, uint16_t saved) {
+    s_pref_mtu = pref;
+    s_saved_mtu = saved;
+    bool req_active = false;
+    taskENTER_CRITICAL(&s_mux);
+    req_active = s_mtu_req.active;
+    taskEXIT_CRITICAL(&s_mux);
+    if (s_synced && !req_active) {
+        ble_att_set_preferred_mtu(pref);
+    }
+}
+
+static int on_live_mtu(uint16_t conn, const struct ble_gatt_error *err, uint16_t mtu, void *arg) {
+    link_t *l = &s_link[(int)(intptr_t)arg];
+    int match = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_mtu_req.active && s_mtu_req.stage == MTU_DIRECT && l->used && addr_is(l->addr, s_mtu_req.addr)) {
+        match = 1;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (!match) return 0;
+    if (err->status == 0) {
+        uint16_t got = mtu >= BLE_MTU_MIN ? mtu : ble_att_mtu(conn);
+        if (got < BLE_MTU_MIN) got = BLE_MTU_MIN;
+        l->mtu = got;
+        mtu_req_finish_got(got);
+        return 0;
+    }
+    /* Peer rejected or failed a second ATT Exchange MTU on the active link:
+     * fall back to a clean disconnect + reconnect with the desired MTU. */
+    taskENTER_CRITICAL(&s_mux);
+    if (s_mtu_req.active && s_mtu_req.stage == MTU_DIRECT) {
+        s_mtu_req.stage = MTU_WAIT_DISC;
+        s_mtu_req.deadline_ms = pex_port_ms() + 20000u;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    int trc = ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+    if (trc != 0 && trc != BLE_HS_EALREADY) {
+        mtu_req_finish("failed", 0, false, "MTU exchange rejected by peer");
+    }
+    return 0;
+}
+
+int ble_pex_request_mtu(const uint8_t addr[6], uint16_t want_mtu, uint16_t *old_mtu_out) {
+    if (!addr) return PEX_EINVAL;
+    if (!s_synced) return PEX_ESTATE;
+    link_t *l = connected(addr);
+    if (!l) return PEX_ENOENT;
+    if (want_mtu < BLE_MTU_MIN || want_mtu > BLE_MTU_CEILING) return PEX_EINVAL;
+    uint16_t old_mtu = l->mtu ? l->mtu : ble_att_mtu(l->handle);
+    if (old_mtu < BLE_MTU_MIN) old_mtu = BLE_MTU_MIN;
+    if (old_mtu_out) *old_mtu_out = old_mtu;
+
+    taskENTER_CRITICAL(&s_mux);
+    if (s_mtu_req.active) {
+        taskEXIT_CRITICAL(&s_mux);
+        return PEX_EBUSY;
+    }
+    memset(&s_mtu_req, 0, sizeof s_mtu_req);
+    s_mtu_req.active = true;
+    s_mtu_req.stage = MTU_DIRECT;
+    memcpy(s_mtu_req.addr, l->addr, 6);
+    s_mtu_req.addr_type = l->addr_type;
+    s_mtu_req.was_web = l->web;
+    s_mtu_req.old_mtu = old_mtu;
+    s_mtu_req.want_mtu = want_mtu;
+    s_mtu_req.deadline_ms = pex_port_ms() + 10000u;
+    taskEXIT_CRITICAL(&s_mux);
+
+    ble_att_set_preferred_mtu(want_mtu);
+    int rc = ble_gattc_exchange_mtu(l->handle, on_live_mtu, (void *)(intptr_t)link_index(l));
+    if (rc == 0) return PEX_OK;
+    if (rc == BLE_HS_EALREADY) {
+        /* Already exchanged on this link: disconnect and reconnect cleanly so
+         * the new preferred MTU is exchanged on a fresh ATT connection. */
+        taskENTER_CRITICAL(&s_mux);
+        s_mtu_req.stage = MTU_WAIT_DISC;
+        s_mtu_req.deadline_ms = pex_port_ms() + 20000u;
+        taskEXIT_CRITICAL(&s_mux);
+        int trc = ble_gap_terminate(l->handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (trc == 0 || trc == BLE_HS_EALREADY) return PEX_OK;
+        taskENTER_CRITICAL(&s_mux);
+        s_mtu_req.active = false;
+        s_mtu_req.stage = MTU_IDLE;
+        taskEXIT_CRITICAL(&s_mux);
+        ble_att_set_preferred_mtu(s_pref_mtu);
+        return nim_rc(trc);
+    }
+    taskENTER_CRITICAL(&s_mux);
+    s_mtu_req.active = false;
+    s_mtu_req.stage = MTU_IDLE;
+    taskEXIT_CRITICAL(&s_mux);
+    ble_att_set_preferred_mtu(s_pref_mtu);
+    return nim_rc(rc);
+}
+
+const char *ble_pex_policy_name(void) {
+    if (s_policy == POL_NEVER) return "never";
+    if (s_policy == POL_ALWAYS) return "always";
+    return "on_demand";
+}
+
+const char *ble_pex_io_name(void) {
+    for (size_t i = 0; i < sizeof IO_NAMES / sizeof IO_NAMES[0]; i++) {
+        if (IO_NAMES[i].cap == s_io) return IO_NAMES[i].name;
+    }
+    return "keyboard_display";
+}
+
+bool ble_pex_mitm(void) {
+    return s_mitm != 0;
+}
+
+int ble_pex_decline(const uint8_t addr[6]) {
+    if (!addr) return PEX_EINVAL;
+    link_t *l = connected(addr);
+    if (!l) return PEX_ENOENT;
+    if (l->io_action == BLE_SM_IOACT_NUMCMP) {
+        struct ble_sm_io io;
+        memset(&io, 0, sizeof io);
+        io.action = BLE_SM_IOACT_NUMCMP;
+        io.numcmp_accept = 0;
+        int rc = ble_sm_inject_io(l->handle, &io);
+        l->io_action = 0;
+        return rc == 0 ? PEX_OK : PEX_EIO;
+    }
+    l->io_action = 0;
+    int rc = ble_gap_terminate(l->handle, BLE_ERR_REM_USER_CONN_TERM);
+    return rc == 0 || rc == BLE_HS_EALREADY ? PEX_OK : nim_rc(rc);
+}
+
+int ble_pex_bonds_json(char *dst, size_t cap) {
+    if (!dst || cap < 3) return 0;
+    if (!s_synced) return snprintf(dst, cap, "[]");
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+    int n = 0;
+    s_store_pass = 1;
+    int rc = ble_store_util_bonded_peers(peers, &n, CONFIG_BT_NIMBLE_MAX_BONDS);
+    s_store_pass = 0;
+    if (rc != 0 || n <= 0) return snprintf(dst, cap, "[]");
+    size_t w = (size_t)snprintf(dst, cap, "[");
+    int first = 1;
+    for (int i = 0; i < n && w + 96 < cap; i++) {
+        uint8_t disp[6];
+        char a[18];
+        addr_from_le(disp, peers[i].val);
+        pex_bt_addr_str(disp, a);
+        int k = snprintf(dst + w, cap - w,
+                         "%s{\"index\":%d,\"addr\":\"%s\",\"addr_type\":%u,\"transport\":\"le\"}",
+                         first ? "" : ",", i, a, (unsigned)peers[i].type);
+        if (k < 0 || w + (size_t)k >= cap - 2) break;
+        w += (size_t)k;
+        first = 0;
+    }
+    w += (size_t)snprintf(dst + w, cap - w, "]");
+    return (int)w;
+}
+
+void ble_pex_set_mtu_cb(ble_mtu_cb_t fn) { s_mtu_cb = fn; }
+void ble_pex_set_sec_cb(ble_sec_cb_t fn) { s_sec_cb = fn; }
 
 #endif
 

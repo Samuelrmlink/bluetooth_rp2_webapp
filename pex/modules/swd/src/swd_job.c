@@ -10,6 +10,9 @@
 #include "targets/efr32s2_dci.h"
 #endif
 
+PEX_WEAK_IMPORT(pex_bus_stream_reg);
+PEX_WEAK_IMPORT(pex_bus_stream_unreg);
+
 #ifndef CONFIG_SWD_MAX_INFLIGHT
 #define CONFIG_SWD_MAX_INFLIGHT 4
 #endif

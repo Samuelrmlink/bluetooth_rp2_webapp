@@ -11,7 +11,8 @@
 typedef struct {
     uint8_t swclk_pin;
     uint8_t swdio_pin;
-    int16_t nreset_pin; /* -1 when not wired (2-wire SWD-only reset) */
+    int16_t swdio_in_pin; /* optional MISO pin for 4-wire SPI resistor-bridged SWDIO (-1 = unused) */
+    int16_t nreset_pin;   /* -1 when not wired (2-wire SWD-only reset) */
     uint32_t freq_khz;
 } swd_phy_cfg_t;
 
@@ -31,6 +32,7 @@ typedef struct swd_phy_ops {
 
 extern const swd_phy_ops_t swd_phy_gpio;
 extern const swd_phy_ops_t swd_phy_pio;
+extern const swd_phy_ops_t swd_phy_spi;
 
 /* Build ADIv5 8-bit SWD request header (LSB-first). */
 static inline uint8_t swd_make_req(int ap, int rnw, uint8_t addr) {

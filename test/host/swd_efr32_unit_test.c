@@ -196,7 +196,7 @@ static void mcu_init(int ns_only, int require_clken1, int devinfo_locked) {
     g_mcu.msc_misclockword = 0x11u;
     g_mcu.msc_status = (1u << 16) | (1u << 3); /* REGLOCK | WDATAREADY */
     if (!SIM_IS_MG24 || !require_clken1) {
-        g_mcu.cmu_clken1 = (1u << 17);
+        g_mcu.cmu_clken1 = (1u << 16);
     }
 }
 
@@ -210,7 +210,7 @@ static int addr_matches_alias(uint32_t addr, uint32_t s_base, uint32_t ns_base, 
 }
 
 static int msc_clk_enabled(void) {
-    return !g_mcu.require_clken1 || ((g_mcu.cmu_clken1 & (1u << 17)) != 0u);
+    return !g_mcu.require_clken1 || ((g_mcu.cmu_clken1 & (1u << 16)) != 0u);
 }
 
 static int flash_off(uint32_t addr, uint32_t size, uint32_t *off_out) {
@@ -414,7 +414,7 @@ static void mcu_mem_write32_masked(uint32_t addr, uint32_t val, uint32_t mask) {
             } else if (val & (1u << 2)) { /* WRITEEND */
                 g_mcu.msc_busy_polls = 1;
                 g_mcu.msc_writeend_calls++;
-            } else if (val & (1u << 12)) { /* ERASEMAIN0 */
+            } else if (val & (1u << 8)) { /* ERASEMAIN0 */
                 if (g_mcu.msc_misclockword & 1u) { /* MELOCKBIT set -> LOCKED */
                     g_mcu.msc_status |= (1u << 1);
                     return;
@@ -1133,7 +1133,7 @@ int main(void) {
     expect(g_mcu.sram_crc_calls == 0, "no-stub verified CRC32 via DAP readback (zero CPU stub)");
     expect(g_mcu.last_msc_base == 0x50030000u, "NS MSC alias 0x50030000 selected");
     if (SIM_IS_MG24) {
-        expect(g_mcu.last_cmu_base == 0x50008000u && (g_mcu.cmu_clken1 & (1u << 17)) != 0u,
+        expect(g_mcu.last_cmu_base == 0x50008000u && (g_mcu.cmu_clken1 & (1u << 16)) != 0u,
                "MG24 NS fallback paired CMU_NS_BASE 0x50008000");
     }
 

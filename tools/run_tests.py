@@ -1700,6 +1700,7 @@ def t_pex_rl78():
         f"-include test/host/swd_host_shim.h "
         f"test/host/rl78_unit_test.c "
         f"pex/modules/rl78/src/rl78_phy_pio.c "
+        f"pex/modules/rl78/src/rl78_phy_gpio.c "
         f"pex/modules/rl78/src/rl78_proto.c "
         f"pex/modules/rl78/src/rl78_app.c "
         f"pex/runtime/groups/pex_json.c "

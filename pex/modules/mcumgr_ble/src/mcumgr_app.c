@@ -23,6 +23,9 @@
 #include "smp_cbor.h"
 #include <string.h>
 
+PEX_WEAK_IMPORT(pex_ui_register);
+PEX_WEAK_IMPORT(pex_ui_unregister);
+
 static const char SMP_SVC_UUID[] = "8d53dc1d-1db7-4cd3-868b-8a527460aa84";
 static const char SMP_CHR_UUID[] = "da2e7828-fbce-4e01-ae9e-261174997c48";
 
@@ -1159,7 +1162,7 @@ static void stop_all(void) {
     pex_bus_op_remove("mcumgr.ctl");
     pex_bus_op_remove("mcumgr.cmd");
     pex_bus_op_remove("mcumgr.upload");
-    if (pex_has(17u) >= 0x00010000u) {
+    if (pex_has(17u) >= 0x00010000u && pex_avail(pex_ui_unregister)) {
         (void)pex_ui_unregister("mcumgr_ble");
     }
     s_mc.ready = 0;
@@ -1192,7 +1195,7 @@ int pex_main(const pex_host_t *host, uint32_t event, void *arg) {
             stop_all();
             return rc;
         }
-        if (pex_has(17u) >= 0x00010000u) {
+        if (pex_has(17u) >= 0x00010000u && pex_avail(pex_ui_register)) {
             (void)pex_ui_register("mcumgr_ble", "MCUmgr BLE Flasher", "js/pexui/mcumgr_ble/index.js");
         }
         return PEX_OK;

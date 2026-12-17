@@ -59,12 +59,16 @@ config SWD_HOST_C5
     bool "Build for ESP32-C5 (c5 / rv32imac-c5, reloc)"
     default n
 
+config SWD_HOST_C6
+    bool "Build for ESP32-C6 (c6 / rv32imac-c6, reloc)"
+    default n
+
 config SWD_MODEL_PIC
     bool "Build Model B (ROPI+RWPI clang) for ARM targets"
     default n
     help
       Model B allows flash XIP relocation without rewriting code words.
-      Requires clang and ld.lld. c5 always builds as Model A (reloc).
+      Requires clang and ld.lld. c5/c6 always build as Model A (reloc).
 
 endmenu
 

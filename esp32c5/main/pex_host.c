@@ -18,6 +18,7 @@
 #include "pex_esp_groups.h"
 #include "pex/pex_scan_sched.h"
 #include "fs_lfs.h"
+#include "launch_esp.h"
 #include "ota/ota_pubkey.h"
 #include "pex_rt.h"
 #include "wifi_sta.h"
@@ -89,6 +90,10 @@ static int pex_verify(uint16_t alg, uint16_t key_id, const uint8_t digest[32], c
 void pex_host_lock(void) { if (mu) xSemaphoreTakeRecursive(mu, portMAX_DELAY); }
 void pex_host_unlock(void) { if (mu) xSemaphoreGiveRecursive(mu); }
 
+static int launch_cb_start_pex(const char *name);
+static int launch_cb_stop_unload_pex(const char *name);
+static bool launch_cb_is_loaded_pex(const char *name);
+
 void pex_host_init(void) {
     mu = xSemaphoreCreateRecursiveMutex();
     pex_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "pex");
@@ -122,6 +127,7 @@ void pex_host_init(void) {
         .policy = PEX_POLICY_ALLOW_UNSIGNED,
         .verify = pex_verify, .host_name = BTGW_BOARD, .flash = fp,
         .on_unload = pex_esp_unload,
+        .on_stop = pex_esp_stop,
     };
     if (pex_init(&c) != PEX_OK) {
         ESP_LOGE(TAG, "pex_init failed: %s", pex_errmsg());
@@ -133,102 +139,48 @@ void pex_host_init(void) {
     pex_esp_groups_register();
     ble_pex_start();
     up = true;
+    const launch_esp_ops_t lops = {
+        .start_pex = launch_cb_start_pex,
+        .stop_unload_pex = launch_cb_stop_unload_pex,
+        .is_loaded_pex = launch_cb_is_loaded_pex,
+        .wifi_link_up = wifi_sta_link_up,
+    };
+    launch_esp_init(&lops);
 }
 
-/* ---- launch.json ---------------------------------------------------------- */
-#define LAUNCH_MAX 8
-typedef struct { char name[24]; bool enabled; bool started; } lent_t;
-static lent_t lent[LAUNCH_MAX];
-static int ln;
-static char lwhen[16] = "wifi";
-static bool lloaded, lfallback, lnow, ldone;
-static const char *lskip;
-
-static void load_launch(void) {
-    lloaded = true;
-    ln = 0;
-    lfallback = false;
-    snprintf(lwhen, sizeof lwhen, "wifi");
-    char buf[1536];
-    size_t got = 0;
-    const char *doc = NULL;
-    if (fs_read_file("cfg/launch.json", buf, sizeof buf - 1, &got) == 0 && got > 0) {
-        buf[got] = 0;
-        doc = buf;
-        char when[16];
-        if (pex_json_str(buf, "when", when, sizeof when)) snprintf(lwhen, sizeof lwhen, "%s", when);
-        int n = pex_json_len(buf, "entries");
-        for (int i = 0; i < n && ln < LAUNCH_MAX; i++) {
-            char key[40], kind[8], name[24];
-            snprintf(key, sizeof key, "entries.%d.kind", i);
-            if (!pex_json_str(buf, key, kind, sizeof kind) || strcmp(kind, "pex")) {
-                if (pex_json_str(buf, key, kind, sizeof kind) && !strcmp(kind, "lua"))
-                    ESP_LOGW(TAG, "launch: lua is not in this image");
-                continue;
-            }
-            snprintf(key, sizeof key, "entries.%d.name", i);
-            if (!pex_json_str(buf, key, name, sizeof name) || !name[0]) continue;
-            int en = 1;
-            snprintf(key, sizeof key, "entries.%d.enabled", i);
-            pex_json_bool(buf, key, &en);
-            snprintf(lent[ln].name, sizeof lent[ln].name, "%s", name);
-            lent[ln].enabled = en != 0;
-            lent[ln].started = false;
-            ln++;
-        }
-        (void)doc;
-        return;
-    }
-    got = 0;
-    if (fs_read_file("cfg/pex_autostart.json", buf, sizeof buf - 1, &got) == 0 && got > 0) {
-        buf[got] = 0;
-        lfallback = true;
-        int n = pex_json_len(buf, "modules");
-        for (int i = 0; i < n && ln < LAUNCH_MAX; i++) {
-            char key[40], name[24];
-            snprintf(key, sizeof key, "modules.%d.name", i);
-            if (!pex_json_str(buf, key, name, sizeof name) || !name[0]) continue;
-            int start = 1;
-            snprintf(key, sizeof key, "modules.%d.start", i);
-            pex_json_bool(buf, key, &start);
-            snprintf(lent[ln].name, sizeof lent[ln].name, "%s", name);
-            lent[ln].enabled = start != 0;
-            ln++;
-        }
-    }
-}
-
+/* ---- launch.json (delegated to launch_esp.c) ------------------------------ */
 static int load_installed_or_file(const char *name);
 
-static void launch_step(void) {
-    if (!up) return;
-#if CONFIG_C5_BLE
-    /* The role console is the BLE user on this image. A launched module
-     * would take the same controller. */
-    lskip = "role";
-    ldone = true;
-    return;
-#endif
-    if (!lloaded) load_launch();
-    if (ldone || lskip) return;
-    if (!lnow) {
-        if (strcmp(lwhen, "wifi") == 0) {
-            if (!wifi_has_addr()) return;
-        } else {
-            lskip = "when";
-            ESP_LOGW(TAG, "launch when \"%s\" is not available on this image", lwhen);
-            return;
-        }
+static int launch_cb_start_pex(const char *name) {
+    if (!up || !name || !name[0]) return PEX_EINVAL;
+    pex_host_lock();
+    int rc;
+    pex_mod_t *m = pex_find(name);
+    if (m) rc = pex_start(m, NULL);
+    else rc = load_installed_or_file(name);
+    pex_host_unlock();
+    return rc;
+}
+
+static int launch_cb_stop_unload_pex(const char *name) {
+    if (!up || !name || !name[0]) return PEX_EINVAL;
+    pex_host_lock();
+    pex_mod_t *m = pex_find(name);
+    int rc = PEX_OK;
+    if (m) {
+        (void)pex_stop(m);
+        rc = pex_unload(m);
     }
-    for (int i = 0; i < ln; i++) {
-        if (!lent[i].enabled || lent[i].started) continue;
-        int rc = load_installed_or_file(lent[i].name);
-        lent[i].started = true;
-        if (rc != PEX_OK) ESP_LOGW(TAG, "launch %s: %s (%s)", lent[i].name, pex_strerror(rc), pex_errmsg());
-        else ESP_LOGI(TAG, "launch started %s", lent[i].name);
-        return;
-    }
-    ldone = true;
+    pex_host_unlock();
+    return rc;
+}
+
+static bool launch_cb_is_loaded_pex(const char *name) {
+    if (!up || !name || !name[0]) return false;
+    pex_host_lock();
+    bool loaded = pex_find(name) != NULL;
+    pex_host_unlock();
+    return loaded;
 }
 
 void pex_host_poll(void) {
@@ -237,60 +189,19 @@ void pex_host_poll(void) {
     pex_poll();
     pex_scan_sched_apply();
     ble_pex_poll();
-    launch_step();
     pex_host_unlock();
+    launch_esp_poll();
 }
 
-void launch_now(void) { lnow = true; }
+void launch_now(void) { launch_esp_now(); }
 
 int launch_status_json(char *dst, size_t cap) {
-    if (!lloaded) load_launch();
-    const char *phase = lskip ? "skipped" : ldone ? "done" : "waiting";
-    size_t n = (size_t)snprintf(dst, cap,
-        "{\"when\":\"%s\",\"source\":\"%s\",\"phase\":\"%s\",\"reason\":\"%s\","
-        "\"safe_mode\":false,\"watchdog\":false,\"gate\":%s,\"now\":%s,\"index\":%d,\"count\":%d,\"entries\":[",
-        lwhen, lfallback ? "fallback" : "launch", phase, lskip ? lskip : "",
-        (lnow || wifi_has_addr()) ? "true" : "false", lnow ? "true" : "false", ldone ? ln : 0, ln);
-    for (int i = 0; i < ln && n + 80 < cap; i++) {
-        n += (size_t)snprintf(dst + n, cap - n, "%s{\"kind\":\"pex\",\"name\":\"%s\",\"enabled\":%s}",
-                              i ? "," : "", lent[i].name, lent[i].enabled ? "true" : "false");
-    }
-    snprintf(dst + n, cap - n, "]}");
+    launch_esp_status_json(dst, cap);
     return 0;
 }
 
 int launch_set_json(const char *frame, char *dst, size_t cap, const char **err) {
-    char when[16];
-    if (!pex_json_str(frame, "params.when", when, sizeof when) ||
-        (strcmp(when, "wifi") && strcmp(when, "wireguard") && strcmp(when, "meshtastic"))) {
-        *err = "when is \"wifi\", \"wireguard\" or \"meshtastic\"";
-        return -1;
-    }
-    int nent = pex_json_len(frame, "params.entries");
-    if (nent < 0 || nent > LAUNCH_MAX) { *err = "need {\"when\",\"entries\":[...]}"; return -1; }
-    char body[1024];
-    size_t o = (size_t)snprintf(body, sizeof body, "{\"when\":\"%s\",\"entries\":[", when);
-    for (int i = 0; i < nent; i++) {
-        char key[48], kind[8], name[24];
-        snprintf(key, sizeof key, "params.entries.%d.kind", i);
-        if (!pex_json_str(frame, key, kind, sizeof kind) || strcmp(kind, "pex")) {
-            *err = "this image starts PEX apps only";
-            return -1;
-        }
-        snprintf(key, sizeof key, "params.entries.%d.name", i);
-        if (!pex_json_str(frame, key, name, sizeof name) || !name[0]) { *err = "need a name"; return -1; }
-        int en = 1;
-        snprintf(key, sizeof key, "params.entries.%d.enabled", i);
-        pex_json_bool(frame, key, &en);
-        int w = snprintf(body + o, sizeof body - o, "%s{\"kind\":\"%s\",\"name\":\"%s\",\"enabled\":%s}",
-                         i ? "," : "", kind, name, en ? "true" : "false");
-        if (w < 0 || o + (size_t)w >= sizeof body - 3) { *err = "list too long"; return -1; }
-        o += (size_t)w;
-    }
-    snprintf(body + o, sizeof body - o, "]}");
-    if (fs_write_file("cfg/launch.json", body, strlen(body))) { *err = "write failed"; return -1; }
-    snprintf(dst, cap, "{\"stored\":true,\"next_boot\":true,\"file\":%s}", body);
-    return 0;
+    return launch_esp_set_json(frame, dst, cap, err);
 }
 
 static int load_from_path(const char *path, const char *name, bool start, int *err);
@@ -345,6 +256,10 @@ static int op_load(const char *frame, char *dst, size_t cap, const char **err) {
             if (m) {
                 snprintf(dst, cap, "{\"loaded\":true,\"name\":\"%s\"}", pex_name(m));
                 return 0;
+            }
+            if (lerr != PEX_ENOENT && lerr != PEX_ENOTSUP) {
+                *err = pex_errmsg();
+                return -1;
             }
         }
         snprintf(path, sizeof path, "pex/%s." BTGW_PEX_ARCH ".pex", name);
@@ -402,7 +317,10 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
                 int e = pex_unload(m);
                 if (e) { *err = pex_errmsg(); rc = -1; } else snprintf(dst, cap, "{\"unloaded\":true}");
             } else {
-                int e = pex_start(m, NULL);
+                char cfg[512] = "";
+                const char *cfgp = NULL;
+                if (pex_json_str(frame, "params.cfg", cfg, sizeof cfg)) cfgp = cfg;
+                int e = pex_start(m, cfgp);
                 if (e) { *err = pex_errmsg(); rc = -1; } else snprintf(dst, cap, "{\"started\":true}");
             }
         }
@@ -473,6 +391,10 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
         /* RP2350 shape: not_found when no slot is held (err_code maps "no quiet slot"). */
         if (pex_gw_bt_quiet_revoke() < 0) { *err = "no quiet slot"; rc = -1; }
         else snprintf(dst, cap, "{\"revoked\":true}");
+    } else if (!strcmp(op, "pex.ops")) {
+        size_t o = (size_t)snprintf(dst, cap, "{\"ops\":");
+        o += pex_bus_ops_json(dst + o, cap - o);
+        snprintf(dst + o, cap - o, "}");
     } else if (!strcmp(op, "pex.autostart")) {
         char buf[800];
         size_t got = 0;

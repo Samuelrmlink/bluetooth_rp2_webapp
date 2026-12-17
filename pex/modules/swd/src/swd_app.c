@@ -34,11 +34,13 @@ static int reply_err(char *reply, size_t cap, int rc, const char *msg) {
 }
 
 static const char *host_arch_str(void) {
-    uint32_t t = pex_target();
-    if (t == PEX_TARGET_ARMV8M_MAIN) { return "m33"; }
-    if (t == PEX_TARGET_ARMV6M)      { return "m0p"; }
-    if (t == PEX_TARGET_RV32IMAC_C5) { return "c5"; }
-    return "unknown";
+    switch (pex_target()) {
+    case PEX_TARGET_ARMV8M_MAIN: return "m33";
+    case PEX_TARGET_ARMV6M:      return "m0p";
+    case PEX_TARGET_RV32IMAC_C5: return "c5";
+    case PEX_TARGET_RV32IMAC_C6: return "c6";
+    default:                     return "unknown";
+    }
 }
 
 static int parse_u32_field(const char *json, const char *path, uint32_t *out) {
@@ -91,6 +93,28 @@ static int hex_decode(const char *hex, uint8_t *out, uint32_t cap) {
         out[i] = b;
     }
     return (int)(n / 2u);
+}
+
+static void default_pins_for_host(int64_t *swclk, int64_t *swdio, int64_t *swdio_in, int64_t *nreset) {
+    uint32_t t = pex_target();
+    if (t == PEX_TARGET_RV32IMAC_C6) {
+        /* XIAO ESP32-C6 SPI header: D8=SCK(19), D10=MOSI(18), D9=MISO(20), D2=RESET(2) */
+        *swclk    = 19;
+        *swdio    = 18;
+        *swdio_in = 20;
+        *nreset   = 2;
+    } else if (t == PEX_TARGET_RV32IMAC_C5) {
+        /* XIAO ESP32-C5 SPI header: D8=SCK(8), D10=MOSI(10), D9=MISO(9), D2=RESET(25) */
+        *swclk    = 8;
+        *swdio    = 10;
+        *swdio_in = 9;
+        *nreset   = 25;
+    } else {
+        *swclk    = CONFIG_SWD_DEFAULT_CLK_PIN;
+        *swdio    = CONFIG_SWD_DEFAULT_DIO_PIN;
+        *swdio_in = -1;
+        *nreset   = CONFIG_SWD_DEFAULT_NRESET_PIN;
+    }
 }
 
 static int build_caps_json(char *dst, size_t cap) {
@@ -152,10 +176,13 @@ static int build_caps_json(char *dst, size_t cap) {
 #endif
     pex_jw_end(&w);
 
+    int64_t d_clk = 0, d_dio = 0, d_din = -1, d_rst = -1;
+    default_pins_for_host(&d_clk, &d_dio, &d_din, &d_rst);
     pex_jw_obj(&w, "default_pins");
-    pex_jw_int(&w, "swclk", CONFIG_SWD_DEFAULT_CLK_PIN);
-    pex_jw_int(&w, "swdio", CONFIG_SWD_DEFAULT_DIO_PIN);
-    pex_jw_int(&w, "nreset", CONFIG_SWD_DEFAULT_NRESET_PIN);
+    pex_jw_int(&w, "swclk", d_clk);
+    pex_jw_int(&w, "swdio", d_dio);
+    if (d_din >= 0) { pex_jw_int(&w, "swdio_in", d_din); }
+    pex_jw_int(&w, "nreset", d_rst);
     pex_jw_end(&w);
 
     pex_jw_bool(&w, "flasher_stub", SWD_FLASHER_STUB_ENABLED(&s_dap));
@@ -193,14 +220,18 @@ static void disconnect_all(void) {
 }
 
 static int connect_with_json(const char *json, char *err_buf, size_t err_cap) {
-    int64_t swclk = CONFIG_SWD_DEFAULT_CLK_PIN;
-    int64_t swdio = CONFIG_SWD_DEFAULT_DIO_PIN;
-    int64_t nreset = CONFIG_SWD_DEFAULT_NRESET_PIN;
+    int64_t swclk = 0, swdio = 0, swdio_in = -1, nreset = -1;
+    default_pins_for_host(&swclk, &swdio, &swdio_in, &nreset);
     int64_t khz = CONFIG_SWD_DEFAULT_CLK_KHZ;
     int use_stub = 1;
     if (json && json[0]) {
-        pex_json_int(json, "swclk", &swclk);
-        pex_json_int(json, "swdio", &swdio);
+        int had_clk = pex_json_int(json, "swclk", &swclk);
+        int had_dio = pex_json_int(json, "swdio", &swdio);
+        int had_din = pex_json_int(json, "swdio_in", &swdio_in);
+        if (!had_din) { had_din = pex_json_int(json, "miso", &swdio_in); }
+        /* If caller specified custom 2-pin swclk/swdio without swdio_in/miso,
+         * do not inherit default swdio_in so auto mode cleanly selects gpio. */
+        if ((had_clk || had_dio) && !had_din) { swdio_in = -1; }
         pex_json_int(json, "nreset", &nreset);
         if (!pex_json_int(json, "khz", &khz)) {
             pex_json_int(json, "freq_khz", &khz);
@@ -213,19 +244,28 @@ static int connect_with_json(const char *json, char *err_buf, size_t err_cap) {
 
     char drv[16] = "auto";
     pex_json_str(json, "driver", drv, sizeof drv);
+    int is_auto = (!drv[0] || strcmp(drv, "auto") == 0);
     const swd_phy_ops_t *phy = swd_phy_select(drv);
     if (!phy) { return reply_err(err_buf, err_cap, PEX_ENOTSUP, "no matching SWD PHY driver"); }
 
     disconnect_all();
-    s_phy_cfg.swclk_pin = (uint8_t)swclk;
-    s_phy_cfg.swdio_pin = (uint8_t)swdio;
-    s_phy_cfg.nreset_pin = (int16_t)nreset;
-    s_phy_cfg.freq_khz = (uint32_t)khz;
+    s_phy_cfg.swclk_pin    = (uint8_t)swclk;
+    s_phy_cfg.swdio_pin    = (uint8_t)swdio;
+    s_phy_cfg.swdio_in_pin = (int16_t)swdio_in;
+    s_phy_cfg.nreset_pin   = (int16_t)nreset;
+    s_phy_cfg.freq_khz     = (uint32_t)khz;
 
     int rc = phy->init(&s_phy_cfg);
+    if (rc < 0 && is_auto && strcmp(phy->name, "spi") == 0) {
+        const swd_phy_ops_t *fb = swd_phy_select("gpio");
+        if (fb) {
+            phy = fb;
+            rc = phy->init(&s_phy_cfg);
+        }
+    }
     if (rc < 0) {
         return reply_err(err_buf, err_cap, rc,
-                         rc == PEX_EBUSY ? "pin already claimed" :
+                         rc == PEX_EBUSY ? "pin or SPI peripheral busy" :
                          rc == PEX_EINVAL ? "invalid or reserved pin" : "PHY init failed");
     }
     s_phy = phy;

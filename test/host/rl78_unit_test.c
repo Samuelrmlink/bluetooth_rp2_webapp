@@ -34,8 +34,14 @@ static void expect(int cond, const char *msg) {
 
 /* ---- Host PEX Runtime Shims ----------------------------------------------- */
 static uint32_t g_now_ms = 1000u;
+static int      g_has_pio = 1;
+static int      g_has_gpio = 1;
 uint32_t pex_ms(void) { return g_now_ms++; }
-uint32_t pex_has(uint32_t group) { (void)group; return 0x00010004u; }
+uint32_t pex_has(uint32_t group) {
+    if (group == PEX_GROUP_PIO)  { return g_has_pio  ? 0x00010004u : 0u; }
+    if (group == PEX_GROUP_GPIO) { return g_has_gpio ? 0x00010000u : 0u; }
+    return 0x00010004u;
+}
 int pex_snprintf(char *buf, size_t cap, const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     int n = vsnprintf(buf, cap, fmt, ap);
@@ -44,7 +50,7 @@ int pex_snprintf(char *buf, size_t cap, const char *fmt, ...) {
 }
 void pex_log(int level, const char *fmt, ...) { (void)level; (void)fmt; }
 
-/* Unused weak PIO/GPIO host symbols (rl78_phy_pio is linked too) */
+/* Unused weak PIO host symbols (rl78_phy_pio is linked too) */
 int pex_pio_load(const uint8_t *p, size_t n, const uint16_t *w, size_t nw) { (void)p;(void)n;(void)w;(void)nw; return PEX_ENOTSUP; }
 int pex_pio_pins(int h, const pex_pio_pins_cfg_t *c) { (void)h;(void)c; return PEX_ENOTSUP; }
 int pex_pio_init(int h, const pex_pio_cfg_t *c) { (void)h;(void)c; return PEX_ENOTSUP; }
@@ -54,11 +60,93 @@ int pex_pio_get(int h, uint32_t *w) { (void)h;(void)w; return PEX_ENOTSUP; }
 int pex_pio_levels(int h, uint32_t *tx, uint32_t *rx) { (void)h;(void)tx;(void)rx; return PEX_ENOTSUP; }
 int pex_pio_release(int h) { (void)h; return PEX_ENOTSUP; }
 uint32_t pex_board_cpu_hz(void) { return 150000000u; }
-int pex_gpio_claim(uint8_t p, uint32_t f) { (void)p;(void)f; return PEX_ENOTSUP; }
-int pex_gpio_release(uint8_t p) { (void)p; return PEX_ENOTSUP; }
-int pex_gpio_dir(uint8_t p, int o) { (void)p;(void)o; return PEX_ENOTSUP; }
-int pex_gpio_put(uint8_t p, int v) { (void)p;(void)v; return PEX_ENOTSUP; }
-void pex_gpio_delay_ns(uint32_t ns) { (void)ns; }
+
+/* Simulated GPIO wire harness for rl78_phy_gpio unit tests */
+typedef struct {
+    int      level;
+    uint32_t dur_ns;
+} gpio_seg_t;
+
+static struct {
+    int        claimed[48];
+    int        dir_out[48];
+    int        val_out[48];
+    int        pull_up[48];
+    uint8_t    tool0_pin;
+    int        record_tx;
+    gpio_seg_t tx_segs[512];
+    size_t     tx_n;
+    int        rx_active;
+    gpio_seg_t rx_segs[512];
+    size_t     rx_n;
+    uint64_t   sim_ns;
+} g_gpio;
+
+static void sim_gpio_reset(uint8_t tool0_pin) {
+    memset(&g_gpio, 0, sizeof g_gpio);
+    g_gpio.tool0_pin = tool0_pin;
+}
+
+static void sim_gpio_rx_push_byte(uint8_t b, uint32_t bit_ns) {
+    g_gpio.rx_segs[g_gpio.rx_n++] = (gpio_seg_t){ 0, bit_ns }; /* start */
+    for (int i = 0; i < 8; i++) {
+        g_gpio.rx_segs[g_gpio.rx_n++] = (gpio_seg_t){ (b >> i) & 1, bit_ns };
+    }
+    g_gpio.rx_segs[g_gpio.rx_n++] = (gpio_seg_t){ 1, bit_ns }; /* stop */
+}
+
+int pex_gpio_claim(uint8_t p, uint32_t f) {
+    if (p >= 48u) { return PEX_EINVAL; }
+    g_gpio.claimed[p] = 1;
+    g_gpio.dir_out[p] = (f & PEX_GPIO_OUT) ? 1 : 0;
+    g_gpio.pull_up[p] = (f & PEX_GPIO_PULL_UP) ? 1 : 0;
+    if (f & PEX_GPIO_OUT) { g_gpio.val_out[p] = (f & PEX_GPIO_INIT_HIGH) ? 1 : 0; }
+    return PEX_OK;
+}
+int pex_gpio_release(uint8_t p) {
+    if (p >= 48u || !g_gpio.claimed[p]) { return PEX_ENOENT; }
+    g_gpio.claimed[p] = 0;
+    g_gpio.dir_out[p] = 0;
+    g_gpio.pull_up[p] = 0;
+    return PEX_OK;
+}
+int pex_gpio_dir(uint8_t p, int o) {
+    if (p >= 48u || !g_gpio.claimed[p]) { return PEX_EINVAL; }
+    g_gpio.dir_out[p] = (o != 0);
+    return PEX_OK;
+}
+int pex_gpio_pulls(uint8_t p, int up, int down) {
+    (void)down;
+    if (p >= 48u || !g_gpio.claimed[p]) { return PEX_EINVAL; }
+    g_gpio.pull_up[p] = (up != 0);
+    return PEX_OK;
+}
+int pex_gpio_put(uint8_t p, int v) {
+    if (p >= 48u || !g_gpio.claimed[p]) { return PEX_EINVAL; }
+    g_gpio.val_out[p] = (v != 0);
+    return PEX_OK;
+}
+int pex_gpio_get(uint8_t p) {
+    if (p >= 48u || !g_gpio.claimed[p]) { return PEX_EINVAL; }
+    if (g_gpio.dir_out[p]) { return g_gpio.val_out[p]; }
+    if (p == g_gpio.tool0_pin && g_gpio.rx_active) {
+        uint64_t t = g_gpio.sim_ns;
+        g_gpio.sim_ns += 100u; /* small poll step */
+        uint64_t acc = 0;
+        for (size_t i = 0; i < g_gpio.rx_n; i++) {
+            acc += g_gpio.rx_segs[i].dur_ns;
+            if (t < acc) { return g_gpio.rx_segs[i].level; }
+        }
+        return 1; /* idle HIGH after waveform ends */
+    }
+    return g_gpio.pull_up[p] ? 1 : 0;
+}
+void pex_gpio_delay_ns(uint32_t ns) {
+    g_gpio.sim_ns += ns;
+    if (g_gpio.record_tx && g_gpio.dir_out[g_gpio.tool0_pin] && g_gpio.tx_n < 512u) {
+        g_gpio.tx_segs[g_gpio.tx_n++] = (gpio_seg_t){ g_gpio.val_out[g_gpio.tool0_pin], ns };
+    }
+}
 
 typedef struct { char name[32]; pex_op_fn fn; void *arg; } sim_op_t;
 static sim_op_t g_ops[8];
@@ -511,6 +599,93 @@ int main(void) {
 
     /* 7. Clean teardown */
     expect(pex_main(NULL, PEX_APP_STOP, NULL) == PEX_OK, "PEX_APP_STOP ok");
+
+    /* 8. Portable GPIO bit-bang PHY (rl78_phy_gpio) waveform & lifecycle tests */
+    {
+        rl78_phy_cfg_t gcfg = { .tool0_pin = 4u, .reset_pin = 5, .baud = 500000u, .reset_od = 1u };
+        sim_gpio_reset(gcfg.tool0_pin);
+        expect(strcmp(rl78_phy_gpio.name, "gpio") == 0, "rl78_phy_gpio name is gpio");
+        expect(rl78_phy_gpio.enter_mode(&gcfg) == PEX_OK, "gpio enter_mode succeeded");
+        expect(g_gpio.claimed[4] && !g_gpio.dir_out[4] && g_gpio.pull_up[4], "TOOL0 idle input+pullup after enter_mode");
+        expect(g_gpio.claimed[5] && !g_gpio.dir_out[5], "RESET released open-drain after enter_mode");
+
+        /* Baud validation */
+        expect(rl78_phy_gpio.set_baud(9600u) == PEX_EINVAL, "gpio set_baud rejects 9600");
+        expect(rl78_phy_gpio.set_baud(115200u) == PEX_OK, "gpio set_baud accepts 115200");
+        expect(rl78_phy_gpio.set_baud(250000u) == PEX_OK, "gpio set_baud accepts 250000");
+        expect(rl78_phy_gpio.set_baud(500000u) == PEX_OK, "gpio set_baud accepts 500000");
+        expect(rl78_phy_gpio.set_baud(1000000u) == PEX_OK, "gpio set_baud accepts 1000000");
+
+        /* TX 8N2 waveform verification at 115200 bps (2 bytes: 0x3A, 0x01) */
+        expect(rl78_phy_gpio.set_baud(115200u) == PEX_OK, "gpio set_baud back to 115200");
+        uint8_t tx_bytes[2] = { 0x3Au, 0x01u };
+        g_gpio.tx_n = 0;
+        g_gpio.record_tx = 1;
+        expect(rl78_phy_gpio.tx(tx_bytes, 2u) == PEX_OK, "gpio tx 2 bytes ok");
+        g_gpio.record_tx = 0;
+        expect(!g_gpio.dir_out[4], "TOOL0 released back to input immediately after tx");
+        /* Byte 0: 1 start + 8 data + 2 stop = 11 segs; Byte 1: 1 start + 8 data + 1 active stop = 10 segs */
+        expect(g_gpio.tx_n == 21u, "gpio tx emitted 11 + 10 bit segments (8N2 + turnaround release)");
+        uint8_t dec0 = 0u, dec1 = 0u;
+        expect(g_gpio.tx_segs[0].level == 0 && g_gpio.tx_segs[0].dur_ns == 8680u, "byte 0 start bit LOW 8680ns");
+        for (int b = 0; b < 8; b++) {
+            if (g_gpio.tx_segs[1 + b].level) { dec0 |= (uint8_t)(1u << b); }
+        }
+        expect(dec0 == 0x3Au, "byte 0 LSB-first decoded as 0x3A");
+        expect(g_gpio.tx_segs[9].level == 1 && g_gpio.tx_segs[10].level == 1, "byte 0 has 2 HIGH stop bits");
+        expect(g_gpio.tx_segs[11].level == 0, "byte 1 start bit LOW");
+        for (int b = 0; b < 8; b++) {
+            if (g_gpio.tx_segs[12 + b].level) { dec1 |= (uint8_t)(1u << b); }
+        }
+        expect(dec1 == 0x01u, "byte 1 LSB-first decoded as 0x01");
+        expect(g_gpio.tx_segs[20].level == 1, "byte 1 active stop bit HIGH");
+
+        /* RX 8N1 waveform verification at 500000 bps with start-bit glitch + bit7==0 bytes */
+        expect(rl78_phy_gpio.set_baud(500000u) == PEX_OK, "gpio set_baud 500000 for rx");
+        uint32_t bit_ns = 2000u;
+        g_gpio.rx_n = 0;
+        g_gpio.sim_ns = 0;
+        /* Idle HIGH, then a brief 300 ns glitch LOW (must be ignored), then idle HIGH, then 5 bytes */
+        g_gpio.rx_segs[g_gpio.rx_n++] = (gpio_seg_t){ 1, 1000u };
+        g_gpio.rx_segs[g_gpio.rx_n++] = (gpio_seg_t){ 0, 300u };
+        g_gpio.rx_segs[g_gpio.rx_n++] = (gpio_seg_t){ 1, 1500u };
+        uint8_t want_rx[5] = { 0x02u, 0x01u, 0x06u, 0x55u, 0x03u };
+        for (size_t i = 0; i < 5u; i++) { sim_gpio_rx_push_byte(want_rx[i], bit_ns); }
+        g_gpio.rx_active = 1;
+        uint8_t got_rx[5] = { 0 };
+        expect(rl78_phy_gpio.rx(got_rx, 5u, 50u) == 5, "gpio rx read 5 bytes after glitch");
+        expect(memcmp(got_rx, want_rx, 5u) == 0, "gpio rx decoded bytes match (including bit7==0 back-to-back)");
+        g_gpio.rx_active = 0;
+
+        /* reset_run & deinit release pins cleanly */
+        expect(rl78_phy_gpio.reset_run(&gcfg) == PEX_OK, "gpio reset_run ok");
+        expect(!g_gpio.claimed[4], "gpio reset_run released TOOL0");
+        rl78_phy_gpio.deinit();
+        expect(!g_gpio.claimed[4] && !g_gpio.claimed[5], "gpio deinit released all pins");
+    }
+
+    /* 9. Dynamic PHY selection (PIO preferred on RP2, GPIO fallback on ESP32-C5/C6, explicit override) */
+    {
+        rl78_set_phy_override(NULL);
+        expect(pex_main(NULL, PEX_INIT, NULL) == PEX_OK, "PEX_INIT ok (dynamic PHY)");
+        expect(pex_main(NULL, PEX_APP_RUN, NULL) == PEX_OK, "PEX_APP_RUN ok (dynamic PHY)");
+
+        /* Both PIO and GPIO available -> defaults to pio */
+        g_has_pio = 1; g_has_gpio = 1;
+        rc = call_op("rl78.ctl", "{\"action\":\"info\"}", reply, sizeof reply);
+        expect(rc > 0 && strstr(reply, "\"phy\":\"pio\"") != NULL, "auto-select prefers pio when available");
+
+        /* Only GPIO available (ESP32-C5/C6) -> falls back to gpio */
+        g_has_pio = 0; g_has_gpio = 1;
+        rc = call_op("rl78.ctl", "{\"action\":\"status\"}", reply, sizeof reply);
+        expect(rc > 0 && strstr(reply, "\"phy\":\"gpio\"") != NULL, "auto-select falls back to gpio without PIO");
+
+        /* Explicit phy:pio refused when PIO absent */
+        rc = call_op("rl78.ctl", "{\"action\":\"connect\",\"phy\":\"pio\"}", reply, sizeof reply);
+        expect(rc == PEX_ENOTSUP, "connect with phy:pio returns PEX_ENOTSUP when PIO absent");
+
+        expect(pex_main(NULL, PEX_APP_STOP, NULL) == PEX_OK, "PEX_APP_STOP ok (dynamic PHY)");
+    }
 
     if (g_fail) {
         fprintf(stderr, "rl78_unit_test: %d FAILED\n", g_fail);

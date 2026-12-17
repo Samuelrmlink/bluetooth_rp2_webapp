@@ -47,6 +47,25 @@ static bool path_ok(const char *p) {
 
 void fs_lock(void) { xSemaphoreTakeRecursive(mu, portMAX_DELAY); }
 void fs_unlock(void) { xSemaphoreGiveRecursive(mu); }
+bool fs_mounted(void) { return mounted; }
+
+int fs_usage(uint32_t *used, uint32_t *total, uint32_t *block_size, uint32_t *blocks, uint32_t *used_blocks) {
+    if (!mounted) return -1;
+    fs_lock();
+    lfs_ssize_t ub = lfs_fs_size(&lfs);
+    uint32_t bs = cfg.block_size;
+    uint32_t bc = cfg.block_count;
+    fs_unlock();
+    if (ub < 0) return -1;
+    uint32_t u = (uint32_t)ub;
+    if (u > bc) u = bc;
+    if (block_size) *block_size = bs;
+    if (blocks) *blocks = bc;
+    if (used_blocks) *used_blocks = u;
+    if (used) *used = u * bs;
+    if (total) *total = bc * bs;
+    return 0;
+}
 
 int fs_mount(void) {
     part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "littlefs");
@@ -127,7 +146,7 @@ static int mkdir_one(const char *path) {
 }
 
 int fs_mkdir_p(const char *path) {
-    if (!mounted || !path_ok(path)) return -1;
+    if (!mounted || !path_ok(path)) return LFS_ERR_INVAL;
     char tmp[140];
     snprintf(tmp, sizeof tmp, "%s", path);
     fs_lock();
@@ -136,11 +155,11 @@ int fs_mkdir_p(const char *path) {
         *p = 0;
         int err = mkdir_one(tmp);
         *p = '/';
-        if (err) { fs_unlock(); return -1; }
+        if (err) { fs_unlock(); return err; }
     }
     int err = mkdir_one(tmp);
     fs_unlock();
-    return err ? -1 : 0;
+    return err < 0 ? err : 0;
 }
 
 int fs_write_file(const char *path, const void *src, size_t n) {
@@ -165,21 +184,30 @@ int fs_write_file(const char *path, const void *src, size_t n) {
 }
 
 int fs_delete(const char *path) {
-    if (!mounted || !path_ok(path)) return -1;
+    if (!mounted || !path_ok(path)) return LFS_ERR_INVAL;
     fs_lock();
     int err = lfs_remove(&lfs, path);
     fs_unlock();
-    return err ? -1 : 0;
+    return err < 0 ? err : 0;
 }
 
 int fs_rename(const char *from, const char *to) {
-    if (!mounted || !path_ok(from) || !path_ok(to)) return -1;
+    if (!mounted || !path_ok(from) || !path_ok(to)) return LFS_ERR_INVAL;
+    if (strcmp(from, to) == 0) return 0;
     struct lfs_info info;
     fs_lock();
     if (lfs_stat(&lfs, to, &info) >= 0) { fs_unlock(); return 1; }
+    char parent[140];
+    snprintf(parent, sizeof parent, "%s", to);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = 0;
+        if (fs_mkdir_p(parent) < 0) { fs_unlock(); return LFS_ERR_IO; }
+    }
     int err = lfs_rename(&lfs, from, to);
     fs_unlock();
-    return err ? -1 : 0;
+    if (err == LFS_ERR_EXIST) return 1;
+    return err < 0 ? err : 0;
 }
 
 static uint32_t ctz_blocks(uint32_t size) {
@@ -192,6 +220,31 @@ static uint32_t ctz_blocks(uint32_t size) {
     return i + 1;
 }
 
+int fs_list_dir(const char *dir, fs_walk_fn cb, void *ctx) {
+    if (!mounted || !cb) return -1;
+    const char *open_path = "/";
+    if (dir && dir[0] && strcmp(dir, "/") != 0) {
+        if (!fs_is_dir(dir)) return -1;
+        open_path = dir;
+    }
+    lfs_dir_t d;
+    fs_lock();
+    if (lfs_dir_open(&lfs, &d, open_path) < 0) {
+        fs_unlock();
+        return -1;
+    }
+    struct lfs_info info;
+    int n = 0;
+    while (lfs_dir_read(&lfs, &d, &info) > 0) {
+        if (!strcmp(info.name, ".") || !strcmp(info.name, "..")) continue;
+        cb(info.name, info.type == LFS_TYPE_DIR, (size_t)info.size, ctx);
+        n++;
+    }
+    lfs_dir_close(&lfs, &d);
+    fs_unlock();
+    return n;
+}
+
 int fs_list_json(const char *dir, char *buf, size_t cap) {
     if (!mounted || !buf || cap < 32) return -1;
     const char *open_path = "/";
@@ -202,8 +255,18 @@ int fs_list_json(const char *dir, char *buf, size_t cap) {
         shown = dir;
     }
     size_t n = 0;
-    if (shown[0]) n += (size_t)snprintf(buf + n, cap - n, "{\"dir\":\"%s\",\"block\":4096,\"files\":[", shown);
-    else n += (size_t)snprintf(buf + n, cap - n, "{\"block\":4096,\"files\":[");
+    if (shown[0]) {
+        n += (size_t)snprintf(buf + n, cap - n, "{\"dir\":\"%s\",\"block\":4096,\"files\":[", shown);
+    } else {
+        uint32_t used_b = 0, total_b = 0;
+        if (fs_usage(&used_b, &total_b, NULL, NULL, NULL) == 0 && total_b >= used_b) {
+            n += (size_t)snprintf(buf + n, cap - n, "{\"block\":4096,\"total\":%lu,\"free\":%lu,\"files\":[",
+                                  (unsigned long)total_b, (unsigned long)(total_b - used_b));
+        } else {
+            n += (size_t)snprintf(buf + n, cap - n, "{\"block\":4096,\"files\":[");
+        }
+    }
+    if (n >= cap) return -1;
     lfs_dir_t d;
     fs_lock();
     if (lfs_dir_open(&lfs, &d, open_path) < 0) {
@@ -231,6 +294,105 @@ int fs_list_json(const char *dir, char *buf, size_t cap) {
     fs_unlock();
     snprintf(buf + n, cap - n, "]}");
     return 0;
+}
+
+struct fs_file {
+    lfs_file_t f;
+    struct lfs_file_config fcfg;
+    uint8_t buf[256];
+    bool wr;
+};
+
+int fs_file_open(const char *path, int mode, fs_file_t **out) {
+    if (!out) return LFS_ERR_INVAL;
+    *out = NULL;
+    if (!mounted || !path_ok(path)) return LFS_ERR_INVAL;
+    if (mode < FS_O_READ || mode > FS_O_UPDATE) return LFS_ERR_INVAL;
+    if (fs_is_dir(path)) return LFS_ERR_ISDIR;
+
+    bool wr = (mode != FS_O_READ);
+    if (wr) {
+        char parent[140];
+        snprintf(parent, sizeof parent, "%s", path);
+        char *slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+            *slash = 0;
+            int merr = fs_mkdir_p(parent);
+            if (merr < 0) return merr;
+        }
+    }
+
+    fs_file_t *ff = calloc(1, sizeof *ff);
+    if (!ff) return LFS_ERR_NOMEM;
+    ff->fcfg.buffer = ff->buf;
+    ff->wr = wr;
+
+    int flags = LFS_O_RDONLY;
+    if (mode == FS_O_WRITE)       flags = LFS_O_RDWR | LFS_O_CREAT | LFS_O_TRUNC;
+    else if (mode == FS_O_APPEND) flags = LFS_O_RDWR | LFS_O_CREAT | LFS_O_APPEND;
+    else if (mode == FS_O_UPDATE) flags = LFS_O_RDWR | LFS_O_CREAT;
+
+    fs_lock();
+    int err = lfs_file_opencfg(&lfs, &ff->f, path, flags, &ff->fcfg);
+    fs_unlock();
+    if (err < 0) {
+        free(ff);
+        return err;
+    }
+    *out = ff;
+    return 0;
+}
+
+int fs_file_read(fs_file_t *f, void *buf, size_t n) {
+    if (!f || (!buf && n > 0)) return LFS_ERR_INVAL;
+    if (n == 0) return 0;
+    fs_lock();
+    lfs_ssize_t r = lfs_file_read(&lfs, &f->f, buf, (lfs_size_t)n);
+    fs_unlock();
+    return (int)r;
+}
+
+int fs_file_write(fs_file_t *f, const void *buf, size_t n) {
+    if (!f || !f->wr) return LFS_ERR_BADF;
+    if (!buf && n > 0) return LFS_ERR_INVAL;
+    if (n == 0) return 0;
+    size_t off = 0;
+    fs_lock();
+    while (off < n) {
+        lfs_ssize_t w = lfs_file_write(&lfs, &f->f, (const uint8_t *)buf + off, (lfs_size_t)(n - off));
+        if (w <= 0) {
+            fs_unlock();
+            return w < 0 ? (int)w : LFS_ERR_IO;
+        }
+        off += (size_t)w;
+    }
+    fs_unlock();
+    return (int)off;
+}
+
+int fs_file_seek(fs_file_t *f, uint32_t pos) {
+    if (!f) return LFS_ERR_BADF;
+    fs_lock();
+    lfs_soff_t r = lfs_file_seek(&lfs, &f->f, (lfs_soff_t)pos, LFS_SEEK_SET);
+    fs_unlock();
+    return (int)r;
+}
+
+int32_t fs_file_size(fs_file_t *f) {
+    if (!f) return LFS_ERR_BADF;
+    fs_lock();
+    lfs_soff_t r = lfs_file_size(&lfs, &f->f);
+    fs_unlock();
+    return (int32_t)r;
+}
+
+int fs_file_close(fs_file_t *f) {
+    if (!f) return LFS_ERR_BADF;
+    fs_lock();
+    int err = lfs_file_close(&lfs, &f->f);
+    fs_unlock();
+    free(f);
+    return err < 0 ? err : 0;
 }
 
 struct fs_rd { lfs_file_t f; };
