@@ -13,6 +13,7 @@
 #include "autoconf.h"
 #include "pex/pex_gw.h"
 #include "fs/fs.h"
+#include "mem/psram.h"
 #include "lua/lfile_path.h"
 #if CONFIG_SD
 #include "sd/sd_api.h"
@@ -22,12 +23,14 @@
 #endif
 
 #define FILES 4
+#define VOL_PSRAM 99
 typedef struct {
     pex_mod_t *mod;                 /* NULL = free */
-    int vol;                        /* LFILE_LFS / LFILE_SD */
+    int vol;                        /* LFILE_LFS / LFILE_SD / VOL_PSRAM */
     int h;                          /* fs_f* handle, or the worker's file index */
-    void *mem;                      /* fs_file_mem() bytes (LittleFS) */
+    void *mem;                      /* fs_file_mem() bytes (LittleFS), or mapped PSRAM ptr */
     uint32_t size;
+    uint32_t pos;                   /* read cursor for VOL_PSRAM */
 } pfile_t;
 static pfile_t s_files[FILES];
 
@@ -44,6 +47,14 @@ static int lfs_err(int rc) {
 
 static int parse(const char *in, char *out) {
     if (!in) { return 0; }
+    if (strncmp(in, "psram:", 6) == 0) {
+        const char *p = in + 6;
+        while (*p == '/') { p++; }
+        size_t n = strlen(p);
+        if (n > LFILE_PATH_MAX) { return 0; }
+        memcpy(out, p, n + 1);
+        return VOL_PSRAM;
+    }
     return lfile_parse_path(in, strlen(in), out, LFILE_PATH_MAX + 1);
 }
 
@@ -226,6 +237,7 @@ void pex_gw_fs_unload(pex_mod_t *m) {
         pfile_t *f = &s_files[i];
         if (f->mod != m) { continue; }
         if (f->vol == LFILE_LFS) { fs_fclose(f->h); }
+        else if (f->vol == VOL_PSRAM) { /* system-owned PSRAM cache entry stays resident */ }
 #if CONFIG_SD
         else if (f->h >= 0) { sdj_close_async(f->h); }
 #endif
@@ -244,6 +256,20 @@ int pex_fs_open(const char *path, int mode, pex_fs_cb cb, void *arg) {
     }
     if (fd < 0) { return PEX_ENOMEM; }
     pfile_t *f = &s_files[fd];
+    if (vol == VOL_PSRAM) {
+        if (mode != PEX_FS_READ) { return PEX_ENOTSUP; }
+        if (!psram_available()) { return PEX_ENOTSUP; }
+        uint32_t sz = 0u;
+        const void *p = psram_cache_map(rel, &sz);
+        if (!p) { return PEX_ENOENT; }
+        f->mod = pex_self();
+        f->vol = VOL_PSRAM;
+        f->h = -1;
+        f->mem = (void *)p;
+        f->size = sz;
+        f->pos = 0u;
+        return fd;
+    }
     if (vol == LFILE_LFS) {
         size_t sz;
         if (mode == PEX_FS_READ && !fs_stat(rel, &sz)) { return PEX_ENOENT; }
@@ -278,6 +304,15 @@ int pex_fs_open(const char *path, int mode, pex_fs_cb cb, void *arg) {
 int pex_fs_read(int fd, void *buf, size_t n, pex_fs_cb cb, void *arg) {
     pfile_t *f = file_of(fd);
     if (!f || !buf) { return PEX_EINVAL; }
+    if (f->vol == VOL_PSRAM) {
+        if (!f->mem || f->pos >= f->size) { return 0; }
+        uint32_t avail = f->size - f->pos;
+        uint32_t take = (n < avail) ? (uint32_t)n : avail;
+        if (take > 4096u) { take = 4096u; }
+        memcpy(buf, (const uint8_t *)f->mem + f->pos, take);
+        f->pos += take;
+        return (int)take;
+    }
     if (f->vol == LFILE_LFS) {
         if (n > 4096) { n = 4096; }
         return lfs_err(fs_fread(f->h, buf, n));
@@ -294,6 +329,7 @@ int pex_fs_read(int fd, void *buf, size_t n, pex_fs_cb cb, void *arg) {
 int pex_fs_write(int fd, const void *buf, size_t n, pex_fs_cb cb, void *arg) {
     pfile_t *f = file_of(fd);
     if (!f || !buf) { return PEX_EINVAL; }
+    if (f->vol == VOL_PSRAM) { return PEX_ENOTSUP; }
     if (f->vol == LFILE_LFS) {
         if (n > 4096) { n = 4096; }        /* an erase can take 400 ms: keep the loop moving */
         int rc = fs_fwrite(f->h, buf, n);
@@ -322,6 +358,10 @@ int pex_fs_write(int fd, const void *buf, size_t n, pex_fs_cb cb, void *arg) {
 int pex_fs_seek(int fd, uint32_t pos, pex_fs_cb cb, void *arg) {
     pfile_t *f = file_of(fd);
     if (!f) { return PEX_EINVAL; }
+    if (f->vol == VOL_PSRAM) {
+        f->pos = (pos > f->size) ? f->size : pos;
+        return (int)f->pos;
+    }
     if (f->vol == LFILE_LFS) { return lfs_err(fs_fseek(f->h, pos)) < 0 ? PEX_EIO : (int)pos; }
 #if CONFIG_SD
     req_t q = { .op = Q_SEEK, .fd = fd, .cb = cb, .arg = arg, .pos = pos };
@@ -341,7 +381,9 @@ int pex_fs_close(int fd) {
     pfile_t *f = file_of(fd);
     if (!f) { return PEX_EINVAL; }
     int rc = 0;
-    if (f->vol == LFILE_LFS) {
+    if (f->vol == VOL_PSRAM) {
+        rc = PEX_OK;
+    } else if (f->vol == LFILE_LFS) {
         rc = lfs_err(fs_fclose(f->h));
         pex_free(f->mem);
     }
@@ -356,6 +398,25 @@ int pex_fs_stat(const char *path, pex_fs_entry_t *out, pex_fs_cb cb, void *arg) 
     char rel[LFILE_PATH_MAX + 1];
     int vol = parse(path, rel);
     if (!vol) { return PEX_EINVAL; }
+    if (vol == VOL_PSRAM) {
+        if (!psram_available()) { return PEX_ENOTSUP; }
+        if (!rel[0]) {
+            if (out) {
+                memset(out, 0, sizeof *out);
+                out->is_dir = 1;
+            }
+            return PEX_OK;
+        }
+        psram_cache_info_t ci;
+        if (psram_cache_stat(rel, &ci) != PSRAM_OK) { return PEX_ENOENT; }
+        if (out) {
+            memset(out, 0, sizeof *out);
+            snprintf(out->name, sizeof out->name, "%s", ci.name);
+            out->is_dir = 0;
+            out->size = ci.size;
+        }
+        return PEX_OK;
+    }
     if (vol == LFILE_LFS) {
         size_t sz = 0;
         bool dir = rel[0] == 0 || fs_is_dir(rel);
@@ -395,6 +456,23 @@ int pex_fs_list(const char *dir, pex_fs_list_cb each, void *arg) {
     int vol = parse(dir, rel);
     if (!vol || !each) { return PEX_EINVAL; }
     pex_mod_t *m = pex_self();
+    if (vol == VOL_PSRAM) {
+        if (!psram_available()) { return PEX_ENOTSUP; }
+        int cnt = 0;
+        psram_cache_info_t ci;
+        for (uint32_t i = 0; i < PSRAM_CACHE_MAX_ENTRIES; i++) {
+            if (psram_cache_list(i, &ci) != PSRAM_OK) { break; }
+            pex_fs_entry_t e;
+            memset(&e, 0, sizeof e);
+            snprintf(e.name, sizeof e.name, "%s", ci.name);
+            e.is_dir = 0;
+            e.size = ci.size;
+            cnt++;
+            pex_call(m, (uint32_t)(uintptr_t)each, (uint32_t)(uintptr_t)arg, (uint32_t)(uintptr_t)&e, 0, 0);
+        }
+        pex_call(m, (uint32_t)(uintptr_t)each, (uint32_t)(uintptr_t)arg, 0, 0, 0);
+        return cnt;
+    }
     if (vol == LFILE_LFS) {
         walk_t w = { m, each, arg, 0 };
         if (fs_walk(rel, walk_cb, &w) < 0) { return PEX_ENOENT; }

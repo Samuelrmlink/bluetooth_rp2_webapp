@@ -420,6 +420,66 @@ class App {
     w.el.remove();
   }
 
+  // Dynamic hierarchical dropdown menus registered into the Editor toolbar
+  // by PEX UI modules (e.g. mcu_commander) or extensions.
+  registerEditorMenu(spec) {
+    if (!spec || typeof spec.id !== 'string' || !spec.id) return false;
+    if (!this._editorMenus) this._editorMenus = new Map();
+    this._editorMenus.set(spec.id, spec);
+    const ed = this.windows.get('editor')?.win;
+    ed?.registerMenu?.(spec);
+    return true;
+  }
+
+  unregisterEditorMenu(id) {
+    const had = !!this._editorMenus?.delete(id);
+    const ed = this.windows.get('editor')?.win;
+    ed?.unregisterMenu?.(id);
+    return had;
+  }
+
+  // Register hierarchical items directly inside the Editor's PEX dropdown.
+  registerPexMenuItems(ownerId, items, onAction) {
+    if (!ownerId || !Array.isArray(items) || !items.length) return false;
+    if (!this._pexMenuItems) this._pexMenuItems = new Map();
+    this._pexMenuItems.set(ownerId, { items, onAction });
+    const ed = this.windows.get('editor')?.win;
+    ed?.registerPexMenuItems?.(ownerId, items, onAction);
+    return true;
+  }
+
+  unregisterPexMenuItems(ownerId) {
+    const had = !!this._pexMenuItems?.delete(ownerId);
+    const ed = this.windows.get('editor')?.win;
+    ed?.unregisterPexMenuItems?.(ownerId);
+    return had;
+  }
+
+  // Register a virtual tab ('pex://...') that opens inside the Editor window.
+  registerEditorTab(path, spec) {
+    if (!path || typeof spec?.create !== 'function') return false;
+    if (!this._editorTabs) this._editorTabs = new Map();
+    this._editorTabs.set(path, spec);
+    const ed = this.windows.get('editor')?.win;
+    ed?.registerVirtualTab?.(path, spec);
+    return true;
+  }
+
+  unregisterEditorTab(path) {
+    const had = !!this._editorTabs?.delete(path);
+    const ed = this.windows.get('editor')?.win;
+    ed?.unregisterVirtualTab?.(path);
+    return had;
+  }
+
+  async openEditorTab(path) {
+    this.show('editor');
+    const slot = this.windows.get('editor');
+    if (slot?.ready?.promise) await slot.ready.promise;
+    const ed = this.windows.get('editor')?.win;
+    return ed?.open?.(path);
+  }
+
   // A toolbar button. href is a path on this device; onClick is for code
   // that is already running here and is used only when href is absent.
   // The same id replaces the previous button.

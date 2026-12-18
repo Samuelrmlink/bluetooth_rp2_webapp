@@ -590,6 +590,17 @@ bool wg_endpoint(ip4_addr_t *out) {
     return true;
 }
 
+struct netif *wg_netif_get(void) {
+    if (!netif_added || !netif_is_up(&wg_netif)) { return NULL; }
+    return &wg_netif;
+}
+
+bool wg_probe_ip(ip4_addr_t *out) {
+    if (!cfg.present || ip_addr_isany(&cfg.probe_ip)) { return false; }
+    if (out) { ip4_addr_copy(*out, *ip_2_ip4(&cfg.probe_ip)); }
+    return true;
+}
+
 int wg_output(struct pbuf *p, const ip4_addr_t *dest) {
     err_t e;
     if (!p || !dest || !netif_added || peer_index == WIREGUARDIF_INVALID_INDEX) {

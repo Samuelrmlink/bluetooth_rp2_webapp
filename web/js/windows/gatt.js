@@ -17,8 +17,9 @@
 // Keys: the tree is a list -- j/k move, Enter/Space open or close, l into an
 // open panel's controls, Esc back to its row, h closes / goes to the service.
 
-import { uuidDisplay, FORMATS, formatValue, parseInput, byteLength, defaultFormat, formatKey,
-  rememberFormat, permissions, actionsFor } from '../gattfmt.js';
+import { uuidDisplay, FORMATS, WRITE_FORMATS, resolveWriteFormat, DEC_TYPES, DEC_ENDIANS,
+  parseFormat, buildFormat, formatPlaceholder, copyVariants, formatValue, parseInput,
+  byteLength, defaultFormat, formatKey, rememberFormat, permissions, actionsFor } from '../gattfmt.js';
 import { GattEventsView } from './gattevents.js';
 import { makeSplitter, clamp } from '../splitter.js';
 import { copyText } from '../clipboard.js';
@@ -57,7 +58,7 @@ export class GattWindow {
         <span class="dim g-note"></span>
         <span class="spacer"></span>
         <button type="button" class="pane-btn g-u128" aria-pressed="false" title="Show 128-bit UUIDs in full">UUID-128</button>
-        <span class="g-mtu g-mtu-text" title="This connection's MTU, as negotiated. The preferred (maximum) MTU is in Settings → Bluetooth."></span>
+        <button type="button" class="pane-btn g-mtu" title="Request a new ATT MTU for this connection" disabled></button>
         <button type="button" class="pane-btn g-ev" aria-pressed="false" title="Show GATT events beside the tree (tabbed view)" hidden>Events</button>
         <button type="button" class="pane-btn g-axis" title="Side by side / stacked" hidden></button>
       </div>
@@ -70,6 +71,18 @@ export class GattWindow {
         <div class="g-uuid-full"></div>
         <button type="button" class="pane-btn g-uuid-copy">Copy</button>
       </div>
+      <div class="pane-settings g-copy-menu" hidden>
+        <div class="g-copy-title dim">Copy value as</div>
+        <div class="g-copy-list"></div>
+      </div>
+      <div class="pane-settings g-mtu-menu" hidden>
+        <div class="g-mtu-head">Request ATT MTU</div>
+        <div class="dim g-mtu-cur"></div>
+        <form class="g-mtu-form">
+          <input type="number" class="g-mtu-in" min="23" max="255" step="1" inputmode="numeric" aria-label="Requested MTU">
+          <button type="submit" class="pane-btn g-mtu-go">Request</button>
+        </form>
+        <div class="g-mtu-status dim" role="status" aria-live="polite"></div>
       </div>`;
     const q = (s) => el.querySelector(s);
     this._dev = q('.g-dev');
@@ -83,12 +96,24 @@ export class GattWindow {
     this._evBtn = q('.g-ev');
     this._axisBtn = q('.g-axis');
     this._uuidMenu = q('.g-uuid-menu');
+    this._copyMenu = q('.g-copy-menu');
+    this._mtuMenu = q('.g-mtu-menu');
+    this._mtuCeiling = 255;
+    this._mtuStatus = '';
+    this._mtuStatusKind = '';
+    this._mtuBusy = false;
+    this._mtuTargetAddr = '';
 
     this._dev.addEventListener('change', () => this.showDevice(this._dev.value));
     q('.g-disconnect').addEventListener('click', () => {
       if (this.addr) this.ws.call('dev.disconnect', { device: this.addr }).catch((e) => this.app.log('!', e.message));
     });
     this._u128.addEventListener('click', () => this.app.setPref('gattUuid128', !this.app.prefs.gattUuid128));
+    this._mtuBtn.addEventListener('click', () => this._openMtuMenu());
+    this._mtuMenu.querySelector('.g-mtu-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      this._requestMtu();
+    });
     this._evBtn.addEventListener('click', () => this._setSplit({ on: !this._splitPref().on }));
     this._axisBtn.addEventListener('click', () => this._setSplit({ axis: this._splitPref().axis === 'x' ? 'y' : 'x' }));
     q('.g-uuid-copy').addEventListener('click', async () => {
@@ -98,6 +123,13 @@ export class GattWindow {
     });
 
     this._tree.addEventListener('click', (e) => this._onClick(e));
+    if (typeof ResizeObserver !== 'undefined') {
+      this._ro = new ResizeObserver(() => {
+        const fits = this._fitsUuid128();
+        if (fits !== this._fitsShown) { this._struct = true; this._dirty = true; }
+      });
+      this._ro.observe(this._tree);
+    }
 
     // Every advertisement changes the store; only a change to the SHOWN
     // device's tree means new rows (render compares _treeSig). Rebuilding on
@@ -107,6 +139,7 @@ export class GattWindow {
     this.store.subscribe(() => { this._dirty = true; });
     this.log.subscribe(() => { this._dirty = true; });
     ctx.bus.on('gatt.discovered', (d) => this._fill(d.addr));
+    ctx.bus.on('gatt.mtu', (ev) => this._onMtuEvent(ev));
     ctx.bus.on('dev.disconnected', (d) => {
       for (const k of [...this.subs.keys()]) if (k.startsWith(`${d.addr}|`)) this.subs.delete(k);
     });
@@ -148,7 +181,15 @@ export class GattWindow {
 
   // From the scanner (double-click, "Show in GATT") or the app.
   showDevice(addr) {
-    this.addr = addr || '';
+    const next = addr || '';
+    if (next !== this.addr && (!this._mtuBusy || next !== this._mtuTargetAddr)) {
+      this._mtuBusy = false;
+      this._mtuTargetAddr = '';
+      const goBtn = this._mtuMenu.querySelector('.g-mtu-go');
+      if (goBtn) goBtn.disabled = false;
+      this._setMtuStatus('', '');
+    }
+    this.addr = next;
     this.sel = '';
     this._struct = true;
     this._dirty = true;
@@ -207,11 +248,11 @@ export class GattWindow {
 
   _row(key) { return this._rows().find((r) => r.key === key) || null; }
 
-  _select(key) {
+  _select(key, scroll = true) {
     if (!key) return false;
     this.sel = key;
     this._dirty = true;
-    this._scrollSel = true;
+    if (scroll) this._scrollSel = true;
     return true;
   }
 
@@ -272,7 +313,7 @@ export class GattWindow {
     if (!rowEl) return;
     const key = rowEl.dataset.key;
     const uuidEl = e.target.closest('.t-uuid[data-full]');
-    this._select(key);
+    this._select(key, false);
     if (uuidEl) { this._uuidMenuFor(uuidEl); return; }  // a 128-bit UUID: show it whole
     this._toggle(key);
   }
@@ -280,6 +321,122 @@ export class GattWindow {
   _uuidMenuFor(anchor) {
     this._uuidMenu.querySelector('.g-uuid-full').textContent = anchor.dataset.full;
     this.app.popover.toggle(anchor, this._uuidMenu, 'gatt-uuid');
+  }
+
+  _copyMenuFor(anchor, svc, chr, parts) {
+    const last = this.log.last(this.addr, chr.id);
+    if (!last) return;
+    const fmt = this._fmt(svc, chr);
+    const list = this._copyMenu.querySelector('.g-copy-list');
+    list.replaceChildren();
+    for (const v of copyVariants(last.hex, fmt)) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'g-copy-opt';
+      b.dataset.copyId = v.id;
+      const lbl = document.createElement('span');
+      lbl.className = 'g-copy-lbl';
+      lbl.textContent = v.label;
+      const prev = document.createElement('span');
+      prev.className = 'g-copy-prev dim';
+      prev.textContent = v.text.length > 32 ? `${v.text.slice(0, 32)}…` : (v.text || '(empty)');
+      b.append(lbl, prev);
+      b.addEventListener('click', async () => {
+        const ok = await copyText(v.text);
+        parts.meta.textContent = ok ? `copied (${v.label})` : 'could not copy';
+        this.app.popover.close();
+      });
+      list.appendChild(b);
+    }
+    this.app.popover.toggle(anchor, this._copyMenu, 'gatt-copy');
+  }
+
+  _setMtuStatus(text, kind = '') {
+    this._mtuStatus = text || '';
+    this._mtuStatusKind = kind || '';
+    const st = this._mtuMenu.querySelector('.g-mtu-status');
+    st.textContent = this._mtuStatus;
+    st.className = `g-mtu-status${kind ? ` is-${kind}` : ' dim'}`;
+    this._dirty = true;
+  }
+
+  async _openMtuMenu() {
+    if (!this.addr) return;
+    const cur = this._gatt()?.mtu || 23;
+    const inp = this._mtuMenu.querySelector('.g-mtu-in');
+    const infoEl = this._mtuMenu.querySelector('.g-mtu-cur');
+    inp.value = String(cur);
+    inp.max = String(this._mtuCeiling);
+    infoEl.textContent = `Current: ${cur} (range 23–${this._mtuCeiling})`;
+    this._setMtuStatus(this._mtuStatus, this._mtuStatusKind);
+    this.app.popover.toggle(this._mtuBtn, this._mtuMenu, 'gatt-mtu');
+    const info = await this.ws.call('bt.mtu').catch(() => null);
+    if (info && Number.isFinite(info.ceiling)) {
+      this._mtuCeiling = info.ceiling;
+      inp.max = String(info.ceiling);
+      infoEl.textContent = `Current: ${this._gatt()?.mtu || cur} (range 23–${info.ceiling})`;
+    }
+  }
+
+  async _requestMtu() {
+    if (!this.addr || this._mtuBusy) return;
+    const addr = this.addr;
+    const inp = this._mtuMenu.querySelector('.g-mtu-in');
+    const want = Number(inp.value);
+    if (!Number.isInteger(want) || want < 23 || want > this._mtuCeiling) {
+      this._setMtuStatus(`Enter an integer between 23 and ${this._mtuCeiling}.`, 'err');
+      return;
+    }
+    this._mtuBusy = true;
+    this._mtuTargetAddr = addr;
+    const goBtn = this._mtuMenu.querySelector('.g-mtu-go');
+    goBtn.disabled = true;
+    this._setMtuStatus(`Requesting MTU ${want}…`, 'warn');
+    try {
+      const r = await this.ws.call('gatt.mtu', { device: addr, mtu: want });
+      if (r.reboot_needed) {
+        this._mtuBusy = false;
+        goBtn.disabled = false;
+        this._setMtuStatus(r.message || `Raising back to ${want} requires a gateway reboot.`, 'warn');
+        return;
+      }
+      if (!r.requesting) {
+        this._mtuBusy = false;
+        goBtn.disabled = false;
+        const kind = r.changed ? 'ok' : (r.status === 'failed' ? 'err' : 'warn');
+        this._setMtuStatus(r.message || (r.changed ? `MTU changed to ${r.mtu}` : `MTU unchanged at ${r.mtu}`), kind);
+        return;
+      }
+      this._setMtuStatus(`Negotiating MTU ${want} (reconnecting)…`, 'warn');
+    } catch (e) {
+      this._mtuBusy = false;
+      goBtn.disabled = false;
+      this._setMtuStatus(`MTU request failed: ${e.message}`, 'err');
+    }
+  }
+
+  _onMtuEvent(ev) {
+    if (!ev) return;
+    const forTarget = this._mtuTargetAddr && ev.addr === this._mtuTargetAddr;
+    if (!forTarget && this.addr && ev.addr && ev.addr !== this.addr) return;
+    this._mtuBusy = false;
+    this._mtuTargetAddr = '';
+    const goBtn = this._mtuMenu.querySelector('.g-mtu-go');
+    if (goBtn) goBtn.disabled = false;
+    const kind = ev.status === 'ok' || ev.status === 'capped' ? 'ok'
+      : ev.status === 'failed' ? 'err' : 'warn';
+    const msg = ev.message || (ev.changed ? `MTU changed: ${ev.previous} → ${ev.mtu}` : `MTU stayed at ${ev.mtu}`);
+    this._setMtuStatus(msg, kind);
+    const infoEl = this._mtuMenu.querySelector('.g-mtu-cur');
+    if (infoEl && ev.mtu) infoEl.textContent = `Current: ${ev.mtu} (range 23–${this._mtuCeiling})`;
+    if (ev.mtu && this.store.get(ev.addr)?.gatt) {
+      this.store.get(ev.addr).gatt.mtu = ev.mtu;
+    }
+    if (forTarget && ev.addr && this.store.get(ev.addr)?.connected) {
+      this.addr = ev.addr;
+      this._struct = true;
+    }
+    this._dirty = true;
   }
 
   // --- formats -------------------------------------------------------------------
@@ -290,6 +447,25 @@ export class GattWindow {
 
   _setFmt(svc, chr, fmt) {
     this.app.setPref('gattFormats', rememberFormat(this.app.prefs.gattFormats, formatKey(svc.uuid, chr.uuid), fmt));
+  }
+
+  _writeFmtPref(svc, chr) {
+    return (this.app.prefs.gattWriteFormats || {})[formatKey(svc.uuid, chr.uuid)] || 'same';
+  }
+
+  _writeFmt(svc, chr) {
+    return resolveWriteFormat(this._writeFmtPref(svc, chr), this._fmt(svc, chr));
+  }
+
+  _setWriteFmt(svc, chr, wfmt) {
+    const key = formatKey(svc.uuid, chr.uuid);
+    const cur = { ...(this.app.prefs.gattWriteFormats || {}) };
+    if (!wfmt || wfmt === 'same') {
+      delete cur[key];
+      this.app.setPref('gattWriteFormats', cur);
+    } else {
+      this.app.setPref('gattWriteFormats', rememberFormat(cur, key, wfmt));
+    }
   }
 
   onPrefs(prefs) {
@@ -314,21 +490,39 @@ export class GattWindow {
     el.className = 't-panel';
     el.innerHTML = `
       <div class="tp-line"><span class="tp-k">Permissions</span><span class="tp-perms"></span></div>
-      <div class="tp-line"><label class="tp-k" for="">Format</label><select class="tp-fmt"></select></div>
+      <div class="tp-line"><label class="tp-k" for="">Format</label>
+        <select class="tp-fmt" aria-label="Format"></select>
+        <select class="tp-dec-type" aria-label="Decimal type" hidden></select>
+        <select class="tp-dec-end" aria-label="Byte order" hidden></select></div>
       <div class="tp-line"><span class="tp-k">Last value</span>
         <button type="button" class="tp-val" title="Copy"></button><span class="tp-meta dim"></span></div>
       <div class="tp-actions"></div>
       <form class="tp-write" hidden>
+        <select class="tp-wfmt" aria-label="Write format"></select>
         <input class="tp-in" type="text" spellcheck="false" autocomplete="off" aria-label="Value to write">
         <label class="tp-resp dim" hidden><input type="checkbox" class="tp-resp-cb" checked> with response</label>
         <button type="submit" class="pane-btn">Write</button>
+        <span class="tp-preview dim"></span>
         <span class="tp-err"></span>
       </form>`;
     const q = (s) => el.querySelector(s);
     q('.tp-perms').textContent = permissions(chr.flags).join(' · ') || '—';
     const sel = q('.tp-fmt');
     for (const [v, t] of FORMATS) { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); }
-    sel.addEventListener('change', () => this._setFmt(svc, chr, sel.value));
+    const decType = q('.tp-dec-type');
+    for (const [v, t] of DEC_TYPES) { const o = document.createElement('option'); o.value = v; o.textContent = t; decType.appendChild(o); }
+    const decEnd = q('.tp-dec-end');
+    for (const [v, t] of DEC_ENDIANS) { const o = document.createElement('option'); o.value = v; o.textContent = t; decEnd.appendChild(o); }
+    const wfmt = q('.tp-wfmt');
+    for (const [v, t] of WRITE_FORMATS) { const o = document.createElement('option'); o.value = v; o.textContent = t; wfmt.appendChild(o); }
+    const onFmtChange = () => this._setFmt(svc, chr, buildFormat(sel.value, decType.value, decEnd.value));
+    sel.addEventListener('change', onFmtChange);
+    decType.addEventListener('change', onFmtChange);
+    decEnd.addEventListener('change', onFmtChange);
+    wfmt.addEventListener('change', () => {
+      this._setWriteFmt(svc, chr, wfmt.value);
+      this._paintWritePreview(svc, chr, parts);
+    });
 
     const actions = q('.tp-actions');
     const button = (label, fn) => {
@@ -340,7 +534,8 @@ export class GattWindow {
       actions.appendChild(b);
       return b;
     };
-    const parts = { el, uuid: chr.uuid, sel, val: q('.tp-val'), meta: q('.tp-meta'), input: q('.tp-in'), err: q('.tp-err') };
+    const parts = { el, uuid: chr.uuid, sel, decType, decEnd, wfmt, val: q('.tp-val'), meta: q('.tp-meta'), input: q('.tp-in'), preview: q('.tp-preview'), err: q('.tp-err') };
+    parts.input.addEventListener('input', () => this._paintWritePreview(svc, chr, parts));
     if (acts.read) parts.read = button('Read', () => this._read(addr, chr));
     if (acts.notify) parts.notify = button('Notify', () => this._subscribe(addr, chr, 'notify'));
     if (acts.indicate) parts.indicate = button('Indicate', () => this._subscribe(addr, chr, 'indicate'));
@@ -354,10 +549,7 @@ export class GattWindow {
         this._write(addr, svc, chr, parts, resp);
       });
     }
-    parts.val.addEventListener('click', async () => {
-      const ok = await copyText(parts.val.textContent);
-      parts.meta.textContent = ok ? 'copied' : 'could not copy';
-    });
+    parts.val.addEventListener('click', () => this._copyMenuFor(parts.val, svc, chr, parts));
     // Esc from a control goes back to the row (after a text field's own Esc
     // has left the field, which the key layer does first).
     el.addEventListener('keydown', (e) => {
@@ -370,8 +562,18 @@ export class GattWindow {
 
   _paintPanel(svc, chr, p) {
     const fmt = this._fmt(svc, chr);
-    if (p.sel.value !== fmt) p.sel.value = fmt;
-    p.input.placeholder = { hex: 'hex, e.g. 01 a0', dec: 'bytes, e.g. 1 160', str: 'text (\\xNN for a byte)' }[fmt];
+    const f = parseFormat(fmt);
+    if (p.sel.value !== f.base) p.sel.value = f.base;
+    p.decType.hidden = f.base !== 'dec';
+    p.decEnd.hidden = f.base !== 'dec' || !f.hasEndian;
+    if (f.base === 'dec') {
+      if (p.decType.value !== f.decType) p.decType.value = f.decType;
+      if (f.hasEndian && p.decEnd.value !== f.endian) p.decEnd.value = f.endian;
+    }
+    const wpref = this._writeFmtPref(svc, chr);
+    if (p.wfmt.value !== wpref) p.wfmt.value = wpref;
+    p.input.placeholder = formatPlaceholder(this._writeFmt(svc, chr));
+    this._paintWritePreview(svc, chr, p);
     const last = this.log.last(this.addr, chr.id);
     p.val.textContent = last ? (formatValue(last.hex, fmt) || '(empty)') : '—';
     p.val.disabled = !last;
@@ -409,8 +611,19 @@ export class GattWindow {
     this._dirty = true;
   }
 
+  _paintWritePreview(svc, chr, p) {
+    const raw = p.input.value;
+    if (!raw) { p.preview.textContent = ''; return; }
+    const r = parseInput(raw, this._writeFmt(svc, chr));
+    if (!r.ok) { p.preview.textContent = ''; return; }
+    const n = byteLength(r.hex);
+    const spaced = formatValue(r.hex, 'hex');
+    const clipped = spaced.length > 47 ? `${spaced.slice(0, 47)}…` : spaced;
+    p.preview.textContent = n ? `→ ${n} B: ${clipped}` : '→ 0 B';
+  }
+
   async _write(addr, svc, chr, p, response) {
-    const fmt = this._fmt(svc, chr);
+    const fmt = this._writeFmt(svc, chr);
     const r = parseInput(p.input.value, fmt);
     p.err.textContent = '';
     if (!r.ok) { p.err.textContent = r.error; return; }
@@ -485,7 +698,15 @@ export class GattWindow {
 
   onShow() { this._struct = true; this._dirty = true; this._fill(this.addr); }
 
-  onResize() { this._dirty = true; }
+  onResize() {
+    if (this._fitsUuid128() !== this._fitsShown) this._struct = true;
+    this._dirty = true;
+  }
+
+  _fitsUuid128() {
+    // 36 monospace chars (~260 px) plus caret, padding, and R/W/N badges fits cleanly at >= 360 px.
+    return (this._tree?.clientWidth || 0) >= 360;
+  }
 
   render() {
     const tabs = !!this.app.tabsMode;
@@ -502,6 +723,7 @@ export class GattWindow {
     if (this.addr !== this._filled) { this._filled = this.addr; this._fill(this.addr); }
     const sig = this._treeSig();
     if (sig !== this._sig) { this._sig = sig; this._struct = true; }
+    if (this._fitsUuid128() !== this._fitsShown) this._struct = true;
     this._renderBar(conn);
     if (this._struct) this._rebuild();
     this._paint();
@@ -520,9 +742,12 @@ export class GattWindow {
     }
     this._dev.value = keep;
     const g = this._gatt();
-    this._note.textContent = !conn.length ? 'no device connected'
+    this._note.textContent = this._mtuStatus
+      ? this._mtuStatus
+      : !conn.length ? 'no device connected'
       : !g ? 'discovering…' : g.truncated ? 'TRUNCATED — raise the GATT_MAX_* caps' : '';
-    this._mtuBtn.textContent = g?.mtu ? `MTU ${g.mtu}` : '';
+    this._mtuBtn.textContent = g?.mtu ? `MTU ${g.mtu}` : (conn.length ? 'MTU …' : '');
+    this._mtuBtn.disabled = !this.addr || !conn.length;
     const full = !!this.app.prefs.gattUuid128;
     this._u128.setAttribute('aria-pressed', String(full));
     this._u128.classList.toggle('on', full);
@@ -531,16 +756,20 @@ export class GattWindow {
   _label(uuid) {
     const s = document.createElement('span');
     s.className = 't-uuid';
-    const u = uuidDisplay(uuid, !!this.app.prefs.gattUuid128);
+    const u = uuidDisplay(uuid, !!this.app.prefs.gattUuid128, this._fitsUuid128());
     s.textContent = u.text;
     s.title = u.title;
-    if (u.is128 && u.text !== u.title) s.dataset.full = u.title;   // tap for the whole UUID
+    if (u.is128) {
+      s.dataset.full = u.title;                    // click for Copy popover
+      if (u.text !== u.title) s.dataset.trunc = '1';
+    }
     return s;
   }
 
   _rebuild() {
     this._struct = false;
     this._fullShown = !!this.app.prefs.gattUuid128;
+    this._fitsShown = this._fitsUuid128();
     const frag = document.createDocumentFragment();
     const live = new Set();
     for (const s of this._services()) {
@@ -587,10 +816,15 @@ export class GattWindow {
     }
     // A panel whose characteristic is gone (another device, a new tree) goes too.
     for (const k of [...this._panels.keys()]) if (!k.startsWith(`${this.addr}|`)) this._panels.delete(k);
-    // Re-attaching a panel moves its elements, which drops focus: put it back.
+    // Preserve scroll position and focus across DOM rebuilds so expanding or
+    // collapsing a service/characteristic never jumps the viewport.
+    const scrollTop = this._tree.scrollTop;
+    const scrollLeft = this._tree.scrollLeft;
     const ae = document.activeElement;
     const inTree = ae && this._tree.contains(ae);
     this._tree.replaceChildren(frag);
+    this._tree.scrollTop = scrollTop;
+    this._tree.scrollLeft = scrollLeft;
     if (inTree && ae.isConnected && document.activeElement !== ae) ae.focus({ preventScroll: true });
   }
 

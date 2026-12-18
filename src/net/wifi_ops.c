@@ -86,6 +86,16 @@ static void op_wifi_connect(const char *params, api_reply_fn reply, void *ctx, l
     /* No "psk" means "use what is stored", which is how a saved network is
      * rejoined without the UI having to hold the password. */
     bool have_psk = api_json_str(params, "psk", psk, sizeof psk);
+    bool save_only = false;
+    if (api_json_bool(params, "save_only", &save_only) && save_only) {
+        if (!cfg_net_put(ssid, have_psk ? psk : "")) {
+            api_reply_err(reply, ctx, id, "rejected", "the credential store refused that ssid/psk");
+            return;
+        }
+        snprintf(buf, sizeof buf, "{\"saved\":true,\"joining\":false,\"ssid\":\"%s\"}", ssid);
+        api_reply_ok(reply, ctx, id, buf);
+        return;
+    }
     if (!wifi_connect(ssid, have_psk ? psk : NULL)) {
         /* Two reasons, and the caller can act on only one of them, so say
          * which. A join while BLE holds the radio wedges the driver, so it is

@@ -287,6 +287,9 @@ export function write(path, data) {
 
 export const remove = (path) => send('DELETE', fsPath(path), undefined, 'json');
 
+// Stream a .pex binary directly into the PEX flash partition without staging on LittleFS.
+export const installPex = (data) => send('POST', '/api/pex/install', data, 'json');
+
 // A folder, parents and all (fw 1.95: PUT with a trailing slash). Files need
 // none -- a PUT makes its parents -- so this is for empty folders.
 export const mkdir = (path) => send('PUT', fsPath(path) + '/', '', 'json');

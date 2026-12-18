@@ -1,0 +1,191 @@
+mainmenu "PEX SWD Module Configuration"
+
+menu "Target MCU Family"
+
+choice
+    prompt "Target MCU family"
+    default SWD_TARGET_SAMD21
+    help
+      Select the single target MCU family compiled into this PEX module.
+      Each target family has its own flash controller and DSU/bootrom quirks,
+      so one .pex file is built per target family.
+
+config SWD_TARGET_SAMD21
+    bool "Atmel / Microchip ATSAMD21 (Cortex-M0+)"
+    help
+      ATSAMD21 family (32-256 KB Flash, 4-32 KB SRAM) using ADIv5 SW-DP,
+      AHB-AP, NVMCTRL row-erase/page-write, and DSU DID/CRC32.
+
+config SWD_TARGET_RP2040
+    bool "Raspberry Pi RP2040 (Dual Cortex-M0+, ADIv5.2 multi-drop)"
+    help
+      RP2040 target using Dormant-to-SWD wake, TARGETSEL (0x01002927),
+      BootROM QSPI flash erase/program, and Watchdog/SYSRESETREQ reset.
+
+config SWD_TARGET_RP2350
+    bool "Raspberry Pi RP2350 (Dual Cortex-M33, ADIv6 DPv3)"
+    help
+      RP2350 target using Dormant-to-SWD wake, ADIv6 Core 0 AHB5-AP (0x2000),
+      BootROM QMI flash erase/program, and Watchdog/SYSRESETREQ reset.
+
+config SWD_TARGET_EFR32MG21
+    bool "Silicon Labs EFR32MG21 (Cortex-M33, Series 2)"
+    help
+      EFR32MG21 family (up to 1024 KB Flash at 0x00000000, 96 KB SRAM)
+      using ADIv5 SW-DP, MSC flash controller (8 KB pages), and DEVINFO.
+
+config SWD_TARGET_EFR32MG24
+    bool "Silicon Labs EFR32MG24 / XIAO MG24 (Cortex-M33, Series 2)"
+    help
+      EFR32MG24 family (up to 1536 KB Flash at 0x08000000, 256 KB SRAM)
+      using ADIv5 SW-DP, CMU CLKEN1 MSC gate, MSC flash controller (8 KB pages),
+      and DEVINFO.
+
+endchoice
+
+endmenu
+
+menu "Host PEX Targets & Code Model"
+
+config SWD_HOST_M33
+    bool "Build for RP2350 (m33 / armv8m-main-fp)"
+    default y
+
+config SWD_HOST_M0P
+    bool "Build for RP2040 (m0p / armv6m)"
+    default n
+
+config SWD_HOST_C5
+    bool "Build for ESP32-C5 (c5 / rv32imac-c5, reloc)"
+    default n
+
+config SWD_HOST_C6
+    bool "Build for ESP32-C6 (c6 / rv32imac-c6, reloc)"
+    default n
+
+config SWD_MODEL_PIC
+    bool "Build Model B (ROPI+RWPI clang) for ARM targets"
+    default n
+    help
+      Model B allows flash XIP relocation without rewriting code words.
+      Requires clang and ld.lld. c5/c6 always build as Model A (reloc).
+
+endmenu
+
+menu "SWD Physical Layer Drivers"
+
+config SWD_PHY_GPIO
+    bool "Portable GPIO bit-bang driver (pex_group_gpio)"
+    default y
+    help
+      Works on any BTGW board providing pex_group_gpio (RP2040, RP2350,
+      ESP32-C5, ESP32-C6). Uses pex_gpio_shift() for high-speed clocking.
+
+config SWD_PHY_PIO
+    bool "RP2040 / RP2350 PIO driver (weak-imported pex_group_pio)"
+    default y
+    help
+      Uses a Pico PIO state machine when pex_has(PEX_GROUP_PIO) != 0,
+      falling back to GPIO on non-PIO boards.
+
+config SWD_DEFAULT_CLK_PIN
+    int "Default SWD_CLK GPIO pin"
+    range 0 47
+    default 21
+
+config SWD_DEFAULT_DIO_PIN
+    int "Default SWD_DATA (SWDIO) GPIO pin"
+    range 0 47
+    default 20
+
+config SWD_DEFAULT_NRESET_PIN
+    int "Default target nRESET GPIO pin (-1 = unwired / optional)"
+    range -1 47
+    default -1
+
+config SWD_DEFAULT_CLK_KHZ
+    int "Default SWD clock (kHz)"
+    range 50 10000
+    default 1000
+
+endmenu
+
+menu "Capabilities, Queuing & Features"
+
+config SWD_MAX_INFLIGHT
+    int "Max concurrent in-flight network transactions"
+    range 1 16
+    default 4
+    help
+      Advertised via swd.ctl/swd.job capabilities ("max_inflight").
+      Filesystem manifest jobs (.tar/.bin) count as 1 slot regardless
+      of how many steps the manifest contains.
+
+config SWD_MAX_INLINE_STEPS
+    int "Max steps in a single inline WebSocket sequence"
+    range 1 64
+    default 16
+
+config SWD_MAX_INLINE_BYTES
+    int "Max inline payload / readback bytes per step"
+    range 64 2048
+    default 1024
+
+config SWD_MEM_ACCESS
+    bool "Intrusive memory, register, and halt/resume access"
+    default y
+
+config SWD_FLASHER
+    bool "Target flash erase/program/verify support"
+    default y
+
+config SWD_FLASHER_STUB
+    bool "Target-CPU SRAM flashloader & CRC32 stub acceleration (default)"
+    depends on SWD_FLASHER
+    default y
+    help
+      Enables target-side SRAM Thumb stubs (fast burst flasher and CRC32
+      verification) by default. May be disabled at runtime via
+      flasher_stub=false (--no-flasher-stub) to fall back to slower
+      non-CPU DAP register transfers where supported.
+
+config SWD_JOB_TAR
+    bool "Zero-extraction ustar .tar manifest sequencer"
+    depends on SWD_FLASHER
+    default y
+
+config SWD_FLASH_ROWS_PER_TICK
+    int "Flash rows/sectors programmed per cooperative main-loop tick"
+    depends on SWD_FLASHER
+    range 1 32
+    default 4
+
+config SWD_TARGET_LFS
+    bool "Target LittleFS v2 filesystem provisioning over SWD (swd.lfs)"
+    depends on SWD_FLASHER
+    default y if SWD_TARGET_RP2040 || SWD_TARGET_RP2350
+    help
+      Enables mounting, formatting, listing, reading, writing, and host
+      lfs:/ <-> target lfs2 file transfers directly over SWD.
+
+config SWD_RTT
+    bool "Unintrusive SEGGER RTT over SWD (WebSocket + PEX subscribers)"
+    default y
+
+config SWD_RTT_SCAN_START
+    hex "Default SRAM scan start address for RTT control block"
+    depends on SWD_RTT
+    default 0x20000000
+
+config SWD_RTT_SCAN_LEN
+    hex "Default SRAM scan length (bytes) for RTT control block"
+    depends on SWD_RTT
+    default 0x8000
+
+config SWD_RTT_POLL_MS
+    int "Default RTT up-channel poll period (ms)"
+    depends on SWD_RTT
+    range 5 1000
+    default 20
+
+endmenu

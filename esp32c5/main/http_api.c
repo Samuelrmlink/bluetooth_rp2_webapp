@@ -18,6 +18,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -32,6 +33,7 @@
 #include "pex_esp_groups.h"
 #include "pex_host.h"
 #include "pex/pex_scan_sched.h"
+#include "psram_esp.h"
 #include "role_hw.h"
 #include "web_static.h"
 #include "wifi_sta.h"
@@ -248,6 +250,226 @@ static esp_err_t opt_any(httpd_req_t *req) {
     return httpd_resp_send(req, NULL, 0);
 }
 
+static bool query_param(const char *uri, const char *key, char *dst, size_t cap) {
+    if (!uri || !key || !dst || cap == 0) return false;
+    dst[0] = 0;
+    const char *q = strchr(uri, '?');
+    if (!q) return false;
+    q++;
+    size_t klen = strlen(key);
+    while (*q) {
+        const char *amp = strchr(q, '&');
+        size_t seg = amp ? (size_t)(amp - q) : strlen(q);
+        if (seg > klen && !strncmp(q, key, klen) && q[klen] == '=') {
+            size_t vlen = seg - klen - 1;
+            if (vlen >= cap) vlen = cap - 1;
+            memcpy(dst, q + klen + 1, vlen);
+            dst[vlen] = 0;
+            url_decode(dst);
+            return true;
+        }
+        if (!amp) break;
+        q = amp + 1;
+    }
+    return false;
+}
+
+static esp_err_t psram_cache_post(httpd_req_t *req) {
+    if (!psram_esp_available()) {
+        return send_json(req, "503 Service Unavailable",
+                         "{\"ok\":false,\"present\":false,\"error\":\"no psram\"}");
+    }
+    char name[64] = "", target[24] = "", sha_hex[72] = "", pin_s[16] = "";
+    if (!query_param(req->uri, "name", name, sizeof name) || !name[0]) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"missing name\"}");
+    }
+    query_param(req->uri, "target", target, sizeof target);
+    query_param(req->uri, "sha256", sha_hex, sizeof sha_hex);
+    query_param(req->uri, "pin", pin_s, sizeof pin_s);
+    uint8_t expect_sha[32];
+    bool have_sha = false;
+    if (sha_hex[0]) {
+        if (!psram_esp_parse_sha256_hex(sha_hex, expect_sha)) {
+            return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad sha256\"}");
+        }
+        have_sha = true;
+    }
+    uint32_t flags = (!strcmp(pin_s, "1") || !strcmp(pin_s, "true")) ? PSRAM_ESP_CACHE_FLAG_PINNED : 0u;
+    int h = psram_esp_cache_begin(name, target, (uint32_t)req->content_len, flags);
+    if (h < 0) {
+        const char *st = (h == PSRAM_ENOMEM || h == PSRAM_ENOSPC) ? "507 Insufficient Storage"
+                       : (h == PSRAM_EBUSY) ? "503 Service Unavailable" : "400 Bad Request";
+        return send_json(req, st, "{\"ok\":false,\"error\":\"psram cache begin failed\"}");
+    }
+    uint8_t chunk[1024];
+    int left = req->content_len;
+    bool bad = false;
+    while (left > 0) {
+        int want = left > (int)sizeof chunk ? (int)sizeof chunk : left;
+        int n = httpd_req_recv(req, (char *)chunk, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (n <= 0 || psram_esp_cache_write(h, chunk, (uint32_t)n) != PSRAM_OK) {
+            bad = true;
+            break;
+        }
+        left -= n;
+    }
+    if (bad) {
+        psram_esp_cache_abort(h);
+        return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"stream write failed\"}");
+    }
+    int crc = psram_esp_cache_commit(h, have_sha ? expect_sha : NULL);
+    if (crc == PSRAM_ECRC) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"sha256 mismatch\"}");
+    }
+    if (crc != PSRAM_OK) {
+        return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"commit failed\"}");
+    }
+    psram_esp_cache_info_t info;
+    char body[512];
+    if (psram_esp_cache_stat(name, &info) == PSRAM_OK) {
+        char ent[400];
+        psram_esp_entry_json(&info, ent, sizeof ent);
+        snprintf(body, sizeof body, "{\"ok\":true,\"entry\":%s}", ent);
+    } else {
+        snprintf(body, sizeof body, "{\"ok\":true}");
+    }
+    return send_json(req, "200 OK", body);
+}
+
+typedef struct {
+    httpd_req_t *req;
+    int left;
+} pex_http_stream_ctx_t;
+
+static int pex_http_stream_read(void *ctx, uint8_t *buf, size_t max_len) {
+    pex_http_stream_ctx_t *s = (pex_http_stream_ctx_t *)ctx;
+    if (s->left <= 0) return 0;
+    int want = s->left > (int)max_len ? (int)max_len : s->left;
+    for (;;) {
+        int n = httpd_req_recv(s->req, (char *)buf, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (n <= 0) return -1;
+        s->left -= n;
+        return n;
+    }
+}
+
+static esp_err_t pex_stream_post(httpd_req_t *req) {
+    const char *prefix = "/api/pex/stream/";
+    if (strncmp(req->uri, prefix, strlen(prefix)) != 0) {
+        return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    }
+    const char *p = req->uri + strlen(prefix);
+    const char *q = strchr(p, '?');
+    char name[48];
+    size_t nlen = q ? (size_t)(q - p) : strlen(p);
+    if (nlen == 0 || nlen >= sizeof name) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad stream name\"}");
+    }
+    memcpy(name, p, nlen);
+    name[nlen] = 0;
+    if (!pex_bus_stream_find(name)) {
+        return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"no such stream\"}");
+    }
+    pex_http_stream_ctx_t sctx = { .req = req, .left = req->content_len };
+    char reply[512];
+    reply[0] = 0;
+    /* Disable Wi-Fi modem sleep during active binary streaming (SWD flashing)
+     * so DTIM sleep cycles do not inject 50-150 ms RTT stalls mid-transfer. */
+    wifi_ps_type_t prev_ps = WIFI_PS_MIN_MODEM;
+    bool ps_saved = (esp_wifi_get_ps(&prev_ps) == ESP_OK);
+    if (ps_saved && prev_ps != WIFI_PS_NONE) {
+        (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+    int rc = pex_bus_stream_dispatch(name, q ? q + 1 : "", (uint32_t)req->content_len,
+                                     pex_http_stream_read, &sctx, reply, sizeof reply);
+    if (ps_saved && prev_ps != WIFI_PS_NONE) {
+        (void)esp_wifi_set_ps(prev_ps);
+    }
+    if (rc < 0) {
+        const char *st = (rc == PEX_EINVAL) ? "400 Bad Request"
+                       : (rc == PEX_EBUSY) ? "409 Conflict"
+                       : (rc == PEX_ENOENT) ? "404 Not Found" : "500 Internal Server Error";
+        char errbuf[256];
+        snprintf(errbuf, sizeof errbuf, "{\"ok\":false,\"error\":\"%.200s\"}",
+                 reply[0] ? reply : pex_strerror(rc));
+        return send_json(req, st, errbuf);
+    }
+    return send_json(req, "200 OK", reply[0] ? reply : "{\"ok\":true}");
+}
+
+static esp_err_t pex_install_post(httpd_req_t *req) {
+    if (req->content_len <= 0) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"empty body\"}");
+    }
+    pex_host_lock();
+    pex_install_t *sess = pex_install_begin(0);
+    if (!sess) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "%.150s", pex_errmsg());
+        pex_host_unlock();
+        char body[224];
+        snprintf(body, sizeof body, "{\"ok\":false,\"error\":\"%s\"}", msg[0] ? msg : "install begin failed");
+        const char *st = strstr(msg, "busy") ? "409 Conflict"
+                       : strstr(msg, "no PEX flash") ? "503 Service Unavailable" : "400 Bad Request";
+        return send_json(req, st, body);
+    }
+    uint8_t chunk[1024];
+    int left = req->content_len;
+    bool already = false;
+    int werr = PEX_OK;
+    char errmsg[160] = "";
+    while (left > 0) {
+        int want = left > (int)sizeof chunk ? (int)sizeof chunk : left;
+        int n = httpd_req_recv(req, (char *)chunk, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (n <= 0) {
+            werr = PEX_EIO;
+            snprintf(errmsg, sizeof errmsg, "connection closed during upload");
+            break;
+        }
+        left -= n;
+        if (already || werr != PEX_OK) continue;
+        int rc = pex_install_write(sess, chunk, (uint32_t)n);
+        if (rc == PEX_DONE) {
+            already = true;
+        } else if (rc != PEX_OK) {
+            werr = rc;
+            snprintf(errmsg, sizeof errmsg, "%.150s", pex_errmsg());
+            /* Drain remaining bytes so the client reads our HTTP JSON error cleanly. */
+        }
+    }
+    if (werr != PEX_OK) {
+        pex_install_abort(sess);
+        pex_host_unlock();
+        const char *st = (werr == PEX_ENOSPC) ? "507 Insufficient Storage"
+                       : (werr == PEX_EBUSY) ? "409 Conflict"
+                       : (werr == PEX_EIO) ? "500 Internal Server Error" : "400 Bad Request";
+        char body[224];
+        snprintf(body, sizeof body, "{\"ok\":false,\"error\":\"%s\"}",
+                 errmsg[0] ? errmsg : pex_strerror(werr));
+        return send_json(req, st, body);
+    }
+    int slot = pex_install_end(sess);
+    if (slot < 0) {
+        snprintf(errmsg, sizeof errmsg, "%.150s", pex_errmsg());
+        pex_host_unlock();
+        const char *st = (slot == PEX_ENOSPC) ? "507 Insufficient Storage"
+                       : (slot == PEX_EBUSY) ? "409 Conflict" : "400 Bad Request";
+        char body[224];
+        snprintf(body, sizeof body, "{\"ok\":false,\"error\":\"%s\"}",
+                 errmsg[0] ? errmsg : pex_strerror(slot));
+        return send_json(req, st, body);
+    }
+    pex_host_unlock();
+    char body[160];
+    snprintf(body, sizeof body,
+             "{\"ok\":true,\"installed\":true,\"slot\":%d,\"already\":%s,\"bytes\":%d}",
+             slot, already ? "true" : "false", req->content_len);
+    return send_json(req, "200 OK", body);
+}
+
 static esp_err_t no_assets(httpd_req_t *req) {
     return send_json(req, "404 Not Found",
                      "{\"ok\":false,\"error\":\"this board has no web assets\",\"assets\":0,\"ws\":\"/ws\",\"api\":\"/api\"}");
@@ -271,20 +493,41 @@ static void reply_ok(char *dst, size_t cap, long id, const char *result) {
     snprintf(dst, cap, "{\"id\":%ld,\"ok\":true,\"result\":%s}", id, result && *result ? result : "null");
 }
 
+static void json_escape(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    size_t j = 0;
+    for (const char *p = src ? src : ""; *p && j + 2 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
+        else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
+        else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
+        else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
+        else if (c >= 0x20) { dst[j++] = (char)c; }
+    }
+    dst[j] = '\0';
+}
+
 static void reply_err(char *dst, size_t cap, long id, const char *code, const char *msg) {
+    char esc[256];
+    json_escape(esc, sizeof esc, msg ? msg : "");
     snprintf(dst, cap, "{\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
-             id, code ? code : "error", msg ? msg : "");
+             id, code ? code : "error", esc);
 }
 
 static void reboot_timer(void *arg) { (void)arg; esp_restart(); }
 
 static int op_sys(const char *op, const char *frame, char *dst, size_t cap, const char **err) {
     if (!strcmp(op, "sys.info")) {
+        uint32_t fs_used = 0, fs_total = 0, fs_blk = 4096, fs_blks = 0, fs_ublks = 0;
+        bool fs_ok = fs_usage(&fs_used, &fs_total, &fs_blk, &fs_blks, &fs_ublks) == 0;
+        char ps_buf[220];
+        psram_esp_info_json(ps_buf, sizeof ps_buf);
         snprintf(dst, cap,
                  "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"uptime_ms\":%llu,"
                  "\"assets\":%d,\"hostname\":\"%s\",\"transports\":[\"wifi\"],"
-                 "\"modules\":[\"fs\",\"wifi\",\"pex\",\"ota\",\"launch\"%s],"
-                 "\"fs\":{\"mounted\":true,\"block\":4096}}",
+                 "\"modules\":[\"fs\",\"wifi\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\"%s],"
+                 "\"fs\":{\"mounted\":%s,\"block\":%lu,\"size\":%lu,\"used\":%lu,\"free\":%lu,\"blocks\":%lu,\"used_blocks\":%lu},"
+                 "\"psram\":%s}",
                  (unsigned long long)(esp_timer_get_time() / 1000), web_static_has_index() ? 1 : 0,
                  mdns_adv_hostname(),
 #if CONFIG_C5_BLE
@@ -292,7 +535,10 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap, cons
 #else
                  ""
 #endif
-                 );
+                 , fs_ok ? "true" : "false",
+                 (unsigned long)fs_blk, (unsigned long)fs_total, (unsigned long)fs_used,
+                 (unsigned long)(fs_total >= fs_used ? fs_total - fs_used : 0u),
+                 (unsigned long)fs_blks, (unsigned long)fs_ublks, ps_buf);
         return 0;
     }
     if (!strcmp(op, "sys.reboot")) {
@@ -369,6 +615,14 @@ static int op_wifi(const char *op, const char *frame, char *dst, size_t cap, con
         char ssid[33], psk[64];
         if (!pex_json_str(frame, "params.ssid", ssid, sizeof ssid) || !ssid[0]) { *err = "need \"ssid\""; return -1; }
         bool have = pex_json_str(frame, "params.psk", psk, sizeof psk);
+        int save_only = 0;
+        pex_json_bool(frame, "params.save_only", &save_only);
+        if (save_only) {
+            if (!cfg_net_upsert(ssid, have ? psk : "")) { *err = "the credential store refused that ssid/psk"; return -1; }
+            cfg_tick();
+            snprintf(dst, cap, "{\"saved\":true,\"joining\":false,\"ssid\":\"%s\"}", ssid);
+            return 0;
+        }
         if (!wifi_join(ssid, have ? psk : NULL)) { *err = "the credential store refused that ssid/psk"; return -1; }
         snprintf(dst, cap, "{\"joining\":true,\"ssid\":\"%s\"}", ssid);
         return 0;
@@ -730,6 +984,35 @@ static const char *err_code(const char *msg) {
     return "error";
 }
 
+static int op_fs_info(char *dst, size_t cap) {
+    uint32_t used = 0, total = 0, blk = 4096, blks = 0, ublks = 0;
+    bool ok = fs_usage(&used, &total, &blk, &blks, &ublks) == 0;
+    uint32_t free_b = (ok && total >= used) ? (total - used) : 0u;
+    snprintf(dst, cap,
+             "{\"mounted\":%s,\"size\":%lu,\"used\":%lu,\"free\":%lu,"
+             "\"block_size\":%lu,\"blocks\":%lu,\"used_blocks\":%lu}",
+             ok ? "true" : "false",
+             (unsigned long)total, (unsigned long)used, (unsigned long)free_b,
+             (unsigned long)blk, (unsigned long)blks, (unsigned long)ublks);
+    return 0;
+}
+
+static int bus_builtin_hook(const char *op, const char *params_json, char *reply, size_t cap) {
+    if (!op || strncmp(op, "psram.", 6) != 0) return PEX_ENOENT;
+    /* Wrap params_json as {"params":...} so psram_esp_op_dispatch can parse params.* */
+    static char wrapped[512];
+    int wn = snprintf(wrapped, sizeof wrapped, "{\"params\":%s}",
+                      (params_json && params_json[0]) ? params_json : "{}");
+    if (wn < 0 || (size_t)wn >= sizeof wrapped) return PEX_EINVAL;
+    const char *err = NULL, *code = NULL;
+    int rc = psram_esp_op_dispatch(op, wrapped, reply, cap, &err, &code);
+    if (rc != 0) {
+        if (err) snprintf(reply, cap, "%s", err);
+        return PEX_EIO;
+    }
+    return (int)strlen(reply);
+}
+
 static int dispatch_op(const char *frame, char *dst, size_t cap) {
     long id = json_id(frame);
     char op[48];
@@ -752,7 +1035,12 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
     } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, RESULT_SZ, &err);
     else if (!strncmp(op, "wifi.", 5)) rc = op_wifi(op, frame, result, RESULT_SZ, &err);
     else if (!strncmp(op, "scan.", 5)) rc = op_scan(op, frame, result, RESULT_SZ, &err);
-    else if (ble_web_owns(op)) rc = ble_web_op(op, frame, result, RESULT_SZ, &err, &code);
+    else if (!strncmp(op, "psram.", 6)) rc = psram_esp_op_dispatch(op, frame, result, RESULT_SZ, &err, &code);
+    else if (!strcmp(op, "ui.list")) {
+        rc = pex_esp_ui_list_json(result, RESULT_SZ);
+        if (rc) err = "ui list too large";
+    } else if (ble_web_owns(op)) rc = ble_web_op(op, frame, result, RESULT_SZ, &err, &code);
+    else if (!strcmp(op, "fs.info")) rc = op_fs_info(result, RESULT_SZ);
     else if (!strcmp(op, "fs.stat")) rc = op_fs_stat(frame, result, RESULT_SZ, &err);
     else if (!strcmp(op, "fs.read")) rc = op_fs_read(frame, result, RESULT_SZ, &err, &code);
     else if (!strcmp(op, "fs.write")) rc = op_fs_write(frame, result, RESULT_SZ, &err, &code);
@@ -870,12 +1158,13 @@ void http_api_start(void) {
         return;
     }
     evq_mu = xSemaphoreCreateRecursiveMutex();
+    pex_bus_set_builtin_hook(bus_builtin_hook);
     ble_web_start();
     mu = xSemaphoreCreateRecursiveMutex();
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 22;
     cfg.lru_purge_enable = true;
     cfg.stack_size = CONFIG_BTGW_HTTPD_STACK;
     /* Peer dials are raw lwIP pcbs, not httpd client sockets. httpd also takes
@@ -897,6 +1186,9 @@ void http_api_start(void) {
         { .uri = "/api/fs/*", .method = HTTP_PUT, .handler = fs_put },
         { .uri = "/api/fs/*", .method = HTTP_DELETE, .handler = fs_del },
         { .uri = "/api/fs/rename", .method = HTTP_POST, .handler = fs_rename_op },
+        { .uri = "/api/psram/cache", .method = HTTP_POST, .handler = psram_cache_post },
+        { .uri = "/api/pex/install", .method = HTTP_POST, .handler = pex_install_post },
+        { .uri = "/api/pex/stream/*", .method = HTTP_POST, .handler = pex_stream_post },
 #if CONFIG_C5_BLE
         { .uri = "/console", .method = HTTP_GET, .handler = role_console },
         { .uri = "/input", .method = HTTP_POST, .handler = role_input },

@@ -13,6 +13,7 @@
 extern const op_module_t op_module_sys;
 extern const op_module_t op_module_launch;
 extern const op_module_t op_module_fs;
+extern const op_module_t op_module_psram;
 #if CONFIG_BT_LE
 extern const op_module_t op_module_bt;
 #endif
@@ -57,6 +58,7 @@ static const op_module_t *const modules[] = {
     &op_module_sys,
     &op_module_launch,
     &op_module_fs,
+    &op_module_psram,
 #if CONFIG_BT_LE
     &op_module_bt,
 #endif

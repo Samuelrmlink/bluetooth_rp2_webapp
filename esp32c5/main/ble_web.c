@@ -1,9 +1,11 @@
 /*
  * The web app's Bluetooth ops on the ESP32-C5/C6, as the RP2350 answers them
- * (src/bt/bt.c, src/bt/le/central.c): dev.connect, dev.disconnect, dev.list,
- * gatt.tree, gatt.read, gatt.write, gatt.subscribe, bt.state and bt.mtu, and
- * the events dev.connected, dev.disconnected, dev.connect_failed,
- * gatt.discovered, gatt.failed, char.value and gatt.op_failed.
+ * (src/bt/bt.c, src/bt/le/central.c, src/bt/le/bond.c): dev.connect,
+ * dev.disconnect, dev.list, gatt.tree, gatt.read, gatt.write, gatt.subscribe,
+ * gatt.mtu, bt.state, bt.mtu, bt.discoverable, bond.policy, bond.pair,
+ * bond.passkey, bond.confirm, bond.io, bond.list and bond.remove, and the
+ * events dev.connected, dev.disconnected, dev.connect_failed, gatt.discovered,
+ * gatt.failed, gatt.mtu, char.value, gatt.op_failed and security.*.
  *
  * Built on ble_pex.c's links, which PEX modules use too. A link has one
  * driver: the web (dev.connect) or the module that connected it. The other
@@ -14,8 +16,7 @@
  *  - one GATT op in flight per link, so a second one answers queue_full;
  *  - a characteristic's descriptors list only its CCCD;
  *  - the database holds DB_SVC services and DB_CHR characteristics, and
- *    gatt.tree says "truncated" when a device has more;
- *  - bt.mtu reports the build's MTU and cannot change it.
+ *    gatt.tree says "truncated" when a device has more.
  */
 #include "ble_web.h"
 
@@ -35,16 +36,13 @@ int pex_json_bool(const char *json, const char *path, int *out);
 
 #if CONFIG_C5_BLE
 
-#if defined(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU)
-#define BUILD_MTU CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU
-#else
-#define BUILD_MTU 256
-#endif
-
 static const char *const OPS[] = {
     "dev.connect", "dev.disconnect", "dev.list",
-    "gatt.tree", "gatt.read", "gatt.write", "gatt.subscribe",
-    "bt.state", "bt.mtu", NULL
+    "gatt.tree", "gatt.read", "gatt.write", "gatt.subscribe", "gatt.mtu",
+    "bt.state", "bt.mtu", "bt.discoverable",
+    "bond.policy", "bond.pair", "bond.passkey", "bond.confirm",
+    "bond.io", "bond.list", "bond.remove",
+    NULL,
 };
 
 bool ble_web_owns(const char *op) {
@@ -225,21 +223,61 @@ static int op_subscribe(const char *frame, char *dst, size_t cap, const char **e
 static int op_state(char *dst, size_t cap) {
     char a[18];
     int ready = ble_state(a);
-    snprintf(dst, cap, "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d}",
-             ready ? "true" : "false", a, ble_link_max());
+    snprintf(dst, cap,
+             "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d,"
+             "\"ble_peripheral\":true,\"ble_discoverable\":%s}",
+             ready ? "true" : "false", a, ble_link_max(),
+             ble_pex_is_discoverable() ? "true" : "false");
+    return 0;
+}
+
+static int op_discoverable(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    int want_classic = 0;
+    if (pex_json_bool(frame, "params.classic", &want_classic)) {
+        (void)want_classic;
+        FAIL("unsupported", "Bluetooth Classic not enabled in this build");
+    }
+    int want_ble = 0;
+    if (pex_json_bool(frame, "params.ble", &want_ble)) {
+        bool was = ble_pex_is_discoverable();
+        ble_pex_set_discoverable(want_ble != 0);
+        if (ble_pex_cfg_save() != PEX_OK) {
+            ble_pex_set_discoverable(was);
+            FAIL("fs_error", "could not save cfg/bt.json");
+        }
+    }
+    snprintf(dst, cap,
+             "{\"ble_supported\":true,\"ble\":%s,\"ble_active\":%s,"
+             "\"classic_supported\":false,\"classic\":false}",
+             ble_pex_is_discoverable() ? "true" : "false",
+             ble_pex_is_adv_active() ? "true" : "false");
     return 0;
 }
 
 static int op_mtu(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    uint16_t ceil_mtu = ble_pex_mtu_ceiling();
     int64_t want = 0;
-    if (pex_json_int(frame, "params.max_mtu", &want) && want != BUILD_MTU) {
-        static char e[64];
-        snprintf(e, sizeof e, "max_mtu is %d on this build", BUILD_MTU);
-        FAIL("bad_request", e);
+    if (pex_json_int(frame, "params.max_mtu", &want)) {
+        if (want < 23 || want > ceil_mtu) {
+            static char e[64];
+            snprintf(e, sizeof e, "max_mtu is 23..%u on this build", (unsigned)ceil_mtu);
+            FAIL("bad_request", e);
+        }
+        uint16_t was_pref = ble_pex_mtu_get();
+        uint16_t was_saved = ble_pex_mtu_saved();
+        if (ble_pex_mtu_set((uint16_t)want) != PEX_OK) {
+            FAIL("bad_request", "invalid max_mtu");
+        }
+        if (ble_pex_cfg_save() != PEX_OK) {
+            ble_pex_mtu_restore(was_pref, was_saved);
+            FAIL("fs_error", "could not save cfg/bt.json");
+        }
     }
+    uint16_t cur = ble_pex_mtu_get();
+    uint16_t saved = ble_pex_mtu_saved();
     size_t n = (size_t)snprintf(dst, cap,
-        "{\"max_mtu\":%d,\"ceiling\":%d,\"saved\":%d,\"reboot_needed\":false,\"links\":[",
-        BUILD_MTU, BUILD_MTU, BUILD_MTU);
+        "{\"max_mtu\":%u,\"ceiling\":%u,\"saved\":%u,\"reboot_needed\":false,\"links\":[",
+        (unsigned)cur, (unsigned)ceil_mtu, (unsigned)saved);
     int first = 1;
     for (int i = 0; i < ble_link_max() && n + 48 < cap; i++) {
         uint8_t a[6];
@@ -254,6 +292,146 @@ static int op_mtu(const char *frame, char *dst, size_t cap, const char **err, co
     return 0;
 }
 
+static int op_gatt_mtu(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    uint8_t a[6];
+    ble_link_view_t v;
+    if (dev_param(frame, a) || ble_link_view(a, &v) != PEX_OK || !v.up)
+        FAIL("not_connected", "device is not connected");
+    if (v.module) FAIL("busy", HELD);
+    int64_t want = 0;
+    if (!pex_json_int(frame, "params.mtu", &want))
+        FAIL("bad_request", "need \"mtu\": 23..ceiling");
+    uint16_t ceil_mtu = ble_pex_mtu_ceiling();
+    if (want < 23 || want > ceil_mtu) {
+        static char e[64];
+        snprintf(e, sizeof e, "mtu must be 23..%u on this build", (unsigned)ceil_mtu);
+        FAIL("bad_request", e);
+    }
+    uint16_t old_mtu = 0;
+    int rc = ble_pex_request_mtu(a, (uint16_t)want, &old_mtu);
+    if (rc == PEX_ENOENT || rc == PEX_ESTATE) FAIL("not_connected", "device is not connected");
+    if (rc == PEX_EBUSY) FAIL("busy", "an MTU request is already in progress");
+    if (rc == PEX_EINVAL) FAIL("bad_request", "mtu out of range");
+    if (rc != PEX_OK) FAIL("failed", "could not request MTU");
+    snprintf(dst, cap,
+             "{\"requesting\":true,\"previous\":%u,\"requested\":%u,\"ceiling\":%u}",
+             (unsigned)old_mtu, (unsigned)want, (unsigned)ceil_mtu);
+    return 0;
+}
+
+static void emit_answered(const uint8_t addr[6], const char *by) {
+    char a[18], ev[96];
+    pex_bt_addr_str(addr, a);
+    snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"by\":\"%s\"}", a, by ? by : "api");
+    http_api_emit("security.answered", ev);
+}
+
+static int op_bond_policy(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    char name[16];
+    if (pex_json_str(frame, "params.policy", name, sizeof name) && pex_bt_set_policy(name) != PEX_OK) {
+        FAIL("bad_request", "policy is never|on_demand|always");
+    }
+    snprintf(dst, cap, "{\"policy\":\"%s\"}", ble_pex_policy_name());
+    return 0;
+}
+
+static int op_bond_pair(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    uint8_t a[6];
+    ble_link_view_t v;
+    if (dev_param(frame, a) || ble_link_view(a, &v) != PEX_OK || !v.up)
+        FAIL("not_connected", "connect first");
+    int rc = pex_bt_pair(a);
+    if (rc == PEX_ESTATE) FAIL("refused", "bond policy is \"never\"");
+    if (rc == PEX_ENOENT) FAIL("not_connected", "connect first");
+    if (rc != PEX_OK) FAIL("failed", "could not start pairing");
+    snprintf(dst, cap, "{\"pairing\":true}");
+    return 0;
+}
+
+static int op_bond_passkey(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    uint8_t a[6];
+    ble_link_view_t v;
+    if (dev_param(frame, a) || ble_link_view(a, &v) != PEX_OK || !v.up)
+        FAIL("not_connected", "need a connected device");
+    int cancel = 0;
+    if (pex_json_bool(frame, "params.cancel", &cancel) && cancel) {
+        ble_pex_decline(a);
+        emit_answered(a, "api");
+        snprintf(dst, cap, "{\"declined\":true}");
+        return 0;
+    }
+    int64_t pk = 0;
+    if (!pex_json_int(frame, "params.passkey", &pk) || pk < 0 || pk > 999999)
+        FAIL("bad_request", "passkey is 0..999999");
+    int rc = pex_bt_passkey(a, (uint32_t)pk);
+    if (rc == PEX_ESTATE) FAIL("refused", "bond policy is \"never\"");
+    if (rc == PEX_ENOENT) FAIL("not_connected", "need a connected device");
+    if (rc != PEX_OK) FAIL("bad_request", "no passkey request pending");
+    emit_answered(a, "api");
+    snprintf(dst, cap, "{\"supplied\":true}");
+    return 0;
+}
+
+static int op_bond_confirm(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    uint8_t a[6];
+    ble_link_view_t v;
+    if (dev_param(frame, a) || ble_link_view(a, &v) != PEX_OK || !v.up)
+        FAIL("not_connected", "need a connected device");
+    int accept = 0;
+    pex_json_bool(frame, "params.accept", &accept);
+    int rc = pex_bt_confirm(a, accept ? 1 : 0);
+    if (rc == PEX_ESTATE) FAIL("refused", "bond policy is \"never\"");
+    if (rc == PEX_ENOENT) FAIL("not_connected", "need a connected device");
+    if (rc != PEX_OK) FAIL("failed", "no numeric comparison pending");
+    emit_answered(a, "api");
+    snprintf(dst, cap, accept ? "{\"accepted\":true}" : "{\"accepted\":false}");
+    return 0;
+}
+
+static int op_bond_io(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    char io[24];
+    int have_io = pex_json_str(frame, "params.io_capability", io, sizeof io);
+    int mb = 0;
+    int mitm = pex_json_bool(frame, "params.mitm", &mb) ? (mb ? 1 : 0) : -1;
+    if (have_io || mitm >= 0) {
+        const char *was_io = ble_pex_io_name();
+        int was_mitm = ble_pex_mitm() ? 1 : 0;
+        if (pex_bt_set_io(have_io ? io : NULL, mitm) != PEX_OK) {
+            FAIL("bad_request",
+                 "io_capability is no_input_no_output|display_only|display_yes_no|keyboard_only|keyboard_display");
+        }
+        if (ble_pex_cfg_save() != PEX_OK) {
+            pex_bt_set_io(was_io, was_mitm);
+            FAIL("fs_error", "could not save cfg/bt.json");
+        }
+    }
+    snprintf(dst, cap,
+             "{\"io_capability\":\"%s\",\"mitm\":%s,\"options\":"
+             "[\"no_input_no_output\",\"display_only\",\"display_yes_no\",\"keyboard_only\",\"keyboard_display\"]}",
+             ble_pex_io_name(), ble_pex_mitm() ? "true" : "false");
+    return 0;
+}
+
+static int op_bond_list(char *dst, size_t cap) {
+    size_t n = (size_t)snprintf(dst, cap,
+        "{\"policy\":\"%s\",\"io_capability\":\"%s\",\"mitm\":%s,\"bonds\":",
+        ble_pex_policy_name(), ble_pex_io_name(), ble_pex_mitm() ? "true" : "false");
+    if (n + 2 < cap) {
+        int k = ble_pex_bonds_json(dst + n, cap - n - 1);
+        if (k > 0) n += (size_t)k;
+    }
+    snprintf(dst + n, cap - n, "}");
+    return 0;
+}
+
+static int op_bond_remove(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    uint8_t a[6];
+    if (dev_param(frame, a) || pex_bt_forget(a) != PEX_OK)
+        FAIL("not_found", "no stored bond for that device");
+    snprintf(dst, cap, "{\"removed\":true}");
+    return 0;
+}
+
 int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const char **err, const char **code) {
     int rc;
     pex_host_lock();
@@ -264,8 +442,17 @@ int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const c
     else if (!strcmp(op, "gatt.read")) rc = op_read(frame, dst, cap, err, code);
     else if (!strcmp(op, "gatt.write")) rc = op_write(frame, dst, cap, err, code);
     else if (!strcmp(op, "gatt.subscribe")) rc = op_subscribe(frame, dst, cap, err, code);
+    else if (!strcmp(op, "gatt.mtu")) rc = op_gatt_mtu(frame, dst, cap, err, code);
     else if (!strcmp(op, "bt.state")) rc = op_state(dst, cap);
     else if (!strcmp(op, "bt.mtu")) rc = op_mtu(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bt.discoverable")) rc = op_discoverable(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bond.policy")) rc = op_bond_policy(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bond.pair")) rc = op_bond_pair(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bond.passkey")) rc = op_bond_passkey(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bond.confirm")) rc = op_bond_confirm(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bond.io")) rc = op_bond_io(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bond.list")) rc = op_bond_list(dst, cap);
+    else if (!strcmp(op, "bond.remove")) rc = op_bond_remove(frame, dst, cap, err, code);
     else { *err = "not supported on this image"; rc = -1; }
     pex_host_unlock();
     return rc;
@@ -339,23 +526,116 @@ static void on_event(void *arg, const pex_bt_event_t *e) {
             http_api_emit("gatt.op_failed", ev);
         }
         break;
+    case PEX_BT_JUST_WORKS:
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\"}", a);
+        http_api_emit("security.just_works", ev);
+        break;
+    case PEX_BT_PASSKEY:
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"action\":\"input\"}", a);
+        http_api_emit("security.passkey_request", ev);
+        break;
+    case PEX_BT_PASSKEY_DISP:
+        if (e->data && e->len >= sizeof(uint32_t)) {
+            uint32_t num = 0;
+            memcpy(&num, e->data, sizeof num);
+            snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"action\":\"display\",\"number\":%lu}",
+                     a, (unsigned long)num);
+            http_api_emit("security.passkey_display", ev);
+        }
+        break;
+    case PEX_BT_CONFIRM: {
+        uint32_t num = 0;
+        if (e->data && e->len >= sizeof num) memcpy(&num, e->data, sizeof num);
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"action\":\"compare\",\"number\":%lu}",
+                 a, (unsigned long)num);
+        http_api_emit("security.numeric_comparison", ev);
+        break;
+    }
+    case PEX_BT_BONDED:
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\"}", a);
+        http_api_emit("security.bonded", ev);
+        break;
+    case PEX_BT_PAIR_FAIL: {
+        int reason = e->status & 0xff;
+        if (reason == 0 && strcmp(ble_pex_policy_name(), "never") == 0) {
+            snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"policy\":\"never\"}", a);
+            http_api_emit("security.required", ev);
+        }
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"status\":%d,\"reason\":%d}",
+                 a, reason ? reason : 1, reason);
+        http_api_emit("security.failed", ev);
+        break;
+    }
     default:
         break;
+    }
+}
+
+static void on_mtu_done(const ble_mtu_result_t *r) {
+    if (!r) return;
+    static char ev[256];
+    char a[18];
+    pex_bt_addr_str(r->addr, a);
+    snprintf(ev, sizeof ev,
+             "{\"addr\":\"%s\",\"previous\":%u,\"requested\":%u,\"mtu\":%u,"
+             "\"changed\":%s,\"status\":\"%s\",\"message\":\"%s\"}",
+             a, (unsigned)r->previous, (unsigned)r->requested, (unsigned)r->mtu,
+             r->changed ? "true" : "false", r->status, r->message);
+    http_api_emit("gatt.mtu", ev);
+}
+
+static void on_sec_cb(const uint8_t addr[6], int kind, uint32_t value, const char *detail) {
+    static char ev[160];
+    char a[18];
+    pex_bt_addr_str(addr, a);
+    if (kind == BLE_SEC_CB_DISP) {
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"action\":\"display\",\"number\":%lu}",
+                 a, (unsigned long)value);
+        http_api_emit("security.passkey_display", ev);
+    } else if (kind == BLE_SEC_CB_REQUIRED) {
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"att_error\":%lu,\"policy\":\"%s\"}",
+                 a, (unsigned long)value, detail && *detail ? detail : ble_pex_policy_name());
+        http_api_emit("security.required", ev);
+    } else if (kind == BLE_SEC_CB_ANSWERED) {
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"by\":\"%s\"}",
+                 a, detail && *detail ? detail : "script");
+        http_api_emit("security.answered", ev);
     }
 }
 
 void ble_web_start(void) {
     /* Called from app_main: pex_self() is NULL, so this is a host listener
      * that no module unload removes. */
+    ble_pex_set_mtu_cb(on_mtu_done);
+    ble_pex_set_sec_cb(on_sec_cb);
     if (pex_bt_listen(NULL, on_event, NULL) < 0)
         http_api_emit("log", "{\"msg\":\"ble_web: no listener slot\"}");
 }
 
 #else
 
-bool ble_web_owns(const char *op) { (void)op; return false; }
+bool ble_web_owns(const char *op) {
+    return op && strcmp(op, "bt.discoverable") == 0;
+}
 int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const char **err, const char **code) {
-    (void)op; (void)frame; (void)dst; (void)cap; (void)code;
+    if (op && strcmp(op, "bt.discoverable") == 0) {
+        int b = 0;
+        if (pex_json_bool(frame, "params.ble", &b)) {
+            *code = "unsupported";
+            *err = "BLE peripheral not enabled in this build";
+            return -1;
+        }
+        if (pex_json_bool(frame, "params.classic", &b)) {
+            *code = "unsupported";
+            *err = "Bluetooth Classic not enabled in this build";
+            return -1;
+        }
+        snprintf(dst, cap,
+                 "{\"ble_supported\":false,\"ble\":false,\"ble_active\":false,"
+                 "\"classic_supported\":false,\"classic\":false}");
+        return 0;
+    }
+    (void)frame; (void)dst; (void)cap; (void)code;
     *err = "not supported on this image";
     return -1;
 }

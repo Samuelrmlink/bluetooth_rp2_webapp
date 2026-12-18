@@ -38,7 +38,15 @@ void pex_gw_record_boot_fault(void);
 /* Start one app. path NULL: installed copy, else pex/<name>.<arch>.pex.
  * cfg NULL: no JSON. 0 started, 1 already running, 2 skipped, -1 failed. */
 int pex_gw_launch_one(const char *name, const char *path_or_null, const char *cfg_or_null);
+/* Stop and unload one app if loaded (for launch.c stop_on_loss).
+ * 0 stopped/unloaded, 1 not loaded, -1 failed. */
+int pex_gw_stop_unload(const char *name);
 bool pex_gw_dispatch(const char *name, const char *params, api_reply_fn reply, void *ctx, long id);
+/* Binary HTTP stream bridge (POST /api/pex/stream/<name>[?<query>]) */
+int  pex_gw_stream_begin(const char *name, const char *query, uint32_t content_len);
+int  pex_gw_stream_data(int handle, const uint8_t *buf, uint32_t len);
+int  pex_gw_stream_poll(int handle, int eof, char *reply, size_t cap);
+void pex_gw_stream_abort(int handle);
 void crumb_fault_hook(const uint32_t *frame);
 
 /* "pex/x.m33.pex", "lfs:/pex/x.m33.pex", "xip:<name>" (installed, run in place) */
@@ -63,9 +71,13 @@ const char *pex_gw_arch(void);
 
 /* groups (pex_gw_*.c) */
 extern const pex_group_t pex_group_sys, pex_group_board, pex_group_bus, pex_group_fs, pex_group_net,
-    pex_group_bt, pex_group_codec, pex_group_classic, pex_group_pio, pex_group_ui;
+    pex_group_bt, pex_group_codec, pex_group_classic, pex_group_pio, pex_group_ui, pex_group_gpio,
+    pex_group_psram;
+
+void pex_gw_psram_unload(pex_mod_t *m);
 void pex_gw_bus_unload(pex_mod_t *m);
 size_t pex_gw_bus_ops_json(char *dst, size_t cap);
+bool pex_gw_bus_has(const char *name);
 void pex_gw_fs_unload(pex_mod_t *m);
 void pex_gw_fs_poll(void);
 void pex_gw_net_unload(pex_mod_t *m);
@@ -79,6 +91,7 @@ void pex_gw_classic_poll(void);
 void pex_gw_pio_unload(pex_mod_t *m);
 void pex_gw_pio_stop(pex_mod_t *m);   /* abort this module's DMA; keep the claim */
 void pex_gw_pio_poll(void);
+void pex_gw_gpio_unload(pex_mod_t *m);
 void pex_gw_ui_release(pex_mod_t *m);
 
 #endif

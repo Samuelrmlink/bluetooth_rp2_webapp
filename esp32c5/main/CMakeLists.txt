@@ -28,6 +28,7 @@ set(c5_reqs
     esp_mm
     esp_driver_spi
     esp_driver_gpio
+    esp_driver_usb_serial_jtag
     esp_timer
     esp_hw_support
     lwip
@@ -47,14 +48,20 @@ idf_component_register(
         "fs_lfs.c"
         "cfg_wifi.c"
         "wifi_sta.c"
+        "serial_cli.c"
         "http_api.c"
         "mdns_adv.c"
         "peer_fwd.c"
         "../../src/net/peer_fwd_msg.c"
         "pex_host.c"
+        "launch_esp.c"
         "ble_pex.c"
         "ble_web.c"
         "pex_esp_groups.c"
+        "pex_esp_gpio.c"
+        "pex_esp_fs.c"
+        "pex_esp_ui.c"
+        "psram_esp.c"
         "web_static.c"
         "crypto_psa/crypto_psa.c"
         "../../src/pex/pex_gw_codec.c"
@@ -132,7 +139,7 @@ endif()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE PEX_HOST_TARGET=${btgw_pex_target})
 
 include(${CMAKE_CURRENT_LIST_DIR}/../../pex/runtime/pex_runtime.cmake)
-pex_runtime_add(${COMPONENT_LIB} NO_PICO_PORT GROUPS bt sys bus codec)
+pex_runtime_add(${COMPONENT_LIB} NO_PICO_PORT GROUPS bt sys bus codec fs ui gpio psram)
 pex_add_module(hello
     SOURCES ${CMAKE_CURRENT_LIST_DIR}/../modules/hello/hello.c
     TARGETS ${btgw_pex_arch}
@@ -148,3 +155,28 @@ set(PEX_DRIVER_TARGETS ${btgw_pex_arch})
 set(PEX_DRIVER_OUT ${CMAKE_BINARY_DIR}/pex)
 include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/drivers/drivers.cmake)
 add_dependencies(${COMPONENT_LIB} pex_anker_reloc pex_pinecil_reloc)
+
+# All 5 SWD targets (GPIO bit-bang PHY on c5/c6), Renesas RL78 TOOL0 (GPIO PHY),
+# MCU Commander, and MCUmgr BLE for this chip (into build/pex).
+set(SWD_TARGETS ${btgw_pex_arch})
+set(SWD_OUT ${CMAKE_BINARY_DIR}/pex)
+foreach(_swd_cfg efr32mg21 efr32mg24 rp2040 rp2350 samd21)
+    set(SWD_DEFCONFIG "${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/swd/configs/${_swd_cfg}_defconfig")
+    include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/swd/swd.cmake)
+    add_dependencies(${COMPONENT_LIB} pex_swd_${_swd_cfg}_${btgw_pex_arch})
+endforeach()
+
+set(RL78_TARGETS ${btgw_pex_arch})
+set(RL78_OUT ${CMAKE_BINARY_DIR}/pex)
+include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/rl78/rl78.cmake)
+add_dependencies(${COMPONENT_LIB} pex_rl78_tool0_reloc)
+
+set(MCU_COMMANDER_TARGETS ${btgw_pex_arch})
+set(PEX_MCU_COMMANDER_OUT ${CMAKE_BINARY_DIR}/pex)
+include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/mcu_commander/mcu_commander.cmake)
+add_dependencies(${COMPONENT_LIB} pex_mcu_commander_reloc)
+
+set(MCUMGR_BLE_TARGETS ${btgw_pex_arch})
+set(PEX_MCUMGR_OUT ${CMAKE_BINARY_DIR}/pex)
+include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/mcumgr_ble/mcumgr_ble.cmake)
+add_dependencies(${COMPONENT_LIB} pex_mcumgr_ble_reloc)

@@ -118,6 +118,10 @@ static void on_unload(pex_mod_t *m) {
     pex_gw_classic_unload(m);
 #endif
     pex_gw_pio_unload(m);
+#if CONFIG_IO_PINS
+    pex_gw_gpio_unload(m);
+#endif
+    pex_gw_psram_unload(m);
     pex_gw_ui_release(m);
 }
 
@@ -253,6 +257,10 @@ bool pex_gw_ensure(void) {
     pex_register_group(&pex_group_board);
     pex_register_group(&pex_group_pio);
     pex_register_group(&pex_group_ui);
+#if CONFIG_IO_PINS
+    pex_register_group(&pex_group_gpio);
+#endif
+    pex_register_group(&pex_group_psram);
     pex_register_group(&pex_group_bus);
     pex_register_group(&pex_group_fs);
 #if CONFIG_NET_HTTP_CLIENT
@@ -465,6 +473,40 @@ int pex_gw_launch_one(const char *name, const char *path_opt, const char *cfg_op
         return -1;
     }
     printf("pex: launch %s\n", name);
+    return 0;
+}
+
+/* Stop and unload one app, for src/launch.c stop_on_loss.
+ * 0 stopped/unloaded, 1 not loaded, -1 failed. */
+int pex_gw_stop_unload(const char *name) {
+    if (!name || !name[0]) return 1;
+    if (!s_up) return 1;
+    pex_mod_t *m = pex_find(name);
+    if (!m) return 1;
+    pex_info_t in;
+    pex_info(m, &in);
+    if (in.state == PEX_ST_RUNNING || in.tasks > 0) {
+        int rc = pex_stop(m);
+        if (rc != PEX_OK) {
+            printf("pex: stop %s: %s\n", name, pex_errmsg());
+            return -1;
+        }
+    }
+#if CONFIG_PEX_LUA
+    int detached = pexlua_before_unload(m);
+#else
+    int detached = 0;
+#endif
+    int rc = pex_unload(m);
+    if (rc != PEX_OK) {
+        if (detached) {
+            printf("pexlua: Lua was detached from %s but unload failed: %s\n", pex_name(m), pex_errmsg());
+        } else {
+            printf("pex: unload %s: %s\n", name, pex_errmsg());
+        }
+        return -1;
+    }
+    printf("pex: stop+unload %s\n", name);
     return 0;
 }
 

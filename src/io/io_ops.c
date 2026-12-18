@@ -15,6 +15,9 @@
 #include "io/pio_res.h"
 #include "net/ws.h"
 #include "autoconf.h"
+#if CONFIG_PEX
+#include "pex/pex_gw.h"
+#endif
 
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
@@ -44,6 +47,43 @@ _Static_assert(sizeof io_buf + 64 <= WS_TX_MAX, "io reply exceeds one websocket 
 
 static bool pin_arg(const char *p, long *out) {
     return api_json_int(p, "pin", out) && *out >= 0 && *out < PIN_COUNT;
+}
+
+/* Delegate an I/O op to mcu_commander ("mcu.io") when params contains
+ * "target" (any value other than "" or "local"), so a connected target MCU
+ * transparently extends BTGW's existing gpio / spi / i2c APIs. */
+static bool io_delegate_target(const char *kind, const char *op_name,
+                               const char *params, api_reply_fn reply, void *ctx, long id) {
+    char tgt[32] = "";
+    if (!params || !api_json_str(params, "target", tgt, sizeof tgt) ||
+        !tgt[0] || strcmp(tgt, "local") == 0) {
+        return false;
+    }
+#if CONFIG_PEX
+    const char *p = params;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
+    static char fwd[768];
+    if (*p == '{') {
+        const char *inner = p + 1;
+        while (*inner == ' ' || *inner == '\t' || *inner == '\r' || *inner == '\n') { inner++; }
+        if (*inner == '}') {
+            snprintf(fwd, sizeof fwd, "{\"kind\":\"%s\",\"op\":\"%s\"}", kind, op_name);
+        } else {
+            snprintf(fwd, sizeof fwd, "{\"kind\":\"%s\",\"op\":\"%s\",%s", kind, op_name, inner);
+        }
+    } else {
+        snprintf(fwd, sizeof fwd, "{\"kind\":\"%s\",\"op\":\"%s\"}", kind, op_name);
+    }
+    if (!pex_gw_dispatch("mcu.io", fwd, reply, ctx, id)) {
+        api_reply_err(reply, ctx, id, "not_running",
+                      "target I/O requires the mcu_commander PEX module to be running");
+    }
+    return true;
+#else
+    (void)kind; (void)op_name;
+    api_reply_err(reply, ctx, id, "not_supported", "PEX disabled in this build");
+    return true;
+#endif
 }
 
 /* --- pins ---------------------------------------------------------------- */
@@ -76,6 +116,7 @@ static void op_pins_release(const char *params, api_reply_fn reply, void *ctx, l
 /* --- gpio ---------------------------------------------------------------- */
 #if CONFIG_IO_GPIO
 static void op_gpio_set(const char *params, api_reply_fn reply, void *ctx, long id) {
+    if (io_delegate_target("gpio", "set", params, reply, ctx, id)) { return; }
     long pin; bool level = false;
     if (!pin_arg(params, &pin) || !api_json_bool(params, "value", &level)) {
         api_reply_err(reply, ctx, id, "bad_request", "need \"pin\" and \"value\""); return;
@@ -90,6 +131,7 @@ static void op_gpio_set(const char *params, api_reply_fn reply, void *ctx, long 
 }
 
 static void op_gpio_get(const char *params, api_reply_fn reply, void *ctx, long id) {
+    if (io_delegate_target("gpio", "get", params, reply, ctx, id)) { return; }
     long pin;
     if (!pin_arg(params, &pin)) { api_reply_err(reply, ctx, id, "bad_request", "need \"pin\""); return; }
     if (pins_is_reserved((uint8_t)pin)) {
@@ -165,6 +207,7 @@ static void i2c_setup(long bus, long sda, long scl, long hz) {
 }
 
 static void op_i2c_scan(const char *params, api_reply_fn reply, void *ctx, long id) {
+    if (io_delegate_target("i2c", "scan", params, reply, ctx, id)) { return; }
     long bus = 0, sda = 4, scl = 5, hz = 100000;
     (void)api_json_int(params, "bus", &bus);
     (void)api_json_int(params, "sda", &sda);
@@ -192,6 +235,45 @@ static void op_i2c_scan(const char *params, api_reply_fn reply, void *ctx, long 
     snprintf(io_buf + n, sizeof(io_buf) - n, "]}");
     api_reply_ok(reply, ctx, id, io_buf);
 }
+
+static void op_i2c_xfer(const char *params, api_reply_fn reply, void *ctx, long id) {
+    if (io_delegate_target("i2c", "xfer", params, reply, ctx, id)) { return; }
+    long bus = 0, sda = 4, scl = 5, hz = 100000, addr = -1, rx_len = 0;
+    (void)api_json_int(params, "bus", &bus);
+    (void)api_json_int(params, "sda", &sda);
+    (void)api_json_int(params, "scl", &scl);
+    (void)api_json_int(params, "hz", &hz);
+    (void)api_json_int(params, "rx_len", &rx_len);
+    if (!api_json_int(params, "addr", &addr) || addr < 0x08 || addr > 0x77) {
+        api_reply_err(reply, ctx, id, "bad_request", "need 7-bit \"addr\" (0x08..0x77)"); return;
+    }
+    if (pins_is_reserved((uint8_t)sda) || pins_is_reserved((uint8_t)scl)) {
+        api_reply_err(reply, ctx, id, "reserved", "sda or scl is reserved by a system driver"); return;
+    }
+    char hex[256] = "";
+    api_json_str(params, "tx", hex, sizeof hex);
+    static uint8_t tx[128], rx[128];
+    size_t tx_len = strlen(hex) / 2;
+    if (tx_len > sizeof tx) { tx_len = sizeof tx; }
+    for (size_t i = 0; i < tx_len; i++) { unsigned b = 0; sscanf(hex + i * 2, "%2x", &b); tx[i] = (uint8_t)b; }
+    if (rx_len < 0) { rx_len = 0; }
+    if ((size_t)rx_len > sizeof rx) { rx_len = (long)sizeof rx; }
+    i2c_setup(bus, sda, scl, hz);
+    if (tx_len > 0) {
+        int wr = i2c_write_timeout_us(i2c_of(bus), (uint8_t)addr, tx, tx_len, rx_len > 0, 20000);
+        if (wr < 0) { api_reply_err(reply, ctx, id, "i2c_nack", "I2C write failed/NACK"); return; }
+    }
+    if (rx_len > 0) {
+        int rd = i2c_read_timeout_us(i2c_of(bus), (uint8_t)addr, rx, (size_t)rx_len, false, 20000);
+        if (rd < 0) { api_reply_err(reply, ctx, id, "i2c_nack", "I2C read failed/NACK"); return; }
+    }
+    size_t n = (size_t)snprintf(io_buf, sizeof io_buf, "{\"addr\":%ld,\"rx\":\"", addr);
+    for (long i = 0; i < rx_len && n + 4 < sizeof io_buf; i++) {
+        n += (size_t)snprintf(io_buf + n, sizeof io_buf - n, "%02x", rx[i]);
+    }
+    snprintf(io_buf + n, sizeof io_buf - n, "\"}");
+    api_reply_ok(reply, ctx, id, io_buf);
+}
 #endif
 
 /* --- spi -----------------------------------------------------------------
@@ -201,6 +283,7 @@ static void op_i2c_scan(const char *params, api_reply_fn reply, void *ctx, long 
  * reserved pin. */
 #if CONFIG_IO_SPI
 static void op_spi_xfer(const char *params, api_reply_fn reply, void *ctx, long id) {
+    if (io_delegate_target("spi", "xfer", params, reply, ctx, id)) { return; }
     long bus = 0, sck = 18, mosi = 19, miso = 16, cs = 17, hz = 1000000;
     (void)api_json_int(params, "bus", &bus);
     (void)api_json_int(params, "sck", &sck);
@@ -361,6 +444,15 @@ static void op_io_caps(const char *params, api_reply_fn reply, void *ctx, long i
                (unsigned)NUM_PIOS, (unsigned)NUM_PIO_STATE_MACHINES,
                (unsigned)PIO_INSTRUCTION_COUNT) < 0) { goto nospace; }
 #if CONFIG_IO_I2C
+#ifndef PICO_DEFAULT_I2C
+#define PICO_DEFAULT_I2C 0
+#endif
+#ifndef PICO_DEFAULT_I2C_SDA_PIN
+#define PICO_DEFAULT_I2C_SDA_PIN 4
+#endif
+#ifndef PICO_DEFAULT_I2C_SCL_PIN
+#define PICO_DEFAULT_I2C_SCL_PIN 5
+#endif
     if (io_add(&n, ",\"i2c\":{\"buses\":%u,\"default\":{\"bus\":%d,\"sda\":%d,\"scl\":%d}}",
                (unsigned)NUM_I2CS, PICO_DEFAULT_I2C, PICO_DEFAULT_I2C_SDA_PIN,
                PICO_DEFAULT_I2C_SCL_PIN) < 0) { goto nospace; }
@@ -368,9 +460,15 @@ static void op_io_caps(const char *params, api_reply_fn reply, void *ctx, long i
 #if CONFIG_IO_SPI
     if (io_add(&n, ",\"spi\":{\"buses\":%u}", (unsigned)NUM_SPIS) < 0) { goto nospace; }
 #endif
-    if (io_add(&n, ",\"uart\":{\"count\":%u},\"pwm\":{\"channels\":%u}}",
+    if (io_add(&n, ",\"uart\":{\"count\":%u},\"pwm\":{\"channels\":%u},\"remote\":%s}",
                (unsigned)NUM_UARTS,
-               (unsigned)(NUM_PWM_SLICES * (PWM_CHAN_B + 1u))) < 0) { goto nospace; }
+               (unsigned)(NUM_PWM_SLICES * (PWM_CHAN_B + 1u)),
+#if CONFIG_PEX
+               pex_gw_bus_has("mcu.io") ? "true" : "false"
+#else
+               "false"
+#endif
+               ) < 0) { goto nospace; }
     api_reply_ok(reply, ctx, id, io_buf);
     return;
 nospace:
@@ -392,6 +490,7 @@ static const op_def_t io_ops_tbl[] = {
 #endif
 #if CONFIG_IO_I2C
     { "i2c.scan",     op_i2c_scan },
+    { "i2c.xfer",     op_i2c_xfer },
 #endif
 #if CONFIG_IO_SPI
     { "spi.xfer",     op_spi_xfer },

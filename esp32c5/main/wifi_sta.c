@@ -56,25 +56,39 @@ static const char *auth_name(uint8_t a) {
 }
 
 static char prefer[CFG_SSID_MAX + 1];
+static int try_idx;
+static int try_fails;
+static bool manual_switch;
 
-static void join_current(void) {
-    if (!want_sta() || cfg_net_count() < 1) return;
+static bool join_index(int idx) {
+    int n = cfg_net_count();
+    if (!want_sta() || n < 1) return false;
+    if (idx < 0 || idx >= n) idx = 0;
     char ssid[CFG_SSID_MAX + 1], psk[CFG_PSK_MAX + 1];
-    int pick = 0;
-    if (prefer[0]) {
-        for (int i = 0; i < cfg_net_count(); i++) {
-            if (cfg_net_at(i, ssid, sizeof ssid, NULL, 0) && !strcmp(ssid, prefer)) { pick = i; break; }
-        }
-    }
-    if (!cfg_net_at(pick, ssid, sizeof ssid, psk, sizeof psk)) return;
+    if (!cfg_net_at(idx, ssid, sizeof ssid, psk, sizeof psk)) return false;
+    try_idx = idx;
     wifi_config_t sta = { 0 };
     memcpy(sta.sta.ssid, ssid, strlen(ssid));
     memcpy(sta.sta.password, psk, strlen(psk));
     sta.sta.threshold.authmode = psk[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     esp_wifi_set_config(WIFI_IF_STA, &sta);
     snprintf(cur_ssid, sizeof cur_ssid, "%s", ssid);
-    ESP_LOGI(TAG, "joining '%s'", ssid);
-    esp_wifi_connect();
+    ESP_LOGI(TAG, "joining '%s' (%d/%d)", ssid, idx + 1, n);
+    return esp_wifi_connect() == ESP_OK;
+}
+
+static void join_current(void) {
+    int n = cfg_net_count();
+    if (!want_sta() || n < 1) return;
+    char ssid[CFG_SSID_MAX + 1];
+    int pick = 0;
+    if (prefer[0]) {
+        for (int i = 0; i < n; i++) {
+            if (cfg_net_at(i, ssid, sizeof ssid, NULL, 0) && !strcmp(ssid, prefer)) { pick = i; break; }
+        }
+    }
+    try_fails = 0;
+    join_index(pick);
 }
 
 static bool addr_is_ll(uint32_t addr) {
@@ -95,11 +109,22 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
         ip_str[0] = 0;
         /* The station interface exists only for the sweep. That drop is
          * not a failed join, and want_sta() is false so we must not reconnect. */
-        if (!(scan_borrowed_sta && !want_sta())) {
+        if (manual_switch) {
+            manual_switch = false;
+        } else if (!(scan_borrowed_sta && !want_sta())) {
             wifi_event_sta_disconnected_t *ev = data;
             snprintf(err_str, sizeof err_str, "disconnect %u", ev ? (unsigned)ev->reason : 0);
-            ESP_LOGW(TAG, "%s", err_str);
-            if (want_sta()) esp_wifi_connect();
+            ESP_LOGW(TAG, "%s (ssid='%s')", err_str, cur_ssid);
+            int n = cfg_net_count();
+            if (want_sta() && n > 0) {
+                try_fails++;
+                if (n > 1 && try_fails >= 2) {
+                    try_fails = 0;
+                    join_index((try_idx + 1) % n);
+                } else {
+                    esp_wifi_connect();
+                }
+            }
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
         wifi_event_sta_scan_done_t *ev = data;
@@ -122,7 +147,11 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data) {
         snprintf(ip_str, sizeof ip_str, IPSTR, IP2STR(&ev->ip_info.ip));
         /* 169.254 is AutoIP, not a lease. wifi_dhcp_poll clears it. */
         have_ip = !addr_is_ll(ev->ip_info.ip.addr);
-        if (have_ip) dhcp_bad_since = 0;
+        if (have_ip) {
+            dhcp_bad_since = 0;
+            try_fails = 0;
+            if (cur_ssid[0]) snprintf(prefer, sizeof prefer, "%s", cur_ssid);
+        }
         err_str[0] = 0;
         ESP_LOGI(TAG, "address %s%s", ip_str, have_ip ? "" : " (link-local)");
     }
@@ -201,6 +230,15 @@ void wifi_dhcp_poll(void) {
 }
 
 int wifi_ip(char *dst, size_t cap) { return snprintf(dst, cap, "%s", have_ip ? ip_str : ""); }
+bool wifi_sta_link_up(uint32_t *gw_ip_be_out) {
+    if (gw_ip_be_out) *gw_ip_be_out = 0;
+    if (!have_ip || !sta_netif) return false;
+    esp_netif_ip_info_t info;
+    if (esp_netif_get_ip_info(sta_netif, &info) == ESP_OK && gw_ip_be_out) {
+        *gw_ip_be_out = info.gw.addr;
+    }
+    return true;
+}
 const char *wifi_current_ssid(void) { return cur_ssid; }
 bool wifi_scanning(void) { return scanning; }
 
@@ -234,14 +272,17 @@ bool wifi_join(const char *ssid, const char *psk_or_null) {
     const char *m = cfg_mode();
     if (!strcmp(m, "off") || !strcmp(m, "ap")) cfg_set_mode("sta");
     apply_radio();
-    wifi_config_t sta = { 0 };
-    memcpy(sta.sta.ssid, ssid, strlen(ssid));
-    memcpy(sta.sta.password, psk, strlen(psk));
-    sta.sta.threshold.authmode = psk[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    esp_wifi_set_config(WIFI_IF_STA, &sta);
-    snprintf(cur_ssid, sizeof cur_ssid, "%s", ssid);
-    ESP_LOGI(TAG, "joining '%s'", ssid);
-    return esp_wifi_connect() == ESP_OK;
+    if (sta_up) {
+        manual_switch = true;
+        esp_wifi_disconnect();
+    }
+    int pick = 0;
+    for (int i = 0; i < cfg_net_count(); i++) {
+        char s[CFG_SSID_MAX + 1];
+        if (cfg_net_at(i, s, sizeof s, NULL, 0) && !strcmp(s, ssid)) { pick = i; break; }
+    }
+    try_fails = 0;
+    return join_index(pick);
 }
 
 bool wifi_scan_start(void) {

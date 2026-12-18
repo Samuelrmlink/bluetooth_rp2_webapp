@@ -72,6 +72,8 @@ size_t wg_status_json(char *dst, size_t cap);
 struct netif;
 struct ip4_addr;
 bool wg_endpoint(struct ip4_addr *out);   /* the configured endpoint, if any */
+struct netif *wg_netif_get(void);         /* &wg_netif while added & up, else NULL */
+bool wg_probe_ip(struct ip4_addr *out);   /* configured inside-tunnel probe_ip, if non-any */
 /* Send the outer UDP via `nif` (NULL = lwIP's default route) and, on a
  * change, a keepalive at once so the server roams to the new source. */
 void wg_set_uplink(struct netif *nif);
@@ -96,6 +98,8 @@ static inline size_t wg_status_json(char *dst, size_t cap) { (void)dst; (void)ca
 struct netif;
 struct ip4_addr;
 static inline bool wg_endpoint(struct ip4_addr *out) { (void)out; return false; }
+static inline struct netif *wg_netif_get(void) { return NULL; }
+static inline bool wg_probe_ip(struct ip4_addr *out) { (void)out; return false; }
 static inline void wg_set_uplink(struct netif *nif) { (void)nif; }
 static inline uint32_t wg_last_tx_ms(void) { return 0; }
 static inline uint32_t wg_last_rx_ms(void) { return 0; }

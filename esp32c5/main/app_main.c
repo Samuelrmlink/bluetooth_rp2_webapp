@@ -26,6 +26,7 @@
 #include "mdns_adv.h"
 #include "pex_host.h"
 #include "role_hw.h"
+#include "serial_cli.h"
 #include "wifi_sta.h"
 
 #include "lwip/opt.h"
@@ -67,6 +68,7 @@ static void poll_task(void *arg) {
         mdns_adv_poll();
         wifi_dhcp_poll();
         http_api_poll();
+        serial_cli_poll();
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
@@ -103,6 +105,7 @@ void app_main(void) {
     wifi_start_from_cfg();
     http_api_start();
     mdns_adv_start();
+    serial_cli_init();
     /* 1.0.11 had 6524 bytes free and a 6144-byte hole, so an 8192 stack
      * cannot be created. 4096 fits that hole and the TCB. */
     note_poll("HEAP");

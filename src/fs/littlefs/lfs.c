@@ -4474,36 +4474,24 @@ static int lfs_tortoise_detectcycles(
     return LFS_ERR_OK;
 }
 
-static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
-    int err = lfs_init(lfs, cfg);
-    if (err) {
+static int lfs_mount_visit(lfs_t *lfs, lfs_mdir_t *dir_p, struct lfs_tortoise_t *tortoise_p) {
+    lfs_mdir_t dir = *dir_p;
+    struct lfs_tortoise_t tortoise = *tortoise_p;
+    int err = lfs_tortoise_detectcycles(&dir, &tortoise);
+    if (err < 0) {
         return err;
     }
 
-    // scan directory blocks for superblock and any global updates
-    lfs_mdir_t dir = {.tail = {0, 1}};
-    struct lfs_tortoise_t tortoise = {
-        .pair = {LFS_BLOCK_NULL, LFS_BLOCK_NULL},
-        .i = 1,
-        .period = 1,
-    };
-    while (!lfs_pair_isnull(dir.tail)) {
-        err = lfs_tortoise_detectcycles(&dir, &tortoise);
-        if (err < 0) {
-            goto cleanup;
-        }
-
-        // fetch next block in tail list
-        lfs_stag_t tag = lfs_dir_fetchmatch(lfs, &dir, dir.tail,
-                LFS_MKTAG(0x7ff, 0x3ff, 0),
-                LFS_MKTAG(LFS_TYPE_SUPERBLOCK, 0, 8),
-                NULL,
-                lfs_dir_find_match, &(struct lfs_dir_find_match){
-                    lfs, "littlefs", 8});
-        if (tag < 0) {
-            err = tag;
-            goto cleanup;
-        }
+    // fetch next block in tail list
+    lfs_stag_t tag = lfs_dir_fetchmatch(lfs, &dir, dir.tail,
+            LFS_MKTAG(0x7ff, 0x3ff, 0),
+            LFS_MKTAG(LFS_TYPE_SUPERBLOCK, 0, 8),
+            NULL,
+            lfs_dir_find_match, &(struct lfs_dir_find_match){
+                lfs, "littlefs", 8});
+    if (tag < 0) {
+        return tag;
+    }
 
         // has superblock?
         if (tag && !lfs_tag_isdelete(tag)) {
@@ -4517,8 +4505,7 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
                     LFS_MKTAG(LFS_TYPE_INLINESTRUCT, 0, sizeof(superblock)),
                     &superblock);
             if (tag < 0) {
-                err = tag;
-                goto cleanup;
+                return tag;
             }
             lfs_superblock_fromle32(&superblock);
 
@@ -4534,7 +4521,7 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
                         lfs_fs_disk_version_major(lfs),
                         lfs_fs_disk_version_minor(lfs));
                 err = LFS_ERR_INVAL;
-                goto cleanup;
+                return err;
             }
 
             // found older minor version? set an in-device only bit in the
@@ -4560,7 +4547,7 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
                     LFS_ERROR("Unsupported name_max (%"PRIu32" > %"PRIu32")",
                             superblock.name_max, lfs->name_max);
                     err = LFS_ERR_INVAL;
-                    goto cleanup;
+                    return err;
                 }
 
                 lfs->name_max = superblock.name_max;
@@ -4571,7 +4558,7 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
                     LFS_ERROR("Unsupported file_max (%"PRIu32" > %"PRIu32")",
                             superblock.file_max, lfs->file_max);
                     err = LFS_ERR_INVAL;
-                    goto cleanup;
+                    return err;
                 }
 
                 lfs->file_max = superblock.file_max;
@@ -4582,7 +4569,7 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
                     LFS_ERROR("Unsupported attr_max (%"PRIu32" > %"PRIu32")",
                             superblock.attr_max, lfs->attr_max);
                     err = LFS_ERR_INVAL;
-                    goto cleanup;
+                    return err;
                 }
 
                 lfs->attr_max = superblock.attr_max;
@@ -4596,8 +4583,7 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
                     && superblock.block_count != lfs->cfg->block_count) {
                 LFS_ERROR("Invalid block count (%"PRIu32" != %"PRIu32")",
                         superblock.block_count, lfs->cfg->block_count);
-                err = LFS_ERR_INVAL;
-                goto cleanup;
+                return LFS_ERR_INVAL;
             }
 
             lfs->block_count = superblock.block_count;
@@ -4605,19 +4591,21 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
             if (superblock.block_size != lfs->cfg->block_size) {
                 LFS_ERROR("Invalid block size (%"PRIu32" != %"PRIu32")",
                         superblock.block_size, lfs->cfg->block_size);
-                err = LFS_ERR_INVAL;
-                goto cleanup;
+                return LFS_ERR_INVAL;
             }
         }
 
         // has gstate?
         err = lfs_dir_getgstate(lfs, &dir, &lfs->gstate);
         if (err) {
-            goto cleanup;
+            return err;
         }
-    }
+    *dir_p = dir;
+    *tortoise_p = tortoise;
+    return 0;
+}
 
-    // update littlefs with gstate
+static void lfs_mount_finish(lfs_t *lfs) {
     if (!lfs_gstate_iszero(&lfs->gstate)) {
         LFS_DEBUG("Found pending gstate 0x%08"PRIx32"%08"PRIx32"%08"PRIx32,
                 lfs->gstate.tag,
@@ -4627,16 +4615,32 @@ static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
     lfs->gstate.tag += !lfs_tag_isvalid(lfs->gstate.tag);
     lfs->gdisk = lfs->gstate;
 
-    // setup free lookahead, to distribute allocations uniformly across
-    // boots, we start the allocator at a random location
     lfs->lookahead.start = lfs->seed % lfs->block_count;
     lfs_alloc_drop(lfs);
+}
 
+static int lfs_mount_(lfs_t *lfs, const struct lfs_config *cfg) {
+    int err = lfs_init(lfs, cfg);
+    if (err) {
+        return err;
+    }
+
+    lfs_mdir_t dir = {.tail = {0, 1}};
+    struct lfs_tortoise_t tortoise = {
+        .pair = {LFS_BLOCK_NULL, LFS_BLOCK_NULL},
+        .i = 1,
+        .period = 1,
+    };
+    while (!lfs_pair_isnull(dir.tail)) {
+        err = lfs_mount_visit(lfs, &dir, &tortoise);
+        if (err < 0) {
+            lfs_unmount_(lfs);
+            return err;
+        }
+    }
+
+    lfs_mount_finish(lfs);
     return 0;
-
-cleanup:
-    lfs_unmount_(lfs);
-    return err;
 }
 
 static int lfs_unmount_(lfs_t *lfs) {
@@ -5995,6 +5999,147 @@ int lfs_mount(lfs_t *lfs, const struct lfs_config *cfg) {
     LFS_UNLOCK(cfg);
     return err;
 }
+
+#ifdef LFS_COOPERATIVE_MOUNT
+int lfs_mount_begin(lfs_t *lfs, const struct lfs_config *cfg, lfs_mount_cursor_t *cur) {
+    int err = LFS_LOCK(cfg);
+    if (err) {
+        return err;
+    }
+    err = lfs_init(lfs, cfg);
+    if (!err) {
+        memset(cur, 0, sizeof *cur);
+        cur->dir.tail[0] = 0;
+        cur->dir.tail[1] = 1;
+        cur->t_pair[0] = LFS_BLOCK_NULL;
+        cur->t_pair[1] = LFS_BLOCK_NULL;
+        cur->t_i = 1;
+        cur->t_period = 1;
+    }
+    LFS_UNLOCK(cfg);
+    return err;
+}
+
+int lfs_mount_step(lfs_t *lfs, lfs_mount_cursor_t *cur) {
+    int err = LFS_LOCK(lfs->cfg);
+    if (err) {
+        return err;
+    }
+    if (cur->phase == 0) {
+        if (!lfs_pair_isnull(cur->dir.tail)) {
+            struct lfs_tortoise_t t = {
+                .pair = {cur->t_pair[0], cur->t_pair[1]},
+                .i = cur->t_i,
+                .period = cur->t_period,
+            };
+            err = lfs_mount_visit(lfs, &cur->dir, &t);
+            cur->t_pair[0] = t.pair[0];
+            cur->t_pair[1] = t.pair[1];
+            cur->t_i = t.i;
+            cur->t_period = t.period;
+            if (err < 0) {
+                lfs_unmount_(lfs);
+                LFS_UNLOCK(lfs->cfg);
+                return err;
+            }
+        }
+        if (!lfs_pair_isnull(cur->dir.tail)) {
+            LFS_UNLOCK(lfs->cfg);
+            return 1;
+        }
+        lfs_mount_finish(lfs);
+#ifndef LFS_READONLY
+        if (lfs->block_count > 0 && lfs->cfg->lookahead_size > 0 && lfs->lookahead.buffer) {
+            lfs->lookahead.start = 0;
+            lfs->lookahead.next = 0;
+            lfs->lookahead.size = lfs_min(8u * lfs->cfg->lookahead_size, lfs->block_count);
+            memset(lfs->lookahead.buffer, 0, lfs->cfg->lookahead_size);
+            cur->phase = 1;
+            cur->scan_fetched = 0;
+            cur->scan_id = 0;
+            cur->dir.tail[0] = 0;
+            cur->dir.tail[1] = 1;
+            cur->t_pair[0] = LFS_BLOCK_NULL;
+            cur->t_pair[1] = LFS_BLOCK_NULL;
+            cur->t_i = 1;
+            cur->t_period = 1;
+            LFS_UNLOCK(lfs->cfg);
+            return 1;
+        }
+#endif
+        LFS_UNLOCK(lfs->cfg);
+        return 0;
+    }
+#ifndef LFS_READONLY
+    if (!cur->scan_fetched) {
+        if (lfs_pair_isnull(cur->dir.tail)) {
+            LFS_UNLOCK(lfs->cfg);
+            return 0;
+        }
+        struct lfs_tortoise_t t = {
+            .pair = {cur->t_pair[0], cur->t_pair[1]},
+            .i = cur->t_i,
+            .period = cur->t_period,
+        };
+        err = lfs_tortoise_detectcycles(&cur->dir, &t);
+        cur->t_pair[0] = t.pair[0];
+        cur->t_pair[1] = t.pair[1];
+        cur->t_i = t.i;
+        cur->t_period = t.period;
+        if (err < 0) {
+            LFS_UNLOCK(lfs->cfg);
+            return LFS_ERR_CORRUPT;
+        }
+        for (int i = 0; i < 2; i++) {
+            lfs_alloc_lookahead(lfs, cur->dir.tail[i]);
+        }
+        err = lfs_dir_fetch(lfs, &cur->dir, cur->dir.tail);
+        if (err < 0) {
+            LFS_UNLOCK(lfs->cfg);
+            return err;
+        }
+        cur->scan_fetched = 1;
+        cur->scan_id = 0;
+        LFS_UNLOCK(lfs->cfg);
+        return 1;
+    }
+    for (int budget = 0; budget < 1 && cur->scan_id < cur->dir.count; budget++, cur->scan_id++) {
+        struct lfs_ctz ctz;
+        lfs_stag_t tag = lfs_dir_get(lfs, &cur->dir, LFS_MKTAG(0x700, 0x3ff, 0),
+                LFS_MKTAG(LFS_TYPE_STRUCT, cur->scan_id, sizeof(ctz)), &ctz);
+        if (tag < 0) {
+            if (tag == LFS_ERR_NOENT) { continue; }
+            LFS_UNLOCK(lfs->cfg);
+            return (int)tag;
+        }
+        lfs_ctz_fromle32(&ctz);
+        if (lfs_tag_type3(tag) == LFS_TYPE_CTZSTRUCT) {
+            err = lfs_ctz_traverse(lfs, NULL, &lfs->rcache, ctz.head, ctz.size,
+                                   lfs_alloc_lookahead, lfs);
+            if (err < 0) {
+                LFS_UNLOCK(lfs->cfg);
+                return err;
+            }
+        } else if (lfs_tag_type3(tag) == LFS_TYPE_DIRSTRUCT) {
+            for (int i = 0; i < 2; i++) {
+                lfs_alloc_lookahead(lfs, (&ctz.head)[i]);
+            }
+        }
+    }
+    if (cur->scan_id < cur->dir.count) {
+        LFS_UNLOCK(lfs->cfg);
+        return 1;
+    }
+    cur->scan_fetched = 0;
+    int more = lfs_pair_isnull(cur->dir.tail) ? 0 : 1;
+    LFS_UNLOCK(lfs->cfg);
+    return more;
+#else
+    LFS_UNLOCK(lfs->cfg);
+    return 0;
+#endif
+}
+#endif
 
 int lfs_unmount(lfs_t *lfs) {
     int err = LFS_LOCK(lfs->cfg);

@@ -1,0 +1,27 @@
+menu "External PSRAM"
+
+config PSRAM
+    bool "External QSPI PSRAM support (RP2350 QMI CS1)"
+    default y if !BOARD_PICO_W
+    default n if BOARD_PICO_W
+    help
+      Runtime auto-detection of external QSPI PSRAM on the RP2350 QMI
+      secondary chip select (XIP_CS1 -> 0x11000000), plus a system-level
+      PSRAM allocator and named content-addressed cache exposed to PEX
+      modules (Group psram), WebSocket ops (psram.*), and HTTP streaming
+      (POST /api/psram/cache).
+
+      Safe when no PSRAM chip is populated: detection leaves the CS pin
+      released and reports present=false with zero impact.
+
+config PSRAM_CS_PIN
+    int "PSRAM chip-select GPIO (-1 = use board PICO_PSRAM_CS_PIN)"
+    depends on PSRAM
+    range -1 47
+    default -1
+    help
+      Override the RP2350 XIP_CS1 GPIO (valid hardware pins: 0, 8, 19, 47).
+      Leave at -1 to use the board header's PICO_PSRAM_CS_PIN (for example,
+      GPIO 47 on Waveshare RP2350B-Plus-W and Pimoroni Pico Plus 2).
+
+endmenu

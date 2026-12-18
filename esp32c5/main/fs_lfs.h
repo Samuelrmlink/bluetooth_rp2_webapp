@@ -9,8 +9,11 @@
 #include <stdint.h>
 
 int fs_mount(void);
+bool fs_mounted(void);
 void fs_lock(void);
 void fs_unlock(void);
+
+int fs_usage(uint32_t *used, uint32_t *total, uint32_t *block_size, uint32_t *blocks, uint32_t *used_blocks);
 
 bool fs_stat(const char *path, size_t *size);
 bool fs_is_dir(const char *path);
@@ -20,6 +23,24 @@ int fs_mkdir_p(const char *path);
 int fs_delete(const char *path);
 int fs_rename(const char *from, const char *to);
 int fs_list_json(const char *dir, char *buf, size_t cap);
+
+typedef void (*fs_walk_fn)(const char *name, bool is_dir, size_t size, void *ctx);
+int fs_list_dir(const char *dir, fs_walk_fn cb, void *ctx);
+
+/* Thread-safe multi-handle LittleFS file API (returns 0 / bytes on success,
+ * or negative LittleFS error code LFS_ERR_*). */
+#define FS_O_READ   0
+#define FS_O_WRITE  1
+#define FS_O_APPEND 2
+#define FS_O_UPDATE 3
+
+typedef struct fs_file fs_file_t;
+int fs_file_open(const char *path, int mode, fs_file_t **out);
+int fs_file_read(fs_file_t *f, void *buf, size_t n);
+int fs_file_write(fs_file_t *f, const void *buf, size_t n);
+int fs_file_seek(fs_file_t *f, uint32_t pos);
+int32_t fs_file_size(fs_file_t *f);
+int fs_file_close(fs_file_t *f);
 
 /* Open for a streaming read. The caller locks around each pread. */
 typedef struct fs_rd fs_rd_t;

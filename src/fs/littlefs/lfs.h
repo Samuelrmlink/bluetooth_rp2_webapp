@@ -790,6 +790,21 @@ int lfs_migrate(lfs_t *lfs, const struct lfs_config *cfg);
 #endif
 
 
+#ifdef LFS_COOPERATIVE_MOUNT
+typedef struct lfs_mount_cursor {
+    lfs_mdir_t dir;
+    lfs_block_t t_pair[2];
+    lfs_size_t t_i;
+    lfs_size_t t_period;
+    uint8_t phase;
+    uint8_t scan_fetched;
+    uint16_t scan_id;
+} lfs_mount_cursor_t;
+
+int lfs_mount_begin(lfs_t *lfs, const struct lfs_config *cfg, lfs_mount_cursor_t *cur);
+int lfs_mount_step(lfs_t *lfs, lfs_mount_cursor_t *cur);
+#endif
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

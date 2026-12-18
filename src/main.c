@@ -24,11 +24,15 @@
 #include "autoconf.h"
 #if CONFIG_RADIO_CYW43
 #include "pico/cyw43_arch.h"
+#else
+#include "lwip/init.h"
+#include "lwip/timeouts.h"
 #endif
 #include "app_config.h"
 #include "fs/fs.h"
 #include "fs/fs_migrate.h"
 #include "fs/fs_watch.h"
+#include "mem/psram.h"
 #include "config/config.h"
 #include "net/http.h"
 #include "net/peer_fwd.h"
@@ -165,6 +169,7 @@ int main(void) {
         fs_migrate_boot();
         cfg_load();
     }
+    psram_init();
 #if defined(BTGW_ROLE_CON) && !defined(BTGW_ROLE_NET)
     /* Simulator image. A station that never associates holds the controller
      * off for 60 s (wifi_bt_hold). Mode off releases it. The bench image
@@ -194,6 +199,11 @@ int main(void) {
         }
 #endif
     }
+#else
+    lwip_init();
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+    ota_reserve_buy_buf();
+#endif
 #endif
 
 #if CONFIG_NET_MDNS
@@ -319,13 +329,13 @@ int main(void) {
         eth_poll();
 #endif
 #if CONFIG_SD
-        /* The storage worker's turn (it yields within ~2 ms), then whatever
-         * it produced or took for the HTTP side. */
+        /* The storage worker's turn (it yields within ~2 ms). */
         crumb(CRUMB_LOOP_SD);
         sd_poll();
-#if CONFIG_NET_HTTP_SERVER
-        http_sd_pump();
 #endif
+#if CONFIG_NET_HTTP_SERVER && (CONFIG_SD || CONFIG_PEX)
+        /* Pump SD transfers and raw binary PEX streams (POST /api/pex/stream/*). */
+        http_sd_pump();
 #endif
         /* After the worker's turn, so a note it just queued is in this pass.
          * LittleFS notes are queued on the write itself and leave here too. */
@@ -350,6 +360,8 @@ int main(void) {
         wifi_poll();
 #elif CONFIG_RADIO_CYW43
         cyw43_arch_poll();
+#else
+        sys_check_timeouts();
 #endif
 
         /* Before Bluetooth, so a WireGuard launch gate is already holding

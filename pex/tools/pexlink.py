@@ -163,7 +163,7 @@ class Elf:
 # gcc emits R_RISCV_CALL_PLT (19) for every call to a global symbol. With
 # --emit-relocs that type survives even after ld rewrites the auipc+jalr
 # into a direct call inside this image. There is no PLT in that case.
-RV_PCREL = {16, 17, 18, 23, 24, 25}          # BRANCH JAL CALL PCREL_HI20 LO12_I LO12_S
+RV_PCREL = {16, 17, 18, 23, 24, 25, 44, 45}  # BRANCH JAL CALL PCREL_HI20 LO12_I LO12_S RVC_BRANCH RVC_JUMP
 RV_IGNORE = {0, 51}                           # NONE, RELAX (bytes are final with -mno-relax)
 RV_BAD = {
     26: "R_RISCV_HI20; build -mcmodel=medany so addresses are R_RISCV_32 words",

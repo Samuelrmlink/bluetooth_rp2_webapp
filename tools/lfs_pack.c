@@ -24,31 +24,33 @@
 #include "lfs.h"
 
 #define BLOCK 4096
-/* The 4 MB table's littlefs partition (0x60000). --blocks=N for another
- * partition: the firmware mounts with block_count = partition size / 4096,
- * and a superblock with a different count does not mount. */
-#define BLOCKS_DEFAULT 96
-static unsigned BLOCKS = BLOCKS_DEFAULT;
+#ifndef LFS_BLOCKS
+#define LFS_BLOCKS 96
+#endif
+#define BLOCKS LFS_BLOCKS
 
+static uint32_t g_block = BLOCK;
+static uint32_t g_blocks = BLOCKS;
+static uint32_t g_name_max = LFS_NAME_MAX;
 static uint8_t *image;
 
 static int bd_read(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, void *buf, lfs_size_t size) {
     (void)c;
-    if (block >= BLOCKS) return LFS_ERR_IO;
-    memcpy(buf, image + (size_t)block * BLOCK + off, size);
+    if (block >= g_blocks) return LFS_ERR_IO;
+    memcpy(buf, image + (size_t)block * g_block + off, size);
     return 0;
 }
 static int bd_prog(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, const void *buf, lfs_size_t size) {
     (void)c;
-    uint8_t *d = image + (size_t)block * BLOCK + off;
+    uint8_t *d = image + (size_t)block * g_block + off;
     const uint8_t *s = buf;
     for (lfs_size_t i = 0; i < size; i++) d[i] &= s[i];
     return 0;
 }
 static int bd_erase(const struct lfs_config *c, lfs_block_t block) {
     (void)c;
-    if (block >= BLOCKS) return LFS_ERR_IO;
-    memset(image + (size_t)block * BLOCK, 0xFF, BLOCK);
+    if (block >= g_blocks) return LFS_ERR_IO;
+    memset(image + (size_t)block * g_block, 0xFF, g_block);
     return 0;
 }
 static int bd_sync(const struct lfs_config *c) { (void)c; return 0; }
@@ -89,18 +91,30 @@ static int write_file(lfs_t *lfs, const char *path, const void *data, size_t n) 
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && !strncmp(argv[1], "--blocks=", 9)) {
-        BLOCKS = (unsigned)strtoul(argv[1] + 9, NULL, 0);
-        argv++;
-        argc--;
+    int argi = 1;
+    while (argi < argc && argv[argi][0] == '-') {
+        if (strcmp(argv[argi], "--blocks") == 0 && argi + 1 < argc) {
+            g_blocks = (uint32_t)strtoul(argv[++argi], NULL, 0);
+        } else if (strncmp(argv[argi], "--blocks=", 9) == 0) {
+            g_blocks = (uint32_t)strtoul(argv[argi] + 9, NULL, 0);
+        } else if (strcmp(argv[argi], "--block-size") == 0 && argi + 1 < argc) {
+            g_block = (uint32_t)strtoul(argv[++argi], NULL, 0);
+        } else if (strcmp(argv[argi], "--name-max") == 0 && argi + 1 < argc) {
+            g_name_max = (uint32_t)strtoul(argv[++argi], NULL, 0);
+        } else {
+            break;
+        }
+        argi++;
     }
-    if (argc < 2 || BLOCKS < 2) {
-        fprintf(stderr, "usage: %s [--blocks=N] out.bin [hostfile:volpath ...]\n", argv[0]);
+    if (argi >= argc || g_blocks < 2) {
+        fprintf(stderr, "usage: %s [--blocks N|--blocks=N] [--block-size N] [--name-max N] out.bin [hostfile:volpath ...]\n", argv[0]);
         return 2;
     }
-    image = malloc((size_t)BLOCK * BLOCKS);
+    const char *out_path = argv[argi++];
+    size_t img_bytes = (size_t)g_block * (size_t)g_blocks;
+    image = malloc(img_bytes);
     if (!image) return 1;
-    memset(image, 0xFF, (size_t)BLOCK * BLOCKS);
+    memset(image, 0xFF, img_bytes);
     uint8_t read_buf[256], prog_buf[256], lookahead[32];
     struct lfs_config cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -110,11 +124,12 @@ int main(int argc, char **argv) {
     cfg.sync = bd_sync;
     cfg.read_size = 256;
     cfg.prog_size = 256;
-    cfg.block_size = BLOCK;
-    cfg.block_count = BLOCKS;
+    cfg.block_size = g_block;
+    cfg.block_count = g_blocks;
     cfg.cache_size = 256;
     cfg.lookahead_size = sizeof lookahead;
     cfg.block_cycles = 500;
+    cfg.name_max = g_name_max;
     cfg.read_buffer = read_buf;
     cfg.prog_buffer = prog_buf;
     cfg.lookahead_buffer = lookahead;
@@ -122,7 +137,7 @@ int main(int argc, char **argv) {
     int err = lfs_format(&lfs, &cfg);
     if (!err) err = lfs_mount(&lfs, &cfg);
     if (err) { fprintf(stderr, "format/mount %d\n", err); return 1; }
-    for (int i = 2; i < argc; i++) {
+    for (int i = argi; i < argc; i++) {
         char *colon = strchr(argv[i], ':');
         if (!colon || colon == argv[i]) { fprintf(stderr, "want hostfile:volpath, got %s\n", argv[i]); return 1; }
         *colon = 0;
@@ -142,12 +157,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "packed %s (%ld bytes)\n", vol, sz);
     }
     lfs_unmount(&lfs);
-    FILE *out = fopen(argv[1], "wb");
-    if (!out || fwrite(image, 1, (size_t)BLOCK * BLOCKS, out) != (size_t)BLOCK * BLOCKS) {
-        perror(argv[1]);
+    FILE *out = fopen(out_path, "wb");
+    if (!out || fwrite(image, 1, img_bytes, out) != img_bytes) {
+        perror(out_path);
         return 1;
     }
     fclose(out);
-    fprintf(stderr, "wrote %s (%d bytes)\n", argv[1], BLOCK * BLOCKS);
+    fprintf(stderr, "wrote %s (%zu bytes)\n", out_path, img_bytes);
     return 0;
 }

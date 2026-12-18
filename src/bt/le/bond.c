@@ -17,7 +17,7 @@ static bond_policy_t s_policy = BOND_POLICY_ON_DEMAND;
  * comparison only happens when someone asks for MITM and the two sides' IO
  * capabilities allow one. Settings -> Bluetooth picks both; cfg/bt.json keeps
  * them (bt.c). */
-static uint8_t s_io = IO_CAPABILITY_NO_INPUT_NO_OUTPUT;
+static uint8_t s_io = IO_CAPABILITY_KEYBOARD_DISPLAY;
 static bool s_mitm = false;
 static bond_pairing_hook_t s_hook;
 
@@ -40,7 +40,11 @@ bool bond_mitm(void) { return s_mitm; }
 
 static void apply_sm(void) {
     sm_set_io_capabilities((io_capability_t)s_io);
-    sm_set_authentication_requirements(SM_AUTHREQ_BONDING | (s_mitm ? SM_AUTHREQ_MITM_PROTECTION : 0));
+    uint8_t auth = SM_AUTHREQ_BONDING | (s_mitm ? SM_AUTHREQ_MITM_PROTECTION : 0);
+#ifdef ENABLE_LE_SECURE_CONNECTIONS
+    auth |= SM_AUTHREQ_SECURE_CONNECTION;
+#endif
+    sm_set_authentication_requirements(auth);
 }
 
 bool bond_set_io(const char *name, int mitm) {
@@ -233,11 +237,17 @@ static void sm_handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t size) {
 }
 
 void bond_init(void) {
-    /* Bonding on, and by default MITM off and no requirement imposed on the
-     * peer: we accept whatever security the peripheral asks for rather than
-     * demanding our own. bond_set_io changes that.
+    /* Bonding on, KeyboardDisplay IO capability with MITM off by default:
+     * non-MITM peripherals still pair via Just Works, while peripherals that
+     * require MITM/passkey trigger the web UI / Lua pairing prompt instead of
+     * dropping the link with SM_REASON_AUTHENTHICATION_REQUIREMENTS (0x03).
+     * Allow both LE Secure Connections and legacy pairing (BTstack 2.3 defaults
+     * sm_sc_only_mode=true when ENABLE_LE_SECURE_CONNECTIONS is defined).
      * Keys persist in the BTstack flash bank, so a bond survives a reboot. */
-    apply_sm();     /* NoInputNoOutput, no MITM until cfg/bt.json says otherwise */
+#ifdef ENABLE_LE_SECURE_CONNECTIONS
+    sm_set_secure_connections_only_mode(false);
+#endif
+    apply_sm();
 
     sm_cb.callback = &sm_handler;
     sm_add_event_handler(&sm_cb);

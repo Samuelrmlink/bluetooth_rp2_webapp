@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MENUS, selectionItems, selectionLabel, BAR_DEFAULT, barCatalog, barLayout, placeItem, nudgeItem, removeItem, findItem,
+  dynamicMenuButtonHtml, dynamicMenuHtml,
 } from '../../js/editor/menus.js';
 
 test('every menu action is named once, and the toggles are the View ones', () => {
@@ -62,4 +63,33 @@ test('placing, nudging and removing bar items', () => {
   assert.equal(findItem(l, 'save'), null);
   l = removeItem(l, 'm:view');                    // fixed
   assert.ok(findItem(l, 'm:view'));
+});
+
+test('dynamic hierarchical editor menus render nested submenus and group headers', () => {
+  const spec = {
+    id: 'mcu',
+    label: 'MCU',
+    title: 'MCU Commander',
+    items: [
+      { group: 'Actions' },
+      { act: 'flasher', label: 'MCU Flasher…' },
+      '-',
+      {
+        sub: 'target',
+        label: 'Target',
+        items: [
+          { act: 'reset', label: 'Reset Target' },
+          { act: 'halt', label: 'Halt CPU' },
+        ],
+      },
+    ],
+  };
+  const btnHtml = dynamicMenuButtonHtml(spec);
+  assert.match(btnHtml, /data-menu="mcu"/);
+  assert.match(btnHtml, />MCU</);
+  const menuHtml = dynamicMenuHtml(spec);
+  assert.match(menuHtml, /class="mi-group"[^>]*>Actions</);
+  assert.match(menuHtml, /data-act="flasher"/);
+  assert.match(menuHtml, /data-sub-toggle="target"/);
+  assert.match(menuHtml, /class="ed-sub-items" hidden>.*data-act="reset".*data-act="halt"/);
 });

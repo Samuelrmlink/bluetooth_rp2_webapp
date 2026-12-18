@@ -72,17 +72,31 @@ test('Read shows the value in the remembered format, here and in GATT Events', a
   await expect(page.locator('.ge-table tbody tr').first()).toContainText('read');
 });
 
-test('writes parse in the chosen format, check it, and honour "with response"', async ({ page }) => {
+test('writes parse in the chosen format (including decimal LE/BE integers) and honour "with response"', async ({ page }) => {
   await connected(page);
   await row(page, '3.0').click();
   const p = panel(page, '3.0');
   await p.locator('.tp-fmt').selectOption('dec');
+  await expect(p.locator('.tp-dec-type')).toBeVisible();
+  await expect(p.locator('.tp-dec-end')).toBeHidden();
   await p.locator('.tp-in').fill('1 300');
   await p.getByRole('button', { name: 'Write' }).click();
   await expect(p.locator('.tp-err')).toContainText('not a byte');
   await p.locator('.tp-in').fill('1 160');
   await p.getByRole('button', { name: 'Write' }).click();
   await expect.poll(async () => (await writes(page)).at(-1)).toEqual({ id: '3.0', value: '01a0', response: true });
+  // Multi-byte little-endian & big-endian decimal write + decode
+  await p.locator('.tp-dec-type').selectOption('u16');
+  await expect(p.locator('.tp-dec-end')).toBeVisible();
+  await p.locator('.tp-dec-end').selectOption('le');
+  await p.locator('.tp-in').fill('4660');
+  await p.getByRole('button', { name: 'Write' }).click();
+  await expect.poll(async () => (await writes(page)).at(-1)).toEqual({ id: '3.0', value: '3412', response: true });
+  await p.locator('.tp-dec-end').selectOption('be');
+  await p.locator('.tp-in').fill('4660');
+  await p.getByRole('button', { name: 'Write' }).click();
+  await expect.poll(async () => (await writes(page)).at(-1)).toEqual({ id: '3.0', value: '1234', response: true });
+  await p.locator('.tp-dec-type').selectOption('u8');
   await p.locator('.tp-resp-cb').uncheck();
   await p.locator('.tp-in').fill('2');
   await p.getByRole('button', { name: 'Write' }).click();
@@ -109,14 +123,19 @@ test('Notify and Indicate are on/off toggles, and values arrive', async ({ page 
   await expect(panel(page, '3.2').locator('.tp-meta')).toContainText('indicate', { timeout: 5000 });
 });
 
-test('128-bit UUIDs: abbreviated, whole on click with Copy, or always with UUID-128', async ({ page }) => {
+test('128-bit UUIDs: full when space fits, abbreviated when narrow, forced with UUID-128, Copy on click', async ({ page }) => {
   await connected(page);
   const svc = page.locator('.t-svc[data-key="svc:3"] .t-uuid');
-  await expect(svc).toHaveText('12345678…');
+  // Wide GATT pane automatically shows full unnamed 128-bit UUID without hovering
+  await expect(svc).toHaveText('12345678-1234-5678-9abc-def012345678');
   await expect(svc).toHaveAttribute('title', '12345678-1234-5678-9abc-def012345678');
   await svc.click();
   await expect(page.locator('#pane-popover .g-uuid-full')).toHaveText('12345678-1234-5678-9abc-def012345678');
   await page.keyboard.press('Escape');
+  // Narrow the viewport so the tree is < 360 px: automatically abbreviates
+  await page.setViewportSize({ width: 320, height: 700 });
+  await expect(svc).toHaveText('12345678…');
+  // Clicking UUID-128 forces full UUID even when narrow
   await page.click('.g-u128');
   await expect(svc).toHaveText('12345678-1234-5678-9abc-def012345678');
   await expect(page.locator('.t-svc[data-key="svc:2"] .t-uuid')).toHaveText('180f Battery');   // 16-bit unchanged
@@ -139,10 +158,25 @@ test('keyboard: move, open, into the panel, Esc back to the row', async ({ page 
   await expect(row(page, '0.0')).toHaveAttribute('aria-expanded', 'false');
 });
 
-test('MTU: GATT shows the negotiated value; the preferred maximum is in Settings → Bluetooth', async ({ page }) => {
+test('MTU: GATT requests a new MTU with live status, and Settings → Bluetooth sets the default ceiling', async ({ page }) => {
   await connected(page);
-  await expect(page.locator('.g-mtu')).toHaveText('MTU 255');
-  expect(await page.locator('.g-mtu').evaluate((el) => el.tagName)).toBe('SPAN');   // not a control any more
+  const mtuBtn = page.locator('.g-mtu');
+  await expect(mtuBtn).toHaveText('MTU 255');
+  expect(await mtuBtn.evaluate((el) => el.tagName)).toBe('BUTTON');
+  await mtuBtn.click();
+  const pop = page.locator('#pane-popover');
+  await expect(pop.locator('.g-mtu-head')).toHaveText('Request ATT MTU');
+  await pop.locator('.g-mtu-in').fill('185');
+  await pop.locator('.g-mtu-go').click();
+  await expect(pop.locator('.g-mtu-status')).toContainText('MTU changed: 255 -> 185');
+  await expect(mtuBtn).toHaveText('MTU 185');
+  // Peer cap: asking for 255 in the mock negotiates 247 and reports the cap.
+  await pop.locator('.g-mtu-in').fill('255');
+  await pop.locator('.g-mtu-go').click();
+  await expect(pop.locator('.g-mtu-status')).toContainText('MTU changed: 185 -> 247 (device capped below 255)');
+  await expect(mtuBtn).toHaveText('MTU 247');
+  await page.keyboard.press('Escape');
+
   await page.keyboard.press('Alt+KeyS');
   await page.evaluate(() => window.__btgwApp.settingsModal.expand('sect-bluetooth'));
   const inp = page.locator('#bt-mtu');
@@ -152,6 +186,23 @@ test('MTU: GATT shows the negotiated value; the preferred maximum is in Settings
   await page.click('.bt-mtu-save');
   await expect(page.locator('.bt-mtu-note')).toContainText('new connections ask for 185');
   expect(await page.evaluate(async () => (await window.__btgwApp.ws.call('bt.mtu')).max_mtu)).toBe(185);
+});
+
+test('clicking Last value opens copy format options including spaced and compact hex', async ({ page }) => {
+  await connected(page);
+  await row(page, '0.0').click();
+  const p = panel(page, '0.0');
+  await p.getByRole('button', { name: 'Read' }).click();
+  await expect(p.locator('.tp-val')).toHaveText('mock');
+  await p.locator('.tp-val').click();
+  const pop = page.locator('#pane-popover');
+  await expect(pop.locator('.g-copy-title')).toHaveText('Copy value as');
+  await expect(pop.locator('[data-copy-id="hex_spaced"]')).toContainText('6d 6f 63 6b');
+  await expect(pop.locator('[data-copy-id="hex_compact"]')).toContainText('6d6f636b');
+  await expect(pop.locator('[data-copy-id="hex_c"]')).toContainText('0x6d, 0x6f, 0x63, 0x6b');
+  await expect(pop.locator('[data-copy-id="b64"]')).toContainText('bW9jaw==');
+  await pop.locator('[data-copy-id="hex_compact"]').click();
+  await expect(p.locator('.tp-meta')).toContainText('copied (Hex (no spaces))');
 });
 
 test('tabbed view: an Events split with a resize handle and an axis switch', async ({ page }) => {
@@ -189,4 +240,71 @@ test('tabbed view: an Events split with a resize handle and an axis switch', asy
   await page.evaluate(() => window.__btgwApp.show('gatt'));
   await expect(page.locator('.gatt-events-host')).toBeVisible();
   await expect(page.locator('.gatt-body')).toHaveAttribute('data-axis', 'y');
+});
+
+test('expanding and collapsing services or characteristics preserves scroll position', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 320 });
+  await connected(page);
+  const tree = page.locator('.gatt-tree');
+  // Ensure the tree overflows vertically and scroll down partway.
+  const canScroll = await tree.evaluate((el) => el.scrollHeight > el.clientHeight + 40);
+  expect(canScroll).toBe(true);
+  await tree.evaluate((el) => { el.scrollTop = 60; });
+  const beforeScroll = await tree.evaluate((el) => el.scrollTop);
+  expect(beforeScroll).toBeGreaterThan(20);
+
+  // Expand a visible characteristic near the middle — scroll position and row top must not jump.
+  const chr = row(page, '2.0');
+  const topBefore = (await chr.boundingBox()).y;
+  await chr.click();
+  await expect(chr).toHaveAttribute('aria-expanded', 'true');
+  expect(await tree.evaluate((el) => el.scrollTop)).toBe(beforeScroll);
+  expect(Math.abs((await chr.boundingBox()).y - topBefore)).toBeLessThanOrEqual(2);
+
+  // Collapse it back — still no scroll jump.
+  await chr.click();
+  await expect(chr).toHaveAttribute('aria-expanded', 'false');
+  expect(await tree.evaluate((el) => el.scrollTop)).toBe(beforeScroll);
+
+  // Collapse and expand a service — scrollTop is preserved (clamped only if content shrinks).
+  const svc = page.locator('.t-svc[data-key="svc:2"]');
+  await svc.click();
+  await expect(svc).toHaveAttribute('aria-expanded', 'false');
+  expect(await tree.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  await svc.click();
+  await expect(svc).toHaveAttribute('aria-expanded', 'true');
+});
+
+test('Write input supports independent format selection (plain text, text+NUL, Base64, hex arrays) with live byte preview', async ({ page }) => {
+  await connected(page);
+  await row(page, '3.0').click();
+  const p = panel(page, '3.0');
+  // View format stays Hex while write format switches independently
+  await p.locator('.tp-fmt').selectOption('hex');
+  await p.locator('.tp-wfmt').selectOption('text');
+  await p.locator('.tp-in').fill('A\\nB');
+  await expect(p.locator('.tp-preview')).toHaveText('→ 4 B: 41 5c 6e 42');
+  await p.getByRole('button', { name: 'Write' }).click();
+  await expect.poll(async () => (await writes(page)).at(-1)).toEqual({ id: '3.0', value: '415c6e42', response: true });
+
+  await p.locator('.tp-wfmt').selectOption('text_nul');
+  await p.locator('.tp-in').fill('hi');
+  await expect(p.locator('.tp-preview')).toHaveText('→ 3 B: 68 69 00');
+  await p.getByRole('button', { name: 'Write' }).click();
+  await expect.poll(async () => (await writes(page)).at(-1)).toEqual({ id: '3.0', value: '686900', response: true });
+
+  await p.locator('.tp-wfmt').selectOption('b64');
+  await p.locator('.tp-in').fill('bW9jaw==');
+  await expect(p.locator('.tp-preview')).toHaveText('→ 4 B: 6d 6f 63 6b');
+  await p.getByRole('button', { name: 'Write' }).click();
+  await expect.poll(async () => (await writes(page)).at(-1)).toEqual({ id: '3.0', value: '6d6f636b', response: true });
+
+  await p.locator('.tp-wfmt').selectOption('hex');
+  await p.locator('.tp-in').fill('{0xde, 0xad, 0xbe, 0xef}');
+  await expect(p.locator('.tp-preview')).toHaveText('→ 4 B: de ad be ef');
+  await p.getByRole('button', { name: 'Write' }).click();
+  await expect.poll(async () => (await writes(page)).at(-1)).toEqual({ id: '3.0', value: 'deadbeef', response: true });
+
+  // View format dropdown remained untouched at hex
+  await expect(p.locator('.tp-fmt')).toHaveValue('hex');
 });

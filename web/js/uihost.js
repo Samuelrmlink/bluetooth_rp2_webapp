@@ -39,6 +39,7 @@ export function startUiHost(app, { call, on, importModule } = {}) {
   // The default builds the URL once and imports that.
   const doImport = importModule || ((entry) => loadUrl(uiModuleUrl(entry)));
   const loaded = new Map();   // id -> entry that register() finished for
+  const unregs = new Map();   // id -> optional unregister(app) hook
   const gen = new Map();      // id -> token, so a remove during import wins
   const inflight = new Map(); // id -> { entry, token, done }
 
@@ -48,13 +49,22 @@ export function startUiHost(app, { call, on, importModule } = {}) {
     return n;
   }
 
+  function drop(id) {
+    const fn = unregs.get(id);
+    unregs.delete(id);
+    if (typeof fn === 'function') {
+      try { fn(app); } catch (e) { app.log?.('!', `pex ui ${id} unregister: ${e?.message || e}`); }
+    }
+    app.removeWindow(id);
+  }
+
   function add(row) {
     if (!row || !ID_RE.test(row.id) || typeof row.entry !== 'string' || !row.entry) return;
     if (loaded.get(row.id) === row.entry) return;
     const pending = inflight.get(row.id);
     if (pending && pending.entry === row.entry) return pending.done;
     const token = bump(row.id);
-    if (loaded.has(row.id)) app.removeWindow(row.id);
+    if (loaded.has(row.id)) drop(row.id);
     loaded.delete(row.id);
     const done = (async () => {
       try {
@@ -62,15 +72,16 @@ export function startUiHost(app, { call, on, importModule } = {}) {
         if (gen.get(row.id) !== token) return;
         if (typeof mod.register !== 'function') throw new Error('index.js exports no register(app)');
         await mod.register(app);
+        if (typeof mod.unregister === 'function') unregs.set(row.id, mod.unregister);
         if (gen.get(row.id) !== token) {
-          app.removeWindow(row.id);
+          drop(row.id);
           return;
         }
         loaded.set(row.id, row.entry);
       } catch (e) {
         if (gen.get(row.id) !== token) return;
         loaded.delete(row.id);
-        app.removeWindow(row.id);
+        drop(row.id);
         app.log?.('!', `pex ui ${row.id}: ${e?.message || e}`);
       } finally {
         if (inflight.get(row.id)?.token === token) inflight.delete(row.id);
@@ -84,7 +95,7 @@ export function startUiHost(app, { call, on, importModule } = {}) {
     if (!id) return;
     bump(id);
     loaded.delete(id);
-    app.removeWindow(id);
+    drop(id);
   }
 
   async function sync(list) {

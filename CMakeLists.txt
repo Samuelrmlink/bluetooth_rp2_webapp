@@ -48,6 +48,10 @@ foreach(_line IN LISTS _btgw_board_lines)
 endforeach()
 if(_btgw_board_sym STREQUAL "PICO2_W")
     set(_btgw_pico_board pico2_w)
+elseif(_btgw_board_sym STREQUAL "PICO2")
+    set(_btgw_pico_board pico2)
+elseif(_btgw_board_sym STREQUAL "WAVESHARE_RP2350B_PLUS_W")
+    set(_btgw_pico_board waveshare_rp2350b_plus_w)
 elseif(_btgw_board_sym STREQUAL "PICO_W")
     set(_btgw_pico_board pico_w)
 elseif(_btgw_board_sym STREQUAL "ESP32_C5")
@@ -112,8 +116,8 @@ endif()
 if(PICO_RP2040 AND NOT CONFIG_BOARD_PICO_W)
     message(FATAL_ERROR "RP2040 toolchain but CONFIG_BOARD_PICO_W is off")
 endif()
-if(PICO_RP2350 AND NOT CONFIG_BOARD_PICO2_W)
-    message(FATAL_ERROR "RP2350 toolchain but CONFIG_BOARD_PICO2_W is off")
+if(PICO_RP2350 AND NOT (CONFIG_BOARD_PICO2_W OR CONFIG_BOARD_PICO2 OR CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W))
+    message(FATAL_ERROR "RP2350 toolchain but no RP2350 board (CONFIG_BOARD_PICO2_W / CONFIG_BOARD_PICO2 / CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W) is on")
 endif()
 
 add_executable(btgw
@@ -126,6 +130,8 @@ add_executable(btgw
     src/fs/fs_job.c
     src/fs/fs_watch.c
     src/fs/fs_ops.c
+    src/mem/psram.c
+    src/mem/psram_ops.c
     src/ota/crc32.c
     src/util/inflate.c
     src/fs/littlefs/lfs.c
@@ -137,6 +143,10 @@ add_executable(btgw
     src/util/stackmark.c
     src/launch.c
 )
+
+if(NOT CONFIG_PROTO_ANKER_CRYPTO AND NOT CONFIG_OTA AND NOT CONFIG_OTA_RP2040)
+    target_sources(btgw PRIVATE src/crypto/sha256.c)
+endif()
 
 # The pre-PEX filesystem move (fs_migrate.h). Off unless a defconfig asks.
 # One boot per old board, so size over speed.
@@ -179,6 +189,9 @@ if(CONFIG_RADIO_CYW43)
     set_source_files_properties(
         ${PICO_SDK_PATH}/src/rp2_common/pico_cyw43_driver/cyw43_bus_pio_spi.c
         PROPERTIES HEADER_FILE_ONLY TRUE)
+else()
+    target_sources(btgw PRIVATE src/net/lwip_sys_arch.c)
+    target_link_libraries(btgw pico_lwip_arch)
 endif()
 if(CONFIG_NET_HTTP_SERVER)
     target_sources(btgw PRIVATE src/net/http.c src/net/ws.c src/net/peer_proxy.c
@@ -326,12 +339,17 @@ endif()
 if(CONFIG_PROTO_ANKER)
     target_sources(btgw PRIVATE src/codec/anker_frame.c src/codec/anker_tlv.c)
     if(CONFIG_PROTO_ANKER_CRYPTO)
-        # uECC comes in with pico_btstack_ble already; we only add the AES.
+        # uECC comes in with pico_btstack_ble (or OTA); without those, compile it here.
         target_sources(btgw PRIVATE
             src/crypto/ghash.c
             src/crypto/anker_crypto.c
             src/crypto/sha256.c
             third_party/tiny-AES-c/aes.c)
+        if(NOT CONFIG_BT_LE AND NOT CONFIG_OTA AND NOT CONFIG_OTA_RP2040)
+            target_include_directories(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc)
+            target_sources(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc/uECC.c)
+            target_compile_definitions(btgw PRIVATE ENABLE_MICRO_ECC_ECDSA=1 ENABLE_MICO_ECC_ECDSA=1)
+        endif()
     endif()
 endif()
 
@@ -522,7 +540,10 @@ endif()
 # the gateway's groups and ops in src/pex/, pexlua when there is Lua.
 if(CONFIG_PEX)
     include(${CMAKE_CURRENT_LIST_DIR}/pex/runtime/pex_runtime.cmake)
-    set(_pex_groups sys board bus fs net bt pio ui)
+    set(_pex_groups sys board bus fs net bt pio ui psram)
+    if(CONFIG_IO_PINS)
+        list(APPEND _pex_groups gpio)
+    endif()
     if(CONFIG_PROTO_ANKER_CRYPTO)
         list(APPEND _pex_groups codec)
     endif()
@@ -532,7 +553,11 @@ if(CONFIG_PEX)
     pex_runtime_add(btgw GROUPS ${_pex_groups} NO_PICO_PORT SIG_UECC)
     target_sources(btgw PRIVATE ${CMAKE_CURRENT_LIST_DIR}/pex/runtime/port/pico/pex_port_pico.c
         src/pex/pex_gw.c src/pex/pex_gw_sys.c src/pex/pex_gw_bus.c src/pex/pex_gw_fs.c src/pex/pex_gw_xip.c
-        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c)
+        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_gw_psram.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c)
+    if(CONFIG_IO_PINS)
+        target_sources(btgw PRIVATE src/pex/pex_gw_gpio.c)
+        set_property(SOURCE src/pex/pex_gw_gpio.c APPEND PROPERTY COMPILE_OPTIONS -Os)
+    endif()
     if(CONFIG_PROTO_ANKER_CRYPTO)
         target_sources(btgw PRIVATE src/pex/pex_gw_codec.c)
     endif()
@@ -557,7 +582,8 @@ if(CONFIG_PEX)
     # micro-ecc: the OTA key checks module signatures (spec 10).
     target_include_directories(btgw PRIVATE ${PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc)
     set_property(SOURCE src/pex/pex_gw.c src/pex/pex_gw_sys.c src/pex/pex_gw_bus.c src/pex/pex_gw_fs.c src/pex/pex_gw_xip.c
-        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c
+        src/pex/pex_gw_pio.c src/pex/pex_gw_ui.c src/pex/pex_gw_psram.c src/pex/pex_ui_tab.c src/pex/pex_sd_read.c
+        src/mem/psram.c src/mem/psram_ops.c
         src/pex/pex_gw_net.c src/pex/pex_gw_bt.c src/pex/pex_scan_sched.c src/pex/pex_gw_classic.c src/pex/pex_gw_lua.c APPEND PROPERTY COMPILE_OPTIONS -Os)
     # Paying for PEX (~38 KB) in the 864 KiB slot, measured on the SD build
     # (2026-10-21; it had ~8 KB left): code that is not on a hot path goes

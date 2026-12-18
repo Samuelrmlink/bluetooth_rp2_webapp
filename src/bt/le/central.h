@@ -18,6 +18,17 @@ typedef struct {
     uint8_t  n_uuid16;
 } le_scan_filter_t;
 
+typedef struct {
+    uint16_t idle_interval_ms;  /* scan interval when no BLE link is up (30..2000 ms, default 100) */
+    uint16_t idle_window_ms;    /* scan window when no BLE link is up (10..idle_interval_ms, default 30) */
+    uint16_t conn_interval_ms;  /* scan interval with >= 1 link up (30..2000 ms, default 150) */
+    uint16_t conn_window_ms;    /* scan window with >= 1 link up (10..conn_interval_ms, default 30) */
+    uint8_t  connect_retries;   /* automatic pre-link connect retries (0..5, default 2) */
+} le_scan_rate_t;
+
+void le_scan_rate_get(le_scan_rate_t *out);
+bool le_scan_rate_set(const le_scan_rate_t *in);
+
 void le_central_init(void);
 
 bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms);
@@ -133,6 +144,12 @@ int le_write(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i,
 #define LE_WRITE_TIMEOUT 1
 /* The negotiated ATT MTU of a connected peer, 0 before the exchange. */
 uint16_t le_mtu(const uint8_t *addr);
+/* Request a new ATT MTU for a connected LE peer (renegotiates via a clean
+ * disconnect/reconnect so the BLE spec's once-per-connection ATT Exchange MTU
+ * runs with the new target). Completion arrives as a `gatt.mtu` event.
+ * Returns 0 on accepted, -1 not connected, -2 another MTU request busy,
+ * -3 out of range, -4 ceiling raise requires gateway reboot. */
+int le_request_mtu(const uint8_t *addr, uint16_t want_mtu, uint16_t *old_mtu_out);
 int le_subscribe(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i, int mode);
 void le_register_notifications(uint16_t con_handle);
 

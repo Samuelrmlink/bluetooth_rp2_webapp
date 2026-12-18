@@ -1,0 +1,3 @@
+#ifndef BTGW_TEST_PICO_CYW43_ARCH_H
+#define BTGW_TEST_PICO_CYW43_ARCH_H
+#endif
