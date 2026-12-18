@@ -58,9 +58,11 @@ static bool wanted(const uint8_t *addr) {
     return false;
 }
 
-/* Link up, down, and connect-failed: a module that misses one keeps acting
- * on a link that is gone (or never came). These are never the ones dropped. */
-static bool is_link_event(uint8_t kind) { return kind == 16 || kind == 17 || kind == 19; }
+/* Link up, down, connect-failed, and local peripheral CCCD / indication-done /
+ * peripheral-mode-change control events: never drop these when telemetry fills the queue. */
+static bool is_link_event(uint8_t kind) {
+    return kind == 16 || kind == 17 || kind == 19 || kind == 27 || kind == 28 || kind == 29;
+}
 
 void le_pex_event(int kind, const uint8_t *addr, int chr, const uint8_t *data, uint16_t len, int status) {
     if (!s_q || !nlisteners()) { return; }
@@ -98,7 +100,44 @@ void le_pex_event(int kind, const uint8_t *addr, int chr, const uint8_t *data, u
     if (data && e->ev.len) { memcpy(e->data, data, e->ev.len); }
 }
 
+#if CONFIG_BT_PERIPHERAL
+static int pex_gatts_read_tramp(void *owner, void *fn, void *arg,
+                                const uint8_t addr[6], int chr,
+                                uint16_t offset, uint8_t *out, uint16_t max_len) {
+    if (!fn || !out) { return PEX_EINVAL; }
+    pex_gatt_read_t req;
+    memset(&req, 0, sizeof req);
+    if (addr) { memcpy(req.addr, addr, 6); }
+    req.offset  = offset;
+    req.chr     = (int16_t)chr;
+    req.max_len = max_len;
+    req.out     = out;
+    if (!owner || owner == GATTS_OWNER_HOST) {
+        return ((pex_gatt_read_fn)fn)(arg, &req);
+    }
+    return (int)pex_call((pex_mod_t *)owner, (uint32_t)(uintptr_t)fn,
+                         (uint32_t)(uintptr_t)arg, (uint32_t)(uintptr_t)&req, 0, 0);
+}
+
+static void on_periph_state(int flags, const char *mode_name) {
+    const char *m = mode_name ? mode_name : "";
+    le_pex_event(PEX_BT_PERIPH_STATE, NULL, -1, (const uint8_t *)m, (uint16_t)strlen(m), flags);
+}
+
+static void ensure_gatts_hooks(void) {
+    static bool s_hooks_set;
+    if (!s_hooks_set) {
+        gatt_server_set_hooks(pex_gatts_read_tramp, le_pex_event);
+        bt_periph_set_state_cb(on_periph_state);
+        s_hooks_set = true;
+    }
+}
+#endif
+
 void pex_gw_bt_poll(void) {
+#if CONFIG_BT_PERIPHERAL
+    ensure_gatts_hooks();
+#endif
     pex_scan_sched_apply();
     while (s_q && s_qtail != s_qhead) {
         qent_t *e = &s_q[s_qtail++ % QDEPTH];
@@ -163,6 +202,10 @@ void pex_gw_bt_unload(pex_mod_t *m) {
     }
     drop_queue_if_idle();
     pex_scan_sched_unload(m);
+#if CONFIG_BT_PERIPHERAL
+    gatt_server_remove_owner(m);
+    bt_adv_unload(m);
+#endif
 }
 
 int pex_bt_devices(pex_bt_dev_t *out, uint32_t max, const char *name_prefix, const char *uuid128) {
@@ -273,17 +316,85 @@ int pex_bt_subscribe(const uint8_t *addr, int chr, int mode) {
  * against minor 1 still links; the calls do nothing useful until
  * BT_PERIPHERAL is on. */
 /* Consumed by the next pex_gatt_characteristic. The ATT builder copies it. */
-static uint8_t s_gatt_bytes[244];
+static uint8_t s_gatt_bytes[GATTS_VAL_MAX];
 static uint16_t s_gatt_len;
 static int s_gatt_have;
+static int s_last_rej;
+static char s_last_rej_msg[96];
+
+static void set_rej(int rej, const char *msg) {
+    s_last_rej = rej;
+    snprintf(s_last_rej_msg, sizeof s_last_rej_msg, "%s", msg ? msg : "");
+}
+
+#if CONFIG_BT_PERIPHERAL
+static void *cur_owner(void) {
+    pex_mod_t *m = pex_self();
+    return m ? (void *)m : GATTS_OWNER_HOST;
+}
+
+static int rej_to_pex_err(int rej) {
+    switch (rej) {
+    case PEX_GATT_REJ_NONE:        return PEX_OK;
+    case PEX_GATT_REJ_UNSUPPORTED: return PEX_ENOTSUP;
+    case PEX_GATT_REJ_DISABLED:
+    case PEX_GATT_REJ_NOT_READY:   return PEX_ESTATE;
+    case PEX_GATT_REJ_SVC_EXISTS:
+    case PEX_GATT_REJ_CHR_EXISTS:  return PEX_EEXIST;
+    case PEX_GATT_REJ_BUSY:        return PEX_EBUSY;
+    case PEX_GATT_REJ_FULL:        return PEX_ENOMEM;
+    case PEX_GATT_REJ_INVALID:
+    default:                       return PEX_EINVAL;
+    }
+}
+
+static int sync_gatts_rej(void) {
+    const char *msg = NULL;
+    int rej = gatt_server_last_rej(&msg);
+    set_rej(rej, msg);
+    return rej_to_pex_err(rej);
+}
+
+static bool require_periph_enabled(void) {
+    if (!pex_self()) { return true; }
+    if (!bt_adv_policy_active()) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "BLE peripheral mode is disabled (policy: %s)",
+                 bt_disc_mode_name(bt_adv_get_disc_mode()));
+        set_rej(PEX_GATT_REJ_DISABLED, msg);
+        return false;
+    }
+    return true;
+}
+
+static int gatts_rc(int rc) {
+    if (rc >= 0) { return rc; }
+    switch (rc) {
+    case -1:  return PEX_EINVAL;
+    case -2:  return PEX_ENOMEM;
+    case -3:  return PEX_ENOENT;
+    case -11: return PEX_EAGAIN;
+    case -12: return PEX_EIO;
+    case -16: return PEX_EBUSY;
+    case -17: return PEX_EEXIST;
+    case -19: return PEX_ENOTSUP;
+    default:  return PEX_EIO;
+    }
+}
+#endif
 
 int pex_gatt_begin(void) {
 #if !CONFIG_BT_PERIPHERAL
+    set_rej(PEX_GATT_REJ_UNSUPPORTED, "BLE peripheral not enabled in this build");
     return PEX_ENOTSUP;
 #else
+    ensure_gatts_hooks();
+    if (!require_periph_enabled()) { return PEX_ESTATE; }
     s_gatt_have = 0;
     s_gatt_len = 0;
-    gatt_server_begin();
+    const char *err = NULL;
+    if (!gatt_server_begin_owner(cur_owner(), &err)) { return sync_gatts_rej(); }
+    set_rej(PEX_GATT_REJ_NONE, NULL);
     return PEX_OK;
 #endif
 }
@@ -291,10 +402,16 @@ int pex_gatt_begin(void) {
 int pex_gatt_service(const char *uuid) {
 #if !CONFIG_BT_PERIPHERAL
     (void)uuid;
+    set_rej(PEX_GATT_REJ_UNSUPPORTED, "BLE peripheral not enabled in this build");
     return PEX_ENOTSUP;
 #else
+    if (!uuid) {
+        set_rej(PEX_GATT_REJ_INVALID, "service UUID is NULL");
+        return PEX_EINVAL;
+    }
     const char *err = NULL;
-    if (!uuid || !gatt_server_add_service(uuid, &err)) { return PEX_EINVAL; }
+    if (!gatt_server_add_service_owner(cur_owner(), uuid, &err)) { return sync_gatts_rej(); }
+    set_rej(PEX_GATT_REJ_NONE, NULL);
     return PEX_OK;
 #endif
 }
@@ -302,10 +419,11 @@ int pex_gatt_service(const char *uuid) {
 int pex_gatt_set(const uint8_t *data, uint16_t len) {
 #if !CONFIG_BT_PERIPHERAL
     (void)data; (void)len;
+    set_rej(PEX_GATT_REJ_UNSUPPORTED, "BLE peripheral not enabled in this build");
     return PEX_ENOTSUP;
 #else
-    if (len && !data) { return PEX_EINVAL; }
-    if (len > sizeof s_gatt_bytes) { return PEX_EINVAL; }
+    if (len && !data) { set_rej(PEX_GATT_REJ_INVALID, "NULL value buffer"); return PEX_EINVAL; }
+    if (len > sizeof s_gatt_bytes) { set_rej(PEX_GATT_REJ_INVALID, "value exceeds 252 bytes"); return PEX_EINVAL; }
     if (len) { memcpy(s_gatt_bytes, data, len); }
     s_gatt_len = len;
     s_gatt_have = 1;
@@ -317,9 +435,13 @@ int pex_gatt_characteristic(const char *uuid, int properties) {
 #if !CONFIG_BT_PERIPHERAL
     (void)uuid;
     (void)properties;
+    set_rej(PEX_GATT_REJ_UNSUPPORTED, "BLE peripheral not enabled in this build");
     return PEX_ENOTSUP;
 #else
-    if (!uuid || properties < 0 || properties > 0xFFFF) { return PEX_EINVAL; }
+    if (!uuid || properties < 0 || properties > 0xFFFF) {
+        set_rej(PEX_GATT_REJ_INVALID, "invalid characteristic UUID or properties");
+        return PEX_EINVAL;
+    }
     const uint8_t *val = NULL;
     uint16_t n = 0;
     if (s_gatt_have) {
@@ -328,31 +450,135 @@ int pex_gatt_characteristic(const char *uuid, int properties) {
         s_gatt_have = 0;
     }
     const char *err = NULL;
-    if (!gatt_server_add_characteristic(uuid, (uint16_t)properties, val, n, NULL, &err)) {
-        return PEX_EINVAL;
-    }
-    return PEX_OK;
+    int id = gatt_server_add_chr_owner(cur_owner(), uuid, (uint16_t)properties, val, n, NULL, &err);
+    if (id < 0) { return sync_gatts_rej(); }
+    set_rej(PEX_GATT_REJ_NONE, NULL);
+    return id;
 #endif
 }
 
 int pex_gatt_commit(void) {
 #if !CONFIG_BT_PERIPHERAL
+    set_rej(PEX_GATT_REJ_UNSUPPORTED, "BLE peripheral not enabled in this build");
     return PEX_ENOTSUP;
 #else
+    ensure_gatts_hooks();
+    if (!require_periph_enabled()) { return PEX_ESTATE; }
     const char *err = NULL;
-    if (!gatt_server_commit(&err)) { return PEX_EINVAL; }
+    if (!gatt_server_commit_owner(cur_owner(), &err)) { return sync_gatts_rej(); }
+    set_rej(PEX_GATT_REJ_NONE, NULL);
     return PEX_OK;
 #endif
 }
 
-/* Advertising payload. Same rule as pex_gatt_*: the calls stay in the group
- * so a module still links, and do nothing useful until BT_PERIPHERAL is on. */
+int pex_gatt_name(const char *name) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)name;
+    return PEX_ENOTSUP;
+#else
+    if (!gatt_server_set_name(name)) { return PEX_EIO; }
+    bt_adv_refresh();
+    return PEX_OK;
+#endif
+}
+
+int pex_gatt_update(int chr, const void *data, uint16_t len) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)chr; (void)data; (void)len;
+    return PEX_ENOTSUP;
+#else
+    return gatts_rc(gatt_server_update(cur_owner(), chr, data, len));
+#endif
+}
+
+int pex_gatt_on_read(int chr, pex_gatt_read_fn fn, void *arg) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)chr; (void)fn; (void)arg;
+    return PEX_ENOTSUP;
+#else
+    ensure_gatts_hooks();
+    return gatts_rc(gatt_server_on_read(cur_owner(), chr, (void *)fn, arg));
+#endif
+}
+
+int pex_gatt_notify(const uint8_t *addr, int chr, const void *data, uint16_t len) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)addr; (void)chr; (void)data; (void)len;
+    return PEX_ENOTSUP;
+#else
+    return gatts_rc(gatt_server_notify(cur_owner(), addr, chr, data, len));
+#endif
+}
+
+int pex_gatt_indicate(const uint8_t *addr, int chr, const void *data, uint16_t len) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)addr; (void)chr; (void)data; (void)len;
+    return PEX_ENOTSUP;
+#else
+    return gatts_rc(gatt_server_indicate(cur_owner(), addr, chr, data, len));
+#endif
+}
+
+int pex_gatt_subs(const uint8_t *addr, int chr) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)addr; (void)chr;
+    return PEX_ENOTSUP;
+#else
+    return gatts_rc(gatt_server_subs(cur_owner(), addr, chr));
+#endif
+}
+
+int pex_gatt_advertise_service(const char *uuid, int enable) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)uuid; (void)enable;
+    set_rej(PEX_GATT_REJ_UNSUPPORTED, "BLE peripheral not enabled in this build");
+    return PEX_ENOTSUP;
+#else
+    if (enable && !require_periph_enabled()) { return PEX_ESTATE; }
+    int rc = bt_adv_service_set(cur_owner(), uuid, enable != 0);
+    if (rc == -1) { set_rej(PEX_GATT_REJ_INVALID, "invalid service UUID"); }
+    else if (rc == -2) { set_rej(PEX_GATT_REJ_FULL, "advertised service UUID table full"); }
+    else if (rc == 0) { set_rej(PEX_GATT_REJ_NONE, NULL); }
+    return gatts_rc(rc);
+#endif
+}
+
+int pex_gatt_reset(void) {
+#if !CONFIG_BT_PERIPHERAL
+    return PEX_ENOTSUP;
+#else
+    void *own = cur_owner();
+    gatt_server_remove_owner(own);
+    bt_adv_unload(own);
+    return PEX_OK;
+#endif
+}
+
+/* Advertising payload, config, interval override, and arbitrary beacons. */
 int pex_adv_data(const uint8_t *adv, uint16_t adv_len, const uint8_t *scan_rsp, uint16_t scan_len) {
 #if !CONFIG_BT_PERIPHERAL
     (void)adv; (void)adv_len; (void)scan_rsp; (void)scan_len;
     return PEX_ENOTSUP;
 #else
-    return bt_adv_data(adv, adv_len, scan_rsp, scan_len) ? PEX_EINVAL : PEX_OK;
+    return gatts_rc(bt_adv_data_owner(cur_owner(), adv, adv_len, scan_rsp, scan_len));
+#endif
+}
+
+int pex_adv_config(uint32_t flags) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)flags;
+    return PEX_ENOTSUP;
+#else
+    return gatts_rc(bt_adv_config_owner(cur_owner(), flags));
+#endif
+}
+
+int pex_adv_set_interval(uint16_t min_ms, uint16_t max_ms) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)min_ms; (void)max_ms;
+    return PEX_ENOTSUP;
+#else
+    return gatts_rc(bt_adv_set_interval_owner(cur_owner(), min_ms, max_ms));
 #endif
 }
 
@@ -361,7 +587,7 @@ int pex_adv_start(uint16_t interval_min, uint16_t interval_max) {
     (void)interval_min; (void)interval_max;
     return PEX_ENOTSUP;
 #else
-    return bt_adv_start(interval_min, interval_max) ? PEX_EINVAL : PEX_OK;
+    return gatts_rc(bt_adv_start_owner(cur_owner(), interval_min, interval_max));
 #endif
 }
 
@@ -369,9 +595,42 @@ int pex_adv_stop(void) {
 #if !CONFIG_BT_PERIPHERAL
     return PEX_ENOTSUP;
 #else
-    bt_adv_stop();
-    return PEX_OK;
+    return gatts_rc(bt_adv_stop_owner(cur_owner()));
 #endif
+}
+
+int pex_adv_beacon(const uint8_t *data, uint16_t len, uint32_t duration_ms, uint16_t interval_ms) {
+#if !CONFIG_BT_PERIPHERAL
+    (void)data; (void)len; (void)duration_ms; (void)interval_ms;
+    return PEX_ENOTSUP;
+#else
+    return gatts_rc(bt_adv_beacon(data, len, duration_ms, interval_ms));
+#endif
+}
+
+int pex_bt_role(const uint8_t *addr) {
+#if !CONFIG_BT_LE
+    (void)addr;
+    return PEX_BT_ROLE_NONE;
+#else
+    return le_role(addr);
+#endif
+}
+
+int pex_bt_periph_state(void) {
+#if !CONFIG_BT_PERIPHERAL
+    return 0;
+#else
+    ensure_gatts_hooks();
+    return bt_periph_state_flags();
+#endif
+}
+
+int pex_gatt_last_error(char *buf, size_t cap) {
+    if (buf && cap) {
+        snprintf(buf, cap, "%s", s_last_rej_msg);
+    }
+    return s_last_rej;
 }
 
 /* Pairing. bond.c owns the policy, including declining Just Works when it

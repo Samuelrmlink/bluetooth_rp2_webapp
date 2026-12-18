@@ -27,5 +27,6 @@ void   launch_esp_poll(void);
 void   launch_esp_now(void);
 size_t launch_esp_status_json(char *dst, size_t cap);
 int    launch_esp_set_json(const char *frame, char *dst, size_t cap, const char **err);
+bool   launch_esp_wifi_up(void);
 
 #endif

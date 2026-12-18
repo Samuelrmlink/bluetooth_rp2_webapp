@@ -53,4 +53,8 @@ bool launch_radio_hold(void);
 
 size_t launch_status_json(char *dst, size_t cap);
 
+/* Debounced Wi-Fi / WireGuard gate states (used by BLE discovery policy). */
+bool launch_gate_wifi_up(void);
+bool launch_gate_wg_up(void);
+
 #endif

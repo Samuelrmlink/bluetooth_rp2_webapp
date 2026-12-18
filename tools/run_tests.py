@@ -1535,6 +1535,53 @@ def t_scan_sched():
         return False, first[:100]
     return True, last.replace("scan_sched: ", "")
 
+def t_bt_discoverable():
+    """BLE/Classic discoverable RPC, persistence, and bt.smp across all 4 feature configs."""
+    d = f"{BUILD_PREFIX}btdisc"
+    os.makedirs(d, exist_ok=True)
+    total = 0
+    for periph, classic, nap in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)):
+        srcs = ["test/host/bt_discoverable_test.c", "src/bt/bt.c"]
+        if periph:
+            srcs.append("src/bt/le/peripheral.c")
+        binp = f"{d}/bt_disc_{periph}{classic}{nap}"
+        rc, out = sh(
+            f"gcc -O1 -Wall -Wextra -Werror -Itest/host/bt_stub -Isrc "
+            f"-DTEST_BT_PERIPHERAL={periph} -DTEST_BT_CLASSIC={classic} -DTEST_BT_CLASSIC_NAP={nap} "
+            f"{' '.join(srcs)} -o {binp}"
+        )
+        if rc:
+            errs = [l for l in out.splitlines() if "error" in l]
+            return False, (errs[0] if errs else out.strip()[-90:])[:100]
+        rc, out = sh(binp)
+        if rc:
+            first = next((l.strip() for l in out.splitlines() if l.startswith("FAIL")), out.strip()[-90:])
+            return False, first[:100]
+        m = re.search(r"(\d+) checks", out)
+        if m:
+            total += int(m.group(1))
+    return True, f"{total} checks across 4 configs"
+
+def t_bt_peripheral():
+    """Composable multi-owner BLE GATT server, read modes, CCCD, discovery policy, 3-layer ADV."""
+    d = f"{BUILD_PREFIX}btperiph"
+    os.makedirs(d, exist_ok=True)
+    binp = f"{d}/bt_periph"
+    rc, out = sh(
+        f"gcc -O1 -Wall -Wextra -Werror -DBTGW_PERIPH_HOST_TEST -DTEST_NET_WIREGUARD=1 "
+        f"-Itest/host/bt_stub -Isrc test/host/bt_peripheral_test.c "
+        f"src/bt/le/gattserver.c src/bt/le/peripheral.c -o {binp}"
+    )
+    if rc:
+        errs = [l for l in out.splitlines() if "error" in l]
+        return False, (errs[0] if errs else out.strip()[-90:])[:100]
+    rc, out = sh(binp)
+    last = out.strip().splitlines()[-1] if out.strip() else ""
+    if rc:
+        first = next((l.strip() for l in out.splitlines() if l.startswith("FAIL")), last)
+        return False, first[:100]
+    return True, last.replace("bt_peripheral_test: ", "")
+
 def t_pex_host():
     """pex/: the host API source is consistent and the portable runtime parts
     (json group, CRC-32, SHA-256) pass on the build host."""
@@ -2003,6 +2050,8 @@ def main():
     step(0, "PEX MCU Commander: launcher, capabilities, target GPIO/SPI/I2C, RTT, UI", t_pex_mcu_commander)
     step(0, "PEX RL78 TOOL0: PIO half-duplex UART, Protocol A, flash & tar jobs", t_pex_rl78)
     step(0, "PEX scan scheduler: priorities, quiet slots, guard", t_scan_sched)
+    step(0, "BLE/Classic discoverable RPC & bt.smp across feature configs", t_bt_discoverable)
+    step(0, "BLE peripheral: composable GATT, read modes, policy, 3-layer ADV", t_bt_peripheral)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
 
     if a.tier >= 1:

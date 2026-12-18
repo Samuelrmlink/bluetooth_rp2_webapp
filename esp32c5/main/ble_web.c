@@ -39,7 +39,7 @@ int pex_json_bool(const char *json, const char *path, int *out);
 static const char *const OPS[] = {
     "dev.connect", "dev.disconnect", "dev.list",
     "gatt.tree", "gatt.read", "gatt.write", "gatt.subscribe", "gatt.mtu",
-    "bt.state", "bt.mtu", "bt.discoverable",
+    "bt.state", "bt.mtu", "bt.discoverable", "bt.smp",
     "bond.policy", "bond.pair", "bond.passkey", "bond.confirm",
     "bond.io", "bond.list", "bond.remove",
     NULL,
@@ -74,7 +74,12 @@ static int device_json(const uint8_t *addr, char *dst, size_t cap) {
     }
     ble_link_view_t v;
     int up = ble_link_view(addr, &v) == PEX_OK && v.up;
-    return snprintf(dst, cap, "{\"addr\":\"%s\",\"transport\":\"le\",\"connected\":%s}", a, up ? "true" : "false");
+    if (up) {
+        return snprintf(dst, cap,
+                        "{\"addr\":\"%s\",\"transport\":\"le\",\"connected\":true,\"role\":\"%s\"}",
+                        a, v.role == PEX_BT_ROLE_PERIPHERAL ? "peripheral" : "central");
+    }
+    return snprintf(dst, cap, "{\"addr\":\"%s\",\"transport\":\"le\",\"connected\":false}", a);
 }
 
 static int op_connect(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
@@ -89,7 +94,11 @@ static int op_connect(const char *frame, char *dst, size_t cap, const char **err
         FAIL("unknown_device", "address not in the scan table -- scan first, so the address type is known");
     if (rc == PEX_EBUSY) FAIL("busy", "a connection or its service discovery is still in progress");
     if (rc == PEX_ESTATE) FAIL("busy", "the radio is not taking connections yet");
-    FAIL("connect_failed", "the stack refused the connection");
+    {
+        static char e[80];
+        snprintf(e, sizeof e, "the stack refused the connection (rc=%d)", ble_pex_last_conn_rc());
+        FAIL("connect_failed", e);
+    }
 }
 
 static int op_disconnect(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
@@ -123,6 +132,8 @@ static int op_tree(const char *frame, char *dst, size_t cap, const char **err, c
     ble_link_view_t v;
     if (dev_param(frame, a) || ble_link_view(a, &v) != PEX_OK || !v.up)
         FAIL("not_connected", "device is not connected");
+    if (v.role == PEX_BT_ROLE_PERIPHERAL)
+        FAIL("bad_target", "device is connected as a peripheral (no client GATT)");
     if (!v.ready) FAIL("discovering", "discovery still in progress");
     char svc[8];
     int64_t si = -1;
@@ -141,6 +152,8 @@ static int resolve(const char *frame, uint8_t a[6], int *chr, const char **err, 
     ble_link_view_t v;
     if (dev_param(frame, a) || ble_link_view(a, &v) != PEX_OK || !v.up)
         FAIL("bad_target", "device is not connected");
+    if (v.role == PEX_BT_ROLE_PERIPHERAL)
+        FAIL("bad_target", "device is connected as a peripheral (no client GATT)");
     if (!v.ready) FAIL("bad_target", "discovery still in progress");
     if (v.module) FAIL("busy", HELD);
     char id[24];
@@ -225,9 +238,12 @@ static int op_state(char *dst, size_t cap) {
     int ready = ble_state(a);
     snprintf(dst, cap,
              "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d,"
-             "\"ble_peripheral\":true,\"ble_discoverable\":%s}",
+             "\"ble_peripheral\":true,\"ble_discoverable\":%s,"
+             "\"ble_mode\":\"%s\",\"ble_smp_supported\":true,\"ble_smp\":%s}",
              ready ? "true" : "false", a, ble_link_max(),
-             ble_pex_is_discoverable() ? "true" : "false");
+             ble_pex_is_discoverable() ? "true" : "false",
+             ble_pex_disc_mode_name(ble_pex_get_disc_mode()),
+             ble_pex_smp_enabled() ? "true" : "false");
     return 0;
 }
 
@@ -237,20 +253,82 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
         (void)want_classic;
         FAIL("unsupported", "Bluetooth Classic not enabled in this build");
     }
+
+    ble_disc_mode_t prev_mode = ble_pex_get_disc_mode();
+    uint32_t prev_boot = ble_pex_get_boot_timeout_s();
+    uint16_t prev_adv = ble_pex_get_default_adv_interval_ms();
+    bool dirty = false;
+
+    int64_t want_boot = 0;
+    if (pex_json_int(frame, "params.ble_boot_timeout_s", &want_boot)) {
+        if (want_boot < (int64_t)BLE_BOOT_TIMEOUT_MIN_S || want_boot > (int64_t)BLE_BOOT_TIMEOUT_MAX_S) {
+            FAIL("invalid", "ble_boot_timeout_s must be 30..86400");
+        }
+        ble_pex_set_boot_timeout_s((uint32_t)want_boot);
+        dirty = true;
+    }
+    int64_t want_adv = 0;
+    if (pex_json_int(frame, "params.ble_adv_interval_ms", &want_adv)) {
+        if (want_adv < (int64_t)BLE_ADV_INT_MIN_MS || want_adv > (int64_t)BLE_ADV_INT_MAX_MS) {
+            FAIL("invalid", "ble_adv_interval_ms must be 20..10240");
+        }
+        ble_pex_set_default_adv_interval_ms((uint16_t)want_adv);
+        dirty = true;
+    }
+    char mode_s[24] = "";
     int want_ble = 0;
-    if (pex_json_bool(frame, "params.ble", &want_ble)) {
-        bool was = ble_pex_is_discoverable();
+    if (pex_json_str(frame, "params.ble_mode", mode_s, sizeof mode_s)) {
+        ble_disc_mode_t m;
+        if (!ble_pex_disc_mode_parse(mode_s, &m)) {
+            FAIL("invalid", "ble_mode must be never|always|wifi|wireguard|recent_boot");
+        }
+        if (m == BLE_DISC_WIREGUARD) {
+            FAIL("unsupported", "WireGuard is not enabled in this build");
+        }
+        ble_pex_set_disc_mode(m);
+        dirty = true;
+    } else if (pex_json_bool(frame, "params.ble", &want_ble)) {
         ble_pex_set_discoverable(want_ble != 0);
+        dirty = true;
+    }
+
+    if (dirty && ble_pex_cfg_save() != PEX_OK) {
+        ble_pex_set_boot_timeout_s(prev_boot);
+        ble_pex_set_default_adv_interval_ms(prev_adv);
+        ble_pex_set_disc_mode(prev_mode);
+        FAIL("fs_error", "could not save cfg/bt.json");
+    }
+
+    snprintf(dst, cap,
+             "{\"ble_supported\":true,\"ble\":%s,\"ble_active\":%s,"
+             "\"ble_mode\":\"%s\",\"ble_boot_timeout_s\":%lu,\"ble_boot_remaining_s\":%lu,"
+             "\"ble_adv_interval_ms\":%u,\"wireguard_supported\":false,"
+             "\"ble_smp_supported\":true,\"ble_smp\":%s,"
+             "\"classic_supported\":false,\"classic\":false}",
+             ble_pex_is_discoverable() ? "true" : "false",
+             ble_pex_is_adv_active() ? "true" : "false",
+             ble_pex_disc_mode_name(ble_pex_get_disc_mode()),
+             (unsigned long)ble_pex_get_boot_timeout_s(),
+             (unsigned long)ble_pex_boot_remaining_s(),
+             (unsigned)ble_pex_get_default_adv_interval_ms(),
+             ble_pex_smp_enabled() ? "true" : "false");
+    return 0;
+}
+
+static int op_smp(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    int want = 0;
+    if (pex_json_bool(frame, "params.enabled", &want)) {
+        bool was = ble_pex_smp_enabled();
+        if (!ble_pex_set_smp(want != 0)) {
+            FAIL("failed", "could not toggle MCUmgr BLE SMP service");
+        }
         if (ble_pex_cfg_save() != PEX_OK) {
-            ble_pex_set_discoverable(was);
+            ble_pex_set_smp(was);
             FAIL("fs_error", "could not save cfg/bt.json");
         }
     }
-    snprintf(dst, cap,
-             "{\"ble_supported\":true,\"ble\":%s,\"ble_active\":%s,"
-             "\"classic_supported\":false,\"classic\":false}",
-             ble_pex_is_discoverable() ? "true" : "false",
-             ble_pex_is_adv_active() ? "true" : "false");
+    snprintf(dst, cap, "{\"supported\":true,\"enabled\":%s}",
+             ble_pex_smp_enabled() ? "true" : "false");
     return 0;
 }
 
@@ -446,6 +524,7 @@ int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const c
     else if (!strcmp(op, "bt.state")) rc = op_state(dst, cap);
     else if (!strcmp(op, "bt.mtu")) rc = op_mtu(frame, dst, cap, err, code);
     else if (!strcmp(op, "bt.discoverable")) rc = op_discoverable(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bt.smp")) rc = op_smp(frame, dst, cap, err, code);
     else if (!strcmp(op, "bond.policy")) rc = op_bond_policy(frame, dst, cap, err, code);
     else if (!strcmp(op, "bond.pair")) rc = op_bond_pair(frame, dst, cap, err, code);
     else if (!strcmp(op, "bond.passkey")) rc = op_bond_passkey(frame, dst, cap, err, code);
@@ -615,12 +694,17 @@ void ble_web_start(void) {
 #else
 
 bool ble_web_owns(const char *op) {
-    return op && strcmp(op, "bt.discoverable") == 0;
+    return op && (strcmp(op, "bt.discoverable") == 0 || strcmp(op, "bt.smp") == 0);
 }
 int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const char **err, const char **code) {
     if (op && strcmp(op, "bt.discoverable") == 0) {
         int b = 0;
-        if (pex_json_bool(frame, "params.ble", &b)) {
+        char ms[24];
+        int64_t iv = 0;
+        if (pex_json_bool(frame, "params.ble", &b) ||
+            pex_json_str(frame, "params.ble_mode", ms, sizeof ms) ||
+            pex_json_int(frame, "params.ble_boot_timeout_s", &iv) ||
+            pex_json_int(frame, "params.ble_adv_interval_ms", &iv)) {
             *code = "unsupported";
             *err = "BLE peripheral not enabled in this build";
             return -1;
@@ -632,7 +716,20 @@ int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const c
         }
         snprintf(dst, cap,
                  "{\"ble_supported\":false,\"ble\":false,\"ble_active\":false,"
+                 "\"ble_mode\":\"never\",\"ble_boot_timeout_s\":300,\"ble_boot_remaining_s\":0,"
+                 "\"ble_adv_interval_ms\":100,\"wireguard_supported\":false,"
+                 "\"ble_smp_supported\":false,\"ble_smp\":false,"
                  "\"classic_supported\":false,\"classic\":false}");
+        return 0;
+    }
+    if (op && strcmp(op, "bt.smp") == 0) {
+        int b = 0;
+        if (pex_json_bool(frame, "params.enabled", &b) && b) {
+            *code = "unsupported";
+            *err = "BLE peripheral not enabled in this build";
+            return -1;
+        }
+        snprintf(dst, cap, "{\"supported\":false,\"enabled\":false}");
         return 0;
     }
     (void)frame; (void)dst; (void)cap; (void)code;

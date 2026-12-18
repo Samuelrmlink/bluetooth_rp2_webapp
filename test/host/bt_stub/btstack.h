@@ -19,13 +19,48 @@ typedef struct btstack_packet_callback_registration {
 #define ERROR_CODE_SUCCESS 0
 
 #define BLUETOOTH_DATA_TYPE_FLAGS 0x01
+#define BLUETOOTH_DATA_TYPE_SHORTENED_LOCAL_NAME 0x08
 #define BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME 0x09
 
+#define ATT_PROPERTY_BROADCAST 0x01
 #define ATT_PROPERTY_READ 0x02
 #define ATT_PROPERTY_WRITE_WITHOUT_RESPONSE 0x04
 #define ATT_PROPERTY_WRITE 0x08
 #define ATT_PROPERTY_NOTIFY 0x10
+#define ATT_PROPERTY_INDICATE 0x20
 #define ATT_PROPERTY_DYNAMIC 0x100
+
+#define ATT_SECURITY_NONE 0
+#define ATT_SECURITY_ENCRYPTED 1
+#define ATT_SECURITY_AUTHENTICATED 2
+
+#define ATT_ERROR_SUCCESS 0x00
+#define ATT_ERROR_INSUFFICIENT_AUTHENTICATION 0x05
+#define ATT_ERROR_INVALID_OFFSET 0x07
+#define ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH 0x0D
+#define ATT_ERROR_UNLIKELY_ERROR 0x0E
+#define ATT_ERROR_INSUFFICIENT_ENCRYPTION 0x0F
+#define ATT_READ_ERROR_CODE_OFFSET 0xfe00u
+
+#define ORG_BLUETOOTH_SERVICE_GENERIC_ACCESS 0x1800
+#define ORG_BLUETOOTH_SERVICE_GENERIC_ATTRIBUTE 0x1801
+#define ORG_BLUETOOTH_CHARACTERISTIC_GAP_DEVICE_NAME 0x2A00
+#define ORG_BLUETOOTH_CHARACTERISTIC_GAP_APPEARANCE 0x2A01
+#define ORG_BLUETOOTH_CHARACTERISTIC_GATT_SERVICE_CHANGED 0x2A05
+#define MAX_ATT_DB_SIZE 1024
+
+typedef struct btstack_context_callback_registration {
+    void (*callback)(void *context);
+    void *context;
+} btstack_context_callback_registration_t;
+
+typedef uint16_t (*att_read_callback_t)(hci_con_handle_t con_handle, uint16_t attribute_handle,
+                                        uint16_t offset, uint8_t *buffer, uint16_t buffer_size);
+typedef int (*att_write_callback_t)(hci_con_handle_t con_handle, uint16_t attribute_handle,
+                                    uint16_t transaction_mode, uint16_t offset,
+                                    uint8_t *buffer, uint16_t buffer_size);
+typedef void (*btstack_packet_handler_t)(uint8_t packet_type, uint16_t channel,
+                                         uint8_t *packet, uint16_t size);
 
 #define BTSTACK_EVENT_STATE 0x60
 #define HCI_EVENT_DISCONNECTION_COMPLETE 0x05
@@ -133,5 +168,47 @@ void gap_scan_response_set_data(uint8_t len, uint8_t *data);
 void gap_advertisements_enable(int enabled);
 void gap_random_address_set(const bd_addr_t addr);
 void gap_discoverable_control(uint8_t enable);
+bool gap_bonded(hci_con_handle_t con_handle);
+uint8_t gap_encryption_key_size(hci_con_handle_t con_handle);
+
+/* ATT DB / ATT server stubs for gattserver.c host tests */
+void att_db_util_init(void);
+uint16_t att_db_util_add_service_uuid16(uint16_t uuid16);
+uint16_t att_db_util_add_service_uuid128(const uint8_t *uuid128);
+uint16_t att_db_util_add_characteristic_uuid16(uint16_t uuid16, uint16_t properties,
+                                               uint8_t read_permission, uint8_t write_permission,
+                                               uint8_t *data, uint16_t data_len);
+uint16_t att_db_util_add_characteristic_uuid128(const uint8_t *uuid128, uint16_t properties,
+                                                uint8_t read_permission, uint8_t write_permission,
+                                                uint8_t *data, uint16_t data_len);
+uint8_t *att_db_util_get_address(void);
+uint16_t att_db_util_get_size(void);
+
+void att_server_init(const uint8_t *db, att_read_callback_t read_cb, att_write_callback_t write_cb);
+void att_server_register_packet_handler(btstack_packet_handler_t handler);
+int  att_server_can_send_packet_now(hci_con_handle_t con_handle);
+uint16_t att_server_get_mtu(hci_con_handle_t con_handle);
+uint8_t att_server_notify(hci_con_handle_t con_handle, uint16_t attribute_handle, const uint8_t *value, uint16_t value_len);
+uint8_t att_server_indicate(hci_con_handle_t con_handle, uint16_t attribute_handle, const uint8_t *value, uint16_t value_len);
+uint8_t att_server_register_can_send_now_callback(btstack_context_callback_registration_t *cb, hci_con_handle_t con_handle);
+uint8_t att_server_request_to_send_notification(btstack_context_callback_registration_t *cb, hci_con_handle_t con_handle);
+uint16_t att_read_callback_handle_blob(const uint8_t *blob, uint16_t blob_size, uint16_t offset, uint8_t *buffer, uint16_t buffer_size);
+
+static inline uint16_t little_endian_read_16(const uint8_t *buf, int pos) {
+    return (uint16_t)(buf[pos] | ((uint16_t)buf[pos + 1] << 8));
+}
+static inline void little_endian_store_16(uint8_t *buf, uint16_t pos, uint16_t val) {
+    buf[pos] = (uint8_t)(val & 0xffu);
+    buf[pos + 1] = (uint8_t)(val >> 8);
+}
+static inline uint16_t att_event_handle_value_indication_complete_get_conn_handle(const uint8_t *p) {
+    return little_endian_read_16(p, 3);
+}
+static inline uint16_t att_event_handle_value_indication_complete_get_attribute_handle(const uint8_t *p) {
+    return little_endian_read_16(p, 5);
+}
+static inline uint8_t att_event_handle_value_indication_complete_get_status(const uint8_t *p) {
+    return p[2];
+}
 
 #endif

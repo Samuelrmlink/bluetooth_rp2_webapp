@@ -49,10 +49,29 @@ config BT_PERIPHERAL
     help
       Advertise a connectable peripheral while the central keeps scanning.
       Default advertising stays off at boot until enabled via bt.discoverable
-      (persisted in cfg/bt.json). Lua and a PEX module can replace the local
-      service list at runtime. One of those services can be MCUmgr SMP, so an
-      image can arrive over BLE as well as UDP 1337. Off in the default image,
-      and the central path is unchanged while it is off.
+      (persisted in cfg/bt.json). System services (such as MCUmgr SMP OTA)
+      and PEX modules can register local GATT services concurrently at runtime.
+
+config BT_PERIPHERAL_SMP
+    bool "MCUmgr OTA over BLE peripheral"
+    default y
+    depends on BT_PERIPHERAL && (OTA || OTA_RP2040)
+    help
+      Allows enabling the MCUmgr SMP GATT service (8d53dc1d-...) as a
+      persistent system peripheral service (toggled independently of BLE
+      discovery mode in Settings -> Bluetooth or via bt.smp).
+
+config BT_GATTS_MAX_SVCS
+    int "Max composable local GATT services"
+    depends on BT_PERIPHERAL
+    default 6
+    range 2 16
+
+config BT_GATTS_MAX_CHARS
+    int "Max composable local GATT characteristics"
+    depends on BT_PERIPHERAL
+    default 12
+    range 2 32
 
 config BT_MAX_LINKS
     int "Concurrent links (all transports)"

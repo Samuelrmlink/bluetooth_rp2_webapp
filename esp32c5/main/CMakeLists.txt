@@ -180,3 +180,8 @@ set(MCUMGR_BLE_TARGETS ${btgw_pex_arch})
 set(PEX_MCUMGR_OUT ${CMAKE_BINARY_DIR}/pex)
 include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/mcumgr_ble/mcumgr_ble.cmake)
 add_dependencies(${COMPONENT_LIB} pex_mcumgr_ble_reloc)
+
+set(BLE_PERIPH_DEMO_TARGETS ${btgw_pex_arch})
+set(PEX_BLE_DEMO_OUT ${CMAKE_BINARY_DIR}/pex)
+include(${CMAKE_CURRENT_LIST_DIR}/../../pex/modules/ble_periph_demo/ble_periph_demo.cmake)
+add_dependencies(${COMPONENT_LIB} pex_ble_periph_demo_reloc)

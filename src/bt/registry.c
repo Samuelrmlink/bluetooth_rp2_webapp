@@ -153,10 +153,11 @@ size_t bt_device_json(const bt_device_t *d, char *dst, size_t cap) {
 
     size_t n = (size_t)snprintf(dst, cap,
         "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"transport\":\"%s\","
-        "\"addr_type\":%u,\"rssi\":%d,\"connectable\":%s,\"connected\":%s",
+        "\"addr_type\":%u,\"rssi\":%d,\"connectable\":%s,\"connected\":%s%s",
         d->addr[0], d->addr[1], d->addr[2], d->addr[3], d->addr[4], d->addr[5],
         bt_transport_name(d->transport), d->addr_type, d->rssi,
-        d->connectable ? "true" : "false", d->connected ? "true" : "false");
+        d->connectable ? "true" : "false", d->connected ? "true" : "false",
+        d->connected ? (d->role ? ",\"role\":\"peripheral\"" : ",\"role\":\"central\"") : "");
 
     if (d->have_name && n + 16 < cap) {
         n += (size_t)snprintf(dst + n, cap - n, ",\"name\":\"%s\"", name_esc);

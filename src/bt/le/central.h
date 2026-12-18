@@ -77,8 +77,10 @@ void le_on_profile_telemetry(const char *topic, const char *json);
  */
 int le_release_radio(const char *why);
 
-/* Open links right now (for measurement; le_radio_busy() is the gate). */
+/* Open links right now (central + peripheral). */
 int le_link_count(void);
+/* Role for addr: 0 = disconnected, 1 = central, 2 = peripheral. */
+int le_role(const uint8_t *addr);
 
 /* Connect by address. addr_type comes from the scan table -- you cannot assume
  * public, and guessing produces a connect that never completes. Returns false

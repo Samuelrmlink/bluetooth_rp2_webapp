@@ -768,6 +768,14 @@ static bool gate_deb_up(const char *w) {
     return false;
 }
 
+bool launch_gate_wifi_up(void) {
+    return s_loaded ? s_wifi_deb.up : wifi_is_up_hw();
+}
+
+bool launch_gate_wg_up(void) {
+    return s_loaded ? s_wg_deb.up : wg_tunnel_active();
+}
+
 /* Start-once gate evaluation. When Wi-Fi STA is active, waits for the
  * configured detection + wifi.up_ms window; when Wi-Fi is off or the boot
  * grace expired without STA joining (e.g. AP-only / USB-only board),

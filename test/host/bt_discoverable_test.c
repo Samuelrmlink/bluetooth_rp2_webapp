@@ -14,6 +14,7 @@
 
 #include <autoconf.h>
 #include <btstack.h>
+#include <pico/time.h>
 #include "api/api.h"
 #include "api/ops.h"
 #include "bt/bt.h"
@@ -102,9 +103,16 @@ void gap_discoverable_control(uint8_t enable) {
 }
 
 /* ---- fake config file store ---- */
-static char g_bt_cfg[256];
+static char g_bt_cfg[512];
 static bool g_bt_cfg_exists;
 static int g_cfg_write_calls;
+
+/* ---- fake clock and launch gates ---- */
+static uint32_t g_now_ms = 1000;
+absolute_time_t get_absolute_time(void) { return g_now_ms; }
+uint32_t to_ms_since_boot(absolute_time_t t) { return t; }
+bool launch_gate_wifi_up(void) { return true; }
+bool launch_gate_wg_up(void) { return false; }
 
 bool cfg_file_read(const char *path, char *buf, size_t cap) {
     if (strcmp(path, "cfg/bt.json") != 0 || !g_bt_cfg_exists) { return false; }
@@ -212,6 +220,8 @@ void le_on_connected(uint16_t h, const uint8_t *a, uint8_t t) { (void)h; (void)a
 void le_on_connect_failed(uint8_t s, const uint8_t *a) { (void)s; (void)a; }
 void le_on_disconnected(uint16_t h, uint8_t r) { (void)h; (void)r; }
 void le_on_incoming(uint16_t h, const uint8_t *a, uint8_t t) { (void)h; (void)a; (void)t; }
+int le_link_count(void) { return 0; }
+int le_role(const uint8_t *a) { (void)a; return 0; }
 gattdb_t *le_db_for(uint16_t h) { (void)h; return NULL; }
 int le_read(const uint8_t *a, uint8_t s, uint8_t c) { (void)a; (void)s; (void)c; return -1; }
 int le_write(const uint8_t *a, uint8_t s, uint8_t c, const uint8_t *v, uint16_t l, bool w, bool p) {
@@ -238,7 +248,11 @@ const char *bond_io_name(void) { return "no_input_no_output"; }
 bool bond_mitm(void) { return false; }
 size_t bond_list_json(char *o, size_t c) { snprintf(o, c, "[]"); return 2; }
 bool bond_forget(const char *a) { (void)a; return false; }
-void gatt_server_init(const char *n) { (void)n; }
+static bool g_smp_on;
+void gatt_server_init(const char *n) { (void)n; g_smp_on = false; }
+const char *gatt_server_get_name(void) { return CONFIG_NET_HOSTNAME; }
+bool gatt_server_set_smp(bool en, const char **e) { (void)e; g_smp_on = en; return true; }
+bool gatt_server_smp_enabled(void) { return g_smp_on; }
 size_t gatt_server_json(char *o, size_t c) { snprintf(o, c, "{}"); return 2; }
 void gatt_server_begin(void) {}
 bool gatt_server_add_service(const char *u, const char **e) { (void)u; (void)e; return true; }
@@ -304,26 +318,34 @@ int main(void) {
     bt_power_on_tick();
     emit_hci_state(HCI_STATE_WORKING);
 
-    /* 1. Default query state */
+    /* 1. Default query state (new boards default to recent_boot 300s when BT_PERIPHERAL=1) */
     call_op("bt.discoverable", "{}");
     CHECK(g_reply_ok, "query bt.discoverable ok");
     CHECK(json_eq_bool(g_reply_buf, "ble_supported", CONFIG_BT_PERIPHERAL ? true : false), "ble_supported matches config");
-    CHECK(json_eq_bool(g_reply_buf, "ble", false), "ble defaults to false");
-    CHECK(json_eq_bool(g_reply_buf, "ble_active", false), "ble_active defaults to false even after HCI_STATE_WORKING");
+#if CONFIG_BT_PERIPHERAL
+    CHECK(json_eq_bool(g_reply_buf, "ble", true), "ble defaults to true (recent_boot 300s)");
+    CHECK(json_eq_bool(g_reply_buf, "ble_active", true), "ble_active starts true in recent_boot window");
+    CHECK(strstr(g_reply_buf, "\"ble_mode\":\"recent_boot\"") != NULL, "ble_mode defaults to recent_boot");
+    CHECK(strstr(g_reply_buf, "\"ble_boot_timeout_s\":300") != NULL, "ble_boot_timeout_s defaults to 300");
+    CHECK(g_adv_enabled == 1 && g_adv_enable_calls == 1, "recent_boot starts BLE adv on boot");
+#else
+    CHECK(json_eq_bool(g_reply_buf, "ble", false), "ble defaults to false when !BT_PERIPHERAL");
+    CHECK(json_eq_bool(g_reply_buf, "ble_active", false), "ble_active defaults to false");
+    CHECK(g_adv_enabled == 0 && g_adv_enable_calls == 0, "no BLE adv started when !BT_PERIPHERAL");
+#endif
     CHECK(json_eq_bool(g_reply_buf, "classic_supported", CONFIG_BT_CLASSIC ? true : false), "classic_supported matches config");
 #if CONFIG_BT_CLASSIC_NAP
     CHECK(json_eq_bool(g_reply_buf, "classic", true), "classic reflects NAP default listen=true");
 #else
     CHECK(json_eq_bool(g_reply_buf, "classic", false), "classic defaults to false without NAP");
 #endif
-    CHECK(g_adv_enabled == 0 && g_adv_enable_calls == 0, "no BLE adv started on boot by default");
 
     /* 2. bt.state includes compact flags */
     call_op("bt.state", "{}");
     CHECK(g_reply_ok, "bt.state ok");
     CHECK(json_eq_bool(g_reply_buf, "ble_peripheral", CONFIG_BT_PERIPHERAL ? true : false), "bt.state ble_peripheral");
 #if CONFIG_BT_PERIPHERAL
-    CHECK(json_eq_bool(g_reply_buf, "ble_discoverable", false), "bt.state ble_discoverable");
+    CHECK(json_eq_bool(g_reply_buf, "ble_discoverable", true), "bt.state ble_discoverable reflects recent_boot");
 #endif
 #if CONFIG_BT_CLASSIC
     CHECK(json_eq_bool(g_reply_buf, "classic_discoverable", CONFIG_BT_CLASSIC_NAP ? true : false), "bt.state classic_discoverable");
@@ -375,7 +397,15 @@ int main(void) {
     /* Re-enabling discoverable after bt_adv_stop resumes default advertising */
     call_op("bt.discoverable", "{\"ble\":true}");
     CHECK(g_reply_ok && bt_adv_is_active() && g_adv_enabled == 1, "ble=true after bt_adv_stop starts default adv");
-    CHECK(g_last_adv_len == 3, "default adv payload restored");
+    CHECK(g_last_adv_len >= 3 && g_last_adv[0] == 2 && g_last_adv[1] == BLUETOOTH_DATA_TYPE_FLAGS, "default adv payload restored");
+
+    /* Separate bt.smp toggle persists independently of ble_discoverable */
+    call_op("bt.smp", "{\"enabled\":true}");
+    CHECK(g_reply_ok && json_eq_bool(g_reply_buf, "enabled", true) && g_smp_on, "bt.smp enabled ok");
+    bt_power_on_tick();
+    CHECK(json_eq_bool(g_bt_cfg, "ble_smp", true), "cfg/bt.json persisted ble_smp=true");
+    call_op("bt.smp", "{\"enabled\":false}");
+    CHECK(g_reply_ok && json_eq_bool(g_reply_buf, "enabled", false) && !g_smp_on, "bt.smp disabled ok");
 
     /* Reboot simulation: persisted ble_discoverable=true starts adv on HCI_STATE_WORKING */
     bt_power_on_tick();

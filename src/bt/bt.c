@@ -368,7 +368,7 @@ static void classic_discoverable_set(bool on) {
 #endif
 
 static bool cfg_save(void) {
-    char j[384];
+    char j[512];
     le_scan_rate_t sr;
     le_scan_rate_get(&sr);
     size_t n = 0;
@@ -386,8 +386,14 @@ static bool cfg_save(void) {
                           (unsigned)sr.conn_interval_ms, (unsigned)sr.conn_window_ms,
                           (unsigned)sr.connect_retries);
 #if CONFIG_BT_PERIPHERAL
-    n += (size_t)snprintf(j + n, sizeof j - n, ",\"ble_discoverable\":%s",
-                          bt_adv_is_discoverable() ? "true" : "false");
+    n += (size_t)snprintf(j + n, sizeof j - n,
+                          ",\"ble_discoverable\":%s,\"ble_disc_mode\":\"%s\","
+                          "\"ble_boot_timeout_s\":%lu,\"ble_adv_interval_ms\":%u,\"ble_smp\":%s",
+                          bt_adv_is_discoverable() ? "true" : "false",
+                          bt_disc_mode_name(bt_adv_get_disc_mode()),
+                          (unsigned long)bt_adv_get_boot_timeout_s(),
+                          (unsigned)bt_adv_get_default_interval_ms(),
+                          gatt_server_smp_enabled() ? "true" : "false");
 #endif
 #if CONFIG_BT_CLASSIC && !CONFIG_BT_CLASSIC_NAP
     n += (size_t)snprintf(j + n, sizeof j - n, ",\"classic_discoverable\":%s",
@@ -457,13 +463,37 @@ static void mtu_load(void) {
 
 static void discoverable_load(void) {
 #if CONFIG_BT_PERIPHERAL || (CONFIG_BT_CLASSIC && !CONFIG_BT_CLASSIC_NAP)
-    char buf[256];
+    char buf[512];
     bool have = cfg_file_read(BT_CFG_PATH, buf, sizeof buf);
 #if CONFIG_BT_PERIPHERAL
-    bool ble = false;
-    if (have && api_json_bool(buf, "ble_discoverable", &ble) && ble) {
-        bt_adv_set_discoverable(true);
-        printf("bt: BLE peripheral discoverable on (cfg/bt.json)\n");
+    if (have) {
+        long iv = 0;
+        if (api_json_int(buf, "ble_boot_timeout_s", &iv) &&
+            iv >= (long)BT_BOOT_TIMEOUT_MIN_S && iv <= (long)BT_BOOT_TIMEOUT_MAX_S) {
+            bt_adv_set_boot_timeout_s((uint32_t)iv);
+        }
+        if (api_json_int(buf, "ble_adv_interval_ms", &iv) &&
+            iv >= (long)BT_ADV_INT_MIN_MS && iv <= (long)BT_ADV_INT_MAX_MS) {
+            bt_adv_set_default_interval_ms((uint16_t)iv);
+        }
+        bool smp = false;
+        if (api_json_bool(buf, "ble_smp", &smp) && smp) {
+            const char *err = NULL;
+            if (gatt_server_set_smp(true, &err)) {
+                printf("bt: system MCUmgr BLE SMP on (cfg/bt.json)\n");
+            }
+        }
+        char mode_s[20];
+        bt_disc_mode_t mode = BT_DISC_NEVER;
+        bool ble = false;
+        if (api_json_str(buf, "ble_disc_mode", mode_s, sizeof mode_s) &&
+            bt_disc_mode_parse(mode_s, &mode)) {
+            bt_adv_set_disc_mode(mode);
+            printf("bt: BLE peripheral discovery mode %s (cfg/bt.json)\n", bt_disc_mode_name(mode));
+        } else if (api_json_bool(buf, "ble_discoverable", &ble) && ble) {
+            bt_adv_set_discoverable(true);
+            printf("bt: BLE peripheral discoverable on (cfg/bt.json)\n");
+        }
     }
 #endif
 #if CONFIG_BT_CLASSIC && !CONFIG_BT_CLASSIC_NAP
@@ -564,6 +594,9 @@ void bt_init(void) {
  */
 void bt_power_on_tick(void) {
     if (s_cfg_dirty && cfg_save()) { s_cfg_dirty = false; }
+#if CONFIG_BT_PERIPHERAL
+    if (s_stack_up) { bt_peripheral_tick(); }
+#endif
     static bool powered;
     /* No BTstack this boot: hci_power_control() would call through a NULL
      * run loop. The radio failing is survivable; faulting over it is not. */
@@ -581,13 +614,15 @@ void bt_power_on_tick(void) {
 
 static void op_bt_state(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
-    char result[256];
+    char result[384];
     bd_addr_t addr;
     gap_local_bd_addr(addr);
     snprintf(result, sizeof(result),
              "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d,\"ble_peripheral\":%s"
 #if CONFIG_BT_PERIPHERAL
-             ",\"ble_discoverable\":%s"
+             ",\"ble_discoverable\":%s,\"ble_disc_mode\":\"%s\",\"ble_active\":%s"
+             ",\"ble_boot_timeout_s\":%lu,\"ble_boot_remaining_s\":%lu"
+             ",\"ble_adv_interval_ms\":%u,\"ble_smp_supported\":%s,\"ble_smp\":%s"
 #endif
 #if CONFIG_BT_CLASSIC
              ",\"classic_discoverable\":%s"
@@ -595,7 +630,19 @@ static void op_bt_state(const char *params, api_reply_fn reply, void *ctx, long 
              "}",
              s_ready ? "true" : "false", bd_addr_to_str(addr), CONFIG_BT_MAX_LINKS,
 #if CONFIG_BT_PERIPHERAL
-             "true", bt_adv_is_discoverable() ? "true" : "false"
+             "true",
+             bt_adv_is_discoverable() ? "true" : "false",
+             bt_disc_mode_name(bt_adv_get_disc_mode()),
+             bt_adv_is_active() ? "true" : "false",
+             (unsigned long)bt_adv_get_boot_timeout_s(),
+             (unsigned long)bt_adv_boot_remaining_s(),
+             (unsigned)bt_adv_get_default_interval_ms(),
+#if CONFIG_BT_PERIPHERAL_SMP
+             "true",
+#else
+             "false",
+#endif
+             gatt_server_smp_enabled() ? "true" : "false"
 #else
              "false"
 #endif
@@ -681,11 +728,17 @@ static void op_bt_scan_rate(const char *params, api_reply_fn reply, void *ctx, l
 static void op_bt_discoverable(const char *params, api_reply_fn reply, void *ctx, long id) {
     bool want_ble = false;
     bool has_ble = params && api_json_bool(params, "ble", &want_ble);
+    char mode_s[20] = "";
+    bool has_mode = params && api_json_str(params, "ble_mode", mode_s, sizeof mode_s);
+    long want_boot_s = 0;
+    bool has_boot_s = params && api_json_int(params, "ble_boot_timeout_s", &want_boot_s);
+    long want_adv_ms = 0;
+    bool has_adv_ms = params && api_json_int(params, "ble_adv_interval_ms", &want_adv_ms);
     bool want_classic = false;
     bool has_classic = params && api_json_bool(params, "classic", &want_classic);
 
 #if !CONFIG_BT_PERIPHERAL
-    if (has_ble) {
+    if (has_ble || has_mode || has_boot_s || has_adv_ms) {
         api_reply_err(reply, ctx, id, "unsupported", "BLE peripheral not enabled in this build");
         return;
     }
@@ -698,10 +751,44 @@ static void op_bt_discoverable(const char *params, api_reply_fn reply, void *ctx
 #endif
 
 #if CONFIG_BT_PERIPHERAL
-    if (has_ble) {
-        bool was = bt_adv_is_discoverable();
+    if (has_boot_s) {
+        if (want_boot_s < (long)BT_BOOT_TIMEOUT_MIN_S || want_boot_s > (long)BT_BOOT_TIMEOUT_MAX_S) {
+            api_reply_err(reply, ctx, id, "invalid", "ble_boot_timeout_s must be 30..86400");
+            return;
+        }
+        if ((uint32_t)want_boot_s != bt_adv_get_boot_timeout_s()) {
+            bt_adv_set_boot_timeout_s((uint32_t)want_boot_s);
+            s_cfg_dirty = true;
+        }
+    }
+    if (has_adv_ms) {
+        if (want_adv_ms < (long)BT_ADV_INT_MIN_MS || want_adv_ms > (long)BT_ADV_INT_MAX_MS) {
+            api_reply_err(reply, ctx, id, "invalid", "ble_adv_interval_ms must be 20..10240");
+            return;
+        }
+        if ((uint16_t)want_adv_ms != bt_adv_get_default_interval_ms()) {
+            bt_adv_set_default_interval_ms((uint16_t)want_adv_ms);
+            s_cfg_dirty = true;
+        }
+    }
+    if (has_mode) {
+        bt_disc_mode_t m;
+        if (!bt_disc_mode_parse(mode_s, &m)) {
+            api_reply_err(reply, ctx, id, "invalid", "ble_mode must be never|always|wifi|wireguard|recent_boot");
+            return;
+        }
+#if !CONFIG_NET_WIREGUARD
+        if (m == BT_DISC_WIREGUARD) {
+            api_reply_err(reply, ctx, id, "unsupported", "WireGuard is not enabled in this build");
+            return;
+        }
+#endif
+        bt_adv_set_disc_mode(m);
+        s_cfg_dirty = true;
+    } else if (has_ble) {
+        bt_disc_mode_t prev = bt_adv_get_disc_mode();
         bt_adv_set_discoverable(want_ble);
-        if (was != want_ble) { s_cfg_dirty = true; }
+        if (bt_adv_get_disc_mode() != prev) { s_cfg_dirty = true; }
     }
 #endif
 #if CONFIG_BT_CLASSIC
@@ -713,10 +800,28 @@ static void op_bt_discoverable(const char *params, api_reply_fn reply, void *ctx
     bool ble_supported = false;
     bool ble = false;
     bool ble_active = false;
+    const char *ble_mode = "never";
+    uint32_t boot_s = 300u;
+    uint32_t boot_rem = 0;
+    uint16_t adv_ms = 100u;
+    bool smp_supported = false;
+    bool smp_on = false;
+    bool wg_supported = false;
+#if CONFIG_NET_WIREGUARD
+    wg_supported = true;
+#endif
 #if CONFIG_BT_PERIPHERAL
     ble_supported = true;
     ble = bt_adv_is_discoverable();
     ble_active = bt_adv_is_active();
+    ble_mode = bt_disc_mode_name(bt_adv_get_disc_mode());
+    boot_s = bt_adv_get_boot_timeout_s();
+    boot_rem = bt_adv_boot_remaining_s();
+    adv_ms = bt_adv_get_default_interval_ms();
+#if CONFIG_BT_PERIPHERAL_SMP
+    smp_supported = true;
+#endif
+    smp_on = gatt_server_smp_enabled();
 #endif
     bool classic_supported = false;
     bool classic = false;
@@ -725,17 +830,52 @@ static void op_bt_discoverable(const char *params, api_reply_fn reply, void *ctx
     classic = classic_discoverable_get();
 #endif
 
-    char r[192];
+    char r[384];
     snprintf(r, sizeof r,
              "{\"ble_supported\":%s,\"ble\":%s,\"ble_active\":%s,"
+             "\"ble_mode\":\"%s\",\"ble_boot_timeout_s\":%lu,\"ble_boot_remaining_s\":%lu,"
+             "\"ble_adv_interval_ms\":%u,\"wireguard_supported\":%s,"
+             "\"ble_smp_supported\":%s,\"ble_smp\":%s,"
              "\"classic_supported\":%s,\"classic\":%s}",
              ble_supported ? "true" : "false",
              ble ? "true" : "false",
              ble_active ? "true" : "false",
+             ble_mode,
+             (unsigned long)boot_s,
+             (unsigned long)boot_rem,
+             (unsigned)adv_ms,
+             wg_supported ? "true" : "false",
+             smp_supported ? "true" : "false",
+             smp_on ? "true" : "false",
              classic_supported ? "true" : "false",
              classic ? "true" : "false");
     api_reply_ok(reply, ctx, id, r);
 }
+
+#if CONFIG_BT_PERIPHERAL
+void op_bt_smp(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool want = false;
+    bool has = params && api_json_bool(params, "enabled", &want);
+    if (has) {
+        const char *err = NULL;
+        if (!gatt_server_set_smp(want, &err)) {
+            api_reply_err(reply, ctx, id, "failed", err ? err : "failed to toggle MCUmgr BLE SMP");
+            return;
+        }
+        bt_adv_refresh();
+        s_cfg_dirty = true;
+    }
+    char r[96];
+    snprintf(r, sizeof r, "{\"supported\":%s,\"enabled\":%s}",
+#if CONFIG_BT_PERIPHERAL_SMP
+             "true",
+#else
+             "false",
+#endif
+             gatt_server_smp_enabled() ? "true" : "false");
+    api_reply_ok(reply, ctx, id, r);
+}
+#endif
 
 /* One scratch buffer, filled and consumed within the call -- core0 is
  * single-threaded and its stack is small. */

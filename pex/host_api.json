@@ -1028,8 +1028,8 @@
       "name": "bt",
       "id": 12,
       "major": 1,
-      "minor": 4,
-      "doc": "Bluetooth LE central, the operations of Lua's bt.*: the scan table, connect, discovered GATT, read/write/subscribe; values, write completions and link changes arrive as events through a listener (from the main loop). pex_gatt_* replaces the local ATT database and pex_adv_* the advertising payload when BT_PERIPHERAL is on; both return PEX_ENOTSUP when it is off. Pairing calls use bond.c and return PEX_ENOTSUP when BT_LE is off",
+      "minor": 5,
+      "doc": "Bluetooth LE central and composable peripheral: scan, connect, discovered GATT, read/write/subscribe, plus multi-owner local GATT services, live updates/notify/indicate, on-demand read callbacks, service-UUID broadcasts, and arbitrary non-connectable beacons. Events arrive via a listener from the main loop.",
       "types": [
         "typedef struct {",
         "    uint8_t addr[6]; uint8_t addr_type; int8_t rssi;",
@@ -1057,7 +1057,41 @@
         "#define PEX_BT_BONDED 23",
         "#define PEX_BT_PAIR_FAIL 24",
         "#define PEX_BT_PASSKEY_DISP 25  /* stack is showing a passkey */",
-        "#define PEX_BT_LOCAL_WRITE 26   /* a peer wrote a local characteristic */",
+        "#define PEX_BT_LOCAL_WRITE 26   /* a peer wrote a local characteristic (ev->chr = logical chr_id) */",
+        "#define PEX_BT_LOCAL_SUB 27     /* a peer changed local CCCD: status = 0 off, 1 notify, 2 indicate */",
+        "#define PEX_BT_LOCAL_IND_DONE 28 /* local indication completed: status = 0 ok, else ATT/HCI error */",
+        "#define PEX_BT_PERIPH_STATE 29  /* BLE peripheral mode changed: status = PEX_BT_PERIPH_* bitmask, data = policy mode name */",
+        "#define PEX_BT_PERIPH_SUPPORTED (1u << 0)",
+        "#define PEX_BT_PERIPH_ENABLED   (1u << 1) /* peripheral policy currently allows advertising/registration */",
+        "#define PEX_BT_PERIPH_ADV       (1u << 2) /* controller is actively advertising */",
+        "#define PEX_BT_PERIPH_SMP       (1u << 3) /* system MCUmgr BLE SMP service is enabled */",
+        "#define PEX_GATT_REJ_NONE        0",
+        "#define PEX_GATT_REJ_UNSUPPORTED 1 /* BLE peripheral not compiled in */",
+        "#define PEX_GATT_REJ_DISABLED    2 /* BLE peripheral mode is off or gated off by policy */",
+        "#define PEX_GATT_REJ_SVC_EXISTS  3 /* service UUID already registered (by system or another module) */",
+        "#define PEX_GATT_REJ_CHR_EXISTS  4 /* characteristic UUID already registered in service */",
+        "#define PEX_GATT_REJ_BUSY        5 /* another module is staging GATT or holds custom ADV */",
+        "#define PEX_GATT_REJ_FULL        6 /* GATT service/characteristic/ATT DB table full */",
+        "#define PEX_GATT_REJ_INVALID     7 /* invalid UUID, flags, empty service, or begin not called */",
+        "#define PEX_GATT_REJ_NOT_READY   8 /* BLE host/controller not synced yet */",
+        "#define PEX_BT_ROLE_NONE 0",
+        "#define PEX_BT_ROLE_CENTRAL 1",
+        "#define PEX_BT_ROLE_PERIPHERAL 2",
+        "#define PEX_GATT_READ_ENC 0x0100",
+        "#define PEX_GATT_WRITE_ENC 0x0200",
+        "#define PEX_GATT_READ_AUTH 0x0400",
+        "#define PEX_GATT_WRITE_AUTH 0x0800",
+        "#define PEX_GATT_READ_BOND 0x1000",
+        "#define PEX_GATT_WRITE_BOND 0x2000",
+        "#define PEX_ADV_CONNECTABLE (1u << 0)",
+        "#define PEX_ADV_AUTO_RESTART (1u << 1)",
+        "#define PEX_ADV_INCLUDE_SMP (1u << 2)",
+        "typedef struct {",
+        "    uint8_t addr[6]; uint16_t offset;",
+        "    int16_t chr; uint16_t max_len;",
+        "    uint8_t *out;",
+        "} pex_gatt_read_t;",
+        "typedef int (*pex_gatt_read_fn)(void *arg, const pex_gatt_read_t *req);",
         "typedef struct {",
         "    uint8_t addr[6]; uint8_t kind; uint8_t pad;",
         "    int16_t chr; int16_t status;",
@@ -1192,7 +1226,7 @@
           "name": "pex_gatt_begin",
           "proto": "int pex_gatt_begin(void)",
           "since": 1,
-          "doc": "start a local ATT database (GAP name is always first). PEX_ENOTSUP when BT_PERIPHERAL is off"
+          "doc": "start staging this module's local GATT services (does not remove system or other modules' services). PEX_ENOTSUP when BT_PERIPHERAL is off"
         },
         {
           "name": "pex_gatt_service",
@@ -1204,13 +1238,13 @@
           "name": "pex_gatt_characteristic",
           "proto": "int pex_gatt_characteristic(const char *uuid, int properties)",
           "since": 1,
-          "doc": "ATT property bits. The MCUmgr SMP UUID is recorded and marked dynamic"
+          "doc": "ATT property bits plus optional PEX_GATT_* security flags. Returns stable logical chr_id >= 0 on success, or negative error"
         },
         {
           "name": "pex_gatt_commit",
           "proto": "int pex_gatt_commit(void)",
           "since": 1,
-          "doc": "install the database. Keeps the read and write callbacks"
+          "doc": "install this module's staged services into the composable local GATT server and notify bonded peers via Service Changed"
         },
         {
           "name": "pex_adv_data",
@@ -1277,6 +1311,90 @@
           "proto": "int pex_gatt_set(const uint8_t *data, uint16_t len)",
           "since": 3,
           "doc": "bytes for the next pex_gatt_characteristic. Empty (len 0) is allowed. PEX_ENOTSUP when BT_PERIPHERAL is off"
+        },
+        {
+          "name": "pex_gatt_name",
+          "proto": "int pex_gatt_name(const char *name)",
+          "since": 5,
+          "doc": "set GAP Device Name (0x2A00). NULL or empty restores board hostname"
+        },
+        {
+          "name": "pex_gatt_update",
+          "proto": "int pex_gatt_update(int chr, const void *data, uint16_t len)",
+          "since": 5,
+          "doc": "update live cached value (0..252 bytes) of local characteristic chr without rebuilding the GATT database"
+        },
+        {
+          "name": "pex_gatt_on_read",
+          "proto": "int pex_gatt_on_read(int chr, pex_gatt_read_fn fn, void *arg)",
+          "since": 5,
+          "doc": "register an optional on-demand read callback for local characteristic chr (fn == NULL reverts to cached value)"
+        },
+        {
+          "name": "pex_gatt_notify",
+          "proto": "int pex_gatt_notify(const uint8_t *addr, int chr, const void *data, uint16_t len)",
+          "since": 5,
+          "doc": "update cached value (when data != NULL) and send ATT Notification to addr (or all subscribed peripheral peers when addr == NULL). Returns peers notified (>= 0), PEX_EAGAIN if TX queue full, or negative error"
+        },
+        {
+          "name": "pex_gatt_indicate",
+          "proto": "int pex_gatt_indicate(const uint8_t *addr, int chr, const void *data, uint16_t len)",
+          "since": 5,
+          "doc": "update cached value (when data != NULL) and send ATT Indication to subscribed peer addr. Completion arrives as PEX_BT_LOCAL_IND_DONE"
+        },
+        {
+          "name": "pex_gatt_subs",
+          "proto": "int pex_gatt_subs(const uint8_t *addr, int chr)",
+          "since": 5,
+          "doc": "CCCD subscription mode for (addr, chr): 0 off, 1 notify, 2 indicate; or active subscriber count when addr == NULL"
+        },
+        {
+          "name": "pex_gatt_advertise_service",
+          "proto": "int pex_gatt_advertise_service(const char *uuid, int enable)",
+          "since": 5,
+          "doc": "request that the peripheral driver include (enable != 0) or remove a 16-bit or 128-bit service UUID in its composable broadcast"
+        },
+        {
+          "name": "pex_gatt_reset",
+          "proto": "int pex_gatt_reset(void)",
+          "since": 5,
+          "doc": "remove this module's local GATT services, advertised service UUIDs, interval override, and custom advertising without affecting system or other modules' services"
+        },
+        {
+          "name": "pex_adv_config",
+          "proto": "int pex_adv_config(uint32_t flags)",
+          "since": 5,
+          "doc": "configure PEX custom advertising: PEX_ADV_CONNECTABLE (clear for non-connectable ADV_NONCONN_IND), PEX_ADV_AUTO_RESTART, PEX_ADV_INCLUDE_SMP"
+        },
+        {
+          "name": "pex_adv_set_interval",
+          "proto": "int pex_adv_set_interval(uint16_t min_ms, uint16_t max_ms)",
+          "since": 5,
+          "doc": "set this module's runtime advertising interval override in ms (20..10240; 0, 0 reverts to Settings default)"
+        },
+        {
+          "name": "pex_adv_beacon",
+          "proto": "int pex_adv_beacon(const uint8_t *data, uint16_t len, uint32_t duration_ms, uint16_t interval_ms)",
+          "since": 5,
+          "doc": "emit an arbitrary non-connectable ADV_NONCONN_IND beacon burst (0..31 B, duration 20..10000 ms, interval 20..1000 ms or 0 for 20 ms) and restore prior advertising afterward"
+        },
+        {
+          "name": "pex_bt_role",
+          "proto": "int pex_bt_role(const uint8_t *addr)",
+          "since": 5,
+          "doc": "return PEX_BT_ROLE_NONE (0), PEX_BT_ROLE_CENTRAL (1), or PEX_BT_ROLE_PERIPHERAL (2) for addr"
+        },
+        {
+          "name": "pex_bt_periph_state",
+          "proto": "int pex_bt_periph_state(void)",
+          "since": 5,
+          "doc": "return current BLE peripheral state bitmask (PEX_BT_PERIPH_SUPPORTED/ENABLED/ADV/SMP), or 0 when peripheral mode is not built"
+        },
+        {
+          "name": "pex_gatt_last_error",
+          "proto": "int pex_gatt_last_error(char *buf, size_t cap)",
+          "since": 5,
+          "doc": "return PEX_GATT_REJ_* code of the last local GATT/peripheral rejection and optionally copy a human-readable explanation into buf"
         }
       ]
     },

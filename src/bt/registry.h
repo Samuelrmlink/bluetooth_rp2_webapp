@@ -60,6 +60,7 @@ typedef struct {
 
     uint32_t last_seen_ms;
     bool     connected;
+    uint8_t  role;                 /* 0 = central/none, 1 = peripheral (incoming) */
     uint16_t con_handle;           /* internal only; never serialised */
 } bt_device_t;
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bondEntries, discoverableView, isUnknownOp } from '../../js/settings/bluetooth.js';
+import { bondEntries, discoverableView, formatDuration, isUnknownOp } from '../../js/settings/bluetooth.js';
 
 test('empty LE slots are not bonded devices', () => {
   const rows = bondEntries([
@@ -120,4 +120,80 @@ test('discoverableView: legacy firmware without bt.discoverable falls back to cl
   const legacyBleOnly = discoverableView(null, null, { classic: false, bnep: false });
   assert.equal(legacyBleOnly.showBle, false);
   assert.equal(legacyBleOnly.showClassic, false);
+});
+
+test('formatDuration formats seconds, minutes, and hours cleanly', () => {
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(45), '45s');
+  assert.equal(formatDuration(120), '2m');
+  assert.equal(formatDuration(305), '5m 5s');
+  assert.equal(formatDuration(3600), '1h');
+  assert.equal(formatDuration(3720), '1h 2m');
+});
+
+test('discoverableView: fine-grained BLE discovery modes and separate MCUmgr BLE toggle', () => {
+  const wifiWait = discoverableView({
+    ble_supported: true, ble: true, ble_active: false,
+    ble_mode: 'wifi', ble_boot_timeout_s: 300, ble_boot_remaining_s: 0,
+    ble_adv_interval_ms: 150, wireguard_supported: false,
+    ble_smp_supported: true, ble_smp: true,
+    classic_supported: false, classic: false,
+  });
+  assert.equal(wifiWait.hasBleMode, true);
+  assert.equal(wifiWait.bleMode, 'wifi');
+  assert.equal(wifiWait.wireguardSupported, false);
+  assert.equal(wifiWait.showBootTimeout, false);
+  assert.equal(wifiWait.showAdvInterval, true);
+  assert.equal(wifiWait.bleAdvIntervalMs, 150);
+  assert.equal(wifiWait.bleStatus, 'waiting for Wi-Fi');
+  assert.equal(wifiWait.showSmp, true);
+  assert.equal(wifiWait.bleSmp, true);
+  assert.equal(wifiWait.smpStatus, 'enabled');
+
+  const wgAdv = discoverableView({
+    ble_supported: true, ble: true, ble_active: true,
+    ble_mode: 'wireguard', ble_boot_timeout_s: 300, ble_boot_remaining_s: 0,
+    ble_adv_interval_ms: 100, wireguard_supported: true,
+    ble_smp_supported: true, ble_smp: false,
+    classic_supported: false, classic: false,
+  });
+  assert.equal(wgAdv.wireguardSupported, true);
+  assert.equal(wgAdv.bleStatus, 'advertising (WireGuard)');
+  assert.equal(wgAdv.bleSmp, false);
+  assert.equal(wgAdv.smpStatus, 'off');
+
+  const bootActive = discoverableView({
+    ble_supported: true, ble: true, ble_active: true,
+    ble_mode: 'recent_boot', ble_boot_timeout_s: 600, ble_boot_remaining_s: 245,
+    ble_adv_interval_ms: 100, wireguard_supported: false,
+    ble_smp_supported: true, ble_smp: true,
+    classic_supported: false, classic: false,
+  });
+  assert.equal(bootActive.showBootTimeout, true);
+  assert.equal(bootActive.bleBootTimeoutS, 600);
+  assert.equal(bootActive.bleBootRemainingLabel, '4m 5s left');
+  assert.equal(bootActive.bleStatus, 'advertising (4m 5s left)');
+  assert.match(bootActive.bleNote, /connects or disconnects/);
+
+  const bootExpired = discoverableView({
+    ble_supported: true, ble: true, ble_active: false,
+    ble_mode: 'recent_boot', ble_boot_timeout_s: 300, ble_boot_remaining_s: 0,
+    ble_adv_interval_ms: 100, wireguard_supported: false,
+    ble_smp_supported: true, ble_smp: false,
+    classic_supported: false, classic: false,
+  });
+  assert.equal(bootExpired.showBootTimeout, true);
+  assert.equal(bootExpired.bleBootRemainingLabel, 'expired');
+  assert.equal(bootExpired.bleStatus, 'boot window expired');
+
+  const smpWhileNever = discoverableView({
+    ble_supported: true, ble: false, ble_active: false,
+    ble_mode: 'never', ble_boot_timeout_s: 300, ble_boot_remaining_s: 0,
+    ble_adv_interval_ms: 100, wireguard_supported: false,
+    ble_smp_supported: true, ble_smp: true,
+    classic_supported: false, classic: false,
+  });
+  assert.equal(smpWhileNever.bleStatus, 'off');
+  assert.equal(smpWhileNever.smpStatus, 'enabled');
+  assert.match(smpWhileNever.smpNote, /BLE discovery is set to Never/);
 });

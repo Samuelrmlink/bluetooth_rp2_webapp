@@ -5,6 +5,7 @@
 #include "autoconf.h"
 #include "bt/le/bond.h"
 #include "bt/le/central.h"
+#include "bt/le/gattserver.h"
 #include "bt/registry.h"
 #include "api/api.h"
 
@@ -74,9 +75,9 @@ const char *bond_policy_name(bond_policy_t p) {
 }
 
 bool bond_set_policy(const char *name) {
-    if (strcmp(name, "never") == 0)     { s_policy = BOND_POLICY_NEVER;     return true; }
-    if (strcmp(name, "on_demand") == 0) { s_policy = BOND_POLICY_ON_DEMAND; return true; }
-    if (strcmp(name, "always") == 0)    { s_policy = BOND_POLICY_ALWAYS;    return true; }
+    if (strcmp(name, "never") == 0)     { s_policy = BOND_POLICY_NEVER;     gatt_server_set_require_bond(false); return true; }
+    if (strcmp(name, "on_demand") == 0) { s_policy = BOND_POLICY_ON_DEMAND; gatt_server_set_require_bond(false); return true; }
+    if (strcmp(name, "always") == 0)    { s_policy = BOND_POLICY_ALWAYS;    gatt_server_set_require_bond(true);  return true; }
     return false;
 }
 
@@ -248,6 +249,7 @@ void bond_init(void) {
     sm_set_secure_connections_only_mode(false);
 #endif
     apply_sm();
+    gatt_server_set_require_bond(s_policy == BOND_POLICY_ALWAYS);
 
     sm_cb.callback = &sm_handler;
     sm_add_event_handler(&sm_cb);

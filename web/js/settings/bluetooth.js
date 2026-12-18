@@ -43,9 +43,27 @@ export class BluetoothSection extends PolledSection {
         <input id="bt-conn-retries" type="number" min="0" max="5" step="1" inputmode="numeric" style="width:60px">
         <button type="button" class="pane-btn bt-scan-save">Save</button></div>
       <div class="dim bt-scan-note" hidden></div>
-      <div class="row bt-ble-disc-row" hidden><label for="bt-ble-disc">BLE peripheral discoverable</label>
-        <input id="bt-ble-disc" type="checkbox"></div>
+      <div class="row bt-ble-disc-row" hidden><label for="bt-ble-mode">BLE discovery</label>
+        <select id="bt-ble-mode">
+          <option value="never">Never</option>
+          <option value="always">Always</option>
+          <option value="wifi">Wi-Fi connected</option>
+          <option value="wireguard">WireGuard connected</option>
+          <option value="recent_boot">Recent boot</option>
+        </select></div>
+      <div class="row bt-ble-boot-row" hidden><label for="bt-ble-boot-s">Recent boot duration</label>
+        <input id="bt-ble-boot-s" type="number" min="30" max="86400" step="30" inputmode="numeric" style="width:82px" title="Seconds after boot (restarts on BLE connect/disconnect)">
+        <span class="dim">s</span>
+        <button type="button" class="pane-btn bt-ble-boot-save">Save</button>
+        <span class="dim bt-ble-boot-rem"></span></div>
+      <div class="row bt-ble-adv-row" hidden><label for="bt-ble-adv-ms">Advertising interval</label>
+        <input id="bt-ble-adv-ms" type="number" min="20" max="10240" step="10" inputmode="numeric" style="width:82px" title="Default BLE advertising interval (ms)">
+        <span class="dim">ms</span>
+        <button type="button" class="pane-btn bt-ble-adv-save">Save</button></div>
       <div class="dim bt-ble-disc-note" hidden></div>
+      <div class="row bt-ble-smp-row" hidden><label for="bt-ble-smp">MCUmgr OTA over BLE</label>
+        <input id="bt-ble-smp" type="checkbox"></div>
+      <div class="dim bt-ble-smp-note" hidden></div>
       <div class="row bt-classic-disc-row" hidden><label for="bt-classic-disc">Bluetooth Classic discoverable</label>
         <input id="bt-classic-disc" type="checkbox"></div>
       <div class="dim bt-classic-disc-note" hidden></div>
@@ -54,17 +72,35 @@ export class BluetoothSection extends PolledSection {
     this._status = d.querySelector('.bt-status');
     this._bonds = d.querySelector('.bt-bonds');
     this._bleDiscRow = d.querySelector('.bt-ble-disc-row');
-    this._bleDisc = d.querySelector('#bt-ble-disc');
+    this._bleMode = d.querySelector('#bt-ble-mode');
+    this._bleModeWgOpt = this._bleMode.querySelector('option[value="wireguard"]');
+    this._bleBootRow = d.querySelector('.bt-ble-boot-row');
+    this._bleBootS = d.querySelector('#bt-ble-boot-s');
+    this._bleBootSave = d.querySelector('.bt-ble-boot-save');
+    this._bleBootRem = d.querySelector('.bt-ble-boot-rem');
+    this._bleAdvRow = d.querySelector('.bt-ble-adv-row');
+    this._bleAdvMs = d.querySelector('#bt-ble-adv-ms');
+    this._bleAdvSave = d.querySelector('.bt-ble-adv-save');
     this._bleDiscNote = d.querySelector('.bt-ble-disc-note');
+    this._bleSmpRow = d.querySelector('.bt-ble-smp-row');
+    this._bleSmp = d.querySelector('#bt-ble-smp');
+    this._bleSmpNote = d.querySelector('.bt-ble-smp-note');
     this._classicDiscRow = d.querySelector('.bt-classic-disc-row');
     this._classicDisc = d.querySelector('#bt-classic-disc');
     this._classicDiscNote = d.querySelector('.bt-classic-disc-note');
     this._classic = false;
     this._bnep = false;
     this._hasDiscoverableOp = null;
+    this._hasBleMode = false;
     this._bleSaving = 0;
+    this._smpSaving = 0;
     this._classicSaving = 0;
-    this._bleDisc.addEventListener('change', () => this._setBleDiscoverable());
+    this._bleMode.addEventListener('change', () => this._setBleMode());
+    this._bleBootSave.addEventListener('click', () => this._saveBootTimeout());
+    this._bleBootS.addEventListener('keydown', (e) => { if (e.key === 'Enter') this._saveBootTimeout(); });
+    this._bleAdvSave.addEventListener('click', () => this._saveAdvInterval());
+    this._bleAdvMs.addEventListener('keydown', (e) => { if (e.key === 'Enter') this._saveAdvInterval(); });
+    this._bleSmp.addEventListener('change', () => this._setBleSmp());
     this._classicDisc.addEventListener('change', () => this._setClassicDiscoverable());
     this._policy = d.querySelector('#bt-policy');
     // The most a connection asks for; the peer's answer decides what each
@@ -115,10 +151,17 @@ export class BluetoothSection extends PolledSection {
     this._classic = t.includes('classic') || t.includes('bnep');
     this._bnep = t.includes('bnep');
     this._hasDiscoverableOp = null;
+    this._hasBleMode = false;
     this._bleDiscRow.hidden = true;
+    this._bleBootRow.hidden = true;
+    this._bleAdvRow.hidden = true;
     this._bleDiscNote.hidden = true;
-    this._bleDisc.checked = false;
+    this._bleMode.value = 'never';
     this._bleDiscNote.textContent = '';
+    this._bleSmpRow.hidden = true;
+    this._bleSmpNote.hidden = true;
+    this._bleSmp.checked = false;
+    this._bleSmpNote.textContent = '';
     this._classicDiscRow.hidden = !this._classic;
     this._classicDiscNote.hidden = !this._classic;
     this._classicDisc.checked = false;
@@ -127,14 +170,51 @@ export class BluetoothSection extends PolledSection {
       : '';
   }
 
-  _applyDiscoverable(disc, nap, { forceBle = false, forceClassic = false } = {}) {
+  _applyDiscoverable(disc, nap, { forceBle = false, forceSmp = false, forceClassic = false } = {}) {
     const view = discoverableView(disc, nap, { classic: this._classic, bnep: this._bnep });
+    this._hasBleMode = view.hasBleMode;
     this._bleDiscRow.hidden = !view.showBle;
     this._bleDiscNote.hidden = !view.showBle;
     this._bleDiscNote.textContent = view.bleNote;
-    if (view.showBle && view.ble !== null && (forceBle || (document.activeElement !== this._bleDisc && !this._bleSaving))) {
-      this._bleDisc.checked = view.ble;
+    if (view.showBle) {
+      if (this._bleModeWgOpt) {
+        this._bleModeWgOpt.hidden = !view.wireguardSupported;
+        this._bleModeWgOpt.disabled = !view.wireguardSupported;
+      }
+      for (const opt of this._bleMode.options) {
+        if (opt.value === 'wifi' || opt.value === 'recent_boot') {
+          opt.hidden = !view.hasBleMode;
+          opt.disabled = !view.hasBleMode;
+        }
+      }
+      if (view.bleMode && (forceBle || (document.activeElement !== this._bleMode && !this._bleSaving))) {
+        this._bleMode.value = view.bleMode;
+      }
+      this._bleBootRow.hidden = !view.showBootTimeout;
+      if (view.showBootTimeout) {
+        if (forceBle || (document.activeElement !== this._bleBootS && !this._bleSaving)) {
+          this._bleBootS.value = String(view.bleBootTimeoutS);
+        }
+        this._bleBootRem.textContent = view.bleBootRemainingLabel;
+      }
+      this._bleAdvRow.hidden = !view.showAdvInterval;
+      if (view.showAdvInterval) {
+        if (forceBle || (document.activeElement !== this._bleAdvMs && !this._bleSaving)) {
+          this._bleAdvMs.value = String(view.bleAdvIntervalMs);
+        }
+      }
+    } else {
+      this._bleBootRow.hidden = true;
+      this._bleAdvRow.hidden = true;
     }
+
+    this._bleSmpRow.hidden = !view.showSmp;
+    this._bleSmpNote.hidden = !view.showSmp;
+    this._bleSmpNote.textContent = view.smpNote;
+    if (view.showSmp && view.bleSmp !== null && (forceSmp || (document.activeElement !== this._bleSmp && !this._smpSaving))) {
+      this._bleSmp.checked = view.bleSmp;
+    }
+
     this._classicDiscRow.hidden = !view.showClassic;
     this._classicDiscNote.hidden = !view.showClassic;
     this._classicDiscNote.textContent = view.classicNote;
@@ -144,20 +224,66 @@ export class BluetoothSection extends PolledSection {
     return view;
   }
 
-  async _setBleDiscoverable() {
-    const want = this._bleDisc.checked;
+  async _setBleMode() {
+    const mode = this._bleMode.value;
     this._bleSaving++;
     try {
-      const r = await this.ws.call('bt.discoverable', { ble: want });
+      const params = this._hasBleMode ? { ble_mode: mode } : { ble: mode !== 'never' };
+      const r = await this.ws.call('bt.discoverable', params);
       if (r && typeof r === 'object') {
         this._hasDiscoverableOp = true;
         this._applyDiscoverable(r, null, { forceBle: true });
       }
     } catch (e) {
       this.app.log('!', e.message);
-      if (this._bleDisc.checked === want) this._bleDisc.checked = !want;
     } finally {
       this._bleSaving--;
+    }
+    this.soon();
+  }
+
+  async _saveBootTimeout() {
+    const secs = Number(this._bleBootS.value);
+    this._bleSaving++;
+    try {
+      const r = await this.ws.call('bt.discoverable', { ble_boot_timeout_s: secs });
+      if (r && typeof r === 'object') {
+        this._applyDiscoverable(r, null, { forceBle: true });
+      }
+    } catch (e) {
+      this.app.log('!', e.message);
+    } finally {
+      this._bleSaving--;
+    }
+    this.soon();
+  }
+
+  async _saveAdvInterval() {
+    const ms = Number(this._bleAdvMs.value);
+    this._bleSaving++;
+    try {
+      const r = await this.ws.call('bt.discoverable', { ble_adv_interval_ms: ms });
+      if (r && typeof r === 'object') {
+        this._applyDiscoverable(r, null, { forceBle: true });
+      }
+    } catch (e) {
+      this.app.log('!', e.message);
+    } finally {
+      this._bleSaving--;
+    }
+    this.soon();
+  }
+
+  async _setBleSmp() {
+    const want = this._bleSmp.checked;
+    this._smpSaving++;
+    try {
+      await this.ws.call('bt.smp', { enabled: want });
+    } catch (e) {
+      this.app.log('!', e.message);
+      if (this._bleSmp.checked === want) this._bleSmp.checked = !want;
+    } finally {
+      this._smpSaving--;
     }
     this.soon();
   }
@@ -300,6 +426,7 @@ export class BluetoothSection extends PolledSection {
       ['Links', st.max_links != null ? `up to ${st.max_links}` : null],
     ];
     if (discView.showBle) statusRows.push(['BLE peripheral', discView.bleStatus]);
+    if (discView.showSmp) statusRows.push(['MCUmgr over BLE', discView.smpStatus]);
     if (discView.showClassic) statusRows.push(['Classic discoverable', discView.classicStatus]);
     kvRows(this._status, statusRows);
     if (document.activeElement !== this._policy && bonds.policy) this._policy.value = bonds.policy;
@@ -352,18 +479,68 @@ export function isUnknownOp(err) {
   return err?.code === 'unknown_op' || /unknown_op|unknown op/i.test(String(err?.message || ''));
 }
 
-// Derive visibility, checkbox state, status label, and helper notes for the
-// separate BLE peripheral and Bluetooth Classic discoverable controls.
+export function formatDuration(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS ? `${m}m ${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM ? `${h}h ${remM}m` : `${h}h`;
+}
+
+// Derive visibility, mode/toggle state, status labels, and helper notes for
+// BLE discovery policy, separate MCUmgr OTA over BLE, and Bluetooth Classic.
 export function discoverableView(disc, nap, caps = {}) {
   const hasOp = !!(disc && typeof disc === 'object');
   const showBle = hasOp && disc.ble_supported === true;
+  const hasBleMode = showBle && typeof disc.ble_mode === 'string';
   const ble = showBle && typeof disc.ble === 'boolean' ? disc.ble : null;
   const bleActive = showBle && typeof disc.ble_active === 'boolean' ? disc.ble_active : null;
+  const bleMode = !showBle
+    ? null
+    : hasBleMode
+      ? disc.ble_mode
+      : (ble ? 'always' : 'never');
+  const wireguardSupported = hasBleMode && disc.wireguard_supported === true;
+  const bleBootTimeoutS = hasBleMode && Number.isFinite(Number(disc.ble_boot_timeout_s))
+    ? Number(disc.ble_boot_timeout_s) : 300;
+  const bleBootRemainingS = hasBleMode && Number.isFinite(Number(disc.ble_boot_remaining_s))
+    ? Number(disc.ble_boot_remaining_s) : 0;
+  const showBootTimeout = hasBleMode && bleMode === 'recent_boot';
+  const bleBootRemainingLabel = !showBootTimeout
+    ? ''
+    : bleBootRemainingS > 0
+      ? `${formatDuration(bleBootRemainingS)} left`
+      : 'expired';
+  const showAdvInterval = hasBleMode && Number.isFinite(Number(disc.ble_adv_interval_ms));
+  const bleAdvIntervalMs = showAdvInterval ? Number(disc.ble_adv_interval_ms) : 100;
 
   let bleStatus = null;
   let bleNote = '';
   if (showBle) {
-    if (ble && bleActive) {
+    if (bleMode === 'wifi') {
+      bleStatus = bleActive ? 'advertising (Wi-Fi)' : 'waiting for Wi-Fi';
+      bleNote = bleActive
+        ? 'Advertising as a BLE peripheral while Wi-Fi is connected. Stops automatically if Wi-Fi drops; outgoing BLE central links and scanning still work.'
+        : 'Wi-Fi connected mode: BLE discovery will turn on automatically once Wi-Fi is up. Outgoing BLE central links and scanning still work.';
+    } else if (bleMode === 'wireguard') {
+      bleStatus = bleActive ? 'advertising (WireGuard)' : 'waiting for WireGuard';
+      bleNote = bleActive
+        ? 'Advertising as a BLE peripheral while WireGuard is connected. Stops automatically if the WireGuard tunnel drops.'
+        : 'WireGuard connected mode: BLE discovery will turn on automatically once the WireGuard tunnel is up.';
+    } else if (bleMode === 'recent_boot') {
+      if (bleActive) {
+        bleStatus = bleBootRemainingS > 0 ? `advertising (${formatDuration(bleBootRemainingS)} left)` : 'advertising';
+        bleNote = `Recent boot mode: advertising for ${formatDuration(bleBootTimeoutS)} after boot. The timer restarts whenever a BLE central connects or disconnects.`;
+      } else {
+        bleStatus = bleBootRemainingS > 0 ? `armed (${formatDuration(bleBootRemainingS)} left)` : 'boot window expired';
+        bleNote = bleBootRemainingS > 0
+          ? `Recent boot mode (idle while link busy). Timer restarts on BLE connect or disconnect.`
+          : `Recent boot window (${formatDuration(bleBootTimeoutS)}) has expired. Reboot or change duration/mode to advertise again; scanning and outgoing BLE connections still work.`;
+      }
+    } else if (ble && bleActive) {
       bleStatus = 'advertising';
       bleNote = 'Advertising as a BLE peripheral: phones and other centrals can discover and connect to this board. When off, scanning and outgoing BLE connections still work normally.';
     } else if (ble && !bleActive) {
@@ -375,6 +552,22 @@ export function discoverableView(disc, nap, caps = {}) {
     } else {
       bleStatus = 'off';
       bleNote = 'Off. When enabled, this board advertises as a BLE peripheral so phones and other centrals can discover and connect to it; when off, scanning and outgoing BLE connections still work normally.';
+    }
+  }
+
+  const showSmp = showBle && disc.ble_smp_supported === true;
+  const bleSmp = showSmp && typeof disc.ble_smp === 'boolean' ? disc.ble_smp : null;
+  let smpStatus = null;
+  let smpNote = '';
+  if (showSmp) {
+    if (bleSmp) {
+      smpStatus = 'enabled';
+      smpNote = bleMode === 'never'
+        ? 'MCUmgr SMP GATT service is registered, but BLE discovery is set to Never — enable BLE discovery above so centrals can connect for BLE OTA.'
+        : 'Exposes the System MCUmgr SMP OTA GATT service (8d53dc1d-...) alongside any PEX services and includes its UUID in BLE broadcasts.';
+    } else {
+      smpStatus = 'off';
+      smpNote = 'Off. Enable independently of BLE discovery to expose the MCUmgr SMP OTA GATT service over BLE.';
     }
   }
 
@@ -405,10 +598,23 @@ export function discoverableView(disc, nap, caps = {}) {
   return {
     hasOp,
     showBle,
+    hasBleMode,
     ble,
     bleActive,
+    bleMode,
+    wireguardSupported,
+    showBootTimeout,
+    bleBootTimeoutS,
+    bleBootRemainingS,
+    bleBootRemainingLabel,
+    showAdvInterval,
+    bleAdvIntervalMs,
     bleStatus,
     bleNote,
+    showSmp,
+    bleSmp,
+    smpStatus,
+    smpNote,
     showClassic,
     classic,
     classicStatus,

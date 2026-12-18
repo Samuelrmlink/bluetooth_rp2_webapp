@@ -20,7 +20,7 @@ int ble_scan_next_dirty(char *dst, size_t cap);
  * pex_host_lock. A link the web opened answers PEX_EBUSY to a module, and a
  * module's link answers PEX_EBUSY here. */
 typedef struct {
-    int up, ready, discovering, web, module, mtu;
+    int up, ready, discovering, web, module, mtu, role;
 } ble_link_view_t;
 int ble_link_view(const uint8_t *addr, ble_link_view_t *v);  /* PEX_ENOENT: no link */
 int ble_link_max(void);
@@ -33,10 +33,36 @@ int ble_gatt_service_json(const uint8_t *addr, int si, char *dst, size_t cap);
 int ble_gatt_resolve(const uint8_t *addr, const char *path); /* "s.k" -> chr index */
 int ble_gatt_where(const uint8_t *addr, int chr, int *si, int *k, char *uuid, size_t ucap);
 
-/* BLE peripheral discoverability (default off until enabled or persisted). */
-void ble_pex_set_discoverable(bool on);
-bool ble_pex_is_discoverable(void);
-bool ble_pex_is_adv_active(void);
+/* BLE peripheral discoverability policy, default adv interval, and System MCUmgr SMP. */
+typedef enum {
+    BLE_DISC_NEVER       = 0,
+    BLE_DISC_ALWAYS      = 1,
+    BLE_DISC_WIFI        = 2,
+    BLE_DISC_WIREGUARD   = 3,
+    BLE_DISC_RECENT_BOOT = 4,
+} ble_disc_mode_t;
+
+#define BLE_BOOT_TIMEOUT_DEF_S   300u
+#define BLE_BOOT_TIMEOUT_MIN_S    30u
+#define BLE_BOOT_TIMEOUT_MAX_S 86400u
+#define BLE_ADV_INT_DEF_MS       100u
+#define BLE_ADV_INT_MIN_MS        20u
+#define BLE_ADV_INT_MAX_MS     10240u
+
+const char     *ble_pex_disc_mode_name(ble_disc_mode_t mode);
+bool            ble_pex_disc_mode_parse(const char *str, ble_disc_mode_t *out);
+void            ble_pex_set_disc_mode(ble_disc_mode_t mode);
+ble_disc_mode_t ble_pex_get_disc_mode(void);
+void            ble_pex_set_boot_timeout_s(uint32_t seconds);
+uint32_t        ble_pex_get_boot_timeout_s(void);
+uint32_t        ble_pex_boot_remaining_s(void);
+void            ble_pex_set_default_adv_interval_ms(uint16_t ms);
+uint16_t        ble_pex_get_default_adv_interval_ms(void);
+void            ble_pex_set_discoverable(bool on);
+bool            ble_pex_is_discoverable(void);
+bool            ble_pex_is_adv_active(void);
+bool            ble_pex_set_smp(bool enable);
+bool            ble_pex_smp_enabled(void);
 
 /* Preferred ATT MTU (23..ceiling) and live per-link MTU request. */
 uint16_t ble_pex_mtu_ceiling(void);
@@ -77,5 +103,9 @@ typedef void (*ble_mtu_cb_t)(const ble_mtu_result_t *res);
 typedef void (*ble_sec_cb_t)(const uint8_t addr[6], int kind, uint32_t value, const char *detail);
 void ble_pex_set_mtu_cb(ble_mtu_cb_t fn);
 void ble_pex_set_sec_cb(ble_sec_cb_t fn);
+int ble_pex_last_conn_rc(void);
+int ble_pex_last_adv_rc(void);
+size_t ble_pex_smp_take(uint8_t *dst, size_t cap, uint16_t *conn_out, uint16_t *handle_out);
+void ble_pex_smp_send_rsp(uint16_t conn, uint16_t handle, const uint8_t *rsp, size_t len);
 
 #endif

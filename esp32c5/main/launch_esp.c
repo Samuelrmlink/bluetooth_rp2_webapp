@@ -751,6 +751,10 @@ static void emit_stopped(const char *name, const char *when, const char *reason)
 
 /* ---- public lifecycle ----------------------------------------------------- */
 
+bool launch_esp_wifi_up(void) {
+    return s_wifi_deb.up;
+}
+
 void launch_esp_init(const launch_esp_ops_t *ops) {
 #if LAUNCH_ESP_USE_LWIP_ICMP
     if (!s_mu) {

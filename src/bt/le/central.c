@@ -24,6 +24,10 @@
 
 #include "bt/bt.h"      /* bt_stack_up(): the loop ticks us even with no BTstack */
 #include "bt/le/central.h"
+#include "bt/le/gattserver.h"
+#if CONFIG_BT_PERIPHERAL
+#include "bt/le/peripheral.h"
+#endif
 #include "bt/registry.h"
 #include "api/api.h"
 #include "net/ws.h"
@@ -665,7 +669,20 @@ int le_link_slot(const char *addr) {
 int le_link_count(void) {
     int n = 0;
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) { if (links[i].active) n++; }
+#if CONFIG_BT_PERIPHERAL
+    for (size_t i = 0; i < bt_registry_count(); i++) {
+        bt_device_t *d = bt_registry_at(i);
+        if (d && d->connected && d->role != 0) { n++; }
+    }
+#endif
     return n;
+}
+
+int le_role(const uint8_t *addr) {
+    if (!addr) { return 0; }
+    bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
+    if (!d || !d->connected) { return 0; }
+    return d->role ? 2 : 1;
 }
 
 int le_release_radio(const char *why) {
@@ -1280,9 +1297,14 @@ void le_on_incoming(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type)
     bt_device_t *d = bt_registry_get(addr, BT_TRANSPORT_LE);
     if (!d) { return; }
     d->connected = true;
+    d->role = 1;
     d->con_handle = con_handle;
     d->addr_type = addr_type;
-    LE_PEX(16, addr, -1, NULL, 0, 0);
+    emit_device_event("dev.connected", addr);
+    LE_PEX(16, addr, -1, NULL, 0, 1);
+#if CONFIG_BT_PERIPHERAL
+    bt_adv_on_periph_connect();
+#endif
 }
 
 void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type) {
@@ -1304,6 +1326,7 @@ void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type
     bt_device_t *d = bt_registry_get(addr, BT_TRANSPORT_LE);
     if (d) {
         d->connected = true;
+        d->role = 0;
         d->con_handle = con_handle;
         d->addr_type = addr_type;
     }
@@ -1342,11 +1365,19 @@ void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
 #endif
         memset(l, 0, sizeof(*l));
     }
+    bool was_periph = (d && d->role != 0);
     if (d) {
         d->connected = false;
+        d->role = 0;
         d->con_handle = 0;
         memcpy(addr, d->addr, BT_ADDR_LEN);
     }
+    gatt_server_on_disconnect(con_handle, addr);
+#if CONFIG_BT_PERIPHERAL
+    if (was_periph) {
+        bt_adv_on_periph_disconnect();
+    }
+#endif
 #if CONFIG_LUA_ENABLE
     /* Drop anything still queued for this device. Without it a reconnect to
      * the same address is handed frames from the previous connection, which a
