@@ -1758,8 +1758,9 @@ bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
     int active = f ? f->active : 1;
     struct ble_gap_disc_params p;
     memset(&p, 0, sizeof p);
-    p.itvl = BLE_GAP_SCAN_FAST_INTERVAL_MIN;
-    p.window = BLE_GAP_SCAN_FAST_WINDOW;
+    /* 30% scan duty (30 ms / 100 ms) so Wi-Fi keeps 70% radio airtime during scans. */
+    p.itvl = 0x00A0;
+    p.window = 0x0030;
     p.passive = active ? 0 : 1;
     p.filter_duplicates = 0;
     int32_t dur = duration_ms == 0 ? BLE_HS_FOREVER : (int32_t)duration_ms;
@@ -1863,8 +1864,9 @@ static int connect_with_type(const uint8_t *addr, uint8_t at, int web) {
     addr_to_le(peer.val, addr);
     struct ble_gap_conn_params cp;
     memset(&cp, 0, sizeof cp);
-    cp.scan_itvl = BLE_GAP_SCAN_FAST_INTERVAL_MIN;
-    cp.scan_window = BLE_GAP_SCAN_FAST_WINDOW;
+    /* 30% connect-scan duty (30 ms / 100 ms) for Wi-Fi coexistence. */
+    cp.scan_itvl = 0x00A0;
+    cp.scan_window = 0x0030;
     cp.itvl_min = BLE_GAP_INITIAL_CONN_ITVL_MIN;
     cp.itvl_max = BLE_GAP_INITIAL_CONN_ITVL_MAX;
     cp.latency = BLE_GAP_INITIAL_CONN_LATENCY;
@@ -1900,7 +1902,11 @@ int pex_bt_disconnect(const uint8_t *addr) {
     if (l->web && pex_self()) return PEX_EBUSY;
     if (l->connecting) {
         int rc = ble_gap_conn_cancel();
-        return rc == 0 || rc == BLE_HS_EALREADY ? PEX_OK : nim_rc(rc);
+        if (rc == 0 || rc == BLE_HS_EALREADY) {
+            link_clear(l);
+            return PEX_OK;
+        }
+        return nim_rc(rc);
     }
     int rc = ble_gap_terminate(l->handle, BLE_ERR_REM_USER_CONN_TERM);
     return rc == 0 || rc == BLE_HS_EALREADY ? PEX_OK : nim_rc(rc);

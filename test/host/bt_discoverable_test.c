@@ -191,6 +191,15 @@ bt_device_t *bt_registry_at(size_t i) { (void)i; return NULL; }
 bt_device_t *bt_registry_by_handle(uint16_t h) { (void)h; return NULL; }
 bt_device_t *bt_registry_by_str(const char *s, bt_transport_t t) { (void)s; (void)t; return NULL; }
 size_t bt_device_json(const bt_device_t *d, char *out, size_t cap) { (void)d; (void)out; (void)cap; return 0; }
+static le_scan_rate_t g_scan_rate = { 100, 30, 150, 30, 2 };
+void le_scan_rate_get(le_scan_rate_t *out) { if (out) { *out = g_scan_rate; } }
+bool le_scan_rate_set(const le_scan_rate_t *in) {
+    if (!in || in->idle_window_ms > in->idle_interval_ms || in->conn_window_ms > in->conn_interval_ms) {
+        return false;
+    }
+    g_scan_rate = *in;
+    return true;
+}
 void le_central_init(void) {}
 bool le_radio_busy(void) { return false; }
 bool le_scanning(void) { return false; }

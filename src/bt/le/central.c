@@ -53,9 +53,42 @@ static btstack_packet_callback_registration_t adv_cb;
 static le_scan_filter_t s_filter;
 static bool s_scanning;
 static uint8_t s_connect_addr[BT_ADDR_LEN];   /* the connect in flight, for its timeout */
+static uint8_t s_connect_addr_type;
 static uint32_t s_scan_until_ms;
 static bool s_connecting;
 static uint32_t s_connect_deadline_ms;
+static uint8_t s_connect_retries;
+
+/* System-wide BLE connect retry & busy-wait queue (cancellable via le_disconnect). */
+#define LE_CONNECT_MAX_RETRIES_CAP 5u
+#define LE_CONNECT_RETRY_DELAY     1000u
+#define LE_CONNECT_BUSY_TIMEOUT    8000u
+
+static le_scan_rate_t s_scan_rate = {
+    .idle_interval_ms = 100u,
+    .idle_window_ms   = 30u,
+    .conn_interval_ms = 150u,
+    .conn_window_ms   = 30u,
+    .connect_retries  = 2u,
+};
+static uint32_t s_scan_rate_gen;
+static uint32_t s_scan_rate_applied;
+
+static uint16_t ms_to_ble_units(uint16_t ms) {
+    uint32_t u = ((uint32_t)ms * 8u + 2u) / 5u; /* ms / 0.625 */
+    if (u < 0x0010u) { u = 0x0010u; }
+    if (u > 0x4000u) { u = 0x4000u; }
+    return (uint16_t)u;
+}
+
+static struct {
+    bool active;
+    bool waiting_busy;
+    uint8_t addr[BT_ADDR_LEN];
+    uint8_t addr_type;
+    uint32_t next_ms;
+    uint32_t busy_deadline_ms;
+} s_conn_req;
 
 /* Per-link live MTU renegotiation state (gatt.mtu). */
 static struct {
@@ -302,10 +335,10 @@ static bool s_scan_active_set;   /* active flag last given to the controller */
 
 enum { SCAN_DUTY_FULL = 1, SCAN_DUTY_LOW = 2 };
 
-/* Scan timing in 0.625 ms units. With no link up the scan has the radio:
- * window = interval. With a link up, a 30 ms window every 150 ms (20%)
- * leaves the connection events, and WiFi, their airtime. */
-#define SCAN_FULL_INTERVAL 0x0030
+/* Scan timing in 0.625 ms units. Cap idle scanning at 30% duty (30 ms window
+ * every 100 ms) so CYW43439 WiFi keeps 70% airtime and HTTP/WS control never
+ * stalls during scans. With a link up, drop to 20% (30 ms every 150 ms). */
+#define SCAN_FULL_INTERVAL 0x00A0
 #define SCAN_FULL_WINDOW   0x0030
 #define SCAN_LOW_INTERVAL  0x00F0
 #define SCAN_LOW_WINDOW    0x0030
@@ -319,7 +352,7 @@ static void scan_radio_off(void) {
 
 /* Bring the radio in line with s_scanning: paused while a link is coming
  * up (or WiFi holds the radio), and at the duty the link count calls for.
- * A change of duty or of the active flag restarts the scan. */
+ * A change of duty, active flag, or scan rate settings restarts the scan. */
 static void scan_apply(void) {
     bool want = s_scanning && !le_bringup_busy();
 #if CONFIG_NET_WIFI
@@ -328,19 +361,42 @@ static void scan_apply(void) {
     if (!want) { scan_radio_off(); return; }
     uint8_t duty = le_link_count() > 0 ? SCAN_DUTY_LOW : SCAN_DUTY_FULL;
     bool active = s_filter.active;
-    if (s_scan_live && duty == s_scan_duty && active == s_scan_active_set) { return; }
+    if (s_scan_live && duty == s_scan_duty && active == s_scan_active_set &&
+        s_scan_rate_applied == s_scan_rate_gen) { return; }
     scan_radio_off();
     /* Active scanning solicits SCAN_RSP, which is where most peripherals put
      * the complete local name. A passive scan often sees no names at all. */
     if (duty == SCAN_DUTY_LOW) {
-        gap_set_scan_parameters(active ? 1 : 0, SCAN_LOW_INTERVAL, SCAN_LOW_WINDOW);
+        gap_set_scan_parameters(active ? 1 : 0,
+                                ms_to_ble_units(s_scan_rate.conn_interval_ms),
+                                ms_to_ble_units(s_scan_rate.conn_window_ms));
     } else {
-        gap_set_scan_parameters(active ? 1 : 0, SCAN_FULL_INTERVAL, SCAN_FULL_WINDOW);
+        gap_set_scan_parameters(active ? 1 : 0,
+                                ms_to_ble_units(s_scan_rate.idle_interval_ms),
+                                ms_to_ble_units(s_scan_rate.idle_window_ms));
     }
     gap_start_scan();
     s_scan_live = true;
     s_scan_duty = duty;
     s_scan_active_set = active;
+    s_scan_rate_applied = s_scan_rate_gen;
+}
+
+void le_scan_rate_get(le_scan_rate_t *out) {
+    if (out) { *out = s_scan_rate; }
+}
+
+bool le_scan_rate_set(const le_scan_rate_t *in) {
+    if (!in) { return false; }
+    if (in->idle_interval_ms < 30u || in->idle_interval_ms > 2000u) { return false; }
+    if (in->idle_window_ms < 10u || in->idle_window_ms > in->idle_interval_ms) { return false; }
+    if (in->conn_interval_ms < 30u || in->conn_interval_ms > 2000u) { return false; }
+    if (in->conn_window_ms < 10u || in->conn_window_ms > in->conn_interval_ms) { return false; }
+    if (in->connect_retries > LE_CONNECT_MAX_RETRIES_CAP) { return false; }
+    s_scan_rate = *in;
+    s_scan_rate_gen++;
+    if (bt_stack_up()) { scan_apply(); }
+    return true;
 }
 
 bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
@@ -386,6 +442,9 @@ struct le_link;
 static void op_pump(struct le_link *l);
 static void op_complete(struct le_link *l, uint8_t att_status);
 
+/* Defined below alongside le_connect(). */
+static void le_connect_start_now(const uint8_t *addr, uint8_t addr_type);
+
 void le_central_tick(void) {
     /* The main loop calls this every pass, including on a boot where the radio
      * failed and BTstack was never initialised. gap_* would then call through
@@ -397,11 +456,36 @@ void le_central_tick(void) {
          * every later connect is refused. */
         gap_connect_cancel();
         s_connecting = false;
+        s_connect_retries = 0;
         char ev[72];
         snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"timeout\"}", bd_addr_to_str(s_connect_addr));
         printf("bt: connect to %s timed out (15 s, no answer)\n", bd_addr_to_str(s_connect_addr));
         api_emit("dev.connect_failed", ev);
         LE_PEX(19, s_connect_addr, -1, NULL, 0, -1);
+    }
+    if (s_conn_req.active) {
+        uint32_t now = now_ms();
+        bool wifi_hold = false;
+#if CONFIG_NET_WIFI
+        wifi_hold = wifi_bt_hold();
+#endif
+        if (s_conn_req.waiting_busy && (int32_t)(now - s_conn_req.busy_deadline_ms) >= 0) {
+            uint8_t a[BT_ADDR_LEN];
+            memcpy(a, s_conn_req.addr, BT_ADDR_LEN);
+            s_conn_req.active = false;
+            s_connect_retries = 0;
+            char ev[80];
+            snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"busy timeout\"}", bd_addr_to_str(a));
+            printf("bt: queued connect to %s timed out waiting for radio\n", bd_addr_to_str(a));
+            api_emit("dev.connect_failed", ev);
+            LE_PEX(19, a, -1, NULL, 0, -1);
+        } else if (!le_bringup_busy() && !wifi_hold && (int32_t)(now - s_conn_req.next_ms) >= 0) {
+            uint8_t a[BT_ADDR_LEN];
+            uint8_t at = s_conn_req.addr_type;
+            memcpy(a, s_conn_req.addr, BT_ADDR_LEN);
+            s_conn_req.active = false;
+            le_connect_start_now(a, at);
+        }
     }
     if (s_mtu_req.active) {
         uint32_t now = now_ms();
@@ -592,9 +676,16 @@ int le_release_radio(const char *why) {
         s_scan_until_ms = 0;
         api_emit("scan.done", "{\"reason\":\"wifi\"}");
     }
+    if (s_conn_req.active) {
+        s_conn_req.active = false;
+        s_connect_retries = 0;
+        api_emit("dev.connect_failed", "{\"reason\":\"wifi\"}");
+        LE_PEX(19, s_conn_req.addr, -1, NULL, 0, -1);
+    }
     if (s_connecting) {
         gap_connect_cancel();
         s_connecting = false;
+        s_connect_retries = 0;
         api_emit("dev.connect_failed", "{\"reason\":\"wifi\"}");
     }
     int n = 0;
@@ -1152,6 +1243,24 @@ static void op_tick(void) {
 void le_on_connect_failed(uint8_t status, const uint8_t *addr) {
     bool was_ours = s_connecting;
     s_connecting = false;
+    /* Retry transient pre-link failures (e.g. 0x3E Failed to Be Established)
+     * automatically unless cancelled or timed out. */
+    if (was_ours &&
+        status != ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER &&
+        status != ERROR_CODE_CONNECTION_TERMINATED_BY_LOCAL_HOST &&
+        s_connect_retries < s_scan_rate.connect_retries) {
+        s_connect_retries++;
+        s_conn_req.active = true;
+        s_conn_req.waiting_busy = false;
+        memcpy(s_conn_req.addr, s_connect_addr, BT_ADDR_LEN);
+        s_conn_req.addr_type = s_connect_addr_type;
+        s_conn_req.next_ms = now_ms() + LE_CONNECT_RETRY_DELAY;
+        printf("bt: connect to %s failed (hci 0x%02x), retrying (%u/%u)\n",
+               bd_addr_to_str(s_connect_addr), status,
+               (unsigned)s_connect_retries, (unsigned)s_scan_rate.connect_retries);
+        return;
+    }
+    s_connect_retries = 0;
     char ev[96];
     snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"hci status 0x%02x\"}", bd_addr_to_str((uint8_t *)addr), status);
     /* a cancel after our own timeout was reported already (le_central_tick) */
@@ -1178,6 +1287,10 @@ void le_on_incoming(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type)
 
 void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type) {
     s_connecting = false;
+    s_connect_retries = 0;
+    if (s_conn_req.active && memcmp(s_conn_req.addr, addr, BT_ADDR_LEN) == 0) {
+        s_conn_req.active = false;
+    }
     le_link_t *l = link_alloc();
     if (!l) {
         printf("bt: no free link slot; disconnecting %s\n", bd_addr_to_str((uint8_t *)addr));
@@ -1269,19 +1382,7 @@ void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
     }
 }
 
-bool le_connect(const uint8_t *addr, uint8_t addr_type) {
-    /* Reachable straight from a script (bt.connect) on a boot with no BTstack. */
-    if (!bt_stack_up()) { return false; }
-    /* One attempt at a time, through GATT discovery. A ready link does not
-     * hold this: the next device (the other slot of the same driver) is
-     * allowed to connect while the first one negotiates. */
-    if (le_bringup_busy()) {
-        return false;
-    }
-#if CONFIG_NET_WIFI
-    /* Hold connects behind WiFi's initial-connection grace, same as scans. */
-    if (wifi_bt_hold()) { return false; }
-#endif
+static void le_connect_start_now(const uint8_t *addr, uint8_t addr_type) {
     /* Scanning and connecting at once is asking the controller to do two
      * things with one radio. Pause the scan: it stays wanted, so a module
      * does not start it again mid-discovery, and the tick resumes it (at the
@@ -1289,19 +1390,73 @@ bool le_connect(const uint8_t *addr, uint8_t addr_type) {
     scan_radio_off();
     s_connecting = true;
     memcpy(s_connect_addr, addr, BT_ADDR_LEN);
+    s_connect_addr_type = addr_type;
     s_connect_deadline_ms = now_ms() + 15000;
-    /* Android's link defaults, which is what the phone apps flash iTi units
-     * with: interval 30-50 ms, latency 0, supervision timeout 5 s. BTstack's
-     * own (10-30 ms, latency 4, 720 ms) dropped an NXP OTAP peer while it
-     * erased flash for an offered image. A peer may still ask for other
-     * values; BTstack accepts any in its default range. */
-    gap_set_connection_parameters(0x0060, 0x0030, 24, 40, 0,
+    /* Use configured idle scan rate during connect too so WiFi stays responsive. */
+    gap_set_connection_parameters(ms_to_ble_units(s_scan_rate.idle_interval_ms),
+                                  ms_to_ble_units(s_scan_rate.idle_window_ms),
+                                  24, 40, 0,
                                   LE_SUPERVISION_TIMEOUT_10MS, 0, 0);
     gap_connect((uint8_t *)addr, (bd_addr_type_t)addr_type);
+}
+
+bool le_connect(const uint8_t *addr, uint8_t addr_type) {
+    /* Reachable straight from a script (bt.connect) on a boot with no BTstack. */
+    if (!bt_stack_up()) { return false; }
+    if (s_connecting && memcmp(s_connect_addr, addr, BT_ADDR_LEN) == 0) {
+        return true;
+    }
+    bool busy = le_bringup_busy();
+#if CONFIG_NET_WIFI
+    if (wifi_bt_hold()) { busy = true; }
+#endif
+    if (busy) {
+        if (s_conn_req.active && memcmp(s_conn_req.addr, addr, BT_ADDR_LEN) != 0) {
+            return false;
+        }
+        s_conn_req.active = true;
+        s_conn_req.waiting_busy = true;
+        memcpy(s_conn_req.addr, addr, BT_ADDR_LEN);
+        s_conn_req.addr_type = addr_type;
+        s_conn_req.next_ms = now_ms();
+        s_conn_req.busy_deadline_ms = now_ms() + LE_CONNECT_BUSY_TIMEOUT;
+        s_connect_retries = 0;
+        return true;
+    }
+    if (s_conn_req.active && memcmp(s_conn_req.addr, addr, BT_ADDR_LEN) == 0) {
+        s_conn_req.active = false;
+    }
+    s_connect_retries = 0;
+    le_connect_start_now(addr, addr_type);
     return true;
 }
 
 bool le_disconnect(const uint8_t *addr) {
+    bool cancelled = false;
+    uint8_t caddr[BT_ADDR_LEN] = { 0 };
+    if (s_conn_req.active && (!addr || memcmp(s_conn_req.addr, addr, BT_ADDR_LEN) == 0)) {
+        memcpy(caddr, s_conn_req.addr, BT_ADDR_LEN);
+        s_conn_req.active = false;
+        s_connect_retries = 0;
+        cancelled = true;
+    }
+    if (s_connecting && (!addr || memcmp(s_connect_addr, addr, BT_ADDR_LEN) == 0)) {
+        memcpy(caddr, s_connect_addr, BT_ADDR_LEN);
+        gap_connect_cancel();
+        s_connecting = false;
+        s_connect_retries = 0;
+        cancelled = true;
+    }
+    if (cancelled) {
+        char ev[80];
+        snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"cancelled\"}", bd_addr_to_str(caddr));
+        printf("bt: connect to %s cancelled\n", bd_addr_to_str(caddr));
+        api_emit("dev.connect_failed", ev);
+        LE_PEX(19, caddr, -1, NULL, 0, -2);
+        scan_apply();
+        return true;
+    }
+    if (!addr) { return false; }
     bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
     if (!d || !d->connected) {
         return false;

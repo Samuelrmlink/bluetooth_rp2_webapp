@@ -29,6 +29,20 @@ export class BluetoothSection extends PolledSection {
         <input id="bt-mtu" type="number" min="23" step="1" inputmode="numeric">
         <button type="button" class="pane-btn bt-mtu-save">Save</button></div>
       <div class="dim bt-mtu-note"></div>
+      <div class="row bt-scan-idle-row" hidden><label for="bt-scan-idle-win">BLE scan (idle)</label>
+        <input id="bt-scan-idle-win" type="number" min="10" max="2000" step="5" inputmode="numeric" style="width:68px" title="Scan window (ms)">
+        <span class="dim">/</span>
+        <input id="bt-scan-idle-int" type="number" min="30" max="2000" step="10" inputmode="numeric" style="width:74px" title="Scan interval (ms)">
+        <span class="dim bt-scan-idle-pct">ms</span></div>
+      <div class="row bt-scan-conn-row" hidden><label for="bt-scan-conn-win">BLE scan (connected)</label>
+        <input id="bt-scan-conn-win" type="number" min="10" max="2000" step="5" inputmode="numeric" style="width:68px" title="Scan window while connected (ms)">
+        <span class="dim">/</span>
+        <input id="bt-scan-conn-int" type="number" min="30" max="2000" step="10" inputmode="numeric" style="width:74px" title="Scan interval while connected (ms)">
+        <span class="dim bt-scan-conn-pct">ms</span></div>
+      <div class="row bt-scan-retry-row" hidden><label for="bt-conn-retries">Connect retries</label>
+        <input id="bt-conn-retries" type="number" min="0" max="5" step="1" inputmode="numeric" style="width:60px">
+        <button type="button" class="pane-btn bt-scan-save">Save</button></div>
+      <div class="dim bt-scan-note" hidden></div>
       <div class="row bt-ble-disc-row" hidden><label for="bt-ble-disc">BLE peripheral discoverable</label>
         <input id="bt-ble-disc" type="checkbox"></div>
       <div class="dim bt-ble-disc-note" hidden></div>
@@ -60,6 +74,23 @@ export class BluetoothSection extends PolledSection {
     this._mtuSave = d.querySelector('.bt-mtu-save');
     this._mtuSave.addEventListener('click', () => this._saveMtu());
     this._mtu.addEventListener('keydown', (e) => { if (e.key === 'Enter') this._saveMtu(); });
+    // System-wide BLE scan rate limits & connect retries (bt.scan_rate).
+    this._scanIdleRow = d.querySelector('.bt-scan-idle-row');
+    this._scanConnRow = d.querySelector('.bt-scan-conn-row');
+    this._scanRetryRow = d.querySelector('.bt-scan-retry-row');
+    this._scanIdleWin = d.querySelector('#bt-scan-idle-win');
+    this._scanIdleInt = d.querySelector('#bt-scan-idle-int');
+    this._scanIdlePct = d.querySelector('.bt-scan-idle-pct');
+    this._scanConnWin = d.querySelector('#bt-scan-conn-win');
+    this._scanConnInt = d.querySelector('#bt-scan-conn-int');
+    this._scanConnPct = d.querySelector('.bt-scan-conn-pct');
+    this._connRetries = d.querySelector('#bt-conn-retries');
+    this._scanSave = d.querySelector('.bt-scan-save');
+    this._scanNote = d.querySelector('.bt-scan-note');
+    this._scanSave.addEventListener('click', () => this._saveScanRate());
+    for (const inp of [this._scanIdleWin, this._scanIdleInt, this._scanConnWin, this._scanConnInt, this._connRetries]) {
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') this._saveScanRate(); });
+    }
     // What the gateway declares when pairing (bond.io, fw 1.89+). The web UI
     // is its display and keyboard: passkeys and comparisons come up as prompts.
     this._io = d.querySelector('#bt-io');
@@ -178,14 +209,33 @@ export class BluetoothSection extends PolledSection {
     this.soon();
   }
 
+  async _saveScanRate() {
+    const params = {
+      idle_window_ms: Number(this._scanIdleWin.value),
+      idle_interval_ms: Number(this._scanIdleInt.value),
+      conn_window_ms: Number(this._scanConnWin.value),
+      conn_interval_ms: Number(this._scanConnInt.value),
+      connect_retries: Number(this._connRetries.value),
+    };
+    try {
+      const r = await this.ws.call('bt.scan_rate', params);
+      this._scanSaid = `Saved: idle ${r.idle_window_ms}/${r.idle_interval_ms} ms (${r.idle_duty_pct}%), connected ${r.conn_window_ms}/${r.conn_interval_ms} ms (${r.conn_duty_pct}%), ${r.connect_retries} retries.`;
+    } catch (e) {
+      this._scanSaid = e.message;
+    }
+    this._scanNote.textContent = this._scanSaid;
+    this.soon();
+  }
+
   async poll() {
     let discErr = null;
-    const [st, bonds, mtu, io, disc] = await Promise.all([
+    const [st, bonds, mtu, io, disc, scanRate] = await Promise.all([
       this.ws.call('bt.state').catch(() => ({})),
       this.ws.call('bond.list').catch(() => ({ bonds: [] })),
       this.ws.call('bt.mtu').catch(() => null),
       this.ws.call('bond.io').catch(() => null),
       this.ws.call('bt.discoverable', {}).catch((e) => { discErr = e; return null; }),
+      this.ws.call('bt.scan_rate', {}).catch(() => null),
     ]);
     if (disc && typeof disc === 'object') {
       this._hasDiscoverableOp = true;
@@ -220,6 +270,29 @@ export class BluetoothSection extends PolledSection {
     } else {
       this._mtu.disabled = true;
       this._mtuNote.textContent = 'This firmware cannot set the MTU (1.84 or later can).';
+    }
+    const scanInputs = [this._scanIdleWin, this._scanIdleInt, this._scanConnWin, this._scanConnInt, this._connRetries];
+    if (scanRate && typeof scanRate === 'object') {
+      this._scanIdleRow.hidden = false;
+      this._scanConnRow.hidden = false;
+      this._scanRetryRow.hidden = false;
+      this._scanNote.hidden = false;
+      if (!scanInputs.includes(document.activeElement)) {
+        this._scanIdleWin.value = String(scanRate.idle_window_ms);
+        this._scanIdleInt.value = String(scanRate.idle_interval_ms);
+        this._scanConnWin.value = String(scanRate.conn_window_ms);
+        this._scanConnInt.value = String(scanRate.conn_interval_ms);
+        this._connRetries.value = String(scanRate.connect_retries);
+      }
+      this._scanIdlePct.textContent = `ms (${scanRate.idle_duty_pct}% duty)`;
+      this._scanConnPct.textContent = `ms (${scanRate.conn_duty_pct}% duty)`;
+      this._scanNote.textContent = this._scanSaid ||
+        'Window / Interval (ms). Lower duty cycle leaves more Wi-Fi airtime on the shared 2.4 GHz radio.';
+    } else {
+      this._scanIdleRow.hidden = true;
+      this._scanConnRow.hidden = true;
+      this._scanRetryRow.hidden = true;
+      this._scanNote.hidden = true;
     }
     const statusRows = [
       ['Radio', st.ready ? 'ready' : 'not ready'],

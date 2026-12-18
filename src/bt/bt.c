@@ -368,14 +368,23 @@ static void classic_discoverable_set(bool on) {
 #endif
 
 static bool cfg_save(void) {
-    char j[256];
+    char j[384];
+    le_scan_rate_t sr;
+    le_scan_rate_get(&sr);
     size_t n = 0;
     n += (size_t)snprintf(j + n, sizeof j - n, "{");
     if (s_mtu_saved) {
         n += (size_t)snprintf(j + n, sizeof j - n, "\"max_mtu\":%u,", (unsigned)s_mtu_saved);
     }
-    n += (size_t)snprintf(j + n, sizeof j - n, "\"io_capability\":\"%s\",\"mitm\":%s",
-                          bond_io_name(), bond_mitm() ? "true" : "false");
+    n += (size_t)snprintf(j + n, sizeof j - n,
+                          "\"io_capability\":\"%s\",\"mitm\":%s,"
+                          "\"scan_idle_interval_ms\":%u,\"scan_idle_window_ms\":%u,"
+                          "\"scan_conn_interval_ms\":%u,\"scan_conn_window_ms\":%u,"
+                          "\"connect_retries\":%u",
+                          bond_io_name(), bond_mitm() ? "true" : "false",
+                          (unsigned)sr.idle_interval_ms, (unsigned)sr.idle_window_ms,
+                          (unsigned)sr.conn_interval_ms, (unsigned)sr.conn_window_ms,
+                          (unsigned)sr.connect_retries);
 #if CONFIG_BT_PERIPHERAL
     n += (size_t)snprintf(j + n, sizeof j - n, ",\"ble_discoverable\":%s",
                           bt_adv_is_discoverable() ? "true" : "false");
@@ -389,6 +398,38 @@ static bool cfg_save(void) {
     if (!cfg_file_write(BT_CFG_PATH, j)) { return false; }
     s_cfg_dirty = false;
     return true;
+}
+
+static void scan_rate_load(void) {
+    char buf[384];
+    if (!cfg_file_read(BT_CFG_PATH, buf, sizeof buf)) { return; }
+    le_scan_rate_t sr;
+    le_scan_rate_get(&sr);
+    bool any = false;
+    long v = 0;
+    if (api_json_int(buf, "scan_idle_interval_ms", &v) && v >= 30 && v <= 2000) {
+        sr.idle_interval_ms = (uint16_t)v; any = true;
+    }
+    if (api_json_int(buf, "scan_idle_window_ms", &v) && v >= 10 && v <= 2000) {
+        sr.idle_window_ms = (uint16_t)v; any = true;
+    }
+    if (api_json_int(buf, "scan_conn_interval_ms", &v) && v >= 30 && v <= 2000) {
+        sr.conn_interval_ms = (uint16_t)v; any = true;
+    }
+    if (api_json_int(buf, "scan_conn_window_ms", &v) && v >= 10 && v <= 2000) {
+        sr.conn_window_ms = (uint16_t)v; any = true;
+    }
+    if (api_json_int(buf, "connect_retries", &v) && v >= 0 && v <= 5) {
+        sr.connect_retries = (uint8_t)v; any = true;
+    }
+    if (sr.idle_window_ms > sr.idle_interval_ms) { sr.idle_window_ms = sr.idle_interval_ms; }
+    if (sr.conn_window_ms > sr.conn_interval_ms) { sr.conn_window_ms = sr.conn_interval_ms; }
+    if (any && le_scan_rate_set(&sr)) {
+        printf("bt: scan rate idle %u/%u ms, conn %u/%u ms, retries %u (cfg/bt.json)\n",
+               (unsigned)sr.idle_window_ms, (unsigned)sr.idle_interval_ms,
+               (unsigned)sr.conn_window_ms, (unsigned)sr.conn_interval_ms,
+               (unsigned)sr.connect_retries);
+    }
 }
 
 /* The pairing half of cfg/bt.json, applied once the SM is up (bond_init). */
@@ -483,6 +524,7 @@ static void op_bt_mtu(const char *params, api_reply_fn reply, void *ctx, long id
 void bt_init(void) {
     l2cap_init();
     mtu_load();
+    scan_rate_load();
     sm_init();
     /* SM configuration belongs to bond.c, which owns the policy. */
     gatt_client_init();
@@ -562,6 +604,78 @@ static void op_bt_state(const char *params, api_reply_fn reply, void *ctx, long 
 #endif
              );
     api_reply_ok(reply, ctx, id, result);
+}
+
+static void op_bt_scan_rate(const char *params, api_reply_fn reply, void *ctx, long id) {
+    le_scan_rate_t sr;
+    le_scan_rate_get(&sr);
+    bool changed = false;
+    long v = 0;
+    if (params) {
+        if (api_json_int(params, "idle_interval_ms", &v)) {
+            if (v < 30 || v > 2000) {
+                api_reply_err(reply, ctx, id, "invalid", "idle_interval_ms must be 30..2000");
+                return;
+            }
+            sr.idle_interval_ms = (uint16_t)v;
+            changed = true;
+        }
+        if (api_json_int(params, "idle_window_ms", &v)) {
+            if (v < 10 || v > 2000) {
+                api_reply_err(reply, ctx, id, "invalid", "idle_window_ms must be 10..2000");
+                return;
+            }
+            sr.idle_window_ms = (uint16_t)v;
+            changed = true;
+        }
+        if (api_json_int(params, "conn_interval_ms", &v)) {
+            if (v < 30 || v > 2000) {
+                api_reply_err(reply, ctx, id, "invalid", "conn_interval_ms must be 30..2000");
+                return;
+            }
+            sr.conn_interval_ms = (uint16_t)v;
+            changed = true;
+        }
+        if (api_json_int(params, "conn_window_ms", &v)) {
+            if (v < 10 || v > 2000) {
+                api_reply_err(reply, ctx, id, "invalid", "conn_window_ms must be 10..2000");
+                return;
+            }
+            sr.conn_window_ms = (uint16_t)v;
+            changed = true;
+        }
+        if (api_json_int(params, "connect_retries", &v)) {
+            if (v < 0 || v > 5) {
+                api_reply_err(reply, ctx, id, "invalid", "connect_retries must be 0..5");
+                return;
+            }
+            sr.connect_retries = (uint8_t)v;
+            changed = true;
+        }
+    }
+    if (changed) {
+        if (sr.idle_window_ms > sr.idle_interval_ms || sr.conn_window_ms > sr.conn_interval_ms) {
+            api_reply_err(reply, ctx, id, "invalid", "scan window cannot exceed scan interval");
+            return;
+        }
+        if (!le_scan_rate_set(&sr)) {
+            api_reply_err(reply, ctx, id, "invalid", "invalid scan rate parameters");
+            return;
+        }
+        s_cfg_dirty = true;
+    }
+    le_scan_rate_get(&sr);
+    unsigned idle_pct = (unsigned)(((uint32_t)sr.idle_window_ms * 100u + sr.idle_interval_ms / 2u) / sr.idle_interval_ms);
+    unsigned conn_pct = (unsigned)(((uint32_t)sr.conn_window_ms * 100u + sr.conn_interval_ms / 2u) / sr.conn_interval_ms);
+    char r[224];
+    snprintf(r, sizeof r,
+             "{\"idle_interval_ms\":%u,\"idle_window_ms\":%u,\"idle_duty_pct\":%u,"
+             "\"conn_interval_ms\":%u,\"conn_window_ms\":%u,\"conn_duty_pct\":%u,"
+             "\"connect_retries\":%u}",
+             (unsigned)sr.idle_interval_ms, (unsigned)sr.idle_window_ms, idle_pct,
+             (unsigned)sr.conn_interval_ms, (unsigned)sr.conn_window_ms, conn_pct,
+             (unsigned)sr.connect_retries);
+    api_reply_ok(reply, ctx, id, r);
 }
 
 static void op_bt_discoverable(const char *params, api_reply_fn reply, void *ctx, long id) {
@@ -774,14 +888,10 @@ static void op_dev_connect(const char *params, api_reply_fn reply, void *ctx, lo
         return;
     }
     /* addr_type comes from the scan record. Assuming public produces a connect
-     * that simply never completes against a random-address peripheral. */
-    if (le_bringup_busy()) {
-        api_reply_err(reply, ctx, id, "busy",
-                      "a connection or its service discovery is still in progress");
-        return;
-    }
+     * that simply never completes against a random-address peripheral.
+     * le_connect() queues behind an in-progress bring-up/WiFi hold automatically. */
     if (!le_connect(d->addr, d->addr_type)) {
-        api_reply_err(reply, ctx, id, "busy", "the radio is not taking connections yet");
+        api_reply_err(reply, ctx, id, "busy", "a connection is already queued or radio unavailable");
         return;
     }
     api_reply_ok(reply, ctx, id, "{\"connecting\":true}");
@@ -1167,6 +1277,7 @@ static const op_def_t bt_ops[] = {
     { "bt.state",        op_bt_state },
     { "bt.discoverable", op_bt_discoverable },
     { "bt.mtu",          op_bt_mtu },
+    { "bt.scan_rate",    op_bt_scan_rate },
     { "scan.start", op_scan_start },
     { "scan.stop",  op_scan_stop },
     { "scan.list",  op_scan_list },
