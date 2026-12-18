@@ -36,6 +36,69 @@
 #endif
 #endif
 
+#if !defined(BTGW_PSRAM_HOST_TEST) && (PICO_RP2040 || !CONFIG_PSRAM)
+
+uint32_t    psram_init(void) { return 0u; }
+void        psram_init_buffer(void *base, size_t size) { (void)base; (void)size; }
+bool        psram_available(void) { return false; }
+uint32_t    psram_size(void) { return 0u; }
+void        psram_stats(psram_stats_t *out) {
+    if (!out) { return; }
+    memset(out, 0, sizeof *out);
+    out->cs_pin = -1;
+}
+size_t      psram_info_json(char *dst, size_t cap) {
+    if (!dst || cap == 0u) { return 0u; }
+    int n = snprintf(dst, cap,
+                     "{\"present\":false,\"cs_pin\":-1,\"size\":0,\"used\":0,"
+                     "\"free\":0,\"largest_free\":0,\"alloc_count\":0,"
+                     "\"cache_count\":0,\"cache_bytes\":0}");
+    if (n < 0) { dst[0] = '\0'; return 0u; }
+    return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+void       *psram_alloc(size_t size, void *owner) { (void)size; (void)owner; return NULL; }
+void        psram_free(void *ptr) { (void)ptr; }
+void        psram_free_owner(void *owner) { (void)owner; }
+int         psram_cache_begin(const char *name, const char *target, uint32_t expected_size, uint32_t flags) {
+    (void)name; (void)target; (void)expected_size; (void)flags;
+    return PSRAM_ENODEV;
+}
+int         psram_cache_write(int handle, const void *src, uint32_t len) {
+    (void)handle; (void)src; (void)len;
+    return PSRAM_ENODEV;
+}
+int         psram_cache_commit(int handle, const uint8_t *expect_sha256) {
+    (void)handle; (void)expect_sha256;
+    return PSRAM_ENODEV;
+}
+void        psram_cache_abort(int handle) { (void)handle; }
+int         psram_cache_stat(const char *name, psram_cache_info_t *out) {
+    (void)name; (void)out;
+    return PSRAM_ENODEV;
+}
+int         psram_cache_find_sha256(const uint8_t sha256[32], psram_cache_info_t *out) {
+    (void)sha256; (void)out;
+    return PSRAM_ENODEV;
+}
+const void *psram_cache_map(const char *name, uint32_t *size_out) {
+    (void)name;
+    if (size_out) { *size_out = 0u; }
+    return NULL;
+}
+int         psram_cache_read(const char *name, uint32_t off, void *dst, uint32_t len) {
+    (void)name; (void)off; (void)dst; (void)len;
+    return PSRAM_ENODEV;
+}
+int         psram_cache_list(uint32_t idx, psram_cache_info_t *out) {
+    (void)idx; (void)out;
+    return PSRAM_ENODEV;
+}
+int         psram_cache_delete(const char *name) { (void)name; return PSRAM_ENODEV; }
+int         psram_cache_clear(bool include_pinned) { (void)include_pinned; return PSRAM_ENODEV; }
+int         psram_cache_pin(const char *name, bool pinned) { (void)name; (void)pinned; return PSRAM_ENODEV; }
+
+#else /* BTGW_PSRAM_HOST_TEST || (!PICO_RP2040 && CONFIG_PSRAM) */
+
 static uint32_t psram_now_ms(void) {
 #ifdef BTGW_PSRAM_HOST_TEST
     static uint32_t s_tick = 1000u;
@@ -773,6 +836,8 @@ int psram_cache_pin(const char *name, bool pinned) {
     else        { s->flags &= ~PSRAM_CACHE_FLAG_PINNED; }
     return PSRAM_OK;
 }
+
+#endif /* !BTGW_PSRAM_HOST_TEST && (PICO_RP2040 || !CONFIG_PSRAM) */
 
 void psram_sha256_hex(const uint8_t sha[32], char out[65]) {
     static const char hx[] = "0123456789abcdef";

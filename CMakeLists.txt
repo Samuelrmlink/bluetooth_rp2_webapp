@@ -495,8 +495,11 @@ if(CONFIG_OTA)
     endif()
     target_compile_definitions(btgw PRIVATE BTGW_VERSION_STR=\"${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}\")
 elseif(CONFIG_OTA_RP2040)
-    # RP2040 dual static slots. Not the RP2350 ROM path above: no partition
-    # table, no QMI translation, no TBYB image flag, no wifi-firmware partition.
+    # RP2040 dual static slots (576 KB each). Compile for size (-Os) so the
+    # full feature set stays comfortably inside the slot ceiling.
+    target_compile_options(btgw PRIVATE -Os)
+    # Not the RP2350 ROM path above: no partition table, no QMI translation,
+    # no TBYB image flag, no wifi-firmware partition.
     if(NOT (BTGW_RP2040_SLOT EQUAL 0 OR BTGW_RP2040_SLOT EQUAL 1))
         message(FATAL_ERROR "BTGW_RP2040_SLOT must be 0 or 1")
     endif()

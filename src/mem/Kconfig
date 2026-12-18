@@ -2,8 +2,8 @@ menu "External PSRAM"
 
 config PSRAM
     bool "External QSPI PSRAM support (RP2350 QMI CS1)"
-    default y if !BOARD_PICO_W
-    default n if BOARD_PICO_W
+    default y if BOARD_WAVESHARE_RP2350B_PLUS_W
+    default n
     help
       Runtime auto-detection of external QSPI PSRAM on the RP2350 QMI
       secondary chip select (XIP_CS1 -> 0x11000000), plus a system-level

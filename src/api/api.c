@@ -302,8 +302,7 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
              sntp_time_valid() ? "true" : "false", (long long)sntp_time_unix(), sntp_time_server());
     char psramj[256];
     psram_info_json(psramj, sizeof psramj);
-    static char result[2304];
-    snprintf(result, sizeof(result),
+    snprintf(scratch, sizeof(scratch),
              "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"uptime_ms\":%lu,"
              "\"watchdog_reboot\":%s,\"safe_mode\":%s,\"radio_wait_max_us\":%lu,"
              "\"radio_wait_max_at_ms\":%lu,\"radio_wait_max_asked_us\":%lu,"
@@ -341,7 +340,7 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
              /* The mounted LittleFS, its migration (fs_migrate.h) and the
               * PEX partition it makes room for. */
              fsj, memj, httpcj, timej, psramj);
-    api_reply_ok(reply, ctx, id, result);
+    api_reply_ok(reply, ctx, id, scratch);
 }
 
 /* sys.secret_put -- write cfg/<name>.json in one call.

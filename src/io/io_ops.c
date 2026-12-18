@@ -44,6 +44,9 @@
 enum { IO_PIN_JSON = 80 };
 static char io_buf[PIN_COUNT * IO_PIN_JSON + 64];
 _Static_assert(sizeof io_buf + 64 <= WS_TX_MAX, "io reply exceeds one websocket frame");
+#if CONFIG_IO_I2C || CONFIG_IO_SPI
+static uint8_t io_bus_tx[256], io_bus_rx[256];
+#endif
 
 static bool pin_arg(const char *p, long *out) {
     return api_json_int(p, "pin", out) && *out >= 0 && *out < PIN_COUNT;
@@ -62,19 +65,18 @@ static bool io_delegate_target(const char *kind, const char *op_name,
 #if CONFIG_PEX
     const char *p = params;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
-    static char fwd[768];
     if (*p == '{') {
         const char *inner = p + 1;
         while (*inner == ' ' || *inner == '\t' || *inner == '\r' || *inner == '\n') { inner++; }
         if (*inner == '}') {
-            snprintf(fwd, sizeof fwd, "{\"kind\":\"%s\",\"op\":\"%s\"}", kind, op_name);
+            snprintf(io_buf, sizeof io_buf, "{\"kind\":\"%s\",\"op\":\"%s\"}", kind, op_name);
         } else {
-            snprintf(fwd, sizeof fwd, "{\"kind\":\"%s\",\"op\":\"%s\",%s", kind, op_name, inner);
+            snprintf(io_buf, sizeof io_buf, "{\"kind\":\"%s\",\"op\":\"%s\",%s", kind, op_name, inner);
         }
     } else {
-        snprintf(fwd, sizeof fwd, "{\"kind\":\"%s\",\"op\":\"%s\"}", kind, op_name);
+        snprintf(io_buf, sizeof io_buf, "{\"kind\":\"%s\",\"op\":\"%s\"}", kind, op_name);
     }
-    if (!pex_gw_dispatch("mcu.io", fwd, reply, ctx, id)) {
+    if (!pex_gw_dispatch("mcu.io", io_buf, reply, ctx, id)) {
         api_reply_err(reply, ctx, id, "not_running",
                       "target I/O requires the mcu_commander PEX module to be running");
     }
@@ -252,24 +254,23 @@ static void op_i2c_xfer(const char *params, api_reply_fn reply, void *ctx, long 
     }
     char hex[256] = "";
     api_json_str(params, "tx", hex, sizeof hex);
-    static uint8_t tx[128], rx[128];
     size_t tx_len = strlen(hex) / 2;
-    if (tx_len > sizeof tx) { tx_len = sizeof tx; }
-    for (size_t i = 0; i < tx_len; i++) { unsigned b = 0; sscanf(hex + i * 2, "%2x", &b); tx[i] = (uint8_t)b; }
+    if (tx_len > 128u) { tx_len = 128u; }
+    for (size_t i = 0; i < tx_len; i++) { unsigned b = 0; sscanf(hex + i * 2, "%2x", &b); io_bus_tx[i] = (uint8_t)b; }
     if (rx_len < 0) { rx_len = 0; }
-    if ((size_t)rx_len > sizeof rx) { rx_len = (long)sizeof rx; }
+    if ((size_t)rx_len > 128u) { rx_len = 128; }
     i2c_setup(bus, sda, scl, hz);
     if (tx_len > 0) {
-        int wr = i2c_write_timeout_us(i2c_of(bus), (uint8_t)addr, tx, tx_len, rx_len > 0, 20000);
+        int wr = i2c_write_timeout_us(i2c_of(bus), (uint8_t)addr, io_bus_tx, tx_len, rx_len > 0, 20000);
         if (wr < 0) { api_reply_err(reply, ctx, id, "i2c_nack", "I2C write failed/NACK"); return; }
     }
     if (rx_len > 0) {
-        int rd = i2c_read_timeout_us(i2c_of(bus), (uint8_t)addr, rx, (size_t)rx_len, false, 20000);
+        int rd = i2c_read_timeout_us(i2c_of(bus), (uint8_t)addr, io_bus_rx, (size_t)rx_len, false, 20000);
         if (rd < 0) { api_reply_err(reply, ctx, id, "i2c_nack", "I2C read failed/NACK"); return; }
     }
     size_t n = (size_t)snprintf(io_buf, sizeof io_buf, "{\"addr\":%ld,\"rx\":\"", addr);
     for (long i = 0; i < rx_len && n + 4 < sizeof io_buf; i++) {
-        n += (size_t)snprintf(io_buf + n, sizeof io_buf - n, "%02x", rx[i]);
+        n += (size_t)snprintf(io_buf + n, sizeof io_buf - n, "%02x", io_bus_rx[i]);
     }
     snprintf(io_buf + n, sizeof io_buf - n, "\"}");
     api_reply_ok(reply, ctx, id, io_buf);
@@ -295,20 +296,19 @@ static void op_spi_xfer(const char *params, api_reply_fn reply, void *ctx, long 
     if (!api_json_str(params, "value", hex, sizeof(hex))) {
         api_reply_err(reply, ctx, id, "bad_request", "need \"value\" as hex"); return;
     }
-    static uint8_t tx[256], rx[256];
     size_t len = strlen(hex) / 2;
-    if (len > sizeof(tx)) { len = sizeof(tx); }
-    for (size_t i = 0; i < len; i++) { unsigned b = 0; sscanf(hex + i * 2, "%2x", &b); tx[i] = (uint8_t)b; }
+    if (len > sizeof(io_bus_tx)) { len = sizeof(io_bus_tx); }
+    for (size_t i = 0; i < len; i++) { unsigned b = 0; sscanf(hex + i * 2, "%2x", &b); io_bus_tx[i] = (uint8_t)b; }
 
     const char *err = "unknown";
     if (!spibus_adhoc_xfer((int)bus, (int)sck, (int)mosi, (int)miso, (int)cs, (uint32_t)hz,
-                           tx, rx, len, &err)) {
+                           io_bus_tx, io_bus_rx, len, &err)) {
         api_reply_err(reply, ctx, id, "reserved", err); return;
     }
 
     size_t n = (size_t)snprintf(io_buf, sizeof(io_buf), "{\"rx\":\"");
     for (size_t i = 0; i < len && n + 4 < sizeof(io_buf); i++) {
-        n += (size_t)snprintf(io_buf + n, sizeof(io_buf) - n, "%02x", rx[i]);
+        n += (size_t)snprintf(io_buf + n, sizeof(io_buf) - n, "%02x", io_bus_rx[i]);
     }
     snprintf(io_buf + n, sizeof(io_buf) - n, "\"}");
     api_reply_ok(reply, ctx, id, io_buf);
