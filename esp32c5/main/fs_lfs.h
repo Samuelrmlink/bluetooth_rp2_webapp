@@ -22,6 +22,7 @@ int fs_write_file(const char *path, const void *src, size_t n);
 int fs_mkdir_p(const char *path);
 int fs_delete(const char *path);
 int fs_rename(const char *from, const char *to);
+int fs_replace(const char *from, const char *to);
 int fs_list_json(const char *dir, char *buf, size_t cap);
 
 typedef void (*fs_walk_fn)(const char *name, bool is_dir, size_t size, void *ctx);

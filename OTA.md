@@ -378,3 +378,173 @@ header carries the chip id.
 
 The image joins a station at boot (default SSID `mcusim`) and listens on
 UDP 1337. It does not include the W5500, WireGuard, or the gateway LAN.
+
+---
+
+## BLE OTA, MCUboot Envelopes (nRF Connect), Delta Updates, and File Management
+
+Both RP2350 and ESP32-C5/C6 expose MCUmgr / SMP over **Bluetooth LE** (GATT
+SMP service `8D53DC1D-1DB7-4CD3-868B-8A527460AA84`, controlled by `ble_smp` and
+the BLE discovery policy) in addition to UDP port 1337.
+
+The firmware accepts **four image formats** seamlessly at upload offset 0:
+
+1. **Legacy raw signed image**: `image.bin || sig(64)` (`*.smp.bin`, works on all firmware versions including older boards).
+2. **MCUboot-wrapped full image**: `MCUboot hdr(32) || image.bin || sig(64) || TLV(SHA256)` — standalone full image for **nRF Connect / Device Manager** (no base image required).
+3. **MCUboot-wrapped `BTGD` delta**: `MCUboot hdr(32) || BTGD delta || TLV(SHA256)` — tiny sparse-extent diff (`COPY` + RLE-0 `PATCH` + `LITERAL`) for **nRF Connect / Device Manager** and `tools/ota_delta.py`.
+4. **Raw `BTGD` delta**: unwrapped `BTGD` stream.
+
+Every image — full or reconstructed delta — is verified against the baked-in
+ECDSA P-256 public key (`src/ota/ota_pubkey.h`) before it becomes bootable.
+
+### Building a full OTA image for nRF Connect (no base image needed)
+
+When you want to update a board from a phone using **nRF Connect** or **nRF
+Connect Device Manager** and do not have the board's currently-installed image
+on hand, build a **standalone full image** wrapped in a standard MCUboot v1
+envelope (`0x96f3b83d` header + `IMAGE_TLV_SHA256` trailer):
+
+```sh
+# Option A: sign and wrap directly with ota_release.py --mcuboot
+# ESP32-C6 / ESP32-C5:
+python3 tools/ota_release.py esp32c5/build-xiao-c6/btgw-esp32c6.bin \
+    --mcuboot --out btgw-c6-1.0.27.mcuboot.bin
+
+# RP2350:
+python3 tools/ota_release.py build-ws-ota/btgw.bin \
+    --mcuboot --out btgw-rp2350-1.390.mcuboot.bin
+
+# Option B: wrap an existing raw .bin or already-signed .smp.bin with ota_delta.py wrap
+python3 tools/ota_delta.py wrap esp32c5/build-xiao-c6/btgw-esp32c6.bin \
+    --version 1.0.27 -o btgw-c6-1.0.27.mcuboot.bin
+```
+
+Both commands also store the canonical signed image in the local cache
+(`~/.cache/btgw/releases/`) so future updates from this version can be delta-patched.
+
+To flash with **nRF Connect / Device Manager** (iOS or Android):
+1. Connect to the board over BLE and open the **DFU / Image** tab.
+2. Select `btgw-*.mcuboot.bin` (either a full `.mcuboot.bin` or a `.delta.bin` below).
+3. Choose **Test and Confirm** (or **Test Only**, then manually confirm after reboot).
+   Unmodified nRF Connect reads the MCUboot version and `IMAGE_TLV_SHA256` hash,
+   uploads the file, arms the inactive slot, resets, and confirms automatically.
+
+> Note: MCUboot-wrapped images require a board already running firmware with
+> MCUboot/delta support. To upgrade an older board that predates MCUboot
+> envelope support, use `tools/ota_delta.py ota` (which detects legacy firmware
+> automatically and falls back to the raw `.smp.bin` format) or `smpmgr --format any`.
+
+### Building an offline delta image for nRF Connect
+
+When you have the board's current image (`old.smp.bin` or `old.bin`), you can
+produce a small MCUboot-wrapped `.delta.bin` (typically **0.02–7%** of the full
+1.5 MB image, cutting BLE transfer time from ~2 minutes to **< 10 seconds**):
+
+```sh
+# ESP32-C5 / ESP32-C6:
+python3 tools/ota_delta.py diff --firmware --version 1.0.27 \
+    old-1.0.26.smp.bin esp32c5/build-xiao-c6/btgw-esp32c6.bin \
+    -o update-26-to-27.delta.bin
+
+# RP2350 (passes --rp2350 so mutable TBYB sector 0 is never referenced as base):
+python3 tools/ota_delta.py diff --firmware --rp2350 --version 1.391 \
+    btgw-1.390.smp.bin build-ws-ota/btgw.bin \
+    -o update-390-to-391.delta.bin
+```
+
+Before erasing the inactive slot, the device verifies `base_sha256` against the
+currently running slot; uploading a delta generated against the wrong base is
+rejected immediately without touching either slot.
+
+### Automated OTA over BLE or UDP (`tools/ota_delta.py ota`)
+
+`tools/ota_delta.py ota` handles caching, delta generation, upload with resume,
+arming, reset, and confirmation in one command. **Delta is the default**; pass
+`--full` to force a full upload:
+
+```sh
+# Over BLE (delta by default if active slot is in ~/.cache/btgw/releases/):
+python3 tools/ota_delta.py ota --ble A0:F2:62:77:F3:92 esp32c5/build-xiao-c6/btgw-esp32c6.bin
+
+# Over UDP (LAN / USB-NCM / WireGuard):
+python3 tools/ota_delta.py ota --ip 192.168.1.205 esp32c5/build-xiao-c6/btgw-esp32c6.bin
+
+# Force a full upload (skips delta generation):
+python3 tools/ota_delta.py ota --ble A0:F2:62:77:F3:92 --full esp32c5/build-xiao-c6/btgw-esp32c6.bin
+
+# Pre-seed the local release cache with an existing image:
+python3 tools/ota_delta.py cache-add old-1.0.26.smp.bin
+```
+
+If the target board runs older firmware that does not implement `delta_info`
+(Group 1, ID 7) or rejects MCUboot/BTGD headers, `ota_delta.py` automatically
+falls back to uploading the raw legacy `image.bin || sig(64)` full image.
+
+### Bidirectional BLE / UDP File Management & Delta File / PEX Upload
+
+MCUmgr Group 8 (`fs_mgmt`) is supported on both RP2 and ESP32 over BLE and UDP,
+with full bidirectional transfer plus directory listing, hashing, deletion, and
+atomic `BTGD` delta patching for LittleFS files and `pex/*.pex` modules:
+
+```sh
+# Browse, inspect, and hash remote files over BLE (or --ip <addr> for UDP):
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 ls
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 ls pex
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 stat pex/ble_periph_demo.c6.pex
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 hash pex/ble_periph_demo.c6.pex --type sha256
+
+# Download a file (also caches it in ~/.cache/btgw/files/ for future delta uploads):
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 get pex/ble_periph_demo.c6.pex ./local.pex
+
+# Upload a regular file (delta by default; skips with 0 B if SHA-256 already matches):
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 put web-dist/pack.json.gz pack.json.gz
+
+# Upload a PEX module (full transfer by default since .pex files are compact;
+# pass --delta to opt in to delta patching for a larger module):
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 put build/pex/my_mod.c6.pex pex/my_mod.c6.pex
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 put --delta build/pex/swd_rp2350.c6.pex pex/swd_rp2350.c6.pex
+
+# Force full file upload on a non-PEX file (skip delta):
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 put --full web-dist/pack.json.gz pack.json.gz
+
+# Delete a remote file or empty directory:
+python3 tools/ota_delta.py fs --ble A0:F2:62:77:F3:92 rm pex/old_mod.c6.pex
+```
+
+Delta file uploads reconstruct into a temporary sibling file, verify
+`SHA-256(output) == new_sha256`, and swap over the destination atomically via
+LittleFS `lfs_rename` — so a dropped BLE link or mismatched base never corrupts
+an existing file or running PEX module.
+
+### BLE-WS (Nordic UART) — Managing PEX Modules & Streaming Data Over BLE
+
+Both RP2 and ESP32-C5/C6 also expose the standard **Nordic UART Service (NUS)**
+(`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`, RX `...0002`, TX `...0003`) carrying
+plain newline-delimited (`\n`) `/ws` JSON-RPC frames (`ble_ws`, enabled by
+default whenever BLE peripheral mode is active; toggleable via
+`bt.discoverable` `{"ble_ws": true|false}`).
+
+Use `tools/wsapi.py --ble <MAC/NAME>` for full PEX management, custom PEX RPCs,
+and live asynchronous `{"evt":...}` event streaming over BLE (no Wi-Fi needed):
+
+```sh
+# Inspect system & PEX state over BLE:
+python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 sys.info
+python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.list
+
+# Load, start, call, stop, and unload PEX modules over BLE:
+python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.load '{"path":"pex/hello.c6.pex"}'
+python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.call '{"name":"hello","fn":"hello_answer"}'
+python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.unload '{"name":"hello"}'
+
+# Call any PEX-registered bus op & stream live async events over NUS TX:
+python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 scan.start '{"duration_ms":3000}' --listen 4
+```
+
+You can also connect with any standard BLE UART app (nRF Connect, Serial
+Bluetooth Terminal, or Web Bluetooth) and send/receive newline-terminated JSON
+frames directly. Periodic 1 Hz `tel.sample` frames are filtered out on BLE to
+save bandwidth while all RPC replies and `pex_bus_emit` / `scan.*` / GATT
+events stream immediately.
+
+

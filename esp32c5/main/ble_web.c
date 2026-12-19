@@ -239,11 +239,13 @@ static int op_state(char *dst, size_t cap) {
     snprintf(dst, cap,
              "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d,"
              "\"ble_peripheral\":true,\"ble_discoverable\":%s,"
-             "\"ble_mode\":\"%s\",\"ble_smp_supported\":true,\"ble_smp\":%s}",
+             "\"ble_mode\":\"%s\",\"ble_smp_supported\":true,\"ble_smp\":%s,"
+             "\"ble_ws_supported\":true,\"ble_ws\":%s}",
              ready ? "true" : "false", a, ble_link_max(),
              ble_pex_is_discoverable() ? "true" : "false",
              ble_pex_disc_mode_name(ble_pex_get_disc_mode()),
-             ble_pex_smp_enabled() ? "true" : "false");
+             ble_pex_smp_enabled() ? "true" : "false",
+             ble_pex_ws_enabled() ? "true" : "false");
     return 0;
 }
 
@@ -257,7 +259,16 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
     ble_disc_mode_t prev_mode = ble_pex_get_disc_mode();
     uint32_t prev_boot = ble_pex_get_boot_timeout_s();
     uint16_t prev_adv = ble_pex_get_default_adv_interval_ms();
+    bool prev_ws = ble_pex_ws_enabled();
     bool dirty = false;
+
+    int want_ws = 0;
+    if (pex_json_bool(frame, "params.ble_ws", &want_ws)) {
+        if (!ble_pex_set_ws(want_ws != 0)) {
+            FAIL("gatt_full", "could not toggle BLE-WS service");
+        }
+        dirty = true;
+    }
 
     int64_t want_boot = 0;
     if (pex_json_int(frame, "params.ble_boot_timeout_s", &want_boot)) {
@@ -296,6 +307,7 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
         ble_pex_set_boot_timeout_s(prev_boot);
         ble_pex_set_default_adv_interval_ms(prev_adv);
         ble_pex_set_disc_mode(prev_mode);
+        ble_pex_set_ws(prev_ws);
         FAIL("fs_error", "could not save cfg/bt.json");
     }
 
@@ -304,6 +316,7 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
              "\"ble_mode\":\"%s\",\"ble_boot_timeout_s\":%lu,\"ble_boot_remaining_s\":%lu,"
              "\"ble_adv_interval_ms\":%u,\"wireguard_supported\":false,"
              "\"ble_smp_supported\":true,\"ble_smp\":%s,"
+             "\"ble_ws_supported\":true,\"ble_ws\":%s,"
              "\"classic_supported\":false,\"classic\":false}",
              ble_pex_is_discoverable() ? "true" : "false",
              ble_pex_is_adv_active() ? "true" : "false",
@@ -311,7 +324,8 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
              (unsigned long)ble_pex_get_boot_timeout_s(),
              (unsigned long)ble_pex_boot_remaining_s(),
              (unsigned)ble_pex_get_default_adv_interval_ms(),
-             ble_pex_smp_enabled() ? "true" : "false");
+             ble_pex_smp_enabled() ? "true" : "false",
+             ble_pex_ws_enabled() ? "true" : "false");
     return 0;
 }
 
@@ -719,6 +733,7 @@ int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const c
                  "\"ble_mode\":\"never\",\"ble_boot_timeout_s\":300,\"ble_boot_remaining_s\":0,"
                  "\"ble_adv_interval_ms\":100,\"wireguard_supported\":false,"
                  "\"ble_smp_supported\":false,\"ble_smp\":false,"
+                 "\"ble_ws_supported\":false,\"ble_ws\":false,"
                  "\"classic_supported\":false,\"classic\":false}");
         return 0;
     }

@@ -210,6 +210,22 @@ int fs_rename(const char *from, const char *to) {
     return err < 0 ? err : 0;
 }
 
+int fs_replace(const char *from, const char *to) {
+    if (!mounted || !path_ok(from) || !path_ok(to)) return LFS_ERR_INVAL;
+    if (strcmp(from, to) == 0) return 0;
+    char parent[140];
+    snprintf(parent, sizeof parent, "%s", to);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = 0;
+        if (fs_mkdir_p(parent) < 0) return LFS_ERR_IO;
+    }
+    fs_lock();
+    int err = lfs_rename(&lfs, from, to);
+    fs_unlock();
+    return err < 0 ? err : 0;
+}
+
 static uint32_t ctz_blocks(uint32_t size) {
     if (!size) return 0;
     uint32_t off = size - 1;

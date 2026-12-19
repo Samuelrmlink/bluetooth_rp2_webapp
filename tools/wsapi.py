@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Minimal WebSocket client for the gateway's JSON API.
+"""Minimal WebSocket / BLE-WS (Nordic UART) client for the gateway's JSON API.
 
-Stdlib only, so it runs anywhere python3 does -- the same reasoning as the
-filesystem API staying on plain HTTP: a CLI client should never need a package
-install to talk to the board.
+Stdlib only over TCP (--host), and uses bleak when --ble is specified.
 
   python3 tools/wsapi.py sys.info
-  python3 tools/wsapi.py scan.start '{"duration_ms":6000}' --listen 8
+  python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.list
+  python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.run '{"name":"ble_periph_demo"}' --listen 5
 """
 import argparse, base64, json, os, socket, struct, sys, time
 
@@ -122,21 +121,150 @@ class WS:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
+NUS_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+NUS_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+
+
+class BLEWS:
+    """Async BLE client for the gateway's NUS-framed JSON-RPC service."""
+
+    def __init__(self, target):
+        self.target = target
+        self._client = None
+        self._rx = None
+        self._tx = None
+        self._chunk = 20
+        self._buf = bytearray()
+        self._lines = None
+        self._disconnected = None
+
+    def _on_disconnect(self, _client):
+        if self._disconnected is not None:
+            self._disconnected.set()
+
+    def _on_notify(self, _sender, data):
+        self._buf.extend(data)
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx < 0:
+                break
+            raw = bytes(self._buf[:idx]).rstrip(b"\r")
+            del self._buf[:idx + 1]
+            if raw and self._lines is not None:
+                self._lines.put_nowait(raw.decode("utf-8", errors="replace"))
+
+    async def connect(self):
+        import asyncio
+        from bleak import BleakClient, BleakScanner
+
+        self._lines = asyncio.Queue()
+        self._disconnected = asyncio.Event()
+        dev = None
+        for _ in range(2):
+            dev = await BleakScanner.find_device_by_address(self.target, timeout=8.0)
+            if dev is None and ":" not in self.target:
+                dev = await BleakScanner.find_device_by_name(self.target, timeout=6.0)
+            if dev is not None:
+                break
+            await asyncio.sleep(1.0)
+        if dev is None:
+            raise RuntimeError("BLE device '%s' not found" % self.target)
+
+        for attempt in range(2):
+            self._disconnected.clear()
+            self._client = BleakClient(dev, disconnected_callback=self._on_disconnect, timeout=15.0)
+            await self._client.connect()
+            self._rx = self._client.services.get_characteristic(NUS_RX_UUID)
+            self._tx = self._client.services.get_characteristic(NUS_TX_UUID)
+            if self._rx is None or self._tx is None:
+                await self.close()
+                raise RuntimeError("Target does not expose NUS BLE-WS service")
+            max_w = getattr(self._rx, "max_write_without_response_size", None)
+            self._chunk = int(max_w) if (max_w and max_w >= 20) else max(20, getattr(self._client, "mtu_size", 23) - 3)
+            await self._client.start_notify(self._tx, self._on_notify)
+            await asyncio.sleep(0.25)
+            if self._client.is_connected and not self._disconnected.is_set():
+                return
+            await self.close()
+            if attempt == 0:
+                await asyncio.sleep(0.8)
+        raise ConnectionError("BLE link dropped immediately after connect")
+
+    async def send(self, obj):
+        if self._client is None or not self._client.is_connected:
+            raise ConnectionError("BLE link not connected")
+        raw = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        for off in range(0, len(raw), self._chunk):
+            await self._client.write_gatt_char(self._rx, raw[off : off + self._chunk], response=False)
+
+    async def recv(self, timeout=8.0):
+        import asyncio
+        try:
+            return await asyncio.wait_for(self._lines.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    async def close(self):
+        if self._client is not None:
+            try:
+                if self._client.is_connected:
+                    await self._client.disconnect()
+            except Exception:
+                pass
+            self._client = None
+
+
+async def _run_ble(a):
+    ws = BLEWS(a.ble)
+    await ws.connect()
+    try:
+        if a.op:
+            await ws.send({"id": 1, "op": a.op, "params": json.loads(a.params)})
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                r = await ws.recv(timeout=max(0.2, deadline - time.time()))
+                if r is None:
+                    break
+                print(r)
+                if r.startswith('{"id":'):
+                    break
+        if a.listen:
+            end = time.time() + a.listen
+            while time.time() < end:
+                line = await ws.recv(timeout=max(0.2, end - time.time()))
+                if line:
+                    print(line)
+    finally:
+        await ws.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("op", nargs="?")
     ap.add_argument("params", nargs="?", default="{}")
     ap.add_argument("--host", default="192.168.8.1")
     ap.add_argument("--port", type=int, default=80)
+    ap.add_argument("--ble", help="connect over BLE Nordic UART (MAC address or name) instead of TCP")
     ap.add_argument("--listen", type=float, default=0, metavar="SECONDS",
                     help="after the reply, print events for this long")
     a = ap.parse_args()
 
+    if a.ble:
+        import asyncio
+        asyncio.run(_run_ble(a))
+        return
+
     ws = WS(a.host, port=a.port)
     if a.op:
         ws.send({"id": 1, "op": a.op, "params": json.loads(a.params)})
-        r = ws.recv(timeout=8)
-        print(r)
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            r = ws.recv(timeout=max(0.2, deadline - time.time()))
+            if r is None:
+                break
+            print(r)
+            if r.startswith('{"id":'):
+                break
     if a.listen:
         end = time.time() + a.listen
         while time.time() < end:

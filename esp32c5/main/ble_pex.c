@@ -175,6 +175,8 @@ bool ble_pex_is_discoverable(void) { return false; }
 bool ble_pex_is_adv_active(void) { return false; }
 bool ble_pex_set_smp(bool enable) { (void)enable; return false; }
 bool ble_pex_smp_enabled(void) { return false; }
+bool ble_pex_set_ws(bool enable) { (void)enable; return false; }
+bool ble_pex_ws_enabled(void) { return false; }
 uint16_t ble_pex_mtu_ceiling(void) { return 23; }
 uint16_t ble_pex_mtu_get(void) { return 23; }
 uint16_t ble_pex_mtu_saved(void) { return 23; }
@@ -202,6 +204,16 @@ size_t ble_pex_smp_take(uint8_t *dst, size_t cap, uint16_t *conn_out, uint16_t *
 void ble_pex_smp_send_rsp(uint16_t conn, uint16_t handle, const uint8_t *rsp, size_t len) {
     (void)conn; (void)handle; (void)rsp; (void)len;
 }
+size_t ble_pex_ws_take(char *dst, size_t cap, uint16_t *conn_out) {
+    (void)dst; (void)cap; (void)conn_out; return 0;
+}
+void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len) {
+    (void)conn; (void)line; (void)len;
+}
+void ble_pex_ws_broadcast_line(const char *line, size_t len) {
+    (void)line; (void)len;
+}
+bool ble_pex_ws_has_subs(void) { return false; }
 
 #else
 
@@ -258,8 +270,8 @@ static const char *TAG = "ble";
 #define SVC_MAX   CONFIG_BTGW_BLE_GATTS_SERVICES
 #define CHR_MAX   CONFIG_BTGW_BLE_GATTS_CHARS
 /* +1 dedicated service & characteristic slot for System MCUmgr SMP over BLE. */
-#define GATTS_SVCS   (SVC_MAX + 1)
-#define GATTS_CHRS   (SVC_MAX * CHR_MAX + 1)
+#define GATTS_SVCS   (SVC_MAX + 2)
+#define GATTS_CHRS   (SVC_MAX * CHR_MAX + 3)
 #define GATT_VAL  244
 #define ADV_SVC_MAX  6
 #define ADV_ROTATE_MS 1500u
@@ -269,6 +281,7 @@ static const char *TAG = "ble";
 #define ADV_DEF_MAX 0x00F0
 #define GATTS_OWNER_HOST ((void *)(uintptr_t)1)
 #define GATTS_OWNER_SMP  ((void *)(uintptr_t)2)
+#define GATTS_OWNER_WS   ((void *)(uintptr_t)3)
 #define BT_CFG_PATH "cfg/bt.json"
 #define BLE_MTU_MIN 23
 #if defined(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU)
@@ -533,6 +546,7 @@ typedef struct {
     ble_uuid_any_t uuid;
     uint32_t flags;
     uint8_t smp;
+    uint8_t ws_role; /* 1 = NUS RX, 2 = NUS TX */
     uint16_t val_handle;
     uint16_t vlen;
     uint8_t val[GATT_VAL];
@@ -547,6 +561,9 @@ static gatts_chr_t s_gchrs[GATTS_CHRS];
 static int s_next_chr_id;
 static bool s_smp_enabled;
 static bool s_smp_svc_live;
+static bool s_ws_enabled = true;
+static bool s_ws_svc_live;
+static int  s_ws_tx_slot = -1;
 
 static SemaphoreHandle_t s_read_sem;
 static struct {
@@ -575,8 +592,21 @@ static struct {
     uint8_t rx[SMP_BUF];
 } s_smp;
 
+#define BLE_WS_RX_BUF 1536
+static struct {
+    int ready;
+    uint16_t conn;
+    uint16_t rx_len;
+    uint32_t rx_ms;
+    char rx[BLE_WS_RX_BUF];
+} s_ws;
+
 static const char SMP_SVC[] = "8d53dc1d-1db7-4cd3-868b-8a527460aa84";
 static const char SMP_CHR[] = "da2e7828-fbce-4e01-ae9e-261174997c48";
+/* Standard Nordic UART Service (NUS) carrying newline-delimited /ws JSON. */
+static const char NUS_SVC[] = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+static const char NUS_RX[]  = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+static const char NUS_TX[]  = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 /* 8d53dc1d-1db7-4cd3-868b-8a527460aa84 in little-endian ADV wire order. */
 static const uint8_t SMP_UUID128_LE[16] = {
     0x84, 0xaa, 0x60, 0x74, 0x52, 0x8a, 0x8b, 0x86,
@@ -1184,6 +1214,7 @@ static void adv_on_periph_disconnect(void);
 static void gatts_on_disconnect(const uint8_t addr[6], int link_idx);
 static int  gatts_find_chr_by_handle(uint16_t handle);
 static int  gatts_apply_smp(bool enable);
+static int  gatts_apply_ws(bool enable);
 static int  adv_eval(bool force);
 
 static void after_connect(link_t *l) {
@@ -1252,6 +1283,17 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
             addr_from_le(pl->addr, desc.peer_id_addr.val);
             pl->addr_type = desc.peer_id_addr.type;
             adv_on_periph_connect();
+            {
+                struct ble_gap_upd_params uparams = {
+                    .itvl_min = 12,
+                    .itvl_max = 24,
+                    .latency = 0,
+                    .supervision_timeout = 400,
+                    .min_ce_len = 0,
+                    .max_ce_len = 0,
+                };
+                ble_gap_update_params(ev->connect.conn_handle, &uparams);
+            }
             emit(pl->addr, PEX_BT_LINK_UP, -1, NULL, 0, 1);
             return 0;
         }
@@ -1316,14 +1358,16 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         if (slot < 0) return 0;
         uint8_t mode = ev->subscribe.cur_indicate ? 2 : (ev->subscribe.cur_notify ? 1 : 0);
         int chr_id = -1;
+        int is_sys = 0;
         taskENTER_CRITICAL(&s_mux);
         if (s_gchrs[slot].used) {
             s_gchrs[slot].subs[li] = mode;
             if (mode != 2) s_gchrs[slot].ind_busy[li] = 0;
             chr_id = s_gchrs[slot].id;
+            is_sys = (s_gchrs[slot].smp || s_gchrs[slot].ws_role) ? 1 : 0;
         }
         taskEXIT_CRITICAL(&s_mux);
-        if (chr_id >= 0) emit(l->addr, PEX_BT_LOCAL_SUB, chr_id, NULL, 0, (int)mode);
+        if (chr_id >= 0 && !is_sys) emit(l->addr, PEX_BT_LOCAL_SUB, chr_id, NULL, 0, (int)mode);
         return 0;
     }
     case BLE_GAP_EVENT_NOTIFY_TX: {
@@ -1804,6 +1848,9 @@ static void on_sync(void) {
     if (s_smp_enabled && !s_smp_svc_live) {
         gatts_apply_smp(true);
     }
+    if (s_ws_enabled && !s_ws_svc_live) {
+        gatts_apply_ws(true);
+    }
     s_adv_dirty = true;
     adv_eval(true);
 }
@@ -2019,6 +2066,7 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
 
     int is_smp = 0;
+    int ws_role = 0;
     int chr_id = -1;
     uint16_t vh = 0;
     taskENTER_CRITICAL(&s_mux);
@@ -2027,9 +2075,39 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
         return BLE_ATT_ERR_UNLIKELY;
     }
     is_smp = s_gchrs[slot].smp;
+    ws_role = s_gchrs[slot].ws_role;
     chr_id = s_gchrs[slot].id;
     vh = s_gchrs[slot].val_handle;
-    if (!is_smp) {
+    if (ws_role == 1) {
+        if (s_ws.ready) {
+            taskEXIT_CRITICAL(&s_mux);
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+        uint32_t now = pex_port_ms();
+        if (s_ws.rx_len > 0 && (s_ws.conn != conn || (uint32_t)(now - s_ws.rx_ms) > 5000u)) {
+            s_ws.rx_len = 0;
+        }
+        s_ws.conn = conn;
+        s_ws.rx_ms = now;
+        for (uint16_t k = 0; k < n; k++) {
+            char ch = (char)buf[k];
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                if (s_ws.rx_len > 0) {
+                    s_ws.rx[s_ws.rx_len] = 0;
+                    s_ws.ready = 1;
+                    break;
+                }
+                continue;
+            }
+            if ((size_t)s_ws.rx_len + 1u >= sizeof(s_ws.rx)) {
+                s_ws.rx_len = 0;
+                taskEXIT_CRITICAL(&s_mux);
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            s_ws.rx[s_ws.rx_len++] = ch;
+        }
+    } else if (!is_smp) {
         if (n > GATT_VAL) {
             taskEXIT_CRITICAL(&s_mux);
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -2076,7 +2154,7 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
     }
     taskEXIT_CRITICAL(&s_mux);
 
-    if (!is_smp) {
+    if (!is_smp && !ws_role) {
         link_t *l = link_by_handle(conn);
         uint8_t addr[6];
         memset(addr, 0, sizeof addr);
@@ -2096,7 +2174,7 @@ static void reserve_gatt(void) {
     memset(cd, 0, sizeof cd);
     for (int i = 0; i < GATTS_SVCS; i++) {
         su[i] = (ble_uuid16_t)BLE_UUID16_INIT((uint16_t)(0xFFF0 + i));
-        int nc = (i == SVC_MAX) ? 1 : CHR_MAX;
+        int nc = (i == SVC_MAX) ? 1 : (i == SVC_MAX + 1) ? 2 : CHR_MAX;
         for (int j = 0; j < nc; j++) {
             cu[i][j] = (ble_uuid16_t)BLE_UUID16_INIT((uint16_t)(0xFF00 + i * 16 + j));
             cd[i][j].uuid = &cu[i][j].u;
@@ -2185,6 +2263,86 @@ static int gatts_apply_smp(bool enable) {
     }
     s_smp_svc_live = true;
     ESP_LOGI(TAG, "system MCUmgr BLE SMP enabled (handle=%u)", (unsigned)s_gchrs[cs].val_handle);
+    return PEX_OK;
+}
+
+static int gatts_apply_ws(bool enable) {
+    if (!enable) {
+        gatts_remove_owner(GATTS_OWNER_WS);
+        s_ws_svc_live = false;
+        s_ws_tx_slot = -1;
+        return PEX_OK;
+    }
+    if (s_ws_svc_live) return PEX_OK;
+    if (!s_synced) return PEX_OK;
+
+    int sv = -1, rx = -1, tx = -1;
+    for (int i = 0; i < GATTS_SVCS; i++) if (!s_gsvcs[i].used) { sv = i; break; }
+    for (int i = 0; i < GATTS_CHRS; i++) {
+        if (!s_gchrs[i].used) {
+            if (rx < 0) rx = i;
+            else { tx = i; break; }
+        }
+    }
+    if (sv < 0 || rx < 0 || tx < 0) return PEX_ENOMEM;
+
+    ble_uuid_any_t su, ru, tu;
+    if (parse_uuid(NUS_SVC, &su) != 0 || parse_uuid(NUS_RX, &ru) != 0 || parse_uuid(NUS_TX, &tu) != 0)
+        return PEX_EINVAL;
+
+    memset(&s_gsvcs[sv], 0, sizeof s_gsvcs[sv]);
+    memset(&s_gchrs[rx], 0, sizeof s_gchrs[rx]);
+    memset(&s_gchrs[tx], 0, sizeof s_gchrs[tx]);
+
+    s_gchrs[rx].used = true;
+    s_gchrs[rx].owner = GATTS_OWNER_WS;
+    s_gchrs[rx].id = s_next_chr_id++;
+    s_gchrs[rx].uuid = ru;
+    s_gchrs[rx].flags = 0x04 | 0x08; /* WRITE_NO_RSP | WRITE */
+    s_gchrs[rx].ws_role = 1;
+
+    s_gchrs[tx].used = true;
+    s_gchrs[tx].owner = GATTS_OWNER_WS;
+    s_gchrs[tx].id = s_next_chr_id++;
+    s_gchrs[tx].uuid = tu;
+    s_gchrs[tx].flags = 0x10; /* NOTIFY */
+    s_gchrs[tx].ws_role = 2;
+
+    s_gsvcs[sv].used = true;
+    s_gsvcs[sv].owner = GATTS_OWNER_WS;
+    s_gsvcs[sv].uuid = su;
+    s_gsvcs[sv].nchr = 2;
+    s_gsvcs[sv].chr_slots[0] = rx;
+    s_gsvcs[sv].chr_slots[1] = tx;
+
+    s_gsvcs[sv].chr_defs[0].uuid = &s_gchrs[rx].uuid.u;
+    s_gsvcs[sv].chr_defs[0].access_cb = access_cb;
+    s_gsvcs[sv].chr_defs[0].arg = (void *)(uintptr_t)rx;
+    s_gsvcs[sv].chr_defs[0].flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP;
+    s_gsvcs[sv].chr_defs[0].val_handle = &s_gchrs[rx].val_handle;
+
+    s_gsvcs[sv].chr_defs[1].uuid = &s_gchrs[tx].uuid.u;
+    s_gsvcs[sv].chr_defs[1].access_cb = access_cb;
+    s_gsvcs[sv].chr_defs[1].arg = (void *)(uintptr_t)tx;
+    s_gsvcs[sv].chr_defs[1].flags = BLE_GATT_CHR_F_NOTIFY;
+    s_gsvcs[sv].chr_defs[1].val_handle = &s_gchrs[tx].val_handle;
+
+    s_gsvcs[sv].svc_def[0].type = BLE_GATT_SVC_TYPE_PRIMARY;
+    s_gsvcs[sv].svc_def[0].uuid = &s_gsvcs[sv].uuid.u;
+    s_gsvcs[sv].svc_def[0].characteristics = s_gsvcs[sv].chr_defs;
+
+    int rc = ble_gatts_add_dynamic_svcs(s_gsvcs[sv].svc_def);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "system NUS BLE-WS gatt add %d", rc);
+        memset(&s_gsvcs[sv], 0, sizeof s_gsvcs[sv]);
+        memset(&s_gchrs[rx], 0, sizeof s_gchrs[rx]);
+        memset(&s_gchrs[tx], 0, sizeof s_gchrs[tx]);
+        return rc == BLE_HS_ENOMEM ? PEX_ENOMEM : PEX_EINVAL;
+    }
+    s_ws_tx_slot = tx;
+    s_ws_svc_live = true;
+    ESP_LOGI(TAG, "system NUS BLE-WS enabled (rx=%u tx=%u)",
+             (unsigned)s_gchrs[rx].val_handle, (unsigned)s_gchrs[tx].val_handle);
     return PEX_OK;
 }
 
@@ -2311,28 +2469,32 @@ static void bt_cfg_load(void) {
     if (pex_json_bool(buf, "ble_smp", &b)) {
         s_smp_enabled = b != 0;
     }
+    if (pex_json_bool(buf, "ble_ws", &b)) {
+        s_ws_enabled = b != 0;
+    }
     if (s_disc_mode == BLE_DISC_RECENT_BOOT) {
         arm_boot_timer(pex_port_ms());
     }
-    ESP_LOGI(TAG, "cfg/bt.json: io=%s mitm=%d mtu=%u disc_mode=%s boot_s=%lu adv_ms=%u smp=%d",
+    ESP_LOGI(TAG, "cfg/bt.json: io=%s mitm=%d mtu=%u disc_mode=%s boot_s=%lu adv_ms=%u smp=%d ws=%d",
              ble_pex_io_name(), s_mitm, (unsigned)s_pref_mtu,
              ble_pex_disc_mode_name(s_disc_mode), (unsigned long)s_boot_timeout_s,
-             (unsigned)s_def_adv_int_ms, s_smp_enabled ? 1 : 0);
+             (unsigned)s_def_adv_int_ms, s_smp_enabled ? 1 : 0, s_ws_enabled ? 1 : 0);
 }
 
 int ble_pex_cfg_save(void) {
-    char buf[384];
+    char buf[416];
     int n = snprintf(buf, sizeof buf,
         "{\"max_mtu\":%u,\"io_capability\":\"%s\",\"mitm\":%s,"
         "\"ble_discoverable\":%s,\"ble_disc_mode\":\"%s\","
-        "\"ble_boot_timeout_s\":%lu,\"ble_adv_interval_ms\":%u,\"ble_smp\":%s}\n",
+        "\"ble_boot_timeout_s\":%lu,\"ble_adv_interval_ms\":%u,\"ble_smp\":%s,\"ble_ws\":%s}\n",
         (unsigned)s_saved_mtu, ble_pex_io_name(),
         s_mitm ? "true" : "false",
         ble_pex_is_discoverable() ? "true" : "false",
         ble_pex_disc_mode_name(s_disc_mode),
         (unsigned long)s_boot_timeout_s,
         (unsigned)s_def_adv_int_ms,
-        s_smp_enabled ? "true" : "false");
+        s_smp_enabled ? "true" : "false",
+        s_ws_enabled ? "true" : "false");
     if (n <= 0 || (size_t)n >= sizeof buf) return PEX_ENOMEM;
     return fs_write_file(BT_CFG_PATH, buf, (size_t)n) == 0 ? PEX_OK : PEX_EIO;
 }
@@ -2981,11 +3143,18 @@ int pex_gatt_service(const char *uuid) {
         set_rej(PEX_GATT_REJ_SVC_EXISTS, "service UUID reserved by system");
         return PEX_EEXIST;
     }
-    /* Reject active System MCUmgr SMP service UUID. */
+    /* Reject active System MCUmgr SMP and NUS BLE-WS service UUIDs. */
     if (s_smp_enabled) {
         ble_uuid_any_t su;
         if (parse_uuid(SMP_SVC, &su) == 0 && ble_uuid_cmp(&u.u, &su.u) == 0) {
             set_rej(PEX_GATT_REJ_SVC_EXISTS, "service UUID already registered by system MCUmgr SMP");
+            return PEX_EEXIST;
+        }
+    }
+    if (s_ws_enabled) {
+        ble_uuid_any_t wu;
+        if (parse_uuid(NUS_SVC, &wu) == 0 && ble_uuid_cmp(&u.u, &wu.u) == 0) {
+            set_rej(PEX_GATT_REJ_SVC_EXISTS, "service UUID already registered by system BLE-WS (NUS)");
             return PEX_EEXIST;
         }
     }
@@ -3771,6 +3940,18 @@ bool ble_pex_smp_enabled(void) {
     return s_smp_enabled;
 }
 
+bool ble_pex_set_ws(bool enable) {
+    if (s_ws_enabled == enable && (!enable || s_ws_svc_live || !s_synced)) return true;
+    int rc = gatts_apply_ws(enable);
+    if (rc != PEX_OK) return false;
+    s_ws_enabled = enable;
+    return true;
+}
+
+bool ble_pex_ws_enabled(void) {
+    return s_ws_enabled;
+}
+
 uint16_t ble_pex_mtu_ceiling(void) {
     return BLE_MTU_CEILING;
 }
@@ -4002,6 +4183,105 @@ void ble_pex_smp_send_rsp(uint16_t conn, uint16_t handle, const uint8_t *rsp, si
         }
         off += n;
     }
+}
+
+size_t ble_pex_ws_take(char *dst, size_t cap, uint16_t *conn_out) {
+    if (!dst || cap < 2) return 0;
+    size_t n = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_ws.ready) {
+        n = s_ws.rx_len;
+        if (n >= cap) n = cap - 1;
+        memcpy(dst, s_ws.rx, n);
+        dst[n] = 0;
+        if (conn_out) *conn_out = s_ws.conn;
+        s_ws.rx_len = 0;
+        s_ws.ready = 0;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return n;
+}
+
+static void ws_notify_chunked(uint16_t conn, uint16_t vh, const char *line, size_t len) {
+    if (!vh || !line || !len) return;
+    uint16_t mtu = ble_att_mtu(conn);
+    uint16_t chunk = (mtu > 3u) ? (uint16_t)(mtu - 3u) : 20u;
+    /* Send line followed by '\n' framing terminator. */
+    size_t total = len + 1u;
+    uint8_t tmp[256];
+    if (chunk > sizeof tmp) chunk = sizeof tmp;
+    for (size_t off = 0; off < total; ) {
+        uint16_t n = (total - off > chunk) ? chunk : (uint16_t)(total - off);
+        for (uint16_t k = 0; k < n; k++) {
+            size_t idx = off + k;
+            tmp[k] = (idx < len) ? (uint8_t)line[idx] : (uint8_t)'\n';
+        }
+        int rc = BLE_HS_ENOMEM;
+        for (int tries = 0; tries < 25; tries++) {
+            struct os_mbuf *om = ble_hs_mbuf_from_flat(tmp, n);
+            if (!om) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            rc = ble_gatts_notify_custom(conn, vh, om);
+            if (rc == 0 || rc != BLE_HS_ENOMEM) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (rc != 0) break;
+        off += n;
+    }
+}
+
+bool ble_pex_ws_has_subs(void) {
+    if (!s_ws_svc_live || s_ws_tx_slot < 0) return false;
+    bool any = false;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
+        for (int i = 0; i < NLINK; i++) {
+            if (s_link[i].used && s_link[i].role == PEX_BT_ROLE_PERIPHERAL && s_gchrs[s_ws_tx_slot].subs[i]) {
+                any = true;
+                break;
+            }
+        }
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return any;
+}
+
+void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len) {
+    if (!s_ws_svc_live || s_ws_tx_slot < 0 || !line || !len) return;
+    uint16_t vh = 0;
+    bool sub = false;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
+        vh = s_gchrs[s_ws_tx_slot].val_handle;
+        for (int i = 0; i < NLINK; i++) {
+            if (s_link[i].used && s_link[i].handle == conn && s_gchrs[s_ws_tx_slot].subs[i]) {
+                sub = true;
+                break;
+            }
+        }
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (sub && vh) ws_notify_chunked(conn, vh, line, len);
+}
+
+void ble_pex_ws_broadcast_line(const char *line, size_t len) {
+    if (!s_ws_svc_live || s_ws_tx_slot < 0 || !line || !len) return;
+    uint16_t vh = 0;
+    uint16_t conns[NLINK];
+    int ncon = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
+        vh = s_gchrs[s_ws_tx_slot].val_handle;
+        for (int i = 0; i < NLINK; i++) {
+            if (s_link[i].used && s_link[i].role == PEX_BT_ROLE_PERIPHERAL && s_gchrs[s_ws_tx_slot].subs[i]) {
+                conns[ncon++] = s_link[i].handle;
+            }
+        }
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    for (int i = 0; i < ncon; i++) ws_notify_chunked(conns[i], vh, line, len);
 }
 
 #endif

@@ -44,6 +44,15 @@ const char *gatt_server_get_name(void);
 bool gatt_server_set_smp(bool enabled, const char **err);
 bool gatt_server_smp_enabled(void);
 
+/* System Nordic UART (NUS) BLE-WS GATT service carrying newline-delimited /ws JSON. */
+typedef void (*gatts_ws_rx_fn_t)(uint16_t con_handle, const char *line);
+bool gatt_server_set_ws(bool enabled, const char **err);
+bool gatt_server_ws_enabled(void);
+void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn);
+void gatt_server_ws_poll(void);
+void gatt_server_ws_send_line(uint16_t con_handle, const char *line);
+void gatt_server_ws_emit(const char *line);
+
 /* --- Composable multi-owner runtime service API ---------------------------
  * Each owner (GATTS_OWNER_HOST, or a pex_mod_t *) stages its own services via
  * begin_owner -> add_service_owner -> add_chr_owner -> commit_owner.

@@ -253,6 +253,13 @@ void gatt_server_init(const char *n) { (void)n; g_smp_on = false; }
 const char *gatt_server_get_name(void) { return CONFIG_NET_HOSTNAME; }
 bool gatt_server_set_smp(bool en, const char **e) { (void)e; g_smp_on = en; return true; }
 bool gatt_server_smp_enabled(void) { return g_smp_on; }
+static bool g_ws_on = true;
+bool gatt_server_set_ws(bool en, const char **e) { (void)e; g_ws_on = en; return true; }
+bool gatt_server_ws_enabled(void) { return g_ws_on; }
+void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn) { (void)fn; }
+void gatt_server_ws_poll(void) {}
+void gatt_server_ws_send_line(uint16_t con, const char *line) { (void)con; (void)line; }
+void api_handle_text(const char *text, api_reply_fn reply, void *ctx) { (void)text; (void)reply; (void)ctx; }
 size_t gatt_server_json(char *o, size_t c) { snprintf(o, c, "{}"); return 2; }
 void gatt_server_begin(void) {}
 bool gatt_server_add_service(const char *u, const char **e) { (void)u; (void)e; return true; }

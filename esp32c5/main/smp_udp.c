@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
@@ -86,6 +87,7 @@ static void smp_task(void *arg) {
         } else {
             vTaskDelay(pdMS_TO_TICKS(5));
         }
+        smp_fs_tick((uint32_t)(esp_timer_get_time() / 1000));
     }
 }
 

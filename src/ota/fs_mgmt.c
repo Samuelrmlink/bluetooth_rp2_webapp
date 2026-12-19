@@ -1,20 +1,19 @@
 /*
- * MCUmgr fs group (8) over LittleFS: download, upload, status, hash, close.
+ * MCUmgr fs group (8) over LittleFS: download, upload (full or BTGD delta),
+ * status, hash, supported, close, plus directory list (ID 5) and delete (ID 6).
  *
  * Paths. SMP names are absolute ("/lfs/lua/foo.lua"); the leading "/" and an
  * optional "lfs/" are stripped and the rest goes through fs_valid_path(),
- * so the same rules and the same three-tier overlay (staged/ etc.) apply as
- * for the HTTP file API.
+ * so the same rules apply as for the HTTP file API.
  *
- * Writes are EXPENSIVE (a 4 KB sector erase is ~45 ms with everything else
- * stalled) and this runs from the main loop, so: one chunk per request,
- * never more than one outstanding, and the reply goes out only after the
- * chunk is on flash -- SMP is lock-step, so that throttles the client to
- * the flash's pace rather than the network's. A session nobody finishes is
- * aborted after 4 s idle (Zephyr's default), which deletes the partial file
- * exactly as http.c's conn_cleanup does.
+ * Delta uploads: if an uploaded file begins with "BTGD", base_sha256 is
+ * verified against the existing file at `name`, the patched output is written
+ * to a temporary sibling file, verified against new_sha256, and swapped over
+ * `name` atomically via fs_replace(). On any mismatch or drop, the temporary
+ * file is deleted and the original file remains untouched.
  */
 #include "ota/smp.h"
+#include "ota/delta.h"
 #include "ota/crc32.h"
 #include "crypto/sha256.h"
 #include "fs/fs.h"
@@ -31,38 +30,115 @@ enum {
     FS_ERR_READ_ONLY_FILESYSTEM = 15, FS_ERR_FILE_EMPTY = 16,
 };
 
-#define FS_IDLE_CLOSE_MS 4000
+#define FS_IDLE_CLOSE_MS 10000
 #define DL_CHUNK 1024           /* the server picks the download chunk size */
+
+static uint8_t fs_io_buf[DL_CHUNK]; /* shared by download, hash, and delta base-hash */
 
 static struct {
     bool active;
+    bool decided;
+    bool is_delta;
+    bool wr_open;
     char name[FS_PATH_MAX + 1];
+    char tmp_name[FS_PATH_MAX + 1];
+    uint8_t peek[4];
+    size_t peek_fill;
     uint32_t expected;          /* from `len` at off 0 */
     uint32_t off;
     uint32_t last_ms;
+    int base_rd;
+    size_t base_size;
+    delta_dec_t dec;
 } wr;
 
-static bool map_name(const smp_req_t *req, char *out, size_t cap) {
-    char raw[FS_PATH_MAX + 8];
-    if (!cbor_get_tstr(req->payload, req->plen, "name", raw, sizeof raw)) return false;
+static bool map_name(const smp_req_t *req, char *out, size_t cap, bool allow_root) {
+    char raw[FS_PATH_MAX + 16];
+    if (!cbor_get_tstr(req->payload, req->plen, "name", raw, sizeof raw)) {
+        if (allow_root) { out[0] = 0; return true; }
+        return false;
+    }
     const char *p = raw;
     while (*p == '/') p++;
     if (strncmp(p, "lfs/", 4) == 0) p += 4;
-    if (strlen(p) >= cap) return false;
-    strcpy(out, p);
+    else if (strcmp(p, "lfs") == 0) p += 3;
+    while (*p == '/') p++;
+    size_t n = strlen(p);
+    while (n > 0 && p[n - 1] == '/') n--;
+    if (n == 0) {
+        if (allow_root) { out[0] = 0; return true; }
+        return false;
+    }
+    if (n >= cap) return false;
+    memcpy(out, p, n);
+    out[n] = 0;
     return fs_valid_path(out);
 }
 
 static void abort_write(void) {
     if (!wr.active) return;
-    fs_abort_write();
-    fs_delete(wr.name);
+    if (wr.wr_open) { fs_abort_write(); wr.wr_open = false; }
+    if (wr.base_rd >= 0) { fs_end_read(wr.base_rd); wr.base_rd = -1; }
+    if (wr.is_delta) {
+        if (wr.tmp_name[0]) fs_delete(wr.tmp_name);
+    } else if (wr.decided) {
+        fs_delete(wr.name);
+    }
     wr.active = false;
+}
+
+static int fs_delta_on_hdr(void *ctx, const btgd_hdr_t *hdr) {
+    (void)ctx;
+    if (hdr->new_len > FS_FILE_MAX) return DELTA_ERR_SIZE;
+    if (hdr->base_len > 0) {
+        wr.base_rd = fs_begin_read(wr.name, &wr.base_size);
+        if (wr.base_rd < 0 || wr.base_size != hdr->base_len) return DELTA_ERR_BASE;
+        sha256_ctx_t sc;
+        sha256_init(&sc);
+        size_t done = 0;
+        while (done < wr.base_size) {
+            int n = fs_read(wr.base_rd, fs_io_buf, sizeof fs_io_buf);
+            if (n <= 0) return DELTA_ERR_IO;
+            sha256_update(&sc, fs_io_buf, (size_t)n);
+            done += (size_t)n;
+        }
+        uint8_t digest[32];
+        sha256_final(&sc, digest);
+        if (memcmp(digest, hdr->base_sha256, 32) != 0) return DELTA_ERR_BASE;
+    }
+    if (fs_begin_write(wr.tmp_name) != 0) return DELTA_ERR_IO;
+    wr.wr_open = true;
+    return DELTA_OK;
+}
+
+static int fs_delta_read_base(void *ctx, uint32_t off, uint8_t *dst, size_t n) {
+    (void)ctx;
+    if (wr.base_rd < 0) return -1;
+    if (fs_read_seek(wr.base_rd, (size_t)off) < 0) return -1;
+    size_t got = 0;
+    while (got < n) {
+        int r = fs_read(wr.base_rd, dst + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int fs_delta_write_out(void *ctx, const uint8_t *src, size_t n) {
+    (void)ctx;
+    if (!wr.wr_open) return -1;
+    return fs_write(src, n) < 0 ? -1 : 0;
+}
+
+static int map_fs_delta_err(int rc) {
+    if (rc == DELTA_ERR_BASE || rc == DELTA_ERR_HASH || rc == DELTA_ERR_CORRUPT || rc == DELTA_ERR_BOUNDS)
+        return MGMT_ERR_ECORRUPT;
+    return SMP_GERR(FS_ERR_WRITE_FAILED);
 }
 
 static int h_download(const smp_req_t *req, cbor_enc_t *e) {
     char name[FS_PATH_MAX + 1];
-    if (!map_name(req, name, sizeof name)) return SMP_GERR(FS_ERR_INVALID_NAME);
+    if (!map_name(req, name, sizeof name, false)) return SMP_GERR(FS_ERR_INVALID_NAME);
     uint64_t off = 0;
     cbor_get_uint(req->payload, req->plen, "off", &off);
     if (fs_is_dir(name)) return SMP_GERR(FS_ERR_IS_DIRECTORY);
@@ -70,22 +146,19 @@ static int h_download(const smp_req_t *req, cbor_enc_t *e) {
     int h = fs_begin_read(name, &size);
     if (h < 0) return SMP_GERR(FS_ERR_NOT_FOUND);
     if (off > size) { fs_end_read(h); return SMP_GERR(FS_ERR_OFFSET_LARGER_THAN_FILE); }
-    static uint8_t buf[DL_CHUNK];
-    /* A seek, not a read-forward: with FS_FILE_MAX at 1 MiB, skipping by
-     * reading made a whole download quadratic in the file size. */
     if (fs_read_seek(h, (size_t)off) < 0) { fs_end_read(h); return SMP_GERR(FS_ERR_READ_FAILED); }
-    int n = fs_read(h, buf, sizeof buf);
+    int n = fs_read(h, fs_io_buf, sizeof fs_io_buf);
     fs_end_read(h);
     if (n < 0) return SMP_GERR(FS_ERR_READ_FAILED);
     cbor_kv_uint(e, "off", off);
-    cbor_kv_bstr(e, "data", buf, (size_t)n);
+    cbor_kv_bstr(e, "data", fs_io_buf, (size_t)n);
     if (off == 0) cbor_kv_uint(e, "len", size);
     return 0;
 }
 
 static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
     char name[FS_PATH_MAX + 1];
-    if (!map_name(req, name, sizeof name)) return SMP_GERR(FS_ERR_INVALID_NAME);
+    if (!map_name(req, name, sizeof name, false)) return SMP_GERR(FS_ERR_INVALID_NAME);
     uint64_t off = 0, len = 0;
     if (!cbor_get_uint(req->payload, req->plen, "off", &off)) return MGMT_ERR_EINVAL;
     const uint8_t *data = NULL; size_t dlen = 0;
@@ -95,28 +168,96 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
     if (off == 0) {
         if (!cbor_get_uint(req->payload, req->plen, "len", &len)) return MGMT_ERR_EINVAL;
         if (len > FS_FILE_MAX) return SMP_GERR(FS_ERR_WRITE_FAILED);
+        if (fs_is_dir(name)) return SMP_GERR(FS_ERR_IS_DIRECTORY);
         abort_write();                      /* a new upload replaces a stale one */
-        if (fs_begin_write(name) != 0) return SMP_GERR(FS_ERR_OPEN_FAILED);
+        memset(&wr, 0, sizeof wr);
         wr.active = true;
+        wr.base_rd = -1;
         strcpy(wr.name, name);
         wr.expected = (uint32_t)len;
         wr.off = 0;
+        wr.last_ms = now;
+        if (len < BTGD_HDR_BASE_LEN) {
+            wr.decided = true;
+            wr.is_delta = false;
+            if (fs_begin_write(wr.name) != 0) { wr.active = false; return SMP_GERR(FS_ERR_OPEN_FAILED); }
+            wr.wr_open = true;
+        }
     } else if (!wr.active || strcmp(wr.name, name) != 0) {
         return SMP_GERR(FS_ERR_OFFSET_NOT_VALID);
     } else if (off != wr.off) {
-        /* The resume protocol: the error plus where we are. */
         cbor_kv_uint(e, "len", wr.off);
         return SMP_GERR(FS_ERR_OFFSET_NOT_VALID);
     }
-    if (dlen) {
-        if (fs_write(data, dlen) < 0) { abort_write(); return SMP_GERR(FS_ERR_WRITE_FAILED); }   /* BYTE COUNT */
-        wr.off += dlen;
+
+    if (dlen && data) {
+        if (wr.off + dlen > wr.expected) { abort_write(); return SMP_GERR(FS_ERR_WRITE_FAILED); }
+        const uint8_t *p = data;
+        size_t rem = dlen;
+
+        if (!wr.decided) {
+            size_t need = 4 - wr.peek_fill;
+            size_t take = rem < need ? rem : need;
+            memcpy(wr.peek + wr.peek_fill, p, take);
+            wr.peek_fill += take;
+            p += take;
+            rem -= take;
+            if (wr.peek_fill == 4) {
+                wr.decided = true;
+                if (btgd_is_magic(wr.peek)) {
+                    wr.is_delta = true;
+                    size_t nlen = strlen(wr.name);
+                    if (nlen + 3 <= FS_PATH_MAX) {
+                        memcpy(wr.tmp_name, wr.name, nlen);
+                        memcpy(wr.tmp_name + nlen, ".~d", 4);
+                    } else {
+                        strcpy(wr.tmp_name, ".~delta.tmp");
+                    }
+                    delta_init(&wr.dec, fs_delta_on_hdr, fs_delta_read_base, fs_delta_write_out, NULL);
+                    int rc = delta_feed(&wr.dec, wr.peek, 4);
+                    if (rc != DELTA_OK) { abort_write(); return map_fs_delta_err(rc); }
+                } else {
+                    wr.is_delta = false;
+                    if (fs_begin_write(wr.name) != 0) { abort_write(); return SMP_GERR(FS_ERR_OPEN_FAILED); }
+                    wr.wr_open = true;
+                    if (fs_write(wr.peek, 4) < 0) { abort_write(); return SMP_GERR(FS_ERR_WRITE_FAILED); }
+                }
+            }
+        }
+        if (rem) {
+            if (wr.is_delta) {
+                int rc = delta_feed(&wr.dec, p, rem);
+                if (rc != DELTA_OK) { abort_write(); return map_fs_delta_err(rc); }
+            } else {
+                if (fs_write(p, rem) < 0) { abort_write(); return SMP_GERR(FS_ERR_WRITE_FAILED); }
+            }
+        }
+        wr.off += (uint32_t)dlen;
     }
+
     wr.last_ms = now;
     if (wr.off >= wr.expected) {
-        int rc = fs_end_write();
-        wr.active = false;
-        if (rc != 0) { fs_delete(wr.name); return SMP_GERR(FS_ERR_WRITE_FAILED); }
+        if (wr.is_delta) {
+            int rc = delta_finish(&wr.dec);
+            if (rc != DELTA_OK) { abort_write(); return map_fs_delta_err(rc); }
+            if (wr.base_rd >= 0) { fs_end_read(wr.base_rd); wr.base_rd = -1; }
+            int wc = fs_end_write();
+            wr.wr_open = false;
+            if (wc != 0) { fs_delete(wr.tmp_name); wr.active = false; return SMP_GERR(FS_ERR_WRITE_FAILED); }
+            if (fs_replace(wr.tmp_name, wr.name) != 0) {
+                fs_delete(wr.tmp_name);
+                wr.active = false;
+                return SMP_GERR(FS_ERR_WRITE_FAILED);
+            }
+            printf("smp: delta updated %s (%lu -> %lu B)\n",
+                   wr.name, (unsigned long)wr.expected, (unsigned long)wr.dec.hdr.new_len);
+            wr.active = false;
+        } else {
+            int rc = wr.wr_open ? fs_end_write() : 0;
+            wr.wr_open = false;
+            wr.active = false;
+            if (rc != 0) { fs_delete(wr.name); return SMP_GERR(FS_ERR_WRITE_FAILED); }
+        }
     }
     cbor_kv_uint(e, "off", wr.off);
     return 0;
@@ -124,7 +265,7 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
 
 static int h_status(const smp_req_t *req, cbor_enc_t *e) {
     char name[FS_PATH_MAX + 1];
-    if (!map_name(req, name, sizeof name)) return SMP_GERR(FS_ERR_INVALID_NAME);
+    if (!map_name(req, name, sizeof name, false)) return SMP_GERR(FS_ERR_INVALID_NAME);
     size_t size;
     if (!fs_stat(name, &size)) return SMP_GERR(FS_ERR_NOT_FOUND);
     cbor_kv_uint(e, "len", size);
@@ -133,7 +274,7 @@ static int h_status(const smp_req_t *req, cbor_enc_t *e) {
 
 static int h_hash(const smp_req_t *req, cbor_enc_t *e) {
     char name[FS_PATH_MAX + 1];
-    if (!map_name(req, name, sizeof name)) return SMP_GERR(FS_ERR_INVALID_NAME);
+    if (!map_name(req, name, sizeof name, false)) return SMP_GERR(FS_ERR_INVALID_NAME);
     char type[16] = "crc32";
     cbor_get_tstr(req->payload, req->plen, "type", type, sizeof type);
     bool sha = strcmp(type, "sha256") == 0;
@@ -147,18 +288,17 @@ static int h_hash(const smp_req_t *req, cbor_enc_t *e) {
     if (off > size) { fs_end_read(h); return SMP_GERR(FS_ERR_OFFSET_LARGER_THAN_FILE); }
     size_t want = len ? (size_t)len : size - (size_t)off;
     if (off + want > size) want = size - (size_t)off;
-    static uint8_t buf[512];
     size_t skip = (size_t)off;
     uint32_t crc = 0; sha256_ctx_t sc; sha256_init(&sc);
     size_t done = 0;
     for (;;) {
-        int n = fs_read(h, buf, sizeof buf);
+        int n = fs_read(h, fs_io_buf, sizeof fs_io_buf);
         if (n <= 0) break;
         size_t p = 0;
         if (skip) { size_t s = skip > (size_t)n ? (size_t)n : skip; skip -= s; p = s; }
         size_t take = (size_t)n - p;
         if (take > want - done) take = want - done;
-        if (sha) sha256_update(&sc, buf + p, take); else crc = crc32_update(crc, buf + p, take);
+        if (sha) sha256_update(&sc, fs_io_buf + p, take); else crc = crc32_update(crc, fs_io_buf + p, take);
         done += take;
         if (done >= want) break;
     }
@@ -187,6 +327,57 @@ static int h_close(const smp_req_t *req, cbor_enc_t *e) {
     return 0;
 }
 
+/* Extension ID 5 (read): directory listing with pagination. */
+typedef struct {
+    cbor_enc_t *e;
+    uint32_t skip;
+    uint32_t seen;
+    uint32_t emitted;
+    bool more;
+} list_ctx_t;
+
+static void list_cb(const char *name, bool is_dir, size_t size, void *v) {
+    list_ctx_t *c = v;
+    if (c->seen < c->skip) { c->seen++; return; }
+    c->seen++;
+    if (c->e->len + strlen(name) + 48 > c->e->cap - 64) {
+        c->more = true;
+        return;
+    }
+    cbor_map_open(c->e);
+    cbor_kv_tstr(c->e, "name", name);
+    cbor_kv_bool(c->e, "dir", is_dir);
+    cbor_kv_uint(c->e, "size", (uint64_t)size);
+    cbor_close(c->e);
+    c->emitted++;
+}
+
+static int h_list(const smp_req_t *req, cbor_enc_t *e) {
+    char dir[FS_PATH_MAX + 1];
+    if (!map_name(req, dir, sizeof dir, true)) return SMP_GERR(FS_ERR_INVALID_NAME);
+    if (dir[0] && !fs_is_dir(dir)) return SMP_GERR(FS_ERR_NOT_FOUND);
+    uint64_t off = 0;
+    cbor_get_uint(req->payload, req->plen, "off", &off);
+    list_ctx_t ctx = { .e = e, .skip = (uint32_t)off };
+    cbor_tstr(e, "files");
+    cbor_array_open(e);
+    if (fs_walk(dir, list_cb, &ctx) < 0) return SMP_GERR(FS_ERR_NOT_FOUND);
+    cbor_close(e);
+    cbor_kv_bool(e, "more", ctx.more);
+    cbor_kv_uint(e, "next", off + ctx.emitted);
+    return 0;
+}
+
+/* Extension ID 6 (write): delete file or empty directory. */
+static int h_delete(const smp_req_t *req, cbor_enc_t *e) {
+    (void)e;
+    char name[FS_PATH_MAX + 1];
+    if (!map_name(req, name, sizeof name, false)) return SMP_GERR(FS_ERR_INVALID_NAME);
+    int rc = fs_delete(name);
+    if (rc != 0) return SMP_GERR(FS_ERR_DELETE_FAILED);
+    return 0;
+}
+
 void smp_fs_tick(uint32_t now) {
     if (wr.active && (uint32_t)(now - wr.last_ms) > FS_IDLE_CLOSE_MS) {
         printf("smp: fs upload of %s abandoned at %lu bytes\n", wr.name, (unsigned long)wr.off);
@@ -201,5 +392,7 @@ const smp_cmd_t smp_fs_cmds[] = {
     { SMP_GROUP_FS, 2, false, h_hash },
     { SMP_GROUP_FS, 3, false, h_supported },
     { SMP_GROUP_FS, 4, true,  h_close },
+    { SMP_GROUP_FS, 5, false, h_list },
+    { SMP_GROUP_FS, 6, true,  h_delete },
     { 0, 0, false, NULL },
 };

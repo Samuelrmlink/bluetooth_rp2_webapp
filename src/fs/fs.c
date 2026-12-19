@@ -569,6 +569,22 @@ int fs_rename(const char *from, const char *to) {
     return err < 0 ? err : 0;
 }
 
+int fs_replace(const char *from, const char *to) {
+    if (!mounted || !fs_valid_path(from) || !fs_valid_path(to)) {
+        return -1;
+    }
+    if (strcmp(from, to) == 0) {
+        return 0;
+    }
+    if (open_elsewhere(from, false) || open_elsewhere(to, false)) {
+        return FS_ERR_BUSY;
+    }
+    ensure_parent_dirs(to);
+    int err = lfs_rename(&lfs, from, to);
+    if (err >= 0) { changed(from, "delete"); changed(to, "write"); }
+    return err < 0 ? err : 0;
+}
+
 int fs_begin_write(const char *name) {
     if (!mounted || !fs_valid_path(name) || fs_is_dir(name) || wopen) {
         return -1;

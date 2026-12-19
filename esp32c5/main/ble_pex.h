@@ -63,6 +63,8 @@ bool            ble_pex_is_discoverable(void);
 bool            ble_pex_is_adv_active(void);
 bool            ble_pex_set_smp(bool enable);
 bool            ble_pex_smp_enabled(void);
+bool            ble_pex_set_ws(bool enable);
+bool            ble_pex_ws_enabled(void);
 
 /* Preferred ATT MTU (23..ceiling) and live per-link MTU request. */
 uint16_t ble_pex_mtu_ceiling(void);
@@ -107,5 +109,9 @@ int ble_pex_last_conn_rc(void);
 int ble_pex_last_adv_rc(void);
 size_t ble_pex_smp_take(uint8_t *dst, size_t cap, uint16_t *conn_out, uint16_t *handle_out);
 void ble_pex_smp_send_rsp(uint16_t conn, uint16_t handle, const uint8_t *rsp, size_t len);
+size_t ble_pex_ws_take(char *dst, size_t cap, uint16_t *conn_out);
+void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len);
+void ble_pex_ws_broadcast_line(const char *line, size_t len);
+bool ble_pex_ws_has_subs(void);
 
 #endif

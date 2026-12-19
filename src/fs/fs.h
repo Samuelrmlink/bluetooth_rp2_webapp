@@ -126,6 +126,7 @@ void fs_job_poll(void);
 /* Create a folder and its parents. */
 int fs_mkdir(const char *path);
 int fs_rename(const char *from, const char *to);
+int fs_replace(const char *from, const char *to);
 bool fs_stat(const char *name, size_t *size);
 
 int fs_begin_write(const char *name);

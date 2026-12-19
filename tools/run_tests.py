@@ -1900,6 +1900,20 @@ def t_rp2040_ota_boot():
     return True, msg
 
 
+def t_ota_delta():
+    """Streaming BTGD delta decoder, MCUboot envelope parser, and host diff tool."""
+    ok, msg = _host_c("ota_delta",
+                      ["test/host/ota_delta_test.c", "src/ota/delta.c", "src/crypto/sha256.c"],
+                      "btgw_ota_delta", defs="")
+    if not ok:
+        return ok, msg
+    rc, out = sh("python3 tools/ota_delta.py --self-check")
+    if rc or "self-check ok" not in out:
+        line = (out.strip().splitlines() or ["ota_delta self-check failed"])[-1]
+        return False, line[:90]
+    return True, msg
+
+
 def t_picow_flash_layout():
     """The Pico W linker script and the two CMake splits fill 2 MB.
 
@@ -2052,6 +2066,7 @@ def main():
     step(0, "PEX scan scheduler: priorities, quiet slots, guard", t_scan_sched)
     step(0, "BLE/Classic discoverable RPC & bt.smp across feature configs", t_bt_discoverable)
     step(0, "BLE peripheral: composable GATT, read modes, policy, 3-layer ADV", t_bt_peripheral)
+    step(0, "OTA delta: streaming BTGD decoder, MCUboot envelope, host differ", t_ota_delta)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
 
     if a.tier >= 1:

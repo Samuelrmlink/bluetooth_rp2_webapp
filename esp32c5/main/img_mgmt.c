@@ -1,14 +1,19 @@
 /*
- * MCUmgr image group on the ESP32-C5.
+ * MCUmgr image group on ESP32-C5 / ESP32-C6.
  *
- * The file is the ESP-IDF app image with a 64-byte ECDSA P-256 signature
- * appended, the same trailer tools/ota_release.py writes. The signature is
- * not stored in the slot. The app bytes go to the inactive ota_N partition
- * through esp_ota_write. Nothing is marked bootable until state-write names
- * that file's hash. os reset then points otadata at it. The image stays
- * pending until state-write --confirm, and a reboot before that rolls back.
+ * Accepts four upload formats seamlessly at offset 0:
+ *   1. Legacy raw signed image:          app.bin || sig(64)
+ *   2. Raw BTGD sparse-extent delta:     BTGD header + opcodes
+ *   3. MCUboot-wrapped full image:       MCUboot hdr(32) || app.bin || sig(64) || TLV(SHA256)
+ *   4. MCUboot-wrapped BTGD delta:       MCUboot hdr(32) || BTGD delta || TLV(SHA256)
+ *
+ * Formats 3 & 4 allow unmodified nRF Connect / Device Manager apps to upload,
+ * test, reset, and confirm both full and delta firmware images directly.
+ * Every image (full or reconstructed delta) is verified with ECDSA P-256
+ * against OTA_PUBKEY before esp_ota_end() / save_rec() makes it armable.
  */
 #include "ota/smp.h"
+#include "ota/delta.h"
 #include "ota/ota_pubkey.h"
 #include "crypto/sha256.h"
 
@@ -16,6 +21,7 @@
 #include <string.h>
 
 #include "esp_app_format.h"
+#include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -26,10 +32,12 @@
 
 enum {
     IMG_ERR_NO_IMAGE = 3,
+    IMG_ERR_INVALID_TLV = 5,
     IMG_ERR_HASH_NOT_FOUND = 8,
     IMG_ERR_FLASH_WRITE_FAILED = 12,
     IMG_ERR_FLASH_CONTEXT_NOT_SET = 17,
     IMG_ERR_INVALID_LENGTH = 21,
+    IMG_ERR_INVALID_IMAGE_HEADER = 22,
     IMG_ERR_INVALID_IMAGE_HEADER_MAGIC = 23,
     IMG_ERR_INVALID_HASH = 24,
     IMG_ERR_CURRENT_VERSION_IS_NEWER = 27,
@@ -42,27 +50,61 @@ enum {
 
 static const char *TAG = "ota";
 
+/* NVS record per slot. First 36 bytes match the legacy layout (file[32] +
+ * img_len) so records written by older firmware load cleanly without migration. */
 typedef struct {
-    uint8_t file[32];
-    uint32_t img_len;
+    uint8_t  file[32];    /* reported in image state-read (MCUboot TLV sha or raw file sha) */
+    uint32_t img_len;     /* raw app image byte length */
+    uint8_t  canon[32];   /* canonical SHA-256(app.bin || sig) */
+    uint8_t  img[32];     /* SHA-256(app.bin) -- base_sha256 for future deltas */
 } slot_rec_t;
+
+#define LEGACY_REC_SIZE 36u
 
 static struct {
     bool active;
+    bool ota_begun;
     esp_ota_handle_t handle;
     const esp_partition_t *part;
+    const esp_partition_t *base_part;
     int target;
-    uint32_t len;
-    uint32_t off;
-    uint8_t file_sha[32];
+    uint32_t len;            /* total upload size (outer file) */
+    uint32_t off;            /* outer bytes accepted so far */
+    uint8_t file_sha[32];    /* client's upload identity for resume */
     bool have_file_sha;
+
+    /* Outer MCUboot envelope tracking. */
+    bool env_decided;
+    bool env_wrapped;
+    uint8_t env_hdr[MCUBOOT_HDR_SIZE];
+    size_t env_hdr_fill;
+    uint32_t inner_start;
+    uint32_t inner_end;
+    uint32_t tlv_start;
+    sha256_ctx_t env_sha;
+    uint8_t tlv_buf[256];
+    size_t tlv_fill;
+
+    /* Inner payload tracking (either full signed image or BTGD delta). */
+    bool inner_decided;
+    bool is_delta;
+    uint8_t inner_peek[4];
+    size_t inner_peek_fill;
+    uint32_t inner_len;
+    uint32_t inner_off;
+    sha256_ctx_t inner_file_ctx;
     sha256_ctx_t img_sha;
-    sha256_ctx_t file_ctx;
     uint8_t sig[SIG_LEN];
-    bool saw_magic;
+    delta_dec_t dec;
 } up;
 
 static bool test_armed;
+
+static bool is_nonzero32(const uint8_t b[32]) {
+    uint8_t acc = 0;
+    for (int i = 0; i < 32; i++) acc |= b[i];
+    return acc != 0;
+}
 
 static int part_slot(const esp_partition_t *p) {
     if (!p) return -1;
@@ -97,13 +139,20 @@ static int ver_cmp(const char *a, const char *b) {
 }
 
 static bool load_rec(int slot, slot_rec_t *r) {
+    memset(r, 0, sizeof *r);
     nvs_handle_t h;
     if (nvs_open("ota", NVS_READONLY, &h) != ESP_OK) return false;
     char key[4] = { 's', (char)('0' + slot), 0, 0 };
     size_t n = sizeof *r;
     esp_err_t e = nvs_get_blob(h, key, r, &n);
     nvs_close(h);
-    return e == ESP_OK && n == sizeof *r;
+    if (e != ESP_OK) return false;
+    if (n == sizeof *r) return true;
+    if (n == LEGACY_REC_SIZE) {
+        memcpy(r->canon, r->file, 32);
+        return true;
+    }
+    return false;
 }
 
 static bool save_rec(int slot, const slot_rec_t *r) {
@@ -127,7 +176,58 @@ static void drop_rec(int slot) {
 
 static bool hash_names(int slot, const uint8_t *h) {
     slot_rec_t r;
-    return load_rec(slot, &r) && memcmp(h, r.file, 32) == 0;
+    if (!load_rec(slot, &r)) return false;
+    if (memcmp(h, r.file, 32) == 0) return true;
+    if (is_nonzero32(r.canon) && memcmp(h, r.canon, 32) == 0) return true;
+    if (is_nonzero32(r.img) && memcmp(h, r.img, 32) == 0) return true;
+    return false;
+}
+
+static bool hash_partition(const esp_partition_t *p, uint32_t len, uint8_t out[32]) {
+    if (!p || len > p->size) return false;
+    sha256_ctx_t sc;
+    sha256_init(&sc);
+    uint8_t buf[512];
+    uint32_t off = 0;
+    while (off < len) {
+        size_t chunk = (len - off > sizeof buf) ? sizeof buf : (len - off);
+        if (esp_partition_read(p, off, buf, chunk) != ESP_OK) return false;
+        sha256_update(&sc, buf, chunk);
+        off += (uint32_t)chunk;
+    }
+    sha256_final(&sc, out);
+    return true;
+}
+
+/* Discover the raw app image length & SHA-256 for a slot, even if it was
+ * flashed over serial without an NVS record. Caches the result in NVS. */
+static bool get_slot_base(int slot, uint32_t *len_out, uint8_t sha_out[32]) {
+    slot_rec_t r;
+    bool have = load_rec(slot, &r);
+    if (have && r.img_len > 0 && is_nonzero32(r.img)) {
+        *len_out = r.img_len;
+        memcpy(sha_out, r.img, 32);
+        return true;
+    }
+    const esp_partition_t *p = slot_part(slot);
+    if (!p) return false;
+    uint32_t ilen = have ? r.img_len : 0;
+    if (ilen == 0) {
+        esp_partition_pos_t pos = { .offset = p->address, .size = p->size };
+        esp_image_metadata_t meta;
+        memset(&meta, 0, sizeof meta);
+        if (esp_image_get_metadata(&pos, &meta) != ESP_OK || meta.image_len == 0)
+            return false;
+        ilen = meta.image_len;
+    }
+    uint8_t digest[32];
+    if (!hash_partition(p, ilen, digest)) return false;
+    r.img_len = ilen;
+    memcpy(r.img, digest, 32);
+    save_rec(slot, &r);
+    *len_out = ilen;
+    memcpy(sha_out, digest, 32);
+    return true;
 }
 
 static bool sig_ok(const uint8_t digest[32], const uint8_t sig[64]) {
@@ -150,7 +250,8 @@ static bool sig_ok(const uint8_t digest[32], const uint8_t sig[64]) {
 }
 
 static void abort_upload(void) {
-    if (up.active) esp_ota_abort(up.handle);
+    if (up.ota_begun) esp_ota_abort(up.handle);
+    up.ota_begun = false;
     up.active = false;
 }
 
@@ -182,7 +283,7 @@ static void encode_state(cbor_enc_t *e) {
         cbor_kv_uint(e, "image", 0);
         cbor_kv_uint(e, "slot", (uint64_t)i);
         cbor_kv_tstr(e, "version", v);
-        if (have) cbor_kv_bstr(e, "hash", rec.file, 32);
+        if (have && is_nonzero32(rec.file)) cbor_kv_bstr(e, "hash", rec.file, 32);
         else { uint8_t z[32] = {0}; cbor_kv_bstr(e, "hash", z, 32); }
         cbor_kv_bool(e, "bootable", bootable);
         cbor_kv_bool(e, "pending", i != me && test_armed);
@@ -236,6 +337,139 @@ static int h_state_write(const smp_req_t *req, cbor_enc_t *e) {
     return 0;
 }
 
+/* Delta decoder callbacks for ESP32 OTA partitions. */
+static int esp_delta_on_hdr(void *ctx, const btgd_hdr_t *hdr) {
+    (void)ctx;
+    if (!(hdr->flags & BTGD_F_HAS_SIG)) return DELTA_ERR_CORRUPT;
+    if (hdr->new_len == 0 || hdr->new_len > up.part->size) return DELTA_ERR_SIZE;
+    if (hdr->base_len > up.base_part->size) return DELTA_ERR_BASE;
+
+    /* Verify active slot matches base_sha256 BEFORE touching the inactive slot. */
+    uint8_t base_sha[32];
+    if (!hash_partition(up.base_part, hdr->base_len, base_sha)) return DELTA_ERR_IO;
+    if (memcmp(base_sha, hdr->base_sha256, 32) != 0) {
+        ESP_LOGW(TAG, "delta base_sha256 mismatch (active slot differs)");
+        return DELTA_ERR_BASE;
+    }
+    if (esp_ota_begin(up.part, OTA_WITH_SEQUENTIAL_WRITES, &up.handle) != ESP_OK)
+        return DELTA_ERR_IO;
+    up.ota_begun = true;
+    test_armed = false;
+    drop_rec(up.target);
+    ESP_LOGI(TAG, "delta %u -> %u bytes into slot %c (base verified)",
+             (unsigned)hdr->base_len, (unsigned)hdr->new_len, "AB"[up.target]);
+    return DELTA_OK;
+}
+
+static int esp_delta_read_base(void *ctx, uint32_t off, uint8_t *dst, size_t n) {
+    (void)ctx;
+    return esp_partition_read(up.base_part, off, dst, n) == ESP_OK ? 0 : -1;
+}
+
+static int esp_delta_write_out(void *ctx, const uint8_t *src, size_t n) {
+    (void)ctx;
+    return esp_ota_write(up.handle, src, n) == ESP_OK ? 0 : -1;
+}
+
+static int map_delta_err(int rc) {
+    switch (rc) {
+    case DELTA_ERR_MAGIC:
+    case DELTA_ERR_VERSION:
+        return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER_MAGIC);
+    case DELTA_ERR_SIZE:
+        return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
+    case DELTA_ERR_BASE:
+    case DELTA_ERR_HASH:
+        return SMP_GERR(IMG_ERR_INVALID_HASH);
+    case DELTA_ERR_IO:
+        return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+    default:
+        return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+    }
+}
+
+static int feed_full_inner(const uint8_t *p, size_t n) {
+    uint32_t img_len = up.inner_len - SIG_LEN;
+    size_t img_part = 0;
+    if (up.inner_off < img_len)
+        img_part = (up.inner_off + n <= img_len) ? n : (img_len - up.inner_off);
+    if (img_part) {
+        sha256_update(&up.img_sha, p, img_part);
+        if (esp_ota_write(up.handle, p, img_part) != ESP_OK)
+            return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+    }
+    if (n > img_part) {
+        size_t sig_off = up.inner_off + img_part - img_len;
+        memcpy(up.sig + sig_off, p + img_part, n - img_part);
+    }
+    up.inner_off += (uint32_t)n;
+    return 0;
+}
+
+static int feed_inner(const uint8_t *p, size_t n) {
+    if (!n) return 0;
+    sha256_update(&up.inner_file_ctx, p, n);
+    if (!up.inner_decided) {
+        size_t need = 4 - up.inner_peek_fill;
+        size_t take = n < need ? n : need;
+        memcpy(up.inner_peek + up.inner_peek_fill, p, take);
+        up.inner_peek_fill += take;
+        p += take;
+        n -= take;
+        if (up.inner_peek_fill < 4) return 0;
+
+        up.inner_decided = true;
+        if (btgd_is_magic(up.inner_peek)) {
+            up.is_delta = true;
+            delta_init(&up.dec, esp_delta_on_hdr, esp_delta_read_base, esp_delta_write_out, NULL);
+            int rc = delta_feed(&up.dec, up.inner_peek, 4);
+            if (rc != DELTA_OK) return map_delta_err(rc);
+        } else {
+            up.is_delta = false;
+            if (up.inner_len <= SIG_LEN) return SMP_GERR(IMG_ERR_INVALID_LENGTH);
+            if (up.inner_len - SIG_LEN > up.part->size) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
+            if (up.inner_peek[0] != ESP_IMAGE_HEADER_MAGIC)
+                return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER_MAGIC);
+            if (esp_ota_begin(up.part, OTA_WITH_SEQUENTIAL_WRITES, &up.handle) != ESP_OK)
+                return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+            up.ota_begun = true;
+            test_armed = false;
+            drop_rec(up.target);
+            int rc = feed_full_inner(up.inner_peek, 4);
+            if (rc != 0) return rc;
+        }
+    }
+    if (!n) return 0;
+    if (up.is_delta) {
+        int rc = delta_feed(&up.dec, p, n);
+        return rc == DELTA_OK ? 0 : map_delta_err(rc);
+    }
+    return feed_full_inner(p, n);
+}
+
+static int feed_outer_span(uint32_t start_off, const uint8_t *p, size_t n) {
+    if (!n) return 0;
+    uint32_t end_off = start_off + (uint32_t)n;
+    if (up.env_wrapped && start_off < up.tlv_start) {
+        uint32_t h_end = end_off < up.tlv_start ? end_off : up.tlv_start;
+        sha256_update(&up.env_sha, p, h_end - start_off);
+    }
+    if (start_off < up.inner_end && end_off > up.inner_start) {
+        uint32_t s = start_off > up.inner_start ? start_off : up.inner_start;
+        uint32_t e = end_off < up.inner_end ? end_off : up.inner_end;
+        int rc = feed_inner(p + (s - start_off), e - s);
+        if (rc != 0) return rc;
+    }
+    if (up.env_wrapped && end_off > up.tlv_start) {
+        uint32_t s = start_off > up.tlv_start ? start_off : up.tlv_start;
+        size_t tlen = end_off - s;
+        if (up.tlv_fill + tlen > sizeof up.tlv_buf) return SMP_GERR(IMG_ERR_INVALID_TLV);
+        memcpy(up.tlv_buf + up.tlv_fill, p + (s - start_off), tlen);
+        up.tlv_fill += tlen;
+    }
+    return 0;
+}
+
 static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
     int me = running_slot();
     if (me < 0) return MGMT_ERR_ENOTSUP;
@@ -248,29 +482,28 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
     size_t slen = 0;
     bool have_sha = cbor_get_bstr(req->payload, req->plen, "sha", &sha, &slen) && slen == 32;
     const esp_partition_t *dest = slot_part(me ^ 1);
-    if (!dest) return MGMT_ERR_ENOTSUP;
+    const esp_partition_t *base = slot_part(me);
+    if (!dest || !base) return MGMT_ERR_ENOTSUP;
 
     if (off == 0) {
         if (!cbor_get_uint(req->payload, req->plen, "len", &len) || len <= SIG_LEN)
             return SMP_GERR(IMG_ERR_INVALID_LENGTH);
-        if (len - SIG_LEN > dest->size) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
+        if (len > dest->size + 512u) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
         if (up.active && have_sha && up.have_file_sha && memcmp(sha, up.file_sha, 32) == 0 && up.len == len) {
             cbor_kv_uint(e, "off", up.off);
             return 0;
         }
         abort_upload();
         memset(&up, 0, sizeof up);
-        if (esp_ota_begin(dest, (size_t)(len - SIG_LEN), &up.handle) != ESP_OK)
-            return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
         up.active = true;
         up.part = dest;
+        up.base_part = base;
         up.target = me ^ 1;
         up.len = (uint32_t)len;
         if (have_sha) { memcpy(up.file_sha, sha, 32); up.have_file_sha = true; }
         sha256_init(&up.img_sha);
-        sha256_init(&up.file_ctx);
-        test_armed = false;
-        drop_rec(up.target);
+        sha256_init(&up.inner_file_ctx);
+        sha256_init(&up.env_sha);
         ESP_LOGI(TAG, "upload of %u bytes into slot %c", (unsigned)len, "AB"[up.target]);
     } else if (!up.active) {
         return SMP_GERR(IMG_ERR_FLASH_CONTEXT_NOT_SET);
@@ -281,51 +514,131 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
 
     if (dlen && data) {
         if (up.off + dlen > up.len) { abort_upload(); return SMP_GERR(IMG_ERR_INVALID_IMAGE_DATA_OVERRUN); }
-        uint32_t img_len = up.len - SIG_LEN;
-        sha256_update(&up.file_ctx, data, dlen);
-        size_t img_part = 0;
-        if (up.off < img_len) img_part = (up.off + dlen <= img_len) ? dlen : img_len - up.off;
-        if (img_part) {
-            if (!up.saw_magic) {
-                if (data[0] != ESP_IMAGE_HEADER_MAGIC) {
-                    abort_upload();
-                    return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER_MAGIC);
+        const uint8_t *p = data;
+        size_t rem = dlen;
+        uint32_t cur = up.off;
+
+        if (!up.env_decided) {
+            while (rem && !up.env_decided) {
+                size_t want = (up.env_hdr_fill < 4) ? (4 - up.env_hdr_fill) : (MCUBOOT_HDR_SIZE - up.env_hdr_fill);
+                size_t take = rem < want ? rem : want;
+                memcpy(up.env_hdr + up.env_hdr_fill, p, take);
+                up.env_hdr_fill += take;
+                p += take;
+                rem -= take;
+                cur += (uint32_t)take;
+
+                if (up.env_hdr_fill == 4) {
+                    uint32_t magic = (uint32_t)up.env_hdr[0] | ((uint32_t)up.env_hdr[1] << 8) |
+                                     ((uint32_t)up.env_hdr[2] << 16) | ((uint32_t)up.env_hdr[3] << 24);
+                    if (magic != MCUBOOT_MAGIC) {
+                        up.env_decided = true;
+                        up.env_wrapped = false;
+                        up.inner_start = 0;
+                        up.inner_end = up.len;
+                        up.tlv_start = up.len;
+                        up.inner_len = up.len;
+                        int rc = feed_outer_span(0, up.env_hdr, up.env_hdr_fill);
+                        if (rc != 0) { abort_upload(); return rc; }
+                    }
+                } else if (up.env_hdr_fill == MCUBOOT_HDR_SIZE) {
+                    mcuboot_hdr_t mh;
+                    if (!mcuboot_parse_hdr(up.env_hdr, &mh)) {
+                        abort_upload();
+                        return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+                    }
+                    uint64_t iend = (uint64_t)mh.hdr_size + mh.img_size;
+                    uint64_t tstart = iend + mh.protect_tlv_size;
+                    if (mh.img_size == 0 || tstart > up.len || (up.len - tstart) > sizeof up.tlv_buf) {
+                        abort_upload();
+                        return SMP_GERR(IMG_ERR_INVALID_LENGTH);
+                    }
+                    up.env_decided = true;
+                    up.env_wrapped = true;
+                    up.inner_start = mh.hdr_size;
+                    up.inner_end = (uint32_t)iend;
+                    up.tlv_start = (uint32_t)tstart;
+                    up.inner_len = mh.img_size;
+                    int rc = feed_outer_span(0, up.env_hdr, MCUBOOT_HDR_SIZE);
+                    if (rc != 0) { abort_upload(); return rc; }
                 }
-                up.saw_magic = true;
-            }
-            sha256_update(&up.img_sha, data, img_part);
-            if (esp_ota_write(up.handle, data, img_part) != ESP_OK) {
-                abort_upload();
-                return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
             }
         }
-        if (dlen > img_part) {
-            size_t sig_off = up.off + img_part - img_len;
-            memcpy(up.sig + sig_off, data + img_part, dlen - img_part);
+        if (rem) {
+            int rc = feed_outer_span(cur, p, rem);
+            if (rc != 0) { abort_upload(); return rc; }
         }
         up.off += (uint32_t)dlen;
     }
 
     if (up.off >= up.len) {
-        uint8_t digest[32];
-        sha256_final(&up.img_sha, digest);
-        if (!sig_ok(digest, up.sig)) {
+        if (!up.env_decided || !up.inner_decided || !up.ota_begun) {
             abort_upload();
-            ESP_LOGW(TAG, "signature rejected");
-            return SMP_GERR(IMG_ERR_INVALID_HASH);
+            return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
         }
+        slot_rec_t rec;
+        memset(&rec, 0, sizeof rec);
+
+        if (up.is_delta) {
+            int rc = delta_finish(&up.dec);
+            if (rc != DELTA_OK) {
+                abort_upload();
+                ESP_LOGW(TAG, "delta finish failed (%d)", rc);
+                return map_delta_err(rc);
+            }
+            if (!sig_ok(up.dec.hdr.new_sha256, up.dec.hdr.sig)) {
+                abort_upload();
+                ESP_LOGW(TAG, "delta signature rejected");
+                return SMP_GERR(IMG_ERR_INVALID_HASH);
+            }
+            memcpy(rec.img, up.dec.hdr.new_sha256, 32);
+            memcpy(rec.canon, up.dec.hdr.new_file_sha256, 32);
+            rec.img_len = up.dec.hdr.new_len;
+        } else {
+            uint8_t digest[32];
+            sha256_final(&up.img_sha, digest);
+            if (!sig_ok(digest, up.sig)) {
+                abort_upload();
+                ESP_LOGW(TAG, "signature rejected");
+                return SMP_GERR(IMG_ERR_INVALID_HASH);
+            }
+            memcpy(rec.img, digest, 32);
+            sha256_final(&up.inner_file_ctx, rec.canon);
+            rec.img_len = up.inner_len - SIG_LEN;
+        }
+
+        if (up.env_wrapped) {
+            uint8_t tlv_sha[32], env_digest[32];
+            if (!mcuboot_find_sha256_tlv(up.tlv_buf, up.tlv_fill, tlv_sha)) {
+                abort_upload();
+                return SMP_GERR(IMG_ERR_INVALID_TLV);
+            }
+            sha256_final(&up.env_sha, env_digest);
+            if (memcmp(env_digest, tlv_sha, 32) != 0) {
+                abort_upload();
+                ESP_LOGW(TAG, "mcuboot TLV sha256 mismatch");
+                return SMP_GERR(IMG_ERR_INVALID_HASH);
+            }
+            memcpy(rec.file, tlv_sha, 32);
+        } else if (up.is_delta) {
+            sha256_final(&up.inner_file_ctx, rec.file);
+        } else {
+            memcpy(rec.file, rec.canon, 32);
+        }
+
         if (esp_ota_end(up.handle) != ESP_OK) {
+            up.ota_begun = false;
             up.active = false;
             return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
         }
+        up.ota_begun = false;
         up.active = false;
-        slot_rec_t rec;
-        sha256_final(&up.file_ctx, rec.file);
-        rec.img_len = up.len - SIG_LEN;
         if (!save_rec(up.target, &rec)) return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
         char v[32];
         version_str(up.target, v, sizeof v);
-        ESP_LOGI(TAG, "slot %c holds a verified image %s", "AB"[up.target], v);
+        ESP_LOGI(TAG, "slot %c holds verified %s%s image %s (%u B)",
+                 "AB"[up.target], up.env_wrapped ? "mcuboot+" : "",
+                 up.is_delta ? "delta" : "full", v, (unsigned)rec.img_len);
     }
     cbor_kv_uint(e, "off", up.off);
     return 0;
@@ -368,6 +681,27 @@ static int h_slot_info(const smp_req_t *req, cbor_enc_t *e) {
     return 0;
 }
 
+/* Group 1, ID 7 (read): delta capability & active-slot base image identity.
+ * Older firmware without delta support returns MGMT_ERR_ENOTSUP, allowing host
+ * tooling to automatically fall back to legacy full uploads. */
+static int h_delta_info(const smp_req_t *req, cbor_enc_t *e) {
+    (void)req;
+    int me = running_slot();
+    if (me < 0) return MGMT_ERR_ENOTSUP;
+    uint32_t blen = 0;
+    uint8_t bsha[32];
+    if (!get_slot_base(me, &blen, bsha)) return SMP_GERR(IMG_ERR_NO_IMAGE);
+    char v[32];
+    version_str(me, v, sizeof v);
+    cbor_kv_uint(e, "proto", BTGD_VERSION);
+    cbor_kv_uint(e, "slot", (uint64_t)me);
+    cbor_kv_uint(e, "len", blen);
+    cbor_kv_bstr(e, "sha", bsha, 32);
+    cbor_kv_bool(e, "body", false);
+    cbor_kv_tstr(e, "version", v);
+    return 0;
+}
+
 bool img_mgmt_test_armed(void) { return test_armed; }
 
 const esp_partition_t *img_mgmt_test_partition(void) {
@@ -382,5 +716,6 @@ const smp_cmd_t smp_img_cmds[] = {
     { SMP_GROUP_IMAGE, 1, true,  h_upload },
     { SMP_GROUP_IMAGE, 5, true,  h_erase },
     { SMP_GROUP_IMAGE, 6, false, h_slot_info },
+    { SMP_GROUP_IMAGE, 7, false, h_delta_info },
     { 0, 0, false, NULL },
 };

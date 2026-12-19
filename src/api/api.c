@@ -178,6 +178,7 @@ void api_reply_err(api_reply_fn reply, void *ctx, long id, const char *code, con
  * the host-visible end of an application handshake. On a build with no LE
  * central the symbol stays null. */
 void le_on_profile_telemetry(const char *topic, const char *json) __attribute__((weak));
+void gatt_server_ws_emit(const char *line) __attribute__((weak));
 
 void api_emit(const char *topic, const char *json) {
     if (le_on_profile_telemetry) { le_on_profile_telemetry(topic, json); }
@@ -195,6 +196,9 @@ void api_emit(const char *topic, const char *json) {
                  "\"event %s dropped: %d bytes exceeds the frame buffer\"}}", topic, n);
     }
     http_broadcast_line(line);
+    if (gatt_server_ws_emit && strcmp(topic, "tel.sample") != 0) {
+        gatt_server_ws_emit(line);
+    }
 }
 
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {

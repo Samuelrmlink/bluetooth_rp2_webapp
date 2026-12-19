@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Make an OTA release file: build/btgw.bin || 64-byte signature.
+"""Make an OTA release file: build/btgw.bin || 64-byte signature, or an MCUboot-wrapped
+full image for unmodified nRF Connect / Device Manager (--mcuboot).
 
-Usage: ota_release.py [image.bin] [--out btgw-<ver>.smp.bin]
+Usage:
+  ota_release.py [image.bin] [--out btgw-<ver>.smp.bin]
+  ota_release.py [image.bin] --mcuboot [--out btgw-<ver>.mcuboot.bin]
+
+Use --mcuboot to create a standalone full image (no base image needed) that
+unmodified nRF Connect / Device Manager can upload over BLE directly. Both
+modes also save the canonical signed image in ~/.cache/btgw/releases/ so
+future updates from this version can be delta-patched with tools/ota_delta.py.
 
 Then, with `pipx install smpmgr` (any address: 192.168.8.1 over USB-NCM, the
 LAN address, or 10.255.255.23 through WireGuard):
@@ -23,6 +31,7 @@ the first lost packet; smp_upload.py sends it again (1.234 over the tunnel:
 import pathlib, re, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ota_sign  # noqa: E402
+import ota_delta  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -37,12 +46,25 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     image = pathlib.Path(args[0]) if args else ROOT / "build/btgw.bin"
     out = pathlib.Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else None
+    mcuboot = "--mcuboot" in sys.argv
     data = image.read_bytes()
     digest, sig = ota_sign.sign(image)
+    ver = ota_delta.extract_esp_version(data) or version_of(image.parent)
+    signed = data + sig
     if out is None:
-        out = image.parent / f"btgw-{version_of(image.parent)}.smp.bin"
-    out.write_bytes(data + sig)
-    print(f"{out}: {len(data)} image bytes + 64 signature bytes; image sha256 {digest.hex()}")
+        suffix = ".mcuboot.bin" if mcuboot else ".smp.bin"
+        out = image.parent / f"btgw-{ver}{suffix}"
+    if mcuboot:
+        wrapped, tlv_sha = ota_delta.wrap_mcuboot(signed, ver)
+        out.write_bytes(wrapped)
+        print(f"{out}: {len(wrapped)} bytes (MCUboot v{ver}); tlv sha256 {tlv_sha.hex()}")
+    else:
+        out.write_bytes(signed)
+        print(f"{out}: {len(data)} image bytes + 64 signature bytes; image sha256 {digest.hex()}")
+    try:
+        ota_delta.cache_release(signed, version=ver, label=out.name)
+    except Exception as e:
+        print(f"warning: could not cache release: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -697,6 +697,26 @@ static int tel_n;
 static int flush_posted;
 static int64_t next_tel;
 
+/* Compact BLE-WS (NUS) async event FIFO; mirrors non-tel.sample events when a
+ * BLE central is subscribed to NUS TX notifications. */
+#define BLE_EVQ_BYTES 2048
+static uint8_t ble_evq[BLE_EVQ_BYTES];
+static size_t ble_evq_used;
+static int ble_evq_n;
+static char ble_ws_rx[1536];
+
+static int dispatch_op(const char *frame, char *dst, size_t cap);
+
+/* Caller holds evq_mu. */
+static void ble_evq_drop_first(void) {
+    if (ble_evq_n <= 0 || ble_evq_used < 2) { ble_evq_used = 0; ble_evq_n = 0; return; }
+    size_t n = 2 + ((size_t)ble_evq[0] | ((size_t)ble_evq[1] << 8));
+    if (n > ble_evq_used) n = ble_evq_used;
+    memmove(ble_evq, ble_evq + n, ble_evq_used - n);
+    ble_evq_used -= n;
+    ble_evq_n--;
+}
+
 static int ws_file_frame(const char *frame) {
     char op[48];
     if (!pex_json_str(frame, "op", op, sizeof op)) return 0;
@@ -770,14 +790,59 @@ void http_api_emit(const char *topic, const char *json) {
         at[1] = (uint8_t)(len >> 8);
         evq_used += 2 + len;
         tel_n++;
+        /* Mirror async events (except 1 Hz tel.sample) to subscribed BLE-WS clients. */
+        if (strcmp(topic, "tel.sample") != 0 && len + 2 <= BLE_EVQ_BYTES && ble_pex_ws_has_subs()) {
+            while (ble_evq_n > 0 && ble_evq_used + 2 + len > BLE_EVQ_BYTES) ble_evq_drop_first();
+            if (ble_evq_used + 2 + len <= BLE_EVQ_BYTES) {
+                uint8_t *bat = ble_evq + ble_evq_used;
+                bat[0] = (uint8_t)(len & 0xff);
+                bat[1] = (uint8_t)(len >> 8);
+                memcpy(bat + 2, at + 2, len);
+                ble_evq_used += 2 + len;
+                ble_evq_n++;
+            }
+        }
     }
     xSemaphoreGiveRecursive(evq_mu);
+}
+
+static void ble_ws_poll(void) {
+    if (!mu || !out_buf) return;
+    /* 1. Handle any inbound NUS JSON-RPC command line. */
+    uint16_t bconn = 0;
+    size_t rn = ble_pex_ws_take(ble_ws_rx, sizeof ble_ws_rx, &bconn);
+    if (rn > 0) {
+        xSemaphoreTakeRecursive(mu, portMAX_DELAY);
+        int on = dispatch_op(ble_ws_rx, out_buf, OUT_SZ);
+        if (on > 0) ble_pex_ws_send_line(bconn, out_buf, (size_t)on);
+        xSemaphoreGiveRecursive(mu);
+    }
+    /* 2. Drain up to 2 queued async events to subscribed BLE-WS centrals. */
+    if (!evq_mu || ble_evq_n <= 0) return;
+    for (int k = 0; k < 2; k++) {
+        size_t elen = 0;
+        xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+        if (ble_evq_n > 0 && ble_evq_used >= 2) {
+            elen = (size_t)ble_evq[0] | ((size_t)ble_evq[1] << 8);
+            if (elen > 0 && 2 + elen <= ble_evq_used && elen < sizeof ble_ws_rx) {
+                memcpy(ble_ws_rx, ble_evq + 2, elen);
+                ble_ws_rx[elen] = 0;
+            } else {
+                elen = 0;
+            }
+            ble_evq_drop_first();
+        }
+        xSemaphoreGiveRecursive(evq_mu);
+        if (!elen) break;
+        ble_pex_ws_broadcast_line(ble_ws_rx, elen);
+    }
 }
 
 void http_api_poll(void) {
     int64_t now = esp_timer_get_time();
     char data[80];
     peer_fwd_poll();
+    ble_ws_poll();
     if (now >= next_tel) {
         next_tel = now + 1000000;
         snprintf(data, sizeof data, "{\"heap\":%lu,\"uptime_ms\":%llu}",
