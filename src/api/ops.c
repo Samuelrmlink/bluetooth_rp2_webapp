@@ -56,6 +56,12 @@ extern const op_module_t op_module_ui;
 #if CONFIG_NET_GW_LAN && CONFIG_NET_HTTP_SERVER
 extern const op_module_t op_module_gw;
 #endif
+#if CONFIG_USBH
+extern const op_module_t op_module_usb;
+#endif
+#if CONFIG_RADIO_ESP_C6
+extern const op_module_t op_module_c6;
+#endif
 
 static const op_module_t *const modules[] = {
     &op_module_sys,
@@ -102,6 +108,12 @@ static const op_module_t *const modules[] = {
 #endif
 #if CONFIG_NET_GW_LAN && CONFIG_NET_HTTP_SERVER
     &op_module_gw,
+#endif
+#if CONFIG_USBH
+    &op_module_usb,
+#endif
+#if CONFIG_RADIO_ESP_C6
+    &op_module_c6,
 #endif
 };
 #define N_MODULES (sizeof(modules) / sizeof(modules[0]))

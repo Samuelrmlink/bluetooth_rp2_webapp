@@ -24,11 +24,15 @@
 #include "fs_lfs.h"
 #include "http_api.h"
 #include "mdns_adv.h"
+#include "peer_fwd.h"
 #include "pex_host.h"
 #include "role_hw.h"
 #include "serial_cli.h"
 #include "smp_udp.h"
 #include "wifi_sta.h"
+#if CONFIG_BTGW_USBH_MAX3421
+#include "usb/usbh_esp_core.h"
+#endif
 
 #include "lwip/opt.h"
 #include "lwip/tcpip.h"
@@ -64,6 +68,7 @@ static void eth_task(void *arg) {
 
 static void poll_task(void *arg) {
     (void)arg;
+    peer_fwd_set_poll_task(xTaskGetCurrentTaskHandle());
     for (;;) {
         pex_host_poll();
         role_hw_poll();
@@ -74,7 +79,7 @@ static void poll_task(void *arg) {
         bool ser_act = serial_cli_poll();
         TickType_t d = pdMS_TO_TICKS(ser_act ? 2 : 15);
         if (d < 1) d = 1;
-        vTaskDelay(d);
+        ulTaskNotifyTake(pdTRUE, d);
     }
 }
 
@@ -105,6 +110,9 @@ void app_main(void) {
     if (eth_up && xTaskCreate(eth_task, "eth", CONFIG_BTGW_ETH_TASK_STACK, NULL, 4, NULL) != pdPASS) {
         ESP_LOGW(TAG, "ethernet poll task was not created");
     }
+#if CONFIG_BTGW_USBH_MAX3421
+    (void)usbh_esp_init();
+#endif
     pex_host_init();
     smp_udp_start();
     wifi_start_from_cfg();

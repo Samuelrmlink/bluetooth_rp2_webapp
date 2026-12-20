@@ -32,6 +32,14 @@ config BOARD_WAVESHARE_RP2350B_PLUS_W
       (CYW43439) wired on GPIO 36..39. boards/waveshare_rp2350b_plus_w.h
       sets PICO_RP2350A=0 and rp2350-arm-s.
 
+config BOARD_FRUIT_JAM
+    bool "Adafruit Fruit Jam (RP2350B, 16 MB flash, 8 MB PSRAM, ESP32-C6)"
+    help
+      Adafruit Fruit Jam: RP2350B (48 GPIOs), 16 MB QSPI Flash, 8 MB QSPI
+      PSRAM (CS=GP47), ESP32-C6 SPI1 RF co-processor (Wi-Fi 6 + BLE 5.3),
+      4-bit SDIO MicroSD on GP34..39, and Dual-Role PIO-USB CH334F Hub.
+      boards/adafruit_fruit_jam.h sets PICO_RP2350A=0 and rp2350-arm-s.
+
 config BOARD_PICO_W
     bool "Raspberry Pi Pico W (RP2040)"
     help
@@ -39,6 +47,13 @@ config BOARD_PICO_W
       rp2040. The images under configs/picow_*_defconfig are the small
       ones: PEX and BLE, with Classic, Ethernet, and the HTTP server
       each optional. Not the product image.
+
+config BOARD_FEATHER_RP2040_USBH
+    bool "Adafruit Feather RP2040 USB Host (RP2040, 8 MB flash)"
+    help
+      Adafruit Feather RP2040 with USB Type A Host. RP2040, 264 KB SRAM,
+      8 MB flash, native USB-C Device (rhport 0) + PIO-USB Host on
+      GPIO 16/17/18 (rhport 1). Optional external CYW43439 on GPIO 9..12.
 
 config BOARD_ESP32_C5
     bool "ESP32-C5"
@@ -49,6 +64,99 @@ config BOARD_ESP32_C5
 endchoice
 
 source "src/radio/Kconfig"
+
+if RADIO_CYW43
+config RADIO_CYW43_CUSTOM_PINS
+    bool "Override CYW43439 SPI GPIO pins (external module)"
+    default y if BOARD_FEATHER_RP2040_USBH
+    default n
+    help
+      Use custom GPIOs for an externally wired CYW43439 module (default
+      GPIO 9..12 on Adafruit Feather RP2040 USB Host).
+
+if RADIO_CYW43_CUSTOM_PINS
+config RADIO_CYW43_PIN_REG_ON
+    int "External CYW43439 WL_REG_ON GPIO"
+    default 9
+
+config RADIO_CYW43_PIN_CS
+    int "External CYW43439 WL_CS GPIO"
+    default 10
+
+config RADIO_CYW43_PIN_CLK
+    int "External CYW43439 WL_CLK GPIO"
+    default 11
+
+config RADIO_CYW43_PIN_DAT
+    int "External CYW43439 WL_DATA / HOST_WAKE GPIO"
+    default 12
+endif
+
+config RADIO_CYW43_PIO_CLKDIV
+    int "CYW43439 PIO SPI clock divider (0 = auto)"
+    default 0
+    help
+      Integer PIO clock divider for CYW43439 SPI. When 0, automatically
+      scales from system clock (4 when >= 200 MHz, SDK default otherwise).
+endif
+
+config RADIO_ESP_C6
+    bool "ESP32-C6 SPI RF Co-Processor (Wi-Fi 6 + BLE 5.3)"
+    default y if BOARD_FRUIT_JAM
+    default n
+    select SPI_BUS
+    help
+      ESP32-C6 RF co-processor over SPI1 using fixed 1600 B full-duplex DMA
+      frames (include/esp_c6_proto.h) for Wi-Fi 6 L2 (STA+AP) and BLE 5.3
+      BTstack HCI H4. Default radio on Adafruit Fruit Jam.
+
+if RADIO_ESP_C6
+config RADIO_ESP_C6_SPI_BUS
+    int "ESP32-C6 SPI block (0 or 1)"
+    range 0 1
+    default 1
+
+config RADIO_ESP_C6_SCK
+    int "ESP32-C6 SPI SCK GPIO"
+    default 30
+
+config RADIO_ESP_C6_MOSI
+    int "ESP32-C6 SPI MOSI (TX) GPIO"
+    default 31
+
+config RADIO_ESP_C6_MISO
+    int "ESP32-C6 SPI MISO (RX) GPIO"
+    default 28
+
+config RADIO_ESP_C6_CS
+    int "ESP32-C6 SPI CS GPIO"
+    default 46
+
+config RADIO_ESP_C6_BUSY
+    int "ESP32-C6 BUSY handshake GPIO (in, HIGH = C6 slave DMA ready)"
+    default 3
+
+config RADIO_ESP_C6_IRQ
+    int "ESP32-C6 IRQ / BOOT GPIO (in, HIGH = C6 has queued RX frame)"
+    default 23
+
+config RADIO_ESP_C6_RESET
+    int "ESP32-C6 RESET GPIO (out, active-low)"
+    default 22
+
+config RADIO_ESP_C6_BAUD_HZ
+    int "ESP32-C6 SPI clock frequency (Hz)"
+    default 20000000
+endif
+
+config LWIP_PBUF_POOL_SIZE
+    int "lwIP RX pbuf pool size"
+    default 16
+    help
+      Number of pbufs in lwIP's PBUF_POOL (each ~1.5 KB). 16 is the default
+      for RP2350/Pico W; Feather RP2040 USB Host Wi-Fi uses 24.
+
+source "src/usb/Kconfig"
 source "src/can/Kconfig"
 source "src/net/Kconfig"
 source "src/bt/Kconfig"

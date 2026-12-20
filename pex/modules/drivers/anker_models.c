@@ -749,7 +749,7 @@ static void emit_one(const anker_emit *em, uint8_t kind, const char *name, const
     }
 }
 
-int anker_decode(int id, anker_next_fn next, void *st, int want_unknown, const anker_emit *em, int *tlv_count) {
+static int find_field(int id, uint8_t tag, const field_t **out) {
     const field_t *fields = NULL;
     size_t nf = 0;
     if (id == ANKER_MODEL_A1761) {
@@ -757,6 +757,131 @@ int anker_decode(int id, anker_next_fn next, void *st, int want_unknown, const a
     } else if (id == ANKER_MODEL_A2687) {
         fields = F2687; nf = sizeof F2687 / sizeof F2687[0];
     }
+    for (size_t i = 0; i < nf; i++) {
+        if (fields[i].tag == tag) {
+            if (out) { *out = &fields[i]; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int decode_raw_u32(const uint8_t *raw, size_t raw_len, uint32_t *out) {
+    if (!raw || raw_len < 2) { return 0; }
+    const uint8_t *p = raw + 1;
+    size_t n = raw_len - 1;
+    if (n == 1) { *out = p[0]; return 1; }
+    if (n == 2) { *out = ru16(p); return 1; }
+    if (n == 4) { *out = ru32(p); return 1; }
+    return 0;
+}
+
+int anker_tlv_find_prev(const uint8_t *prev, size_t prev_len, uint8_t tag,
+                        const uint8_t **raw_out, uint16_t *len_out) {
+    if (!prev || prev_len < 2) { return 0; }
+    size_t off = 0;
+    while (off + 1 < prev_len) {
+        uint8_t t = prev[off];
+        uint8_t n = prev[off + 1];
+        if (off + 2 + (size_t)n > prev_len) { break; }
+        if (t == tag) {
+            if (raw_out) { *raw_out = prev + off + 2; }
+            if (len_out) { *len_out = n; }
+            return 1;
+        }
+        off += 2 + (size_t)n;
+    }
+    return 0;
+}
+
+int anker_delta_classify(int model_id, const uint8_t *prev, size_t prev_len,
+                         const anker_in *in, int allow_suppress, int *is_pwr) {
+    if (is_pwr) { *is_pwr = 0; }
+    if (!in || in->tag == 0xa1 || in->tag == 0xfe) { return ANKER_DELTA_SAME; }
+    if (!find_field(model_id, in->tag, NULL)) { return ANKER_DELTA_SAME; }
+
+    int pwr = 0;
+    if (model_id == ANKER_MODEL_A2687 && in->tag >= 0xa5 && in->tag <= 0xa7) { pwr = 1; }
+    else if (model_id == ANKER_MODEL_A1761 && in->tag >= 0xa5 && in->tag <= 0xb0) { pwr = 1; }
+    if (is_pwr) { *is_pwr = pwr; }
+
+    const uint8_t *old_raw = NULL;
+    uint16_t old_len = 0;
+    if (!anker_tlv_find_prev(prev, prev_len, in->tag, &old_raw, &old_len)) {
+        return ANKER_DELTA_EMIT;
+    }
+    if (in->raw && in->raw_len == old_len && (old_len == 0 || memcmp(in->raw, old_raw, old_len) == 0)) {
+        return ANKER_DELTA_SAME;
+    }
+    if (!pwr || !allow_suppress) { return ANKER_DELTA_EMIT; }
+
+    if (model_id == ANKER_MODEL_A2687) {
+        const uint8_t *np = NULL;
+        size_t nn = 0;
+        if (after_type(in, &np, &nn) && np && nn >= 7 && old_raw && old_len >= 8) {
+            const uint8_t *op = old_raw + 1;
+            int32_t mv = (int32_t)ru16(np + 1), old_mv = (int32_t)ru16(op + 1);
+            int32_t ma = (int32_t)ru16(np + 3), old_ma = (int32_t)ru16(op + 3);
+            int32_t cw = (int32_t)ru16(np + 5), old_cw = (int32_t)ru16(op + 5);
+            int32_t d_cw = cw >= old_cw ? cw - old_cw : old_cw - cw;
+            int32_t d_mv = mv >= old_mv ? mv - old_mv : old_mv - mv;
+            int32_t d_ma = ma >= old_ma ? ma - old_ma : old_ma - ma;
+            if (np[0] == op[0] && (cw == 0) == (old_cw == 0)
+                && d_cw < 50 && d_mv < 250 && d_ma < 100) {
+                return ANKER_DELTA_SUPPRESS;
+            }
+        }
+        return ANKER_DELTA_EMIT;
+    }
+    if (model_id == ANKER_MODEL_A1761) {
+        uint32_t new_w = 0, old_w = 0;
+        if (take_num(in, &new_w) && decode_raw_u32(old_raw, old_len, &old_w)) {
+            uint32_t dw = new_w >= old_w ? new_w - old_w : old_w - new_w;
+            if ((new_w == 0) == (old_w == 0) && dw < 2) {
+                return ANKER_DELTA_SUPPRESS;
+            }
+        }
+        return ANKER_DELTA_EMIT;
+    }
+    return ANKER_DELTA_EMIT;
+}
+
+size_t anker_delta_merge(int model_id, const uint8_t *prev, size_t prev_len,
+                         const uint8_t *cur, size_t cur_len,
+                         uint8_t *out, size_t out_cap, int allow_suppress) {
+    if (!cur || !out) { return 0; }
+    size_t off = 0, pos = 0;
+    while (off + 1 < cur_len) {
+        uint8_t tag = cur[off];
+        uint8_t len = cur[off + 1];
+        if (off + 2 + (size_t)len > cur_len) { break; }
+        const uint8_t *src = cur + off + 2;
+        uint16_t slen = len;
+        anker_in in;
+        memset(&in, 0, sizeof in);
+        in.tag = tag;
+        in.raw = src;
+        in.raw_len = slen;
+        if (anker_delta_classify(model_id, prev, prev_len, &in, allow_suppress, NULL) == ANKER_DELTA_SUPPRESS) {
+            const uint8_t *old_raw = NULL;
+            uint16_t old_len = 0;
+            if (anker_tlv_find_prev(prev, prev_len, tag, &old_raw, &old_len) && old_len <= 255) {
+                src = old_raw;
+                slen = old_len;
+            }
+        }
+        if (pos + 2 + (size_t)slen > out_cap) { return 0; }
+        out[pos++] = tag;
+        out[pos++] = (uint8_t)slen;
+        if (slen) { memcpy(out + pos, src, slen); }
+        pos += slen;
+        off += 2 + (size_t)len;
+    }
+    return pos;
+}
+
+int anker_decode_filtered(int id, anker_next_fn next, void *st, int want_unknown,
+                          anker_keep_fn keep, void *kctx, const anker_emit *em, int *tlv_count) {
     if (!next || !em || !em->i64 || !em->str || !em->obj || !em->end) { return -1; }
     derived_t d;
     memset(&d, 0, sizeof d);
@@ -768,17 +893,10 @@ int anker_decode(int id, anker_next_fn next, void *st, int want_unknown, const a
     while (next(st, &in)) {
         count++;
         if (in.tag == 0xa1 || in.tag == 0xfe) { continue; }
-        const char *name = NULL;
-        uint8_t kind = 0;
-        for (size_t i = 0; i < nf; i++) {
-            if (fields[i].tag == in.tag) {
-                name = fields[i].name;
-                kind = fields[i].kind;
-                break;
-            }
-        }
-        if (name) {
-            emit_one(em, kind, name, &in, &d);
+        if (keep && !keep(kctx, &in)) { continue; }
+        const field_t *f = NULL;
+        if (find_field(id, in.tag, &f)) {
+            emit_one(em, f->kind, f->name, &in, &d);
         } else if (want_unknown && nu < 8) {
             const uint8_t *p;
             size_t n;
@@ -823,4 +941,8 @@ int anker_decode(int id, anker_next_fn next, void *st, int want_unknown, const a
     }
     if (tlv_count) { *tlv_count = count; }
     return 0;
+}
+
+int anker_decode(int id, anker_next_fn next, void *st, int want_unknown, const anker_emit *em, int *tlv_count) {
+    return anker_decode_filtered(id, next, st, want_unknown, NULL, NULL, em, tlv_count);
 }

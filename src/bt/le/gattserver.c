@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "btstack.h"
+#include "api/topic_mask.h"
 #include "bt/le/gattserver.h"
 #include "bt/registry.h"
 #include "autoconf.h"
@@ -123,6 +124,10 @@ void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn) { (void)fn; }
 void gatt_server_ws_poll(void) {}
 void gatt_server_ws_send_line(uint16_t con_handle, const char *line) { (void)con_handle; (void)line; }
 void gatt_server_ws_emit(const char *line) { (void)line; }
+void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) { (void)topic_bit; (void)line; }
+uint16_t gatt_server_ws_any_sub_mask(void) { return 0; }
+bool gatt_server_ws_get_sub_mask(uint16_t con_handle, uint16_t *out) { (void)con_handle; (void)out; return false; }
+bool gatt_server_ws_set_sub_mask(uint16_t con_handle, uint16_t mask) { (void)con_handle; (void)mask; return false; }
 
 bool gatt_server_begin_owner(void *owner, const char **err) {
     (void)owner; if (err) { *err = "BLE peripheral disabled"; } return false;
@@ -274,6 +279,8 @@ static uint16_t s_ws_rx_handle;
 static uint16_t s_ws_tx_handle;
 static uint16_t s_ws_con[GATTS_MAX_LINKS];
 static uint8_t  s_ws_sub[GATTS_MAX_LINKS];
+static uint16_t s_ws_topic_mask[GATTS_MAX_LINKS];
+void ble_ws_on_disconnect_hook(uint16_t con_handle) __attribute__((weak));
 static char     s_ws_rx[BLE_WS_RX_BUF];
 static uint16_t s_ws_rx_len;
 static uint16_t s_ws_rx_lines;
@@ -619,7 +626,21 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
     }
     if (s_ws_tx_handle && handle == (uint16_t)(s_ws_tx_handle + 1u)) {
         if (off != 0 || sz < 2) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }
-        cccd_set(s_ws_con, s_ws_sub, con, (uint8_t)(buf[0] & 0x03u));
+        uint8_t prev = cccd_get(s_ws_con, s_ws_sub, con);
+        uint8_t next = (uint8_t)(buf[0] & 0x03u);
+        cccd_set(s_ws_con, s_ws_sub, con, next);
+        if (!prev && next) {
+            for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+                if (s_ws_sub[i] && s_ws_con[i] == con) {
+                    s_ws_topic_mask[i] = TOPIC_MASK_DEFAULT_SLOW;
+                    break;
+                }
+            }
+        } else if (!next) {
+            for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+                if (!s_ws_sub[i]) { s_ws_topic_mask[i] = 0; }
+            }
+        }
         return 0;
     }
     if (s_ws_rx_handle && handle == s_ws_rx_handle) {
@@ -943,6 +964,7 @@ void gatt_server_init(const char *name) {
     memset(s_smp_sub, 0, sizeof s_smp_sub);
     memset(s_ws_con, 0, sizeof s_ws_con);
     memset(s_ws_sub, 0, sizeof s_ws_sub);
+    memset(s_ws_topic_mask, 0, sizeof s_ws_topic_mask);
     s_gatt_end_handle = 0;
     s_sys_end_handle = 0;
     s_smp_enabled = false;
@@ -1138,18 +1160,54 @@ void gatt_server_ws_send_line(uint16_t con_handle, const char *line) {
     ble_tx_schedule(con_handle);
 }
 
-void gatt_server_ws_emit(const char *line) {
+void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) {
     /* Yield the shared TX buffer whenever an RPC or GATT SMP request is queued/in-flight. */
-    if (!s_ws_tx_handle || !line || !line[0] || s_ble_tx_len != 0 || s_ws_rx_lines > 0) { return; }
+    if (!s_ws_tx_handle || !topic_bit || !line || !line[0] || s_ble_tx_len != 0 || s_ws_rx_lines > 0) { return; }
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
     if (s_smp_inflight_valid || s_smp_rx_ready || s_smp_rx_len > 0) { return; }
 #endif
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_ws_sub[i] && s_ws_con[i]) {
+        if (s_ws_sub[i] && s_ws_con[i] && (s_ws_topic_mask[i] & topic_bit) != 0) {
             gatt_server_ws_send_line(s_ws_con[i], line);
             return;
         }
     }
+}
+
+void gatt_server_ws_emit(const char *line) {
+    gatt_server_ws_emit_masked(TOPIC_MASK_ALL, line);
+}
+
+uint16_t gatt_server_ws_any_sub_mask(void) {
+    if (!s_ws_tx_handle) { return 0; }
+    uint16_t m = 0;
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_ws_sub[i] && s_ws_con[i]) {
+            m |= s_ws_topic_mask[i];
+        }
+    }
+    return m;
+}
+
+bool gatt_server_ws_get_sub_mask(uint16_t con_handle, uint16_t *out) {
+    if (!out) { return false; }
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_ws_sub[i] && s_ws_con[i] == con_handle) {
+            *out = s_ws_topic_mask[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool gatt_server_ws_set_sub_mask(uint16_t con_handle, uint16_t mask) {
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_ws_sub[i] && s_ws_con[i] == con_handle) {
+            s_ws_topic_mask[i] = (uint16_t)(mask & TOPIC_MASK_ALL);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool gatt_server_begin_owner(void *owner, const char **err) {
@@ -1541,7 +1599,13 @@ void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr) {
     }
     cccd_set(s_svc_changed_con, s_svc_changed_sub, con_handle, 0);
     cccd_set(s_smp_con, s_smp_sub, con_handle, 0);
-    cccd_set(s_ws_con, s_ws_sub, con_handle, 0);
+    if (cccd_get(s_ws_con, s_ws_sub, con_handle)) {
+        cccd_set(s_ws_con, s_ws_sub, con_handle, 0);
+        for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+            if (!s_ws_sub[i]) { s_ws_topic_mask[i] = 0; }
+        }
+        if (ble_ws_on_disconnect_hook) { ble_ws_on_disconnect_hook(con_handle); }
+    }
     for (int i = 0; i < GATTS_MAX_CHARS; i++) {
         gatts_chr_t *c = &s_chrs[i];
         if (!c->used) { continue; }

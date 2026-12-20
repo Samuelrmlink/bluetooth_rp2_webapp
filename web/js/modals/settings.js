@@ -95,6 +95,7 @@ export class SettingsModal extends Dialog {
 
   close() {
     super.close();
+    for (const s of this.app.sections || []) s.onModalClose?.();
     this.app.dropSettingsPeer();
   }
 

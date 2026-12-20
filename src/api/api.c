@@ -21,6 +21,7 @@
 #include <stdbool.h>
 
 #include "api/api.h"
+#include "api/topic_mask.h"
 #include "util/crumb.h"
 #include "util/stackmark.h"
 #include "launch.h"
@@ -34,6 +35,9 @@
 #include "pico/time.h"
 #include "autoconf.h"
 #include "net/sntp_time.h"
+#if CONFIG_RADIO_ESP_C6
+#include "net/esp_c6_spi.h"
+#endif
 #if CONFIG_NET_HTTP_CLIENT
 #include "net/httpc.h"
 #endif
@@ -161,9 +165,59 @@ bool api_json_bool(const char *json, const char *key, bool *out) {
 }
 
 /* The params object, or "{}" -- so op handlers never have to null-check. */
-static const char *params_of(const char *json) {
-    const char *p = json_find(json, "params");
+const char *api_json_params(const char *json) {
+    const char *p = json ? json_find(json, "params") : NULL;
     return (p && *p == '{') ? p : "{}";
+}
+
+static const char *params_of(const char *json) {
+    return api_json_params(json);
+}
+
+bool api_parse_sub_params(const char *params, bool is_unsub, uint16_t cur_mask, uint16_t *out_mask) {
+    if (!out_mask) { return false; }
+    if (!params) { params = "{}"; }
+
+    long num_mask = 0;
+    bool has_mask = api_json_int(params, "mask", &num_mask);
+
+    const char *tp = json_find(params, "topics");
+    bool has_topics = false;
+    uint16_t topics_mask = 0;
+    if (tp && *tp == '[') {
+        const char *end = strchr(tp, ']');
+        if (!end) { return false; }
+        topics_mask = topic_mask_parse_array(tp, (size_t)(end - tp + 1));
+        has_topics = true;
+    }
+
+    if (is_unsub) {
+        if (!has_mask && !has_topics) { return false; }
+        uint16_t clr = 0;
+        if (has_mask)   { clr |= (uint16_t)((uint32_t)num_mask & TOPIC_MASK_ALL); }
+        if (has_topics) { clr |= (uint16_t)(topics_mask & TOPIC_MASK_ALL); }
+        *out_mask = (uint16_t)(cur_mask & ~clr & TOPIC_MASK_ALL);
+        return true;
+    }
+
+    bool add = false;
+    (void)api_json_bool(params, "add", &add);
+    bool replace = false;
+    if (api_json_bool(params, "replace", &replace) && replace) {
+        add = false;
+    }
+
+    if (!has_mask && !has_topics) {
+        *out_mask = (uint16_t)(cur_mask & TOPIC_MASK_ALL);
+        return true;
+    }
+
+    uint16_t req = 0;
+    if (has_mask)   { req |= (uint16_t)((uint32_t)num_mask & TOPIC_MASK_ALL); }
+    if (has_topics) { req |= (uint16_t)(topics_mask & TOPIC_MASK_ALL); }
+    *out_mask = add ? (uint16_t)((cur_mask | req) & TOPIC_MASK_ALL)
+                    : (uint16_t)(req & TOPIC_MASK_ALL);
+    return true;
 }
 
 void api_reply_ok(api_reply_fn reply, void *ctx, long id, const char *result_json) {
@@ -185,23 +239,59 @@ void api_reply_err(api_reply_fn reply, void *ctx, long id, const char *code, con
  * the host-visible end of an application handshake. On a build with no LE
  * central the symbol stays null. */
 void le_on_profile_telemetry(const char *topic, const char *json) __attribute__((weak));
-void gatt_server_ws_emit(const char *line) __attribute__((weak));
-void serial_ws_emit(const char *line) __attribute__((weak));
+void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) __attribute__((weak));
+uint16_t gatt_server_ws_any_sub_mask(void) __attribute__((weak));
+bool ble_ws_get_sub_mask(api_reply_fn reply, void *ctx, uint16_t *out) __attribute__((weak));
+bool ble_ws_set_sub_mask(api_reply_fn reply, void *ctx, uint16_t mask) __attribute__((weak));
+void serial_ws_emit_masked(uint16_t topic_bit, const char *line) __attribute__((weak));
+uint16_t serial_ws_any_sub_mask(void) __attribute__((weak));
+bool serial_ws_get_sub_mask(void *ctx, uint16_t *out) __attribute__((weak));
+bool serial_ws_set_sub_mask(void *ctx, uint16_t mask) __attribute__((weak));
+
+static uint16_t any_client_sub_mask(void) {
+    uint16_t m = http_any_sub_mask();
+    if (gatt_server_ws_any_sub_mask) { m |= gatt_server_ws_any_sub_mask(); }
+    if (serial_ws_any_sub_mask)      { m |= serial_ws_any_sub_mask(); }
+    return m;
+}
+
+static uint16_t client_get_sub_mask(api_reply_fn reply, void *ctx) {
+    uint16_t m = TOPIC_MASK_DEFAULT_WS;
+    if (http_conn_get_sub_mask(ctx, &m)) { return m; }
+    if (serial_ws_get_sub_mask && serial_ws_get_sub_mask(ctx, &m)) { return m; }
+    if (ble_ws_get_sub_mask && ble_ws_get_sub_mask(reply, ctx, &m)) { return m; }
+    return TOPIC_MASK_DEFAULT_WS;
+}
+
+static void client_set_sub_mask(api_reply_fn reply, void *ctx, uint16_t mask) {
+    if (http_conn_set_sub_mask(ctx, mask)) { return; }
+    if (serial_ws_set_sub_mask && serial_ws_set_sub_mask(ctx, mask)) { return; }
+    if (ble_ws_set_sub_mask && ble_ws_set_sub_mask(reply, ctx, mask)) { return; }
+}
+
+void api_emit_raw_slow(uint16_t topic_bit, const char *line) {
+    if (!line || !line[0] || !topic_bit) { return; }
+    if (gatt_server_ws_emit_masked) {
+        gatt_server_ws_emit_masked(topic_bit, line);
+    }
+    if (serial_ws_emit_masked) {
+        serial_ws_emit_masked(topic_bit, line);
+    }
+}
 
 void api_emit_raw(const char *line) {
     if (!line || !line[0]) { return; }
-    http_broadcast_line(line);
-    bool is_tel = (strstr(line, "\"evt\":\"tel.sample\"") != NULL);
-    if (gatt_server_ws_emit && !is_tel) {
-        gatt_server_ws_emit(line);
-    }
-    if (serial_ws_emit && !is_tel) {
-        serial_ws_emit(line);
-    }
+    uint16_t bit = topic_mask_from_json(line, strlen(line));
+    if (!bit) { bit = TOPIC_BIT_SYS; }
+    if ((any_client_sub_mask() & bit) == 0) { return; }
+    http_broadcast_line_masked(bit, line);
+    api_emit_raw_slow(bit, line);
 }
 
 void api_emit(const char *topic, const char *json) {
     if (le_on_profile_telemetry) { le_on_profile_telemetry(topic, json); }
+    uint16_t bit = topic_mask_bit(topic);
+    if ((any_client_sub_mask() & bit) == 0) { return; }
     /* Reuse out_buf (WS_TX_MAX): api_reply_* and api_emit never nest, because
      * reply sinks only enqueue bytes onto TCP / BLE / serial and never emit
      * events. Sharing the 4 KB frame buffer saves 4 KB of SRAM on RP2350. */
@@ -209,11 +299,14 @@ void api_emit(const char *topic, const char *json) {
                      topic, json ? json : "null");
     if (n < 0 || (size_t)n >= sizeof(out_buf)) {
         /* Say so rather than emit half an object. */
+        bit = TOPIC_BIT_LOG;
+        if ((any_client_sub_mask() & bit) == 0) { return; }
         snprintf(out_buf, sizeof(out_buf),
                  "{\"evt\":\"log\",\"data\":{\"level\":\"error\",\"message\":"
                  "\"event %s dropped: %d bytes exceeds the frame buffer\"}}", topic, n);
     }
-    api_emit_raw(out_buf);
+    http_broadcast_line_masked(bit, out_buf);
+    api_emit_raw_slow(bit, out_buf);
 }
 
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {
@@ -321,6 +414,10 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
              sntp_time_valid() ? "true" : "false", (long long)sntp_time_unix(), sntp_time_server());
     char psramj[256];
     psram_info_json(psramj, sizeof psramj);
+#if CONFIG_RADIO_ESP_C6
+    char c6j[184];
+    esp_c6_spi_health_json(c6j, sizeof c6j);
+#endif
     int has_assets = (fs_stat("index.html.gz", NULL) || fs_stat("index.html", NULL)) ? 1 : 0;
     snprintf(scratch, sizeof(scratch),
              "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"uptime_ms\":%lu,"
@@ -331,7 +428,25 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
              "\"smp_max\":700,"
 #endif
              "\"transports\":[\"le\"%s],\"clients\":%d,\"modules\":%s,"
-             "\"last_crumb\":%lu,\"last_fault_pc\":%lu,\"stack_max\":%lu,\"fs\":%s,\"lua_mem\":%s,\"httpc\":%s,\"time\":%s,\"psram\":%s}",
+             "\"events\":[\"fs.changed\",\"sys.sub\",\"sys.ping\""
+#if CONFIG_PEX
+             ",\"pex.changed\""
+#endif
+#if CONFIG_LUA_ENABLE
+             ",\"script.changed\""
+#endif
+#if CONFIG_SD
+             ",\"sd.state\",\"sd.progress\""
+#endif
+#if CONFIG_IO_PINS && CONFIG_IO_ADC
+             ",\"adc.read_all\""
+#endif
+             "],"
+             "\"last_crumb\":%lu,\"last_fault_pc\":%lu,\"stack_max\":%lu,\"fs\":%s,\"lua_mem\":%s,\"httpc\":%s,\"time\":%s,\"psram\":%s"
+#if CONFIG_RADIO_ESP_C6
+             ",\"c6\":%s"
+#endif
+             "}",
              PICO_BOARD,
              (unsigned long)to_ms_since_boot(get_absolute_time()),
              has_assets,
@@ -363,7 +478,11 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
              (unsigned long)stackmark_max_used(),
              /* The mounted LittleFS, its migration (fs_migrate.h) and the
               * PEX partition it makes room for. */
-             fsj, memj, httpcj, timej, psramj);
+             fsj, memj, httpcj, timej, psramj
+#if CONFIG_RADIO_ESP_C6
+             , c6j
+#endif
+             );
     api_reply_ok(reply, ctx, id, scratch);
 }
 
@@ -432,11 +551,48 @@ static void op_sys_secret_put(const char *params, api_reply_fn reply, void *ctx,
     api_reply_ok(reply, ctx, id, r);
 }
 
+static void op_sys_sub_common(const char *params, api_reply_fn reply, void *ctx,
+                              long id, bool is_unsub) {
+    uint16_t cur = client_get_sub_mask(reply, ctx);
+    uint16_t next = cur;
+    if (!api_parse_sub_params(params, is_unsub, cur, &next)) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"topics\" array or \"mask\"");
+        return;
+    }
+    client_set_sub_mask(reply, ctx, next);
+    char topics[140];
+    topic_mask_format_json(next, topics, sizeof(topics));
+    char r[192];
+    snprintf(r, sizeof(r), "{\"mask\":%u,\"topics\":%s}", (unsigned)next, topics);
+    api_reply_ok(reply, ctx, id, r);
+}
+
+static void op_sys_sub(const char *params, api_reply_fn reply, void *ctx, long id) {
+    op_sys_sub_common(params, reply, ctx, id, false);
+}
+
+static void op_sys_unsub(const char *params, api_reply_fn reply, void *ctx, long id) {
+    op_sys_sub_common(params, reply, ctx, id, true);
+}
+
+static void op_sys_ping(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    char r[96];
+    snprintf(r, sizeof(r), "{\"uptime_ms\":%lu,\"dropped\":%lu,\"sub_mask\":%u}",
+             (unsigned long)to_ms_since_boot(get_absolute_time()),
+             (unsigned long)http_conn_dropped(ctx),
+             (unsigned)client_get_sub_mask(reply, ctx));
+    api_reply_ok(reply, ctx, id, r);
+}
+
 static const op_def_t sys_ops[] = {
     { "sys.info", op_sys_info },
     { "sys.fault", op_sys_fault },
     { "sys.reboot", op_sys_reboot },
     { "sys.secret_put", op_sys_secret_put },
+    { "sys.sub", op_sys_sub },
+    { "sys.unsub", op_sys_unsub },
+    { "sys.ping", op_sys_ping },
     { NULL, NULL }
 };
 

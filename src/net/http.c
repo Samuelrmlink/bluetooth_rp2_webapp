@@ -21,6 +21,7 @@
 #include "net/ws.h"
 #include "net/ws_link.h"
 #include "api/api.h"
+#include "api/topic_mask.h"
 #include "autoconf.h"
 #if CONFIG_SD
 #include "sd/sd_api.h"
@@ -111,6 +112,8 @@ typedef struct {
     uint32_t dropped;
     /* Bumped on every reset so a reused slot is not a peer-forward reply target. */
     uint32_t epoch;
+    /* Per-client event topic subscription bitmask (TOPIC_BIT_*). */
+    uint16_t sub_mask;
 #if CONFIG_SD
     /* an /api/sd transfer this connection is waiting on (sd_service) */
     bool sd_on;
@@ -236,6 +239,9 @@ static http_conn_t *conn_find(struct tcp_pcb *tpcb) {
 }
 
 static void conn_cleanup(http_conn_t *c) {
+    if (c->is_ws) {
+        peer_fwd_client_gone(c, c->epoch);
+    }
     op_free(c->op_body, c->op_gen);
     c->op_body = NULL;
     if (c->taking_fs_body) {
@@ -1055,16 +1061,59 @@ void http_send_line(void *ctx, const char *line) {
     }
 }
 
-/* Every WebSocket client gets every event. The `follow` flag this used to gate
- * on belonged to the old ASCII protocol's FOLLOW ON verb, which nothing in the
- * JSON API sets -- so gating on it sent events precisely nowhere. Per-topic
- * subscription (sub.add) replaces it properly in phase 6. */
-void http_broadcast_line(const char *line) {
+void http_broadcast_line_masked(uint16_t topic_bit, const char *line) {
+    if (!topic_bit) { return; }
     for (int i = 0; i < HTTP_CONNS; i++) {
-        if (conns[i].pcb && conns[i].is_ws) {
+        if (conns[i].pcb && conns[i].is_ws && (conns[i].sub_mask & topic_bit) != 0) {
             ws_reply_line(line, &conns[i]);
         }
     }
+}
+
+void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *user) {
+    if (!line || !filter) { return; }
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && conns[i].is_ws &&
+            filter(&conns[i], conns[i].epoch, conns[i].sub_mask, user)) {
+            ws_reply_line(line, &conns[i]);
+        }
+    }
+}
+
+void http_broadcast_line(const char *line) {
+    http_broadcast_line_masked(TOPIC_MASK_ALL, line);
+}
+
+uint16_t http_any_sub_mask(void) {
+    uint16_t m = 0;
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && conns[i].is_ws) {
+            m |= conns[i].sub_mask;
+        }
+    }
+    return m;
+}
+
+bool http_conn_get_sub_mask(void *ctx, uint16_t *out) {
+    if (!ctx || !out) { return false; }
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if ((void *)&conns[i] == ctx && conns[i].pcb && conns[i].is_ws) {
+            *out = conns[i].sub_mask;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool http_conn_set_sub_mask(void *ctx, uint16_t mask) {
+    if (!ctx) { return false; }
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if ((void *)&conns[i] == ctx && conns[i].pcb && conns[i].is_ws) {
+            conns[i].sub_mask = (uint16_t)(mask & TOPIC_MASK_ALL);
+            return true;
+        }
+    }
+    return false;
 }
 
 int http_client_count(void) {
@@ -1131,6 +1180,7 @@ static bool try_ws_upgrade(http_conn_t *c, struct tcp_pcb *tpcb, const char *met
     tpcb->keep_intvl = 5000;
     tpcb->keep_cnt   = 3;
     c->dropped = 0;
+    c->sub_mask = TOPIC_MASK_DEFAULT_WS;
     ws_parser_reset(&c->ws);
     return true;
 }
@@ -2600,6 +2650,11 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
                 snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"%s\"}",
                          esc[0] ? esc : pex_strerror(slot));
                 return http_reply(tpcb, code, "application/json", json_buf);
+            }
+            {
+                pex_installed_t in;
+                const char *nm = (pex_installed(slot, &in) == PEX_OK) ? in.name : NULL;
+                pex_gw_emit_changed("install", nm);
             }
             snprintf(json_buf, sizeof json_buf,
                      "{\"ok\":true,\"installed\":true,\"slot\":%d,\"already\":%s,\"bytes\":%u}",

@@ -316,12 +316,24 @@ export class GattEventsView {
 // The window: the view, standing alone.
 export class GattEventsWindow {
   constructor(el, ctx) {
+    this.ws = ctx.ws;
+    this._interestKey = ctx.owner || 'gatt-events';
     this.view = new GattEventsView(el, ctx);
   }
   attachKeys(keys) { this.view.attachKeys(keys); }
   context() { return this.view.context(); }
   action(id) { return this.view.action(id); }
   onPrefs() { this.view.onPrefs(); }
-  onShow() { this.view.invalidate(); }
+  onShow() {
+    this.ws?.setInterest?.(this._interestKey, ['gatt']);
+    this.view.invalidate();
+  }
+  onHide() {
+    this.ws?.clearInterest?.(this._interestKey);
+  }
+  dispose() {
+    this.ws?.clearInterest?.(this._interestKey);
+    this.view.destroy();
+  }
   render() { this.view.render(); }
 }

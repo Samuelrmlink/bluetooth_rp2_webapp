@@ -6,22 +6,24 @@
  * client websocket to that peer. The peer runs it locally because the
  * frame has no node. Replies come back on that socket; this board puts
  * node back and restores the browser id, and sends that only to the
- * browser connection that asked. Events are broadcast to browser sockets.
- * A frame that comes back with a leading node is dropped.
+ * client that asked. Events are filtered per client subscription mask.
  *
- * Two names, eight calls. A call is freed when its reply arrives, when
- * its socket closes, or when about 10 s pass with no reply. One 1024-byte
- * line is held only while a handshake is in progress. The tcpip thread
- * must not write an httpd socket, so finished text waits in a short queue
- * drained on the httpd task. Dial failures abort the pcb (it does not stay
- * in SYN_SENT) and do not retry inside that attempt.
+ * Output buffering uses a compact length-prefixed byte FIFO (~4.5 KB) with
+ * reply-priority eviction: unsolicited events are evicted before replies,
+ * and if the FIFO is packed with replies an immediate peer_fwd_busy error
+ * is returned instead of silently dropping and stalling the caller for 10 s.
+ * on_recv() wakes poll_task immediately via xTaskNotifyGive() so replies
+ * drain in <1 ms instead of waiting for the 15 ms poll cadence.
  */
 #include "sdkconfig.h"
 #include "peer_fwd.h"
 
+#include "api/topic_mask.h"
+#include "ble_pex.h"
 #include "http_api.h"
 #include "mdns_adv.h"
 #include "net/peer_fwd_msg.h"
+#include "serial_cli.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -37,19 +39,42 @@
 
 static const char *TAG = "peer";
 
-#define NFWD CONFIG_BTGW_PEER_FWD_LINKS
-#define NMAP 8
-#define DIAL_US (2500 * 1000)
-#define CALL_US (10 * 1000 * 1000)
-#define RX 2048
-#define PEND 1600
-#define HDR 240
-#define ERR_N NMAP
-#define ERR_LINE 256
-#define BIG_N CONFIG_BTGW_PEER_FWD_BIG
-#define BIG_LINE (RX + 96)
+int pex_json_str(const char *json, const char *path, char *out, size_t cap);
+int pex_json_len(const char *json, const char *path);
+int pex_json_int(const char *json, const char *path, int64_t *out);
+int pex_json_bool(const char *json, const char *path, int *out);
+
+#define NFWD            CONFIG_BTGW_PEER_FWD_LINKS
+#define NMAP            8
+#define DIAL_US         (2500LL * 1000)
+#define CALL_US         (10LL * 1000 * 1000)
+#define IDLE_US         (60LL * 1000 * 1000)
+#define RX              3584
+#define PEND            1600
+#define HDR             240
+#define ERR_N           NMAP
+#define ERR_LINE        224
+#define MAX_LINE        (RX + 96)
+#define OUT_FIFO_BYTES  4608
+#define PEER_MAX_CSUBS  6
+#define SAVED_CSUBS_N   4
 
 enum { ST_SYN = 1, ST_HS = 2, ST_UP = 3 };
+enum { DST_BROADCAST = 0, DST_WS_FD = 1, DST_CB = 2 };
+
+typedef struct {
+    bool used;
+    uint8_t cli_type;
+    int32_t cli_id;
+    uintptr_t epoch;
+    uint16_t mask;
+} csub_t;
+
+typedef struct {
+    bool used;
+    char name[64];
+    csub_t sub;
+} saved_csub_t;
 
 typedef struct {
     bool used;
@@ -61,6 +86,7 @@ typedef struct {
     struct tcp_pcb *pcb;
     int64_t t0;
     int64_t last_used;
+    int64_t last_rpc;
     char hdr[HDR];
     uint16_t hdr_len;
     uint8_t ph[8];
@@ -71,6 +97,10 @@ typedef struct {
     uint16_t pay_len;
     uint16_t pay_got;
     uint32_t skip_rem;
+    csub_t csubs[PEER_MAX_CSUBS];
+    uint16_t want_mask;
+    uint16_t sent_mask;
+    bool sent_mask_valid;
     char pay[RX + 1];
 } slot_t;
 
@@ -96,17 +126,30 @@ typedef struct {
 } err_item_t;
 
 typedef struct {
-    int fd;
-    uintptr_t epoch;
-    peer_fwd_on_reply fn;
-    void *user;
-    char line[BIG_LINE];
-} big_item_t;
+    uint16_t len;
+    uint16_t topic_bit;
+    uint8_t kind;      /* 1 = reply, 2 = event */
+    uint8_t dst_type;  /* DST_BROADCAST, DST_WS_FD, DST_CB */
+    uint8_t slot;
+    uint8_t _pad;
+    union {
+        struct {
+            int32_t fd;
+            uintptr_t epoch;
+        } ws;
+        struct {
+            peer_fwd_on_reply fn;
+            void *user;
+        } cb;
+    } dst;
+} fifo_hdr_t;
 
 static slot_t slots[NFWD];
 static map_t maps[NMAP];
+static saved_csub_t saved_csubs[SAVED_CSUBS_N];
 static uint16_t next_id = 1;
 static httpd_handle_t srv;
+static TaskHandle_t poll_task_handle;
 
 /* Held only while one handshake has not yet reached " 101 ". */
 static char pend[PEND];
@@ -116,11 +159,11 @@ static uint16_t pend_peer;
 
 static err_item_t errs[ERR_N];
 static int err_head, err_n;
-static big_item_t bigs[BIG_N];
-static int big_head, big_n;
+static uint8_t out_fifo[OUT_FIFO_BYTES];
+static size_t out_fifo_used;
 static int out_posted;
 static int draining;
-static char sending[BIG_LINE];
+static char sending[MAX_LINE];
 static char scratch[PEND];
 static uint8_t wire[PEND + 8];
 
@@ -128,6 +171,13 @@ static void core_lock(void) { LOCK_TCPIP_CORE(); }
 static void core_unlock(void) { UNLOCK_TCPIP_CORE(); }
 
 static int64_t mono(void) { return esp_timer_get_time(); }
+
+void peer_fwd_set_poll_task(TaskHandle_t task) { poll_task_handle = task; }
+
+static void wake_poll_task(void) {
+    TaskHandle_t t = poll_task_handle;
+    if (t) xTaskNotifyGive(t);
+}
 
 static void epoch_noop(void *ctx) { (void)ctx; }
 
@@ -144,39 +194,27 @@ static uintptr_t epoch_of(int fd) {
     return e;
 }
 
-static void send_line(int fd, uintptr_t epoch, const char *line) {
+static void send_ws_one(int fd, uintptr_t epoch, const char *line, size_t len) {
     httpd_ws_frame_t frame;
-    int fds[6];
-    size_t nfd = 6;
-    size_t i;
-    if (!srv || !line) return;
+    if (!srv || !line || fd < 0 || !epoch) return;
+    if (httpd_ws_get_fd_info(srv, fd) != HTTPD_WS_CLIENT_WEBSOCKET) return;
+    if ((uintptr_t)httpd_sess_get_ctx(srv, fd) != epoch) return;
     memset(&frame, 0, sizeof frame);
     frame.type = HTTPD_WS_TYPE_TEXT;
     frame.payload = (uint8_t *)line;
-    frame.len = strlen(line);
-    if (fd >= 0) {
-        if (!epoch) return;
-        if (httpd_ws_get_fd_info(srv, fd) != HTTPD_WS_CLIENT_WEBSOCKET) return;
-        if ((uintptr_t)httpd_sess_get_ctx(srv, fd) != epoch) return;
-        httpd_ws_send_frame_async(srv, fd, &frame);
-        return;
-    }
-    /* max_open_sockets is 6. Peer pcbs are not httpd sockets. */
-    if (httpd_get_client_list(srv, &nfd, fds) != ESP_OK) return;
-    for (i = 0; i < nfd; i++) {
-        if (httpd_ws_get_fd_info(srv, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET)
-            httpd_ws_send_frame_async(srv, fds[i], &frame);
-    }
+    frame.len = len;
+    httpd_ws_send_frame_async(srv, fd, &frame);
 }
 
 static void reply_now(int fd, uintptr_t epoch, peer_fwd_on_reply fn, void *user,
                       const char *name, long id, const char *code, const char *msg) {
     char line[ERR_LINE];
-    snprintf(line, sizeof line,
-             "{\"node\":\"%s\",\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
-             name ? name : "", id, code ? code : "error", msg ? msg : "");
+    int n = snprintf(line, sizeof line,
+                     "{\"node\":\"%s\",\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
+                     name ? name : "", id, code ? code : "error", msg ? msg : "");
+    if (n <= 0) return;
     if (fn) fn(line, user);
-    else send_line(fd, epoch, line);
+    else send_ws_one(fd, epoch, line, (size_t)n);
 }
 
 static int err_push(int fd, uintptr_t epoch, peer_fwd_on_reply fn, void *user, const char *line) {
@@ -200,17 +238,65 @@ static int err_push(int fd, uintptr_t epoch, peer_fwd_on_reply fn, void *user, c
     return 1;
 }
 
-static big_item_t *big_reserve(void) {
-    if (big_n >= BIG_N && bigs[big_head].fd < 0 && !bigs[big_head].fn) {
-        big_head = (big_head + 1) % BIG_N;
-        big_n--;
+/* ---- Length-prefixed byte FIFO with reply-priority eviction ------------- */
+
+/* Caller holds core_lock. Evict oldest event (kind == 2). */
+static bool fifo_evict_oldest_event(void) {
+    size_t off = 0;
+    while (off + sizeof(fifo_hdr_t) <= out_fifo_used) {
+        fifo_hdr_t h;
+        memcpy(&h, out_fifo + off, sizeof h);
+        size_t esz = sizeof(fifo_hdr_t) + (size_t)h.len;
+        if (off + esz > out_fifo_used) {
+            out_fifo_used = off;
+            return false;
+        }
+        if (h.kind == 2) {
+            size_t tail = out_fifo_used - (off + esz);
+            if (tail) memmove(out_fifo + off, out_fifo + off + esz, tail);
+            out_fifo_used -= esz;
+            return true;
+        }
+        off += esz;
     }
-    if (big_n >= BIG_N) return NULL;
-    return &bigs[(big_head + big_n) % BIG_N];
+    return false;
 }
 
-static void big_commit(big_item_t *b) {
-    if (b) big_n++;
+/* Caller holds core_lock. Reserve header + payload bytes at tail of out_fifo.
+ * Never evicts replies (kind == 1). Returns pointer to payload destination or NULL. */
+static uint8_t *fifo_push_raw(const fifo_hdr_t *hdr) {
+    size_t need = sizeof(fifo_hdr_t) + (size_t)hdr->len;
+    if (need > OUT_FIFO_BYTES) return NULL;
+    while (out_fifo_used + need > OUT_FIFO_BYTES) {
+        if (!fifo_evict_oldest_event()) return NULL;
+    }
+    uint8_t *at = out_fifo + out_fifo_used;
+    memcpy(at, hdr, sizeof *hdr);
+    out_fifo_used += need;
+    return at + sizeof(fifo_hdr_t);
+}
+
+/* Caller holds core_lock. Pop front entry into *hdr_out and sending[]. */
+static bool fifo_pop(fifo_hdr_t *hdr_out, char *dst, size_t cap) {
+    if (out_fifo_used < sizeof(fifo_hdr_t)) {
+        out_fifo_used = 0;
+        return false;
+    }
+    memcpy(hdr_out, out_fifo, sizeof *hdr_out);
+    size_t esz = sizeof(fifo_hdr_t) + (size_t)hdr_out->len;
+    if (esz > out_fifo_used) {
+        out_fifo_used = 0;
+        return false;
+    }
+    size_t n = hdr_out->len;
+    if (n >= cap) n = cap - 1;
+    if (n) memcpy(dst, out_fifo + sizeof(fifo_hdr_t), n);
+    dst[n] = '\0';
+    hdr_out->len = (uint16_t)n;
+    size_t tail = out_fifo_used - esz;
+    if (tail) memmove(out_fifo, out_fifo + esz, tail);
+    out_fifo_used -= esz;
+    return true;
 }
 
 static void post_out(void);
@@ -219,6 +305,14 @@ static void out_drain(void);
 static const char *skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
     return p;
+}
+
+static const char *first_key(const char *text) {
+    const char *p;
+    if (!text) return NULL;
+    p = skip_ws(text);
+    if (*p != '{') return NULL;
+    return skip_ws(p + 1);
 }
 
 static const char *after_leading_id(const char *text, long *id) {
@@ -296,6 +390,139 @@ static size_t encode_client(const uint8_t *payload, size_t len, uint8_t *out, si
     }
     for (i = 0; i < len; i++) out[hdr + i] = payload[i] ^ m[i & 3];
     return hdr + len;
+}
+
+/* ---- Per-client upstream sys.sub aggregation ---------------------------- */
+
+/* Caller holds core_lock. */
+static uint16_t slot_compute_want(const slot_t *s) {
+    uint16_t u = 0;
+    bool any = false;
+    for (int i = 0; i < PEER_MAX_CSUBS; i++) {
+        if (s->csubs[i].used) {
+            u |= s->csubs[i].mask;
+            any = true;
+        }
+    }
+    return any ? (uint16_t)(u & TOPIC_MASK_ALL) : TOPIC_MASK_DEFAULT_PEER;
+}
+
+static bool slot_has_interest(const slot_t *s) {
+    for (int i = 0; i < PEER_MAX_CSUBS; i++) {
+        if (s->csubs[i].used && s->csubs[i].mask != 0) return true;
+    }
+    return false;
+}
+
+static bool csub_allows(const csub_t *csubs, uint8_t cli_type, int32_t cli_id,
+                        uintptr_t epoch, uint16_t topic_bit) {
+    for (int i = 0; i < PEER_MAX_CSUBS; i++) {
+        if (!csubs[i].used || csubs[i].cli_type != cli_type || csubs[i].cli_id != cli_id) continue;
+        if (cli_type == PEER_CLI_WS && csubs[i].epoch && epoch && csubs[i].epoch != epoch) continue;
+        return (csubs[i].mask & topic_bit) != 0;
+    }
+    return (TOPIC_MASK_DEFAULT_PEER & topic_bit) != 0;
+}
+
+/* Caller holds core_lock. */
+static csub_t *slot_csub_find_or_add(slot_t *s, uint8_t cli_type, int32_t cli_id, uintptr_t epoch) {
+    int free_i = -1;
+    for (int i = 0; i < PEER_MAX_CSUBS; i++) {
+        if (s->csubs[i].used && s->csubs[i].cli_type == cli_type && s->csubs[i].cli_id == cli_id) {
+            s->csubs[i].epoch = epoch;
+            return &s->csubs[i];
+        }
+        if (!s->csubs[i].used && free_i < 0) free_i = i;
+    }
+    if (free_i < 0) return NULL;
+    s->csubs[free_i].used = true;
+    s->csubs[free_i].cli_type = cli_type;
+    s->csubs[free_i].cli_id = cli_id;
+    s->csubs[free_i].epoch = epoch;
+    s->csubs[free_i].mask = TOPIC_MASK_DEFAULT_PEER;
+    return &s->csubs[free_i];
+}
+
+/* Caller holds core_lock. */
+static saved_csub_t *saved_csub_find_or_add(const char *name, uint8_t cli_type, int32_t cli_id, uintptr_t epoch) {
+    int free_i = -1;
+    for (int i = 0; i < SAVED_CSUBS_N; i++) {
+        if (saved_csubs[i].used &&
+            strcasecmp(saved_csubs[i].name, name) == 0 &&
+            saved_csubs[i].sub.cli_type == cli_type &&
+            saved_csubs[i].sub.cli_id == cli_id) {
+            saved_csubs[i].sub.epoch = epoch;
+            return &saved_csubs[i];
+        }
+        if (!saved_csubs[i].used && free_i < 0) free_i = i;
+    }
+    if (free_i < 0) free_i = 0;
+    memset(&saved_csubs[free_i], 0, sizeof saved_csubs[free_i]);
+    saved_csubs[free_i].used = true;
+    snprintf(saved_csubs[free_i].name, sizeof saved_csubs[free_i].name, "%s", name);
+    saved_csubs[free_i].sub.used = true;
+    saved_csubs[free_i].sub.cli_type = cli_type;
+    saved_csubs[free_i].sub.cli_id = cli_id;
+    saved_csubs[free_i].sub.epoch = epoch;
+    saved_csubs[free_i].sub.mask = TOPIC_MASK_DEFAULT_PEER;
+    return &saved_csubs[free_i];
+}
+
+/* Caller holds core_lock. Move any saved pre-connect csubs for `s->name` into `s`. */
+static void slot_import_saved_csubs(slot_t *s) {
+    for (int i = 0; i < SAVED_CSUBS_N; i++) {
+        if (!saved_csubs[i].used || strcasecmp(saved_csubs[i].name, s->name) != 0) continue;
+        csub_t *cs = slot_csub_find_or_add(s, saved_csubs[i].sub.cli_type,
+                                           saved_csubs[i].sub.cli_id, saved_csubs[i].sub.epoch);
+        if (cs) cs->mask = saved_csubs[i].sub.mask;
+        saved_csubs[i].used = false;
+    }
+    s->want_mask = slot_compute_want(s);
+}
+
+static int write_masked(slot_t *s, const char *line);
+
+/* Caller holds core_lock. Push fire-and-forget sys.sub upstream when ST_UP. */
+static void send_upstream_sub(slot_t *s) {
+    if (!s || !s->used || s->state != ST_UP) return;
+    uint16_t want = slot_compute_want(s);
+    s->want_mask = want;
+    if (s->sent_mask_valid && s->sent_mask == want) return;
+    char cmd[64];
+    snprintf(cmd, sizeof cmd, "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u}}", (unsigned)want);
+    if (write_masked(s, cmd)) {
+        s->sent_mask = want;
+        s->sent_mask_valid = true;
+    }
+}
+
+static void parse_peer_topic_params(const char *frame, uint16_t *bits_out, bool *has_spec_out) {
+    uint16_t bits = 0;
+    bool has = false;
+    int64_t mval = 0;
+    if (pex_json_int(frame, "params.mask", &mval)) {
+        bits |= (uint16_t)(mval & TOPIC_MASK_ALL);
+        has = true;
+    }
+    int n = pex_json_len(frame, "params.topics");
+    if (n >= 0) {
+        has = true;
+        for (int i = 0; i < n && i < 32; i++) {
+            char key[28], tname[40];
+            snprintf(key, sizeof key, "params.topics.%d", i);
+            if (pex_json_str(frame, key, tname, sizeof tname)) {
+                bits |= topic_mask_name(tname, strlen(tname));
+            }
+        }
+    } else {
+        char single[40];
+        if (pex_json_str(frame, "params.topics", single, sizeof single)) {
+            has = true;
+            bits |= topic_mask_name(single, strlen(single));
+        }
+    }
+    *bits_out = (uint16_t)(bits & TOPIC_MASK_ALL);
+    *has_spec_out = has;
 }
 
 static int id_in_use(uint16_t id) {
@@ -386,9 +613,11 @@ static bool slot_busy(int si) {
 
 static void slot_close_idle(slot_t *s) {
     struct tcp_pcb *pcb = s->pcb;
+    char name[64];
+    snprintf(name, sizeof name, "%s", s->name);
     s->pcb = NULL;
     s->used = false;
-    ESP_LOGI(TAG, "evict idle peer %s", s->name);
+    ESP_LOGI(TAG, "close idle peer %s", name);
     memset(s, 0, sizeof *s);
     if (!pcb) return;
     tcp_arg(pcb, NULL);
@@ -468,6 +697,7 @@ static void send_pending(slot_t *s) {
         }
         return;
     }
+    s->last_rpc = mono();
     if (m) m->t0 = mono();
 }
 
@@ -487,8 +717,8 @@ static void frame_done(slot_t *s) {
 }
 
 /* Server frames are unmasked. A mask bit or 64-bit length kills the slot.
- * Frames larger than RX are skipped cleanly so a big broadcast event from a
- * peer never tears down the TCP link. */
+ * Frames larger than RX are skipped cleanly (and logged) so a huge broadcast
+ * event from a peer never tears down the TCP link. */
 static void parse_feed(slot_t *s, const uint8_t *d, size_t n) {
     size_t i;
     for (i = 0; i < n && !s->bad; i++) {
@@ -518,6 +748,8 @@ static void parse_feed(slot_t *s, const uint8_t *d, size_t n) {
             s->ph_need = 0;
             s->pay_got = 0;
             if (s->pay_len > RX) {
+                ESP_LOGW(TAG, "%s: skip oversize frame (%u > %u)",
+                         s->name, (unsigned)s->pay_len, (unsigned)RX);
                 s->skip_rem = s->pay_len;
                 continue;
             }
@@ -541,6 +773,8 @@ static void take_bytes(slot_t *s, const uint8_t *d, size_t n) {
                 if (!strstr(s->hdr, " 101 ")) { s->bad = 1; return; }
                 s->state = ST_UP;
                 s->hdr_len = 0;
+                s->sent_mask_valid = false;
+                send_upstream_sub(s);
                 send_pending(s);
             }
         }
@@ -552,52 +786,104 @@ static void deliver(slot_t *s) {
     char ignore[64];
     long peer_id = 0;
     int kind;
+    int si = (int)(s - slots);
     map_t *m;
-    big_item_t *b;
     s->pay[s->pay_got] = 0;
     if (peer_msg_node(s->pay, ignore, sizeof ignore) == 1) return;
     kind = peer_msg_kind(s->pay, &peer_id);
+
     if (kind == 2) {
-        b = big_reserve();
-        if (!b) return;
-        if (peer_msg_tag(s->pay, s->name, 0, 0, b->line, sizeof b->line) < 0) return;
-        b->fd = -1;
-        b->epoch = 0;
-        b->fn = NULL;
-        b->user = NULL;
-        big_commit(b);
+        /* Drop tel.sample (and any unsubscribed topic) early before tagging or FIFO queueing. */
+        uint16_t bit = topic_mask_from_json(s->pay, (size_t)s->pay_got);
+        if (!bit) bit = TOPIC_BIT_PEX;
+        if (bit == TOPIC_BIT_TEL && !(s->want_mask & TOPIC_BIT_TEL)) return;
+        if (!(s->want_mask & bit)) return;
+        const char *fk = first_key(s->pay);
+        if (!fk) return;
+        char pfx[80];
+        int plen = snprintf(pfx, sizeof pfx, "{\"node\":\"%s\",", s->name);
+        if (plen <= 0 || plen >= (int)sizeof pfx) return;
+        size_t rlen = strlen(fk);
+        size_t tlen = (size_t)plen + rlen;
+        if (tlen >= MAX_LINE) return;
+        fifo_hdr_t h;
+        memset(&h, 0, sizeof h);
+        h.len = (uint16_t)tlen;
+        h.topic_bit = bit;
+        h.kind = 2;
+        h.dst_type = DST_BROADCAST;
+        h.slot = (uint8_t)si;
+        uint8_t *dst = fifo_push_raw(&h);
+        if (!dst) return;
+        memcpy(dst, pfx, (size_t)plen);
+        memcpy(dst + plen, fk, rlen);
         return;
     }
+
     if (kind != 1) return;
-    m = map_find((int)(s - slots), (uint16_t)peer_id);
+    m = map_find(si, (uint16_t)peer_id);
     if (!m) return;
     if (m->firmware && !m->fn) {
         m->used = false;
         return;
     }
-    b = big_reserve();
-    if (!b) return;
+
+    char pfx[96];
+    int plen = 0;
+    const char *rest = NULL;
+    size_t rlen = 0;
     if (m->firmware) {
-        if (rewrite_id(s->pay, m->browser_id, b->line, sizeof b->line) < 0) {
-            size_t n = strlen(s->pay);
-            if (n >= sizeof b->line) return;
-            memcpy(b->line, s->pay, n + 1);
+        rest = after_leading_id(s->pay, NULL);
+        if (rest) {
+            plen = snprintf(pfx, sizeof pfx, "{\"id\":%ld", m->browser_id);
+            rlen = strlen(rest);
+        } else {
+            plen = 0;
+            rest = s->pay;
+            rlen = strlen(s->pay);
         }
-        b->fd = -1;
-        b->epoch = 0;
-        b->fn = m->fn;
-        b->user = m->user;
-    } else if (peer_msg_tag(s->pay, s->name, m->browser_id, 1, b->line, sizeof b->line) < 0) {
+    } else {
+        rest = after_leading_id(s->pay, NULL);
+        if (!rest) {
+            push_fail(m, s->name, "peer_connect", "bad reply");
+            m->used = false;
+            return;
+        }
+        plen = snprintf(pfx, sizeof pfx, "{\"node\":\"%s\",\"id\":%ld", s->name, m->browser_id);
+        rlen = strlen(rest);
+    }
+
+    size_t tlen = (size_t)plen + rlen;
+    if (plen < 0 || plen >= (int)sizeof pfx || tlen >= MAX_LINE) {
         push_fail(m, s->name, "peer_connect", "too large");
         m->used = false;
         return;
-    } else {
-        b->fd = m->fd;
-        b->epoch = m->epoch;
-        b->fn = m->fn;
-        b->user = m->user;
     }
-    big_commit(b);
+
+    fifo_hdr_t h;
+    memset(&h, 0, sizeof h);
+    h.len = (uint16_t)tlen;
+    h.kind = 1;
+    h.slot = (uint8_t)si;
+    if (m->fn) {
+        h.dst_type = DST_CB;
+        h.dst.cb.fn = m->fn;
+        h.dst.cb.user = m->user;
+    } else {
+        h.dst_type = DST_WS_FD;
+        h.dst.ws.fd = m->fd;
+        h.dst.ws.epoch = m->epoch;
+    }
+
+    uint8_t *dst = fifo_push_raw(&h);
+    if (!dst) {
+        /* FIFO is packed with pending replies: fail fast instead of a 10 s hang! */
+        push_fail(m, s->name, "peer_fwd_busy", "peer_fwd_busy");
+        m->used = false;
+        return;
+    }
+    if (plen) memcpy(dst, pfx, (size_t)plen);
+    if (rlen) memcpy(dst + plen, rest, rlen);
     m->used = false;
 }
 
@@ -609,14 +895,23 @@ static err_t on_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
         if (p) pbuf_free(p);
         return ERR_OK;
     }
-    if (!p) return slot_fail(s, "connection failed");
+    if (!p) {
+        err_t r = slot_fail(s, "connection failed");
+        if (err_n || out_fifo_used) wake_poll_task();
+        return r;
+    }
     s->last_used = mono();
     for (q = p; q && !s->bad; q = q->next) {
         take_bytes(s, (const uint8_t *)q->payload, q->len);
     }
     tcp_recved(tpcb, p->tot_len);
     pbuf_free(p);
-    if (s->used && s->bad) return slot_fail(s, "connection failed");
+    if (s->used && s->bad) {
+        err_t r = slot_fail(s, "connection failed");
+        if (err_n || out_fifo_used) wake_poll_task();
+        return r;
+    }
+    if (err_n || out_fifo_used) wake_poll_task();
     return ERR_OK;
 }
 
@@ -626,13 +921,18 @@ static void on_err(void *arg, err_t err) {
     if (!s || !s->used) return;
     s->pcb = NULL;
     slot_fail(s, "connection failed");
+    if (err_n || out_fifo_used) wake_poll_task();
 }
 
 static err_t on_poll(void *arg, struct tcp_pcb *tpcb) {
     slot_t *s = arg;
     (void)tpcb;
     if (!s || !s->used || s->state == ST_UP || s->state == 0) return ERR_OK;
-    if (mono() - s->t0 >= DIAL_US) return slot_fail(s, "connection failed");
+    if (mono() - s->t0 >= DIAL_US) {
+        err_t r = slot_fail(s, "connection failed");
+        if (err_n || out_fifo_used) wake_poll_task();
+        return r;
+    }
     return ERR_OK;
 }
 
@@ -737,9 +1037,11 @@ static int submit(const char *name, const char *text, int browser, int fd, uintp
             memset(s, 0, sizeof *s);
             s->used = true;
             s->last_used = mono();
+            s->last_rpc = s->last_used;
             snprintf(s->name, sizeof s->name, "%s", name);
             snprintf(s->ip, sizeof s->ip, "%s", ip);
             s->port = port;
+            slot_import_saved_csubs(s);
             created = 1;
         }
     }
@@ -779,7 +1081,8 @@ static int submit(const char *name, const char *text, int browser, int fd, uintp
             push_fail(m, s->name, "busy", "telemetry has the link");
             m->used = false;
         } else {
-            m->t0 = mono();
+            s->last_rpc = mono();
+            m->t0 = s->last_rpc;
         }
         core_unlock();
         if (browser && !fn) out_drain();
@@ -790,6 +1093,7 @@ static int submit(const char *name, const char *text, int browser, int fd, uintp
     pend_on = 1;
     pend_si = si;
     pend_peer = m->peer_id;
+    s->last_rpc = mono();
     if (created && !dial(s)) slot_fail(s, "connection failed");
     core_unlock();
     if (browser && !fn) out_drain();
@@ -805,6 +1109,41 @@ sync:
     return 0;
 }
 
+static void broadcast_peer_event(const csub_t *csubs, uint16_t topic_bit,
+                                 const char *line, size_t len) {
+    /* 1. HTTP WS clients filtered by csubs */
+    if (srv) {
+        int fds[12];
+        size_t nfd = 12;
+        if (httpd_get_client_list(srv, &nfd, fds) == ESP_OK) {
+            httpd_ws_frame_t frame;
+            memset(&frame, 0, sizeof frame);
+            frame.type = HTTPD_WS_TYPE_TEXT;
+            frame.payload = (uint8_t *)line;
+            frame.len = len;
+            for (size_t i = 0; i < nfd; i++) {
+                if (httpd_ws_get_fd_info(srv, fds[i]) != HTTPD_WS_CLIENT_WEBSOCKET) continue;
+                uintptr_t ep = (uintptr_t)httpd_sess_get_ctx(srv, fds[i]);
+                if (!csub_allows(csubs, PEER_CLI_WS, fds[i], ep, topic_bit)) continue;
+                httpd_ws_send_frame_async(srv, fds[i], &frame);
+            }
+        }
+    }
+    /* 2. Serial RPC ports filtered by csubs */
+    for (int p = 0; p < 2; p++) {
+        if (!serial_cli_port_rpc_active(p)) continue;
+        if (!csub_allows(csubs, PEER_CLI_SERIAL, p, 0, topic_bit)) continue;
+        serial_cli_emit_event_port(p, line, len);
+    }
+    /* 3. BLE-WS centrals filtered by csubs */
+    uint16_t bconns[4];
+    int nb = ble_pex_ws_list_subs(bconns, 4);
+    for (int i = 0; i < nb; i++) {
+        if (!csub_allows(csubs, PEER_CLI_BLE, (int32_t)bconns[i], 0, topic_bit)) continue;
+        http_api_emit_ble_conn(bconns[i], line, len);
+    }
+}
+
 static void out_drain(void) {
     core_lock();
     if (draining) {
@@ -813,42 +1152,47 @@ static void out_drain(void) {
     }
     draining = 1;
     for (;;) {
-        int fd = -1;
-        uintptr_t epoch = 0;
-        peer_fwd_on_reply fn = NULL;
-        void *user = NULL;
         if (err_n) {
             err_item_t *e = &errs[err_head];
-            fd = e->fd;
-            epoch = e->epoch;
-            fn = e->fn;
-            user = e->user;
-            snprintf(sending, sizeof sending, "%s", e->line);
+            int fd = e->fd;
+            uintptr_t epoch = e->epoch;
+            peer_fwd_on_reply fn = e->fn;
+            void *user = e->user;
+            size_t len = (size_t)snprintf(sending, sizeof sending, "%s", e->line);
             err_head = (err_head + 1) % ERR_N;
             err_n--;
-        } else if (big_n) {
-            big_item_t *b = &bigs[big_head];
-            fd = b->fd;
-            epoch = b->epoch;
-            fn = b->fn;
-            user = b->user;
-            snprintf(sending, sizeof sending, "%s", b->line);
-            big_head = (big_head + 1) % BIG_N;
-            big_n--;
+            core_unlock();
+            if (fn) fn(sending, user);
+            else send_ws_one(fd, epoch, sending, len);
+            core_lock();
+        } else if (out_fifo_used >= sizeof(fifo_hdr_t)) {
+            fifo_hdr_t h;
+            if (!fifo_pop(&h, sending, sizeof sending)) {
+                continue;
+            }
+            csub_t csubs_snap[PEER_MAX_CSUBS];
+            if (h.dst_type == DST_BROADCAST) {
+                if (h.slot < NFWD && slots[h.slot].used) {
+                    memcpy(csubs_snap, slots[h.slot].csubs, sizeof csubs_snap);
+                } else {
+                    memset(csubs_snap, 0, sizeof csubs_snap);
+                }
+            }
+            core_unlock();
+            if (h.dst_type == DST_CB && h.dst.cb.fn) {
+                h.dst.cb.fn(sending, h.dst.cb.user);
+            } else if (h.dst_type == DST_WS_FD) {
+                send_ws_one(h.dst.ws.fd, h.dst.ws.epoch, sending, (size_t)h.len);
+            } else if (h.dst_type == DST_BROADCAST) {
+                broadcast_peer_event(csubs_snap, h.topic_bit, sending, (size_t)h.len);
+            }
+            core_lock();
         } else {
             out_posted = 0;
             draining = 0;
             core_unlock();
             return;
         }
-        core_unlock();
-        if (fn) {
-            fn(sending, user);
-        } else {
-            send_line(fd, epoch, sending);
-            if (fd < 0) http_api_broadcast_raw(sending);
-        }
-        core_lock();
     }
 }
 
@@ -861,7 +1205,7 @@ static void post_out(void) {
     int post = 0;
     int drain_here = 0;
     core_lock();
-    if (err_n || big_n) {
+    if (err_n || out_fifo_used >= sizeof(fifo_hdr_t)) {
         if (srv) {
             if (!out_posted) {
                 out_posted = 1;
@@ -886,12 +1230,69 @@ static void post_out(void) {
 
 void peer_fwd_bind(httpd_handle_t server) { srv = server; }
 
-static bool handle_common(const char *text, int browser_fd,
+static bool handle_peer_sub(const char *name, const char *op, const char *text,
+                            uint8_t cli_type, int32_t cli_id, uintptr_t epoch,
+                            long browser_id, peer_fwd_on_reply fn, void *user) {
+    bool is_sub = (strcmp(op, "sys.sub") == 0);
+    uint16_t bits = 0;
+    bool has_spec = false;
+    int add = 0;
+    parse_peer_topic_params(text, &bits, &has_spec);
+    if (is_sub) pex_json_bool(text, "params.add", &add);
+
+    uint16_t new_mask = TOPIC_MASK_DEFAULT_PEER;
+    core_lock();
+    slot_t *s = find_name(name);
+    if (s) {
+        csub_t *cs = slot_csub_find_or_add(s, cli_type, cli_id, epoch);
+        if (cs) {
+            if (has_spec) {
+                if (is_sub) {
+                    cs->mask = add ? (uint16_t)((cs->mask | bits) & TOPIC_MASK_ALL)
+                                   : (uint16_t)(bits & TOPIC_MASK_ALL);
+                } else {
+                    cs->mask = (uint16_t)(cs->mask & ~bits & TOPIC_MASK_ALL);
+                }
+            }
+            new_mask = cs->mask;
+        }
+        send_upstream_sub(s);
+    } else {
+        saved_csub_t *sc = saved_csub_find_or_add(name, cli_type, cli_id, epoch);
+        if (sc) {
+            if (has_spec) {
+                if (is_sub) {
+                    sc->sub.mask = add ? (uint16_t)((sc->sub.mask | bits) & TOPIC_MASK_ALL)
+                                       : (uint16_t)(bits & TOPIC_MASK_ALL);
+                } else {
+                    sc->sub.mask = (uint16_t)(sc->sub.mask & ~bits & TOPIC_MASK_ALL);
+                }
+            }
+            new_mask = sc->sub.mask;
+        }
+    }
+    core_unlock();
+
+    char tbuf[160];
+    char reply[320];
+    topic_mask_format_json(new_mask, tbuf, sizeof tbuf);
+    int n = snprintf(reply, sizeof reply,
+                     "{\"node\":\"%s\",\"id\":%ld,\"ok\":true,\"result\":{\"mask\":%u,\"topics\":%s}}",
+                     name, browser_id, (unsigned)new_mask, tbuf);
+    if (n > 0) {
+        if (fn) fn(reply, user);
+        else send_ws_one((int)cli_id, epoch, reply, (size_t)n);
+    }
+    return true;
+}
+
+static bool handle_common(const char *text, uint8_t cli_type, int32_t cli_id,
                           peer_fwd_on_reply fn, void *user) {
     char name[64];
     long browser_id = 0;
     uintptr_t epoch;
     int nr;
+    int browser_fd = (cli_type == PEER_CLI_WS) ? (int)cli_id : -1;
     if (!text) return false;
     nr = peer_msg_node(text, name, sizeof name);
     if (nr == 0) return false;
@@ -905,6 +1306,12 @@ static bool handle_common(const char *text, int browser_fd,
         sync_browser(browser_fd, epoch, fn, user, name, 0, "bad_request", "missing \"id\"");
         return true;
     }
+    /* Intercept peer sys.sub / sys.unsub locally for upstream aggregation. */
+    char op[32];
+    if (pex_json_str(text, "op", op, sizeof op) &&
+        (strcmp(op, "sys.sub") == 0 || strcmp(op, "sys.unsub") == 0)) {
+        return handle_peer_sub(name, op, text, cli_type, cli_id, epoch, browser_id, fn, user);
+    }
     if (!mdns_adv_peers_enabled()) {
         sync_browser(browser_fd, epoch, fn, user, name, browser_id, "peer_connect", "peer discovery is disabled");
         return true;
@@ -914,12 +1321,46 @@ static bool handle_common(const char *text, int browser_fd,
 }
 
 bool peer_fwd_handle(const char *text, int browser_fd) {
-    return handle_common(text, browser_fd, NULL, NULL);
+    return handle_common(text, PEER_CLI_WS, browser_fd, NULL, NULL);
 }
 
 bool peer_fwd_handle_cb(const char *text, peer_fwd_on_reply fn, void *user) {
     if (!fn) return false;
-    return handle_common(text, -1, fn, user);
+    return handle_common(text, PEER_CLI_BLE, (int32_t)(uintptr_t)user, fn, user);
+}
+
+bool peer_fwd_handle_client(const char *text, uint8_t cli_type, int32_t cli_id,
+                            peer_fwd_on_reply fn, void *user) {
+    if (cli_type != PEER_CLI_WS && !fn) return false;
+    return handle_common(text, cli_type, cli_id, fn, user);
+}
+
+void peer_fwd_client_closed(uint8_t cli_type, int32_t cli_id) {
+    core_lock();
+    for (int i = 0; i < SAVED_CSUBS_N; i++) {
+        if (saved_csubs[i].used &&
+            saved_csubs[i].sub.cli_type == cli_type &&
+            saved_csubs[i].sub.cli_id == cli_id) {
+            saved_csubs[i].used = false;
+        }
+    }
+    for (int si = 0; si < NFWD; si++) {
+        slot_t *s = &slots[si];
+        if (!s->used) continue;
+        bool changed = false;
+        for (int i = 0; i < PEER_MAX_CSUBS; i++) {
+            if (s->csubs[i].used &&
+                s->csubs[i].cli_type == cli_type &&
+                s->csubs[i].cli_id == cli_id) {
+                s->csubs[i].used = false;
+                changed = true;
+            }
+        }
+        if (changed && s->state == ST_UP) {
+            send_upstream_sub(s);
+        }
+    }
+    core_unlock();
 }
 
 bool peer_fwd_call(const char *name, const char *local_json, peer_fwd_on_reply fn, void *user,
@@ -954,12 +1395,25 @@ bool peer_fwd_call(const char *name, const char *local_json, peer_fwd_on_reply f
 
 void peer_fwd_poll(void) {
     int64_t now = mono();
+    int ncli = http_api_client_count();
     int i;
     core_lock();
     for (i = 0; i < NFWD; i++) {
         slot_t *s = &slots[i];
-        if (!s->used || s->state == ST_UP || s->state == 0) continue;
-        if (now - s->t0 >= DIAL_US) slot_fail(s, "connection failed");
+        if (!s->used) continue;
+        if (s->state != ST_UP) {
+            if (s->state != 0 && now - s->t0 >= DIAL_US) slot_fail(s, "connection failed");
+            continue;
+        }
+        /* Retry upstream sys.sub if previous TCP write failed. */
+        if (!s->sent_mask_valid || s->sent_mask != s->want_mask) {
+            send_upstream_sub(s);
+        }
+        /* Idle-close after 60 s with no RPCs and no connected clients holding interest. */
+        if (!slot_busy(i) && (now - s->last_rpc) >= IDLE_US &&
+            (ncli == 0 || !slot_has_interest(s))) {
+            slot_close_idle(s);
+        }
     }
     for (i = 0; i < NMAP; i++) {
         map_t *m = &maps[i];

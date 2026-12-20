@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "api/topic_mask.h"
 #include "cfg_wifi.h"
 #include "http_api.h"
 #include "ota/smp_serial.h"
@@ -130,7 +131,7 @@ static int log_vprintf(const char *fmt, va_list ap) {
             if ((size_t)n >= sizeof s_log_raw) n = (int)(sizeof s_log_raw - 1);
             if (s_usb.mode == SERIAL_MODE_CLI) {
                 usb_serial_jtag_write_bytes(s_log_raw, (size_t)n, 0);
-            } else if (s_usb.mode == SERIAL_MODE_RPC) {
+            } else if (s_usb.mode == SERIAL_MODE_RPC && http_api_serial_wants(0, TOPIC_BIT_LOG)) {
                 while (n > 0 && (s_log_raw[n - 1] == '\n' || s_log_raw[n - 1] == '\r')) n--;
                 s_log_raw[n] = '\0';
                 if (n > 0) {
@@ -161,29 +162,47 @@ static int log_vprintf(const char *fmt, va_list ap) {
     return r;
 }
 
-void serial_cli_emit_event(const char *line, size_t len) {
+bool serial_cli_port_rpc_active(int port_id) {
+    if (port_id == 0) return s_usb.ready && s_usb.mode == SERIAL_MODE_RPC && usb_serial_jtag_is_connected();
+#if CONFIG_BTGW_SERIAL_UART
+    if (port_id == 1) return s_uart.ready && s_uart.mode == SERIAL_MODE_RPC;
+#endif
+    return false;
+}
+
+void serial_cli_emit_event_port(int port_id, const char *line, size_t len) {
     if (!line || !len || !s_tx_mu || xPortInIsrContext()) return;
-    bool want_usb = s_usb.ready && s_usb.mode == SERIAL_MODE_RPC;
-#if CONFIG_BTGW_SERIAL_UART
-    bool want_uart = s_uart.ready && s_uart.mode == SERIAL_MODE_RPC;
-    if (!want_usb && !want_uart) return;
-#else
-    if (!want_usb) return;
-#endif
-    if (xSemaphoreTake(s_tx_mu, 0) != pdTRUE) return;
-    if (s_usb.ready && s_usb.mode == SERIAL_MODE_RPC && usb_serial_jtag_is_connected() && len < (size_t)USB_TX_BUF) {
-        if (usb_serial_jtag_write_bytes(line, len, 0) > 0) {
-            static const uint8_t nl = '\n';
-            usb_serial_jtag_write_bytes(&nl, 1, 0);
+    if (port_id == 0) {
+        if (!s_usb.ready || s_usb.mode != SERIAL_MODE_RPC || !usb_serial_jtag_is_connected() || len >= (size_t)USB_TX_BUF)
+            return;
+        if (xSemaphoreTake(s_tx_mu, 0) != pdTRUE) return;
+        if (s_usb.ready && s_usb.mode == SERIAL_MODE_RPC && usb_serial_jtag_is_connected()) {
+            if (usb_serial_jtag_write_bytes(line, len, 0) > 0) {
+                static const uint8_t nl = '\n';
+                usb_serial_jtag_write_bytes(&nl, 1, 0);
+            }
         }
+        xSemaphoreGive(s_tx_mu);
+        return;
     }
 #if CONFIG_BTGW_SERIAL_UART
-    if (s_uart.ready && s_uart.mode == SERIAL_MODE_RPC) {
-        uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, line, len);
-        uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, "\n", 1);
+    if (port_id == 1) {
+        if (!s_uart.ready || s_uart.mode != SERIAL_MODE_RPC) return;
+        if (xSemaphoreTake(s_tx_mu, 0) != pdTRUE) return;
+        if (s_uart.ready && s_uart.mode == SERIAL_MODE_RPC) {
+            uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, line, len);
+            uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, "\n", 1);
+        }
+        xSemaphoreGive(s_tx_mu);
     }
 #endif
-    xSemaphoreGive(s_tx_mu);
+}
+
+void serial_cli_emit_event(const char *line, size_t len) {
+    serial_cli_emit_event_port(0, line, len);
+#if CONFIG_BTGW_SERIAL_UART
+    serial_cli_emit_event_port(1, line, len);
+#endif
 }
 
 static int split_args(char *s, char *argv[], int max_args) {
@@ -303,10 +322,14 @@ static void serial_peer_reply(const char *line, void *user) {
 static void process_line(serial_port_t *p) {
     smp_serial_line_kind_t k = smp_serial_classify((const uint8_t *)p->line, p->len);
     if (k == SMP_SERIAL_LINE_JSON) {
-        p->mode = SERIAL_MODE_RPC;
+        int port_id = p->is_uart ? 1 : 0;
+        if (p->mode != SERIAL_MODE_RPC) {
+            p->mode = SERIAL_MODE_RPC;
+            http_api_serial_open(port_id);
+        }
         p->line[p->len] = '\0';
-        if (peer_fwd_handle_cb(p->line, serial_peer_reply, p)) return;
-        int rn = http_api_dispatch_line(p->line, p->line, LINE_BUF_SZ);
+        if (peer_fwd_handle_client(p->line, PEER_CLI_SERIAL, port_id, serial_peer_reply, p)) return;
+        int rn = http_api_dispatch_serial(port_id, p->line, p->line, LINE_BUF_SZ);
         if (rn > 0 && (size_t)rn < LINE_BUF_SZ) {
             p->line[rn++] = '\n';
             port_write_tx(p, (const uint8_t *)p->line, (size_t)rn, 10);
@@ -440,6 +463,9 @@ bool serial_cli_poll(void) {
     bool rx_any = false;
     if (s_usb.ready) {
         if (!usb_serial_jtag_is_connected()) {
+            if (s_usb.mode == SERIAL_MODE_RPC) {
+                http_api_serial_closed(0);
+            }
             if (s_usb.mode != SERIAL_MODE_CLI || s_usb.len > 0 || s_usb.drop ||
                 (s_usb.smp_rx && s_usb.smp_rx->active)) {
                 s_usb.mode = SERIAL_MODE_CLI;

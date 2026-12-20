@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "api/api.h"
+#include "api/topic_mask.h"
 #include "net/peer_fwd.h"
 #include "pico/time.h"
 
@@ -65,6 +66,7 @@ typedef struct {
     bool          line_overflow;
     serial_mode_t mode;
     bool          was_connected;
+    uint16_t      sub_mask;
 #if CONFIG_OTA || CONFIG_OTA_RP2040
     smp_serial_rx_t smp_rx;
     bool          smp_inflight;
@@ -199,10 +201,16 @@ static int port_write(serial_port_t *p, const uint8_t *data, size_t len, bool fl
     return -1;
 }
 
+static void serial_reply_cb(const char *line, void *ctx);
+
 static void port_reset_session(serial_port_t *p) {
+    if (p->mode == SERIAL_MODE_JSON) {
+        peer_fwd_client_gone_cb(serial_reply_cb, p);
+    }
     p->line_len = 0;
     p->line_overflow = false;
     p->mode = SERIAL_MODE_NONE;
+    p->sub_mask = TOPIC_MASK_DEFAULT_SLOW;
 #if CONFIG_OTA || CONFIG_OTA_RP2040
     smp_serial_rx_reset(&p->smp_rx);
     p->smp_inflight = false;
@@ -313,16 +321,15 @@ static void port_feed_byte(serial_port_t *p, uint8_t ch) {
     }
 }
 
-void serial_ws_emit(const char *line) {
-    if (!line || !line[0]) {
-        return;
-    }
-    if (strstr(line, "\"evt\":\"tel.sample\"") != NULL) {
+void serial_ws_emit_masked(uint16_t topic_bit, const char *line) {
+    if (!topic_bit || !line || !line[0]) {
         return;
     }
     size_t len = strlen(line);
 #if CONFIG_SERIAL_USB_CDC
-    if (s_cdc_port.mode == SERIAL_MODE_JSON && tud_cdc_n_ready(0)) {
+    if (s_cdc_port.mode == SERIAL_MODE_JSON &&
+        (s_cdc_port.sub_mask & topic_bit) != 0 &&
+        tud_cdc_n_ready(0)) {
         if (tud_cdc_n_write_available(0) >= len + 1u) {
             tud_cdc_n_write(0, line, (uint32_t)len);
             tud_cdc_n_write_char(0, '\n');
@@ -331,12 +338,57 @@ void serial_ws_emit(const char *line) {
     }
 #endif
 #if CONFIG_SERIAL_UART
-    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON) {
+    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
+        (s_uart_port.sub_mask & topic_bit) != 0) {
         const uint8_t nl = '\n';
         uart_write_blocking(SERIAL_UART_INST, (const uint8_t *)line, len);
         uart_write_blocking(SERIAL_UART_INST, &nl, 1);
     }
 #endif
+}
+
+void serial_ws_emit(const char *line) {
+    serial_ws_emit_masked(TOPIC_MASK_ALL, line);
+}
+
+uint16_t serial_ws_any_sub_mask(void) {
+    uint16_t m = 0;
+#if CONFIG_SERIAL_USB_CDC
+    if (s_cdc_port.mode == SERIAL_MODE_JSON && tud_cdc_n_ready(0)) {
+        m |= s_cdc_port.sub_mask;
+    }
+#endif
+#if CONFIG_SERIAL_UART
+    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON) {
+        m |= s_uart_port.sub_mask;
+    }
+#endif
+    return m;
+}
+
+static serial_port_t *serial_port_from_ctx(void *ctx) {
+    if (!ctx) { return NULL; }
+#if CONFIG_SERIAL_USB_CDC
+    if (ctx == &s_cdc_port) { return &s_cdc_port; }
+#endif
+#if CONFIG_SERIAL_UART
+    if (ctx == &s_uart_port) { return &s_uart_port; }
+#endif
+    return NULL;
+}
+
+bool serial_ws_get_sub_mask(void *ctx, uint16_t *out) {
+    serial_port_t *p = serial_port_from_ctx(ctx);
+    if (!p || !out) { return false; }
+    *out = p->sub_mask;
+    return true;
+}
+
+bool serial_ws_set_sub_mask(void *ctx, uint16_t mask) {
+    serial_port_t *p = serial_port_from_ctx(ctx);
+    if (!p) { return false; }
+    p->sub_mask = (uint16_t)(mask & TOPIC_MASK_ALL);
+    return true;
 }
 
 void serial_link_init(void) {

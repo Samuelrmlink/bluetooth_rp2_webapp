@@ -31,7 +31,10 @@ export function sdRows(s) {
 
 export class SdCardSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-sd', 2000);
+    super(app, settings, 'sect-sd', 15000, {
+      topics: ['sd.state', 'sd.progress'],
+      interest: ['fs'],
+    });
     const d = makeSection(this.id, 'SD card', `
       <div class="kv-list sdc-status"></div>
       <div class="dim">The card's files are in the editor, under <code>sd/</code>.</div>
@@ -131,8 +134,8 @@ export class SdCardSection extends PolledSection {
     if (running) setNote(this._note, `formatting: ${f.phase}…`);
     else if (f.state === 'done' && this._note.textContent.startsWith('formatting')) setNote(this._note, `formatted as ${f.fs}`);
     else if (f.state === 'error') setNote(this._note, `format failed: ${f.error}`, true);
-    this.every = running ? 500 : 2000;
     const b = s.bench || {};
+    this.every = (running || b.state === 'running') ? 1000 : 15000;
     this._benchGo.disabled = b.state === 'running' || s.state !== 'ok';
     setNote(this._bench, b.state === 'running' ? `running… ${b.done_kb} KB written`
       : b.state === 'done' ? `write ${fmtBytes(b.write_kBps * 1000)}/s · read ${fmtBytes(b.read_kBps * 1000)}/s · longest card busy ${(b.card_busy_max_us / 1000).toFixed(0)} ms`

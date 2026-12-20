@@ -140,33 +140,41 @@ export function driverWatchPath(path) {
  * first. Directory listings also record which .pex and top-level .lua files
  * exist, which is how Start knows the file is there.
  */
-export async function loadDriverManifests(fs, { sd = false } = {}) {
+export async function loadDriverManifests(fs, { sd = false, lua = true, pex = true } = {}) {
   const manifests = [];
   const seen = new Set();
   const pexFiles = new Set();
   const luaFiles = new Set();
   const bags = { pexFiles, luaFiles, seen, manifests };
-  await readListing(fs, 'pex', { ...bags, manifest: true });
-  const prof = await fs.list('lua/profiles');
-  if (prof?.ok) {
-    for (const f of prof.files || []) {
-      if (!f.dir) continue;
-      const body = await fs.readText(`lua/profiles/${f.name}/driver.json`);
-      if (body?.ok) take(body.text, seen, manifests);
-    }
+  if (pex) {
+    await readListing(fs, 'pex', { ...bags, manifest: true });
   }
-  await readListing(fs, 'lua', { ...bags, pexFiles: null, manifest: false });
-  if (sd) {
-    await readListing(fs, 'sd/pex', { ...bags, manifest: true });
-    const sdProf = await fs.list('sd/lua/profiles');
-    if (sdProf?.ok) {
-      for (const f of sdProf.files || []) {
+  if (lua) {
+    const prof = await fs.list('lua/profiles');
+    if (prof?.ok) {
+      for (const f of prof.files || []) {
         if (!f.dir) continue;
-        const body = await fs.readText(`sd/lua/profiles/${f.name}/driver.json`);
+        const body = await fs.readText(`lua/profiles/${f.name}/driver.json`);
         if (body?.ok) take(body.text, seen, manifests);
       }
     }
-    await readListing(fs, 'sd/lua', { ...bags, pexFiles: null, manifest: false });
+    await readListing(fs, 'lua', { ...bags, pexFiles: null, manifest: false });
+  }
+  if (sd) {
+    if (pex) {
+      await readListing(fs, 'sd/pex', { ...bags, manifest: true });
+    }
+    if (lua) {
+      const sdProf = await fs.list('sd/lua/profiles');
+      if (sdProf?.ok) {
+        for (const f of sdProf.files || []) {
+          if (!f.dir) continue;
+          const body = await fs.readText(`sd/lua/profiles/${f.name}/driver.json`);
+          if (body?.ok) take(body.text, seen, manifests);
+        }
+      }
+      await readListing(fs, 'sd/lua', { ...bags, pexFiles: null, manifest: false });
+    }
   }
   return { manifests, pexFiles, luaFiles };
 }

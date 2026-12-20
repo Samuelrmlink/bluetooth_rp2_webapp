@@ -138,3 +138,167 @@ test('a PEX driver is present when the board has its own arch file, whatever the
   assert.equal(pexFileFor('anker', new Set(['pex/anker.driver.json'])), false);
   assert.equal(driverStatus(anker, { ...empty, pexFiles: new Set(['pex/anker.m33.pex']), arch: 'c5' }).present, false);
 });
+
+test('loadDriverManifests with lua: false skips lua/profiles and lua/ completely', async () => {
+  const listed = [];
+  const fs = {
+    list: async (dir) => {
+      listed.push(dir);
+      if (dir === 'pex') return { ok: true, files: [{ name: 'anker.driver.json' }, { name: 'anker.c5.pex' }] };
+      return { ok: false, error: 'missing' };
+    },
+    readText: async (path) => (path === 'pex/anker.driver.json'
+      ? { ok: true, text: JSON.stringify(anker) }
+      : { ok: false }),
+  };
+
+  const r = await loadDriverManifests(fs, { sd: true, lua: false, pex: true });
+  assert.deepEqual(listed, ['pex', 'sd/pex']);
+  assert.ok(!listed.some((d) => d.includes('lua')), 'must never list lua/ or lua/profiles/ when lua: false');
+  assert.deepEqual(r.manifests.map((m) => m.id), ['anker']);
+  assert.ok(r.pexFiles.has('pex/anker.c5.pex'));
+  assert.equal(r.luaFiles.size, 0);
+});
+
+test('ScannerWindow visibility gating: no background timer while hidden, uses peerFs and skips lua when board lacks script', async () => {
+  // Minimal DOM shim for ScannerWindow construction in Node
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origLS = globalThis.localStorage;
+  const makeEl = () => {
+    const el = {
+      className: '',
+      innerHTML: '',
+      textContent: '',
+      title: '',
+      value: '',
+      checked: false,
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      rows: [],
+      cells: [],
+      options: [],
+      children: [],
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {},
+      removeAttribute() {},
+      hasAttribute() { return false; },
+      addEventListener() {},
+      removeEventListener() {},
+      appendChild(c) { this.children.push(c); return c; },
+      append(...c) { this.children.push(...c); },
+      prepend(...c) { this.children.unshift(...c); },
+      replaceChildren(...c) { this.children = [...c]; },
+      insertBefore(c) { this.children.push(c); return c; },
+      querySelector() { return makeEl(); },
+      querySelectorAll() { return []; },
+      closest() { return null; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 }; },
+      focus() {},
+      remove() {},
+    };
+    return el;
+  };
+  globalThis.document = {
+    body: makeEl(),
+    head: makeEl(),
+    documentElement: makeEl(),
+    createElement: () => makeEl(),
+    createDocumentFragment: () => makeEl(),
+    getElementById: () => makeEl(),
+    querySelector: () => makeEl(),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.localStorage = { getItem: () => null, setItem() {} };
+
+  try {
+    const { ScannerWindow } = await import('../../js/windows/scanner.js');
+    const listedDirs = [];
+    const rpcCalls = [];
+    const interests = new Map();
+    const wsHandlers = new Map();
+    const ws = {
+      connected: true,
+      call: async (op) => {
+        rpcCalls.push(op);
+        if (op === 'pex.list') return { modules: [] };
+        if (op === 'pex.installed') return { modules: [] };
+        if (op === 'scan.list') return { devices: [], scanning: false };
+        return {};
+      },
+      on(topic, fn) {
+        if (!wsHandlers.has(topic)) wsHandlers.set(topic, new Set());
+        wsHandlers.get(topic).add(fn);
+        return () => wsHandlers.get(topic)?.delete(fn);
+      },
+      setInterest(owner, topics) { interests.set(owner, topics); },
+      clearInterest(owner) { interests.delete(owner); },
+    };
+    const peerFs = {
+      list: async (dir) => {
+        listedDirs.push(dir);
+        return { ok: true, files: [] };
+      },
+      readText: async () => ({ ok: false }),
+    };
+    const ctx = {
+      ws,
+      owner: 'scanner@esp32c5',
+      scope: '@esp32c5',
+      bus: { on: (t, fn) => ws.on(t, fn) },
+      app: {
+        prefs: {},
+        sysInfo: { modules: ['bt', 'pex', 'fs'] }, // no 'script' / Lua
+        peerFs,
+        devices: { subscribe: () => () => {}, list: () => [], devices: new Map() },
+        registerDialog: (d) => d,
+        setPref() {},
+        log() {},
+      },
+    };
+
+    const win = new ScannerWindow(makeEl(), ctx);
+    // While hidden, constructor MUST NOT arm _expiryTimer or hit FS/RPC
+    assert.equal(win._expiryTimer, 0, 'no constructor setInterval while hidden');
+    assert.deepEqual(listedDirs, []);
+    assert.deepEqual(rpcCalls, []);
+
+    // onConnect while hidden does not poll drivers or scan.list
+    await win.onConnect();
+    assert.deepEqual(listedDirs, []);
+    assert.deepEqual(rpcCalls, []);
+
+    // onShow activates timer, sets interest, loads manifests via peerFs (skipping lua/)
+    win.onShow();
+    assert.ok(win._expiryTimer !== 0, 'expiry timer armed while visible');
+    assert.ok(interests.has('scanner@esp32c5'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(listedDirs, ['pex'], 'peerFs listed pex only, never lua/');
+    assert.ok(!rpcCalls.includes('script.list'), 'no script.list when board lacks Lua');
+
+    // onHide stops timer and clears interest when not scanning
+    win.onHide();
+    assert.equal(win._expiryTimer, 0, 'timer cleared on hide when not scanning');
+    assert.equal(interests.has('scanner@esp32c5'), false);
+
+    win.dispose();
+  } finally {
+    if (origDoc === undefined) delete globalThis.document;
+    else globalThis.document = origDoc;
+    if (origWin === undefined) delete globalThis.window;
+    else globalThis.window = origWin;
+    if (origLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = origLS;
+  }
+});

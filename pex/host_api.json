@@ -2185,6 +2185,167 @@
           "doc": "set or clear PEX_PSRAM_CACHE_PINNED to protect an entry from LRU eviction"
         }
       ]
+    },
+    {
+      "name": "usb",
+      "id": 20,
+      "major": 1,
+      "minor": 0,
+      "doc": "libusb-equivalent asynchronous USB Host API over Native RP2, PIO-USB, or SPI MAX3421E backends with hub support, mount-generation handles, per-interface ownership, serialized control pipe, and automatic module-unload cleanup. Import weak and check pex_has(PEX_GROUP_USB).",
+      "types": [
+        "#define PEX_USB_BACKEND_NONE    0u",
+        "#define PEX_USB_BACKEND_NATIVE  1u",
+        "#define PEX_USB_BACKEND_PIO     2u",
+        "#define PEX_USB_BACKEND_MAX3421 3u",
+        "#define PEX_USB_SPEED_FULL      0u",
+        "#define PEX_USB_SPEED_LOW       1u",
+        "#define PEX_USB_SPEED_HIGH      2u",
+        "#define PEX_USB_EV_ATTACH       1u",
+        "#define PEX_USB_EV_DETACH       2u",
+        "#define PEX_USB_EV_XFER_DONE    3u",
+        "#define PEX_USB_EV_CTRL_DONE    4u",
+        "#define PEX_USB_EV_OVER_LIMIT   5u",
+        "#define PEX_USB_OK              0",
+        "#define PEX_USB_EPIPE           (-1)",
+        "#define PEX_USB_ETIMEDOUT       (-2)",
+        "#define PEX_USB_ENODEV          (-3)",
+        "#define PEX_USB_EIO             (-4)",
+        "#define PEX_USB_ECANCEL         (-5)",
+        "#define PEX_USB_EBUSY           (-6)",
+        "#define PEX_USB_EINVAL          (-7)",
+        "#define PEX_USB_ENOMEM          (-8)",
+        "typedef struct {",
+        "    uint8_t  backend;",
+        "    uint8_t  max_devices;",
+        "    uint8_t  max_hubs;",
+        "    uint8_t  vbus_ctrl;",
+        "    uint8_t  vbus_on;",
+        "    uint8_t  dual_role;",
+        "    uint16_t flags;",
+        "} pex_usb_host_info_t;",
+        "typedef struct {",
+        "    uint32_t handle;",
+        "    uint16_t vid, pid;",
+        "    uint16_t bcd_device;",
+        "    uint8_t  dev_class, dev_subclass, dev_proto;",
+        "    uint8_t  speed;",
+        "    uint8_t  num_itf;",
+        "    uint8_t  hub_addr;",
+        "    uint8_t  hub_port;",
+        "    uint8_t  idx_mfr, idx_prod, idx_serial;",
+        "    uint8_t  _pad;",
+        "} pex_usb_dev_info_t;",
+        "typedef struct {",
+        "    uint8_t  bmRequestType;",
+        "    uint8_t  bRequest;",
+        "    uint16_t wValue;",
+        "    uint16_t wIndex;",
+        "    uint16_t wLength;",
+        "} pex_usb_setup_t;",
+        "typedef struct {",
+        "    uint8_t   kind;",
+        "    uint8_t   ep_addr;",
+        "    int8_t    status;",
+        "    uint8_t   _pad;",
+        "    uint32_t  dev_handle;",
+        "    uintptr_t tag;",
+        "    uint32_t  actual_len;",
+        "    uint64_t  timestamp_us;",
+        "} pex_usb_event_t;",
+        "typedef void (*pex_usb_fn)(const pex_usb_event_t *ev, const uint8_t *data, void *arg);"
+      ],
+      "functions": [
+        {
+          "name": "pex_usb_host_info",
+          "proto": "int pex_usb_host_info(pex_usb_host_info_t *out)",
+          "doc": "query active USB host backend, device/hub capacity, VBUS control, and dual-role status"
+        },
+        {
+          "name": "pex_usb_vbus_set",
+          "proto": "int pex_usb_vbus_set(int on)",
+          "doc": "enable or disable the board USB host 5V VBUS power switch if wired"
+        },
+        {
+          "name": "pex_usb_vbus_cycle",
+          "proto": "int pex_usb_vbus_cycle(uint32_t off_ms)",
+          "doc": "schedule a non-blocking VBUS power off/on cycle of off_ms milliseconds"
+        },
+        {
+          "name": "pex_usb_list",
+          "proto": "int pex_usb_list(pex_usb_dev_info_t *out, size_t max_n)",
+          "doc": "snapshot currently enumerated non-hub USB devices; returns count >= 0"
+        },
+        {
+          "name": "pex_usb_dev_info",
+          "proto": "int pex_usb_dev_info(uint32_t dev_handle, pex_usb_dev_info_t *out)",
+          "doc": "query descriptor/topology info for an attached dev_handle"
+        },
+        {
+          "name": "pex_usb_get_config_desc",
+          "proto": "int pex_usb_get_config_desc(uint32_t dev_handle, uint8_t *buf, size_t cap)",
+          "doc": "copy cached raw active configuration descriptor (interfaces, endpoints, class descriptors); returns byte count"
+        },
+        {
+          "name": "pex_usb_reset_device",
+          "proto": "int pex_usb_reset_device(uint32_t dev_handle)",
+          "doc": "reset and re-enumerate a single USB device (or its hub port without power-cycling siblings)"
+        },
+        {
+          "name": "pex_usb_claim_interface",
+          "proto": "int pex_usb_claim_interface(uint32_t dev_handle, uint8_t itf_num)",
+          "doc": "claim ownership of interface itf_num for the calling module and open its default alt-0 endpoints"
+        },
+        {
+          "name": "pex_usb_release_interface",
+          "proto": "int pex_usb_release_interface(uint32_t dev_handle, uint8_t itf_num)",
+          "doc": "abort pending transfers on itf_num and release module ownership"
+        },
+        {
+          "name": "pex_usb_set_interface",
+          "proto": "int pex_usb_set_interface(uint32_t dev_handle, uint8_t itf_num, uint8_t alt_setting, uintptr_t tag)",
+          "doc": "asynchronously submit SET_INTERFACE and reopen alt_setting endpoints; completes with PEX_USB_EV_CTRL_DONE"
+        },
+        {
+          "name": "pex_usb_clear_halt",
+          "proto": "int pex_usb_clear_halt(uint32_t dev_handle, uint8_t ep_addr, uintptr_t tag)",
+          "doc": "asynchronously clear STALL on ep_addr; completes with PEX_USB_EV_CTRL_DONE"
+        },
+        {
+          "name": "pex_usb_listen",
+          "proto": "int pex_usb_listen(uint16_t vid, uint16_t pid, pex_usb_fn fn, void *arg)",
+          "doc": "register an async hotplug + transfer completion listener (vid=0,pid=0 for wildcard); returns listener_id >= 0"
+        },
+        {
+          "name": "pex_usb_unlisten",
+          "proto": "int pex_usb_unlisten(int listener_id)",
+          "doc": "remove a previously registered USB event listener"
+        },
+        {
+          "name": "pex_usb_control_xfer",
+          "proto": "int pex_usb_control_xfer(uint32_t dev_handle, const pex_usb_setup_t *setup, const uint8_t *out_data, uint32_t timeout_ms, uintptr_t tag)",
+          "doc": "submit an async serialized EP0 control transfer; completes with PEX_USB_EV_XFER_DONE"
+        },
+        {
+          "name": "pex_usb_get_string",
+          "proto": "int pex_usb_get_string(uint32_t dev_handle, uint8_t str_idx, uint16_t langid, uintptr_t tag)",
+          "doc": "asynchronously fetch a USB string descriptor decoded to UTF-8; completes with PEX_USB_EV_CTRL_DONE"
+        },
+        {
+          "name": "pex_usb_xfer",
+          "proto": "int pex_usb_xfer(uint32_t dev_handle, uint8_t ep_addr, uint8_t *buf, uint16_t len, uint32_t timeout_ms, uintptr_t tag)",
+          "doc": "submit an async Bulk or Interrupt transfer preserving exact short/ZLP boundaries; completes with PEX_USB_EV_XFER_DONE"
+        },
+        {
+          "name": "pex_usb_intr_stream",
+          "proto": "int pex_usb_intr_stream(uint32_t dev_handle, uint8_t ep_in, uint16_t max_len, int enable, uintptr_t tag)",
+          "doc": "enable or disable host-managed auto-rearming Interrupt IN streaming with dead-poll backoff"
+        },
+        {
+          "name": "pex_usb_cancel",
+          "proto": "int pex_usb_cancel(uint32_t dev_handle, uint8_t ep_addr, uintptr_t tag)",
+          "doc": "abort an in-flight transfer via tuh_edpt_abort_xfer and invalidate its generation"
+        }
+      ]
     }
   ]
 }

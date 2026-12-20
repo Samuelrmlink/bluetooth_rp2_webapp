@@ -5,7 +5,9 @@ import { makeSection, kvRows, button, PolledSection } from './common.js';
 
 export class BluetoothSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-bluetooth', 4000);
+    super(app, settings, 'sect-bluetooth', Infinity, {
+      topics: ['security.bonded', 'bt.discoverable'],
+    });
     const d = makeSection(this.id, 'Bluetooth', `
       <div class="kv-list bt-status"></div>
       <div class="row"><label for="bt-policy">Bonding</label>
@@ -373,6 +375,7 @@ export class BluetoothSection extends PolledSection {
       nap = await this.ws.call('classic.nap', {}).catch(() => null);
     }
     const discView = this._applyDiscoverable(disc, nap);
+    this.every = (discView.showBootTimeout && discView.bleBootRemainingS > 0) ? 10000 : Infinity;
     if (io) {
       if (document.activeElement !== this._io) this._io.value = io.io_capability;
       if (document.activeElement !== this._mitm) this._mitm.checked = !!io.mitm;

@@ -105,6 +105,9 @@ export class EditorWindow {
     this.runtime = null;            // script.list's runtime block
     this.notice = '';
     this._pollTimer = 0;
+    this._shown = false;
+    this._pollEventsLive = false;
+    this._interestKey = ctx.owner || 'editor';
     this._freshTimer = 0;
     this._freshFlight = null;
     this._freshIx = 0;
@@ -113,11 +116,21 @@ export class EditorWindow {
     this._freshSkip = '';
     this._freshAsking = false;
     this._eventsLive = false;
-    this.ws.on('fs.changed', (data) => { this._onFsChanged(data); });
+    this._wsOffs = [
+      this.ws.on('fs.changed', (data) => { this._onFsChanged(data); }),
+      this.ws.on('fs.job', (data) => this.jobs.notify(data)),
+      this.ws.on('pex.changed', () => {
+        this._setPollEventsLive();
+        if (this._shown) this._poll();
+      }, { passive: true }),
+      this.ws.on('script.changed', () => {
+        this._setPollEventsLive();
+        if (this._shown) this._poll();
+      }, { passive: true }),
+    ];
     this.jobs = createJobs();
     this.jobList = new JobList(this.app, this.jobs);
     this._boardSeq = 1;
-    this.ws.on('fs.job', (data) => this.jobs.notify(data));
     this._proj = null;
     this._projGen = 0;
     this._buildPin = new Map();
@@ -1334,20 +1347,63 @@ export class EditorWindow {
 
   // --- visibility and polling ------------------------------------------------------
 
-  onShow() {
-    if (!this.tree.root.children) this.tree.load(this.tree.root, { recent: true });
-    this._bootP = this._restoreTabs().then(() => this._freshAll());
-    this._poll();
+  _isSlowLink() {
+    return !!(this.ws?._node || this.ws?.transport === 'ble' || this.ws?.transport === 'serial' || _peerTabs);
+  }
+
+  _hasPexPartShown() {
+    if (this.path === PEX_PART) return true;
+    for (const v of this.views.values()) {
+      if (v.shown === PEX_PART) return true;
+    }
+    return false;
+  }
+
+  _hasPushPollEvents() {
+    const evts = this.app?.sysInfo?.events;
+    return Array.isArray(evts) && (evts.includes('pex.changed') || evts.includes('script.changed'));
+  }
+
+  _setPollEventsLive() {
+    if (this._pollEventsLive) return;
+    this._pollEventsLive = true;
     clearInterval(this._pollTimer);
-    this._pollTimer = setInterval(() => this._poll(), ARENA_POLL_MS);
+    this._pollTimer = 0;
+  }
+
+  _armPollTimer() {
+    clearInterval(this._pollTimer);
+    this._pollTimer = 0;
+    if (!this._shown || this._pollEventsLive) return;
+    const ms = this._isSlowLink() ? 8000 : ARENA_POLL_MS;
+    this._pollTimer = setInterval(() => this._poll(), ms);
+    this._pollTimer.unref?.();
+  }
+
+  onShow() {
+    this._shown = true;
+    this.ws.setInterest?.(this._interestKey, ['fs', 'pex', 'script']);
+    if (!this.tree.root.children) this.tree.load(this.tree.root, { recent: true });
+    this._bootP = this._restoreTabs();
+    if (this._hasPushPollEvents()) this._pollEventsLive = true;
+    this._poll();
+    this._armPollTimer();
     this._armFresh();
   }
 
   onHide() {
+    this._shown = false;
+    this.ws.clearInterest?.(this._interestKey);
     clearInterval(this._pollTimer);
     this._pollTimer = 0;
     clearInterval(this._freshTimer);
     this._freshTimer = 0;
+  }
+
+  dispose() {
+    this.onHide();
+    for (const off of this._wsOffs || []) off?.();
+    this._wsOffs = [];
   }
 
   onConnect() {
@@ -1358,18 +1414,42 @@ export class EditorWindow {
       }
     }
     this._proj = null;
+    if (this._hasPushPollEvents()) this._setPollEventsLive();
+    this._renderTitle();
     // Not while the first listing is still out (the Editor arrived after the
     // connection, and onShow has just asked); a root listed a moment ago at
     // startup is taken as it is.
-    if (this._pollTimer) { if (this.tree.root.children) this.tree.refresh(this.tree.root, { recent: true }); this._poll(); }
+    if (this._shown) {
+      if (this.tree.root.children) this.tree.refresh(this.tree.root, { recent: true });
+      this._poll();
+      this._armPollTimer();
+    }
     this._adoptFresh();
     this._scheduleProject();
   }
 
   // fs.stat on reconnect. An older image has no such op, and the poll stays.
   async _adoptFresh() {
+    const evts = this.app?.sysInfo?.events;
+    const advertised = Array.isArray(evts) && evts.includes('fs.changed');
     const paths = this._freshPaths().slice(0, 32);
-    if (!paths.length) return;
+    if (!paths.length) {
+      if (advertised) {
+        this._eventsLive = true;
+        clearInterval(this._freshTimer);
+        this._freshTimer = 0;
+        return;
+      }
+      try {
+        const stat = await this.ws.call('fs.stat', { paths: [] });
+        if (stat && !stat.error) {
+          this._eventsLive = true;
+          clearInterval(this._freshTimer);
+          this._freshTimer = 0;
+        }
+      } catch { /* older firmware: keep fallback freshness timer */ }
+      return;
+    }
     let stat;
     try {
       stat = await this.ws.call('fs.stat', { paths });
@@ -1555,12 +1635,36 @@ export class EditorWindow {
         this._pollAgain = false;
         // Each half on its own: a board without Lua (or a build without the
         // lua feature) still gets PEX markers, and firmware built before PEX
-        // still gets Lua's.
-        const [lua, pex, inst] = await Promise.all([
-          this._luaUsable() ? this.lua.poll().catch(() => null) : null,
-          this.ws.call('pex.list').catch(() => null),
-          this.ws.call('pex.installed').catch(() => null),
-        ]);
+        // still gets Lua's. On peer / BLE / Serial links, serialize calls to
+        // avoid queue bursts, and fetch pex.installed FIRST when PEX_PART is active.
+        const wantLua = this._luaUsable();
+        const wantPex = this._pexUsable();
+        const partActive = this._hasPexPartShown();
+        let lua = null;
+        let pex = null;
+        let inst = null;
+        if (this._isSlowLink()) {
+          if (wantPex && partActive) {
+            inst = await this.ws.call('pex.installed').catch(() => null);
+            pex = await this.ws.call('pex.list').catch(() => null);
+          } else if (wantPex) {
+            pex = await this.ws.call('pex.list').catch(() => null);
+            inst = await this.ws.call('pex.installed').catch(() => null);
+          }
+          if (wantLua) lua = await this.lua.poll().catch(() => null);
+        } else if (partActive) {
+          [inst, pex, lua] = await Promise.all([
+            wantPex ? this.ws.call('pex.installed').catch(() => null) : null,
+            wantPex ? this.ws.call('pex.list').catch(() => null) : null,
+            wantLua ? this.lua.poll().catch(() => null) : null,
+          ]);
+        } else {
+          [lua, pex, inst] = await Promise.all([
+            wantLua ? this.lua.poll().catch(() => null) : null,
+            wantPex ? this.ws.call('pex.list').catch(() => null) : null,
+            wantPex ? this.ws.call('pex.installed').catch(() => null) : null,
+          ]);
+        }
         if (lua) {
           this.marks = lua.marks;
           this.list = lua.list;
@@ -3517,11 +3621,10 @@ export class EditorWindow {
     this._notice.className = `ed-notice${kind ? ' ' + kind : ''}`;
   }
 
-  // Lua is usable when its feature has loaded and this board runs scripts
-  // (sys.info lists the script module). Before the board has said, assume
-  // it does: the calls fail quietly if not.
+  // Lua is usable only once its feature has loaded AND sys.info confirms the
+  // board has the script module (avoiding spurious script.list calls before sys.info).
   _luaUsable() {
-    return !!this.lua && (!this.app.sysInfo || luaShown(this.app.sysInfo));
+    return !!this.lua && !!this.app.sysInfo && luaShown(this.app.sysInfo);
   }
 
   // The board runs PEX modules (sys.info lists "pex"; an image that does not
@@ -3842,7 +3945,7 @@ export class EditorWindow {
   _luaArrived() {
     for (const v of this.views.values()) if (v.core) v.core._dirty = true;
     this._renderTitle();
-    this._poll();
+    if (this._shown && this._luaUsable()) this._poll();
   }
 
   _renderTitle() {

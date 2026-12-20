@@ -14,6 +14,7 @@
 import { Bus } from '../bus.js';
 import { DeviceStore } from '../gattdb.js';
 import { GattLog } from '../gattlog.js';
+import { DeviceHost } from '../devices/host.js';
 import { SmpClient, WsSmpAdapter } from '../smp.js';
 import { createSmpFsBackend, getTargetHost, isBleFs } from '../fs.js';
 import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from '../board_import.js';
@@ -28,8 +29,7 @@ import { peerRoles, roleTitle, scopeOf, toolGroup } from './peercaps.js';
 import { applyPeerMap } from './peertrack.js';
 
 const SAFETY_MS = 60000;
-const BROWSE_MS = 60000;
-const LEARN_RETRY_MS = 8000;
+const LEARN_BACKOFF_MS = [8000, 16000, 32000, 60000];
 
 const TOOLS = {
   console: ConsoleWindow,
@@ -71,6 +71,9 @@ class PeerApp {
 
   get tabsMode() { return this._app.tabsMode; }
   get windows() { return this._app.windows; }
+  get features() { return this._app.features; }
+  get keys() { return this._app.keys; }
+  get sysInfo() { return this._s.info || null; }
 
   _scopeId(id) {
     const s = String(id || '');
@@ -94,11 +97,15 @@ class PeerApp {
     const title = baseTitle.includes(titleTag) ? baseTitle : roleTitle(baseTitle, this._s.name);
     const baseShort = opts?.short || baseTitle;
     const short = baseShort.includes(titleTag) ? baseShort : roleTitle(baseShort, this._s.name);
+    const rawGroup = opts?.group;
+    const group = !rawGroup || rawGroup === 'Tools'
+      ? toolGroup(this._s.name)
+      : (rawGroup.includes(titleTag) ? rawGroup : roleTitle(rawGroup, this._s.name));
     const meta = {
       ...opts,
       title,
       short,
-      group: toolGroup(this._s.name),
+      group,
     };
     const session = this._s;
     const win = this._app.addWindow(scopedId, meta, (el) => {
@@ -185,7 +192,7 @@ class PeerApp {
   }
 
   log(src, text, level = src === '!' ? 'error' : undefined) {
-    this._app.window(`console@${this._s.name}`)?.add('info', src, text, level);
+    this._app.window(`console@${this._s.name}`)?.add?.('info', src, text, level);
   }
 }
 
@@ -194,6 +201,7 @@ class PeerSession {
     this.app = app;
     this.name = name;
     this.scope = scopeOf(name);
+    this.info = null;
     this.toolIds = [];
     this.extraIds = new Set();
     this._rowIds = null;
@@ -211,13 +219,14 @@ class PeerSession {
     this._scopes.push(this._gl);
     this._gl.on('char.value', (d) => this.gattLog.add({
       addr: d.addr, id: d.id, uuid: d.uuid, src: d.source || 'notify', hex: d.value || '',
-    }));
+    }), { passive: true });
     this._gl.on('gatt.op_failed', (d) => this.gattLog.add({
       addr: d.addr,
       src: 'error',
       note: `${d.op} failed, ATT error 0x${Number(d.att_error).toString(16).padStart(2, '0')} (characteristic #${d.chr})`,
-    }));
+    }), { passive: true });
     this.facade = new PeerApp(this);
+    this.deviceHost = new DeviceHost(this.facade);
     // The page socket is often already open when this board is first heard.
     this._up = !!this.ws.connected;
     this.ws.on('_open', () => {
@@ -279,6 +288,10 @@ class PeerSession {
   }
 
   dispose() {
+    if (this.deviceHost) {
+      this.deviceHost.dispose();
+      this.deviceHost = null;
+    }
     unloadExtensions(this.facade);
     if (this.uiHost) {
       this.uiHost.dispose();
@@ -303,10 +316,10 @@ export class PeerHost {
     this.peers = new Map();
     this._table = {};
     this._timer = null;
+    this._learnTimer = null;
     this._offPeer = null;
     this._flight = false;
     this._learning = false;
-    this._browseAt = 0;
     this._enabled = true;
     this._installBridge();
     app.ws.on('_open', () => {
@@ -372,36 +385,48 @@ export class PeerHost {
     return this.peers.get(name)?.session || null;
   }
 
+  async reloadPlugin(prefixOrId, rev = null) {
+    const out = [];
+    for (const row of this.peers.values()) {
+      const list = await row.session.deviceHost?.reloadPlugin?.(prefixOrId, rev);
+      if (Array.isArray(list) && list.length) out.push(...list);
+    }
+    return out;
+  }
+
+  pauseEviction(ms = 15000) {
+    for (const row of this.peers.values()) {
+      row.session.deviceHost?.pauseEviction?.(ms);
+    }
+  }
+
+  setSubCap(maskOrNull, opts = {}) {
+    for (const row of this.peers.values()) {
+      row.session.ws.setSubCap?.(maskOrNull, opts);
+    }
+  }
+
   _start() {
     if (!this._enabled || this._timer) return;
     this._offPeer = this.app.ws.on('mdns.peer', (data) => {
       if (this._enabled) this._apply(data);
     });
-    this._browse();
     this._refresh();
     this._timer = setInterval(() => {
       if (!this._enabled) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       this._refresh();
-      if (Date.now() - this._browseAt >= BROWSE_MS) this._browse();
     }, SAFETY_MS);
+    this._timer.unref?.();
   }
 
   _stop() {
     clearInterval(this._timer);
     this._timer = null;
+    clearTimeout(this._learnTimer);
+    this._learnTimer = null;
     this._offPeer?.();
     this._offPeer = null;
-  }
-
-  async _browse() {
-    if (!this._enabled) return;
-    this._browseAt = Date.now();
-    try {
-      const r = await this.app.ws.call('mdns.browse');
-      if (r?.enabled === false) this.setEnabled(false);
-    } catch {
-      // An image without the op still answers mdns.peers from what it has heard.
-    }
   }
 
   async _refresh() {
@@ -439,7 +464,7 @@ export class PeerHost {
     }
     for (const name of Object.keys(kept)) {
       if (this.peers.has(name)) continue;
-      const row = { ids: [], session: new PeerSession(this.app, name), info: null, tried: 0 };
+      const row = { ids: [], session: new PeerSession(this.app, name), info: null, fails: 0, nextTry: 0 };
       row.session.bindRowIds(row.ids);
       this.peers.set(name, row);
       this._addRoles(name, row, peerRoles(null));
@@ -494,6 +519,9 @@ export class PeerHost {
       const info = await row.session.ws.call('sys.info');
       if (this.peers.get(name) !== row) return;
       row.info = info || {};
+      row.session.info = row.info;
+      row.fails = 0;
+      row.nextTry = 0;
       const smpMax = Number(row.info.smp_max) || 0;
       if (smpMax > 0) {
         const eff = Math.min(smpMax, 700);
@@ -501,6 +529,8 @@ export class PeerHost {
         row.session.peerSmp.smpBufSize = Math.min(row.session.peerSmp.smpBufSize, eff);
       }
       this._addRoles(name, row, peerRoles(row.info));
+      await row.session.deviceHost?.requestSnapshot?.();
+      if (this.peers.get(name) !== row) return;
 
       const cacheScope = `peer:${name}`;
       const doImport = this._importBoardModule || importBoardModule;
@@ -541,24 +571,40 @@ export class PeerHost {
         // Boards without js/ext/ or SMP fs_mgmt stay quiet.
       }
     } catch {
-      row.tried = Date.now();
+      const delay = LEARN_BACKOFF_MS[Math.min(row.fails || 0, LEARN_BACKOFF_MS.length - 1)];
+      row.fails = (row.fails || 0) + 1;
+      row.nextTry = Date.now() + delay;
     } finally {
       if (borrowed) row.session.release();
     }
   }
 
   _scheduleLearn() {
-    if (this._learning) return;
+    if (this._learning || !this._enabled) return;
+    clearTimeout(this._learnTimer);
+    this._learnTimer = null;
     const now = Date.now();
+    let earliest = Infinity;
     for (const [name, row] of this.peers) {
       if (row.info) continue;
-      if (row.tried && now - row.tried < LEARN_RETRY_MS) continue;
+      if (row.nextTry && now < row.nextTry) {
+        if (row.nextTry < earliest) earliest = row.nextTry;
+        continue;
+      }
       this._learning = true;
       this._learn(name, row).finally(() => {
         this._learning = false;
         this._scheduleLearn();
       });
       return;
+    }
+    if (Number.isFinite(earliest)) {
+      const wait = Math.max(250, earliest - now);
+      this._learnTimer = setTimeout(() => {
+        this._learnTimer = null;
+        this._scheduleLearn();
+      }, wait);
+      this._learnTimer.unref?.();
     }
   }
 
@@ -591,13 +637,24 @@ export class PeerHost {
 
   // The frame is built the first time the window is shown, and kept after
   // that, so switching to another pane does not throw away the open files.
+  // Visibility messages let hidden peer Editor iframes pause all polling.
   _view(el, name) {
     el.classList.add('pane-peer-editor');
     let frame = null;
+    let visible = false;
     const host = this;
+    const sendVisibility = (v) => {
+      try {
+        frame?.contentWindow?.postMessage({ type: 'btgw:visibility', visible: !!v }, location.origin);
+      } catch { /* frame not ready */ }
+    };
     return {
       onShow() {
-        if (frame) return;
+        visible = true;
+        if (frame) {
+          sendVisibility(true);
+          return;
+        }
         host._installBridge();
         const q = new URLSearchParams(location.search);
         q.delete('ws');
@@ -606,8 +663,13 @@ export class PeerHost {
         frame = document.createElement('iframe');
         frame.className = 'peer-editor-frame';
         frame.title = editorTitle(name);
+        frame.addEventListener('load', () => sendVisibility(visible));
         frame.src = `${location.pathname}?${q.toString()}`;
         el.appendChild(frame);
+      },
+      onHide() {
+        visible = false;
+        sendVisibility(false);
       },
     };
   }

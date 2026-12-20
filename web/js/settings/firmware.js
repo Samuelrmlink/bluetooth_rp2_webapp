@@ -15,7 +15,7 @@ function fmtSize(n) {
 
 export class FirmwareSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-firmware', 5000);
+    super(app, settings, 'sect-firmware', Infinity);
     this._fileBytes = null;
     this._busy = false;
     const d = makeSection(this.id, 'Firmware', `

@@ -18,6 +18,7 @@
 #include "pex_esp_groups.h"
 #include "pex/pex_scan_sched.h"
 #include "fs_lfs.h"
+#include "http_api.h"
 #include "launch_esp.h"
 #include "ota/ota_pubkey.h"
 #include "pex_rt.h"
@@ -37,6 +38,20 @@ static const void *pex_map;
 static esp_partition_mmap_handle_t pex_mmap;
 static SemaphoreHandle_t mu;
 static bool up;
+static bool s_fault_seen;
+static uint32_t s_fault_pc;
+static uint32_t s_fault_off;
+static char s_fault_name[24];
+
+static void emit_pex_changed(const char *reason, const char *name) {
+    char buf[96];
+    if (name && name[0]) {
+        snprintf(buf, sizeof buf, "{\"reason\":\"%s\",\"name\":\"%.32s\"}", reason, name);
+    } else {
+        snprintf(buf, sizeof buf, "{\"reason\":\"%s\"}", reason);
+    }
+    http_api_emit("pex.changed", buf);
+}
 
 int pex_json_str(const char *json, const char *path, char *out, size_t cap);
 int pex_json_bool(const char *json, const char *path, int *out);
@@ -159,6 +174,7 @@ static int launch_cb_start_pex(const char *name) {
     if (m) rc = pex_start(m, NULL);
     else rc = load_installed_or_file(name);
     pex_host_unlock();
+    if (rc == PEX_OK) emit_pex_changed("start", name);
     return rc;
 }
 
@@ -172,6 +188,7 @@ static int launch_cb_stop_unload_pex(const char *name) {
         rc = pex_unload(m);
     }
     pex_host_unlock();
+    if (m && rc == PEX_OK) emit_pex_changed("unload", name);
     return rc;
 }
 
@@ -185,11 +202,29 @@ static bool launch_cb_is_loaded_pex(const char *name) {
 
 void pex_host_poll(void) {
     if (!up) return;
+    bool new_fault = false;
+    char fname[24] = "";
     pex_host_lock();
     pex_poll();
     pex_scan_sched_apply();
     ble_pex_poll();
+#if CONFIG_BTGW_PEX_USB
+    pex_esp_usb_poll();
+#endif
+    const pex_fault_t *f = pex_last_fault();
+    if (f && f->valid) {
+        if (!s_fault_seen || f->pc != s_fault_pc || f->offset != s_fault_off ||
+            strcmp(f->name, s_fault_name) != 0) {
+            s_fault_seen = true;
+            s_fault_pc = f->pc;
+            s_fault_off = f->offset;
+            snprintf(s_fault_name, sizeof s_fault_name, "%s", f->name);
+            snprintf(fname, sizeof fname, "%s", f->name);
+            new_fault = true;
+        }
+    }
     pex_host_unlock();
+    if (new_fault) emit_pex_changed("fault", fname);
     launch_esp_poll();
 }
 
@@ -255,6 +290,7 @@ static int op_load(const char *frame, char *dst, size_t cap, const char **err) {
             pex_mod_t *m = pex_load_installed(name, &opt, &lerr);
             if (m) {
                 snprintf(dst, cap, "{\"loaded\":true,\"name\":\"%s\"}", pex_name(m));
+                emit_pex_changed("load", pex_name(m));
                 return 0;
             }
             if (lerr != PEX_ENOENT && lerr != PEX_ENOTSUP) {
@@ -269,6 +305,7 @@ static int op_load(const char *frame, char *dst, size_t cap, const char **err) {
         return -1;
     }
     snprintf(dst, cap, "{\"loaded\":true,\"name\":\"%s\"}", name[0] ? name : path);
+    emit_pex_changed("load", name[0] ? name : path);
     return 0;
 }
 
@@ -312,16 +349,19 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
                 if (pex_info_json(m, dst, cap) < 0) { *err = "info too large"; rc = -1; }
             } else if (!strcmp(op, "pex.stop")) {
                 int e = pex_stop(m);
-                if (e) { *err = pex_errmsg(); rc = -1; } else snprintf(dst, cap, "{\"stopped\":true}");
+                if (e) { *err = pex_errmsg(); rc = -1; }
+                else { snprintf(dst, cap, "{\"stopped\":true}"); emit_pex_changed("stop", name); }
             } else if (!strcmp(op, "pex.unload")) {
                 int e = pex_unload(m);
-                if (e) { *err = pex_errmsg(); rc = -1; } else snprintf(dst, cap, "{\"unloaded\":true}");
+                if (e) { *err = pex_errmsg(); rc = -1; }
+                else { snprintf(dst, cap, "{\"unloaded\":true}"); emit_pex_changed("unload", name); }
             } else {
                 char cfg[512] = "";
                 const char *cfgp = NULL;
                 if (pex_json_str(frame, "params.cfg", cfg, sizeof cfg)) cfgp = cfg;
                 int e = pex_start(m, cfgp);
-                if (e) { *err = pex_errmsg(); rc = -1; } else snprintf(dst, cap, "{\"started\":true}");
+                if (e) { *err = pex_errmsg(); rc = -1; }
+                else { snprintf(dst, cap, "{\"started\":true}"); emit_pex_changed("start", name); }
             }
         }
     } else if (!strcmp(op, "pex.load")) {
@@ -340,14 +380,18 @@ int pex_host_op(const char *op, const char *frame, char *dst, size_t cap, const 
             int slotn = pex_install(&reader, 0);
             fs_close_read(rd);
             if (slotn < 0) { *err = pex_errmsg(); rc = -1; }
-            else snprintf(dst, cap, "{\"installed\":true,\"slot\":%d}", slotn);
+            else {
+                snprintf(dst, cap, "{\"installed\":true,\"slot\":%d}", slotn);
+                emit_pex_changed("install", name[0] ? name : NULL);
+            }
         }
     } else if (!strcmp(op, "pex.uninstall") || !strcmp(op, "pex.verify")) {
         char name[24];
         if (!pex_json_str(frame, "params.name", name, sizeof name)) { *err = "need \"name\""; rc = -1; }
         else if (!strcmp(op, "pex.uninstall")) {
             int e = pex_uninstall(name);
-            if (e) { *err = pex_errmsg(); rc = -1; } else snprintf(dst, cap, "{\"uninstalled\":true}");
+            if (e) { *err = pex_errmsg(); rc = -1; }
+            else { snprintf(dst, cap, "{\"uninstalled\":true}"); emit_pex_changed("uninstall", name); }
         } else {
             int e = pex_xip_verify(name);
             if (e) { *err = pex_errmsg(); rc = -1; } else snprintf(dst, cap, "{\"ok\":true}");

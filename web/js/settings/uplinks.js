@@ -48,7 +48,10 @@ export function switchText(s) {
 
 export class UplinksSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-uplinks', 2000);
+    super(app, settings, 'sect-uplinks', 15000, {
+      topics: ['uplink.state'],
+      interest: ['net'],
+    });
     const d = makeSection(this.id, 'Uplinks', `
       <div class="kv-list up-summary"></div>
       <div class="kv-list up-list"></div>

@@ -248,7 +248,9 @@ static bool start_from(spibus_t *b) {
     const spidev_t *d = b->holder;
     if (d) {
         b->zero_tx = d->fill;
-        if (d->cs >= 0) { spibus_port_gpio_put(d->cs, (b->cs_high_mask >> b->seg_i) & 1u); }
+        if (!b->cs_manual && d->cs >= 0) {
+            spibus_port_gpio_put(d->cs, (b->cs_high_mask >> b->seg_i) & 1u);
+        }
     }
     spibus_port_dma_start(b, s->tx, s->rx, s->len);
     return true;
@@ -288,7 +290,9 @@ void spibus_dma_done(spibus_t *b) {
     if (!b || !b->busy || b->done) { return; }
     b->seg_i++;
     if (start_from(b)) { return; }
-    if (b->holder && b->holder->cs >= 0) { spibus_port_gpio_put(b->holder->cs, true); }
+    if (!b->cs_manual && b->holder && b->holder->cs >= 0) {
+        spibus_port_gpio_put(b->holder->cs, true);
+    }
     b->done = true;
 }
 
@@ -338,6 +342,59 @@ bool spibus_xfer_blocking_cs(spidev_t *dev, const spiseg_t *segs, int nseg, uint
     b->cb = NULL;
     blocking_done((void *)&result, true);
     return result == 1;
+}
+
+void spibus_cs_set(spidev_t *dev, bool active) {
+    if (!spibus_holds(dev) || dev->cs < 0) { return; }
+    spibus_port_gpio_put(dev->cs, !active);
+}
+
+bool spibus_xfer_blocking_raw(spidev_t *dev, const void *tx, void *rx, size_t len) {
+    if (!spibus_holds(dev)) { return false; }
+    if (len == 0) { return true; }
+    spibus_t *b = dev->bus;
+    if (b->busy) { return false; }
+    const uint8_t *txp = (const uint8_t *)tx;
+    uint8_t *rxp = (uint8_t *)rx;
+    size_t rem = len;
+    b->cs_manual = true;
+    while (rem > 0) {
+        uint16_t chunk = rem > 65535u ? 65535u : (uint16_t)rem;
+        b->segs[0].tx = txp;
+        b->segs[0].rx = rxp;
+        b->segs[0].len = chunk;
+        b->nseg = 1;
+        b->seg_i = 0;
+        b->cs_high_mask = 0;
+        b->cb = NULL;
+        b->cb_ctx = NULL;
+        b->done = false;
+        b->busy = true;
+        b->xfers++;
+        b->bytes += chunk;
+        if (!start_from(b)) {
+            b->done = true;
+        }
+        uint32_t t0 = spibus_port_now_ms();
+        while (!b->done) {
+            if ((uint32_t)(spibus_port_now_ms() - t0) > SPIBUS_BLOCKING_TIMEOUT_MS) {
+                printf("spibus: spi%u raw blocking transfer timed out\n", b->index);
+                spibus_port_dma_abort(b);
+                b->busy = false;
+                b->done = false;
+                b->cs_manual = false;
+                return false;
+            }
+            spibus_port_delay_us(1);
+        }
+        b->done = false;
+        b->busy = false;
+        if (txp) { txp += chunk; }
+        if (rxp) { rxp += chunk; }
+        rem -= chunk;
+    }
+    b->cs_manual = false;
+    return true;
 }
 
 bool spibus_adhoc_xfer(int index, int sck, int mosi, int miso, int cs, uint32_t hz,

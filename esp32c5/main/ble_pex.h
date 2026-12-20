@@ -15,6 +15,8 @@ int ble_scan_count(void);
 int ble_scan_json(int i, char *dst, size_t cap);            /* length, or -1 */
 /* One device that changed since it was last returned here; 0 when none. */
 int ble_scan_next_dirty(char *dst, size_t cap);
+/* Scope scan.device emission to an explicit UI scan (scan.start/scan.stop). */
+void ble_scan_set_ui_active(bool active);
 
 /* For the web GATT front-end (ble_web.c), RP2350-shaped. Callers hold
  * pex_host_lock. A link the web opened answers PEX_EBUSY to a module, and a
@@ -113,5 +115,6 @@ size_t ble_pex_ws_take(char *dst, size_t cap, uint16_t *conn_out);
 void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len);
 void ble_pex_ws_broadcast_line(const char *line, size_t len);
 bool ble_pex_ws_has_subs(void);
+int ble_pex_ws_list_subs(uint16_t *conns, int max);
 
 #endif

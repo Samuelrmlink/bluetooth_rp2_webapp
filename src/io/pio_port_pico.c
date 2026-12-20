@@ -219,7 +219,8 @@ int pio_port_sm_init(int block, int sm, const pio_port_smcfg_t *cfg,
     if (cfg->set_count) { sm_config_set_set_pins(&c, cfg->set_base, cfg->set_count); }
     if (cfg->sideset_count) {
         sm_config_set_sideset_pins(&c, cfg->sideset_base);
-        sm_config_set_sideset(&c, cfg->sideset_count, cfg->sideset_opt != 0, false);
+        uint bit_count = (uint)cfg->sideset_count + (cfg->sideset_opt ? 1u : 0u);
+        sm_config_set_sideset(&c, bit_count, cfg->sideset_opt != 0, false);
     }
     if (cfg->in_base >= 0) { sm_config_set_in_pins(&c, (uint)cfg->in_base); }
     if (cfg->jmp_pin >= 0) { sm_config_set_jmp_pin(&c, (uint)cfg->jmp_pin); }

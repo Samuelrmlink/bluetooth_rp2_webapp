@@ -74,7 +74,10 @@ export function ethRows(s) {
 
 export class EthernetSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-ethernet', 2000);
+    super(app, settings, 'sect-ethernet', 15000, {
+      topics: ['eth.state'],
+      interest: ['net'],
+    });
     const d = makeSection(this.id, 'Ethernet', `
       <div class="kv-list eth-status"></div>
       <hr>

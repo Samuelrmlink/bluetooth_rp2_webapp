@@ -52,6 +52,10 @@ void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn);
 void gatt_server_ws_poll(void);
 void gatt_server_ws_send_line(uint16_t con_handle, const char *line);
 void gatt_server_ws_emit(const char *line);
+void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line);
+uint16_t gatt_server_ws_any_sub_mask(void);
+bool gatt_server_ws_get_sub_mask(uint16_t con_handle, uint16_t *out);
+bool gatt_server_ws_set_sub_mask(uint16_t con_handle, uint16_t mask);
 
 /* --- Composable multi-owner runtime service API ---------------------------
  * Each owner (GATTS_OWNER_HOST, or a pex_mod_t *) stages its own services via

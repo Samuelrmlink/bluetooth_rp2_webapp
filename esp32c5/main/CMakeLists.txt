@@ -52,6 +52,7 @@ set(c5_srcs
         "wifi_sta.c"
         "serial_cli.c"
         "http_api.c"
+        "../../src/api/topic_mask.c"
         "mdns_adv.c"
         "peer_fwd.c"
         "../../src/net/peer_fwd_msg.c"
@@ -91,6 +92,20 @@ set(c5_srcs
 )
 if(CONFIG_BTGW_ROLE_HW)
     list(APPEND c5_srcs "role_hw.c")
+endif()
+if(CONFIG_BTGW_USBH_MAX3421)
+    set(usbh_srcs
+        "usb/usbh_esp_max3421.c"
+        "usb/usbh_esp_core.c"
+        "usb/tinyusb/tusb.c"
+        "usb/tinyusb/host/usbh.c"
+        "usb/tinyusb/host/hub.c"
+        "usb/tinyusb/portable/analog/max3421/hcd_max3421.c"
+    )
+    list(APPEND c5_srcs ${usbh_srcs})
+    if(CONFIG_BTGW_PEX_USB)
+        list(APPEND c5_srcs "pex_esp_usb.c")
+    endif()
 endif()
 
 idf_component_register(
@@ -151,8 +166,23 @@ else()
 endif()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE PEX_HOST_TARGET=${btgw_pex_target})
 
+set(btgw_pex_groups bt sys bus codec fs ui gpio psram)
+if(CONFIG_BTGW_PEX_USB)
+    list(APPEND btgw_pex_groups usb)
+endif()
+if(CONFIG_BTGW_USBH_MAX3421)
+    target_include_directories(${COMPONENT_LIB} PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/usb"
+        "${CMAKE_CURRENT_LIST_DIR}/usb/tinyusb"
+    )
+    set_property(SOURCE ${usbh_srcs} APPEND PROPERTY COMPILE_OPTIONS -Os)
+    if(CONFIG_BTGW_PEX_USB)
+        set_property(SOURCE "pex_esp_usb.c" APPEND PROPERTY COMPILE_OPTIONS -Os)
+    endif()
+endif()
+
 include(${CMAKE_CURRENT_LIST_DIR}/../../pex/runtime/pex_runtime.cmake)
-pex_runtime_add(${COMPONENT_LIB} NO_PICO_PORT GROUPS bt sys bus codec fs ui gpio psram)
+pex_runtime_add(${COMPONENT_LIB} NO_PICO_PORT GROUPS ${btgw_pex_groups})
 pex_add_module(hello
     SOURCES ${CMAKE_CURRENT_LIST_DIR}/../modules/hello/hello.c
     TARGETS ${btgw_pex_arch}

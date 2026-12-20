@@ -95,5 +95,6 @@ void pex_gw_gpio_unload(pex_mod_t *m);
 void pex_gw_ui_release(pex_mod_t *m);
 void pex_gw_ui_notify_path(const char *path, const char *reason);
 int  pex_gw_ui_reload_call(const char *params_json, char *reply, size_t cap);
+void pex_gw_emit_changed(const char *reason, const char *name);
 
 #endif

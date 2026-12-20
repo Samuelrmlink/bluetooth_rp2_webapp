@@ -26,6 +26,7 @@ import { BUILTIN_KINDS } from './windows.js';
 import { packedUrl } from '../packurl.js';
 
 const GONE_MS = 30000;
+const RESYNC_COOLDOWN_MS = 2000;
 
 class LazyWindow {
   constructor(host, dev, spec, el) {
@@ -84,11 +85,53 @@ export class DeviceHost {
     this._modules = new Map();         // plugin id -> Promise<module>
     this._revs = new Map();            // plugin id -> cache-bust rev for live reload
     this._css = new Map();             // plugin id -> { link, count }
+    this._resyncAt = new Map();        // addr key -> last anker.snapshot request timestamp
+    this._graceUntil = 0;
     this.scope = app.bus.owner();
     this.scope.on('profile.*', (d, topic) => this._onEvent(topic, d));
+    this.scope.on('_open', () => this.requestSnapshot());
     this.scope.on('_close', () => this.clearAll('connection closed'));
-    const timer = setInterval(() => this._sweep(), 5000);
-    timer.unref?.();
+    this._timer = setInterval(() => this._sweep(), 5000);
+    this._timer.unref?.();
+    if (app.ws?.connected) this.requestSnapshot();
+  }
+
+  // Ask the gateway's Anker driver (if loaded) for a full snapshot of every
+  // connected device (or one address). Silently ignored when not loaded.
+  requestSnapshot(addr = '') {
+    const ws = this.app?.ws;
+    if (!ws?.connected || typeof ws.call !== 'function') return Promise.resolve(null);
+    return ws.call('anker.snapshot', addr ? { device: addr } : {}).catch(() => null);
+  }
+
+  _requestResync(addr = '') {
+    const key = addr ? String(addr).replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '*';
+    const now = Date.now();
+    const last = this._resyncAt.get(key) || 0;
+    if (now - last < RESYNC_COOLDOWN_MS) return false;
+    this._resyncAt.set(key, now);
+    this.requestSnapshot(addr);
+    return true;
+  }
+
+  // Suppress stale-device eviction after wake/reconnect until fresh telemetry arrives.
+  pauseEviction(ms = 15000) {
+    const dur = Math.max(0, Number(ms) || 0);
+    this._graceUntil = Math.max(this._graceUntil, Date.now() + dur);
+  }
+
+  // Tear down listeners, sweep timer, stylesheets, and registered device windows.
+  dispose() {
+    clearInterval(this._timer);
+    this._timer = 0;
+    this.scope?.dispose?.();
+    for (const dev of this.devices.values()) {
+      for (const id of dev.windows.keys()) this.app.removeWindow?.(id);
+    }
+    this.devices.clear();
+    this._resyncAt.clear();
+    for (const c of this._css.values()) c.link?.remove?.();
+    this._css.clear();
   }
 
   // A plugin's module; the generic plugin has none. Imported once (or re-imported on reloadPlugin).
@@ -148,20 +191,88 @@ export class DeviceHost {
       return;
     }
     if (!topic.endsWith('.telemetry') || !d || typeof d !== 'object') return;
-    const key = deviceKey(topic, d);
+    // Strip delta/heartbeat protocol metadata so UnclassifiedWindow never displays them.
+    const { delta, full, seq, hb, ...fields } = d;
+    const key = deviceKey(topic, fields);
     let dev = this.devices.get(key);
+    const now = Date.now();
+
+    if (full === true) {
+      if (!dev) {
+        const plugin = pluginFor(topic, fields);
+        const name = plugin.name(fields, topic);
+        dev = {
+          key, plugin, topic, addr: fields.addr || '', sample: {}, seen: 0, gone: false,
+          hasFull: true, seq: seq ?? null, resyncAt: 0,
+          name: this._uniqueName(name, fields.addr), listeners: new Set(), windows: new Map(),
+        };
+        this.devices.set(key, dev);
+        this._register(dev);
+      }
+      dev.sample = { ...fields };
+      dev.hasFull = true;
+      dev.seq = seq ?? null;
+      dev.resyncAt = 0;
+      dev.seen = now;
+      dev.gone = false;
+      for (const fn of dev.listeners) fn(dev.sample);
+      return;
+    }
+
+    if (delta === true) {
+      if (!dev || !dev.hasFull) {
+        // Never register a half-populated device from a delta; request a full snapshot.
+        this._requestResync(fields.addr || '');
+        return;
+      }
+      if (hb === true) {
+        if (seq != null && dev.seq != null && seq !== dev.seq) {
+          dev.resyncAt = now;
+          this._requestResync(dev.addr || fields.addr || '');
+        }
+        dev.seen = now;
+        dev.gone = false;
+        return;
+      }
+      const seqNum = typeof seq === 'number' ? seq : null;
+      const expected = typeof dev.seq === 'number' ? dev.seq + 1 : null;
+      if (seqNum != null && expected != null && seqNum !== expected) {
+        if (seqNum > dev.seq) {
+          dev.sample = { ...dev.sample, ...fields };
+          dev.seq = seqNum;
+          dev.seen = now;
+          dev.gone = false;
+          for (const fn of dev.listeners) fn(dev.sample);
+        } else {
+          dev.seen = now;
+          dev.gone = false;
+        }
+        dev.resyncAt = now;
+        this._requestResync(dev.addr || fields.addr || '');
+        return;
+      }
+      dev.sample = { ...dev.sample, ...fields };
+      if (seqNum != null) dev.seq = seqNum;
+      dev.seen = now;
+      dev.gone = false;
+      for (const fn of dev.listeners) fn(dev.sample);
+      return;
+    }
+
+    // Legacy payload (neither full nor delta): shallow merge for Pinecil, WS2812, old firmware.
     if (!dev) {
-      const plugin = pluginFor(topic, d);
-      const name = plugin.name(d, topic);
+      const plugin = pluginFor(topic, fields);
+      const name = plugin.name(fields, topic);
       dev = {
-        key, plugin, topic, addr: d.addr || '', sample: {}, seen: 0, gone: false,
-        name: this._uniqueName(name, d.addr), listeners: new Set(), windows: new Map(),
+        key, plugin, topic, addr: fields.addr || '', sample: {}, seen: 0, gone: false,
+        hasFull: true, seq: null, resyncAt: 0,
+        name: this._uniqueName(name, fields.addr), listeners: new Set(), windows: new Map(),
       };
       this.devices.set(key, dev);
       this._register(dev);
     }
-    dev.sample = { ...dev.sample, ...d };
-    dev.seen = Date.now();
+    dev.sample = { ...dev.sample, ...fields };
+    dev.seen = now;
     dev.gone = false;
     for (const fn of dev.listeners) fn(dev.sample);
   }
@@ -243,6 +354,7 @@ export class DeviceHost {
 
   _sweep() {
     const now = Date.now();
+    if (now < this._graceUntil) return;
     for (const [key, dev] of this.devices) {
       if (!dev.seen || now - dev.seen < GONE_MS) continue;
       dev.gone = true;

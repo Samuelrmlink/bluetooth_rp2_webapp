@@ -364,7 +364,7 @@ static const op_def_t lua_ops_tbl[] = {
     { NULL, NULL }
 };
 
-static const char *const lua_topics[] = { "script.error", "script.vm_restarted", "profile.*", NULL };
+static const char *const lua_topics[] = { "script.changed", "script.error", "script.vm_restarted", "profile.*", NULL };
 
 static bool lua_mod_init(void) { lrt_init(); return true; }
 

@@ -10,8 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "autoconf.h"
 #include "btstack.h"
+#if CONFIG_RADIO_CYW43
 #include "pico/cyw43_arch.h"
+#endif
+#if CONFIG_RADIO_ESP_C6
+#include "net/esp_c6_spi.h"
+#endif
 
 #include "bt/bt.h"
 #include "api/ops.h"
@@ -569,6 +575,20 @@ static void ble_ws_reply(const char *line, void *ctx) {
     uint16_t con = (uint16_t)(tag - 1u);
     gatt_server_ws_send_line(con, line);
 }
+bool ble_ws_get_sub_mask(api_reply_fn reply, void *ctx, uint16_t *out) {
+    if (reply != ble_ws_reply || !ctx) { return false; }
+    uint16_t con = (uint16_t)((uintptr_t)ctx - 1u);
+    return gatt_server_ws_get_sub_mask(con, out);
+}
+bool ble_ws_set_sub_mask(api_reply_fn reply, void *ctx, uint16_t mask) {
+    if (reply != ble_ws_reply || !ctx) { return false; }
+    uint16_t con = (uint16_t)((uintptr_t)ctx - 1u);
+    return gatt_server_ws_set_sub_mask(con, mask);
+}
+void ble_ws_on_disconnect_hook(uint16_t con_handle) {
+    void *ctx = (void *)(uintptr_t)((uintptr_t)con_handle + 1u);
+    peer_fwd_client_gone_cb(ble_ws_reply, ctx);
+}
 static void ble_ws_on_rx(uint16_t con, const char *line) {
     void *ctx = (void *)(uintptr_t)((uintptr_t)con + 1u);
     if (peer_fwd_handle_cb(line, ble_ws_reply, ctx)) {
@@ -635,6 +655,9 @@ void bt_power_on_tick(void) {
     if (powered) { return; }
 #if CONFIG_NET_WIFI
     if (wifi_bt_hold()) { return; }
+#endif
+#if CONFIG_RADIO_ESP_C6
+    if (!esp_c6_spi_ready()) { return; }
 #endif
     powered = true;
     hci_power_control(HCI_POWER_ON);

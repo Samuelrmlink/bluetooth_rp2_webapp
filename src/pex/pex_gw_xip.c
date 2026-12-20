@@ -196,6 +196,9 @@ static void sd_done(int rc, const char *name) {
     }
     printf("pex: sd:/%s: %s %s\n", s_sd.path, s_sd.install ? "install" : "load", rc >= 0 ? "done" : pex_errmsg());
     api_emit("pex.sd_done", ev);
+    if (rc >= 0) {
+        pex_gw_emit_changed(s_sd.install ? "install" : "load", name);
+    }
     if (s_sd.file >= 0) { sdj_close_async(s_sd.file); }
     if (s_sd.buf) { pex_free(s_sd.buf); }
     memset(&s_sd, 0, sizeof s_sd);

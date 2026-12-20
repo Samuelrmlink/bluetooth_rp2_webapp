@@ -24,6 +24,10 @@ void pex_esp_stop(pex_mod_t *m);
 void pex_esp_gpio_unload(pex_mod_t *m);
 void pex_esp_fs_unload(pex_mod_t *m);
 void pex_esp_ui_unload(pex_mod_t *m);
+#if CONFIG_BTGW_PEX_USB
+void pex_esp_usb_poll(void);
+void pex_esp_usb_unload(pex_mod_t *m);
+#endif
 /* Formats {"ui":[{"id","title","entry","module"},...]}. Returns 0 or -1. */
 int  pex_esp_ui_list_json(char *dst, size_t cap);
 /* Emit ui.reload event for a scope/id/path (returns monotonic rev > 0). */

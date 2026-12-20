@@ -28,6 +28,9 @@
 #include "soc/soc.h"
 
 #include "eth_c5.h"
+#if CONFIG_BTGW_USBH_MAX3421
+#include "usb/usbh_esp_core.h"
+#endif
 
 #if CONFIG_IDF_TARGET_ESP32C5
 #define PEX_ESP_GPIO_MAX 29u /* GPIO 0..28 */
@@ -95,6 +98,26 @@ static bool pin_reserved(uint8_t pin) {
         if ((int)pin == CONFIG_ETH_W5500_RST) { return true; }
 #endif
     }
+
+#if CONFIG_BTGW_USBH_MAX3421
+    if ((int)pin == CONFIG_BTGW_USBH_MAX3421_CS_PIN ||
+        (int)pin == CONFIG_BTGW_USBH_MAX3421_INT_PIN) {
+        return true;
+    }
+#if CONFIG_BTGW_USBH_MAX3421_RST_PIN >= 0
+    if ((int)pin == CONFIG_BTGW_USBH_MAX3421_RST_PIN) { return true; }
+#endif
+#if CONFIG_BTGW_USBH_VBUS_PIN >= 0
+    if ((int)pin == CONFIG_BTGW_USBH_VBUS_PIN) { return true; }
+#endif
+    if (usbh_esp_present()) {
+        if ((int)pin == CONFIG_ETH_W5500_SCK ||
+            (int)pin == CONFIG_ETH_W5500_MOSI ||
+            (int)pin == CONFIG_ETH_W5500_MISO) {
+            return true;
+        }
+    }
+#endif
 
     return false;
 }
@@ -569,6 +592,9 @@ static int spi_swd_add_dev(uint32_t freq_khz) {
 
 int pex_gpio_spi_swd_open(uint8_t clk_pin, uint8_t mosi_pin, int16_t miso_pin, uint32_t freq_khz) {
     if (eth_present()) { return PEX_EBUSY; }
+#if CONFIG_BTGW_USBH_MAX3421
+    if (usbh_esp_present()) { return PEX_EBUSY; }
+#endif
     if (miso_pin < 0 || miso_pin >= (int16_t)PEX_ESP_GPIO_MAX) { return PEX_EINVAL; }
     uint8_t mi = (uint8_t)miso_pin;
     if (clk_pin == mosi_pin || clk_pin == mi || mosi_pin == mi) { return PEX_EINVAL; }

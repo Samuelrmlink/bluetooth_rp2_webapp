@@ -4,7 +4,10 @@ import { makeSection, kvRows, setNote, PolledSection } from './common.js';
 
 export class PeersSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-peers', 2000);
+    super(app, settings, 'sect-peers', 15000, {
+      topics: ['mdns.peer'],
+      interest: ['mdns'],
+    });
     const d = makeSection(this.id, 'LAN peers', `
       <div class="row">
         <label><input type="checkbox" id="peers-enabled"> Discover other BTGW boards on LAN (mDNS)</label>

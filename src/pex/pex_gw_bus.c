@@ -7,8 +7,13 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include "autoconf.h"
 #include "pex/pex_gw.h"
+#include "api/api.h"
 #include "api/ops.h"
+#if CONFIG_RADIO_ESP_C6
+#include "net/esp_c6_spi.h"
+#endif
 
 #define BUS_OPS 32
 typedef struct { char name[40]; pex_mod_t *mod; pex_op_fn fn; void *arg; } bus_op_t;
@@ -82,6 +87,19 @@ int pex_bus_call(const char *op, const char *params_json, char *reply, size_t ca
         if (strcmp(op, "ui.reload") == 0) {
             return pex_gw_ui_reload_call(params_json, reply, cap);
         }
+#if CONFIG_RADIO_ESP_C6
+        if (strcmp(op, "c6.quiesce") == 0) {
+            bool hold = false;
+            if (params_json) { (void)api_json_bool(params_json, "hold", &hold); }
+            if (!esp_c6_spi_quiesce(hold)) { return PEX_EBUSY; }
+            int n = snprintf(reply, cap, "{\"quiesced\":%s}",
+                             esp_c6_spi_is_quiesced() ? "true" : "false");
+            return (n < 0) ? PEX_EINVAL : ((size_t)n < cap ? n : (int)(cap - 1u));
+        }
+        if (strcmp(op, "c6.health") == 0) {
+            return (int)esp_c6_spi_health_json(reply, cap);
+        }
+#endif
         return PEX_ENOENT;
     }
     if (o->mod == pex_self()) { return PEX_EINVAL; }

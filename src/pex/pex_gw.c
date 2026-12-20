@@ -22,6 +22,11 @@ void pex_sig_uecc_set_keys(const uint8_t (*keys)[64], uint32_t n);
 extern const pex_group_t pex_group_lua;
 int pexlua_before_unload(pex_mod_t *m);
 #endif
+#if CONFIG_PEX_USB
+extern const pex_group_t pex_group_usb;
+void pex_gw_usb_poll(void);
+void pex_gw_usb_unload(pex_mod_t *m);
+#endif
 
 #if CONFIG_PEX_ALLOW_UNSIGNED
 #define ALLOW_UNSIGNED 1
@@ -103,6 +108,18 @@ void pex_port_log(int level, const char *line) {
     printf("%s\n", line);
 }
 
+void pex_gw_emit_changed(const char *reason, const char *name) {
+    char ev[96];
+    if (name && name[0]) {
+        char esc[48];
+        api_json_escape(esc, sizeof esc, name);
+        snprintf(ev, sizeof ev, "{\"reason\":\"%s\",\"name\":\"%s\"}", reason, esc);
+    } else {
+        snprintf(ev, sizeof ev, "{\"reason\":\"%s\"}", reason);
+    }
+    api_emit("pex.changed", ev);
+}
+
 static void on_unload(pex_mod_t *m) {
     pex_gw_bus_unload(m);
 #if CONFIG_SD || 1
@@ -121,6 +138,9 @@ static void on_unload(pex_mod_t *m) {
 #if CONFIG_IO_PINS
     pex_gw_gpio_unload(m);
 #endif
+#if CONFIG_PEX_USB
+    pex_gw_usb_unload(m);
+#endif
     pex_gw_psram_unload(m);
     pex_gw_ui_release(m);
 }
@@ -129,6 +149,9 @@ static void on_unload(pex_mod_t *m) {
  * has stopped draining, and the pane goes away with the running app. */
 static void on_stop(pex_mod_t *m) {
     pex_gw_pio_stop(m);
+#if CONFIG_PEX_USB
+    pex_gw_usb_unload(m);
+#endif
     pex_gw_ui_release(m);
 }
 
@@ -166,6 +189,7 @@ static void on_slice(pex_mod_t *m) {
     const pex_fault_t *f = pex_last_fault();
     unsigned long off = (f && strcmp(f->name, in.name) == 0) ? f->offset : 0;
     faults_append(in.name, bid, "hang", off);
+    pex_gw_emit_changed("fault", in.name);
 }
 
 /* C heap headroom, as fs_migrate.c measures it: what is left between the
@@ -236,7 +260,11 @@ bool pex_gw_ensure(void) {
         .on_stop = on_stop,
         .on_slice = on_slice,
         .slice_ms = CONFIG_PEX_SLICE_MS,
+#if defined(PICO_RP2040) && PICO_RP2040
         .max_stack = 2048,
+#else
+        .max_stack = 3072,
+#endif
         .flash = pex_gw_flash(),
     };
     if (pex_init(&cfg) != PEX_OK) {
@@ -277,6 +305,9 @@ bool pex_gw_ensure(void) {
 #endif
 #if CONFIG_PEX_LUA
     pex_register_group(&pex_group_lua);
+#endif
+#if CONFIG_PEX_USB
+    pex_register_group(&pex_group_usb);
 #endif
     s_up = true;
     return true;
@@ -430,6 +461,7 @@ int pex_gw_launch_one(const char *name, const char *path_opt, const char *cfg_op
             return -1;
         }
         printf("pex: launch %s\n", name);
+        pex_gw_emit_changed("start", name);
         return 0;
     }
     char pathbuf[128];
@@ -473,6 +505,7 @@ int pex_gw_launch_one(const char *name, const char *path_opt, const char *cfg_op
         return -1;
     }
     printf("pex: launch %s\n", name);
+    pex_gw_emit_changed("start", name);
     return 0;
 }
 
@@ -507,6 +540,7 @@ int pex_gw_stop_unload(const char *name) {
         return -1;
     }
     printf("pex: stop+unload %s\n", name);
+    pex_gw_emit_changed("unload", name);
     return 0;
 }
 
@@ -540,6 +574,9 @@ void pex_gw_poll(void) {
 #endif
 #if CONFIG_BT_CLASSIC
     pex_gw_classic_poll();
+#endif
+#if CONFIG_PEX_USB
+    pex_gw_usb_poll();
 #endif
 }
 
@@ -657,6 +694,7 @@ static void op_load(const char *params, api_reply_fn reply, void *ctx, long id) 
     char *b = api_scratch();
     pex_info_json(m, b, api_scratch_size());
     api_reply_ok(reply, ctx, id, b);
+    pex_gw_emit_changed("load", pex_name(m));
 }
 
 /* ---- XIP: the PEX flash partition ------------------------------------------------------ */
@@ -705,6 +743,11 @@ static void op_install(const char *params, api_reply_fn reply, void *ctx, long i
         return;
     }
     reply_installed(reply, ctx, id, slot);
+    {
+        pex_installed_t in;
+        const char *iname = (pex_installed(slot, &in) == PEX_OK) ? in.name : NULL;
+        pex_gw_emit_changed("install", iname);
+    }
 }
 
 static void op_installed(const char *params, api_reply_fn reply, void *ctx, long id) {
@@ -723,6 +766,7 @@ static void op_uninstall(const char *params, api_reply_fn reply, void *ctx, long
     if (rc == PEX_ENOENT) { api_reply_err(reply, ctx, id, "not_found", nm); return; }
     if (rc != PEX_OK) { reply_err_pex(reply, ctx, id, rc); return; }
     api_reply_ok(reply, ctx, id, "{\"uninstalled\":true}");
+    pex_gw_emit_changed("uninstall", nm);
 }
 
 #if CONFIG_BT_LE
@@ -753,6 +797,7 @@ static void op_compact(const char *params, api_reply_fn reply, void *ctx, long i
     char b[96];
     snprintf(b, sizeof b, "{\"moved\":%d,\"free\":%lu,\"largest\":%lu}", rc, (unsigned long)st.free, (unsigned long)st.largest);
     api_reply_ok(reply, ctx, id, b);
+    pex_gw_emit_changed("compact", NULL);
 }
 
 static void op_verify(const char *params, api_reply_fn reply, void *ctx, long id) {
@@ -786,6 +831,7 @@ static void op_start(const char *params, api_reply_fn reply, void *ctx, long id)
     int rc = pex_start(m, arg);
     if (rc != PEX_OK) { reply_err_pex(reply, ctx, id, rc); return; }
     api_reply_ok(reply, ctx, id, "{\"started\":true}");
+    pex_gw_emit_changed("start", pex_name(m));
 }
 
 static void op_stop(const char *params, api_reply_fn reply, void *ctx, long id) {
@@ -794,11 +840,14 @@ static void op_stop(const char *params, api_reply_fn reply, void *ctx, long id) 
     int rc = pex_stop(m);
     if (rc != PEX_OK) { reply_err_pex(reply, ctx, id, rc); return; }
     api_reply_ok(reply, ctx, id, "{\"stopped\":true}");
+    pex_gw_emit_changed("stop", pex_name(m));
 }
 
 static void op_unload(const char *params, api_reply_fn reply, void *ctx, long id) {
     pex_mod_t *m = named(params, reply, ctx, id);
     if (!m) { return; }
+    char nm[24];
+    snprintf(nm, sizeof nm, "%s", pex_name(m));
     /* Lua may hold the only ref. Tell it, drop that ref, then unload.
      * A module that is still running or on a call stack is left held, and
      * pex_unload reports that. */
@@ -816,6 +865,7 @@ static void op_unload(const char *params, api_reply_fn reply, void *ctx, long id
         return;
     }
     api_reply_ok(reply, ctx, id, "{\"unloaded\":true}");
+    pex_gw_emit_changed("unload", nm);
 }
 
 static void op_call(const char *params, api_reply_fn reply, void *ctx, long id) {

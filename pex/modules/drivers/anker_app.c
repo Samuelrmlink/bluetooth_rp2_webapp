@@ -100,6 +100,14 @@ typedef struct {
     samp_t samp[64];
     uint8_t have_sample;
     struct { char field[24]; int32_t v, c1, c2, c3; uint8_t kind, used; } rb[4];
+    uint8_t last_body[512];
+    uint16_t last_body_len;
+    uint32_t seq;
+    uint32_t last_emit_ms;
+    uint32_t last_pwr_ms;
+    uint8_t want_snapshot;
+    uint8_t force_emit;
+    uint8_t rb_dirty;
 } sess_t;
 
 static sess_t S[2];
@@ -113,6 +121,9 @@ static sess_t S[2];
 /* While a station is missing: a 25 s scan burst once a minute (low priority). */
 #define ANKER_SCAN_BURST_MS  25000u
 #define ANKER_SCAN_PERIOD_MS 60000u
+#define ANKER_HB_MS          10000u
+#define ANKER_PWR_MAX_MS      5000u
+#define ANKER_SNAP_GAP_MS      200u
 static union {
     pex_bt_dev_t dev[ANKER_SCAN_MAX];
     uint8_t dec[640];
@@ -125,6 +136,7 @@ static uint32_t g_tz_neg;
 static int g_have_key, s_running, s_stop, s_task, s_listen = -1;
 static int s_hs = -1;
 static uint32_t s_hs_at;
+static uint32_t s_last_snap_ms;
 static sess_t *s_pub;
 static int s_depth;
 
@@ -320,8 +332,19 @@ static int next_pex(void *st, anker_in *item) {
     return 1;
 }
 
+static void emit_rb_slot(pex_jw_t *w, const sess_t *s, int i) {
+    if (s->rb[i].kind == ANKER_JOB_PROTO) {
+        pex_jw_obj(w, s->rb[i].field);
+        pex_jw_int(w, "c1", s->rb[i].c1);
+        pex_jw_int(w, "c2", s->rb[i].c2);
+        pex_jw_int(w, "c3", s->rb[i].c3);
+        pex_jw_end(w);
+    } else {
+        pex_jw_int(w, s->rb[i].field, s->rb[i].v);
+    }
+}
+
 static void add_identity(pex_jw_t *w, sess_t *s, int with_hex, const uint8_t *body, size_t n) {
-    pex_jw_str(w, "addr", s->addr_str);
     pex_jw_str(w, "product_type", s->product_type);
     if (s->code[0]) { pex_jw_str(w, "product_code", s->code); }
     if (s->model_name[0]) { pex_jw_str(w, "model_name", s->model_name); }
@@ -331,53 +354,177 @@ static void add_identity(pex_jw_t *w, sess_t *s, int with_hex, const uint8_t *bo
     else if (s->serial[0]) { pex_jw_str(w, "serial", s->serial); }
     for (int i = 0; i < 4; i++) {
         if (!s->rb[i].used) { continue; }
-        if (s->rb[i].kind == ANKER_JOB_PROTO) {
-            pex_jw_obj(w, s->rb[i].field);
-            pex_jw_int(w, "c1", s->rb[i].c1);
-            pex_jw_int(w, "c2", s->rb[i].c2);
-            pex_jw_int(w, "c3", s->rb[i].c3);
-            pex_jw_end(w);
-        } else {
-            pex_jw_int(w, s->rb[i].field, s->rb[i].v);
-        }
+        emit_rb_slot(w, s, i);
     }
-    if (with_hex && s->first_report && body && n) {
+    if (with_hex && s->model_id == 0 && s->first_report && body && n) {
         size_t m = n > 256 ? 256 : n;
         pex_jw_hex(w, "body_hex", body, m);
     }
 }
 
-static void publish(sess_t *s, const uint8_t *body, size_t n) {
+static int emit_full(sess_t *s, const uint8_t *body, size_t n, uint32_t seq, int cached) {
     anker_emit em = { NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex };
     for (int pass = 0; pass < 2; pass++) {
         pex_jw_t w;
         pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
         pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "addr", s->addr_str);
+        pex_jw_bool(&w, "full", 1);
+        pex_jw_int(&w, "seq", (int64_t)seq);
         em.ctx = &w;
-        s_pub = s;
+        s_pub = cached ? NULL : s;
         s_depth = 0;
-        s->serial_number[0] = 0;
         if (s->model_id && body) {
             walk_t wk = { body, n };
             int count = 0;
-            anker_decode(s->model_id, next_pex, &wk, s->first_report && pass == 0, &em, &count);
+            anker_decode(s->model_id, next_pex, &wk, !cached && s->first_report && pass == 0, &em, &count);
             pex_jw_int(&w, "tlv_count", count);
         } else if (body) {
             size_t m = n > 128 ? 128 : n;
             pex_jw_hex(&w, "raw", body, m);
         }
-        add_identity(&w, s, pass == 0, body, n);
+        add_identity(&w, s, !cached && pass == 0, body, n);
         pex_jw_end(&w);
         int len = pex_jw_finish(&w);
         if (len >= 0) {
             pex_bus_emit("profile.anker.telemetry", s_io.emit);
-            s->sample_ms = pex_ms();
-            s->have_sample = 1;
-            s->first_report = 0;
-            return;
+            return 1;
         }
     }
     pex_log(PEX_LOG_WARN, "anker: telemetry did not fit");
+    return 0;
+}
+
+static void emit_snapshot(sess_t *s) {
+    if (!s->last_body_len) { return; }
+    if (emit_full(s, s->last_body, s->last_body_len, s->seq, 1)) {
+        s->want_snapshot = 0;
+        s->rb_dirty = 0;
+        s->last_emit_ms = pex_ms();
+    }
+}
+
+typedef struct {
+    const sess_t *s;
+    int allow_suppress;
+} delta_ctx_t;
+
+static int delta_keep(void *ctx, const anker_in *in) {
+    const delta_ctx_t *dc = ctx;
+    return anker_delta_classify(dc->s->model_id, dc->s->last_body, dc->s->last_body_len,
+                                in, dc->allow_suppress, NULL) == ANKER_DELTA_EMIT;
+}
+
+static void publish(sess_t *s, const uint8_t *body, size_t n) {
+    uint32_t now = pex_ms();
+    if (!s->model_id || s->last_body_len == 0 || s->want_snapshot || n > sizeof s->last_body) {
+        uint32_t next_seq = s->seq + 1;
+        if (emit_full(s, body, n, next_seq, 0)) {
+            s->seq = next_seq;
+            s->last_emit_ms = now;
+            s->last_pwr_ms = now;
+            s->sample_ms = now;
+            s->have_sample = 1;
+            s->first_report = 0;
+            if (s->want_snapshot) {
+                s->want_snapshot = 0;
+                s_last_snap_ms = now ? now : 1;
+            }
+            s->force_emit = 0;
+            s->rb_dirty = 0;
+            if (s->model_id && body && n > 0 && n <= sizeof s->last_body) {
+                memcpy(s->last_body, body, n);
+                s->last_body_len = (uint16_t)n;
+            } else {
+                s->last_body_len = 0;
+            }
+        }
+        return;
+    }
+
+    int allow_suppress = !s->force_emit && (now - s->last_pwr_ms) < ANKER_PWR_MAX_MS;
+    int n_emit = 0, n_pwr_emit = 0;
+    if (body && n) {
+        walk_t wk = { body, n };
+        anker_in in;
+        while (next_pex(&wk, &in)) {
+            int is_pwr = 0;
+            int cls = anker_delta_classify(s->model_id, s->last_body, s->last_body_len,
+                                           &in, allow_suppress, &is_pwr);
+            if (cls == ANKER_DELTA_EMIT) {
+                n_emit++;
+                if (is_pwr) { n_pwr_emit++; }
+            }
+        }
+    }
+
+    if (n_emit > 0 || s->rb_dirty != 0 || s->force_emit) {
+        uint32_t next_seq = s->seq + 1;
+        anker_emit em = { NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex };
+        pex_jw_t w;
+        pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "addr", s->addr_str);
+        if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+        pex_jw_bool(&w, "delta", 1);
+        pex_jw_int(&w, "seq", (int64_t)next_seq);
+        em.ctx = &w;
+        s_pub = s;
+        s_depth = 0;
+        if (body && n) {
+            walk_t wk = { body, n };
+            delta_ctx_t dc = { s, allow_suppress };
+            anker_decode_filtered(s->model_id, next_pex, &wk, 0, delta_keep, &dc, &em, NULL);
+        }
+        for (int i = 0; i < 4; i++) {
+            if (s->rb[i].used && (s->rb_dirty & (1u << i))) {
+                emit_rb_slot(&w, s, i);
+            }
+        }
+        pex_jw_end(&w);
+        if (pex_jw_finish(&w) >= 0) {
+            pex_bus_emit("profile.anker.telemetry", s_io.emit);
+            s->seq = next_seq;
+            s->last_emit_ms = now;
+            if (n_pwr_emit > 0) { s->last_pwr_ms = now; }
+            s->sample_ms = now;
+            s->have_sample = 1;
+            s->force_emit = 0;
+            s->rb_dirty = 0;
+            if (body && n) {
+                size_t ml = anker_delta_merge(s->model_id, s->last_body, s->last_body_len,
+                                              body, n, s_io.dec, sizeof s->last_body,
+                                              allow_suppress);
+                if (ml > 0 && ml <= sizeof s->last_body) {
+                    memcpy(s->last_body, s_io.dec, ml);
+                    s->last_body_len = (uint16_t)ml;
+                } else {
+                    s->last_body_len = 0;
+                }
+            }
+        } else {
+            pex_log(PEX_LOG_WARN, "anker: telemetry did not fit");
+        }
+        return;
+    }
+
+    s->sample_ms = now;
+    s->have_sample = 1;
+    if ((now - s->last_emit_ms) >= ANKER_HB_MS) {
+        pex_jw_t w;
+        pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "addr", s->addr_str);
+        if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+        pex_jw_bool(&w, "delta", 1);
+        pex_jw_bool(&w, "hb", 1);
+        pex_jw_int(&w, "seq", (int64_t)s->seq);
+        pex_jw_end(&w);
+        if (pex_jw_finish(&w) >= 0) {
+            pex_bus_emit("profile.anker.telemetry", s_io.emit);
+            s->last_emit_ms = now;
+        }
+    }
 }
 
 static int pump(sess_t *s) {
@@ -571,6 +718,13 @@ static void enter_stream(sess_t *s) {
     s->phase = PH_IDLE;
     s->streaming = 1;
     s->first_report = 1;
+    s->last_body_len = 0;
+    s->seq = 0;
+    s->last_emit_ms = 0;
+    s->last_pwr_ms = 0;
+    s->rb_dirty = 0;
+    s->want_snapshot = 0;
+    s->force_emit = 0;
     s->want_op = 0;
     s->result = 0;
     s->tx_len = 0;
@@ -608,6 +762,8 @@ static void release_sessions(void) {
         s->streaming = 0;
         s->saw_link = 0;
         s->have_sample = 0;
+        s->last_body_len = 0;
+        s->want_snapshot = 0;
     }
     s_hs = -1;
     if (s_listen >= 0) { pex_bt_unlisten(s_listen); s_listen = -1; }
@@ -620,6 +776,13 @@ static void drop_link(sess_t *s) {
     s->have_session = 0;
     s->neg_on = 0;
     s->streaming = 0;
+    s->last_body_len = 0;
+    s->seq = 0;
+    s->last_emit_ms = 0;
+    s->last_pwr_ms = 0;
+    s->rb_dirty = 0;
+    s->want_snapshot = 0;
+    s->force_emit = 0;
     s->tx_len = 0;
     s->phase = PH_IDLE;
     s->st = ST_BACKOFF;
@@ -938,7 +1101,7 @@ static void hunt_look(sess_t *s) {
         copy_str(s->product_type, sizeof s->product_type, a.product_type);
         copy_str(s->sku, sizeof s->sku, a.sku);
         s->gcm_hint = (uint8_t)(a.gcm_hint ? 1 : 0);
-        s->code[0] = s->model_name[0] = s->region[0] = 0;
+        s->code[0] = s->model_name[0] = s->region[0] = s->serial_number[0] = 0;
         s->inferred = 0;
         if (anker_lookup(a.product_type, s->code, s->model_name, &s->inferred)) {
             const char *cc = anker_country(s->code, s->sku);
@@ -976,6 +1139,7 @@ static void note_readback(sess_t *s, const q_job_t *j) {
     s->rb[slot].c2 = j->rb_c2;
     s->rb[slot].c3 = j->rb_c3;
     s->rb[slot].used = 1;
+    s->rb_dirty |= (uint8_t)(1u << slot);
 }
 
 static void hist_emit(sess_t *s, int done, const char *err, const uint8_t *rec, size_t rn,
@@ -1141,6 +1305,7 @@ static void on_stream_result(sess_t *s, int ok) {
         } else {
             pex_log(PEX_LOG_WARN, "anker: set %s failed", j->field);
         }
+        s->force_emit = 1;
         if (s->qn) {
             s->qh = (uint8_t)((s->qh + 1) % 4);
             s->qn--;
@@ -1425,6 +1590,16 @@ static int tick(void *arg) {
     (void)arg;
     if (s_stop) { return PEX_TASK_DONE; }
     for (int i = 0; i < 2; i++) { slot_tick(&S[i]); }
+    uint32_t now = pex_ms();
+    if (!s_last_snap_ms || (now - s_last_snap_ms) >= ANKER_SNAP_GAP_MS) {
+        for (int i = 0; i < 2; i++) {
+            if (S[i].on && S[i].streaming && S[i].want_snapshot && S[i].last_body_len > 0) {
+                emit_snapshot(&S[i]);
+                s_last_snap_ms = now ? now : 1;
+                break;
+            }
+        }
+    }
     int want = 0;
     for (int i = 0; i < 2; i++) {
         if (S[i].on && S[i].st == ST_HUNT) { want = 1; }
@@ -1739,6 +1914,33 @@ static int op_hist(void *arg, const char *params, char *reply, size_t cap) {
     return n < 0 ? PEX_ENOSPC : n;
 }
 
+static int op_snapshot(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    char dev[24];
+    dev[0] = 0;
+    if (params) { pex_json_str(params, "device", dev, sizeof dev); }
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_arr(&w, "devices");
+    for (int i = 0; i < 2; i++) {
+        sess_t *s = &S[i];
+        if (!s->on || !s->streaming || s->last_body_len == 0) { continue; }
+        if (dev[0] && !addr_eq(dev, s->addr_str) && !eq_ci(dev, s->product_type)) { continue; }
+        s->want_snapshot = 1;
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "addr", s->addr_str);
+        if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+        pex_jw_bool(&w, "streaming", 1);
+        pex_jw_int(&w, "seq", (int64_t)s->seq);
+        pex_jw_end(&w);
+    }
+    pex_jw_end(&w);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
 static sess_t *pref_sample(const char *addr) {
     sess_t *any = NULL, *pps = NULL;
     for (int i = 0; i < 2; i++) {
@@ -1891,6 +2093,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("anker.setters", op_setters, NULL);
         pex_bus_op("anker.screensaver", op_ss, NULL);
         pex_bus_op("anker.history", op_hist, NULL);
+        pex_bus_op("anker.snapshot", op_snapshot, NULL);
         return PEX_OK;
     case PEX_LUA_OPEN:
         if (!pex_avail(pexlua_newtable)) { return PEX_ENOTSUP; }
@@ -1914,6 +2117,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         reset_slot(&S[0], 1, g_target);
         reset_slot(&S[1], g_target2[0] != 0, g_target2);
         s_hs = -1;
+        s_last_snap_ms = 0;
         s_listen = pex_bt_listen(NULL, on_bt, NULL);
         if (s_listen < 0) { s_running = 0; return s_listen; }
         s_task = pex_sched_every(50, tick, NULL);

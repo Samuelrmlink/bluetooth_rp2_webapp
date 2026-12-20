@@ -142,6 +142,15 @@ bool sd_format_running(void);
 
 /* POST /api/sd/bench {"mb":N}: the card's own speed through this driver;
  * results in GET /api/sd "bench". */
+struct sd_bench_status {
+    int state;
+    uint32_t mb;
+    uint32_t done_kb;
+    uint32_t write_kbps;
+    uint32_t read_kbps;
+    char error[40];
+};
+void sd_bench_get(struct sd_bench_status *out);
 bool sd_bench_start(uint32_t mb, struct sd_reply *r);
 /* Defaults for a card of `bytes`. */
 int sd_default_fs(uint64_t bytes);

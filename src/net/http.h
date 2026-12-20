@@ -19,6 +19,21 @@ void http_send_line(void *ctx, const char *line);
 /* Fan-out to every connected WebSocket client. Events go out this way. */
 void http_broadcast_line(const char *line);
 
+/* Fan-out to every connected WebSocket client whose sub_mask includes topic_bit. */
+void http_broadcast_line_masked(uint16_t topic_bit, const char *line);
+
+/* Fan-out to connected WebSocket clients selected by a per-client filter callback. */
+typedef bool (*http_ws_filter_fn)(void *conn, uint32_t epoch, uint16_t conn_sub_mask, void *user);
+void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *user);
+
+/* Bitwise OR of sub_mask across all currently connected WebSocket clients. */
+uint16_t http_any_sub_mask(void);
+
+/* Get/set the topic subscription mask for an HTTP WebSocket client ctx.
+ * Returns false if ctx is not an active HTTP WebSocket connection. */
+bool http_conn_get_sub_mask(void *ctx, uint16_t *out);
+bool http_conn_set_sub_mask(void *ctx, uint16_t mask);
+
 /* Call once after a batch of send/broadcast calls. The per-line tcp_output()
  * was deliberately removed so lines coalesce into MSS-sized segments; without
  * this they would sit in the send buffer until something else flushed them. */
@@ -58,6 +73,27 @@ static inline void http_send_line(void *ctx, const char *line) {
     (void)line;
 }
 static inline void http_broadcast_line(const char *line) { (void)line; }
+static inline void http_broadcast_line_masked(uint16_t topic_bit, const char *line) {
+    (void)topic_bit;
+    (void)line;
+}
+typedef bool (*http_ws_filter_fn)(void *conn, uint32_t epoch, uint16_t conn_sub_mask, void *user);
+static inline void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *user) {
+    (void)line;
+    (void)filter;
+    (void)user;
+}
+static inline uint16_t http_any_sub_mask(void) { return 0; }
+static inline bool http_conn_get_sub_mask(void *ctx, uint16_t *out) {
+    (void)ctx;
+    (void)out;
+    return false;
+}
+static inline bool http_conn_set_sub_mask(void *ctx, uint16_t mask) {
+    (void)ctx;
+    (void)mask;
+    return false;
+}
 static inline void http_flush_ws(void) {}
 static inline void http_sd_pump(void) {}
 static inline void http_jobs_pump(void) {}

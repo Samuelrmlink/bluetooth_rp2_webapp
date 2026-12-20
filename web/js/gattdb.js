@@ -16,7 +16,11 @@ export class DeviceStore {
   }
 
   subscribe(fn) { this._subs.add(fn); return () => this._subs.delete(fn); }
-  dispose() { this._subs.clear(); }
+  dispose() {
+    this._subs.clear();
+    for (const off of this._offs || []) off?.();
+    this._offs = null;
+  }
   _changed() { for (const f of this._subs) { try { f(this); } catch (e) { console.error(e); } } }
 
   get(addr) { return this.devices.get(addr); }
@@ -54,6 +58,27 @@ export class DeviceStore {
     d.connected = connected;
     if (!connected) d.gatt = null;    // the tree belongs to the connection
     this._changed();
+  }
+
+  /** Reconcile connected state against a `dev.list` reply after wake/reconnect. */
+  reconcileConnected(list) {
+    const rows = Array.isArray(list) ? list : [];
+    const alive = new Set();
+    for (const r of rows) {
+      if (!r || !r.addr) continue;
+      if (r.connected === false) continue;
+      alive.add(r.addr);
+      this.upsert({ ...r, connected: true });
+    }
+    let changed = false;
+    for (const [addr, d] of this.devices) {
+      if (d.connected && !alive.has(addr)) {
+        d.connected = false;
+        d.gatt = null;
+        changed = true;
+      }
+    }
+    if (changed) this._changed();
   }
 
   /** A gatt.discovered event: {addr, gatt:{...}}. */
@@ -112,12 +137,18 @@ export class DeviceStore {
 
   /** Wire the store to a WsApi so panes only ever read the store. */
   bind(api) {
-    api.on('scan.device', d => this.upsert(d));
-    api.on('dev.connected', d => { this.upsert(d); this.setConnected(d.addr, true); });
-    api.on('dev.disconnected', d => this.setConnected(d.addr, false));
-    api.on('gatt.discovered', d => this.setTree(d.addr, d.gatt));
-    api.on('gatt.changed', d => this.applyDelta(d.device || d.addr, d));
-    api.on('char.value', d => this.setValue(d.addr, d.id, d.value, d.source));
+    // Passive listeners: background store never forces scan/gatt topic delivery
+    // when Scanner/GATT windows are hidden.
+    const passive = { passive: true };
+    const offs = [
+      api.on('scan.device', d => this.upsert(d), passive),
+      api.on('dev.connected', d => { this.upsert(d); this.setConnected(d.addr, true); }, passive),
+      api.on('dev.disconnected', d => this.setConnected(d.addr, false), passive),
+      api.on('gatt.discovered', d => this.setTree(d.addr, d.gatt), passive),
+      api.on('gatt.changed', d => this.applyDelta(d.device || d.addr, d), passive),
+      api.on('char.value', d => this.setValue(d.addr, d.id, d.value, d.source), passive),
+    ];
+    this._offs = offs;
     return this;
   }
 }

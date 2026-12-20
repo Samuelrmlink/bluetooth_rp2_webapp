@@ -1,14 +1,20 @@
 /*
  * The SD card on the module registry: sd.status (the same JSON as
- * GET /api/sd). Its presence in sys.info's "modules" is how the web app
- * knows the build has a card slot; files go over HTTP (/api/sd).
+ * GET /api/sd), plus lightweight push events (`sd.state`, `sd.progress`)
+ * emitted from the main loop on mount/unmount/format/bench changes.
  */
+#include <stdio.h>
+#include <string.h>
+
 #include "api/ops.h"
 #include "api/api.h"
 #include "autoconf.h"
 
 #if CONFIG_SD
+#include "pico/time.h"
 #include "sd/sd_api.h"
+#include "sd/sd_core.h"
+#include "sd/sd_store.h"
 
 static void op_sd_status(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
@@ -20,12 +26,97 @@ static void op_sd_status(const char *params, api_reply_fn reply, void *ctx, long
     api_reply_ok(reply, ctx, id, buf);
 }
 
+static const char *sdf_state_str(int st) {
+    static const char *const names[] = { "idle", "running", "done", "error" };
+    return names[st & 3];
+}
+
+void sd_ops_poll(void) {
+    static bool s_init;
+    static bool s_present, s_formatting;
+    static int s_media, s_fmt_state, s_bench_state;
+    static const char *s_fmt_phase;
+    static uint32_t s_last_fmt_ms, s_last_bench_ms;
+
+    const struct sd_pub *p = sd_pub();
+    struct sd_format_status f;
+    struct sd_bench_status b;
+    sd_format_get(&f);
+    sd_bench_get(&b);
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (!s_init) {
+        s_init = true;
+        s_present = p->present;
+        s_media = p->media;
+        s_formatting = p->formatting;
+        s_fmt_state = f.state;
+        s_fmt_phase = f.phase;
+        s_bench_state = b.state;
+        s_last_fmt_ms = now;
+        s_last_bench_ms = now;
+        return;
+    }
+
+    if (p->present != s_present || p->media != s_media || p->formatting != s_formatting) {
+        s_present = p->present;
+        s_media = p->media;
+        s_formatting = p->formatting;
+        char ev[192];
+        snprintf(ev, sizeof ev,
+                 "{\"present\":%s,\"mounted\":%s,\"state\":\"%s\",\"fs\":\"%s\","
+                 "\"total\":%llu,\"free\":%llu}",
+                 p->present ? "true" : "false",
+                 p->media == LS_MEDIA_OK ? "true" : "false",
+                 sd_card_state(),
+                 p->fs ? p->fs : "-",
+                 (unsigned long long)p->total_bytes,
+                 (unsigned long long)p->free_bytes);
+        api_emit("sd.state", ev);
+    }
+
+    bool fmt_changed = (f.state != s_fmt_state) || (f.phase != s_fmt_phase);
+    bool fmt_tick = (f.state == SDF_RUNNING) && (uint32_t)(now - s_last_fmt_ms) >= 500u;
+    if (fmt_changed || fmt_tick) {
+        s_fmt_state = f.state;
+        s_fmt_phase = f.phase;
+        s_last_fmt_ms = now;
+        char err_esc[96];
+        api_json_escape(err_esc, sizeof err_esc, f.error);
+        char ev[224];
+        snprintf(ev, sizeof ev,
+                 "{\"kind\":\"format\",\"state\":\"%s\",\"phase\":\"%s\","
+                 "\"done\":%lu,\"total\":%lu,\"error\":\"%s\"}",
+                 sdf_state_str(f.state), f.phase ? f.phase : "",
+                 (unsigned long)f.done, (unsigned long)f.total, err_esc);
+        api_emit("sd.progress", ev);
+    }
+
+    bool bench_changed = (b.state != s_bench_state);
+    bool bench_tick = (b.state == SDF_RUNNING) && (uint32_t)(now - s_last_bench_ms) >= 500u;
+    if (bench_changed || bench_tick) {
+        s_bench_state = b.state;
+        s_last_bench_ms = now;
+        char err_esc[80];
+        api_json_escape(err_esc, sizeof err_esc, b.error);
+        char ev[224];
+        snprintf(ev, sizeof ev,
+                 "{\"kind\":\"bench\",\"state\":\"%s\",\"mb\":%lu,\"done_kb\":%lu,"
+                 "\"write_kBps\":%lu,\"read_kBps\":%lu,\"error\":\"%s\"}",
+                 sdf_state_str(b.state), (unsigned long)b.mb, (unsigned long)b.done_kb,
+                 (unsigned long)b.write_kbps, (unsigned long)b.read_kbps, err_esc);
+        api_emit("sd.progress", ev);
+    }
+}
+
 static const op_def_t sd_ops[] = {
     { "sd.status", op_sd_status },
     { NULL, NULL }
 };
 
+static const char *const sd_topics[] = { "sd.state", "sd.progress", NULL };
+
 const op_module_t op_module_sd = {
-    .ns = "sd", .ops = sd_ops, .topics = NULL, .init = NULL
+    .ns = "sd", .ops = sd_ops, .topics = sd_topics, .init = NULL
 };
 #endif

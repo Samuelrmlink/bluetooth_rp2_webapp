@@ -70,30 +70,32 @@ export class ConsoleWindow {
     new ResizeObserver(() => { if (this._stick) this._toBottom(); }).observe(this._log);
 
     const bus = ctx.bus;
+    const passive = { passive: true };
+    this._interestKey = ctx.owner || 'console';
     bus.on('log', (d) => {
       const src = d?.src || 'device';
       // src "bt" is the board's Classic/BNEP log (bt_log). The Bluetooth
       // checkbox hides it without dropping the lines.
       this.add(src === 'bt' ? 'bt' : 'info', src, d?.message ?? JSON.stringify(d), d?.level);
-    });
+    }, passive);
     bus.on('bt.unhandled', (d) => {
       const name = d?.name || 'unhandled';
       const code = d?.code ? ` ${d.code}` : '';
       const hex = d?.hex ? ` ${d.hex}` : '';
       this.add('bt', 'bt', `${name}${code}${hex}`, 'warn');
-    });
-    bus.on('script.error', (d) => this.add('lua', d?.script || 'lua', d?.error || 'error', 'error'));
+    }, passive);
+    bus.on('script.error', (d) => this.add('lua', d?.script || 'lua', d?.error || 'error', 'error'), passive);
     // A short wait timing out is a script polling in slices (the Anker
     // loop's 250 ms waits): routine, not news -- firmware 1.97+ no longer
     // sends those; this keeps an older one from filling the Console 4x a second.
     bus.on('script.wake', (d) => {
       if (d?.reason === 'timeout' && Number(d.waited_ms) < 1000) return;
       this.add('lua', d?.script || 'lua', `woke: ${d?.reason} after ${d?.waited_ms} ms`);
-    });
+    }, passive);
     // A rebuilt Lua VM: by hand, or by itself after the last script stopped with the arena in pieces.
-    bus.on('script.vm_restarted', (d) => this.add('lua', 'lua', restartText(d || {})));
+    bus.on('script.vm_restarted', (d) => this.add('lua', 'lua', restartText(d || {})), passive);
     for (const t of ['dev.connected', 'dev.disconnected', 'security.failed', 'security.bonded']) {
-      bus.on(t, (d) => this.add('bt', t, d?.addr || JSON.stringify(d)));
+      bus.on(t, (d) => this.add('bt', t, d?.addr || JSON.stringify(d)), passive);
     }
   }
 
@@ -161,7 +163,18 @@ export class ConsoleWindow {
     copyWithToast(text, `Copied ${shown.length} line${shown.length === 1 ? '' : 's'}`);
   }
 
-  onShow() { this._redraw(); }
+  onShow() {
+    this.ws.setInterest?.(this._interestKey, ['log', 'script']);
+    this._redraw();
+  }
+
+  onHide() {
+    this.ws.clearInterest?.(this._interestKey);
+  }
+
+  dispose() {
+    this.ws.clearInterest?.(this._interestKey);
+  }
 
   render() {
     if (this._dirty) this._redraw();

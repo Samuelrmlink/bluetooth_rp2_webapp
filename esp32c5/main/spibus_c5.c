@@ -11,6 +11,10 @@
  * callback still runs from spibus_poll(), not from here.
  */
 #include "io/spibus.h"
+#include "sdkconfig.h"
+#if CONFIG_BTGW_USBH_MAX3421
+#include "spibus_c5.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -215,3 +219,23 @@ bool spibus_port_adhoc(int index, int sck, int mosi, int miso, int cs, uint32_t 
     spibus_port_close(&tmp);
     return ok;
 }
+
+#if CONFIG_BTGW_USBH_MAX3421
+bool spibus_c5_xfer_raw(spidev_t *dev, const uint8_t *tx, uint8_t *rx, size_t len) {
+    if (!spibus_holds(dev) || !dev->bus || dev->bus->index >= SPIBUS_COUNT) { return false; }
+    spi_device_handle_t h = dev_of[dev->bus->index];
+    if (!h) { return false; }
+    if (len == 0) { return true; }
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > SEG_MAX) { chunk = SEG_MAX; }
+        esp_err_t e = xfer(h, tx ? tx + off : NULL, rx ? rx + off : NULL, chunk);
+        if (e != ESP_OK) { return false; }
+        off += chunk;
+    }
+    dev->bus->xfers++;
+    dev->bus->bytes += (uint32_t)len;
+    return true;
+}
+#endif

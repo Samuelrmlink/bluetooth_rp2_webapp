@@ -26,6 +26,7 @@ import { columnsDialog } from '../controls/columnsdialog.js';
 import { openCellMenu, copyWithToast } from '../controls/cellmenu.js';
 import { factsFromAd, matchingDrivers, driverStatus, driverLabel, loadDriverManifests, driverWatchPath } from '../drivers.js';
 import { startPex } from '../editor/pexrun.js';
+import { luaShown } from '../settings/caps.js';
 
 const lc = (s) => String(s || '').toLowerCase();
 
@@ -124,6 +125,13 @@ export class ScannerWindow {
     this.drivers = [];
     this._driverState = { runningPex: new Set(), runningLua: new Set(), installed: new Set(), loadedPex: new Set(), pexFiles: new Set(), luaFiles: new Set() };
     this._driverTick = 0;
+    this._shown = false;
+    this._driversLoaded = false;
+    this._scanListed = false;
+    this._driverEventsLive = false;
+    this._expiryTimer = 0;
+    this._graceUntil = 0;
+    this._interestKey = ctx.owner || 'scanner';
 
     el.innerHTML = `
       <div class="pane-bar scan-bar">
@@ -166,21 +174,66 @@ export class ScannerWindow {
     this._buildColumnsDialog();
 
     this.store.subscribe(() => { this._dirty = true; });
-    ctx.bus.on('scan.done', () => { this.scanning = false; this._syncToggle(); });
-    // A save or delete under pex/ or lua/profiles/ (flash or the card)
-    // reloads the manifests now. The minute tick below still runs when no
-    // event arrives.
-    this.ws.on('fs.changed', (data) => {
-      if (driverWatchPath(data?.path)) this._loadDrivers();
-    });
-    // Expiry runs whether or not the window is on screen: it is the list's
-    // policy, not a view of it.
-    this._expiryTimer = setInterval(() => {
-      this._expire();
-      this._driverTick++;
-      if (this._driverTick % 15 === 0) this._refreshDriverState();
-      if (this._driverTick % 60 === 0) this._loadDrivers();
-    }, 1000);
+    ctx.bus.on('scan.done', () => {
+      this.scanning = false;
+      this._syncToggle();
+      this._syncInterest();
+      this._syncTimer();
+    }, { passive: true });
+    // A save or delete under pex/ or lua/profiles/ reloads manifests when
+    // visible (or marks them stale for the next onShow()).
+    this._wsOffs = [
+      this.ws.on('fs.changed', (data) => {
+        if (!driverWatchPath(data?.path)) return;
+        this._driversLoaded = false;
+        if (this._shown) this._loadDrivers();
+      }, { passive: true }),
+      this.ws.on('pex.changed', () => {
+        this._driverEventsLive = true;
+        if (this._shown) this._refreshDriverState();
+      }, { passive: true }),
+      this.ws.on('script.changed', () => {
+        this._driverEventsLive = true;
+        if (this._shown) this._refreshDriverState();
+      }, { passive: true }),
+    ];
+  }
+
+  _hasPushDriverEvents() {
+    const evts = this.app?.sysInfo?.events;
+    return Array.isArray(evts) && (evts.includes('pex.changed') || evts.includes('script.changed'));
+  }
+
+  _syncInterest() {
+    if (this._shown) {
+      this.ws.setInterest?.(this._interestKey, ['scan', 'pex', 'fs', 'script']);
+    } else if (this.scanning) {
+      this.ws.setInterest?.(this._interestKey, ['scan']);
+    } else {
+      this.ws.clearInterest?.(this._interestKey);
+    }
+  }
+
+  _syncTimer() {
+    const need = this._shown || this.scanning;
+    if (need && !this._expiryTimer) {
+      this._expiryTimer = setInterval(() => {
+        this._expire();
+        if (this._shown && !this._driverEventsLive) {
+          this._driverTick++;
+          if (this._driverTick % 15 === 0) this._refreshDriverState();
+        }
+      }, 1000);
+      this._expiryTimer.unref?.();
+    } else if (!need && this._expiryTimer) {
+      clearInterval(this._expiryTimer);
+      this._expiryTimer = 0;
+    }
+  }
+
+  pauseEviction(ms = 15000) {
+    const dur = Math.max(0, Number(ms) || 0);
+    this._graceUntil = Math.max(this._graceUntil, Date.now() + dur);
   }
 
   // --- parsing ------------------------------------------------------------------------
@@ -389,12 +442,21 @@ export class ScannerWindow {
       do {
         this._driversAgain = false;
         try {
-          // Imported here: fs.js reads location at load, and the scanner module
-          // is also imported by unit tests that have no window.
-          const fs = await import('../fs.js');
-          const r = await loadDriverManifests(fs, { sd: fs.sdAvailable() });
+          const info = this.app?.sysInfo || null;
+          const lua = info ? luaShown(info) : true;
+          const pex = info ? (info.modules || []).includes('pex') : true;
+          let fsBackend = this.app?.peerFs || null;
+          let sd = false;
+          if (!fsBackend) {
+            // Imported here: fs.js reads location at load, and the scanner module
+            // is also imported by unit tests that have no window.
+            fsBackend = await import('../fs.js');
+            sd = fsBackend.sdAvailable();
+          }
+          const r = await loadDriverManifests(fsBackend, { sd, lua, pex });
           this.drivers = r.manifests;
           this._driverState = { ...this._driverState, pexFiles: r.pexFiles, luaFiles: r.luaFiles };
+          this._driversLoaded = true;
           this._dirty = true;
         } catch { /* a missing folder just leaves the column blank */ }
       } while (this._driversAgain && this.ws.connected);
@@ -408,12 +470,16 @@ export class ScannerWindow {
   }
 
   async _refreshDriverState() {
-    if (!this.ws.connected) return;
+    if (!this.ws.connected || !this._shown) return;
+    const info = this.app?.sysInfo || null;
+    const hasPex = !info || (info.modules || []).includes('pex');
+    const hasLua = !info || luaShown(info);
+    if (!hasPex && !hasLua) return;
     try {
       const [pex, inst, scripts] = await Promise.all([
-        this.ws.call('pex.list').catch(() => null),
-        this.ws.call('pex.installed').catch(() => null),
-        this.ws.call('script.list').catch(() => null),
+        hasPex ? this.ws.call('pex.list').catch(() => null) : null,
+        hasPex ? this.ws.call('pex.installed').catch(() => null) : null,
+        hasLua ? this.ws.call('script.list').catch(() => null) : null,
       ]);
       const runningPex = new Set();
       const loadedPex = new Set();
@@ -450,9 +516,8 @@ export class ScannerWindow {
     this._refreshDriverState();
   }
 
-  async onConnect() {
-    this._loadDrivers();
-    this._refreshDriverState();
+  async _syncScanList() {
+    if (!this.ws.connected) return;
     // Paged (fw 1.85+): one reply is one 4 KB frame. An older firmware has no
     // `next`, and its one page is all it has.
     try {
@@ -464,8 +529,21 @@ export class ScannerWindow {
         if (r.next == null) break;
         offset = r.next;
       }
+      this._scanListed = true;
       this._syncToggle();
+      this._syncInterest();
+      this._syncTimer();
     } catch { /* the next scan.device fills the table anyway */ }
+  }
+
+  async onConnect() {
+    this._driversLoaded = false;
+    this._scanListed = false;
+    this._driverEventsLive = this._hasPushDriverEvents();
+    if (!this._shown) return;
+    this._loadDrivers();
+    this._refreshDriverState();
+    await this._syncScanList();
   }
 
   _params() {
@@ -485,6 +563,8 @@ export class ScannerWindow {
       this.app.log('!', `scan: ${e.message}`);
     }
     this._syncToggle();
+    this._syncInterest();
+    this._syncTimer();
   }
 
   _syncToggle() {
@@ -496,7 +576,9 @@ export class ScannerWindow {
   _expire() {
     const s = this.filters.expire;
     if (!s || !this.scanning) return;
-    const cutoff = Date.now() - s * 1000;
+    const now = Date.now();
+    if (now < this._graceUntil) return;
+    const cutoff = now - s * 1000;
     for (const d of this.store.list()) {
       if (!d.connected && d.seen && d.seen < cutoff) this.store.remove(d.addr);
     }
@@ -538,11 +620,32 @@ export class ScannerWindow {
     return this.grid.sort(this.store.list().filter(keep));
   }
 
-  onShow() { this._dirty = true; }
+  onShow() {
+    this._shown = true;
+    this._dirty = true;
+    this._driverEventsLive = this._driverEventsLive || this._hasPushDriverEvents();
+    this._syncInterest();
+    this._syncTimer();
+    if (this.ws.connected) {
+      if (!this._driversLoaded) this._loadDrivers();
+      this._refreshDriverState();
+      if (!this._scanListed) this._syncScanList();
+    }
+  }
+
+  onHide() {
+    this._shown = false;
+    this._syncInterest();
+    this._syncTimer();
+  }
 
   dispose() {
+    this._shown = false;
     clearInterval(this._expiryTimer);
     this._expiryTimer = 0;
+    this.ws.clearInterest?.(this._interestKey);
+    for (const off of this._wsOffs || []) off?.();
+    this._wsOffs = [];
   }
 
   render() {

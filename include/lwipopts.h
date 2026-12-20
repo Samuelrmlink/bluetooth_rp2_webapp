@@ -19,11 +19,20 @@
 /* See the MEASURED note further down for why PBUF_POOL_SIZE is halved and
    MEM_SIZE is not. */
 #define MEM_SIZE                    ((CONFIG_LWIP_MEM_SIZE_KB) * 1024)
+#if PICO_RP2040
+#define MEMP_NUM_TCP_SEG            32
+#define MEMP_NUM_TCP_PCB            16
+#else
 #define MEMP_NUM_TCP_SEG            48
 #define MEMP_NUM_TCP_PCB            40
+#endif
 #define MEMP_NUM_TCP_PCB_LISTEN     8   /* + forwarding rules (src/net/fwd.c) */
 #define MEMP_NUM_ARP_QUEUE          10
+#if defined(CONFIG_LWIP_PBUF_POOL_SIZE) && CONFIG_LWIP_PBUF_POOL_SIZE > 0
+#define PBUF_POOL_SIZE              CONFIG_LWIP_PBUF_POOL_SIZE
+#else
 #define PBUF_POOL_SIZE              16   /* see MEASURED below: peak 6 */
+#endif
 #define LWIP_ARP                    1
 #define LWIP_ETHERNET               1
 #define LWIP_ICMP                   1
@@ -49,7 +58,11 @@
 #define LWIP_IPV6                   0
 #define LWIP_TCP                    1
 #define LWIP_UDP                    1
+#if PICO_RP2040
+#define MEMP_NUM_UDP_PCB            12
+#else
 #define MEMP_NUM_UDP_PCB            16  /* + forwarding listeners and UDP sessions */
+#endif
 #define CHECKSUM_CHECK_UDP          0
 #define CHECKSUM_CHECK_IP           0
 #define IP_SOF_BROADCAST            1

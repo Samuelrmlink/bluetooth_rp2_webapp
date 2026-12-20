@@ -25,10 +25,25 @@ static inline bool peer_fwd_handle_cb(const char *text, api_reply_fn reply, void
 }
 #endif
 
-/* Abort a dial that is still down after 2500 ms. */
+/* Abort a dial that is still down after 2500 ms, and reap idle peer sockets. */
 void peer_fwd_poll(void);
 
 /* Close all active outgoing peer connections and fail any in-flight waiters. */
 void peer_fwd_close_all(void);
+
+/* Drop any per-peer subscription entries belonging to a disconnecting client. */
+#if defined(CONFIG_NET_HTTP_SERVER) && CONFIG_NET_HTTP_SERVER
+void peer_fwd_client_gone(void *conn, uint32_t epoch);
+void peer_fwd_client_gone_cb(api_reply_fn reply, void *ctx);
+#else
+static inline void peer_fwd_client_gone(void *conn, uint32_t epoch) {
+    (void)conn;
+    (void)epoch;
+}
+static inline void peer_fwd_client_gone_cb(api_reply_fn reply, void *ctx) {
+    (void)reply;
+    (void)ctx;
+}
+#endif
 
 #endif

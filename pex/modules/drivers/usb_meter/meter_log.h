@@ -1,0 +1,310 @@
+#pragma once
+
+#include "meter_abi.h"
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Common USB meter logging engine (RAM ring + SD card binary .mlog / .mpd).
+ *
+ * Designed to be freestanding and host-testable via pluggable FS/allocator
+ * ops (`meter_log_fs_t`), supporting both synchronous FS (LittleFS / host
+ * POSIX stdio) and asynchronous callback-driven FS (`sd:/` returning
+ * PEX_EPENDING).
+ */
+
+#define MLOG_MAGIC            0x474F4C4Du /* 'M','L','O','G' LE */
+#define MLOG_VERSION          1u
+#define MPD_MAGIC             0x44504D55u /* 'U','M','P','D' LE */
+#define MPD_VERSION           1u
+
+#define METER_LOG_CHUNK_BYTES 4096u       /* 4 KiB SD write staging buffer */
+#define METER_LOG_PD_BUF_CAP  1024u       /* 1 KiB SD PD staging buffer */
+#ifdef PEX_HOST_SIDE
+#define METER_LOG_RAM_CAP     256u        /* per-meter in-RAM sample ring */
+#define METER_LOG_PD_RAM_CAP  64u         /* per-meter in-RAM PD ring */
+#define METER_LOG_MAX_SESSIONS 48u        /* cached SD session directory cap */
+#else
+#define METER_LOG_RAM_CAP     64u         /* per-meter in-RAM sample ring (SD holds full history) */
+#define METER_LOG_PD_RAM_CAP  16u         /* per-meter in-RAM PD ring */
+#define METER_LOG_MAX_SESSIONS 24u        /* cached SD session directory cap */
+#endif
+#define METER_LOG_DEFAULT_QUOTA_MB 64u    /* default SD log quota */
+
+#define METER_LOG_FS_READ     0
+#define METER_LOG_FS_WRITE    1
+#define METER_LOG_FS_APPEND   2
+
+/* Mirrors PEX_EPENDING (-21) so PEX modules pass pex_fs_* return codes straight through. */
+#define METER_LOG_EPENDING    (-21)
+
+typedef void (*meter_fs_cb_t)(void *arg, int rc);
+
+typedef struct {
+    char     name[65];
+    uint8_t  is_dir;
+    uint32_t size;
+} meter_fs_entry_t;
+
+typedef void (*meter_fs_list_cb_t)(void *arg, const meter_fs_entry_t *e);
+
+typedef struct {
+    int      sd_ok;
+    uint64_t sd_free;
+    uint64_t sd_total;
+} meter_fs_media_t;
+
+/* Pluggable FS + memory + clock backend (wired to pex_fs_* in usb_meter_app.c,
+ * or to stdio/mock FS in host_test_log.c). */
+typedef struct {
+    int     (*media)(meter_fs_media_t *out);
+    int     (*open)(const char *path, int mode, meter_fs_cb_t cb, void *arg);
+    int     (*read)(int fd, void *buf, size_t n, meter_fs_cb_t cb, void *arg);
+    int     (*write)(int fd, const void *buf, size_t n, meter_fs_cb_t cb, void *arg);
+    int     (*seek)(int fd, uint32_t pos, meter_fs_cb_t cb, void *arg);
+    int32_t (*size)(int fd);
+    int     (*close)(int fd);
+    int     (*mkdir)(const char *path, meter_fs_cb_t cb, void *arg);
+    int     (*remove)(const char *path, meter_fs_cb_t cb, void *arg);
+    int     (*list)(const char *dir, meter_fs_list_cb_t each, void *arg);
+    void   *(*alloc)(size_t n);
+    void    (*free)(void *p);
+    uint32_t (*now_ms)(void);
+    int64_t  (*unix_s)(void);
+} meter_log_fs_t;
+
+/* On-disk fixed .mlog header (starts at byte 0).
+ * Sample records follow immediately at offset `hdr_size` with fixed stride
+ * `rec_size = 12 + 4 * n_channels`:
+ *   [0..7]   uint64_t ts_us (LE)
+ *   [8..11]  uint32_t seq   (LE)
+ *   [12..]   int32_t  values[n_channels] (LE) */
+typedef struct {
+    uint32_t     magic;
+    uint16_t     version;
+    uint16_t     hdr_size;
+    uint16_t     rec_size;
+    uint16_t     n_channels;
+    uint32_t     reserved;
+    uint64_t     start_ts_us;
+    int64_t      start_unix_s;
+    char         session_id[32];
+    meter_desc_t desc;
+} mlog_file_hdr_t;
+
+/* On-disk fixed .mpd header (starts at byte 0).
+ * `meter_pd_event_t` records follow at offset `hdr_size` with fixed stride
+ * `rec_size = sizeof(meter_pd_event_t)`. */
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t hdr_size;
+    uint16_t rec_size;
+    uint16_t reserved;
+    int64_t  start_unix_s;
+    char     serial[32];
+    char     session_id[32];
+    uint8_t  _pad[44];
+} mpd_file_hdr_t;
+
+/* Global logger configuration */
+typedef struct {
+    uint8_t  auto_log;       /* 1 = auto-create SD .mlog/.mpd on meter attach */
+    uint8_t  ram_only;       /* 1 = disable SD writes even when card is mounted */
+    uint16_t flush_ms;       /* periodic flush interval for partial buffers (ms) */
+    uint32_t quota_mb;       /* SD log quota in MiB before oldest-session rotation */
+    char     root_dir[48];   /* default "sd:/meter_logs" */
+} meter_log_cfg_t;
+
+/* Metadata for a discovered SD or RAM session */
+typedef struct {
+    char     session_id[32];
+    char     serial[32];
+    char     model[24];
+    char     path[120];
+    uint32_t mlog_bytes;
+    uint32_t mpd_bytes;
+    uint32_t sample_count;
+    uint32_t pd_count;
+    uint64_t t_start_us;
+    uint64_t t_end_us;
+    uint8_t  active;         /* 1 = currently recording live */
+    uint8_t  on_sd;          /* 1 = backed by .mlog on SD */
+    uint8_t  has_pd;         /* 1 = has .mpd or RAM PD events */
+    uint8_t  n_channels;
+} meter_log_session_t;
+
+/* Active logging stream bound to one connected meter */
+typedef struct {
+    uint8_t      in_use;
+    uint32_t     dev_id;
+    meter_desc_t desc;
+    char         session_id[32];
+    char         dir_path[96];
+    char         mlog_path[128];
+    char         mpd_path[128];
+
+    /* In-RAM circular sample ring */
+    meter_sample_t *ram_ring;
+    uint32_t        ram_cap;
+    uint32_t        ram_head;    /* next write index */
+    uint32_t        ram_count;   /* valid entries (<= ram_cap) */
+    uint64_t        total_samples;
+    uint64_t        first_ts_us;
+    uint64_t        last_ts_us;
+
+    /* In-RAM circular PD ring */
+    meter_pd_event_t *pd_ring;
+    uint32_t          pd_cap;
+    uint32_t          pd_head;
+    uint32_t          pd_count;
+    uint32_t          total_pd;
+
+    /* 4 KiB SD write staging buffer (.mlog) */
+    uint8_t     *sd_buf;
+    uint32_t     sd_fill;
+    uint8_t     *sd_tx;          /* inflight write copy */
+    uint32_t     sd_tx_len;
+    uint32_t     sd_tx_off;
+    uint32_t     sd_bytes_written;
+    uint8_t      sd_hdr_queued;
+    uint8_t      sd_dirs_ready;
+    uint8_t      sd_dirty;
+    uint8_t      sd_closing;
+    uint32_t     last_flush_ms;
+
+    /* 1 KiB SD write staging buffer (.mpd) */
+    uint8_t     *pd_buf;
+    uint32_t     pd_fill;
+    uint8_t     *pd_tx;
+    uint32_t     pd_tx_len;
+    uint32_t     pd_tx_off;
+    uint32_t     pd_bytes_written;
+    uint8_t      pd_hdr_queued;
+    uint8_t      pd_dirty;
+} meter_log_stream_t;
+
+/* Decimated query result (compact packed records ready for base64 encoding) */
+typedef struct {
+    uint64_t t0_us;           /* base timestamp for dt_us deltas in payload */
+    uint64_t t_start_us;      /* first sample ts in whole range */
+    uint64_t t_end_us;        /* last sample ts in whole range */
+    uint32_t total_records;   /* total raw records in [t_start_us, t_end_us] */
+    uint32_t stride_records;  /* boxcar bucket size (>= 1) */
+    uint32_t cursor_next;     /* next bucket/record index (0 = done) */
+    uint8_t  done;            /* 1 = no more pages */
+    uint8_t  n_channels;
+    uint16_t n_points;        /* points packed into raw[] */
+    uint16_t raw_len;         /* bytes in raw[] (each point = 4 + 4*n_ch B) */
+    uint8_t  raw[680];        /* <= 680 B raw -> <= 908 B base64 -> <= 1200 B JSON */
+} meter_log_query_res_t;
+
+/* Paged PD query result */
+typedef struct {
+    uint32_t total_events;
+    uint32_t cursor_next;
+    uint8_t  done;
+    uint8_t  n_events;
+    meter_pd_event_t events[16];
+} meter_pd_query_res_t;
+
+/* Async SD I/O scheduler state (single active SD operation to respect host 4-FD cap) */
+typedef enum {
+    MLOG_IO_IDLE = 0,
+    MLOG_IO_MKDIR_ROOT,
+    MLOG_IO_MKDIR_SER,
+    MLOG_IO_OPEN_MLOG,
+    MLOG_IO_WRITE_MLOG,
+    MLOG_IO_OPEN_MPD,
+    MLOG_IO_WRITE_MPD,
+    MLOG_IO_LIST_ROOT,
+    MLOG_IO_LIST_SER,
+    MLOG_IO_DEL_MLOG,
+    MLOG_IO_DEL_MPD,
+} meter_log_io_state_t;
+
+typedef struct {
+    meter_log_fs_t      fs;
+    meter_log_cfg_t     cfg;
+    meter_log_stream_t  streams[METER_MAX_DEVICES];
+    uint32_t            session_seq;
+
+    /* Cached SD session listing */
+    meter_log_session_t sessions[METER_LOG_MAX_SESSIONS];
+    uint32_t            n_sessions;
+    uint64_t            total_sd_bytes;
+    uint8_t             sd_present;
+    uint64_t            sd_free_bytes;
+    uint64_t            sd_total_bytes;
+
+    /* Single serialized async SD I/O job */
+    meter_log_io_state_t io_state;
+    int                  io_fd;
+    int                  io_slot;
+    uint8_t              io_is_first_write;
+    uint8_t              scan_requested;
+    uint8_t              scan_active;
+    uint32_t             scan_dir_idx;
+    uint32_t             scan_n_dirs;
+    char                 scan_dirs[16][32];
+    char                 del_mlog_path[128];
+    char                 del_mpd_path[128];
+    uint8_t              del_pending;
+    uint32_t             last_media_ms;
+    uint32_t             quota_drops;
+    uint32_t             write_errors;
+} meter_logger_t;
+
+/* Lifecycle */
+void meter_log_init(meter_logger_t *lg, const meter_log_fs_t *fs);
+void meter_log_deinit(meter_logger_t *lg);
+void meter_log_set_cfg(meter_logger_t *lg, const meter_log_cfg_t *cfg);
+void meter_log_poll(meter_logger_t *lg);
+
+/* Stream open/close/ingest */
+meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id, const meter_desc_t *desc);
+void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id);
+meter_log_stream_t *meter_log_stream_find(meter_logger_t *lg, uint32_t dev_id);
+meter_log_stream_t *meter_log_stream_find_serial(meter_logger_t *lg, const char *serial);
+
+int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
+                           const meter_sample_t *samples, size_t count);
+int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_t *ev);
+void meter_log_flush_all(meter_logger_t *lg);
+
+/* Directory scan & deletion */
+void meter_log_request_scan(meter_logger_t *lg);
+int  meter_log_delete_session(meter_logger_t *lg, const char *serial, const char *session_id);
+void meter_log_enforce_quota(meter_logger_t *lg);
+
+/* Query engine:
+ * - RAM ring query (always synchronous)
+ * - .mlog binary file query (synchronous on sync FS; returns METER_LOG_EPENDING
+ *   if file I/O would block on async SD)
+ * - .mpd / RAM PD query */
+int meter_log_query_ram(const meter_log_stream_t *st,
+                        uint64_t t_start_us, uint64_t t_end_us,
+                        uint32_t max_points, uint32_t cursor,
+                        meter_log_query_res_t *out);
+
+int meter_log_query_file_sync(const meter_log_fs_t *fs, const char *mlog_path,
+                              uint64_t t_start_us, uint64_t t_end_us,
+                              uint32_t max_points, uint32_t cursor,
+                              meter_log_query_res_t *out, mlog_file_hdr_t *hdr_out);
+
+int meter_log_pd_query_ram(const meter_log_stream_t *st,
+                           uint64_t t_start_us, uint64_t t_end_us,
+                           uint32_t max_events, uint32_t cursor,
+                           meter_pd_query_res_t *out);
+
+int meter_log_pd_query_file_sync(const meter_log_fs_t *fs, const char *mpd_path,
+                                 uint64_t t_start_us, uint64_t t_end_us,
+                                 uint32_t max_events, uint32_t cursor,
+                                 meter_pd_query_res_t *out);
+
+/* Helpers */
+size_t meter_log_record_size(uint8_t n_channels);
+size_t meter_log_pack_sample(uint8_t *dst, const meter_sample_t *s, uint8_t n_channels);
+void   meter_log_unpack_sample(const uint8_t *src, uint8_t n_channels, meter_sample_t *out);
+size_t meter_log_b64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap);
+void   meter_log_sanitize_id(const char *in, char *out, size_t cap);

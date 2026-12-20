@@ -1,0 +1,76 @@
+menu "Fruit Jam ESP32-C6 RF Co-Processor"
+
+    config COPROC_SPI_MOSI_GPIO
+        int "SPI2 Slave MOSI GPIO"
+        range 0 30
+        default 21
+        help
+            GPIO pin for SPI2 MOSI (data from RP2350B master to ESP32-C6).
+            Adafruit Fruit Jam default: GPIO 21.
+
+    config COPROC_SPI_MISO_GPIO
+        int "SPI2 Slave MISO GPIO"
+        range 0 30
+        default 6
+        help
+            GPIO pin for SPI2 MISO (data from ESP32-C6 to RP2350B master).
+            Adafruit Fruit Jam default: GPIO 6.
+
+    config COPROC_SPI_SCK_GPIO
+        int "SPI2 Slave SCK GPIO"
+        range 0 30
+        default 22
+        help
+            GPIO pin for SPI2 SCK clock from RP2350B master.
+            Adafruit Fruit Jam default: GPIO 22.
+
+    config COPROC_SPI_CS_GPIO
+        int "SPI2 Slave CS GPIO"
+        range 0 30
+        default 7
+        help
+            GPIO pin for SPI2 CS chip select from RP2350B master.
+            Adafruit Fruit Jam default: GPIO 7.
+
+    config COPROC_BUSY_GPIO
+        int "BUSY output GPIO (HIGH = SPI slave DMA armed)"
+        range 0 30
+        default 18
+        help
+            Handshake output to RP2350B: driven HIGH in post_setup_cb when SPI
+            slave DMA is armed and ready, driven LOW in post_trans_cb when the
+            transfer completes. Adafruit Fruit Jam default: GPIO 18.
+
+    config COPROC_IRQ_GPIO
+        int "IRQ output GPIO (HIGH = C6 has TX frames queued)"
+        range 0 30
+        default 9
+        help
+            Interrupt output to RP2350B: driven HIGH whenever C6 has pending TX
+            frames for the host. Note GPIO 9 is a boot strapping pin sampled on
+            reset only and is safe as an output after boot.
+            Adafruit Fruit Jam default: GPIO 9.
+
+    config COPROC_SPI_MODE
+        int "SPI mode (0..3)"
+        range 0 3
+        default 0
+        help
+            SPI CPOL/CPHA mode matching the RP2350B SPI1 master (default 0).
+
+    config COPROC_TX_HI_QUEUE_LEN
+        int "High-priority TX queue depth (CTRL + BLE HCI)"
+        range 4 64
+        default 16
+        help
+            Number of queued outgoing frames for high-priority CTRL and BLE HCI
+            channels before dropping.
+
+    config COPROC_TX_LO_QUEUE_LEN
+        int "Bulk TX queue depth (Wi-Fi STA + SoftAP)"
+        range 4 64
+        default 16
+        help
+            Number of queued outgoing frames for Wi-Fi L2 channels before dropping.
+
+endmenu

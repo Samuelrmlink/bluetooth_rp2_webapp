@@ -51,6 +51,13 @@ typedef struct {
 } anker_in;
 
 typedef int (*anker_next_fn)(void *st, anker_in *item);
+typedef int (*anker_keep_fn)(void *ctx, const anker_in *in);
+
+enum {
+    ANKER_DELTA_SAME = 0,
+    ANKER_DELTA_EMIT = 1,
+    ANKER_DELTA_SUPPRESS = 2,
+};
 
 typedef struct {
     void *ctx;
@@ -82,4 +89,21 @@ int anker_setter_check(const anker_setter *s, const anker_val *v, anker_job *job
 
 /* want_unknown: include up to 8 unknown tags, once per session. */
 int anker_decode(int id, anker_next_fn next, void *st, int want_unknown, const anker_emit *em, int *tlv_count);
+int anker_decode_filtered(int id, anker_next_fn next, void *st, int want_unknown,
+                          anker_keep_fn keep, void *kctx, const anker_emit *em, int *tlv_count);
+
+/* Find tag in a previous raw TLV body; returns 1 if found and sets *raw_out / *len_out. */
+int anker_tlv_find_prev(const uint8_t *prev, size_t prev_len, uint8_t tag,
+                        const uint8_t **raw_out, uint16_t *len_out);
+
+/* Classify one TLV against a previous body with scoped analog power deadband.
+ * Returns ANKER_DELTA_SAME, ANKER_DELTA_EMIT, or ANKER_DELTA_SUPPRESS. */
+int anker_delta_classify(int model_id, const uint8_t *prev, size_t prev_len,
+                         const anker_in *in, int allow_suppress, int *is_pwr);
+
+/* Build next cached TLV body in out[0..out_cap], preserving prev bytes for any
+ * deadband-suppressed power TLV (anti-drift). Returns merged length, or 0 on overflow. */
+size_t anker_delta_merge(int model_id, const uint8_t *prev, size_t prev_len,
+                         const uint8_t *cur, size_t cur_len,
+                         uint8_t *out, size_t out_cap, int allow_suppress);
 #endif

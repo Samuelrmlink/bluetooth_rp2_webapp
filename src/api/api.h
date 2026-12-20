@@ -26,8 +26,19 @@ void api_handle_text(const char *text, api_reply_fn reply, void *ctx);
 void api_emit(const char *topic, const char *json);
 
 /* Broadcast an already-formatted JSON event line to all active transports
- * (HTTP WebSocket, BLE NUS, Serial). */
+ * (HTTP WebSocket, BLE NUS, Serial), filtered by each client's topic mask. */
 void api_emit_raw(const char *line);
+
+/* Broadcast an already-formatted JSON event line to non-HTTP transports
+ * (BLE NUS, Serial) when `topic_bit` matches their subscription mask. */
+void api_emit_raw_slow(uint16_t topic_bit, const char *line);
+
+/* Parse params for sys.sub (is_unsub=false) or sys.unsub (is_unsub=true).
+ * Updates *out_mask from cur_mask; returns false on malformed/missing params. */
+bool api_parse_sub_params(const char *params, bool is_unsub, uint16_t cur_mask, uint16_t *out_mask);
+
+/* Locate the "params":{...} subobject in a request JSON frame, or "{}" if absent. */
+const char *api_json_params(const char *json);
 
 /* True once a sys.reboot has been asked for and its grace period is over:
  * the main loop then resets the board. */

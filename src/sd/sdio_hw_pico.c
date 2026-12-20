@@ -149,20 +149,11 @@ static bool reserve(int pin) {
 
 bool sdio_hw_init(const sdio_pins_t *pins) {
     P = *pins;
-    if (P.d0 < 0 || P.d0 + 3 > 29 || P.clk < 0 || P.cmd < 0) { return false; }
+    if (P.d0 < 0 || P.d0 + 3 >= NUM_BANK0_GPIOS ||
+        P.clk < 0 || P.clk >= NUM_BANK0_GPIOS ||
+        P.cmd < 0 || P.cmd >= NUM_BANK0_GPIOS) { return false; }
     if (!reserve(P.clk) || !reserve(P.cmd)) { return false; }
     for (int i = 0; i < 4; i++) { if (!reserve(P.d0 + i)) { return false; } }
-
-    /* The data program, its `wait gpio 0` pointed at CLK. */
-    memcpy(data_instr, sdio_data_program.instructions, sdio_data_program.length * sizeof(uint16_t));
-    for (uint i = 0; i < sdio_data_program.length; i++) {
-        uint16_t in = data_instr[i];
-        if ((in & 0xE000u) == 0x2000u && ((in >> 5) & 3u) == 0) {      /* WAIT, source GPIO */
-            data_instr[i] = (uint16_t)((in & ~0x1Fu) | (uint16_t)P.clk);
-        }
-    }
-    data_prog = sdio_data_program;
-    data_prog.instructions = data_instr;
 
     /* The ledger keeps the words. INSTR_MEM is write-only, so the SDK claim
      * cannot be asked later what was loaded or where one program ended.
@@ -178,10 +169,42 @@ bool sdio_hw_init(const sdio_pins_t *pins) {
     smc = (uint)pio_res_sm(hc);
     offc = (uint)pio_res_offset(hc);
 
-    uint8_t data_pins[4] = {
+    /* On RP2350B with pins >= 32, pio_res selects gpio_base=16 (window 16..47).
+     * WAIT GPIO encodes a 5-bit index RELATIVE to the PIO block's gpio_base, so
+     * include P.clk in data_pins (ensuring one shared window for D0..D3 + CLK)
+     * and determine the data block's gpio_base before patching WAIT GPIO. */
+    uint8_t data_pins[5] = {
         (uint8_t)P.d0, (uint8_t)(P.d0 + 1), (uint8_t)(P.d0 + 2), (uint8_t)(P.d0 + 3),
+        (uint8_t)P.clk,
     };
-    int hd = pio_res_load("sd", data_pins, 4, data_prog.instructions,
+    int data_base = (P.d0 + 3 > 31 || P.clk > 31) ? 16 : 0;
+    {
+        int fit_blk = pio_res_fit("sd", data_pins, 5, sdio_data_program.length, -1);
+        pio_res_block_t st[3];
+        size_t nb = 0;
+        if (fit_blk >= 0 && pio_res_stat(st, 3, &nb) == PIO_OK &&
+            fit_blk < (int)nb && st[fit_blk].gpio_base >= 0) {
+            data_base = st[fit_blk].gpio_base;
+        }
+    }
+    if (P.clk < data_base || P.clk >= data_base + 32) {
+        pio_res_release_hw(pio_res_block(hc), pio_res_sm(hc));
+        return false;
+    }
+    uint16_t clk_rel = (uint16_t)(P.clk - data_base);
+
+    /* The data program, its `wait gpio 0` pointed at CLK (relative to gpio_base). */
+    memcpy(data_instr, sdio_data_program.instructions, sdio_data_program.length * sizeof(uint16_t));
+    for (uint i = 0; i < sdio_data_program.length; i++) {
+        uint16_t in = data_instr[i];
+        if ((in & 0xE000u) == 0x2000u && ((in >> 5) & 3u) == 0) {      /* WAIT, source GPIO */
+            data_instr[i] = (uint16_t)((in & ~0x1Fu) | (clk_rel & 0x1Fu));
+        }
+    }
+    data_prog = sdio_data_program;
+    data_prog.instructions = data_instr;
+
+    int hd = pio_res_load("sd", data_pins, 5, data_prog.instructions,
                           data_prog.length, PIO_LOAD_PROTECT);
     if (hd < 0) {
         pio_res_release_hw(pio_res_block(hc), pio_res_sm(hc));
@@ -190,6 +213,14 @@ bool sdio_hw_init(const sdio_pins_t *pins) {
     pd = (PIO)pio_port_instance(pio_res_block(hd));
     smd = (uint)pio_res_sm(hd);
     offd = (uint)pio_res_offset(hd);
+#if PICO_PIO_USE_GPIO_BASE
+    if (P.clk > 31 || P.cmd > 31) {
+        pio_set_gpio_base(pc, 16);
+    }
+    if (data_base == 16) {
+        pio_set_gpio_base(pd, 16);
+    }
+#endif
 
     dma_rx = dma_claim_unused_channel(false);
     dma_ctl = dma_claim_unused_channel(false);
@@ -223,8 +254,8 @@ bool sdio_hw_init(const sdio_pins_t *pins) {
     sm_config_set_out_shift(&c, false, true, 16);
     sm_config_set_in_shift(&c, false, true, 16);
     pio_sm_init(pc, smc, offc, &c);
-    pio_sm_set_pins_with_mask(pc, smc, 1u << P.cmd, (1u << P.cmd) | (1u << P.clk));
-    pio_sm_set_pindirs_with_mask(pc, smc, (1u << P.cmd) | (1u << P.clk), (1u << P.cmd) | (1u << P.clk));
+    pio_sm_set_pins_with_mask64(pc, smc, 1ULL << P.cmd, (1ULL << P.cmd) | (1ULL << P.clk));
+    pio_sm_set_pindirs_with_mask64(pc, smc, (1ULL << P.cmd) | (1ULL << P.clk), (1ULL << P.cmd) | (1ULL << P.clk));
     sdio_hw_set_clock_khz(400);
     pio_sm_set_enabled(pc, smc, true);
 
@@ -237,10 +268,10 @@ bool sdio_hw_init(const sdio_pins_t *pins) {
     sm_config_set_in_shift(&d, false, true, 16);
     sm_config_set_clkdiv(&d, 1.0f);
     pio_sm_init(pd, smd, offd, &d);
-    pio_sm_set_pindirs_with_mask(pd, smd, 0, 0xFu << P.d0);
+    pio_sm_set_pindirs_with_mask64(pd, smd, 0, 0xFULL << P.d0);
     pio_sm_set_enabled(pd, smd, true);
-    printf("sdio: cmd pio%u sm%u @%u, data pio%u sm%u @%u, dma rx %d ctl %d tx %d crc %d\n",
-           pio_get_index(pc), smc, offc, pio_get_index(pd), smd, offd, dma_rx, dma_ctl, dma_tx, dma_txcrc);
+    printf("sdio: cmd pio%u sm%u @%u, data pio%u sm%u @%u (gpio_base=%d), dma rx %d ctl %d tx %d crc %d\n",
+           pio_get_index(pc), smc, offc, pio_get_index(pd), smd, offd, data_base, dma_rx, dma_ctl, dma_tx, dma_txcrc);
     return true;
 }
 

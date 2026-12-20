@@ -138,11 +138,12 @@ export class GattWindow {
     // scanning.
     this.store.subscribe(() => { this._dirty = true; });
     this.log.subscribe(() => { this._dirty = true; });
-    ctx.bus.on('gatt.discovered', (d) => this._fill(d.addr));
-    ctx.bus.on('gatt.mtu', (ev) => this._onMtuEvent(ev));
+    this._interestKey = ctx.owner || 'gatt';
+    ctx.bus.on('gatt.discovered', (d) => this._fill(d.addr), { passive: true });
+    ctx.bus.on('gatt.mtu', (ev) => this._onMtuEvent(ev), { passive: true });
     ctx.bus.on('dev.disconnected', (d) => {
       for (const k of [...this.subs.keys()]) if (k.startsWith(`${d.addr}|`)) this.subs.delete(k);
-    });
+    }, { passive: true });
   }
 
   // --- keys --------------------------------------------------------------------
@@ -696,7 +697,23 @@ export class GattWindow {
 
   // --- rendering ------------------------------------------------------------------------
 
-  onShow() { this._struct = true; this._dirty = true; this._fill(this.addr); }
+  onShow() {
+    this.ws.setInterest?.(this._interestKey, ['gatt']);
+    this._struct = true;
+    this._dirty = true;
+    this._fill(this.addr);
+  }
+
+  onHide() {
+    this.ws.clearInterest?.(this._interestKey);
+  }
+
+  dispose() {
+    this.ws.clearInterest?.(this._interestKey);
+    this._ro?.disconnect?.();
+    this._splitter?.destroy?.();
+    this._events?.destroy?.();
+  }
 
   onResize() {
     if (this._fitsUuid128() !== this._fitsShown) this._struct = true;

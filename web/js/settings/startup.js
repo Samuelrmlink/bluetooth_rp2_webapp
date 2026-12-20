@@ -574,7 +574,8 @@ export function addEntry(entries, kind, name, when = 'wifi') {
 
 export class StartupSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-startup', 2000);
+    super(app, settings, 'sect-startup', 5000);
+    this._errBackoff = 0;
     const wifiOpts = WIFI_DETECT_MODES.map((m) => `<option value="${m.id}">${m.label}</option>`).join('');
     const wgOpts = WG_DETECT_MODES.map((m) => `<option value="${m.id}">${m.label}</option>`).join('');
     const d = makeSection(this.id, 'Startup', `
@@ -698,6 +699,8 @@ export class StartupSection extends PolledSection {
 
   onConnect() {
     this._got = false;
+    this._errBackoff = 0;
+    this.every = 5000;
     this._loadGen += 1;
     this._installed = null;
     this.soon();
@@ -707,6 +710,8 @@ export class StartupSection extends PolledSection {
   onDevice(info) {
     this._info = info;
     this._got = false;
+    this._errBackoff = 0;
+    this.every = 5000;
     this._dirty = false;
     this._status = null;
     this._installed = null;
@@ -1224,10 +1229,25 @@ export class StartupSection extends PolledSection {
   }
 
   async poll() {
-    const st = await this.ws.call('launch.status').catch((e) => ({ error: e.message }));
+    const st = await this.ws.call('launch.status').catch((e) => ({
+      error: e.message,
+      unknownOp: e?.code === 'unknown_op' || e?.code === 'unsupported' || /unknown_op|unknown op/i.test(String(e?.message || '')),
+    }));
     this._sum.textContent = bootSummary(st);
-    if (st.error) return;
+    if (st.error) {
+      if (st.unknownOp) {
+        this.every = Infinity;
+      } else {
+        const steps = [5000, 10000, 30000, 60000];
+        this.every = steps[Math.min(this._errBackoff || 0, steps.length - 1)];
+        this._errBackoff = (this._errBackoff || 0) + 1;
+      }
+      return;
+    }
+    this._errBackoff = 0;
     this._status = st;
+    // Post-boot once done or skipped, stop polling; still refreshes on expand + save/now.
+    this.every = (st.phase === 'done' || st.phase === 'skipped') ? Infinity : 5000;
     if (!this._dirty && !this._got && Array.isArray(st.entries)) {
       const normalized = normalizeStatusEntries(st);
       this._entries = mergeInstalledEntries(normalized, this._installed);

@@ -51,7 +51,10 @@ export function lanUiTargets(st, sysInfo = null, loc = typeof location !== 'unde
 
 export class WifiSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-wifi', 2000);
+    super(app, settings, 'sect-wifi', 15000, {
+      topics: ['wifi.state', 'wifi.scan_done'],
+      interest: ['net'],
+    });
     this.seen = new Map();
     this.saved = [];
     const d = makeSection(this.id, 'WiFi', `
@@ -201,6 +204,7 @@ export class WifiSection extends PolledSection {
       return [k, v];
     }));
     if (!aps.length) this._aps.textContent = st.scanning ? 'scanning…' : 'nothing heard yet — press Scan';
+    this.every = st.scanning ? 4000 : 15000;
 
     this._saved.replaceChildren(...this.saved.flatMap((n) => {
       const k = document.createElement('div');

@@ -19,13 +19,14 @@ export class Bus {
     const offs = [];
     const ws = this._ws;
     const scope = {
-      on(topic, fn) {
+      on(topic, fn, opts = null) {
         let off;
         if (topic.endsWith('*') && topic !== '*') {
           const prefix = topic.slice(0, -1);
-          off = ws.on('*', (m) => { if (m.evt.startsWith(prefix)) fn(m.data, m.evt); });
+          const wsOpts = opts ? { ...opts, topic } : { topic };
+          off = ws.on('*', (m) => { if (m.evt.startsWith(prefix)) fn(m.data, m.evt); }, wsOpts);
         } else {
-          off = ws.on(topic, (d) => fn(d, topic));
+          off = ws.on(topic, (d) => fn(d, topic), opts);
         }
         offs.push(off);
         return off;

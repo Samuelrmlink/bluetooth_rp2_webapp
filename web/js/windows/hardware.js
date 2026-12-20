@@ -15,6 +15,7 @@
 import { adcRows, i2cForm, pinClass, pinTitle, summarise, fmtVolts, fmtCelsius, fmtI2cResults, pioView, pioProgLine } from '../hw.js';
 
 const POLL_MS = 5000;
+const POLL_SLOW_MS = 12000;
 const PIO_COLORS = ['#4fd07f', '#7eb6ff', '#e0b45c', '#d07adf', '#5ec8c8', '#e07a62'];
 
 export class HardwareWindow {
@@ -24,6 +25,7 @@ export class HardwareWindow {
     this.pins = [];
     this.selected = null;
     this._timer = 0;
+    this._hasAdcReadAll = null;
 
     this.caps = undefined;          // io.caps: undefined not asked yet, null not reported
     el.innerHTML = `
@@ -61,10 +63,16 @@ export class HardwareWindow {
     el.querySelector('.hw-i2c-form').addEventListener('submit', (e) => { e.preventDefault(); this.scanI2c(); });
   }
 
+  _pollIntervalMs() {
+    const t = this.ws?.transport;
+    return (t === 'ble' || t === 'serial' || this.ws?._node) ? POLL_SLOW_MS : POLL_MS;
+  }
+
   onShow() {
     this.refresh();
     clearInterval(this._timer);
-    this._timer = setInterval(() => this.refresh(), POLL_MS);
+    this._timer = setInterval(() => this.refresh(), this._pollIntervalMs());
+    this._timer.unref?.();
   }
 
   onHide() {
@@ -72,9 +80,14 @@ export class HardwareWindow {
     this._timer = 0;
   }
 
+  dispose() {
+    this.onHide();
+  }
+
   // Another board, or the same one reflashed: ask again.
   onConnect() {
     this.caps = undefined;
+    this._hasAdcReadAll = null;
     if (this._timer) this.refresh();
   }
 
@@ -237,8 +250,29 @@ export class HardwareWindow {
   }
 
   async refreshAdc() {
+    const rows = adcRows(this.caps);
+    let batchMap = null;
+    if (this._hasAdcReadAll !== false && rows.some((c) => !c.reserved)) {
+      try {
+        const res = await this.ws.call('adc.read_all', {});
+        const list = Array.isArray(res) ? res : (res?.channels || res?.readings || null);
+        if (Array.isArray(list)) {
+          batchMap = new Map();
+          for (const item of list) {
+            if (!item || typeof item !== 'object') continue;
+            const ch = item.channel ?? item.ch;
+            if (ch != null) batchMap.set(Number(ch), item);
+          }
+          this._hasAdcReadAll = true;
+        }
+      } catch (e) {
+        if (e?.code === 'unknown_op' || e?.code === 'unsupported' || /unknown_op|unknown op/i.test(String(e?.message || ''))) {
+          this._hasAdcReadAll = false;
+        }
+      }
+    }
     const frag = document.createDocumentFragment();
-    for (const c of adcRows(this.caps)) {
+    for (const c of rows) {
       const k = document.createElement('div');
       k.className = 'k';
       k.textContent = c.name;
@@ -250,8 +284,12 @@ export class HardwareWindow {
         v.textContent = `reserved: ${c.reserved}`;
       } else {
         try {
-          const r = await this.ws.call('adc.read', { channel: c.ch });
-          v.textContent = c.temp ? `${fmtCelsius(r.celsius)}   ${fmtVolts(r.volts)}` : `${fmtVolts(r.volts)}   raw ${r.raw}`;
+          const r = batchMap?.get(Number(c.ch)) || await this.ws.call('adc.read', { channel: c.ch });
+          if (r?.error) {
+            v.textContent = String(r.error);
+          } else {
+            v.textContent = c.temp ? `${fmtCelsius(r.celsius)}   ${fmtVolts(r.volts)}` : `${fmtVolts(r.volts)}   raw ${r.raw}`;
+          }
         } catch (e) {
           v.textContent = e.message;
         }

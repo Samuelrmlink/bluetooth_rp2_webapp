@@ -432,11 +432,31 @@ test('PeerHost: loads peer PEX UIs & extensions via peer SMP fs_mgmt, scopes Pee
     assert.equal(globalThis.window.__btgwPeerBridge('BoardB'), null);
     fakeApp.hostedMode = true;
 
-    // Drop BoardB -> unloads extensions, disposes uiHost, clears peer:BoardB cache, removes all windows
+    // Verify no periodic mdns.browse RPC was sent on startup (firmware browses continuously)
+    assert.equal(sentFrames.some((f) => f.op === 'mdns.browse'), false, 'must not call mdns.browse on startup');
+
+    // Verify PeerSession created a DeviceHost that registers peer Anker devices under "<Device> [<Peer>]"
+    assert.ok(rowB.session.deviceHost, 'PeerSession has its own DeviceHost');
+    rowB.session.deviceHost._onEvent('profile.anker.telemetry', {
+      full: true,
+      seq: 1,
+      addr: 'E8:EE:CC:B6:89:7E',
+      product_code: 'A1761',
+      model_name: 'SOLIX C1000',
+      soc: 88,
+    });
+    const peerAnkerId = 'anker-pps.controls@E8EECCB6897E@BoardB';
+    assert.ok(windows.has(peerAnkerId), 'peer Anker window registered with 3-part id');
+    assert.equal(addedMeta.get(peerAnkerId).group, 'C1000 [BoardB]');
+    assert.equal(addedMeta.get(peerAnkerId).title, 'C1000 · Controls [BoardB]');
+
+    // Drop BoardB -> unloads extensions, disposes uiHost & deviceHost, clears peer:BoardB cache, removes all windows
     host._drop('BoardB', rowB);
     assert.equal(dashUnreg, 1);
     assert.equal(extUnreg, 1);
     assert.equal(rowB.session.uiHost, null);
+    assert.equal(rowB.session.deviceHost, null);
+    assert.ok(!windows.has(peerAnkerId), 'peer Anker window removed on drop');
     assert.ok(!windows.has('dash@BoardB'));
     assert.ok(!windows.has('extwin@BoardB'));
     assert.ok(!windows.has('editor@BoardB'));

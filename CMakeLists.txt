@@ -52,8 +52,12 @@ elseif(_btgw_board_sym STREQUAL "PICO2")
     set(_btgw_pico_board pico2)
 elseif(_btgw_board_sym STREQUAL "WAVESHARE_RP2350B_PLUS_W")
     set(_btgw_pico_board waveshare_rp2350b_plus_w)
+elseif(_btgw_board_sym STREQUAL "FRUIT_JAM")
+    set(_btgw_pico_board adafruit_fruit_jam)
 elseif(_btgw_board_sym STREQUAL "PICO_W")
     set(_btgw_pico_board pico_w)
+elseif(_btgw_board_sym STREQUAL "FEATHER_RP2040_USBH")
+    set(_btgw_pico_board adafruit_feather_rp2040_usb_host)
 elseif(_btgw_board_sym STREQUAL "ESP32_C5")
     message(FATAL_ERROR "CONFIG_BOARD_ESP32_C5 is the esp32c5/ IDF project, not this Pico build")
 elseif(_btgw_board_sym STREQUAL "")
@@ -92,6 +96,7 @@ endforeach()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_LIST_DIR}/Kconfig
     ${CMAKE_CURRENT_LIST_DIR}/src/radio/Kconfig
+    ${CMAKE_CURRENT_LIST_DIR}/src/usb/Kconfig
     ${CMAKE_CURRENT_LIST_DIR}/src/can/Kconfig
     ${CMAKE_CURRENT_LIST_DIR}/src/net/Kconfig
     ${CMAKE_CURRENT_LIST_DIR}/src/bt/Kconfig
@@ -103,6 +108,10 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_LIST_DIR}/src/pex/Kconfig
     ${APP_DEFCONFIG})
 
+if(CONFIG_BOARD_FEATHER_RP2040_USBH AND CONFIG_RADIO_CYW43)
+    set(PICO_CYW43_SUPPORTED 1)
+endif()
+
 pico_sdk_init()
 if(CONFIG_OTA AND PICO_RP2040)
     message(FATAL_ERROR "CONFIG_OTA is the RP2350 boot ROM. Pico W images leave it off.")
@@ -113,11 +122,14 @@ endif()
 if(CONFIG_OTA_RP2040 AND NOT PICO_RP2040)
     message(FATAL_ERROR "CONFIG_OTA_RP2040 is the RP2040 second-stage slot pair")
 endif()
-if(PICO_RP2040 AND NOT CONFIG_BOARD_PICO_W)
-    message(FATAL_ERROR "RP2040 toolchain but CONFIG_BOARD_PICO_W is off")
+if(PICO_RP2040 AND NOT (CONFIG_BOARD_PICO_W OR CONFIG_BOARD_FEATHER_RP2040_USBH))
+    message(FATAL_ERROR "RP2040 toolchain but no RP2040 board (CONFIG_BOARD_PICO_W / CONFIG_BOARD_FEATHER_RP2040_USBH) is on")
 endif()
-if(PICO_RP2350 AND NOT (CONFIG_BOARD_PICO2_W OR CONFIG_BOARD_PICO2 OR CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W))
-    message(FATAL_ERROR "RP2350 toolchain but no RP2350 board (CONFIG_BOARD_PICO2_W / CONFIG_BOARD_PICO2 / CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W) is on")
+if(PICO_RP2350 AND NOT (CONFIG_BOARD_PICO2_W OR CONFIG_BOARD_PICO2 OR CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W OR CONFIG_BOARD_FRUIT_JAM))
+    message(FATAL_ERROR "RP2350 toolchain but no RP2350 board (CONFIG_BOARD_PICO2_W / CONFIG_BOARD_PICO2 / CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W / CONFIG_BOARD_FRUIT_JAM) is on")
+endif()
+if(PICO_RISCV AND CONFIG_USBH_BACKEND_PIO)
+    message(FATAL_ERROR "CONFIG_USBH_BACKEND_PIO requires ARM cores (not PICO_RISCV)")
 endif()
 
 add_executable(btgw
@@ -125,6 +137,7 @@ add_executable(btgw
     src/api/api.c
     src/api/json_escape.c
     src/api/ops.c
+    src/api/topic_mask.c
     src/fs/fs.c
     src/fs/fs_batch.c
     src/fs/fs_job.c
@@ -194,9 +207,32 @@ if(CONFIG_RADIO_CYW43)
     set_source_files_properties(
         ${PICO_SDK_PATH}/src/rp2_common/pico_cyw43_driver/cyw43_bus_pio_spi.c
         PROPERTIES HEADER_FILE_ONLY TRUE)
+    if(CONFIG_RADIO_CYW43_CUSTOM_PINS)
+        target_compile_definitions(btgw PRIVATE
+            CYW43_DEFAULT_PIN_WL_REG_ON=${CONFIG_RADIO_CYW43_PIN_REG_ON}
+            CYW43_DEFAULT_PIN_WL_CS=${CONFIG_RADIO_CYW43_PIN_CS}
+            CYW43_DEFAULT_PIN_WL_CLOCK=${CONFIG_RADIO_CYW43_PIN_CLK}
+            CYW43_DEFAULT_PIN_WL_DATA_OUT=${CONFIG_RADIO_CYW43_PIN_DAT}
+            CYW43_DEFAULT_PIN_WL_DATA_IN=${CONFIG_RADIO_CYW43_PIN_DAT}
+            CYW43_DEFAULT_PIN_WL_HOST_WAKE=${CONFIG_RADIO_CYW43_PIN_DAT}
+            CYW43_WL_GPIO_LED_PIN=0)
+    endif()
+    if(CONFIG_RADIO_CYW43_PIO_CLKDIV GREATER 0)
+        target_compile_definitions(btgw PRIVATE CYW43_PIO_CLOCK_DIV_INT=${CONFIG_RADIO_CYW43_PIO_CLKDIV})
+    elseif(CONFIG_USBH_BACKEND_PIO)
+        if(CONFIG_USBH_PIO_SYSCLK_KHZ GREATER_EQUAL 200000)
+            target_compile_definitions(btgw PRIVATE CYW43_PIO_CLOCK_DIV_INT=4)
+        else()
+            target_compile_definitions(btgw PRIVATE CYW43_PIO_CLOCK_DIV_INT=2)
+        endif()
+    endif()
 else()
     target_sources(btgw PRIVATE src/net/lwip_sys_arch.c)
     target_link_libraries(btgw pico_lwip_arch)
+endif()
+if(CONFIG_RADIO_ESP_C6)
+    target_sources(btgw PRIVATE src/net/esp_c6_spi.c)
+    set_property(SOURCE src/net/esp_c6_spi.c APPEND PROPERTY COMPILE_OPTIONS -Os)
 endif()
 if(CONFIG_NET_HTTP_SERVER)
     target_sources(btgw PRIVATE src/net/http.c src/net/ws.c src/net/peer_proxy.c
@@ -206,7 +242,18 @@ target_link_options(btgw PRIVATE -Wl,--wrap=panic)
 
 if(CONFIG_BT_LE)
     target_sources(btgw PRIVATE src/bt/bt.c src/bt/registry.c src/bt/le/central.c src/bt/le/gattdb.c src/bt/le/bond.c src/bt/le/gattserver.c)
-    target_link_libraries(btgw pico_btstack_ble pico_btstack_cyw43 pico_btstack_flash_bank)
+    if(CONFIG_RADIO_CYW43)
+        target_link_libraries(btgw pico_btstack_ble pico_btstack_cyw43 pico_btstack_flash_bank)
+    elseif(CONFIG_RADIO_ESP_C6)
+        target_sources(btgw PRIVATE
+            src/bt/bt_transport_esp.c
+            ${PICO_SDK_PATH}/lib/btstack/platform/embedded/btstack_run_loop_embedded.c)
+        set_property(SOURCE
+            src/bt/bt_transport_esp.c
+            ${PICO_SDK_PATH}/lib/btstack/platform/embedded/btstack_run_loop_embedded.c
+            APPEND PROPERTY COMPILE_OPTIONS -Os)
+        target_link_libraries(btgw pico_btstack_ble pico_btstack_flash_bank)
+    endif()
 endif()
 if(CONFIG_BT_CLASSIC)
     # RFCOMM and SDP only. pico_btstack_classic also compiles A2DP, AVRCP,
@@ -334,6 +381,7 @@ if(CONFIG_SD)
             src/util/crashlog.c
             src/util/crashlog_ops.c
             src/sd/sd_crash.c)
+        target_link_libraries(btgw hardware_exception)
         set_property(SOURCE src/util/crashlog.c src/util/crashlog_ops.c src/sd/sd_crash.c
             APPEND PROPERTY COMPILE_OPTIONS -Os)
     endif()
@@ -383,7 +431,17 @@ elseif(CONFIG_NET_HTTP_CLIENT)
 endif()
 
 if(CONFIG_NET_WIFI)
-    target_sources(btgw PRIVATE src/net/wifi.c src/net/wifi_ops.c)
+    if(CONFIG_RADIO_ESP_C6)
+        target_sources(btgw PRIVATE src/net/wifi_esp.c src/net/wifi_ops.c)
+        set_property(SOURCE src/net/wifi_esp.c APPEND PROPERTY COMPILE_OPTIONS -Os)
+    else()
+        target_sources(btgw PRIVATE src/net/wifi.c src/net/wifi_ops.c)
+    endif()
+    if(NOT CONFIG_BT_LE)
+        set_property(SOURCE src/net/wifi_ops.c APPEND PROPERTY COMPILE_OPTIONS
+                     "-include" "stdint.h"
+                     "-include" "${CMAKE_CURRENT_LIST_DIR}/src/bt/bt.h")
+    endif()
 endif()
 # Wall-clock time (sys.time, TLS dates). sntp_time.c is always built: with
 # SNTP off it just reports "no time".
@@ -448,12 +506,86 @@ if(CONFIG_NET_WIREGUARD)
         PROPERTIES COMPILE_OPTIONS "-include;lwip/opt.h")
 endif()
 
+target_sources(btgw PRIVATE src/usb/usb_role.c)
 if(CONFIG_NET_USB_NCM)
     target_sources(btgw PRIVATE src/net/usb_ncm.c)
 endif()
-if(CONFIG_NET_USB_NCM OR CONFIG_SERIAL_USB_CDC)
+if(CONFIG_USB_DEVICE)
     target_sources(btgw PRIVATE src/usb/usb_descriptors.c)
     target_link_libraries(btgw tinyusb_device tinyusb_board)
+endif()
+if(CONFIG_USBH)
+    # Build-time patch TinyUSB's usbh.c and hub.c (stale hub-port ghost cleanup,
+    # per-port hub re-enumeration, full device descriptor cache) without
+    # modifying the SDK tree.
+    set(_usbh_btgw ${CMAKE_CURRENT_BINARY_DIR}/usbh_btgw.c)
+    set(_hub_btgw  ${CMAKE_CURRENT_BINARY_DIR}/hub_btgw.c)
+    add_custom_command(
+        OUTPUT ${_usbh_btgw}
+        COMMAND ${CMAKE_COMMAND} -E copy ${PICO_TINYUSB_PATH}/src/host/usbh.c ${_usbh_btgw}
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/src/usb/patch_tinyusb.py usbh ${_usbh_btgw}
+        DEPENDS ${PICO_TINYUSB_PATH}/src/host/usbh.c ${CMAKE_CURRENT_LIST_DIR}/src/usb/patch_tinyusb.py
+        VERBATIM)
+    add_custom_command(
+        OUTPUT ${_hub_btgw}
+        COMMAND ${CMAKE_COMMAND} -E copy ${PICO_TINYUSB_PATH}/src/host/hub.c ${_hub_btgw}
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/src/usb/patch_tinyusb.py hub ${_hub_btgw}
+        DEPENDS ${PICO_TINYUSB_PATH}/src/host/hub.c ${CMAKE_CURRENT_LIST_DIR}/src/usb/patch_tinyusb.py
+        VERBATIM)
+    set_source_files_properties(
+        ${_usbh_btgw}
+        ${_hub_btgw}
+        PROPERTIES INCLUDE_DIRECTORIES "${PICO_TINYUSB_PATH}/src/host")
+    set_source_files_properties(
+        ${PICO_TINYUSB_PATH}/src/host/usbh.c
+        ${PICO_TINYUSB_PATH}/src/host/hub.c
+        ${PICO_TINYUSB_PATH}/hw/bsp/rp2040/family.c
+        PROPERTIES HEADER_FILE_ONLY TRUE)
+    set(_usbh_srcs
+        src/usb/usbh_core.c
+        src/usb/usb_ops.c
+        ${_usbh_btgw}
+        ${_hub_btgw})
+    target_link_libraries(btgw tinyusb_host tinyusb_board)
+    if(CONFIG_USBH_BACKEND_NATIVE)
+        list(APPEND _usbh_srcs
+            src/usb/usbh_tusb_bridge.c
+            src/usb/usbh_backend_native.c)
+    elseif(CONFIG_USBH_BACKEND_MAX3421)
+        list(APPEND _usbh_srcs
+            src/usb/usbh_tusb_bridge.c
+            src/usb/usbh_backend_max3421.c
+            ${PICO_TINYUSB_PATH}/src/portable/analog/max3421/hcd_max3421.c)
+    elseif(CONFIG_USBH_BACKEND_PIO)
+        add_subdirectory(third_party/Pico-PIO-USB)
+        math(EXPR _pio_usb_dev_cnt "${CONFIG_USBH_MAX_DEVICES} + 1 + ${CONFIG_USBH_MAX_HUBS}")
+        list(APPEND _usbh_srcs
+            src/usb/usbh_backend_pio.c
+            src/usb/usbh_pio_flashsafe.c
+            src/usb/usbh_pio_ramfuncs.c
+            ${PICO_TINYUSB_PATH}/src/portable/raspberrypi/pio_usb/hcd_pio_usb.c)
+        target_link_libraries(btgw pico_pio_usb pico_multicore hardware_clocks hardware_timer)
+        target_compile_definitions(btgw PRIVATE
+            PIO_USB_USE_TINYUSB=1
+            PIO_USB_DEVICE_CNT=${_pio_usb_dev_cnt}
+            APP_SYS_CLOCK_KHZ=${CONFIG_USBH_PIO_SYSCLK_KHZ}
+            PICO_MEM_IN_RAM=1)
+        if(PICO_RP2040)
+            target_compile_definitions(btgw PRIVATE PIO_USB_EP_POOL_CNT=20)
+        endif()
+        target_link_options(btgw PRIVATE
+            "LINKER:--wrap=calc_usb_crc16"
+            "LINKER:--wrap=tu_fifo_write")
+        include(CheckCCompilerFlag)
+        check_c_compiler_flag(-fno-optimize-crc BTGW_CC_HAS_NO_OPTIMIZE_CRC)
+        if(BTGW_CC_HAS_NO_OPTIMIZE_CRC)
+            set_property(SOURCE src/usb/usbh_pio_ramfuncs.c
+                APPEND PROPERTY COMPILE_OPTIONS -fno-optimize-crc)
+        endif()
+    endif()
+    target_sources(btgw PRIVATE ${_usbh_srcs})
+    set_property(SOURCE ${_usbh_srcs} APPEND PROPERTY COMPILE_OPTIONS -Os)
+    set_property(SOURCE src/usb/usb_role.c APPEND PROPERTY COMPILE_OPTIONS -Os)
 endif()
 if(CONFIG_SERIAL_USB_CDC OR CONFIG_SERIAL_UART)
     target_sources(btgw PRIVATE src/net/serial_link.c)
@@ -578,6 +710,9 @@ if(CONFIG_PEX)
     if(CONFIG_BT_CLASSIC)
         list(APPEND _pex_groups classic)
     endif()
+    if(CONFIG_PEX_USB)
+        list(APPEND _pex_groups usb)
+    endif()
     pex_runtime_add(btgw GROUPS ${_pex_groups} NO_PICO_PORT SIG_UECC)
     target_sources(btgw PRIVATE ${CMAKE_CURRENT_LIST_DIR}/pex/runtime/port/pico/pex_port_pico.c
         src/pex/pex_gw.c src/pex/pex_gw_sys.c src/pex/pex_gw_bus.c src/pex/pex_gw_fs.c src/pex/pex_gw_xip.c
@@ -598,6 +733,10 @@ if(CONFIG_PEX)
     endif()
     if(CONFIG_BT_CLASSIC)
         target_sources(btgw PRIVATE src/pex/pex_gw_classic.c)
+    endif()
+    if(CONFIG_PEX_USB)
+        target_sources(btgw PRIVATE src/pex/pex_gw_usb.c)
+        set_property(SOURCE src/pex/pex_gw_usb.c APPEND PROPERTY COMPILE_OPTIONS -Os)
     endif()
     if(NOT CONFIG_LUA_ENABLE)
         target_sources(btgw PRIVATE src/lua/lfile_path.c)
@@ -694,29 +833,24 @@ set(BTGW_PICOW_NOHTTP_FILE_KB 64)
 # and would then stop hardware_flash writing past the cap. The override file
 # must be named pico_flash_region.ld; the Pico W script is copied to that name.
 if(PICO_RP2040)
-    math(EXPR _picow_http_sum "${BTGW_PICOW_HTTP_FS_KB} + ${BTGW_PICOW_HTTP_PEX_KB}")
-    math(EXPR _picow_nohttp_sum "${BTGW_PICOW_NOHTTP_FS_KB} + ${BTGW_PICOW_NOHTTP_PEX_KB}")
-    math(EXPR _picow_total "${BTGW_PICOW_FW_KB} + ${BTGW_PICOW_REGION_KB} + ${BTGW_PICOW_BT_KB}")
-    if(NOT _picow_http_sum EQUAL BTGW_PICOW_REGION_KB)
-        message(FATAL_ERROR "Pico W HTTP flash split does not add up")
-    endif()
-    if(NOT _picow_nohttp_sum EQUAL BTGW_PICOW_REGION_KB)
-        message(FATAL_ERROR "Pico W headless flash split does not add up")
-    endif()
-    if(NOT _picow_total EQUAL 2048)
-        message(FATAL_ERROR "Pico W flash map is not 2 MB")
-    endif()
-    math(EXPR _picow_off "${BTGW_PICOW_FW_KB} * 1024")
-    math(EXPR _picow_tail "${BTGW_PICOW_BT_KB} * 1024")
-    math(EXPR _picow_region "${BTGW_PICOW_REGION_KB} * 1024")
-    if(CONFIG_NET_HTTP_SERVER)
-        math(EXPR _picow_pex "${BTGW_PICOW_HTTP_PEX_KB} * 1024")
-        math(EXPR _picow_file "${BTGW_PICOW_HTTP_FILE_KB} * 1024")
-    else()
-        math(EXPR _picow_pex "${BTGW_PICOW_NOHTTP_PEX_KB} * 1024")
-        math(EXPR _picow_file "${BTGW_PICOW_NOHTTP_FILE_KB} * 1024")
-    endif()
-    if(CONFIG_OTA_RP2040)
+    if(CONFIG_BOARD_FEATHER_RP2040_USBH)
+        # Adafruit Feather RP2040 USB Host (8 MB flash):
+        # 1024 KiB firmware | 6640 KiB LittleFS | 512 KiB PEX | 16 KiB BT tail
+        target_compile_options(btgw PRIVATE -Os)
+        target_compile_definitions(btgw PRIVATE
+            FS_FLASH_OFF=1048576
+            FS_BT_TAIL=16384
+            FS_REGION_SIZE=7323648
+            FS_PEX_SIZE=524288
+            FS_FILE_MAX=1048576)
+        file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/feather_usbh_link)
+        configure_file(${CMAKE_CURRENT_LIST_DIR}/linker/pico_w_flash_region.ld
+            ${CMAKE_BINARY_DIR}/feather_usbh_link/pico_flash_region.ld COPYONLY)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            ${CMAKE_CURRENT_LIST_DIR}/linker/pico_w_flash_region.ld)
+        pico_add_linker_script_override_path(btgw ${CMAKE_BINARY_DIR}/feather_usbh_link
+            FILES pico_flash_region.ld)
+    elseif(CONFIG_OTA_RP2040)
         # One map for this symbol. Numbers are read from src/ota/rp2040_map.h
         # so the linker, the bootloader, and the packer cannot drift.
         file(READ "${CMAKE_CURRENT_LIST_DIR}/src/ota/rp2040_map.h" _rp2040_map)
@@ -778,6 +912,28 @@ if(PICO_RP2040)
         pico_add_extra_outputs(btgw_boot)
         add_dependencies(btgw btgw_boot)
     else()
+        math(EXPR _picow_http_sum "${BTGW_PICOW_HTTP_FS_KB} + ${BTGW_PICOW_HTTP_PEX_KB}")
+        math(EXPR _picow_nohttp_sum "${BTGW_PICOW_NOHTTP_FS_KB} + ${BTGW_PICOW_NOHTTP_PEX_KB}")
+        math(EXPR _picow_total "${BTGW_PICOW_FW_KB} + ${BTGW_PICOW_REGION_KB} + ${BTGW_PICOW_BT_KB}")
+        if(NOT _picow_http_sum EQUAL BTGW_PICOW_REGION_KB)
+            message(FATAL_ERROR "Pico W HTTP flash split does not add up")
+        endif()
+        if(NOT _picow_nohttp_sum EQUAL BTGW_PICOW_REGION_KB)
+            message(FATAL_ERROR "Pico W headless flash split does not add up")
+        endif()
+        if(NOT _picow_total EQUAL 2048)
+            message(FATAL_ERROR "Pico W flash map is not 2 MB")
+        endif()
+        math(EXPR _picow_off "${BTGW_PICOW_FW_KB} * 1024")
+        math(EXPR _picow_tail "${BTGW_PICOW_BT_KB} * 1024")
+        math(EXPR _picow_region "${BTGW_PICOW_REGION_KB} * 1024")
+        if(CONFIG_NET_HTTP_SERVER)
+            math(EXPR _picow_pex "${BTGW_PICOW_HTTP_PEX_KB} * 1024")
+            math(EXPR _picow_file "${BTGW_PICOW_HTTP_FILE_KB} * 1024")
+        else()
+            math(EXPR _picow_pex "${BTGW_PICOW_NOHTTP_PEX_KB} * 1024")
+            math(EXPR _picow_file "${BTGW_PICOW_NOHTTP_FILE_KB} * 1024")
+        endif()
         target_compile_definitions(btgw PRIVATE
             FS_FLASH_OFF=${_picow_off}
             FS_BT_TAIL=${_picow_tail}
@@ -793,6 +949,16 @@ if(PICO_RP2040)
             FILES pico_flash_region.ld)
     endif()
 else()
+    if(CONFIG_BOARD_FRUIT_JAM)
+        # Adafruit Fruit Jam (16 MB flash):
+        # 2048 KiB firmware/slots | 13296 KiB LittleFS | 1024 KiB PEX | 16 KiB BT tail
+        target_compile_definitions(btgw PRIVATE
+            FS_FLASH_OFF=2097152
+            FS_BT_TAIL=16384
+            FS_REGION_SIZE=14663680
+            FS_PEX_SIZE=1048576
+            FS_FILE_MAX=2097152)
+    endif()
     pico_add_linker_script_override_path(btgw ${CMAKE_CURRENT_LIST_DIR}/linker
         FILES pico_flash_region.ld)
 endif()
@@ -818,3 +984,10 @@ if(CONFIG_SD)
 endif()
 
 pico_add_extra_outputs(btgw)
+
+if(CONFIG_USBH_BACKEND_PIO)
+    add_custom_command(TARGET btgw POST_BUILD
+        COMMAND bash ${CMAKE_CURRENT_LIST_DIR}/tools/ram_closure_check.sh $<TARGET_FILE:btgw>
+        COMMENT "Checking PIO-USB RAM SOF/park closure"
+        VERBATIM)
+endif()

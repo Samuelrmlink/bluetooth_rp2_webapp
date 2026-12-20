@@ -59,4 +59,9 @@ int fs_close_write(fs_wr_t *f, bool abort);
  * upload (RDWR|CREAT, TRUNC when trunc). Returns n, or a negative lfs error. */
 int fs_write_at(const char *path, uint32_t off, const void *src, uint32_t n, int trunc, uint32_t *size_out);
 
+/* Watch hook invoked after LittleFS mutations ("write", "delete", "rename")
+ * with fs_lock() released. */
+typedef void (*fs_watch_fn)(const char *path, const char *op);
+void fs_on_watch(fs_watch_fn fn);
+
 #endif

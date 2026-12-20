@@ -3,7 +3,7 @@ menu "Networking"
 config NET_WIFI
     bool "Wi-Fi"
     default y
-    depends on RADIO_CYW43
+    depends on RADIO_CYW43 || RADIO_ESP_C6
     help
       Compiles src/net/wifi.c, the /api/wifi routes, and the credential
       store. The station and the SoftAP are the two options below. A board

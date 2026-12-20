@@ -1005,6 +1005,19 @@ static int bench_json(char *buf, size_t cap) {
                     (unsigned long)s_bench.busy_max_us, s_bench.error);
 }
 
+void sd_bench_get(struct sd_bench_status *out) {
+    if (!out) { return; }
+    sdw_lock();
+    uint64_t bytes = (uint64_t)s_bench.mb * 1000000u;
+    out->state = s_bench.state;
+    out->mb = s_bench.mb;
+    out->done_kb = s_bench.done_kb;
+    out->write_kbps = (uint32_t)(s_bench.write_us ? bytes * 1000u / s_bench.write_us : 0);
+    out->read_kbps = (uint32_t)(s_bench.read_us ? bytes * 1000u / s_bench.read_us : 0);
+    snprintf(out->error, sizeof(out->error), "%s", s_bench.error);
+    sdw_unlock();
+}
+
 static void run_rename(struct xfer *t) {
     if (!t->path[0] || !t->path2[0]) {
         finish(t, SDX_FAIL, 400, 0, "bad path");

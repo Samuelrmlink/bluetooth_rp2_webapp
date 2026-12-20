@@ -16,12 +16,15 @@
  */
 #include <stdio.h>
 
+#include "autoconf.h"
 #include "pico/stdlib.h"
 #include "hardware/watchdog.h"
+#if CONFIG_USBH_BACKEND_PIO
+#include "hardware/clocks.h"
+#endif
 #include "api/api.h"
 #include "ota/ota_slot.h"     /* ota_reboot, for sys.reboot */
 
-#include "autoconf.h"
 #if CONFIG_RADIO_CYW43
 #include "pico/cyw43_arch.h"
 #else
@@ -38,9 +41,7 @@
 #include "net/peer_fwd.h"
 #include "net/usb_ncm.h"
 #include "net/serial_link.h"
-#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
-#include "tusb.h"
-#endif
+#include "usb/usb_role.h"
 #include "net/mdns.h"
 #include "net/net_log.h"
 #include "net/ping.h"
@@ -71,12 +72,19 @@
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"
 #endif
+#if CONFIG_RADIO_ESP_C6
+#include "net/esp_c6_spi.h"
+#endif
 #if CONFIG_OTA || CONFIG_OTA_RP2040
 #include "ota/smp.h"
 #endif
 #if CONFIG_BT_LE
 #include "bt/bt.h"
 #include "bt/le/central.h"
+#if CONFIG_RADIO_ESP_C6
+extern bool bt_transport_esp_init(void);
+extern void bt_transport_esp_poll(void);
+#endif
 #if CONFIG_BT_CLASSIC
 #include "bt/classic/spp.h"
 #endif
@@ -100,11 +108,7 @@ bool boot_after_watchdog;
 bool btgw_usb_started;
 
 void btgw_boot_service(void) {
-#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
-    if (btgw_usb_started) {
-        tud_task();
-    }
-#endif
+    usb_device_poll();
     watchdog_update();
 }
 
@@ -114,6 +118,11 @@ int main(void) {
      * startup path turns them back on. USB and the radio then sit until the
      * watchdog fires. */
     __asm volatile("cpsie i" ::: "memory");
+#if CONFIG_USBH_BACKEND_PIO
+    /* Pico-PIO-USB requires a multiple of 12 MHz sysclk before anything
+     * initializes USB or PIO clocks. */
+    set_sys_clock_khz(CONFIG_USBH_PIO_SYSCLK_KHZ, true);
+#endif
     crumb_boot();
     stackmark_paint();
     stdio_init_all();
@@ -145,22 +154,9 @@ int main(void) {
         printf("main: REBOOTED BY WATCHDOG -- the previous boot's loop stopped running\n");
     }
 
-#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
-    /* Before LittleFS and the radio. Those two run with the watchdog already
-     * armed, and USB used to start only after both. A reset in that window
-     * never enables the pull-up, so a plugged-in board looks absent. */
-#if CONFIG_NET_USB_NCM
-    usb_ncm_ensure_mac();
-#endif
-    tud_init(0);
-    btgw_usb_started = true;
-    /* Let the host finish enumeration before the filesystem erase stalls
-     * tud_task() for a sector time. */
-    absolute_time_t usb_up = make_timeout_time_ms(400);
-    while (!time_reached(usb_up)) {
-        btgw_boot_service();
-    }
-#endif
+    /* Bring up USB Device early (before LittleFS / radio) with warm-reset
+     * 150 ms SE0 pulse so the PC sees a fresh enumeration immediately. */
+    usb_device_init();
 
     /* Nothing here is fatal. A board with a corrupt filesystem should still
      * come up far enough to be talked to and fixed, so every failure is a log
@@ -236,6 +232,25 @@ int main(void) {
      * what those interfaces register. The serial formula is not written. */
     gw_lan_init();
 
+#if CONFIG_RADIO_ESP_C6
+    /* ESP32-C6 SPI1 RF co-processor (Wi-Fi 6 L2 + BLE 5.3 HCI H4). Runs after
+     * lwip_init() and mdns_start() so netifs w0/w1 and BTstack register cleanly. */
+    if (!esp_c6_spi_init()) {
+        printf("c6: SPI init failed -- no Wi-Fi and no Bluetooth this boot\n");
+    } else {
+#if CONFIG_BT_LE
+        if (bt_transport_esp_init()) {
+            bt_init();
+        }
+#endif
+#if CONFIG_NET_WIFI
+        if (!wifi_init()) {
+            printf("wifi: unavailable, continuing over USB-NCM only\n");
+        }
+#endif
+    }
+#endif
+
 #if CONFIG_NET_USB_NCM
     /* tud_init() already ran, before the filesystem. The netif waits until
      * lwIP exists. tud_task() is pumped from the loop below, never from an IRQ. */
@@ -276,6 +291,9 @@ int main(void) {
      * eth_init(): on SPI the card may share the W5500's bus. */
     sd_init();
 #endif
+    /* Bring up USB Host after cyw43/eth/sd so PIO blocks, DMA channels, and
+     * shared spibus instances are settled cleanly. */
+    usb_init();
 #if CONFIG_NET_HTTP_SERVER
     http_server_start();
 #endif
@@ -328,10 +346,8 @@ int main(void) {
             for (;;) { __asm volatile("wfi"); }
 #endif
         }
-#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
         crumb(CRUMB_LOOP_USB);
-        tud_task();
-#endif
+        usb_poll();
 #if CONFIG_NET_USB_NCM
         usb_ncm_poll();
         usb_ncm_recover_tick();
@@ -379,6 +395,9 @@ int main(void) {
         wifi_poll();
 #elif CONFIG_RADIO_CYW43
         cyw43_arch_poll();
+#elif CONFIG_RADIO_ESP_C6
+        esp_c6_spi_poll();
+        sys_check_timeouts();
 #else
         sys_check_timeouts();
 #endif
@@ -388,6 +407,9 @@ int main(void) {
         launch_poll();
 #if CONFIG_BT_LE
         crumb(CRUMB_LOOP_BT);
+#if CONFIG_RADIO_ESP_C6
+        bt_transport_esp_poll();
+#endif
         bt_power_on_tick();   /* deferred controller power-on; staggers BT behind WiFi at boot */
         le_central_tick();
 #if CONFIG_BT_CLASSIC

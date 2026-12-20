@@ -1,0 +1,446 @@
+/*
+ * Standalone host C unit tests for meter_log.c (.mlog/.mpd binary logging,
+ * 4 KiB buffering, sync + async PEX_EPENDING FS state machine, O(1) seek +
+ * binary-search time-range decimated queries, cursor pagination, <= 1200 B
+ * frame sizing, RAM ring wraparound, and quota rotation).
+ *
+ * Build & run:
+ *   cc -Wall -Wextra -Werror -Ipex/modules/drivers/usb_meter \
+ *      pex/modules/drivers/usb_meter/meter_log.c \
+ *      pex/modules/drivers/usb_meter/host_test_log.c -o /tmp/test_log && /tmp/test_log
+ */
+#include "meter_log.h"
+
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ---- Test host POSIX FS backend (supports both sync and simulated async) - */
+#define MAX_HOST_FDS 16
+
+static FILE *s_fds[MAX_HOST_FDS];
+static uint32_t s_now_ms = 1000u;
+static int64_t  s_unix_s = 1750000000LL;
+static int      s_async_mode = 0;
+static size_t   s_max_write_chunk = 4096u; /* test partial writes when < 4096 */
+
+typedef struct {
+    int           active;
+    meter_fs_cb_t cb;
+    void         *arg;
+    int           rc;
+} deferred_cb_t;
+
+static deferred_cb_t s_deferred[64];
+static int s_def_head = 0, s_def_tail = 0;
+
+static void defer_push(meter_fs_cb_t cb, void *arg, int rc) {
+    int next = (s_def_tail + 1) % 64;
+    assert(next != s_def_head);
+    s_deferred[s_def_tail].active = 1;
+    s_deferred[s_def_tail].cb = cb;
+    s_deferred[s_def_tail].arg = arg;
+    s_deferred[s_def_tail].rc = rc;
+    s_def_tail = next;
+}
+
+static void pump_deferred(void) {
+    int guard = 0;
+    while (s_def_head != s_def_tail && guard++ < 512) {
+        deferred_cb_t d = s_deferred[s_def_head];
+        s_def_head = (s_def_head + 1) % 64;
+        if (d.active && d.cb) { d.cb(d.arg, d.rc); }
+    }
+}
+
+static int host_media(meter_fs_media_t *out) {
+    out->sd_ok = 1;
+    out->sd_free = 1024ull * 1024ull * 1024ull;
+    out->sd_total = 4096ull * 1024ull * 1024ull;
+    return 0;
+}
+
+static int host_open(const char *path, int mode, meter_fs_cb_t cb, void *arg) {
+    int fd = -1;
+    for (int i = 0; i < MAX_HOST_FDS; i++) {
+        if (!s_fds[i]) { fd = i; break; }
+    }
+    if (fd < 0) { return -2; }
+    const char *fm = (mode == METER_LOG_FS_READ) ? "rb"
+                   : (mode == METER_LOG_FS_WRITE) ? "wb"
+                   : "ab";
+    FILE *f = fopen(path, fm);
+    int rc = f ? fd : -11;
+    if (f) { s_fds[fd] = f; }
+    if (s_async_mode && cb) {
+        defer_push(cb, arg, rc);
+        return METER_LOG_EPENDING;
+    }
+    return rc;
+}
+
+static int host_read(int fd, void *buf, size_t n, meter_fs_cb_t cb, void *arg) {
+    if (fd < 0 || fd >= MAX_HOST_FDS || !s_fds[fd]) { return -1; }
+    size_t r = fread(buf, 1, n, s_fds[fd]);
+    if (s_async_mode && cb) {
+        defer_push(cb, arg, (int)r);
+        return METER_LOG_EPENDING;
+    }
+    return (int)r;
+}
+
+static int host_write(int fd, const void *buf, size_t n, meter_fs_cb_t cb, void *arg) {
+    if (fd < 0 || fd >= MAX_HOST_FDS || !s_fds[fd]) { return -1; }
+    if (n > s_max_write_chunk) { n = s_max_write_chunk; }
+    size_t w = fwrite(buf, 1, n, s_fds[fd]);
+    fflush(s_fds[fd]);
+    if (s_async_mode && cb) {
+        defer_push(cb, arg, (int)w);
+        return METER_LOG_EPENDING;
+    }
+    return (int)w;
+}
+
+static int host_seek(int fd, uint32_t pos, meter_fs_cb_t cb, void *arg) {
+    if (fd < 0 || fd >= MAX_HOST_FDS || !s_fds[fd]) { return -1; }
+    int rc = (fseek(s_fds[fd], (long)pos, SEEK_SET) == 0) ? (int)pos : -12;
+    if (s_async_mode && cb) {
+        defer_push(cb, arg, rc);
+        return METER_LOG_EPENDING;
+    }
+    return rc;
+}
+
+static int32_t host_size(int fd) {
+    if (fd < 0 || fd >= MAX_HOST_FDS || !s_fds[fd]) { return -1; }
+    long cur = ftell(s_fds[fd]);
+    fseek(s_fds[fd], 0, SEEK_END);
+    long end = ftell(s_fds[fd]);
+    fseek(s_fds[fd], cur, SEEK_SET);
+    return (int32_t)end;
+}
+
+static int host_close(int fd) {
+    if (fd < 0 || fd >= MAX_HOST_FDS || !s_fds[fd]) { return -1; }
+    fclose(s_fds[fd]);
+    s_fds[fd] = NULL;
+    return 0;
+}
+
+static int host_mkdir(const char *path, meter_fs_cb_t cb, void *arg) {
+    int rc = (mkdir(path, 0755) == 0) ? 0 : (errno == EEXIST ? -17 : -12);
+    if (s_async_mode && cb) {
+        defer_push(cb, arg, rc);
+        return METER_LOG_EPENDING;
+    }
+    return rc;
+}
+
+static int host_remove(const char *path, meter_fs_cb_t cb, void *arg) {
+    int rc = (unlink(path) == 0) ? 0 : -11;
+    if (s_async_mode && cb) {
+        defer_push(cb, arg, rc);
+        return METER_LOG_EPENDING;
+    }
+    return rc;
+}
+
+static int host_list(const char *dir, meter_fs_list_cb_t each, void *arg) {
+    DIR *d = opendir(dir);
+    if (!d) { return -11; }
+    struct dirent *de;
+    int cnt = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) { continue; }
+        char full[512];
+        snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) { continue; }
+        meter_fs_entry_t e;
+        memset(&e, 0, sizeof(e));
+        snprintf(e.name, sizeof(e.name), "%.64s", de->d_name);
+        e.is_dir = S_ISDIR(st.st_mode) ? 1u : 0u;
+        e.size = (uint32_t)st.st_size;
+        each(arg, &e);
+        cnt++;
+    }
+    closedir(d);
+    each(arg, NULL);
+    return cnt;
+}
+
+static uint32_t host_now_ms(void) { return s_now_ms; }
+static int64_t  host_unix_s(void) { return s_unix_s; }
+
+static meter_log_fs_t make_host_fs(void) {
+    meter_log_fs_t fs;
+    memset(&fs, 0, sizeof(fs));
+    fs.media  = host_media;
+    fs.open   = host_open;
+    fs.read   = host_read;
+    fs.write  = host_write;
+    fs.seek   = host_seek;
+    fs.size   = host_size;
+    fs.close  = host_close;
+    fs.mkdir  = host_mkdir;
+    fs.remove = host_remove;
+    fs.list   = host_list;
+    fs.alloc  = malloc;
+    fs.free   = free;
+    fs.now_ms = host_now_ms;
+    fs.unix_s = host_unix_s;
+    return fs;
+}
+
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static meter_desc_t make_km001_desc(const char *serial) {
+    meter_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.usb_handle = 1;
+    d.vid = 0x0483u;
+    d.pid = 0x5750u;
+    snprintf(d.driver_name, sizeof(d.driver_name), "km001");
+    snprintf(d.model, sizeof(d.model), "KM001C");
+    snprintf(d.serial, sizeof(d.serial), "%s", serial);
+    d.caps = METER_CAP_DPDM | METER_CAP_TEMP | METER_CAP_PD;
+    d.n_channels = 5u;
+    snprintf(d.channels[0].id, sizeof(d.channels[0].id), "vbus");
+    snprintf(d.channels[1].id, sizeof(d.channels[1].id), "ibus");
+    snprintf(d.channels[2].id, sizeof(d.channels[2].id), "dp");
+    snprintf(d.channels[3].id, sizeof(d.channels[3].id), "dm");
+    snprintf(d.channels[4].id, sizeof(d.channels[4].id), "temp");
+    return d;
+}
+
+/* ---- Tests --------------------------------------------------------------- */
+static void test_base64_vectors(void) {
+    char out[32];
+    assert(meter_log_b64_encode((const uint8_t *)"", 0, out, sizeof(out)) == 0);
+    assert(strcmp(out, "") == 0);
+    assert(meter_log_b64_encode((const uint8_t *)"f", 1, out, sizeof(out)) == 4);
+    assert(strcmp(out, "Zg==") == 0);
+    assert(meter_log_b64_encode((const uint8_t *)"fo", 2, out, sizeof(out)) == 4);
+    assert(strcmp(out, "Zm8=") == 0);
+    assert(meter_log_b64_encode((const uint8_t *)"foo", 3, out, sizeof(out)) == 4);
+    assert(strcmp(out, "Zm9v") == 0);
+    assert(meter_log_b64_encode((const uint8_t *)"foobar", 6, out, sizeof(out)) == 8);
+    assert(strcmp(out, "Zm9vYmFy") == 0);
+    printf("PASS test_base64_vectors\n");
+}
+
+static void test_mlog_write_seek_decimate_and_paginate(const char *root_dir, int async_mode) {
+    s_async_mode = async_mode;
+    s_max_write_chunk = async_mode ? 1024u : 4096u; /* exercise partial writes in async mode */
+    meter_log_fs_t fs = make_host_fs();
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    cfg.flush_ms = 500u;
+    meter_log_set_cfg(&lg, &cfg);
+
+    meter_desc_t desc = make_km001_desc("81645");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    char mlog_path[128], mpd_path[128];
+    snprintf(mlog_path, sizeof(mlog_path), "%s", st->mlog_path);
+    snprintf(mpd_path, sizeof(mpd_path), "%s", st->mpd_path);
+
+    /* Push 500 samples (500 * 32 B = 16000 B -> spans 4+ 4KiB chunks!) */
+    for (uint32_t i = 0; i < 500u; i++) {
+        meter_sample_t smp;
+        memset(&smp, 0, sizeof(smp));
+        smp.ts_us = 1000000ull + (uint64_t)i * 10000ull; /* 100 Hz */
+        smp.seq = i;
+        smp.values[0] = 5000000 + (int32_t)i * 1000; /* 5.000V..5.499V */
+        smp.values[1] = 1000000 + (int32_t)i * 100;  /* 1.000A..1.0499A */
+        smp.values[2] = 600;
+        smp.values[3] = 600;
+        smp.values[4] = 315;
+        assert(meter_log_push_samples(&lg, 1u, &smp, 1u) == 1);
+        if ((i % 40u) == 0u) {
+            s_now_ms += 100u;
+            meter_log_poll(&lg);
+            pump_deferred();
+        }
+    }
+
+    /* Push 20 PD events */
+    for (uint32_t i = 0; i < 20u; i++) {
+        meter_pd_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.ts_us = 1000000ull + (uint64_t)i * 200000ull;
+        ev.meter_ms = i * 200u;
+        ev.kind = METER_PD_EV_MSG;
+        ev.sop = 0u;
+        ev.cc_pin = 1u;
+        ev.data_len = 6u;
+        ev.data[0] = (uint8_t)i;
+        ev.data[1] = 0xAAu;
+        assert(meter_log_push_pd(&lg, 1u, &ev) == 0);
+    }
+
+    /* Verify RAM ring wrapped cleanly (holds last 256 of 500 samples) */
+    meter_log_query_res_t ram_q;
+    assert(meter_log_query_ram(st, 0, 0, 256, 0, &ram_q) == 0);
+    assert(ram_q.total_records == METER_LOG_RAM_CAP);
+    assert(ram_q.t_start_us == 1000000ull + (uint64_t)(500u - METER_LOG_RAM_CAP) * 10000ull);
+    assert(ram_q.t_end_us == 1000000ull + 499ull * 10000ull);
+
+    /* Flush & close stream (drains async queue completely) */
+    meter_log_stream_close(&lg, 1u);
+    for (int k = 0; k < 64; k++) {
+        meter_log_poll(&lg);
+        pump_deferred();
+    }
+
+    /* Switch to sync reads for query verification */
+    s_async_mode = 0;
+
+    /* 1. Verify .mlog header & full decimated query (500 -> 20 buckets of 25;
+     *    20 * 32 B = 640 B raw fits in one <= 1200 B page) */
+    mlog_file_hdr_t hdr;
+    meter_log_query_res_t qres;
+    assert(meter_log_query_file_sync(&fs, mlog_path, 0, 0, 20, 0, &qres, &hdr) == 0);
+    assert(hdr.magic == MLOG_MAGIC);
+    assert(hdr.n_channels == 5u);
+    assert(hdr.rec_size == 32u);
+    assert(strcmp(hdr.desc.serial, "81645") == 0);
+    assert(strcmp(hdr.desc.channels[0].id, "vbus") == 0);
+    assert(qres.total_records == 500u);
+    assert(qres.stride_records == 25u);
+    assert(qres.n_points == 20u);
+    assert(qres.done == 1u);
+    /* First bucket averages samples 0..24 -> vbus avg = 5000000 + 12000 = 5012000 */
+    int32_t v0 = (int32_t)rd_u32_le(qres.raw + 12u);
+    assert(v0 == 5012000);
+    /* Verify base64 + JSON envelope stays strictly <= 1200 B */
+    char b64[1024];
+    size_t b64_len = meter_log_b64_encode(qres.raw, qres.raw_len, b64, sizeof(b64));
+    assert(b64_len > 0u && b64_len + 220u <= 1200u);
+
+    /* 2. Verify O(1) seek binary-search time-range query [2.0s .. 3.0s] */
+    uint64_t ts_lo = 1000000ull + 100ull * 10000ull; /* idx 100 */
+    uint64_t ts_hi = 1000000ull + 199ull * 10000ull; /* idx 199 -> 100 samples */
+    assert(meter_log_query_file_sync(&fs, mlog_path, ts_lo, ts_hi, 100, 0, &qres, NULL) == 0);
+    assert(qres.total_records == 100u);
+    assert(qres.t_start_us == ts_lo);
+    assert(qres.t_end_us == ts_hi);
+    assert(qres.stride_records == 1u);
+
+    /* 3. Walk all pages of those 100 records via cursor pagination */
+    uint32_t cursor = 0u, got_pts = 0u;
+    int pages = 0;
+    do {
+        assert(meter_log_query_file_sync(&fs, mlog_path, ts_lo, ts_hi, 100, cursor, &qres, NULL) == 0);
+        size_t bl = meter_log_b64_encode(qres.raw, qres.raw_len, b64, sizeof(b64));
+        assert(bl + 220u <= 1200u);
+        for (uint16_t p = 0; p < qres.n_points; p++) {
+            int32_t vbus = (int32_t)rd_u32_le(qres.raw + (size_t)p * 32u + 12u);
+            int32_t expect = 5000000 + (int32_t)(100u + got_pts) * 1000;
+            assert(vbus == expect);
+            got_pts++;
+        }
+        cursor = qres.cursor_next;
+        pages++;
+        assert(pages < 20);
+    } while (!qres.done);
+    assert(got_pts == 100u);
+    assert(pages >= 5); /* 100 * 32 B = 3200 B -> >= 5 pages under 680 B raw cap */
+
+    /* 4. Verify .mpd write & paged O(1) seek query */
+    meter_pd_query_res_t pdq;
+    uint32_t pcur = 0u, pd_got = 0u;
+    do {
+        assert(meter_log_pd_query_file_sync(&fs, mpd_path, 0, 0, 6, pcur, &pdq) == 0);
+        assert(pdq.total_events == 20u);
+        for (uint8_t i = 0; i < pdq.n_events; i++) {
+            assert(pdq.events[i].data[0] == (uint8_t)pd_got);
+            assert(pdq.events[i].data[1] == 0xAAu);
+            pd_got++;
+        }
+        pcur = pdq.cursor_next;
+    } while (!pdq.done);
+    assert(pd_got == 20u);
+
+    /* 5. Verify time-filtered .mpd query */
+    assert(meter_log_pd_query_file_sync(&fs, mpd_path, 1400000ull, 2000000ull, 16, 0, &pdq) == 0);
+    assert(pdq.total_events == 4u); /* indices 2, 3, 4, 5 */
+    assert(pdq.events[0].data[0] == 2u);
+    assert(pdq.events[3].data[0] == 5u);
+
+    meter_log_deinit(&lg);
+    printf("PASS test_mlog_write_seek_decimate_and_paginate (async=%d, pages=%d)\n",
+           async_mode, pages);
+}
+
+static void test_quota_rotation(const char *root_dir) {
+    s_async_mode = 0;
+    s_max_write_chunk = 4096u;
+    meter_log_fs_t fs = make_host_fs();
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    cfg.quota_mb = 1u; /* 1 MiB */
+    meter_log_set_cfg(&lg, &cfg);
+
+    /* Create two synthetic sessions and exceed quota */
+    meter_desc_t desc = make_km001_desc("99001");
+    s_unix_s = 1750000100LL;
+    meter_log_stream_t *s1 = meter_log_stream_open(&lg, 10u, &desc);
+    assert(s1 != NULL);
+    char path1[128];
+    snprintf(path1, sizeof(path1), "%s", s1->mlog_path);
+    meter_sample_t smp = { .ts_us = 1000000ull, .seq = 0, .values = {5000000, 100000, 0, 0, 250} };
+    meter_log_push_samples(&lg, 10u, &smp, 1u);
+    meter_log_stream_close(&lg, 10u);
+    meter_log_poll(&lg);
+
+    s_unix_s = 1750000200LL;
+    meter_log_stream_t *s2 = meter_log_stream_open(&lg, 11u, &desc);
+    assert(s2 != NULL);
+    meter_log_push_samples(&lg, 11u, &smp, 1u);
+    meter_log_flush_all(&lg);
+
+    /* Simulate total_sd_bytes > 1 MiB -> must rotate s1 (inactive oldest) and keep s2 (active) */
+    lg.total_sd_bytes = 2ull * 1024ull * 1024ull;
+    meter_log_enforce_quota(&lg);
+    assert(lg.quota_drops == 1u);
+    /* path1 must have been removed from disk */
+    struct stat st;
+    assert(stat(path1, &st) != 0);
+    /* s2 is still active */
+    assert(meter_log_stream_find(&lg, 11u) != NULL);
+
+    meter_log_stream_close(&lg, 11u);
+    meter_log_poll(&lg);
+    meter_log_deinit(&lg);
+    printf("PASS test_quota_rotation\n");
+}
+
+int main(void) {
+    char tmp_sync[]  = "/tmp/mlog_test_sync_XXXXXX";
+    char tmp_async[] = "/tmp/mlog_test_async_XXXXXX";
+    char tmp_quota[] = "/tmp/mlog_test_quota_XXXXXX";
+    assert(mkdtemp(tmp_sync) != NULL);
+    assert(mkdtemp(tmp_async) != NULL);
+    assert(mkdtemp(tmp_quota) != NULL);
+
+    test_base64_vectors();
+    test_mlog_write_seek_decimate_and_paginate(tmp_sync, 0);
+    test_mlog_write_seek_decimate_and_paginate(tmp_async, 1);
+    test_quota_rotation(tmp_quota);
+
+    printf("ALL meter_log host tests PASSED!\n");
+    return 0;
+}

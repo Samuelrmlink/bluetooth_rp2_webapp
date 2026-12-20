@@ -21,7 +21,7 @@ export function hostnameStored(source) {
 
 export class NameSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-name', 2000);
+    super(app, settings, 'sect-name', Infinity);
     const d = makeSection(this.id, 'Name', `
       <div class="kv-list name-status"></div>
       <form class="row name-form">

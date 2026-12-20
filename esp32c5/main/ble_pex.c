@@ -148,6 +148,7 @@ void ble_pex_poll(void) {}
 int ble_scan_count(void) { return 0; }
 int ble_scan_json(int i, char *dst, size_t cap) { (void)i; (void)dst; (void)cap; return -1; }
 int ble_scan_next_dirty(char *dst, size_t cap) { (void)dst; (void)cap; return 0; }
+void ble_scan_set_ui_active(bool active) { (void)active; }
 void ble_pex_unload(pex_mod_t *m) { (void)m; }
 int ble_link_view(const uint8_t *addr, ble_link_view_t *v) { (void)addr; (void)v; return PEX_ENOTSUP; }
 int ble_link_max(void) { return 0; }
@@ -214,6 +215,7 @@ void ble_pex_ws_broadcast_line(const char *line, size_t len) {
     (void)line; (void)len;
 }
 bool ble_pex_ws_has_subs(void) { return false; }
+int ble_pex_ws_list_subs(uint16_t *conns, int max) { (void)conns; (void)max; return 0; }
 
 #else
 
@@ -1084,6 +1086,75 @@ static int on_gatt(uint16_t conn, const struct ble_gatt_error *err, struct ble_g
     return 0;
 }
 
+/* Port of RP2350 scan_emit_ok() dedup/hysteresis: emit on first sighting in a
+ * UI scan session, identity/fingerprint change (name/connectable/uuids/mfg),
+ * or >=10 dB RSSI step at most once per 2 s. Never emit during background PEX
+ * driver hunts when no explicit gateway/UI scan (scan.start) is active. */
+#define SCAN_EMIT_SLOTS 32
+typedef struct {
+    bool used;
+    uint8_t addr[6];
+    uint32_t gen;
+    uint32_t ms;
+    uint32_t fp;
+    int8_t rssi;
+} scan_emit_t;
+static scan_emit_t s_scan_emit[SCAN_EMIT_SLOTS];
+static uint32_t s_emit_gen = 1;
+static bool s_ui_scan_active = false;
+
+static uint32_t scan_fp(const scan_t *d) {
+    uint32_t h = 2166136261u;
+    for (const char *p = d->name; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    h ^= d->connectable ? 1u : 0u;
+    h ^= (uint32_t)d->n_uuid16 << 8;
+    for (uint8_t i = 0; i < d->n_uuid16 && i < NU16; i++) h = (h ^ d->uuid16[i]) * 16777619u;
+    h ^= d->mfg_len;
+    for (uint8_t i = 0; i < d->mfg_len && i < 4; i++) h = (h ^ d->mfg[i]) * 16777619u;
+    return h;
+}
+
+/* Caller holds s_mux. */
+static bool scan_emit_ok(const scan_t *d) {
+    uint32_t gen = s_emit_gen;
+    uint32_t fp = scan_fp(d);
+    scan_emit_t *slot = NULL;
+    scan_emit_t *free_s = NULL;
+    scan_emit_t *old = NULL;
+    for (int i = 0; i < SCAN_EMIT_SLOTS; i++) {
+        scan_emit_t *e = &s_scan_emit[i];
+        if (e->used && memcmp(e->addr, d->addr, 6) == 0) { slot = e; break; }
+        if (!e->used && !free_s) free_s = e;
+        if (e->used && (!old || (int32_t)(e->ms - old->ms) < 0)) old = e;
+    }
+    if (!slot) slot = free_s ? free_s : old;
+    if (!slot) return true;
+    bool fresh = !slot->used || slot->gen != gen || memcmp(slot->addr, d->addr, 6) != 0;
+    int dr = (int)d->rssi - (int)slot->rssi;
+    if (dr < 0) dr = -dr;
+    bool rssi = !fresh && slot->fp == fp && dr >= 10 && (uint32_t)(d->last_ms - slot->ms) >= 2000u;
+    bool ident = !fresh && slot->fp != fp;
+    if (!fresh && !rssi && !ident) return false;
+    slot->used = true;
+    memcpy(slot->addr, d->addr, 6);
+    slot->gen = gen;
+    slot->ms = d->last_ms;
+    slot->fp = fp;
+    slot->rssi = d->rssi;
+    return true;
+}
+
+void ble_scan_set_ui_active(bool active) {
+    taskENTER_CRITICAL(&s_mux);
+    if (active) {
+        s_emit_gen++;
+        if (!s_emit_gen) s_emit_gen = 1;
+    }
+    for (int i = 0; i < s_nscan; i++) s_scan[i].dirty = 0;
+    s_ui_scan_active = active;
+    taskEXIT_CRITICAL(&s_mux);
+}
+
 static void note_adv(const struct ble_gap_disc_desc *d) {
     uint8_t disp[6];
     addr_from_le(disp, d->addr.val);
@@ -1143,7 +1214,7 @@ static void note_adv(const struct ble_gap_disc_desc *d) {
     uint8_t dl = d->length_data > 31 ? 31 : d->length_data;
     if (rsp) { memcpy(s->rsp, d->data, dl); s->rsp_len = dl; }
     else { memcpy(s->adv, d->data, dl); s->adv_len = dl; }
-    s->dirty = 1;
+    if (s_ui_scan_active && scan_emit_ok(s)) s->dirty = 1;
     taskEXIT_CRITICAL(&s_mux);
 }
 
@@ -4576,6 +4647,21 @@ bool ble_pex_ws_has_subs(void) {
     }
     taskEXIT_CRITICAL(&s_mux);
     return any;
+}
+
+int ble_pex_ws_list_subs(uint16_t *conns, int max) {
+    if (!s_ws_svc_live || s_ws_tx_slot < 0 || !conns || max <= 0) return 0;
+    int n = 0;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
+        for (int i = 0; i < NLINK && n < max; i++) {
+            if (s_link[i].used && s_link[i].role == PEX_BT_ROLE_PERIPHERAL && s_gchrs[s_ws_tx_slot].subs[i]) {
+                conns[n++] = s_link[i].handle;
+            }
+        }
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return n;
 }
 
 void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len) {

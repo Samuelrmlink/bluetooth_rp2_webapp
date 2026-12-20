@@ -19,6 +19,7 @@
 // windows/index.js; device windows come and go with devices (devices/host.js).
 
 import { WsApi } from './wsapi.js';
+import { SessionFreshness } from './freshness.js';
 import { boardAssetUrl, clearBoardModuleCache } from './board_import.js';
 import { Bus } from './bus.js';
 import { Layout } from './tiles.js';
@@ -111,6 +112,7 @@ function pageEmbed() {
 function wrapBridgedWs(targetWs) {
   const offs = new Set();
   const localOpen = new Set();
+  const interests = new Set();
   return {
     get connected() { return targetWs.connected; },
     get transport() { return targetWs.transport; },
@@ -125,8 +127,8 @@ function wrapBridgedWs(targetWs) {
     close() { this.dispose(); },
     scope(n) { return targetWs.scope ? targetWs.scope(n) : this; },
     call(op, params, node, timeoutMs) { return targetWs.call(op, params, node, timeoutMs); },
-    on(topic, fn) {
-      const off = targetWs.on(topic, fn);
+    on(topic, fn, opts) {
+      const off = targetWs.on(topic, fn, opts);
       const wrapOff = () => {
         offs.delete(wrapOff);
         if (topic === '_open') localOpen.delete(fn);
@@ -140,12 +142,26 @@ function wrapBridgedWs(targetWs) {
       if (topic === '_open') localOpen.delete(fn);
       targetWs.off(topic, fn);
     },
+    setInterest(owner, topics) {
+      const key = `embed:${owner}`;
+      interests.add(key);
+      targetWs.setInterest?.(key, topics);
+    },
+    clearInterest(owner) {
+      const key = `embed:${owner}`;
+      interests.delete(key);
+      targetWs.clearInterest?.(key);
+    },
+    setSubCap(mask, opts) { targetWs.setSubCap?.(mask, opts); },
+    syncSub(opts) { return targetWs.syncSub?.(opts); },
     triggerLocalOpen() {
       for (const fn of [...localOpen]) {
         try { fn({}); } catch (e) { console.error('listener for _open', e); }
       }
     },
     dispose() {
+      for (const key of [...interests]) targetWs.clearInterest?.(key);
+      interests.clear();
       for (const off of [...offs]) off();
       offs.clear();
       localOpen.clear();
@@ -188,6 +204,9 @@ class App {
     this._peerBridge = null;
     const peer = pagePeer();
     const embed = pageEmbed();
+    this._isEmbed = embed;
+    this._embedVisible = true;
+    this._dormant = false;
     if (peer && embed && window.parent && window.parent !== window && typeof window.parent.__btgwPeerBridge === 'function') {
       try {
         const bridge = window.parent.__btgwPeerBridge(peer);
@@ -240,8 +259,13 @@ class App {
     this._deviceInfo = null;
     window.addEventListener('message', (ev) => {
       if (ev.origin !== location.origin) return;
-      if (ev.data?.type !== 'btgw-open' || typeof ev.data.path !== 'string') return;
-      this.openFile?.(ev.data.path);
+      if (ev.data?.type === 'btgw-open' && typeof ev.data.path === 'string') {
+        this.openFile?.(ev.data.path);
+        return;
+      }
+      if (ev.data?.type === 'btgw:visibility' && typeof ev.data.visible === 'boolean') {
+        this._setEmbedVisible(ev.data.visible);
+      }
     });
     // Other boards join the window list under their own Tools heading
     // (the peers feature, windows/peers-feature.js).
@@ -249,18 +273,19 @@ class App {
     // Windows from other projects, uploaded to js/ext/ on the gateway
     // (extensions.js). On hosted/BLE pages without an initial target, load on _open.
     this._extLoadedForConn = false;
-    this.extensions = (!this._peerBridge && initTarget?.url) ? loadExtensions(this) : Promise.resolve([]);
+    this.extensions = (!embed && !this._peerBridge && initTarget?.url) ? loadExtensions(this) : Promise.resolve([]);
     // PEX panes (js/pexui/), loaded when a module registers and removed when
-    // it stops. Not part of the js/ext startup scan.
-    this.pexUi = startUiHost(this);
+    // it stops. Not part of the js/ext startup scan. Skipped in embedded peer Editor iframes.
+    this.pexUi = embed ? null : startUiHost(this);
     // Live-reload for PEX panes, extensions, feature packs, and assets.
-    this.liveReload = startLiveReload(this);
+    this.liveReload = embed ? null : startLiveReload(this);
     // Toolbar links to other web apps (launchers.js): a manifest under
     // apps/ or sd/apps/, or addLauncher from code already on this page.
     this._launchers = createRegistry();
     this._wireToolbar();
     this._wireHostedConnect();
     this._wireConnection();
+    this.freshness = embed ? null : new SessionFreshness(this);
 
     if (this._peerBridge) {
       if (this.ws.connected) queueMicrotask(() => this.ws.triggerLocalOpen());
@@ -315,8 +340,10 @@ class App {
       await this._reloadFeatureWindow(wid, rev);
     }
     await this._reloadSections(id, rev);
-    if (id.startsWith('dev-') && this.deviceHost?.reloadPlugin) {
-      await this.deviceHost.reloadPlugin(id.slice(4), rev);
+    if (id.startsWith('dev-')) {
+      const prefix = id.slice(4);
+      if (this.deviceHost?.reloadPlugin) await this.deviceHost.reloadPlugin(prefix, rev);
+      if (this.peerHost?.reloadPlugin) await this.peerHost.reloadPlugin(prefix, rev);
     }
   }
 
@@ -411,8 +438,8 @@ class App {
       const win = new Cls(rec.el, this._ctx(id));
       rec.win = win;
       if (this.keys) win.attachKeys?.(this.keys);
-      if (this._visible.has(id)) { win.onShow?.(); win.onResize?.(); }
       if (this.ws.connected && !(win.ws && win.ws !== this.ws)) win.onConnect?.();
+      if (this._visible.has(id) && this._embedVisible && !this._dormant) { win.onShow?.(); win.onResize?.(); }
       rec.ready?.resolve(win);
     } catch (e) {
       shell.progress({ state: 'failed', error: e.message });
@@ -812,9 +839,17 @@ class App {
       // A device window a saved arrangement remembers but whose device has
       // not reported yet: the tile keeps its place and says what it is for.
       paneTitle: (id) => {
-        const [win, key] = id.split('@');
+        const parts = id.split('@');
+        const win = parts[0] || id;
         const kind = win.split('.').pop();
-        return `${kind.charAt(0).toUpperCase()}${kind.slice(1)} · device ${key} (not reporting)`;
+        const label = `${kind.charAt(0).toUpperCase()}${kind.slice(1)}`;
+        if (parts.length >= 3) {
+          return `${label} · device ${parts[1]} [${parts.slice(2).join('@')}] (not reporting)`;
+        }
+        if (parts.length === 2 && !win.includes('.')) {
+          return `${label} [${parts[1]}] (offline)`;
+        }
+        return `${label} · device ${parts[1] || ''} (not reporting)`;
       },
     });
     if (!embed) this._layout.onCommit(() => this._persistLayout());
@@ -829,6 +864,37 @@ class App {
     writeLayoutStore(this._layout.state);
   }
 
+  _setEmbedVisible(visible) {
+    const next = !!visible;
+    if (next === this._embedVisible) return;
+    this._embedVisible = next;
+    for (const id of this._visible) {
+      const win = this.windows.get(id)?.win;
+      if (next) {
+        win?.onShow?.();
+        win?.onResize?.();
+      } else {
+        win?.onHide?.();
+      }
+    }
+  }
+
+  // Pause/resume background polling timers on visible tool panes during tab dormancy
+  // without unmounting device plugins.
+  setDormant(dormant) {
+    const next = !!dormant;
+    if (next === this._dormant) return;
+    this._dormant = next;
+    for (const id of this._visible) {
+      const base = id.split('@')[0];
+      if (base !== 'editor' && base !== 'scanner' && base !== 'hardware') continue;
+      const win = this.windows.get(id)?.win;
+      if (!win || win.lazy) continue;
+      if (next) win.onHide?.();
+      else win.onShow?.();
+    }
+  }
+
   // After every geometry pass: tell windows whether they are on screen, so a
   // parked one can stop work it only does to be seen. The popover closes on
   // any structural change -- the button it hangs from may have moved.
@@ -837,18 +903,22 @@ class App {
     for (const [id, w] of this.windows) {
       if (!w.el.closest('#pane-park')) now.add(id);
     }
-    for (const id of now) {
-      if (!this._visible.has(id)) this.windows.get(id).win.onShow?.();
-    }
-    for (const id of this._visible) {
-      if (!now.has(id)) this.windows.get(id)?.win.onHide?.();
+    if (this._embedVisible && !this._dormant) {
+      for (const id of now) {
+        if (!this._visible.has(id)) this.windows.get(id).win.onShow?.();
+      }
+      for (const id of this._visible) {
+        if (!now.has(id)) this.windows.get(id)?.win.onHide?.();
+      }
     }
     this._visible = now;
     if (this._layoutVersion !== this._layout.version) {
       this._layoutVersion = this._layout.version;
       if (this.popover.isOpen) this.popover.close();
     }
-    for (const id of now) this.windows.get(id).win.onResize?.();
+    if (this._embedVisible && !this._dormant) {
+      for (const id of now) this.windows.get(id).win.onResize?.();
+    }
   }
 
   // --- keys ------------------------------------------------------------------
@@ -1530,6 +1600,40 @@ class App {
     this._syncHostButtons();
   }
 
+  async reconnectTransport() {
+    if (this.ws.transport === 'ble' && this.bleLink?.device) {
+      const dev = this.bleLink.device;
+      this.ws.detachBle();
+      try {
+        await this.bleLink.connect(dev);
+        this._bleWsSmp = null;
+        setFsBackend(createSmpFsBackend(this.bleLink, { transport: 'ble' }));
+        this.ws.attachBle(this.bleLink);
+        return true;
+      } catch (e) {
+        this.log('!', `BLE reconnect: ${e?.message || e}`);
+        this._setBleStatus('disconnected', 'Disconnected');
+        return false;
+      }
+    }
+    if (this.ws.transport === 'serial' && this.serialLink?.port) {
+      const port = this.serialLink.port;
+      const baudRate = this.serialLink.baudRate || 115200;
+      this.ws.detachSerial();
+      try {
+        await this.serialLink.connect({ baudRate, port });
+        setFsBackend(createSmpFsBackend(this.serialLink.smp, { transport: 'serial' }));
+        this.ws.attachSerial(this.serialLink);
+        return true;
+      } catch (e) {
+        this.log('!', `Serial reconnect: ${e?.message || e}`);
+        this._setSerialStatus('disconnected', 'Disconnected');
+        return false;
+      }
+    }
+    return this.ws.reconnectNow?.() || false;
+  }
+
   disconnectActive() {
     this._bleWsSmp = null;
     clearBoardModuleCache();
@@ -1592,6 +1696,7 @@ class App {
       try {
         const s = await this.ws.call('sys.info');
         this.sysInfo = s;
+        this.freshness?.observeInfo(s);
         setSd(!isBle && !isSerial && !this._peerBridge && (s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
         if (isBle && !this._peerBridge) await this._maybeUpgradeBleSmp(s);
         if (!isBle && !isSerial && !this._peerBridge && pagePeer()) await this._maybeFallbackPeerFs(s);
@@ -1606,15 +1711,15 @@ class App {
       } catch {
         info.textContent = '';
       }
-      if (!this._peerBridge && (isBle || isSerial || this.hostedMode) && !this._extLoadedForConn) {
+      if (!this._isEmbed && !this._peerBridge && (isBle || isSerial || this.hostedMode) && !this._extLoadedForConn) {
         this._extLoadedForConn = true;
         this.extensions = loadExtensions(this);
       }
-      if (!this._peerBridge && (isBle || isSerial || this.hostedMode)) {
+      if (!this._isEmbed && !this._peerBridge && (isBle || isSerial || this.hostedMode)) {
         this.ws.call('wifi.status').then((st) => this.updateLanLink(st)).catch(() => {});
       }
       // Host apps are on this machine. Scan them even when no board answered.
-      this._scanLaunchers();
+      if (!this._isEmbed) this._scanLaunchers();
       for (const [, w] of this.windows) {
         // A remote tool's socket is not this page's. Its own session tells it.
         if (w.win.ws && w.win.ws !== this.ws) continue;

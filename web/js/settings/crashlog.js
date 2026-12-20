@@ -17,7 +17,7 @@ const CATS = [
 
 export class CrashlogSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-crashlog', 3000);
+    super(app, settings, 'sect-crashlog', Infinity);
     const catHtml = CATS.map(([k, label]) => `
       <div class="row">
         <label for="cl-cat-${k}">${label}</label>
@@ -109,6 +109,7 @@ export class CrashlogSection extends PolledSection {
       this._seeded = true;
     }
     this._clearBtn.disabled = !r.sd_ready || !!r.clearing;
+    this.every = r.clearing ? 2000 : Infinity;
   }
 
   async poll() {

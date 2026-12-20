@@ -13,6 +13,7 @@
  * runs only inside pex_call (pex_host_poll, pex_bus_dispatch, or stream calls).
  */
 #include "pex_esp_groups.h"
+#include "sdkconfig.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +37,9 @@
 
 extern const pex_group_t pex_group_sys, pex_group_bus, pex_group_codec,
                          pex_group_fs, pex_group_ui, pex_group_gpio, pex_group_psram;
+#if CONFIG_BTGW_PEX_USB
+extern const pex_group_t pex_group_usb;
+#endif
 
 /* ---- sys ------------------------------------------------------------------ */
 
@@ -117,6 +121,9 @@ static pex_bus_builtin_fn s_builtin_hook;
 /* Namespaces http_api.c answers itself. A module cannot take these. */
 static const char *const BUILTIN[] = {
     "pex.", "launch.", "sys.", "wifi.", "fs.", "scan.", "ui.", "psram."
+#if CONFIG_BTGW_USBH_MAX3421
+    , "usb."
+#endif
 };
 
 static bool valid_name(const char *n) {
@@ -225,6 +232,11 @@ int pex_bus_mod_launch(const char *name, const char *cfg_json) {
         if (in.state == PEX_ST_RUNNING || in.tasks > 0) return PEX_OK;
         if (!(in.flags & PEX_F_APP)) return PEX_ENOENT;
         int rc = pex_start(m, cfg);
+        if (rc == PEX_OK) {
+            char ev[96];
+            snprintf(ev, sizeof ev, "{\"reason\":\"start\",\"name\":\"%.32s\"}", name);
+            http_api_emit("pex.changed", ev);
+        }
         return rc == PEX_OK ? PEX_OK : PEX_EIO;
     }
 
@@ -250,6 +262,11 @@ int pex_bus_mod_launch(const char *name, const char *cfg_json) {
     if (pex_info(m, &in) != PEX_OK) return PEX_EIO;
     if (!(in.flags & PEX_F_APP)) return PEX_ENOENT;
     int rc = pex_start(m, cfg);
+    if (rc == PEX_OK) {
+        char ev[96];
+        snprintf(ev, sizeof ev, "{\"reason\":\"start\",\"name\":\"%.32s\"}", name);
+        http_api_emit("pex.changed", ev);
+    }
     return rc == PEX_OK ? PEX_OK : PEX_EIO;
 }
 
@@ -264,6 +281,9 @@ int pex_bus_mod_stop(const char *name, int unload) {
         int urc = pex_unload(m);
         if (urc != PEX_OK) return urc;
     }
+    char ev[96];
+    snprintf(ev, sizeof ev, "{\"reason\":\"%s\",\"name\":\"%.32s\"}", unload ? "unload" : "stop", name);
+    http_api_emit("pex.changed", ev);
     return PEX_OK;
 }
 
@@ -577,6 +597,9 @@ void pex_esp_groups_register(void) {
         &pex_group_ui,
         &pex_group_gpio,
         &pex_group_psram,
+#if CONFIG_BTGW_PEX_USB
+        &pex_group_usb,
+#endif
     };
     for (size_t i = 0; i < sizeof g / sizeof g[0]; i++) {
         if (pex_register_group(g[i]) != PEX_OK) {
@@ -588,6 +611,9 @@ void pex_esp_groups_register(void) {
 
 void pex_esp_stop(pex_mod_t *m) {
     pex_esp_ui_unload(m);
+#if CONFIG_BTGW_PEX_USB
+    pex_esp_usb_unload(m);
+#endif
 }
 
 void pex_esp_unload(pex_mod_t *m) {
@@ -596,6 +622,9 @@ void pex_esp_unload(pex_mod_t *m) {
     pex_esp_gpio_unload(m);
     pex_esp_fs_unload(m);
     pex_esp_ui_unload(m);
+#if CONFIG_BTGW_PEX_USB
+    pex_esp_usb_unload(m);
+#endif
     psram_esp_free_owner(m);
     for (int i = 0; i < BUS_OPS; i++) {
         if (s_ops[i].fn && s_ops[i].mod == m) memset(&s_ops[i], 0, sizeof s_ops[i]);

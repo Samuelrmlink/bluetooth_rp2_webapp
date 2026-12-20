@@ -1144,7 +1144,19 @@ bool lrt_script_running(const char *name) {
     return s && s->running;
 }
 
-bool lrt_start(const char *name, const char **err) {
+static void emit_script_changed(const char *reason, const char *name) {
+    char ev[96];
+    if (name && name[0]) {
+        char esc[48];
+        api_json_escape(esc, sizeof esc, name);
+        snprintf(ev, sizeof ev, "{\"reason\":\"%s\",\"script\":\"%s\"}", reason, esc);
+    } else {
+        snprintf(ev, sizeof ev, "{\"reason\":\"%s\"}", reason);
+    }
+    api_emit("script.changed", ev);
+}
+
+static bool lrt_start_ex(const char *name, const char **err, const char *reason) {
     if (!s_ready) { *err = "lua runtime is not up"; return false; }
     script_t *s = alloc_script(name);
     if (!s) { *err = "too many scripts"; return false; }
@@ -1163,6 +1175,7 @@ bool lrt_start(const char *name, const char **err) {
 
     if (load_tier(s, src, len, tier, hash, err)) {
         printf("lua: %s started from %s (%u bytes)\n", name, tier, (unsigned)len);
+        emit_script_changed(reason, name);
         return true;
     }
     /* A bad DRAFT must not leave nothing running: fall back to the tier under
@@ -1182,10 +1195,15 @@ bool lrt_start(const char *name, const char **err) {
         const char *tier2 = resolve_src(s, name, &src2, &len2, &hash2);
         if (tier2 && load_tier(s, src2, len2, tier2, hash2, err)) {
             printf("lua: %s draft failed to load; fell back to %s\n", name, tier2);
+            emit_script_changed(reason, name);
             return true;
         }
     }
     return false;
+}
+
+bool lrt_start(const char *name, const char **err) {
+    return lrt_start_ex(name, err, "start");
 }
 
 /*
@@ -1284,13 +1302,14 @@ bool lrt_stop(const char *name) {
     script_t *s = find(name);
     if (!s) { return false; }
     teardown(s);
+    emit_script_changed("stop", name);
     return true;
 }
 
 bool lrt_reload(const char *name, const char **err) {
     script_t *s = find(name);
     if (s) { teardown(s); }
-    return lrt_start(name, err);
+    return lrt_start_ex(name, err, "reload");
 }
 
 /* --- drafts / staging / commit -------------------------------------------- */
@@ -1643,6 +1662,7 @@ void lrt_tick(void) {
                     api_emit("script.error", msg);
                     printf("lua: %s %s\n", s->name, s->err);
                     release_runtime(s);
+                    emit_script_changed("killed", s->name);
                     continue;
                 }
             }
@@ -1669,6 +1689,7 @@ void lrt_tick(void) {
         /* After the error text is copied out of its stack: nothing of a
          * finished script's state is needed any more. */
         release_runtime(s);
+        emit_script_changed(rc != LUA_OK ? "error" : "exit", s->name);
     }
 }
 

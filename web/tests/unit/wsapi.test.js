@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WsApi } from '../../js/wsapi.js';
+import {
+  WsApi,
+  TOPIC_BITS,
+  TOPIC_MASK_PARKED_PEER,
+  topicBitFor,
+  topicMaskFromList,
+  topicNamesFromMask,
+} from '../../js/wsapi.js';
 
 /* A stand-in for the browser's WebSocket: enough to drive the client's
  * correlation logic without a network or a DOM. */
@@ -196,4 +203,95 @@ test('off() removes a listener', () => {
   api.off('log', fn);
   fake.deliver({ evt: 'log', data: {} });
   assert.equal(n, 1);
+});
+
+test('12-bit topic mask maps prefixes matching topic_mask.h', () => {
+  assert.equal(TOPIC_BITS.sys, 1 << 0);
+  assert.equal(TOPIC_BITS.tel, 1 << 1);
+  assert.equal(TOPIC_BITS.scan, 1 << 2);
+  assert.equal(TOPIC_BITS.gatt, 1 << 3);
+  assert.equal(TOPIC_BITS.security, 1 << 4);
+  assert.equal(TOPIC_BITS.profile, 1 << 5);
+  assert.equal(TOPIC_BITS.fs, 1 << 6);
+  assert.equal(TOPIC_BITS.pex, 1 << 7);
+  assert.equal(TOPIC_BITS.mdns, 1 << 8);
+  assert.equal(TOPIC_BITS.net, 1 << 9);
+  assert.equal(TOPIC_BITS.log, 1 << 10);
+  assert.equal(TOPIC_BITS.script, 1 << 11);
+
+  assert.equal(topicBitFor('profile.anker.telemetry'), TOPIC_BITS.profile);
+  assert.equal(topicBitFor('scan.device'), TOPIC_BITS.scan);
+  assert.equal(topicBitFor('char.value'), TOPIC_BITS.gatt);
+  assert.equal(topicBitFor('eth.state'), TOPIC_BITS.net);
+  assert.equal(topicBitFor('sd.progress'), TOPIC_BITS.fs);
+  assert.equal(topicBitFor('ui.added'), TOPIC_BITS.pex);
+  assert.equal(topicBitFor('custom.widget.evt'), TOPIC_BITS.pex);
+  assert.equal(topicBitFor('mdns.peer'), TOPIC_BITS.mdns);
+  assert.equal(topicBitFor('log'), TOPIC_BITS.log);
+  assert.equal(topicBitFor('script.changed'), TOPIC_BITS.script);
+
+  const mask = topicMaskFromList(['sys', 'profile', 'scan']);
+  assert.deepEqual(topicNamesFromMask(mask), ['sys', 'scan', 'profile']);
+});
+
+test('passive listeners do not add topic bits; setInterest debounces sys.sub and caches unknown_op', async () => {
+  const { api, fake } = wired();
+  api._subDebounceMs = 20;
+
+  // Passive listener receives events without pulling the scan domain
+  const seen = [];
+  api.on('scan.device', (d) => seen.push(d), { passive: true });
+  fake.deliver({ evt: 'scan.device', data: { addr: 'AA' } });
+  assert.deepEqual(seen, [{ addr: 'AA' }]);
+  assert.equal(api.computeSubMask(), TOPIC_BITS.sys);
+
+  // Rapid setInterest calls coalesce into a single debounced sys.sub
+  api.setInterest('scanner', ['scan']);
+  api.setInterest('console', ['log']);
+  assert.equal(fake.sent.length, 0, 'debounced before 20 ms');
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(fake.sent.length, 1);
+  assert.equal(fake.sent[0].op, 'sys.sub');
+  const wantMask = TOPIC_BITS.sys | TOPIC_BITS.scan | TOPIC_BITS.log;
+  assert.equal(fake.sent[0].params.mask, wantMask);
+  assert.deepEqual(fake.sent[0].params.topics, ['sys', 'scan', 'log']);
+
+  // Firmware returns unknown_op -> cached per connection, no further sys.sub sent
+  fake.deliver({ id: fake.sent[0].id, ok: false, error: { code: 'unknown_op', message: 'unknown' } });
+  await new Promise((r) => setTimeout(r, 10));
+  api.clearInterest('console');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(fake.sent.length, 1, 'unknown_op cached: no second sys.sub');
+  api.close();
+});
+
+test('NodeView.park clamps peer mask to lightweight domains and unpark restores active interests', async () => {
+  const { api, fake } = wired();
+  api._subDebounceMs = 15;
+  const view = api.scope('BoardB');
+  view.on('profile.anker.telemetry', () => {});
+  view.setInterest('scanner', ['scan']);
+  view.setInterest('gatt', ['gatt']);
+  view.setInterest('console', ['log']);
+
+  // While parked (default), scan/gatt/log are excluded from peer_fwd mask
+  assert.equal(view.parked, true);
+  assert.equal(view.computeSubMask(), (TOPIC_BITS.sys | TOPIC_BITS.profile) & TOPIC_MASK_PARKED_PEER);
+
+  // Unparking restores scan/gatt/log and sends sys.sub with node first
+  view.unpark();
+  await new Promise((r) => setTimeout(r, 35));
+  const sub1 = fake.sent.find((m) => m.op === 'sys.sub' && m.node === 'BoardB');
+  assert.ok(sub1);
+  assert.equal(sub1.params.mask, TOPIC_BITS.sys | TOPIC_BITS.profile | TOPIC_BITS.scan | TOPIC_BITS.gatt | TOPIC_BITS.log);
+  fake.deliver({ node: 'BoardB', id: sub1.id, ok: true, result: { mask: sub1.params.mask } });
+
+  // Parking narrows upstream mask back down to sys | profile
+  view.park();
+  await new Promise((r) => setTimeout(r, 35));
+  const subs = fake.sent.filter((m) => m.op === 'sys.sub' && m.node === 'BoardB');
+  assert.equal(subs.length, 2);
+  assert.equal(subs[1].params.mask, TOPIC_BITS.sys | TOPIC_BITS.profile);
+  api.close();
 });

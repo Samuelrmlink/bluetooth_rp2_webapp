@@ -90,6 +90,7 @@ typedef struct spibus {
     volatile bool  busy;
     volatile bool  done;
     uint8_t        cs_high_mask; /* bit i: segment i is clocked with CS high */
+    bool           cs_manual;    /* caller manages CS across raw blocking xfers */
     spibus_done_fn cb;
     void          *cb_ctx;
 
@@ -163,6 +164,12 @@ bool spibus_busy(const spidev_t *dev);
 /* The same, waiting for completion (with a timeout). Init and probe only. */
 bool spibus_xfer_blocking(spidev_t *dev, const spiseg_t *segs, int nseg);
 bool spibus_xfer_blocking_cs(spidev_t *dev, const spiseg_t *segs, int nseg, uint8_t cs_high_mask);
+/* Manual-CS blocking transfer (e.g. MAX3421E multi-xfer transactions):
+ * caller holds the bus claim, asserts CS via spibus_cs_set(dev, true),
+ * calls spibus_xfer_blocking_raw() 1..N times without CS toggling, then
+ * deasserts CS via spibus_cs_set(dev, false) and releases the bus. */
+void spibus_cs_set(spidev_t *dev, bool active);
+bool spibus_xfer_blocking_raw(spidev_t *dev, const void *tx, void *rx, size_t len);
 
 /* Main loop: run completion callbacks. */
 void spibus_poll(void);

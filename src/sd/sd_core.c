@@ -119,6 +119,9 @@ void sd_init(void) {
     sdw_start(sd_core_worker_body);
 }
 
+void sd_ops_poll(void) __attribute__((weak));
+
 void sd_poll(void) {
     sdw_service();
+    if (sd_ops_poll) { sd_ops_poll(); }
 }

@@ -1,0 +1,123 @@
+menu "USB Subsystem (Device / Host / Dual-Role)"
+
+config USB_DEVICE
+    bool "USB Device stack (TinyUSB rhport 0)"
+    default y if NET_USB_NCM || SERIAL_USB_CDC
+    default n
+    help
+      Enables TinyUSB Device stack on native rhport 0 (CDC-NCM, CDC-ACM,
+      and future device classes).
+
+config USBH
+    bool "USB Host stack (TinyUSB + Hub + Generic Class Driver)"
+    default n
+    help
+      Enables USB Host mode with hub support and the generic raw-endpoint
+      bridge for system drivers and PEX Group 20 (libusb-equivalent API).
+
+if USBH
+
+choice USBH_BACKEND
+    prompt "USB Host Controller Backend"
+    default USBH_BACKEND_PIO if BOARD_FEATHER_RP2040_USBH
+    default USBH_BACKEND_MAX3421 if USB_DEVICE
+    default USBH_BACKEND_NATIVE
+
+config USBH_BACKEND_NATIVE
+    bool "RP2040/RP2350 Native USB Controller (rhport 0, Host-only)"
+    depends on !USB_DEVICE
+    help
+      Uses the built-in RP2 USB controller in Host mode. Mutually exclusive
+      with simultaneous USB Device (NCM/CDC-ACM); board stays reachable via
+      Wi-Fi, W5500, UART serial, or RTT.
+
+config USBH_BACKEND_PIO
+    bool "RP2040/RP2350 PIO-USB Host (rhport 1, supports Dual-Role)"
+    help
+      Software USB Full-Speed Host via Pico-PIO-USB on core1 + dedicated PIO
+      block (pio1 on RP2350, pio0 on RP2040). Enables simultaneous Native
+      USB Device (rhport 0) + PIO-USB Host (rhport 1). ARM cores only.
+
+config USBH_BACKEND_MAX3421
+    bool "MAX3421E SPI USB Host Controller (rhport 1, supports Dual-Role)"
+    select SPI_BUS
+    help
+      External MAX3421E USB Host over shared spibus + GPIO INT. Zero PIO/core1
+      cost, 150 MHz sysclk safe, flash-write safe, portable to ESP32-C5/C6.
+endchoice
+
+config USBH_MAX_DEVICES
+    int "Maximum concurrent non-hub USB devices"
+    range 1 8
+    default 4
+
+config USBH_MAX_HUBS
+    int "Maximum USB hubs"
+    range 0 2
+    default 2
+
+config USBH_VBUS_PIN
+    int "Optional VBUS power-switch GPIO (-1 = none)"
+    default 18 if USBH_BACKEND_PIO || BOARD_FEATHER_RP2040_USBH
+    default -1
+
+config USBH_VBUS_ACTIVE_HIGH
+    bool "VBUS switch GPIO is active-high"
+    default y
+
+if USBH_BACKEND_PIO
+config USBH_PIO_DP_PIN
+    int "PIO-USB D+ GPIO (D- is DP+1)"
+    default 16
+
+config USBH_PIO_SYSCLK_KHZ
+    int "PIO-USB system clock kHz (120000 or 240000)"
+    default 240000
+    help
+      Must be a multiple of 12000 kHz for Pico-PIO-USB bit timing.
+      240000 kHz matches the hardware-verified Feather RP2040 USB Host
+      configuration (120000 kHz stalled enumeration on RP2040).
+endif
+
+if USBH_BACKEND_MAX3421
+config USBH_MAX3421_SPI_BUS
+    int "MAX3421E spibus index (0=spi0, 1=spi1)"
+    range 0 1
+    default 1
+
+config USBH_MAX3421_SCK_PIN
+    int "MAX3421E SPI SCK GPIO"
+    default 14
+
+config USBH_MAX3421_MOSI_PIN
+    int "MAX3421E SPI MOSI (TX) GPIO"
+    default 15
+
+config USBH_MAX3421_MISO_PIN
+    int "MAX3421E SPI MISO (RX) GPIO"
+    default 8
+
+config USBH_MAX3421_CS_PIN
+    int "MAX3421E CS GPIO"
+    default 13
+
+config USBH_MAX3421_INT_PIN
+    int "MAX3421E INT GPIO (active-low)"
+    default 12
+
+config USBH_MAX3421_RST_PIN
+    int "MAX3421E RES# GPIO (-1 = none)"
+    default -1
+
+config USBH_MAX3421_BAUD_HZ
+    int "MAX3421E SPI clock Hz (max 26 MHz)"
+    default 20000000
+endif
+
+config PEX_USB
+    bool "Expose PEX Group 20 (libusb-equivalent USB Host API)"
+    depends on PEX
+    default y
+
+endif # USBH
+endmenu

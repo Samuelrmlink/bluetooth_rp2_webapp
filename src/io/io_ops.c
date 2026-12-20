@@ -152,6 +152,13 @@ static void op_gpio_get(const char *params, api_reply_fn reply, void *ctx, long 
 
 /* --- adc ----------------------------------------------------------------- */
 #if CONFIG_IO_ADC
+static const char *adc_reserved_tag(unsigned pin) {
+    if (pin >= PIN_COUNT || !pins_is_reserved((uint8_t)pin)) { return NULL; }
+    const char *owner = pins_reserved_by((uint8_t)pin);
+    if (owner && strcmp(owner, "cyw43") == 0) { return "radio"; }
+    return owner && owner[0] ? owner : "reserved";
+}
+
 static void op_adc_read(const char *params, api_reply_fn reply, void *ctx, long id) {
     /* Omitted channel reads the die sensor. Its number is the last mux input,
      * which is 4 on RP2040/RP2350A and 8 on RP2350B. */
@@ -193,6 +200,50 @@ static void op_adc_read(const char *params, api_reply_fn reply, void *ctx, long 
         snprintf(r, sizeof(r), "{\"channel\":%ld,\"raw\":%u,\"volts\":%.4f}", ch, raw, (double)volts);
     }
     api_reply_ok(reply, ctx, id, r);
+}
+
+static void op_adc_read_all(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    pins_init();
+    adc_init();
+    size_t n = 0;
+    int w = snprintf(io_buf, sizeof(io_buf), "{\"channels\":[");
+    if (w < 0 || (size_t)w >= sizeof(io_buf)) { goto nospace; }
+    n = (size_t)w;
+
+    for (unsigned ch = 0; ch < ADC_TEMPERATURE_CHANNEL_NUM; ch++) {
+        unsigned pin = ADC_BASE_PIN + ch;
+        const char *tag = adc_reserved_tag(pin);
+        if (tag) {
+            w = snprintf(io_buf + n, sizeof(io_buf) - n,
+                         "%s{\"channel\":%u,\"pin\":%u,\"reserved\":\"%s\"}",
+                         ch ? "," : "", ch, pin, tag);
+        } else {
+            adc_gpio_init(pin);
+            adc_select_input(ch);
+            uint16_t raw = adc_read();
+            float volts = (float)raw * 3.3f / (float)(ADC_RESULT_BITS + 1u);
+            w = snprintf(io_buf + n, sizeof(io_buf) - n,
+                         "%s{\"channel\":%u,\"pin\":%u,\"raw\":%u,\"volts\":%.4f}",
+                         ch ? "," : "", ch, pin, raw, (double)volts);
+        }
+        if (w < 0 || (size_t)w >= sizeof(io_buf) - n) { goto nospace; }
+        n += (size_t)w;
+    }
+
+    adc_set_temp_sensor_enabled(true);
+    adc_select_input(ADC_TEMPERATURE_CHANNEL_NUM);
+    uint16_t raw = adc_read();
+    float volts = (float)raw * 3.3f / (float)(ADC_RESULT_BITS + 1u);
+    float t = 27.0f - (volts - 0.706f) / 0.001721f;
+    w = snprintf(io_buf + n, sizeof(io_buf) - n,
+                 ",{\"channel\":%u,\"pin\":null,\"raw\":%u,\"volts\":%.4f,\"celsius\":%.2f,\"temp\":true}]}",
+                 (unsigned)ADC_TEMPERATURE_CHANNEL_NUM, raw, (double)volts, (double)t);
+    if (w < 0 || (size_t)w >= sizeof(io_buf) - n) { goto nospace; }
+    api_reply_ok(reply, ctx, id, io_buf);
+    return;
+nospace:
+    api_reply_err(reply, ctx, id, "io", "adc.read_all did not fit");
 }
 #endif
 
@@ -407,15 +458,6 @@ static const char *io_mcu(void) {
 #endif
 }
 
-#if CONFIG_IO_ADC
-static const char *adc_reserved_tag(unsigned pin) {
-    if (pin >= PIN_COUNT || !pins_is_reserved((uint8_t)pin)) { return NULL; }
-    const char *owner = pins_reserved_by((uint8_t)pin);
-    if (owner && strcmp(owner, "cyw43") == 0) { return "radio"; }
-    return owner && owner[0] ? owner : "reserved";
-}
-#endif
-
 static void op_io_caps(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
     pins_init();
@@ -487,6 +529,7 @@ static const op_def_t io_ops_tbl[] = {
 #endif
 #if CONFIG_IO_ADC
     { "adc.read",     op_adc_read },
+    { "adc.read_all", op_adc_read_all },
 #endif
 #if CONFIG_IO_I2C
     { "i2c.scan",     op_i2c_scan },

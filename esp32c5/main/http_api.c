@@ -11,8 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "sdkconfig.h"
+#include "api/topic_mask.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -40,6 +42,9 @@
 #include "smp_udp.h"
 #include "web_static.h"
 #include "wifi_sta.h"
+#if CONFIG_BTGW_USBH_MAX3421
+#include "usb/usbh_esp_core.h"
+#endif
 
 static const char *TAG = "http";
 static httpd_handle_t srv;
@@ -483,6 +488,7 @@ static esp_err_t pex_install_post(httpd_req_t *req) {
         return send_json(req, st, body);
     }
     pex_host_unlock();
+    http_api_emit("pex.changed", "{\"reason\":\"install\"}");
     char body[160];
     snprintf(body, sizeof body,
              "{\"ok\":true,\"installed\":true,\"slot\":%d,\"already\":%s,\"bytes\":%d}",
@@ -536,7 +542,340 @@ static void reply_err(char *dst, size_t cap, long id, const char *code, const ch
 
 static void reboot_timer(void *arg) { (void)arg; esp_restart(); }
 
-static int op_sys(const char *op, const char *frame, char *dst, size_t cap, const char **err) {
+/* ---- Per-client topic subscription masks (WS, BLE-WS, Serial-WS) -------- */
+typedef enum {
+    HTTP_CLI_WS     = 0,
+    HTTP_CLI_BLE    = 1,
+    HTTP_CLI_SERIAL = 2,
+} http_cli_kind_t;
+
+#define MAX_WS_SUBS  10
+#define MAX_BLE_SUBS 4
+
+typedef struct {
+    bool used;
+    int fd;
+    uint16_t mask;
+} ws_sub_t;
+
+typedef struct {
+    bool used;
+    uint16_t conn;
+    uint16_t mask;
+} ble_sub_t;
+
+typedef struct {
+    volatile bool active;
+    volatile uint16_t mask;
+} serial_sub_t;
+
+static ws_sub_t ws_subs[MAX_WS_SUBS];
+static ble_sub_t ble_subs[MAX_BLE_SUBS];
+static serial_sub_t serial_subs[2];
+static uint32_t evq_dropped;
+
+static void ws_sub_register(int fd) {
+    if (fd < 0 || !evq_mu) return;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    int free_i = -1;
+    for (int i = 0; i < MAX_WS_SUBS; i++) {
+        if (ws_subs[i].used && ws_subs[i].fd == fd) {
+            ws_subs[i].mask = TOPIC_MASK_DEFAULT_WS;
+            xSemaphoreGiveRecursive(evq_mu);
+            return;
+        }
+        if (!ws_subs[i].used && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) {
+        ws_subs[free_i].used = true;
+        ws_subs[free_i].fd = fd;
+        ws_subs[free_i].mask = TOPIC_MASK_DEFAULT_WS;
+    }
+    xSemaphoreGiveRecursive(evq_mu);
+}
+
+static void ws_sub_ensure(int fd) {
+    if (fd < 0 || !evq_mu) return;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    int free_i = -1;
+    for (int i = 0; i < MAX_WS_SUBS; i++) {
+        if (ws_subs[i].used && ws_subs[i].fd == fd) {
+            xSemaphoreGiveRecursive(evq_mu);
+            return;
+        }
+        if (!ws_subs[i].used && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) {
+        ws_subs[free_i].used = true;
+        ws_subs[free_i].fd = fd;
+        ws_subs[free_i].mask = TOPIC_MASK_DEFAULT_WS;
+    }
+    xSemaphoreGiveRecursive(evq_mu);
+}
+
+static void ws_sub_unregister(int fd) {
+    if (fd < 0 || !evq_mu) return;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    for (int i = 0; i < MAX_WS_SUBS; i++) {
+        if (ws_subs[i].used && ws_subs[i].fd == fd) {
+            ws_subs[i].used = false;
+            ws_subs[i].fd = -1;
+            ws_subs[i].mask = 0;
+        }
+    }
+    xSemaphoreGiveRecursive(evq_mu);
+}
+
+static void ble_sub_ensure(uint16_t conn) {
+    if (!evq_mu) return;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    int free_i = -1;
+    for (int i = 0; i < MAX_BLE_SUBS; i++) {
+        if (ble_subs[i].used && ble_subs[i].conn == conn) {
+            xSemaphoreGiveRecursive(evq_mu);
+            return;
+        }
+        if (!ble_subs[i].used && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) {
+        ble_subs[free_i].used = true;
+        ble_subs[free_i].conn = conn;
+        ble_subs[free_i].mask = TOPIC_MASK_DEFAULT_SLOW;
+    }
+    xSemaphoreGiveRecursive(evq_mu);
+}
+
+static void ble_sub_sync(void) {
+    if (!evq_mu) return;
+    uint16_t live[MAX_BLE_SUBS];
+    int nlive = ble_pex_ws_list_subs(live, MAX_BLE_SUBS);
+    uint16_t closed[MAX_BLE_SUBS];
+    int nclosed = 0;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    for (int i = 0; i < MAX_BLE_SUBS; i++) {
+        if (!ble_subs[i].used) continue;
+        bool found = false;
+        for (int j = 0; j < nlive; j++) {
+            if (live[j] == ble_subs[i].conn) { found = true; break; }
+        }
+        if (!found) {
+            if (nclosed < MAX_BLE_SUBS) closed[nclosed++] = ble_subs[i].conn;
+            ble_subs[i].used = false;
+            ble_subs[i].conn = 0;
+            ble_subs[i].mask = 0;
+        }
+    }
+    for (int j = 0; j < nlive; j++) {
+        bool exists = false;
+        int free_i = -1;
+        for (int i = 0; i < MAX_BLE_SUBS; i++) {
+            if (ble_subs[i].used && ble_subs[i].conn == live[j]) { exists = true; break; }
+            if (!ble_subs[i].used && free_i < 0) free_i = i;
+        }
+        if (!exists && free_i >= 0) {
+            ble_subs[free_i].used = true;
+            ble_subs[free_i].conn = live[j];
+            ble_subs[free_i].mask = TOPIC_MASK_DEFAULT_SLOW;
+        }
+    }
+    xSemaphoreGiveRecursive(evq_mu);
+    for (int k = 0; k < nclosed; k++) {
+        peer_fwd_client_closed(PEER_CLI_BLE, (int32_t)closed[k]);
+    }
+}
+
+void http_api_serial_open(int port_id) {
+    if (port_id < 0 || port_id > 1) return;
+    if (evq_mu) xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    serial_subs[port_id].mask = TOPIC_MASK_DEFAULT_SLOW;
+    serial_subs[port_id].active = true;
+    if (evq_mu) xSemaphoreGiveRecursive(evq_mu);
+}
+
+void http_api_serial_closed(int port_id) {
+    if (port_id < 0 || port_id > 1) return;
+    if (evq_mu) xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    serial_subs[port_id].active = false;
+    serial_subs[port_id].mask = TOPIC_MASK_DEFAULT_SLOW;
+    if (evq_mu) xSemaphoreGiveRecursive(evq_mu);
+    peer_fwd_client_closed(PEER_CLI_SERIAL, port_id);
+}
+
+bool http_api_serial_wants(int port_id, uint16_t topic_bit) {
+    if (port_id < 0 || port_id > 1) return false;
+    return serial_subs[port_id].active && (serial_subs[port_id].mask & topic_bit) != 0;
+}
+
+static uint16_t cli_sub_get(http_cli_kind_t kind, int id) {
+    uint16_t mask = (kind == HTTP_CLI_WS) ? TOPIC_MASK_DEFAULT_WS : TOPIC_MASK_DEFAULT_SLOW;
+    if (!evq_mu) return mask;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    if (kind == HTTP_CLI_WS) {
+        for (int i = 0; i < MAX_WS_SUBS; i++) {
+            if (ws_subs[i].used && ws_subs[i].fd == id) { mask = ws_subs[i].mask; break; }
+        }
+    } else if (kind == HTTP_CLI_BLE) {
+        for (int i = 0; i < MAX_BLE_SUBS; i++) {
+            if (ble_subs[i].used && ble_subs[i].conn == (uint16_t)id) { mask = ble_subs[i].mask; break; }
+        }
+    } else if (kind == HTTP_CLI_SERIAL && id >= 0 && id <= 1) {
+        if (serial_subs[id].active) mask = serial_subs[id].mask;
+    }
+    xSemaphoreGiveRecursive(evq_mu);
+    return mask;
+}
+
+static void cli_sub_set(http_cli_kind_t kind, int id, uint16_t mask) {
+    mask &= TOPIC_MASK_ALL;
+    if (!evq_mu) return;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    if (kind == HTTP_CLI_WS) {
+        int free_i = -1;
+        for (int i = 0; i < MAX_WS_SUBS; i++) {
+            if (ws_subs[i].used && ws_subs[i].fd == id) {
+                ws_subs[i].mask = mask;
+                xSemaphoreGiveRecursive(evq_mu);
+                return;
+            }
+            if (!ws_subs[i].used && free_i < 0) free_i = i;
+        }
+        if (free_i >= 0) {
+            ws_subs[free_i].used = true;
+            ws_subs[free_i].fd = id;
+            ws_subs[free_i].mask = mask;
+        }
+    } else if (kind == HTTP_CLI_BLE) {
+        int free_i = -1;
+        for (int i = 0; i < MAX_BLE_SUBS; i++) {
+            if (ble_subs[i].used && ble_subs[i].conn == (uint16_t)id) {
+                ble_subs[i].mask = mask;
+                xSemaphoreGiveRecursive(evq_mu);
+                return;
+            }
+            if (!ble_subs[i].used && free_i < 0) free_i = i;
+        }
+        if (free_i >= 0) {
+            ble_subs[free_i].used = true;
+            ble_subs[free_i].conn = (uint16_t)id;
+            ble_subs[free_i].mask = mask;
+        }
+    } else if (kind == HTTP_CLI_SERIAL && id >= 0 && id <= 1) {
+        serial_subs[id].active = true;
+        serial_subs[id].mask = mask;
+    }
+    xSemaphoreGiveRecursive(evq_mu);
+}
+
+/* Caller holds evq_mu. */
+static bool ws_any_wants_locked(uint16_t bit) {
+    for (int i = 0; i < MAX_WS_SUBS; i++) {
+        if (ws_subs[i].used && (ws_subs[i].mask & bit)) return true;
+    }
+    return false;
+}
+
+static bool ble_any_wants_locked(uint16_t bit) {
+    for (int i = 0; i < MAX_BLE_SUBS; i++) {
+        if (ble_subs[i].used && (ble_subs[i].mask & bit)) return true;
+    }
+    return false;
+}
+
+static bool serial_any_wants_locked(uint16_t bit) {
+    for (int p = 0; p < 2; p++) {
+        if (serial_subs[p].active && (serial_subs[p].mask & bit)) return true;
+    }
+    return false;
+}
+
+static bool any_client_wants(uint16_t bit) {
+    if (!evq_mu) return false;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    bool want = ws_any_wants_locked(bit) || ble_any_wants_locked(bit) || serial_any_wants_locked(bit);
+    xSemaphoreGiveRecursive(evq_mu);
+    return want;
+}
+
+int http_api_client_count(void) {
+    if (!evq_mu) return 0;
+    int n = 0;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    for (int i = 0; i < MAX_WS_SUBS; i++) if (ws_subs[i].used) n++;
+    for (int i = 0; i < MAX_BLE_SUBS; i++) if (ble_subs[i].used) n++;
+    for (int p = 0; p < 2; p++) if (serial_subs[p].active) n++;
+    xSemaphoreGiveRecursive(evq_mu);
+    return n;
+}
+
+static void parse_topic_params(const char *frame, uint16_t *bits_out, bool *has_spec_out) {
+    uint16_t bits = 0;
+    bool has = false;
+    int64_t mval = 0;
+    if (pex_json_int(frame, "params.mask", &mval)) {
+        bits |= (uint16_t)(mval & TOPIC_MASK_ALL);
+        has = true;
+    }
+    int n = pex_json_len(frame, "params.topics");
+    if (n >= 0) {
+        has = true;
+        for (int i = 0; i < n && i < 32; i++) {
+            char key[28], name[40];
+            snprintf(key, sizeof key, "params.topics.%d", i);
+            if (pex_json_str(frame, key, name, sizeof name)) {
+                bits |= topic_mask_name(name, strlen(name));
+            }
+        }
+    } else {
+        char single[40];
+        if (pex_json_str(frame, "params.topics", single, sizeof single)) {
+            has = true;
+            bits |= topic_mask_name(single, strlen(single));
+        }
+    }
+    *bits_out = (uint16_t)(bits & TOPIC_MASK_ALL);
+    *has_spec_out = has;
+}
+
+static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
+                  const char **err, http_cli_kind_t cli_kind, int cli_id) {
+    if (!strcmp(op, "sys.sub")) {
+        uint16_t bits = 0;
+        bool has_spec = false;
+        int add = 0;
+        parse_topic_params(frame, &bits, &has_spec);
+        pex_json_bool(frame, "params.add", &add);
+        uint16_t cur = cli_sub_get(cli_kind, cli_id);
+        if (has_spec) {
+            cur = add ? (uint16_t)((cur | bits) & TOPIC_MASK_ALL)
+                      : (uint16_t)(bits & TOPIC_MASK_ALL);
+            cli_sub_set(cli_kind, cli_id, cur);
+        }
+        char tbuf[160];
+        topic_mask_format_json(cur, tbuf, sizeof tbuf);
+        snprintf(dst, cap, "{\"mask\":%u,\"topics\":%s}", (unsigned)cur, tbuf);
+        return 0;
+    }
+    if (!strcmp(op, "sys.unsub")) {
+        uint16_t bits = 0;
+        bool has_spec = false;
+        parse_topic_params(frame, &bits, &has_spec);
+        uint16_t cur = cli_sub_get(cli_kind, cli_id);
+        if (has_spec) {
+            cur = (uint16_t)(cur & ~bits & TOPIC_MASK_ALL);
+            cli_sub_set(cli_kind, cli_id, cur);
+        }
+        char tbuf[160];
+        topic_mask_format_json(cur, tbuf, sizeof tbuf);
+        snprintf(dst, cap, "{\"mask\":%u,\"topics\":%s}", (unsigned)cur, tbuf);
+        return 0;
+    }
+    if (!strcmp(op, "sys.ping")) {
+        uint16_t cur = cli_sub_get(cli_kind, cli_id);
+        snprintf(dst, cap, "{\"uptime_ms\":%llu,\"dropped\":%lu,\"sub_mask\":%u}",
+                 (unsigned long long)(esp_timer_get_time() / 1000),
+                 (unsigned long)evq_dropped, (unsigned)cur);
+        return 0;
+    }
     if (!strcmp(op, "sys.info")) {
         uint32_t fs_used = 0, fs_total = 0, fs_blk = 4096, fs_blks = 0, fs_ublks = 0;
         bool fs_ok = fs_usage(&fs_used, &fs_total, &fs_blk, &fs_blks, &fs_ublks) == 0;
@@ -550,7 +889,12 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap, cons
 #else
                  "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\"],"
 #endif
+#if CONFIG_BTGW_USBH_MAX3421
+                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\",\"usb\"%s],"
+#else
                  "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\"%s],"
+#endif
+                 "\"events\":[\"fs.changed\",\"pex.changed\",\"sys.sub\",\"sys.ping\"],"
                  "\"fs\":{\"mounted\":%s,\"block\":%lu,\"size\":%lu,\"used\":%lu,\"free\":%lu,\"blocks\":%lu,\"used_blocks\":%lu},"
                  "\"psram\":%s}",
                  (unsigned long long)(esp_timer_get_time() / 1000), web_static_has_index() ? 1 : 0,
@@ -580,7 +924,12 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap, cons
         /* Read-only sizing data for the per-board Kconfig: internal heap now,
          * its low-water mark, the largest block, and each task's least free
          * stack since boot (bytes). */
-        static const char *const TASKS[] = { "poll", "eth", "smp", "httpd", "nimble_host", "tiT", "wifi", "main" };
+        static const char *const TASKS[] = {
+            "poll", "eth", "smp", "httpd", "nimble_host", "tiT", "wifi", "main"
+#if CONFIG_BTGW_USBH_MAX3421
+            , "usbh"
+#endif
+        };
         size_t n = (size_t)snprintf(dst, cap,
             "{\"heap_free\":%u,\"heap_min\":%u,\"heap_largest\":%u,\"psram_free\":%u,\"stack_free\":{",
             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
@@ -707,40 +1056,46 @@ static int op_fs_stat(const char *frame, char *dst, size_t cap, const char **err
     return 0;
 }
 
-/* Events the websocket pushes. tel.sample is one a second; a PEX module's
- * bus events (profile.anker.telemetry) are up to a few KB. A file op answers
- * busy while any of these are still queued, and the flush below sends one
- * before that busy reply.
- *
- * The queue is one FIFO of lines, each stored as a 2-byte length and the
- * text. A line that does not fit drops the oldest lines first; a line longer
- * than the whole queue is dropped. http_api_emit writes in place, so the
- * 4 KB poll task does not carry a line buffer. tel_n counts queued lines. */
+/* Events the websocket pushes. Each entry in evq stores a 4-byte header
+ * [len_lo, len_hi, bit_lo, bit_hi] followed by the JSON text. A line that
+ * does not fit drops the oldest lines first; a line longer than the whole
+ * queue is dropped. http_api_emit fast-path short-circuits when no connected
+ * client subscribes to the event's topic bit. */
+#define EVQ_HDR 4u
 static uint8_t *evq;
 static size_t evq_used;
 static int tel_n;
 static int flush_posted;
 static int64_t next_tel;
 
-/* BLE-WS (NUS) async event FIFO; mirrors non-tel.sample events when a BLE
- * central is subscribed to NUS TX notifications. Allocated via buf_alloc()
- * so it lives in PSRAM on PSRAM boards and holds large PEX driver telemetry
- * payloads (e.g. Anker ~3 KB JSON) without silent drops. */
-#define BLE_EVQ_BYTES 3584
+/* Explicit UI/gateway scan window (scan.start / scan.stop). Background PEX
+ * driver hunts (e.g. Anker periodic scan) do not emit scan.device. */
+static bool gw_scan_active;
+static int64_t gw_scan_until_us;
+
+/* BLE-WS (NUS) async event FIFO; each entry stores a 6-byte header
+ * [len_lo, len_hi, bit_lo, bit_hi, conn_lo, conn_hi] where conn == 0xFFFF
+ * means broadcast to all BLE-WS centrals subscribed to `bit`, and any other
+ * value targets one specific conn_handle (peer_fwd per-client filtering). */
+#define BLE_EVQ_BYTES 3584u
+#define BLE_EVQ_HDR   6u
+#define BLE_CONN_ALL  0xFFFFu
 static uint8_t *ble_evq;
 static size_t ble_evq_used;
 static int ble_evq_n;
 
-static int dispatch_op(const char *frame, char *dst, size_t cap);
+static int dispatch_op(const char *frame, char *dst, size_t cap,
+                       http_cli_kind_t cli_kind, int cli_id);
 
 /* Caller holds evq_mu. */
-static void ble_evq_drop_first(void) {
-    if (ble_evq_n <= 0 || ble_evq_used < 2) { ble_evq_used = 0; ble_evq_n = 0; return; }
-    size_t n = 2 + ((size_t)ble_evq[0] | ((size_t)ble_evq[1] << 8));
+static void ble_evq_drop_first(bool count_drop) {
+    if (ble_evq_n <= 0 || ble_evq_used < BLE_EVQ_HDR) { ble_evq_used = 0; ble_evq_n = 0; return; }
+    size_t n = BLE_EVQ_HDR + ((size_t)ble_evq[0] | ((size_t)ble_evq[1] << 8));
     if (n > ble_evq_used) n = ble_evq_used;
     memmove(ble_evq, ble_evq + n, ble_evq_used - n);
     ble_evq_used -= n;
     ble_evq_n--;
+    if (count_drop) evq_dropped++;
 }
 
 static int ws_file_frame(const char *frame) {
@@ -750,49 +1105,89 @@ static int ws_file_frame(const char *frame) {
 }
 
 /* Caller holds evq_mu. */
-static void evq_drop_first(void) {
-    if (tel_n <= 0 || evq_used < 2) { evq_used = 0; tel_n = 0; return; }
-    size_t n = 2 + ((size_t)evq[0] | ((size_t)evq[1] << 8));
+static void evq_drop_first(bool count_drop) {
+    if (tel_n <= 0 || evq_used < EVQ_HDR) { evq_used = 0; tel_n = 0; return; }
+    size_t n = EVQ_HDR + ((size_t)evq[0] | ((size_t)evq[1] << 8));
     if (n > evq_used) n = evq_used;
     memmove(evq, evq + n, evq_used - n);
     evq_used -= n;
     tel_n--;
+    if (count_drop) evq_dropped++;
+}
+
+/* Caller holds evq_mu. Push one already-formatted line into ble_evq. */
+static void ble_evq_push_locked(const char *line, size_t len, uint16_t bit, uint16_t target_conn) {
+    if (!ble_evq || !line || !len || len + BLE_EVQ_HDR > BLE_EVQ_BYTES) return;
+    while (ble_evq_n > 0 && ble_evq_used + BLE_EVQ_HDR + len > BLE_EVQ_BYTES)
+        ble_evq_drop_first(true);
+    if (ble_evq_used + BLE_EVQ_HDR + len <= BLE_EVQ_BYTES) {
+        uint8_t *bat = ble_evq + ble_evq_used;
+        bat[0] = (uint8_t)(len & 0xffu);
+        bat[1] = (uint8_t)(len >> 8);
+        bat[2] = (uint8_t)(bit & 0xffu);
+        bat[3] = (uint8_t)(bit >> 8);
+        bat[4] = (uint8_t)(target_conn & 0xffu);
+        bat[5] = (uint8_t)(target_conn >> 8);
+        memcpy(bat + BLE_EVQ_HDR, line, len);
+        ble_evq_used += BLE_EVQ_HDR + len;
+        ble_evq_n++;
+    }
+}
+
+/* Caller holds evq_mu. Emit to serial ports subscribed to `bit`. */
+static void serial_emit_filtered_locked(const char *line, size_t len, uint16_t bit) {
+    for (int p = 0; p < 2; p++) {
+        if (serial_subs[p].active && (serial_subs[p].mask & bit)) {
+            serial_cli_emit_event_port(p, line, len);
+        }
+    }
+}
+
+static bool ws_snap_wants(const ws_sub_t *snap, int fd, uint16_t bit) {
+    for (int i = 0; i < MAX_WS_SUBS; i++) {
+        if (snap[i].used && snap[i].fd == fd) return (snap[i].mask & bit) != 0;
+    }
+    return (TOPIC_MASK_DEFAULT_WS & bit) != 0;
 }
 
 static void flush_one_locked(void) {
-    int fds[6];
-    size_t nfd = 6;
-    int wsfd[6];
+    int fds[12];
+    size_t nfd = 12;
+    int wsfd[12];
     int nw = 0;
     size_t i;
     httpd_ws_frame_t frame;
     uint8_t small[512];
     uint8_t *buf = NULL;
     size_t flen = 0;
+    uint16_t bit = TOPIC_BIT_SYS;
+    ws_sub_t snap[MAX_WS_SUBS];
     if (tel_n <= 0 || !srv || !evq_mu) return;
     if (httpd_get_client_list(srv, &nfd, fds) != ESP_OK) return;
-    for (i = 0; i < nfd && nw < 6; i++) {
+    for (i = 0; i < nfd && nw < 12; i++) {
         if (httpd_ws_get_fd_info(srv, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) wsfd[nw++] = fds[i];
     }
     /* Copy and pop under evq_mu, then release evq_mu BEFORE network I/O so a
      * stalled/dead Wi-Fi TCP socket never blocks http_api_emit or BLE-WS! */
     xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
-    if (tel_n <= 0 || evq_used < 2) {
-        if (tel_n > 0) evq_drop_first();
+    if (tel_n <= 0 || evq_used < EVQ_HDR) {
+        if (tel_n > 0) evq_drop_first(false);
         xSemaphoreGiveRecursive(evq_mu);
         return;
     }
     if (nw == 0) {
-        evq_drop_first();
+        evq_drop_first(false);
         xSemaphoreGiveRecursive(evq_mu);
         return;
     }
     flen = (size_t)evq[0] | ((size_t)evq[1] << 8);
-    if (flen > 0 && 2 + flen <= evq_used) {
+    bit = (uint16_t)((uint16_t)evq[2] | ((uint16_t)evq[3] << 8));
+    memcpy(snap, ws_subs, sizeof snap);
+    if (flen > 0 && EVQ_HDR + flen <= evq_used) {
         buf = (flen <= sizeof small) ? small : (uint8_t *)malloc(flen);
-        if (buf) memcpy(buf, evq + 2, flen);
+        if (buf) memcpy(buf, evq + EVQ_HDR, flen);
     }
-    evq_drop_first();
+    evq_drop_first(false);
     xSemaphoreGiveRecursive(evq_mu);
 
     if (!buf || !flen) return;
@@ -801,9 +1196,11 @@ static void flush_one_locked(void) {
     frame.payload = buf;
     frame.len = flen;
     for (i = 0; i < (size_t)nw; i++) {
+        if (!ws_snap_wants(snap, wsfd[i], bit)) continue;
         if (httpd_ws_send_frame_async(srv, wsfd[i], &frame) != ESP_OK) {
             /* Evict dead/half-open Wi-Fi WS sessions immediately so they stop
              * stalling httpd on subsequent frames. */
+            ws_sub_unregister(wsfd[i]);
             httpd_sess_trigger_close(srv, wsfd[i]);
         }
     }
@@ -812,45 +1209,76 @@ static void flush_one_locked(void) {
 
 static void tel_work(void *arg) {
     (void)arg;
-    flush_one_locked();
-    flush_posted = 0;
-}
-
-/* Caller holds evq_mu. Mirrors an async event line to serial RPC and BLE-WS. */
-static void mirror_event_locked(const char *line, size_t len) {
-    serial_cli_emit_event(line, len);
-    if (ble_evq && len + 2 <= BLE_EVQ_BYTES && ble_pex_ws_has_subs()) {
-        while (ble_evq_n > 0 && ble_evq_used + 2 + len > BLE_EVQ_BYTES) ble_evq_drop_first();
-        if (ble_evq_used + 2 + len <= BLE_EVQ_BYTES) {
-            uint8_t *bat = ble_evq + ble_evq_used;
-            bat[0] = (uint8_t)(len & 0xff);
-            bat[1] = (uint8_t)(len >> 8);
-            memcpy(bat + 2, line, len);
-            ble_evq_used += 2 + len;
-            ble_evq_n++;
-        }
+    for (int k = 0; k < 4 && tel_n > 0; k++) {
+        flush_one_locked();
     }
+    flush_posted = 0;
 }
 
 void http_api_emit(const char *topic, const char *json) {
     if (!topic || !evq_mu || !evq) return;
+    uint16_t bit = topic_mask_bit(topic);
     if (!json || !*json) json = "null";
     /* {"evt":"<topic>","data":<json>} */
     size_t len = 18 + strlen(topic) + strlen(json);
-    if (len > 0xffff || len + 2 > EVQ_BYTES) return;
+    if (len > 0xffff) return;
+
     xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
-    while (tel_n > 0 && evq_used + 2 + len + 1 > EVQ_BYTES) evq_drop_first();
-    uint8_t *at = evq + evq_used;
-    /* +1: snprintf's NUL lands past the line and is not counted. */
-    int n = snprintf((char *)at + 2, EVQ_BYTES - evq_used - 2, "{\"evt\":\"%s\",\"data\":%s}", topic, json);
-    if (n > 0 && (size_t)n == len) {
-        at[0] = (uint8_t)(len & 0xff);
-        at[1] = (uint8_t)(len >> 8);
-        evq_used += 2 + len;
-        tel_n++;
-        /* Mirror async events (except 1 Hz tel.sample) to serial RPC and BLE-WS clients. */
-        if (strcmp(topic, "tel.sample") != 0) {
-            mirror_event_locked((const char *)at + 2, len);
+    bool want_ws  = ws_any_wants_locked(bit);
+    bool want_ble = ble_any_wants_locked(bit);
+    bool want_ser = serial_any_wants_locked(bit);
+    if (!want_ws && !want_ble && !want_ser) {
+        xSemaphoreGiveRecursive(evq_mu);
+        return;
+    }
+
+    if (want_ws && len + EVQ_HDR + 1 <= EVQ_BYTES) {
+        while (tel_n > 0 && evq_used + EVQ_HDR + len + 1 > EVQ_BYTES) evq_drop_first(true);
+        uint8_t *at = evq + evq_used;
+        int n = snprintf((char *)at + EVQ_HDR, EVQ_BYTES - evq_used - EVQ_HDR,
+                         "{\"evt\":\"%s\",\"data\":%s}", topic, json);
+        if (n > 0 && (size_t)n == len) {
+            at[0] = (uint8_t)(len & 0xffu);
+            at[1] = (uint8_t)(len >> 8);
+            at[2] = (uint8_t)(bit & 0xffu);
+            at[3] = (uint8_t)(bit >> 8);
+            evq_used += EVQ_HDR + len;
+            tel_n++;
+            if (want_ser) serial_emit_filtered_locked((const char *)at + EVQ_HDR, len, bit);
+            if (want_ble) ble_evq_push_locked((const char *)at + EVQ_HDR, len, bit, BLE_CONN_ALL);
+        }
+        xSemaphoreGiveRecursive(evq_mu);
+        return;
+    }
+
+    if (want_ble && ble_evq && len + BLE_EVQ_HDR + 1 <= BLE_EVQ_BYTES) {
+        while (ble_evq_n > 0 && ble_evq_used + BLE_EVQ_HDR + len + 1 > BLE_EVQ_BYTES)
+            ble_evq_drop_first(true);
+        uint8_t *bat = ble_evq + ble_evq_used;
+        int n = snprintf((char *)bat + BLE_EVQ_HDR, BLE_EVQ_BYTES - ble_evq_used - BLE_EVQ_HDR,
+                         "{\"evt\":\"%s\",\"data\":%s}", topic, json);
+        if (n > 0 && (size_t)n == len) {
+            bat[0] = (uint8_t)(len & 0xffu);
+            bat[1] = (uint8_t)(len >> 8);
+            bat[2] = (uint8_t)(bit & 0xffu);
+            bat[3] = (uint8_t)(bit >> 8);
+            bat[4] = (uint8_t)(BLE_CONN_ALL & 0xffu);
+            bat[5] = (uint8_t)(BLE_CONN_ALL >> 8);
+            ble_evq_used += BLE_EVQ_HDR + len;
+            ble_evq_n++;
+            if (want_ser) serial_emit_filtered_locked((const char *)bat + BLE_EVQ_HDR, len, bit);
+        }
+        xSemaphoreGiveRecursive(evq_mu);
+        return;
+    }
+
+    if (want_ser) {
+        char sbuf[512];
+        char *dst = (len + 1 <= sizeof sbuf) ? sbuf : (char *)malloc(len + 1);
+        if (dst) {
+            int n = snprintf(dst, len + 1, "{\"evt\":\"%s\",\"data\":%s}", topic, json);
+            if (n > 0 && (size_t)n == len) serial_emit_filtered_locked(dst, len, bit);
+            if (dst != sbuf) free(dst);
         }
     }
     xSemaphoreGiveRecursive(evq_mu);
@@ -858,11 +1286,22 @@ void http_api_emit(const char *topic, const char *json) {
 
 void http_api_broadcast_raw(const char *line) {
     if (!line || !*line || !evq_mu) return;
-    if (strstr(line, "\"evt\":\"tel.sample\"") != NULL) return;
     size_t len = strlen(line);
     if (len == 0 || len > 0xffff) return;
+    uint16_t bit = topic_mask_from_json(line, len);
+    if (!bit) bit = TOPIC_BIT_PEX;
     xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
-    mirror_event_locked(line, len);
+    bool want_ble = ble_any_wants_locked(bit);
+    bool want_ser = serial_any_wants_locked(bit);
+    if (want_ser) serial_emit_filtered_locked(line, len, bit);
+    if (want_ble) ble_evq_push_locked(line, len, bit, BLE_CONN_ALL);
+    xSemaphoreGiveRecursive(evq_mu);
+}
+
+void http_api_emit_ble_conn(uint16_t conn, const char *line, size_t len) {
+    if (!line || !len || len > 0xffff || !evq_mu || !ble_evq) return;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    ble_evq_push_locked(line, len, TOPIC_MASK_ALL, conn);
     xSemaphoreGiveRecursive(evq_mu);
 }
 
@@ -875,6 +1314,7 @@ static void ble_ws_peer_reply(const char *line, void *user) {
 
 static void ble_ws_poll(void) {
     if (!mu || !req_buf || !out_buf) return;
+    ble_sub_sync();
     /* 1. Drain queued inbound NUS JSON-RPC command lines (reusing req_buf under mu). */
     for (int i = 0; i < 8; i++) {
         uint16_t bconn = 0;
@@ -884,6 +1324,7 @@ static void ble_ws_poll(void) {
             xSemaphoreGiveRecursive(mu);
             break;
         }
+        ble_sub_ensure(bconn);
         const char *p = req_buf;
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
         bool maybe_peer = false;
@@ -896,17 +1337,18 @@ static void ble_ws_poll(void) {
             char *copy = (char *)malloc(rn + 1);
             const char *src = copy ? (char *)memcpy(copy, req_buf, rn + 1) : req_buf;
             xSemaphoreGiveRecursive(mu);
-            bool handled = peer_fwd_handle_cb(src, ble_ws_peer_reply, (void *)(uintptr_t)bconn);
+            bool handled = peer_fwd_handle_client(src, PEER_CLI_BLE, (int32_t)bconn,
+                                                  ble_ws_peer_reply, (void *)(uintptr_t)bconn);
             if (!handled) {
                 xSemaphoreTakeRecursive(mu, portMAX_DELAY);
-                int on = dispatch_op(src, out_buf, OUT_SZ);
+                int on = dispatch_op(src, out_buf, OUT_SZ, HTTP_CLI_BLE, (int)bconn);
                 if (on > 0) ble_pex_ws_send_line(bconn, out_buf, (size_t)on);
                 xSemaphoreGiveRecursive(mu);
             }
             free(copy);
             continue;
         }
-        int on = dispatch_op(req_buf, out_buf, OUT_SZ);
+        int on = dispatch_op(req_buf, out_buf, OUT_SZ, HTTP_CLI_BLE, (int)bconn);
         if (on > 0) ble_pex_ws_send_line(bconn, out_buf, (size_t)on);
         xSemaphoreGiveRecursive(mu);
     }
@@ -915,20 +1357,36 @@ static void ble_ws_poll(void) {
     if (!evq_mu || !ble_evq || ble_evq_n <= 0) return;
     for (int k = 0; k < 2; k++) {
         size_t elen = 0;
+        uint16_t ebit = 0;
+        uint16_t target_conn = BLE_CONN_ALL;
+        ble_sub_t bsnap[MAX_BLE_SUBS];
         xSemaphoreTakeRecursive(mu, portMAX_DELAY);
         xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
-        if (ble_evq_n > 0 && ble_evq_used >= 2) {
+        if (ble_evq_n > 0 && ble_evq_used >= BLE_EVQ_HDR) {
             elen = (size_t)ble_evq[0] | ((size_t)ble_evq[1] << 8);
-            if (elen > 0 && 2 + elen <= ble_evq_used && elen < OUT_SZ) {
-                memcpy(out_buf, ble_evq + 2, elen);
+            ebit = (uint16_t)((uint16_t)ble_evq[2] | ((uint16_t)ble_evq[3] << 8));
+            target_conn = (uint16_t)((uint16_t)ble_evq[4] | ((uint16_t)ble_evq[5] << 8));
+            memcpy(bsnap, ble_subs, sizeof bsnap);
+            if (elen > 0 && BLE_EVQ_HDR + elen <= ble_evq_used && elen < OUT_SZ) {
+                memcpy(out_buf, ble_evq + BLE_EVQ_HDR, elen);
                 out_buf[elen] = 0;
             } else {
                 elen = 0;
             }
-            ble_evq_drop_first();
+            ble_evq_drop_first(false);
         }
         xSemaphoreGiveRecursive(evq_mu);
-        if (elen) ble_pex_ws_broadcast_line(out_buf, elen);
+        if (elen) {
+            if (target_conn != BLE_CONN_ALL) {
+                ble_pex_ws_send_line(target_conn, out_buf, elen);
+            } else {
+                for (int i = 0; i < MAX_BLE_SUBS; i++) {
+                    if (bsnap[i].used && (bsnap[i].mask & ebit)) {
+                        ble_pex_ws_send_line(bsnap[i].conn, out_buf, elen);
+                    }
+                }
+            }
+        }
         xSemaphoreGiveRecursive(mu);
         if (!elen) break;
     }
@@ -941,23 +1399,31 @@ void http_api_poll(void) {
     ble_ws_poll();
     if (now >= next_tel) {
         next_tel = now + 1000000;
-        snprintf(data, sizeof data, "{\"heap\":%lu,\"uptime_ms\":%llu}",
-                 (unsigned long)esp_get_free_heap_size(),
-                 (unsigned long long)(now / 1000));
-        http_api_emit("tel.sample", data);
+        /* Only emit 1 Hz tel.sample when a client explicitly subscribed to TOPIC_BIT_TEL. */
+        if (any_client_wants(TOPIC_BIT_TEL)) {
+            snprintf(data, sizeof data, "{\"heap\":%lu,\"uptime_ms\":%llu}",
+                     (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long long)(now / 1000));
+            http_api_emit("tel.sample", data);
+        }
     }
-    /* scan.device for devices heard since the last pass (a few per pass, so
-     * a busy room does not push out everything else), and scan.done once
-     * when scanning stops. */
-    static int was_scanning;
+    /* scan.device only when an explicit gateway/UI scan (scan.start) is active,
+     * never during background PEX driver hunts (e.g. Anker hunting). */
+    static bool was_gw_scanning;
     static char dev[768];
-    int scanning = pex_bt_scanning() > 0;
-    for (int k = 0; k < 3 && scanning; k++) {
-        if (ble_scan_next_dirty(dev, sizeof dev) <= 0) break;
-        http_api_emit("scan.device", dev);
+    if (gw_scan_active && gw_scan_until_us > 0 && now >= gw_scan_until_us) {
+        gw_scan_active = false;
+        gw_scan_until_us = 0;
+        ble_scan_set_ui_active(false);
     }
-    if (was_scanning && !scanning) http_api_emit("scan.done", "{}");
-    was_scanning = scanning;
+    if (gw_scan_active && pex_bt_scanning() > 0) {
+        for (int k = 0; k < 3; k++) {
+            if (ble_scan_next_dirty(dev, sizeof dev) <= 0) break;
+            http_api_emit("scan.device", dev);
+        }
+    }
+    if (was_gw_scanning && !gw_scan_active) http_api_emit("scan.done", "{}");
+    was_gw_scanning = gw_scan_active;
     if (!srv || !mu || flush_posted || tel_n <= 0) return;
     flush_posted = 1;
     if (httpd_queue_work(srv, tel_work, NULL) != ESP_OK) flush_posted = 0;
@@ -1088,11 +1554,17 @@ static int op_scan(const char *op, const char *frame, char *dst, size_t cap, con
         int rc = pex_scan_sched_gateway(dur > 0 ? (uint32_t)dur : 0, active, &f);
         pex_host_unlock();
         if (rc < 0) { *err = "controller is not up"; return -1; }
+        gw_scan_active = true;
+        gw_scan_until_us = dur > 0 ? (esp_timer_get_time() + dur * 1000LL) : 0;
+        ble_scan_set_ui_active(true);
         snprintf(dst, cap, "{\"scanning\":true,\"active\":%s,\"duration_ms\":%lld}",
                  active ? "true" : "false", (long long)dur);
         return 0;
     }
     if (!strcmp(op, "scan.stop")) {
+        gw_scan_active = false;
+        gw_scan_until_us = 0;
+        ble_scan_set_ui_active(false);
         pex_host_lock();
         pex_scan_sched_gateway_stop();
         pex_host_unlock();
@@ -1121,7 +1593,7 @@ static int op_scan(const char *op, const char *frame, char *dst, size_t cap, con
         if (i < total) snprintf(next, sizeof next, "%d", i);
         else snprintf(next, sizeof next, "null");
         snprintf(dst + n, cap - n, "],\"scanning\":%s,\"total\":%d,\"next\":%s}",
-                 pex_bt_scanning() > 0 ? "true" : "false", total, next);
+                 gw_scan_active ? "true" : "false", total, next);
         return 0;
     }
     *err = "not supported on this image";
@@ -1169,7 +1641,12 @@ static int bus_builtin_hook(const char *op, const char *params_json, char *reply
         return (int)strlen(reply);
     }
     int is_ui_reload = !strcmp(op, "ui.reload");
-    if (!is_ui_reload && strncmp(op, "psram.", 6) != 0) return PEX_ENOENT;
+#if CONFIG_BTGW_USBH_MAX3421
+    int is_usb_op = !strncmp(op, "usb.", 4);
+#else
+    int is_usb_op = 0;
+#endif
+    if (!is_ui_reload && !is_usb_op && strncmp(op, "psram.", 6) != 0) return PEX_ENOENT;
     /* Wrap params_json as {"params":...} so handlers can parse params.* */
     static char wrapped[512];
     int wn = snprintf(wrapped, sizeof wrapped, "{\"params\":%s}",
@@ -1178,6 +1655,10 @@ static int bus_builtin_hook(const char *op, const char *params_json, char *reply
     const char *err = NULL, *code = NULL;
     int rc = is_ui_reload
         ? pex_esp_ui_reload_op(wrapped, reply, cap, &err)
+#if CONFIG_BTGW_USBH_MAX3421
+        : is_usb_op
+            ? usbh_esp_rpc_op(op, wrapped, reply, cap, &err, &code)
+#endif
         : psram_esp_op_dispatch(op, wrapped, reply, cap, &err, &code);
     if (rc != 0) {
         if (err) snprintf(reply, cap, "%s", err);
@@ -1252,7 +1733,8 @@ static int op_mdns(const char *op, const char *frame, char *dst, size_t cap,
     return -1;
 }
 
-static int dispatch_op(const char *frame, char *dst, size_t cap) {
+static int dispatch_op(const char *frame, char *dst, size_t cap,
+                       http_cli_kind_t cli_kind, int cli_id) {
     long id = json_id(frame);
     char op[48];
     if (!pex_json_str(frame, "op", op, sizeof op)) {
@@ -1272,11 +1754,14 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
         pex_host_poll();
         snprintf(result, rcap, "{\"started\":true}");
         rc = 0;
-    } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, rcap, &err);
+    } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, rcap, &err, cli_kind, cli_id);
     else if (!strncmp(op, "wifi.", 5)) rc = op_wifi(op, frame, result, rcap, &err);
     else if (!strncmp(op, "mdns.", 5)) rc = op_mdns(op, frame, result, rcap, &err, &code);
     else if (!strncmp(op, "scan.", 5)) rc = op_scan(op, frame, result, rcap, &err);
     else if (!strncmp(op, "psram.", 6)) rc = psram_esp_op_dispatch(op, frame, result, rcap, &err, &code);
+#if CONFIG_BTGW_USBH_MAX3421
+    else if (!strncmp(op, "usb.", 4)) rc = usbh_esp_rpc_op(op, frame, result, rcap, &err, &code);
+#endif
     else if (!strcmp(op, "ui.list")) {
         rc = pex_esp_ui_list_json(result, rcap);
         if (rc) err = "ui list too large";
@@ -1299,16 +1784,60 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
     return (int)strlen(dst);
 }
 
-int http_api_dispatch_line(const char *line, char *out, size_t out_cap) {
+int http_api_dispatch_serial(int port_id, const char *line, char *out, size_t out_cap) {
     if (!line || !out || out_cap < 2u || !mu || !result_buf) return -1;
     xSemaphoreTakeRecursive(mu, portMAX_DELAY);
-    int n = dispatch_op(line, out, out_cap);
+    int n = dispatch_op(line, out, out_cap, HTTP_CLI_SERIAL, port_id);
     xSemaphoreGiveRecursive(mu);
     return n;
 }
 
+int http_api_dispatch_line(const char *line, char *out, size_t out_cap) {
+    return http_api_dispatch_serial(0, line, out, out_cap);
+}
+
+static void ws_close_fn(httpd_handle_t hd, int sockfd) {
+    (void)hd;
+    ws_sub_unregister(sockfd);
+    peer_fwd_client_closed(PEER_CLI_WS, sockfd);
+    close(sockfd);
+}
+
+static void fs_watch_cb(const char *path, const char *op) {
+    if (!path || !path[0] || !op || cfg_hidden(path)) return;
+    if (!any_client_wants(TOPIC_BIT_FS)) return;
+    char esc[200];
+    char payload[320];
+    json_escape(esc, sizeof esc, path);
+    if (strcmp(op, "delete") == 0) {
+        snprintf(payload, sizeof payload, "{\"path\":\"%s\",\"op\":\"delete\",\"missing\":true}", esc);
+    } else {
+        size_t sz = 0;
+        uint32_t h = 0;
+        if (fs_stat(path, &sz)) {
+            if (sz <= 65536u && file_hash(path, sz, &h) == 0) {
+                snprintf(payload, sizeof payload,
+                         "{\"path\":\"%s\",\"op\":\"%s\",\"size\":%lu,\"hash\":\"%08lx\"}",
+                         esc, op, (unsigned long)sz, (unsigned long)h);
+            } else {
+                snprintf(payload, sizeof payload,
+                         "{\"path\":\"%s\",\"op\":\"%s\",\"size\":%lu}",
+                         esc, op, (unsigned long)sz);
+            }
+        } else {
+            snprintf(payload, sizeof payload, "{\"path\":\"%s\",\"op\":\"%s\"}", esc, op);
+        }
+    }
+    http_api_emit("fs.changed", payload);
+}
+
 static esp_err_t ws_handler(httpd_req_t *req) {
-    if (req->method == HTTP_GET) return ESP_OK;
+    int fd = httpd_req_to_sockfd(req);
+    if (req->method == HTTP_GET) {
+        ws_sub_register(fd);
+        return ESP_OK;
+    }
+    ws_sub_ensure(fd);
     httpd_ws_frame_t frame = { .type = HTTPD_WS_TYPE_TEXT };
     if (httpd_ws_recv_frame(req, &frame, 0) != ESP_OK) return ESP_FAIL;
     if (frame.len == 0 || frame.len >= REQ_SZ) return ESP_OK;
@@ -1316,7 +1845,7 @@ static esp_err_t ws_handler(httpd_req_t *req) {
     if (httpd_ws_recv_frame(req, &frame, frame.len) != ESP_OK) return ESP_FAIL;
     req_buf[frame.len] = 0;
     if (frame.type == HTTPD_WS_TYPE_TEXT &&
-        peer_fwd_handle(req_buf, httpd_req_to_sockfd(req))) {
+        peer_fwd_handle(req_buf, fd)) {
         return ESP_OK;
     }
     xSemaphoreTakeRecursive(mu, portMAX_DELAY);
@@ -1334,7 +1863,7 @@ static esp_err_t ws_handler(httpd_req_t *req) {
         xSemaphoreGiveRecursive(mu);
         return be;
     }
-    int n = dispatch_op(req_buf, out_buf, OUT_SZ);
+    int n = dispatch_op(req_buf, out_buf, OUT_SZ, HTTP_CLI_WS, fd);
     httpd_ws_frame_t out = {
         .type = HTTPD_WS_TYPE_TEXT,
         .payload = (uint8_t *)out_buf,
@@ -1413,6 +1942,7 @@ void http_api_start(void) {
         return;
     }
     evq_mu = xSemaphoreCreateRecursiveMutex();
+    fs_on_watch(fs_watch_cb);
     pex_bus_set_builtin_hook(bus_builtin_hook);
     ble_web_start();
     mu = xSemaphoreCreateRecursiveMutex();
@@ -1421,6 +1951,11 @@ void http_api_start(void) {
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.max_uri_handlers = 22;
     cfg.lru_purge_enable = true;
+    cfg.keep_alive_enable = true;
+    cfg.keep_alive_idle = 20;
+    cfg.keep_alive_interval = 5;
+    cfg.keep_alive_count = 3;
+    cfg.close_fn = ws_close_fn;
     cfg.send_wait_timeout = 5;
     cfg.recv_wait_timeout = 5;
     cfg.stack_size = CONFIG_BTGW_HTTPD_STACK;

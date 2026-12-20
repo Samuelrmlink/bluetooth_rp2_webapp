@@ -345,4 +345,72 @@ config ETH_W5500_MAC_FILTER
     bool "Hardware MAC filter (own MAC + broadcast + multicast only)"
     default y
 
+menu "USB Host (MAX3421E over shared SPI2)"
+
+config BTGW_USBH_MAX3421
+    bool "USB Host over MAX3421E SPI"
+    default n
+    help
+      Enables the TinyUSB Full/Low-Speed USB Host stack with hub support
+      over an external MAX3421E SPI USB Host controller sharing SPI2 with
+      W5500. Default off for zero flash/RAM overhead when unused.
+
+if BTGW_USBH_MAX3421
+
+config BTGW_USBH_MAX3421_CS_PIN
+    int "MAX3421E CS GPIO"
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 21 if IDF_TARGET_ESP32C6
+    default 6
+
+config BTGW_USBH_MAX3421_INT_PIN
+    int "MAX3421E INT# GPIO (active-low)"
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 22 if IDF_TARGET_ESP32C6
+    default 9
+
+config BTGW_USBH_MAX3421_RST_PIN
+    int "MAX3421E RES# GPIO (-1 = none)"
+    range -1 28 if IDF_TARGET_ESP32C5
+    range -1 30
+    default -1
+
+config BTGW_USBH_VBUS_PIN
+    int "Optional USB VBUS 5V power-switch GPIO (-1 = none)"
+    range -1 28 if IDF_TARGET_ESP32C5
+    range -1 30
+    default -1
+
+config BTGW_USBH_VBUS_ACTIVE_HIGH
+    bool "USB VBUS power-switch GPIO is active-high"
+    default y
+
+config BTGW_USBH_MAX3421_BAUD_HZ
+    int "MAX3421E SPI clock (Hz, max 26 MHz)"
+    range 1000000 26000000
+    default 20000000
+
+config BTGW_USBH_MAX_DEVICES
+    int "Maximum concurrent non-hub USB devices"
+    range 1 8
+    default 2
+
+config BTGW_USBH_MAX_HUBS
+    int "Maximum USB hubs"
+    range 0 2
+    default 1
+
+config BTGW_PEX_USB
+    bool "Expose PEX Group 20 (libusb-equivalent USB Host API)"
+    default y
+    help
+      Registers PEX Host API Group 20 (usb v1.0) so PEX driver modules
+      (e.g. usb_meter, km003c, km001) can drive attached USB devices.
+
+endif
+
+endmenu
+
 endmenu

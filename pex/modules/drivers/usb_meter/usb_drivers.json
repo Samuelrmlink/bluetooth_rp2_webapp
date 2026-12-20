@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "drivers": [
+    {
+      "vid": "5FC9",
+      "pid": "0063",
+      "driver": "km003c",
+      "model": "KM003C",
+      "transport": "vendor_bulk"
+    },
+    {
+      "vid": "0483",
+      "pid": "5750",
+      "driver": "km001",
+      "model": "KM001C",
+      "transport": "hid"
+    },
+    {
+      "vid": "0483",
+      "pid": "5F50",
+      "driver": "km001",
+      "model": "KM001",
+      "transport": "hid"
+    },
+    {
+      "vid": "0416",
+      "pid": "5750",
+      "driver": "km001",
+      "model": "KM001-Pro",
+      "transport": "hid"
+    },
+    {
+      "vid": "0416",
+      "pid": "5F50",
+      "driver": "km001",
+      "model": "KM001-Pro",
+      "transport": "hid"
+    }
+  ]
+}

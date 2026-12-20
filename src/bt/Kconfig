@@ -3,7 +3,7 @@ menu "Bluetooth"
 config BT_LE
     bool "Bluetooth Low Energy (central)"
     default y
-    depends on RADIO_CYW43
+    depends on RADIO_CYW43 || RADIO_ESP_C6
     help
       Scanning, connecting, GATT discovery, read/write/subscribe and SMP
       bonding, via BTstack's gatt_client. This is the transport the project
@@ -12,7 +12,7 @@ config BT_LE
 config BT_CLASSIC
     bool "Bluetooth Classic (RFCOMM)"
     default n
-    depends on BT_LE
+    depends on BT_LE && RADIO_CYW43
     help
       Inquiry, SDP, and one RFCOMM session per link. A PEX module or a
       websocket op supplies the service UUID, the security policy, and any

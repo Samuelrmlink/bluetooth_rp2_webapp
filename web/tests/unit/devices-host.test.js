@@ -2,22 +2,44 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DeviceHost } from '../../js/devices/host.js';
 
-function fakeApp() {
+function fakeApp({ connected = false, onCall = null } = {}) {
   const removed = [];
   const handlers = new Map();
+  const calls = [];
+  let disposedScopes = 0;
+  const ws = {
+    connected,
+    call(op, params = {}) {
+      calls.push({ op, params });
+      if (onCall) return onCall(op, params);
+      return Promise.resolve({ ok: true });
+    },
+  };
   const app = {
+    ws,
+    calls,
     removed,
+    get disposedScopes() { return disposedScopes; },
     emit(topic, data) {
       for (const fn of handlers.get(topic) || []) fn(data, topic);
     },
     log() {},
     bus: {
-      owner: () => ({
-        on(topic, fn) {
-          if (!handlers.has(topic)) handlers.set(topic, new Set());
-          handlers.get(topic).add(fn);
-        },
-      }),
+      owner: () => {
+        const own = [];
+        return {
+          on(topic, fn) {
+            if (!handlers.has(topic)) handlers.set(topic, new Set());
+            handlers.get(topic).add(fn);
+            own.push([topic, fn]);
+          },
+          dispose() {
+            disposedScopes++;
+            for (const [t, fn] of own) handlers.get(t)?.delete(fn);
+            own.length = 0;
+          },
+        };
+      },
     },
     addWindow(id) {
       return { id, mounted: true };
@@ -100,4 +122,198 @@ test('connection _close deregisters all discovered device windows and allows cle
     model_name: 'SOLIX C1000',
   });
   assert.equal(host.devices.size, 1);
+  host.dispose();
+});
+
+test('full snapshot strips protocol metadata, sequential delta merges, and heartbeat refreshes seen without redraw', () => {
+  const app = fakeApp({ connected: true });
+  const host = new DeviceHost(app);
+  app.calls.length = 0;
+
+  host._onEvent('profile.anker.telemetry', {
+    full: true,
+    seq: 10,
+    addr: 'E8:EE:CC:B6:89:7E',
+    product_code: 'A1761',
+    model_name: 'SOLIX C1000',
+    soc: 80,
+    ac_out_w: 120,
+  });
+
+  const dev = host.devices.get('E8EECCB6897E');
+  assert.ok(dev);
+  assert.equal(dev.hasFull, true);
+  assert.equal(dev.seq, 10);
+  assert.equal('full' in dev.sample, false);
+  assert.equal('delta' in dev.sample, false);
+  assert.equal('seq' in dev.sample, false);
+  assert.equal('hb' in dev.sample, false);
+  assert.equal(dev.sample.soc, 80);
+  assert.equal(dev.sample.ac_out_w, 120);
+
+  let draws = 0;
+  dev.listeners.add(() => { draws++; });
+
+  // Sequential delta (seq === 11): merges and fires listeners
+  host._onEvent('profile.anker.telemetry', {
+    delta: true,
+    seq: 11,
+    addr: 'E8:EE:CC:B6:89:7E',
+    ac_out_w: 150,
+  });
+  assert.equal(dev.seq, 11);
+  assert.equal(dev.sample.soc, 80);
+  assert.equal(dev.sample.ac_out_w, 150);
+  assert.equal('delta' in dev.sample, false);
+  assert.equal('seq' in dev.sample, false);
+  assert.equal(draws, 1);
+
+  // Heartbeat with matching seq: refreshes seen/gone without firing listeners or resyncing
+  dev.seen = 1;
+  dev.gone = true;
+  host._onEvent('profile.anker.telemetry', {
+    delta: true,
+    hb: true,
+    seq: 11,
+    addr: 'E8:EE:CC:B6:89:7E',
+  });
+  assert.ok(dev.seen > 1);
+  assert.equal(dev.gone, false);
+  assert.equal(draws, 1);
+  assert.equal(app.calls.length, 0);
+
+  // Full snapshot replaces sample cleanly (drops removed fields)
+  host._onEvent('profile.anker.telemetry', {
+    full: true,
+    seq: 20,
+    addr: 'E8:EE:CC:B6:89:7E',
+    product_code: 'A1761',
+    model_name: 'SOLIX C1000',
+    soc: 79,
+  });
+  assert.equal(dev.seq, 20);
+  assert.equal(dev.sample.soc, 79);
+  assert.equal('ac_out_w' in dev.sample, false);
+  assert.equal(draws, 2);
+
+  host.dispose();
+});
+
+test('unknown-device delta and seq gap trigger debounced anker.snapshot auto-resync', () => {
+  const app = fakeApp({ connected: true });
+  const host = new DeviceHost(app);
+  app.calls.length = 0;
+
+  // Delta for unknown device: must NOT register half-populated device, requests snapshot
+  host._onEvent('profile.anker.telemetry', {
+    delta: true,
+    seq: 5,
+    addr: 'AA:BB:CC:DD:EE:FF',
+    soc: 42,
+  });
+  assert.equal(host.devices.size, 0);
+  assert.equal(app.calls.length, 1);
+  assert.equal(app.calls[0].op, 'anker.snapshot');
+  assert.deepEqual(app.calls[0].params, { device: 'AA:BB:CC:DD:EE:FF' });
+
+  // Second delta within 2 s cooldown is debounced
+  host._onEvent('profile.anker.telemetry', {
+    delta: true,
+    seq: 6,
+    addr: 'AA:BB:CC:DD:EE:FF',
+    soc: 43,
+  });
+  assert.equal(app.calls.length, 1);
+
+  // Register device with full snapshot, then send a seq gap (seq 10 -> 13)
+  host._onEvent('profile.anker.telemetry', {
+    full: true,
+    seq: 10,
+    addr: '11:22:33:44:55:66',
+    product_code: 'A1761',
+    soc: 50,
+  });
+  host._onEvent('profile.anker.telemetry', {
+    delta: true,
+    seq: 13,
+    addr: '11:22:33:44:55:66',
+    soc: 55,
+  });
+  const dev = host.devices.get('112233445566');
+  assert.equal(dev.sample.soc, 55);
+  assert.equal(dev.seq, 13);
+  assert.equal(app.calls.length, 2);
+  assert.equal(app.calls[1].op, 'anker.snapshot');
+  assert.deepEqual(app.calls[1].params, { device: '11:22:33:44:55:66' });
+
+  // Heartbeat with seq mismatch after cooldown cleared triggers snapshot
+  host._resyncAt.clear();
+  host._onEvent('profile.anker.telemetry', {
+    delta: true,
+    hb: true,
+    seq: 99,
+    addr: '11:22:33:44:55:66',
+  });
+  assert.equal(app.calls.length, 3);
+  assert.equal(app.calls[2].op, 'anker.snapshot');
+
+  host.dispose();
+});
+
+test('legacy telemetry payloads without full/delta keep shallow-merge compatibility', () => {
+  const app = fakeApp();
+  const host = new DeviceHost(app);
+  host._onEvent('profile.pinecil.telemetry', { temp_c: 320, power_w: 18 });
+  host._onEvent('profile.pinecil.telemetry', { temp_c: 325 });
+  const dev = host.devices.get('pinecil-telemetry');
+  assert.ok(dev);
+  assert.equal(dev.sample.temp_c, 325);
+  assert.equal(dev.sample.power_w, 18);
+  host.dispose();
+});
+
+test('dispose tears down scope, timer, and windows; pauseEviction suppresses sweep during grace', () => {
+  const app = fakeApp({ connected: true });
+  const host = new DeviceHost(app);
+  // Request snapshot on _open (and silently ignore unknown_op)
+  const errApp = fakeApp({
+    connected: true,
+    onCall: () => Promise.reject(Object.assign(new Error('unknown_op'), { code: 'unknown_op' })),
+  });
+  const errHost = new DeviceHost(errApp);
+  errApp.emit('_open', {});
+  assert.ok(errApp.calls.some((c) => c.op === 'anker.snapshot'));
+  errHost.dispose();
+
+  host._onEvent('profile.anker.telemetry', {
+    full: true,
+    seq: 1,
+    addr: 'E8:EE:CC:B6:89:7E',
+    product_code: 'A1761',
+  });
+  const dev = host.devices.get('E8EECCB6897E');
+  // Simulate unmounted window and stale timestamp
+  for (const w of dev.windows.values()) w.mounted = false;
+  dev.seen = Date.now() - 60000;
+
+  host.pauseEviction(15000);
+  host._sweep();
+  assert.equal(host.devices.size, 1, 'eviction suppressed during grace window');
+  assert.equal(dev.gone, false);
+
+  // Expire grace window -> sweep evicts stale device
+  host._graceUntil = Date.now() - 1;
+  host._sweep();
+  assert.equal(host.devices.size, 0);
+
+  // Re-add and verify dispose() cleans everything up
+  host._onEvent('profile.ws2812.telemetry', { on: 1 });
+  assert.equal(host.devices.size, 1);
+  host.dispose();
+  assert.equal(host.devices.size, 0);
+  assert.equal(host._timer, 0);
+  assert.equal(app.disposedScopes, 1);
+  // Events after dispose are ignored
+  app.emit('profile.ws2812.telemetry', { on: 1 });
+  assert.equal(host.devices.size, 0);
 });

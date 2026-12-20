@@ -122,6 +122,16 @@ export class ControlsWindow {
     }
   }
 
+  _applyExpired(expired) {
+    for (const x of expired) {
+      const hit = this.controls.find((k) => k.c.field === x.field);
+      if (!hit) continue;
+      hit.ctl.setPending(null);
+      hit.ctl.set(hit.c.display ? this.dev.sample?.[hit.c.display] : x.actual);
+      if (!same(x.actual, x.target)) hit.ctl.flash(`device kept ${x.actual ?? 'its value'}`);
+    }
+  }
+
   update(sample) {
     const { confirmed, expired } = this.pending.observe(sample);
     for (const { c, ctl } of this.controls) {
@@ -133,16 +143,22 @@ export class ControlsWindow {
       ctl.set(sample[shown]);
       if (confirmed.includes(c.field)) ctl.setPending(null);
     }
-    for (const x of expired) {
-      const hit = this.controls.find((k) => k.c.field === x.field);
-      if (!hit) continue;
-      hit.ctl.setPending(null);
-      hit.ctl.set(hit.c.display ? this.dev.sample?.[hit.c.display] : x.actual);
-      if (!same(x.actual, x.target)) hit.ctl.flash(`device kept ${x.actual ?? 'its value'}`);
-    }
+    this._applyExpired(expired);
   }
 
   render() {
+    if (this.pending.size > 0) {
+      const sample = this.dev.sample || {};
+      const { confirmed, expired } = this.pending.observe(sample);
+      for (const field of confirmed) {
+        const hit = this.controls.find((k) => k.c.field === field);
+        if (!hit) continue;
+        const shown = hit.c.display || hit.c.field;
+        if (shown in sample) hit.ctl.set(sample[shown]);
+        hit.ctl.setPending(null);
+      }
+      this._applyExpired(expired);
+    }
     for (const { ctl } of this.controls) ctl.tick?.();
     this._age.textContent = ageText(this.dev);
     this._age.classList.toggle('is-gone', !!this.dev.gone);

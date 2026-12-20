@@ -21,7 +21,7 @@
     "core": {
       "title": "Shell",
       "files": [
-        "js/app.js", "js/wsapi.js", "js/board_import.js", "js/bus.js", "js/tiles.js", "js/layout.js", "js/keys.js",
+        "js/app.js", "js/wsapi.js", "js/freshness.js", "js/board_import.js", "js/bus.js", "js/tiles.js", "js/layout.js", "js/keys.js",
         "js/nav.js", "js/dropdown.js", "js/popover.js", "js/sheet.js", "js/splitter.js",
         "js/draggable.js", "js/prefs.js", "js/toast.js", "js/clipboard.js", "js/fs.js", "js/fnv.js",
         "js/gz.js", "js/launchers.js", "js/extensions.js", "js/uihost.js", "js/livereload.js", "js/packurl.js",
@@ -112,7 +112,7 @@
       "title": "Other boards",
       "needs": { "modules": ["mdns"] },
       "kconfig": ["CONFIG_NET_MDNS"],
-      "requires": ["ble", "web-ble"],
+      "requires": ["ble", "web-ble", "devices"],
       "install": "js/windows/peers-feature.js",
       "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peertrack.js", "js/windows/peers-feature.js", "js/settings/peers.js"],
       "sections": [{ "id": "sect-peers", "module": "js/settings/peers.js", "export": "PeersSection" }]

@@ -17,6 +17,14 @@ static struct lfs_config cfg;
 static uint8_t read_buf[256], prog_buf[256], lookahead[32];
 static SemaphoreHandle_t mu;
 static bool mounted;
+static fs_watch_fn watch_hook;
+
+void fs_on_watch(fs_watch_fn fn) { watch_hook = fn; }
+
+static void notify_watch(const char *path, const char *op) {
+    fs_watch_fn fn = watch_hook;
+    if (fn && path && path[0] && op) fn(path, op);
+}
 
 static int bd_read(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, void *buf, lfs_size_t size) {
     (void)c;
@@ -180,6 +188,7 @@ int fs_write_file(const char *path, const void *src, size_t n) {
     }
     if (lfs_file_close(&lfs, &f) < 0) err = -1;
     fs_unlock();
+    if (!err) notify_watch(path, "write");
     return err ? -1 : 0;
 }
 
@@ -188,6 +197,7 @@ int fs_delete(const char *path) {
     fs_lock();
     int err = lfs_remove(&lfs, path);
     fs_unlock();
+    if (err >= 0) notify_watch(path, "delete");
     return err < 0 ? err : 0;
 }
 
@@ -207,6 +217,10 @@ int fs_rename(const char *from, const char *to) {
     int err = lfs_rename(&lfs, from, to);
     fs_unlock();
     if (err == LFS_ERR_EXIST) return 1;
+    if (err >= 0) {
+        notify_watch(from, "delete");
+        notify_watch(to, "rename");
+    }
     return err < 0 ? err : 0;
 }
 
@@ -223,6 +237,10 @@ int fs_replace(const char *from, const char *to) {
     fs_lock();
     int err = lfs_rename(&lfs, from, to);
     fs_unlock();
+    if (err >= 0) {
+        notify_watch(from, "delete");
+        notify_watch(to, "write");
+    }
     return err < 0 ? err : 0;
 }
 
@@ -316,7 +334,9 @@ struct fs_file {
     lfs_file_t f;
     struct lfs_file_config fcfg;
     uint8_t buf[256];
+    char path[140];
     bool wr;
+    bool dirty;
 };
 
 int fs_file_open(const char *path, int mode, fs_file_t **out) {
@@ -342,6 +362,8 @@ int fs_file_open(const char *path, int mode, fs_file_t **out) {
     if (!ff) return LFS_ERR_NOMEM;
     ff->fcfg.buffer = ff->buf;
     ff->wr = wr;
+    ff->dirty = (mode == FS_O_WRITE);
+    snprintf(ff->path, sizeof ff->path, "%s", path);
 
     int flags = LFS_O_RDONLY;
     if (mode == FS_O_WRITE)       flags = LFS_O_RDWR | LFS_O_CREAT | LFS_O_TRUNC;
@@ -382,6 +404,7 @@ int fs_file_write(fs_file_t *f, const void *buf, size_t n) {
         }
         off += (size_t)w;
     }
+    f->dirty = true;
     fs_unlock();
     return (int)off;
 }
@@ -404,15 +427,19 @@ int32_t fs_file_size(fs_file_t *f) {
 
 int fs_file_close(fs_file_t *f) {
     if (!f) return LFS_ERR_BADF;
+    char path[140];
+    bool dirty = f->dirty;
+    snprintf(path, sizeof path, "%s", f->path);
     fs_lock();
     int err = lfs_file_close(&lfs, &f->f);
     fs_unlock();
     free(f);
+    if (err >= 0 && dirty) notify_watch(path, "write");
     return err < 0 ? err : 0;
 }
 
 struct fs_rd { lfs_file_t f; };
-struct fs_wr { lfs_file_t f; bool open; };
+struct fs_wr { lfs_file_t f; char path[140]; bool open; };
 
 fs_rd_t *fs_open_read(const char *path, uint32_t *size) {
     if (!mounted || !path_ok(path)) return NULL;
@@ -455,6 +482,7 @@ fs_wr_t *fs_open_write(const char *path) {
     int err = lfs_file_open(&lfs, &w->f, path, LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC);
     fs_unlock();
     if (err) { free(w); return NULL; }
+    snprintf(w->path, sizeof w->path, "%s", path);
     w->open = true;
     return w;
 }
@@ -499,11 +527,14 @@ int fs_write_at(const char *path, uint32_t off, const void *src, uint32_t n, int
     fs_unlock();
     if (err) return err < 0 ? err : -1;
     if (size_out) *size_out = sz;
+    notify_watch(path, "write");
     return (int)n;
 }
 
 int fs_close_write(fs_wr_t *f, bool abort_write) {
     if (!f) return -1;
+    char path[140];
+    snprintf(path, sizeof path, "%s", f->path);
     fs_lock();
     int err = 0;
     if (f->open) {
@@ -513,5 +544,6 @@ int fs_close_write(fs_wr_t *f, bool abort_write) {
     }
     fs_unlock();
     free(f);
+    if (!abort_write && err >= 0) notify_watch(path, "write");
     return err < 0 ? -1 : 0;
 }

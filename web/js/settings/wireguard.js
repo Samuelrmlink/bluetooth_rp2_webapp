@@ -6,7 +6,10 @@ import { makeSection, kvRows, button, PolledSection } from './common.js';
 
 export class WireguardSection extends PolledSection {
   constructor(app, settings) {
-    super(app, settings, 'sect-wireguard', 3000);
+    super(app, settings, 'sect-wireguard', 15000, {
+      topics: ['wg.state'],
+      interest: ['net'],
+    });
     const d = makeSection(this.id, 'WireGuard', `
       <div class="kv-list wg-status"></div>
       <div class="row wg-actions"></div>

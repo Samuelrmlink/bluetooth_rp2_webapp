@@ -27,14 +27,21 @@
  * so there is no RTOS and no lwIP locking. 150 MHz is the RP2350 default and
  * there is no reason here to leave it. */
 #ifndef APP_SYS_CLOCK_KHZ
+#if CONFIG_USBH_BACKEND_PIO
+#define APP_SYS_CLOCK_KHZ CONFIG_USBH_PIO_SYSCLK_KHZ
+#else
 #define APP_SYS_CLOCK_KHZ 150000
+#endif
 #endif
 
 /* Pins the CYW43439 owns on this board. Claiming any of these kills Wi-Fi AND
  * Bluetooth -- including the transport you would use to undo it -- so the pin
  * broker (phase 7) treats them as permanently unavailable. */
 #if CONFIG_RADIO_CYW43
-#ifdef CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W
+#if CONFIG_RADIO_CYW43_CUSTOM_PINS
+#define APP_RADIO_PINS { CONFIG_RADIO_CYW43_PIN_REG_ON, CONFIG_RADIO_CYW43_PIN_CS, \
+                         CONFIG_RADIO_CYW43_PIN_CLK, CONFIG_RADIO_CYW43_PIN_DAT }
+#elif defined(CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W)
 #define APP_RADIO_PINS { 36, 37, 38, 39 }
 #else
 #define APP_RADIO_PINS { 23, 24, 25, 29 }
