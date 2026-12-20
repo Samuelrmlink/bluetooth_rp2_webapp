@@ -27,8 +27,11 @@
 
 #include <stdio.h>
 #include <string.h>
+#include "hardware/watchdog.h"
 #include "pico/time.h"
 #include "fs/fs.h"
+
+extern void btgw_boot_service(void);
 
 /* Group-specific codes (zephyr img_mgmt.h), the ones we raise. */
 enum {
@@ -60,6 +63,7 @@ static struct {
     uint32_t off;             /* outer bytes accepted so far */
     uint8_t file_sha[32];     /* client's identity for the upload (resume) */
     bool have_file_sha;
+    uint8_t start_seq;        /* SMP seq of chunk 0 for duplicate off=0 guard */
 
     /* Outer MCUboot envelope tracking. */
     bool env_decided;
@@ -83,7 +87,8 @@ static struct {
     uint32_t inner_off;
     sha256_ctx_t img_sha;     /* over full image part only */
     sha256_ctx_t inner_file_ctx;
-    sha256_ctx_t body_ctx;    /* over reconstructed bytes past sector 0 */
+    sha256_ctx_t body_ctx;    /* over reconstructed bytes excluding first & last 4 KB (TBYB picobin blocks) */
+    uint32_t body_end;        /* upper bound of stable body (target_img_len - IMG_SECTOR0) */
     uint32_t written_out;     /* reconstructed output bytes written so far */
     uint8_t sig[SIG_LEN];
     delta_dec_t dec;
@@ -173,16 +178,24 @@ static void abort_upload(void) {
 }
 
 static int write_bytes(const uint8_t *d, size_t n) {
-    /* Track body SHA-256 (everything past sector 0) across both full and delta paths. */
-    if (up.written_out + n > IMG_SECTOR0) {
-        size_t skip = up.written_out >= IMG_SECTOR0 ? 0 : (size_t)(IMG_SECTOR0 - up.written_out);
-        sha256_update(&up.body_ctx, d + skip, n - skip);
+    /* Track stable body SHA-256 [IMG_SECTOR0 .. body_end) across both full and delta paths,
+     * excluding both leading sector 0 and trailing 4 KB where RP2350 picobin TBYB flags live. */
+    uint32_t s = up.written_out;
+    uint32_t e = s + (uint32_t)n;
+    if (up.body_end > IMG_SECTOR0 && e > IMG_SECTOR0 && s < up.body_end) {
+        uint32_t hs = s > IMG_SECTOR0 ? s : IMG_SECTOR0;
+        uint32_t he = e < up.body_end ? e : up.body_end;
+        sha256_update(&up.body_ctx, d + (hs - s), he - hs);
     }
-    up.written_out += (uint32_t)n;
+    up.written_out = e;
     while (n) {
-        /* Erase lazily as the write front crosses each sector. */
+        /* Erase lazily as the write front crosses each sector. Feed the
+         * watchdog & USB task per sector so a large delta COPY extent
+         * (e.g. copying 800+ KB from active slot in one SMP chunk) never
+         * trips the 8 s hardware watchdog or drops USB. */
         uint32_t need = (up.page_off + up.page_fill) / 4096 + 1;
         while (up.erased < need) {
+            btgw_boot_service();
             if (ota_slot_erase_sector(up.target, up.erased * 4096) != 0) return SMP_GERR(IMG_ERR_FLASH_ERASE_FAILED);
             up.erased++;
         }
@@ -263,17 +276,23 @@ static int rp_delta_on_hdr(void *ctx, const btgd_hdr_t *hdr) {
     if (!(hdr->flags & BTGD_F_HAS_SIG)) return DELTA_ERR_CORRUPT;
     if (hdr->new_len <= IMG_SECTOR0 || hdr->new_len > up.dest_part_size) return DELTA_ERR_SIZE;
     if (hdr->base_len > 0) {
-        /* RP2350 deltas MUST exclude sector 0 (mutable TBYB flag). */
+        /* RP2350 deltas MUST exclude leading & trailing 4 KB (mutable TBYB picobin blocks). */
         if (!(hdr->flags & BTGD_F_BASE_BODY)) return DELTA_ERR_BASE;
-        if (!up.base_ptr || hdr->base_len <= IMG_SECTOR0 || hdr->base_len > up.base_part_size)
+        if (!up.base_ptr || hdr->base_len <= 2u * IMG_SECTOR0 || hdr->base_len > up.base_part_size)
             return DELTA_ERR_BASE;
-        uint8_t base_sha[32];
-        sha256(up.base_ptr + IMG_SECTOR0, hdr->base_len - IMG_SECTOR0, base_sha);
-        if (memcmp(base_sha, hdr->base_sha256, 32) != 0) {
-            printf("ota: delta base_sha256 mismatch\n");
-            return DELTA_ERR_BASE;
+        bool base_ok = slot_hash_ok[up.base_slot] &&
+                       slot_rec[up.base_slot].img_len == hdr->base_len &&
+                       memcmp(slot_rec[up.base_slot].body, hdr->base_sha256, 32) == 0;
+        if (!base_ok) {
+            uint8_t base_sha[32];
+            sha256(up.base_ptr + IMG_SECTOR0, hdr->base_len - 2u * IMG_SECTOR0, base_sha);
+            if (memcmp(base_sha, hdr->base_sha256, 32) != 0) {
+                printf("ota: delta base_sha256 mismatch\n");
+                return DELTA_ERR_BASE;
+            }
         }
     }
+    up.body_end = hdr->new_len > 2u * IMG_SECTOR0 ? (hdr->new_len - IMG_SECTOR0) : IMG_SECTOR0;
     up.slot_started = true;
     test_armed = false;
     slot_hash_ok[up.target] = false;
@@ -351,6 +370,8 @@ static int feed_inner(const uint8_t *p, size_t n) {
             up.is_delta = false;
             if (up.inner_len <= SIG_LEN) return SMP_GERR(IMG_ERR_INVALID_LENGTH);
             if (up.inner_len - SIG_LEN > up.dest_part_size) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
+            uint32_t img_len = up.inner_len - SIG_LEN;
+            up.body_end = img_len > 2u * IMG_SECTOR0 ? (img_len - IMG_SECTOR0) : IMG_SECTOR0;
             up.slot_started = true;
             test_armed = false;
             slot_hash_ok[up.target] = false;
@@ -406,7 +427,9 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
     if (off == 0) {
         if (!cbor_get_uint(req->payload, req->plen, "len", &len) || len <= SIG_LEN) return SMP_GERR(IMG_ERR_INVALID_LENGTH);
         if (len > part.size + 512u) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
-        if (up.active && have_sha && up.have_file_sha && memcmp(sha, up.file_sha, 32) == 0 && up.len == len) {
+        if (up.active && up.len == len &&
+            ((have_sha && up.have_file_sha && memcmp(sha, up.file_sha, 32) == 0) ||
+             (!have_sha && up.off > 0 && up.off == dlen && req->seq == up.start_seq))) {
             cbor_kv_uint(e, "off", up.off);
             return 0;
         }
@@ -418,6 +441,7 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
         up.base_part_size = bpart.size;
         up.dest_part_size = part.size;
         up.len = (uint32_t)len;
+        up.start_seq = req->seq;
         if (have_sha) { memcpy(up.file_sha, sha, 32); up.have_file_sha = true; }
         sha256_init(&up.img_sha);
         sha256_init(&up.inner_file_ctx);
@@ -646,7 +670,7 @@ int img_mgmt_slot_check(int which) {
     ota_part_t p;
     if (!b || !ota_slot_get(which, &p) || slot_rec[which].img_len > p.size) return -1;
     uint32_t img_len = slot_rec[which].img_len;
-    uint32_t body_len = img_len > IMG_SECTOR0 ? img_len - IMG_SECTOR0 : 0;
+    uint32_t body_len = img_len > 2u * IMG_SECTOR0 ? img_len - 2u * IMG_SECTOR0 : 0;
     uint8_t d[32];
     sha256(b + IMG_SECTOR0, body_len, d);
     return memcmp(d, slot_rec[which].body, 32) == 0 ? 0 : 1;

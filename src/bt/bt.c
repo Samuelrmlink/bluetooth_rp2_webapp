@@ -29,6 +29,7 @@
 #include "net/wifi.h"   /* wifi_bt_hold(): keep the BT controller off the bus during WiFi's boot join */
 #endif
 #include "bt/le/gattserver.h"
+#include "net/peer_fwd.h"
 #include "net/ws.h"
 #include "autoconf.h"
 #if CONFIG_BT_CLASSIC
@@ -563,11 +564,17 @@ static void op_bt_mtu(const char *params, api_reply_fn reply, void *ctx, long id
 
 #if CONFIG_BT_PERIPHERAL
 static void ble_ws_reply(const char *line, void *ctx) {
-    uint16_t con = *(uint16_t *)ctx;
+    uintptr_t tag = (uintptr_t)ctx;
+    if (!tag) { return; }
+    uint16_t con = (uint16_t)(tag - 1u);
     gatt_server_ws_send_line(con, line);
 }
 static void ble_ws_on_rx(uint16_t con, const char *line) {
-    api_handle_text(line, ble_ws_reply, &con);
+    void *ctx = (void *)(uintptr_t)((uintptr_t)con + 1u);
+    if (peer_fwd_handle_cb(line, ble_ws_reply, ctx)) {
+        return;
+    }
+    api_handle_text(line, ble_ws_reply, ctx);
 }
 #endif
 
@@ -780,9 +787,13 @@ static void op_bt_discoverable(const char *params, api_reply_fn reply, void *ctx
     if (has_ws) {
         const char *err = NULL;
         if (!gatt_server_set_ws(want_ws, &err)) {
-            api_reply_err(reply, ctx, id, "failed", err ? err : "failed to toggle BLE-WS");
+            int rej = gatt_server_last_rej(NULL);
+            const char *code = (rej == GATTS_REJ_SVC_EXISTS || rej == GATTS_REJ_CHR_EXISTS)
+                               ? "conflict" : "failed";
+            api_reply_err(reply, ctx, id, code, err ? err : "failed to toggle BLE-WS");
             return;
         }
+        bt_adv_refresh();
         s_cfg_dirty = true;
     }
     if (has_boot_s) {
@@ -898,7 +909,10 @@ void op_bt_smp(const char *params, api_reply_fn reply, void *ctx, long id) {
     if (has) {
         const char *err = NULL;
         if (!gatt_server_set_smp(want, &err)) {
-            api_reply_err(reply, ctx, id, "failed", err ? err : "failed to toggle MCUmgr BLE SMP");
+            int rej = gatt_server_last_rej(NULL);
+            const char *code = (rej == GATTS_REJ_SVC_EXISTS || rej == GATTS_REJ_CHR_EXISTS)
+                               ? "conflict" : "failed";
+            api_reply_err(reply, ctx, id, code, err ? err : "failed to toggle MCUmgr BLE SMP");
             return;
         }
         bt_adv_refresh();

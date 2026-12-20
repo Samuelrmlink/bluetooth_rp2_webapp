@@ -20,12 +20,212 @@
 //    the status rides along so "no such file" (404) can be told from "the
 //    device said no" without matching on prose.
 
-const params = new URLSearchParams(location.search);
-const HOST = params.get('host') || location.hostname || 'localhost';
-const PORT = params.get('port') || location.port || (location.protocol === 'https:' ? 443 : 80);
+import { isGz, plainName, isGzipBytes, gunzipBytes } from './gz.js';
+
+const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
+const DEFAULT_HOST = params.get('host') || (typeof location !== 'undefined' ? location.hostname : '') || 'localhost';
+const DEFAULT_PORT = params.get('port') || (typeof location !== 'undefined' ? (location.port || (location.protocol === 'https:' ? 443 : 80)) : 80);
 const PEER = params.get('peer');
-const SAME_ORIGIN =
-  HOST === location.hostname && String(PORT) === String(location.port || (location.protocol === 'https:' ? 443 : 80));
+const DEFAULT_SAME_ORIGIN = typeof location === 'undefined' ? true
+  : (DEFAULT_HOST === location.hostname && String(DEFAULT_PORT) === String(location.port || (location.protocol === 'https:' ? 443 : 80)));
+
+// Runtime transport overrides (hosted / BLE / Serial modes):
+//   - activeBackend: pluggable SMP fs_mgmt backend when connected via BLE or Serial
+//   - dynTarget: { host, viaProxy } when connected via WS to a dynamically chosen host
+let activeBackend = null;
+let dynTarget = null;
+
+export function setFsBackend(backend) {
+  activeBackend = backend || null;
+  rootSeen = null;
+}
+
+export function isBleFs() {
+  return !!activeBackend;
+}
+
+export function fsTransport() {
+  if (!activeBackend) return 'http';
+  return activeBackend.transport || 'ble';
+}
+
+export function setTargetHost(hostSpec, { viaProxy = false } = {}) {
+  dynTarget = hostSpec ? { host: String(hostSpec), viaProxy: !!viaProxy } : null;
+  rootSeen = null;
+}
+
+export function getTargetHost() {
+  return dynTarget ? { ...dynTarget } : null;
+}
+
+const MIME_BY_EXT = {
+  js: 'text/javascript', mjs: 'text/javascript', css: 'text/css',
+  html: 'text/html', json: 'application/json', svg: 'image/svg+xml',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', ico: 'image/x-icon', wasm: 'application/wasm',
+  txt: 'text/plain', lua: 'text/plain', c: 'text/plain', h: 'text/plain',
+};
+
+export function mimeForPath(path) {
+  const m = /\.([A-Za-z0-9]+)$/.exec(String(path || ''));
+  return (m && MIME_BY_EXT[m[1].toLowerCase()]) || 'application/octet-stream';
+}
+
+function mapSmpFsErr(e) {
+  if (e?.name === 'AbortError') return { ok: false, aborted: true, error: 'aborted' };
+  const rc = e?.smpErr?.rc;
+  const grp = e?.smpErr?.group;
+  const status = (grp === 8 && rc === 3) ? 404
+    : (grp === 8 && (rc === 2 || rc === 4)) ? 400
+    : (grp === null && rc === 8) ? 501
+    : 500;
+  return { ok: false, error: e?.message || String(e), status };
+}
+
+export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
+  const via = transport === 'serial' ? 'Serial' : transport === 'ws' ? 'WS' : 'BLE';
+  const cleanRel = (p) => String(p || '').replace(/^\/+/, '').replace(/\/+$/, '');
+  const toBytes = async (data) => {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (typeof data === 'string') return new TextEncoder().encode(data);
+    if (data && typeof data.arrayBuffer === 'function') return new Uint8Array(await data.arrayBuffer());
+    return new Uint8Array(0);
+  };
+  return {
+    transport,
+    async list(dir = '') {
+      if (isSd(dir)) return { ok: false, error: 'SD card browsing is HTTP-only', status: 501 };
+      try {
+        const files = await smpClient.fsList(cleanRel(dir));
+        return { ok: true, files, block: 4096, sd: false };
+      } catch (e) {
+        return mapSmpFsErr(e);
+      }
+    },
+    async readFileStream(path, { signal, onProgress, raw = false } = {}) {
+      if (isSd(path)) return { ok: false, error: 'SD card reads are HTTP-only', status: 501 };
+      try {
+        const clean = cleanRel(path);
+        const fetchOne = async (target) => (
+          typeof smpClient.fsDownloadWithMeta === 'function'
+            ? smpClient.fsDownloadWithMeta(
+              target,
+              (got, total) => onProgress?.({ got, total, raw: got }),
+              signal,
+            )
+            : {
+              bytes: await smpClient.fsDownload(
+                target,
+                (got, total) => onProgress?.({ got, total, raw: got }),
+                signal,
+              ),
+              encoding: null,
+            }
+        );
+        let dl;
+        let fetchedPath = clean;
+        try {
+          dl = await fetchOne(clean);
+        } catch (e) {
+          // Match HTTP resolve_static(): transparent <path>.gz fallback when the
+          // plain asset is stored gzipped on LittleFS (e.g. js/ext/.../index.js.gz).
+          if (!raw && !isGz(clean) && e?.smpErr?.group === 8 && e?.smpErr?.rc === 3) {
+            fetchedPath = `${clean}.gz`;
+            dl = await fetchOne(fetchedPath);
+          } else {
+            throw e;
+          }
+        }
+        let bytes = dl.bytes;
+        const total = bytes.length;
+        let decompressed = false;
+        if (!raw && (dl.encoding === 'gzip' || (isGz(fetchedPath) && isGzipBytes(bytes)))) {
+          try {
+            bytes = await gunzipBytes(bytes);
+            decompressed = true;
+          } catch { /* fall back to raw bytes if corrupt */ }
+        }
+        return {
+          ok: true,
+          bytes,
+          total,
+          size: bytes.length,
+          encoding: dl.encoding || (decompressed ? 'gzip' : null),
+          decompressed,
+        };
+      } catch (e) {
+        return mapSmpFsErr(e);
+      }
+    },
+    async readText(path) {
+      const r = await this.readFileStream(path);
+      if (!r.ok) return r;
+      return { ok: true, text: new TextDecoder().decode(r.bytes) };
+    },
+    async readBlob(path) {
+      const r = await this.readFileStream(path);
+      if (!r.ok) return r;
+      return { ok: true, blob: new Blob([r.bytes], { type: mimeForPath(r.decompressed ? plainName(path) : path) }) };
+    },
+    async write(path, data) {
+      if (isSd(path)) return { ok: false, error: 'SD card writes are HTTP-only', status: 501 };
+      const bytes = await toBytes(data);
+      if (bytes.length > FILE_MAX) {
+        return { ok: false, error: `larger than the device's ${FILE_MAX / 1024} KB file limit`, status: 413 };
+      }
+      try {
+        await smpClient.fsUpload(cleanRel(path), bytes);
+        return { ok: true, bytes: bytes.length };
+      } catch (e) {
+        return mapSmpFsErr(e);
+      }
+    },
+    async remove(path) {
+      if (isSd(path)) return { ok: false, error: 'SD card deletes are HTTP-only', status: 501 };
+      try {
+        await smpClient.fsDelete(cleanRel(path));
+        return { ok: true };
+      } catch (e) {
+        return mapSmpFsErr(e);
+      }
+    },
+    async mkdir(path) {
+      if (isSd(path)) return { ok: false, error: 'SD card mkdir is HTTP-only', status: 501 };
+      try {
+        await smpClient.fsMkdir(cleanRel(path));
+        return { ok: true };
+      } catch (e) {
+        return mapSmpFsErr(e);
+      }
+    },
+    async rename(from, to) {
+      if (isSd(from) || isSd(to)) return { ok: false, error: 'SD card rename is HTTP-only', status: 501 };
+      try {
+        await smpClient.fsRename(cleanRel(from), cleanRel(to));
+        return { ok: true };
+      } catch (e) {
+        return mapSmpFsErr(e);
+      }
+    },
+    async installPex() {
+      return { ok: false, error: `Direct PEX partition install requires HTTP; upload .pex files into pex/ over ${via} instead`, status: 501 };
+    },
+    async sdStatus() {
+      return { ok: false, error: 'SD status is HTTP-only', status: 501 };
+    },
+    async sdFormat() {
+      return { ok: false, error: 'SD format is HTTP-only', status: 501 };
+    },
+    async sdBench() {
+      return { ok: false, error: 'SD benchmark is HTTP-only', status: 501 };
+    },
+  };
+}
+
+export function createBleFsBackend(bleLink) {
+  return createSmpFsBackend(bleLink, { transport: 'ble' });
+}
 
 /* ?peer= names a board found by mDNS. Filesystem calls go through this
  * page's /api/peer/<name>/ proxy. Static paths (an extension script) stay
@@ -58,7 +258,13 @@ function throughPeer(run) {
 
 export function apiUrl(path) {
   const p = withPeer(path);
-  return SAME_ORIGIN ? p : `${location.protocol}//${HOST}:${PORT}${p}`;
+  if (dynTarget) {
+    const clean = String(p).replace(/^\/+/, '');
+    if (dynTarget.viaProxy) return `/api/target/${encodeURIComponent(dynTarget.host)}/${clean}`;
+    const proto = typeof location !== 'undefined' && location.protocol === 'https:' ? 'https:' : 'http:';
+    return `${proto}//${dynTarget.host}/${clean}`;
+  }
+  return DEFAULT_SAME_ORIGIN ? p : `${location.protocol}//${DEFAULT_HOST}:${DEFAULT_PORT}${p}`;
 }
 
 // The device serves at most 1 MiB per file (FS_FILE_MAX in src/fs/fs.h) and
@@ -101,7 +307,16 @@ async function send(method, url, body, as) {
   return throughPeer(() => sendNow(method, url, body, as));
 }
 
+function hostedDisconnected() {
+  if (activeBackend || dynTarget || PEER) return false;
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false;
+  return !!document.querySelector('meta[name="btgw-hosted"]') && !params.get('host');
+}
+
 async function sendNow(method, url, body, as) {
+  if (hostedDisconnected()) {
+    return { ok: false, error: 'not connected', offline: true };
+  }
   let res;
   try {
     res = await fetch(apiUrl(url), { method, cache: 'no-store', body });
@@ -156,6 +371,7 @@ export async function absentAtRoot(path) {
 }
 
 async function listNow(dir) {
+  if (activeBackend) return activeBackend.list(dir);
   const sd = isSd(dir);
   const url = sd ? fsPath(dir) : dir ? fsPath(dir) + '/' : '/api/fs/';
   const r = await send('GET', url, undefined, 'json');
@@ -170,8 +386,8 @@ async function listNow(dir) {
 // A file's URL (for a link or a drag out of the page).
 export const fileUrl = (path) => apiUrl(fsPath(path));
 
-export const readText = (path) => send('GET', fsPath(path), undefined, 'text');
-export const readBlob = (path) => send('GET', fsPath(path), undefined, 'blob');
+export const readText = (path) => (activeBackend ? activeBackend.readText(path) : send('GET', fsPath(path), undefined, 'text'));
+export const readBlob = (path) => (activeBackend ? activeBackend.readBlob(path) : send('GET', fsPath(path), undefined, 'blob'));
 
 // A body read as it arrives, so a long open or download can say how far it
 // has got. `got` is capped at Content-Length when the browser has already
@@ -190,7 +406,7 @@ export async function fetchBody(url, opts) {
   return throughPeer(() => fetchBodyNow(url, opts));
 }
 
-async function fetchBodyNow(url, { method = 'GET', body = undefined, signal, onProgress } = {}) {
+async function fetchBodyNow(url, { method = 'GET', body = undefined, signal, onProgress, raw: keepRaw = false } = {}) {
   let res;
   const target = /^https?:\/\//i.test(url) ? url : apiUrl(url);
   try {
@@ -256,15 +472,23 @@ async function fetchBodyNow(url, { method = 'GET', body = undefined, signal, onP
   }
   await yieldToInput();
   if (signal?.aborted) return stop();
-  const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
   let o = 0;
   for (const c of chunks) { bytes.set(c, o); o += c.length; }
   await yieldToInput();
   if (signal?.aborted) return abortedBody();
-  return { ok: true, bytes, total, size: bytes.length };
+  let decompressed = false;
+  const pathPart = String(url || '').split('?')[0];
+  if (!keepRaw && isGz(pathPart) && isGzipBytes(bytes)) {
+    try {
+      bytes = await gunzipBytes(bytes);
+      decompressed = true;
+    } catch { /* fall back to raw bytes if corrupt */ }
+  }
+  return { ok: true, bytes, total, size: bytes.length, decompressed };
 }
 
-export const readFileStream = (path, opts) => fetchBody(fsPath(path), opts);
+export const readFileStream = (path, opts) => (activeBackend ? activeBackend.readFileStream(path, opts) : fetchBody(fsPath(path), opts));
 export async function readTextStream(path, opts) {
   const r = await readFileStream(path, opts);
   if (!r.ok) return r;
@@ -277,7 +501,8 @@ export async function readTextStream(path, opts) {
 }
 
 export function write(path, data) {
-  const size = typeof data === 'string' ? new TextEncoder().encode(data).length : data.size;
+  if (activeBackend) return activeBackend.write(path, data);
+  const size = typeof data === 'string' ? new TextEncoder().encode(data).length : (data?.byteLength ?? data?.size ?? 0);
   if (!isSd(path) && size > FILE_MAX) {
     return Promise.resolve({ ok: false, error: `larger than the device's ${FILE_MAX / 1024} KB file limit`, status: 413 });
   }
@@ -285,14 +510,14 @@ export function write(path, data) {
   return send('PUT', fsPath(path), data, 'json');
 }
 
-export const remove = (path) => send('DELETE', fsPath(path), undefined, 'json');
+export const remove = (path) => (activeBackend ? activeBackend.remove(path) : send('DELETE', fsPath(path), undefined, 'json'));
 
 // Stream a .pex binary directly into the PEX flash partition without staging on LittleFS.
-export const installPex = (data) => send('POST', '/api/pex/install', data, 'json');
+export const installPex = (data) => (activeBackend ? activeBackend.installPex(data) : send('POST', '/api/pex/install', data, 'json'));
 
 // A folder, parents and all (fw 1.95: PUT with a trailing slash). Files need
 // none -- a PUT makes its parents -- so this is for empty folders.
-export const mkdir = (path) => send('PUT', fsPath(path) + '/', '', 'json');
+export const mkdir = (path) => (activeBackend ? activeBackend.mkdir(path) : send('PUT', fsPath(path) + '/', '', 'json'));
 
 // A folder ('' = everything) as a tar archive, streamed by the device
 // (fw 1.95). The editor fetches it so the download can be watched and
@@ -300,19 +525,20 @@ export const mkdir = (path) => send('PUT', fsPath(path) + '/', '', 'json');
 // notes on a newer image. The board has no clock, so the file times are
 // the time asked for.
 export function tarUrl(folder = '', id = 0) {
-  if (isSd(folder)) return null;           // the device streams tar from flash only
+  if (activeBackend || isSd(folder)) return null;           // HTTP flash tar only
   const p = folder ? '/api/tar/' + String(folder).split('/').map(encodeURIComponent).join('/') : '/api/tar/';
   const idq = id ? `&id=${id}` : '';
   return apiUrl(`${p}?mtime=${Math.floor(Date.now() / 1000)}${idq}`);
 }
 
 // POST /api/tar {"paths":[...],"mtime":N,"id":N}. Older firmware answers 404.
-export const tarPostUrl = () => apiUrl('/api/tar');
-export const removePostUrl = () => apiUrl('/api/fs/remove');
+export const tarPostUrl = () => (activeBackend ? null : apiUrl('/api/tar'));
+export const removePostUrl = () => (activeBackend ? null : apiUrl('/api/fs/remove'));
 
 // The device takes a JSON body here, as text/plain so a cross-origin dev page
 // does not provoke a CORS preflight it would not answer.
 export function rename(from, to) {
+  if (activeBackend) return activeBackend.rename(from, to);
   if (isSd(from) !== isSd(to)) {
     return Promise.resolve({ ok: false, error: 'moving between the SD card and flash is not supported (download, then upload)', status: 400 });
   }
@@ -324,6 +550,6 @@ export function rename(from, to) {
 }
 
 // GET /api/sd: the card's status (docs/sd.md).
-export const sdStatus = () => send('GET', '/api/sd', undefined, 'json');
-export const sdFormat = (fs, cluster = 0) => send('POST', '/api/sd/format', JSON.stringify({ fs, cluster }), 'json');
-export const sdBench = (mb = 10) => send('POST', '/api/sd/bench', JSON.stringify({ mb }), 'json');
+export const sdStatus = () => (activeBackend ? activeBackend.sdStatus() : send('GET', '/api/sd', undefined, 'json'));
+export const sdFormat = (fs, cluster = 0) => (activeBackend ? activeBackend.sdFormat(fs, cluster) : send('POST', '/api/sd/format', JSON.stringify({ fs, cluster }), 'json'));
+export const sdBench = (mb = 10) => (activeBackend ? activeBackend.sdBench(mb) : send('POST', '/api/sd/bench', JSON.stringify({ mb }), 'json'));

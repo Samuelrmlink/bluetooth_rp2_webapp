@@ -17,6 +17,7 @@
  * reverts to the old slot on the watchdog reset, and the next boot of the
  * trial (re-armed) reads what the hung one left behind.
  */
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "hardware/structs/watchdog.h"
@@ -58,6 +59,8 @@ enum {
 
 extern uint32_t crumb_last, crumb_last_fault_pc;
 void crumb_boot(void);   /* first thing in main() */
+bool crumb_prev_valid(void);
+bool crumb_prev_was_fault(void);
 size_t crumb_report_json(char *dst, size_t cap);
 
 #endif

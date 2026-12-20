@@ -1,0 +1,446 @@
+/*
+ * Multiplexed serial transport: USB CDC-ACM (CDC0) and optional hardware UART.
+ *
+ * Each byte stream carries two line-delimited protocols concurrently:
+ *   - MCUmgr SMP serial framing (0x06 0x09 / 0x04 0x14 + base64 + '\n')
+ *   - BTGW JSON-RPC ('{' ... '\n'), identical to the WebSocket API
+ *
+ * An optional second USB CDC-ACM interface (CDC1, CONFIG_USB_CDC_CONSOLE)
+ * registers a non-blocking pico_stdio driver mirroring printf output whenever
+ * a host terminal asserts DTR.
+ */
+#include "net/serial_link.h"
+
+#if CONFIG_SERIAL_USB_CDC || CONFIG_SERIAL_UART
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "api/api.h"
+#include "net/peer_fwd.h"
+#include "pico/time.h"
+
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+#include "ota/smp.h"
+#include "ota/smp_serial.h"
+#endif
+
+#if CONFIG_SERIAL_USB_CDC
+#include "tusb.h"
+#if CONFIG_USB_CDC_CONSOLE
+#include "pico/stdio.h"
+#include "pico/stdio/driver.h"
+#endif
+#endif
+
+#if CONFIG_SERIAL_UART
+#include "hardware/gpio.h"
+#include "hardware/irq.h"
+#include "hardware/uart.h"
+#if CONFIG_IO_PINS
+#include "io/pins.h"
+#endif
+#endif
+
+#define SERIAL_LINE_MAX 1600u
+
+enum {
+    PORT_KIND_CDC  = 1,
+    PORT_KIND_UART = 2,
+};
+
+typedef enum {
+    SERIAL_MODE_NONE = 0,
+    SERIAL_MODE_JSON = 1,
+    SERIAL_MODE_SMP  = 2,
+} serial_mode_t;
+
+typedef struct {
+    uint8_t       kind;
+    uint8_t       line[SERIAL_LINE_MAX];
+    size_t        line_len;
+    bool          line_overflow;
+    serial_mode_t mode;
+    bool          was_connected;
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+    smp_serial_rx_t smp_rx;
+    bool          smp_inflight;
+#endif
+} serial_port_t;
+
+#if CONFIG_SERIAL_USB_CDC
+static serial_port_t s_cdc_port;
+
+static int cdc0_write_all(const uint8_t *data, size_t len, bool flush) {
+    if (!tud_cdc_n_ready(0)) {
+        return -1;
+    }
+    size_t off = 0;
+    absolute_time_t deadline = make_timeout_time_ms(50);
+    while (off < len) {
+        if (!tud_cdc_n_ready(0)) {
+            return -1;
+        }
+        uint32_t avail = tud_cdc_n_write_available(0);
+        if (avail > 0) {
+            uint32_t chunk = (uint32_t)(len - off);
+            if (chunk > avail) {
+                chunk = avail;
+            }
+            uint32_t w = tud_cdc_n_write(0, data + off, chunk);
+            off += w;
+            if (off < len || flush) {
+                tud_cdc_n_write_flush(0);
+            }
+            deadline = make_timeout_time_ms(50);
+        } else {
+            tud_cdc_n_write_flush(0);
+            tud_task();
+            if (time_reached(deadline)) {
+                return -1;
+            }
+        }
+    }
+    if (flush) {
+        tud_cdc_n_write_flush(0);
+    }
+    return 0;
+}
+
+#if CONFIG_USB_CDC_CONSOLE
+static void cdc1_out_chars(const char *buf, int len) {
+    if (!buf || len <= 0 || !tud_cdc_n_connected(1)) {
+        return;
+    }
+    uint32_t avail = tud_cdc_n_write_available(1);
+    if (avail == 0) {
+        return;
+    }
+    uint32_t n = (uint32_t)len;
+    if (n > avail) {
+        n = avail;
+    }
+    tud_cdc_n_write(1, buf, n);
+    tud_cdc_n_write_flush(1);
+}
+
+static void cdc1_out_flush(void) {
+    if (tud_cdc_n_connected(1)) {
+        tud_cdc_n_write_flush(1);
+    }
+}
+
+static stdio_driver_t s_cdc1_stdio = {
+    .out_chars = cdc1_out_chars,
+    .out_flush = cdc1_out_flush,
+#if PICO_STDIO_ENABLE_CRLF_SUPPORT
+    .crlf_enabled = PICO_STDIO_DEFAULT_CRLF,
+#endif
+};
+#endif /* CONFIG_USB_CDC_CONSOLE */
+#endif /* CONFIG_SERIAL_USB_CDC */
+
+#if CONFIG_SERIAL_UART
+#if CONFIG_SERIAL_UART_ID == 0
+#define SERIAL_UART_INST uart0
+#define SERIAL_UART_IRQ  UART0_IRQ
+#else
+#define SERIAL_UART_INST uart1
+#define SERIAL_UART_IRQ  UART1_IRQ
+#endif
+
+#define UART_RX_RING_SZ   2048u
+#define UART_RX_RING_MASK (UART_RX_RING_SZ - 1u)
+
+static serial_port_t    s_uart_port;
+static bool             s_uart_ok;
+static uint8_t          s_uart_rx[UART_RX_RING_SZ];
+static volatile uint16_t s_uart_rx_head;
+static volatile uint16_t s_uart_rx_tail;
+
+static void on_uart_rx_irq(void) {
+    while (uart_is_readable(SERIAL_UART_INST)) {
+        uint8_t ch = (uint8_t)uart_getc(SERIAL_UART_INST);
+        uint16_t next = (uint16_t)((s_uart_rx_head + 1u) & UART_RX_RING_MASK);
+        if (next != s_uart_rx_tail) {
+            s_uart_rx[s_uart_rx_head] = ch;
+            s_uart_rx_head = next;
+        }
+    }
+}
+
+static int uart_write_all(const uint8_t *data, size_t len) {
+    if (!s_uart_ok) {
+        return -1;
+    }
+    uart_write_blocking(SERIAL_UART_INST, data, len);
+    return 0;
+}
+#endif /* CONFIG_SERIAL_UART */
+
+static int port_write(serial_port_t *p, const uint8_t *data, size_t len, bool flush) {
+    if (!p || !data || len == 0) {
+        return 0;
+    }
+#if CONFIG_SERIAL_USB_CDC
+    if (p->kind == PORT_KIND_CDC) {
+        return cdc0_write_all(data, len, flush);
+    }
+#endif
+#if CONFIG_SERIAL_UART
+    if (p->kind == PORT_KIND_UART) {
+        (void)flush;
+        return uart_write_all(data, len);
+    }
+#endif
+    return -1;
+}
+
+static void port_reset_session(serial_port_t *p) {
+    p->line_len = 0;
+    p->line_overflow = false;
+    p->mode = SERIAL_MODE_NONE;
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+    smp_serial_rx_reset(&p->smp_rx);
+    p->smp_inflight = false;
+#endif
+}
+
+static void serial_reply_cb(const char *line, void *ctx) {
+    serial_port_t *p = (serial_port_t *)ctx;
+    if (!p || !line || p->mode != SERIAL_MODE_JSON) {
+        return;
+    }
+    size_t n = strlen(line);
+    if (n == 0) {
+        return;
+    }
+    const uint8_t nl = '\n';
+    if (port_write(p, (const uint8_t *)line, n, false) == 0) {
+        (void)port_write(p, &nl, 1, true);
+    }
+}
+
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+static int serial_smp_write_cb(void *ctx, const uint8_t *data, size_t len) {
+    serial_port_t *p = (serial_port_t *)ctx;
+    return port_write(p, data, len, true);
+}
+
+static void serial_smp_done(void *ctx, const uint8_t *rsp, size_t rsp_len) {
+    serial_port_t *p = (serial_port_t *)ctx;
+    if (!p || !p->smp_inflight) {
+        return;
+    }
+    p->smp_inflight = false;
+    if (rsp && rsp_len > 0) {
+        (void)smp_serial_encode(rsp, rsp_len, serial_smp_write_cb, p);
+    }
+}
+#endif
+
+static void dispatch_json_line(serial_port_t *p, uint8_t *line, size_t len) {
+    line[len] = '\0';
+    p->mode = SERIAL_MODE_JSON;
+    if (peer_fwd_handle_cb((const char *)line, serial_reply_cb, p)) {
+        return;
+    }
+    api_handle_text((const char *)line, serial_reply_cb, p);
+}
+
+static void process_line(serial_port_t *p, uint8_t *line, size_t len) {
+    if (len == 0) {
+        return;
+    }
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+    smp_serial_line_kind_t kind = smp_serial_classify(line, len);
+    if (kind == SMP_SERIAL_LINE_SMP_START || kind == SMP_SERIAL_LINE_SMP_CONT) {
+        p->mode = SERIAL_MODE_SMP;
+        const uint8_t *frame = NULL;
+        size_t flen = 0;
+        smp_serial_rx_res_t r = smp_serial_rx_feed(&p->smp_rx, line, len, &frame, &flen);
+        if (r == SMP_SERIAL_RX_DONE && frame && flen > 0) {
+            if (!p->smp_inflight) {
+                p->smp_inflight = true;
+                if (!smp_submit(frame, flen, serial_smp_done, p)) {
+                    p->smp_inflight = false;
+                }
+            }
+        }
+        return;
+    }
+    if (kind == SMP_SERIAL_LINE_JSON) {
+        dispatch_json_line(p, line, len);
+    }
+#else
+    size_t i = 0;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) {
+        i++;
+    }
+    if (i < len && line[i] == '{') {
+        dispatch_json_line(p, line + i, len - i);
+    }
+#endif
+}
+
+static void port_feed_byte(serial_port_t *p, uint8_t ch) {
+    if (ch == '\r') {
+        return;
+    }
+    if (ch == '\n') {
+        if (p->line_overflow) {
+            p->line_len = 0;
+            p->line_overflow = false;
+            return;
+        }
+        size_t len = p->line_len;
+        p->line_len = 0;
+        if (len > 0) {
+            process_line(p, p->line, len);
+        }
+        return;
+    }
+    if (p->line_overflow) {
+        return;
+    }
+    if (p->line_len + 1u < sizeof(p->line)) {
+        p->line[p->line_len++] = ch;
+    } else {
+        p->line_overflow = true;
+    }
+}
+
+void serial_ws_emit(const char *line) {
+    if (!line || !line[0]) {
+        return;
+    }
+    if (strstr(line, "\"evt\":\"tel.sample\"") != NULL) {
+        return;
+    }
+    size_t len = strlen(line);
+#if CONFIG_SERIAL_USB_CDC
+    if (s_cdc_port.mode == SERIAL_MODE_JSON && tud_cdc_n_ready(0)) {
+        if (tud_cdc_n_write_available(0) >= len + 1u) {
+            tud_cdc_n_write(0, line, (uint32_t)len);
+            tud_cdc_n_write_char(0, '\n');
+            tud_cdc_n_write_flush(0);
+        }
+    }
+#endif
+#if CONFIG_SERIAL_UART
+    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON) {
+        const uint8_t nl = '\n';
+        uart_write_blocking(SERIAL_UART_INST, (const uint8_t *)line, len);
+        uart_write_blocking(SERIAL_UART_INST, &nl, 1);
+    }
+#endif
+}
+
+void serial_link_init(void) {
+#if CONFIG_SERIAL_USB_CDC
+    s_cdc_port.kind = PORT_KIND_CDC;
+    port_reset_session(&s_cdc_port);
+    s_cdc_port.was_connected = false;
+#if CONFIG_USB_CDC_CONSOLE
+    stdio_set_driver_enabled(&s_cdc1_stdio, true);
+    printf("serial: usb cdc0 (protocol) + cdc1 (console mirror) ready\n");
+#else
+    printf("serial: usb cdc0 (protocol) ready\n");
+#endif
+#endif
+
+#if CONFIG_SERIAL_UART
+    s_uart_port.kind = PORT_KIND_UART;
+    port_reset_session(&s_uart_port);
+    s_uart_rx_head = 0;
+    s_uart_rx_tail = 0;
+#if CONFIG_IO_PINS
+    {
+        const char *err = NULL;
+        pins_init();
+        if (!pins_claim(CONFIG_SERIAL_UART_TX_GPIO, PIN_FN_UART, PIN_OWNER_SYSTEM, "serial_uart", &err)) {
+            printf("serial: uart TX GPIO %d claim failed (%s)\n",
+                   CONFIG_SERIAL_UART_TX_GPIO, err ? err : "?");
+            s_uart_ok = false;
+        } else if (!pins_claim(CONFIG_SERIAL_UART_RX_GPIO, PIN_FN_UART, PIN_OWNER_SYSTEM, "serial_uart", &err)) {
+            printf("serial: uart RX GPIO %d claim failed (%s)\n",
+                   CONFIG_SERIAL_UART_RX_GPIO, err ? err : "?");
+            s_uart_ok = false;
+        } else {
+            s_uart_ok = true;
+        }
+    }
+#else
+    s_uart_ok = true;
+#endif
+    if (s_uart_ok) {
+        uart_init(SERIAL_UART_INST, CONFIG_SERIAL_UART_BAUD);
+        gpio_set_function(CONFIG_SERIAL_UART_TX_GPIO, GPIO_FUNC_UART);
+        gpio_set_function(CONFIG_SERIAL_UART_RX_GPIO, GPIO_FUNC_UART);
+        uart_set_fifo_enabled(SERIAL_UART_INST, true);
+        irq_set_exclusive_handler(SERIAL_UART_IRQ, on_uart_rx_irq);
+        irq_set_enabled(SERIAL_UART_IRQ, true);
+        uart_set_irq_enables(SERIAL_UART_INST, true, false);
+        printf("serial: uart%d up (tx=%d rx=%d baud=%d)\n",
+               CONFIG_SERIAL_UART_ID, CONFIG_SERIAL_UART_TX_GPIO,
+               CONFIG_SERIAL_UART_RX_GPIO, CONFIG_SERIAL_UART_BAUD);
+    }
+#endif
+}
+
+void serial_link_poll(void) {
+#if CONFIG_SERIAL_USB_CDC
+    {
+        serial_port_t *p = &s_cdc_port;
+        bool ready = tud_cdc_n_ready(0);
+        bool conn = tud_cdc_n_connected(0);
+        if (!ready || (p->was_connected && !conn)) {
+            port_reset_session(p);
+        }
+        p->was_connected = conn;
+        if (ready) {
+            uint8_t tmp[64];
+            size_t budget = 1024;
+            while (budget > 0 && tud_cdc_n_available(0) > 0) {
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+                if (p->smp_inflight) {
+                    break;
+                }
+#endif
+                uint32_t want = budget < sizeof tmp ? (uint32_t)budget : (uint32_t)sizeof tmp;
+                uint32_t n = tud_cdc_n_read(0, tmp, want);
+                if (n == 0) {
+                    break;
+                }
+                budget -= n;
+                for (uint32_t i = 0; i < n; i++) {
+                    port_feed_byte(p, tmp[i]);
+                }
+            }
+        }
+    }
+#endif
+
+#if CONFIG_SERIAL_UART
+    if (s_uart_ok) {
+        serial_port_t *p = &s_uart_port;
+        size_t budget = 1024;
+        while (budget > 0 && s_uart_rx_tail != s_uart_rx_head) {
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+            if (p->smp_inflight) {
+                break;
+            }
+#endif
+            uint8_t ch = s_uart_rx[s_uart_rx_tail];
+            s_uart_rx_tail = (uint16_t)((s_uart_rx_tail + 1u) & UART_RX_RING_MASK);
+            budget--;
+            port_feed_byte(p, ch);
+        }
+    }
+#endif
+}
+
+#endif /* CONFIG_SERIAL_USB_CDC || CONFIG_SERIAL_UART */

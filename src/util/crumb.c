@@ -10,6 +10,9 @@ void crumb_fault_hook(const uint32_t *frame) __attribute__((weak));
 static crumb_rec_t prev;          /* the previous boot's record, if any */
 static int have_prev;
 
+bool crumb_prev_valid(void)     { return have_prev != 0; }
+bool crumb_prev_was_fault(void) { return have_prev != 0 && prev.fault != 0; }
+
 void crumb_boot(void) {
     crumb_last = watchdog_hw->scratch[0];
     crumb_last_fault_pc = watchdog_hw->scratch[1];

@@ -35,10 +35,11 @@ set(c5_reqs
 )
 if(CONFIG_C5_BLE)
     list(APPEND c5_reqs bt esp_driver_uart)
+elseif(CONFIG_BTGW_SERIAL_UART)
+    list(APPEND c5_reqs esp_driver_uart)
 endif()
 
-idf_component_register(
-    SRCS
+set(c5_srcs
         "app_main.c"
         "board_init.c"
         "smp_udp.c"
@@ -71,7 +72,6 @@ idf_component_register(
         "../../src/codec/anker_tlv.c"
         "../../src/crypto/anker_crypto.c"
         "../../src/crypto/ghash.c"
-        "role_hw.c"
         "spibus_c5.c"
         "eth_c5.c"
         "../../src/io/spibus.c"
@@ -80,6 +80,7 @@ idf_component_register(
         "../../src/net/gw_core.c"
         "../../src/net/dhcpserver.c"
         "../../src/ota/smp.c"
+        "../../src/ota/smp_serial.c"
         "../../src/ota/cbor.c"
         "../../src/ota/delta.c"
         "../../src/ota/crc32.c"
@@ -87,6 +88,13 @@ idf_component_register(
         "../../src/net/ws_link.c"
         "../../src/fs/littlefs/lfs.c"
         "../../src/fs/littlefs/lfs_util.c"
+)
+if(CONFIG_BTGW_ROLE_HW)
+    list(APPEND c5_srcs "role_hw.c")
+endif()
+
+idf_component_register(
+    SRCS ${c5_srcs}
     INCLUDE_DIRS
         "."
         # ESP versions of the few RP2350 headers that shared src/ files include
@@ -106,6 +114,8 @@ if(CONFIG_C5_BLE AND NOT CMAKE_BUILD_EARLY_EXPANSION)
         message(FATAL_ERROR "CONFIG_C5_BLE requires CONFIG_BT_NIMBLE_ENABLED (the BT host choice ignores select)")
     endif()
     idf_component_optional_requires(PUBLIC bt)
+    idf_component_optional_requires(PUBLIC esp_driver_uart)
+elseif(CONFIG_BTGW_SERIAL_UART AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     idf_component_optional_requires(PUBLIC esp_driver_uart)
 endif()
 

@@ -20,12 +20,18 @@
  * the peer forwarder. The announce send path is unchanged. */
 #include "mdns_adv.h"
 #include "board.h"
+#include "fs_lfs.h"
+#include "http_api.h"
+#include "peer_fwd.h"
+#include "web_static.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -44,9 +50,16 @@
 #include "lwip/tcpip.h"
 #include "lwip/udp.h"
 
+#define MDNS_PEERS_PATH "cfg/peers.json"
+#define MDNS_NAME_PATH  "cfg/hostname.json"
+
 static const char *TAG = "mdns";
 static int fd = -1;
-static char host[32];
+static char host[40];
+static bool host_from_file;
+static bool host_dirty;
+static bool peers_enabled = true;
+static bool peers_dirty;
 static int64_t next_us;
 static int64_t next_announce_us;
 static int announced;
@@ -60,8 +73,12 @@ static struct adv_addr joined[ADV_MAX];
 static int njoined;
 static uint32_t logged_ip[ADV_MAX];
 static int nlogged;
+static bool join_retry;
+static int64_t next_join_retry_us;
 
 const char *mdns_adv_hostname(void) { return host[0] ? host : BTGW_HOST_PREFIX; }
+bool mdns_adv_hostname_from_file(void) { return host_from_file; }
+bool mdns_adv_peers_enabled(void) { return peers_enabled; }
 
 static int put_name(uint8_t *p, int cap, const char *dotted) {
     int n = 0;
@@ -190,7 +207,10 @@ static int put_records(uint8_t *p, int cap, uint32_t mask, uint32_t ip, const st
         EMIT(nm->inst, 33, true, TTL_HOST, rd, 6 + l);
     }
     if (mask & R_TXT) {
-        const char *txts[] = { "board=" BTGW_BOARD, "ws=/ws", "api=/api", "assets=0" };
+        const char *txts[] = {
+            "board=" BTGW_BOARD, "ws=/ws", "api=/api",
+            web_static_has_index() ? "assets=1" : "assets=0",
+        };
         l = 0;
         for (int i = 0; i < 4; i++) {
             size_t L = strlen(txts[i]);
@@ -323,11 +343,13 @@ static void join_set(const struct adv_addr *a, int n) {
         setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m);
     }
     njoined = 0;
-    for (int i = 0; i < n && njoined < ADV_MAX; i++) {
+    join_retry = false;
+    for (int i = 0; i < n && i < ADV_MAX; i++) {
         m.imr_interface.s_addr = a[i].ip;
         if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) == 0) {
             joined[njoined++] = a[i];
         } else {
+            join_retry = true;
             struct in_addr ia = { .s_addr = a[i].ip };
             ESP_LOGW(TAG, "join 224.0.0.251 on %s failed: %d", inet_ntoa(ia), errno);
         }
@@ -339,11 +361,16 @@ static void join_set(const struct adv_addr *a, int n) {
 #define DROP_US (15LL * 1000 * 1000)
 
 typedef struct {
-    int used;
-    char name[64];
-    char ip[16];
+    uint8_t used;
+    uint8_t told;
+    uint8_t down_pending;
+    int8_t assets;
     uint16_t port;
+    char name[48];
+    char ip[16];
+    char board[16];
     int64_t seen;
+    uint32_t pub_hash;
 } peer_t;
 
 static peer_t peers[PEERS];
@@ -361,6 +388,134 @@ static int host_ok(const char *s) {
             return 0;
     }
     return 1;
+}
+
+bool mdns_adv_set_hostname(const char *name) {
+    char tmp[sizeof host];
+    if (!host_ok(name)) return false;
+    size_t n = strlen(name);
+    if (n >= sizeof tmp) return false;
+    for (size_t i = 0; i < n; i++) tmp[i] = (char)tolower((unsigned char)name[i]);
+    tmp[n] = 0;
+    if (peer_mu) xSemaphoreTake(peer_mu, portMAX_DELAY);
+    if (strcmp(host, tmp) != 0) {
+        memcpy(host, tmp, n + 1);
+        announced = 0;
+        next_announce_us = 0;
+    }
+    host_from_file = true;
+    host_dirty = true;
+    if (peer_mu) xSemaphoreGive(peer_mu);
+    return true;
+}
+
+static bool parse_peers_json(const char *json, bool *out) {
+    const char *p = strstr(json, "\"peers\"");
+    if (!p) return false;
+    p += 7;
+    while (*p && *p != ':') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "true", 4) == 0) { *out = true; return true; }
+    if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
+    return false;
+}
+
+static bool parse_name_json(const char *json, char *out, size_t cap) {
+    const char *p = strstr(json, "\"name\"");
+    if (!p) return false;
+    p += 6;
+    while (*p && *p != ':') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < cap) {
+        if (*p == '\\') return false;
+        out[n++] = *p++;
+    }
+    if (*p != '"') return false;
+    out[n] = 0;
+    return n > 0;
+}
+
+static void load_cfg(void) {
+    char buf[96];
+    size_t got = 0;
+    if (fs_read_file(MDNS_NAME_PATH, buf, sizeof buf - 1, &got) == 0 && got > 0) {
+        char nm[sizeof host];
+        buf[got] = 0;
+        if (parse_name_json(buf, nm, sizeof nm) && host_ok(nm)) {
+            for (size_t i = 0; nm[i]; i++) nm[i] = (char)tolower((unsigned char)nm[i]);
+            snprintf(host, sizeof host, "%s", nm);
+            host_from_file = true;
+            ESP_LOGI(TAG, "hostname %s from %s", host, MDNS_NAME_PATH);
+        }
+    }
+    got = 0;
+    if (fs_read_file(MDNS_PEERS_PATH, buf, sizeof buf - 1, &got) == 0 && got > 0) {
+        bool en = true;
+        buf[got] = 0;
+        if (parse_peers_json(buf, &en)) {
+            peers_enabled = en;
+            ESP_LOGI(TAG, "peers %s from %s", peers_enabled ? "on" : "off", MDNS_PEERS_PATH);
+        }
+    }
+}
+
+static void flush_cfg(void) {
+    bool save_peers = false, en = true;
+    bool save_host = false;
+    char nm[sizeof host];
+    if (peer_mu) xSemaphoreTake(peer_mu, portMAX_DELAY);
+    if (peers_dirty) {
+        save_peers = true;
+        en = peers_enabled;
+        peers_dirty = false;
+    }
+    if (host_dirty) {
+        save_host = true;
+        snprintf(nm, sizeof nm, "%s", host);
+        host_dirty = false;
+    }
+    if (peer_mu) xSemaphoreGive(peer_mu);
+    if (save_peers) {
+        char body[32];
+        int n = snprintf(body, sizeof body, "{\"peers\":%s}", en ? "true" : "false");
+        if (n > 0) fs_write_file(MDNS_PEERS_PATH, body, (size_t)n);
+    }
+    if (save_host) {
+        char body[80];
+        int n = snprintf(body, sizeof body, "{\"name\":\"%s\"}", nm);
+        if (n > 0) fs_write_file(MDNS_NAME_PATH, body, (size_t)n);
+    }
+}
+
+static bool is_self_name(const char *name) {
+    const char *h = mdns_adv_hostname();
+    return name && name[0] && h && h[0] && strcasecmp(name, h) == 0;
+}
+
+static bool is_self_ip_bytes(const uint8_t ip4[4]) {
+    uint32_t v;
+    memcpy(&v, ip4, 4);
+    for (int i = 0; i < nlogged; i++) {
+        if (logged_ip[i] == v) return true;
+    }
+    return false;
+}
+
+static uint32_t peer_sig(const peer_t *s) {
+    uint32_t h = 2166136261u;
+    for (const char *p = s->ip; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    h ^= (uint8_t)(s->port & 0xff); h *= 16777619u;
+    h ^= (uint8_t)(s->port >> 8); h *= 16777619u;
+    for (const char *p = s->board; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    h ^= (uint8_t)s->assets; h *= 16777619u;
+    return h;
 }
 
 static int skip_name(const uint8_t *msg, int len, int off) {
@@ -408,7 +563,7 @@ static int name_dot(const uint8_t *msg, int len, int off, char *dst, size_t cap)
 
 /* First label in host, remainder equal to suf (including its leading dot). */
 static int split_suffix(const uint8_t *msg, int len, int off, const char *suf,
-                        char *host, size_t cap) {
+                        char *h_out, size_t cap) {
     char full[96];
     size_t n, sl;
     if (!name_dot(msg, len, off, full, sizeof full)) return 0;
@@ -416,17 +571,24 @@ static int split_suffix(const uint8_t *msg, int len, int off, const char *suf,
     n = strlen(full);
     if (n <= sl || strcasecmp(full + (n - sl), suf) != 0) return 0;
     if (n - sl >= cap || n - sl > 63) return 0;
-    memcpy(host, full, n - sl);
-    host[n - sl] = 0;
-    if (strchr(host, '.')) return 0;
-    return host_ok(host);
+    memcpy(h_out, full, n - sl);
+    h_out[n - sl] = 0;
+    if (strchr(h_out, '.')) return 0;
+    return host_ok(h_out);
 }
 
 static void peer_drop(const char *name) {
     int i;
     if (!name || !name[0]) return;
     for (i = 0; i < PEERS; i++) {
-        if (peers[i].used && strcasecmp(peers[i].name, name) == 0) peers[i].used = 0;
+        if (peers[i].used && strcasecmp(peers[i].name, name) == 0) {
+            if (peers[i].told) {
+                peers[i].down_pending = 1;
+                peers[i].used = 0;
+            } else {
+                memset(&peers[i], 0, sizeof peers[i]);
+            }
+        }
     }
 }
 
@@ -437,7 +599,15 @@ static peer_t *peer_slot(const char *name, int64_t now, int create) {
     peer_t *s;
     int i;
     for (i = 0; i < PEERS; i++) {
-        if (peers[i].used && now - peers[i].seen > DROP_US) peers[i].used = 0;
+        if (peers[i].down_pending) continue;
+        if (peers[i].used && now - peers[i].seen > DROP_US) {
+            if (peers[i].told) {
+                peers[i].down_pending = 1;
+                peers[i].used = 0;
+                continue;
+            }
+            memset(&peers[i], 0, sizeof peers[i]);
+        }
         if (peers[i].used && strcasecmp(peers[i].name, name) == 0) found = &peers[i];
         if (!peers[i].used && !free_s) free_s = &peers[i];
         if (peers[i].used && (!old || peers[i].seen < old->seen)) old = &peers[i];
@@ -445,9 +615,15 @@ static peer_t *peer_slot(const char *name, int64_t now, int create) {
     if (found || !create) return found;
     s = free_s ? free_s : old;
     if (!s) return NULL;
+    if (s->used && s->told) {
+        s->down_pending = 1;
+        s->used = 0;
+        return NULL;
+    }
     memset(s, 0, sizeof *s);
     snprintf(s->name, sizeof s->name, "%s", name);
     s->port = 80;
+    s->assets = -1;
     s->used = 1;
     s->seen = now;
     return s;
@@ -455,22 +631,24 @@ static peer_t *peer_slot(const char *name, int64_t now, int create) {
 
 static void note_rr(const uint8_t *msg, int len, int name_off, uint16_t type, uint32_t ttl,
                     const uint8_t *rd, int rdlen, int pass, int64_t now) {
-    char host[64];
+    char p_host[48];
     char owner[96];
     peer_t *s;
     if (pass == 0 && type == 12) {
         if (!name_dot(msg, len, name_off, owner, sizeof owner)) return;
         if (strcasecmp(owner, "_btgw._tcp.local") != 0) return;
-        if (rdlen < 1 || !split_suffix(msg, len, (int)(rd - msg), "._btgw._tcp.local", host, sizeof host))
+        if (rdlen < 1 || !split_suffix(msg, len, (int)(rd - msg), "._btgw._tcp.local", p_host, sizeof p_host))
             return;
-        if (!ttl) { peer_drop(host); return; }
-        peer_slot(host, now, 1);
+        if (is_self_name(p_host)) return;
+        if (!ttl) { peer_drop(p_host); return; }
+        peer_slot(p_host, now, 1);
         return;
     }
     if (pass == 0 && type == 33) {
-        if (!split_suffix(msg, len, name_off, "._btgw._tcp.local", host, sizeof host)) return;
-        if (!ttl) { peer_drop(host); return; }
-        s = peer_slot(host, now, 1);
+        if (!split_suffix(msg, len, name_off, "._btgw._tcp.local", p_host, sizeof p_host)) return;
+        if (is_self_name(p_host)) return;
+        if (!ttl) { peer_drop(p_host); return; }
+        s = peer_slot(p_host, now, 1);
         if (!s) return;
         s->seen = now;
         if (rdlen >= 6) {
@@ -479,11 +657,36 @@ static void note_rr(const uint8_t *msg, int len, int name_off, uint16_t type, ui
         }
         return;
     }
+    if (pass == 0 && type == 16) {
+        if (!split_suffix(msg, len, name_off, "._btgw._tcp.local", p_host, sizeof p_host)) return;
+        if (is_self_name(p_host)) return;
+        if (!ttl) { peer_drop(p_host); return; }
+        s = peer_slot(p_host, now, 1);
+        if (!s) return;
+        s->seen = now;
+        int i = 0;
+        while (i < rdlen) {
+            int n = rd[i++];
+            if (n <= 0 || i + n > rdlen) break;
+            if (n > 6 && memcmp(rd + i, "board=", 6) == 0) {
+                int c = n - 6;
+                if (c > (int)sizeof s->board - 1) c = (int)sizeof s->board - 1;
+                memcpy(s->board, rd + i + 6, (size_t)c);
+                s->board[c] = 0;
+            } else if (n > 7 && memcmp(rd + i, "assets=", 7) == 0) {
+                s->assets = rd[i + 7] == '1' ? 1 : 0;
+            }
+            i += n;
+        }
+        return;
+    }
     if (pass == 1 && type == 1) {
-        if (!split_suffix(msg, len, name_off, ".local", host, sizeof host)) return;
-        if (!ttl) { peer_drop(host); return; }
+        if (!split_suffix(msg, len, name_off, ".local", p_host, sizeof p_host)) return;
+        if (is_self_name(p_host)) return;
+        if (!ttl) { peer_drop(p_host); return; }
         if (rdlen < 4 || !(rd[0] | rd[1] | rd[2] | rd[3])) return;
-        s = peer_slot(host, now, 0);
+        if (is_self_ip_bytes(rd)) { peer_drop(p_host); return; }
+        s = peer_slot(p_host, now, 0);
         if (!s) return;
         if (!s->ip[0]) {
             snprintf(s->ip, sizeof s->ip, "%u.%u.%u.%u", rd[0], rd[1], rd[2], rd[3]);
@@ -495,13 +698,14 @@ static void note_rr(const uint8_t *msg, int len, int name_off, uint16_t type, ui
     }
 }
 
-/* Answers then additionals. Pass 0 learns the service name and port; pass 1
- * attaches an A record to a name already heard, so order inside the packet
- * does not matter. */
+/* Answers then additionals. Pass 0 learns the service name, port and TXT;
+ * pass 1 attaches an A record to a name already heard, so order inside the
+ * packet does not matter. */
 static void note_response(const uint8_t *msg, int len) {
     int pass;
-    if (!peer_mu || len < 12 || !(msg[2] & 0x80)) return;
+    if (!peers_enabled || !peer_mu || len < 12 || !(msg[2] & 0x80)) return;
     xSemaphoreTake(peer_mu, portMAX_DELAY);
+    if (!peers_enabled) goto done;
     for (pass = 0; pass < 2; pass++) {
         int qd = (msg[4] << 8) | msg[5];
         int recs = ((msg[6] << 8) | msg[7]) + ((msg[8] << 8) | msg[9]) + ((msg[10] << 8) | msg[11]);
@@ -535,6 +739,123 @@ done:
     xSemaphoreGive(peer_mu);
 }
 
+static size_t format_peer_json(char *dst, size_t cap, const peer_t *s, const char *event, int64_t now) {
+    char ips[24];
+    if (s->ip[0]) snprintf(ips, sizeof ips, "[\"%s\"]", s->ip);
+    else snprintf(ips, sizeof ips, "[]");
+    unsigned port = s->port ? s->port : 80;
+    unsigned long age = now > s->seen ? (unsigned long)((now - s->seen) / 1000) : 0ul;
+    if (event) {
+        return (size_t)snprintf(dst, cap,
+                                "{\"name\":\"%s\",\"event\":\"%s\",\"ips\":%s,\"ip\":\"%s\",\"port\":%u,"
+                                "\"board\":\"%s\",\"assets\":%d,\"age_ms\":%lu}",
+                                s->name, event, ips, s->ip, port, s->board, (int)s->assets, age);
+    }
+    return (size_t)snprintf(dst, cap,
+                            "{\"name\":\"%s\",\"ip\":\"%s\",\"ips\":%s,\"port\":%u,"
+                            "\"board\":\"%s\",\"assets\":%d,\"age_ms\":%lu,\"self\":false}",
+                            s->name, s->ip, ips, port, s->board, (int)s->assets, age);
+}
+
+static void peers_flush(int64_t now) {
+    if (!peer_mu) return;
+    for (;;) {
+        char body[280];
+        bool emit = false;
+        xSemaphoreTake(peer_mu, portMAX_DELAY);
+        for (int i = 0; i < PEERS; i++) {
+            peer_t *s = &peers[i];
+            if (s->down_pending) {
+                if (s->told) {
+                    size_t n = format_peer_json(body, sizeof body, s, "down", now);
+                    emit = n > 0 && n < sizeof body;
+                }
+                memset(s, 0, sizeof *s);
+                if (emit) break;
+                continue;
+            }
+            if (!s->used) continue;
+            if (now - s->seen > DROP_US) {
+                if (s->told) {
+                    size_t n = format_peer_json(body, sizeof body, s, "down", now);
+                    emit = n > 0 && n < sizeof body;
+                }
+                memset(s, 0, sizeof *s);
+                if (emit) break;
+                continue;
+            }
+            if (!s->ip[0]) continue;
+            uint32_t sig = peer_sig(s);
+            if (!s->told || s->pub_hash != sig) {
+                const char *ev = s->told ? "update" : "up";
+                size_t n = format_peer_json(body, sizeof body, s, ev, now);
+                emit = n > 0 && n < sizeof body;
+                s->told = 1;
+                s->pub_hash = sig;
+                if (emit) break;
+            }
+        }
+        xSemaphoreGive(peer_mu);
+        if (!emit) break;
+        http_api_emit("mdns.peer", body);
+    }
+}
+
+void mdns_adv_peers_set_enabled(bool on) {
+    bool close_fwd = false;
+    if (peer_mu) xSemaphoreTake(peer_mu, portMAX_DELAY);
+    if (peers_enabled != on) {
+        peers_enabled = on;
+        peers_dirty = true;
+        if (!on) {
+            for (int i = 0; i < PEERS; i++) {
+                if (peers[i].told) {
+                    peers[i].down_pending = 1;
+                    peers[i].used = 0;
+                } else {
+                    memset(&peers[i], 0, sizeof peers[i]);
+                }
+            }
+            close_fwd = true;
+        } else {
+            next_us = 0;
+        }
+    }
+    if (peer_mu) xSemaphoreGive(peer_mu);
+    if (close_fwd) peer_fwd_close_all();
+}
+
+size_t mdns_adv_peers_json(char *dst, size_t cap) {
+    if (!dst || cap < 32) return 0;
+    if (!peer_mu) return (size_t)snprintf(dst, cap, "{\"enabled\":false,\"peers\":[]}");
+    int64_t now = esp_timer_get_time();
+    xSemaphoreTake(peer_mu, portMAX_DELAY);
+    if (!peers_enabled) {
+        xSemaphoreGive(peer_mu);
+        return (size_t)snprintf(dst, cap, "{\"enabled\":false,\"peers\":[]}");
+    }
+    size_t n = (size_t)snprintf(dst, cap, "{\"enabled\":true,\"peers\":[");
+    bool first = true;
+    for (int i = 0; i < PEERS; i++) {
+        peer_t *s = &peers[i];
+        if (!s->used || s->down_pending) continue;
+        if (now - s->seen > DROP_US) {
+            if (s->told) { s->down_pending = 1; s->used = 0; }
+            else memset(s, 0, sizeof *s);
+            continue;
+        }
+        char one[256];
+        size_t w = format_peer_json(one, sizeof one, s, NULL, now);
+        if (w == 0 || w >= sizeof one) continue;
+        if (n + w + 4 >= cap) break;
+        n += (size_t)snprintf(dst + n, cap - n, "%s%s", first ? "" : ",", one);
+        first = false;
+    }
+    n += (size_t)snprintf(dst + n, cap - n, "]}");
+    xSemaphoreGive(peer_mu);
+    return n;
+}
+
 static const uint8_t ptr_query[] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x05, '_', 'b', 't', 'g', 'w',
@@ -546,7 +867,7 @@ static const uint8_t ptr_query[] = {
 void mdns_adv_browse_kick(void) {
     struct adv_addr addrs[ADV_MAX];
     int na, i;
-    if (fd < 0) return;
+    if (!peers_enabled || fd < 0) return;
     na = collect(addrs, ADV_MAX);
     for (i = 0; i < na; i++)
         send_owned(ptr_query, (int)sizeof ptr_query, addrs[i].ip, inet_addr("224.0.0.251"), 5353);
@@ -559,10 +880,18 @@ bool mdns_adv_peer(const char *name, char *ip, size_t ip_cap, uint16_t *port) {
     if (!name || !name[0] || !ip || ip_cap < 8 || !peer_mu) return false;
     now = esp_timer_get_time();
     xSemaphoreTake(peer_mu, portMAX_DELAY);
+    if (!peers_enabled) {
+        xSemaphoreGive(peer_mu);
+        return false;
+    }
     for (i = 0; i < PEERS; i++) {
         peer_t *s = &peers[i];
-        if (!s->used) continue;
-        if (now - s->seen > DROP_US) { s->used = 0; continue; }
+        if (!s->used || s->down_pending) continue;
+        if (now - s->seen > DROP_US) {
+            if (s->told) { s->down_pending = 1; s->used = 0; }
+            else memset(s, 0, sizeof *s);
+            continue;
+        }
         if (!s->ip[0] || strcasecmp(s->name, name) != 0) continue;
         snprintf(ip, ip_cap, "%s", s->ip);
         if (port) *port = s->port ? s->port : 80;
@@ -666,6 +995,7 @@ void mdns_adv_start(void) {
     } else {
         snprintf(host, sizeof host, BTGW_HOST_PREFIX);
     }
+    load_cfg();
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) { ESP_LOGW(TAG, "socket failed"); return; }
     int one = 1;
@@ -692,9 +1022,13 @@ void mdns_adv_poll(void) {
     socklen_t fl = sizeof from;
     int n;
     if (fd < 0) return;
+    flush_cfg();
     while ((n = (int)recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl)) > 0) {
-        if (n >= 12 && (buf[2] & 0x80)) note_response(buf, n);
-        else on_query(buf, n, &from);
+        if (n >= 12 && (buf[2] & 0x80)) {
+            if (peers_enabled && !from_self(from.sin_addr.s_addr)) note_response(buf, n);
+        } else {
+            on_query(buf, n, &from);
+        }
         fl = sizeof from;
     }
     struct adv_addr addrs[ADV_MAX];
@@ -703,18 +1037,29 @@ void mdns_adv_poll(void) {
     if (!ips_changed) {
         for (int i = 0; i < na; i++) if (addrs[i].ip != logged_ip[i]) ips_changed = true;
     }
+    int64_t now = esp_timer_get_time();
     if (ips_changed) {
         announced = 0;
         next_announce_us = 0;
         join_set(addrs, na);
+        next_join_retry_us = join_retry ? now + 2000 * 1000 : 0;
         nlogged = na;
         for (int i = 0; i < na; i++) {
             logged_ip[i] = addrs[i].ip;
             struct in_addr ia = { .s_addr = addrs[i].ip };
             ESP_LOGI(TAG, "advertising %s.local via %s", host, inet_ntoa(ia));
         }
+    } else if (join_retry && na > 0 && now >= next_join_retry_us) {
+        join_set(addrs, na);
+        if (join_retry) {
+            next_join_retry_us = now + 2000 * 1000;
+        } else {
+            next_join_retry_us = 0;
+            announced = 0;
+            next_announce_us = 0;
+            ESP_LOGI(TAG, "joined 224.0.0.251 on %d iface(s)", njoined);
+        }
     }
-    int64_t now = esp_timer_get_time();
     /* Announce three times, 1 s then 2 s apart, after start or an address
      * change (6762 section 8.3). After that the board only answers. */
     if (na && announced < 3 && now >= next_announce_us) {
@@ -722,9 +1067,10 @@ void mdns_adv_poll(void) {
         next_announce_us = now + (1000LL * 1000 << announced);
         announced++;
     }
+    peers_flush(now);
     /* The peer cache drops a name after DROP_US of silence, so the browse
-     * keeps its own 2 s period. */
-    if (now >= next_us) {
+     * keeps its own 2 s period while peer discovery is enabled. */
+    if (peers_enabled && now >= next_us) {
         mdns_adv_browse_kick();
         next_us = now + 2000 * 1000;
     }

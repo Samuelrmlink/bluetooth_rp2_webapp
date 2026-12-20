@@ -64,10 +64,13 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "autoconf.h"
 #include "pico/time.h"
 #include "hardware/exception.h"
 #include "hardware/watchdog.h"
+#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
 #include "tusb.h"
+#endif
 
 #include "net/cyw43_wait.h"
 #include "net/mdns.h"
@@ -85,6 +88,10 @@ static uint32_t wait_max_asked_us;    /* the timeout that wait was given */
 static uint32_t usb_max_us;           /* longest tud_task() from in here */
 static uint64_t wait_total_us;
 static uint32_t wait_calls;
+static uint32_t overrun_count;
+static uint32_t last_overrun_us;
+static uint32_t last_overrun_asked_us;
+static uint32_t last_overrun_at_ms;
 static bool     in_wrap;
 
 /* With the counter-bounded spin a wait returns within ~timeout_us, so any
@@ -104,11 +111,15 @@ void __wrap_cyw43_await_background_or_timeout_us(uint32_t timeout_us) {
      * pumped throughout so it never dies with the radio. */
     watchdog_update();
     absolute_time_t t0 = get_absolute_time();
+#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
     tud_task();
+#endif
     absolute_time_t t1 = get_absolute_time();
     absolute_time_t deadline = make_timeout_time_us(timeout_us);
     while (!time_reached(deadline)) {
+#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
         tud_task();
+#endif
     }
     absolute_time_t t2 = get_absolute_time();
 
@@ -121,9 +132,13 @@ void __wrap_cyw43_await_background_or_timeout_us(uint32_t timeout_us) {
         wait_max_asked_us = timeout_us;
     }
     if (wait_us >= WAIT_REPORT_US && wait_us > timeout_us * 4u) {
+        overrun_count++;
+        last_overrun_us = wait_us;
+        last_overrun_asked_us = timeout_us;
+        last_overrun_at_ms = to_ms_since_boot(t0);
         printf("cyw43: wait OVERRAN (tud_task stall?) -- asked %lu us, took %lu us, at %lu ms\n",
                (unsigned long)timeout_us, (unsigned long)wait_us,
-               (unsigned long)to_ms_since_boot(t0));
+               (unsigned long)last_overrun_at_ms);
     }
     wait_total_us += wait_us;
     wait_calls++;
@@ -134,13 +149,18 @@ uint32_t cyw43_wait_max_us(void)        { return wait_max_us; }
 uint32_t cyw43_wait_max_at_ms(void)     { return wait_max_at_ms; }
 uint32_t cyw43_wait_max_asked_us(void)  { return wait_max_asked_us; }
 uint32_t cyw43_wait_usb_max_us(void)    { return usb_max_us; }
-uint64_t cyw43_wait_total_us(void)      { return wait_total_us; }
-uint32_t cyw43_wait_calls(void)         { return wait_calls; }
+uint64_t cyw43_wait_total_us(void)           { return wait_total_us; }
+uint32_t cyw43_wait_calls(void)              { return wait_calls; }
+uint32_t cyw43_wait_overruns(void)           { return overrun_count; }
+uint32_t cyw43_wait_last_overrun_us(void)    { return last_overrun_us; }
+uint32_t cyw43_wait_last_overrun_asked_us(void) { return last_overrun_asked_us; }
+uint32_t cyw43_wait_last_overrun_at_ms(void) { return last_overrun_at_ms; }
 
 void cyw43_wait_reset_stats(void) {
     wait_max_us = wait_max_at_ms = wait_max_asked_us = usb_max_us = 0;
     wait_total_us = 0;
     wait_calls = 0;
+    overrun_count = last_overrun_us = last_overrun_asked_us = last_overrun_at_ms = 0;
 }
 
 /* The bytes are already in `buf`. Drop mDNS before the driver allocates a

@@ -29,20 +29,24 @@ export async function readChunks(call, path, { signal, onProgress, node, raw = F
   let offset = 0;
   let total = 0;
   let busy = 0;
+  let encoding = null;
   const parts = [];
   for (;;) {
-    if (signal?.aborted) return { ok: false, aborted: true, bytes: concat(parts), got: offset };
+    if (signal?.aborted) return { ok: false, aborted: true, bytes: concat(parts), got: offset, encoding };
     let result;
     try {
       result = await callOp(call, 'fs.read', { path, offset, len: raw }, node);
       busy = 0;
     } catch (e) {
       if (e?.code === 'busy') {
-        if (++busy > busyCap) return { ok: false, error: e.message || 'busy', code: 'busy', bytes: concat(parts), got: offset };
+        if (++busy > busyCap) return { ok: false, error: e.message || 'busy', code: 'busy', bytes: concat(parts), got: offset, encoding };
         await yieldTurn();
         continue;
       }
-      return { ok: false, error: e?.message || 'read failed', code: e?.code, bytes: concat(parts), got: offset };
+      return { ok: false, error: e?.message || 'read failed', code: e?.code, bytes: concat(parts), got: offset, encoding };
+    }
+    if (offset === 0 && typeof result?.encoding === 'string' && result.encoding) {
+      encoding = result.encoding;
     }
     const chunk = result?.data ? b64decode(result.data) : new Uint8Array(0);
     if (chunk.length) parts.push(chunk);
@@ -53,7 +57,7 @@ export async function readChunks(call, path, { signal, onProgress, node, raw = F
     if (eof) break;
     await yieldTurn();
   }
-  return { ok: true, bytes: concat(parts), size: total, got: offset };
+  return { ok: true, bytes: concat(parts), size: total, got: offset, encoding };
 }
 
 export async function writeChunks(call, path, bytes, { signal, onProgress, node, raw = FILE_RAW, busyCap = BUSY_CAP } = {}) {

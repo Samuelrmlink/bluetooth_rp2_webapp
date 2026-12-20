@@ -29,6 +29,26 @@ export function wifiFacts(st) {
   };
 }
 
+// Compute LAN Web UI handoff URLs once Wi-Fi has a leased IP or mDNS hostname. Pure; tested.
+export function lanUiTargets(st, sysInfo = null, loc = typeof location !== 'undefined' ? location : null) {
+  const fact = wifiFacts(st);
+  const ip = fact.address && !fact.address.startsWith('169.254.') ? fact.address : '';
+  const hostRaw = String(sysInfo?.hostname || '').trim().replace(/\.local\.?$/i, '');
+  const mdns = hostRaw ? `${hostRaw}.local` : '';
+  if (!ip && !mdns) return null;
+  const isLite = sysInfo?.assets === 0;
+  const ipUrl = ip ? `http://${ip}/` : null;
+  const mdnsUrl = mdns ? `http://${mdns}/` : null;
+  const originBase = loc ? `${loc.origin}${loc.pathname}` : '/';
+  const targetHost = ip || mdns;
+  const liteUrl = `${originBase}?host=${encodeURIComponent(targetHost)}`;
+  const primaryUrl = isLite ? liteUrl : (mdnsUrl || ipUrl);
+  const label = isLite
+    ? `Switch to LAN WS (${targetHost})`
+    : `Open ${mdns || ip} ↗`;
+  return { ip, mdns, ipUrl, mdnsUrl, liteUrl, primaryUrl, label, isLite };
+}
+
 export class WifiSection extends PolledSection {
   constructor(app, settings) {
     super(app, settings, 'sect-wifi', 2000);
@@ -36,6 +56,7 @@ export class WifiSection extends PolledSection {
     this.saved = [];
     const d = makeSection(this.id, 'WiFi', `
       <div class="kv-list w-status"></div>
+      <div class="row w-lan-handoff" hidden></div>
       <div class="err w-error" hidden></div>
       <hr>
       <div class="row"><label for="w-mode">Mode</label>
@@ -77,7 +98,7 @@ export class WifiSection extends PolledSection {
       </form>`);
     const q = (s) => d.querySelector(s);
     Object.assign(this, {
-      _status: q('.w-status'), _error: q('.w-error'), _mode: q('#w-mode'), _coex: q('#w-coex'),
+      _status: q('.w-status'), _lanBox: q('.w-lan-handoff'), _error: q('.w-error'), _mode: q('#w-mode'), _coex: q('#w-coex'),
       _coexBlock: q('.w-coex'), _aps: q('.w-aps'),
       _saved: q('.w-saved'), _note: q('.w-note'), _ssid: q('.w-ssid'), _psk: q('.w-psk'),
       _apSsid: q('.w-ap-ssid'), _apPsk: q('.w-ap-psk'),
@@ -146,6 +167,8 @@ export class WifiSection extends PolledSection {
     ]);
     this._error.hidden = !st.error;
     this._error.textContent = st.error ? `last error: ${st.error}` : '';
+    this._renderLanHandoff(st);
+    this.app?.updateLanLink?.(st);
     if (document.activeElement !== this._mode && st.want) this._mode.value = st.want;
     if (document.activeElement !== this._coex && st.coex) this._coex.value = st.coex;
     if (document.activeElement !== this._apSsid) this._apSsid.value = st.ap_ssid || '';
@@ -190,5 +213,51 @@ export class WifiSection extends PolledSection {
       return [k, v];
     }));
     if (!this.saved.length) this._saved.textContent = 'no stored networks';
+  }
+
+  _renderLanHandoff(st) {
+    const show = this.app?.ws?.transport === 'ble' || this.app?.hostedMode;
+    const t = show ? lanUiTargets(st, this.app?.sysInfo) : null;
+    if (!t) {
+      this._lanBox.hidden = true;
+      this._lanBox.replaceChildren();
+      return;
+    }
+    this._lanBox.hidden = false;
+    const nodes = [];
+    if (t.isLite) {
+      nodes.push(button(`Switch to LAN WebSocket (${t.ip || t.mdns})`, () => {
+        this.app?.connectHost?.(t.ip || t.mdns);
+      }));
+      if (t.ipUrl) {
+        const a = document.createElement('a');
+        a.href = t.liteUrl;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.className = 'host-btn';
+        a.textContent = 'Open in new tab ↗';
+        nodes.push(a);
+      }
+    } else {
+      if (t.mdnsUrl) {
+        const a = document.createElement('a');
+        a.href = t.mdnsUrl;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.className = 'host-btn lan-link';
+        a.textContent = `Open ${t.mdns} ↗`;
+        nodes.push(a);
+      }
+      if (t.ipUrl) {
+        const a = document.createElement('a');
+        a.href = t.ipUrl;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.className = 'host-btn lan-link';
+        a.textContent = `Open ${t.ip} ↗`;
+        nodes.push(a);
+      }
+    }
+    this._lanBox.replaceChildren(...nodes);
   }
 }

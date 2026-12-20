@@ -256,6 +256,7 @@ bool gatt_server_smp_enabled(void) { return g_smp_on; }
 static bool g_ws_on = true;
 bool gatt_server_set_ws(bool en, const char **e) { (void)e; g_ws_on = en; return true; }
 bool gatt_server_ws_enabled(void) { return g_ws_on; }
+int gatt_server_last_rej(const char **msg) { if (msg) { *msg = ""; } return GATTS_REJ_NONE; }
 void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn) { (void)fn; }
 void gatt_server_ws_poll(void) {}
 void gatt_server_ws_send_line(uint16_t con, const char *line) { (void)con; (void)line; }

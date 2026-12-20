@@ -144,6 +144,15 @@ config SD_WORKER_STACK
     int "Storage worker stack (bytes)"
     default 4096
 
+config SD_CRASHLOG
+    bool "SD-card crash & event logging (crash_reports/)"
+    default y
+    help
+      Records watchdog reboots, HardFaults, and Wi-Fi / radio / WireGuard /
+      Ethernet / Bluetooth anomalies as JSON snapshots under
+      crash_reports/<category>/ on the SD card, with per-category cooldown,
+      retention rotation, and Settings UI configuration (cfg/crashlog.json).
+
 endif
 
 endmenu

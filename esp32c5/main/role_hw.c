@@ -10,7 +10,7 @@
 
 #include "sdkconfig.h"
 
-#if !CONFIG_C5_BLE
+#if !CONFIG_C5_BLE || !CONFIG_BTGW_ROLE_HW
 
 void role_hw_poll(void) {}
 void role_hw_note(const char *line) { (void)line; }

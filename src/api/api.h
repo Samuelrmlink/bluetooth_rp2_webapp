@@ -25,6 +25,10 @@ void api_handle_text(const char *text, api_reply_fn reply, void *ctx);
  * `json` must already be a valid JSON value. */
 void api_emit(const char *topic, const char *json);
 
+/* Broadcast an already-formatted JSON event line to all active transports
+ * (HTTP WebSocket, BLE NUS, Serial). */
+void api_emit_raw(const char *line);
+
 /* True once a sys.reboot has been asked for and its grace period is over:
  * the main loop then resets the board. */
 bool api_reboot_due(void);

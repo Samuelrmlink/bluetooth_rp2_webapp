@@ -31,6 +31,9 @@
 #include "sd/sd_store.h"
 #include "sd/sd_worker.h"
 #endif
+#if CONFIG_PEX
+#include "pex/pex_gw.h"
+#endif
 
 #define Q 8
 #define WATCH_PATH 131
@@ -149,6 +152,11 @@ static void emit_one(const note_t *n) {
     }
     if (!append(dst, cap, &u, tail)) { return; }
     api_emit("fs.changed", dst);
+#if CONFIG_PEX
+    if (strcmp(n->op, "delete") != 0) {
+        pex_gw_ui_notify_path(n->path, n->op);
+    }
+#endif
 }
 
 /* ---- fs.stat ------------------------------------------------------------ */

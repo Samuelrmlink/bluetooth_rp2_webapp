@@ -5,6 +5,7 @@ import { luaShown, sectionShown } from '../../js/settings/caps.js';
 test('before sys.info, only the page sections are shown', () => {
   assert.equal(sectionShown('sect-ui', null), true);
   assert.equal(sectionShown('sect-system', null), true);
+  assert.equal(sectionShown('sect-peers', null), false);
   assert.equal(sectionShown('sect-wifi', null), false);
   assert.equal(sectionShown('sect-firmware', null), false);
 });
@@ -15,10 +16,13 @@ test('a Pico image and a C5 image keep different sections', () => {
     transports: ['le', 'classic'],
   };
   assert.equal(sectionShown('sect-name', pico), true);
+  assert.equal(sectionShown('sect-peers', pico), true);
   assert.equal(sectionShown('sect-wifi', pico), true);
   assert.equal(sectionShown('sect-wireguard', pico), true);
   assert.equal(sectionShown('sect-ethernet', pico), true);
   assert.equal(sectionShown('sect-sd', pico), true);
+  assert.equal(sectionShown('sect-crashlog', pico), false);
+  assert.equal(sectionShown('sect-crashlog', { modules: ['sd', 'crashlog'] }), true);
   assert.equal(luaShown(pico), true);
   assert.equal(sectionShown('sect-bluetooth', pico), true);
   assert.equal(sectionShown('sect-uplinks', pico), true);
@@ -28,6 +32,8 @@ test('a Pico image and a C5 image keep different sections', () => {
 
   const c5 = { modules: ['fs', 'wifi', 'pex', 'ota', 'launch'], transports: ['wifi'] };
   assert.equal(sectionShown('sect-name', c5), false);
+  assert.equal(sectionShown('sect-peers', c5), false);
+  assert.equal(sectionShown('sect-peers', { modules: ['fs', 'wifi', 'mdns'] }), true);
   assert.equal(sectionShown('sect-wifi', c5), true);
   assert.equal(sectionShown('sect-firmware', c5), true);
   assert.equal(sectionShown('sect-startup', c5), true);

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -75,6 +76,10 @@ SMP_OP_WRITE_RSP = 3
 SMP_GROUP_OS = 0
 SMP_GROUP_IMAGE = 1
 SMP_GROUP_FS = 8
+
+SMP_SERIAL_START = b"\x06\x09"
+SMP_SERIAL_CONT = b"\x04\x14"
+SMP_SERIAL_LINE_RAW_MAX = 90  # 90 raw -> 120 b64 + 2 hdr + 1 '\n' = 123 <= 127 B/line
 
 CACHE_ROOT = pathlib.Path(os.environ.get("BTGW_CACHE_DIR", pathlib.Path.home() / ".cache" / "btgw"))
 RELEASE_CACHE = CACHE_ROOT / "releases"
@@ -219,7 +224,8 @@ def make_btgd(base: bytes, target: bytes, *,
         flags |= BTGD_F_BASE_BODY
 
     min_src = BTGD_BODY_SKIP if base_body else 0
-    base_hash_slice = base[min_src:] if (base_body and len(base) >= min_src) else base
+    max_src = (len(base) - BTGD_BODY_SKIP) if (base_body and len(base) > 2 * BTGD_BODY_SKIP) else len(base)
+    base_hash_slice = base[min_src:max_src] if (base_body and max_src >= min_src) else base
     base_sha = hashlib.sha256(base_hash_slice).digest()
     new_sha = hashlib.sha256(target).digest()
 
@@ -234,11 +240,11 @@ def make_btgd(base: bytes, target: bytes, *,
         hdr.extend(sig)
 
     tlen = len(target)
-    blen = len(base)
+    blen = max_src
     if tlen == 0:
         return bytes(hdr)
 
-    base_mv = memoryview(base)
+    base_mv = memoryview(base)[:max_src]
     target_mv = memoryview(target)
 
     # Exact identity shortcut (only when base_body is False).
@@ -378,9 +384,16 @@ def make_btgd(base: bytes, target: bytes, *,
             prev_delta = shift
             idx = j + 1
         else:
-            ops.append(BTGD_OP_COPY)
-            ops.extend(enc_varint(bs))
-            ops.extend(enc_varint(ml))
+            # Cap each COPY extent to 32 KB so streaming flash writes can be
+            # paced per SMP chunk without stalling BLE/Wi-Fi or the watchdog.
+            c_bs, c_rem = bs, ml
+            while c_rem > 0:
+                step = min(c_rem, 32768)
+                ops.append(BTGD_OP_COPY)
+                ops.extend(enc_varint(c_bs))
+                ops.extend(enc_varint(step))
+                c_bs += step
+                c_rem -= step
             cur_t = ts + ml
             prev_b_end = bs + ml
             prev_delta = shift
@@ -429,9 +442,10 @@ def apply_btgd(base: bytes, btgd: bytes) -> bytes:
     hdr = parse_btgd_header(btgd)
     flags = hdr["flags"]
     min_src = BTGD_BODY_SKIP if (flags & BTGD_F_BASE_BODY) else 0
+    max_src = (len(base) - BTGD_BODY_SKIP) if ((flags & BTGD_F_BASE_BODY) and len(base) > 2 * BTGD_BODY_SKIP) else len(base)
     if hdr["base_len"] != len(base):
         raise ValueError(f"base length mismatch: expected {hdr['base_len']}, got {len(base)}")
-    base_slice = base[min_src:] if (flags & BTGD_F_BASE_BODY) else base
+    base_slice = base[min_src:max_src] if (flags & BTGD_F_BASE_BODY) else base
     if hashlib.sha256(base_slice).digest() != hdr["base_sha256"]:
         raise ValueError("base_sha256 mismatch")
 
@@ -450,14 +464,14 @@ def apply_btgd(base: bytes, btgd: bytes) -> bytes:
         elif op == BTGD_OP_COPY:
             src, pos = dec_varint(mv, pos)
             ln, pos = dec_varint(mv, pos)
-            if src < min_src or src + ln > len(base):
+            if src < min_src or src + ln > max_src:
                 raise ValueError("COPY out of bounds")
             out.extend(base[src : src + ln])
         elif op == BTGD_OP_PATCH:
             src, pos = dec_varint(mv, pos)
             ln, pos = dec_varint(mv, pos)
             rle_len, pos = dec_varint(mv, pos)
-            if src < min_src or src + ln > len(base) or pos + rle_len > len(btgd):
+            if src < min_src or src + ln > max_src or pos + rle_len > len(btgd):
                 raise ValueError("PATCH out of bounds")
             rle_end = pos + rle_len
             bpos = src
@@ -627,7 +641,14 @@ def cache_release(signed_bytes: bytes, *, version: str = "", label: str = "") ->
         raise ValueError("release too short to contain signature")
     img = signed_bytes[:-SIG_LEN]
     img_sha = hashlib.sha256(img).hexdigest()
-    body_sha = hashlib.sha256(img[BTGD_BODY_SKIP:]).hexdigest() if len(img) > BTGD_BODY_SKIP else ""
+    body_sha = (
+        hashlib.sha256(img[BTGD_BODY_SKIP:-BTGD_BODY_SKIP]).hexdigest()
+        if len(img) > 2 * BTGD_BODY_SKIP else ""
+    )
+    legacy_body_sha = (
+        hashlib.sha256(img[BTGD_BODY_SKIP:]).hexdigest()
+        if len(img) > BTGD_BODY_SKIP else ""
+    )
     file_sha = hashlib.sha256(signed_bytes).hexdigest()
 
     RELEASE_CACHE.mkdir(parents=True, exist_ok=True)
@@ -645,7 +666,7 @@ def cache_release(signed_bytes: bytes, *, version: str = "", label: str = "") ->
         "version": version or extract_esp_version(img) or "",
         "label": label,
     }
-    for h in (img_sha, body_sha, file_sha):
+    for h in (img_sha, body_sha, legacy_body_sha, file_sha):
         if h:
             idx["by_hash"][h] = entry
     _save_release_index(idx)
@@ -653,14 +674,32 @@ def cache_release(signed_bytes: bytes, *, version: str = "", label: str = "") ->
 
 
 def find_cached_release(sha_hex: str) -> Optional[tuple[bytes, dict[str, Any]]]:
+    want = sha_hex.lower()
     idx = _load_release_index()
-    entry = idx.get("by_hash", {}).get(sha_hex.lower())
-    if not entry:
-        return None
-    blob = RELEASE_CACHE / entry["blob"]
-    if not blob.exists():
-        return None
-    return blob.read_bytes(), entry
+    entry = idx.get("by_hash", {}).get(want)
+    if entry:
+        blob = RELEASE_CACHE / entry["blob"]
+        if blob.exists():
+            return blob.read_bytes(), entry
+    # Fallback: scan cached blobs for updated body_sha [4096:-4096]
+    seen: set[str] = set()
+    for ent in list(idx.get("by_hash", {}).values()):
+        bname = ent.get("blob", "")
+        if not bname or bname in seen:
+            continue
+        seen.add(bname)
+        blob = RELEASE_CACHE / bname
+        if not blob.exists():
+            continue
+        raw = blob.read_bytes()
+        img = raw[:-SIG_LEN] if len(raw) > SIG_LEN else raw
+        if len(img) > 2 * BTGD_BODY_SKIP:
+            bsha = hashlib.sha256(img[BTGD_BODY_SKIP:-BTGD_BODY_SKIP]).hexdigest()
+            if bsha == want:
+                idx["by_hash"][want] = ent
+                _save_release_index(idx)
+                return raw, ent
+    return None
 
 
 def cache_file(data: bytes) -> str:
@@ -756,13 +795,24 @@ class UDPTransport(SMPTransport):
 
     async def exchange(self, frame: bytes, timeout: float = 10.0) -> bytes:
         assert self._sock is not None
+        want_op = (frame[0] & 7) + 1
+        want_grp = frame[4:6]
+        want_seq = frame[6]
+        want_id = frame[7]
         deadline = time.monotonic() + timeout
         last_err: Optional[Exception] = None
         while time.monotonic() < deadline:
             try:
-                self._sock.settimeout(min(2.5, max(0.3, deadline - time.monotonic())))
                 self._sock.send(frame)
-                return self._sock.recv(4096)
+                attempt_end = min(deadline, time.monotonic() + 4.0)
+                while time.monotonic() < attempt_end:
+                    self._sock.settimeout(max(0.05, attempt_end - time.monotonic()))
+                    raw = self._sock.recv(4096)
+                    if (len(raw) >= 8 and raw[6] == want_seq and
+                            raw[4:6] == want_grp and raw[7] == want_id and
+                            (raw[0] & 7) == want_op):
+                        return raw
+                    # Discard stale duplicate reply from an earlier sequence number.
             except socket.timeout as e:
                 last_err = e
         raise TimeoutError(f"UDP SMP timeout to {self.host}:{self.port}") from last_err
@@ -815,6 +865,9 @@ class BLETransport(SMPTransport):
             self._disconnected.clear()
             self._client = BleakClient(dev, disconnected_callback=self._on_disconnect, timeout=15.0)
             await self._client.connect()
+            # Brief settle so BlueZ finishes any per-connection Service Changed
+            # GATT refresh and immediate LL conn-param update before subscribing.
+            await asyncio.sleep(0.35)
             self._chr = self._client.services.get_characteristic(SMP_CHR_UUID)
             if self._chr is None:
                 await self.close()
@@ -825,8 +878,7 @@ class BLETransport(SMPTransport):
             else:
                 self._write_chunk = max(20, getattr(self._client, "mtu_size", 23) - 3)
             await self._client.start_notify(self._chr, self._on_notify)
-            # Brief settle so BlueZ finishes any immediate LL conn-param update.
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.10)
             if self._client.is_connected and not self._disconnected.is_set():
                 return
             await self.close()
@@ -865,12 +917,290 @@ class BLETransport(SMPTransport):
         return bytes(self._rx[: self._rx_expected])
 
 
+def crc16_xmodem(data: bytes) -> int:
+    """CRC-16/XMODEM (ITU-T, poly 0x1021, init 0x0000). Check vector: b'123456789' -> 0x31C3."""
+    crc = 0x0000
+    for b in data:
+        crc ^= (b << 8)
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def encode_smp_serial(frame: bytes) -> list[bytes]:
+    """Encode raw SMP v2 frame into 1+ standard MCUmgr serial lines (each <= 123 B)."""
+    if len(frame) < 8:
+        raise ValueError(f"SMP frame too short ({len(frame)} B)")
+    total = len(frame) + 2
+    crc = crc16_xmodem(frame)
+    wire = struct.pack(">H", total) + frame + struct.pack(">H", crc)
+    lines: list[bytes] = []
+    for off in range(0, len(wire), SMP_SERIAL_LINE_RAW_MAX):
+        chunk = wire[off : off + SMP_SERIAL_LINE_RAW_MAX]
+        prefix = SMP_SERIAL_START if off == 0 else SMP_SERIAL_CONT
+        lines.append(prefix + base64.b64encode(chunk) + b"\n")
+    return lines
+
+
+class SmpSerialDecoder:
+    """Stateful Zephyr MCUmgr serial packet reassembler with CRC-16/XMODEM check."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._expected: Optional[int] = None
+        self._active = False
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._expected = None
+        self._active = False
+
+    def feed(self, line: bytes) -> Optional[bytes]:
+        raw = line.rstrip(b"\r\n")
+        if len(raw) < 2:
+            return None
+        hdr = raw[:2]
+        if hdr == SMP_SERIAL_START:
+            self.reset()
+            self._active = True
+        elif hdr == SMP_SERIAL_CONT:
+            if not self._active:
+                return None
+        else:
+            return None
+
+        b64 = raw[2:]
+        if not b64:
+            self.reset()
+            return None
+        try:
+            dec = base64.b64decode(b64, validate=True)
+        except Exception:
+            self.reset()
+            return None
+        if not dec:
+            self.reset()
+            return None
+
+        self._buf.extend(dec)
+        if self._expected is None and len(self._buf) >= 2:
+            total = struct.unpack_from(">H", self._buf, 0)[0]
+            if total < 10 or total > 4098:
+                self.reset()
+                return None
+            self._expected = 2 + total
+
+        if self._expected is None or len(self._buf) < self._expected:
+            return None
+        if len(self._buf) > self._expected:
+            self.reset()
+            return None
+
+        frame = bytes(self._buf[2 : self._expected - 2])
+        got_crc = struct.unpack_from(">H", self._buf, self._expected - 2)[0]
+        self.reset()
+        if got_crc != crc16_xmodem(frame):
+            return None
+        return frame
+
+
+class WSSMPTransport(SMPTransport):
+    """MCUmgr SMP tunneled over BTGW JSON-RPC `smp.call` (WebSocket + optional --node peer)."""
+
+    def __init__(self, target: str, node: Optional[str] = None, mtu: int = 1600) -> None:
+        super().__init__()
+        clean = target.strip()
+        if "://" in clean:
+            clean = clean.split("://", 1)[1]
+        clean = clean.split("/", 1)[0]
+        if ":" in clean:
+            h, p = clean.rsplit(":", 1)
+            self.host = h
+            self.port = int(p)
+        else:
+            self.host = clean
+            self.port = 80
+        self.node = node or None
+        # Peer-forwarded JSON-RPC frames ride through peer_fwd's 1600 B PEND / 2048 B RX buffers;
+        # capping SMP frames at 700 B (~936 B base64 + JSON envelope) keeps every call comfortably inside.
+        self.mtu = min(mtu, 700) if self.node else mtu
+        self._ws = None
+        self._rpc_id = 1
+
+    def _next_id(self) -> int:
+        rid = self._rpc_id
+        self._rpc_id += 1
+        return rid
+
+    def _rpc(self, op: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        assert self._ws is not None
+        rid = self._next_id()
+        req: dict[str, Any] = {}
+        if self.node:
+            req["node"] = self.node
+        req["id"] = rid
+        req["op"] = op
+        req["params"] = params
+        self._ws.send(req)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            raw = self._ws.recv(timeout=max(0.05, deadline - time.monotonic()))
+            if raw is None:
+                continue
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if "evt" in msg:
+                continue
+            if msg.get("id") != rid:
+                continue
+            if not msg.get("ok"):
+                err = msg.get("error") or {}
+                raise RuntimeError(f"{op} failed: {err.get('message') or err}")
+            return msg.get("result") or {}
+        raise TimeoutError(f"WS {op} timed out ({self.host}:{self.port})")
+
+    async def connect(self) -> None:
+        from wsapi import WS
+
+        self._ws = WS(self.host, port=self.port, timeout=10)
+        try:
+            info = self._rpc("sys.info", {}, timeout=5.0)
+            if isinstance(info.get("smp_max"), int) and info["smp_max"] > 0:
+                self.mtu = min(self.mtu, int(info["smp_max"]))
+        except Exception:
+            pass
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+    async def exchange(self, frame: bytes, timeout: float = 20.0) -> bytes:
+        if self._ws is None:
+            raise ConnectionError("WebSocket not connected")
+        res = self._rpc("smp.call", {"frame": base64.b64encode(frame).decode("ascii")}, timeout=timeout)
+        b64 = res.get("frame")
+        if not isinstance(b64, str):
+            raise RuntimeError("smp.call reply missing frame")
+        return base64.b64decode(b64)
+
+
+class SerialTransport(SMPTransport):
+    """MCUmgr SMP over multiplexed USB CDC-ACM / UART serial (0x06 0x09 / 0x04 0x14)."""
+
+    def __init__(self, port: str, baud: int = 115200, mtu: int = 1600) -> None:
+        super().__init__()
+        self.port = port
+        self.baud = int(baud)
+        self.mtu = mtu
+        self._ser = None
+        self._dec = SmpSerialDecoder()
+        self._rx_buf = bytearray()
+
+    async def connect(self) -> None:
+        import serial
+
+        ser = serial.Serial()
+        ser.port = self.port
+        ser.baudrate = self.baud
+        ser.timeout = 0.05
+        # Assert DTR=True, RTS=False BEFORE open so ESP32 USB-Serial/JTAG and RP2
+        # TinyUSB CDC see the host without triggering ESP32 DevKit auto-reset.
+        ser.dtr = True
+        ser.rts = False
+        ser.open()
+        try:
+            ser.dtr = True
+            ser.rts = False
+        except Exception:
+            pass
+        try:
+            ser.reset_input_buffer()
+        except Exception:
+            pass
+        self._ser = ser
+        self._dec.reset()
+        self._rx_buf.clear()
+        await asyncio.sleep(0.1)
+
+    async def close(self) -> None:
+        if self._ser is not None:
+            try:
+                self._ser.dtr = False
+                self._ser.rts = False
+            except Exception:
+                pass
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+    async def exchange(self, frame: bytes, timeout: float = 20.0) -> bytes:
+        if self._ser is None or not self._ser.is_open:
+            raise ConnectionError("Serial port not connected")
+        self._dec.reset()
+        lines = encode_smp_serial(frame)
+        try:
+            for ln in lines:
+                self._ser.write(ln)
+            self._ser.flush()
+        except Exception as e:
+            raise ConnectionError(f"Serial write failed: {e}") from e
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while True:
+                idx = self._rx_buf.find(b"\n")
+                if idx < 0:
+                    break
+                raw_line = bytes(self._rx_buf[:idx])
+                del self._rx_buf[: idx + 1]
+                decoded = self._dec.feed(raw_line)
+                if decoded is not None:
+                    return decoded
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                self._ser.timeout = min(0.05, rem)
+                chunk = self._ser.read(max(1, self._ser.in_waiting or 1))
+            except Exception as e:
+                raise ConnectionError(f"Serial read failed: {e}") from e
+            if chunk:
+                self._rx_buf.extend(chunk)
+        raise TimeoutError(f"Serial SMP timeout on {self.port}")
+
+
 def _make_transport(args: argparse.Namespace) -> SMPTransport:
+    if getattr(args, "serial", None):
+        return SerialTransport(args.serial, baud=getattr(args, "baud", 115200))
+    if getattr(args, "ws", None):
+        return WSSMPTransport(args.ws, node=getattr(args, "node", None))
     if args.ble:
         return BLETransport(args.ble)
     if args.ip:
         return UDPTransport(args.ip, port=args.port)
-    raise SystemExit("Specify either --ble <MAC/NAME> or --ip <HOST>")
+    raise SystemExit("Specify one of --ble <MAC/NAME>, --ip <HOST>, --ws <HOST[:PORT]>, or --serial <DEV>")
+
+
+def _transport_desc(args: argparse.Namespace) -> str:
+    if getattr(args, "serial", None):
+        return f"Serial {args.serial} @ {getattr(args, 'baud', 115200)}"
+    if getattr(args, "ws", None):
+        node = getattr(args, "node", None)
+        return f"WS {args.ws}" + (f" (node={node})" if node else "")
+    if args.ble:
+        return f"BLE {args.ble}"
+    return f"UDP {args.ip}:{args.port}"
 
 
 # ---------------------------------------------------------------------------
@@ -896,8 +1226,49 @@ def _load_or_sign_firmware(path: pathlib.Path) -> tuple[bytes, str]:
     return raw + sig, ver
 
 
+def _btgd_op_spans(payload: bytes) -> list[tuple[int, int, int]]:
+    """Return [(start_off, end_off, expanded_bytes), ...] for a raw or MCUboot-wrapped BTGD stream."""
+    base_off = 0
+    end_lim = len(payload)
+    if len(payload) >= MCUBOOT_HDR_SIZE and struct.unpack_from("<I", payload, 0)[0] == MCUBOOT_MAGIC:
+        hdr_sz = struct.unpack_from("<H", payload, 8)[0]
+        img_sz = struct.unpack_from("<I", payload, 12)[0]
+        base_off = hdr_sz
+        end_lim = min(len(payload), hdr_sz + img_sz)
+    if end_lim - base_off < 80 or payload[base_off : base_off + 4] != BTGD_MAGIC:
+        return []
+    hdr = parse_btgd_header(payload[base_off:end_lim])
+    pos = base_off + hdr["hdr_len"]
+    mv = memoryview(payload)
+    spans: list[tuple[int, int, int]] = [(0, pos, 0)]
+    while pos < end_lim:
+        op_start = pos
+        op = payload[pos]
+        pos += 1
+        if op == BTGD_OP_LITERAL:
+            ln, pos = dec_varint(mv, pos)
+            pos = min(end_lim, pos + ln)
+            spans.append((op_start, pos, ln))
+        elif op == BTGD_OP_COPY:
+            _src, pos = dec_varint(mv, pos)
+            ln, pos = dec_varint(mv, pos)
+            spans.append((op_start, pos, ln))
+        elif op == BTGD_OP_PATCH:
+            _src, pos = dec_varint(mv, pos)
+            ln, pos = dec_varint(mv, pos)
+            rle_len, pos = dec_varint(mv, pos)
+            pos = min(end_lim, pos + rle_len)
+            spans.append((op_start, pos, ln))
+        else:
+            break
+    if pos < len(payload):
+        spans.append((pos, len(payload), 0))
+    return spans
+
+
 async def _smp_upload_image(tr: SMPTransport, payload: bytes, label: str,
-                            reconnect_ble: Optional[str] = None) -> tuple[bool, Optional[tuple[Optional[int], int]]]:
+                            reconnect_ble: Optional[str] = None,
+                            flash_bytes: Optional[int] = None) -> tuple[bool, Optional[tuple[Optional[int], int]]]:
     """Upload firmware bytes via Group 1 ID 1 with SHA-based resume on BLE drop."""
     total = len(payload)
     file_sha = hashlib.sha256(payload).digest()
@@ -905,19 +1276,45 @@ async def _smp_upload_image(tr: SMPTransport, payload: bytes, label: str,
     t0 = time.monotonic()
     last_print = 0.0
     retries = 0
+    # Pace BTGD delta chunks to <= 32 KB of expanded flash writes per SMP call
+    # so a tiny delta copying hundreds of KB from the active slot never stalls
+    # BLE/Wi-Fi or trips the RP2350 watchdog.
+    delta_spans = _btgd_op_spans(payload) if "delta" in label else []
+    span_idx = 0
 
     while off < total:
         # Leave headroom for CBOR map keys + SMP header (~90 bytes on off=0, ~35 bytes later).
         overhead = 110 if off == 0 else 48
         chunk_max = max(64, tr.mtu - overhead)
-        chunk = payload[off : off + chunk_max]
+        end = min(total, off + chunk_max)
+        if delta_spans:
+            while span_idx < len(delta_spans) and delta_spans[span_idx][1] <= off:
+                span_idx += 1
+            exp_acc = 0
+            paced_end = off
+            k = span_idx
+            while k < len(delta_spans):
+                s_start, s_end, s_exp = delta_spans[k]
+                if s_end > off + chunk_max:
+                    if paced_end == off:
+                        paced_end = min(total, off + chunk_max)
+                    break
+                if exp_acc > 0 and exp_acc + s_exp > 32768:
+                    break
+                paced_end = s_end
+                exp_acc += s_exp
+                k += 1
+            if paced_end > off:
+                end = paced_end
+        chunk = payload[off:end]
         req: dict[str, Any] = {"off": off, "data": chunk}
         if off == 0:
             req["len"] = total
             req["sha"] = file_sha
             req["image"] = 0
         try:
-            rsp = await tr.call(SMP_OP_WRITE, SMP_GROUP_IMAGE, 1, req, timeout=20.0)
+            chunk_timeout = 30.0 if "delta" in label else 20.0
+            rsp = await tr.call(SMP_OP_WRITE, SMP_GROUP_IMAGE, 1, req, timeout=chunk_timeout)
         except (ConnectionError, TimeoutError) as e:
             if not reconnect_ble or retries >= 5:
                 raise
@@ -950,7 +1347,7 @@ async def _smp_upload_image(tr: SMPTransport, payload: bytes, label: str,
             last_print = now
 
     dt = max(0.001, time.monotonic() - t0)
-    print(f"\r  [{label}] {total}/{total} B (100.0%) in {dt:.2f}s ({total / dt / 1024.0:.1f} KB/s)   ")
+    print(f"\r  [{label}] {total:,}/{total:,} B (100.0%) in {dt:.2f}s ({total / dt / 1024.0:.1f} KB/s)   ")
     return True, None
 
 
@@ -970,7 +1367,7 @@ async def cmd_ota(args: argparse.Namespace) -> int:
     await tr.connect()
     try:
         mtu = await tr.probe_mtu()
-        print(f"Connected ({'BLE ' + args.ble if args.ble else args.ip}), SMP buf_size={mtu}")
+        print(f"Connected ({_transport_desc(args)}), SMP buf_size={mtu}")
 
         # 1. Read current slot state
         st = await tr.call(SMP_OP_READ, SMP_GROUP_IMAGE, 0, {})
@@ -998,14 +1395,18 @@ async def cmd_ota(args: argparse.Namespace) -> int:
         mode_label = "raw"
         expected_slot_hash: Optional[bytes] = None
         fallback_legacy: Optional[bytes] = signed_bytes
+        flash_bytes: Optional[int] = None
 
         if args.raw_upload:
             assert upload_bytes is not None
             mode_label = "raw-upload"
+            inner_probe = upload_bytes
             if len(upload_bytes) >= 4 and struct.unpack_from("<I", upload_bytes, 0)[0] == MCUBOOT_MAGIC:
-                _, expected_slot_hash, _ = unwrap_mcuboot(upload_bytes)
+                inner_probe, expected_slot_hash, _ = unwrap_mcuboot(upload_bytes)
             else:
                 expected_slot_hash = hashlib.sha256(upload_bytes).digest()
+            if inner_probe[:4] == BTGD_MAGIC:
+                flash_bytes = int(parse_btgd_header(inner_probe)["new_len"])
         elif delta_supported and delta_info is not None:
             assert signed_bytes is not None
             target_img = signed_bytes[:-SIG_LEN]
@@ -1040,6 +1441,7 @@ async def cmd_ota(args: argparse.Namespace) -> int:
                     upload_bytes = wrapped
                     expected_slot_hash = tlv_sha
                     mode_label = "mcuboot+delta"
+                    flash_bytes = len(target_img)
                 else:
                     print("Delta not smaller than full image -> uploading MCUboot+full")
 
@@ -1055,7 +1457,8 @@ async def cmd_ota(args: argparse.Namespace) -> int:
             mode_label = "legacy-full"
 
         # 4. Upload (with automatic legacy fallback if board rejects MCUboot/BTGD magic)
-        ok, uerr = await _smp_upload_image(tr, upload_bytes, mode_label, reconnect_ble=args.ble)
+        ok, uerr = await _smp_upload_image(tr, upload_bytes, mode_label,
+                                           reconnect_ble=args.ble, flash_bytes=flash_bytes)
         if not ok and uerr in ((1, 23), (1, 22), (None, 8)) and fallback_legacy is not None and mode_label != "legacy-full":
             print(f"\nBoard rejected {mode_label} ({uerr}); falling back to legacy full upload...")
             upload_bytes = fallback_legacy
@@ -1088,25 +1491,42 @@ async def cmd_ota(args: argparse.Namespace) -> int:
             return 0
 
         # 6. Reset and reconnect to confirm
-        await tr.call(SMP_OP_WRITE, SMP_GROUP_OS, 5, {})
+        try:
+            await tr.call(SMP_OP_WRITE, SMP_GROUP_OS, 5, {})
+        except (ConnectionError, TimeoutError, RuntimeError):
+            # USB CDC and peer-forwarded targets often drop immediately on reset before replying.
+            if not getattr(args, "serial", None) and not getattr(args, "node", None):
+                raise
         print("Sent os reset; waiting for board to reboot...")
         await tr.close()
-        await asyncio.sleep(3.5)
+        if getattr(args, "serial", None):
+            # Give USB CDC-ACM time to disconnect and re-enumerate after reset.
+            await asyncio.sleep(1.5)
+            for _ in range(30):
+                if os.path.exists(args.serial):
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(1.0)
+        else:
+            await asyncio.sleep(3.5)
 
         if args.no_confirm:
             return 0
 
         # Reconnect and poll image state-read with retries (UDP connect is
-        # connectionless, so Wi-Fi/DHCP may still be coming up after reboot).
+        # connectionless, so Wi-Fi/DHCP, mDNS peer re-announce, or USB CDC may still be coming up).
         st3: Optional[dict[str, Any]] = None
-        for attempt in range(1, 16):
+        max_attempts = 25 if getattr(args, "node", None) else 15
+        for attempt in range(1, max_attempts + 1):
             try:
+                if getattr(args, "serial", None) and not os.path.exists(args.serial):
+                    raise FileNotFoundError(f"waiting for {args.serial}")
                 await tr.connect()
                 st3 = await tr.call(SMP_OP_READ, SMP_GROUP_IMAGE, 0, {}, timeout=5.0)
                 break
             except Exception as e:
                 await tr.close()
-                if attempt == 15:
+                if attempt == max_attempts:
                     raise RuntimeError(f"Failed to reconnect after reboot: {e}") from e
                 await asyncio.sleep(2.0)
         assert st3 is not None
@@ -1190,7 +1610,7 @@ async def _fs_upload_bytes(tr: SMPTransport, remote: str, data: bytes, label: st
         if off >= total:
             break
     dt = max(0.001, time.monotonic() - t0)
-    print(f"\r  [{label}] {total}/{total} B (100.0%) in {dt:.2f}s ({total / dt / 1024.0:.1f} KB/s)   ")
+    print(f"\r  [{label}] {total:,}/{total:,} B (100.0%) in {dt:.2f}s ({total / dt / 1024.0:.1f} KB/s)   ")
     return True, None
 
 
@@ -1437,19 +1857,36 @@ def self_check() -> int:
     assert tlv_sha == tlv_sha2 and ver[:3] == (1, 2, 34)
     assert apply_btgd(base, inner) == target
 
-    # 3. RP2350 base_body=True (sector 0 changed, never referenced)
+    # 3. RP2350 base_body=True (first AND last 4 KB changed, never referenced)
     rp_target = bytearray(target)
     rp_target[0:16] = b"\x55" * 16
+    rp_target[-16:] = b"\x66" * 16
     d3 = make_btgd(base, bytes(rp_target), sig=fake_sig, base_body=True)
-    # Corrupt sector 0 of base to prove decoder NEVER reads base[0:4096]
-    mutated_base = (b"\xFF" * 4096) + base[4096:]
+    # Corrupt first AND last 4 KB of base to prove decoder NEVER reads them
+    mutated_base = (b"\xFF" * 4096) + base[4096:-4096] + (b"\xEE" * 4096)
     assert apply_btgd(mutated_base, d3) == bytes(rp_target)
 
     # 4. Empty target
     d4 = make_btgd(base, b"")
     assert apply_btgd(base, d4) == b""
 
-    print(f"ota_delta.py self-check ok (32 KB diff = {len(d1)} B, rp2350 diff = {len(d3)} B)")
+    # 5. MCUmgr serial CRC-16/XMODEM + framing round-trip (small + 1600 B multi-line + bad CRC)
+    assert crc16_xmodem(b"123456789") == 0x31C3
+    dec = SmpSerialDecoder()
+    for sz in (12, 1600):
+        sample = bytes((i * 37 + 11) & 0xFF for i in range(sz))
+        lines = encode_smp_serial(sample)
+        assert all(len(ln) <= 127 for ln in lines)
+        got = None
+        for ln in lines:
+            got = dec.feed(ln)
+        assert got == sample
+    bad_lines = encode_smp_serial(b"\x08\x00\x00\x04\x00\x00\x01\x00\xa1\x61d\x00")
+    corrupt = bytearray(bad_lines[0])
+    corrupt[8] = ord("B") if corrupt[8] == ord("A") else ord("A")
+    assert dec.feed(bytes(corrupt)) is None
+
+    print(f"ota_delta.py self-check ok (32 KB diff = {len(d1)} B, rp2350 diff = {len(d3)} B, serial crc16=0x31c3)")
     return 0
 
 
@@ -1459,11 +1896,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd")
 
     # ota
-    po = sub.add_parser("ota", help="Upgrade firmware over BLE or UDP (delta by default)")
+    po = sub.add_parser("ota", help="Upgrade firmware over BLE, UDP, WebSocket, or Serial (delta by default)")
     po.add_argument("firmware", help="Firmware .bin or signed .smp.bin (or prebuilt delta with --raw-upload)")
     po.add_argument("--ble", help="BLE MAC address or device name")
     po.add_argument("--ip", help="Device IP address (UDP SMP :1337)")
     po.add_argument("--port", type=int, default=1337)
+    po.add_argument("--ws", help="WebSocket host[:port] for smp.call over /ws")
+    po.add_argument("--node", help="Optional peer mDNS name when forwarding through --ws")
+    po.add_argument("--serial", help="USB CDC-ACM / UART serial device (e.g. /dev/ttyACM0)")
+    po.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
     po.add_argument("--base", help="Explicit base firmware file (default: lookup in local cache)")
     po.add_argument("--version", help="Override MCUboot header version string")
     po.add_argument("--full", action="store_true", help="Force full image upload instead of delta")
@@ -1473,10 +1914,14 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--no-confirm", action="store_true", help="Reset but do not reconnect to confirm")
 
     # fs
-    pf = sub.add_parser("fs", help="Full file management over BLE or UDP (delta upload by default)")
+    pf = sub.add_parser("fs", help="Full file management over BLE, UDP, WebSocket, or Serial (delta upload by default)")
     pf.add_argument("--ble", help="BLE MAC address or device name")
     pf.add_argument("--ip", help="Device IP address (UDP SMP :1337)")
     pf.add_argument("--port", type=int, default=1337)
+    pf.add_argument("--ws", help="WebSocket host[:port] for smp.call over /ws")
+    pf.add_argument("--node", help="Optional peer mDNS name when forwarding through --ws")
+    pf.add_argument("--serial", help="USB CDC-ACM / UART serial device (e.g. /dev/ttyACM0)")
+    pf.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
     fsub = pf.add_subparsers(dest="fs_cmd", required=True)
 
     p_ls = fsub.add_parser("ls", help="List directory")

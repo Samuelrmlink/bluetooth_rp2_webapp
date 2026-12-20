@@ -62,7 +62,18 @@ const ENTRY = 'js/app.js';
 const BLOCK = 4096;                              // LittleFS block
 
 function args() {
-  const a = { profile: null, features: null, kconfig: null, out: path.join(REPO, 'web-dist'), quiet: false, layout: 'pack' };
+  const a = {
+    profile: null,
+    features: null,
+    kconfig: null,
+    out: path.join(REPO, 'web-dist'),
+    quiet: false,
+    layout: 'pack',
+    version: null,
+    updateIndex: false,
+    packsIndex: null,
+    hostedUrl: null,
+  };
   const v = process.argv.slice(2);
   for (let i = 0; i < v.length; i++) {
     if (v[i] === '--profile') a.profile = v[++i];
@@ -71,8 +82,12 @@ function args() {
     else if (v[i] === '--out') a.out = path.resolve(v[++i]);
     else if (v[i] === '--quiet') a.quiet = true;
     else if (v[i] === '--layout') a.layout = v[++i];
+    else if (v[i] === '--version') a.version = v[++i];
+    else if (v[i] === '--update-index') a.updateIndex = true;
+    else if (v[i] === '--packs-index') a.packsIndex = path.resolve(v[++i]);
+    else if (v[i] === '--hosted-url') a.hostedUrl = v[++i];
     else if (v[i] === '-h' || v[i] === '--help') {
-      console.log('usage: make_pack.mjs [--profile <name>|<file.json> | --features a,b | --kconfig <file>] [--layout pack|files] [--out <dir>]');
+      console.log('usage: make_pack.mjs [--profile <name>|<file.json>|lite | --features a,b | --kconfig <file>] [--layout pack|files] [--version <ver>] [--update-index] [--packs-index <index.json>] [--hosted-url <url>] [--out <dir>]');
       process.exit(0);
     } else throw new Error(`unknown argument ${v[i]}`);
   }
@@ -241,8 +256,100 @@ function page(manifest) {
   return html;
 }
 
+function writeLite(a) {
+  const defUrl = a.hostedUrl ? String(a.hostedUrl).trim() : '';
+  const defJson = JSON.stringify(defUrl).replace(/</g, '\\u003c');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTGW Lite</title>
+<style>
+:root{color-scheme:dark;font:15px/1.45 system-ui,sans-serif}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#11161c;color:#e6edf3;padding:16px}
+main{width:min(420px,100%);background:#19212b;border:1px solid #2b3847;border-radius:10px;padding:20px;box-sizing:border-box}
+h1{margin:0 0 6px;font-size:18px}
+p{margin:0 0 14px;color:#9fb0c3;font-size:13px}
+code{background:#0f141a;padding:2px 6px;border-radius:4px;color:#7ee787}
+label{display:block;font-size:12px;color:#9fb0c3;margin-bottom:6px}
+input{width:100%;box-sizing:border-box;padding:9px 10px;border-radius:6px;border:1px solid #324254;background:#0f141a;color:#e6edf3;font:inherit;margin-bottom:12px}
+.row{display:flex;gap:8px;align-items:center}
+button,a.btn{flex:1;text-align:center;text-decoration:none;padding:10px 14px;border-radius:6px;border:0;background:#2f81f7;color:#fff;font:600 14px/1 system-ui,sans-serif;cursor:pointer}
+a.btn[aria-disabled="true"]{opacity:.45;pointer-events:none}
+#dest{margin-top:10px;font-size:12px;color:#7d8fa3;word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+<h1>Bluetooth Gateway</h1>
+<p>Board host: <code id="bh"></code></p>
+<form id="f">
+<label for="u">Hosted UI URL</label>
+<input id="u" type="url" placeholder="https://host:8443/" autocomplete="url" spellcheck="false">
+<div class="row"><button type="submit">Open Hosted UI</button><a id="go" class="btn" href="#">Link</a></div>
+</form>
+<div id="dest"></div>
+</main>
+<script>
+(function(){
+var DEF=${defJson},K='btgw.hostedUrl',h=location.host||location.hostname;
+document.getElementById('bh').textContent=h;
+var u=document.getElementById('u'),go=document.getElementById('go'),d=document.getElementById('dest');
+var saved='';try{saved=localStorage.getItem(K)||'';}catch(e){}
+u.value=DEF||saved;
+function target(v){v=v.trim();if(!v)return '';return v+(v.indexOf('?')>=0?'&':'?')+'host='+encodeURIComponent(h);}
+function sync(){var t=target(u.value);go.href=t||'#';go.setAttribute('aria-disabled',t?'false':'true');d.textContent=t||'Enter your hosted BTGW URL above.';}
+u.addEventListener('input',function(){try{localStorage.setItem(K,u.value.trim());}catch(e){}sync();});
+document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();var t=target(u.value);if(!t){u.focus();return;}try{localStorage.setItem(K,u.value.trim());}catch(err){}location.href=t;});
+sync();
+})();
+</script>
+</body>
+</html>
+`;
+  for (const d of ['js', 'css', 'p']) if (fs.existsSync(path.join(a.out, d))) fs.rmSync(path.join(a.out, d), { recursive: true });
+  for (const x of ['pack.json', 'pack.json.gz', 'features.json', 'features.json.gz', 'pack.manifest.json']) {
+    fs.rmSync(path.join(a.out, x), { force: true });
+  }
+  fs.mkdirSync(a.out, { recursive: true });
+  const raw = Buffer.from(html, 'utf8');
+  const z = gz(raw);
+  fs.writeFileSync(path.join(a.out, 'index.html'), raw);
+  fs.writeFileSync(path.join(a.out, 'index.html.gz'), z);
+  if (!a.quiet) {
+    const kb = (n) => `${(n / 1024).toFixed(2)} KB`;
+    console.log(`profile lite: standalone hosted redirect${defUrl ? ` (${defUrl})` : ''}`);
+    console.log(`  ${'index.html.gz'.padEnd(24)} ${kb(raw.length).padStart(10)} raw ${kb(z.length).padStart(10)} gz`);
+  }
+}
+
+function updatePacksIndex(indexPath, outDir, ver, coreV, features) {
+  let idx = { latest: ver, versions: {} };
+  if (fs.existsSync(indexPath)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+      if (prev && typeof prev === 'object' && prev.versions && typeof prev.versions === 'object') {
+        idx.versions = prev.versions;
+      }
+    } catch { /* rewrite invalid index */ }
+  }
+  const rel = path.relative(path.dirname(indexPath), outDir).split(path.sep).join('/');
+  const relPath = (rel && !rel.startsWith('..')) ? rel : ver;
+  idx.latest = ver;
+  idx.versions[ver] = {
+    path: relPath,
+    core: 'pack.json',
+    v: coreV,
+    features,
+  };
+  fs.mkdirSync(path.dirname(indexPath), { recursive: true });
+  fs.writeFileSync(indexPath, JSON.stringify(idx, null, 2) + '\n');
+}
+
 async function main() {
   const a = args();
+  if (a.profile === 'lite') return writeLite(a);
   TABLE = JSON.parse(fs.readFileSync(path.join(WEB, 'features.json'), 'utf8')).features;
   const own = owners(TABLE);
   const pick = chooseFeatures(a, TABLE);
@@ -274,7 +381,9 @@ async function main() {
   for (const c of CSS) coreFiles[c] = fs.readFileSync(path.join(WEB, c), 'utf8');
   for (const f of files) if (own.get(f) === 'core') coreFiles[f] = src.get(f);
   const coreV = hash(JSON.stringify(coreFiles));
-  packs.push({ id: 'core', name: 'pack.json', v: coreV, text: JSON.stringify({ v: coreV, entry: ENTRY, css: CSS, files: coreFiles }) });
+  const coreObj = { v: coreV, entry: ENTRY, css: CSS, files: coreFiles };
+  if (a.version) coreObj.appVersion = a.version;
+  packs.push({ id: 'core', name: 'pack.json', v: coreV, text: JSON.stringify(coreObj) });
 
   const table = {};
   const fileOwner = {};
@@ -303,6 +412,7 @@ async function main() {
     table,
     owner: fileOwner,
   };
+  if (a.version) manifest.appVersion = a.version;
   const html = page(manifest);
 
   for (const d of ['js', 'css', 'p']) if (fs.existsSync(path.join(a.out, d))) fs.rmSync(path.join(a.out, d), { recursive: true });
@@ -317,9 +427,28 @@ async function main() {
     rows.push([name, raw.length, z.length]);
   }
   const listing = rows.map(([n, , z]) => ({ path: `${n}.gz`, bytes: z }));
-  fs.writeFileSync(path.join(a.out, 'pack.manifest.json'), JSON.stringify({
-    profile: pick.name, features: manifest.shipped, files: listing,
-  }, null, 1) + '\n');
+  const packMeta = { profile: pick.name, features: manifest.shipped, files: listing };
+  if (a.version) packMeta.appVersion = a.version;
+  fs.writeFileSync(path.join(a.out, 'pack.manifest.json'), JSON.stringify(packMeta, null, 1) + '\n');
+
+  let indexPath = a.packsIndex;
+  if (!indexPath && a.version) {
+    const parentIndex = path.join(path.dirname(a.out), 'index.json');
+    if (a.updateIndex) {
+      indexPath = parentIndex;
+    } else if (fs.existsSync(parentIndex)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(parentIndex, 'utf8'));
+        if (prev && typeof prev === 'object' && prev.versions && typeof prev.versions === 'object') {
+          indexPath = parentIndex;
+        }
+      } catch { /* ignore unrelated index.json */ }
+    }
+  }
+  if (indexPath) {
+    const ver = a.version || path.basename(a.out);
+    updatePacksIndex(indexPath, a.out, ver, coreV, manifest.shipped);
+  }
   if (a.quiet) return;
   const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
   const total = rows.reduce((s, r) => s + r[2], 0);

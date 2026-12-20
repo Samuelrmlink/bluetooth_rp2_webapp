@@ -53,9 +53,15 @@ static int reply_chunk(api_reply_fn reply, void *ctx, long id, const char *path,
         return 1;
     }
     api_json_escape(esc, sizeof esc, path);
+    size_t plen = strlen(path);
+    int is_gz = (offset == 0 && plen > 3 && path[plen - 3] == '.' &&
+                 (path[plen - 2] == 'g' || path[plen - 2] == 'G') &&
+                 (path[plen - 1] == 'z' || path[plen - 1] == 'Z') &&
+                 n >= 2 && raw && raw[0] == 0x1fu && raw[1] == 0x8bu);
     snprintf(b, api_scratch_size(),
-             "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u,\"eof\":%s,\"data\":\"%s\"}",
-             esc, (unsigned long)offset, (unsigned long)size, n, eof ? "true" : "false", b64);
+             "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u,\"eof\":%s%s,\"data\":\"%s\"}",
+             esc, (unsigned long)offset, (unsigned long)size, n, eof ? "true" : "false",
+             is_gz ? ",\"encoding\":\"gzip\"" : "", b64);
     frame = (unsigned)strlen(b) + 48u;
     if (frame > 65535u) {
         frame = 65535u;

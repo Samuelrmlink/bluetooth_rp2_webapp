@@ -36,7 +36,7 @@ import { buildButtonState, projectBuildItems } from '../editor/pexfile.js';
 import { LongPress } from '../editor/longpress.js';
 import { RestoreDialog } from '../editor/restore.js';
 import { ImagePreview } from '../editor/preview.js';
-import { isGz, plainName, imageKind, imageType, isWebAsset, shadowInfo, gzipText } from '../gz.js';
+import { isGz, plainName, imageKind, imageType, isWebAsset, shadowInfo, gzipText, isGzipBytes, gunzipBytes } from '../gz.js';
 import { bytes } from '../editor/filemenu.js';
 import { TabState, dropZone, tabIndexAt } from '../editor/tabs.js';
 import { ConfirmDelete } from '../editor/confirmdelete.js';
@@ -71,6 +71,11 @@ const TABS_KEY = _peerTabs ? `btgw.editor.tabs:${_peerTabs}` : 'btgw.editor.tabs
 const ROW_TYPE = 'application/x-btgw-path';
 const TAB_TYPE = 'application/x-btgw-tab';
 const escHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+const fsVia = () => {
+  const t = fs.fsTransport();
+  return t === 'serial' ? 'Serial' : t === 'ble' ? 'BLE' : t === 'ws' ? 'WS' : 'HTTP';
+};
 
 const icon = (id) => `<svg aria-hidden="true"><use href="#i-${id}" xlink:href="#i-${id}"/></svg>`;
 
@@ -352,6 +357,17 @@ export class EditorWindow {
       if ([...this.buffers.values()].some((b) => this._isDirty(b))) e.preventDefault();
     });
     ctx.app.openFile = (p) => { ctx.app.show('editor'); return this.open(p); };
+    ctx.app.revealPath = (p) => { ctx.app.show('editor'); return this.revealPath(p); };
+  }
+
+  async revealPath(path) {
+    this.sidebarTab('files');
+    await this.tree.refresh();
+    await this.tree.reveal(path);
+    const node = this.tree.find(path);
+    if (node && node.dir && !node.open) await this.tree.toggle(node, true);
+    this.tree.render();
+    return true;
   }
 
   // --- keys --------------------------------------------------------------------
@@ -2478,7 +2494,7 @@ export class EditorWindow {
     const tooBig = paths.length > 32 || body.length > 4096;
     const flashOnly = paths.every((p) => p !== 'sd' && !p.startsWith('sd/'));
     const gone = new Set();
-    if (!tooBig && flashOnly && paths.length) {
+    if (!tooBig && flashOnly && paths.length && fs.removePostUrl()) {
       job.set(`Deleting ${paths.length} paths`, 0);
       const r = await fs.fetchBody(fs.removePostUrl(), { method: 'POST', body, signal: job.signal });
       if (r.aborted) {
@@ -2807,11 +2823,14 @@ export class EditorWindow {
       dt.setData(ROW, path);
       dt.setData('text/plain', path);
       // out of the browser: the file (a .gz arrives unpacked, so it is named
-      // for what it holds), a folder as the device's .tar of it
-      const url = new URL(node?.dir ? fs.tarUrl(path) : fs.fileUrl(path), location.href).href;
-      const name = node?.dir ? `${node.name}.tar` : plainName(node?.name || path.split('/').pop());
-      dt.setData('DownloadURL', `${node?.dir ? 'application/x-tar' : 'application/octet-stream'}:${name}:${url}`);
-      dt.setData('text/uri-list', url);
+      // for what it holds), a folder as the device's .tar of it (HTTP only)
+      const rawUrl = fs.isBleFs() ? null : (node?.dir ? fs.tarUrl(path) : fs.fileUrl(path));
+      if (rawUrl) {
+        const url = new URL(rawUrl, location.href).href;
+        const name = node?.dir ? `${node.name}.tar` : plainName(node?.name || path.split('/').pop());
+        dt.setData('DownloadURL', `${node?.dir ? 'application/x-tar' : 'application/octet-stream'}:${name}:${url}`);
+        dt.setData('text/uri-list', url);
+      }
       this.tree.holdRender = true;
       this._groups.classList.add('is-dnd');
     });
@@ -3079,7 +3098,27 @@ export class EditorWindow {
     const name = `${folder ? folder.split('/').pop() : 'btgw'}.tar`;
     const label = folder ? `${folder}/` : 'the whole filesystem';
     const url = fs.tarUrl(folder, 0);
-    if (!url) { this._say('The device streams a tar from flash only', 'warn'); return; }
+    if (!url) {
+      if (!fs.isBleFs()) { this._say('The device streams a tar from flash only', 'warn'); return; }
+      const via = fsVia();
+      const watch = this._tarWatch(`Downloading ${name}`, name);
+      const { job } = watch;
+      const mtime = Math.floor(Date.now() / 1000);
+      job.set(`Listing files over ${via}`, 0);
+      let t;
+      try { t = await treeOf(fs.list, folder); }
+      catch (e) { const msg = jobError(e.message); job.fail(msg); this._say(`Could not list ${label}: ${msg}`, 'err'); return; }
+      const totalBytes = t.files.reduce((n, f) => n + (f.size || 0), 0);
+      const entries = await this._readPacked(t, job, { cardBytes: totalBytes, prefix: via });
+      if (!entries) return;
+      let bytes;
+      try { bytes = encodeTar(entries, mtime); }
+      catch (e) { const msg = jobError(e.message); job.fail(msg); this._say(msg, 'err'); return; }
+      this._saveBlob(new Blob([bytes], { type: 'application/x-tar' }), name);
+      job.done(`Downloaded ${name}`);
+      this._say(`Downloaded ${label} as a .tar`);
+      return;
+    }
     const watch = this._tarWatch(`Downloading ${name}`, name);
     const urlId = fs.tarUrl(folder, watch.boardId);
     const r = await fs.fetchBody(urlId || url, {
@@ -3173,6 +3212,7 @@ export class EditorWindow {
       };
       paint(0);
       const r = await fs.readFileStream(f.path, {
+        raw: true,
         signal: job.signal,
         onProgress: ({ got }) => paint(got),
       });
@@ -3194,6 +3234,21 @@ export class EditorWindow {
     const watch = this._tarWatch(`Downloading ${name}`, name);
     const { job, boardId, st } = watch;
     const mtime = Math.floor(Date.now() / 1000);
+    if (fs.isBleFs()) {
+      const via = fsVia();
+      job.set(`Listing files over ${via}`, 0);
+      const spec = await this._listPacked(paths, job);
+      if (!spec) return;
+      const totalBytes = spec.files.reduce((n, f) => n + (f.size || 0), 0);
+      const entries = await this._readPacked(spec, job, { cardBytes: totalBytes, prefix: via });
+      if (!entries) return;
+      let bytes;
+      try { bytes = encodeTar(entries, mtime); }
+      catch (e) { const msg = jobError(e.message); job.fail(msg); this._say(msg, 'err'); return; }
+      this._saveBlob(new Blob([bytes], { type: 'application/x-tar' }), name);
+      job.done(`Downloaded ${name}`);
+      return;
+    }
     let card = null;
     if (plan.card) {
       job.set('Listing the card', 0);
@@ -3376,14 +3431,19 @@ export class EditorWindow {
       job.done(`Downloaded ${name}`);
       return;
     }
+    const via = fsVia();
     const job = this._job(`Downloading ${name}`);
     const r = await fs.readFileStream(path, {
       signal: job.signal,
-      onProgress: ({ got, total }) => job.set(byteLine('Downloading', name, got, total, 'HTTP'), byteFrac(got, total)),
+      onProgress: ({ got, total }) => job.set(byteLine('Downloading', name, got, total, via), byteFrac(got, total)),
     });
     if (r.aborted) { job.aborted(); return; }
     if (!r.ok) { job.fail(jobError(r.error)); this._say(`Download failed: ${jobError(r.error)}`, 'err'); return; }
-    this._saveBlob(new Blob([r.bytes]), name);
+    let out = r.bytes;
+    if (!r.decompressed && (r.encoding === 'gzip' || (isGz(path) && isGzipBytes(out)))) {
+      try { out = await gunzipBytes(out); } catch {}
+    }
+    this._saveBlob(new Blob([out]), name);
     job.done(`Downloaded ${name}`);
   }
 
@@ -3401,7 +3461,11 @@ export class EditorWindow {
     });
     if (r.aborted) { job.aborted(); return; }
     if (!r.ok) { job.fail(jobError(r.error)); this._say(`Download failed: ${jobError(r.error)}`, 'err'); return; }
-    this._saveBlob(new Blob([r.bytes]), name);
+    let out = r.bytes;
+    if (r.encoding === 'gzip' || (isGz(path) && isGzipBytes(out))) {
+      try { out = await gunzipBytes(out); } catch {}
+    }
+    this._saveBlob(new Blob([out]), name);
     job.done(`Downloaded ${name}`);
   }
 

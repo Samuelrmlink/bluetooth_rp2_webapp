@@ -36,6 +36,22 @@ def main(argv=None):
         "--imports", default=None,
         help="writable directory for imported web apps (default ~/.config/btgw/web-imports)",
     )
+    parser.add_argument(
+        "--packs", default=None,
+        help="directory of versioned web packs served at /packs/",
+    )
+    parser.add_argument(
+        "--https-port", type=int, default=0, metavar="PORT",
+        help="optional HTTPS port running alongside HTTP (0 to disable)",
+    )
+    parser.add_argument(
+        "--allow-targets", action="store_true",
+        help="allow non-private hosts in /api/target/ and /ws/target/ dynamic proxy",
+    )
+    parser.add_argument(
+        "--lan-mdns", action="store_true", default=False,
+        help="enable local LAN mDNS browsing on UDP 5353 (off by default)",
+    )
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     if args.self_test:
@@ -49,6 +65,9 @@ def main(argv=None):
         run_server(
             web, args.addr, args.port, mounts, board, quiet=False,
             apps=args.apps, imports=args.imports,
+            packs=args.packs, https_port=args.https_port,
+            allow_targets=args.allow_targets,
+            lan_mdns=args.lan_mdns,
         )
     except ConfigError as exc:
         sys.exit(str(exc))

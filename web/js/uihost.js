@@ -10,6 +10,7 @@
 // quiet: no pane, no error in the console.
 
 import { apiUrl } from './fs.js';
+import { importBoardModule, clearBoardModuleCache } from './board_import.js';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,31}$/;
 
@@ -23,25 +24,46 @@ export function uiModuleUrl(entry) {
   return new URL(apiUrl(path), location.href).href;
 }
 
-function loadUrl(url) {
+function loadUrl(entry, rev, cacheScope = '') {
   // The page never sets this. Unit tests do, so the default importer can
   // be checked without a device.
   const hook = globalThis.__btgwUiImport;
-  if (typeof hook === 'function') return hook(url);
-  return import(url);
+  if (typeof hook === 'function') {
+    const u = uiModuleUrl(entry);
+    return hook(rev ? `${u}${u.includes('?') ? '&' : '?'}v=${encodeURIComponent(String(rev))}` : u);
+  }
+  const opts = {};
+  if (rev) opts.rev = rev;
+  if (cacheScope) opts.cacheScope = cacheScope;
+  return importBoardModule(entry, opts);
 }
 
-export function startUiHost(app, { call, on, importModule } = {}) {
+function entryDir(entry) {
+  const s = String(entry || '').replace(/^\/+/, '');
+  const slash = s.lastIndexOf('/');
+  return slash > 0 ? s.slice(0, slash) : s;
+}
+
+function entryFolderName(entry) {
+  const m = /^\/?js\/pexui\/([A-Za-z0-9_-]+)\//.exec(String(entry || ''));
+  return m ? m[1] : '';
+}
+
+export function startUiHost(app, { call, on, importModule, cacheScope = '' } = {}) {
   const ws = app.ws;
   const doCall = call || ((op, params) => ws.call(op, params));
   const doOn = on || ((topic, fn) => ws.on(topic, fn));
-  // importModule, when a test supplies one, receives the entry path.
-  // The default builds the URL once and imports that.
-  const doImport = importModule || ((entry) => loadUrl(uiModuleUrl(entry)));
+  // importModule, when a test or peer session supplies one, receives (entry, rev).
+  // The default loads via board_import (native HTTP on board, or board-fallback
+  // blob: loader over BLE / hosted mode).
+  const doImport = importModule || ((entry, rev) => loadUrl(entry, rev, cacheScope));
   const loaded = new Map();   // id -> entry that register() finished for
+  const mods = new Map();     // id -> imported module namespace
   const unregs = new Map();   // id -> optional unregister(app) hook
   const gen = new Map();      // id -> token, so a remove during import wins
   const inflight = new Map(); // id -> { entry, token, done }
+  const offs = [];
+  let disposed = false;
 
   function bump(id) {
     const n = (gen.get(id) || 0) + 1;
@@ -49,37 +71,65 @@ export function startUiHost(app, { call, on, importModule } = {}) {
     return n;
   }
 
+  function snapshotState(id) {
+    const mod = mods.get(id);
+    try {
+      if (typeof mod?.saveState === 'function') return mod.saveState(app);
+      const win = app.window?.(id);
+      if (typeof win?.saveState === 'function') return win.saveState();
+    } catch (e) {
+      app.log?.('!', `pex ui ${id} saveState: ${e?.message || e}`);
+    }
+    return undefined;
+  }
+
+  function restoreState(id, mod, state) {
+    if (state === undefined) return;
+    try {
+      if (typeof mod?.restoreState === 'function') { mod.restoreState(app, state); return; }
+      const win = app.window?.(id);
+      if (typeof win?.restoreState === 'function') win.restoreState(state);
+    } catch (e) {
+      app.log?.('!', `pex ui ${id} restoreState: ${e?.message || e}`);
+    }
+  }
+
   function drop(id) {
     const fn = unregs.get(id);
     unregs.delete(id);
+    mods.delete(id);
     if (typeof fn === 'function') {
       try { fn(app); } catch (e) { app.log?.('!', `pex ui ${id} unregister: ${e?.message || e}`); }
     }
     app.removeWindow(id);
   }
 
-  function add(row) {
+  function add(row, { force = false, rev = null } = {}) {
     if (!row || !ID_RE.test(row.id) || typeof row.entry !== 'string' || !row.entry) return;
-    if (loaded.get(row.id) === row.entry) return;
+    if (!force && loaded.get(row.id) === row.entry) return;
     const pending = inflight.get(row.id);
-    if (pending && pending.entry === row.entry) return pending.done;
+    if (!force && pending && pending.entry === row.entry) return pending.done;
     const token = bump(row.id);
+    const savedState = (force && loaded.has(row.id)) ? snapshotState(row.id) : undefined;
     if (loaded.has(row.id)) drop(row.id);
     loaded.delete(row.id);
+    if (force) clearBoardModuleCache(entryDir(row.entry), cacheScope);
     const done = (async () => {
       try {
-        const mod = await doImport(row.entry);
-        if (gen.get(row.id) !== token) return;
+        const mod = await doImport(row.entry, rev);
+        if (disposed || gen.get(row.id) !== token) return;
         if (typeof mod.register !== 'function') throw new Error('index.js exports no register(app)');
-        await mod.register(app);
+        await mod.register(app, savedState);
         if (typeof mod.unregister === 'function') unregs.set(row.id, mod.unregister);
-        if (gen.get(row.id) !== token) {
+        mods.set(row.id, mod);
+        if (disposed || gen.get(row.id) !== token) {
           drop(row.id);
           return;
         }
         loaded.set(row.id, row.entry);
+        if (savedState !== undefined) restoreState(row.id, mod, savedState);
       } catch (e) {
-        if (gen.get(row.id) !== token) return;
+        if (disposed || gen.get(row.id) !== token) return;
         loaded.delete(row.id);
         drop(row.id);
         app.log?.('!', `pex ui ${row.id}: ${e?.message || e}`);
@@ -94,8 +144,30 @@ export function startUiHost(app, { call, on, importModule } = {}) {
   function remove(id) {
     if (!id) return;
     bump(id);
+    const entry = loaded.get(id);
     loaded.delete(id);
+    if (entry) clearBoardModuleCache(entryDir(entry), cacheScope);
     drop(id);
+  }
+
+  async function reload({ id = '', path = '', rev = null } = {}) {
+    const stamp = rev || Date.now();
+    const targetFolder = id || entryFolderName(path);
+    const targets = [];
+    for (const [paneId, entry] of [...loaded.entries()]) {
+      if (!targetFolder || paneId === targetFolder || entryFolderName(entry) === targetFolder) {
+        targets.push({ id: paneId, entry });
+      }
+    }
+    const reloaded = [];
+    for (const row of targets) {
+      await add(row, { force: true, rev: stamp });
+      if (loaded.has(row.id)) reloaded.push(row.id);
+    }
+    if (reloaded.length) {
+      app.log?.('app', `pex ui reloaded: ${reloaded.join(', ')}`);
+    }
+    return reloaded;
   }
 
   async function sync(list) {
@@ -111,16 +183,40 @@ export function startUiHost(app, { call, on, importModule } = {}) {
     }
   }
 
-  doOn('ui.added', (d) => add(d));
-  doOn('ui.removed', (d) => { if (d && d.id) remove(d.id); });
-  doOn('_open', async () => {
+  function clearAll() {
+    for (const id of [...inflight.keys()]) bump(id);
+    inflight.clear();
+    for (const id of [...loaded.keys()]) remove(id);
+  }
+
+  function sub(topic, fn) {
+    const off = doOn(topic, fn);
+    if (typeof off === 'function') offs.push(off);
+  }
+
+  sub('ui.added', (d) => { if (!disposed) add(d); });
+  sub('ui.removed', (d) => { if (!disposed && d && d.id) remove(d.id); });
+  sub('_close', () => { if (!disposed) clearAll(); });
+  sub('_open', async () => {
+    if (disposed) return;
     try {
-      await sync(await doCall('ui.list'));
+      const list = await doCall('ui.list');
+      if (!disposed) await sync(list);
     } catch (e) {
       if (e?.code === 'unknown_op') return;
       app.log?.('!', `pex ui: ${e?.message || e}`);
     }
   });
 
-  return { loaded, sync };
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const off of offs) {
+      try { off(); } catch {}
+    }
+    offs.length = 0;
+    clearAll();
+  }
+
+  return { loaded, sync, reload, clearAll, dispose };
 }

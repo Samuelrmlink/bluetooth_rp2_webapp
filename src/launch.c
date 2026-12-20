@@ -831,7 +831,9 @@ bool launch_radio_hold(void) {
     return !s_wg_deb.up;
 }
 
+static bool s_requested_boot;
 bool launch_safe_mode(void) { return s_safe; }
+bool launch_was_requested(void) { return s_requested_boot; }
 
 void launch_mark_requested(void) {
     watchdog_hw->scratch[3] = LAUNCH_ASKED;
@@ -857,6 +859,7 @@ void launch_boot(void) {
      * is how this boot tells those apart from a hang. */
     bool asked = watchdog_hw->scratch[3] == LAUNCH_ASKED;
     watchdog_hw->scratch[3] = 0;
+    s_requested_boot = asked;
     if (boot_after_watchdog && !asked) {
         watchdog_hw->scratch[2] = 0;
         s_skip = "watchdog";

@@ -36,6 +36,10 @@ void le_scan_stop(void);
 /* True while a scan is wanted, including while a connect or GATT discovery
  * holds it paused (the radio then is not scanning; the tick resumes it). */
 bool le_scanning(void);
+/* True while the BLE controller is actually scanning on the radio (or within
+ * the brief settle gap right after gap_stop_scan()). False while paused for
+ * Wi-Fi or bring-up even though le_scanning() remains true. */
+bool le_scan_radio_active(void);
 /* Changes on every le_scan_start, so a holder can tell whether the scan
  * running now is the one it started. */
 uint32_t le_scan_gen(void);
@@ -187,4 +191,12 @@ uint32_t le_addr_token(const char *addr);
 
 uint32_t le_notify_dropped(void);
 void le_notify_flush(const char *addr_filter);
+
+/* Compact active BLE link snapshot (used by crashlog). */
+typedef struct {
+    uint8_t  addr[BT_ADDR_LEN];
+    uint8_t  role;             /* 1 = central, 2 = peripheral */
+    uint16_t mtu;
+} le_link_snap_t;
+int le_diag_snap(le_link_snap_t *out, int cap, bool *scanning_out);
 #endif

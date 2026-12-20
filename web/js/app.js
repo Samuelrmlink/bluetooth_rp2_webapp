@@ -19,6 +19,7 @@
 // windows/index.js; device windows come and go with devices (devices/host.js).
 
 import { WsApi } from './wsapi.js';
+import { boardAssetUrl, clearBoardModuleCache } from './board_import.js';
 import { Bus } from './bus.js';
 import { Layout } from './tiles.js';
 import { LayoutManager } from './layout.js';
@@ -28,14 +29,15 @@ import { SettingsModal } from './modals/settings.js';
 import { HelpModal } from './modals/help.js';
 import { readLayoutStore, writeLayoutStore, readPrefs, writePrefs } from './prefs.js';
 import { CORE_WINDOWS, WINDOW_ORDER, DEFAULT_TREE } from './windows/index.js';
-import { loadExtensions } from './extensions.js';
+import { loadExtensions, unloadExtensions } from './extensions.js';
 import { startUiHost } from './uihost.js';
+import { startLiveReload } from './livereload.js';
 import { createRegistry, loadFolderLaunchers, loadHostLaunchers, normalizeLauncher } from './launchers.js';
 import { CORE_SECTIONS, placeSection } from './settings/index.js';
 import { restoreTabName, showTabName, boardName } from './tabtitle.js';
 import { Features, needsMet } from './features.js';
 import { LazyWindow } from './lazywin.js';
-import { list, readText, setSd, absentAtRoot } from './fs.js';
+import { list, readText, setSd, absentAtRoot, setFsBackend, createSmpFsBackend, setTargetHost } from './fs.js';
 
 // A frame opened for one other board. The outer window already has the title
 // and the connection line, so this page is only the editor.
@@ -46,20 +48,109 @@ if (new URLSearchParams(location.search).get('embed') === '1') {
 const NUDGE_PX = 24;
 const RESIZE_PX = 32;
 
+const RECENT_HOSTS_KEY = 'btgw.recentHosts';
+
+function isHostedPage() {
+  const q = new URLSearchParams(location.search);
+  if (q.get('connect') === '1' || q.get('transport') === 'ble' || q.get('transport') === 'serial') return true;
+  return !!document.querySelector('meta[name="btgw-hosted"]');
+}
+
+function buildTargetWsUrl(hostSpec, hosted) {
+  const clean = String(hostSpec || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  if (!clean) return { url: '', viaProxy: false, host: '' };
+  const isHttps = location.protocol === 'https:';
+  // On HTTPS hosted pages, browsers block ws:// mixed content; route through host/server.py's
+  // same-origin /ws/target/<host> proxy.
+  if (hosted && isHttps) {
+    return {
+      url: `wss://${location.host}/ws/target/${encodeURIComponent(clean)}`,
+      viaProxy: true,
+      host: clean,
+    };
+  }
+  const proto = isHttps ? 'wss:' : 'ws:';
+  return { url: `${proto}//${clean}/ws`, viaProxy: false, host: clean };
+}
+
 // Same ?host=/?port= overrides as fs.js, for a page served from a dev
 // machine while the device is elsewhere.
-function wsUrl() {
+function initialWsTarget() {
   const q = new URLSearchParams(location.search);
-  if (q.get('ws')) return q.get('ws');
-  const host = q.get('host') || location.hostname;
-  const port = q.get('port') || location.port;
-  return `ws://${host}${port ? ':' + port : ''}/ws`;
+  const hosted = isHostedPage();
+  if (q.get('ws')) return { url: q.get('ws'), viaProxy: false, host: null };
+  if (q.get('transport') === 'ble' || q.get('transport') === 'serial') return { url: '', viaProxy: false, host: null };
+  if (q.get('host')) {
+    const h = q.get('host');
+    const p = q.get('port');
+    const spec = p && !h.includes(':') ? `${h}:${p}` : h;
+    return buildTargetWsUrl(spec, hosted);
+  }
+  if (hosted && !q.get('peer')) {
+    return { url: '', viaProxy: false, host: null };
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const host = location.hostname;
+  const port = location.port;
+  return { url: `${proto}//${host}${port ? ':' + port : ''}/ws`, viaProxy: false, host: null };
 }
 
 // An editor frame for another board. The socket is still /ws; the name is
 // sent as `node` on every call. Empty on the page that served itself.
 function pagePeer() {
   return new URLSearchParams(location.search).get('peer') || '';
+}
+
+function pageEmbed() {
+  return new URLSearchParams(location.search).get('embed') === '1';
+}
+
+// Wrap a parent page's peer NodeView so an embedded peer editor iframe can
+// share the outer page's BLE/Serial/hosted WebSocket link without closing or
+// leaking listeners on the parent's session when the iframe unloads.
+function wrapBridgedWs(targetWs) {
+  const offs = new Set();
+  const localOpen = new Set();
+  return {
+    get connected() { return targetWs.connected; },
+    get transport() { return targetWs.transport; },
+    get link() { return targetWs.link; },
+    get ble() { return targetWs.ble; },
+    get serial() { return targetWs.serial; },
+    get url() { return targetWs.url; },
+    get _node() { return targetWs._node; },
+    connect() { targetWs.connect?.(); },
+    park() {},
+    unpark() { targetWs.unpark?.(); },
+    close() { this.dispose(); },
+    scope(n) { return targetWs.scope ? targetWs.scope(n) : this; },
+    call(op, params, node, timeoutMs) { return targetWs.call(op, params, node, timeoutMs); },
+    on(topic, fn) {
+      const off = targetWs.on(topic, fn);
+      const wrapOff = () => {
+        offs.delete(wrapOff);
+        if (topic === '_open') localOpen.delete(fn);
+        off?.();
+      };
+      offs.add(wrapOff);
+      if (topic === '_open') localOpen.add(fn);
+      return wrapOff;
+    },
+    off(topic, fn) {
+      if (topic === '_open') localOpen.delete(fn);
+      targetWs.off(topic, fn);
+    },
+    triggerLocalOpen() {
+      for (const fn of [...localOpen]) {
+        try { fn({}); } catch (e) { console.error('listener for _open', e); }
+      }
+    },
+    dispose() {
+      for (const off of [...offs]) off();
+      offs.clear();
+      localOpen.clear();
+    },
+  };
 }
 
 function waitOpen(ws, ms = 8000) {
@@ -88,7 +179,41 @@ class App {
   constructor(features = new Features()) {
     this.features = features;
     this.prefs = readPrefs();
-    this.ws = new WsApi(wsUrl(), pagePeer());
+    this.hostedMode = isHostedPage();
+    this.bleLink = null;
+    this.serialLink = null;
+    this._bleWsSmp = null;
+    this._wsSmpCache = new WeakMap();
+    this.boardAssetUrl = boardAssetUrl;
+    this._peerBridge = null;
+    const peer = pagePeer();
+    const embed = pageEmbed();
+    if (peer && embed && window.parent && window.parent !== window && typeof window.parent.__btgwPeerBridge === 'function') {
+      try {
+        const bridge = window.parent.__btgwPeerBridge(peer);
+        if (bridge?.ws) {
+          this._peerBridge = bridge;
+        }
+      } catch {
+        this._peerBridge = null;
+      }
+    }
+    let initTarget = null;
+    if (this._peerBridge) {
+      this._peerBridge.acquire?.();
+      if (this._peerBridge.peerFs) setFsBackend(this._peerBridge.peerFs);
+      this.ws = wrapBridgedWs(this._peerBridge.ws);
+      window.addEventListener('unload', () => {
+        this.ws.dispose?.();
+        this._peerBridge?.release?.();
+      }, { once: true });
+    } else {
+      initTarget = initialWsTarget();
+      if (initTarget.host) {
+        setTargetHost(initTarget.host, { viaProxy: initTarget.viaProxy });
+      }
+      this.ws = new WsApi(initTarget.url, peer);
+    }
     this.bus = new Bus(this.ws);
     // The device mirror, the GATT log and the pairing prompt are the ble
     // feature's (ble/feature.js); device windows are the devices feature's.
@@ -122,18 +247,26 @@ class App {
     // (the peers feature, windows/peers-feature.js).
     this._settingsHold = '';
     // Windows from other projects, uploaded to js/ext/ on the gateway
-    // (extensions.js). The same promise for anyone who waits on them.
-    this.extensions = loadExtensions(this);
+    // (extensions.js). On hosted/BLE pages without an initial target, load on _open.
+    this._extLoadedForConn = false;
+    this.extensions = (!this._peerBridge && initTarget?.url) ? loadExtensions(this) : Promise.resolve([]);
     // PEX panes (js/pexui/), loaded when a module registers and removed when
     // it stops. Not part of the js/ext startup scan.
     this.pexUi = startUiHost(this);
+    // Live-reload for PEX panes, extensions, feature packs, and assets.
+    this.liveReload = startLiveReload(this);
     // Toolbar links to other web apps (launchers.js): a manifest under
     // apps/ or sd/apps/, or addLauncher from code already on this page.
     this._launchers = createRegistry();
     this._wireToolbar();
+    this._wireHostedConnect();
     this._wireConnection();
 
-    this.ws.connect();
+    if (this._peerBridge) {
+      if (this.ws.connected) queueMicrotask(() => this.ws.triggerLocalOpen());
+    } else if (initTarget?.url) {
+      this.ws.connect();
+    }
     requestAnimationFrame((t) => this._frame(t));
     this._startFeatures();
   }
@@ -171,6 +304,83 @@ class App {
     }
     await Promise.all(fills);
     await this._addSections(id);
+  }
+
+  // Called by Features.reload after a feature pack or unpacked module is refreshed.
+  // Hot-swaps windows, Settings sections, and device plugins in place without
+  // tearing down layout or dropping active WS/BLE connections.
+  async featureReloaded(id, rev) {
+    for (const [wid, w] of this.windows) {
+      if (w.def.feature !== id || w.win?.lazy) continue;
+      await this._reloadFeatureWindow(wid, rev);
+    }
+    await this._reloadSections(id, rev);
+    if (id.startsWith('dev-') && this.deviceHost?.reloadPlugin) {
+      await this.deviceHost.reloadPlugin(id.slice(4), rev);
+    }
+  }
+
+  async _reloadFeatureWindow(id, rev) {
+    const rec = this.windows.get(id);
+    if (!rec || rec.win?.lazy) return;
+    try {
+      const m = await this.features.import(rec.def.module, { rev });
+      const Cls = m[rec.def.export];
+      if (typeof Cls !== 'function') throw new Error(`${rec.def.module} has no ${rec.def.export}`);
+      if (this.windows.get(id) !== rec) return;
+      let saved;
+      try { saved = rec.win.saveState?.(); } catch {}
+      const visible = this._visible.has(id);
+      if (visible) rec.win.onHide?.();
+      rec.win.dispose?.();
+      rec.el.replaceChildren();
+      const win = new Cls(rec.el, this._ctx(id));
+      rec.win = win;
+      if (this.keys) win.attachKeys?.(this.keys);
+      if (saved !== undefined) {
+        try { win.restoreState?.(saved); } catch {}
+      }
+      if (visible) { win.onShow?.(); win.onResize?.(); }
+      if (this.ws.connected && !(win.ws && win.ws !== this.ws)) win.onConnect?.();
+    } catch (e) {
+      this.log('!', `window ${id} reload: ${e?.message || e}`);
+    }
+  }
+
+  async _reloadSections(feature, rev) {
+    for (const def of this.features.table[feature]?.sections || []) {
+      const idx = this.sections.findIndex((s) => s.id === def.id);
+      if (idx < 0) continue;
+      try {
+        const m = await this.features.import(def.module, { rev });
+        const S = m[def.export];
+        if (typeof S !== 'function') continue;
+        const oldEl = document.getElementById(def.id);
+        const wasOpen = !!oldEl?.open;
+        this.sections[idx].dispose?.();
+        oldEl?.remove();
+        const sec = new S(this, this.settingsModal);
+        this.sections[idx] = sec;
+        const newEl = document.getElementById(sec.id);
+        placeSection(newEl);
+        if (wasOpen && newEl) newEl.open = true;
+        if (this.ws.connected) sec.onConnect?.();
+        this.settingsModal.arrived(sec.id);
+      } catch (e) {
+        this.log('!', `settings ${def.id} reload: ${e?.message || e}`);
+      }
+    }
+    if (!this._settingsPeer) this.settingsModal.applyCapabilities(this.sysInfo || null);
+    else this.settingsModal.applyCapabilities(this._deviceInfo);
+  }
+
+  notifyCoreUpdate(ev) {
+    const btn = document.getElementById('reload-ui-btn');
+    if (!btn) return;
+    btn.hidden = false;
+    btn.title = ev?.path
+      ? `Web app updated (${ev.path}) — click to reload page`
+      : 'Web app updated — click to reload page';
   }
 
   _renderFeatureBar() {
@@ -570,6 +780,12 @@ class App {
     return this.windowReady('editor').then((w) => w?.open?.(path));
   }
 
+  // Reveal (and expand, if a directory) a path in the Editor's file tree.
+  revealPath(path) {
+    if (!this.show('editor')) return Promise.resolve(false);
+    return this.windowReady('editor').then((w) => w?.revealPath?.(path));
+  }
+
   showDevice(addr) {
     if (!this.show('gatt')) return;
     this.windowReady('gatt').then((w) => w?.showDevice?.(addr));
@@ -839,6 +1055,10 @@ class App {
     this._tabsBtn = document.getElementById('tabs-btn');
     this._swapSplitsBtn.addEventListener('click', () => this._swapSplits());
     this._tabsBtn.addEventListener('click', () => this._toggleTabs());
+    document.getElementById('reload-ui-btn')?.addEventListener('click', async () => {
+      try { await globalThis.btgwPack?.clearCoreCache?.(); } catch {}
+      location.reload();
+    });
     this.syncLayoutButtons();
   }
 
@@ -912,23 +1132,486 @@ class App {
     }
   }
 
+  // --- hosted connect (BLE + Serial + dynamic host + pack versions) ----------
+
+  _wireHostedConnect() {
+    this._bleBtn = document.getElementById('ble-connect-btn');
+    this._serialBtn = document.getElementById('serial-connect-btn');
+    this._hostBtn = document.getElementById('host-connect-btn');
+    this._lanLink = document.getElementById('lan-ui-link');
+    this._connModal = document.getElementById('connect-modal');
+    if (!this._bleBtn || !this._hostBtn || !this._connModal) return;
+
+    const q = new URLSearchParams(location.search);
+    const showBle = this.hostedMode || !!(typeof navigator !== 'undefined' && navigator.bluetooth && q.get('ble') === '1');
+    const showSerial = this.hostedMode || !!(typeof navigator !== 'undefined' && navigator.serial && q.get('serial') === '1');
+    this._bleBtn.hidden = !showBle;
+    if (this._serialBtn) this._serialBtn.hidden = !showSerial;
+    this._hostBtn.hidden = !this.hostedMode;
+
+    const closeModal = () => { this._connModal.hidden = true; };
+    const openModal = () => {
+      this._renderConnectModal();
+      this._connModal.hidden = false;
+      document.getElementById('cm-host-input')?.focus();
+    };
+
+    this._bleBtn.addEventListener('click', () => {
+      if (this.bleLink?.connected) this.disconnectActive();
+      else this.connectBle();
+    });
+    this._serialBtn?.addEventListener('click', () => {
+      if (this.serialLink?.connected) this.disconnectActive();
+      else this.connectSerial();
+    });
+    this._hostBtn.addEventListener('click', openModal);
+    document.getElementById('connect-close-btn')?.addEventListener('click', closeModal);
+    this._connModal.addEventListener('click', (ev) => { if (ev.target === this._connModal) closeModal(); });
+
+    document.getElementById('cm-ble-btn')?.addEventListener('click', async () => {
+      if (await this.connectBle()) closeModal();
+    });
+    document.getElementById('cm-serial-btn')?.addEventListener('click', async () => {
+      const baud = Number(document.getElementById('cm-serial-baud')?.value) || 115200;
+      if (await this.connectSerial({ baudRate: baud })) closeModal();
+    });
+    document.getElementById('cm-disc-btn')?.addEventListener('click', () => {
+      this.disconnectActive();
+      this._renderConnectModal();
+    });
+    document.getElementById('cm-ws-form')?.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const raw = document.getElementById('cm-host-input')?.value?.trim();
+      if (!raw) return;
+      this.connectHost(raw);
+      closeModal();
+    });
+
+    if (this.hostedMode) this._loadHostedPacksIndex();
+    this._syncHostButtons();
+  }
+
+  _readRecentHosts() {
+    try {
+      const a = JSON.parse(localStorage.getItem(RECENT_HOSTS_KEY) || '[]');
+      return Array.isArray(a) ? a.filter((x) => typeof x === 'string' && x) : [];
+    } catch { return []; }
+  }
+
+  _rememberHost(hostSpec) {
+    const clean = String(hostSpec || '').trim();
+    if (!clean) return;
+    const prev = this._readRecentHosts().filter((h) => h !== clean);
+    prev.unshift(clean);
+    try { localStorage.setItem(RECENT_HOSTS_KEY, JSON.stringify(prev.slice(0, 8))); } catch {}
+  }
+
+  _renderConnectModal() {
+    const errEl = document.getElementById('cm-err');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    const discBtn = document.getElementById('cm-disc-btn');
+    const bleNote = document.getElementById('cm-ble-note');
+    const serialNote = document.getElementById('cm-serial-note');
+    const bleOn = this.ws.transport === 'ble' && this.ws.connected;
+    const serialOn = this.ws.transport === 'serial' && this.ws.connected;
+    if (discBtn) discBtn.hidden = !this.ws.connected;
+    if (bleNote) {
+      if (bleOn && this.bleLink) {
+        const smpVia = this._bleWsSmp ? 'NUS' : (this.bleLink.hasSmp ? 'GATT' : 'off');
+        bleNote.textContent = `Connected to ${this.bleLink.name} (NUS=${this.bleLink.hasNus ? 'on' : 'off'}, SMP=${smpVia})`;
+      } else if (!navigator.bluetooth) {
+        bleNote.textContent = 'Web Bluetooth requires Chrome/Edge/Bluefy over HTTPS or localhost.';
+      } else {
+        bleNote.textContent = '';
+      }
+    }
+    if (serialNote) {
+      if (serialOn && this.serialLink) {
+        serialNote.textContent = `Connected to ${this.serialLink.name} @ ${this.serialLink.baudRate}`;
+      } else if (typeof navigator === 'undefined' || !navigator.serial) {
+        serialNote.textContent = 'Web Serial requires Chrome/Edge/Brave over HTTPS or localhost.';
+      } else {
+        serialNote.textContent = '';
+      }
+    }
+    const hint = document.getElementById('cm-ws-hint');
+    if (hint && location.protocol === 'https:' && this.hostedMode) {
+      hint.textContent = 'Enter a board IP or .local hostname. Routed via this host server\'s HTTPS WebSocket proxy.';
+    }
+    const recBox = document.getElementById('cm-recent');
+    if (recBox) {
+      recBox.replaceChildren(...this._readRecentHosts().map((h) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'host-btn';
+        b.textContent = h;
+        b.addEventListener('click', () => {
+          this.connectHost(h);
+          this._connModal.hidden = true;
+        });
+        return b;
+      }));
+    }
+  }
+
+  async _loadHostedPacksIndex() {
+    const meta = document.querySelector('meta[name="btgw-packs"]');
+    if (!meta?.content) return;
+    try {
+      const r = await fetch(meta.content, { cache: 'no-store' });
+      if (!r.ok) return;
+      const idx = await r.json();
+      const versions = Object.keys(idx?.versions || {});
+      if (!versions.length) return;
+      const wrap = document.getElementById('cm-packs-wrap');
+      const sel = document.getElementById('cm-pack-select');
+      const btn = document.getElementById('cm-pack-apply');
+      if (!wrap || !sel || !btn) return;
+      const curPack = new URLSearchParams(location.search).get('pack') || idx.latest || versions[0];
+      sel.replaceChildren(...versions.map((v) => {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = v === idx.latest ? `${v} (latest)` : v;
+        o.selected = v === curPack;
+        return o;
+      }));
+      btn.addEventListener('click', () => {
+        const u = new URL(location.href);
+        u.searchParams.set('pack', sel.value);
+        location.href = u.href;
+      });
+      wrap.hidden = false;
+    } catch {}
+  }
+
+  _syncHostButtons() {
+    if (this._bleBtn) {
+      if (this._bleStage === 'connecting') {
+        this._bleBtn.textContent = 'Negotiating BLE…';
+      } else if (this._bleStage === 'gatt') {
+        this._bleBtn.textContent = 'Updating GATT…';
+      } else {
+        const bleOn = !!this.bleLink?.connected;
+        this._bleBtn.textContent = bleOn ? 'Disconnect BLE' : 'Connect BLE';
+      }
+    }
+    if (this._serialBtn) {
+      if (this._serialStage === 'connecting') {
+        this._serialBtn.textContent = 'Opening Serial…';
+      } else {
+        const serialOn = !!this.serialLink?.connected;
+        this._serialBtn.textContent = serialOn ? 'Disconnect Serial' : 'Connect Serial';
+      }
+    }
+  }
+
+  _setSerialStatus(stage, label) {
+    this._serialStage = stage === 'connecting' ? stage : '';
+    const status = document.getElementById('conn-status');
+    const serialNote = document.getElementById('cm-serial-note');
+    if (stage === 'connecting') {
+      if (status) {
+        status.textContent = label || 'Opening Serial…';
+        status.className = 'connecting';
+      }
+      if (serialNote) serialNote.textContent = label || 'Opening Serial…';
+    } else if (stage === 'connected') {
+      if (status && this.ws.transport === 'serial' && this.ws.connected) {
+        status.textContent = 'Connected (Serial)';
+        status.className = 'connected';
+      }
+    } else if (stage === 'disconnected') {
+      if (status && !this.ws.connected) {
+        status.textContent = 'Disconnected';
+        status.className = 'disconnected';
+      }
+    }
+    this._syncHostButtons();
+  }
+
+  _setBleStatus(stage, label) {
+    this._bleStage = (stage === 'connecting' || stage === 'gatt') ? stage : '';
+    const status = document.getElementById('conn-status');
+    const bleNote = document.getElementById('cm-ble-note');
+    if (stage === 'connecting' || stage === 'gatt') {
+      if (status) {
+        status.textContent = label || (stage === 'gatt' ? 'Updating GATT cache…' : 'Negotiating BLE…');
+        status.className = 'connecting';
+      }
+      if (bleNote) bleNote.textContent = label || 'Negotiating BLE…';
+    } else if (stage === 'connected') {
+      if (status && this.ws.transport === 'ble' && this.ws.connected) {
+        status.textContent = 'Connected (BLE)';
+        status.className = 'connected';
+      }
+    } else if (stage === 'disconnected') {
+      if (status && !this.ws.connected) {
+        status.textContent = 'Disconnected';
+        status.className = 'disconnected';
+      }
+    }
+    this._syncHostButtons();
+  }
+
+  async connectBle() {
+    const errEl = document.getElementById('cm-err');
+    try {
+      if (this.serialLink?.connected) await this.serialLink.disconnect();
+      if (!this.bleLink) {
+        const { BTGWBluetooth } = await this.features.import('js/ble_link.js');
+        this.bleLink = new BTGWBluetooth();
+      }
+      this.bleLink.onLog = (dir, text) => this.log('ble', `[${dir}] ${text}`);
+      this.bleLink.onServicesChanged = () => this._syncHostButtons();
+      this.bleLink.onStatus = (stage, label) => this._setBleStatus(stage, label);
+      await this.bleLink.connect();
+      this._bleWsSmp = null;
+      clearBoardModuleCache();
+      setTargetHost(null);
+      setFsBackend(createSmpFsBackend(this.bleLink, { transport: 'ble' }));
+      this._extLoadedForConn = false;
+      this.ws.attachBle(this.bleLink);
+      if (!this.bleLink.hasNus) {
+        const msg = 'Connected to SMP only — NUS BLE-WS (6e400001) was not in your OS BLE cache. Clear cached device (e.g. "bluetoothctl remove <MAC>" on Linux or toggle Bluetooth) and reconnect.';
+        this.log('!', msg);
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      }
+      this._syncHostButtons();
+      return this.bleLink.hasNus;
+    } catch (e) {
+      this._setBleStatus('disconnected', 'Disconnected');
+      const msg = e?.message || String(e);
+      if (!/cancelled|canceled/i.test(msg)) {
+        this.log('!', `BLE connect: ${msg}`);
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      }
+      return false;
+    }
+  }
+
+  async connectSerial({ baudRate } = {}) {
+    const errEl = document.getElementById('cm-err');
+    try {
+      if (this.bleLink?.connected) {
+        this.ws.detachBle();
+        this.bleLink.disconnect();
+      }
+      if (!this.serialLink) {
+        const { BTGWSerial } = await this.features.import('js/serial_link.js');
+        this.serialLink = new BTGWSerial();
+      }
+      this.serialLink.onLog = (dir, text) => this.log('serial', `[${dir}] ${text}`);
+      this.serialLink.onRawLog = (line) => this.log('serial', line);
+      this.serialLink.onStatus = (stage, label) => this._setSerialStatus(stage, label);
+      const baud = Number(baudRate) || Number(document.getElementById('cm-serial-baud')?.value) || 115200;
+      await this.serialLink.connect({ baudRate: baud });
+      this._bleWsSmp = null;
+      clearBoardModuleCache();
+      setTargetHost(null);
+      setFsBackend(createSmpFsBackend(this.serialLink.smp, { transport: 'serial' }));
+      this._extLoadedForConn = false;
+      this.ws.attachSerial(this.serialLink);
+      this._syncHostButtons();
+      return true;
+    } catch (e) {
+      this._setSerialStatus('disconnected', 'Disconnected');
+      const msg = e?.message || String(e);
+      if (!/cancelled|canceled|No port selected/i.test(msg)) {
+        this.log('!', `Serial connect: ${msg}`);
+        if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      }
+      return false;
+    }
+  }
+
+  // When connected over BLE with NUS up, prefer WsSmpAdapter (smp.call over NUS)
+  // whenever firmware advertises smp_max > 0 (or on-demand probe succeeds when
+  // native GATT SMP is off), falling back to BleSmpAdapter on older firmware.
+  async _maybeUpgradeBleSmp(sysInfo) {
+    if (this.ws.transport !== 'ble' || !this.ws.connected || !this.bleLink?.hasNus) return null;
+    if (this._bleWsSmp) return this._bleWsSmp;
+    const smpMax = Number(sysInfo?.smp_max) || 0;
+    if (smpMax <= 0 && this.bleLink.hasSmp) return null;
+    try {
+      const { SmpClient, WsSmpAdapter } = await this.features.import('js/smp.js');
+      const adapter = new WsSmpAdapter(this.ws, { maxFrameSize: smpMax > 0 ? smpMax : 700 });
+      const client = new SmpClient(adapter, { bufSize: smpMax > 0 ? smpMax : 700 });
+      if (smpMax <= 0) {
+        // On-demand probe when sys.info omitted smp_max and GATT SMP is absent.
+        const rsp = await client.smpCall(0, 0, 6, {}, 3000);
+        if (rsp && typeof rsp.buf_size === 'number' && rsp.buf_size > 0) {
+          adapter.maxFrameSize = Math.min(1600, rsp.buf_size);
+          client.smpBufSize = adapter.maxFrameSize;
+        }
+      }
+      if (this.ws.transport !== 'ble' || !this.ws.connected) return null;
+      this._bleWsSmp = client;
+      setFsBackend(createSmpFsBackend(client, { transport: 'ble' }));
+      this.log('ble', `[sys] Using smp.call over NUS (smp_max=${client.smpBufSize})`);
+      return client;
+    } catch {
+      return null;
+    }
+  }
+
+  // Unified MCUmgr SMP client across WebSocket (including peer-forwarded nodes),
+  // BLE (preferring smp.call over NUS with native GATT fallback), and Web Serial.
+  async getSmpClient(sock = null, info = null) {
+    const targetWs = sock || this.ws;
+    const isPeer = targetWs !== this.ws;
+
+    if (!isPeer && this._peerBridge?.peerSmp) {
+      return this.ws.connected ? this._peerBridge.peerSmp : null;
+    }
+
+    if (!isPeer && !this._peerBridge) {
+      if (this.ws.transport === 'serial') {
+        return this.serialLink?.connected ? this.serialLink.smp : null;
+      }
+      if (this.ws.transport === 'ble') {
+        if (this._bleWsSmp && this.ws.connected) return this._bleWsSmp;
+        if (this.ws.connected && this.bleLink?.hasNus) {
+          const upgraded = await this._maybeUpgradeBleSmp(info || this.sysInfo);
+          if (upgraded) return upgraded;
+        }
+        return (this.bleLink?.connected && this.bleLink.hasSmp) ? this.bleLink : null;
+      }
+    }
+
+    if (!targetWs?.connected) return null;
+    const meta = info || (isPeer ? this._deviceInfo : this.sysInfo);
+    const smpMax = Number(meta?.smp_max) || 0;
+    if (smpMax <= 0) return null;
+    const forwarded = isPeer || !!pagePeer();
+    const effMax = forwarded ? Math.min(smpMax, 600) : smpMax;
+    const cached = this._wsSmpCache.get(targetWs);
+    if (cached) {
+      cached.adapter.maxFrameSize = effMax;
+      cached.smpBufSize = Math.min(cached.smpBufSize, effMax);
+      return cached;
+    }
+    try {
+      const { SmpClient, WsSmpAdapter } = await this.features.import('js/smp.js');
+      const client = new SmpClient(new WsSmpAdapter(targetWs, { maxFrameSize: effMax }), { bufSize: effMax });
+      this._wsSmpCache.set(targetWs, client);
+      return client;
+    } catch {
+      return null;
+    }
+  }
+
+  // Inside a ?peer=<name> iframe, probe /api/peer/<name>/api/fs/; if the host
+  // board has no HTTP peer reverse proxy (e.g. ESP32-C5/C6), fall back to
+  // SMP-over-WS (capped <= 600 B so frames fit inside peer_fwd).
+  async _maybeFallbackPeerFs(info) {
+    if (!pagePeer() || !this.ws.connected) return;
+    setFsBackend(null);
+    const r = await list('');
+    if (r && r.ok) return;
+    const client = await this.getSmpClient(this.ws, info);
+    if (!client || !this.ws.connected) return;
+    setFsBackend(createSmpFsBackend(client, { transport: 'ws' }));
+    setSd(false);
+    this.log('fs', `Using SMP over WebSocket for peer ${pagePeer()} (HTTP proxy unavailable)`);
+  }
+
+  connectHost(hostSpec) {
+    const t = buildTargetWsUrl(hostSpec, this.hostedMode);
+    if (!t.url) return;
+    this._rememberHost(t.host);
+    this._bleWsSmp = null;
+    if (this.bleLink?.connected) this.bleLink.disconnect();
+    if (this.serialLink?.connected) this.serialLink.disconnect();
+    clearBoardModuleCache();
+    setFsBackend(null);
+    setTargetHost(t.host, { viaProxy: t.viaProxy });
+    this._extLoadedForConn = false;
+    this.ws.setUrl(t.url);
+    this._syncHostButtons();
+  }
+
+  disconnectActive() {
+    this._bleWsSmp = null;
+    clearBoardModuleCache();
+    setFsBackend(null);
+    if (this.ws.transport === 'serial' || this.serialLink?.connected) {
+      this.ws.detachSerial();
+      this.serialLink?.disconnect();
+    } else if (this.ws.transport === 'ble' || this.bleLink?.connected) {
+      this.ws.detachBle();
+      this.bleLink?.disconnect();
+    } else {
+      this.ws.park();
+    }
+    this.updateLanLink(null);
+    this._syncHostButtons();
+  }
+
+  updateLanLink(wifiSt) {
+    const el = this._lanLink;
+    if (!el) return;
+    if (!wifiSt || (this.ws.transport !== 'ble' && this.ws.transport !== 'serial' && !this.hostedMode)) {
+      el.hidden = true;
+      return;
+    }
+    const ip = wifiSt.ip && wifiSt.ip !== '0.0.0.0' && !String(wifiSt.ip).startsWith('169.254.') ? wifiSt.ip : '';
+    const sta = wifiSt.mode === 'sta' || wifiSt.mode === 'apsta';
+    const leasedIp = sta ? ip : '';
+    const hostRaw = String(this.sysInfo?.hostname || '').trim().replace(/\.local\.?$/i, '');
+    const mdns = hostRaw ? `${hostRaw}.local` : '';
+    if (!leasedIp && !mdns) {
+      el.hidden = true;
+      return;
+    }
+    const isLite = this.sysInfo?.assets === 0;
+    const targetHost = leasedIp || mdns;
+    if (isLite) {
+      el.href = `${location.origin}${location.pathname}?host=${encodeURIComponent(targetHost)}`;
+      el.textContent = `LAN WS (${targetHost}) ↗`;
+    } else {
+      el.href = mdns ? `http://${mdns}/` : `http://${leasedIp}/`;
+      el.textContent = `Open ${mdns || leasedIp} ↗`;
+    }
+    el.hidden = false;
+  }
+
   // --- connection ----------------------------------------------------------------
 
   _wireConnection() {
     const status = document.getElementById('conn-status');
     const info = document.getElementById('conn-info');
     this.ws.on('_open', async () => {
-      status.textContent = 'Connected';
+      const isBle = this.ws.transport === 'ble';
+      const isSerial = this.ws.transport === 'serial';
+      status.textContent = isSerial ? 'Connected (Serial)' : isBle ? 'Connected (BLE)' : 'Connected';
       status.className = 'connected';
+      this._syncHostButtons();
+      if (this._peerBridge?.peerFs) {
+        setFsBackend(this._peerBridge.peerFs);
+      }
       try {
         const s = await this.ws.call('sys.info');
         this.sysInfo = s;
-        setSd((s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
+        setSd(!isBle && !isSerial && !this._peerBridge && (s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
+        if (isBle && !this._peerBridge) await this._maybeUpgradeBleSmp(s);
+        if (!isBle && !isSerial && !this._peerBridge && pagePeer()) await this._maybeFallbackPeerFs(s);
+        if (isSerial && !this._peerBridge && this.serialLink?.smp && Number(s.smp_max) > 0) {
+          this.serialLink.smpAdapter.maxFrameSize = Number(s.smp_max);
+          this.serialLink.smp.smpBufSize = Math.min(this.serialLink.smp.smpBufSize, Number(s.smp_max));
+        }
         this._gateWindows(s);
-        info.textContent = s.firmware ? `firmware ${s.firmware}` : '';
+        const liteTag = s.assets === 0 ? ' (Lite)' : '';
+        info.textContent = s.firmware ? `firmware ${s.firmware}${liteTag}` : '';
         boardName(this.ws, s).then(showTabName);
       } catch {
         info.textContent = '';
+      }
+      if (!this._peerBridge && (isBle || isSerial || this.hostedMode) && !this._extLoadedForConn) {
+        this._extLoadedForConn = true;
+        this.extensions = loadExtensions(this);
+      }
+      if (!this._peerBridge && (isBle || isSerial || this.hostedMode)) {
+        this.ws.call('wifi.status').then((st) => this.updateLanLink(st)).catch(() => {});
       }
       // Host apps are on this machine. Scan them even when no board answered.
       this._scanLaunchers();
@@ -943,6 +1626,15 @@ class App {
     this.ws.on('_close', () => {
       status.textContent = 'Disconnected';
       status.className = 'disconnected';
+      this._bleWsSmp = null;
+      if (!this._peerBridge && (this.ws.transport === 'ble' || this.ws.transport === 'serial' || pagePeer())) setFsBackend(null);
+      this._extLoadedForConn = false;
+      unloadExtensions(this);
+      clearBoardModuleCache();
+      this.updateLanLink(null);
+      const rbtn = document.getElementById('reload-ui-btn');
+      if (rbtn) rbtn.hidden = true;
+      this._syncHostButtons();
       for (const [, w] of this.windows) {
         if (w.win.ws && w.win.ws !== this.ws) continue;
         w.win.onDisconnect?.();

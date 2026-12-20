@@ -14,6 +14,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Brings up the cyw43 driver and lwIP. MUST run before http_server_start(),
  * mdns_start() and usb_ncm_init(), because cyw43_arch_init() is what
@@ -85,10 +86,35 @@ bool wifi_bt_hold(void);
 /* The grace window alone, without that extension. The launch gate uses this
  * so it does not recurse through wifi_bt_hold(). */
 bool wifi_bt_hold_base(void);
+/* Lightweight BLE scan pause (does NOT drop open BLE links): true while Wi-Fi
+ * has a scan pending/active or a coex "live" join pending/in progress, so
+ * Wi-Fi scans and live joins never starve behind continuous BLE scanning. */
+bool wifi_bt_scan_pause(void);
 
 /* For uplink selection (src/net/uplink.c), which owns the default route. */
 struct netif;
 struct netif *wifi_uplink_netif(void);    /* the station, once up; else NULL */
 struct netif *wifi_fallback_netif(void);  /* the station while enabled; else NULL */
+
+/* Compact point-in-time Wi-Fi snapshot (used by crashlog). */
+typedef struct {
+    uint8_t  mode;             /* 0=down, 1=idle, 2=connecting, 3=sta, 4=ap */
+    bool     driver_up;
+    bool     ap_up;
+    bool     scanning;
+    bool     link_up;
+    bool     deferred_for_bt;
+    int8_t   dhcp_state;
+    uint32_t radio_join_state;
+    uint32_t ip4;              /* raw lwIP ip4 addr (network byte order) */
+    uint32_t fw_rejoins;
+    uint32_t win_count;
+    uint32_t last_join_ms;
+    uint16_t live_joins_ok;
+    uint16_t live_joins_fail;
+    char     ssid[33];
+    char     last_error[32];
+} wifi_diag_t;
+void wifi_diag_snap(wifi_diag_t *out);
 
 #endif /* KM003C_NET_WIFI_H */

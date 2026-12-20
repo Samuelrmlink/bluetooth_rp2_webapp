@@ -440,8 +440,9 @@ static int bound_count(void) {
 size_t mdns_status_json(char *dst, size_t cap) {
     size_t n = (size_t)snprintf(dst, cap,
                                 "{\"hostname\":\"%s\",\"fqdn\":\"%s.local\","
-                                "\"responder\":%s,\"netifs\":%d,\"services\":[",
-                                hostname, hostname, responder_on ? "true" : "false", bound_count());
+                                "\"responder\":%s,\"peers\":%s,\"netifs\":%d,\"services\":[",
+                                hostname, hostname, responder_on ? "true" : "false",
+                                mdns_browse_enabled() ? "true" : "false", bound_count());
     bool first = true;
     for (int i = 0; i < MDNS_SERVICES_MAX && n + 96 < cap; i++) {
         if (!svc[i].used) { continue; }
@@ -744,6 +745,14 @@ static void op_mdns_responder(const char *params, api_reply_fn reply, void *ctx,
     api_reply_ok(reply, ctx, id, buf);
 }
 
+static void op_mdns_peers_config(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool en = mdns_browse_enabled();
+    if (params && api_json_bool(params, "enabled", &en)) { mdns_browse_set_enabled(en); }
+    char buf[40];
+    snprintf(buf, sizeof buf, "{\"enabled\":%s}", mdns_browse_enabled() ? "true" : "false");
+    api_reply_ok(reply, ctx, id, buf);
+}
+
 static const op_def_t mdns_ops[] = {
     { "mdns.hostname", op_mdns_hostname },
     { "mdns.status", op_mdns_status },
@@ -752,6 +761,7 @@ static const op_def_t mdns_ops[] = {
     { "mdns.browse", op_mdns_browse },
     { "mdns.peer", op_mdns_peer },
     { "mdns.responder", op_mdns_responder },
+    { "mdns.peers_config", op_mdns_peers_config },
     { NULL, NULL }
 };
 
@@ -772,6 +782,7 @@ void mdns_start(void) {
     mdns_resp_init();
     mrec_reset();
     load_hostname();
+    mdns_browse_init();
     add_default_http();
 }
 

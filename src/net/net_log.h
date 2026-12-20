@@ -9,7 +9,12 @@
  * survives a reboot: pull the card. It is never written to LittleFS. A log
  * write must not stall QSPI XIP or spend internal flash.
  */
+#include <stddef.h>
+
 void net_log(const char *fmt, ...);
 void net_log_poll(void);
+/* Copies up to cap-1 recent bytes from the in-RAM ring (preserving existing
+ * ring bytes and cursors). Returns bytes copied, NUL-terminated. */
+size_t net_log_recent(char *dst, size_t cap);
 
 #endif

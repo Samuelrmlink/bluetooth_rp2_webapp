@@ -127,7 +127,10 @@ static bool              s_present;
 static uint32_t          s_total_size;
 static psram_node_t     *s_alloc_head;
 static uint32_t          s_alloc_count;
-static cache_slot_t      s_cache[PSRAM_ESP_CACHE_MAX_ENTRIES];
+/* Allocated in PSRAM during psram_esp_init() so boards without PSRAM
+ * (e.g. XIAO ESP32-C6) do not spend ~4.3 KB of internal SRAM on an unused
+ * cache table. */
+static cache_slot_t     *s_cache;
 
 static int s_cache_owner_tag;
 #define CACHE_OWNER ((void *)&s_cache_owner_tag)
@@ -146,18 +149,27 @@ uint32_t psram_esp_init(void) {
     if (!s_mu) {
         s_mu = xSemaphoreCreateRecursiveMutex();
     }
-    memset(s_cache, 0, sizeof s_cache);
+    s_cache       = NULL;
     s_alloc_head  = NULL;
     s_alloc_count = 0u;
 
     size_t tot = hw_psram_total();
     if (tot > 0u) {
-        s_total_size = (uint32_t)tot;
-        s_present    = true;
-        ESP_LOGI(TAG, "%u KB ready (free %u KB, largest %u KB)",
-                 (unsigned)(s_total_size / 1024u),
-                 (unsigned)(hw_psram_free() / 1024u),
-                 (unsigned)(hw_psram_largest() / 1024u));
+        size_t csz = sizeof(cache_slot_t) * PSRAM_ESP_CACHE_MAX_ENTRIES;
+        s_cache = (cache_slot_t *)hw_psram_malloc(csz);
+        if (s_cache) {
+            memset(s_cache, 0, csz);
+            s_total_size = (uint32_t)tot;
+            s_present    = true;
+            ESP_LOGI(TAG, "%u KB ready (free %u KB, largest %u KB)",
+                     (unsigned)(s_total_size / 1024u),
+                     (unsigned)(hw_psram_free() / 1024u),
+                     (unsigned)(hw_psram_largest() / 1024u));
+        } else {
+            s_total_size = 0u;
+            s_present    = false;
+            ESP_LOGW(TAG, "cache table alloc failed");
+        }
     } else {
         s_total_size = 0u;
         s_present    = false;
@@ -448,7 +460,7 @@ int psram_esp_cache_commit(int handle, const uint8_t *expect_sha256) {
 }
 
 void psram_esp_cache_abort(int handle) {
-    if (!s_inited || handle < 0 || (uint32_t)handle >= PSRAM_ESP_CACHE_MAX_ENTRIES) { return; }
+    if (!s_inited || !s_cache || handle < 0 || (uint32_t)handle >= PSRAM_ESP_CACHE_MAX_ENTRIES) { return; }
     psram_lock();
     cache_slot_t *s = &s_cache[handle];
     if (s->active && !s->complete) {

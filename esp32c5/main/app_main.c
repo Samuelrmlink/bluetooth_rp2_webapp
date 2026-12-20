@@ -27,6 +27,7 @@
 #include "pex_host.h"
 #include "role_hw.h"
 #include "serial_cli.h"
+#include "smp_udp.h"
 #include "wifi_sta.h"
 
 #include "lwip/opt.h"
@@ -36,10 +37,9 @@
 #error "CONFIG_LWIP_TCPIP_CORE_LOCKING is required: eth_poll calls lwIP off the tcpip thread"
 #endif
 
-void smp_udp_start(void);
-
 static const char *TAG = "btgw";
 
+#if CONFIG_BTGW_ROLE_HW
 static void note_poll(const char *what) {
     char msg[80];
     snprintf(msg, sizeof msg, "%s %s free=%u large=%u", what,
@@ -48,6 +48,9 @@ static void note_poll(const char *what) {
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     role_hw_note(msg);
 }
+#else
+static inline void note_poll(const char *what) { (void)what; }
+#endif
 
 static void eth_task(void *arg) {
     (void)arg;
@@ -66,10 +69,12 @@ static void poll_task(void *arg) {
         role_hw_poll();
         cfg_tick();
         mdns_adv_poll();
-        wifi_dhcp_poll();
+        wifi_poll();
         http_api_poll();
-        serial_cli_poll();
-        vTaskDelay(pdMS_TO_TICKS(50));
+        bool ser_act = serial_cli_poll();
+        TickType_t d = pdMS_TO_TICKS(ser_act ? 2 : 15);
+        if (d < 1) d = 1;
+        vTaskDelay(d);
     }
 }
 

@@ -82,21 +82,26 @@ export class DeviceHost {
     this.app = app;
     this.devices = new Map();          // key -> device
     this._modules = new Map();         // plugin id -> Promise<module>
+    this._revs = new Map();            // plugin id -> cache-bust rev for live reload
     this._css = new Map();             // plugin id -> { link, count }
     this.scope = app.bus.owner();
     this.scope.on('profile.*', (d, topic) => this._onEvent(topic, d));
+    this.scope.on('_close', () => this.clearAll('connection closed'));
     const timer = setInterval(() => this._sweep(), 5000);
     timer.unref?.();
   }
 
-  // A plugin's module; the generic plugin has none. Imported once.
+  // A plugin's module; the generic plugin has none. Imported once (or re-imported on reloadPlugin).
   load(entry) {
     if (!entry.module) return Promise.resolve(entry);
     if (!this._modules.has(entry.id)) {
       // Through app.features when there is one: packed, a plugin is its own
       // feature (dev-anker, ...) and its pack is fetched now.
-      const url = new URL(entry.module, import.meta.url).href;
-      const imp = this.app.features ? this.app.features.import(url) : import(url);
+      const rev = this._revs.get(entry.id) || null;
+      const base = new URL(entry.module, import.meta.url).href;
+      const imp = this.app.features
+        ? this.app.features.import(base, rev ? { rev } : {})
+        : import(rev ? `${base}?v=${encodeURIComponent(String(rev))}` : base);
       this._modules.set(entry.id, imp
         .then((m) => ({ ...entry, ...m }))
         .catch((e) => {
@@ -114,7 +119,11 @@ export class DeviceHost {
     if (!c) {
       const link = document.createElement('link');
       link.rel = 'stylesheet';
-      link.href = packedUrl(new URL(plugin.css, new URL(entry.module, import.meta.url)).href);
+      const raw = packedUrl(new URL(plugin.css, new URL(entry.module, import.meta.url)).href);
+      const rev = this._revs.get(entry.id);
+      link.href = (rev && !raw.startsWith('blob:'))
+        ? `${raw}${raw.includes('?') ? '&' : '?'}v=${encodeURIComponent(String(rev))}`
+        : raw;
       link.dataset.plugin = entry.id;
       document.head.appendChild(link);
       c = { link, count: 0 };
@@ -189,6 +198,47 @@ export class DeviceHost {
     for (const id of dev.windows.keys()) this.app.removeWindow(id);
     this.devices.delete(dev.key);
     this.app.log('device', `${dev.name} stopped — its windows were removed`);
+  }
+
+  // Live-reload a device plugin (e.g. 'anker' for dev-anker -> anker-pps & anker-scp)
+  // without dropping discovered devices or telemetry state.
+  async reloadPlugin(prefixOrId, rev = null) {
+    const stamp = rev || Date.now();
+    const match = (pid) => !prefixOrId || pid === prefixOrId || pid.startsWith(`${prefixOrId}-`);
+    for (const pid of [...this._modules.keys()]) {
+      if (match(pid)) this._modules.delete(pid);
+    }
+    const remounted = [];
+    for (const dev of this.devices.values()) {
+      if (!match(dev.plugin.id)) continue;
+      this._revs.set(dev.plugin.id, stamp);
+      for (const [id, lw] of dev.windows) {
+        if (!lw.mounted) continue;
+        let saved;
+        try { saved = lw.inst?.saveState?.(); } catch {}
+        lw.onHide();
+        await lw.onShow();
+        if (saved !== undefined) {
+          try { lw.inst?.restoreState?.(saved); } catch {}
+        }
+        remounted.push(id);
+      }
+    }
+    return remounted;
+  }
+
+  // Connection dropped or switched to another gateway: deregister and unload
+  // every device window (even ones currently open) so stale devices never
+  // linger across disconnects or reconnects.
+  clearAll(reason = 'disconnected') {
+    if (!this.devices.size) return;
+    const names = [];
+    for (const dev of this.devices.values()) {
+      for (const id of dev.windows.keys()) this.app.removeWindow(id);
+      names.push(dev.name);
+    }
+    this.devices.clear();
+    this.app.log('device', `${names.join(', ')} removed (${reason})`);
   }
 
   _sweep() {

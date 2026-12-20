@@ -5,9 +5,10 @@
 #include "pex/pex_ui_tab.h"
 
 static int checks, failures;
-static int added, removed;
+static int added, removed, reloaded;
 static char last_added[512];
 static char last_removed[128];
+static char last_reloaded[512];
 
 static void expect(int cond, const char *what) {
     checks++;
@@ -25,6 +26,9 @@ static void emit(const char *topic, const char *json, void *ctx) {
     } else if (strcmp(topic, "ui.removed") == 0) {
         removed++;
         snprintf(last_removed, sizeof last_removed, "%s", json);
+    } else if (strcmp(topic, "ui.reload") == 0) {
+        reloaded++;
+        snprintf(last_reloaded, sizeof last_reloaded, "%s", json);
     }
 }
 
@@ -44,6 +48,11 @@ int main(void) {
     expect(pex_ui_tab_register("lcd", "lcd", long_title, entry, emit, 0) == 0, "a 48-character title fits");
     expect(pex_ui_tab_register("lcd", "lcd", "LCD \"bus\"", entry, emit, 0) == 0, "the same module updates");
     expect(added == 2, "an update emits ui.added again");
+    expect(reloaded == 1 && strstr(last_reloaded, "\"scope\":\"pexui\"") &&
+           strstr(last_reloaded, "\"id\":\"lcd\"") &&
+           strstr(last_reloaded, "\"reason\":\"register\"") &&
+           strstr(last_reloaded, "\"rev\":1"),
+           "re-registering an existing pane emits ui.reload");
     expect(strstr(last_added, "\"id\":\"lcd\"") && strstr(last_added, "LCD \\\"bus\\\"") &&
            strstr(last_added, "\"entry\":\"js/pexui/pe128128/index.js\"") &&
            strstr(last_added, "\"module\":\"lcd\""),
@@ -86,6 +95,60 @@ int main(void) {
     }
     pex_ui_tab_release("fill", emit, 0);
     pex_ui_tab_release("keep", emit, 0);
+
+    /* Path classification for automatic web-asset live reload */
+    const char *sc = NULL;
+    char cid[36];
+    expect(pex_ui_tab_classify_path("js/pexui/mcu_cmd/helper.js", &sc, cid, sizeof cid) == 1 &&
+           strcmp(sc, "pexui") == 0 && strcmp(cid, "mcu_cmd") == 0,
+           "js/pexui/<name>/... classifies as pexui");
+    expect(pex_ui_tab_classify_path("/js/ext/myext/index.js", &sc, cid, sizeof cid) == 1 &&
+           strcmp(sc, "ext") == 0 && strcmp(cid, "myext") == 0,
+           "js/ext/<name>/... classifies as ext");
+    expect(pex_ui_tab_classify_path("p/dev-anker.json.gz", &sc, cid, sizeof cid) == 1 &&
+           strcmp(sc, "feature") == 0 && strcmp(cid, "dev-anker") == 0,
+           "p/<feat>.json.gz classifies as feature");
+    expect(pex_ui_tab_classify_path("css/app.css", &sc, cid, sizeof cid) == 1 &&
+           strcmp(sc, "asset") == 0,
+           "css/* classifies as asset");
+    expect(pex_ui_tab_classify_path("img/logo.svg", &sc, cid, sizeof cid) == 1 &&
+           strcmp(sc, "asset") == 0,
+           "standalone svg classifies as asset");
+    expect(pex_ui_tab_classify_path("pack.json.gz", &sc, cid, sizeof cid) == 1 &&
+           strcmp(sc, "core") == 0,
+           "pack.json.gz classifies as core");
+    expect(pex_ui_tab_classify_path("index.html.gz", &sc, cid, sizeof cid) == 1 &&
+           strcmp(sc, "core") == 0,
+           "index.html.gz classifies as core");
+    expect(pex_ui_tab_classify_path("cfg/wifi.json", &sc, cid, sizeof cid) == 0,
+           "cfg/* is ignored");
+    expect(pex_ui_tab_classify_path("pex/demo.pex", &sc, cid, sizeof cid) == 0,
+           "pex/* is ignored");
+    expect(pex_ui_tab_classify_path("js/pexui/demo/index.js.~d", &sc, cid, sizeof cid) == 0,
+           "delta temp files are ignored");
+    expect(pex_ui_tab_classify_path("js/pexui/../evil/index.js", &sc, cid, sizeof cid) == 0,
+           "path traversal is ignored");
+
+    int rel_before = reloaded;
+    expect(pex_ui_tab_notify_path("cfg/settings.json", "write", emit, 0) == 0 && reloaded == rel_before,
+           "notify_path ignores non-web files");
+    uint32_t r2 = pex_ui_tab_notify_path("js/pexui/demo/index.js", "write", emit, 0);
+    expect(r2 == 2 && reloaded == rel_before + 1 && strstr(last_reloaded, "\"id\":\"demo\"") &&
+           strstr(last_reloaded, "\"reason\":\"write\""),
+           "notify_path emits ui.reload with bumped rev");
+
+    char reply[256];
+    expect(pex_ui_tab_reload_op("{}", reply, sizeof reply, emit, 0) == 0 &&
+           strstr(reply, "\"scope\":\"all\"") && strstr(reply, "\"rev\":3"),
+           "ui.reload with empty params defaults to scope all");
+    expect(pex_ui_tab_reload_op("{\"path\":\"p/files.json.gz\",\"reason\":\"pex\"}", reply, sizeof reply, emit, 0) == 0 &&
+           strstr(reply, "\"scope\":\"feature\"") && strstr(reply, "\"id\":\"files\"") &&
+           strstr(reply, "\"reason\":\"pex\"") && strstr(reply, "\"rev\":4"),
+           "ui.reload auto-classifies path");
+    expect(pex_ui_tab_reload_op("{\"scope\":\"bogus\"}", reply, sizeof reply, emit, 0) == -1,
+           "ui.reload rejects unknown scope");
+    expect(pex_ui_tab_reload_op("{\"path\":\"../secret\"}", reply, sizeof reply, emit, 0) == -1,
+           "ui.reload rejects .. in path");
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

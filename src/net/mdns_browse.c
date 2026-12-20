@@ -13,6 +13,10 @@
 #include <strings.h>
 
 #include "api/api.h"
+#include "config/config.h"
+#if CONFIG_NET_HTTP_SERVER
+#include "net/peer_fwd.h"
+#endif
 #include "lwip/apps/mdns.h"
 #include "lwip/ip_addr.h"
 #include "lwip/netif.h"
@@ -22,6 +26,7 @@
 #define PEERS 8
 #define ADDRS 4
 #define DROP_MS 15000u
+#define MDNS_PEERS_PATH "cfg/peers.json"
 
 typedef struct {
     bool used;
@@ -48,6 +53,8 @@ static bool req_on;
 static int rot;
 static uint32_t next_ms;
 static bool flushing;
+static bool browse_enabled = true;
+static bool browse_dirty;
 
 static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
@@ -262,7 +269,7 @@ static void note_addr(peer_t *s, const char *ip) {
 static void on_answer(struct mdns_answer *ans, const char *varpart, int varlen, int flags, void *arg) {
     (void)flags;
     (void)arg;
-    if (!ans || !varpart || varlen < 0) return;
+    if (!browse_enabled || !ans || !varpart || varlen < 0) return;
     char owner[64];
     label0(ans->info.domain.name, ans->info.domain.length, owner, sizeof owner);
     if (ans->ttl == 0) {
@@ -332,18 +339,85 @@ static void search_next(void) {
         req_on = true;
 }
 
-void mdns_browse_poll(void) {
-    uint32_t now = now_ms();
+static bool parse_peers_json(const char *json, bool *out) {
+    const char *p = strstr(json, "\"peers\"");
+    if (!p) { return false; }
+    p += 7;
+    while (*p && *p != ':') { p++; }
+    if (*p != ':') { return false; }
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
+    if (strncmp(p, "true", 4) == 0) { *out = true; return true; }
+    if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
+    return false;
+}
+
+void mdns_browse_init(void) {
+    char buf[64];
+    bool en = true;
+    if (cfg_file_read(MDNS_PEERS_PATH, buf, sizeof buf) && parse_peers_json(buf, &en)) {
+        browse_enabled = en;
+        printf("mdns: peers %s from %s\n", browse_enabled ? "on" : "off", MDNS_PEERS_PATH);
+    }
+}
+
+bool mdns_browse_enabled(void) { return browse_enabled; }
+
+static void browse_step(uint32_t now) {
     peers_flush(now);
-    if (next_ms && (int32_t)(now - next_ms) < 0) return;
+    if (!browse_enabled) { return; }
+    if (next_ms && (int32_t)(now - next_ms) < 0) { return; }
     next_ms = now + 2000;
     search_next();
 }
 
-void mdns_browse_kick(void) { next_ms = 0; mdns_browse_poll(); }
+void mdns_browse_set_enabled(bool on) {
+    if (browse_enabled == on) { return; }
+    browse_enabled = on;
+    browse_dirty = true;
+    next_ms = 0;
+    if (!on) {
+        if (req_on) {
+            mdns_search_stop(req_id);
+            req_on = false;
+        }
+        for (int i = 0; i < PEERS; i++) {
+            if (peers[i].told) {
+                peers[i].down_pending = true;
+                peers[i].used = false;
+            } else {
+                memset(&peers[i], 0, sizeof peers[i]);
+            }
+        }
+        peers_flush(now_ms());
+#if CONFIG_NET_HTTP_SERVER
+        peer_fwd_close_all();
+#endif
+    } else {
+        browse_step(now_ms());
+    }
+}
+
+void mdns_browse_poll(void) {
+    if (browse_dirty) {
+        char body[32];
+        snprintf(body, sizeof body, "{\"peers\":%s}", browse_enabled ? "true" : "false");
+        if (cfg_file_write(MDNS_PEERS_PATH, body)) {
+            browse_dirty = false;
+            printf("mdns: peers %s stored\n", browse_enabled ? "on" : "off");
+        }
+    }
+    browse_step(now_ms());
+}
+
+void mdns_browse_kick(void) {
+    if (!browse_enabled) { return; }
+    next_ms = 0;
+    browse_step(now_ms());
+}
 
 bool mdns_peer_endpoint(const char *name, char *ip, size_t ip_cap, uint16_t *port) {
-    if (!name || !name[0] || !ip || ip_cap < 8) return false;
+    if (!browse_enabled || !name || !name[0] || !ip || ip_cap < 8) return false;
     peers_flush(now_ms());
     for (int i = 0; i < PEERS; i++) {
         peer_t *s = &peers[i];
@@ -394,7 +468,7 @@ static void fill_view(const peer_t *s, mdns_peer_view_t *out) {
 }
 
 bool mdns_peer_at(int index, mdns_peer_view_t *out) {
-    if (!out || index < 0) { return false; }
+    if (!browse_enabled || !out || index < 0) { return false; }
     peers_flush(now_ms());
     int n = 0;
     for (int i = 0; i < PEERS; i++) {
@@ -439,6 +513,7 @@ static size_t write_peer(char *dst, size_t cap, const peer_t *s, const char *eve
 
 size_t mdns_peer_one_json(const char *name, char *dst, size_t cap) {
     if (!dst || cap < 8) { return 0; }
+    if (!browse_enabled) { dst[0] = 0; return 0; }
     peers_flush(now_ms());
     peer_t *s = live_named(name);
     if (!s) { dst[0] = 0; return 0; }
@@ -448,8 +523,11 @@ size_t mdns_peer_one_json(const char *name, char *dst, size_t cap) {
 }
 
 size_t mdns_peers_json(char *dst, size_t cap) {
+    if (!browse_enabled) {
+        return (size_t)snprintf(dst, cap, "{\"enabled\":false,\"peers\":[]}");
+    }
     peers_flush(now_ms());
-    size_t n = (size_t)snprintf(dst, cap, "{\"peers\":[");
+    size_t n = (size_t)snprintf(dst, cap, "{\"enabled\":true,\"peers\":[");
     bool first = true;
     for (int i = 0; i < PEERS; i++) {
         peer_t *s = &peers[i];

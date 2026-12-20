@@ -125,17 +125,28 @@ def _local_ips():
 class Browser:
     def __init__(self):
         self.peers = {}
+        self.enabled = True
         self.lock = threading.Lock()
         self._kick = threading.Event()
         self._stop = threading.Event()
         self.sock = None
+
+    def set_enabled(self, on):
+        on = bool(on)
+        with self.lock:
+            self.enabled = on
+            if not on:
+                self.peers.clear()
+        if on:
+            self._kick.set()
 
     def start(self):
         t = threading.Thread(target=self._run, name="mdns", daemon=True)
         t.start()
 
     def kick(self):
-        self._kick.set()
+        if self.enabled:
+            self._kick.set()
 
     def stop(self):
         self._stop.set()
@@ -149,10 +160,12 @@ class Browser:
 
     def lookup(self, name):
         """(display_name, ip, port) or None. Names are case-insensitive."""
-        if not name:
+        if not name or not self.enabled:
             return None
         now = time.monotonic()
         with self.lock:
+            if not self.enabled:
+                return None
             p = self.peers.get(name.lower())
             if not p or now - p["seen"] > DROP_S or not p.get("ip"):
                 return None
@@ -169,6 +182,8 @@ class Browser:
         local = _local_ips()
         out = []
         with self.lock:
+            if not self.enabled:
+                return {"enabled": False, "peers": []}
             dead = []
             for key, p in self.peers.items():
                 age = now - p["seen"]
@@ -187,7 +202,7 @@ class Browser:
             for key in dead:
                 del self.peers[key]
         out.sort(key=lambda p: p["name"].lower())
-        return {"peers": out}
+        return {"enabled": True, "peers": out}
 
     def _note(self, name, **fields):
         if not name:
@@ -248,13 +263,15 @@ class Browser:
         next_q = 0.0
         while not self._stop.is_set():
             now = time.monotonic()
-            if self._kick.is_set() or now >= next_q:
+            if self.enabled and (self._kick.is_set() or now >= next_q):
                 self._kick.clear()
                 try:
                     sock.sendto(query, (MCAST, MDNS_PORT))
                 except OSError:
                     pass
                 next_q = now + 2.0
+            elif not self.enabled:
+                self._kick.clear()
             try:
                 r, _, _ = select.select([sock], [], [], 0.5)
             except OSError:
@@ -265,4 +282,5 @@ class Browser:
                 pkt, _addr = sock.recvfrom(1500)
             except OSError:
                 continue
-            self._ingest(pkt)
+            if self.enabled:
+                self._ingest(pkt)

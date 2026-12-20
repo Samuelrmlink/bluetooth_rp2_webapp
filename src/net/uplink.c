@@ -15,6 +15,7 @@
  * alone would take to notice.
  */
 #include "net/uplink.h"
+#include "util/crashlog.h"
 
 #if CONFIG_NET_UPLINK
 
@@ -203,6 +204,13 @@ static void switch_to(int i, const char *why) {
     wg_set_uplink(i >= 0 ? cands[i].nif : NULL);
     printf("uplink: %s -> %s (%s)\n", last_from[0] ? last_from : "none",
            last_to[0] ? last_to : "none", last_reason);
+    if (was >= 0 && strcmp(last_reason, "manual") != 0) {
+        char detail[CRASHLOG_DETAIL_MAX];
+        snprintf(detail, sizeof detail, "%s -> %s (%s)",
+                 last_from[0] ? last_from : "none",
+                 last_to[0] ? last_to : "none", last_reason);
+        crashlog_record(CRASHLOG_CAT_WG, i < 0 ? "uplink_lost" : "uplink_failover", detail);
+    }
     emit();
 }
 

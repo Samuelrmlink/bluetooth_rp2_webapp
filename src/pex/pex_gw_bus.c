@@ -78,7 +78,12 @@ int pex_bus_call(const char *op, const char *params_json, char *reply, size_t ca
     for (int i = 0; i < BUS_OPS; i++) {
         if (s_ops[i].fn && strcmp(s_ops[i].name, op) == 0) { o = &s_ops[i]; break; }
     }
-    if (!o) { return PEX_ENOENT; }
+    if (!o) {
+        if (strcmp(op, "ui.reload") == 0) {
+            return pex_gw_ui_reload_call(params_json, reply, cap);
+        }
+        return PEX_ENOENT;
+    }
     if (o->mod == pex_self()) { return PEX_EINVAL; }
     const char *p = (params_json && *params_json) ? params_json : "{}";
     reply[0] = 0;

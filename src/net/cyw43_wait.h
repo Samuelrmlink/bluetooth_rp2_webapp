@@ -19,6 +19,10 @@ uint32_t cyw43_wait_max_asked_us(void);  /* the timeout it was given */
 uint32_t cyw43_wait_usb_max_us(void);    /* longest tud_task() from inside */
 uint64_t cyw43_wait_total_us(void);
 uint32_t cyw43_wait_calls(void);
+uint32_t cyw43_wait_overruns(void);
+uint32_t cyw43_wait_last_overrun_us(void);
+uint32_t cyw43_wait_last_overrun_asked_us(void);
+uint32_t cyw43_wait_last_overrun_at_ms(void);
 void     cyw43_wait_reset_stats(void);
 
 #else
@@ -29,6 +33,10 @@ static inline uint32_t cyw43_wait_max_asked_us(void) { return 0; }
 static inline uint32_t cyw43_wait_usb_max_us(void) { return 0; }
 static inline uint64_t cyw43_wait_total_us(void) { return 0; }
 static inline uint32_t cyw43_wait_calls(void) { return 0; }
+static inline uint32_t cyw43_wait_overruns(void) { return 0; }
+static inline uint32_t cyw43_wait_last_overrun_us(void) { return 0; }
+static inline uint32_t cyw43_wait_last_overrun_asked_us(void) { return 0; }
+static inline uint32_t cyw43_wait_last_overrun_at_ms(void) { return 0; }
 static inline void cyw43_wait_reset_stats(void) {}
 
 #endif

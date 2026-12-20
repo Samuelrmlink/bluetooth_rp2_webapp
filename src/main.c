@@ -37,11 +37,15 @@
 #include "net/http.h"
 #include "net/peer_fwd.h"
 #include "net/usb_ncm.h"
+#include "net/serial_link.h"
+#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
 #include "tusb.h"
+#endif
 #include "net/mdns.h"
 #include "net/net_log.h"
 #include "net/ping.h"
 #include "api/ops.h"
+#include "util/crashlog.h"
 #include "util/crumb.h"
 #include "util/stackmark.h"
 #include "launch.h"
@@ -66,9 +70,9 @@
 #include "net/sntp_time.h"
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"
+#endif
 #if CONFIG_OTA || CONFIG_OTA_RP2040
 #include "ota/smp.h"
-#endif
 #endif
 #if CONFIG_BT_LE
 #include "bt/bt.h"
@@ -96,7 +100,7 @@ bool boot_after_watchdog;
 bool btgw_usb_started;
 
 void btgw_boot_service(void) {
-#if CONFIG_NET_USB_NCM
+#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
     if (btgw_usb_started) {
         tud_task();
     }
@@ -141,11 +145,13 @@ int main(void) {
         printf("main: REBOOTED BY WATCHDOG -- the previous boot's loop stopped running\n");
     }
 
-#if CONFIG_NET_USB_NCM
+#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
     /* Before LittleFS and the radio. Those two run with the watchdog already
      * armed, and USB used to start only after both. A reset in that window
      * never enables the pull-up, so a plugged-in board looks absent. */
+#if CONFIG_NET_USB_NCM
     usb_ncm_ensure_mac();
+#endif
     tud_init(0);
     btgw_usb_started = true;
     /* Let the host finish enumeration before the filesystem erase stalls
@@ -168,6 +174,15 @@ int main(void) {
          * come up from the restored cfg/. Does nothing on a migrated one. */
         fs_migrate_boot();
         cfg_load();
+    }
+    crashlog_init();
+    if (crumb_prev_was_fault()) {
+        crashlog_record(CRASHLOG_CAT_FAULT, "hardfault", "HardFault on previous boot");
+    } else if (boot_after_watchdog && !launch_was_requested()) {
+        crashlog_record(CRASHLOG_CAT_FAULT, "watchdog_reboot", "Unsolicited watchdog reboot");
+    }
+    if (launch_safe_mode()) {
+        crashlog_record(CRASHLOG_CAT_FAULT, "safe_mode", "Entered safe mode after repeated reset");
     }
     psram_init();
 #if defined(BTGW_ROLE_CON) && !defined(BTGW_ROLE_NET)
@@ -270,6 +285,7 @@ int main(void) {
      * try-before-you-buy gate inside ota_tick() counts loop passes from here. */
     ota_init();
 #endif
+    serial_link_init();
 #if CONFIG_NET_HTTP_SERVER
     printf("http: listening on :80  (ws at /ws)\n");
 #endif
@@ -312,12 +328,15 @@ int main(void) {
             for (;;) { __asm volatile("wfi"); }
 #endif
         }
-#if CONFIG_NET_USB_NCM
+#if CONFIG_NET_USB_NCM || CONFIG_SERIAL_USB_CDC
         crumb(CRUMB_LOOP_USB);
         tud_task();
+#endif
+#if CONFIG_NET_USB_NCM
         usb_ncm_poll();
         usb_ncm_recover_tick();
 #endif
+        serial_link_poll();
 #if CONFIG_SPI_BUS
         /* SPI completions: callbacks run here, in the loop, never in the
          * DMA IRQ -- and never from cyw43_wait.c, which pumps USB only. */
@@ -427,6 +446,7 @@ int main(void) {
         mdns_browse_poll();
 #endif
         net_log_poll();
+        crashlog_poll();
         ping_tick();
         crumb(CRUMB_LOOP_END);
 
@@ -445,8 +465,16 @@ int main(void) {
          */
         uint32_t pass_end = to_ms_since_boot(get_absolute_time());
         if (last_pass_ms && (uint32_t)(pass_end - last_pass_ms) > LOOP_STALL_MS) {
+            uint32_t stall_ms = pass_end - last_pass_ms;
             printf("main: loop stalled %lu ms -- USB was not serviced\n",
-                   (unsigned long)(pass_end - last_pass_ms));
+                   (unsigned long)stall_ms);
+            /* Only persist severe stalls (>= 1 s) so routine ~350 ms BT fw
+             * boot downloads do not create a crash report on every boot. */
+            if (stall_ms >= 1000u) {
+                char detail[CRASHLOG_DETAIL_MAX];
+                snprintf(detail, sizeof detail, "stall=%lums", (unsigned long)stall_ms);
+                crashlog_record(CRASHLOG_CAT_RADIO, "loop_stall", detail);
+            }
         }
         last_pass_ms = pass_end;
     }

@@ -65,6 +65,17 @@ export async function gzipText(text) {
   return new Response(stream).blob();
 }
 
+export function isGzipBytes(bytes) {
+  return bytes instanceof Uint8Array && bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+// gzip bytes -> Uint8Array of decompressed bytes (for BLE / WS / raw HTTP downloads).
+export async function gunzipBytes(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
 // gzip bytes -> text (for anything that holds the stored bytes, such as a
 // file taken out of a tar archive).
 export async function gunzipText(bytes) {

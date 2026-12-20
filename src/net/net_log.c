@@ -20,6 +20,7 @@
 
 static char ring[RING];
 static uint16_t head, tail;
+static uint32_t total_written;
 static uint32_t dropped, drop_noted, drop_note_ms;
 
 static uint32_t now_ms(void) {
@@ -45,6 +46,32 @@ static void ring_push(const char *s, int n) {
         ring[head] = s[i];
         head = (uint16_t)((head + 1) & (RING - 1));
     }
+    total_written += (uint32_t)n;
+}
+
+size_t net_log_recent(char *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    uint32_t avail = total_written < RING ? total_written : (uint32_t)RING;
+    size_t want = avail < (uint32_t)(cap - 1) ? (size_t)avail : (cap - 1);
+    if (want == 0) {
+        dst[0] = 0;
+        return 0;
+    }
+    uint16_t start = (uint16_t)((head - (uint16_t)want) & (RING - 1));
+    for (size_t i = 0; i < want; i++) {
+        dst[i] = ring[(start + i) & (RING - 1)];
+    }
+    dst[want] = 0;
+    /* If we sliced mid-line from a fuller ring, skip the leading partial line. */
+    if (avail > want) {
+        char *nl = strchr(dst, '\n');
+        if (nl && nl[1]) {
+            size_t skip = (size_t)(nl - dst) + 1;
+            want -= skip;
+            memmove(dst, nl + 1, want + 1);
+        }
+    }
+    return want;
 }
 
 static void ring_copy(uint8_t *dst, uint16_t n) {

@@ -93,5 +93,7 @@ void pex_gw_pio_stop(pex_mod_t *m);   /* abort this module's DMA; keep the claim
 void pex_gw_pio_poll(void);
 void pex_gw_gpio_unload(pex_mod_t *m);
 void pex_gw_ui_release(pex_mod_t *m);
+void pex_gw_ui_notify_path(const char *path, const char *reason);
+int  pex_gw_ui_reload_call(const char *params_json, char *reply, size_t cap);
 
 #endif

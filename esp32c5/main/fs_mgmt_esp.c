@@ -2,8 +2,8 @@
  * MCUmgr fs group (8) over LittleFS on ESP32-C5 / ESP32-C6.
  *
  * Implements standard MCUmgr file management commands (download, upload,
- * status, sha256/crc32 hash, supported, close) plus directory list (ID 5)
- * and delete (ID 6).
+ * status, sha256/crc32 hash, supported, close) plus directory list (ID 5),
+ * delete (ID 6), mkdir (ID 7), and rename (ID 8).
  *
  * Delta uploads: if an uploaded file begins with the "BTGD" magic, the server
  * verifies base_sha256 against the existing file at `name`, reconstructs the
@@ -17,6 +17,7 @@
 #include "ota/crc32.h"
 #include "crypto/sha256.h"
 #include "fs_lfs.h"
+#include "pex_esp_groups.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -69,9 +70,9 @@ static bool valid_rel_path(const char *p) {
     return true;
 }
 
-static bool map_name(const smp_req_t *req, char *out, size_t cap, bool allow_root) {
+static bool map_path_key(const smp_req_t *req, const char *key, char *out, size_t cap, bool allow_root) {
     char raw[FS_PATH_MAX + 16];
-    if (!cbor_get_tstr(req->payload, req->plen, "name", raw, sizeof raw)) {
+    if (!cbor_get_tstr(req->payload, req->plen, key, raw, sizeof raw)) {
         if (allow_root) { out[0] = 0; return true; }
         return false;
     }
@@ -90,6 +91,10 @@ static bool map_name(const smp_req_t *req, char *out, size_t cap, bool allow_roo
     memcpy(out, p, n);
     out[n] = 0;
     return valid_rel_path(out);
+}
+
+static bool map_name(const smp_req_t *req, char *out, size_t cap, bool allow_root) {
+    return map_path_key(req, "name", out, cap, allow_root);
 }
 
 static void abort_write(void) {
@@ -154,8 +159,9 @@ static int map_fs_delta_err(int rc) {
 static int h_download(const smp_req_t *req, cbor_enc_t *e) {
     char name[FS_PATH_MAX + 1];
     if (!map_name(req, name, sizeof name, false)) return SMP_GERR(FS_ERR_INVALID_NAME);
-    uint64_t off = 0;
+    uint64_t off = 0, lim = 0;
     cbor_get_uint(req->payload, req->plen, "off", &off);
+    cbor_get_uint(req->payload, req->plen, "max", &lim);
     if (fs_is_dir(name)) return SMP_GERR(FS_ERR_IS_DIRECTORY);
     uint32_t size = 0;
     fs_rd_t *r = fs_open_read(name, &size);
@@ -164,6 +170,7 @@ static int h_download(const smp_req_t *req, cbor_enc_t *e) {
     static uint8_t buf[DL_CHUNK];
     uint32_t rem = size - (uint32_t)off;
     uint32_t want = rem > sizeof buf ? sizeof buf : rem;
+    if (lim > 0 && lim < want) want = (uint32_t)lim;
     int got = 0;
     if (want > 0) {
         got = fs_pread(r, (uint32_t)off, buf, want);
@@ -172,7 +179,16 @@ static int h_download(const smp_req_t *req, cbor_enc_t *e) {
     fs_close_read(r);
     cbor_kv_uint(e, "off", off);
     cbor_kv_bstr(e, "data", buf, (size_t)got);
-    if (off == 0) cbor_kv_uint(e, "len", size);
+    if (off == 0) {
+        cbor_kv_uint(e, "len", size);
+        size_t nlen = strlen(name);
+        if (nlen > 3 && name[nlen - 3] == '.' &&
+            (name[nlen - 2] == 'g' || name[nlen - 2] == 'G') &&
+            (name[nlen - 1] == 'z' || name[nlen - 1] == 'Z') &&
+            got >= 2 && buf[0] == 0x1fu && buf[1] == 0x8bu) {
+            cbor_kv_tstr(e, "enc", "gzip");
+        }
+    }
     return 0;
 }
 
@@ -273,11 +289,13 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
             ESP_LOGI(TAG, "delta updated %s (%u B delta -> %u B file)",
                      wr.name, (unsigned)wr.expected, (unsigned)wr.dec.hdr.new_len);
             wr.active = false;
+            pex_esp_ui_notify_path(wr.name, "write");
         } else {
             int wc = wr.w ? fs_close_write(wr.w, false) : 0;
             wr.w = NULL;
             wr.active = false;
             if (wc != 0) { fs_delete(wr.name); return SMP_GERR(FS_ERR_WRITE_FAILED); }
+            pex_esp_ui_notify_path(wr.name, "write");
         }
     }
     cbor_kv_uint(e, "off", wr.off);
@@ -360,6 +378,7 @@ typedef struct {
     uint32_t skip;
     uint32_t seen;
     uint32_t emitted;
+    size_t cap_lim;
     bool more;
 } list_ctx_t;
 
@@ -367,8 +386,8 @@ static void list_cb(const char *name, bool is_dir, size_t size, void *v) {
     list_ctx_t *c = v;
     if (c->seen < c->skip) { c->seen++; return; }
     c->seen++;
-    /* Keep response comfortably below SMP_BUF (1600). */
-    if (c->e->len + strlen(name) + 48 > c->e->cap - 64) {
+    /* Keep response comfortably below SMP_BUF (1600) or caller's max cap. */
+    if (c->e->len + strlen(name) + 48 > c->cap_lim) {
         c->more = true;
         return;
     }
@@ -384,9 +403,12 @@ static int h_list(const smp_req_t *req, cbor_enc_t *e) {
     char dir[FS_PATH_MAX + 1];
     if (!map_name(req, dir, sizeof dir, true)) return SMP_GERR(FS_ERR_INVALID_NAME);
     if (dir[0] && !fs_is_dir(dir)) return SMP_GERR(FS_ERR_NOT_FOUND);
-    uint64_t off = 0;
+    uint64_t off = 0, lim = 0;
     cbor_get_uint(req->payload, req->plen, "off", &off);
-    list_ctx_t ctx = { .e = e, .skip = (uint32_t)off };
+    cbor_get_uint(req->payload, req->plen, "max", &lim);
+    size_t cap_lim = e->cap > 64 ? e->cap - 64 : e->cap;
+    if (lim >= 64 && lim < cap_lim) cap_lim = (size_t)lim;
+    list_ctx_t ctx = { .e = e, .skip = (uint32_t)off, .cap_lim = cap_lim };
     cbor_tstr(e, "files");
     cbor_array_open(e);
     if (fs_list_dir(dir, list_cb, &ctx) < 0) return SMP_GERR(FS_ERR_NOT_FOUND);
@@ -406,6 +428,33 @@ static int h_delete(const smp_req_t *req, cbor_enc_t *e) {
     return 0;
 }
 
+/* Extension ID 7 (write): create directory and its parents. */
+static int h_mkdir(const smp_req_t *req, cbor_enc_t *e) {
+    (void)e;
+    char name[FS_PATH_MAX + 1];
+    if (!map_name(req, name, sizeof name, false)) return SMP_GERR(FS_ERR_INVALID_NAME);
+    int rc = fs_mkdir_p(name);
+    if (rc != 0 || !fs_is_dir(name)) return SMP_GERR(FS_ERR_WRITE_FAILED);
+    return 0;
+}
+
+/* Extension ID 8 (write): rename file or directory. */
+static int h_rename(const smp_req_t *req, cbor_enc_t *e) {
+    (void)e;
+    char from[FS_PATH_MAX + 1], to[FS_PATH_MAX + 1];
+    if (!map_path_key(req, "from", from, sizeof from, false) ||
+        !map_path_key(req, "to", to, sizeof to, false)) {
+        return SMP_GERR(FS_ERR_INVALID_NAME);
+    }
+    if (!fs_stat(from, NULL) && !fs_is_dir(from)) {
+        return SMP_GERR(FS_ERR_NOT_FOUND);
+    }
+    int rc = fs_rename(from, to);
+    if (rc != 0) return SMP_GERR(FS_ERR_WRITE_FAILED);
+    pex_esp_ui_notify_path(to, "rename");
+    return 0;
+}
+
 void smp_fs_tick(uint32_t now) {
     if (wr.active && (uint32_t)(now - wr.last_ms) > FS_IDLE_CLOSE_MS) {
         ESP_LOGW(TAG, "upload of %s abandoned at %u bytes", wr.name, (unsigned)wr.off);
@@ -422,5 +471,7 @@ const smp_cmd_t smp_fs_cmds[] = {
     { SMP_GROUP_FS, 4, true,  h_close },
     { SMP_GROUP_FS, 5, false, h_list },
     { SMP_GROUP_FS, 6, true,  h_delete },
+    { SMP_GROUP_FS, 7, true,  h_mkdir },
+    { SMP_GROUP_FS, 8, true,  h_rename },
     { 0, 0, false, NULL },
 };

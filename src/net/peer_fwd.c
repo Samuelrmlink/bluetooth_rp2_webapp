@@ -7,10 +7,11 @@
  * no `node`. Replies come back on that same socket; this board puts `node`
  * back and restores the browser's id. Events are broadcast the same way.
  *
- * A dial that is not up in 300 ms is aborted. The pcb is stored before SYN
+ * A dial that is not up in 2500 ms is aborted. The pcb is stored before SYN
  * is sent, and received bytes are copied out of the pbuf before it is
- * freed. Two peers, eight calls in flight. This is not the /ws/peer byte
- * bridge, and it does not use that bridge's slots.
+ * freed. Two active peer sockets (with LRU eviction of idle slots), eight calls
+ * in flight. This is not the /ws/peer byte bridge, and it does not use that
+ * bridge's slots.
  */
 #include "net/peer_fwd.h"
 
@@ -29,9 +30,9 @@
 
 #define NFWD 2
 #define NMAP 8
-#define DIAL_MS 300
-#define RX 1280
-#define PEND 1024
+#define DIAL_MS 2500
+#define RX 2048
+#define PEND 1600
 #define HDR 240
 
 enum { ST_SYN = 1, ST_HS = 2, ST_UP = 3 };
@@ -45,6 +46,7 @@ typedef struct {
     uint16_t port;
     struct tcp_pcb *pcb;
     uint32_t t0;
+    uint32_t last_used;
     char hdr[HDR];
     uint16_t hdr_len;
     uint8_t ph[8];
@@ -58,6 +60,8 @@ typedef struct {
     bool pend_on;
     void *pend_conn;
     uint32_t pend_epoch;
+    api_reply_fn pend_reply;
+    void *pend_ctx;
     long pend_browser;
     uint16_t pend_peer;
     char pend[PEND];
@@ -68,6 +72,8 @@ typedef struct {
     uint8_t slot;
     void *conn;
     uint32_t epoch;
+    api_reply_fn reply;
+    void *ctx;
     long browser_id;
     uint16_t peer_id;
 } map_t;
@@ -80,14 +86,18 @@ static uint32_t mono_ms(void) {
     return to_ms_since_boot(get_absolute_time());
 }
 
-static void reply_code(void *conn, uint32_t epoch, const char *node, long id,
-                       const char *code, const char *msg) {
+static void reply_code(void *conn, uint32_t epoch, api_reply_fn reply, void *ctx,
+                       const char *node, long id, const char *code, const char *msg) {
     static char line[320];
-    if (!http_conn_live(conn, epoch)) return;
+    if (!reply && !http_conn_live(conn, epoch)) return;
     snprintf(line, sizeof line,
              "{\"node\":\"%s\",\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
              node ? node : "", id, code, msg);
-    http_send_line(conn, line);
+    if (reply) {
+        reply(line, ctx);
+    } else {
+        http_send_line(conn, line);
+    }
 }
 
 static int id_in_use(uint16_t id) {
@@ -98,7 +108,8 @@ static int id_in_use(uint16_t id) {
     return 0;
 }
 
-static map_t *map_add(int si, void *conn, uint32_t epoch, long browser_id) {
+static map_t *map_add(int si, void *conn, uint32_t epoch,
+                      api_reply_fn reply, void *ctx, long browser_id) {
     int i, guard;
     uint16_t id = 0;
     map_t *m = NULL;
@@ -116,6 +127,8 @@ static map_t *map_add(int si, void *conn, uint32_t epoch, long browser_id) {
     m->slot = (uint8_t)si;
     m->conn = conn;
     m->epoch = epoch;
+    m->reply = reply;
+    m->ctx = ctx;
     m->browser_id = browser_id;
     m->peer_id = id;
     return m;
@@ -141,8 +154,13 @@ static void fail_waiters(int si, const char *name, const char *why) {
     for (i = 0; i < NMAP; i++) {
         map_t *m = &maps[i];
         if (!m->used || m->slot != si) continue;
-        reply_code(m->conn, m->epoch, name, m->browser_id, "peer_connect", why);
+        void *conn = m->conn;
+        uint32_t epoch = m->epoch;
+        api_reply_fn reply = m->reply;
+        void *ctx = m->ctx;
+        long bid = m->browser_id;
         m->used = false;
+        reply_code(conn, epoch, reply, ctx, name, bid, "peer_connect", why);
     }
 }
 
@@ -187,6 +205,7 @@ static int write_masked(slot_t *s, const char *line) {
     if (!n) return 0;
     if (tcp_write(s->pcb, frame, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK) return 0;
     tcp_output(s->pcb);
+    s->last_used = mono_ms();
     return 1;
 }
 
@@ -204,17 +223,27 @@ static void deliver(slot_t *s) {
     kind = peer_msg_kind(s->pay, &peer_id);
     if (kind == 2) {
         if (peer_msg_tag(s->pay, s->name, 0, 0, tagged, sizeof tagged) < 0) return;
-        http_broadcast_line(tagged);
+        api_emit_raw(tagged);
         return;
     }
     if (kind != 1) return;
     m = map_find((int)(s - slots), (uint16_t)peer_id);
     if (!m) return;
-    if (peer_msg_tag(s->pay, s->name, m->browser_id, 1, tagged, sizeof tagged) > 0 &&
-        http_conn_live(m->conn, m->epoch)) {
-        http_send_line(m->conn, tagged);
+    {
+        void *conn = m->conn;
+        uint32_t epoch = m->epoch;
+        api_reply_fn reply = m->reply;
+        void *ctx = m->ctx;
+        long bid = m->browser_id;
+        m->used = false;
+        if (peer_msg_tag(s->pay, s->name, bid, 1, tagged, sizeof tagged) > 0) {
+            if (reply) {
+                reply(tagged, ctx);
+            } else if (http_conn_live(conn, epoch)) {
+                http_send_line(conn, tagged);
+            }
+        }
     }
-    m->used = false;
 }
 
 static void frame_done(slot_t *s) {
@@ -264,9 +293,9 @@ static void send_pending(slot_t *s) {
     if (!s->pend_on) return;
     if (!write_masked(s, s->pend)) {
         map_t *m = map_find((int)(s - slots), s->pend_peer);
-        reply_code(s->pend_conn, s->pend_epoch, s->name, s->pend_browser,
-                   "busy", "telemetry has the link");
         if (m) m->used = false;
+        reply_code(s->pend_conn, s->pend_epoch, s->pend_reply, s->pend_ctx,
+                   s->name, s->pend_browser, "busy", "telemetry has the link");
     }
     s->pend_on = false;
 }
@@ -281,6 +310,7 @@ static void take_bytes(slot_t *s, const uint8_t *d, size_t n) {
             if (s->hdr_len >= 4 && memcmp(s->hdr + s->hdr_len - 4, "\r\n\r\n", 4) == 0) {
                 if (!strstr(s->hdr, " 101 ")) { s->bad = 1; return; }
                 s->state = ST_UP;
+                s->last_used = mono_ms();
                 s->hdr_len = 0;
                 send_pending(s);
             }
@@ -298,6 +328,7 @@ static err_t on_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
         return ERR_OK;
     }
     if (!p) return close_out(s, tpcb, "connection failed");
+    s->last_used = mono_ms();
     for (q = p; q && !s->bad; q = q->next) {
         take_bytes(s, (const uint8_t *)q->payload, q->len);
     }
@@ -356,10 +387,37 @@ static slot_t *find_name(const char *name) {
     return NULL;
 }
 
+static bool slot_has_inflight(int si) {
+    int i;
+    for (i = 0; i < NMAP; i++) {
+        if (maps[i].used && maps[i].slot == si) return true;
+    }
+    return false;
+}
+
 static slot_t *alloc_slot(void) {
     int i;
     for (i = 0; i < NFWD; i++) {
         if (!slots[i].used) return &slots[i];
+    }
+    /* Evict the least-recently-used ST_UP slot with zero in-flight requests so
+     * a 2-slot board can talk to 3+ LAN peers without returning "no free peer
+     * socket". */
+    slot_t *victim = NULL;
+    uint32_t now = mono_ms();
+    uint32_t oldest_age = 0;
+    for (i = 0; i < NFWD; i++) {
+        slot_t *s = &slots[i];
+        if (s->state != ST_UP || s->pend_on || slot_has_inflight(i)) continue;
+        uint32_t age = now - s->last_used;
+        if (!victim || age > oldest_age) {
+            victim = s;
+            oldest_age = age;
+        }
+    }
+    if (victim) {
+        close_out(victim, NULL, "evicted (LRU)");
+        return victim;
     }
     return NULL;
 }
@@ -376,6 +434,7 @@ static int dial(slot_t *s) {
     tcp_poll(pcb, on_poll, 1);
     s->pcb = pcb;
     s->t0 = mono_ms();
+    s->last_used = s->t0;
     s->state = ST_SYN;
     if (tcp_connect(pcb, &addr, s->port, on_connected) != ERR_OK) {
         s->pcb = NULL;
@@ -389,25 +448,37 @@ static int dial(slot_t *s) {
 static void queue_or_send(slot_t *s, map_t *m, const char *fwd) {
     if (s->state == ST_UP) {
         if (!write_masked(s, fwd)) {
-            reply_code(m->conn, m->epoch, s->name, m->browser_id, "busy", "telemetry has the link");
+            void *conn = m->conn;
+            uint32_t epoch = m->epoch;
+            api_reply_fn reply = m->reply;
+            void *ctx = m->ctx;
+            long bid = m->browser_id;
             m->used = false;
+            reply_code(conn, epoch, reply, ctx, s->name, bid, "busy", "telemetry has the link");
         }
         return;
     }
     if (s->pend_on) {
-        reply_code(m->conn, m->epoch, s->name, m->browser_id, "busy", "peer is connecting");
+        void *conn = m->conn;
+        uint32_t epoch = m->epoch;
+        api_reply_fn reply = m->reply;
+        void *ctx = m->ctx;
+        long bid = m->browser_id;
         m->used = false;
+        reply_code(conn, epoch, reply, ctx, s->name, bid, "busy", "peer is connecting");
         return;
     }
     snprintf(s->pend, sizeof s->pend, "%s", fwd);
     s->pend_on = true;
     s->pend_conn = m->conn;
     s->pend_epoch = m->epoch;
+    s->pend_reply = m->reply;
+    s->pend_ctx = m->ctx;
     s->pend_browser = m->browser_id;
     s->pend_peer = m->peer_id;
 }
 
-bool peer_fwd_handle(const char *text, void *conn) {
+static bool handle_common(const char *text, void *conn, api_reply_fn reply, void *ctx) {
     char name[64];
     char ip[16];
     static char fwd[PEND];
@@ -421,26 +492,30 @@ bool peer_fwd_handle(const char *text, void *conn) {
 
     nr = peer_msg_node(text, name, sizeof name);
     if (nr == 0) return false;
-    epoch = http_conn_epoch(conn);
+    epoch = reply ? 0u : http_conn_epoch(conn);
     if (nr < 0) {
-        reply_code(conn, epoch, "", 0, "bad_request", "bad node");
+        reply_code(conn, epoch, reply, ctx, "", 0, "bad_request", "bad node");
         return true;
     }
     if (strcasecmp(name, mdns_hostname()) == 0) return false;
     if (peer_msg_request_id(text, &browser_id) != 1) {
-        reply_code(conn, epoch, name, 0, "bad_request", "missing \"id\"");
+        reply_code(conn, epoch, reply, ctx, name, 0, "bad_request", "missing \"id\"");
+        return true;
+    }
+    if (!mdns_browse_enabled()) {
+        reply_code(conn, epoch, reply, ctx, name, browser_id, "peer_connect", "peer discovery is disabled");
         return true;
     }
     s = find_name(name);
     if (!s) {
         if (!mdns_peer_endpoint(name, ip, sizeof ip, &port)) {
             mdns_browse_kick();
-            reply_code(conn, epoch, name, browser_id, "peer_connect", "peer is not on this network");
+            reply_code(conn, epoch, reply, ctx, name, browser_id, "peer_connect", "peer is not on this network");
             return true;
         }
         s = alloc_slot();
         if (!s) {
-            reply_code(conn, epoch, name, browser_id, "peer_connect", "no free peer socket");
+            reply_code(conn, epoch, reply, ctx, name, browser_id, "peer_connect", "no free peer socket");
             return true;
         }
         memset(s, 0, sizeof *s);
@@ -449,11 +524,11 @@ bool peer_fwd_handle(const char *text, void *conn) {
         snprintf(s->ip, sizeof s->ip, "%s", ip);
         s->port = port ? port : 80;
         si = (int)(s - slots);
-        m = map_add(si, conn, epoch, browser_id);
+        m = map_add(si, conn, epoch, reply, ctx, browser_id);
         if (!m || peer_msg_forward(text, m ? m->peer_id : 0, fwd, sizeof fwd) < 0) {
             if (m) m->used = false;
             s->used = false;
-            reply_code(conn, epoch, name, browser_id, "peer_connect", "no free peer socket");
+            reply_code(conn, epoch, reply, ctx, name, browser_id, "peer_connect", "no free peer socket");
             return true;
         }
         queue_or_send(s, m, fwd);
@@ -461,15 +536,26 @@ bool peer_fwd_handle(const char *text, void *conn) {
         return true;
     }
     si = (int)(s - slots);
-    m = map_add(si, conn, epoch, browser_id);
+    m = map_add(si, conn, epoch, reply, ctx, browser_id);
     if (!m || peer_msg_forward(text, m->peer_id, fwd, sizeof fwd) < 0) {
         if (m) m->used = false;
-        reply_code(conn, epoch, name, browser_id, "peer_connect", "no free peer socket");
+        reply_code(conn, epoch, reply, ctx, name, browser_id, "peer_connect", "no free peer socket");
         return true;
     }
     queue_or_send(s, m, fwd);
     return true;
 }
+
+bool peer_fwd_handle(const char *text, void *conn) {
+    return handle_common(text, conn, NULL, NULL);
+}
+
+#if defined(CONFIG_NET_HTTP_SERVER) && CONFIG_NET_HTTP_SERVER && defined(CONFIG_NET_MDNS) && CONFIG_NET_MDNS
+bool peer_fwd_handle_cb(const char *text, api_reply_fn reply, void *ctx) {
+    if (!reply) return false;
+    return handle_common(text, NULL, reply, ctx);
+}
+#endif
 
 void peer_fwd_poll(void) {
     int i;
@@ -478,5 +564,12 @@ void peer_fwd_poll(void) {
         slot_t *s = &slots[i];
         if (!s->used || s->state == ST_UP) continue;
         if ((int32_t)(now - s->t0) >= DIAL_MS) close_out(s, NULL, "connection failed");
+    }
+}
+
+void peer_fwd_close_all(void) {
+    int i;
+    for (i = 0; i < NFWD; i++) {
+        if (slots[i].used) close_out(&slots[i], NULL, "peer discovery is disabled");
     }
 }

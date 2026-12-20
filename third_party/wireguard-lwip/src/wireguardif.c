@@ -896,6 +896,15 @@ static bool should_reset_peer(struct wireguard_peer *peer) {
 	if (peer->curr_keypair.valid && (wireguard_expired(peer->curr_keypair.keypair_millis, REJECT_AFTER_TIME * 3))) {
 		result = true;
 	}
+	// LOCAL CHANGE (btgw): should_destroy_current_keypair() invalidates
+	// curr_keypair at REJECT_AFTER_TIME, so the check above never fires once
+	// curr_keypair is gone and prev_keypair would stay valid forever (keeping
+	// wg_is_connected() stuck true). Reset once prev_keypair also passes
+	// REJECT_AFTER_TIME after curr_keypair is already invalid.
+	if (!peer->curr_keypair.valid && peer->prev_keypair.valid &&
+			wireguard_expired(peer->prev_keypair.keypair_millis, REJECT_AFTER_TIME)) {
+		result = true;
+	}
 	return result;
 }
 

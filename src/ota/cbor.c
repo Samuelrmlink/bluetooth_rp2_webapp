@@ -62,7 +62,12 @@ static size_t read_head(const uint8_t *p, size_t n, uint8_t *major, uint64_t *va
     case 25: extra = 2; break;
     case 26: extra = 4; break;
     case 27: extra = 8; break;
-    case 31: *indef = true; *val = 0; return 1;
+    case 31:
+        /* Only majors 2..5 (strings/arrays/maps) and 0xff (break) allow ai=31. */
+        if (*major < 2 || *major == 6) return 0;
+        *indef = true;
+        *val = 0;
+        return 1;
     default: return 0;
     }
     if (n < 1 + extra) return 0;
@@ -72,8 +77,11 @@ static size_t read_head(const uint8_t *p, size_t n, uint8_t *major, uint64_t *va
     return 1 + extra;
 }
 
-/* Length of the whole item at p (recursing into containers). 0 = malformed. */
-static size_t item_len(const uint8_t *p, size_t n) {
+#define CBOR_MAX_DEPTH 16
+
+/* Length of the whole item at p (recursing into containers, bounded depth). 0 = malformed. */
+static size_t item_len_d(const uint8_t *p, size_t n, int depth) {
+    if (depth > CBOR_MAX_DEPTH) return 0;
     uint8_t major; uint64_t v; bool indef;
     size_t h = read_head(p, n, &major, &v, &indef);
     if (!h) return 0;
@@ -85,7 +93,7 @@ static size_t item_len(const uint8_t *p, size_t n) {
         if (indef) {                            /* chunked string: items until break */
             size_t off = h;
             while (off < n && p[off] != 0xff) {
-                size_t l = item_len(p + off, n - off);
+                size_t l = item_len_d(p + off, n - off, depth + 1);
                 if (!l) return 0;
                 off += l;
             }
@@ -94,16 +102,25 @@ static size_t item_len(const uint8_t *p, size_t n) {
         if (v > n - h) return 0;
         return h + (size_t)v;
     case 6: {                                   /* tag: one item follows */
-        size_t l = item_len(p + h, n - h);
+        size_t l = item_len_d(p + h, n - h, depth + 1);
         return l ? h + l : 0;
     }
     case 4: case 5: {
         size_t off = h;
-        uint64_t count = indef ? UINT64_MAX : v * (major == 5 ? 2 : 1);
+        uint64_t count;
+        if (indef) {
+            count = UINT64_MAX;
+        } else {
+            /* Each array item takes >=1 byte, each map pair >=2 bytes.
+             * Guard against v*2 uint64 overflow and huge-count DoS. */
+            size_t min_per = (major == 5) ? 2u : 1u;
+            if (v > (uint64_t)((n - h) / min_per)) return 0;
+            count = v * min_per;
+        }
         for (uint64_t i = 0; i < count; i++) {
             if (off >= n) return 0;
             if (indef && p[off] == 0xff) return off + 1;
-            size_t l = item_len(p + off, n - off);
+            size_t l = item_len_d(p + off, n - off, depth + 1);
             if (!l) return 0;
             off += l;
         }
@@ -111,6 +128,10 @@ static size_t item_len(const uint8_t *p, size_t n) {
     }
     }
     return 0;
+}
+
+static size_t item_len(const uint8_t *p, size_t n) {
+    return item_len_d(p, n, 0);
 }
 
 static bool decode_val(const uint8_t *p, size_t n, cbor_val_t *out) {
@@ -146,6 +167,7 @@ bool cbor_map_find(const uint8_t *p, size_t n, const char *key, cbor_val_t *out)
     size_t off = read_head(p, n, &major, &v, &indef);
     if (!off || major != 5) return false;
     size_t klen = strlen(key);
+    if (!indef && v > (uint64_t)((n - off) / 2u)) return false;
     uint64_t pairs = indef ? UINT64_MAX : v;
     for (uint64_t i = 0; i < pairs; i++) {
         if (off >= n) return false;

@@ -30,6 +30,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
 import json
 import sys
 import time
@@ -366,10 +368,138 @@ def list_remote_swd(base: str) -> None:
     print(f"  {len(remote)} files, {total} bytes")
 
 
+async def _smp_ls_dir(od, tr, dir_rel: str) -> list[dict] | None:
+    rdir = od._norm_remote(dir_rel)
+    off = 0
+    entries: list[dict] = []
+    while True:
+        rsp = await tr.call(od.SMP_OP_READ, od.SMP_GROUP_FS, 5, {"name": rdir, "off": off})
+        err = od._smp_err(rsp)
+        if err:
+            if dir_rel and err == (od.SMP_GROUP_FS, 3):
+                return None
+            raise SystemExit(f"SMP fs ls {rdir} failed: {err}")
+        entries.extend(rsp.get("files", []))
+        if not rsp.get("more"):
+            break
+        off = int(rsp.get("next", len(entries)))
+    return entries
+
+
+async def _smp_remote_gz_files(od, tr, dir_rel: str = "") -> dict[str, int]:
+    entries = await _smp_ls_dir(od, tr, dir_rel)
+    if entries is None:
+        return {}
+    out: dict[str, int] = {}
+    for entry in entries:
+        name = entry.get("name")
+        if not name:
+            continue
+        rel = f"{dir_rel}/{name}" if dir_rel else name
+        if entry.get("dir"):
+            if (dir_rel or name in ASSET_DIRS) and not any(rel == d for d in NOT_ASSETS):
+                out.update(await _smp_remote_gz_files(od, tr, rel))
+        elif name.endswith(".gz") and is_asset(rel):
+            out[rel] = int(entry.get("size", 0))
+    return out
+
+
+async def _smp_same_on_device(od, tr, rel: str, data: bytes, remote: dict[str, int]) -> bool:
+    if remote.get(rel) != len(data):
+        return False
+    rsp = await tr.call(od.SMP_OP_READ, od.SMP_GROUP_FS, 2,
+                        {"name": od._norm_remote(rel), "type": "sha256"})
+    if od._smp_err(rsp) or not isinstance(rsp.get("output"), (bytes, bytearray)):
+        return False
+    return bytes(rsp["output"]) == hashlib.sha256(data).digest()
+
+
+async def _smp_put_file(od, tr, rel: str, data: bytes) -> None:
+    ok, err = await od._fs_upload_bytes(tr, rel, data, rel)
+    if not ok:
+        print(f"  SMP PUT {rel} {len(data)}B -> {err}; deleting old copy and retrying")
+        await tr.call(od.SMP_OP_WRITE, od.SMP_GROUP_FS, 6, {"name": od._norm_remote(rel)})
+        ok, err = await od._fs_upload_bytes(tr, rel, data, rel)
+    if not ok:
+        raise SystemExit(f"SMP PUT {rel} failed: {err}")
+
+
+async def _run_smp(args: argparse.Namespace) -> int:
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import ota_delta as od  # type: ignore
+
+    smp_args = argparse.Namespace(
+        ble=args.ble,
+        ip=None,
+        port=1337,
+        ws=args.ws,
+        node=args.node,
+        serial=args.serial,
+        baud=args.baud,
+    )
+    tr = od._make_transport(smp_args)
+    desc = od._transport_desc(smp_args)
+    await tr.connect()
+    try:
+        await tr.probe_mtu()
+        print(f"Connected ({desc}), SMP buf_size={tr.mtu}")
+        if args.list:
+            remote = await _smp_remote_gz_files(od, tr)
+            total = 0
+            for rel in sorted(remote):
+                size = remote[rel]
+                total += size
+                print(f"  {rel} {size}")
+            print(f"  {len(remote)} files, {total} bytes")
+            return 0
+
+        files: dict[str, Path] = {}
+        if not args.no_assets:
+            files.update(local_gz_files(args.src))
+        files.update(extra_files(args.file))
+
+        remote = {} if (args.force and not args.sync) else await _smp_remote_gz_files(od, tr)
+        if args.sync and not args.no_assets:
+            stale = [rel for rel in remote if rel not in files]
+            if not stale:
+                print("sync: nothing stale on device")
+            else:
+                print(f"sync: deleting {len(stale)} stale file(s)")
+                for rel in sorted(stale):
+                    rsp = await tr.call(od.SMP_OP_WRITE, od.SMP_GROUP_FS, 6, {"name": od._norm_remote(rel)})
+                    err = od._smp_err(rsp)
+                    if err:
+                        raise SystemExit(f"SMP DELETE {rel} failed: {err}")
+                    print(f"  DELETE {rel} -> ok")
+                    remote.pop(rel, None)
+
+        if files:
+            todo = []
+            for rel in upload_order(files):
+                data = files[rel].read_bytes()
+                if not args.force and await _smp_same_on_device(od, tr, rel, data, remote):
+                    print(f"  same {rel}")
+                    continue
+                todo.append((rel, data))
+            print(f"uploading {len(todo)} of {len(files)} files via {desc}")
+            for rel, data in todo:
+                await _smp_put_file(od, tr, rel, data)
+        return 0
+    finally:
+        await tr.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src", type=Path, default=DIST, help="local packed dir (default web-dist/)")
     ap.add_argument("--base", default=DEFAULT_BASE, help=f"device HTTP base URL (default {DEFAULT_BASE})")
+    ap.add_argument("--ws", help="upload via WebSocket JSON-RPC smp.call on host[:port] (no HTTP /api/fs needed)")
+    ap.add_argument("--node", help="optional mDNS peer name to forward through --ws (e.g. a LAN board behind a WireGuard gateway)")
+    ap.add_argument("--ble", help="upload via BLE MCUmgr SMP (MAC address or device name)")
+    ap.add_argument("--serial", help="upload via USB CDC-ACM / UART serial SMP (e.g. /dev/ttyACM0)")
+    ap.add_argument("--baud", type=int, default=115200, help="serial baud rate (default 115200)")
     ap.add_argument("--sync", action="store_true",
                     help="also DELETE the device's web-app .gz files (index/pack/features.json, p/, js/, css/; "
                          "never js/ext/, js/pexui/, cfg/, pex/ or anything else) that are not in --src")
@@ -389,6 +519,9 @@ def main() -> int:
     ap.add_argument("--swdio", type=int, default=20, help="SWD_DATA GPIO on BTGW (default 20)")
     ap.add_argument("--freq-khz", type=int, default=4000, help="SWD clock frequency in kHz (default 4000)")
     args = ap.parse_args()
+
+    if args.ws or args.ble or args.serial:
+        return asyncio.run(_run_smp(args))
 
     base = args.base.rstrip("/")
     if args.swd:

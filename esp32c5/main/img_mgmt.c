@@ -18,6 +18,7 @@
 #include "crypto/sha256.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_app_format.h"
@@ -25,6 +26,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "psa/crypto.h"
 
@@ -72,6 +74,17 @@ static struct {
     uint32_t off;            /* outer bytes accepted so far */
     uint8_t file_sha[32];    /* client's upload identity for resume */
     bool have_file_sha;
+    uint8_t start_seq;       /* SMP seq of chunk 0 for duplicate off=0 guard */
+    uint32_t started_ms;
+
+    /* Buffered 4 KB sector-aligned SPI flash I/O (heap-allocated while active). */
+    uint8_t *wr_buf;
+    size_t wr_cap;
+    size_t wr_fill;
+    uint8_t *rd_buf;
+    size_t rd_cap;
+    uint32_t rd_off;
+    size_t rd_len;
 
     /* Outer MCUboot envelope tracking. */
     bool env_decided;
@@ -187,14 +200,20 @@ static bool hash_partition(const esp_partition_t *p, uint32_t len, uint8_t out[3
     if (!p || len > p->size) return false;
     sha256_ctx_t sc;
     sha256_init(&sc);
-    uint8_t buf[512];
+    uint8_t stack_buf[512];
+    uint8_t *heap_buf = malloc(4096);
+    uint8_t *buf = heap_buf ? heap_buf : stack_buf;
+    size_t cap = heap_buf ? 4096u : sizeof stack_buf;
     uint32_t off = 0;
+    bool ok = true;
     while (off < len) {
-        size_t chunk = (len - off > sizeof buf) ? sizeof buf : (len - off);
-        if (esp_partition_read(p, off, buf, chunk) != ESP_OK) return false;
+        size_t chunk = (len - off > cap) ? cap : (len - off);
+        if (esp_partition_read(p, off, buf, chunk) != ESP_OK) { ok = false; break; }
         sha256_update(&sc, buf, chunk);
         off += (uint32_t)chunk;
     }
+    free(heap_buf);
+    if (!ok) return false;
     sha256_final(&sc, out);
     return true;
 }
@@ -249,7 +268,59 @@ static bool sig_ok(const uint8_t digest[32], const uint8_t sig[64]) {
     return st == PSA_SUCCESS;
 }
 
+static void alloc_io_buf(uint8_t **buf, size_t *cap) {
+    static const size_t sizes[] = { 4096, 2048, 1024 };
+    *buf = NULL;
+    *cap = 0;
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        uint8_t *p = malloc(sizes[i]);
+        if (p) {
+            *buf = p;
+            *cap = sizes[i];
+            return;
+        }
+    }
+}
+
+static void free_io_bufs(void) {
+    free(up.wr_buf);
+    up.wr_buf = NULL;
+    up.wr_cap = 0;
+    up.wr_fill = 0;
+    free(up.rd_buf);
+    up.rd_buf = NULL;
+    up.rd_cap = 0;
+    up.rd_off = 0;
+    up.rd_len = 0;
+}
+
+static esp_err_t ota_buf_flush(void) {
+    if (!up.wr_buf || up.wr_fill == 0) return ESP_OK;
+    esp_err_t err = esp_ota_write(up.handle, up.wr_buf, up.wr_fill);
+    up.wr_fill = 0;
+    return err;
+}
+
+static esp_err_t ota_buf_write(const uint8_t *src, size_t n) {
+    if (!n) return ESP_OK;
+    if (!up.wr_buf) return esp_ota_write(up.handle, src, n);
+    while (n) {
+        size_t space = up.wr_cap - up.wr_fill;
+        size_t take = n < space ? n : space;
+        memcpy(up.wr_buf + up.wr_fill, src, take);
+        up.wr_fill += take;
+        src += take;
+        n -= take;
+        if (up.wr_fill == up.wr_cap) {
+            esp_err_t err = ota_buf_flush();
+            if (err != ESP_OK) return err;
+        }
+    }
+    return ESP_OK;
+}
+
 static void abort_upload(void) {
+    free_io_bufs();
     if (up.ota_begun) esp_ota_abort(up.handle);
     up.ota_begun = false;
     up.active = false;
@@ -344,31 +415,68 @@ static int esp_delta_on_hdr(void *ctx, const btgd_hdr_t *hdr) {
     if (hdr->new_len == 0 || hdr->new_len > up.part->size) return DELTA_ERR_SIZE;
     if (hdr->base_len > up.base_part->size) return DELTA_ERR_BASE;
 
-    /* Verify active slot matches base_sha256 BEFORE touching the inactive slot. */
-    uint8_t base_sha[32];
-    if (!hash_partition(up.base_part, hdr->base_len, base_sha)) return DELTA_ERR_IO;
-    if (memcmp(base_sha, hdr->base_sha256, 32) != 0) {
-        ESP_LOGW(TAG, "delta base_sha256 mismatch (active slot differs)");
-        return DELTA_ERR_BASE;
+    /* Verify active slot matches base_sha256 BEFORE touching the inactive slot.
+     * Fast-path against cached NVS record (active slot is read-only; output is
+     * still verified by SHA-256 + ECDSA P-256 at finish). */
+    bool base_ok = false;
+    slot_rec_t br;
+    if (load_rec(running_slot(), &br) && br.img_len == hdr->base_len && is_nonzero32(br.img)) {
+        base_ok = (memcmp(br.img, hdr->base_sha256, 32) == 0);
+    }
+    if (!base_ok) {
+        uint8_t base_sha[32];
+        if (!hash_partition(up.base_part, hdr->base_len, base_sha)) return DELTA_ERR_IO;
+        if (memcmp(base_sha, hdr->base_sha256, 32) != 0) {
+            ESP_LOGW(TAG, "delta base_sha256 mismatch (active slot differs)");
+            return DELTA_ERR_BASE;
+        }
     }
     if (esp_ota_begin(up.part, OTA_WITH_SEQUENTIAL_WRITES, &up.handle) != ESP_OK)
         return DELTA_ERR_IO;
     up.ota_begun = true;
+    alloc_io_buf(&up.wr_buf, &up.wr_cap);
+    alloc_io_buf(&up.rd_buf, &up.rd_cap);
     test_armed = false;
     drop_rec(up.target);
-    ESP_LOGI(TAG, "delta %u -> %u bytes into slot %c (base verified)",
-             (unsigned)hdr->base_len, (unsigned)hdr->new_len, "AB"[up.target]);
+    ESP_LOGI(TAG, "delta %u -> %u bytes into slot %c (base verified, buf=%u/%u)",
+             (unsigned)hdr->base_len, (unsigned)hdr->new_len, "AB"[up.target],
+             (unsigned)up.rd_cap, (unsigned)up.wr_cap);
     return DELTA_OK;
 }
 
 static int esp_delta_read_base(void *ctx, uint32_t off, uint8_t *dst, size_t n) {
     (void)ctx;
-    return esp_partition_read(up.base_part, off, dst, n) == ESP_OK ? 0 : -1;
+    if (!n) return 0;
+    if (off > up.base_part->size || n > up.base_part->size - off) return -1;
+    if (!up.rd_buf) {
+        return esp_partition_read(up.base_part, off, dst, n) == ESP_OK ? 0 : -1;
+    }
+    while (n) {
+        if (up.rd_len && off >= up.rd_off && off < up.rd_off + up.rd_len) {
+            size_t avail = (up.rd_off + up.rd_len) - off;
+            size_t take = n < avail ? n : avail;
+            memcpy(dst, up.rd_buf + (off - up.rd_off), take);
+            off += (uint32_t)take;
+            dst += take;
+            n -= take;
+        } else {
+            uint32_t blk = off & ~(uint32_t)(up.rd_cap - 1u);
+            size_t rlen = up.base_part->size - blk;
+            if (rlen > up.rd_cap) rlen = up.rd_cap;
+            if (esp_partition_read(up.base_part, blk, up.rd_buf, rlen) != ESP_OK) {
+                up.rd_len = 0;
+                return -1;
+            }
+            up.rd_off = blk;
+            up.rd_len = rlen;
+        }
+    }
+    return 0;
 }
 
 static int esp_delta_write_out(void *ctx, const uint8_t *src, size_t n) {
     (void)ctx;
-    return esp_ota_write(up.handle, src, n) == ESP_OK ? 0 : -1;
+    return ota_buf_write(src, n) == ESP_OK ? 0 : -1;
 }
 
 static int map_delta_err(int rc) {
@@ -395,7 +503,7 @@ static int feed_full_inner(const uint8_t *p, size_t n) {
         img_part = (up.inner_off + n <= img_len) ? n : (img_len - up.inner_off);
     if (img_part) {
         sha256_update(&up.img_sha, p, img_part);
-        if (esp_ota_write(up.handle, p, img_part) != ESP_OK)
+        if (ota_buf_write(p, img_part) != ESP_OK)
             return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
     }
     if (n > img_part) {
@@ -433,6 +541,7 @@ static int feed_inner(const uint8_t *p, size_t n) {
             if (esp_ota_begin(up.part, OTA_WITH_SEQUENTIAL_WRITES, &up.handle) != ESP_OK)
                 return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
             up.ota_begun = true;
+            alloc_io_buf(&up.wr_buf, &up.wr_cap);
             test_armed = false;
             drop_rec(up.target);
             int rc = feed_full_inner(up.inner_peek, 4);
@@ -489,7 +598,9 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
         if (!cbor_get_uint(req->payload, req->plen, "len", &len) || len <= SIG_LEN)
             return SMP_GERR(IMG_ERR_INVALID_LENGTH);
         if (len > dest->size + 512u) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
-        if (up.active && have_sha && up.have_file_sha && memcmp(sha, up.file_sha, 32) == 0 && up.len == len) {
+        if (up.active && up.len == len &&
+            ((have_sha && up.have_file_sha && memcmp(sha, up.file_sha, 32) == 0) ||
+             (!have_sha && up.off > 0 && up.off == dlen && req->seq == up.start_seq))) {
             cbor_kv_uint(e, "off", up.off);
             return 0;
         }
@@ -500,6 +611,8 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
         up.base_part = base;
         up.target = me ^ 1;
         up.len = (uint32_t)len;
+        up.start_seq = req->seq;
+        up.started_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (have_sha) { memcpy(up.file_sha, sha, 32); up.have_file_sha = true; }
         sha256_init(&up.img_sha);
         sha256_init(&up.inner_file_ctx);
@@ -626,6 +739,11 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
             memcpy(rec.file, rec.canon, 32);
         }
 
+        if (ota_buf_flush() != ESP_OK) {
+            abort_upload();
+            return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+        }
+        free_io_bufs();
         if (esp_ota_end(up.handle) != ESP_OK) {
             up.ota_begun = false;
             up.active = false;
@@ -636,9 +754,10 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
         if (!save_rec(up.target, &rec)) return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
         char v[32];
         version_str(up.target, v, sizeof v);
-        ESP_LOGI(TAG, "slot %c holds verified %s%s image %s (%u B)",
+        uint32_t elapsed_ms = (uint32_t)(esp_timer_get_time() / 1000) - up.started_ms;
+        ESP_LOGI(TAG, "slot %c holds verified %s%s image %s (%u B in %u ms)",
                  "AB"[up.target], up.env_wrapped ? "mcuboot+" : "",
-                 up.is_delta ? "delta" : "full", v, (unsigned)rec.img_len);
+                 up.is_delta ? "delta" : "full", v, (unsigned)rec.img_len, (unsigned)elapsed_ms);
     }
     cbor_kv_uint(e, "off", up.off);
     return 0;
@@ -703,6 +822,30 @@ static int h_delta_info(const smp_req_t *req, cbor_enc_t *e) {
 }
 
 bool img_mgmt_test_armed(void) { return test_armed; }
+
+void img_mgmt_status_json(char *dst, size_t cap) {
+    int me = running_slot();
+    int other = me < 0 ? -1 : (me ^ 1);
+    char va[32] = "0.0.0", vb[32] = "0.0.0";
+    if (me >= 0) version_str(me, va, sizeof va);
+    if (other >= 0) version_str(other, vb, sizeof vb);
+    bool pv = pending_verify();
+    char osha[65] = "";
+    slot_rec_t rec;
+    if (other >= 0 && load_rec(other, &rec) && is_nonzero32(rec.file)) {
+        for (int i = 0; i < 32; i++) snprintf(osha + i * 2, 3, "%02x", rec.file[i]);
+    }
+    snprintf(dst, cap,
+             "{\"slot\":%d,\"active\":\"%c\",\"version\":\"%s\",\"other_version\":\"%s\","
+             "\"confirmed\":%s,\"buy_pending\":%s,\"bought\":%s,\"test_armed\":%s,"
+             "\"upload\":{\"active\":%s,\"off\":%lu,\"len\":%lu},"
+             "\"other_file_sha256\":\"%s\",\"smp_port\":1337}",
+             me, me < 0 ? '-' : "AB"[me], va, vb,
+             pv ? "false" : "true", pv ? "true" : "false", pv ? "false" : "true",
+             test_armed ? "true" : "false",
+             up.active ? "true" : "false", (unsigned long)up.off, (unsigned long)up.len,
+             osha);
+}
 
 const esp_partition_t *img_mgmt_test_partition(void) {
     int me = running_slot();

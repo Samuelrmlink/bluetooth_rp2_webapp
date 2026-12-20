@@ -60,6 +60,51 @@ config NET_NCM_IP2
     depends on NET_USB_NCM
     default 8
 
+config SERIAL_USB_CDC
+    bool "USB CDC-ACM protocol port (JSON-RPC + MCUmgr SMP)"
+    default y
+    help
+      Exposes a USB CDC-ACM serial interface (CDC0, "BTGW Protocol")
+      multiplexing BTGW JSON-RPC and MCUmgr SMP serial framing
+      (0x06 0x09 / 0x04 0x14). Coexists with USB-NCM as a composite device.
+
+config USB_CDC_CONSOLE
+    bool "Second USB CDC-ACM port for debug console mirror"
+    depends on SERIAL_USB_CDC
+    default n
+    help
+      Adds a second USB CDC-ACM interface (CDC1, "BTGW Console") and
+      mirrors printf/stdio console output to it while a terminal is
+      connected (DTR asserted).
+
+config SERIAL_UART
+    bool "Hardware UART protocol transport (JSON-RPC + MCUmgr SMP)"
+    default n
+    help
+      Enables a hardware UART protocol transport multiplexing BTGW JSON-RPC
+      and MCUmgr SMP serial framing with a 2048 B IRQ-driven RX ring buffer.
+
+if SERIAL_UART
+
+config SERIAL_UART_ID
+    int "Hardware UART instance (0 or 1)"
+    range 0 1
+    default 0
+
+config SERIAL_UART_TX_GPIO
+    int "Hardware UART TX GPIO"
+    default 0
+
+config SERIAL_UART_RX_GPIO
+    int "Hardware UART RX GPIO"
+    default 1
+
+config SERIAL_UART_BAUD
+    int "Hardware UART baud rate"
+    default 115200
+
+endif
+
 config NET_MDNS
     bool "mDNS responder"
     default y

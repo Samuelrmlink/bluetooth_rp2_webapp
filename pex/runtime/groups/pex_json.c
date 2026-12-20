@@ -127,13 +127,18 @@ int pex_json_str(const char *json, const char *path, char *out, size_t cap) {
         case 'b': *o++ = '\b'; break;
         case 'f': *o++ = '\f'; break;
         case 'u': {
-            unsigned cp = 0;
-            for (int k = 1; k <= 4 && p[k]; k++) {
-                char c = p[k];
-                cp = cp * 16 + (unsigned)(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+            if (p + 4 < v + n - 1) {
+                unsigned cp = 0;
+                for (int k = 1; k <= 4; k++) {
+                    char c = p[k];
+                    unsigned d = (c >= '0' && c <= '9') ? (unsigned)(c - '0')
+                               : ((c >= 'a' && c <= 'f') ? (unsigned)(c - 'a' + 10)
+                               : ((c >= 'A' && c <= 'F') ? (unsigned)(c - 'A' + 10) : 0u));
+                    cp = (cp << 4) | d;
+                }
+                p += 4;
+                put_utf8(&o, end, cp);
             }
-            p += 4;
-            put_utf8(&o, end, cp);
             break;
         }
         default: *o++ = *p; break;

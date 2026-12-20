@@ -179,11 +179,16 @@ target_link_libraries(btgw
 # and records how long the driver waited. See that file for why tud_task() is
 # safe to call there and usb_ncm_poll() is not.
 if(CONFIG_RADIO_CYW43)
-    target_sources(btgw PRIVATE src/net/cyw43_wait.c src/io/cyw43_bus_pio_spi.c)
+    target_sources(btgw PRIVATE src/net/cyw43_wait.c src/net/cyw43_diag.c src/io/cyw43_bus_pio_spi.c)
+    set_property(SOURCE src/net/cyw43_diag.c APPEND PROPERTY COMPILE_OPTIONS -Os)
     target_link_libraries(btgw pico_cyw43_arch_lwip_poll)
     target_link_options(btgw PRIVATE
         -Wl,--wrap=cyw43_await_background_or_timeout_us
-        -Wl,--wrap=cyw43_cb_process_ethernet)
+        -Wl,--wrap=cyw43_cb_process_ethernet
+        -Wl,--wrap=cyw43_ll_ioctl
+        -Wl,--wrap=cyw43_ll_wifi_join
+        -Wl,--wrap=cyw43_ll_wifi_scan
+        -Wl,--wrap=cyw43_ll_wifi_ap_init)
     # Our bus defines cyw43_spi_*. The SDK copy would define them again.
     # The .pio header is still generated for cyw43_driver_picow.
     set_source_files_properties(
@@ -324,6 +329,14 @@ if(CONFIG_SD)
     if(CONFIG_SD_BUS_SPI)
         target_sources(btgw PRIVATE src/sd/sd_spi.c)
     endif()
+    if(CONFIG_SD_CRASHLOG)
+        target_sources(btgw PRIVATE
+            src/util/crashlog.c
+            src/util/crashlog_ops.c
+            src/sd/sd_crash.c)
+        set_property(SOURCE src/util/crashlog.c src/util/crashlog_ops.c src/sd/sd_crash.c
+            APPEND PROPERTY COMPILE_OPTIONS -Os)
+    endif()
 endif()
 # The per-netif DHCP server: USB-NCM, the SoftAP and Ethernet's server mode.
 if(CONFIG_NET_USB_NCM OR CONFIG_NET_WIFI OR CONFIG_NET_ETH_W5500)
@@ -436,8 +449,20 @@ if(CONFIG_NET_WIREGUARD)
 endif()
 
 if(CONFIG_NET_USB_NCM)
-    target_sources(btgw PRIVATE src/net/usb_ncm.c src/usb/usb_descriptors.c)
+    target_sources(btgw PRIVATE src/net/usb_ncm.c)
+endif()
+if(CONFIG_NET_USB_NCM OR CONFIG_SERIAL_USB_CDC)
+    target_sources(btgw PRIVATE src/usb/usb_descriptors.c)
     target_link_libraries(btgw tinyusb_device tinyusb_board)
+endif()
+if(CONFIG_SERIAL_USB_CDC OR CONFIG_SERIAL_UART)
+    target_sources(btgw PRIVATE src/net/serial_link.c)
+    if(CONFIG_SERIAL_UART)
+        target_link_libraries(btgw hardware_uart hardware_irq)
+    endif()
+    if(CONFIG_OTA OR CONFIG_OTA_RP2040)
+        target_sources(btgw PRIVATE src/ota/smp_serial.c)
+    endif()
 endif()
 if(CONFIG_OTA)
     # OTA: A/B firmware slots picked by the RP2350 boot ROM, driven over

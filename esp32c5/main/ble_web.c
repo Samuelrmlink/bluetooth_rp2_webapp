@@ -233,13 +233,19 @@ static int op_subscribe(const char *frame, char *dst, size_t cap, const char **e
     return 0;
 }
 
+#if CONFIG_BTGW_BLE_GATT_SMP
+#define BLE_SMP_SUP_JSON "true"
+#else
+#define BLE_SMP_SUP_JSON "false"
+#endif
+
 static int op_state(char *dst, size_t cap) {
     char a[18];
     int ready = ble_state(a);
     snprintf(dst, cap,
              "{\"ready\":%s,\"address\":\"%s\",\"max_links\":%d,"
              "\"ble_peripheral\":true,\"ble_discoverable\":%s,"
-             "\"ble_mode\":\"%s\",\"ble_smp_supported\":true,\"ble_smp\":%s,"
+             "\"ble_mode\":\"%s\",\"ble_smp_supported\":" BLE_SMP_SUP_JSON ",\"ble_smp\":%s,"
              "\"ble_ws_supported\":true,\"ble_ws\":%s}",
              ready ? "true" : "false", a, ble_link_max(),
              ble_pex_is_discoverable() ? "true" : "false",
@@ -265,7 +271,11 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
     int want_ws = 0;
     if (pex_json_bool(frame, "params.ble_ws", &want_ws)) {
         if (!ble_pex_set_ws(want_ws != 0)) {
-            FAIL("gatt_full", "could not toggle BLE-WS service");
+            static char ws_err[96];
+            int rej = pex_gatt_last_error(ws_err, sizeof ws_err);
+            bool conflict = (rej == PEX_GATT_REJ_SVC_EXISTS || rej == PEX_GATT_REJ_CHR_EXISTS);
+            FAIL(conflict ? "conflict" : "gatt_full",
+                 ws_err[0] ? ws_err : "could not toggle BLE-WS service");
         }
         dirty = true;
     }
@@ -315,7 +325,7 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
              "{\"ble_supported\":true,\"ble\":%s,\"ble_active\":%s,"
              "\"ble_mode\":\"%s\",\"ble_boot_timeout_s\":%lu,\"ble_boot_remaining_s\":%lu,"
              "\"ble_adv_interval_ms\":%u,\"wireguard_supported\":false,"
-             "\"ble_smp_supported\":true,\"ble_smp\":%s,"
+             "\"ble_smp_supported\":" BLE_SMP_SUP_JSON ",\"ble_smp\":%s,"
              "\"ble_ws_supported\":true,\"ble_ws\":%s,"
              "\"classic_supported\":false,\"classic\":false}",
              ble_pex_is_discoverable() ? "true" : "false",
@@ -330,11 +340,23 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
 }
 
 static int op_smp(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+#if !CONFIG_BTGW_BLE_GATT_SMP
+    int want = 0;
+    if (pex_json_bool(frame, "params.enabled", &want) && want) {
+        FAIL("unsupported", "BLE GATT SMP not enabled in this build");
+    }
+    snprintf(dst, cap, "{\"supported\":false,\"enabled\":false}");
+    return 0;
+#else
     int want = 0;
     if (pex_json_bool(frame, "params.enabled", &want)) {
         bool was = ble_pex_smp_enabled();
         if (!ble_pex_set_smp(want != 0)) {
-            FAIL("failed", "could not toggle MCUmgr BLE SMP service");
+            static char smp_err[96];
+            int rej = pex_gatt_last_error(smp_err, sizeof smp_err);
+            bool conflict = (rej == PEX_GATT_REJ_SVC_EXISTS || rej == PEX_GATT_REJ_CHR_EXISTS);
+            FAIL(conflict ? "conflict" : "failed",
+                 smp_err[0] ? smp_err : "could not toggle MCUmgr BLE SMP service");
         }
         if (ble_pex_cfg_save() != PEX_OK) {
             ble_pex_set_smp(was);
@@ -344,6 +366,7 @@ static int op_smp(const char *frame, char *dst, size_t cap, const char **err, co
     snprintf(dst, cap, "{\"supported\":true,\"enabled\":%s}",
              ble_pex_smp_enabled() ? "true" : "false");
     return 0;
+#endif
 }
 
 static int op_mtu(const char *frame, char *dst, size_t cap, const char **err, const char **code) {

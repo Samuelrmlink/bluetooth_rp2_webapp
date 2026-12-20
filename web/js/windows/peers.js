@@ -14,6 +14,11 @@
 import { Bus } from '../bus.js';
 import { DeviceStore } from '../gattdb.js';
 import { GattLog } from '../gattlog.js';
+import { SmpClient, WsSmpAdapter } from '../smp.js';
+import { createSmpFsBackend, getTargetHost, isBleFs } from '../fs.js';
+import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from '../board_import.js';
+import { loadExtensions, unloadExtensions } from '../extensions.js';
+import { startUiHost } from '../uihost.js';
 import { ConsoleWindow } from './console.js';
 import { ScannerWindow } from './scanner.js';
 import { GattWindow } from './gatt.js';
@@ -54,6 +59,10 @@ class PeerApp {
   constructor(session) {
     this._s = session;
     this._app = session.app;
+    this.ws = session.ws;
+    this.bus = session.bus;
+    this.peerName = session.name;
+    this.peerFs = session.peerFs;
     this.devices = session.devices;
     this.gattLog = session.gattLog;
     this.prefs = { ...session.app.prefs };
@@ -61,6 +70,106 @@ class PeerApp {
   }
 
   get tabsMode() { return this._app.tabsMode; }
+  get windows() { return this._app.windows; }
+
+  _scopeId(id) {
+    const s = String(id || '');
+    const suffix = `@${this._s.name}`;
+    return s.endsWith(suffix) ? s : `${s}${suffix}`;
+  }
+
+  boardAssetUrl(path, opts = {}) {
+    return boardAssetUrl(path, {
+      ...opts,
+      readBlobFn: opts.readBlobFn || ((p) => this._s.peerFs.readBlob(p)),
+      cacheScope: opts.cacheScope ?? `peer:${this._s.name}`,
+      forceBoardFetch: opts.forceBoardFetch ?? true,
+    });
+  }
+
+  addWindow(id, opts = {}, mountFn) {
+    const scopedId = this._scopeId(id);
+    const baseTitle = opts?.title || String(id || scopedId);
+    const titleTag = `[${this._s.name}]`;
+    const title = baseTitle.includes(titleTag) ? baseTitle : roleTitle(baseTitle, this._s.name);
+    const baseShort = opts?.short || baseTitle;
+    const short = baseShort.includes(titleTag) ? baseShort : roleTitle(baseShort, this._s.name);
+    const meta = {
+      ...opts,
+      title,
+      short,
+      group: toolGroup(this._s.name),
+    };
+    const session = this._s;
+    const win = this._app.addWindow(scopedId, meta, (el) => {
+      const w = typeof mountFn === 'function' ? mountFn(el) : null;
+      if (!w || typeof w !== 'object') {
+        let heldHere = false;
+        return {
+          onShow() {
+            if (!heldHere) { heldHere = true; session.acquire(); }
+          },
+          onHide() {
+            if (heldHere) { heldHere = false; session.release(); }
+          },
+          dispose() {
+            if (heldHere) { heldHere = false; session.release(); }
+          },
+        };
+      }
+      const show = w.onShow?.bind(w);
+      const hide = w.onHide?.bind(w);
+      const disp = w.dispose?.bind(w);
+      let heldHere = false;
+      w.onShow = () => {
+        if (!heldHere) {
+          heldHere = true;
+          session.acquire();
+        }
+        show?.();
+      };
+      w.onHide = () => {
+        hide?.();
+        if (heldHere) {
+          heldHere = false;
+          session.release();
+        }
+      };
+      w.dispose = () => {
+        if (heldHere) {
+          heldHere = false;
+          session.release();
+        }
+        disp?.();
+      };
+      return w;
+    });
+    session.trackExtraId(scopedId);
+    return win;
+  }
+
+  removeWindow(id) {
+    const scopedId = this._scopeId(id);
+    const hasScoped = this._s.extraIds.has(scopedId) || this._app.windows?.has?.(scopedId);
+    const target = hasScoped ? scopedId : id;
+    this._s.untrackExtraId(scopedId);
+    this._s.untrackExtraId(id);
+    this._app.removeWindow?.(target);
+  }
+
+  window(id) {
+    const scopedId = this._scopeId(id);
+    return this._app.window?.(scopedId) ?? this._app.window?.(id) ?? null;
+  }
+
+  show(id) {
+    const scopedId = this._scopeId(id);
+    return this._app.show?.(scopedId) ?? this._app.show?.(id) ?? null;
+  }
+
+  openFile(path) {
+    return this._app.openPeerFile?.(this._s.name, path);
+  }
 
   registerDialog(d) { return this._app.registerDialog(d); }
 
@@ -86,10 +195,16 @@ class PeerSession {
     this.name = name;
     this.scope = scopeOf(name);
     this.toolIds = [];
+    this.extraIds = new Set();
+    this._rowIds = null;
+    this.uiHost = null;
     this._scopes = [];
     this.held = 0;
     this.ws = app.ws.scope(name);
     this.bus = new Bus(this.ws);
+    const smpAdapter = new WsSmpAdapter(this.ws, { maxFrameSize: 700 });
+    this.peerSmp = new SmpClient(smpAdapter, { bufSize: 700 });
+    this.peerFs = createSmpFsBackend(this.peerSmp, { transport: 'ws' });
     this.devices = new DeviceStore().bind(this.ws);
     this.gattLog = new GattLog(500);
     this._gl = this.bus.owner();
@@ -116,6 +231,23 @@ class PeerSession {
       this._up = false;
       this._visibleCall('onDisconnect');
     });
+  }
+
+  bindRowIds(ids) {
+    this._rowIds = ids;
+  }
+
+  trackExtraId(id) {
+    this.extraIds.add(id);
+    if (this._rowIds && !this._rowIds.includes(id)) this._rowIds.push(id);
+  }
+
+  untrackExtraId(id) {
+    this.extraIds.delete(id);
+    if (this._rowIds) {
+      const idx = this._rowIds.indexOf(id);
+      if (idx >= 0) this._rowIds.splice(idx, 1);
+    }
   }
 
   ctx(owner) {
@@ -147,6 +279,16 @@ class PeerSession {
   }
 
   dispose() {
+    unloadExtensions(this.facade);
+    if (this.uiHost) {
+      this.uiHost.dispose();
+      this.uiHost = null;
+    }
+    for (const id of [...this.extraIds]) {
+      this.untrackExtraId(id);
+      this.app.removeWindow?.(id);
+    }
+    clearBoardModuleCache('', `peer:${this.name}`);
     for (const scope of this._scopes) scope.dispose();
     this.devices.dispose();
     this.gattLog.dispose();
@@ -155,8 +297,9 @@ class PeerSession {
 }
 
 export class PeerHost {
-  constructor(app) {
+  constructor(app, { importModule = null } = {}) {
     this.app = app;
+    this._importBoardModule = importModule;
     this.peers = new Map();
     this._table = {};
     this._timer = null;
@@ -164,8 +307,65 @@ export class PeerHost {
     this._flight = false;
     this._learning = false;
     this._browseAt = 0;
-    app.ws.on('_open', () => this._start());
+    this._enabled = true;
+    this._installBridge();
+    app.ws.on('_open', () => {
+      this._enabled = true;
+      this._start();
+    });
     app.ws.on('_close', () => this._stop());
+    if (app.ws.connected) this._start();
+  }
+
+  _usePeerBridge() {
+    return !!(
+      isBleFs()
+      || this.app.bleLink?.connected
+      || this.app.serialLink?.connected
+      || this.app.ws?.transport === 'ble'
+      || this.app.ws?.transport === 'serial'
+      || this.app.hostedMode
+      || getTargetHost()
+    );
+  }
+
+  _installBridge() {
+    if (typeof window === 'undefined') return;
+    window.__btgwPeerBridge = (peerName) => {
+      if (!this._usePeerBridge()) return null;
+      const session = this.sessionFor(peerName);
+      if (!session) return null;
+      return {
+        ws: session.ws,
+        peerFs: session.peerFs,
+        peerSmp: session.peerSmp,
+        acquire: () => session.acquire(),
+        release: () => session.release(),
+      };
+    };
+  }
+
+  get enabled() { return this._enabled; }
+
+  setEnabled(on) {
+    const next = !!on;
+    this._enabled = next;
+    if (!next) {
+      this._stop();
+      this._dropAll();
+      return;
+    }
+    if (this.app.ws.connected) {
+      this._start();
+    }
+  }
+
+  _dropAll() {
+    for (const [name, row] of [...this.peers]) {
+      this._drop(name, row);
+    }
+    this._table = {};
+    this._announce();
   }
 
   sessionFor(name) {
@@ -173,11 +373,14 @@ export class PeerHost {
   }
 
   _start() {
-    if (this._timer) return;
-    this._offPeer = this.app.ws.on('mdns.peer', (data) => this._apply(data));
+    if (!this._enabled || this._timer) return;
+    this._offPeer = this.app.ws.on('mdns.peer', (data) => {
+      if (this._enabled) this._apply(data);
+    });
     this._browse();
     this._refresh();
     this._timer = setInterval(() => {
+      if (!this._enabled) return;
       this._refresh();
       if (Date.now() - this._browseAt >= BROWSE_MS) this._browse();
     }, SAFETY_MS);
@@ -191,19 +394,26 @@ export class PeerHost {
   }
 
   async _browse() {
+    if (!this._enabled) return;
     this._browseAt = Date.now();
     try {
-      await this.app.ws.call('mdns.browse');
+      const r = await this.app.ws.call('mdns.browse');
+      if (r?.enabled === false) this.setEnabled(false);
     } catch {
       // An image without the op still answers mdns.peers from what it has heard.
     }
   }
 
   async _refresh() {
-    if (this._flight) return;
+    if (this._flight || !this._enabled) return;
     this._flight = true;
     try {
       const r = await this.app.ws.call('mdns.peers');
+      if (r?.enabled === false) {
+        this.setEnabled(false);
+        return;
+      }
+      if (!this._enabled) return;
       this._apply({ peers: Array.isArray(r?.peers) ? r.peers : [] });
     } catch {
       // Not connected yet, or this image has no peer list.
@@ -230,6 +440,7 @@ export class PeerHost {
     for (const name of Object.keys(kept)) {
       if (this.peers.has(name)) continue;
       const row = { ids: [], session: new PeerSession(this.app, name), info: null, tried: 0 };
+      row.session.bindRowIds(row.ids);
       this.peers.set(name, row);
       this._addRoles(name, row, peerRoles(null));
     }
@@ -283,7 +494,52 @@ export class PeerHost {
       const info = await row.session.ws.call('sys.info');
       if (this.peers.get(name) !== row) return;
       row.info = info || {};
+      const smpMax = Number(row.info.smp_max) || 0;
+      if (smpMax > 0) {
+        const eff = Math.min(smpMax, 700);
+        row.session.peerSmp.adapter.maxFrameSize = eff;
+        row.session.peerSmp.smpBufSize = Math.min(row.session.peerSmp.smpBufSize, eff);
+      }
       this._addRoles(name, row, peerRoles(row.info));
+
+      const cacheScope = `peer:${name}`;
+      const doImport = this._importBoardModule || importBoardModule;
+      const peerImport = (entry, rev) => doImport(entry, {
+        readTextFn: (p) => row.session.peerFs.readText(p),
+        cacheScope,
+        forceBoardFetch: true,
+        rev,
+      });
+
+      if (!row.session.uiHost) {
+        row.session.uiHost = startUiHost(row.session.facade, {
+          call: (op, p) => row.session.ws.call(op, p),
+          on: (t, fn) => row.session.ws.on(t, fn),
+          importModule: peerImport,
+          cacheScope,
+        });
+      }
+      try {
+        const uiList = await row.session.ws.call('ui.list');
+        if (this.peers.get(name) !== row) return;
+        await row.session.uiHost.sync(uiList);
+      } catch (e) {
+        if (e?.code !== 'unknown_op' && e?.code !== 'unsupported') {
+          // Stay quiet on older firmware without ui.list.
+        }
+      }
+      if (this.peers.get(name) !== row) return;
+
+      try {
+        await loadExtensions(row.session.facade, {
+          listDir: (d) => row.session.peerFs.list(d),
+          absent: async () => false,
+          importModule: peerImport,
+          cacheScope,
+        });
+      } catch {
+        // Boards without js/ext/ or SMP fs_mgmt stay quiet.
+      }
     } catch {
       row.tried = Date.now();
     } finally {
@@ -307,8 +563,9 @@ export class PeerHost {
   }
 
   _drop(name, row) {
-    for (const id of [...row.ids]) this.app.removeWindow(id);
     row.session.dispose();
+    for (const id of [...row.ids]) this.app.removeWindow(id);
+    row.ids.length = 0;
     this.peers.delete(name);
     this.app.log('mdns', `${toolGroup(name)} went quiet — its windows were removed`);
   }
@@ -337,9 +594,11 @@ export class PeerHost {
   _view(el, name) {
     el.classList.add('pane-peer-editor');
     let frame = null;
+    const host = this;
     return {
       onShow() {
         if (frame) return;
+        host._installBridge();
         const q = new URLSearchParams(location.search);
         q.delete('ws');
         q.set('peer', name);

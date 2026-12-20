@@ -29,6 +29,10 @@ static const char DEMO_DYN_UUID[]  = "a1b2c3d4-0003-4000-8000-00805f9b34fb";
 static const char DEMO_CMD_UUID[]  = "a1b2c3d4-0004-4000-8000-00805f9b34fb";
 static const char DEMO_BOND_UUID[] = "a1b2c3d4-0005-4000-8000-00805f9b34fb";
 static const char SMP_SVC_UUID[]   = "8d53dc1d-1db7-4cd3-868b-8a527460aa84";
+static const char SMP_CHR_UUID[]   = "da2e7828-fbce-4e01-ae9e-261174997c48";
+static const char NUS_SVC_UUID[]   = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+static const char NUS_RX_UUID[]    = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+static const char NUS_TX_UUID[]    = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 
 static int s_running;
 static int s_listen_id;
@@ -376,6 +380,15 @@ static int op_test_rej(void *arg, const char *params, char *reply, size_t cap) {
             rc = pex_gatt_service("1800");
         } else if (strcmp(kind, "smp_dup") == 0) {
             rc = pex_gatt_service(SMP_SVC_UUID);
+        } else if (strcmp(kind, "nus_dup") == 0) {
+            rc = pex_gatt_service(NUS_SVC_UUID);
+        } else if (strcmp(kind, "smp_chr_dup") == 0) {
+            rc = pex_gatt_service("ccc0");
+            if (rc == PEX_OK) { rc = pex_gatt_characteristic(SMP_CHR_UUID, 0x04 | 0x10); }
+        } else if (strcmp(kind, "nus_chr_dup") == 0) {
+            rc = pex_gatt_service("ccc0");
+            if (rc == PEX_OK) { rc = pex_gatt_characteristic(NUS_TX_UUID, 0x10); }
+            if (rc >= 0) { rc = pex_gatt_characteristic(NUS_RX_UUID, 0x08); }
         } else if (strcmp(kind, "svc_dup") == 0) {
             rc = pex_gatt_service("ccc0");
             if (rc == PEX_OK) { rc = pex_gatt_service("ccc0"); }

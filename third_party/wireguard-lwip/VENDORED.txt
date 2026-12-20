@@ -14,7 +14,7 @@ What was left:   src/crypto/cortex/* -- Cortex-M0 Thumb-1 assembly for
                  worth the risk of hand-written assembly for the wrong core.
                  example/ -- an lwIP port we do not use.
 
-Local changes: TWO, in src/wireguardif.c (+ declarations in wireguardif.h).
+Local changes: THREE, in src/wireguardif.c (+ declarations in wireguardif.h).
 
   1. Where it delivered a decrypted
                packet with ip_input(pbuf, device->netif) it now calls
@@ -38,6 +38,14 @@ Local changes: TWO, in src/wireguardif.c (+ declarations in wireguardif.h).
                instead of at the next 25 s keepalive. The receive side is
                unchanged: the pcb is bound to ANY, so the old interface keeps
                receiving during the switch (make-before-break).
+
+  3. Keypair expiry in should_reset_peer(). Upstream destroys curr_keypair at
+               REJECT_AFTER_TIME (180 s), after which should_reset_peer()
+               (which required curr_keypair.valid) could never run, leaving
+               prev_keypair.valid stuck true forever and keeping
+               wireguardif_peer_is_up() / wg_is_connected() permanently true.
+               should_reset_peer() now also resets when !curr_keypair.valid &&
+               prev_keypair.valid && wireguard_expired(prev_keypair, REJECT_AFTER_TIME).
 
                Search for "LOCAL CHANGE" to find them when rebasing.
 

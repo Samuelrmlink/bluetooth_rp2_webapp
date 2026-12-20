@@ -14,3 +14,4 @@ void sd_port_delay_us(uint32_t us) { busy_wait_us_32(us); }
 void sd_port_detect_init(int pin) { gpio_init((uint)pin); gpio_set_dir((uint)pin, GPIO_IN); gpio_pull_up((uint)pin); }
 bool sd_port_detect_level(int pin) { return gpio_get((uint)pin); }
 void sd_port_wait_step(uint64_t t0) { (void)t0; }
+int64_t sd_port_unix_time(void) { return 0; }

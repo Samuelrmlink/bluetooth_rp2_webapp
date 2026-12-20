@@ -29,6 +29,10 @@ static uint32_t rd_u32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint32_t produced_bytes(const delta_dec_t *d) {
+    return d->out_pos + (uint32_t)d->out_buf_fill;
+}
+
 static int emit_out(delta_dec_t *d, const uint8_t *src, size_t n) {
     if (!n) return DELTA_OK;
     if (n > d->hdr.new_len - d->out_pos) return DELTA_ERR_BOUNDS;
@@ -45,25 +49,66 @@ static int flush_out_buf(delta_dec_t *d) {
     return emit_out(d, d->out_buf, n);
 }
 
+static int emit_buffered(delta_dec_t *d, const uint8_t *src, size_t n) {
+    if (!n) return DELTA_OK;
+    if (n > d->hdr.new_len - produced_bytes(d)) return DELTA_ERR_BOUNDS;
+    if (d->out_buf_fill == 0 && n >= sizeof(d->out_buf)) {
+        return emit_out(d, src, n);
+    }
+    while (n) {
+        size_t cap = sizeof(d->out_buf) - d->out_buf_fill;
+        size_t take = n < cap ? n : cap;
+        memcpy(d->out_buf + d->out_buf_fill, src, take);
+        d->out_buf_fill += take;
+        src += take;
+        n -= take;
+        if (d->out_buf_fill == sizeof(d->out_buf)) {
+            int rc = flush_out_buf(d);
+            if (rc != DELTA_OK) return rc;
+            if (n >= sizeof(d->out_buf)) {
+                return emit_out(d, src, n);
+            }
+        }
+    }
+    return DELTA_OK;
+}
+
 static bool base_range_ok(const delta_dec_t *d, uint32_t src, uint32_t len) {
     if (len == 0) return src <= d->hdr.base_len;
     if (src > d->hdr.base_len || len > d->hdr.base_len - src) return false;
-    if ((d->hdr.flags & BTGD_F_BASE_BODY) && src < BTGD_BODY_SKIP) return false;
+    if (d->hdr.flags & BTGD_F_BASE_BODY) {
+        /* RP2350 TBYB buy mutates BOTH leading sector 0 and trailing picobin block. */
+        uint32_t max_end = d->hdr.base_len > BTGD_BODY_SKIP ? (d->hdr.base_len - BTGD_BODY_SKIP) : 0;
+        if (src < BTGD_BODY_SKIP || src > max_end || len > max_end - src) return false;
+    }
     return true;
 }
 
 static int copy_from_base(delta_dec_t *d, uint32_t src, uint32_t len) {
     if (!base_range_ok(d, src, len)) return DELTA_ERR_BOUNDS;
-    int rc = flush_out_buf(d);
-    if (rc != DELTA_OK) return rc;
-    uint8_t tmp[128];
+    if (len > d->hdr.new_len - produced_bytes(d)) return DELTA_ERR_BOUNDS;
     while (len) {
-        size_t chunk = len > sizeof(tmp) ? sizeof(tmp) : len;
-        if (d->read_base(d->ctx, src, tmp, chunk) != 0) return DELTA_ERR_IO;
-        rc = emit_out(d, tmp, chunk);
-        if (rc != DELTA_OK) return rc;
-        src += (uint32_t)chunk;
-        len -= (uint32_t)chunk;
+        if (d->out_buf_fill > 0 || len < sizeof(d->out_buf)) {
+            size_t cap = sizeof(d->out_buf) - d->out_buf_fill;
+            size_t chunk = len < cap ? len : cap;
+            if (d->read_base(d->ctx, src, d->out_buf + d->out_buf_fill, chunk) != 0)
+                return DELTA_ERR_IO;
+            d->out_buf_fill += chunk;
+            src += (uint32_t)chunk;
+            len -= (uint32_t)chunk;
+            if (d->out_buf_fill == sizeof(d->out_buf)) {
+                int rc = flush_out_buf(d);
+                if (rc != DELTA_OK) return rc;
+            }
+        } else {
+            uint8_t tmp[256];
+            size_t chunk = len > sizeof(tmp) ? sizeof(tmp) : len;
+            if (d->read_base(d->ctx, src, tmp, chunk) != 0) return DELTA_ERR_IO;
+            int rc = emit_out(d, tmp, chunk);
+            if (rc != DELTA_OK) return rc;
+            src += (uint32_t)chunk;
+            len -= (uint32_t)chunk;
+        }
     }
     return DELTA_OK;
 }
@@ -115,8 +160,6 @@ static int parse_header(delta_dec_t *d) {
 
 static int finish_patch_if_done(delta_dec_t *d) {
     if (d->rle_rem == 0) {
-        int rc = flush_out_buf(d);
-        if (rc != DELTA_OK) return rc;
         if (d->op_rem != 0) return DELTA_ERR_CORRUPT;
         d->state = ST_OP;
     } else {
@@ -129,7 +172,7 @@ static int on_varint_done(delta_dec_t *d) {
     uint32_t v = d->var_val;
     switch (d->var_next) {
     case VN_LIT_LEN:
-        if (v > d->hdr.new_len - d->out_pos) return DELTA_ERR_BOUNDS;
+        if (v > d->hdr.new_len - produced_bytes(d)) return DELTA_ERR_BOUNDS;
         d->op_rem = v;
         d->state = v ? ST_LIT_BYTES : ST_OP;
         return DELTA_OK;
@@ -153,7 +196,7 @@ static int on_varint_done(delta_dec_t *d) {
 
     case VN_PATCH_LEN:
         if (!base_range_ok(d, d->op_src, v)) return DELTA_ERR_BOUNDS;
-        if (v > d->hdr.new_len - d->out_pos) return DELTA_ERR_BOUNDS;
+        if (v > d->hdr.new_len - produced_bytes(d)) return DELTA_ERR_BOUNDS;
         d->op_rem = v;
         start_varint(d, VN_PATCH_RLE_LEN);
         return DELTA_OK;
@@ -232,7 +275,7 @@ int delta_feed(delta_dec_t *d, const uint8_t *data, size_t n) {
         case ST_LIT_BYTES: {
             size_t take = n - i;
             if (take > d->op_rem) take = d->op_rem;
-            int rc = emit_out(d, data + i, take);
+            int rc = emit_buffered(d, data + i, take);
             if (rc != DELTA_OK) return rc;
             i += take;
             d->op_rem -= (uint32_t)take;
@@ -241,14 +284,12 @@ int delta_feed(delta_dec_t *d, const uint8_t *data, size_t n) {
         }
 
         case ST_PATCH_BYTE: {
-            /* Fast path: scan contiguous non-zero delta bytes so we batch
-             * read_base() and write_out() in up to 256-byte chunks instead of
-             * 1-byte flash I/O calls. */
+            /* Fast path: scan contiguous non-zero delta bytes and coalesce both
+             * patched runs and zero-runs into out_buf so write_out() receives
+             * full 128-byte chunks instead of tiny 1-4 byte drips. */
             if (data[i] == 0x00) {
                 i++;
                 d->rle_rem--;
-                int rc = flush_out_buf(d);
-                if (rc != DELTA_OK) return rc;
                 if (d->rle_rem == 0) return DELTA_ERR_CORRUPT;
                 start_varint(d, VN_PATCH_ZERO_RUN);
                 break;
@@ -273,7 +314,7 @@ int delta_feed(delta_dec_t *d, const uint8_t *data, size_t n) {
             d->op_rem -= (uint32_t)run;
             d->rle_rem -= (uint32_t)run;
             i += run;
-            if (d->out_buf_fill == sizeof(d->out_buf) || d->rle_rem == 0) {
+            if (d->out_buf_fill == sizeof(d->out_buf)) {
                 int rc = flush_out_buf(d);
                 if (rc != DELTA_OK) return rc;
             }

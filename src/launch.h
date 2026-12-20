@@ -44,6 +44,8 @@ void launch_poll(void);
 
 /* True on the safe-mode boot (a second reset), for sys.info. */
 bool launch_safe_mode(void);
+/* True when the previous reboot was requested (sys.reboot / MCUmgr reset). */
+bool launch_was_requested(void);
 
 /* Extra Bluetooth hold while at least one unstarted WireGuard entry is
  * waiting on its gate and no active "boot" or "wifi" entry exists in the

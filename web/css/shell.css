@@ -111,6 +111,29 @@ html.is-embed .tile-head {
   flex-wrap: wrap;
 }
 
+.host-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: #1c1f24;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.host-btn[hidden] { display: none; }
+.host-btn:hover { background: #262a31; border-color: #464c57; }
+.host-btn.lan-link { color: var(--green); border-color: rgba(79, 208, 127, 0.4); }
+.host-btn.reload-ui-btn { color: var(--amber, #f0b429); border-color: rgba(240, 180, 41, 0.45); }
+.connect-modal .connect-group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.fw-ble-ota { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.fw-ota-bar { height: 6px; background: #1c1f24; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+.fw-ota-fill { height: 100%; width: 0%; background: var(--green); transition: width 0.08s linear; }
+
 /* Pushes the gear to the right edge on a wide screen; collapses to nothing
    once the bar wraps. */
 #toolbar .spacer {
@@ -205,6 +228,10 @@ html.is-embed .tile-head {
 
 .disconnected {
   color: var(--dim);
+}
+
+.connecting {
+  color: var(--amber, #f0b429);
 }
 
 .connected {

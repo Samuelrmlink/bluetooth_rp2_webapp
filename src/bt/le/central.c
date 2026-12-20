@@ -36,8 +36,9 @@
 #include "lua/lwait.h"
 #endif
 #include "autoconf.h"
+#include "util/crashlog.h"
 #if CONFIG_NET_WIFI
-#include "net/wifi.h"   /* wifi_bt_hold(), wifi_scanning(): stagger BT behind WiFi */
+#include "net/wifi.h"   /* wifi_bt_hold(), wifi_bt_scan_pause(), wifi_scanning(): stagger BT behind WiFi */
 #endif
 
 void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type);
@@ -347,20 +348,36 @@ enum { SCAN_DUTY_FULL = 1, SCAN_DUTY_LOW = 2 };
 #define SCAN_LOW_INTERVAL  0x00F0
 #define SCAN_LOW_WINDOW    0x0030
 
+/* Brief settle gap after gap_stop_scan() so cyw43_arch_poll() delivers the HCI
+ * command and receives Command Complete before Wi-Fi issues its ioctl burst. */
+#define LE_SCAN_OFF_SETTLE_MS 50u
+static uint32_t s_scan_off_ms;
+
 static void scan_radio_off(void) {
     if (s_scan_live) {
         gap_stop_scan();
         s_scan_live = false;
+        s_scan_off_ms = now_ms();
+        if (!s_scan_off_ms) { s_scan_off_ms = 1; }
     }
 }
 
+bool le_scan_radio_active(void) {
+    if (s_scan_live) { return true; }
+    if (s_scan_off_ms && (int32_t)(now_ms() - s_scan_off_ms) < (int32_t)LE_SCAN_OFF_SETTLE_MS) {
+        return true;
+    }
+    s_scan_off_ms = 0;
+    return false;
+}
+
 /* Bring the radio in line with s_scanning: paused while a link is coming
- * up (or WiFi holds the radio), and at the duty the link count calls for.
+ * up (or WiFi holds/pauses the radio), and at the duty the link count calls for.
  * A change of duty, active flag, or scan rate settings restarts the scan. */
 static void scan_apply(void) {
     bool want = s_scanning && !le_bringup_busy();
 #if CONFIG_NET_WIFI
-    if (want && (wifi_bt_hold() || wifi_scanning())) { want = false; }
+    if (want && (wifi_bt_hold() || wifi_scanning() || wifi_bt_scan_pause())) { want = false; }
 #endif
     if (!want) { scan_radio_off(); return; }
     uint8_t duty = le_link_count() > 0 ? SCAN_DUTY_LOW : SCAN_DUTY_FULL;
@@ -406,9 +423,9 @@ bool le_scan_rate_set(const le_scan_rate_t *in) {
 bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
 #if CONFIG_NET_WIFI
     /* Give WiFi the shared radio first (wifi_bt_hold), and never run a BLE
-     * scan and a WiFi scan at once. "Not yet" -- the caller (Lua discovery
-     * loop / API) re-issues; see task #37. */
-    if (wifi_bt_hold() || wifi_scanning()) { return false; }
+     * scan and a WiFi scan/live-join at once. "Not yet" -- the caller (Lua
+     * discovery loop / API) re-issues; see task #37. */
+    if (wifi_bt_hold() || wifi_scanning() || wifi_bt_scan_pause()) { return false; }
 #endif
     /* Reachable straight from a script (bt.scan) on a boot with no BTstack. */
     if (!bt_stack_up()) { return false; }
@@ -465,6 +482,7 @@ void le_central_tick(void) {
         snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"timeout\"}", bd_addr_to_str(s_connect_addr));
         printf("bt: connect to %s timed out (15 s, no answer)\n", bd_addr_to_str(s_connect_addr));
         api_emit("dev.connect_failed", ev);
+        crashlog_record_bt("connect_timeout", bd_addr_to_str(s_connect_addr), s_connect_addr, 0, 1);
         LE_PEX(19, s_connect_addr, -1, NULL, 0, -1);
     }
     if (s_conn_req.active) {
@@ -482,6 +500,7 @@ void le_central_tick(void) {
             snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"busy timeout\"}", bd_addr_to_str(a));
             printf("bt: queued connect to %s timed out waiting for radio\n", bd_addr_to_str(a));
             api_emit("dev.connect_failed", ev);
+            crashlog_record_bt("connect_busy_timeout", bd_addr_to_str(a), a, 0, 2);
             LE_PEX(19, a, -1, NULL, 0, -1);
         } else if (!le_bringup_busy() && !wifi_hold && (int32_t)(now - s_conn_req.next_ms) >= 0) {
             uint8_t a[BT_ADDR_LEN];
@@ -685,6 +704,33 @@ int le_role(const uint8_t *addr) {
     return d->role ? 2 : 1;
 }
 
+int le_diag_snap(le_link_snap_t *out, int cap, bool *scanning_out) {
+    if (scanning_out) { *scanning_out = s_scanning; }
+    int total = 0;
+    for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
+        if (!links[i].active) { continue; }
+        if (out && total < cap) {
+            memcpy(out[total].addr, links[i].addr, BT_ADDR_LEN);
+            out[total].role = 1;
+            out[total].mtu  = le_mtu(links[i].addr);
+        }
+        total++;
+    }
+#if CONFIG_BT_PERIPHERAL
+    for (size_t i = 0; i < bt_registry_count(); i++) {
+        bt_device_t *d = bt_registry_at(i);
+        if (!d || !d->connected || d->role == 0) { continue; }
+        if (out && total < cap) {
+            memcpy(out[total].addr, d->addr, BT_ADDR_LEN);
+            out[total].role = 2;
+            out[total].mtu  = le_mtu(d->addr);
+        }
+        total++;
+    }
+#endif
+    return total;
+}
+
 int le_release_radio(const char *why) {
     if (!bt_stack_up()) { return 0; }
     if (s_scanning) {
@@ -717,7 +763,7 @@ int le_release_radio(const char *why) {
 }
 
 bool le_radio_busy(void) {
-    if (s_scanning || s_connecting) { return true; }
+    if (le_scan_radio_active() || s_connecting) { return true; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (links[i].active) { return true; }
     }
@@ -1203,6 +1249,8 @@ static void discovery_tick(void) {
         if (!l->disc_deadline_ms) { continue; }
 
         if ((int32_t)(now_ms() - l->disc_deadline_ms) >= 0) {
+            crashlog_record_bt(l->disc_stage == DISC_SECURITY ? "pairing_timeout" : "gatt_disc_timeout",
+                               bd_addr_to_str(l->addr), l->addr, l->disc_err, l->disc_stage);
             discovery_failed(l,
                              l->disc_stage == DISC_SECURITY ? "pairing timeout"
                                                             : "stalled",
@@ -1394,6 +1442,12 @@ void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
      * peer went silent), 0x13 the peer, 0x16 this side, 0x3e a link that
      * never established. */
     printf("bt: %s disconnected, reason 0x%02x\n", bd_addr_to_str(addr), reason);
+    if (reason == 0x08u || reason == 0x3Eu) {
+        char det[CRASHLOG_DETAIL_MAX];
+        snprintf(det, sizeof det, "%s hci=0x%02x", bd_addr_to_str(addr), (unsigned)reason);
+        crashlog_record_bt(reason == 0x08u ? "supervision_timeout" : "conn_failed_est",
+                           det, addr, reason, 0);
+    }
     {
         bt_device_t *e = bt_registry_find(addr, BT_TRANSPORT_LE);
         static char json[800];
@@ -1923,6 +1977,12 @@ static void op_pump(struct le_link *l) {
         printf("bt: %s of chr %u on %s timed out after %u ms\n",
                op_kind_name(op->kind), op->chr_i, bd_addr_to_str(l->addr),
                (unsigned)OP_TIMEOUT_MS);
+        {
+            char det[CRASHLOG_DETAIL_MAX];
+            snprintf(det, sizeof det, "%s chr=%u on %s",
+                     op_kind_name(op->kind), (unsigned)op->chr_i, bd_addr_to_str(l->addr));
+            crashlog_record_bt("gatt_op_timeout", det, l->addr, 0, op->kind);
+        }
         if (l->op_inflight) {
             /* The procedure is still running somewhere in BTstack; its
              * completion will arrive after we have moved on. */

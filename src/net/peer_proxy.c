@@ -407,6 +407,10 @@ bool peer_proxy_begin(struct tcp_pcb *front, const char *hdr, const char *method
         fail(front, 400, "bad peer path");
         return false;
     }
+    if (!mdns_browse_enabled()) {
+        fail(front, 403, "peer discovery is disabled");
+        return false;
+    }
     char ip[16];
     uint16_t port = 80;
     if (!mdns_peer_endpoint(name, ip, sizeof ip, &port)) {

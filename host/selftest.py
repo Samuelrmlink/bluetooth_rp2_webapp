@@ -5,17 +5,20 @@ proxy GET /api and a WebSocket text op, and LAN mode must forward a frame
 that starts with node (without that field) and hand the reply back.
 """
 
+import gzip
 import io
 import json
 import os
 import shutil
 import socket
+import ssl
 import struct
+import subprocess
 import tempfile
 import threading
 import time
 import zipfile
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 
 from . import server as server_mod
 from .assets import AssetStore
@@ -23,9 +26,13 @@ from .mdns import Browser, _encode_name
 from .server import (
     ConfigError,
     HostHTTPServer,
+    ThreadingHTTPSServer,
     build_config,
+    ensure_tls_cert,
+    is_target_allowed,
     parse_board,
     parse_mount,
+    parse_target,
     serve_background,
     stop_httpd,
 )
@@ -265,6 +272,7 @@ def _http(port, method, path, body=None, headers=None):
         "status": resp.status,
         "type": resp.getheader("Content-Type"),
         "encoding": resp.getheader("Content-Encoding"),
+        "cache": resp.getheader("Cache-Control"),
         "cors": resp.getheader("Access-Control-Allow-Origin"),
         "body": data,
     }
@@ -638,6 +646,280 @@ def test_assets(fake):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_packs_and_hosted(fake, root):
+    hosted_web = os.path.join(root, "hosted-web")
+    packs_dir = os.path.join(root, "packs")
+    ver_dir = os.path.join(packs_dir, "1.0.29")
+    os.makedirs(os.path.join(ver_dir, "p"))
+    os.makedirs(hosted_web)
+    with open(os.path.join(hosted_web, "index.html"), "w", encoding="utf-8") as handle:
+        handle.write("<!doctype html><html><head><title>btgw</title></head><body>ok</body></html>\n")
+    idx_data = {
+        "latest": "1.0.29",
+        "versions": {
+            "1.0.29": {
+                "path": "1.0.29",
+                "core": "pack.json",
+                "v": "deadbeef01234567",
+                "features": ["ble"],
+            }
+        },
+    }
+    with open(os.path.join(packs_dir, "index.json"), "w", encoding="utf-8") as handle:
+        json.dump(idx_data, handle)
+    core_json = b'{"v":"deadbeef01234567","entry":"js/app.js","appVersion":"1.0.29"}'
+    ble_json = b'{"v":"cafebabe01234567","id":"ble","modules":[]}'
+    pack_html = b"<!doctype html><html><head></head><body>pack</body></html>"
+    with open(os.path.join(ver_dir, "pack.json.gz"), "wb") as handle:
+        handle.write(gzip.compress(core_json))
+    with open(os.path.join(ver_dir, "p", "ble.json.gz"), "wb") as handle:
+        handle.write(gzip.compress(ble_json))
+    with open(os.path.join(ver_dir, "index.html.gz"), "wb") as handle:
+        handle.write(gzip.compress(pack_html))
+
+    cfg = build_config(hosted_web, [], None, None, quiet=True, packs=packs_dir)
+    httpd, port = _start(cfg)
+    try:
+        idx_res = _http(port, "GET", "/packs/index.json")
+        assert idx_res["status"] == 200, idx_res
+        assert idx_res["type"].startswith("application/json"), idx_res
+        assert idx_res["cache"] == "no-store", idx_res
+        assert json.loads(idx_res["body"].decode()) == idx_data
+
+        core_res = _http(port, "GET", "/packs/1.0.29/pack.json?v=deadbeef01234567")
+        assert core_res["status"] == 200, core_res
+        assert core_res["encoding"] == "gzip", core_res
+        assert core_res["type"].startswith("application/json"), core_res
+        assert core_res["cache"] == "public, max-age=31536000, immutable", core_res
+        assert gzip.decompress(core_res["body"]) == core_json
+
+        ble_res = _http(port, "GET", "/packs/1.0.29/p/ble.json?v=cafebabe01234567")
+        assert ble_res["status"] == 200, ble_res
+        assert ble_res["encoding"] == "gzip", ble_res
+        assert ble_res["cache"] == "public, max-age=31536000, immutable", ble_res
+        assert gzip.decompress(ble_res["body"]) == ble_json
+
+        phtml = _http(port, "GET", "/packs/1.0.29/index.html")
+        assert phtml["status"] == 200, phtml
+        assert phtml["encoding"] == "gzip", phtml
+        assert phtml["type"].startswith("text/html"), phtml
+        assert phtml["cache"] == "no-store", phtml
+        assert gzip.decompress(phtml["body"]) == pack_html
+
+        assert _http(port, "GET", "/packs/../marker.txt")["status"] == 400
+        assert _http(port, "GET", "/packs/%2e%2e/secret")["status"] == 400
+
+        home = _http(port, "GET", "/")
+        assert home["status"] == 200, home
+        assert home["cache"] == "no-store", home
+        home_text = home["body"].decode("utf-8")
+        assert '<meta name="btgw-hosted" content="1">' in home_text, home_text
+        assert '<meta name="btgw-packs" content="/packs/index.json">' in home_text, home_text
+        assert home_text.index('name="btgw-hosted"') < home_text.index("</head>"), home_text
+    finally:
+        stop_httpd(httpd)
+
+    # Hosted mode without --packs injects btgw-hosted only.
+    cfg_no_packs = build_config(hosted_web, [], None, None, quiet=True)
+    httpd2, port2 = _start(cfg_no_packs)
+    try:
+        home2 = _http(port2, "GET", "/")["body"].decode("utf-8")
+        assert '<meta name="btgw-hosted" content="1">' in home2, home2
+        assert "btgw-packs" not in home2, home2
+    finally:
+        stop_httpd(httpd2)
+
+    # Direct mode does not inject btgw-hosted.
+    cfg_direct = build_config(hosted_web, [], ("127.0.0.1", fake.port), None, quiet=True)
+    httpd3, port3 = _start(cfg_direct)
+    try:
+        home3 = _http(port3, "GET", "/")["body"].decode("utf-8")
+        assert "btgw-hosted" not in home3, home3
+    finally:
+        stop_httpd(httpd3)
+
+
+def test_dynamic_target_and_ssrf(fake, root):
+    assert parse_target("192.168.1.205") == ("192.168.1.205", 80)
+    assert parse_target("127.0.0.1:8080") == ("127.0.0.1", 8080)
+    for ok_host in (
+        "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.205",
+        "100.64.0.1", "100.127.255.254", "169.254.1.1", "127.0.0.1",
+        "localhost", "esp32c5.local", "fw13-rocky.tail88a79.ts.net",
+    ):
+        assert is_target_allowed(ok_host), ok_host
+    for bad_host in (
+        "8.8.8.8", "1.1.1.1", "172.32.0.1", "100.128.0.1",
+        "0.0.0.0", "example.com", ".local", "evil.ts.net.com",
+    ):
+        assert not is_target_allowed(bad_host), bad_host
+    assert is_target_allowed("8.8.8.8", allow_all=True)
+
+    cfg = build_config(os.path.join(root, "web"), [], None, None, quiet=True)
+    httpd, port = _start(cfg)
+    try:
+        with fake.lock:
+            fake.hits.clear()
+            fake.bodies.clear()
+            fake.ws_text.clear()
+            fake.ws_bin.clear()
+
+        res = _http(port, "GET", f"/api/target/127.0.0.1:{fake.port}/api/fs/x?y=1")
+        assert res["status"] == 200, res
+        assert res["body"] == b'{"ok":true,"from":"board"}'
+        assert res["encoding"] == "gzip"
+        with fake.lock:
+            assert ("GET", "/api/fs/x?y=1") in fake.hits, fake.hits
+
+        fs_root = _http(port, "GET", f"/api/target/127.0.0.1:{fake.port}/api/fs/")
+        assert fs_root["status"] == 404, fs_root
+        with fake.lock:
+            assert ("GET", "/api/fs/") in fake.hits, fake.hits
+
+        posted = _http(
+            port, "POST", f"/api/target/127.0.0.1:{fake.port}/api/echo",
+            body=b"dyn-body", headers={"Content-Type": "text/plain"},
+        )
+        assert posted["status"] == 200 and posted["body"] == b"echo-ok", posted
+        with fake.lock:
+            assert ("/api/echo", b"dyn-body") in fake.bodies, fake.bodies
+
+        ws = WsClient(port, f"/ws/target/127.0.0.1:{fake.port}")
+        try:
+            ws.send(2, b"\xde\xad\xbe\xef")
+            _fin, op, payload = ws.recv()
+            assert op == 2 and payload == b"\xde\xad\xbe\xef"
+            ws.send(1, b'{"id":42,"op":"sys.info"}')
+            reply = ws.recv_text()
+            evt = ws.recv_text()
+            assert reply["id"] == 42 and reply["ok"] is True, reply
+            assert reply["result"]["board"] == "fake"
+            assert evt.get("evt") == "log", evt
+        finally:
+            ws.close()
+
+        # SSRF guard: reject public IPs & external domains with 403.
+        for blocked_path in (
+            "/api/target/8.8.8.8/api/fs/",
+            "/api/target/1.1.1.1:80/api/fs/",
+            "/api/target/example.com/api/fs/",
+            "/ws/target/8.8.8.8",
+        ):
+            blocked = _http(port, "GET", blocked_path)
+            assert blocked["status"] == 403, (blocked_path, blocked)
+    finally:
+        cfg.links.close_all()
+        stop_httpd(httpd)
+
+
+def test_https(root):
+    tls_dir = os.path.join(root, "tls-cache")
+    cert, key = ensure_tls_cert([], cache_dir=tls_dir)
+    assert cert.is_file() and key.is_file()
+    x509_txt = subprocess.check_output(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-text"], text=True,
+    )
+    assert "CA:FALSE" in x509_txt, x509_txt
+    assert "TLS Web Server Authentication" in x509_txt, x509_txt
+    assert "DNS:localhost" in x509_txt and "IP Address:127.0.0.1" in x509_txt, x509_txt
+
+    hosted_web = os.path.join(root, "hosted-web")
+    cfg = build_config(hosted_web, [], None, None, quiet=True)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+    httpsd = ThreadingHTTPSServer(("127.0.0.1", 0), cfg, ctx)
+    serve_background(httpsd)
+    https_port = httpsd.server_address[1]
+    stalled = socket.create_connection(("127.0.0.1", https_port), timeout=2)
+    try:
+        # Stalled raw client above must not block a real TLS request.
+        cctx = ssl._create_unverified_context()
+        conn = HTTPSConnection("127.0.0.1", https_port, timeout=5, context=cctx)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        conn.close()
+        assert resp.status == 200, resp.status
+        assert '<meta name="btgw-hosted" content="1">' in body, body
+    finally:
+        try:
+            stalled.close()
+        except OSError:
+            pass
+        stop_httpd(httpsd)
+
+
+def test_no_lan_mdns(root):
+    web = os.path.join(root, "web")
+    cfg = build_config(web, [], None, None, quiet=True)
+    assert cfg.browser is None and cfg.peers_enabled is False, (cfg.browser, cfg.peers_enabled)
+    httpd, port = _start(cfg)
+    try:
+        client = WsClient(port)
+        try:
+            client.send(1, b'{"id":1,"op":"mdns.peers"}')
+            r1 = client.recv_text()
+            assert r1["id"] == 1 and r1["ok"] is True, r1
+            assert r1["result"] == {"enabled": False, "peers": []}, r1
+
+            client.send(1, b'{"id":2,"op":"mdns.browse"}')
+            r2 = client.recv_text()
+            assert r2["id"] == 2 and r2["ok"] is True, r2
+            assert r2["result"] == {"enabled": False, "peers": []}, r2
+
+            client.send(1, b'{"id":3,"op":"mdns.peers_config","params":{"enabled":true}}')
+            r3 = client.recv_text()
+            assert r3["id"] == 3 and r3["ok"] is True, r3
+            assert r3["result"] == {"enabled": False}, r3
+        finally:
+            client.close()
+    finally:
+        stop_httpd(httpd)
+
+    # Verify run_server() defaults to lan_mdns=False (never instantiates Browser / UDP 5353),
+    # and only creates/starts Browser when lan_mdns=True.
+    created = []
+
+    class StubBrowser:
+        def __init__(self):
+            self.started = False
+            self.stopped = False
+            self.enabled = True
+            created.append(self)
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+    orig_browser = server_mod.Browser
+    orig_serve = HostHTTPServer.serve_forever
+    imports_dir = os.path.join(root, "selftest-imports")
+    os.makedirs(imports_dir, exist_ok=True)
+    server_mod.Browser = StubBrowser
+    HostHTTPServer.serve_forever = lambda self: None
+    try:
+        out_buf = io.StringIO()
+        orig_py_stdout = server_mod.sys.stdout
+        server_mod.sys.stdout = out_buf
+        try:
+            server_mod.run_server(web, "127.0.0.1", 0, [], None, quiet=True, imports=imports_dir)
+            assert created == [], f"Browser should not start by default: {created}"
+            assert "(hosted static/packs — no LAN mDNS)" in out_buf.getvalue(), out_buf.getvalue()
+
+            out_buf2 = io.StringIO()
+            server_mod.sys.stdout = out_buf2
+            server_mod.run_server(web, "127.0.0.1", 0, [], None, quiet=True, imports=imports_dir, lan_mdns=True)
+            assert len(created) == 1 and created[0].started and created[0].stopped, created
+            assert "(LAN mDNS _btgw._tcp)" in out_buf2.getvalue(), out_buf2.getvalue()
+        finally:
+            server_mod.sys.stdout = orig_py_stdout
+    finally:
+        server_mod.Browser = orig_browser
+        HostHTTPServer.serve_forever = orig_serve
+
+
 def self_test():
     test_mdns()
     test_config_parse()
@@ -660,7 +942,11 @@ def self_test():
     try:
         test_direct(fake, root)
         test_lan(fake, root)
+        test_no_lan_mdns(root)
         test_assets(fake)
+        test_packs_and_hosted(fake, root)
+        test_dynamic_target_and_ssrf(fake, root)
+        test_https(root)
     finally:
         fake.close()
         shutil.rmtree(root, ignore_errors=True)

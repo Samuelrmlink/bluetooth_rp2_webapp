@@ -36,3 +36,6 @@ CONFIG_LWIP_DHCP_DOES_ACD_CHECK=y
 # The ethernet task calls netif, DHCP, AutoIP, and ethernet_input directly.
 # Without this, LOCK_TCPIP_CORE() is empty and those calls race the tcpip thread.
 CONFIG_LWIP_TCPIP_CORE_LOCKING=y
+# Keep UART0 as the unconditional raw debug console while serial_cli exclusively
+# owns USB-Serial/JTAG (teeing logs in CLI mode and staying clean in RPC/SMP).
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

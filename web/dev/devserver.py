@@ -760,12 +760,20 @@ class MockGateway:
             if "enabled" in p:
                 STATE["mdns_responder"] = bool(p["enabled"])
             return {"responder": bool(STATE.get("mdns_responder", True))}
+        if op == "mdns.peers_config":
+            if "enabled" in p:
+                STATE["mdns_peers"] = bool(p["enabled"])
+            return {"enabled": bool(STATE.get("mdns_peers", True))}
+        if op in ("mdns.peers", "mdns.browse"):
+            en = bool(STATE.get("mdns_peers", True))
+            return {"enabled": en, "peers": [] if not en else list(STATE.get("peers", []))}
         if op == "mdns.hostname":
             return mdns_hostname(p)
         if op == "mdns.status":
             host, _source = _hostname_state()
             return {"hostname": host, "fqdn": host + ".local", "netifs": 2,
                     "responder": bool(STATE.get("mdns_responder", True)),
+                    "peers": bool(STATE.get("mdns_peers", True)),
                     "services": [{"instance": host, "type": "_http", "proto": "tcp",
                                   "port": 80, "owner": -1, "txt": ["path=/"]}]}
         if op == "net.forwards":

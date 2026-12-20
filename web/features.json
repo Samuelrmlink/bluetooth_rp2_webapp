@@ -21,10 +21,10 @@
     "core": {
       "title": "Shell",
       "files": [
-        "js/app.js", "js/wsapi.js", "js/bus.js", "js/tiles.js", "js/layout.js", "js/keys.js",
+        "js/app.js", "js/wsapi.js", "js/board_import.js", "js/bus.js", "js/tiles.js", "js/layout.js", "js/keys.js",
         "js/nav.js", "js/dropdown.js", "js/popover.js", "js/sheet.js", "js/splitter.js",
         "js/draggable.js", "js/prefs.js", "js/toast.js", "js/clipboard.js", "js/fs.js", "js/fnv.js",
-        "js/gz.js", "js/launchers.js", "js/extensions.js", "js/uihost.js", "js/packurl.js",
+        "js/gz.js", "js/launchers.js", "js/extensions.js", "js/uihost.js", "js/livereload.js", "js/packurl.js",
         "js/features.js", "js/lazywin.js", "js/scriptname.js", "js/hw.js", "js/tabtitle.js", "js/editor/pexrun.js",
         "js/modals/*.js", "js/controls/*.js", "js/xfer/*.js",
         "js/windows/index.js", "js/windows/console.js", "js/windows/hardware.js",
@@ -112,9 +112,10 @@
       "title": "Other boards",
       "needs": { "modules": ["mdns"] },
       "kconfig": ["CONFIG_NET_MDNS"],
-      "requires": ["ble"],
+      "requires": ["ble", "web-ble"],
       "install": "js/windows/peers-feature.js",
-      "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peertrack.js", "js/windows/peers-feature.js"]
+      "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peertrack.js", "js/windows/peers-feature.js", "js/settings/peers.js"],
+      "sections": [{ "id": "sect-peers", "module": "js/settings/peers.js", "export": "PeersSection" }]
     },
     "name": {
       "title": "Hostname (Settings -> Name)",
@@ -129,12 +130,19 @@
       "files": ["js/settings/assets.js"],
       "sections": [{ "id": "sect-assets", "module": "js/settings/assets.js", "export": "AssetsSection" }]
     },
+    "web-ble": {
+      "title": "Web Bluetooth & Web Serial transports + MCUmgr SMP",
+      "files": ["js/cbor.js", "js/smp.js", "js/ble_link.js", "js/serial_link.js"]
+    },
     "sd": {
       "title": "SD card",
       "needs": { "modules": ["sd"] },
       "kconfig": ["CONFIG_SD"],
-      "files": ["js/settings/sdcard.js", "js/settings/sd-format.js"],
-      "sections": [{ "id": "sect-sd", "module": "js/settings/sdcard.js", "export": "SdCardSection" }]
+      "files": ["js/settings/sdcard.js", "js/settings/sd-format.js", "js/settings/crashlog.js"],
+      "sections": [
+        { "id": "sect-sd", "module": "js/settings/sdcard.js", "export": "SdCardSection" },
+        { "id": "sect-crashlog", "module": "js/settings/crashlog.js", "export": "CrashlogSection" }
+      ]
     },
     "wifi": {
       "title": "Wi-Fi",

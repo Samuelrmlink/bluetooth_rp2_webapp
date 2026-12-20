@@ -4,6 +4,7 @@
 
 #include "autoconf.h"
 #include "hardware/gpio.h"
+#include "net/sntp_time.h"
 #include "pico/time.h"
 #include "sd/sd_card.h"
 #include "sd/sd_worker.h"
@@ -31,4 +32,8 @@ bool sd_port_slice_spent(void) { return sdw_slice_us() >= SD_SLICE_US; }
 
 void sd_port_wait_step(uint64_t t0) {
     if (time_us_64() - t0 > SD_SPIN_US || sd_port_slice_spent()) { sdw_yield(); }
+}
+
+int64_t sd_port_unix_time(void) {
+    return sntp_time_valid() ? sntp_time_unix() : 0;
 }

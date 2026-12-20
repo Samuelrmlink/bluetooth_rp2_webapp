@@ -34,7 +34,9 @@ export class Dropdown {
   constructor() {
     this._select = null;
     this._items = [];
+    this._values = [];
     this._index = 0;
+    this._mo = null;
     this._el = document.createElement('div');
     this._el.id = 'dropdown';
     this._el.className = 'dropdown';
@@ -74,7 +76,42 @@ export class Dropdown {
     if (!select || !select.options.length) return false;
     this.close(false);
     this._select = select;
+    this._render(null);
+    this._index = Math.max(0, Math.min(select.selectedIndex, this._items.length - 1));
+    this._el.hidden = false;
+    this._place();
+    this._highlight();
+    if (typeof MutationObserver === 'function') {
+      this._mo = new MutationObserver(() => this.refresh());
+      this._mo.observe(select, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['label', 'disabled', 'value'],
+      });
+    }
+    return true;
+  }
+
+  // Updates an open popup in place when its backing <select> gains, loses, or
+  // retitles options, preserving the user's current highlight by option value.
+  refresh() {
+    if (!this.isOpen || !this._select) return;
+    if (!this._select.isConnected || !this._select.options.length) {
+      this.close(false);
+      return;
+    }
+    const prevVal = this._values[this._index];
+    this._render(prevVal);
+    this._place();
+    this._highlight();
+  }
+
+  _render(keepValue) {
+    const select = this._select;
     this._items = [];
+    this._values = [];
     const frag = document.createDocumentFragment();
     // Walk the children rather than the flat options list, so that an
     // <optgroup> can put its label in as a heading — without one, the
@@ -89,10 +126,11 @@ export class Dropdown {
       item.className = 'dropdown-item';
       item.setAttribute('role', 'option');
       item.dataset.index = String(this._items.length);
-      item.textContent = o.textContent.trim() || ' ';
+      item.textContent = o.textContent.trim() || '\u00a0';
       if (o.disabled) item.setAttribute('aria-disabled', 'true');
       frag.appendChild(item);
       this._items.push(item);
+      this._values.push(o.value);
     };
     for (const child of select.children) {
       if (child.tagName === 'OPTGROUP') {
@@ -106,11 +144,11 @@ export class Dropdown {
       }
     }
     this._el.replaceChildren(frag);
-    this._index = Math.max(0, select.selectedIndex);
-    this._el.hidden = false;
-    this._place();
-    this._highlight();
-    return true;
+    if (keepValue != null) {
+      const idx = this._values.indexOf(keepValue);
+      if (idx >= 0) this._index = idx;
+      else this._index = Math.max(0, Math.min(this._index, this._items.length - 1));
+    }
   }
 
   // Positions the list under its <select>, or above it when the space
@@ -162,12 +200,17 @@ export class Dropdown {
 
   close(commit) {
     if (!this.isOpen) return;
+    if (this._mo) {
+      this._mo.disconnect();
+      this._mo = null;
+    }
     const sel = this._select;
     const i = this._index;
     this._el.hidden = true;
     this._el.replaceChildren();
     this._select = null;
     this._items = [];
+    this._values = [];
     if (!sel) return;
     if (commit && i !== sel.selectedIndex && !sel.options[i]?.disabled) {
       sel.selectedIndex = i;

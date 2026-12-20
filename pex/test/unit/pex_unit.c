@@ -15,6 +15,8 @@ int main(void) {
     CHECK(!pex_json_str(j, "a.b.3", s, sizeof s));
     CHECK(pex_json_len(j, "a.b") == 3 && pex_json_len(j, "a") == 1 && pex_json_len(j, "e") == 0 && pex_json_len(j, "s") == -1);
     CHECK(pex_json_str(j, "s", s, sizeof s) && strcmp(s, "q") == 0);
+    CHECK(pex_json_str("{\"op\":\"\\u\"}", "op", s, sizeof s) && strcmp(s, "") == 0);
+    CHECK(pex_json_str("{\"op\":\"a\\u1\"}", "op", s, sizeof s) && strcmp(s, "a1") == 0);
     char buf[200]; pex_jw_t w; pex_jw_init(&w, buf, sizeof buf);
     pex_jw_obj(&w, NULL); pex_jw_str(&w, "k", "v\"1"); pex_jw_arr(&w, "a"); pex_jw_int(&w, NULL, 1); pex_jw_obj(&w, NULL);
     pex_jw_bool(&w, "t", 1); pex_jw_end(&w); pex_jw_hex(&w, NULL, "\x01\xab", 2); pex_jw_end(&w); pex_jw_null(&w, "z"); pex_jw_end(&w);

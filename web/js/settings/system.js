@@ -30,12 +30,18 @@ export function fsRows(info) {
     ? Number(info.used)
     : (free != null ? Math.max(0, total - free) : null);
   const block = Number(info.block_size ?? info.block) || 0;
-  const blkNote = block > 0 ? ` (${Math.round(total / block)} × ${Math.round(block / 1024)} KB blocks)` : '';
-  return [
+  const blkCount = Number(info.blocks) || (block > 0 ? Math.round(total / block) : 0);
+  const freeBlks = (free != null && block > 0) ? Math.floor(free / block) : null;
+  const blkNote = block > 0 ? ` (${blkCount} × ${Math.round(block / 1024)} KB blocks)` : '';
+  const rows = [
     ['Used', used != null ? `${fmtBytes(used)}${pct(used, total)}` : '—'],
     ['Free', free != null ? `${fmtBytes(free)}${pct(free, total)}` : '—'],
     ['Filesystem size', `${fmtBytes(total)}${blkNote}`],
   ];
+  if (freeBlks != null && block > 0 && freeBlks <= 4) {
+    rows.push(['Usable (est.)', `~${fmtBytes(Math.max(0, (freeBlks - 2) * block))} (LittleFS reserves 2 metadata blocks)`]);
+  }
+  return rows;
 }
 
 // External PSRAM rows from psram.info (shown only when present === true). Pure; tested.
@@ -195,6 +201,9 @@ export class SystemSection extends PolledSection {
   async _fetchFsInfo() {
     const r = await this.ws.call('fs.info').catch(() => null);
     if (r && (r.size != null || r.mounted === false)) return r;
+    if (this._info?.fs && (this._info.fs.size != null || this._info.fs.mounted === false)) {
+      return this._info.fs;
+    }
     // Fallback for older firmware without fs.info: GET /api/fs includes {block, total, free}.
     try {
       const fs = await import('../fs.js');

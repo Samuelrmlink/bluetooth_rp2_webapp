@@ -191,7 +191,15 @@ uint16_t att_server_get_mtu(hci_con_handle_t con_handle);
 uint8_t att_server_notify(hci_con_handle_t con_handle, uint16_t attribute_handle, const uint8_t *value, uint16_t value_len);
 uint8_t att_server_indicate(hci_con_handle_t con_handle, uint16_t attribute_handle, const uint8_t *value, uint16_t value_len);
 uint8_t att_server_register_can_send_now_callback(btstack_context_callback_registration_t *cb, hci_con_handle_t con_handle);
+#ifndef ATT_HANDLE_VALUE_INDICATION_IN_PROGRESS
+#define ATT_HANDLE_VALUE_INDICATION_IN_PROGRESS 0x90u
+#endif
+#ifndef BTSTACK_ACL_BUFFERS_FULL
+#define BTSTACK_ACL_BUFFERS_FULL 0x57u
+#endif
+
 uint8_t att_server_request_to_send_notification(btstack_context_callback_registration_t *cb, hci_con_handle_t con_handle);
+uint8_t att_server_request_to_send_indication(btstack_context_callback_registration_t *cb, hci_con_handle_t con_handle);
 uint16_t att_read_callback_handle_blob(const uint8_t *blob, uint16_t blob_size, uint16_t offset, uint8_t *buffer, uint16_t buffer_size);
 
 static inline uint16_t little_endian_read_16(const uint8_t *buf, int pos) {

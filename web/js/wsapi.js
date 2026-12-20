@@ -18,6 +18,8 @@ export class WsApi {
     this._node = node || '';
     this._scopes = new Map();
     this._ws = null;
+    this._link = null;
+    this._transport = 'ws';
     this._nextId = 1;
     this._pending = new Map();      // id -> {resolve, reject, timer}
     this._listeners = new Map();    // topic -> Set<fn>
@@ -30,6 +32,95 @@ export class WsApi {
   }
 
   get connected() { return this._connected; }
+  get transport() { return this._transport; }
+  get link() { return this._link; }
+  get ble() { return this._transport === 'ble' ? this._link : null; }
+  get serial() { return this._transport === 'serial' ? this._link : null; }
+  get url() { return this._url; }
+
+  // Switch the WebSocket endpoint at runtime (hosted mode). Detaches any BLE
+  // link, drops the current socket, and dials the new URL.
+  setUrl(url) {
+    this._closed = false;
+    this._parked = false;
+    clearTimeout(this._retry);
+    const wasConnected = this._connected;
+    this._silence();
+    this._transport = 'ws';
+    this._url = url;
+    if (wasConnected) this._emit('_close', {});
+    if (url) this.connect();
+  }
+
+  // Attach an already-connected line-framed link (BLE NUS or Web Serial) as the
+  // active JSON-RPC + event transport. Every window, Settings section, and bus
+  // scope runs over it without knowing the transport changed.
+  attachLink(link, transportName) {
+    this._closed = false;
+    this._parked = false;
+    clearTimeout(this._retry);
+    const wasConnected = this._connected;
+    this._silence();
+    if (wasConnected) this._emit('_close', {});
+    this._link = link;
+    this._transport = transportName;
+    link.onLine = (line) => this._onText(line);
+    const prevDisc = link.onDisconnect;
+    link.onDisconnect = () => {
+      if (this._link !== link) return;
+      this._link = null;
+      const was = this._connected;
+      this._connected = false;
+      for (const [, p] of this._pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error('disconnected'));
+      }
+      this._pending.clear();
+      if (prevDisc) prevDisc();
+      if (was) this._emit('_close', {});
+    };
+    const ready = transportName === 'ble'
+      ? !!(link.connected && link.hasNus)
+      : !!link.connected;
+    if (ready) {
+      this._connected = true;
+      this._emit('_open', {});
+    }
+  }
+
+  // Disconnect the active line-framed link cleanly without triggering WebSocket
+  // auto-reconnect.
+  detachLink() {
+    clearTimeout(this._retry);
+    const link = this._link;
+    const was = this._connected;
+    this._silence();
+    this._transport = 'ws';
+    if (link) {
+      try { link.disconnect(); } catch { /* already closed */ }
+    }
+    if (was) this._emit('_close', {});
+  }
+
+  // Attach an already-connected BTGWBluetooth link (NUS BLE-WS).
+  attachBle(bleLink) {
+    this.attachLink(bleLink, 'ble');
+  }
+
+  // Disconnect BLE cleanly without triggering WebSocket auto-reconnect.
+  detachBle() {
+    this.detachLink();
+  }
+
+  // Attach an already-connected BTGWSerial link (USB CDC-ACM / UART).
+  attachSerial(serialLink) {
+    this.attachLink(serialLink, 'serial');
+  }
+
+  // Disconnect Serial cleanly without triggering WebSocket auto-reconnect.
+  detachSerial() {
+    this.detachLink();
+  }
 
   // The same page socket, aimed at one other board. Calls send `node` first.
   // Events for that board stay on this view; the page's own listeners do not
@@ -73,6 +164,9 @@ export class WsApi {
   _silence() {
     const ws = this._ws;
     this._ws = null;
+    const link = this._link;
+    this._link = null;
+    if (link) link.onLine = null;
     this._connected = false;
     if (ws) {
       ws.onopen = null;
@@ -89,7 +183,8 @@ export class WsApi {
   }
 
   connect() {
-    if (this._closed || this._parked || this._ws) return;
+    if (this._closed || this._parked || this._ws || this._link || !this._url) return;
+    this._transport = 'ws';
     const ws = new WebSocket(this._url);
     this._ws = ws;
     ws.onopen = () => {
@@ -150,21 +245,33 @@ export class WsApi {
 
   /** Call an op. Resolves with `result`, rejects with an Error carrying .code.
    *  `node` is optional and names another board; this board forwards it. */
-  call(op, params = {}, node) {
+  call(op, params = {}, node, timeoutMs) {
     return new Promise((resolve, reject) => {
       if (!this._connected) { reject(new Error('not connected')); return; }
       const id = this._nextId++;
+      const ms = timeoutMs != null ? timeoutMs : this.timeoutMs;
       const timer = setTimeout(() => {
         this._pending.delete(id);
         reject(Object.assign(new Error(`${op} timed out`), { code: 'timeout' }));
-      }, this.timeoutMs);
+      }, ms);
       this._pending.set(id, { resolve, reject, timer });
       /* `node` is the other board's mDNS name. It is serialized first so the
        * board that holds this socket can forward the op. Omit it for the
        * board this socket is already talking to. A pinned socket fills it in. */
       const dest = node || this._node;
       const msg = dest ? { node: dest, id, op, params } : { id, op, params };
-      this._ws.send(JSON.stringify(msg));
+      const wire = JSON.stringify(msg);
+      if (this._link) {
+        this._link.sendLine(wire).catch((err) => {
+          const p = this._pending.get(id);
+          if (!p) return;
+          this._pending.delete(id);
+          clearTimeout(p.timer);
+          p.reject(err instanceof Error ? err : new Error(String(err)));
+        });
+      } else {
+        this._ws.send(wire);
+      }
     });
   }
 
@@ -197,6 +304,7 @@ class NodeView {
   }
 
   get connected() { return this._api.connected; }
+  get transport() { return this._api.transport; }
 
   connect() { this._api.connect(); }
 
@@ -211,8 +319,8 @@ class NodeView {
     this._api._scopes.delete(this._node);
   }
 
-  call(op, params = {}, node) {
-    return this._api.call(op, params, node || this._node);
+  call(op, params = {}, node, timeoutMs) {
+    return this._api.call(op, params, node || this._node, timeoutMs);
   }
 
   on(topic, fn) {

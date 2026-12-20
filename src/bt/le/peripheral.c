@@ -59,6 +59,12 @@ static const uint8_t SMP_UUID128_LE[16] = {
     0xd3, 0x4c, 0xb7, 0x1d, 0x1d, 0xdc, 0x53, 0x8d
 };
 
+/* Nordic UART Service (BLE-WS) 128-bit UUID in LE wire order: 6e400001-b5a3-f393-e0a9-e50e24dcca9e */
+static const uint8_t NUS_UUID128_LE[16] = {
+    0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
+    0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e
+};
+
 typedef struct {
     bool     used;
     void    *owner;
@@ -207,11 +213,14 @@ static bool policy_allows_layer3(uint32_t now) {
     }
 }
 
-/* Collect active Layer-3 128-bit UUIDs (System SMP + PEX-requested) for rotation. */
-static int collect_u128_list(const uint8_t *ptrs[ADV_SVC_MAX + 1]) {
+/* Collect active Layer-3 128-bit UUIDs (System SMP + System NUS + PEX-requested) for rotation. */
+static int collect_u128_list(const uint8_t *ptrs[ADV_SVC_MAX + 2]) {
     int n = 0;
     if (gatt_server_smp_enabled()) {
         ptrs[n++] = SMP_UUID128_LE;
+    }
+    if (gatt_server_ws_enabled()) {
+        ptrs[n++] = NUS_UUID128_LE;
     }
     for (int i = 0; i < ADV_SVC_MAX; i++) {
         if (!s_adv_svcs[i].used || !s_adv_svcs[i].is_128) { continue; }
@@ -219,7 +228,7 @@ static int collect_u128_list(const uint8_t *ptrs[ADV_SVC_MAX + 1]) {
         for (int k = 0; k < n; k++) {
             if (memcmp(ptrs[k], s_adv_svcs[i].u128, 16) == 0) { dup = true; break; }
         }
-        if (!dup && n < ADV_SVC_MAX + 1) { ptrs[n++] = s_adv_svcs[i].u128; }
+        if (!dup && n < ADV_SVC_MAX + 2) { ptrs[n++] = s_adv_svcs[i].u128; }
     }
     return n;
 }
@@ -230,11 +239,13 @@ static int collect_u128_list(const uint8_t *ptrs[ADV_SVC_MAX + 1]) {
 static void build_layer3_payloads(uint8_t adv[31], uint8_t *adv_len,
                                   uint8_t scan[31], uint8_t *scan_len) {
     uint8_t al = 0, sl = 0;
-#if CONFIG_BT_CLASSIC
-    uint8_t flags = 0x02;
-#else
+    /* Always advertise LE General Discoverable + BR/EDR Not Supported (0x06)
+     * in BLE ADV packets. Classic SPP/NAP discovery uses BR/EDR Inquiry/Page
+     * Scan, not BLE adverts; leaving BR/EDR Not Supported clear (0x02) causes
+     * dual-mode centrals like Linux BlueZ to attempt a BR/EDR ACL connection
+     * to the public BD_ADDR when connecting to BLE GATT, timing out whenever
+     * Classic page scan is off. */
     uint8_t flags = 0x06;
-#endif
     adv[al++] = 2;
     adv[al++] = BLUETOOTH_DATA_TYPE_FLAGS;
     adv[al++] = flags;
@@ -265,7 +276,7 @@ static void build_layer3_payloads(uint8_t adv[31], uint8_t *adv_len,
     if (!nm || !*nm) { nm = s_name; }
     size_t nlen = strlen(nm);
 
-    const uint8_t *u128s[ADV_SVC_MAX + 1];
+    const uint8_t *u128s[ADV_SVC_MAX + 2];
     int nu128 = collect_u128_list(u128s);
 
     if (nu128 > 0) {
@@ -313,9 +324,8 @@ static void program_adv(uint8_t adv_type, uint16_t imin, uint16_t imax,
                 (scan_len == 0 || memcmp(s_cur_scan, scan, scan_len) == 0);
     if (same) { return; }
 
-    if (s_adv_on) {
-        gap_advertisements_enable(0);
-    }
+    bool params_same = s_adv_on && !force_restart &&
+                       s_cur_type == adv_type && s_cur_imin == imin && s_cur_imax == imax;
     if (adv_len)  { memcpy(s_cur_adv, adv, adv_len); }
     if (scan_len) { memcpy(s_cur_scan, scan, scan_len); }
     s_cur_adv_len  = adv_len;
@@ -324,6 +334,16 @@ static void program_adv(uint8_t adv_type, uint16_t imin, uint16_t imax,
     s_cur_imin     = imin;
     s_cur_imax     = imax;
 
+    if (params_same) {
+        /* Update ADV / ScanRsp data in-place without stopping/restarting advertising. */
+        gap_advertisements_set_data(adv_len, s_cur_adv);
+        gap_scan_response_set_data(scan_len, s_cur_scan);
+        return;
+    }
+
+    if (s_adv_on) {
+        gap_advertisements_enable(0);
+    }
     static bd_addr_t none;
     gap_advertisements_set_params(imin, imax, adv_type, 0, none, 0x07, 0);
     gap_advertisements_set_data(adv_len, s_cur_adv);
@@ -469,7 +489,7 @@ void bt_peripheral_tick(void) {
 
     /* Rotate Layer-3 ScanRsp when multiple 128-bit advertised UUIDs are active. */
     if (!s_beacon_active && !s_user_start && policy_allows_layer3(now)) {
-        const uint8_t *u128s[ADV_SVC_MAX + 1];
+        const uint8_t *u128s[ADV_SVC_MAX + 2];
         if (collect_u128_list(u128s) > 1) {
             if (!s_rot_ms) { s_rot_ms = now; }
             else if ((uint32_t)(now - s_rot_ms) >= ADV_ROTATE_MS) {

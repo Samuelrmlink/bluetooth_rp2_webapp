@@ -38,12 +38,17 @@
  * interface (dhcpserver.c), and hold timers between radio transitions.
  */
 #include "net/wifi.h"
+#include "util/crashlog.h"
 #include "launch.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #include "pico/cyw43_arch.h"
+#include "pico/time.h"
+#include "hardware/gpio.h"
+#include "hardware/watchdog.h"
+#include "net/cyw43_diag.h"
 #include "lwip/netif.h"
 #include "lwip/ip4_addr.h"
 #include "lwip/dhcp.h"
@@ -127,6 +132,18 @@ bool classic_radio_busy(void);
  */
 #define WIFI_AP_BOOT_MIN_MS 15000
 
+#define WIFI_SCAN_FAIL_BACKOFF_MS 10000u  /* backoff after cyw43_wifi_scan() fails */
+#define WIFI_AP_UNPARK_EXTRA_MS   10000u  /* unpark STA if AP stays deferred this long past leave gap */
+#define WIFI_AUTOIP_MAX_MS        60000u  /* leave & rescan if stuck on 169.254 with no DHCP */
+#define WIFI_RSSI_POLL_MS         30000u  /* periodic RSSI check in ST_UP to detect silent AP drop */
+#define WIFI_RSSI_BAD_LIMIT       3u      /* consecutive failed/0 RSSI polls before on_lost() */
+#define WIFI_SSID_COOLDOWN_MS     90000u  /* deprioritise an SSID that just failed/dropped */
+
+#define CYW43_WEDGED_LED_LIMIT    3u      /* stop LED chip-GPIO writes after 3 consecutive timeouts */
+#define CYW43_WEDGED_REBOOT_LIMIT 8u      /* log & reboot after 8 consecutive ioctl timeouts */
+#define CYW43_REBOOT_MIN_UP_MS    300000ULL /* 5-minute boot-loop guard before self-reboot */
+#define CYW43_FLUSH_MAX_MS        2000ULL   /* max wait for SD crashlog flush before reboot */
+
 #define SCAN_MAX 24
 
 /*
@@ -151,11 +168,14 @@ typedef struct {
 static bool driver_up = false;
 static wifi_state_t state = ST_IDLE;
 
-static uint32_t join_start, last_fail, down_since, boot_start, scan_start;
-static uint32_t last_scan_end;   /* when the most recent scan stopped */
+/* 64-bit monotonic millisecond timestamps (from time_us_64() / 1000) so uptime
+ * past 24.85 days never wraps signed 32-bit comparisons against boot_start. */
+static uint64_t join_start, last_fail, down_since, boot_start, scan_start;
+static uint64_t last_scan_end;   /* when the most recent scan stopped */
+static uint64_t scan_fail_until; /* backoff deadline after a failed begin_scan() */
 static bool deferred_for_bt;     /* so the deferral is logged once, not per pass */
 static uint32_t fw_rejoins;      /* links taken over from the radio's own rejoin */
-static uint32_t sta_down_at;     /* when the station last went down (boot counts); 0 = up */
+static uint64_t sta_down_at;     /* when the station last went down (boot counts); 0 = up */
 /* Join with the BLE links kept up (cfg/wifi.json "coex": "live"). */
 static bool coex_live(void) { return strcmp(cfg_coex(), "live") == 0; }
 static uint32_t last_join_ms;    /* begin_join -> station up, the last successful join */
@@ -166,10 +186,19 @@ static char ip_str[16] = "0.0.0.0";
 /* Link-local on the station only, after ETH_LL_AFTER_MS with no lease.
  * Not LWIP_DHCP_AUTOIP_COOP: that would also start AutoIP on USB-NCM. */
 static bool sta_ll;
-static uint32_t noip_since, ll_kick;
+static uint64_t noip_since, ll_kick, sta_ll_up_since;
+static uint64_t rssi_poll_at;
+static uint8_t  rssi_bad_count;
+static uint64_t wedged_at;       /* first pass we saw CYW43_WEDGED_REBOOT_LIMIT timeouts */
 static void wifi_ll_stop(void);
 static char last_error[56] = "";
 static char cur_ssid[CFG_SSID_MAX + 1] = "";
+
+typedef struct {
+    char     ssid[CFG_SSID_MAX + 1];
+    uint64_t until_ms;
+} ssid_cool_t;
+static ssid_cool_t ssid_cool[CFG_MAX_NET];
 
 static scan_ap_t scan[SCAN_MAX];
 static int scan_n = 0;
@@ -178,12 +207,12 @@ static bool scan_done = false;
 
 static dhcp_server_t ap_dhcp;
 static bool ap_up = false;
-static uint32_t ap_changed;         /* now_ms() at the last AP transition; 0 = act at once */
-static uint32_t ap_started_ms;      /* when the AP last came up: joins/scans wait WIFI_AP_SETTLE_MS */
-static uint32_t left_ms;            /* when park_sta() ran: the AP starts WIFI_LEAVE_GAP_MS later */
+static uint64_t ap_changed;         /* now_ms() at the last AP transition; 0 = act at once */
+static uint64_t ap_started_ms;      /* when the AP last came up: joins/scans wait WIFI_AP_SETTLE_MS */
+static uint64_t left_ms;            /* when park_sta() ran: the AP starts WIFI_LEAVE_GAP_MS later */
 static bool     sta_parked;         /* station interface taken down for an AP start; re-enable after settle */
 static int      ap_clients_cached;  /* one ioctl every 2 s, not one per status call */
-static uint32_t ap_clients_at;
+static uint64_t ap_clients_at;
 static bool     ap_deferred_for_bt; /* so the deferral is logged once */
 
 /* Deferred work — see the header. */
@@ -191,15 +220,60 @@ static bool pending_scan = false;
 static bool pending_join = false;
 static char pending_ssid[CFG_SSID_MAX + 1] = "";
 
-/* Signed compare: these are raw millisecond counters that wrap, and an
- * unsigned subtraction wraps to a huge number that reads as an instant
- * timeout. The reference hit exactly this. */
-static bool timed_out(uint32_t now, uint32_t start, uint32_t ms) {
-    return (int32_t)(now - start) >= (int32_t)ms;
+/* 64-bit monotonic millisecond clock & timeout helper: avoids the 24.85-day
+ * int32_t wrap that previously re-triggered boot_start grace windows. */
+static bool timed_out(uint64_t now, uint64_t start, uint64_t ms) {
+    return now >= start && (now - start) >= ms;
 }
 
-static uint32_t now_ms(void) {
-    return to_ms_since_boot(get_absolute_time());
+static uint64_t now_ms(void) {
+    return time_us_64() / 1000ULL;
+}
+
+static void ssid_cool_mark(const char *ssid, uint64_t now) {
+    if (!ssid || !ssid[0]) return;
+    int free_slot = -1;
+    int oldest_slot = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < CFG_MAX_NET; i++) {
+        if (ssid_cool[i].ssid[0] && strcmp(ssid_cool[i].ssid, ssid) == 0) {
+            ssid_cool[i].until_ms = now + WIFI_SSID_COOLDOWN_MS;
+            return;
+        }
+        if (!ssid_cool[i].ssid[0] || now >= ssid_cool[i].until_ms) {
+            if (free_slot < 0) free_slot = i;
+        } else if (ssid_cool[i].until_ms < oldest) {
+            oldest = ssid_cool[i].until_ms;
+            oldest_slot = i;
+        }
+    }
+    int slot = free_slot >= 0 ? free_slot : oldest_slot;
+    snprintf(ssid_cool[slot].ssid, sizeof ssid_cool[slot].ssid, "%s", ssid);
+    ssid_cool[slot].until_ms = now + WIFI_SSID_COOLDOWN_MS;
+}
+
+static bool ssid_cool_active(const char *ssid, uint64_t now) {
+    if (!ssid || !ssid[0]) return false;
+    for (int i = 0; i < CFG_MAX_NET; i++) {
+        if (ssid_cool[i].ssid[0] && strcmp(ssid_cool[i].ssid, ssid) == 0) {
+            return now < ssid_cool[i].until_ms;
+        }
+    }
+    return false;
+}
+
+static void ssid_cool_clear_all(void) {
+    memset(ssid_cool, 0, sizeof ssid_cool);
+}
+
+static void ssid_cool_clear_one(const char *ssid) {
+    if (!ssid || !ssid[0]) return;
+    for (int i = 0; i < CFG_MAX_NET; i++) {
+        if (ssid_cool[i].ssid[0] && strcmp(ssid_cool[i].ssid, ssid) == 0) {
+            ssid_cool[i].ssid[0] = 0;
+            ssid_cool[i].until_ms = 0;
+        }
+    }
 }
 
 static struct netif *sta_netif(void) { return &cyw43_state.netif[CYW43_ITF_STA]; }
@@ -272,7 +346,8 @@ static void stop_ap(void) {
 
 /* Scan eagerly while the boot budget lasts, then only occasionally -- see
  * WIFI_IDLE_RESCAN_MS for why a continuous scan is not free. */
-static bool want_idle_scan(uint32_t now) {
+static bool want_idle_scan(uint64_t now) {
+    if (scan_fail_until && now < scan_fail_until) { return false; }
     if (!timed_out(now, boot_start, WIFI_BOOT_MS)) { return true; }
     return timed_out(now, last_scan_end, WIFI_IDLE_RESCAN_MS);
 }
@@ -367,7 +442,7 @@ bool wifi_mode_built(const char *m) {
  *                USB-NCM is deliberately absent from this decision (owner's
  *                call): the AP behaves the same on the bench as in the field.
  */
-static bool ap_wanted(uint32_t now) {
+static bool ap_wanted(uint64_t now) {
 #if !CONFIG_NET_WIFI_AP
     (void)now;
     return false;
@@ -435,6 +510,7 @@ static void start_ap(void) {
     mdns_add_netif(nif);
 
     ap_up = true;
+    left_ms = 0;
     ap_clients_cached = 0;
     ap_clients_at = now_ms();
     ap_started_ms = now_ms();
@@ -462,13 +538,13 @@ static bool sta_enabled(void) { return (cyw43_state.itf_state & (1 << CYW43_ITF_
 
 /* The radio has just brought the AP up; give it a moment before a join or a
  * scan asks it to do something else on the other interface. */
-static bool ap_settling(uint32_t now) {
+static bool ap_settling(uint64_t now) {
     return ap_up && ap_started_ms && !timed_out(now, ap_started_ms, WIFI_AP_SETTLE_MS);
 }
 
 /* cyw43_wifi_ap_get_stas() is an ioctl. It used to run once per status poll
  * AND once per loop pass while the AP was a state; now once per 2 s. */
-static void refresh_ap_clients(uint32_t now) {
+static void refresh_ap_clients(uint64_t now) {
     if (!ap_up) { ap_clients_cached = 0; return; }
     if (!timed_out(now, ap_clients_at, 2000)) return;
     ap_clients_at = now;
@@ -519,26 +595,40 @@ static void begin_scan(void) {
     scan_done = false;
     if (cyw43_wifi_scan(&cyw43_state, &opts, NULL, scan_cb) != 0) {
         snprintf(last_error, sizeof(last_error), "scan failed to start");
+        crashlog_record(CRASHLOG_CAT_WIFI, "scan_failed", last_error);
         scanning = false;
+        last_scan_end = now_ms();
+        scan_fail_until = last_scan_end + WIFI_SCAN_FAIL_BACKOFF_MS;
         return;
     }
+    scan_fail_until = 0;
     scanning = true;
     scan_start = now_ms();
 }
 
 /* Strongest known network that is actually on the air — joining one that
- * isn't visible just burns the association timeout. */
-static const cfg_net_t *known_in_scan(void) {
+ * isn't visible just burns the association timeout. Prefer non-cooled-down
+ * saved SSIDs first, falling back to cooled-down ones only if none else are
+ * visible. */
+static const cfg_net_t *known_in_scan(uint64_t now) {
     const cfg_net_t *best = NULL;
     int16_t best_rssi = -32768;
+    const cfg_net_t *cool_best = NULL;
+    int16_t cool_rssi = -32768;
     for (int i = 0; i < scan_n; i++) {
         const cfg_net_t *k = cfg_net_find(scan[i].ssid);
-        if (k && scan[i].rssi > best_rssi) {
+        if (!k) continue;
+        if (ssid_cool_active(k->ssid, now)) {
+            if (scan[i].rssi > cool_rssi) {
+                cool_best = k;
+                cool_rssi = scan[i].rssi;
+            }
+        } else if (scan[i].rssi > best_rssi) {
             best = k;
             best_rssi = scan[i].rssi;
         }
     }
-    return best;
+    return best ? best : cool_best;
 }
 
 /* --- joining -------------------------------------------------------------- */
@@ -565,29 +655,39 @@ static const cfg_net_t *known_in_scan(void) {
 #define WIFI_WIN_AFTER_MS        60000u    /* station down this long before BT is interrupted */
 #define WIFI_WIN_MAX_MS          30000u    /* links closing + join + DHCP */
 #define WIFI_WIN_HARD_MS         45000u    /* ...unless a join is still resolving */
-#define WIFI_WIN_BACKOFF_MIN_MS 120000u
-#define WIFI_WIN_BACKOFF_MAX_MS 1800000u
-static uint32_t win_start;                 /* 0 = no window open */
-static uint32_t win_not_before;            /* next automatic window (after a failed one) */
+#define WIFI_WIN_BACKOFF_MIN_MS  60000u    /* 60 s -> 120 s -> 180 s cap for vehicle roaming */
+#define WIFI_WIN_BACKOFF_MAX_MS 180000u
+#define WIFI_WIN_RESET_IDLE_MS  600000u    /* reset backoff after 10 min since last attempt */
+static uint64_t win_start;                 /* 0 = no window open */
+static uint64_t win_not_before;            /* next automatic window (after a failed one) */
+static uint64_t last_win_try;              /* when the most recent window opened */
 static uint32_t win_backoff = WIFI_WIN_BACKOFF_MIN_MS;
 static uint32_t win_count, win_ok;
 static const char *win_reason = "";
+static char last_win_ssid[CFG_SSID_MAX + 1] = "";
 
-static void win_open(uint32_t now, const char *reason) {
+static void win_open(uint64_t now, const char *reason) {
     win_start = now ? now : 1;
+    last_win_try = win_start;
     win_reason = reason;
     win_count++;
+    if (pending_ssid[0]) {
+        snprintf(last_win_ssid, sizeof last_win_ssid, "%s", pending_ssid);
+    }
     printf("wifi: taking the radio from Bluetooth for a join (%s)\n", reason);
+    crashlog_record(CRASHLOG_CAT_WIFI, "bt_window_open", reason);
     le_release_radio(reason);
 }
 
-static void win_close(uint32_t now, bool joined) {
+static void win_close(uint64_t now, bool joined) {
     if (!win_start) return;
     win_start = 0;
     if (joined) {
         win_ok++;
         win_backoff = WIFI_WIN_BACKOFF_MIN_MS;
         win_not_before = 0;
+        last_win_try = 0;
+        last_win_ssid[0] = 0;
         printf("wifi: joined; Bluetooth may have the radio back\n");
     } else {
         win_not_before = now + win_backoff;
@@ -597,10 +697,24 @@ static void win_close(uint32_t now, bool joined) {
     }
 }
 
+/* Reset radio-window backoff when a different saved SSID appears in a scan or
+ * after 10 min have passed since the last window attempt. */
+static void win_maybe_reset(uint64_t now, const char *ssid) {
+    if (last_win_try && timed_out(now, last_win_try, WIFI_WIN_RESET_IDLE_MS)) {
+        win_backoff = WIFI_WIN_BACKOFF_MIN_MS;
+        win_not_before = 0;
+        last_win_try = 0;
+    }
+    if (ssid && ssid[0] && last_win_ssid[0] && strcmp(ssid, last_win_ssid) != 0) {
+        win_backoff = WIFI_WIN_BACKOFF_MIN_MS;
+        win_not_before = 0;
+    }
+}
+
 /* May an automatic window open now? (The user's Connect does not ask.) */
-static bool win_auto_ok(uint32_t now) {
+static bool win_auto_ok(uint64_t now) {
     return sta_down_at && timed_out(now, sta_down_at, WIFI_WIN_AFTER_MS)
-        && (win_not_before == 0 || (int32_t)(now - win_not_before) >= 0);
+        && (win_not_before == 0 || now >= win_not_before);
 }
 #endif
 
@@ -621,13 +735,16 @@ static void begin_join(const char *ssid, const char *psk) {
      * forever then WiFi waits forever, which is the right way round -- a
      * degraded network path beats a board that needs a power cycle.
      */
-    /* Coex "live" joins while BLE links stay up. A BLE scan still blocks.
+    /* Coex "live" joins while BLE links stay up. An active BLE scan on the
+     * radio still blocks (once paused via wifi_bt_scan_pause(), the radio is
+     * clear even though le_scanning() stays true so BLE resumes afterwards).
      * Classic paging or inquiry blocks even in that mode. */
+    const bool ble_scan = le_scanning() && le_scan_radio_active();
 #if CONFIG_BT_CLASSIC
     if (classic_radio_busy()
-        || (le_radio_busy() && !(coex_live() && !le_scanning()))) {
+        || (le_radio_busy() && !(coex_live() && !ble_scan))) {
 #else
-    if (le_radio_busy() && !(coex_live() && !le_scanning())) {
+    if (le_radio_busy() && !(coex_live() && !ble_scan)) {
 #endif
         if (!deferred_for_bt) {
             printf("wifi: deferring the join, Bluetooth has the radio\n");
@@ -649,7 +766,9 @@ static void begin_join(const char *ssid, const char *psk) {
                                                           : CYW43_AUTH_OPEN);
     if (err) {
         snprintf(last_error, sizeof(last_error), "connect_async err %d", err);
+        crashlog_record(CRASHLOG_CAT_WIFI, "join_failed", last_error);
         last_fail = now_ms();
+        ssid_cool_mark(ssid, last_fail);
         state = ST_IDLE;
         return;
     }
@@ -666,20 +785,25 @@ static void begin_join(const char *ssid, const char *psk) {
 }
 
 static void on_up(void) {
+    uint64_t now = now_ms();
     struct netif *nif = sta_netif();
     snprintf(ip_str, sizeof(ip_str), "%s", ip4addr_ntoa(netif_ip4_addr(nif)));
     last_error[0] = 0;
     down_since = 0;
     sta_down_at = 0;
+    rssi_poll_at = now;
+    rssi_bad_count = 0;
+    sta_ll_up_since = sta_ll ? now : 0;
+    ssid_cool_clear_all();
     if (state == ST_JOIN) {
-        last_join_ms = now_ms() - join_start;
+        last_join_ms = (uint32_t)(now - join_start);
         last_join_links = join_links;
         if (join_links > 0) joins_live_ok++;
         printf("wifi: joined in %lu ms with %d BLE link(s) open\n", (unsigned long)last_join_ms, join_links);
     }
     state = ST_UP;
 #if CONFIG_BT_LE
-    win_close(now_ms(), true);
+    win_close(now, true);
 #endif
     /* Registered here, not at init: the responder announces the netif's
      * address, and there isn't one until DHCP or AutoIP completes. */
@@ -691,6 +815,7 @@ static void on_up(void) {
 }
 
 static void wifi_ll_stop(void) {
+    sta_ll_up_since = 0;
     if (!sta_ll) { return; }
     sta_ll = false;
     struct netif *nif = sta_netif();
@@ -703,14 +828,27 @@ static void wifi_ll_stop(void) {
 }
 
 static void on_lost(const char *why) {
+    uint64_t now = now_ms();
     snprintf(last_error, sizeof(last_error), "%s", why);
     printf("wifi: %s\n", why);
+    crashlog_record(CRASHLOG_CAT_WIFI, "link_lost", why);
     noip_since = 0;
+    rssi_bad_count = 0;
     wifi_ll_stop();
+    if (cur_ssid[0]) { ssid_cool_mark(cur_ssid, now); }
     if (state == ST_JOIN && join_links > 0) joins_live_fail++;
     mdns_remove_netif(sta_netif());
+    /* Explicitly disassociate and drop the lwIP link so adopt_firmware_rejoin()
+     * cannot bounce in a zombie loop on a dead AP. */
+    if (sta_enabled() && !sta_parked) {
+        cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+        cyw43_state.wifi_join_state = 0;
+        cyw43_arch_lwip_begin();
+        cyw43_cb_tcpip_set_link_down(&cyw43_state, CYW43_ITF_STA);
+        cyw43_arch_lwip_end();
+    }
     strcpy(ip_str, "0.0.0.0");
-    last_fail = now_ms();
+    last_fail = now;
     down_since = 0;
     if (!sta_down_at) sta_down_at = last_fail ? last_fail : 1;
     state = ST_IDLE;
@@ -752,7 +890,7 @@ static void on_lost(const char *why) {
  * up, or the network changed). That still needs begin_join and still waits
  * for Bluetooth to go idle.
  */
-static bool adopt_firmware_rejoin(uint32_t now) {
+static bool adopt_firmware_rejoin(uint64_t now) {
     if (!cur_ssid[0] || !sta_enabled() || sta_parked) { return false; }
     struct netif *nif = sta_netif();
     const cfg_net_t *k = cfg_net_find(cur_ssid);
@@ -832,6 +970,7 @@ static void go_off(void) {
     last_error[0] = 0;
     down_since = 0;
     sta_parked = false;
+    left_ms = 0;
     state = ST_IDLE;
     printf("wifi: off -- the radio is Bluetooth's now\n");
 }
@@ -857,6 +996,7 @@ void wifi_apply_mode(void) {
         cur_ssid[0] = 0;
         state = ST_IDLE;
         sta_parked = false;
+        left_ms = 0;
         pending_scan = pending_join = false;
         return;
     }
@@ -931,6 +1071,7 @@ bool wifi_connect(const char *ssid, const char *psk) {
     /* Bluetooth holding the radio no longer stops a requested join: the poll
      * opens a radio window for it (see THE RADIO WINDOW). The network is
      * already saved above, so a refused window still keeps the credential. */
+    ssid_cool_clear_one(ssid);
     snprintf(pending_ssid, sizeof(pending_ssid), "%s", ssid);
     pending_join = true;
     return true;
@@ -955,7 +1096,9 @@ bool wifi_connect(const char *ssid, const char *psk) {
                                 * self-heals and a lost link is never latched */
 static void led_tick(void) {
     static bool inited, last_on;
-    static uint32_t last_write;
+    static uint64_t last_write;
+    /* Stop piling on SPI chip-GPIO ioctls when the CYW43 is timing out. */
+    if (cyw43_diag_consec_timeouts() >= CYW43_WEDGED_LED_LIMIT) { return; }
     /* This used to return early while `scanning || state == ST_JOIN`, because a
      * chip GPIO write during a join turned the recoverable ~10 s join stall
      * into a hard radio wedge. That was a workaround for task #37, whose real
@@ -974,15 +1117,15 @@ static void led_tick(void) {
     /* Re-evaluated every call (wifi_poll runs it every loop pass), so the
      * cadence follows the CURRENT state -- lose WiFi and it drops straight
      * back to the slow blink; lose the tunnel and solid drops to fast. */
+    uint64_t now = now_ms();
     bool want_on;
     if (wifi_is_up() && wg_is_confirmed()) {
         want_on = true;                    /* fully up: solid */
     } else {
-        uint32_t period = wifi_is_up() ? LED_FAST_MS : LED_SLOW_MS;
-        want_on = (now_ms() % period) < (period / 2);
+        uint64_t period = wifi_is_up() ? LED_FAST_MS : LED_SLOW_MS;
+        want_on = (now % period) < (period / 2);
     }
-    uint32_t now = now_ms();
-    if (!inited || want_on != last_on || (uint32_t)(now - last_write) >= LED_REASSERT_MS) {
+    if (!inited || want_on != last_on || (now - last_write) >= LED_REASSERT_MS) {
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, want_on);
         last_on = want_on;
         last_write = now;
@@ -999,13 +1142,50 @@ void wifi_poll(void) {
 
     led_tick();   /* link-state blink; see above */
 
+    uint64_t now = now_ms();
+
+    /* Wedged CYW43 self-recovery: after 8 consecutive ioctl timeouts, stop
+     * issuing more radio ioctls, record a crashlog, allow a short flush window
+     * for the SD worker, and (past the 5-minute boot-loop guard) power down
+     * WL_REG_ON and trigger a clean watchdog reset so the chip gets a real
+     * power-cycle reset. */
+    uint32_t cto = cyw43_diag_consec_timeouts();
+    if (cto >= CYW43_WEDGED_REBOOT_LIMIT) {
+        if (!wedged_at) {
+            wedged_at = now ? now : 1;
+            char detail[64];
+            snprintf(detail, sizeof detail, "consec_timeouts=%lu uptime=%llums",
+                     (unsigned long)cto, (unsigned long long)now);
+            printf("wifi: CYW43 wedged (%s)\n", detail);
+            crashlog_record(CRASHLOG_CAT_RADIO, "cyw43_wedged", detail);
+            return;
+        }
+#if CONFIG_SD_CRASHLOG
+        if (crashlog_pending_count() > 0 && !timed_out(now, wedged_at, CYW43_FLUSH_MAX_MS)) {
+            return;
+        }
+#endif
+        if (now >= CYW43_REBOOT_MIN_UP_MS) {
+            printf("wifi: powering down wedged CYW43 and rebooting @%llu ms\n",
+                   (unsigned long long)now);
+            launch_mark_requested();
+            gpio_init(CYW43_PIN_WL_REG_ON);
+            gpio_set_dir(CYW43_PIN_WL_REG_ON, GPIO_OUT);
+            gpio_put(CYW43_PIN_WL_REG_ON, 0);
+            busy_wait_ms(20);
+            watchdog_reboot(0, 0, 100);
+            for (;;) { __asm volatile("wfi"); }
+        }
+        return;
+    }
+    wedged_at = 0;
+
     /* Mode "off" still polls the context above -- lwIP's timers and the
      * Bluetooth side both ride on it -- but the station/AP machine below
      * must not run, or the idle rescan would put the radio straight back on
      * the air and undo the whole point. */
     if (wifi_is_off()) { return; }
 
-    uint32_t now = now_ms();
     refresh_ap_clients(now);
 
     /* How long the station has been without a network, whichever way it got
@@ -1020,6 +1200,7 @@ void wifi_poll(void) {
             pending_join = false;
             snprintf(last_error, sizeof(last_error), "Bluetooth did not release the radio");
         }
+        crashlog_record(CRASHLOG_CAT_WIFI, "bt_window_timeout", win_reason);
         win_close(now, false);
     }
 #endif
@@ -1052,6 +1233,7 @@ void wifi_poll(void) {
                 scan_done = true;
                 last_scan_end = now;
                 snprintf(last_error, sizeof(last_error), "scan timed out");
+                crashlog_record(CRASHLOG_CAT_WIFI, "scan_timeout", last_error);
             }
             return;
         }
@@ -1063,8 +1245,8 @@ void wifi_poll(void) {
 #if CONFIG_BT_CLASSIC
         if (classic_radio_busy()) return;
 #endif
-        if (le_radio_busy() && !(coex_live() && !le_scanning())) {
-            if (coex_live()) return;                /* live: only a BLE scan blocks; wait it out */
+        if (le_radio_busy() && !(coex_live() && !(le_scanning() && le_scan_radio_active()))) {
+            if (coex_live()) return;                /* live: wifi_bt_scan_pause() pauses BLE scan */
             if (!win_start) win_open(now, "connect");
             return;
         }
@@ -1076,12 +1258,17 @@ void wifi_poll(void) {
             stop_ap();
             ap_changed = now;
             sta_parked = false;
+            left_ms = 0;
         }
         const cfg_net_t *k = cfg_net_find(pending_ssid);
         begin_join(pending_ssid, k ? k->psk : NULL);
         return;
     }
-    if (pending_scan && !scanning && !ap_settling(now) && !le_scanning()) {
+#if CONFIG_BT_LE
+    if (pending_scan && !scanning && !ap_settling(now) && !le_scan_radio_active()) {
+#else
+    if (pending_scan && !scanning && !ap_settling(now)) {
+#endif
         pending_scan = false;
         begin_scan();
         return;
@@ -1097,6 +1284,7 @@ void wifi_poll(void) {
             scan_done = true;
             last_scan_end = now;
             snprintf(last_error, sizeof(last_error), "scan timed out");
+            crashlog_record(CRASHLOG_CAT_WIFI, "scan_timeout", last_error);
         }
     }
 
@@ -1169,8 +1357,23 @@ void wifi_poll(void) {
              * and settled -- re-enabling as soon as we were merely "not
              * settling" (i.e. still inside the leave gap, AP not yet started)
              * parked and unparked the station every pass, never let the AP
-             * start, and the ioctl churn tripped the watchdog. */
-            if (!ap_up) break;
+             * start, and the ioctl churn tripped the watchdog.
+             *
+             * However, if start_ap() stayed deferred past the leave gap (e.g.
+             * because bt_radio_busy() became true mid-gap), unpark the station
+             * so scanning and rejoining are never permanently deadlocked. */
+            if (!ap_up) {
+                if (left_ms && timed_out(now, left_ms, WIFI_LEAVE_GAP_MS + WIFI_AP_UNPARK_EXTRA_MS)) {
+                    printf("wifi: AP deferred too long with station parked; unparking station\n");
+                    cyw43_arch_enable_sta_mode();
+                    apply_radio_power();
+                    fix_default_route();
+                    sta_parked = false;
+                    left_ms = 0;
+                    pending_scan = true;
+                }
+                break;
+            }
             if (strcmp(active_mode(), "both") == 0) {
                 /* EXPERIMENTAL, and the reason `both` exists: the station
                  * comes back under the live AP and joins over it. It wedges
@@ -1181,6 +1384,7 @@ void wifi_poll(void) {
                 apply_radio_power();
                 fix_default_route();
                 sta_parked = false;
+                left_ms = 0;
                 pending_scan = true;
                 break;
             }
@@ -1199,20 +1403,28 @@ void wifi_poll(void) {
         if (strcmp(active_mode(), "both") == 0 && !ap_up) break;
         if (scan_done && !scanning) {
             scan_done = false;
-            const cfg_net_t *k = known_in_scan();
+            const cfg_net_t *k = known_in_scan(now);
 #if CONFIG_BT_LE
-            /* A saved network in range but Bluetooth holds the radio: after
-             * WIFI_WIN_AFTER_MS down, take a window and let the pending-join
-             * path run once the links have closed. */
-            if (k && le_radio_busy() && !(coex_live() && !le_scanning())) {
+            win_maybe_reset(now, k ? k->ssid : NULL);
+            /* A saved network in range but Bluetooth holds the radio: in coex
+             * "live" only a BLE scan blocks, so pause BLE scanning via
+             * pending_join + wifi_bt_scan_pause() without dropping links. In
+             * "window" mode, after WIFI_WIN_AFTER_MS down, take a bounded
+             * radio window and let the pending-join path run once links close. */
+            if (k && le_radio_busy() && !(coex_live() && !(le_scanning() && le_scan_radio_active()))) {
                 /* Bluetooth holds the radio. Never take the AP down (or touch
                  * the station) for a join that cannot start: the AP flip below
                  * followed by begin_join's deferral left NO interface up, every
                  * scan then failed ("scan failed to start") and nothing could
-                 * ever find a network again (bench, 2026-10-15). Join through a
-                 * window when one is allowed; the pending-join path does the AP
-                 * flip once the radio is actually free. */
-                if (!win_start && win_auto_ok(now)) {
+                 * ever find a network again (bench, 2026-10-15). */
+                if (coex_live()) {
+                    snprintf(pending_ssid, sizeof(pending_ssid), "%s", k->ssid);
+                    pending_join = true;
+                    if (!deferred_for_bt) {
+                        printf("wifi: '%s' in range; pausing BLE scan for live join\n", k->ssid);
+                        deferred_for_bt = true;
+                    }
+                } else if (!win_start && win_auto_ok(now)) {
                     snprintf(pending_ssid, sizeof(pending_ssid), "%s", k->ssid);
                     pending_join = true;
                     win_open(now, "rejoin");
@@ -1233,6 +1445,7 @@ void wifi_poll(void) {
                     stop_ap();
                     ap_changed = now;
                     sta_parked = false;
+                    left_ms = 0;
                 }
                 begin_join(k->ssid, k->psk);
             } else if (want_idle_scan(now) && !ap_busy()) {
@@ -1301,11 +1514,50 @@ void wifi_poll(void) {
                 snprintf(ip_str, sizeof ip_str, "%s", ip4addr_ntoa(netif_ip4_addr(nif)));
                 printf("wifi: DHCP lease %s replaced link-local\n", ip_str);
                 mdns_announce_all();
-            } else if (sta_ll && timed_out(now, ll_kick, ETH_DHCP_KICK_MS)) {
-                ll_kick = now;
-                cyw43_arch_lwip_begin();
-                dhcp_start(nif);
-                cyw43_arch_lwip_end();
+            } else {
+                /* Detect DHCP lease renewal to a new IPv4 address (or AutoIP
+                 * re-pick) and re-announce mDNS with the new address. */
+                char cur_ip[16];
+                ip4addr_ntoa_r(netif_ip4_addr(nif), cur_ip, sizeof cur_ip);
+                if (strcmp(cur_ip, ip_str) != 0) {
+                    snprintf(ip_str, sizeof ip_str, "%s", cur_ip);
+                    printf("wifi: IP changed to %s\n", ip_str);
+                    mdns_announce_all();
+                }
+                /* Do not stay trapped on 169.254 AutoIP forever when no DHCP
+                 * lease arrives and saved networks exist: leave and rescan. */
+                if (sta_ll && sta_ll_up_since
+                    && timed_out(now, sta_ll_up_since, WIFI_AUTOIP_MAX_MS)
+                    && cfg_net_count() > 0) {
+                    on_lost("autoip timeout");
+                    pending_scan = true;
+                    break;
+                }
+                if (sta_ll && timed_out(now, ll_kick, ETH_DHCP_KICK_MS)) {
+                    ll_kick = now;
+                    cyw43_arch_lwip_begin();
+                    dhcp_start(nif);
+                    cyw43_arch_lwip_end();
+                }
+            }
+            /* Periodic RSSI probe (~30 s, only when not scanning) to catch a
+             * silent AP disappearance where CYW43 never delivers DISASSOC. */
+            if (!scanning && timed_out(now, rssi_poll_at, WIFI_RSSI_POLL_MS)) {
+                rssi_poll_at = now;
+                int32_t rssi = 0;
+                int rrc = cyw43_wifi_get_rssi(&cyw43_state, &rssi);
+                if (rrc != 0 || rssi == 0) {
+                    rssi_bad_count++;
+                    printf("wifi: rssi check failed (rc=%d, rssi=%ld, %u/%u)\n",
+                           rrc, (long)rssi, (unsigned)rssi_bad_count,
+                           (unsigned)WIFI_RSSI_BAD_LIMIT);
+                    if (rssi_bad_count >= WIFI_RSSI_BAD_LIMIT) {
+                        on_lost("silent AP drop");
+                        break;
+                    }
+                } else {
+                    rssi_bad_count = 0;
+                }
             }
         } else if (down_since == 0) {
             /* Require the failure to persist: link status flaps during normal
@@ -1356,6 +1608,13 @@ bool wifi_bt_hold(void) {
      * has come back. Launch now and a skipped boot do not. */
     if (launch_radio_hold()) return true;
     return wifi_bt_hold_base();
+}
+
+bool wifi_bt_scan_pause(void) {
+    if (!driver_up || wifi_is_off()) return false;
+    if (pending_scan || scanning) return true;
+    if (coex_live() && (pending_join || state == ST_JOIN)) return true;
+    return false;
 }
 
 const char *wifi_ip(void) { return ip_str; }
@@ -1410,8 +1669,8 @@ int wifi_status_json(char *buf, size_t cap) {
                     deferred_for_bt ? "true" : "false", (unsigned long)fw_rejoins,
 #if CONFIG_BT_LE
                     win_start ? win_reason : "closed", (unsigned long)win_count, (unsigned long)win_ok,
-                    win_not_before && (int32_t)(win_not_before - now_ms()) > 0
-                        ? (long)((win_not_before - now_ms()) / 1000) : 0L
+                    win_not_before && win_not_before > now_ms()
+                        ? (long)((win_not_before - now_ms()) / 1000ULL) : 0L
 #else
                     "n/a", 0UL, 0UL, 0L
 #endif
@@ -1446,4 +1705,42 @@ int wifi_scan_json(char *buf, size_t cap) {
     }
     n += (size_t)snprintf(buf + n, cap - n, "]}");
     return (int)n;
+}
+
+void wifi_diag_snap(wifi_diag_t *out) {
+    if (!out) { return; }
+    memset(out, 0, sizeof *out);
+    if (!driver_up) {
+        out->mode = 0;
+    } else if (state == ST_UP) {
+        out->mode = 3;
+    } else if (state == ST_JOIN) {
+        out->mode = 2;
+    } else if (ap_up && (strcmp(active_mode(), "ap") == 0 || sta_parked)) {
+        out->mode = 4;
+    } else {
+        out->mode = 1;
+    }
+    out->driver_up        = driver_up;
+    out->ap_up            = ap_up;
+    out->scanning         = scanning;
+    out->deferred_for_bt  = deferred_for_bt;
+    out->radio_join_state = (uint32_t)cyw43_state.wifi_join_state;
+    out->fw_rejoins       = fw_rejoins;
+    out->last_join_ms     = last_join_ms;
+    out->live_joins_ok    = (uint16_t)(joins_live_ok > 0xFFFFu ? 0xFFFFu : joins_live_ok);
+    out->live_joins_fail  = (uint16_t)(joins_live_fail > 0xFFFFu ? 0xFFFFu : joins_live_fail);
+#if CONFIG_BT_LE
+    out->win_count        = win_count;
+#endif
+    if (driver_up) {
+        struct netif *nif = sta_netif();
+        out->link_up    = netif_is_link_up(nif);
+        out->ip4        = ip4_addr_get_u32(netif_ip4_addr(nif));
+        out->dhcp_state = netif_dhcp_data(nif) ? (int8_t)netif_dhcp_data(nif)->state : -1;
+    } else {
+        out->dhcp_state = -1;
+    }
+    snprintf(out->ssid, sizeof out->ssid, "%s", cur_ssid);
+    snprintf(out->last_error, sizeof out->last_error, "%s", last_error);
 }

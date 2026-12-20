@@ -156,6 +156,9 @@ uint8_t att_server_register_can_send_now_callback(btstack_context_callback_regis
 uint8_t att_server_request_to_send_notification(btstack_context_callback_registration_t *cb, hci_con_handle_t con) {
     return att_server_register_can_send_now_callback(cb, con);
 }
+uint8_t att_server_request_to_send_indication(btstack_context_callback_registration_t *cb, hci_con_handle_t con) {
+    return att_server_register_can_send_now_callback(cb, con);
+}
 uint16_t att_read_callback_handle_blob(const uint8_t *blob, uint16_t blob_size,
                                        uint16_t offset, uint8_t *buf, uint16_t buf_size) {
     if (!buf) { return blob_size; }
@@ -479,6 +482,136 @@ static void test_gatt_composable_and_rw(void) {
     CHECK(gatt_server_smp_enabled(), "System SMP intact after modA unload");
 }
 
+static void test_gatt_conflicts_and_service_changed(void) {
+    void *modA = (void *)(uintptr_t)0xA101;
+    void *modB = (void *)(uintptr_t)0xB202;
+    const uint8_t peer1[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x01 };
+    const char *SMP_SVC = "8d53dc1d-1db7-4cd3-868b-8a527460aa84";
+    const char *SMP_CHR = "da2e7828-fbce-4e01-ae9e-261174997c48";
+    const char *NUS_SVC = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+    const char *NUS_RX  = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+    const char *NUS_TX  = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+    const char *err = NULL;
+    const char *rej_msg = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0040, .role = 1 };
+    memcpy(g_devs[0].addr, peer1, 6);
+
+    gatt_server_init("btgw-conflict");
+    gatt_server_set_hooks(read_tramp, on_gatts_event);
+    CHECK(gatt_server_set_smp(true, &err), "enable system SMP");
+    CHECK(gatt_server_set_ws(true, &err), "enable system NUS");
+
+    /* Subscribe peer1 to Service Changed (0x2A05): queues one-shot connect Service Changed */
+    uint16_t sc_h = find_handle_u16(0x2A05);
+    CHECK(sc_h != 0, "0x2A05 present");
+    g_ind_count = 0;
+    g_csn_cb = NULL;
+    g_can_send = 1;
+    uint8_t cccd_ind[2] = { 0x02, 0x00 };
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "subscribe 0x2A05");
+    CHECK(g_ind_count == 0 && g_csn_cb != NULL, "connect Service Changed queued asynchronously after CCCD write");
+    g_csn_cb->callback(g_csn_cb->context);
+    CHECK(g_ind_count == 1 && g_last_ind_handle == sc_h && g_last_ind_len == 4, "connect Service Changed delivered");
+    uint16_t conn_sc_start = (uint16_t)(g_last_ind_val[0] | ((uint16_t)g_last_ind_val[1] << 8));
+    uint16_t conn_sc_end   = (uint16_t)(g_last_ind_val[2] | ((uint16_t)g_last_ind_val[3] << 8));
+    CHECK(conn_sc_start == (uint16_t)(sc_h + 2) && conn_sc_end == 0xFFFF,
+          "connect Service Changed covers everything after GAP/GATT");
+    /* Re-subscribing on the same connection must NOT loop */
+    g_csn_cb = NULL;
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "re-subscribe 0x2A05");
+    CHECK(g_csn_cb == NULL, "connect Service Changed fires only once per connection");
+    /* After disconnect + reconnect, it fires fresh again */
+    gatt_server_on_disconnect(0x0040, peer1);
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "subscribe 0x2A05 after reconnect");
+    CHECK(g_csn_cb != NULL, "connect Service Changed re-arms after disconnect");
+    g_csn_cb->callback(g_csn_cb->context);
+    CHECK(g_ind_count == 2, "reconnect Service Changed delivered");
+
+    /* 1. Reject reserved GAP/GATT characteristic UUIDs and active system SMP/NUS service & char UUIDs */
+    CHECK(gatt_server_begin_owner(modA, &err), "modA begin");
+    CHECK(!gatt_server_add_service_owner(modA, SMP_SVC, &err), "active SMP service UUID rejected");
+    CHECK(gatt_server_last_rej(&rej_msg) == GATTS_REJ_SVC_EXISTS, "SMP svc rej == SVC_EXISTS");
+    CHECK(!gatt_server_add_service_owner(modA, NUS_SVC, &err), "active NUS service UUID rejected");
+    CHECK(gatt_server_last_rej(&rej_msg) == GATTS_REJ_SVC_EXISTS, "NUS svc rej == SVC_EXISTS");
+
+    CHECK(gatt_server_add_service_owner(modA, "ccc0", &err), "modA custom service ccc0 ok");
+    CHECK(gatt_server_add_chr_owner(modA, "2a00", 0x02, NULL, 0, NULL, &err) == -17, "reserved GAP Device Name 2a00 rejected");
+    CHECK(gatt_server_last_rej(&rej_msg) == GATTS_REJ_CHR_EXISTS, "2a00 rej == CHR_EXISTS");
+    CHECK(gatt_server_add_chr_owner(modA, "2a05", 0x20, NULL, 0, NULL, &err) == -17, "reserved GATT Service Changed 2a05 rejected");
+    CHECK(gatt_server_add_chr_owner(modA, SMP_CHR, 0x04 | 0x10, NULL, 0, NULL, &err) == -17, "active system SMP chr rejected");
+    CHECK(gatt_server_last_rej(&rej_msg) == GATTS_REJ_CHR_EXISTS, "SMP chr rej == CHR_EXISTS");
+    CHECK(gatt_server_add_chr_owner(modA, NUS_RX, 0x08, NULL, 0, NULL, &err) == -17, "active system NUS RX chr rejected");
+    CHECK(gatt_server_add_chr_owner(modA, NUS_TX, 0x10, NULL, 0, NULL, &err) == -17, "active system NUS TX chr rejected");
+    CHECK(gatt_server_add_chr_owner(modA, "ccc1", 0x02, NULL, 0, NULL, &err) >= 0, "modA custom chr ccc1 ok");
+
+    /* 2. Targeted Service Changed range on PEX commit (starts AFTER system SMP+NUS handles!)
+     *    and queued delivery when controller is busy (g_can_send == 0). */
+    g_ind_count = 0;
+    g_csn_cb = NULL;
+    g_can_send = 0;
+    CHECK(gatt_server_commit_owner(modA, &err), "modA commit while controller busy");
+    CHECK(g_ind_count == 0 && g_csn_cb != NULL, "Service Changed queued via request_to_send when busy");
+    g_can_send = 1;
+    g_csn_cb->callback(g_csn_cb->context);
+    CHECK(g_ind_count == 1 && g_last_ind_handle == sc_h && g_last_ind_len == 4, "queued Service Changed delivered");
+    uint16_t sc_start = (uint16_t)(g_last_ind_val[0] | ((uint16_t)g_last_ind_val[1] << 8));
+    uint16_t sc_end   = (uint16_t)(g_last_ind_val[2] | ((uint16_t)g_last_ind_val[3] << 8));
+    uint16_t h_ccc1   = find_handle_u16(0xCCC1);
+    CHECK(sc_start > sc_h + 1 && sc_start <= h_ccc1 && sc_end == 0xFFFF,
+          "PEX commit Service Changed range preserves GAP/GATT/SMP/NUS handles");
+
+    /* 3. Cross-owner characteristic conflict rejection (modB cannot steal modA's ccc1) */
+    CHECK(gatt_server_begin_owner(modB, &err), "modB begin");
+    CHECK(gatt_server_add_service_owner(modB, "ddd0", &err), "modB distinct svc ddd0 ok");
+    CHECK(gatt_server_add_chr_owner(modB, "ccc1", 0x02, NULL, 0, NULL, &err) == -17,
+          "modB cannot register modA's active char UUID ccc1");
+    CHECK(gatt_server_last_rej(&rej_msg) == GATTS_REJ_CHR_EXISTS, "cross-owner chr rej == CHR_EXISTS");
+
+    /* 4. Disabling system SMP and NUS allows a PEX module to register and own those exact UUIDs */
+    CHECK(gatt_server_set_smp(false, &err), "disable system SMP");
+    CHECK(gatt_server_set_ws(false, &err), "disable system NUS");
+
+    CHECK(gatt_server_begin_owner(modB, &err), "modB begin to claim disabled SMP + NUS");
+    CHECK(gatt_server_add_service_owner(modB, SMP_SVC, &err), "modB claims SMP svc when system SMP disabled");
+    int pex_smp_chr = gatt_server_add_chr_owner(modB, SMP_CHR, 0x04 | 0x08 | 0x10, NULL, 0, NULL, &err);
+    CHECK(pex_smp_chr >= 0, "modB claims SMP chr when system SMP disabled");
+    CHECK(gatt_server_add_service_owner(modB, NUS_SVC, &err), "modB claims NUS svc when system NUS disabled");
+    int pex_nus_rx = gatt_server_add_chr_owner(modB, NUS_RX, 0x08, NULL, 0, NULL, &err);
+    int pex_nus_tx = gatt_server_add_chr_owner(modB, NUS_TX, 0x10, NULL, 0, NULL, &err);
+    CHECK(pex_nus_rx >= 0 && pex_nus_tx >= 0, "modB claims NUS RX/TX when system NUS disabled");
+    CHECK(gatt_server_commit_owner(modB, &err), "modB commit SMP+NUS succeeds");
+
+    /* Verify writes to PEX-owned SMP_CHR emit PEX_BT_LOCAL_WRITE instead of system SMP hijack */
+    uint16_t h_pex_smp = 0;
+    for (int i = 0; i < g_db_n; i++) {
+        if (!g_db[i].is_svc && g_db[i].is_128 &&
+            g_db[i].uuid128[0] == 0xda && g_db[i].uuid128[1] == 0x2e && g_db[i].uuid128[15] == 0x48) {
+            h_pex_smp = g_db[i].handle;
+            break;
+        }
+    }
+    CHECK(h_pex_smp != 0, "PEX-owned SMP char handle present");
+    g_ev_n = 0;
+    uint8_t payload[] = { 0x01, 0x02, 0x03 };
+    CHECK(g_att_write_cb(0x0040, h_pex_smp, 0, 0, payload, sizeof payload) == 0, "write to PEX SMP char ok");
+    CHECK(g_ev_n == 1 && g_evs[0].kind == 26 && g_evs[0].chr == pex_smp_chr,
+          "write to PEX-owned SMP char delivered to PEX (not hijacked by system SMP)");
+
+    /* 5. Re-enabling system SMP or NUS while modB holds those UUIDs MUST be rejected */
+    CHECK(!gatt_server_set_smp(true, &err), "system SMP re-enable blocked while modB holds SMP UUID");
+    CHECK(gatt_server_last_rej(&rej_msg) == GATTS_REJ_SVC_EXISTS, "system SMP conflict == SVC_EXISTS");
+    CHECK(!gatt_server_set_ws(true, &err), "system NUS re-enable blocked while modB holds NUS UUID");
+    CHECK(gatt_server_last_rej(&rej_msg) == GATTS_REJ_SVC_EXISTS, "system NUS conflict == SVC_EXISTS");
+
+    /* 6. Once modB unloads, system SMP & NUS can be re-enabled cleanly */
+    CHECK(gatt_server_remove_owner(modB), "modB removed");
+    CHECK(gatt_server_set_smp(true, &err), "system SMP re-enables cleanly after modB unload");
+    CHECK(gatt_server_set_ws(true, &err), "system NUS re-enables cleanly after modB unload");
+    CHECK(gatt_server_remove_owner(modA), "modA removed");
+}
+
 static int g_state_cb_n;
 static int g_last_state_flags;
 static char g_last_state_mode[24];
@@ -611,11 +744,109 @@ static void test_discovery_policy_and_3layer_adv(void) {
     bt_adv_unload(modA);
     CHECK(g_adv_on == 1 && g_adv_type == 0x00 && g_adv_imin == 320,
           "Layer 3 + default 200ms interval restored after modA unload");
+
+    /* Disabling SMP while NUS is enabled still advertises NUS 128-bit UUID in ScanRsp */
+    CHECK(gatt_server_set_smp(false, &err), "disable SMP");
+    CHECK(gatt_server_set_ws(true, &err), "enable NUS");
+    bt_adv_refresh();
+    CHECK(scan_has_u128_prefix(g_scan_data, g_scan_len, 0x9e, 0x6e),
+          "Layer 3 ScanRsp advertises NUS UUID when SMP is disabled");
+}
+
+static int g_ws_rx_count;
+static char g_ws_last_line[1600];
+static void on_ws_rx_test(uint16_t con_handle, const char *line) {
+    (void)con_handle;
+    g_ws_rx_count++;
+    snprintf(g_ws_last_line, sizeof g_ws_last_line, "%s", line ? line : "");
+}
+
+static void test_nus_invalid_data_recovery(void) {
+    const uint8_t peer[6] = { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99 };
+    const char *err = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0060, .role = 1 };
+    memcpy(g_devs[0].addr, peer, 6);
+
+    gatt_server_init("btgw-fuzz");
+    gatt_server_set_ws_handler(on_ws_rx_test);
+    CHECK(gatt_server_set_ws(true, &err), "enable NUS for malformed-data test");
+
+    /* Find NUS RX handle (6e400002-b5a3-f393-e0a9-e50e24dcca9e) */
+    uint16_t rx_h = 0;
+    for (int i = 0; i < g_db_n; i++) {
+        if (!g_db[i].is_svc && g_db[i].is_128 &&
+            (g_db[i].uuid128[0] == 0x6e && g_db[i].uuid128[1] == 0x40 &&
+             g_db[i].uuid128[2] == 0x00 && g_db[i].uuid128[3] == 0x02)) {
+            rx_h = g_db[i].handle;
+            break;
+        }
+    }
+    CHECK(rx_h != 0, "found NUS RX handle in ATT DB");
+
+    g_ws_rx_count = 0;
+    g_ws_last_line[0] = 0;
+
+    /* 1. Non-zero offset rejected cleanly */
+    uint8_t sample[] = "{\"id\":1}\n";
+    CHECK(g_att_write_cb(0x0060, rx_h, 0, 5, sample, sizeof sample - 1) != 0,
+          "NUS RX rejects non-zero offset");
+
+    /* 2. Empty write and blank newlines do not emit bogus lines */
+    uint8_t blank[] = "\r\n\n\r\n";
+    CHECK(g_att_write_cb(0x0060, rx_h, 0, 0, blank, 0) == 0, "NUS RX accepts 0-byte write safely");
+    CHECK(g_att_write_cb(0x0060, rx_h, 0, 0, blank, sizeof blank - 1) == 0, "NUS RX ignores blank newlines");
+    gatt_server_ws_poll();
+    CHECK(g_ws_rx_count == 0, "blank newlines emitted 0 lines");
+
+    /* 3. Runaway unterminated line (>=1600 bytes without '\n') must reject AND auto-recover */
+    uint8_t junk[200];
+    memset(junk, 'A', sizeof junk);
+    for (int k = 0; k < 7; k++) {
+        CHECK(g_att_write_cb(0x0060, rx_h, 0, 0, junk, sizeof junk) == 0, "NUS RX junk chunk");
+    }
+    CHECK(g_att_write_cb(0x0060, rx_h, 0, 0, junk, sizeof junk) != 0, "NUS RX rejects overflow chunk 8/8");
+
+    /* Immediately after overflow rejection, a valid command must succeed without wedging! */
+    uint8_t ok_cmd[] = "{\"id\":7,\"op\":\"sys.info\"}\n";
+    CHECK(g_att_write_cb(0x0060, rx_h, 0, 0, ok_cmd, (uint16_t)(sizeof ok_cmd - 1)) == 0,
+          "NUS RX recovers immediately after runaway overflow");
+    gatt_server_ws_poll();
+    CHECK(g_ws_rx_count == 1 && strcmp(g_ws_last_line, "{\"id\":7,\"op\":\"sys.info\"}") == 0,
+          "valid command delivered cleanly after overflow");
+
+    /* 3b. Large line (~1300 bytes, e.g. peer-forwarded smp.call) fits without truncation */
+    char big[1320];
+    memset(big, 'B', sizeof big);
+    memcpy(big, "{\"node\":\"p1\",\"id\":8,\"b\":\"", 25);
+    memcpy(big + 1300, "\"}\n", 3);
+    size_t big_len = 1303;
+    for (size_t off = 0; off < big_len; off += 200) {
+        uint16_t n = (uint16_t)((big_len - off > 200) ? 200 : (big_len - off));
+        CHECK(g_att_write_cb(0x0060, rx_h, 0, 0, (uint8_t *)(big + off), n) == 0,
+              "NUS RX accepts large line chunk");
+    }
+    gatt_server_ws_poll();
+    CHECK(g_ws_rx_count == 2 && strlen(g_ws_last_line) == 1302 &&
+          strncmp(g_ws_last_line, "{\"node\":\"p1\",\"id\":8,\"b\":\"", 25) == 0 &&
+          strcmp(g_ws_last_line + 1300, "\"}") == 0,
+          "large 1302-byte line delivered intact over NUS RX");
+
+    /* 4. Embedded NUL bytes are stripped so line isn't silently truncated */
+    uint8_t nul_cmd[] = { '{', '"', 'i', 'd', '"', '\0', ':', '9', '}', '\n' };
+    CHECK(g_att_write_cb(0x0060, rx_h, 0, 0, nul_cmd, sizeof nul_cmd) == 0,
+          "NUS RX handles embedded NUL byte safely");
+    gatt_server_ws_poll();
+    CHECK(g_ws_rx_count == 3 && strcmp(g_ws_last_line, "{\"id\":9}") == 0,
+          "NUS RX strips embedded NUL without wedging");
 }
 
 int main(void) {
     test_gatt_composable_and_rw();
+    test_gatt_conflicts_and_service_changed();
     test_discovery_policy_and_3layer_adv();
+    test_nus_invalid_data_recovery();
     printf("bt_peripheral_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

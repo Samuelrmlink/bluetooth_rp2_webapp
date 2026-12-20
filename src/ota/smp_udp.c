@@ -26,9 +26,23 @@ static uint8_t req_buf[SMP_BUF];
 static uint8_t rsp_buf[SMP_BUF];
 static size_t req_len;
 static bool req_pending;
+static smp_done_fn req_cb;
+static void *req_ctx;
 static ip_addr_t req_addr;
 static uint16_t req_port;
 static uint32_t dropped;
+
+bool smp_submit(const uint8_t *req, size_t len, smp_done_fn cb, void *ctx) {
+    if (req_pending || !req || len == 0 || len > sizeof req_buf) {
+        return false;
+    }
+    memcpy(req_buf, req, len);
+    req_len = len;
+    req_cb = cb;
+    req_ctx = ctx;
+    req_pending = true;
+    return true;
+}
 
 static void on_rx(void *arg, struct udp_pcb *p, struct pbuf *pb, const ip_addr_t *addr, u16_t port) {
     (void)arg; (void)p;
@@ -38,16 +52,19 @@ static void on_rx(void *arg, struct udp_pcb *p, struct pbuf *pb, const ip_addr_t
         req_len = pbuf_copy_partial(pb, req_buf, pb->tot_len, 0);
         req_addr = *addr;
         req_port = port;
+        req_cb = NULL;
+        req_ctx = NULL;
         req_pending = true;
     }
     pbuf_free(pb);
 }
 
-static void send_rsp(size_t n) {
+static void send_rsp(const ip_addr_t *addr, uint16_t port, size_t n) {
+    if (!pcb) return;
     struct pbuf *pb = pbuf_alloc(PBUF_TRANSPORT, (u16_t)n, PBUF_RAM);
     if (!pb) return;
     memcpy(pb->payload, rsp_buf, n);
-    udp_sendto(pcb, pb, &req_addr, req_port);
+    udp_sendto(pcb, pb, addr, port);
     pbuf_free(pb);
 }
 
@@ -89,9 +106,19 @@ void ota_tick(void) {
                me < 0 ? '?' : (char)("AB"[me]));
     }
     if (req_pending) {
+        smp_done_fn cb = req_cb;
+        void *ctx = req_ctx;
+        ip_addr_t addr = req_addr;
+        uint16_t port = req_port;
         size_t n = smp_process(req_buf, req_len, rsp_buf, sizeof rsp_buf);
-        if (n) send_rsp(n);
+        req_cb = NULL;
+        req_ctx = NULL;
         req_pending = false;
+        if (cb) {
+            cb(ctx, rsp_buf, n);
+        } else if (n) {
+            send_rsp(&addr, port, n);
+        }
     }
     smp_os_tick(now);
     smp_fs_tick(now);

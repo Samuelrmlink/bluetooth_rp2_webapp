@@ -59,6 +59,14 @@ typedef struct {
 /* Process one frame; returns the response length (0 = nothing to send). */
 size_t smp_process(const uint8_t *frame, size_t n, uint8_t *out, size_t cap);
 
+/* Asynchronous main-loop SMP submission. Transports (UDP, BLE GATT, WebSocket
+ * smp.call, USB CDC / UART serial) submit a request frame here and receive the
+ * response via cb() once ota_tick() executes smp_process() on core0's main-loop
+ * stack (safe for flash erases/writes). Returns false if an SMP call is already
+ * in flight or the frame is invalid/oversized. */
+typedef void (*smp_done_fn)(void *ctx, const uint8_t *rsp, size_t rsp_len);
+bool smp_submit(const uint8_t *req, size_t len, smp_done_fn cb, void *ctx);
+
 /* Group tables, one per file. Terminated by fn == NULL. */
 extern const smp_cmd_t smp_os_cmds[];
 extern const smp_cmd_t smp_img_cmds[];

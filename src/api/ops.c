@@ -38,6 +38,9 @@ extern const op_module_t op_module_eth;
 #if CONFIG_SD
 extern const op_module_t op_module_sd;
 #endif
+#if CONFIG_SD_CRASHLOG
+extern const op_module_t op_module_crashlog;
+#endif
 #if CONFIG_NET_UPLINK
 extern const op_module_t op_module_uplink;
 #endif
@@ -82,6 +85,9 @@ static const op_module_t *const modules[] = {
 #endif
 #if CONFIG_SD
     &op_module_sd,
+#endif
+#if CONFIG_SD_CRASHLOG
+    &op_module_crashlog,
 #endif
 #if CONFIG_NET_UPLINK
     &op_module_uplink,

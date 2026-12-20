@@ -1,4 +1,5 @@
 #include "net/wg.h"
+#include "util/crashlog.h"
 
 #if CONFIG_NET_WIREGUARD
 
@@ -128,10 +129,11 @@ static void wg_bump_epoch(void) {
  * length of the previous uptime.
  */
 void wireguard_tai64n_now(uint8_t *output) {
-    /* 2^62 + seconds since 1970, per the TAI64 label format. */
-    uint64_t millis = (uint64_t)to_ms_since_boot(get_absolute_time());
-    uint64_t seconds = 0x400000000000000aULL + tai64n_offset_s + (millis / 1000u);
-    uint32_t nanos = (uint32_t)((millis % 1000u) * 1000000u);
+    /* 2^62 + seconds since 1970, per the TAI64 label format. Use 64-bit
+     * microseconds so uptime past 49.7 days never wraps TAI64N backwards. */
+    uint64_t millis = to_us_since_boot(get_absolute_time()) / 1000ULL;
+    uint64_t seconds = 0x400000000000000aULL + tai64n_offset_s + (millis / 1000ULL);
+    uint32_t nanos = (uint32_t)((millis % 1000ULL) * 1000000ULL);
     for (int i = 0; i < 8; i++) { output[i] = (uint8_t)(seconds >> (56 - 8 * i)); }
     for (int i = 0; i < 4; i++) { output[8 + i] = (uint8_t)(nanos >> (24 - 8 * i)); }
 }
@@ -178,8 +180,11 @@ static uint8_t peer_index = WIREGUARDIF_INVALID_INDEX;
 static uint64_t rx_bytes, tx_bytes;
 static uint32_t connect_attempts, handshakes;
 static uint32_t last_handshake_ms;
+static uint32_t last_keypair_ms;
+static uint32_t last_connect_try;
 static bool was_connected;
 static bool was_confirmed;
+static bool uplink_paused;
 static netif_output_fn inner_output;
 
 /* The liveness probe -- see wg_is_confirmed() for why it has to exist. */
@@ -351,6 +356,9 @@ void wg_down(void) {
     netif_set_down(&wg_netif);
     was_connected = false;
     was_confirmed = false;
+    uplink_paused = false;
+    last_connect_try = 0;
+    last_keypair_ms = 0;
     printf("wg: peer disconnected (the netif stays; see wg.c)\n");
 }
 
@@ -454,11 +462,15 @@ bool wg_is_connected(void) {
 }
 
 /* The one peer, reached through the device struct the netif carries. */
-static const struct wireguard_peer *peer0(void) {
+static struct wireguard_peer *peer0_mut(void) {
     if (!netif_added || !wg_netif.state) { return NULL; }
-    const struct wireguard_device *dev = (const struct wireguard_device *)wg_netif.state;
-    const struct wireguard_peer *pr = &dev->peers[0];
+    struct wireguard_device *dev = (struct wireguard_device *)wg_netif.state;
+    struct wireguard_peer *pr = &dev->peers[0];
     return pr->valid ? pr : NULL;
+}
+
+static const struct wireguard_peer *peer0(void) {
+    return peer0_mut();
 }
 
 /*
@@ -536,24 +548,67 @@ void wg_tick(void) {
     if (!netif_added || peer_index == WIREGUARDIF_INVALID_INDEX) { return; }
     /* No tunnel activity -- not even a handshake attempt -- until an uplink
      * is up: the WiFi station associated AND addressed, or Ethernet with a
-     * gateway. With WiFi alone that is exactly the old wifi_is_up() gate
-     * (WireGuard must not contend for the shared radio while WiFi is still
-     * associating); an uplink drop pauses new attempts. */
-    if (!uplink_any_up()) { return; }
+     * gateway. While no uplink is up, emit wg.state down (if previously up)
+     * and clear peer->active so wireguardif_tmr() does not burn CPU on
+     * Curve25519 handshakes every 5 s while out of Wi-Fi range. */
+    if (!uplink_any_up()) {
+        if (was_connected || was_confirmed) {
+            was_connected = false;
+            was_confirmed = false;
+            printf("wg: uplink down -- pausing tunnel\n");
+            emit_state(false, false);
+        }
+        struct wireguard_peer *pr = peer0_mut();
+        if (pr && (pr->active || pr->send_handshake)) {
+            pr->active = false;
+            pr->send_handshake = false;
+            uplink_paused = true;
+        }
+        return;
+    }
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (uplink_paused) {
+        uplink_paused = false;
+        last_connect_try = 0;
+        struct wireguard_peer *pr = peer0_mut();
+        if (pr) {
+            if (wg_is_connected()) {
+                pr->active = true;
+                wireguardif_send_keepalive_now(&wg_netif, peer_index);
+            } else {
+                wireguardif_connect(&wg_netif, peer_index);
+                connect_attempts++;
+                last_connect_try = now ? now : 1;
+            }
+        }
+    }
 
     bool up = wg_is_connected();
     bool confirmed = wg_is_confirmed();
     if (up && !was_connected) {
-        handshakes++;
-        last_handshake_ms = to_ms_since_boot(get_absolute_time());
-        printf("wg: handshake complete with %s:%u\n",
-               ipaddr_ntoa(&cfg.endpoint), (unsigned)cfg.endpoint_port);
+        const struct wireguard_peer *pr = peer0();
+        uint32_t kp_ms = (pr && pr->curr_keypair.valid) ? pr->curr_keypair.keypair_millis : 0;
+        if (!last_keypair_ms || (kp_ms && kp_ms != last_keypair_ms)) {
+            handshakes++;
+            last_handshake_ms = now;
+            if (kp_ms) { last_keypair_ms = kp_ms; }
+            printf("wg: handshake complete with %s:%u\n",
+                   ipaddr_ntoa(&cfg.endpoint), (unsigned)cfg.endpoint_port);
+        } else {
+            printf("wg: uplink back; existing session resumed with %s:%u\n",
+                   ipaddr_ntoa(&cfg.endpoint), (unsigned)cfg.endpoint_port);
+        }
     } else if (!up && was_connected) {
         printf("wg: peer went away\n");
+        crashlog_record(CRASHLOG_CAT_WG, "peer_lost", "WireGuard peer disconnected");
     }
     if (confirmed != was_confirmed) {
         printf("wg: %s\n", confirmed ? "CONFIRMED -- the server is answering"
                                      : "no longer confirmed -- nothing valid received in the window");
+        if (!confirmed) {
+            crashlog_record(CRASHLOG_CAT_WG, "confirm_lost", "WireGuard confirmation timed out");
+        }
     }
     if (up != was_connected || confirmed != was_confirmed) { emit_state(up, confirmed); }
     was_connected = up;
@@ -575,10 +630,8 @@ void wg_tick(void) {
     /* Nudge a peer that has never come up. wireguardif retries its own
      * handshake, but a connect that was refused outright needs re-issuing,
      * and doing it on a timer costs nothing when the tunnel is healthy. */
-    static uint32_t last_try;
-    uint32_t now = to_ms_since_boot(get_absolute_time());
-    if (!up && (uint32_t)(now - last_try) > WG_RETRY_MS) {
-        last_try = now;
+    if (!up && (!last_connect_try || (uint32_t)(now - last_connect_try) > WG_RETRY_MS)) {
+        last_connect_try = now ? now : 1;
         wireguardif_connect(&wg_netif, peer_index);
         connect_attempts++;
     }
@@ -725,6 +778,29 @@ size_t wg_status_json(char *dst, size_t cap) {
          * in wg_up(). If this is ever true, something regressed badly. */
         tx_if,
         (netif_added && netif_default == &wg_netif) ? "true" : "false");
+}
+
+void wg_diag_snap(wg_diag_t *out) {
+    if (!out) { return; }
+    memset(out, 0, sizeof *out);
+    out->configured    = cfg.present;
+    out->connected     = wg_is_connected();
+    out->confirmed     = wg_is_confirmed();
+    out->boot_count    = wg_boot_count;
+    out->handshakes    = handshakes;
+    out->tx_bytes      = (uint32_t)tx_bytes;
+    out->rx_bytes      = (uint32_t)rx_bytes;
+    out->endpoint_ip4  = cfg.present ? ip4_addr_get_u32(ip_2_ip4(&cfg.endpoint)) : 0;
+    out->endpoint_port = cfg.endpoint_port;
+    const struct wireguard_peer *pr = peer0();
+    if (pr && pr->last_rx) {
+        out->last_rx_age_ms = sys_now() - pr->last_rx;
+    }
+    struct netif *t = wireguardif_get_tx_netif();
+    if (t) {
+        out->uplink[0] = t->name[0];
+        out->uplink[1] = t->name[1];
+    }
 }
 
 #endif /* CONFIG_NET_WIREGUARD */

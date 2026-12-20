@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Minimal WebSocket / BLE-WS (Nordic UART) client for the gateway's JSON API.
+"""Minimal WebSocket / BLE-WS (Nordic UART) / Serial client for the gateway's JSON API.
 
-Stdlib only over TCP (--host), and uses bleak when --ble is specified.
+Stdlib only over TCP (--host), uses bleak when --ble is specified, and pyserial
+when --serial is specified.
 
   python3 tools/wsapi.py sys.info
   python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.list
-  python3 tools/wsapi.py --ble A0:F2:62:77:F3:92 pex.run '{"name":"ble_periph_demo"}' --listen 5
+  python3 tools/wsapi.py --serial /dev/ttyACM0 --baud 115200 sys.info
+  python3 tools/wsapi.py --serial /dev/ttyACM0 --listen 5
 """
 import argparse, base64, json, os, socket, struct, sys, time
 
@@ -214,19 +216,109 @@ class BLEWS:
             self._client = None
 
 
+class SerialWS:
+    """Serial (USB CDC-ACM / UART) client for BTGW's multiplexed JSON-RPC stream.
+
+    Opens the port with DTR=True, RTS=False so ESP32 USB-Serial/JTAG and RP2
+    TinyUSB CDC detect host connection without triggering ESP32 auto-reset.
+    Ignores interleaved MCUmgr serial frames (0x06 0x09 / 0x04 0x14) and raw
+    console log lines (forwarded to optional `on_raw` callback).
+    """
+
+    def __init__(self, port, baud=115200, on_raw=None):
+        self.port = port
+        self.baud = int(baud)
+        self.on_raw = on_raw
+        self._ser = None
+        self._buf = bytearray()
+
+    def connect(self):
+        import serial
+
+        ser = serial.Serial()
+        ser.port = self.port
+        ser.baudrate = self.baud
+        ser.timeout = 0.05
+        ser.dtr = True
+        ser.rts = False
+        ser.open()
+        try:
+            ser.dtr = True
+            ser.rts = False
+        except Exception:
+            pass
+        try:
+            ser.reset_input_buffer()
+        except Exception:
+            pass
+        self._ser = ser
+        self._buf.clear()
+
+    def send(self, obj):
+        if self._ser is None or not self._ser.is_open:
+            raise ConnectionError("Serial port not connected")
+        raw = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        self._ser.write(raw)
+        self._ser.flush()
+
+    def recv(self, timeout=8.0):
+        if self._ser is None or not self._ser.is_open:
+            return None
+        deadline = time.monotonic() + (timeout if timeout is not None else 3600.0)
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx >= 0:
+                raw = bytes(self._buf[:idx]).rstrip(b"\r")
+                del self._buf[: idx + 1]
+                if not raw:
+                    continue
+                if len(raw) >= 2 and raw[:2] in (b"\x06\x09", b"\x04\x14"):
+                    continue
+                text = raw.decode("utf-8", errors="replace")
+                stripped = text.lstrip(" \t")
+                if stripped.startswith("{"):
+                    return stripped
+                if self.on_raw:
+                    self.on_raw(text)
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            self._ser.timeout = min(0.05, rem)
+            chunk = self._ser.read(max(1, self._ser.in_waiting or 1))
+            if chunk:
+                self._buf.extend(chunk)
+
+    def close(self):
+        if self._ser is not None:
+            try:
+                self._ser.dtr = False
+                self._ser.rts = False
+            except Exception:
+                pass
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+
 async def _run_ble(a):
     ws = BLEWS(a.ble)
     await ws.connect()
     try:
         if a.op:
-            await ws.send({"id": 1, "op": a.op, "params": json.loads(a.params)})
+            req = {"id": 1, "op": a.op, "params": json.loads(a.params)}
+            if a.node:
+                req = {"node": a.node, **req}
+            await ws.send(req)
             deadline = time.time() + 10.0
             while time.time() < deadline:
                 r = await ws.recv(timeout=max(0.2, deadline - time.time()))
                 if r is None:
                     break
                 print(r)
-                if r.startswith('{"id":'):
+                if '"id":1' in r or '"id": 1' in r:
                     break
         if a.listen:
             end = time.time() + a.listen
@@ -238,13 +330,43 @@ async def _run_ble(a):
         await ws.close()
 
 
+def _run_serial(a):
+    ws = SerialWS(a.serial, baud=a.baud)
+    ws.connect()
+    try:
+        if a.op:
+            req = {"id": 1, "op": a.op, "params": json.loads(a.params)}
+            if a.node:
+                req = {"node": a.node, **req}
+            ws.send(req)
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                r = ws.recv(timeout=max(0.2, deadline - time.time()))
+                if r is None:
+                    break
+                print(r)
+                if '"id":1' in r or '"id": 1' in r:
+                    break
+        if a.listen:
+            end = time.time() + a.listen
+            while time.time() < end:
+                line = ws.recv(timeout=max(0.2, end - time.time()))
+                if line:
+                    print(line)
+    finally:
+        ws.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("op", nargs="?")
     ap.add_argument("params", nargs="?", default="{}")
     ap.add_argument("--host", default="192.168.8.1")
     ap.add_argument("--port", type=int, default=80)
+    ap.add_argument("--node", help="optional peer mDNS name to forward the op to")
     ap.add_argument("--ble", help="connect over BLE Nordic UART (MAC address or name) instead of TCP")
+    ap.add_argument("--serial", help="connect over USB CDC-ACM / UART serial device (e.g. /dev/ttyACM0)")
+    ap.add_argument("--baud", type=int, default=115200, help="serial baud rate (default: 115200)")
     ap.add_argument("--listen", type=float, default=0, metavar="SECONDS",
                     help="after the reply, print events for this long")
     a = ap.parse_args()
@@ -254,16 +376,23 @@ def main():
         asyncio.run(_run_ble(a))
         return
 
+    if a.serial:
+        _run_serial(a)
+        return
+
     ws = WS(a.host, port=a.port)
     if a.op:
-        ws.send({"id": 1, "op": a.op, "params": json.loads(a.params)})
+        req = {"id": 1, "op": a.op, "params": json.loads(a.params)}
+        if a.node:
+            req = {"node": a.node, **req}
+        ws.send(req)
         deadline = time.time() + 8.0
         while time.time() < deadline:
             r = ws.recv(timeout=max(0.2, deadline - time.time()))
             if r is None:
                 break
             print(r)
-            if r.startswith('{"id":'):
+            if '"id":1' in r or '"id": 1' in r:
                 break
     if a.listen:
         end = time.time() + a.listen

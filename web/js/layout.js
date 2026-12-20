@@ -291,15 +291,13 @@ export class LayoutManager {
   }
 
   // Retitles a registered pane (a meter's model arrived after its panes
-  // were named); pickers and tabs are rebuilt.
+  // were named); pickers and tabs update in place without closing open menus.
   setPaneTitle(id, title) {
     const pane = this._panes.get(id);
     if (!pane || (pane.title === title && pane.short === title)) return;
     pane.title = title;
     pane.short = title;
-    this._rebuildTabs();
-    this._version++;
-    this.apply();
+    this._syncPaneRegistry();
   }
 
   // Registers a pane after construction — a meter's, when it arrives. It
@@ -310,9 +308,7 @@ export class LayoutManager {
     if (this._panes.has(pane.id)) return;
     this._panes.set(pane.id, pane);
     this.layout.addKnown(pane.id);
-    this._rebuildTabs();
-    this._version++;
-    this.apply();
+    this._syncPaneRegistry();
   }
 
   // Unregisters a pane (its meter went away). Its element is parked and it
@@ -323,9 +319,7 @@ export class LayoutManager {
     if (!pane) return;
     this._park.appendChild(pane.el);
     this._panes.delete(id);
-    this._rebuildTabs();
-    this._version++;
-    this.apply();
+    this._syncPaneRegistry();
   }
 
   // Renames a pane in the tree and the registry — the one-time step when
@@ -341,10 +335,27 @@ export class LayoutManager {
     // order rather than delete+set, which would send it to the end.
     this._panes = new Map([...this._panes].map(([k, v]) => [k === oldId ? newId : k, v]));
     this.layout.renamePane(oldId, newId);
-    this._rebuildTabs();
-    this._version++;
-    this.apply();
+    this._syncPaneRegistry();
     return true;
+  }
+
+  // Updates picker options, tile bodies, and tab strip in place when panes
+  // are registered, deregistered, retitled, or renamed — never tearing down
+  // <select class="pane-pick"> so an open picker dropdown stays open and
+  // reflects changes live.
+  _syncPaneRegistry() {
+    this._rebuildTabs();
+    if (!this._sig) {
+      this._version++;
+      this.apply();
+      return;
+    }
+    for (const w of this.layout.windows()) {
+      const pick = this._pickers.get(w.id);
+      if (pick) this._populatePicker(pick, w);
+      this._syncTileBody(w);
+    }
+    this.apply();
   }
 
   // Fired after every discrete mutation and every drag release — where
@@ -553,46 +564,7 @@ export class LayoutManager {
     const pick = document.createElement('select');
     pick.className = 'pane-pick';
     pick.setAttribute('aria-label', 'Pane to show');
-    const none = document.createElement('option');
-    none.value = '';
-    // Short on purpose: an empty tile has nothing else in its picker, so this
-    // one line would set the control's width on its own.
-    none.textContent = 'choose\u2026';
-    pick.appendChild(none);
-
-    const order = [];
-    const byGroup = new Map();
-    const add = (group, value, text) => {
-      if (!byGroup.has(group)) {
-        byGroup.set(group, []);
-        order.push(group);
-      }
-      byGroup.get(group).push({ value, text });
-    };
-    for (const p of this._panes.values()) add(p.group ?? '', p.id, p.short ?? p.title);
-    // A pane this tile is holding for a meter that is away: its own entry,
-    // under its own kind, so the picker still says what the tile is for.
-    if (win.pane && !this._panes.has(win.pane)) {
-      const parts = this._paneParts?.(win.pane);
-      add(parts?.group ?? '', win.pane, `${parts?.short ?? this.paneTitle(win.pane)} (away)`);
-    }
-    // Stable, so everything else keeps the order it was registered in.
-    const rank = (g) => { const k = this._pinLast.indexOf(g); return k < 0 ? -1 : k; };
-    order.sort((a, b) => rank(a) - rank(b));
-    for (const g of order) {
-      let parent = pick;
-      if (g) {
-        parent = document.createElement('optgroup');
-        parent.label = g;
-        pick.appendChild(parent);
-      }
-      for (const e of byGroup.get(g)) {
-        const o = document.createElement('option');
-        o.value = e.value;
-        o.textContent = e.text;
-        parent.appendChild(o);
-      }
-    }
+    this._populatePicker(pick, win);
     pick.addEventListener('change', () => this.setPane(win.id, pick.value || null));
     this._pickers.set(win.id, pick);
 
@@ -636,6 +608,116 @@ export class LayoutManager {
       this._wireFloatResize(el, win);
     }
     return el;
+  }
+
+  // Reconciles a tile's <select class="pane-pick"> options in place so an
+  // already-open native or custom dropdown updates live instead of closing.
+  _populatePicker(pick, win) {
+    const order = [];
+    const byGroup = new Map();
+    const add = (group, value, text) => {
+      if (!byGroup.has(group)) {
+        byGroup.set(group, []);
+        order.push(group);
+      }
+      byGroup.get(group).push({ value, text });
+    };
+    for (const p of this._panes.values()) add(p.group ?? '', p.id, p.short ?? p.title);
+    // A pane this tile is holding for a meter that is away: its own entry,
+    // under its own kind, so the picker still says what the tile is for.
+    if (win.pane && !this._panes.has(win.pane)) {
+      const parts = this._paneParts?.(win.pane);
+      add(parts?.group ?? '', win.pane, `${parts?.short ?? this.paneTitle(win.pane)} (away)`);
+    }
+    // Stable, so everything else keeps the order it was registered in.
+    const rank = (g) => { const k = this._pinLast.indexOf(g); return k < 0 ? -1 : k; };
+    order.sort((a, b) => rank(a) - rank(b));
+
+    const existingOpts = new Map();
+    const existingGroups = new Map();
+    for (const child of [...pick.children]) {
+      if (child.tagName === 'OPTGROUP') {
+        existingGroups.set(child.label, child);
+        for (const o of [...child.children]) {
+          if (o.tagName === 'OPTION') existingOpts.set(o.value, o);
+        }
+      } else if (child.tagName === 'OPTION') {
+        existingOpts.set(child.value, child);
+      }
+    }
+
+    const getOpt = (value, text) => {
+      let o = existingOpts.get(value);
+      if (!o) {
+        o = document.createElement('option');
+        o.value = value;
+      } else {
+        existingOpts.delete(value);
+      }
+      if (o.textContent !== text) o.textContent = text;
+      return o;
+    };
+
+    const desiredTop = [getOpt('', 'choose\u2026')];
+    const desiredGroupChildren = new Map();
+    for (const g of order) {
+      const items = byGroup.get(g).map((e) => getOpt(e.value, e.text));
+      if (!g) {
+        desiredTop.push(...items);
+      } else {
+        let grp = existingGroups.get(g);
+        if (!grp) {
+          grp = document.createElement('optgroup');
+          grp.label = g;
+        } else {
+          existingGroups.delete(g);
+        }
+        desiredGroupChildren.set(grp, items);
+        desiredTop.push(grp);
+      }
+    }
+
+    const reconcile = (parent, desired) => {
+      const keep = new Set(desired);
+      for (const child of [...parent.children]) {
+        if (!keep.has(child)) child.remove();
+      }
+      for (let i = 0; i < desired.length; i++) {
+        const node = desired[i];
+        const cur = parent.children[i];
+        if (cur !== node) parent.insertBefore(node, cur || null);
+      }
+    };
+
+    for (const [grp, items] of desiredGroupChildren) reconcile(grp, items);
+    reconcile(pick, desiredTop);
+
+    const wantVal = win.pane || '';
+    if (pick.value !== wantVal) pick.value = wantVal;
+  }
+
+  _syncTileBody(win) {
+    const el = this._els.get(win.id);
+    const body = el?.querySelector(':scope > .tile-body');
+    if (!body) return;
+    const pane = win.pane ? this._panes.get(win.pane) : null;
+    if (pane) {
+      if (body.firstElementChild !== pane.el || body.children.length !== 1) {
+        body.replaceChildren(pane.el);
+      }
+      return;
+    }
+    const wantCls = win.pane ? 'tile-placeholder pane-missing dim' : 'tile-placeholder dim';
+    const wantTxt = win.pane ? `${this.paneTitle(win.pane)} \u2014 not attached` : 'Choose a pane above';
+    const cur = body.firstElementChild;
+    if (cur && body.children.length === 1 && cur.className === wantCls) {
+      if (cur.textContent !== wantTxt) cur.textContent = wantTxt;
+      return;
+    }
+    const ph = document.createElement('div');
+    ph.className = wantCls;
+    ph.textContent = wantTxt;
+    body.replaceChildren(ph);
   }
 
   // A floating window moves by its grab area. makeSplitter already does the

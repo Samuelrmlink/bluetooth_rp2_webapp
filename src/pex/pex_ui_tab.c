@@ -30,6 +30,56 @@ typedef struct {
 } row_t;
 
 static row_t s_row[UI_SLOTS];
+static uint32_t s_reload_rev;
+
+static int has_suffix(const char *s, size_t n, const char *suf) {
+    size_t k = strlen(suf);
+    return n >= k && strcmp(s + n - k, suf) == 0;
+}
+
+static int valid_scope(const char *s) {
+    if (!s || !s[0]) { return 0; }
+    return strcmp(s, "pexui") == 0 || strcmp(s, "ext") == 0 ||
+           strcmp(s, "feature") == 0 || strcmp(s, "asset") == 0 ||
+           strcmp(s, "core") == 0 || strcmp(s, "all") == 0;
+}
+
+static int safe_str(const char *s, size_t max_n) {
+    if (!s) { return 1; }
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++, n++) {
+        if (*p < 0x20u || n >= max_n) { return 0; }
+    }
+    return 1;
+}
+
+/* Minimal JSON string field extractor (avoids coupling pex_ui_tab to pex_json). */
+static int json_str_field(const char *json, const char *key, char *dst, size_t cap) {
+    if (!json || !key || !dst || cap == 0) { return 0; }
+    dst[0] = 0;
+    char pat[32];
+    int pn = snprintf(pat, sizeof pat, "\"%s\"", key);
+    if (pn <= 0 || (size_t)pn >= sizeof pat) { return 0; }
+    const char *p = json;
+    while ((p = strstr(p, pat)) != NULL) {
+        p += (size_t)pn;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
+        if (*p != ':') { continue; }
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
+        if (*p != '"') { return 0; }
+        p++;
+        size_t o = 0;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) { p++; }
+            if (o + 1 < cap) { dst[o++] = *p; }
+            p++;
+        }
+        dst[o] = 0;
+        return *p == '"';
+    }
+    return 0;
+}
 
 static int ident(const char *s, size_t min_n, size_t max_n) {
     if (!s) { return 0; }
@@ -107,6 +157,7 @@ int pex_ui_tab_register(const char *module, const char *id, const char *title,
     if (!entry_ok(entry)) { return UI_EINVAL; }
     row_t *r = find(id);
     if (r && strcmp(r->module, module) != 0) { return UI_EEXIST; }
+    int existed = (r != NULL);
     if (!r) {
         for (int i = 0; i < UI_SLOTS; i++) {
             if (!s_row[i].used) { r = &s_row[i]; break; }
@@ -120,6 +171,9 @@ int pex_ui_tab_register(const char *module, const char *id, const char *title,
     snprintf(r->title, sizeof r->title, "%s", title);
     snprintf(r->entry, sizeof r->entry, "%s", entry);
     emit_added(r, emit, ctx);
+    if (existed) {
+        pex_ui_tab_emit_reload("pexui", r->id, r->entry, "register", emit, ctx);
+    }
     return UI_OK;
 }
 
@@ -170,5 +224,179 @@ int pex_ui_tab_list_json(char *dst, size_t cap) {
     }
     wr = snprintf(dst + n, cap - n, "]}");
     if (wr < 0 || (size_t)wr >= cap - n) { return -1; }
+    return 0;
+}
+
+int pex_ui_tab_classify_path(const char *path, const char **scope_out,
+                             char *id_out, size_t id_cap) {
+    if (scope_out) { *scope_out = NULL; }
+    if (id_out && id_cap) { id_out[0] = 0; }
+    if (!path || !path[0]) { return 0; }
+    while (*path == '/') { path++; }
+    if (!path[0] || strstr(path, "..") || strstr(path, ".~")) { return 0; }
+
+    size_t n = strlen(path);
+    if (strncmp(path, "js/pexui/", 9) == 0) {
+        const char *s = path + 9;
+        const char *sl = strchr(s, '/');
+        size_t kn = sl ? (size_t)(sl - s) : strlen(s);
+        if (kn < 1 || kn > 32) { return 0; }
+        char name[33];
+        memcpy(name, s, kn);
+        name[kn] = 0;
+        if (!ident(name, 1, 32)) { return 0; }
+        if (scope_out) { *scope_out = "pexui"; }
+        if (id_out && id_cap) { snprintf(id_out, id_cap, "%s", name); }
+        return 1;
+    }
+    if (strncmp(path, "js/ext/", 7) == 0) {
+        const char *s = path + 7;
+        const char *sl = strchr(s, '/');
+        size_t kn = sl ? (size_t)(sl - s) : strlen(s);
+        if (kn < 1 || kn > 32) { return 0; }
+        char name[33];
+        memcpy(name, s, kn);
+        name[kn] = 0;
+        if (!ident(name, 1, 32)) { return 0; }
+        if (scope_out) { *scope_out = "ext"; }
+        if (id_out && id_cap) { snprintf(id_out, id_cap, "%s", name); }
+        return 1;
+    }
+    if (strncmp(path, "p/", 2) == 0) {
+        const char *s = path + 2;
+        if (strchr(s, '/')) { return 0; }
+        size_t sn = strlen(s);
+        if (has_suffix(s, sn, ".json.gz")) { sn -= 8; }
+        else if (has_suffix(s, sn, ".json")) { sn -= 5; }
+        else { return 0; }
+        if (sn < 1 || sn > 32) { return 0; }
+        char name[33];
+        memcpy(name, s, sn);
+        name[sn] = 0;
+        if (!ident(name, 1, 32)) { return 0; }
+        if (scope_out) { *scope_out = "feature"; }
+        if (id_out && id_cap) { snprintf(id_out, id_cap, "%s", name); }
+        return 1;
+    }
+    if (strcmp(path, "pack.json") == 0 || strcmp(path, "pack.json.gz") == 0 ||
+        strcmp(path, "index.html") == 0 || strcmp(path, "index.html.gz") == 0 ||
+        strcmp(path, "features.json") == 0 || strcmp(path, "features.json.gz") == 0 ||
+        strncmp(path, "js/", 3) == 0) {
+        if (scope_out) { *scope_out = "core"; }
+        return 1;
+    }
+    if (strncmp(path, "css/", 4) == 0) {
+        if (scope_out) { *scope_out = "asset"; }
+        return 1;
+    }
+    if (strncmp(path, "cfg/", 4) == 0 || strncmp(path, "pex/", 4) == 0 ||
+        strncmp(path, "lua/", 4) == 0 || strncmp(path, "sd/", 3) == 0) {
+        return 0;
+    }
+    if (has_suffix(path, n, ".css") || has_suffix(path, n, ".css.gz") ||
+        has_suffix(path, n, ".svg") || has_suffix(path, n, ".svg.gz") ||
+        has_suffix(path, n, ".png") || has_suffix(path, n, ".jpg") ||
+        has_suffix(path, n, ".jpeg") || has_suffix(path, n, ".webp") ||
+        has_suffix(path, n, ".gif") || has_suffix(path, n, ".ico") ||
+        has_suffix(path, n, ".woff2")) {
+        if (scope_out) { *scope_out = "asset"; }
+        return 1;
+    }
+    return 0;
+}
+
+static int format_reload_json(char *dst, size_t cap, const char *scope,
+                              const char *id, const char *path,
+                              const char *reason, uint32_t rev) {
+    char sc[32], eid[80], epath[200], ereas[64];
+    api_json_escape(sc, sizeof sc, scope);
+    int wr = snprintf(dst, cap, "{\"scope\":\"%s\",\"rev\":%lu", sc, (unsigned long)rev);
+    if (wr < 0 || (size_t)wr >= cap) { return -1; }
+    size_t n = (size_t)wr;
+    if (id && id[0]) {
+        api_json_escape(eid, sizeof eid, id);
+        wr = snprintf(dst + n, cap - n, ",\"id\":\"%s\"", eid);
+        if (wr < 0 || (size_t)wr >= cap - n) { return -1; }
+        n += (size_t)wr;
+    }
+    if (path && path[0]) {
+        api_json_escape(epath, sizeof epath, path);
+        wr = snprintf(dst + n, cap - n, ",\"path\":\"%s\"", epath);
+        if (wr < 0 || (size_t)wr >= cap - n) { return -1; }
+        n += (size_t)wr;
+    }
+    if (reason && reason[0]) {
+        api_json_escape(ereas, sizeof ereas, reason);
+        wr = snprintf(dst + n, cap - n, ",\"reason\":\"%s\"", ereas);
+        if (wr < 0 || (size_t)wr >= cap - n) { return -1; }
+        n += (size_t)wr;
+    }
+    wr = snprintf(dst + n, cap - n, "}");
+    if (wr < 0 || (size_t)wr >= cap - n) { return -1; }
+    return 0;
+}
+
+uint32_t pex_ui_tab_emit_reload(const char *scope, const char *id,
+                                const char *path, const char *reason,
+                                pex_ui_emit_fn emit, void *ctx) {
+    if (!valid_scope(scope)) { return 0; }
+    uint32_t rev = ++s_reload_rev;
+    if (!rev) { rev = ++s_reload_rev; }
+    if (emit) {
+        char body[384];
+        if (format_reload_json(body, sizeof body, scope, id, path, reason, rev) == 0) {
+            emit("ui.reload", body, ctx);
+        }
+    }
+    return rev;
+}
+
+uint32_t pex_ui_tab_notify_path(const char *path, const char *reason,
+                                pex_ui_emit_fn emit, void *ctx) {
+    const char *scope = NULL;
+    char id[36];
+    if (!pex_ui_tab_classify_path(path, &scope, id, sizeof id)) { return 0; }
+    while (*path == '/') { path++; }
+    return pex_ui_tab_emit_reload(scope, id[0] ? id : NULL, path,
+                                  reason && reason[0] ? reason : "write", emit, ctx);
+}
+
+int pex_ui_tab_reload_op(const char *params, char *reply, size_t cap,
+                         pex_ui_emit_fn emit, void *ctx) {
+    char scope[16] = {0};
+    char id[49] = {0};
+    char path[128] = {0};
+    char reason[32] = {0};
+    if (params && params[0]) {
+        json_str_field(params, "scope", scope, sizeof scope);
+        json_str_field(params, "id", id, sizeof id);
+        json_str_field(params, "path", path, sizeof path);
+        json_str_field(params, "reason", reason, sizeof reason);
+    }
+    if (!safe_str(id, 48) || !safe_str(path, 127) || !safe_str(reason, 31) || strstr(path, "..")) {
+        return -1;
+    }
+    const char *sc = scope[0] ? scope : NULL;
+    if (!sc) {
+        if (path[0]) {
+            char cls_id[36];
+            if (pex_ui_tab_classify_path(path, &sc, cls_id, sizeof cls_id)) {
+                if (!id[0] && cls_id[0]) { snprintf(id, sizeof id, "%s", cls_id); }
+            } else {
+                sc = "asset";
+            }
+        } else {
+            sc = "all";
+        }
+    }
+    if (!valid_scope(sc)) { return -1; }
+    const char *rsn = reason[0] ? reason : "rpc";
+    uint32_t rev = pex_ui_tab_emit_reload(sc, id[0] ? id : NULL, path[0] ? path : NULL, rsn, emit, ctx);
+    if (!rev) { return -1; }
+    if (reply && cap) {
+        if (format_reload_json(reply, cap, sc, id[0] ? id : NULL, path[0] ? path : NULL, rsn, rev) != 0) {
+            return -1;
+        }
+    }
     return 0;
 }

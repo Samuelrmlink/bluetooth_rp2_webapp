@@ -49,6 +49,54 @@ config C5_BLE
       effect on it, so the BLE image also sets CONFIG_BT_NIMBLE_ENABLED.
       The controller choice already defaults to enabled once Bluetooth is on.
 
+config BTGW_BLE_GATT_SMP
+    bool "MCUmgr SMP GATT service over BLE peripheral"
+    depends on C5_BLE
+    default y
+    help
+      Exposes the native MCUmgr SMP GATT service (8d53dc1d-...) over BLE
+      peripheral for stock clients such as nRF Connect. Disable to save
+      flash and RAM while keeping smp.call over NUS/WS/Serial and UDP SMP.
+
+config BTGW_ROLE_HW
+    bool "Lab BLE role console HTTP test harness (/console, /input, /reset)"
+    depends on C5_BLE
+    default n
+    help
+      Exposes the lab BLE central/peripheral console test harness endpoints
+      (/console, /input, /reset) and role_hw state machine. Disable to save
+      flash and SRAM on 4 MB boards.
+
+config BTGW_SERIAL_UART
+    bool "Hardware UART serial transport (CLI / JSON-RPC / MCUmgr SMP)"
+    default n
+    help
+      Enable an optional hardware UART backend alongside USB-Serial/JTAG.
+
+config BTGW_SERIAL_UART_PORT
+    int "Serial transport UART port"
+    depends on BTGW_SERIAL_UART
+    range 0 1
+    default 1
+
+config BTGW_SERIAL_UART_TX_GPIO
+    int "Serial transport UART TX GPIO (-1 = default)"
+    depends on BTGW_SERIAL_UART
+    range -1 30
+    default -1
+
+config BTGW_SERIAL_UART_RX_GPIO
+    int "Serial transport UART RX GPIO (-1 = default)"
+    depends on BTGW_SERIAL_UART
+    range -1 30
+    default -1
+
+config BTGW_SERIAL_UART_BAUD
+    int "Serial transport UART baud rate"
+    depends on BTGW_SERIAL_UART
+    range 9600 2000000
+    default 115200
+
 config BTGW_BOARD_RF_SWITCH
     bool "Board drives an RF antenna switch at boot"
     default n

@@ -6,8 +6,12 @@
  */
 #include "sd/sd_core.h"
 
+#include "autoconf.h"
 #include "fs/fs_watch.h"
 #include "sd/sd_api.h"
+#if CONFIG_SD_CRASHLOG
+#include "sd/sd_crash.h"
+#endif
 #include "sd/sd_jobs.h"
 #include "sd/sd_port.h"
 #include "sd/sd_store.h"
@@ -88,6 +92,12 @@ void sd_core_worker_body(void) {
         if (sdj_run()) {
             worked = true;          /* free space: the 5 s refresh catches up */
         }
+#if CONFIG_SD_CRASHLOG
+        if (sd_crash_slice()) {
+            worked = true;
+            next_free_us = 0;
+        }
+#endif
         /* One queued card stat per turn, including between yields of a
          * long transfer, so a reconnect is not stuck behind an upload. */
         if (fs_watch_sd_slice()) {

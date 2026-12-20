@@ -10,9 +10,14 @@ Each board has one WebSocket and one HTTP request in flight. Further HTTP
 waits. A full queue or a wait that expires is 409 {"ok":false,"error":"proxy busy"}.
 """
 
+import ipaddress
 import json
 import os
+import pathlib
+import re
 import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -400,10 +405,147 @@ class Config:
         self.links = LinkTable(self.hub)
         self.quiet = False
         self.assets = None
+        self.packs = None
+        self.allow_targets = False
+        self.peers_enabled = True
 
     @property
     def direct(self):
         return self.board is not None
+
+
+_ALLOWED_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+)
+_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_HEAD_CLOSE_RE = re.compile(r"</head>", re.IGNORECASE)
+
+
+def parse_target(text):
+    """Parse HOST or HOST:PORT for dynamic target proxy."""
+    if not text or text.startswith("[") or "@" in text:
+        raise ConfigError(f"bad target {text}")
+    host, sep, port_s = text.rpartition(":")
+    if sep:
+        if not host or not port_s.isdigit():
+            raise ConfigError(f"bad target {text}")
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            raise ConfigError(f"bad target {text}")
+    else:
+        host = text
+        port = 80
+    if not _HOST_RE.match(host) or host in (".", "..") or ".." in host:
+        raise ConfigError(f"bad target {text}")
+    return host, port
+
+
+def is_target_allowed(host, allow_all=False):
+    """SSRF guard: allow private/CGNAT/link-local/loopback IPs and .local/.ts.net hosts."""
+    if not host or not _HOST_RE.match(host) or host in (".", "..") or ".." in host:
+        return False
+    if allow_all:
+        return True
+    h = host.lower().rstrip(".")
+    if not h or h.startswith("."):
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return (
+            (h.endswith(".local") and len(h) > len(".local"))
+            or (h.endswith(".ts.net") and len(h) > len(".ts.net"))
+        )
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _ALLOWED_NETS)
+    if ip.ipv4_mapped is not None:
+        return any(ip.ipv4_mapped in net for net in _ALLOWED_NETS)
+    return ip.is_loopback or ip.is_link_local or ip.is_private
+
+
+def discover_ipv4_addrs():
+    """Return list of (iface, ip) for all non-loopback IPv4 interfaces."""
+    out = []
+    try:
+        txt = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True)
+        for line in txt.splitlines():
+            match = re.match(r"\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+            if match and not match.group(2).startswith("127."):
+                out.append((match.group(1), match.group(2)))
+    except Exception:
+        pass
+    return out
+
+
+def ensure_tls_cert(ips, cache_dir=None):
+    """Create (or reuse) an EC P-256 X.509 v3 self-signed TLS cert with SANs."""
+    if cache_dir is not None:
+        cache = pathlib.Path(cache_dir)
+        cache.mkdir(parents=True, exist_ok=True)
+    else:
+        base = os.environ.get("BTGW_CACHE_DIR")
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        candidates = [
+            pathlib.Path(base) / "host_tls" if base else pathlib.Path.home() / ".cache" / "btgw" / "host_tls",
+            pathlib.Path("/tmp") / f"btgw-host-tls-{uid}",
+        ]
+        cache = None
+        for cand in candidates:
+            try:
+                cand.mkdir(parents=True, exist_ok=True)
+                cache = cand
+                break
+            except OSError:
+                continue
+        if cache is None:
+            raise ConfigError("could not create TLS certificate cache directory")
+
+    cert = cache / "cert.pem"
+    key = cache / "key.pem"
+    san_file = cache / "san.txt"
+
+    hostname = socket.gethostname()
+    sans = ["DNS:localhost", f"DNS:{hostname}", f"DNS:{hostname}.local", "IP:127.0.0.1"]
+    for _iface, ip in ips:
+        sans.append(f"IP:{ip}")
+    san_str = ",".join(dict.fromkeys(sans))
+    stamp = f"v2:{san_str}"
+
+    if cert.exists() and key.exists() and san_file.exists():
+        try:
+            if san_file.read_text(encoding="utf-8").strip() == stamp:
+                return cert, key
+        except OSError:
+            pass
+
+    try:
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-keyout", str(key), "-out", str(cert),
+                "-days", "365", "-nodes",
+                "-subj", "/CN=BTGW Host",
+                "-addext", "basicConstraints=CA:FALSE",
+                "-addext", "keyUsage=digitalSignature",
+                "-addext", "extendedKeyUsage=serverAuth",
+                "-addext", f"subjectAltName={san_str}",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ConfigError(f"failed to generate TLS certificate ({exc})") from exc
+    san_file.write_text(stamp + "\n", encoding="utf-8")
+    return cert, key
 
 
 def _bad_segment(seg):
@@ -593,11 +735,18 @@ class Handler(BaseHTTPRequestHandler):
     def _is_host_api(self, path):
         return path == "/api/host" or path.startswith("/api/host/")
 
+    def _has_version_query(self):
+        vals = parse_qs(urlparse(self.path).query).get("v")
+        return bool(vals and vals[0])
+
     def do_OPTIONS(self):
         path = urlparse(self.path).path
         cfg = self.server.config
         if self._is_host_api(path):
             self._send(204, b"", "text/plain")
+            return
+        if (not cfg.direct or cfg.allow_targets) and path.startswith("/api/target/"):
+            self._proxy_target_http("OPTIONS")
             return
         if cfg.direct and (path == "/api" or path.startswith("/api/")):
             self._proxy_direct("OPTIONS")
@@ -625,14 +774,23 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/ws/peer/"):
             self._proxy_peer_ws()
             return
+        if path.startswith("/ws/target/"):
+            self._proxy_target_ws()
+            return
         if not cfg.direct and path.startswith("/api/peer/"):
             self._proxy_peer_http("GET")
+            return
+        if (not cfg.direct or cfg.allow_targets) and path.startswith("/api/target/"):
+            self._proxy_target_http("GET")
             return
         if path == "/api" or path.startswith("/api/"):
             if cfg.direct:
                 self._proxy_direct("GET")
             else:
                 self._json_err(404, "not found")
+            return
+        if cfg.packs is not None and (path == "/packs" or path.startswith("/packs/")):
+            self._serve_pack(path)
             return
         self._static(path)
 
@@ -654,6 +812,9 @@ class Handler(BaseHTTPRequestHandler):
         if not cfg.direct and path.startswith("/api/peer/"):
             self._proxy_peer_http(method)
             return
+        if (not cfg.direct or cfg.allow_targets) and path.startswith("/api/target/"):
+            self._proxy_target_http(method)
+            return
         if cfg.direct and (path == "/api" or path.startswith("/api/")):
             self._proxy_direct(method)
             return
@@ -673,7 +834,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json_err(404, "not found")
             return
         name, rest = parts
-        found = self.server.config.browser.lookup(name) if self.server.config.browser else None
+        browser = self.server.config.browser
+        peers_on = browser.enabled if browser is not None else self.server.config.peers_enabled
+        if not peers_on:
+            self._json_err(403, "peer discovery is disabled")
+            return
+        found = browser.lookup(name) if browser else None
         if not found:
             self._json_err(404, "peer is not on this network")
             return
@@ -683,6 +849,26 @@ class Handler(BaseHTTPRequestHandler):
         display, ip, port = found
         link = self.server.config.links.get(display, ip, port)
         self._run_proxy(link.http, ip, port, method, rest, body)
+
+    def _proxy_target_http(self, method):
+        parts = _split_peer_path(self.path, "/api/target/")
+        if not parts or not parts[0]:
+            self._json_err(404, "not found")
+            return
+        raw_target, rest = parts
+        try:
+            host, port = parse_target(raw_target)
+        except ConfigError as exc:
+            self._json_err(400, str(exc))
+            return
+        if not is_target_allowed(host, self.server.config.allow_targets):
+            self._json_err(403, "target host not allowed")
+            return
+        body = self._read_body()
+        if body is None:
+            return
+        link = self.server.config.links.get(f"target:{host}:{port}", host, port)
+        self._run_proxy(link.http, host, port, method, rest, body)
 
     def _run_proxy(self, lane, ip, port, method, target, body):
         self._proxy_started = False
@@ -820,7 +1006,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json_err(404, "not found")
             return
         name = parts[0]
-        found = self.server.config.browser.lookup(name) if self.server.config.browser else None
+        browser = self.server.config.browser
+        peers_on = browser.enabled if browser is not None else self.server.config.peers_enabled
+        if not peers_on:
+            self._json_err(403, "peer discovery is disabled")
+            return
+        found = browser.lookup(name) if browser else None
         if not found:
             self._json_err(404, "peer is not on this network")
             return
@@ -833,6 +1024,50 @@ class Handler(BaseHTTPRequestHandler):
         try:
             try:
                 sock, reader = ws_open(ip, port, "/ws")
+            except OSError as exc:
+                self._json_err(502, f"could not reach the peer ({exc})")
+                return
+            self._accept_ws(key)
+            _shuttle(self.connection, self.rfile, self.wfile, sock, reader)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            link.release_raw()
+
+    def _proxy_target_ws(self):
+        if self.command != "GET":
+            self._json_err(400, "expected a WebSocket upgrade")
+            return
+        cfg = self.server.config
+        if cfg.direct and not cfg.allow_targets:
+            self._json_err(404, "not found")
+            return
+        parts = _split_peer_path(self.path, "/ws/target/")
+        if not parts or not parts[0] or parts[1]:
+            self._json_err(404, "not found")
+            return
+        try:
+            host, port = parse_target(parts[0])
+        except ConfigError as exc:
+            self._json_err(400, str(exc))
+            return
+        if not is_target_allowed(host, cfg.allow_targets):
+            self._json_err(403, "target host not allowed")
+            return
+        key = self._ws_key()
+        if not key:
+            return
+        link = cfg.links.get(f"target:{host}:{port}", host, port)
+        if not link.acquire_raw():
+            self._json_err(409, "proxy busy")
+            return
+        sock = None
+        try:
+            try:
+                sock, reader = ws_open(host, port, "/ws")
             except OSError as exc:
                 self._json_err(502, f"could not reach the peer ({exc})")
                 return
@@ -903,11 +1138,24 @@ class Handler(BaseHTTPRequestHandler):
         op = msg.get("op")
         mid = msg.get("id")
         browser = self.server.config.browser
-        if op == "mdns.browse" and browser is not None:
+        if op == "mdns.peers_config":
+            params = msg.get("params") or {}
+            if browser is not None and isinstance(params, dict) and "enabled" in params:
+                on = bool(params["enabled"])
+                self.server.config.peers_enabled = on
+                browser.set_enabled(on)
+                if not on:
+                    self.server.config.links.close_all()
+            en = browser.enabled if browser is not None else False
+            client.send_json({"id": mid, "ok": True, "result": {"enabled": en}})
+            return
+        if op == "mdns.browse" and browser is not None and browser.enabled:
             browser.kick()
             time.sleep(0.3)
         if op in ("mdns.peers", "mdns.browse"):
-            snap = browser.snapshot() if browser is not None else {"peers": []}
+            snap = browser.snapshot() if browser is not None else {
+                "enabled": False, "peers": []
+            }
             client.send_json({"id": mid, "ok": True, "result": snap})
             return
         client.send_json({
@@ -920,6 +1168,15 @@ class Handler(BaseHTTPRequestHandler):
         node = msg["node"]
         mid = msg.get("id")
         browser = self.server.config.browser
+        peers_on = browser.enabled if browser is not None else self.server.config.peers_enabled
+        if not peers_on:
+            client.send_json({
+                "node": node,
+                "id": mid,
+                "ok": False,
+                "error": {"code": "peer_connect", "message": "peer discovery is disabled"},
+            })
+            return
         found = browser.lookup(node) if browser is not None else None
         if not found:
             client.send_json({
@@ -1006,6 +1263,78 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json_err(404, "not found")
 
+    def _serve_pack(self, path):
+        cfg = self.server.config
+        tail = path[len("/packs"):]
+        parts = []
+        for seg in tail.split("/"):
+            if seg == "":
+                continue
+            seg = unquote(seg)
+            if _bad_segment(seg):
+                self._json_err(400, "bad path")
+                return
+            parts.append(seg)
+        if not parts:
+            self._json_err(404, "not found")
+            return
+        full = _safe_join(cfg.packs, parts)
+        if full is None:
+            self._json_err(400, "bad path")
+            return
+        if os.path.isdir(full):
+            parts = parts + ["index.html"]
+            full = _safe_join(cfg.packs, parts)
+            if full is None:
+                self._json_err(400, "bad path")
+                return
+        serve_path = None
+        gzipped = False
+        ext = os.path.splitext(full)[1].lower()
+        if os.path.isfile(full):
+            serve_path = full
+        else:
+            gz_parts = parts[:-1] + [parts[-1] + ".gz"]
+            gz_full = _safe_join(cfg.packs, gz_parts)
+            if gz_full is not None and os.path.isfile(gz_full):
+                ae = (self.headers.get("Accept-Encoding") or "").lower()
+                if "gzip" in ae or ext in (".json", ".html", ".htm"):
+                    serve_path = gz_full
+                    gzipped = True
+        if serve_path is None:
+            self._json_err(404, "not found")
+            return
+        ctype = MIME.get(ext, "application/octet-stream")
+        is_no_store = (
+            parts == ["index.json"]
+            or parts[-1].lower() in ("index.html", "index.htm")
+        )
+        if not is_no_store and self._has_version_query():
+            cache_control = "public, max-age=31536000, immutable"
+        else:
+            cache_control = "no-store"
+        size = os.path.getsize(serve_path)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", cache_control)
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self._cors()
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(serve_path, "rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except OSError:
+                    break
+
     def _static(self, path):
         cfg = self.server.config
         kind, full = "miss", None
@@ -1034,11 +1363,47 @@ class Handler(BaseHTTPRequestHandler):
             return
         ext = os.path.splitext(full)[1].lower()
         ctype = MIME.get(ext, "application/octet-stream")
+        web_index = os.path.realpath(os.path.join(cfg.web, "index.html"))
+        is_main_index = os.path.realpath(full) == web_index
+        if is_main_index and not cfg.direct:
+            with open(full, "rb") as handle:
+                raw = handle.read()
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            if text is not None and _HEAD_CLOSE_RE.search(text):
+                tags = []
+                if 'name="btgw-hosted"' not in text:
+                    tags.append('<meta name="btgw-hosted" content="1">')
+                if cfg.packs and 'name="btgw-packs"' not in text:
+                    tags.append('<meta name="btgw-packs" content="/packs/index.json">')
+                if tags:
+                    inject = "\n".join(tags) + "\n</head>"
+                    text = _HEAD_CLOSE_RE.sub(lambda _m: inject, text, count=1)
+                    raw = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self._cors()
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+            return
+        is_index = os.path.basename(full).lower() in ("index.html", "index.htm")
+        if not is_index and self._has_version_query():
+            cache_control = "public, max-age=31536000, immutable"
+        else:
+            cache_control = "no-store"
         size = os.path.getsize(full)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self._cors()
         self.end_headers()
         if self.command == "HEAD":
@@ -1139,12 +1504,42 @@ class HostHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+class ThreadingHTTPSServer(HostHTTPServer):
+    """Per-connection TLS handshake on worker threads so one stalled client never blocks accept()."""
+
+    def __init__(self, addr, config, ssl_context):
+        self.ssl_context = ssl_context
+        super().__init__(addr, config)
+
+    def finish_request(self, request, client_address):
+        try:
+            request.settimeout(15.0)
+            tls_sock = self.ssl_context.wrap_socket(request, server_side=True)
+            tls_sock.settimeout(None)
+        except (ssl.SSLError, OSError) as exc:
+            if not self.config.quiet:
+                sys.stderr.write(
+                    f"[HTTPS] {client_address[0]}:{client_address[1]} TLS handshake failed: {exc}\n"
+                )
+            return
+        try:
+            super().finish_request(tls_sock, client_address)
+        finally:
+            try:
+                tls_sock.close()
+            except OSError:
+                pass
+
+
 def default_web():
     here = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(os.path.dirname(here), "web")
 
 
-def build_config(web, mounts, board, browser, quiet=False, assets=None):
+def build_config(
+    web, mounts, board, browser, quiet=False, assets=None,
+    packs=None, allow_targets=False,
+):
     cfg = Config()
     cfg.web = web
     cfg.mounts = sorted(mounts, key=lambda item: len(item[0]), reverse=True)
@@ -1152,6 +1547,10 @@ def build_config(web, mounts, board, browser, quiet=False, assets=None):
     cfg.browser = browser
     cfg.quiet = quiet
     cfg.assets = assets
+    cfg.packs = os.path.abspath(packs) if packs else None
+    cfg.allow_targets = bool(allow_targets)
+    if board is None and browser is None:
+        cfg.peers_enabled = False
     return cfg
 
 
@@ -1163,38 +1562,82 @@ def serve_background(httpd):
     return thread
 
 
-def run_server(web, addr, port, mounts, board, quiet=False, apps=None, imports=None):
+def run_server(
+    web, addr, port, mounts, board, quiet=False, apps=None, imports=None,
+    packs=None, https_port=0, allow_targets=False, lan_mdns=False,
+):
     """Bind and serve until the process stops. Used by the CLI and by the Android app."""
     if not os.path.isfile(os.path.join(web, "index.html")):
         raise FileNotFoundError(f"no index.html in {web}")
     if not (0 <= int(port) <= 65535):
         raise ConfigError(f"bad port {port}")
+    https_port = int(https_port or 0)
+    if not (0 <= https_port <= 65535):
+        raise ConfigError(f"bad https port {https_port}")
+    if packs is not None:
+        packs = os.path.abspath(packs)
+        if not os.path.isdir(packs):
+            raise ConfigError(f"packs directory does not exist: {packs}")
     try:
         store = open_store(apps, default_imports() if imports is None else imports)
     except AssetError as exc:
         raise ConfigError(str(exc)) from exc
     browser = None
-    if board is None:
+    if board is None and lan_mdns:
         browser = Browser()
         browser.start()
-    cfg = build_config(web, mounts, board, browser, quiet=quiet, assets=store)
+    cfg = build_config(
+        web, mounts, board, browser, quiet=quiet, assets=store,
+        packs=packs, allow_targets=allow_targets,
+    )
+    httpsd = None
+    ips = discover_ipv4_addrs() if (https_port > 0 or addr in ("0.0.0.0", "::", "")) else []
     try:
         httpd = HostHTTPServer((addr, int(port)), cfg)
     except OSError:
         if browser is not None:
             browser.stop()
         raise
+    if https_port > 0:
+        try:
+            cert, key = ensure_tls_cert(ips)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+            httpsd = ThreadingHTTPSServer((addr, https_port), cfg, ctx)
+            serve_background(httpsd)
+        except Exception:
+            if browser is not None:
+                browser.stop()
+            httpd.server_close()
+            raise
     if board:
         mode = f"board {board[0]}:{board[1]}"
-    else:
+    elif browser is not None:
         mode = "LAN mDNS _btgw._tcp"
-    shown = "127.0.0.1" if addr in ("0.0.0.0", "::") else addr
+    else:
+        mode = "hosted static/packs — no LAN mDNS"
+    shown = "127.0.0.1" if addr in ("0.0.0.0", "::", "") else addr
     print(f"btgw host on http://{shown}:{port}/  ({mode})", flush=True)
-    if addr not in ("127.0.0.1", "::1", "localhost"):
+    if httpsd is not None:
+        print(f"btgw host on https://{shown}:{https_port}/  ({mode})", flush=True)
+    if addr in ("0.0.0.0", "::", ""):
+        for iface, ip in ips:
+            if httpsd is not None:
+                print(
+                    f"  {iface:14s}  https://{ip}:{https_port}/  (HTTP: http://{ip}:{port}/)",
+                    flush=True,
+                )
+            else:
+                print(f"  {iface:14s}  http://{ip}:{port}/", flush=True)
+    elif addr not in ("127.0.0.1", "::1", "localhost"):
         print(f"bound {addr}:{port}", flush=True)
+    if cfg.packs:
+        print(f"packs {cfg.packs} -> /packs/", flush=True)
     try:
         httpd.serve_forever()
     finally:
+        if httpsd is not None:
+            stop_httpd(httpsd)
         if browser is not None:
             browser.stop()
         cfg.links.close_all()

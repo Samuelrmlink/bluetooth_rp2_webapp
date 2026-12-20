@@ -85,7 +85,38 @@ struct pbuf;
  * route. 1 on success. */
 int wg_output(struct pbuf *p, const struct ip4_addr *dest);
 
+/* Compact point-in-time WireGuard snapshot (used by crashlog). */
+typedef struct {
+    bool     configured;
+    bool     connected;
+    bool     confirmed;
+    uint32_t boot_count;
+    uint32_t handshakes;
+    uint32_t tx_bytes;
+    uint32_t rx_bytes;
+    uint32_t last_rx_age_ms;
+    uint32_t endpoint_ip4;
+    uint16_t endpoint_port;
+    char     uplink[4];
+} wg_diag_t;
+void wg_diag_snap(wg_diag_t *out);
+
 #else
+
+typedef struct {
+    bool     configured;
+    bool     connected;
+    bool     confirmed;
+    uint32_t boot_count;
+    uint32_t handshakes;
+    uint32_t tx_bytes;
+    uint32_t rx_bytes;
+    uint32_t last_rx_age_ms;
+    uint32_t endpoint_ip4;
+    uint16_t endpoint_port;
+    char     uplink[4];
+} wg_diag_t;
+static inline void wg_diag_snap(wg_diag_t *out) { if (out) { *out = (wg_diag_t){0}; } }
 
 static inline bool wg_init(void) { return false; }
 static inline void wg_tick(void) {}

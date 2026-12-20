@@ -26,6 +26,7 @@
  */
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "autoconf.h"
 
 struct netif;
@@ -55,7 +56,38 @@ size_t eth_status_json(char *dst, size_t cap);
  * from eth_poll(), not from the request. False with *why on a bad field. */
 bool eth_configure(const char *json, const char **why);
 
+/* Compact point-in-time W5500 Ethernet snapshot (used by crashlog). */
+typedef struct {
+    bool     present;
+    bool     link_up;
+    bool     full_duplex;
+    uint8_t  speed;            /* 10 or 100 */
+    int8_t   dhcp_state;
+    uint32_t ip4;
+    uint32_t tx_timeouts;
+    uint32_t resyncs;
+    uint32_t txq_full;
+    uint32_t tx_dropped;
+    uint32_t rx_nomem;
+} eth_diag_t;
+void eth_diag_snap(eth_diag_t *out);
+
 #else
+
+typedef struct {
+    bool     present;
+    bool     link_up;
+    bool     full_duplex;
+    uint8_t  speed;
+    int8_t   dhcp_state;
+    uint32_t ip4;
+    uint32_t tx_timeouts;
+    uint32_t resyncs;
+    uint32_t txq_full;
+    uint32_t tx_dropped;
+    uint32_t rx_nomem;
+} eth_diag_t;
+static inline void eth_diag_snap(eth_diag_t *out) { if (out) { *out = (eth_diag_t){0}; } }
 
 static inline bool eth_init(void) { return false; }
 static inline void eth_poll(void) {}

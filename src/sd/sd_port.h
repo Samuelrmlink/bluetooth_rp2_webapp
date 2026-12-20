@@ -29,4 +29,7 @@ bool     sd_port_detect_level(int pin);
  * transfer) still give the main loop its turn. */
 void     sd_port_wait_step(uint64_t t0);
 
+/* Current UTC Unix time in seconds (0 when wall-clock time is not yet valid). */
+int64_t  sd_port_unix_time(void);
+
 #endif

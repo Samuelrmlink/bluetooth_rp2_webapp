@@ -1161,6 +1161,12 @@ def t_sd_stack():
     finally:
         shutil.rmtree(d, ignore_errors=True)    # four ~300 MB partitions per run
 
+def t_crashlog():
+    """SD crashlog core: config parse/serialize/validation, cooldown dedup and
+    suppressed counting, fault exemption, UTC & monotonic filenames, queue drops."""
+    return _host_c("crashlog", ["test/host/crashlog_test.c", "src/util/crashlog.c"],
+                   "btgw_crashlog", defs="-DCRASHLOG_HOST_TEST=1")
+
 
 def _sd_stack_in(d):
     binp = os.path.join(os.environ.get("TMPDIR", "/tmp"), "btgw_sd_stack")
@@ -1914,6 +1920,21 @@ def t_ota_delta():
     return True, msg
 
 
+def t_fs_mgmt():
+    """MCUmgr Group 8 fs_mgmt mkdir (ID 7) and rename (ID 8) host test."""
+    return _host_c("fs_mgmt",
+                   ["test/host/fs_mgmt_test.c", "src/ota/fs_mgmt.c", "src/ota/smp.c",
+                    "src/ota/cbor.c", "src/ota/delta.c", "src/ota/crc32.c", "src/crypto/sha256.c"],
+                   "btgw_fs_mgmt", defs="-DFS_FLASH_OFF=0 -Itest/host/stub")
+
+
+def t_smp_serial():
+    """MCUmgr serial framing (0x06 0x09 / 0x04 0x14), CRC-16/XMODEM, and line classifier."""
+    return _host_c("smp_serial",
+                   ["test/host/smp_serial_test.c", "src/ota/smp_serial.c", "src/net/ws_link.c"],
+                   "btgw_smp_serial", defs="")
+
+
 def t_picow_flash_layout():
     """The Pico W linker script and the two CMake splits fill 2 MB.
 
@@ -2054,6 +2075,7 @@ def main():
     step(0, "SPI bus shared fairly: a format beside a W5500 and an MCP2515", t_spibus_share)
     step(0, "SD stack (worker, API, FatFs) on both buses + fsck", t_sd_stack)
     step(0, "SD rules: worker-only, trailing-clock releases, pins, no GPL", t_sd_guards)
+    step(0, "SD crashlog: config, cooldown, UTC/seq filenames, queue", t_crashlog)
     step(0, "W5500 MACRAW state machine vs a simulated chip", t_w5500)
     step(0, "SPI only through the bus layer", t_spi_only_through_spibus)
     step(0, "the cyw43 wait hook stays USB-only", t_cyw43_wait_stays_usb_only)
@@ -2067,6 +2089,8 @@ def main():
     step(0, "BLE/Classic discoverable RPC & bt.smp across feature configs", t_bt_discoverable)
     step(0, "BLE peripheral: composable GATT, read modes, policy, 3-layer ADV", t_bt_peripheral)
     step(0, "OTA delta: streaming BTGD decoder, MCUboot envelope, host differ", t_ota_delta)
+    step(0, "MCUmgr fs_mgmt: Group 8 mkdir & rename", t_fs_mgmt)
+    step(0, "MCUmgr serial framing: CRC-16/XMODEM & multiplexed line classifier", t_smp_serial)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
 
     if a.tier >= 1:

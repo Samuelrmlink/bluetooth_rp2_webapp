@@ -50,6 +50,11 @@
 <div id="toolbar">
   <span id="conn-status" class="disconnected">Disconnected</span>
   <span id="conn-info" translate="no"></span>
+  <button id="ble-connect-btn" class="host-btn" type="button" hidden title="Connect or disconnect via Web Bluetooth">Connect BLE</button>
+  <button id="serial-connect-btn" class="host-btn" type="button" hidden title="Connect or disconnect via USB / Web Serial">Connect Serial</button>
+  <button id="host-connect-btn" class="host-btn" type="button" hidden title="Connect to a BTGW host or pick pack version">Host…</button>
+  <a id="lan-ui-link" class="host-btn lan-link" target="_blank" rel="noopener" hidden title="Open this board's local LAN web UI in a new tab">Open LAN UI ↗</a>
+  <button id="reload-ui-btn" class="host-btn reload-ui-btn" type="button" hidden title="Web app updated — click to reload page">Reload UI ↻</button>
   <nav id="launchers" translate="no" aria-label="Apps"></nav>
   <!-- The features still loading after the page is up (js/features.js). -->
   <div id="feature-progress" role="progressbar" aria-label="Loading features" hidden>
@@ -114,6 +119,60 @@
       <button class="modal-close" id="help-close-btn" aria-label="Close">&times;</button>
     </div>
     <div class="modal-body"></div>
+  </div>
+</div>
+
+<div id="connect-modal" class="modal-overlay" hidden>
+  <div class="modal connect-modal" role="dialog" aria-label="Connect to Gateway" tabindex="-1">
+    <div class="sheet-grab" aria-hidden="true"></div>
+    <div class="modal-header">
+      <span>Connect to BTGW</span>
+      <button class="modal-close" id="connect-close-btn" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="connect-group">
+        <strong>Web Bluetooth (BLE)</strong>
+        <div class="dim">Connect directly to a nearby board over NUS BLE-WS + MCUmgr SMP. Works for Lite boards and Wi-Fi provisioning.</div>
+        <div class="row">
+          <button id="cm-ble-btn" class="pane-btn" type="button">Connect BLE Device</button>
+          <button id="cm-disc-btn" class="pane-btn" type="button" hidden>Disconnect</button>
+          <span id="cm-ble-note" class="dim"></span>
+        </div>
+      </div>
+      <hr>
+      <div class="connect-group">
+        <strong>USB / Serial (Web Serial)</strong>
+        <div class="dim">Connect directly over USB CDC-ACM or UART for JSON-RPC, MCUmgr SMP OTA, and LittleFS files.</div>
+        <div class="row">
+          <select id="cm-serial-baud" aria-label="Serial baud rate">
+            <option value="115200" selected>115200</option>
+            <option value="460800">460800</option>
+            <option value="921600">921600</option>
+          </select>
+          <button id="cm-serial-btn" class="pane-btn" type="button">Connect USB / Serial</button>
+          <span id="cm-serial-note" class="dim"></span>
+        </div>
+      </div>
+      <hr>
+      <div class="connect-group">
+        <strong>Network (WebSocket / LAN)</strong>
+        <div class="dim" id="cm-ws-hint">Enter a board IP or .local hostname (e.g. 192.168.1.205 or btgw-swdtest.local).</div>
+        <form id="cm-ws-form" class="row">
+          <input id="cm-host-input" type="text" placeholder="192.168.1.205" spellcheck="false" autocomplete="off" style="flex:1;min-width:160px">
+          <button class="pane-btn" type="submit">Connect</button>
+        </form>
+        <div id="cm-recent" class="row" style="flex-wrap:wrap;gap:6px"></div>
+      </div>
+      <div id="cm-packs-wrap" class="connect-group" hidden>
+        <hr>
+        <strong>Web Asset Pack Version</strong>
+        <div class="row">
+          <select id="cm-pack-select" aria-label="Pack version"></select>
+          <button id="cm-pack-apply" class="pane-btn" type="button">Load Pack</button>
+        </div>
+      </div>
+      <div id="cm-err" class="err" hidden></div>
+    </div>
   </div>
 </div>
 

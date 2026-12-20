@@ -52,6 +52,7 @@ export class Features {
     this.pack = pack;
     this._shipped = shipped ? new Set(shipped) : null;
     this._loads = new Map();       // id -> Promise of the feature's install()ed state
+    this._revs = new Map();        // id -> live-reload rev for unpacked cache-busting
     this.status = new Map();       // id -> { state: 'waiting'|'loading'|'ready'|'failed', got, total, error }
     this._listeners = new Set();
   }
@@ -94,11 +95,56 @@ export class Features {
 
   // A module from any feature in this build. A packed feature is fetched
   // first; a feature this build does not have is an error naming it.
-  import(path) {
+  import(path, { rev = null } = {}) {
     const p = webPath(path);
     if (p == null) return import(path);
     if (this.pack?.import) return this.pack.import(p);
-    return import(new URL(p, baseUrl()).href);
+    let url = new URL(p, baseUrl()).href;
+    const tag = rev || this._revForPath(p);
+    if (tag) url += `${url.includes('?') ? '&' : '?'}v=${encodeURIComponent(String(tag))}`;
+    return import(url);
+  }
+
+  _revForPath(p) {
+    for (const [id, rev] of this._revs) {
+      const f = this.table[id];
+      if (!f) continue;
+      if (f.install === p) return rev;
+      if ((f.windows || []).some((w) => w.module === p)) return rev;
+      if ((f.sections || []).some((s) => s.module === p)) return rev;
+      if (id.startsWith('dev-') && p.startsWith('js/devices/' + id.slice(4))) return rev;
+    }
+    return null;
+  }
+
+  // Live-reload one optional feature in place without reloading the page.
+  async reload(id, app, rev = null) {
+    if (id === 'core' || !this.has(id)) return false;
+    const stamp = rev || Date.now();
+    this._loads.delete(id);
+    this._revs.set(id, stamp);
+    const f = this.table[id] || {};
+    this._set(id, { state: 'loading', got: 0, total: f.bytes || 0 });
+    const p = (async () => {
+      try {
+        if (this.pack?.reload) {
+          await this.pack.reload(id, (got, total) => this._set(id, { state: 'loading', got, total }));
+        }
+        if (f.install) {
+          const m = await this.import(f.install, { rev: stamp });
+          await m.reinstall?.(app);
+        }
+        await app?.featureReloaded?.(id, stamp);
+        this._set(id, { state: 'ready', got: f.bytes || 0, total: f.bytes || 0 });
+        return true;
+      } catch (e) {
+        this._set(id, { state: 'failed', error: e.message || String(e) });
+        throw e;
+      }
+    })();
+    this._loads.set(id, p);
+    p.catch(() => {});
+    return p;
   }
 
   // Loads a feature (and what it requires) and runs its install(app) once.

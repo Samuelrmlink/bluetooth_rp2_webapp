@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTGW BLE Console (Web Bluetooth)</title>
+<style>
+  :root {
+    --bg: #0f131a;
+    --panel: #161c26;
+    --panel2: #1d2533;
+    --border: #2a3446;
+    --text: #e6edf6;
+    --muted: #8b9bb4;
+    --accent: #4c9aff;
+    --accent-dim: #1d3557;
+    --ok: #38c172;
+    --warn: #f6ad55;
+    --err: #f56565;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.3px; }
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
+    color: var(--muted); background: var(--panel2); font-family: var(--mono);
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(56,193,114,.4); background: rgba(56,193,114,.1); }
+  .pill.warn { color: var(--warn); border-color: rgba(246,173,85,.4); background: rgba(246,173,85,.1); }
+  .pill.err { color: var(--err); border-color: rgba(245,101,101,.4); background: rgba(245,101,101,.1); }
+  .spacer { flex: 1; }
+  button {
+    font-family: var(--sans); font-size: 13px; padding: 6px 12px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--panel2); color: var(--text);
+    cursor: pointer; transition: background .12s, border-color .12s;
+  }
+  button:hover:not(:disabled) { background: #263144; border-color: #3d4d68; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #081221; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #6ab0ff; }
+  button.danger { border-color: rgba(245,101,101,.45); color: var(--err); }
+  button.danger:hover:not(:disabled) { background: rgba(245,101,101,.14); }
+  button.sm { font-size: 12px; padding: 3px 8px; }
+
+  nav.tabs {
+    display: flex; gap: 4px; padding: 0 16px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  nav.tabs button {
+    border: none; border-bottom: 2px solid transparent; border-radius: 0;
+    background: transparent; color: var(--muted); padding: 10px 14px; font-weight: 500;
+  }
+  nav.tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  main { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  .tab-pane { display: none; flex-direction: column; gap: 14px; }
+  .tab-pane.active { display: flex; }
+
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card-hd h2 { margin: 0; font-size: 14px; font-weight: 600; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  td.mono, .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); font-size: 12px; }
+
+  input, select, textarea {
+    font-family: var(--mono); font-size: 12px; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+  }
+  textarea { resize: vertical; min-height: 64px; width: 100%; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1; min-width: 140px; }
+
+  .dropzone {
+    border: 1.5px dashed var(--border); border-radius: 8px; padding: 18px; text-align: center;
+    color: var(--muted); background: rgba(255,255,255,.015); cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .dropzone.over { border-color: var(--accent); background: rgba(76,154,255,.08); color: var(--text); }
+
+  .progress-wrap { height: 8px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width .08s linear; }
+  .storage-box {
+    display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .storage-hd { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+  .storage-bar { height: 8px; background: var(--panel2); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .storage-fill { height: 100%; width: 0%; background: var(--ok); transition: width .2s ease, background .2s ease; }
+  .storage-fill.warn { background: var(--warn); }
+  .storage-fill.err { background: var(--err); }
+
+  pre.out {
+    margin: 0; padding: 10px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; font-family: var(--mono); font-size: 12px; overflow: auto;
+    max-height: 280px; white-space: pre-wrap; word-break: break-word;
+  }
+  .console-log {
+    flex: 1; min-height: 260px; max-height: 55vh; overflow-y: auto; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+    font-family: var(--mono); font-size: 12px; line-height: 1.45;
+  }
+  .log-line { padding: 1px 0; word-break: break-all; }
+  .log-tx { color: #63b3ed; }
+  .log-rx { color: #68d391; }
+  .log-evt { color: #f6ad55; }
+  .log-sys { color: #a0aec0; }
+  .log-err { color: #fc8181; }
+
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    font-size: 11px; font-family: var(--mono); padding: 2px 7px; border-radius: 4px;
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+  }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+  .banner {
+    padding: 8px 12px; border-radius: 6px; font-size: 12px;
+    background: rgba(246,173,85,.1); border: 1px solid rgba(246,173,85,.35); color: var(--warn);
+    display: none;
+  }
+  .banner.show { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">BTGW BLE Console</span>
+  <span id="pillLink" class="pill">Disconnected</span>
+  <span id="pillNus" class="pill">NUS: —</span>
+  <span id="pillSmp" class="pill">SMP: —</span>
+  <span id="pillBoard" class="pill" style="display:none"></span>
+  <span class="spacer"></span>
+  <button id="btnRefreshAll" disabled>Refresh</button>
+  <button id="btnConnect" class="primary">Connect BLE</button>
+  <button id="btnDisconnect" class="danger" disabled>Disconnect</button>
+</header>
+
+<nav class="tabs">
+  <button class="active" data-tab="pex">PEX Modules</button>
+  <button data-tab="files">Files (BLE)</button>
+  <button data-tab="ota">Firmware OTA</button>
+  <button data-tab="settings">Settings &amp; Wi-Fi</button>
+  <button data-tab="console">Live Console</button>
+</nav>
+
+<main>
+  <div id="btWarn" class="banner"></div>
+
+  <!-- TAB 1: PEX MODULES -->
+  <section id="tab-pex" class="tab-pane active">
+    <div class="grid2">
+      <div class="card">
+        <div class="card-hd">
+          <h2>Loaded &amp; Running Modules</h2>
+          <div class="row">
+            <span id="pexPoolInfo" class="muted mono"></span>
+            <button id="btnPexRefresh" class="sm" disabled>Refresh</button>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>Name</th><th>Ver</th><th>State</th><th>RAM</th><th>Actions</th></tr></thead>
+          <tbody id="pexLoadedBody"><tr><td colspan="5" class="muted">Connect over BLE to inspect modules.</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <h2>PEX Files on Device (<span class="mono">pex/</span>)</h2>
+          <div class="row">
+            <input id="pexFileInput" type="file" accept=".pex" style="display:none">
+            <button id="btnPexUpload" class="sm primary" disabled>Upload .pex</button>
+            <button id="btnPexFilesRefresh" class="sm" disabled>List</button>
+          </div>
+        </div>
+        <div id="pexDrop" class="dropzone">Drop a <b>.pex</b> file here (or click Upload .pex) — transfers full over BLE</div>
+        <div id="pexProgressWrap" class="progress-wrap" style="display:none"><div id="pexProgressBar" class="progress-bar"></div></div>
+        <div id="pexUploadMsg" class="muted mono"></div>
+        <table>
+          <thead><tr><th>File</th><th>Size</th><th>Actions</th></tr></thead>
+          <tbody id="pexFilesBody"><tr><td colspan="3" class="muted">Not loaded.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <div class="card-hd"><h2>Send RPC / PEX Bus Op</h2></div>
+        <div class="chips" id="opChips">
+          <span class="chip" data-op="sys.info" data-params="{}">sys.info</span>
+          <span class="chip" data-op="pex.list" data-params="{}">pex.list</span>
+          <span class="chip" data-op="bt.discoverable" data-params="{}">bt.discoverable</span>
+          <span class="chip" data-op="ble_demo.status" data-params="{}">ble_demo.status</span>
+          <span class="chip" data-op="scan.start" data-params='{"duration_ms":3000}'>scan.start</span>
+          <span class="chip" data-op="wifi.status" data-params="{}">wifi.status</span>
+        </div>
+        <div class="row">
+          <input id="rpcOp" class="grow" placeholder="op name (e.g. ble_demo.status)" value="sys.info">
+          <button id="btnRpcSend" class="primary" disabled>Send</button>
+        </div>
+        <textarea id="rpcParams" placeholder='{"key":"value"}'>{}</textarea>
+        <pre id="rpcReply" class="out">{}</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-hd"><h2>Call Exported PEX Symbol (<span class="mono">pex.call</span>)</h2></div>
+        <div class="row">
+          <input id="callMod" class="grow" placeholder="module name (e.g. hello)" value="hello">
+          <input id="callFn" class="grow" placeholder="symbol (e.g. hello_answer)" value="hello_answer">
+          <button id="btnCallSym" class="primary" disabled>Call</button>
+        </div>
+        <input id="callArgs" placeholder="optional args JSON array, e.g. [1, 2]">
+        <pre id="callReply" class="out">{}</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: FILES (BLE fs_mgmt) -->
+  <section id="tab-files" class="tab-pane">
+    <div class="card">
+      <div class="card-hd">
+        <div class="row">
+          <h2>Device Filesystem (MCUmgr BLE)</h2>
+          <span id="fsCwd" class="pill mono">/</span>
+        </div>
+        <div class="row">
+          <button id="btnFsUp" class="sm" disabled>Up</button>
+          <button id="btnFsRefresh" class="sm" disabled>Refresh</button>
+          <input id="fsUploadInput" type="file" style="display:none">
+          <button id="btnFsUpload" class="sm primary" disabled>Upload File</button>
+        </div>
+      </div>
+      <div id="fsStorageBox" class="storage-box">
+        <div class="storage-hd">
+          <span id="fsStorageFree" class="mono">Storage: —</span>
+          <span id="fsStorageDetail" class="muted mono">Connect over BLE (NUS) to inspect LittleFS usage.</span>
+        </div>
+        <div class="storage-bar"><div id="fsStorageFill" class="storage-fill"></div></div>
+      </div>
+      <div id="fsDrop" class="dropzone">Drop any file here to upload into <b id="fsDropDir">/</b> (supports raw files or prebuilt <span class="mono">.btgd</span> deltas)</div>
+      <div id="fsProgressWrap" class="progress-wrap" style="display:none"><div id="fsProgressBar" class="progress-bar"></div></div>
+      <div id="fsStatus" class="muted mono"></div>
+      <table>
+        <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Actions</th></tr></thead>
+        <tbody id="fsBody"><tr><td colspan="4" class="muted">Connect over BLE to browse LittleFS.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 3: FIRMWARE OTA -->
+  <section id="tab-ota" class="tab-pane">
+    <div class="grid2">
+      <div class="card">
+        <div class="card-hd">
+          <h2>Firmware Slots</h2>
+          <div class="row">
+            <button id="btnOtaRefresh" class="sm" disabled>Read Slots</button>
+            <button id="btnOtaConfirm" class="sm primary" disabled>Confirm Active</button>
+            <button id="btnOtaReset" class="sm danger" disabled>OS Reset</button>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>Slot</th><th>Version</th><th>Flags</th><th>Hash</th></tr></thead>
+          <tbody id="otaSlotsBody"><tr><td colspan="4" class="muted">Connect over BLE to read slots.</td></tr></tbody>
+        </table>
+        <div id="otaDeltaInfo" class="muted mono"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd"><h2>Upload Firmware Over BLE</h2></div>
+        <input id="otaFileInput" type="file" accept=".bin" style="display:none">
+        <div id="otaDrop" class="dropzone">Drop a <b>.delta.bin</b>, <b>.mcuboot.bin</b>, or <b>.smp.bin</b> here (or click to browse)</div>
+        <div id="otaFileMeta" class="muted mono">No file selected.</div>
+        <div class="progress-wrap"><div id="otaProgressBar" class="progress-bar"></div></div>
+        <div id="otaProgressText" class="muted mono">Idle</div>
+        <div class="row">
+          <button id="btnOtaUpload" disabled>Upload Only</button>
+          <button id="btnOtaUpgrade" class="primary" disabled>Upload + Arm + Reset</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: SETTINGS & WI-FI -->
+  <section id="tab-settings" class="tab-pane">
+    <div class="grid2">
+      <div class="card">
+        <div class="card-hd">
+          <h2>BLE Discovery &amp; Services</h2>
+          <button id="btnCfgRefresh" class="sm" disabled>Refresh</button>
+        </div>
+        <div class="row">
+          <label class="muted">Mode</label>
+          <select id="cfgBleMode">
+            <option value="recent_boot">recent_boot</option>
+            <option value="always">always</option>
+            <option value="wifi">wifi</option>
+            <option value="wireguard">wireguard</option>
+            <option value="never">never</option>
+          </select>
+          <label class="muted">Boot timeout (s)</label>
+          <input id="cfgBootS" type="number" min="30" max="86400" style="width:90px" value="300">
+          <label class="muted">Adv (ms)</label>
+          <input id="cfgAdvMs" type="number" min="20" max="10240" style="width:80px" value="100">
+        </div>
+        <div class="row">
+          <label><input id="cfgBleWs" type="checkbox" checked> BLE-WS (NUS)</label>
+          <label><input id="cfgBleSmp" type="checkbox" checked> BLE SMP (OTA/FS)</label>
+          <span class="spacer"></span>
+          <button id="btnCfgSave" class="primary" disabled>Save BLE Settings</button>
+        </div>
+        <pre id="cfgRaw" class="out">{}</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-hd"><h2>Wi-Fi Provisioning Over BLE</h2></div>
+        <div class="row">
+          <input id="wifiSsid" class="grow" placeholder="SSID">
+          <input id="wifiPass" class="grow" type="password" placeholder="Password">
+          <button id="btnWifiSave" class="primary" disabled>Save Wi-Fi</button>
+        </div>
+        <div class="row">
+          <button id="btnWifiStatus" class="sm" disabled>Wi-Fi Status</button>
+          <button id="btnSysInfo" class="sm" disabled>System Info</button>
+        </div>
+        <pre id="wifiOut" class="out">{}</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: LIVE CONSOLE -->
+  <section id="tab-console" class="tab-pane">
+    <div class="card" style="flex:1">
+      <div class="card-hd">
+        <h2>Live BLE-WS JSON-RPC &amp; Event Stream</h2>
+        <div class="row">
+          <input id="consoleFilter" placeholder="filter (e.g. scan.device)" style="width:180px">
+          <button id="btnConsoleClear" class="sm">Clear</button>
+        </div>
+      </div>
+      <div id="consoleLog" class="console-log"></div>
+      <div class="row">
+        <input id="consoleCmd" class="grow" placeholder='{"op":"pex.list","params":{}} — press Enter to send'>
+        <button id="btnConsoleSend" class="primary" disabled>Send JSON</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

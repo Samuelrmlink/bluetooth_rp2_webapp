@@ -39,12 +39,38 @@
       db.transaction('p', 'readwrite').objectStore('p').put({ v: v, text: text }, name);
     }).catch(function () {});
   }
+  function forget(name) {
+    return idb().then(function (db) {
+      return new Promise(function (ok) {
+        var d = db.transaction('p', 'readwrite').objectStore('p').delete(name);
+        d.onsuccess = function () { ok(); };
+        d.onerror = function () { ok(); };
+      });
+    }).catch(function () {});
+  }
+  function resolveBase() {
+    if (typeof window.__btgwPackBase === 'string' && window.__btgwPackBase) {
+      var b = window.__btgwPackBase;
+      return b.charAt(b.length - 1) === '/' ? b : b + '/';
+    }
+    try {
+      var q = new URLSearchParams(location.search).get('pack');
+      if (q && /^[A-Za-z0-9._-]+$/.test(q) && q !== '.' && q !== '..') {
+        return '/packs/' + encodeURIComponent(q) + '/';
+      }
+    } catch (e) {}
+    return '';
+  }
+
   // The pack's text, from IndexedDB or one GET. onProgress(got, total) as
   // the body arrives (total: the manifest's uncompressed size).
   function get(name, v, total, onProgress) {
-    return cached(name, v).then(function (t) {
+    var base = resolveBase();
+    var key = base ? base + name : name;
+    var url = base + name + '?v=' + v;
+    return cached(key, v).then(function (t) {
       if (t != null) { if (onProgress) onProgress(total, total); return t; }
-      return fetch(name + '?v=' + v).then(function (r) {
+      return fetch(url).then(function (r) {
         if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
         if (!r.body || !r.body.getReader || !onProgress) return r.text();
         var reader = r.body.getReader();
@@ -69,7 +95,7 @@
           throw new Error(name + ' on the device is not the one this page was built with' +
             ' (an upload not finished?). Reload once the upload is done');
         }
-        keep(name, v, text);
+        keep(key, v, text);
         return text;
       });
     });
@@ -104,6 +130,50 @@
     return loads[id];
   }
 
+  // Live-reload a feature pack in place (bypassing old hash check & IndexedDB).
+  function reload(id, onProgress) {
+    var f = M.table[id];
+    if (!f || !f.pack || M.shipped.indexOf(id) < 0) return Promise.reject(new Error('the ' + id + ' feature is not in this build'));
+    delete loads[id];
+    var base = resolveBase();
+    var key = base ? base + f.pack : f.pack;
+    var url = base + f.pack + '?v=' + Date.now();
+    loads[id] = Promise.all((f.requires || []).filter(function (r) { return r !== 'core'; }).map(function (r) { return load(r); }))
+      .then(function () { return forget(key); })
+      .then(function () { return fetch(url, { cache: 'no-store' }); })
+      .then(function (r) {
+        if (!r.ok) throw new Error(f.pack + ': HTTP ' + r.status);
+        return r.text();
+      })
+      .then(function (text) {
+        var pack = JSON.parse(text);
+        if (pack.v) {
+          f.v = pack.v;
+          keep(key, pack.v, text);
+        }
+        var oldUrls = [];
+        pack.modules.forEach(function (m) {
+          if (urls[m[0]]) oldUrls.push(urls[m[0]]);
+          var src = m[1];
+          m[2].forEach(function (dep) {
+            if (!urls[dep]) throw new Error(m[0] + ': ' + dep + ' is not loaded');
+            src = src.split(JSON.stringify('@btgw/' + dep)).join(JSON.stringify(urls[dep]));
+          });
+          urls[m[0]] = blob(m[0], src);
+        });
+        oldUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) {} });
+        if (onProgress) onProgress(f.bytes || 1, f.bytes || 1);
+      });
+    loads[id].catch(function () { delete loads[id]; });
+    return loads[id];
+  }
+
+  function clearCoreCache() {
+    var base = resolveBase();
+    var key = base ? base + M.core.pack : M.core.pack;
+    return forget(key);
+  }
+
   // Any module of this build by its web path ('js/x.js').
   function imp(p) {
     var owner = M.owner[p];
@@ -128,9 +198,13 @@
     // js/features.js and js/packurl.js read this.
     window.btgwPack = {
       v: pack.v,
+      appVersion: pack.appVersion || M.appVersion || null,
+      base: resolveBase(),
       urls: urls,
       features: { table: M.table, shipped: M.shipped },
       load: load,
+      reload: reload,
+      clearCoreCache: clearCoreCache,
       import: imp,
     };
     var map = document.createElement('script');

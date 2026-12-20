@@ -29,12 +29,15 @@
 #include "fs_lfs.h"
 #include "mdns_adv.h"
 #include "net/ws_link.h"
+#include "ota/smp.h"
 #include "peer_fwd.h"
 #include "pex_esp_groups.h"
 #include "pex_host.h"
 #include "pex/pex_scan_sched.h"
 #include "psram_esp.h"
 #include "role_hw.h"
+#include "serial_cli.h"
+#include "smp_udp.h"
 #include "web_static.h"
 #include "wifi_sta.h"
 
@@ -139,6 +142,14 @@ static int file_hash(const char *path, size_t size, uint32_t *out) {
     return 0;
 }
 
+static bool path_is_gz(const char *p) {
+    if (!p) return false;
+    size_t n = strlen(p);
+    return n > 3 && (p[n - 3] == '.') &&
+           (p[n - 2] == 'g' || p[n - 2] == 'G') &&
+           (p[n - 1] == 'z' || p[n - 1] == 'Z');
+}
+
 static esp_err_t fs_get(httpd_req_t *req) {
     char path[160];
     bool as_dir = false;
@@ -167,9 +178,16 @@ static esp_err_t fs_get(httpd_req_t *req) {
     uint8_t chunk[1024];
     uint32_t off = 0;
     esp_err_t er = ESP_OK;
+    bool hdr_checked = false;
     while (off < sz) {
         uint32_t n = sz - off > sizeof chunk ? sizeof chunk : (uint32_t)(sz - off);
         if (fs_pread(f, off, chunk, n) != (int)n) { er = ESP_FAIL; break; }
+        if (!hdr_checked) {
+            hdr_checked = true;
+            if (path_is_gz(path) && n >= 2 && chunk[0] == 0x1fu && chunk[1] == 0x8bu) {
+                httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+            }
+        }
         if (httpd_resp_send_chunk(req, (const char *)chunk, n) != ESP_OK) { er = ESP_FAIL; break; }
         off += n;
     }
@@ -203,6 +221,7 @@ static esp_err_t fs_put(httpd_req_t *req) {
     }
     if (fs_close_write(w, bad) || bad)
         return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"write failed\"}");
+    pex_esp_ui_notify_path(path, "write");
     return send_json(req, "200 OK", "{\"ok\":true}");
 }
 
@@ -241,6 +260,7 @@ static esp_err_t fs_rename_op(httpd_req_t *req) {
             return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
         return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"rename failed\"}");
     }
+    pex_esp_ui_notify_path(to, "rename");
     return send_json(req, "200 OK", "{\"ok\":true}");
 }
 
@@ -522,10 +542,15 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap, cons
         bool fs_ok = fs_usage(&fs_used, &fs_total, &fs_blk, &fs_blks, &fs_ublks) == 0;
         char ps_buf[220];
         psram_esp_info_json(ps_buf, sizeof ps_buf);
+        _Static_assert(SMP_BUF == 1600, "smp_max must match SMP_BUF");
         snprintf(dst, cap,
                  "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"uptime_ms\":%llu,"
-                 "\"assets\":%d,\"hostname\":\"%s\",\"transports\":[\"wifi\"],"
-                 "\"modules\":[\"fs\",\"wifi\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\"%s],"
+#if CONFIG_C5_BLE
+                 "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\",\"le\"],"
+#else
+                 "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\"],"
+#endif
+                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\"%s],"
                  "\"fs\":{\"mounted\":%s,\"block\":%lu,\"size\":%lu,\"used\":%lu,\"free\":%lu,\"blocks\":%lu,\"used_blocks\":%lu},"
                  "\"psram\":%s}",
                  (unsigned long long)(esp_timer_get_time() / 1000), web_static_has_index() ? 1 : 0,
@@ -697,13 +722,14 @@ static int tel_n;
 static int flush_posted;
 static int64_t next_tel;
 
-/* Compact BLE-WS (NUS) async event FIFO; mirrors non-tel.sample events when a
- * BLE central is subscribed to NUS TX notifications. */
-#define BLE_EVQ_BYTES 2048
-static uint8_t ble_evq[BLE_EVQ_BYTES];
+/* BLE-WS (NUS) async event FIFO; mirrors non-tel.sample events when a BLE
+ * central is subscribed to NUS TX notifications. Allocated via buf_alloc()
+ * so it lives in PSRAM on PSRAM boards and holds large PEX driver telemetry
+ * payloads (e.g. Anker ~3 KB JSON) without silent drops. */
+#define BLE_EVQ_BYTES 3584
+static uint8_t *ble_evq;
 static size_t ble_evq_used;
 static int ble_evq_n;
-static char ble_ws_rx[1536];
 
 static int dispatch_op(const char *frame, char *dst, size_t cap);
 
@@ -740,38 +766,70 @@ static void flush_one_locked(void) {
     int nw = 0;
     size_t i;
     httpd_ws_frame_t frame;
-    int sent = 0;
+    uint8_t small[512];
+    uint8_t *buf = NULL;
+    size_t flen = 0;
     if (tel_n <= 0 || !srv || !evq_mu) return;
     if (httpd_get_client_list(srv, &nfd, fds) != ESP_OK) return;
     for (i = 0; i < nfd && nw < 6; i++) {
         if (httpd_ws_get_fd_info(srv, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) wsfd[nw++] = fds[i];
     }
-    /* Held across the send: the frame points into evq. */
+    /* Copy and pop under evq_mu, then release evq_mu BEFORE network I/O so a
+     * stalled/dead Wi-Fi TCP socket never blocks http_api_emit or BLE-WS! */
     xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
-    if (tel_n <= 0) { xSemaphoreGiveRecursive(evq_mu); return; }
+    if (tel_n <= 0 || evq_used < 2) {
+        if (tel_n > 0) evq_drop_first();
+        xSemaphoreGiveRecursive(evq_mu);
+        return;
+    }
     if (nw == 0) {
         evq_drop_first();
         xSemaphoreGiveRecursive(evq_mu);
         return;
     }
+    flen = (size_t)evq[0] | ((size_t)evq[1] << 8);
+    if (flen > 0 && 2 + flen <= evq_used) {
+        buf = (flen <= sizeof small) ? small : (uint8_t *)malloc(flen);
+        if (buf) memcpy(buf, evq + 2, flen);
+    }
+    evq_drop_first();
+    xSemaphoreGiveRecursive(evq_mu);
+
+    if (!buf || !flen) return;
     memset(&frame, 0, sizeof frame);
     frame.type = HTTPD_WS_TYPE_TEXT;
-    frame.payload = evq + 2;
-    frame.len = (size_t)evq[0] | ((size_t)evq[1] << 8);
+    frame.payload = buf;
+    frame.len = flen;
     for (i = 0; i < (size_t)nw; i++) {
-        if (httpd_ws_send_frame_async(srv, wsfd[i], &frame) == ESP_OK) sent = 1;
+        if (httpd_ws_send_frame_async(srv, wsfd[i], &frame) != ESP_OK) {
+            /* Evict dead/half-open Wi-Fi WS sessions immediately so they stop
+             * stalling httpd on subsequent frames. */
+            httpd_sess_trigger_close(srv, wsfd[i]);
+        }
     }
-    if (sent) evq_drop_first();
-    xSemaphoreGiveRecursive(evq_mu);
+    if (buf != small) free(buf);
 }
 
 static void tel_work(void *arg) {
     (void)arg;
-    if (!mu) { flush_posted = 0; return; }
-    xSemaphoreTakeRecursive(mu, portMAX_DELAY);
     flush_one_locked();
     flush_posted = 0;
-    xSemaphoreGiveRecursive(mu);
+}
+
+/* Caller holds evq_mu. Mirrors an async event line to serial RPC and BLE-WS. */
+static void mirror_event_locked(const char *line, size_t len) {
+    serial_cli_emit_event(line, len);
+    if (ble_evq && len + 2 <= BLE_EVQ_BYTES && ble_pex_ws_has_subs()) {
+        while (ble_evq_n > 0 && ble_evq_used + 2 + len > BLE_EVQ_BYTES) ble_evq_drop_first();
+        if (ble_evq_used + 2 + len <= BLE_EVQ_BYTES) {
+            uint8_t *bat = ble_evq + ble_evq_used;
+            bat[0] = (uint8_t)(len & 0xff);
+            bat[1] = (uint8_t)(len >> 8);
+            memcpy(bat + 2, line, len);
+            ble_evq_used += 2 + len;
+            ble_evq_n++;
+        }
+    }
 }
 
 void http_api_emit(const char *topic, const char *json) {
@@ -790,51 +848,89 @@ void http_api_emit(const char *topic, const char *json) {
         at[1] = (uint8_t)(len >> 8);
         evq_used += 2 + len;
         tel_n++;
-        /* Mirror async events (except 1 Hz tel.sample) to subscribed BLE-WS clients. */
-        if (strcmp(topic, "tel.sample") != 0 && len + 2 <= BLE_EVQ_BYTES && ble_pex_ws_has_subs()) {
-            while (ble_evq_n > 0 && ble_evq_used + 2 + len > BLE_EVQ_BYTES) ble_evq_drop_first();
-            if (ble_evq_used + 2 + len <= BLE_EVQ_BYTES) {
-                uint8_t *bat = ble_evq + ble_evq_used;
-                bat[0] = (uint8_t)(len & 0xff);
-                bat[1] = (uint8_t)(len >> 8);
-                memcpy(bat + 2, at + 2, len);
-                ble_evq_used += 2 + len;
-                ble_evq_n++;
-            }
+        /* Mirror async events (except 1 Hz tel.sample) to serial RPC and BLE-WS clients. */
+        if (strcmp(topic, "tel.sample") != 0) {
+            mirror_event_locked((const char *)at + 2, len);
         }
     }
     xSemaphoreGiveRecursive(evq_mu);
 }
 
+void http_api_broadcast_raw(const char *line) {
+    if (!line || !*line || !evq_mu) return;
+    if (strstr(line, "\"evt\":\"tel.sample\"") != NULL) return;
+    size_t len = strlen(line);
+    if (len == 0 || len > 0xffff) return;
+    xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
+    mirror_event_locked(line, len);
+    xSemaphoreGiveRecursive(evq_mu);
+}
+
+static void ble_ws_peer_reply(const char *line, void *user) {
+    if (!line || !mu) return;
+    xSemaphoreTakeRecursive(mu, portMAX_DELAY);
+    ble_pex_ws_send_line((uint16_t)(uintptr_t)user, line, strlen(line));
+    xSemaphoreGiveRecursive(mu);
+}
+
 static void ble_ws_poll(void) {
-    if (!mu || !out_buf) return;
-    /* 1. Handle any inbound NUS JSON-RPC command line. */
-    uint16_t bconn = 0;
-    size_t rn = ble_pex_ws_take(ble_ws_rx, sizeof ble_ws_rx, &bconn);
-    if (rn > 0) {
+    if (!mu || !req_buf || !out_buf) return;
+    /* 1. Drain queued inbound NUS JSON-RPC command lines (reusing req_buf under mu). */
+    for (int i = 0; i < 8; i++) {
+        uint16_t bconn = 0;
         xSemaphoreTakeRecursive(mu, portMAX_DELAY);
-        int on = dispatch_op(ble_ws_rx, out_buf, OUT_SZ);
+        size_t rn = ble_pex_ws_take(req_buf, REQ_SZ, &bconn);
+        if (rn == 0) {
+            xSemaphoreGiveRecursive(mu);
+            break;
+        }
+        const char *p = req_buf;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        bool maybe_peer = false;
+        if (*p == '{') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            maybe_peer = (strncmp(p, "\"node\"", 6) == 0);
+        }
+        if (maybe_peer) {
+            char *copy = (char *)malloc(rn + 1);
+            const char *src = copy ? (char *)memcpy(copy, req_buf, rn + 1) : req_buf;
+            xSemaphoreGiveRecursive(mu);
+            bool handled = peer_fwd_handle_cb(src, ble_ws_peer_reply, (void *)(uintptr_t)bconn);
+            if (!handled) {
+                xSemaphoreTakeRecursive(mu, portMAX_DELAY);
+                int on = dispatch_op(src, out_buf, OUT_SZ);
+                if (on > 0) ble_pex_ws_send_line(bconn, out_buf, (size_t)on);
+                xSemaphoreGiveRecursive(mu);
+            }
+            free(copy);
+            continue;
+        }
+        int on = dispatch_op(req_buf, out_buf, OUT_SZ);
         if (on > 0) ble_pex_ws_send_line(bconn, out_buf, (size_t)on);
         xSemaphoreGiveRecursive(mu);
     }
-    /* 2. Drain up to 2 queued async events to subscribed BLE-WS centrals. */
-    if (!evq_mu || ble_evq_n <= 0) return;
+    /* 2. Drain up to 2 queued async events to subscribed BLE-WS centrals.
+     * Use out_buf (OUT_SZ >= 4096) so large driver telemetry (e.g. Anker) fits. */
+    if (!evq_mu || !ble_evq || ble_evq_n <= 0) return;
     for (int k = 0; k < 2; k++) {
         size_t elen = 0;
+        xSemaphoreTakeRecursive(mu, portMAX_DELAY);
         xSemaphoreTakeRecursive(evq_mu, portMAX_DELAY);
         if (ble_evq_n > 0 && ble_evq_used >= 2) {
             elen = (size_t)ble_evq[0] | ((size_t)ble_evq[1] << 8);
-            if (elen > 0 && 2 + elen <= ble_evq_used && elen < sizeof ble_ws_rx) {
-                memcpy(ble_ws_rx, ble_evq + 2, elen);
-                ble_ws_rx[elen] = 0;
+            if (elen > 0 && 2 + elen <= ble_evq_used && elen < OUT_SZ) {
+                memcpy(out_buf, ble_evq + 2, elen);
+                out_buf[elen] = 0;
             } else {
                 elen = 0;
             }
             ble_evq_drop_first();
         }
         xSemaphoreGiveRecursive(evq_mu);
+        if (elen) ble_pex_ws_broadcast_line(out_buf, elen);
+        xSemaphoreGiveRecursive(mu);
         if (!elen) break;
-        ble_pex_ws_broadcast_line(ble_ws_rx, elen);
     }
 }
 
@@ -910,9 +1006,12 @@ static int op_fs_read(const char *frame, char *dst, size_t cap, const char **err
     }
     fs_close_read(f);
     if (!ws_b64_encode(raw, n, b64, sizeof b64)) { *code = "io"; *err = "encode"; return -1; }
+    bool is_gz = (off == 0 && path_is_gz(path) && n >= 2 && raw[0] == 0x1fu && raw[1] == 0x8bu);
     w = snprintf(dst, cap,
-                 "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%lu,\"eof\":%s,\"data\":\"%s\"}",
-                 path, (unsigned long)off, (unsigned long)size, (unsigned long)n, (off + n >= size) ? "true" : "false", b64);
+                 "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%lu,\"eof\":%s%s,\"data\":\"%s\"}",
+                 path, (unsigned long)off, (unsigned long)size, (unsigned long)n,
+                 (off + n >= size) ? "true" : "false",
+                 is_gz ? ",\"encoding\":\"gzip\"" : "", b64);
     if (w < 0 || (size_t)w >= cap) { *code = "too_large"; *err = "read"; return -1; }
     return 0;
 }
@@ -955,6 +1054,7 @@ static int op_fs_write(const char *frame, char *dst, size_t cap, const char **er
         *err = wr == -2 ? "not found" : "write failed";
         return -1;
     }
+    pex_esp_ui_notify_path(path, "write");
     snprintf(dst, cap, "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u}",
              path, (unsigned long)offset, (unsigned long)sz, (unsigned)wr);
     return 0;
@@ -1063,19 +1163,93 @@ static int op_fs_info(char *dst, size_t cap) {
 }
 
 static int bus_builtin_hook(const char *op, const char *params_json, char *reply, size_t cap) {
-    if (!op || strncmp(op, "psram.", 6) != 0) return PEX_ENOENT;
-    /* Wrap params_json as {"params":...} so psram_esp_op_dispatch can parse params.* */
+    if (!op) return PEX_ENOENT;
+    if (!strcmp(op, "ui.list")) {
+        if (pex_esp_ui_list_json(reply, cap) != 0) return PEX_ENOMEM;
+        return (int)strlen(reply);
+    }
+    int is_ui_reload = !strcmp(op, "ui.reload");
+    if (!is_ui_reload && strncmp(op, "psram.", 6) != 0) return PEX_ENOENT;
+    /* Wrap params_json as {"params":...} so handlers can parse params.* */
     static char wrapped[512];
     int wn = snprintf(wrapped, sizeof wrapped, "{\"params\":%s}",
                       (params_json && params_json[0]) ? params_json : "{}");
     if (wn < 0 || (size_t)wn >= sizeof wrapped) return PEX_EINVAL;
     const char *err = NULL, *code = NULL;
-    int rc = psram_esp_op_dispatch(op, wrapped, reply, cap, &err, &code);
+    int rc = is_ui_reload
+        ? pex_esp_ui_reload_op(wrapped, reply, cap, &err)
+        : psram_esp_op_dispatch(op, wrapped, reply, cap, &err, &code);
     if (rc != 0) {
         if (err) snprintf(reply, cap, "%s", err);
-        return PEX_EIO;
+        return is_ui_reload ? PEX_EINVAL : PEX_EIO;
     }
     return (int)strlen(reply);
+}
+
+static int op_smp_call(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    if (cap < 2160u || RESULT_SZ < 2160u + SMP_BUF) { *code = "too_large"; *err = "buf"; return -1; }
+    if (!pex_json_str(frame, "params.frame", dst, cap)) {
+        *code = "bad_request";
+        *err = "need \"frame\"";
+        return -1;
+    }
+    int rlen = ws_b64_decode(dst, strlen(dst), (uint8_t *)dst, SMP_BUF);
+    if (rlen < 8) { *code = "bad_request"; *err = "bad frame"; return -1; }
+    uint8_t *rsp = (uint8_t *)result_buf + RESULT_SZ - SMP_BUF;
+    size_t rsp_len = 0;
+    int rc = smp_exec_sync((const uint8_t *)dst, (size_t)rlen, rsp, SMP_BUF, &rsp_len, 15000);
+    if (rc != 0) {
+        *code = (rc == -2) ? "timeout" : "error";
+        *err = (rc == -2) ? "smp timeout" : "smp failed";
+        return -1;
+    }
+    memcpy(dst, "{\"frame\":\"", 10);
+    size_t b64 = ws_b64_encode(rsp, rsp_len, dst + 10, cap - 13u);
+    if (!b64) { *code = "too_large"; *err = "encode"; return -1; }
+    dst[10 + b64] = '"';
+    dst[11 + b64] = '}';
+    dst[12 + b64] = '\0';
+    return 0;
+}
+
+static int op_mdns(const char *op, const char *frame, char *dst, size_t cap,
+                   const char **err, const char **code) {
+    if (!strcmp(op, "mdns.peers")) {
+        mdns_adv_peers_json(dst, cap);
+        return 0;
+    }
+    if (!strcmp(op, "mdns.browse")) {
+        mdns_adv_browse_kick();
+        mdns_adv_peers_json(dst, cap);
+        return 0;
+    }
+    if (!strcmp(op, "mdns.peers_config")) {
+        int en = mdns_adv_peers_enabled() ? 1 : 0;
+        if (pex_json_bool(frame, "params.enabled", &en)) {
+            mdns_adv_peers_set_enabled(en != 0);
+        }
+        snprintf(dst, cap, "{\"enabled\":%s}", mdns_adv_peers_enabled() ? "true" : "false");
+        return 0;
+    }
+    if (!strcmp(op, "mdns.hostname")) {
+        char name[40];
+        if (!pex_json_str(frame, "params.name", name, sizeof name)) {
+            const char *h = mdns_adv_hostname();
+            snprintf(dst, cap, "{\"name\":\"%s\",\"fqdn\":\"%s.local\",\"source\":\"%s\"}",
+                     h, h, mdns_adv_hostname_from_file() ? "file" : "default");
+            return 0;
+        }
+        if (!mdns_adv_set_hostname(name)) {
+            *code = "bad_request";
+            *err = "a hostname may contain only letters, digits and hyphens";
+            return -1;
+        }
+        const char *h = mdns_adv_hostname();
+        snprintf(dst, cap, "{\"name\":\"%s\",\"fqdn\":\"%s.local\",\"source\":\"file\",\"staged\":true}", h, h);
+        return 0;
+    }
+    *err = "not supported on this image";
+    return -1;
 }
 
 static int dispatch_op(const char *frame, char *dst, size_t cap) {
@@ -1086,30 +1260,36 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
         return (int)strlen(dst);
     }
     char *result = result_buf;
+    size_t rcap = (cap > 64u && cap - 64u < RESULT_SZ) ? (cap - 64u) : RESULT_SZ;
     const char *err = NULL;
     const char *code = "error";
     int rc;
-    if (!strncmp(op, "pex.", 4)) rc = pex_host_op(op, frame, result, RESULT_SZ, &err);
-    else if (!strcmp(op, "launch.status")) { launch_status_json(result, RESULT_SZ); rc = 0; }
-    else if (!strcmp(op, "launch.set")) rc = launch_set_json(frame, result, RESULT_SZ, &err);
+    if (!strncmp(op, "pex.", 4)) rc = pex_host_op(op, frame, result, rcap, &err);
+    else if (!strcmp(op, "launch.status")) { launch_status_json(result, rcap); rc = 0; }
+    else if (!strcmp(op, "launch.set")) rc = launch_set_json(frame, result, rcap, &err);
     else if (!strcmp(op, "launch.now")) {
         launch_now();
         pex_host_poll();
-        snprintf(result, RESULT_SZ, "{\"started\":true}");
+        snprintf(result, rcap, "{\"started\":true}");
         rc = 0;
-    } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, RESULT_SZ, &err);
-    else if (!strncmp(op, "wifi.", 5)) rc = op_wifi(op, frame, result, RESULT_SZ, &err);
-    else if (!strncmp(op, "scan.", 5)) rc = op_scan(op, frame, result, RESULT_SZ, &err);
-    else if (!strncmp(op, "psram.", 6)) rc = psram_esp_op_dispatch(op, frame, result, RESULT_SZ, &err, &code);
+    } else if (!strncmp(op, "sys.", 4)) rc = op_sys(op, frame, result, rcap, &err);
+    else if (!strncmp(op, "wifi.", 5)) rc = op_wifi(op, frame, result, rcap, &err);
+    else if (!strncmp(op, "mdns.", 5)) rc = op_mdns(op, frame, result, rcap, &err, &code);
+    else if (!strncmp(op, "scan.", 5)) rc = op_scan(op, frame, result, rcap, &err);
+    else if (!strncmp(op, "psram.", 6)) rc = psram_esp_op_dispatch(op, frame, result, rcap, &err, &code);
     else if (!strcmp(op, "ui.list")) {
-        rc = pex_esp_ui_list_json(result, RESULT_SZ);
+        rc = pex_esp_ui_list_json(result, rcap);
         if (rc) err = "ui list too large";
-    } else if (ble_web_owns(op)) rc = ble_web_op(op, frame, result, RESULT_SZ, &err, &code);
-    else if (!strcmp(op, "fs.info")) rc = op_fs_info(result, RESULT_SZ);
-    else if (!strcmp(op, "fs.stat")) rc = op_fs_stat(frame, result, RESULT_SZ, &err);
-    else if (!strcmp(op, "fs.read")) rc = op_fs_read(frame, result, RESULT_SZ, &err, &code);
-    else if (!strcmp(op, "fs.write")) rc = op_fs_write(frame, result, RESULT_SZ, &err, &code);
-    else if ((rc = pex_bus_dispatch(op, frame, result, RESULT_SZ, &err)) == PEX_BUS_NO_OP) {
+    } else if (!strcmp(op, "ui.reload")) {
+        rc = pex_esp_ui_reload_op(frame, result, rcap, &err);
+    } else if (ble_web_owns(op)) rc = ble_web_op(op, frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.info")) rc = op_fs_info(result, rcap);
+    else if (!strcmp(op, "fs.stat")) rc = op_fs_stat(frame, result, rcap, &err);
+    else if (!strcmp(op, "fs.read")) rc = op_fs_read(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.write")) rc = op_fs_write(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "smp.call")) rc = op_smp_call(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "ota.status")) { img_mgmt_status_json(result, rcap); rc = 0; }
+    else if ((rc = pex_bus_dispatch(op, frame, result, rcap, &err)) == PEX_BUS_NO_OP) {
         err = "not supported on this image";
         rc = -1;
     }
@@ -1117,6 +1297,14 @@ static int dispatch_op(const char *frame, char *dst, size_t cap) {
     if (rc) reply_err(dst, cap, id, code, err ? err : "failed");
     else reply_ok(dst, cap, id, result);
     return (int)strlen(dst);
+}
+
+int http_api_dispatch_line(const char *line, char *out, size_t out_cap) {
+    if (!line || !out || out_cap < 2u || !mu || !result_buf) return -1;
+    xSemaphoreTakeRecursive(mu, portMAX_DELAY);
+    int n = dispatch_op(line, out, out_cap);
+    xSemaphoreGiveRecursive(mu);
+    return n;
 }
 
 static esp_err_t ws_handler(httpd_req_t *req) {
@@ -1157,7 +1345,7 @@ static esp_err_t ws_handler(httpd_req_t *req) {
     return e;
 }
 
-#if CONFIG_C5_BLE
+#if CONFIG_BTGW_ROLE_HW
 static uint32_t query_from(const char *uri) {
     const char *q = uri ? strchr(uri, '?') : NULL;
     if (!q) return 0;
@@ -1214,12 +1402,14 @@ void http_api_start(void) {
     out_buf = buf_alloc(OUT_SZ);
     result_buf = buf_alloc(RESULT_SZ);
     evq = buf_alloc(EVQ_BYTES);
+    ble_evq = buf_alloc(BLE_EVQ_BYTES);
     if (!req_buf || !out_buf || !result_buf || !evq) {
         ESP_LOGE(TAG, "no RAM for the websocket buffers (%u bytes); HTTP is off",
                  (unsigned)(REQ_SZ + OUT_SZ + RESULT_SZ + EVQ_BYTES));
-        free(req_buf); free(out_buf); free(result_buf); free(evq);
+        free(req_buf); free(out_buf); free(result_buf); free(evq); free(ble_evq);
         req_buf = out_buf = result_buf = NULL;
         evq = NULL;
+        ble_evq = NULL;
         return;
     }
     evq_mu = xSemaphoreCreateRecursiveMutex();
@@ -1231,6 +1421,8 @@ void http_api_start(void) {
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.max_uri_handlers = 22;
     cfg.lru_purge_enable = true;
+    cfg.send_wait_timeout = 5;
+    cfg.recv_wait_timeout = 5;
     cfg.stack_size = CONFIG_BTGW_HTTPD_STACK;
     /* Peer dials are raw lwIP pcbs, not httpd client sockets. httpd also takes
      * a listen and a control socket; SMP and mDNS take one UDP socket each.
@@ -1254,7 +1446,7 @@ void http_api_start(void) {
         { .uri = "/api/psram/cache", .method = HTTP_POST, .handler = psram_cache_post },
         { .uri = "/api/pex/install", .method = HTTP_POST, .handler = pex_install_post },
         { .uri = "/api/pex/stream/*", .method = HTTP_POST, .handler = pex_stream_post },
-#if CONFIG_C5_BLE
+#if CONFIG_BTGW_ROLE_HW
         { .uri = "/console", .method = HTTP_GET, .handler = role_console },
         { .uri = "/input", .method = HTTP_POST, .handler = role_input },
         { .uri = "/reset", .method = HTTP_POST, .handler = role_reset },

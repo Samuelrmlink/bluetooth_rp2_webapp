@@ -18,8 +18,11 @@ CONFIG_ETH_W5500_INT=1
 CONFIG_ETH_W5500_RST=0
 
 # -Og (the IDF default) leaves the BLE image within a few KB of the 1.5 MB
-# slot. -Os is what the C5 boards use too.
+# slot. -Os is what the C5 boards use too. Silent assertions and WARNING-level
+# NimBLE logging reclaim ~20+ KB of flash strings without losing any features.
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 CONFIG_C5_BLE=y
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
@@ -33,7 +36,14 @@ CONFIG_BTGW_BLE_GATTS_CHARS=4
 CONFIG_BTGW_PEER_FWD_LINKS=1
 CONFIG_BTGW_PEER_FWD_BIG=1
 CONFIG_BTGW_ETH_TASK_STACK=4096
-# The C6 has no PSRAM and about 29 KB of heap at its low point with Anker
-# running: a smaller client GATT database than the 16/48 default (3 links).
+# The C6 has no PSRAM and needs ~25+ KB of internal heap headroom for lwIP
+# pbufs and Wi-Fi dynamic TX/RX buffers while Anker + BLE peripheral + Wi-Fi
+# run concurrently. Size WS buffers, task stacks, and client GATT DB accordingly.
+CONFIG_BTGW_HTTP_REQ_BUF=4096
+CONFIG_BTGW_HTTP_RESULT_BUF=5120
+CONFIG_BTGW_HTTP_OUT_BUF=5632
+CONFIG_BTGW_EVENT_QUEUE=4096
+CONFIG_BTGW_HTTPD_STACK=6144
+CONFIG_BTGW_SMP_TASK_STACK=6144
 CONFIG_BTGW_BLE_GATT_SERVICES=12
 CONFIG_BTGW_BLE_GATT_CHARS=40

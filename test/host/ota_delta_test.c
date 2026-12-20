@@ -31,6 +31,7 @@ typedef struct {
     int hdr_rc;
     int read_fail_at;
     int write_fail_at;
+    size_t write_calls;
 } mem_ctx_t;
 
 static int cb_hdr(void *v, const btgd_hdr_t *h) {
@@ -54,6 +55,7 @@ static int cb_write(void *v, const uint8_t *src, size_t n) {
     if (c->out_len + n > c->out_cap) return -1;
     memcpy(c->out + c->out_len, src, n);
     c->out_len += n;
+    c->write_calls++;
     return 0;
 }
 
@@ -98,8 +100,9 @@ static void b_hdr(buf_t *b, uint8_t flags, const uint8_t *base, size_t base_len,
                   const uint8_t *file_sha, const uint8_t *sig) {
     uint8_t bsha[32], nsha[32];
     if (flags & BTGD_F_BASE_BODY) {
-        size_t skip = base_len > BTGD_BODY_SKIP ? BTGD_BODY_SKIP : base_len;
-        sha256(base + skip, base_len - skip, bsha);
+        size_t skip = base_len > 2u * BTGD_BODY_SKIP ? BTGD_BODY_SKIP : base_len;
+        size_t blen = base_len > 2u * BTGD_BODY_SKIP ? (base_len - 2u * BTGD_BODY_SKIP) : 0;
+        sha256(base + skip, blen, bsha);
     } else {
         sha256(base, base_len, bsha);
     }
@@ -235,22 +238,35 @@ static void test_mixed_ops_all_chunk_sizes(void) {
 }
 
 static void test_rp2350_base_body_protection(void) {
-    uint8_t base[8192], target[8192];
+    uint8_t base[12288], target[12288];
     for (size_t i = 0; i < sizeof base; i++) base[i] = (uint8_t)i;
     memcpy(target, base, sizeof target);
     target[0] = 0x99;
+    target[sizeof target - 1] = 0x77;
 
     /* Trying to COPY from offset < 4096 when BTGD_F_BASE_BODY is set must fail! */
     buf_t bad = {0};
     b_hdr(&bad, BTGD_F_BASE_BODY, base, sizeof base, target, sizeof target, NULL, NULL);
     b_u8(&bad, BTGD_OP_COPY);
     b_varint(&bad, 0);
-    b_varint(&bad, 8192);
-    uint8_t out[8192];
+    b_varint(&bad, 12288);
+    uint8_t out[12288];
     CHECK(run_chunked(base, sizeof base, bad.p, bad.len, 128, out, sizeof out, NULL) == DELTA_ERR_BOUNDS);
     free(bad.p);
 
-    /* Emitting sector 0 as LITERAL and [4096..8192) as COPY must succeed! */
+    /* Trying to COPY from the trailing 4096 bytes when BTGD_F_BASE_BODY is set must also fail! */
+    buf_t bad_tail = {0};
+    b_hdr(&bad_tail, BTGD_F_BASE_BODY, base, sizeof base, target, sizeof target, NULL, NULL);
+    b_u8(&bad_tail, BTGD_OP_LITERAL);
+    b_varint(&bad_tail, 4096);
+    b_push(&bad_tail, target, 4096);
+    b_u8(&bad_tail, BTGD_OP_COPY);
+    b_varint(&bad_tail, 4096);
+    b_varint(&bad_tail, 8192);
+    CHECK(run_chunked(base, sizeof base, bad_tail.p, bad_tail.len, 128, out, sizeof out, NULL) == DELTA_ERR_BOUNDS);
+    free(bad_tail.p);
+
+    /* Emitting first & last 4096 as LITERAL and [4096..8192) as COPY must succeed! */
     buf_t good = {0};
     b_hdr(&good, BTGD_F_BASE_BODY, base, sizeof base, target, sizeof target, NULL, NULL);
     b_u8(&good, BTGD_OP_LITERAL);
@@ -259,6 +275,9 @@ static void test_rp2350_base_body_protection(void) {
     b_u8(&good, BTGD_OP_COPY);
     b_varint(&good, 4096);
     b_varint(&good, 4096);
+    b_u8(&good, BTGD_OP_LITERAL);
+    b_varint(&good, 4096);
+    b_push(&good, target + 8192, 4096);
     CHECK(run_chunked(base, sizeof base, good.p, good.len, 137, out, sizeof out, NULL) == DELTA_OK);
     CHECK(memcmp(out, target, sizeof target) == 0);
     free(good.p);
@@ -349,11 +368,57 @@ static void test_mcuboot_envelope(void) {
     free(env.p);
 }
 
+static void test_patch_write_coalescing(void) {
+    /* Simulate shifted code with 2-byte edits every 10 bytes across 4096 B:
+     * ~409 non-zero runs + 409 zero runs. Coalescing into out_buf[128] must
+     * collapse ~818 tiny write_out() calls into <= 33 calls (4096/128 + 1). */
+    uint8_t base[4096], target[4096];
+    for (size_t i = 0; i < sizeof base; i++) {
+        base[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+        target[i] = base[i];
+    }
+    for (size_t i = 0; i + 2 <= sizeof target; i += 10) {
+        target[i] = (uint8_t)(base[i] + 3);
+        target[i + 1] = (uint8_t)(base[i + 1] + 5);
+    }
+    buf_t rle = {0};
+    size_t p = 0;
+    while (p < sizeof target) {
+        uint8_t diff = (uint8_t)(target[p] - base[p]);
+        if (diff == 0) {
+            size_t z = 0;
+            while (p + z < sizeof target && (uint8_t)(target[p + z] - base[p + z]) == 0) z++;
+            b_u8(&rle, 0);
+            b_varint(&rle, (uint32_t)z);
+            p += z;
+        } else {
+            b_u8(&rle, diff);
+            p++;
+        }
+    }
+    buf_t s = {0};
+    b_hdr(&s, 0, base, sizeof base, target, sizeof target, NULL, NULL);
+    b_u8(&s, BTGD_OP_PATCH);
+    b_varint(&s, 0);
+    b_varint(&s, sizeof target);
+    b_varint(&s, (uint32_t)rle.len);
+    b_push(&s, rle.p, rle.len);
+    free(rle.p);
+
+    uint8_t out[4096];
+    mem_ctx_t ctx = {0};
+    CHECK(run_chunked(base, sizeof base, s.p, s.len, 1152, out, sizeof out, &ctx) == DELTA_OK);
+    CHECK(memcmp(out, target, sizeof target) == 0);
+    CHECK(ctx.write_calls <= (sizeof target / 128) + 1);
+    free(s.p);
+}
+
 int main(void) {
     test_mixed_ops_all_chunk_sizes();
     test_rp2350_base_body_protection();
     test_empty_file_and_errors();
     test_mcuboot_envelope();
+    test_patch_write_coalescing();
     printf("ota_delta_test: %d checks, 0 failed\n", n_pass);
     return 0;
 }

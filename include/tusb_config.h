@@ -39,12 +39,22 @@
 #define CFG_TUD_NCM             0
 #endif
 
-#if CONFIG_IO_CDC
+#if CONFIG_SERIAL_USB_CDC && CONFIG_USB_CDC_CONSOLE
+#define CFG_TUD_CDC             2
+#elif CONFIG_SERIAL_USB_CDC || CONFIG_IO_CDC
 #define CFG_TUD_CDC             1
+#else
+#define CFG_TUD_CDC             0
+#endif
+
+#if CFG_TUD_CDC
+#if PICO_RP2040 || CONFIG_BOARD_PICO_W
 #define CFG_TUD_CDC_RX_BUFSIZE  512
 #define CFG_TUD_CDC_TX_BUFSIZE  512
 #else
-#define CFG_TUD_CDC             0
+#define CFG_TUD_CDC_RX_BUFSIZE  2048
+#define CFG_TUD_CDC_TX_BUFSIZE  2048
+#endif
 #endif
 
 #define CFG_TUD_MSC             0

@@ -7,9 +7,9 @@
 
 void wifi_start_from_cfg(void);
 void wifi_apply_cfg(void);
-/* Drop a 169.254 station address and keep the DHCP client running.
- * Called from the poll task. */
-void wifi_dhcp_poll(void);
+/* Drive Wi-Fi roaming recovery, scan-then-join, auto SoftAP fallback, and
+ * DHCP lease recovery. Called from the poll task. */
+void wifi_poll(void);
 bool wifi_has_addr(void);
 bool wifi_sta_link_up(uint32_t *gw_ip_be_out);
 int wifi_ip(char *dst, size_t cap);

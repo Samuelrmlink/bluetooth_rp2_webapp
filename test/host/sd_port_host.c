@@ -41,3 +41,6 @@ void sd_port_wait_step(uint64_t t0) {
     (void)sd_port_slice_spent();
     if (sd_port_now_us() - t0 > SD_SPIN_US) { sd_port_yield(); }
 }
+
+int64_t sd_host_unix_time;
+int64_t sd_port_unix_time(void) { return sd_host_unix_time; }

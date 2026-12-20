@@ -110,11 +110,18 @@ bool api_json_str(const char *json, const char *key, char *out, size_t cap) {
             case '\\': out[n++] = '\\'; p++; break;
             case '/':  out[n++] = '/';  p++; break;
             case 'u': {
-                /* Only the BMP-ASCII range is meaningful here; anything above
-                 * it is passed through as '?' rather than mangling the byte
-                 * stream. */
+                /* Require 4 valid hex digits before advancing p += 5 so a
+                 * truncated escape like "\u1" never jumps past the NUL. */
                 unsigned cp = 0;
-                if (sscanf(p + 1, "%4x", &cp) == 1) {
+                int ok = 1;
+                for (int k = 1; k <= 4; k++) {
+                    char c = p[k];
+                    if (c >= '0' && c <= '9') cp = (cp << 4) | (unsigned)(c - '0');
+                    else if (c >= 'a' && c <= 'f') cp = (cp << 4) | (unsigned)(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F') cp = (cp << 4) | (unsigned)(c - 'A' + 10);
+                    else { ok = 0; break; }
+                }
+                if (ok) {
                     p += 5;
                     out[n++] = (cp < 0x80) ? (char)cp : '?';
                 } else {
@@ -179,26 +186,34 @@ void api_reply_err(api_reply_fn reply, void *ctx, long id, const char *code, con
  * central the symbol stays null. */
 void le_on_profile_telemetry(const char *topic, const char *json) __attribute__((weak));
 void gatt_server_ws_emit(const char *line) __attribute__((weak));
+void serial_ws_emit(const char *line) __attribute__((weak));
+
+void api_emit_raw(const char *line) {
+    if (!line || !line[0]) { return; }
+    http_broadcast_line(line);
+    bool is_tel = (strstr(line, "\"evt\":\"tel.sample\"") != NULL);
+    if (gatt_server_ws_emit && !is_tel) {
+        gatt_server_ws_emit(line);
+    }
+    if (serial_ws_emit && !is_tel) {
+        serial_ws_emit(line);
+    }
+}
 
 void api_emit(const char *topic, const char *json) {
     if (le_on_profile_telemetry) { le_on_profile_telemetry(topic, json); }
-    /* Static and full-size: a gatt.discovered for a device with a real service
-     * set runs to several kilobytes, and a 1 KB stack buffer here silently
-     * truncated it mid-string -- which reaches the browser as a JSON parse
-     * error with nothing pointing at the cause. */
-    static char line[WS_TX_MAX];
-    int n = snprintf(line, sizeof(line), "{\"evt\":\"%s\",\"data\":%s}",
+    /* Reuse out_buf (WS_TX_MAX): api_reply_* and api_emit never nest, because
+     * reply sinks only enqueue bytes onto TCP / BLE / serial and never emit
+     * events. Sharing the 4 KB frame buffer saves 4 KB of SRAM on RP2350. */
+    int n = snprintf(out_buf, sizeof(out_buf), "{\"evt\":\"%s\",\"data\":%s}",
                      topic, json ? json : "null");
-    if (n < 0 || (size_t)n >= sizeof(line)) {
+    if (n < 0 || (size_t)n >= sizeof(out_buf)) {
         /* Say so rather than emit half an object. */
-        snprintf(line, sizeof(line),
+        snprintf(out_buf, sizeof(out_buf),
                  "{\"evt\":\"log\",\"data\":{\"level\":\"error\",\"message\":"
                  "\"event %s dropped: %d bytes exceeds the frame buffer\"}}", topic, n);
     }
-    http_broadcast_line(line);
-    if (gatt_server_ws_emit && strcmp(topic, "tel.sample") != 0) {
-        gatt_server_ws_emit(line);
-    }
+    api_emit_raw(out_buf);
 }
 
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {
@@ -306,15 +321,20 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
              sntp_time_valid() ? "true" : "false", (long long)sntp_time_unix(), sntp_time_server());
     char psramj[256];
     psram_info_json(psramj, sizeof psramj);
+    int has_assets = (fs_stat("index.html.gz", NULL) || fs_stat("index.html", NULL)) ? 1 : 0;
     snprintf(scratch, sizeof(scratch),
              "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"uptime_ms\":%lu,"
-             "\"watchdog_reboot\":%s,\"safe_mode\":%s,\"radio_wait_max_us\":%lu,"
+             "\"assets\":%d,\"watchdog_reboot\":%s,\"safe_mode\":%s,\"radio_wait_max_us\":%lu,"
              "\"radio_wait_max_at_ms\":%lu,\"radio_wait_max_asked_us\":%lu,"
              "\"radio_wait_usb_max_us\":%lu,\"radio_wait_total_ms\":%lu,"
+#if CONFIG_OTA || CONFIG_OTA_RP2040
+             "\"smp_max\":700,"
+#endif
              "\"transports\":[\"le\"%s],\"clients\":%d,\"modules\":%s,"
              "\"last_crumb\":%lu,\"last_fault_pc\":%lu,\"stack_max\":%lu,\"fs\":%s,\"lua_mem\":%s,\"httpc\":%s,\"time\":%s,\"psram\":%s}",
              PICO_BOARD,
              (unsigned long)to_ms_since_boot(get_absolute_time()),
+             has_assets,
              /* The previous boot's loop stopped running. Reported here
               * because a device reached over WireGuard has no RTT, and a
               * wedge that silently reboots is a wedge nobody learns about. */

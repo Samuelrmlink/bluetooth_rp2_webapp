@@ -19,6 +19,7 @@
  * needed and nothing here ever runs outside the main loop.
  */
 #include "net/eth_w5500.h"
+#include "util/crashlog.h"
 #include "net/mdns.h"
 
 #if CONFIG_NET_ETH_W5500
@@ -225,6 +226,7 @@ static void on_link(void *ctx, bool up, int speed, bool full) {
         ll_companion_down();
 #endif
         netif_set_link_down(&eth_if);
+        crashlog_record(CRASHLOG_CAT_ETH, "link_down", "Ethernet PHY link down");
     }
     emit_state();
     uplink_reselect();
@@ -430,6 +432,19 @@ void eth_poll(void) {
         spibus_poll();
         if (!w5500_step(&chip, now)) { break; }
     }
+    {
+        static uint32_t prev_resyncs, prev_tx_to;
+        if (chip.resyncs != prev_resyncs || chip.tx_timeouts != prev_tx_to) {
+            uint32_t dr = chip.resyncs - prev_resyncs;
+            uint32_t dt = chip.tx_timeouts - prev_tx_to;
+            prev_resyncs = chip.resyncs;
+            prev_tx_to = chip.tx_timeouts;
+            char detail[CRASHLOG_DETAIL_MAX];
+            snprintf(detail, sizeof detail, "resyncs+%lu tx_timeouts+%lu",
+                     (unsigned long)dr, (unsigned long)dt);
+            crashlog_record(CRASHLOG_CAT_ETH, "chip_error", detail);
+        }
+    }
 
     /* DHCP mode: link-local beside DHCP when no lease comes; a lease
      * replaces it; a lost lease starts the wait again. */
@@ -443,7 +458,10 @@ void eth_poll(void) {
                 /* The companion keeps its address for the life of the link. */
                 if (!gw_lan_hold_ll()) { ll_stop(); }
                 printf("eth: DHCP lease %s\n", ip4addr_ntoa(netif_ip4_addr(&eth_if)));
-            } else { ll_since = now; }
+            } else {
+                ll_since = now;
+                crashlog_record(CRASHLOG_CAT_ETH, "dhcp_lost", "Ethernet DHCP lease lost");
+            }
         }
         if (!gw_lan_hold_ll() && eth_ll_due(cfg.mode, chip.link_up, lease, ll_active, ll_since, now)) {
             ll_active = true;
@@ -535,6 +553,23 @@ size_t eth_status_json(char *dst, size_t cap) {
         addr_source(), (unsigned long)ll_starts, (unsigned long)leases,
         cfg.dhcp_router ? "true" : "false",
         (netif_added && netif_default == &eth_if) ? "true" : "false");
+}
+
+void eth_diag_snap(eth_diag_t *out) {
+    if (!out) { return; }
+    memset(out, 0, sizeof *out);
+    out->present     = present;
+    out->link_up     = chip.link_up;
+    out->full_duplex = chip.full_duplex;
+    out->speed       = (uint8_t)chip.speed;
+    const struct dhcp *dh = netif_added ? netif_dhcp_data(&eth_if) : NULL;
+    out->dhcp_state  = dh ? (int8_t)dh->state : -1;
+    out->ip4         = netif_added ? ip4_addr_get_u32(netif_ip4_addr(&eth_if)) : 0;
+    out->tx_timeouts = chip.tx_timeouts;
+    out->resyncs     = chip.resyncs;
+    out->txq_full    = txq_full;
+    out->tx_dropped  = tx_dropped;
+    out->rx_nomem    = rx_nomem;
 }
 
 #endif /* CONFIG_NET_ETH_W5500 */

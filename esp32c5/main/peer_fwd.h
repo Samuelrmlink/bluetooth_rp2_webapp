@@ -5,13 +5,23 @@
 
 #include "esp_http_server.h"
 
+typedef void (*peer_fwd_on_reply)(const char *json, void *user);
+
 /* Browser text whose first key is "node" is forwarded one hop. Empty node,
  * no node, or this board's own hostname returns false so the caller runs
  * the frame locally. True means the frame was forwarded or answered. */
 bool peer_fwd_handle(const char *text, int browser_fd);
 
+/* Same one-hop forwarding for non-HTTP transports (BLE NUS, Serial RPC).
+ * Re-tagged replies ({"node":"<peer>","id":...,...}) and errors are
+ * delivered via fn(json, user). */
+bool peer_fwd_handle_cb(const char *text, peer_fwd_on_reply fn, void *user);
+
 /* 300 ms dial abort, and calls with no reply freed after about 10 s. */
 void peer_fwd_poll(void);
+
+/* Close all active outgoing peer connections and fail any in-flight waiters. */
+void peer_fwd_close_all(void);
 
 void peer_fwd_bind(httpd_handle_t server);
 
@@ -21,8 +31,6 @@ void peer_fwd_bind(httpd_handle_t server);
  * is only valid for that call. On false, fn is not called and *why is a
  * short literal when why is non-NULL. Do not call this from the lwIP tcpip
  * thread. */
-typedef void (*peer_fwd_on_reply)(const char *json, void *user);
-
 bool peer_fwd_call(const char *name, const char *local_json,
                    peer_fwd_on_reply fn, void *user, const char **why);
 
