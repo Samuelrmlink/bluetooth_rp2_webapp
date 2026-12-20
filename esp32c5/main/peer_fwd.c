@@ -1030,7 +1030,7 @@ static int submit(const char *name, const char *text, int browser, int fd, uintp
             s = alloc_slot();
             if (!s) {
                 core_unlock();
-                code = "peer_connect";
+                code = "busy";
                 msg = "no free peer socket";
                 goto sync;
             }

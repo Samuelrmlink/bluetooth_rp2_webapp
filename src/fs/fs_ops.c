@@ -38,21 +38,100 @@ static const char *sd_rel(const char *path) {
     return path + 3;
 }
 
+static void norm_path(char *p) {
+    if (!p) { return; }
+    char *s = p;
+    while (*s == '/') { s++; }
+    if (s != p) { memmove(p, s, strlen(s) + 1); }
+    size_t n = strlen(p);
+    while (n > 0 && p[n - 1] == '/') { p[--n] = '\0'; }
+}
+
+#define FS_LIST_REPLY_MAX 1400u
+#define FS_LIST_LOW_WATER 180u
+
+/* Shared static scratch buffers (core0's stack is 2 KB; all fs_ops run
+ * serially on core0 so sharing avoids ~7 KB of duplicate BSS). */
+static char     s_esc1[FS_PATH_MAX * 2 + 4];
+static char     s_esc2[FS_PATH_MAX * 2 + 4];
+static char     s_tmp_path[256];
+static uint8_t  s_raw[WS_FILE_RAW];
+static char     s_b64[((WS_FILE_RAW + 2) / 3) * 4 + 1];
+
+typedef struct {
+    const char *dir;
+    long offset;
+    long max;
+    long total;
+    long added;
+    bool more;
+    bool stopped;
+    size_t len;
+    size_t budget;
+    char *buf;
+    char *ent;
+    size_t ent_cap;
+} fs_list_acc_t;
+
+static void list_acc_add(fs_list_acc_t *a, const char *name, bool is_dir, uint32_t size) {
+    long idx = a->total++;
+    if (idx < a->offset) { return; }
+    if (a->stopped || a->added >= a->max) {
+        a->more = true;
+        return;
+    }
+    if (a->len + FS_LIST_LOW_WATER > a->budget) {
+        a->stopped = true;
+        a->more = true;
+        return;
+    }
+    api_json_escape(s_esc1, sizeof s_esc1, name);
+    if (a->dir && a->dir[0]) {
+        snprintf(s_tmp_path, sizeof s_tmp_path, "%s/%s", a->dir, name);
+    } else {
+        snprintf(s_tmp_path, sizeof s_tmp_path, "%s", name);
+    }
+    api_json_escape(s_esc2, sizeof s_esc2, s_tmp_path);
+    int w = snprintf(a->ent, a->ent_cap,
+                     "{\"name\":\"%s\",\"path\":\"%s\",\"size\":%lu,\"dir\":%s}",
+                     s_esc1, s_esc2, (unsigned long)(is_dir ? 0u : size),
+                     is_dir ? "true" : "false");
+    if (w <= 0 || (size_t)w >= a->ent_cap) {
+        a->stopped = true;
+        a->more = true;
+        return;
+    }
+    size_t need = (size_t)w + (a->added > 0 ? 1u : 0u);
+    if (a->len + need > a->budget) {
+        a->stopped = true;
+        a->more = true;
+        return;
+    }
+    if (a->added > 0) {
+        a->buf[a->len++] = ',';
+    }
+    memcpy(a->buf + a->len, a->ent, (size_t)w);
+    a->len += (size_t)w;
+    a->buf[a->len] = '\0';
+    a->added++;
+}
+
+static void lfs_list_cb(const char *name, bool is_dir, size_t size, void *ctx) {
+    list_acc_add((fs_list_acc_t *)ctx, name, is_dir, (uint32_t)size);
+}
+
 /* 1: a final answer was sent (ok or a hard error). 0: `busy`, and an SD
  * result that is already READY must stay READY for the same retry. */
 static int reply_chunk(api_reply_fn reply, void *ctx, long id, const char *path,
                        uint32_t offset, uint32_t size, unsigned n, int eof,
                        const uint8_t *raw) {
     char *b = api_scratch();
-    /* Static: core0's stack is 2 KB, and this runs from the lwIP recv path. */
-    static char esc[FS_PATH_MAX * 2 + 4];
-    static char b64[((WS_FILE_RAW + 2) / 3) * 4 + 1];
     unsigned frame;
-    if (!ws_b64_encode(raw, n, b64, sizeof b64)) {
+    if (!ws_b64_encode(raw, n, s_b64, sizeof s_b64)) {
         api_reply_err(reply, ctx, id, "io", "encode");
         return 1;
     }
-    api_json_escape(esc, sizeof esc, path);
+    api_json_escape(s_esc1, sizeof s_esc1, path);
     size_t plen = strlen(path);
     int is_gz = (offset == 0 && plen > 3 && path[plen - 3] == '.' &&
                  (path[plen - 2] == 'g' || path[plen - 2] == 'G') &&
@@ -60,8 +139,8 @@ static int reply_chunk(api_reply_fn reply, void *ctx, long id, const char *path,
                  n >= 2 && raw && raw[0] == 0x1fu && raw[1] == 0x8bu);
     snprintf(b, api_scratch_size(),
              "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u,\"eof\":%s%s,\"data\":\"%s\"}",
-             esc, (unsigned long)offset, (unsigned long)size, n, eof ? "true" : "false",
-             is_gz ? ",\"encoding\":\"gzip\"" : "", b64);
+             s_esc1, (unsigned long)offset, (unsigned long)size, n, eof ? "true" : "false",
+             is_gz ? ",\"encoding\":\"gzip\"" : "", s_b64);
     frame = (unsigned)strlen(b) + 48u;
     if (frame > 65535u) {
         frame = 65535u;
@@ -77,12 +156,11 @@ static int reply_chunk(api_reply_fn reply, void *ctx, long id, const char *path,
 static int reply_wrote(api_reply_fn reply, void *ctx, long id, const char *path,
                        uint32_t offset, uint32_t size, unsigned n) {
     char *b = api_scratch();
-    static char esc[FS_PATH_MAX * 2 + 4];
     unsigned frame;
-    api_json_escape(esc, sizeof esc, path);
+    api_json_escape(s_esc1, sizeof s_esc1, path);
     snprintf(b, api_scratch_size(),
              "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u}",
-             esc, (unsigned long)offset, (unsigned long)size, n);
+             s_esc1, (unsigned long)offset, (unsigned long)size, n);
     frame = (unsigned)strlen(b) + 48u;
     if (!http_ws_bulk_ok(ctx, (uint16_t)frame)) {
         api_reply_err(reply, ctx, id, "busy", "telemetry has the link");
@@ -108,7 +186,6 @@ static void op_fs_read_lfs(const char *path, long offset, long len,
     size_t n;
     int h;
     int got;
-    static uint8_t raw[WS_FILE_RAW];
     if (!fs_valid_path(path)) {
         api_reply_err(reply, ctx, id, "bad_request", "bad path");
         return;
@@ -119,7 +196,7 @@ static void op_fs_read_lfs(const char *path, long offset, long len,
         return;
     }
     if ((uint32_t)offset >= sz) {
-        reply_chunk(reply, ctx, id, path, (uint32_t)offset, (uint32_t)sz, 0, 1, raw);
+        reply_chunk(reply, ctx, id, path, (uint32_t)offset, (uint32_t)sz, 0, 1, s_raw);
         return;
     }
     n = (size_t)len;
@@ -140,14 +217,14 @@ static void op_fs_read_lfs(const char *path, long offset, long len,
         api_reply_err(reply, ctx, id, "io", "seek failed");
         return;
     }
-    got = fs_read(h, raw, n);
+    got = fs_read(h, s_raw, n);
     fs_end_read(h);
     if (got < 0) {
         api_reply_err(reply, ctx, id, "io", "read failed");
         return;
     }
     reply_chunk(reply, ctx, id, path, (uint32_t)offset, (uint32_t)sz, (unsigned)got,
-                (size_t)offset + (size_t)got >= sz, raw);
+                (size_t)offset + (size_t)got >= sz, s_raw);
 }
 
 static void op_fs_write_lfs(const char *path, long offset, const uint8_t *raw, unsigned n, int trunc,
@@ -382,16 +459,15 @@ static int sd_service(const char *rel, const char *full, uint32_t offset, uint32
     return 1;
 }
 
-static void sd_fail(api_reply_fn reply, void *ctx, long id) {
-    int err = sw.err;
-    sw.phase = SW_IDLE;
-    sw.step = 0;
-    sw.err = 0;
-    sw.n = 0;
+static void sd_fail_err(int err, api_reply_fn reply, void *ctx, long id) {
     if (err == LS_ENOENT) {
         api_reply_err(reply, ctx, id, "not_found", "not found");
     } else if (err == LS_ENOMEDIA) {
         api_reply_err(reply, ctx, id, "nomedia", "no sd card");
+    } else if (err == LS_EEXIST) {
+        api_reply_err(reply, ctx, id, "exists", "already exists");
+    } else if (err == SDJ_ENOTEMPTY) {
+        api_reply_err(reply, ctx, id, "not_empty", "directory not empty");
     } else if (err == LS_EINVAL) {
         api_reply_err(reply, ctx, id, "bad_request", "not a file");
     } else if (err == LS_ENOSPC) {
@@ -399,6 +475,217 @@ static void sd_fail(api_reply_fn reply, void *ctx, long id) {
     } else {
         api_reply_err(reply, ctx, id, "io", "sd io");
     }
+}
+
+static void sd_fail(api_reply_fn reply, void *ctx, long id) {
+    int err = sw.err;
+    sw.phase = SW_IDLE;
+    sw.step = 0;
+    sw.err = 0;
+    sw.n = 0;
+    sd_fail_err(err, reply, ctx, id);
+}
+
+static struct {
+    int phase;
+    int op;
+    uint32_t token;
+    uint32_t offset;
+    char path[SDJ_PATH_MAX + 1];
+    char path2[SDJ_PATH_MAX + 1];
+} sdm;
+
+/* Poll or post a single-step SD metadata job (SDJ_LIST/REMOVE/MKDIR/RENAME).
+ * Returns 1 when busy (caller answers busy), 0 when SDJ_DONE (out filled;
+ * caller MUST call sdj_finish(sdm.token) and clear sdm.phase = SW_IDLE). */
+static int sdm_service(int op, const char *rel, const char *rel2, uint32_t offset, sdj_t *out) {
+    if (sdm.phase == SW_POST) {
+        enum sdj_state st = sdj_poll(sdm.token, out);
+        bool match = (sdm.op == op &&
+                      strcmp(sdm.path, rel ? rel : "") == 0 &&
+                      strcmp(sdm.path2, rel2 ? rel2 : "") == 0 &&
+                      sdm.offset == offset);
+        if (st == SDJ_POSTED || st == SDJ_FILLING) {
+            if (!match) {
+                sdj_abandon(sdm.token);
+                sdm.phase = SW_IDLE;
+            }
+            return 1;
+        }
+        if (st == SDJ_DONE) {
+            if (match) {
+                return 0;
+            }
+            sdj_finish(sdm.token);
+            sdm.phase = SW_IDLE;
+        } else {
+            sdm.phase = SW_IDLE;
+        }
+    }
+    if ((op == SDJ_REMOVE || op == SDJ_RENAME || op == SDJ_STAT || op == SDJ_LIST) && sw.inited && sw.file >= 0) {
+        sdj_close_async(sw.file);
+        sw.file = -1;
+        sw.held[0] = '\0';
+    }
+    sdj_t req;
+    memset(&req, 0, sizeof req);
+    req.op = op;
+    snprintf(req.path, sizeof req.path, "%s", rel ? rel : "");
+    if (rel2) {
+        snprintf(req.path2, sizeof req.path2, "%s", rel2);
+    }
+    req.pos = offset;
+    if (!sdj_post(&req, &sdm.token)) {
+        return 1;
+    }
+    sdm.phase = SW_POST;
+    sdm.op = op;
+    sdm.offset = offset;
+    snprintf(sdm.path, sizeof sdm.path, "%s", rel ? rel : "");
+    snprintf(sdm.path2, sizeof sdm.path2, "%s", rel2 ? rel2 : "");
+    return 1;
+}
+
+static void op_fs_list_sd(const char *path, const char *rel, long offset, long max_entries,
+                          api_reply_fn reply, void *ctx, long id) {
+    if (strlen(rel) > SDJ_PATH_MAX || strstr(rel, "..")) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    sdj_t out;
+    if (sdm_service(SDJ_LIST, rel, "", (uint32_t)offset, &out)) {
+        api_reply_err(reply, ctx, id, "busy", "sd card is busy");
+        return;
+    }
+    if (out.rc < 0) {
+        int err = out.rc;
+        sdj_finish(sdm.token);
+        sdm.phase = SW_IDLE;
+        sd_fail_err(err, reply, ctx, id);
+        return;
+    }
+    char *b = api_scratch();
+    size_t bcap = api_scratch_size();
+    char *entries_buf = b + 1440u;
+    char *ent_buf = b + 2880u;
+    size_t ent_cap = (bcap > 2880u) ? (bcap - 2880u) : 0u;
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    size_t max_reply = FS_LIST_REPLY_MAX;
+    size_t hdr_reserve = 100u + strlen(s_esc1);
+    size_t budget = (max_reply > hdr_reserve) ? (max_reply - hdr_reserve) : 0u;
+    if (budget >= 1430u) { budget = 1430u; }
+    entries_buf[0] = '\0';
+
+    fs_list_acc_t acc;
+    memset(&acc, 0, sizeof acc);
+    acc.dir = path;
+    acc.offset = offset;
+    acc.max = max_entries;
+    acc.total = offset;
+    acc.budget = budget;
+    acc.buf = entries_buf;
+    acc.ent = ent_buf;
+    acc.ent_cap = ent_cap;
+
+    const uint8_t *raw = sdj_buf();
+    uint32_t pos = 0;
+    for (int i = 0; i < out.rc && raw && pos + SDJ_LIST_HDR <= SDJ_BUF; i++) {
+        bool is_dir = raw[pos] != 0;
+        uint8_t nl = raw[pos + 1];
+        uint32_t sz = (uint32_t)raw[pos + 2] |
+                      ((uint32_t)raw[pos + 3] << 8) |
+                      ((uint32_t)raw[pos + 4] << 16) |
+                      ((uint32_t)raw[pos + 5] << 24);
+        pos += SDJ_LIST_HDR;
+        if (pos + nl > SDJ_BUF) { break; }
+        char nm[FS_NAME_MAX + 1];
+        uint8_t cpy = nl > FS_NAME_MAX ? FS_NAME_MAX : nl;
+        memcpy(nm, raw + pos, cpy);
+        nm[cpy] = '\0';
+        pos += nl;
+        list_acc_add(&acc, nm, is_dir, sz);
+    }
+    if (out.more) { acc.more = true; }
+    sdj_finish(sdm.token);
+    sdm.phase = SW_IDLE;
+
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    snprintf(b, 1440u,
+             "{\"path\":\"%s\",\"offset\":%ld,\"total\":%ld,\"more\":%s,\"next_offset\":%ld,\"entries\":[%s]}",
+             s_esc1, offset, acc.total, acc.more ? "true" : "false", offset + acc.added, entries_buf);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_rm_sd(const char *path, const char *rel, api_reply_fn reply, void *ctx, long id) {
+    if (!rel[0] || strlen(rel) > SDJ_PATH_MAX || strstr(rel, "..")) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    sdj_t out;
+    if (sdm_service(SDJ_REMOVE, rel, "", 0, &out)) {
+        api_reply_err(reply, ctx, id, "busy", "sd card is busy");
+        return;
+    }
+    int err = out.rc;
+    sdj_finish(sdm.token);
+    sdm.phase = SW_IDLE;
+    if (err < 0) {
+        sd_fail_err(err, reply, ctx, id);
+        return;
+    }
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"path\":\"%s\",\"removed\":true}", s_esc1);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_mkdir_sd(const char *path, const char *rel, api_reply_fn reply, void *ctx, long id) {
+    if (!rel[0] || strlen(rel) > SDJ_PATH_MAX || strstr(rel, "..")) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    sdj_t out;
+    if (sdm_service(SDJ_MKDIR, rel, "", 0, &out)) {
+        api_reply_err(reply, ctx, id, "busy", "sd card is busy");
+        return;
+    }
+    int err = out.rc;
+    sdj_finish(sdm.token);
+    sdm.phase = SW_IDLE;
+    if (err < 0) {
+        sd_fail_err(err, reply, ctx, id);
+        return;
+    }
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"path\":\"%s\",\"created\":true}", s_esc1);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_rename_sd(const char *from, const char *to, const char *rel_from, const char *rel_to,
+                            api_reply_fn reply, void *ctx, long id) {
+    if (!rel_from[0] || !rel_to[0] || strlen(rel_from) > SDJ_PATH_MAX || strlen(rel_to) > SDJ_PATH_MAX ||
+        strstr(rel_from, "..") || strstr(rel_to, "..")) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    sdj_t out;
+    if (sdm_service(SDJ_RENAME, rel_from, rel_to, 0, &out)) {
+        api_reply_err(reply, ctx, id, "busy", "sd card is busy");
+        return;
+    }
+    int err = out.rc;
+    sdj_finish(sdm.token);
+    sdm.phase = SW_IDLE;
+    if (err < 0) {
+        sd_fail_err(err, reply, ctx, id);
+        return;
+    }
+    api_json_escape(s_esc1, sizeof s_esc1, from);
+    api_json_escape(s_esc2, sizeof s_esc2, to);
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"from\":\"%s\",\"to\":\"%s\",\"renamed\":true}", s_esc1, s_esc2);
+    api_reply_ok(reply, ctx, id, b);
 }
 
 static void op_fs_sd(const char *path, const char *rel, uint32_t offset, uint32_t want,
@@ -431,9 +718,83 @@ static void op_fs_sd(const char *path, const char *rel, uint32_t offset, uint32_
     sw.step = 0;
 }
 
+static void op_fs_stat_one_sd(const char *path, const char *rel, api_reply_fn reply, void *ctx, long id) {
+    if (strlen(rel) > SDJ_PATH_MAX || strstr(rel, "..")) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    if (!rel[0]) {
+        api_json_escape(s_esc1, sizeof s_esc1, path);
+        char *b = api_scratch();
+        snprintf(b, api_scratch_size(),
+                 "{\"path\":\"%s\",\"exists\":true,\"dir\":true,\"size\":0}", s_esc1);
+        api_reply_ok(reply, ctx, id, b);
+        return;
+    }
+    sdj_t out;
+    if (sdm_service(SDJ_STAT, rel, "", 0, &out)) {
+        api_reply_err(reply, ctx, id, "busy", "sd card is busy");
+        return;
+    }
+    int err = out.rc;
+    bool is_dir = out.is_dir;
+    uint64_t sz = out.size;
+    sdj_finish(sdm.token);
+    sdm.phase = SW_IDLE;
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    char *b = api_scratch();
+    if (err == LS_ENOENT) {
+        snprintf(b, api_scratch_size(),
+                 "{\"path\":\"%s\",\"exists\":false,\"dir\":false,\"size\":0}", s_esc1);
+        api_reply_ok(reply, ctx, id, b);
+        return;
+    }
+    if (err < 0) {
+        sd_fail_err(err, reply, ctx, id);
+        return;
+    }
+    snprintf(b, api_scratch_size(),
+             "{\"path\":\"%s\",\"exists\":true,\"dir\":%s,\"size\":%llu}",
+             s_esc1, is_dir ? "true" : "false", (unsigned long long)(is_dir ? 0ULL : sz));
+    api_reply_ok(reply, ctx, id, b);
+}
+
 #endif /* CONFIG_SD */
 
 static void op_fs_stat(const char *params, api_reply_fn reply, void *ctx, long id) {
+    /* Singular "path" form: used by createWsFsBackend().stat(path) and PC tools. */
+    char one_path[FS_PATH_MAX + 1];
+    if (api_json_str(params, "path", one_path, sizeof one_path)) {
+        norm_path(one_path);
+        if (!one_path[0]) {
+            api_reply_ok(reply, ctx, id, "{\"path\":\"\",\"exists\":true,\"dir\":true,\"size\":0}");
+            return;
+        }
+        if (is_sd_path(one_path)) {
+#if CONFIG_SD
+            op_fs_stat_one_sd(one_path, sd_rel(one_path), reply, ctx, id);
+#else
+            api_reply_err(reply, ctx, id, "nomedia", "no sd card");
+#endif
+            return;
+        }
+        if (!fs_valid_path(one_path)) {
+            api_reply_err(reply, ctx, id, "bad_request", "bad path");
+            return;
+        }
+        size_t sz = 0;
+        bool is_file = fs_stat(one_path, &sz);
+        bool is_dir = !is_file && fs_is_dir(one_path);
+        bool exists = is_file || is_dir;
+        api_json_escape(s_esc1, sizeof s_esc1, one_path);
+        char *b = api_scratch();
+        snprintf(b, api_scratch_size(),
+                 "{\"path\":\"%s\",\"exists\":%s,\"dir\":%s,\"size\":%lu}",
+                 s_esc1, exists ? "true" : "false", is_dir ? "true" : "false",
+                 (unsigned long)(is_file ? sz : 0u));
+        api_reply_ok(reply, ctx, id, b);
+        return;
+    }
     /* The path table lives in fs_watch. Copying 32 paths onto this stack
      * does not fit: core0's stack is 2 KB. */
     int rc = fs_watch_stat_begin(params);
@@ -466,7 +827,6 @@ static void op_fs_stat(const char *params, api_reply_fn reply, void *ctx, long i
 }
 
 static int take_write(const char *params, uint8_t *raw, unsigned *n, long *offset, int *trunc) {
-    static char data[((WS_FILE_RAW + 2) / 3) * 4 + 1];
     long off = 0;
     int dec;
     bool trunc_b = false;
@@ -479,13 +839,13 @@ static int take_write(const char *params, uint8_t *raw, unsigned *n, long *offse
     } else {
         *trunc = off == 0;
     }
-    if (!api_json_str(params, "data", data, sizeof data)) {
+    if (!api_json_str(params, "data", s_b64, sizeof s_b64)) {
         if (params && strstr(params, "\"data\"")) {
             return -1;
         }
-        data[0] = 0;
+        s_b64[0] = 0;
     }
-    dec = ws_b64_decode(data, strlen(data), raw, WS_FILE_RAW);
+    dec = ws_b64_decode(s_b64, strlen(s_b64), raw, WS_FILE_RAW);
     if (dec < 0) {
         return -1;
     }
@@ -520,7 +880,6 @@ static void op_fs_read(const char *params, api_reply_fn reply, void *ctx, long i
 
 static void op_fs_write(const char *params, api_reply_fn reply, void *ctx, long id) {
     char path[FS_PATH_MAX + 1];
-    static uint8_t raw[WS_FILE_RAW];
     unsigned n = 0;
     long offset = 0;
     int trunc = 0;
@@ -528,19 +887,226 @@ static void op_fs_write(const char *params, api_reply_fn reply, void *ctx, long 
         api_reply_err(reply, ctx, id, "bad_request", "need \"path\"");
         return;
     }
-    if (take_write(params, raw, &n, &offset, &trunc) < 0) {
+    if (take_write(params, s_raw, &n, &offset, &trunc) < 0) {
         api_reply_err(reply, ctx, id, "bad_request", "bad data");
         return;
     }
     if (is_sd_path(path)) {
 #if CONFIG_SD
-        op_fs_sd(path, sd_rel(path), (uint32_t)offset, n, 1, raw, reply, ctx, id);
+        op_fs_sd(path, sd_rel(path), (uint32_t)offset, n, 1, s_raw, reply, ctx, id);
 #else
         api_reply_err(reply, ctx, id, "nomedia", "no sd card");
 #endif
         return;
     }
-    op_fs_write_lfs(path, offset, raw, n, trunc, reply, ctx, id);
+    op_fs_write_lfs(path, offset, s_raw, n, trunc, reply, ctx, id);
+}
+
+static void op_fs_list(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char path[FS_PATH_MAX + 1] = "";
+    long offset = 0;
+    long max_entries = 64;
+    if (params) {
+        api_json_str(params, "path", path, sizeof path);
+        api_json_int(params, "offset", &offset);
+        api_json_int(params, "max", &max_entries);
+    }
+    norm_path(path);
+    if (offset < 0) { offset = 0; }
+    if (max_entries <= 0) { max_entries = 64; }
+    if (max_entries > 256) { max_entries = 256; }
+
+    if (is_sd_path(path)) {
+#if CONFIG_SD
+        op_fs_list_sd(path, sd_rel(path), offset, max_entries, reply, ctx, id);
+#else
+        api_reply_err(reply, ctx, id, "nomedia", "no sd card");
+#endif
+        return;
+    }
+
+    if (path[0]) {
+        if (!fs_valid_path(path)) {
+            api_reply_err(reply, ctx, id, "bad_request", "bad path");
+            return;
+        }
+        if (!fs_is_dir(path)) {
+            api_reply_err(reply, ctx, id, "not_found", "not found");
+            return;
+        }
+    }
+
+    char *b = api_scratch();
+    size_t bcap = api_scratch_size();
+    char *entries_buf = b + 1440u;
+    char *ent_buf = b + 2880u;
+    size_t ent_cap = (bcap > 2880u) ? (bcap - 2880u) : 0u;
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    size_t max_reply = FS_LIST_REPLY_MAX;
+    size_t hdr_reserve = 100u + strlen(s_esc1);
+    size_t budget = (max_reply > hdr_reserve) ? (max_reply - hdr_reserve) : 0u;
+    if (budget >= 1430u) { budget = 1430u; }
+    entries_buf[0] = '\0';
+
+    fs_list_acc_t acc;
+    memset(&acc, 0, sizeof acc);
+    acc.dir = path;
+    acc.offset = offset;
+    acc.max = max_entries;
+    acc.budget = budget;
+    acc.buf = entries_buf;
+    acc.ent = ent_buf;
+    acc.ent_cap = ent_cap;
+
+    if (fs_walk(path, lfs_list_cb, &acc) < 0) {
+        api_reply_err(reply, ctx, id, "not_found", "not found");
+        return;
+    }
+
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    snprintf(b, 1440u,
+             "{\"path\":\"%s\",\"offset\":%ld,\"total\":%ld,\"more\":%s,\"next_offset\":%ld,\"entries\":[%s]}",
+             s_esc1, offset, acc.total, acc.more ? "true" : "false", offset + acc.added, entries_buf);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_rm(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char path[FS_PATH_MAX + 1];
+    if (!api_json_str(params, "path", path, sizeof path)) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"path\"");
+        return;
+    }
+    norm_path(path);
+    if (!path[0]) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"path\"");
+        return;
+    }
+    if (is_sd_path(path)) {
+#if CONFIG_SD
+        op_fs_rm_sd(path, sd_rel(path), reply, ctx, id);
+#else
+        api_reply_err(reply, ctx, id, "nomedia", "no sd card");
+#endif
+        return;
+    }
+    if (!fs_valid_path(path)) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    if (!fs_stat(path, NULL) && !fs_is_dir(path)) {
+        api_reply_err(reply, ctx, id, "not_found", "not found");
+        return;
+    }
+    int rc = fs_delete(path);
+    if (rc == FS_ERR_BUSY) {
+        api_reply_err(reply, ctx, id, "busy", "file is open");
+        return;
+    }
+    if (rc == FS_ERR_NOTEMPTY) {
+        api_reply_err(reply, ctx, id, "not_empty", "directory not empty");
+        return;
+    }
+    if (rc < 0) {
+        api_reply_err(reply, ctx, id, "io", "remove failed");
+        return;
+    }
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"path\":\"%s\",\"removed\":true}", s_esc1);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_mkdir(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char path[FS_PATH_MAX + 1];
+    if (!api_json_str(params, "path", path, sizeof path)) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"path\"");
+        return;
+    }
+    norm_path(path);
+    if (!path[0]) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"path\"");
+        return;
+    }
+    if (is_sd_path(path)) {
+#if CONFIG_SD
+        op_fs_mkdir_sd(path, sd_rel(path), reply, ctx, id);
+#else
+        api_reply_err(reply, ctx, id, "nomedia", "no sd card");
+#endif
+        return;
+    }
+    if (!fs_valid_path(path)) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    if (fs_stat(path, NULL)) {
+        api_reply_err(reply, ctx, id, "exists", "file exists at path");
+        return;
+    }
+    if (fs_mkdir(path) < 0) {
+        api_reply_err(reply, ctx, id, "io", "mkdir failed");
+        return;
+    }
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"path\":\"%s\",\"created\":true}", s_esc1);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_rename(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char from[FS_PATH_MAX + 1];
+    char to[FS_PATH_MAX + 1];
+    if (!api_json_str(params, "from", from, sizeof from) ||
+        !api_json_str(params, "to", to, sizeof to)) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"from\" and \"to\"");
+        return;
+    }
+    norm_path(from);
+    norm_path(to);
+    if (!from[0] || !to[0]) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"from\" and \"to\"");
+        return;
+    }
+    bool from_sd = is_sd_path(from) != 0;
+    bool to_sd = is_sd_path(to) != 0;
+    if (from_sd != to_sd) {
+        api_reply_err(reply, ctx, id, "bad_request", "cannot rename across filesystems");
+        return;
+    }
+    if (from_sd) {
+#if CONFIG_SD
+        op_fs_rename_sd(from, to, sd_rel(from), sd_rel(to), reply, ctx, id);
+#else
+        api_reply_err(reply, ctx, id, "nomedia", "no sd card");
+#endif
+        return;
+    }
+    if (!fs_valid_path(from) || !fs_valid_path(to)) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad path");
+        return;
+    }
+    if (!fs_stat(from, NULL) && !fs_is_dir(from)) {
+        api_reply_err(reply, ctx, id, "not_found", "not found");
+        return;
+    }
+    int rc = fs_rename(from, to);
+    if (rc == 1) {
+        api_reply_err(reply, ctx, id, "exists", "destination exists");
+        return;
+    }
+    if (rc == FS_ERR_BUSY) {
+        api_reply_err(reply, ctx, id, "busy", "file is open");
+        return;
+    }
+    if (rc < 0) {
+        api_reply_err(reply, ctx, id, "io", "rename failed");
+        return;
+    }
+    api_json_escape(s_esc1, sizeof s_esc1, from);
+    api_json_escape(s_esc2, sizeof s_esc2, to);
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"from\":\"%s\",\"to\":\"%s\",\"renamed\":true}", s_esc1, s_esc2);
+    api_reply_ok(reply, ctx, id, b);
 }
 
 static void op_fs_info(const char *params, api_reply_fn reply, void *ctx, long id) {
@@ -569,8 +1135,12 @@ static bool fs_ops_init(void) {
 static const op_def_t fs_ops[] = {
     { "fs.info", op_fs_info },
     { "fs.stat", op_fs_stat },
+    { "fs.list", op_fs_list },
     { "fs.read", op_fs_read },
     { "fs.write", op_fs_write },
+    { "fs.rm", op_fs_rm },
+    { "fs.mkdir", op_fs_mkdir },
+    { "fs.rename", op_fs_rename },
     { NULL, NULL }
 };
 

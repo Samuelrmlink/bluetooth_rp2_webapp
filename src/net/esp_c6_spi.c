@@ -43,6 +43,7 @@
 
 #define C6_PIN_OWNER       "esp_c6"
 #define C6_HI_Q_DEPTH      6u
+#define C6_HI_BLE_RESERVE  2u
 #define C6_HI_PAYLOAD_MAX  320u
 #define C6_HELLO_RETRY_MS  500u
 #define C6_KEEPALIVE_MS    2000u
@@ -125,7 +126,10 @@ static bool parse_mac_str(const char *s, uint8_t out[6]) {
 static bool hi_enqueue(uint8_t channel, const void *data, uint16_t len) {
     if (!s_inited || s_quiesced) { return false; }
     if (!data || len == 0 || len > C6_HI_PAYLOAD_MAX) { return false; }
-    if (s_hi_count >= C6_HI_Q_DEPTH) { return false; }
+    uint8_t limit = (channel == ESP_C6_CH_BLE_HCI)
+                        ? (uint8_t)C6_HI_Q_DEPTH
+                        : (uint8_t)(C6_HI_Q_DEPTH - C6_HI_BLE_RESERVE);
+    if (s_hi_count >= limit) { return false; }
     uint8_t idx = (uint8_t)((s_hi_head + s_hi_count) % C6_HI_Q_DEPTH);
     s_hi_q[idx].channel = channel;
     s_hi_q[idx].len     = len;
@@ -364,13 +368,13 @@ static bool start_one_frame(uint32_t now) {
 
     if (!spibus_try_claim(&s_dev)) { return false; }
 
+    bool popped_hi = false;
     if (s_hi_count > 0) {
-        hi_tx_slot_t *slot = &s_hi_q[s_hi_head];
+        const hi_tx_slot_t *slot = &s_hi_q[s_hi_head];
         tx_ch  = slot->channel;
         tx_len = slot->len;
         memcpy(tx_payload, slot->data, tx_len);
-        s_hi_head = (uint8_t)((s_hi_head + 1u) % C6_HI_Q_DEPTH);
-        s_hi_count--;
+        popped_hi = true;
     } else if (s_wifi_tx_pop_cb != NULL && s_hello_ok) {
         uint8_t wch = ESP_C6_CH_NOP;
         uint16_t wlen = s_wifi_tx_pop_cb(&wch, tx_payload, ESP_C6_MAX_PAYLOAD);
@@ -381,7 +385,7 @@ static bool start_one_frame(uint32_t now) {
         }
     }
 
-    uint16_t rem = s_hi_count;
+    uint16_t rem = popped_hi ? (uint16_t)(s_hi_count - 1u) : s_hi_count;
     if (s_wifi_tx_pop_cb != NULL && s_hello_ok && s_wifi_tx_pop_cb(NULL, NULL, 0) > 0) {
         rem++;
     }
@@ -391,7 +395,7 @@ static bool start_one_frame(uint32_t now) {
     hdr->version  = ESP_C6_PROTO_VERSION;
     hdr->channel  = tx_ch;
     hdr->len      = tx_len;
-    hdr->seq      = s_tx_seq++;
+    hdr->seq      = s_tx_seq;
     hdr->flags    = rem > 0 ? ESP_C6_FLAG_MORE : 0u;
     hdr->rx_avail = rem;
     hdr->crc32    = (tx_ch == ESP_C6_CH_CTRL && tx_len > 0)
@@ -400,7 +404,6 @@ static bool start_one_frame(uint32_t now) {
 
     s_tx_in_flight_ch = tx_ch;
     s_last_poll_ms = now;
-    if (tx_ch != ESP_C6_CH_NOP) { s_tx_frames++; }
 
     spiseg_t seg = {
         .tx  = s_tx_frame,
@@ -412,6 +415,12 @@ static bool start_one_frame(uint32_t now) {
         spibus_release(&s_dev);
         return false;
     }
+    if (popped_hi) {
+        s_hi_head = (uint8_t)((s_hi_head + 1u) % C6_HI_Q_DEPTH);
+        s_hi_count--;
+    }
+    s_tx_seq++;
+    if (tx_ch != ESP_C6_CH_NOP) { s_tx_frames++; }
     s_in_flight = true;
     return true;
 }
@@ -570,7 +579,9 @@ bool esp_c6_spi_send_ble(const uint8_t *hci, uint16_t len) {
 }
 
 bool esp_c6_spi_ble_can_send(void) {
-    return s_inited && !s_quiesced && s_hello_ok && (s_hi_count < C6_HI_Q_DEPTH - 1u);
+    /* CTRL stops at C6_HI_Q_DEPTH - C6_HI_BLE_RESERVE, so whenever this returns
+     * true, esp_c6_spi_send_ble() is guaranteed a slot in s_hi_q. */
+    return s_inited && !s_quiesced && s_hello_ok && (s_hi_count < C6_HI_Q_DEPTH);
 }
 
 void esp_c6_spi_set_ctrl_cb(esp_c6_ctrl_cb_t cb) { s_ctrl_cb = cb; }

@@ -70,7 +70,20 @@ static size_t tar_buf_len, tar_buf_pos;
 
 typedef struct {
     struct tcp_pcb *pcb;
-    char hdr[HTTP_HDR];
+    /* HTTP request buffers (hdr + post_body) and WebSocket frame parser (ws)
+     * have strictly disjoint lifetimes: hdr/post_body are never touched once
+     * try_ws_upgrade() sets is_ws = true and resets ws. Sharing saves 12 KB
+     * across HTTP_CONNS = 8 slots. */
+    union {
+        struct {
+            char hdr[HTTP_HDR];
+            /* 512, not 256: PUT /api/notify carries a URL, an MQTT host, a topic
+             * and credentials in one body, and the WiFi PUTs were already close to
+             * the old limit with a 63-character PSK. */
+            char post_body[512];
+        };
+        ws_parser_t ws;
+    };
     uint16_t hdr_len;
     bool hdr_done;
     size_t content_len;
@@ -84,10 +97,6 @@ typedef struct {
     char fs_name[FS_PATH_MAX + 1];
     char method[8];
     char path[HTTP_PATH];
-    /* 512, not 256: PUT /api/notify carries a URL, an MQTT host, a topic
-     * and credentials in one body, and the WiFi PUTs were already close to
-     * the old limit with a 63-character PSK. */
-    char post_body[512];
     /* POST /api/op's body (up to OP_BODY_MAX): too big for post_body, and
      * eight connections' worth of static buffer is RAM this part does not
      * have, so it comes from the top of the Lua arena per request. */
@@ -104,7 +113,6 @@ typedef struct {
     /* One file/bulk frame per connection per main-loop turn. Cleared in
      * http_flush_ws, which runs once at the end of the drain. */
     bool bulk_turn;
-    ws_parser_t ws;
     /* Live lines this follower did not get because its TCP send buffer was
      * full (tcp_write ERR_MEM). Before this was counted the line went on the
      * floor silently, and a 1.6 s WiFi stall looked like a hole in the

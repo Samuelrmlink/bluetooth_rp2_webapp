@@ -38,7 +38,7 @@ import { CORE_SECTIONS, placeSection } from './settings/index.js';
 import { restoreTabName, showTabName, boardName } from './tabtitle.js';
 import { Features, needsMet } from './features.js';
 import { LazyWindow } from './lazywin.js';
-import { list, readText, setSd, absentAtRoot, setFsBackend, createSmpFsBackend, setTargetHost } from './fs.js';
+import { list, readText, setSd, absentAtRoot, setFsBackend, createWsFsBackend, createSmpFsBackend, fsSupportsSd, setTargetHost } from './fs.js';
 
 // A frame opened for one other board. The outer window already has the title
 // and the connection line, so this page is only the editor.
@@ -199,6 +199,7 @@ class App {
     this.bleLink = null;
     this.serialLink = null;
     this._bleWsSmp = null;
+    this._bleWsFs = null;
     this._wsSmpCache = new WeakMap();
     this.boardAssetUrl = boardAssetUrl;
     this._peerBridge = null;
@@ -276,7 +277,8 @@ class App {
     this.extensions = (!embed && !this._peerBridge && initTarget?.url) ? loadExtensions(this) : Promise.resolve([]);
     // PEX panes (js/pexui/), loaded when a module registers and removed when
     // it stops. Not part of the js/ext startup scan. Skipped in embedded peer Editor iframes.
-    this.pexUi = embed ? null : startUiHost(this);
+    // autoSync: false so _wireConnection() finishes sys.info + FS backend setup first.
+    this.pexUi = embed ? null : startUiHost(this, { autoSync: false });
     // Live-reload for PEX panes, extensions, feature packs, and assets.
     this.liveReload = embed ? null : startLiveReload(this);
     // Toolbar links to other web apps (launchers.js): a manifest under
@@ -1436,9 +1438,16 @@ class App {
       this.bleLink.onStatus = (stage, label) => this._setBleStatus(stage, label);
       await this.bleLink.connect();
       this._bleWsSmp = null;
+      this._bleWsFs = null;
       clearBoardModuleCache();
       setTargetHost(null);
-      setFsBackend(createSmpFsBackend(this.bleLink, { transport: 'ble' }));
+      const smpFallback = this.bleLink.hasSmp ? createSmpFsBackend(this.bleLink, { transport: 'ble' }) : null;
+      if (this.bleLink.hasNus) {
+        this._bleWsFs = createWsFsBackend(this.ws, { transport: 'ble', fallback: smpFallback });
+        setFsBackend(this._bleWsFs);
+      } else if (smpFallback) {
+        setFsBackend(smpFallback);
+      }
       this._extLoadedForConn = false;
       this.ws.attachBle(this.bleLink);
       if (!this.bleLink.hasNus) {
@@ -1476,9 +1485,11 @@ class App {
       const baud = Number(baudRate) || Number(document.getElementById('cm-serial-baud')?.value) || 115200;
       await this.serialLink.connect({ baudRate: baud });
       this._bleWsSmp = null;
+      this._bleWsFs = null;
       clearBoardModuleCache();
       setTargetHost(null);
-      setFsBackend(createSmpFsBackend(this.serialLink.smp, { transport: 'serial' }));
+      const smpFallback = this.serialLink.smp ? createSmpFsBackend(this.serialLink.smp, { transport: 'serial' }) : null;
+      setFsBackend(createWsFsBackend(this.ws, { transport: 'serial', fallback: smpFallback }));
       this._extLoadedForConn = false;
       this.ws.attachSerial(this.serialLink);
       this._syncHostButtons();
@@ -1516,7 +1527,13 @@ class App {
       }
       if (this.ws.transport !== 'ble' || !this.ws.connected) return null;
       this._bleWsSmp = client;
-      setFsBackend(createSmpFsBackend(client, { transport: 'ble' }));
+      const smpFs = createSmpFsBackend(client, { transport: 'ble' });
+      if (this._bleWsFs) {
+        this._bleWsFs.setFallback(smpFs);
+      } else {
+        this._bleWsFs = createWsFsBackend(this.ws, { transport: 'ble', fallback: smpFs });
+        setFsBackend(this._bleWsFs);
+      }
       this.log('ble', `[sys] Using smp.call over NUS (smp_max=${client.smpBufSize})`);
       return client;
     } catch {
@@ -1572,17 +1589,17 @@ class App {
 
   // Inside a ?peer=<name> iframe, probe /api/peer/<name>/api/fs/; if the host
   // board has no HTTP peer reverse proxy (e.g. ESP32-C5/C6), fall back to
-  // SMP-over-WS (capped <= 600 B so frames fit inside peer_fwd).
+  // WebSocket fs.* (with SMP-over-WS fallback on older boards).
   async _maybeFallbackPeerFs(info) {
     if (!pagePeer() || !this.ws.connected) return;
     setFsBackend(null);
     const r = await list('');
     if (r && r.ok) return;
     const client = await this.getSmpClient(this.ws, info);
-    if (!client || !this.ws.connected) return;
-    setFsBackend(createSmpFsBackend(client, { transport: 'ws' }));
-    setSd(false);
-    this.log('fs', `Using SMP over WebSocket for peer ${pagePeer()} (HTTP proxy unavailable)`);
+    if (!this.ws.connected) return;
+    const smpFallback = client ? createSmpFsBackend(client, { transport: 'ws' }) : null;
+    setFsBackend(createWsFsBackend(this.ws, { transport: 'ws', fallback: smpFallback }));
+    this.log('fs', `Using WebSocket FS for peer ${pagePeer()} (HTTP proxy unavailable)`);
   }
 
   connectHost(hostSpec) {
@@ -1590,6 +1607,7 @@ class App {
     if (!t.url) return;
     this._rememberHost(t.host);
     this._bleWsSmp = null;
+    this._bleWsFs = null;
     if (this.bleLink?.connected) this.bleLink.disconnect();
     if (this.serialLink?.connected) this.serialLink.disconnect();
     clearBoardModuleCache();
@@ -1607,7 +1625,14 @@ class App {
       try {
         await this.bleLink.connect(dev);
         this._bleWsSmp = null;
-        setFsBackend(createSmpFsBackend(this.bleLink, { transport: 'ble' }));
+        this._bleWsFs = null;
+        const smpFallback = this.bleLink.hasSmp ? createSmpFsBackend(this.bleLink, { transport: 'ble' }) : null;
+        if (this.bleLink.hasNus) {
+          this._bleWsFs = createWsFsBackend(this.ws, { transport: 'ble', fallback: smpFallback });
+          setFsBackend(this._bleWsFs);
+        } else if (smpFallback) {
+          setFsBackend(smpFallback);
+        }
         this.ws.attachBle(this.bleLink);
         return true;
       } catch (e) {
@@ -1622,7 +1647,9 @@ class App {
       this.ws.detachSerial();
       try {
         await this.serialLink.connect({ baudRate, port });
-        setFsBackend(createSmpFsBackend(this.serialLink.smp, { transport: 'serial' }));
+        this._bleWsFs = null;
+        const smpFallback = this.serialLink.smp ? createSmpFsBackend(this.serialLink.smp, { transport: 'serial' }) : null;
+        setFsBackend(createWsFsBackend(this.ws, { transport: 'serial', fallback: smpFallback }));
         this.ws.attachSerial(this.serialLink);
         return true;
       } catch (e) {
@@ -1636,6 +1663,7 @@ class App {
 
   disconnectActive() {
     this._bleWsSmp = null;
+    this._bleWsFs = null;
     clearBoardModuleCache();
     setFsBackend(null);
     if (this.ws.transport === 'serial' || this.serialLink?.connected) {
@@ -1697,13 +1725,13 @@ class App {
         const s = await this.ws.call('sys.info');
         this.sysInfo = s;
         this.freshness?.observeInfo(s);
-        setSd(!isBle && !isSerial && !this._peerBridge && (s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
         if (isBle && !this._peerBridge) await this._maybeUpgradeBleSmp(s);
         if (!isBle && !isSerial && !this._peerBridge && pagePeer()) await this._maybeFallbackPeerFs(s);
         if (isSerial && !this._peerBridge && this.serialLink?.smp && Number(s.smp_max) > 0) {
           this.serialLink.smpAdapter.maxFrameSize = Number(s.smp_max);
           this.serialLink.smp.smpBufSize = Math.min(this.serialLink.smp.smpBufSize, Number(s.smp_max));
         }
+        setSd(fsSupportsSd() && (s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
         this._gateWindows(s);
         const liteTag = s.assets === 0 ? ' (Lite)' : '';
         info.textContent = s.firmware ? `firmware ${s.firmware}${liteTag}` : '';
@@ -1711,6 +1739,7 @@ class App {
       } catch {
         info.textContent = '';
       }
+      if (this.pexUi) this.pexUi.sync();
       if (!this._isEmbed && !this._peerBridge && (isBle || isSerial || this.hostedMode) && !this._extLoadedForConn) {
         this._extLoadedForConn = true;
         this.extensions = loadExtensions(this);
@@ -1732,6 +1761,7 @@ class App {
       status.textContent = 'Disconnected';
       status.className = 'disconnected';
       this._bleWsSmp = null;
+      this._bleWsFs = null;
       if (!this._peerBridge && (this.ws.transport === 'ble' || this.ws.transport === 'serial' || pagePeer())) setFsBackend(null);
       this._extLoadedForConn = false;
       unloadExtensions(this);

@@ -20,6 +20,7 @@
  * compaction of the whole partition is several seconds of flash writes).
  */
 #include "pex/pex_gw.h"
+#include "port/pex_port.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -66,9 +67,15 @@ static void __not_in_flash_func(xjob_run)(void *p) {
     }
 }
 
+#ifndef CONFIG_PEX_SLICE_MS
+#define CONFIG_PEX_SLICE_MS 500
+#endif
+
 static uint32_t s_ops, s_slow;
 static int xjob(xjob_t *j) {
     if (j->off < FS_PEX_OFF || j->off + (j->erase ? 4096u : j->n) > FS_PEX_OFF + FS_PEX_SIZE) { return -1; }
+    bool sliced = pex_slice_active();
+    if (sliced) { pex_port_slice_arm(5000); }
     watchdog_update();
     uint64_t t0 = time_us_64();
     int rc = flash_safe_execute(xjob_run, j, 2000);
@@ -78,6 +85,7 @@ static int xjob(xjob_t *j) {
         restore_interrupts(ints);
     }
     pex_gw_xip_window();
+    if (sliced) { pex_port_slice_arm(CONFIG_PEX_SLICE_MS); }
     uint32_t us = (uint32_t)(time_us_64() - t0);
     s_ops++;
     if (us > 200000u && s_slow++ < 4) {

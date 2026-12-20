@@ -35,12 +35,13 @@
 #if defined(PICO_RP2040) && PICO_RP2040
 #define USBH_CTRL_Q_LEN           4u
 #define USBH_XFER_SLOTS           4u
+#define USBH_XFER_BUF_MAX         1088u
 #else
 #define USBH_CTRL_Q_LEN           8u
 #define USBH_XFER_SLOTS           8u
+#define USBH_XFER_BUF_MAX         1536u
 #endif
 #define USBH_CTRL_BUF_MAX         256u
-#define USBH_XFER_BUF_MAX         1088u
 #define USBH_INTR_BUF_MAX         128u
 #define USBH_MAX_ITF_PER_DEV      16u
 #define USBH_MAX_STREAMS          4u

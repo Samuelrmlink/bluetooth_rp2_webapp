@@ -43,7 +43,7 @@ PEX_META_STR("description", "ChargerLAB POWER-Z KM003C USB meter driver (live/PD
 PEX_META_STR("license", "MIT");
 
 /* ---- Constants & module-wide state --------------------------------------- */
-#define KM_TICK_MS             10u
+#define KM_TICK_MS             5u
 #define KM_RESET_WINDOW_US     (10ull * 60ull * 1000000ull)
 #define KM_RESET_MAX_IN_WIN    3u
 #define KM_MEM_MAX_RETRIES     2u
@@ -445,12 +445,12 @@ static void dev_register_coord(km003c_dev_t *d) {
     desc.watchdog_ms = (uint16_t)KM_LIVENESS_MS;
 
     desc.n_channels = 6u;
-    init_channel(&desc.channels[0], "vbus", "VBUS",    "V", METER_AXIS_VOLT, 4u, 0xF59E0Bu, 1u);
-    init_channel(&desc.channels[1], "ibus", "Current", "A", METER_AXIS_CURR, 4u, 0x3B82F6u, 1u);
-    init_channel(&desc.channels[2], "dp",   "D+",      "V", METER_AXIS_VOLT, 3u, 0x10B981u, 0u);
-    init_channel(&desc.channels[3], "dm",   "D-",      "V", METER_AXIS_VOLT, 3u, 0x06B6D4u, 0u);
-    init_channel(&desc.channels[4], "cc1",  "CC1",     "V", METER_AXIS_VOLT, 3u, 0xA855F7u, 0u);
-    init_channel(&desc.channels[5], "cc2",  "CC2",     "V", METER_AXIS_VOLT, 3u, 0xEC4899u, 0u);
+    init_channel(&desc.channels[0], "vbus", "VBUS", "V", METER_AXIS_VOLT, 4u, 0xF59E0Bu, 1u);
+    init_channel(&desc.channels[1], "ibus", "IBUS", "A", METER_AXIS_CURR, 4u, 0x3B82F6u, 1u);
+    init_channel(&desc.channels[2], "dp",   "D+",   "V", METER_AXIS_VOLT, 3u, 0x10B981u, 0u);
+    init_channel(&desc.channels[3], "dm",   "D-",   "V", METER_AXIS_VOLT, 3u, 0x06B6D4u, 0u);
+    init_channel(&desc.channels[4], "cc1",  "CC1",  "V", METER_AXIS_VOLT, 3u, 0xA855F7u, 0u);
+    init_channel(&desc.channels[5], "cc2",  "CC2",  "V", METER_AXIS_VOLT, 3u, 0xEC4899u, 0u);
 
     int id = s_coord_vt->dev_register(&desc, meter_ctrl_dispatch, d);
     if (id > 0) {
@@ -534,9 +534,10 @@ static void on_pd_record_cb(void *ctx, const km_pd_record_t *rec) {
     s_coord_vt->ingest_pd(d->coord_id, &ev);
 }
 
-static void process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint64_t ts_us) {
+static int process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint64_t ts_us) {
     uint16_t step = km_seq_step((enum km_rate)d->rate);
     int pushed_any = 0;
+    int adc_total = 0;
 
     for (int i = 0; i < pkt->n_logical; i++) {
         const struct km_logical *l = &pkt->logical[i];
@@ -547,6 +548,7 @@ static void process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint6
                 km_stamp_adc_batch(s_adc_scratch, n, ts_us);
                 d->last_adc_rx_us = ts_us;
                 d->silent_restarts = 0;
+                adc_total += n;
 
                 meter_sample_t batch[KM_BATCH_PUSH_MAX];
                 size_t bcount = 0;
@@ -555,9 +557,17 @@ static void process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint6
                     struct km_adc_sample *s = &s_adc_scratch[k];
                     if (d->have_seq) {
                         uint16_t diff = (uint16_t)(s->seq - d->last_seq);
-                        if (diff != step && diff > step && diff < 32768u) {
-                            d->seq_gaps += (uint32_t)(diff / step) - 1u;
+                        uint32_t advance = 1u;
+                        if (diff > step && diff < 32768u) {
+                            uint32_t steps = (uint32_t)(diff / step);
+                            if (steps > 1u) {
+                                d->seq_gaps += steps - 1u;
+                                advance = steps;
+                            }
                         }
+                        d->sample_seq += advance;
+                    } else {
+                        d->sample_seq = 0u;
                     }
                     d->last_seq = s->seq;
                     d->have_seq = 1;
@@ -578,7 +588,7 @@ static void process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint6
 
                     meter_sample_t *ms = &batch[bcount++];
                     ms->ts_us = s->t_us;
-                    ms->seq = s->seq;
+                    ms->seq = d->sample_seq;
                     ms->values[0] = s->vbus_uv;
                     ms->values[1] = s->i_ua;
                     ms->values[2] = s->dp_uv;
@@ -618,6 +628,7 @@ static void process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint6
     if (pushed_any) {
         km003c_notify_state(d);
     }
+    return adc_total;
 }
 
 /* ---- Offline directory parsing ------------------------------------------- */
@@ -712,7 +723,17 @@ static void txn_finish(km003c_dev_t *d, int ok, const struct km_raw_pkt *pkt) {
     /* Otherwise it was a routine background poll or idle keepalive */
     if (kind == KM_TXN_GETDATA && ok && pkt) {
         uint64_t now_us = pex_us();
-        process_putdata(d, pkt, now_us);
+        int n_adc = process_putdata(d, pkt, now_us);
+        /* At 1000 SPS, immediately chain another GET_DATA when a large burst arrived
+         * so we drain the meter's internal ADCQUEUE without waiting for the next tick. */
+        int offline_waiting = (s_dl.active && s_dl.pending && s_dl.slot == d->slot &&
+                               s_dl.dev_handle == d->handle);
+        if (d->streaming && d->rate == KM_RATE_1000 && n_adc >= 12 &&
+            d->op == KM_OP_NONE && !offline_waiting && !km003c_dfu_is_active_for(d)) {
+            uint16_t attr = (uint16_t)(KM_ATTR_ADCQUEUE | (d->pd_on ? KM_ATTR_PDPACKET : 0u));
+            d->last_poll_us = now_us;
+            dev_start_txn_getdata(d, attr);
+        }
     } else if (kind == KM_TXN_CTRL && ok) {
         d->last_keepalive_us = pex_us();
     }
@@ -1329,6 +1350,7 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
                 d->streaming = 1;
                 d->want_streaming = 1;
                 d->have_seq = 0;
+                d->sample_seq = 0u;
                 d->stream_start_us = now_us;
                 d->last_adc_rx_us = now_us;
                 d->silent_restarts = 0;
@@ -2123,10 +2145,16 @@ static void dev_tick(km003c_dev_t *d, uint64_t now_us) {
         d->offline_turn = 1;
     }
 
-    /* 5. Active streaming or PD-only polling */
+    /* 5. Active streaming or PD-only polling (rate-aware cadence) */
     if (d->streaming) {
-        uint16_t attr = (uint16_t)(KM_ATTR_ADCQUEUE | (d->pd_on ? KM_ATTR_PDPACKET : 0u));
-        dev_start_txn_getdata(d, attr);
+        uint64_t poll_iv_us = (d->rate == KM_RATE_1000) ? 0ull
+                            : (d->rate == KM_RATE_50)   ? 10000ull
+                                                        : 20000ull;
+        if (poll_iv_us == 0ull || now_us >= d->last_poll_us + poll_iv_us) {
+            uint16_t attr = (uint16_t)(KM_ATTR_ADCQUEUE | (d->pd_on ? KM_ATTR_PDPACKET : 0u));
+            d->last_poll_us = now_us;
+            dev_start_txn_getdata(d, attr);
+        }
         return;
     }
     if (d->pd_on) {
@@ -2198,6 +2226,13 @@ static void stop_driver(void) {
     memset(&s_dl, 0, sizeof(s_dl));
 }
 
+static int op_km003c_dfu_status(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    (void)params;
+    int n = km003c_dfu_cmd_status(reply, cap);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
 int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     (void)host;
     (void)arg;
@@ -2208,6 +2243,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         memset(&s_dl, 0, sizeof(s_dl));
         s_prng_state ^= (uint32_t)pex_us() ^ 0x5FC90063u;
         km003c_dfu_init();
+        pex_bus_op("km003c.dfu_status", op_km003c_dfu_status, NULL);
         return PEX_OK;
 
     case PEX_APP_RUN:

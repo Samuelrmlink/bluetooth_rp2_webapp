@@ -42,14 +42,17 @@ typedef struct {
 static fake_attr_t g_db[128];
 static int g_db_n;
 static uint16_t g_next_handle;
-static uint8_t g_db_dummy[64];
+static uint8_t g_db_dummy[MAX_ATT_DB_SIZE];
 static att_read_callback_t g_att_read_cb;
 static att_write_callback_t g_att_write_cb;
 static btstack_packet_handler_t g_att_pkt_cb;
 static int g_can_send = 1;
+static int g_notify_fail_once;
 static int g_notify_count;
 static uint16_t g_last_notify_con, g_last_notify_handle, g_last_notify_len;
 static uint8_t g_last_notify_val[256];
+static uint8_t g_notify_stream[8192];
+static size_t  g_notify_stream_len;
 static int g_ind_count;
 static uint16_t g_last_ind_con, g_last_ind_handle, g_last_ind_len;
 static uint8_t g_last_ind_val[256];
@@ -57,6 +60,7 @@ static btstack_context_callback_registration_t *g_csn_cb;
 
 void att_db_util_init(void) {
     memset(g_db, 0, sizeof g_db);
+    memset(g_db_dummy, 0, sizeof g_db_dummy);
     g_db_n = 0;
     g_next_handle = 1;
 }
@@ -133,11 +137,19 @@ void att_server_register_packet_handler(btstack_packet_handler_t h) { g_att_pkt_
 int  att_server_can_send_packet_now(hci_con_handle_t con) { (void)con; return g_can_send; }
 uint16_t att_server_get_mtu(hci_con_handle_t con) { (void)con; return 256; }
 uint8_t att_server_notify(hci_con_handle_t con, uint16_t h, const uint8_t *v, uint16_t len) {
+    if (g_notify_fail_once) {
+        g_notify_fail_once = 0;
+        return BTSTACK_ACL_BUFFERS_FULL;
+    }
     g_notify_count++;
     g_last_notify_con = con;
     g_last_notify_handle = h;
     g_last_notify_len = len;
     if (len && len <= sizeof g_last_notify_val) { memcpy(g_last_notify_val, v, len); }
+    if (len && g_notify_stream_len + len <= sizeof g_notify_stream) {
+        memcpy(g_notify_stream + g_notify_stream_len, v, len);
+        g_notify_stream_len += len;
+    }
     return 0;
 }
 uint8_t att_server_indicate(hci_con_handle_t con, uint16_t h, const uint8_t *v, uint16_t len) {
@@ -503,7 +515,17 @@ static void test_gatt_conflicts_and_service_changed(void) {
     CHECK(gatt_server_set_smp(true, &err), "enable system SMP");
     CHECK(gatt_server_set_ws(true, &err), "enable system NUS");
 
-    /* Subscribe peer1 to Service Changed (0x2A05): queues one-shot connect Service Changed */
+    /* Verify GATT Database Hash (0x2B2A) is present, 16 bytes, non-zero, and changes on DB rebuild */
+    uint16_t dh_h = find_handle_u16(0x2B2A);
+    CHECK(dh_h != 0, "GATT Database Hash 0x2B2A present");
+    uint8_t hash1[16] = { 0 }, hash2[16] = { 0 };
+    CHECK(g_att_read_cb(0x0040, dh_h, 0, NULL, 0) == 16, "0x2B2A length probe == 16");
+    CHECK(g_att_read_cb(0x0040, dh_h, 0, hash1, sizeof hash1) == 16, "0x2B2A read returns 16 bytes");
+    bool hash1_nonzero = false;
+    for (int i = 0; i < 16; i++) { if (hash1[i]) { hash1_nonzero = true; } }
+    CHECK(hash1_nonzero, "0x2B2A Database Hash is non-zero");
+
+    /* Subscribe peer1 to Service Changed (0x2A05): MUST NOT emit a spurious on-connect indication */
     uint16_t sc_h = find_handle_u16(0x2A05);
     CHECK(sc_h != 0, "0x2A05 present");
     g_ind_count = 0;
@@ -511,23 +533,7 @@ static void test_gatt_conflicts_and_service_changed(void) {
     g_can_send = 1;
     uint8_t cccd_ind[2] = { 0x02, 0x00 };
     CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "subscribe 0x2A05");
-    CHECK(g_ind_count == 0 && g_csn_cb != NULL, "connect Service Changed queued asynchronously after CCCD write");
-    g_csn_cb->callback(g_csn_cb->context);
-    CHECK(g_ind_count == 1 && g_last_ind_handle == sc_h && g_last_ind_len == 4, "connect Service Changed delivered");
-    uint16_t conn_sc_start = (uint16_t)(g_last_ind_val[0] | ((uint16_t)g_last_ind_val[1] << 8));
-    uint16_t conn_sc_end   = (uint16_t)(g_last_ind_val[2] | ((uint16_t)g_last_ind_val[3] << 8));
-    CHECK(conn_sc_start == (uint16_t)(sc_h + 2) && conn_sc_end == 0xFFFF,
-          "connect Service Changed covers everything after GAP/GATT");
-    /* Re-subscribing on the same connection must NOT loop */
-    g_csn_cb = NULL;
-    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "re-subscribe 0x2A05");
-    CHECK(g_csn_cb == NULL, "connect Service Changed fires only once per connection");
-    /* After disconnect + reconnect, it fires fresh again */
-    gatt_server_on_disconnect(0x0040, peer1);
-    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "subscribe 0x2A05 after reconnect");
-    CHECK(g_csn_cb != NULL, "connect Service Changed re-arms after disconnect");
-    g_csn_cb->callback(g_csn_cb->context);
-    CHECK(g_ind_count == 2, "reconnect Service Changed delivered");
+    CHECK(g_ind_count == 0 && g_csn_cb == NULL, "no spurious on-connect Service Changed indication on CCCD write");
 
     /* 1. Reject reserved GAP/GATT characteristic UUIDs and active system SMP/NUS service & char UUIDs */
     CHECK(gatt_server_begin_owner(modA, &err), "modA begin");
@@ -561,6 +567,10 @@ static void test_gatt_conflicts_and_service_changed(void) {
     uint16_t h_ccc1   = find_handle_u16(0xCCC1);
     CHECK(sc_start > sc_h + 1 && sc_start <= h_ccc1 && sc_end == 0xFFFF,
           "PEX commit Service Changed range preserves GAP/GATT/SMP/NUS handles");
+    dh_h = find_handle_u16(0x2B2A);
+    CHECK(dh_h != 0 && g_att_read_cb(0x0040, dh_h, 0, hash2, sizeof hash2) == 16 &&
+          memcmp(hash1, hash2, 16) != 0,
+          "0x2B2A Database Hash changes after runtime GATT DB rebuild");
 
     /* 3. Cross-owner characteristic conflict rejection (modB cannot steal modA's ccc1) */
     CHECK(gatt_server_begin_owner(modB, &err), "modB begin");
@@ -711,13 +721,13 @@ static void test_discovery_policy_and_3layer_adv(void) {
     CHECK(gatt_server_set_smp(true, &err), "enable SMP for Layer 3 UUID");
     CHECK(bt_adv_service_set(modA, "12345678-1234-5678-1234-56789abcdef0", true) == 0, "modA advertises 128-bit UUID");
     bt_peripheral_tick();
-    bool saw_smp = scan_has_u128_prefix(g_scan_data, g_scan_len, 0x84, 0x8d);
-    bool saw_mod = scan_has_u128_prefix(g_scan_data, g_scan_len, 0xf0, 0x12);
-    CHECK(saw_smp || saw_mod, "Layer 3 ScanRsp carries first 128-bit UUID");
+    bool saw_smp = scan_has_u128_prefix(g_adv_data, g_adv_len, 0x84, 0x8d);
+    bool saw_mod = scan_has_u128_prefix(g_adv_data, g_adv_len, 0xf0, 0x12);
+    CHECK(saw_smp || saw_mod, "Layer 3 primary ADV carries first 128-bit UUID");
     g_now_ms += 1600;
     bt_peripheral_tick();
-    bool saw_smp2 = scan_has_u128_prefix(g_scan_data, g_scan_len, 0x84, 0x8d);
-    bool saw_mod2 = scan_has_u128_prefix(g_scan_data, g_scan_len, 0xf0, 0x12);
+    bool saw_smp2 = scan_has_u128_prefix(g_adv_data, g_adv_len, 0x84, 0x8d);
+    bool saw_mod2 = scan_has_u128_prefix(g_adv_data, g_adv_len, 0xf0, 0x12);
     CHECK((saw_smp && saw_mod2) || (saw_mod && saw_smp2), "128-bit UUID rotated after 1.5s");
 
     /* Layer 2: PEX custom adv exclusivity + non-connectable continuous mode */
@@ -745,12 +755,14 @@ static void test_discovery_policy_and_3layer_adv(void) {
     CHECK(g_adv_on == 1 && g_adv_type == 0x00 && g_adv_imin == 320,
           "Layer 3 + default 200ms interval restored after modA unload");
 
-    /* Disabling SMP while NUS is enabled still advertises NUS 128-bit UUID in ScanRsp */
+    /* Disabling SMP while NUS is enabled still advertises NUS 128-bit UUID in primary ADV */
     CHECK(gatt_server_set_smp(false, &err), "disable SMP");
     CHECK(gatt_server_set_ws(true, &err), "enable NUS");
     bt_adv_refresh();
-    CHECK(scan_has_u128_prefix(g_scan_data, g_scan_len, 0x9e, 0x6e),
-          "Layer 3 ScanRsp advertises NUS UUID when SMP is disabled");
+    CHECK(scan_has_u128_prefix(g_adv_data, g_adv_len, 0x9e, 0x6e),
+          "Layer 3 primary ADV advertises NUS UUID when SMP is disabled");
+    CHECK(g_scan_len >= 2 && g_scan_data[1] == 0x09,
+          "Layer 3 ScanRsp carries Complete Local Name");
 }
 
 static int g_ws_rx_count;
@@ -842,11 +854,180 @@ static void test_nus_invalid_data_recovery(void) {
           "NUS RX strips embedded NUL without wedging");
 }
 
+static void test_con_handle_zero(void) {
+    /* ESP32-C6 BLE 5.3 controller assigns con_handle = 0x0000 to the first link. */
+    const uint8_t peer[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60 };
+    const char *err = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0000, .role = 1 };
+    memcpy(g_devs[0].addr, peer, 6);
+
+    gatt_server_init("btgw-c6zero");
+    CHECK(gatt_server_set_ws(true, &err), "enable NUS for con_handle=0 test");
+
+    /* Find NUS TX (UUID 6e400003-...) value handle */
+    uint16_t tx_h = 0;
+    for (int i = 0; i < g_db_n; i++) {
+        if (!g_db[i].is_svc && g_db[i].is_128 &&
+            g_db[i].uuid128[0] == 0x6e && g_db[i].uuid128[3] == 0x03) {
+            tx_h = g_db[i].handle;
+            break;
+        }
+    }
+    CHECK(tx_h != 0, "found NUS TX handle");
+
+    /* Subscribe peer on con_handle=0x0000 to Service Changed and NUS TX */
+    uint16_t sc_h = find_handle_u16(0x2A05);
+    uint8_t cccd_ind[2] = { 0x02, 0x00 };
+    uint8_t cccd_not[2] = { 0x01, 0x00 };
+    CHECK(g_att_write_cb(0x0000, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "subscribe 0x2A05 on con=0");
+    CHECK(g_att_write_cb(0x0000, (uint16_t)(tx_h + 1), 0, 0, cccd_not, 2) == 0, "subscribe NUS TX on con=0");
+    CHECK(gatt_server_ws_any_sub_mask() != 0, "gatt_server_ws_any_sub_mask() non-zero for con=0");
+
+    /* Emit unsolicited NUS event to con_handle=0x0000 */
+    g_notify_count = 0;
+    g_csn_cb = NULL;
+    gatt_server_ws_emit("{\"ev\":\"ping\"}");
+    if (g_csn_cb) { g_csn_cb->callback(g_csn_cb->context); }
+    CHECK(g_notify_count == 1 && g_last_notify_con == 0x0000 && g_last_notify_handle == tx_h,
+          "gatt_server_ws_emit delivers notification to con_handle=0");
+
+    /* Service Changed indication on con_handle=0x0000 when SMP toggles */
+    g_ind_count = 0;
+    CHECK(gatt_server_set_smp(true, &err), "enable SMP triggers Service Changed on con=0");
+    CHECK(g_ind_count >= 1 && g_last_ind_con == 0x0000 && g_last_ind_handle == sc_h,
+          "Service Changed indication delivered to con_handle=0");
+
+    /* Disconnect con_handle=0x0000 cleans up subscription */
+    gatt_server_on_disconnect(0x0000, peer);
+    CHECK(gatt_server_ws_any_sub_mask() == 0, "con_handle=0 disconnect clears NUS subscription");
+}
+
+static void on_ws_rx_priority_test(uint16_t con_handle, const char *line) {
+    (void)line;
+    /* Attempt unsolicited event emission while inside RPC dispatch: must be suppressed! */
+    gatt_server_ws_emit("{\"evt\":\"suppressed_during_rpc\"}");
+    /* Send the actual RPC reply: must succeed and be the ONLY frame delivered. */
+    gatt_server_ws_send_line(con_handle, "{\"id\":42,\"ok\":true}");
+}
+
+static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
+    const uint8_t peer[6] = { 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    const char *err = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0050, .role = 1 };
+    memcpy(g_devs[0].addr, peer, 6);
+
+    g_now_ms = 5000;
+    g_can_send = 1;
+    g_notify_fail_once = 0;
+    g_notify_count = 0;
+    g_notify_stream_len = 0;
+
+    gatt_server_init("btgw-fifo");
+    CHECK(gatt_server_set_ws(true, &err), "enable NUS for TX FIFO test");
+
+    uint16_t rx_h = 0, tx_h = 0;
+    for (int i = 0; i < g_db_n; i++) {
+        if (!g_db[i].is_svc && g_db[i].is_128 &&
+            g_db[i].uuid128[0] == 0x6e && g_db[i].uuid128[1] == 0x40) {
+            if (g_db[i].uuid128[3] == 0x02) { rx_h = g_db[i].handle; }
+            if (g_db[i].uuid128[3] == 0x03) { tx_h = g_db[i].handle; }
+        }
+    }
+    CHECK(rx_h != 0 && tx_h != 0, "found NUS RX and TX handles");
+
+    uint8_t cccd_not[2] = { 0x01, 0x00 };
+    CHECK(g_att_write_cb(0x0050, (uint16_t)(tx_h + 1), 0, 0, cccd_not, 2) == 0, "subscribe NUS TX");
+
+    /* 1. Queue 3 concurrent BLE-WS replies while controller cannot send (g_can_send=0). */
+    g_can_send = 0;
+    g_csn_cb = NULL;
+    g_notify_stream_len = 0;
+    char mid_line[620];
+    memcpy(mid_line, "{\"id\":2,\"pad\":\"", 15);
+    memset(mid_line + 15, 'X', 580);
+    memcpy(mid_line + 595, "\"}", 3);
+    gatt_server_ws_send_line(0x0050, "{\"id\":1,\"ok\":true}");
+    gatt_server_ws_send_line(0x0050, mid_line);
+    gatt_server_ws_send_line(0x0050, "{\"id\":3,\"ok\":true}");
+    CHECK(g_notify_stream_len == 0 && g_csn_cb != NULL, "queued 3 replies wait for can_send_now");
+
+    /* Unsolicited async event MUST be dropped while reply FIFO is non-empty */
+    gatt_server_ws_emit("{\"evt\":\"dropped_while_fifo_busy\"}");
+
+    /* Trigger BTSTACK_ACL_BUFFERS_FULL once mid-drain: must retry cleanly without truncation */
+    g_can_send = 1;
+    g_notify_fail_once = 1;
+    for (int guard = 0; guard < 10 && g_csn_cb; guard++) {
+        btstack_context_callback_registration_t *cb = g_csn_cb;
+        g_csn_cb = NULL;
+        cb->callback(cb->context);
+    }
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strstr((const char *)g_notify_stream, "{\"id\":1,\"ok\":true}\n") != NULL,
+          "FIFO frame 1 delivered intact");
+    CHECK(strstr((const char *)g_notify_stream, mid_line) != NULL,
+          "FIFO multi-chunk frame 2 delivered intact after ACL_BUFFERS_FULL retry");
+    CHECK(strstr((const char *)g_notify_stream, "{\"id\":3,\"ok\":true}\n") != NULL,
+          "FIFO frame 3 delivered intact");
+    CHECK(strstr((const char *)g_notify_stream, "dropped_while_fifo_busy") == NULL,
+          "async event suppressed while TX FIFO non-empty");
+
+    /* 2. s_ws_in_rpc suppresses unsolicited events fired synchronously during RPC handling */
+    gatt_server_set_ws_handler(on_ws_rx_priority_test);
+    g_notify_stream_len = 0;
+    uint8_t rpc_cmd[] = "{\"id\":42,\"op\":\"sys.ping\"}\n";
+    CHECK(g_att_write_cb(0x0050, rx_h, 0, 0, rpc_cmd, (uint16_t)(sizeof rpc_cmd - 1)) == 0,
+          "write RPC command");
+    gatt_server_ws_poll();
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strcmp((const char *)g_notify_stream, "{\"id\":42,\"ok\":true}\n") == 0,
+          "s_ws_in_rpc suppresses async event and delivers RPC reply cleanly");
+
+    /* 3. Oversized reply (> 4096 B) emits compact too_large error with preserved id */
+    static char huge[4200];
+    memcpy(huge, "{\"id\":99,\"d\":\"", 14);
+    memset(huge + 14, 'Z', 4150);
+    memcpy(huge + 4164, "\"}", 3);
+    g_notify_stream_len = 0;
+    gatt_server_ws_send_line(0x0050, huge);
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strstr((const char *)g_notify_stream, "\"id\":99") != NULL &&
+          strstr((const char *)g_notify_stream, "\"too_large\"") != NULL,
+          "oversized reply emits compact too_large JSON error with id");
+
+    /* 4. TX stall watchdog (> 4000 ms) drops wedged head frame and resumes next queued frame */
+    g_can_send = 0;
+    g_csn_cb = NULL;
+    g_notify_stream_len = 0;
+    gatt_server_ws_send_line(0x0050, "{\"id\":101,\"wedged\":true}");
+    gatt_server_ws_send_line(0x0050, "{\"id\":102,\"recovered\":true}");
+    g_now_ms += 4100;
+    g_can_send = 1;
+    gatt_server_ws_poll();
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strstr((const char *)g_notify_stream, "101") == NULL &&
+          strstr((const char *)g_notify_stream, "{\"id\":102,\"recovered\":true}\n") != NULL,
+          "TX stall watchdog drops wedged frame and drains next queued frame");
+
+    /* 5. gatt_server_reset_all_links clears all CCCDs and queued TX state */
+    g_can_send = 0;
+    gatt_server_ws_send_line(0x0050, "{\"id\":103}");
+    gatt_server_reset_all_links();
+    CHECK(gatt_server_ws_any_sub_mask() == 0, "gatt_server_reset_all_links clears NUS subs");
+    g_can_send = 1;
+}
+
 int main(void) {
     test_gatt_composable_and_rw();
     test_gatt_conflicts_and_service_changed();
     test_discovery_policy_and_3layer_adv();
     test_nus_invalid_data_recovery();
+    test_con_handle_zero();
+    test_ble_ws_tx_fifo_and_rpc_priority();
     printf("bt_peripheral_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

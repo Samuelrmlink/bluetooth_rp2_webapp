@@ -79,7 +79,7 @@
 /* ---- Sizing ------------------------------------------------------------- */
 /* Shared across BOTH transports, so enabling Classic later means re-checking
  * the RAM budget rather than restructuring anything. */
-#define MAX_NR_HCI_CONNECTIONS CONFIG_BT_MAX_LINKS
+#define MAX_NR_HCI_CONNECTIONS (CONFIG_BT_MAX_LINKS + 1)
 #define MAX_NR_GATT_CLIENTS    CONFIG_BT_MAX_LINKS
 #define MAX_NR_WHITELIST_ENTRIES 16
 #define MAX_NR_LE_DEVICE_DB_ENTRIES 16
@@ -88,7 +88,9 @@
 #define HCI_ACL_CHUNK_SIZE_ALIGNMENT 4
 #define MAX_NR_CONTROLLER_ACL_BUFFERS 3
 #define MAX_NR_CONTROLLER_SCO_PACKETS 3
+#if !CONFIG_RADIO_ESP_C6
 #define ENABLE_HCI_CONTROLLER_TO_HOST_FLOW_CONTROL
+#endif
 #ifndef HCI_HOST_ACL_PACKET_LEN
 #define HCI_HOST_ACL_PACKET_LEN 1024
 #endif

@@ -1,6 +1,5 @@
-// Shared USB Meter Hub, Live Readout, KM001 5-ch Recorder, SD Log Manager & File Opener (`usb_meter`).
+// Shared USB Meter Hub, Quick Launcher, KM001 5-ch Recorder, SD Log Manager & File Opener (`usb_meter`).
 
-import { READOUT_THEMES, ReadoutHost } from '../values/index.js';
 import { openCaptureFile, describeCapture, exportRingCsv } from '../capture.js';
 import { importPdCsv } from '../pd-import.js';
 import { downloadText } from '../pd-export.js';
@@ -49,35 +48,35 @@ export class UsbMeterHubWindow {
           <span class="um-transport dim"></span>
         </div>
         <div class="um-body">
-          <div class="um-hub-top">
-            <div class="um-readout-card">
-              <div class="um-readout-bar">
-                <span class="dim">Readout</span>
-                <select class="um-theme-pick" aria-label="Readout theme"></select>
-                <span class="um-spacer"></span>
-                <button type="button" class="pane-btn um-reset-wh" title="Reset energy counter">Reset Wh</button>
-              </div>
-              <div class="um-readout-body"></div>
+          <div class="um-sec um-summary-sec">
+            <div class="um-sec-h">
+              <span class="um-sum-title">No meter selected</span>
+              <span class="um-sum-vals um-mono"></span>
+              <span class="um-spacer"></span>
+              <button type="button" class="pane-btn um-open-readout" hidden>Open Readout</button>
+              <button type="button" class="pane-btn um-open-graph" hidden>Graph</button>
+              <button type="button" class="pane-btn um-open-pd" hidden>USB-PD</button>
+              <button type="button" class="pane-btn um-open-trig" hidden>Trigger</button>
+              <button type="button" class="pane-btn um-open-dfu" hidden>DFU Flasher</button>
+              <button type="button" class="pane-btn um-open-log">Logging…</button>
             </div>
-            <div class="um-sec um-ctrl-sec">
-              <div class="um-sec-h">
-                <h4>Connected Meters &amp; Stream Control</h4>
-                <span class="um-spacer"></span>
-                <button type="button" class="pane-btn um-open-graph" hidden>Graph</button>
-                <button type="button" class="pane-btn um-open-pd" hidden>USB-PD</button>
-                <button type="button" class="pane-btn um-open-trig" hidden>Trigger</button>
-                <button type="button" class="pane-btn um-open-dfu" hidden>DFU Flasher</button>
-              </div>
-              <div class="um-list um-meter-list"></div>
-              <div class="um-row um-stream-row">
-                <label>Rate <select class="um-rate-sel"></select></label>
-                <button type="button" class="pane-btn um-start-btn">Start</button>
-                <button type="button" class="pane-btn um-stop-btn">Stop</button>
-                <label class="um-pd-wrap"><input type="checkbox" class="um-pd-cb"> PD Sniffer</label>
-                <button type="button" class="pane-btn um-usbreset-btn" title="USB bus reset (keeps meter running)">Reconnect</button>
-                <button type="button" class="pane-btn um-reboot-btn" title="Restart meter firmware">Restart</button>
-                <span class="um-ctrl-msg dim"></span>
-              </div>
+          </div>
+
+          <div class="um-sec um-ctrl-sec">
+            <div class="um-sec-h">
+              <h4>Connected Meters &amp; Stream Control</h4>
+              <span class="um-spacer"></span>
+              <button type="button" class="pane-btn um-reset-wh" title="Reset energy counter">Reset Wh</button>
+            </div>
+            <div class="um-list um-meter-list"></div>
+            <div class="um-row um-stream-row">
+              <label>Rate <select class="um-rate-sel"></select></label>
+              <button type="button" class="pane-btn um-start-btn">Start</button>
+              <button type="button" class="pane-btn um-stop-btn">Stop</button>
+              <label class="um-pd-wrap"><input type="checkbox" class="um-pd-cb"> PD Sniffer</label>
+              <button type="button" class="pane-btn um-usbreset-btn" title="USB bus reset (keeps meter running)">Reconnect</button>
+              <button type="button" class="pane-btn um-reboot-btn" title="Restart meter firmware">Restart</button>
+              <span class="um-ctrl-msg dim"></span>
             </div>
           </div>
 
@@ -125,7 +124,8 @@ export class UsbMeterHubWindow {
               <span class="um-sd-active dim">SD Logger: idle</span>
               <span class="um-spacer"></span>
               <label><input type="checkbox" class="um-sd-autolog"> Auto-log SD</label>
-              <label>Quota (MB) <input type="number" class="um-sd-quota" value="100" min="1" max="32000" style="width:68px"></label>
+              <label>Max (MB) <input type="number" class="um-sd-quota" value="100" min="1" max="32000" style="width:68px"></label>
+              <label>Keep free (%) <input type="number" class="um-sd-minfree" value="5" min="1" max="50" style="width:52px"></label>
               <button type="button" class="pane-btn um-sd-cfg-apply">Apply</button>
               <button type="button" class="pane-btn um-sd-scan">Rescan SD</button>
             </div>
@@ -148,8 +148,10 @@ export class UsbMeterHubWindow {
     this._vbusSw = q('.um-vbus-sw');
     this._driversEl = q('.um-drivers');
     this._transportEl = q('.um-transport');
-    this._themePick = q('.um-theme-pick');
-    this._readoutHost = new ReadoutHost(q('.um-readout-body'), store.themeId);
+    this._sumTitle = q('.um-sum-title');
+    this._sumVals = q('.um-sum-vals');
+    this._openReadout = q('.um-open-readout');
+    this._openLog = q('.um-open-log');
     this._meterList = q('.um-meter-list');
     this._rateSel = q('.um-rate-sel');
     this._startBtn = q('.um-start-btn');
@@ -176,20 +178,13 @@ export class UsbMeterHubWindow {
     this._sdActive = q('.um-sd-active');
     this._sdAutoLog = q('.um-sd-autolog');
     this._sdQuota = q('.um-sd-quota');
+    this._sdMinFree = q('.um-sd-minfree');
     this._sdList = q('.um-sd-list');
     this._offWrap = q('.um-offline-wrap');
     this._offList = q('.um-off-list');
     this._fileIn = q('.um-file-in');
     this._expFmt = q('.um-exp-fmt');
     this._fileStatus = q('.um-file-status');
-
-    for (const t of READOUT_THEMES) {
-      const o = document.createElement('option');
-      o.value = t.id;
-      o.textContent = t.title;
-      this._themePick.appendChild(o);
-    }
-    this._themePick.value = store.themeId;
 
     this._wireEvents(q);
     this._unsub = store.subscribe((reason) => {
@@ -208,11 +203,6 @@ export class UsbMeterHubWindow {
       this._syncLease();
     });
     q('.um-refresh').addEventListener('click', () => this.store.refreshAll());
-    this._themePick.addEventListener('change', () => {
-      this.store.themeId = this._themePick.value;
-      this._readoutHost.setTheme(this.store.themeId);
-      this._readoutHost.render(this.store.getSource());
-    });
     this._vbusSw.addEventListener('change', async () => {
       const wantOn = this._vbusSw.checked;
       if (!wantOn) {
@@ -252,10 +242,12 @@ export class UsbMeterHubWindow {
       if (ok) this._meterCmd('reboot');
     });
 
+    this._openReadout.addEventListener('click', () => this.app.show?.(WIN_IDS.READOUT));
     this._openGraph.addEventListener('click', () => this.app.show?.(WIN_IDS.GRAPH));
     this._openPd.addEventListener('click', () => this.app.show?.(WIN_IDS.PD));
     this._openTrig.addEventListener('click', () => this.app.show?.(WIN_IDS.TRIGGER));
     this._openDfu.addEventListener('click', () => this.app.show?.(WIN_IDS.FLASHER));
+    this._openLog.addEventListener('click', () => this.store.openLogDialog(this.store.getSource()));
 
     // KM001 5-ch recorder controls
     q('.um-rec-poll').addEventListener('click', () => this._pollRecorder());
@@ -290,9 +282,13 @@ export class UsbMeterHubWindow {
     // SD Log config & scan
     q('.um-sd-cfg-apply').addEventListener('click', async () => {
       try {
+        const maxMb = Number(this._sdQuota.value) || 100;
+        const minFree = Math.max(1, Math.min(50, Number(this._sdMinFree.value) || 5));
         await this.store.logConfig({
           auto_log: this._sdAutoLog.checked,
-          quota_mb: Number(this._sdQuota.value) || 100,
+          quota_mb: maxMb,
+          max_mb: maxMb,
+          min_free_pct: minFree,
         });
         toast('SD log config updated');
         this.store.refreshAll();
@@ -477,11 +473,32 @@ export class UsbMeterHubWindow {
     if (this._samplesDirty && now - this._lastReadoutAt >= 180) {
       this._samplesDirty = false;
       this._lastReadoutAt = now;
-      this._readoutHost.render(this.store.getSource());
+      this._paintSummary(this.store.getSource());
     }
     if (!this._dirty) return;
     this._dirty = false;
     this._paint();
+  }
+
+  _paintSummary(cur) {
+    if (!cur) {
+      this._sumTitle.textContent = 'No meter connected';
+      this._sumVals.textContent = '';
+      return;
+    }
+    this._sumTitle.textContent = sourceLabel(cur);
+    const ring = cur.ring;
+    const idx = ring && ring.n > 0 ? ring.latestPhysIdx() : -1;
+    if (idx >= 0 && ring.vbusIdx >= 0 && ring.ibusIdx >= 0) {
+      const v = ring.valueAt(ring.vbusIdx, idx);
+      const a = ring.valueAt(ring.ibusIdx, idx);
+      const w = v * a;
+      const wh = ((cur.desc?.energyNwh ?? ring.energyNwh[idx]) || 0) * 1e-9;
+      const drops = cur.desc?.liveDrops > 0 ? ` · ${cur.desc.liveDrops} drops` : '';
+      this._sumVals.textContent = `${v.toFixed(4)} V · ${a >= 0 ? '+' : ''}${a.toFixed(4)} A · ${w.toFixed(3)} W · ${wh.toFixed(3)} Wh${drops}`;
+    } else {
+      this._sumVals.textContent = cur.kind === 'meter' && cur.desc.isBootloader ? 'DFU Bootloader mode' : 'Waiting for samples…';
+    }
   }
 
   _paint() {
@@ -517,13 +534,14 @@ export class UsbMeterHubWindow {
       : this.store.transport.toUpperCase();
 
     // Quick-open companion window buttons
+    this._openReadout.hidden = !this.store.wantReadoutWindow();
     this._openGraph.hidden = !this.store.wantGraphWindow();
     this._openPd.hidden = !this.store.wantPdWindow();
     this._openTrig.hidden = !this.store.wantTriggerWindow();
     this._openDfu.hidden = !this.store.wantFlasherWindow();
 
-    // Live readout
-    this._readoutHost.render(cur);
+    // Compact active meter summary
+    this._paintSummary(cur);
 
     // Connected meters roster
     const meters = [...this.store.meters.values()];
@@ -610,8 +628,11 @@ export class UsbMeterHubWindow {
     const sd = this.store.sdInfo;
     this._sdActive.textContent = `SD: ${sd.state || 'none'} · ${fmtBytes(sd.used_bytes)} used / ${fmtBytes(sd.free_bytes)} free · ${sd.sessions || 0} sessions`;
     this._sdAutoLog.checked = !!sd.auto_log;
-    if (document.activeElement !== this._sdQuota && sd.quota_mb) {
-      this._sdQuota.value = String(sd.quota_mb);
+    if (document.activeElement !== this._sdQuota && (sd.max_mb || sd.quota_mb)) {
+      this._sdQuota.value = String(sd.max_mb || sd.quota_mb);
+    }
+    if (document.activeElement !== this._sdMinFree && sd.min_free_pct !== undefined) {
+      this._sdMinFree.value = String(sd.min_free_pct);
     }
 
     const rows = [];

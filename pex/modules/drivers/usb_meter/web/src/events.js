@@ -64,6 +64,6 @@ export function pdEventClass(e) {
     case 'error': return 'pd-error';
     case 'connect':
     case 'disconnect': return 'pd-attach';
-    default: return '';
+    default: return e.tx ? 'pd-tx' : '';
   }
 }

@@ -16,7 +16,7 @@ import { DeviceStore } from '../gattdb.js';
 import { GattLog } from '../gattlog.js';
 import { DeviceHost } from '../devices/host.js';
 import { SmpClient, WsSmpAdapter } from '../smp.js';
-import { createSmpFsBackend, getTargetHost, isBleFs } from '../fs.js';
+import { createWsFsBackend, createSmpFsBackend, getTargetHost, isBleFs } from '../fs.js';
 import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from '../board_import.js';
 import { loadExtensions, unloadExtensions } from '../extensions.js';
 import { startUiHost } from '../uihost.js';
@@ -210,9 +210,10 @@ class PeerSession {
     this.held = 0;
     this.ws = app.ws.scope(name);
     this.bus = new Bus(this.ws);
-    const smpAdapter = new WsSmpAdapter(this.ws, { maxFrameSize: 700 });
-    this.peerSmp = new SmpClient(smpAdapter, { bufSize: 700 });
-    this.peerFs = createSmpFsBackend(this.peerSmp, { transport: 'ws' });
+    const smpAdapter = new WsSmpAdapter(this.ws, { maxFrameSize: 600 });
+    this.peerSmp = new SmpClient(smpAdapter, { bufSize: 600 });
+    this.peerSmpFs = createSmpFsBackend(this.peerSmp, { transport: 'ws' });
+    this.peerFs = createWsFsBackend(this.ws, { transport: 'ws', fallback: this.peerSmpFs });
     this.devices = new DeviceStore().bind(this.ws);
     this.gattLog = new GattLog(500);
     this._gl = this.bus.owner();
@@ -524,7 +525,7 @@ export class PeerHost {
       row.nextTry = 0;
       const smpMax = Number(row.info.smp_max) || 0;
       if (smpMax > 0) {
-        const eff = Math.min(smpMax, 700);
+        const eff = Math.min(smpMax, 600);
         row.session.peerSmp.adapter.maxFrameSize = eff;
         row.session.peerSmp.smpBufSize = Math.min(row.session.peerSmp.smpBufSize, eff);
       }

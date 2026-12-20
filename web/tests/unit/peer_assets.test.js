@@ -111,7 +111,7 @@ test('board_import: cacheScope isolates peers, forceBoardFetch skips pack for bo
     assert.equal(importedUrls.length, 1);
     assert.notEqual(importedUrls[0], 'blob:stale-pack-demo');
     const bEntrySrc = await stub.blobs.get(importedUrls[0]).text();
-    assert.match(bEntrySrc, /from '@btgw\/js\/controls\/kit\.js'/);
+    assert.match(bEntrySrc, /from 'blob:core-kit'/);
     assert.match(bEntrySrc, /board:\/\/peer:boardB\/js\/pexui\/demo\/index\.js/);
 
     // Same path under peer:boardC must NOT collide with peer:boardB cache

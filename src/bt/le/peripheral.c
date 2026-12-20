@@ -22,6 +22,9 @@
 #include "autoconf.h"
 #include "btstack.h"
 #include "bt/le/gattserver.h"
+#ifndef BTGW_PERIPH_HOST_TEST
+#include "bt/registry.h"
+#endif
 
 #ifndef BTGW_PERIPH_HOST_TEST
 #include "pico/time.h"
@@ -280,24 +283,42 @@ static void build_layer3_payloads(uint8_t adv[31], uint8_t *adv_len,
     int nu128 = collect_u128_list(u128s);
 
     if (nu128 > 0) {
-        /* Place active 128-bit UUID (18 B) in ScanRsp, and put name in ADV (truncated if needed). */
+        /* Place active 128-bit UUID (18 B) in primary ADV when it fits (Flags 3 B +
+         * 18 B = 21 B <= 31 B), matching ESP32 / Nordic / Zephyr so passive/filtered
+         * Web Bluetooth scans match immediately, and put Complete Local Name in ScanRsp.
+         * Fall back to ScanRsp only if many 16-bit UUIDs already filled ADV. */
         uint8_t pick = (uint8_t)(s_rot_idx % (uint8_t)nu128);
-        scan[sl++] = 17;
-        scan[sl++] = (nu128 == 1) ? 0x07 : 0x06; /* Complete / Incomplete 128-bit UUID */
-        memcpy(scan + sl, u128s[pick], 16);
-        sl = (uint8_t)(sl + 16);
+        uint8_t adt128 = (nu128 == 1) ? 0x07 : 0x06; /* Complete / Incomplete 128-bit UUID */
+        if (al + 18 <= 31) {
+            adv[al++] = 17;
+            adv[al++] = adt128;
+            memcpy(adv + al, u128s[pick], 16);
+            al = (uint8_t)(al + 16);
 
-        if (nlen > 0 && al + 3 <= 31) {
-            size_t avail = (size_t)(31 - al - 2);
-            bool trunc = nlen > avail;
-            size_t take = trunc ? avail : nlen;
-            adv[al++] = (uint8_t)(take + 1);
-            adv[al++] = trunc ? BLUETOOTH_DATA_TYPE_SHORTENED_LOCAL_NAME
-                              : BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
-            memcpy(adv + al, nm, take);
-            al = (uint8_t)(al + take);
+            if (nlen > 29) { nlen = 29; }
+            if (nlen > 0) {
+                scan[sl++] = (uint8_t)(nlen + 1);
+                scan[sl++] = BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
+                memcpy(scan + sl, nm, nlen);
+                sl = (uint8_t)(sl + nlen);
+            }
+        } else {
+            scan[sl++] = 17;
+            scan[sl++] = adt128;
+            memcpy(scan + sl, u128s[pick], 16);
+            sl = (uint8_t)(sl + 16);
+
+            if (nlen > 0 && al + 3 <= 31) {
+                size_t avail = (size_t)(31 - al - 2);
+                bool trunc = nlen > avail;
+                size_t take = trunc ? avail : nlen;
+                adv[al++] = (uint8_t)(take + 1);
+                adv[al++] = trunc ? BLUETOOTH_DATA_TYPE_SHORTENED_LOCAL_NAME
+                                  : BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
+                memcpy(adv + al, nm, take);
+                al = (uint8_t)(al + take);
+            }
         }
-        /* If room remains in ScanRsp (13 B left) and name was truncated, keep as-is. */
     } else {
         /* No 128-bit UUIDs: put Complete Local Name in ScanRsp (legacy default shape). */
         if (nlen > 29) { nlen = 29; }
@@ -317,15 +338,18 @@ static void program_adv(uint8_t adv_type, uint16_t imin, uint16_t imax,
                         const uint8_t *adv, uint8_t adv_len,
                         const uint8_t *scan, uint8_t scan_len, bool force_restart) {
     if (!s_hci_up) { return; }
-    bool same = s_adv_on && !force_restart &&
-                s_cur_type == adv_type && s_cur_imin == imin && s_cur_imax == imax &&
-                s_cur_adv_len == adv_len && s_cur_scan_len == scan_len &&
-                (adv_len == 0 || memcmp(s_cur_adv, adv, adv_len) == 0) &&
-                (scan_len == 0 || memcmp(s_cur_scan, scan, scan_len) == 0);
-    if (same) { return; }
+    if (imax <= imin) {
+        uint32_t hi = (uint32_t)imin + 32u; /* +20 ms slack for Wi-Fi/BLE coex */
+        imax = (hi > ADV_INT_HI) ? (uint16_t)ADV_INT_HI : (uint16_t)hi;
+    }
+    bool adv_changed  = !s_adv_on || force_restart || s_cur_adv_len != adv_len ||
+                        (adv_len > 0 && memcmp(s_cur_adv, adv, adv_len) != 0);
+    bool scan_changed = !s_adv_on || force_restart || s_cur_scan_len != scan_len ||
+                        (scan_len > 0 && memcmp(s_cur_scan, scan, scan_len) != 0);
+    bool params_same  = s_adv_on && !force_restart &&
+                        s_cur_type == adv_type && s_cur_imin == imin && s_cur_imax == imax;
+    if (params_same && !adv_changed && !scan_changed) { return; }
 
-    bool params_same = s_adv_on && !force_restart &&
-                       s_cur_type == adv_type && s_cur_imin == imin && s_cur_imax == imax;
     if (adv_len)  { memcpy(s_cur_adv, adv, adv_len); }
     if (scan_len) { memcpy(s_cur_scan, scan, scan_len); }
     s_cur_adv_len  = adv_len;
@@ -335,9 +359,9 @@ static void program_adv(uint8_t adv_type, uint16_t imin, uint16_t imax,
     s_cur_imax     = imax;
 
     if (params_same) {
-        /* Update ADV / ScanRsp data in-place without stopping/restarting advertising. */
-        gap_advertisements_set_data(adv_len, s_cur_adv);
-        gap_scan_response_set_data(scan_len, s_cur_scan);
+        /* Update only changed ADV / ScanRsp buffers in-place without restarting. */
+        if (adv_changed)  { gap_advertisements_set_data(adv_len, s_cur_adv); }
+        if (scan_changed) { gap_scan_response_set_data(scan_len, s_cur_scan); }
         return;
     }
 
@@ -353,7 +377,7 @@ static void program_adv(uint8_t adv_type, uint16_t imin, uint16_t imax,
 }
 
 static void disable_adv_now(void) {
-    if (s_hci_up && s_adv_on) {
+    if (s_hci_up) {
         gap_advertisements_enable(0);
     }
     s_adv_on = 0;
@@ -445,13 +469,38 @@ static void reconcile_adv(bool force_restart) {
 static void hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
     (void)channel; (void)size;
     if (type != HCI_EVENT_PACKET) { return; }
-    if (hci_event_packet_get_type(packet) != BTSTACK_EVENT_STATE) { return; }
+    uint8_t ev = hci_event_packet_get_type(packet);
+    if (ev == HCI_EVENT_META_GAP &&
+        hci_event_gap_meta_get_subevent_code(packet) == GAP_SUBEVENT_LE_CONNECTION_COMPLETE &&
+        gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS &&
+        gap_subevent_le_connection_complete_get_role(packet) != 0) {
+        if (s_cur_type == 0x00) { s_adv_on = 0; }
+        reconcile_adv(true);
+        return;
+    }
+    if (ev != BTSTACK_EVENT_STATE) { return; }
     if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
         s_hci_up = 1;
         reconcile_adv(true);
     } else {
+        bool was_up = (s_hci_up != 0);
         s_hci_up = 0;
         s_adv_on = 0;
+        if (was_up) {
+            s_periph_links = 0;
+            gatt_server_reset_all_links();
+#ifndef BTGW_PERIPH_HOST_TEST
+            for (size_t i = 0; i < bt_registry_count(); i++) {
+                bt_device_t *d = bt_registry_at(i);
+                if (d && d->connected) {
+                    d->connected = false;
+                    d->role = 0;
+                    d->con_handle = 0;
+                }
+            }
+#endif
+            notify_state_if_changed();
+        }
     }
 }
 
@@ -477,6 +526,7 @@ void bt_peripheral_init(const char *name) {
     s_last_state_flags = -1;
     s_last_state_mode  = BT_DISC_RECENT_BOOT;
     snprintf(s_name, sizeof s_name, "%s", name && *name ? name : "btgw");
+    gap_set_max_number_peripheral_connections(CONFIG_BT_MAX_LINKS);
     s_hci.callback = &hci_handler;
     hci_add_event_handler(&s_hci);
     printf("bt: peripheral ready (discovery policy: recent_boot, %lus)\n",
@@ -579,6 +629,10 @@ void bt_adv_on_periph_connect(void) {
     }
     if (s_user_start && !(s_custom_flags & BT_ADV_F_AUTO_RESTART)) {
         /* One-shot connectable adv: do not auto-restart until disconnect or explicit start. */
+        if (s_hci_up) {
+            gap_advertisements_enable(0);
+        }
+        notify_state_if_changed();
         return;
     }
     reconcile_adv(true);

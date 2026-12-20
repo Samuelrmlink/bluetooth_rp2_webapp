@@ -546,6 +546,8 @@ export class UsbMeterPdWindow {
 
     const selPd = this.store.selectedPd;
     const selUsb = this.store.selectedUsb;
+    const vw = this.store.viewWindow;
+    const hasWin = vw && vw.toUs > vw.fromUs;
     const navActive = this._wrap.hasAttribute('data-nav-active');
 
     for (let i = start; i < end; i++) {
@@ -553,9 +555,10 @@ export class UsbMeterPdWindow {
       const tr = document.createElement('tr');
       tr.dataset.row = String(i);
       if (r.rowClass) tr.classList.add(r.rowClass);
+      if (hasWin && r.tUs >= vw.fromUs && r.tUs <= vw.toUs) tr.classList.add('in-window', 'is-in-win');
       const isSel = r.isUsb ? (r.idx === selUsb && selUsb >= 0) : (r.idx === selPd && selPd >= 0);
-      if (isSel) tr.classList.add('is-sel');
-      if (this._marks.has(r.id)) tr.classList.add('is-marked');
+      if (isSel) tr.classList.add('selected', 'is-sel');
+      if (this._marks.has(r.id)) tr.classList.add('marked', 'is-marked');
 
       for (let c = 0; c < cols.length; c++) {
         const td = document.createElement('td');

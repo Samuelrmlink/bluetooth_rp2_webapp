@@ -266,6 +266,14 @@ static void hci_handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t size) 
                 gap_subevent_le_connection_complete_get_peer_address(pkt, peer);
                 uint8_t st = gap_subevent_le_connection_complete_get_status(pkt);
                 if (st != ERROR_CODE_SUCCESS) {
+#if CONFIG_BT_PERIPHERAL
+                    if (gap_subevent_le_connection_complete_get_role(pkt) != 0) {
+                        printf("bt: incoming %s connection failed (hci 0x%02x)\n",
+                               bd_addr_to_str(peer), st);
+                        bt_adv_refresh();
+                        break;
+                    }
+#endif
                     /* A connect that did not happen -- cancelled after its
                      * timeout (0x02), or never established (0x3E). Taking it
                      * for a connection left a phantom link: the device stayed

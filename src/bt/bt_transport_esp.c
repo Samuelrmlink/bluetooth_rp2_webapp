@@ -89,11 +89,13 @@ static void esp_hci_init(const void *transport_config) {
 
 static int esp_hci_open(void) {
     s_opened = true;
+    s_tx_wait = false;
     return 0;
 }
 
 static int esp_hci_close(void) {
     s_opened = false;
+    s_tx_wait = false;
     return 0;
 }
 
@@ -120,7 +122,7 @@ static int esp_hci_send_packet(uint8_t packet_type, uint8_t *packet, int size) {
     }
     if (!esp_c6_spi_send_ble(s_tx_buf, (uint16_t)(size + 1))) {
         s_tx_wait = true;
-        return 0;
+        return -1;
     }
     return 0;
 }

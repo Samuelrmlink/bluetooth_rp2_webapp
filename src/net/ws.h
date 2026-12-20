@@ -18,7 +18,7 @@
  * bytes; the only large inbound payload was script source, and that now goes
  * through PUT /api/fs/staged/<name>.lua, which already streams to flash
  * without buffering. */
-#define WS_RX_MAX 1024
+#define WS_RX_MAX 1536
 
 #include <stddef.h>
 #include <stdint.h>

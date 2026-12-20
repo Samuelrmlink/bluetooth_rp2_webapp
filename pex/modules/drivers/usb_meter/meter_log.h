@@ -18,18 +18,23 @@
 #define MPD_MAGIC             0x44504D55u /* 'U','M','P','D' LE */
 #define MPD_VERSION           1u
 
+#if defined(PEX_HOST_SIDE) || defined(METER_LOG_HOST_TEST)
 #define METER_LOG_CHUNK_BYTES 4096u       /* 4 KiB SD write staging buffer */
 #define METER_LOG_PD_BUF_CAP  1024u       /* 1 KiB SD PD staging buffer */
-#ifdef PEX_HOST_SIDE
 #define METER_LOG_RAM_CAP     256u        /* per-meter in-RAM sample ring */
 #define METER_LOG_PD_RAM_CAP  64u         /* per-meter in-RAM PD ring */
 #define METER_LOG_MAX_SESSIONS 48u        /* cached SD session directory cap */
 #else
-#define METER_LOG_RAM_CAP     64u         /* per-meter in-RAM sample ring (SD holds full history) */
+#define METER_LOG_CHUNK_BYTES 2048u       /* 2 KiB (4 SD sectors) write staging buffer */
+#define METER_LOG_PD_BUF_CAP  512u        /* 512 B (1 SD sector) PD staging buffer */
+#define METER_LOG_RAM_CAP     32u         /* per-meter in-RAM sample ring (SD holds full history) */
 #define METER_LOG_PD_RAM_CAP  16u         /* per-meter in-RAM PD ring */
-#define METER_LOG_MAX_SESSIONS 24u        /* cached SD session directory cap */
+#define METER_LOG_MAX_SESSIONS 16u        /* cached SD session directory cap */
 #endif
 #define METER_LOG_DEFAULT_QUOTA_MB 64u    /* default SD log quota */
+#define METER_LOG_DEFAULT_MIN_FREE_PCT 10u /* default min free SD % (0..50) */
+#define METER_LOG_DEL_Q_CAP   4u          /* async background deletion queue cap */
+#define METER_LIVE_RAW_CAP    768u        /* <= 768 B -> <= 1024 B b64 -> < 1300 B JSON */
 
 #define METER_LOG_FS_READ     0
 #define METER_LOG_FS_WRITE    1
@@ -111,6 +116,8 @@ typedef struct {
 typedef struct {
     uint8_t  auto_log;       /* 1 = auto-create SD .mlog/.mpd on meter attach */
     uint8_t  ram_only;       /* 1 = disable SD writes even when card is mounted */
+    uint8_t  pd_enabled;     /* 1 = log PD events to .mpd (default 1) */
+    uint8_t  min_free_pct;   /* min free SD % before pruning old sessions (0..50, default 10) */
     uint16_t flush_ms;       /* periodic flush interval for partial buffers (ms) */
     uint32_t quota_mb;       /* SD log quota in MiB before oldest-session rotation */
     char     root_dir[48];   /* default "sd:/meter_logs" */
@@ -224,6 +231,12 @@ typedef enum {
 } meter_log_io_state_t;
 
 typedef struct {
+    char     serial[32];
+    char     session_id[32];
+    uint64_t freed_bytes;
+} meter_log_del_req_t;
+
+typedef struct {
     meter_log_fs_t      fs;
     meter_log_cfg_t     cfg;
     meter_log_stream_t  streams[METER_MAX_DEVICES];
@@ -234,6 +247,7 @@ typedef struct {
     uint32_t            n_sessions;
     uint64_t            total_sd_bytes;
     uint8_t             sd_present;
+    uint8_t             sd_full;
     uint64_t            sd_free_bytes;
     uint64_t            sd_total_bytes;
 
@@ -250,8 +264,14 @@ typedef struct {
     char                 del_mlog_path[128];
     char                 del_mpd_path[128];
     uint8_t              del_pending;
+    meter_log_del_req_t  del_q[METER_LOG_DEL_Q_CAP];
+    uint8_t              del_q_head;
+    uint8_t              del_q_cnt;
+    uint64_t             del_cur_bytes;
+    uint64_t             del_pending_bytes;
     uint32_t             last_media_ms;
     uint32_t             quota_drops;
+    uint32_t             sd_drops;
     uint32_t             write_errors;
 } meter_logger_t;
 
@@ -308,3 +328,27 @@ size_t meter_log_pack_sample(uint8_t *dst, const meter_sample_t *s, uint8_t n_ch
 void   meter_log_unpack_sample(const uint8_t *src, uint8_t n_channels, meter_sample_t *out);
 size_t meter_log_b64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap);
 void   meter_log_sanitize_id(const char *in, char *out, size_t cap);
+
+/* Zero-drop live sample batch packer (fmt 1 full records & fmt 2 compact delta-ts).
+ * When a push would overflow METER_LIVE_RAW_CAP or break fmt-2 delta/seq continuity,
+ * `flush_fn(flush_ctx)` is invoked BEFORE packing the new sample so zero samples
+ * are dropped. */
+typedef struct {
+    uint8_t  fmt;         /* 1 = full (12 + 4*n_ch), 2 = delta-ts (2 + 4*n_ch) */
+    uint8_t  n_ch;
+    uint16_t pts;
+    uint16_t len;
+    uint64_t t0_us;
+    uint64_t last_ts_us;
+    uint32_t seq0;
+    uint32_t last_seq;
+    uint8_t  raw[METER_LIVE_RAW_CAP];
+} meter_live_batch_t;
+
+typedef void (*meter_live_flush_fn)(void *ctx);
+
+void     meter_live_batch_reset(meter_live_batch_t *b);
+uint16_t meter_live_batch_stride(uint8_t fmt, uint8_t n_ch);
+void     meter_live_batch_push(meter_live_batch_t *b, uint8_t n_ch, uint16_t eff_sps,
+                               uint64_t ts_us, uint32_t seq, const int32_t *vals,
+                               meter_live_flush_fn flush_fn, void *flush_ctx);

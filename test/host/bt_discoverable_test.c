@@ -260,6 +260,9 @@ int gatt_server_last_rej(const char **msg) { if (msg) { *msg = ""; } return GATT
 void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn) { (void)fn; }
 void gatt_server_ws_poll(void) {}
 void gatt_server_ws_send_line(uint16_t con, const char *line) { (void)con; (void)line; }
+bool gatt_server_ws_get_sub_mask(uint16_t con, uint16_t *out) { (void)con; if (out) { *out = 0; } return false; }
+bool gatt_server_ws_set_sub_mask(uint16_t con, uint16_t mask) { (void)con; (void)mask; return false; }
+void gatt_server_reset_all_links(void) {}
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx) { (void)text; (void)reply; (void)ctx; }
 size_t gatt_server_json(char *o, size_t c) { snprintf(o, c, "{}"); return 2; }
 void gatt_server_begin(void) {}

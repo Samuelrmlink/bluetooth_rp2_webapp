@@ -88,6 +88,9 @@ bool gatt_server_require_bond(void);
 /* Notify GATT server when any ACL link disconnects so per-link CCCDs clear. */
 void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr);
 
+/* Reset all per-link TX/RX/CCCD/SMP state when HCI goes down (e.g. C6 reboot). */
+void gatt_server_reset_all_links(void);
+
 /* Rejection reason codes matching PEX_GATT_REJ_* in pex/host_api.json. */
 enum {
     GATTS_REJ_NONE        = 0,

@@ -440,7 +440,7 @@ static void register_meter(km001_dev_t *d) {
 
     /* 1: ibus (uA -> A) */
     cpy_str(desc.channels[1].id, sizeof(desc.channels[1].id), "ibus");
-    cpy_str(desc.channels[1].label, sizeof(desc.channels[1].label), "Current");
+    cpy_str(desc.channels[1].label, sizeof(desc.channels[1].label), "IBUS");
     cpy_str(desc.channels[1].unit, sizeof(desc.channels[1].unit), "A");
     desc.channels[1].axis       = METER_AXIS_CURR;
     desc.channels[1].decimals   = 4u;

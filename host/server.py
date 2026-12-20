@@ -10,6 +10,7 @@ Each board has one WebSocket and one HTTP request in flight. Further HTTP
 waits. A full queue or a wait that expires is 409 {"ok":false,"error":"proxy busy"}.
 """
 
+import gzip
 import ipaddress
 import json
 import os
@@ -424,6 +425,25 @@ _ALLOWED_NETS = (
 )
 _HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HEAD_CLOSE_RE = re.compile(r"</head>", re.IGNORECASE)
+
+
+def _inject_hosted_meta(raw, has_packs):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    if not _HEAD_CLOSE_RE.search(text):
+        return raw
+    tags = []
+    if 'name="btgw-hosted"' not in text:
+        tags.append('<meta name="btgw-hosted" content="1">')
+    if has_packs and 'name="btgw-packs"' not in text:
+        tags.append('<meta name="btgw-packs" content="/packs/index.json">')
+    if not tags:
+        return raw
+    inject = "\n".join(tags) + "\n</head>"
+    text = _HEAD_CLOSE_RE.sub(lambda _m: inject, text, count=1)
+    return text.encode("utf-8")
 
 
 def parse_target(text):
@@ -1305,10 +1325,36 @@ class Handler(BaseHTTPRequestHandler):
             self._json_err(404, "not found")
             return
         ctype = MIME.get(ext, "application/octet-stream")
-        is_no_store = (
-            parts == ["index.json"]
-            or parts[-1].lower() in ("index.html", "index.htm")
-        )
+        is_pack_index = parts[-1].lower() in ("index.html", "index.htm")
+        if is_pack_index and not cfg.direct:
+            with open(serve_path, "rb") as handle:
+                raw = handle.read()
+            if gzipped:
+                try:
+                    raw = gzip.decompress(raw)
+                except OSError:
+                    gzipped = False
+            raw = _inject_hosted_meta(raw, bool(cfg.packs))
+            ae = (self.headers.get("Accept-Encoding") or "").lower()
+            send_gz = gzipped and "gzip" in ae
+            if send_gz:
+                raw = gzip.compress(raw)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            if send_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self._cors()
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+            return
+        is_no_store = parts == ["index.json"] or is_pack_index
         if not is_no_store and self._has_version_query():
             cache_control = "public, max-age=31536000, immutable"
         else:
@@ -1368,20 +1414,7 @@ class Handler(BaseHTTPRequestHandler):
         if is_main_index and not cfg.direct:
             with open(full, "rb") as handle:
                 raw = handle.read()
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                text = None
-            if text is not None and _HEAD_CLOSE_RE.search(text):
-                tags = []
-                if 'name="btgw-hosted"' not in text:
-                    tags.append('<meta name="btgw-hosted" content="1">')
-                if cfg.packs and 'name="btgw-packs"' not in text:
-                    tags.append('<meta name="btgw-packs" content="/packs/index.json">')
-                if tags:
-                    inject = "\n".join(tags) + "\n</head>"
-                    text = _HEAD_CLOSE_RE.sub(lambda _m: inject, text, count=1)
-                    raw = text.encode("utf-8")
+            raw = _inject_hosted_meta(raw, bool(cfg.packs))
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))

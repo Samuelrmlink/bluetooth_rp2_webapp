@@ -47,6 +47,7 @@ typedef struct btstack_packet_callback_registration {
 #define ORG_BLUETOOTH_CHARACTERISTIC_GAP_DEVICE_NAME 0x2A00
 #define ORG_BLUETOOTH_CHARACTERISTIC_GAP_APPEARANCE 0x2A01
 #define ORG_BLUETOOTH_CHARACTERISTIC_GATT_SERVICE_CHANGED 0x2A05
+#define ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH 0x2B2A
 #define MAX_ATT_DB_SIZE 1024
 
 typedef struct btstack_context_callback_registration {
@@ -166,6 +167,7 @@ void gap_advertisements_set_params(uint16_t imin, uint16_t imax, uint8_t type, u
 void gap_advertisements_set_data(uint8_t len, uint8_t *data);
 void gap_scan_response_set_data(uint8_t len, uint8_t *data);
 void gap_advertisements_enable(int enabled);
+static inline void gap_set_max_number_peripheral_connections(int max_number) { (void)max_number; }
 void gap_random_address_set(const bd_addr_t addr);
 void gap_discoverable_control(uint8_t enable);
 bool gap_bonded(hci_con_handle_t con_handle);

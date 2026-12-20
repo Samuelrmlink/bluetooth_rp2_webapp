@@ -175,7 +175,7 @@ test('board_import rewrites BTGW core imports to @btgw/ and sibling board files/
       readTextFn: async (p) => (boardFiles[p] != null ? { ok: true, text: boardFiles[p] } : { ok: false, error: '404' }),
     });
     const entrySrc = await blobs.get(entryUrl).text();
-    assert.match(entrySrc, /from '@btgw\/js\/controls\/kit\.js'/);
+    assert.match(entrySrc, /from 'blob:core-kit'/);
     assert.match(entrySrc, /from 'blob:test-1'/);
 
     fs.setTargetHost('192.168.1.205', { viaProxy: true });

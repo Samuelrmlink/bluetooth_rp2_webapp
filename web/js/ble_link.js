@@ -130,6 +130,8 @@ export class BTGWBluetooth extends SmpClient {
     this._onSmpNotifyBound = (ev) => this._onSmpNotify(ev);
     this._onServiceChangedBound = () => this._scheduleServiceRefresh();
     this._discoverRetryDelayMs = 200;
+    this._gattConnectRetryDelayMs = 300;
+    this._userDisconnect = false;
     this._rediscoverPromise = null;
     this._svcRefreshTimer = null;
 
@@ -171,17 +173,34 @@ export class BTGWBluetooth extends SmpClient {
     let lastErr = null;
     for (let i = 0; i < attempts; i++) {
       if (!this.connected || !this.server) {
-        throw new Error('BLE disconnected during service discovery');
+        if (!this._userDisconnect && i > 0 && this.device?.gatt && typeof this.device.gatt.connect === 'function') {
+          try {
+            this.server = await this.device.gatt.connect();
+          } catch {}
+        }
+        if (!this.connected || !this.server) {
+          throw new Error('BLE disconnected during service discovery');
+        }
       }
       try {
         await fn();
         return true;
       } catch (e) {
         lastErr = e;
-        if (i + 1 < attempts && this.connected) {
+        if (i + 1 < attempts && !this._userDisconnect) {
+          const stale = isStaleGattErr(e);
+          if (!this.connected && !stale) {
+            throw new Error('BLE disconnected during service discovery');
+          }
           this._setStatus('gatt', 'Updating GATT cache…');
           this._log('sys', `${label} discovery attempt ${i + 1}/${attempts} failed (${e.message}), retrying...`);
           await new Promise((r) => setTimeout(r, this._discoverRetryDelayMs * (i + 1)));
+          if (stale && this.device?.gatt && typeof this.device.gatt.connect === 'function') {
+            try {
+              this._log('sys', `${label} stale GATT handle — reconnecting GATT server...`);
+              this.server = await this.device.gatt.connect();
+            } catch {}
+          }
         }
       }
     }
@@ -273,10 +292,10 @@ export class BTGWBluetooth extends SmpClient {
       }
       let changed = false;
       if (force || !this.hasNus) {
-        if (await this._discoverNus(force ? 5 : 2)) changed = true;
+        if (await this._discoverNus(force ? 6 : 2)) changed = true;
       }
       if (force || !this.hasSmp) {
-        if (await this._discoverSmp(force ? 5 : 2)) changed = true;
+        if (await this._discoverSmp(this.hasNus ? 1 : (force ? 5 : 2))) changed = true;
       }
       if (this.onServicesChanged) this.onServicesChanged();
       return changed;
@@ -303,9 +322,15 @@ export class BTGWBluetooth extends SmpClient {
         optionalServices: [NUS_SVC_UUID, SMP_SVC_UUID],
       });
     }
-    if (this.device && this.device !== device && this.device.removeEventListener) {
-      this.device.removeEventListener('gattserverdisconnected', this._onDisconnectedBound);
+    if (this.device && this.device !== device) {
+      if (this.device.removeEventListener) {
+        this.device.removeEventListener('gattserverdisconnected', this._onDisconnectedBound);
+      }
+      if (this.device.gatt && this.device.gatt.connected) {
+        try { this.device.gatt.disconnect(); } catch {}
+      }
     }
+    this._userDisconnect = false;
     this.device = device;
     if (device.removeEventListener) {
       device.removeEventListener('gattserverdisconnected', this._onDisconnectedBound);
@@ -313,7 +338,25 @@ export class BTGWBluetooth extends SmpClient {
     device.addEventListener('gattserverdisconnected', this._onDisconnectedBound);
 
     this._setStatus('connecting', 'Negotiating BLE…');
-    this.server = await device.gatt.connect();
+    let server = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        server = await device.gatt.connect();
+        break;
+      } catch (e) {
+        const msg = String((e && e.message) || e || '');
+        const transient = e?.name === 'NetworkError'
+          || /NetworkError|Connection attempt failed|GATT operation failed|in progress|disconnected/i.test(msg);
+        if (transient && attempt < 2) {
+          const delay = this._gattConnectRetryDelayMs * (attempt + 1);
+          this._log('sys', `GATT connect attempt ${attempt + 1}/3 failed (${msg}), retrying in ${delay}ms...`);
+          await new Promise((r) => setTimeout(r, delay));
+          continue;
+        }
+        throw e;
+      }
+    }
+    this.server = server;
     this.hasNus = false;
     this.hasSmp = false;
     this.nusSvc = null;
@@ -323,8 +366,8 @@ export class BTGWBluetooth extends SmpClient {
     this.smpChr = null;
 
     this._setStatus('gatt', 'Updating GATT cache…');
-    await this._discoverNus(4);
-    await this._discoverSmp(4);
+    await this._discoverNus(6);
+    await this._discoverSmp(this.hasNus ? 1 : 4);
 
     if (!this.hasNus && this.connected && this.server && typeof this.server.getPrimaryServices === 'function') {
       try {
@@ -349,6 +392,7 @@ export class BTGWBluetooth extends SmpClient {
   }
 
   disconnect() {
+    this._userDisconnect = true;
     if (this.device && this.device.gatt && this.device.gatt.connected) {
       this.device.gatt.disconnect();
     }

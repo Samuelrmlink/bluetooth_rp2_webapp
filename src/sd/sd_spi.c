@@ -127,8 +127,10 @@ static bool wait_ready(uint32_t timeout_us) {
         }
         uint64_t dt = sd_port_now_us() - t0;
         if (dt >= timeout_us) { break; }
-        if (dt > SD_SPIN_US || spibus_contended(&dev)) {
+        if (spibus_contended(&dev)) {
             breathe_selected();              /* the other device's turn */
+        } else if (dt > SD_SPIN_US) {
+            sd_port_yield();                 /* uncontended bus: keep CS low while card programs */
         }
     }
     if (timeout_us > st->busy_max_us) { st->busy_max_us = timeout_us; }
@@ -194,7 +196,7 @@ static int rx_block(uint8_t *buf, uint16_t len) {
 static int tx_block(const uint8_t *buf, uint8_t token) {
     if (!wait_ready(SD_BUSY_TIMEOUT_US)) { return SD_ETIMEOUT; }
     xchg(token);
-    if (token == 0xFD) { return SD_OK; }     /* stop-tran: no data */
+    if (token == 0xFD) { xchg(0xFF); return SD_OK; } /* stop-tran + 1 stuff byte */
     if (!block(buf, NULL, 512)) { return SD_EIO; }
     uint16_t crc = sd_crc16(buf, 512);
     uint8_t c[2] = { (uint8_t)(crc >> 8), (uint8_t)crc };
@@ -251,6 +253,7 @@ static bool hw_init(void) {
     if (!b) { return false; }
     if (!spibus_dev_init(&dev, b, CONFIG_SD_SPI_CS, 400000, 0, "sd")) { return false; }
     dev.fill = 0xFF;
+    dev.manual_cs = true;
     return true;
 }
 

@@ -56,9 +56,10 @@ static struct {
     uint16_t xfer_gen;
     uint32_t target_handle;
 
-    /* Device identity captured at start for HW 2.1 vs 2.4 check */
+    /* Device identity captured at start for HW 2.1 vs 2.4 check & status */
     char     dev_model[24];
     char     dev_hw[16];
+    char     dev_serial[32];
     char     path[96];
     char     version[20];
     char     date[20];
@@ -730,6 +731,37 @@ static const char *dfu_state_name(uint8_t st) {
     return "idle";
 }
 
+static const char *dfu_stage_name(uint8_t st) {
+    if (st == KM_DFU_PARSE_FILE)     { return "parsing"; }
+    if (st == KM_DFU_JUMPING)        { return "jumping"; }
+    if (st == KM_DFU_WAIT_BOOT)      { return "waiting_boot"; }
+    if (st == KM_DFU_SETTLE)         { return "settle"; }
+    if (st == KM_DFU_BOOT_CONNECT)   { return "connect"; }
+    if (st == KM_DFU_BOOT_HEAD)      { return "head"; }
+    if (st == KM_DFU_BOOT_ERASE_ARM) { return "erase_arm"; }
+    if (st == KM_DFU_WRITING)        { return "writing"; }
+    if (st == KM_DFU_VERIFYING)      { return "verifying"; }
+    if (st == KM_DFU_REBOOTING)      { return "rebooting"; }
+    if (st == KM_DFU_DONE)           { return "done"; }
+    if (st == KM_DFU_ERROR)          { return "error"; }
+    return "idle";
+}
+
+static void dfu_capture_serial(const km003c_dev_t *dev) {
+    if (!dev) { s_dfu.dev_serial[0] = '\0'; return; }
+    if (dev->serial[0]) {
+        km003c_copy_str(s_dfu.dev_serial, sizeof(s_dfu.dev_serial), dev->serial);
+    } else if (dev->have_hwid) {
+        pex_snprintf(s_dfu.dev_serial, sizeof(s_dfu.dev_serial),
+                     "%02X%02X%02X%02X%02X%02X",
+                     dev->hwid[0], dev->hwid[1], dev->hwid[2],
+                     dev->hwid[3], dev->hwid[4], dev->hwid[5]);
+    } else {
+        pex_snprintf(s_dfu.dev_serial, sizeof(s_dfu.dev_serial), "km003c-%u-%u",
+                     (unsigned)dev->hub_addr, (unsigned)dev->hub_port);
+    }
+}
+
 int km003c_dfu_cmd_start(km003c_dev_t *dev, const char *params_json,
                          char *out_json, size_t out_cap) {
     if (!dev || dev->st == KM_ST_FREE) {
@@ -768,6 +800,7 @@ int km003c_dfu_cmd_start(km003c_dev_t *dev, const char *params_json,
     km003c_copy_str(s_dfu.path, sizeof(s_dfu.path), path);
     km003c_copy_str(s_dfu.dev_model, sizeof(s_dfu.dev_model), dev->model);
     km003c_copy_str(s_dfu.dev_hw, sizeof(s_dfu.dev_hw), dev->hw);
+    dfu_capture_serial(dev);
     s_dfu.err[0] = '\0';
     s_dfu.sent = 0;
     s_dfu.total = 0;
@@ -805,22 +838,27 @@ int km003c_dfu_cmd_status(char *out_json, size_t out_cap) {
     if (pct > 100u) {
         pct = 100u;
     }
+    int active = km003c_dfu_is_busy();
     pex_jw_t w;
     pex_jw_init(&w, out_json, out_cap);
     pex_jw_obj(&w, NULL);
     pex_jw_bool(&w, "ok", 1);
+    pex_jw_bool(&w, "active", active);
+    pex_jw_bool(&w, "running", active);
     pex_jw_str(&w, "state", dfu_state_name(s_dfu.state));
+    pex_jw_str(&w, "stage", dfu_stage_name(s_dfu.state));
     pex_jw_int(&w, "sent", s_dfu.sent);
     pex_jw_int(&w, "total", s_dfu.total);
+    pex_jw_int(&w, "bytes_sent", s_dfu.sent);
+    pex_jw_int(&w, "bytes_total", s_dfu.total);
     pex_jw_int(&w, "pct", pct);
     pex_jw_int(&w, "result", s_dfu.result);
+    pex_jw_str(&w, "serial", s_dfu.dev_serial);
     pex_jw_str(&w, "version", s_dfu.version);
     pex_jw_str(&w, "path", s_dfu.path);
     pex_jw_int(&w, "hub_addr", s_dfu.target_hub);
     pex_jw_int(&w, "hub_port", s_dfu.target_port);
-    if (s_dfu.err[0]) {
-        pex_jw_str(&w, "error", s_dfu.err);
-    }
+    pex_jw_str(&w, "error", s_dfu.err);
     pex_jw_end(&w);
     return pex_jw_finish(&w);
 }
@@ -848,6 +886,7 @@ int km003c_dfu_cmd_boot_app(km003c_dev_t *dev, const char *params_json,
     s_dfu.target_handle = dev->handle;
     s_dfu.target_hub = dev->hub_addr;
     s_dfu.target_port = dev->hub_port;
+    dfu_capture_serial(dev);
     s_dfu.outer_try = 0;
     s_dfu.boot_reset_op = (uint8_t)(stay_dfu ? KM_PKT_RESET : KM_PKT_BOOT_RUN_APP);
     dfu_start_reboot_app(dev);

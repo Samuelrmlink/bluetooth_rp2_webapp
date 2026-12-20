@@ -10,10 +10,12 @@
 import { acquireStyle, releaseStyle } from './styles.js';
 import { UsbMeterStore, WIN_IDS } from './state.js';
 import { UsbMeterHubWindow } from './windows/hub-win.js';
+import { UsbMeterReadoutWindow } from './windows/readout-win.js';
 import { UsbMeterGraphWindow } from './windows/graph-win.js';
 import { UsbMeterPdWindow } from './windows/pd-win.js';
 import { UsbMeterTriggerWindow } from './windows/trigger-win.js';
 import { UsbMeterFlasherWindow } from './windows/flasher-win.js';
+import { LogDialog } from './modals/log-dialog.js';
 
 const instances = new WeakMap();
 
@@ -24,10 +26,12 @@ export function register(app, savedState) {
   acquireStyle();
 
   const store = new UsbMeterStore(app, {
-    createGraph:   (el, st) => new UsbMeterGraphWindow(el, st),
-    createPd:      (el, st) => new UsbMeterPdWindow(el, st),
-    createTrigger: (el, st) => new UsbMeterTriggerWindow(el, st),
-    createFlasher: (el, st) => new UsbMeterFlasherWindow(el, st),
+    createReadout:   (el, st) => new UsbMeterReadoutWindow(el, st),
+    createGraph:     (el, st) => new UsbMeterGraphWindow(el, st),
+    createPd:        (el, st) => new UsbMeterPdWindow(el, st),
+    createTrigger:   (el, st) => new UsbMeterTriggerWindow(el, st),
+    createFlasher:   (el, st) => new UsbMeterFlasherWindow(el, st),
+    createLogDialog: (st) => new LogDialog(st),
   });
   instances.set(app, store);
 

@@ -478,6 +478,9 @@ void le_central_tick(void) {
         gap_connect_cancel();
         s_connecting = false;
         s_connect_retries = 0;
+#if CONFIG_BT_PERIPHERAL
+        bt_adv_refresh();
+#endif
         char ev[72];
         snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":\"timeout\"}", bd_addr_to_str(s_connect_addr));
         printf("bt: connect to %s timed out (15 s, no answer)\n", bd_addr_to_str(s_connect_addr));
@@ -686,7 +689,7 @@ int le_link_slot(const char *addr) {
 /* Defined here rather than beside le_scanning() because it needs links[],
  * which is declared just above. */
 int le_link_count(void) {
-    int n = 0;
+    int n = s_connecting ? 1 : 0;
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) { if (links[i].active) n++; }
 #if CONFIG_BT_PERIPHERAL
     for (size_t i = 0; i < bt_registry_count(); i++) {
@@ -1308,6 +1311,9 @@ static void op_tick(void) {
 void le_on_connect_failed(uint8_t status, const uint8_t *addr) {
     bool was_ours = s_connecting;
     s_connecting = false;
+#if CONFIG_BT_PERIPHERAL
+    bt_adv_refresh();
+#endif
     /* Retry transient pre-link failures (e.g. 0x3E Failed to Be Established)
      * automatically unless cancelled or timed out. */
     if (was_ours &&
@@ -1365,11 +1371,17 @@ void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type
     if (!l) {
         printf("bt: no free link slot; disconnecting %s\n", bd_addr_to_str((uint8_t *)addr));
         gap_disconnect(con_handle);
+#if CONFIG_BT_PERIPHERAL
+        bt_adv_refresh();
+#endif
         return;
     }
     l->active = true;
     l->con_handle = con_handle;
     memcpy(l->addr, addr, BT_ADDR_LEN);
+#if CONFIG_BT_PERIPHERAL
+    bt_adv_refresh();
+#endif
 
     bt_device_t *d = bt_registry_get(addr, BT_TRANSPORT_LE);
     if (d) {
@@ -1474,6 +1486,9 @@ static void le_connect_start_now(const uint8_t *addr, uint8_t addr_type) {
      * lower duty, as a link is then up) once bring-up is over. */
     scan_radio_off();
     s_connecting = true;
+#if CONFIG_BT_PERIPHERAL
+    bt_adv_refresh();
+#endif
     memcpy(s_connect_addr, addr, BT_ADDR_LEN);
     s_connect_addr_type = addr_type;
     s_connect_deadline_ms = now_ms() + 15000;
@@ -1531,6 +1546,9 @@ bool le_disconnect(const uint8_t *addr) {
         s_connecting = false;
         s_connect_retries = 0;
         cancelled = true;
+#if CONFIG_BT_PERIPHERAL
+        bt_adv_refresh();
+#endif
     }
     if (cancelled) {
         char ev[80];

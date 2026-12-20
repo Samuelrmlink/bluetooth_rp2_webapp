@@ -25,8 +25,9 @@ export class UsbMeterGraphWindow {
         <div class="um-bar">
           <select class="um-g-src" aria-label="Meter or capture"></select>
           <button type="button" class="pane-btn um-g-settings-btn" title="Graph channels &amp; axes (Alt+,)">Channels ▾</button>
-          <button type="button" class="pane-btn um-live-btn" aria-pressed="true">Live</button>
+          <button type="button" class="live-btn um-live-btn" aria-pressed="true">Live</button>
           <button type="button" class="pane-btn um-g-reset-wh" title="Reset meter energy counter">Reset Wh</button>
+          <button type="button" class="pane-btn um-g-log-btn" title="Device logging, browser cache &amp; CSV export">Log</button>
           <span class="um-g-win-lbl dim">10s</span>
           <span class="um-spacer"></span>
           <span class="um-g-status dim"></span>
@@ -54,6 +55,7 @@ export class UsbMeterGraphWindow {
     this._locksEl = q('.um-g-locks');
     this._liveBtn = q('.um-live-btn');
     this._resetWhBtn = q('.um-g-reset-wh');
+    this._logBtn = q('.um-g-log-btn');
     this._slider = q('.um-g-slider');
     this._winLbl = q('.um-g-win-lbl');
     this._winVal = q('.um-g-win-val');
@@ -73,6 +75,10 @@ export class UsbMeterGraphWindow {
       },
       onViewChange: (view) => this._onViewChange(view),
     });
+
+    this.chart.histProvider = (a, b, plotPx) => this.store.histChunksForSession(this.store.getSource(), a, b, plotPx);
+    this.chart.bandsProvider = (a, b, plotPx) => this.store.bandsForSession(this.store.getSource(), a, b, plotPx);
+    this.chart.holesProvider = () => this.store.getSource()?.ringHoles || null;
 
     this._wireControls();
     this._unsub = store.subscribe((reason) => {
@@ -103,6 +109,9 @@ export class UsbMeterGraphWindow {
     this._resetWhBtn.addEventListener('click', () => {
       const src = this.store.getSource();
       if (src?.kind === 'meter') this.store.control(src.devId, 'energy_reset').catch(() => {});
+    });
+    this._logBtn.addEventListener('click', () => {
+      this.store.openLogDialog(this.store.getSource());
     });
     this._slider.addEventListener('input', () => {
       this._windowIdx = parseInt(this._slider.value, 10) || 0;
@@ -285,6 +294,16 @@ export class UsbMeterGraphWindow {
     if (!this.chart.dirty) return;
     this.chart.dirty = false;
     this.chart.update(cur.ring, cur.captureT0Us, cur.pdRing, cur.usbRing);
+    if (this.chart.lastView) {
+      const { a, b } = this.chart.lastView;
+      const vw = this.store.viewWindow;
+      if (Math.abs(vw.fromUs - a) > 50_000 || Math.abs(vw.toUs - b) > 50_000) {
+        this.store.setViewWindow(a, b);
+      }
+    }
+    if (cur.kind === 'meter' && cur.ringHoles?.length) {
+      this.store.pumpBackfill(cur.devId);
+    }
   }
 
   dispose() {

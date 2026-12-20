@@ -29,7 +29,7 @@ PEX_WEAK_IMPORT(pex_ui_unregister);
 #define UM_UI_TITLE          "USB Meters"
 #define UM_UI_ENTRY          "js/pexui/usb_meter/index.js"
 
-#define UM_TICK_MS           50u
+#define UM_TICK_MS           20u
 #define UM_UNLOAD_GRACE_MS   3000u
 #define UM_DEFAULT_WD_MS     9000u
 #define UM_MAX_MANIFEST      16u
@@ -37,8 +37,8 @@ PEX_WEAK_IMPORT(pex_ui_unregister);
 #define UM_MAX_HANDLES       16u
 #define UM_LIVE_FRAME_MAX    1400u
 #define UM_QUERY_FRAME_MAX   1200u
-#define UM_LIVE_RAW_CAP      768u   /* <= 768 B -> <= 1024 B b64 -> < 1300 B JSON */
-#define UM_PD_QUEUE_CAP      24u
+#define UM_LIVE_RAW_CAP      METER_LIVE_RAW_CAP
+#define UM_PD_QUEUE_CAP      12u
 #define UM_READOUT_MS        250u   /* ~4 Hz latest-values summary */
 
 /* ---- Driver manifest & hot-plug tracking --------------------------------- */
@@ -95,13 +95,11 @@ typedef struct {
     int64_t        dec_sum[METER_MAX_CHANNELS];
     uint32_t       dec_cnt;
 
-    /* Live packed binary batch (ts_us:u64 + seq:u32 + values[n_ch]:i32) */
-    uint64_t       batch_t0_us;
-    uint32_t       batch_seq;
-    uint16_t       batch_pts;
-    uint16_t       batch_len;
-    uint32_t       last_adc_emit_ms;
-    uint8_t        batch_raw[UM_LIVE_RAW_CAP];
+    /* Live packed binary batch (fmt 1 full or fmt 2 compact delta-ts) */
+    meter_live_batch_t batch;
+    uint32_t           batch_seq;
+    uint32_t           last_adc_emit_ms;
+    uint32_t           live_drops;
 
     /* Live PD emit queue (drained in tick <= 1400 B/frame) */
     meter_pd_event_t pd_q[UM_PD_QUEUE_CAP];
@@ -113,8 +111,8 @@ typedef struct {
 typedef struct {
     uint8_t  active;
     char     serial[32];       /* empty or "*" = all meters */
-    uint16_t max_sps;          /* 1..200 (default 20) */
-    uint16_t batch_hz;         /* 1..20 (default 10) */
+    uint16_t max_sps;          /* 1..1000 (default 1000) */
+    uint16_t batch_hz;         /* 1..50 (default 20) */
     uint8_t  want_pd;
     uint32_t expires_ms;
 } um_sub_t;
@@ -430,6 +428,7 @@ static void driver_check_idle(int drv_idx) {
 
 /* Forward declarations */
 static void coord_dev_unregister(uint32_t dev_id, uint8_t reason);
+static void emit_adc_batch(um_meter_t *m);
 
 static void handle_usb_attach(uint32_t handle, uint16_t vid, uint16_t pid) {
     /* Deduplicate */
@@ -540,35 +539,40 @@ static int sub_matches_meter(const um_meter_t *m) {
 }
 
 /* ---- Live boxcar decimator & batch pusher -------------------------------- */
+static void emit_adc_batch_cb(void *ctx) {
+    emit_adc_batch((um_meter_t *)ctx);
+}
+
 static void live_batch_push(um_meter_t *m, uint64_t ts_us, uint32_t seq, const int32_t *vals) {
-    uint8_t n_ch = m->desc.n_channels;
-    uint16_t pt_sz = (uint16_t)(12u + 4u * (uint16_t)n_ch);
-    if (m->batch_len + pt_sz > UM_LIVE_RAW_CAP) {
-        /* Drop oldest by resetting batch if consumer fell behind */
-        m->batch_len = 0u;
-        m->batch_pts = 0u;
+    uint16_t eff_sps = m->sps;
+    if (s_um.sub.max_sps > 0u && (eff_sps == 0u || s_um.sub.max_sps < eff_sps)) {
+        eff_sps = s_um.sub.max_sps;
     }
-    if (m->batch_pts == 0u) {
-        m->batch_t0_us = ts_us;
-    }
-    uint8_t *p = m->batch_raw + m->batch_len;
-    wr_u64_le(p, ts_us);
-    wr_u32_le(p + 8, seq);
-    p += 12;
-    for (uint8_t c = 0; c < n_ch; c++) {
-        wr_u32_le(p, (uint32_t)vals[c]);
-        p += 4;
-    }
-    m->batch_len = (uint16_t)(m->batch_len + pt_sz);
-    m->batch_pts++;
+    meter_live_batch_push(&m->batch, m->desc.n_channels, eff_sps,
+                          ts_us, seq, vals, emit_adc_batch_cb, m);
 }
 
 static void live_decimator_feed(um_meter_t *m, const meter_sample_t *s) {
     if (!sub_matches_meter(m)) { return; }
-    uint16_t max_sps = s_um.sub.max_sps ? s_um.sub.max_sps : 20u;
-    uint64_t bucket_us = 1000000ull / (uint64_t)max_sps;
+    uint16_t max_sps = s_um.sub.max_sps ? s_um.sub.max_sps : 1000u;
     uint8_t n_ch = m->desc.n_channels;
 
+    /* Fast path: native meter rate <= subscriber max_sps -> zero decimation */
+    if (m->sps > 0u && m->sps <= max_sps) {
+        if (m->dec_cnt > 0u) {
+            int32_t avg[METER_MAX_CHANNELS];
+            for (uint8_t c = 0; c < n_ch; c++) {
+                avg[c] = (int32_t)(m->dec_sum[c] / (int64_t)m->dec_cnt);
+                m->dec_sum[c] = 0;
+            }
+            live_batch_push(m, m->dec_last_ts_us, m->batch_seq++, avg);
+            m->dec_cnt = 0u;
+        }
+        live_batch_push(m, s->ts_us, s->seq, s->values);
+        return;
+    }
+
+    uint64_t bucket_us = 1000000ull / (uint64_t)max_sps;
     if (m->dec_cnt == 0u) {
         m->dec_bucket_t0_us = s->ts_us;
     } else if (s->ts_us >= m->dec_bucket_t0_us + bucket_us) {
@@ -588,17 +592,6 @@ static void live_decimator_feed(um_meter_t *m, const meter_sample_t *s) {
     }
     m->dec_last_ts_us = s->ts_us;
     m->dec_cnt++;
-
-    /* If meter's native rate <= max_sps, flush immediately without extra latency */
-    if (m->sps > 0u && m->sps <= max_sps) {
-        int32_t avg[METER_MAX_CHANNELS];
-        for (uint8_t c = 0; c < n_ch; c++) {
-            avg[c] = (int32_t)(m->dec_sum[c] / (int64_t)m->dec_cnt);
-            m->dec_sum[c] = 0;
-        }
-        live_batch_push(m, s->ts_us, s->seq, avg);
-        m->dec_cnt = 0u;
-    }
 }
 
 /* ---- Exported Coordinator Vtable (meter_coord_api) ----------------------- */
@@ -754,6 +747,7 @@ static void write_meter_schema(pex_jw_t *w, const um_meter_t *m, int full) {
         pex_jw_int(w, "p_max_mw", (int64_t)m->desc.p_max_mw);
         pex_jw_int(w, "energy_nwh", m->energy_nwh);
         pex_jw_int(w, "charge_nah", m->charge_nah);
+        pex_jw_int(w, "live_drops", (int64_t)m->live_drops);
         pex_jw_arr(w, "rates");
         for (uint8_t i = 0; i < m->desc.n_rates && i < METER_MAX_RATES; i++) {
             pex_jw_int(w, NULL, (int64_t)m->desc.rates[i]);
@@ -812,11 +806,13 @@ static void emit_roster(void) {
 }
 
 static void emit_adc_batch(um_meter_t *m) {
-    if (m->batch_pts == 0u || m->batch_len == 0u) { return; }
-    size_t b64_len = meter_log_b64_encode(m->batch_raw, m->batch_len, s_b64_buf, sizeof(s_b64_buf));
+    if (m->batch.pts == 0u || m->batch.len == 0u) { return; }
+    uint8_t fmt = (m->batch.fmt == 2u) ? 2u : 1u;
+    uint32_t stride = (uint32_t)meter_live_batch_stride(fmt, m->desc.n_channels);
+    size_t b64_len = meter_log_b64_encode(m->batch.raw, m->batch.len, s_b64_buf, sizeof(s_b64_buf));
     if (b64_len == 0u) {
-        m->batch_pts = 0u;
-        m->batch_len = 0u;
+        m->live_drops++;
+        meter_live_batch_reset(&m->batch);
         return;
     }
     pex_jw_t w;
@@ -824,20 +820,27 @@ static void emit_adc_batch(um_meter_t *m) {
     pex_jw_obj(&w, NULL);
     pex_jw_str(&w, "serial", m->desc.serial);
     pex_jw_int(&w, "dev_id", (int64_t)m->dev_id);
+    pex_jw_int(&w, "fmt", (int64_t)fmt);
     pex_jw_int(&w, "n_ch", (int64_t)m->desc.n_channels);
-    pex_jw_int(&w, "stride", (int64_t)(12u + 4u * (uint32_t)m->desc.n_channels));
-    pex_jw_int(&w, "t0_us", (int64_t)m->batch_t0_us);
-    pex_jw_int(&w, "n", (int64_t)m->batch_pts);
+    pex_jw_int(&w, "stride", (int64_t)stride);
+    pex_jw_int(&w, "t0_us", (int64_t)m->batch.t0_us);
+    if (fmt == 2u) {
+        pex_jw_int(&w, "seq0", (int64_t)m->batch.seq0);
+    }
+    pex_jw_int(&w, "n", (int64_t)m->batch.pts);
     pex_jw_int(&w, "energy_nwh", m->energy_nwh);
     pex_jw_int(&w, "charge_nah", m->charge_nah);
     pex_jw_str(&w, "b64", s_b64_buf);
     pex_jw_end(&w);
     int len = pex_jw_finish(&w);
     if (len > 0 && (size_t)len <= UM_LIVE_FRAME_MAX) {
-        pex_bus_emit("usb_meter.adc", s_emit_buf);
+        if (pex_bus_emit("usb_meter.adc", s_emit_buf) != PEX_OK) {
+            m->live_drops++;
+        }
+    } else {
+        m->live_drops++;
     }
-    m->batch_pts = 0u;
-    m->batch_len = 0u;
+    meter_live_batch_reset(&m->batch);
     m->last_adc_emit_ms = pex_ms();
 }
 
@@ -1157,7 +1160,7 @@ static void qjob_cb(void *arg, int rc) {
     }
 }
 
-/* ---- Periodic cooperative tick (50 ms) ----------------------------------- */
+/* ---- Periodic cooperative tick (20 ms / 50 Hz) --------------------------- */
 static int um_tick(void *arg) {
     (void)arg;
     if (!s_um.running) { return PEX_TASK_DONE; }
@@ -1191,7 +1194,7 @@ static int um_tick(void *arg) {
     /* 4. Per-meter watchdog + live batch / readout / PD emit */
     uint32_t batch_ms = (s_um.sub.active && s_um.sub.batch_hz > 0u)
                             ? (1000u / (uint32_t)s_um.sub.batch_hz)
-                            : 100u;
+                            : 50u;
     for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
         um_meter_t *m = &s_um.meters[i];
         if (!m->in_use) { continue; }
@@ -1220,9 +1223,10 @@ static int um_tick(void *arg) {
 
         /* Live emits for subscribed clients */
         if (sub_matches_meter(m)) {
-            if (m->batch_pts > 0u &&
+            uint16_t pt_sz = meter_live_batch_stride(m->batch.fmt, m->desc.n_channels);
+            if (m->batch.pts > 0u &&
                 ((now - m->last_adc_emit_ms) >= batch_ms ||
-                 m->batch_len + 40u >= UM_LIVE_RAW_CAP)) {
+                 m->batch.len + pt_sz > UM_LIVE_RAW_CAP)) {
                 emit_adc_batch(m);
             }
             if (m->have_sample && (now - m->last_readout_ms) >= UM_READOUT_MS) {
@@ -1313,11 +1317,45 @@ static int op_status(void *arg, const char *params, char *reply, size_t cap) {
     pex_jw_bool(&w, "auto_log", s_um.logger.cfg.auto_log);
     pex_jw_bool(&w, "ram_only", s_um.logger.cfg.ram_only);
     pex_jw_int(&w, "quota_mb", (int64_t)s_um.logger.cfg.quota_mb);
+    pex_jw_int(&w, "min_free_pct", (int64_t)s_um.logger.cfg.min_free_pct);
     pex_jw_int(&w, "used_bytes", (int64_t)s_um.logger.total_sd_bytes);
     pex_jw_int(&w, "free_bytes", (int64_t)med.sd_free);
     pex_jw_int(&w, "total_bytes", (int64_t)med.sd_total);
     pex_jw_int(&w, "sessions", (int64_t)s_um.logger.n_sessions);
+    pex_jw_bool(&w, "full", s_um.logger.sd_full);
+    pex_jw_int(&w, "drops", (int64_t)s_um.logger.sd_drops);
     pex_jw_end(&w);
+
+    /* Unified logger config & runtime stats */
+    {
+        const char *active_sid = "";
+        uint64_t bytes_written = 0u;
+        uint64_t samples_logged = 0u;
+        for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+            const meter_log_stream_t *st = &s_um.logger.streams[i];
+            if (!st->in_use || st->sd_closing) { continue; }
+            if (!active_sid[0]) { active_sid = st->session_id; }
+            bytes_written += (uint64_t)st->sd_bytes_written + (uint64_t)st->pd_bytes_written;
+            samples_logged += st->total_samples;
+        }
+        pex_jw_obj(&w, "log");
+        pex_jw_bool(&w, "enabled", s_um.logger.cfg.auto_log && !s_um.logger.cfg.ram_only);
+        pex_jw_bool(&w, "auto_log", s_um.logger.cfg.auto_log);
+        pex_jw_bool(&w, "ram_only", s_um.logger.cfg.ram_only);
+        pex_jw_int(&w, "max_mb", (int64_t)s_um.logger.cfg.quota_mb);
+        pex_jw_int(&w, "min_free_pct", (int64_t)s_um.logger.cfg.min_free_pct);
+        pex_jw_int(&w, "flush_ms", (int64_t)s_um.logger.cfg.flush_ms);
+        pex_jw_str(&w, "dir", s_um.logger.cfg.root_dir);
+        pex_jw_bool(&w, "pd_enabled", s_um.logger.cfg.pd_enabled);
+        pex_jw_str(&w, "active_session", active_sid);
+        pex_jw_int(&w, "bytes_written", (int64_t)bytes_written);
+        pex_jw_int(&w, "samples_logged", (int64_t)samples_logged);
+        pex_jw_int(&w, "drops", (int64_t)s_um.logger.sd_drops);
+        pex_jw_int(&w, "quota_drops", (int64_t)s_um.logger.quota_drops);
+        pex_jw_int(&w, "write_errors", (int64_t)s_um.logger.write_errors);
+        pex_jw_bool(&w, "full", s_um.logger.sd_full);
+        pex_jw_end(&w);
+    }
 
     /* USB host & VBUS state */
     pex_jw_obj(&w, "host");
@@ -1338,7 +1376,7 @@ static int op_status(void *arg, const char *params, char *reply, size_t cap) {
 static int op_subscribe(void *arg, const char *params, char *reply, size_t cap) {
     (void)arg;
     char serial[32] = "";
-    int64_t max_sps = 20, batch_hz = 10, ttl_ms = 30000;
+    int64_t max_sps = 1000, batch_hz = 20, ttl_ms = 30000;
     int want_pd = 1;
 
     if (params) {
@@ -1351,7 +1389,7 @@ static int op_subscribe(void *arg, const char *params, char *reply, size_t cap) 
     if (max_sps < 1) { max_sps = 1; }
     if (max_sps > 1000) { max_sps = 1000; }
     if (batch_hz < 1) { batch_hz = 1; }
-    if (batch_hz > 20) { batch_hz = 20; }
+    if (batch_hz > 50) { batch_hz = 50; }
     if (ttl_ms < 0) { ttl_ms = 0; }
     if (ttl_ms > 300000) { ttl_ms = 300000; }
 
@@ -1404,6 +1442,31 @@ static uint32_t map_ctrl_cmd(const char *cmd_str) {
     return 0u;
 }
 
+static int dfu_status_fallback(const char *params, char *reply, size_t cap) {
+    int rc = pex_bus_call("km003c.dfu_status", params ? params : "{}", reply, cap);
+    if (rc > 0 && reply[0] == '{') {
+        return rc;
+    }
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "ok", 1);
+    pex_jw_bool(&w, "active", 0);
+    pex_jw_bool(&w, "running", 0);
+    pex_jw_str(&w, "state", "idle");
+    pex_jw_str(&w, "stage", "idle");
+    pex_jw_int(&w, "pct", 0);
+    pex_jw_int(&w, "sent", 0);
+    pex_jw_int(&w, "total", 0);
+    pex_jw_int(&w, "bytes_sent", 0);
+    pex_jw_int(&w, "bytes_total", 0);
+    pex_jw_str(&w, "error", "");
+    pex_jw_str(&w, "serial", "");
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
 static int op_control(void *arg, const char *params, char *reply, size_t cap) {
     (void)arg;
     char serial[32] = "", cmd_s[24] = "";
@@ -1421,7 +1484,13 @@ static int op_control(void *arg, const char *params, char *reply, size_t cap) {
     if (cmd == 0u) { return reply_err(reply, cap, "bad_cmd", "unknown control cmd"); }
 
     um_meter_t *m = meter_by_serial(serial);
-    if (!m) { return reply_err(reply, cap, "no_meter", "matching meter not found"); }
+    if (!m) {
+        /* During DFU jump/reboot the target meter temporarily detaches from USB */
+        if (cmd == METER_CMD_DFU_STATUS) {
+            return dfu_status_fallback(params, reply, cap);
+        }
+        return reply_err(reply, cap, "no_meter", "matching meter not found");
+    }
     if (!m->ctrl) { return reply_err(reply, cap, "not_supported", "driver has no ctrl handler"); }
 
     reply[0] = '\0';
@@ -1823,23 +1892,62 @@ static int op_log_config(void *arg, const char *params, char *reply, size_t cap)
     if (params) {
         int b = 0;
         int64_t iv = 0;
+        char dir[48] = "";
+        if (pex_json_bool(params, "enabled", &b)) { cfg.auto_log = b ? 1u : 0u; }
         if (pex_json_bool(params, "auto_log", &b)) { cfg.auto_log = b ? 1u : 0u; }
         if (pex_json_bool(params, "ram_only", &b)) { cfg.ram_only = b ? 1u : 0u; }
+        if (pex_json_bool(params, "pd_enabled", &b)) { cfg.pd_enabled = b ? 1u : 0u; }
+        if (pex_json_int(params, "max_mb", &iv) && iv >= 1) { cfg.quota_mb = (uint32_t)iv; }
         if (pex_json_int(params, "quota_mb", &iv) && iv >= 1) { cfg.quota_mb = (uint32_t)iv; }
+        if (pex_json_int(params, "min_free_pct", &iv)) {
+            if (iv < 0) { iv = 0; }
+            if (iv > 50) { iv = 50; }
+            cfg.min_free_pct = (uint8_t)iv;
+        }
         if (pex_json_int(params, "flush_ms", &iv) && iv >= 100) { cfg.flush_ms = (uint16_t)iv; }
+        if (pex_json_str(params, "dir", dir, sizeof(dir)) && dir[0]) {
+            cpy_str(cfg.root_dir, sizeof(cfg.root_dir), dir);
+        }
+        if (pex_json_str(params, "root_dir", dir, sizeof(dir)) && dir[0]) {
+            cpy_str(cfg.root_dir, sizeof(cfg.root_dir), dir);
+        }
         meter_log_set_cfg(&s_um.logger, &cfg);
     }
     pex_jw_t w;
     pex_jw_init(&w, reply, cap);
     pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "enabled", s_um.logger.cfg.auto_log && !s_um.logger.cfg.ram_only);
     pex_jw_bool(&w, "auto_log", s_um.logger.cfg.auto_log);
     pex_jw_bool(&w, "ram_only", s_um.logger.cfg.ram_only);
+    pex_jw_bool(&w, "pd_enabled", s_um.logger.cfg.pd_enabled);
+    pex_jw_int(&w, "max_mb", (int64_t)s_um.logger.cfg.quota_mb);
     pex_jw_int(&w, "quota_mb", (int64_t)s_um.logger.cfg.quota_mb);
+    pex_jw_int(&w, "min_free_pct", (int64_t)s_um.logger.cfg.min_free_pct);
     pex_jw_int(&w, "flush_ms", (int64_t)s_um.logger.cfg.flush_ms);
+    pex_jw_str(&w, "dir", s_um.logger.cfg.root_dir);
     pex_jw_str(&w, "root_dir", s_um.logger.cfg.root_dir);
     pex_jw_end(&w);
     int n = pex_jw_finish(&w);
     return n < 0 ? PEX_ENOSPC : n;
+}
+
+/* 10. usb_meter.dfu_status */
+static int op_dfu_status(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    char serial[32] = "";
+    if (params) {
+        pex_json_str(params, "serial", serial, sizeof(serial));
+    }
+    um_meter_t *m = meter_by_serial(serial);
+    if (m && m->ctrl && (m->desc.caps & METER_CAP_DFU)) {
+        reply[0] = '\0';
+        int rc = m->ctrl(m->ctrl_ctx, m->dev_id, METER_CMD_DFU_STATUS, 0u,
+                         params ? params : "{}", reply, cap);
+        if (rc >= 0 && reply[0] == '{') {
+            return (int)strlen(reply);
+        }
+    }
+    return dfu_status_fallback(params, reply, cap);
 }
 
 /* 10. usb_meter.log_delete */
@@ -1919,6 +2027,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("usb_meter.pd_query",     op_pd_query,     NULL);
         pex_bus_op("usb_meter.log_config",   op_log_config,   NULL);
         pex_bus_op("usb_meter.log_delete",   op_log_delete,   NULL);
+        pex_bus_op("usb_meter.dfu_status",   op_dfu_status,   NULL);
         return PEX_OK;
 
     case PEX_APP_RUN:

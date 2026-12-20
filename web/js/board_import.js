@@ -10,6 +10,7 @@
  * sibling files resolve to blob: URLs, and imported cleanly.
  */
 import { apiUrl, getTargetHost, isBleFs, mimeForPath, readBlob, readText } from './fs.js';
+import { isGz, isGzipBytes, gunzipBytes } from './gz.js';
 
 const blobCache = new Map();       // [cacheScope:]normalized board path -> blob: URL
 const assetBlobCache = new Map();  // [cacheScope:]normalized board path -> blob: URL
@@ -50,18 +51,19 @@ export function isBoardLocalPath(path) {
 }
 
 function resolveHostedCoreSpec(resolvedPath, pack = globalThis.btgwPack) {
-  if (pack?.urls?.[resolvedPath]) return `@btgw/${resolvedPath}`;
+  if (pack?.urls?.[resolvedPath]) return pack.urls[resolvedPath];
   if (pack?.import && !isBoardLocalPath(resolvedPath)) return `@btgw/${resolvedPath}`;
   return new URL(resolvedPath, pageBaseUrl()).href;
 }
 
 // Rewrite ES module import/export specifiers using an async resolver(spec) -> newSpec.
 export async function rewriteModuleSpecifiers(source, resolveSpec) {
-  // Matches:
-  //   import ... from "spec" / export ... from "spec"
-  //   import "spec"
+  // Matches (including minified esbuild output with zero whitespace):
+  //   import{a as b}from"spec" / import*as ns from"spec" / import def,{a}from"spec"
+  //   import"spec"
+  //   export{x}from"spec" / export*from"spec" / export*as ns from"spec"
   //   import("spec")
-  const RE = /(\b(?:import|export)\s+(?:[^'"()]*?\bfrom\s+)?|\bimport\s*\(\s*)(['"])([^'"]+)\2/g;
+  const RE = /((?<![.\w$])import(?:\s*\{[^'"();]*\}\s*\bfrom\s*|\s*\*\s*as\s+[\w$]+\s+\bfrom\s*|\s+[\w$]+(?:\s*,\s*(?:\{[^'"();]*\}\s*|\*\s*as\s+[\w$]+\s+)|\s+)\bfrom\s*|\s*\(\s*|\s*)|(?<![.\w$])export(?:\s*\{[^'"();]*\}|\s*\*(?:\s*as\s+[\w$]+)?)\s*\bfrom\s*)(['"])([^'"]+)\2/g;
   const matches = [];
   let m;
   while ((m = RE.exec(source)) !== null) {
@@ -112,9 +114,22 @@ export async function boardAssetUrl(path, {
     return withRev(new URL(apiUrl('/' + norm), pageBaseUrl()).href, rev);
   }
 
-  const r = await readBlobFn(norm);
+  let r = await readBlobFn(norm);
+  if (!r.ok && r.status === 404 && !r.gzTried && !isGz(norm)) {
+    const gz = await readBlobFn(`${norm}.gz`);
+    if (gz.ok) r = gz;
+  }
   if (!r.ok) throw new Error(r.error || `could not load ${norm}`);
   let blob = r.blob;
+  if (!isGz(norm)) {
+    const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+    if (isGzipBytes(head)) {
+      try {
+        const plain = await gunzipBytes(new Uint8Array(await blob.arrayBuffer()));
+        blob = new Blob([plain], { type: mimeForPath(norm) });
+      } catch { /* fall back to raw bytes */ }
+    }
+  }
   if (norm.endsWith('.css')) {
     const cssText = await blob.text();
     const rewritten = await rewriteCssUrls(cssText, norm, {
@@ -192,7 +207,11 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
       try { URL.revokeObjectURL(blobCache.get(key)); } catch {}
       blobCache.delete(key);
     }
-    const r = await readTextFn(norm);
+    let r = await readTextFn(norm);
+    if (!r.ok && r.status === 404 && !r.gzTried && !isGz(norm)) {
+      const gz = await readTextFn(`${norm}.gz`);
+      if (gz.ok) r = gz;
+    }
     if (!r.ok) throw new Error(r.error || `could not fetch ${norm} from board`);
 
     const rewritten = await rewriteModuleSpecifiers(r.text, async (spec) => {

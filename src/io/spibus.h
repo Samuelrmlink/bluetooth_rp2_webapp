@@ -67,6 +67,7 @@ typedef struct spidev {
     uint32_t       baud;
     uint8_t        fill;         /* clocked when a segment has no tx (default 0x00) */
     uint8_t        slot;         /* its fairness slot on the bus (0xFF: none) */
+    bool           manual_cs;    /* caller drives CS manually; xfers only assert high on cs_high_mask */
     const char    *name;
 } spidev_t;
 

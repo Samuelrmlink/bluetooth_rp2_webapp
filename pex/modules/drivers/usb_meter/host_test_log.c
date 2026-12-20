@@ -28,6 +28,8 @@ static uint32_t s_now_ms = 1000u;
 static int64_t  s_unix_s = 1750000000LL;
 static int      s_async_mode = 0;
 static size_t   s_max_write_chunk = 4096u; /* test partial writes when < 4096 */
+static uint64_t s_sd_free = 1024ull * 1024ull * 1024ull;
+static uint64_t s_sd_total = 4096ull * 1024ull * 1024ull;
 
 typedef struct {
     int           active;
@@ -60,8 +62,8 @@ static void pump_deferred(void) {
 
 static int host_media(meter_fs_media_t *out) {
     out->sd_ok = 1;
-    out->sd_free = 1024ull * 1024ull * 1024ull;
-    out->sd_total = 4096ull * 1024ull * 1024ull;
+    out->sd_free = s_sd_free;
+    out->sd_total = s_sd_total;
     return 0;
 }
 
@@ -428,18 +430,224 @@ static void test_quota_rotation(const char *root_dir) {
     printf("PASS test_quota_rotation\n");
 }
 
+static void test_min_free_pct_and_async_del_queue(const char *root_dir) {
+    s_async_mode = 1;
+    s_max_write_chunk = 4096u;
+    s_sd_total = 1000ull * 1024ull * 1024ull; /* 1000 MiB */
+    s_sd_free  = 500ull * 1024ull * 1024ull;  /* 50% free initially */
+
+    meter_log_fs_t fs = make_host_fs();
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    assert(lg.cfg.min_free_pct == 10u);
+    assert(lg.cfg.pd_enabled == 1u);
+
+    /* Clamp min_free_pct > 50 -> 50 */
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    cfg.quota_mb = 512u; /* huge quota so only min_free_pct triggers pruning */
+    cfg.min_free_pct = 99u;
+    meter_log_set_cfg(&lg, &cfg);
+    assert(lg.cfg.min_free_pct == 50u);
+
+    cfg.min_free_pct = 10u;
+    meter_log_set_cfg(&lg, &cfg);
+    assert(lg.cfg.min_free_pct == 10u);
+
+    /* Create 3 inactive sessions on disk */
+    meter_desc_t desc = make_km001_desc("77001");
+    char paths[3][128];
+    meter_sample_t smp = { .ts_us = 1000000ull, .seq = 0, .values = {5000000, 100000, 0, 0, 250} };
+    for (int i = 0; i < 3; i++) {
+        s_unix_s = 1750001000LL + i * 100;
+        meter_log_stream_t *s = meter_log_stream_open(&lg, (uint32_t)(20 + i), &desc);
+        assert(s != NULL);
+        snprintf(paths[i], sizeof(paths[i]), "%s", s->mlog_path);
+        meter_log_push_samples(&lg, (uint32_t)(20 + i), &smp, 1u);
+        meter_log_stream_close(&lg, (uint32_t)(20 + i));
+        for (int k = 0; k < 32; k++) { meter_log_poll(&lg); pump_deferred(); }
+    }
+    /* All 3 files exist on disk */
+    struct stat st;
+    for (int i = 0; i < 3; i++) { assert(stat(paths[i], &st) == 0); }
+
+    /* Drop free space to 5% (< 10% min_free_pct) -> must enqueue async pruning of old sessions */
+    s_sd_free = 50ull * 1024ull * 1024ull; /* 5% */
+    lg.sd_free_bytes = s_sd_free;
+    meter_log_enforce_quota(&lg);
+    assert(lg.quota_drops == 3u);
+    /* Drain async deletion queue cooperatively */
+    for (int k = 0; k < 64; k++) { meter_log_poll(&lg); pump_deferred(); }
+    for (int i = 0; i < 3; i++) { assert(stat(paths[i], &st) != 0); }
+    assert(lg.del_q_cnt == 0u);
+    assert(lg.del_pending == 0u);
+    assert(lg.sd_full == 0u); /* 5% > 0.5% floor */
+
+    /* Drop free space below 0.5% with nothing left to prune -> sd_full engages */
+    s_sd_free = 2ull * 1024ull * 1024ull; /* 0.2% */
+    lg.sd_free_bytes = s_sd_free;
+    meter_log_enforce_quota(&lg);
+    assert(lg.sd_full == 1u);
+
+    /* Free space recovers to 11% (within 2% hysteresis band of 10%) -> stays full */
+    s_sd_free = 110ull * 1024ull * 1024ull; /* 11% */
+    lg.sd_free_bytes = s_sd_free;
+    meter_log_enforce_quota(&lg);
+    assert(lg.sd_full == 1u);
+
+    /* Free space recovers to 13% (> 10% + 2% hysteresis) -> sd_full clears */
+    s_sd_free = 130ull * 1024ull * 1024ull; /* 13% */
+    lg.sd_free_bytes = s_sd_free;
+    meter_log_enforce_quota(&lg);
+    assert(lg.sd_full == 0u);
+
+    /* Restore media defaults for any later tests */
+    s_sd_free = 1024ull * 1024ull * 1024ull;
+    s_sd_total = 4096ull * 1024ull * 1024ull;
+    s_async_mode = 0;
+    meter_log_deinit(&lg);
+    printf("PASS test_min_free_pct_and_async_del_queue\n");
+}
+
+typedef struct {
+    meter_live_batch_t batch;
+    uint32_t           frames;
+    uint32_t           total_pts;
+    uint8_t            last_fmt;
+    uint16_t           frame_pts[32];
+    meter_sample_t     decoded[256];
+} v2_capture_t;
+
+static uint16_t rd_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint64_t rd_u64_le(const uint8_t *p) {
+    return (uint64_t)rd_u32_le(p) | ((uint64_t)rd_u32_le(p + 4) << 32);
+}
+
+static void capture_flush_cb(void *ctx) {
+    v2_capture_t *cap = (v2_capture_t *)ctx;
+    meter_live_batch_t *b = &cap->batch;
+    if (b->pts == 0u) { return; }
+    assert(cap->frames < 32u);
+    cap->frame_pts[cap->frames++] = b->pts;
+    cap->last_fmt = b->fmt;
+
+    /* Verify base64 + JSON envelope stays strictly under 1400 B live frame cap */
+    char b64[1100];
+    size_t bl = meter_log_b64_encode(b->raw, b->len, b64, sizeof(b64));
+    assert(bl > 0u);
+    assert(bl + 260u <= 1400u);
+
+    uint16_t stride = meter_live_batch_stride(b->fmt, b->n_ch);
+    assert(b->len == (uint16_t)(b->pts * stride));
+
+    uint64_t ts = b->t0_us;
+    for (uint16_t i = 0; i < b->pts; i++) {
+        assert(cap->total_pts < 256u);
+        meter_sample_t *out = &cap->decoded[cap->total_pts++];
+        memset(out, 0, sizeof(*out));
+        const uint8_t *p = b->raw + (size_t)i * stride;
+        if (b->fmt == 2u) {
+            uint16_t dt = rd_u16_le(p);
+            if (i == 0u) { assert(dt == 0u); }
+            ts += (uint64_t)dt;
+            out->ts_us = ts;
+            out->seq = b->seq0 + i;
+            p += 2;
+        } else {
+            out->ts_us = rd_u64_le(p);
+            out->seq = rd_u32_le(p + 8);
+            p += 12;
+        }
+        for (uint8_t c = 0; c < b->n_ch; c++) {
+            out->values[c] = (int32_t)rd_u32_le(p + (size_t)c * 4u);
+        }
+    }
+    meter_live_batch_reset(b);
+}
+
+static void test_live_batch_v2_zero_drop(void) {
+    v2_capture_t cap;
+    memset(&cap, 0, sizeof(cap));
+
+    /* 1. Push 100 consecutive 1000 SPS 6-channel samples (26 B/pt -> 29 pts/frame) */
+    for (uint32_t i = 0; i < 100u; i++) {
+        int32_t vals[6] = {
+            5000000 + (int32_t)i * 100,
+            1000000 + (int32_t)i * 10,
+            600000, 600000, 1200000, 0
+        };
+        meter_live_batch_push(&cap.batch, 6u, 1000u,
+                              1000000ull + (uint64_t)i * 1000ull, i, vals,
+                              capture_flush_cb, &cap);
+    }
+    capture_flush_cb(&cap);
+
+    assert(cap.last_fmt == 2u);
+    assert(cap.frames == 4u);
+    assert(cap.frame_pts[0] == 29u);
+    assert(cap.frame_pts[1] == 29u);
+    assert(cap.frame_pts[2] == 29u);
+    assert(cap.frame_pts[3] == 13u);
+    assert(cap.total_pts == 100u);
+    for (uint32_t i = 0; i < 100u; i++) {
+        assert(cap.decoded[i].ts_us == 1000000ull + (uint64_t)i * 1000ull);
+        assert(cap.decoded[i].seq == i);
+        assert(cap.decoded[i].values[0] == 5000000 + (int32_t)i * 100);
+        assert(cap.decoded[i].values[1] == 1000000 + (int32_t)i * 10);
+    }
+
+    /* 2. Boundary flushes in fmt 2: dt > 65534, seq gap, ts rollback */
+    memset(&cap, 0, sizeof(cap));
+    int32_t v[6] = {5000000, 500000, 0, 0, 0, 0};
+    meter_live_batch_push(&cap.batch, 6u, 50u, 100000ull, 10u, v, capture_flush_cb, &cap);
+    meter_live_batch_push(&cap.batch, 6u, 50u, 120000ull, 11u, v, capture_flush_cb, &cap); /* dt=20000 fits */
+    assert(cap.frames == 0u);
+    meter_live_batch_push(&cap.batch, 6u, 50u, 200000ull, 12u, v, capture_flush_cb, &cap); /* dt=80000 > 65534 -> flush */
+    assert(cap.frames == 1u && cap.frame_pts[0] == 2u);
+    meter_live_batch_push(&cap.batch, 6u, 50u, 220000ull, 15u, v, capture_flush_cb, &cap); /* seq gap 12->15 -> flush */
+    assert(cap.frames == 2u && cap.frame_pts[1] == 1u);
+    meter_live_batch_push(&cap.batch, 6u, 50u, 210000ull, 16u, v, capture_flush_cb, &cap); /* ts rollback -> flush */
+    assert(cap.frames == 3u && cap.frame_pts[2] == 1u);
+    capture_flush_cb(&cap);
+    assert(cap.frames == 4u && cap.total_pts == 5u);
+    assert(cap.decoded[2].ts_us == 200000ull && cap.decoded[2].seq == 12u);
+    assert(cap.decoded[3].ts_us == 220000ull && cap.decoded[3].seq == 15u);
+    assert(cap.decoded[4].ts_us == 210000ull && cap.decoded[4].seq == 16u);
+
+    /* 3. Slow rate (<= 10 SPS) selects fmt 1 and never splits on 100 ms dt */
+    memset(&cap, 0, sizeof(cap));
+    for (uint32_t i = 0; i < 10u; i++) {
+        meter_live_batch_push(&cap.batch, 6u, 10u,
+                              5000000ull + (uint64_t)i * 100000ull, i, v,
+                              capture_flush_cb, &cap);
+    }
+    capture_flush_cb(&cap);
+    assert(cap.last_fmt == 1u);
+    assert(cap.frames == 1u && cap.frame_pts[0] == 10u);
+    assert(cap.decoded[9].ts_us == 5900000ull && cap.decoded[9].seq == 9u);
+
+    printf("PASS test_live_batch_v2_zero_drop\n");
+}
+
 int main(void) {
     char tmp_sync[]  = "/tmp/mlog_test_sync_XXXXXX";
     char tmp_async[] = "/tmp/mlog_test_async_XXXXXX";
     char tmp_quota[] = "/tmp/mlog_test_quota_XXXXXX";
+    char tmp_minf[]  = "/tmp/mlog_test_minf_XXXXXX";
     assert(mkdtemp(tmp_sync) != NULL);
     assert(mkdtemp(tmp_async) != NULL);
     assert(mkdtemp(tmp_quota) != NULL);
+    assert(mkdtemp(tmp_minf) != NULL);
 
     test_base64_vectors();
     test_mlog_write_seek_decimate_and_paginate(tmp_sync, 0);
     test_mlog_write_seek_decimate_and_paginate(tmp_async, 1);
     test_quota_rotation(tmp_quota);
+    test_min_free_pct_and_async_del_queue(tmp_minf);
+    test_live_batch_v2_zero_drop();
 
     printf("ALL meter_log host tests PASSED!\n");
     return 0;

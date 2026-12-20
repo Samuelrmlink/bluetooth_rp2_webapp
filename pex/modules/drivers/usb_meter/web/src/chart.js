@@ -1,14 +1,15 @@
 // Schema-driven adaptive multi-subplot uPlot 1.6.32 chart group.
 //
-// Dynamically builds Voltage / Current / Power / Temp / Aux subplots from the
-// active meter's `channels[]` schema (meter_abi.h), links all subplots via
-// uPlot's built-in cursor.sync, wires draggable splitters between subplots,
-// renders PD/USB vertical event markers, and drives pan/wheel/pinch zoom +
-// backlog-stitching callbacks.
+// - Dynamically builds Voltage / Current / Power / Temp / Aux subplots from the
+//   active meter's `channels[]` schema (meter_abi.h)
+// - Uses t0-anchored buildSeries() merging live ring + history cache (live beats history)
+// - Breaks lines cleanly on gaps via withGaps() (NaN -> null)
+// - Renders km003c_rp2_webapp diagonal canvas-pattern coverage bands (`loading…` / `no data`)
+// - Exact original hover tooltip (`Timestamp: h:mm:ss.mmm (83.456 s)`, VBUS, IBUS, Energy)
+// - Linked crosshair, PD/USB markers, drag pan, wheel/pinch zoom, and draggable splitters.
 
 import uPlot from './vendor/uplot.js';
-import { computeXs, fillChannel } from './decimate.js';
-import { ringLowerBound } from './ring.js';
+import { buildSeries, energyAt } from './log/view.js';
 import { AXIS_META, METER_AXIS } from './protocol.js';
 import { makeSplitter, clamp } from './host-deps.js';
 
@@ -23,6 +24,32 @@ export const WINDOW_LABELS = Object.freeze([
   '1m', '2m', '5m', '10m', '15m', '30m',
   '1h', '2h', '3h', '5h', '8h', '12h', '24h',
 ]);
+
+// uPlot breaks a line only at `null`; convert NaN markers in typed arrays to null
+// only when a gap is actually present.
+export function withGaps(ys) {
+  let i = 0;
+  while (i < ys.length && !Number.isNaN(ys[i])) i++;
+  if (i === ys.length) return ys;
+  const out = Array.from(ys);
+  for (; i < out.length; i++) if (Number.isNaN(out[i])) out[i] = null;
+  return out;
+}
+
+// Formats seconds as `h:mm:ss.mmm` (negative prefixed with `−`).
+export function fmtClock(sec) {
+  if (!Number.isFinite(sec)) return '--';
+  const neg = sec < 0;
+  let ms = Math.round(Math.abs(sec) * 1000);
+  const h = Math.floor(ms / 3600000);
+  ms -= h * 3600000;
+  const m = Math.floor(ms / 60000);
+  ms -= m * 60000;
+  const s = Math.floor(ms / 1000);
+  ms -= s * 1000;
+  const p2 = (v) => String(v).padStart(2, '0');
+  return `${neg ? '−' : ''}${h}:${p2(m)}:${p2(s)}.${String(ms).padStart(3, '0')}`;
+}
 
 const AXIS_ORDER = [
   METER_AXIS.VOLT,
@@ -142,21 +169,32 @@ export class AdaptiveChartGroup {
     this.selectedPd = -1;
     this.selectedUsb = -1;
 
+    // Optional history / coverage-band / hole providers set by graph-win.js
+    this.histProvider = null;
+    this.bandsProvider = null;
+    this.holesProvider = null;
+    this.lastView = null;
+
     this._channels = [];
     this._schemaSig = '';
-    this._visibleById = new Map(); // channel id -> bool
-    this._yLockByAxis = new Map(); // axis key -> bool
-    this._subplots = [];           // { group, el, chart, yRange, grow }
+    this._visibleById = new Map();
+    this._yLockByAxis = new Map();
+    this._subplots = [];
     this._splitters = [];
     this._ac = null;
 
     this._ring = null;
     this._pdRing = null;
     this._usbRing = null;
+    this._histChunks = [];
+    this._bands = [];
+    this._bandPatterns = new Map();
     this._captureT0Us = 0;
     this._tNow = 0;
     this._xMin = 0;
     this._xMax = 10;
+    this._viewA = 0;
+    this._viewB = 0;
     this._pdFirstDraw = 0;
     this._pdLastExcl = 0;
     this._lastPointer = null;
@@ -296,7 +334,10 @@ export class AdaptiveChartGroup {
         show: this.isChannelVisible(ch.id),
       });
     }
-    const hooks = { setCursor: [(u) => this._onSetCursor(u)] };
+    const hooks = {
+      setCursor: [(u) => this._onSetCursor(u)],
+      drawClear: [(u) => this._drawBands(u)],
+    };
     if (drawMarkers) hooks.draw = [(u) => this._drawMarkers(u)];
     return {
       width: el.clientWidth || 600,
@@ -317,7 +358,6 @@ export class AdaptiveChartGroup {
       const anyOn = sub.group.channels.some((c) => this.isChannelVisible(c.id));
       sub.el.hidden = !anyOn;
     }
-    // Hide splitter if either adjacent subplot is hidden
     const handles = this._plotArea.querySelectorAll('.um-splitter-vc');
     handles.forEach((h, idx) => {
       const a = this._subplots[idx];
@@ -420,44 +460,75 @@ export class AdaptiveChartGroup {
     this._usbRing = usbRing;
     this._captureT0Us = captureT0Us;
 
-    if (!ring || ring.n === 0 || !this._subplots.length) return;
-    const tNow = ring.tUs[ring.at(ring.n - 1)];
-    this._tNow = tNow;
+    if (!this._subplots.length) return;
+    if ((!ring || ring.n === 0) && !this.histProvider) return;
+    if (ring && ring.n > 0) this._tNow = ring.tUs[ring.at(ring.n - 1)];
+    const tNow = this._tNow;
+    if (this.live && !tNow) return;
 
-    let first = 0;
-    let lastExcl = ring.n;
     if (this.live) {
-      const winUs = this.windowSeconds * 1e6;
-      const tMin = tNow > winUs ? tNow - winUs : 0;
-      first = ring.lowerBound(tMin);
       this._xMax = (tNow - captureT0Us) * 1e-6;
       this._xMin = this._xMax - this.windowSeconds;
-    } else {
-      const viewMinUs = captureT0Us + this._xMin * 1e6;
-      const viewMaxUs = captureT0Us + this._xMax * 1e6;
-      first = Math.max(0, ring.lowerBound(viewMinUs) - 1);
-      lastExcl = Math.min(ring.n, ring.lowerBound(viewMaxUs) + 2);
     }
+
+    const a = captureT0Us + this._xMin * 1e6;
+    const b = captureT0Us + this._xMax * 1e6;
+    this._viewA = a;
+    this._viewB = b;
 
     const plotWidthPx = this._shownWidth() || 600;
-    const plan = computeXs(ring, first, this.live, this.windowSeconds, captureT0Us, tNow, plotWidthPx, lastExcl);
+    this.lastView = { a, b, plotPx: plotWidthPx };
 
-    if (pdRing) {
-      const pdMinUs = this.live ? Math.max(0, tNow - this.windowSeconds * 1e6) : (captureT0Us + this._xMin * 1e6);
-      const pdMaxUs = this.live ? tNow + 1 : (captureT0Us + this._xMax * 1e6 + 1);
-      this._pdFirstDraw = pdRing.lowerBound(pdMinUs);
-      this._pdLastExcl = pdRing.lowerBound(pdMaxUs);
+    const chunks = this.histProvider ? this.histProvider(a, b, plotWidthPx) : [];
+    this._histChunks = chunks;
+    this._bands = this.bandsProvider ? this.bandsProvider(a, b, plotWidthPx) : [];
+    const holes = this.holesProvider ? this.holesProvider() : null;
+
+    const visChIdxs = [];
+    for (const sub of this._subplots) {
+      for (const ch of sub.group.channels) {
+        if (this.isChannelVisible(ch.id)) visChIdxs.push(ch.chIdx);
+      }
     }
 
+    const series = buildSeries({
+      a,
+      b,
+      t0Us: captureT0Us,
+      plotPx: plotWidthPx,
+      channels: visChIdxs,
+      nCh: ring?.nCh ?? this._channels.length,
+      vbusIdx: ring?.vbusIdx ?? 0,
+      ibusIdx: ring?.ibusIdx ?? 1,
+      chunks,
+      ring,
+      breaks: this._bands,
+      holes,
+    });
+
+    if (pdRing) {
+      this._pdFirstDraw = pdRing.lowerBound(a);
+      this._pdLastExcl = pdRing.lowerBound(b + 1);
+    }
+
+    let blank = null;
     for (const sub of this._subplots) {
       if (sub.el.hidden) continue;
-      const data = [plan.xs];
+      const data = [series.xs];
       let lo = Infinity;
       let hi = -Infinity;
       for (const ch of sub.group.channels) {
-        const { ys, lo: clo, hi: chi } = fillChannel(ring, first, ch.chIdx, plan);
+        let ys = series.ysMap.get(ch.chIdx);
+        if (!ys) {
+          if (!blank) blank = new Float64Array(series.xs.length).fill(NaN);
+          ys = blank;
+        } else if (this.isChannelVisible(ch.id)) {
+          ys = withGaps(ys);
+        }
         data.push(ys);
         if (this.isChannelVisible(ch.id)) {
+          const clo = series.loMap.get(ch.chIdx);
+          const chi = series.hiMap.get(ch.chIdx);
           if (clo < lo) lo = clo;
           if (chi > hi) hi = chi;
         }
@@ -469,6 +540,73 @@ export class AdaptiveChartGroup {
       sub.chart.setScale('y', { min: sub.yRange[0], max: sub.yRange[1] });
     }
     this._applyXScales();
+  }
+
+  // --- Coverage bands: diagonal canvas patterns ported from km003c_rp2_webapp
+
+  _bandPattern(ctx, kind, dpr) {
+    const key = `${kind}@${dpr}`;
+    let pat = this._bandPatterns.get(key);
+    if (pat) return pat;
+    const size = Math.round(14 * dpr);
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    if (!g || typeof ctx.createPattern !== 'function') return 'rgba(148,163,184,0.12)';
+    const stripe = (color, offset, width) => {
+      g.strokeStyle = color;
+      g.lineWidth = width;
+      for (const k of [-1, 0, 1]) {
+        g.beginPath();
+        g.moveTo(offset + k * size, size);
+        g.lineTo(offset + (k + 1) * size, 0);
+        g.stroke();
+      }
+    };
+    if (kind === 'loading') {
+      stripe('rgba(239, 68, 68, 0.42)', 0, size * 0.16);
+      stripe('rgba(250, 204, 21, 0.38)', size / 2, size * 0.16);
+    } else {
+      g.fillStyle = 'rgba(148, 163, 184, 0.07)';
+      g.fillRect(0, 0, size, size);
+      stripe('rgba(148, 163, 184, 0.32)', 0, Math.max(1, dpr));
+    }
+    pat = ctx.createPattern(c, 'repeat');
+    this._bandPatterns.set(key, pat);
+    return pat;
+  }
+
+  _drawBands(u) {
+    const bands = this._bands;
+    if (!bands || !bands.length) return;
+    const ctx = u.ctx;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const t0 = this._captureT0Us;
+    const left = u.bbox.left;
+    const right = u.bbox.left + u.bbox.width;
+    const top = u.bbox.top;
+    const height = u.bbox.height;
+    ctx.save();
+    for (const band of bands) {
+      let x0 = u.valToPos((band.from - t0) * 1e-6, 'x', true);
+      let x1 = u.valToPos((band.to - t0) * 1e-6, 'x', true);
+      if (!Number.isFinite(x0) || !Number.isFinite(x1)) continue;
+      x0 = Math.max(left, x0);
+      x1 = Math.min(right, x1);
+      if (x1 - x0 < 1) continue;
+      ctx.fillStyle = this._bandPattern(ctx, band.kind, dpr);
+      ctx.fillRect(x0, top, x1 - x0, height);
+      const label = band.kind === 'loading' ? 'loading…' : 'no data';
+      ctx.font = `${Math.round(11 * dpr)}px system-ui, sans-serif`;
+      const w = typeof ctx.measureText === 'function' ? ctx.measureText(label).width : 48;
+      if (x1 - x0 > w + 12 * dpr) {
+        ctx.fillStyle = band.kind === 'loading' ? 'rgba(254, 240, 138, 0.85)' : 'rgba(203, 213, 225, 0.75)';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(label, (x0 + x1) / 2, top + 4 * dpr);
+      }
+    }
+    ctx.restore();
   }
 
   _drawMarkers(u) {
@@ -510,6 +648,7 @@ export class AdaptiveChartGroup {
       for (let i = 0; i < this._usbRing.n; i++) {
         if (i === this.selectedUsb) continue;
         const e = this._usbRing.get(i);
+        if (e.tUs < this._viewA || e.tUs > this._viewB) continue;
         drawLine((e.tUs - t0) * 1e-6, COLOR_USB);
       }
     }
@@ -686,9 +825,14 @@ export class AdaptiveChartGroup {
     });
   }
 
+  // Hover tooltip matching km003c_rp2_webapp:
+  //   Timestamp: h:mm:ss.mmm (83.456 s)
+  //   VBUS: 5.0000 V
+  //   IBUS: +1.0000 A
+  //   Energy: 0.123 Wh
   _onSetCursor(u) {
     const idx = u.cursor.idx;
-    if (idx == null || !this._ring || this._ring.n === 0) {
+    if (idx == null || (!this._ring || (this._ring.n === 0 && !this._histChunks.length))) {
       if (this._tooltipEl) this._tooltipEl.hidden = true;
       return;
     }
@@ -698,7 +842,7 @@ export class AdaptiveChartGroup {
       return;
     }
     const tSec = xs[idx];
-    const lines = [`<b>t = ${tSec.toFixed(3)} s</b>`];
+    const lines = [`Timestamp: ${fmtClock(tSec)} (${tSec.toFixed(3)} s)`];
 
     let vbus = NaN;
     let ibus = NaN;
@@ -708,33 +852,24 @@ export class AdaptiveChartGroup {
       if (sub.el.hidden) continue;
       sub.group.channels.forEach((ch, sIdx) => {
         if (!this.isChannelVisible(ch.id)) return;
-        const val = sub.chart.data[sIdx + 1]?.[idx];
+        const rawVal = sub.chart.data[sIdx + 1]?.[idx];
+        const val = rawVal === null ? NaN : rawVal;
         if (ch.chIdx === this._ring.vbusIdx) vbus = val;
         if (ch.chIdx === this._ring.ibusIdx) ibus = val;
         if (sub.group.axis === METER_AXIS.POWER) hasPowerShown = true;
         const txt = Number.isFinite(val)
           ? `${sub.group.axis === METER_AXIS.CURR && val >= 0 ? '+' : ''}${val.toFixed(ch.decimals)} ${ch.unit}`
           : '--';
-        lines.push(`<span style="color:${ch.color}">${ch.label}:</span> ${txt}`);
+        lines.push(`${ch.label}: ${txt}`);
       });
     }
     if (!hasPowerShown && Number.isFinite(vbus) && Number.isFinite(ibus)) {
-      lines.push(`<span style="color:#3f95e0">Power:</span> ${(vbus * ibus).toFixed(4)} W`);
+      lines.push(`Power: ${(vbus * ibus).toFixed(4)} W`);
     }
 
-    // Nearest raw sample for cumulative Energy (never bucket-averaged)
     const hoverTUs = this._captureT0Us + tSec * 1e6;
-    const ring = this._ring;
-    let ri = ringLowerBound(ring.n, hoverTUs, (i) => ring.timeAt(i));
-    if (ri >= ring.n) ri = ring.n - 1;
-    else if (ri > 0) {
-      if (Math.abs(ring.timeAt(ri - 1) - hoverTUs) <= Math.abs(ring.timeAt(ri) - hoverTUs)) ri -= 1;
-    }
-    if (ring.n > 0) {
-      const p = ring.at(ri);
-      const energyWh = ring.energyNwh[p] * 1e-9;
-      if (Number.isFinite(energyWh)) lines.push(`Energy: ${energyWh.toFixed(4)} Wh`);
-    }
+    const energyWh = energyAt(hoverTUs, this._ring, this._histChunks) * 1e-9;
+    lines.push(Number.isFinite(energyWh) ? `Energy: ${energyWh.toFixed(3)} Wh` : 'Energy: --');
 
     if (!this._tooltipEl) return;
     this._tooltipEl.hidden = false;

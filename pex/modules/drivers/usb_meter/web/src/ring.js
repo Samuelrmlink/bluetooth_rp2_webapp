@@ -177,6 +177,23 @@ export class SampleRing {
     this.n = 0;
   }
 
+  dropOldest(count) {
+    const k = Math.max(0, Math.min(this.n, count | 0));
+    if (!k) return 0;
+    this.head = (this.head + k) % this.cap;
+    this.n -= k;
+    return k;
+  }
+
+  bytesPerSample() {
+    // tUs(8) + seq(4) + energyNwh(8) + chargeNah(8) + cols(4 * nCh)
+    return 28 + 4 * this.nCh;
+  }
+
+  byteSize() {
+    return this.cap * this.bytesPerSample();
+  }
+
   grow(newCap) {
     if (newCap <= this.cap) return;
     const copyArr = (src) => {

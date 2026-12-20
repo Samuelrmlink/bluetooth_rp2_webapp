@@ -1031,7 +1031,29 @@ static int op_wifi(const char *op, const char *frame, char *dst, size_t cap, con
     return -1;
 }
 
+static void fs_norm_path(char *p);
+
 static int op_fs_stat(const char *frame, char *dst, size_t cap, const char **err) {
+    char one_path[140];
+    if (pex_json_str(frame, "params.path", one_path, sizeof one_path)) {
+        fs_norm_path(one_path);
+        if (!one_path[0]) {
+            snprintf(dst, cap, "{\"path\":\"\",\"exists\":true,\"dir\":true,\"size\":0}");
+            return 0;
+        }
+        if (cfg_hidden(one_path)) {
+            snprintf(dst, cap, "{\"path\":\"%s\",\"exists\":false,\"dir\":false,\"size\":0}", one_path);
+            return 0;
+        }
+        size_t sz = 0;
+        bool is_file = fs_stat(one_path, &sz);
+        bool is_dir = !is_file && fs_is_dir(one_path);
+        bool exists = is_file || is_dir;
+        snprintf(dst, cap, "{\"path\":\"%s\",\"exists\":%s,\"dir\":%s,\"size\":%u}",
+                 one_path, exists ? "true" : "false", is_dir ? "true" : "false",
+                 (unsigned)(is_file ? sz : 0u));
+        return 0;
+    }
     int n = pex_json_len(frame, "params.paths");
     if (n < 0) { *err = "need \"paths\""; return -1; }
     if (n > 32) { *err = "at most 32 paths"; return -1; }
@@ -1526,6 +1548,248 @@ static int op_fs_write(const char *frame, char *dst, size_t cap, const char **er
     return 0;
 }
 
+static void fs_norm_path(char *p) {
+    if (!p) return;
+    char *s = p;
+    while (*s == '/') s++;
+    if (s != p) memmove(p, s, strlen(s) + 1);
+    size_t n = strlen(p);
+    while (n > 0 && p[n - 1] == '/') p[--n] = '\0';
+}
+
+#define ESP_FS_LIST_REPLY_MAX 1400u
+#define ESP_FS_LIST_LOW_WATER 180u
+
+typedef struct {
+    const char *dir;
+    int64_t offset;
+    int64_t max;
+    int64_t total;
+    int64_t added;
+    bool more;
+    bool stopped;
+    size_t len;
+    size_t budget;
+    char *buf;
+} esp_fs_list_acc_t;
+
+static void esp_fs_list_cb(const char *name, bool is_dir, size_t size, void *ctx) {
+    esp_fs_list_acc_t *a = (esp_fs_list_acc_t *)ctx;
+    int64_t idx = a->total++;
+    if (idx < a->offset) return;
+    if (a->stopped || a->added >= a->max) {
+        a->more = true;
+        return;
+    }
+    if (a->len + ESP_FS_LIST_LOW_WATER > a->budget) {
+        a->stopped = true;
+        a->more = true;
+        return;
+    }
+    char esc_name[200];
+    char full[160];
+    char esc_full[280];
+    char ent[540];
+    json_escape(esc_name, sizeof esc_name, name);
+    if (a->dir && a->dir[0]) snprintf(full, sizeof full, "%s/%s", a->dir, name);
+    else snprintf(full, sizeof full, "%s", name);
+    json_escape(esc_full, sizeof esc_full, full);
+    int w = snprintf(ent, sizeof ent,
+                     "{\"name\":\"%s\",\"path\":\"%s\",\"size\":%lu,\"dir\":%s}",
+                     esc_name, esc_full, (unsigned long)(is_dir ? 0u : size),
+                     is_dir ? "true" : "false");
+    if (w <= 0 || (size_t)w >= sizeof ent) {
+        a->stopped = true;
+        a->more = true;
+        return;
+    }
+    size_t need = (size_t)w + (a->added > 0 ? 1u : 0u);
+    if (a->len + need > a->budget) {
+        a->stopped = true;
+        a->more = true;
+        return;
+    }
+    if (a->added > 0) a->buf[a->len++] = ',';
+    memcpy(a->buf + a->len, ent, (size_t)w);
+    a->len += (size_t)w;
+    a->buf[a->len] = '\0';
+    a->added++;
+}
+
+static int op_fs_list(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    char path[140] = "";
+    int64_t offset = 0, max_entries = 64;
+    pex_json_str(frame, "params.path", path, sizeof path);
+    pex_json_int(frame, "params.offset", &offset);
+    pex_json_int(frame, "params.max", &max_entries);
+    fs_norm_path(path);
+    if (offset < 0) offset = 0;
+    if (max_entries <= 0) max_entries = 64;
+    if (max_entries > 256) max_entries = 256;
+    if (cfg_hidden(path)) {
+        *code = "forbidden";
+        *err = "cfg is not served";
+        return -1;
+    }
+    if (strstr(path, "..") || strchr(path, '\\')) {
+        *code = "bad_request";
+        *err = "bad path";
+        return -1;
+    }
+    if (path[0] && !fs_is_dir(path)) {
+        *code = "not_found";
+        *err = "not found";
+        return -1;
+    }
+    char esc_path[280];
+    static char entries_buf[ESP_FS_LIST_REPLY_MAX];
+    json_escape(esc_path, sizeof esc_path, path);
+    size_t max_reply = cap > 1u ? cap - 1u : 0u;
+    if (max_reply > ESP_FS_LIST_REPLY_MAX) max_reply = ESP_FS_LIST_REPLY_MAX;
+    size_t hdr_reserve = 100u + strlen(esc_path);
+    size_t budget = (max_reply > hdr_reserve) ? (max_reply - hdr_reserve) : 0u;
+    if (budget >= sizeof entries_buf) budget = sizeof entries_buf - 1u;
+    entries_buf[0] = '\0';
+
+    esp_fs_list_acc_t acc;
+    memset(&acc, 0, sizeof acc);
+    acc.dir = path;
+    acc.offset = offset;
+    acc.max = max_entries;
+    acc.budget = budget;
+    acc.buf = entries_buf;
+
+    if (fs_list_dir(path, esp_fs_list_cb, &acc) < 0) {
+        *code = "not_found";
+        *err = "not found";
+        return -1;
+    }
+    snprintf(dst, cap,
+             "{\"path\":\"%s\",\"offset\":%lld,\"total\":%lld,\"more\":%s,\"next_offset\":%lld,\"entries\":[%s]}",
+             esc_path, (long long)offset, (long long)acc.total,
+             acc.more ? "true" : "false", (long long)(offset + acc.added), entries_buf);
+    return 0;
+}
+
+static int op_fs_rm(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    char path[140];
+    if (!pex_json_str(frame, "params.path", path, sizeof path)) {
+        *code = "bad_request";
+        *err = "need \"path\"";
+        return -1;
+    }
+    fs_norm_path(path);
+    if (!path[0] || strstr(path, "..") || strchr(path, '\\')) {
+        *code = "bad_request";
+        *err = "bad path";
+        return -1;
+    }
+    if (cfg_hidden(path)) {
+        *code = "forbidden";
+        *err = "cfg is not served";
+        return -1;
+    }
+    if (!fs_stat(path, NULL) && !fs_is_dir(path)) {
+        *code = "not_found";
+        *err = "not found";
+        return -1;
+    }
+    int rc = fs_delete(path);
+    if (rc == -39) {
+        *code = "not_empty";
+        *err = "directory not empty";
+        return -1;
+    }
+    if (rc != 0) {
+        *code = "io";
+        *err = "remove failed";
+        return -1;
+    }
+    char esc[280];
+    json_escape(esc, sizeof esc, path);
+    snprintf(dst, cap, "{\"path\":\"%s\",\"removed\":true}", esc);
+    return 0;
+}
+
+static int op_fs_mkdir(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    char path[140];
+    if (!pex_json_str(frame, "params.path", path, sizeof path)) {
+        *code = "bad_request";
+        *err = "need \"path\"";
+        return -1;
+    }
+    fs_norm_path(path);
+    if (!path[0] || strstr(path, "..") || strchr(path, '\\')) {
+        *code = "bad_request";
+        *err = "bad path";
+        return -1;
+    }
+    if (cfg_hidden(path)) {
+        *code = "forbidden";
+        *err = "cfg is not served";
+        return -1;
+    }
+    if (fs_stat(path, NULL)) {
+        *code = "exists";
+        *err = "file exists at path";
+        return -1;
+    }
+    if (fs_mkdir_p(path) != 0) {
+        *code = "io";
+        *err = "mkdir failed";
+        return -1;
+    }
+    char esc[280];
+    json_escape(esc, sizeof esc, path);
+    snprintf(dst, cap, "{\"path\":\"%s\",\"created\":true}", esc);
+    return 0;
+}
+
+static int op_fs_rename(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    char from[140], to[140];
+    if (!pex_json_str(frame, "params.from", from, sizeof from) ||
+        !pex_json_str(frame, "params.to", to, sizeof to)) {
+        *code = "bad_request";
+        *err = "need \"from\" and \"to\"";
+        return -1;
+    }
+    fs_norm_path(from);
+    fs_norm_path(to);
+    if (!from[0] || !to[0] || strstr(from, "..") || strstr(to, "..") ||
+        strchr(from, '\\') || strchr(to, '\\')) {
+        *code = "bad_request";
+        *err = "bad path";
+        return -1;
+    }
+    if (cfg_hidden(from) || cfg_hidden(to)) {
+        *code = "forbidden";
+        *err = "cfg is not served";
+        return -1;
+    }
+    if (!fs_stat(from, NULL) && !fs_is_dir(from)) {
+        *code = "not_found";
+        *err = "not found";
+        return -1;
+    }
+    int rc = fs_rename(from, to);
+    if (rc == 1) {
+        *code = "exists";
+        *err = "destination exists";
+        return -1;
+    }
+    if (rc < 0) {
+        *code = "io";
+        *err = "rename failed";
+        return -1;
+    }
+    pex_esp_ui_notify_path(to, "rename");
+    char esc_from[280], esc_to[280];
+    json_escape(esc_from, sizeof esc_from, from);
+    json_escape(esc_to, sizeof esc_to, to);
+    snprintf(dst, cap, "{\"from\":\"%s\",\"to\":\"%s\",\"renamed\":true}", esc_from, esc_to);
+    return 0;
+}
+
 static char *result_buf;
 
 /* scan.* as on the RP2350 (src/bt/bt.c): start, stop, and a paged list of
@@ -1770,8 +2034,12 @@ static int dispatch_op(const char *frame, char *dst, size_t cap,
     } else if (ble_web_owns(op)) rc = ble_web_op(op, frame, result, rcap, &err, &code);
     else if (!strcmp(op, "fs.info")) rc = op_fs_info(result, rcap);
     else if (!strcmp(op, "fs.stat")) rc = op_fs_stat(frame, result, rcap, &err);
+    else if (!strcmp(op, "fs.list")) rc = op_fs_list(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "fs.read")) rc = op_fs_read(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "fs.write")) rc = op_fs_write(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.rm")) rc = op_fs_rm(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.mkdir")) rc = op_fs_mkdir(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.rename")) rc = op_fs_rename(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "smp.call")) rc = op_smp_call(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "ota.status")) { img_mgmt_status_json(result, rcap); rc = 0; }
     else if ((rc = pex_bus_dispatch(op, frame, result, rcap, &err)) == PEX_BUS_NO_OP) {

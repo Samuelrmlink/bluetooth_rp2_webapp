@@ -113,7 +113,7 @@ export function colorRgbToHex(rgb, fallback = '#40cce8') {
 export function defaultChannels(caps = {}) {
   const chs = [
     { id: 'vbus', label: 'VBUS', unit: 'V', axis: METER_AXIS.VOLT, decimals: 4, scale_num: 1, scale_den: 1_000_000, color_rgb: 0xf26647, default_on: 1 },
-    { id: 'ibus', label: 'I',    unit: 'A', axis: METER_AXIS.CURR, decimals: 4, scale_num: 1, scale_den: 1_000_000, color_rgb: 0x40cce8, default_on: 1 },
+    { id: 'ibus', label: 'IBUS', unit: 'A', axis: METER_AXIS.CURR, decimals: 4, scale_num: 1, scale_den: 1_000_000, color_rgb: 0x40cce8, default_on: 1 },
   ];
   if (caps.dpdm !== false) {
     chs.push(
@@ -213,6 +213,7 @@ export function normalizeMeter(raw) {
     pdOn: !!(m.pd_on ?? m.pdOn ?? caps.pd),
     energyNwh: Number(m.energy_nwh ?? m.energyNwh ?? 0) || 0,
     chargeNah: Number(m.charge_nah ?? m.chargeNah ?? 0) || 0,
+    liveDrops: Number(m.live_drops ?? m.liveDrops ?? 0) || 0,
     online: m.online !== false,
   };
 }
@@ -230,7 +231,7 @@ export function detectTransport(app) {
 }
 
 export const TRANSPORT_LIMITS = Object.freeze({
-  ws:       { maxSps: 1000, defaultSps: 1000, pushHz: 20, batchMax: 64, fetchOnZoom: false },
+  ws:       { maxSps: 1000, defaultSps: 1000, pushHz: 50, batchMax: 64, fetchOnZoom: false },
   peer_fwd: { maxSps: 100,  defaultSps: 50,   pushHz: 10, batchMax: 32, fetchOnZoom: true },
   serial:   { maxSps: 50,   defaultSps: 20,   pushHz: 10, batchMax: 16, fetchOnZoom: true },
   ble:      { maxSps: 5,    defaultSps: 5,    pushHz: 2,  batchMax: 8,  fetchOnZoom: true },
@@ -287,12 +288,34 @@ export function decodeSampleBatch(msg, channels) {
   if (typeof b64 === 'string' && b64.length > 0) {
     const bytes = decodeBase64Bytes(b64);
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    // Packed record: uint64 ts_us (8) + uint32 seq (4) + int32 values[nCh] (4*nCh)
+    const baseEnergy = Number(msg.energy_nwh ?? msg.energyNwh ?? 0) || 0;
+    const baseCharge = Number(msg.charge_nah ?? msg.chargeNah ?? 0) || 0;
+
+    if (Number(msg.fmt) === 2) {
+      // v2 compact delta record: uint16 dt_us (2) + int32 values[nCh] (4*nCh)
+      const minStride = 2 + nCh * 4;
+      const stride = Number(msg.stride) >= minStride ? Number(msg.stride) : minStride;
+      const count = Math.floor(bytes.length / stride);
+      let tUs = Number(msg.t0_us ?? msg.t0Us ?? 0) || 0;
+      const seq0 = Number(msg.seq0 ?? 0) >>> 0;
+      for (let i = 0; i < count; i++) {
+        const off = i * stride;
+        const dtUs = dv.getUint16(off, true);
+        tUs += dtUs;
+        const seq = (seq0 + i) >>> 0;
+        const values = new Int32Array(nCh);
+        for (let c = 0; c < nCh; c++) {
+          values[c] = dv.getInt32(off + 2 + c * 4, true);
+        }
+        out.push({ tUs, seq, values, energyNwh: baseEnergy, chargeNah: baseCharge });
+      }
+      return out;
+    }
+
+    // v1 legacy packed record: uint64 ts_us (8) + uint32 seq (4) + int32 values[nCh] (4*nCh)
     const minStride = 12 + nCh * 4;
     const stride = Number(msg.stride) >= minStride ? Number(msg.stride) : minStride;
     const count = Math.floor(bytes.length / stride);
-    const baseEnergy = Number(msg.energy_nwh ?? msg.energyNwh ?? 0) || 0;
-    const baseCharge = Number(msg.charge_nah ?? msg.chargeNah ?? 0) || 0;
     for (let i = 0; i < count; i++) {
       const off = i * stride;
       const lo = dv.getUint32(off, true);
@@ -359,6 +382,28 @@ export function encodeSampleBatch(samples, nCh) {
     }
   }
   return encodeBase64Bytes(bytes);
+}
+
+// Encodes samples into the compact v2 delta batch format (`fmt: 2`).
+export function encodeSampleBatchV2(samples, nCh) {
+  const stride = 2 + nCh * 4;
+  const bytes = new Uint8Array(samples.length * stride);
+  const dv = new DataView(bytes.buffer);
+  const t0Us = samples.length ? Math.max(0, Math.floor(samples[0].tUs)) : 0;
+  const seq0 = samples.length ? ((samples[0].seq ?? 0) >>> 0) : 0;
+  let prevT = t0Us;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const off = i * stride;
+    const t = Math.max(prevT, Math.floor(s.tUs));
+    const dt = i === 0 ? 0 : Math.min(0xffff, Math.max(0, t - prevT));
+    dv.setUint16(off, dt, true);
+    prevT += dt;
+    for (let c = 0; c < nCh; c++) {
+      dv.setInt32(off + 2 + c * 4, (s.values?.[c] ?? 0) | 0, true);
+    }
+  }
+  return { fmt: 2, t0_us: t0Us, seq0, n_ch: nCh, stride, b64: encodeBase64Bytes(bytes) };
 }
 
 const PD_KIND_FROM_NUM = [

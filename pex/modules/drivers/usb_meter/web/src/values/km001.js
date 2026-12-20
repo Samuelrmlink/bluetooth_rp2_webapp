@@ -125,11 +125,19 @@ export const km001Theme = {
     }
 
     const energyNwh = desc?.energyNwh ?? (idx >= 0 ? ring.energyNwh[idx] : 0);
-    this._wh.textContent = desc?.online !== false ? `${(energyNwh * 1e-9).toFixed(4)} Wh` : '-- Wh';
+    const chargeNah = desc?.chargeNah ?? (idx >= 0 ? ring.chargeNah[idx] : 0);
+    if (desc?.online !== false) {
+      const wh = (energyNwh * 1e-9).toFixed(3);
+      const mah = (chargeNah * 1e-6).toFixed(0);
+      this._wh.textContent = chargeNah > 0 ? `${mah}mAh ${wh}Wh` : `${(energyNwh * 1e-9).toFixed(4)} Wh`;
+    } else {
+      this._wh.textContent = '-- Wh';
+    }
 
     const elapsed = idx >= 0 && session?.captureT0Us ? (ring.tUs[idx] - session.captureT0Us) * 1e-6 : 0;
     this._time.textContent = elapsedHMT(elapsed);
-    this._sps.textContent = desc?.sps ? `SPS ${desc.sps}` : 'SPS --';
+    const tempSuffix = tempIdx >= 0 && idx >= 0 ? ` ${ring.valueAt(tempIdx, idx).toFixed(0)}C` : '';
+    this._sps.textContent = (desc?.sps ? `SPS ${desc.sps}` : 'SPS --') + tempSuffix;
 
     const nowUs = idx >= 0 ? ring.tUs[idx] : 0;
     const vFull = desc?.vMax || 50;

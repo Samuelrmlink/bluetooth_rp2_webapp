@@ -69,6 +69,7 @@ bool spibus_port_open(spibus_t *b) {
     gpio_set_function((uint)b->sck, GPIO_FUNC_SPI);
     gpio_set_function((uint)b->mosi, GPIO_FUNC_SPI);
     gpio_set_function((uint)b->miso, GPIO_FUNC_SPI);
+    gpio_pull_up((uint)b->miso);
 
     dma_irqn_set_channel_enabled(SPIBUS_DMA_IRQ, (uint)rx, true);
     if (!irq_installed) {
@@ -105,6 +106,7 @@ void spibus_port_dma_start(spibus_t *b, const uint8_t *tx, uint8_t *rx, uint16_t
     channel_config_set_dreq(&cr, spi_get_dreq(s, false));
     channel_config_set_read_increment(&cr, false);
     channel_config_set_write_increment(&cr, rx != NULL);
+    channel_config_set_high_priority(&cr, true);
     dma_channel_configure((uint)b->dma_rx, &cr, rx ? rx : &b->sink_rx,
                           &spi_get_hw(s)->dr, len, false);
 

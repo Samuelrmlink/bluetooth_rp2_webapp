@@ -12,9 +12,13 @@
  * GATT Service Changed (0x2A05).
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "btstack.h"
+#ifndef BTGW_PERIPH_HOST_TEST
+#include "pico/time.h"
+#endif
 #include "api/topic_mask.h"
 #include "bt/le/gattserver.h"
 #include "bt/registry.h"
@@ -166,6 +170,7 @@ bool gatt_server_require_bond(void) { return false; }
 void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr) {
     (void)con_handle; (void)addr;
 }
+void gatt_server_reset_all_links(void) {}
 void gatt_server_begin(void) {}
 bool gatt_server_add_service(const char *uuid, const char **err) {
     (void)uuid; if (err) { *err = "BLE peripheral disabled"; } return false;
@@ -256,13 +261,25 @@ static gatts_svc_t   s_svcs[GATTS_MAX_SVCS];
 static gatts_chr_t   s_chrs[GATTS_MAX_CHARS];
 static gatts_stage_t s_stage;
 
+#ifndef ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH
+#define ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH 0x2B2Au
+#endif
+
+#ifndef BTGW_PERIPH_HOST_TEST
+static uint32_t gatts_now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
+#else
+extern uint32_t periph_test_now_ms(void);
+static uint32_t gatts_now_ms(void) { return periph_test_now_ms(); }
+#endif
+
 static uint16_t s_svc_changed_handle;
+static uint16_t s_db_hash_handle;
+static uint8_t  s_db_hash[16];
 static uint16_t s_gatt_end_handle;
 static uint16_t s_sys_end_handle;
 static uint16_t s_svc_changed_con[GATTS_MAX_LINKS];
 static uint8_t  s_svc_changed_sub[GATTS_MAX_LINKS];
 static bool     s_svc_changed_pending[GATTS_MAX_LINKS];
-static bool     s_svc_changed_connect_sent[GATTS_MAX_LINKS];
 static uint16_t s_svc_changed_start[GATTS_MAX_LINKS];
 static btstack_context_callback_registration_t s_svc_changed_cb[GATTS_MAX_LINKS];
 
@@ -286,14 +303,28 @@ static uint16_t s_ws_rx_len;
 static uint16_t s_ws_rx_lines;
 static hci_con_handle_t s_ws_rx_con;
 static gatts_ws_rx_fn_t s_ws_rx_fn;
+static bool     s_ws_in_rpc;
 
-/* Shared chunked TX notify staging buffer for SMP and BLE-WS (saves 1.6 KB BSS). */
-#define BLE_TX_BUF 2048u
-static uint8_t  s_ble_tx[BLE_TX_BUF];
-static uint16_t s_ble_tx_off;
-static uint16_t s_ble_tx_len;
-static uint16_t s_ble_tx_handle;
-static hci_con_handle_t s_ble_tx_con;
+/* Shared reply-priority circular notify TX FIFO for SMP and BLE-WS.
+ * Each frame in s_tx_q is [u16 con_handle, u16 att_handle, u16 len][len bytes]. */
+#if defined(PICO_RP2040)
+#define BLE_TX_Q_CAP    3072u
+#else
+#define BLE_TX_Q_CAP    6144u
+#endif
+#define BLE_TX_LINE_MAX 4096u
+#define BLE_TX_HDR_SZ   6u
+#define BLE_TX_STALL_MS 4000u
+
+static uint8_t  s_tx_q[BLE_TX_Q_CAP];
+static uint16_t s_tx_q_head;
+static uint16_t s_tx_q_used;
+static bool             s_tx_active;
+static hci_con_handle_t s_tx_cur_con;
+static uint16_t         s_tx_cur_handle;
+static uint16_t         s_tx_cur_len;
+static uint16_t         s_tx_cur_off;
+static uint32_t         s_tx_last_progress_ms;
 static btstack_context_callback_registration_t s_ble_can_send_cb;
 
 #if GATTS_HAS_SMP
@@ -403,17 +434,88 @@ static const uint8_t *addr_for_con(hci_con_handle_t con, uint8_t zero_out[6]) {
     return zero_out;
 }
 
-static void ble_tx_clear(void) {
-    s_ble_tx_off = 0;
-    s_ble_tx_len = 0;
-    s_ble_tx_handle = 0;
+static void tx_q_write(uint16_t pos, const uint8_t *src, uint16_t len) {
+    uint16_t first = (uint16_t)(BLE_TX_Q_CAP - pos);
+    if (first > len) { first = len; }
+    memcpy(s_tx_q + pos, src, first);
+    if (len > first) {
+        memcpy(s_tx_q, src + first, (size_t)(len - first));
+    }
 }
 
-static void ble_tx_pump(hci_con_handle_t con);
+static void tx_q_read(uint16_t pos, uint8_t *dst, uint16_t len) {
+    uint16_t first = (uint16_t)(BLE_TX_Q_CAP - pos);
+    if (first > len) { first = len; }
+    memcpy(dst, s_tx_q + pos, first);
+    if (len > first) {
+        memcpy(dst + first, s_tx_q, (size_t)(len - first));
+    }
+}
+
+static void ble_tx_clear_all(void) {
+    s_tx_q_head = 0;
+    s_tx_q_used = 0;
+    s_tx_active = false;
+    s_tx_cur_con = 0;
+    s_tx_cur_handle = 0;
+    s_tx_cur_len = 0;
+    s_tx_cur_off = 0;
+    s_tx_last_progress_ms = 0;
+}
+
+static void ble_tx_pop_head(void) {
+    uint16_t frame_sz = (uint16_t)(BLE_TX_HDR_SZ + s_tx_cur_len);
+    if (frame_sz >= s_tx_q_used) {
+        s_tx_q_head = 0;
+        s_tx_q_used = 0;
+    } else {
+        s_tx_q_head = (uint16_t)((s_tx_q_head + frame_sz) % BLE_TX_Q_CAP);
+        s_tx_q_used = (uint16_t)(s_tx_q_used - frame_sz);
+    }
+    s_tx_active = false;
+    s_tx_cur_handle = 0;
+    s_tx_cur_len = 0;
+    s_tx_cur_off = 0;
+}
+
+static bool ble_tx_load_next(void) {
+    while (s_tx_q_used >= BLE_TX_HDR_SZ) {
+        uint8_t hdr[BLE_TX_HDR_SZ];
+        tx_q_read(s_tx_q_head, hdr, BLE_TX_HDR_SZ);
+        uint16_t fcon = (uint16_t)(hdr[0] | ((uint16_t)hdr[1] << 8));
+        uint16_t fh   = (uint16_t)(hdr[2] | ((uint16_t)hdr[3] << 8));
+        uint16_t flen = (uint16_t)(hdr[4] | ((uint16_t)hdr[5] << 8));
+        if (flen == 0 || (uint32_t)BLE_TX_HDR_SZ + flen > s_tx_q_used) {
+            ble_tx_clear_all();
+            return false;
+        }
+        s_tx_cur_con    = fcon;
+        s_tx_cur_handle = fh;
+        s_tx_cur_len    = flen;
+        s_tx_cur_off    = 0;
+        if (fh == 0 || (fh == s_ws_tx_handle && !cccd_get(s_ws_con, s_ws_sub, fcon))) {
+            ble_tx_pop_head();
+            continue;
+        }
+        s_tx_active = true;
+        s_tx_last_progress_ms = gatts_now_ms();
+        return true;
+    }
+    s_tx_q_head = 0;
+    s_tx_q_used = 0;
+    s_tx_active = false;
+    return false;
+}
+
+static void ble_tx_pump(void);
+static void ble_tx_schedule(hci_con_handle_t con);
+
 static void ble_can_send_now(void *ctx) {
     (void)ctx;
-    if (s_ble_tx_off < s_ble_tx_len && s_ble_tx_handle) {
-        ble_tx_pump(s_ble_tx_con);
+    if (s_tx_active && s_tx_cur_off < s_tx_cur_len && s_tx_cur_handle) {
+        ble_tx_pump();
+    } else if (!s_tx_active && ble_tx_load_next()) {
+        ble_tx_schedule(s_tx_cur_con);
     }
 }
 
@@ -421,60 +523,159 @@ static void ble_can_send_now(void *ctx) {
  * call att_server_notify() re-entrantly from gatt_client RX / api_emit(). */
 static void ble_tx_schedule(hci_con_handle_t con) {
 #ifdef BTGW_PERIPH_HOST_TEST
-    ble_tx_pump(con);
+    (void)con;
+    ble_tx_pump();
 #else
-    s_ble_tx_con = con;
-    s_ble_can_send_cb.callback = ble_can_send_now;
-    s_ble_can_send_cb.context  = NULL;
-    if (att_server_request_to_send_notification(&s_ble_can_send_cb, con) != 0) {
-        ble_tx_clear();
+    for (;;) {
+        s_ble_can_send_cb.callback = ble_can_send_now;
+        s_ble_can_send_cb.context  = NULL;
+        if (att_server_request_to_send_notification(&s_ble_can_send_cb, con) == 0) {
+            return;
+        }
+        ble_tx_pop_head();
+        if (!ble_tx_load_next()) {
+            return;
+        }
+        con = s_tx_cur_con;
     }
 #endif
 }
 
-static void ble_tx_pump(hci_con_handle_t con) {
-    if (!s_ble_tx_handle || s_ble_tx_off >= s_ble_tx_len) {
-        ble_tx_clear();
+static void ble_tx_drop_con(hci_con_handle_t con) {
+    uint16_t off = 0;
+    while (off + BLE_TX_HDR_SZ <= s_tx_q_used) {
+        uint16_t pos = (uint16_t)((s_tx_q_head + off) % BLE_TX_Q_CAP);
+        uint8_t hdr[BLE_TX_HDR_SZ];
+        tx_q_read(pos, hdr, BLE_TX_HDR_SZ);
+        uint16_t fcon = (uint16_t)(hdr[0] | ((uint16_t)hdr[1] << 8));
+        uint16_t flen = (uint16_t)(hdr[4] | ((uint16_t)hdr[5] << 8));
+        if (fcon == con) {
+            hdr[2] = 0;
+            hdr[3] = 0;
+            tx_q_write(pos, hdr, BLE_TX_HDR_SZ);
+        }
+        if (flen == 0 || (uint32_t)off + BLE_TX_HDR_SZ + flen > s_tx_q_used) { break; }
+        off = (uint16_t)(off + BLE_TX_HDR_SZ + flen);
+    }
+    if (s_tx_active && s_tx_cur_con == con) {
+        ble_tx_pop_head();
+        if (ble_tx_load_next()) {
+            ble_tx_schedule(s_tx_cur_con);
+        }
+    }
+}
+
+static void ble_tx_pump(void) {
+#ifdef BTGW_PERIPH_HOST_TEST
+    while (s_tx_active) {
+        if (!s_tx_cur_handle || s_tx_cur_off >= s_tx_cur_len) {
+            ble_tx_pop_head();
+            if (!ble_tx_load_next()) { return; }
+            continue;
+        }
+        hci_con_handle_t con = s_tx_cur_con;
+        uint16_t mtu = att_server_get_mtu(con);
+        uint16_t chunk = (mtu > 3u) ? (uint16_t)(mtu - 3u) : 20u;
+        if (chunk > 256u) { chunk = 256u; }
+        while (s_tx_cur_off < s_tx_cur_len) {
+            if (!att_server_can_send_packet_now(con)) {
+                s_ble_can_send_cb.callback = ble_can_send_now;
+                s_ble_can_send_cb.context  = NULL;
+                att_server_request_to_send_notification(&s_ble_can_send_cb, con);
+                return;
+            }
+            uint16_t rem = (uint16_t)(s_tx_cur_len - s_tx_cur_off);
+            uint16_t n = (rem > chunk) ? chunk : rem;
+            uint8_t tmp[256];
+            uint16_t data_pos = (uint16_t)((s_tx_q_head + BLE_TX_HDR_SZ + s_tx_cur_off) % BLE_TX_Q_CAP);
+            tx_q_read(data_pos, tmp, n);
+            uint8_t st = att_server_notify(con, s_tx_cur_handle, tmp, n);
+            if (st == BTSTACK_ACL_BUFFERS_FULL) {
+                s_ble_can_send_cb.callback = ble_can_send_now;
+                s_ble_can_send_cb.context  = NULL;
+                att_server_request_to_send_notification(&s_ble_can_send_cb, con);
+                return;
+            }
+            if (st != 0) {
+                ble_tx_pop_head();
+                break;
+            }
+            s_tx_cur_off = (uint16_t)(s_tx_cur_off + n);
+            s_tx_last_progress_ms = gatts_now_ms();
+        }
+        if (s_tx_active && s_tx_cur_off >= s_tx_cur_len) {
+            ble_tx_pop_head();
+        }
+        if (!s_tx_active) {
+            if (!ble_tx_load_next()) { return; }
+        }
+    }
+#else
+    if (!s_tx_active || !s_tx_cur_handle || s_tx_cur_off >= s_tx_cur_len) {
+        if (s_tx_active) { ble_tx_pop_head(); }
+        if (ble_tx_load_next()) { ble_tx_schedule(s_tx_cur_con); }
         return;
     }
+    hci_con_handle_t con = s_tx_cur_con;
     uint16_t mtu = att_server_get_mtu(con);
     uint16_t chunk = (mtu > 3u) ? (uint16_t)(mtu - 3u) : 20u;
-#ifdef BTGW_PERIPH_HOST_TEST
-    while (s_ble_tx_off < s_ble_tx_len) {
-        if (!att_server_can_send_packet_now(con)) {
-            s_ble_tx_con = con;
-            s_ble_can_send_cb.callback = ble_can_send_now;
-            s_ble_can_send_cb.context  = NULL;
-            att_server_request_to_send_notification(&s_ble_can_send_cb, con);
-            return;
-        }
-        uint16_t rem = (uint16_t)(s_ble_tx_len - s_ble_tx_off);
-        uint16_t n = (rem > chunk) ? chunk : rem;
-        uint8_t st = att_server_notify(con, s_ble_tx_handle, s_ble_tx + s_ble_tx_off, n);
-        if (st) {
-            ble_tx_clear();
-            return;
-        }
-        s_ble_tx_off = (uint16_t)(s_ble_tx_off + n);
-    }
-    ble_tx_clear();
-#else
+    if (chunk > 256u) { chunk = 256u; }
     /* BTstack contract: send at most ONE notification per can_send_now callback,
      * then re-request if more chunks remain. */
-    uint16_t rem = (uint16_t)(s_ble_tx_len - s_ble_tx_off);
+    uint16_t rem = (uint16_t)(s_tx_cur_len - s_tx_cur_off);
     uint16_t n = (rem > chunk) ? chunk : rem;
-    uint8_t st = att_server_notify(con, s_ble_tx_handle, s_ble_tx + s_ble_tx_off, n);
-    if (st) {
-        ble_tx_clear();
+    uint8_t tmp[256];
+    uint16_t data_pos = (uint16_t)((s_tx_q_head + BLE_TX_HDR_SZ + s_tx_cur_off) % BLE_TX_Q_CAP);
+    tx_q_read(data_pos, tmp, n);
+    uint8_t st = att_server_notify(con, s_tx_cur_handle, tmp, n);
+    if (st == BTSTACK_ACL_BUFFERS_FULL) {
+        ble_tx_schedule(con);
         return;
     }
-    s_ble_tx_off = (uint16_t)(s_ble_tx_off + n);
-    if (s_ble_tx_off < s_ble_tx_len) {
+    if (st != 0) {
+        ble_tx_pop_head();
+        if (ble_tx_load_next()) { ble_tx_schedule(s_tx_cur_con); }
+        return;
+    }
+    s_tx_cur_off = (uint16_t)(s_tx_cur_off + n);
+    s_tx_last_progress_ms = gatts_now_ms();
+    if (s_tx_cur_off < s_tx_cur_len) {
         ble_tx_schedule(con);
     } else {
-        ble_tx_clear();
+        ble_tx_pop_head();
+        if (ble_tx_load_next()) { ble_tx_schedule(s_tx_cur_con); }
     }
 #endif
+}
+
+static bool ble_tx_enqueue(hci_con_handle_t con, uint16_t handle,
+                           const uint8_t *data, uint16_t len, bool add_nl) {
+    if (!handle || !data || len == 0) { return false; }
+    uint32_t total = (uint32_t)len + (add_nl ? 1u : 0u);
+    if (total > BLE_TX_LINE_MAX) { return false; }
+    uint32_t need = BLE_TX_HDR_SZ + total;
+    if (need > BLE_TX_Q_CAP || (uint32_t)s_tx_q_used + need > BLE_TX_Q_CAP) {
+        return false;
+    }
+    uint16_t tail = (uint16_t)((s_tx_q_head + s_tx_q_used) % BLE_TX_Q_CAP);
+    uint8_t hdr[BLE_TX_HDR_SZ] = {
+        (uint8_t)(con & 0xFFu), (uint8_t)(con >> 8),
+        (uint8_t)(handle & 0xFFu), (uint8_t)(handle >> 8),
+        (uint8_t)(total & 0xFFu), (uint8_t)(total >> 8),
+    };
+    tx_q_write(tail, hdr, BLE_TX_HDR_SZ);
+    uint16_t dpos = (uint16_t)((tail + BLE_TX_HDR_SZ) % BLE_TX_Q_CAP);
+    tx_q_write(dpos, data, len);
+    if (add_nl) {
+        uint8_t nl = '\n';
+        uint16_t npos = (uint16_t)((dpos + len) % BLE_TX_Q_CAP);
+        tx_q_write(npos, &nl, 1u);
+    }
+    s_tx_q_used = (uint16_t)(s_tx_q_used + need);
+    if (!s_tx_active && ble_tx_load_next()) {
+        ble_tx_schedule(s_tx_cur_con);
+    }
+    return true;
 }
 
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
@@ -482,18 +683,16 @@ static void smp_ble_done(void *ctx, const uint8_t *rsp, size_t n) {
     hci_con_handle_t con = (hci_con_handle_t)(uintptr_t)ctx;
     if (!s_smp_inflight_valid || s_smp_inflight_con != con) { return; }
     s_smp_inflight_valid = false;
-    if (!s_smp_val_handle || n == 0 || n > sizeof s_ble_tx || s_ble_tx_len != 0) { return; }
-    memcpy(s_ble_tx, rsp, n);
-    s_ble_tx_con = con;
-    s_ble_tx_handle = s_smp_val_handle;
-    s_ble_tx_off = 0;
-    s_ble_tx_len = (uint16_t)n;
-    ble_tx_schedule(con);
+    if (!s_smp_val_handle || n == 0 || n > BLE_TX_LINE_MAX) { return; }
+    (void)ble_tx_enqueue(con, s_smp_val_handle, rsp, (uint16_t)n, false);
 }
 #endif
 
 static uint16_t att_read_cb(hci_con_handle_t con, uint16_t handle, uint16_t off,
                             uint8_t *buf, uint16_t sz) {
+    if (s_db_hash_handle && handle == s_db_hash_handle) {
+        return att_read_callback_handle_blob(s_db_hash, sizeof s_db_hash, off, buf, sz);
+    }
     if (s_svc_changed_handle && handle == (uint16_t)(s_svc_changed_handle + 1u)) {
         uint8_t m = cccd_get(s_svc_changed_con, s_svc_changed_sub, con);
         uint8_t raw[2] = { m, 0 };
@@ -593,30 +792,12 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
     (void)mode;
     if (s_svc_changed_handle && handle == (uint16_t)(s_svc_changed_handle + 1u)) {
         if (off != 0 || sz < 2) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }
-        uint8_t mode = (uint8_t)(buf[0] & 0x02u);
-        cccd_set(s_svc_changed_con, s_svc_changed_sub, con, mode);
-        /* On each new connection, once the central enables Service Changed (0x2A05)
-         * indications, queue a one-shot indication covering all handles after
-         * GAP/GATT (0x1800/0x1801) so caching stacks like BlueZ always refresh
-         * SMP, NUS, and PEX services against our live GATT DB. */
-        if (mode && s_gatt_end_handle) {
-            for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-                if (s_svc_changed_con[i] == con && s_svc_changed_sub[i]) {
-                    if (!s_svc_changed_connect_sent[i]) {
-                        s_svc_changed_connect_sent[i] = true;
-                        uint16_t sh = (uint16_t)(s_gatt_end_handle + 1u);
-                        if (!s_svc_changed_pending[i] || sh < s_svc_changed_start[i]) {
-                            s_svc_changed_start[i] = sh;
-                        }
-                        s_svc_changed_pending[i] = true;
-                        s_svc_changed_cb[i].callback = svc_changed_can_send_now;
-                        s_svc_changed_cb[i].context  = (void *)(uintptr_t)i;
-                        att_server_request_to_send_indication(&s_svc_changed_cb[i], con);
-                    }
-                    break;
-                }
-            }
-        }
+        uint8_t sc_mode = (uint8_t)(buf[0] & 0x02u);
+        cccd_set(s_svc_changed_con, s_svc_changed_sub, con, sc_mode);
+        /* Do NOT emit an unconditional on-connect Service Changed indication here:
+         * BlueZ / Chrome read GATT Database Hash (0x2B2A) during connect to refresh
+         * caches cleanly without a mid-connect GATT re-discovery race. Service Changed
+         * (0x2A05) is sent strictly on real runtime GATT DB rebuilds. */
         return 0;
     }
     if (s_smp_val_handle && handle == (uint16_t)(s_smp_val_handle + 1u)) {
@@ -699,19 +880,15 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
             s_smp_rx_len = 0;
             s_smp_rx_want = 0;
 #ifdef BTGW_PERIPH_HOST_TEST
-            if (s_ble_tx_len != 0) {
-                return ATT_ERROR_UNLIKELY_ERROR;
-            }
-            size_t n = smp_process(s_smp_rx, flen, s_ble_tx, sizeof s_ble_tx);
-            if (n > 0 && n <= sizeof s_ble_tx) {
-                s_ble_tx_con = con;
-                s_ble_tx_handle = s_smp_val_handle;
-                s_ble_tx_off = 0;
-                s_ble_tx_len = (uint16_t)n;
-                ble_tx_pump(con);
+            static uint8_t smp_rsp[SMP_BUF];
+            size_t n = smp_process(s_smp_rx, flen, smp_rsp, sizeof smp_rsp);
+            if (n > 0 && n <= BLE_TX_LINE_MAX) {
+                if (!ble_tx_enqueue(con, s_smp_val_handle, smp_rsp, (uint16_t)n, false)) {
+                    return ATT_ERROR_UNLIKELY_ERROR;
+                }
             }
 #else
-            if (s_ble_tx_len == 0) {
+            if (!s_tx_active && s_tx_q_used == 0) {
                 s_smp_inflight_con = con;
                 s_smp_inflight_valid = true;
                 if (!smp_submit(s_smp_rx, flen, smp_ble_done, (void *)(uintptr_t)con)) {
@@ -778,7 +955,7 @@ static void svc_changed_can_send_now(void *ctx) {
     int idx = (int)(uintptr_t)ctx;
     if (idx < 0 || idx >= GATTS_MAX_LINKS) { return; }
     if (!s_svc_changed_handle || !s_svc_changed_pending[idx] ||
-        !s_svc_changed_sub[idx] || !s_svc_changed_con[idx]) {
+        !s_svc_changed_sub[idx]) {
         s_svc_changed_pending[idx] = false;
         s_svc_changed_start[idx] = 0;
         return;
@@ -803,7 +980,7 @@ static void svc_changed_can_send_now(void *ctx) {
 static void send_service_changed(uint16_t start_handle) {
     if (!s_svc_changed_handle || !start_handle) { return; }
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (!s_svc_changed_sub[i] || !s_svc_changed_con[i]) { continue; }
+        if (!s_svc_changed_sub[i]) { continue; }
         if (!s_svc_changed_pending[i] || start_handle < s_svc_changed_start[i]) {
             s_svc_changed_start[i] = start_handle;
         }
@@ -834,6 +1011,61 @@ enum {
     REBUILD_NOTIFY_SYS  = 2, /* System SMP/NUS toggled: handles after GAP/GATT changed */
 };
 
+static void db_hash_mix(uint64_t *h0, uint64_t *h1, const uint8_t *data, size_t len) {
+    uint64_t a = *h0;
+    uint64_t b = *h1;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t v = data[i];
+        a ^= v;
+        a *= 1099511628211ULL;
+        b ^= (uint64_t)(v ^ (uint8_t)(i & 0xFFu));
+        b *= 14695981039346656037ULL;
+        b = (b << 13) | (b >> 51);
+    }
+    *h0 = a;
+    *h1 = b;
+}
+
+static void compute_db_hash(void) {
+    uint64_t h0 = 0xcbf29ce484222325ULL;
+    uint64_t h1 = 0x84222325cbf29ce4ULL;
+    const uint8_t *db = att_db_util_get_address();
+    uint16_t db_sz = att_db_util_get_size();
+    if (db_sz > MAX_ATT_DB_SIZE) { db_sz = MAX_ATT_DB_SIZE; }
+    uint8_t meta[4] = {
+        (uint8_t)(db_sz & 0xFFu), (uint8_t)(db_sz >> 8),
+        (uint8_t)(s_smp_enabled ? 1u : 0u), (uint8_t)(s_ws_enabled ? 1u : 0u)
+    };
+    db_hash_mix(&h0, &h1, meta, sizeof meta);
+    if (db && db_sz) {
+        db_hash_mix(&h0, &h1, db, db_sz);
+    }
+    for (int si = 0; si < GATTS_MAX_SVCS; si++) {
+        if (!s_svcs[si].used) { continue; }
+        uint8_t sinfo[18];
+        sinfo[0] = (uint8_t)(s_svcs[si].uuid16 & 0xFFu);
+        sinfo[1] = (uint8_t)(s_svcs[si].uuid16 >> 8);
+        memcpy(sinfo + 2, s_svcs[si].uuid128, 16);
+        db_hash_mix(&h0, &h1, sinfo, sizeof sinfo);
+    }
+    for (int ci = 0; ci < GATTS_MAX_CHARS; ci++) {
+        if (!s_chrs[ci].used) { continue; }
+        uint8_t cinfo[22];
+        cinfo[0] = (uint8_t)(s_chrs[ci].uuid16 & 0xFFu);
+        cinfo[1] = (uint8_t)(s_chrs[ci].uuid16 >> 8);
+        memcpy(cinfo + 2, s_chrs[ci].uuid128, 16);
+        cinfo[18] = (uint8_t)(s_chrs[ci].props & 0xFFu);
+        cinfo[19] = (uint8_t)(s_chrs[ci].props >> 8);
+        cinfo[20] = (uint8_t)(s_chrs[ci].val_handle & 0xFFu);
+        cinfo[21] = (uint8_t)(s_chrs[ci].val_handle >> 8);
+        db_hash_mix(&h0, &h1, cinfo, sizeof cinfo);
+    }
+    for (int i = 0; i < 8; i++) {
+        s_db_hash[i]     = (uint8_t)((h0 >> (i * 8)) & 0xFFu);
+        s_db_hash[8 + i] = (uint8_t)((h1 >> (i * 8)) & 0xFFu);
+    }
+}
+
 static bool rebuild_att_db(uint8_t notify_scope, const char **err) {
     static uint8_t appearance[2] = { 0x00, 0x00 };
     uint16_t prev_sys_end  = s_sys_end_handle;
@@ -852,13 +1084,17 @@ static bool rebuild_att_db(uint8_t notify_scope, const char **err) {
         ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
         appearance, sizeof appearance);
 
-    /* 2. GATT Service (0x1801) with Service Changed (0x2A05) */
+    /* 2. GATT Service (0x1801) with Service Changed (0x2A05) + Database Hash (0x2B2A) */
     att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ATTRIBUTE);
     s_svc_changed_handle = att_db_util_add_characteristic_uuid16(
         ORG_BLUETOOTH_CHARACTERISTIC_GATT_SERVICE_CHANGED,
         ATT_PROPERTY_INDICATE | ATT_PROPERTY_DYNAMIC,
         ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0);
-    s_gatt_end_handle = (uint16_t)(s_svc_changed_handle + 1u);
+    s_db_hash_handle = att_db_util_add_characteristic_uuid16(
+        ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH,
+        ATT_PROPERTY_READ | ATT_PROPERTY_DYNAMIC,
+        ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0);
+    s_gatt_end_handle = s_db_hash_handle ? s_db_hash_handle : (uint16_t)(s_svc_changed_handle + 1u);
     s_sys_end_handle  = s_gatt_end_handle;
 
     /* 3. Optional System MCUmgr SMP OTA Service */
@@ -936,6 +1172,8 @@ static bool rebuild_att_db(uint8_t notify_scope, const char **err) {
         return false;
     }
 
+    compute_db_hash();
+
     att_server_init(att_db_util_get_address(), att_read_cb, att_write_cb);
     if (!s_att_cb_registered) {
         att_server_register_packet_handler(att_packet_handler);
@@ -958,22 +1196,22 @@ void gatt_server_init(const char *name) {
     memset(s_svc_changed_con, 0, sizeof s_svc_changed_con);
     memset(s_svc_changed_sub, 0, sizeof s_svc_changed_sub);
     memset(s_svc_changed_pending, 0, sizeof s_svc_changed_pending);
-    memset(s_svc_changed_connect_sent, 0, sizeof s_svc_changed_connect_sent);
     memset(s_svc_changed_start, 0, sizeof s_svc_changed_start);
     memset(s_smp_con, 0, sizeof s_smp_con);
     memset(s_smp_sub, 0, sizeof s_smp_sub);
     memset(s_ws_con, 0, sizeof s_ws_con);
     memset(s_ws_sub, 0, sizeof s_ws_sub);
     memset(s_ws_topic_mask, 0, sizeof s_ws_topic_mask);
+    s_db_hash_handle = 0;
+    memset(s_db_hash, 0, sizeof s_db_hash);
     s_gatt_end_handle = 0;
     s_sys_end_handle = 0;
     s_smp_enabled = false;
     s_ws_enabled = false;
     s_ws_rx_len = 0;
     s_ws_rx_lines = 0;
-    s_ble_tx_off = 0;
-    s_ble_tx_len = 0;
-    s_ble_tx_handle = 0;
+    s_ws_in_rpc = false;
+    ble_tx_clear_all();
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
     s_smp_inflight_valid = false;
 #endif
@@ -1107,8 +1345,17 @@ bool gatt_server_ws_enabled(void) { return s_ws_enabled; }
 void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn) { s_ws_rx_fn = fn; }
 
 void gatt_server_ws_poll(void) {
+    /* TX stall recovery watchdog (~4 s): never let a stuck link wedge the FIFO. */
+    if (s_tx_active && (uint32_t)(gatts_now_ms() - s_tx_last_progress_ms) >= BLE_TX_STALL_MS) {
+        printf("bt: BLE TX stalled >%ums on con 0x%04x, dropping frame\n",
+               (unsigned)BLE_TX_STALL_MS, (unsigned)s_tx_cur_con);
+        ble_tx_pop_head();
+        if (ble_tx_load_next()) {
+            ble_tx_schedule(s_tx_cur_con);
+        }
+    }
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
-    if (s_smp_rx_ready && !s_smp_inflight_valid && s_ble_tx_len == 0) {
+    if (s_smp_rx_ready && !s_smp_inflight_valid && !s_tx_active && s_tx_q_used == 0) {
         hci_con_handle_t con = s_smp_rx_con;
         uint16_t flen = s_smp_rx_ready_len;
         s_smp_rx_ready = false;
@@ -1121,8 +1368,8 @@ void gatt_server_ws_poll(void) {
     }
 #endif
     for (int i = 0; i < 8 && s_ws_rx_lines > 0 && s_ws_rx_len > 0; i++) {
-        /* Wait until any in-flight BLE notify finishes so RPC replies are never dropped. */
-        if (s_ble_tx_len != 0) { break; }
+        /* Pause dispatch only when TX queue has less than 1536 B free headroom. */
+        if (s_tx_q_used > BLE_TX_Q_CAP - 1536u) { break; }
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
         if (s_smp_inflight_valid || s_smp_rx_ready) { break; }
 #endif
@@ -1140,34 +1387,60 @@ void gatt_server_ws_poll(void) {
         s_ws_rx_len = (uint16_t)rem;
         s_ws_rx_lines--;
         if (s_ws_rx_fn) {
+            s_ws_in_rpc = true;
             s_ws_rx_fn(con, line);
+            s_ws_in_rpc = false;
         }
     }
+}
+
+static bool extract_json_id(const char *line, long *out_id) {
+    const char *p = strstr(line, "\"id\"");
+    if (!p) { return false; }
+    p += 4;
+    while (*p == ' ' || *p == '\t') { p++; }
+    if (*p != ':') { return false; }
+    p++;
+    while (*p == ' ' || *p == '\t') { p++; }
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p) { return false; }
+    *out_id = v;
+    return true;
 }
 
 void gatt_server_ws_send_line(uint16_t con_handle, const char *line) {
     if (!s_ws_tx_handle || !line || !line[0]) { return; }
     if (!cccd_get(s_ws_con, s_ws_sub, con_handle)) { return; }
-    if (s_ble_tx_len != 0) { return; }
     size_t len = strlen(line);
-    if (len + 1u > sizeof s_ble_tx) { return; }
-    memcpy(s_ble_tx, line, len);
-    s_ble_tx[len] = '\n';
-    s_ble_tx_con = con_handle;
-    s_ble_tx_handle = s_ws_tx_handle;
-    s_ble_tx_off = 0;
-    s_ble_tx_len = (uint16_t)(len + 1u);
-    ble_tx_schedule(con_handle);
+    if (len + 1u > BLE_TX_LINE_MAX || len + 1u + BLE_TX_HDR_SZ > BLE_TX_Q_CAP) {
+        char err_line[128];
+        long id = 0;
+        if (extract_json_id(line, &id)) {
+            snprintf(err_line, sizeof err_line,
+                     "{\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"too_large\",\"message\":\"ble reply too large\"}}",
+                     id);
+        } else {
+            snprintf(err_line, sizeof err_line,
+                     "{\"ok\":false,\"error\":{\"code\":\"too_large\",\"message\":\"ble reply too large\"}}");
+        }
+        (void)ble_tx_enqueue(con_handle, s_ws_tx_handle,
+                             (const uint8_t *)err_line, (uint16_t)strlen(err_line), true);
+        return;
+    }
+    (void)ble_tx_enqueue(con_handle, s_ws_tx_handle, (const uint8_t *)line, (uint16_t)len, true);
 }
 
 void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) {
-    /* Yield the shared TX buffer whenever an RPC or GATT SMP request is queued/in-flight. */
-    if (!s_ws_tx_handle || !topic_bit || !line || !line[0] || s_ble_tx_len != 0 || s_ws_rx_lines > 0) { return; }
+    /* Yield the shared TX FIFO whenever any reply/notify is queued, an RPC is
+     * queued or executing, or GATT SMP is active. */
+    if (!s_ws_tx_handle || !topic_bit || !line || !line[0]) { return; }
+    if (s_tx_active || s_tx_q_used != 0 || s_ws_rx_lines > 0 || s_ws_in_rpc) { return; }
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
     if (s_smp_inflight_valid || s_smp_rx_ready || s_smp_rx_len > 0) { return; }
 #endif
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_ws_sub[i] && s_ws_con[i] && (s_ws_topic_mask[i] & topic_bit) != 0) {
+        if (s_ws_sub[i] && (s_ws_topic_mask[i] & topic_bit) != 0) {
             gatt_server_ws_send_line(s_ws_con[i], line);
             return;
         }
@@ -1182,7 +1455,7 @@ uint16_t gatt_server_ws_any_sub_mask(void) {
     if (!s_ws_tx_handle) { return 0; }
     uint16_t m = 0;
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_ws_sub[i] && s_ws_con[i]) {
+        if (s_ws_sub[i]) {
             m |= s_ws_topic_mask[i];
         }
     }
@@ -1529,7 +1802,7 @@ int gatt_server_notify(void *owner, const uint8_t *addr, int chr_id, const void 
 
     int sent = 0, busy = 0;
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (!(c->cccd_mode[i] & 0x01u) || !c->cccd_con[i]) { continue; }
+        if (!(c->cccd_mode[i] & 0x01u)) { continue; }
         hci_con_handle_t con = c->cccd_con[i];
         if (!att_server_can_send_packet_now(con)) { busy++; continue; }
         if (att_server_notify(con, c->val_handle, payload, plen) == 0) { sent++; }
@@ -1589,11 +1862,9 @@ void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr) {
 #endif
 #endif
     if (s_ws_rx_con == con_handle) { s_ws_rx_len = 0; s_ws_rx_lines = 0; }
-    if (s_ble_tx_con == con_handle) { s_ble_tx_off = 0; s_ble_tx_len = 0; s_ble_tx_handle = 0; }
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_svc_changed_con[i] == con_handle) {
+        if (s_svc_changed_sub[i] && s_svc_changed_con[i] == con_handle) {
             s_svc_changed_pending[i] = false;
-            s_svc_changed_connect_sent[i] = false;
             s_svc_changed_start[i] = 0;
         }
     }
@@ -1606,12 +1877,58 @@ void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr) {
         }
         if (ble_ws_on_disconnect_hook) { ble_ws_on_disconnect_hook(con_handle); }
     }
+    ble_tx_drop_con(con_handle);
     for (int i = 0; i < GATTS_MAX_CHARS; i++) {
         gatts_chr_t *c = &s_chrs[i];
         if (!c->used) { continue; }
         if (cccd_get(c->cccd_con, c->cccd_mode, con_handle)) {
             cccd_set(c->cccd_con, c->cccd_mode, con_handle, 0);
             emit_ev(27 /* PEX_BT_LOCAL_SUB */, addr, i, NULL, 0, 0);
+        }
+    }
+}
+
+void gatt_server_reset_all_links(void) {
+    s_rd_valid = false;
+    ble_tx_clear_all();
+    s_ws_rx_len = 0;
+    s_ws_rx_lines = 0;
+    s_ws_rx_con = 0;
+    s_ws_in_rpc = false;
+#if GATTS_HAS_SMP
+    s_smp_rx_len = 0;
+    s_smp_rx_want = 0;
+    s_smp_rx_con = 0;
+#ifndef BTGW_PERIPH_HOST_TEST
+    s_smp_rx_ready = false;
+    s_smp_rx_ready_len = 0;
+    s_smp_inflight_valid = false;
+#endif
+#endif
+    memset(s_svc_changed_con, 0, sizeof s_svc_changed_con);
+    memset(s_svc_changed_sub, 0, sizeof s_svc_changed_sub);
+    memset(s_svc_changed_pending, 0, sizeof s_svc_changed_pending);
+    memset(s_svc_changed_start, 0, sizeof s_svc_changed_start);
+    memset(s_smp_con, 0, sizeof s_smp_con);
+    memset(s_smp_sub, 0, sizeof s_smp_sub);
+    uint16_t ws_drop[GATTS_MAX_LINKS];
+    int n_ws_drop = 0;
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_ws_sub[i]) {
+            ws_drop[n_ws_drop++] = s_ws_con[i];
+        }
+    }
+    memset(s_ws_con, 0, sizeof s_ws_con);
+    memset(s_ws_sub, 0, sizeof s_ws_sub);
+    memset(s_ws_topic_mask, 0, sizeof s_ws_topic_mask);
+    for (int i = 0; i < GATTS_MAX_CHARS; i++) {
+        if (!s_chrs[i].used) { continue; }
+        memset(s_chrs[i].cccd_con, 0, sizeof s_chrs[i].cccd_con);
+        memset(s_chrs[i].cccd_mode, 0, sizeof s_chrs[i].cccd_mode);
+    }
+    if (ble_ws_on_disconnect_hook) {
+        for (int i = 0; i < n_ws_drop; i++) {
+            ble_ws_on_disconnect_hook(ws_drop[i]);
         }
     }
 }

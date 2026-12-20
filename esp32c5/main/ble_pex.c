@@ -618,7 +618,7 @@ static struct {
 } s_smp;
 #endif
 
-#define BLE_WS_RX_BUF 2048
+#define BLE_WS_RX_BUF 3072
 static struct {
     uint16_t conn;
     uint16_t rx_len;

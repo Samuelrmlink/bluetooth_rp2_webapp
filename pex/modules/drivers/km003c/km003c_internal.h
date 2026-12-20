@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 #define KM_MAX_DEVS           4
-#define KM_RX_BUF_CAP         1088u
+#define KM_RX_BUF_CAP         1536u
 #define KM_CTRL_TIMEOUT_MS    2000u
 #define KM_KEEPALIVE_MS       5000u
 #define KM_LIVENESS_MS        9000u
@@ -182,6 +182,7 @@ typedef struct km003c_dev {
     int      auth_level;
     int      settings_rate;
     uint16_t last_seq;
+    uint32_t sample_seq;
     uint32_t seq_gaps;
     int32_t  last_vbus_uv;
     int32_t  last_ibus_ua;
@@ -204,6 +205,7 @@ typedef struct km003c_dev {
     uint64_t bound_us;
     uint64_t last_valid_reply_us;
     uint64_t last_keepalive_us;
+    uint64_t last_poll_us;
     uint64_t last_adc_rx_us;
     uint64_t stream_start_us;
     uint64_t last_soft_us;

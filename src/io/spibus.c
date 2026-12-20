@@ -249,7 +249,10 @@ static bool start_from(spibus_t *b) {
     if (d) {
         b->zero_tx = d->fill;
         if (!b->cs_manual && d->cs >= 0) {
-            spibus_port_gpio_put(d->cs, (b->cs_high_mask >> b->seg_i) & 1u);
+            bool hi = ((b->cs_high_mask >> b->seg_i) & 1u) != 0;
+            if (!d->manual_cs || hi) {
+                spibus_port_gpio_put(d->cs, hi);
+            }
         }
     }
     spibus_port_dma_start(b, s->tx, s->rx, s->len);
@@ -290,7 +293,7 @@ void spibus_dma_done(spibus_t *b) {
     if (!b || !b->busy || b->done) { return; }
     b->seg_i++;
     if (start_from(b)) { return; }
-    if (!b->cs_manual && b->holder && b->holder->cs >= 0) {
+    if (!b->cs_manual && b->holder && !b->holder->manual_cs && b->holder->cs >= 0) {
         spibus_port_gpio_put(b->holder->cs, true);
     }
     b->done = true;

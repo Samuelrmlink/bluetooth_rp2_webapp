@@ -21,6 +21,8 @@
 //    device said no" without matching on prose.
 
 import { isGz, plainName, isGzipBytes, gunzipBytes } from './gz.js';
+import { FILE_RAW } from './xfer/link.js';
+import { readChunks, writeChunks } from './xfer/wsfile.js';
 
 const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 const DEFAULT_HOST = params.get('host') || (typeof location !== 'undefined' ? location.hostname : '') || 'localhost';
@@ -47,6 +49,11 @@ export function isBleFs() {
 export function fsTransport() {
   if (!activeBackend) return 'http';
   return activeBackend.transport || 'ble';
+}
+
+export function fsSupportsSd() {
+  if (!activeBackend) return true;
+  return !!activeBackend.supportsSd;
 }
 
 export function setTargetHost(hostSpec, { viaProxy = false } = {}) {
@@ -82,18 +89,300 @@ function mapSmpFsErr(e) {
   return { ok: false, error: e?.message || String(e), status };
 }
 
+const cleanRel = (p) => String(p || '').replace(/^\/+/, '').replace(/\/+$/, '');
+const isSdPath = (p) => p === SD_ROOT || p.startsWith(SD_ROOT + '/');
+const sdRelPath = (p) => (p.length > SD_ROOT.length ? p.slice(SD_ROOT.length + 1) : '');
+
+async function toBytes(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (typeof data === 'string') return new TextEncoder().encode(data);
+  if (data && typeof data.arrayBuffer === 'function') return new Uint8Array(await data.arrayBuffer());
+  return new Uint8Array(0);
+}
+
+function isWsUnknownOp(e) {
+  return e?.code === 'unknown_op' || e?.code === 'unsupported'
+    || /unknown_op|unknown op/i.test(String(e?.message || ''));
+}
+
+function isWsNotFound(e) {
+  return e?.code === 'not_found' || e?.code === 'enoent' || e?.status === 404
+    || /\bnot[_\s]found\b|\benoent\b/i.test(String(e?.message || ''));
+}
+
+function mapWsFsErr(e) {
+  if (e?.name === 'AbortError' || e?.aborted) return { ok: false, aborted: true, error: 'aborted' };
+  const code = String(e?.code || '').toLowerCase();
+  const msg = e?.message || e?.error || String(e || 'error');
+  if (code === 'disconnected' || /not connected/i.test(msg)) {
+    return { ok: false, error: msg, code: code || 'disconnected', offline: true };
+  }
+  const status = (code === 'not_found' || code === 'enoent') ? 404
+    : (code === 'bad_request' || code === 'invalid' || code === 'einval') ? 400
+    : (code === 'too_large' || code === 'efbig') ? 413
+    : (code === 'no_space' || code === 'enospc') ? 507
+    : (code === 'exists' || code === 'eexist' || code === 'not_empty' || code === 'enotempty') ? 409
+    : (code === 'unknown_op' || code === 'unsupported') ? 501
+    : 500;
+  return { ok: false, error: msg, ...(code ? { code } : {}), status };
+}
+
+export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } = {}) {
+  const via = transport === 'serial' ? 'Serial' : transport === 'ble' ? 'BLE' : 'WS';
+  let fallbackBackend = fallback;
+  const unsupported = new Set();
+  const getFallback = () => (typeof fallbackBackend === 'function' ? fallbackBackend() : fallbackBackend);
+  const callWs = (op, params) => wsApi.call(op, params);
+  const callWsRetryBusy = async (op, params, maxRetries = 40) => {
+    let delay = 25;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await callWs(op, params);
+      } catch (e) {
+        if ((e?.code === 'busy' || /busy/i.test(String(e?.message || ''))) && attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, delay));
+          delay = Math.min(120, Math.round(delay * 1.4));
+          continue;
+        }
+        throw e;
+      }
+    }
+  };
+
+  const backend = {
+    transport,
+    supportsSd: true,
+    setFallback(fb) {
+      fallbackBackend = fb || null;
+    },
+    async list(dir = '') {
+      const clean = cleanRel(dir);
+      const fb = getFallback();
+      if (unsupported.has('fs.list') && fb) return fb.list(dir);
+      try {
+        const rawEntries = [];
+        let offset = 0;
+        for (let guard = 0; guard < 1000; guard++) {
+          const r = await callWsRetryBusy('fs.list', { path: clean, offset, max: 64 });
+          const batch = Array.isArray(r?.entries) ? r.entries : (Array.isArray(r?.files) ? r.files : []);
+          for (const entry of batch) {
+            if (!entry || !entry.name) continue;
+            rawEntries.push({
+              name: entry.name,
+              dir: !!entry.dir,
+              ...(entry.dir ? {} : { size: Number(entry.size) || 0 }),
+              ...(entry.alloc != null ? { alloc: Number(entry.alloc) } : {}),
+              ...(entry.sd ? { sd: true } : {}),
+            });
+          }
+          if (!r?.more) break;
+          const next = Number(r.next_offset);
+          if (Number.isFinite(next) && next > offset) {
+            offset = next;
+          } else if (batch.length > 0) {
+            offset += batch.length;
+          } else {
+            break;
+          }
+        }
+        const sdPath = isSdPath(clean);
+        let files = rawEntries;
+        if (!clean && sdOn) {
+          files = files.filter((f) => f.name !== SD_ROOT).concat([{ name: SD_ROOT, dir: true, sd: true }]);
+        }
+        files.sort((a, b) => (b.dir ? 1 : 0) - (a.dir ? 1 : 0) || a.name.localeCompare(b.name));
+        return { ok: true, files, block: sdPath ? undefined : 4096, sd: sdPath };
+      } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('fs.list');
+          const curFb = getFallback();
+          if (curFb) return curFb.list(dir);
+        }
+        return mapWsFsErr(e);
+      }
+    },
+    async readFileStream(path, { signal, onProgress, raw = false } = {}) {
+      const clean = cleanRel(path);
+      const fb = getFallback();
+      if (unsupported.has('fs.read') && fb) return fb.readFileStream(path, { signal, onProgress, raw });
+      const prog = onProgress ? ({ got, total }) => onProgress({ got, total, raw: got }) : undefined;
+      let fetchedPath = clean;
+      let gzTried = false;
+      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: FILE_RAW });
+      if (!r.ok && r.aborted) return { ok: false, aborted: true, error: 'aborted' };
+      if (!r.ok && isWsUnknownOp(r)) {
+        unsupported.add('fs.read');
+        const curFb = getFallback();
+        if (curFb) return curFb.readFileStream(path, { signal, onProgress, raw });
+        return mapWsFsErr(r);
+      }
+      if (!r.ok && !raw && !isGz(clean) && isWsNotFound(r)) {
+        gzTried = true;
+        fetchedPath = `${clean}.gz`;
+        const r2 = await readChunks(callWs, fetchedPath, { signal, onProgress: prog, raw: FILE_RAW });
+        if (!r2.ok && r2.aborted) return { ok: false, aborted: true, error: 'aborted' };
+        if (r2.ok) r = r2;
+      }
+      if (!r.ok) {
+        const err = mapWsFsErr(r);
+        if (gzTried) err.gzTried = true;
+        return err;
+      }
+      let bytes = r.bytes;
+      const total = bytes.length;
+      let decompressed = false;
+      if (!raw && (r.encoding === 'gzip' || (isGz(fetchedPath) && isGzipBytes(bytes)))) {
+        try {
+          bytes = await gunzipBytes(bytes);
+          decompressed = true;
+        } catch { /* fall back to raw bytes if corrupt */ }
+      }
+      return {
+        ok: true,
+        bytes,
+        total,
+        size: bytes.length,
+        encoding: r.encoding || (decompressed ? 'gzip' : null),
+        decompressed,
+      };
+    },
+    async readText(path) {
+      const r = await backend.readFileStream(path);
+      if (!r.ok) return r;
+      return { ok: true, text: new TextDecoder().decode(r.bytes) };
+    },
+    async readBlob(path) {
+      const r = await backend.readFileStream(path);
+      if (!r.ok) return r;
+      return { ok: true, blob: new Blob([r.bytes], { type: mimeForPath(r.decompressed ? plainName(path) : path) }) };
+    },
+    async write(path, data, { onProgress, signal } = {}) {
+      const clean = cleanRel(path);
+      const fb = getFallback();
+      if (unsupported.has('fs.write') && fb) return fb.write(path, data, { onProgress, signal });
+      const bytes = await toBytes(data);
+      const sdPath = isSdPath(clean);
+      if (!sdPath && bytes.length > FILE_MAX) {
+        return { ok: false, error: `larger than the device's ${FILE_MAX / 1024} KB file limit`, status: 413 };
+      }
+      if (sdPath && !sdRelPath(clean)) {
+        return { ok: false, error: 'that is the card itself', status: 400 };
+      }
+      const r = await writeChunks(callWs, clean, bytes, { signal, onProgress, raw: FILE_RAW });
+      if (!r.ok && r.aborted) return { ok: false, aborted: true, error: 'aborted' };
+      if (!r.ok && isWsUnknownOp(r)) {
+        unsupported.add('fs.write');
+        const curFb = getFallback();
+        if (curFb) return curFb.write(path, data, { onProgress, signal });
+      }
+      if (!r.ok) return mapWsFsErr(r);
+      return { ok: true, bytes: bytes.length, size: bytes.length };
+    },
+    async writeFile(path, data, opts) {
+      return backend.write(path, data, opts);
+    },
+    async writeText(path, text, opts) {
+      return backend.write(path, String(text ?? ''), opts);
+    },
+    async remove(path) {
+      const clean = cleanRel(path);
+      const fb = getFallback();
+      if (unsupported.has('fs.rm') && fb) return fb.remove(path);
+      try {
+        await callWsRetryBusy('fs.rm', { path: clean });
+        return { ok: true, removed: true };
+      } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('fs.rm');
+          const curFb = getFallback();
+          if (curFb) return curFb.remove(path);
+        }
+        return mapWsFsErr(e);
+      }
+    },
+    async rm(path) {
+      return backend.remove(path);
+    },
+    async mkdir(path) {
+      const clean = cleanRel(path);
+      const fb = getFallback();
+      if (unsupported.has('fs.mkdir') && fb) return fb.mkdir(path);
+      try {
+        await callWsRetryBusy('fs.mkdir', { path: clean });
+        return { ok: true, created: true };
+      } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('fs.mkdir');
+          const curFb = getFallback();
+          if (curFb) return curFb.mkdir(path);
+        }
+        return mapWsFsErr(e);
+      }
+    },
+    async rename(from, to) {
+      const f = cleanRel(from);
+      const t = cleanRel(to);
+      const fb = getFallback();
+      if (unsupported.has('fs.rename') && fb) return fb.rename(from, to);
+      if (isSdPath(f) !== isSdPath(t)) {
+        return { ok: false, error: 'moving between the SD card and flash is not supported (download, then upload)', status: 400 };
+      }
+      if (isSdPath(f) && (!sdRelPath(f) || !sdRelPath(t))) {
+        return { ok: false, error: 'the card itself cannot be renamed', status: 400 };
+      }
+      try {
+        await callWsRetryBusy('fs.rename', { from: f, to: t });
+        return { ok: true, renamed: true };
+      } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('fs.rename');
+          const curFb = getFallback();
+          if (curFb) return curFb.rename(from, to);
+        }
+        return mapWsFsErr(e);
+      }
+    },
+    async stat(path) {
+      try {
+        const r = await callWsRetryBusy('fs.stat', { path: cleanRel(path) });
+        return { ok: true, ...r };
+      } catch (e) {
+        return mapWsFsErr(e);
+      }
+    },
+    async info() {
+      try {
+        const r = await callWsRetryBusy('fs.info', {});
+        return { ok: true, ...r };
+      } catch (e) {
+        return mapWsFsErr(e);
+      }
+    },
+    async usage() {
+      return backend.info();
+    },
+    async installPex() {
+      return { ok: false, error: `Direct PEX partition install requires HTTP; upload .pex files into pex/ over ${via} instead`, status: 501 };
+    },
+    async sdStatus() {
+      return { ok: false, error: 'SD status is HTTP-only', status: 501 };
+    },
+    async sdFormat() {
+      return { ok: false, error: 'SD format is HTTP-only', status: 501 };
+    },
+    async sdBench() {
+      return { ok: false, error: 'SD benchmark is HTTP-only', status: 501 };
+    },
+  };
+  return backend;
+}
+
 export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
   const via = transport === 'serial' ? 'Serial' : transport === 'ws' ? 'WS' : 'BLE';
-  const cleanRel = (p) => String(p || '').replace(/^\/+/, '').replace(/\/+$/, '');
-  const toBytes = async (data) => {
-    if (data instanceof Uint8Array) return data;
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    if (typeof data === 'string') return new TextEncoder().encode(data);
-    if (data && typeof data.arrayBuffer === 'function') return new Uint8Array(await data.arrayBuffer());
-    return new Uint8Array(0);
-  };
   return {
     transport,
+    supportsSd: false,
     async list(dir = '') {
       if (isSd(dir)) return { ok: false, error: 'SD card browsing is HTTP-only', status: 501 };
       try {
@@ -105,6 +394,7 @@ export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
     },
     async readFileStream(path, { signal, onProgress, raw = false } = {}) {
       if (isSd(path)) return { ok: false, error: 'SD card reads are HTTP-only', status: 501 };
+      let gzTried = false;
       try {
         const clean = cleanRel(path);
         const fetchOne = async (target) => (
@@ -131,6 +421,7 @@ export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
           // Match HTTP resolve_static(): transparent <path>.gz fallback when the
           // plain asset is stored gzipped on LittleFS (e.g. js/ext/.../index.js.gz).
           if (!raw && !isGz(clean) && e?.smpErr?.group === 8 && e?.smpErr?.rc === 3) {
+            gzTried = true;
             fetchedPath = `${clean}.gz`;
             dl = await fetchOne(fetchedPath);
           } else {
@@ -155,7 +446,9 @@ export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
           decompressed,
         };
       } catch (e) {
-        return mapSmpFsErr(e);
+        const err = mapSmpFsErr(e);
+        if (gzTried) err.gzTried = true;
+        return err;
       }
     },
     async readText(path) {
@@ -386,8 +679,29 @@ async function listNow(dir) {
 // A file's URL (for a link or a drag out of the page).
 export const fileUrl = (path) => apiUrl(fsPath(path));
 
-export const readText = (path) => (activeBackend ? activeBackend.readText(path) : send('GET', fsPath(path), undefined, 'text'));
-export const readBlob = (path) => (activeBackend ? activeBackend.readBlob(path) : send('GET', fsPath(path), undefined, 'blob'));
+export async function readText(path) {
+  if (activeBackend) return activeBackend.readText(path);
+  const r = await send('GET', fsPath(path), undefined, 'text');
+  if (!r.ok && r.status === 404 && !isGz(path)) {
+    const gz = await fetchBody(fsPath(`${path}.gz`));
+    if (gz.ok) return { ok: true, text: new TextDecoder().decode(gz.bytes) };
+    return { ...r, gzTried: true };
+  }
+  return r;
+}
+
+export async function readBlob(path) {
+  if (activeBackend) return activeBackend.readBlob(path);
+  const r = await send('GET', fsPath(path), undefined, 'blob');
+  if (!r.ok && r.status === 404 && !isGz(path)) {
+    const gz = await fetchBody(fsPath(`${path}.gz`));
+    if (gz.ok) {
+      return { ok: true, blob: new Blob([gz.bytes], { type: mimeForPath(plainName(path)) }) };
+    }
+    return { ...r, gzTried: true };
+  }
+  return r;
+}
 
 // A body read as it arrives, so a long open or download can say how far it
 // has got. `got` is capped at Content-Length when the browser has already
@@ -488,7 +802,16 @@ async function fetchBodyNow(url, { method = 'GET', body = undefined, signal, onP
   return { ok: true, bytes, total, size: bytes.length, decompressed };
 }
 
-export const readFileStream = (path, opts) => (activeBackend ? activeBackend.readFileStream(path, opts) : fetchBody(fsPath(path), opts));
+export async function readFileStream(path, opts) {
+  if (activeBackend) return activeBackend.readFileStream(path, opts);
+  const r = await fetchBody(fsPath(path), opts);
+  if (!r.ok && r.status === 404 && !opts?.raw && !opts?.signal?.aborted && !isGz(path)) {
+    const gz = await fetchBody(fsPath(`${path}.gz`), opts);
+    if (gz.ok) return gz;
+    return { ...r, gzTried: true };
+  }
+  return r;
+}
 export async function readTextStream(path, opts) {
   const r = await readFileStream(path, opts);
   if (!r.ok) return r;
@@ -500,8 +823,8 @@ export async function readTextStream(path, opts) {
   return { ...r, text: new TextDecoder().decode(r.bytes) };
 }
 
-export function write(path, data) {
-  if (activeBackend) return activeBackend.write(path, data);
+export function write(path, data, opts) {
+  if (activeBackend) return activeBackend.write(path, data, opts);
   const size = typeof data === 'string' ? new TextEncoder().encode(data).length : (data?.byteLength ?? data?.size ?? 0);
   if (!isSd(path) && size > FILE_MAX) {
     return Promise.resolve({ ok: false, error: `larger than the device's ${FILE_MAX / 1024} KB file limit`, status: 413 });

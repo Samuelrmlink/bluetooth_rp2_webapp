@@ -65,9 +65,11 @@ export const km003cTheme = {
     this._arrow = svgEl('path', { class: 'um-km3-arrow', d: '' });
     svg.appendChild(this._arrow);
 
-    svg.appendChild(svgEl('text', { x: BAND_X + 8, y: 212, class: 'um-km3-foot-label' }, 'Energy'));
-    this._wh = svgEl('text', { x: BAND_X + 8, y: 232, class: 'um-km3-foot-value' }, '-- Wh');
-    svg.appendChild(this._wh);
+    svg.appendChild(svgEl('text', { x: BAND_X + 8, y: 207, class: 'um-km3-foot-label' }, 'Energy'));
+    this._temp = svgEl('text', { x: 138, y: 207, class: 'um-km3-foot-temp' }, '');
+    this._wh = svgEl('text', { x: BAND_X + 8, y: 223, class: 'um-km3-foot-value' }, '-- Wh');
+    this._mah = svgEl('text', { x: BAND_X + 8, y: 236, class: 'um-km3-foot-sub' }, '');
+    svg.append(this._temp, this._wh, this._mah);
 
     this._auxSlots = [];
     let y = 204;
@@ -105,13 +107,23 @@ export const km003cTheme = {
     this._setArrow(amps);
 
     const energyNwh = desc?.energyNwh ?? (idx >= 0 ? ring.energyNwh[idx] : 0);
+    const chargeNah = desc?.chargeNah ?? (idx >= 0 ? ring.chargeNah[idx] : 0);
     this._wh.textContent = desc?.online !== false ? `${(energyNwh * 1e-9).toFixed(4)} Wh` : '-- Wh';
+    this._mah.textContent = desc?.online !== false ? `${(chargeNah * 1e-6).toFixed(1)} mAh` : '';
 
-    // Populate up to 4 aux slots dynamically from non-VBUS/non-IBUS channels
+    // Temperature readout if supported in channels[]
+    const tempIdx = ring ? ring.channelIndex('temp') : -1;
+    if (tempIdx >= 0 && idx >= 0) {
+      this._temp.textContent = `${ring.valueAt(tempIdx, idx).toFixed(1)}°C`;
+    } else {
+      this._temp.textContent = '';
+    }
+
+    // Populate up to 4 aux slots dynamically from non-VBUS/non-IBUS/non-Temp channels
     const channels = ring?.channels || desc?.channels || [];
     const auxChannels = [];
     for (let c = 0; c < channels.length; c++) {
-      if (c === vIdx || c === iIdx) continue;
+      if (c === vIdx || c === iIdx || c === tempIdx) continue;
       auxChannels.push({ ch: channels[c], c });
     }
     for (let s = 0; s < 4; s++) {

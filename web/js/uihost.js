@@ -49,7 +49,7 @@ function entryFolderName(entry) {
   return m ? m[1] : '';
 }
 
-export function startUiHost(app, { call, on, importModule, cacheScope = '' } = {}) {
+export function startUiHost(app, { call, on, importModule, cacheScope = '', autoSync = true } = {}) {
   const ws = app.ws;
   const doCall = call || ((op, params) => ws.call(op, params));
   const doOn = on || ((topic, fn) => ws.on(topic, fn));
@@ -171,6 +171,17 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '' } = {
   }
 
   async function sync(list) {
+    if (disposed) return;
+    if (list === undefined) {
+      try {
+        list = await doCall('ui.list');
+      } catch (e) {
+        if (e?.code === 'unknown_op' || e?.code === 'unsupported') return;
+        app.log?.('!', `pex ui: ${e?.message || e}`);
+        return;
+      }
+      if (disposed) return;
+    }
     const rows = Array.isArray(list?.ui) ? list.ui : [];
     const ids = new Set();
     for (const row of rows) {
@@ -197,16 +208,9 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '' } = {
   sub('ui.added', (d) => { if (!disposed) add(d); });
   sub('ui.removed', (d) => { if (!disposed && d && d.id) remove(d.id); });
   sub('_close', () => { if (!disposed) clearAll(); });
-  sub('_open', async () => {
-    if (disposed) return;
-    try {
-      const list = await doCall('ui.list');
-      if (!disposed) await sync(list);
-    } catch (e) {
-      if (e?.code === 'unknown_op') return;
-      app.log?.('!', `pex ui: ${e?.message || e}`);
-    }
-  });
+  if (autoSync) {
+    sub('_open', () => sync());
+  }
 
   function dispose() {
     if (disposed) return;

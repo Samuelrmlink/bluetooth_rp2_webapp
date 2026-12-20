@@ -261,7 +261,7 @@ test('schema-driven buildAxisGroups adapts to KM003C, KM001, and future 4-axis m
 test('transport-aware subscription policies cap rates per transport (WS vs Peer vs Serial vs BLE)', () => {
   const wsPol = transportSubscribePolicy('ws', 1000);
   assert.equal(wsPol.maxSps, 1000);
-  assert.equal(wsPol.pushHz, 20);
+  assert.equal(wsPol.pushHz, 50);
   assert.equal(wsPol.fetchOnZoom, false);
 
   const peerPol = transportSubscribePolicy('peer_fwd', 1000);
@@ -329,6 +329,7 @@ test('register(app) / unregister(app): dynamic windows, BLE leases, PeerApp with
     caps: METER_CAP.PD | METER_CAP.CC | METER_CAP.DPDM | METER_CAP.PDTEST | METER_CAP.QCTEST | METER_CAP.DFU | METER_CAP.REBOOT,
   });
 
+  assert.equal(localApp._windows.has('usb_meter.readout'), true);
   assert.equal(localApp._windows.has('usb_meter.graph'), true);
   assert.equal(localApp._windows.has('usb_meter.pd'), true);
   assert.equal(localApp._windows.has('usb_meter.trigger'), true);
@@ -369,8 +370,9 @@ test('register(app) / unregister(app): dynamic windows, BLE leases, PeerApp with
   const unsubCall = localApp._calls.find((c) => c.op === 'usb_meter.subscribe' && c.params.ttl_ms === 0);
   assert.ok(unsubCall, 'unsubscribe called on hide');
 
-  // Detach last meter -> all 4 companion windows cleanly removed; Hub stays
+  // Detach last meter -> all 5 companion windows cleanly removed; Hub stays
   localApp._emitWs('usb_meter.detached', { dev_id: 7, reason: 0 });
+  assert.equal(localApp._windows.has('usb_meter.readout'), false);
   assert.equal(localApp._windows.has('usb_meter.graph'), false);
   assert.equal(localApp._windows.has('usb_meter.pd'), false);
   assert.equal(localApp._windows.has('usb_meter.trigger'), false);
