@@ -178,34 +178,25 @@ class BtgwClient:
                 return j
         raise TimeoutError(f"timeout waiting for {op}")
 
-    def connect_swd(self, target: str, driver: str, swclk: int, swdio: int, freq_khz: int) -> dict:
+    def connect_swd(self, target: str, driver: str, swclk: int | None, swdio: int | None,
+                    swdio_in: int | None, nreset: int | None, freq_khz: int) -> dict:
         backend = f"swd_{target}" if not target.startswith("swd_") else target
+        p: dict = {"action": "connect", "driver": driver, "freq_khz": freq_khz}
+        if swclk is not None:
+            p["swclk"] = swclk
+        if swdio is not None:
+            p["swdio"] = swdio
+        if swdio_in is not None:
+            p["swdio_in"] = swdio_in
+        if nreset is not None:
+            p["nreset"] = nreset
         # Ensure mcu_commander or the target swd module is running
-        r = self.call(
-            "mcu.target",
-            {
-                "action": "connect",
-                "backend": backend,
-                "driver": driver,
-                "swclk": swclk,
-                "swdio": swdio,
-                "freq_khz": freq_khz,
-            },
-        )
+        r = self.call("mcu.target", {**p, "backend": backend})
         if not r.get("ok") and r.get("error", {}).get("code") == "unknown_op":
             # Fallback to direct swd.ctl if mcu_commander isn't running
             self.call("pex.load", {"name": backend})
             self.call("pex.start", {"name": backend})
-            r = self.call(
-                "swd.ctl",
-                {
-                    "action": "connect",
-                    "driver": driver,
-                    "swclk": swclk,
-                    "swdio": swdio,
-                    "freq_khz": freq_khz,
-                },
-            )
+            r = self.call("swd.ctl", p)
         if not r.get("ok"):
             raise RuntimeError(f"SWD connect failed: {r}")
         return r["result"]
@@ -271,7 +262,7 @@ def cmd_gencert(a: argparse.Namespace) -> int:
 def cmd_status(a: argparse.Namespace) -> int:
     c = BtgwClient(a.host)
     try:
-        conn = c.connect_swd(a.target, a.driver, a.swclk, a.swdio, a.freq_khz)
+        conn = c.connect_swd(a.target, a.driver, a.swclk, a.swdio, a.swdio_in, a.nreset, a.freq_khz)
         print(f"Target: {conn.get('target')}  DPIDR=0x{conn.get('dpidr', 0):08x}  locked={conn.get('locked')}")
         for label, params in (
             ("se_status",        {"action": "se_status"}),
@@ -319,7 +310,7 @@ def cmd_unlock(a: argparse.Namespace) -> int:
 
     c = BtgwClient(a.host)
     try:
-        conn = c.connect_swd(a.target, a.driver, a.swclk, a.swdio, a.freq_khz)
+        conn = c.connect_swd(a.target, a.driver, a.swclk, a.swdio, a.swdio_in, a.nreset, a.freq_khz)
         print(f"Connected: {conn.get('target')}  DPIDR=0x{conn.get('dpidr', 0):08x}  locked={conn.get('locked')}")
 
         st_r = c.call("swd.dci", {"action": "se_status"})
@@ -390,6 +381,17 @@ def cmd_unlock(a: argparse.Namespace) -> int:
             if rr.get("ok"):
                 print(f"Rolled challenge after unlock: {rr['result']['challenge_hex']}")
 
+        if a.boot_capture:
+            bp: dict = {"action": "boot_capture", "poll_ms": a.poll_ms, "record": bool(a.record), "vol": a.vol}
+            if a.rtt_addr:
+                bp["addr"] = a.rtt_addr
+            br = c.call("swd.rtt", bp)
+            if not br.get("ok"):
+                print(f"boot_capture failed: {json.dumps(br.get('error'))}", file=sys.stderr)
+                return 1
+            print(f"Boot RTT capture armed: {json.dumps(br['result'])}")
+            a.keep_connected = True
+
         if not a.keep_connected:
             c.call("swd.ctl", {"action": "disconnect"})
         return 0
@@ -401,9 +403,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="EFR32 Series 2 Secure Debug Unlock & DCI CLI (AN1190 / AN1303)")
     ap.add_argument("--host", default=os.environ.get("BTGW_HOST", "192.168.8.1"), help="BTGW IP/host (default 192.168.8.1 CDC-NCM)")
     ap.add_argument("--target", default="efr32mg21", choices=["efr32mg21", "efr32mg24"])
-    ap.add_argument("--driver", default="pio", choices=["pio", "gpio"])
-    ap.add_argument("--swclk", type=int, default=21)
-    ap.add_argument("--swdio", type=int, default=20)
+    ap.add_argument("--driver", default="auto", choices=["auto", "spi", "pio", "gpio"])
+    ap.add_argument("--swclk", type=int, default=None)
+    ap.add_argument("--swdio", type=int, default=None)
+    ap.add_argument("--swdio-in", type=int, default=None)
+    ap.add_argument("--nreset", type=int, default=None)
     ap.add_argument("--freq-khz", type=int, default=2000)
     ap.add_argument("--keep-connected", action="store_true", help="Leave SWD link connected after command finishes")
 
@@ -418,6 +422,11 @@ def main() -> int:
     p_un.add_argument("--unlock-bits", default=f"0x{DEFAULT_UNLOCK_BITS:08x}", help="Debug unlock mask (default 0x0000003e)")
     p_un.add_argument("--tamper-bits", default="0x00000000", help="Tamper auth mask (default 0x00000000)")
     p_un.add_argument("--save-cert", help="Optionally save the generated 156-byte Access Certificate to a file")
+    p_un.add_argument("--boot-capture", action="store_true", help="Reset-halt, arm RTT capture, and resume from boot (implies --keep-connected)")
+    p_un.add_argument("--record", action="store_true", help="Start headless backend RTT logging on SD/LFS before boot")
+    p_un.add_argument("--vol", default="auto", choices=["auto", "sd", "lfs"], help="Backend log storage volume")
+    p_un.add_argument("--poll-ms", type=int, default=5, help="RTT poll interval in ms for --boot-capture")
+    p_un.add_argument("--rtt-addr", default=None, help="Optional known _SEGGER_RTT address (e.g. 0x20001234)")
     p_un.add_argument("--roll-after", action="store_true", help="Roll challenge immediately after unlocking to prevent replay")
 
     p_gc = sub.add_parser("gencert", help="Generate a signed 156-byte Access Certificate offline")

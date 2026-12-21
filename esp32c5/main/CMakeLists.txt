@@ -107,6 +107,23 @@ if(CONFIG_BTGW_USBH_MAX3421)
         list(APPEND c5_srcs "pex_esp_usb.c")
     endif()
 endif()
+if(CONFIG_BTGW_SD_SPI)
+    list(APPEND c5_srcs "sd_c5.c")
+    list(APPEND c5_reqs fatfs sdmmc)
+endif()
+if(CONFIG_BTGW_WIREGUARD)
+    list(APPEND c5_srcs
+        "wg_c5.c"
+        "../../third_party/wireguard-lwip/src/wireguard.c"
+        "../../third_party/wireguard-lwip/src/wireguardif.c"
+        "../../third_party/wireguard-lwip/src/crypto.c"
+        "../../third_party/wireguard-lwip/src/crypto/refc/blake2s.c"
+        "../../third_party/wireguard-lwip/src/crypto/refc/chacha20.c"
+        "../../third_party/wireguard-lwip/src/crypto/refc/chacha20poly1305.c"
+        "../../third_party/wireguard-lwip/src/crypto/refc/poly1305-donna.c"
+        "../../third_party/wireguard-lwip/src/crypto/refc/x25519.c"
+    )
+endif()
 
 idf_component_register(
     SRCS ${c5_srcs}
@@ -118,6 +135,7 @@ idf_component_register(
         "gw_compat"
         "../../src"
         "../../src/fs/littlefs"
+        "../../third_party/wireguard-lwip/src"
     REQUIRES ${c5_reqs}
 )
 
@@ -133,6 +151,10 @@ if(CONFIG_C5_BLE AND NOT CMAKE_BUILD_EARLY_EXPANSION)
 elseif(CONFIG_BTGW_SERIAL_UART AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     idf_component_optional_requires(PUBLIC esp_driver_uart)
 endif()
+if(CONFIG_BTGW_SD_SPI AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    idf_component_optional_requires(PUBLIC fatfs)
+    idf_component_optional_requires(PUBLIC sdmmc)
+endif()
 
 # wpa_supplicant already exports hmac_sha256. This image never calls the
 # copy in sha256.c; the Pico build is unchanged.
@@ -146,6 +168,17 @@ set_property(SOURCE ../../src/crypto/anker_crypto.c APPEND PROPERTY COMPILE_OPTI
     "-iquote" "${CMAKE_CURRENT_LIST_DIR}/crypto_psa")
 set_property(SOURCE ../../src/pex/pex_gw_codec.c APPEND PROPERTY COMPILE_OPTIONS
     "-iquote" "${CMAKE_CURRENT_LIST_DIR}/gw_compat")
+if(CONFIG_BTGW_WIREGUARD)
+    set_source_files_properties(
+        ../../third_party/wireguard-lwip/src/wireguard.c
+        PROPERTIES COMPILE_OPTIONS "-include;lwip/opt.h;-Wno-unterminated-string-initialization")
+    set_source_files_properties(
+        ../../third_party/wireguard-lwip/src/wireguardif.c
+        PROPERTIES COMPILE_OPTIONS "-include;lwip/opt.h")
+    set_source_files_properties(
+        ../../third_party/wireguard-lwip/src/crypto/refc/x25519.c
+        PROPERTIES COMPILE_OPTIONS "-Wno-stringop-overread")
+endif()
 
 # Same on-disk name length the RP2350 volume uses. The host packer
 # (tools/lfs_pack.c) must pass the same LFS_NAME_MAX.

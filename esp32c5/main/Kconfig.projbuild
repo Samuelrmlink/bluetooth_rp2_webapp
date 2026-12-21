@@ -25,6 +25,21 @@ config C5_RADIO_THREAD
 
 endchoice
 
+config BTGW_WIREGUARD
+    bool "WireGuard VPN tunnel (wireguard-lwip)"
+    depends on C5_RADIO_WIFI
+    select ESP_NETIF_BRIDGE_EN
+    default y
+    help
+      Enables the lwIP WireGuard VPN tunnel (third_party/wireguard-lwip),
+      configured from cfg/wireguard.json on LittleFS (via sys.secret_put)
+      and controlled via wg.status / wg.up / wg.down. Never sets the
+      default route so Wi-Fi, Ethernet, and BLE always remain reachable.
+      Selects ESP_NETIF_BRIDGE_EN so esp_netif stores its handle in
+      netif->client_data (LWIP_ESP_NETIF_DATA=1) instead of casting
+      netif->state (owned by wireguardif) to esp_netif_t* in
+      netif_callback_fn().
+
 config C5_BLE
     bool "NimBLE central and peripheral"
     depends on C5_RADIO_WIFI
@@ -408,6 +423,57 @@ config BTGW_PEX_USB
     help
       Registers PEX Host API Group 20 (usb v1.0) so PEX driver modules
       (e.g. usb_meter, km003c, km001) can drive attached USB devices.
+
+endif
+
+endmenu
+
+menu "MicroSD Card (SPI)"
+
+config BTGW_SD_SPI
+    bool "MicroSD card over SPI (FATFS at /sd and sd:/)"
+    default n
+    help
+      Enables an optional SPI microSD card mounted at /sd and exposed as sd:/
+      through PEX Group 10 (pex_fs_*), /api/sd, sd.status, and fs.* ops.
+      Default off for zero flash/RAM overhead on boards without an SD slot.
+
+if BTGW_SD_SPI
+
+config BTGW_SD_SCK
+    int "SD SPI SCK GPIO"
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 8
+
+config BTGW_SD_MOSI
+    int "SD SPI MOSI GPIO"
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 10
+
+config BTGW_SD_MISO
+    int "SD SPI MISO GPIO"
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 9
+
+config BTGW_SD_CS
+    int "SD SPI CS GPIO"
+    range 0 28 if IDF_TARGET_ESP32C5
+    range 0 30
+    default 6
+
+config BTGW_SD_CD_PIN
+    int "Optional card-detect GPIO (-1 = none, active-low)"
+    range -1 28 if IDF_TARGET_ESP32C5
+    range -1 30
+    default -1
+
+config BTGW_SD_FREQ_KHZ
+    int "SD SPI max clock (kHz)"
+    range 400 20000
+    default 12000
 
 endif
 

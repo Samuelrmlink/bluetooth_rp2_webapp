@@ -1628,6 +1628,8 @@ def t_pex_swd():
         "pex/modules/swd/src/swd_tar.c",
         "pex/modules/swd/src/swd_job.c",
         "pex/modules/swd/src/rtt.c",
+        "pex/modules/swd/src/rtt_log.c",
+        "test/host/swd_host_stubs.c",
         "pex/runtime/groups/pex_json.c",
     ]
     srcs_samd = " ".join(["test/host/swd_unit_test.c", "pex/modules/swd/src/targets/target_samd21.c"] + common)

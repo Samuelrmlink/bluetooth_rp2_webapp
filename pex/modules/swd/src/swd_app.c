@@ -2,6 +2,7 @@
 #include "adiv5.h"
 #include "cm_debug.h"
 #include "rtt.h"
+#include "rtt_log.h"
 #include "swd_job.h"
 #include "swd_lfs.h"
 #include "swd_pex.h"
@@ -10,6 +11,15 @@
 #if defined(CONFIG_SWD_TARGET_EFR32MG21) || defined(CONFIG_SWD_TARGET_EFR32MG24)
 #define SWD_HAS_EFR32_DCI 1
 #include "targets/efr32s2_dci.h"
+#endif
+
+#ifdef CONFIG_SWD_RTT
+PEX_WEAK_IMPORT(pex_ui_register);
+PEX_WEAK_IMPORT(pex_ui_unregister);
+#define SWD_RTT_UI_ID    "swd_rtt"
+#define SWD_RTT_UI_TITLE "RTT Viewer"
+#define SWD_RTT_UI_ENTRY "js/pexui/swd_rtt/index.js"
+static int s_ui_registered;
 #endif
 
 #ifndef CONFIG_SWD_DEFAULT_CLK_PIN
@@ -193,6 +203,7 @@ static int build_caps_json(char *dst, size_t cap) {
         pex_jw_int(&w, "dpidr", (int64_t)s_dap.dpidr);
         pex_jw_int(&w, "id_reg", (int64_t)s_tinfo.id_reg);
         pex_jw_int(&w, "flash_size", (int64_t)s_tinfo.flash_size);
+        pex_jw_int(&w, "ram_base", (int64_t)s_tinfo.ram_base);
         pex_jw_int(&w, "ram_size", (int64_t)s_tinfo.ram_size);
         pex_jw_int(&w, "page_size", (int64_t)s_tinfo.page_size);
         pex_jw_int(&w, "sector_size", (int64_t)s_tinfo.sector_size);
@@ -514,16 +525,55 @@ static int op_swd_rtt(void *arg, const char *params, char *reply, size_t cap) {
     char act[16] = "status";
     pex_json_str(params, "action", act, sizeof act);
     if (strcmp(act, "status") == 0) { return swd_rtt_status_json(reply, cap); }
+    if (strcmp(act, "log_status") == 0) { return swd_rtt_log_status_json(reply, cap); }
+    if (strcmp(act, "log_start") == 0) {
+        char vol[16] = "auto", dir[32] = "", name[48] = "";
+        uint32_t ch_mask = 0xFFu, quota_kb = 0u;
+        pex_json_str(params, "vol", vol, sizeof vol);
+        pex_json_str(params, "dir", dir, sizeof dir);
+        pex_json_str(params, "name", name, sizeof name);
+        parse_u32_field(params, "ch_mask", &ch_mask);
+        parse_u32_field(params, "quota_kb", &quota_kb);
+        char emsg[80] = "";
+        int rc = swd_rtt_log_start(vol, dir, name, ch_mask, quota_kb, emsg, sizeof emsg);
+        if (rc < 0) { return reply_err(reply, cap, rc, emsg[0] ? emsg : "log start failed"); }
+        return swd_rtt_log_status_json(reply, cap);
+    }
+    if (strcmp(act, "log_pause") == 0) {
+        int rc = swd_rtt_log_pause();
+        if (rc < 0) { return reply_err(reply, cap, rc, "logger not recording"); }
+        return swd_rtt_log_status_json(reply, cap);
+    }
+    if (strcmp(act, "log_resume") == 0) {
+        int rc = swd_rtt_log_resume();
+        if (rc < 0) { return reply_err(reply, cap, rc, "logger not paused"); }
+        return swd_rtt_log_status_json(reply, cap);
+    }
+    if (strcmp(act, "log_stop") == 0) {
+        swd_rtt_log_stop();
+        return swd_rtt_log_status_json(reply, cap);
+    }
+    if (strcmp(act, "log_delete") == 0) {
+        char path[120] = "", emsg[80] = "";
+        if (!pex_json_str(params, "path", path, sizeof path)) {
+            return reply_err(reply, cap, PEX_EINVAL, "missing path");
+        }
+        int rc = swd_rtt_log_delete(path, emsg, sizeof emsg);
+        if (rc < 0) { return reply_err(reply, cap, rc, emsg[0] ? emsg : "delete failed"); }
+        pex_snprintf(reply, cap, "{\"deleted\":true}");
+        return (int)strlen(reply);
+    }
     if (strcmp(act, "stop") == 0) {
         swd_rtt_stop();
         pex_snprintf(reply, cap, "{\"active\":false}");
         return (int)strlen(reply);
     }
     if (!s_dap.connected) { return reply_err(reply, cap, PEX_ESTATE, "not connected"); }
-    if (strcmp(act, "start") == 0) {
+    if (strcmp(act, "start") == 0 || strcmp(act, "rescan") == 0) {
         uint32_t addr = 0, ch_mask = 1, poll_ms = CONFIG_SWD_RTT_POLL_MS;
-        uint32_t scan_start = CONFIG_SWD_RTT_SCAN_START, scan_len = CONFIG_SWD_RTT_SCAN_LEN;
-        int has_addr = parse_u32_field(params, "addr", &addr);
+        uint32_t scan_start = s_tinfo.ram_base ? s_tinfo.ram_base : CONFIG_SWD_RTT_SCAN_START;
+        uint32_t scan_len   = s_tinfo.ram_size ? s_tinfo.ram_size : CONFIG_SWD_RTT_SCAN_LEN;
+        int has_addr = (strcmp(act, "rescan") == 0) ? 0 : parse_u32_field(params, "addr", &addr);
         int ws_emit = 1;
         parse_u32_field(params, "ch_mask", &ch_mask);
         parse_u32_field(params, "poll_ms", &poll_ms);
@@ -532,6 +582,61 @@ static int op_swd_rtt(void *arg, const char *params, char *reply, size_t cap) {
         pex_json_bool(params, "ws_emit", &ws_emit);
         int rc = swd_rtt_start(addr, has_addr, ch_mask, poll_ms, ws_emit, scan_start, scan_len);
         if (rc < 0) { return reply_err(reply, cap, rc, "rtt start failed"); }
+        return swd_rtt_status_json(reply, cap);
+    }
+    if (strcmp(act, "boot_capture") == 0) {
+        uint32_t prev_cb = swd_rtt_last_cb_addr();
+        swd_rtt_stop();
+
+        int record = 0, nreset = 0, clear_cb = 1, scan_all = 0, ws_emit = 1;
+        pex_json_bool(params, "record", &record);
+        pex_json_bool(params, "nreset", &nreset);
+        pex_json_bool(params, "clear_cb", &clear_cb);
+        pex_json_bool(params, "scan_all", &scan_all);
+        pex_json_bool(params, "ws_emit", &ws_emit);
+
+        uint32_t ch_mask = 1u, poll_ms = 5u;
+        uint32_t scan_start = s_tinfo.ram_base ? s_tinfo.ram_base : CONFIG_SWD_RTT_SCAN_START;
+        uint32_t scan_len   = s_tinfo.ram_size ? s_tinfo.ram_size : CONFIG_SWD_RTT_SCAN_LEN;
+        parse_u32_field(params, "ch_mask", &ch_mask);
+        parse_u32_field(params, "poll_ms", &poll_ms);
+        parse_u32_field(params, "scan_start", &scan_start);
+        parse_u32_field(params, "scan_len", &scan_len);
+
+        uint32_t addr = 0;
+        int has_addr = parse_u32_field(params, "addr", &addr);
+        if (!has_addr && !scan_all && prev_cb != 0u &&
+            prev_cb >= scan_start && prev_cb < scan_start + scan_len) {
+            addr = prev_cb;
+            has_addr = 1;
+        }
+
+        if (record) {
+            char vol[16] = "auto", dir[32] = "", name[48] = "", emsg[80] = "";
+            uint32_t quota_kb = 0u;
+            pex_json_str(params, "vol", vol, sizeof vol);
+            pex_json_str(params, "dir", dir, sizeof dir);
+            pex_json_str(params, "name", name, sizeof name);
+            parse_u32_field(params, "quota_kb", &quota_kb);
+            int lrc = swd_rtt_log_start(vol, dir, name, ch_mask ? ch_mask : 0xFFu, quota_kb, emsg, sizeof emsg);
+            if (lrc < 0 && lrc != PEX_EBUSY) {
+                return reply_err(reply, cap, lrc, emsg[0] ? emsg : "log start failed");
+            }
+        }
+
+        int rc = (s_tgt && s_tgt->reset) ? s_tgt->reset(&s_dap, 1, nreset)
+                                         : cm_reset(&s_dap, 1, nreset);
+        if (rc < 0) { return reply_err(reply, cap, rc, "reset-halt failed"); }
+
+        if (clear_cb && has_addr && addr != 0u) {
+            (void)adiv5_mem_write32(&s_dap, addr, 0u);
+        }
+
+        rc = swd_rtt_start(addr, has_addr, ch_mask, poll_ms, ws_emit, scan_start, scan_len);
+        if (rc < 0) { return reply_err(reply, cap, rc, "rtt start failed"); }
+
+        rc = (s_tgt && s_tgt->resume) ? s_tgt->resume(&s_dap, 0) : cm_resume(&s_dap, 0);
+        if (rc < 0) { return reply_err(reply, cap, rc, "resume failed"); }
         return swd_rtt_status_json(reply, cap);
     }
     if (strcmp(act, "write") == 0) {
@@ -766,6 +871,7 @@ static int op_swd_dci(void *arg, const char *params, char *reply, size_t cap) {
         pex_jw_bool(&w, "locked", s_tinfo.locked ? 1 : 0);
         pex_jw_int(&w, "id_reg", (int64_t)s_tinfo.id_reg);
         pex_jw_int(&w, "flash_size", (int64_t)s_tinfo.flash_size);
+        pex_jw_int(&w, "ram_base", (int64_t)s_tinfo.ram_base);
         pex_jw_int(&w, "ram_size", (int64_t)s_tinfo.ram_size);
         pex_jw_end(&w);
         return pex_jw_finish(&w);
@@ -956,6 +1062,13 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         rc = pex_bus_op("swd.dci", op_swd_dci, NULL);
         if (rc < 0) { return rc; }
 #endif
+#ifdef CONFIG_SWD_RTT
+        if (pex_has(17u) >= 0x00010000u && pex_avail(pex_ui_register)) {
+            if (pex_ui_register(SWD_RTT_UI_ID, SWD_RTT_UI_TITLE, SWD_RTT_UI_ENTRY) == PEX_OK) {
+                s_ui_registered = 1;
+            }
+        }
+#endif
         const char *cfg = (const char *)arg;
         if (cfg && cfg[0]) {
             int64_t dummy = 0;
@@ -981,6 +1094,10 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
 #endif
         disconnect_all();
 #ifdef CONFIG_SWD_RTT
+        if (s_ui_registered && pex_avail(pex_ui_unregister)) {
+            (void)pex_ui_unregister(SWD_RTT_UI_ID);
+            s_ui_registered = 0;
+        }
         swd_rtt_deinit();
 #endif
         swd_job_deinit();

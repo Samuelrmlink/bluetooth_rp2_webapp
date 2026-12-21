@@ -324,7 +324,13 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
     snprintf(dst, cap,
              "{\"ble_supported\":true,\"ble\":%s,\"ble_active\":%s,"
              "\"ble_mode\":\"%s\",\"ble_boot_timeout_s\":%lu,\"ble_boot_remaining_s\":%lu,"
-             "\"ble_adv_interval_ms\":%u,\"wireguard_supported\":false,"
+             "\"ble_adv_interval_ms\":%u,\"wireguard_supported\":"
+#if CONFIG_BTGW_WIREGUARD
+             "true"
+#else
+             "false"
+#endif
+             ","
              "\"ble_smp_supported\":" BLE_SMP_SUP_JSON ",\"ble_smp\":%s,"
              "\"ble_ws_supported\":true,\"ble_ws\":%s,"
              "\"classic_supported\":false,\"classic\":false}",
@@ -754,7 +760,13 @@ int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const c
         snprintf(dst, cap,
                  "{\"ble_supported\":false,\"ble\":false,\"ble_active\":false,"
                  "\"ble_mode\":\"never\",\"ble_boot_timeout_s\":300,\"ble_boot_remaining_s\":0,"
-                 "\"ble_adv_interval_ms\":100,\"wireguard_supported\":false,"
+                 "\"ble_adv_interval_ms\":100,\"wireguard_supported\":"
+#if CONFIG_BTGW_WIREGUARD
+                 "true"
+#else
+                 "false"
+#endif
+                 ","
                  "\"ble_smp_supported\":false,\"ble_smp\":false,"
                  "\"ble_ws_supported\":false,\"ble_ws\":false,"
                  "\"classic_supported\":false,\"classic\":false}");

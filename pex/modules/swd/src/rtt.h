@@ -13,6 +13,7 @@ void swd_rtt_deinit(void);
 int swd_rtt_start(uint32_t cb_addr, int has_addr, uint32_t ch_mask, uint32_t poll_ms, int ws_emit,
                   uint32_t scan_start, uint32_t scan_len);
 void swd_rtt_stop(void);
+uint32_t swd_rtt_last_cb_addr(void);
 
 int swd_rtt_write_ch(uint32_t ch, const uint8_t *data, uint32_t len);
 int swd_rtt_read_pull(uint32_t ch, uint8_t *out, uint32_t cap);

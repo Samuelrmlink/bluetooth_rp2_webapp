@@ -29,9 +29,13 @@
 #include "role_hw.h"
 #include "serial_cli.h"
 #include "smp_udp.h"
+#include "wg_c5.h"
 #include "wifi_sta.h"
 #if CONFIG_BTGW_USBH_MAX3421
 #include "usb/usbh_esp_core.h"
+#endif
+#if CONFIG_BTGW_SD_SPI
+#include "sd_c5.h"
 #endif
 
 #include "lwip/opt.h"
@@ -75,6 +79,7 @@ static void poll_task(void *arg) {
         cfg_tick();
         mdns_adv_poll();
         wifi_poll();
+        wg_c5_tick();
         http_api_poll();
         bool ser_act = serial_cli_poll();
         TickType_t d = pdMS_TO_TICKS(ser_act ? 2 : 15);
@@ -85,6 +90,9 @@ static void poll_task(void *arg) {
 
 void app_main(void) {
     board_init();
+    /* Claim USB-Serial/JTAG + enable EP1 OUT timeout as early as possible so
+     * host writes never stall with Bulk OUT NAK even if early init panics. */
+    serial_cli_init();
     esp_err_t nvs = nvs_flash_init();
     if (nvs == ESP_ERR_NVS_NO_FREE_PAGES || nvs == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -113,14 +121,18 @@ void app_main(void) {
 #if CONFIG_BTGW_USBH_MAX3421
     (void)usbh_esp_init();
 #endif
+#if CONFIG_BTGW_SD_SPI
+    (void)sd_c5_init();
+#endif
     pex_host_init();
     smp_udp_start();
     wifi_start_from_cfg();
     http_api_start();
     mdns_adv_start();
-    serial_cli_init();
     /* 1.0.11 had 6524 bytes free and a 6144-byte hole, so an 8192 stack
-     * cannot be created. 4096 fits that hole and the TCB. */
+     * cannot be created. 4096 fits that hole and the TCB. WireGuard is
+     * initialized lazily on poll_task once app_main() returns and frees its
+     * stack back to internal SRAM. */
     note_poll("HEAP");
     if (xTaskCreate(poll_task, "poll", CONFIG_BTGW_POLL_TASK_STACK, NULL, 4, NULL) == pdPASS)
         note_poll("POLL created");

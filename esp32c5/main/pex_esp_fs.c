@@ -18,6 +18,15 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "sdkconfig.h"
+#if CONFIG_BTGW_SD_SPI
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "sd_c5.h"
+#endif
+
 #include "fs_lfs.h"
 #include "lfs.h"
 #include "psram_esp.h"
@@ -38,10 +47,58 @@ typedef struct {
     pex_mod_t     *mod;
     int            vol;
     fs_file_t     *lf;
+#if CONFIG_BTGW_SD_SPI
+    FILE          *sf;
+#endif
     const uint8_t *pmem;
     uint32_t       size;
     uint32_t       pos;
 } pfile_t;
+
+#if CONFIG_BTGW_SD_SPI
+static int posix_err(int e) {
+    switch (e) {
+        case ENOENT:    return PEX_ENOENT;
+        case EEXIST:    return PEX_EEXIST;
+        case ENOSPC:
+        case ENOMEM:    return PEX_ENOMEM;
+        case ENOTEMPTY:
+        case EBUSY:     return PEX_EBUSY;
+        case EINVAL:
+        case EISDIR:
+        case ENOTDIR:
+        case ENAMETOOLONG:
+        case EBADF:     return PEX_EINVAL;
+        default:        return PEX_EIO;
+    }
+}
+
+static int sd_mkdir_p(const char *rel) {
+    char tmp[PEX_FS_PATH_MAX + 1];
+    size_t n = strlen(rel);
+    if (n == 0u || n >= sizeof tmp) { return PEX_EINVAL; }
+    memcpy(tmp, rel, n + 1u);
+    for (char *p = tmp; ; p++) {
+        if (*p == '/' || *p == '\0') {
+            char saved = *p;
+            *p = '\0';
+            if (tmp[0]) {
+                char full[PEX_FS_PATH_MAX + 16];
+                if (!sd_c5_vfs_path(tmp, full, sizeof full)) { return PEX_EINVAL; }
+                struct stat st;
+                if (stat(full, &st) == 0) {
+                    if (!S_ISDIR(st.st_mode)) { return PEX_EEXIST; }
+                } else if (mkdir(full, 0755) != 0 && errno != EEXIST) {
+                    return posix_err(errno);
+                }
+            }
+            *p = saved;
+            if (!saved) { break; }
+        }
+    }
+    return PEX_OK;
+}
+#endif
 
 static pfile_t s_files[PEX_FS_FILES];
 
@@ -155,6 +212,11 @@ void pex_esp_fs_unload(pex_mod_t *m) {
         if (f->vol == VOL_LFS && f->lf) {
             fs_file_close(f->lf);
         }
+#if CONFIG_BTGW_SD_SPI
+        if (f->vol == VOL_SD && f->sf) {
+            fclose(f->sf);
+        }
+#endif
         memset(f, 0, sizeof *f);
     }
 }
@@ -167,7 +229,36 @@ int pex_fs_open(const char *path, int mode, pex_fs_cb cb, void *arg) {
     if (vol == VOL_NONE || mode < PEX_FS_READ || mode > PEX_FS_APPEND) {
         return PEX_EINVAL;
     }
-    if (vol == VOL_SD) { return PEX_ENOTSUP; }
+    if (vol == VOL_SD) {
+#if !CONFIG_BTGW_SD_SPI
+        return PEX_ENOTSUP;
+#else
+        if (!sd_c5_mounted()) { return PEX_ENOENT; }
+        if (!rel[0]) { return PEX_EINVAL; }
+        char full[PEX_FS_PATH_MAX + 16];
+        if (!sd_c5_vfs_path(rel, full, sizeof full)) { return PEX_EINVAL; }
+        int fd = -1;
+        for (int i = 0; i < PEX_FS_FILES; i++) {
+            if (!s_files[i].used) { fd = i; break; }
+        }
+        if (fd < 0) { return PEX_ENOMEM; }
+        const char *fmode = (mode == PEX_FS_READ) ? "rb" : (mode == PEX_FS_WRITE) ? "wb" : "ab";
+        FILE *sf = fopen(full, fmode);
+        if (!sf) { return posix_err(errno); }
+        uint32_t sz = 0u;
+        struct stat st;
+        if (stat(full, &st) == 0 && st.st_size > 0) { sz = (uint32_t)st.st_size; }
+        pfile_t *f = &s_files[fd];
+        memset(f, 0, sizeof *f);
+        f->used = true;
+        f->mod  = pex_self();
+        f->vol  = VOL_SD;
+        f->sf   = sf;
+        f->size = sz;
+        f->pos  = (mode == PEX_FS_APPEND) ? sz : 0u;
+        return fd;
+#endif
+    }
 
     int fd = -1;
     for (int i = 0; i < PEX_FS_FILES; i++) {
@@ -232,6 +323,15 @@ int pex_fs_read(int fd, void *buf, size_t n, pex_fs_cb cb, void *arg) {
     }
 
     if (n > 4096u) { n = 4096u; }
+#if CONFIG_BTGW_SD_SPI
+    if (f->vol == VOL_SD) {
+        if (!f->sf) { return PEX_EINVAL; }
+        size_t r = fread(buf, 1, n, f->sf);
+        if (r == 0u && ferror(f->sf)) { return PEX_EIO; }
+        f->pos += (uint32_t)r;
+        return (int)r;
+    }
+#endif
     return lfs_err(fs_file_read(f->lf, buf, n));
 }
 
@@ -243,6 +343,18 @@ int pex_fs_write(int fd, const void *buf, size_t n, pex_fs_cb cb, void *arg) {
     if (f->vol == VOL_PSRAM) { return PEX_ENOTSUP; }
     if (n == 0u) { return 0; }
     if (n > 4096u) { n = 4096u; }
+
+#if CONFIG_BTGW_SD_SPI
+    if (f->vol == VOL_SD) {
+        if (!f->sf) { return PEX_EINVAL; }
+        size_t w = fwrite(buf, 1, n, f->sf);
+        if (w == 0u && ferror(f->sf)) { return PEX_EIO; }
+        fflush(f->sf);
+        f->pos += (uint32_t)w;
+        if (f->pos > f->size) { f->size = f->pos; }
+        return (int)w;
+    }
+#endif
 
     int rc = fs_file_write(f->lf, buf, n);
     if (rc >= 0) {
@@ -262,6 +374,14 @@ int pex_fs_seek(int fd, uint32_t pos, pex_fs_cb cb, void *arg) {
         f->pos = (pos > f->size) ? f->size : pos;
         return (int)f->pos;
     }
+#if CONFIG_BTGW_SD_SPI
+    if (f->vol == VOL_SD) {
+        if (!f->sf) { return PEX_EINVAL; }
+        if (fseek(f->sf, (long)pos, SEEK_SET) != 0) { return PEX_EIO; }
+        f->pos = pos;
+        return (int)pos;
+    }
+#endif
 
     int rc = fs_file_seek(f->lf, pos);
     return rc < 0 ? lfs_err(rc) : rc;
@@ -279,6 +399,11 @@ int pex_fs_close(int fd) {
     if (f->vol == VOL_LFS && f->lf) {
         rc = lfs_err(fs_file_close(f->lf));
     }
+#if CONFIG_BTGW_SD_SPI
+    if (f->vol == VOL_SD && f->sf) {
+        if (fclose(f->sf) != 0) { rc = PEX_EIO; }
+    }
+#endif
     memset(f, 0, sizeof *f);
     return rc < 0 ? rc : PEX_OK;
 }
@@ -289,7 +414,25 @@ int pex_fs_stat(const char *path, pex_fs_entry_t *out, pex_fs_cb cb, void *arg) 
     char rel[PEX_FS_PATH_MAX + 1];
     int vol = parse_path(path, rel, sizeof rel);
     if (vol == VOL_NONE) { return PEX_EINVAL; }
-    if (vol == VOL_SD) { return PEX_ENOTSUP; }
+    if (vol == VOL_SD) {
+#if !CONFIG_BTGW_SD_SPI
+        return PEX_ENOTSUP;
+#else
+        if (!sd_c5_mounted()) { return PEX_ENOENT; }
+        char full[PEX_FS_PATH_MAX + 16];
+        if (!sd_c5_vfs_path(rel, full, sizeof full)) { return PEX_EINVAL; }
+        struct stat st;
+        if (stat(full, &st) != 0) { return posix_err(errno); }
+        if (out) {
+            memset(out, 0, sizeof *out);
+            const char *base = strrchr(rel, '/');
+            snprintf(out->name, sizeof out->name, "%.*s", (int)(sizeof out->name - 1u), base ? base + 1 : rel);
+            out->is_dir = S_ISDIR(st.st_mode) ? 1u : 0u;
+            out->size   = S_ISDIR(st.st_mode) ? 0u : (uint32_t)st.st_size;
+        }
+        return PEX_OK;
+#endif
+    }
 
     if (vol == VOL_PSRAM) {
         if (!psram_esp_available()) { return PEX_ENOTSUP; }
@@ -357,9 +500,38 @@ int pex_fs_list(const char *dir, pex_fs_list_cb each, void *arg) {
     char rel[PEX_FS_PATH_MAX + 1];
     int vol = parse_path(dir, rel, sizeof rel);
     if (vol == VOL_NONE || !each) { return PEX_EINVAL; }
-    if (vol == VOL_SD) { return PEX_ENOTSUP; }
-
     pex_mod_t *m = pex_self();
+    if (vol == VOL_SD) {
+#if !CONFIG_BTGW_SD_SPI
+        return PEX_ENOTSUP;
+#else
+        if (!sd_c5_mounted()) { return PEX_ENOENT; }
+        char full[PEX_FS_PATH_MAX + 16];
+        if (!sd_c5_vfs_path(rel, full, sizeof full)) { return PEX_EINVAL; }
+        DIR *dp = opendir(full);
+        if (!dp) { return posix_err(errno); }
+        int cnt = 0;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) { continue; }
+            pex_fs_entry_t e;
+            memset(&e, 0, sizeof e);
+            snprintf(e.name, sizeof e.name, "%.*s", (int)(sizeof e.name - 1u), de->d_name);
+            char ep[sizeof full + sizeof de->d_name + 2u];
+            snprintf(ep, sizeof ep, "%s/%s", full, de->d_name);
+            struct stat st;
+            if (stat(ep, &st) == 0) {
+                e.is_dir = S_ISDIR(st.st_mode) ? 1u : 0u;
+                e.size   = S_ISDIR(st.st_mode) ? 0u : (uint32_t)st.st_size;
+            }
+            cnt++;
+            emit_list_entry(m, each, arg, &e);
+        }
+        closedir(dp);
+        emit_list_entry(m, each, arg, NULL);
+        return cnt;
+#endif
+    }
     if (vol == VOL_PSRAM) {
         if (!psram_esp_available()) { return PEX_ENOTSUP; }
         int cnt = 0;
@@ -390,6 +562,12 @@ int pex_fs_mkdir(const char *path, pex_fs_cb cb, void *arg) {
     char rel[PEX_FS_PATH_MAX + 1];
     int vol = parse_path(path, rel, sizeof rel);
     if (vol == VOL_NONE || !rel[0]) { return PEX_EINVAL; }
+#if CONFIG_BTGW_SD_SPI
+    if (vol == VOL_SD) {
+        if (!sd_c5_mounted()) { return PEX_ENOENT; }
+        return sd_mkdir_p(rel);
+    }
+#endif
     if (vol != VOL_LFS) { return PEX_ENOTSUP; }
     if (fs_stat(rel, NULL)) { return PEX_EEXIST; }
     int rc = fs_mkdir_p(rel);
@@ -402,6 +580,17 @@ int pex_fs_remove(const char *path, pex_fs_cb cb, void *arg) {
     char rel[PEX_FS_PATH_MAX + 1];
     int vol = parse_path(path, rel, sizeof rel);
     if (vol == VOL_NONE || !rel[0]) { return PEX_EINVAL; }
+#if CONFIG_BTGW_SD_SPI
+    if (vol == VOL_SD) {
+        if (!sd_c5_mounted()) { return PEX_ENOENT; }
+        char full[PEX_FS_PATH_MAX + 16];
+        if (!sd_c5_vfs_path(rel, full, sizeof full)) { return PEX_EINVAL; }
+        struct stat st;
+        if (stat(full, &st) != 0) { return posix_err(errno); }
+        int rc = S_ISDIR(st.st_mode) ? rmdir(full) : unlink(full);
+        return rc == 0 ? PEX_OK : posix_err(errno);
+    }
+#endif
     if (vol != VOL_LFS) { return PEX_ENOTSUP; }
     int rc = fs_delete(rel);
     return rc < 0 ? lfs_err(rc) : PEX_OK;
@@ -414,6 +603,14 @@ int pex_fs_rename(const char *from, const char *to, pex_fs_cb cb, void *arg) {
     int va = parse_path(from, a, sizeof a);
     int vb = parse_path(to, b, sizeof b);
     if (va == VOL_NONE || va != vb || !a[0] || !b[0]) { return PEX_EINVAL; }
+#if CONFIG_BTGW_SD_SPI
+    if (va == VOL_SD) {
+        if (!sd_c5_mounted()) { return PEX_ENOENT; }
+        char fa[PEX_FS_PATH_MAX + 16], fb[PEX_FS_PATH_MAX + 16];
+        if (!sd_c5_vfs_path(a, fa, sizeof fa) || !sd_c5_vfs_path(b, fb, sizeof fb)) { return PEX_EINVAL; }
+        return rename(fa, fb) == 0 ? PEX_OK : posix_err(errno);
+    }
+#endif
     if (va != VOL_LFS) { return PEX_ENOTSUP; }
     int rc = fs_rename(a, b);
     if (rc == 1) { return PEX_EEXIST; }
@@ -429,6 +626,16 @@ int pex_fs_media(pex_fs_media_t *out) {
         out->lfs_total = total;
         out->lfs_free  = total >= used ? (total - used) : 0u;
     }
+#if CONFIG_BTGW_SD_SPI
+    snprintf(out->sd_state, sizeof out->sd_state, "%s", sd_c5_state());
+    uint64_t sd_used = 0, sd_tot = 0;
+    if (sd_c5_mounted() && sd_c5_usage(&sd_used, &sd_tot)) {
+        uint64_t sd_fre = sd_tot >= sd_used ? (sd_tot - sd_used) : 0ULL;
+        out->sd_total = sd_tot > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)sd_tot;
+        out->sd_free  = sd_fre > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)sd_fre;
+    }
+#else
     snprintf(out->sd_state, sizeof out->sd_state, "none");
+#endif
     return PEX_OK;
 }

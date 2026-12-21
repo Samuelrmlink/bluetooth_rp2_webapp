@@ -31,6 +31,9 @@
 #if CONFIG_BTGW_USBH_MAX3421
 #include "usb/usbh_esp_core.h"
 #endif
+#if CONFIG_BTGW_SD_SPI
+#include "sd_c5.h"
+#endif
 
 #if CONFIG_IDF_TARGET_ESP32C5
 #define PEX_ESP_GPIO_MAX 29u /* GPIO 0..28 */
@@ -114,6 +117,20 @@ static bool pin_reserved(uint8_t pin) {
         if ((int)pin == CONFIG_ETH_W5500_SCK ||
             (int)pin == CONFIG_ETH_W5500_MOSI ||
             (int)pin == CONFIG_ETH_W5500_MISO) {
+            return true;
+        }
+    }
+#endif
+
+#if CONFIG_BTGW_SD_SPI
+    if ((int)pin == CONFIG_BTGW_SD_CS) { return true; }
+#if CONFIG_BTGW_SD_CD_PIN >= 0
+    if ((int)pin == CONFIG_BTGW_SD_CD_PIN) { return true; }
+#endif
+    if (sd_c5_mounted()) {
+        if ((int)pin == CONFIG_BTGW_SD_SCK ||
+            (int)pin == CONFIG_BTGW_SD_MOSI ||
+            (int)pin == CONFIG_BTGW_SD_MISO) {
             return true;
         }
     }

@@ -228,6 +228,7 @@ int ble_pex_ws_list_subs(uint16_t *conns, int max) { (void)conns; (void)max; ret
 #include "freertos/task.h"
 #include "fs_lfs.h"
 #include "launch_esp.h"
+#include "wg_c5.h"
 #include "mdns_adv.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -1696,7 +1697,7 @@ static bool policy_allows_layer3(uint32_t now) {
     case BLE_DISC_WIFI:
         return launch_esp_wifi_up();
     case BLE_DISC_WIREGUARD:
-        return false; /* WireGuard not built on ESP32 */
+        return wg_c5_is_confirmed();
     case BLE_DISC_RECENT_BOOT:
         if (!s_boot_armed) arm_boot_timer(now);
         if (s_periph_links > 0) {

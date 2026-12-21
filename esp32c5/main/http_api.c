@@ -41,9 +41,16 @@
 #include "serial_cli.h"
 #include "smp_udp.h"
 #include "web_static.h"
+#include "wg_c5.h"
 #include "wifi_sta.h"
 #if CONFIG_BTGW_USBH_MAX3421
 #include "usb/usbh_esp_core.h"
+#endif
+#if CONFIG_BTGW_SD_SPI
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include "sd_c5.h"
 #endif
 
 static const char *TAG = "http";
@@ -890,9 +897,9 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
                  "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\"],"
 #endif
 #if CONFIG_BTGW_USBH_MAX3421
-                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\",\"usb\"%s],"
+                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\",\"usb\"%s%s%s],"
 #else
-                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\"%s],"
+                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\"%s%s%s],"
 #endif
                  "\"events\":[\"fs.changed\",\"pex.changed\",\"sys.sub\",\"sys.ping\"],"
                  "\"fs\":{\"mounted\":%s,\"block\":%lu,\"size\":%lu,\"used\":%lu,\"free\":%lu,\"blocks\":%lu,\"used_blocks\":%lu},"
@@ -900,7 +907,17 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
                  (unsigned long long)(esp_timer_get_time() / 1000), web_static_has_index() ? 1 : 0,
                  mdns_adv_hostname(),
 #if CONFIG_C5_BLE
-                 ",\"bt\",\"scan\""
+                 ",\"bt\",\"scan\"",
+#else
+                 "",
+#endif
+#if CONFIG_BTGW_SD_SPI
+                 ",\"sd\"",
+#else
+                 "",
+#endif
+#if CONFIG_BTGW_WIREGUARD
+                 ",\"wg\""
 #else
                  ""
 #endif
@@ -952,14 +969,16 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
          * /api/fs never serves. The name is a bare identifier. The reply
          * carries the length, not the content. */
         char name[32];
-        static char body[1024];
         if (!pex_json_str(frame, "params.name", name, sizeof name) || !name[0]) { *err = "need \"name\""; return -1; }
         for (const char *q = name; *q; q++) {
             bool ok = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
                       (*q >= '0' && *q <= '9') || *q == '_' || *q == '-';
             if (!ok) { *err = "name must be letters, digits, underscore or dash"; return -1; }
         }
-        if (!pex_json_str(frame, "params.body", body, sizeof body)) {
+        char *body = (char *)malloc(1024u);
+        if (!body) { *err = "out of memory"; return -1; }
+        if (!pex_json_str(frame, "params.body", body, 1024u)) {
+            free(body);
             *err = "need \"body\" (the file contents, as a JSON string)";
             return -1;
         }
@@ -968,6 +987,7 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
         size_t len = strlen(body);
         int w = fs_write_file(path, body, len);
         memset(body, 0, len);
+        free(body);
         if (w) { *err = "write failed"; return -1; }
         snprintf(dst, cap, "{\"stored\":\"%s\",\"bytes\":%u,\"readable\":false}", path, (unsigned)len);
         return 0;
@@ -1033,6 +1053,45 @@ static int op_wifi(const char *op, const char *frame, char *dst, size_t cap, con
 
 static void fs_norm_path(char *p);
 
+#if CONFIG_BTGW_SD_SPI
+static bool fs_is_sd_path(const char *path, const char **rel_out) {
+    if (!path) return false;
+    if (strcmp(path, "sd") == 0) {
+        if (rel_out) *rel_out = "";
+        return true;
+    }
+    if (strncmp(path, "sd/", 3) == 0) {
+        if (rel_out) *rel_out = path + 3;
+        return true;
+    }
+    return false;
+}
+
+static esp_err_t sd_status_get(httpd_req_t *req) {
+    static char jbuf[768];
+    int n = sd_c5_status_json(jbuf, sizeof jbuf);
+    if (n < 0) return httpd_resp_send_500(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, jbuf, n);
+}
+
+static int op_sd(const char *op, char *dst, size_t cap, const char **err, const char **code) {
+    if (!strcmp(op, "sd.remount")) {
+        (void)sd_c5_remount();
+    } else if (strcmp(op, "sd.status") != 0) {
+        *code = "unknown_op";
+        *err = "not supported on this image";
+        return -1;
+    }
+    if (sd_c5_status_json(dst, cap) < 0) {
+        *err = "status too large";
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 static int op_fs_stat(const char *frame, char *dst, size_t cap, const char **err) {
     char one_path[140];
     if (pex_json_str(frame, "params.path", one_path, sizeof one_path)) {
@@ -1041,6 +1100,19 @@ static int op_fs_stat(const char *frame, char *dst, size_t cap, const char **err
             snprintf(dst, cap, "{\"path\":\"\",\"exists\":true,\"dir\":true,\"size\":0}");
             return 0;
         }
+#if CONFIG_BTGW_SD_SPI
+        const char *sd_rel = NULL;
+        if (fs_is_sd_path(one_path, &sd_rel)) {
+            char vpath[180];
+            struct stat st;
+            bool ok = sd_c5_mounted() && sd_c5_vfs_path(sd_rel, vpath, sizeof vpath) && stat(vpath, &st) == 0;
+            bool is_dir = ok && S_ISDIR(st.st_mode);
+            snprintf(dst, cap, "{\"path\":\"%s\",\"exists\":%s,\"dir\":%s,\"size\":%lu}",
+                     one_path, ok ? "true" : "false", is_dir ? "true" : "false",
+                     (unsigned long)(ok && !is_dir ? st.st_size : 0));
+            return 0;
+        }
+#endif
         if (cfg_hidden(one_path)) {
             snprintf(dst, cap, "{\"path\":\"%s\",\"exists\":false,\"dir\":false,\"size\":0}", one_path);
             return 0;
@@ -1475,6 +1547,45 @@ static int op_fs_read(const char *frame, char *dst, size_t cap, const char **err
     pex_json_int(frame, "params.len", &len);
     if (offset < 0) { *code = "bad_request"; *err = "bad offset"; return -1; }
     if (len <= 0 || len > WS_FILE_RAW) len = WS_FILE_RAW;
+#if CONFIG_BTGW_SD_SPI
+    {
+        fs_norm_path(path);
+        const char *sd_rel = NULL;
+        if (fs_is_sd_path(path, &sd_rel)) {
+            char vpath[180];
+            struct stat st;
+            if (!sd_c5_mounted() || !sd_rel[0] || !sd_c5_vfs_path(sd_rel, vpath, sizeof vpath) ||
+                stat(vpath, &st) != 0 || S_ISDIR(st.st_mode)) {
+                *code = "not_found"; *err = "not found"; return -1;
+            }
+            size = (uint32_t)st.st_size;
+            off = (uint32_t)offset;
+            if (off >= size) {
+                snprintf(dst, cap, "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":0,\"eof\":true,\"data\":\"\"}",
+                         path, (unsigned long)off, (unsigned long)size);
+                return 0;
+            }
+            n = (uint32_t)len;
+            if (off + n > size) n = size - off;
+            FILE *fp = fopen(vpath, "rb");
+            if (!fp) { *code = "not_found"; *err = "not found"; return -1; }
+            if (fseek(fp, (long)off, SEEK_SET) != 0 || fread(raw, 1, n, fp) != n) {
+                fclose(fp);
+                *code = "io"; *err = "read failed"; return -1;
+            }
+            fclose(fp);
+            if (!ws_b64_encode(raw, n, b64, sizeof b64)) { *code = "io"; *err = "encode"; return -1; }
+            bool is_gz = (off == 0 && path_is_gz(path) && n >= 2 && raw[0] == 0x1fu && raw[1] == 0x8bu);
+            w = snprintf(dst, cap,
+                         "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%lu,\"eof\":%s%s,\"data\":\"%s\"}",
+                         path, (unsigned long)off, (unsigned long)size, (unsigned long)n,
+                         (off + n >= size) ? "true" : "false",
+                         is_gz ? ",\"encoding\":\"gzip\"" : "", b64);
+            if (w < 0 || (size_t)w >= cap) { *code = "too_large"; *err = "read"; return -1; }
+            return 0;
+        }
+    }
+#endif
     f = fs_open_read(path, &size);
     if (!f) { *code = "not_found"; *err = "not found"; return -1; }
     off = (uint32_t)offset;
@@ -1636,6 +1747,53 @@ static int op_fs_list(const char *frame, char *dst, size_t cap, const char **err
         *err = "bad path";
         return -1;
     }
+#if CONFIG_BTGW_SD_SPI
+    const char *sd_rel = NULL;
+    if (fs_is_sd_path(path, &sd_rel)) {
+        char vpath[180];
+        if (!sd_c5_mounted() || !sd_c5_vfs_path(sd_rel, vpath, sizeof vpath)) {
+            *code = "not_found"; *err = "SD card not mounted"; return -1;
+        }
+        DIR *dp = opendir(vpath);
+        if (!dp) { *code = "not_found"; *err = "not found"; return -1; }
+        char esc_path[280];
+        static char sd_entries_buf[ESP_FS_LIST_REPLY_MAX];
+        json_escape(esc_path, sizeof esc_path, path);
+        size_t max_reply = cap > 1u ? cap - 1u : 0u;
+        if (max_reply > ESP_FS_LIST_REPLY_MAX) max_reply = ESP_FS_LIST_REPLY_MAX;
+        size_t hdr_reserve = 100u + strlen(esc_path);
+        size_t budget = (max_reply > hdr_reserve) ? (max_reply - hdr_reserve) : 0u;
+        if (budget >= sizeof sd_entries_buf) budget = sizeof sd_entries_buf - 1u;
+        sd_entries_buf[0] = '\0';
+        esp_fs_list_acc_t acc;
+        memset(&acc, 0, sizeof acc);
+        acc.dir = path;
+        acc.offset = offset;
+        acc.max = max_entries;
+        acc.budget = budget;
+        acc.buf = sd_entries_buf;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char ep[sizeof vpath + sizeof de->d_name + 2u];
+            snprintf(ep, sizeof ep, "%s/%s", vpath, de->d_name);
+            struct stat st;
+            bool is_dir = false;
+            size_t sz = 0;
+            if (stat(ep, &st) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                sz = is_dir ? 0u : (size_t)st.st_size;
+            }
+            esp_fs_list_cb(de->d_name, is_dir, sz, &acc);
+        }
+        closedir(dp);
+        snprintf(dst, cap,
+                 "{\"path\":\"%s\",\"offset\":%lld,\"total\":%lld,\"more\":%s,\"next_offset\":%lld,\"entries\":[%s]}",
+                 esc_path, (long long)offset, (long long)acc.total,
+                 acc.more ? "true" : "false", (long long)(offset + acc.added), sd_entries_buf);
+        return 0;
+    }
+#endif
     if (path[0] && !fs_is_dir(path)) {
         *code = "not_found";
         *err = "not found";
@@ -2026,6 +2184,23 @@ static int dispatch_op(const char *frame, char *dst, size_t cap,
 #if CONFIG_BTGW_USBH_MAX3421
     else if (!strncmp(op, "usb.", 4)) rc = usbh_esp_rpc_op(op, frame, result, rcap, &err, &code);
 #endif
+#if CONFIG_BTGW_SD_SPI
+    else if (!strncmp(op, "sd.", 3)) rc = op_sd(op, result, rcap, &err, &code);
+#endif
+#if CONFIG_BTGW_WIREGUARD
+    else if (!strcmp(op, "wg.status")) {
+        size_t n = wg_c5_status_json(result, rcap);
+        if (!n) { code = "unavailable"; err = "no wireguard status"; rc = -1; }
+        else rc = 0;
+    } else if (!strcmp(op, "wg.up")) {
+        if (!wg_c5_up()) { code = "not_configured"; err = "cfg/wireguard.json is missing or incomplete"; rc = -1; }
+        else { snprintf(result, rcap, "{\"up\":true}"); rc = 0; }
+    } else if (!strcmp(op, "wg.down")) {
+        wg_c5_down();
+        snprintf(result, rcap, "{\"up\":false}");
+        rc = 0;
+    }
+#endif
     else if (!strcmp(op, "ui.list")) {
         rc = pex_esp_ui_list_json(result, rcap);
         if (rc) err = "ui list too large";
@@ -2249,6 +2424,9 @@ void http_api_start(void) {
         { .uri = "/api/psram/cache", .method = HTTP_POST, .handler = psram_cache_post },
         { .uri = "/api/pex/install", .method = HTTP_POST, .handler = pex_install_post },
         { .uri = "/api/pex/stream/*", .method = HTTP_POST, .handler = pex_stream_post },
+#if CONFIG_BTGW_SD_SPI
+        { .uri = "/api/sd", .method = HTTP_GET, .handler = sd_status_get },
+#endif
 #if CONFIG_BTGW_ROLE_HW
         { .uri = "/console", .method = HTTP_GET, .handler = role_console },
         { .uri = "/input", .method = HTTP_POST, .handler = role_input },

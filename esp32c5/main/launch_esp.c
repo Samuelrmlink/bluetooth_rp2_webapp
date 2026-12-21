@@ -25,10 +25,12 @@
 
 #include "fs_lfs.h"
 #include "http_api.h"
+#include "wg_c5.h"
 #include "wifi_sta.h"
 #define LAUNCH_ESP_USE_LWIP_ICMP 1
 #else
 #define LAUNCH_ESP_USE_LWIP_ICMP 0
+static inline bool wg_c5_is_confirmed(void) { return false; }
 #endif
 
 /* PEX runtime JSON helpers (pex/runtime/groups/pex_json.c). */
@@ -700,6 +702,7 @@ static void debounce_update(gate_deb_t *d, bool raw, uint32_t up_ms, uint32_t do
 static bool gate_deb_up(const char *w) {
     if (strcmp(w, "boot") == 0) return true;
     if (strcmp(w, "wifi") == 0) return s_wifi_deb.up;
+    if (strcmp(w, "wireguard") == 0) return wg_c5_is_confirmed();
     return false;
 }
 
@@ -708,7 +711,8 @@ static bool gate_open_for(const char *w) {
     if (s_now) return true;
     if (strcmp(w, "boot") == 0) return true;
     if (strcmp(w, "wifi") == 0) return s_wifi_deb.up;
-    return false; /* wireguard, meshtastic, or unknown: held on ESP32 */
+    if (strcmp(w, "wireguard") == 0) return wg_c5_is_confirmed();
+    return false;
 }
 
 static uint32_t gate_cooldown_ms(const char *w) {
@@ -993,18 +997,21 @@ size_t launch_esp_status_json(char *dst, size_t cap) {
         if (s_ent[i].started) started++;
     }
 
+    bool wg_ok = wg_c5_is_confirmed();
     int hdr = snprintf(dst, cap,
         "{\"when\":\"%s\",\"source\":\"%s\",\"phase\":\"%s\",\"reason\":\"\","
         "\"safe_mode\":false,\"watchdog\":false,\"gate\":%s,"
-        "\"gates\":{\"boot\":true,\"wifi\":%s,\"wireguard\":false},"
-        "\"gates_raw\":{\"wifi\":%s,\"wifi_rtt_ms\":%ld,\"wireguard\":false,\"wireguard_rtt_ms\":-1},"
+        "\"gates\":{\"boot\":true,\"wifi\":%s,\"wireguard\":%s},"
+        "\"gates_raw\":{\"wifi\":%s,\"wifi_rtt_ms\":%ld,\"wireguard\":%s,\"wireguard_rtt_ms\":-1},"
         "\"gates_cfg\":%s,"
         "\"now\":%s,\"index\":%d,\"count\":%d,\"entries\":[",
         when, s_fallback ? "fallback" : "launch", phase_name(),
         gate_open_for(s_when) ? "true" : "false",
         s_wifi_deb.up ? "true" : "false",
+        wg_ok ? "true" : "false",
         wifi_raw ? "true" : "false",
         (long)wifi_rtt,
+        wg_ok ? "true" : "false",
         gcfg,
         s_now ? "true" : "false",
         started, active);

@@ -15,7 +15,12 @@ CONFIG_HTTPD_MAX_URI_LEN=512
 # httpd gets LWIP_MAX_SOCKETS - 6 sessions (http_api.c): 10, so a browser's
 # 6 keep-alive connections, its websocket and a second tab all fit.
 CONFIG_LWIP_MAX_SOCKETS=16
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# WireGuard handshakes (x25519 + blake2s + chacha20poly1305) run in wireguardif_tmr
+# and wireguardif_network_rx on the lwIP tcpip (tiT) task; 3072 B overflows on
+# the very first handshake, while 5120 B fits WireGuard + lwIP TX with margin
+# without starving internal HP SRAM at boot.
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=5120
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
 # PEX modules are a contiguous RAM copy (medany). The PMP IDRAM split
 # marks DRAM non-executable, so a module in the DRAM pool faults on the
 # first instruction. Leave the split off on this image.
@@ -36,6 +41,13 @@ CONFIG_LWIP_DHCP_DOES_ACD_CHECK=y
 # The ethernet task calls netif, DHCP, AutoIP, and ethernet_input directly.
 # Without this, LOCK_TCPIP_CORE() is empty and those calls race the tcpip thread.
 CONFIG_LWIP_TCPIP_CORE_LOCKING=y
+# Keep esp_netif's handle in netif->client_data (LWIP_ESP_NETIF_DATA=1) rather
+# than netif->state, so raw lwIP netifs like wireguardif (which store their own
+# device struct in netif->state) don't crash esp_netif's netif_callback_fn().
+CONFIG_ESP_NETIF_BRIDGE_EN=y
 # Keep UART0 as the unconditional raw debug console while serial_cli exclusively
 # owns USB-Serial/JTAG (teeing logs in CLI mode and staying clean in RPC/SMP).
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# Pause 3 s before rebooting on panic so esptool/OpenOCD always have a clean
+# stationary window instead of colliding with a tight panic-reboot loop.
+CONFIG_ESP_SYSTEM_PANIC_REBOOT_DELAY_SECONDS=3

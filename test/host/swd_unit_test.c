@@ -59,13 +59,21 @@ static int g_next_tid = 1;
 /* Simulated async FS (lfs:/ sync, sd:/ async via PEX_EPENDING) */
 typedef struct {
     int used;
-    char path[64];
+    char path[128];
     const uint8_t *data;
+    uint8_t *wbuf;
+    uint32_t wcap;
     uint32_t size;
     uint32_t pos;
     int is_sd;
+    int writable;
 } sim_file_t;
 static sim_file_t g_files[8];
+static int g_sd_mounted = 1;
+static char g_log_file_path[128];
+static uint8_t g_log_file_buf[4096];
+static uint32_t g_log_file_len;
+static int g_log_file_removed;
 
 typedef struct {
     int pending;
@@ -556,12 +564,64 @@ static void reg_file(const char *path, const uint8_t *data, uint32_t size) {
     g_nreg++;
 }
 
+int pex_fs_media(pex_fs_media_t *out) {
+    if (!out) { return PEX_EINVAL; }
+    memset(out, 0, sizeof *out);
+    out->lfs_ok = 1;
+    out->lfs_free = 512u * 1024u;
+    out->lfs_total = 1024u * 1024u;
+    if (g_sd_mounted) {
+        strcpy(out->sd_state, "ok");
+        out->sd_free = 64u * 1024u * 1024u;
+        out->sd_total = 128u * 1024u * 1024u;
+    } else {
+        strcpy(out->sd_state, "none");
+    }
+    return PEX_OK;
+}
+int pex_fs_mkdir(const char *path, pex_fs_cb cb, void *arg) {
+    if (strncmp(path, "sd:/", 4) == 0 && cb) {
+        g_sd_pend.pending = 1; g_sd_pend.cb = cb; g_sd_pend.arg = arg; g_sd_pend.rc = PEX_OK;
+        return PEX_EPENDING;
+    }
+    return PEX_OK;
+}
+int pex_fs_remove(const char *path, pex_fs_cb cb, void *arg) {
+    (void)cb; (void)arg;
+    if (strcmp(path, g_log_file_path) == 0) {
+        g_log_file_removed = 1;
+        return PEX_OK;
+    }
+    return PEX_ENOENT;
+}
 int pex_fs_open(const char *path, int mode, pex_fs_cb cb, void *arg) {
-    (void)mode;
+    if (mode == PEX_FS_WRITE || mode == PEX_FS_APPEND) {
+        for (int fd = 0; fd < 8; fd++) {
+            if (!g_files[fd].used) {
+                memset(&g_files[fd], 0, sizeof g_files[fd]);
+                g_files[fd].used = 1;
+                snprintf(g_files[fd].path, sizeof g_files[fd].path, "%s", path);
+                snprintf(g_log_file_path, sizeof g_log_file_path, "%s", path);
+                g_files[fd].wbuf = g_log_file_buf;
+                g_files[fd].wcap = sizeof g_log_file_buf;
+                g_files[fd].writable = 1;
+                g_files[fd].is_sd = (strncmp(path, "sd:/", 4) == 0);
+                g_log_file_len = 0;
+                g_log_file_removed = 0;
+                if (g_files[fd].is_sd && cb) {
+                    g_sd_pend.pending = 1; g_sd_pend.cb = cb; g_sd_pend.arg = arg; g_sd_pend.rc = fd;
+                    return PEX_EPENDING;
+                }
+                return fd;
+            }
+        }
+        return PEX_ENOMEM;
+    }
     for (int i = 0; i < g_nreg; i++) {
         if (strcmp(g_reg_files[i].path, path) == 0) {
             for (int fd = 0; fd < 8; fd++) {
                 if (!g_files[fd].used) {
+                    memset(&g_files[fd], 0, sizeof g_files[fd]);
                     g_files[fd].used = 1;
                     g_files[fd].data = g_reg_files[i].data;
                     g_files[fd].size = g_reg_files[i].size;
@@ -578,6 +638,20 @@ int pex_fs_open(const char *path, int mode, pex_fs_cb cb, void *arg) {
         }
     }
     return PEX_ENOENT;
+}
+int pex_fs_write(int fd, const void *buf, size_t n, pex_fs_cb cb, void *arg) {
+    if (fd < 0 || fd >= 8 || !g_files[fd].used || !g_files[fd].writable) { return PEX_EINVAL; }
+    uint32_t take = (uint32_t)n;
+    if (g_files[fd].pos + take > g_files[fd].wcap) { take = g_files[fd].wcap - g_files[fd].pos; }
+    memcpy(g_files[fd].wbuf + g_files[fd].pos, buf, take);
+    g_files[fd].pos += take;
+    if (g_files[fd].pos > g_files[fd].size) { g_files[fd].size = g_files[fd].pos; }
+    g_log_file_len = g_files[fd].size;
+    if (g_files[fd].is_sd && cb) {
+        g_sd_pend.pending = 1; g_sd_pend.cb = cb; g_sd_pend.arg = arg; g_sd_pend.rc = (int)take;
+        return PEX_EPENDING;
+    }
+    return (int)take;
 }
 int pex_fs_seek(int fd, uint32_t pos, pex_fs_cb cb, void *arg) {
     if (fd < 0 || fd >= 8 || !g_files[fd].used) { return PEX_EINVAL; }
@@ -878,6 +952,62 @@ int main(void) {
     expect(call_op("swd.rtt", "{\"action\":\"write\",\"ch\":0,\"data\":\"PING\"}", reply, sizeof reply) > 0,
            "rtt down-channel write");
     expect(memcmp(g_mcu.ram + dn_off, "PING", 4) == 0, "down-channel data written to target SRAM");
+
+    /* 8b. Headless RTT backend logger (async sd:/, pause/resume, stop, delete, lfs:/ fallback) */
+    g_sd_mounted = 1;
+    expect(call_op("swd.rtt", "{\"action\":\"log_start\",\"vol\":\"auto\",\"name\":\"test_sd.log\"}",
+                   reply, sizeof reply) > 0, "rtt log_start on auto->sd");
+    sim_pump(10, 5); /* completes async mkdir + open */
+    /* Feed RTT up data: "PART1_" */
+    memcpy(g_mcu.ram + up_off + 6, "PART1_", 6);
+    wr32(g_mcu.ram + cb_off + 24 + 12, 12); /* WrOff=12, RdOff=6 */
+    sim_pump(40, 20);
+    /* Pause -> feed "SKIP__" -> should NOT be logged */
+    expect(call_op("swd.rtt", "{\"action\":\"log_pause\"}", reply, sizeof reply) > 0, "rtt log_pause");
+    memcpy(g_mcu.ram + up_off + 12, "SKIP__", 6);
+    wr32(g_mcu.ram + cb_off + 24 + 12, 18);
+    sim_pump(20, 20);
+    /* Resume -> feed "PART2!" -> should be logged */
+    expect(call_op("swd.rtt", "{\"action\":\"log_resume\"}", reply, sizeof reply) > 0, "rtt log_resume");
+    memcpy(g_mcu.ram + up_off + 18, "PART2!", 6);
+    wr32(g_mcu.ram + cb_off + 24 + 12, 24);
+    sim_pump(20, 20);
+    expect(call_op("swd.rtt", "{\"action\":\"log_stop\"}", reply, sizeof reply) > 0, "rtt log_stop");
+    sim_pump(20, 10);
+    expect(strcmp(g_log_file_path, "sd:/rtt_logs/test_sd.log") == 0, "log path is sd:/rtt_logs/test_sd.log");
+    expect(g_log_file_len == 12 && memcmp(g_log_file_buf, "PART1_PART2!", 12) == 0,
+           "async SD RTT log captured PART1_PART2! and skipped paused data");
+    expect(call_op("swd.rtt", "{\"action\":\"log_delete\",\"path\":\"sd:/rtt_logs/test_sd.log\"}",
+                   reply, sizeof reply) > 0 && g_log_file_removed == 1, "rtt log_delete removes SD log");
+
+    /* Fallback to lfs:/ when SD is not mounted */
+    g_sd_mounted = 0;
+    expect(call_op("swd.rtt", "{\"action\":\"log_start\",\"vol\":\"sd\"}", reply, sizeof reply) < 0,
+           "explicit vol=sd fails when SD not mounted");
+    expect(call_op("swd.rtt", "{\"action\":\"log_start\",\"vol\":\"auto\",\"name\":\"test_lfs.log\"}",
+                   reply, sizeof reply) > 0, "auto falls back to lfs:/ when SD absent");
+    expect(strcmp(g_log_file_path, "lfs:/rtt_logs/test_lfs.log") == 0, "fallback log path is lfs:/rtt_logs/test_lfs.log");
+    expect(call_op("swd.rtt", "{\"action\":\"log_stop\"}", reply, sizeof reply) > 0, "stop lfs log");
+
+    /* 8c. Atomic boot_capture: reset-halt -> clear stale CB -> wait for magic -> capture & log from boot */
+    int prev_resets = g_mcu.reset_count;
+    expect(call_op("swd.rtt",
+                   "{\"action\":\"boot_capture\",\"record\":true,\"vol\":\"lfs\",\"name\":\"boot.log\",\"poll_ms\":5}",
+                   reply, sizeof reply) > 0, "rtt boot_capture armed");
+    expect(g_mcu.reset_count == prev_resets + 1, "boot_capture issued SYSRESETREQ");
+    expect(!(g_mcu.dhcsr & (1u << 17)), "boot_capture resumed target");
+    /* Verify stale magic at cb_off was zeroed (so it is waiting for SEGGER_RTT_Init) */
+    expect(memcmp(g_mcu.ram + cb_off, "SEGGER RTT", 10) != 0, "boot_capture cleared stale RTT magic");
+    sim_pump(5, 5);
+    /* Simulate target firmware running SEGGER_RTT_Init() and logging "BOOT_OK!" */
+    memcpy(g_mcu.ram + cb_off, "SEGGER RTT\0\0\0\0\0\0", 16);
+    wr32(g_mcu.ram + cb_off + 24 + 12, 8); /* WrOff=8 */
+    wr32(g_mcu.ram + cb_off + 24 + 16, 0); /* RdOff=0 */
+    memcpy(g_mcu.ram + up_off, "BOOT_OK!", 8);
+    sim_pump(20, 5);
+    expect(call_op("swd.rtt", "{\"action\":\"log_stop\"}", reply, sizeof reply) > 0, "stop boot log");
+    expect(g_log_file_len == 8 && memcmp(g_log_file_buf, "BOOT_OK!", 8) == 0,
+           "boot_capture attached on magic re-init and logged BOOT_OK!");
 
     /* 9. Clean unload releases GPIOs and removes bus ops */
     expect(pex_main(&host, PEX_APP_STOP, NULL) == PEX_OK, "PEX_APP_STOP");

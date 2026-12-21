@@ -64,7 +64,7 @@ static struct wireguard_peer *peer_lookup_by_allowed_ip(struct wireguard_device 
 		tmp = &device->peers[x];
 		if (tmp->valid) {
 			for (y=0; y < WIREGUARD_MAX_SRC_IPS; y++) {
-				if ((tmp->allowed_source_ips[y].valid) && ip_addr_netcmp(ipaddr, &tmp->allowed_source_ips[y].ip, &tmp->allowed_source_ips[y].mask)) {
+				if ((tmp->allowed_source_ips[y].valid) && ip4_addr_netcmp(ipaddr, ip_2_ip4(&tmp->allowed_source_ips[y].ip), ip_2_ip4(&tmp->allowed_source_ips[y].mask))) {
 					result = tmp;
 					break;
 				}
@@ -113,7 +113,7 @@ static err_t wireguardif_peer_output(struct netif *netif, struct pbuf *q, struct
 	return wg_udp_send(device->udp_pcb, q, &peer->ip, peer->port);
 }
 
-static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip4_addr_t *ipaddr, u16_t port) {
+static err_t wireguardif_device_output(struct wireguard_device *device, struct pbuf *q, const ip_addr_t *ipaddr, u16_t port) {
 	return wg_udp_send(device->udp_pcb, q, ipaddr, port);
 }
 
@@ -357,7 +357,7 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 								ip_addr_copy_from_ip4(src_ip, iphdr->src);
 								for (x=0; x < WIREGUARD_MAX_SRC_IPS; x++) {
 									if (peer->allowed_source_ips[x].valid) {
-										if (ip_addr_netcmp(&src_ip, &peer->allowed_source_ips[x].ip, &peer->allowed_source_ips[x].mask)) {
+										if (ip4_addr_netcmp(ip_2_ip4(&src_ip), ip_2_ip4(&peer->allowed_source_ips[x].ip), ip_2_ip4(&peer->allowed_source_ips[x].mask))) {
 											src_ok = true;
 											header_len = PP_NTOHS(IPH_LEN(iphdr));
 											break;
@@ -473,20 +473,21 @@ static size_t get_source_addr_port(const ip_addr_t *addr, u16_t port, uint8_t *b
 
 #if LWIP_IPV4
 	if (IP_IS_V4(addr) && (buflen >= 4)) {
-		U32TO8_BIG(buf + result, PP_NTOHL(ip4_addr_get_u32(addr)));
+		U32TO8_BIG(buf + result, PP_NTOHL(ip4_addr_get_u32(ip_2_ip4(addr))));
 		result += 4;
 	}
 #endif
 #if LWIP_IPV6
-	if (IP_IS_V4(addr) && (buflen >= 16)) {
-		U16TO8_BIG(buf + result + 0, IP6_ADDR_BLOCK1(addr));
-		U16TO8_BIG(buf + result + 2, IP6_ADDR_BLOCK2(addr));
-		U16TO8_BIG(buf + result + 4, IP6_ADDR_BLOCK3(addr));
-		U16TO8_BIG(buf + result + 6, IP6_ADDR_BLOCK4(addr));
-		U16TO8_BIG(buf + result + 8, IP6_ADDR_BLOCK5(addr));
-		U16TO8_BIG(buf + result + 10, IP6_ADDR_BLOCK6(addr));
-		U16TO8_BIG(buf + result + 12, IP6_ADDR_BLOCK7(addr));
-		U16TO8_BIG(buf + result + 14, IP6_ADDR_BLOCK8(addr));
+	if (IP_IS_V6(addr) && (buflen >= 16)) {
+		const ip6_addr_t *a6 = ip_2_ip6(addr);
+		U16TO8_BIG(buf + result + 0, IP6_ADDR_BLOCK1(a6));
+		U16TO8_BIG(buf + result + 2, IP6_ADDR_BLOCK2(a6));
+		U16TO8_BIG(buf + result + 4, IP6_ADDR_BLOCK3(a6));
+		U16TO8_BIG(buf + result + 6, IP6_ADDR_BLOCK4(a6));
+		U16TO8_BIG(buf + result + 8, IP6_ADDR_BLOCK5(a6));
+		U16TO8_BIG(buf + result + 10, IP6_ADDR_BLOCK6(a6));
+		U16TO8_BIG(buf + result + 12, IP6_ADDR_BLOCK7(a6));
+		U16TO8_BIG(buf + result + 14, IP6_ADDR_BLOCK8(a6));
 		result += 16;
 	}
 #endif
@@ -1050,11 +1051,11 @@ void wireguardif_peer_init(struct wireguardif_peer *peer) {
 	memset(peer, 0, sizeof(struct wireguardif_peer));
 	// Caller must provide 'public_key'
 	peer->public_key = NULL;
-	ip4_addr_set_any(&peer->endpoint_ip);
+	ip_addr_set_any(false, &peer->endpoint_ip);
 	peer->endport_port = WIREGUARDIF_DEFAULT_PORT;
 	peer->keep_alive = WIREGUARDIF_KEEPALIVE_DEFAULT;
-	ip4_addr_set_any(&peer->allowed_ip);
-	ip4_addr_set_any(&peer->allowed_mask);
+	ip_addr_set_any(false, &peer->allowed_ip);
+	ip_addr_set_any(false, &peer->allowed_mask);
 	memset(peer->greatest_timestamp, 0, sizeof(peer->greatest_timestamp));
 	peer->preshared_key = NULL;
 }

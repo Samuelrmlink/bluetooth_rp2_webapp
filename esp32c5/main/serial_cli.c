@@ -9,6 +9,8 @@
 
 #include "sdkconfig.h"
 #include "driver/usb_serial_jtag.h"
+#include "soc/usb_serial_jtag_reg.h"
+#include "soc/usb_serial_jtag_struct.h"
 #if CONFIG_BTGW_SERIAL_UART
 #include "driver/uart.h"
 #endif
@@ -29,7 +31,7 @@
 
 #define LINE_BUF_SZ 2560u
 #define USB_RX_BUF  1536
-#define USB_TX_BUF  512
+#define USB_TX_BUF  1024
 
 typedef enum {
     SERIAL_MODE_CLI = 0,
@@ -434,6 +436,13 @@ void serial_cli_init(void) {
         s_usb.ready = true;
         s_orig_vprintf = esp_log_set_vprintf(log_vprintf);
     }
+#ifdef USB_SERIAL_JTAG_SERIAL_TIMEOUT_EN
+    /* Auto-clear unread host->chip EP1 OUT packets after ~500 ms so a panic or
+     * hang never leaves Linux cdc_acm stuck in Bulk OUT NAK (esptool Write timeout).
+     * Persists across esp_rom_software_reset_cpu() because USJ is not reset. */
+    USB_SERIAL_JTAG.serial_ep_timeout1.serial_timeout_max = 24000000u;
+    USB_SERIAL_JTAG.serial_ep_timeout0.serial_timeout_en = 1u;
+#endif
 #if CONFIG_BTGW_SERIAL_UART
     if (!s_uart.ready) {
         uart_config_t ucfg = {

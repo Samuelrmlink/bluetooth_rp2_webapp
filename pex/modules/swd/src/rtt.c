@@ -1,12 +1,17 @@
 #include "pex.h"
 #include "rtt.h"
+#include "rtt_log.h"
 
 #ifdef CONFIG_SWD_RTT
 
-#define RTT_SCAN_CHUNK 512u
-#define RTT_POLL_CHUNK 256u
-#define RTT_HDR_BYTES  24u
-#define RTT_DESC_BYTES 24u
+#define RTT_SCAN_CHUNK        512u
+#define RTT_SCAN_CHUNKS_TICK  8u
+#define RTT_SCAN_BUDGET_MS    8u
+#define RTT_POLL_CHUNK        256u
+#define RTT_HDR_BYTES         24u
+#define RTT_DESC_BYTES        24u
+#define RTT_META_CHANS        8u
+#define RTT_NAME_MAX          16u
 
 typedef struct {
     uint32_t pBuffer;
@@ -14,6 +19,11 @@ typedef struct {
     uint32_t WrOff;
     uint32_t RdOff;
 } rtt_chan_t;
+
+typedef struct {
+    char     name[RTT_NAME_MAX];
+    uint32_t size;
+} rtt_meta_t;
 
 typedef struct {
     uint8_t  used;
@@ -37,6 +47,10 @@ static struct {
     uint32_t     poll_ms;
     uint32_t     n_up;
     uint32_t     n_down;
+    uint32_t     rx_bytes;
+    uint32_t     tx_bytes;
+    rtt_meta_t   up_meta[RTT_META_CHANS];
+    rtt_meta_t   down_meta[RTT_META_CHANS];
     uint8_t      overlap[15];
     int          have_overlap;
     rtt_sub_t    subs[SWD_RTT_MAX_SUBS];
@@ -65,6 +79,39 @@ static void pull_push(const uint8_t *data, uint32_t len) {
     }
 }
 
+static void read_meta_chan(uint32_t idx, int is_down, rtt_meta_t *out) {
+    memset(out, 0, sizeof *out);
+    uint32_t off = RTT_HDR_BYTES + (is_down ? (s_rtt.n_up + idx) : idx) * RTT_DESC_BYTES;
+    uint32_t words[3];
+    if (adiv5_mem_read_words(s_rtt.dap, s_rtt.cb_addr + off, words, 3) != PEX_OK) { return; }
+    uint32_t name_ptr = words[0];
+    out->size = words[2];
+    if (name_ptr != 0u && name_ptr != 0xFFFFFFFFu) {
+        uint8_t raw[RTT_NAME_MAX];
+        if (adiv5_mem_read(s_rtt.dap, name_ptr, raw, sizeof raw) == PEX_OK) {
+            size_t o = 0;
+            for (size_t i = 0; i + 1u < sizeof raw; i++) {
+                if (raw[i] == 0u) { break; }
+                if (raw[i] >= 0x20u && raw[i] < 0x7Fu) { out->name[o++] = (char)raw[i]; }
+            }
+            out->name[o] = '\0';
+        }
+    }
+}
+
+static void write_meta_array(pex_jw_t *w, const char *key, const rtt_meta_t *meta, uint32_t count) {
+    if (count > RTT_META_CHANS) { count = RTT_META_CHANS; }
+    pex_jw_arr(w, key);
+    for (uint32_t i = 0; i < count; i++) {
+        pex_jw_obj(w, NULL);
+        pex_jw_int(w, "id", (int64_t)i);
+        pex_jw_str(w, "name", meta[i].name);
+        pex_jw_int(w, "size", (int64_t)meta[i].size);
+        pex_jw_end(w);
+    }
+    pex_jw_end(w);
+}
+
 static int parse_cb(uint32_t cb_addr) {
     uint8_t hdr[RTT_HDR_BYTES];
     int rc = adiv5_mem_read(s_rtt.dap, cb_addr, hdr, RTT_HDR_BYTES);
@@ -78,13 +125,20 @@ static int parse_cb(uint32_t cb_addr) {
     s_rtt.n_down = ndn;
     s_rtt.attached = 1;
 
-    char ev[96];
+    uint32_t ulim = nup > RTT_META_CHANS ? RTT_META_CHANS : nup;
+    uint32_t dlim = ndn > RTT_META_CHANS ? RTT_META_CHANS : ndn;
+    for (uint32_t i = 0; i < ulim; i++) { read_meta_chan(i, 0, &s_rtt.up_meta[i]); }
+    for (uint32_t i = 0; i < dlim; i++) { read_meta_chan(i, 1, &s_rtt.down_meta[i]); }
+
+    char ev[384];
     pex_jw_t w;
     pex_jw_init(&w, ev, sizeof ev);
     pex_jw_obj(&w, NULL);
     pex_jw_int(&w, "addr", (int64_t)cb_addr);
     pex_jw_int(&w, "up", (int64_t)nup);
     pex_jw_int(&w, "down", (int64_t)ndn);
+    write_meta_array(&w, "up_ch", s_rtt.up_meta, ulim);
+    write_meta_array(&w, "down_ch", s_rtt.down_meta, dlim);
     pex_jw_end(&w);
     if (pex_jw_finish(&w) > 0) { pex_bus_emit("swd.rtt.attached", ev); }
     return PEX_OK;
@@ -103,7 +157,9 @@ static int read_chan_desc(uint32_t idx, int is_down, rtt_chan_t *out) {
 }
 
 static void dispatch_up_chunk(uint32_t ch, const uint8_t *data, uint32_t len) {
+    s_rtt.rx_bytes += len;
     if (ch == 0) { pull_push(data, len); }
+    swd_rtt_log_feed(ch, data, len);
 
     if (s_rtt.ws_emit) {
         static char ev[RTT_POLL_CHUNK * 2u + 64u];
@@ -142,31 +198,35 @@ static int rtt_poll_task(void *arg) {
     }
 
     if (!s_rtt.attached) {
-        if (s_rtt.scan_cur >= s_rtt.scan_end) {
-            s_rtt.scan_cur = s_rtt.scan_start;
-            s_rtt.have_overlap = 0;
-            return PEX_TASK_AGAIN;
-        }
-        uint32_t rem = s_rtt.scan_end - s_rtt.scan_cur;
-        uint32_t n = rem > RTT_SCAN_CHUNK ? RTT_SCAN_CHUNK : rem;
-        static uint8_t buf[15u + RTT_SCAN_CHUNK];
-        uint32_t pre = s_rtt.have_overlap ? 15u : 0u;
-        if (pre) { memcpy(buf, s_rtt.overlap, 15u); }
-        if (adiv5_mem_read(s_rtt.dap, s_rtt.scan_cur, buf + pre, n) != PEX_OK) {
-            return PEX_TASK_AGAIN;
-        }
-        uint32_t total = pre + n;
-        for (uint32_t i = 0; i + 16u <= total; i++) {
-            if (memcmp(buf + i, RTT_MAGIC, 16u) == 0) {
-                uint32_t found = s_rtt.scan_cur - pre + i;
-                if (parse_cb(found) == PEX_OK) { return PEX_TASK_AGAIN; }
+        uint32_t t0 = pex_ms();
+        for (uint32_t step = 0; step < RTT_SCAN_CHUNKS_TICK; step++) {
+            if (s_rtt.scan_cur >= s_rtt.scan_end) {
+                s_rtt.scan_cur = s_rtt.scan_start;
+                s_rtt.have_overlap = 0;
+                break;
             }
+            uint32_t rem = s_rtt.scan_end - s_rtt.scan_cur;
+            uint32_t n = rem > RTT_SCAN_CHUNK ? RTT_SCAN_CHUNK : rem;
+            static uint8_t buf[15u + RTT_SCAN_CHUNK];
+            uint32_t pre = s_rtt.have_overlap ? 15u : 0u;
+            if (pre) { memcpy(buf, s_rtt.overlap, 15u); }
+            if (adiv5_mem_read(s_rtt.dap, s_rtt.scan_cur, buf + pre, n) != PEX_OK) {
+                break;
+            }
+            uint32_t total = pre + n;
+            for (uint32_t i = 0; i + 16u <= total; i++) {
+                if (memcmp(buf + i, RTT_MAGIC, 16u) == 0) {
+                    uint32_t found = s_rtt.scan_cur - pre + i;
+                    if (parse_cb(found) == PEX_OK) { return PEX_TASK_AGAIN; }
+                }
+            }
+            if (total >= 15u) {
+                memcpy(s_rtt.overlap, buf + total - 15u, 15u);
+                s_rtt.have_overlap = 1;
+            }
+            s_rtt.scan_cur += n;
+            if ((uint32_t)(pex_ms() - t0) >= RTT_SCAN_BUDGET_MS) { break; }
         }
-        if (total >= 15u) {
-            memcpy(s_rtt.overlap, buf + total - 15u, 15u);
-            s_rtt.have_overlap = 1;
-        }
-        s_rtt.scan_cur += n;
         return PEX_TASK_AGAIN;
     }
 
@@ -195,16 +255,19 @@ static int rtt_poll_task(void *arg) {
 
         dispatch_up_chunk(ch, data, want);
     }
+    swd_rtt_log_pump();
     return PEX_TASK_AGAIN;
 }
 
 void swd_rtt_init(adiv5_ctx_t *dap) {
     memset(&s_rtt, 0, sizeof s_rtt);
     s_rtt.dap = dap;
+    swd_rtt_log_init();
 }
 
 void swd_rtt_deinit(void) {
     swd_rtt_stop();
+    swd_rtt_log_deinit();
     memset(s_rtt.subs, 0, sizeof s_rtt.subs);
 }
 
@@ -221,11 +284,22 @@ int swd_rtt_start(uint32_t cb_addr, int has_addr, uint32_t ch_mask, uint32_t pol
     s_rtt.scan_cur = s_rtt.scan_start;
     s_rtt.have_overlap = 0;
     s_rtt.attached = 0;
+    s_rtt.rx_bytes = 0;
+    s_rtt.tx_bytes = 0;
+    memset(s_rtt.up_meta, 0, sizeof s_rtt.up_meta);
+    memset(s_rtt.down_meta, 0, sizeof s_rtt.down_meta);
     s_rtt.pull_wr = s_rtt.pull_rd = 0;
 
     if (has_addr) {
         int rc = parse_cb(cb_addr);
-        if (rc < 0) { return rc; }
+        if (rc == PEX_ENOENT) {
+            /* Target may be halted at boot before SEGGER_RTT_Init(); poll this exact address. */
+            s_rtt.scan_start = cb_addr;
+            s_rtt.scan_end   = cb_addr + RTT_HDR_BYTES;
+            s_rtt.scan_cur   = cb_addr;
+        } else if (rc < 0) {
+            return rc;
+        }
     }
 
     int tid = pex_sched_every(s_rtt.poll_ms, rtt_poll_task, NULL);
@@ -242,6 +316,10 @@ void swd_rtt_stop(void) {
     }
     s_rtt.active = 0;
     s_rtt.attached = 0;
+}
+
+uint32_t swd_rtt_last_cb_addr(void) {
+    return s_rtt.cb_addr;
 }
 
 int swd_rtt_write_ch(uint32_t ch, const uint8_t *data, uint32_t len) {
@@ -273,6 +351,7 @@ int swd_rtt_write_ch(uint32_t ch, const uint8_t *data, uint32_t len) {
     uint32_t desc_off = RTT_HDR_BYTES + (s_rtt.n_up + ch) * RTT_DESC_BYTES + 12u;
     rc = adiv5_mem_write32(s_rtt.dap, s_rtt.cb_addr + desc_off, new_wr);
     if (rc < 0) { return rc; }
+    s_rtt.tx_bytes += put;
     return (int)put;
 }
 
@@ -325,6 +404,18 @@ int swd_rtt_status_json(char *dst, size_t cap) {
     pex_jw_int(&w, "poll_ms", (int64_t)s_rtt.poll_ms);
     pex_jw_bool(&w, "ws_emit", s_rtt.ws_emit);
     pex_jw_int(&w, "subs", subs);
+    pex_jw_int(&w, "scan_start", (int64_t)s_rtt.scan_start);
+    pex_jw_int(&w, "scan_end", (int64_t)s_rtt.scan_end);
+    pex_jw_int(&w, "scan_cur", (int64_t)s_rtt.scan_cur);
+    pex_jw_int(&w, "rx_bytes", (int64_t)s_rtt.rx_bytes);
+    pex_jw_int(&w, "tx_bytes", (int64_t)s_rtt.tx_bytes);
+    if (s_rtt.attached) {
+        write_meta_array(&w, "up_ch", s_rtt.up_meta, s_rtt.n_up);
+        write_meta_array(&w, "down_ch", s_rtt.down_meta, s_rtt.n_down);
+    }
+    pex_jw_obj(&w, "log");
+    swd_rtt_log_write_fields(&w);
+    pex_jw_end(&w);
     pex_jw_end(&w);
     return pex_jw_finish(&w);
 }

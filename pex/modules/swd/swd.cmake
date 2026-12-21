@@ -52,7 +52,7 @@ if(CONFIG_SWD_PHY_PIO)
     list(APPEND _swd_srcs ${_swd_dir}/src/swd_phy_pio.c)
 endif()
 if(CONFIG_SWD_RTT)
-    list(APPEND _swd_srcs ${_swd_dir}/src/rtt.c)
+    list(APPEND _swd_srcs ${_swd_dir}/src/rtt.c ${_swd_dir}/src/rtt_log.c)
 endif()
 if(CONFIG_SWD_TARGET_LFS)
     list(APPEND _swd_srcs
