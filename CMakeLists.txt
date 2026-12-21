@@ -156,6 +156,7 @@ add_executable(btgw
     src/util/panic_caller.c
     src/util/stackmark.c
     src/launch.c
+    src/launch_core.c
 )
 
 if(NOT CONFIG_PROTO_ANKER_CRYPTO AND NOT CONFIG_OTA AND NOT CONFIG_OTA_RP2040)

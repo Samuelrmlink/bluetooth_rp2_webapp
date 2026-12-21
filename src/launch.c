@@ -1,5 +1,6 @@
-/* Boot launcher. See launch.h. */
+/* Boot launcher (RP2350 / RP2040). Shared gate/config/status logic lives in launch_core.c. */
 #include "launch.h"
+#include "launch_core.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -43,64 +44,21 @@
 #include "lwip/prot/ip4.h"
 #endif
 
-#define LAUNCH_PATH     "cfg/launch.json"
-#define LAUNCH_ARM      0x4C41554Eu   /* 'LAUN' — scratch[2], free of crumb and the SDK */
-#define LAUNCH_ASKED    0x41534B44u   /* 'ASKD' — scratch[3]. scratch[4..7] are the SDK reboot path */
-#define LAUNCH_MAX      16
-#define LAUNCH_GAP_MS   1000u   /* long enough for the entry to start scanning or issue its first connect */
-#define LAUNCH_SETTLE_MS 2000u  /* idle must hold; Anker's other slot connects inside this */
-#define LAUNCH_QUIET_MS 60000u  /* scanning BLE entry made no connect attempt: give up the wait */
-#define LAUNCH_BUSY_MS  75000u  /* connect 15s + discovery 15s + handshake 45s */
+#define LAUNCH_ARM       0x4C41554Eu   /* 'LAUN' — scratch[2], free of crumb and the SDK */
+#define LAUNCH_ASKED     0x41534B44u   /* 'ASKD' — scratch[3]. scratch[4..7] are the SDK reboot path */
+#define LAUNCH_SETTLE_MS 2000u         /* idle must hold; Anker's other slot connects inside this */
+#define LAUNCH_QUIET_MS  60000u        /* scanning BLE entry made no connect attempt: give up the wait */
+#define LAUNCH_BUSY_MS   75000u        /* connect 15s + discovery 15s + handshake 45s */
 #define LAUNCH_DISARM_MS 1000u
-
-/* Unique ICMP echo IDs (distinct from ping.c 0xB750 and uplink.c 0xB7E0). */
-#define LAUNCH_ICMP_ID_WIFI  0xB760u
-#define LAUNCH_ICMP_ID_WG    0xB761u
-
-/* Hysteresis, probe, and anti-flap bounds and defaults. */
-#define GATE_PROBE_INT_MIN_MS  1000u
-#define GATE_PROBE_INT_MAX_MS  300000u
-#define GATE_PROBE_TO_MIN_MS   200u
-#define GATE_PROBE_TO_MAX_MS   30000u
-#define GATE_UP_MIN_MS         0u
-#define GATE_UP_MAX_MS         300000u    /* 5 min */
-#define GATE_DOWN_MIN_MS       1000u      /* 1 s */
-#define GATE_DOWN_MAX_MS       3600000u   /* 60 min */
-#define GATE_COOL_MIN_MS       0u
-#define GATE_COOL_MAX_MS       3600000u   /* 60 min */
-
-#define GATE_DEF_PROBE_INT_MS  5000u
-#define GATE_DEF_PROBE_TO_MS   2000u
-#define WIFI_DEF_UP_MS         5000u
-#define WIFI_DEF_DOWN_MS       30000u
-#define WIFI_DEF_COOL_MS       60000u
-#define WG_DEF_UP_MS           5000u
-#define WG_DEF_DOWN_MS         45000u
-#define WG_DEF_COOL_MS         60000u
 
 /* phase: 0 waiting on a gate, 1 running / settling between entries, 2 finished, 3 skipped */
 enum { PH_WAIT = 0, PH_GAP, PH_DONE, PH_SKIP };
-enum { PROBE_WIFI = 0, PROBE_WG = 1 };
+enum { PROBE_WIFI = LAUNCH_PROBE_WIFI, PROBE_WG = LAUNCH_PROBE_WG };
 
-typedef struct {
-    char detect[16];          /* wifi: "icmp"|"link"; wg: "icmp"|"handshake"|"uplink" */
-    char probe_ip[16];        /* "" = auto-default, or dotted-quad IPv4 */
-    uint32_t probe_interval_ms;
-    uint32_t probe_timeout_ms;
-    uint32_t up_ms;
-    uint32_t down_ms;
-    uint32_t cooldown_ms;
-} gate_cfg_t;
-
-typedef struct {
-    gate_cfg_t wifi;
-    gate_cfg_t wg;
-} gates_cfg_t;
-
-typedef struct {
-    bool up;            /* debounced state */
-    uint32_t since_ms;  /* when raw first differed from `up`; 0 = matches `up` */
-} gate_deb_t;
+typedef launch_gate_cfg_t  gate_cfg_t;
+typedef launch_gates_cfg_t gates_cfg_t;
+typedef launch_gate_deb_t  gate_deb_t;
+typedef launch_entry_t     entry_t;
 
 typedef struct {
     bool ok;            /* true after echo reply within timeout; false on timeout / link down */
@@ -145,27 +103,14 @@ static bool s_saw_ble;              /* entry started scanning or connecting over
 static int s_phase;
 static int s_last_started = -1;
 static int s_n;
-
-typedef struct {
-    char kind;                      /* 'p' PEX, 'l' Lua */
-    char name[33];
-    char when[16];                  /* "boot" | "wifi" | "wireguard" | "meshtastic" | "none" */
-    bool enabled;
-    bool stop_on_loss;              /* wifi/wireguard only: stop & unload on sustained link loss */
-    bool started;
-    bool armed_loss;                /* debounced gate was seen UP while started */
-    uint32_t stopped_ms;            /* when condition-loss last unloaded this entry; 0 = never */
-    int src_index;                  /* modules[] index in the old PEX file, or -1 */
-} entry_t;
-
 static entry_t s_ent[LAUNCH_MAX];
 
-/* One file buffer. The loop is cooperative, so the list load, the fallback
- * re-read at start, and launch.set share it. Replies go in api_scratch,
- * which already exists. A second 4 KB copy of each file does not fit in RAM. */
+/* One file buffer shared between load, fallback re-read, and launch.set. */
 static char s_file[4096];
 
 static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
+
+static void gates_cfg_defaults(gates_cfg_t *c) { launch_gates_cfg_defaults(c); }
 
 static void probe_reset(icmp_probe_t *pr) {
     pr->ok = false;
@@ -175,230 +120,13 @@ static void probe_reset(icmp_probe_t *pr) {
     pr->rtt_ms = -1;
 }
 
-static void gates_cfg_defaults(gates_cfg_t *c) {
-    memset(c, 0, sizeof *c);
-    snprintf(c->wifi.detect, sizeof c->wifi.detect, "icmp");
-    c->wifi.probe_ip[0]       = '\0';
-    c->wifi.probe_interval_ms = GATE_DEF_PROBE_INT_MS;
-    c->wifi.probe_timeout_ms  = GATE_DEF_PROBE_TO_MS;
-    c->wifi.up_ms             = WIFI_DEF_UP_MS;
-    c->wifi.down_ms           = WIFI_DEF_DOWN_MS;
-    c->wifi.cooldown_ms       = WIFI_DEF_COOL_MS;
-
-    snprintf(c->wg.detect, sizeof c->wg.detect, "icmp");
-    c->wg.probe_ip[0]         = '\0';
-    c->wg.probe_interval_ms   = GATE_DEF_PROBE_INT_MS;
-    c->wg.probe_timeout_ms    = GATE_DEF_PROBE_TO_MS;
-    c->wg.up_ms               = WG_DEF_UP_MS;
-    c->wg.down_ms             = WG_DEF_DOWN_MS;
-    c->wg.cooldown_ms         = WG_DEF_COOL_MS;
-}
-
-static bool known_when(const char *w) {
-    return strcmp(w, "boot") == 0 ||
-           strcmp(w, "wifi") == 0 ||
-           strcmp(w, "wireguard") == 0 ||
-           strcmp(w, "meshtastic") == 0 ||
-           strcmp(w, "none") == 0;
-}
-
-static bool known_wifi_detect(const char *d) {
-    return strcmp(d, "icmp") == 0 || strcmp(d, "link") == 0;
-}
-
-static bool known_wg_detect(const char *d) {
-    return strcmp(d, "icmp") == 0 || strcmp(d, "handshake") == 0 || strcmp(d, "uplink") == 0;
-}
-
-/* Strict dotted-quad IPv4 parser (rejects 0.0.0.0 and any trailing/leading junk). */
-static bool parse_ipv4(const char *s, uint8_t out[4]) {
-    if (!s || !s[0]) return false;
-    const char *p = s;
-    for (int i = 0; i < 4; i++) {
-        if (*p < '0' || *p > '9') return false;
-        unsigned v = 0;
-        int digits = 0;
-        while (*p >= '0' && *p <= '9') {
-            v = v * 10u + (unsigned)(*p - '0');
-            if (v > 255u) return false;
-            p++;
-            digits++;
-        }
-        if (digits == 0 || digits > 3) return false;
-        out[i] = (uint8_t)v;
-        if (i < 3) {
-            if (*p != '.') return false;
-            p++;
-        }
-    }
-    if (*p != '\0') return false;
-    if (out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0) return false;
-    return true;
-}
-
-static bool probe_ip_valid(const char *s) {
-    if (!s || !s[0]) return true;
-    uint8_t oct[4];
-    return parse_ipv4(s, oct);
-}
-
-static bool loss_allowed_for(const char *w) {
-    return strcmp(w, "wifi") == 0 || strcmp(w, "wireguard") == 0;
-}
-
-static bool entry_active(const entry_t *e) {
-    return e->enabled && strcmp(e->when, "none") != 0;
-}
-
-static bool name_ok(const char *s) {
-    size_t n = strlen(s);
-    if (n < 1 || n > 32) return false;
-    for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '_' || c == '-';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-static bool have_name(const char *name) {
-    for (int i = 0; i < s_n; i++) {
-        if (strcmp(s_ent[i].name, name) == 0) return true;
-    }
-    return false;
-}
-
-static bool add_entry(char kind, const char *name, const char *when, bool enabled,
-                      bool stop_on_loss, int src_index) {
-    if (!name || !name[0] || s_n >= LAUNCH_MAX) return false;
-    if (have_name(name)) {
-        printf("launch: %s is already in the list\n", name);
-        return false;
-    }
-    if (!enabled || !when || !when[0] || strcmp(when, "none") == 0) {
-        enabled = false;
-        when = "none";
-    }
-    if (!loss_allowed_for(when)) {
-        stop_on_loss = false;
-    }
-    entry_t *e = &s_ent[s_n++];
-    memset(e, 0, sizeof *e);
-    e->kind = kind;
-    snprintf(e->name, sizeof e->name, "%s", name);
-    snprintf(e->when, sizeof e->when, "%s", when);
-    e->enabled = enabled;
-    e->stop_on_loss = stop_on_loss;
-    e->started = false;
-    e->armed_loss = false;
-    e->stopped_ms = 0;
-    e->src_index = src_index;
-    return true;
-}
-
 #if CONFIG_PEX
-static uint32_t clamp_u32(int64_t v, uint32_t lo, uint32_t hi) {
-    if (v < (int64_t)lo) return lo;
-    if (v > (int64_t)hi) return hi;
-    return (uint32_t)v;
-}
-
-static void load_gate_cfg(const char *buf, const char *which, bool is_wg, gate_cfg_t *g) {
-    char key[48], str[24];
-    int64_t v = 0;
-
-    snprintf(key, sizeof key, "gates_cfg.%s.detect", which);
-    if (pex_json_str(buf, key, str, sizeof str) && str[0]) {
-        if (is_wg ? known_wg_detect(str) : known_wifi_detect(str)) {
-            snprintf(g->detect, sizeof g->detect, "%.15s", str);
-        }
-    } else if (is_wg) {
-        /* Backward compatibility for legacy wireguard.require_ping boolean. */
-        int rp = 1;
-        if (pex_json_bool(buf, "gates_cfg.wireguard.require_ping", &rp)) {
-            snprintf(g->detect, sizeof g->detect, "%s", rp ? "uplink" : "handshake");
-        }
-    }
-
-    snprintf(key, sizeof key, "gates_cfg.%s.probe_ip", which);
-    if (pex_json_str(buf, key, str, sizeof str) && probe_ip_valid(str)) {
-        snprintf(g->probe_ip, sizeof g->probe_ip, "%.15s", str);
-    }
-
-    snprintf(key, sizeof key, "gates_cfg.%s.probe_interval_ms", which);
-    if (pex_json_int(buf, key, &v)) {
-        g->probe_interval_ms = clamp_u32(v, GATE_PROBE_INT_MIN_MS, GATE_PROBE_INT_MAX_MS);
-    }
-    snprintf(key, sizeof key, "gates_cfg.%s.probe_timeout_ms", which);
-    if (pex_json_int(buf, key, &v)) {
-        g->probe_timeout_ms = clamp_u32(v, GATE_PROBE_TO_MIN_MS, GATE_PROBE_TO_MAX_MS);
-    }
-    snprintf(key, sizeof key, "gates_cfg.%s.up_ms", which);
-    if (pex_json_int(buf, key, &v)) {
-        g->up_ms = clamp_u32(v, GATE_UP_MIN_MS, GATE_UP_MAX_MS);
-    }
-    snprintf(key, sizeof key, "gates_cfg.%s.down_ms", which);
-    if (pex_json_int(buf, key, &v)) {
-        g->down_ms = clamp_u32(v, GATE_DOWN_MIN_MS, GATE_DOWN_MAX_MS);
-    }
-    snprintf(key, sizeof key, "gates_cfg.%s.cooldown_ms", which);
-    if (pex_json_int(buf, key, &v)) {
-        g->cooldown_ms = clamp_u32(v, GATE_COOL_MIN_MS, GATE_COOL_MAX_MS);
-    }
-}
-
-static void load_launch_file(char *buf) {
-    char when[16] = "";
-    if (!pex_json_str(buf, "when", when, sizeof when) || !when[0]) {
-        snprintf(s_when, sizeof s_when, "wifi");
-    } else {
-        snprintf(s_when, sizeof s_when, "%s", when);
-        if (!known_when(s_when)) {
-            printf("launch: %s when \"%s\" is not boot, wifi, wireguard, meshtastic or none\n",
-                   LAUNCH_PATH, s_when);
-        }
-    }
-
-    gates_cfg_defaults(&s_gates_cfg);
-    load_gate_cfg(buf, "wifi", false, &s_gates_cfg.wifi);
-    load_gate_cfg(buf, "wireguard", true, &s_gates_cfg.wg);
-
-    int n = pex_json_len(buf, "entries");
-    for (int i = 0; i < n && s_n < LAUNCH_MAX; i++) {
-        char key[48], kind[8], name[40], ewhen[16];
-        snprintf(key, sizeof key, "entries.%d.kind", i);
-        if (!pex_json_str(buf, key, kind, sizeof kind)) continue;
-        snprintf(key, sizeof key, "entries.%d.name", i);
-        if (!pex_json_str(buf, key, name, sizeof name) || !name[0]) continue;
-        int en = 1;
-        snprintf(key, sizeof key, "entries.%d.enabled", i);
-        pex_json_bool(buf, key, &en);
-        ewhen[0] = '\0';
-        snprintf(key, sizeof key, "entries.%d.when", i);
-        bool has_when = pex_json_str(buf, key, ewhen, sizeof ewhen) && ewhen[0] != '\0';
-        if (!has_when) {
-            snprintf(ewhen, sizeof ewhen, "%s", en ? s_when : "none");
-        } else if (!known_when(ewhen)) {
-            printf("launch: %s entry %s when \"%s\" is unknown\n", LAUNCH_PATH, name, ewhen);
-        }
-        int sol = 0;
-        snprintf(key, sizeof key, "entries.%d.stop_on_loss", i);
-        pex_json_bool(buf, key, &sol);
-        char k = 0;
-        if (strcmp(kind, "pex") == 0) k = 'p';
-        else if (strcmp(kind, "lua") == 0) k = 'l';
-        else continue;
-        add_entry(k, name, ewhen, en != 0, sol != 0, -1);
-    }
-}
-
 static void load_fallback(void) {
     s_fallback = true;
     snprintf(s_when, sizeof s_when, "wifi");
     size_t sz = 0;
-    if (fs_stat("cfg/pex_autostart.json", &sz) && sz > 0 && sz < sizeof s_file &&
-        cfg_file_read("cfg/pex_autostart.json", s_file, sizeof s_file)) {
+    if (fs_stat(LAUNCH_FALLBACK_PATH, &sz) && sz > 0 && sz < sizeof s_file &&
+        cfg_file_read(LAUNCH_FALLBACK_PATH, s_file, sizeof s_file)) {
         int n = pex_json_len(s_file, "modules");
         for (int i = 0; i < n && s_n < LAUNCH_MAX; i++) {
             char key[40], name[40];
@@ -407,7 +135,7 @@ static void load_fallback(void) {
             int start = 1;
             snprintf(key, sizeof key, "modules.%d.start", i);
             pex_json_bool(s_file, key, &start);
-            add_entry('p', name, start ? "wifi" : "none", start != 0, false, i);
+            launch_add_entry(s_ent, &s_n, LAUNCH_MAX, 'p', name, start ? "wifi" : "none", start != 0, false, i);
         }
     }
     sz = 0;
@@ -418,7 +146,7 @@ static void load_fallback(void) {
             char key[24], name[40];
             snprintf(key, sizeof key, "scripts.%d", i);
             if (!pex_json_str(s_file, key, name, sizeof name) || !name[0]) continue;
-            add_entry('l', name, "wifi", true, false, -1);
+            launch_add_entry(s_ent, &s_n, LAUNCH_MAX, 'l', name, "wifi", true, false, -1);
         }
     }
 }
@@ -455,14 +183,12 @@ static void unescape_inplace(char *s) {
     *o = 0;
 }
 
-/* Path and cfg from one row of cfg/pex_autostart.json. cfg points into s_file
- * and is valid until the next user of that buffer. NULL when the row has none. */
 static void fallback_pex_args(int index, char *path, size_t pcap, const char **cfg) {
     path[0] = 0;
     *cfg = NULL;
     size_t sz = 0;
-    if (!fs_stat("cfg/pex_autostart.json", &sz) || sz == 0 || sz >= sizeof s_file) return;
-    if (!cfg_file_read("cfg/pex_autostart.json", s_file, sizeof s_file)) return;
+    if (!fs_stat(LAUNCH_FALLBACK_PATH, &sz) || sz == 0 || sz >= sizeof s_file) return;
+    if (!cfg_file_read(LAUNCH_FALLBACK_PATH, s_file, sizeof s_file)) return;
     char key[40];
     snprintf(key, sizeof key, "modules.%d.path", index);
     pex_json_str(s_file, key, path, pcap);
@@ -494,7 +220,7 @@ static void load_list(void) {
             printf("launch: %s is unreadable, nothing starts from it\n", LAUNCH_PATH);
             return;
         }
-        load_launch_file(s_file);
+        launch_load_file_json(s_file, true, s_when, &s_gates_cfg, s_ent, &s_n, LAUNCH_MAX);
         return;
     }
     load_fallback();
@@ -513,9 +239,6 @@ static bool wifi_is_up_hw(void) {
 #endif
 }
 
-/* wifi_bt_hold_base() is the grace window only. wifi_bt_hold() also adds the
- * WireGuard extension, and that calls back here, so the boot fallback uses the
- * base. */
 static bool wifi_boot_gate(void) {
 #if CONFIG_NET_WIFI
     return !wifi_bt_hold_base();
@@ -592,7 +315,7 @@ static bool icmp_resolve_target(int which, const gate_cfg_t *cfg, struct netif *
     ip4_addr_set_any(&target);
     if (cfg->probe_ip[0]) {
         uint8_t oct[4];
-        if (!parse_ipv4(cfg->probe_ip, oct)) return false;
+        if (!launch_parse_ipv4(cfg->probe_ip, oct)) return false;
         IP4_ADDR(&target, oct[0], oct[1], oct[2], oct[3]);
     } else if (which == PROBE_WIFI) {
         ip4_addr_copy(target, *netif_ip4_gw(nif));
@@ -644,7 +367,6 @@ static bool icmp_send_probe(int which, icmp_probe_t *pr, const gate_cfg_t *cfg, 
     return true;
 }
 #elif defined(LAUNCH_HOST_TEST)
-/* Host unit test hook: implemented in test/host/launch_test.c. */
 static bool launch_test_icmp_send(int which, const char *probe_ip, uint16_t seq, bool *has_target);
 
 static bool icmp_send_probe(int which, icmp_probe_t *pr, const gate_cfg_t *cfg, uint32_t now, bool *has_target) {
@@ -675,7 +397,6 @@ static bool icmp_send_probe(int which, icmp_probe_t *pr, const gate_cfg_t *cfg, 
 #endif
 
 static void icmp_probe_poll(int which, icmp_probe_t *pr, bool link_up, const gate_cfg_t *cfg, uint32_t now) {
-    /* Never send ICMP probes unless the underlying connection is active and detect == "icmp". */
     if (!link_up || strcmp(cfg->detect, "icmp") != 0) {
         probe_reset(pr);
         return;
@@ -721,7 +442,6 @@ static bool wg_link_raw(void) {
     if (strcmp(s_gates_cfg.wg.detect, "uplink") == 0) {
         return wg_uplink_ok();
     }
-    /* detect == "icmp" */
     if (!wg_tunnel_active()) return false;
     if (s_wg_probe.no_target) return wg_uplink_ok();
     return s_wg_probe.ok;
@@ -730,37 +450,15 @@ static bool wg_link_raw(void) {
 #endif
 }
 
-static void debounce_update(gate_deb_t *d, bool raw, uint32_t up_ms, uint32_t down_ms, uint32_t now) {
-    if (raw == d->up) {
-        d->since_ms = 0;
-        return;
-    }
-    uint32_t need = raw ? up_ms : down_ms;
-    if (need == 0) {
-        d->up = raw;
-        d->since_ms = 0;
-        return;
-    }
-    if (!d->since_ms) {
-        d->since_ms = now ? now : 1;
-        return;
-    }
-    if ((int32_t)(now - d->since_ms) >= (int32_t)need) {
-        d->up = raw;
-        d->since_ms = 0;
-    }
-}
-
 static void poll_gates(uint32_t now) {
     icmp_probe_poll(PROBE_WIFI, &s_wifi_probe, wifi_is_up_hw(), &s_gates_cfg.wifi, now);
     icmp_probe_poll(PROBE_WG,   &s_wg_probe,   wg_tunnel_active(), &s_gates_cfg.wg, now);
-    debounce_update(&s_wifi_deb, wifi_link_raw(),
-                    s_gates_cfg.wifi.up_ms, s_gates_cfg.wifi.down_ms, now);
-    debounce_update(&s_wg_deb, wg_link_raw(),
-                    s_gates_cfg.wg.up_ms, s_gates_cfg.wg.down_ms, now);
+    launch_debounce_update(&s_wifi_deb, wifi_link_raw(),
+                           s_gates_cfg.wifi.up_ms, s_gates_cfg.wifi.down_ms, now);
+    launch_debounce_update(&s_wg_deb, wg_link_raw(),
+                           s_gates_cfg.wg.up_ms, s_gates_cfg.wg.down_ms, now);
 }
 
-/* Strict debounced link state for wifi/wireguard (used by stop_on_loss). */
 static bool gate_deb_up(const char *w) {
     if (strcmp(w, "wifi") == 0) return s_wifi_deb.up;
     if (strcmp(w, "wireguard") == 0) return s_wg_deb.up;
@@ -776,10 +474,6 @@ bool launch_gate_wg_up(void) {
     return s_loaded ? s_wg_deb.up : wg_tunnel_active();
 }
 
-/* Start-once gate evaluation. When Wi-Fi STA is active, waits for the
- * configured detection + wifi.up_ms window; when Wi-Fi is off or the boot
- * grace expired without STA joining (e.g. AP-only / USB-only board),
- * preserves the legacy fallback so start-once entries still start. */
 static bool gate_open_for(const char *w) {
     if (!w || strcmp(w, "none") == 0) return false;
     if (s_now) return true;
@@ -788,28 +482,12 @@ static bool gate_open_for(const char *w) {
         return s_wifi_deb.up || (!wifi_is_up_hw() && wifi_boot_gate());
     }
     if (strcmp(w, "wireguard") == 0) return s_wg_deb.up;
-    return false;     /* meshtastic, and any other value: held */
-}
-
-static uint32_t gate_cooldown_ms(const char *w) {
-    if (strcmp(w, "wifi") == 0) return s_gates_cfg.wifi.cooldown_ms;
-    if (strcmp(w, "wireguard") == 0) return s_gates_cfg.wg.cooldown_ms;
-    return 0;
+    return false;
 }
 
 static bool entry_ready(const entry_t *e, uint32_t now) {
-    if (!entry_active(e) || e->started) return false;
-    if (e->stop_on_loss) {
-        if (e->stopped_ms) {
-            if (!gate_deb_up(e->when)) return false;
-            uint32_t cd = gate_cooldown_ms(e->when);
-            if (cd && (int32_t)(now - e->stopped_ms) < (int32_t)cd) return false;
-            return true;
-        }
-        if (s_now) return true;
-        return gate_deb_up(e->when);
-    }
-    return gate_open_for(e->when);
+    return launch_entry_ready(e, s_now, gate_deb_up(e->when), gate_open_for(e->when),
+                              launch_gate_cooldown_ms(&s_gates_cfg, e->when), now);
 }
 
 bool launch_radio_hold(void) {
@@ -817,9 +495,7 @@ bool launch_radio_hold(void) {
     bool waiting_wg = false;
     for (int i = 0; i < s_n; i++) {
         const entry_t *e = &s_ent[i];
-        if (!entry_active(e)) continue;
-        /* Never let a "wireguard" entry hold BT when any active "boot" or
-         * "wifi" entry exists (whether pending or already started). */
+        if (!launch_entry_active(e)) continue;
         if (strcmp(e->when, "boot") == 0 || strcmp(e->when, "wifi") == 0) {
             return false;
         }
@@ -841,7 +517,6 @@ void launch_mark_requested(void) {
 
 void launch_boot(void) {
 #ifdef BTGW_ROLE_NET
-    /* The role console owns the controller. Anker would scan over it. */
     s_skip = "role";
     s_phase = PH_SKIP;
     printf("launch: role console image, starting nothing\n");
@@ -855,8 +530,6 @@ void launch_boot(void) {
     memset(&s_wg_deb, 0, sizeof s_wg_deb);
     probe_reset(&s_wifi_probe);
     probe_reset(&s_wg_probe);
-    /* A settings reboot and an MCUmgr reset are watchdog resets too. The mark
-     * is how this boot tells those apart from a hang. */
     bool asked = watchdog_hw->scratch[3] == LAUNCH_ASKED;
     watchdog_hw->scratch[3] = 0;
     s_requested_boot = asked;
@@ -902,13 +575,10 @@ static void emit_skip(void) {
 }
 
 static void emit_stopped(const entry_t *e, const char *reason) {
-    char nm[80], ew[24], b[192];
-    api_json_escape(nm, sizeof nm, e->name);
-    api_json_escape(ew, sizeof ew, e->when);
-    snprintf(b, sizeof b,
-             "{\"kind\":\"%s\",\"name\":\"%s\",\"when\":\"%s\",\"reason\":\"%s\"}",
-             e->kind == 'l' ? "lua" : "pex", nm, ew, reason);
-    api_emit("launch.stopped", b);
+    char b[192];
+    if (launch_fmt_stopped_json(b, sizeof b, e->kind, e->name, e->when, reason) > 0) {
+        api_emit("launch.stopped", b);
+    }
 }
 
 static bool start_lua(const char *name) {
@@ -976,24 +646,6 @@ static void stop_one(const entry_t *e) {
     }
 }
 
-/* The entry in s_ent[s_last_started] has been started. The next one may follow
- * when this returns true.
- *
- * le_connect already refuses a second gap_connect while one is outstanding
- * or a link is still being discovered. It does not refuse during the
- * application handshake: the same driver's other slot connects in that
- * window, and a refusal there would be counted as a failed attempt. So the
- * wait lives here. Once an attempt has been seen, the next entry waits until
- * discovery and the negotiation hold have both been idle for a couple of
- * seconds. That covers the gap between one slot releasing and the next slot
- * connecting.
- *
- * A non-BLE entry (like SWD or RL78 starting at "boot") starts neither a BLE
- * scan nor a connect during LAUNCH_GAP_MS, so it settles after LAUNCH_GAP_MS
- * instead of stalling subsequent entries for LAUNCH_QUIET_MS. A BLE entry
- * that is actively scanning gets the full LAUNCH_QUIET_MS window to find and
- * connect to its peer, and a link that never finishes gives up after
- * LAUNCH_BUSY_MS. */
 static bool entry_settled(uint32_t now) {
 #if !CONFIG_BT_LE
     return (int32_t)(now - s_started_ms) >= (int32_t)LAUNCH_GAP_MS;
@@ -1033,7 +685,7 @@ static bool entry_settled(uint32_t now) {
 static void check_loss(uint32_t now) {
     for (int i = 0; i < s_n; i++) {
         entry_t *e = &s_ent[i];
-        if (!entry_active(e) || !e->stop_on_loss || !e->started) continue;
+        if (!launch_entry_active(e) || !e->stop_on_loss || !e->started) continue;
         if (gate_deb_up(e->when)) {
             e->armed_loss = true;
             continue;
@@ -1060,9 +712,7 @@ static void check_loss(uint32_t now) {
 static void step(uint32_t now) {
     if (s_phase == PH_SKIP) return;
 
-    /* Monitor stop_on_loss entries continuously even after initial boot finishes. */
     check_loss(now);
-
     if (s_phase == PH_DONE) return;
 
     if (s_started_ms) {
@@ -1079,7 +729,7 @@ static void step(uint32_t now) {
     int pick = -1;
     int active = 0, started = 0;
     for (int i = 0; i < s_n; i++) {
-        if (!entry_active(&s_ent[i])) continue;
+        if (!launch_entry_active(&s_ent[i])) continue;
         active++;
         if (s_ent[i].started) {
             started++;
@@ -1148,89 +798,28 @@ static const char *phase_name(void) {
     return "waiting";
 }
 
-static bool has_unstarted_active(void) {
-    for (int i = 0; i < s_n; i++) {
-        if (entry_active(&s_ent[i]) && !s_ent[i].started) return true;
-    }
-    return false;
-}
-
-static int fmt_gates_cfg(char *dst, size_t cap, const gates_cfg_t *c) {
-    return snprintf(dst, cap,
-        "{\"wifi\":{\"detect\":\"%s\",\"probe_ip\":\"%s\","
-        "\"probe_interval_ms\":%lu,\"probe_timeout_ms\":%lu,"
-        "\"up_ms\":%lu,\"down_ms\":%lu,\"cooldown_ms\":%lu},"
-        "\"wireguard\":{\"detect\":\"%s\",\"probe_ip\":\"%s\","
-        "\"probe_interval_ms\":%lu,\"probe_timeout_ms\":%lu,"
-        "\"up_ms\":%lu,\"down_ms\":%lu,\"cooldown_ms\":%lu}}",
-        c->wifi.detect, c->wifi.probe_ip,
-        (unsigned long)c->wifi.probe_interval_ms,
-        (unsigned long)c->wifi.probe_timeout_ms,
-        (unsigned long)c->wifi.up_ms,
-        (unsigned long)c->wifi.down_ms,
-        (unsigned long)c->wifi.cooldown_ms,
-        c->wg.detect, c->wg.probe_ip,
-        (unsigned long)c->wg.probe_interval_ms,
-        (unsigned long)c->wg.probe_timeout_ms,
-        (unsigned long)c->wg.up_ms,
-        (unsigned long)c->wg.down_ms,
-        (unsigned long)c->wg.cooldown_ms);
-}
-
 size_t launch_status_json(char *dst, size_t cap) {
     if (!s_loaded) load_list();
-    char when[24], reason[24], gcfg[384];
-    api_json_escape(when, sizeof when, s_when);
-    api_json_escape(reason, sizeof reason, s_skip ? s_skip : "");
-    fmt_gates_cfg(gcfg, sizeof gcfg, &s_gates_cfg);
-    int active = 0, started = 0;
-    for (int i = 0; i < s_n; i++) {
-        if (!entry_active(&s_ent[i])) continue;
-        active++;
-        if (s_ent[i].started) started++;
-    }
-    int hdr = snprintf(dst, cap,
-        "{\"when\":\"%s\",\"source\":\"%s\",\"phase\":\"%s\",\"reason\":\"%s\","
-        "\"safe_mode\":%s,\"watchdog\":%s,\"gate\":%s,"
-        "\"gates\":{\"boot\":true,\"wifi\":%s,\"wireguard\":%s},"
-        "\"gates_raw\":{\"wifi\":%s,\"wifi_rtt_ms\":%ld,\"wireguard\":%s,\"wireguard_rtt_ms\":%ld},"
-        "\"gates_cfg\":%s,"
-        "\"now\":%s,\"index\":%d,\"count\":%d,\"entries\":[",
-        when, s_fallback ? "fallback" : "launch", phase_name(), reason,
-        s_safe ? "true" : "false",
-        boot_after_watchdog ? "true" : "false",
-        (!s_skip && gate_open_for(s_when)) ? "true" : "false",
-        s_wifi_deb.up ? "true" : "false",
-        s_wg_deb.up ? "true" : "false",
-        wifi_link_raw() ? "true" : "false",
-        (long)s_wifi_probe.rtt_ms,
-        wg_link_raw() ? "true" : "false",
-        (long)s_wg_probe.rtt_ms,
-        gcfg,
-        s_now ? "true" : "false",
-        started, active);
-    if (hdr < 0 || (size_t)hdr >= cap) return cap ? cap - 1 : 0;
-    size_t n = (size_t)hdr;
-    for (int i = 0; i < s_n; i++) {
-        char nm[80], ew[24], ent[256];
-        api_json_escape(nm, sizeof nm, s_ent[i].name);
-        api_json_escape(ew, sizeof ew, s_ent[i].when);
-        int w = snprintf(ent, sizeof ent,
-            "%s{\"kind\":\"%s\",\"name\":\"%s\",\"when\":\"%s\","
-            "\"enabled\":%s,\"stop_on_loss\":%s,\"started\":%s}",
-            i ? "," : "", s_ent[i].kind == 'l' ? "lua" : "pex", nm, ew,
-            s_ent[i].enabled ? "true" : "false",
-            s_ent[i].stop_on_loss ? "true" : "false",
-            s_ent[i].started ? "true" : "false");
-        if (w < 0 || (size_t)w >= sizeof ent) break;
-        if (n + (size_t)w + 3 > cap) break;
-        memcpy(dst + n, ent, (size_t)w);
-        n += (size_t)w;
-        dst[n] = '\0';
-    }
-    int tail = snprintf(dst + n, cap - n, "]}");
-    if (tail < 0 || n + (size_t)tail >= cap) return cap ? cap - 1 : 0;
-    return n + (size_t)tail;
+    launch_status_info_t info = {
+        .when        = s_when,
+        .fallback    = s_fallback,
+        .phase_name  = phase_name(),
+        .reason      = s_skip ? s_skip : "",
+        .safe_mode   = s_safe,
+        .watchdog    = boot_after_watchdog,
+        .gate_open   = !s_skip && gate_open_for(s_when),
+        .wifi_deb_up = s_wifi_deb.up,
+        .wg_deb_up   = s_wg_deb.up,
+        .wifi_raw    = wifi_link_raw(),
+        .wifi_rtt_ms = s_wifi_probe.rtt_ms,
+        .wg_raw      = wg_link_raw(),
+        .wg_rtt_ms   = s_wg_probe.rtt_ms,
+        .gates_cfg   = &s_gates_cfg,
+        .now_flag    = s_now,
+        .entries     = s_ent,
+        .n_entries   = s_n,
+    };
+    return launch_fmt_status_json(dst, cap, &info);
 }
 
 /* ---- ops ---------------------------------------------------------------------- */
@@ -1251,13 +840,12 @@ static void op_now(const char *params, api_reply_fn reply, void *ctx, long id) {
         api_reply_ok(reply, ctx, id, b);
         return;
     }
-    if (!has_unstarted_active()) {
+    if (!launch_has_unstarted_active(s_ent, s_n)) {
         s_phase = PH_DONE;
         api_reply_ok(reply, ctx, id, "{\"started\":false,\"reason\":\"done\"}");
         return;
     }
     s_now = true;
-    /* Clear cooldown on unstarted entries so an explicit Launch Now starts them immediately. */
     for (int i = 0; i < s_n; i++) {
         if (!s_ent[i].started) s_ent[i].stopped_ms = 0;
     }
@@ -1267,224 +855,35 @@ static void op_now(const char *params, api_reply_fn reply, void *ctx, long id) {
     api_reply_ok(reply, ctx, id, "{\"started\":true}");
 }
 
-#if CONFIG_PEX
-static bool parse_u32_opt(const char *params, const char *key, uint32_t lo, uint32_t hi,
-                          uint32_t *out, api_reply_fn reply, void *ctx, long id,
-                          const char *err_msg) {
-    if (!pex_json_find(params, key, NULL)) return true;
-    int64_t v = 0;
-    if (!pex_json_int(params, key, &v) || v < (int64_t)lo || v > (int64_t)hi) {
-        api_reply_err(reply, ctx, id, "bad_request", err_msg);
-        return false;
-    }
-    *out = (uint32_t)v;
-    return true;
-}
-
-static bool parse_gate_cfg(const char *params, const char *which, bool is_wg, gate_cfg_t *g,
-                           api_reply_fn reply, void *ctx, long id) {
-    char key[48], str[24];
-    snprintf(key, sizeof key, "gates_cfg.%s", which);
-    const char *obj = pex_json_find(params, key, NULL);
-    if (!obj) return true;
-    if (*obj != '{') {
-        api_reply_err(reply, ctx, id, "bad_request", "gates_cfg entry must be an object");
-        return false;
-    }
-
-    snprintf(key, sizeof key, "gates_cfg.%s.detect", which);
-    if (pex_json_find(params, key, NULL)) {
-        if (!pex_json_str(params, key, str, sizeof str) ||
-            !(is_wg ? known_wg_detect(str) : known_wifi_detect(str))) {
-            api_reply_err(reply, ctx, id, "bad_request",
-                is_wg ? "wireguard.detect is \"icmp\", \"handshake\" or \"uplink\""
-                      : "wifi.detect is \"icmp\" or \"link\"");
-            return false;
-        }
-        snprintf(g->detect, sizeof g->detect, "%.15s", str);
-    } else if (is_wg && pex_json_find(params, "gates_cfg.wireguard.require_ping", NULL)) {
-        int rp = 0;
-        if (!pex_json_bool(params, "gates_cfg.wireguard.require_ping", &rp)) {
-            api_reply_err(reply, ctx, id, "bad_request", "require_ping must be boolean");
-            return false;
-        }
-        snprintf(g->detect, sizeof g->detect, "%s", rp ? "uplink" : "handshake");
-    }
-
-    snprintf(key, sizeof key, "gates_cfg.%s.probe_ip", which);
-    if (pex_json_find(params, key, NULL)) {
-        if (!pex_json_str(params, key, str, sizeof str) || !probe_ip_valid(str)) {
-            api_reply_err(reply, ctx, id, "bad_request", "probe_ip must be empty or a valid IPv4 address");
-            return false;
-        }
-        snprintf(g->probe_ip, sizeof g->probe_ip, "%.15s", str);
-    }
-
-    snprintf(key, sizeof key, "gates_cfg.%s.probe_interval_ms", which);
-    if (!parse_u32_opt(params, key, GATE_PROBE_INT_MIN_MS, GATE_PROBE_INT_MAX_MS,
-                       &g->probe_interval_ms, reply, ctx, id, "probe_interval_ms must be 1000..300000"))
-        return false;
-    snprintf(key, sizeof key, "gates_cfg.%s.probe_timeout_ms", which);
-    if (!parse_u32_opt(params, key, GATE_PROBE_TO_MIN_MS, GATE_PROBE_TO_MAX_MS,
-                       &g->probe_timeout_ms, reply, ctx, id, "probe_timeout_ms must be 200..30000"))
-        return false;
-    snprintf(key, sizeof key, "gates_cfg.%s.up_ms", which);
-    if (!parse_u32_opt(params, key, GATE_UP_MIN_MS, GATE_UP_MAX_MS, &g->up_ms,
-                       reply, ctx, id, "up_ms must be 0..300000"))
-        return false;
-    snprintf(key, sizeof key, "gates_cfg.%s.down_ms", which);
-    if (!parse_u32_opt(params, key, GATE_DOWN_MIN_MS, GATE_DOWN_MAX_MS, &g->down_ms,
-                       reply, ctx, id, "down_ms must be 1000..3600000"))
-        return false;
-    snprintf(key, sizeof key, "gates_cfg.%s.cooldown_ms", which);
-    if (!parse_u32_opt(params, key, GATE_COOL_MIN_MS, GATE_COOL_MAX_MS, &g->cooldown_ms,
-                       reply, ctx, id, "cooldown_ms must be 0..3600000"))
-        return false;
-    return true;
-}
-
-static bool parse_gates_cfg(const char *params, gates_cfg_t *cfg,
-                            api_reply_fn reply, void *ctx, long id) {
-    const char *obj = pex_json_find(params, "gates_cfg", NULL);
-    if (!obj) return true;
-    if (*obj != '{') {
-        api_reply_err(reply, ctx, id, "bad_request", "gates_cfg must be an object");
-        return false;
-    }
-    if (!parse_gate_cfg(params, "wifi", false, &cfg->wifi, reply, ctx, id)) return false;
-    if (!parse_gate_cfg(params, "wireguard", true, &cfg->wg, reply, ctx, id)) return false;
-    return true;
-}
-
-static bool write_launch(const char *when, const gates_cfg_t *gcfg,
-                         api_reply_fn reply, void *ctx, long id, const char *params) {
-    int n = pex_json_len(params, "entries");
-    if (n < 0) {
-        api_reply_err(reply, ctx, id, "bad_request", "need {\"entries\":[...]}");
-        return false;
-    }
-    if (n > LAUNCH_MAX) {
-        api_reply_err(reply, ctx, id, "bad_request", "at most 16 entries");
-        return false;
-    }
-    /* The reply is this body plus a short prefix, and it has to fit in the
-     * API scratch (WS_TX_MAX - 256). 16 worst-case entries + gates_cfg are
-     * about 2.2 KB. */
-    size_t max_file = api_scratch_size();
-    if (max_file > sizeof s_file) max_file = sizeof s_file;
-    max_file = max_file > 64 ? max_file - 64 : 0;
-    if (max_file < 420) {
-        api_reply_err(reply, ctx, id, "bad_request", "list too long");
-        return false;
-    }
-    char gbuf[384];
-    fmt_gates_cfg(gbuf, sizeof gbuf, gcfg);
-    int hdr = snprintf(s_file, max_file, "{\"when\":\"%s\",\"gates_cfg\":%s,\"entries\":[",
-                       when, gbuf);
-    if (hdr < 0 || (size_t)hdr >= max_file - 3) {
-        api_reply_err(reply, ctx, id, "bad_request", "list too long");
-        return false;
-    }
-    size_t o = (size_t)hdr;
-    static char seen[LAUNCH_MAX][33];
-    int ns = 0;
-    for (int i = 0; i < n; i++) {
-        char key[48], kind[8], name[40], ewhen[16];
-        snprintf(key, sizeof key, "entries.%d.kind", i);
-        if (!pex_json_str(params, key, kind, sizeof kind) ||
-            (strcmp(kind, "pex") != 0 && strcmp(kind, "lua") != 0)) {
-            api_reply_err(reply, ctx, id, "bad_request", "kind is \"pex\" or \"lua\"");
-            return false;
-        }
-        snprintf(key, sizeof key, "entries.%d.name", i);
-        if (!pex_json_str(params, key, name, sizeof name) || !name_ok(name)) {
-            api_reply_err(reply, ctx, id, "bad_request", "name must be letters, digits, underscore or dash");
-            return false;
-        }
-        for (int k = 0; k < ns; k++) {
-            if (strcmp(seen[k], name) == 0) {
-                api_reply_err(reply, ctx, id, "bad_request", "each name once");
-                return false;
-            }
-        }
-        snprintf(seen[ns], sizeof seen[ns], "%.32s", name);
-        ns++;
-        int en = 1;
-        snprintf(key, sizeof key, "entries.%d.enabled", i);
-        pex_json_bool(params, key, &en);
-        snprintf(key, sizeof key, "entries.%d.when", i);
-        if (pex_json_find(params, key, NULL)) {
-            if (!pex_json_str(params, key, ewhen, sizeof ewhen) || !known_when(ewhen)) {
-                api_reply_err(reply, ctx, id, "bad_request",
-                    "entry when is \"boot\", \"wifi\", \"wireguard\", \"meshtastic\" or \"none\"");
-                return false;
-            }
-        } else {
-            snprintf(ewhen, sizeof ewhen, "%s", en ? when : "none");
-        }
-        if (strcmp(ewhen, "none") == 0) {
-            en = 0;
-        } else if (!en) {
-            snprintf(ewhen, sizeof ewhen, "none");
-        }
-        int sol = 0;
-        snprintf(key, sizeof key, "entries.%d.stop_on_loss", i);
-        if (pex_json_find(params, key, NULL)) {
-            if (!pex_json_bool(params, key, &sol)) {
-                api_reply_err(reply, ctx, id, "bad_request", "stop_on_loss must be boolean");
-                return false;
-            }
-        }
-        if (!loss_allowed_for(ewhen)) {
-            sol = 0;
-        }
-        int w = snprintf(s_file + o, max_file - o,
-                         "%s{\"kind\":\"%s\",\"name\":\"%s\",\"when\":\"%s\","
-                         "\"enabled\":%s,\"stop_on_loss\":%s}",
-                         i ? "," : "", kind, name, ewhen,
-                         en ? "true" : "false", sol ? "true" : "false");
-        if (w < 0 || o + (size_t)w >= max_file - 3) {
-            api_reply_err(reply, ctx, id, "bad_request", "list too long");
-            return false;
-        }
-        o += (size_t)w;
-    }
-    snprintf(s_file + o, max_file - o, "]}");
-    if (!cfg_file_write(LAUNCH_PATH, s_file)) {
-        api_reply_err(reply, ctx, id, "busy", "write failed, retry");
-        return false;
-    }
-    /* Apply updated gate detection & hysteresis settings live immediately. */
-    if (strcmp(s_gates_cfg.wifi.detect, gcfg->wifi.detect) != 0 ||
-        strcmp(s_gates_cfg.wifi.probe_ip, gcfg->wifi.probe_ip) != 0) {
-        probe_reset(&s_wifi_probe);
-    }
-    if (strcmp(s_gates_cfg.wg.detect, gcfg->wg.detect) != 0 ||
-        strcmp(s_gates_cfg.wg.probe_ip, gcfg->wg.probe_ip) != 0) {
-        probe_reset(&s_wg_probe);
-    }
-    s_gates_cfg = *gcfg;
-    char *out = api_scratch();
-    snprintf(out, api_scratch_size(), "{\"stored\":true,\"next_boot\":true,\"file\":%s}", s_file);
-    api_reply_ok(reply, ctx, id, out);
-    return true;
-}
-#endif
-
 static void op_set(const char *params, api_reply_fn reply, void *ctx, long id) {
 #if CONFIG_PEX
     if (!s_loaded) load_list();
-    char when[16] = "wifi";
-    if (pex_json_find(params, "when", NULL)) {
-        if (!pex_json_str(params, "when", when, sizeof when) || !known_when(when)) {
-            api_reply_err(reply, ctx, id, "bad_request",
-                "when is \"boot\", \"wifi\", \"wireguard\", \"meshtastic\" or \"none\"");
-            return;
-        }
+    size_t max_file = api_scratch_size();
+    if (max_file > sizeof s_file) max_file = sizeof s_file;
+    max_file = max_file > 64 ? max_file - 64 : 0;
+
+    gates_cfg_t gcfg;
+    const char *err = NULL;
+    if (!launch_build_set_file_json(params, "", true, &s_gates_cfg, s_file, max_file, &gcfg, &err)) {
+        api_reply_err(reply, ctx, id, "bad_request", err ? err : "invalid launch config");
+        return;
     }
-    gates_cfg_t gcfg = s_gates_cfg;
-    if (!parse_gates_cfg(params, &gcfg, reply, ctx, id)) return;
-    write_launch(when, &gcfg, reply, ctx, id, params);
+    if (!cfg_file_write(LAUNCH_PATH, s_file)) {
+        api_reply_err(reply, ctx, id, "busy", "write failed, retry");
+        return;
+    }
+    if (strcmp(s_gates_cfg.wifi.detect, gcfg.wifi.detect) != 0 ||
+        strcmp(s_gates_cfg.wifi.probe_ip, gcfg.wifi.probe_ip) != 0) {
+        probe_reset(&s_wifi_probe);
+    }
+    if (strcmp(s_gates_cfg.wg.detect, gcfg.wg.detect) != 0 ||
+        strcmp(s_gates_cfg.wg.probe_ip, gcfg.wg.probe_ip) != 0) {
+        probe_reset(&s_wg_probe);
+    }
+    s_gates_cfg = gcfg;
+    char *out = api_scratch();
+    snprintf(out, api_scratch_size(), "{\"stored\":true,\"next_boot\":true,\"file\":%s}", s_file);
+    api_reply_ok(reply, ctx, id, out);
 #else
     (void)params;
     api_reply_err(reply, ctx, id, "unavailable", "this firmware has no PEX");
@@ -1493,8 +892,8 @@ static void op_set(const char *params, api_reply_fn reply, void *ctx, long id) {
 
 static const op_def_t launch_ops[] = {
     { "launch.status", op_status },
-    { "launch.set", op_set },
-    { "launch.now", op_now },
+    { "launch.set",    op_set },
+    { "launch.now",    op_now },
     { NULL, NULL }
 };
 

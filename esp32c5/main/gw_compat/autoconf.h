@@ -7,6 +7,10 @@
 
 #include "sdkconfig.h"
 
+#ifndef CONFIG_PEX
+#define CONFIG_PEX 1
+#endif
+
 #ifndef CONFIG_NET_WIREGUARD
 #ifdef CONFIG_BTGW_WIREGUARD
 #define CONFIG_NET_WIREGUARD 1

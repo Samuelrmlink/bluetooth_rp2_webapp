@@ -59,6 +59,7 @@ set(c5_srcs
         "../../src/net/peer_fwd_msg.c"
         "pex_host.c"
         "launch_esp.c"
+        "../../src/launch_core.c"
         "ble_pex.c"
         "ble_web.c"
         "pex_esp_groups.c"

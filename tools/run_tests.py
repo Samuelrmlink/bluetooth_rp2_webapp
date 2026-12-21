@@ -414,6 +414,24 @@ def t_sys_timeout_pool_covers_mdns():
         return False, "lwIP mDNS uses up to 6 timeouts per netif"
     return True, f"{m.group(1)} netifs x {k.group(1)} mDNS timeouts reserved"
 
+def t_launch():
+    """Startup launcher + shared launch_core: per-entry triggers, BLE settle,
+    ICMP probing, hysteresis debounce/cooldown, stop_on_loss, and launch.set."""
+    import tempfile
+    d = tempfile.mkdtemp(prefix="btgw_launch_")
+    try:
+        rc, out = sh(f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h")
+        if rc:
+            return False, f"gen_host_api failed: {out.strip()[:80]}"
+        rc, _ = sh("echo 'int main(){}' | gcc -fsanitize=address,undefined -x c - -o /dev/null 2>/dev/null")
+        san = "-fsanitize=address,undefined" if rc == 0 else ""
+        defs = f"{san} -DLAUNCH_HOST_TEST -DFS_FLASH_OFF=0 -I{d} -Ipex/runtime -Ipex/sdk/include"
+        return _host_c("launch", ["test/host/launch_test.c", "src/launch_core.c",
+                                  "pex/runtime/groups/pex_json.c", "src/api/json_escape.c"],
+                       "btgw_launch", defs=defs)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
 def t_wg_cfg():
     """Shared WireGuard config parser, Base64 key decoder, TAI64N, confirm window."""
     rc, _ = sh("echo 'int main(){}' | gcc -fsanitize=address,undefined -x c - -o /dev/null 2>/dev/null")
@@ -2069,6 +2087,7 @@ def main():
     step(0, "vendored lwIP mDNS carries only the hook", t_lwip_mdns_vendored)
     step(0, "a script's mDNS declarations go when it stops", t_lua_net_released)
     step(0, "the lwIP timeout pool covers mDNS on every netif", t_sys_timeout_pool_covers_mdns)
+    step(0, "startup launcher + shared launch_core FSM", t_launch)
     step(0, "WireGuard config, TAI64N & confirmation window", t_wg_cfg)
     step(0, "Ethernet config: bad -> DHCP client, link-local timing", t_eth_cfg)
     step(0, "gateway LAN cfg, ads, expiry, and NAT egress", t_gw_core)
