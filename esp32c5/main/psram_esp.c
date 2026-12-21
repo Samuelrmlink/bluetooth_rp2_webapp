@@ -5,6 +5,7 @@
  * Matches the RP2350 contracts in src/mem/psram.c, src/mem/psram_ops.c,
  * src/pex/pex_gw_psram.c, and pex/host_api.json (group 19 v1.0).
  */
+#include "api/json_escape.h"
 #include "psram_esp.h"
 
 #include <stdio.h>
@@ -629,24 +630,6 @@ bool psram_esp_parse_sha256_hex(const char *hex, uint8_t out[32]) {
     return true;
 }
 
-static void json_escape(char *dst, size_t cap, const char *src) {
-    if (!dst || cap == 0u) { return; }
-    size_t o = 0u;
-    if (src) {
-        for (const unsigned char *p = (const unsigned char *)src; *p && o + 2u < cap; p++) {
-            unsigned char c = *p;
-            if (c == '"' || c == '\\') {
-                if (o + 3u >= cap) { break; }
-                dst[o++] = '\\';
-                dst[o++] = (char)c;
-            } else if (c >= 0x20u) {
-                dst[o++] = (char)c;
-            }
-        }
-    }
-    dst[o] = '\0';
-}
-
 size_t psram_esp_info_json(char *dst, size_t cap) {
     if (!dst || cap == 0u) { return 0u; }
     psram_esp_stats_t st;
@@ -669,8 +652,8 @@ size_t psram_esp_entry_json(const psram_esp_cache_info_t *e, char *dst, size_t c
     char esc_name[PSRAM_ESP_CACHE_NAME_MAX * 2 + 4];
     char esc_tgt[PSRAM_ESP_CACHE_TARGET_MAX * 2 + 4];
     char sha[65];
-    json_escape(esc_name, sizeof esc_name, e->name);
-    json_escape(esc_tgt, sizeof esc_tgt, e->target);
+    api_json_escape(esc_name, sizeof esc_name, e->name);
+    api_json_escape(esc_tgt, sizeof esc_tgt, e->target);
     psram_esp_sha256_hex(e->sha256, sha);
     int n = snprintf(dst, cap,
                      "{\"name\":\"%s\",\"path\":\"psram:/%s\",\"target\":\"%s\","

@@ -22,8 +22,14 @@
 
 static struct sd_pub pub = { .fs = "-" };
 static uint64_t next_mount_us, next_free_us;
+static volatile bool remount_req;
 
 const struct sd_pub *sd_pub(void) { return &pub; }
+
+void sd_core_request_remount(void) {
+    remount_req = true;
+    sdw_kick();
+}
 
 static void publish_free(void) {
     uint64_t fr = 0, tot = 0;
@@ -76,6 +82,15 @@ void sd_core_release_card(void) {
 
 void sd_core_worker_body(void) {
     for (;;) {
+        if (remount_req) {
+            remount_req = false;
+            ls_unmount();
+            pub.media = ls_media();
+            pub.fs = ls_fs_name();
+            pub.geom.valid = false;
+            next_mount_us = 0;
+            next_free_us = 0;
+        }
         sd_core_media_tick();
         if (sd_format_running()) {
             sdw_set_phase("format");

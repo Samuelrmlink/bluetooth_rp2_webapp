@@ -1,17 +1,19 @@
 /*
- * JSON string escaping, alone in a file so it can be linked into a host test.
- *
- * It lived in api.c, which pulls in the filesystem, the transports and the
- * pico headers; nothing that wants to check the escaping needs any of that.
- * Splitting it keeps ONE escape implementation -- the point of the function is
- * that device names and script errors have exactly one way out -- while still
- * letting test/host link it.
+ * JSON string escaping, alone in a file so it can be linked into RP2, ESP32,
+ * and host tests without pulling in transports or SDK headers.
  */
 #include <stdio.h>
 
-#include "api/api.h"
+#include "api/json_escape.h"
 
 size_t api_json_escape(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0u) {
+        return 0u;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return 0u;
+    }
     size_t n = 0;
     for (; *src && n + 7 < cap; src++) {
         unsigned char ch = (unsigned char)*src;
@@ -22,7 +24,7 @@ size_t api_json_escape(char *dst, size_t cap, const char *src) {
             case '\r': n += (size_t)snprintf(dst + n, cap - n, "\\r");  break;
             case '\t': n += (size_t)snprintf(dst + n, cap - n, "\\t");  break;
             default:
-                if (ch < 0x20) {
+                if (ch < 0x20u) {
                     n += (size_t)snprintf(dst + n, cap - n, "\\u%04x", ch);
                 } else {
                     dst[n++] = (char)ch;
@@ -30,7 +32,7 @@ size_t api_json_escape(char *dst, size_t cap, const char *src) {
         }
     }
     if (n < cap) {
-        dst[n] = 0;
+        dst[n] = '\0';
     }
     return n;
 }

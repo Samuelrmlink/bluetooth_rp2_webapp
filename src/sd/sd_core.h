@@ -24,6 +24,7 @@ struct sd_pub {
 void sd_init(void);
 void sd_poll(void);
 const struct sd_pub *sd_pub(void);
+void sd_core_request_remount(void);  /* main context: ask worker to unmount & remount */
 
 /* Worker context. */
 void sd_core_media_tick(void);       /* mount / notice a pulled card */

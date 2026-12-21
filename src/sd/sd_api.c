@@ -16,6 +16,7 @@
 #include "sd/sd_card.h"
 #include "sd/sd_core.h"
 #include "sd/sd_port.h"
+#include "sd/sd_status_json.h"
 #include "sd/sd_store.h"
 #include "sd/sd_worker.h"
 
@@ -75,7 +76,8 @@ static void set_reply(struct sd_reply *r, int status, int retry, const char *car
 }
 
 static bool fmt_running(void);
-static int bench_json(char *buf, size_t cap);
+static void fill_status_info(sd_status_info_t *st, const struct sd_format_status *f,
+                             const char *worker_json);
 
 const char *sd_card_state(void) {
     const struct sd_pub *p = sd_pub();
@@ -339,76 +341,39 @@ int sd_api_status_json(char *buf, size_t cap) {
     const struct sd_pub *p = sd_pub();
     struct sd_format_status f;
     sd_format_get(&f);
-    const sd_info_t *ci = sd_card_info();
-    int n = snprintf(buf, cap,
-                     "{\"ok\":true,\"present\":%s,\"mounted\":%s,\"state\":\"%s\",\"fs\":\"%s\","
-                     "\"total\":%llu,\"free\":%llu,\"bus\":{\"type\":\"%s\",\"width\":%u,\"clock_khz\":%lu,\"crc\":%s},",
-                     p->present ? "true" : "false", p->media == LS_MEDIA_OK ? "true" : "false", sd_card_state(),
-                     p->fs ? p->fs : "-", (unsigned long long)p->total_bytes,
-                     (unsigned long long)p->free_bytes, sd_card_bus() ? sd_card_bus()->name : "-",
-                     ci->valid ? ci->bus_width : 0, (unsigned long)(ci->valid ? ci->clock_khz : 0),
-                     ci->valid && ci->crc ? "true" : "false");
-    if (n < 0 || (size_t)n >= cap) {
-        return -1;
-    }
-    int m;
-    if (p->media == LS_MEDIA_OK && p->geom.valid) {
-        m = snprintf(buf + n, cap - (size_t)n,
-                     "\"geom\":{\"sector_bytes\":%u,\"sectors_per_cluster\":%lu,\"cluster_bytes\":%lu,"
-                     "\"clusters\":%lu,\"fat_sectors\":%lu,\"n_fats\":%u},",
-                     (unsigned)p->geom.sector_bytes,
-                     (unsigned long)p->geom.sectors_per_cluster,
-                     (unsigned long)p->geom.cluster_bytes,
-                     (unsigned long)p->geom.clusters,
-                     (unsigned long)p->geom.fat_sectors,
-                     (unsigned)p->geom.n_fats);
-    } else {
-        m = snprintf(buf + n, cap - (size_t)n, "\"geom\":null,");
-    }
-    if (m < 0 || (size_t)(n + m) >= cap) {
-        return -1;
-    }
-    n += m;
-    m = sd_format_json(buf + n, cap - (size_t)n, &f);
-    if (m < 0) {
-        return -1;
-    }
-    n += m;
-    m = bench_json(buf + n, cap - (size_t)n);
-    if (m < 0 || (size_t)(n + m) >= cap) {
-        return -1;
-    }
-    n += m;
     struct sdw_stats w;
     sdw_get_stats(&w, false);
     uint32_t cto = 0, cre = 0, cdma = 0;
     ls_card_counters(&cto, &cre, &cdma);
     const sd_stats_t *cs = sd_card_stats();
-    m = snprintf(buf + n, cap - (size_t)n,
-                 ",\"worker\":{\"stack\":%lu,\"stack_used\":%lu,\"xfers\":%d,\"xfer_max\":%d,"
-                 "\"store_errors\":%lu,"
-                 "\"slices\":%lu,\"slice_max_us\":%lu,\"slice_max_phase\":\"%s\",\"slices_over_2ms\":%lu,\"slices_over_10ms\":%lu,"
-                 "\"slices_over_50ms\":%lu,"
-                 "\"card_busy_max_us\":%lu,\"card_busy_timeouts\":%lu,\"card_write_retries\":%lu,\"card_dma_blocks\":%lu,"
-                 "\"card_read_retries\":%lu,\"card_crc_errors\":%lu,\"card_inits\":%lu,\"card_recoveries\":%lu,"
-                 "\"xfer_bytes\":%llu,"
-                 "\"last_fail\":{\"op\":%d,\"status\":%d,\"error\":\"%s\",\"bytes\":%llu},"
-                 "\"last_conn_end\":{\"op\":%d,\"why\":\"%s\",\"code\":%d,\"bytes\":%llu,\"count\":%lu}}}",
-                 (unsigned long)sdw_stack_size(), (unsigned long)sdw_stack_used(), sd_xfer_active(), SD_XFERS,
-                 (unsigned long)p->errors, (unsigned long)w.slices, (unsigned long)w.slice_max_us,
-                 w.slice_max_phase ? w.slice_max_phase : "",
-                 (unsigned long)w.over_2ms, (unsigned long)w.over_10ms, (unsigned long)w.over_50ms,
-                 (unsigned long)ls_busy_max_us(false),
-                 (unsigned long)cto, (unsigned long)cre, (unsigned long)cdma,
-                 (unsigned long)cs->read_retries, (unsigned long)cs->crc_errors, (unsigned long)cs->inits,
-                 (unsigned long)cs->recoveries,
-                 (unsigned long long)s_xfer_bytes, s_last_fail.op, s_last_fail.status, s_last_fail.error,
-                 (unsigned long long)s_last_fail.bytes, s_last_end.op, s_last_end.why, s_last_end.code,
-                 (unsigned long long)s_last_end.bytes, (unsigned long)s_last_end.count);
-    if (m < 0 || (size_t)(n + m) >= cap) {
+    char worker[640];
+    int wn = snprintf(worker, sizeof worker,
+                      ",\"worker\":{\"stack\":%lu,\"stack_used\":%lu,\"xfers\":%d,\"xfer_max\":%d,"
+                      "\"store_errors\":%lu,"
+                      "\"slices\":%lu,\"slice_max_us\":%lu,\"slice_max_phase\":\"%s\",\"slices_over_2ms\":%lu,\"slices_over_10ms\":%lu,"
+                      "\"slices_over_50ms\":%lu,"
+                      "\"card_busy_max_us\":%lu,\"card_busy_timeouts\":%lu,\"card_write_retries\":%lu,\"card_dma_blocks\":%lu,"
+                      "\"card_read_retries\":%lu,\"card_crc_errors\":%lu,\"card_inits\":%lu,\"card_recoveries\":%lu,"
+                      "\"xfer_bytes\":%llu,"
+                      "\"last_fail\":{\"op\":%d,\"status\":%d,\"error\":\"%s\",\"bytes\":%llu},"
+                      "\"last_conn_end\":{\"op\":%d,\"why\":\"%s\",\"code\":%d,\"bytes\":%llu,\"count\":%lu}}",
+                      (unsigned long)sdw_stack_size(), (unsigned long)sdw_stack_used(), sd_xfer_active(), SD_XFERS,
+                      (unsigned long)p->errors, (unsigned long)w.slices, (unsigned long)w.slice_max_us,
+                      w.slice_max_phase ? w.slice_max_phase : "",
+                      (unsigned long)w.over_2ms, (unsigned long)w.over_10ms, (unsigned long)w.over_50ms,
+                      (unsigned long)ls_busy_max_us(false),
+                      (unsigned long)cto, (unsigned long)cre, (unsigned long)cdma,
+                      (unsigned long)cs->read_retries, (unsigned long)cs->crc_errors, (unsigned long)cs->inits,
+                      (unsigned long)cs->recoveries,
+                      (unsigned long long)s_xfer_bytes, s_last_fail.op, s_last_fail.status, s_last_fail.error,
+                      (unsigned long long)s_last_fail.bytes, s_last_end.op, s_last_end.why, s_last_end.code,
+                      (unsigned long long)s_last_end.bytes, (unsigned long)s_last_end.count);
+    if (wn < 0 || (size_t)wn >= sizeof worker) {
         return -1;
     }
-    return n + m;
+    sd_status_info_t st;
+    fill_status_info(&st, &f, worker);
+    return sd_status_fmt_json(buf, cap, &st);
 }
 
 /* ---- worker ---------------------------------------------------------------- */
@@ -1010,17 +975,71 @@ static void run_bench(struct xfer *t) {
     bench_end(t, SDF_DONE, NULL);
 }
 
-static int bench_json(char *buf, size_t cap) {
-    static const char *const st[] = {"idle", "running", "done", "error"};
+static void fill_status_info(sd_status_info_t *st, const struct sd_format_status *f,
+                             const char *worker_json) {
+    memset(st, 0, sizeof *st);
+    const struct sd_pub *p = sd_pub();
+    const sd_info_t *ci = sd_card_info();
+    st->present = p->present;
+    st->mounted = (p->media == LS_MEDIA_OK);
+    st->state = sd_card_state();
+    st->fs = p->fs ? p->fs : "-";
+    st->total_bytes = p->total_bytes;
+    st->free_bytes = p->free_bytes;
+
+    st->bus.type = sd_card_bus() ? sd_card_bus()->name : "-";
+    st->bus.width = ci->valid ? (uint8_t)ci->bus_width : 0u;
+    st->bus.clock_khz = ci->valid ? ci->clock_khz : 0u;
+    st->bus.crc = ci->valid && ci->crc;
+
+    if (p->media == LS_MEDIA_OK && p->geom.valid) {
+        st->has_geom = true;
+        st->geom.sector_bytes = p->geom.sector_bytes;
+        st->geom.sectors_per_cluster = p->geom.sectors_per_cluster;
+        st->geom.cluster_bytes = p->geom.cluster_bytes;
+        st->geom.clusters = p->geom.clusters;
+        st->geom.fat_sectors = p->geom.fat_sectors;
+        st->geom.n_fats = p->geom.n_fats;
+    }
+
+    struct ls_card c;
+    if (ls_card_info(&c)) {
+        st->has_card = true;
+        st->card.bytes = c.bytes;
+        st->card.sdhc = c.sdhc;
+        st->card.cid_ok = c.cid_ok;
+        st->card.mid = c.mid;
+        memcpy(st->card.oem, c.oem, sizeof st->card.oem);
+        memcpy(st->card.name, c.name, sizeof st->card.name);
+        st->card.rev_major = c.rev_major;
+        st->card.rev_minor = c.rev_minor;
+        st->card.serial = c.serial;
+        st->card.year = c.year;
+        st->card.month = c.month;
+    }
+
+    if (f) {
+        st->format.available = ls_can_format();
+        st->format.state = f->state;
+        st->format.phase = f->phase;
+        st->format.done = f->done;
+        st->format.total = f->total;
+        st->format.fs = f->fs;
+        st->format.cluster = f->cluster;
+        st->format.error = f->error;
+    }
+
     uint64_t bytes = (uint64_t)s_bench.mb * 1000000u;
-    return snprintf(buf, cap,
-                    ",\"bench\":{\"state\":\"%s\",\"mb\":%lu,\"chunk\":%lu,\"done_kb\":%lu,"
-                    "\"write_kBps\":%lu,\"read_kBps\":%lu,\"card_busy_max_us\":%lu,\"error\":\"%s\"}",
-                    st[s_bench.state & 3], (unsigned long)s_bench.mb, (unsigned long)s_bench.chunk,
-                    (unsigned long)s_bench.done_kb,
-                    (unsigned long)(s_bench.write_us ? bytes * 1000u / s_bench.write_us : 0),
-                    (unsigned long)(s_bench.read_us ? bytes * 1000u / s_bench.read_us : 0),
-                    (unsigned long)s_bench.busy_max_us, s_bench.error);
+    st->bench.state = s_bench.state;
+    st->bench.mb = s_bench.mb;
+    st->bench.chunk = s_bench.chunk;
+    st->bench.done_kb = s_bench.done_kb;
+    st->bench.write_kbps = (uint32_t)(s_bench.write_us ? bytes * 1000u / s_bench.write_us : 0u);
+    st->bench.read_kbps = (uint32_t)(s_bench.read_us ? bytes * 1000u / s_bench.read_us : 0u);
+    st->bench.busy_max_us = s_bench.busy_max_us;
+    st->bench.error = s_bench.error;
+
+    st->extra_json = worker_json;
 }
 
 void sd_bench_get(struct sd_bench_status *out) {
@@ -1111,72 +1130,23 @@ bool sd_format_running(void) {
 }
 
 int sd_default_fs(uint64_t bytes) {
-    /* SDXC (over 32 GiB) is exFAT by the SD spec; SDHC and smaller FAT32. */
-    return bytes > 32 * GIB ? LS_FMT_EXFAT : LS_FMT_FAT32;
+    return sd_fmt_default_fs(bytes);
 }
 
 uint32_t sd_default_cluster(int fs, uint64_t bytes) {
-    if (fs == LS_FMT_EXFAT) {
-        /* The SD Association formatter's choices. */
-        return bytes <= 32 * GIB ? 32768u : bytes <= 256 * GIB ? 131072u : 262144u;
-    }
-    /* 32 KB (the SD formatter's SDHC choice) from 4 GiB; below that the
-     * largest that still leaves FAT32 its 65,525+ clusters. */
-    if (bytes >= 4 * GIB) {
-        return 32768u;
-    }
-    uint32_t c = 32768u;
-    while (c > 4096u && bytes / c < 70000u) {
-        c /= 2;
-    }
-    return c;
+    return sd_fmt_default_cluster(fs, bytes);
 }
 
 uint32_t sd_default_align(uint64_t bytes) {
-    /* The card's allocation unit, so clusters never straddle an erase block:
-     * 4 MiB up to 32 GiB, 16 MiB above. In sectors. */
-    return bytes <= 32 * GIB ? 8192u : 32768u;
+    return sd_fmt_default_align(bytes);
 }
 
 bool sd_cluster_ok(int fs, uint32_t cluster, uint64_t bytes, const char **err) {
-    uint32_t hi = fs == LS_FMT_EXFAT ? 1048576u : 65536u;
-    if (cluster < 4096 || cluster > hi || (cluster & (cluster - 1))) {
-        *err = fs == LS_FMT_EXFAT ? "cluster: 4 KB to 1 MB, a power of two" : "cluster: 4 KB to 64 KB, a power of two";
-        return false;
-    }
-    uint64_t sectors = bytes / 512u;
-    uint64_t data = sectors > sd_default_align(bytes) * 2u ? sectors - sd_default_align(bytes) : 0;
-    uint64_t clusters = data / (cluster / 512u);
-    if (fs == LS_FMT_FAT32) {
-        /* FAT32's own limits on the cluster count (with room for its FAT). */
-        if (clusters < 65526u + 1024u) {
-            *err = "too few clusters for FAT32 on this card: choose a smaller cluster";
-            return false;
-        }
-        if (clusters > 0x0FFFFFF5u) {
-            *err = "too many clusters for FAT32: choose a larger cluster";
-            return false;
-        }
-    } else if (clusters < 16 || clusters > 0x7FFFFFFDu) {
-        *err = "cluster count out of range for exFAT";
-        return false;
-    }
-    return true;
+    return sd_fmt_cluster_ok(fs, cluster, bytes, err);
 }
 
-/* Sectors f_mkfs will write, from the geometry: an estimate for the bar. */
 static uint32_t format_total(int fs, uint32_t cluster, uint64_t bytes) {
-    uint64_t spc = cluster / 512u;
-    uint64_t clusters = bytes / 512u / spc;
-    uint64_t fat = (clusters * 4u + 511u) / 512u;
-    uint64_t t;
-    if (fs == LS_FMT_FAT32) {
-        t = 1 + 32 + 2 * fat + spc; /* MBR, reserved area, two FATs, the root cluster */
-    } else {
-        uint64_t bitmap = (clusters / 8u + 511u) / 512u;
-        t = 1 + 24 + fat + bitmap + 12 + spc; /* MBR, boot regions, FAT, bitmap, up-case, root */
-    }
-    return t > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)t;
+    return sd_fmt_est_sectors(fs, cluster, bytes);
 }
 
 void sd_format_get(struct sd_format_status *out) {
@@ -1189,59 +1159,10 @@ void sd_format_get(struct sd_format_status *out) {
     }
 }
 
-static const char *fs_word(int fs) {
-    return fs == LS_FMT_EXFAT ? "exfat" : "fat32";
-}
-
 int sd_format_json(char *buf, size_t cap, const struct sd_format_status *f) {
-    static const char *const st[] = {"idle", "running", "done", "error"};
-    int n = snprintf(buf, cap,
-                     "\"format\":{\"available\":%s,\"state\":\"%s\",\"phase\":\"%s\",\"done\":%lu,\"total\":%lu,"
-                     "\"fs\":\"%s\",\"cluster\":%lu,\"error\":\"%s\"}",
-                     ls_can_format() ? "true" : "false", st[f->state & 3], f->phase ? f->phase : "",
-                     (unsigned long)f->done, (unsigned long)f->total, f->fs ? fs_word(f->fs) : "",
-                     (unsigned long)f->cluster, f->error);
-    if (n < 0 || (size_t)n >= cap) {
-        return -1;
-    }
-    struct ls_card c;
-    int m;
-    if (ls_card_info(&c)) {
-        const char *type = c.bytes > 32 * GIB ? "SDXC" : c.sdhc ? "SDHC" : "SDSC";
-        int dfs = sd_default_fs(c.bytes);
-        m = snprintf(buf + n, cap - (size_t)n,
-                     ",\"card\":{\"bytes\":%llu,\"type\":\"%s\"", (unsigned long long)c.bytes, type);
-        if (m > 0 && (size_t)(n + m) < cap) {
-            n += m;
-        }
-        if (c.cid_ok) {
-            m = snprintf(buf + n, cap - (size_t)n,
-                         ",\"cid\":{\"mid\":%u,\"oem\":\"%.2s\",\"name\":\"%.5s\",\"rev\":\"%u.%u\","
-                         "\"serial\":\"0x%08lx\",\"date\":\"%04u-%02u\"}",
-                         c.mid, c.oem, c.name, c.rev_major, c.rev_minor, (unsigned long)c.serial, c.year, c.month);
-            if (m > 0 && (size_t)(n + m) < cap) {
-                n += m;
-            }
-        }
-        m = snprintf(buf + n, cap - (size_t)n,
-                     "},\"defaults\":{\"fs\":\"%s\",\"cluster\":{\"fat32\":%lu,\"exfat\":%lu},\"align\":%lu}",
-                     fs_word(dfs), (unsigned long)sd_default_cluster(LS_FMT_FAT32, c.bytes),
-                     (unsigned long)sd_default_cluster(LS_FMT_EXFAT, c.bytes),
-                     (unsigned long)sd_default_align(c.bytes) * 512u);
-    } else {
-        m = snprintf(buf + n, cap - (size_t)n, ",\"card\":null");
-    }
-    if (m < 0 || (size_t)(n + m) >= cap) {
-        return -1;
-    }
-    n += m;
-    m = snprintf(buf + n, cap - (size_t)n,
-                 ",\"options\":{\"fat32\":[4096,8192,16384,32768,65536],"
-                 "\"exfat\":[4096,8192,16384,32768,65536,131072,262144,524288,1048576]}");
-    if (m < 0 || (size_t)(n + m) >= cap) {
-        return -1;
-    }
-    return n + m;
+    sd_status_info_t st;
+    fill_status_info(&st, f, NULL);
+    return sd_format_part_fmt_json(buf, cap, &st);
 }
 
 bool sd_format_start(const char *fs, uint32_t cluster, struct sd_reply *r) {

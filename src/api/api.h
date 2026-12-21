@@ -46,11 +46,7 @@ bool api_reboot_due(void);
 /* The same reboot, asked for from inside the firmware (fs_migrate.c). */
 void api_reboot_in(uint32_t ms);
 
-/* Escape a string INTO a JSON string body (no surrounding quotes), returning
- * the number of bytes written. Device names and script errors are
- * attacker-controlled in a way an SSID is not, so nothing user-supplied may be
- * concatenated into JSON without passing through here. */
-size_t api_json_escape(char *dst, size_t cap, const char *src);
+#include "api/json_escape.h"
 
 /* One shared scratch buffer for building large JSON results (a GATT tree, a
  * scan listing, a script listing). Safe to share because every caller runs

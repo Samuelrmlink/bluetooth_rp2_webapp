@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "sdkconfig.h"
+#include "api/json_escape.h"
 #include "api/topic_mask.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
@@ -30,6 +31,8 @@
 #include "cfg_wifi.h"
 #include "fs_lfs.h"
 #include "mdns_adv.h"
+#include "net/eth_w5500.h"
+#include "net/wg.h"
 #include "net/ws_link.h"
 #include "ota/smp.h"
 #include "peer_fwd.h"
@@ -41,7 +44,6 @@
 #include "serial_cli.h"
 #include "smp_udp.h"
 #include "web_static.h"
-#include "wg_c5.h"
 #include "wifi_sta.h"
 #if CONFIG_BTGW_USBH_MAX3421
 #include "usb/usbh_esp_core.h"
@@ -526,23 +528,9 @@ static void reply_ok(char *dst, size_t cap, long id, const char *result) {
     snprintf(dst, cap, "{\"id\":%ld,\"ok\":true,\"result\":%s}", id, result && *result ? result : "null");
 }
 
-static void json_escape(char *dst, size_t cap, const char *src) {
-    if (!cap) return;
-    size_t j = 0;
-    for (const char *p = src ? src : ""; *p && j + 2 < cap; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
-        else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
-        else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
-        else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
-        else if (c >= 0x20) { dst[j++] = (char)c; }
-    }
-    dst[j] = '\0';
-}
-
 static void reply_err(char *dst, size_t cap, long id, const char *code, const char *msg) {
     char esc[256];
-    json_escape(esc, sizeof esc, msg ? msg : "");
+    api_json_escape(esc, sizeof esc, msg ? msg : "");
     snprintf(dst, cap, "{\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
              id, code ? code : "error", esc);
 }
@@ -1068,12 +1056,18 @@ static bool fs_is_sd_path(const char *path, const char **rel_out) {
 }
 
 static esp_err_t sd_status_get(httpd_req_t *req) {
-    static char jbuf[768];
-    int n = sd_c5_status_json(jbuf, sizeof jbuf);
-    if (n < 0) return httpd_resp_send_500(req);
+    char *jbuf = (char *)malloc(1280);
+    if (!jbuf) return httpd_resp_send_500(req);
+    int n = sd_c5_status_json(jbuf, 1280);
+    if (n < 0) {
+        free(jbuf);
+        return httpd_resp_send_500(req);
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, jbuf, n);
+    esp_err_t rc = httpd_resp_send(req, jbuf, n);
+    free(jbuf);
+    return rc;
 }
 
 static int op_sd(const char *op, char *dst, size_t cap, const char **err, const char **code) {
@@ -1701,10 +1695,10 @@ static void esp_fs_list_cb(const char *name, bool is_dir, size_t size, void *ctx
     char full[160];
     char esc_full[280];
     char ent[540];
-    json_escape(esc_name, sizeof esc_name, name);
+    api_json_escape(esc_name, sizeof esc_name, name);
     if (a->dir && a->dir[0]) snprintf(full, sizeof full, "%s/%s", a->dir, name);
     else snprintf(full, sizeof full, "%s", name);
-    json_escape(esc_full, sizeof esc_full, full);
+    api_json_escape(esc_full, sizeof esc_full, full);
     int w = snprintf(ent, sizeof ent,
                      "{\"name\":\"%s\",\"path\":\"%s\",\"size\":%lu,\"dir\":%s}",
                      esc_name, esc_full, (unsigned long)(is_dir ? 0u : size),
@@ -1758,7 +1752,7 @@ static int op_fs_list(const char *frame, char *dst, size_t cap, const char **err
         if (!dp) { *code = "not_found"; *err = "not found"; return -1; }
         char esc_path[280];
         static char sd_entries_buf[ESP_FS_LIST_REPLY_MAX];
-        json_escape(esc_path, sizeof esc_path, path);
+        api_json_escape(esc_path, sizeof esc_path, path);
         size_t max_reply = cap > 1u ? cap - 1u : 0u;
         if (max_reply > ESP_FS_LIST_REPLY_MAX) max_reply = ESP_FS_LIST_REPLY_MAX;
         size_t hdr_reserve = 100u + strlen(esc_path);
@@ -1801,7 +1795,7 @@ static int op_fs_list(const char *frame, char *dst, size_t cap, const char **err
     }
     char esc_path[280];
     static char entries_buf[ESP_FS_LIST_REPLY_MAX];
-    json_escape(esc_path, sizeof esc_path, path);
+    api_json_escape(esc_path, sizeof esc_path, path);
     size_t max_reply = cap > 1u ? cap - 1u : 0u;
     if (max_reply > ESP_FS_LIST_REPLY_MAX) max_reply = ESP_FS_LIST_REPLY_MAX;
     size_t hdr_reserve = 100u + strlen(esc_path);
@@ -1864,7 +1858,7 @@ static int op_fs_rm(const char *frame, char *dst, size_t cap, const char **err, 
         return -1;
     }
     char esc[280];
-    json_escape(esc, sizeof esc, path);
+    api_json_escape(esc, sizeof esc, path);
     snprintf(dst, cap, "{\"path\":\"%s\",\"removed\":true}", esc);
     return 0;
 }
@@ -1898,7 +1892,7 @@ static int op_fs_mkdir(const char *frame, char *dst, size_t cap, const char **er
         return -1;
     }
     char esc[280];
-    json_escape(esc, sizeof esc, path);
+    api_json_escape(esc, sizeof esc, path);
     snprintf(dst, cap, "{\"path\":\"%s\",\"created\":true}", esc);
     return 0;
 }
@@ -1942,8 +1936,8 @@ static int op_fs_rename(const char *frame, char *dst, size_t cap, const char **e
     }
     pex_esp_ui_notify_path(to, "rename");
     char esc_from[280], esc_to[280];
-    json_escape(esc_from, sizeof esc_from, from);
-    json_escape(esc_to, sizeof esc_to, to);
+    api_json_escape(esc_from, sizeof esc_from, from);
+    api_json_escape(esc_to, sizeof esc_to, to);
     snprintf(dst, cap, "{\"from\":\"%s\",\"to\":\"%s\",\"renamed\":true}", esc_from, esc_to);
     return 0;
 }
@@ -2189,18 +2183,35 @@ static int dispatch_op(const char *frame, char *dst, size_t cap,
 #endif
 #if CONFIG_BTGW_WIREGUARD
     else if (!strcmp(op, "wg.status")) {
-        size_t n = wg_c5_status_json(result, rcap);
+        size_t n = wg_status_json(result, rcap);
         if (!n) { code = "unavailable"; err = "no wireguard status"; rc = -1; }
         else rc = 0;
     } else if (!strcmp(op, "wg.up")) {
-        if (!wg_c5_up()) { code = "not_configured"; err = "cfg/wireguard.json is missing or incomplete"; rc = -1; }
+        if (!wg_up()) { code = "not_configured"; err = "cfg/wireguard.json is missing or incomplete"; rc = -1; }
         else { snprintf(result, rcap, "{\"up\":true}"); rc = 0; }
     } else if (!strcmp(op, "wg.down")) {
-        wg_c5_down();
+        wg_down();
         snprintf(result, rcap, "{\"up\":false}");
         rc = 0;
     }
 #endif
+    else if (!strcmp(op, "eth.status")) {
+        size_t n = eth_status_json(result, rcap);
+        if (!n) { code = "unavailable"; err = "no ethernet status"; rc = -1; }
+        else rc = 0;
+    } else if (!strcmp(op, "eth.config")) {
+        const char *p = strstr(frame, "\"params\"");
+        const char *obj = p ? strchr(p + 8, '{') : NULL;
+        const char *why = NULL;
+        if (!obj || !eth_configure(obj, &why)) {
+            code = "bad_request";
+            err = why ? why : "invalid ethernet config";
+            rc = -1;
+        } else {
+            snprintf(result, rcap, "{\"ok\":true}");
+            rc = 0;
+        }
+    }
     else if (!strcmp(op, "ui.list")) {
         rc = pex_esp_ui_list_json(result, rcap);
         if (rc) err = "ui list too large";
@@ -2251,7 +2262,7 @@ static void fs_watch_cb(const char *path, const char *op) {
     if (!any_client_wants(TOPIC_BIT_FS)) return;
     char esc[200];
     char payload[320];
-    json_escape(esc, sizeof esc, path);
+    api_json_escape(esc, sizeof esc, path);
     if (strcmp(op, "delete") == 0) {
         snprintf(payload, sizeof payload, "{\"path\":\"%s\",\"op\":\"delete\",\"missing\":true}", esc);
     } else {

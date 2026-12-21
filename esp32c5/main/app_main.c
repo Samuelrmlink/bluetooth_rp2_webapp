@@ -20,16 +20,16 @@
 
 #include "board_init.h"
 #include "cfg_wifi.h"
-#include "eth_c5.h"
 #include "fs_lfs.h"
 #include "http_api.h"
 #include "mdns_adv.h"
+#include "net/eth_w5500.h"
+#include "net/wg.h"
 #include "peer_fwd.h"
 #include "pex_host.h"
 #include "role_hw.h"
 #include "serial_cli.h"
 #include "smp_udp.h"
-#include "wg_c5.h"
 #include "wifi_sta.h"
 #if CONFIG_BTGW_USBH_MAX3421
 #include "usb/usbh_esp_core.h"
@@ -60,12 +60,12 @@ static void note_poll(const char *what) {
 static inline void note_poll(const char *what) { (void)what; }
 #endif
 
+static bool s_eth_task_started;
+
 static void eth_task(void *arg) {
     (void)arg;
     for (;;) {
-        LOCK_TCPIP_CORE();
         eth_poll();
-        UNLOCK_TCPIP_CORE();
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
@@ -79,7 +79,10 @@ static void poll_task(void *arg) {
         cfg_tick();
         mdns_adv_poll();
         wifi_poll();
-        wg_c5_tick();
+        wg_tick();
+        if (!s_eth_task_started) {
+            eth_poll();
+        }
         http_api_poll();
         bool ser_act = serial_cli_poll();
         TickType_t d = pdMS_TO_TICKS(ser_act ? 2 : 15);
@@ -112,11 +115,13 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     if (fs_mount() != 0) ESP_LOGW(TAG, "littlefs did not mount");
     cfg_load();
-    LOCK_TCPIP_CORE();
     bool eth_up = eth_init();
-    UNLOCK_TCPIP_CORE();
-    if (eth_up && xTaskCreate(eth_task, "eth", CONFIG_BTGW_ETH_TASK_STACK, NULL, 4, NULL) != pdPASS) {
-        ESP_LOGW(TAG, "ethernet poll task was not created");
+    if (eth_up) {
+        if (xTaskCreate(eth_task, "eth", CONFIG_BTGW_ETH_TASK_STACK, NULL, 4, NULL) == pdPASS) {
+            s_eth_task_started = true;
+        } else {
+            ESP_LOGW(TAG, "ethernet poll task was not created");
+        }
     }
 #if CONFIG_BTGW_USBH_MAX3421
     (void)usbh_esp_init();

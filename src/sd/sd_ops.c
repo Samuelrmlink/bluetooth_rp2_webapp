@@ -14,10 +14,22 @@
 #include "pico/time.h"
 #include "sd/sd_api.h"
 #include "sd/sd_core.h"
+#include "sd/sd_status_json.h"
 #include "sd/sd_store.h"
 
 static void op_sd_status(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
+    char *buf = api_scratch();
+    if (sd_api_status_json(buf, api_scratch_size()) < 0) {
+        api_reply_err(reply, ctx, id, "internal", "status too long");
+        return;
+    }
+    api_reply_ok(reply, ctx, id, buf);
+}
+
+static void op_sd_remount(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    sd_core_request_remount();
     char *buf = api_scratch();
     if (sd_api_status_json(buf, api_scratch_size()) < 0) {
         api_reply_err(reply, ctx, id, "internal", "status too long");
@@ -90,17 +102,18 @@ void sd_ops_poll(void) {
         s_present = p->present;
         s_media = p->media;
         s_formatting = p->formatting;
+        sd_status_info_t st = {
+            .present = p->present,
+            .mounted = (p->media == LS_MEDIA_OK),
+            .state = sd_card_state(),
+            .fs = p->fs ? p->fs : "-",
+            .total_bytes = p->total_bytes,
+            .free_bytes = p->free_bytes,
+        };
         char ev[192];
-        snprintf(ev, sizeof ev,
-                 "{\"present\":%s,\"mounted\":%s,\"state\":\"%s\",\"fs\":\"%s\","
-                 "\"total\":%llu,\"free\":%llu}",
-                 p->present ? "true" : "false",
-                 p->media == LS_MEDIA_OK ? "true" : "false",
-                 sd_card_state(),
-                 p->fs ? p->fs : "-",
-                 (unsigned long long)p->total_bytes,
-                 (unsigned long long)p->free_bytes);
-        api_emit("sd.state", ev);
+        if (sd_state_fmt_json(ev, sizeof ev, &st) > 0) {
+            api_emit("sd.state", ev);
+        }
     }
 
     bool fmt_changed = (f.state != s_fmt_state) || (f.phase != s_fmt_phase);
@@ -138,9 +151,10 @@ void sd_ops_poll(void) {
 }
 
 static const op_def_t sd_ops[] = {
-    { "sd.status", op_sd_status },
-    { "sd.format", op_sd_format },
-    { "sd.bench",  op_sd_bench },
+    { "sd.status",  op_sd_status },
+    { "sd.remount", op_sd_remount },
+    { "sd.format",  op_sd_format },
+    { "sd.bench",   op_sd_bench },
     { NULL, NULL }
 };
 

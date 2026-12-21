@@ -414,6 +414,12 @@ def t_sys_timeout_pool_covers_mdns():
         return False, "lwIP mDNS uses up to 6 timeouts per netif"
     return True, f"{m.group(1)} netifs x {k.group(1)} mDNS timeouts reserved"
 
+def t_wg_cfg():
+    """Shared WireGuard config parser, Base64 key decoder, TAI64N, confirm window."""
+    rc, _ = sh("echo 'int main(){}' | gcc -fsanitize=address,undefined -x c - -o /dev/null 2>/dev/null")
+    san = "-fsanitize=address,undefined" if rc == 0 else ""
+    return _host_c("wg_cfg", ["test/host/wg_cfg_test.c", "src/net/wg_cfg.c"], "btgw_wg_cfg", defs=san)
+
 def t_eth_cfg():
     """Ethernet addressing config: a missing/corrupt/unknown cfg is the DHCP
     client, server mode only from an explicit {"mode":"server"}, link-local
@@ -1142,11 +1148,18 @@ def t_spibus_share():
                    defs="-DSPIBUS_HOST -DCONFIG_SD_DETECT=22")
 
 SD_STACK_SRCS = ["src/sd/sd_card.c", "src/sd/sd_sdio.c", "src/sd/sd_spi.c", "src/sd/sd_crc.c",
-                 "src/sd/sd_store.c", "src/sd/sd_api.c", "src/sd/sd_core.c", "src/sd/sd_diskio.c",
+                 "src/sd/sd_store.c", "src/sd/sd_api.c", "src/sd/sd_status_json.c",
+                 "src/api/json_escape.c", "src/sd/sd_core.c", "src/sd/sd_diskio.c",
                  "src/sd/sd_jobs.c",
                  "third_party/fatfs/ff.c", "third_party/fatfs/ffunicode.c", "src/io/spibus.c",
                  "test/host/fake_spi.c", "test/host/sdcard_sim.c", "test/host/sdio_hw_sim.c",
                  "test/host/sd_port_host.c", "test/host/sd_worker_uc.c"]
+
+def t_sd_status_json():
+    """Shared SD status JSON serializer, FAT32/exFAT format math, and api_json_escape."""
+    return _host_c("sd_status_json", ["test/host/sd_status_json_test.c",
+                                      "src/sd/sd_status_json.c", "src/api/json_escape.c"],
+                   "btgw_sd_status_json")
 
 def t_sd_stack():
     """The whole SD stack on both buses: worker -> /api/sd transfers -> store
@@ -2056,6 +2069,7 @@ def main():
     step(0, "vendored lwIP mDNS carries only the hook", t_lwip_mdns_vendored)
     step(0, "a script's mDNS declarations go when it stops", t_lua_net_released)
     step(0, "the lwIP timeout pool covers mDNS on every netif", t_sys_timeout_pool_covers_mdns)
+    step(0, "WireGuard config, TAI64N & confirmation window", t_wg_cfg)
     step(0, "Ethernet config: bad -> DHCP client, link-local timing", t_eth_cfg)
     step(0, "gateway LAN cfg, ads, expiry, and NAT egress", t_gw_core)
     step(0, "Ethernet DHCP-server mode is only ever explicit", t_eth_server_mode_only_explicit)
@@ -2075,6 +2089,7 @@ def main():
     step(0, "SD CRCs (CRC7, CRC16, 4-line CRC16 as one CRC64)", t_sd_crc)
     step(0, "SD card on SDIO and on SPI vs a simulated card", t_sd_card)
     step(0, "SPI bus shared fairly: a format beside a W5500 and an MCP2515", t_spibus_share)
+    step(0, "SD status JSON & FAT32/exFAT geometry math", t_sd_status_json)
     step(0, "SD stack (worker, API, FatFs) on both buses + fsck", t_sd_stack)
     step(0, "SD rules: worker-only, trailing-clock releases, pins, no GPL", t_sd_guards)
     step(0, "SD crashlog: config, cooldown, UTC/seq filenames, queue", t_crashlog)

@@ -145,6 +145,67 @@ size_t eth_cfg_json(const eth_cfg_t *c, char *dst, size_t cap) {
         eth_mode_name(c->mode), ip, m, g, d, c->dhcp_router ? "true" : "false");
 }
 
+static void fmt_ip_always(const uint8_t a[4], char *s, size_t cap) {
+    snprintf(s, cap, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+}
+
+size_t eth_status_fmt_json(char *dst, size_t cap, const eth_status_info_t *st) {
+    if (!dst || cap == 0u || !st) { return 0u; }
+    char ip[16], m[16], g[16], d[16], cip[16], cm[16], cg[16];
+    fmt_ip_always(st->ip, ip, sizeof ip);
+    fmt_ip_always(st->mask, m, sizeof m);
+    fmt_ip_always(st->gw, g, sizeof g);
+    fmt_ip(st->cfg.dns, d, sizeof d);
+    fmt_ip(st->cfg.ip, cip, sizeof cip);
+    fmt_ip(st->cfg.mask, cm, sizeof cm);
+    fmt_ip(st->cfg.gw, cg, sizeof cg);
+    const uint8_t *mac = st->mac;
+    int n = snprintf(dst, cap,
+        "{\"present\":%s,\"link\":%s,\"speed\":%d,\"duplex\":\"%s\","
+        "\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"mode\":\"%s\","
+        "\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\",\"dns\":\"%s\",\"dhcp_state\":%d,"
+        "\"cfg\":{\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\",\"dns\":\"%s\"},"
+        "\"rx_frames\":%lu,\"tx_frames\":%lu,\"rx_bytes\":%lu,\"tx_bytes\":%lu,"
+        "\"rx_dropped\":%lu,\"rx_nomem\":%lu,\"tx_dropped\":%lu,\"txq_full\":%lu,"
+        "\"resyncs\":%lu,\"tx_timeouts\":%lu,\"bus_busy\":%lu,"
+        "\"addr_source\":\"%s\",\"link_local_starts\":%lu,\"leases\":%lu,\"dhcp_router\":%s,"
+        "\"is_default_route\":%s}",
+        st->present ? "true" : "false",
+        st->link_up ? "true" : "false",
+        st->speed,
+        st->link_up ? (st->full_duplex ? "full" : "half") : "",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+        eth_mode_name(st->cfg.mode),
+        st->present ? ip : "",
+        st->present ? m : "",
+        st->present ? g : "",
+        d,
+        st->dhcp_state,
+        cip, cm, cg, d,
+        (unsigned long)st->rx_frames, (unsigned long)st->tx_frames,
+        (unsigned long)st->rx_bytes, (unsigned long)st->tx_bytes,
+        (unsigned long)st->rx_dropped, (unsigned long)st->rx_nomem,
+        (unsigned long)st->tx_dropped, (unsigned long)st->txq_full,
+        (unsigned long)st->resyncs, (unsigned long)st->tx_timeouts,
+        (unsigned long)st->bus_busy,
+        st->addr_source ? st->addr_source : "none",
+        (unsigned long)st->link_local_starts, (unsigned long)st->leases,
+        st->cfg.dhcp_router ? "true" : "false",
+        st->is_default_route ? "true" : "false");
+    if (n < 0) { dst[0] = '\0'; return 0u; }
+    return (size_t)n;
+}
+
+size_t eth_state_fmt_json(char *dst, size_t cap, bool present, bool link_up, const uint8_t ip[4]) {
+    if (!dst || cap == 0u) { return 0u; }
+    char ips[16] = "0.0.0.0";
+    if (ip) { fmt_ip_always(ip, ips, sizeof ips); }
+    int n = snprintf(dst, cap, "{\"present\":%s,\"link\":%s,\"ip\":\"%s\"}",
+                     present ? "true" : "false", link_up ? "true" : "false", ips);
+    if (n < 0) { dst[0] = '\0'; return 0u; }
+    return (size_t)n;
+}
+
 bool eth_ll_due(eth_mode_t mode, bool link, bool have_lease, bool ll_active,
                 uint32_t since_ms, uint32_t now_ms) {
     return mode == ETH_MODE_DHCP && link && !have_lease && !ll_active &&

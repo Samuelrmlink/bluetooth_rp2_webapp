@@ -1,4 +1,5 @@
 /* Multi-layer startup launcher for ESP32-C5 / ESP32-C6. See launch_esp.h. */
+#include "api/json_escape.h"
 #include "launch_esp.h"
 
 #include <stdio.h>
@@ -25,12 +26,12 @@
 
 #include "fs_lfs.h"
 #include "http_api.h"
-#include "wg_c5.h"
+#include "net/wg.h"
 #include "wifi_sta.h"
 #define LAUNCH_ESP_USE_LWIP_ICMP 1
 #else
 #define LAUNCH_ESP_USE_LWIP_ICMP 0
-static inline bool wg_c5_is_confirmed(void) { return false; }
+static inline bool wg_is_confirmed(void) { return false; }
 #endif
 
 /* PEX runtime JSON helpers (pex/runtime/groups/pex_json.c). */
@@ -156,30 +157,6 @@ static void emit_event(const char *topic, const char *json) { launch_esp_test_em
 #endif
 
 /* ---- helpers -------------------------------------------------------------- */
-
-static size_t json_escape(char *dst, size_t cap, const char *s) {
-    if (!dst || cap == 0) return 0;
-    if (!s) { dst[0] = '\0'; return 0; }
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        unsigned char c = *p;
-        if (c == '"' || c == '\\') {
-            if (o + 2 >= cap) break;
-            dst[o++] = '\\';
-            dst[o++] = (char)c;
-        } else if (c < 0x20u) {
-            if (o + 6 >= cap) break;
-            int w = snprintf(dst + o, cap - o, "\\u%04x", (unsigned)c);
-            if (w <= 0) break;
-            o += (size_t)w;
-        } else {
-            if (o + 1 >= cap) break;
-            dst[o++] = (char)c;
-        }
-    }
-    dst[o] = '\0';
-    return o;
-}
 
 static void gates_cfg_defaults(gates_cfg_t *c) {
     memset(c, 0, sizeof *c);
@@ -702,7 +679,7 @@ static void debounce_update(gate_deb_t *d, bool raw, uint32_t up_ms, uint32_t do
 static bool gate_deb_up(const char *w) {
     if (strcmp(w, "boot") == 0) return true;
     if (strcmp(w, "wifi") == 0) return s_wifi_deb.up;
-    if (strcmp(w, "wireguard") == 0) return wg_c5_is_confirmed();
+    if (strcmp(w, "wireguard") == 0) return wg_is_confirmed();
     return false;
 }
 
@@ -711,7 +688,7 @@ static bool gate_open_for(const char *w) {
     if (s_now) return true;
     if (strcmp(w, "boot") == 0) return true;
     if (strcmp(w, "wifi") == 0) return s_wifi_deb.up;
-    if (strcmp(w, "wireguard") == 0) return wg_c5_is_confirmed();
+    if (strcmp(w, "wireguard") == 0) return wg_is_confirmed();
     return false;
 }
 
@@ -745,8 +722,8 @@ static bool has_unstarted_active(void) {
 
 static void emit_stopped(const char *name, const char *when, const char *reason) {
     char nm[80], ew[24], b[192];
-    json_escape(nm, sizeof nm, name);
-    json_escape(ew, sizeof ew, when);
+    api_json_escape(nm, sizeof nm, name);
+    api_json_escape(ew, sizeof ew, when);
     snprintf(b, sizeof b,
              "{\"kind\":\"pex\",\"name\":\"%s\",\"when\":\"%s\",\"reason\":\"%s\"}",
              nm, ew, reason);
@@ -987,7 +964,7 @@ size_t launch_esp_status_json(char *dst, size_t cap) {
     bool wifi_raw = wifi_raw_eval(s_wifi_link_cached, probe_ok, probe_no_target);
 
     char when[24], gcfg[384];
-    json_escape(when, sizeof when, s_when);
+    api_json_escape(when, sizeof when, s_when);
     fmt_gates_cfg(gcfg, sizeof gcfg, &s_gates_cfg);
 
     int active = 0, started = 0;
@@ -997,7 +974,7 @@ size_t launch_esp_status_json(char *dst, size_t cap) {
         if (s_ent[i].started) started++;
     }
 
-    bool wg_ok = wg_c5_is_confirmed();
+    bool wg_ok = wg_is_confirmed();
     int hdr = snprintf(dst, cap,
         "{\"when\":\"%s\",\"source\":\"%s\",\"phase\":\"%s\",\"reason\":\"\","
         "\"safe_mode\":false,\"watchdog\":false,\"gate\":%s,"
@@ -1024,8 +1001,8 @@ size_t launch_esp_status_json(char *dst, size_t cap) {
     size_t n = (size_t)hdr;
     for (int i = 0; i < s_n; i++) {
         char nm[80], ew[24], ent[256];
-        json_escape(nm, sizeof nm, s_ent[i].name);
-        json_escape(ew, sizeof ew, s_ent[i].when);
+        api_json_escape(nm, sizeof nm, s_ent[i].name);
+        api_json_escape(ew, sizeof ew, s_ent[i].when);
         int w = snprintf(ent, sizeof ent,
             "%s{\"kind\":\"pex\",\"name\":\"%s\",\"when\":\"%s\","
             "\"enabled\":%s,\"stop_on_loss\":%s,\"started\":%s}",

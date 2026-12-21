@@ -352,7 +352,7 @@ if(CONFIG_SPI_BUS)
 endif()
 
 if(CONFIG_NET_ETH_W5500)
-    target_sources(btgw PRIVATE src/net/w5500.c src/net/eth_w5500.c src/net/eth_cfg.c src/net/eth_ops.c)
+    target_sources(btgw PRIVATE src/net/w5500.c src/net/eth_w5500.c src/net/eth_port_pico.c src/net/eth_cfg.c src/net/eth_ops.c)
 endif()
 if(CONFIG_NET_GW_LAN)
     target_sources(btgw PRIVATE src/net/gw_core.c src/net/gw_lan.c src/net/gw_ops.c)
@@ -365,7 +365,7 @@ endif()
 if(CONFIG_SD)
     target_sources(btgw PRIVATE
         src/sd/sd_card.c src/sd/sd_crc.c src/sd/sd_diskio.c src/sd/sd_store.c
-        src/sd/sd_api.c src/sd/sd_core.c src/sd/sd_ops.c src/sd/sd_worker_coro.c
+        src/sd/sd_api.c src/sd/sd_status_json.c src/sd/sd_core.c src/sd/sd_ops.c src/sd/sd_worker_coro.c
         src/sd/sd_port_pico.c src/sd/sd_jobs.c
         third_party/fatfs/ff.c third_party/fatfs/ffunicode.c)
     target_include_directories(btgw PRIVATE third_party/fatfs)
@@ -481,6 +481,8 @@ if(CONFIG_NET_WIREGUARD)
     # VENDORED.txt for what was taken and what was left behind.
     target_sources(btgw PRIVATE
         src/net/wg.c
+        src/net/wg_cfg.c
+        src/net/wg_port_pico.c
         src/net/wg_ops.c
         third_party/wireguard-lwip/src/wireguard.c
         third_party/wireguard-lwip/src/wireguardif.c

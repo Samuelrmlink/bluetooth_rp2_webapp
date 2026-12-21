@@ -94,6 +94,35 @@ int main(void) {
     CHECK(!eth_dhcp_kick_due(ETH_MODE_DHCP, true, true, 0, 100000), "not with a lease");
     CHECK(!eth_dhcp_kick_due(ETH_MODE_SERVER, true, false, 0, 100000), "never in server mode");
 
+    /* --- eth_status_fmt_json & eth_state_fmt_json -------------------------------------- */
+    eth_status_info_t st;
+    memset(&st, 0, sizeof st);
+    st.present = true;
+    st.link_up = true;
+    st.full_duplex = true;
+    st.speed = 100;
+    st.mac[0] = 0x06; st.mac[5] = 0x42;
+    eth_cfg_parse("{\"mode\":\"manual\",\"ip\":\"10.0.0.5\",\"mask\":\"255.255.255.0\",\"gw\":\"10.0.0.1\",\"dns\":\"1.1.1.1\"}", &st.cfg, &why);
+    st.ip[0] = 10; st.ip[3] = 5;
+    st.mask[0] = 255; st.mask[1] = 255; st.mask[2] = 255;
+    st.gw[0] = 10; st.gw[3] = 1;
+    st.dhcp_state = -1;
+    st.addr_source = "manual";
+    st.rx_frames = 12;
+    st.tx_frames = 34;
+
+    char sbuf[768];
+    CHECK(eth_status_fmt_json(sbuf, sizeof sbuf, &st) > 0, "eth_status_fmt_json formats");
+    CHECK(strstr(sbuf, "\"present\":true,\"link\":true,\"speed\":100,\"duplex\":\"full\"") != NULL, "link/speed/duplex");
+    CHECK(strstr(sbuf, "\"mac\":\"06:00:00:00:00:42\",\"mode\":\"manual\"") != NULL, "mac and mode");
+    CHECK(strstr(sbuf, "\"ip\":\"10.0.0.5\",\"mask\":\"255.255.255.0\",\"gw\":\"10.0.0.1\",\"dns\":\"1.1.1.1\"") != NULL, "ip fields");
+    CHECK(strstr(sbuf, "\"addr_source\":\"manual\"") != NULL, "addr_source");
+    CHECK(strstr(sbuf, "\"is_default_route\":false") != NULL, "is_default_route");
+
+    char ev[96];
+    CHECK(eth_state_fmt_json(ev, sizeof ev, true, true, st.ip) > 0, "eth_state_fmt_json formats");
+    CHECK(strcmp(ev, "{\"present\":true,\"link\":true,\"ip\":\"10.0.0.5\"}") == 0, "eth.state JSON exact");
+
     printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

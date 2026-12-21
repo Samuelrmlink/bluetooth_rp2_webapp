@@ -52,6 +52,7 @@ set(c5_srcs
         "wifi_sta.c"
         "serial_cli.c"
         "http_api.c"
+        "../../src/api/json_escape.c"
         "../../src/api/topic_mask.c"
         "mdns_adv.c"
         "peer_fwd.c"
@@ -64,6 +65,7 @@ set(c5_srcs
         "pex_esp_gpio.c"
         "pex_esp_fs.c"
         "pex_esp_ui.c"
+        "../../src/pex/pex_ui_tab.c"
         "psram_esp.c"
         "web_static.c"
         "crypto_psa/crypto_psa.c"
@@ -74,9 +76,10 @@ set(c5_srcs
         "../../src/crypto/anker_crypto.c"
         "../../src/crypto/ghash.c"
         "spibus_c5.c"
-        "eth_c5.c"
+        "eth_port_esp.c"
         "../../src/io/spibus.c"
         "../../src/net/w5500.c"
+        "../../src/net/eth_w5500.c"
         "../../src/net/eth_cfg.c"
         "../../src/net/gw_core.c"
         "../../src/net/dhcpserver.c"
@@ -108,12 +111,14 @@ if(CONFIG_BTGW_USBH_MAX3421)
     endif()
 endif()
 if(CONFIG_BTGW_SD_SPI)
-    list(APPEND c5_srcs "sd_c5.c")
+    list(APPEND c5_srcs "sd_c5.c" "../../src/sd/sd_status_json.c")
     list(APPEND c5_reqs fatfs sdmmc)
 endif()
 if(CONFIG_BTGW_WIREGUARD)
     list(APPEND c5_srcs
-        "wg_c5.c"
+        "wg_port_esp.c"
+        "../../src/net/wg.c"
+        "../../src/net/wg_cfg.c"
         "../../third_party/wireguard-lwip/src/wireguard.c"
         "../../third_party/wireguard-lwip/src/wireguardif.c"
         "../../third_party/wireguard-lwip/src/crypto.c"

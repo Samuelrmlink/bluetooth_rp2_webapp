@@ -1,6 +1,7 @@
 /*
  * Optional SPI MicroSD card driver (FatFs VFS at /sd) for ESP32-C5 / ESP32-C6.
  * Compiled only when CONFIG_BTGW_SD_SPI=y.
+ * Uses shared src/sd/sd_status_json.c for canonical Settings UI JSON & format math.
  */
 #include "sd_c5.h"
 
@@ -8,14 +9,22 @@
 #if CONFIG_BTGW_SD_SPI
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "api/json_escape.h"
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_master.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "ff.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "http_api.h"
+#include "sd/sd_status_json.h"
 #include "sdmmc_cmd.h"
 
 static const char *TAG = "sd_c5";
@@ -25,6 +34,27 @@ static bool          s_mounted;
 static bool          s_bus_owned;
 static char          s_state[16] = "none";
 static char          s_error[64];
+
+static struct {
+    int      state;
+    char     phase[24];
+    uint32_t done;
+    uint32_t total;
+    int      fs;
+    uint32_t cluster;
+    char     error[64];
+} s_fmt;
+
+static struct {
+    int      state;
+    uint32_t mb;
+    uint32_t chunk;
+    uint32_t done_kb;
+    uint32_t write_kbps;
+    uint32_t read_kbps;
+    uint32_t busy_max_us;
+    char     error[48];
+} s_bench;
 
 static bool seg_valid(const char *rel) {
     if (!rel) { return false; }
@@ -43,6 +73,65 @@ bool sd_c5_vfs_path(const char *rel, char *out, size_t cap) {
         ? snprintf(out, cap, "%s/%s", SD_C5_MOUNT_POINT, rel)
         : snprintf(out, cap, "%s", SD_C5_MOUNT_POINT);
     return n > 0 && (size_t)n < cap;
+}
+
+static const char *fat_type_str(BYTE fs_type) {
+    switch (fs_type) {
+        case FS_FAT12: return "fat12";
+        case FS_FAT16: return "fat16";
+        case FS_FAT32: return "fat32";
+        case FS_EXFAT: return "exfat";
+        default:       return "-";
+    }
+}
+
+static void emit_sd_state(void) {
+    uint64_t used_b = 0, total_b = 0;
+    const char *fs_name = "-";
+    if (s_mounted && s_card) {
+        sd_c5_usage(&used_b, &total_b);
+        FATFS *fs = NULL;
+        DWORD fre_clust = 0;
+        if (f_getfree("0:", &fre_clust, &fs) == FR_OK && fs) {
+            fs_name = fat_type_str(fs->fs_type);
+        }
+    }
+    uint64_t free_b = total_b >= used_b ? (total_b - used_b) : 0ULL;
+    sd_status_info_t st = {
+        .present = s_mounted || strcmp(s_state, "none") != 0,
+        .mounted = s_mounted,
+        .state = s_state,
+        .fs = fs_name,
+        .total_bytes = total_b,
+        .free_bytes = free_b,
+    };
+    char ev[192];
+    if (sd_state_fmt_json(ev, sizeof ev, &st) > 0) {
+        http_api_emit("sd.state", ev);
+    }
+}
+
+static void emit_fmt_progress(void) {
+    char err_esc[96], ev[224];
+    api_json_escape(err_esc, sizeof err_esc, s_fmt.error);
+    snprintf(ev, sizeof ev,
+             "{\"kind\":\"format\",\"state\":\"%s\",\"phase\":\"%s\","
+             "\"done\":%lu,\"total\":%lu,\"error\":\"%s\"}",
+             sd_fmt_state_name(s_fmt.state), s_fmt.phase,
+             (unsigned long)s_fmt.done, (unsigned long)s_fmt.total, err_esc);
+    http_api_emit("sd.progress", ev);
+}
+
+static void emit_bench_progress(void) {
+    char err_esc[80], ev[224];
+    api_json_escape(err_esc, sizeof err_esc, s_bench.error);
+    snprintf(ev, sizeof ev,
+             "{\"kind\":\"bench\",\"state\":\"%s\",\"mb\":%lu,\"done_kb\":%lu,"
+             "\"write_kBps\":%lu,\"read_kBps\":%lu,\"error\":\"%s\"}",
+             sd_fmt_state_name(s_bench.state), (unsigned long)s_bench.mb,
+             (unsigned long)s_bench.done_kb, (unsigned long)s_bench.write_kbps,
+             (unsigned long)s_bench.read_kbps, err_esc);
+    http_api_emit("sd.progress", ev);
 }
 
 bool sd_c5_init(void) {
@@ -146,7 +235,9 @@ void sd_c5_unmount(void) {
 
 bool sd_c5_remount(void) {
     sd_c5_unmount();
-    return sd_c5_init();
+    bool ok = sd_c5_init();
+    emit_sd_state();
+    return ok;
 }
 
 bool sd_c5_mounted(void) {
@@ -154,7 +245,7 @@ bool sd_c5_mounted(void) {
 }
 
 const char *sd_c5_state(void) {
-    return s_state;
+    return (s_fmt.state == SD_OP_STATE_RUNNING) ? "formatting" : s_state;
 }
 
 bool sd_c5_usage(uint64_t *used_bytes, uint64_t *total_bytes) {
@@ -168,99 +259,312 @@ bool sd_c5_usage(uint64_t *used_bytes, uint64_t *total_bytes) {
     return true;
 }
 
-static const char *fat_type_str(BYTE fs_type) {
-    switch (fs_type) {
-        case FS_FAT12: return "FAT12";
-        case FS_FAT16: return "FAT16";
-        case FS_FAT32: return "FAT32";
-        case FS_EXFAT: return "exFAT";
-        default:       return "";
+static void sd_format_task(void *arg) {
+    (void)arg;
+    snprintf(s_state, sizeof s_state, "formatting");
+    snprintf(s_fmt.phase, sizeof s_fmt.phase, "writing");
+    emit_sd_state();
+    emit_fmt_progress();
+
+    void *work = malloc(4096);
+    if (!work) {
+        s_fmt.state = SD_OP_STATE_ERROR;
+        snprintf(s_fmt.phase, sizeof s_fmt.phase, "failed");
+        snprintf(s_fmt.error, sizeof s_fmt.error, "out of memory");
+        snprintf(s_state, sizeof s_state, s_mounted ? "ok" : "error");
+        emit_fmt_progress();
+        emit_sd_state();
+        vTaskDelete(NULL);
+        return;
     }
+
+    uint64_t card_bytes = s_card
+        ? (uint64_t)s_card->csd.capacity * (uint64_t)(s_card->csd.sector_size ? s_card->csd.sector_size : 512u)
+        : 0ULL;
+    MKFS_PARM opt = {
+        .fmt = FM_FAT32,
+        .n_fat = 0,
+        .align = sd_fmt_default_align(card_bytes),
+        .n_root = 0,
+        .au_size = s_fmt.cluster,
+    };
+#ifdef FM_EXFAT
+    if (s_fmt.fs == SD_FMT_EXFAT) {
+        opt.fmt = FM_EXFAT;
+    }
+#endif
+
+    FRESULT fr = f_mkfs("0:", &opt, work, 4096);
+    free(work);
+
+    if (fr != FR_OK) {
+        s_fmt.state = SD_OP_STATE_ERROR;
+        snprintf(s_fmt.phase, sizeof s_fmt.phase, "failed");
+        snprintf(s_fmt.error, sizeof s_fmt.error, "f_mkfs err %d", (int)fr);
+        snprintf(s_state, sizeof s_state, s_mounted ? "ok" : "error");
+        emit_fmt_progress();
+        emit_sd_state();
+        vTaskDelete(NULL);
+        return;
+    }
+
+    snprintf(s_fmt.phase, sizeof s_fmt.phase, "mounting");
+    emit_fmt_progress();
+    if (!sd_c5_remount()) {
+        s_fmt.state = SD_OP_STATE_ERROR;
+        snprintf(s_fmt.phase, sizeof s_fmt.phase, "failed");
+        snprintf(s_fmt.error, sizeof s_fmt.error, "formatted, but mount failed");
+        emit_fmt_progress();
+        vTaskDelete(NULL);
+        return;
+    }
+
+    s_fmt.done = s_fmt.total;
+    s_fmt.state = SD_OP_STATE_DONE;
+    snprintf(s_fmt.phase, sizeof s_fmt.phase, "done");
+    s_fmt.error[0] = '\0';
+    emit_fmt_progress();
+    vTaskDelete(NULL);
+}
+
+bool sd_c5_format_start(const char *fs, uint32_t cluster, char *err, size_t err_cap) {
+    if (s_fmt.state == SD_OP_STATE_RUNNING) {
+        if (err) { snprintf(err, err_cap, "format already running"); }
+        return false;
+    }
+    if (!s_mounted || !s_card) {
+        if (err) { snprintf(err, err_cap, "no card"); }
+        return false;
+    }
+    int fid = (fs && strcmp(fs, "exfat") == 0) ? SD_FMT_EXFAT
+            : (fs && strcmp(fs, "fat32") == 0) ? SD_FMT_FAT32 : SD_FMT_NONE;
+    if (fid == SD_FMT_NONE) {
+        if (err) { snprintf(err, err_cap, "fs: \"fat32\" or \"exfat\""); }
+        return false;
+    }
+#ifndef FM_EXFAT
+    if (fid == SD_FMT_EXFAT) {
+        if (err) { snprintf(err, err_cap, "exFAT not enabled on this image"); }
+        return false;
+    }
+#endif
+    uint32_t sec_bytes = s_card->csd.sector_size ? (uint32_t)s_card->csd.sector_size : 512u;
+    uint64_t card_bytes = (uint64_t)s_card->csd.capacity * (uint64_t)sec_bytes;
+    if (!cluster) {
+        cluster = sd_fmt_default_cluster(fid, card_bytes);
+    }
+    const char *why = NULL;
+    if (!sd_fmt_cluster_ok(fid, cluster, card_bytes, &why)) {
+        if (err) { snprintf(err, err_cap, "%s", why ? why : "invalid cluster"); }
+        return false;
+    }
+
+    memset(&s_fmt, 0, sizeof s_fmt);
+    s_fmt.state = SD_OP_STATE_RUNNING;
+    snprintf(s_fmt.phase, sizeof s_fmt.phase, "starting");
+    s_fmt.fs = fid;
+    s_fmt.cluster = cluster;
+    s_fmt.total = sd_fmt_est_sectors(fid, cluster, card_bytes);
+
+    if (xTaskCreate(sd_format_task, "sd_fmt", 4096, NULL, 3, NULL) != pdPASS) {
+        s_fmt.state = SD_OP_STATE_ERROR;
+        snprintf(s_fmt.error, sizeof s_fmt.error, "task alloc failed");
+        if (err) { snprintf(err, err_cap, "out of memory"); }
+        return false;
+    }
+    return true;
+}
+
+static void sd_bench_task(void *arg) {
+    (void)arg;
+    const char *path = SD_C5_MOUNT_POINT "/BTGW-BENCH.bin";
+    const size_t chunk = 4096u;
+    uint8_t *buf = (uint8_t *)malloc(chunk);
+    if (!buf) {
+        s_bench.state = SD_OP_STATE_ERROR;
+        snprintf(s_bench.error, sizeof s_bench.error, "out of memory");
+        emit_bench_progress();
+        vTaskDelete(NULL);
+        return;
+    }
+    for (size_t i = 0; i < chunk; i++) {
+        buf[i] = (uint8_t)(i * 31u + 7u);
+    }
+    uint64_t total = (uint64_t)s_bench.mb * 1000000ULL;
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(buf);
+        s_bench.state = SD_OP_STATE_ERROR;
+        snprintf(s_bench.error, sizeof s_bench.error, "open failed");
+        emit_bench_progress();
+        vTaskDelete(NULL);
+        return;
+    }
+    emit_bench_progress();
+    int64_t t0 = esp_timer_get_time();
+    int64_t last_emit = t0;
+    uint32_t max_us = 0;
+    bool ok = true;
+    for (uint64_t done = 0; done < total; done += chunk) {
+        int64_t w0 = esp_timer_get_time();
+        if (fwrite(buf, 1, chunk, f) != chunk) {
+            ok = false;
+            break;
+        }
+        int64_t w1 = esp_timer_get_time();
+        if ((uint32_t)(w1 - w0) > max_us) { max_us = (uint32_t)(w1 - w0); }
+        s_bench.done_kb = (uint32_t)((done + chunk) / 1000ULL);
+        if (w1 - last_emit >= 500000LL) {
+            last_emit = w1;
+            emit_bench_progress();
+        }
+    }
+    int cr = fclose(f);
+    int64_t write_us = esp_timer_get_time() - t0;
+    if (!ok || cr != 0) {
+        unlink(path);
+        free(buf);
+        s_bench.state = SD_OP_STATE_ERROR;
+        snprintf(s_bench.error, sizeof s_bench.error, "write failed");
+        emit_bench_progress();
+        vTaskDelete(NULL);
+        return;
+    }
+    s_bench.write_kbps = write_us > 0 ? (uint32_t)(total * 1000ULL / (uint64_t)write_us) : 0u;
+    s_bench.busy_max_us = max_us;
+
+    f = fopen(path, "rb");
+    if (!f) {
+        unlink(path);
+        free(buf);
+        s_bench.state = SD_OP_STATE_ERROR;
+        snprintf(s_bench.error, sizeof s_bench.error, "reopen failed");
+        emit_bench_progress();
+        vTaskDelete(NULL);
+        return;
+    }
+    t0 = esp_timer_get_time();
+    for (uint64_t done = 0; done < total; done += chunk) {
+        if (fread(buf, 1, chunk, f) == 0) {
+            break;
+        }
+    }
+    int64_t read_us = esp_timer_get_time() - t0;
+    fclose(f);
+    unlink(path);
+    free(buf);
+
+    s_bench.read_kbps = read_us > 0 ? (uint32_t)(total * 1000ULL / (uint64_t)read_us) : 0u;
+    s_bench.state = SD_OP_STATE_DONE;
+    s_bench.error[0] = '\0';
+    emit_bench_progress();
+    vTaskDelete(NULL);
+}
+
+bool sd_c5_bench_start(uint32_t mb, char *err, size_t err_cap) {
+    if (s_bench.state == SD_OP_STATE_RUNNING) {
+        if (err) { snprintf(err, err_cap, "bench already running"); }
+        return false;
+    }
+    if (!s_mounted || !s_card || s_fmt.state == SD_OP_STATE_RUNNING) {
+        if (err) { snprintf(err, err_cap, "card not ready"); }
+        return false;
+    }
+    if (mb == 0u || mb > 4096u) { mb = 10u; }
+    memset(&s_bench, 0, sizeof s_bench);
+    s_bench.state = SD_OP_STATE_RUNNING;
+    s_bench.mb = mb;
+    s_bench.chunk = 4096u;
+    if (xTaskCreate(sd_bench_task, "sd_bench", 4096, NULL, 3, NULL) != pdPASS) {
+        s_bench.state = SD_OP_STATE_ERROR;
+        snprintf(s_bench.error, sizeof s_bench.error, "task alloc failed");
+        if (err) { snprintf(err, err_cap, "out of memory"); }
+        return false;
+    }
+    return true;
 }
 
 int sd_c5_status_json(char *dst, size_t cap) {
     if (!dst || cap < 64u) { return -1; }
-    if (!s_mounted || !s_card) {
-        return snprintf(dst, cap,
-                        "{\"state\":\"%s\",\"present\":false,\"fs\":\"\",\"free_bytes\":0,\"total_bytes\":0,"
-                        "\"used_bytes\":0,\"error\":\"%s\",\"card\":null,\"geom\":null,"
-                        "\"pins\":{\"sck\":%d,\"mosi\":%d,\"miso\":%d,\"cs\":%d,\"cd\":%d,\"freq_khz\":%d}}",
-                        s_state, s_error,
-                        CONFIG_BTGW_SD_SCK, CONFIG_BTGW_SD_MOSI, CONFIG_BTGW_SD_MISO,
-                        CONFIG_BTGW_SD_CS, CONFIG_BTGW_SD_CD_PIN, CONFIG_BTGW_SD_FREQ_KHZ);
+    sd_status_info_t st;
+    memset(&st, 0, sizeof st);
+
+    st.state = sd_c5_state();
+    st.mounted = s_mounted && s_card != NULL;
+    st.present = st.mounted || strcmp(st.state, "none") != 0;
+    st.fs = "-";
+    st.error = (!st.mounted && s_error[0]) ? s_error : NULL;
+
+    st.bus.type = "spi";
+    st.bus.width = 1u;
+    st.bus.clock_khz = (uint32_t)CONFIG_BTGW_SD_FREQ_KHZ;
+    st.bus.crc = false;
+
+    st.has_pins = true;
+    st.pins.sck = CONFIG_BTGW_SD_SCK;
+    st.pins.mosi = CONFIG_BTGW_SD_MOSI;
+    st.pins.miso = CONFIG_BTGW_SD_MISO;
+    st.pins.cs = CONFIG_BTGW_SD_CS;
+    st.pins.cd = CONFIG_BTGW_SD_CD_PIN;
+    st.pins.freq_khz = CONFIG_BTGW_SD_FREQ_KHZ;
+
+    st.format.available = true;
+    st.format.state = s_fmt.state;
+    st.format.phase = s_fmt.phase;
+    st.format.done = s_fmt.done;
+    st.format.total = s_fmt.total;
+    st.format.fs = s_fmt.fs;
+    st.format.cluster = s_fmt.cluster;
+    st.format.error = s_fmt.error;
+
+    st.bench.state = s_bench.state;
+    st.bench.mb = s_bench.mb;
+    st.bench.chunk = s_bench.chunk;
+    st.bench.done_kb = s_bench.done_kb;
+    st.bench.write_kbps = s_bench.write_kbps;
+    st.bench.read_kbps = s_bench.read_kbps;
+    st.bench.busy_max_us = s_bench.busy_max_us;
+    st.bench.error = s_bench.error;
+
+    if (st.mounted && s_card) {
+        uint64_t total_b = 0, used_b = 0;
+        sd_c5_usage(&used_b, &total_b);
+        st.total_bytes = total_b;
+        st.free_bytes = total_b >= used_b ? (total_b - used_b) : 0ULL;
+
+        FATFS *fs = NULL;
+        DWORD fre_clust = 0;
+        uint32_t sec_bytes = s_card->csd.sector_size ? (uint32_t)s_card->csd.sector_size : 512u;
+        if (f_getfree("0:", &fre_clust, &fs) == FR_OK && fs) {
+            st.fs = fat_type_str(fs->fs_type);
+            st.has_geom = true;
+            st.geom.sector_bytes = sec_bytes;
+            st.geom.sectors_per_cluster = (uint32_t)fs->csize;
+            st.geom.cluster_bytes = (uint32_t)fs->csize * sec_bytes;
+            st.geom.clusters = (fs->n_fatent >= 2u) ? (uint32_t)(fs->n_fatent - 2u) : 0u;
+            st.geom.fat_sectors = (uint32_t)fs->fsize;
+            st.geom.n_fats = (uint8_t)fs->n_fats;
+        }
+
+        uint64_t card_bytes = (uint64_t)s_card->csd.capacity * (uint64_t)sec_bytes;
+        st.has_card = true;
+        st.card.bytes = card_bytes;
+        st.card.sdhc = card_bytes > (2ULL * 1024ULL * 1024ULL * 1024ULL);
+        st.card.cid_ok = true;
+        st.card.mid = (uint8_t)s_card->cid.mfg_id;
+        st.card.oem[0] = (char)((s_card->cid.oem_id >> 8) & 0xFFu);
+        st.card.oem[1] = (char)(s_card->cid.oem_id & 0xFFu);
+        st.card.oem[2] = '\0';
+        memcpy(st.card.name, s_card->cid.name, 5);
+        st.card.name[5] = '\0';
+        st.card.rev_major = (uint8_t)((s_card->cid.revision >> 4) & 0xFu);
+        st.card.rev_minor = (uint8_t)(s_card->cid.revision & 0xFu);
+        st.card.serial = (uint32_t)s_card->cid.serial;
+        st.card.year = (uint16_t)(2000u + (unsigned)((s_card->cid.date >> 4) & 0xFFu));
+        st.card.month = (uint8_t)(s_card->cid.date & 0xFu);
     }
 
-    uint64_t total_b = 0, used_b = 0;
-    sd_c5_usage(&used_b, &total_b);
-    uint64_t free_b = total_b >= used_b ? (total_b - used_b) : 0ULL;
-
-    FATFS *fs = NULL;
-    DWORD fre_clust = 0;
-    const char *fs_name = "";
-    uint32_t sec_bytes = s_card->csd.sector_size ? (uint32_t)s_card->csd.sector_size : 512u;
-    uint32_t spc = 0, clus_bytes = 0, clusters = 0, fat_secs = 0, n_fats = 0;
-    bool have_geom = false;
-    if (f_getfree("0:", &fre_clust, &fs) == FR_OK && fs) {
-        fs_name = fat_type_str(fs->fs_type);
-        spc = (uint32_t)fs->csize;
-        clus_bytes = spc * sec_bytes;
-        clusters = (fs->n_fatent >= 2u) ? (uint32_t)(fs->n_fatent - 2u) : 0u;
-        fat_secs = (uint32_t)fs->fsize;
-        n_fats = (uint32_t)fs->n_fats;
-        have_geom = true;
-    }
-
-    uint64_t card_bytes = (uint64_t)s_card->csd.capacity * (uint64_t)sec_bytes;
-    const char *ctype = (card_bytes > (32ULL * 1024ULL * 1024ULL * 1024ULL)) ? "SDXC"
-                      : (card_bytes > (2ULL * 1024ULL * 1024ULL * 1024ULL)) ? "SDHC" : "SDSC";
-    unsigned rev_maj = (unsigned)((s_card->cid.revision >> 4) & 0xFu);
-    unsigned rev_min = (unsigned)(s_card->cid.revision & 0xFu);
-    unsigned yr = 2000u + (unsigned)((s_card->cid.date >> 4) & 0xFFu);
-    unsigned mo = (unsigned)(s_card->cid.date & 0xFu);
-    char oem[3];
-    oem[0] = (char)((s_card->cid.oem_id >> 8) & 0xFFu);
-    oem[1] = (char)(s_card->cid.oem_id & 0xFFu);
-    oem[2] = '\0';
-    for (int i = 0; i < 2; i++) {
-        if ((unsigned char)oem[i] < 0x20u || (unsigned char)oem[i] >= 0x7Fu) { oem[i] = ' '; }
-    }
-    char cname[6];
-    memcpy(cname, s_card->cid.name, 5);
-    cname[5] = '\0';
-    for (int i = 0; i < 5; i++) {
-        if ((unsigned char)cname[i] < 0x20u || (unsigned char)cname[i] >= 0x7Fu) { cname[i] = ' '; }
-    }
-
-    int n = snprintf(dst, cap,
-                     "{\"state\":\"ok\",\"present\":true,\"fs\":\"%s\","
-                     "\"free_bytes\":%llu,\"total_bytes\":%llu,\"used_bytes\":%llu,",
-                     fs_name, (unsigned long long)free_b, (unsigned long long)total_b,
-                     (unsigned long long)used_b);
-    if (n < 0 || (size_t)n >= cap) { return -1; }
-
-    int m = 0;
-    if (have_geom) {
-        m = snprintf(dst + n, cap - (size_t)n,
-                     "\"geom\":{\"sector_bytes\":%lu,\"sectors_per_cluster\":%lu,"
-                     "\"cluster_bytes\":%lu,\"clusters\":%lu,\"fat_sectors\":%lu,\"n_fats\":%lu},",
-                     (unsigned long)sec_bytes, (unsigned long)spc, (unsigned long)clus_bytes,
-                     (unsigned long)clusters, (unsigned long)fat_secs, (unsigned long)n_fats);
-    } else {
-        m = snprintf(dst + n, cap - (size_t)n, "\"geom\":null,");
-    }
-    if (m < 0 || (size_t)(n + m) >= cap) { return -1; }
-    n += m;
-
-    m = snprintf(dst + n, cap - (size_t)n,
-                 "\"card\":{\"bytes\":%llu,\"type\":\"%s\",\"cid\":{\"mid\":%u,\"oem\":\"%s\","
-                 "\"name\":\"%s\",\"rev\":\"%u.%u\",\"serial\":\"0x%08lx\",\"date\":\"%04u-%02u\"}},"
-                 "\"pins\":{\"sck\":%d,\"mosi\":%d,\"miso\":%d,\"cs\":%d,\"cd\":%d,\"freq_khz\":%d}}",
-                 (unsigned long long)card_bytes, ctype, (unsigned)s_card->cid.mfg_id, oem, cname,
-                 rev_maj, rev_min, (unsigned long)s_card->cid.serial, yr, mo,
-                 CONFIG_BTGW_SD_SCK, CONFIG_BTGW_SD_MOSI, CONFIG_BTGW_SD_MISO,
-                 CONFIG_BTGW_SD_CS, CONFIG_BTGW_SD_CD_PIN, CONFIG_BTGW_SD_FREQ_KHZ);
-    if (m < 0 || (size_t)(n + m) >= cap) { return -1; }
-    return n + m;
+    return sd_status_fmt_json(dst, cap, &st);
 }
 
 #endif /* CONFIG_BTGW_SD_SPI */

@@ -2,9 +2,9 @@
 #define BTGW_ETH_CFG_H
 
 /*
- * Ethernet (e0) addressing configuration: parse, validate, serialise, and the
- * link-local timing decision -- pure C, no lwIP, so test/host/eth_cfg_test.c
- * checks it directly.
+ * Ethernet (e0) addressing configuration: parse, validate, serialise, status
+ * JSON formatting, and the link-local timing decision -- pure C, no lwIP, so
+ * test/host/eth_cfg_test.c checks it directly.
  *
  * Modes:
  *   dhcp    (the default) DHCP client; with no server answering, AutoIP
@@ -30,6 +30,23 @@ typedef struct {
     bool       dhcp_router;   /* server: advertise e0 as router + DNS (off by default) */
 } eth_cfg_t;
 
+typedef struct {
+    bool        present;
+    bool        link_up;
+    bool        full_duplex;
+    bool        is_default_route;
+    int         speed;
+    uint8_t     mac[6];
+    eth_cfg_t   cfg;
+    uint8_t     ip[4], mask[4], gw[4];
+    int         dhcp_state;
+    const char *addr_source;
+    uint32_t    rx_frames, tx_frames, rx_bytes, tx_bytes;
+    uint32_t    rx_dropped, rx_nomem, tx_dropped, txq_full;
+    uint32_t    resyncs, tx_timeouts, bus_busy;
+    uint32_t    link_local_starts, leases;
+} eth_status_info_t;
+
 #define ETH_SERVER_DEFAULT_IP   { 192, 168, 9, 1 }
 #define ETH_SERVER_DEFAULT_MASK { 255, 255, 255, 0 }
 
@@ -48,6 +65,10 @@ bool eth_cfg_parse(const char *json, eth_cfg_t *out, const char **why);
 void eth_cfg_load(const char *json, eth_cfg_t *out);
 size_t eth_cfg_json(const eth_cfg_t *c, char *dst, size_t cap);
 const char *eth_mode_name(eth_mode_t m);
+
+/* Format eth.status JSON object and eth.state push event JSON object. */
+size_t eth_status_fmt_json(char *dst, size_t cap, const eth_status_info_t *st);
+size_t eth_state_fmt_json(char *dst, size_t cap, bool present, bool link_up, const uint8_t ip[4]);
 
 /* Should link-local be started now? DHCP mode, link up, no lease, not
  * already link-local, and ETH_LL_AFTER_MS since the link came up or the lease
