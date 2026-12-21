@@ -65,7 +65,7 @@
     "pex": {
       "title": "PEX build",
       "needs": { "modules": ["pex"] },
-      "kconfig": ["CONFIG_PEX"],
+      "kconfig": ["CONFIG_PEX", "CONFIG_C5_RADIO_WIFI"],
       "requires": ["files"],
       "files": ["js/editor/pexbuild.js", "js/editor/pexbuilddlg.js", "js/editor/pexcc_run.js",
                 "js/editor/pexlink.js", "js/editor/pexmod.js", "js/editor/pexproj.js",
@@ -74,7 +74,7 @@
     "ble": {
       "title": "Bluetooth",
       "needs": { "modules": ["bt"], "transports": ["le", "classic", "bnep"] },
-      "kconfig": ["CONFIG_BT_LE"],
+      "kconfig": ["CONFIG_BT_LE", "CONFIG_C5_BLE"],
       "install": "js/ble/feature.js",
       "files": ["js/ble/*.js", "js/windows/scanner.js", "js/windows/gatt.js", "js/windows/gattevents.js",
                 "js/adparse.js", "js/gattdb.js", "js/gattfmt.js", "js/gattlog.js",
@@ -106,12 +106,12 @@
                    "files": ["js/devices/anker-pps/*", "js/devices/anker-scp/*"] },
     "dev-pinecil": { "title": "Pinecil", "needs": { "modules": ["bt"] }, "requires": ["devices"],
                      "files": ["js/devices/pinecil/*"] },
-    "dev-ws2812": { "title": "WS2812", "needs": { "modules": ["io"] }, "requires": ["devices"],
+    "dev-ws2812": { "title": "WS2812", "needs": { "modules": ["io"] }, "kconfig": ["CONFIG_IO_PINS"], "requires": ["devices"],
                     "files": ["js/devices/ws2812/*"] },
     "peers": {
       "title": "Other boards",
       "needs": { "modules": ["mdns"] },
-      "kconfig": ["CONFIG_NET_MDNS"],
+      "kconfig": ["CONFIG_NET_MDNS", "CONFIG_C5_RADIO_WIFI"],
       "requires": ["ble", "web-ble", "devices"],
       "install": "js/windows/peers-feature.js",
       "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peertrack.js", "js/windows/peers-feature.js", "js/settings/peers.js"],
@@ -120,7 +120,7 @@
     "name": {
       "title": "Hostname (Settings -> Name)",
       "needs": { "modules": ["mdns"] },
-      "kconfig": ["CONFIG_NET_MDNS"],
+      "kconfig": ["CONFIG_NET_MDNS", "CONFIG_C5_RADIO_WIFI"],
       "files": ["js/settings/name.js"],
       "sections": [{ "id": "sect-name", "module": "js/settings/name.js", "export": "NameSection" }]
     },
@@ -137,7 +137,7 @@
     "sd": {
       "title": "SD card",
       "needs": { "modules": ["sd"] },
-      "kconfig": ["CONFIG_SD"],
+      "kconfig": ["CONFIG_SD", "CONFIG_BTGW_SD_SPI"],
       "files": ["js/settings/sdcard.js", "js/settings/sd-format.js", "js/settings/crashlog.js"],
       "sections": [
         { "id": "sect-sd", "module": "js/settings/sdcard.js", "export": "SdCardSection" },
@@ -147,14 +147,14 @@
     "wifi": {
       "title": "Wi-Fi",
       "needs": { "modules": ["wifi"] },
-      "kconfig": ["CONFIG_NET_WIFI"],
+      "kconfig": ["CONFIG_NET_WIFI", "CONFIG_ESP_WIFI_ENABLED"],
       "files": ["js/settings/wifi.js"],
       "sections": [{ "id": "sect-wifi", "module": "js/settings/wifi.js", "export": "WifiSection" }]
     },
     "ethernet": {
       "title": "Ethernet and uplinks",
       "needs": { "modules": ["eth", "uplink"] },
-      "kconfig": ["CONFIG_NET_ETH_W5500", "CONFIG_NET_UPLINK"],
+      "kconfig": ["CONFIG_NET_ETH_W5500", "CONFIG_NET_UPLINK", "CONFIG_ETH_W5500_SPI"],
       "files": ["js/settings/ethernet.js", "js/settings/uplinks.js"],
       "sections": [
         { "id": "sect-ethernet", "module": "js/settings/ethernet.js", "export": "EthernetSection" },
@@ -164,7 +164,7 @@
     "wireguard": {
       "title": "WireGuard",
       "needs": { "modules": ["wg"] },
-      "kconfig": ["CONFIG_NET_WIREGUARD"],
+      "kconfig": ["CONFIG_NET_WIREGUARD", "CONFIG_BTGW_WIREGUARD"],
       "files": ["js/settings/wireguard.js"],
       "sections": [{ "id": "sect-wireguard", "module": "js/settings/wireguard.js", "export": "WireguardSection" }]
     }

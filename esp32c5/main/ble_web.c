@@ -39,7 +39,7 @@ int pex_json_bool(const char *json, const char *path, int *out);
 static const char *const OPS[] = {
     "dev.connect", "dev.disconnect", "dev.list",
     "gatt.tree", "gatt.read", "gatt.write", "gatt.subscribe", "gatt.mtu",
-    "bt.state", "bt.mtu", "bt.discoverable", "bt.smp",
+    "bt.state", "bt.mtu", "bt.discoverable", "bt.smp", "bt.scan_rate",
     "bond.policy", "bond.pair", "bond.passkey", "bond.confirm",
     "bond.io", "bond.list", "bond.remove",
     NULL,
@@ -303,9 +303,11 @@ static int op_discoverable(const char *frame, char *dst, size_t cap, const char 
         if (!ble_pex_disc_mode_parse(mode_s, &m)) {
             FAIL("invalid", "ble_mode must be never|always|wifi|wireguard|recent_boot");
         }
+#if !CONFIG_BTGW_WIREGUARD
         if (m == BLE_DISC_WIREGUARD) {
             FAIL("unsupported", "WireGuard is not enabled in this build");
         }
+#endif
         ble_pex_set_disc_mode(m);
         dirty = true;
     } else if (pex_json_bool(frame, "params.ble", &want_ble)) {
@@ -373,6 +375,62 @@ static int op_smp(const char *frame, char *dst, size_t cap, const char **err, co
              ble_pex_smp_enabled() ? "true" : "false");
     return 0;
 #endif
+}
+
+static int op_scan_rate(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    ble_scan_rate_t prev, sr;
+    ble_pex_scan_rate_get(&prev);
+    sr = prev;
+    bool changed = false;
+    int64_t v = 0;
+    if (pex_json_int(frame, "params.idle_interval_ms", &v)) {
+        if (v < 30 || v > 2000) FAIL("invalid", "idle_interval_ms must be 30..2000");
+        sr.idle_interval_ms = (uint16_t)v;
+        changed = true;
+    }
+    if (pex_json_int(frame, "params.idle_window_ms", &v)) {
+        if (v < 10 || v > 2000) FAIL("invalid", "idle_window_ms must be 10..2000");
+        sr.idle_window_ms = (uint16_t)v;
+        changed = true;
+    }
+    if (pex_json_int(frame, "params.conn_interval_ms", &v)) {
+        if (v < 30 || v > 2000) FAIL("invalid", "conn_interval_ms must be 30..2000");
+        sr.conn_interval_ms = (uint16_t)v;
+        changed = true;
+    }
+    if (pex_json_int(frame, "params.conn_window_ms", &v)) {
+        if (v < 10 || v > 2000) FAIL("invalid", "conn_window_ms must be 10..2000");
+        sr.conn_window_ms = (uint16_t)v;
+        changed = true;
+    }
+    if (pex_json_int(frame, "params.connect_retries", &v)) {
+        if (v < 0 || v > 5) FAIL("invalid", "connect_retries must be 0..5");
+        sr.connect_retries = (uint8_t)v;
+        changed = true;
+    }
+    if (changed) {
+        if (sr.idle_window_ms > sr.idle_interval_ms || sr.conn_window_ms > sr.conn_interval_ms) {
+            FAIL("invalid", "scan window cannot exceed scan interval");
+        }
+        if (!ble_pex_scan_rate_set(&sr)) {
+            FAIL("invalid", "invalid scan rate parameters");
+        }
+        if (ble_pex_cfg_save() != PEX_OK) {
+            ble_pex_scan_rate_set(&prev);
+            FAIL("fs_error", "could not save cfg/bt.json");
+        }
+    }
+    ble_pex_scan_rate_get(&sr);
+    unsigned idle_pct = (unsigned)(((uint32_t)sr.idle_window_ms * 100u + sr.idle_interval_ms / 2u) / sr.idle_interval_ms);
+    unsigned conn_pct = (unsigned)(((uint32_t)sr.conn_window_ms * 100u + sr.conn_interval_ms / 2u) / sr.conn_interval_ms);
+    snprintf(dst, cap,
+             "{\"idle_interval_ms\":%u,\"idle_window_ms\":%u,\"idle_duty_pct\":%u,"
+             "\"conn_interval_ms\":%u,\"conn_window_ms\":%u,\"conn_duty_pct\":%u,"
+             "\"connect_retries\":%u}",
+             (unsigned)sr.idle_interval_ms, (unsigned)sr.idle_window_ms, idle_pct,
+             (unsigned)sr.conn_interval_ms, (unsigned)sr.conn_window_ms, conn_pct,
+             (unsigned)sr.connect_retries);
+    return 0;
 }
 
 static int op_mtu(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
@@ -568,6 +626,7 @@ int ble_web_op(const char *op, const char *frame, char *dst, size_t cap, const c
     else if (!strcmp(op, "bt.mtu")) rc = op_mtu(frame, dst, cap, err, code);
     else if (!strcmp(op, "bt.discoverable")) rc = op_discoverable(frame, dst, cap, err, code);
     else if (!strcmp(op, "bt.smp")) rc = op_smp(frame, dst, cap, err, code);
+    else if (!strcmp(op, "bt.scan_rate")) rc = op_scan_rate(frame, dst, cap, err, code);
     else if (!strcmp(op, "bond.policy")) rc = op_bond_policy(frame, dst, cap, err, code);
     else if (!strcmp(op, "bond.pair")) rc = op_bond_pair(frame, dst, cap, err, code);
     else if (!strcmp(op, "bond.passkey")) rc = op_bond_passkey(frame, dst, cap, err, code);

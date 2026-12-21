@@ -115,3 +115,28 @@ test('createWsFsBackend routes sdStatus, sdFormat, and sdBench over JSON-RPC', a
     ['sd.bench', { mb: 10 }],
   ]);
 });
+
+test('sdRows renders canonical ESP32 SPI status payload without CID', () => {
+  const rows = Object.fromEntries(sdRows({
+    state: 'ok',
+    mounted: true,
+    fs: 'fat32',
+    total: 15_931_539_456,
+    free: 15_000_000_000,
+    card: { type: 'SDHC', bytes: 15_931_539_456 },
+    geom: {
+      sector_bytes: 512,
+      sectors_per_cluster: 64,
+      cluster_bytes: 32768,
+      clusters: 486192,
+      fat_sectors: 3800,
+      n_fats: 2,
+    },
+    bus: { type: 'spi', width: 1, clock_khz: 12000 },
+  }));
+  assert.equal(rows.State, 'ready');
+  assert.equal(rows.Filesystem, 'FAT32');
+  assert.equal(rows['Made by'], null);
+  assert.equal(rows.Bus, 'SPI 1-bit · 12.0 MHz');
+  assert.match(rows.Space, /free of/);
+});

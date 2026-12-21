@@ -27,7 +27,7 @@
 #include "soc/gpio_reg.h"
 #include "soc/soc.h"
 
-#include "eth_c5.h"
+#include "net/eth_w5500.h"
 #if CONFIG_BTGW_USBH_MAX3421
 #include "usb/usbh_esp_core.h"
 #endif

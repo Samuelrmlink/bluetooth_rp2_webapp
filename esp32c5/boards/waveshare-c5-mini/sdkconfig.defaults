@@ -12,9 +12,13 @@ CONFIG_BT_NIMBLE_ENABLED=y
 # anker.c5.pex runs from a RAM copy: 40 KB image plus 19 KB bss.
 CONFIG_BTGW_PEX_POOL_KB=72
 
-# -Os: the BLE image is ~125 KB smaller than the -Og default and fits the
-# 1.5 MB slot of the shared 4 MB table (0x164070 of 0x180000 on 2026-11-30).
+# -Os + silent assertions + WARN logging: the 5 GHz C5 Wi-Fi + BLE + WireGuard
+# image fits the 1.5 MB slot of the shared 4 MB partition table without dropping
+# any runtime features (matching boards/xiao-c6/sdkconfig.defaults).
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 
 # Smaller buffers than the 8 MB / PSRAM boards (Kconfig "Buffer sizes").
 # Without PSRAM, BLE + Wi-Fi + the 72 KB PEX pool leave too little internal

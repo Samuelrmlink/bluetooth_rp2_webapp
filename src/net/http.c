@@ -514,8 +514,11 @@ static bool static_req_name(const char *path, char *out, size_t cap) {
         out[--len] = 0;
     }
     /* staged/ is writable through the filesystem API but must not be servable:
-     * uploading a script should not publish it at a URL. */
-    if (path_reserved(out) || path_is_staged(out)) {
+     * uploading a script should not publish it at a URL. cfg/ is likewise kept
+     * off static GET /cfg/<file> (matching ESP32 web_static.c) while remaining
+     * editable through /api/fs/cfg/<file> and WS fs.*. */
+    bool is_cfg = strcmp(out, "cfg") == 0 || strncmp(out, "cfg/", 4) == 0;
+    if (path_reserved(out) || path_is_staged(out) || is_cfg) {
         return false;
     }
     return fs_valid_path(out);

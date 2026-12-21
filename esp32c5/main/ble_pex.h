@@ -76,6 +76,17 @@ int ble_pex_mtu_set(uint16_t mtu);
 void ble_pex_mtu_restore(uint16_t pref, uint16_t saved);
 int ble_pex_request_mtu(const uint8_t addr[6], uint16_t want_mtu, uint16_t *old_mtu_out);
 
+/* System-wide BLE scan rate limits & connect retries (matches RP2350 le_scan_rate_t). */
+typedef struct {
+    uint16_t idle_interval_ms;  /* 30..2000 ms, default 100 */
+    uint16_t idle_window_ms;    /* 10..idle_interval_ms, default 30 */
+    uint16_t conn_interval_ms;  /* 30..2000 ms, default 150 */
+    uint16_t conn_window_ms;    /* 10..conn_interval_ms, default 30 */
+    uint8_t  connect_retries;   /* 0..5, default 2 */
+} ble_scan_rate_t;
+void ble_pex_scan_rate_get(ble_scan_rate_t *out);
+bool ble_pex_scan_rate_set(const ble_scan_rate_t *in);
+
 /* Persist cfg/bt.json (max_mtu, io_capability, mitm, ble_discoverable). */
 int ble_pex_cfg_save(void);
 

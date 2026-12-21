@@ -48,4 +48,19 @@ test('a Pico image and a C5 image keep different sections', () => {
   assert.equal(sectionShown('sect-wireguard', c5), false);
   assert.equal(sectionShown('sect-uplinks', c5), false);
   assert.equal(sectionShown('sect-nap', c5), false);
+
+  const c5Full = {
+    modules: ['fs', 'wifi', 'mdns', 'pex', 'ota', 'launch', 'ui', 'psram', 'eth', 'bt', 'scan', 'sd', 'wg'],
+    transports: ['wifi', 'le'],
+  };
+  assert.equal(sectionShown('sect-wireguard', c5Full), true);
+  assert.equal(sectionShown('sect-ethernet', c5Full), true);
+  assert.equal(sectionShown('sect-sd', c5Full), true);
+  assert.equal(sectionShown('sect-bluetooth', c5Full), true);
+  assert.equal(sectionShown('sect-name', c5Full), true);
+  assert.equal(sectionShown('sect-peers', c5Full), true);
+  assert.equal(sectionShown('sect-uplinks', c5Full), false);
+  assert.equal(sectionShown('sect-crashlog', c5Full), false);
+  assert.equal(sectionShown('sect-nap', c5Full), false);
+  assert.equal(luaShown(c5Full), false);
 });

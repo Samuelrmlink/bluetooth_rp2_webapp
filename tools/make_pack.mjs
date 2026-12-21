@@ -145,7 +145,7 @@ function closure(table, ids) {
 function kconfigFeatures(table, file) {
   const text = fs.readFileSync(file, 'utf8');
   const on = new Set([...text.matchAll(/^(CONFIG_[A-Z0-9_]+)=(y|1)$/gm)].map((m) => m[1]));
-  const want = Object.entries(table).filter(([id, d]) => id !== 'core' && (!d.kconfig || d.kconfig.some((k) => on.has(k)))).map(([id]) => id);
+  const want = Object.entries(table).filter(([id, d]) => id !== 'core' && !d.hostOnly && (!d.kconfig || d.kconfig.some((k) => on.has(k)))).map(([id]) => id);
   // A feature whose requirements were dropped goes too.
   const keep = new Set(want);
   let changed = true;
@@ -490,4 +490,8 @@ function writeFiles(a, pick, shipped, files) {
   }
 }
 
-main().catch((e) => { console.error(e.message || e); process.exit(1); });
+export { kconfigFeatures, chooseFeatures, closure };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e) => { console.error(e.message || e); process.exit(1); });
+}

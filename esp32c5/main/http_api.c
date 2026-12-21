@@ -16,6 +16,7 @@
 #include "sdkconfig.h"
 #include "api/json_escape.h"
 #include "api/topic_mask.h"
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -113,7 +114,8 @@ static void url_decode(char *s) {
 }
 
 /* /api/fs/<path> -> path without a leading slash. *dir is set when the URL
- * names a directory (it ends in '/'). cfg/ is refused by the caller. */
+ * names a directory (it ends in '/'). Matches RP2350: cfg/ is accessible via
+ * /api/fs and WS fs.* while static GET /cfg/<file> stays blocked in web_static.c. */
 static bool fs_rel(const httpd_req_t *req, char *dst, size_t cap, bool *dir) {
     const char *uri = req->uri;
     if (strncmp(uri, "/api/fs", 7) != 0) return false;
@@ -128,10 +130,6 @@ static bool fs_rel(const httpd_req_t *req, char *dst, size_t cap, bool *dir) {
     url_decode(dst);
     if (strstr(dst, "..") || strchr(dst, '\\')) return false;
     return true;
-}
-
-static bool cfg_hidden(const char *path) {
-    return strcmp(path, "cfg") == 0 || strncmp(path, "cfg/", 4) == 0;
 }
 
 static uint32_t fnv1a_feed(uint32_t h, const uint8_t *p, size_t n) {
@@ -168,7 +166,6 @@ static esp_err_t fs_get(httpd_req_t *req) {
     char path[160];
     bool as_dir = false;
     if (!fs_rel(req, path, sizeof path, &as_dir)) return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
-    if (cfg_hidden(path)) return send_json(req, "403 Forbidden", "{\"ok\":false,\"error\":\"cfg is not served\"}");
     if (!path[0] || as_dir || fs_is_dir(path)) {
         /* A folder that isn't there is a 404, as on the RP2350: the web app
          * treats 404 as "empty" (apps/, js/ext/) and anything else as a fault. */
@@ -215,7 +212,6 @@ static esp_err_t fs_put(httpd_req_t *req) {
     bool as_dir = false;
     if (!fs_rel(req, path, sizeof path, &as_dir) || !path[0])
         return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
-    if (cfg_hidden(path)) return send_json(req, "403 Forbidden", "{\"ok\":false,\"error\":\"cfg is not served\"}");
     if (as_dir) {
         if (fs_mkdir_p(path)) return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"could not make the folder\"}");
         return send_json(req, "200 OK", "{\"ok\":true,\"dir\":true}");
@@ -244,7 +240,6 @@ static esp_err_t fs_del(httpd_req_t *req) {
     bool as_dir = false;
     if (!fs_rel(req, path, sizeof path, &as_dir) || !path[0])
         return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
-    if (cfg_hidden(path)) return send_json(req, "403 Forbidden", "{\"ok\":false,\"error\":\"cfg is not served\"}");
     if (!fs_stat(path, NULL) && !fs_is_dir(path))
         return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
     if (fs_delete(path)) return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"delete failed\"}");
@@ -265,8 +260,6 @@ static esp_err_t fs_rename_op(httpd_req_t *req) {
     char from[140], to[140];
     if (!pex_json_str(req_buf, "from", from, sizeof from) || !pex_json_str(req_buf, "to", to, sizeof to))
         return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad name\"}");
-    if (cfg_hidden(from) || cfg_hidden(to))
-        return send_json(req, "403 Forbidden", "{\"ok\":false,\"error\":\"cfg is not served\"}");
     int err = fs_rename(from, to);
     if (err == 1) return send_json(req, "409 Conflict", "{\"ok\":false,\"error\":\"exists\"}");
     if (err < 0) {
@@ -876,24 +869,34 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
         bool fs_ok = fs_usage(&fs_used, &fs_total, &fs_blk, &fs_blks, &fs_ublks) == 0;
         char ps_buf[220];
         psram_esp_info_json(ps_buf, sizeof ps_buf);
+        const esp_app_desc_t *app = esp_app_get_description();
+        const char *ver = (app && app->version[0]) ? app->version : "dev";
         _Static_assert(SMP_BUF == 1600, "smp_max must match SMP_BUF");
         snprintf(dst, cap,
-                 "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"uptime_ms\":%llu,"
+                 "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"version\":\"%s\",\"uptime_ms\":%llu,"
 #if CONFIG_C5_BLE
-                 "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\",\"le\"],"
+                 "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\",\"le\"],\"clients\":%d,"
 #else
-                 "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\"],"
+                 "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\"],\"clients\":%d,"
 #endif
 #if CONFIG_BTGW_USBH_MAX3421
-                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\",\"usb\"%s%s%s],"
+                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\",\"eth\",\"usb\"%s%s%s],"
 #else
-                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\"%s%s%s],"
+                 "\"modules\":[\"fs\",\"wifi\",\"mdns\",\"pex\",\"ota\",\"launch\",\"ui\",\"psram\",\"eth\"%s%s%s],"
 #endif
-                 "\"events\":[\"fs.changed\",\"pex.changed\",\"sys.sub\",\"sys.ping\"],"
+                 "\"events\":[\"fs.changed\",\"pex.changed\",\"sys.sub\",\"sys.ping\",\"eth.state\""
+#if CONFIG_BTGW_WIREGUARD
+                 ",\"wg.state\""
+#endif
+#if CONFIG_BTGW_SD_SPI
+                 ",\"sd.state\",\"sd.progress\""
+#endif
+                 "],"
                  "\"fs\":{\"mounted\":%s,\"block\":%lu,\"size\":%lu,\"used\":%lu,\"free\":%lu,\"blocks\":%lu,\"used_blocks\":%lu},"
                  "\"psram\":%s}",
+                 ver,
                  (unsigned long long)(esp_timer_get_time() / 1000), web_static_has_index() ? 1 : 0,
-                 mdns_adv_hostname(),
+                 mdns_adv_hostname(), http_api_client_count(),
 #if CONFIG_C5_BLE
                  ",\"bt\",\"scan\"",
 #else
@@ -1055,6 +1058,76 @@ static bool fs_is_sd_path(const char *path, const char **rel_out) {
     return false;
 }
 
+static int sd_mkdir_p_vfs(const char *rel) {
+    if (!rel || !rel[0]) return 0;
+    char tmp[160];
+    if (snprintf(tmp, sizeof tmp, "%s", rel) >= (int)sizeof tmp) return -1;
+    for (char *p = tmp; ; p++) {
+        if (*p == '/' || *p == '\0') {
+            char saved = *p;
+            *p = '\0';
+            if (tmp[0]) {
+                char vpath[180];
+                if (!sd_c5_vfs_path(tmp, vpath, sizeof vpath)) return -1;
+                struct stat st;
+                if (stat(vpath, &st) != 0) {
+                    if (mkdir(vpath, 0755) != 0 && errno != EEXIST) return -1;
+                } else if (!S_ISDIR(st.st_mode)) {
+                    return -1;
+                }
+            }
+            *p = saved;
+            if (!saved) break;
+        }
+    }
+    return 0;
+}
+
+static int sd_ensure_parent_vfs(const char *rel) {
+    if (!rel) return 0;
+    const char *slash = strrchr(rel, '/');
+    if (!slash || slash == rel) return 0;
+    char parent[160];
+    size_t len = (size_t)(slash - rel);
+    if (len >= sizeof parent) return -1;
+    memcpy(parent, rel, len);
+    parent[len] = '\0';
+    return sd_mkdir_p_vfs(parent);
+}
+
+static int sd_file_hash_vfs(const char *vpath, uint32_t *out) {
+    FILE *fp = fopen(vpath, "rb");
+    if (!fp) return -1;
+    uint32_t h = 2166136261u;
+    uint8_t buf[256];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, fp)) > 0) {
+        h = fnv1a_feed(h, buf, n);
+    }
+    int err = ferror(fp);
+    fclose(fp);
+    if (err) return -1;
+    *out = h;
+    return 0;
+}
+
+static bool sd_http_rel(const httpd_req_t *req, char *dst, size_t cap, bool *dir) {
+    const char *uri = req->uri;
+    if (strncmp(uri, "/api/sd/files", 13) != 0) return false;
+    const char *p = uri + 13;
+    if (*p && *p != '/' && *p != '?') return false;
+    if (*p == '/') p++;
+    snprintf(dst, cap, "%s", p);
+    char *q = strchr(dst, '?');
+    if (q) *q = 0;
+    size_t n = strlen(dst);
+    *dir = n > 0 && dst[n - 1] == '/';
+    if (*dir) dst[n - 1] = 0;
+    url_decode(dst);
+    if (strstr(dst, "..") || strchr(dst, '\\') || strchr(dst, ':')) return false;
+    return true;
+}
+
 static esp_err_t sd_status_get(httpd_req_t *req) {
     char *jbuf = (char *)malloc(1280);
     if (!jbuf) return httpd_resp_send_500(req);
@@ -1063,14 +1136,266 @@ static esp_err_t sd_status_get(httpd_req_t *req) {
         free(jbuf);
         return httpd_resp_send_500(req);
     }
+    cors(req);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     esp_err_t rc = httpd_resp_send(req, jbuf, n);
     free(jbuf);
     return rc;
 }
 
-static int op_sd(const char *op, char *dst, size_t cap, const char **err, const char **code) {
+static esp_err_t sd_files_get(httpd_req_t *req) {
+    char rel[160];
+    bool as_dir = false;
+    if (!sd_http_rel(req, rel, sizeof rel, &as_dir)) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad path\"}");
+    }
+    if (!sd_c5_mounted()) {
+        return send_json(req, "503 Service Unavailable", "{\"ok\":false,\"error\":\"SD card not mounted\"}");
+    }
+    char vpath[180];
+    if (!sd_c5_vfs_path(rel, vpath, sizeof vpath)) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad path\"}");
+    }
+    struct stat st;
+    bool have_st = (stat(vpath, &st) == 0);
+    if (!rel[0] || as_dir || (have_st && S_ISDIR(st.st_mode))) {
+        if (rel[0] && (!have_st || !S_ISDIR(st.st_mode))) {
+            return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+        }
+        DIR *dp = opendir(vpath);
+        if (!dp) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+        xSemaphoreTakeRecursive(mu, portMAX_DELAY);
+        size_t o = (size_t)snprintf(out_buf, OUT_SZ, "{\"ok\":true,\"files\":[");
+        bool first = true;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char ep[sizeof vpath + sizeof de->d_name + 2u];
+            snprintf(ep, sizeof ep, "%s/%s", vpath, de->d_name);
+            struct stat est;
+            bool is_dir = false;
+            size_t sz = 0;
+            if (stat(ep, &est) == 0) {
+                is_dir = S_ISDIR(est.st_mode);
+                sz = is_dir ? 0u : (size_t)est.st_size;
+            }
+            char esc[200];
+            api_json_escape(esc, sizeof esc, de->d_name);
+            int w = snprintf(out_buf + o, OUT_SZ - o,
+                             "%s{\"name\":\"%s\",\"size\":%lu,\"dir\":%s}",
+                             first ? "" : ",", esc, (unsigned long)sz, is_dir ? "true" : "false");
+            if (w < 0 || o + (size_t)w + 4u >= OUT_SZ) break;
+            o += (size_t)w;
+            first = false;
+        }
+        closedir(dp);
+        snprintf(out_buf + o, OUT_SZ - o, "]}");
+        esp_err_t e = send_json(req, "200 OK", out_buf);
+        xSemaphoreGiveRecursive(mu);
+        return e;
+    }
+    if (!have_st) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    FILE *fp = fopen(vpath, "rb");
+    if (!fp) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    cors(req);
+    httpd_resp_set_status(req, "200 OK");
+    httpd_resp_set_type(req, "application/octet-stream");
+    uint8_t chunk[1024];
+    esp_err_t er = ESP_OK;
+    bool hdr_checked = false;
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, fp)) > 0) {
+        if (!hdr_checked) {
+            hdr_checked = true;
+            if (path_is_gz(rel) && n >= 2 && chunk[0] == 0x1fu && chunk[1] == 0x8bu) {
+                httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+            }
+        }
+        if (httpd_resp_send_chunk(req, (const char *)chunk, (ssize_t)n) != ESP_OK) { er = ESP_FAIL; break; }
+    }
+    if (ferror(fp)) er = ESP_FAIL;
+    fclose(fp);
+    if (er == ESP_OK) httpd_resp_send_chunk(req, NULL, 0);
+    return er;
+}
+
+static esp_err_t sd_files_put(httpd_req_t *req) {
+    char rel[160];
+    bool as_dir = false;
+    if (!sd_http_rel(req, rel, sizeof rel, &as_dir) || !rel[0]) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad path\"}");
+    }
+    if (!sd_c5_mounted()) {
+        return send_json(req, "503 Service Unavailable", "{\"ok\":false,\"error\":\"SD card not mounted\"}");
+    }
+    if (as_dir) {
+        if (sd_mkdir_p_vfs(rel) != 0) {
+            return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"mkdir failed\"}");
+        }
+        return send_json(req, "200 OK", "{\"ok\":true,\"dir\":true}");
+    }
+    if (sd_ensure_parent_vfs(rel) != 0) {
+        return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"parent mkdir failed\"}");
+    }
+    char vpath[180];
+    if (!sd_c5_vfs_path(rel, vpath, sizeof vpath)) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad path\"}");
+    }
+    FILE *fp = fopen(vpath, "wb");
+    if (!fp) return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"open failed\"}");
+    int left = req->content_len;
+    char chunk[1024];
+    bool bad = false;
+    while (left > 0) {
+        int n = httpd_req_recv(req, chunk, left > (int)sizeof chunk ? (int)sizeof chunk : left);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (n <= 0 || fwrite(chunk, 1, (size_t)n, fp) != (size_t)n) { bad = true; break; }
+        left -= n;
+    }
+    if (fclose(fp) != 0 || bad) {
+        if (bad) unlink(vpath);
+        return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"write failed\"}");
+    }
+    return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
+static esp_err_t sd_files_del(httpd_req_t *req) {
+    char rel[160];
+    bool as_dir = false;
+    if (!sd_http_rel(req, rel, sizeof rel, &as_dir) || !rel[0]) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad path\"}");
+    }
+    if (!sd_c5_mounted()) {
+        return send_json(req, "503 Service Unavailable", "{\"ok\":false,\"error\":\"SD card not mounted\"}");
+    }
+    char vpath[180];
+    if (!sd_c5_vfs_path(rel, vpath, sizeof vpath)) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad path\"}");
+    }
+    struct stat st;
+    if (stat(vpath, &st) != 0) {
+        return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    }
+    int rc = S_ISDIR(st.st_mode) ? rmdir(vpath) : unlink(vpath);
+    if (rc != 0) {
+        if (errno == ENOTEMPTY) {
+            return send_json(req, "409 Conflict", "{\"ok\":false,\"error\":\"directory not empty\"}");
+        }
+        return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"delete failed\"}");
+    }
+    return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
+static int recv_small_body(httpd_req_t *req, char *buf, size_t cap) {
+    int n = req->content_len;
+    if (n < 0 || (size_t)n >= cap) return -1;
+    int got = 0;
+    while (got < n) {
+        int r = httpd_req_recv(req, buf + got, n - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) return -1;
+        got += r;
+    }
+    buf[got] = 0;
+    return got;
+}
+
+static esp_err_t sd_rename_post(httpd_req_t *req) {
+    if (!sd_c5_mounted()) {
+        return send_json(req, "503 Service Unavailable", "{\"ok\":false,\"error\":\"SD card not mounted\"}");
+    }
+    char body[384];
+    if (recv_small_body(req, body, sizeof body) <= 0) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad request\"}");
+    }
+    char from[140], to[140];
+    if (!pex_json_str(body, "from", from, sizeof from) || !pex_json_str(body, "to", to, sizeof to)) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"need from and to\"}");
+    }
+    fs_norm_path(from);
+    fs_norm_path(to);
+    char vfrom[180], vto[180];
+    if (!from[0] || !to[0] || !sd_c5_vfs_path(from, vfrom, sizeof vfrom) || !sd_c5_vfs_path(to, vto, sizeof vto)) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad path\"}");
+    }
+    struct stat st;
+    if (stat(vfrom, &st) != 0) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    if (stat(vto, &st) == 0) return send_json(req, "409 Conflict", "{\"ok\":false,\"error\":\"exists\"}");
+    if (sd_ensure_parent_vfs(to) != 0 || rename(vfrom, vto) != 0) {
+        return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"rename failed\"}");
+    }
+    return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
+static esp_err_t sd_format_post(httpd_req_t *req) {
+    char body[192] = "{}";
+    if (req->content_len > 0 && recv_small_body(req, body, sizeof body) < 0) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad request\"}");
+    }
+    char fs[16] = "";
+    int64_t cluster = 0;
+    pex_json_str(body, "fs", fs, sizeof fs);
+    pex_json_int(body, "cluster", &cluster);
+    char err[96] = "";
+    if (!sd_c5_format_start(fs, cluster > 0 ? (uint32_t)cluster : 0u, err, sizeof err)) {
+        char esc[128], out[192];
+        api_json_escape(esc, sizeof esc, err[0] ? err : "format rejected");
+        snprintf(out, sizeof out, "{\"ok\":false,\"error\":\"%s\"}", esc);
+        const char *st = strstr(err, "running") ? "409 Conflict"
+                       : strstr(err, "no card") ? "503 Service Unavailable" : "400 Bad Request";
+        return send_json(req, st, out);
+    }
+    return send_json(req, "202 Accepted", "{\"ok\":true}");
+}
+
+static esp_err_t sd_bench_post(httpd_req_t *req) {
+    char body[128] = "{}";
+    if (req->content_len > 0 && recv_small_body(req, body, sizeof body) < 0) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad request\"}");
+    }
+    int64_t mb = 10;
+    pex_json_int(body, "mb", &mb);
+    char err[96] = "";
+    if (!sd_c5_bench_start(mb > 0 ? (uint32_t)mb : 10u, err, sizeof err)) {
+        char esc[128], out[192];
+        api_json_escape(esc, sizeof esc, err[0] ? err : "bench rejected");
+        snprintf(out, sizeof out, "{\"ok\":false,\"error\":\"%s\"}", esc);
+        const char *st = strstr(err, "running") ? "409 Conflict"
+                       : strstr(err, "mounted") ? "503 Service Unavailable" : "400 Bad Request";
+        return send_json(req, st, out);
+    }
+    return send_json(req, "202 Accepted", "{\"ok\":true}");
+}
+
+static int op_sd(const char *op, const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    if (!strcmp(op, "sd.format")) {
+        char fs[16] = "";
+        int64_t cluster = 0;
+        pex_json_str(frame, "params.fs", fs, sizeof fs);
+        pex_json_int(frame, "params.cluster", &cluster);
+        static char sd_err[96];
+        sd_err[0] = 0;
+        if (!sd_c5_format_start(fs, cluster > 0 ? (uint32_t)cluster : 0u, sd_err, sizeof sd_err)) {
+            *code = "sd_error";
+            *err = sd_err[0] ? sd_err : "format rejected";
+            return -1;
+        }
+        snprintf(dst, cap, "{\"ok\":true}");
+        return 0;
+    }
+    if (!strcmp(op, "sd.bench")) {
+        int64_t mb = 10;
+        pex_json_int(frame, "params.mb", &mb);
+        static char sd_err[96];
+        sd_err[0] = 0;
+        if (!sd_c5_bench_start(mb > 0 ? (uint32_t)mb : 10u, sd_err, sizeof sd_err)) {
+            *code = "sd_error";
+            *err = sd_err[0] ? sd_err : "bench rejected";
+            return -1;
+        }
+        snprintf(dst, cap, "{\"ok\":true}");
+        return 0;
+    }
     if (!strcmp(op, "sd.remount")) {
         (void)sd_c5_remount();
     } else if (strcmp(op, "sd.status") != 0) {
@@ -1107,10 +1432,6 @@ static int op_fs_stat(const char *frame, char *dst, size_t cap, const char **err
             return 0;
         }
 #endif
-        if (cfg_hidden(one_path)) {
-            snprintf(dst, cap, "{\"path\":\"%s\",\"exists\":false,\"dir\":false,\"size\":0}", one_path);
-            return 0;
-        }
         size_t sz = 0;
         bool is_file = fs_stat(one_path, &sz);
         bool is_dir = !is_file && fs_is_dir(one_path);
@@ -1128,10 +1449,28 @@ static int op_fs_stat(const char *frame, char *dst, size_t cap, const char **err
         char key[32], path[140];
         snprintf(key, sizeof key, "params.paths.%d", i);
         if (!pex_json_str(frame, key, path, sizeof path)) { *err = "need \"paths\""; return -1; }
+        fs_norm_path(path);
         size_t sz = 0;
-        bool ok = !cfg_hidden(path) && fs_stat(path, &sz);
+        bool ok = false;
         uint32_t h = 0;
-        bool hashed = ok && file_hash(path, sz, &h) == 0;
+        bool hashed = false;
+#if CONFIG_BTGW_SD_SPI
+        const char *sd_rel = NULL;
+        if (fs_is_sd_path(path, &sd_rel)) {
+            char vpath[180];
+            struct stat st;
+            if (sd_c5_mounted() && sd_rel[0] && sd_c5_vfs_path(sd_rel, vpath, sizeof vpath) &&
+                stat(vpath, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                ok = true;
+                sz = (size_t)st.st_size;
+                hashed = (sd_file_hash_vfs(vpath, &h) == 0);
+            }
+        } else
+#endif
+        {
+            ok = fs_stat(path, &sz);
+            hashed = ok && file_hash(path, sz, &h) == 0;
+        }
         int w;
         if (!ok) w = snprintf(dst + o, cap - o, "%s{\"path\":\"%s\",\"missing\":true}", i ? "," : "", path);
         else if (hashed) w = snprintf(dst + o, cap - o, "%s{\"path\":\"%s\",\"size\":%u,\"hash\":\"%08lx\"}",
@@ -1531,7 +1870,7 @@ static int op_fs_read(const char *frame, char *dst, size_t cap, const char **err
         *err = "telemetry has the link";
         return -1;
     }
-    if (!pex_json_str(frame, "params.path", path, sizeof path) || !path[0] || cfg_hidden(path) ||
+    if (!pex_json_str(frame, "params.path", path, sizeof path) || !path[0] ||
         strstr(path, "..") || strchr(path, '"')) {
         *code = "bad_request";
         *err = "need \"path\"";
@@ -1625,7 +1964,7 @@ static int op_fs_write(const char *frame, char *dst, size_t cap, const char **er
         *err = "telemetry has the link";
         return -1;
     }
-    if (!pex_json_str(frame, "params.path", path, sizeof path) || !path[0] || cfg_hidden(path) ||
+    if (!pex_json_str(frame, "params.path", path, sizeof path) || !path[0] ||
         strstr(path, "..") || strchr(path, '"')) {
         *code = "bad_request";
         *err = "need \"path\"";
@@ -1641,6 +1980,41 @@ static int op_fs_write(const char *frame, char *dst, size_t cap, const char **er
     }
     n = ws_b64_decode(data, strlen(data), raw, sizeof raw);
     if (n < 0) { *code = "bad_request"; *err = "bad data"; return -1; }
+#if CONFIG_BTGW_SD_SPI
+    {
+        fs_norm_path(path);
+        const char *sd_rel = NULL;
+        if (fs_is_sd_path(path, &sd_rel)) {
+            char vpath[180];
+            if (!sd_c5_mounted() || !sd_rel[0] || !sd_c5_vfs_path(sd_rel, vpath, sizeof vpath)) {
+                *code = "not_found"; *err = "SD card not mounted"; return -1;
+            }
+            if (sd_ensure_parent_vfs(sd_rel) != 0) {
+                *code = "io"; *err = "parent mkdir failed"; return -1;
+            }
+            FILE *fp = NULL;
+            if (trunc) {
+                fp = fopen(vpath, "wb");
+            } else {
+                fp = fopen(vpath, "r+b");
+                if (!fp) fp = fopen(vpath, "wb");
+            }
+            if (!fp) { *code = "io"; *err = "write failed"; return -1; }
+            if (fseek(fp, (long)offset, SEEK_SET) != 0 ||
+                (n > 0 && fwrite(raw, 1, (size_t)n, fp) != (size_t)n)) {
+                fclose(fp);
+                *code = "io"; *err = "write failed"; return -1;
+            }
+            fseek(fp, 0, SEEK_END);
+            long fsz = ftell(fp);
+            fclose(fp);
+            sz = fsz > 0 ? (uint32_t)fsz : 0u;
+            snprintf(dst, cap, "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u}",
+                     path, (unsigned long)offset, (unsigned long)sz, (unsigned)n);
+            return 0;
+        }
+    }
+#endif
     wr = fs_write_at(path, (uint32_t)offset, raw, (uint32_t)n, trunc, &sz);
     if (wr < 0) {
         *code = wr == -2 ? "not_found" : "io";
@@ -1731,11 +2105,6 @@ static int op_fs_list(const char *frame, char *dst, size_t cap, const char **err
     if (offset < 0) offset = 0;
     if (max_entries <= 0) max_entries = 64;
     if (max_entries > 256) max_entries = 256;
-    if (cfg_hidden(path)) {
-        *code = "forbidden";
-        *err = "cfg is not served";
-        return -1;
-    }
     if (strstr(path, "..") || strchr(path, '\\')) {
         *code = "bad_request";
         *err = "bad path";
@@ -1750,14 +2119,15 @@ static int op_fs_list(const char *frame, char *dst, size_t cap, const char **err
         }
         DIR *dp = opendir(vpath);
         if (!dp) { *code = "not_found"; *err = "not found"; return -1; }
+        char *sd_entries_buf = (char *)malloc(ESP_FS_LIST_REPLY_MAX);
+        if (!sd_entries_buf) { closedir(dp); *code = "oom"; *err = "out of memory"; return -1; }
         char esc_path[280];
-        static char sd_entries_buf[ESP_FS_LIST_REPLY_MAX];
         api_json_escape(esc_path, sizeof esc_path, path);
         size_t max_reply = cap > 1u ? cap - 1u : 0u;
         if (max_reply > ESP_FS_LIST_REPLY_MAX) max_reply = ESP_FS_LIST_REPLY_MAX;
         size_t hdr_reserve = 100u + strlen(esc_path);
         size_t budget = (max_reply > hdr_reserve) ? (max_reply - hdr_reserve) : 0u;
-        if (budget >= sizeof sd_entries_buf) budget = sizeof sd_entries_buf - 1u;
+        if (budget >= ESP_FS_LIST_REPLY_MAX) budget = ESP_FS_LIST_REPLY_MAX - 1u;
         sd_entries_buf[0] = '\0';
         esp_fs_list_acc_t acc;
         memset(&acc, 0, sizeof acc);
@@ -1785,6 +2155,7 @@ static int op_fs_list(const char *frame, char *dst, size_t cap, const char **err
                  "{\"path\":\"%s\",\"offset\":%lld,\"total\":%lld,\"more\":%s,\"next_offset\":%lld,\"entries\":[%s]}",
                  esc_path, (long long)offset, (long long)acc.total,
                  acc.more ? "true" : "false", (long long)(offset + acc.added), sd_entries_buf);
+        free(sd_entries_buf);
         return 0;
     }
 #endif
@@ -1836,11 +2207,28 @@ static int op_fs_rm(const char *frame, char *dst, size_t cap, const char **err, 
         *err = "bad path";
         return -1;
     }
-    if (cfg_hidden(path)) {
-        *code = "forbidden";
-        *err = "cfg is not served";
-        return -1;
+#if CONFIG_BTGW_SD_SPI
+    {
+        const char *sd_rel = NULL;
+        if (fs_is_sd_path(path, &sd_rel)) {
+            char vpath[180];
+            if (!sd_c5_mounted() || !sd_rel[0] || !sd_c5_vfs_path(sd_rel, vpath, sizeof vpath)) {
+                *code = "not_found"; *err = "not found"; return -1;
+            }
+            struct stat st;
+            if (stat(vpath, &st) != 0) { *code = "not_found"; *err = "not found"; return -1; }
+            int rc = S_ISDIR(st.st_mode) ? rmdir(vpath) : unlink(vpath);
+            if (rc != 0) {
+                if (errno == ENOTEMPTY) { *code = "not_empty"; *err = "directory not empty"; return -1; }
+                *code = "io"; *err = "remove failed"; return -1;
+            }
+            char esc[280];
+            api_json_escape(esc, sizeof esc, path);
+            snprintf(dst, cap, "{\"path\":\"%s\",\"removed\":true}", esc);
+            return 0;
+        }
     }
+#endif
     if (!fs_stat(path, NULL) && !fs_is_dir(path)) {
         *code = "not_found";
         *err = "not found";
@@ -1876,11 +2264,28 @@ static int op_fs_mkdir(const char *frame, char *dst, size_t cap, const char **er
         *err = "bad path";
         return -1;
     }
-    if (cfg_hidden(path)) {
-        *code = "forbidden";
-        *err = "cfg is not served";
-        return -1;
+#if CONFIG_BTGW_SD_SPI
+    {
+        const char *sd_rel = NULL;
+        if (fs_is_sd_path(path, &sd_rel)) {
+            char vpath[180];
+            if (!sd_c5_mounted() || !sd_rel[0] || !sd_c5_vfs_path(sd_rel, vpath, sizeof vpath)) {
+                *code = "not_found"; *err = "SD card not mounted"; return -1;
+            }
+            struct stat st;
+            if (stat(vpath, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                *code = "exists"; *err = "file exists at path"; return -1;
+            }
+            if (sd_mkdir_p_vfs(sd_rel) != 0) {
+                *code = "io"; *err = "mkdir failed"; return -1;
+            }
+            char esc[280];
+            api_json_escape(esc, sizeof esc, path);
+            snprintf(dst, cap, "{\"path\":\"%s\",\"created\":true}", esc);
+            return 0;
+        }
     }
+#endif
     if (fs_stat(path, NULL)) {
         *code = "exists";
         *err = "file exists at path";
@@ -1913,11 +2318,35 @@ static int op_fs_rename(const char *frame, char *dst, size_t cap, const char **e
         *err = "bad path";
         return -1;
     }
-    if (cfg_hidden(from) || cfg_hidden(to)) {
-        *code = "forbidden";
-        *err = "cfg is not served";
-        return -1;
+#if CONFIG_BTGW_SD_SPI
+    {
+        const char *sd_from = NULL, *sd_to = NULL;
+        bool f_sd = fs_is_sd_path(from, &sd_from);
+        bool t_sd = fs_is_sd_path(to, &sd_to);
+        if (f_sd || t_sd) {
+            if (!f_sd || !t_sd) {
+                *code = "bad_request"; *err = "cannot rename across flash and sd"; return -1;
+            }
+            char vfrom[180], vto[180];
+            if (!sd_c5_mounted() || !sd_from[0] || !sd_to[0] ||
+                !sd_c5_vfs_path(sd_from, vfrom, sizeof vfrom) ||
+                !sd_c5_vfs_path(sd_to, vto, sizeof vto)) {
+                *code = "bad_request"; *err = "bad path"; return -1;
+            }
+            struct stat st;
+            if (stat(vfrom, &st) != 0) { *code = "not_found"; *err = "not found"; return -1; }
+            if (stat(vto, &st) == 0) { *code = "exists"; *err = "destination exists"; return -1; }
+            if (sd_ensure_parent_vfs(sd_to) != 0 || rename(vfrom, vto) != 0) {
+                *code = "io"; *err = "rename failed"; return -1;
+            }
+            char esc_from[280], esc_to[280];
+            api_json_escape(esc_from, sizeof esc_from, from);
+            api_json_escape(esc_to, sizeof esc_to, to);
+            snprintf(dst, cap, "{\"from\":\"%s\",\"to\":\"%s\",\"renamed\":true}", esc_from, esc_to);
+            return 0;
+        }
     }
+#endif
     if (!fs_stat(from, NULL) && !fs_is_dir(from)) {
         *code = "not_found";
         *err = "not found";
@@ -2179,7 +2608,7 @@ static int dispatch_op(const char *frame, char *dst, size_t cap,
     else if (!strncmp(op, "usb.", 4)) rc = usbh_esp_rpc_op(op, frame, result, rcap, &err, &code);
 #endif
 #if CONFIG_BTGW_SD_SPI
-    else if (!strncmp(op, "sd.", 3)) rc = op_sd(op, result, rcap, &err, &code);
+    else if (!strncmp(op, "sd.", 3)) rc = op_sd(op, frame, result, rcap, &err, &code);
 #endif
 #if CONFIG_BTGW_WIREGUARD
     else if (!strcmp(op, "wg.status")) {
@@ -2258,7 +2687,7 @@ static void ws_close_fn(httpd_handle_t hd, int sockfd) {
 }
 
 static void fs_watch_cb(const char *path, const char *op) {
-    if (!path || !path[0] || !op || cfg_hidden(path)) return;
+    if (!path || !path[0] || !op) return;
     if (!any_client_wants(TOPIC_BIT_FS)) return;
     char esc[200];
     char payload[320];
@@ -2283,6 +2712,40 @@ static void fs_watch_cb(const char *path, const char *op) {
         }
     }
     http_api_emit("fs.changed", payload);
+}
+
+static esp_err_t op_http_post(httpd_req_t *req) {
+    int n = req->content_len;
+    if (n <= 0 || n >= (int)REQ_SZ) {
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"invalid body length\"}}");
+    }
+    char *body = (char *)malloc((size_t)n + 1u);
+    if (!body) {
+        return send_json(req, "500 Internal Server Error",
+                         "{\"ok\":false,\"error\":{\"code\":\"oom\",\"message\":\"out of memory\"}}");
+    }
+    int got = 0;
+    while (got < n) {
+        int r = httpd_req_recv(req, body + got, n - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) {
+            free(body);
+            return send_json(req, "400 Bad Request",
+                             "{\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"truncated body\"}}");
+        }
+        got += r;
+    }
+    body[got] = 0;
+    xSemaphoreTakeRecursive(mu, portMAX_DELAY);
+    int out_n = dispatch_op(body, out_buf, OUT_SZ, HTTP_CLI_WS, -1);
+    esp_err_t e = out_n > 0
+        ? send_json(req, "200 OK", out_buf)
+        : send_json(req, "500 Internal Server Error",
+                    "{\"ok\":false,\"error\":{\"code\":\"no_reply\",\"message\":\"the op did not answer\"}}");
+    xSemaphoreGiveRecursive(mu);
+    free(body);
+    return e;
 }
 
 static esp_err_t ws_handler(httpd_req_t *req) {
@@ -2403,7 +2866,7 @@ void http_api_start(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.max_uri_handlers = 22;
+    cfg.max_uri_handlers = 30;
     cfg.lru_purge_enable = true;
     cfg.keep_alive_enable = true;
     cfg.keep_alive_idle = 20;
@@ -2427,6 +2890,7 @@ void http_api_start(void) {
     peer_fwd_bind(srv);
     const httpd_uri_t routes[] = {
         { .uri = "/ws", .method = HTTP_GET, .handler = ws_handler, .is_websocket = true },
+        { .uri = "/api/op", .method = HTTP_POST, .handler = op_http_post },
         { .uri = "/api/fs", .method = HTTP_GET, .handler = fs_get },
         { .uri = "/api/fs/*", .method = HTTP_GET, .handler = fs_get },
         { .uri = "/api/fs/*", .method = HTTP_PUT, .handler = fs_put },
@@ -2437,6 +2901,13 @@ void http_api_start(void) {
         { .uri = "/api/pex/stream/*", .method = HTTP_POST, .handler = pex_stream_post },
 #if CONFIG_BTGW_SD_SPI
         { .uri = "/api/sd", .method = HTTP_GET, .handler = sd_status_get },
+        { .uri = "/api/sd/format", .method = HTTP_POST, .handler = sd_format_post },
+        { .uri = "/api/sd/bench", .method = HTTP_POST, .handler = sd_bench_post },
+        { .uri = "/api/sd/rename", .method = HTTP_POST, .handler = sd_rename_post },
+        { .uri = "/api/sd/files", .method = HTTP_GET, .handler = sd_files_get },
+        { .uri = "/api/sd/files/*", .method = HTTP_GET, .handler = sd_files_get },
+        { .uri = "/api/sd/files/*", .method = HTTP_PUT, .handler = sd_files_put },
+        { .uri = "/api/sd/files/*", .method = HTTP_DELETE, .handler = sd_files_del },
 #endif
 #if CONFIG_BTGW_ROLE_HW
         { .uri = "/console", .method = HTTP_GET, .handler = role_console },

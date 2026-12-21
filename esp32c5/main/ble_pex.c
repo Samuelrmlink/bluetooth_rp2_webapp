@@ -590,6 +590,38 @@ static bool s_ws_enabled = true;
 static bool s_ws_svc_live;
 static int  s_ws_tx_slot = -1;
 
+static ble_scan_rate_t s_scan_rate = {
+    .idle_interval_ms = 100u,
+    .idle_window_ms   = 30u,
+    .conn_interval_ms = 150u,
+    .conn_window_ms   = 30u,
+    .connect_retries  = 2u,
+};
+
+static uint16_t ms_to_ble_units(uint16_t ms) {
+    uint32_t u = ((uint32_t)ms * 8u + 2u) / 5u; /* ms / 0.625 */
+    if (u < 0x0010u) u = 0x0010u;
+    if (u > 0x4000u) u = 0x4000u;
+    return (uint16_t)u;
+}
+
+void ble_pex_scan_rate_get(ble_scan_rate_t *out) {
+    if (out) *out = s_scan_rate;
+}
+
+bool ble_pex_scan_rate_set(const ble_scan_rate_t *in) {
+    if (!in) return false;
+    if (in->idle_interval_ms < 30u || in->idle_interval_ms > 2000u ||
+        in->idle_window_ms < 10u || in->idle_window_ms > in->idle_interval_ms ||
+        in->conn_interval_ms < 30u || in->conn_interval_ms > 2000u ||
+        in->conn_window_ms < 10u || in->conn_window_ms > in->conn_interval_ms ||
+        in->connect_retries > 5u) {
+        return false;
+    }
+    s_scan_rate = *in;
+    return true;
+}
+
 static SemaphoreHandle_t s_read_sem;
 static struct {
     int pending;
@@ -2730,7 +2762,7 @@ static link_t *connected(const uint8_t *addr);
 static int connect_with_type(const uint8_t *addr, uint8_t at, int web);
 
 static void bt_cfg_load(void) {
-    char buf[512];
+    char buf[640];
     size_t got = 0;
     if (fs_read_file(BT_CFG_PATH, buf, sizeof buf - 1, &got) != 0 || got == 0) {
         if (s_disc_mode == BLE_DISC_RECENT_BOOT) arm_boot_timer(pex_port_ms());
@@ -2762,11 +2794,24 @@ static void bt_cfg_load(void) {
         iv >= (int64_t)BLE_ADV_INT_MIN_MS && iv <= (int64_t)BLE_ADV_INT_MAX_MS) {
         s_def_adv_int_ms = (uint16_t)iv;
     }
+    ble_scan_rate_t sr = s_scan_rate;
+    if (pex_json_int(buf, "scan_idle_interval_ms", &iv) && iv >= 30 && iv <= 2000) sr.idle_interval_ms = (uint16_t)iv;
+    if (pex_json_int(buf, "scan_idle_window_ms", &iv) && iv >= 10 && iv <= 2000)   sr.idle_window_ms   = (uint16_t)iv;
+    if (pex_json_int(buf, "scan_conn_interval_ms", &iv) && iv >= 30 && iv <= 2000) sr.conn_interval_ms = (uint16_t)iv;
+    if (pex_json_int(buf, "scan_conn_window_ms", &iv) && iv >= 10 && iv <= 2000)   sr.conn_window_ms   = (uint16_t)iv;
+    if (pex_json_int(buf, "connect_retries", &iv) && iv >= 0 && iv <= 5)           sr.connect_retries  = (uint8_t)iv;
+    if (sr.idle_window_ms > sr.idle_interval_ms) sr.idle_window_ms = sr.idle_interval_ms;
+    if (sr.conn_window_ms > sr.conn_interval_ms) sr.conn_window_ms = sr.conn_interval_ms;
+    ble_pex_scan_rate_set(&sr);
     char mode_s[24];
     ble_disc_mode_t m;
     if (pex_json_str(buf, "ble_disc_mode", mode_s, sizeof mode_s) &&
         ble_pex_disc_mode_parse(mode_s, &m)) {
+#if !CONFIG_BTGW_WIREGUARD
         s_disc_mode = (m == BLE_DISC_WIREGUARD) ? BLE_DISC_NEVER : m;
+#else
+        s_disc_mode = m;
+#endif
     } else if (pex_json_bool(buf, "ble_discoverable", &b)) {
         s_disc_mode = b ? BLE_DISC_ALWAYS : BLE_DISC_NEVER;
     }
@@ -2788,13 +2833,18 @@ static void bt_cfg_load(void) {
 }
 
 int ble_pex_cfg_save(void) {
-    char buf[416];
+    char buf[544];
     int n = snprintf(buf, sizeof buf,
         "{\"max_mtu\":%u,\"io_capability\":\"%s\",\"mitm\":%s,"
+        "\"scan_idle_interval_ms\":%u,\"scan_idle_window_ms\":%u,"
+        "\"scan_conn_interval_ms\":%u,\"scan_conn_window_ms\":%u,\"connect_retries\":%u,"
         "\"ble_discoverable\":%s,\"ble_disc_mode\":\"%s\","
         "\"ble_boot_timeout_s\":%lu,\"ble_adv_interval_ms\":%u,\"ble_smp\":%s,\"ble_ws\":%s}\n",
         (unsigned)s_saved_mtu, ble_pex_io_name(),
         s_mitm ? "true" : "false",
+        (unsigned)s_scan_rate.idle_interval_ms, (unsigned)s_scan_rate.idle_window_ms,
+        (unsigned)s_scan_rate.conn_interval_ms, (unsigned)s_scan_rate.conn_window_ms,
+        (unsigned)s_scan_rate.connect_retries,
         ble_pex_is_discoverable() ? "true" : "false",
         ble_pex_disc_mode_name(s_disc_mode),
         (unsigned long)s_boot_timeout_s,
@@ -3185,9 +3235,15 @@ bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
     int active = f ? f->active : 1;
     struct ble_gap_disc_params p;
     memset(&p, 0, sizeof p);
-    /* 30% scan duty (30 ms / 100 ms) so Wi-Fi keeps 70% radio airtime during scans. */
-    p.itvl = 0x00A0;
-    p.window = 0x0030;
+    bool any_up = false;
+    for (int i = 0; i < NLINK; i++) {
+        if (s_link[i].used && !s_link[i].connecting) { any_up = true; break; }
+    }
+    uint16_t itvl_ms = any_up ? s_scan_rate.conn_interval_ms : s_scan_rate.idle_interval_ms;
+    uint16_t win_ms  = any_up ? s_scan_rate.conn_window_ms   : s_scan_rate.idle_window_ms;
+    p.itvl = ms_to_ble_units(itvl_ms);
+    p.window = ms_to_ble_units(win_ms);
+    if (p.window > p.itvl) p.window = p.itvl;
     p.passive = active ? 0 : 1;
     p.filter_duplicates = 0;
     int32_t dur = duration_ms == 0 ? BLE_HS_FOREVER : (int32_t)duration_ms;
@@ -3296,9 +3352,9 @@ static int connect_with_type(const uint8_t *addr, uint8_t at, int web) {
     addr_to_le(peer.val, addr);
     struct ble_gap_conn_params cp;
     memset(&cp, 0, sizeof cp);
-    /* 30% connect-scan duty (30 ms / 100 ms) for Wi-Fi coexistence. */
-    cp.scan_itvl = 0x00A0;
-    cp.scan_window = 0x0030;
+    cp.scan_itvl = ms_to_ble_units(s_scan_rate.idle_interval_ms);
+    cp.scan_window = ms_to_ble_units(s_scan_rate.idle_window_ms);
+    if (cp.scan_window > cp.scan_itvl) cp.scan_window = cp.scan_itvl;
     cp.itvl_min = BLE_GAP_INITIAL_CONN_ITVL_MIN;
     cp.itvl_max = BLE_GAP_INITIAL_CONN_ITVL_MAX;
     cp.latency = BLE_GAP_INITIAL_CONN_LATENCY;

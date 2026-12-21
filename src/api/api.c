@@ -19,6 +19,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <malloc.h>
+#include <unistd.h>
 
 #include "api/api.h"
 #include "api/topic_mask.h"
@@ -419,8 +421,11 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
     esp_c6_spi_health_json(c6j, sizeof c6j);
 #endif
     int has_assets = (fs_stat("index.html.gz", NULL) || fs_stat("index.html", NULL)) ? 1 : 0;
+#ifndef BTGW_VERSION_STR
+#define BTGW_VERSION_STR "dev"
+#endif
     snprintf(scratch, sizeof(scratch),
-             "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"uptime_ms\":%lu,"
+             "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"version\":\"%s\",\"uptime_ms\":%lu,"
              "\"assets\":%d,\"watchdog_reboot\":%s,\"safe_mode\":%s,\"radio_wait_max_us\":%lu,"
              "\"radio_wait_max_at_ms\":%lu,\"radio_wait_max_asked_us\":%lu,"
              "\"radio_wait_usb_max_us\":%lu,\"radio_wait_total_ms\":%lu,"
@@ -448,6 +453,7 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
 #endif
              "}",
              PICO_BOARD,
+             BTGW_VERSION_STR,
              (unsigned long)to_ms_since_boot(get_absolute_time()),
              has_assets,
              /* The previous boot's loop stopped running. Reported here
@@ -585,8 +591,27 @@ static void op_sys_ping(const char *params, api_reply_fn reply, void *ctx, long 
     api_reply_ok(reply, ctx, id, r);
 }
 
+static void op_sys_mem(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    extern char __StackLimit;
+    char *brk = (char *)sbrk(0);
+    size_t top = (brk != (char *)-1 && brk < &__StackLimit) ? (size_t)(&__StackLimit - brk) : 0u;
+    struct mallinfo mi = mallinfo();
+    unsigned long heap_free = (unsigned long)(top + (size_t)mi.fordblks);
+    psram_stats_t ps;
+    psram_stats(&ps);
+    char r[160];
+    snprintf(r, sizeof(r),
+             "{\"heap_free\":%lu,\"psram_free\":%lu,\"stack_max\":%lu}",
+             heap_free,
+             (unsigned long)(ps.present ? ps.free : 0u),
+             (unsigned long)stackmark_max_used());
+    api_reply_ok(reply, ctx, id, r);
+}
+
 static const op_def_t sys_ops[] = {
     { "sys.info", op_sys_info },
+    { "sys.mem", op_sys_mem },
     { "sys.fault", op_sys_fault },
     { "sys.reboot", op_sys_reboot },
     { "sys.secret_put", op_sys_secret_put },

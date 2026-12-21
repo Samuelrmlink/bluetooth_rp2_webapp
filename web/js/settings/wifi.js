@@ -29,6 +29,10 @@ export function wifiFacts(st) {
   };
 }
 
+export function wifiCoexSupported(st) {
+  return typeof st?.coex === 'string' && st.coex.length > 0;
+}
+
 // Compute LAN Web UI handoff URLs once Wi-Fi has a leased IP or mDNS hostname. Pure; tested.
 export function lanUiTargets(st, sysInfo = null, loc = typeof location !== 'undefined' ? location : null) {
   const fact = wifiFacts(st);
@@ -117,11 +121,10 @@ export class WifiSection extends PolledSection {
     });
   }
 
-  // The coexistence choice is the Pico radio. A board with no bt module
-  // has nothing for it to do.
-  onDevice(info) {
-    const bt = Array.isArray(info?.modules) && info.modules.includes('bt');
-    this._coexBlock.hidden = !bt;
+  // The coexistence choice is only supported by firmwares that report st.coex
+  // in wifi.status (CYW43439 Pico builds). Start hidden until poll() confirms it.
+  onDevice() {
+    this._coexBlock.hidden = true;
   }
 
   async _scan() {
@@ -173,7 +176,9 @@ export class WifiSection extends PolledSection {
     this._renderLanHandoff(st);
     this.app?.updateLanLink?.(st);
     if (document.activeElement !== this._mode && st.want) this._mode.value = st.want;
-    if (document.activeElement !== this._coex && st.coex) this._coex.value = st.coex;
+    const hasCoex = wifiCoexSupported(st);
+    this._coexBlock.hidden = !hasCoex;
+    if (hasCoex && document.activeElement !== this._coex) this._coex.value = st.coex;
     if (document.activeElement !== this._apSsid) this._apSsid.value = st.ap_ssid || '';
     if (document.activeElement !== this._apPsk) this._apPsk.value = st.ap_psk || '';
 
