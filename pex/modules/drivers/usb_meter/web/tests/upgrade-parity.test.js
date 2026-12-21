@@ -277,3 +277,136 @@ test('flash/cloud.js: pure-JS SHA-1, RFC 2202 HMAC-SHA1, signed OSS URL, bundled
     'km003c_2.0.7_w19b_b20261009.1432.mencrypt — v2.0.7 · build 2026-10-09 14:32',
   );
 });
+
+test('rate switching: 50 -> 1000 resists stale status/readout and emits meters on readout rate change', async () => {
+  const handlers = new Map();
+  let boardSps = 50;
+  let rejectNextRate = false;
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      if (op === 'usb_meter.status') {
+        return {
+          meters: [{ dev_id: 1, model: 'KM003C', serial: '022862', sps: boardSps, streaming: true, rates: [2, 10, 50, 1000] }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [] };
+      if (op === 'usb_meter.control' && params.cmd === 'rate') {
+        if (rejectNextRate) {
+          rejectNextRate = false;
+          throw new Error('rate rejected');
+        }
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+    on: (topic, fn) => {
+      if (!handlers.has(topic)) handlers.set(topic, new Set());
+      handlers.get(topic).add(fn);
+      return () => handlers.get(topic)?.delete(fn);
+    },
+  };
+  const emit = (t, d) => { for (const fn of handlers.get(t) || []) fn(d); };
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  const reasons = [];
+  store.subscribe((r) => reasons.push(r));
+
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  assert.equal(sess.desc.sps, 50);
+
+  // Switch 50 -> 1000 while board status is still temporarily stale at 50
+  reasons.length = 0;
+  await store.control(1, 'set_rate', { sps: 1000 });
+  assert.equal(sess.desc.sps, 1000, 'optimistically reflects 1000 SPS');
+  assert.ok(reasons.includes('meters'), 'control emits meters for chrome repaint');
+
+  // Immediate refreshAll() returning stale 50 SPS MUST NOT revert to 50 or 10
+  await store.refreshAll();
+  assert.equal(sess.desc.sps, 1000, 'stale status ignored during pending rate switch');
+
+  // Stale readout with 50 SPS MUST NOT revert either
+  emit('usb_meter.readout', { dev_id: 1, serial: '022862', streaming: true, sps: 50, ts_us: 1000, values: [5e6, 0, 0, 0, 0, 0] });
+  assert.equal(sess.desc.sps, 1000, 'stale readout ignored during pending rate switch');
+
+  // Board confirms 1000 SPS in readout -> clears pending guard
+  emit('usb_meter.readout', { dev_id: 1, serial: '022862', streaming: true, sps: 1000, ts_us: 2000, values: [5e6, 0, 0, 0, 0, 0] });
+  assert.equal(sess.desc.sps, 1000);
+  assert.equal(sess.pendingSps, 0);
+
+  // Later legitimate board-side change (e.g. from another client) updates sps AND emits 'meters'
+  reasons.length = 0;
+  emit('usb_meter.readout', { dev_id: 1, serial: '022862', streaming: true, sps: 50, ts_us: 3000, values: [5e6, 0, 0, 0, 0, 0] });
+  assert.equal(sess.desc.sps, 50);
+  assert.ok(reasons.includes('meters'), 'readout sps change emits meters so readout/hub dropdowns sync');
+
+  // Rejected rate RPC clears pending guard so refreshAll restores board rate
+  boardSps = 50;
+  rejectNextRate = true;
+  await assert.rejects(() => store.control(1, 'set_rate', { sps: 1000 }));
+  assert.equal(sess.pendingSps, 0);
+  await store.refreshAll();
+  assert.equal(sess.desc.sps, 50);
+
+  store.dispose();
+});
+
+test('SD recording control (pause/resume/stop/start) & headless log_t_start_us recovery', async () => {
+  const calls = [];
+  let recState = 'recording';
+  let sessionId = 's100_1';
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      calls.push({ op, params });
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: '022862',
+            sps: 50,
+            streaming: true,
+            rec_state: recState,
+            log_session_id: sessionId,
+            log_samples: 5000,
+            log_bytes: 180000,
+            log_t_start_us: 10_000_000,
+            log_t_end_us: 110_000_000,
+            latest: { ts_us: 110_000_000, seq: 5000, values: [5e6, 200_000, 0, 0, 0, 0] },
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [] };
+      if (op === 'usb_meter.log_control') {
+        if (params.action === 'pause') recState = 'paused';
+        else if (params.action === 'resume') recState = 'recording';
+        else if (params.action === 'stop') recState = 'stopped';
+        else if (params.action === 'start') { recState = 'recording'; sessionId = 's200_2'; }
+        return { ok: true, rec_state: recState, session_id: sessionId };
+      }
+      return { ok: true };
+    },
+    on: () => () => {},
+  };
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  assert.equal(sess.desc.recState, 'recording');
+  assert.equal(sess.captureT0Us, 10_000_000, 'reopening webapp preserves real headless SD recording start time');
+
+  await store.logControl(1, 'pause');
+  assert.equal(sess.desc.recState, 'paused');
+  await store.logControl(1, 'resume');
+  assert.equal(sess.desc.recState, 'recording');
+  await store.logControl(1, 'stop');
+  assert.equal(sess.desc.recState, 'stopped');
+  await store.logControl(1, 'start');
+  assert.equal(sess.desc.recState, 'recording');
+  assert.equal(sess.logSessionId, 's200_2');
+
+  store.dispose();
+});

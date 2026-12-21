@@ -598,14 +598,25 @@ void esp_c6_spi_set_ble_cbs(esp_c6_ble_rx_cb_t rx_cb, esp_c6_ble_tx_done_cb_t tx
 
 void esp_c6_spi_set_link_cb(esp_c6_link_cb_t cb) { s_link_cb = cb; }
 
+bool esp_c6_spi_is_healthy(void) {
+    bool wifi_up = (s_flags & ESP_C6_FLAG_WIFI_UP) != 0;
+    bool ble_up  = (s_flags & ESP_C6_FLAG_BLE_UP) != 0;
+    (void)wifi_up;
+    (void)ble_up;
+    return s_inited && !s_quiesced && s_hello_ok
+#if CONFIG_NET_WIFI
+           && wifi_up
+#endif
+#if CONFIG_BT_LE
+           && ble_up && s_hci_ok
+#endif
+           ;
+}
+
 size_t esp_c6_spi_health_json(char *dst, size_t cap) {
     bool wifi_up = (s_flags & ESP_C6_FLAG_WIFI_UP) != 0;
     bool ble_up  = (s_flags & ESP_C6_FLAG_BLE_UP) != 0;
-    bool ok = s_inited && !s_quiesced && s_hello_ok
-#if CONFIG_BT_LE
-              && ble_up && s_hci_ok
-#endif
-              ;
+    bool ok      = esp_c6_spi_is_healthy();
     int n = snprintf(dst, cap,
                      "{\"ok\":%s,\"fw\":\"%s\",\"ver\":\"%s\","
                      "\"wifi_up\":%s,\"ble_up\":%s,\"hci_ok\":%s,\"uptime_ms\":%lu}",

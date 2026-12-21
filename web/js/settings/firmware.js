@@ -175,6 +175,7 @@ export class FirmwareSection extends PolledSection {
       ['Version', versionText],
       ['Other slot', otherText],
       ['Update', updateText],
+      ['RF co-proc', o?.c6_ok != null ? (o.c6_ok ? 'healthy (Wi-Fi & BLE)' : 'unhealthy / starting') : null],
       ['Uptime', up != null ? `${Math.floor(up / 3600)} h ${Math.floor((up % 3600) / 60)} min` : null],
       ['Web assets', s?.assets === 0 ? 'Lite (none on flash)' : s?.assets === 1 ? 'installed on flash' : null],
       ['Clients', s?.clients],

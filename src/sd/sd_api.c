@@ -351,7 +351,25 @@ int sd_api_status_json(char *buf, size_t cap) {
     if (n < 0 || (size_t)n >= cap) {
         return -1;
     }
-    int m = sd_format_json(buf + n, cap - (size_t)n, &f);
+    int m;
+    if (p->media == LS_MEDIA_OK && p->geom.valid) {
+        m = snprintf(buf + n, cap - (size_t)n,
+                     "\"geom\":{\"sector_bytes\":%u,\"sectors_per_cluster\":%lu,\"cluster_bytes\":%lu,"
+                     "\"clusters\":%lu,\"fat_sectors\":%lu,\"n_fats\":%u},",
+                     (unsigned)p->geom.sector_bytes,
+                     (unsigned long)p->geom.sectors_per_cluster,
+                     (unsigned long)p->geom.cluster_bytes,
+                     (unsigned long)p->geom.clusters,
+                     (unsigned long)p->geom.fat_sectors,
+                     (unsigned)p->geom.n_fats);
+    } else {
+        m = snprintf(buf + n, cap - (size_t)n, "\"geom\":null,");
+    }
+    if (m < 0 || (size_t)(n + m) >= cap) {
+        return -1;
+    }
+    n += m;
+    m = sd_format_json(buf + n, cap - (size_t)n, &f);
     if (m < 0) {
         return -1;
     }

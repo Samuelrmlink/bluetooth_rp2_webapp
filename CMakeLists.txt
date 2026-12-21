@@ -950,17 +950,23 @@ if(PICO_RP2040)
     endif()
 else()
     if(CONFIG_BOARD_FRUIT_JAM)
-        # Adafruit Fruit Jam (16 MB flash):
-        # 2048 KiB firmware/slots | 13296 KiB LittleFS | 1024 KiB PEX | 16 KiB BT tail
+        # Adafruit Fruit Jam (16 MB flash, see partitions_fruit_jam.json):
+        # 64 KiB PT | 1536 KiB Main A | 1536 KiB Main B | 12208 KiB LittleFS | 1024 KiB PEX | 16 KiB BT tail
         target_compile_definitions(btgw PRIVATE
-            FS_FLASH_OFF=2097152
+            FS_FLASH_OFF=3211264
             FS_BT_TAIL=16384
-            FS_REGION_SIZE=14663680
+            FS_REGION_SIZE=13549568
             FS_PEX_SIZE=1048576
             FS_FILE_MAX=2097152)
+        file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/fruit_jam_link)
+        file(WRITE ${CMAKE_BINARY_DIR}/fruit_jam_link/pico_flash_region.ld
+            "/* Adafruit Fruit Jam 16 MB A/B slot cap (partitions_fruit_jam.json). */\nFLASH(rx) : ORIGIN = 0x10000000, LENGTH = 1536 * 1024\n")
+        pico_add_linker_script_override_path(btgw ${CMAKE_BINARY_DIR}/fruit_jam_link
+            FILES pico_flash_region.ld)
+    else()
+        pico_add_linker_script_override_path(btgw ${CMAKE_CURRENT_LIST_DIR}/linker
+            FILES pico_flash_region.ld)
     endif()
-    pico_add_linker_script_override_path(btgw ${CMAKE_CURRENT_LIST_DIR}/linker
-        FILES pico_flash_region.ld)
 endif()
 
 # Flash, measured: the SD build's slot is 864 KiB and HTTPS (mbedTLS) took

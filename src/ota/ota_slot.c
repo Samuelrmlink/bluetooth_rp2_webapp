@@ -14,6 +14,9 @@
 #if CONFIG_RADIO_CYW43
 #include "pico/cyw43_arch.h"
 #endif
+#if CONFIG_RADIO_ESP_C6
+#include "hardware/gpio.h"
+#endif
 #if CONFIG_BT_LE
 #include "btstack.h"
 #include "bt/bt.h"     /* bt_stack_up(): never enter BTstack if it was never built */
@@ -351,6 +354,14 @@ static void reboot_quiesce(void) {
     gpio_set_dir(CYW43_PIN_WL_REG_ON, GPIO_OUT);
     gpio_put(CYW43_PIN_WL_REG_ON, 0);
     busy_wait_ms(20);           /* let its rails fall before the reset */
+#elif CONFIG_RADIO_ESP_C6
+    /* Hold the ESP32-C6 co-processor in reset across the warm RP2350 reboot so
+     * it cannot stay mid-SPI transaction. On boot, esp_c6_spi_init() cleanly
+     * releases reset and re-handshakes the SPI link. */
+    gpio_init(CONFIG_RADIO_ESP_C6_RESET);
+    gpio_set_dir(CONFIG_RADIO_ESP_C6_RESET, GPIO_OUT);
+    gpio_put(CONFIG_RADIO_ESP_C6_RESET, 0);
+    busy_wait_ms(20);
 #endif
 }
 

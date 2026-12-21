@@ -221,6 +221,7 @@ typedef struct km003c_dev {
     uint8_t        txn_mem_honour_enc;
     uint8_t        txn_mem_encrypted;
     uint8_t        txn_mem_retries;
+    uint8_t        txn_for_op;
     uint16_t       txn_gen;
     uint16_t       txn_attr;
     uint16_t       txn_tx_len;
@@ -237,11 +238,12 @@ typedef struct km003c_dev {
     uint8_t  op_step;
     uint8_t  op_arg;
     uint8_t  op_retries;
+    uint8_t  op_restart;
     uint8_t  offline_turn;  /* 1 = next READY tick pulls 1 offline window before GET_DATA */
     uint8_t  dir_empty_retried;
 
     /* Buffers */
-    uint8_t  tx_buf[72];
+    uint8_t  tx_buf[40];
     uint8_t  rx_buf[KM_RX_BUF_CAP];
     uint32_t rx_len;
 

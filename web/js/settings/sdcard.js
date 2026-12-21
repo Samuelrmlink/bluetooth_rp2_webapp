@@ -19,11 +19,21 @@ const STATE_TEXT = {
 export function sdRows(s) {
   const c = s.card;
   const cid = c?.cid;
+  const g = s.mounted ? s.geom : null;
+  const fsLabel = s.mounted && s.fs && s.fs !== '-' ? String(s.fs).toUpperCase() : null;
+  const clusterText = g?.cluster_bytes
+    ? `${fmtCluster(g.cluster_bytes)} (${g.sectors_per_cluster} sectors/cluster · ${g.sector_bytes || 512} B/sector)`
+    : null;
+  const geomText = g?.clusters
+    ? `${g.clusters.toLocaleString()} clusters${g.fat_sectors ? ` · FAT ${fmtBytes(g.fat_sectors * (g.sector_bytes || 512))}${g.n_fats > 1 ? ` × ${g.n_fats}` : ''}` : ''}`
+    : null;
   return [
     ['State', STATE_TEXT[s.state] || s.state],
     ['Card', c ? `${c.type} · ${fmtBytes(c.bytes)}` : null],
     ['Made by', cid ? `${cid.oem} "${cid.name}" rev ${cid.rev} · ${cid.date} · serial ${cid.serial}` : null],
-    ['Filesystem', s.mounted ? s.fs : null],
+    ['Filesystem', fsLabel],
+    ['Cluster', clusterText],
+    ['Geometry', geomText],
     ['Space', s.mounted ? `${fmtBytes(s.free)} free of ${fmtBytes(s.total)}` : null],
     ['Bus', s.bus?.width ? `${s.bus.type.toUpperCase()} ${s.bus.width}-bit · ${(s.bus.clock_khz / 1000).toFixed(1)} MHz` : s.bus?.type?.toUpperCase()],
   ];
@@ -94,6 +104,20 @@ export class SdCardSection extends PolledSection {
       : d.why;
   }
 
+  async _wsCallOrFallback(op, params, fallback) {
+    if (this.ws && typeof this.ws.call === 'function') {
+      try {
+        const r = await this.ws.call(op, params);
+        return { ok: true, ...r };
+      } catch (e) {
+        if (e?.code !== 'unknown_op') {
+          return { ok: false, error: e?.message || String(e), status: e?.code === 'unknown_op' ? 404 : 500 };
+        }
+      }
+    }
+    return fallback();
+  }
+
   async _format() {
     const c = this.st?.card;
     if (!c) { setNote(this._note, 'no card to format', true); return; }
@@ -101,19 +125,19 @@ export class SdCardSection extends PolledSection {
     const cluster = Number(this._cluster.value);
     const name = c.cid ? `${c.cid.oem} "${c.cid.name}" (${fmtBytes(c.bytes)})` : `the ${fmtBytes(c.bytes)} card`;
     if (!confirm(`Format ${name} as ${fs.toUpperCase()} with ${fmtCluster(cluster)} clusters?\n\nEverything on the card is erased.`)) return;
-    const r = await sdFormat(fs, cluster);
+    const r = await this._wsCallOrFallback('sd.format', { fs, cluster }, () => sdFormat(fs, cluster));
     setNote(this._note, r.ok ? 'formatting…' : `format: ${r.error}`, !r.ok);
     this.soon();
   }
 
   async _runBench() {
-    const r = await sdBench(10);
+    const r = await this._wsCallOrFallback('sd.bench', { mb: 10 }, () => sdBench(10));
     setNote(this._note, r.ok ? 'bench running…' : `bench: ${r.error}`, !r.ok);
     this.soon();
   }
 
   async poll() {
-    const s = await sdStatus();
+    const s = await this._wsCallOrFallback('sd.status', {}, () => sdStatus());
     if (!s.ok) {
       setNote(this._note, s.status === 404 ? 'this firmware has no SD card support' : `status: ${s.error}`, true);
       return;

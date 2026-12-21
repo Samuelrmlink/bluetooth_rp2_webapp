@@ -33,7 +33,9 @@ PEX_META_STR("description", "Autonomous PIO UART Espressif ROM SLIP flasher with
 /* ---- Constants ------------------------------------------------------------ */
 #define ESP_FL_DEFAULT_ROOT          "sd:/fw/c6"
 #define ESP_FL_DEFAULT_BAUD          921600u
-#define ESP_FL_DEFAULT_HEALTH_MS     15000u
+#define ESP_FL_DEFAULT_HEALTH_MS     20000u
+#define ESP_FL_HEALTH_SOAK_POLLS     3u
+#define ESP_FL_HEALTH_SOAK_MS        3000u
 #define ESP_FL_DEFAULT_BOOT_DELAY_MS 500u
 #define ESP_FL_TICK_MS               5u
 #define ESP_FL_HEALTH_POLL_MS        500u
@@ -150,6 +152,7 @@ typedef struct {
     uint32_t health_timeout_ms;
     uint32_t boot_delay_ms;
     uint8_t  auto_check;
+    uint8_t  auto_stop;
 
     /* Runtime flags */
     int      ops_registered;
@@ -159,6 +162,7 @@ typedef struct {
     uint8_t  boot_scan_done;
     uint8_t  sd_ready;
     uint8_t  lfs_boot_checked;
+    uint8_t  sd_wait_tries;
 
     /* Persistent A/B state (stored in state.json) */
     mgr_state_t mgr_state;
@@ -177,8 +181,8 @@ typedef struct {
     uint32_t    last_progress_ms;
     char        phase_name[16];
     uint8_t     pct;
-    char        last_error[96];
-    char        rb_reason[48];
+    char        last_error[80];
+    char        rb_reason[32];
 
     /* Async FS tracking */
     int            fs_pending;
@@ -248,11 +252,15 @@ typedef struct {
     uint8_t        sync_retries;
     uint8_t        sync_drained;
     int            flash_ok;
-    char           flash_err[96];
+    char           flash_err[64];
 
-    /* Health check state */
+    /* Health check & stability soak state */
     uint32_t       health_start_ms;
     uint32_t       health_next_poll_ms;
+    uint32_t       health_first_ok_ms;
+    uint32_t       health_last_uptime_ms;
+    uint8_t        health_ok_streak;
+    uint8_t        health_has_uptime;
 
     /* Buffers */
     esp_slip_dec_t slip_dec;
@@ -392,13 +400,20 @@ static void c6_quiesce_set(int hold) {
     s_app.c6_quiesced = hold ? 1 : 0;
 }
 
-static int c6_health_check_once(void) {
+static int c6_health_check_once(uint32_t *uptime_ms_out, int *has_uptime_out) {
+    if (uptime_ms_out) { *uptime_ms_out = 0u; }
+    if (has_uptime_out) { *has_uptime_out = 0; }
     if (!pex_avail(pex_bus_call)) { return 0; }
     char reply[192];
     int rc = pex_bus_call("c6.health", "{}", reply, sizeof(reply));
     if (rc < 0) { return 0; }
     int ok = 0;
     if (pex_json_bool(reply, "ok", &ok) && ok) {
+        int64_t up = 0;
+        if (pex_json_int(reply, "uptime_ms", &up) && up >= 0) {
+            if (uptime_ms_out) { *uptime_ms_out = (uint32_t)up; }
+            if (has_uptime_out) { *has_uptime_out = 1; }
+        }
         return 1;
     }
     return 0;
@@ -698,6 +713,10 @@ static void handle_flash_finished(void) {
     s_app.mgr_state = MGR_TESTING;
     s_app.health_start_ms = pex_ms();
     s_app.health_next_poll_ms = s_app.health_start_ms + 50u;
+    s_app.health_first_ok_ms = 0u;
+    s_app.health_last_uptime_ms = 0u;
+    s_app.health_ok_streak = 0u;
+    s_app.health_has_uptime = 0u;
     emit_progress("verify", 0u, 0u, s_app.health_timeout_ms, 1);
     begin_save_state(OP_HEALTH_POLL);
 }
@@ -729,6 +748,11 @@ static int step_once(void) {
                     s_app.op = OP_CHECK_LFS_BIN;
                     fs_kick(pex_fs_stat("lfs:/fw/c6/update.bin", &s_app.stat_entry, fs_cb, NULL));
                     return 1;
+                }
+                if (s_app.auto_stop && ++s_app.sd_wait_tries >= 5u) {
+                    s_app.boot_scan_done = 1u;
+                    s_app.op = OP_IDLE;
+                    return 0;
                 }
                 s_app.wait_until = now + 1000u;
                 return 0;
@@ -790,11 +814,17 @@ static int step_once(void) {
             if (pex_json_int(js, "attempts", &iv) && iv >= 0) { s_app.attempts = (uint32_t)iv; }
         }
 
-        /* Boot-time recovery: unconfirmed "testing" or interrupted "rolling_back" */
-        if (s_app.mgr_state == MGR_TESTING || s_app.mgr_state == MGR_ROLLING_BACK) {
+        /* Boot-time recovery: interrupted "flashing", unconfirmed "testing",
+         * or interrupted "rolling_back" all trigger automatic rollback. */
+        if (s_app.mgr_state == MGR_FLASHING ||
+            s_app.mgr_state == MGR_TESTING ||
+            s_app.mgr_state == MGR_ROLLING_BACK) {
+            const char *why = (s_app.mgr_state == MGR_FLASHING) ? "interrupted_flashing"
+                            : (s_app.mgr_state == MGR_TESTING)  ? "unconfirmed_testing"
+                                                                : "interrupted_rollback";
             pex_log(PEX_LOG_WARN, "esp_flasher: boot state='%s', triggering auto rollback",
                     mgr_state_str(s_app.mgr_state));
-            emit_event("boot_recovery", "unconfirmed_testing");
+            emit_event("boot_recovery", why);
             start_rollback("boot_recovery");
             return 1;
         }
@@ -1607,10 +1637,40 @@ static int step_once(void) {
         uint32_t elapsed = (uint32_t)(now - s_app.health_start_ms);
         if (time_reached(now, s_app.health_next_poll_ms)) {
             s_app.health_next_poll_ms = now + ESP_FL_HEALTH_POLL_MS;
-            if (c6_health_check_once()) {
-                emit_progress("verify", 100u, elapsed, s_app.health_timeout_ms, 1);
-                start_promote();
-                return 1;
+            uint32_t up_ms = 0u;
+            int has_up = 0;
+            if (c6_health_check_once(&up_ms, &has_up)) {
+                if (s_app.health_ok_streak == 0u) {
+                    s_app.health_ok_streak = 1u;
+                    s_app.health_first_ok_ms = now;
+                    s_app.health_last_uptime_ms = up_ms;
+                    s_app.health_has_uptime = (uint8_t)has_up;
+                } else if (has_up && s_app.health_has_uptime && up_ms < s_app.health_last_uptime_ms) {
+                    /* Monotonic uptime regressed: C6 reset/crash-looped during soak. */
+                    pex_log(PEX_LOG_WARN, "esp_flasher: c6 uptime regressed (%u -> %u ms), resetting soak",
+                            (unsigned)s_app.health_last_uptime_ms, (unsigned)up_ms);
+                    s_app.health_ok_streak = 1u;
+                    s_app.health_first_ok_ms = now;
+                    s_app.health_last_uptime_ms = up_ms;
+                } else {
+                    if (s_app.health_ok_streak < 255u) { s_app.health_ok_streak++; }
+                    if (has_up) {
+                        s_app.health_last_uptime_ms = up_ms;
+                        s_app.health_has_uptime = 1u;
+                    }
+                }
+                uint32_t soak_elapsed = (uint32_t)(now - s_app.health_first_ok_ms);
+                if (s_app.health_ok_streak >= ESP_FL_HEALTH_SOAK_POLLS &&
+                    soak_elapsed >= ESP_FL_HEALTH_SOAK_MS) {
+                    emit_progress("verify", 100u, elapsed, s_app.health_timeout_ms, 1);
+                    start_promote();
+                    return 1;
+                }
+            } else {
+                s_app.health_ok_streak = 0u;
+                s_app.health_first_ok_ms = 0u;
+                s_app.health_last_uptime_ms = 0u;
+                s_app.health_has_uptime = 0u;
             }
             uint8_t pct = (s_app.health_timeout_ms > 0u)
                               ? (uint8_t)(((uint64_t)elapsed * 100ULL) / s_app.health_timeout_ms)
@@ -1746,12 +1806,24 @@ static int step_once(void) {
     return 0;
 }
 
+static void stop_all(void);
+
 static int tick_cb(void *arg) {
     (void)arg;
     uint32_t t0 = pex_ms();
     for (int i = 0; i < 8; i++) {
         if (!step_once()) { break; }
         if ((uint32_t)(pex_ms() - t0) >= 20u) { break; }
+    }
+    if (s_app.auto_stop && s_app.op == OP_IDLE && !s_app.fs_pending) {
+        pex_log(PEX_LOG_INFO, "esp_flasher: boot checks complete (%s), auto-stopping",
+                mgr_state_str(s_app.mgr_state));
+        s_app.task_id = 0;
+        stop_all();
+#ifndef PEX_HOST_SIDE
+        pex_app_exit(0);
+#endif
+        return PEX_TASK_DONE;
     }
     return PEX_TASK_AGAIN;
 }
@@ -1952,6 +2024,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         s_app.health_timeout_ms  = ESP_FL_DEFAULT_HEALTH_MS;
         s_app.boot_delay_ms      = ESP_FL_DEFAULT_BOOT_DELAY_MS;
         s_app.auto_check         = 1u;
+        s_app.auto_stop          = 1u;
         s_app.img_fd             = -1;
         s_app.copy_src_fd        = -1;
         s_app.copy_dst_fd        = -1;
@@ -1986,7 +2059,13 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
             if (pex_json_bool(cfg_json, "auto_check", &bv)) {
                 s_app.auto_check = (uint8_t)(bv != 0);
             }
+            if (pex_json_bool(cfg_json, "auto_stop", &bv)) {
+                s_app.auto_stop = (uint8_t)(bv != 0);
+            }
         }
+        s_app.boot_scan_done = 0u;
+        s_app.lfs_boot_checked = 0u;
+        s_app.sd_wait_tries = 0u;
 
         if (!s_app.ops_registered) {
             int rc = pex_bus_op("esp_flasher.status", op_status, NULL);

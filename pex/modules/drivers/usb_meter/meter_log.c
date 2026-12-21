@@ -435,8 +435,8 @@ static void make_session_id(meter_logger_t *lg, char out[32]) {
     }
 }
 
-static int sd_logging_enabled(const meter_logger_t *lg) {
-    return lg->cfg.auto_log && !lg->cfg.ram_only && lg->sd_present && !lg->sd_full &&
+static int sd_hw_ready(const meter_logger_t *lg) {
+    return !lg->cfg.ram_only && lg->sd_present && !lg->sd_full &&
            lg->fs.open != NULL && lg->fs.write != NULL && lg->fs.close != NULL;
 }
 
@@ -492,6 +492,7 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
     if (!slot) { return NULL; }
     memset(slot, 0, sizeof(*slot));
     slot->in_use = 1u;
+    slot->rec_state = (lg->cfg.auto_log && !lg->cfg.ram_only) ? MLOG_REC_RECORDING : MLOG_REC_STOPPED;
     slot->dev_id = dev_id;
     slot->desc = *desc;
     if (slot->desc.n_channels == 0u) { slot->desc.n_channels = 2u; }
@@ -505,7 +506,7 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
                         slot->mpd_path, sizeof(slot->mpd_path));
     slot->last_flush_ms = lg_now_ms(lg);
 
-    if (sd_logging_enabled(lg)) {
+    if (slot->rec_state == MLOG_REC_RECORDING && sd_hw_ready(lg)) {
         alloc_sd_pair(lg, &slot->sd_buf, &slot->sd_tx);
         if (desc->caps & METER_CAP_PD) {
             alloc_pd_pair(lg, &slot->pd_buf, &slot->pd_tx);
@@ -530,15 +531,17 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
         }
     }
 
-    char safe_ser[32];
-    meter_log_sanitize_id(slot->desc.serial, safe_ser, sizeof(safe_ser));
-    meter_log_session_t *se = session_upsert(lg, safe_ser, slot->session_id);
-    if (se) {
-        str_copy(se->model, sizeof(se->model), slot->desc.model);
-        str_copy(se->path, sizeof(se->path), slot->mlog_path);
-        se->active = 1u;
-        se->on_sd = (slot->sd_buf != NULL) ? 1u : 0u;
-        se->n_channels = slot->desc.n_channels;
+    if (slot->rec_state == MLOG_REC_RECORDING) {
+        char safe_ser[32];
+        meter_log_sanitize_id(slot->desc.serial, safe_ser, sizeof(safe_ser));
+        meter_log_session_t *se = session_upsert(lg, safe_ser, slot->session_id);
+        if (se) {
+            str_copy(se->model, sizeof(se->model), slot->desc.model);
+            str_copy(se->path, sizeof(se->path), slot->mlog_path);
+            se->active = 1u;
+            se->on_sd = (slot->sd_buf != NULL) ? 1u : 0u;
+            se->n_channels = slot->desc.n_channels;
+        }
     }
     return slot;
 }
@@ -562,7 +565,7 @@ void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id) {
     }
 
     /* If we have buffered SD bytes pending, mark closing so poll() flushes & frees */
-    if (sd_logging_enabled(lg) &&
+    if (sd_hw_ready(lg) &&
         ((st->sd_buf && st->sd_fill > 0u) || st->sd_tx_len > 0u ||
          (st->pd_buf && st->pd_fill > 0u) || st->pd_tx_len > 0u)) {
         st->sd_closing = 1u;
@@ -637,19 +640,22 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
     int pushed = 0;
     for (size_t i = 0; i < count; i++) {
         const meter_sample_t *s = &samples[i];
-        if (st->total_samples == 0u) { st->first_ts_us = s->ts_us; }
-        st->last_ts_us = s->ts_us;
-        st->total_samples++;
 
-        /* 1. RAM ring */
+        /* 1. RAM ring (always captures live samples even while SD recording is paused/stopped) */
         if (st->ram_ring && st->ram_cap > 0u) {
             st->ram_ring[st->ram_head] = *s;
             st->ram_head = (st->ram_head + 1u) % st->ram_cap;
             if (st->ram_count < st->ram_cap) { st->ram_count++; }
         }
 
-        /* 2. SD staging buffer (lazy-allocate if SD became ready after attach) */
-        if (!st->sd_buf && sd_logging_enabled(lg)) {
+        if (st->rec_state == MLOG_REC_RECORDING) {
+            if (st->total_samples == 0u) { st->first_ts_us = s->ts_us; }
+            st->last_ts_us = s->ts_us;
+            st->total_samples++;
+        }
+
+        /* 2. SD staging buffer (only when actively recording; lazy-allocate if SD became ready) */
+        if (st->rec_state == MLOG_REC_RECORDING && !st->sd_buf && sd_hw_ready(lg)) {
             alloc_sd_pair(lg, &st->sd_buf, &st->sd_tx);
             if (st->sd_buf) {
                 char safe_ser[32];
@@ -663,7 +669,7 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
                 }
             }
         }
-        if (st->sd_buf && sd_logging_enabled(lg)) {
+        if (st->rec_state == MLOG_REC_RECORDING && st->sd_buf && sd_hw_ready(lg)) {
             if (!st->sd_hdr_queued) {
                 queue_mlog_header(lg, st, s->ts_us);
             }
@@ -700,9 +706,8 @@ int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_
             METER_LOG_PD_RAM_CAP * sizeof(meter_pd_event_t));
         if (st->pd_ring) { st->pd_cap = METER_LOG_PD_RAM_CAP; }
     }
-    if (!st->pd_buf && sd_logging_enabled(lg) && lg->fs.alloc) {
-        st->pd_buf = (uint8_t *)lg->fs.alloc(METER_LOG_PD_BUF_CAP);
-        st->pd_tx = (uint8_t *)lg->fs.alloc(METER_LOG_PD_BUF_CAP);
+    if (st->rec_state == MLOG_REC_RECORDING && !st->pd_buf && sd_hw_ready(lg)) {
+        alloc_pd_pair(lg, &st->pd_buf, &st->pd_tx);
     }
 
     st->total_pd++;
@@ -712,7 +717,7 @@ int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_
         if (st->pd_count < st->pd_cap) { st->pd_count++; }
     }
 
-    if (st->pd_buf && lg->cfg.pd_enabled && sd_logging_enabled(lg)) {
+    if (st->rec_state == MLOG_REC_RECORDING && st->pd_buf && lg->cfg.pd_enabled && sd_hw_ready(lg)) {
         if (!st->pd_hdr_queued) {
             queue_mpd_header(lg, st);
         }
@@ -732,6 +737,115 @@ int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_
         }
     }
     return 0;
+}
+
+int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
+    if (!lg || dev_id == 0u) { return -1; }
+    meter_log_stream_t *st = meter_log_stream_find(lg, dev_id);
+    if (!st) { return -2; }
+
+    char safe_ser[32];
+    meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
+
+    if (action == MLOG_ACT_PAUSE) {
+        if (st->rec_state == MLOG_REC_RECORDING) {
+            st->rec_state = MLOG_REC_PAUSED;
+            if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
+            if (st->pd_fill > 0u && st->pd_tx_len == 0u) { stage_pd_flush(st); }
+        }
+        return 0;
+    }
+
+    if (action == MLOG_ACT_RESUME) {
+        if (st->rec_state == MLOG_REC_PAUSED) {
+            st->rec_state = MLOG_REC_RECORDING;
+            return 0;
+        }
+        if (st->rec_state == MLOG_REC_RECORDING) { return 0; }
+        /* If stopped, fall through to start a fresh session */
+        action = MLOG_ACT_START;
+    }
+
+    if (action == MLOG_ACT_STOP) {
+        if (st->rec_state != MLOG_REC_STOPPED) {
+            st->rec_state = MLOG_REC_STOPPED;
+            if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
+            if (st->pd_fill > 0u && st->pd_tx_len == 0u) { stage_pd_flush(st); }
+            for (uint32_t i = 0; i < lg->n_sessions; i++) {
+                if (strcmp(lg->sessions[i].serial, safe_ser) == 0 &&
+                    strcmp(lg->sessions[i].session_id, st->session_id) == 0) {
+                    lg->sessions[i].active = 0u;
+                    lg->sessions[i].sample_count = (uint32_t)st->total_samples;
+                    lg->sessions[i].pd_count = st->total_pd;
+                    lg->sessions[i].t_start_us = st->first_ts_us;
+                    lg->sessions[i].t_end_us = st->last_ts_us;
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (action == MLOG_ACT_START) {
+        if (st->rec_state == MLOG_REC_RECORDING) { return 0; }
+        if (st->rec_state == MLOG_REC_PAUSED) {
+            st->rec_state = MLOG_REC_RECORDING;
+            return 0;
+        }
+        /* Starting fresh session from STOPPED: wait if previous session flush is still in flight */
+        int slot_idx = (int)(st - lg->streams);
+        if (st->sd_tx_len > 0u || st->pd_tx_len > 0u || lg->io_slot == slot_idx) {
+            return -10; /* busy flushing previous session */
+        }
+        lg_refresh_media(lg);
+        make_session_id(lg, st->session_id);
+        build_session_paths(lg, st->desc.serial, st->session_id,
+                            st->dir_path, sizeof(st->dir_path),
+                            st->mlog_path, sizeof(st->mlog_path),
+                            st->mpd_path, sizeof(st->mpd_path));
+        st->total_samples = 0u;
+        st->first_ts_us = 0u;
+        st->last_ts_us = 0u;
+        st->total_pd = 0u;
+        st->sd_fill = 0u;
+        st->sd_tx_len = 0u;
+        st->sd_tx_off = 0u;
+        st->sd_bytes_written = 0u;
+        st->sd_hdr_queued = 0u;
+        st->sd_dirty = 0u;
+        st->pd_fill = 0u;
+        st->pd_tx_len = 0u;
+        st->pd_tx_off = 0u;
+        st->pd_bytes_written = 0u;
+        st->pd_hdr_queued = 0u;
+        st->pd_dirty = 0u;
+        st->last_flush_ms = lg_now_ms(lg);
+
+        if (sd_hw_ready(lg)) {
+            if (!st->sd_buf) { alloc_sd_pair(lg, &st->sd_buf, &st->sd_tx); }
+            if ((st->desc.caps & METER_CAP_PD) && !st->pd_buf) {
+                alloc_pd_pair(lg, &st->pd_buf, &st->pd_tx);
+            }
+        }
+        st->rec_state = MLOG_REC_RECORDING;
+        meter_log_session_t *se = session_upsert(lg, safe_ser, st->session_id);
+        if (se) {
+            str_copy(se->model, sizeof(se->model), st->desc.model);
+            str_copy(se->path, sizeof(se->path), st->mlog_path);
+            se->active = 1u;
+            se->on_sd = (st->sd_buf != NULL) ? 1u : 0u;
+            se->n_channels = st->desc.n_channels;
+            se->mlog_bytes = 0u;
+            se->mpd_bytes = 0u;
+            se->sample_count = 0u;
+            se->pd_count = 0u;
+            se->t_start_us = 0u;
+            se->t_end_us = 0u;
+        }
+        return 0;
+    }
+
+    return -1;
 }
 
 void meter_log_flush_all(meter_logger_t *lg) {
@@ -998,11 +1112,13 @@ static void io_kick(meter_logger_t *lg) {
             meter_log_stream_t *st = &lg->streams[i];
             if (!st->in_use) { continue; }
             if (st->sd_tx_len == 0u && st->sd_fill > 0u &&
-                (st->sd_closing || (now - st->last_flush_ms) >= lg->cfg.flush_ms)) {
+                (st->sd_closing || st->rec_state != MLOG_REC_RECORDING ||
+                 (now - st->last_flush_ms) >= lg->cfg.flush_ms)) {
                 stage_sd_flush(st);
             }
             if (st->pd_tx_len == 0u && st->pd_fill > 0u &&
-                (st->sd_closing || (now - st->last_flush_ms) >= lg->cfg.flush_ms)) {
+                (st->sd_closing || st->rec_state != MLOG_REC_RECORDING ||
+                 (now - st->last_flush_ms) >= lg->cfg.flush_ms)) {
                 stage_pd_flush(st);
             }
             if (st->sd_tx_len > 0u) { found_tx = (int)i; is_pd = 0; break; }
@@ -1012,7 +1128,7 @@ static void io_kick(meter_logger_t *lg) {
                 memset(st, 0, sizeof(*st));
             }
         }
-        if (found_tx >= 0 && sd_logging_enabled(lg)) {
+        if (found_tx >= 0 && sd_hw_ready(lg)) {
             meter_log_stream_t *st = &lg->streams[found_tx];
             lg->io_slot = found_tx;
             if (!st->sd_dirs_ready && lg->fs.mkdir) {

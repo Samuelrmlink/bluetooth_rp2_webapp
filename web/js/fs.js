@@ -366,13 +366,28 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       return { ok: false, error: `Direct PEX partition install requires HTTP; upload .pex files into pex/ over ${via} instead`, status: 501 };
     },
     async sdStatus() {
-      return { ok: false, error: 'SD status is HTTP-only', status: 501 };
+      try {
+        const r = await callWsRetryBusy('sd.status', {});
+        return { ok: true, ...r };
+      } catch (e) {
+        return mapWsFsErr(e);
+      }
     },
-    async sdFormat() {
-      return { ok: false, error: 'SD format is HTTP-only', status: 501 };
+    async sdFormat(fs = 'fat32', cluster = 0) {
+      try {
+        const r = await callWsRetryBusy('sd.format', { fs, cluster });
+        return { ok: true, ...r };
+      } catch (e) {
+        return mapWsFsErr(e);
+      }
     },
-    async sdBench() {
-      return { ok: false, error: 'SD benchmark is HTTP-only', status: 501 };
+    async sdBench(mb = 10) {
+      try {
+        const r = await callWsRetryBusy('sd.bench', { mb });
+        return { ok: true, ...r };
+      } catch (e) {
+        return mapWsFsErr(e);
+      }
     },
   };
   return backend;
@@ -505,13 +520,13 @@ export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
       return { ok: false, error: `Direct PEX partition install requires HTTP; upload .pex files into pex/ over ${via} instead`, status: 501 };
     },
     async sdStatus() {
-      return { ok: false, error: 'SD status is HTTP-only', status: 501 };
+      return { ok: false, error: 'SD status requires WebSocket or HTTP', status: 501 };
     },
     async sdFormat() {
-      return { ok: false, error: 'SD format is HTTP-only', status: 501 };
+      return { ok: false, error: 'SD format requires WebSocket or HTTP', status: 501 };
     },
     async sdBench() {
-      return { ok: false, error: 'SD benchmark is HTTP-only', status: 501 };
+      return { ok: false, error: 'SD benchmark requires WebSocket or HTTP', status: 501 };
     },
   };
 }

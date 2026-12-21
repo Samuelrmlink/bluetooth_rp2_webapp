@@ -129,6 +129,20 @@ const char *ls_fs_name(void) {
     }
 }
 
+bool ls_fs_geom(struct ls_fs_geom *out) {
+    if (!out) { return false; }
+    memset(out, 0, sizeof(*out));
+    if (!s_mounted || s_fs.csize == 0) { return false; }
+    out->valid               = true;
+    out->sector_bytes        = 512u;
+    out->sectors_per_cluster = (uint32_t)s_fs.csize;
+    out->cluster_bytes       = (uint32_t)s_fs.csize * 512u;
+    out->clusters            = (s_fs.n_fatent >= 2u) ? (uint32_t)(s_fs.n_fatent - 2u) : 0u;
+    out->fat_sectors         = (uint32_t)s_fs.fsize;
+    out->n_fats              = (uint8_t)s_fs.n_fats;
+    return true;
+}
+
 ls_file *ls_open(const char *path, int mode) {
     if (!s_mounted) { return NULL; }
     BYTE fm;

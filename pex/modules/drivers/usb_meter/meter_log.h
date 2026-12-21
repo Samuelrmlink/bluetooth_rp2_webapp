@@ -141,9 +141,19 @@ typedef struct {
     uint8_t  n_channels;
 } meter_log_session_t;
 
+#define MLOG_REC_STOPPED      0u
+#define MLOG_REC_RECORDING    1u
+#define MLOG_REC_PAUSED       2u
+
+#define MLOG_ACT_STOP         0u
+#define MLOG_ACT_START        1u
+#define MLOG_ACT_PAUSE        2u
+#define MLOG_ACT_RESUME       3u
+
 /* Active logging stream bound to one connected meter */
 typedef struct {
     uint8_t      in_use;
+    uint8_t      rec_state;      /* MLOG_REC_STOPPED / RECORDING / PAUSED */
     uint32_t     dev_id;
     meter_desc_t desc;
     char         session_id[32];
@@ -290,6 +300,7 @@ meter_log_stream_t *meter_log_stream_find_serial(meter_logger_t *lg, const char 
 int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
                            const meter_sample_t *samples, size_t count);
 int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_t *ev);
+int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action);
 void meter_log_flush_all(meter_logger_t *lg);
 
 /* Directory scan & deletion */

@@ -26,6 +26,34 @@ static void op_sd_status(const char *params, api_reply_fn reply, void *ctx, long
     api_reply_ok(reply, ctx, id, buf);
 }
 
+static void op_sd_format(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char fs[16] = "";
+    long cluster = 0;
+    if (params) {
+        api_json_str(params, "fs", fs, sizeof fs);
+        api_json_int(params, "cluster", &cluster);
+    }
+    struct sd_reply r = {0};
+    if (!sd_format_start(fs, cluster > 0 ? (uint32_t)cluster : 0u, &r)) {
+        api_reply_err(reply, ctx, id, "sd_error", r.error[0] ? r.error : "format rejected");
+        return;
+    }
+    api_reply_ok(reply, ctx, id, "{\"ok\":true}");
+}
+
+static void op_sd_bench(const char *params, api_reply_fn reply, void *ctx, long id) {
+    long mb = 10;
+    if (params) {
+        api_json_int(params, "mb", &mb);
+    }
+    struct sd_reply r = {0};
+    if (!sd_bench_start(mb > 0 ? (uint32_t)mb : 10u, &r)) {
+        api_reply_err(reply, ctx, id, "sd_error", r.error[0] ? r.error : "bench rejected");
+        return;
+    }
+    api_reply_ok(reply, ctx, id, "{\"ok\":true}");
+}
+
 static const char *sdf_state_str(int st) {
     static const char *const names[] = { "idle", "running", "done", "error" };
     return names[st & 3];
@@ -111,6 +139,8 @@ void sd_ops_poll(void) {
 
 static const op_def_t sd_ops[] = {
     { "sd.status", op_sd_status },
+    { "sd.format", op_sd_format },
+    { "sd.bench",  op_sd_bench },
     { NULL, NULL }
 };
 

@@ -485,12 +485,15 @@ export class UsbMeterStore {
         usbRing: new UsbRing(),
         ringHoles: [],
         hist: null,
-        captureT0Us: 0,
+        captureT0Us: desc.logTStartUs > 0 ? desc.logTStartUs : 0,
         lastLiveUs: 0,
         attachedGen: gen,
         logSessionId,
         backlogBusy: false,
         backlogNote: '',
+        initialBackfillDone: false,
+        pendingSps: 0,
+        ratePendingUntil: 0,
         pushSeq: 0,
         stateSeq: 1,
       };
@@ -508,10 +511,26 @@ export class UsbMeterStore {
     } else {
       const chChanged = session.desc.channels.length !== desc.channels.length
         || session.desc.channels.some((c, i) => c.id !== desc.channels[i]?.id);
+      if (session.pendingSps > 0) {
+        if (desc.sps === session.pendingSps) {
+          session.pendingSps = 0;
+          session.ratePendingUntil = 0;
+        } else if (Date.now() < session.ratePendingUntil) {
+          desc.sps = session.pendingSps;
+        } else {
+          session.pendingSps = 0;
+          session.ratePendingUntil = 0;
+        }
+      }
       session.desc = desc;
       session.stateSeq++;
+      if (desc.logTStartUs > 0 && (!session.captureT0Us || desc.logTStartUs < session.captureT0Us)) {
+        session.captureT0Us = desc.logTStartUs;
+      }
       if (raw?.log_session_id && String(raw.log_session_id) !== session.logSessionId) {
         session.logSessionId = String(raw.log_session_id);
+        session.captureT0Us = desc.logTStartUs > 0 ? desc.logTStartUs : 0;
+        session.initialBackfillDone = false;
         this._ensureHist(session);
       }
       if (chChanged) {
@@ -524,7 +543,7 @@ export class UsbMeterStore {
     if (raw?.latest && Array.isArray(raw.latest.values) && session.ring.n === 0) {
       const ts = Number(raw.latest.ts_us || 0);
       if (ts > 0) {
-        session.captureT0Us = ts;
+        if (!session.captureT0Us) session.captureT0Us = ts;
         session.ring.pushSample(ts, Number(raw.latest.seq || 0), raw.latest.values, desc.energyNwh, desc.chargeNah);
         session.lastLiveUs = ts;
         session.pushSeq++;
@@ -614,9 +633,28 @@ export class UsbMeterStore {
   _onReadout(d) {
     const session = this._findMeter(d?.dev_id ?? d?.devId, d?.serial);
     if (!session) return;
+    const prevStreaming = session.desc.streaming;
     const prevSps = session.desc.sps;
+    const prevPd = session.desc.pdOn;
     if (d.streaming !== undefined) session.desc.streaming = !!d.streaming;
-    if (d.sps !== undefined) session.desc.sps = Number(d.sps) || session.desc.sps;
+    if (d.sps !== undefined) {
+      const nextSps = Number(d.sps);
+      if (Number.isFinite(nextSps) && nextSps > 0) {
+        if (session.pendingSps > 0) {
+          if (nextSps === session.pendingSps) {
+            session.pendingSps = 0;
+            session.ratePendingUntil = 0;
+            session.desc.sps = nextSps;
+          } else if (Date.now() >= session.ratePendingUntil) {
+            session.pendingSps = 0;
+            session.ratePendingUntil = 0;
+            session.desc.sps = nextSps;
+          }
+        } else {
+          session.desc.sps = nextSps;
+        }
+      }
+    }
     if (d.pd_on !== undefined) session.desc.pdOn = !!d.pd_on;
     if (d.energy_nwh !== undefined) session.desc.energyNwh = Number(d.energy_nwh) || 0;
     if (d.charge_nah !== undefined) session.desc.chargeNah = Number(d.charge_nah) || 0;
@@ -635,8 +673,12 @@ export class UsbMeterStore {
         session.pushSeq++;
       }
     }
+    const stateChanged = (prevStreaming !== session.desc.streaming)
+      || (prevSps !== session.desc.sps)
+      || (prevPd !== session.desc.pdOn);
     if (sawGap) this.pumpBackfill(session.devId);
     if (prevSps !== session.desc.sps) this._reconcileSubscriptions();
+    if (stateChanged) this.emit('meters');
     this.emit('samples');
   }
 
@@ -1061,11 +1103,34 @@ export class UsbMeterStore {
     if (cmd === 'usb_reset') {
       return this.ws.call('usb_meter.reset', { serial, handle: m?.desc?.usbHandle || 0 });
     }
+    let setPendingSps = false;
+    if ((cmd === 'set_rate' || cmd === 'start') && m) {
+      const reqSps = Number(extra?.sps);
+      if (Number.isFinite(reqSps) && reqSps > 0) {
+        m.desc.sps = reqSps;
+        m.pendingSps = reqSps;
+        m.ratePendingUntil = Date.now() + 1500;
+        m.stateSeq++;
+        setPendingSps = true;
+        this._reconcileSubscriptions();
+        this.emit('meters');
+      }
+    }
     const mapped = cmd === 'set_rate' ? 'rate'
       : cmd === 'pd_enable' ? 'pd'
       : cmd === 'read_regs' ? 'regs'
       : cmd;
-    return this.ws.call('usb_meter.control', { serial, dev_id: Number(devId), cmd: mapped, ...extra });
+    const p = this.ws.call('usb_meter.control', { serial, dev_id: Number(devId), cmd: mapped, ...extra });
+    if (setPendingSps && p && typeof p.catch === 'function') {
+      return p.catch((err) => {
+        if (m.pendingSps === Number(extra?.sps)) {
+          m.pendingSps = 0;
+          m.ratePendingUntil = 0;
+        }
+        throw err;
+      });
+    }
+    return p;
   }
 
   setVbus(on) {
@@ -1074,6 +1139,23 @@ export class UsbMeterStore {
 
   logConfig(cfg) {
     return this.ws.call('usb_meter.log_config', cfg);
+  }
+
+  async logControl(devId, action) {
+    const m = this.meters.get(Number(devId));
+    const serial = m?.desc?.serial || '';
+    const r = await this.ws.call('usb_meter.log_control', { serial, dev_id: Number(devId) || 0, action });
+    if (m && r && typeof r === 'object') {
+      if (r.rec_state) m.desc.recState = String(r.rec_state);
+      if (r.session_id) {
+        m.desc.logSessionId = String(r.session_id);
+        m.logSessionId = String(r.session_id);
+      }
+      m.stateSeq++;
+      this.emit('meters');
+    }
+    this.refreshAll();
+    return r;
   }
 
   logDelete(serial, sessionId, source = 'sd') {

@@ -214,6 +214,12 @@ export function normalizeMeter(raw) {
     energyNwh: Number(m.energy_nwh ?? m.energyNwh ?? 0) || 0,
     chargeNah: Number(m.charge_nah ?? m.chargeNah ?? 0) || 0,
     liveDrops: Number(m.live_drops ?? m.liveDrops ?? 0) || 0,
+    recState: String(m.rec_state ?? m.recState ?? ''),
+    logSessionId: String(m.log_session_id ?? m.logSessionId ?? ''),
+    logSamples: Number(m.log_samples ?? m.logSamples ?? 0) || 0,
+    logBytes: Number(m.log_bytes ?? m.logBytes ?? 0) || 0,
+    logTStartUs: Number(m.log_t_start_us ?? m.logTStartUs ?? 0) || 0,
+    logTEndUs: Number(m.log_t_end_us ?? m.logTEndUs ?? 0) || 0,
     online: m.online !== false,
   };
 }

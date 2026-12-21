@@ -1,0 +1,35 @@
+{
+  "_comment": "RP2350B flash layout for Adafruit Fruit Jam (16 MB). The first 64 KB is unpartitioned and holds this table. Main A/B are 1536 KB each (QMI address translation). LittleFS starts at 3136 KB (0x310000), PEX is 1024 KB at 15344 KB (0xEFC000), and the last 16 KB is BTstack's NVM, unpartitioned. Matches CMakeLists.txt CONFIG_BOARD_FRUIT_JAM.",
+  "version": [1, 0],
+  "unpartitioned": {
+    "families": ["absolute"],
+    "permissions": { "secure": "rw", "nonsecure": "rw", "bootloader": "rw" }
+  },
+  "partitions": [
+    {
+      "name": "Main A", "id": 0,
+      "start": "64K", "size": "1536K",
+      "families": ["rp2350-arm-s"],
+      "permissions": { "secure": "rw", "nonsecure": "rw", "bootloader": "rw" }
+    },
+    {
+      "name": "Main B", "id": 0,
+      "size": "1536K",
+      "families": ["rp2350-arm-s"],
+      "permissions": { "secure": "rw", "nonsecure": "rw", "bootloader": "rw" },
+      "link": ["a", 0]
+    },
+    {
+      "name": "LittleFS", "id": "0x6c66730000000000",
+      "start": "3136K", "size": "12208K",
+      "families": ["data"],
+      "permissions": { "secure": "rw", "nonsecure": "rw", "bootloader": "rw" }
+    },
+    {
+      "name": "PEX", "id": "0x7065780000000000",
+      "start": "15344K", "size": "1024K",
+      "families": ["data"],
+      "permissions": { "secure": "rw", "nonsecure": "rw", "bootloader": "rw" }
+    }
+  ]
+}

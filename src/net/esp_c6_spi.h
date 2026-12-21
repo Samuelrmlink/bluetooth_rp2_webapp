@@ -35,6 +35,7 @@ bool     esp_c6_spi_get_macs(uint8_t sta_mac[6], uint8_t ap_mac[6], uint8_t bt_m
 void     esp_c6_spi_set_hci_ok(bool ok);
 bool     esp_c6_spi_hci_ok(void);
 uint32_t esp_c6_spi_uptime_ms(void);
+bool     esp_c6_spi_is_healthy(void);
 size_t   esp_c6_spi_health_json(char *dst, size_t cap);
 
 /* High-priority TX enqueue for CTRL JSON and BLE HCI H4 packets. */

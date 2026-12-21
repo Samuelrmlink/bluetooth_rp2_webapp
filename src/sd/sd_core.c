@@ -57,7 +57,12 @@ void sd_core_media_tick(void) {
     }
     pub.media = ls_media();
     pub.fs = ls_fs_name();
-    if (pub.media != LS_MEDIA_OK) { pub.free_bytes = pub.total_bytes = 0; }
+    if (pub.media == LS_MEDIA_OK) {
+        ls_fs_geom(&pub.geom);
+    } else {
+        pub.free_bytes = pub.total_bytes = 0;
+        pub.geom.valid = false;
+    }
 }
 
 void sd_core_release_card(void) {
@@ -65,6 +70,7 @@ void sd_core_release_card(void) {
     ls_unmount();
     pub.media = ls_media();
     pub.fs = ls_fs_name();
+    pub.geom.valid = false;
     next_mount_us = 0;
 }
 

@@ -65,6 +65,19 @@ static const meter_coord_vtable_t *s_coord_vt = NULL;
 static uint64_t s_reset_ts[KM_RESET_MAX_IN_WIN];
 static uint8_t  s_reset_count = 0;
 
+/* Remember per-port user rate (and short auto-resume across USB reset) so
+ * re-attaching after a reset never silently snaps the meter back to 10 SPS. */
+typedef struct {
+    uint8_t  valid;
+    uint8_t  hub_addr;
+    uint8_t  hub_port;
+    uint8_t  rate;
+    uint8_t  auto_resume;
+    uint8_t  want_pd;
+    uint64_t auto_resume_until_us;
+} km_saved_pref_t;
+static km_saved_pref_t s_saved_prefs[KM_MAX_DEVS];
+
 /* Shared static scratch buffers (single-threaded main loop -> keeps RAM lean) */
 static struct km_adc_sample s_adc_scratch[KM_MAX_ADC_SAMPLES];
 static uint8_t              s_shared_tx[KM_DIR_MAX * KM_RECORD_ENTRY + 16u];
@@ -98,6 +111,7 @@ static void dev_start_txn_setdata(km003c_dev_t *d, const uint8_t *pkt, uint16_t 
 static void dev_start_txn_drain(km003c_dev_t *d, uint8_t count);
 static void dev_start_txn_delay(km003c_dev_t *d, uint32_t ms);
 static void dev_advance_hs(km003c_dev_t *d, uint8_t prev_kind, int prev_ok, const struct km_raw_pkt *pkt);
+static void dev_start_op(km003c_dev_t *d);
 static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok, const struct km_raw_pkt *pkt);
 static void dev_enter_cooldown(km003c_dev_t *d, uint64_t now_us, const char *why);
 static void dev_register_coord(km003c_dev_t *d);
@@ -184,18 +198,74 @@ void km003c_notify_heartbeat(km003c_dev_t *d) {
     s_coord_vt->heartbeat(d->coord_id);
 }
 
+static km_saved_pref_t *saved_pref_find(uint8_t hub_addr, uint8_t hub_port, int create) {
+    km_saved_pref_t *free_slot = NULL;
+    for (int i = 0; i < KM_MAX_DEVS; i++) {
+        if (s_saved_prefs[i].valid &&
+            s_saved_prefs[i].hub_addr == hub_addr &&
+            s_saved_prefs[i].hub_port == hub_port) {
+            return &s_saved_prefs[i];
+        }
+        if (!s_saved_prefs[i].valid && !free_slot) {
+            free_slot = &s_saved_prefs[i];
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    km_saved_pref_t *dst = free_slot ? free_slot : &s_saved_prefs[0];
+    memset(dst, 0, sizeof(*dst));
+    dst->valid = 1;
+    dst->hub_addr = hub_addr;
+    dst->hub_port = hub_port;
+    dst->rate = KM_RATE_10;
+    return dst;
+}
+
+static void saved_pref_save(const km003c_dev_t *d, int arm_auto_resume, uint64_t now_us) {
+    if (!d) {
+        return;
+    }
+    km_saved_pref_t *p = saved_pref_find(d->hub_addr, d->hub_port, 1);
+    if (!p) {
+        return;
+    }
+    p->rate = d->rate;
+    p->want_pd = d->want_pd;
+    if (arm_auto_resume && d->want_streaming) {
+        p->auto_resume = 1;
+        p->auto_resume_until_us = now_us + 15000000ull;
+    } else if (!d->want_streaming) {
+        p->auto_resume = 0;
+        p->auto_resume_until_us = 0;
+    }
+}
+
+static void dev_queue_op(km003c_dev_t *d, uint8_t op, uint8_t arg) {
+    d->op = op;
+    d->op_arg = arg;
+    if (d->txn_for_op && d->txn_kind != KM_TXN_NONE) {
+        /* An op USB transfer is already in flight; let it finish cleanly so
+         * txn_finish() restarts the newly queued op from op_step = 0. */
+        d->op_restart = 1;
+    } else {
+        d->op_step = 0;
+        d->op_retries = 0;
+        d->op_restart = 0;
+    }
+}
+
 void km003c_set_pd_wanted(km003c_dev_t *d, int on) {
     if (!d) {
         return;
     }
     d->want_pd = on ? 1u : 0u;
+    saved_pref_save(d, 0, pex_us());
     if (d->st == KM_ST_READY && d->op == KM_OP_NONE && !km003c_dfu_is_active_for(d)) {
         if (on && !d->pd_on) {
-            d->op = KM_OP_PD_ON;
-            d->op_step = 0;
+            dev_queue_op(d, KM_OP_PD_ON, 0u);
         } else if (!on && d->pd_on) {
-            d->op = KM_OP_PD_OFF;
-            d->op_step = 0;
+            dev_queue_op(d, KM_OP_PD_OFF, 0u);
         }
     }
 }
@@ -210,6 +280,8 @@ void km003c_quiesce_for_dfu(km003c_dev_t *d) {
     d->pd_on = 0;
     d->op = KM_OP_NONE;
     d->op_step = 0;
+    d->op_restart = 0;
+    d->txn_for_op = 0;
     if (d->txn_kind != KM_TXN_NONE) {
         if (d->ep_in) {
             pex_usb_cancel(d->handle, d->ep_in, km_make_tag(TAG_KIND_IN, d->slot, d->txn_gen));
@@ -495,6 +567,7 @@ static int try_usb_reset(km003c_dev_t *d, uint64_t now_us, const char *why) {
         return 0;
     }
     s_reset_ts[s_reset_count++] = now_us;
+    saved_pref_save(d, 1, now_us);
     pex_log(PEX_LOG_WARN, "slot=%u resetting USB device: %s", (unsigned)d->slot, why);
     pex_usb_reset_device(d->handle);
     return 1;
@@ -676,8 +749,10 @@ static int buf_is_blank_flash(const uint8_t *b, size_t n) {
 
 static void txn_finish(km003c_dev_t *d, int ok, const struct km_raw_pkt *pkt) {
     uint8_t kind = d->txn_kind;
+    uint8_t was_for_op = d->txn_for_op;
     d->txn_kind = KM_TXN_NONE;
     d->txn_phase = KM_PH_IDLE;
+    d->txn_for_op = 0;
 
     if (d->st == KM_ST_HS) {
         dev_advance_hs(d, kind, ok, pkt);
@@ -714,9 +789,20 @@ static void txn_finish(km003c_dev_t *d, int ok, const struct km_raw_pkt *pkt) {
         return;
     }
 
-    /* Check if this completed a queued high-level op */
-    if (d->op != KM_OP_NONE) {
-        dev_advance_op(d, kind, ok, pkt);
+    /* Check if this completed a queued high-level op transaction */
+    if (was_for_op) {
+        if (d->op_restart) {
+            d->op_restart = 0;
+            d->op_step = 0;
+            d->op_retries = 0;
+            if (d->op != KM_OP_NONE && !km003c_dfu_is_active_for(d)) {
+                dev_start_op(d);
+            }
+            return;
+        }
+        if (d->op != KM_OP_NONE) {
+            dev_advance_op(d, kind, ok, pkt);
+        }
         return;
     }
 
@@ -733,9 +819,17 @@ static void txn_finish(km003c_dev_t *d, int ok, const struct km_raw_pkt *pkt) {
             uint16_t attr = (uint16_t)(KM_ATTR_ADCQUEUE | (d->pd_on ? KM_ATTR_PDPACKET : 0u));
             d->last_poll_us = now_us;
             dev_start_txn_getdata(d, attr);
+            return;
         }
     } else if (kind == KM_TXN_CTRL && ok) {
         d->last_keepalive_us = pex_us();
+    }
+
+    /* If a control op was queued while this background transfer was in flight,
+     * launch it immediately now that the wire is idle. */
+    if (d->op != KM_OP_NONE && d->txn_kind == KM_TXN_NONE && !km003c_dfu_is_active_for(d)) {
+        d->op_restart = 0;
+        dev_start_op(d);
     }
 }
 
@@ -1228,19 +1322,24 @@ static void dev_start_op(km003c_dev_t *d) {
     case KM_OP_START:
         if (d->op_step == 0u) {
             d->op_step = 1u;
+            d->txn_for_op = 1;
             dev_start_txn_ctrl(d, KM_PKT_STOP_GRAPH, 0u, 1);
         } else if (d->op_step == 1u) {
             d->op_step = 2u;
+            d->txn_for_op = 1;
             dev_start_txn_drain(d, 2u);
         } else if (d->op_step == 2u) {
             d->op_step = 3u;
+            d->txn_for_op = 1;
             dev_start_txn_ctrl(d, KM_PKT_START_GRAPH, (uint16_t)d->rate, 1);
         } else if (d->op_step == 4u) {
             /* Retry after 150 ms pause or re-auth */
             d->op_step = 3u;
+            d->txn_for_op = 1;
             dev_start_txn_ctrl(d, KM_PKT_START_GRAPH, (uint16_t)d->rate, 1);
         } else if (d->op_step == 5u) {
             d->op_step = 4u;
+            d->txn_for_op = 1;
             dev_start_txn_auth(d);
         }
         break;
@@ -1248,27 +1347,33 @@ static void dev_start_op(km003c_dev_t *d) {
     case KM_OP_STOP:
         if (d->op_step == 0u) {
             d->op_step = 1u;
+            d->txn_for_op = 1;
             dev_start_txn_ctrl(d, KM_PKT_STOP_GRAPH, 0u, 1);
         } else {
             d->op_step = 2u;
+            d->txn_for_op = 1;
             dev_start_txn_drain(d, 2u);
         }
         break;
 
     case KM_OP_PD_ON:
+        d->txn_for_op = 1;
         dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 0u, 1);
         break;
 
     case KM_OP_PD_OFF:
+        d->txn_for_op = 1;
         dev_start_txn_ctrl(d, KM_PKT_DISABLE_PD, 0u, 1);
         break;
 
     case KM_OP_REBOOT:
+        d->txn_for_op = 1;
         dev_start_txn_ctrl(d, KM_PKT_RESET, 0u, 0);
         break;
 
     case KM_OP_OFFLINE_LIST:
         d->dir.refreshing = 1;
+        d->txn_for_op = 1;
         dev_start_txn_getdata(d, KM_ATTR_LOGMETADATA);
         break;
 
@@ -1300,12 +1405,14 @@ static void dev_start_op(km003c_dev_t *d) {
                 return;
             }
             d->op_step = 1u;
+            d->txn_for_op = 1;
             dev_start_txn_setdata(d, s_shared_tx, (uint16_t)pkt_len);
         } else {
             /* Refresh directory after delete */
             d->op = KM_OP_OFFLINE_LIST;
             d->op_step = 0;
             d->dir.refreshing = 1;
+            d->txn_for_op = 1;
             dev_start_txn_getdata(d, KM_ATTR_LOGMETADATA);
         }
         break;
@@ -1318,6 +1425,7 @@ static void dev_start_op(km003c_dev_t *d) {
             d->op_retries = 0;
             dev_start_op(d);
         } else {
+            d->txn_for_op = 1;
             dev_start_txn_ctrl(d, KM_PKT_CONNECT, 0u, 1);
         }
         break;
@@ -1353,7 +1461,6 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
                 d->sample_seq = 0u;
                 d->stream_start_us = now_us;
                 d->last_adc_rx_us = now_us;
-                d->silent_restarts = 0;
                 d->op = KM_OP_NONE;
                 d->op_step = 0;
                 km003c_notify_state(d);
@@ -1366,11 +1473,13 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
             d->op_retries++;
             if (d->op_retries == 1u) {
                 d->op_step = 4u;
+                d->txn_for_op = 1;
                 dev_start_txn_delay(d, 150u);
                 return;
             }
             if (d->op_retries == 2u && d->have_hwid) {
                 d->op_step = 5u;
+                d->txn_for_op = 1;
                 dev_start_txn_delay(d, 150u);
                 return;
             }
@@ -1440,6 +1549,7 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
             /* Some firmware builds need one retry on empty LOGMETADATA */
             if (!d->dir_empty_retried) {
                 d->dir_empty_retried = 1;
+                d->txn_for_op = 1;
                 dev_start_txn_getdata(d, KM_ATTR_LOGMETADATA);
                 return;
             }
@@ -1545,6 +1655,19 @@ static void handle_attach(uint32_t dev_handle) {
     d->idx_prod = info.idx_prod;
     d->rate = KM_RATE_10;
     d->bound_us = pex_us();
+    {
+        km_saved_pref_t *pref = saved_pref_find(d->hub_addr, d->hub_port, 0);
+        if (pref) {
+            if (pref->rate <= KM_RATE_1000) {
+                d->rate = pref->rate;
+            }
+            if (pref->auto_resume && d->bound_us <= pref->auto_resume_until_us) {
+                d->want_streaming = 1;
+                d->want_pd = pref->want_pd;
+            }
+            pref->auto_resume = 0;
+        }
+    }
     d->last_valid_reply_us = d->bound_us;
     d->last_keepalive_us = d->bound_us;
     km003c_trigger_reset(d);
@@ -1599,6 +1722,15 @@ static void handle_detach(uint32_t dev_handle) {
         d->cdc_claimed = 0;
     }
     pex_usb_release_interface(d->handle, d->vend_itf);
+
+    /* Preserve user's selected rate across USB resets / detach-reattach cycles */
+    if (!d->is_boot && d->rate <= KM_RATE_1000) {
+        km_saved_pref_t *pref = saved_pref_find(d->hub_addr, d->hub_port, 1);
+        if (pref) {
+            pref->rate = d->rate;
+            pref->want_pd = d->want_pd;
+        }
+    }
 
     uint8_t reason = d->is_boot ? METER_DETACH_BOOTLOADER : METER_DETACH_UNPLUG;
     dev_unregister_coord(d, reason);
@@ -1698,8 +1830,7 @@ static int cmd_offline_list(km003c_dev_t *d, const char *params_json,
     }
     if ((!d->dir.valid || want_refresh) && !d->dir.refreshing &&
         d->st == KM_ST_READY && d->op == KM_OP_NONE && !km003c_dfu_is_active_for(d)) {
-        d->op = KM_OP_OFFLINE_LIST;
-        d->op_step = 0;
+        dev_queue_op(d, KM_OP_OFFLINE_LIST, 0u);
         d->dir.refreshing = 1;
     }
 
@@ -1743,8 +1874,7 @@ static int cmd_offline_read(km003c_dev_t *d, uint32_t arg0, const char *params_j
     }
     if (!d->dir.valid) {
         if (!d->dir.refreshing && d->op == KM_OP_NONE) {
-            d->op = KM_OP_OFFLINE_LIST;
-            d->op_step = 0;
+            dev_queue_op(d, KM_OP_OFFLINE_LIST, 0u);
             d->dir.refreshing = 1;
         }
         pex_jw_t w;
@@ -1892,9 +2022,7 @@ static int cmd_offline_del(km003c_dev_t *d, uint32_t arg0, const char *params_js
     if (id_v < 0 || id_v >= (int64_t)d->dir.count) {
         return km003c_write_err_json(out_json, out_cap, "invalid recording id");
     }
-    d->op = KM_OP_OFFLINE_DEL;
-    d->op_step = 0;
-    d->op_arg = (uint8_t)id_v;
+    dev_queue_op(d, KM_OP_OFFLINE_DEL, (uint8_t)id_v);
     return km003c_write_ok_json(out_json, out_cap);
 }
 
@@ -1937,19 +2065,21 @@ static int meter_ctrl_dispatch(void *ctx, uint32_t dev_id, uint32_t cmd,
         }
         d->rate = (uint8_t)r;
         d->want_streaming = 1;
+        d->silent_restarts = 0;
+        saved_pref_save(d, 0, pex_us());
         if (!km003c_dfu_is_active_for(d)) {
-            d->op = KM_OP_START;
-            d->op_step = 0;
-            d->op_retries = 0;
+            dev_queue_op(d, KM_OP_START, 0u);
         }
+        km003c_notify_state(d);
         return km003c_write_ok_json(out_json, out_cap);
     }
 
     case METER_CMD_STOP:
         d->want_streaming = 0;
+        d->silent_restarts = 0;
+        saved_pref_save(d, 0, pex_us());
         if (!km003c_dfu_is_active_for(d)) {
-            d->op = KM_OP_STOP;
-            d->op_step = 0;
+            dev_queue_op(d, KM_OP_STOP, 0u);
         }
         return km003c_write_ok_json(out_json, out_cap);
 
@@ -1966,13 +2096,12 @@ static int meter_ctrl_dispatch(void *ctx, uint32_t dev_id, uint32_t cmd,
             return km003c_write_err_json(out_json, out_cap, "unsupported sps (2/10/50/1000)");
         }
         d->rate = (uint8_t)r;
-        if (d->streaming && !km003c_dfu_is_active_for(d)) {
-            d->op = KM_OP_START;
-            d->op_step = 0;
-            d->op_retries = 0;
-        } else {
-            km003c_notify_state(d);
+        d->silent_restarts = 0;
+        saved_pref_save(d, 0, pex_us());
+        if ((d->streaming || d->want_streaming) && !km003c_dfu_is_active_for(d)) {
+            dev_queue_op(d, KM_OP_START, 0u);
         }
+        km003c_notify_state(d);
         return km003c_write_ok_json(out_json, out_cap);
     }
 
@@ -2000,8 +2129,8 @@ static int meter_ctrl_dispatch(void *ctx, uint32_t dev_id, uint32_t cmd,
     case METER_CMD_REBOOT:
         d->want_streaming = 0;
         d->streaming = 0;
-        d->op = KM_OP_REBOOT;
-        d->op_step = 0;
+        saved_pref_save(d, 0, pex_us());
+        dev_queue_op(d, KM_OP_REBOOT, 0u);
         return km003c_write_ok_json(out_json, out_cap);
 
     case METER_CMD_OFFLINE_LIST:
@@ -2241,6 +2370,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     case PEX_INIT:
         memset(s_devs, 0, sizeof(s_devs));
         memset(&s_dl, 0, sizeof(s_dl));
+        memset(s_saved_prefs, 0, sizeof(s_saved_prefs));
         s_prng_state ^= (uint32_t)pex_us() ^ 0x5FC90063u;
         km003c_dfu_init();
         pex_bus_op("km003c.dfu_status", op_km003c_dfu_status, NULL);

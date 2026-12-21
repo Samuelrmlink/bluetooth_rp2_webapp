@@ -5,8 +5,12 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include "autoconf.h"
 #include "api/api.h"
 #include "api/ops.h"
+#if CONFIG_RADIO_ESP_C6
+#include "net/esp_c6_spi.h"
+#endif
 #include "net/http.h"
 #include "net/ws_link.h"
 #include "ota/ota_slot.h"
@@ -121,12 +125,20 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
              "\"boot_type\":%u,\"buy_pending\":%s,\"bought\":%s,\"test_armed\":%s,"
              "\"upload\":{\"active\":%s,\"off\":%lu,\"len\":%lu},"
              "\"other_image_check\":%d,\"other_matches_signed\":%s,"
-             "\"other_file_sha256\":\"%s\",\"smp_port\":1337}",
+             "\"other_file_sha256\":\"%s\",\"smp_port\":1337"
+#if CONFIG_RADIO_ESP_C6
+             ",\"c6_ok\":%s"
+#endif
+             "}",
              me, me < 0 ? '-' : "AB"[me], me == 1 ? vb : va, me == 1 ? va : vb,
              ota_boot_type(), ota_buy_pending() ? "true" : "false", ota_bought() ? "true" : "false",
              img_mgmt_test_armed() ? "true" : "false", up ? "true" : "false",
              (unsigned long)off, (unsigned long)len, chk,
-             chk == 0 ? "true" : "false", other_sha);
+             chk == 0 ? "true" : "false", other_sha
+#if CONFIG_RADIO_ESP_C6
+             , esp_c6_spi_is_healthy() ? "true" : "false"
+#endif
+             );
     api_reply_ok(reply, ctx, id, buf);
 }
 

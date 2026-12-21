@@ -107,8 +107,9 @@ export class UsbMeterReadoutWindow {
 
     this._rateSel.addEventListener('change', async () => {
       const m = this._activeMeter();
-      if (!m || !m.desc.streaming) return;
-      const sps = Number(this._rateSel.value) || 10;
+      if (!m || m.desc.isBootloader) return;
+      const sps = Number(this._rateSel.value);
+      if (!Number.isFinite(sps) || sps <= 0) return;
       try {
         await this.store.control(m.devId, 'set_rate', { sps });
         this.store.refreshAll();
@@ -124,7 +125,8 @@ export class UsbMeterReadoutWindow {
         if (m.desc.streaming) {
           await this.store.control(m.devId, 'stop');
         } else {
-          const sps = Number(this._rateSel.value) || m.desc.sps || 10;
+          const selSps = Number(this._rateSel.value);
+          const sps = (Number.isFinite(selSps) && selSps > 0) ? selSps : (m.desc.sps || 10);
           await this.store.control(m.devId, 'start', { sps });
         }
         this.store.refreshAll();
@@ -223,16 +225,20 @@ export class UsbMeterReadoutWindow {
 
     if (usable) {
       const rates = m.desc.rates?.length ? m.desc.rates : [2, 10, 50, 1000];
-      const curRates = [...this._rateSel.options].map((o) => Number(o.value));
-      if (curRates.length !== rates.length || curRates.some((v, i) => v !== rates[i])) {
-        this._rateSel.replaceChildren(...rates.map((r) => {
-          const o = document.createElement('option');
-          o.value = String(r);
-          o.textContent = `${r} SPS`;
-          return o;
-        }));
+      const rateFocused = typeof document !== 'undefined' && document.activeElement === this._rateSel;
+      if (!rateFocused) {
+        const curRates = [...this._rateSel.options].map((o) => Number(o.value));
+        if (curRates.length !== rates.length || curRates.some((v, i) => v !== rates[i])) {
+          this._rateSel.replaceChildren(...rates.map((r) => {
+            const o = document.createElement('option');
+            o.value = String(r);
+            o.textContent = `${r} SPS`;
+            return o;
+          }));
+        }
+        const wantRate = String(m.desc.sps || rates[0]);
+        if (this._rateSel.value !== wantRate) this._rateSel.value = wantRate;
       }
-      this._rateSel.value = String(m.desc.sps || rates[0]);
       this._toggleBtn.disabled = this._busy;
       this._toggleBtn.textContent = m.desc.streaming ? 'Stop' : 'Start';
     }

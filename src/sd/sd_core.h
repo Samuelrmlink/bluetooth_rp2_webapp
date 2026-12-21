@@ -9,14 +9,16 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include "sd/sd_store.h"
 
 struct sd_pub {
-    bool        present;
-    int         media;          /* enum ls_media */
-    const char *fs;             /* "fat32", ...; "-" */
-    uint64_t    total_bytes, free_bytes;
-    bool        formatting;
-    uint32_t    errors;         /* mount/IO failures since boot */
+    bool              present;
+    int               media;          /* enum ls_media */
+    const char       *fs;             /* "fat32", ...; "-" */
+    uint64_t          total_bytes, free_bytes;
+    struct ls_fs_geom geom;
+    bool              formatting;
+    uint32_t          errors;         /* mount/IO failures since boot */
 };
 
 void sd_init(void);

@@ -48,6 +48,18 @@ enum ls_media ls_media(void);
 /* "fat12/fat16/fat32/exfat", "-" when not mounted */
 const char *ls_fs_name(void);
 
+/* Mounted FatFs filesystem geometry (false when not mounted). */
+struct ls_fs_geom {
+    bool     valid;
+    uint16_t sector_bytes;
+    uint32_t sectors_per_cluster;
+    uint32_t cluster_bytes;
+    uint32_t clusters;
+    uint32_t fat_sectors;
+    uint8_t  n_fats;
+};
+bool ls_fs_geom(struct ls_fs_geom *out);
+
 ls_file *ls_open(const char *path, int mode);
 int ls_close(ls_file *f);
 int ls_read(ls_file *f, void *buf, uint32_t len);       /* bytes read, 0 at EOF */

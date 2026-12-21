@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { GIB, defaultFs, defaultCluster, alignSectors, derive, fmtBytes, fmtCluster, CLUSTERS } from '../../js/settings/sd-format.js';
+import { sdRows } from '../../js/settings/sdcard.js';
+import { createWsFsBackend } from '../../js/fs.js';
 
 const CARD_64 = 62_537_072_640; // the bench card's CSD size
 const CARD_32 = 31_914_983_424;
@@ -63,4 +65,53 @@ test('formatting of sizes', () => {
   assert.equal(fmtBytes(512), '512 B');
   assert.equal(fmtCluster(131072), '128 KB');
   assert.equal(fmtCluster(1048576), '1 MB');
+});
+
+test('sdRows displays mounted filesystem format, cluster size, sectors/cluster, and FAT geometry', () => {
+  const rows = Object.fromEntries(sdRows({
+    state: 'ok',
+    mounted: true,
+    fs: 'fat32',
+    total: 31e9,
+    free: 30e9,
+    card: { type: 'SDHC', bytes: 31e9 },
+    geom: {
+      sector_bytes: 512,
+      sectors_per_cluster: 64,
+      cluster_bytes: 32768,
+      clusters: 973568,
+      fat_sectors: 7608,
+      n_fats: 2,
+    },
+    bus: { type: 'spi', width: 1, clock_khz: 25000 },
+  }));
+  assert.equal(rows.Filesystem, 'FAT32');
+  assert.match(rows.Cluster, /32 KB.*64 sectors\/cluster.*512 B\/sector/);
+  assert.match(rows.Geometry, /973,568 clusters.*FAT.*× 2/);
+  assert.equal(rows.Bus, 'SPI 1-bit · 25.0 MHz');
+});
+
+test('createWsFsBackend routes sdStatus, sdFormat, and sdBench over JSON-RPC', async () => {
+  const calls = [];
+  const fakeWs = {
+    async call(op, params) {
+      calls.push([op, params]);
+      if (op === 'sd.status') return { ok: true, state: 'ok', mounted: true, fs: 'fat32', geom: { cluster_bytes: 32768 } };
+      return { ok: true };
+    },
+  };
+  const be = createWsFsBackend(fakeWs, { transport: 'ble' });
+  const st = await be.sdStatus();
+  assert.equal(st.ok, true);
+  assert.equal(st.fs, 'fat32');
+  assert.equal(st.geom.cluster_bytes, 32768);
+  const fm = await be.sdFormat('fat32', 32768);
+  assert.equal(fm.ok, true);
+  const bm = await be.sdBench(10);
+  assert.equal(bm.ok, true);
+  assert.deepEqual(calls, [
+    ['sd.status', {}],
+    ['sd.format', { fs: 'fat32', cluster: 32768 }],
+    ['sd.bench', { mb: 10 }],
+  ]);
 });

@@ -123,6 +123,11 @@ export class UsbMeterHubWindow {
             <div class="um-row um-sd-active-row">
               <span class="um-sd-active dim">SD Logger: idle</span>
               <span class="um-spacer"></span>
+              <button type="button" class="pane-btn um-sd-rec-start" title="Start or resume SD recording">● Record</button>
+              <button type="button" class="pane-btn um-sd-rec-pause" title="Pause SD recording (keeps same session)">Pause</button>
+              <button type="button" class="pane-btn um-sd-rec-stop" title="Stop and finalize current SD session">Stop Rec</button>
+            </div>
+            <div class="um-row um-sd-cfg-row">
               <label><input type="checkbox" class="um-sd-autolog"> Auto-log SD</label>
               <label>Max (MB) <input type="number" class="um-sd-quota" value="100" min="1" max="32000" style="width:68px"></label>
               <label>Keep free (%) <input type="number" class="um-sd-minfree" value="5" min="1" max="50" style="width:52px"></label>
@@ -176,6 +181,9 @@ export class UsbMeterHubWindow {
     this._recMin = q('.um-rec-min');
 
     this._sdActive = q('.um-sd-active');
+    this._sdRecStart = q('.um-sd-rec-start');
+    this._sdRecPause = q('.um-sd-rec-pause');
+    this._sdRecStop = q('.um-sd-rec-stop');
     this._sdAutoLog = q('.um-sd-autolog');
     this._sdQuota = q('.um-sd-quota');
     this._sdMinFree = q('.um-sd-minfree');
@@ -224,11 +232,19 @@ export class UsbMeterHubWindow {
     });
 
     q('.um-reset-wh').addEventListener('click', () => this._meterCmd('energy_reset'));
-    this._startBtn.addEventListener('click', () => this._meterCmd('start', { sps: Number(this._rateSel.value) || 10 }));
+    this._startBtn.addEventListener('click', () => {
+      const src = this._activeMeter();
+      const selSps = Number(this._rateSel.value);
+      const sps = (Number.isFinite(selSps) && selSps > 0) ? selSps : (src?.desc?.sps || 10);
+      this._meterCmd('start', { sps });
+    });
     this._stopBtn.addEventListener('click', () => this._meterCmd('stop'));
     this._rateSel.addEventListener('change', () => {
       const src = this._activeMeter();
-      if (src?.desc.streaming) this._meterCmd('set_rate', { sps: Number(this._rateSel.value) || 10 });
+      if (!src || src.desc.isBootloader) return;
+      const sps = Number(this._rateSel.value);
+      if (!Number.isFinite(sps) || sps <= 0) return;
+      this._meterCmd('set_rate', { sps });
     });
     this._pdCb.addEventListener('change', () => this._meterCmd('pd_enable', { enable: this._pdCb.checked }));
     this._usbResetBtn.addEventListener('click', () => this._meterCmd('usb_reset'));
@@ -279,7 +295,22 @@ export class UsbMeterHubWindow {
       if (ok) this._recCmd('record_clear_all');
     });
 
-    // SD Log config & scan
+    // SD Log recording start/pause/resume/stop, config & scan
+    const doRecAct = async (action) => {
+      const m = this._activeMeter();
+      if (!m) return;
+      try {
+        await this.store.logControl(m.devId, action);
+        toast(`SD recording: ${action}`);
+      } catch (e) { toast(`SD recording failed: ${e.message}`); }
+    };
+    this._sdRecStart.addEventListener('click', () => {
+      const m = this._activeMeter();
+      doRecAct(m?.desc.recState === 'paused' ? 'resume' : 'start');
+    });
+    this._sdRecPause.addEventListener('click', () => doRecAct('pause'));
+    this._sdRecStop.addEventListener('click', () => doRecAct('stop'));
+
     q('.um-sd-cfg-apply').addEventListener('click', async () => {
       try {
         const maxMb = Number(this._sdQuota.value) || 100;
@@ -580,16 +611,20 @@ export class UsbMeterHubWindow {
     this._rebootBtn.hidden = !hasMeter || !m.desc.caps.reboot;
     if (m) {
       const rates = m.desc.rates.length ? m.desc.rates : [2, 10, 50, 1000];
-      const curRates = [...this._rateSel.options].map((o) => Number(o.value));
-      if (curRates.length !== rates.length || curRates.some((v, i) => v !== rates[i])) {
-        this._rateSel.replaceChildren(...rates.map((r) => {
-          const o = document.createElement('option');
-          o.value = String(r);
-          o.textContent = `${r} SPS`;
-          return o;
-        }));
+      const rateFocused = typeof document !== 'undefined' && document.activeElement === this._rateSel;
+      if (!rateFocused) {
+        const curRates = [...this._rateSel.options].map((o) => Number(o.value));
+        if (curRates.length !== rates.length || curRates.some((v, i) => v !== rates[i])) {
+          this._rateSel.replaceChildren(...rates.map((r) => {
+            const o = document.createElement('option');
+            o.value = String(r);
+            o.textContent = `${r} SPS`;
+            return o;
+          }));
+        }
+        const wantRate = String(m.desc.sps || rates[0]);
+        if (this._rateSel.value !== wantRate) this._rateSel.value = wantRate;
       }
-      this._rateSel.value = String(m.desc.sps || rates[0]);
     }
 
     // KM001 5-ch recorder section
@@ -626,7 +661,15 @@ export class UsbMeterHubWindow {
 
   _paintSdLogs() {
     const sd = this.store.sdInfo;
-    this._sdActive.textContent = `SD: ${sd.state || 'none'} · ${fmtBytes(sd.used_bytes)} used / ${fmtBytes(sd.free_bytes)} free · ${sd.sessions || 0} sessions`;
+    const m = this._activeMeter();
+    const rs = m?.desc.recState || sd.rec_state || 'stopped';
+    const rsLbl = rs === 'recording' ? 'REC' : rs === 'paused' ? 'PAUSED' : 'STOPPED';
+    this._sdActive.textContent = `SD (${sd.state || 'none'}) · ${rsLbl} · ${fmtBytes(sd.used_bytes)} used / ${fmtBytes(sd.free_bytes)} free · ${sd.sessions || 0} sessions`;
+    const hasMeter = !!m && !m.desc.isBootloader;
+    this._sdRecStart.disabled = !hasMeter || rs === 'recording';
+    this._sdRecStart.textContent = rs === 'paused' ? '▶ Resume' : '● Record';
+    this._sdRecPause.disabled = !hasMeter || rs !== 'recording';
+    this._sdRecStop.disabled = !hasMeter || rs === 'stopped';
     this._sdAutoLog.checked = !!sd.auto_log;
     if (document.activeElement !== this._sdQuota && (sd.max_mb || sd.quota_mb)) {
       this._sdQuota.value = String(sd.max_mb || sd.quota_mb);

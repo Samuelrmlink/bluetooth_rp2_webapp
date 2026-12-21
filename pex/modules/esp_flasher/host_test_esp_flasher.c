@@ -157,6 +157,8 @@ static int g_c6_quiesced = 0;
 static int g_c6_quiesce_calls = 0;
 static int g_c6_health_calls = 0;
 static int g_c6_health_ok_after = 0; /* >0: ok on call >= N; -1: always fail */
+static int g_c6_crash_loop = 0;      /* >0: regress uptime_ms every N ok polls */
+static uint32_t g_c6_boot_ms = 0u;
 
 static void bus_reset(void) {
     memset(g_ops, 0, sizeof(g_ops));
@@ -166,6 +168,8 @@ static void bus_reset(void) {
     g_c6_quiesce_calls = 0;
     g_c6_health_calls = 0;
     g_c6_health_ok_after = 1;
+    g_c6_crash_loop = 0;
+    g_c6_boot_ms = g_now_ms;
 }
 
 int pex_bus_op(const char *name, pex_op_fn fn, void *arg) {
@@ -229,9 +233,17 @@ int pex_bus_call(const char *op, const char *params_json, char *reply, size_t ca
     if (strcmp(op, "c6.health") == 0) {
         g_c6_health_calls++;
         int ok = (g_c6_health_ok_after > 0 && g_c6_health_calls >= g_c6_health_ok_after);
-        return snprintf(reply, cap, "{\"ok\":%s,\"spi\":%s,\"wifi\":%s,\"ble\":%s}",
+        uint32_t up = (g_now_ms >= g_c6_boot_ms) ? (g_now_ms - g_c6_boot_ms) : 0u;
+        if (ok && g_c6_crash_loop > 0 && (g_c6_health_calls % g_c6_crash_loop) == 0) {
+            /* Simulate a C6 reboot / watchdog crash loop */
+            g_c6_boot_ms = g_now_ms;
+            up = 50u;
+        }
+        return snprintf(reply, cap,
+                        "{\"ok\":%s,\"wifi_up\":%s,\"ble_up\":%s,\"hci_ok\":%s,\"uptime_ms\":%u}",
                         ok ? "true" : "false", ok ? "true" : "false",
-                        ok ? "true" : "false", ok ? "true" : "false");
+                        ok ? "true" : "false", ok ? "true" : "false",
+                        (unsigned)up);
     }
     return PEX_ENOENT;
 }
@@ -1043,10 +1055,10 @@ static void test_happy_path_autonomous_update(void) {
 
     esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
     check(pex_main(NULL, PEX_INIT, NULL) == PEX_OK, "PEX_INIT ok");
-    check(pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":50,\"health_timeout_ms\":4000}") == PEX_OK,
+    check(pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":50,\"health_timeout_ms\":7000,\"auto_stop\":false}") == PEX_OK,
           "PEX_APP_RUN ok");
 
-    pump_ms(6000u);
+    pump_ms(9000u);
 
     check(memcmp(g_rom.flash, fw_v2, sizeof(fw_v2)) == 0, "ESP32-C6 flash matches update.bin byte-for-byte");
     check(g_rom.last_flash_baud == 921600u, "flashed at 921600 baud");
@@ -1055,7 +1067,7 @@ static void test_happy_path_autonomous_update(void) {
     check(!g_rom.is_open, "PIO UART released after flash");
     check(!g_rom.seen_quiesce_violation, "c6.quiesce held before claiming UART");
     check(!g_c6_quiesced && g_c6_quiesce_calls >= 2, "c6.quiesce acquired and released");
-    check(g_c6_health_calls >= 3, "c6.health polled until ok:true");
+    check(g_c6_health_calls >= 7, "c6.health polled across 3 s stability soak");
 
     const mock_file_t *prev = mock_fs_get("sd:/fw/c6/prev.bin");
     const mock_file_t *act  = mock_fs_get("sd:/fw/c6/active.bin");
@@ -1178,7 +1190,7 @@ static void test_boot_recovery_testing_state(void) {
 
     esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
     pex_main(NULL, PEX_INIT, NULL);
-    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":2000}");
+    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":2000,\"auto_stop\":false}");
 
     pump_ms(4000u);
 
@@ -1227,7 +1239,7 @@ static void test_md5_mismatch_baud_fallback_defl_rpcs(void) {
 
     esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
     pex_main(NULL, PEX_INIT, NULL);
-    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":2000}");
+    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":2000,\"auto_stop\":false}");
 
     pump_ms(8000u);
 
@@ -1295,12 +1307,85 @@ static void test_md5_mismatch_baud_fallback_defl_rpcs(void) {
     pex_main(NULL, PEX_APP_STOP, NULL);
 }
 
+/* ============================================================================
+ * Test 6: Boot Recovery from "flashing" & Crash-Loop Soak Rejection -> Rollback
+ * ==========================================================================*/
+static void test_boot_recovery_flashing_and_crash_loop_soak(void) {
+    printf("[Test 6] Interrupted 'flashing' boot recovery & crash-loop soak rejection...\n");
+
+    /* 6a. Power cut mid-flash (state.json == "flashing") triggers rollback */
+    mock_fs_reset();
+    bus_reset();
+    rom_reset();
+    memset(g_tasks, 0, sizeof(g_tasks));
+
+    uint8_t fw_good[2048], fw_half[2048];
+    fill_pattern(fw_good, sizeof(fw_good), 0x5Au);
+    fill_pattern(fw_half, sizeof(fw_half), 0xE1u);
+    char md5_good[33];
+    compute_md5_hex(fw_good, sizeof(fw_good), md5_good);
+
+    memcpy(g_rom.flash, fw_half, sizeof(fw_half));
+    mock_fs_put("sd:/fw/c6/prev.bin", fw_good, sizeof(fw_good));
+    mock_fs_put("sd:/fw/c6/update.bin", fw_half, sizeof(fw_half));
+    char st_json[256];
+    snprintf(st_json, sizeof(st_json),
+             "{\"state\":\"flashing\",\"active_md5\":\"%s\",\"prev_md5\":\"%s\","
+             "\"pending_md5\":\"\",\"offset\":0,\"baud\":921600,\"attempts\":1}",
+             md5_good, md5_good);
+    mock_fs_put("sd:/fw/c6/state.json", st_json, (uint32_t)strlen(st_json));
+
+    esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":4000,\"auto_stop\":false}");
+    pump_ms(4000u);
+
+    check(memcmp(g_rom.flash, fw_good, sizeof(fw_good)) == 0,
+          "interrupted 'flashing' boot recovery reflashed prev.bin");
+    check(has_event("esp_flasher.event", "\"interrupted_flashing\""),
+          "emitted interrupted_flashing boot_recovery detail");
+    check(has_event("esp_flasher.event", "\"rolled_back\""),
+          "emitted rolled_back after interrupted flashing");
+    pex_main(NULL, PEX_APP_STOP, NULL);
+
+    /* 6b. C6 reports ok:true but crash-loops (uptime_ms resets every 3 polls) ->
+     * stability soak never reaches 3 s -> auto rollback on health_timeout. */
+    mock_fs_reset();
+    bus_reset();
+    rom_reset();
+    memset(g_tasks, 0, sizeof(g_tasks));
+
+    uint8_t fw_v1[2048], fw_flaky[2048];
+    fill_pattern(fw_v1, sizeof(fw_v1), 0x31u);
+    fill_pattern(fw_flaky, sizeof(fw_flaky), 0xF0u);
+    mock_fs_put("sd:/fw/c6/active.bin", fw_v1, sizeof(fw_v1));
+    mock_fs_put("sd:/fw/c6/update.bin", fw_flaky, sizeof(fw_flaky));
+    g_c6_health_ok_after = 1;
+    g_c6_crash_loop = 3; /* Reset C6 uptime every 3rd poll (~1.5 s < 3 s soak) */
+
+    esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":5000,\"auto_stop\":false}");
+    pump_ms(9000u);
+
+    check(memcmp(g_rom.flash, fw_v1, sizeof(fw_v1)) == 0,
+          "crash-looping C6 rejected by 3 s soak and rolled back to prev.bin");
+    check(mock_fs_get("sd:/fw/c6/failed.bin") != NULL,
+          "crash-looping update.bin moved to failed.bin");
+    check(!has_event("esp_flasher.event", "\"confirmed\""),
+          "crash-looping C6 was NOT confirmed");
+    check(has_event("esp_flasher.event", "\"rolled_back\""),
+          "crash-looping C6 emitted rolled_back");
+    pex_main(NULL, PEX_APP_STOP, NULL);
+}
+
 int main(void) {
     test_unit_slip_md5_pio();
     test_happy_path_autonomous_update();
     test_health_failure_auto_rollback();
     test_boot_recovery_testing_state();
     test_md5_mismatch_baud_fallback_defl_rpcs();
+    test_boot_recovery_flashing_and_crash_loop_soak();
 
     printf("\n=== esp_flasher host tests: %d checks, %d failures ===\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

@@ -26,6 +26,8 @@ export class UsbMeterGraphWindow {
           <select class="um-g-src" aria-label="Meter or capture"></select>
           <button type="button" class="pane-btn um-g-settings-btn" title="Graph channels &amp; axes (Alt+,)">Channels ▾</button>
           <button type="button" class="live-btn um-live-btn" aria-pressed="true">Live</button>
+          <button type="button" class="pane-btn um-g-rec-btn" title="Start / pause SD card recording">● Rec</button>
+          <button type="button" class="pane-btn um-g-rec-stop" title="Stop and save current SD session">■</button>
           <button type="button" class="pane-btn um-g-reset-wh" title="Reset meter energy counter">Reset Wh</button>
           <button type="button" class="pane-btn um-g-log-btn" title="Device logging, browser cache &amp; CSV export">Log</button>
           <span class="um-g-win-lbl dim">10s</span>
@@ -54,6 +56,8 @@ export class UsbMeterGraphWindow {
     this._chansEl = q('.um-g-chans');
     this._locksEl = q('.um-g-locks');
     this._liveBtn = q('.um-live-btn');
+    this._recBtn = q('.um-g-rec-btn');
+    this._recStopBtn = q('.um-g-rec-stop');
     this._resetWhBtn = q('.um-g-reset-wh');
     this._logBtn = q('.um-g-log-btn');
     this._slider = q('.um-g-slider');
@@ -105,6 +109,18 @@ export class UsbMeterGraphWindow {
       if (src && src.kind !== 'meter') return;
       this.chart.setLive(!this.chart.live);
       this._paintLiveBtn(this.chart.live);
+    });
+    this._recBtn.addEventListener('click', () => {
+      const src = this.store.getSource();
+      if (src?.kind !== 'meter' || src.desc.isBootloader) return;
+      const rs = src.desc.recState;
+      const act = rs === 'recording' ? 'pause' : (rs === 'paused' ? 'resume' : 'start');
+      this.store.logControl(src.devId, act).catch(() => {});
+    });
+    this._recStopBtn.addEventListener('click', () => {
+      const src = this.store.getSource();
+      if (src?.kind !== 'meter' || src.desc.isBootloader) return;
+      this.store.logControl(src.devId, 'stop').catch(() => {});
     });
     this._resetWhBtn.addEventListener('click', () => {
       const src = this.store.getSource();
@@ -210,10 +226,44 @@ export class UsbMeterGraphWindow {
         }
         this._paintLiveBtn(this.chart.live);
       }
+
+      // If we reconnected to an ongoing headless SD recording with history predating
+      // this browser tab, pull the visible tail from SD immediately so the graph
+      // shows recorded data right away (and panning left loads the rest).
+      if (cur.kind === 'meter' && this._visible && !cur.initialBackfillDone &&
+          cur.desc.logTStartUs > 0 && cur.desc.logTEndUs > cur.desc.logTStartUs &&
+          cur.ring.n < 20 && this.store.isSessionLogged(cur)) {
+        cur.initialBackfillDone = true;
+        const winUs = Math.max(10, WINDOW_OPTIONS[this._windowIdx] || 10) * 1e6;
+        const fromUs = Math.max(cur.desc.logTStartUs, cur.desc.logTEndUs - winUs);
+        this.store.queryBacklog(cur.devId, fromUs, cur.desc.logTEndUs, 400);
+      }
     }
 
+    this._paintRecBtns(cur);
     this._syncLease();
     this.chart.dirty = true;
+  }
+
+  _paintRecBtns(cur) {
+    const isMeter = cur?.kind === 'meter' && !cur.desc.isBootloader;
+    this._recBtn.hidden = !isMeter;
+    this._recStopBtn.hidden = !isMeter;
+    if (!isMeter) return;
+    const rs = cur.desc.recState || 'stopped';
+    if (rs === 'recording') {
+      this._recBtn.textContent = '⏸ Pause Rec';
+      this._recBtn.title = 'Recording to SD — click to pause';
+      this._recStopBtn.disabled = false;
+    } else if (rs === 'paused') {
+      this._recBtn.textContent = '▶ Resume Rec';
+      this._recBtn.title = 'SD recording paused — click to resume';
+      this._recStopBtn.disabled = false;
+    } else {
+      this._recBtn.textContent = '● Record SD';
+      this._recBtn.title = 'Start a new SD card recording session';
+      this._recStopBtn.disabled = true;
+    }
   }
 
   _syncLease() {

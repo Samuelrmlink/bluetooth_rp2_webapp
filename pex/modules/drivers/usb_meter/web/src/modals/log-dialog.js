@@ -56,6 +56,12 @@ export class LogDialog {
       <div class="pd-dlg-group">Device logging</div>
       <div class="um-log-status dim" data-el="dev-status">Checking SD card…</div>
       <div class="um-log-dev-form">
+        <div class="pd-dlg-actions">
+          <button type="button" class="pane-btn" data-el="rec-start">● Record</button>
+          <button type="button" class="pane-btn" data-el="rec-pause">Pause</button>
+          <button type="button" class="pane-btn" data-el="rec-stop">Stop</button>
+          <span class="dim" data-el="rec-msg"></span>
+        </div>
         <label class="pd-check"><input type="checkbox" data-el="dev-enabled"> <span>Auto-log every session to SD card</span></label>
         <div class="um-row">
           <label class="pd-field-row"><span>Max size</span><input type="number" data-el="dev-maxmb" min="1" max="32768" step="1" class="um-log-num"> <span class="dim">MB</span></label>
@@ -110,7 +116,7 @@ export class LogDialog {
     this._wire();
     this._unsub = store.subscribe((reason) => {
       if (!this._dlg?.isOpen) return;
-      if (reason === 'list' || reason === 'logs' || reason === 'logcfg') {
+      if (reason === 'list' || reason === 'logs' || reason === 'logcfg' || reason === 'meters') {
         this._paintDevice();
         this._paintSessions();
         this._paintExportSessions();
@@ -120,6 +126,25 @@ export class LogDialog {
   }
 
   _wire() {
+    const doRec = async (action) => {
+      const m = this.source?.kind === 'meter' ? this.source : this.store.allSources().find((s) => s.kind === 'meter');
+      if (!m) return;
+      const msg = this._q('rec-msg');
+      msg.textContent = `${action}…`;
+      try {
+        await this.store.logControl(m.devId, action);
+        msg.textContent = '';
+        this._paintDevice();
+      } catch (e) {
+        msg.textContent = e.message;
+      }
+    };
+    this._q('rec-start').addEventListener('click', () => {
+      const m = this.source?.kind === 'meter' ? this.source : this.store.allSources().find((s) => s.kind === 'meter');
+      doRec(m?.desc.recState === 'paused' ? 'resume' : 'start');
+    });
+    this._q('rec-pause').addEventListener('click', () => doRec('pause'));
+    this._q('rec-stop').addEventListener('click', () => doRec('stop'));
     this._q('dev-apply').addEventListener('click', () => this._applyDevice());
     this._q('sess-refresh').addEventListener('click', () => this.store.refreshSdLogs(true));
     this._q('cli-clear').addEventListener('click', () => this._clearCache());
@@ -183,14 +208,24 @@ export class LogDialog {
     const stEl = this._q('dev-status');
     const state = sd.state || 'none';
     const ok = state === 'ok' || state === 'mounted';
+    const m = this.source?.kind === 'meter' ? this.source : this.store.allSources().find((s) => s.kind === 'meter');
+    const rs = m?.desc.recState || sd.rec_state || 'stopped';
+    const rsLbl = rs === 'recording' ? 'RECORDING' : rs === 'paused' ? 'PAUSED' : 'STOPPED';
     const parts = [
       ok
         ? `SD (${state}): ${fmtBytes(sd.free_bytes)} free of ${fmtBytes(sd.total_bytes || (sd.used_bytes + sd.free_bytes))}`
         : `SD: ${state}`,
+      rsLbl,
       sd.auto_log ? 'auto-log ON' : 'auto-log off',
       `${sd.sessions || 0} sessions`,
     ];
     stEl.textContent = parts.join(' · ');
+
+    const hasMeter = !!m && !m.desc.isBootloader;
+    this._q('rec-start').disabled = !hasMeter || rs === 'recording';
+    this._q('rec-start').textContent = rs === 'paused' ? '▶ Resume' : '● Record';
+    this._q('rec-pause').disabled = !hasMeter || rs !== 'recording';
+    this._q('rec-stop').disabled = !hasMeter || rs === 'stopped';
 
     this._q('dev-enabled').checked = !!sd.auto_log;
     this._q('dev-maxmb').value = String(sd.max_mb ?? sd.quota_mb ?? 100);
