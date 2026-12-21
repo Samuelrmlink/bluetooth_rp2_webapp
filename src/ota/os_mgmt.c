@@ -77,7 +77,7 @@ static int h_params(const smp_req_t *req, cbor_enc_t *e) {
 
 static int h_info(const smp_req_t *req, cbor_enc_t *e) {
     (void)req;
-    char v[16] = "0.0.0";
+    char v[32] = "0.0.0";
     int me = ota_slot_active();
     if (me >= 0) ota_slot_version_str(me, v, sizeof v);
     char out[96];

@@ -73,6 +73,42 @@ export function smpErr(rsp) {
   return null;
 }
 
+function decodeRp2Version(ma, mi) {
+  return ma >= 256 ? `${ma >> 8}.${ma & 0xff}.${mi}` : `${ma}.${mi}.0`;
+}
+
+function extractRp2350Version(u8, dv) {
+  const nwords = Math.floor(Math.min(u8.length, 4096) / 4);
+  if (nwords < 6) return null;
+  for (let i = 0; i < nwords - 4; i++) {
+    if (dv.getUint32(i * 4, true) !== 0xffffded3) continue;
+    let j = i + 1;
+    while (j < nwords - 2) {
+      const h = dv.getUint32(j * 4, true);
+      if ((h & 0xff) === 0xff) break;
+      const itype = h & 0x7f;
+      const sz = (h & 0x40) ? ((h >>> 8) & 0xff) : ((h >>> 8) & 0xffff);
+      if (sz === 0) break;
+      if (itype === 0x48 && sz >= 2 && j + 1 < nwords) {
+        const v = dv.getUint32((j + 1) * 4, true);
+        return decodeRp2Version((v >>> 16) & 0xffff, v & 0xffff);
+      }
+      j += sz;
+    }
+    return null;
+  }
+  return null;
+}
+
+function extractRp2040Version(u8, dv) {
+  for (let off = 0; off + 12 <= u8.length; off += 4) {
+    if (dv.getUint32(off, true) === 0x42525632 && dv.getUint32(off + 4, true) === 0xbdada9cd) {
+      return decodeRp2Version(dv.getUint16(off + 8, true), dv.getUint16(off + 10, true));
+    }
+  }
+  return null;
+}
+
 export function inspectFirmwareBytes(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -108,6 +144,14 @@ export function inspectFirmwareBytes(bytes) {
       ver = textDec.decode(nul >= 0 ? raw.subarray(0, nul) : raw).trim() || '—';
     }
     return { format: 'Legacy ESP32 Signed (.smp.bin)', version: ver, size: u8.length };
+  }
+  const rp2350Ver = extractRp2350Version(u8, dv);
+  if (rp2350Ver) {
+    return { format: 'RP2350 Firmware Image', version: rp2350Ver, size: u8.length };
+  }
+  const rp2040Ver = extractRp2040Version(u8, dv);
+  if (rp2040Ver) {
+    return { format: 'RP2040 Firmware Image', version: rp2040Ver, size: u8.length };
   }
   return { format: 'Raw / Legacy Signed Image', version: '—', size: u8.length };
 }

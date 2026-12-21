@@ -148,6 +148,14 @@ static int write_bytes(const uint8_t *d, size_t n) {
     return 0;
 }
 
+static void fmt_rp2040_ver(uint16_t ma, uint16_t mi, char *dst, size_t cap) {
+    if (ma >= 256u) {
+        snprintf(dst, cap, "%u.%u.%u", (unsigned)(ma >> 8), (unsigned)(ma & 0xffu), (unsigned)mi);
+    } else {
+        snprintf(dst, cap, "%u.%u.0", (unsigned)ma, (unsigned)mi);
+    }
+}
+
 static void encode_state(cbor_enc_t *e) {
     static bool loaded;
     if (!loaded) {
@@ -158,7 +166,7 @@ static void encode_state(cbor_enc_t *e) {
     cbor_tstr(e, "images");
     cbor_array_open(e);
     for (int i = 0; i < 2 && me >= 0; i++) {
-        char v[16];
+        char v[32];
         ota_slot_version_str(i, v, sizeof v);
         uint16_t ma, mi;
         bool has_image = ota_slot_version(i, &ma, &mi);
@@ -348,8 +356,10 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
             return SMP_GERR(IMG_ERR_VERSION_GET_FAILED);
         }
         if (!rp2040_ver_newer(maj, min, btgw_rp2040_ver.major, btgw_rp2040_ver.minor)) {
-            printf("ota: image %u.%u is not newer than %u.%u\n",
-                   maj, min, btgw_rp2040_ver.major, btgw_rp2040_ver.minor);
+            char v_new[32], v_cur[32];
+            fmt_rp2040_ver(maj, min, v_new, sizeof v_new);
+            fmt_rp2040_ver(btgw_rp2040_ver.major, btgw_rp2040_ver.minor, v_cur, sizeof v_cur);
+            printf("ota: image %s is not newer than %s\n", v_new, v_cur);
             invalidate(up.target);
             return SMP_GERR(IMG_ERR_CURRENT_VERSION_IS_NEWER);
         }
@@ -371,8 +381,10 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
         memcpy(r.body, digest, 32); /* buy does not rewrite the image */
         r.img_len = image_len;
         save_rec(up.target, &r);
-        printf("ota: slot %d holds a verified image v%u.%u (%lu bytes in %lu ms)\n",
-               up.target, maj, min, (unsigned long)up.len,
+        char v_new[32];
+        fmt_rp2040_ver(maj, min, v_new, sizeof v_new);
+        printf("ota: slot %d holds a verified image v%s (%lu bytes in %lu ms)\n",
+               up.target, v_new, (unsigned long)up.len,
                (unsigned long)(to_ms_since_boot(get_absolute_time()) - up.started_ms));
         up.active = false;
     }

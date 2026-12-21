@@ -148,7 +148,7 @@ void ota_slot_init(void) {
         return;
     }
     dump_pt();
-    char v[2][16];
+    char v[2][32];
     ota_slot_version_str(0, v[0], sizeof v[0]);
     ota_slot_version_str(1, v[1], sizeof v[1]);
     printf("ota: slot A @%08lx %lu KB v%s, slot B @%08lx %lu KB v%s; booted %d, type %d, tbyb %02x\n",
@@ -264,8 +264,9 @@ bool ota_slot_version(int which, uint16_t *major, uint16_t *minor) {
 
 void ota_slot_version_str(int which, char *dst, size_t cap) {
     uint16_t ma, mi;
-    if (ota_slot_version(which, &ma, &mi)) snprintf(dst, cap, "%u.%u.0", ma, mi);
-    else snprintf(dst, cap, "0.0.0");
+    if (!ota_slot_version(which, &ma, &mi)) snprintf(dst, cap, "0.0.0");
+    else if (ma >= 256u) snprintf(dst, cap, "%u.%u.%u", (unsigned)(ma >> 8), (unsigned)(ma & 0xffu), (unsigned)mi);
+    else snprintf(dst, cap, "%u.%u.0", (unsigned)ma, (unsigned)mi);
 }
 
 /*

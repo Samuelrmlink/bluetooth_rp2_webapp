@@ -1,9 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-if(NOT BTGW_C6_VER)
-    set(BTGW_C6_VER "1.0.0")
-endif()
-set(PROJECT_VER "${BTGW_C6_VER}")
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/btgw_version.cmake)
 
 # Minimal build: only compile components transitively required by main (no fatfs/spiffs/http/mdns).
 set(COMPONENTS main esptool_py)

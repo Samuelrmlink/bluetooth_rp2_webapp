@@ -37,9 +37,22 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def version_of(build_dir):
+    vtxt = build_dir / "btgw_version.txt"
+    if vtxt.exists():
+        s = vtxt.read_text().strip()
+        if s:
+            return s
     cache = build_dir / "CMakeCache.txt"
-    m = re.search(r"BTGW_VERSION_MINOR[^=]*=(\d+)", cache.read_text()) if cache.exists() else None
-    return f"1.{m.group(1)}" if m else "unknown"
+    if cache.exists():
+        txt = cache.read_text()
+        for pat in (r"BTGW_VERSION_STR[^=]*=([^\s]+)", r"PROJECT_VER[^=]*=([^\s]+)"):
+            m = re.search(pat, txt)
+            if m and m.group(1):
+                return m.group(1)
+        m = re.search(r"BTGW_VERSION_MINOR[^=]*=(\d+)", txt)
+        if m:
+            return f"1.{m.group(1)}"
+    return "unknown"
 
 
 def main():
@@ -49,7 +62,7 @@ def main():
     mcuboot = "--mcuboot" in sys.argv
     data = image.read_bytes()
     digest, sig = ota_sign.sign(image)
-    ver = ota_delta.extract_esp_version(data) or version_of(image.parent)
+    ver = ota_delta.extract_firmware_version(data) or version_of(image.parent)
     signed = data + sig
     if out is None:
         suffix = ".mcuboot.bin" if mcuboot else ".smp.bin"

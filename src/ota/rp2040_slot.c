@@ -100,8 +100,19 @@ void ota_slot_init(void) {
     __asm volatile("" :: "r"(&btgw_rp2040_ver));
     load_state();
     int me = ota_slot_active();
-    printf("ota: rp2040 slot %d version %u.%u active %lu pending %lu tries %lu\n",
-           me, btgw_rp2040_ver.major, btgw_rp2040_ver.minor,
+    char ver[32];
+    if (btgw_rp2040_ver.major >= 256u) {
+        snprintf(ver, sizeof ver, "%u.%u.%u",
+                 (unsigned)(btgw_rp2040_ver.major >> 8),
+                 (unsigned)(btgw_rp2040_ver.major & 0xffu),
+                 (unsigned)btgw_rp2040_ver.minor);
+    } else {
+        snprintf(ver, sizeof ver, "%u.%u.0",
+                 (unsigned)btgw_rp2040_ver.major,
+                 (unsigned)btgw_rp2040_ver.minor);
+    }
+    printf("ota: rp2040 slot %d version %s active %lu pending %lu tries %lu\n",
+           me, ver,
            (unsigned long)g_state.active, (unsigned long)g_state.pending,
            (unsigned long)g_state.tries);
 }
@@ -248,10 +259,12 @@ bool ota_slot_version(int which, uint16_t *major, uint16_t *minor) {
 
 void ota_slot_version_str(int which, char *dst, size_t cap) {
     uint16_t ma, mi;
-    if (ota_slot_version(which, &ma, &mi)) {
-        snprintf(dst, cap, "%u.%u.0", ma, mi);
-    } else {
+    if (!ota_slot_version(which, &ma, &mi)) {
         snprintf(dst, cap, "0.0.0");
+    } else if (ma >= 256u) {
+        snprintf(dst, cap, "%u.%u.%u", (unsigned)(ma >> 8), (unsigned)(ma & 0xffu), (unsigned)mi);
+    } else {
+        snprintf(dst, cap, "%u.%u.0", (unsigned)ma, (unsigned)mi);
     }
 }
 

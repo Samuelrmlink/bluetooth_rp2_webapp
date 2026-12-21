@@ -87,6 +87,12 @@ def find_version(image, magic):
     return found[0]
 
 
+def format_version(major, minor):
+    if major >= 256:
+        return f"{major >> 8}.{major & 0xFF}.{minor}"
+    return f"{major}.{minor}.0"
+
+
 def seal_trailer(m, major, minor, image, digest):
     body = struct.pack("<IHHII", m["RP2040_TRAILER_MAGIC"], major, minor, len(image),
                        m["RP2040_TR_PRESENT"])
@@ -217,7 +223,7 @@ def main(argv):
     uf2 = uf2_pages(chunks)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_bytes(uf2)
-    print(f"provision {out_p}: {len(uf2)} bytes, slot0 v{major}.{minor} "
+    print(f"provision {out_p}: {len(uf2)} bytes, slot0 v{format_version(major, minor)} "
           f"image {len(slot0)} boot {len(boot)} blob {len(blob)}")
     print(f"  boot     0x{xip:08x}  {len(boot)} bytes")
     print(f"  state    0x{xip + m['RP2040_BOOT_STATE0']:08x}  active=0 pending=none")
@@ -240,9 +246,9 @@ def main(argv):
             import ota_sign
             _digest, sig = ota_sign.sign(slot1_p)
             smp.write_bytes(slot1 + sig)
-            print(f"smp      {smp}: {len(slot1)} image + 64 signature, v{smaj}.{smin}")
+            print(f"smp      {smp}: {len(slot1)} image + 64 signature, v{format_version(smaj, smin)}")
         except Exception as exc:
-            print(f"slot1 v{smaj}.{smin} is {len(slot1)} bytes; SMP file not signed ({exc})")
+            print(f"slot1 v{format_version(smaj, smin)} is {len(slot1)} bytes; SMP file not signed ({exc})")
     return 0
 
 

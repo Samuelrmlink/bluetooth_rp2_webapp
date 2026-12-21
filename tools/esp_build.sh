@@ -39,5 +39,26 @@ bdir=$proj/build-$board
 args=(-C "$proj" -B "$bdir" -D "SDKCONFIG=$bdir/sdkconfig"
       -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;boards/$board/sdkconfig.defaults"
       -D "IDF_TARGET=$target")
-[[ $# -gt 0 ]] || set -- build
-exec idf.py "${args[@]}" "$@"
+
+ver_args=()
+rest=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dev)
+            [[ $# -ge 2 ]] || { echo "--dev requires an integer 0..9" >&2; exit 2; }
+            ver_args+=(-D "BTGW_VERSION_DEV=$2")
+            shift 2
+            ;;
+        --version)
+            [[ $# -ge 2 ]] || { echo "--version requires MAJOR.MINOR.PATCH" >&2; exit 2; }
+            ver_args+=(-D "BTGW_VERSION=$2")
+            shift 2
+            ;;
+        *)
+            rest+=("$1")
+            shift
+            ;;
+    esac
+done
+[[ ${#rest[@]} -gt 0 ]] || rest=(build)
+exec idf.py "${args[@]}" "${ver_args[@]}" "${rest[@]}"

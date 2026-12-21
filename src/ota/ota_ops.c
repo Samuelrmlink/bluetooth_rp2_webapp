@@ -107,7 +107,7 @@ static void op_smp_call(const char *params, api_reply_fn reply, void *ctx, long 
 static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
     int me = ota_slot_active();
-    char va[16], vb[16];
+    char va[32], vb[32];
     ota_slot_version_str(0, va, sizeof va);
     ota_slot_version_str(1, vb, sizeof vb);
     uint32_t off = 0, len = 0;

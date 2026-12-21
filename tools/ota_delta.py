@@ -509,12 +509,30 @@ def apply_btgd(base: bytes, btgd: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 def parse_version_tuple(ver: str) -> tuple[int, int, int, int]:
-    nums = [int(x) for x in re.findall(r"\d+", ver or "")]
+    """Parse MAJOR.MINOR[.REV[.BUILD]] with strict MCUboot v1 bounds (u8.u8.u16.u32).
+
+    Raises ValueError on empty/malformed strings or out-of-range components
+    rather than silently truncating (e.g. legacy 1.404.0 overflows u8 minor).
+    """
+    s = (ver or "").strip()
+    if s.startswith(("v", "V")):
+        s = s[1:].strip()
+    if not s or not re.fullmatch(r"\d+(?:\.\d+){0,3}", s):
+        raise ValueError(f"invalid version string: {ver!r}")
+    nums = [int(x) for x in s.split(".")]
     major = nums[0] if len(nums) > 0 else 0
     minor = nums[1] if len(nums) > 1 else 0
     rev = nums[2] if len(nums) > 2 else 0
     build = nums[3] if len(nums) > 3 else 0
-    return (major & 0xFF, minor & 0xFF, rev & 0xFFFF, build & 0xFFFFFFFF)
+    if not (0 <= major <= 0xFF):
+        raise ValueError(f"version major {major} out of u8 range (0..255) in {ver!r}")
+    if not (0 <= minor <= 0xFF):
+        raise ValueError(f"version minor {minor} out of u8 range (0..255) in {ver!r}")
+    if not (0 <= rev <= 0xFFFF):
+        raise ValueError(f"version patch/rev {rev} out of u16 range (0..65535) in {ver!r}")
+    if not (0 <= build <= 0xFFFFFFFF):
+        raise ValueError(f"version build {build} out of u32 range in {ver!r}")
+    return (major, minor, rev, build)
 
 
 def wrap_mcuboot(payload: bytes, version: str = "0.0.0") -> tuple[bytes, bytes]:
@@ -574,6 +592,17 @@ def unwrap_mcuboot(data: bytes) -> tuple[bytes, bytes, tuple[int, int, int, int]
     return data[hdr_sz : hdr_sz + img_sz], tlv_sha, (maj, mn, rev, bld)
 
 
+def decode_rp2_version(ma: int, mi: int) -> str:
+    """Decode RP2350 picobin / RP2040 BRV2 u16.u16 into MAJOR.MINOR.PATCH.
+
+    Packed unified versions have ma = (MAJOR << 8) | MINOR >= 256, mi = PATCH.
+    Legacy versions have ma < 256 (e.g. 1.399 -> "1.399.0").
+    """
+    if ma >= 256:
+        return f"{ma >> 8}.{ma & 0xFF}.{mi}"
+    return f"{ma}.{mi}.0"
+
+
 def extract_esp_version(img: bytes) -> Optional[str]:
     """Read esp_app_desc_t.version from an ESP-IDF app .bin if present."""
     # esp_app_desc_t starts at offset 32 (24 B image hdr + 8 B segment hdr), magic 0xABCD5432
@@ -583,6 +612,52 @@ def extract_esp_version(img: bytes) -> Optional[str]:
         if s:
             return s
     return None
+
+
+def extract_rp2350_version(img: bytes) -> Optional[str]:
+    """Read VERSION item (0x48) from an RP2350 picobin block in the first 4 KB."""
+    limit = min(len(img), 4096)
+    nwords = limit // 4
+    if nwords < 6:
+        return None
+    words = struct.unpack_from(f"<{nwords}I", img, 0)
+    for i in range(nwords - 4):
+        if words[i] != 0xFFFFDED3:
+            continue
+        j = i + 1
+        while j < nwords - 2:
+            h = words[j]
+            if (h & 0xFF) == 0xFF:
+                break
+            itype = h & 0x7F
+            sz = ((h >> 8) & 0xFF) if (h & 0x40) else ((h >> 8) & 0xFFFF)
+            if sz == 0:
+                break
+            if itype == 0x48 and sz >= 2 and j + 1 < nwords:
+                v = words[j + 1]
+                return decode_rp2_version((v >> 16) & 0xFFFF, v & 0xFFFF)
+            j += sz
+        return None
+    return None
+
+
+def extract_rp2040_version(img: bytes) -> Optional[str]:
+    """Read BRV2 + ~BRV2 version marker from an RP2040 OTA slot image."""
+    if len(img) < 12:
+        return None
+    want = struct.pack("<II", 0x42525632, (~0x42525632) & 0xFFFFFFFF)
+    pos = img.find(want)
+    while pos >= 0 and pos + 12 <= len(img):
+        if (pos & 3) == 0:
+            ma, mi = struct.unpack_from("<HH", img, pos + 8)
+            return decode_rp2_version(ma, mi)
+        pos = img.find(want, pos + 1)
+    return None
+
+
+def extract_firmware_version(img: bytes) -> Optional[str]:
+    """Extract firmware version from ESP-IDF, RP2350 picobin, or RP2040 BRV2 images."""
+    return extract_esp_version(img) or extract_rp2350_version(img) or extract_rp2040_version(img)
 
 
 def looks_like_signed_release(data: bytes) -> bool:
@@ -663,7 +738,7 @@ def cache_release(signed_bytes: bytes, *, version: str = "", label: str = "") ->
         "img_sha": img_sha,
         "body_sha": body_sha,
         "file_sha": file_sha,
-        "version": version or extract_esp_version(img) or "",
+        "version": version or extract_firmware_version(img) or "",
         "label": label,
     }
     for h in (img_sha, body_sha, legacy_body_sha, file_sha):
@@ -1217,12 +1292,12 @@ def _load_or_sign_firmware(path: pathlib.Path) -> tuple[bytes, str]:
             raise ValueError("Input is already a BTGD delta; use --raw-upload to send it directly")
         return inner, f"{ver_t[0]}.{ver_t[1]}.{ver_t[2]}"
     if looks_like_signed_release(raw) or path.name.endswith(".smp.bin"):
-        ver = extract_esp_version(raw[:-SIG_LEN]) or ""
+        ver = extract_firmware_version(raw[:-SIG_LEN]) or ""
         return raw, ver
     # Raw unsigned image -> sign using ota_sign.py
     import ota_sign
     _digest, sig = ota_sign.sign(path)
-    ver = extract_esp_version(raw) or ""
+    ver = extract_firmware_version(raw) or ""
     return raw + sig, ver
 
 
@@ -1886,7 +1961,45 @@ def self_check() -> int:
     corrupt[8] = ord("B") if corrupt[8] == ord("A") else ord("A")
     assert dec.feed(bytes(corrupt)) is None
 
-    print(f"ota_delta.py self-check ok (32 KB diff = {len(d1)} B, rp2350 diff = {len(d3)} B, serial crc16=0x31c3)")
+    # 6. Strict version tuple bounds + cross-MCU binary version extraction
+    assert parse_version_tuple("2.0.4040") == (2, 0, 4040, 0)
+    assert parse_version_tuple("0.0.0") == (0, 0, 0, 0)
+    for bad in ("1.404.0", "256.0.0", "2.0.70000", "", "unknown"):
+        try:
+            parse_version_tuple(bad)
+            raise AssertionError(f"parse_version_tuple({bad!r}) should have raised ValueError")
+        except ValueError:
+            pass
+
+    # ESP-IDF synthetic esp_app_desc_t
+    esp_img = bytearray(128)
+    esp_img[0] = 0xE9
+    struct.pack_into("<I", esp_img, 32, 0xABCD5432)
+    esp_img[48:56] = b"2.0.4040"
+    assert extract_firmware_version(bytes(esp_img)) == "2.0.4040"
+
+    # RP2350 synthetic picobin block (packed 2.0.4040 and legacy 1.399.0)
+    def _mk_picobin(ma: int, mi: int) -> bytes:
+        blk = bytearray(512)
+        struct.pack_into("<IIIII", blk, 64,
+                         0xFFFFDED3,
+                         0x00000248, (ma << 16) | mi,
+                         0x000000FF, 0xAB123579)
+        return bytes(blk)
+
+    assert extract_firmware_version(_mk_picobin((2 << 8) | 0, 4040)) == "2.0.4040"
+    assert extract_firmware_version(_mk_picobin(1, 399)) == "1.399.0"
+
+    # RP2040 synthetic BRV2 marker (packed 2.0.4040 and legacy 1.399.0)
+    def _mk_brv2(ma: int, mi: int) -> bytes:
+        blk = bytearray(64)
+        struct.pack_into("<IIHH", blk, 16, 0x42525632, (~0x42525632) & 0xFFFFFFFF, ma, mi)
+        return bytes(blk)
+
+    assert extract_firmware_version(_mk_brv2((2 << 8) | 0, 4040)) == "2.0.4040"
+    assert extract_firmware_version(_mk_brv2(1, 399)) == "1.399.0"
+
+    print(f"ota_delta.py self-check ok (32 KB diff = {len(d1)} B, rp2350 diff = {len(d3)} B, serial crc16=0x31c3, ver=ok)")
     return 0
 
 
@@ -1978,13 +2091,16 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--file", action="store_true", help="Cache as a regular file/PEX instead of firmware")
     pc.add_argument("--version", help="Optional version string for firmware release")
 
+    # self-check
+    sub.add_parser("self-check", help="Run offline encoder/decoder and version self-tests")
+
     return p
 
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    if args.self_check:
+    if args.self_check or args.cmd == "self-check":
         return self_check()
     if args.cmd == "ota":
         return asyncio.run(cmd_ota(args))

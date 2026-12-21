@@ -13,7 +13,8 @@ fi
 for n in 0 1; do
     cmake -S . -B "build-picow-slot${n}" -G Ninja \
         -DAPP_DEFCONFIG=configs/picow_defconfig \
-        -DBTGW_RP2040_SLOT="${n}"
+        -DBTGW_RP2040_SLOT="${n}" \
+        "$@"
     ninja -C "build-picow-slot${n}"
 done
 python3 tools/rp2040_pack.py \

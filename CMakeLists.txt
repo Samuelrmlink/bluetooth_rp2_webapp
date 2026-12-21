@@ -73,6 +73,7 @@ set(PICO_BOARD "${_btgw_pico_board}" CACHE STRING "Board type")
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 set(CMAKE_C_STANDARD 11)
 project(btgw C CXX ASM)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/btgw_version.cmake)
 
 # --- Kconfig -------------------------------------------------------------
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -628,20 +629,10 @@ if(CONFIG_OTA)
         pico_use_wifi_firmware_partition(btgw NO_EMBEDDED_PT)
     endif()
 
-    # Version: the ROM picks the A/B slot with the higher VERSION item, so
-    # every OTA build must carry a larger one. MINOR is the commit count
-    # unless overridden (cmake -DBTGW_VERSION_MINOR=n) for uncommitted work.
-    set(BTGW_VERSION_MAJOR 1)
-    if(NOT BTGW_VERSION_MINOR)
-        execute_process(COMMAND git rev-list --count HEAD
-            WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-            OUTPUT_VARIABLE BTGW_VERSION_MINOR OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-        if(NOT BTGW_VERSION_MINOR)
-            set(BTGW_VERSION_MINOR 0)
-        endif()
-    endif()
-    message(STATUS "btgw image version ${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}")
-    pico_set_binary_version(btgw MAJOR ${BTGW_VERSION_MAJOR} MINOR ${BTGW_VERSION_MINOR})
+    # Version: unified MAJOR.MINOR.PATCH packed losslessly into RP2350 picobin
+    # u16.u16 as rp2_major = (MAJOR << 8) | MINOR, rp2_minor = PATCH.
+    message(STATUS "btgw image version ${BTGW_VERSION_STR} (picobin ${BTGW_RP2_VER_MAJOR}.${BTGW_RP2_VER_MINOR})")
+    pico_set_binary_version(btgw MAJOR ${BTGW_RP2_VER_MAJOR} MINOR ${BTGW_RP2_VER_MINOR})
     pico_hash_binary(btgw)
     # Try-before-you-buy: the image boots ONLY via a flash-update reboot and
     # reverts unless bought (ota_tick). OFF for the first image provisioned
@@ -650,7 +641,6 @@ if(CONFIG_OTA)
     if(BTGW_TBYB)
         target_compile_definitions(btgw PRIVATE PICO_CRT0_IMAGE_TYPE_TBYB=1)
     endif()
-    target_compile_definitions(btgw PRIVATE BTGW_VERSION_STR=\"${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}\")
 elseif(CONFIG_OTA_RP2040)
     # RP2040 dual static slots (576 KB each). Compile for size (-Os) so the
     # full feature set stays comfortably inside the slot ceiling.
@@ -680,20 +670,10 @@ elseif(CONFIG_OTA_RP2040)
         ${PICO_SDK_PATH}/lib/cyw43-driver/src/cyw43_ll.c
         PROPERTIES COMPILE_OPTIONS
         "-include;${CMAKE_CURRENT_LIST_DIR}/src/net/btgw_boot_service.h")
-    set(BTGW_VERSION_MAJOR 1)
-    if(NOT BTGW_VERSION_MINOR)
-        execute_process(COMMAND git rev-list --count HEAD
-            WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-            OUTPUT_VARIABLE BTGW_VERSION_MINOR OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-        if(NOT BTGW_VERSION_MINOR)
-            set(BTGW_VERSION_MINOR 0)
-        endif()
-    endif()
-    message(STATUS "btgw RP2040 slot ${BTGW_RP2040_SLOT} version ${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}")
+    message(STATUS "btgw RP2040 slot ${BTGW_RP2040_SLOT} version ${BTGW_VERSION_STR} (BRV2 ${BTGW_RP2_VER_MAJOR}.${BTGW_RP2_VER_MINOR})")
     target_compile_definitions(btgw PRIVATE
-        BTGW_VERSION_MAJOR=${BTGW_VERSION_MAJOR}
-        BTGW_VERSION_MINOR=${BTGW_VERSION_MINOR}
-        BTGW_VERSION_STR=\"${BTGW_VERSION_MAJOR}.${BTGW_VERSION_MINOR}\")
+        BTGW_VERSION_MAJOR=${BTGW_RP2_VER_MAJOR}
+        BTGW_VERSION_MINOR=${BTGW_RP2_VER_MINOR})
 endif()
 
 # PEX native modules (docs/pex-format.md): the standalone runtime in pex/,
@@ -791,6 +771,7 @@ if(CONFIG_NET_MDNS)
 endif()
 
 target_compile_definitions(btgw PRIVATE
+    BTGW_VERSION_STR=\"${BTGW_VERSION_STR}\"
     PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=1
     PICO_ENABLE_USB_RESET_VIA_VENDOR_INTERFACE=1
     PICO_USB_RESET_MS_OS_20_DESCRIPTOR_ITF=2

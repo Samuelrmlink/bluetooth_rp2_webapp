@@ -215,7 +215,7 @@ static void encode_state(cbor_enc_t *e) {
     cbor_tstr(e, "images");
     cbor_array_open(e);
     for (int i = 0; i < 2 && me >= 0; i++) {
-        char v[16];
+        char v[32];
         ota_slot_version_str(i, v, sizeof v);
         uint16_t ma, mi;
         bool has_image = ota_slot_version(i, &ma, &mi);
@@ -589,7 +589,7 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
         sha256_final(&up.body_ctx, r.body);
         memcpy(r.img, digest, 32);
         save_rec(up.target, &r);
-        char v[16]; ota_slot_version_str(up.target, v, sizeof v);
+        char v[32]; ota_slot_version_str(up.target, v, sizeof v);
         printf("ota: slot %c holds verified %s%s v%s (%lu B in %lu ms)\n",
                "AB"[up.target], up.env_wrapped ? "mcuboot+" : "",
                up.is_delta ? "delta" : "full", v, (unsigned long)r.img_len,
@@ -645,7 +645,7 @@ static int h_delta_info(const smp_req_t *req, cbor_enc_t *e) {
     if (me < 0) return MGMT_ERR_ENOTSUP;
     if (!slot_hash_ok[me] || slot_rec[me].img_len <= IMG_SECTOR0)
         return SMP_GERR(IMG_ERR_NO_IMAGE);
-    char v[16];
+    char v[32];
     ota_slot_version_str(me, v, sizeof v);
     cbor_kv_uint(e, "proto", BTGD_VERSION);
     cbor_kv_uint(e, "slot", (uint64_t)me);
