@@ -17,6 +17,10 @@ static uint32_t s_token, s_next_token = 1;
 static bool s_abandoned;
 static int s_ring = -1;         /* the borrowed transfer ring, -1 = none */
 static uint8_t *s_buf;
+#define SDJ_FB_SIZE 512u
+static uint8_t s_job_fb[SDJ_FB_SIZE];
+static bool s_used_fb;
+static uint32_t s_buf_cap;
 
 /* Worker side: the open files, and closes owed. */
 static struct {
@@ -35,24 +39,39 @@ uint8_t *sdj_buf(void) { return s_buf; }
 static bool needs_buf(int op) { return op == SDJ_READ || op == SDJ_WRITE || op == SDJ_LIST; }
 
 static void give_back(void) {
-    if (s_ring >= 0) { sd_xfer_return(s_ring); }
+    if (!s_used_fb && s_ring >= 0) { sd_xfer_return(s_ring); }
     s_ring = -1;
+    s_used_fb = false;
     s_buf = NULL;
+    s_buf_cap = 0;
 }
 
 /* ---- main context ---- */
 
-bool sdj_post(const sdj_t *req, uint32_t *token) {
+static bool sdj_post_ex(const sdj_t *req, uint32_t *token, bool allow_fb) {
     sdw_lock();
     if (s_state != SDJ_IDLE) { sdw_unlock(); return false; }
     sdw_unlock();
+    s_used_fb = false;
+    s_buf_cap = 0;
     if (needs_buf(req->op)) {
         s_ring = sd_xfer_borrow();
-        if (s_ring < 0) { return false; }
-        s_buf = sd_xfer_buf(s_ring);
+        if (s_ring >= 0) {
+            s_buf = sd_xfer_buf(s_ring);
+            s_buf_cap = SDJ_BUF;
+        } else if (allow_fb && (req->op != SDJ_WRITE || req->len <= SDJ_FB_SIZE)) {
+            s_used_fb = true;
+            s_buf = s_job_fb;
+            s_buf_cap = SDJ_FB_SIZE;
+        } else {
+            return false;
+        }
     }
     sdw_lock();
     s_job = *req;
+    if (s_used_fb && s_job.len > SDJ_FB_SIZE) {
+        s_job.len = SDJ_FB_SIZE;
+    }
     s_job.rc = 0;
     s_job.more = false;
     s_abandoned = false;
@@ -65,12 +84,16 @@ bool sdj_post(const sdj_t *req, uint32_t *token) {
     return true;
 }
 
+bool sdj_post(const sdj_t *req, uint32_t *token) {
+    return sdj_post_ex(req, token, true);
+}
+
 bool sdj_begin_write(int file, uint32_t *token) {
     sdj_t q;
     memset(&q, 0, sizeof q);
     q.op = SDJ_WRITE;
     q.file = file;
-    if (!sdj_post(&q, token)) { return false; }
+    if (!sdj_post_ex(&q, token, false)) { return false; }
     sdw_lock();
     s_state = SDJ_FILLING;          /* not the worker's until committed */
     sdw_unlock();
@@ -218,7 +241,8 @@ static bool list_cb(const char *name, bool is_dir, uint64_t size, void *ctx) {
     if (c->skip) { c->skip--; return true; }
     size_t nl = strlen(name);
     if (nl > 255) { nl = 255; }
-    if (c->off + SDJ_LIST_HDR + nl > SDJ_BUF) { c->more = true; return false; }
+    uint32_t cap = s_buf_cap ? s_buf_cap : SDJ_BUF;
+    if (c->off + SDJ_LIST_HDR + nl > cap) { c->more = true; return false; }
     uint8_t *p = s_buf + c->off;
     uint32_t sz = size > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)size;
     p[0] = is_dir ? 1 : 0;
@@ -272,7 +296,8 @@ static void run_job(sdj_t *j) {
             forget_file(j->file, j->rc >= 0);
             return;
         }
-        uint32_t n = j->len > SDJ_BUF ? SDJ_BUF : j->len;
+        uint32_t cap = s_buf_cap ? s_buf_cap : SDJ_BUF;
+        uint32_t n = j->len > cap ? cap : j->len;
         if (j->op == SDJ_READ)  { j->rc = ls_read(f, s_buf, n); }
         if (j->op == SDJ_WRITE) {
             j->rc = ls_write(f, s_buf, n);
@@ -327,7 +352,12 @@ bool sdj_run(void) {
     check_generation();
     bool worked = false;
     for (int i = 0; i < SDJ_FILES; i++) {
-        if (s_files[i].close_owed) { sdw_set_phase("lua close"); close_file(i); worked = true; }
+        if (s_files[i].close_owed) {
+            const char *was = sdw_set_phase("lua close");
+            close_file(i);
+            sdw_set_phase(was);
+            worked = true;
+        }
     }
     if (s_state != SDJ_POSTED) { return worked; }
     const char *was = sdw_set_phase("lua file");

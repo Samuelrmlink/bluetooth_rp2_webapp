@@ -147,6 +147,8 @@ enum km_diag_evt_kind {
     KM_EVT_PKT_REJECT = 12,
     KM_EVT_TXN_TMO    = 13,
     KM_EVT_USB_ERR    = 14,
+    KM_EVT_PD_OK      = 15,
+    KM_EVT_PD_FAIL    = 16,
 };
 
 typedef struct {
@@ -168,6 +170,9 @@ typedef struct {
     uint32_t      pkt_rejected;
     uint32_t      auth_ok;
     uint32_t      auth_err;
+    uint32_t      pd_ok;
+    uint32_t      pd_err;
+    uint32_t      pd_events;
     uint16_t      usb_resets;
     uint8_t       last_pkt_type;
     int8_t        last_usb_status;
@@ -232,6 +237,7 @@ typedef struct km003c_dev {
     uint8_t  memread_failures;
     uint8_t  silent_restarts;
     uint8_t  start_failures;
+    uint8_t  pd_failures;
     int      auth_level;
     int      settings_rate;
     uint16_t last_seq;
@@ -265,6 +271,7 @@ typedef struct km003c_dev {
     uint64_t cooldown_until_us;
     uint64_t last_auth_us;
     uint64_t start_retry_until_us;
+    uint64_t pd_retry_until_us;
 
     /* Async transaction state */
     uint8_t        txn_kind;

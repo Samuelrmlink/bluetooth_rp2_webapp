@@ -199,6 +199,8 @@ static const char *diag_evt_name(uint8_t evt) {
     case KM_EVT_PKT_REJECT: return "PKT_REJECT";
     case KM_EVT_TXN_TMO:    return "TXN_TMO";
     case KM_EVT_USB_ERR:    return "USB_ERR";
+    case KM_EVT_PD_OK:      return "PD_OK";
+    case KM_EVT_PD_FAIL:    return "PD_FAIL";
     default:                return "NONE";
     }
 }
@@ -343,6 +345,8 @@ void km003c_set_pd_wanted(km003c_dev_t *d, int on) {
         return;
     }
     d->want_pd = on ? 1u : 0u;
+    d->pd_failures = 0;
+    d->pd_retry_until_us = 0;
     saved_pref_save(d, 0, pex_us());
     if (d->st == KM_ST_READY && d->op == KM_OP_NONE && !km003c_dfu_is_active_for(d)) {
         if (on && !d->pd_on) {
@@ -663,7 +667,11 @@ static int try_usb_reset(km003c_dev_t *d, uint64_t now_us, const char *why) {
 
 static void on_pd_record_cb(void *ctx, const km_pd_record_t *rec) {
     km003c_dev_t *d = (km003c_dev_t *)ctx;
-    if (!d || !d->registered || !s_coord_vt || !s_coord_vt->ingest_pd) {
+    if (!d) {
+        return;
+    }
+    d->diag.pd_events++;
+    if (!d->registered || !s_coord_vt || !s_coord_vt->ingest_pd) {
         return;
     }
     meter_pd_event_t ev;
@@ -671,7 +679,7 @@ static void on_pd_record_cb(void *ctx, const km_pd_record_t *rec) {
     ev.ts_us = rec->t_us;
     ev.meter_ms = rec->dev_ms;
     ev.sop = rec->sop;
-    ev.cc_pin = 0u;
+    ev.cc_pin = (rec->kind != KM_PD_MSG) ? (uint8_t)(rec->ev >> 4) : 0u;
     ev.tx = rec->tx;
     switch (rec->kind) {
     case KM_PD_MSG:         ev.kind = METER_PD_EV_MSG;        break;
@@ -1482,10 +1490,29 @@ static void dev_on_start_failed(km003c_dev_t *d, uint64_t now_us, const char *re
     km003c_notify_state(d);
 }
 
+static void dev_on_pd_failed(km003c_dev_t *d, uint64_t now_us, const char *reason) {
+    d->pd_on = 0;
+    d->diag.pd_err++;
+    d->pd_failures++;
+    uint64_t backoff_us = (d->pd_failures <= 1u) ? 2000000ull : 5000000ull;
+    d->pd_retry_until_us = now_us + backoff_us;
+    d->op = KM_OP_NONE;
+    d->op_step = 0;
+    d->op_retries = 0;
+    dev_note_err(d, reason);
+    dev_log_evt(d, now_us, KM_EVT_PD_FAIL, d->pd_failures,
+                (uint16_t)(int16_t)d->diag.last_usb_status);
+    km003c_notify_state(d);
+}
+
 static void dev_start_op(km003c_dev_t *d) {
     switch (d->op) {
     case KM_OP_START:
         if (d->op_step == 0u) {
+            /* Firmware may reset PD analyzer on STOP_GRAPH; clear pd_on so step 3
+             * chains KM_OP_PD_ON cleanly after START_GRAPH succeeds. */
+            d->pd_on = 0;
+            d->pd_retry_until_us = 0;
             d->op_step = 1u;
             d->txn_for_op = 1;
             dev_start_txn_ctrl(d, KM_PKT_STOP_GRAPH, 0u, 1);
@@ -1522,6 +1549,8 @@ static void dev_start_op(km003c_dev_t *d) {
 
     case KM_OP_STOP:
         if (d->op_step == 0u) {
+            d->pd_on = 0;
+            d->pd_retry_until_us = 0;
             d->op_step = 1u;
             d->txn_for_op = 1;
             dev_start_txn_ctrl(d, KM_PKT_STOP_GRAPH, 0u, 1);
@@ -1533,8 +1562,30 @@ static void dev_start_op(km003c_dev_t *d) {
         break;
 
     case KM_OP_PD_ON:
-        d->txn_for_op = 1;
-        dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 0u, 1);
+        if (d->op_step == 0u) {
+            uint64_t now_us = pex_us();
+            int auth_stale = (d->auth_level == 0 || d->last_auth_us == 0ull ||
+                              now_us < d->last_auth_us ||
+                              (now_us - d->last_auth_us) > KM_AUTH_STALE_US);
+            if (d->have_hwid && auth_stale) {
+                dev_log_evt(d, now_us, KM_EVT_AUTH_STALE, (uint8_t)d->auth_level, 0);
+                d->op_step = 1u;
+                d->txn_for_op = 1;
+                dev_start_txn_auth(d);
+            } else {
+                d->op_step = 2u;
+                d->txn_for_op = 1;
+                dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 0u, 1);
+            }
+        } else if (d->op_step == 1u) {
+            d->op_step = 2u;
+            d->txn_for_op = 1;
+            dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 0u, 1);
+        } else if (d->op_step == 3u) {
+            d->op_step = 1u;
+            d->txn_for_op = 1;
+            dev_start_txn_auth(d);
+        }
         break;
 
     case KM_OP_PD_OFF:
@@ -1678,22 +1729,46 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
         return;
 
     case KM_OP_PD_ON:
+        if (d->op_step == 1u) {
+            if (!prev_ok) {
+                dev_on_pd_failed(d, now_us, "pd auth failed");
+                return;
+            }
+            dev_start_op(d); /* now sends KM_PKT_ENABLE_PD */
+            return;
+        }
         if (prev_ok) {
             d->pd_on = 1;
-            d->want_pd = 1;
+            d->pd_failures = 0;
+            d->pd_retry_until_us = 0;
+            d->diag.pd_ok++;
+            d->op = KM_OP_NONE;
+            d->op_step = 0;
+            d->op_retries = 0;
+            dev_log_evt(d, now_us, KM_EVT_PD_OK, (uint8_t)d->auth_level, 0);
+            km003c_notify_state(d);
+            return;
         }
-        d->op = KM_OP_NONE;
-        d->op_step = 0;
-        km003c_notify_state(d);
+        if (d->op_retries == 0u && d->have_hwid && pkt && pkt->type == KM_PKT_REJECTED) {
+            d->op_retries = 1u;
+            d->op_step = 3u;
+            dev_start_op(d); /* re-auth then retry ENABLE_PD */
+            return;
+        }
+        dev_on_pd_failed(d, now_us, "enable pd failed");
         return;
 
     case KM_OP_PD_OFF:
         if (prev_ok) {
             d->pd_on = 0;
-            d->want_pd = 0;
+            d->pd_failures = 0;
+            d->pd_retry_until_us = 0;
+        } else {
+            d->pd_retry_until_us = now_us + 2000000ull;
         }
         d->op = KM_OP_NONE;
         d->op_step = 0;
+        d->op_retries = 0;
         km003c_notify_state(d);
         return;
 
@@ -1782,6 +1857,7 @@ static void finish_boot_probe(km003c_dev_t *d) {
     /* Bootloader detection: num_itf == 1 OR product string contains "BOOT" */
     if (d->num_itf == 1u || contains_boot_ci(d->prod_str)) {
         d->is_boot = 1;
+        d->want_pd = 0u;
         d->st = KM_ST_BOOT;
         km003c_copy_str(d->model, sizeof(d->model), "KM003C");
         km003c_copy_str(d->fw, sizeof(d->fw), "BOOT");
@@ -1791,6 +1867,7 @@ static void finish_boot_probe(km003c_dev_t *d) {
         km003c_dfu_on_attach(d);
     } else {
         d->is_boot = 0;
+        d->want_pd = 1u;
         pex_log(PEX_LOG_INFO, "slot=%u attached in APP mode (itf=%u prod=\"%s\" cdc=%u)",
                 (unsigned)d->slot, (unsigned)d->num_itf, d->prod_str, (unsigned)d->has_cdc);
         km003c_dfu_on_attach(d);
@@ -1826,6 +1903,7 @@ static void handle_attach(uint32_t dev_handle) {
     d->num_itf = info.num_itf;
     d->idx_prod = info.idx_prod;
     d->rate = KM_RATE_10;
+    d->want_pd = 1u;
     d->bound_us = pex_us();
     {
         km_saved_pref_t *pref = saved_pref_find(d->hub_addr, d->hub_port, 0);
@@ -1835,7 +1913,6 @@ static void handle_attach(uint32_t dev_handle) {
             }
             if (pref->auto_resume && d->bound_us <= pref->auto_resume_until_us) {
                 d->want_streaming = 1;
-                d->want_pd = pref->want_pd;
             }
             pref->auto_resume = 0;
         }
@@ -2420,6 +2497,17 @@ static void dev_tick(km003c_dev_t *d, uint64_t now_us) {
         return;
     }
 
+    /* 1c. Reconcile passive USB PD sniffer state (always-on with bounded retry) */
+    if (d->op == KM_OP_NONE && d->want_pd != d->pd_on &&
+        (d->pd_retry_until_us == 0ull || now_us >= d->pd_retry_until_us)) {
+        d->pd_retry_until_us = 0;
+        d->op = d->want_pd ? KM_OP_PD_ON : KM_OP_PD_OFF;
+        d->op_step = 0;
+        d->op_retries = 0;
+        dev_start_op(d);
+        return;
+    }
+
     /* 2. 9 s liveness watchdog -> soft resume, then rate-limited USB reset */
     if (now_us > d->last_valid_reply_us &&
         (now_us - d->last_valid_reply_us) >= (uint64_t)KM_LIVENESS_MS * 1000ull) {
@@ -2595,6 +2683,8 @@ static int op_km003c_diag(void *arg, const char *params, char *reply, size_t cap
         pex_jw_int(&w, "txn_phase", (int64_t)d->txn_phase);
         pex_jw_bool(&w, "want_streaming", d->want_streaming);
         pex_jw_bool(&w, "streaming", d->streaming);
+        pex_jw_bool(&w, "want_pd", d->want_pd);
+        pex_jw_bool(&w, "pd_on", d->pd_on);
         pex_jw_int(&w, "rate_sps", (int64_t)km_rate_sps((enum km_rate)d->rate));
         pex_jw_int(&w, "auth_level", (int64_t)d->auth_level);
         pex_jw_int(&w, "silent_restarts", (int64_t)d->silent_restarts);
@@ -2614,6 +2704,9 @@ static int op_km003c_diag(void *arg, const char *params, char *reply, size_t cap
         pex_jw_int(&w, "pkt_rejected", (int64_t)d->diag.pkt_rejected);
         pex_jw_int(&w, "auth_ok", (int64_t)d->diag.auth_ok);
         pex_jw_int(&w, "auth_err", (int64_t)d->diag.auth_err);
+        pex_jw_int(&w, "pd_ok", (int64_t)d->diag.pd_ok);
+        pex_jw_int(&w, "pd_err", (int64_t)d->diag.pd_err);
+        pex_jw_int(&w, "pd_events", (int64_t)d->diag.pd_events);
         pex_jw_int(&w, "usb_resets", (int64_t)d->diag.usb_resets);
         pex_jw_end(&w);
         pex_jw_int(&w, "last_pkt_type", (int64_t)d->diag.last_pkt_type);

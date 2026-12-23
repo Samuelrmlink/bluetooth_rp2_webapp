@@ -857,9 +857,11 @@ static pex_bus_op_fn m_km_diag_op = NULL;
 static int m_km_usb_resets = 0;
 static int m_km_auth_tx_count = 0;
 static int m_km_start_graph_tx_count = 0;
+static int m_km_enable_pd_tx_count = 0;
 static uint8_t m_km_tx_order[64];
 static int m_km_tx_order_n = 0;
 static int m_km_fail_start_graph = 0;
+static int m_km_fail_enable_pd = 0; /* >0: reject that many ENABLE_PD attempts (or <0: always reject) */
 static int m_km_fail_auth = 0;
 static uint8_t m_km_last_out_pkt[64];
 static uint16_t m_km_last_out_len = 0;
@@ -869,7 +871,10 @@ static meter_ctrl_fn m_km_ctrl_fn = NULL;
 static void *m_km_ctrl_ctx = NULL;
 static uint32_t m_km_reg_dev_id = 0;
 static uint8_t m_km_coord_streaming = 0;
+static uint8_t m_km_coord_pd_on = 0;
 static int m_km_ingested_samples = 0;
+static int m_km_ingested_pd_count = 0;
+static meter_pd_event_t m_km_last_pd_ev;
 
 static uint64_t pex_us(void) { return m_km_now_us; }
 static int pex_has(uint32_t g) { (void)g; return 1; }
@@ -892,12 +897,18 @@ static void mock_coord_dev_unregister(uint32_t id, uint8_t r) { (void)id; (void)
 static int mock_coord_ingest_samples(uint32_t id, const meter_sample_t *s, size_t n) {
     (void)id; (void)s; m_km_ingested_samples += (int)n; return (int)n;
 }
-static int mock_coord_ingest_pd(uint32_t id, const meter_pd_event_t *e) { (void)id; (void)e; return 0; }
+static int mock_coord_ingest_pd(uint32_t id, const meter_pd_event_t *e) {
+    (void)id;
+    if (e) { m_km_last_pd_ev = *e; }
+    m_km_ingested_pd_count++;
+    return 0;
+}
 static void mock_coord_heartbeat(uint32_t id) { (void)id; }
 static void mock_coord_update_state(uint32_t id, uint8_t streaming, uint16_t sps,
                                     uint8_t pd_on, int64_t e, int64_t c) {
-    (void)id; (void)sps; (void)pd_on; (void)e; (void)c;
+    (void)id; (void)sps; (void)e; (void)c;
     m_km_coord_streaming = streaming;
+    m_km_coord_pd_on = pd_on;
 }
 static const meter_coord_vtable_t m_mock_coord_vt = {
     .version        = METER_ABI_VERSION,
@@ -976,6 +987,7 @@ int pex_usb_xfer(uint32_t h, uint8_t ep, uint8_t *buf, uint16_t len, uint32_t tm
         if (m_km_tx_order_n < 64) { m_km_tx_order[m_km_tx_order_n++] = ptype; }
         if (ptype == KM_PKT_STREAMING_AUTH) { m_km_auth_tx_count++; }
         if (ptype == KM_PKT_START_GRAPH)    { m_km_start_graph_tx_count++; }
+        if (ptype == KM_PKT_ENABLE_PD)      { m_km_enable_pd_tx_count++; }
     }
     m_usb_req_t *r = &m_usb_q[m_usb_q_tail % 8];
     r->active = 1; r->handle = h; r->ep = ep; r->len = len; r->tag = tag;
@@ -1071,6 +1083,24 @@ static void pump_mock_usb_once(void) {
         return;
     }
 
+    if (ptype == KM_PKT_ENABLE_PD) {
+        if (m_km_fail_enable_pd != 0) {
+            if (m_km_fail_enable_pd > 0) { m_km_fail_enable_pd--; }
+            resp[0] = KM_PKT_REJECTED;
+            resp[1] = tid;
+            ev.status = PEX_USB_OK;
+            ev.actual_len = 4u;
+            m_km_usb_cb(&ev, resp, NULL);
+            return;
+        }
+        resp[0] = KM_PKT_ACCEPT;
+        resp[1] = tid;
+        ev.status = PEX_USB_OK;
+        ev.actual_len = 4u;
+        m_km_usb_cb(&ev, resp, NULL);
+        return;
+    }
+
     if (ptype == KM_PKT_GET_DATA && m_km_send_adc_on_getdata) {
         /* Build PUTDATA with 1 ADCQUEUE sample (20 B) -> 4 (hdr) + 4 (ext) + 20 = 28 B */
         uint32_t words = 6u; /* 24 B = 6 words */
@@ -1109,13 +1139,18 @@ static void setup_ready_km003c(void) {
     m_km_usb_resets = 0;
     m_km_auth_tx_count = 0;
     m_km_start_graph_tx_count = 0;
+    m_km_enable_pd_tx_count = 0;
     m_km_tx_order_n = 0;
     m_km_fail_start_graph = 0;
+    m_km_fail_enable_pd = 0;
     m_km_fail_auth = 0;
     m_km_send_adc_on_getdata = 0;
     m_km_adc_seq = 0;
     m_km_coord_streaming = 0;
+    m_km_coord_pd_on = 0;
     m_km_ingested_samples = 0;
+    m_km_ingested_pd_count = 0;
+    memset(&m_km_last_pd_ev, 0, sizeof(m_km_last_pd_ev));
     m_usb_q_head = m_usb_q_tail = 0;
 
     pex_main(NULL, PEX_INIT, NULL);
@@ -1147,6 +1182,7 @@ static void setup_ready_km003c(void) {
     m_km_tx_order_n = 0;
     m_km_auth_tx_count = 0;
     m_km_start_graph_tx_count = 0;
+    m_km_enable_pd_tx_count = 0;
 }
 
 static void test_stale_auth_reauth_before_start(void) {
@@ -1234,10 +1270,113 @@ static void test_want_streaming_retry_reset_and_diag(void) {
     CHECK(strstr(diag_buf, "\"st\":\"ready\"") != NULL);
     CHECK(strstr(diag_buf, "\"want_streaming\":true") != NULL);
     CHECK(strstr(diag_buf, "\"streaming\":true") != NULL);
+    CHECK(strstr(diag_buf, "\"want_pd\":true") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_on\":true") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_ok\":") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_err\":") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_events\":") != NULL);
     CHECK(strstr(diag_buf, "\"usb_resets\":1") != NULL);
     CHECK(strstr(diag_buf, "\"adc_batches\":") != NULL);
     CHECK(strstr(diag_buf, "\"events\":[") != NULL);
     CHECK(strstr(diag_buf, "\"USB_RESET\"") != NULL);
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+}
+
+static void test_always_on_pd_auth_retry_cc_pin_and_diag(void) {
+    setup_ready_km003c();
+    km003c_dev_t *d = &s_devs[0];
+
+    /* 1. Always-on PD: handle_attach sets want_pd=1; stale auth must re-auth BEFORE ENABLE_PD */
+    CHECK(d->want_pd == 1);
+    CHECK(d->pd_on == 0);
+    m_km_now_us += 70000000ull; /* >60s stale auth */
+    d->last_valid_reply_us = m_km_now_us;
+    d->last_keepalive_us = m_km_now_us;
+    pump_km_machine(10, 5000ull);
+    CHECK(d->pd_on == 1);
+    CHECK(m_km_coord_pd_on == 1);
+    CHECK(d->diag.pd_ok == 1);
+    CHECK(m_km_auth_tx_count == 1);
+    CHECK(m_km_enable_pd_tx_count == 1);
+    int idx_auth = -1, idx_pd = -1;
+    for (int i = 0; i < m_km_tx_order_n; i++) {
+        if (m_km_tx_order[i] == KM_PKT_STREAMING_AUTH && idx_auth < 0) { idx_auth = i; }
+        if (m_km_tx_order[i] == KM_PKT_ENABLE_PD && idx_pd < 0)        { idx_pd = i; }
+    }
+    CHECK(idx_auth >= 0 && idx_pd > idx_auth);
+
+    /* 2. KM_OP_START clears pd_on on STOP_GRAPH and re-enables PD after START_GRAPH;
+     *    if ENABLE_PD is rejected once, it re-auths and retries ENABLE_PD! */
+    m_km_tx_order_n = 0;
+    m_km_auth_tx_count = 0;
+    m_km_enable_pd_tx_count = 0;
+    m_km_fail_enable_pd = 1; /* reject first ENABLE_PD -> triggers re-auth + retry */
+    char reply[128];
+    CHECK(meter_ctrl_dispatch(d, 1u, METER_CMD_START, 10u, "{}", reply, sizeof(reply)) > 0);
+    pump_km_machine(20, 5000ull);
+    CHECK(d->streaming == 1);
+    CHECK(d->want_pd == 1);
+    CHECK(d->pd_on == 1);
+    CHECK(m_km_enable_pd_tx_count == 2);
+    CHECK(m_km_auth_tx_count == 1); /* re-auth triggered by KM_PKT_REJECTED */
+    CHECK(d->diag.pd_ok == 2);
+
+    /* 3. Persistent ENABLE_PD rejection backs off (2s -> 5s) and reconciles on recovery */
+    CHECK(meter_ctrl_dispatch(d, 1u, METER_CMD_STOP, 0u, "{}", reply, sizeof(reply)) > 0);
+    m_km_fail_enable_pd = -1; /* always reject */
+    pump_km_machine(20, 5000ull);
+    CHECK(d->streaming == 0);
+    CHECK(d->want_pd == 1); /* preserved across STOP */
+    CHECK(d->pd_on == 0);
+    CHECK(d->diag.pd_err == 1);
+    CHECK(d->pd_retry_until_us > m_km_now_us);
+    /* Advance past 2 s backoff -> recovers when device stops rejecting */
+    m_km_fail_enable_pd = 0;
+    m_km_now_us += 2100000ull;
+    d->last_valid_reply_us = m_km_now_us;
+    d->last_keepalive_us = m_km_now_us;
+    pump_km_machine(10, 5000ull);
+    CHECK(d->pd_on == 1);
+    CHECK(d->diag.pd_ok == 3);
+
+    /* 4. on_pd_record_cb populates cc_pin from (rec->ev >> 4) for non-message events */
+    km_pd_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.t_us = m_km_now_us;
+    rec.dev_ms = 123u;
+    rec.kind = KM_PD_CONNECT;
+    rec.ev = (uint8_t)((2u << 4) | KM_PD_EV_ATTACH); /* CC2 attach */
+    on_pd_record_cb(d, &rec);
+    CHECK(m_km_ingested_pd_count == 1);
+    CHECK(m_km_last_pd_ev.kind == METER_PD_EV_ATTACH);
+    CHECK(m_km_last_pd_ev.cc_pin == 2u);
+    CHECK(d->diag.pd_events == 1u);
+
+    const uint8_t gcrc[2] = { 0x41u, 0x00u };
+    memset(&rec, 0, sizeof(rec));
+    rec.t_us = m_km_now_us + 1000ull;
+    rec.dev_ms = 124u;
+    rec.kind = KM_PD_MSG;
+    rec.sop = 0u;
+    rec.ev = 0x20u; /* ignored for KM_PD_MSG */
+    rec.data = gcrc;
+    rec.data_len = 2u;
+    on_pd_record_cb(d, &rec);
+    CHECK(m_km_ingested_pd_count == 2);
+    CHECK(m_km_last_pd_ev.kind == METER_PD_EV_MSG);
+    CHECK(m_km_last_pd_ev.cc_pin == 0u);
+    CHECK(d->diag.pd_events == 2u);
+
+    /* 5. km003c.diag reflects PD counters */
+    char diag_buf[2048];
+    int dn = m_km_diag_op(NULL, "{}", diag_buf, sizeof(diag_buf));
+    CHECK(dn > 100);
+    CHECK(strstr(diag_buf, "\"want_pd\":true") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_on\":true") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_ok\":3") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_err\":1") != NULL);
+    CHECK(strstr(diag_buf, "\"pd_events\":2") != NULL);
 
     pex_main(NULL, PEX_APP_STOP, NULL);
 }
@@ -1259,6 +1398,7 @@ int main(void) {
     RUN_TEST(test_protocol_trigger_parsers);
     RUN_TEST(test_stale_auth_reauth_before_start);
     RUN_TEST(test_want_streaming_retry_reset_and_diag);
+    RUN_TEST(test_always_on_pd_auth_retry_cc_pin_and_diag);
 
     printf("\nKM003C host tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -239,6 +239,54 @@ static void jobs(void) {
     for (int i = 0; i < SDJ_FILES; i++) { if (fh[i] >= 0) { sdj_close_async(fh[i]); } }
     passes(20);
     CHECK(sd_xfer_active() == 0, "job: the borrowed transfer ring went back");
+
+    /* Fair interleaving + 512 B fallback buffer when all SD_XFERS slots are held
+     * by HTTP transfers (simulating Fruit Jam CONFIG_SD_XFERS=1 starvation). */
+    {
+        struct sd_reply br;
+        int held[SD_XFERS];
+        for (int i = 0; i < SD_XFERS; i++) {
+            held[i] = sd_xfer_start(SD_OP_GET, "logs/2026/big.bin", NULL, 0, &br);
+        }
+        bool all_held = true;
+        for (int i = 0; i < SD_XFERS; i++) {
+            if (held[i] < 0) { all_held = false; }
+        }
+        CHECK(all_held && sd_xfer_active() == SD_XFERS, "interleave: all xfer slots held by GETs");
+        passes(50); /* let worker fill first transfer ring and enter wait_peer() */
+
+        /* Oversized write (>512 B) must be refused rather than overflowing 512 B fallback */
+        sdj_t bigw;
+        memset(&bigw, 0, sizeof bigw);
+        bigw.op = SDJ_WRITE; bigw.file = 0; bigw.len = 1024;
+        uint32_t btok = 0;
+        CHECK(!sdj_post(&bigw, &btok), "interleave: >512 B write refused when all rings busy");
+
+        /* 512 B write + read + close must complete via fallback while GETs stay open */
+        static uint8_t fb_out[512];
+        r = job(SDJ_OPEN, "lua/interleave.bin", NULL, 0, LS_WR, 0, 0, NULL, NULL);
+        CHECK(r.rc >= 0, "interleave: SDJ_OPEN succeeds while all xfer slots busy");
+        int ifd = r.rc;
+        if (ifd >= 0) {
+            r = job(SDJ_WRITE, NULL, NULL, ifd, 0, 512, 0, big, NULL);
+            CHECK(r.rc == 512, "interleave: 512 B SDJ_WRITE succeeds via fallback buffer");
+            CHECK(job(SDJ_CLOSE, NULL, NULL, ifd, 0, 0, 0, NULL, NULL).rc == LS_OK, "interleave: SDJ_CLOSE");
+            r = job(SDJ_OPEN, "lua/interleave.bin", NULL, 0, LS_RD, 0, 0, NULL, NULL);
+            CHECK(r.rc >= 0, "interleave: reopen for read");
+            if (r.rc >= 0) {
+                int rfd = r.rc;
+                /* Requesting >512 B read must clamp safely to 512 B via fallback */
+                r = job(SDJ_READ, NULL, NULL, rfd, 0, 1024, 0, NULL, fb_out);
+                CHECK(r.rc == 512 && !memcmp(fb_out, big, 512), "interleave: clamped 512 B SDJ_READ matches");
+                job(SDJ_CLOSE, NULL, NULL, rfd, 0, 0, 0, NULL, NULL);
+            }
+        }
+        for (int i = 0; i < SD_XFERS; i++) {
+            if (held[i] >= 0) { sd_xfer_release(held[i]); }
+        }
+        passes(100);
+        CHECK(sd_xfer_active() == 0, "interleave: all held xfer slots released cleanly");
+    }
 }
 
 /* PUT `n` bytes; returns the HTTP status the transfer ended with. */

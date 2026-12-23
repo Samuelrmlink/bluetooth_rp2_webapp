@@ -15,6 +15,7 @@
 #include "fs/fs_watch.h"
 #include "sd/sd_card.h"
 #include "sd/sd_core.h"
+#include "sd/sd_jobs.h"
 #include "sd/sd_port.h"
 #include "sd/sd_status_json.h"
 #include "sd/sd_store.h"
@@ -448,6 +449,7 @@ static bool wait_peer(struct xfer *t) {
     if (released(t)) {
         return false;
     }
+    sdj_run();
     sdw_idle(5000);
     return !released(t);
 }
@@ -697,6 +699,9 @@ static void run_get_file(struct xfer *t) {
         sdw_unlock();
         left -= (uint64_t)r;
         sdw_maybe_yield(2000);
+        if (sdj_run()) {
+            sdw_maybe_yield(2000);
+        }
     }
     ls_close(f);
     finish(t, SDX_DONE, 200, 0, NULL);
@@ -817,6 +822,9 @@ static void run_put(struct xfer *t) {
             sdw_unlock();
             got += k;
             sdw_maybe_yield(2000);
+            if (sdj_run()) {
+                sdw_maybe_yield(2000);
+            }
             continue;
         }
         if (in_done) {

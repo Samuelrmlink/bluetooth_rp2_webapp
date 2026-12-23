@@ -656,11 +656,8 @@ int km003c_trigger_cmd_pdtest(km003c_dev_t *d, const char *params_json, char *ou
 
     if (req.op == KM_PDTEST_MODE) {
         t->pd_mode = req.mode;
-        if (req.mode == KM_PDMODE_IDLE) {
-            km003c_set_pd_wanted(d, 0);
-        } else {
-            km003c_set_pd_wanted(d, 1);
-        }
+        /* Always restore passive USB PD sniffing even when exiting active MONITOR/EMARKER to IDLE */
+        km003c_set_pd_wanted(d, 1);
         uint8_t cmd[64];
         size_t n = km_trigger_format_pd_cmd(&req, cmd, sizeof(cmd));
         if (n > 0u && d->has_cdc && (req.mode == KM_PDMODE_MONITOR || req.mode == KM_PDMODE_EMARKER || req.mode == KM_PDMODE_IDLE)) {
@@ -672,7 +669,7 @@ int km003c_trigger_cmd_pdtest(km003c_dev_t *d, const char *params_json, char *ou
         pex_jw_bool(&w, "ok", 1);
         pex_jw_str(&w, "op", "MODE");
         pex_jw_str(&w, "mode", km_pdmode_name(t->pd_mode));
-        pex_jw_bool(&w, "pd_on", req.mode != KM_PDMODE_IDLE);
+        pex_jw_bool(&w, "pd_on", d->want_pd);
         pex_jw_bool(&w, "cdc_sent", cdc_sent);
         pex_jw_end(&w);
         return pex_jw_finish(&w);

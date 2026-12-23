@@ -310,55 +310,229 @@ static uint8_t s_fb_pd_tx[METER_LOG_PD_BUF_CAP];
 static uint8_t s_fb_sd_used;
 static uint8_t s_fb_pd_used;
 
-static void alloc_sd_pair(meter_logger_t *lg, uint8_t **buf_out, uint8_t **tx_out) {
-    if (*buf_out && *tx_out) { return; }
+static void alloc_sd_pair(meter_logger_t *lg, meter_log_stream_t *st) {
+    if (st->sd_buf && st->sd_tx) { return; }
+    if (lg->fs.psram_alloc) {
+        uint8_t *b = (uint8_t *)lg->fs.psram_alloc(METER_LOG_PSRAM_SD_CAP);
+        uint8_t *t = b ? (uint8_t *)lg->fs.psram_alloc(METER_LOG_PSRAM_SD_TX_CAP) : NULL;
+        if (b && t) {
+            st->sd_buf = b;
+            st->sd_tx = t;
+            st->sd_cap = METER_LOG_PSRAM_SD_CAP;
+            st->sd_tx_cap = METER_LOG_PSRAM_SD_TX_CAP;
+            st->sd_rd = 0u;
+            st->sd_fill = 0u;
+            st->sd_in_psram = 1u;
+            return;
+        }
+        if (b && lg->fs.psram_free) { lg->fs.psram_free(b); }
+    }
     if (lg->fs.alloc) {
         uint8_t *b = (uint8_t *)lg->fs.alloc(METER_LOG_CHUNK_BYTES);
         uint8_t *t = b ? (uint8_t *)lg->fs.alloc(METER_LOG_CHUNK_BYTES) : NULL;
-        if (b && t) { *buf_out = b; *tx_out = t; return; }
+        if (b && t) {
+            st->sd_buf = b;
+            st->sd_tx = t;
+            st->sd_cap = METER_LOG_CHUNK_BYTES;
+            st->sd_tx_cap = METER_LOG_CHUNK_BYTES;
+            st->sd_rd = 0u;
+            st->sd_fill = 0u;
+            st->sd_in_psram = 0u;
+            return;
+        }
         if (b && lg->fs.free) { lg->fs.free(b); }
     }
     if (!s_fb_sd_used) {
         s_fb_sd_used = 1u;
-        *buf_out = s_fb_sd_buf;
-        *tx_out = s_fb_sd_tx;
+        st->sd_buf = s_fb_sd_buf;
+        st->sd_tx = s_fb_sd_tx;
+        st->sd_cap = METER_LOG_CHUNK_BYTES;
+        st->sd_tx_cap = METER_LOG_CHUNK_BYTES;
+        st->sd_rd = 0u;
+        st->sd_fill = 0u;
+        st->sd_in_psram = 0u;
     }
 }
 
-static void alloc_pd_pair(meter_logger_t *lg, uint8_t **buf_out, uint8_t **tx_out) {
-    if (*buf_out && *tx_out) { return; }
+static void alloc_pd_pair(meter_logger_t *lg, meter_log_stream_t *st) {
+    if (st->pd_buf && st->pd_tx) { return; }
+    if (lg->fs.psram_alloc) {
+        uint8_t *b = (uint8_t *)lg->fs.psram_alloc(METER_LOG_PSRAM_PD_CAP);
+        uint8_t *t = b ? (uint8_t *)lg->fs.psram_alloc(METER_LOG_PSRAM_PD_TX_CAP) : NULL;
+        if (b && t) {
+            st->pd_buf = b;
+            st->pd_tx = t;
+            st->pd_buf_cap = METER_LOG_PSRAM_PD_CAP;
+            st->pd_tx_cap = METER_LOG_PSRAM_PD_TX_CAP;
+            st->pd_rd = 0u;
+            st->pd_fill = 0u;
+            st->pd_sd_in_psram = 1u;
+            return;
+        }
+        if (b && lg->fs.psram_free) { lg->fs.psram_free(b); }
+    }
     if (lg->fs.alloc) {
         uint8_t *b = (uint8_t *)lg->fs.alloc(METER_LOG_PD_BUF_CAP);
         uint8_t *t = b ? (uint8_t *)lg->fs.alloc(METER_LOG_PD_BUF_CAP) : NULL;
-        if (b && t) { *buf_out = b; *tx_out = t; return; }
+        if (b && t) {
+            st->pd_buf = b;
+            st->pd_tx = t;
+            st->pd_buf_cap = METER_LOG_PD_BUF_CAP;
+            st->pd_tx_cap = METER_LOG_PD_BUF_CAP;
+            st->pd_rd = 0u;
+            st->pd_fill = 0u;
+            st->pd_sd_in_psram = 0u;
+            return;
+        }
         if (b && lg->fs.free) { lg->fs.free(b); }
     }
     if (!s_fb_pd_used) {
         s_fb_pd_used = 1u;
-        *buf_out = s_fb_pd_buf;
-        *tx_out = s_fb_pd_tx;
+        st->pd_buf = s_fb_pd_buf;
+        st->pd_tx = s_fb_pd_tx;
+        st->pd_buf_cap = METER_LOG_PD_BUF_CAP;
+        st->pd_tx_cap = METER_LOG_PD_BUF_CAP;
+        st->pd_rd = 0u;
+        st->pd_fill = 0u;
+        st->pd_sd_in_psram = 0u;
+    }
+}
+
+static void alloc_ram_ring(meter_logger_t *lg, meter_log_stream_t *st) {
+    if (st->ram_ring) { return; }
+    if (lg->fs.psram_alloc) {
+        meter_sample_t *p = (meter_sample_t *)lg->fs.psram_alloc(
+            METER_LOG_PSRAM_RAM_CAP * sizeof(meter_sample_t));
+        if (p) {
+            st->ram_ring = p;
+            st->ram_cap = METER_LOG_PSRAM_RAM_CAP;
+            st->ram_in_psram = 1u;
+            return;
+        }
+    }
+    if (lg->fs.alloc) {
+        uint32_t rcap = METER_LOG_RAM_CAP;
+        st->ram_ring = (meter_sample_t *)lg->fs.alloc(rcap * sizeof(meter_sample_t));
+        if (!st->ram_ring && rcap > 32u) {
+            rcap = 32u;
+            st->ram_ring = (meter_sample_t *)lg->fs.alloc(rcap * sizeof(meter_sample_t));
+        }
+        if (st->ram_ring) {
+            st->ram_cap = rcap;
+            st->ram_in_psram = 0u;
+        }
+    }
+}
+
+static void alloc_pd_ring(meter_logger_t *lg, meter_log_stream_t *st) {
+    if (st->pd_ring) { return; }
+    if (lg->fs.psram_alloc) {
+        meter_pd_event_t *p = (meter_pd_event_t *)lg->fs.psram_alloc(
+            METER_LOG_PSRAM_PD_RAM * sizeof(meter_pd_event_t));
+        if (p) {
+            st->pd_ring = p;
+            st->pd_cap = METER_LOG_PSRAM_PD_RAM;
+            st->pd_ring_in_psram = 1u;
+            return;
+        }
+    }
+    if (lg->fs.alloc) {
+        st->pd_ring = (meter_pd_event_t *)lg->fs.alloc(
+            METER_LOG_PD_RAM_CAP * sizeof(meter_pd_event_t));
+        if (st->pd_ring) {
+            st->pd_cap = METER_LOG_PD_RAM_CAP;
+            st->pd_ring_in_psram = 0u;
+        }
     }
 }
 
 static void free_stream_buffers(meter_logger_t *lg, meter_log_stream_t *st) {
-    if (st->ram_ring) { if (lg->fs.free) { lg->fs.free(st->ram_ring); } st->ram_ring = NULL; }
-    if (st->pd_ring)  { if (lg->fs.free) { lg->fs.free(st->pd_ring); }  st->pd_ring = NULL; }
+    if (st->ram_ring) {
+        if (st->ram_in_psram) {
+            if (lg->fs.psram_free) { lg->fs.psram_free(st->ram_ring); }
+        } else if (lg->fs.free) {
+            lg->fs.free(st->ram_ring);
+        }
+        st->ram_ring = NULL;
+        st->ram_cap = 0u;
+        st->ram_in_psram = 0u;
+    }
+    if (st->pd_ring) {
+        if (st->pd_ring_in_psram) {
+            if (lg->fs.psram_free) { lg->fs.psram_free(st->pd_ring); }
+        } else if (lg->fs.free) {
+            lg->fs.free(st->pd_ring);
+        }
+        st->pd_ring = NULL;
+        st->pd_cap = 0u;
+        st->pd_ring_in_psram = 0u;
+    }
     if (st->sd_buf == s_fb_sd_buf) {
         s_fb_sd_used = 0u;
+        st->sd_buf = NULL;
+        st->sd_tx = NULL;
+    } else if (st->sd_in_psram) {
+        if (st->sd_buf && lg->fs.psram_free) { lg->fs.psram_free(st->sd_buf); }
+        if (st->sd_tx && lg->fs.psram_free)  { lg->fs.psram_free(st->sd_tx); }
         st->sd_buf = NULL;
         st->sd_tx = NULL;
     } else {
         if (st->sd_buf) { if (lg->fs.free) { lg->fs.free(st->sd_buf); } st->sd_buf = NULL; }
         if (st->sd_tx)  { if (lg->fs.free) { lg->fs.free(st->sd_tx); }  st->sd_tx = NULL; }
     }
+    st->sd_cap = 0u;
+    st->sd_rd = 0u;
+    st->sd_fill = 0u;
+    st->sd_tx_cap = 0u;
+    st->sd_in_psram = 0u;
+
     if (st->pd_buf == s_fb_pd_buf) {
         s_fb_pd_used = 0u;
+        st->pd_buf = NULL;
+        st->pd_tx = NULL;
+    } else if (st->pd_sd_in_psram) {
+        if (st->pd_buf && lg->fs.psram_free) { lg->fs.psram_free(st->pd_buf); }
+        if (st->pd_tx && lg->fs.psram_free)  { lg->fs.psram_free(st->pd_tx); }
         st->pd_buf = NULL;
         st->pd_tx = NULL;
     } else {
         if (st->pd_buf) { if (lg->fs.free) { lg->fs.free(st->pd_buf); } st->pd_buf = NULL; }
         if (st->pd_tx)  { if (lg->fs.free) { lg->fs.free(st->pd_tx); }  st->pd_tx = NULL; }
     }
+    st->pd_buf_cap = 0u;
+    st->pd_rd = 0u;
+    st->pd_fill = 0u;
+    st->pd_tx_cap = 0u;
+    st->pd_sd_in_psram = 0u;
+}
+
+static int ring_push(uint8_t *buf, uint32_t cap, uint32_t rd, uint32_t *fill,
+                     const void *src, uint32_t len) {
+    if (!buf || cap == 0u || *fill + len > cap) { return 0; }
+    uint32_t wr = (rd + *fill) % cap;
+    uint32_t first = cap - wr;
+    if (first > len) { first = len; }
+    memcpy(buf + wr, src, first);
+    if (len > first) {
+        memcpy(buf, (const uint8_t *)src + first, len - first);
+    }
+    *fill += len;
+    return 1;
+}
+
+static uint32_t ring_pop(const uint8_t *buf, uint32_t cap, uint32_t *rd, uint32_t *fill,
+                         uint8_t *dst, uint32_t max_len) {
+    if (!buf || !dst || cap == 0u || *fill == 0u || max_len == 0u) { return 0u; }
+    uint32_t n = (*fill < max_len) ? *fill : max_len;
+    uint32_t first = cap - *rd;
+    if (first > n) { first = n; }
+    memcpy(dst, buf + *rd, first);
+    if (n > first) {
+        memcpy(dst + first, buf, n - first);
+    }
+    *rd = (*rd + n) % cap;
+    *fill -= n;
+    return n;
 }
 
 /* ---- Lifecycle ----------------------------------------------------------- */
@@ -370,6 +544,7 @@ void meter_log_init(meter_logger_t *lg, const meter_log_fs_t *fs) {
     lg->cfg.pd_enabled = 1u;
     lg->cfg.min_free_pct = METER_LOG_DEFAULT_MIN_FREE_PCT;
     lg->cfg.flush_ms = 2000u;
+    lg->cfg.default_sps = METER_LOG_DEFAULT_SPS;
     lg->cfg.quota_mb = METER_LOG_DEFAULT_QUOTA_MB;
     str_copy(lg->cfg.root_dir, sizeof(lg->cfg.root_dir), "sd:/meter_logs");
     lg->io_fd = -1;
@@ -403,6 +578,9 @@ void meter_log_set_cfg(meter_logger_t *lg, const meter_log_cfg_t *cfg) {
     lg->cfg.min_free_pct = (cfg->min_free_pct > 50u) ? 50u : cfg->min_free_pct;
     if (cfg->flush_ms >= 100u && cfg->flush_ms <= 60000u) {
         lg->cfg.flush_ms = cfg->flush_ms;
+    }
+    if (cfg->default_sps >= 1u && cfg->default_sps <= 1000u) {
+        lg->cfg.default_sps = cfg->default_sps;
     }
     if (cfg->quota_mb >= 1u && cfg->quota_mb <= 16384u) {
         lg->cfg.quota_mb = cfg->quota_mb;
@@ -454,11 +632,12 @@ static void queue_mlog_header(meter_logger_t *lg, meter_log_stream_t *st, uint64
     str_copy(hdr.session_id, sizeof(hdr.session_id), st->session_id);
     hdr.desc = st->desc;
 
-    if (sizeof(hdr) <= METER_LOG_CHUNK_BYTES && st->sd_fill == 0u) {
-        memcpy(st->sd_buf, &hdr, sizeof(hdr));
-        st->sd_fill = (uint32_t)sizeof(hdr);
-        st->sd_hdr_queued = 1u;
-        st->sd_dirty = 1u;
+    if (sizeof(hdr) <= st->sd_cap && st->sd_fill == 0u) {
+        st->sd_rd = 0u;
+        if (ring_push(st->sd_buf, st->sd_cap, st->sd_rd, &st->sd_fill, &hdr, (uint32_t)sizeof(hdr))) {
+            st->sd_hdr_queued = 1u;
+            st->sd_dirty = 1u;
+        }
     }
 }
 
@@ -474,11 +653,12 @@ static void queue_mpd_header(meter_logger_t *lg, meter_log_stream_t *st) {
     str_copy(hdr.serial, sizeof(hdr.serial), st->desc.serial);
     str_copy(hdr.session_id, sizeof(hdr.session_id), st->session_id);
 
-    if (sizeof(hdr) <= METER_LOG_PD_BUF_CAP && st->pd_fill == 0u) {
-        memcpy(st->pd_buf, &hdr, sizeof(hdr));
-        st->pd_fill = (uint32_t)sizeof(hdr);
-        st->pd_hdr_queued = 1u;
-        st->pd_dirty = 1u;
+    if (sizeof(hdr) <= st->pd_buf_cap && st->pd_fill == 0u) {
+        st->pd_rd = 0u;
+        if (ring_push(st->pd_buf, st->pd_buf_cap, st->pd_rd, &st->pd_fill, &hdr, (uint32_t)sizeof(hdr))) {
+            st->pd_hdr_queued = 1u;
+            st->pd_dirty = 1u;
+        }
     }
 }
 
@@ -505,30 +685,17 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
                         slot->mlog_path, sizeof(slot->mlog_path),
                         slot->mpd_path, sizeof(slot->mpd_path));
     slot->last_flush_ms = lg_now_ms(lg);
+    slot->pd_last_flush_ms = slot->last_flush_ms;
 
     if (slot->rec_state == MLOG_REC_RECORDING && sd_hw_ready(lg)) {
-        alloc_sd_pair(lg, &slot->sd_buf, &slot->sd_tx);
+        alloc_sd_pair(lg, slot);
         if (desc->caps & METER_CAP_PD) {
-            alloc_pd_pair(lg, &slot->pd_buf, &slot->pd_tx);
+            alloc_pd_pair(lg, slot);
         }
     }
-    if (lg->fs.alloc) {
-        uint32_t rcap = METER_LOG_RAM_CAP;
-        slot->ram_ring = (meter_sample_t *)lg->fs.alloc(rcap * sizeof(meter_sample_t));
-        if (!slot->ram_ring && rcap > 32u) {
-            rcap = 32u;
-            slot->ram_ring = (meter_sample_t *)lg->fs.alloc(rcap * sizeof(meter_sample_t));
-        }
-        if (slot->ram_ring) {
-            slot->ram_cap = rcap;
-        }
-        if (desc->caps & METER_CAP_PD) {
-            slot->pd_ring = (meter_pd_event_t *)lg->fs.alloc(
-                METER_LOG_PD_RAM_CAP * sizeof(meter_pd_event_t));
-            if (slot->pd_ring) {
-                slot->pd_cap = METER_LOG_PD_RAM_CAP;
-            }
-        }
+    alloc_ram_ring(lg, slot);
+    if (desc->caps & METER_CAP_PD) {
+        alloc_pd_ring(lg, slot);
     }
 
     if (slot->rec_state == MLOG_REC_RECORDING) {
@@ -612,22 +779,26 @@ static void stage_sd_flush(meter_log_stream_t *st) {
     if (!st->sd_buf || !st->sd_tx || st->sd_tx_len > 0u || st->sd_fill == 0u) {
         return;
     }
-    memcpy(st->sd_tx, st->sd_buf, st->sd_fill);
-    st->sd_tx_len = st->sd_fill;
+    uint32_t n = ring_pop(st->sd_buf, st->sd_cap, &st->sd_rd, &st->sd_fill,
+                          st->sd_tx, st->sd_tx_cap);
+    st->sd_tx_len = n;
     st->sd_tx_off = 0u;
-    st->sd_fill = 0u;
-    st->sd_dirty = 0u;
+    if (st->sd_fill == 0u) {
+        st->sd_dirty = 0u;
+    }
 }
 
 static void stage_pd_flush(meter_log_stream_t *st) {
     if (!st->pd_buf || !st->pd_tx || st->pd_tx_len > 0u || st->pd_fill == 0u) {
         return;
     }
-    memcpy(st->pd_tx, st->pd_buf, st->pd_fill);
-    st->pd_tx_len = st->pd_fill;
+    uint32_t n = ring_pop(st->pd_buf, st->pd_buf_cap, &st->pd_rd, &st->pd_fill,
+                          st->pd_tx, st->pd_tx_cap);
+    st->pd_tx_len = n;
     st->pd_tx_off = 0u;
-    st->pd_fill = 0u;
-    st->pd_dirty = 0u;
+    if (st->pd_fill == 0u) {
+        st->pd_dirty = 0u;
+    }
 }
 
 int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
@@ -656,7 +827,7 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
 
         /* 2. SD staging buffer (only when actively recording; lazy-allocate if SD became ready) */
         if (st->rec_state == MLOG_REC_RECORDING && !st->sd_buf && sd_hw_ready(lg)) {
-            alloc_sd_pair(lg, &st->sd_buf, &st->sd_tx);
+            alloc_sd_pair(lg, st);
             if (st->sd_buf) {
                 char safe_ser[32];
                 meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
@@ -673,20 +844,22 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
             if (!st->sd_hdr_queued) {
                 queue_mlog_header(lg, st, s->ts_us);
             }
-            if (st->sd_fill + rec_sz > METER_LOG_CHUNK_BYTES) {
+            if (st->sd_fill + rec_sz > st->sd_cap) {
                 if (st->sd_tx_len == 0u) {
                     stage_sd_flush(st);
                 }
                 /* If sd_tx is still busy on slow SD, drop overflow to avoid blocking */
-                if (st->sd_fill + rec_sz > METER_LOG_CHUNK_BYTES) {
+                if (st->sd_fill + rec_sz > st->sd_cap) {
                     lg->sd_drops++;
                     continue;
                 }
             }
-            size_t wr = meter_log_pack_sample(st->sd_buf + st->sd_fill, s, st->desc.n_channels);
-            st->sd_fill += (uint32_t)wr;
+            uint8_t packed[12u + 4u * METER_MAX_CHANNELS];
+            size_t wr = meter_log_pack_sample(packed, s, st->desc.n_channels);
+            (void)ring_push(st->sd_buf, st->sd_cap, st->sd_rd, &st->sd_fill, packed, (uint32_t)wr);
             st->sd_dirty = 1u;
-            if (st->sd_fill + rec_sz > METER_LOG_CHUNK_BYTES && st->sd_tx_len == 0u) {
+            if ((st->sd_fill >= st->sd_tx_cap || st->sd_fill + rec_sz > st->sd_cap) &&
+                st->sd_tx_len == 0u) {
                 stage_sd_flush(st);
             }
         }
@@ -701,13 +874,11 @@ int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_
     if (!st) { return -1; }
 
     /* Lazily allocate PD ring/buffers if meter emitted PD without setting cap */
-    if (!st->pd_ring && lg->fs.alloc) {
-        st->pd_ring = (meter_pd_event_t *)lg->fs.alloc(
-            METER_LOG_PD_RAM_CAP * sizeof(meter_pd_event_t));
-        if (st->pd_ring) { st->pd_cap = METER_LOG_PD_RAM_CAP; }
+    if (!st->pd_ring) {
+        alloc_pd_ring(lg, st);
     }
     if (st->rec_state == MLOG_REC_RECORDING && !st->pd_buf && sd_hw_ready(lg)) {
-        alloc_pd_pair(lg, &st->pd_buf, &st->pd_tx);
+        alloc_pd_pair(lg, st);
     }
 
     st->total_pd++;
@@ -722,14 +893,14 @@ int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_
             queue_mpd_header(lg, st);
         }
         size_t rsz = sizeof(*ev);
-        if (st->pd_fill + rsz > METER_LOG_PD_BUF_CAP) {
+        if (st->pd_fill + rsz > st->pd_buf_cap) {
             if (st->pd_tx_len == 0u) { stage_pd_flush(st); }
         }
-        if (st->pd_fill + rsz <= METER_LOG_PD_BUF_CAP) {
-            memcpy(st->pd_buf + st->pd_fill, ev, rsz);
-            st->pd_fill += (uint32_t)rsz;
+        if (st->pd_fill + rsz <= st->pd_buf_cap) {
+            (void)ring_push(st->pd_buf, st->pd_buf_cap, st->pd_rd, &st->pd_fill, ev, (uint32_t)rsz);
             st->pd_dirty = 1u;
-            if (st->pd_fill + rsz > METER_LOG_PD_BUF_CAP && st->pd_tx_len == 0u) {
+            if ((st->pd_fill >= st->pd_tx_cap || st->pd_fill + rsz > st->pd_buf_cap) &&
+                st->pd_tx_len == 0u) {
                 stage_pd_flush(st);
             }
         } else {
@@ -807,12 +978,14 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
         st->first_ts_us = 0u;
         st->last_ts_us = 0u;
         st->total_pd = 0u;
+        st->sd_rd = 0u;
         st->sd_fill = 0u;
         st->sd_tx_len = 0u;
         st->sd_tx_off = 0u;
         st->sd_bytes_written = 0u;
         st->sd_hdr_queued = 0u;
         st->sd_dirty = 0u;
+        st->pd_rd = 0u;
         st->pd_fill = 0u;
         st->pd_tx_len = 0u;
         st->pd_tx_off = 0u;
@@ -820,11 +993,12 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
         st->pd_hdr_queued = 0u;
         st->pd_dirty = 0u;
         st->last_flush_ms = lg_now_ms(lg);
+        st->pd_last_flush_ms = st->last_flush_ms;
 
         if (sd_hw_ready(lg)) {
-            if (!st->sd_buf) { alloc_sd_pair(lg, &st->sd_buf, &st->sd_tx); }
+            if (!st->sd_buf) { alloc_sd_pair(lg, st); }
             if ((st->desc.caps & METER_CAP_PD) && !st->pd_buf) {
-                alloc_pd_pair(lg, &st->pd_buf, &st->pd_tx);
+                alloc_pd_pair(lg, st);
             }
         }
         st->rec_state = MLOG_REC_RECORDING;
@@ -1031,8 +1205,12 @@ static void io_cb(void *arg, int rc) {
         if (rc < 0 || !st) { io_finish_slot(lg, st, 1); return; }
         lg->io_fd = rc;
         lg->io_state = MLOG_IO_WRITE_MPD;
-        io_dispatch(lg, lg->fs.write(lg->io_fd, st->pd_tx + st->pd_tx_off,
-                                     st->pd_tx_len - st->pd_tx_off, io_cb, lg));
+        {
+            uint32_t rem = st->pd_tx_len - st->pd_tx_off;
+            uint32_t chunk = rem > 512u ? 512u : rem;
+            io_dispatch(lg, lg->fs.write(lg->io_fd, st->pd_tx + st->pd_tx_off,
+                                         chunk, io_cb, lg));
+        }
         return;
 
     case MLOG_IO_WRITE_MPD:
@@ -1041,8 +1219,10 @@ static void io_cb(void *arg, int rc) {
         st->pd_bytes_written += (uint32_t)rc;
         lg->total_sd_bytes += (uint32_t)rc;
         if (st->pd_tx_off < st->pd_tx_len) {
+            uint32_t rem = st->pd_tx_len - st->pd_tx_off;
+            uint32_t chunk = rem > 512u ? 512u : rem;
             io_dispatch(lg, lg->fs.write(lg->io_fd, st->pd_tx + st->pd_tx_off,
-                                         st->pd_tx_len - st->pd_tx_off, io_cb, lg));
+                                         chunk, io_cb, lg));
             return;
         }
         {
@@ -1057,6 +1237,7 @@ static void io_cb(void *arg, int rc) {
         }
         st->pd_tx_len = 0u;
         st->pd_tx_off = 0u;
+        st->pd_last_flush_ms = lg_now_ms(lg);
         io_finish_slot(lg, st, 0);
         return;
 
@@ -1112,13 +1293,15 @@ static void io_kick(meter_logger_t *lg) {
             meter_log_stream_t *st = &lg->streams[i];
             if (!st->in_use) { continue; }
             if (st->sd_tx_len == 0u && st->sd_fill > 0u &&
-                (st->sd_closing || st->rec_state != MLOG_REC_RECORDING ||
+                (st->sd_fill >= st->sd_tx_cap || st->sd_closing ||
+                 st->rec_state != MLOG_REC_RECORDING ||
                  (now - st->last_flush_ms) >= lg->cfg.flush_ms)) {
                 stage_sd_flush(st);
             }
             if (st->pd_tx_len == 0u && st->pd_fill > 0u &&
-                (st->sd_closing || st->rec_state != MLOG_REC_RECORDING ||
-                 (now - st->last_flush_ms) >= lg->cfg.flush_ms)) {
+                (st->pd_fill >= st->pd_tx_cap || st->sd_closing ||
+                 st->rec_state != MLOG_REC_RECORDING ||
+                 (now - st->pd_last_flush_ms) >= lg->cfg.flush_ms)) {
                 stage_pd_flush(st);
             }
             if (st->sd_tx_len > 0u) { found_tx = (int)i; is_pd = 0; break; }
@@ -1208,6 +1391,34 @@ static void io_kick(meter_logger_t *lg) {
 
         break;
     }
+}
+
+int meter_log_has_urgent_write(const meter_logger_t *lg) {
+    if (!lg || !sd_hw_ready(lg)) { return 0; }
+    if (lg->io_state == MLOG_IO_MKDIR_ROOT || lg->io_state == MLOG_IO_MKDIR_SER ||
+        lg->io_state == MLOG_IO_OPEN_MLOG  || lg->io_state == MLOG_IO_WRITE_MLOG ||
+        lg->io_state == MLOG_IO_OPEN_MPD   || lg->io_state == MLOG_IO_WRITE_MPD) {
+        return 1;
+    }
+    uint32_t now = lg_now_ms(lg);
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        const meter_log_stream_t *st = &lg->streams[i];
+        if (!st->in_use) { continue; }
+        if (st->sd_tx_len > 0u || st->pd_tx_len > 0u) { return 1; }
+        if (st->sd_fill > 0u &&
+            (st->sd_fill >= st->sd_tx_cap || st->sd_closing ||
+             st->rec_state != MLOG_REC_RECORDING ||
+             (now - st->last_flush_ms) >= lg->cfg.flush_ms)) {
+            return 1;
+        }
+        if (st->pd_fill > 0u &&
+            (st->pd_fill >= st->pd_tx_cap || st->sd_closing ||
+             st->rec_state != MLOG_REC_RECORDING ||
+             (now - st->pd_last_flush_ms) >= lg->cfg.flush_ms)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void meter_log_poll(meter_logger_t *lg) {

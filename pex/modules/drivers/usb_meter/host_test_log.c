@@ -276,7 +276,7 @@ static void test_mlog_write_seek_decimate_and_paginate(const char *root_dir, int
         }
     }
 
-    /* Push 20 PD events */
+    /* Push 20 PD events (poll periodically just like real cooperative tick) */
     for (uint32_t i = 0; i < 20u; i++) {
         meter_pd_event_t ev;
         memset(&ev, 0, sizeof(ev));
@@ -289,6 +289,10 @@ static void test_mlog_write_seek_decimate_and_paginate(const char *root_dir, int
         ev.data[0] = (uint8_t)i;
         ev.data[1] = 0xAAu;
         assert(meter_log_push_pd(&lg, 1u, &ev) == 0);
+        if ((i % 4u) == 3u) {
+            meter_log_poll(&lg);
+            pump_deferred();
+        }
     }
 
     /* Verify RAM ring wrapped cleanly (holds last 256 of 500 samples) */
@@ -632,15 +636,149 @@ static void test_live_batch_v2_zero_drop(void) {
     printf("PASS test_live_batch_v2_zero_drop\n");
 }
 
+static int s_psram_allocs = 0;
+static int s_psram_frees = 0;
+static void *host_psram_alloc(size_t n) { s_psram_allocs++; return malloc(n); }
+static void  host_psram_free(void *p)   { if (p) { s_psram_frees++; free(p); } }
+
+static void test_pd_flush_independence(const char *root_dir) {
+    s_async_mode = 0;
+    s_max_write_chunk = 512u;
+    s_now_ms = 1000u;
+    meter_log_fs_t fs = make_host_fs();
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    cfg.flush_ms = 500u;
+    meter_log_set_cfg(&lg, &cfg);
+
+    meter_desc_t desc = make_km001_desc("55100");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    assert(st->pd_last_flush_ms == 1000u);
+
+    /* Push 1 PD event (partial buffer, will wait for flush_ms) */
+    meter_pd_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.ts_us = 1000000ull;
+    ev.kind = METER_PD_EV_ATTACH;
+    ev.cc_pin = 1u;
+    assert(meter_log_push_pd(&lg, 1u, &ev) == 0);
+    assert(st->pd_bytes_written == 0u);
+
+    /* Trigger frequent .mlog flushes every 200 ms; they must NOT reset pd_last_flush_ms */
+    uint32_t seq = 0u;
+    for (int step = 0; step < 3; step++) {
+        s_now_ms += 200u; /* 1200, 1400, 1600 */
+        for (uint32_t k = 0; k < 140u; k++) {
+            meter_sample_t smp;
+            memset(&smp, 0, sizeof(smp));
+            smp.ts_us = 1000000ull + (uint64_t)seq * 1000ull;
+            smp.seq = seq++;
+            smp.values[0] = 5000000;
+            meter_log_push_samples(&lg, 1u, &smp, 1u);
+        }
+        meter_log_poll(&lg);
+    }
+    /* At t=1600 ms (600 ms since open >= 500 ms flush_ms), .mpd MUST have flushed! */
+    assert(st->sd_bytes_written > 0u);
+    assert(st->pd_bytes_written == sizeof(mpd_file_hdr_t) + sizeof(meter_pd_event_t));
+    assert(st->pd_last_flush_ms == 1600u);
+
+    meter_log_stream_close(&lg, 1u);
+    meter_log_poll(&lg);
+    meter_log_deinit(&lg);
+    printf("PASS test_pd_flush_independence\n");
+}
+
+static void test_psram_alloc_and_burst_absorption(const char *root_dir) {
+    s_async_mode = 0;
+    s_max_write_chunk = 512u;
+    s_now_ms = 5000u;
+    s_psram_allocs = 0;
+    s_psram_frees = 0;
+
+    meter_log_fs_t fs = make_host_fs();
+    fs.psram_alloc = host_psram_alloc;
+    fs.psram_free  = host_psram_free;
+
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    assert(lg.cfg.default_sps == 10u);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    meter_log_set_cfg(&lg, &cfg);
+
+    meter_desc_t desc = make_km001_desc("66200");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    assert(st->sd_in_psram == 1u && st->sd_cap == METER_LOG_PSRAM_SD_CAP);
+    assert(st->pd_sd_in_psram == 1u && st->pd_buf_cap == METER_LOG_PSRAM_PD_CAP);
+    assert(st->ram_in_psram == 1u && st->ram_cap == METER_LOG_PSRAM_RAM_CAP);
+    assert(st->pd_ring_in_psram == 1u && st->pd_cap == METER_LOG_PSRAM_PD_RAM);
+    assert(s_psram_allocs == 6); /* sd_buf, sd_tx, pd_buf, pd_tx, ram_ring, pd_ring */
+
+    char mlog_path[128], mpd_path[128];
+    snprintf(mlog_path, sizeof(mlog_path), "%s", st->mlog_path);
+    snprintf(mpd_path, sizeof(mpd_path), "%s", st->mpd_path);
+
+    /* Burst 1000 samples (32 KiB) + 30 PD events (2.6 KiB) with ZERO meter_log_poll() -> 0 drops! */
+    for (uint32_t i = 0; i < 1000u; i++) {
+        meter_sample_t smp;
+        memset(&smp, 0, sizeof(smp));
+        smp.ts_us = 1000000ull + (uint64_t)i * 1000ull;
+        smp.seq = i;
+        smp.values[0] = 5000000 + (int32_t)i;
+        assert(meter_log_push_samples(&lg, 1u, &smp, 1u) == 1);
+    }
+    for (uint32_t i = 0; i < 30u; i++) {
+        meter_pd_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.ts_us = 1000000ull + (uint64_t)i * 10000ull;
+        ev.kind = METER_PD_EV_MSG;
+        ev.cc_pin = 2u;
+        ev.data_len = 2u;
+        ev.data[0] = (uint8_t)i;
+        ev.data[1] = 0x55u;
+        assert(meter_log_push_pd(&lg, 1u, &ev) == 0);
+    }
+    assert(lg.sd_drops == 0u);
+    assert(meter_log_has_urgent_write(&lg) == 1);
+    assert(st->ram_count == 1000u);
+    assert(st->pd_count == 30u);
+
+    /* Close drains entire 64 KiB PSRAM buffer and frees all PSRAM blocks cleanly */
+    meter_log_stream_close(&lg, 1u);
+    for (int k = 0; k < 32; k++) { meter_log_poll(&lg); }
+    assert(s_psram_frees == s_psram_allocs);
+
+    /* Verify all 1000 samples and 30 PD events landed cleanly on disk */
+    meter_log_query_res_t qres;
+    assert(meter_log_query_file_sync(&fs, mlog_path, 0, 0, 100, 0, &qres, NULL) == 0);
+    assert(qres.total_records == 1000u);
+    meter_pd_query_res_t pdq;
+    assert(meter_log_pd_query_file_sync(&fs, mpd_path, 0, 0, 16, 0, &pdq) == 0);
+    assert(pdq.total_events == 30u);
+
+    meter_log_deinit(&lg);
+    assert(s_psram_frees == s_psram_allocs);
+    printf("PASS test_psram_alloc_and_burst_absorption\n");
+}
+
 int main(void) {
     char tmp_sync[]  = "/tmp/mlog_test_sync_XXXXXX";
     char tmp_async[] = "/tmp/mlog_test_async_XXXXXX";
     char tmp_quota[] = "/tmp/mlog_test_quota_XXXXXX";
     char tmp_minf[]  = "/tmp/mlog_test_minf_XXXXXX";
+    char tmp_pdi[]   = "/tmp/mlog_test_pdi_XXXXXX";
+    char tmp_psram[] = "/tmp/mlog_test_psram_XXXXXX";
     assert(mkdtemp(tmp_sync) != NULL);
     assert(mkdtemp(tmp_async) != NULL);
     assert(mkdtemp(tmp_quota) != NULL);
     assert(mkdtemp(tmp_minf) != NULL);
+    assert(mkdtemp(tmp_pdi) != NULL);
+    assert(mkdtemp(tmp_psram) != NULL);
 
     test_base64_vectors();
     test_mlog_write_seek_decimate_and_paginate(tmp_sync, 0);
@@ -648,6 +786,8 @@ int main(void) {
     test_quota_rotation(tmp_quota);
     test_min_free_pct_and_async_del_queue(tmp_minf);
     test_live_batch_v2_zero_drop();
+    test_pd_flush_independence(tmp_pdi);
+    test_psram_alloc_and_burst_absorption(tmp_psram);
 
     printf("ALL meter_log host tests PASSED!\n");
     return 0;

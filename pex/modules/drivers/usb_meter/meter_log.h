@@ -31,6 +31,13 @@
 #define METER_LOG_PD_RAM_CAP  16u         /* per-meter in-RAM PD ring */
 #define METER_LOG_MAX_SESSIONS 16u        /* cached SD session directory cap */
 #endif
+#define METER_LOG_PSRAM_SD_CAP    (64u * 1024u) /* 64 KiB PSRAM circular SD staging buffer */
+#define METER_LOG_PSRAM_SD_TX_CAP 4096u         /* 4 KiB inflight SD write chunk from PSRAM */
+#define METER_LOG_PSRAM_PD_CAP    (4u * 1024u)  /* 4 KiB PSRAM circular PD staging buffer */
+#define METER_LOG_PSRAM_PD_TX_CAP 1024u         /* 1 KiB inflight PD write chunk from PSRAM */
+#define METER_LOG_PSRAM_RAM_CAP   2048u         /* 2048-sample PSRAM sample ring */
+#define METER_LOG_PSRAM_PD_RAM    256u          /* 256-event PSRAM PD ring */
+#define METER_LOG_DEFAULT_SPS     10u           /* default persisted auto-start rate */
 #define METER_LOG_DEFAULT_QUOTA_MB 64u    /* default SD log quota */
 #define METER_LOG_DEFAULT_MIN_FREE_PCT 10u /* default min free SD % (0..50) */
 #define METER_LOG_DEL_Q_CAP   4u          /* async background deletion queue cap */
@@ -74,6 +81,8 @@ typedef struct {
     int     (*list)(const char *dir, meter_fs_list_cb_t each, void *arg);
     void   *(*alloc)(size_t n);
     void    (*free)(void *p);
+    void   *(*psram_alloc)(size_t n);
+    void    (*psram_free)(void *p);
     uint32_t (*now_ms)(void);
     int64_t  (*unix_s)(void);
 } meter_log_fs_t;
@@ -119,6 +128,7 @@ typedef struct {
     uint8_t  pd_enabled;     /* 1 = log PD events to .mpd (default 1) */
     uint8_t  min_free_pct;   /* min free SD % before pruning old sessions (0..50, default 10) */
     uint16_t flush_ms;       /* periodic flush interval for partial buffers (ms) */
+    uint16_t default_sps;    /* persisted auto-start rate (1..1000, default 10) */
     uint32_t quota_mb;       /* SD log quota in MiB before oldest-session rotation */
     char     root_dir[48];   /* default "sd:/meter_logs" */
 } meter_log_cfg_t;
@@ -177,10 +187,13 @@ typedef struct {
     uint32_t          pd_count;
     uint32_t          total_pd;
 
-    /* 4 KiB SD write staging buffer (.mlog) */
+    /* Circular SD write staging buffer (.mlog): 64 KiB PSRAM or 2/4 KiB SRAM fallback */
     uint8_t     *sd_buf;
+    uint32_t     sd_cap;
+    uint32_t     sd_rd;
     uint32_t     sd_fill;
     uint8_t     *sd_tx;          /* inflight write copy */
+    uint32_t     sd_tx_cap;
     uint32_t     sd_tx_len;
     uint32_t     sd_tx_off;
     uint32_t     sd_bytes_written;
@@ -190,15 +203,25 @@ typedef struct {
     uint8_t      sd_closing;
     uint32_t     last_flush_ms;
 
-    /* 1 KiB SD write staging buffer (.mpd) */
+    /* Circular SD write staging buffer (.mpd): 4 KiB PSRAM or 512/1024 B SRAM fallback */
     uint8_t     *pd_buf;
+    uint32_t     pd_buf_cap;
+    uint32_t     pd_rd;
     uint32_t     pd_fill;
     uint8_t     *pd_tx;
+    uint32_t     pd_tx_cap;
     uint32_t     pd_tx_len;
     uint32_t     pd_tx_off;
     uint32_t     pd_bytes_written;
     uint8_t      pd_hdr_queued;
     uint8_t      pd_dirty;
+    uint32_t     pd_last_flush_ms;
+
+    /* PSRAM allocation ownership flags (0 = SRAM/static fallback, 1 = PSRAM) */
+    uint8_t      ram_in_psram;
+    uint8_t      pd_ring_in_psram;
+    uint8_t      sd_in_psram;
+    uint8_t      pd_sd_in_psram;
 } meter_log_stream_t;
 
 /* Decimated query result (compact packed records ready for base64 encoding) */
@@ -290,6 +313,7 @@ void meter_log_init(meter_logger_t *lg, const meter_log_fs_t *fs);
 void meter_log_deinit(meter_logger_t *lg);
 void meter_log_set_cfg(meter_logger_t *lg, const meter_log_cfg_t *cfg);
 void meter_log_poll(meter_logger_t *lg);
+int  meter_log_has_urgent_write(const meter_logger_t *lg);
 
 /* Stream open/close/ingest */
 meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id, const meter_desc_t *desc);
