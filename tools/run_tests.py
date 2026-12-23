@@ -1199,6 +1199,36 @@ def t_crashlog():
                    "btgw_crashlog", defs="-DCRASHLOG_HOST_TEST=1")
 
 
+def t_lwip_mem_trim():
+    """Regression test for the upstream lwIP 2.2.1 mem_trim() tail-block assert bug."""
+    sdk = os.environ.get("PICO_SDK_PATH", "")
+    if not sdk:
+        cands = sorted(glob.glob(os.path.expanduser("~/.pico-sdk/sdk/*/lib/lwip/src/core/mem.c")))
+        if cands:
+            sdk = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(cands[-1])))))
+    lwip = os.path.join(sdk, "lib", "lwip") if sdk else ""
+    mem_c = os.path.join(lwip, "src", "core", "mem.c")
+    if not os.path.isfile(mem_c):
+        return True, "skipped (no PICO_SDK_PATH lwIP)"
+    tmp_mem = os.path.join(os.environ.get("TMPDIR", "/tmp"), "btgw_lwip_mem_patched.c")
+    shutil.copyfile(mem_c, tmp_mem)
+    rc, out = sh(f"python3 tools/patch_lwip_mem_trim.py {tmp_mem}")
+    if rc:
+        return False, f"patch_lwip_mem_trim failed: {out.strip()[:90]}"
+    binp = os.path.join(os.environ.get("TMPDIR", "/tmp"), "btgw_lwip_mem_trim")
+    rc, out = sh(f"gcc -O1 -g -Wall -Itest/host/lwip_stub -I{lwip}/src/include "
+                 f"test/host/lwip_mem_trim_test.c {tmp_mem} -o {binp}")
+    if rc:
+        errs = [l for l in out.splitlines() if "error:" in l]
+        return False, errs[0][:100] if errs else "lwip_mem_trim build failed"
+    rc, out = sh(binp)
+    m = re.search(r"(\d+) checks, (\d+) failed", out)
+    if not m or rc or int(m.group(2)):
+        first = next((l for l in out.splitlines() if l.startswith("FAIL")), out.strip()[-90:])
+        return False, first[:100]
+    return True, f"{m.group(1)} checks"
+
+
 def _sd_stack_in(d):
     binp = os.path.join(os.environ.get("TMPDIR", "/tmp"), "btgw_sd_stack")
     # -finstrument-functions on the firmware sources only: the worker's work
@@ -2112,6 +2142,7 @@ def main():
     step(0, "SD stack (worker, API, FatFs) on both buses + fsck", t_sd_stack)
     step(0, "SD rules: worker-only, trailing-clock releases, pins, no GPL", t_sd_guards)
     step(0, "SD crashlog: config, cooldown, UTC/seq filenames, queue", t_crashlog)
+    step(0, "lwIP mem_trim: tail-block shrink regression (SDK patch)", t_lwip_mem_trim)
     step(0, "W5500 MACRAW state machine vs a simulated chip", t_w5500)
     step(0, "SPI only through the bus layer", t_spi_only_through_spibus)
     step(0, "the cyw43 wait hook stays USB-only", t_cyw43_wait_stays_usb_only)

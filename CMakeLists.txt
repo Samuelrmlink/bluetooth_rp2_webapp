@@ -186,6 +186,25 @@ target_link_libraries(btgw
     pico_lwip
 )
 
+# Work around an upstream lwIP 2.2.1 bug in mem_trim() (lib/lwip/src/core/mem.c):
+# shrinking a near-fit tail block whose mem->next == MEM_SIZE_ALIGNED (ram_end,
+# used == 1) fires a bogus LWIP_ASSERT("invalid next ptr", mem->next != MEM_SIZE_ALIGNED)
+# that should check ptr2 != MEM_SIZE_ALIGNED. Compile a patched copy instead of
+# modifying the SDK tree.
+if(NOT PICO_LWIP_PATH)
+    set(PICO_LWIP_PATH ${PICO_SDK_PATH}/lib/lwip)
+endif()
+set(_lwip_mem_orig ${PICO_LWIP_PATH}/src/core/mem.c)
+set(_lwip_mem_patched ${CMAKE_CURRENT_BINARY_DIR}/lwip_mem_patched.c)
+add_custom_command(
+    OUTPUT ${_lwip_mem_patched}
+    COMMAND ${CMAKE_COMMAND} -E copy ${_lwip_mem_orig} ${_lwip_mem_patched}
+    COMMAND python3 ${CMAKE_CURRENT_LIST_DIR}/tools/patch_lwip_mem_trim.py ${_lwip_mem_patched}
+    DEPENDS ${_lwip_mem_orig} ${CMAKE_CURRENT_LIST_DIR}/tools/patch_lwip_mem_trim.py
+    VERBATIM)
+set_source_files_properties(${_lwip_mem_orig} PROPERTIES HEADER_FILE_ONLY TRUE)
+target_sources(btgw PRIVATE ${_lwip_mem_patched})
+
 # The cyw43 driver blocks inside cyw43_await_background_or_timeout_us() waiting
 # for an ioctl response, and this firmware's single loop is the only thing
 # pumping TinyUSB -- so a radio that stops answering takes USB down with it,
