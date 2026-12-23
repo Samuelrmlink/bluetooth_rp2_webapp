@@ -480,9 +480,13 @@ export function decodeRollupBatch(res, channels) {
   const qStep = Array.isArray(res.q_step) ? res.q_step : [];
 
   const minStride = 3 + 2 * nSel + 4 * minmaxCh;
-  const stride = Number(res.stride) >= minStride ? Number(res.stride) : minStride;
   const b64 = res.b64 ?? res.data_b64 ?? '';
   const bytes = (typeof b64 === 'string' && b64.length > 0) ? decodeBase64Bytes(b64) : new Uint8Array(0);
+  const rawStride = Number(res.stride);
+  const stride = (Number.isFinite(rawStride) && rawStride >= minStride && rawStride <= 64
+    && (bytes.length === 0 || (bytes.length % rawStride === 0 && (res.n === undefined || Math.floor(bytes.length / rawStride) >= Number(res.n)))))
+    ? rawStride
+    : minStride;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const avail = stride > 0 ? Math.floor(bytes.length / stride) : 0;
   const n = (res.n !== undefined && Number.isFinite(Number(res.n)) && Number(res.n) >= 0)
@@ -535,12 +539,30 @@ export function decodeRollupBatch(res, channels) {
     }
   }
 
+  const rawFold = Number(res.fold_stride ?? res.foldStride ?? 0);
+  let foldStride = (Number.isFinite(rawFold) && rawFold >= 1) ? Math.round(rawFold) : 1;
+  if (foldStride === 1 && n >= 2 && bucketUs > 0) {
+    // Infer time-folding stride for legacy replies that omitted fold_stride
+    let minStep = Infinity;
+    for (let r = 1; r < n && r <= 8; r++) {
+      const d = t[r] - t[r - 1];
+      if (d > 0 && d < minStep) minStep = d;
+    }
+    if (Number.isFinite(minStep) && minStep >= bucketUs * 1.5) {
+      foldStride = Math.max(1, Math.round(minStep / bucketUs));
+    }
+  }
+  const effectiveBucketUs = bucketUs * foldStride;
+
   const tStartUs = Number(res.t_start_us ?? res.tStartUs ?? 0) || (n ? t[0] : 0);
-  const tEndUs = Number(res.t_end_us ?? res.tEndUs ?? 0) || (n ? t[n - 1] + bucketUs : tStartUs);
+  const dataEndUs = n ? (t[n - 1] + effectiveBucketUs) : tStartUs;
+  const tEndUs = Math.max(Number(res.t_end_us ?? res.tEndUs ?? 0) || 0, dataEndUs);
 
   return {
     tier,
     bucketUs,
+    foldStride,
+    effectiveBucketUs,
     t0Us,
     tStartUs,
     tEndUs,

@@ -1296,6 +1296,106 @@ static void test_1000sps_concurrent_query_zero_drop(void) {
     mock_sd_reset();
 }
 
+static void test_desc_order_psram_raw_and_fmt4_fold_stride(void) {
+    m_now_ms = 80000u;
+    m_cfg_len = 0u; m_cfg_file[0] = '\0';
+    m_sd_present = 1;
+    m_psram_enabled = 1;
+    m_log_chunks = 0;
+    mock_sd_reset();
+
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+    pump_ticks(4, 20u);
+
+    fake_drv_t drv;
+    memset(&drv, 0, sizeof(drv));
+    meter_desc_t desc = make_desc("DESC10", 0u);
+    const meter_coord_vtable_t *vt = meter_coord_api();
+    int id = vt->dev_register(&desc, fake_drv_ctrl, &drv);
+    CHECK(id > 0, "desc test meter registered");
+    pump_ticks(2, 20u);
+    vt->update_state((uint32_t)id, 1u, 10u, 0u, 0, 0);
+
+    meter_log_stream_t *st = meter_log_stream_find(&s_um.logger, (uint32_t)id);
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    /* Feed 240 samples at 10 SPS (24 s, dt = 100,000 us > 65,534 us!) */
+    for (uint32_t i = 0; i < 240u; i++) {
+        meter_sample_t smp = {
+            .ts_us = 10000000ull + (uint64_t)i * 100000ull,
+            .seq = i,
+            .values = {5000000 + (int32_t)i * 1000, 1000000},
+        };
+        vt->ingest_samples((uint32_t)id, &smp, 1u);
+    }
+    pump_ticks(64, 20u);
+
+    /* 1. RAM raw query with fmt=2, max_frame=3000, order="desc" at 10 SPS:
+     *    - MUST auto-fallback from fmt:2 to fmt:1 (NEVER degenerate to n=1!)
+     *    - MUST pack > 50 points in 1 frame using PSRAM wire buffer
+     *    - Page 0 MUST return the NEWEST samples (ending at seq 239), sorted ascending! */
+    char qp[300], reply[3840];
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"DESC10\",\"session_id\":\"%s\",\"source\":\"ram\",\"tier\":\"raw\","
+             "\"fmt\":2,\"order\":\"desc\",\"max_points\":240,\"max_frame\":3000,\"cursor\":0}", sid);
+    int rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(rc > 0, "RAM desc raw query succeeded");
+    CHECK(strstr(reply, "\"fmt\":1") != NULL, "10 SPS fmt:2 auto-upgraded to fmt:1");
+    CHECK(strstr(reply, "\"order\":\"desc\"") != NULL, "RAM desc reply echoes order:desc");
+    int64_t n0 = 0, cnext0 = 0;
+    CHECK(pex_json_int(reply, "n", &n0) && n0 >= 80, "PSRAM RAM raw packs >= 80 2-ch pts in 3000B frame");
+    CHECK(pex_json_int(reply, "cursor_next", &cnext0) && cnext0 == n0, "desc cursor_next == n0");
+    char b64_0[3456];
+    CHECK(pex_json_str(reply, "b64", b64_0, sizeof(b64_0)) == 1, "page 0 b64 present");
+    uint8_t raw0[2560];
+    size_t rlen0 = test_b64_decode(b64_0, raw0, sizeof(raw0));
+    CHECK(rlen0 == (size_t)n0 * 20u, "page 0 decoded length exact");
+    uint32_t first_seq0 = t_rd_u32(raw0 + 8u);
+    uint32_t last_seq0 = t_rd_u32(raw0 + (size_t)(n0 - 1) * 20u + 8u);
+    CHECK(last_seq0 == 239u, "page 0 ends at newest sample seq=239");
+    CHECK(first_seq0 == (uint32_t)(240 - n0), "page 0 starts at 240 - n0 (ascending inside page)");
+
+    /* Page 1 continues leftward right before page 0 */
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"DESC10\",\"session_id\":\"%s\",\"source\":\"ram\",\"tier\":\"raw\","
+             "\"fmt\":2,\"order\":\"desc\",\"max_points\":240,\"max_frame\":3000,\"cursor\":%lld}",
+             sid, (long long)cnext0);
+    rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(rc > 0, "RAM desc page 1 succeeded");
+    int64_t n1 = 0;
+    CHECK(pex_json_int(reply, "n", &n1) && n1 > 0, "RAM desc page 1 non-empty");
+    CHECK(pex_json_str(reply, "b64", b64_0, sizeof(b64_0)) == 1, "page 1 b64 present");
+    test_b64_decode(b64_0, raw0, sizeof(raw0));
+    uint32_t last_seq1 = t_rd_u32(raw0 + (size_t)(n1 - 1) * 20u + 8u);
+    CHECK(last_seq1 + 1u == first_seq0, "page 1 seamlessly precedes page 0");
+
+    /* 2. SD t1s rollup with target_points=8 (fold_stride=3) & order="desc":
+     *    - MUST emit wire byte stride (15) separately from fold_stride (3)! */
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"DESC10\",\"session_id\":\"%s\",\"tier\":\"t1s\","
+             "\"target_points\":8,\"order\":\"desc\",\"max_frame\":2048}", sid);
+    rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    const char *src_json = reply;
+    if (strstr(reply, "\"pending\":true") != NULL) {
+        pump_ticks(32, 20u);
+        CHECK(m_log_chunks == 1, "async t1s desc chunk emitted");
+        src_json = m_last_log_chunk;
+    }
+    int64_t wire_stride = 0, fold_stride = 0;
+    CHECK(pex_json_int(src_json, "stride", &wire_stride) && wire_stride == 15,
+          "fmt:4 stride is wire record size (3 + 2*2 + 4*2 = 15)");
+    CHECK(pex_json_int(src_json, "fold_stride", &fold_stride) && fold_stride >= 3,
+          "fmt:4 fold_stride reports time-folding factor >= 3");
+    CHECK(strstr(src_json, "\"order\":\"desc\"") != NULL, "fmt:4 echoes order:desc");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    m_psram_enabled = 0;
+    mock_sd_reset();
+}
+
 int main(void) {
     test_auto_log_auto_starts_and_respects_manual_stop();
     test_default_sps_persist_and_roster_dirty_and_on_alias();
@@ -1304,6 +1404,7 @@ int main(void) {
     test_mrol_pause_gap_gt255_and_legacy_fallback();
     test_supersede_fmt2_and_raw_ram_tail_seam();
     test_1000sps_concurrent_query_zero_drop();
+    test_desc_order_psram_raw_and_fmt4_fold_stride();
     printf("usb_meter host tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

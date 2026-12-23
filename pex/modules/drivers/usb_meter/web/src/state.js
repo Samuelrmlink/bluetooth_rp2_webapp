@@ -19,7 +19,10 @@ import { HistBudget, HistStore } from './log/histstore.js';
 import { coverageBands, holeUs } from './log/bands.js';
 import {
   TIERS,
+  TIER_BIT,
   TIER_BUCKET_US,
+  TIER_MASK_COARSE,
+  TIER_MASK_HIGH_RES,
   applyHighResCap,
   chooseTier,
   nextRequest,
@@ -51,6 +54,19 @@ const RING_SHARE = 0.75;
 const THEME_STORAGE_KEY = 'btgw.usb_meter.readoutTheme';
 const LOGCFG_STORAGE_KEY = 'btgw.usb_meter.logCfg';
 const HIGH_RES_STORAGE_KEY = 'btgw.usb_meter.highResDetail';
+const ALLOWED_TIERS_STORAGE_KEY = 'btgw.usb_meter.allowedTiersMask';
+
+function readStorageMask(key, fallback) {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const v = localStorage.getItem(key);
+    if (v === null || v === undefined || v === '') return fallback;
+    const n = Number(v);
+    return (Number.isFinite(n) && n > 0) ? (n & 0x1f) : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function readStorageBool(key, fallback) {
   try {
@@ -133,6 +149,11 @@ export class UsbMeterStore {
     this.graphPdVisible = false;
     this.themeId = readStorageStr(THEME_STORAGE_KEY, 'km003c');
     this.highResEnabled = readStorageBool(HIGH_RES_STORAGE_KEY, true);
+    this.allowedTiersMask = readStorageMask(
+      ALLOWED_TIERS_STORAGE_KEY,
+      this.highResEnabled ? 0x1f : TIER_MASK_COARSE,
+    );
+    this.highResEnabled = !!(this.allowedTiersMask & TIER_MASK_HIGH_RES);
 
     this.logCfg = readStorageJson(LOGCFG_STORAGE_KEY, DEFAULT_LOG_CFG);
     this.histBudget = new HistBudget();
@@ -207,9 +228,16 @@ export class UsbMeterStore {
 
   setHighResEnabled(enabled) {
     const next = !!enabled;
-    if (this.highResEnabled === next) return;
+    const nextMask = next
+      ? (this.allowedTiersMask | TIER_MASK_HIGH_RES)
+      : (this.allowedTiersMask & ~TIER_MASK_HIGH_RES) || TIER_MASK_COARSE;
+    if (this.highResEnabled === next && this.allowedTiersMask === nextMask) return;
     this.highResEnabled = next;
-    try { localStorage?.setItem?.(HIGH_RES_STORAGE_KEY, next ? 'true' : 'false'); } catch {}
+    this.allowedTiersMask = nextMask & 0x1f;
+    try {
+      localStorage?.setItem?.(HIGH_RES_STORAGE_KEY, next ? 'true' : 'false');
+      localStorage?.setItem?.(ALLOWED_TIERS_STORAGE_KEY, String(this.allowedTiersMask));
+    } catch {}
     if (!next) {
       // Immediately cancel any active high-res (raw/t100ms) viewport fetches
       for (const src of this.allSources()) {
@@ -222,8 +250,43 @@ export class UsbMeterStore {
     this.emit('highres');
   }
 
+  isTierEnabled(tierName) {
+    const bit = TIER_BIT[tierName] || 0;
+    return bit ? !!(this.allowedTiersMask & bit) : false;
+  }
+
+  setTierEnabled(tierName, enabled) {
+    const bit = TIER_BIT[tierName] || 0;
+    if (!bit) return;
+    const nextMask = enabled ? (this.allowedTiersMask | bit) : (this.allowedTiersMask & ~bit);
+    if (nextMask === 0) return; // keep at least one tier ticked
+    if (nextMask === this.allowedTiersMask) return;
+    this.allowedTiersMask = nextMask & 0x1f;
+    this.highResEnabled = !!(this.allowedTiersMask & TIER_MASK_HIGH_RES);
+    try {
+      localStorage?.setItem?.(ALLOWED_TIERS_STORAGE_KEY, String(this.allowedTiersMask));
+      localStorage?.setItem?.(HIGH_RES_STORAGE_KEY, this.highResEnabled ? 'true' : 'false');
+    } catch {}
+    if (!enabled) {
+      for (const src of this.allSources()) {
+        const active = this.viewportLoader.getActiveFetch(src.id);
+        if (active && active.tier === tierName) {
+          this.viewportLoader.cancel(src.id);
+        }
+      }
+    }
+    this.emit('highres');
+  }
+
   effectiveTiersMask(session) {
-    return applyHighResCap(sourceTiersMask(session), this.highResEnabled);
+    const rawMask = sourceTiersMask(session);
+    const masked = rawMask & (this.allowedTiersMask & 0x1f);
+    if (masked > 0) return masked;
+    // Fallback to coarsest available bit so graph never goes blank
+    for (let i = TIERS.length - 1; i >= 0; i--) {
+      if (rawMask & (1 << i)) return 1 << i;
+    }
+    return applyHighResCap(rawMask, this.highResEnabled);
   }
 
   isPdWindowOpen() {
@@ -988,6 +1051,7 @@ export class UsbMeterStore {
       chMask: opts.chMask ?? 0,
       policy,
       highResEnabled: this.highResEnabled,
+      allowedTiersMask: this.allowedTiersMask,
       immediate: !!opts.immediate,
       maxPagesOverride: opts.maxPages || 0,
     });

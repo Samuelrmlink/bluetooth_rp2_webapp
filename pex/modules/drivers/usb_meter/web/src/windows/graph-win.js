@@ -8,6 +8,16 @@
 
 import { AdaptiveChartGroup, WINDOW_OPTIONS, ENERGY_CHANNEL_ID, ENERGY_CHANNEL_SPEC } from '../chart.js';
 import { WIN_IDS } from '../state.js';
+import { TIERS } from '../log/planner.js';
+import { sourceTiersMask } from '../log/viewport-loader.js';
+
+const TIER_LABELS = Object.freeze({
+  raw:    'Raw',
+  t100ms: '100ms (10 Hz)',
+  t1s:    '1s (1 Hz)',
+  t10s:   '10s',
+  t1m:    '1m',
+});
 
 export function formatSpanLabel(spanSeconds) {
   const s = Number(spanSeconds);
@@ -48,12 +58,15 @@ export class UsbMeterGraphWindow {
     this._windowIdx = 3; // 10s default
     this._syncingSlider = false;
     this._sourceId = '';
+    this._lastStatusText = '';
+    this._continueTimer = null;
 
     el.innerHTML = `
       <div class="um-pane">
         <div class="um-bar">
           <select class="um-g-src" aria-label="Meter or capture"></select>
-          <button type="button" class="pane-btn um-g-settings-btn" title="Graph channels &amp; axes (Alt+,)">Channels ▾</button>
+          <select class="um-g-rate" aria-label="Sample rate" title="Meter sample rate" hidden></select>
+          <button type="button" class="pane-btn um-g-settings-btn" title="Graph channels, axes &amp; resolution tiers (Alt+,)">Channels ▾</button>
           <button type="button" class="pane-btn um-g-limits-btn" title="Manual Y-axis min/max limits">Limits ▾</button>
           <button type="button" class="live-btn um-live-btn" aria-pressed="true">Live</button>
           <button type="button" class="pane-btn um-g-rec-btn" title="Start / pause SD card recording">● Rec</button>
@@ -71,6 +84,7 @@ export class UsbMeterGraphWindow {
             <span class="um-g-win-val dim">10s</span>
           </div>
           <div class="um-row um-g-locks"></div>
+          <div class="um-row um-g-tiers"></div>
           <div class="um-row">
             <label><input type="checkbox" class="um-g-pd-cb"> Show PD markers</label>
             <label><input type="checkbox" class="um-g-pwr-cb"> Computed Power (W)</label>
@@ -83,12 +97,14 @@ export class UsbMeterGraphWindow {
 
     const q = (s) => el.querySelector(s);
     this._srcSel = q('.um-g-src');
+    this._rateSel = q('.um-g-rate');
     this._settingsBtn = q('.um-g-settings-btn');
     this._settingsEl = q('.um-g-settings');
     this._limitsBtn = q('.um-g-limits-btn');
     this._limitsEl = q('.um-g-limits');
     this._chansEl = q('.um-g-chans');
     this._locksEl = q('.um-g-locks');
+    this._tiersEl = q('.um-g-tiers');
     this._liveBtn = q('.um-live-btn');
     this._recBtn = q('.um-g-rec-btn');
     this._recStopBtn = q('.um-g-rec-stop');
@@ -123,14 +139,24 @@ export class UsbMeterGraphWindow {
 
     this._wireControls();
     this._unsub = store.subscribe((reason) => {
+      if (reason === 'view-window') return; // avoid redraw feedback loop from our own setViewWindow()
       if (reason === 'event-selection') {
         this.chart.setSelection(this.store.selectedPd, this.store.selectedUsb);
         return;
       }
       if (reason === 'highres') {
         if (this._hiResCb) this._hiResCb.checked = !!this.store.highResEnabled;
+        this._rebuildTierControls();
         this.chart.dirty = true;
         return;
+      }
+      if (reason === 'samples' && !this.chart.live) {
+        // When paused viewing old history, ignore out-of-view live samples to avoid 10 Hz redraw churn
+        const cur = this.store.getSource();
+        const lv = this.chart.lastView;
+        if (cur?.kind === 'meter' && lv && lv.b > lv.a && cur.ring?.n > 2 && cur.lastLiveUs > lv.b) {
+          return;
+        }
       }
       this.chart.dirty = true;
       if (reason === 'selection' || reason === 'meters' || reason === 'list' || reason === 'offline') {
@@ -144,6 +170,16 @@ export class UsbMeterGraphWindow {
     this._srcSel.addEventListener('change', () => {
       this.store.selectSource(this._srcSel.value);
       this._syncSource();
+    });
+    this._rateSel?.addEventListener('change', async () => {
+      const src = this.store.getSource();
+      if (!src || src.kind !== 'meter' || src.desc.isBootloader) return;
+      const sps = Number(this._rateSel.value);
+      if (!Number.isFinite(sps) || sps <= 0) return;
+      try {
+        await this.store.control(src.devId, 'set_rate', { sps });
+        this.store.refreshAll();
+      } catch {}
     });
     this._settingsBtn.addEventListener('click', () => this.openSettings());
     this._limitsBtn.addEventListener('click', () => this.openLimits());
@@ -420,8 +456,70 @@ export class UsbMeterGraphWindow {
       lockLabels.push(lbl);
     }
     this._locksEl.replaceChildren(...lockLabels);
+    this._rebuildTierControls();
     if (this._hiResCb) this._hiResCb.checked = !!this.store.highResEnabled;
     this._syncLimitsHighlight();
+  }
+
+  _rebuildTierControls() {
+    if (!this._tiersEl) return;
+    const cur = this.store.getSource();
+    const availMask = cur ? sourceTiersMask(cur) : 0x1f;
+    const sps = cur?.kind === 'meter' ? (cur.desc?.sps || 0) : 0;
+    const availTiers = TIERS.filter((_, i) => (availMask & (1 << i)) !== 0);
+    if (availTiers.length <= 1) {
+      this._tiersEl.hidden = true;
+      this._tiersEl.replaceChildren();
+      return;
+    }
+    this._tiersEl.hidden = false;
+    const title = document.createElement('span');
+    title.className = 'dim';
+    title.textContent = 'History rates:';
+    const nodes = [title];
+    const enabledCount = availTiers.filter((t) => this.store.isTierEnabled(t)).length;
+    for (const tier of availTiers) {
+      const lbl = document.createElement('label');
+      lbl.className = 'um-ch-chip';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.dataset.tier = tier;
+      const checked = this.store.isTierEnabled(tier);
+      cb.checked = checked;
+      // Prevent unchecking the very last enabled tier
+      cb.disabled = checked && enabledCount <= 1;
+      cb.addEventListener('change', () => {
+        this.store.setTierEnabled(tier, cb.checked);
+        this._rebuildTierControls();
+        this._triggerViewportLoad({ immediate: true });
+      });
+      const text = tier === 'raw' && sps > 0 ? `Raw (${sps} SPS)` : (TIER_LABELS[tier] || tier);
+      lbl.append(cb, document.createTextNode(text));
+      nodes.push(lbl);
+    }
+    this._tiersEl.replaceChildren(...nodes);
+  }
+
+  _paintRateSel(cur) {
+    if (!this._rateSel) return;
+    const usable = !!(cur && cur.kind === 'meter' && !cur.desc.isBootloader);
+    this._rateSel.hidden = !usable;
+    if (!usable) return;
+    const rates = cur.desc.rates?.length ? cur.desc.rates : [2, 10, 50, 1000];
+    const rateFocused = typeof document !== 'undefined' && document.activeElement === this._rateSel;
+    if (!rateFocused) {
+      const curRates = [...(this._rateSel.options || [])].map((o) => Number(o.value));
+      if (curRates.length !== rates.length || curRates.some((v, i) => v !== rates[i])) {
+        this._rateSel.replaceChildren(...rates.map((r) => {
+          const o = document.createElement('option');
+          o.value = String(r);
+          o.textContent = `${r} SPS`;
+          return o;
+        }));
+      }
+      const wantRate = String(cur.desc.sps || rates[0]);
+      if (this._rateSel.value !== wantRate) this._rateSel.value = wantRate;
+    }
   }
 
   _syncSource() {
@@ -482,6 +580,7 @@ export class UsbMeterGraphWindow {
       }
     }
 
+    this._paintRateSel(cur);
     this._paintRecBtns(cur);
     this._syncLease();
     this.chart.dirty = true;
@@ -517,6 +616,44 @@ export class UsbMeterGraphWindow {
     }
   }
 
+  _cancelContinue() {
+    if (this._continueTimer) {
+      clearTimeout(this._continueTimer);
+      this._continueTimer = null;
+    }
+  }
+
+  _requestViewportWithContinue(cur, a, b, plotPx, opts = {}) {
+    this._cancelContinue();
+    const p = this.store.requestViewport(cur, a, b, plotPx, opts);
+    if (p && typeof p.then === 'function') {
+      p.then((res) => {
+        if (!this._visible || !res || res.cancelled || !(res.fetched > 0) || !(res.remaining > 0)) return;
+        const nowSrc = this.store.getSource();
+        if (!nowSrc || nowSrc.id !== cur.id) return;
+        const pol = this.store.transportPolicyForSource(nowSrc);
+        if (pol.transport === 'ble' || pol.transport === 'serial') return;
+        const lv = this.chart.lastView;
+        if (!lv || !(lv.b > lv.a)) return;
+        const delayMs = pol.transport === 'ws' ? 60 : 120;
+        this._cancelContinue();
+        this._continueTimer = setTimeout(() => {
+          this._continueTimer = null;
+          if (!this._visible) return;
+          const s2 = this.store.getSource();
+          const lv2 = this.chart.lastView;
+          if (!s2 || s2.id !== cur.id || !lv2 || !(lv2.b > lv2.a)) return;
+          this._requestViewportWithContinue(s2, lv2.a, lv2.b, lv2.plotPx || this.chart._shownWidth() || 600, {
+            chMask: this.chart.visibleChannelMask(),
+            immediate: true,
+          });
+        }, delayMs);
+        this._continueTimer.unref?.();
+      }).catch(() => {});
+    }
+    return p;
+  }
+
   // Strict viewport-driven lazy loader trigger for pan, zoom, window change,
   // resize, and Live-mode zoom-out (ZERO ±25% padding, ZERO off-screen preloading).
   _onViewChange(view) {
@@ -526,7 +663,7 @@ export class UsbMeterGraphWindow {
     const plotPx = this.chart.lastView?.plotPx || this.chart._shownWidth() || 600;
     const chMask = this.chart.visibleChannelMask();
 
-    this.store.requestViewport(cur, view.fromUs, view.toUs, plotPx, { chMask });
+    this._requestViewportWithContinue(cur, view.fromUs, view.toUs, plotPx, { chMask });
 
     // Gate PD backlog strictly on PD markers visible or PD window open, scoped to [a, b]
     if ((this.chart.pdVisible || this.store.isPdWindowOpen()) && cur.desc?.caps?.pd) {
@@ -546,7 +683,7 @@ export class UsbMeterGraphWindow {
     if (!cur || (cur.kind !== 'meter' && cur.kind !== 'sd')) return;
     const lv = this.chart.lastView;
     if (!lv || !(lv.b > lv.a)) return;
-    this.store.requestViewport(cur, lv.a, lv.b, lv.plotPx || this.chart._shownWidth() || 600, {
+    this._requestViewportWithContinue(cur, lv.a, lv.b, lv.plotPx || this.chart._shownWidth() || 600, {
       chMask: this.chart.visibleChannelMask(),
       immediate,
     });
@@ -561,6 +698,7 @@ export class UsbMeterGraphWindow {
 
   onHide() {
     this._visible = false;
+    this._cancelContinue();
     const cur = this.store.getSource();
     if (cur) this.store.viewportLoader.cancel(cur.id);
     this.store.releaseLease('graph');
@@ -577,19 +715,24 @@ export class UsbMeterGraphWindow {
     const cur = this.store.getSource();
     if (!cur) return;
 
+    let statusText = '';
     if (cur.kind === 'meter') {
       const pol = this.store.transportPolicyFor(cur.devId);
       const parts = [cur.backlogNote || (pol.throttled ? `${pol.transport.toUpperCase()} ${pol.maxSps}/${cur.desc.sps} SPS (zoom for full-res)` : `${cur.desc.sps} SPS`)];
       if (!this.store.highResEnabled) parts.push('Coarse only');
       parts.push(`${cur.ring.n} pts`);
-      this._statusEl.textContent = parts.filter(Boolean).join(' · ');
+      statusText = parts.filter(Boolean).join(' · ');
     } else if (cur.kind === 'sd') {
       const parts = [cur.backlogNote || 'SD log'];
       if (!this.store.highResEnabled) parts.push('Coarse only');
       if (cur.meta?.samples) parts.push(`${cur.meta.samples} pts`);
-      this._statusEl.textContent = parts.filter(Boolean).join(' · ');
+      statusText = parts.filter(Boolean).join(' · ');
     } else {
-      this._statusEl.textContent = `${cur.ring.n} samples (${cur.kind})`;
+      statusText = `${cur.ring.n} samples (${cur.kind})`;
+    }
+    if (statusText !== this._lastStatusText) {
+      this._lastStatusText = statusText;
+      this._statusEl.textContent = statusText;
     }
 
     if (!this.chart.dirty) return;
@@ -607,6 +750,7 @@ export class UsbMeterGraphWindow {
 
   dispose() {
     this._visible = false;
+    this._cancelContinue();
     const cur = this.store.getSource();
     if (cur) this.store.viewportLoader.cancel(cur.id);
     this.store.releaseLease('graph');

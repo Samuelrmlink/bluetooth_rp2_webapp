@@ -238,7 +238,20 @@ export class LogDialog {
     this._q('dev-enabled').checked = !!sd.auto_log;
     const rateEl = this._q('dev-default-sps');
     if (rateEl && document.activeElement !== rateEl) {
-      rateEl.value = String(sd.default_sps || 10);
+      const baseRates = m?.desc?.rates?.length ? [...m.desc.rates] : [2, 10, 50, 1000];
+      const defSps = Number(sd.default_sps) || 10;
+      if (!baseRates.includes(defSps)) baseRates.push(defSps);
+      baseRates.sort((a, b) => a - b);
+      const curOpts = [...(rateEl.options || [])].map((o) => Number(o.value));
+      if (curOpts.length !== baseRates.length || curOpts.some((v, i) => v !== baseRates[i])) {
+        rateEl.replaceChildren(...baseRates.map((r) => {
+          const o = document.createElement('option');
+          o.value = String(r);
+          o.textContent = `${r} SPS`;
+          return o;
+        }));
+      }
+      rateEl.value = String(defSps);
     }
     this._q('dev-maxmb').value = String(sd.max_mb ?? sd.quota_mb ?? 100);
     this._q('dev-minfree').value = String(sd.min_free_pct ?? 5);

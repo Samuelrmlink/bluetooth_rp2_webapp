@@ -9,6 +9,7 @@ import {
   TIER_BIT,
   TIER_BUCKET_US,
   applyHighResCap,
+  chooseOverviewTier,
   chooseTier,
   chunkFromBatch,
   chunkFromRollup,
@@ -156,11 +157,12 @@ export class ViewportLoader {
     chMask = 0,
     policy = {},
     highResEnabled = true,
+    allowedTiersMask = 0,
     immediate = false,
     maxPagesOverride = 0,
   } = {}) {
     if (!source || !source.hist || typeof this._fetchPage !== 'function') {
-      return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false });
+      return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false, remaining: 0 });
     }
     const sourceId = source.id || String(source.devId ?? '');
     const { startUs, endUs } = sessionBoundsFor(source);
@@ -171,13 +173,13 @@ export class ViewportLoader {
     if (!sdUnknownBounds) {
       if (!(b > a)) {
         this.cancel(sourceId);
-        return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false });
+        return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false, remaining: 0 });
       }
       reqA = startUs > 0 ? Math.max(a, startUs) : Math.max(0, a);
       reqB = endUs > 0 ? Math.min(b, endUs) : b;
       if (reqB <= reqA) {
         this.cancel(sourceId);
-        return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false });
+        return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false, remaining: 0 });
       }
     }
 
@@ -185,7 +187,22 @@ export class ViewportLoader {
     this.cancel(sourceId);
 
     const rawAvailMask = sourceTiersMask(source);
-    const effectiveMask = applyHighResCap(rawAvailMask, highResEnabled);
+    let effectiveMask;
+    if (typeof allowedTiersMask === 'number' && allowedTiersMask > 0) {
+      const masked = rawAvailMask & (allowedTiersMask & 0x1f);
+      if (masked > 0) {
+        effectiveMask = masked;
+      } else {
+        // Fallback to coarsest available bit so user can never blank the graph
+        let coarsestBit = TIER_BITS.raw;
+        for (let i = TIERS.length - 1; i >= 0; i--) {
+          if (rawAvailMask & (1 << i)) { coarsestBit = 1 << i; break; }
+        }
+        effectiveMask = coarsestBit;
+      }
+    } else {
+      effectiveMask = applyHighResCap(rawAvailMask, highResEnabled);
+    }
     const spanUs = sdUnknownBounds ? 3_600_000_000 : Math.max(1, b - a);
     const targetTier = chooseTier(spanUs, plotPx, effectiveMask, policy.tierBias ?? 1.5);
     const liveIsThrottled = !!(
@@ -199,7 +216,7 @@ export class ViewportLoader {
       ? this._computeMissing(source, store, targetTier, reqA, reqB, liveIsThrottled)
       : [[reqA, reqB]];
     if (!preMissing.length) {
-      return Promise.resolve({ fetched: 0, tier: targetTier, cancelled: false });
+      return Promise.resolve({ fetched: 0, tier: targetTier, cancelled: false, remaining: 0 });
     }
 
     const gen = ++this._gen;
@@ -226,7 +243,7 @@ export class ViewportLoader {
       const startRun = async () => {
         entry.timer = null;
         if (signal.cancelled || this._entries.get(sourceId)?.gen !== gen) {
-          resolve({ fetched: 0, tier: targetTier, cancelled: true });
+          resolve({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
           return;
         }
         const result = await this._runFetch(sourceId, entry, {
@@ -235,6 +252,7 @@ export class ViewportLoader {
           reqA,
           reqB,
           targetTier,
+          effectiveMask,
           chMask: chMask >>> 0,
           policy,
           liveIsThrottled,
@@ -252,7 +270,7 @@ export class ViewportLoader {
             clearTimeout(entry.timer);
             entry.timer = null;
           }
-          resolve({ fetched: 0, tier: targetTier, cancelled: true });
+          resolve({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
         };
       }
     });
@@ -264,6 +282,7 @@ export class ViewportLoader {
     reqA,
     reqB,
     targetTier,
+    effectiveMask,
     chMask,
     policy,
     liveIsThrottled,
@@ -279,12 +298,12 @@ export class ViewportLoader {
       // 1. Load overlapping IndexedDB chunks first before hitting the wire
       if (!store.diskListed) {
         await store.listDisk();
-        if (signal.cancelled) return { fetched: 0, tier: targetTier, cancelled: true };
+        if (signal.cancelled) return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
       }
       if (reqB > reqA) {
         const disk = store.diskWanted(targetTier, reqA, reqB);
         for (let i = disk.length - 1; i >= 0; i--) {
-          if (signal.cancelled) return { fetched: 0, tier: targetTier, cancelled: true };
+          if (signal.cancelled) return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
           const ok = await store.loadFromDisk(disk[i]);
           if (ok) this._onUpdate?.(source, targetTier);
         }
@@ -294,27 +313,87 @@ export class ViewportLoader {
       const missing = this._computeMissing(source, store, targetTier, reqA, reqB, liveIsThrottled);
       entry.spans = missing;
       if (!missing.length) {
-        return { fetched: 0, tier: targetTier, cancelled: false };
+        return { fetched: 0, tier: targetTier, cancelled: false, remaining: 0 };
       }
 
       if (this._isConnected && !this._isConnected()) {
-        return { fetched: 0, tier: targetTier, cancelled: true };
+        return { fetched: 0, tier: targetTier, cancelled: true, remaining: missing.length };
       }
 
-      const isRefining = hasCoarseFallbackCovering(store, targetTier, missing)
+      // 2b. Coarse-first progressive overview: when a high-res viewport (raw / t100ms)
+      // has NO coarse data at all yet and a coarser rollup tier is available on the board,
+      // fetch 1 fast coarse overview page FIRST so the graph paints immediately before refining!
+      const maxPages = Math.max(1, Math.min(4, Number(maxPagesOverride) || Number(policy.maxPages) || 3));
+      const targetPts = Math.max(18, Number(policy.targetPts) || 200);
+      const maxFrame = Math.max(512, Number(policy.maxFrame) || 3000);
+      const queryDelayMs = Math.max(0, Number(policy.queryDelayMs) || 0);
+      const channels = source.desc?.channels;
+
+      let isRefining = hasCoarseFallbackCovering(store, targetTier, missing)
         || (liveIsThrottled && targetTier === 'raw' && source.ring?.n > 0);
+
+      if (!isRefining && (targetTier === 'raw' || targetTier === 't100ms') && reqB > reqA && maxPages > 1) {
+        const overviewTier = chooseOverviewTier(reqB - reqA, effectiveMask, targetTier);
+        if (overviewTier) {
+          const ovMissing = this._computeMissing(source, store, overviewTier, reqA, reqB, false);
+          if (ovMissing.length) {
+            const [ovFrom, ovTo] = ovMissing[ovMissing.length - 1];
+            if (ovTo - ovFrom >= (TIER_BUCKET_US[overviewTier] || 1_000_000) * 2) {
+              entry.isRefining = false;
+              entry.statusShown = true;
+              this._onStatus?.(source, `Loading ${overviewTier}…`, { tier: overviewTier, isRefining: false });
+              this._onUpdate?.(source, overviewTier);
+              const ovParams = {
+                serial: source.desc?.serial || source.serial || '',
+                session_id: source.logSessionId || source.sessionId || '',
+                tier: overviewTier,
+                t_start_us: Math.floor(ovFrom),
+                t_end_us: Math.ceil(ovTo),
+                target_points: Math.min(targetPts, 120),
+                max_points: Math.min(targetPts, 120),
+                ch_mask: chMask,
+                max_frame: maxFrame,
+                order: 'desc',
+                supersede: true,
+                client_id: this.clientId,
+                cursor: 0,
+              };
+              if (source.kind === 'sd') ovParams.source = source.meta?.source || 'sd';
+              const ovRes = await this._fetchPage(source, ovParams, signal);
+              if (signal.cancelled || ovRes?.__cancelled || ovRes?.cancelled === true) {
+                return { fetched: 0, tier: targetTier, cancelled: true, remaining: entry.spans.length };
+              }
+              if (ovRes && !ovRes.error && Number(ovRes.fmt) === 4) {
+                const ovDec = decodeRollupBatch(ovRes, channels);
+                if (ovDec && ovDec.n > 0) {
+                  const effB = ovDec.effectiveBucketUs || ovDec.bucketUs || 1_000_000;
+                  const ovChunk = chunkFromRollup(ovDec, channels, {
+                    from: ovRes.done ? Math.min(ovFrom, ovDec.t[0]) : ovDec.t[0],
+                    to: Math.max(ovDec.t[ovDec.n - 1] + effB, ovRes.order === 'desc' ? ovTo : ovDec.t[ovDec.n - 1] + effB),
+                    t0Us: source.captureT0Us || ovDec.t0Us,
+                  });
+                  if (ovChunk) {
+                    store.add(ovChunk);
+                    totalFetched += ovDec.n;
+                    isRefining = true;
+                    this._onUpdate?.(source, overviewTier);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
       entry.isRefining = isRefining;
       entry.statusShown = true;
       const note = isRefining ? `Refining ${targetTier}…` : `Loading ${targetTier}…`;
       this._onStatus?.(source, note, { tier: targetTier, isRefining });
       this._onUpdate?.(source, targetTier);
 
-      // 3. Fetch ONLY the newest missing sub-span, hard-capped to policy.maxPages (2-4 max)
+      // 3. Fetch ONLY the newest missing sub-span, hard-capped to policy.maxPages (2-4 max),
+      // requesting newest-first pagination (`order: 'desc'`) so recent history appears first!
       const [spanFrom, spanTo] = missing[missing.length - 1];
-      const maxPages = Math.max(1, Math.min(4, Number(maxPagesOverride) || Number(policy.maxPages) || 3));
-      const targetPts = Math.max(18, Number(policy.targetPts) || 200);
-      const maxFrame = Math.max(512, Number(policy.maxFrame) || 3000);
-      const queryDelayMs = Math.max(0, Number(policy.queryDelayMs) || 0);
 
       // History <-> live-stream seam handling:
       // - When a meter is streaming and the span tail touches the live seam (within 5s of ringStart / live tail),
@@ -338,7 +417,7 @@ export class ViewportLoader {
 
       let cursor = 0;
       let prevChunkTo = 0;
-      const channels = source.desc?.channels;
+      let prevChunkFrom = 0;
 
       for (let page = 0; page < maxPages; page++) {
         if (signal.cancelled || (this._isConnected && !this._isConnected())) {
@@ -363,6 +442,7 @@ export class ViewportLoader {
           max_points: targetPts,
           ch_mask: chMask,
           max_frame: maxFrame,
+          order: 'desc',
           supersede: true,
           client_id: this.clientId,
           cursor,
@@ -381,21 +461,32 @@ export class ViewportLoader {
 
         const nextCur = Number(res.cursor_next || 0);
         const isLastPage = !!(res.done || !nextCur || nextCur <= cursor);
+        const isDesc = res.order === 'desc';
 
         if (Number(res.fmt) === 4) {
           const decoded = decodeRollupBatch(res, channels);
           if (decoded && decoded.n > 0) {
             const unknownSpan = spanFrom === 0 && spanTo === 0;
-            const dataEnd = decoded.t[decoded.n - 1] + Math.max(1, decoded.bucketUs);
-            const nearLiveGap = isNearLive && (spanTo - dataEnd > seamSlackUs);
-            const cFrom = unknownSpan
-              ? decoded.tStartUs
-              : (page === 0 ? spanFrom : Math.min(prevChunkTo || decoded.t[0], decoded.t[0]));
-            const cTo = unknownSpan
-              ? decoded.tEndUs
-              : ((isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd);
-            if (!source.captureT0Us && (decoded.t0Us || decoded.t[0])) {
-              source.captureT0Us = decoded.t0Us || decoded.t[0];
+            const effBucket = Math.max(1, decoded.effectiveBucketUs || decoded.bucketUs);
+            const dataStart = decoded.t[0];
+            const dataEnd = decoded.t[decoded.n - 1] + effBucket;
+            const nearLiveGap = isNearLive && (spanTo - dataEnd > Math.max(seamSlackUs, effBucket));
+            let cFrom;
+            let cTo;
+            if (unknownSpan) {
+              cFrom = decoded.tStartUs;
+              cTo = decoded.tEndUs;
+            } else if (isDesc) {
+              cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
+              cTo = page === 0
+                ? (!nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd)
+                : Math.max(dataEnd, prevChunkFrom || dataEnd);
+            } else {
+              cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
+              cTo = (isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd;
+            }
+            if (!source.captureT0Us && (decoded.t0Us || dataStart)) {
+              source.captureT0Us = decoded.t0Us || dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {
@@ -409,6 +500,7 @@ export class ViewportLoader {
             });
             if (chunk) {
               store.add(chunk);
+              prevChunkFrom = chunk.from;
               prevChunkTo = chunk.to;
               totalFetched += decoded.n;
             }
@@ -418,29 +510,39 @@ export class ViewportLoader {
           if (batch.length > 0) {
             const actualTier = res.tier || 'raw';
             const unknownSpan = spanFrom === 0 && spanTo === 0;
+            const dataStart = batch[0].tUs;
             const dataEnd = batch[batch.length - 1].tUs + 1;
             const nearLiveGap = isNearLive && (spanTo - dataEnd > seamSlackUs);
-            const cFrom = unknownSpan
-              ? batch[0].tUs
-              : (page === 0 ? spanFrom : Math.min(prevChunkTo || batch[0].tUs, batch[0].tUs));
-            const cTo = unknownSpan
-              ? dataEnd
-              : ((isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd);
-            if (!source.captureT0Us && batch[0].tUs > 0) {
-              source.captureT0Us = batch[0].tUs;
+            let cFrom;
+            let cTo;
+            if (unknownSpan) {
+              cFrom = dataStart;
+              cTo = dataEnd;
+            } else if (isDesc) {
+              cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
+              cTo = page === 0
+                ? (!nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd)
+                : Math.max(dataEnd, prevChunkFrom || dataEnd);
+            } else {
+              cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
+              cTo = (isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd;
+            }
+            if (!source.captureT0Us && dataStart > 0) {
+              source.captureT0Us = dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {
-              if (!source.meta.t_start_us) source.meta.t_start_us = batch[0].tUs;
+              if (!source.meta.t_start_us) source.meta.t_start_us = dataStart;
               if (!source.meta.t_end_us) source.meta.t_end_us = dataEnd;
             }
             const chunk = chunkFromBatch(batch, channels, {
               from: cFrom,
               to: cTo,
-              t0Us: source.captureT0Us || batch[0].tUs,
+              t0Us: source.captureT0Us || dataStart,
               tier: actualTier,
             });
             store.add(chunk);
+            prevChunkFrom = chunk.from;
             prevChunkTo = chunk.to;
             totalFetched += batch.length;
           }
@@ -463,10 +565,10 @@ export class ViewportLoader {
         this._onUpdate?.(source, targetTier);
       }
 
-      return { fetched: totalFetched, tier: targetTier, cancelled };
+      return { fetched: totalFetched, tier: targetTier, cancelled, remaining: entry.spans.length };
     } catch {
       hadError = true;
-      return { fetched: totalFetched, tier: targetTier, cancelled: false };
+      return { fetched: totalFetched, tier: targetTier, cancelled: false, remaining: entry.spans?.length || 0 };
     } finally {
       if (this._entries.get(sourceId)?.gen === gen) {
         this._entries.delete(sourceId);

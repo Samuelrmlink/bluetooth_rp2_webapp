@@ -697,7 +697,20 @@ export class UsbMeterHubWindow {
     this._sdRecStop.disabled = !hasMeter || rs === 'stopped';
     this._sdAutoLog.checked = !!sd.auto_log;
     if (document.activeElement !== this._sdRate) {
-      const wantSps = String(sd.default_sps || 10);
+      const baseRates = m?.desc?.rates?.length ? [...m.desc.rates] : [2, 10, 50, 1000];
+      const defSps = Number(sd.default_sps) || 10;
+      if (!baseRates.includes(defSps)) baseRates.push(defSps);
+      baseRates.sort((a, b) => a - b);
+      const curOpts = [...(this._sdRate.options || [])].map((o) => Number(o.value));
+      if (curOpts.length !== baseRates.length || curOpts.some((v, i) => v !== baseRates[i])) {
+        this._sdRate.replaceChildren(...baseRates.map((r) => {
+          const o = document.createElement('option');
+          o.value = String(r);
+          o.textContent = `${r} SPS`;
+          return o;
+        }));
+      }
+      const wantSps = String(defSps);
       if (this._sdRate.value !== wantSps) this._sdRate.value = wantSps;
     }
     if (document.activeElement !== this._sdQuota && (sd.max_mb || sd.quota_mb)) {

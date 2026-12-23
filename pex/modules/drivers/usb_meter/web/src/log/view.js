@@ -183,8 +183,11 @@ export function buildSeries(o) {
     for (const [w0, w1] of winList) {
       if (w1 <= w0) continue;
       let i0 = lowerBound(c.t, c.n, w0);
-      if (cBucket > 0 && i0 > 0 && c.t[i0 - 1] + cBucket > w0) i0 -= 1;
-      const i1 = lowerBound(c.t, c.n, w1);
+      if (i0 > 0 && (w0 <= a || (cBucket > 0 && c.t[i0 - 1] + cBucket > w0))) i0 -= 1;
+      let i1 = lowerBound(c.t, c.n, w1);
+      // Include 1 right-edge neighbor at the viewport boundary so coarse tiers
+      // still draw a continuous line segment when zoomed between two buckets.
+      if (i1 < c.n && w1 >= b && (i1 - i0 < 2 || cBucket > 0)) i1 += 1;
       if (i1 > i0) {
         targetSegs.push({ c, i0, i1 });
         count += i1 - i0;

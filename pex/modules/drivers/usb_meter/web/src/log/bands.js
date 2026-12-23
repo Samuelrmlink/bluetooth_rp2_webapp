@@ -57,7 +57,13 @@ export function coverageBands(o) {
     for (const iv of heldTarget) {
       const f = Math.max(iv[0], hs);
       const t = Math.min(iv[1], he);
-      if (t > f) recordGaps(chunks, f, t, gapUs, (x, y) => add(x, y, NODATA));
+      if (t > f) {
+        const effTargetGap = Math.max(
+          gapUs,
+          ...chunks.map((c) => (c?.bucketUs ? Math.max(2e6, 3 * c.bucketUs) : 0)),
+        );
+        recordGaps(chunks, f, t, effTargetGap, (x, y) => add(x, y, NODATA));
+      }
     }
     // Check internal gaps in fallback chunks only where target tier isn't already covering
     if (fallbackChunks.length) {

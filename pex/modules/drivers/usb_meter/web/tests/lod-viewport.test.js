@@ -851,3 +851,197 @@ test('buildSeries & chart.js: yMin/yMax envelopes, auto-Y spike inclusion, liveI
 
   chart.destroy();
 });
+
+// ---------------------------------------------------------------------------
+// 8. Folded Rollups, Edge Neighbors, Coarse-First + Newest-First, & Rate Controls
+// ---------------------------------------------------------------------------
+
+test('folded fmt:4 rollups (fold_stride=3) & zoomed coarse fallback never produce invisible line or false nodata', () => {
+  const chs = defaultChannels({ cc: true, dpdm: true });
+  const t0 = 10_000_000;
+
+  // 1. Folded t1s payload: bucket_us=1s, fold_stride=3 -> records spaced 3s apart
+  const foldedPayload = encodeRollupBatch({
+    tier: 't1s',
+    bucketUs: 1_000_000,
+    t0Us: t0,
+    chMask: 0x03,
+    records: Array.from({ length: 10 }, (_, i) => ({
+      idx: i * 3,
+      count: 30,
+      mean: [5_000_000, 1_000_000],
+      min: [4_900_000, 900_000],
+      max: [5_100_000, 1_100_000],
+    })),
+  });
+  foldedPayload.fold_stride = 3;
+  const dec = decodeRollupBatch(foldedPayload, chs);
+  assert.equal(dec.foldStride, 3);
+  assert.equal(dec.effectiveBucketUs, 3_000_000);
+  const foldedChunk = chunkFromRollup(dec, chs);
+  assert.equal(foldedChunk.bucketUs, 3_000_000);
+
+  // Even mixed with a 10 SPS live ring at the right seam, folded t1s MUST have ZERO NaN gaps!
+  const ring = new AdcRing(64);
+  for (let i = 0; i < 20; i++) {
+    ring.push({ tUs: t0 + 30_000_000 + i * 100_000, seq: i, vbusUv: 5_000_000, iUa: 1_000_000 });
+  }
+  const breaks = coverageBands({
+    a: t0,
+    b: t0 + 32_000_000,
+    t0Us: t0,
+    ringStart: ring.timeAt(0),
+    logged: true,
+    chunks: [foldedChunk],
+    gapUs: 3_000_000,
+  });
+  assert.equal(breaks.filter((b) => b.kind === NODATA).length, 0, 'folded t1s has zero false nodata bands');
+  const sFold = buildSeries({
+    a: t0,
+    b: t0 + 32_000_000,
+    t0Us: t0,
+    plotPx: 600,
+    channels: [0, 1],
+    ring,
+    chunks: [foldedChunk],
+    breaks,
+  });
+  assert.equal(Array.from(sFold.ys[0]).filter(Number.isNaN).length, 0, 'folded t1s has zero NaN gaps');
+
+  // 2. Zooming tightly between two coarse t10s buckets ([201s..204s]) MUST include left & right
+  //    neighbor points so uPlot draws a visible connecting line (never blank with no loading zone!)
+  const t10sChunk = chunkFromRollup(decodeRollupBatch(encodeRollupBatch({
+    tier: 't10s',
+    bucketUs: 10_000_000,
+    t0Us: 0,
+    chMask: 0x03,
+    records: [
+      { idx: 19, count: 100, mean: [5_000_000, 1_000_000], min: [4_900_000, 900_000], max: [5_100_000, 1_100_000] },
+      { idx: 20, count: 100, mean: [5_000_000, 1_000_000], min: [4_900_000, 900_000], max: [5_100_000, 1_100_000] },
+      { idx: 21, count: 100, mean: [5_000_000, 1_000_000], min: [4_900_000, 900_000], max: [5_100_000, 1_100_000] },
+    ],
+  }), chs), chs);
+  const sZoom = buildSeries({
+    a: 201_000_000,
+    b: 204_000_000,
+    t0Us: 0,
+    plotPx: 600,
+    channels: [0],
+    chunks: [],
+    fallbackChunks: [t10sChunk],
+    ring: null,
+  });
+  assert.ok(sZoom.xs.length >= 2, `zooming between coarse buckets must include >= 2 neighbor points, got ${sZoom.xs.length}`);
+  assert.equal(Array.from(sZoom.ys[0]).filter(Number.isNaN).length, 0);
+});
+
+test('ViewportLoader: coarse-first overview + newest-first order:desc + GraphWindow rate dropdown & tier tick boxes', async () => {
+  installMinimalDom();
+  const chs = defaultChannels({ cc: true, dpdm: true });
+  const calls = [];
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      calls.push({ op, params });
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'NF1',
+            sps: 10,
+            rates: [2, 10, 50, 1000],
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1d, // raw | t1s | t10s | t1m
+            log_session_id: 's_nf',
+            log_t_start_us: 0,
+            log_t_end_us: 120_000_000,
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [] };
+      if (op === 'usb_meter.log_query') {
+        if (params.tier === 't1s') {
+          return {
+            ...encodeRollupBatch({
+              tier: 't1s',
+              bucketUs: 1_000_000,
+              t0Us: 0,
+              chMask: 0x03,
+              records: Array.from({ length: 20 }, (_, i) => ({
+                idx: 40 + i,
+                count: 10,
+                mean: [5_000_000, 1_000_000],
+                min: [4_900_000, 900_000],
+                max: [5_100_000, 1_100_000],
+              })),
+              done: true,
+            }),
+            order: 'desc',
+          };
+        }
+        // Raw desc: page 0 returns newest [50s..60s], page 1 returns older [40s..50s]
+        if (params.cursor === 0) {
+          return {
+            b64: encodeSampleBatch([
+              { tUs: 50_000_000, seq: 500, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+              { tUs: 59_900_000, seq: 599, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+            ], 6),
+            n_ch: 6,
+            order: 'desc',
+            cursor_next: 100,
+            done: false,
+          };
+        }
+        return {
+          b64: encodeSampleBatch([
+            { tUs: 40_000_000, seq: 400, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+            { tUs: 49_900_000, seq: 499, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+          ], 6),
+          n_ch: 6,
+          order: 'desc',
+          cursor_next: 0,
+          done: true,
+        };
+      }
+      return { ok: true };
+    },
+    on: () => () => {},
+  };
+
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.hist.diskListed = true;
+
+  // Request blank 20s raw viewport [40s..60s] -> MUST load coarse t1s overview FIRST, then raw newest-first!
+  await store.requestViewport(sess, 40_000_000, 60_000_000, 600, { immediate: true });
+  const qCalls = calls.filter((c) => c.op === 'usb_meter.log_query');
+  assert.equal(qCalls.length, 3, '1 coarse t1s overview + 2 raw desc pages');
+  assert.equal(qCalls[0].params.tier, 't1s', 'starts with coarse overview tier first');
+  assert.equal(qCalls[0].params.order, 'desc');
+  assert.equal(qCalls[1].params.tier, 'raw');
+  assert.equal(qCalls[1].params.order, 'desc');
+  assert.equal(qCalls[1].params.cursor, 0);
+  assert.equal(qCalls[2].params.cursor, 100);
+  assert.deepEqual(sess.hist.covered('raw'), [[40_000_000, 60_000_000]], 'raw desc pages stitched into contiguous [40s..60s]');
+
+  // GraphWindow exposes live rate dropdown (.um-g-rate) & individual tier tick boxes (setTierEnabled)
+  const gWin = new UsbMeterGraphWindow(document.createElement('div'), store);
+  assert.equal(gWin._rateSel.hidden, false);
+  assert.deepEqual(gWin._rateSel.options.map((o) => Number(o.value)), [2, 10, 50, 1000]);
+  assert.equal(gWin._rateSel.value, '10');
+
+  // Unticking 'raw' and 't1s' restricts effectiveTiersMask to t10s | t1m
+  store.setTierEnabled('raw', false);
+  store.setTierEnabled('t1s', false);
+  assert.equal(store.effectiveTiersMask(sess), TIER_BIT.t10s | TIER_BIT.t1m);
+  assert.equal(store.isTierEnabled('raw'), false);
+  assert.equal(store.isTierEnabled('t10s'), true);
+
+  gWin.dispose();
+  store.dispose();
+});

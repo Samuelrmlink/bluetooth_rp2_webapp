@@ -55,6 +55,27 @@ export function chooseTier(spanUs, plotPx, availMask = null, tierBias = 2.0) {
   return 'raw';
 }
 
+export function chooseOverviewTier(spanUs, availMask, targetTier, maxBuckets = 90) {
+  const mask = (typeof availMask === 'number' && Number.isFinite(availMask) && availMask > 0)
+    ? (availMask & 0x1f)
+    : TIER_BIT.raw;
+  const tIdx = tierIndex(targetTier);
+  const span = Math.max(1, Number(spanUs) || 0);
+  let fallback = null;
+  for (let i = tIdx + 1; i < TIERS.length; i++) {
+    const name = TIERS[i];
+    if (!(mask & (1 << i))) continue;
+    const b = TIER_BUCKET_US[name];
+    if (!b) continue;
+    fallback = name;
+    const estBuckets = span / b;
+    // Prefer a coarser tier that gives a crisp overview (>= 4 buckets) in <= 1 frame
+    if (estBuckets >= 4 && estBuckets <= maxBuckets) return name;
+    if (estBuckets < 4) return fallback;
+  }
+  return fallback;
+}
+
 // Newest missing slice of [a, b), capped to maxRecs * stepUs, so the part
 // closest to "now" (e.g. a recent reconnect gap) fills in first.
 export function nextRequest(a, b, covered, stepUs, maxRecs) {
@@ -174,7 +195,9 @@ export function chunkFromBatch(batch, channels, { from, to, t0Us = 0, tier = 'ra
 export function chunkFromRollup(decoded, channels, { from, to, t0Us } = {}) {
   if (!decoded || typeof decoded !== 'object') return null;
   const tier = String(decoded.tier || 't1s');
-  const bucketUs = Number(decoded.bucketUs ?? TIER_BUCKET_US[tier] ?? 1_000_000) || 1_000_000;
+  const rawBucketUs = Number(decoded.bucketUs ?? TIER_BUCKET_US[tier] ?? 1_000_000) || 1_000_000;
+  const foldStride = Math.max(1, Number(decoded.foldStride ?? 1) || 1);
+  const bucketUs = Number(decoded.effectiveBucketUs ?? (rawBucketUs * foldStride)) || rawBucketUs;
   const n = decoded.n ?? (decoded.t ? decoded.t.length : 0);
   const nCh = Math.max(1, decoded.nCh || channels?.length || decoded.mean?.length || 2);
   const t = decoded.t instanceof Float64Array ? decoded.t : Float64Array.from(decoded.t || []);
@@ -216,6 +239,8 @@ export function chunkFromRollup(decoded, channels, { from, to, t0Us } = {}) {
     ch: decoded.chMask ?? ((1 << nCh) - 1),
     nCh,
     bucketUs,
+    rawBucketUs,
+    foldStride,
     t0Us: effT0Us,
     tStartUs: cFrom,
     tEndUs: cTo,
