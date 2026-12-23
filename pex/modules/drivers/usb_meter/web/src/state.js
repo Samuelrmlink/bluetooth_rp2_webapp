@@ -172,6 +172,8 @@ export class UsbMeterStore {
     this._disposed = false;
     this._visHandler = null;
     this._backfillActive = new Set();
+    this._backfillRetryTimers = new Map();
+    this._backfillRetries = new Map();
     this._queryQueue = [];
     this._activeQuery = null;
     this._querySeq = 0;
@@ -397,11 +399,14 @@ export class UsbMeterStore {
       if (cur && (cur.kind === 'meter' || cur.kind === 'sd') && this.viewWindow.toUs > this.viewWindow.fromUs) {
         const { fromUs, toUs } = this.viewWindow;
         this.requestViewport(cur, fromUs, toUs, this._lastPlotPx || 600, { immediate: true });
-        if (cur.kind === 'meter' && cur.desc.caps.pd && (this.graphPdVisible || this.isPdWindowOpen())) {
-          this.queryPdBacklog(cur.devId, fromUs, toUs, {
-            supersedeKey: `viewport-pd:${cur.devId}`,
-            priority: 1,
-          });
+        if (cur.kind === 'meter') {
+          if (cur.ringHoles?.length) this.pumpBackfill(cur.devId);
+          if (cur.desc.caps.pd && (this.graphPdVisible || this.isPdWindowOpen())) {
+            this.queryPdBacklog(cur.devId, fromUs, toUs, {
+              supersedeKey: `viewport-pd:${cur.devId}`,
+              priority: 1,
+            });
+          }
         }
       }
     }
@@ -501,6 +506,7 @@ export class UsbMeterStore {
       this._pendingQueries.clear();
       this.viewportLoader.cancelAll();
       this._cancelAllQueries();
+      this._clearBackfillTimers();
       this.emit('disconnect');
     });
     on('usb_meter.roster', () => this.refreshAll());
@@ -739,6 +745,7 @@ export class UsbMeterStore {
     const session = this.meters.get(devId);
     if (!session) return;
     this.viewportLoader.cancel(session.id);
+    this._clearBackfillTimers(devId);
     session.hist?.dispose();
     this.meters.delete(devId);
     for (const [owner, lease] of [...this._leases.entries()]) {
@@ -793,16 +800,35 @@ export class UsbMeterStore {
     ring.dropOldest(k);
   }
 
+  _gapThresholdUs(session) {
+    const periodUs = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
+    return Math.max(1_000_000, Math.min(RESUME_GAP_US, 10 * periodUs));
+  }
+
   _recordGapIfNeeded(session, firstNewTsUs) {
     if (!session.ring.n || !firstNewTsUs) return false;
     const prevLast = session.ring.timeAt(session.ring.n - 1);
-    const periodUs = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
     const gap = firstNewTsUs - prevLast;
-    if (gap > Math.max(RESUME_GAP_US, RESUME_GAP_PERIODS * periodUs)) {
+    if (gap > this._gapThresholdUs(session)) {
       session.ringHoles.push([prevLast, firstNewTsUs]);
       return true;
     }
     return false;
+  }
+
+  _recordBatchGaps(session, batch) {
+    if (!Array.isArray(batch) || !batch.length) return false;
+    let sawGap = this._recordGapIfNeeded(session, batch[0].tUs);
+    const thresh = this._gapThresholdUs(session);
+    for (let i = 1; i < batch.length; i++) {
+      const prevT = batch[i - 1].tUs;
+      const curT = batch[i].tUs;
+      if (curT - prevT > thresh) {
+        session.ringHoles.push([prevT, curT]);
+        sawGap = true;
+      }
+    }
+    return sawGap;
   }
 
   _pruneRingHoles(session) {
@@ -890,7 +916,7 @@ export class UsbMeterStore {
     }
 
     const wasEmptyRing = session.ring.n === 0;
-    const sawGap = this._recordGapIfNeeded(session, batch[0].tUs);
+    const sawGap = this._recordBatchGaps(session, batch);
     this._maybeEvictRing(session, batch.length);
     session.ring.mergeSortedBatch(batch);
     const tailTs = batch[batch.length - 1].tUs;
@@ -923,6 +949,8 @@ export class UsbMeterStore {
     const vw = this.viewWindow;
     const spanUs = (vw && vw.toUs > vw.fromUs) ? (vw.toUs - vw.fromUs) : 10_000_000;
     const fromUs = Math.max(logStart, ringStart - spanUs);
+    const active = this.viewportLoader.getActiveFetch(session.id);
+    if (active && active.from <= fromUs && active.to >= ringStart) return;
     this.requestViewport(session, fromUs, ringStart, this._lastPlotPx || 600, { immediate: true });
   }
 
@@ -1275,8 +1303,8 @@ export class UsbMeterStore {
           max_points: perPage,
           ch_mask: opts.chMask ?? 0,
           max_frame: pol.maxFrame,
-          supersede: true,
-          client_id: this.viewportLoader.clientId,
+          supersede: opts.supersede !== undefined ? !!opts.supersede : true,
+          client_id: opts.clientId || this.viewportLoader.clientId,
           cursor,
         }, signal);
         if (res?.__cancelled || res?.cancelled === true) {
@@ -1324,20 +1352,32 @@ export class UsbMeterStore {
         cursor = nextCur;
       }
 
+      const liveTailRef = Math.max(
+        session.ring?.n ? session.ring.timeAt(session.ring.n - 1) : 0,
+        Number(session.lastLiveUs || 0),
+        Number(session.desc?.logTEndUs || 0),
+      );
+      const isNearLive = liveTailRef > 0 && hi >= (liveTailRef - 5_000_000);
+      const samplePeriodUs = Math.max(1_000, Math.round(1e6 / Math.max(1, Number(session.desc?.sps) || 50)));
+      const seamSlackUs = 2 * samplePeriodUs;
+
       if (fetchedRaw.length > 0) {
         if (store) {
           fetchedRaw.sort((a, b) => a.tUs - b.tUs);
+          const dataEnd = fetchedRaw[fetchedRaw.length - 1].tUs + 1;
+          const nearLiveGap = isNearLive && (hi - dataEnd > seamSlackUs);
           const chunk = chunkFromBatch(fetchedRaw, session.desc.channels, {
             from: lo,
-            to: hi,
+            to: (reachedEnd && !nearLiveGap) ? hi : dataEnd,
             t0Us: session.captureT0Us || fetchedRaw[0].tUs,
             tier: actualRawTier,
           });
           store.add(chunk);
           this.emit('backlog');
         }
-      } else if (totalAdded === 0 && !hadError && !cancelled && reachedEnd && store) {
-        // Only mark absent after a clean, non-errored, non-cancelled empty reply.
+      } else if (totalAdded === 0 && !hadError && !cancelled && reachedEnd && store && !isNearLive && !opts.noMarkAbsent) {
+        // Only mark absent after a clean, non-errored, non-cancelled empty reply
+        // well behind the live tail (never mark an active reconnect / SD-flush seam as permanent nodata).
         store.markAbsent(reqTier, lo, hi);
         this.emit('backlog');
       }
@@ -1358,6 +1398,47 @@ export class UsbMeterStore {
     }
   }
 
+  _clearBackfillTimers(devId = null) {
+    if (devId != null) {
+      const id = Number(devId);
+      const t = this._backfillRetryTimers.get(id);
+      if (t) {
+        clearTimeout(t);
+        this._backfillRetryTimers.delete(id);
+      }
+      this._backfillRetries.delete(id);
+      return;
+    }
+    for (const t of this._backfillRetryTimers.values()) clearTimeout(t);
+    this._backfillRetryTimers.clear();
+    this._backfillRetries.clear();
+  }
+
+  _scheduleBackfillRetry(devId, delayMs) {
+    const id = Number(devId);
+    if (this._disposed || !this.ws?.connected || this._backfillRetryTimers.has(id)) return;
+    const timer = setTimeout(() => {
+      this._backfillRetryTimers.delete(id);
+      if (!this._disposed && this.ws?.connected) this.pumpBackfill(id);
+    }, delayMs);
+    timer.unref?.();
+    this._backfillRetryTimers.set(id, timer);
+  }
+
+  _hasUncoveredRingHole(session) {
+    if (!session?.ringHoles?.length) return false;
+    this._pruneRingHoles(session);
+    if (!session.ringHoles.length) return false;
+    const store = session.hist;
+    const covered = store ? store.covered('raw') : [];
+    const step = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
+    for (let i = session.ringHoles.length - 1; i >= 0; i--) {
+      const hole = session.ringHoles[i];
+      if (nextRequest(hole[0] + 1, hole[1], covered, step, 1)) return true;
+    }
+    return false;
+  }
+
   // Auto-backfill ringHoles newest-first from board SD history via serialized query queue.
   pumpBackfill(devId) {
     const id = Number(devId);
@@ -1366,6 +1447,11 @@ export class UsbMeterStore {
     if (!this.isSessionLogged(session)) return Promise.resolve(0);
     this._pruneRingHoles(session);
     if (!session.ringHoles.length) return Promise.resolve(0);
+    const pendingTimer = this._backfillRetryTimers.get(id);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this._backfillRetryTimers.delete(id);
+    }
 
     this._backfillActive.add(id);
     return this._enqueueQuery({
@@ -1375,6 +1461,7 @@ export class UsbMeterStore {
       cancelledValue: 0,
       run: async (signal) => {
         let filled = 0;
+        let wasCancelled = false;
         try {
           const cur = this.meters.get(id);
           if (!cur || !this.ws?.connected) return 0;
@@ -1383,7 +1470,10 @@ export class UsbMeterStore {
           const step = 1e6 / (cur.desc.sps > 0 ? cur.desc.sps : 50);
           // Newest-first so the gap nearest "now" fills first
           for (let i = cur.ringHoles.length - 1; i >= 0; i--) {
-            if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            if (signal.cancelled || this._disposed || !this.ws?.connected) {
+              wasCancelled = true;
+              break;
+            }
             const hole = cur.ringHoles[i];
             const req = nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, pol.detailPts);
             if (!req) continue;
@@ -1393,12 +1483,37 @@ export class UsbMeterStore {
               mergeToRing: false,
               addToHist: true,
               showBusyStatus: false,
+              noMarkAbsent: cur.desc.recState === 'recording',
+              supersede: false,
+              clientId: `${this.viewportLoader.clientId}-bf`,
             }, signal);
             filled += added;
+            if (signal.cancelled) {
+              wasCancelled = true;
+              break;
+            }
           }
           return filled;
         } finally {
           this._backfillActive.delete(id);
+          const cur = this.meters.get(id);
+          if (cur && !this._disposed && this.ws?.connected && this._hasUncoveredRingHole(cur)) {
+            if (filled > 0) {
+              this._backfillRetries.set(id, 0);
+              this._scheduleBackfillRetry(id, 120);
+            } else if (wasCancelled) {
+              this._scheduleBackfillRetry(id, 400);
+            } else {
+              const retries = (this._backfillRetries.get(id) || 0) + 1;
+              if (retries <= 5) {
+                this._backfillRetries.set(id, retries);
+                const backoffs = [500, 1000, 1500, 2500, 4000];
+                this._scheduleBackfillRetry(id, backoffs[retries - 1] || 2000);
+              }
+            }
+          } else {
+            this._backfillRetries.delete(id);
+          }
         }
       },
     });
@@ -1938,6 +2053,7 @@ export class UsbMeterStore {
     this._pendingQueries.clear();
     this.viewportLoader.cancelAll();
     this._cancelAllQueries();
+    this._clearBackfillTimers();
 
     for (const s of this.meters.values()) s.hist?.dispose();
     for (const s of this.offlineSessions.values()) s.hist?.dispose();

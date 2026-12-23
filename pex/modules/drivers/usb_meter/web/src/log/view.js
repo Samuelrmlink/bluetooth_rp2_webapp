@@ -177,11 +177,26 @@ export function buildSeries(o) {
 
   const segs = [];
   const primaryCovered = [];
-  const sliceChunkInto = (c, winList, targetSegs) => {
+  const sliceChunkInto = (c, winList, targetSegs, isFallback = false) => {
     if (!c || !c.n) return;
     const cBucket = c.bucketUs || 0;
+    const halfB = c.tier !== 'raw' ? cBucket * 0.5 : 0;
     for (const [w0, w1] of winList) {
       if (w1 <= w0) continue;
+      if (isFallback && halfB > 0 && !(w0 <= a && w1 >= b)) {
+        // Interior gap between higher-resolution segments: only include fallback
+        // buckets whose plotted midpoint (t + bucket/2) actually lies inside [w0, w1]
+        // so coarse points never leak into already-covered raw/ring regions.
+        let i0 = lowerBound(c.t, c.n, w0 - halfB);
+        let i1 = lowerBound(c.t, c.n, w1 - halfB);
+        while (i0 < i1 && c.t[i0] + halfB < w0) i0++;
+        while (i1 > i0 && c.t[i1 - 1] + halfB >= w1) i1--;
+        if (i1 > i0) {
+          targetSegs.push({ c, i0, i1 });
+          count += i1 - i0;
+        }
+        continue;
+      }
       let i0 = lowerBound(c.t, c.n, w0);
       if (i0 > 0 && (w0 <= a || (cBucket > 0 && c.t[i0 - 1] + cBucket > w0))) i0 -= 1;
       let i1 = lowerBound(c.t, c.n, w1);
@@ -197,7 +212,7 @@ export function buildSeries(o) {
 
   for (const c of chunks) {
     if (!c || !c.n) continue;
-    sliceChunkInto(c, windows, segs);
+    sliceChunkInto(c, windows, segs, false);
     for (const [w0, w1] of windows) {
       const cf = Math.max(w0, c.from ?? c.t[0]);
       const ct = Math.min(w1, c.to ?? (c.t[c.n - 1] + Math.max(1, c.bucketUs || 0)));
@@ -225,8 +240,11 @@ export function buildSeries(o) {
       if (fbTo <= fbFrom) continue;
       const fbWins = subtractIntervals(fbFrom, fbTo, coveredSoFar);
       if (!fbWins.length) continue;
-      sliceChunkInto(fc, fbWins, segs);
-      coveredSoFar = mergeIntervals([...coveredSoFar, ...fbWins]);
+      const beforeSegs = segs.length;
+      sliceChunkInto(fc, fbWins, segs, true);
+      if (segs.length > beforeSegs) {
+        coveredSoFar = mergeIntervals([...coveredSoFar, ...fbWins]);
+      }
     }
   }
 

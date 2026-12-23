@@ -40,10 +40,21 @@ export function coverageBands(o) {
   const fallbackChunks = o.fallbackChunks || [];
   const heldTarget = mergeIntervals(chunks.map((c) => [c.from, c.to]));
   const heldFallback = mergeIntervals(fallbackChunks.map((c) => [c.from, c.to]));
-  const heldAny = mergeIntervals([...heldTarget, ...heldFallback]);
   const absent = mergeIntervals(o.absent || []);
-  const knownAny = mergeIntervals([...heldAny, ...absent]);
+  const knownTarget = mergeIntervals([...heldTarget, ...absent]);
   const gapUs = o.gapUs || 2e6;
+
+  const fallbackHasVisibleSample = (fc, cf, ct, isWholeViewport) => {
+    if (!fc || !fc.n || ct <= cf) return false;
+    if (isWholeViewport) return true;
+    const halfB = (fc.bucketUs || 0) * 0.5;
+    for (let i = 0; i < fc.n; i++) {
+      const mid = fc.t[i] + halfB;
+      if (mid >= cf && mid <= ct) return true;
+      if (mid > ct) break;
+    }
+    return false;
+  };
 
   for (const [hs, he] of spans) {
     if (he <= hs) continue;
@@ -52,8 +63,26 @@ export function coverageBands(o) {
       continue;
     }
     for (const iv of absent) add(Math.max(iv[0], hs), Math.min(iv[1], he), NODATA);
-    // Only mark 'loading' where NO cached tier (neither target nor coarse fallback) covers the span!
-    for (const iv of subtractIntervals(hs, he, knownAny)) add(iv[0], iv[1], LOADING);
+    // Only suppress 'loading' where either target tier OR a fallback chunk that actually
+    // renders points inside the uncovered gap covers the span (prevents coarse t10s/t1m
+    // chunks with 0 midpoints in a narrow gap from hiding 'loading…' and leaving a blank hole).
+    const effFbAll = [];
+    for (const [u0, u1] of subtractIntervals(hs, he, knownTarget)) {
+      const isWholeViewport = u0 <= a && u1 >= b;
+      const effFb = [];
+      for (const fc of fallbackChunks) {
+        if (!fc || !fc.n) continue;
+        const cf = Math.max(u0, fc.from);
+        const ct = Math.min(u1, fc.to);
+        if (ct > cf && fallbackHasVisibleSample(fc, cf, ct, isWholeViewport)) {
+          effFb.push([cf, ct]);
+          effFbAll.push([cf, ct]);
+        }
+      }
+      for (const iv of subtractIntervals(u0, u1, mergeIntervals(effFb))) {
+        add(iv[0], iv[1], LOADING);
+      }
+    }
     for (const iv of heldTarget) {
       const f = Math.max(iv[0], hs);
       const t = Math.min(iv[1], he);
@@ -65,19 +94,14 @@ export function coverageBands(o) {
         recordGaps(chunks, f, t, effTargetGap, (x, y) => add(x, y, NODATA));
       }
     }
-    // Check internal gaps in fallback chunks only where target tier isn't already covering
-    if (fallbackChunks.length) {
+    // Check internal gaps in fallback chunks only where fallback actually claimed coverage
+    if (effFbAll.length) {
       const fbGapUs = Math.max(
         gapUs,
         ...fallbackChunks.map((c) => (c?.bucketUs ? Math.max(2e6, 3 * c.bucketUs) : 0)),
       );
-      for (const iv of heldFallback) {
-        const f = Math.max(iv[0], hs);
-        const t = Math.min(iv[1], he);
-        if (t <= f) continue;
-        for (const sub of subtractIntervals(f, t, heldTarget)) {
-          recordGaps(fallbackChunks, sub[0], sub[1], fbGapUs, (x, y) => add(x, y, NODATA));
-        }
+      for (const sub of mergeIntervals(effFbAll)) {
+        recordGaps(fallbackChunks, sub[0], sub[1], fbGapUs, (x, y) => add(x, y, NODATA));
       }
     }
   }

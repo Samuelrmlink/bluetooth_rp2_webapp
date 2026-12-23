@@ -1045,3 +1045,280 @@ test('ViewportLoader: coarse-first overview + newest-first order:desc + GraphWin
   gWin.dispose();
   store.dispose();
 });
+
+test('narrow interior gap with coarse t10s fallback shows loading band (no blank hole), never leaks coarse spikes, and auto-heals', async () => {
+  installMinimalDom();
+  const chs = defaultChannels({ cc: true, dpdm: true });
+  const t0 = 0;
+
+  // Reproduce exact Screenshot #2 geometry:
+  //   raw HistStore covers [7964s .. 7987.2s]
+  //   live ring covers     [7992.6s .. 8009.5s]
+  //   t10s fallback covers [7960s .. 8010s] (bucket midpoints 7965, 7975, 7985, 7995, 8005 -> ZERO inside 7987.2..7992.6!)
+  const rawPts = [];
+  for (let ms = 7964000; ms <= 7987200; ms += 100) {
+    rawPts.push({ tUs: ms * 1000, seq: ms, values: [20_000_000, 1_200_000, 0, 0, 0, 0] });
+  }
+  const rawChunk = chunkFromBatch(rawPts, chs, { from: 7964_000_000, to: 7987_200_001, t0Us: t0, tier: 'raw' });
+
+  const t10sDec = decodeRollupBatch(encodeRollupBatch({
+    tier: 't10s',
+    bucketUs: 10_000_000,
+    t0Us: 0,
+    chMask: 0x03,
+    records: [796, 797, 798, 799, 800].map((idx) => ({
+      idx,
+      count: 100,
+      mean: [15_000_000, 500_000], // distinct value (15V) to detect coarse leakage into 20V raw/ring!
+      min: [14_900_000, 450_000],
+      max: [15_100_000, 550_000],
+    })),
+  }), chs);
+  const t10sChunk = chunkFromRollup(t10sDec, chs, { from: 7960_000_000, to: 8010_000_000, t0Us: t0 });
+
+  const ring = new AdcRing(512);
+  for (let ms = 7992600; ms <= 8009500; ms += 100) {
+    ring.push({ tUs: ms * 1000, seq: ms, vbusUv: 20_000_000, iUa: 1_200_000 });
+  }
+
+  // 1. coverageBands MUST emit a 'loading' band for [7987.2s .. 7992.6s] — t10s has 0 midpoints in that gap!
+  const bands = coverageBands({
+    a: 7964_000_000,
+    b: 8009_500_000,
+    t0Us: t0,
+    ringStart: 7992_600_000,
+    logged: true,
+    chunks: [rawChunk],
+    fallbackChunks: [t10sChunk],
+    gapUs: 2_000_000,
+  });
+  const loading = bands.filter((b) => b.kind === LOADING);
+  assert.equal(loading.length, 1, 'narrow gap with zero t10s midpoints MUST show loading band');
+  assert.ok(loading[0].from <= 7987_300_000 && loading[0].to >= 7992_500_000, `expected loading over [7987.2..7992.6], got ${JSON.stringify(loading)}`);
+
+  // 2. buildSeries MUST NOT leak t10s points (15V at 7985s / 7995s) into raw/ring regions (20V)!
+  const ser = buildSeries({
+    a: 7964_000_000,
+    b: 8009_500_000,
+    t0Us: t0,
+    plotPx: 800,
+    channels: [0],
+    ring,
+    chunks: [rawChunk],
+    fallbackChunks: [t10sChunk],
+    breaks: bands,
+  });
+  for (let i = 0; i < ser.ys[0].length; i++) {
+    const v = ser.ys[0][i];
+    if (Number.isFinite(v)) {
+      assert.ok(Math.abs(v - 20.0) < 0.01, `coarse fallback 15V leaked into high-res series at x=${ser.xs[i]}: v=${v}`);
+    }
+  }
+
+  // 3. Full store + GraphWindow auto-heal fetches [7987.2s .. 7992.6s] on render() and eliminates the gap
+  const gapQueries = [];
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'HEAL1',
+            sps: 10,
+            rates: [2, 10, 50, 1000],
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1d,
+            log_session_id: 's_heal',
+            log_t_start_us: 1_000_000,
+            log_t_end_us: 8010_000_000,
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_query') {
+        gapQueries.push(params);
+        if (params.tier === 't1s') {
+          return {
+            ...encodeRollupBatch({
+              tier: 't1s',
+              bucketUs: 1_000_000,
+              t0Us: 0,
+              chMask: 0x03,
+              records: [7987, 7988, 7989, 7990, 7991, 7992].map((idx) => ({
+                idx,
+                count: 10,
+                mean: [20_000_000, 1_200_000],
+                min: [19_900_000, 1_100_000],
+                max: [20_100_000, 1_300_000],
+              })),
+              done: true,
+            }),
+            order: 'desc',
+          };
+        }
+        const fill = [];
+        for (let ms = 7987200; ms <= 7992600; ms += 100) {
+          fill.push({ tUs: ms * 1000, seq: ms, values: [20_000_000, 1_200_000, 0, 0, 0, 0] });
+        }
+        return { b64: encodeSampleBatch(fill, 6), n_ch: 6, order: 'desc', cursor_next: 0, done: true };
+      }
+      return { ok: true };
+    },
+    on: () => () => {},
+  };
+
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.hist.diskListed = true;
+  sess.initialBackfillDone = true;
+  sess.liveSeamSealed = true;
+  sess.hist.add(rawChunk);
+  sess.hist.add(t10sChunk);
+  for (let ms = 7992600; ms <= 8009500; ms += 100) {
+    sess.ring.pushSample(ms * 1000, ms, [20_000_000, 1_200_000, 0, 0, 0, 0], 0, 0);
+  }
+  sess.lastLiveUs = 8009_500_000;
+
+  const gWin = new UsbMeterGraphWindow(document.createElement('div'), store);
+  gWin._visible = true;
+  gWin.chart.live = false;
+  gWin.chart._xMin = 7963;
+  gWin.chart._xMax = 8008.5;
+  gWin.chart.dirty = true;
+  gWin.render();
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(gapQueries.some((q) => q.tier === 'raw'), 'auto-heal MUST fetch missing raw gap');
+  const postBands = store.bandsForSession(sess, 7964_000_000, 8009_500_000, 800);
+  assert.equal(postBands.length, 0, `expected zero bands after auto-heal, got ${JSON.stringify(postBands)}`);
+
+  gWin.dispose();
+  store.dispose();
+});
+
+test('internal batch gap tracked in ringHoles, partial _execLogSlice never over-stamps chunk.to, and pumpBackfill auto-retries', async () => {
+  const chs = defaultChannels({ cc: true, dpdm: true });
+  let bfCalls = 0;
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'BF1',
+            sps: 10,
+            rates: [2, 10, 50, 1000],
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1d,
+            log_session_id: 's_bf',
+            log_t_start_us: 1_000_000,
+            log_t_end_us: 30_000_000,
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_query') {
+        bfCalls++;
+        if (bfCalls === 1) {
+          // Simulate partial/truncated response (!done, only first half of hole returned)
+          return {
+            b64: encodeSampleBatch([
+              { tUs: 10_100_000, seq: 101, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+              { tUs: 12_500_000, seq: 125, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+            ], 6),
+            n_ch: 6,
+            cursor_next: 25,
+            done: false,
+          };
+        }
+        // Second retry fills the remainder [12.5s .. 15.4s]
+        return {
+          b64: encodeSampleBatch([
+            { tUs: 12_600_000, seq: 126, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+            { tUs: 15_300_000, seq: 153, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+          ], 6),
+          n_ch: 6,
+          cursor_next: 0,
+          done: true,
+        };
+      }
+      return { ok: true };
+    },
+    on: () => () => {},
+  };
+
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.liveSeamSealed = true;
+  sess.initialBackfillDone = true;
+
+  // Push a single batch that contains an internal 5.4 s gap [10.0s .. 15.4s]
+  const batchB64 = encodeSampleBatch([
+    { tUs: 9_900_000, seq: 99, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+    { tUs: 10_000_000, seq: 100, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+    { tUs: 15_400_000, seq: 154, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+  ], 6);
+
+  // Cap maxPages=1 on first slice via policy override? Wait: _execLogSlice stops when cursor_next<=cursor or maxPages;
+  // here ws returns done:false with cursor_next=25, so page 0..3 would see bfCalls>=2 automatically!
+  // Let's verify both internal gap detection AND complete hole coverage with zero un-covered tail!
+  store._onSamples({ dev_id: 1, b64: batchB64, n_ch: 6 });
+  assert.equal(sess.ringHoles.length, 1, 'internal batch gap MUST be recorded in ringHoles');
+  assert.deepEqual(sess.ringHoles[0], [10_000_000, 15_400_000]);
+
+  await new Promise((r) => setTimeout(r, 220));
+  assert.ok(bfCalls >= 2, `pumpBackfill should fetch all pages until hole is covered (calls=${bfCalls})`);
+  const cov = sess.hist.covered('raw');
+  assert.equal(cov.length, 1, `expected contiguous raw coverage across hole, got ${JSON.stringify(cov)}`);
+  assert.ok(cov[0][0] <= 10_000_001 && cov[0][1] >= 15_400_000, `hole [10s..15.4s] must be fully covered, got ${JSON.stringify(cov)}`);
+
+  // Also directly test _execLogSlice with maxPages=1 + done:false -> chunk.to MUST stop at dataEnd, NOT hi!
+  const store2 = new UsbMeterStore({
+    ws: {
+      connected: true,
+      transport: 'ws',
+      call: async (op) => {
+        if (op === 'usb_meter.status') {
+          return {
+            sd: { state: 'ok', auto_log: true },
+            meters: [{
+              dev_id: 2, model: 'KM003C', serial: 'BF2', sps: 10, streaming: true,
+              rec_state: 'recording', log_session_id: 's_bf2', log_t_start_us: 1_000_000, log_t_end_us: 50_000_000,
+            }],
+          };
+        }
+        return {
+          b64: encodeSampleBatch([
+            { tUs: 20_000_000, seq: 200, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+            { tUs: 22_000_000, seq: 220, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+          ], 6),
+          n_ch: 6,
+          cursor_next: 21,
+          done: false,
+        };
+      },
+      on: () => () => {},
+    },
+    addWindow() {},
+    removeWindow() {},
+  }, {});
+  await store2.refreshAll();
+  const s2 = store2.meters.get(2);
+  await store2._execLogSlice(s2, 20_000_000, 30_000_000, { maxPages: 1, maxPoints: 20 });
+  const c2 = s2.hist.query('raw', 20_000_000, 30_000_000);
+  assert.equal(c2.length, 1);
+  assert.equal(c2[0].to, 22_000_001, 'truncated _execLogSlice (!reachedEnd) MUST NOT stamp chunk.to=hi');
+
+  store2.dispose();
+  store.dispose();
+});

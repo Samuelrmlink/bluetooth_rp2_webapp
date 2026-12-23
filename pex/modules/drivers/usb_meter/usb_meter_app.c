@@ -2198,30 +2198,46 @@ static void qjob_mlog_start_read(um_qjob_t *q) {
         q->desc_orig_lo = q->range_lo;
         q->desc_orig_hi = q->range_hi;
         if (range_n == 0u || q->cursor >= range_n) {
-            q->out.res.done = 1u;
-            q->out.res.cursor_next = 0u;
-            qjob_emit_mlog_result();
-            return;
-        }
-        uint32_t f1_cap = raw_max_points_for_frame(
-            q->max_frame, (uint8_t)q->hdr.mlog.n_channels, 1u,
-            qjob_raw_cap(q), qbuf_b64_cap(), q->max_points);
-        /* On page 0 touching SD EOF of an active stream, leave headroom so unflushed
-         * live RAM tail samples merge seamlessly onto the newest page. */
-        if (q->cursor == 0u && q->desc_orig_hi == q->total_recs && f1_cap > 20u) {
-            meter_log_stream_t *st_act = find_active_stream_by_sid(q->session_id);
-            if (st_act && st_act->ram_ring && st_act->ram_count > 0u) {
-                f1_cap -= 16u;
+            /* If page 0 touches SD EOF on an active stream, fall through to the
+             * RAM-tail fallback below so unflushed live samples still serve. */
+            if (range_n == 0u && q->cursor == 0u && q->desc_orig_hi == q->total_recs) {
+                q->pos = q->range_hi;
+            } else {
+                q->out.res.done = 1u;
+                q->out.res.cursor_next = 0u;
+                qjob_emit_mlog_result();
+                return;
             }
+        } else {
+            uint32_t f1_cap = raw_max_points_for_frame(
+                q->max_frame, (uint8_t)q->hdr.mlog.n_channels, 1u,
+                qjob_raw_cap(q), qbuf_b64_cap(), q->max_points);
+            /* On page 0 touching SD EOF of an active stream, dynamically reserve enough
+             * headroom for all unflushed live RAM tail samples so page 0 seals cleanly to now. */
+            if (q->cursor == 0u && q->desc_orig_hi == q->total_recs && f1_cap > 8u) {
+                meter_log_stream_t *st_act = find_active_stream_by_sid(q->session_id);
+                if (st_act && st_act->ram_ring && st_act->ram_count > 0u) {
+                    uint32_t unflushed = (st_act->total_samples > q->total_recs)
+                                             ? (uint32_t)(st_act->total_samples - q->total_recs)
+                                             : 0u;
+                    uint32_t need = (unflushed > 0u)
+                                        ? ((unflushed + q->stride - 1u) / q->stride + 2u)
+                                        : 4u;
+                    if (need < 8u) { need = 8u; }
+                    uint32_t max_rsv = (f1_cap > 12u) ? (f1_cap - 8u) : (f1_cap / 2u);
+                    if (need > max_rsv) { need = max_rsv; }
+                    f1_cap -= need;
+                }
+            }
+            uint32_t rem = range_n - q->cursor;
+            uint32_t take = f1_cap * q->stride;
+            if (take == 0u) { take = 1u; }
+            uint32_t win_end = q->desc_orig_lo + rem;
+            uint32_t win_start = (rem > take) ? (win_end - take) : q->desc_orig_lo;
+            q->range_lo = win_start;
+            q->range_hi = win_end;
+            q->pos = win_start;
         }
-        uint32_t rem = range_n - q->cursor;
-        uint32_t take = f1_cap * q->stride;
-        if (take == 0u) { take = 1u; }
-        uint32_t win_end = q->desc_orig_lo + rem;
-        uint32_t win_start = (rem > take) ? (win_end - take) : q->desc_orig_lo;
-        q->range_lo = win_start;
-        q->range_hi = win_end;
-        q->pos = win_start;
     } else {
         q->pos = (q->cursor >= q->range_lo) ? q->cursor : q->range_lo;
     }
@@ -2412,8 +2428,13 @@ static void qjob_cb(void *arg, int rc) {
             return;
         }
         if (q->out.res.n_points >= qjob_mlog_max_per_page(q)) {
-            q->out.res.done = 0u;
-            q->out.res.cursor_next = q->pos;
+            if (q->desc_order) {
+                q->out.res.done = (q->range_lo <= q->desc_orig_lo) ? 1u : 0u;
+                q->out.res.cursor_next = q->out.res.done ? 0u : (q->desc_orig_hi - q->range_lo);
+            } else {
+                q->out.res.done = 0u;
+                q->out.res.cursor_next = q->pos;
+            }
             qjob_emit_mlog_result();
             return;
         }
@@ -2490,8 +2511,13 @@ static void qjob_cb(void *arg, int rc) {
             return;
         }
         if (q->out.res.n_points >= max_per_page) {
-            q->out.res.done = 0u;
-            q->out.res.cursor_next = q->pos;
+            if (q->desc_order) {
+                q->out.res.done = (q->range_lo <= q->desc_orig_lo) ? 1u : 0u;
+                q->out.res.cursor_next = q->out.res.done ? 0u : (q->desc_orig_hi - q->range_lo);
+            } else {
+                q->out.res.done = 0u;
+                q->out.res.cursor_next = q->pos;
+            }
             qjob_emit_mlog_result();
             return;
         }

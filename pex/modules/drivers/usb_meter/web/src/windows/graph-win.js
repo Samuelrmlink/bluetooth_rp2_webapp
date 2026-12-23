@@ -60,6 +60,10 @@ export class UsbMeterGraphWindow {
     this._sourceId = '';
     this._lastStatusText = '';
     this._continueTimer = null;
+    this._continueRetries = 0;
+    this._lastHealMs = 0;
+    this._healAttempts = 0;
+    this._healSig = '';
 
     el.innerHTML = `
       <div class="um-pane">
@@ -572,7 +576,7 @@ export class UsbMeterGraphWindow {
           const winUs = Math.max(10, this.chart.windowSeconds || WINDOW_OPTIONS[this._windowIdx] || 10) * 1e6;
           const fromUs = Math.max(cur.desc.logTStartUs, tailUs - winUs);
           const plotPx = this.chart.lastView?.plotPx || this.chart._shownWidth() || 600;
-          this.store.requestViewport(cur, fromUs, tailUs, plotPx, {
+          this._requestViewportWithContinue(cur, fromUs, tailUs, plotPx, {
             chMask: this.chart.visibleChannelMask(),
             immediate: true,
           });
@@ -625,17 +629,26 @@ export class UsbMeterGraphWindow {
 
   _requestViewportWithContinue(cur, a, b, plotPx, opts = {}) {
     this._cancelContinue();
+    if (!opts._isRetry) this._continueRetries = 0;
     const p = this.store.requestViewport(cur, a, b, plotPx, opts);
     if (p && typeof p.then === 'function') {
       p.then((res) => {
-        if (!this._visible || !res || res.cancelled || !(res.fetched > 0) || !(res.remaining > 0)) return;
+        if (!this._visible || !res || res.cancelled || !(res.remaining > 0)) return;
         const nowSrc = this.store.getSource();
         if (!nowSrc || nowSrc.id !== cur.id) return;
         const pol = this.store.transportPolicyForSource(nowSrc);
         if (pol.transport === 'ble' || pol.transport === 'serial') return;
         const lv = this.chart.lastView;
         if (!lv || !(lv.b > lv.a)) return;
-        const delayMs = pol.transport === 'ws' ? 60 : 120;
+        let delayMs;
+        if (res.fetched > 0) {
+          this._continueRetries = 0;
+          delayMs = pol.transport === 'ws' ? 60 : 120;
+        } else {
+          if (this._continueRetries >= 3) return;
+          this._continueRetries++;
+          delayMs = 600 * this._continueRetries;
+        }
         this._cancelContinue();
         this._continueTimer = setTimeout(() => {
           this._continueTimer = null;
@@ -646,6 +659,7 @@ export class UsbMeterGraphWindow {
           this._requestViewportWithContinue(s2, lv2.a, lv2.b, lv2.plotPx || this.chart._shownWidth() || 600, {
             chMask: this.chart.visibleChannelMask(),
             immediate: true,
+            _isRetry: res.fetched === 0,
           });
         }, delayMs);
         this._continueTimer.unref?.();
@@ -744,6 +758,34 @@ export class UsbMeterGraphWindow {
       const vw = this.store.viewWindow;
       if (Math.abs(vw.fromUs - a) > 50_000 || Math.abs(vw.toUs - b) > 50_000) {
         this.store.setViewWindow(a, b, plotPx);
+      }
+      // Self-heal any stranded visible 'loading' gap (e.g., after Live scroll,
+      // Android tab resume, or a cancelled/transiently failed fetch).
+      if ((cur.kind === 'meter' || cur.kind === 'sd') && this.store.ws?.connected) {
+        const loadingBands = (this.chart._bands || []).filter((band) => band.kind === 'loading');
+        if (loadingBands.length > 0 && !this.store.viewportLoader.getActiveFetch(cur.id) && !this._continueTimer) {
+          const sig = `${cur.id}:${loadingBands.map((x) => `${Math.round(x.from / 1e5)}-${Math.round(x.to / 1e5)}`).join(',')}`;
+          if (sig !== this._healSig) {
+            this._healSig = sig;
+            this._healAttempts = 0;
+          }
+          const now = Date.now();
+          const cooldown = 800 * Math.pow(2, Math.min(2, this._healAttempts));
+          if (this._healAttempts < 4 && (now - this._lastHealMs) >= cooldown) {
+            this._lastHealMs = now;
+            this._healAttempts++;
+            this._requestViewportWithContinue(cur, a, b, plotPx || this.chart._shownWidth() || 600, {
+              chMask: this.chart.visibleChannelMask(),
+              immediate: true,
+            });
+            if (cur.kind === 'meter' && cur.ringHoles?.length) {
+              this.store.pumpBackfill(cur.devId);
+            }
+          }
+        } else if (loadingBands.length === 0) {
+          this._healSig = '';
+          this._healAttempts = 0;
+        }
       }
     }
   }

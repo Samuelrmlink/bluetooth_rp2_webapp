@@ -64,13 +64,27 @@ export function sourceTiersMask(source) {
   return (Number.isFinite(raw) && raw > 0) ? (raw & 0x1f) : TIER_BITS.raw;
 }
 
-export function hasCoarseFallbackCovering(store, targetTier, spans) {
+export function hasCoarseFallbackCovering(store, targetTier, spans, viewA = -Infinity, viewB = Infinity) {
   if (!store || !spans?.length) return false;
   const tIdx = tierIndex(targetTier);
   for (let i = tIdx + 1; i < TIERS.length; i++) {
     const tier = TIERS[i];
     for (const [s0, s1] of spans) {
-      if (store.query(tier, s0, s1).length > 0) return true;
+      const wholeView = s0 <= viewA && s1 >= viewB;
+      const chunks = store.query(tier, s0, s1);
+      for (const c of chunks) {
+        if (!c || !c.n) continue;
+        if (wholeView) return true;
+        const cf = Math.max(s0, c.from);
+        const ct = Math.min(s1, c.to);
+        if (ct <= cf) continue;
+        const halfB = (c.bucketUs || 0) * 0.5;
+        for (let k = 0; k < c.n; k++) {
+          const mid = c.t[k] + halfB;
+          if (mid >= cf && mid <= ct) return true;
+          if (mid > ct) break;
+        }
+      }
     }
   }
   return false;
@@ -221,7 +235,7 @@ export class ViewportLoader {
 
     const gen = ++this._gen;
     const signal = makeSignal();
-    const isRefiningInit = hasCoarseFallbackCovering(store, targetTier, preMissing)
+    const isRefiningInit = hasCoarseFallbackCovering(store, targetTier, preMissing, reqA, reqB)
       || (liveIsThrottled && targetTier === 'raw' && source.ring?.n > 0);
     const entry = {
       gen,
@@ -329,7 +343,7 @@ export class ViewportLoader {
       const queryDelayMs = Math.max(0, Number(policy.queryDelayMs) || 0);
       const channels = source.desc?.channels;
 
-      let isRefining = hasCoarseFallbackCovering(store, targetTier, missing)
+      let isRefining = hasCoarseFallbackCovering(store, targetTier, missing, reqA, reqB)
         || (liveIsThrottled && targetTier === 'raw' && source.ring?.n > 0);
 
       if (!isRefining && (targetTier === 'raw' || targetTier === 't100ms') && reqB > reqA && maxPages > 1) {
@@ -367,9 +381,22 @@ export class ViewportLoader {
                 const ovDec = decodeRollupBatch(ovRes, channels);
                 if (ovDec && ovDec.n > 0) {
                   const effB = ovDec.effectiveBucketUs || ovDec.bucketUs || 1_000_000;
+                  const ovDataEnd = ovDec.t[ovDec.n - 1] + effB;
+                  const ovTailRef = source.kind === 'meter'
+                    ? Math.max(
+                      source.ring?.n ? source.ring.timeAt(source.ring.n - 1) : 0,
+                      source.ring?.n ? source.ring.timeAt(0) : 0,
+                      Number(source.lastLiveUs || 0),
+                      Number(source.desc?.logTEndUs || 0),
+                    )
+                    : 0;
+                  const ovNearLiveGap = source.kind === 'meter'
+                    && ovTailRef > 0
+                    && ovTo >= (ovTailRef - NEAR_LIVE_WINDOW_US)
+                    && (ovTo - ovDataEnd > effB);
                   const ovChunk = chunkFromRollup(ovDec, channels, {
                     from: ovRes.done ? Math.min(ovFrom, ovDec.t[0]) : ovDec.t[0],
-                    to: Math.max(ovDec.t[ovDec.n - 1] + effB, ovRes.order === 'desc' ? ovTo : ovDec.t[ovDec.n - 1] + effB),
+                    to: (!ovNearLiveGap && ovRes.order === 'desc') ? Math.max(ovDataEnd, ovTo) : ovDataEnd,
                     t0Us: source.captureT0Us || ovDec.t0Us,
                   });
                   if (ovChunk) {
@@ -485,8 +512,8 @@ export class ViewportLoader {
               cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
               cTo = (isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd;
             }
-            if (!source.captureT0Us && (decoded.t0Us || dataStart)) {
-              source.captureT0Us = decoded.t0Us || dataStart;
+            if (!source.captureT0Us && (source.desc?.logTStartUs || decoded.t0Us || dataStart)) {
+              source.captureT0Us = source.desc?.logTStartUs || decoded.t0Us || dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {
@@ -527,8 +554,8 @@ export class ViewportLoader {
               cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
               cTo = (isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd;
             }
-            if (!source.captureT0Us && dataStart > 0) {
-              source.captureT0Us = dataStart;
+            if (!source.captureT0Us && (source.desc?.logTStartUs || dataStart > 0)) {
+              source.captureT0Us = source.desc?.logTStartUs || dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {

@@ -113,6 +113,7 @@ static uint32_t psram_now_ms(void) {
 #if !defined(BTGW_PSRAM_HOST_TEST) && !PICO_RP2040 && CONFIG_PSRAM
 
 #define PSRAM_XIP_BASE      0x11000000u
+#define PSRAM_XIP_UNCACHED  0x15000000u
 #define PSRAM_MAX_SIZE      (16u * 1024u * 1024u)
 
 #define PSRAM_CMD_RESET_EN  0x66u
@@ -248,6 +249,60 @@ static uint32_t __no_inline_not_in_flash_func(psram_hw_probe_qmi)(uint32_t m1_ti
 
 static uint32_t s_m1_timing;
 
+/* Update QMI M1 timing from SRAM with IRQs masked (used if boot self-test
+ * needs to adjust rxdelay). */
+static void __no_inline_not_in_flash_func(psram_apply_m1_timing)(uint32_t m1_timing) {
+    uint32_t ints = save_and_disable_interrupts();
+    qmi_hw->m[1].timing = m1_timing;
+    __asm volatile("dsb\nisb" ::: "memory");
+    restore_interrupts(ints);
+}
+
+/* Stress-verify physical QMI PSRAM reads & writes through the uncached alias
+ * (0x15000000, bypassing the 16 KB XIP cache) across multiple 1024-byte
+ * pagebreak boundaries at both the start and end of the detected chip. */
+static bool psram_verify_uncached(uint32_t detected) {
+    enum { TEST_WORDS = 1024u }; /* 4 KB = 4 x 1024 B pagebreak spans */
+    const uint32_t offsets[2] = { 0u, detected - (TEST_WORDS * 4u) };
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t xor_mask = pass ? 0xFFFFFFFFu : 0u;
+        for (int r = 0; r < 2; r++) {
+            volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(PSRAM_XIP_UNCACHED + offsets[r]);
+            uint32_t s = 0xA55A1234u ^ ((uint32_t)r * 0x9E3779B9u) ^ xor_mask;
+            for (uint32_t i = 0; i < TEST_WORDS; i++) {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                p[i] = s;
+            }
+        }
+        __asm volatile("dsb" ::: "memory");
+        /* Read back twice to catch intermittent single-bit RXDELAY edge errors. */
+        for (int rd = 0; rd < 2; rd++) {
+            for (int r = 0; r < 2; r++) {
+                volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(PSRAM_XIP_UNCACHED + offsets[r]);
+                uint32_t s = 0xA55A1234u ^ ((uint32_t)r * 0x9E3779B9u) ^ xor_mask;
+                for (uint32_t i = 0; i < TEST_WORDS; i++) {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    if (p[i] != s) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 2; r++) {
+        volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(PSRAM_XIP_UNCACHED + offsets[r]);
+        for (uint32_t i = 0; i < TEST_WORDS; i++) {
+            p[i] = 0u;
+        }
+    }
+    __asm volatile("dsb" ::: "memory");
+    return true;
+}
+
 /* Registered with pico-sdk flash_set_qmi_cs1_setup_function() so every
  * flash_range_erase() / flash_range_program() restores QPI M1 read & write
  * framing and WRITABLE_M1 after ROM flash_exit_xip() completes.
@@ -373,22 +428,34 @@ uint32_t psram_init(void) {
     if (clkdiv < 2u) { clkdiv = 2u; }
     if (clkdiv > 255u) { clkdiv = 255u; }
 
+    /* tCEM <= 8 us (units of 64 clk_sys cycles; subtract 1 for margin). */
     uint32_t max_sel = (uint32_t)(((uint64_t)sys_hz * 8ULL) / (1000000ULL * 64ULL));
+    if (max_sel > 1u) { max_sel -= 1u; }
     if (max_sel > 63u) { max_sel = 63u; }
     if (max_sel < 1u) { max_sel = 1u; }
 
+    /* tCPH >= 50 ns (units of clk_sys cycles). */
     uint32_t min_desel = (uint32_t)(((uint64_t)sys_hz * 50ULL + 999999999ULL) / 1000000000ULL);
     if (min_desel > 31u) { min_desel = 31u; }
     if (min_desel < 2u) { min_desel = 2u; }
 
-    uint32_t rxdelay = (clkdiv <= 2u) ? 2u : 1u;
-    uint32_t m1_timing =
+    /* RXDELAY is in half clk_sys cycles (RP2350 QMI M1_TIMING).
+     * Standard RP2350 formula: rxdelay = clkdiv (+1 if SCK > 100 MHz), max 7.
+     * At 150 MHz (clkdiv=2, 75 MHz SCK): rxdelay=2 (6.67 ns).
+     * At 240 MHz (clkdiv=3, 80 MHz SCK): rxdelay=3 (6.25 ns). */
+    uint32_t rxdelay = clkdiv;
+    if (sys_hz / clkdiv > 100000000u) {
+        rxdelay += 1u;
+    }
+    if (rxdelay > 7u) { rxdelay = 7u; }
+
+    uint32_t m1_timing_base =
         (1u << QMI_M1_TIMING_COOLDOWN_LSB) |
         (QMI_M1_TIMING_PAGEBREAK_VALUE_1024 << QMI_M1_TIMING_PAGEBREAK_LSB) |
         (max_sel << QMI_M1_TIMING_MAX_SELECT_LSB) |
         (min_desel << QMI_M1_TIMING_MIN_DESELECT_LSB) |
-        (rxdelay << QMI_M1_TIMING_RXDELAY_LSB) |
         (clkdiv << QMI_M1_TIMING_CLKDIV_LSB);
+    uint32_t m1_timing = m1_timing_base | (rxdelay << QMI_M1_TIMING_RXDELAY_LSB);
 
     /* Configure CS1 pin and probe in SRAM with IRQs masked. */
     gpio_set_function((uint)pin, GPIO_FUNC_XIP_CS1);
@@ -413,32 +480,38 @@ uint32_t psram_init(void) {
     }
     if (detected > PSRAM_MAX_SIZE) { detected = PSRAM_MAX_SIZE; }
 
-    /* Quick non-destructive write/readback sanity test at base & mid */
-    volatile uint32_t *probe0 = (volatile uint32_t *)(uintptr_t)PSRAM_XIP_BASE;
-    volatile uint32_t *probe1 = (volatile uint32_t *)(uintptr_t)(PSRAM_XIP_BASE + detected - 16u);
-    probe0[0] = 0xA55A1234u;
-    probe0[1] = 0x5AA5FEDCBAu & 0xFFFFFFFFu;
-    probe1[0] = 0xDEADBEEFu;
-    probe1[1] = 0xCAFEBABEu;
-    __asm volatile("dsb" ::: "memory");
-    if (probe0[0] != 0xA55A1234u || probe1[0] != 0xDEADBEEFu || probe1[1] != 0xCAFEBABEu) {
+    /* Uncached multi-page read/write verification across 1024-byte pagebreak
+     * boundaries. If nominal rxdelay shows any bit error, try adjacent taps. */
+    bool verify_ok = psram_verify_uncached(detected);
+    if (!verify_ok) {
+        const int8_t deltas[2] = { 1, -1 };
+        for (int k = 0; k < 2 && !verify_ok; k++) {
+            int cand = (int)rxdelay + (int)deltas[k];
+            if (cand < 1 || cand > 7) { continue; }
+            uint32_t cand_timing = m1_timing_base | ((uint32_t)cand << QMI_M1_TIMING_RXDELAY_LSB);
+            psram_apply_m1_timing(cand_timing);
+            if (psram_verify_uncached(detected)) {
+                rxdelay = (uint32_t)cand;
+                m1_timing = cand_timing;
+                verify_ok = true;
+            }
+        }
+    }
+    if (!verify_ok) {
         hw_clear_bits(&xip_ctrl_hw->ctrl, XIP_CTRL_WRITABLE_M1_BITS);
         gpio_set_function((uint)pin, GPIO_FUNC_NULL);
-        printf("psram: GP%d ID ok (%u KB) but readback verify failed\n", pin, (unsigned)(detected / 1024u));
+        printf("psram: GP%d ID ok (%u KB) but uncached readback verify failed\n", pin, (unsigned)(detected / 1024u));
         return 0u;
     }
-    probe0[0] = 0u;
-    probe0[1] = 0u;
-    probe1[0] = 0u;
-    probe1[1] = 0u;
 
     s_m1_timing = m1_timing;
     flash_set_qmi_cs1_setup_function(psram_qmi_cs1_restore);
     s_cs_pin = (int8_t)pin;
     pins_reserve((uint8_t)pin, PIN_FN_SPI, "psram");
     heap_setup((void *)(uintptr_t)PSRAM_XIP_BASE, detected);
-    printf("psram: %u KB ready on GP%d @ 0x%08x\n",
-           (unsigned)(s_size / 1024u), pin, (unsigned)PSRAM_XIP_BASE);
+    printf("psram: %u KB ready on GP%d @ 0x%08x (clkdiv=%u rxdelay=%u)\n",
+           (unsigned)(s_size / 1024u), pin, (unsigned)PSRAM_XIP_BASE,
+           (unsigned)clkdiv, (unsigned)rxdelay);
     return s_size;
 #else
     return 0u;
