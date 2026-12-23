@@ -9,9 +9,23 @@
 // - Linked crosshair, PD/USB markers, drag pan, wheel/pinch zoom, and draggable splitters.
 
 import uPlot from './vendor/uplot.js';
-import { buildSeries, energyAt } from './log/view.js';
+import { buildSeries, energyAt, CH_IDX_POWER, CH_IDX_ENERGY, integrateEnergyWh } from './log/view.js';
 import { AXIS_META, METER_AXIS } from './protocol.js';
 import { makeSplitter, clamp } from './host-deps.js';
+
+export { CH_IDX_POWER, CH_IDX_ENERGY, integrateEnergyWh };
+
+export const ENERGY_CHANNEL_ID = 'energy_wh';
+export const ENERGY_CHANNEL_SPEC = Object.freeze({
+  chIdx: CH_IDX_ENERGY,
+  id: ENERGY_CHANNEL_ID,
+  label: 'Energy',
+  chipLabel: 'Energy (Wh)',
+  unit: 'Wh',
+  decimals: 4,
+  color: '#f59e0b',
+  defaultOn: false,
+});
 
 export const WINDOW_OPTIONS = Object.freeze([
   1, 2, 5, 10, 15, 30,
@@ -55,6 +69,7 @@ const AXIS_ORDER = [
   METER_AXIS.VOLT,
   METER_AXIS.CURR,
   METER_AXIS.POWER,
+  METER_AXIS.ENERGY,
   METER_AXIS.TEMP,
   METER_AXIS.OTHER,
 ];
@@ -170,8 +185,25 @@ export function resolveAxisYRange(limit, dataLo, dataHi, currentRange = [0, 1]) 
   return autoRange;
 }
 
+// Formats a channel tooltip value, appending `(min–max)` when a bucket has spread.
+export function formatChannelTooltipValue(ch, axis, val, minVal = NaN, maxVal = NaN) {
+  if (!Number.isFinite(val)) return '--';
+  let txt;
+  if (axis === METER_AXIS.ENERGY && Math.abs(val) > 0 && Math.abs(val) < 0.1) {
+    txt = `${val.toFixed(ch.decimals)} ${ch.unit} (${(val * 1000).toFixed(2)} mWh)`;
+  } else {
+    const sign = axis === METER_AXIS.CURR && val >= 0 ? '+' : '';
+    txt = ch.unit ? `${sign}${val.toFixed(ch.decimals)} ${ch.unit}` : `${sign}${val.toFixed(ch.decimals)}`;
+  }
+  if (Number.isFinite(minVal) && Number.isFinite(maxVal) && Math.abs(maxVal - minVal) > 1e-6) {
+    const rDec = ch.decimals > 3 ? 3 : ch.decimals;
+    txt += ` (${minVal.toFixed(rDec)}–${maxVal.toFixed(rDec)})`;
+  }
+  return txt;
+}
+
 // Pure helper: detects points above yMax (`over`) or below yMin (`under`) and contiguous X spans.
-export function detectOffscreenClipping(xs, ys, yMin, yMax) {
+export function detectOffscreenClipping(xs, ys, yMin, yMax, { envMin = null, envMax = null } = {}) {
   if (!xs || !ys || !xs.length || !Number.isFinite(yMin) || !Number.isFinite(yMax)) {
     return { over: null, under: null };
   }
@@ -196,10 +228,12 @@ export function detectOffscreenClipping(xs, ys, yMin, yMax) {
       inUnder = false;
       continue;
     }
-    if (v > yMax) {
+    const hiV = (envMax && Number.isFinite(envMax[i])) ? Math.max(v, envMax[i]) : v;
+    const loV = (envMin && Number.isFinite(envMin[i])) ? Math.min(v, envMin[i]) : v;
+    if (hiV > yMax) {
       overCount++;
-      if (v > overPeak) {
-        overPeak = v;
+      if (hiV > overPeak) {
+        overPeak = hiV;
         overPeakX = x;
       }
       if (!inOver) {
@@ -211,10 +245,10 @@ export function detectOffscreenClipping(xs, ys, yMin, yMax) {
     } else {
       inOver = false;
     }
-    if (v < yMin) {
+    if (loV < yMin) {
       underCount++;
-      if (v < underTrough) {
-        underTrough = v;
+      if (loV < underTrough) {
+        underTrough = loV;
         underTroughX = x;
       }
       if (!inUnder) {
@@ -235,18 +269,20 @@ export function detectOffscreenClipping(xs, ys, yMin, yMax) {
 }
 
 // Pure helper: groups any meter's channels[] schema into ordered subplot specs.
-export function buildAxisGroups(channels, { includeComputedPower = false } = {}) {
+export function buildAxisGroups(channels, { includeComputedPower = false, includeComputedEnergy = false } = {}) {
   const list = Array.isArray(channels) ? channels : [];
   const byAxis = new Map();
   let hasVolt = false;
   let hasCurr = false;
   let hasPower = false;
+  let hasEnergy = false;
 
   list.forEach((ch, idx) => {
     const axis = ch.axis ?? METER_AXIS.OTHER;
     if (axis === METER_AXIS.VOLT) hasVolt = true;
     if (axis === METER_AXIS.CURR) hasCurr = true;
     if (axis === METER_AXIS.POWER) hasPower = true;
+    if (axis === METER_AXIS.ENERGY) hasEnergy = true;
     if (!byAxis.has(axis)) byAxis.set(axis, []);
     byAxis.get(axis).push({
       chIdx: idx,
@@ -261,7 +297,7 @@ export function buildAxisGroups(channels, { includeComputedPower = false } = {})
 
   if (includeComputedPower && hasVolt && hasCurr && !hasPower) {
     byAxis.set(METER_AXIS.POWER, [{
-      chIdx: -1,
+      chIdx: CH_IDX_POWER,
       id: 'power_calc',
       label: 'Power',
       unit: 'W',
@@ -269,6 +305,10 @@ export function buildAxisGroups(channels, { includeComputedPower = false } = {})
       color: '#3f95e0',
       defaultOn: true,
     }]);
+  }
+
+  if (includeComputedEnergy && hasVolt && hasCurr && !hasEnergy) {
+    byAxis.set(METER_AXIS.ENERGY, [{ ...ENERGY_CHANNEL_SPEC }]);
   }
 
   const groups = [];
@@ -302,6 +342,7 @@ export class AdaptiveChartGroup {
     this.windowSeconds = 10;
     this.pdVisible = false;
     this.includeComputedPower = false;
+    this.includeComputedEnergy = false;
     this.selectedPd = -1;
     this.selectedUsb = -1;
 
@@ -323,6 +364,7 @@ export class AdaptiveChartGroup {
     this._pdRing = null;
     this._usbRing = null;
     this._histChunks = [];
+    this._lastSeries = null;
     this._bands = [];
     this._bandPatterns = new Map();
     this._captureT0Us = 0;
@@ -353,8 +395,21 @@ export class AdaptiveChartGroup {
   get xMin() { return this._xMin; }
   get xMax() { return this._xMax; }
 
+  supportsComputedEnergy() {
+    let hasVolt = false;
+    let hasCurr = false;
+    let hasEnergy = false;
+    for (const ch of this._channels) {
+      if (ch.axis === METER_AXIS.VOLT) hasVolt = true;
+      if (ch.axis === METER_AXIS.CURR) hasCurr = true;
+      if (ch.axis === METER_AXIS.ENERGY) hasEnergy = true;
+    }
+    return hasVolt && hasCurr && !hasEnergy;
+  }
+
   isChannelVisible(id) {
     if (this._visibleById.has(id)) return !!this._visibleById.get(id);
+    if (id === ENERGY_CHANNEL_ID) return false;
     const ch = this._channels.find((c) => c.id === id);
     return ch ? !!ch.defaultOn : true;
   }
@@ -421,9 +476,17 @@ export class AdaptiveChartGroup {
     return this.getAxisLimit(axisKey).mode !== 'auto';
   }
 
-  setSchema(channels, { includeComputedPower = this.includeComputedPower, force = false } = {}) {
+  setSchema(channels, {
+    includeComputedPower = this.includeComputedPower,
+    includeComputedEnergy = this.includeComputedEnergy,
+    force = false,
+  } = {}) {
     this.includeComputedPower = !!includeComputedPower;
-    const groups = buildAxisGroups(channels, { includeComputedPower: this.includeComputedPower });
+    this.includeComputedEnergy = !!includeComputedEnergy;
+    const groups = buildAxisGroups(channels, {
+      includeComputedPower: this.includeComputedPower,
+      includeComputedEnergy: this.includeComputedEnergy,
+    });
     const sig = JSON.stringify(groups.map((g) => [g.key, g.channels.map((c) => [c.id, c.color, c.unit])]));
     if (!force && sig === this._schemaSig && this._subplots.length === groups.length) return false;
 
@@ -501,6 +564,7 @@ export class AdaptiveChartGroup {
         el,
         chart: null,
         yRange: group.axis === METER_AXIS.CURR ? [-0.1, 0.1] : [0, 1],
+        envelopes: [],
         offscreen: [],
         grow: 1,
       };
@@ -534,6 +598,7 @@ export class AdaptiveChartGroup {
     const hooks = {
       setCursor: [(u) => this._onSetCursor(u)],
       drawClear: [(u) => this._drawBands(u)],
+      drawAxes: [(u) => this._drawEnvelopes(u, sub)],
       draw: [(u) => {
         if (drawMarkers) this._drawMarkers(u);
         this._drawOffscreenIndicators(u, sub);
@@ -567,12 +632,21 @@ export class AdaptiveChartGroup {
   }
 
   setChannelVisible(id, visible) {
+    const on = !!visible;
     this.dirty = true;
-    this._visibleById.set(id, !!visible);
+    this._visibleById.set(id, on);
+    if (id === ENERGY_CHANNEL_ID && this.supportsComputedEnergy() && on !== this.includeComputedEnergy) {
+      this.setSchema(this._channels, {
+        includeComputedPower: this.includeComputedPower,
+        includeComputedEnergy: on,
+        force: true,
+      });
+      return;
+    }
     for (const sub of this._subplots) {
       const sIdx = sub.group.channels.findIndex((c) => c.id === id);
       if (sIdx >= 0) {
-        sub.chart.setSeries(sIdx + 1, { show: !!visible });
+        sub.chart.setSeries(sIdx + 1, { show: on });
       }
     }
     this._syncHiddenSubplots();
@@ -594,6 +668,20 @@ export class AdaptiveChartGroup {
     this.selectedUsb = selectedUsb;
   }
 
+  visibleChannelMask() {
+    let mask = 0;
+    let needVI = false;
+    for (const sub of this._subplots) {
+      for (const ch of sub.group.channels) {
+        if (!this.isChannelVisible(ch.id)) continue;
+        if (ch.chIdx >= 0 && ch.chIdx < 8) mask |= (1 << ch.chIdx);
+        else if (ch.chIdx === CH_IDX_POWER || ch.chIdx === CH_IDX_ENERGY) needVI = true;
+      }
+    }
+    if (needVI) mask |= 0x03;
+    return mask;
+  }
+
   setWindowSeconds(s) {
     const clamped = clamp(Number(s) || 10, MIN_SPAN_SECONDS, MAX_SPAN_SECONDS);
     this.dirty = true;
@@ -601,7 +689,7 @@ export class AdaptiveChartGroup {
     if (Number.isFinite(this._xMax)) {
       this._xMin = this._xMax - clamped;
       this._applyXScales();
-      if (!this.live) this._notifyViewChange();
+      this._notifyViewChange();
     }
     this.onWindowChange?.(clamped);
   }
@@ -628,6 +716,7 @@ export class AdaptiveChartGroup {
     this._xMax = span;
     this._applyXScales();
     this.onWindowChange?.(span);
+    this._notifyViewChange();
   }
 
   resize() {
@@ -658,7 +747,7 @@ export class AdaptiveChartGroup {
     }
   }
 
-  update(ring, captureT0Us, pdRing, usbRing) {
+  update(ring, captureT0Us, pdRing, usbRing, opts = null) {
     this._ring = ring;
     this._pdRing = pdRing;
     this._usbRing = usbRing;
@@ -683,8 +772,11 @@ export class AdaptiveChartGroup {
     const plotWidthPx = this._shownWidth() || 600;
     this.lastView = { a, b, plotPx: plotWidthPx };
 
-    const chunks = this.histProvider ? this.histProvider(a, b, plotWidthPx) : [];
-    this._histChunks = chunks;
+    const histRes = this.histProvider ? this.histProvider(a, b, plotWidthPx) : [];
+    const chunks = Array.isArray(histRes) ? histRes : (histRes?.chunks || []);
+    const fallbackChunks = Array.isArray(histRes) ? [] : (histRes?.fallbackChunks || []);
+    const liveIsThrottled = Array.isArray(histRes) ? false : !!histRes?.liveIsThrottled;
+    this._histChunks = fallbackChunks.length ? [...chunks, ...fallbackChunks] : chunks;
     this._bands = this.bandsProvider ? this.bandsProvider(a, b, plotWidthPx) : [];
     const holes = this.holesProvider ? this.holesProvider() : null;
 
@@ -705,10 +797,14 @@ export class AdaptiveChartGroup {
       vbusIdx: ring?.vbusIdx ?? 0,
       ibusIdx: ring?.ibusIdx ?? 1,
       chunks,
+      fallbackChunks,
+      liveIsThrottled,
       ring,
       breaks: this._bands,
       holes,
+      anchorEnergyNwh: opts?.anchorEnergyNwh,
     });
+    this._lastSeries = series;
 
     if (pdRing) {
       this._pdFirstDraw = pdRing.lowerBound(a);
@@ -719,6 +815,7 @@ export class AdaptiveChartGroup {
     for (const sub of this._subplots) {
       if (sub.el.hidden) continue;
       const data = [series.xs];
+      const envelopes = [];
       let lo = Infinity;
       let hi = -Infinity;
       for (const ch of sub.group.channels) {
@@ -735,13 +832,30 @@ export class AdaptiveChartGroup {
           const chi = series.hiMap.get(ch.chIdx);
           if (clo < lo) lo = clo;
           if (chi > hi) hi = chi;
+          const yMin = series.yMinMap?.get(ch.chIdx);
+          const yMax = series.yMaxMap?.get(ch.chIdx);
+          if (yMin && yMax) {
+            let hasSpread = false;
+            const len = Math.min(series.xs.length, yMin.length, yMax.length);
+            for (let k = 0; k < len; k++) {
+              if (Number.isFinite(yMin[k]) && Number.isFinite(yMax[k]) && yMax[k] - yMin[k] > 1e-6) {
+                hasSpread = true;
+                break;
+              }
+            }
+            if (hasSpread) envelopes.push({ ch, xs: series.xs, yMin, yMax });
+          }
         }
       }
+      sub.envelopes = envelopes;
       sub.yRange = resolveAxisYRange(this.getAxisLimit(sub.group.key), lo, hi, sub.yRange);
       const offscreen = [];
       sub.group.channels.forEach((ch, sIdx) => {
         if (!this.isChannelVisible(ch.id)) return;
-        const clip = detectOffscreenClipping(series.xs, data[sIdx + 1], sub.yRange[0], sub.yRange[1]);
+        const clip = detectOffscreenClipping(series.xs, data[sIdx + 1], sub.yRange[0], sub.yRange[1], {
+          envMin: series.yMinMap?.get(ch.chIdx) || null,
+          envMax: series.yMaxMap?.get(ch.chIdx) || null,
+        });
         if (clip.over || clip.under) {
           offscreen.push({ ch, over: clip.over, under: clip.under });
         }
@@ -777,6 +891,10 @@ export class AdaptiveChartGroup {
     if (kind === 'loading') {
       stripe('rgba(239, 68, 68, 0.42)', 0, size * 0.16);
       stripe('rgba(250, 204, 21, 0.38)', size / 2, size * 0.16);
+    } else if (kind === 'refining') {
+      g.fillStyle = 'rgba(56, 189, 248, 0.05)';
+      g.fillRect(0, 0, size, size);
+      stripe('rgba(56, 189, 248, 0.18)', 0, Math.max(1, dpr));
     } else {
       g.fillStyle = 'rgba(148, 163, 184, 0.07)';
       g.fillRect(0, 0, size, size);
@@ -807,16 +925,83 @@ export class AdaptiveChartGroup {
       if (x1 - x0 < 1) continue;
       ctx.fillStyle = this._bandPattern(ctx, band.kind, dpr);
       ctx.fillRect(x0, top, x1 - x0, height);
-      const label = band.kind === 'loading' ? 'loading…' : 'no data';
+      const label = band.kind === 'loading' ? 'loading…' : (band.kind === 'refining' ? 'refining…' : 'no data');
       ctx.font = `${Math.round(11 * dpr)}px system-ui, sans-serif`;
       const w = typeof ctx.measureText === 'function' ? ctx.measureText(label).width : 48;
       if (x1 - x0 > w + 12 * dpr) {
-        ctx.fillStyle = band.kind === 'loading' ? 'rgba(254, 240, 138, 0.85)' : 'rgba(203, 213, 225, 0.75)';
+        ctx.fillStyle = band.kind === 'loading'
+          ? 'rgba(254, 240, 138, 0.85)'
+          : (band.kind === 'refining' ? 'rgba(186, 230, 253, 0.72)' : 'rgba(203, 213, 225, 0.75)');
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.fillText(label, (x0 + x1) / 2, top + 4 * dpr);
       }
     }
+    ctx.restore();
+  }
+
+  // Draws translucent (alpha = 0.18) filled min..max envelope polygons per visible channel
+  // beneath the crisp mean line (invoked via drawAxes hook right before uPlot renders series).
+  _drawEnvelopes(u, sub) {
+    const envs = sub?.envelopes;
+    if (!envs || !envs.length) return;
+    const ctx = u.ctx;
+    if (!ctx || typeof ctx.beginPath !== 'function' || typeof ctx.fill !== 'function') return;
+    if (u.bbox.width <= 0 || u.bbox.height <= 0) return;
+
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(u.bbox.left, u.bbox.top, u.bbox.width, u.bbox.height);
+    ctx.clip();
+
+    for (const env of envs) {
+      const { ch, xs, yMin, yMax } = env;
+      const n = Math.min(xs.length, yMin.length, yMax.length);
+      if (!n) continue;
+      ctx.fillStyle = ch.color;
+      ctx.globalAlpha = 0.18;
+
+      let i = 0;
+      while (i < n) {
+        while (i < n && (!Number.isFinite(xs[i]) || !Number.isFinite(yMin[i]) || !Number.isFinite(yMax[i]))) i++;
+        if (i >= n) break;
+        const start = i;
+        while (i < n && Number.isFinite(xs[i]) && Number.isFinite(yMin[i]) && Number.isFinite(yMax[i])) i++;
+        const end = i - 1;
+
+        if (end === start) {
+          const px = u.valToPos(xs[start], 'x', true);
+          const pyTop = u.valToPos(yMax[start], 'y', true);
+          const pyBot = u.valToPos(yMin[start], 'y', true);
+          if (Number.isFinite(px) && Number.isFinite(pyTop) && Number.isFinite(pyBot)) {
+            const h = Math.max(1, Math.abs(pyBot - pyTop));
+            ctx.fillRect(px - dpr, Math.min(pyTop, pyBot), Math.max(2, 2 * dpr), h);
+          }
+          continue;
+        }
+
+        ctx.beginPath();
+        let moved = false;
+        for (let k = start; k <= end; k++) {
+          const px = u.valToPos(xs[k], 'x', true);
+          const py = u.valToPos(yMax[k], 'y', true);
+          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+          if (!moved) { ctx.moveTo(px, py); moved = true; }
+          else ctx.lineTo(px, py);
+        }
+        if (!moved) continue;
+        for (let k = end; k >= start; k--) {
+          const px = u.valToPos(xs[k], 'x', true);
+          const py = u.valToPos(yMin[k], 'y', true);
+          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+          ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
     ctx.restore();
   }
 
@@ -1246,7 +1431,7 @@ export class AdaptiveChartGroup {
   //   Energy: 0.123 Wh
   _onSetCursor(u) {
     const idx = u.cursor.idx;
-    if (idx == null || (!this._ring || (this._ring.n === 0 && !this._histChunks.length))) {
+    if (idx == null || ((!this._ring || this._ring.n === 0) && !this._histChunks.length)) {
       if (this._tooltipEl) this._tooltipEl.hidden = true;
       return;
     }
@@ -1261,6 +1446,9 @@ export class AdaptiveChartGroup {
     let vbus = NaN;
     let ibus = NaN;
     let hasPowerShown = false;
+    let hasEnergyShown = false;
+    const vbusIdx = this._ring?.vbusIdx ?? 0;
+    const ibusIdx = this._ring?.ibusIdx ?? 1;
 
     for (const sub of this._subplots) {
       if (sub.el.hidden) continue;
@@ -1268,12 +1456,13 @@ export class AdaptiveChartGroup {
         if (!this.isChannelVisible(ch.id)) return;
         const rawVal = sub.chart.data[sIdx + 1]?.[idx];
         const val = rawVal === null ? NaN : rawVal;
-        if (ch.chIdx === this._ring.vbusIdx) vbus = val;
-        if (ch.chIdx === this._ring.ibusIdx) ibus = val;
+        if (ch.chIdx === vbusIdx) vbus = val;
+        if (ch.chIdx === ibusIdx) ibus = val;
         if (sub.group.axis === METER_AXIS.POWER) hasPowerShown = true;
-        const txt = Number.isFinite(val)
-          ? `${sub.group.axis === METER_AXIS.CURR && val >= 0 ? '+' : ''}${val.toFixed(ch.decimals)} ${ch.unit}`
-          : '--';
+        if (sub.group.axis === METER_AXIS.ENERGY) hasEnergyShown = true;
+        const minVal = this._lastSeries?.yMinMap?.get(ch.chIdx)?.[idx];
+        const maxVal = this._lastSeries?.yMaxMap?.get(ch.chIdx)?.[idx];
+        const txt = formatChannelTooltipValue(ch, sub.group.axis, val, minVal, maxVal);
         lines.push(`${ch.label}: ${txt}`);
       });
     }
@@ -1281,9 +1470,11 @@ export class AdaptiveChartGroup {
       lines.push(`Power: ${(vbus * ibus).toFixed(4)} W`);
     }
 
-    const hoverTUs = this._captureT0Us + tSec * 1e6;
-    const energyWh = energyAt(hoverTUs, this._ring, this._histChunks) * 1e-9;
-    lines.push(Number.isFinite(energyWh) ? `Energy: ${energyWh.toFixed(3)} Wh` : 'Energy: --');
+    if (!hasEnergyShown) {
+      const hoverTUs = this._captureT0Us + tSec * 1e6;
+      const energyWh = energyAt(hoverTUs, this._ring, this._histChunks) * 1e-9;
+      lines.push(Number.isFinite(energyWh) ? `Energy: ${energyWh.toFixed(3)} Wh` : 'Energy: --');
+    }
 
     if (!this._tooltipEl) return;
     this._tooltipEl.hidden = false;

@@ -6,16 +6,30 @@
 import {
   normalizeMeter,
   decodeSampleBatch,
+  decodeRollupBatch,
   decodePdEvent,
   detectTransport,
   transportSubscribePolicy,
   defaultChannels,
+  TIER_BITS,
 } from './protocol.js';
 import { SampleRing, PdRing, UsbRing } from './ring.js';
 import { btgwFs } from './host-deps.js';
 import { HistBudget, HistStore } from './log/histstore.js';
 import { coverageBands, holeUs } from './log/bands.js';
-import { nextRequest, chunkFromRing, chunkFromBatch, CH_ENERGY } from './log/planner.js';
+import {
+  TIERS,
+  TIER_BUCKET_US,
+  applyHighResCap,
+  chooseTier,
+  nextRequest,
+  chunkFromRing,
+  chunkFromBatch,
+  chunkFromRollup,
+  tierIndex,
+  CH_ENERGY,
+} from './log/planner.js';
+import { ViewportLoader, sourceTiersMask } from './log/viewport-loader.js';
 import { requestPersist } from './log/idb.js';
 
 export const WIN_IDS = Object.freeze({
@@ -36,6 +50,18 @@ const EVICT_BATCH_MAX = 8192;
 const RING_SHARE = 0.75;
 const THEME_STORAGE_KEY = 'btgw.usb_meter.readoutTheme';
 const LOGCFG_STORAGE_KEY = 'btgw.usb_meter.logCfg';
+const HIGH_RES_STORAGE_KEY = 'btgw.usb_meter.highResDetail';
+
+function readStorageBool(key, fallback) {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const v = localStorage.getItem(key);
+    if (v === null || v === undefined || v === '') return fallback;
+    return v !== 'false' && v !== '0';
+  } catch {
+    return fallback;
+  }
+}
 
 const DEFAULT_LOG_CFG = Object.freeze({
   ramMb: 64,
@@ -65,6 +91,12 @@ function readStorageStr(key, fallback) {
   } catch {
     return fallback;
   }
+}
+
+function nowPerfMs() {
+  return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+    ? performance.now()
+    : Date.now();
 }
 
 export class UsbMeterStore {
@@ -97,7 +129,10 @@ export class UsbMeterStore {
     this.selectedPd = -1;
     this.selectedUsb = -1;
     this.viewWindow = { fromUs: 0, toUs: 0 };
+    this._lastPlotPx = 600;
+    this.graphPdVisible = false;
     this.themeId = readStorageStr(THEME_STORAGE_KEY, 'km003c');
+    this.highResEnabled = readStorageBool(HIGH_RES_STORAGE_KEY, true);
 
     this.logCfg = readStorageJson(LOGCFG_STORAGE_KEY, DEFAULT_LOG_CFG);
     this.histBudget = new HistBudget();
@@ -120,6 +155,18 @@ export class UsbMeterStore {
     this._activeQuery = null;
     this._querySeq = 0;
     this._retryBackoffsMs = [250, 500, 1000];
+
+    this.viewportLoader = new ViewportLoader({
+      fetchPage: (source, params, vpSignal) => this._fetchViewportPage(source, params, vpSignal),
+      onUpdate: () => this.emit('backlog'),
+      onStatus: (source, note) => {
+        if (!source) return;
+        source.backlogBusy = !!note;
+        source.backlogNote = note || '';
+        this.emit('backlog');
+      },
+      isConnected: () => !!this.ws?.connected && !this._disposed,
+    });
 
     this._wireBus();
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -152,9 +199,35 @@ export class UsbMeterStore {
     this.emit('theme');
   }
 
-  setViewWindow(fromUs, toUs) {
+  setViewWindow(fromUs, toUs, plotPx = 0) {
     this.viewWindow = { fromUs: Number(fromUs) || 0, toUs: Number(toUs) || 0 };
+    if (plotPx > 0) this._lastPlotPx = plotPx;
     this.emit('view-window');
+  }
+
+  setHighResEnabled(enabled) {
+    const next = !!enabled;
+    if (this.highResEnabled === next) return;
+    this.highResEnabled = next;
+    try { localStorage?.setItem?.(HIGH_RES_STORAGE_KEY, next ? 'true' : 'false'); } catch {}
+    if (!next) {
+      // Immediately cancel any active high-res (raw/t100ms) viewport fetches
+      for (const src of this.allSources()) {
+        const active = this.viewportLoader.getActiveFetch(src.id);
+        if (active && (active.tier === 'raw' || active.tier === 't100ms')) {
+          this.viewportLoader.cancel(src.id);
+        }
+      }
+    }
+    this.emit('highres');
+  }
+
+  effectiveTiersMask(session) {
+    return applyHighResCap(sourceTiersMask(session), this.highResEnabled);
+  }
+
+  isPdWindowOpen() {
+    return this._leases.has('pd') || !!this.app?.window?.(WIN_IDS.PD)?._visible;
   }
 
   // --- Browser RAM & IndexedDB cache budget ---------------------------------
@@ -196,6 +269,7 @@ export class UsbMeterStore {
     }
     for (const s of this.offlineSessions.values()) {
       ringBytes += s.ring.byteSize ? s.ring.byteSize() : (s.ring.cap * 52);
+      if (s.hist) histBytes += s.hist.ramBytes();
     }
     const budgetBytes = Math.max(8, this.logCfg.ramMb || 64) * 1024 * 1024;
     return { ringBytes, histBytes, budgetBytes };
@@ -216,6 +290,11 @@ export class UsbMeterStore {
     const m = this.meters.get(Number(devId));
     const reqSps = m?.desc?.sps || 0;
     return transportSubscribePolicy(this.transport, reqSps);
+  }
+
+  transportPolicyForSource(source) {
+    if (source?.kind === 'meter') return this.transportPolicyFor(source.devId);
+    return transportSubscribePolicy(this.transport, 0);
   }
 
   // --- Visibility & transport-aware TTL leases ------------------------------
@@ -251,13 +330,15 @@ export class UsbMeterStore {
     this._hiddenAt = 0;
     this._reconcileSubscriptions(true);
     if (sleptMs > 1500) {
-      for (const [devId, session] of this.meters) {
-        if (session.lastLiveUs > 0) {
-          const gapUs = Math.min(sleptMs * 1000 + 2_000_000, 3_600_000_000);
-          this.queryBacklog(devId, session.lastLiveUs, session.lastLiveUs + gapUs);
-          if (session.desc.caps.pd) {
-            this.queryPdBacklog(devId, session.lastLiveUs, session.lastLiveUs + gapUs);
-          }
+      const cur = this.getSource();
+      if (cur && (cur.kind === 'meter' || cur.kind === 'sd') && this.viewWindow.toUs > this.viewWindow.fromUs) {
+        const { fromUs, toUs } = this.viewWindow;
+        this.requestViewport(cur, fromUs, toUs, this._lastPlotPx || 600, { immediate: true });
+        if (cur.kind === 'meter' && cur.desc.caps.pd && (this.graphPdVisible || this.isPdWindowOpen())) {
+          this.queryPdBacklog(cur.devId, fromUs, toUs, {
+            supersedeKey: `viewport-pd:${cur.devId}`,
+            priority: 1,
+          });
         }
       }
     }
@@ -355,6 +436,7 @@ export class UsbMeterStore {
         q.reject(new Error('disconnected'));
       }
       this._pendingQueries.clear();
+      this.viewportLoader.cancelAll();
       this._cancelAllQueries();
       this.emit('disconnect');
     });
@@ -439,8 +521,12 @@ export class UsbMeterStore {
     try {
       const r = await this.ws.call('usb_meter.log_sessions', refresh ? { refresh: true } : {});
       if (this._disposed) return;
+      const rawSessions = Array.isArray(r?.sessions) ? r.sessions : [];
       this.sdLogs = {
-        sessions: Array.isArray(r?.sessions) ? r.sessions : [],
+        sessions: rawSessions.map((s) => {
+          const rm = Number(s?.tiers_mask ?? s?.tiersMask ?? 0);
+          return { ...s, tiers_mask: (Number.isFinite(rm) && rm > 0) ? (rm & 0x1f) : TIER_BITS.raw };
+        }),
         meter_recordings: Array.isArray(r?.meter_recordings) ? r.meter_recordings : [],
         scanning: !!r?.scanning,
       };
@@ -494,13 +580,17 @@ export class UsbMeterStore {
         hist: null,
         captureT0Us: desc.logTStartUs > 0 ? desc.logTStartUs : 0,
         lastLiveUs: 0,
+        lastLivePerfMs: 0,
+        statusPerfMs: nowPerfMs(),
         lastSampleWallMs: 0,
         streamStartedWallMs: desc.streaming ? Date.now() : 0,
         attachedGen: gen,
         logSessionId,
+        tiersMask: desc.tiersMask,
         backlogBusy: false,
         backlogNote: '',
         initialBackfillDone: false,
+        liveSeamSealed: false,
         pendingSps: 0,
         ratePendingUntil: 0,
         pushSeq: 0,
@@ -533,12 +623,14 @@ export class UsbMeterStore {
       }
       const prevStreaming = session.desc.streaming;
       session.desc = desc;
+      session.tiersMask = desc.tiersMask;
       if (!prevStreaming && desc.streaming) {
         session.streamStartedWallMs = Date.now();
       } else if (!desc.streaming) {
         session.streamStartedWallMs = 0;
       }
       session.stateSeq++;
+      session.statusPerfMs = nowPerfMs();
       if (desc.logTStartUs > 0 && (!session.captureT0Us || desc.logTStartUs < session.captureT0Us)) {
         session.captureT0Us = desc.logTStartUs;
       }
@@ -546,6 +638,7 @@ export class UsbMeterStore {
         session.logSessionId = String(raw.log_session_id);
         session.captureT0Us = desc.logTStartUs > 0 ? desc.logTStartUs : 0;
         session.initialBackfillDone = false;
+        session.liveSeamSealed = false;
         this._ensureHist(session);
       }
       if (chChanged) {
@@ -555,12 +648,17 @@ export class UsbMeterStore {
       }
     }
 
+    const latestTs = Number(raw?.latest?.ts_us ?? raw?.latest?.tsUs ?? 0) || 0;
+    if (latestTs > 0 && latestTs > session.lastLiveUs) {
+      session.lastLiveUs = latestTs;
+      session.lastLivePerfMs = nowPerfMs();
+    }
     if (raw?.latest && Array.isArray(raw.latest.values) && session.ring.n === 0) {
-      const ts = Number(raw.latest.ts_us || 0);
-      if (ts > 0) {
-        if (!session.captureT0Us) session.captureT0Us = ts;
-        session.ring.pushSample(ts, Number(raw.latest.seq || 0), raw.latest.values, desc.energyNwh, desc.chargeNah);
-        session.lastLiveUs = ts;
+      if (latestTs > 0) {
+        if (!session.captureT0Us) session.captureT0Us = latestTs;
+        session.ring.pushSample(latestTs, Number(raw.latest.seq || 0), raw.latest.values, desc.energyNwh, desc.chargeNah);
+        session.lastLiveUs = latestTs;
+        session.lastLivePerfMs = nowPerfMs();
         session.lastSampleWallMs = Date.now();
         session.pushSeq++;
       }
@@ -577,6 +675,7 @@ export class UsbMeterStore {
   _removeMeter(devId, reason = 0, { silent = false } = {}) {
     const session = this.meters.get(devId);
     if (!session) return;
+    this.viewportLoader.cancel(session.id);
     session.hist?.dispose();
     this.meters.delete(devId);
     for (const [owner, lease] of [...this._leases.entries()]) {
@@ -607,6 +706,7 @@ export class UsbMeterStore {
     session.ringHoles = [];
     session.captureT0Us = 0;
     session.lastLiveUs = 0;
+    session.lastLivePerfMs = 0;
     session.lastSampleWallMs = 0;
     session.streamStartedWallMs = Date.now();
     session.pushSeq++;
@@ -685,14 +785,20 @@ export class UsbMeterStore {
     session.stateSeq++;
 
     let sawGap = false;
+    let wasEmptyRing = false;
     if (Array.isArray(d.values) && d.ts_us) {
       const ts = Number(d.ts_us);
       if (!session.captureT0Us && ts > 0) session.captureT0Us = ts;
       if (ts > session.lastLiveUs) {
+        wasEmptyRing = session.ring.n === 0;
         sawGap = this._recordGapIfNeeded(session, ts);
         this._maybeEvictRing(session, 1);
         session.ring.pushSample(ts, Number(d.seq || 0), d.values, session.desc.energyNwh, session.desc.chargeNah);
         session.lastLiveUs = ts;
+        session.lastLivePerfMs = nowPerfMs();
+        if (session.desc.recState === 'recording' && ts > session.desc.logTEndUs) {
+          session.desc.logTEndUs = ts;
+        }
         session.lastSampleWallMs = Date.now();
         session.pushSeq++;
       }
@@ -700,6 +806,7 @@ export class UsbMeterStore {
     const stateChanged = (prevStreaming !== session.desc.streaming)
       || (prevSps !== session.desc.sps)
       || (prevPd !== session.desc.pdOn);
+    if (wasEmptyRing && !session.liveSeamSealed) this._maybeSealLiveSeam(session);
     if (sawGap) this.pumpBackfill(session.devId);
     if (prevSps !== session.desc.sps) this._reconcileSubscriptions();
     if (stateChanged) this.emit('meters');
@@ -719,16 +826,41 @@ export class UsbMeterStore {
       if (session.hist && !session.hist.t0Us) session.hist.t0Us = batch[0].tUs;
     }
 
+    const wasEmptyRing = session.ring.n === 0;
     const sawGap = this._recordGapIfNeeded(session, batch[0].tUs);
     this._maybeEvictRing(session, batch.length);
     session.ring.mergeSortedBatch(batch);
     const tailTs = batch[batch.length - 1].tUs;
-    if (tailTs > session.lastLiveUs) session.lastLiveUs = tailTs;
+    if (tailTs > session.lastLiveUs) {
+      session.lastLiveUs = tailTs;
+      session.lastLivePerfMs = nowPerfMs();
+    }
+    if (session.desc.recState === 'recording' && tailTs > session.desc.logTEndUs) {
+      session.desc.logTEndUs = tailTs;
+    }
     session.lastSampleWallMs = Date.now();
     session.pushSeq++;
 
+    if (wasEmptyRing && !session.liveSeamSealed) {
+      this._maybeSealLiveSeam(session);
+    }
     if (sawGap) this.pumpBackfill(session.devId);
     this.emit('samples');
+  }
+
+  // Ensures zero blank gap at the history <-> live-stream seam when a tab loads
+  // mid-stream and the first live sample arrives after status.log_t_end_us.
+  _maybeSealLiveSeam(session) {
+    if (!session || session.kind !== 'meter' || session.liveSeamSealed) return;
+    if (!session.ring?.n || !this.isSessionLogged(session)) return;
+    const ringStart = session.ring.timeAt(0);
+    const logStart = session.desc?.logTStartUs || 0;
+    if (!(logStart > 0 && ringStart > logStart)) return;
+    session.liveSeamSealed = true;
+    const vw = this.viewWindow;
+    const spanUs = (vw && vw.toUs > vw.fromUs) ? (vw.toUs - vw.fromUs) : 10_000_000;
+    const fromUs = Math.max(logStart, ringStart - spanUs);
+    this.requestViewport(session, fromUs, ringStart, this._lastPlotPx || 600, { immediate: true });
   }
 
   _onPd(d) {
@@ -767,39 +899,123 @@ export class UsbMeterStore {
   }
 
   histChunksForSession(session, a, b, plotPx) {
-    if (!session || session.kind !== 'meter' || !session.hist) return [];
+    if (!session || (session.kind !== 'meter' && session.kind !== 'sd') || !session.hist) {
+      return { chunks: [], fallbackChunks: [], targetTier: 'raw', liveIsThrottled: false };
+    }
     const store = session.hist;
+    const pol = this.transportPolicyForSource(session);
+    const availMask = this.effectiveTiersMask(session);
+    const targetTier = chooseTier(Math.max(1, b - a), plotPx || 600, availMask, pol.tierBias);
+    const liveIsThrottled = !!(
+      session.kind === 'meter'
+      && (pol.throttled || pol.fetchOnZoom)
+      && targetTier === 'raw'
+      && (session.desc?.sps || 0) > pol.maxSps
+    );
+
     if (!store.diskListed) {
       store.listDisk().then(() => this.emit('backlog'));
     } else {
-      const disk = store.diskWanted('raw', a, b);
+      const disk = store.diskWanted(targetTier, a, b);
       if (disk.length) {
         store.loadFromDisk(disk[disk.length - 1]).then(() => this.emit('backlog'));
       }
     }
-    void plotPx;
-    return store.query('raw', a, b);
+
+    const chunks = store.query(targetTier, a, b);
+
+    // Collect instant fallback chunks from other cached tiers (finest-coarser -> coarsest, then finer)
+    const fallbackChunks = [];
+    const tIdx = tierIndex(targetTier);
+    for (let i = tIdx + 1; i < TIERS.length; i++) {
+      const fb = store.query(TIERS[i], a, b);
+      if (fb.length) fallbackChunks.push(...fb);
+    }
+    for (let i = tIdx - 1; i >= 0; i--) {
+      const fb = store.query(TIERS[i], a, b);
+      if (fb.length) fallbackChunks.push(...fb);
+    }
+
+    return { chunks, fallbackChunks, targetTier, liveIsThrottled };
   }
 
   bandsForSession(session, a, b, plotPx) {
-    if (!session || session.kind !== 'meter') return [];
-    this._pruneRingHoles(session);
+    if (!session || (session.kind !== 'meter' && session.kind !== 'sd')) return [];
+    if (session.kind === 'meter') this._pruneRingHoles(session);
+    const { chunks, fallbackChunks, targetTier } = this.histChunksForSession(session, a, b, plotPx);
     const ring = session.ring;
-    const ringStart = ring.n ? ring.timeAt(0) : Infinity;
-    const logged = this.isSessionLogged(session);
-    const chunks = session.hist ? session.hist.query('raw', a, b) : [];
-    const absent = session.hist ? (session.hist.absent.get('raw') || []) : [];
+    const ringStart = (session.kind === 'meter' && ring.n) ? ring.timeAt(0) : Infinity;
+    const logged = session.kind === 'sd' ? !!this.ws?.connected : this.isSessionLogged(session);
+    const absent = session.hist ? (session.hist.absent.get(targetTier) || []) : [];
+    const active = this.viewportLoader.getActiveFetch(session.id);
+    const refiningSpans = (active && active.tier === targetTier && active.spans.length)
+      ? active.spans
+      : [];
+    const t0Us = session.captureT0Us || session.desc?.logTStartUs || session.meta?.t_start_us || 0;
+    const tEndUs = session.kind === 'sd'
+      ? (Number(session.meta?.t_end_us) || 0)
+      : (session.desc?.recState && session.desc.recState !== 'recording' ? (Number(session.desc.logTEndUs) || 0) : 0);
     return coverageBands({
       a,
       b,
-      t0Us: session.captureT0Us || 0,
+      t0Us,
+      tEndUs,
       ringStart,
       ringHoles: session.ringHoles,
       logged,
       chunks,
+      fallbackChunks,
+      refiningSpans,
       absent,
-      gapUs: holeUs('raw', 0, session.desc.sps),
+      gapUs: holeUs(targetTier, TIER_BUCKET_US[targetTier] || 0, session.desc?.sps || 50),
       minUs: ((b - a) / Math.max(64, plotPx || 600)) * 2,
+    });
+  }
+
+  requestViewport(source, a, b, plotPx = 600, opts = {}) {
+    if (!source || !source.hist || !this.ws?.connected || this._disposed) {
+      return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false });
+    }
+    if (source.kind === 'meter' && !this.isSessionLogged(source)) {
+      return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false });
+    }
+    const policy = this.transportPolicyForSource(source);
+    return this.viewportLoader.request({
+      source,
+      a,
+      b,
+      plotPx: plotPx || this._lastPlotPx || 600,
+      chMask: opts.chMask ?? 0,
+      policy,
+      highResEnabled: this.highResEnabled,
+      immediate: !!opts.immediate,
+      maxPagesOverride: opts.maxPages || 0,
+    });
+  }
+
+  _fetchViewportPage(source, params, vpSignal) {
+    if (vpSignal?.cancelled || this._disposed || !this.ws?.connected) {
+      return Promise.resolve({ __cancelled: true, cancelled: true });
+    }
+    return this._enqueueQuery({
+      supersedeKey: `viewport:${source.id}`,
+      priority: 2,
+      cancellable: true,
+      cancelledValue: { __cancelled: true, cancelled: true },
+      run: (qSignal) => {
+        if (vpSignal?.cancelled || qSignal.cancelled) {
+          return { __cancelled: true, cancelled: true };
+        }
+        const combined = {
+          get cancelled() { return !!(vpSignal?.cancelled || qSignal.cancelled); },
+          set _wake(fn) {
+            qSignal._wake = fn;
+            if (vpSignal) vpSignal._wake = fn;
+          },
+          get _wake() { return qSignal._wake; },
+        };
+        return this._callQueryPageWithRetry('log', params, combined);
+      },
     });
   }
 
@@ -923,6 +1139,9 @@ export class UsbMeterStore {
         const res = kind === 'pd'
           ? await this._callPdQueryPage(params)
           : await this._callLogQueryPage(params);
+        if (res?.cancelled === true || String(res?.error || '').toLowerCase() === 'cancelled') {
+          return { __cancelled: true, cancelled: true };
+        }
         if (res && !res.error) return res;
         const err = new Error(res?.error ? `SD query error (${res.error})` : 'SD query returned empty response');
         err.queryError = res?.error || 'empty';
@@ -947,10 +1166,10 @@ export class UsbMeterStore {
     const lo = Math.max(0, Math.floor(fromUs));
     const hi = Math.max(lo + 1, Math.ceil(toUs));
     const pol = this.transportPolicyFor(session.devId);
-    const maxPoints = Number(opts.maxPoints) > 0 ? Number(opts.maxPoints) : pol.detailPts;
+    const maxPoints = Number(opts.maxPoints) > 0 ? Number(opts.maxPoints) : pol.targetPts;
     const maxPages = Number(opts.maxPages) > 0 ? Number(opts.maxPages) : pol.maxPages;
-    const perPage = Math.max(18, Math.min(200, maxPoints));
-    const mergeToRing = !!opts.mergeToRing;
+    const perPage = Math.max(18, Math.min(260, maxPoints));
+    const reqTier = opts.tier || 'raw';
     const addToHist = opts.addToHist !== false;
     const showBusyStatus = !!opts.showBusyStatus;
     const store = addToHist ? this._ensureHist(session) : null;
@@ -965,7 +1184,8 @@ export class UsbMeterStore {
     let hadError = false;
     let cancelled = false;
     let reachedEnd = false;
-    const fetched = [];
+    const fetchedRaw = [];
+    let actualRawTier = 'raw';
 
     try {
       let cursor = 0;
@@ -984,12 +1204,18 @@ export class UsbMeterStore {
         const res = await this._callQueryPageWithRetry('log', {
           serial: session.desc.serial,
           session_id: session.logSessionId || '',
+          tier: reqTier,
           t_start_us: lo,
           t_end_us: hi,
+          target_points: perPage,
           max_points: perPage,
+          ch_mask: opts.chMask ?? 0,
+          max_frame: pol.maxFrame,
+          supersede: true,
+          client_id: this.viewportLoader.clientId,
           cursor,
         }, signal);
-        if (res?.__cancelled) {
+        if (res?.__cancelled || res?.cancelled === true) {
           cancelled = true;
           break;
         }
@@ -997,41 +1223,58 @@ export class UsbMeterStore {
           hadError = true;
           break;
         }
-        const batch = decodeSampleBatch(res, session.desc.channels);
-        if (batch.length) {
-          if (!session.captureT0Us) session.captureT0Us = batch[0].tUs;
-          if (mergeToRing) {
-            totalAdded += session.ring.mergeSortedBatch(batch);
-            session.pushSeq++;
-            this.emit('samples');
-          } else {
-            totalAdded += batch.length;
+        if (Number(res.fmt) === 4) {
+          const decoded = decodeRollupBatch(res, session.desc.channels);
+          if (decoded && decoded.n > 0) {
+            if (!session.captureT0Us && (decoded.t0Us || decoded.t[0])) {
+              session.captureT0Us = decoded.t0Us || decoded.t[0];
+            }
+            if (store) {
+              const chunk = chunkFromRollup(decoded, session.desc.channels, {
+                from: page === 0 ? lo : decoded.t[0],
+                to: res.done ? hi : (decoded.t[decoded.n - 1] + Math.max(1, decoded.bucketUs)),
+                t0Us: session.captureT0Us || decoded.t0Us,
+              });
+              if (chunk) {
+                store.add(chunk);
+                this.emit('backlog');
+              }
+            }
+            totalAdded += decoded.n;
           }
-          fetched.push(...batch);
+        } else {
+          const batch = decodeSampleBatch(res, session.desc.channels);
+          if (batch.length) {
+            if (!session.captureT0Us) session.captureT0Us = batch[0].tUs;
+            if (res.tier) actualRawTier = String(res.tier);
+            totalAdded += batch.length;
+            fetchedRaw.push(...batch);
+          }
         }
         const nextCur = Number(res.cursor_next || 0);
         if (res.done || !nextCur || nextCur <= cursor) {
           reachedEnd = true;
           break;
         }
-        if (fetched.length >= maxPoints) break;
+        if (totalAdded >= maxPoints) break;
         cursor = nextCur;
       }
 
-      if (fetched.length > 0) {
+      if (fetchedRaw.length > 0) {
         if (store) {
-          fetched.sort((a, b) => a.tUs - b.tUs);
-          const chunk = chunkFromBatch(fetched, session.desc.channels, {
+          fetchedRaw.sort((a, b) => a.tUs - b.tUs);
+          const chunk = chunkFromBatch(fetchedRaw, session.desc.channels, {
             from: lo,
             to: hi,
-            t0Us: session.captureT0Us || fetched[0].tUs,
+            t0Us: session.captureT0Us || fetchedRaw[0].tUs,
+            tier: actualRawTier,
           });
           store.add(chunk);
           this.emit('backlog');
         }
-      } else if (!hadError && !cancelled && reachedEnd && store) {
+      } else if (totalAdded === 0 && !hadError && !cancelled && reachedEnd && store) {
         // Only mark absent after a clean, non-errored, non-cancelled empty reply.
-        store.markAbsent('raw', lo, hi);
+        store.markAbsent(reqTier, lo, hi);
         this.emit('backlog');
       }
 
@@ -1155,9 +1398,10 @@ export class UsbMeterStore {
         const cur = this.meters.get(id);
         if (!cur) return 0;
         return this._execLogSlice(cur, fromUs, toUs, {
+          tier: opts.tier || 'raw',
+          chMask: opts.chMask ?? 0,
           maxPoints: opts.maxPoints,
           maxPages: opts.maxPages,
-          mergeToRing: true,
           addToHist: true,
           showBusyStatus: true,
           note: opts.note,
@@ -1166,79 +1410,22 @@ export class UsbMeterStore {
     });
   }
 
-  // Fetch a fast coarse decimated preview (1-3 pages = 18-54 pts) first,
-  // then gently trickle-fill finer detail and older slices while idle.
-  async queryBacklogPreview(devId, fromUs, toUs, { trickleOlder = true } = {}) {
+  // Fetch a single viewport-scoped preview (no background trickle-detail or trickle-older dumping).
+  async queryBacklogPreview(devId, fromUs, toUs) {
     const id = Number(devId);
     const session = this.meters.get(id);
     if (!session || !this.ws?.connected) return 0;
     const pol = this.transportPolicyFor(id);
     const previewPts = Math.max(18, Math.min(54, pol.previewPts));
-    const previewPages = Math.max(1, Math.min(3, pol.maxPages));
+    const previewPages = Math.max(1, Math.min(2, pol.maxPages));
 
-    const previewAdded = await this.queryBacklog(id, fromUs, toUs, {
+    return this.queryBacklog(id, fromUs, toUs, {
       maxPoints: previewPts,
       maxPages: previewPages,
       supersedeKey: `preview:${id}`,
       priority: 2,
       note: 'Loading preview…',
     });
-
-    if (this._disposed || !this.ws?.connected) return previewAdded;
-    const cur = this.meters.get(id);
-    if (!cur) return previewAdded;
-
-    // Gentle low-priority trickle-fill of finer detail over the visible window
-    if (pol.detailPts > previewPts) {
-      this._enqueueQuery({
-        supersedeKey: `trickle-detail:${id}`,
-        priority: 0,
-        cancellable: true,
-        cancelledValue: 0,
-        run: async (signal) => {
-          await this._sleep(pol.queryDelayMs * 2, signal);
-          if (signal.cancelled || this._disposed || !this.ws?.connected) return 0;
-          const m = this.meters.get(id);
-          if (!m) return 0;
-          return this._execLogSlice(m, fromUs, toUs, {
-            maxPoints: pol.detailPts,
-            maxPages: pol.maxPages,
-            mergeToRing: true,
-            addToHist: true,
-            showBusyStatus: false,
-          }, signal);
-        },
-      });
-    }
-
-    // Optional older pre-window trickle slice when earlier SD history exists
-    const spanUs = Math.max(1, toUs - fromUs);
-    const startUs = cur.desc.logTStartUs || 0;
-    if (trickleOlder && startUs > 0 && fromUs > startUs) {
-      const olderFrom = Math.max(startUs, fromUs - spanUs);
-      const olderTo = fromUs;
-      this._enqueueQuery({
-        supersedeKey: `trickle-older:${id}`,
-        priority: 0,
-        cancellable: true,
-        cancelledValue: 0,
-        run: async (signal) => {
-          await this._sleep(pol.queryDelayMs * 3, signal);
-          if (signal.cancelled || this._disposed || !this.ws?.connected) return 0;
-          const m = this.meters.get(id);
-          if (!m) return 0;
-          return this._execLogSlice(m, olderFrom, olderTo, {
-            maxPoints: pol.previewPts,
-            maxPages: Math.max(1, Math.min(4, pol.maxPages)),
-            mergeToRing: false,
-            addToHist: true,
-            showBusyStatus: false,
-          }, signal);
-        },
-      });
-    }
-
-    return previewAdded;
   }
 
   queryPdBacklog(devId, fromUs, toUs, maxPagesOrOpts = null) {
@@ -1297,105 +1484,78 @@ export class UsbMeterStore {
     });
   }
 
-  openSdSession(sdEntry) {
-    if (!sdEntry?.session_id || !this.ws?.connected) return Promise.resolve(null);
-    return this._enqueueQuery({
-      supersedeKey: `open-sd:${sdEntry.serial || ''}/${sdEntry.session_id}`,
-      priority: 2,
-      cancellable: true,
-      cancelledValue: null,
-      run: async (signal) => {
-        const id = `sd:${sdEntry.serial || ''}/${sdEntry.session_id}`;
-        const channels = defaultChannels({ cc: true, dpdm: true });
-        const ring = new SampleRing(channels, 2048);
-        const pol = transportSubscribePolicy(this.transport, 0);
+  // Lazy SD session opener: constructs a HistStore-backed SD session immediately
+  // from sdEntry metadata (t_start_us, t_end_us, tiers_mask) and issues a single
+  // overview request through ViewportLoader instead of 24+32 sequential pages.
+  async openSdSession(sdEntry) {
+    if (!sdEntry?.session_id) return null;
+    const id = `sd:${sdEntry.serial || ''}/${sdEntry.session_id}`;
+    if (this.offlineSessions.has(id)) {
+      const existing = this.offlineSessions.get(id);
+      this.selectSource(id);
+      return existing;
+    }
 
-        let cursor = 0;
-        for (let page = 0; page < 24; page++) {
-          if (signal.cancelled || this._disposed || !this.ws?.connected) return null;
-          if (page > 0 && pol.queryDelayMs > 0) {
-            await this._sleep(pol.queryDelayMs, signal);
-            if (signal.cancelled || this._disposed || !this.ws?.connected) return null;
-          }
-          const res = await this._callQueryPageWithRetry('log', {
-            serial: sdEntry.serial || '',
-            session_id: sdEntry.session_id,
-            source: sdEntry.source || 'sd',
-            t_start_us: 0,
-            t_end_us: 0,
-            max_points: 200,
-            cursor,
-          }, signal);
-          if (res?.__cancelled || res?.error) break;
-          const batch = decodeSampleBatch(res, channels);
-          if (batch.length) ring.mergeSortedBatch(batch);
-          const nextCur = Number(res.cursor_next || 0);
-          if (res.done || !nextCur || nextCur <= cursor) break;
-          cursor = nextCur;
-        }
+    const channels = defaultChannels({ cc: true, dpdm: true });
+    const tStartUs = Number(sdEntry.t_start_us ?? sdEntry.tStartUs ?? 0) || 0;
+    const tEndUs = Number(sdEntry.t_end_us ?? sdEntry.tEndUs ?? 0)
+      || (tStartUs > 0 && sdEntry.dur_us ? tStartUs + Number(sdEntry.dur_us) : 0);
+    const rawMask = Number(sdEntry.tiers_mask ?? sdEntry.tiersMask ?? 0);
+    const tiersMask = (Number.isFinite(rawMask) && rawMask > 0) ? (rawMask & 0x1f) : TIER_BITS.raw;
 
-        let pdRing = null;
-        if (sdEntry.has_pd && !signal.cancelled && !this._disposed && this.ws?.connected) {
-          pdRing = new PdRing(512);
-          let pdCursor = 0;
-          for (let page = 0; page < 32; page++) {
-            if (signal.cancelled || this._disposed || !this.ws?.connected) break;
-            if (pol.queryDelayMs > 0) {
-              await this._sleep(pol.queryDelayMs, signal);
-              if (signal.cancelled || this._disposed || !this.ws?.connected) break;
-            }
-            try {
-              const pr = await this._callQueryPageWithRetry('pd', {
-                serial: sdEntry.serial || '',
-                session_id: sdEntry.session_id,
-                source: sdEntry.source || 'sd',
-                t_start_us: 0,
-                t_end_us: 0,
-                max_events: 10,
-                cursor: pdCursor,
-              }, signal);
-              if (pr?.__cancelled || pr?.error) break;
-              const evs = (Array.isArray(pr?.events) ? pr.events : []).map(decodePdEvent).filter(Boolean);
-              if (evs.length) pdRing.mergeEvents(evs);
-              const nextCur = Number(pr.cursor_next || 0);
-              if (pr.done || !nextCur || nextCur <= pdCursor) break;
-              pdCursor = nextCur;
-            } catch { break; }
-          }
-        }
-
-        const t0 = ring.n > 0 ? ring.timeAt(0) : (pdRing && pdRing.n > 0 ? pdRing.timeAt(0) : 0);
-        const session = {
-          id,
-          kind: 'sd',
-          sessionId: sdEntry.session_id,
-          serial: sdEntry.serial || '',
-          name: `${sdEntry.model || sdEntry.serial || 'SD'} · ${sdEntry.session_id}`,
-          desc: normalizeMeter({
-            dev_id: 0,
-            model: sdEntry.model || 'SD Log',
-            serial: sdEntry.serial || '',
-            channels,
-            caps: { pd: !!(pdRing && pdRing.n > 0), cc: true, dpdm: true },
-            online: false,
-          }),
-          ring,
-          pdRing: pdRing || new PdRing(64),
-          usbRing: new UsbRing(16),
-          ringHoles: [],
-          hist: null,
-          captureT0Us: t0,
-          meta: sdEntry,
-          pushSeq: 1,
-          stateSeq: 1,
-        };
-        this.offlineSessions.set(id, session);
-        this.selectSource(id);
-        this._syncDynamicWindows();
-        this.emit('offline');
-        return session;
-      },
+    const hist = new HistStore({
+      serial: sdEntry.serial || '',
+      session: String(sdEntry.session_id),
+      t0Us: tStartUs,
+      budget: this.histBudget,
     });
+
+    const session = {
+      id,
+      kind: 'sd',
+      sessionId: sdEntry.session_id,
+      logSessionId: sdEntry.session_id,
+      serial: sdEntry.serial || '',
+      tiersMask,
+      name: `${sdEntry.model || sdEntry.serial || 'SD'} · ${sdEntry.session_id}`,
+      desc: normalizeMeter({
+        dev_id: 0,
+        model: sdEntry.model || 'SD Log',
+        serial: sdEntry.serial || '',
+        channels,
+        caps: { pd: !!sdEntry.has_pd, cc: true, dpdm: true },
+        tiers_mask: tiersMask,
+        log_t_start_us: tStartUs,
+        log_t_end_us: tEndUs,
+        online: false,
+      }),
+      ring: new SampleRing(channels, 16),
+      pdRing: new PdRing(512),
+      usbRing: new UsbRing(16),
+      ringHoles: [],
+      hist,
+      captureT0Us: tStartUs,
+      meta: { ...sdEntry, t_start_us: tStartUs, t_end_us: tEndUs, tiers_mask: tiersMask },
+      backlogBusy: false,
+      backlogNote: '',
+      pushSeq: 1,
+      stateSeq: 1,
+    };
+
+    this.offlineSessions.set(id, session);
+    this.selectSource(id);
+    this._syncDynamicWindows();
+    this.emit('offline');
+
+    // Issue ONE lazy overview request via ViewportLoader (non-blocking)
+    if (this.ws?.connected) {
+      this.requestViewport(session, tStartUs, tEndUs, this._lastPlotPx || 600, {
+        immediate: true,
+        maxPages: 1,
+      }).catch(() => {});
+    }
+
+    return session;
   }
 
   addOfflineCapture({ id, name, ring, channels, pd, meta = {} }) {
@@ -1432,7 +1592,11 @@ export class UsbMeterStore {
   }
 
   removeOfflineSession(id) {
-    if (!this.offlineSessions.delete(id)) return;
+    const existing = this.offlineSessions.get(id);
+    if (!existing) return;
+    this.viewportLoader.cancel(id);
+    existing.hist?.dispose();
+    this.offlineSessions.delete(id);
     if (this.selectedSourceId === id) {
       const next = this.allSources()[0];
       this.selectedSourceId = next ? next.id : '';
@@ -1708,9 +1872,11 @@ export class UsbMeterStore {
       q.reject(new Error('disposed'));
     }
     this._pendingQueries.clear();
+    this.viewportLoader.cancelAll();
     this._cancelAllQueries();
 
     for (const s of this.meters.values()) s.hist?.dispose();
+    for (const s of this.offlineSessions.values()) s.hist?.dispose();
 
     if (this._activeSub && this.ws?.connected) {
       this.ws.call('usb_meter.subscribe', { ttl_ms: 0 }).catch(() => {});

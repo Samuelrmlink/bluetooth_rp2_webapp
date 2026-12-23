@@ -6,7 +6,7 @@
 //   zoom-in on throttled transports (BLE/Serial/Peer), and wake from sleep.
 // - Visibility & transport-aware subscription leases via onShow/onHide.
 
-import { AdaptiveChartGroup, WINDOW_OPTIONS } from '../chart.js';
+import { AdaptiveChartGroup, WINDOW_OPTIONS, ENERGY_CHANNEL_ID, ENERGY_CHANNEL_SPEC } from '../chart.js';
 import { WIN_IDS } from '../state.js';
 
 export function formatSpanLabel(spanSeconds) {
@@ -48,8 +48,6 @@ export class UsbMeterGraphWindow {
     this._windowIdx = 3; // 10s default
     this._syncingSlider = false;
     this._sourceId = '';
-    this._backlogTimer = null;
-    this._lastBacklogKey = '';
 
     el.innerHTML = `
       <div class="um-pane">
@@ -76,6 +74,7 @@ export class UsbMeterGraphWindow {
           <div class="um-row">
             <label><input type="checkbox" class="um-g-pd-cb"> Show PD markers</label>
             <label><input type="checkbox" class="um-g-pwr-cb"> Computed Power (W)</label>
+            <label title="Fetch raw / 100ms detail when zooming in; untick to stay on coarse rollups (saves BLE/UART bandwidth)"><input type="checkbox" class="um-g-hires-cb"> Stream high-res on zoom</label>
           </div>
         </div>
         <div class="pane-settings um-g-limits" hidden></div>
@@ -100,6 +99,8 @@ export class UsbMeterGraphWindow {
     this._winVal = q('.um-g-win-val');
     this._pdCb = q('.um-g-pd-cb');
     this._pwrCb = q('.um-g-pwr-cb');
+    this._hiResCb = q('.um-g-hires-cb');
+    if (this._hiResCb) this._hiResCb.checked = !!store.highResEnabled;
     this._statusEl = q('.um-g-status');
     this._plotArea = q('.um-plot-area');
 
@@ -124,6 +125,11 @@ export class UsbMeterGraphWindow {
     this._unsub = store.subscribe((reason) => {
       if (reason === 'event-selection') {
         this.chart.setSelection(this.store.selectedPd, this.store.selectedUsb);
+        return;
+      }
+      if (reason === 'highres') {
+        if (this._hiResCb) this._hiResCb.checked = !!this.store.highResEnabled;
+        this.chart.dirty = true;
         return;
       }
       this.chart.dirty = true;
@@ -175,12 +181,20 @@ export class UsbMeterGraphWindow {
       this._winVal.textContent = lbl;
       this.chart.setWindowSeconds(secs);
     });
-    this._pdCb.addEventListener('change', () => this.chart.setPdVisible(this._pdCb.checked));
+    this._pdCb.addEventListener('change', () => {
+      this.chart.setPdVisible(this._pdCb.checked);
+      this.store.graphPdVisible = this._pdCb.checked;
+      if (this._pdCb.checked) this._triggerViewportLoad({ immediate: true });
+    });
     this._pwrCb.addEventListener('change', () => {
       const src = this.store.getSource();
       if (!src) return;
       this.chart.setSchema(src.desc.channels, { includeComputedPower: this._pwrCb.checked, force: true });
       this._rebuildSettingsControls();
+    });
+    this._hiResCb?.addEventListener('change', () => {
+      this.store.setHighResEnabled(this._hiResCb.checked);
+      this._triggerViewportLoad({ immediate: true });
     });
   }
 
@@ -356,29 +370,43 @@ export class UsbMeterGraphWindow {
   _rebuildSettingsControls() {
     // Channel checkboxes
     const chLabels = [];
+    const seenIds = new Set();
+    const makeChip = (ch) => {
+      seenIds.add(ch.id);
+      const lbl = document.createElement('label');
+      lbl.className = 'um-ch-chip';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.dataset.ch = ch.id;
+      cb.checked = this.chart.isChannelVisible(ch.id);
+      cb.addEventListener('change', () => {
+        const wasEnergy = ch.id === ENERGY_CHANNEL_ID;
+        this.chart.setChannelVisible(ch.id, cb.checked);
+        if (wasEnergy) this._rebuildSettingsControls();
+        this._rebuildLimitsControls();
+        if (cb.checked) this._triggerViewportLoad({ immediate: false });
+      });
+      const dot = document.createElement('span');
+      dot.className = 'um-ch-dot';
+      dot.style.background = ch.color;
+      lbl.append(cb, dot, document.createTextNode(ch.chipLabel || ch.label));
+      return lbl;
+    };
+
     for (const sub of this.chart.subplots) {
       for (const ch of sub.group.channels) {
-        const lbl = document.createElement('label');
-        lbl.className = 'um-ch-chip';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = this.chart.isChannelVisible(ch.id);
-        cb.addEventListener('change', () => {
-          this.chart.setChannelVisible(ch.id, cb.checked);
-          this._rebuildLimitsControls();
-        });
-        const dot = document.createElement('span');
-        dot.className = 'um-ch-dot';
-        dot.style.background = ch.color;
-        lbl.append(cb, dot, document.createTextNode(ch.label));
-        chLabels.push(lbl);
+        chLabels.push(makeChip(ch));
       }
+    }
+    if (!seenIds.has(ENERGY_CHANNEL_ID) && this.chart.supportsComputedEnergy()) {
+      chLabels.push(makeChip(ENERGY_CHANNEL_SPEC));
     }
     this._chansEl.replaceChildren(...chLabels);
 
     // Axis Y-lock checkboxes
     const lockLabels = [];
     for (const sub of this.chart.subplots) {
+      if (sub.el.hidden) continue;
       const lbl = document.createElement('label');
       const cb = document.createElement('input');
       cb.type = 'checkbox';
@@ -392,6 +420,7 @@ export class UsbMeterGraphWindow {
       lockLabels.push(lbl);
     }
     this._locksEl.replaceChildren(...lockLabels);
+    if (this._hiResCb) this._hiResCb.checked = !!this.store.highResEnabled;
     this._syncLimitsHighlight();
   }
 
@@ -423,9 +452,9 @@ export class UsbMeterGraphWindow {
           this._liveBtn.disabled = false;
           this._resetWhBtn.disabled = false;
         } else {
-          const spanS = cur.ring.n > 1
-            ? (cur.ring.timeAt(cur.ring.n - 1) - cur.ring.timeAt(0)) * 1e-6
-            : 1;
+          const spanS = (cur.meta?.t_end_us > cur.meta?.t_start_us)
+            ? (cur.meta.t_end_us - cur.meta.t_start_us) * 1e-6
+            : (cur.ring.n > 1 ? (cur.ring.timeAt(cur.ring.n - 1) - cur.ring.timeAt(0)) * 1e-6 : 1);
           this.chart.showWholeRange(spanS);
           this._liveBtn.disabled = true;
           this._resetWhBtn.disabled = true;
@@ -434,15 +463,22 @@ export class UsbMeterGraphWindow {
       }
 
       // If we reconnected to an ongoing headless SD recording with history predating
-      // this browser tab, pull a coarse decimated preview first (1-3 pages = 18-54 pts)
-      // and then gently trickle-fill finer detail & older slices while idle.
+      // this browser tab, ask ViewportLoader for ONLY the currently visible viewport
+      // up to the exact live seam (Math.max(logTEndUs, lastLiveUs, ringStart)).
       if (cur.kind === 'meter' && this._visible && !cur.initialBackfillDone &&
-          cur.desc.logTStartUs > 0 && cur.desc.logTEndUs > cur.desc.logTStartUs &&
-          cur.ring.n < 20 && this.store.isSessionLogged(cur)) {
-        cur.initialBackfillDone = true;
-        const winUs = Math.max(10, this.chart.windowSeconds || WINDOW_OPTIONS[this._windowIdx] || 10) * 1e6;
-        const fromUs = Math.max(cur.desc.logTStartUs, cur.desc.logTEndUs - winUs);
-        this.store.queryBacklogPreview(cur.devId, fromUs, cur.desc.logTEndUs);
+          cur.desc.logTStartUs > 0 && this.store.isSessionLogged(cur)) {
+        const ringStart = cur.ring.n > 0 ? cur.ring.timeAt(0) : 0;
+        const tailUs = Math.max(cur.desc.logTEndUs || 0, cur.lastLiveUs || 0, ringStart);
+        if (tailUs > cur.desc.logTStartUs && (cur.ring.n < 20 || ringStart > cur.desc.logTStartUs)) {
+          cur.initialBackfillDone = true;
+          const winUs = Math.max(10, this.chart.windowSeconds || WINDOW_OPTIONS[this._windowIdx] || 10) * 1e6;
+          const fromUs = Math.max(cur.desc.logTStartUs, tailUs - winUs);
+          const plotPx = this.chart.lastView?.plotPx || this.chart._shownWidth() || 600;
+          this.store.requestViewport(cur, fromUs, tailUs, plotPx, {
+            chMask: this.chart.visibleChannelMask(),
+            immediate: true,
+          });
+        }
       }
     }
 
@@ -481,67 +517,59 @@ export class UsbMeterGraphWindow {
     }
   }
 
-  // Triggered when user pans left, zooms in, or pauses on BLE/Serial/Peer.
+  // Strict viewport-driven lazy loader trigger for pan, zoom, window change,
+  // resize, and Live-mode zoom-out (ZERO ±25% padding, ZERO off-screen preloading).
   _onViewChange(view) {
     const cur = this.store.getSource();
-    if (!cur || cur.kind !== 'meter' || view.live) return;
+    if (!cur || (cur.kind !== 'meter' && cur.kind !== 'sd')) return;
+    if (!view || !(view.toUs > view.fromUs)) return;
+    const plotPx = this.chart.lastView?.plotPx || this.chart._shownWidth() || 600;
+    const chMask = this.chart.visibleChannelMask();
 
-    const ring = cur.ring;
-    const oldestUs = ring.n > 0 ? ring.timeAt(0) : 0;
-    const pol = this.store.transportPolicyFor(cur.devId);
+    this.store.requestViewport(cur, view.fromUs, view.toUs, plotPx, { chMask });
 
-    // Check if panned left of loaded ring OR zoomed into low-density BLE/Serial/Peer slice
-    const pannedLeft = oldestUs > 0 && view.fromUs < oldestUs;
-    let sparseZoom = false;
-    if (pol.fetchOnZoom && ring.n > 1 && view.spanSeconds > 0 && view.spanSeconds < 120) {
-      const lo = ring.lowerBound(view.fromUs);
-      const hi = ring.lowerBound(view.toUs);
-      const ptsInView = Math.max(0, hi - lo);
-      const actualSps = ptsInView / view.spanSeconds;
-      if (cur.desc.sps > pol.maxSps && actualSps < Math.min(cur.desc.sps * 0.7, 200)) {
-        sparseZoom = true;
-      }
-    }
-    if (!pannedLeft && !sparseZoom) return;
-
-    const reqFrom = Math.max(0, view.fromUs - Math.floor(view.spanSeconds * 250_000));
-    const reqTo = view.toUs + Math.floor(view.spanSeconds * 250_000);
-    const key = `${cur.devId}:${Math.round(reqFrom / 1e5)}:${Math.round(reqTo / 1e5)}`;
-    if (key === this._lastBacklogKey) return;
-
-    clearTimeout(this._backlogTimer);
-    this._backlogTimer = setTimeout(() => {
-      this._lastBacklogKey = key;
-      this.store.queryBacklog(cur.devId, reqFrom, reqTo, {
-        maxPoints: sparseZoom ? pol.detailPts : pol.previewPts,
-        maxPages: pol.maxPages,
-        supersedeKey: `viewport:${cur.devId}`,
-        priority: 1,
-      });
-      if (cur.desc.caps.pd) {
-        this.store.queryPdBacklog(cur.devId, reqFrom, reqTo, {
+    // Gate PD backlog strictly on PD markers visible or PD window open, scoped to [a, b]
+    if ((this.chart.pdVisible || this.store.isPdWindowOpen()) && cur.desc?.caps?.pd) {
+      if (cur.kind === 'meter') {
+        const pol = this.store.transportPolicyFor(cur.devId);
+        this.store.queryPdBacklog(cur.devId, view.fromUs, view.toUs, {
           maxPages: pol.maxPages,
           supersedeKey: `viewport-pd:${cur.devId}`,
           priority: 1,
         });
       }
-    }, 180);
+    }
+  }
+
+  _triggerViewportLoad({ immediate = false } = {}) {
+    const cur = this.store.getSource();
+    if (!cur || (cur.kind !== 'meter' && cur.kind !== 'sd')) return;
+    const lv = this.chart.lastView;
+    if (!lv || !(lv.b > lv.a)) return;
+    this.store.requestViewport(cur, lv.a, lv.b, lv.plotPx || this.chart._shownWidth() || 600, {
+      chMask: this.chart.visibleChannelMask(),
+      immediate,
+    });
   }
 
   onShow() {
     this._visible = true;
     this._syncSource();
     this.chart.resize();
+    this._triggerViewportLoad({ immediate: true });
   }
 
   onHide() {
     this._visible = false;
-    clearTimeout(this._backlogTimer);
+    const cur = this.store.getSource();
+    if (cur) this.store.viewportLoader.cancel(cur.id);
     this.store.releaseLease('graph');
   }
 
   onResize() {
-    if (this._visible) this.chart.resize();
+    if (!this._visible) return;
+    this.chart.resize();
+    this._triggerViewportLoad({ immediate: false });
   }
 
   render() {
@@ -552,7 +580,13 @@ export class UsbMeterGraphWindow {
     if (cur.kind === 'meter') {
       const pol = this.store.transportPolicyFor(cur.devId);
       const parts = [cur.backlogNote || (pol.throttled ? `${pol.transport.toUpperCase()} ${pol.maxSps}/${cur.desc.sps} SPS (zoom for full-res)` : `${cur.desc.sps} SPS`)];
+      if (!this.store.highResEnabled) parts.push('Coarse only');
       parts.push(`${cur.ring.n} pts`);
+      this._statusEl.textContent = parts.filter(Boolean).join(' · ');
+    } else if (cur.kind === 'sd') {
+      const parts = [cur.backlogNote || 'SD log'];
+      if (!this.store.highResEnabled) parts.push('Coarse only');
+      if (cur.meta?.samples) parts.push(`${cur.meta.samples} pts`);
       this._statusEl.textContent = parts.filter(Boolean).join(' · ');
     } else {
       this._statusEl.textContent = `${cur.ring.n} samples (${cur.kind})`;
@@ -560,22 +594,21 @@ export class UsbMeterGraphWindow {
 
     if (!this.chart.dirty) return;
     this.chart.dirty = false;
-    this.chart.update(cur.ring, cur.captureT0Us, cur.pdRing, cur.usbRing);
+    const anchorEnergyNwh = cur.kind === 'meter' ? (Number(cur.desc?.energyNwh) || 0) : 0;
+    this.chart.update(cur.ring, cur.captureT0Us, cur.pdRing, cur.usbRing, { anchorEnergyNwh });
     if (this.chart.lastView) {
-      const { a, b } = this.chart.lastView;
+      const { a, b, plotPx } = this.chart.lastView;
       const vw = this.store.viewWindow;
       if (Math.abs(vw.fromUs - a) > 50_000 || Math.abs(vw.toUs - b) > 50_000) {
-        this.store.setViewWindow(a, b);
+        this.store.setViewWindow(a, b, plotPx);
       }
-    }
-    if (cur.kind === 'meter' && cur.ringHoles?.length) {
-      this.store.pumpBackfill(cur.devId);
     }
   }
 
   dispose() {
     this._visible = false;
-    clearTimeout(this._backlogTimer);
+    const cur = this.store.getSource();
+    if (cur) this.store.viewportLoader.cancel(cur.id);
     this.store.releaseLease('graph');
     this._unsub?.();
     this.chart.destroy();

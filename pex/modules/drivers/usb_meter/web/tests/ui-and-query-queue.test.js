@@ -343,20 +343,24 @@ test('decodePdEvent canonical (cc_pin/data_len/data_hex) & legacy (cc/hex) fallb
 });
 
 test('serialized query queue: transport limits, no concurrent log/pd queries, busy never marks absent, stale viewport superseded', async () => {
-  // 1. Verify transport-aware pacing & decimation limits
+  // 1. Verify transport-aware viewport & pacing limits (Phase 3/4 LOD policies)
   assert.deepEqual(
     {
-      queryDelayMs: TRANSPORT_LIMITS.ws.queryDelayMs,
-      previewPts: TRANSPORT_LIMITS.ws.previewPts,
-      detailPts: TRANSPORT_LIMITS.ws.detailPts,
+      maxFrame: TRANSPORT_LIMITS.ws.maxFrame,
+      targetPts: TRANSPORT_LIMITS.ws.targetPts,
       maxPages: TRANSPORT_LIMITS.ws.maxPages,
+      debounceMs: TRANSPORT_LIMITS.ws.debounceMs,
+      queryDelayMs: TRANSPORT_LIMITS.ws.queryDelayMs,
+      tierBias: TRANSPORT_LIMITS.ws.tierBias,
     },
-    { queryDelayMs: 15, previewPts: 144, detailPts: 360, maxPages: 12 },
+    { maxFrame: 3000, targetPts: 260, maxPages: 4, debounceMs: 150, queryDelayMs: 0, tierBias: 1.5 },
   );
-  assert.equal(transportSubscribePolicy('peer_fwd', 1000).queryDelayMs, 60);
-  assert.equal(transportSubscribePolicy('serial', 1000).previewPts, 72);
-  assert.equal(transportSubscribePolicy('ble', 1000).queryDelayMs, 180);
-  assert.equal(transportSubscribePolicy('ble', 1000).maxPages, 4);
+  assert.equal(transportSubscribePolicy('peer_fwd', 1000).queryDelayMs, 25);
+  assert.equal(transportSubscribePolicy('peer_fwd', 1000).maxFrame, 2048);
+  assert.equal(transportSubscribePolicy('serial', 1000).targetPts, 140);
+  assert.equal(transportSubscribePolicy('ble', 1000).queryDelayMs, 120);
+  assert.equal(transportSubscribePolicy('ble', 1000).maxPages, 2);
+  assert.equal(transportSubscribePolicy('ble', 1000).tierBias, 3.5);
 
   // 2. Serialization + busy retry/no markAbsent + stale viewport supersede
   let inFlight = 0;

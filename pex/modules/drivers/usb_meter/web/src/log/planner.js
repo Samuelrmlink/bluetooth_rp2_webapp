@@ -12,16 +12,43 @@ export const TIER_BUCKET_US = Object.freeze({
   t1m: 60_000_000,
 });
 export const TIER_BIT = Object.freeze({ raw: 1, t100ms: 2, t1s: 4, t10s: 8, t1m: 16 });
+export const TIER_MASK_HIGH_RES = TIER_BIT.raw | TIER_BIT.t100ms;
+export const TIER_MASK_COARSE = TIER_BIT.t1s | TIER_BIT.t10s | TIER_BIT.t1m;
 export const CH_ENERGY = 0x40;
 
-export function chooseTier(spanUs, plotPx, available) {
+export function tierIndex(tier) {
+  const idx = TIERS.indexOf(tier);
+  return idx >= 0 ? idx : 0;
+}
+
+export function applyHighResCap(availMask, highResEnabled = true) {
+  const mask = (typeof availMask === 'number' && Number.isFinite(availMask) && availMask > 0)
+    ? (availMask & 0x1f)
+    : TIER_BIT.raw;
+  if (highResEnabled) return mask;
+  const coarse = mask & TIER_MASK_COARSE;
+  return coarse > 0 ? coarse : mask;
+}
+
+export function chooseTier(spanUs, plotPx, availMask = null, tierBias = 2.0) {
   const px = Math.max(16, plotPx | 0);
-  const ideal = spanUs / px;
+  const bias = Number.isFinite(Number(tierBias)) && Number(tierBias) > 0 ? Number(tierBias) : 2.0;
+  const ideal = Math.max(0, Number(spanUs) || 0) / px;
+
+  let available = null;
+  if (typeof availMask === 'number') {
+    const mask = (Number.isFinite(availMask) && availMask > 0) ? (availMask & 0x1f) : TIER_BIT.raw;
+    if (mask === TIER_BIT.raw) return 'raw';
+    available = tiersOfMask(mask);
+  } else if (Array.isArray(availMask)) {
+    available = availMask;
+  }
+
   let best = null;
   for (const name of TIERS) {
     if (available && available.indexOf(name) < 0) continue;
     const b = TIER_BUCKET_US[name];
-    if (b <= ideal * 2) best = name;
+    if (b <= ideal * bias) best = name;
   }
   if (best) return best;
   for (const name of TIERS) if (!available || available.indexOf(name) >= 0) return name;
@@ -138,6 +165,68 @@ export function chunkFromBatch(batch, channels, { from, to, t0Us = 0, tier = 'ra
     energy,
     from: cFrom,
     to: cTo,
+  };
+  chunk.bytes = chunkBytes(chunk);
+  return chunk;
+}
+
+// Converts a decoded `fmt: 4` rollup batch into a HistStore chunk.
+export function chunkFromRollup(decoded, channels, { from, to, t0Us } = {}) {
+  if (!decoded || typeof decoded !== 'object') return null;
+  const tier = String(decoded.tier || 't1s');
+  const bucketUs = Number(decoded.bucketUs ?? TIER_BUCKET_US[tier] ?? 1_000_000) || 1_000_000;
+  const n = decoded.n ?? (decoded.t ? decoded.t.length : 0);
+  const nCh = Math.max(1, decoded.nCh || channels?.length || decoded.mean?.length || 2);
+  const t = decoded.t instanceof Float64Array ? decoded.t : Float64Array.from(decoded.t || []);
+  const count = decoded.count instanceof Uint16Array ? decoded.count : Uint16Array.from(decoded.count || []);
+
+  const alreadyScaled = decoded.scaled !== false;
+  const scaleCols = (src) => {
+    const out = new Array(nCh).fill(null);
+    if (!Array.isArray(src)) return out;
+    for (let c = 0; c < nCh; c++) {
+      const col = src[c];
+      if (!col) continue;
+      if (alreadyScaled) {
+        out[c] = col instanceof Float32Array ? col : Float32Array.from(col);
+      } else {
+        const scale = channels?.[c]?.scale ?? 1e-6;
+        const arr = new Float32Array(n);
+        for (let i = 0; i < n; i++) arr[i] = (col[i] ?? 0) * scale;
+        out[c] = arr;
+      }
+    }
+    return out;
+  };
+
+  const mean = scaleCols(decoded.mean);
+  const min = scaleCols(decoded.min);
+  const max = scaleCols(decoded.max);
+
+  const cFrom = from !== undefined
+    ? from
+    : (decoded.tStartUs > 0 ? decoded.tStartUs : (n ? t[0] : 0));
+  const cTo = to !== undefined
+    ? to
+    : (decoded.tEndUs > cFrom ? decoded.tEndUs : (n ? t[n - 1] + Math.max(1, bucketUs) : cFrom));
+  const effT0Us = t0Us !== undefined ? t0Us : (decoded.t0Us || cFrom);
+
+  const chunk = {
+    tier,
+    ch: decoded.chMask ?? ((1 << nCh) - 1),
+    nCh,
+    bucketUs,
+    t0Us: effT0Us,
+    tStartUs: cFrom,
+    tEndUs: cTo,
+    from: cFrom,
+    to: cTo,
+    n,
+    t,
+    mean,
+    min,
+    max,
+    count,
   };
   chunk.bytes = chunkBytes(chunk);
   return chunk;

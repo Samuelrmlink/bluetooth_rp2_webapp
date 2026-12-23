@@ -361,9 +361,14 @@ test('register(app) / unregister(app): dynamic windows, BLE leases, PeerApp with
 
   const added = await store.queryBacklog(7, 400_000, 900_000);
   assert.equal(added, 2);
-  assert.equal(store.meters.get(7).ring.n, 3);
-  assert.equal(store.meters.get(7).ring.timeAt(0), 500_000);
-  assert.equal(store.meters.get(7).ring.timeAt(2), 1_000_000);
+  // Historical backlog is stored strictly in HistStore (never merged into live ring)
+  assert.equal(store.meters.get(7).ring.n, 1);
+  assert.equal(store.meters.get(7).ring.timeAt(0), 1_000_000);
+  const histChunks = store.meters.get(7).hist.query('raw', 400_000, 900_000);
+  assert.equal(histChunks.length, 1);
+  assert.equal(histChunks[0].n, 2);
+  assert.equal(histChunks[0].t[0], 500_000);
+  assert.equal(histChunks[0].t[1], 600_000);
 
   // Graph window onHide -> releases subscription lease (ttl_ms: 0)
   graphWin.onHide();
