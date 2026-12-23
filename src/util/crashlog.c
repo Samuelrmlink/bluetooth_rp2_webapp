@@ -32,18 +32,22 @@
 #if CONFIG_BT_LE
 #include "bt/le/central.h"
 #endif
+#if CONFIG_USBH
+#include "usb/usbh_core.h"
+#include "usb/usbh_backend.h"
+#endif
 #endif
 
 #define CRASHLOG_CFG_PATH "cfg/crashlog.json"
 
 static const char *const s_cat_names[CRASHLOG_CAT_COUNT] = {
-    "fault", "wifi", "radio", "wg", "eth", "bt"
+    "fault", "wifi", "radio", "wg", "eth", "bt", "usb"
 };
 
-/* Static state (~1.5 KB total: 6 x 228 B queue + ~130 B control/stats). */
+/* Static state (~1.5 KB total: 6 x 232 B queue + ~140 B control/stats). */
 static crashlog_cfg_t   s_cfg = {
     .enabled     = true,
-    .cat         = { true, true, true, true, true, false },
+    .cat         = { true, true, true, true, true, false, true },
     .max_per_cat = CRASHLOG_DEF_MAX_PER_CAT,
     .cooldown_s  = CRASHLOG_DEF_COOLDOWN_S,
 };
@@ -60,6 +64,9 @@ static uint8_t          s_clear_mask;
 static bool             s_clearing;
 #ifndef CRASHLOG_HOST_TEST
 static uint32_t         s_prev_wait_overruns;
+#else
+static bool             s_test_usb_valid;
+static crashlog_rec_t   s_test_usb_rec;
 #endif
 
 const char *crashlog_cat_name(crashlog_cat_t cat) {
@@ -85,6 +92,7 @@ void crashlog_cfg_defaults(crashlog_cfg_t *cfg) {
     cfg->cat[CRASHLOG_CAT_WG]    = true;
     cfg->cat[CRASHLOG_CAT_ETH]   = true;
     cfg->cat[CRASHLOG_CAT_BT]    = false;
+    cfg->cat[CRASHLOG_CAT_USB]   = true;
     cfg->max_per_cat = CRASHLOG_DEF_MAX_PER_CAT;
     cfg->cooldown_s  = CRASHLOG_DEF_COOLDOWN_S;
 }
@@ -283,7 +291,7 @@ size_t crashlog_cfg_json(const crashlog_cfg_t *cfg, char *dst, size_t cap) {
     if (!cfg || !dst || !cap) { return 0; }
     int n = snprintf(dst, cap,
         "{\"enabled\":%s,\"categories\":{\"fault\":%s,\"wifi\":%s,\"radio\":%s,"
-        "\"wg\":%s,\"eth\":%s,\"bt\":%s},\"max_per_cat\":%u,\"cooldown_s\":%u}",
+        "\"wg\":%s,\"eth\":%s,\"bt\":%s,\"usb\":%s},\"max_per_cat\":%u,\"cooldown_s\":%u}",
         cfg->enabled ? "true" : "false",
         cfg->cat[CRASHLOG_CAT_FAULT] ? "true" : "false",
         cfg->cat[CRASHLOG_CAT_WIFI]  ? "true" : "false",
@@ -291,8 +299,32 @@ size_t crashlog_cfg_json(const crashlog_cfg_t *cfg, char *dst, size_t cap) {
         cfg->cat[CRASHLOG_CAT_WG]    ? "true" : "false",
         cfg->cat[CRASHLOG_CAT_ETH]   ? "true" : "false",
         cfg->cat[CRASHLOG_CAT_BT]    ? "true" : "false",
+        cfg->cat[CRASHLOG_CAT_USB]   ? "true" : "false",
         (unsigned)cfg->max_per_cat,
         (unsigned)cfg->cooldown_s);
+    if (n < 0) { return 0; }
+    return (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
+size_t crashlog_usb_snap_json(const crashlog_rec_t *r, char *dst, size_t cap) {
+    if (!r || !dst || !cap || !(r->flags & CRASHLOG_FLAG_USB)) { return 0; }
+    int n = snprintf(dst, cap,
+        "{\"mounts\":%u,\"umounts\":%u,\"timeouts\":%u,"
+        "\"aborts\":%u,\"stalls\":%u,\"dead_cutoffs\":%u,\"resets\":%u,"
+        "\"vbus_cycles\":%u,\"event_drops\":%u,\"sof_max_gap_us\":%lu,"
+        "\"last_err_code\":%d,\"last_err_ep\":%u}",
+        (unsigned)r->u.usb.mounts,
+        (unsigned)r->u.usb.umounts,
+        (unsigned)r->u.usb.timeouts,
+        (unsigned)r->u.usb.aborts,
+        (unsigned)r->u.usb.stalls,
+        (unsigned)r->u.usb.dead_cutoffs,
+        (unsigned)r->u.usb.resets,
+        (unsigned)r->u.usb.vbus_cycles,
+        (unsigned)r->u.usb.event_drops,
+        (unsigned long)r->u.usb.sof_max_gap_us,
+        (int)r->u.usb.last_err_code,
+        (unsigned)r->u.usb.last_err_ep);
     if (n < 0) { return 0; }
     return (size_t)n < cap ? (size_t)n : cap - 1;
 }
@@ -494,6 +526,29 @@ static void capture_snapshots(crashlog_rec_t *r, const uint8_t *bt_peer,
         r->u.bt.link_count = (uint16_t)le_link_count();
 #endif
         break;
+    case CRASHLOG_CAT_USB:
+#if CONFIG_USBH
+    {
+        usbh_core_stats_t us;
+        usbh_core_stats(&us);
+        uint32_t sof_frames = 0, sof_max_gap = 0;
+        usbh_backend_sof_stats(&sof_frames, &sof_max_gap);
+        r->flags |= CRASHLOG_FLAG_USB;
+        r->u.usb.sof_max_gap_us = sof_max_gap;
+        r->u.usb.mounts         = (uint16_t)(us.mounts > 0xFFFFu ? 0xFFFFu : us.mounts);
+        r->u.usb.umounts        = (uint16_t)(us.umounts > 0xFFFFu ? 0xFFFFu : us.umounts);
+        r->u.usb.timeouts       = (uint16_t)(us.timeouts > 0xFFFFu ? 0xFFFFu : us.timeouts);
+        r->u.usb.aborts         = (uint16_t)(us.aborts > 0xFFFFu ? 0xFFFFu : us.aborts);
+        r->u.usb.stalls         = (uint16_t)(us.stalls > 0xFFFFu ? 0xFFFFu : us.stalls);
+        r->u.usb.dead_cutoffs   = (uint16_t)(us.dead_cutoffs > 0xFFFFu ? 0xFFFFu : us.dead_cutoffs);
+        r->u.usb.resets         = (uint16_t)(us.resets > 0xFFFFu ? 0xFFFFu : us.resets);
+        r->u.usb.vbus_cycles    = (uint16_t)(us.vbus_cycles > 0xFFFFu ? 0xFFFFu : us.vbus_cycles);
+        r->u.usb.event_drops    = (uint16_t)(us.event_drops > 0xFFFFu ? 0xFFFFu : us.event_drops);
+        r->u.usb.last_err_code  = us.last_err_code;
+        r->u.usb.last_err_ep    = us.last_err_ep;
+    }
+#endif
+        break;
     default:
         break;
     }
@@ -527,8 +582,8 @@ bool crashlog_record_at(crashlog_cat_t cat, const char *reason, const char *deta
     crashlog_rec_t *r = &s_queue[s_q_tail];
     memset(r, 0, sizeof *r);
     r->cat = (uint8_t)cat;
-    r->flags = (uint8_t)((bypass_cooldown ? CRASHLOG_FLAG_TEST : 0u) |
-                         (unix_sec > 0 ? CRASHLOG_FLAG_UNIX_VALID : 0u));
+    r->flags = (uint16_t)((bypass_cooldown ? CRASHLOG_FLAG_TEST : 0u) |
+                          (unix_sec > 0 ? CRASHLOG_FLAG_UNIX_VALID : 0u));
     r->suppressed_since_last = s_suppressed[cat];
     r->uptime_ms = now_ms;
     r->unix_sec  = unix_sec > 0 ? unix_sec : 0;
@@ -542,6 +597,9 @@ bool crashlog_record_at(crashlog_cat_t cat, const char *reason, const char *deta
         if (bt_peer) { memcpy(r->u.bt.peer_addr, bt_peer, 6); }
         r->u.bt.hci_reason = hci_reason;
         r->u.bt.stage      = bt_stage;
+    } else if (cat == CRASHLOG_CAT_USB && s_test_usb_valid) {
+        r->flags |= CRASHLOG_FLAG_USB;
+        r->u.usb = s_test_usb_rec.u.usb;
     }
 #endif
 
@@ -577,7 +635,7 @@ void crashlog_init(void) {
 
 void crashlog_poll(void) {
     if (s_cfg_dirty) {
-        char buf[200];
+        char buf[224];
         crashlog_cfg_json(&s_cfg, buf, sizeof buf);
         if (cfg_file_write(CRASHLOG_CFG_PATH, buf)) {
             s_cfg_dirty = false;
@@ -699,6 +757,27 @@ void crashlog_reset_for_test(void) {
     s_cfg_dirty = false;
     s_clear_mask = 0;
     s_clearing = false;
+    s_test_usb_valid = false;
+    memset(&s_test_usb_rec, 0, sizeof s_test_usb_rec);
+}
+
+void crashlog_set_usb_snap_for_test(uint16_t mounts, uint16_t umounts, uint16_t timeouts,
+                                    uint16_t aborts, uint16_t stalls, uint16_t dead_cutoffs,
+                                    uint16_t resets, uint16_t vbus_cycles, uint16_t event_drops,
+                                    uint32_t sof_max_gap_us, int8_t last_err_code, uint8_t last_err_ep) {
+    s_test_usb_valid = true;
+    s_test_usb_rec.u.usb.mounts         = mounts;
+    s_test_usb_rec.u.usb.umounts        = umounts;
+    s_test_usb_rec.u.usb.timeouts       = timeouts;
+    s_test_usb_rec.u.usb.aborts         = aborts;
+    s_test_usb_rec.u.usb.stalls         = stalls;
+    s_test_usb_rec.u.usb.dead_cutoffs   = dead_cutoffs;
+    s_test_usb_rec.u.usb.resets         = resets;
+    s_test_usb_rec.u.usb.vbus_cycles    = vbus_cycles;
+    s_test_usb_rec.u.usb.event_drops    = event_drops;
+    s_test_usb_rec.u.usb.sof_max_gap_us = sof_max_gap_us;
+    s_test_usb_rec.u.usb.last_err_code  = last_err_code;
+    s_test_usb_rec.u.usb.last_err_ep    = last_err_ep;
 }
 #endif
 

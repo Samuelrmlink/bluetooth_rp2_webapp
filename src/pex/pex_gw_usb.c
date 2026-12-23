@@ -50,6 +50,10 @@ static usb_qent_t     s_q[USB_QDEPTH];
 static uint32_t       s_qhead, s_qtail, s_dropped;
 static bool           s_sink_installed;
 
+uint32_t pex_gw_usb_dropped(void) {
+    return s_dropped;
+}
+
 static bool is_ctrl_event(uint8_t kind) {
     return kind == PEX_USB_EV_ATTACH ||
            kind == PEX_USB_EV_DETACH ||
@@ -95,6 +99,7 @@ static void on_core_event(void *owner, uint16_t vid, uint16_t pid,
         if (victim == s_qhead) {
             if (!is_ctrl_event(ev->kind)) {
                 s_dropped++;
+                usbh_core_note_event_drop();
                 return;
             }
             victim = s_qtail;
@@ -104,6 +109,7 @@ static void on_core_event(void *owner, uint16_t vid, uint16_t pid,
         }
         s_qtail++;
         s_dropped++;
+        usbh_core_note_event_drop();
         if ((s_dropped & (s_dropped - 1u)) == 0) {
             printf("pex: usb event queue full, %lu dropped\n", (unsigned long)s_dropped);
         }

@@ -24,7 +24,8 @@ typedef enum {
     CRASHLOG_CAT_WG    = 3,
     CRASHLOG_CAT_ETH   = 4,
     CRASHLOG_CAT_BT    = 5,
-    CRASHLOG_CAT_COUNT = 6,
+    CRASHLOG_CAT_USB   = 6,
+    CRASHLOG_CAT_COUNT = 7,
 } crashlog_cat_t;
 
 #define CRASHLOG_QUEUE_LEN       6
@@ -46,6 +47,7 @@ typedef enum {
 #define CRASHLOG_FLAG_WG         (1u << 5)
 #define CRASHLOG_FLAG_ETH        (1u << 6)
 #define CRASHLOG_FLAG_FAULT      (1u << 7)
+#define CRASHLOG_FLAG_USB        (1u << 8)
 
 typedef struct {
     bool     enabled;
@@ -71,8 +73,10 @@ typedef struct {
 
 typedef struct {
     uint8_t  cat;
-    uint8_t  flags;
+    uint8_t  _pad0;
+    uint16_t flags;
     uint16_t suppressed_since_last;
+    uint16_t _pad1;
     uint32_t uptime_ms;
     int64_t  unix_sec;
     char     reason[CRASHLOG_REASON_MAX];
@@ -155,6 +159,20 @@ typedef struct {
             uint16_t mtu;
             uint16_t link_count;
         } bt;
+        struct {
+            uint32_t sof_max_gap_us;
+            uint16_t mounts;
+            uint16_t umounts;
+            uint16_t timeouts;
+            uint16_t aborts;
+            uint16_t stalls;
+            uint16_t dead_cutoffs;
+            uint16_t resets;
+            uint16_t vbus_cycles;
+            uint16_t event_drops;
+            int8_t   last_err_code;
+            uint8_t  last_err_ep;
+        } usb;
     } u;
 } crashlog_rec_t;
 
@@ -168,6 +186,7 @@ int         crashlog_cat_from_name(const char *name); /* -1 if invalid */
 void        crashlog_cfg_defaults(crashlog_cfg_t *cfg);
 bool        crashlog_cfg_parse(const char *json, crashlog_cfg_t *cfg, const char **why);
 size_t      crashlog_cfg_json(const crashlog_cfg_t *cfg, char *dst, size_t cap);
+size_t      crashlog_usb_snap_json(const crashlog_rec_t *r, char *dst, size_t cap);
 void        crashlog_unix_to_utc(int64_t unix_sec, int *year, int *mon, int *day,
                                  int *hour, int *min, int *sec);
 size_t      crashlog_format_filename(int64_t unix_sec, uint32_t seq, uint8_t collision,
@@ -202,6 +221,10 @@ void                  crashlog_clear_done(void);
 
 #ifdef CRASHLOG_HOST_TEST
 void crashlog_reset_for_test(void);
+void crashlog_set_usb_snap_for_test(uint16_t mounts, uint16_t umounts, uint16_t timeouts,
+                                    uint16_t aborts, uint16_t stalls, uint16_t dead_cutoffs,
+                                    uint16_t resets, uint16_t vbus_cycles, uint16_t event_drops,
+                                    uint32_t sof_max_gap_us, int8_t last_err_code, uint8_t last_err_ep);
 #endif
 
 #else /* !CONFIG_SD_CRASHLOG */

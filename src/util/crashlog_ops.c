@@ -16,7 +16,7 @@
 #include "util/crashlog.h"
 
 static void format_state_json(char *dst, size_t cap) {
-    char cfgj[200];
+    char cfgj[224];
     crashlog_cfg_json(crashlog_cfg(), cfgj, sizeof cfgj);
     const crashlog_stats_t *st = crashlog_stats();
     const struct sd_pub *pub = sd_pub();
@@ -27,7 +27,7 @@ static void format_state_json(char *dst, size_t cap) {
         "{\"config\":%s,\"dir\":\"sd/crash_reports\",\"sd_ready\":%s,"
         "\"sd_free_bytes\":%llu,\"clearing\":%s,\"stats\":{"
         "\"queued\":%lu,\"pending\":%u,\"written\":%lu,\"dropped\":%lu,\"suppressed\":%lu,"
-        "\"per_cat\":{\"fault\":%lu,\"wifi\":%lu,\"radio\":%lu,\"wg\":%lu,\"eth\":%lu,\"bt\":%lu}}}",
+        "\"per_cat\":{\"fault\":%lu,\"wifi\":%lu,\"radio\":%lu,\"wg\":%lu,\"eth\":%lu,\"bt\":%lu,\"usb\":%lu}}}",
         cfgj,
         sd_ready ? "true" : "false",
         (unsigned long long)free_b,
@@ -42,7 +42,8 @@ static void format_state_json(char *dst, size_t cap) {
         (unsigned long)st->per_cat[CRASHLOG_CAT_RADIO],
         (unsigned long)st->per_cat[CRASHLOG_CAT_WG],
         (unsigned long)st->per_cat[CRASHLOG_CAT_ETH],
-        (unsigned long)st->per_cat[CRASHLOG_CAT_BT]);
+        (unsigned long)st->per_cat[CRASHLOG_CAT_BT],
+        (unsigned long)st->per_cat[CRASHLOG_CAT_USB]);
 }
 
 static void op_crashlog_get(const char *params, api_reply_fn reply, void *ctx, long id) {
@@ -69,7 +70,7 @@ static void op_crashlog_test(const char *params, api_reply_fn reply, void *ctx, 
     int cat = crashlog_cat_from_name(cat_str);
     if (cat < 0) {
         api_reply_err(reply, ctx, id, "bad_request",
-                      "category must be fault, wifi, radio, wg, eth, or bt");
+                      "category must be fault, wifi, radio, wg, eth, bt, or usb");
         return;
     }
     if (!crashlog_test((crashlog_cat_t)cat)) {
@@ -92,7 +93,7 @@ static void op_crashlog_clear(const char *params, api_reply_fn reply, void *ctx,
         cat = crashlog_cat_from_name(cat_str);
         if (cat < 0) {
             api_reply_err(reply, ctx, id, "bad_request",
-                          "category must be all, fault, wifi, radio, wg, eth, or bt");
+                          "category must be all, fault, wifi, radio, wg, eth, bt, or usb");
             return;
         }
     }

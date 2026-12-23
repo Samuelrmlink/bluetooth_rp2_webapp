@@ -13,6 +13,7 @@ const CATS = [
   ['wg',    'WireGuard & uplinks (peer/confirm loss, failover)'],
   ['eth',   'Ethernet (W5500 link/DHCP/chip errors)'],
   ['bt',    'Bluetooth LE (supervision/GATT timeouts)'],
+  ['usb',   'USB Host (dead endpoints, resets, timeout bursts)'],
 ];
 
 export class CrashlogSection extends PolledSection {

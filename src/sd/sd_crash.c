@@ -307,6 +307,14 @@ static __attribute__((noinline)) size_t format_report_json(
             (unsigned)r->u.bt.mtu, (unsigned)r->u.bt.link_count);
         break;
     }
+    case CRASHLOG_CAT_USB:
+        if (r->flags & CRASHLOG_FLAG_USB) {
+            char usbj[256];
+            if (crashlog_usb_snap_json(r, usbj, sizeof usbj) > 0) {
+                jb_printf(&jb, ",\"usb\":%s", usbj);
+            }
+        }
+        break;
     default:
         break;
     }

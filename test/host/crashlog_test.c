@@ -20,15 +20,18 @@ static void test_config(void) {
     crashlog_cfg_defaults(&c);
     CHECK(c.enabled == true, "default enabled=true");
     CHECK(c.cat[CRASHLOG_CAT_FAULT] && c.cat[CRASHLOG_CAT_WIFI] && c.cat[CRASHLOG_CAT_RADIO]
-          && c.cat[CRASHLOG_CAT_WG] && c.cat[CRASHLOG_CAT_ETH] && !c.cat[CRASHLOG_CAT_BT],
-          "default categories (bt off)");
+          && c.cat[CRASHLOG_CAT_WG] && c.cat[CRASHLOG_CAT_ETH] && !c.cat[CRASHLOG_CAT_BT]
+          && c.cat[CRASHLOG_CAT_USB],
+          "default categories (bt off, usb on)");
+    CHECK(strcmp(crashlog_cat_name(CRASHLOG_CAT_USB), "usb") == 0, "usb category name");
+    CHECK(crashlog_cat_from_name("usb") == CRASHLOG_CAT_USB, "usb category lookup");
     CHECK(c.max_per_cat == 50, "default max_per_cat=50");
     CHECK(c.cooldown_s == 30, "default cooldown_s=30");
 
     /* Serialize & round-trip */
     char js[256];
     size_t n = crashlog_cfg_json(&c, js, sizeof js);
-    CHECK(n > 40 && strstr(js, "\"bt\":false") && strstr(js, "\"max_per_cat\":50"),
+    CHECK(n > 40 && strstr(js, "\"bt\":false") && strstr(js, "\"usb\":true") && strstr(js, "\"max_per_cat\":50"),
           "default json serialization");
 
     crashlog_cfg_t c2;
@@ -37,10 +40,11 @@ static void test_config(void) {
     CHECK(memcmp(&c, &c2, sizeof c) == 0, "round-trip matches");
 
     /* Partial update preserves untouched fields */
-    CHECK(crashlog_cfg_parse("{\"categories\":{\"bt\":true,\"wifi\":false},\"max_per_cat\":120}", &c2, &why),
+    CHECK(crashlog_cfg_parse("{\"categories\":{\"bt\":true,\"wifi\":false,\"usb\":false},\"max_per_cat\":120}", &c2, &why),
           "partial update succeeds");
     CHECK(c2.enabled == true && c2.cat[CRASHLOG_CAT_BT] == true && c2.cat[CRASHLOG_CAT_WIFI] == false
-          && c2.cat[CRASHLOG_CAT_FAULT] == true && c2.max_per_cat == 120 && c2.cooldown_s == 30,
+          && c2.cat[CRASHLOG_CAT_USB] == false && c2.cat[CRASHLOG_CAT_FAULT] == true
+          && c2.max_per_cat == 120 && c2.cooldown_s == 30,
           "partial update preserves other fields");
 
     /* Bounds & type validation leave config untouched on failure */
@@ -162,10 +166,51 @@ static void test_cooldown_and_queue(void) {
           "new record fits after pop");
 }
 
+static void test_usb_category(void) {
+    crashlog_reset_for_test();
+    crashlog_set_usb_snap_for_test(3, 1, 7, 4, 2, 1, 2, 1, 5, 1420u, -2, 0x81u);
+
+    CHECK(crashlog_record_at(CRASHLOG_CAT_USB, "dead_cutoff", "h=257 ep=0x81", 100000, 1797726200LL, false, NULL, 0, 0),
+          "usb event queued by default");
+    /* Second USB event within 30s cooldown is suppressed */
+    CHECK(!crashlog_record_at(CRASHLOG_CAT_USB, "usb_reset", "h=257", 110000, 1797726210LL, false, NULL, 0, 0),
+          "usb event within cooldown suppressed");
+    CHECK(crashlog_stats()->suppressed == 1, "usb suppression counted");
+
+    const crashlog_rec_t *r = crashlog_peek();
+    CHECK(r != NULL && r->cat == CRASHLOG_CAT_USB && (r->flags & CRASHLOG_FLAG_USB),
+          "usb record flagged with CRASHLOG_FLAG_USB");
+    CHECK(r->u.usb.mounts == 3 && r->u.usb.umounts == 1 && r->u.usb.timeouts == 7
+          && r->u.usb.aborts == 4 && r->u.usb.stalls == 2 && r->u.usb.dead_cutoffs == 1
+          && r->u.usb.resets == 2 && r->u.usb.vbus_cycles == 1 && r->u.usb.event_drops == 5
+          && r->u.usb.sof_max_gap_us == 1420u && r->u.usb.last_err_code == -2
+          && r->u.usb.last_err_ep == 0x81u,
+          "usb snapshot fields preserved");
+
+    char usbj[256];
+    size_t n = crashlog_usb_snap_json(r, usbj, sizeof usbj);
+    CHECK(n > 50 && strstr(usbj, "\"mounts\":3") && strstr(usbj, "\"timeouts\":7")
+          && strstr(usbj, "\"dead_cutoffs\":1") && strstr(usbj, "\"resets\":2")
+          && strstr(usbj, "\"sof_max_gap_us\":1420") && strstr(usbj, "\"last_err_code\":-2")
+          && strstr(usbj, "\"last_err_ep\":129"),
+          "usb snapshot json rendering");
+
+    crashlog_on_written(true);
+    CHECK(crashlog_stats()->per_cat[CRASHLOG_CAT_USB] == 1, "usb written per_cat incremented");
+
+    /* After 30s cooldown, next usb event accepted with suppressed_since_last == 1 */
+    CHECK(crashlog_record_at(CRASHLOG_CAT_USB, "timeout_burst", "consec=3", 130000, 0, false, NULL, 0, 0),
+          "usb event after cooldown accepted");
+    r = crashlog_peek();
+    CHECK(r && r->suppressed_since_last == 1, "usb suppressed_since_last carried");
+    crashlog_on_written(true);
+}
+
 int main(void) {
     test_config();
     test_filenames();
     test_cooldown_and_queue();
+    test_usb_category();
     printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

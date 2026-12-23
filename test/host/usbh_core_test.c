@@ -79,6 +79,29 @@ typedef struct {
 static rec_ev_t m_evs[64];
 static int      m_ev_n;
 
+typedef struct {
+    char reason[32];
+    char detail[64];
+} rec_cl_t;
+
+static rec_cl_t m_cls[32];
+static int      m_cl_n;
+
+static void mock_crashlog_hook(const char *reason, const char *detail) {
+    if (m_cl_n >= 32) { return; }
+    rec_cl_t *c = &m_cls[m_cl_n++];
+    snprintf(c->reason, sizeof(c->reason), "%s", reason ? reason : "");
+    snprintf(c->detail, sizeof(c->detail), "%s", detail ? detail : "");
+}
+
+static int count_crashlogs(const char *reason) {
+    int n = 0;
+    for (int i = 0; i < m_cl_n; i++) {
+        if (strcmp(m_cls[i].reason, reason) == 0) { n++; }
+    }
+    return n;
+}
+
 static void mock_sink(void *owner, uint16_t vid, uint16_t pid,
                       const usbh_event_t *ev, const uint8_t *data, size_t data_len) {
     if (m_ev_n >= 64) { return; }
@@ -109,8 +132,11 @@ static void mock_reset(void) {
     m_ctrl_submits = 0;
     memset(m_evs, 0, sizeof(m_evs));
     m_ev_n = 0;
+    memset(m_cls, 0, sizeof(m_cls));
+    m_cl_n = 0;
     usbh_core_init();
     usbh_core_set_event_sink(mock_sink);
+    usbh_core_set_crashlog_hook(mock_crashlog_hook);
 }
 
 bool usbh_ll_open_ep(uint8_t daddr, const uint8_t desc_ep[7]) {
@@ -463,6 +489,116 @@ static void test_over_limit_and_unload_auto_abort(void) {
     CHECK(m_vbus_on, "vbus turns back on automatically after off_ms");
 }
 
+static void test_diagnostics_log_ring_and_crashlogs(void) {
+    mock_reset();
+    int modA = 1;
+    usbh_raw_dev_info_t d = make_composite_dev(1, 0x5FC9, 0x0063, 2, 3);
+    usbh_core_on_mount(&d);
+    uint32_t h = m_evs[0].ev.dev_handle;
+    CHECK(usbh_core_claim_interface(&modA, h, 0) == USBH_OK, "claim itf 0");
+
+    /* Successful TX + RX update per-device and global stats */
+    uint8_t tx[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t rx[64] = {0};
+    CHECK(usbh_core_xfer(&modA, h, 0x01, tx, 8, 500, 10) == USBH_OK, "submit TX");
+    usbh_dev_stats_t ds;
+    CHECK(usbh_core_dev_stats(h, &ds) == USBH_OK && (ds.in_flight_ep_mask & (1u << 1)) != 0,
+          "in_flight_ep_mask reflects OUT EP1");
+    mock_xfer_t *mx = find_pending_xfer(1, 0x01);
+    mx->pending = false;
+    m_now_us += 10000ull;
+    usbh_core_on_xfer_done(mx->token, 1, 0x01, USBH_OK, 8, m_now_us);
+
+    CHECK(usbh_core_xfer(&modA, h, 0x81, rx, 64, 500, 11) == USBH_OK, "submit RX");
+    CHECK(usbh_core_dev_stats(h, &ds) == USBH_OK && (ds.in_flight_ep_mask & (1u << 17)) != 0,
+          "in_flight_ep_mask reflects IN EP1");
+    mx = find_pending_xfer(1, 0x81);
+    mx->pending = false;
+    m_now_us += 10000ull;
+    usbh_core_on_xfer_done(mx->token, 1, 0x81, USBH_OK, 16, m_now_us);
+
+    CHECK(usbh_core_dev_stats(h, &ds) == USBH_OK && ds.tx_ok == 1 && ds.rx_ok == 1 &&
+          ds.in_flight_ep_mask == 0 && ds.has_ok == 1 && ds.last_ok_ms == (uint32_t)(m_now_us / 1000ull),
+          "per-dev ok counters and last_ok_ms updated");
+
+    /* 3 consecutive timeouts trigger timeout_burst crashlog */
+    for (int i = 0; i < 3; i++) {
+        CHECK(usbh_core_xfer(&modA, h, 0x81, rx, 64, 50, (uintptr_t)(20 + i)) == USBH_OK, "submit timeout xfer");
+        m_now_us += 60000ull;
+        usbh_core_poll();
+    }
+    CHECK(usbh_core_dev_stats(h, &ds) == USBH_OK && ds.timeouts == 3 && ds.consecutive_timeouts == 3 &&
+          ds.rx_err == 3 && ds.last_err_code == USBH_ETIMEDOUT && ds.last_err_ep == 0x81,
+          "per-dev timeout stats and consecutive_timeouts tracked");
+    CHECK(count_crashlogs("timeout_burst") == 1, "timeout_burst crashlog fired at 3 consecutive timeouts");
+
+    /* Next OK resets consecutive_timeouts */
+    CHECK(usbh_core_xfer(&modA, h, 0x81, rx, 64, 500, 30) == USBH_OK, "submit recovery xfer");
+    mx = find_pending_xfer(1, 0x81);
+    mx->pending = false;
+    m_now_us += 5000ull;
+    usbh_core_on_xfer_done(mx->token, 1, 0x81, USBH_OK, 4, m_now_us);
+    CHECK(usbh_core_dev_stats(h, &ds) == USBH_OK && ds.consecutive_timeouts == 0,
+          "consecutive_timeouts cleared on OK");
+
+    /* 8 stalls -> dead_cutoff crashlog + stall counters */
+    for (uint32_t k = 0; k < USBH_DEAD_XFER_LIMIT; k++) {
+        CHECK(usbh_core_xfer(&modA, h, 0x81, rx, 64, 500, 40 + k) == USBH_OK, "submit stall xfer");
+        mx = find_pending_xfer(1, 0x81);
+        mx->pending = false;
+        m_now_us += 2000ull;
+        usbh_core_on_xfer_done(mx->token, 1, 0x81, USBH_EPIPE, 0, m_now_us);
+    }
+    CHECK(count_crashlogs("dead_cutoff") == 1, "dead_cutoff crashlog fired");
+    CHECK(usbh_core_dev_stats(h, &ds) == USBH_OK && ds.stalls == USBH_DEAD_XFER_LIMIT && ds.ep_dead == 1,
+          "per-dev stalls and ep_dead tracked");
+
+    /* USB reset and VBUS cycle increment stats & fire crashlogs */
+    CHECK(usbh_core_reset_device(h) == USBH_OK, "reset device");
+    CHECK(usbh_core_vbus_cycle(100) == USBH_OK, "vbus cycle");
+    usbh_core_note_event_drop();
+    CHECK(count_crashlogs("usb_reset") == 1, "usb_reset crashlog fired");
+    CHECK(count_crashlogs("vbus_cycle") == 1, "vbus_cycle crashlog fired");
+
+    /* Over-limit triggers over_limit crashlog */
+    for (int i = 1; i < CONFIG_USBH_MAX_DEVICES; i++) {
+        usbh_raw_dev_info_t extra = make_composite_dev((uint8_t)(i + 1), 0x1111, (uint16_t)i, 0, 0);
+        usbh_core_on_mount(&extra);
+    }
+    usbh_raw_dev_info_t ov = make_composite_dev((uint8_t)(CONFIG_USBH_MAX_DEVICES + 1), 0x9999, 0x0001, 0, 0);
+    usbh_core_on_mount(&ov);
+    CHECK(count_crashlogs("over_limit") == 1, "over_limit crashlog fired");
+
+    usbh_core_stats_t st;
+    usbh_core_stats(&st);
+    CHECK(st.xfer_ok == 3 && st.xfer_err == 3 + USBH_DEAD_XFER_LIMIT &&
+          st.stalls == USBH_DEAD_XFER_LIMIT && st.resets == 1 &&
+          st.vbus_cycles == 1 && st.event_drops == 1 && st.dead_cutoffs == 1 &&
+          st.last_err_code == USBH_ENOMEM,
+          "global usbh_core_stats_t counters accurate");
+
+    /* Verify circular log ring wraparound (> 32 entries) and clear=true */
+    for (int i = 0; i < 40; i++) {
+        m_now_us += 1000ull;
+        usbh_core_vbus_set((i & 1) != 0);
+    }
+    usbh_log_entry_t ring[USBH_LOG_CAP];
+    uint32_t total = 0;
+    size_t cnt = usbh_core_log_read(ring, USBH_LOG_CAP, &total, false);
+    CHECK(cnt == USBH_LOG_CAP && total > USBH_LOG_CAP, "ring wrapped cleanly to USBH_LOG_CAP");
+    bool mono = true;
+    for (size_t i = 1; i < cnt; i++) {
+        if (ring[i].uptime_ms < ring[i - 1].uptime_ms) { mono = false; }
+    }
+    CHECK(mono, "ring entries returned in chronological order");
+    CHECK(ring[cnt - 1].kind == USBH_LOG_VBUS, "newest ring entry is last VBUS event");
+
+    cnt = usbh_core_log_read(ring, USBH_LOG_CAP, &total, true);
+    CHECK(cnt == USBH_LOG_CAP, "read with clear=true returns entries before clearing");
+    cnt = usbh_core_log_read(ring, USBH_LOG_CAP, &total, false);
+    CHECK(cnt == 0, "subsequent read after clear=true returns 0 entries");
+}
+
 int main(void) {
     test_mount_gen_invalidation();
     test_interface_ownership_exclusivity();
@@ -470,6 +606,7 @@ int main(void) {
     test_timeout_abort_and_dead_cutoff();
     test_intr_stream_and_backoff();
     test_over_limit_and_unload_auto_abort();
+    test_diagnostics_log_ring_and_crashlogs();
 
     printf("usbh_core_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

@@ -4,6 +4,7 @@
  */
 #include "usb/usbh_core.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #ifdef USBH_HOST_TEST
@@ -12,6 +13,7 @@
 #endif
 #else
 #include "autoconf.h"
+#include "util/crashlog.h"
 #endif
 
 #ifndef CONFIG_USBH_MAX_DEVICES
@@ -47,6 +49,20 @@ typedef struct {
 
     uint32_t consec_fail;
     bool     ep_dead;
+
+    /* Per-device diagnostic stats */
+    uint32_t tx_ok;
+    uint32_t tx_err;
+    uint32_t rx_ok;
+    uint32_t rx_err;
+    uint32_t timeouts;
+    uint32_t stalls;
+    uint32_t consecutive_timeouts;
+    uint32_t last_ok_ms;
+    uint32_t last_err_ms;
+    int8_t   last_err_code;
+    uint8_t  last_err_ep;
+    uint8_t  has_ok;
 } dev_slot_t;
 
 /* ---- Serialized global EP0 control queue ------------------------------- */
@@ -135,8 +151,82 @@ static stream_slot_t s_streams[USBH_MAX_STREAMS];
 static usbh_event_sink_fn s_sink;
 static usbh_core_stats_t  s_stats;
 
+static usbh_log_entry_t   s_log[USBH_LOG_CAP];
+static uint32_t           s_log_seq;
+static uint8_t            s_log_count;
+#ifdef USBH_HOST_TEST
+static usbh_crashlog_hook_fn s_crashlog_hook;
+#endif
+
+_Static_assert(sizeof(s_log) <= 1024u, "USB debug ring must stay <= 1 KB");
+
 static bool     s_vbus_cycle_pending;
 static uint64_t s_vbus_on_at_us;
+
+/* ---- Diagnostics & debug ring helpers ---------------------------------- */
+
+static uint32_t us_to_ms(uint64_t us) {
+    return (uint32_t)(us / 1000ull);
+}
+
+static void usbh_log_push(uint8_t kind, uint32_t handle, uint8_t ep,
+                          int8_t status, uint32_t actual_len, uintptr_t tag,
+                          uint64_t now_us) {
+    usbh_log_entry_t *e = &s_log[s_log_seq % USBH_LOG_CAP];
+    e->uptime_ms  = us_to_ms(now_us);
+    e->handle     = handle;
+    e->actual_len = (uint16_t)(actual_len > 0xFFFFu ? 0xFFFFu : actual_len);
+    e->tag_lo     = (uint16_t)(tag & 0xFFFFu);
+    e->kind       = kind;
+    e->ep         = ep;
+    e->status     = status;
+    e->_pad       = 0;
+    s_log_seq++;
+    if (s_log_count < USBH_LOG_CAP) {
+        s_log_count++;
+    }
+}
+
+static void note_err(dev_slot_t *d, uint32_t handle, uint8_t ep,
+                     int8_t status, uint64_t now_us) {
+    uint32_t ms = us_to_ms(now_us);
+    s_stats.last_err_code   = status;
+    s_stats.last_err_handle = handle;
+    s_stats.last_err_ep     = ep;
+    s_stats.last_err_ms     = ms;
+    if (d) {
+        d->last_err_code = status;
+        d->last_err_ep   = ep;
+        d->last_err_ms   = ms;
+    }
+}
+
+static void usbh_crashlog(const char *reason, const char *detail) {
+#ifdef USBH_HOST_TEST
+    if (s_crashlog_hook) {
+        s_crashlog_hook(reason, detail);
+    }
+#else
+    (void)crashlog_record(CRASHLOG_CAT_USB, reason, detail);
+#endif
+}
+
+const char *usbh_log_kind_name(uint8_t kind) {
+    switch (kind) {
+        case USBH_LOG_ATTACH:      return "ATTACH";
+        case USBH_LOG_DETACH:      return "DETACH";
+        case USBH_LOG_OVER_LIMIT:  return "OVER_LIMIT";
+        case USBH_LOG_TIMEOUT:     return "TIMEOUT";
+        case USBH_LOG_ABORT:       return "ABORT";
+        case USBH_LOG_STALL:       return "STALL";
+        case USBH_LOG_XFER_ERR:    return "XFER_ERR";
+        case USBH_LOG_CTRL_ERR:    return "CTRL_ERR";
+        case USBH_LOG_RESET:       return "RESET";
+        case USBH_LOG_VBUS:        return "VBUS";
+        case USBH_LOG_DEAD_CUTOFF: return "DEAD_CUTOFF";
+        default:                   return "NONE";
+    }
+}
 
 /* ---- Helpers ----------------------------------------------------------- */
 
@@ -265,7 +355,7 @@ static size_t decode_utf16le_to_utf8(const uint8_t *raw, size_t raw_len,
 
 /* ---- Abort / teardown helpers ------------------------------------------ */
 
-static void abort_xfer_slot(xfer_slot_t *x, int8_t notify_status, bool notify) {
+static void abort_xfer_slot(xfer_slot_t *x, int8_t notify_status, bool notify, bool log_abort) {
     uint8_t daddr = x->daddr;
     uint8_t ep_addr = x->ep_addr;
     void *owner = x->owner;
@@ -274,17 +364,21 @@ static void abort_xfer_slot(xfer_slot_t *x, int8_t notify_status, bool notify) {
     dev_slot_t *d = dev_by_handle(dh);
     uint16_t vid = d ? d->info.vid : 0;
     uint16_t pid = d ? d->info.pid : 0;
+    uint64_t now = usbh_ll_now_us();
 
     x->gen++;
     x->user_buf = NULL;
     x->aborting = true;
-    x->abort_at_us = usbh_ll_now_us();
+    x->abort_at_us = now;
     s_stats.aborts++;
+    if (log_abort) {
+        usbh_log_push(USBH_LOG_ABORT, dh, ep_addr, notify_status, 0, tag, now);
+    }
     (void)usbh_ll_abort_xfer(daddr, ep_addr);
 
     if (notify) {
         emit_ev(owner, vid, pid, USBH_EV_XFER_DONE, dh, ep_addr,
-                notify_status, tag, 0, usbh_ll_now_us(), NULL, 0);
+                notify_status, tag, 0, now, NULL, 0);
     }
 }
 
@@ -292,14 +386,18 @@ static void stop_stream_slot(stream_slot_t *st, bool abort_hw) {
     uint8_t daddr = st->daddr;
     uint8_t ep_in = st->ep_in;
     bool was_inflight = st->inflight;
+    uint32_t dh = st->dev_handle;
+    uintptr_t tag = st->tag;
     st->active = false;
     st->need_arm = false;
     st->inflight = false;
     st->gen++;
     if (abort_hw && was_inflight) {
+        uint64_t now = usbh_ll_now_us();
         st->aborting = true;
-        st->abort_at_us = usbh_ll_now_us();
+        st->abort_at_us = now;
         s_stats.aborts++;
+        usbh_log_push(USBH_LOG_ABORT, dh, ep_in, USBH_ECANCEL, 0, tag, now);
         (void)usbh_ll_abort_xfer(daddr, ep_in);
     } else {
         st->aborting = false;
@@ -313,7 +411,7 @@ static void abort_matching_for_itf(dev_slot_t *d, uint8_t itf_num, bool notify) 
         uint8_t epn = x->ep_addr & 0x0Fu;
         uint8_t epd = (x->ep_addr & 0x80u) ? 1u : 0u;
         if (d->ep_itf[epn][epd] == itf_num) {
-            abort_xfer_slot(x, USBH_ECANCEL, notify);
+            abort_xfer_slot(x, USBH_ECANCEL, notify, true);
         }
     }
     for (uint32_t i = 0; i < USBH_MAX_STREAMS; i++) {
@@ -409,8 +507,22 @@ static void ctrl_pump(uint64_t now) {
             s_ctrl_active = false;
             s_stats.timeouts++;
             s_stats.aborts++;
+            s_stats.ctrl_err++;
             (void)usbh_ll_abort_xfer(cur.daddr, 0);
             dev_slot_t *d = dev_by_handle(cur.dev_handle);
+            note_err(d, cur.dev_handle, 0, USBH_ETIMEDOUT, now);
+            usbh_log_push(USBH_LOG_TIMEOUT, cur.dev_handle, 0, USBH_ETIMEDOUT, 0, cur.tag, now);
+            if (d) {
+                d->timeouts++;
+                d->consecutive_timeouts++;
+                if (d->consecutive_timeouts >= 3u) {
+                    char det[64];
+                    snprintf(det, sizeof(det), "h=%lu ep=0x00 consec=%lu vid=%04x pid=%04x",
+                             (unsigned long)cur.dev_handle, (unsigned long)d->consecutive_timeouts,
+                             (unsigned)d->info.vid, (unsigned)d->info.pid);
+                    usbh_crashlog("timeout_burst", det);
+                }
+            }
             uint8_t kind = (cur.op == CTRL_OP_RAW) ? USBH_EV_XFER_DONE : USBH_EV_CTRL_DONE;
             emit_ev(cur.owner, d ? d->info.vid : 0, d ? d->info.pid : 0,
                     kind, cur.dev_handle, 0, USBH_ETIMEDOUT, cur.tag, 0, now, NULL, 0);
@@ -476,6 +588,9 @@ void usbh_core_init(void) {
     memset(s_xfers, 0, sizeof(s_xfers));
     memset(s_streams, 0, sizeof(s_streams));
     memset(&s_stats, 0, sizeof(s_stats));
+    memset(s_log, 0, sizeof(s_log));
+    s_log_seq = 0;
+    s_log_count = 0;
     s_next_mount_gen = 1;
     s_ctrl_head = s_ctrl_tail = s_ctrl_count = 0;
     s_ctrl_active = false;
@@ -512,8 +627,26 @@ void usbh_core_poll(void) {
             continue;
         }
         if (x->deadline_us != 0 && now >= x->deadline_us) {
+            dev_slot_t *d = dev_by_handle(x->dev_handle);
+            bool is_in = (x->ep_addr & 0x80u) != 0;
             s_stats.timeouts++;
-            abort_xfer_slot(x, USBH_ETIMEDOUT, true);
+            s_stats.xfer_err++;
+            note_err(d, x->dev_handle, x->ep_addr, USBH_ETIMEDOUT, now);
+            usbh_log_push(USBH_LOG_TIMEOUT, x->dev_handle, x->ep_addr, USBH_ETIMEDOUT, 0, x->tag, now);
+            if (d) {
+                d->timeouts++;
+                d->consecutive_timeouts++;
+                if (is_in) { d->rx_err++; } else { d->tx_err++; }
+                if (d->consecutive_timeouts >= 3u) {
+                    char det[64];
+                    snprintf(det, sizeof(det), "h=%lu ep=0x%02x consec=%lu vid=%04x pid=%04x",
+                             (unsigned long)x->dev_handle, (unsigned)x->ep_addr,
+                             (unsigned long)d->consecutive_timeouts,
+                             (unsigned)d->info.vid, (unsigned)d->info.pid);
+                    usbh_crashlog("timeout_burst", det);
+                }
+            }
+            abort_xfer_slot(x, USBH_ETIMEDOUT, true, false);
         }
     }
 
@@ -570,9 +703,19 @@ void usbh_core_on_mount(const usbh_raw_dev_info_t *info) {
         if (!s_devs[i].used) { slot = &s_devs[i]; break; }
     }
     if (!slot) {
+        uint64_t now = usbh_ll_now_us();
         s_stats.over_limit++;
+        note_err(NULL, 0, 0, USBH_ENOMEM, now);
+        usbh_log_push(USBH_LOG_OVER_LIMIT, 0, 0, USBH_ENOMEM, info->vid, info->pid, now);
+        {
+            char det[64];
+            snprintf(det, sizeof(det), "vid=%04x pid=%04x daddr=%u max=%u",
+                     (unsigned)info->vid, (unsigned)info->pid,
+                     (unsigned)info->daddr, (unsigned)CONFIG_USBH_MAX_DEVICES);
+            usbh_crashlog("over_limit", det);
+        }
         emit_ev(NULL, info->vid, info->pid, USBH_EV_OVER_LIMIT, 0, 0,
-                USBH_ENOMEM, 0, 0, usbh_ll_now_us(), NULL, 0);
+                USBH_ENOMEM, 0, 0, now, NULL, 0);
         return;
     }
 
@@ -609,9 +752,11 @@ void usbh_core_on_mount(const usbh_raw_dev_info_t *info) {
         memcpy(slot->cfg_desc, info->cfg_desc, clen);
     }
 
+    uint64_t now = usbh_ll_now_us();
     s_stats.mounts++;
+    usbh_log_push(USBH_LOG_ATTACH, slot->handle, 0, USBH_OK, slot->info.vid, slot->info.pid, now);
     emit_ev(NULL, slot->info.vid, slot->info.pid, USBH_EV_ATTACH,
-            slot->handle, 0, USBH_OK, 0, 0, usbh_ll_now_us(), NULL, 0);
+            slot->handle, 0, USBH_OK, 0, 0, now, NULL, 0);
 }
 
 void usbh_core_on_umount(uint8_t daddr) {
@@ -627,9 +772,11 @@ void usbh_core_on_umount(uint8_t daddr) {
     d->daddr = 0;
     d->handle = 0;
 
+    uint64_t now = usbh_ll_now_us();
     s_stats.umounts++;
+    usbh_log_push(USBH_LOG_DETACH, dh, 0, USBH_ENODEV, vid, pid, now);
     emit_ev(NULL, vid, pid, USBH_EV_DETACH, dh, 0, USBH_ENODEV, 0, 0,
-            usbh_ll_now_us(), NULL, 0);
+            now, NULL, 0);
 }
 
 void usbh_core_on_abort_done(uint8_t daddr, uint8_t ep_addr) {
@@ -666,6 +813,18 @@ void usbh_core_on_xfer_done(uintptr_t token, uint8_t daddr, uint8_t ep_addr,
             return;
         }
         if (status != USBH_OK || actual_len == 0) {
+            if (status != USBH_OK) {
+                s_stats.xfer_err++;
+                d->rx_err++;
+                note_err(d, st->dev_handle, st->ep_in, status, timestamp_us);
+                if (status == USBH_EPIPE) {
+                    s_stats.stalls++;
+                    d->stalls++;
+                    usbh_log_push(USBH_LOG_STALL, st->dev_handle, st->ep_in, status, 0, st->tag, timestamp_us);
+                } else {
+                    usbh_log_push(USBH_LOG_XFER_ERR, st->dev_handle, st->ep_in, status, 0, st->tag, timestamp_us);
+                }
+            }
             if (++st->consec_dead >= USBH_DEAD_XFER_LIMIT) {
                 st->backoff_until_us = timestamp_us + USBH_INTR_BACKOFF_US;
                 return;
@@ -676,6 +835,11 @@ void usbh_core_on_xfer_done(uintptr_t token, uint8_t daddr, uint8_t ep_addr,
         st->consec_dead = 0;
         st->backoff_until_us = 0;
         st->need_arm = true;
+        s_stats.xfer_ok++;
+        d->rx_ok++;
+        d->consecutive_timeouts = 0;
+        d->last_ok_ms = us_to_ms(timestamp_us);
+        d->has_ok = 1;
         uint32_t copy_len = actual_len > st->max_len ? st->max_len : actual_len;
         emit_ev(st->owner, d->info.vid, d->info.pid, USBH_EV_XFER_DONE,
                 st->dev_handle, st->ep_in, USBH_OK, st->tag, copy_len,
@@ -702,13 +866,41 @@ void usbh_core_on_xfer_done(uintptr_t token, uint8_t daddr, uint8_t ep_addr,
         }
     }
 
-    if (d) {
-        if (status == USBH_OK) {
+    if (status == USBH_OK) {
+        s_stats.xfer_ok++;
+        if (d) {
+            if (is_in) { d->rx_ok++; } else { d->tx_ok++; }
             d->consec_fail = 0;
-        } else if (status == USBH_EIO || status == USBH_EPIPE) {
+            d->consecutive_timeouts = 0;
+            d->last_ok_ms = us_to_ms(timestamp_us);
+            d->has_ok = 1;
+        }
+    } else {
+        s_stats.xfer_err++;
+        note_err(d, dh, ep_addr, status, timestamp_us);
+        if (d) {
+            if (is_in) { d->rx_err++; } else { d->tx_err++; }
+        }
+        if (status == USBH_EPIPE) {
+            s_stats.stalls++;
+            if (d) { d->stalls++; }
+            usbh_log_push(USBH_LOG_STALL, dh, ep_addr, status, 0, tag, timestamp_us);
+        } else {
+            usbh_log_push(USBH_LOG_XFER_ERR, dh, ep_addr, status, 0, tag, timestamp_us);
+        }
+        if (d && (status == USBH_EIO || status == USBH_EPIPE)) {
             if (++d->consec_fail >= USBH_DEAD_XFER_LIMIT && !d->ep_dead) {
                 d->ep_dead = true;
                 s_stats.dead_cutoffs++;
+                usbh_log_push(USBH_LOG_DEAD_CUTOFF, dh, ep_addr, status, d->consec_fail, tag, timestamp_us);
+                {
+                    char det[64];
+                    snprintf(det, sizeof(det), "h=%lu ep=0x%02x st=%d fails=%lu vid=%04x pid=%04x",
+                             (unsigned long)dh, (unsigned)ep_addr, (int)status,
+                             (unsigned long)d->consec_fail,
+                             (unsigned)d->info.vid, (unsigned)d->info.pid);
+                    usbh_crashlog("dead_cutoff", det);
+                }
             }
         }
     }
@@ -744,8 +936,24 @@ void usbh_core_on_ctrl_done(uintptr_t token, uint8_t daddr,
         uint8_t utf8[USBH_CTRL_BUF_MAX];
         size_t ulen = 0;
         if (status == USBH_OK) {
+            s_stats.ctrl_ok++;
+            if (d) {
+                d->consecutive_timeouts = 0;
+                d->last_ok_ms = us_to_ms(timestamp_us);
+                d->has_ok = 1;
+            }
             size_t cl = actual_len > sizeof(s_ctrl_buf) ? sizeof(s_ctrl_buf) : actual_len;
             ulen = decode_utf16le_to_utf8(s_ctrl_buf, cl, utf8, sizeof(utf8));
+        } else {
+            s_stats.ctrl_err++;
+            note_err(d, cur.dev_handle, 0, status, timestamp_us);
+            if (status == USBH_EPIPE) {
+                s_stats.stalls++;
+                if (d) { d->stalls++; }
+                usbh_log_push(USBH_LOG_STALL, cur.dev_handle, 0, status, 0, cur.tag, timestamp_us);
+            } else {
+                usbh_log_push(USBH_LOG_CTRL_ERR, cur.dev_handle, 0, status, 0, cur.tag, timestamp_us);
+            }
         }
         emit_ev(cur.owner, vid, pid, USBH_EV_CTRL_DONE, cur.dev_handle, 0,
                 status, cur.tag, (uint32_t)ulen, timestamp_us,
@@ -761,15 +969,49 @@ void usbh_core_on_ctrl_done(uintptr_t token, uint8_t daddr,
                 status = USBH_EIO;
             }
         }
+        if (status == USBH_OK) {
+            s_stats.ctrl_ok++;
+            if (d) {
+                d->consecutive_timeouts = 0;
+                d->last_ok_ms = us_to_ms(timestamp_us);
+                d->has_ok = 1;
+            }
+        } else {
+            s_stats.ctrl_err++;
+            note_err(d, cur.dev_handle, 0, status, timestamp_us);
+            if (status == USBH_EPIPE) {
+                s_stats.stalls++;
+                if (d) { d->stalls++; }
+                usbh_log_push(USBH_LOG_STALL, cur.dev_handle, 0, status, 0, cur.tag, timestamp_us);
+            } else {
+                usbh_log_push(USBH_LOG_CTRL_ERR, cur.dev_handle, 0, status, 0, cur.tag, timestamp_us);
+            }
+        }
         emit_ev(cur.owner, vid, pid, USBH_EV_CTRL_DONE, cur.dev_handle, 0,
                 status, cur.tag, 0, timestamp_us, NULL, 0);
         return;
     }
 
     if (cur.op == CTRL_OP_CLEAR_HALT) {
-        if (status == USBH_OK && d) {
-            d->consec_fail = 0;
-            d->ep_dead = false;
+        if (status == USBH_OK) {
+            s_stats.ctrl_ok++;
+            if (d) {
+                d->consec_fail = 0;
+                d->ep_dead = false;
+                d->consecutive_timeouts = 0;
+                d->last_ok_ms = us_to_ms(timestamp_us);
+                d->has_ok = 1;
+            }
+        } else {
+            s_stats.ctrl_err++;
+            note_err(d, cur.dev_handle, cur.ep_addr, status, timestamp_us);
+            if (status == USBH_EPIPE) {
+                s_stats.stalls++;
+                if (d) { d->stalls++; }
+                usbh_log_push(USBH_LOG_STALL, cur.dev_handle, cur.ep_addr, status, 0, cur.tag, timestamp_us);
+            } else {
+                usbh_log_push(USBH_LOG_CTRL_ERR, cur.dev_handle, cur.ep_addr, status, 0, cur.tag, timestamp_us);
+            }
         }
         emit_ev(cur.owner, vid, pid, USBH_EV_CTRL_DONE, cur.dev_handle, cur.ep_addr,
                 status, cur.tag, 0, timestamp_us, NULL, 0);
@@ -777,6 +1019,24 @@ void usbh_core_on_ctrl_done(uintptr_t token, uint8_t daddr,
     }
 
     /* CTRL_OP_RAW -> completes with USBH_EV_XFER_DONE */
+    if (status == USBH_OK) {
+        s_stats.ctrl_ok++;
+        if (d) {
+            d->consecutive_timeouts = 0;
+            d->last_ok_ms = us_to_ms(timestamp_us);
+            d->has_ok = 1;
+        }
+    } else {
+        s_stats.ctrl_err++;
+        note_err(d, cur.dev_handle, 0, status, timestamp_us);
+        if (status == USBH_EPIPE) {
+            s_stats.stalls++;
+            if (d) { d->stalls++; }
+            usbh_log_push(USBH_LOG_STALL, cur.dev_handle, 0, status, 0, cur.tag, timestamp_us);
+        } else {
+            usbh_log_push(USBH_LOG_CTRL_ERR, cur.dev_handle, 0, status, 0, cur.tag, timestamp_us);
+        }
+    }
     size_t dlen = (status == USBH_OK && cur.dir_in) ?
                   (actual_len > sizeof(s_ctrl_buf) ? sizeof(s_ctrl_buf) : actual_len) : 0;
     emit_ev(cur.owner, vid, pid, USBH_EV_XFER_DONE, cur.dev_handle, 0,
@@ -831,21 +1091,44 @@ int usbh_core_reset_device(uint32_t dev_handle) {
     uint8_t daddr = d->daddr;
     uint8_t hub_addr = d->info.hub_addr;
     uint8_t hub_port = d->info.hub_port;
-    return usbh_ll_reset_device(daddr, hub_addr, hub_port) ? USBH_OK : USBH_EIO;
+    uint64_t now = usbh_ll_now_us();
+    int rc = usbh_ll_reset_device(daddr, hub_addr, hub_port) ? USBH_OK : USBH_EIO;
+    s_stats.resets++;
+    usbh_log_push(USBH_LOG_RESET, dev_handle, 0, (int8_t)rc,
+                  (uint32_t)(((uint32_t)hub_addr << 8) | hub_port),
+                  (uintptr_t)d->info.vid, now);
+    {
+        char det[64];
+        snprintf(det, sizeof(det), "h=%lu vid=%04x pid=%04x hub=%u.%u rc=%d",
+                 (unsigned long)dev_handle, (unsigned)d->info.vid, (unsigned)d->info.pid,
+                 (unsigned)hub_addr, (unsigned)hub_port, rc);
+        usbh_crashlog("usb_reset", det);
+    }
+    return rc;
 }
 
 int usbh_core_vbus_set(bool on) {
     if (!usbh_ll_vbus_has_ctrl()) { return USBH_EINVAL; }
     s_vbus_cycle_pending = false;
-    return usbh_ll_vbus_set(on) == 0 ? USBH_OK : USBH_EIO;
+    int rc = usbh_ll_vbus_set(on) == 0 ? USBH_OK : USBH_EIO;
+    usbh_log_push(USBH_LOG_VBUS, 0, 0, (int8_t)rc, on ? 1u : 0u, 0, usbh_ll_now_us());
+    return rc;
 }
 
 int usbh_core_vbus_cycle(uint32_t off_ms) {
     if (!usbh_ll_vbus_has_ctrl()) { return USBH_EINVAL; }
     if (off_ms == 0 || off_ms > 30000u) { return USBH_EINVAL; }
     if (usbh_ll_vbus_set(false) != 0) { return USBH_EIO; }
+    uint64_t now = usbh_ll_now_us();
     s_vbus_cycle_pending = true;
-    s_vbus_on_at_us = usbh_ll_now_us() + (uint64_t)off_ms * 1000ull;
+    s_vbus_on_at_us = now + (uint64_t)off_ms * 1000ull;
+    s_stats.vbus_cycles++;
+    usbh_log_push(USBH_LOG_VBUS, 0, 0, USBH_OK, off_ms, 1u, now);
+    {
+        char det[48];
+        snprintf(det, sizeof(det), "off_ms=%lu", (unsigned long)off_ms);
+        usbh_crashlog("vbus_cycle", det);
+    }
     return USBH_OK;
 }
 
@@ -1123,7 +1406,7 @@ int usbh_core_cancel(void *owner, uint32_t dev_handle, uint8_t ep_addr, uintptr_
         }
         if (ep_addr != 0 && x->ep_addr != ep_addr) { continue; }
         if (tag != 0 && x->tag != tag) { continue; }
-        abort_xfer_slot(x, USBH_ECANCEL, true);
+        abort_xfer_slot(x, USBH_ECANCEL, true, true);
         cancelled++;
     }
     if (ep_addr == 0) {
@@ -1154,7 +1437,7 @@ void usbh_core_release_owner(void *owner) {
     for (uint32_t i = 0; i < USBH_XFER_SLOTS; i++) {
         xfer_slot_t *x = &s_xfers[i];
         if (x->used && !x->aborting && x->owner == owner) {
-            abort_xfer_slot(x, USBH_ECANCEL, false);
+            abort_xfer_slot(x, USBH_ECANCEL, false, true);
         }
     }
 
@@ -1204,3 +1487,71 @@ void usbh_core_release_owner(void *owner) {
 void usbh_core_stats(usbh_core_stats_t *out) {
     if (out) { *out = s_stats; }
 }
+
+void usbh_core_note_event_drop(void) {
+    s_stats.event_drops++;
+}
+
+int usbh_core_dev_stats(uint32_t dev_handle, usbh_dev_stats_t *out) {
+    if (!out) { return USBH_EINVAL; }
+    dev_slot_t *d = dev_by_handle(dev_handle);
+    if (!d) { return USBH_ENODEV; }
+    memset(out, 0, sizeof(*out));
+    out->tx_ok                = d->tx_ok;
+    out->tx_err               = d->tx_err;
+    out->rx_ok                = d->rx_ok;
+    out->rx_err               = d->rx_err;
+    out->timeouts             = d->timeouts;
+    out->stalls               = d->stalls;
+    out->consecutive_timeouts = d->consecutive_timeouts;
+    out->last_ok_ms           = d->last_ok_ms;
+    out->last_err_ms          = d->last_err_ms;
+    out->last_err_code        = d->last_err_code;
+    out->last_err_ep          = d->last_err_ep;
+    out->ep_dead              = d->ep_dead ? 1u : 0u;
+    out->has_ok               = d->has_ok;
+
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < USBH_XFER_SLOTS; i++) {
+        if (s_xfers[i].used && !s_xfers[i].aborting && s_xfers[i].dev_handle == dev_handle) {
+            uint8_t epn = s_xfers[i].ep_addr & 0x0Fu;
+            uint8_t shift = (s_xfers[i].ep_addr & 0x80u) ? (uint8_t)(epn + 16u) : epn;
+            mask |= (1u << shift);
+        }
+    }
+    for (uint32_t i = 0; i < USBH_MAX_STREAMS; i++) {
+        if (s_streams[i].active && s_streams[i].inflight && s_streams[i].dev_handle == dev_handle) {
+            uint8_t epn = s_streams[i].ep_in & 0x0Fu;
+            mask |= (1u << (epn + 16u));
+        }
+    }
+    if (s_ctrl_active && s_ctrl_cur.dev_handle == dev_handle) {
+        mask |= 1u;
+    }
+    out->in_flight_ep_mask = mask;
+    return USBH_OK;
+}
+
+size_t usbh_core_log_read(usbh_log_entry_t *out, size_t max_n,
+                          uint32_t *total_seq, bool clear) {
+    if (total_seq) { *total_seq = s_log_seq; }
+    size_t cnt = s_log_count;
+    if (cnt > max_n) { cnt = max_n; }
+    if (out && cnt > 0) {
+        /* Read oldest-to-newest (most recent `cnt` entries if max_n < s_log_count). */
+        uint32_t start = s_log_seq - (uint32_t)cnt;
+        for (size_t i = 0; i < cnt; i++) {
+            out[i] = s_log[(start + (uint32_t)i) % USBH_LOG_CAP];
+        }
+    }
+    if (clear) {
+        s_log_count = 0;
+    }
+    return cnt;
+}
+
+#ifdef USBH_HOST_TEST
+void usbh_core_set_crashlog_hook(usbh_crashlog_hook_fn fn) {
+    s_crashlog_hook = fn;
+}
+#endif
