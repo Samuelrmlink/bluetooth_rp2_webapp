@@ -1084,8 +1084,12 @@ static void pump_mock_usb_once(void) {
     }
 
     if (ptype == KM_PKT_ENABLE_PD) {
-        if (m_km_fail_enable_pd != 0) {
-            if (m_km_fail_enable_pd > 0) { m_km_fail_enable_pd--; }
+        uint8_t pt_u = 0, tid_u = 0;
+        uint16_t attr_u = 0;
+        int res_u = 0;
+        km_ctrl_unpack(m_km_last_out_pkt, &pt_u, &tid_u, &attr_u, &res_u);
+        if (attr_u != 1u || m_km_fail_enable_pd != 0) {
+            if (attr_u == 1u && m_km_fail_enable_pd > 0) { m_km_fail_enable_pd--; }
             resp[0] = KM_PKT_REJECTED;
             resp[1] = tid;
             ev.status = PEX_USB_OK;

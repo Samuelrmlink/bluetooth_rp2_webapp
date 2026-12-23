@@ -1575,16 +1575,43 @@ static void dev_start_op(km003c_dev_t *d) {
             } else {
                 d->op_step = 2u;
                 d->txn_for_op = 1;
-                dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 0u, 1);
+                /* KM003C firmware requires attr=1 on ENABLE_PD (0x10); attr=0 is rejected. */
+                dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 1u, 1);
             }
         } else if (d->op_step == 1u) {
             d->op_step = 2u;
             d->txn_for_op = 1;
-            dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 0u, 1);
+            dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 1u, 1);
         } else if (d->op_step == 3u) {
-            d->op_step = 1u;
+            /* Firmware rejects a second ENABLE_PD if its PD flag is already set:
+             * send DISABLE_PD(0) -> (CONNECT when idle / re-auth) -> ENABLE_PD(1). */
+            d->op_step = 4u;
             d->txn_for_op = 1;
-            dev_start_txn_auth(d);
+            dev_start_txn_ctrl(d, KM_PKT_DISABLE_PD, 0u, 1);
+        } else if (d->op_step == 4u) {
+            if (!d->streaming) {
+                d->op_step = 5u;
+                d->txn_for_op = 1;
+                dev_start_txn_ctrl(d, KM_PKT_CONNECT, 0u, 1);
+            } else if (d->have_hwid) {
+                d->op_step = 1u;
+                d->txn_for_op = 1;
+                dev_start_txn_auth(d);
+            } else {
+                d->op_step = 2u;
+                d->txn_for_op = 1;
+                dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 1u, 1);
+            }
+        } else if (d->op_step == 5u) {
+            if (d->have_hwid) {
+                d->op_step = 1u;
+                d->txn_for_op = 1;
+                dev_start_txn_auth(d);
+            } else {
+                d->op_step = 2u;
+                d->txn_for_op = 1;
+                dev_start_txn_ctrl(d, KM_PKT_ENABLE_PD, 1u, 1);
+            }
         }
         break;
 
@@ -1734,7 +1761,12 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
                 dev_on_pd_failed(d, now_us, "pd auth failed");
                 return;
             }
-            dev_start_op(d); /* now sends KM_PKT_ENABLE_PD */
+            dev_start_op(d); /* now sends KM_PKT_ENABLE_PD(1) */
+            return;
+        }
+        if (d->op_step == 4u || d->op_step == 5u) {
+            /* Proceed regardless of DISABLE_PD / CONNECT reply */
+            dev_start_op(d);
             return;
         }
         if (prev_ok) {
@@ -1749,10 +1781,10 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
             km003c_notify_state(d);
             return;
         }
-        if (d->op_retries == 0u && d->have_hwid && pkt && pkt->type == KM_PKT_REJECTED) {
+        if (d->op_retries == 0u && pkt && pkt->type == KM_PKT_REJECTED) {
             d->op_retries = 1u;
             d->op_step = 3u;
-            dev_start_op(d); /* re-auth then retry ENABLE_PD */
+            dev_start_op(d); /* DISABLE_PD(0) -> CONNECT/re-auth -> ENABLE_PD(1) */
             return;
         }
         dev_on_pd_failed(d, now_us, "enable pd failed");
