@@ -2,7 +2,12 @@
 
 #include <string.h>
 
+_Static_assert(sizeof(mrol_file_hdr_t) == 64u, "mrol_file_hdr_t must be 64 bytes");
+
 /* ---- Little-endian & string helpers (freestanding, no libc stdio) -------- */
+static uint16_t rd_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
 static uint32_t rd_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -109,6 +114,129 @@ void meter_log_unpack_sample(const uint8_t *src, uint8_t n_channels, meter_sampl
     for (uint8_t c = 0; c < n_channels; c++) {
         out->values[c] = (int32_t)rd_u32(src + 12u + (size_t)c * 4u);
     }
+}
+
+/* ---- Multi-rate LOD rollup metadata & pack/unpack helpers ---------------- */
+static uint8_t mrol_minmax_ch(uint8_t n_ch) {
+    return (n_ch >= MROL_MINMAX_CH) ? MROL_MINMAX_CH : n_ch;
+}
+
+static uint32_t mrol_tier_flush_ms(uint8_t ti) {
+    static const uint32_t k_flush_ms[MLOG_NUM_ROLLUPS] = {
+        15000u,  /* t100ms */
+        30000u,  /* t1s    */
+        60000u,  /* t10s   */
+        300000u, /* t1m    */
+    };
+    return (ti < MLOG_NUM_ROLLUPS) ? k_flush_ms[ti] : 60000u;
+}
+
+const char *meter_log_tier_name(uint8_t tier_id) {
+    switch (tier_id) {
+    case MLOG_TIER_RAW:   return "raw";
+    case MLOG_TIER_100MS: return "t100ms";
+    case MLOG_TIER_1S:    return "t1s";
+    case MLOG_TIER_10S:   return "t10s";
+    case MLOG_TIER_1M:    return "t1m";
+    default:              return "raw";
+    }
+}
+
+const char *meter_log_tier_ext(uint8_t tier_id) {
+    switch (tier_id) {
+    case MLOG_TIER_RAW:   return ".mlog";
+    case MLOG_TIER_100MS: return ".m100ms";
+    case MLOG_TIER_1S:    return ".m1s";
+    case MLOG_TIER_10S:   return ".m10s";
+    case MLOG_TIER_1M:    return ".m1m";
+    default:              return ".mlog";
+    }
+}
+
+uint32_t meter_log_tier_bucket_us(uint8_t tier_id) {
+    switch (tier_id) {
+    case MLOG_TIER_100MS: return 100000u;
+    case MLOG_TIER_1S:    return 1000000u;
+    case MLOG_TIER_10S:   return 10000000u;
+    case MLOG_TIER_1M:    return 60000000u;
+    default:              return 0u;
+    }
+}
+
+uint8_t meter_log_tier_from_name(const char *name) {
+    if (!name || !name[0] || strcmp(name, "raw") == 0) { return MLOG_TIER_RAW; }
+    if (strcmp(name, "auto") == 0)   { return MLOG_TIER_AUTO; }
+    if (strcmp(name, "t100ms") == 0) { return MLOG_TIER_100MS; }
+    if (strcmp(name, "t1s") == 0)    { return MLOG_TIER_1S; }
+    if (strcmp(name, "t10s") == 0)   { return MLOG_TIER_10S; }
+    if (strcmp(name, "t1m") == 0)    { return MLOG_TIER_1M; }
+    return MLOG_TIER_INVALID;
+}
+
+size_t meter_log_mrol_rec_size(uint8_t n_channels, uint8_t minmax_ch) {
+    if (n_channels > METER_MAX_CHANNELS) { n_channels = METER_MAX_CHANNELS; }
+    if (minmax_ch > MROL_MINMAX_CH) { minmax_ch = MROL_MINMAX_CH; }
+    return 8u + 4u * (size_t)n_channels + 8u * (size_t)minmax_ch;
+}
+
+size_t meter_log_pack_mrol(uint8_t *dst, const mrol_record_t *r,
+                           uint8_t n_ch, uint8_t minmax_ch) {
+    if (n_ch > METER_MAX_CHANNELS) { n_ch = METER_MAX_CHANNELS; }
+    if (minmax_ch > MROL_MINMAX_CH) { minmax_ch = MROL_MINMAX_CH; }
+    wr_u32(dst, r->bucket_idx);
+    wr_u16(dst + 4, r->count);
+    wr_u16(dst + 6, r->flags);
+    uint8_t *p = dst + 8;
+    for (uint8_t c = 0; c < n_ch; c++) {
+        wr_u32(p, (uint32_t)r->mean[c]);
+        p += 4;
+    }
+    for (uint8_t c = 0; c < minmax_ch; c++) {
+        wr_u32(p, (uint32_t)r->min[c]);
+        p += 4;
+    }
+    for (uint8_t c = 0; c < minmax_ch; c++) {
+        wr_u32(p, (uint32_t)r->max[c]);
+        p += 4;
+    }
+    return (size_t)(p - dst);
+}
+
+void meter_log_unpack_mrol(const uint8_t *src, uint8_t n_ch, uint8_t minmax_ch,
+                           mrol_record_t *out) {
+    if (n_ch > METER_MAX_CHANNELS) { n_ch = METER_MAX_CHANNELS; }
+    if (minmax_ch > MROL_MINMAX_CH) { minmax_ch = MROL_MINMAX_CH; }
+    memset(out, 0, sizeof(*out));
+    out->bucket_idx = rd_u32(src);
+    out->count = rd_u16(src + 4);
+    out->flags = rd_u16(src + 6);
+    const uint8_t *p = src + 8;
+    for (uint8_t c = 0; c < n_ch; c++) {
+        out->mean[c] = (int32_t)rd_u32(p);
+        p += 4;
+    }
+    for (uint8_t c = 0; c < minmax_ch; c++) {
+        out->min[c] = (int32_t)rd_u32(p);
+        p += 4;
+    }
+    for (uint8_t c = 0; c < minmax_ch; c++) {
+        out->max[c] = (int32_t)rd_u32(p);
+        p += 4;
+    }
+}
+
+void meter_log_build_tier_path(const meter_logger_t *lg, const char *serial,
+                               const char *session_id, uint8_t tier_id,
+                               char *out, size_t cap) {
+    if (!lg || !out || cap == 0u) { return; }
+    char safe_ser[32];
+    meter_log_sanitize_id(serial, safe_ser, sizeof(safe_ser));
+    str_copy(out, cap, lg->cfg.root_dir);
+    str_append(out, cap, "/");
+    str_append(out, cap, safe_ser);
+    str_append(out, cap, "/");
+    str_append(out, cap, session_id);
+    str_append(out, cap, meter_log_tier_ext(tier_id));
 }
 
 size_t meter_log_b64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap) {
@@ -446,7 +574,145 @@ static void alloc_pd_ring(meter_logger_t *lg, meter_log_stream_t *st) {
     }
 }
 
+static void free_mrol_tx(meter_logger_t *lg) {
+    if (!lg->mrol_tx) { return; }
+    if (lg->mrol_tx_in_psram) {
+        if (lg->fs.psram_free) { lg->fs.psram_free(lg->mrol_tx); }
+    } else if (lg->fs.free) {
+        lg->fs.free(lg->mrol_tx);
+    }
+    lg->mrol_tx = NULL;
+    lg->mrol_tx_cap = 0u;
+    lg->mrol_tx_len = 0u;
+    lg->mrol_tx_off = 0u;
+    lg->mrol_tx_in_psram = 0u;
+}
+
+static void maybe_free_mrol_tx(meter_logger_t *lg) {
+    if (!lg->mrol_tx) { return; }
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        if (lg->streams[i].in_use) { return; }
+    }
+    free_mrol_tx(lg);
+}
+
+static int ensure_mrol_tx(meter_logger_t *lg) {
+    if (lg->mrol_tx) { return 1; }
+    if (lg->fs.psram_alloc) {
+        uint8_t *p = (uint8_t *)lg->fs.psram_alloc(MROL_PSRAM_TX_CAP);
+        if (p) {
+            lg->mrol_tx = p;
+            lg->mrol_tx_cap = MROL_PSRAM_TX_CAP;
+            lg->mrol_tx_len = 0u;
+            lg->mrol_tx_off = 0u;
+            lg->mrol_tx_in_psram = 1u;
+            return 1;
+        }
+    }
+    if (lg->fs.alloc) {
+        uint8_t *p = (uint8_t *)lg->fs.alloc(MROL_SRAM_TX_CAP);
+        if (p) {
+            lg->mrol_tx = p;
+            lg->mrol_tx_cap = MROL_SRAM_TX_CAP;
+            lg->mrol_tx_len = 0u;
+            lg->mrol_tx_off = 0u;
+            lg->mrol_tx_in_psram = 0u;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sync_session_tiers_mask(meter_logger_t *lg, const meter_log_stream_t *st) {
+    char safe_ser[32];
+    meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
+    for (uint32_t i = 0; i < lg->n_sessions; i++) {
+        if (strcmp(lg->sessions[i].serial, safe_ser) == 0 &&
+            strcmp(lg->sessions[i].session_id, st->session_id) == 0) {
+            lg->sessions[i].tiers_mask |= st->tiers_mask;
+            break;
+        }
+    }
+}
+
+static void reset_mrol_state(meter_logger_t *lg, meter_log_stream_t *st) {
+    uint32_t now = lg_now_ms(lg);
+    st->tiers_mask = MLOG_TIER_BIT_RAW;
+    if (!st->mrol) { return; }
+    for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+        mrol_tier_t *t = &st->mrol->tiers[ti];
+        uint8_t *buf = t->buf;
+        uint32_t cap = t->cap;
+        memset(t, 0, sizeof(*t));
+        t->buf = buf;
+        t->cap = cap;
+        t->last_flush_ms = now;
+        if (ti == 0u) {
+            t->active = (st->mrol_in_psram && buf != NULL && st->cur_sps > 10u) ? 1u : 0u;
+        } else {
+            t->active = (buf != NULL && cap > 0u) ? 1u : 0u;
+        }
+        if (t->active) {
+            st->tiers_mask |= (uint8_t)(1u << (ti + 1u));
+        }
+    }
+}
+
+static void alloc_mrol_state(meter_logger_t *lg, meter_log_stream_t *st) {
+    if (st->mrol) { return; }
+    if (!ensure_mrol_tx(lg)) {
+        st->tiers_mask = MLOG_TIER_BIT_RAW;
+        return;
+    }
+    if (lg->fs.psram_alloc) {
+        size_t total = sizeof(mrol_state_t) + MROL_PSRAM_CAP_100MS + MROL_PSRAM_CAP_1S +
+                       MROL_PSRAM_CAP_10S + MROL_PSRAM_CAP_1M;
+        uint8_t *mem = (uint8_t *)lg->fs.psram_alloc(total);
+        if (mem) {
+            memset(mem, 0, sizeof(mrol_state_t));
+            mrol_state_t *ms = (mrol_state_t *)mem;
+            uint8_t *p = mem + sizeof(mrol_state_t);
+            ms->tiers[0].buf = p; ms->tiers[0].cap = MROL_PSRAM_CAP_100MS; p += MROL_PSRAM_CAP_100MS;
+            ms->tiers[1].buf = p; ms->tiers[1].cap = MROL_PSRAM_CAP_1S;    p += MROL_PSRAM_CAP_1S;
+            ms->tiers[2].buf = p; ms->tiers[2].cap = MROL_PSRAM_CAP_10S;   p += MROL_PSRAM_CAP_10S;
+            ms->tiers[3].buf = p; ms->tiers[3].cap = MROL_PSRAM_CAP_1M;
+            st->mrol = ms;
+            st->mrol_in_psram = 1u;
+            reset_mrol_state(lg, st);
+            return;
+        }
+    }
+    if (lg->fs.alloc) {
+        size_t total = sizeof(mrol_state_t) + MROL_SRAM_CAP_1S + MROL_SRAM_CAP_10S + MROL_SRAM_CAP_1M;
+        uint8_t *mem = (uint8_t *)lg->fs.alloc(total);
+        if (mem) {
+            memset(mem, 0, sizeof(mrol_state_t));
+            mrol_state_t *ms = (mrol_state_t *)mem;
+            uint8_t *p = mem + sizeof(mrol_state_t);
+            ms->tiers[0].buf = NULL; ms->tiers[0].cap = 0u;
+            ms->tiers[1].buf = p;    ms->tiers[1].cap = MROL_SRAM_CAP_1S;  p += MROL_SRAM_CAP_1S;
+            ms->tiers[2].buf = p;    ms->tiers[2].cap = MROL_SRAM_CAP_10S; p += MROL_SRAM_CAP_10S;
+            ms->tiers[3].buf = p;    ms->tiers[3].cap = MROL_SRAM_CAP_1M;
+            st->mrol = ms;
+            st->mrol_in_psram = 0u;
+            reset_mrol_state(lg, st);
+            return;
+        }
+    }
+    st->tiers_mask = MLOG_TIER_BIT_RAW;
+}
+
 static void free_stream_buffers(meter_logger_t *lg, meter_log_stream_t *st) {
+    if (st->mrol) {
+        if (st->mrol_in_psram) {
+            if (lg->fs.psram_free) { lg->fs.psram_free(st->mrol); }
+        } else if (lg->fs.free) {
+            lg->fs.free(st->mrol);
+        }
+        st->mrol = NULL;
+        st->mrol_in_psram = 0u;
+        st->tiers_mask = 0u;
+    }
     if (st->ram_ring) {
         if (st->ram_in_psram) {
             if (lg->fs.psram_free) { lg->fs.psram_free(st->ram_ring); }
@@ -504,6 +770,12 @@ static void free_stream_buffers(meter_logger_t *lg, meter_log_stream_t *st) {
     st->pd_fill = 0u;
     st->pd_tx_cap = 0u;
     st->pd_sd_in_psram = 0u;
+}
+
+static void release_stream(meter_logger_t *lg, meter_log_stream_t *st) {
+    free_stream_buffers(lg, st);
+    memset(st, 0, sizeof(*st));
+    maybe_free_mrol_tx(lg);
 }
 
 static int ring_push(uint8_t *buf, uint32_t cap, uint32_t rd, uint32_t *fill,
@@ -566,6 +838,7 @@ void meter_log_deinit(meter_logger_t *lg) {
             memset(&lg->streams[i], 0, sizeof(lg->streams[i]));
         }
     }
+    free_mrol_tx(lg);
     lg->io_state = MLOG_IO_IDLE;
     lg->io_slot = -1;
 }
@@ -662,6 +935,217 @@ static void queue_mpd_header(meter_logger_t *lg, meter_log_stream_t *st) {
     }
 }
 
+/* ---- Multi-rate LOD Rollup Accumulator & Cascading Engine ---------------- */
+static uint32_t mrol_flush_thresh(const mrol_tier_t *t) {
+    if (!t || t->cap == 0u) { return 4096u; }
+    return (t->cap >= 4096u) ? 4096u : (t->cap / 2u);
+}
+
+static int stream_mrol_has_pending_bytes(const meter_log_stream_t *st) {
+    if (!st || !st->mrol) { return 0; }
+    for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+        if (st->mrol->tiers[ti].active && st->mrol->tiers[ti].fill > 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t meter_log_stream_rollup_bytes(const meter_log_stream_t *st) {
+    if (!st || !st->mrol) { return 0u; }
+    uint32_t sum = 0u;
+    for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+        sum += st->mrol->tiers[ti].bytes_written;
+    }
+    return sum;
+}
+
+static void mrol_emit_record(meter_logger_t *lg, meter_log_stream_t *st, uint8_t ti,
+                             const mrol_record_t *rec) {
+    if (!st->mrol || ti >= MLOG_NUM_ROLLUPS) { return; }
+    mrol_tier_t *t = &st->mrol->tiers[ti];
+    if (!t->active || !t->buf || t->cap == 0u) { return; }
+
+    uint8_t n_ch = st->desc.n_channels;
+    uint8_t mm = mrol_minmax_ch(n_ch);
+    uint8_t tier_id = (uint8_t)(ti + 1u);
+    size_t rec_sz = meter_log_mrol_rec_size(n_ch, mm);
+
+    if (!t->hdr_queued) {
+        mrol_file_hdr_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = MROL_MAGIC;
+        hdr.version = MROL_VERSION;
+        hdr.hdr_size = (uint16_t)sizeof(mrol_file_hdr_t);
+        hdr.rec_size = (uint16_t)rec_sz;
+        hdr.tier_id = tier_id;
+        hdr.n_channels = n_ch;
+        hdr.minmax_ch = mm;
+        hdr.flags = 0u;
+        hdr.reserved = 0u;
+        hdr.bucket_us = meter_log_tier_bucket_us(tier_id);
+        hdr.reserved2 = 0u;
+        hdr.t0_us = t->t0_us;
+        str_copy(hdr.session_id, sizeof(hdr.session_id), st->session_id);
+        if (t->fill == 0u && sizeof(hdr) <= t->cap) {
+            t->rd = 0u;
+            if (ring_push(t->buf, t->cap, t->rd, &t->fill, &hdr, (uint32_t)sizeof(hdr))) {
+                t->hdr_queued = 1u;
+                t->dirty = 1u;
+            }
+        }
+    }
+    if (!t->hdr_queued) { return; }
+
+    if (t->fill + (uint32_t)rec_sz > t->cap) {
+        lg->sd_drops++;
+        return;
+    }
+    uint8_t packed[8u + 4u * METER_MAX_CHANNELS + 8u * MROL_MINMAX_CH];
+    size_t wr = meter_log_pack_mrol(packed, rec, n_ch, mm);
+    (void)ring_push(t->buf, t->cap, t->rd, &t->fill, packed, (uint32_t)wr);
+    t->dirty = 1u;
+}
+
+static void mrol_tier_merge(meter_logger_t *lg, meter_log_stream_t *st, uint8_t ti,
+                            uint64_t ts_us, uint32_t count,
+                            const int64_t *sum, const int32_t *vmin, const int32_t *vmax) {
+    if (!st->mrol || ti >= MLOG_NUM_ROLLUPS || count == 0u) { return; }
+    mrol_tier_t *t = &st->mrol->tiers[ti];
+    if (!t->active) {
+        if (ti + 1u < MLOG_NUM_ROLLUPS) {
+            mrol_tier_merge(lg, st, (uint8_t)(ti + 1u), ts_us, count, sum, vmin, vmax);
+        }
+        return;
+    }
+
+    uint8_t n_ch = st->desc.n_channels;
+    uint8_t mm = mrol_minmax_ch(n_ch);
+    uint32_t b_us = meter_log_tier_bucket_us((uint8_t)(ti + 1u));
+    if (b_us == 0u) { return; }
+
+    if (!t->hdr_queued && !t->has_open) {
+        t->t0_us = ts_us - (ts_us % (uint64_t)b_us);
+    }
+    if (ts_us < t->t0_us) { return; }
+    uint64_t b64 = (ts_us - t->t0_us) / (uint64_t)b_us;
+    uint32_t bidx = (b64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)b64;
+
+    if (t->has_open) {
+        if (bidx < t->bucket_idx) { return; } /* guard monotonic bucket_idx */
+        if (bidx != t->bucket_idx) {
+            /* Rollover: emit completed bucket & cascade exact integer sums upward */
+            mrol_record_t rec;
+            memset(&rec, 0, sizeof(rec));
+            rec.bucket_idx = t->bucket_idx;
+            rec.count = (t->count > 65535u) ? 65535u : (uint16_t)t->count;
+            rec.flags = 0u;
+            for (uint8_t c = 0; c < n_ch; c++) {
+                rec.mean[c] = (int32_t)(t->sum[c] / (int64_t)t->count);
+            }
+            for (uint8_t c = 0; c < mm; c++) {
+                rec.min[c] = t->min[c];
+                rec.max[c] = t->max[c];
+            }
+            mrol_emit_record(lg, st, ti, &rec);
+
+            if (ti + 1u < MLOG_NUM_ROLLUPS) {
+                uint64_t parent_ts = t->t0_us + (uint64_t)t->bucket_idx * (uint64_t)b_us;
+                mrol_tier_merge(lg, st, (uint8_t)(ti + 1u), parent_ts,
+                                t->count, t->sum, t->min, t->max);
+            }
+            t->has_open = 0u;
+        }
+    }
+
+    if (!t->has_open) {
+        t->has_open = 1u;
+        t->bucket_idx = bidx;
+        t->count = count;
+        for (uint8_t c = 0; c < n_ch; c++) { t->sum[c] = sum[c]; }
+        for (uint8_t c = 0; c < mm; c++) { t->min[c] = vmin[c]; t->max[c] = vmax[c]; }
+    } else {
+        t->count += count;
+        for (uint8_t c = 0; c < n_ch; c++) { t->sum[c] += sum[c]; }
+        for (uint8_t c = 0; c < mm; c++) {
+            if (vmin[c] < t->min[c]) { t->min[c] = vmin[c]; }
+            if (vmax[c] > t->max[c]) { t->max[c] = vmax[c]; }
+        }
+    }
+}
+
+static void mrol_push_sample(meter_logger_t *lg, meter_log_stream_t *st,
+                             const meter_sample_t *s) {
+    if (!st->mrol) { return; }
+    uint8_t n_ch = st->desc.n_channels;
+    uint8_t mm = mrol_minmax_ch(n_ch);
+    int64_t sum[METER_MAX_CHANNELS];
+    int32_t vmin[MROL_MINMAX_CH];
+    int32_t vmax[MROL_MINMAX_CH];
+    for (uint8_t c = 0; c < n_ch; c++) { sum[c] = (int64_t)s->values[c]; }
+    for (uint8_t c = 0; c < mm; c++) { vmin[c] = s->values[c]; vmax[c] = s->values[c]; }
+    mrol_tier_merge(lg, st, 0u, s->ts_us, 1u, sum, vmin, vmax);
+}
+
+static void mrol_finalize_stream(meter_logger_t *lg, meter_log_stream_t *st) {
+    if (!st || !st->mrol) { return; }
+    uint8_t n_ch = st->desc.n_channels;
+    uint8_t mm = mrol_minmax_ch(n_ch);
+    for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+        mrol_tier_t *t = &st->mrol->tiers[ti];
+        if (!t->active) { continue; }
+        if (t->has_open && t->count > 0u) {
+            mrol_record_t rec;
+            memset(&rec, 0, sizeof(rec));
+            rec.bucket_idx = t->bucket_idx;
+            rec.count = (t->count > 65535u) ? 65535u : (uint16_t)t->count;
+            rec.flags = 0u;
+            for (uint8_t c = 0; c < n_ch; c++) {
+                rec.mean[c] = (int32_t)(t->sum[c] / (int64_t)t->count);
+            }
+            for (uint8_t c = 0; c < mm; c++) {
+                rec.min[c] = t->min[c];
+                rec.max[c] = t->max[c];
+            }
+            mrol_emit_record(lg, st, ti, &rec);
+            if (ti + 1u < MLOG_NUM_ROLLUPS) {
+                uint32_t b_us = meter_log_tier_bucket_us((uint8_t)(ti + 1u));
+                uint64_t parent_ts = t->t0_us + (uint64_t)t->bucket_idx * (uint64_t)b_us;
+                mrol_tier_merge(lg, st, (uint8_t)(ti + 1u), parent_ts,
+                                t->count, t->sum, t->min, t->max);
+            }
+            t->has_open = 0u;
+        }
+        if (t->fill > 0u) {
+            t->force_flush = 1u;
+        }
+    }
+}
+
+void meter_log_set_stream_sps(meter_logger_t *lg, uint32_t dev_id, uint16_t sps) {
+    if (!lg || dev_id == 0u) { return; }
+    meter_log_stream_t *st = meter_log_stream_find(lg, dev_id);
+    if (!st) { return; }
+    st->cur_sps = sps;
+    /* Lazily activate t100ms when PSRAM is available and rate exceeds 10 SPS */
+    if (sps > 10u && st->mrol && st->mrol_in_psram &&
+        st->mrol->tiers[0].buf != NULL && !st->mrol->tiers[0].active) {
+        st->mrol->tiers[0].active = 1u;
+        st->mrol->tiers[0].last_flush_ms = lg_now_ms(lg);
+        st->tiers_mask |= MLOG_TIER_BIT_100MS;
+        sync_session_tiers_mask(lg, st);
+    }
+}
+
+void meter_log_finalize_all(meter_logger_t *lg) {
+    if (!lg) { return; }
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        if (lg->streams[i].in_use) {
+            mrol_finalize_stream(lg, &lg->streams[i]);
+        }
+    }
+}
+
 meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
                                           const meter_desc_t *desc) {
     if (!lg || !desc || dev_id == 0u) { return NULL; }
@@ -679,6 +1163,7 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
     if (slot->desc.n_channels > METER_MAX_CHANNELS) {
         slot->desc.n_channels = METER_MAX_CHANNELS;
     }
+    slot->tiers_mask = MLOG_TIER_BIT_RAW;
     make_session_id(lg, slot->session_id);
     build_session_paths(lg, slot->desc.serial, slot->session_id,
                         slot->dir_path, sizeof(slot->dir_path),
@@ -689,6 +1174,7 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
 
     if (slot->rec_state == MLOG_REC_RECORDING && sd_hw_ready(lg)) {
         alloc_sd_pair(lg, slot);
+        alloc_mrol_state(lg, slot);
         if (desc->caps & METER_CAP_PD) {
             alloc_pd_pair(lg, slot);
         }
@@ -708,6 +1194,7 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
             se->active = 1u;
             se->on_sd = (slot->sd_buf != NULL) ? 1u : 0u;
             se->n_channels = slot->desc.n_channels;
+            se->tiers_mask = slot->tiers_mask;
         }
     }
     return slot;
@@ -716,6 +1203,9 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
 void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id) {
     meter_log_stream_t *st = meter_log_stream_find(lg, dev_id);
     if (!st) { return; }
+
+    /* Finalize open rollup accumulators so the final partial bucket persists cleanly */
+    mrol_finalize_stream(lg, st);
 
     char safe_ser[32];
     meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
@@ -727,14 +1217,19 @@ void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id) {
             lg->sessions[i].pd_count = st->total_pd;
             lg->sessions[i].t_start_us = st->first_ts_us;
             lg->sessions[i].t_end_us = st->last_ts_us;
+            lg->sessions[i].rollup_bytes = meter_log_stream_rollup_bytes(st);
+            lg->sessions[i].tiers_mask |= st->tiers_mask;
             break;
         }
     }
 
     /* If we have buffered SD bytes pending, mark closing so poll() flushes & frees */
+    int slot_idx = (int)(st - lg->streams);
     if (sd_hw_ready(lg) &&
         ((st->sd_buf && st->sd_fill > 0u) || st->sd_tx_len > 0u ||
-         (st->pd_buf && st->pd_fill > 0u) || st->pd_tx_len > 0u)) {
+         (st->pd_buf && st->pd_fill > 0u) || st->pd_tx_len > 0u ||
+         stream_mrol_has_pending_bytes(st) ||
+         (lg->io_slot == slot_idx && lg->mrol_tx_len > 0u))) {
         st->sd_closing = 1u;
         st->sd_dirty = st->sd_fill > 0u ? 1u : st->sd_dirty;
         st->pd_dirty = st->pd_fill > 0u ? 1u : st->pd_dirty;
@@ -742,15 +1237,14 @@ void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id) {
         /* If synchronous FS drained everything immediately, release now */
         if (st->sd_fill == 0u && st->sd_tx_len == 0u &&
             st->pd_fill == 0u && st->pd_tx_len == 0u &&
-            lg->io_slot != (int)(st - lg->streams)) {
-            free_stream_buffers(lg, st);
-            memset(st, 0, sizeof(*st));
+            !stream_mrol_has_pending_bytes(st) &&
+            lg->io_slot != slot_idx) {
+            release_stream(lg, st);
         }
         return;
     }
 
-    free_stream_buffers(lg, st);
-    memset(st, 0, sizeof(*st));
+    release_stream(lg, st);
 }
 
 meter_log_stream_t *meter_log_stream_find(meter_logger_t *lg, uint32_t dev_id) {
@@ -828,6 +1322,7 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
         /* 2. SD staging buffer (only when actively recording; lazy-allocate if SD became ready) */
         if (st->rec_state == MLOG_REC_RECORDING && !st->sd_buf && sd_hw_ready(lg)) {
             alloc_sd_pair(lg, st);
+            alloc_mrol_state(lg, st);
             if (st->sd_buf) {
                 char safe_ser[32];
                 meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
@@ -835,6 +1330,7 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
                     if (strcmp(lg->sessions[k].serial, safe_ser) == 0 &&
                         strcmp(lg->sessions[k].session_id, st->session_id) == 0) {
                         lg->sessions[k].on_sd = 1u;
+                        lg->sessions[k].tiers_mask |= st->tiers_mask;
                         break;
                     }
                 }
@@ -861,6 +1357,9 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
             if ((st->sd_fill >= st->sd_tx_cap || st->sd_fill + rec_sz > st->sd_cap) &&
                 st->sd_tx_len == 0u) {
                 stage_sd_flush(st);
+            }
+            if (st->mrol) {
+                mrol_push_sample(lg, st, s);
             }
         }
         pushed++;
@@ -923,6 +1422,13 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
             st->rec_state = MLOG_REC_PAUSED;
             if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
             if (st->pd_fill > 0u && st->pd_tx_len == 0u) { stage_pd_flush(st); }
+            if (st->mrol) {
+                for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+                    if (st->mrol->tiers[ti].active && st->mrol->tiers[ti].fill > 0u) {
+                        st->mrol->tiers[ti].force_flush = 1u;
+                    }
+                }
+            }
         }
         return 0;
     }
@@ -940,6 +1446,7 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
     if (action == MLOG_ACT_STOP) {
         if (st->rec_state != MLOG_REC_STOPPED) {
             st->rec_state = MLOG_REC_STOPPED;
+            mrol_finalize_stream(lg, st);
             if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
             if (st->pd_fill > 0u && st->pd_tx_len == 0u) { stage_pd_flush(st); }
             for (uint32_t i = 0; i < lg->n_sessions; i++) {
@@ -950,6 +1457,8 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
                     lg->sessions[i].pd_count = st->total_pd;
                     lg->sessions[i].t_start_us = st->first_ts_us;
                     lg->sessions[i].t_end_us = st->last_ts_us;
+                    lg->sessions[i].rollup_bytes = meter_log_stream_rollup_bytes(st);
+                    lg->sessions[i].tiers_mask |= st->tiers_mask;
                     break;
                 }
             }
@@ -965,7 +1474,8 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
         }
         /* Starting fresh session from STOPPED: wait if previous session flush is still in flight */
         int slot_idx = (int)(st - lg->streams);
-        if (st->sd_tx_len > 0u || st->pd_tx_len > 0u || lg->io_slot == slot_idx) {
+        if (st->sd_tx_len > 0u || st->pd_tx_len > 0u ||
+            stream_mrol_has_pending_bytes(st) || lg->io_slot == slot_idx) {
             return -10; /* busy flushing previous session */
         }
         lg_refresh_media(lg);
@@ -997,9 +1507,13 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
 
         if (sd_hw_ready(lg)) {
             if (!st->sd_buf) { alloc_sd_pair(lg, st); }
+            if (!st->mrol) { alloc_mrol_state(lg, st); }
+            else { reset_mrol_state(lg, st); }
             if ((st->desc.caps & METER_CAP_PD) && !st->pd_buf) {
                 alloc_pd_pair(lg, st);
             }
+        } else {
+            st->tiers_mask = MLOG_TIER_BIT_RAW;
         }
         st->rec_state = MLOG_REC_RECORDING;
         meter_log_session_t *se = session_upsert(lg, safe_ser, st->session_id);
@@ -1011,10 +1525,12 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
             se->n_channels = st->desc.n_channels;
             se->mlog_bytes = 0u;
             se->mpd_bytes = 0u;
+            se->rollup_bytes = 0u;
             se->sample_count = 0u;
             se->pd_count = 0u;
             se->t_start_us = 0u;
             se->t_end_us = 0u;
+            se->tiers_mask = st->tiers_mask;
         }
         return 0;
     }
@@ -1029,6 +1545,13 @@ void meter_log_flush_all(meter_logger_t *lg) {
         if (!st->in_use) { continue; }
         if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
         if (st->pd_fill > 0u && st->pd_tx_len == 0u) { stage_pd_flush(st); }
+        if (st->mrol) {
+            for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+                if (st->mrol->tiers[ti].active && st->mrol->tiers[ti].fill > 0u) {
+                    st->mrol->tiers[ti].force_flush = 1u;
+                }
+            }
+        }
     }
     meter_log_poll(lg);
 }
@@ -1057,6 +1580,10 @@ static void list_root_cb(void *arg, const meter_fs_entry_t *e) {
     }
 }
 
+static const char *const k_del_exts[6] = {
+    ".mlog", ".mpd", ".m100ms", ".m1s", ".m10s", ".m1m"
+};
+
 static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
     meter_logger_t *lg = (meter_logger_t *)arg;
     if (!e) {
@@ -1070,9 +1597,10 @@ static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
     }
     if (e->is_dir || lg->scan_dir_idx >= lg->scan_n_dirs) { return; }
     const char *ser = lg->scan_dirs[lg->scan_dir_idx];
+    size_t elen = strlen(e->name);
     if (ends_with(e->name, ".mlog")) {
         char sid[32];
-        size_t nl = strlen(e->name) - 5u;
+        size_t nl = elen - 5u;
         if (nl >= sizeof(sid)) { nl = sizeof(sid) - 1u; }
         memcpy(sid, e->name, nl);
         sid[nl] = '\0';
@@ -1080,12 +1608,13 @@ static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
         if (se) {
             se->mlog_bytes = e->size;
             se->on_sd = 1u;
+            se->tiers_mask |= MLOG_TIER_BIT_RAW;
             build_session_paths(lg, ser, sid, NULL, 0, se->path, sizeof(se->path), NULL, 0);
         }
         lg->total_sd_bytes += e->size;
     } else if (ends_with(e->name, ".mpd")) {
         char sid[32];
-        size_t nl = strlen(e->name) - 4u;
+        size_t nl = elen - 4u;
         if (nl >= sizeof(sid)) { nl = sizeof(sid) - 1u; }
         memcpy(sid, e->name, nl);
         sid[nl] = '\0';
@@ -1095,6 +1624,26 @@ static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
             se->has_pd = 1u;
         }
         lg->total_sd_bytes += e->size;
+    } else {
+        uint8_t tier_id = 0u;
+        size_t ext_len = 0u;
+        if (ends_with(e->name, ".m100ms"))    { tier_id = MLOG_TIER_100MS; ext_len = 7u; }
+        else if (ends_with(e->name, ".m1s"))  { tier_id = MLOG_TIER_1S;    ext_len = 4u; }
+        else if (ends_with(e->name, ".m10s")) { tier_id = MLOG_TIER_10S;   ext_len = 5u; }
+        else if (ends_with(e->name, ".m1m"))  { tier_id = MLOG_TIER_1M;    ext_len = 4u; }
+        if (tier_id != 0u && elen > ext_len) {
+            char sid[32];
+            size_t nl = elen - ext_len;
+            if (nl >= sizeof(sid)) { nl = sizeof(sid) - 1u; }
+            memcpy(sid, e->name, nl);
+            sid[nl] = '\0';
+            meter_log_session_t *se = session_upsert(lg, ser, sid);
+            if (se) {
+                se->rollup_bytes += e->size;
+                se->tiers_mask |= (uint8_t)(1u << tier_id);
+            }
+            lg->total_sd_bytes += e->size;
+        }
     }
 }
 
@@ -1112,12 +1661,18 @@ static void io_finish_slot(meter_logger_t *lg, meter_log_stream_t *st, int faile
             st->sd_tx_off = 0u;
             st->pd_tx_len = 0u;
             st->pd_tx_off = 0u;
+            if (lg->mrol_tx_len > 0u && st->mrol && lg->io_tier < MLOG_NUM_ROLLUPS &&
+                st->mrol->tiers[lg->io_tier].bytes_written == 0u) {
+                st->mrol->tiers[lg->io_tier].hdr_queued = 0u;
+            }
         }
+        lg->mrol_tx_len = 0u;
+        lg->mrol_tx_off = 0u;
     }
     if (st && st->sd_closing && st->sd_fill == 0u && st->sd_tx_len == 0u &&
-        st->pd_fill == 0u && st->pd_tx_len == 0u) {
-        free_stream_buffers(lg, st);
-        memset(st, 0, sizeof(*st));
+        st->pd_fill == 0u && st->pd_tx_len == 0u &&
+        !stream_mrol_has_pending_bytes(st) && lg->mrol_tx_len == 0u) {
+        release_stream(lg, st);
     }
     lg->io_state = MLOG_IO_IDLE;
     lg->io_slot = -1;
@@ -1153,6 +1708,16 @@ static void io_cb(void *arg, int rc) {
             lg->io_state = MLOG_IO_OPEN_MPD;
             int mode = (st->pd_bytes_written == 0u) ? METER_LOG_FS_WRITE : METER_LOG_FS_APPEND;
             io_dispatch(lg, lg->fs.open(st->mpd_path, mode, io_cb, lg));
+            return;
+        }
+        if (lg->mrol_tx_len > 0u && st->mrol && lg->io_tier < MLOG_NUM_ROLLUPS) {
+            char mrol_path[128];
+            meter_log_build_tier_path(lg, st->desc.serial, st->session_id,
+                                      (uint8_t)(lg->io_tier + 1u), mrol_path, sizeof(mrol_path));
+            lg->io_state = MLOG_IO_OPEN_MROL;
+            int mode = (st->mrol->tiers[lg->io_tier].bytes_written == 0u)
+                           ? METER_LOG_FS_WRITE : METER_LOG_FS_APPEND;
+            io_dispatch(lg, lg->fs.open(mrol_path, mode, io_cb, lg));
             return;
         }
         io_finish_slot(lg, st, 0);
@@ -1193,6 +1758,7 @@ static void io_cb(void *arg, int rc) {
                 se->t_start_us = st->first_ts_us;
                 se->t_end_us = st->last_ts_us;
                 se->on_sd = 1u;
+                se->tiers_mask |= MLOG_TIER_BIT_RAW;
             }
         }
         st->sd_tx_len = 0u;
@@ -1241,10 +1807,63 @@ static void io_cb(void *arg, int rc) {
         io_finish_slot(lg, st, 0);
         return;
 
-    case MLOG_IO_DEL_MLOG:
-        if (lg->del_mpd_path[0] && lg->fs.remove) {
-            lg->io_state = MLOG_IO_DEL_MPD;
-            io_dispatch(lg, lg->fs.remove(lg->del_mpd_path, io_cb, lg));
+    case MLOG_IO_OPEN_MROL:
+        if (rc < 0 || !st || !st->mrol || lg->io_tier >= MLOG_NUM_ROLLUPS) {
+            io_finish_slot(lg, st, 1);
+            return;
+        }
+        lg->io_fd = rc;
+        lg->io_state = MLOG_IO_WRITE_MROL;
+        {
+            uint32_t rem = lg->mrol_tx_len - lg->mrol_tx_off;
+            uint32_t chunk = rem > 512u ? 512u : rem;
+            io_dispatch(lg, lg->fs.write(lg->io_fd, lg->mrol_tx + lg->mrol_tx_off,
+                                         chunk, io_cb, lg));
+        }
+        return;
+
+    case MLOG_IO_WRITE_MROL:
+        if (rc <= 0 || !st || !st->mrol || lg->io_tier >= MLOG_NUM_ROLLUPS) {
+            io_finish_slot(lg, st, 1);
+            return;
+        }
+        lg->mrol_tx_off += (uint32_t)rc;
+        st->mrol->tiers[lg->io_tier].bytes_written += (uint32_t)rc;
+        lg->total_sd_bytes += (uint32_t)rc;
+        if (lg->mrol_tx_off < lg->mrol_tx_len) {
+            uint32_t rem = lg->mrol_tx_len - lg->mrol_tx_off;
+            uint32_t chunk = rem > 512u ? 512u : rem;
+            io_dispatch(lg, lg->fs.write(lg->io_fd, lg->mrol_tx + lg->mrol_tx_off,
+                                         chunk, io_cb, lg));
+            return;
+        }
+        {
+            char safe_ser[32];
+            meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
+            meter_log_session_t *se = session_upsert(lg, safe_ser, st->session_id);
+            if (se) {
+                se->rollup_bytes = meter_log_stream_rollup_bytes(st);
+                se->tiers_mask |= (uint8_t)(1u << (lg->io_tier + 1u));
+            }
+        }
+        st->mrol->tiers[lg->io_tier].last_flush_ms = lg_now_ms(lg);
+        if (st->mrol->tiers[lg->io_tier].fill == 0u) {
+            st->mrol->tiers[lg->io_tier].dirty = 0u;
+            st->mrol->tiers[lg->io_tier].force_flush = 0u;
+        }
+        lg->mrol_tx_len = 0u;
+        lg->mrol_tx_off = 0u;
+        io_finish_slot(lg, st, 0);
+        return;
+
+    case MLOG_IO_DEL_FILE:
+        /* Ignore ENOENT or success on individual extensions; remove all 6 files */
+        lg->del_file_idx++;
+        if (lg->del_file_idx < 6u && lg->del_base_path[0] && lg->fs.remove) {
+            char p[128];
+            str_copy(p, sizeof(p), lg->del_base_path);
+            str_append(p, sizeof(p), k_del_exts[lg->del_file_idx]);
+            io_dispatch(lg, lg->fs.remove(p, io_cb, lg));
             return;
         }
         if (lg->del_pending_bytes >= lg->del_cur_bytes) {
@@ -1254,21 +1873,8 @@ static void io_cb(void *arg, int rc) {
         }
         lg->del_cur_bytes = 0u;
         lg->del_pending = 0u;
-        lg->del_mlog_path[0] = '\0';
-        lg->del_mpd_path[0] = '\0';
-        lg->io_state = MLOG_IO_IDLE;
-        return;
-
-    case MLOG_IO_DEL_MPD:
-        if (lg->del_pending_bytes >= lg->del_cur_bytes) {
-            lg->del_pending_bytes -= lg->del_cur_bytes;
-        } else {
-            lg->del_pending_bytes = 0u;
-        }
-        lg->del_cur_bytes = 0u;
-        lg->del_pending = 0u;
-        lg->del_mlog_path[0] = '\0';
-        lg->del_mpd_path[0] = '\0';
+        lg->del_base_path[0] = '\0';
+        lg->del_file_idx = 0u;
         lg->io_state = MLOG_IO_IDLE;
         return;
 
@@ -1278,16 +1884,26 @@ static void io_cb(void *arg, int rc) {
     }
 }
 
+static int mrol_tier_due(const meter_log_stream_t *st, const mrol_tier_t *t,
+                         uint8_t ti, uint32_t now) {
+    if (!t || !t->active || t->fill == 0u) { return 0; }
+    if (t->fill >= mrol_flush_thresh(t)) { return 1; }
+    if (t->force_flush || st->sd_closing || st->rec_state != MLOG_REC_RECORDING) { return 1; }
+    if ((now - t->last_flush_ms) >= mrol_tier_flush_ms(ti)) { return 1; }
+    return 0;
+}
+
 static void io_kick(meter_logger_t *lg) {
     /* Loop while sync FS completes operations inline, break as soon as async
      * (io_state != MLOG_IO_IDLE) or nothing left to do. */
-    for (int iter = 0; iter < 32; iter++) {
+    for (int iter = 0; iter < 64; iter++) {
         if (lg->io_state != MLOG_IO_IDLE) { return; }
 
-        /* 1. Pending SD writes (mlog or mpd) across streams take priority over
-         * background session pruning so 1000 SPS live logging is never starved. */
+        /* 1. Pending SD writes (mlog / mpd first, then rollups) across streams take
+         * priority over background session pruning so 1000 SPS live logging never drops. */
         int found_tx = -1;
-        int is_pd = 0;
+        int tx_kind = 0; /* 0 = mlog, 1 = mpd, 2 = mrol */
+        uint8_t tx_tier = 0u;
         uint32_t now = lg_now_ms(lg);
         for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
             meter_log_stream_t *st = &lg->streams[i];
@@ -1304,48 +1920,83 @@ static void io_kick(meter_logger_t *lg) {
                  (now - st->pd_last_flush_ms) >= lg->cfg.flush_ms)) {
                 stage_pd_flush(st);
             }
-            if (st->sd_tx_len > 0u) { found_tx = (int)i; is_pd = 0; break; }
-            if (st->pd_tx_len > 0u) { found_tx = (int)i; is_pd = 1; break; }
-            if (st->sd_closing && st->sd_fill == 0u && st->pd_fill == 0u) {
-                free_stream_buffers(lg, st);
-                memset(st, 0, sizeof(*st));
+            if (st->sd_tx_len > 0u) { found_tx = (int)i; tx_kind = 0; break; }
+            if (st->pd_tx_len > 0u) { found_tx = (int)i; tx_kind = 1; break; }
+            if (st->mrol && lg->mrol_tx && lg->mrol_tx_len == 0u) {
+                for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+                    mrol_tier_t *t = &st->mrol->tiers[ti];
+                    if (mrol_tier_due(st, t, ti, now)) {
+                        uint32_t n = ring_pop(t->buf, t->cap, &t->rd, &t->fill,
+                                              lg->mrol_tx, lg->mrol_tx_cap);
+                        if (n > 0u) {
+                            lg->mrol_tx_len = n;
+                            lg->mrol_tx_off = 0u;
+                            found_tx = (int)i;
+                            tx_kind = 2;
+                            tx_tier = ti;
+                            break;
+                        }
+                    }
+                }
+                if (found_tx >= 0) { break; }
+            }
+            if (st->sd_closing && st->sd_fill == 0u && st->pd_fill == 0u &&
+                !stream_mrol_has_pending_bytes(st)) {
+                release_stream(lg, st);
             }
         }
         if (found_tx >= 0 && sd_hw_ready(lg)) {
             meter_log_stream_t *st = &lg->streams[found_tx];
             lg->io_slot = found_tx;
+            lg->io_tier = tx_tier;
             if (!st->sd_dirs_ready && lg->fs.mkdir) {
                 lg->io_state = MLOG_IO_MKDIR_ROOT;
                 io_dispatch(lg, lg->fs.mkdir(lg->cfg.root_dir, io_cb, lg));
                 continue;
             }
             st->sd_dirs_ready = 1u;
-            if (!is_pd) {
+            if (tx_kind == 0) {
                 lg->io_state = MLOG_IO_OPEN_MLOG;
                 int mode = (st->sd_bytes_written == 0u) ? METER_LOG_FS_WRITE : METER_LOG_FS_APPEND;
                 io_dispatch(lg, lg->fs.open(st->mlog_path, mode, io_cb, lg));
-            } else {
+            } else if (tx_kind == 1) {
                 lg->io_state = MLOG_IO_OPEN_MPD;
                 int mode = (st->pd_bytes_written == 0u) ? METER_LOG_FS_WRITE : METER_LOG_FS_APPEND;
                 io_dispatch(lg, lg->fs.open(st->mpd_path, mode, io_cb, lg));
+            } else {
+                char mrol_path[128];
+                meter_log_build_tier_path(lg, st->desc.serial, st->session_id,
+                                          (uint8_t)(tx_tier + 1u), mrol_path, sizeof(mrol_path));
+                lg->io_state = MLOG_IO_OPEN_MROL;
+                int mode = (st->mrol->tiers[tx_tier].bytes_written == 0u)
+                               ? METER_LOG_FS_WRITE : METER_LOG_FS_APPEND;
+                io_dispatch(lg, lg->fs.open(mrol_path, mode, io_cb, lg));
             }
             continue;
         }
 
-        /* 2. Pending non-blocking async deletion queue (one file remove at a time) */
+        /* 2. Pending non-blocking async deletion queue (all 6 extensions per session) */
         if (!lg->del_pending && lg->del_q_cnt > 0u) {
             meter_log_del_req_t req = lg->del_q[lg->del_q_head];
             lg->del_q_head = (uint8_t)((lg->del_q_head + 1u) % METER_LOG_DEL_Q_CAP);
             lg->del_q_cnt--;
-            build_session_paths(lg, req.serial, req.session_id, NULL, 0,
-                                lg->del_mlog_path, sizeof(lg->del_mlog_path),
-                                lg->del_mpd_path, sizeof(lg->del_mpd_path));
+            char safe_ser[32];
+            meter_log_sanitize_id(req.serial, safe_ser, sizeof(safe_ser));
+            str_copy(lg->del_base_path, sizeof(lg->del_base_path), lg->cfg.root_dir);
+            str_append(lg->del_base_path, sizeof(lg->del_base_path), "/");
+            str_append(lg->del_base_path, sizeof(lg->del_base_path), safe_ser);
+            str_append(lg->del_base_path, sizeof(lg->del_base_path), "/");
+            str_append(lg->del_base_path, sizeof(lg->del_base_path), req.session_id);
+            lg->del_file_idx = 0u;
             lg->del_cur_bytes = req.freed_bytes;
             lg->del_pending = 1u;
         }
         if (lg->del_pending && lg->fs.remove) {
-            lg->io_state = MLOG_IO_DEL_MLOG;
-            io_dispatch(lg, lg->fs.remove(lg->del_mlog_path, io_cb, lg));
+            char p[128];
+            str_copy(p, sizeof(p), lg->del_base_path);
+            str_append(p, sizeof(p), k_del_exts[lg->del_file_idx]);
+            lg->io_state = MLOG_IO_DEL_FILE;
+            io_dispatch(lg, lg->fs.remove(p, io_cb, lg));
             continue;
         }
 
@@ -1360,6 +2011,7 @@ static void io_kick(meter_logger_t *lg) {
             for (uint32_t i = 0; i < lg->n_sessions; i++) {
                 if (lg->sessions[i].active) {
                     if (keep != i) { lg->sessions[keep] = lg->sessions[i]; }
+                    lg->sessions[keep].rollup_bytes = 0u;
                     keep++;
                 }
             }
@@ -1397,9 +2049,11 @@ int meter_log_has_urgent_write(const meter_logger_t *lg) {
     if (!lg || !sd_hw_ready(lg)) { return 0; }
     if (lg->io_state == MLOG_IO_MKDIR_ROOT || lg->io_state == MLOG_IO_MKDIR_SER ||
         lg->io_state == MLOG_IO_OPEN_MLOG  || lg->io_state == MLOG_IO_WRITE_MLOG ||
-        lg->io_state == MLOG_IO_OPEN_MPD   || lg->io_state == MLOG_IO_WRITE_MPD) {
+        lg->io_state == MLOG_IO_OPEN_MPD   || lg->io_state == MLOG_IO_WRITE_MPD ||
+        lg->io_state == MLOG_IO_OPEN_MROL  || lg->io_state == MLOG_IO_WRITE_MROL) {
         return 1;
     }
+    if (lg->mrol_tx_len > 0u) { return 1; }
     uint32_t now = lg_now_ms(lg);
     for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
         const meter_log_stream_t *st = &lg->streams[i];
@@ -1416,6 +2070,13 @@ int meter_log_has_urgent_write(const meter_logger_t *lg) {
              st->rec_state != MLOG_REC_RECORDING ||
              (now - st->pd_last_flush_ms) >= lg->cfg.flush_ms)) {
             return 1;
+        }
+        if (st->mrol) {
+            for (uint8_t ti = 0; ti < MLOG_NUM_ROLLUPS; ti++) {
+                if (mrol_tier_due(st, &st->mrol->tiers[ti], ti, now)) {
+                    return 1;
+                }
+            }
         }
     }
     return 0;
@@ -1478,7 +2139,9 @@ static int enqueue_delete_session(meter_logger_t *lg, const char *serial,
     for (uint32_t i = 0; i < lg->n_sessions; i++) {
         if (strcmp(lg->sessions[i].serial, safe_ser) == 0 &&
             strcmp(lg->sessions[i].session_id, session_id) == 0) {
-            freed = (uint64_t)lg->sessions[i].mlog_bytes + lg->sessions[i].mpd_bytes;
+            freed = (uint64_t)lg->sessions[i].mlog_bytes +
+                    (uint64_t)lg->sessions[i].mpd_bytes +
+                    (uint64_t)lg->sessions[i].rollup_bytes;
             if (lg->total_sd_bytes >= freed) { lg->total_sd_bytes -= freed; }
             else { lg->total_sd_bytes = 0u; }
             for (uint32_t j = i + 1u; j < lg->n_sessions; j++) {
@@ -1948,4 +2611,290 @@ int meter_log_pd_query_file_sync(const meter_log_fs_t *fs, const char *mpd_path,
         out->cursor_next = cursor + out->n_events;
     }
     return 0;
+}
+
+/* ---- Multi-rate LOD Rollup RAM Tail & Synchronous File Reader ------------ */
+int meter_log_mrol_stream_info(const meter_log_stream_t *st, uint8_t tier_id,
+                               uint64_t *t0_us_out, uint32_t *disk_recs_out) {
+    if (!st || !st->mrol || tier_id < MLOG_TIER_100MS || tier_id > MLOG_TIER_1M) {
+        return 0;
+    }
+    uint8_t ti = (uint8_t)(tier_id - 1u);
+    const mrol_tier_t *t = &st->mrol->tiers[ti];
+    if (!t->active) { return 0; }
+
+    uint32_t b_us = meter_log_tier_bucket_us(tier_id);
+    uint64_t t0 = 0u;
+    if (t->hdr_queued || t->has_open) {
+        t0 = t->t0_us;
+    } else if (st->total_samples > 0u && b_us > 0u) {
+        t0 = st->first_ts_us - (st->first_ts_us % (uint64_t)b_us);
+    } else {
+        return 0;
+    }
+    if (t0_us_out) { *t0_us_out = t0; }
+    if (disk_recs_out) {
+        uint8_t mm = mrol_minmax_ch(st->desc.n_channels);
+        size_t rsz = meter_log_mrol_rec_size(st->desc.n_channels, mm);
+        if (t->bytes_written >= sizeof(mrol_file_hdr_t) && rsz > 0u) {
+            *disk_recs_out = (uint32_t)((t->bytes_written - (uint32_t)sizeof(mrol_file_hdr_t)) / rsz);
+        } else {
+            *disk_recs_out = 0u;
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    uint32_t bidx;
+    uint32_t cnt;
+    int64_t  sum[METER_MAX_CHANNELS];
+    int32_t  min[MROL_MINMAX_CH];
+    int32_t  max[MROL_MINMAX_CH];
+} mrol_open_acc_t;
+
+uint32_t meter_log_mrol_ram_tail(const meter_log_stream_t *st, uint8_t tier_id,
+                                 uint32_t min_bucket_idx, uint32_t max_bucket_idx,
+                                 mrol_rec_cb_t cb, void *ctx) {
+    if (!st || !st->mrol || !cb || tier_id < MLOG_TIER_100MS || tier_id > MLOG_TIER_1M) {
+        return 0u;
+    }
+    uint8_t ti = (uint8_t)(tier_id - 1u);
+    const mrol_tier_t *t = &st->mrol->tiers[ti];
+    if (!t->active) { return 0u; }
+
+    uint64_t t0_us = 0u;
+    if (!meter_log_mrol_stream_info(st, tier_id, &t0_us, NULL)) { return 0u; }
+
+    uint8_t n_ch = st->desc.n_channels;
+    uint8_t mm = mrol_minmax_ch(n_ch);
+    size_t rec_sz = meter_log_mrol_rec_size(n_ch, mm);
+    uint32_t b_us = meter_log_tier_bucket_us(tier_id);
+    uint32_t emitted = 0u;
+    uint32_t last_bidx = 0u;
+    int have_last = 0;
+
+    /* 1. Walk completed records sitting in this tier's circular RAM staging ring */
+    if (t->buf && t->cap > 0u && t->fill > 0u) {
+        uint32_t skip = (t->bytes_written == 0u && t->hdr_queued &&
+                         t->fill >= (uint32_t)sizeof(mrol_file_hdr_t))
+                            ? (uint32_t)sizeof(mrol_file_hdr_t)
+                            : 0u;
+        uint8_t raw[8u + 4u * METER_MAX_CHANNELS + 8u * MROL_MINMAX_CH];
+        for (uint32_t off = skip; off + (uint32_t)rec_sz <= t->fill; off += (uint32_t)rec_sz) {
+            uint32_t pos = (t->rd + off) % t->cap;
+            uint32_t first = t->cap - pos;
+            if (first >= (uint32_t)rec_sz) {
+                memcpy(raw, t->buf + pos, rec_sz);
+            } else {
+                memcpy(raw, t->buf + pos, first);
+                memcpy(raw + first, t->buf, rec_sz - first);
+            }
+            mrol_record_t r;
+            meter_log_unpack_mrol(raw, n_ch, mm, &r);
+            if (r.bucket_idx < min_bucket_idx) { continue; }
+            if (max_bucket_idx != 0xFFFFFFFFu && r.bucket_idx > max_bucket_idx) {
+                return emitted;
+            }
+            cb(ctx, &r);
+            emitted++;
+            last_bidx = r.bucket_idx;
+            have_last = 1;
+        }
+    }
+
+    /* 2. Synthesize live open bucket(s) from this tier + any finer active tiers' open accumulators */
+    mrol_open_acc_t acc[MLOG_NUM_ROLLUPS];
+    uint8_t n_acc = 0u;
+    for (int tj = (int)ti; tj >= 0; tj--) {
+        const mrol_tier_t *src = &st->mrol->tiers[tj];
+        if (!src->active || !src->has_open || src->count == 0u) { continue; }
+        uint32_t bidx;
+        if (tj == (int)ti) {
+            bidx = src->bucket_idx;
+        } else {
+            uint32_t src_bus = meter_log_tier_bucket_us((uint8_t)(tj + 1));
+            uint64_t src_ts = src->t0_us + (uint64_t)src->bucket_idx * (uint64_t)src_bus;
+            if (src_ts < t0_us) { continue; }
+            uint64_t b64 = (src_ts - t0_us) / (uint64_t)b_us;
+            bidx = (b64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)b64;
+        }
+        int found = -1;
+        for (uint8_t k = 0; k < n_acc; k++) {
+            if (acc[k].bidx == bidx) { found = (int)k; break; }
+        }
+        if (found < 0 && n_acc < MLOG_NUM_ROLLUPS) {
+            found = (int)n_acc++;
+            memset(&acc[found], 0, sizeof(acc[found]));
+            acc[found].bidx = bidx;
+            acc[found].cnt = src->count;
+            for (uint8_t c = 0; c < n_ch; c++) { acc[found].sum[c] = src->sum[c]; }
+            for (uint8_t c = 0; c < mm; c++) {
+                acc[found].min[c] = src->min[c];
+                acc[found].max[c] = src->max[c];
+            }
+        } else if (found >= 0) {
+            acc[found].cnt += src->count;
+            for (uint8_t c = 0; c < n_ch; c++) { acc[found].sum[c] += src->sum[c]; }
+            for (uint8_t c = 0; c < mm; c++) {
+                if (src->min[c] < acc[found].min[c]) { acc[found].min[c] = src->min[c]; }
+                if (src->max[c] > acc[found].max[c]) { acc[found].max[c] = src->max[c]; }
+            }
+        }
+    }
+
+    /* Insertion sort <= 4 entries by ascending bucket_idx */
+    for (uint8_t i = 1u; i < n_acc; i++) {
+        mrol_open_acc_t key = acc[i];
+        int j = (int)i - 1;
+        while (j >= 0 && acc[j].bidx > key.bidx) {
+            acc[j + 1] = acc[j];
+            j--;
+        }
+        acc[j + 1] = key;
+    }
+
+    for (uint8_t k = 0; k < n_acc; k++) {
+        if (acc[k].bidx < min_bucket_idx) { continue; }
+        if (have_last && acc[k].bidx <= last_bidx) { continue; }
+        if (max_bucket_idx != 0xFFFFFFFFu && acc[k].bidx > max_bucket_idx) { break; }
+        mrol_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.bucket_idx = acc[k].bidx;
+        r.count = (acc[k].cnt > 65535u) ? 65535u : (uint16_t)acc[k].cnt;
+        for (uint8_t c = 0; c < n_ch; c++) {
+            r.mean[c] = (int32_t)(acc[k].sum[c] / (int64_t)acc[k].cnt);
+        }
+        for (uint8_t c = 0; c < mm; c++) {
+            r.min[c] = acc[k].min[c];
+            r.max[c] = acc[k].max[c];
+        }
+        cb(ctx, &r);
+        emitted++;
+        last_bidx = r.bucket_idx;
+        have_last = 1;
+    }
+    return emitted;
+}
+
+int meter_log_mrol_read_file_sync(const meter_log_fs_t *fs, const char *mrol_path,
+                                  uint32_t start_bucket_idx, uint32_t end_bucket_idx,
+                                  mrol_file_hdr_t *hdr_out,
+                                  mrol_rec_cb_t cb, void *ctx) {
+    if (!fs || !fs->open || !fs->read || !fs->seek || !fs->size || !fs->close || !mrol_path) {
+        return -1;
+    }
+    int fd = fs->open(mrol_path, METER_LOG_FS_READ, NULL, NULL);
+    if (fd < 0) { return fd; }
+    int32_t fsz = fs->size(fd);
+    if (fsz < (int32_t)sizeof(mrol_file_hdr_t)) {
+        fs->close(fd);
+        return -3;
+    }
+    mrol_file_hdr_t hdr;
+    int r = read_exact_sync(fs, fd, &hdr, sizeof(hdr));
+    if (r < 0 || hdr.magic != MROL_MAGIC || hdr.version != MROL_VERSION ||
+        hdr.hdr_size != sizeof(mrol_file_hdr_t) ||
+        hdr.n_channels == 0u || hdr.n_channels > METER_MAX_CHANNELS ||
+        hdr.minmax_ch > MROL_MINMAX_CH || hdr.bucket_us == 0u ||
+        hdr.rec_size != meter_log_mrol_rec_size(hdr.n_channels, hdr.minmax_ch)) {
+        fs->close(fd);
+        return r == METER_LOG_EPENDING ? METER_LOG_EPENDING : -3;
+    }
+    if (hdr_out) { *hdr_out = hdr; }
+
+    uint32_t total = ((uint32_t)fsz - (uint32_t)hdr.hdr_size) / (uint32_t)hdr.rec_size;
+    if (total == 0u || !cb) {
+        fs->close(fd);
+        return 0;
+    }
+
+    /* O(1) direct probe at est = min(start_bucket_idx, total - 1), with bounded
+     * binary search fallback only if pause gaps shifted bucket indices. */
+    uint32_t start_pos = 0u;
+    uint8_t raw[8u + 4u * METER_MAX_CHANNELS + 8u * MROL_MINMAX_CH];
+    if (start_bucket_idx > 0u) {
+        uint32_t est = (start_bucket_idx < total) ? start_bucket_idx : (total - 1u);
+        if (fs->seek(fd, (uint32_t)hdr.hdr_size + est * (uint32_t)hdr.rec_size, NULL, NULL) < 0 ||
+            read_exact_sync(fs, fd, raw, hdr.rec_size) < 0) {
+            fs->close(fd);
+            return -12;
+        }
+        mrol_record_t pr;
+        meter_log_unpack_mrol(raw, hdr.n_channels, hdr.minmax_ch, &pr);
+        if (pr.bucket_idx == start_bucket_idx) {
+            start_pos = est;
+        } else if (pr.bucket_idx < start_bucket_idx) {
+            if (est + 1u >= total) {
+                fs->close(fd);
+                return 0;
+            }
+            uint32_t lo = est + 1u, hi = total;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (fs->seek(fd, (uint32_t)hdr.hdr_size + mid * (uint32_t)hdr.rec_size, NULL, NULL) < 0 ||
+                    read_exact_sync(fs, fd, raw, hdr.rec_size) < 0) {
+                    fs->close(fd);
+                    return -12;
+                }
+                meter_log_unpack_mrol(raw, hdr.n_channels, hdr.minmax_ch, &pr);
+                if (pr.bucket_idx < start_bucket_idx) { lo = mid + 1u; }
+                else { hi = mid; }
+            }
+            start_pos = lo;
+        } else {
+            /* Pause gap shifted index: binary search [0, est] */
+            uint32_t lo = 0u, hi = est;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (fs->seek(fd, (uint32_t)hdr.hdr_size + mid * (uint32_t)hdr.rec_size, NULL, NULL) < 0 ||
+                    read_exact_sync(fs, fd, raw, hdr.rec_size) < 0) {
+                    fs->close(fd);
+                    return -12;
+                }
+                meter_log_unpack_mrol(raw, hdr.n_channels, hdr.minmax_ch, &pr);
+                if (pr.bucket_idx < start_bucket_idx) { lo = mid + 1u; }
+                else { hi = mid; }
+            }
+            start_pos = lo;
+        }
+    }
+
+    if (start_pos >= total) {
+        fs->close(fd);
+        return 0;
+    }
+    if (fs->seek(fd, (uint32_t)hdr.hdr_size + start_pos * (uint32_t)hdr.rec_size, NULL, NULL) < 0) {
+        fs->close(fd);
+        return -12;
+    }
+
+    uint8_t io_buf[512];
+    uint32_t recs_per_io = (uint32_t)(sizeof(io_buf) / hdr.rec_size);
+    if (recs_per_io == 0u) { recs_per_io = 1u; }
+    uint32_t pos = start_pos;
+    int emitted = 0;
+    while (pos < total) {
+        uint32_t rem = total - pos;
+        uint32_t want = rem < recs_per_io ? rem : recs_per_io;
+        if (read_exact_sync(fs, fd, io_buf, (size_t)want * hdr.rec_size) < 0) {
+            fs->close(fd);
+            return -12;
+        }
+        for (uint32_t i = 0; i < want; i++) {
+            mrol_record_t rec;
+            meter_log_unpack_mrol(io_buf + (size_t)i * hdr.rec_size,
+                                  hdr.n_channels, hdr.minmax_ch, &rec);
+            pos++;
+            if (rec.bucket_idx < start_bucket_idx) { continue; }
+            if (end_bucket_idx != 0xFFFFFFFFu && rec.bucket_idx > end_bucket_idx) {
+                fs->close(fd);
+                return emitted;
+            }
+            cb(ctx, &rec);
+            emitted++;
+        }
+    }
+    fs->close(fd);
+    return emitted;
 }

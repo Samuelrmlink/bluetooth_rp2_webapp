@@ -44,7 +44,8 @@
 #define PEX_META_STR(k, v)
 #define PEX_EXPORT(fn)
 #define PEX_PTR_TABLE
-#define pex_avail(sym)   0
+static int m_psram_enabled = 0;
+#define pex_avail(sym)   (m_psram_enabled)
 
 typedef struct pex_mod pex_mod_t;
 typedef struct pex_host { uint32_t size; } pex_host_t;
@@ -171,12 +172,15 @@ static pex_task_fn m_tick_cb = NULL;
 static pex_bus_op_fn m_op_status = NULL;
 static pex_bus_op_fn m_op_control = NULL;
 static pex_bus_op_fn m_op_log_config = NULL;
+static pex_bus_op_fn m_op_log_sessions = NULL;
+static pex_bus_op_fn m_op_log_control = NULL;
 static pex_bus_op_fn m_op_log_query = NULL;
 static pex_bus_op_fn m_op_pd_query = NULL;
 
 static int  m_emitted_roster = 0;
 static char m_last_pd_chunk[1536];
-static char m_last_log_chunk[1536];
+static char m_last_log_chunk[4096];
+static char m_log_chunk_hist[8][4096];
 static int  m_pd_chunks = 0;
 static int  m_log_chunks = 0;
 
@@ -185,6 +189,7 @@ static char   m_cfg_file[512];
 static size_t m_cfg_len = 0;
 static int    m_sd_present = 0;
 
+#define MOCK_MAX_VFILES 24
 typedef struct {
     int       used;
     char      path[128];
@@ -192,7 +197,7 @@ typedef struct {
     size_t    len;
     size_t    cap;
 } mock_vfile_t;
-static mock_vfile_t m_vfiles[8];
+static mock_vfile_t m_vfiles[MOCK_MAX_VFILES];
 
 typedef struct {
     int   used;
@@ -209,7 +214,7 @@ typedef struct {
     void     *arg;
     int       rc;
 } mock_sd_cb_t;
-static mock_sd_cb_t m_sd_q[16];
+static mock_sd_cb_t m_sd_q[32];
 static int m_sd_qh = 0, m_sd_qt = 0;
 static int m_sd_writes_seen = 0;
 static int m_sd_reads_seen = 0;
@@ -217,9 +222,11 @@ static char m_sd_op_log[64];
 static int m_sd_op_log_n = 0;
 
 static void mock_sd_reset(void) {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < MOCK_MAX_VFILES; i++) {
         free(m_vfiles[i].data);
         memset(&m_vfiles[i], 0, sizeof(m_vfiles[i]));
+    }
+    for (int i = 0; i < 8; i++) {
         memset(&m_fds[i], 0, sizeof(m_fds[i]));
     }
     m_sd_qh = m_sd_qt = 0;
@@ -229,28 +236,34 @@ static void mock_sd_reset(void) {
     m_sd_op_log[0] = '\0';
 }
 
+static int mock_open_fd_count(void) {
+    int c = 0;
+    for (int i = 0; i < 8; i++) { if (m_fds[i].used) c++; }
+    return c;
+}
+
 static void mock_sd_push_cb(pex_fs_cb cb, void *arg, int rc) {
-    m_sd_q[m_sd_qt % 16].active = 1;
-    m_sd_q[m_sd_qt % 16].cb = cb;
-    m_sd_q[m_sd_qt % 16].arg = arg;
-    m_sd_q[m_sd_qt % 16].rc = rc;
+    m_sd_q[m_sd_qt % 32].active = 1;
+    m_sd_q[m_sd_qt % 32].cb = cb;
+    m_sd_q[m_sd_qt % 32].arg = arg;
+    m_sd_q[m_sd_qt % 32].rc = rc;
     m_sd_qt++;
 }
 
 static int mock_sd_pump_one(void) {
     if (m_sd_qh == m_sd_qt) { return 0; }
-    mock_sd_cb_t item = m_sd_q[m_sd_qh % 16];
+    mock_sd_cb_t item = m_sd_q[m_sd_qh % 32];
     m_sd_qh++;
     if (item.active && item.cb) { item.cb(item.arg, item.rc); }
     return 1;
 }
 
 static mock_vfile_t *mock_vf_find(const char *path, int create) {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < MOCK_MAX_VFILES; i++) {
         if (m_vfiles[i].used && strcmp(m_vfiles[i].path, path) == 0) { return &m_vfiles[i]; }
     }
     if (!create) { return NULL; }
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < MOCK_MAX_VFILES; i++) {
         if (!m_vfiles[i].used) {
             m_vfiles[i].used = 1;
             snprintf(m_vfiles[i].path, sizeof(m_vfiles[i].path), "%s", path);
@@ -267,18 +280,28 @@ static uint32_t pex_ms(void) { return m_now_ms; }
 static int64_t  pex_sys_time(void) { return 1750000000LL; }
 static void    *pex_alloc_long(size_t n) { return malloc(n); }
 static void     pex_free(void *p) { free(p); }
-static int      pex_psram_info(pex_psram_info_t *o) { memset(o, 0, sizeof(*o)); return PEX_OK; }
-static void    *pex_psram_alloc(size_t n) { (void)n; return NULL; }
-static void     pex_psram_free(void *p) { (void)p; }
+static int      pex_psram_info(pex_psram_info_t *o) {
+    memset(o, 0, sizeof(*o));
+    if (m_psram_enabled) {
+        o->present = 1u;
+        o->size = 8u * 1024u * 1024u;
+        o->free = 4u * 1024u * 1024u;
+    }
+    return PEX_OK;
+}
+static void    *pex_psram_alloc(size_t n) { return m_psram_enabled ? malloc(n) : NULL; }
+static void     pex_psram_free(void *p) { free(p); }
 static int pex_sched_every(uint32_t ms, pex_task_fn fn, void *arg) { (void)ms; (void)arg; m_tick_cb = fn; return 1; }
 static void pex_sched_cancel(int id) { (void)id; m_tick_cb = NULL; }
 static int pex_bus_op(const char *name, pex_bus_op_fn fn, void *arg) {
     (void)arg;
-    if (strcmp(name, "usb_meter.status") == 0)     { m_op_status = fn; }
-    if (strcmp(name, "usb_meter.control") == 0)    { m_op_control = fn; }
-    if (strcmp(name, "usb_meter.log_config") == 0) { m_op_log_config = fn; }
-    if (strcmp(name, "usb_meter.log_query") == 0)  { m_op_log_query = fn; }
-    if (strcmp(name, "usb_meter.pd_query") == 0)   { m_op_pd_query = fn; }
+    if (strcmp(name, "usb_meter.status") == 0)       { m_op_status = fn; }
+    if (strcmp(name, "usb_meter.control") == 0)      { m_op_control = fn; }
+    if (strcmp(name, "usb_meter.log_config") == 0)   { m_op_log_config = fn; }
+    if (strcmp(name, "usb_meter.log_sessions") == 0) { m_op_log_sessions = fn; }
+    if (strcmp(name, "usb_meter.log_control") == 0)  { m_op_log_control = fn; }
+    if (strcmp(name, "usb_meter.log_query") == 0)    { m_op_log_query = fn; }
+    if (strcmp(name, "usb_meter.pd_query") == 0)     { m_op_pd_query = fn; }
     return PEX_OK;
 }
 static int pex_bus_emit(const char *t, const char *j) {
@@ -287,6 +310,7 @@ static int pex_bus_emit(const char *t, const char *j) {
         m_pd_chunks++;
         snprintf(m_last_pd_chunk, sizeof(m_last_pd_chunk), "%s", j ? j : "");
     } else if (strcmp(t, "usb_meter.log_chunk") == 0) {
+        snprintf(m_log_chunk_hist[m_log_chunks % 8], sizeof(m_log_chunk_hist[0]), "%s", j ? j : "");
         m_log_chunks++;
         snprintf(m_last_log_chunk, sizeof(m_last_log_chunk), "%s", j ? j : "");
     }
@@ -370,7 +394,14 @@ static int pex_fs_write(int fd, const void *b, size_t n, pex_fs_cb cb, void *a) 
         return (int)k;
     }
     mock_vfile_t *vf = &m_vfiles[m_fds[fd].vf_idx];
-    if (m_fds[fd].pos + n > vf->cap) { return PEX_ENOSPC; }
+    if (m_fds[fd].pos + n > vf->cap) {
+        size_t ncap = vf->cap ? vf->cap * 2u : 65536u;
+        while (ncap < m_fds[fd].pos + n) { ncap *= 2u; }
+        uint8_t *nd = (uint8_t *)realloc(vf->data, ncap);
+        if (!nd) { return PEX_ENOSPC; }
+        vf->data = nd;
+        vf->cap = ncap;
+    }
     memcpy(vf->data + m_fds[fd].pos, b, n);
     m_fds[fd].pos += n;
     if (m_fds[fd].pos > vf->len) { vf->len = m_fds[fd].pos; }
@@ -721,10 +752,558 @@ static void test_async_mpd_fields_and_live_priority_yield(void) {
     mock_sd_reset();
 }
 
+/* ---- Helpers for decoding fmt:4 & fmt:2 wire responses ------------------- */
+static int b64_val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static size_t test_b64_decode(const char *in, uint8_t *out, size_t out_cap) {
+    size_t len = strlen(in), o = 0;
+    for (size_t i = 0; i + 3 < len; i += 4) {
+        int a = b64_val(in[i]), b = b64_val(in[i + 1]);
+        int c = (in[i + 2] == '=') ? 0 : b64_val(in[i + 2]);
+        int d = (in[i + 3] == '=') ? 0 : b64_val(in[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0) break;
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        if (o < out_cap) out[o++] = (uint8_t)((v >> 16) & 0xFFu);
+        if (in[i + 2] != '=' && o < out_cap) out[o++] = (uint8_t)((v >> 8) & 0xFFu);
+        if (in[i + 3] != '=' && o < out_cap) out[o++] = (uint8_t)(v & 0xFFu);
+    }
+    return o;
+}
+
+static int parse_int_array(const char *js, const char *key, int32_t *out, int max_n) {
+    char pat[48]; snprintf(pat, sizeof(pat), "\"%s\":[", key);
+    const char *p = strstr(js, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    int n = 0;
+    while (*p && *p != ']' && n < max_n) {
+        char *end = NULL;
+        long long v = strtoll(p, &end, 10);
+        if (end == p) break;
+        out[n++] = (int32_t)v;
+        p = end;
+        if (*p == ',') p++;
+    }
+    return n;
+}
+
+static uint16_t t_rd_u16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t t_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void pump_ticks(int n_ticks, uint32_t dt_ms) {
+    for (int i = 0; i < n_ticks; i++) {
+        m_now_ms += dt_ms;
+        m_tick_cb(NULL);
+        while (mock_sd_pump_one()) {}
+    }
+}
+
+static void test_mrol_status_sessions_auto_tier_and_fmt4(void) {
+    m_now_ms = 20000u;
+    m_cfg_len = 0u; m_cfg_file[0] = '\0';
+    m_sd_present = 1;
+    m_psram_enabled = 1;
+    m_log_chunks = 0;
+    m_last_log_chunk[0] = '\0';
+    mock_sd_reset();
+
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+    pump_ticks(4, 20u);
+
+    fake_drv_t drv;
+    memset(&drv, 0, sizeof(drv));
+    meter_desc_t desc = make_desc("MROL55", 0u);
+    desc.n_channels = 5u;
+    const meter_coord_vtable_t *vt = meter_coord_api();
+    int id = vt->dev_register(&desc, fake_drv_ctrl, &drv);
+    CHECK(id > 0, "5-ch meter registered");
+    pump_ticks(2, 20u);
+    /* Switch to 1000 SPS -> t100ms activates, tiers_mask = 0x1F (31) */
+    vt->update_state((uint32_t)id, 1u, 1000u, 0u, 0, 0);
+
+    /* Check status & log_sessions expose tiers_mask=31 */
+    char reply[2048];
+    int rc = m_op_status(NULL, "{}", reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"tiers_mask\":31") != NULL, "status exposes tiers_mask=31");
+    rc = m_op_log_sessions(NULL, "{}", reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"tiers_mask\":31") != NULL, "log_sessions exposes tiers_mask=31");
+
+    /* Push 70 s at 100 Hz (7000 samples) with negative current (-3.5 A) & VBUS spike (+20.123456 V) */
+    uint64_t base_ts = 60000000ull; /* aligned to 60 s */
+    for (uint32_t i = 0; i < 7000u; i++) {
+        meter_sample_t smp;
+        memset(&smp, 0, sizeof(smp));
+        smp.ts_us = base_ts + (uint64_t)i * 10000ull;
+        smp.seq = i;
+        smp.values[0] = (i == 2505u) ? 20123456 : (5000000 + (int32_t)(i % 100u) * 1000);
+        smp.values[1] = (i == 3505u) ? -3500000 : 800000;
+        smp.values[2] = 600000;
+        smp.values[3] = 600000;
+        smp.values[4] = 32500 + (int32_t)i;
+        vt->ingest_samples((uint32_t)id, &smp, 1u);
+        if ((i % 200u) == 199u) { pump_ticks(4, 200u); }
+    }
+    /* Test live-edge RAM tail merge BEFORE stopping! (t1s buckets up to 69 must be visible!) */
+    meter_log_stream_t *st = meter_log_stream_find(&s_um.logger, (uint32_t)id);
+    CHECK(st != NULL, "active stream found");
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+    {
+        char live_qp[256], live_rep[3600];
+        m_log_chunks = 0;
+        snprintf(live_qp, sizeof(live_qp),
+                 "{\"serial\":\"MROL55\",\"session_id\":\"%s\",\"tier\":\"t1s\","
+                 "\"max_frame\":3400,\"target_points\":100}", sid);
+        int lrc = m_op_log_query(NULL, live_qp, live_rep, sizeof(live_rep));
+        CHECK(lrc > 0, "live-edge rollup query succeeded");
+        const char *live_js = live_rep;
+        if (strstr(live_rep, "\"pending\":true") != NULL) {
+            pump_ticks(32, 20u);
+            CHECK(m_log_chunks == 1, "live-edge SD+RAM rollup chunk emitted");
+            live_js = m_last_log_chunk;
+        }
+        int64_t live_n = 0, live_end = 0;
+        CHECK(pex_json_int(live_js, "n", &live_n) && live_n == 70,
+              "live-edge rollup merge includes all 70 buckets up to open accumulator");
+        CHECK(pex_json_int(live_js, "t_end_us", &live_end) &&
+              live_end == (int64_t)(base_ts + 69ull * 1000000ull),
+              "live-edge rollup reaches current live second (no 15-60s blank tail)");
+    }
+
+    /* Flush all pending rollups & stop session */
+    rc = m_op_log_control(NULL, "{\"serial\":\"MROL55\",\"action\":\"stop\"}", reply, sizeof(reply));
+    CHECK(rc > 0, "log_control stop ok");
+    pump_ticks(64, 100u);
+
+    /* 1. tier: "auto" on 0.2 s span -> raw */
+    char qp[256];
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"MROL55\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"auto\","
+             "\"t_start_us\":60000000,\"t_end_us\":60200000,\"target_points\":200}", sid);
+    rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"pending\":true") != NULL, "auto short span queued");
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1 && strstr(m_last_log_chunk, "\"tier\":\"raw\"") != NULL,
+          "auto selects raw for short span");
+
+    /* 2. tier: "auto" on 20 s span (target=200) -> t100ms, fmt: 4 */
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"MROL55\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"auto\","
+             "\"t_start_us\":60000000,\"t_end_us\":80000000,\"target_points\":200,\"max_frame\":3400}", sid);
+    rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"pending\":true") != NULL, "auto 20s span queued");
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1 && strstr(m_last_log_chunk, "\"tier\":\"t100ms\"") != NULL,
+          "auto selects t100ms for 20s span");
+    CHECK(strstr(m_last_log_chunk, "\"fmt\":4") != NULL, "rollup returns fmt: 4");
+    CHECK(strlen(m_last_log_chunk) <= 3400u, "PSRAM max_frame 3400 enforced");
+
+    /* 3. Explicit tier: "t1s" with ch_mask=0x10 (must auto-OR 0x03 -> 19, n_ch=3, minmax_ch=2),
+     *    max_frame=1024, verify exact fmt:4 decoding of spike (+20.123456V) & negative IBUS (-3.5A)! */
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"MROL55\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"t1s\","
+             "\"ch_mask\":16,\"max_frame\":3400,\"target_points\":100}", sid);
+    rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(rc > 0, "t1s query queued");
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1, "t1s chunk emitted");
+    CHECK(strstr(m_last_log_chunk, "\"tier\":\"t1s\"") != NULL, "tier is t1s");
+    CHECK(strstr(m_last_log_chunk, "\"bucket_us\":1000000") != NULL, "bucket_us is 1000000");
+    CHECK(strstr(m_last_log_chunk, "\"fmt\":4") != NULL, "fmt is 4");
+    CHECK(strstr(m_last_log_chunk, "\"ch_mask\":19") != NULL, "ch_mask OR'd with 0x03 -> 19");
+    CHECK(strstr(m_last_log_chunk, "\"n_ch\":3") != NULL, "n_ch is 3 selected channels");
+    CHECK(strstr(m_last_log_chunk, "\"minmax_ch\":2") != NULL, "minmax_ch is 2");
+    CHECK(strstr(m_last_log_chunk, "\"done\":true") != NULL, "70 buckets fit in one 3400 B frame");
+
+    /* Decode fmt:4 b64 payload and check quantization accuracy & negative current */
+    int64_t n_pts = 0, first_idx = -1;
+    CHECK(pex_json_int(m_last_log_chunk, "n", &n_pts) && n_pts == 70, "70 t1s buckets returned");
+    CHECK(pex_json_int(m_last_log_chunk, "first_idx", &first_idx) && first_idx == 0, "first_idx == 0");
+    int32_t q_base[8], q_step[8];
+    CHECK(parse_int_array(m_last_log_chunk, "q_base", q_base, 8) == 3, "q_base has 3 entries");
+    CHECK(parse_int_array(m_last_log_chunk, "q_step", q_step, 8) == 3, "q_step has 3 entries");
+    CHECK(q_base[1] == -3500000, "q_base[1] captures negative current -3.5 A");
+
+    char b64[3600];
+    CHECK(pex_json_str(m_last_log_chunk, "b64", b64, sizeof(b64)) == 1, "b64 extracted");
+    uint8_t raw[2560];
+    size_t rlen = test_b64_decode(b64, raw, sizeof(raw));
+    size_t rec_sz = 3u + 2u * 3u + 4u * 2u; /* 17 B */
+    CHECK(rlen == (size_t)n_pts * rec_sz, "fmt:4 record stride matches 3 + 2*n_sel + 4*minmax_ch");
+
+    uint32_t cur_idx = (uint32_t)first_idx;
+    int saw_vbus_spike = 0, saw_neg_ibus = 0;
+    for (int i = 0; i < (int)n_pts; i++) {
+        const uint8_t *p = raw + (size_t)i * rec_sz;
+        uint8_t d_idx = p[0];
+        if (i == 0) CHECK(d_idx == 0u, "first record d_idx == 0");
+        cur_idx += d_idx;
+        uint16_t cnt = t_rd_u16(p + 1);
+        CHECK(cnt == 100u, "t1s count == 100");
+        int64_t v_mean = (int64_t)q_base[0] + (int64_t)t_rd_u16(p + 3) * (int64_t)q_step[0];
+        int64_t i_mean = (int64_t)q_base[1] + (int64_t)t_rd_u16(p + 5) * (int64_t)q_step[1];
+        int64_t v_min  = (int64_t)q_base[0] + (int64_t)t_rd_u16(p + 9) * (int64_t)q_step[0];
+        int64_t v_max  = (int64_t)q_base[0] + (int64_t)t_rd_u16(p + 11) * (int64_t)q_step[0];
+        int64_t i_min  = (int64_t)q_base[1] + (int64_t)t_rd_u16(p + 13) * (int64_t)q_step[1];
+        int64_t i_max  = (int64_t)q_base[1] + (int64_t)t_rd_u16(p + 15) * (int64_t)q_step[1];
+        if (!(v_min <= v_mean + q_step[0] && v_mean <= v_max + q_step[0])) {
+            CHECK(0, "vbus min <= mean <= max");
+        }
+        if (!(i_min <= i_mean + q_step[1] && i_mean <= i_max + q_step[1])) {
+            CHECK(0, "ibus min <= mean <= max");
+        }
+        if (cur_idx == 25u && v_max >= 20123456 && v_max <= 20123456 + q_step[0]) {
+            saw_vbus_spike = 1;
+        }
+        if (cur_idx == 35u && i_min <= -3500000 && i_min >= -3500000 - q_step[1]) {
+            saw_neg_ibus = 1;
+        }
+    }
+    CHECK(saw_vbus_spike == 1, "fmt:4 accurately preserved +20.123456V spike within 1 q_step");
+    CHECK(saw_neg_ibus == 1, "fmt:4 accurately preserved -3.5A negative current within 1 q_step");
+
+    /* 4. Strict max_frame=1024 enforcement & pagination */
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"MROL55\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"t1s\","
+             "\"max_frame\":1024,\"target_points\":100}", sid);
+    rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(rc > 0, "max_frame=1024 query queued");
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1 && strlen(m_last_log_chunk) <= 1024u, "chunk strictly <= max_frame=1024");
+    CHECK(strstr(m_last_log_chunk, "\"done\":false") != NULL, "paginates under max_frame=1024");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    m_psram_enabled = 0;
+    mock_sd_reset();
+}
+
+static void test_mrol_pause_gap_gt255_and_legacy_fallback(void) {
+    m_now_ms = 30000u;
+    m_cfg_len = 0u; m_cfg_file[0] = '\0';
+    m_sd_present = 1;
+    m_psram_enabled = 1;
+    m_log_chunks = 0;
+    mock_sd_reset();
+
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+    pump_ticks(4, 20u);
+
+    fake_drv_t drv;
+    memset(&drv, 0, sizeof(drv));
+    meter_desc_t desc = make_desc("GAP77", 0u);
+    const meter_coord_vtable_t *vt = meter_coord_api();
+    int id = vt->dev_register(&desc, fake_drv_ctrl, &drv);
+    CHECK(id > 0, "meter registered for gap test");
+    pump_ticks(2, 20u);
+
+    meter_log_stream_t *st = meter_log_stream_find(&s_um.logger, (uint32_t)id);
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    /* Push 5 s (bucket 0..4), pause, resume 400 s later (bucket 405..409 -> gap 401 > 255!) */
+    for (uint32_t s = 0; s < 5u; s++) {
+        meter_sample_t smp = { .ts_us = (100ull + s) * 1000000ull, .seq = s, .values = {5000000, 100000} };
+        vt->ingest_samples((uint32_t)id, &smp, 1u);
+    }
+    char reply[512];
+    m_op_log_control(NULL, "{\"serial\":\"GAP77\",\"action\":\"pause\"}", reply, sizeof(reply));
+    pump_ticks(16, 100u);
+    m_op_log_control(NULL, "{\"serial\":\"GAP77\",\"action\":\"resume\"}", reply, sizeof(reply));
+    for (uint32_t s = 0; s < 5u; s++) {
+        meter_sample_t smp = { .ts_us = (505ull + s) * 1000000ull, .seq = 5u + s, .values = {9000000, 200000} };
+        vt->ingest_samples((uint32_t)id, &smp, 1u);
+    }
+    m_op_log_control(NULL, "{\"serial\":\"GAP77\",\"action\":\"stop\"}", reply, sizeof(reply));
+    pump_ticks(32, 100u);
+
+    /* Page 1 must stop before d_idx > 255 gap, with cursor_next = 405, done = false */
+    char qp[256];
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"GAP77\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"t1s\",\"target_points\":500}", sid);
+    m_op_log_query(NULL, qp, reply, sizeof(reply));
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1, "gap page 1 emitted");
+    CHECK(strstr(m_last_log_chunk, "\"n\":5") != NULL, "gap page 1 has 5 pre-gap buckets");
+    CHECK(strstr(m_last_log_chunk, "\"done\":false") != NULL, "gap page 1 done=false");
+    CHECK(strstr(m_last_log_chunk, "\"cursor_next\":405") != NULL, "gap page 1 cursor_next=405");
+
+    /* Page 2 with cursor=405 returns post-gap 5 buckets with first_idx=405, done=true */
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"GAP77\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"t1s\",\"target_points\":500,\"cursor\":405}", sid);
+    m_op_log_query(NULL, qp, reply, sizeof(reply));
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1, "gap page 2 emitted");
+    CHECK(strstr(m_last_log_chunk, "\"first_idx\":405") != NULL, "gap page 2 starts at first_idx=405");
+    CHECK(strstr(m_last_log_chunk, "\"n\":5") != NULL, "gap page 2 has 5 post-gap buckets");
+    CHECK(strstr(m_last_log_chunk, "\"done\":true") != NULL, "gap page 2 done=true");
+
+    /* Legacy raw-only session fallback: inject a session with ONLY .mlog (tiers_mask=1) */
+    mock_vfile_t *vf = mock_vf_find("sd:/meter_logs/GAP77/legacy01.mlog", 1);
+    CHECK(vf != NULL, "legacy vfile created");
+    mlog_file_hdr_t lhdr;
+    memset(&lhdr, 0, sizeof(lhdr));
+    lhdr.magic = MLOG_MAGIC; lhdr.version = MLOG_VERSION;
+    lhdr.hdr_size = sizeof(lhdr); lhdr.n_channels = 2u; lhdr.rec_size = 20u;
+    memcpy(vf->data, &lhdr, sizeof(lhdr));
+    vf->len = sizeof(lhdr);
+    for (uint32_t i = 0; i < 10u; i++) {
+        meter_sample_t smp = { .ts_us = 1000000ull + i * 100000ull, .seq = i, .values = {5000000, 100000} };
+        vf->len += meter_log_pack_sample(vf->data + vf->len, &smp, 2u);
+    }
+    meter_log_session_t *lse = &s_um.logger.sessions[s_um.logger.n_sessions++];
+    memset(lse, 0, sizeof(*lse));
+    snprintf(lse->serial, sizeof(lse->serial), "GAP77");
+    snprintf(lse->session_id, sizeof(lse->session_id), "legacy01");
+    snprintf(lse->path, sizeof(lse->path), "sd:/meter_logs/GAP77/legacy01.mlog");
+    lse->on_sd = 1u; lse->tiers_mask = MLOG_TIER_BIT_RAW; lse->n_channels = 2u;
+
+    m_log_chunks = 0;
+    m_op_log_query(NULL,
+                   "{\"serial\":\"GAP77\",\"session_id\":\"legacy01\",\"source\":\"sd\",\"tier\":\"auto\"}",
+                   reply, sizeof(reply));
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1 && strstr(m_last_log_chunk, "\"tier\":\"raw\"") != NULL &&
+          strstr(m_last_log_chunk, "\"n\":10") != NULL,
+          "legacy raw-only session falls back cleanly to .mlog");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    m_psram_enabled = 0;
+    mock_sd_reset();
+}
+
+static void test_supersede_fmt2_and_raw_ram_tail_seam(void) {
+    m_now_ms = 40000u;
+    m_cfg_len = 0u; m_cfg_file[0] = '\0';
+    m_sd_present = 1;
+    m_psram_enabled = 1;
+    m_log_chunks = 0;
+    mock_sd_reset();
+
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+    pump_ticks(4, 20u);
+
+    fake_drv_t drv;
+    memset(&drv, 0, sizeof(drv));
+    meter_desc_t desc = make_desc("SUP99", 0u);
+    const meter_coord_vtable_t *vt = meter_coord_api();
+    int id = vt->dev_register(&desc, fake_drv_ctrl, &drv);
+    CHECK(id > 0, "meter registered for supersede/seam test");
+    pump_ticks(2, 20u);
+
+    meter_log_stream_t *st = meter_log_stream_find(&s_um.logger, (uint32_t)id);
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    /* Push 100 samples at 100 Hz and flush to SD .mlog */
+    for (uint32_t i = 0; i < 100u; i++) {
+        meter_sample_t smp = { .ts_us = 1000000ull + i * 10000ull, .seq = i,
+                               .values = {5000000 + (int32_t)i * 100, 200000} };
+        vt->ingest_samples((uint32_t)id, &smp, 1u);
+    }
+    m_now_ms += 2500u;
+    pump_ticks(24, 100u);
+    CHECK(st->sd_bytes_written > 0u, "100 samples flushed to .mlog");
+
+    /* Push 15 MORE samples that stay unflushed in ram_ring (NOT yet on SD!) */
+    for (uint32_t i = 100u; i < 115u; i++) {
+        meter_sample_t smp = { .ts_us = 1000000ull + i * 10000ull, .seq = i,
+                               .values = {5000000 + (int32_t)i * 100, 200000} };
+        vt->ingest_samples((uint32_t)id, &smp, 1u);
+    }
+
+    /* 1. Raw SD query with fmt: 2 must return fmt: 2 AND seamlessly merge the 15 unflushed RAM tail samples! */
+    char qp[256], reply[512];
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"SUP99\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"raw\","
+             "\"fmt\":2,\"max_points\":200,\"cursor\":60}", sid);
+    int rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"pending\":true") != NULL, "fmt:2 SD raw query queued");
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 1, "fmt:2 SD raw chunk emitted");
+    CHECK(strstr(m_last_log_chunk, "\"fmt\":2") != NULL, "raw query returned fmt: 2");
+    CHECK(strstr(m_last_log_chunk, "\"seq0\":60") != NULL, "fmt:2 seq0 == 60");
+    /* 40 disk samples (60..99) + 15 RAM tail samples (100..114) = 55 total samples! */
+    int64_t got_n = 0, t_end_got = 0;
+    CHECK(pex_json_int(m_last_log_chunk, "n", &got_n) && got_n == 55,
+          "SD EOF seamlessly merged 15 unflushed RAM tail samples (40+15=55)");
+    CHECK(pex_json_int(m_last_log_chunk, "t_end_us", &t_end_got) &&
+          t_end_got == (int64_t)(1000000ull + 114ull * 10000ull),
+          "merged raw query reaches very latest live sample timestamp");
+    /* Decode fmt:2 payload byte-for-byte to verify continuity across SD->RAM seam */
+    char b64_f2[1400];
+    CHECK(pex_json_str(m_last_log_chunk, "b64", b64_f2, sizeof(b64_f2)) == 1, "fmt:2 b64 present");
+    uint8_t raw_f2[1024];
+    size_t rlen_f2 = test_b64_decode(b64_f2, raw_f2, sizeof(raw_f2));
+    CHECK(rlen_f2 == 55u * 10u, "fmt:2 decoded length == 55 * (2 + 4*2)");
+    /* Sample 40 in frame is seq 100 (first RAM tail sample!): dt=10000, VBUS=5010000 */
+    CHECK(t_rd_u16(raw_f2 + 40u * 10u) == 10000u, "fmt:2 seam sample dt_us == 10000");
+    CHECK((int32_t)t_rd_u32(raw_f2 + 40u * 10u + 2u) == 5010000, "fmt:2 seam sample VBUS exact");
+    CHECK((int32_t)t_rd_u32(raw_f2 + 54u * 10u + 2u) == 5011400, "fmt:2 final RAM tail VBUS exact");
+
+    /* 2. Superseding queued query: Q1 queued -> Q2 (supersede=true) cancels Q1 immediately */
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"SUP99\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"raw\"}", sid);
+    m_op_log_query(NULL, qp, reply, sizeof(reply));
+    int64_t q1 = 0, q2 = 0;
+    pex_json_int(reply, "query_id", &q1);
+
+    /* Non-superseding request while busy returns busy error */
+    rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+    CHECK(strstr(reply, "\"error\":\"busy\"") != NULL, "supersede=false returns busy");
+
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"SUP99\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"raw\","
+             "\"cursor\":85,\"max_points\":50,\"supersede\":true}", sid);
+    m_op_log_query(NULL, qp, reply, sizeof(reply));
+    pex_json_int(reply, "query_id", &q2);
+    CHECK(q2 > q1, "superseding query got fresh query_id");
+    CHECK(m_log_chunks == 1 && strstr(m_last_log_chunk, "\"cancelled\":true") != NULL,
+          "queued Q1 immediately emitted cancelled:true");
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 2 && strstr(m_last_log_chunk, "\"done\":true") != NULL &&
+          strstr(m_last_log_chunk, "\"cancelled\"") == NULL,
+          "Q2 ran and completed cleanly");
+
+    /* 3. Superseding mid-flight SD op + overwriting waiting qjob_next: ZERO FD leaks! */
+    m_log_chunks = 0;
+    snprintf(qp, sizeof(qp),
+             "{\"serial\":\"SUP99\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"raw\",\"supersede\":true}", sid);
+    m_op_log_query(NULL, qp, reply, sizeof(reply));
+    int64_t q3 = 0, q4 = 0, q5 = 0;
+    pex_json_int(reply, "query_id", &q3);
+    /* Start Q3 so OPEN is mid-flight */
+    m_tick_cb(NULL);
+    CHECK(s_um.qjob.state == QJOB_MLOG_OPEN, "Q3 OPEN is mid-flight");
+
+    /* Send Q4 (supersede=true) -> parks in qjob_next, sets cancel_pending */
+    m_op_log_query(NULL, qp, reply, sizeof(reply));
+    pex_json_int(reply, "query_id", &q4);
+    CHECK(s_um.qjob.cancel_pending == 1u && s_um.qjob_next.valid == 1u, "Q4 staged in qjob_next");
+
+    /* Send Q5 (supersede=true) -> cancels Q4 immediately and replaces qjob_next */
+    m_op_log_query(NULL, qp, reply, sizeof(reply));
+    pex_json_int(reply, "query_id", &q5);
+    CHECK(m_log_chunks == 1 && strstr(m_last_log_chunk, "\"cancelled\":true") != NULL,
+          "Q4 cancelled when Q5 replaced qjob_next");
+
+    /* Complete Q3's mid-flight OPEN callback -> must close Q3's newly opened fd, cancel Q3, promote Q5! */
+    mock_sd_pump_one();
+    CHECK(m_log_chunks == 2 && strstr(m_last_log_chunk, "\"cancelled\":true") != NULL,
+          "mid-flight Q3 cancelled cleanly on callback");
+    CHECK(s_um.qjob.query_id == (uint32_t)q5, "Q5 promoted into active qjob");
+    CHECK(mock_open_fd_count() == 0, "ZERO leaked SD FDs after cancelling mid-flight OPEN");
+
+    pump_ticks(32, 20u);
+    CHECK(m_log_chunks == 3 && strstr(m_last_log_chunk, "\"cancelled\"") == NULL,
+          "Q5 completed and emitted data");
+    CHECK(mock_open_fd_count() == 0, "ZERO open FDs after Q5 finishes");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    m_psram_enabled = 0;
+    mock_sd_reset();
+}
+
+static void test_1000sps_concurrent_query_zero_drop(void) {
+    m_now_ms = 50000u;
+    m_cfg_len = 0u; m_cfg_file[0] = '\0';
+    m_sd_present = 1;
+    m_psram_enabled = 1;
+    m_log_chunks = 0;
+    mock_sd_reset();
+
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+    pump_ticks(4, 20u);
+
+    fake_drv_t drv;
+    memset(&drv, 0, sizeof(drv));
+    meter_desc_t desc = make_desc("FAST1K", 0u);
+    const meter_coord_vtable_t *vt = meter_coord_api();
+    int id = vt->dev_register(&desc, fake_drv_ctrl, &drv);
+    CHECK(id > 0, "1000 SPS meter registered");
+    pump_ticks(2, 20u);
+    vt->update_state((uint32_t)id, 1u, 1000u, 0u, 0, 0);
+
+    meter_log_stream_t *st = meter_log_stream_find(&s_um.logger, (uint32_t)id);
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    /* Record 2 seconds (2000 samples at 1000 SPS) while pumping ticks */
+    uint32_t seq = 0u;
+    for (int t = 0; t < 100; t++) {
+        for (int k = 0; k < 20; k++) {
+            meter_sample_t smp = { .ts_us = 10000000ull + (uint64_t)seq * 1000ull, .seq = seq,
+                                   .values = {5000000, 1000000} };
+            vt->ingest_samples((uint32_t)id, &smp, 1u);
+            seq++;
+        }
+        m_now_ms += 20u;
+        m_tick_cb(NULL);
+        while (mock_sd_pump_one()) {}
+    }
+
+    /* Now stream 3 MORE seconds (3000 samples at 1000 SPS) concurrently with repeated
+     * SD rollup & raw queries! Must drop ZERO samples! */
+    char qp[256], reply[512];
+    int queries_issued = 0;
+    m_log_chunks = 0;
+    for (int t = 0; t < 150; t++) {
+        for (int k = 0; k < 20; k++) {
+            meter_sample_t smp = { .ts_us = 10000000ull + (uint64_t)seq * 1000ull, .seq = seq,
+                                   .values = {5000000 + (int32_t)(seq % 50u), 1000000} };
+            vt->ingest_samples((uint32_t)id, &smp, 1u);
+            seq++;
+        }
+        if (t % 30 == 10 && s_um.qjob.state == QJOB_IDLE) {
+            snprintf(qp, sizeof(qp),
+                     "{\"serial\":\"FAST1K\",\"session_id\":\"%s\",\"source\":\"sd\",\"tier\":\"%s\"}",
+                     sid, (queries_issued % 2 == 0) ? "t100ms" : "raw");
+            int rc = m_op_log_query(NULL, qp, reply, sizeof(reply));
+            if (rc > 0 && strstr(reply, "\"pending\":true") != NULL) { queries_issued++; }
+        }
+        m_now_ms += 20u;
+        m_tick_cb(NULL);
+        while (mock_sd_pump_one()) {}
+    }
+    pump_ticks(32, 20u);
+
+    CHECK(s_um.logger.sd_drops == 0u, "1000 SPS concurrent SD queries dropped ZERO samples");
+    CHECK(queries_issued >= 3 && m_log_chunks == queries_issued,
+          "all concurrent 1000 SPS rollup & raw queries completed cleanly");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    m_psram_enabled = 0;
+    mock_sd_reset();
+}
+
 int main(void) {
     test_auto_log_auto_starts_and_respects_manual_stop();
     test_default_sps_persist_and_roster_dirty_and_on_alias();
     test_async_mpd_fields_and_live_priority_yield();
+    test_mrol_status_sessions_auto_tier_and_fmt4();
+    test_mrol_pause_gap_gt255_and_legacy_fallback();
+    test_supersede_fmt2_and_raw_ram_tail_seam();
+    test_1000sps_concurrent_query_zero_drop();
     printf("usb_meter host tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

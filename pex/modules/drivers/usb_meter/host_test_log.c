@@ -717,7 +717,8 @@ static void test_psram_alloc_and_burst_absorption(const char *root_dir) {
     assert(st->pd_sd_in_psram == 1u && st->pd_buf_cap == METER_LOG_PSRAM_PD_CAP);
     assert(st->ram_in_psram == 1u && st->ram_cap == METER_LOG_PSRAM_RAM_CAP);
     assert(st->pd_ring_in_psram == 1u && st->pd_cap == METER_LOG_PSRAM_PD_RAM);
-    assert(s_psram_allocs == 6); /* sd_buf, sd_tx, pd_buf, pd_tx, ram_ring, pd_ring */
+    assert(st->mrol != NULL && st->mrol_in_psram == 1u);
+    assert(s_psram_allocs == 8); /* sd_buf, sd_tx, pd_buf, pd_tx, ram_ring, pd_ring, mrol_tx, mrol_state */
 
     char mlog_path[128], mpd_path[128];
     snprintf(mlog_path, sizeof(mlog_path), "%s", st->mlog_path);
@@ -766,6 +767,380 @@ static void test_psram_alloc_and_burst_absorption(const char *root_dir) {
     printf("PASS test_psram_alloc_and_burst_absorption\n");
 }
 
+typedef struct {
+    mrol_record_t recs[256];
+    uint32_t      n;
+} mrol_cap_t;
+
+static void mrol_cap_cb(void *ctx, const mrol_record_t *r) {
+    mrol_cap_t *c = (mrol_cap_t *)ctx;
+    if (c->n < 256u) { c->recs[c->n++] = *r; }
+}
+
+static void test_mrol_all_tiers_and_1ms_spike_survival(const char *root_dir) {
+    s_async_mode = 0;
+    s_max_write_chunk = 512u;
+    s_now_ms = 10000u;
+    s_psram_allocs = 0;
+    s_psram_frees = 0;
+
+    meter_log_fs_t fs = make_host_fs();
+    fs.psram_alloc = host_psram_alloc;
+    fs.psram_free  = host_psram_free;
+
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    meter_log_set_cfg(&lg, &cfg);
+
+    meter_desc_t desc = make_km001_desc("MROL01");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    /* Before sps > 10 is reported, t100ms is inactive -> mask = 0x1D */
+    assert(st->tiers_mask == (MLOG_TIER_BIT_RAW | MLOG_TIER_BIT_1S | MLOG_TIER_BIT_10S | MLOG_TIER_BIT_1M));
+
+    /* Set 1000 SPS -> t100ms activates -> mask = 0x1F */
+    meter_log_set_stream_sps(&lg, 1u, 1000u);
+    assert(st->tiers_mask == 0x1Fu);
+
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    /* Push 65,000 samples (65 s at 1000 SPS) starting at t = 120.000000 s.
+     * Inject a single 1 ms negative IBUS excursion (-2.5 A) at t = 150.123 s
+     * and a single 1 ms positive VBUS spike (+20.5 V) at t = 165.678 s. */
+    uint64_t base_ts = 120000000ull;
+    for (uint32_t i = 0; i < 65000u; i++) {
+        meter_sample_t smp;
+        memset(&smp, 0, sizeof(smp));
+        smp.ts_us = base_ts + (uint64_t)i * 1000ull;
+        smp.seq = i;
+        smp.values[0] = (i == 45678u) ? 20500000 : 5000000;
+        smp.values[1] = (i == 30123u) ? -2500000 : 500000;
+        smp.values[2] = 600000;
+        smp.values[3] = 600000;
+        smp.values[4] = 30000;
+        assert(meter_log_push_samples(&lg, 1u, &smp, 1u) == 1);
+        if ((i % 200u) == 199u) {
+            s_now_ms += 200u;
+            meter_log_poll(&lg);
+        }
+    }
+    assert(lg.sd_drops == 0u);
+
+    meter_log_stream_close(&lg, 1u);
+    for (int k = 0; k < 64; k++) { meter_log_poll(&lg); }
+    assert(s_psram_frees == s_psram_allocs);
+
+    /* Verify .m100ms, .m1s, .m10s, .m1m files and 1 ms spike survival into t1m! */
+    char path[128];
+    mrol_file_hdr_t hdr;
+    mrol_cap_t cap;
+
+    /* 1. t1m: 65 s starting at 120 s -> 2 buckets (idx 0 = 60000 samples, idx 1 = 5000 samples) */
+    meter_log_build_tier_path(&lg, "MROL01", sid, MLOG_TIER_1M, path, sizeof(path));
+    memset(&cap, 0, sizeof(cap));
+    int n1m = meter_log_mrol_read_file_sync(&fs, path, 0u, 0xFFFFFFFFu, &hdr, mrol_cap_cb, &cap);
+    assert(n1m == 2 && cap.n == 2u);
+    assert(hdr.magic == MROL_MAGIC && hdr.version == 1u && hdr.hdr_size == 64u);
+    assert(hdr.tier_id == MLOG_TIER_1M && hdr.bucket_us == 60000000u && hdr.t0_us == 120000000ull);
+    assert(hdr.n_channels == 5u && hdr.minmax_ch == 2u);
+    assert(cap.recs[0].bucket_idx == 0u && cap.recs[0].count == 60000u);
+    assert(cap.recs[0].max[0] == 20500000);  /* 1 ms VBUS spike survived into 1-minute rollup! */
+    assert(cap.recs[0].min[0] == 5000000);
+    assert(cap.recs[0].min[1] == -2500000);  /* 1 ms negative IBUS excursion survived into t1m! */
+    assert(cap.recs[0].max[1] == 500000);
+    /* Exact integer mean of bucket 0 VBUS: (59999*5000000 + 20500000) / 60000 = 5000258 */
+    assert(cap.recs[0].mean[0] == 5000258);
+    assert(cap.recs[1].bucket_idx == 1u && cap.recs[1].count == 5000u);
+    assert(cap.recs[1].mean[0] == 5000000 && cap.recs[1].max[0] == 5000000);
+
+    /* 2. t10s: 7 buckets (0..6); spike at i=45678 -> bucket 4, neg at i=30123 -> bucket 3 */
+    meter_log_build_tier_path(&lg, "MROL01", sid, MLOG_TIER_10S, path, sizeof(path));
+    memset(&cap, 0, sizeof(cap));
+    int n10s = meter_log_mrol_read_file_sync(&fs, path, 0u, 0xFFFFFFFFu, &hdr, mrol_cap_cb, &cap);
+    assert(n10s == 7 && cap.n == 7u);
+    assert(cap.recs[3].min[1] == -2500000 && cap.recs[3].count == 10000u);
+    assert(cap.recs[4].max[0] == 20500000 && cap.recs[4].count == 10000u);
+
+    /* 3. t1s: 65 buckets; O(1) direct probe at idx 45 finds VBUS spike */
+    meter_log_build_tier_path(&lg, "MROL01", sid, MLOG_TIER_1S, path, sizeof(path));
+    memset(&cap, 0, sizeof(cap));
+    int n1s = meter_log_mrol_read_file_sync(&fs, path, 45u, 45u, &hdr, mrol_cap_cb, &cap);
+    assert(n1s == 1 && cap.recs[0].bucket_idx == 45u && cap.recs[0].max[0] == 20500000);
+    assert(cap.recs[0].count == 1000u);
+
+    /* 4. t100ms: 650 buckets; O(1) direct probe at idx 301 finds neg IBUS */
+    meter_log_build_tier_path(&lg, "MROL01", sid, MLOG_TIER_100MS, path, sizeof(path));
+    memset(&cap, 0, sizeof(cap));
+    int n100 = meter_log_mrol_read_file_sync(&fs, path, 301u, 301u, &hdr, mrol_cap_cb, &cap);
+    assert(n100 == 1 && cap.recs[0].bucket_idx == 301u && cap.recs[0].min[1] == -2500000);
+    assert(cap.recs[0].count == 100u);
+
+    meter_log_deinit(&lg);
+    printf("PASS test_mrol_all_tiers_and_1ms_spike_survival\n");
+}
+
+static void test_mrol_conditional_t100ms_and_sram_fallback(const char *root_dir) {
+    s_async_mode = 0;
+    s_max_write_chunk = 512u;
+    s_now_ms = 20000u;
+
+    /* Case A: PSRAM available, starts at 10 SPS (no t100ms), switches mid-session to 50 SPS */
+    meter_log_fs_t fs = make_host_fs();
+    fs.psram_alloc = host_psram_alloc;
+    fs.psram_free  = host_psram_free;
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    meter_log_set_cfg(&lg, &cfg);
+
+    meter_desc_t desc = make_km001_desc("COND01");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    meter_log_set_stream_sps(&lg, 1u, 10u);
+    assert((st->tiers_mask & MLOG_TIER_BIT_100MS) == 0u);
+
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    /* Push 5 samples in [10.0s .. 10.4s] at 10 SPS (VBUS = 5V) */
+    for (uint32_t i = 0; i < 5u; i++) {
+        meter_sample_t smp = { .ts_us = 10000000ull + (uint64_t)i * 100000ull, .seq = i,
+                               .values = {5000000, 100000, 0, 0, 0} };
+        meter_log_push_samples(&lg, 1u, &smp, 1u);
+    }
+    /* Mid-session rate switch 10 -> 50 SPS: t100ms lazily activates! */
+    meter_log_set_stream_sps(&lg, 1u, 50u);
+    assert((st->tiers_mask & MLOG_TIER_BIT_100MS) != 0u);
+    /* Push 25 samples in [10.50s .. 10.98s] at 50 SPS (VBUS = 9V, one spike 12V) */
+    for (uint32_t i = 0; i < 25u; i++) {
+        meter_sample_t smp = { .ts_us = 10500000ull + (uint64_t)i * 20000ull, .seq = 5u + i,
+                               .values = {i == 10u ? 12000000 : 9000000, 200000, 0, 0, 0} };
+        meter_log_push_samples(&lg, 1u, &smp, 1u);
+    }
+    meter_log_stream_close(&lg, 1u);
+    for (int k = 0; k < 32; k++) { meter_log_poll(&lg); }
+
+    /* Verify t1s bucket 0 has ALL 30 samples (5 from pre-switch + 25 from post-switch),
+     * min=5V, max=12V, exact mean = (5*5M + 24*9M + 12M)/30 = 8,433,333 */
+    char path[128];
+    mrol_cap_t cap;
+    mrol_file_hdr_t hdr;
+    meter_log_build_tier_path(&lg, "COND01", sid, MLOG_TIER_1S, path, sizeof(path));
+    memset(&cap, 0, sizeof(cap));
+    assert(meter_log_mrol_read_file_sync(&fs, path, 0u, 0xFFFFFFFFu, &hdr, mrol_cap_cb, &cap) == 1);
+    assert(cap.recs[0].count == 30u);
+    assert(cap.recs[0].min[0] == 5000000 && cap.recs[0].max[0] == 12000000);
+    assert(cap.recs[0].mean[0] == 8433333);
+
+    /* Verify .m100ms exists for the post-switch 5 buckets */
+    meter_log_build_tier_path(&lg, "COND01", sid, MLOG_TIER_100MS, path, sizeof(path));
+    memset(&cap, 0, sizeof(cap));
+    assert(meter_log_mrol_read_file_sync(&fs, path, 0u, 0xFFFFFFFFu, &hdr, mrol_cap_cb, &cap) == 5);
+    meter_log_deinit(&lg);
+
+    /* Case B: No PSRAM (SRAM fallback) -> skips t100ms even at 1000 SPS, writes t1s/t10s/t1m */
+    meter_log_fs_t sram_fs = make_host_fs();
+    meter_log_init(&lg, &sram_fs);
+    meter_log_set_cfg(&lg, &cfg);
+    meter_desc_t desc2 = make_km001_desc("SRAM01");
+    st = meter_log_stream_open(&lg, 2u, &desc2);
+    assert(st != NULL && st->mrol != NULL && st->mrol_in_psram == 0u);
+    meter_log_set_stream_sps(&lg, 2u, 1000u);
+    assert((st->tiers_mask & MLOG_TIER_BIT_100MS) == 0u);
+    assert(st->tiers_mask == (MLOG_TIER_BIT_RAW | MLOG_TIER_BIT_1S | MLOG_TIER_BIT_10S | MLOG_TIER_BIT_1M));
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+    for (uint32_t i = 0; i < 30u; i++) {
+        meter_sample_t smp = { .ts_us = 1000000ull + (uint64_t)i * 100000ull, .seq = i,
+                               .values = {5000000, 300000, 0, 0, 0} };
+        meter_log_push_samples(&lg, 2u, &smp, 1u);
+    }
+    meter_log_stream_close(&lg, 2u);
+    for (int k = 0; k < 32; k++) { meter_log_poll(&lg); }
+
+    struct stat fst;
+    meter_log_build_tier_path(&lg, "SRAM01", sid, MLOG_TIER_100MS, path, sizeof(path));
+    assert(stat(path, &fst) != 0); /* no .m100ms in SRAM fallback */
+    meter_log_build_tier_path(&lg, "SRAM01", sid, MLOG_TIER_1S, path, sizeof(path));
+    assert(stat(path, &fst) == 0); /* .m1s written cleanly */
+    meter_log_deinit(&lg);
+    printf("PASS test_mrol_conditional_t100ms_and_sram_fallback\n");
+}
+
+static void test_mrol_pause_sparse_probe_and_ram_tail(const char *root_dir) {
+    s_async_mode = 0;
+    s_max_write_chunk = 512u;
+    s_now_ms = 30000u;
+
+    meter_log_fs_t fs = make_host_fs();
+    fs.psram_alloc = host_psram_alloc;
+    fs.psram_free  = host_psram_free;
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    meter_log_set_cfg(&lg, &cfg);
+
+    meter_desc_t desc = make_km001_desc("PAUSE01");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    /* Push 10 s of samples (t = 100..109 s, bucket_idx 0..9) */
+    for (uint32_t s = 0; s < 10u; s++) {
+        meter_sample_t smp = { .ts_us = (100ull + s) * 1000000ull, .seq = s,
+                               .values = {5000000 + (int32_t)s * 10000, 100000, 0, 0, 0} };
+        meter_log_push_samples(&lg, 1u, &smp, 1u);
+    }
+    /* Pause -> flush completed buckets, then resume 500 s later (t = 610..615 s, bucket_idx 510..515) */
+    assert(meter_log_rec_control(&lg, 1u, MLOG_ACT_PAUSE) == 0);
+    meter_log_poll(&lg);
+    assert(meter_log_rec_control(&lg, 1u, MLOG_ACT_RESUME) == 0);
+    for (uint32_t s = 0; s < 6u; s++) {
+        meter_sample_t smp = { .ts_us = (610ull + s) * 1000000ull, .seq = 10u + s,
+                               .values = {9000000 + (int32_t)s * 10000, 200000, 0, 0, 0} };
+        meter_log_push_samples(&lg, 1u, &smp, 1u);
+    }
+
+    /* Before closing: verify RAM tail returns unflushed buckets + live open accumulator! */
+    uint64_t t0_live = 0u;
+    uint32_t disk_recs = 0u;
+    assert(meter_log_mrol_stream_info(st, MLOG_TIER_1S, &t0_live, &disk_recs) == 1);
+    assert(t0_live == 100000000ull);
+    mrol_cap_t tail;
+    memset(&tail, 0, sizeof(tail));
+    uint32_t got_tail = meter_log_mrol_ram_tail(st, MLOG_TIER_1S, 510u, 0xFFFFFFFFu, mrol_cap_cb, &tail);
+    assert(got_tail == 6u && tail.n == 6u);
+    assert(tail.recs[0].bucket_idx == 510u && tail.recs[0].mean[0] == 9000000);
+    assert(tail.recs[5].bucket_idx == 515u && tail.recs[5].mean[0] == 9050000);
+
+    /* Also verify live t1m open accumulator synthesizes from finer tier open bucket! */
+    memset(&tail, 0, sizeof(tail));
+    uint32_t got_1m = meter_log_mrol_ram_tail(st, MLOG_TIER_1M, 0u, 0xFFFFFFFFu, mrol_cap_cb, &tail);
+    assert(got_1m >= 2u); /* bucket 1 (t=100s) and bucket 10 (t=610s) */
+
+    meter_log_stream_close(&lg, 1u);
+    for (int k = 0; k < 32; k++) { meter_log_poll(&lg); }
+
+    /* Verify on-disk .m1s is strictly sparse (16 records: 0..9 and 510..515, zero empty buckets) */
+    char path[128];
+    mrol_file_hdr_t hdr;
+    mrol_cap_t cap;
+    meter_log_build_tier_path(&lg, "PAUSE01", sid, MLOG_TIER_1S, path, sizeof(path));
+    memset(&cap, 0, sizeof(cap));
+    assert(meter_log_mrol_read_file_sync(&fs, path, 0u, 0xFFFFFFFFu, &hdr, mrol_cap_cb, &cap) == 16);
+    assert(cap.recs[9].bucket_idx == 9u && cap.recs[10].bucket_idx == 510u && cap.recs[15].bucket_idx == 515u);
+
+    /* Probe inside pause gap (start=250) -> lands cleanly on 510 */
+    memset(&cap, 0, sizeof(cap));
+    assert(meter_log_mrol_read_file_sync(&fs, path, 250u, 0xFFFFFFFFu, &hdr, mrol_cap_cb, &cap) == 6);
+    assert(cap.recs[0].bucket_idx == 510u);
+
+    /* Probe after pause gap (start=512) -> binary search fallback lands cleanly on 512 */
+    memset(&cap, 0, sizeof(cap));
+    assert(meter_log_mrol_read_file_sync(&fs, path, 512u, 514u, &hdr, mrol_cap_cb, &cap) == 3);
+    assert(cap.recs[0].bucket_idx == 512u && cap.recs[2].bucket_idx == 514u);
+
+    meter_log_deinit(&lg);
+    printf("PASS test_mrol_pause_sparse_probe_and_ram_tail\n");
+}
+
+static void test_mrol_dir_scan_and_6file_quota_delete(const char *root_dir) {
+    s_async_mode = 1;
+    s_max_write_chunk = 512u;
+    s_now_ms = 40000u;
+
+    meter_log_fs_t fs = make_host_fs();
+    fs.psram_alloc = host_psram_alloc;
+    fs.psram_free  = host_psram_free;
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    meter_log_set_cfg(&lg, &cfg);
+
+    /* 1. Record a session that produces ALL 6 files (.mlog, .mpd, .m100ms, .m1s, .m10s, .m1m) */
+    meter_desc_t desc = make_km001_desc("DEL6");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    meter_log_set_stream_sps(&lg, 1u, 1000u);
+    char sid_full[32];
+    snprintf(sid_full, sizeof(sid_full), "%s", st->session_id);
+
+    meter_sample_t smp = { .ts_us = 1000000ull, .seq = 0, .values = {5000000, 100000, 0, 0, 0} };
+    meter_log_push_samples(&lg, 1u, &smp, 1u);
+    meter_pd_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.ts_us = 1000000ull; ev.kind = METER_PD_EV_ATTACH;
+    meter_log_push_pd(&lg, 1u, &ev);
+    meter_log_stream_close(&lg, 1u);
+    for (int k = 0; k < 128; k++) { meter_log_poll(&lg); pump_deferred(); }
+
+    /* Verify all 6 files exist on disk */
+    const char *exts[6] = { ".mlog", ".mpd", ".m100ms", ".m1s", ".m10s", ".m1m" };
+    struct stat fst;
+    for (int e = 0; e < 6; e++) {
+        char p[160];
+        snprintf(p, sizeof(p), "%s/DEL6/%s%s", root_dir, sid_full, exts[e]);
+        assert(stat(p, &fst) == 0);
+    }
+
+    /* 2. Create a legacy raw-only .mlog file alongside it */
+    char leg_path[160];
+    snprintf(leg_path, sizeof(leg_path), "%s/DEL6/legacy_raw.mlog", root_dir);
+    FILE *lf = fopen(leg_path, "wb");
+    assert(lf != NULL);
+    mlog_file_hdr_t lhdr;
+    memset(&lhdr, 0, sizeof(lhdr));
+    lhdr.magic = MLOG_MAGIC; lhdr.version = MLOG_VERSION;
+    lhdr.hdr_size = sizeof(lhdr); lhdr.n_channels = 2u; lhdr.rec_size = 20u;
+    fwrite(&lhdr, 1, sizeof(lhdr), lf);
+    fclose(lf);
+
+    meter_log_deinit(&lg);
+
+    /* 3. Fresh logger scans directory: verify tiers_mask & rollup_bytes */
+    meter_log_init(&lg, &fs);
+    meter_log_set_cfg(&lg, &cfg);
+    meter_log_request_scan(&lg);
+    for (int k = 0; k < 32; k++) { meter_log_poll(&lg); pump_deferred(); }
+
+    int found_full = 0, found_leg = 0;
+    for (uint32_t i = 0; i < lg.n_sessions; i++) {
+        if (strcmp(lg.sessions[i].session_id, sid_full) == 0) {
+            assert(lg.sessions[i].tiers_mask == 0x1Fu);
+            assert(lg.sessions[i].rollup_bytes > 0u);
+            assert(lg.sessions[i].has_pd == 1u);
+            found_full = 1;
+        } else if (strcmp(lg.sessions[i].session_id, "legacy_raw") == 0) {
+            assert(lg.sessions[i].tiers_mask == MLOG_TIER_BIT_RAW);
+            assert(lg.sessions[i].rollup_bytes == 0u);
+            found_leg = 1;
+        }
+    }
+    assert(found_full == 1 && found_leg == 1);
+
+    /* 4. Async delete of 6-file session removes ALL 6 files cleanly */
+    assert(meter_log_delete_session(&lg, "DEL6", sid_full) == 0);
+    for (int k = 0; k < 64; k++) { meter_log_poll(&lg); pump_deferred(); }
+    assert(lg.del_pending == 0u && lg.del_q_cnt == 0u);
+    for (int e = 0; e < 6; e++) {
+        char p[160];
+        snprintf(p, sizeof(p), "%s/DEL6/%s%s", root_dir, sid_full, exts[e]);
+        assert(stat(p, &fst) != 0);
+    }
+    /* Legacy session still intact */
+    assert(stat(leg_path, &fst) == 0);
+
+    s_async_mode = 0;
+    meter_log_deinit(&lg);
+    printf("PASS test_mrol_dir_scan_and_6file_quota_delete\n");
+}
+
 int main(void) {
     char tmp_sync[]  = "/tmp/mlog_test_sync_XXXXXX";
     char tmp_async[] = "/tmp/mlog_test_async_XXXXXX";
@@ -773,12 +1148,20 @@ int main(void) {
     char tmp_minf[]  = "/tmp/mlog_test_minf_XXXXXX";
     char tmp_pdi[]   = "/tmp/mlog_test_pdi_XXXXXX";
     char tmp_psram[] = "/tmp/mlog_test_psram_XXXXXX";
+    char tmp_mrol1[] = "/tmp/mlog_test_mrol1_XXXXXX";
+    char tmp_mrol2[] = "/tmp/mlog_test_mrol2_XXXXXX";
+    char tmp_mrol3[] = "/tmp/mlog_test_mrol3_XXXXXX";
+    char tmp_mrol4[] = "/tmp/mlog_test_mrol4_XXXXXX";
     assert(mkdtemp(tmp_sync) != NULL);
     assert(mkdtemp(tmp_async) != NULL);
     assert(mkdtemp(tmp_quota) != NULL);
     assert(mkdtemp(tmp_minf) != NULL);
     assert(mkdtemp(tmp_pdi) != NULL);
     assert(mkdtemp(tmp_psram) != NULL);
+    assert(mkdtemp(tmp_mrol1) != NULL);
+    assert(mkdtemp(tmp_mrol2) != NULL);
+    assert(mkdtemp(tmp_mrol3) != NULL);
+    assert(mkdtemp(tmp_mrol4) != NULL);
 
     test_base64_vectors();
     test_mlog_write_seek_decimate_and_paginate(tmp_sync, 0);
@@ -788,6 +1171,10 @@ int main(void) {
     test_live_batch_v2_zero_drop();
     test_pd_flush_independence(tmp_pdi);
     test_psram_alloc_and_burst_absorption(tmp_psram);
+    test_mrol_all_tiers_and_1ms_spike_survival(tmp_mrol1);
+    test_mrol_conditional_t100ms_and_sram_fallback(tmp_mrol2);
+    test_mrol_pause_sparse_probe_and_ram_tail(tmp_mrol3);
+    test_mrol_dir_scan_and_6file_quota_delete(tmp_mrol4);
 
     printf("ALL meter_log host tests PASSED!\n");
     return 0;

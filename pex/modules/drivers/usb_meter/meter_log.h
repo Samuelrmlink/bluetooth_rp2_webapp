@@ -17,6 +17,36 @@
 #define MLOG_VERSION          1u
 #define MPD_MAGIC             0x44504D55u /* 'U','M','P','D' LE */
 #define MPD_VERSION           1u
+#define MROL_MAGIC            0x4C4F524Du /* 'M','R','O','L' LE */
+#define MROL_VERSION          1u
+#define MROL_MINMAX_CH        2u          /* VBUS (ch 0) + IBUS (ch 1) */
+
+/* Rollup tier IDs & bitmask (shared with usb_meter wire protocol) */
+#define MLOG_TIER_RAW         0u
+#define MLOG_TIER_100MS       1u
+#define MLOG_TIER_1S          2u
+#define MLOG_TIER_10S         3u
+#define MLOG_TIER_1M          4u
+#define MLOG_NUM_ROLLUPS      4u
+#define MLOG_TIER_AUTO        0xFEu
+#define MLOG_TIER_INVALID     0xFFu
+
+#define MLOG_TIER_BIT_RAW     (1u << MLOG_TIER_RAW)
+#define MLOG_TIER_BIT_100MS   (1u << MLOG_TIER_100MS)
+#define MLOG_TIER_BIT_1S      (1u << MLOG_TIER_1S)
+#define MLOG_TIER_BIT_10S     (1u << MLOG_TIER_10S)
+#define MLOG_TIER_BIT_1M      (1u << MLOG_TIER_1M)
+
+#define MROL_PSRAM_CAP_100MS  (16u * 1024u)
+#define MROL_PSRAM_CAP_1S     (8u  * 1024u)
+#define MROL_PSRAM_CAP_10S    (4u  * 1024u)
+#define MROL_PSRAM_CAP_1M     (4u  * 1024u)
+#define MROL_PSRAM_TX_CAP     4096u
+
+#define MROL_SRAM_CAP_1S      1024u
+#define MROL_SRAM_CAP_10S     512u
+#define MROL_SRAM_CAP_1M      512u
+#define MROL_SRAM_TX_CAP      512u
 
 #if defined(PEX_HOST_SIDE) || defined(METER_LOG_HOST_TEST)
 #define METER_LOG_CHUNK_BYTES 4096u       /* 4 KiB SD write staging buffer */
@@ -121,6 +151,65 @@ typedef struct {
     uint8_t  _pad[44];
 } mpd_file_hdr_t;
 
+/* On-disk fixed 64-byte MROL header (.m100ms, .m1s, .m10s, .m1m).
+ * Records follow at offset 64 with fixed stride `8 + 4*n_channels + 8*minmax_ch`:
+ *   [0..3]                 uint32_t bucket_idx (LE)
+ *   [4..5]                 uint16_t count      (LE)
+ *   [6..7]                 uint16_t flags      (LE)
+ *   [8 .. 8+4*n_ch-1]      int32_t  mean[n_ch] (LE)
+ *   [.. +4*minmax_ch]      int32_t  min[minmax_ch] (LE)
+ *   [.. +4*minmax_ch]      int32_t  max[minmax_ch] (LE) */
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t hdr_size;
+    uint16_t rec_size;
+    uint8_t  tier_id;        /* 1..4 (t100ms..t1m) */
+    uint8_t  n_channels;
+    uint8_t  minmax_ch;      /* 2 (or n_channels if < 2) */
+    uint8_t  flags;
+    uint16_t reserved;
+    uint32_t bucket_us;      /* 100000 / 1000000 / 10000000 / 60000000 */
+    uint32_t reserved2;
+    uint64_t t0_us;          /* first_ts - first_ts % bucket_us */
+    char     session_id[32];
+} mrol_file_hdr_t;
+
+typedef struct {
+    uint32_t bucket_idx;
+    uint16_t count;
+    uint16_t flags;
+    int32_t  mean[METER_MAX_CHANNELS];
+    int32_t  min[MROL_MINMAX_CH];
+    int32_t  max[MROL_MINMAX_CH];
+} mrol_record_t;
+
+typedef struct {
+    uint8_t  active;
+    uint8_t  has_open;
+    uint8_t  hdr_queued;
+    uint8_t  dirty;
+    uint8_t  force_flush;
+    uint8_t  _pad[3];
+    uint64_t t0_us;
+    uint32_t bucket_idx;
+    uint32_t count;
+    int64_t  sum[METER_MAX_CHANNELS];
+    int32_t  min[MROL_MINMAX_CH];
+    int32_t  max[MROL_MINMAX_CH];
+    uint8_t *buf;
+    uint32_t cap;
+    uint32_t rd;
+    uint32_t fill;
+    uint32_t bytes_written;
+    uint32_t last_flush_ms;
+} mrol_tier_t;
+
+typedef struct {
+    mrol_tier_t tiers[MLOG_NUM_ROLLUPS];
+    /* Staging ring buffers follow inline in the same PSRAM/SRAM allocation */
+} mrol_state_t;
+
 /* Global logger configuration */
 typedef struct {
     uint8_t  auto_log;       /* 1 = auto-create SD .mlog/.mpd on meter attach */
@@ -141,6 +230,7 @@ typedef struct {
     char     path[120];
     uint32_t mlog_bytes;
     uint32_t mpd_bytes;
+    uint32_t rollup_bytes;
     uint32_t sample_count;
     uint32_t pd_count;
     uint64_t t_start_us;
@@ -149,6 +239,7 @@ typedef struct {
     uint8_t  on_sd;          /* 1 = backed by .mlog on SD */
     uint8_t  has_pd;         /* 1 = has .mpd or RAM PD events */
     uint8_t  n_channels;
+    uint8_t  tiers_mask;     /* bit0=raw, bit1=t100ms, bit2=t1s, bit3=t10s, bit4=t1m */
 } meter_log_session_t;
 
 #define MLOG_REC_STOPPED      0u
@@ -222,6 +313,12 @@ typedef struct {
     uint8_t      pd_ring_in_psram;
     uint8_t      sd_in_psram;
     uint8_t      pd_sd_in_psram;
+
+    /* Multi-rate LOD rollup state (PSRAM or compact SRAM fallback) */
+    mrol_state_t *mrol;
+    uint16_t      cur_sps;
+    uint8_t       mrol_in_psram;
+    uint8_t       tiers_mask;
 } meter_log_stream_t;
 
 /* Decimated query result (compact packed records ready for base64 encoding) */
@@ -257,10 +354,11 @@ typedef enum {
     MLOG_IO_WRITE_MLOG,
     MLOG_IO_OPEN_MPD,
     MLOG_IO_WRITE_MPD,
+    MLOG_IO_OPEN_MROL,
+    MLOG_IO_WRITE_MROL,
     MLOG_IO_LIST_ROOT,
     MLOG_IO_LIST_SER,
-    MLOG_IO_DEL_MLOG,
-    MLOG_IO_DEL_MPD,
+    MLOG_IO_DEL_FILE,
 } meter_log_io_state_t;
 
 typedef struct {
@@ -288,20 +386,27 @@ typedef struct {
     meter_log_io_state_t io_state;
     int                  io_fd;
     int                  io_slot;
+    uint8_t              io_tier;          /* 0..3 for MLOG_IO_*_MROL */
     uint8_t              io_is_first_write;
     uint8_t              scan_requested;
     uint8_t              scan_active;
     uint32_t             scan_dir_idx;
     uint32_t             scan_n_dirs;
     char                 scan_dirs[16][32];
-    char                 del_mlog_path[128];
-    char                 del_mpd_path[128];
+    char                 del_base_path[112];
+    uint8_t              del_file_idx;     /* 0..5 across 6 session extensions */
     uint8_t              del_pending;
     meter_log_del_req_t  del_q[METER_LOG_DEL_Q_CAP];
     uint8_t              del_q_head;
     uint8_t              del_q_cnt;
     uint64_t             del_cur_bytes;
     uint64_t             del_pending_bytes;
+    /* Shared rollup inflight write buffer (4 KiB PSRAM or 512 B SRAM) */
+    uint8_t             *mrol_tx;
+    uint32_t             mrol_tx_cap;
+    uint32_t             mrol_tx_len;
+    uint32_t             mrol_tx_off;
+    uint8_t              mrol_tx_in_psram;
     uint32_t             last_media_ms;
     uint32_t             quota_drops;
     uint32_t             sd_drops;
@@ -325,7 +430,10 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
                            const meter_sample_t *samples, size_t count);
 int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_t *ev);
 int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action);
+void meter_log_set_stream_sps(meter_logger_t *lg, uint32_t dev_id, uint16_t sps);
+void meter_log_finalize_all(meter_logger_t *lg);
 void meter_log_flush_all(meter_logger_t *lg);
+uint32_t meter_log_stream_rollup_bytes(const meter_log_stream_t *st);
 
 /* Directory scan & deletion */
 void meter_log_request_scan(meter_logger_t *lg);
@@ -363,6 +471,32 @@ size_t meter_log_pack_sample(uint8_t *dst, const meter_sample_t *s, uint8_t n_ch
 void   meter_log_unpack_sample(const uint8_t *src, uint8_t n_channels, meter_sample_t *out);
 size_t meter_log_b64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap);
 void   meter_log_sanitize_id(const char *in, char *out, size_t cap);
+
+/* Multi-rate LOD rollup helpers */
+const char *meter_log_tier_name(uint8_t tier_id);
+const char *meter_log_tier_ext(uint8_t tier_id);
+uint32_t    meter_log_tier_bucket_us(uint8_t tier_id);
+uint8_t     meter_log_tier_from_name(const char *name);
+size_t      meter_log_mrol_rec_size(uint8_t n_channels, uint8_t minmax_ch);
+size_t      meter_log_pack_mrol(uint8_t *dst, const mrol_record_t *r,
+                                uint8_t n_ch, uint8_t minmax_ch);
+void        meter_log_unpack_mrol(const uint8_t *src, uint8_t n_ch, uint8_t minmax_ch,
+                                  mrol_record_t *out);
+void        meter_log_build_tier_path(const meter_logger_t *lg, const char *serial,
+                                      const char *session_id, uint8_t tier_id,
+                                      char *out, size_t cap);
+
+typedef void (*mrol_rec_cb_t)(void *ctx, const mrol_record_t *rec);
+
+int      meter_log_mrol_stream_info(const meter_log_stream_t *st, uint8_t tier_id,
+                                    uint64_t *t0_us_out, uint32_t *disk_recs_out);
+uint32_t meter_log_mrol_ram_tail(const meter_log_stream_t *st, uint8_t tier_id,
+                                 uint32_t min_bucket_idx, uint32_t max_bucket_idx,
+                                 mrol_rec_cb_t cb, void *ctx);
+int      meter_log_mrol_read_file_sync(const meter_log_fs_t *fs, const char *mrol_path,
+                                       uint32_t start_bucket_idx, uint32_t end_bucket_idx,
+                                       mrol_file_hdr_t *hdr_out,
+                                       mrol_rec_cb_t cb, void *ctx);
 
 /* Zero-drop live sample batch packer (fmt 1 full records & fmt 2 compact delta-ts).
  * When a push would overflow METER_LIVE_RAW_CAP or break fmt-2 delta/seq continuity,
