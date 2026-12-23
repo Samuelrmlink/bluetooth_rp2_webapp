@@ -73,7 +73,7 @@ export class UsbMeterHubWindow {
               <label>Rate <select class="um-rate-sel"></select></label>
               <button type="button" class="pane-btn um-start-btn">Start</button>
               <button type="button" class="pane-btn um-stop-btn">Stop</button>
-              <label class="um-pd-wrap"><input type="checkbox" class="um-pd-cb"> PD Sniffer</label>
+              <button type="button" class="um-badge um-pd-pill" hidden title="USB-PD sniffer status"></button>
               <button type="button" class="pane-btn um-usbreset-btn" title="USB bus reset (keeps meter running)">Reconnect</button>
               <button type="button" class="pane-btn um-reboot-btn" title="Restart meter firmware">Restart</button>
               <span class="um-ctrl-msg dim"></span>
@@ -129,6 +129,12 @@ export class UsbMeterHubWindow {
             </div>
             <div class="um-row um-sd-cfg-row">
               <label><input type="checkbox" class="um-sd-autolog"> Auto-log SD</label>
+              <label>Auto-start rate <select class="um-sd-rate">
+                <option value="2">2 SPS</option>
+                <option value="10" selected>10 SPS</option>
+                <option value="50">50 SPS</option>
+                <option value="1000">1000 SPS</option>
+              </select></label>
               <label>Max (MB) <input type="number" class="um-sd-quota" value="100" min="1" max="32000" style="width:68px"></label>
               <label>Keep free (%) <input type="number" class="um-sd-minfree" value="5" min="1" max="50" style="width:52px"></label>
               <button type="button" class="pane-btn um-sd-cfg-apply">Apply</button>
@@ -161,8 +167,7 @@ export class UsbMeterHubWindow {
     this._rateSel = q('.um-rate-sel');
     this._startBtn = q('.um-start-btn');
     this._stopBtn = q('.um-stop-btn');
-    this._pdWrap = q('.um-pd-wrap');
-    this._pdCb = q('.um-pd-cb');
+    this._pdPill = q('.um-pd-pill');
     this._usbResetBtn = q('.um-usbreset-btn');
     this._rebootBtn = q('.um-reboot-btn');
     this._ctrlMsg = q('.um-ctrl-msg');
@@ -185,6 +190,7 @@ export class UsbMeterHubWindow {
     this._sdRecPause = q('.um-sd-rec-pause');
     this._sdRecStop = q('.um-sd-rec-stop');
     this._sdAutoLog = q('.um-sd-autolog');
+    this._sdRate = q('.um-sd-rate');
     this._sdQuota = q('.um-sd-quota');
     this._sdMinFree = q('.um-sd-minfree');
     this._sdList = q('.um-sd-list');
@@ -246,7 +252,11 @@ export class UsbMeterHubWindow {
       if (!Number.isFinite(sps) || sps <= 0) return;
       this._meterCmd('set_rate', { sps });
     });
-    this._pdCb.addEventListener('change', () => this._meterCmd('pd_enable', { enable: this._pdCb.checked }));
+    this._pdPill.addEventListener('click', () => {
+      const src = this._activeMeter();
+      if (!src || src.desc.isBootloader || !src.desc.caps.pd || src.desc.pdOn) return;
+      this._meterCmd('pd_enable', { enable: true });
+    });
     this._usbResetBtn.addEventListener('click', () => this._meterCmd('usb_reset'));
     this._rebootBtn.addEventListener('click', async () => {
       const ok = await askConfirm(this.app, {
@@ -315,8 +325,10 @@ export class UsbMeterHubWindow {
       try {
         const maxMb = Number(this._sdQuota.value) || 100;
         const minFree = Math.max(1, Math.min(50, Number(this._sdMinFree.value) || 5));
+        const defaultSps = Number(this._sdRate.value) || 10;
         await this.store.logConfig({
           auto_log: this._sdAutoLog.checked,
+          default_sps: defaultSps,
           quota_mb: maxMb,
           max_mb: maxMb,
           min_free_pct: minFree,
@@ -605,8 +617,21 @@ export class UsbMeterHubWindow {
     this._rateSel.disabled = !hasMeter;
     this._startBtn.disabled = !hasMeter || m.desc.streaming;
     this._stopBtn.disabled = !hasMeter || !m.desc.streaming;
-    this._pdWrap.hidden = !hasMeter || !m.desc.caps.pd;
-    this._pdCb.checked = !!m?.desc.pdOn;
+    const showPdPill = hasMeter && !!m.desc.caps.pd;
+    this._pdPill.hidden = !showPdPill;
+    if (showPdPill) {
+      if (m.desc.pdOn) {
+        this._pdPill.textContent = 'PD Sniffer: ON';
+        this._pdPill.className = 'um-badge ok um-pd-pill';
+        this._pdPill.disabled = true;
+        this._pdPill.title = 'USB-PD sniffer is active (always on)';
+      } else {
+        this._pdPill.textContent = 'PD Sniffer: Arming…';
+        this._pdPill.className = 'um-badge warn um-pd-pill is-retry';
+        this._pdPill.disabled = false;
+        this._pdPill.title = 'USB-PD sniffer is arming — click to retry';
+      }
+    }
     this._usbResetBtn.disabled = !hasMeter;
     this._rebootBtn.hidden = !hasMeter || !m.desc.caps.reboot;
     if (m) {
@@ -671,6 +696,10 @@ export class UsbMeterHubWindow {
     this._sdRecPause.disabled = !hasMeter || rs !== 'recording';
     this._sdRecStop.disabled = !hasMeter || rs === 'stopped';
     this._sdAutoLog.checked = !!sd.auto_log;
+    if (document.activeElement !== this._sdRate) {
+      const wantSps = String(sd.default_sps || 10);
+      if (this._sdRate.value !== wantSps) this._sdRate.value = wantSps;
+    }
     if (document.activeElement !== this._sdQuota && (sd.max_mb || sd.quota_mb)) {
       this._sdQuota.value = String(sd.max_mb || sd.quota_mb);
     }

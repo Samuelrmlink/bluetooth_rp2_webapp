@@ -237,10 +237,10 @@ export function detectTransport(app) {
 }
 
 export const TRANSPORT_LIMITS = Object.freeze({
-  ws:       { maxSps: 1000, defaultSps: 1000, pushHz: 50, batchMax: 64, fetchOnZoom: false },
-  peer_fwd: { maxSps: 100,  defaultSps: 50,   pushHz: 10, batchMax: 32, fetchOnZoom: true },
-  serial:   { maxSps: 50,   defaultSps: 20,   pushHz: 10, batchMax: 16, fetchOnZoom: true },
-  ble:      { maxSps: 5,    defaultSps: 5,    pushHz: 2,  batchMax: 8,  fetchOnZoom: true },
+  ws:       { maxSps: 1000, defaultSps: 1000, pushHz: 50, batchMax: 64, fetchOnZoom: false, queryDelayMs: 15,  previewPts: 144, detailPts: 360, maxPages: 12 },
+  peer_fwd: { maxSps: 100,  defaultSps: 50,   pushHz: 10, batchMax: 32, fetchOnZoom: true,  queryDelayMs: 60,  previewPts: 90,  detailPts: 180, maxPages: 8 },
+  serial:   { maxSps: 50,   defaultSps: 20,   pushHz: 10, batchMax: 16, fetchOnZoom: true,  queryDelayMs: 80,  previewPts: 72,  detailPts: 144, maxPages: 6 },
+  ble:      { maxSps: 5,    defaultSps: 5,    pushHz: 2,  batchMax: 8,  fetchOnZoom: true,  queryDelayMs: 180, previewPts: 54,  detailPts: 108, maxPages: 4 },
 });
 
 export function transportSubscribePolicy(transport, requestedSps = 0) {
@@ -254,6 +254,10 @@ export function transportSubscribePolicy(transport, requestedSps = 0) {
     pushHz: lim.pushHz,
     batchMax: lim.batchMax,
     fetchOnZoom: lim.fetchOnZoom,
+    queryDelayMs: lim.queryDelayMs,
+    previewPts: lim.previewPts,
+    detailPts: lim.detailPts,
+    maxPages: lim.maxPages,
     throttled: Number(requestedSps) > lim.maxSps,
   };
 }
@@ -440,15 +444,16 @@ export function decodePdEvent(raw) {
   let dataHex = '';
   if (typeof raw.data_hex === 'string') dataHex = raw.data_hex.trim().toLowerCase();
   else if (typeof raw.dataHex === 'string') dataHex = raw.dataHex.trim().toLowerCase();
+  else if (typeof raw.hex === 'string') dataHex = raw.hex.trim().toLowerCase();
   else if (typeof raw.data_b64 === 'string') {
     const b = decodeBase64Bytes(raw.data_b64);
     for (let i = 0; i < b.length; i++) dataHex += b[i].toString(16).padStart(2, '0');
   } else if (typeof raw.data === 'string') {
     dataHex = raw.data.trim().toLowerCase();
   }
-  const ccPin = Number(raw.cc_pin ?? raw.ccPin ?? 0) & 0x3;
+  const ccPin = Number(raw.cc_pin ?? raw.ccPin ?? raw.cc ?? 0) & 0x3;
   const ev = raw.ev !== undefined ? Number(raw.ev) & 0xff : (ccPin << 4);
-  const dataLen = Number(raw.data_len ?? raw.dataLen ?? (dataHex ? dataHex.length / 2 : 0)) || 0;
+  const dataLen = Number(raw.data_len ?? raw.dataLen ?? (dataHex ? Math.floor(dataHex.length / 2) : 0)) || 0;
   return {
     tUs: Number(raw.ts_us ?? raw.t_us ?? raw.tUs ?? 0) || 0,
     devMs: Number(raw.meter_ms ?? raw.dev_ms ?? raw.devMs ?? 0) || 0,

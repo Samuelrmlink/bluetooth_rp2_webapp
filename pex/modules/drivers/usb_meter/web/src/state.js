@@ -78,6 +78,7 @@ export class UsbMeterStore {
     this.sdInfo = {
       state: 'none',
       auto_log: false,
+      default_sps: 10,
       ram_only: false,
       quota_mb: 100,
       max_mb: 100,
@@ -115,6 +116,10 @@ export class UsbMeterStore {
     this._disposed = false;
     this._visHandler = null;
     this._backfillActive = new Set();
+    this._queryQueue = [];
+    this._activeQuery = null;
+    this._querySeq = 0;
+    this._retryBackoffsMs = [250, 500, 1000];
 
     this._wireBus();
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -275,7 +280,7 @@ export class UsbMeterStore {
         const pol = this.transportPolicyFor(lease.devId);
         maxSps = Math.max(maxSps, pol.maxSps);
         batchHz = Math.max(batchHz, pol.pushHz);
-        if (lease.wantPd && m.desc.caps.pd) wantPd = true;
+        if (m.desc.caps.pd) wantPd = true;
       }
       if (devIds.size > 0) {
         const single = devIds.size === 1 ? this.meters.get([...devIds][0]) : null;
@@ -350,6 +355,7 @@ export class UsbMeterStore {
         q.reject(new Error('disconnected'));
       }
       this._pendingQueries.clear();
+      this._cancelAllQueries();
       this.emit('disconnect');
     });
     on('usb_meter.roster', () => this.refreshAll());
@@ -400,6 +406,7 @@ export class UsbMeterStore {
         this.sdInfo = {
           ...this.sdInfo,
           ...r.log,
+          default_sps: Number(r.log.default_sps) || this.sdInfo.default_sps || 10,
           quota_mb: r.log.max_mb ?? r.log.quota_mb ?? this.sdInfo.quota_mb,
           max_mb: r.log.max_mb ?? r.log.quota_mb ?? this.sdInfo.max_mb,
           min_free_pct: r.log.min_free_pct ?? this.sdInfo.min_free_pct,
@@ -796,74 +803,321 @@ export class UsbMeterStore {
     });
   }
 
-  // Auto-backfill ringHoles newest-first from board SD history via usb_meter.log_query.
-  async pumpBackfill(devId) {
-    const id = Number(devId);
-    const session = this.meters.get(id);
-    if (!session || !this.ws?.connected || this._backfillActive.has(id)) return 0;
-    if (!this.isSessionLogged(session)) return 0;
-    this._pruneRingHoles(session);
-    if (!session.ringHoles.length) return 0;
+  // --- Serialized, cancellable, transport-paced historical query queue ------
 
-    this._backfillActive.add(id);
-    let filled = 0;
-    try {
-      const store = this._ensureHist(session);
-      const step = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
-      // Newest-first so the gap nearest "now" fills first
-      for (let i = session.ringHoles.length - 1; i >= 0; i--) {
-        const hole = session.ringHoles[i];
-        const req = nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, 1200);
-        if (!req) continue;
-        const added = await this.fetchHistorySlice(id, req.from, req.to);
-        filled += added;
-      }
-    } finally {
-      this._backfillActive.delete(id);
-    }
-    return filled;
+  _makeQuerySignal() {
+    const sig = {
+      cancelled: false,
+      _wake: null,
+      cancel() {
+        if (sig.cancelled) return;
+        sig.cancelled = true;
+        if (sig._wake) {
+          const fn = sig._wake;
+          sig._wake = null;
+          fn();
+        }
+      },
+    };
+    return sig;
   }
 
-  async fetchHistorySlice(devId, fromUs, toUs, maxPoints = 1200) {
-    const session = this.meters.get(Number(devId));
+  _sleep(ms, signal) {
+    if (!ms || ms <= 0 || signal?.cancelled || this._disposed) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (signal && signal._wake === done) signal._wake = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      if (signal) signal._wake = done;
+    });
+  }
+
+  _isRetryableQueryError(errOrRes) {
+    const raw = typeof errOrRes === 'string'
+      ? errOrRes
+      : (errOrRes?.queryError ?? errOrRes?.error ?? errOrRes?.message ?? '');
+    const msg = String(raw).toLowerCase();
+    return msg.includes('busy') || msg.includes('timeout') || msg.includes('timed out') || msg.includes('ebusy') || msg.includes('etimedout');
+  }
+
+  _cancelAllQueries() {
+    if (this._activeQuery) {
+      this._activeQuery.signal.cancel();
+    }
+    const queued = this._queryQueue.splice(0);
+    for (const job of queued) {
+      job.signal.cancel();
+      job.resolve(job.cancelledValue);
+    }
+  }
+
+  _enqueueQuery({ supersedeKey = '', priority = 1, cancellable = true, cancelledValue = 0, run }) {
+    if (this._disposed) return Promise.resolve(cancelledValue);
+
+    if (supersedeKey) {
+      for (let i = this._queryQueue.length - 1; i >= 0; i--) {
+        const queued = this._queryQueue[i];
+        if (queued.supersedeKey === supersedeKey) {
+          this._queryQueue.splice(i, 1);
+          queued.signal.cancel();
+          queued.resolve(queued.cancelledValue);
+        }
+      }
+      if (this._activeQuery && this._activeQuery.supersedeKey === supersedeKey && this._activeQuery.cancellable) {
+        this._activeQuery.signal.cancel();
+      }
+    }
+
+    return new Promise((resolve, reject) => {
+      const job = {
+        id: ++this._querySeq,
+        supersedeKey,
+        priority,
+        cancellable,
+        cancelledValue,
+        signal: this._makeQuerySignal(),
+        run,
+        resolve,
+        reject,
+      };
+      let insertAt = this._queryQueue.length;
+      for (let i = 0; i < this._queryQueue.length; i++) {
+        if (this._queryQueue[i].priority < priority) {
+          insertAt = i;
+          break;
+        }
+      }
+      this._queryQueue.splice(insertAt, 0, job);
+      this._drainQueryQueue();
+    });
+  }
+
+  _drainQueryQueue() {
+    if (this._activeQuery || !this._queryQueue.length) return;
+    const job = this._queryQueue.shift();
+    if (job.signal.cancelled || this._disposed) {
+      job.resolve(job.cancelledValue);
+      this._drainQueryQueue();
+      return;
+    }
+    this._activeQuery = job;
+    Promise.resolve()
+      .then(() => job.run(job.signal))
+      .then((val) => job.resolve(val), (err) => job.reject(err))
+      .finally(() => {
+        if (this._activeQuery === job) this._activeQuery = null;
+        this._drainQueryQueue();
+      });
+  }
+
+  async _callQueryPageWithRetry(kind, params, signal) {
+    const backoffs = this._retryBackoffsMs || [250, 500, 1000];
+    for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+      if (signal?.cancelled || this._disposed || !this.ws?.connected) {
+        return { __cancelled: true };
+      }
+      try {
+        const res = kind === 'pd'
+          ? await this._callPdQueryPage(params)
+          : await this._callLogQueryPage(params);
+        if (res && !res.error) return res;
+        const err = new Error(res?.error ? `SD query error (${res.error})` : 'SD query returned empty response');
+        err.queryError = res?.error || 'empty';
+        if (this._isRetryableQueryError(err) && attempt < backoffs.length && !signal?.cancelled && !this._disposed && this.ws?.connected) {
+          await this._sleep(backoffs[attempt], signal);
+          continue;
+        }
+        throw err;
+      } catch (err) {
+        if (this._isRetryableQueryError(err) && attempt < backoffs.length && !signal?.cancelled && !this._disposed && this.ws?.connected) {
+          await this._sleep(backoffs[attempt], signal);
+          continue;
+        }
+        throw err;
+      }
+    }
+    return { __cancelled: true };
+  }
+
+  async _execLogSlice(session, fromUs, toUs, opts = {}, signal = null) {
     if (!session || !this.ws?.connected) return 0;
     const lo = Math.max(0, Math.floor(fromUs));
     const hi = Math.max(lo + 1, Math.ceil(toUs));
-    const store = this._ensureHist(session);
-    const allSamples = [];
+    const pol = this.transportPolicyFor(session.devId);
+    const maxPoints = Number(opts.maxPoints) > 0 ? Number(opts.maxPoints) : pol.detailPts;
+    const maxPages = Number(opts.maxPages) > 0 ? Number(opts.maxPages) : pol.maxPages;
+    const perPage = Math.max(18, Math.min(200, maxPoints));
+    const mergeToRing = !!opts.mergeToRing;
+    const addToHist = opts.addToHist !== false;
+    const showBusyStatus = !!opts.showBusyStatus;
+    const store = addToHist ? this._ensureHist(session) : null;
+
+    if (showBusyStatus) {
+      session.backlogBusy = true;
+      session.backlogNote = opts.note || 'Fetching backlog…';
+      this.emit('backlog');
+    }
+
+    let totalAdded = 0;
+    let hadError = false;
+    let cancelled = false;
+    let reachedEnd = false;
+    const fetched = [];
+
     try {
       let cursor = 0;
-      for (let page = 0; page < 12; page++) {
-        const res = await this._callLogQueryPage({
+      for (let page = 0; page < maxPages; page++) {
+        if (signal?.cancelled || this._disposed || !this.ws?.connected) {
+          cancelled = true;
+          break;
+        }
+        if (page > 0 && pol.queryDelayMs > 0) {
+          await this._sleep(pol.queryDelayMs, signal);
+          if (signal?.cancelled || this._disposed || !this.ws?.connected) {
+            cancelled = true;
+            break;
+          }
+        }
+        const res = await this._callQueryPageWithRetry('log', {
           serial: session.desc.serial,
           session_id: session.logSessionId || '',
           t_start_us: lo,
           t_end_us: hi,
-          max_points: Math.min(200, maxPoints),
+          max_points: perPage,
           cursor,
-        });
+        }, signal);
+        if (res?.__cancelled) {
+          cancelled = true;
+          break;
+        }
+        if (res?.error) {
+          hadError = true;
+          break;
+        }
         const batch = decodeSampleBatch(res, session.desc.channels);
-        if (batch.length) allSamples.push(...batch);
-        if (!res || res.done || !res.cursor_next || res.cursor_next <= cursor || allSamples.length >= maxPoints) break;
-        cursor = Number(res.cursor_next);
+        if (batch.length) {
+          if (!session.captureT0Us) session.captureT0Us = batch[0].tUs;
+          if (mergeToRing) {
+            totalAdded += session.ring.mergeSortedBatch(batch);
+            session.pushSeq++;
+            this.emit('samples');
+          } else {
+            totalAdded += batch.length;
+          }
+          fetched.push(...batch);
+        }
+        const nextCur = Number(res.cursor_next || 0);
+        if (res.done || !nextCur || nextCur <= cursor) {
+          reachedEnd = true;
+          break;
+        }
+        if (fetched.length >= maxPoints) break;
+        cursor = nextCur;
       }
-      if (allSamples.length > 0) {
-        allSamples.sort((a, b) => a.tUs - b.tUs);
-        const chunk = chunkFromBatch(allSamples, session.desc.channels, {
-          from: lo,
-          to: hi,
-          t0Us: session.captureT0Us || allSamples[0].tUs,
-        });
-        store.add(chunk);
+
+      if (fetched.length > 0) {
+        if (store) {
+          fetched.sort((a, b) => a.tUs - b.tUs);
+          const chunk = chunkFromBatch(fetched, session.desc.channels, {
+            from: lo,
+            to: hi,
+            t0Us: session.captureT0Us || fetched[0].tUs,
+          });
+          store.add(chunk);
+          this.emit('backlog');
+        }
+      } else if (!hadError && !cancelled && reachedEnd && store) {
+        // Only mark absent after a clean, non-errored, non-cancelled empty reply.
+        store.markAbsent('raw', lo, hi);
         this.emit('backlog');
-        return allSamples.length;
       }
-      store.markAbsent('raw', lo, hi);
-      this.emit('backlog');
-      return 0;
+
+      if (showBusyStatus) {
+        session.backlogNote = totalAdded > 0 ? `+${totalAdded} backlog pts` : '';
+      }
+      return totalAdded;
     } catch {
-      return 0;
+      hadError = true;
+      if (showBusyStatus) session.backlogNote = '';
+      return totalAdded;
+    } finally {
+      if (showBusyStatus) {
+        session.backlogBusy = false;
+        this.emit('backlog');
+      }
     }
+  }
+
+  // Auto-backfill ringHoles newest-first from board SD history via serialized query queue.
+  pumpBackfill(devId) {
+    const id = Number(devId);
+    const session = this.meters.get(id);
+    if (!session || !this.ws?.connected || this._backfillActive.has(id)) return Promise.resolve(0);
+    if (!this.isSessionLogged(session)) return Promise.resolve(0);
+    this._pruneRingHoles(session);
+    if (!session.ringHoles.length) return Promise.resolve(0);
+
+    this._backfillActive.add(id);
+    return this._enqueueQuery({
+      supersedeKey: `backfill:${id}`,
+      priority: 0,
+      cancellable: true,
+      cancelledValue: 0,
+      run: async (signal) => {
+        let filled = 0;
+        try {
+          const cur = this.meters.get(id);
+          if (!cur || !this.ws?.connected) return 0;
+          const store = this._ensureHist(cur);
+          const pol = this.transportPolicyFor(id);
+          const step = 1e6 / (cur.desc.sps > 0 ? cur.desc.sps : 50);
+          // Newest-first so the gap nearest "now" fills first
+          for (let i = cur.ringHoles.length - 1; i >= 0; i--) {
+            if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            const hole = cur.ringHoles[i];
+            const req = nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, pol.detailPts);
+            if (!req) continue;
+            const added = await this._execLogSlice(cur, req.from, req.to, {
+              maxPoints: pol.detailPts,
+              maxPages: pol.maxPages,
+              mergeToRing: false,
+              addToHist: true,
+              showBusyStatus: false,
+            }, signal);
+            filled += added;
+          }
+          return filled;
+        } finally {
+          this._backfillActive.delete(id);
+        }
+      },
+    });
+  }
+
+  fetchHistorySlice(devId, fromUs, toUs, maxPoints = null, opts = {}) {
+    const id = Number(devId);
+    const session = this.meters.get(id);
+    if (!session || !this.ws?.connected) return Promise.resolve(0);
+    return this._enqueueQuery({
+      supersedeKey: opts.supersedeKey ?? `hist:${id}`,
+      priority: opts.priority ?? 1,
+      cancellable: opts.cancellable !== false,
+      cancelledValue: 0,
+      run: (signal) => {
+        const cur = this.meters.get(id);
+        if (!cur) return 0;
+        return this._execLogSlice(cur, fromUs, toUs, {
+          maxPoints,
+          maxPages: opts.maxPages,
+          mergeToRing: false,
+          addToHist: true,
+          showBusyStatus: false,
+        }, signal);
+      },
+    });
   }
 
   // --- Seamless sync/async backlog stitching (usb_meter.log_query / pd_query) -
@@ -884,163 +1138,264 @@ export class UsbMeterStore {
     return r;
   }
 
-  async queryBacklog(devId, fromUs, toUs, maxPoints = 600) {
-    const session = this.meters.get(Number(devId));
-    if (!session || !this.ws?.connected || session.backlogBusy) return 0;
-    const lo = Math.max(0, Math.floor(fromUs));
-    const hi = Math.max(lo + 1, Math.ceil(toUs));
-    session.backlogBusy = true;
-    session.backlogNote = 'Fetching backlog…';
-    this.emit('backlog');
-    let totalAdded = 0;
-    try {
-      let cursor = 0;
-      const fetched = [];
-      for (let page = 0; page < 12; page++) {
-        const res = await this._callLogQueryPage({
-          serial: session.desc.serial,
-          session_id: session.logSessionId || '',
-          t_start_us: lo,
-          t_end_us: hi,
-          max_points: Math.min(200, maxPoints),
-          cursor,
-        });
-        const batch = decodeSampleBatch(res, session.desc.channels);
-        if (batch.length) {
-          if (!session.captureT0Us) session.captureT0Us = batch[0].tUs;
-          totalAdded += session.ring.mergeSortedBatch(batch);
-          fetched.push(...batch);
-          session.pushSeq++;
-          this.emit('samples');
-        }
-        if (!res || res.done || !res.cursor_next || res.cursor_next <= cursor || totalAdded >= maxPoints) break;
-        cursor = Number(res.cursor_next);
-      }
-      if (session.hist) {
-        if (fetched.length) {
-          const chunk = chunkFromBatch(fetched, session.desc.channels, { from: lo, to: hi, t0Us: session.captureT0Us });
-          session.hist.add(chunk);
-        } else {
-          session.hist.markAbsent('raw', lo, hi);
-        }
-      }
-      session.backlogNote = totalAdded > 0 ? `+${totalAdded} backlog pts` : '';
-      return totalAdded;
-    } catch {
-      session.backlogNote = '';
-      return totalAdded;
-    } finally {
-      session.backlogBusy = false;
-      this.emit('backlog');
-    }
+  queryBacklog(devId, fromUs, toUs, maxPointsOrOpts = null) {
+    const id = Number(devId);
+    const session = this.meters.get(id);
+    if (!session || !this.ws?.connected) return Promise.resolve(0);
+    const opts = (maxPointsOrOpts && typeof maxPointsOrOpts === 'object')
+      ? maxPointsOrOpts
+      : { maxPoints: maxPointsOrOpts };
+    const supersedeKey = opts.supersedeKey !== undefined ? opts.supersedeKey : `backlog:${id}`;
+    return this._enqueueQuery({
+      supersedeKey,
+      priority: opts.priority ?? 1,
+      cancellable: opts.cancellable !== false,
+      cancelledValue: 0,
+      run: (signal) => {
+        const cur = this.meters.get(id);
+        if (!cur) return 0;
+        return this._execLogSlice(cur, fromUs, toUs, {
+          maxPoints: opts.maxPoints,
+          maxPages: opts.maxPages,
+          mergeToRing: true,
+          addToHist: true,
+          showBusyStatus: true,
+          note: opts.note,
+        }, signal);
+      },
+    });
   }
 
-  async queryPdBacklog(devId, fromUs, toUs, maxPages = 12) {
-    const session = this.meters.get(Number(devId));
+  // Fetch a fast coarse decimated preview (1-3 pages = 18-54 pts) first,
+  // then gently trickle-fill finer detail and older slices while idle.
+  async queryBacklogPreview(devId, fromUs, toUs, { trickleOlder = true } = {}) {
+    const id = Number(devId);
+    const session = this.meters.get(id);
     if (!session || !this.ws?.connected) return 0;
-    let totalAdded = 0;
-    try {
-      let cursor = 0;
-      for (let page = 0; page < maxPages; page++) {
-        const res = await this._callPdQueryPage({
-          serial: session.desc.serial,
-          session_id: session.logSessionId || '',
-          t_start_us: Math.max(0, Math.floor(fromUs)),
-          t_end_us: Math.max(0, Math.ceil(toUs)),
-          max_events: 10,
-          cursor,
-        });
-        const decoded = (Array.isArray(res?.events) ? res.events : []).map(decodePdEvent).filter(Boolean);
-        if (decoded.length) {
-          totalAdded += session.pdRing.mergeEvents(decoded);
-          session.pushSeq++;
-          this.emit('pd');
-        }
-        if (!res || res.done || !res.cursor_next || res.cursor_next <= cursor) break;
-        cursor = Number(res.cursor_next);
-      }
-      return totalAdded;
-    } catch {
-      return totalAdded;
+    const pol = this.transportPolicyFor(id);
+    const previewPts = Math.max(18, Math.min(54, pol.previewPts));
+    const previewPages = Math.max(1, Math.min(3, pol.maxPages));
+
+    const previewAdded = await this.queryBacklog(id, fromUs, toUs, {
+      maxPoints: previewPts,
+      maxPages: previewPages,
+      supersedeKey: `preview:${id}`,
+      priority: 2,
+      note: 'Loading preview…',
+    });
+
+    if (this._disposed || !this.ws?.connected) return previewAdded;
+    const cur = this.meters.get(id);
+    if (!cur) return previewAdded;
+
+    // Gentle low-priority trickle-fill of finer detail over the visible window
+    if (pol.detailPts > previewPts) {
+      this._enqueueQuery({
+        supersedeKey: `trickle-detail:${id}`,
+        priority: 0,
+        cancellable: true,
+        cancelledValue: 0,
+        run: async (signal) => {
+          await this._sleep(pol.queryDelayMs * 2, signal);
+          if (signal.cancelled || this._disposed || !this.ws?.connected) return 0;
+          const m = this.meters.get(id);
+          if (!m) return 0;
+          return this._execLogSlice(m, fromUs, toUs, {
+            maxPoints: pol.detailPts,
+            maxPages: pol.maxPages,
+            mergeToRing: true,
+            addToHist: true,
+            showBusyStatus: false,
+          }, signal);
+        },
+      });
     }
+
+    // Optional older pre-window trickle slice when earlier SD history exists
+    const spanUs = Math.max(1, toUs - fromUs);
+    const startUs = cur.desc.logTStartUs || 0;
+    if (trickleOlder && startUs > 0 && fromUs > startUs) {
+      const olderFrom = Math.max(startUs, fromUs - spanUs);
+      const olderTo = fromUs;
+      this._enqueueQuery({
+        supersedeKey: `trickle-older:${id}`,
+        priority: 0,
+        cancellable: true,
+        cancelledValue: 0,
+        run: async (signal) => {
+          await this._sleep(pol.queryDelayMs * 3, signal);
+          if (signal.cancelled || this._disposed || !this.ws?.connected) return 0;
+          const m = this.meters.get(id);
+          if (!m) return 0;
+          return this._execLogSlice(m, olderFrom, olderTo, {
+            maxPoints: pol.previewPts,
+            maxPages: Math.max(1, Math.min(4, pol.maxPages)),
+            mergeToRing: false,
+            addToHist: true,
+            showBusyStatus: false,
+          }, signal);
+        },
+      });
+    }
+
+    return previewAdded;
   }
 
-  async openSdSession(sdEntry) {
-    if (!sdEntry?.session_id || !this.ws?.connected) return null;
-    const id = `sd:${sdEntry.serial || ''}/${sdEntry.session_id}`;
-    const channels = defaultChannels({ cc: true, dpdm: true });
-    const ring = new SampleRing(channels, 2048);
-
-    let cursor = 0;
-    for (let page = 0; page < 24; page++) {
-      const res = await this._callLogQueryPage({
-        serial: sdEntry.serial || '',
-        session_id: sdEntry.session_id,
-        source: sdEntry.source || 'sd',
-        t_start_us: 0,
-        t_end_us: 0,
-        max_points: 200,
-        cursor,
-      });
-      const batch = decodeSampleBatch(res, channels);
-      if (batch.length) ring.mergeSortedBatch(batch);
-      if (!res || res.done || !res.cursor_next || res.cursor_next <= cursor) break;
-      cursor = Number(res.cursor_next);
-    }
-
-    let pdRing = null;
-    if (sdEntry.has_pd) {
-      pdRing = new PdRing(512);
-      let pdCursor = 0;
-      for (let page = 0; page < 32; page++) {
+  queryPdBacklog(devId, fromUs, toUs, maxPagesOrOpts = null) {
+    const id = Number(devId);
+    const session = this.meters.get(id);
+    if (!session || !this.ws?.connected) return Promise.resolve(0);
+    const opts = (maxPagesOrOpts && typeof maxPagesOrOpts === 'object')
+      ? maxPagesOrOpts
+      : { maxPages: maxPagesOrOpts };
+    const supersedeKey = opts.supersedeKey !== undefined ? opts.supersedeKey : `pd-backlog:${id}`;
+    return this._enqueueQuery({
+      supersedeKey,
+      priority: opts.priority ?? 1,
+      cancellable: opts.cancellable !== false,
+      cancelledValue: 0,
+      run: async (signal) => {
+        const cur = this.meters.get(id);
+        if (!cur || !this.ws?.connected) return 0;
+        const pol = this.transportPolicyFor(id);
+        const effMaxPages = Number(opts.maxPages) > 0
+          ? Math.min(Number(opts.maxPages), Math.max(pol.maxPages, 24))
+          : pol.maxPages;
+        let totalAdded = 0;
         try {
-          const pr = await this._callPdQueryPage({
+          let cursor = 0;
+          for (let page = 0; page < effMaxPages; page++) {
+            if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            if (page > 0 && pol.queryDelayMs > 0) {
+              await this._sleep(pol.queryDelayMs, signal);
+              if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            }
+            const res = await this._callQueryPageWithRetry('pd', {
+              serial: cur.desc.serial,
+              session_id: cur.logSessionId || '',
+              t_start_us: Math.max(0, Math.floor(fromUs)),
+              t_end_us: Math.max(0, Math.ceil(toUs)),
+              max_events: 10,
+              cursor,
+            }, signal);
+            if (res?.__cancelled || res?.error) break;
+            const decoded = (Array.isArray(res?.events) ? res.events : []).map(decodePdEvent).filter(Boolean);
+            if (decoded.length) {
+              totalAdded += cur.pdRing.mergeEvents(decoded);
+              cur.pushSeq++;
+              this.emit('pd');
+            }
+            const nextCur = Number(res.cursor_next || 0);
+            if (res.done || !nextCur || nextCur <= cursor) break;
+            cursor = nextCur;
+          }
+          return totalAdded;
+        } catch {
+          return totalAdded;
+        }
+      },
+    });
+  }
+
+  openSdSession(sdEntry) {
+    if (!sdEntry?.session_id || !this.ws?.connected) return Promise.resolve(null);
+    return this._enqueueQuery({
+      supersedeKey: `open-sd:${sdEntry.serial || ''}/${sdEntry.session_id}`,
+      priority: 2,
+      cancellable: true,
+      cancelledValue: null,
+      run: async (signal) => {
+        const id = `sd:${sdEntry.serial || ''}/${sdEntry.session_id}`;
+        const channels = defaultChannels({ cc: true, dpdm: true });
+        const ring = new SampleRing(channels, 2048);
+        const pol = transportSubscribePolicy(this.transport, 0);
+
+        let cursor = 0;
+        for (let page = 0; page < 24; page++) {
+          if (signal.cancelled || this._disposed || !this.ws?.connected) return null;
+          if (page > 0 && pol.queryDelayMs > 0) {
+            await this._sleep(pol.queryDelayMs, signal);
+            if (signal.cancelled || this._disposed || !this.ws?.connected) return null;
+          }
+          const res = await this._callQueryPageWithRetry('log', {
             serial: sdEntry.serial || '',
             session_id: sdEntry.session_id,
             source: sdEntry.source || 'sd',
             t_start_us: 0,
             t_end_us: 0,
-            max_events: 10,
-            cursor: pdCursor,
-          });
-          const evs = (Array.isArray(pr?.events) ? pr.events : []).map(decodePdEvent).filter(Boolean);
-          if (evs.length) pdRing.mergeEvents(evs);
-          if (!pr || pr.done || !pr.cursor_next || pr.cursor_next <= pdCursor) break;
-          pdCursor = Number(pr.cursor_next);
-        } catch { break; }
-      }
-    }
+            max_points: 200,
+            cursor,
+          }, signal);
+          if (res?.__cancelled || res?.error) break;
+          const batch = decodeSampleBatch(res, channels);
+          if (batch.length) ring.mergeSortedBatch(batch);
+          const nextCur = Number(res.cursor_next || 0);
+          if (res.done || !nextCur || nextCur <= cursor) break;
+          cursor = nextCur;
+        }
 
-    const t0 = ring.n > 0 ? ring.timeAt(0) : (pdRing && pdRing.n > 0 ? pdRing.timeAt(0) : 0);
-    const session = {
-      id,
-      kind: 'sd',
-      sessionId: sdEntry.session_id,
-      serial: sdEntry.serial || '',
-      name: `${sdEntry.model || sdEntry.serial || 'SD'} · ${sdEntry.session_id}`,
-      desc: normalizeMeter({
-        dev_id: 0,
-        model: sdEntry.model || 'SD Log',
-        serial: sdEntry.serial || '',
-        channels,
-        caps: { pd: !!(pdRing && pdRing.n > 0), cc: true, dpdm: true },
-        online: false,
-      }),
-      ring,
-      pdRing: pdRing || new PdRing(64),
-      usbRing: new UsbRing(16),
-      ringHoles: [],
-      hist: null,
-      captureT0Us: t0,
-      meta: sdEntry,
-      pushSeq: 1,
-      stateSeq: 1,
-    };
-    this.offlineSessions.set(id, session);
-    this.selectSource(id);
-    this._syncDynamicWindows();
-    this.emit('offline');
-    return session;
+        let pdRing = null;
+        if (sdEntry.has_pd && !signal.cancelled && !this._disposed && this.ws?.connected) {
+          pdRing = new PdRing(512);
+          let pdCursor = 0;
+          for (let page = 0; page < 32; page++) {
+            if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            if (pol.queryDelayMs > 0) {
+              await this._sleep(pol.queryDelayMs, signal);
+              if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            }
+            try {
+              const pr = await this._callQueryPageWithRetry('pd', {
+                serial: sdEntry.serial || '',
+                session_id: sdEntry.session_id,
+                source: sdEntry.source || 'sd',
+                t_start_us: 0,
+                t_end_us: 0,
+                max_events: 10,
+                cursor: pdCursor,
+              }, signal);
+              if (pr?.__cancelled || pr?.error) break;
+              const evs = (Array.isArray(pr?.events) ? pr.events : []).map(decodePdEvent).filter(Boolean);
+              if (evs.length) pdRing.mergeEvents(evs);
+              const nextCur = Number(pr.cursor_next || 0);
+              if (pr.done || !nextCur || nextCur <= pdCursor) break;
+              pdCursor = nextCur;
+            } catch { break; }
+          }
+        }
+
+        const t0 = ring.n > 0 ? ring.timeAt(0) : (pdRing && pdRing.n > 0 ? pdRing.timeAt(0) : 0);
+        const session = {
+          id,
+          kind: 'sd',
+          sessionId: sdEntry.session_id,
+          serial: sdEntry.serial || '',
+          name: `${sdEntry.model || sdEntry.serial || 'SD'} · ${sdEntry.session_id}`,
+          desc: normalizeMeter({
+            dev_id: 0,
+            model: sdEntry.model || 'SD Log',
+            serial: sdEntry.serial || '',
+            channels,
+            caps: { pd: !!(pdRing && pdRing.n > 0), cc: true, dpdm: true },
+            online: false,
+          }),
+          ring,
+          pdRing: pdRing || new PdRing(64),
+          usbRing: new UsbRing(16),
+          ringHoles: [],
+          hist: null,
+          captureT0Us: t0,
+          meta: sdEntry,
+          pushSeq: 1,
+          stateSeq: 1,
+        };
+        this.offlineSessions.set(id, session);
+        this.selectSource(id);
+        this._syncDynamicWindows();
+        this.emit('offline');
+        return session;
+      },
+    });
   }
 
   addOfflineCapture({ id, name, ring, channels, pd, meta = {} }) {
@@ -1353,6 +1708,7 @@ export class UsbMeterStore {
       q.reject(new Error('disposed'));
     }
     this._pendingQueries.clear();
+    this._cancelAllQueries();
 
     for (const s of this.meters.values()) s.hist?.dispose();
 

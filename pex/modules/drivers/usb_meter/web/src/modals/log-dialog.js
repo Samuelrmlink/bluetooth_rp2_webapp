@@ -64,6 +64,14 @@ export class LogDialog {
         </div>
         <label class="pd-check"><input type="checkbox" data-el="dev-enabled"> <span>Auto-log every session to SD card</span></label>
         <div class="um-row">
+          <label class="pd-field-row"><span>Auto-start rate</span>
+            <select data-el="dev-default-sps">
+              <option value="2">2 SPS</option>
+              <option value="10" selected>10 SPS</option>
+              <option value="50">50 SPS</option>
+              <option value="1000">1000 SPS</option>
+            </select>
+          </label>
           <label class="pd-field-row"><span>Max size</span><input type="number" data-el="dev-maxmb" min="1" max="32768" step="1" class="um-log-num"> <span class="dim">MB</span></label>
           <label class="pd-field-row" title="When free space falls below this, oldest finished sessions are deleted"><span>Keep free</span><input type="number" data-el="dev-minfree" min="1" max="50" step="1" class="um-log-num"> <span class="dim">%</span></label>
         </div>
@@ -228,6 +236,10 @@ export class LogDialog {
     this._q('rec-stop').disabled = !hasMeter || rs === 'stopped';
 
     this._q('dev-enabled').checked = !!sd.auto_log;
+    const rateEl = this._q('dev-default-sps');
+    if (rateEl && document.activeElement !== rateEl) {
+      rateEl.value = String(sd.default_sps || 10);
+    }
     this._q('dev-maxmb').value = String(sd.max_mb ?? sd.quota_mb ?? 100);
     this._q('dev-minfree').value = String(sd.min_free_pct ?? 5);
   }
@@ -237,10 +249,12 @@ export class LogDialog {
     const maxMb = Math.max(1, Math.min(32768, Number(this._q('dev-maxmb').value) || 100));
     const minFree = Math.max(1, Math.min(50, Number(this._q('dev-minfree').value) || 5));
     const autoLog = this._q('dev-enabled').checked;
+    const defaultSps = Number(this._q('dev-default-sps')?.value) || 10;
     msg.textContent = 'Saving…';
     try {
       await this.store.logConfig({
         auto_log: autoLog,
+        default_sps: defaultSps,
         quota_mb: maxMb,
         max_mb: maxMb,
         min_free_pct: minFree,

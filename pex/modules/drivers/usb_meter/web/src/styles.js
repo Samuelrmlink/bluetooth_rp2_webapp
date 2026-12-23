@@ -27,6 +27,10 @@ const SCOPED_CSS = `
 .um-badge.ok { color: var(--green); border-color: var(--green); }
 .um-badge.warn { color: var(--orange); border-color: var(--orange); }
 .um-badge.err { color: var(--red); border-color: var(--red); }
+.um-pd-pill { background: transparent; font-family: inherit; line-height: 1.4; padding: 2px 8px; }
+.um-pd-pill:disabled { opacity: 1; cursor: default; }
+.um-pd-pill.is-retry { cursor: pointer; }
+.um-pd-pill.is-retry:hover { background: rgba(230,168,61,0.14); }
 .um-err { color: var(--red); font-size: 11.5px; }
 .um-ok { color: var(--green); font-size: 11.5px; }
 .um-warn-box { padding: 8px 10px; border: 1px solid var(--orange); border-radius: 4px; background: rgba(230,168,61,0.08); display: flex; flex-direction: column; gap: 6px; }
@@ -111,9 +115,16 @@ const SCOPED_CSS = `
 .um-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 
 /* Graph window */
-.um-plot-area { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; padding: 6px 8px; }
-.um-chart { width: 100%; overflow: hidden; min-height: 0; }
+.um-plot-area { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; padding: 6px 8px; touch-action: none; overscroll-behavior: contain; }
+.um-chart { width: 100%; overflow: hidden; min-height: 0; touch-action: none; overscroll-behavior: contain; }
 .um-chart[hidden], .um-splitter-vc[hidden] { display: none; }
+.um-g-limits { display: flex; flex-direction: column; gap: 6px; min-width: 290px; }
+.um-lim-row { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.um-lim-lbl { min-width: 84px; font-weight: 600; color: var(--fg); white-space: nowrap; }
+.um-lim-in { width: 72px; font: inherit; background: #1c1f24; color: var(--fg); border: 1px solid var(--border); border-radius: 3px; padding: 2px 6px; }
+.um-lim-in.is-invalid { border-color: var(--red); background: rgba(255,89,77,0.12); }
+.um-lim-foot { display: flex; align-items: center; gap: 8px; padding-top: 4px; border-top: 1px solid var(--border); }
+.um-lim-err { color: var(--red); font-size: 11px; }
 .um-splitter-vc { flex: 0 0 8px; position: relative; cursor: row-resize; touch-action: none; }
 .um-splitter-vc::after { content: ''; position: absolute; left: 10%; right: 10%; top: 3px; height: 2px; border-radius: 1px; background: var(--border); opacity: 0.6; }
 .um-splitter-vc:hover::after, .um-splitter-vc.dragging::after { background: var(--green); opacity: 1; }

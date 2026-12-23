@@ -110,6 +110,7 @@ export class UsbMeterPdWindow {
     this._visRows = [];
     this._cursor = { row: -1, col: 0 };
     this._lastSig = '';
+    this._autoBacklogSessions = new Set();
 
     el.innerHTML = `
       <div class="um-pane">
@@ -305,7 +306,7 @@ export class UsbMeterPdWindow {
     this._backlogBtn.addEventListener('click', async () => {
       const src = this.store.getSource();
       if (!src || src.kind !== 'meter') return;
-      const added = await this.store.queryPdBacklog(src.devId, 0, Date.now() * 1000, 1000);
+      const added = await this.store.queryPdBacklog(src.devId, 0, Date.now() * 1000);
       toast(added > 0 ? `Loaded ${added} PD events from backlog` : 'No older PD events in backlog');
     });
     this._regsBtn.addEventListener('click', () => {
@@ -467,10 +468,27 @@ export class UsbMeterPdWindow {
     }
   }
 
+  _maybeAutoPdBacklog() {
+    const cur = this.store.getSource();
+    if (!cur || cur.kind !== 'meter' || !cur.desc.caps.pd) return;
+    if (cur.pdRing.n > 0) return;
+    if (!this.store.isSessionLogged(cur)) return;
+    const hasLoggedData = cur.desc.logSamples > 0
+      || cur.desc.logTEndUs > cur.desc.logTStartUs
+      || !!cur.logSessionId
+      || cur.ring.n > 0;
+    if (!hasLoggedData) return;
+    const key = `${cur.devId}:${cur.logSessionId || 'live'}`;
+    if (this._autoBacklogSessions.has(key)) return;
+    this._autoBacklogSessions.add(key);
+    this.store.queryPdBacklog(cur.devId, 0, Date.now() * 1000);
+  }
+
   onShow() {
     this._visible = true;
     this._dirty = true;
     this._syncLease();
+    this._maybeAutoPdBacklog();
   }
 
   onHide() {

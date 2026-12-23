@@ -66,7 +66,9 @@ const TITLE_HEIGHT = 27;
 const MIN_SUBPLOT_PX = 84;
 const DRAG_PX_THRESHOLD = 4;
 const ZOOM_FACTOR = 1.15;
-const MIN_SPAN_SECONDS = 0.05;
+export const MIN_SPAN_SECONDS = 0.05;
+export const MAX_SPAN_SECONDS = 86400;
+const MIN_PINCH_DIST_PX = 8;
 
 const COLOR_PD_MSG = 'rgba(242,242,242,1)';
 const COLOR_PD_CONNECT = 'rgba(102,230,140,1)';
@@ -97,6 +99,139 @@ function axisPad(lo, hi) {
 
 function pickThreshold(spanSeconds) {
   return Math.max(spanSeconds * 0.02, 0.02);
+}
+
+// Pure helper: smooth affine 2-finger pinch zoom + pan around midpoint.
+// When `live === true`, keeps the viewport right-anchored in Live mode.
+export function computePinchRange({
+  xMin,
+  xMax,
+  live = false,
+  prevMidFrac = 0.5,
+  curMidFrac = 0.5,
+  prevDist = 0,
+  curDist = 0,
+  minSpan = MIN_SPAN_SECONDS,
+  maxSpan = MAX_SPAN_SECONDS,
+}) {
+  if (!(prevDist >= MIN_PINCH_DIST_PX && curDist >= MIN_PINCH_DIST_PX)) return null;
+  const curSpan = Math.max(minSpan, Number(xMax) - Number(xMin));
+  const factor = prevDist / curDist;
+  const newSpan = clamp(curSpan * factor, minSpan, maxSpan);
+  if (live) {
+    return {
+      xMin: xMax - newSpan,
+      xMax,
+      spanSeconds: newSpan,
+      live: true,
+    };
+  }
+  const anchorVal = xMin + prevMidFrac * curSpan;
+  const newXMin = anchorVal - curMidFrac * newSpan;
+  return {
+    xMin: newXMin,
+    xMax: newXMin + newSpan,
+    spanSeconds: newSpan,
+    live: false,
+  };
+}
+
+// Pure helper: resolves a subplot's effective Y-axis [min, max] from its limit config.
+export function resolveAxisYRange(limit, dataLo, dataHi, currentRange = [0, 1]) {
+  const autoRange = (Number.isFinite(dataLo) && Number.isFinite(dataHi))
+    ? axisPad(dataLo, dataHi)
+    : (Array.isArray(currentRange) && currentRange.length === 2 ? [currentRange[0], currentRange[1]] : [0, 1]);
+  if (!limit || limit.mode === 'auto') return autoRange;
+  if (limit.mode === 'lock') {
+    if (Number.isFinite(limit.min) && Number.isFinite(limit.max) && limit.max > limit.min) {
+      return [limit.min, limit.max];
+    }
+    return Array.isArray(currentRange) && currentRange.length === 2 ? [currentRange[0], currentRange[1]] : autoRange;
+  }
+  const hasMin = limit.min !== null && limit.min !== undefined && Number.isFinite(limit.min);
+  const hasMax = limit.max !== null && limit.max !== undefined && Number.isFinite(limit.max);
+  if (hasMin && hasMax && limit.max > limit.min) {
+    return [limit.min, limit.max];
+  }
+  if (hasMin) {
+    let hi = autoRange[1];
+    if (!Number.isFinite(hi) || hi <= limit.min) {
+      hi = limit.min + (Math.abs(limit.min) * 0.1 || 1);
+    }
+    return [limit.min, hi];
+  }
+  if (hasMax) {
+    let lo = autoRange[0];
+    if (!Number.isFinite(lo) || lo >= limit.max) {
+      lo = limit.max - (Math.abs(limit.max) * 0.1 || 1);
+    }
+    return [lo, limit.max];
+  }
+  return autoRange;
+}
+
+// Pure helper: detects points above yMax (`over`) or below yMin (`under`) and contiguous X spans.
+export function detectOffscreenClipping(xs, ys, yMin, yMax) {
+  if (!xs || !ys || !xs.length || !Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+    return { over: null, under: null };
+  }
+  const n = Math.min(xs.length, ys.length);
+  let overPeak = -Infinity;
+  let overPeakX = 0;
+  let overCount = 0;
+  const overSpans = [];
+  let inOver = false;
+
+  let underTrough = Infinity;
+  let underTroughX = 0;
+  let underCount = 0;
+  const underSpans = [];
+  let inUnder = false;
+
+  for (let i = 0; i < n; i++) {
+    const v = ys[i];
+    const x = xs[i];
+    if (v === null || v === undefined || !Number.isFinite(v) || !Number.isFinite(x)) {
+      inOver = false;
+      inUnder = false;
+      continue;
+    }
+    if (v > yMax) {
+      overCount++;
+      if (v > overPeak) {
+        overPeak = v;
+        overPeakX = x;
+      }
+      if (!inOver) {
+        overSpans.push([x, x]);
+        inOver = true;
+      } else {
+        overSpans[overSpans.length - 1][1] = x;
+      }
+    } else {
+      inOver = false;
+    }
+    if (v < yMin) {
+      underCount++;
+      if (v < underTrough) {
+        underTrough = v;
+        underTroughX = x;
+      }
+      if (!inUnder) {
+        underSpans.push([x, x]);
+        inUnder = true;
+      } else {
+        underSpans[underSpans.length - 1][1] = x;
+      }
+    } else {
+      inUnder = false;
+    }
+  }
+
+  return {
+    over: overCount > 0 ? { peak: overPeak, peakX: overPeakX, spans: overSpans } : null,
+    under: underCount > 0 ? { trough: underTrough, troughX: underTroughX, spans: underSpans } : null,
+  };
 }
 
 // Pure helper: groups any meter's channels[] schema into ordered subplot specs.
@@ -155,11 +290,12 @@ export function buildAxisGroups(channels, { includeComputedPower = false } = {})
 }
 
 export class AdaptiveChartGroup {
-  constructor(plotAreaEl, { onEventPick = null, onLiveChange = null, onViewChange = null } = {}) {
+  constructor(plotAreaEl, { onEventPick = null, onLiveChange = null, onViewChange = null, onWindowChange = null } = {}) {
     this._plotArea = plotAreaEl;
     this.onEventPick = onEventPick;
     this.onLiveChange = onLiveChange;
     this.onViewChange = onViewChange;
+    this.onWindowChange = onWindowChange;
 
     this.dirty = true;
     this.live = true;
@@ -178,7 +314,7 @@ export class AdaptiveChartGroup {
     this._channels = [];
     this._schemaSig = '';
     this._visibleById = new Map();
-    this._yLockByAxis = new Map();
+    this._yLimitsByAxis = new Map();
     this._subplots = [];
     this._splitters = [];
     this._ac = null;
@@ -209,6 +345,7 @@ export class AdaptiveChartGroup {
 
     this._gapAc = new AbortController();
     this._wireGapHover(plotAreaEl, this._gapAc.signal);
+    this._wirePlotInteraction(plotAreaEl, this._gapAc.signal);
   }
 
   get subplots() { return this._subplots; }
@@ -222,8 +359,66 @@ export class AdaptiveChartGroup {
     return ch ? !!ch.defaultOn : true;
   }
 
+  getAxisLimit(axisKey) {
+    const lim = this._yLimitsByAxis.get(axisKey);
+    if (!lim) return { mode: 'auto', min: null, max: null };
+    return { mode: lim.mode, min: lim.min, max: lim.max };
+  }
+
+  setAxisLimit(axisKey, spec) {
+    if (!axisKey) return false;
+    if (!spec || spec.mode === 'auto') {
+      this._yLimitsByAxis.delete(axisKey);
+      this.dirty = true;
+      return true;
+    }
+    if (spec.mode === 'lock') {
+      const sub = this._subplots.find((s) => s.group.key === axisKey);
+      const min = Number.isFinite(Number(spec.min)) && spec.min !== null && spec.min !== ''
+        ? Number(spec.min)
+        : (sub?.yRange ? sub.yRange[0] : null);
+      const max = Number.isFinite(Number(spec.max)) && spec.max !== null && spec.max !== ''
+        ? Number(spec.max)
+        : (sub?.yRange ? sub.yRange[1] : null);
+      this._yLimitsByAxis.set(axisKey, { mode: 'lock', min, max });
+      this.dirty = true;
+      return true;
+    }
+    const rawMin = spec.min;
+    const rawMax = spec.max;
+    const min = (rawMin !== null && rawMin !== undefined && rawMin !== '' && Number.isFinite(Number(rawMin)))
+      ? Number(rawMin)
+      : null;
+    const max = (rawMax !== null && rawMax !== undefined && rawMax !== '' && Number.isFinite(Number(rawMax)))
+      ? Number(rawMax)
+      : null;
+    if (min === null && max === null) {
+      this._yLimitsByAxis.delete(axisKey);
+      this.dirty = true;
+      return true;
+    }
+    if (min !== null && max !== null && max <= min) {
+      return false;
+    }
+    this._yLimitsByAxis.set(axisKey, { mode: 'manual', min, max });
+    this.dirty = true;
+    return true;
+  }
+
+  resetAllAxisLimits() {
+    this._yLimitsByAxis.clear();
+    this.dirty = true;
+  }
+
+  hasCustomLimits() {
+    for (const lim of this._yLimitsByAxis.values()) {
+      if (lim && lim.mode !== 'auto') return true;
+    }
+    return false;
+  }
+
   isAxisLocked(axisKey) {
-    return !!this._yLockByAxis.get(axisKey);
+    return this.getAxisLimit(axisKey).mode !== 'auto';
   }
 
   setSchema(channels, { includeComputedPower = this.includeComputedPower, force = false } = {}) {
@@ -301,16 +496,18 @@ export class AdaptiveChartGroup {
       this._plotArea.appendChild(el);
 
       const drawMarkers = idx === 0;
-      const chart = new uPlot(this._mkOpts(el, group, drawMarkers), this._emptyData(group.channels.length), el);
       const sub = {
         group,
         el,
-        chart,
+        chart: null,
         yRange: group.axis === METER_AXIS.CURR ? [-0.1, 0.1] : [0, 1],
+        offscreen: [],
         grow: 1,
       };
+      const chart = new uPlot(this._mkOpts(el, group, drawMarkers, sub), this._emptyData(group.channels.length), el);
+      if (chart.over?.style) chart.over.style.touchAction = 'none';
+      sub.chart = chart;
       this._subplots.push(sub);
-      this._wireInteraction(chart, drawMarkers, sig);
     });
 
     this._syncHiddenSubplots();
@@ -323,7 +520,7 @@ export class AdaptiveChartGroup {
     return d;
   }
 
-  _mkOpts(el, group, drawMarkers) {
+  _mkOpts(el, group, drawMarkers, sub) {
     const series = [{}];
     for (const ch of group.channels) {
       series.push({
@@ -337,8 +534,11 @@ export class AdaptiveChartGroup {
     const hooks = {
       setCursor: [(u) => this._onSetCursor(u)],
       drawClear: [(u) => this._drawBands(u)],
+      draw: [(u) => {
+        if (drawMarkers) this._drawMarkers(u);
+        this._drawOffscreenIndicators(u, sub);
+      }],
     };
-    if (drawMarkers) hooks.draw = [(u) => this._drawMarkers(u)];
     return {
       width: el.clientWidth || 600,
       height: Math.max(60, (el.clientHeight || 220) - TITLE_HEIGHT),
@@ -380,8 +580,7 @@ export class AdaptiveChartGroup {
   }
 
   setAxisLock(axisKey, locked) {
-    this.dirty = true;
-    this._yLockByAxis.set(axisKey, !!locked);
+    this.setAxisLimit(axisKey, locked ? { mode: 'lock' } : { mode: 'auto' });
   }
 
   setPdVisible(visible) {
@@ -396,13 +595,15 @@ export class AdaptiveChartGroup {
   }
 
   setWindowSeconds(s) {
+    const clamped = clamp(Number(s) || 10, MIN_SPAN_SECONDS, MAX_SPAN_SECONDS);
     this.dirty = true;
-    this.windowSeconds = s;
-    if (!this.live && Number.isFinite(this._xMax)) {
-      this._xMin = this._xMax - s;
+    this.windowSeconds = clamped;
+    if (Number.isFinite(this._xMax)) {
+      this._xMin = this._xMax - clamped;
       this._applyXScales();
-      this._notifyViewChange();
+      if (!this.live) this._notifyViewChange();
     }
+    this.onWindowChange?.(clamped);
   }
 
   setLive(live) {
@@ -419,11 +620,14 @@ export class AdaptiveChartGroup {
   }
 
   showWholeRange(spanSeconds) {
+    const span = clamp(spanSeconds > 0 ? spanSeconds : 1, MIN_SPAN_SECONDS, MAX_SPAN_SECONDS);
     this.dirty = true;
     this.live = false;
+    this.windowSeconds = span;
     this._xMin = 0;
-    this._xMax = spanSeconds > 0 ? spanSeconds : 1;
+    this._xMax = span;
     this._applyXScales();
+    this.onWindowChange?.(span);
   }
 
   resize() {
@@ -533,10 +737,17 @@ export class AdaptiveChartGroup {
           if (chi > hi) hi = chi;
         }
       }
+      sub.yRange = resolveAxisYRange(this.getAxisLimit(sub.group.key), lo, hi, sub.yRange);
+      const offscreen = [];
+      sub.group.channels.forEach((ch, sIdx) => {
+        if (!this.isChannelVisible(ch.id)) return;
+        const clip = detectOffscreenClipping(series.xs, data[sIdx + 1], sub.yRange[0], sub.yRange[1]);
+        if (clip.over || clip.under) {
+          offscreen.push({ ch, over: clip.over, under: clip.under });
+        }
+      });
+      sub.offscreen = offscreen;
       sub.chart.setData(data, false);
-      if (!this.isAxisLocked(sub.group.key) && Number.isFinite(lo) && Number.isFinite(hi)) {
-        sub.yRange = axisPad(lo, hi);
-      }
       sub.chart.setScale('y', { min: sub.yRange[0], max: sub.yRange[1] });
     }
     this._applyXScales();
@@ -658,6 +869,116 @@ export class AdaptiveChartGroup {
     }
   }
 
+  _drawOffscreenIndicators(u, sub) {
+    const list = sub?.offscreen;
+    if (!list || !list.length) return;
+    const ctx = u.ctx;
+    if (!ctx || typeof ctx.fillRect !== 'function') return;
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    const left = u.bbox.left;
+    const right = u.bbox.left + u.bbox.width;
+    const top = u.bbox.top;
+    const bottom = u.bbox.top + u.bbox.height;
+    if (u.bbox.width <= 0 || u.bbox.height <= 0) return;
+
+    const barH = Math.max(2, Math.round(2 * dpr));
+    const fontSize = Math.round(10.5 * dpr);
+    const padX = Math.round(5 * dpr);
+    const padY = Math.round(2.5 * dpr);
+    const gap = Math.round(4 * dpr);
+    const pillH = fontSize + padY * 2;
+    const radius = Math.round(3 * dpr);
+
+    ctx.save();
+
+    // 1. 2 px colored highlight bars along top/bottom bbox edges over clipped X spans
+    for (const item of list) {
+      ctx.fillStyle = item.ch.color;
+      if (item.over) {
+        for (const [sx0, sx1] of item.over.spans) {
+          let px0 = u.valToPos(sx0, 'x', true);
+          let px1 = u.valToPos(sx1, 'x', true);
+          if (!Number.isFinite(px0) || !Number.isFinite(px1)) continue;
+          if (px1 < px0) [px0, px1] = [px1, px0];
+          if (px1 - px0 < 4 * dpr) {
+            const mid = (px0 + px1) / 2;
+            px0 = mid - 2 * dpr;
+            px1 = mid + 2 * dpr;
+          }
+          px0 = Math.max(left, px0);
+          px1 = Math.min(right, px1);
+          if (px1 > px0) ctx.fillRect(px0, top, px1 - px0, barH);
+        }
+      }
+      if (item.under) {
+        for (const [sx0, sx1] of item.under.spans) {
+          let px0 = u.valToPos(sx0, 'x', true);
+          let px1 = u.valToPos(sx1, 'x', true);
+          if (!Number.isFinite(px0) || !Number.isFinite(px1)) continue;
+          if (px1 < px0) [px0, px1] = [px1, px0];
+          if (px1 - px0 < 4 * dpr) {
+            const mid = (px0 + px1) / 2;
+            px0 = mid - 2 * dpr;
+            px1 = mid + 2 * dpr;
+          }
+          px0 = Math.max(left, px0);
+          px1 = Math.min(right, px1);
+          if (px1 > px0) ctx.fillRect(px0, bottom - barH, px1 - px0, barH);
+        }
+      }
+    }
+
+    // 2. Crisp dark pills with 1 px channel-colored border clamped inside plot bbox
+    ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+    const drawEdgePills = (edge) => {
+      const pills = [];
+      for (const item of list) {
+        const info = edge === 'top' ? item.over : item.under;
+        if (!info) continue;
+        const val = edge === 'top' ? info.peak : info.trough;
+        const anchorX = u.valToPos(edge === 'top' ? info.peakX : info.troughX, 'x', true);
+        const arrow = edge === 'top' ? '▲' : '▼';
+        const unitPart = item.ch.unit ? ` ${item.ch.unit}` : '';
+        const text = `${arrow} ${item.ch.label} ${val.toFixed(item.ch.decimals)}${unitPart}`;
+        const tw = typeof ctx.measureText === 'function' ? ctx.measureText(text).width : text.length * fontSize * 0.62;
+        const w = Math.ceil(tw + padX * 2);
+        const desiredX = Number.isFinite(anchorX) ? anchorX - w / 2 : left + gap;
+        pills.push({ text, color: item.ch.color, w, desiredX });
+      }
+      if (!pills.length) return;
+      pills.sort((a, b) => a.desiredX - b.desiredX);
+      const y = edge === 'top' ? top + barH + gap : bottom - barH - gap - pillH;
+      let cursorX = left + gap;
+      for (const p of pills) {
+        const maxX = Math.max(left + gap, right - gap - p.w);
+        let x = clamp(p.desiredX, cursorX, maxX);
+        if (x + p.w > right - gap) x = maxX;
+        cursorX = x + p.w + gap;
+
+        ctx.fillStyle = 'rgba(20,22,26,0.9)';
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = Math.max(1, dpr);
+        ctx.beginPath();
+        if (typeof ctx.roundRect === 'function') {
+          ctx.roundRect(x, y, p.w, pillH, radius);
+        } else {
+          ctx.rect(x, y, p.w, pillH);
+        }
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#f1f5f9';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(p.text, x + padX, y + pillH / 2);
+      }
+    };
+
+    drawEdgePills('top');
+    drawEdgePills('bottom');
+    ctx.restore();
+  }
+
   _handleClick(chart, clientX) {
     if (!this._pdRing || this._pdRing.n === 0) return;
     const rect = chart.over.getBoundingClientRect();
@@ -706,32 +1027,71 @@ export class AdaptiveChartGroup {
     if (this._tooltipEl) this._tooltipEl.hidden = true;
   }
 
-  _wireInteraction(chart, isPrimary, signal) {
-    const over = chart.over;
+  _referenceSubplot(target) {
+    const chartEl = target?.closest?.('.um-chart');
+    if (chartEl) {
+      const match = this._subplots.find((s) => s.el === chartEl && !s.el.hidden && s.chart);
+      if (match) return match;
+    }
+    return this._subplots.find((s) => !s.el.hidden && s.chart) || null;
+  }
+
+  // Single shared pointer & touch interaction tracker on `_plotArea` so 2-finger
+  // pinches spanning Voltage + Current subplots work seamlessly without hijack.
+  _wirePlotInteraction(plotAreaEl, signal) {
     const pointers = new Map();
     let tracking = false;
     let dragging = false;
+    let downPrimary = false;
     let lastClientX = 0;
     let downClientX = 0;
-    let pinchDist = 0;
+    let prevDist = 0;
+    let prevMidX = 0;
 
-    over.style.touchAction = 'none';
+    if (plotAreaEl?.style) plotAreaEl.style.touchAction = 'none';
 
     const spread = () => {
       const [a, b] = [...pointers.values()];
-      return { dist: Math.hypot(a.x - b.x, a.y - b.y), midX: (a.x + b.x) / 2 };
+      return {
+        dist: Math.hypot(a.x - b.x, a.y - b.y),
+        midX: (a.x + b.x) / 2,
+      };
     };
 
-    over.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+    // Block mobile browser pinch-zoom & overscroll hijack on the plot area.
+    plotAreaEl.addEventListener('touchstart', (e) => {
+      if (e.target?.closest?.('.um-splitter-vc')) return;
+      if (e.touches && e.touches.length >= 2) e.preventDefault();
+    }, { passive: false, signal });
+
+    plotAreaEl.addEventListener('touchmove', (e) => {
+      if (e.target?.closest?.('.um-splitter-vc')) return;
+      e.preventDefault();
+    }, { passive: false, signal });
+
+    plotAreaEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target?.closest?.('.um-splitter-vc')) return;
+      const ref = this._referenceSubplot(e.target);
+      if (!ref) return;
+
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      try { over.setPointerCapture(e.pointerId); } catch {}
+      try { plotAreaEl.setPointerCapture(e.pointerId); } catch {}
       if (pointers.size === 1) {
-        tracking = true; dragging = false;
-        lastClientX = e.clientX; downClientX = e.clientX;
+        tracking = true;
+        dragging = false;
+        downPrimary = ref === this._subplots[0] && !!e.target?.closest?.('.u-over');
+        lastClientX = e.clientX;
+        downClientX = e.clientX;
+        prevDist = 0;
       } else if (pointers.size === 2) {
-        tracking = false; dragging = false;
-        pinchDist = spread().dist;
+        tracking = false;
+        dragging = false;
+        downPrimary = false;
+        this._clearCursor();
+        const s = spread();
+        prevDist = s.dist;
+        prevMidX = s.midX;
       }
       e.preventDefault();
     }, { signal });
@@ -739,14 +1099,26 @@ export class AdaptiveChartGroup {
     window.addEventListener('pointermove', (e) => {
       const p = pointers.get(e.pointerId);
       if (!p) return;
-      p.x = e.clientX; p.y = e.clientY;
-      const rect = over.getBoundingClientRect();
+      p.x = e.clientX;
+      p.y = e.clientY;
+      const ref = this._referenceSubplot(null);
+      if (!ref) return;
+      const chart = ref.chart;
+      const rect = chart.over.getBoundingClientRect();
+      if (!(rect.width > 0)) return;
+
       if (pointers.size >= 2) {
         const { dist, midX } = spread();
-        if (pinchDist > 0 && dist > 0) {
-          this._zoomAround(chart.posToVal(midX - rect.left, 'x'), pinchDist / dist);
+        if (dist >= MIN_PINCH_DIST_PX && prevDist >= MIN_PINCH_DIST_PX) {
+          const prevMidFrac = (prevMidX - rect.left) / rect.width;
+          const curMidFrac = (midX - rect.left) / rect.width;
+          this._applyPinch(prevMidFrac, curMidFrac, prevDist, dist);
+          prevDist = dist;
+          prevMidX = midX;
+        } else if (prevDist < MIN_PINCH_DIST_PX && dist >= MIN_PINCH_DIST_PX) {
+          prevDist = dist;
+          prevMidX = midX;
         }
-        pinchDist = dist;
         return;
       }
       if (!tracking) return;
@@ -762,24 +1134,37 @@ export class AdaptiveChartGroup {
       if (!pointers.delete(e.pointerId)) return;
       if (pointers.size === 1) {
         const [rest] = [...pointers.values()];
-        tracking = true; dragging = true;
-        lastClientX = rest.x; downClientX = rest.x;
-        pinchDist = 0;
+        tracking = true;
+        dragging = true;
+        downPrimary = false;
+        lastClientX = rest.x;
+        downClientX = rest.x;
+        prevDist = 0;
         return;
       }
       if (pointers.size > 1) return;
       const wasTracking = tracking;
       const wasDragging = dragging;
-      tracking = false; dragging = false; pinchDist = 0;
-      if (wasTracking && !wasDragging && isPrimary) this._handleClick(chart, e.clientX);
+      const wasPrimary = downPrimary;
+      tracking = false;
+      dragging = false;
+      downPrimary = false;
+      prevDist = 0;
+      if (wasTracking && !wasDragging && wasPrimary && this._subplots[0]?.chart) {
+        this._handleClick(this._subplots[0].chart, e.clientX);
+      }
       if (e.pointerType !== 'mouse') this._clearCursor();
     };
     window.addEventListener('pointerup', release, { signal });
     window.addEventListener('pointercancel', release, { signal });
 
-    over.addEventListener('wheel', (e) => {
+    plotAreaEl.addEventListener('wheel', (e) => {
+      if (e.target?.closest?.('.um-splitter-vc')) return;
+      const ref = this._referenceSubplot(e.target);
+      if (!ref) return;
       e.preventDefault();
-      const rect = over.getBoundingClientRect();
+      const chart = ref.chart;
+      const rect = chart.over.getBoundingClientRect();
       const anchor = chart.posToVal(e.clientX - rect.left, 'x');
       this._zoomAround(anchor, e.deltaY > 0 ? ZOOM_FACTOR : 1 / ZOOM_FACTOR);
     }, { passive: false, signal });
@@ -791,17 +1176,46 @@ export class AdaptiveChartGroup {
     this._applyXRange();
   }
 
+  _applyPinch(prevMidFrac, curMidFrac, prevDist, curDist) {
+    const next = computePinchRange({
+      xMin: this._xMin,
+      xMax: this._xMax,
+      live: this.live,
+      prevMidFrac,
+      curMidFrac,
+      prevDist,
+      curDist,
+      minSpan: MIN_SPAN_SECONDS,
+      maxSpan: MAX_SPAN_SECONDS,
+    });
+    if (!next) return;
+    this._xMin = next.xMin;
+    this._xMax = next.xMax;
+    this.windowSeconds = next.spanSeconds;
+    this.dirty = true;
+    this._applyXScales();
+    this.onWindowChange?.(next.spanSeconds);
+    this._notifyViewChange();
+  }
+
   _zoomAround(anchor, factor) {
-    let min = anchor - (anchor - this._xMin) * factor;
-    let max = anchor + (this._xMax - anchor) * factor;
-    if (max - min < MIN_SPAN_SECONDS) {
-      const mid = (min + max) / 2;
-      min = mid - MIN_SPAN_SECONDS / 2;
-      max = mid + MIN_SPAN_SECONDS / 2;
+    const curSpan = Math.max(MIN_SPAN_SECONDS, this._xMax - this._xMin);
+    const newSpan = clamp(curSpan * factor, MIN_SPAN_SECONDS, MAX_SPAN_SECONDS);
+    if (this.live) {
+      // Stay right-anchored in Live mode instead of forcibly pausing
+      this.windowSeconds = newSpan;
+      this._xMin = this._xMax - newSpan;
+    } else {
+      const effFactor = newSpan / curSpan;
+      const min = anchor - (anchor - this._xMin) * effFactor;
+      this._xMin = min;
+      this._xMax = min + newSpan;
+      this.windowSeconds = newSpan;
     }
-    this._xMin = min;
-    this._xMax = max;
-    this._applyXRange();
+    this.dirty = true;
+    this._applyXScales();
+    this.onWindowChange?.(newSpan);
+    this._notifyViewChange();
   }
 
   _applyXRange() {
