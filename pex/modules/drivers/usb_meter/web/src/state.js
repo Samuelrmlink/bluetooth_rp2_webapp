@@ -487,6 +487,8 @@ export class UsbMeterStore {
         hist: null,
         captureT0Us: desc.logTStartUs > 0 ? desc.logTStartUs : 0,
         lastLiveUs: 0,
+        lastSampleWallMs: 0,
+        streamStartedWallMs: desc.streaming ? Date.now() : 0,
         attachedGen: gen,
         logSessionId,
         backlogBusy: false,
@@ -522,7 +524,13 @@ export class UsbMeterStore {
           session.ratePendingUntil = 0;
         }
       }
+      const prevStreaming = session.desc.streaming;
       session.desc = desc;
+      if (!prevStreaming && desc.streaming) {
+        session.streamStartedWallMs = Date.now();
+      } else if (!desc.streaming) {
+        session.streamStartedWallMs = 0;
+      }
       session.stateSeq++;
       if (desc.logTStartUs > 0 && (!session.captureT0Us || desc.logTStartUs < session.captureT0Us)) {
         session.captureT0Us = desc.logTStartUs;
@@ -546,6 +554,7 @@ export class UsbMeterStore {
         if (!session.captureT0Us) session.captureT0Us = ts;
         session.ring.pushSample(ts, Number(raw.latest.seq || 0), raw.latest.values, desc.energyNwh, desc.chargeNah);
         session.lastLiveUs = ts;
+        session.lastSampleWallMs = Date.now();
         session.pushSeq++;
       }
     }
@@ -591,6 +600,8 @@ export class UsbMeterStore {
     session.ringHoles = [];
     session.captureT0Us = 0;
     session.lastLiveUs = 0;
+    session.lastSampleWallMs = 0;
+    session.streamStartedWallMs = Date.now();
     session.pushSeq++;
     this.selectedPd = -1;
     this.selectedUsb = -1;
@@ -636,7 +647,12 @@ export class UsbMeterStore {
     const prevStreaming = session.desc.streaming;
     const prevSps = session.desc.sps;
     const prevPd = session.desc.pdOn;
-    if (d.streaming !== undefined) session.desc.streaming = !!d.streaming;
+    if (d.streaming !== undefined) {
+      const nextStreaming = !!d.streaming;
+      if (!prevStreaming && nextStreaming) session.streamStartedWallMs = Date.now();
+      else if (!nextStreaming) session.streamStartedWallMs = 0;
+      session.desc.streaming = nextStreaming;
+    }
     if (d.sps !== undefined) {
       const nextSps = Number(d.sps);
       if (Number.isFinite(nextSps) && nextSps > 0) {
@@ -670,6 +686,7 @@ export class UsbMeterStore {
         this._maybeEvictRing(session, 1);
         session.ring.pushSample(ts, Number(d.seq || 0), d.values, session.desc.energyNwh, session.desc.chargeNah);
         session.lastLiveUs = ts;
+        session.lastSampleWallMs = Date.now();
         session.pushSeq++;
       }
     }
@@ -700,6 +717,7 @@ export class UsbMeterStore {
     session.ring.mergeSortedBatch(batch);
     const tailTs = batch[batch.length - 1].tUs;
     if (tailTs > session.lastLiveUs) session.lastLiveUs = tailTs;
+    session.lastSampleWallMs = Date.now();
     session.pushSeq++;
 
     if (sawGap) this.pumpBackfill(session.devId);
@@ -725,6 +743,16 @@ export class UsbMeterStore {
   }
 
   // --- Coverage bands, history provider, and newest-first hole backfill -----
+
+  isLiveStale(session, nowMs = Date.now()) {
+    if (!session || session.kind !== 'meter' || !session.desc.streaming || session.desc.isBootloader) {
+      return false;
+    }
+    const staleAfterMs = Math.max(3500, Math.round(3500 / Math.max(0.5, session.desc.sps || 2)));
+    const refMs = session.lastSampleWallMs || session.streamStartedWallMs;
+    if (!refMs) return false;
+    return (nowMs - refMs) > staleAfterMs;
+  }
 
   isSessionLogged(session) {
     if (!session || session.kind !== 'meter') return false;

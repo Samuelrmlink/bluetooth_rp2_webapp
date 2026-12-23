@@ -29,6 +29,8 @@ export class UsbMeterReadoutWindow {
     this._lastSrcId = '';
     this._lastTheme = '';
     this._busy = false;
+    this._diagOpen = false;
+    this._lastStaleCheck = 0;
 
     el.innerHTML = `
       <div class="um-pane um-readout-pane">
@@ -38,6 +40,7 @@ export class UsbMeterReadoutWindow {
           <select class="um-ro-rate" aria-label="Sample rate" title="Sample rate"></select>
           <button type="button" class="pane-btn um-ro-toggle" title="Start or stop streaming">Start</button>
           <button type="button" class="pane-btn um-ro-reset" title="Reset energy counter">Reset Wh</button>
+          <button type="button" class="pane-btn um-ro-diag-btn" title="USB host & meter driver diagnostics" aria-expanded="false">Diag</button>
           <span class="um-spacer"></span>
           <span class="um-live-pill" data-live="false">IDLE</span>
         </div>
@@ -45,6 +48,14 @@ export class UsbMeterReadoutWindow {
           <div class="um-row">
             <label>Readout theme <select class="um-ro-pop-theme"></select></label>
           </div>
+        </div>
+        <div class="um-ro-diag" hidden>
+          <div class="um-row">
+            <strong class="dim">USB &amp; Meter Diagnostics</strong>
+            <span class="um-spacer"></span>
+            <button type="button" class="pane-btn um-ro-diag-refresh">Refresh</button>
+          </div>
+          <pre class="um-ro-diag-pre">Click Refresh to query usb.info, usb.log, km003c.diag…</pre>
         </div>
         <div class="um-readout-body values-body"></div>
       </div>`;
@@ -57,6 +68,10 @@ export class UsbMeterReadoutWindow {
     this._rateSel = q('.um-ro-rate');
     this._toggleBtn = q('.um-ro-toggle');
     this._resetBtn = q('.um-ro-reset');
+    this._diagBtn = q('.um-ro-diag-btn');
+    this._diagEl = q('.um-ro-diag');
+    this._diagRefreshBtn = q('.um-ro-diag-refresh');
+    this._diagPre = q('.um-ro-diag-pre');
     this._pill = q('.um-live-pill');
     this._bodyEl = q('.um-readout-body');
 
@@ -140,6 +155,78 @@ export class UsbMeterReadoutWindow {
       const m = this._activeMeter();
       if (m) this.store.control(m.devId, 'energy_reset').catch(() => {});
     });
+
+    this._diagBtn.addEventListener('click', () => {
+      this._diagOpen = !this._diagOpen;
+      this._diagEl.hidden = !this._diagOpen;
+      this._diagBtn.setAttribute('aria-expanded', this._diagOpen ? 'true' : 'false');
+      if (this._diagOpen) this._loadDiag();
+    });
+
+    this._diagRefreshBtn.addEventListener('click', () => this._loadDiag());
+  }
+
+  async _loadDiag() {
+    if (!this._diagPre) return;
+    const call = (op, p = {}) => {
+      const ws = this.app?.ws;
+      if (!ws || typeof ws.call !== 'function') return Promise.reject(new Error('offline'));
+      return ws.call(op, p);
+    };
+    this._diagRefreshBtn.disabled = true;
+    this._diagPre.textContent = 'Querying usb.info / usb.log / km003c.diag…';
+    try {
+      const [infoR, logR, kmR] = await Promise.allSettled([
+        call('usb.info', {}),
+        call('usb.log', {}),
+        call('km003c.diag', {}),
+      ]);
+      const lines = [];
+      if (infoR.status === 'fulfilled' && infoR.value) {
+        const u = infoR.value;
+        const st = u.stats || {};
+        lines.push(
+          `USB Host: ${u.backend || '?'} role=${u.role || '?'} vbus=${u.vbus_on ? 'on' : 'off'} sof_gap=${u.sof_max_gap_us ?? '-'}us`,
+          `  mounts=${st.mounts ?? 0} umounts=${st.umounts ?? 0} xfer=${st.xfer_ok ?? 0}/${st.xfer_err ?? 0} ctrl=${st.ctrl_ok ?? 0}/${st.ctrl_err ?? 0}`,
+          `  tmo=${st.timeouts ?? 0} aborts=${st.aborts ?? 0} stalls=${st.stalls ?? 0} dead=${st.dead_cutoffs ?? 0} rst=${st.resets ?? 0} drops=${u.pex_event_drops ?? st.event_drops ?? 0}`,
+        );
+      } else {
+        lines.push(`usb.info: ${infoR.reason?.message || 'unavailable'}`);
+      }
+      if (kmR.status === 'fulfilled' && kmR.value) {
+        const devs = kmR.value.devices || [];
+        if (!devs.length) {
+          lines.push('KM003C: no active slots');
+        } else {
+          for (const d of devs) {
+            const c = d.counters || {};
+            lines.push(
+              `KM003C[${d.slot}] ${d.serial || d.model} st=${d.st} op=${d.op}/${d.op_step} txn=${d.txn_kind} stream=${d.streaming ? 'on' : 'off'}(want=${d.want_streaming ? 1 : 0}) auth=${d.auth_level}`,
+              `  adc=${c.adc_samples ?? 0} (${c.adc_batches ?? 0}b) gd=${c.getdata_ok ?? 0}/${c.getdata_err ?? 0}(empty=${c.getdata_empty ?? 0}) err(o/i/tmo/rej)=${c.out_err ?? 0}/${c.in_err ?? 0}/${c.in_timeouts ?? 0}/${c.pkt_rejected ?? 0} rst=${c.usb_resets ?? 0}`,
+              `  ages(ms): reply=${d.last_valid_reply_age_ms ?? -1} adc=${d.last_adc_rx_age_ms ?? -1} auth=${d.last_auth_age_ms ?? -1} err="${d.last_err_reason || ''}"`,
+            );
+            const evs = (d.events || []).slice(-6);
+            if (evs.length) {
+              lines.push(`  evts: ${evs.map((e) => `${e.ms}ms:${e.evt}(${e.arg0},${e.arg1})`).join(' ')}`);
+            }
+          }
+        }
+      } else {
+        lines.push(`km003c.diag: ${kmR.reason?.message || 'unsupported on this firmware/driver'}`);
+      }
+      if (logR.status === 'fulfilled' && logR.value) {
+        const ents = (logR.value.entries || []).slice(-8);
+        lines.push(`USB Log (${logR.value.count ?? ents.length}/${logR.value.total ?? 0}):`);
+        for (const e of ents) {
+          lines.push(`  ${e.ms}ms ${e.kind} h=${e.handle} ep=0x${(e.ep || 0).toString(16)} st=${e.status} len=${e.len}`);
+        }
+      } else {
+        lines.push(`usb.log: ${logR.reason?.message || 'unsupported on this firmware'}`);
+      }
+      this._diagPre.textContent = lines.join('\n');
+    } finally {
+      this._diagRefreshBtn.disabled = false;
+    }
   }
 
   openSettings() {
@@ -195,10 +282,16 @@ export class UsbMeterReadoutWindow {
       this._lastSeq = -1;
     }
 
-    // Pure rAF pushSeq + stateSeq gating: repaint readout only when new data or state arrived
+    // Pure rAF pushSeq + stateSeq gating: repaint readout only when new data or state arrived,
+    // plus a ~1 Hz staleness check while streaming so STALLED / RECOVERING surfaces promptly.
+    const nowMs = Date.now();
     if (seq !== this._lastSeq) {
       this._lastSeq = seq;
+      this._lastStaleCheck = nowMs;
       this._host.render(src);
+      this._paintStatusPill(src);
+    } else if (src?.kind === 'meter' && src.desc.streaming && nowMs - this._lastStaleCheck >= 1000) {
+      this._lastStaleCheck = nowMs;
       this._paintStatusPill(src);
     }
   }
@@ -262,8 +355,13 @@ export class UsbMeterReadoutWindow {
       return;
     }
     if (src.desc.streaming) {
-      this._pill.dataset.live = 'true';
-      this._pill.textContent = `LIVE ${src.desc.sps || 0} SPS`;
+      if (this.store.isLiveStale?.(src)) {
+        this._pill.dataset.live = 'stale';
+        this._pill.textContent = 'STALLED / RECOVERING';
+      } else {
+        this._pill.dataset.live = 'true';
+        this._pill.textContent = `LIVE ${src.desc.sps || 0} SPS`;
+      }
     } else {
       this._pill.dataset.live = 'false';
       this._pill.textContent = 'IDLE';

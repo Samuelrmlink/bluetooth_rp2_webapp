@@ -49,8 +49,10 @@ export const plainTheme = {
           + `</div>`
         );
       }
+    } else if (session?.kind === 'meter' && !desc?.streaming) {
+      rows.push('<div class="dim">Idle — press Start to stream live values.</div>');
     } else {
-      rows.push('<div class="dim">No sample data yet.</div>');
+      rows.push('<div class="dim">Waiting for samples…</div>');
     }
 
     const energyWh = (desc?.energyNwh ?? (idx >= 0 ? ring.energyNwh[idx] : 0)) * 1e-9;

@@ -120,6 +120,89 @@ static int  meter_ctrl_dispatch(void *ctx, uint32_t dev_id, uint32_t cmd,
                                 uint32_t arg0, const char *params_json,
                                 char *out_json, size_t out_cap);
 
+/* ---- Per-device diagnostics helpers -------------------------------------- */
+
+static void dev_note_err(km003c_dev_t *d, const char *reason) {
+    if (!d || !reason || !reason[0]) {
+        return;
+    }
+    km003c_copy_str(d->diag.last_err_reason, sizeof(d->diag.last_err_reason), reason);
+}
+
+static void dev_log_evt(km003c_dev_t *d, uint64_t now_us, uint8_t evt,
+                        uint8_t arg0, uint16_t arg1) {
+    if (!d) {
+        return;
+    }
+    km_diag_evt_t *e = &d->diag.ring[d->diag.ring_head % KM_DIAG_RING_CAP];
+    e->ms   = (uint32_t)(now_us / 1000ull);
+    e->evt  = evt;
+    e->arg0 = arg0;
+    e->arg1 = arg1;
+    d->diag.ring_head = (uint8_t)((d->diag.ring_head + 1u) % KM_DIAG_RING_CAP);
+    if (d->diag.ring_count < KM_DIAG_RING_CAP) {
+        d->diag.ring_count++;
+    }
+}
+
+static const char *dev_state_name(uint8_t st) {
+    switch (st) {
+    case KM_ST_PROBE_STR: return "probe_str";
+    case KM_ST_BOOT:      return "boot";
+    case KM_ST_HS:        return "hs";
+    case KM_ST_READY:     return "ready";
+    case KM_ST_COOLDOWN:  return "cooldown";
+    default:              return "free";
+    }
+}
+
+static const char *op_name(uint8_t op) {
+    switch (op) {
+    case KM_OP_START:        return "start";
+    case KM_OP_STOP:         return "stop";
+    case KM_OP_PD_ON:        return "pd_on";
+    case KM_OP_PD_OFF:       return "pd_off";
+    case KM_OP_REBOOT:       return "reboot";
+    case KM_OP_OFFLINE_LIST: return "offline_list";
+    case KM_OP_OFFLINE_DEL:  return "offline_del";
+    case KM_OP_SOFT_RESUME:  return "soft_resume";
+    default:                 return "none";
+    }
+}
+
+static const char *txn_kind_name(uint8_t k) {
+    switch (k) {
+    case KM_TXN_CTRL:    return "ctrl";
+    case KM_TXN_MEMREAD: return "memread";
+    case KM_TXN_AUTH:    return "auth";
+    case KM_TXN_GETDATA: return "getdata";
+    case KM_TXN_SETDATA: return "setdata";
+    case KM_TXN_DRAIN:   return "drain";
+    case KM_TXN_DELAY:   return "delay";
+    default:             return "none";
+    }
+}
+
+static const char *diag_evt_name(uint8_t evt) {
+    switch (evt) {
+    case KM_EVT_ATTACH:     return "ATTACH";
+    case KM_EVT_HS_OK:      return "HS_OK";
+    case KM_EVT_HS_FAIL:    return "HS_FAIL";
+    case KM_EVT_AUTH_OK:    return "AUTH_OK";
+    case KM_EVT_AUTH_FAIL:  return "AUTH_FAIL";
+    case KM_EVT_AUTH_STALE: return "AUTH_STALE";
+    case KM_EVT_START_OK:   return "START_OK";
+    case KM_EVT_START_FAIL: return "START_FAIL";
+    case KM_EVT_SILENCE_WD: return "SILENCE_WD";
+    case KM_EVT_LIVE_WD:    return "LIVE_WD";
+    case KM_EVT_USB_RESET:  return "USB_RESET";
+    case KM_EVT_PKT_REJECT: return "PKT_REJECT";
+    case KM_EVT_TXN_TMO:    return "TXN_TMO";
+    case KM_EVT_USB_ERR:    return "USB_ERR";
+    default:                return "NONE";
+    }
+}
+
 /* ---- Shared helpers exposed in km003c_internal.h ------------------------- */
 
 km003c_dev_t *km003c_dev_at(int idx) {
@@ -567,6 +650,9 @@ static int try_usb_reset(km003c_dev_t *d, uint64_t now_us, const char *why) {
         return 0;
     }
     s_reset_ts[s_reset_count++] = now_us;
+    d->diag.usb_resets++;
+    dev_note_err(d, why);
+    dev_log_evt(d, now_us, KM_EVT_USB_RESET, d->start_failures, d->silent_restarts);
     saved_pref_save(d, 1, now_us);
     pex_log(PEX_LOG_WARN, "slot=%u resetting USB device: %s", (unsigned)d->slot, why);
     pex_usb_reset_device(d->handle);
@@ -621,6 +707,10 @@ static int process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint64
                 km_stamp_adc_batch(s_adc_scratch, n, ts_us);
                 d->last_adc_rx_us = ts_us;
                 d->silent_restarts = 0;
+                d->start_failures = 0;
+                d->start_retry_until_us = 0;
+                d->diag.adc_batches++;
+                d->diag.adc_samples += (uint32_t)n;
                 adc_total += n;
 
                 meter_sample_t batch[KM_BATCH_PUSH_MAX];
@@ -807,19 +897,27 @@ static void txn_finish(km003c_dev_t *d, int ok, const struct km_raw_pkt *pkt) {
     }
 
     /* Otherwise it was a routine background poll or idle keepalive */
-    if (kind == KM_TXN_GETDATA && ok && pkt) {
-        uint64_t now_us = pex_us();
-        int n_adc = process_putdata(d, pkt, now_us);
-        /* At 1000 SPS, immediately chain another GET_DATA when a large burst arrived
-         * so we drain the meter's internal ADCQUEUE without waiting for the next tick. */
-        int offline_waiting = (s_dl.active && s_dl.pending && s_dl.slot == d->slot &&
-                               s_dl.dev_handle == d->handle);
-        if (d->streaming && d->rate == KM_RATE_1000 && n_adc >= 12 &&
-            d->op == KM_OP_NONE && !offline_waiting && !km003c_dfu_is_active_for(d)) {
-            uint16_t attr = (uint16_t)(KM_ATTR_ADCQUEUE | (d->pd_on ? KM_ATTR_PDPACKET : 0u));
-            d->last_poll_us = now_us;
-            dev_start_txn_getdata(d, attr);
-            return;
+    if (kind == KM_TXN_GETDATA) {
+        if (ok && pkt) {
+            uint64_t now_us = pex_us();
+            d->diag.getdata_ok++;
+            int n_adc = process_putdata(d, pkt, now_us);
+            if (d->streaming && n_adc == 0) {
+                d->diag.getdata_empty++;
+            }
+            /* At 1000 SPS, immediately chain another GET_DATA when a large burst arrived
+             * so we drain the meter's internal ADCQUEUE without waiting for the next tick. */
+            int offline_waiting = (s_dl.active && s_dl.pending && s_dl.slot == d->slot &&
+                                   s_dl.dev_handle == d->handle);
+            if (d->streaming && d->rate == KM_RATE_1000 && n_adc >= 12 &&
+                d->op == KM_OP_NONE && !offline_waiting && !km003c_dfu_is_active_for(d)) {
+                uint16_t attr = (uint16_t)(KM_ATTR_ADCQUEUE | (d->pd_on ? KM_ATTR_PDPACKET : 0u));
+                d->last_poll_us = now_us;
+                dev_start_txn_getdata(d, attr);
+                return;
+            }
+        } else {
+            d->diag.getdata_err++;
         }
     } else if (kind == KM_TXN_CTRL && ok) {
         d->last_keepalive_us = pex_us();
@@ -841,6 +939,10 @@ static void txn_submit_out(km003c_dev_t *d, uint32_t timeout_ms) {
     int rc = pex_usb_xfer(d->handle, d->ep_out, (uint8_t *)d->txn_tx_ptr,
                           d->txn_tx_len, timeout_ms, tag);
     if (rc < 0) {
+        d->diag.out_err++;
+        d->diag.last_usb_status = (int8_t)rc;
+        dev_note_err(d, "out submit");
+        dev_log_evt(d, pex_us(), KM_EVT_USB_ERR, d->txn_kind, (uint16_t)(int16_t)rc);
         txn_finish(d, 0, NULL);
     }
 }
@@ -852,8 +954,12 @@ static void txn_submit_in(km003c_dev_t *d, uint16_t len, uint32_t timeout_ms) {
     d->txn_gen++;
     d->txn_deadline_us = pex_us() + (uint64_t)timeout_ms * 1000ull;
     uintptr_t tag = km_make_tag(TAG_KIND_IN, d->slot, d->txn_gen);
-    int rc = pex_usb_xfer(d->handle, d->ep_in, d->rx_buf, len, timeout_ms, tag);
+    int rc = pex_usb_xfer(d->handle, d->ep_in, NULL, len, timeout_ms, tag);
     if (rc < 0) {
+        d->diag.in_err++;
+        d->diag.last_usb_status = (int8_t)rc;
+        dev_note_err(d, "in submit");
+        dev_log_evt(d, pex_us(), KM_EVT_USB_ERR, d->txn_kind, (uint16_t)(int16_t)rc);
         txn_finish(d, 0, NULL);
     }
 }
@@ -935,7 +1041,11 @@ static void dev_start_txn_delay(km003c_dev_t *d, uint32_t ms) {
 }
 
 static void txn_on_out_done(km003c_dev_t *d, int8_t status) {
+    d->diag.last_usb_status = status;
     if (status != PEX_USB_OK) {
+        d->diag.out_err++;
+        dev_note_err(d, status == PEX_USB_ETIMEDOUT ? "out timeout" : "out err");
+        dev_log_evt(d, pex_us(), KM_EVT_USB_ERR, d->txn_kind, (uint16_t)(int16_t)status);
         /* If Bulk OUT failed/timed out once (e.g. unread stale IN packet), drain & retry once */
         if (!d->txn_retried_out && status == PEX_USB_ETIMEDOUT) {
             d->txn_retried_out = 1;
@@ -981,6 +1091,7 @@ static void txn_on_out_done(km003c_dev_t *d, int8_t status) {
 
 static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, uint32_t actual_len) {
     uint64_t now_us = pex_us();
+    d->diag.last_usb_status = status;
 
     /* Drain before retrying a stalled Bulk OUT */
     if (d->txn_phase == KM_PH_DRAIN_RETRY) {
@@ -1030,6 +1141,9 @@ static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, 
                 d->txn_zlp.got == d->txn_zlp.expected && d->txn_zlp.need_zlp) {
                 d->txn_zlp.done = true;
             } else {
+                d->diag.in_err++;
+                if (status == PEX_USB_ETIMEDOUT) { d->diag.in_timeouts++; }
+                dev_note_err(d, "memread in err");
                 txn_finish(d, 0, NULL);
                 return;
             }
@@ -1065,6 +1179,15 @@ static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, 
 
     /* Normal reply phase (CTRL / MEMREAD confirm / AUTH / GETDATA) */
     if (status != PEX_USB_OK) {
+        d->diag.in_err++;
+        if (status == PEX_USB_ETIMEDOUT) {
+            d->diag.in_timeouts++;
+            dev_note_err(d, "in timeout");
+            dev_log_evt(d, now_us, KM_EVT_TXN_TMO, d->txn_kind, (uint16_t)(int16_t)status);
+        } else {
+            dev_note_err(d, "in err");
+            dev_log_evt(d, now_us, KM_EVT_USB_ERR, d->txn_kind, (uint16_t)(int16_t)status);
+        }
         txn_finish(d, 0, NULL);
         return;
     }
@@ -1112,6 +1235,7 @@ static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, 
 
     /* Matched our TID: device is alive */
     d->last_valid_reply_us = now_us;
+    d->diag.last_pkt_type = pkt.type;
     km003c_notify_heartbeat(d);
 
     if (d->txn_kind == KM_TXN_CTRL) {
@@ -1119,6 +1243,11 @@ static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, 
                   pkt.type < 0x40u) &&
                  pkt.type != KM_PKT_REJECTED && pkt.type != KM_PKT_ERROR &&
                  pkt.type != KM_PKT_NOT_READABLE;
+        if (!ok) {
+            d->diag.pkt_rejected++;
+            dev_note_err(d, "ctrl rejected");
+            dev_log_evt(d, now_us, KM_EVT_PKT_REJECT, pkt.type, d->txn_attr);
+        }
         txn_finish(d, ok, &pkt);
         return;
     }
@@ -1145,8 +1274,14 @@ static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, 
         int lvl = 0;
         if (km_parse_streaming_auth_response(data, actual_len, &lvl) == 0) {
             d->auth_level = lvl;
+            d->last_auth_us = now_us;
+            d->diag.auth_ok++;
+            dev_log_evt(d, now_us, KM_EVT_AUTH_OK, (uint8_t)lvl, 0);
             txn_finish(d, 1, &pkt);
         } else {
+            d->diag.auth_err++;
+            dev_note_err(d, "auth rejected");
+            dev_log_evt(d, now_us, KM_EVT_AUTH_FAIL, pkt.type, 0);
             txn_finish(d, 0, &pkt);
         }
         return;
@@ -1156,6 +1291,9 @@ static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, 
         if (pkt.type == KM_PKT_PUTDATA) {
             txn_finish(d, 1, &pkt);
         } else {
+            d->diag.pkt_rejected++;
+            dev_note_err(d, "getdata rejected");
+            dev_log_evt(d, now_us, KM_EVT_PKT_REJECT, pkt.type, d->txn_attr);
             txn_finish(d, 0, &pkt);
         }
         return;
@@ -1169,6 +1307,8 @@ static void txn_on_in_done(km003c_dev_t *d, int8_t status, const uint8_t *data, 
 static void dev_enter_cooldown(km003c_dev_t *d, uint64_t now_us, const char *why) {
     d->st = KM_ST_COOLDOWN;
     d->open_failures++;
+    dev_note_err(d, why ? why : "hs err");
+    dev_log_evt(d, now_us, KM_EVT_HS_FAIL, d->hs_step, d->open_failures);
     uint32_t backoff_ms = KM_RECONNECT_RETRY_MS;
     for (uint8_t i = 1; i < d->open_failures && backoff_ms < 4000u; i++) {
         backoff_ms <<= 1;
@@ -1302,6 +1442,7 @@ static void dev_advance_hs(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
         d->last_keepalive_us = now_us;
         d->streaming = 0;
         d->pd_on = 0;
+        dev_log_evt(d, now_us, KM_EVT_HS_OK, (uint8_t)d->auth_level, d->rate);
         dev_register_coord(d);
         if (d->want_streaming) {
             d->op = KM_OP_START;
@@ -1317,6 +1458,30 @@ static void dev_advance_hs(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
 
 /* ---- Queued high-level operations (while st == KM_ST_READY) -------------- */
 
+static void dev_on_start_failed(km003c_dev_t *d, uint64_t now_us, const char *reason) {
+    d->streaming = 0;
+    d->op = KM_OP_NONE;
+    d->op_step = 0;
+    d->op_retries = 0;
+    dev_note_err(d, reason);
+    if (d->want_streaming) {
+        d->start_failures++;
+        dev_log_evt(d, now_us, KM_EVT_START_FAIL, d->start_failures,
+                    (uint16_t)(int16_t)d->diag.last_usb_status);
+        if (d->start_failures >= 3u) {
+            d->start_failures = 0;
+            d->start_retry_until_us = now_us + 10000000ull;
+            (void)try_usb_reset(d, now_us, "start failed");
+        } else {
+            uint64_t backoff_us = (d->start_failures == 1u) ? 2000000ull
+                                : (d->start_failures == 2u) ? 5000000ull
+                                                            : 10000000ull;
+            d->start_retry_until_us = now_us + backoff_us;
+        }
+    }
+    km003c_notify_state(d);
+}
+
 static void dev_start_op(km003c_dev_t *d) {
     switch (d->op) {
     case KM_OP_START:
@@ -1329,9 +1494,20 @@ static void dev_start_op(km003c_dev_t *d) {
             d->txn_for_op = 1;
             dev_start_txn_drain(d, 2u);
         } else if (d->op_step == 2u) {
-            d->op_step = 3u;
-            d->txn_for_op = 1;
-            dev_start_txn_ctrl(d, KM_PKT_START_GRAPH, (uint16_t)d->rate, 1);
+            uint64_t now_us = pex_us();
+            int auth_stale = (d->auth_level == 0 || d->last_auth_us == 0ull ||
+                              now_us < d->last_auth_us ||
+                              (now_us - d->last_auth_us) > KM_AUTH_STALE_US);
+            if (d->have_hwid && auth_stale) {
+                dev_log_evt(d, now_us, KM_EVT_AUTH_STALE, (uint8_t)d->auth_level, 0);
+                d->op_step = 4u;
+                d->txn_for_op = 1;
+                dev_start_txn_auth(d);
+            } else {
+                d->op_step = 3u;
+                d->txn_for_op = 1;
+                dev_start_txn_ctrl(d, KM_PKT_START_GRAPH, (uint16_t)d->rate, 1);
+            }
         } else if (d->op_step == 4u) {
             /* Retry after 150 ms pause or re-auth */
             d->op_step = 3u;
@@ -1443,10 +1619,7 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
     switch (d->op) {
     case KM_OP_START:
         if (prev_kind == KM_TXN_AUTH && !prev_ok) {
-            d->streaming = 0;
-            d->op = KM_OP_NONE;
-            d->op_step = 0;
-            km003c_notify_state(d);
+            dev_on_start_failed(d, now_us, "start auth failed");
             return;
         }
         if (d->op_step == 1u || d->op_step == 2u) {
@@ -1461,8 +1634,10 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
                 d->sample_seq = 0u;
                 d->stream_start_us = now_us;
                 d->last_adc_rx_us = now_us;
+                d->start_retry_until_us = 0;
                 d->op = KM_OP_NONE;
                 d->op_step = 0;
+                dev_log_evt(d, now_us, KM_EVT_START_OK, d->rate, (uint16_t)d->auth_level);
                 km003c_notify_state(d);
                 if (d->want_pd && !d->pd_on) {
                     d->op = KM_OP_PD_ON;
@@ -1483,10 +1658,7 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
                 dev_start_txn_delay(d, 150u);
                 return;
             }
-            d->streaming = 0;
-            d->op = KM_OP_NONE;
-            d->op_step = 0;
-            km003c_notify_state(d);
+            dev_on_start_failed(d, now_us, "start graph failed");
             return;
         }
         /* Completed delay or re-auth */
@@ -1670,6 +1842,7 @@ static void handle_attach(uint32_t dev_handle) {
     }
     d->last_valid_reply_us = d->bound_us;
     d->last_keepalive_us = d->bound_us;
+    dev_log_evt(d, d->bound_us, KM_EVT_ATTACH, d->hub_addr, d->hub_port);
     km003c_trigger_reset(d);
 
     int clen = pex_usb_get_config_desc(dev_handle, s_cfg_desc_buf, sizeof(s_cfg_desc_buf));
@@ -2063,12 +2236,17 @@ static int meter_ctrl_dispatch(void *ctx, uint32_t dev_id, uint32_t cmd,
         if (sps > 0 && km_rate_from_sps(sps, &r) != 0) {
             return km003c_write_err_json(out_json, out_cap, "unsupported sps (2/10/50/1000)");
         }
+        uint8_t prev_rate = d->rate;
         d->rate = (uint8_t)r;
         d->want_streaming = 1;
         d->silent_restarts = 0;
+        d->start_failures = 0;
+        d->start_retry_until_us = 0;
         saved_pref_save(d, 0, pex_us());
         if (!km003c_dfu_is_active_for(d)) {
-            dev_queue_op(d, KM_OP_START, 0u);
+            if (d->op != KM_OP_START || prev_rate != d->rate) {
+                dev_queue_op(d, KM_OP_START, 0u);
+            }
         }
         km003c_notify_state(d);
         return km003c_write_ok_json(out_json, out_cap);
@@ -2077,6 +2255,8 @@ static int meter_ctrl_dispatch(void *ctx, uint32_t dev_id, uint32_t cmd,
     case METER_CMD_STOP:
         d->want_streaming = 0;
         d->silent_restarts = 0;
+        d->start_failures = 0;
+        d->start_retry_until_us = 0;
         saved_pref_save(d, 0, pex_us());
         if (!km003c_dfu_is_active_for(d)) {
             dev_queue_op(d, KM_OP_STOP, 0u);
@@ -2203,6 +2383,10 @@ static void dev_tick(km003c_dev_t *d, uint64_t now_us) {
     /* Safety timeout on in-flight USB transaction */
     if (d->txn_kind != KM_TXN_NONE) {
         if (now_us >= d->txn_deadline_us + 500000ull) {
+            d->diag.in_timeouts++;
+            d->diag.in_err++;
+            dev_note_err(d, "txn safety timeout");
+            dev_log_evt(d, now_us, KM_EVT_TXN_TMO, d->txn_kind, d->txn_phase);
             pex_usb_cancel(d->handle, d->ep_in, km_make_tag(TAG_KIND_IN, d->slot, d->txn_gen));
             pex_usb_cancel(d->handle, d->ep_out, km_make_tag(TAG_KIND_OUT, d->slot, d->txn_gen));
             txn_finish(d, 0, NULL);
@@ -2225,11 +2409,23 @@ static void dev_tick(km003c_dev_t *d, uint64_t now_us) {
         return;
     }
 
+    /* 1b. Never abandon want_streaming: retry after bounded backoff */
+    if (!d->streaming && d->want_streaming &&
+        (d->start_retry_until_us == 0ull || now_us >= d->start_retry_until_us)) {
+        d->start_retry_until_us = 0;
+        d->op = KM_OP_START;
+        d->op_step = 0;
+        d->op_retries = 0;
+        dev_start_op(d);
+        return;
+    }
+
     /* 2. 9 s liveness watchdog -> soft resume, then rate-limited USB reset */
     if (now_us > d->last_valid_reply_us &&
         (now_us - d->last_valid_reply_us) >= (uint64_t)KM_LIVENESS_MS * 1000ull) {
         if ((now_us - d->last_soft_us) >= (uint64_t)KM_LIVENESS_MS * 1000ull) {
             d->last_soft_us = now_us;
+            dev_log_evt(d, now_us, KM_EVT_LIVE_WD, d->streaming, 0);
             if ((now_us - d->last_valid_reply_us) >= (uint64_t)KM_LIVENESS_MS * 2000ull) {
                 (void)try_usb_reset(d, now_us, "liveness timeout");
                 d->last_valid_reply_us = now_us;
@@ -2249,6 +2445,8 @@ static void dev_tick(km003c_dev_t *d, uint64_t now_us) {
         (now_us - d->stream_start_us) >= (uint64_t)KM_STREAM_WD_MS * 1000ull) {
         d->silent_restarts++;
         d->stream_start_us = now_us;
+        dev_note_err(d, "streaming silence");
+        dev_log_evt(d, now_us, KM_EVT_SILENCE_WD, d->silent_restarts, (uint16_t)d->auth_level);
         if (d->silent_restarts >= 3u) {
             d->silent_restarts = 0;
             (void)try_usb_reset(d, now_us, "streaming silence");
@@ -2362,6 +2560,86 @@ static int op_km003c_dfu_status(void *arg, const char *params, char *reply, size
     return n < 0 ? PEX_ENOSPC : n;
 }
 
+static int64_t age_ms_or_neg1(uint64_t now_us, uint64_t then_us) {
+    if (then_us == 0ull || now_us < then_us) {
+        return -1;
+    }
+    return (int64_t)((now_us - then_us) / 1000ull);
+}
+
+static int op_km003c_diag(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    (void)params;
+    uint64_t now_us = pex_us();
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_int(&w, "uptime_ms", (int64_t)(now_us / 1000ull));
+    pex_jw_arr(&w, "devices");
+    for (int i = 0; i < KM_MAX_DEVS; i++) {
+        const km003c_dev_t *d = &s_devs[i];
+        if (d->st == KM_ST_FREE) {
+            continue;
+        }
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "slot", (int64_t)d->slot);
+        pex_jw_int(&w, "handle", (int64_t)d->handle);
+        pex_jw_str(&w, "serial", d->serial);
+        pex_jw_str(&w, "model", d->model[0] ? d->model : "KM003C");
+        pex_jw_str(&w, "fw", d->fw);
+        pex_jw_str(&w, "st", dev_state_name(d->st));
+        pex_jw_int(&w, "hs_step", (int64_t)d->hs_step);
+        pex_jw_str(&w, "op", op_name(d->op));
+        pex_jw_int(&w, "op_step", (int64_t)d->op_step);
+        pex_jw_str(&w, "txn_kind", txn_kind_name(d->txn_kind));
+        pex_jw_int(&w, "txn_phase", (int64_t)d->txn_phase);
+        pex_jw_bool(&w, "want_streaming", d->want_streaming);
+        pex_jw_bool(&w, "streaming", d->streaming);
+        pex_jw_int(&w, "rate_sps", (int64_t)km_rate_sps((enum km_rate)d->rate));
+        pex_jw_int(&w, "auth_level", (int64_t)d->auth_level);
+        pex_jw_int(&w, "silent_restarts", (int64_t)d->silent_restarts);
+        pex_jw_int(&w, "start_failures", (int64_t)d->start_failures);
+        pex_jw_int(&w, "last_valid_reply_age_ms", age_ms_or_neg1(now_us, d->last_valid_reply_us));
+        pex_jw_int(&w, "last_adc_rx_age_ms", age_ms_or_neg1(now_us, d->last_adc_rx_us));
+        pex_jw_int(&w, "last_auth_age_ms", age_ms_or_neg1(now_us, d->last_auth_us));
+        pex_jw_obj(&w, "counters");
+        pex_jw_int(&w, "getdata_ok", (int64_t)d->diag.getdata_ok);
+        pex_jw_int(&w, "getdata_err", (int64_t)d->diag.getdata_err);
+        pex_jw_int(&w, "getdata_empty", (int64_t)d->diag.getdata_empty);
+        pex_jw_int(&w, "adc_batches", (int64_t)d->diag.adc_batches);
+        pex_jw_int(&w, "adc_samples", (int64_t)d->diag.adc_samples);
+        pex_jw_int(&w, "out_err", (int64_t)d->diag.out_err);
+        pex_jw_int(&w, "in_err", (int64_t)d->diag.in_err);
+        pex_jw_int(&w, "in_timeouts", (int64_t)d->diag.in_timeouts);
+        pex_jw_int(&w, "pkt_rejected", (int64_t)d->diag.pkt_rejected);
+        pex_jw_int(&w, "auth_ok", (int64_t)d->diag.auth_ok);
+        pex_jw_int(&w, "auth_err", (int64_t)d->diag.auth_err);
+        pex_jw_int(&w, "usb_resets", (int64_t)d->diag.usb_resets);
+        pex_jw_end(&w);
+        pex_jw_int(&w, "last_pkt_type", (int64_t)d->diag.last_pkt_type);
+        pex_jw_int(&w, "last_usb_status", (int64_t)d->diag.last_usb_status);
+        pex_jw_str(&w, "last_err_reason", d->diag.last_err_reason);
+        pex_jw_arr(&w, "events");
+        uint8_t cnt = d->diag.ring_count;
+        uint8_t start = (uint8_t)((d->diag.ring_head + KM_DIAG_RING_CAP - cnt) % KM_DIAG_RING_CAP);
+        for (uint8_t k = 0; k < cnt; k++) {
+            const km_diag_evt_t *ev = &d->diag.ring[(start + k) % KM_DIAG_RING_CAP];
+            pex_jw_obj(&w, NULL);
+            pex_jw_int(&w, "ms", (int64_t)ev->ms);
+            pex_jw_str(&w, "evt", diag_evt_name(ev->evt));
+            pex_jw_int(&w, "arg0", (int64_t)ev->arg0);
+            pex_jw_int(&w, "arg1", (int64_t)ev->arg1);
+            pex_jw_end(&w);
+        }
+        pex_jw_end(&w);
+        pex_jw_end(&w);
+    }
+    pex_jw_end(&w);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
 int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     (void)host;
     (void)arg;
@@ -2374,6 +2652,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         s_prng_state ^= (uint32_t)pex_us() ^ 0x5FC90063u;
         km003c_dfu_init();
         pex_bus_op("km003c.dfu_status", op_km003c_dfu_status, NULL);
+        pex_bus_op("km003c.diag", op_km003c_diag, NULL);
         return PEX_OK;
 
     case PEX_APP_RUN:

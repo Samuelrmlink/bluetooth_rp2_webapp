@@ -15,7 +15,9 @@
  *  4. Single common frontend WebSocket/JSON-RPC API + UI registration
  *     (`usb_meter.*` ops & events, strict <= 1400 B live / <= 1200 B query).
  */
+#ifndef PEX_H
 #include "pex.h"
+#endif
 #include "pex_usb_abi.h"
 #include "meter_abi.h"
 #include "meter_log.h"
@@ -80,9 +82,11 @@ typedef struct {
     int64_t        energy_nwh;
     int64_t        charge_nah;
 
-    /* Watchdog liveness */
+    /* Watchdog liveness & auto-start state */
     uint32_t       last_hb_ms;
     uint8_t        wd_reset_sent;
+    uint8_t        auto_start_pending;
+    uint8_t        user_stopped;
 
     /* Latest raw sample for readout summary */
     uint8_t        have_sample;
@@ -653,6 +657,9 @@ static int coord_dev_register(const meter_desc_t *desc, meter_ctrl_fn ctrl, void
     }
 
     (void)meter_log_stream_open(&s_um.logger, slot->dev_id, &slot->desc);
+    if (s_um.logger.cfg.auto_log && !slot->desc.is_bootloader && slot->ctrl) {
+        slot->auto_start_pending = 1u;
+    }
     s_um.roster_dirty = 1u;
     pex_log(PEX_LOG_INFO, "usb_meter: registered %s (%s) serial=%s dev_id=%u",
             slot->desc.model, slot->desc.driver_name, slot->desc.serial,
@@ -1399,6 +1406,20 @@ static int um_tick(void *arg) {
         um_meter_t *m = &s_um.meters[i];
         if (!m->in_use) { continue; }
 
+        /* Deferred auto-start for freshly registered meters when auto_log is enabled */
+        if (m->auto_start_pending) {
+            m->auto_start_pending = 0u;
+            if (s_um.logger.cfg.auto_log && !m->desc.is_bootloader &&
+                !m->streaming && !m->user_stopped && m->ctrl) {
+                char tmp[64];
+                tmp[0] = '\0';
+                int rc = m->ctrl(m->ctrl_ctx, m->dev_id, METER_CMD_START, 0u,
+                                 "{}", tmp, sizeof(tmp));
+                pex_log(PEX_LOG_INFO, "usb_meter: auto-start %s (rc=%d)",
+                        m->desc.serial, rc);
+            }
+        }
+
         /* Watchdog check */
         uint32_t wd = m->desc.watchdog_ms ? m->desc.watchdog_ms : UM_DEFAULT_WD_MS;
         if ((now - m->last_hb_ms) >= wd) {
@@ -1696,6 +1717,14 @@ static int op_control(void *arg, const char *params, char *reply, size_t cap) {
         return reply_err(reply, cap, "no_meter", "matching meter not found");
     }
     if (!m->ctrl) { return reply_err(reply, cap, "not_supported", "driver has no ctrl handler"); }
+
+    if (cmd == METER_CMD_STOP) {
+        m->user_stopped = 1u;
+        m->auto_start_pending = 0u;
+    } else if (cmd == METER_CMD_START) {
+        m->user_stopped = 0u;
+        m->auto_start_pending = 0u;
+    }
 
     reply[0] = '\0';
     int rc = m->ctrl(m->ctrl_ctx, m->dev_id, cmd, (uint32_t)arg0,

@@ -96,13 +96,14 @@ export const km001Theme = {
     const vIdx = ring ? ring.vbusIdx : -1;
     const iIdx = ring ? ring.ibusIdx : -1;
 
-    const vbus = idx >= 0 && vIdx >= 0 ? ring.valueAt(vIdx, idx) : 0;
-    const amps = idx >= 0 && iIdx >= 0 ? ring.valueAt(iIdx, idx) : 0;
+    const hasSample = idx >= 0;
+    const vbus = hasSample && vIdx >= 0 ? ring.valueAt(vIdx, idx) : 0;
+    const amps = hasSample && iIdx >= 0 ? ring.valueAt(iIdx, idx) : 0;
     const watts = vbus * amps;
 
-    this._volts.textContent = vbus.toFixed(4);
-    this._amps.textContent = amps.toFixed(4);
-    this._watts.textContent = watts.toFixed(4);
+    this._volts.textContent = hasSample ? vbus.toFixed(4) : '—';
+    this._amps.textContent = hasSample ? amps.toFixed(4) : '—';
+    this._watts.textContent = hasSample ? watts.toFixed(4) : '—';
 
     // Dynamic footer left: prefer CC1/CC2 if present, else Temp, else D+/D-, else n/a
     const cc1Idx = ring ? ring.channelIndex('cc1') : -1;
@@ -142,8 +143,8 @@ export const km001Theme = {
     const nowUs = idx >= 0 ? ring.tUs[idx] : 0;
     const vFull = desc?.vMax || 50;
     const iFull = desc?.iMax || 6;
-    this._gauge('vbus', clamp01(vbus / vFull), clamp01(peakOver(ring, nowUs, PEAK_WINDOW_US, vIdx, false) / vFull));
-    this._gauge('load', clamp01(Math.abs(amps) / iFull), clamp01(peakOver(ring, nowUs, PEAK_WINDOW_US, iIdx, true) / iFull));
+    this._gauge('vbus', hasSample ? clamp01(vbus / vFull) : 0, hasSample ? clamp01(peakOver(ring, nowUs, PEAK_WINDOW_US, vIdx, false) / vFull) : 0);
+    this._gauge('load', hasSample ? clamp01(Math.abs(amps) / iFull) : 0, hasSample ? clamp01(peakOver(ring, nowUs, PEAK_WINDOW_US, iIdx, true) / iFull) : 0);
   },
 
   _gauge(key, frac, peakFrac) {

@@ -93,18 +93,26 @@ export const km003cTheme = {
     const vIdx = ring ? ring.vbusIdx : -1;
     const iIdx = ring ? ring.ibusIdx : -1;
 
-    const vbus = idx >= 0 && vIdx >= 0 ? ring.valueAt(vIdx, idx) : 0;
-    const amps = idx >= 0 && iIdx >= 0 ? ring.valueAt(iIdx, idx) : 0;
+    const hasSample = idx >= 0;
+    const vbus = hasSample && vIdx >= 0 ? ring.valueAt(vIdx, idx) : 0;
+    const amps = hasSample && iIdx >= 0 ? ring.valueAt(iIdx, idx) : 0;
     const watts = vbus * amps;
 
     const vFull = desc?.vMax || 50;
     const iFull = desc?.iMax || 6;
     const pFull = desc?.pMax || vFull * iFull;
 
-    this._band('vbus', vbus, vFull);
-    this._band('ibus', amps, iFull);
-    this._band('pwr', watts, pFull);
-    this._setArrow(amps);
+    if (hasSample) {
+      this._band('vbus', vbus, vFull);
+      this._band('ibus', amps, iFull);
+      this._band('pwr', watts, pFull);
+      this._setArrow(amps);
+    } else {
+      this._bandBlank('vbus');
+      this._bandBlank('ibus');
+      this._bandBlank('pwr');
+      this._arrow.setAttribute('d', '');
+    }
 
     const energyNwh = desc?.energyNwh ?? (idx >= 0 ? ring.energyNwh[idx] : 0);
     const chargeNah = desc?.chargeNah ?? (idx >= 0 ? ring.chargeNah[idx] : 0);
@@ -152,6 +160,12 @@ export const km003cTheme = {
     this[`_${key}Main`].textContent = main;
     this[`_${key}Dim`].textContent = dim;
     this[`_${key}Fill`].setAttribute('width', BAND_W * clamp01(Math.abs(value) / (fullScale || 1)));
+  },
+
+  _bandBlank(key) {
+    this[`_${key}Main`].textContent = '—';
+    this[`_${key}Dim`].textContent = '';
+    this[`_${key}Fill`].setAttribute('width', 0);
   },
 
   _setArrow(amps) {

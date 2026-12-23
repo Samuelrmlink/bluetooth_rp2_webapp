@@ -2,7 +2,9 @@
 #ifndef KM003C_INTERNAL_H
 #define KM003C_INTERNAL_H
 
+#ifndef PEX_H
 #include "pex.h"
+#endif
 #include "../usb_meter/pex_usb_abi.h"
 #include "../usb_meter/meter_abi.h"
 
@@ -25,6 +27,8 @@
 #define KM_STREAM_WD_MS       5000u
 #define KM_PRODUCT_WAIT_MS    1500u
 #define KM_RECONNECT_RETRY_MS 250u
+#define KM_AUTH_STALE_US      (60ull * 1000000ull)
+#define KM_DIAG_RING_CAP      8u
 
 /* Async USB transfer tag encoding:
  * bits 24..31: tag kind (TAG_KIND_*)
@@ -126,6 +130,54 @@ typedef struct {
     char     last_reply[96];
 } km_trig_state_t;
 
+/* Compact per-device diagnostic event ring (8 * 8 B = 64 B) */
+enum km_diag_evt_kind {
+    KM_EVT_NONE       = 0,
+    KM_EVT_ATTACH     = 1,
+    KM_EVT_HS_OK      = 2,
+    KM_EVT_HS_FAIL    = 3,
+    KM_EVT_AUTH_OK    = 4,
+    KM_EVT_AUTH_FAIL  = 5,
+    KM_EVT_AUTH_STALE = 6,
+    KM_EVT_START_OK   = 7,
+    KM_EVT_START_FAIL = 8,
+    KM_EVT_SILENCE_WD = 9,
+    KM_EVT_LIVE_WD    = 10,
+    KM_EVT_USB_RESET  = 11,
+    KM_EVT_PKT_REJECT = 12,
+    KM_EVT_TXN_TMO    = 13,
+    KM_EVT_USB_ERR    = 14,
+};
+
+typedef struct {
+    uint32_t ms;
+    uint8_t  evt;
+    uint8_t  arg0;
+    uint16_t arg1;
+} km_diag_evt_t;
+
+typedef struct {
+    uint32_t      getdata_ok;
+    uint32_t      getdata_err;
+    uint32_t      getdata_empty;
+    uint32_t      adc_batches;
+    uint32_t      adc_samples;
+    uint32_t      out_err;
+    uint32_t      in_err;
+    uint32_t      in_timeouts;
+    uint32_t      pkt_rejected;
+    uint32_t      auth_ok;
+    uint32_t      auth_err;
+    uint16_t      usb_resets;
+    uint8_t       last_pkt_type;
+    int8_t        last_usb_status;
+    char          last_err_reason[24];
+    km_diag_evt_t ring[KM_DIAG_RING_CAP];
+    uint8_t       ring_head;
+    uint8_t       ring_count;
+    uint8_t       _pad[2];
+} km_diag_t;
+
 /* Per-device recording directory cache (raw preserved for SET_DATA delete rewrite) */
 typedef struct {
     uint8_t  raw[KM_DIR_MAX * KM_RECORD_ENTRY];
@@ -179,6 +231,7 @@ typedef struct km003c_dev {
     uint8_t  open_failures;
     uint8_t  memread_failures;
     uint8_t  silent_restarts;
+    uint8_t  start_failures;
     int      auth_level;
     int      settings_rate;
     uint16_t last_seq;
@@ -210,6 +263,8 @@ typedef struct km003c_dev {
     uint64_t stream_start_us;
     uint64_t last_soft_us;
     uint64_t cooldown_until_us;
+    uint64_t last_auth_us;
+    uint64_t start_retry_until_us;
 
     /* Async transaction state */
     uint8_t        txn_kind;
@@ -242,12 +297,11 @@ typedef struct km003c_dev {
     uint8_t  offline_turn;  /* 1 = next READY tick pulls 1 offline window before GET_DATA */
     uint8_t  dir_empty_retried;
 
-    /* Buffers */
+    /* Buffers (Bulk IN uses USB host core staging buffer directly -> no per-dev rx_buf) */
     uint8_t  tx_buf[40];
-    uint8_t  rx_buf[KM_RX_BUF_CAP];
-    uint32_t rx_len;
 
-    /* Per-device directory cache & trigger state */
+    /* Diagnostics, directory cache & trigger state */
+    km_diag_t       diag;
     km_dir_cache_t  dir;
     km_trig_state_t trig;
 } km003c_dev_t;

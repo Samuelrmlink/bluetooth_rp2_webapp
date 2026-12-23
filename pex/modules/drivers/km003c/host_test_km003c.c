@@ -742,6 +742,506 @@ static void test_protocol_trigger_parsers(void) {
     CHECK(km_trigger_parse_qctest("VOLT", &qc) < 0);
 }
 
+/* ---- 10. KM003C State Machine, Stale-Auth Re-Auth, Retry/Reset & Diag ---- */
+/* Minimal host PEX shim so we can exercise km003c_app.c directly on host. */
+#define PEX_H
+#define PEX_OK           0
+#define PEX_EINVAL      (-1)
+#define PEX_ENOMEM      (-2)
+#define PEX_ENOTSUP     (-16)
+#define PEX_ENOSPC      (-22)
+#define PEX_INIT         1u
+#define PEX_APP_RUN      3u
+#define PEX_DEINIT       4u
+#define PEX_APP_STOP     5u
+#define PEX_LOG_ERR      0
+#define PEX_LOG_WARN     1
+#define PEX_LOG_INFO     2
+#define PEX_TASK_DONE    0
+#define PEX_TASK_AGAIN   1
+#define PEX_WEAK_IMPORT(sym)
+#define PEX_META_STR(k, v)
+#define PEX_EXPORT(fn)
+#define PEX_PTR_TABLE
+#define pex_avail(sym)   1
+
+typedef struct pex_mod pex_mod_t;
+typedef struct pex_host { uint32_t size; } pex_host_t;
+typedef int (*pex_task_fn)(void *arg);
+typedef int (*pex_bus_op_fn)(void *arg, const char *params, char *reply, size_t cap);
+
+typedef struct {
+    char  *buf;
+    size_t cap;
+    size_t len;
+    int    err;
+    uint8_t depth;
+    uint8_t need_comma[16];
+    char    close_ch[16];
+} pex_jw_t;
+
+static void jw_put(pex_jw_t *w, const char *s) {
+    size_t n = strlen(s);
+    if (w->len + n >= w->cap) { w->err = 1; return; }
+    memcpy(w->buf + w->len, s, n);
+    w->len += n;
+    w->buf[w->len] = '\0';
+}
+static void jw_pfx(pex_jw_t *w, const char *k) {
+    if (w->depth > 0 && w->need_comma[w->depth - 1]) { jw_put(w, ","); }
+    if (w->depth > 0) { w->need_comma[w->depth - 1] = 1; }
+    if (k) { jw_put(w, "\""); jw_put(w, k); jw_put(w, "\":"); }
+}
+static void pex_jw_init(pex_jw_t *w, char *buf, size_t cap) {
+    memset(w, 0, sizeof(*w)); w->buf = buf; w->cap = cap; if (cap) buf[0] = '\0';
+}
+static void pex_jw_obj(pex_jw_t *w, const char *k) {
+    jw_pfx(w, k); jw_put(w, "{");
+    w->close_ch[w->depth] = '}'; w->need_comma[w->depth] = 0; w->depth++;
+}
+static void pex_jw_arr(pex_jw_t *w, const char *k) {
+    jw_pfx(w, k); jw_put(w, "[");
+    w->close_ch[w->depth] = ']'; w->need_comma[w->depth] = 0; w->depth++;
+}
+static void pex_jw_end(pex_jw_t *w) {
+    if (w->depth == 0) { w->err = 1; return; }
+    w->depth--;
+    char c[2] = { w->close_ch[w->depth], 0 };
+    jw_put(w, c);
+}
+static void pex_jw_str(pex_jw_t *w, const char *k, const char *v) {
+    jw_pfx(w, k); jw_put(w, "\""); jw_put(w, v ? v : ""); jw_put(w, "\"");
+}
+static void pex_jw_int(pex_jw_t *w, const char *k, int64_t v) {
+    char tmp[32]; snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    jw_pfx(w, k); jw_put(w, tmp);
+}
+static void pex_jw_bool(pex_jw_t *w, const char *k, int v) {
+    jw_pfx(w, k); jw_put(w, v ? "true" : "false");
+}
+static int pex_jw_finish(pex_jw_t *w) { return w->err ? -1 : (int)w->len; }
+
+static int pex_json_int(const char *js, const char *key, int64_t *out) {
+    if (!js || !key) return 0;
+    char pat[48]; snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(js, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ') p++;
+    *out = strtoll(p, NULL, 10);
+    return 1;
+}
+static int pex_json_bool(const char *js, const char *key, int *out) {
+    if (!js || !key) return 0;
+    char pat[48]; snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(js, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ') p++;
+    if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
+    if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
+    return 0;
+}
+
+#define pex_snprintf snprintf
+#define pex_log(...) do {} while (0)
+
+#include "../usb_meter/pex_usb_abi.h"
+#include "../usb_meter/meter_abi.h"
+
+/* Mock host state */
+static uint64_t m_km_now_us = 1000000ull;
+static pex_usb_fn m_km_usb_cb = NULL;
+static pex_task_fn m_km_tick_cb = NULL;
+static pex_bus_op_fn m_km_diag_op = NULL;
+static int m_km_usb_resets = 0;
+static int m_km_auth_tx_count = 0;
+static int m_km_start_graph_tx_count = 0;
+static uint8_t m_km_tx_order[64];
+static int m_km_tx_order_n = 0;
+static int m_km_fail_start_graph = 0;
+static int m_km_fail_auth = 0;
+static uint8_t m_km_last_out_pkt[64];
+static uint16_t m_km_last_out_len = 0;
+static int m_km_send_adc_on_getdata = 0;
+static uint16_t m_km_adc_seq = 0;
+static meter_ctrl_fn m_km_ctrl_fn = NULL;
+static void *m_km_ctrl_ctx = NULL;
+static uint32_t m_km_reg_dev_id = 0;
+static uint8_t m_km_coord_streaming = 0;
+static int m_km_ingested_samples = 0;
+
+static uint64_t pex_us(void) { return m_km_now_us; }
+static int pex_has(uint32_t g) { (void)g; return 1; }
+static void pex_ref(pex_mod_t *m) { (void)m; }
+static void pex_unref(pex_mod_t *m) { (void)m; }
+static int pex_sched_every(uint32_t ms, pex_task_fn fn, void *arg) {
+    (void)ms; (void)arg; m_km_tick_cb = fn; return 1;
+}
+static void pex_sched_cancel(int id) { (void)id; m_km_tick_cb = NULL; }
+static int pex_bus_op(const char *name, pex_bus_op_fn fn, void *arg) {
+    (void)arg;
+    if (strcmp(name, "km003c.diag") == 0) { m_km_diag_op = fn; }
+    return PEX_OK;
+}
+
+static int mock_coord_dev_register(const meter_desc_t *desc, meter_ctrl_fn ctrl, void *ctrl_ctx) {
+    (void)desc; m_km_ctrl_fn = ctrl; m_km_ctrl_ctx = ctrl_ctx; m_km_reg_dev_id = 1u; return 1;
+}
+static void mock_coord_dev_unregister(uint32_t id, uint8_t r) { (void)id; (void)r; m_km_reg_dev_id = 0; }
+static int mock_coord_ingest_samples(uint32_t id, const meter_sample_t *s, size_t n) {
+    (void)id; (void)s; m_km_ingested_samples += (int)n; return (int)n;
+}
+static int mock_coord_ingest_pd(uint32_t id, const meter_pd_event_t *e) { (void)id; (void)e; return 0; }
+static void mock_coord_heartbeat(uint32_t id) { (void)id; }
+static void mock_coord_update_state(uint32_t id, uint8_t streaming, uint16_t sps,
+                                    uint8_t pd_on, int64_t e, int64_t c) {
+    (void)id; (void)sps; (void)pd_on; (void)e; (void)c;
+    m_km_coord_streaming = streaming;
+}
+static const meter_coord_vtable_t m_mock_coord_vt = {
+    .version        = METER_ABI_VERSION,
+    .dev_register   = mock_coord_dev_register,
+    .dev_unregister = mock_coord_dev_unregister,
+    .ingest_samples = mock_coord_ingest_samples,
+    .ingest_pd      = mock_coord_ingest_pd,
+    .heartbeat      = mock_coord_heartbeat,
+    .update_state   = mock_coord_update_state,
+};
+
+static int m_dummy_mod_tok;
+static pex_mod_t *pex_find(const char *name) {
+    return strcmp(name, "usb_meter") == 0 ? (pex_mod_t *)&m_dummy_mod_tok : NULL;
+}
+static uint32_t pex_sym(pex_mod_t *m, const char *sym) {
+    (void)m; return strcmp(sym, "meter_coord_api") == 0 ? 1u : 0u;
+}
+/* Note: on 64-bit host, km003c_app.c casts pex_call() through uint32_t, so we
+ * provide a tiny #define override for coord_try_bind testing via KM_HOST_COORD_VT. */
+static uint32_t pex_call(pex_mod_t *m, uint32_t sym, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    (void)m; (void)sym; (void)a; (void)b; (void)c; (void)d; return 0u;
+}
+
+typedef struct {
+    int       active;
+    uint32_t  handle;
+    uint8_t   ep;
+    uint16_t  len;
+    uintptr_t tag;
+} m_usb_req_t;
+static m_usb_req_t m_usb_q[8];
+static int m_usb_q_head = 0, m_usb_q_tail = 0;
+
+int pex_usb_list(pex_usb_dev_info_t *out, size_t max_n) { (void)out; (void)max_n; return 0; }
+int pex_usb_dev_info(uint32_t h, pex_usb_dev_info_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->handle = h; out->vid = KM_VID; out->pid = KM_PID; out->num_itf = 3;
+    return PEX_USB_OK;
+}
+int pex_usb_get_config_desc(uint32_t h, uint8_t *buf, size_t cap) {
+    (void)h;
+    static const uint8_t cfg[] = {
+        9, 2, 32, 0, 1, 1, 0, 0x80, 100,
+        9, 4, 0, 0, 2, 0xFF, 0, 0, 0,
+        7, 5, 0x01, 2, 64, 0, 0,
+        7, 5, 0x81, 2, 64, 0, 0,
+    };
+    if (cap < sizeof(cfg)) return PEX_USB_EINVAL;
+    memcpy(buf, cfg, sizeof(cfg));
+    return (int)sizeof(cfg);
+}
+int pex_usb_reset_device(uint32_t h) { (void)h; m_km_usb_resets++; return PEX_USB_OK; }
+int pex_usb_claim_interface(uint32_t h, uint8_t itf) { (void)h; (void)itf; return PEX_USB_OK; }
+int pex_usb_release_interface(uint32_t h, uint8_t itf) { (void)h; (void)itf; return PEX_USB_OK; }
+int pex_usb_listen(uint16_t vid, uint16_t pid, pex_usb_fn fn, void *arg) {
+    (void)vid; (void)pid; (void)arg; m_km_usb_cb = fn; return 1;
+}
+int pex_usb_unlisten(int id) { (void)id; m_km_usb_cb = NULL; return PEX_USB_OK; }
+int pex_usb_control_xfer(uint32_t h, const pex_usb_setup_t *s, const uint8_t *o, uint32_t t, uintptr_t tag) {
+    (void)h; (void)s; (void)o; (void)t; (void)tag; return PEX_USB_OK;
+}
+int pex_usb_get_string(uint32_t h, uint8_t idx, uint16_t l, uintptr_t tag) {
+    (void)h; (void)idx; (void)l; (void)tag; return PEX_USB_OK;
+}
+int pex_usb_cancel(uint32_t h, uint8_t ep, uintptr_t tag) {
+    (void)h; (void)ep; (void)tag; return 0;
+}
+int pex_usb_xfer(uint32_t h, uint8_t ep, uint8_t *buf, uint16_t len, uint32_t tmo, uintptr_t tag) {
+    (void)tmo;
+    if ((ep & 0x80u) == 0 && buf && len > 0) {
+        size_t cl = len < sizeof(m_km_last_out_pkt) ? len : sizeof(m_km_last_out_pkt);
+        memcpy(m_km_last_out_pkt, buf, cl);
+        m_km_last_out_len = (uint16_t)cl;
+        uint8_t ptype = buf[0] & 0x7Fu;
+        if (m_km_tx_order_n < 64) { m_km_tx_order[m_km_tx_order_n++] = ptype; }
+        if (ptype == KM_PKT_STREAMING_AUTH) { m_km_auth_tx_count++; }
+        if (ptype == KM_PKT_START_GRAPH)    { m_km_start_graph_tx_count++; }
+    }
+    m_usb_req_t *r = &m_usb_q[m_usb_q_tail % 8];
+    r->active = 1; r->handle = h; r->ep = ep; r->len = len; r->tag = tag;
+    m_usb_q_tail++;
+    return PEX_USB_OK;
+}
+
+/* Stubs for km003c_dfu.c and km003c_trigger.c hooks */
+#include "km003c_internal.h"
+void km003c_dfu_init(void) {}
+void km003c_dfu_deinit(void) {}
+void km003c_dfu_on_attach(km003c_dev_t *d) { (void)d; }
+void km003c_dfu_on_detach(km003c_dev_t *d) { (void)d; }
+void km003c_dfu_on_xfer_done(km003c_dev_t *d, uint8_t k, int8_t st, const uint8_t *data, uint32_t len) {
+    (void)d; (void)k; (void)st; (void)data; (void)len;
+}
+void km003c_dfu_tick(uint64_t now_us) { (void)now_us; }
+int  km003c_dfu_is_busy(void) { return 0; }
+int  km003c_dfu_is_active_for(const km003c_dev_t *d) { (void)d; return 0; }
+int  km003c_dfu_jump_settling(uint64_t now_us) { (void)now_us; return 0; }
+int  km003c_dfu_cmd_start(km003c_dev_t *d, const char *p, char *o, size_t c) { (void)d; (void)p; (void)o; (void)c; return -1; }
+int  km003c_dfu_cmd_status(char *o, size_t c) { (void)o; (void)c; return 0; }
+int  km003c_dfu_cmd_boot_app(km003c_dev_t *d, const char *p, char *o, size_t c) { (void)d; (void)p; (void)o; (void)c; return -1; }
+void km003c_trigger_reset(km003c_dev_t *d) { (void)d; }
+int  km003c_trigger_cmd_pdtest(km003c_dev_t *d, const char *p, char *o, size_t c) { (void)d; (void)p; (void)o; (void)c; return -1; }
+int  km003c_trigger_cmd_qctest(km003c_dev_t *d, const char *p, char *o, size_t c) { (void)d; (void)p; (void)o; (void)c; return -1; }
+void km003c_trigger_on_usb_event(km003c_dev_t *d, const pex_usb_event_t *ev, const uint8_t *data) { (void)d; (void)ev; (void)data; }
+void km003c_trigger_tick(km003c_dev_t *d, uint64_t now_us) { (void)d; (void)now_us; }
+
+#include "km003c_app.c"
+
+static void pump_mock_usb_once(void) {
+    if (m_usb_q_head == m_usb_q_tail) { return; }
+    m_usb_req_t req = m_usb_q[m_usb_q_head % 8];
+    m_usb_q_head++;
+    pex_usb_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = PEX_USB_EV_XFER_DONE;
+    ev.ep_addr = req.ep;
+    ev.dev_handle = req.handle;
+    ev.tag = req.tag;
+    ev.timestamp_us = m_km_now_us;
+
+    if ((req.ep & 0x80u) == 0) {
+        ev.status = PEX_USB_OK;
+        ev.actual_len = req.len;
+        m_km_usb_cb(&ev, NULL, NULL);
+        return;
+    }
+
+    /* Bulk IN response based on last Bulk OUT command */
+    uint8_t ptype = m_km_last_out_pkt[0] & 0x7Fu;
+    uint8_t tid   = m_km_last_out_pkt[1];
+    uint8_t resp[128];
+    memset(resp, 0, sizeof(resp));
+
+    if (s_devs[0].txn_kind == KM_TXN_DRAIN) {
+        ev.status = PEX_USB_ETIMEDOUT;
+        m_km_usb_cb(&ev, NULL, NULL);
+        return;
+    }
+
+    if (ptype == KM_PKT_STREAMING_AUTH) {
+        if (m_km_fail_auth) {
+            ev.status = PEX_USB_ETIMEDOUT;
+            m_km_usb_cb(&ev, NULL, NULL);
+            return;
+        }
+        resp[0] = KM_PKT_STREAMING_AUTH;
+        resp[1] = 0u;
+        resp[2] = 0x05u; /* ok=1, level=2 */
+        resp[3] = 0x02u;
+        ev.status = PEX_USB_OK;
+        ev.actual_len = 36u;
+        m_km_usb_cb(&ev, resp, NULL);
+        return;
+    }
+
+    if (ptype == KM_PKT_START_GRAPH) {
+        if (m_km_fail_start_graph) {
+            resp[0] = KM_PKT_REJECTED;
+            resp[1] = tid;
+            ev.status = PEX_USB_OK;
+            ev.actual_len = 4u;
+            m_km_usb_cb(&ev, resp, NULL);
+            return;
+        }
+        resp[0] = KM_PKT_ACCEPT;
+        resp[1] = tid;
+        ev.status = PEX_USB_OK;
+        ev.actual_len = 4u;
+        m_km_usb_cb(&ev, resp, NULL);
+        return;
+    }
+
+    if (ptype == KM_PKT_GET_DATA && m_km_send_adc_on_getdata) {
+        /* Build PUTDATA with 1 ADCQUEUE sample (20 B) -> 4 (hdr) + 4 (ext) + 20 = 28 B */
+        uint32_t words = 6u; /* 24 B = 6 words */
+        km_put_u32le(resp + 0, (uint32_t)KM_PKT_PUTDATA | ((uint32_t)tid << 8) | (words << 22));
+        km_put_u32le(resp + 4, (uint32_t)KM_ATTR_ADCQUEUE | (20u << 22));
+        km_put_u16le(resp + 8, m_km_adc_seq++);
+        km_put_u32le(resp + 12, 5000000u);
+        km_put_u32le(resp + 16, 100000u);
+        ev.status = PEX_USB_OK;
+        ev.actual_len = 28u;
+        m_km_usb_cb(&ev, resp, NULL);
+        return;
+    }
+
+    /* Default: ACCEPT */
+    resp[0] = KM_PKT_ACCEPT;
+    resp[1] = tid;
+    ev.status = PEX_USB_OK;
+    ev.actual_len = 4u;
+    m_km_usb_cb(&ev, resp, NULL);
+}
+
+static void pump_km_machine(int steps, uint64_t dt_us) {
+    for (int i = 0; i < steps; i++) {
+        m_km_now_us += dt_us;
+        if (m_km_tick_cb) { m_km_tick_cb(NULL); }
+        int guard = 0;
+        while (m_usb_q_head != m_usb_q_tail && guard++ < 16) {
+            pump_mock_usb_once();
+        }
+    }
+}
+
+static void setup_ready_km003c(void) {
+    m_km_now_us = 1000000ull;
+    m_km_usb_resets = 0;
+    m_km_auth_tx_count = 0;
+    m_km_start_graph_tx_count = 0;
+    m_km_tx_order_n = 0;
+    m_km_fail_start_graph = 0;
+    m_km_fail_auth = 0;
+    m_km_send_adc_on_getdata = 0;
+    m_km_adc_seq = 0;
+    m_km_coord_streaming = 0;
+    m_km_ingested_samples = 0;
+    m_usb_q_head = m_usb_q_tail = 0;
+
+    pex_main(NULL, PEX_INIT, NULL);
+    s_coord_vt = &m_mock_coord_vt;
+    pex_main(NULL, PEX_APP_RUN, NULL);
+
+    /* Attach handle 0x0101 directly into KM_ST_READY with valid HWID + initial auth */
+    pex_usb_event_t att;
+    memset(&att, 0, sizeof(att));
+    att.kind = PEX_USB_EV_ATTACH;
+    att.dev_handle = 0x0101u;
+    m_km_usb_cb(&att, NULL, NULL);
+
+    km003c_dev_t *d = &s_devs[0];
+    d->st = KM_ST_READY;
+    d->txn_kind = KM_TXN_NONE;
+    d->txn_phase = KM_PH_IDLE;
+    d->have_hwid = 1;
+    memset(d->hwid, 0x42, sizeof(d->hwid));
+    d->auth_level = 2;
+    d->last_auth_us = m_km_now_us;
+    d->last_valid_reply_us = m_km_now_us;
+    d->last_keepalive_us = m_km_now_us;
+    km003c_copy_str(d->serial, sizeof(d->serial), "022862");
+    km003c_copy_str(d->model, sizeof(d->model), "KM003C");
+    km003c_copy_str(d->fw, sizeof(d->fw), "1.8.9");
+    dev_register_coord(d);
+    m_usb_q_head = m_usb_q_tail = 0;
+    m_km_tx_order_n = 0;
+    m_km_auth_tx_count = 0;
+    m_km_start_graph_tx_count = 0;
+}
+
+static void test_stale_auth_reauth_before_start(void) {
+    setup_ready_km003c();
+    km003c_dev_t *d = &s_devs[0];
+
+    /* Simulate 70 seconds idle (> 60 s KM_AUTH_STALE_US) with periodic keepalive */
+    m_km_now_us += 70000000ull;
+    d->last_valid_reply_us = m_km_now_us;
+    d->last_keepalive_us = m_km_now_us;
+
+    char reply[128];
+    CHECK(meter_ctrl_dispatch(d, 1u, METER_CMD_START, 10u, "{}", reply, sizeof(reply)) > 0);
+    pump_km_machine(10, 5000ull);
+
+    CHECK(d->streaming == 1);
+    CHECK(m_km_auth_tx_count == 1);
+    CHECK(m_km_start_graph_tx_count == 1);
+    /* Verify STREAMING_AUTH was sent BEFORE START_GRAPH! */
+    int idx_auth = -1, idx_start = -1;
+    for (int i = 0; i < m_km_tx_order_n; i++) {
+        if (m_km_tx_order[i] == KM_PKT_STREAMING_AUTH && idx_auth < 0) { idx_auth = i; }
+        if (m_km_tx_order[i] == KM_PKT_START_GRAPH && idx_start < 0)   { idx_start = i; }
+    }
+    CHECK(idx_auth >= 0 && idx_start > idx_auth);
+    CHECK(d->last_auth_us > 1000000ull);
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+}
+
+static void test_want_streaming_retry_reset_and_diag(void) {
+    setup_ready_km003c();
+    km003c_dev_t *d = &s_devs[0];
+
+    /* Reject START_GRAPH -> KM_OP_START fails all internal retries, must NOT abandon want_streaming */
+    m_km_fail_start_graph = 1;
+    char reply[128];
+    CHECK(meter_ctrl_dispatch(d, 1u, METER_CMD_START, 10u, "{}", reply, sizeof(reply)) > 0);
+
+    /* Cycle 1: fails after retries -> start_failures == 1, want_streaming stays 1, 2 s backoff */
+    pump_km_machine(100, 5000ull); /* +500 ms */
+    CHECK(d->want_streaming == 1);
+    CHECK(d->streaming == 0);
+    CHECK(d->start_failures == 1);
+    CHECK(d->start_retry_until_us > m_km_now_us);
+    CHECK(m_km_usb_resets == 0);
+
+    /* Advance past 2 s backoff -> Cycle 2 fails -> start_failures == 2, 5 s backoff */
+    d->last_valid_reply_us = m_km_now_us + 2100000ull;
+    m_km_now_us += 2100000ull;
+    pump_km_machine(100, 5000ull);
+    CHECK(d->want_streaming == 1);
+    CHECK(d->streaming == 0);
+    CHECK(d->start_failures == 2);
+    CHECK(m_km_usb_resets == 0);
+
+    /* Advance past 5 s backoff -> Cycle 3 fails -> triggers USB reset! */
+    d->last_valid_reply_us = m_km_now_us + 5100000ull;
+    m_km_now_us += 5100000ull;
+    pump_km_machine(100, 5000ull);
+    CHECK(d->want_streaming == 1);
+    CHECK(m_km_usb_resets == 1);
+    CHECK(d->diag.usb_resets == 1);
+    CHECK(d->diag.pkt_rejected > 0);
+
+    /* Now device recovers and streams real ADC samples -> start_failures resets to 0 */
+    m_km_fail_start_graph = 0;
+    m_km_send_adc_on_getdata = 1;
+    d->start_failures = 2; /* verify arrival of real ADC clears this */
+    d->start_retry_until_us = m_km_now_us;
+    d->last_valid_reply_us = m_km_now_us;
+    pump_km_machine(40, 25000ull);
+    CHECK(d->streaming == 1);
+    CHECK(d->diag.adc_batches >= 1);
+    CHECK(d->diag.adc_samples >= 1);
+    CHECK(d->start_failures == 0);
+    CHECK(m_km_ingested_samples >= 1);
+
+    /* Verify km003c.diag JSON output */
+    CHECK(m_km_diag_op != NULL);
+    char diag_buf[2048];
+    int n = m_km_diag_op(NULL, "{}", diag_buf, sizeof(diag_buf));
+    CHECK(n > 100);
+    CHECK(strstr(diag_buf, "\"serial\":\"022862\"") != NULL);
+    CHECK(strstr(diag_buf, "\"st\":\"ready\"") != NULL);
+    CHECK(strstr(diag_buf, "\"want_streaming\":true") != NULL);
+    CHECK(strstr(diag_buf, "\"streaming\":true") != NULL);
+    CHECK(strstr(diag_buf, "\"usb_resets\":1") != NULL);
+    CHECK(strstr(diag_buf, "\"adc_batches\":") != NULL);
+    CHECK(strstr(diag_buf, "\"events\":[") != NULL);
+    CHECK(strstr(diag_buf, "\"USB_RESET\"") != NULL);
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+}
+
 int main(void) {
     RUN_TEST(test_ctrl_pack_unpack);
     RUN_TEST(test_pkt_parse_chained_ext_and_flags);
@@ -757,6 +1257,8 @@ int main(void) {
     RUN_TEST(test_zlp_boundary_handling);
     RUN_TEST(test_mencrypt_parser_and_hw_compat);
     RUN_TEST(test_protocol_trigger_parsers);
+    RUN_TEST(test_stale_auth_reauth_before_start);
+    RUN_TEST(test_want_streaming_retry_reset_and_diag);
 
     printf("\nKM003C host tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
