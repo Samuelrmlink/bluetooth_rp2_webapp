@@ -941,6 +941,9 @@ export class EditorWindow {
     for (let gi = t.groups.length - 1; gi >= 0; gi--) {
       for (let p = t.activePath(gi); p; p = t.activePath(gi)) {
         if (this.buffers.has(p) || await this._load(p)) break;
+        if (String(p).startsWith('pex://') && !this._vtabs?.has(p)) {
+          (this._pendingVtabs ||= new Set()).add(p);
+        }
         t.close(p, gi);                               // gone from the device since
         if (gi >= t.groups.length) break;
       }
@@ -955,13 +958,14 @@ export class EditorWindow {
 
   // Close one tab; force: the caller has already asked about unsaved work.
   // A file still open in the other half keeps its buffer.
-  closeTab(path, gi = this.tabs.focus, { force = false } = {}) {
+  closeTab(path, gi = this.tabs.focus, { force = false, save = true } = {}) {
     const g = this.tabs.groups[gi];
     if (!g || !g.tabs.includes(path)) return false;
     const b = this.buffers.get(path);
     const elsewhere = this.tabs.groups.some((o, i) => i !== gi && o.tabs.includes(path));
     if (!force && b && this._isDirty(b) && !elsewhere &&
         !confirm(`${path} has unsaved changes. Close it and lose them?`)) return false;
+    if (save) this._pendingVtabs?.delete(path);
     this.views.get(g.id)?.saved.delete(path);
     this.tabs.close(path, gi);
     if (!this.tabs.isOpen(path)) {
@@ -973,7 +977,7 @@ export class EditorWindow {
     this._say(`Closed ${path}`);
     this.tree.invalidate();
     this._renderTitle();
-    this._saveTabs();
+    if (save) this._saveTabs();
     if (this.path && !String(this.path).includes('://')) this.tree.reveal(this.path);
     if (this.path) this.core.focus(); else this.focusFiles();
     return true;
@@ -3773,8 +3777,10 @@ export class EditorWindow {
 
   registerVirtualTab(path, { title, create } = {}) {
     if (!path || typeof create !== 'function') return false;
+    const wasOpen = this.tabs.isOpen(path);
     this.unregisterVirtualTab(path);
     this._vtabs.set(path, { title: title || path, create, el: null, inst: null });
+    if (wasOpen || this._pendingVtabs?.delete(path)) this.open(path);
     return true;
   }
 
@@ -3782,7 +3788,7 @@ export class EditorWindow {
     const vt = this._vtabs.get(path);
     if (!vt) return false;
     for (let gi = this.tabs.groups.length - 1; gi >= 0; gi--) {
-      if (this.tabs.groups[gi].tabs.includes(path)) this.closeTab(path, gi, { force: true });
+      if (this.tabs.groups[gi].tabs.includes(path)) this.closeTab(path, gi, { force: true, save: false });
     }
     try { vt.inst?.dispose?.(); } catch { /* ignore */ }
     vt.el?.remove();

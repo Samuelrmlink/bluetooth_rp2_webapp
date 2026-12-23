@@ -604,7 +604,7 @@ export class LayoutManager {
     el.append(head, body);
     this._els.set(win.id, el);
     if (floating) {
-      this._wireFloatMove(el, grab, win);
+      this._wireFloatMove(el, head, grab, win);
       this._wireFloatResize(el, win);
     }
     return el;
@@ -720,16 +720,20 @@ export class LayoutManager {
     body.replaceChildren(ph);
   }
 
-  // A floating window moves by its grab area. makeSplitter already does the
-  // pointer-capture and window-listener dance; the deltas it reports are
-  // turned into workspace fractions so the window keeps its place when the
-  // workspace changes size.
-  _wireFloatMove(el, grab, win) {
+  // A floating window moves by any non-control part of its header (including
+  // .tile-grab and header padding, which matters for touch fingers on Android).
+  // makeSplitter sets touch-action: none and handles pointer capture so the
+  // browser never cancels the drag mid-move.
+  _wireFloatMove(el, head, grab, win) {
     let x0 = 0;
     let y0 = 0;
     this._splitters.push(
-      makeSplitter(grab, {
+      makeSplitter(head, {
         axis: 'x',
+        shouldStart: (e) => {
+          const hit = e.target && typeof e.target.closest === 'function' ? e.target : e.target?.parentElement;
+          return !hit?.closest?.('button, a, input, select, textarea, label, .float-resize');
+        },
         onStart: () => {
           x0 = win.x;
           y0 = win.y;
@@ -744,6 +748,7 @@ export class LayoutManager {
         onEnd: () => this._commit(),
       }),
     );
+    head.style.cursor = 'move';
     grab.style.cursor = 'move';
   }
 
@@ -925,9 +930,11 @@ export class LayoutManager {
     const changed = id !== this.active;
     this.active = id;
     if (changed) this._history = [id, ...this._history.filter((h) => h !== id)].slice(0, 32);
+    let raised = false;
     if (w.kind === 'float' && this.layout.floating[this.layout.floating.length - 1] !== w) {
       this.layout.raise(id);
       this._geometry(this._mode === 'tabs');
+      raised = true;
     }
     if (changed && this._mode === 'tabs') {
       this._geometry(true);
@@ -935,7 +942,7 @@ export class LayoutManager {
     }
     this._syncActive();
     if (dom) this._els.get(id)?.focus({ preventScroll: true });
-    if (changed) {
+    if (changed || raised) {
       this._onChange?.();
       // Which window is active is part of the arrangement that comes back
       // after a reload, so a focus change is a commit like any other.
@@ -1375,9 +1382,9 @@ export class LayoutManager {
         const id = Number(tileEl.dataset.tile);
         const win = this.layout.find(id);
         if (!win) return;
-        // A floating window's grab already moves it (see _wireFloatMove);
+        // A floating window's header already moves it (see _wireFloatMove);
         // only Alt on its body needs handling here.
-        if (win.kind === 'float' && onGrab) return;
+        if (win.kind === 'float' && (onGrab || e.target.closest('.tile-head'))) return;
         if (win.kind === 'leaf' && !win.pane) return; // nothing to drag
         const ac = new AbortController();
         this._drag = {

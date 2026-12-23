@@ -51,16 +51,29 @@ function num(v, fallback) {
   return Number.isFinite(v) ? v : fallback;
 }
 
-// A pane that belongs to one device: 'anker-pps.controls@E8EECCB6897E',
-// 'pinecil.controls@C0A1B2…'. A stored layout may name a device's windows
-// before the page has heard of that device — its script is not running yet,
-// or it is still handshaking — and those leaves
-// are kept as they are (see fromJSON) so the arrangement survives.
-// <plugin>.<window>@<device key>; the dot joins plugin and window name.
-const DEVICE_PANE = /^[a-z][a-z0-9.-]*@[A-Za-z0-9._:-]{1,40}$/;
+// A pane that belongs to one device or remote peer:
+//   'anker-pps.controls@E8EECCB6897E'
+//   'anker-pps.controls@E8EECCB6897E@pico2'
+//   'editor@pico2', 'usb_meter.graph@pico2', 'swd_rtt@pico2'
+// A stored layout may name a device's or peer's windows before the page has
+// heard of that device or peer — its script is not running yet, or it is still
+// handshaking — and those leaves/floats are kept as they are (see fromJSON) so
+// the arrangement survives.
+const DEVICE_PANE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(?:@[A-Za-z0-9._:-]{1,64}){1,2}$/;
+
+// Any syntactically safe pane id, including deferred/dynamic windows without
+// an "@scope" suffix (PEX UI modules like "usb_meter", "usb_meter.readout",
+// "usb_meter:graph", "swd_rtt", extensions like "ext-hello", and feature-pack
+// windows). Rejects empty strings, whitespace, HTML/control characters, and
+// malformed "@"-segments such as "graphs@" or "@foo".
+const VALID_PANE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(?:@[A-Za-z0-9._:-]{1,64}){0,2}$/;
 
 export function isDevicePane(id) {
   return typeof id === 'string' && DEVICE_PANE.test(id);
+}
+
+export function isValidPaneId(id) {
+  return typeof id === 'string' && VALID_PANE_ID.test(id);
 }
 
 export class Layout {
@@ -119,10 +132,16 @@ export class Layout {
   // make sense of degrades to a placeholder, and a pane that appears twice
   // keeps its first occurrence — the alternative to being lenient here is a
   // stored layout that can brick the page.
-  static fromJSON(json, knownPanes) {
+  //
+  // With `preserveUnknown: true`, any syntactically valid pane id (such as a
+  // deferred PEX UI module, extension, or feature-pack window that registers
+  // asynchronously after boot) keeps its tile or floating window instead of
+  // being wiped before it arrives.
+  static fromJSON(json, knownPanes, { preserveUnknown = false } = {}) {
     const l = new Layout(knownPanes);
     const seen = new Set();
     const leavesLeft = { n: MAX_LEAVES };
+    const allow = (id) => l._known.has(id) || isDevicePane(id) || (preserveUnknown && isValidPaneId(id));
     const build = (node, depth) => {
       if (Array.isArray(node)) {
         const [dir, ratio, a, b] = node;
@@ -136,7 +155,7 @@ export class Layout {
       if (leavesLeft.n-- <= 0) return l._leaf(null);
       // The board list used to be a pane named peers. It is the local editor now.
       if (node === 'peers') node = 'editor';
-      if (typeof node === 'string' && (l._known.has(node) || isDevicePane(node)) && !seen.has(node)) {
+      if (typeof node === 'string' && allow(node) && !seen.has(node)) {
         seen.add(node);
         l._known.add(node);
         return l._leaf(node);
@@ -149,7 +168,7 @@ export class Layout {
     for (const f of fl) {
       if (!f || typeof f !== 'object' || typeof f.p !== 'string') continue;
       const pane = f.p === 'peers' ? 'editor' : f.p;
-      if ((!l._known.has(pane) && !isDevicePane(pane)) || seen.has(pane)) continue;
+      if (!allow(pane) || seen.has(pane)) continue;
       seen.add(pane);
       l._known.add(pane);
       l.floating.push(l._float(pane, f.x, f.y, f.w, f.h));

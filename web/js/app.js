@@ -28,7 +28,15 @@ import { Keys } from './keys.js';
 import { Popover } from './popover.js';
 import { SettingsModal } from './modals/settings.js';
 import { HelpModal } from './modals/help.js';
-import { readLayoutStore, writeLayoutStore, readPrefs, writePrefs } from './prefs.js';
+import {
+  readLayoutStore,
+  writeLayoutStore,
+  layoutPaneIds,
+  paneTitleFallback,
+  panePartsFallback,
+  readPrefs,
+  writePrefs,
+} from './prefs.js';
 import { CORE_WINDOWS, WINDOW_ORDER, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions, unloadExtensions } from './extensions.js';
 import { startUiHost } from './uihost.js';
@@ -208,6 +216,9 @@ class App {
     this._isEmbed = embed;
     this._embedVisible = true;
     this._dormant = false;
+    this._unloading = false;
+    window.addEventListener('pagehide', () => { this._unloading = true; });
+    window.addEventListener('pageshow', () => { this._unloading = false; });
     if (peer && embed && window.parent && window.parent !== window && typeof window.parent.__btgwPeerBridge === 'function') {
       try {
         const bridge = window.parent.__btgwPeerBridge(peer);
@@ -642,9 +653,17 @@ class App {
     document.getElementById('pane-park').appendChild(el);
     const win = create(el);
     this.windows.set(id, { def: { id, ...meta }, el, win });
-    this._layout.addPane({ id, title: meta.title, group: meta.group, short: meta.short, el });
-    // Built after the key map exists. A window registered later still gets it.
+    if (this._paneMeta && meta && (meta.title || meta.short || meta.group)) {
+      this._paneMeta.set(id, {
+        title: meta.title || meta.short || id,
+        short: meta.short || meta.title || id,
+        group: meta.group || '',
+      });
+    }
+    // Built after the key map exists. A window registered later still gets it,
+    // before addPane mounts it and triggers onShow().
     if (this.keys) win?.attachKeys?.(this.keys);
+    this._layout.addPane({ id, title: meta.title, group: meta.group, short: meta.short, el });
     return win;
   }
 
@@ -824,35 +843,27 @@ class App {
 
   _initLayout() {
     const known = [...this.windows.keys()];
+    this._staticWindows = new Set(known);
     const q = new URLSearchParams(location.search);
     const embed = q.get('embed') === '1';
     const stored = embed
-      ? { mode: 'auto', layout: Layout.single('editor', known), active: 0 }
+      ? { mode: 'auto', layout: Layout.single('editor', known), active: 0, meta: {} }
       : readLayoutStore(
           { mode: 'auto', layout: () => Layout.fromJSON({ tree: pruneTree(DEFAULT_TREE, known) ?? known[0], floating: [] }, known) },
           known,
         );
+    this._paneMeta = new Map(Object.entries(stored.meta || {}));
     this._layout = new LayoutManager({
       panes: this._paneList(),
       layout: stored.layout,
       mode: stored.mode,
       active: stored.active,
       onChange: () => this._afterLayout(),
-      // A device window a saved arrangement remembers but whose device has
-      // not reported yet: the tile keeps its place and says what it is for.
-      paneTitle: (id) => {
-        const parts = id.split('@');
-        const win = parts[0] || id;
-        const kind = win.split('.').pop();
-        const label = `${kind.charAt(0).toUpperCase()}${kind.slice(1)}`;
-        if (parts.length >= 3) {
-          return `${label} · device ${parts[1]} [${parts.slice(2).join('@')}] (not reporting)`;
-        }
-        if (parts.length === 2 && !win.includes('.')) {
-          return `${label} [${parts[1]}] (offline)`;
-        }
-        return `${label} · device ${parts[1] || ''} (not reporting)`;
-      },
+      // A dynamic window (PEX, extension, device, or peer) that a saved
+      // arrangement remembers before it has registered: the tile keeps its
+      // place and displays its remembered title/group until it arrives.
+      paneTitle: (id) => paneTitleFallback(id, this._paneMeta),
+      paneParts: (id) => panePartsFallback(id, this._paneMeta),
     });
     if (!embed) this._layout.onCommit(() => this._persistLayout());
     // The manager builds nothing until asked: apply() is the first render, and
@@ -862,8 +873,28 @@ class App {
     if (peer) this._layout.setPaneTitle('editor', peer);
   }
 
+  _collectLayoutMeta(state) {
+    const meta = {};
+    for (const id of layoutPaneIds(state)) {
+      if (this._staticWindows?.has(id)) continue;
+      const w = this.windows.get(id);
+      if (w?.def) {
+        meta[id] = {
+          title: w.def.title || w.def.short || id,
+          short: w.def.short || w.def.title || id,
+          group: w.def.group || '',
+        };
+      } else if (this._paneMeta?.has(id)) {
+        meta[id] = this._paneMeta.get(id);
+      }
+    }
+    return meta;
+  }
+
   _persistLayout() {
-    writeLayoutStore(this._layout.state);
+    if (this._isEmbed || this._unloading) return;
+    const state = this._layout.state;
+    writeLayoutStore({ ...state, meta: this._collectLayoutMeta(state) });
   }
 
   _setEmbedVisible(visible) {

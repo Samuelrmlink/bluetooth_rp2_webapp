@@ -37,7 +37,7 @@
 // rebuilds its splitters whenever the tree changes — takes its listeners
 // with it instead of leaving a dead pointermove handler on window for
 // every rebuild.
-export function makeSplitter(handle, { axis = 'y', onStart, onDrag, onEnd } = {}) {
+export function makeSplitter(handle, { axis = 'y', shouldStart, onStart, onDrag, onEnd } = {}) {
   let activeId = null;
   let startX = 0;
   let startY = 0;
@@ -46,9 +46,10 @@ export function makeSplitter(handle, { axis = 'y', onStart, onDrag, onEnd } = {}
 
   handle.addEventListener('pointerdown', (e) => {
     // isPrimary keeps a second finger landing on the handle mid-drag from
-    // hijacking it. button 0 is the left mouse button, and also what touch
-    // and pen report, so the guard costs nothing on those.
-    if (!e.isPrimary || e.button !== 0) return;
+    // hijacking it. Reject non-primary mouse buttons while staying lenient
+    // for touch/pen pointers.
+    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
+    if (shouldStart && !shouldStart(e)) return;
     activeId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
@@ -57,7 +58,7 @@ export function makeSplitter(handle, { axis = 'y', onStart, onDrag, onEnd } = {}
     // synthetic (untrusted) event. The drag still works without capture, just
     // without the stray-pointer robustness, so this must not abort the gesture.
     try {
-      handle.setPointerCapture(e.pointerId);
+      handle.setPointerCapture?.(e.pointerId);
     } catch { /* capture is an optimization, not a requirement */ }
     handle.classList.add('dragging');
     // Without this, dragging over the charts text-selects the page and the
@@ -78,6 +79,7 @@ export function makeSplitter(handle, { axis = 'y', onStart, onDrag, onEnd } = {}
   const end = (e) => {
     if (e.pointerId !== activeId) return;
     activeId = null;
+    try { handle.releasePointerCapture?.(e.pointerId); } catch { /* not captured */ }
     handle.classList.remove('dragging');
     document.body.style.userSelect = '';
     onEnd?.();

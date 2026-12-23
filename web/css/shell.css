@@ -490,6 +490,19 @@ html.is-embed .tile-head {
     0 8px 28px rgba(0, 0, 0, 0.55);
 }
 
+/* A floating window's header is draggable anywhere outside its buttons/picker. */
+.tile.floating > .tile-head {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.tile.floating > .tile-head select,
+.tile.floating > .tile-head button {
+  -webkit-user-select: auto;
+  user-select: auto;
+}
+
 /* A floating window has no split to make. */
 .tile.floating .split-h,
 .tile.floating .split-v {
@@ -896,7 +909,7 @@ kbd {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   font-weight: 400;
 }
@@ -1252,31 +1265,30 @@ kbd {
   .sheet-grab:active {
     cursor: grabbing;
   }
-
-  /* The header is the sheet's other grab area, so its text must not be
-     selectable out from under a drag. The controls are excluded: Chrome on
-     Android will not open a <select> under user-select: none. */
-  #settings-modal .modal-header,
-  .app-dialog .modal-header {
-    user-select: none;
-  }
-
-  #settings-modal .modal-header select,
-  #settings-modal .modal-header input,
-  #settings-modal .modal-header button,
-  .app-dialog .modal-header select,
-  .app-dialog .modal-header input,
-  .app-dialog .modal-header button {
-    -webkit-user-select: auto;
-    user-select: auto;
-  }
 }
 
-/* Drag affordances only. touch-action on the header itself would cover the
-   device <select>, and an ancestor's touch-action cannot be relaxed. */
+/* The header is a drag handle on both wide screens (floating window) and
+   phones (bottom sheet): touch-action: none stops Chromium Android from
+   hijacking touch drags for scroll/pull-to-refresh after ~30-50px, and
+   user-select: none keeps text selection from fighting the drag. Interactive
+   controls keep user-select: auto (and pointerdown skips them in JS) so taps
+   on the device <select> and close button still work on Android. */
 .sheet-grab,
-.modal-header > span {
+#settings-modal .modal-header,
+.app-dialog .modal-header {
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+#settings-modal .modal-header select,
+#settings-modal .modal-header input,
+#settings-modal .modal-header button,
+.app-dialog .modal-header select,
+.app-dialog .modal-header input,
+.app-dialog .modal-header button {
+  -webkit-user-select: auto;
+  user-select: auto;
 }
 
 /* A checkbox drawn as a slide switch — for the one control that is a

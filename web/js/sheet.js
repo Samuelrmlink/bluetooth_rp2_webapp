@@ -63,13 +63,14 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
   };
 
   for (const handle of handles) {
+    if (!handle) continue;
     handle.addEventListener('pointerdown', (e) => {
-      if (!e.isPrimary || e.button !== 0) return;
+      if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
       if (enabled && !enabled()) return;
       // preventDefault on pointerdown is what stops Chrome on Android from
       // opening a <select>. The device picker lives in this header.
-      const hit = e.target instanceof Element ? e.target : e.target.parentElement;
-      if (hit?.closest('button, a, input, select, textarea, label')) return;
+      const hit = typeof e.target?.closest === 'function' ? e.target : e.target?.parentElement;
+      if (hit?.closest?.('button, a, input, select, textarea, label')) return;
 
       height = panel.getBoundingClientRect().height;
       if (height <= 0) return;
@@ -81,10 +82,11 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
       velocity = 0;
       panel.classList.remove('snapping'); // a drag interrupting a snap takes over
       try {
-        handle.setPointerCapture(e.pointerId);
+        handle.setPointerCapture?.(e.pointerId);
       } catch { /* see splitter.js: capture is an optimization, not a requirement */ }
       e.preventDefault();
     });
+    handle.style.touchAction = 'none';
   }
 
   window.addEventListener('pointermove', (e) => {

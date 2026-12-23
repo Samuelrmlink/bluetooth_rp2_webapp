@@ -23,17 +23,18 @@ export function makeDraggable(panel, handle, { enabled } = {}) {
   let startTop = 0;
 
   handle.addEventListener('pointerdown', (e) => {
-    if (!e.isPrimary || e.button !== 0) return;
+    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
     if (enabled && !enabled()) return;
     // Same as sheet.js: cancelling pointerdown on a <select> keeps the
     // Android picker from opening. The device list sits in this header.
-    const hit = e.target instanceof Element ? e.target : e.target.parentElement;
-    if (hit?.closest('button, a, input, select, textarea, label')) return;
+    const hit = typeof e.target?.closest === 'function' ? e.target : e.target?.parentElement;
+    if (hit?.closest?.('button, a, input, select, textarea, label')) return;
     const rect = panel.getBoundingClientRect();
     panel.style.position = 'fixed';
     panel.style.left = `${rect.left}px`;
     panel.style.top = `${rect.top}px`;
     panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
     panel.style.margin = '0';
     startLeft = rect.left;
     startTop = rect.top;
@@ -41,7 +42,7 @@ export function makeDraggable(panel, handle, { enabled } = {}) {
     startY = e.clientY;
     activeId = e.pointerId;
     try {
-      handle.setPointerCapture(e.pointerId);
+      handle.setPointerCapture?.(e.pointerId);
     } catch { /* see splitter.js: capture is an optimization, not a requirement */ }
     // Matches splitter.js: without it, dragging selects the header text and
     // the browser's drag-select fights the move.
@@ -54,11 +55,13 @@ export function makeDraggable(panel, handle, { enabled } = {}) {
   window.addEventListener('pointermove', (e) => {
     if (e.pointerId !== activeId) return;
     const rect = panel.getBoundingClientRect();
+    const vw = window.visualViewport?.width ?? window.innerWidth;
+    const vh = window.visualViewport?.height ?? window.innerHeight;
     // Keep at least a sliver of the header on-screen so a dragged panel
     // can never end up somewhere it can't be grabbed back from.
     const minVisible = 40;
-    const left = clamp(startLeft + (e.clientX - startX), minVisible - rect.width, window.innerWidth - minVisible);
-    const top = clamp(startTop + (e.clientY - startY), 0, window.innerHeight - minVisible);
+    const left = clamp(startLeft + (e.clientX - startX), minVisible - rect.width, vw - minVisible);
+    const top = clamp(startTop + (e.clientY - startY), 0, vh - minVisible);
     panel.style.left = `${left}px`;
     panel.style.top = `${top}px`;
     e.preventDefault();
@@ -67,12 +70,19 @@ export function makeDraggable(panel, handle, { enabled } = {}) {
   const end = (e) => {
     if (e.pointerId !== activeId) return;
     activeId = null;
+    try { handle.releasePointerCapture?.(e.pointerId); } catch { /* not captured */ }
     document.body.style.userSelect = '';
   };
   window.addEventListener('pointerup', end);
   window.addEventListener('pointercancel', end);
 
   handle.style.cursor = 'move';
+  // Required on touch browsers (especially Chromium Android): without
+  // touch-action: none on the drag handle itself, the compositor claims the
+  // gesture for scrolling after ~30-50px and aborts the drag with pointercancel.
+  // Taps on interactive children (<select>, <button>) are unaffected because
+  // touch-action only governs pan/zoom and pointerdown bails early above.
+  handle.style.touchAction = 'none';
 }
 
 function clamp(v, lo, hi) {
