@@ -34,7 +34,7 @@
 #ifndef SD_XFER_BUF
 #define SD_XFER_BUF 4096   /* per transfer; a power of two */
 #endif
-#define SD_PATH_MAX 96
+#define SD_PATH_MAX 192
 
 enum sd_op {
     SD_OP_GET = 1, /* a file's contents, or a directory's JSON listing.

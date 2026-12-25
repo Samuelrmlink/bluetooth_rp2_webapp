@@ -266,12 +266,13 @@ static void run_job(sdj_t *j) {
         int slot = -1;
         for (int i = 0; i < SDJ_FILES; i++) { if (!s_files[i].f) { slot = i; break; } }
         if (slot < 0) { j->rc = LS_ENOMEM; return; }
-        if (j->mode != LS_RD) {
+        ls_file *f = ls_open(j->path, j->mode);
+        if (!f && j->mode != LS_RD) {
             snprintf(s_parent, sizeof s_parent, "%s", j->path);
             char *slash = strrchr(s_parent, '/');
             if (slash) { *slash = 0; mkdir_p(s_parent); }
+            f = ls_open(j->path, j->mode);
         }
-        ls_file *f = ls_open(j->path, j->mode);
         if (!f) {
             /* The store does not say why; tell "not there" from the rest. */
             bool d = false; uint64_t sz = 0;

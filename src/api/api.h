@@ -24,6 +24,7 @@ void api_handle_text(const char *text, api_reply_fn reply, void *ctx);
  *   {"evt":"<topic>","data":<json>}
  * `json` must already be a valid JSON value. */
 void api_emit(const char *topic, const char *json);
+int api_emit_status(const char *topic, const char *json);
 
 /* Broadcast an already-formatted JSON event line to all active transports
  * (HTTP WebSocket, BLE NUS, Serial), filtered by each client's topic mask. */

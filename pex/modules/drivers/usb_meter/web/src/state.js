@@ -354,7 +354,13 @@ export class UsbMeterStore {
   transportPolicyFor(devId) {
     const m = this.meters.get(Number(devId));
     const reqSps = m?.desc?.sps || 0;
-    return transportSubscribePolicy(this.transport, reqSps);
+    const pol = transportSubscribePolicy(this.transport, reqSps);
+    if (m && pol.transport === 'ws' && m.adaptiveMaxSps > 0 && m.adaptiveMaxSps < pol.maxSps) {
+      pol.maxSps = m.adaptiveMaxSps;
+      pol.throttled = reqSps > pol.maxSps;
+      pol.fetchOnZoom = true;
+    }
+    return pol;
   }
 
   transportPolicyForSource(source) {
@@ -650,6 +656,12 @@ export class UsbMeterStore {
         captureT0Us: desc.logTStartUs > 0 ? desc.logTStartUs : 0,
         lastLiveUs: 0,
         lastLivePerfMs: 0,
+        haveAdcSeq: false,
+        lastAdcSeq: 0,
+        lastAdcUs: 0,
+        dropWinStartMs: 0,
+        dropWinCount: 0,
+        adaptiveMaxSps: 0,
         statusPerfMs: nowPerfMs(),
         lastSampleWallMs: 0,
         streamStartedWallMs: desc.streaming ? Date.now() : 0,
@@ -714,6 +726,9 @@ export class UsbMeterStore {
         session.ring = new SampleRing(desc.channels, 4096);
         session.ringHoles = [];
         session.captureT0Us = 0;
+        session.haveAdcSeq = false;
+        session.lastAdcSeq = 0;
+        session.lastAdcUs = 0;
       }
     }
 
@@ -777,6 +792,12 @@ export class UsbMeterStore {
     session.captureT0Us = 0;
     session.lastLiveUs = 0;
     session.lastLivePerfMs = 0;
+    session.haveAdcSeq = false;
+    session.lastAdcSeq = 0;
+    session.lastAdcUs = 0;
+    session.dropWinStartMs = 0;
+    session.dropWinCount = 0;
+    session.adaptiveMaxSps = 0;
     session.lastSampleWallMs = 0;
     session.streamStartedWallMs = Date.now();
     session.pushSeq++;
@@ -802,7 +823,40 @@ export class UsbMeterStore {
 
   _gapThresholdUs(session) {
     const periodUs = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
-    return Math.max(1_000_000, Math.min(RESUME_GAP_US, 10 * periodUs));
+    return Math.max(150_000, Math.min(RESUME_GAP_US, 10 * periodUs));
+  }
+
+  _pushRingHole(session, fromUs, toUs) {
+    if (!(toUs > fromUs)) return false;
+    const last = session.ringHoles[session.ringHoles.length - 1];
+    if (last && fromUs <= last[1] && toUs >= last[0]) {
+      if (fromUs < last[0]) last[0] = fromUs;
+      if (toUs > last[1]) last[1] = toUs;
+      return true;
+    }
+    session.ringHoles.push([fromUs, toUs]);
+    return true;
+  }
+
+  _noteLiveSeqDrop(session) {
+    if (!session || this.transport !== 'ws' || (session.desc?.sps || 0) < 100) return;
+    const now = Date.now();
+    if (!session.dropWinStartMs || (now - session.dropWinStartMs) > 5000) {
+      session.dropWinStartMs = now;
+      session.dropWinCount = 1;
+      return;
+    }
+    session.dropWinCount++;
+    if (session.dropWinCount >= 3) {
+      session.dropWinStartMs = now;
+      session.dropWinCount = 0;
+      const curCap = session.adaptiveMaxSps || 1000;
+      const nextCap = curCap > 200 ? 200 : (curCap > 50 ? 50 : 50);
+      if (nextCap !== session.adaptiveMaxSps) {
+        session.adaptiveMaxSps = nextCap;
+        this._reconcileSubscriptions(true);
+      }
+    }
   }
 
   _recordGapIfNeeded(session, firstNewTsUs) {
@@ -810,8 +864,7 @@ export class UsbMeterStore {
     const prevLast = session.ring.timeAt(session.ring.n - 1);
     const gap = firstNewTsUs - prevLast;
     if (gap > this._gapThresholdUs(session)) {
-      session.ringHoles.push([prevLast, firstNewTsUs]);
-      return true;
+      return this._pushRingHole(session, prevLast, firstNewTsUs);
     }
     return false;
   }
@@ -819,14 +872,35 @@ export class UsbMeterStore {
   _recordBatchGaps(session, batch) {
     if (!Array.isArray(batch) || !batch.length) return false;
     let sawGap = this._recordGapIfNeeded(session, batch[0].tUs);
+    const first = batch[0];
+    // Detect dropped WS frames via hardware/decimator seq discontinuities
+    // (catches 20-200 ms dropped frames at 50-1000 SPS even below time threshold).
+    if (session.haveAdcSeq && Number.isFinite(first.seq) && first.seq > session.lastAdcSeq + 1) {
+      const missed = first.seq - session.lastAdcSeq - 1;
+      if (missed >= 2 && missed < 100_000 && first.tUs > session.lastAdcUs) {
+        this._pushRingHole(session, session.lastAdcUs, first.tUs);
+        this._noteLiveSeqDrop(session);
+        sawGap = true;
+      }
+    }
     const thresh = this._gapThresholdUs(session);
     for (let i = 1; i < batch.length; i++) {
       const prevT = batch[i - 1].tUs;
       const curT = batch[i].tUs;
-      if (curT - prevT > thresh) {
-        session.ringHoles.push([prevT, curT]);
+      const prevSeq = batch[i - 1].seq;
+      const curSeq = batch[i].seq;
+      const seqGap = Number.isFinite(prevSeq) && Number.isFinite(curSeq)
+        && curSeq > prevSeq + 1 && (curSeq - prevSeq - 1) >= 2 && (curSeq - prevSeq - 1) < 100_000;
+      if ((curT - prevT > thresh) || (seqGap && curT > prevT)) {
+        this._pushRingHole(session, prevT, curT);
         sawGap = true;
       }
+    }
+    const last = batch[batch.length - 1];
+    if (Number.isFinite(last.seq)) {
+      session.haveAdcSeq = true;
+      session.lastAdcSeq = last.seq;
+      session.lastAdcUs = last.tUs;
     }
     return sawGap;
   }

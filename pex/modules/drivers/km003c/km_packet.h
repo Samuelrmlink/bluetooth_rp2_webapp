@@ -35,10 +35,20 @@ void km_build_dfu_start(uint8_t out[KM_DFU_START_PKT_LEN], uint8_t tid,
                         const char *model, const char *version, const char *date,
                         uint32_t rand32);
 
+/* Drift-tracking monotonic batch timestamp state (rejects USB poll jitter) */
+typedef struct {
+    uint8_t  anchored;
+    uint16_t anchor_seq;
+    uint64_t anchor_us;
+    uint64_t last_us;
+} km_ts_pll_t;
+
 /* ADCQUEUE parsing, batch timestamping, and exact 128-bit integer energy integration */
 int     km_adcqueue_parse(const uint8_t *payload, size_t len, enum km_rate rate,
                           struct km_adc_sample *out, int cap, int *n_out);
 void    km_stamp_adc_batch(struct km_adc_sample *samples, int n, uint64_t t_last_us);
+void    km_stamp_adc_batch_monotonic(km_ts_pll_t *pll, struct km_adc_sample *samples,
+                                     int n, uint64_t rx_ts_us);
 int64_t km_energy_step(km_energy_accum_t *accum, int32_t vbus_uv, int32_t i_ua, uint64_t dt_us);
 
 /* Zero-allocation streaming PDPACKET parser (invokes cb per decoded record) */

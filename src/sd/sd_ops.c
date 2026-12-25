@@ -13,6 +13,7 @@
 #if CONFIG_SD
 #include "pico/time.h"
 #include "sd/sd_api.h"
+#include "sd/sd_card.h"
 #include "sd/sd_core.h"
 #include "sd/sd_status_json.h"
 #include "sd/sd_store.h"
@@ -64,6 +65,30 @@ static void op_sd_bench(const char *params, api_reply_fn reply, void *ctx, long 
         return;
     }
     api_reply_ok(reply, ctx, id, "{\"ok\":true}");
+}
+
+static void op_sd_set_bus(const char *params, api_reply_fn reply, void *ctx, long id) {
+    char bus[16] = "";
+    bool reboot = false;
+    if (params) {
+        api_json_str(params, "bus", bus, sizeof bus);
+        api_json_bool(params, "reboot", &reboot);
+    }
+    char err[64] = "";
+    if (!sd_card_set_bus_cfg(bus, err, sizeof err)) {
+        api_reply_err(reply, ctx, id, "bad_request", err[0] ? err : "cannot set bus");
+        return;
+    }
+    const char *active = sd_card_bus() ? sd_card_bus()->name : "-";
+    bool need_reboot = (strcmp(active, bus) != 0);
+    if (reboot && need_reboot) {
+        api_reboot_in(400);
+    }
+    char out[160];
+    snprintf(out, sizeof out,
+             "{\"ok\":true,\"bus\":\"%s\",\"active\":\"%s\",\"reboot_required\":%s,\"rebooting\":%s}",
+             bus, active, need_reboot ? "true" : "false", (reboot && need_reboot) ? "true" : "false");
+    api_reply_ok(reply, ctx, id, out);
 }
 
 static const char *sdf_state_str(int st) {
@@ -155,6 +180,7 @@ static const op_def_t sd_ops[] = {
     { "sd.remount", op_sd_remount },
     { "sd.format",  op_sd_format },
     { "sd.bench",   op_sd_bench },
+    { "sd.set_bus", op_sd_set_bus },
     { NULL, NULL }
 };
 

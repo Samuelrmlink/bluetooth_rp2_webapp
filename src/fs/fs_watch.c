@@ -292,8 +292,24 @@ static bool note_open(const char *rel, uint32_t *size, uint32_t *hash, bool *has
     return true;
 }
 
+static bool is_high_freq_log_path(const char *rel) {
+    if (!rel) { return false; }
+    size_t n = strlen(rel);
+    static const char *const k_exts[] = { ".mlog", ".mpd", ".m100ms", ".m1s", ".m10s", ".m1m" };
+    for (size_t i = 0; i < sizeof(k_exts) / sizeof(k_exts[0]); i++) {
+        size_t el = strlen(k_exts[i]);
+        if (n > el && strcmp(rel + n - el, k_exts[i]) == 0) { return true; }
+    }
+    return false;
+}
+
 void fs_watch_note_sd(const char *rel, const char *op) {
     if (!rel || !rel[0] || !op) { return; }
+    if (strcmp(op, "write") == 0 && is_high_freq_log_path(rel)) {
+        /* Skip per-flush re-open + fs.changed WS broadcast spam on active binary
+         * meter logs (saves SD open/close overhead and lwIP heap at 1000 SPS). */
+        return;
+    }
     char path[WATCH_PATH + 1];
     snprintf(path, sizeof path, "sd/%s", rel);
     if (strcmp(op, "delete") == 0) {

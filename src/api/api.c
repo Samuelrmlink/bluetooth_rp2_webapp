@@ -290,10 +290,10 @@ void api_emit_raw(const char *line) {
     api_emit_raw_slow(bit, line);
 }
 
-void api_emit(const char *topic, const char *json) {
+int api_emit_status(const char *topic, const char *json) {
     if (le_on_profile_telemetry) { le_on_profile_telemetry(topic, json); }
     uint16_t bit = topic_mask_bit(topic);
-    if ((any_client_sub_mask() & bit) == 0) { return; }
+    if ((any_client_sub_mask() & bit) == 0) { return 0; }
     /* Reuse out_buf (WS_TX_MAX): api_reply_* and api_emit never nest, because
      * reply sinks only enqueue bytes onto TCP / BLE / serial and never emit
      * events. Sharing the 4 KB frame buffer saves 4 KB of SRAM on RP2350. */
@@ -302,13 +302,21 @@ void api_emit(const char *topic, const char *json) {
     if (n < 0 || (size_t)n >= sizeof(out_buf)) {
         /* Say so rather than emit half an object. */
         bit = TOPIC_BIT_LOG;
-        if ((any_client_sub_mask() & bit) == 0) { return; }
+        if ((any_client_sub_mask() & bit) == 0) { return 1; }
         snprintf(out_buf, sizeof(out_buf),
                  "{\"evt\":\"log\",\"data\":{\"level\":\"error\",\"message\":"
                  "\"event %s dropped: %d bytes exceeds the frame buffer\"}}", topic, n);
+        http_broadcast_line_masked(bit, out_buf);
+        api_emit_raw_slow(bit, out_buf);
+        return 1;
     }
-    http_broadcast_line_masked(bit, out_buf);
+    int drops = http_broadcast_line_masked_drops(bit, out_buf);
     api_emit_raw_slow(bit, out_buf);
+    return drops;
+}
+
+void api_emit(const char *topic, const char *json) {
+    (void)api_emit_status(topic, json);
 }
 
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {

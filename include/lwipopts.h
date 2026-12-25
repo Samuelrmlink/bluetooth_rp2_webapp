@@ -23,8 +23,8 @@
 #define MEMP_NUM_TCP_SEG            32
 #define MEMP_NUM_TCP_PCB            16
 #else
-#define MEMP_NUM_TCP_SEG            48
-#define MEMP_NUM_TCP_PCB            40
+#define MEMP_NUM_TCP_SEG            64
+#define MEMP_NUM_TCP_PCB            24
 #endif
 #define MEMP_NUM_TCP_PCB_LISTEN     8   /* + forwarding rules (src/net/fwd.c) */
 #define MEMP_NUM_ARP_QUEUE          10
@@ -39,7 +39,11 @@
 #define LWIP_RAW                    1
 #define TCP_MSS                     1460
 #define TCP_WND                     (4 * TCP_MSS)
+#if !PICO_RP2040 && (CONFIG_LWIP_MEM_SIZE_KB >= 32)
+#define TCP_SND_BUF                 (8 * TCP_MSS)
+#else
 #define TCP_SND_BUF                 (4 * TCP_MSS)
+#endif
 #define TCP_MSL                     2000
 #define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
 #define LWIP_NETIF_STATUS_CALLBACK  1

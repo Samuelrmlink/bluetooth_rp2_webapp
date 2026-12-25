@@ -73,6 +73,10 @@ typedef struct {
 /* The bus this build uses (CONFIG_SD_BUS_*); tests may pick another. */
 void              sd_card_use(const sd_bus_t *bus);
 const sd_bus_t   *sd_card_bus(void);
+bool              sd_card_bus_dual(void);
+const char       *sd_card_bus_configured(void);
+void              sd_card_load_cfg(void);
+bool              sd_card_set_bus_cfg(const char *mode, char *err, size_t err_cap);
 
 bool  sd_card_present(void);                /* card detect (true when there is none) */
 int   sd_card_init(void);                   /* identify; SD_OK leaves it ready */

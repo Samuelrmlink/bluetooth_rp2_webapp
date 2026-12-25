@@ -243,6 +243,7 @@ typedef struct km003c_dev {
     uint16_t last_seq;
     uint32_t sample_seq;
     uint32_t seq_gaps;
+    km_ts_pll_t ts_pll;
     int32_t  last_vbus_uv;
     int32_t  last_ibus_ua;
 

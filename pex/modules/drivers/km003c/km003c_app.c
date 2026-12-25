@@ -712,7 +712,7 @@ static int process_putdata(km003c_dev_t *d, const struct km_raw_pkt *pkt, uint64
             int n = 0;
             if (km_adcqueue_parse(l->payload, l->payload_len, (enum km_rate)d->rate,
                                   s_adc_scratch, KM_MAX_ADC_SAMPLES, &n) == 0 && n > 0) {
-                km_stamp_adc_batch(s_adc_scratch, n, ts_us);
+                km_stamp_adc_batch_monotonic(&d->ts_pll, s_adc_scratch, n, ts_us);
                 d->last_adc_rx_us = ts_us;
                 d->silent_restarts = 0;
                 d->start_failures = 0;
@@ -1709,6 +1709,7 @@ static void dev_advance_op(km003c_dev_t *d, uint8_t prev_kind, int prev_ok,
                 d->streaming = 1;
                 d->want_streaming = 1;
                 d->have_seq = 0;
+                d->ts_pll.anchored = 0u;
                 d->sample_seq = 0u;
                 d->stream_start_us = now_us;
                 d->last_adc_rx_us = now_us;

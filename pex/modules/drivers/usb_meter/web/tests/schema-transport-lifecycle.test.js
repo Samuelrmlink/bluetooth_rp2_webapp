@@ -261,7 +261,7 @@ test('schema-driven buildAxisGroups adapts to KM003C, KM001, and future 4-axis m
 test('transport-aware subscription policies cap rates per transport (WS vs Peer vs Serial vs BLE)', () => {
   const wsPol = transportSubscribePolicy('ws', 1000);
   assert.equal(wsPol.maxSps, 1000);
-  assert.equal(wsPol.pushHz, 50);
+  assert.equal(wsPol.pushHz, 15);
   assert.equal(wsPol.fetchOnZoom, false);
 
   const peerPol = transportSubscribePolicy('peer_fwd', 1000);

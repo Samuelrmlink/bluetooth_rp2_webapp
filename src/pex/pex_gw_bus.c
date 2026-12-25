@@ -73,8 +73,8 @@ int pex_bus_op_remove(const char *name) {
 
 int pex_bus_emit(const char *topic, const char *json) {
     if (!topic || !*topic) { return PEX_EINVAL; }
-    api_emit(topic, json && *json ? json : "null");
-    return PEX_OK;
+    int drops = api_emit_status(topic, json && *json ? json : "null");
+    return drops > 0 ? PEX_ENOSPC : PEX_OK;
 }
 
 int pex_bus_call(const char *op, const char *params_json, char *reply, size_t cap) {

@@ -8,9 +8,13 @@
  */
 #include "sd/sd_card.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "autoconf.h"
+#if defined(CONFIG_SD_BUS_DUAL) && defined(PICO_ON_DEVICE)
+#include "fs/fs.h"
+#endif
 #include "sd/sd_port.h"
 
 #ifndef CONFIG_SD_DETECT
@@ -66,12 +70,93 @@ void sd_card_use(const sd_bus_t *b) {
     memset(&info, 0, sizeof info);
 }
 
+static const char *s_bus_cfg;
+
+bool sd_card_bus_dual(void) {
+#if defined(CONFIG_SD_BUS_DUAL)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static const char *default_bus_name(void) {
+#if defined(CONFIG_SD_BUS_SDIO)
+    return "sdio";
+#elif defined(CONFIG_SD_BUS_SPI)
+    return "spi";
+#else
+    return "-";
+#endif
+}
+
+const char *sd_card_bus_configured(void) {
+    return s_bus_cfg ? s_bus_cfg : default_bus_name();
+}
+
+void sd_card_load_cfg(void) {
+#if defined(CONFIG_SD_BUS_DUAL) && defined(PICO_ON_DEVICE)
+    s_bus_cfg = default_bus_name();
+    size_t sz = 0;
+    char buf[128];
+    if (fs_stat("cfg/sd.json", &sz) && sz > 0 && sz < sizeof(buf)) {
+        int h = fs_begin_read("cfg/sd.json", NULL);
+        if (h >= 0) {
+            int n = fs_read(h, (uint8_t *)buf, sz);
+            fs_end_read(h);
+            if (n > 0) {
+                buf[n] = '\0';
+                if (strstr(buf, "\"spi\"")) {
+                    s_bus_cfg = "spi";
+                } else if (strstr(buf, "\"sdio\"")) {
+                    s_bus_cfg = "sdio";
+                }
+            }
+        }
+    }
+    sd_card_use(strcmp(s_bus_cfg, "spi") == 0 ? sd_bus_spi() : sd_bus_sdio());
+    printf("sd: bus mode '%s' (dual SDIO/SPI)\n", s_bus_cfg);
+#else
+    s_bus_cfg = default_bus_name();
+#endif
+}
+
+bool sd_card_set_bus_cfg(const char *mode, char *err, size_t err_cap) {
+#if defined(CONFIG_SD_BUS_DUAL) && defined(PICO_ON_DEVICE)
+    if (!mode || (strcmp(mode, "sdio") != 0 && strcmp(mode, "spi") != 0)) {
+        if (err && err_cap) { snprintf(err, err_cap, "bus must be \"sdio\" or \"spi\""); }
+        return false;
+    }
+    char body[48];
+    int len = snprintf(body, sizeof(body), "{\"bus\":\"%s\"}\n", mode);
+    if (len <= 0 || (size_t)len >= sizeof(body)) {
+        if (err && err_cap) { snprintf(err, err_cap, "format error"); }
+        return false;
+    }
+    if (fs_begin_write("cfg/sd.json") < 0) {
+        if (err && err_cap) { snprintf(err, err_cap, "filesystem busy"); }
+        return false;
+    }
+    if (fs_write((const uint8_t *)body, (size_t)len) < 0 || fs_end_write() < 0) {
+        fs_abort_write();
+        if (err && err_cap) { snprintf(err, err_cap, "write failed"); }
+        return false;
+    }
+    s_bus_cfg = (strcmp(mode, "spi") == 0) ? "spi" : "sdio";
+    return true;
+#else
+    (void)mode;
+    if (err && err_cap) { snprintf(err, err_cap, "bus mode is fixed in this build"); }
+    return false;
+#endif
+}
+
 const sd_bus_t *sd_card_bus(void) {
     if (!bus) {
-#if defined(CONFIG_SD_BUS_SPI)
-        sd_card_use(sd_bus_spi());
-#elif defined(CONFIG_SD_BUS_SDIO)
+#if defined(CONFIG_SD_BUS_SDIO)
         sd_card_use(sd_bus_sdio());
+#elif defined(CONFIG_SD_BUS_SPI)
+        sd_card_use(sd_bus_spi());
 #endif
     }
     return bus;

@@ -21,6 +21,7 @@ void http_broadcast_line(const char *line);
 
 /* Fan-out to every connected WebSocket client whose sub_mask includes topic_bit. */
 void http_broadcast_line_masked(uint16_t topic_bit, const char *line);
+int http_broadcast_line_masked_drops(uint16_t topic_bit, const char *line);
 
 /* Fan-out to connected WebSocket clients selected by a per-client filter callback. */
 typedef bool (*http_ws_filter_fn)(void *conn, uint32_t epoch, uint16_t conn_sub_mask, void *user);
@@ -76,6 +77,11 @@ static inline void http_broadcast_line(const char *line) { (void)line; }
 static inline void http_broadcast_line_masked(uint16_t topic_bit, const char *line) {
     (void)topic_bit;
     (void)line;
+}
+static inline int http_broadcast_line_masked_drops(uint16_t topic_bit, const char *line) {
+    (void)topic_bit;
+    (void)line;
+    return 0;
 }
 typedef bool (*http_ws_filter_fn)(void *conn, uint32_t epoch, uint16_t conn_sub_mask, void *user);
 static inline void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *user) {

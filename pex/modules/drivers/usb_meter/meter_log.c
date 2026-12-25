@@ -296,11 +296,14 @@ void meter_live_batch_push(meter_live_batch_t *b, uint8_t n_ch, uint16_t eff_sps
     if (n_ch == 0u) { n_ch = 2u; }
     if (n_ch > METER_MAX_CHANNELS) { n_ch = METER_MAX_CHANNELS; }
 
+    uint8_t *raw_buf = meter_live_batch_buf(b);
+    uint16_t raw_cap = meter_live_batch_cap(b);
+
     /* Check if adding this sample requires flushing the current batch first */
     if (b->pts > 0u) {
         uint8_t cur_fmt = (b->fmt == 2u) ? 2u : 1u;
         uint16_t cur_sz = meter_live_batch_stride(cur_fmt, n_ch);
-        int need_flush = (b->n_ch != n_ch) || (b->len + cur_sz > METER_LIVE_RAW_CAP);
+        int need_flush = (b->n_ch != n_ch) || (b->len + cur_sz > raw_cap);
         if (!need_flush && cur_fmt == 2u) {
             if (ts_us < b->last_ts_us ||
                 (ts_us - b->last_ts_us) > 65534ull ||
@@ -329,11 +332,11 @@ void meter_live_batch_push(meter_live_batch_t *b, uint8_t n_ch, uint16_t eff_sps
     }
 
     uint16_t pt_sz = meter_live_batch_stride(b->fmt, n_ch);
-    if (b->len + pt_sz > METER_LIVE_RAW_CAP) {
+    if (b->len + pt_sz > raw_cap) {
         return; /* Impossible for n_ch <= 8, defensive guard */
     }
 
-    uint8_t *p = b->raw + b->len;
+    uint8_t *p = raw_buf + b->len;
     if (b->fmt == 2u) {
         uint16_t dt_us = (b->pts == 0u) ? 0u : (uint16_t)(ts_us - b->last_ts_us);
         wr_u16(p, dt_us);
@@ -1647,6 +1650,10 @@ static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
     }
 }
 
+/* Match SDJ_BUF (2048 B on Fruit Jam) for 4x fewer async SD write ops;
+ * smaller platforms clamp safely inside pex_fs_write() and advance by rc. */
+#define MLOG_IO_WRITE_CHUNK 2048u
+
 static void io_finish_slot(meter_logger_t *lg, meter_log_stream_t *st, int failed) {
     if (lg->io_fd >= 0 && lg->fs.close) {
         lg->fs.close(lg->io_fd);
@@ -1673,9 +1680,14 @@ static void io_finish_slot(meter_logger_t *lg, meter_log_stream_t *st, int faile
         st->pd_fill == 0u && st->pd_tx_len == 0u &&
         !stream_mrol_has_pending_bytes(st) && lg->mrol_tx_len == 0u) {
         release_stream(lg, st);
+        st = NULL;
     }
     lg->io_state = MLOG_IO_IDLE;
     lg->io_slot = -1;
+    /* Chain immediately on sustained high-rate SD backlogs instead of idling until next 20 ms tick */
+    if (!failed && !lg->io_in_kick && st && st->sd_fill >= st->sd_tx_cap) {
+        io_kick(lg);
+    }
 }
 
 static void io_cb(void *arg, int rc) {
@@ -1726,10 +1738,11 @@ static void io_cb(void *arg, int rc) {
     case MLOG_IO_OPEN_MLOG:
         if (rc < 0 || !st) { io_finish_slot(lg, st, 1); return; }
         lg->io_fd = rc;
+        lg->io_open_written = 0u;
         lg->io_state = MLOG_IO_WRITE_MLOG;
         {
             uint32_t rem = st->sd_tx_len - st->sd_tx_off;
-            uint32_t chunk = rem > 512u ? 512u : rem;
+            uint32_t chunk = rem > MLOG_IO_WRITE_CHUNK ? MLOG_IO_WRITE_CHUNK : rem;
             io_dispatch(lg, lg->fs.write(lg->io_fd, st->sd_tx + st->sd_tx_off,
                                          chunk, io_cb, lg));
         }
@@ -1740,9 +1753,10 @@ static void io_cb(void *arg, int rc) {
         st->sd_tx_off += (uint32_t)rc;
         st->sd_bytes_written += (uint32_t)rc;
         lg->total_sd_bytes += (uint32_t)rc;
+        lg->io_open_written += (uint32_t)rc;
         if (st->sd_tx_off < st->sd_tx_len) {
             uint32_t rem = st->sd_tx_len - st->sd_tx_off;
-            uint32_t chunk = rem > 512u ? 512u : rem;
+            uint32_t chunk = rem > MLOG_IO_WRITE_CHUNK ? MLOG_IO_WRITE_CHUNK : rem;
             io_dispatch(lg, lg->fs.write(lg->io_fd, st->sd_tx + st->sd_tx_off,
                                          chunk, io_cb, lg));
             return;
@@ -1764,6 +1778,18 @@ static void io_cb(void *arg, int rc) {
         st->sd_tx_len = 0u;
         st->sd_tx_off = 0u;
         st->last_flush_ms = lg_now_ms(lg);
+        /* Keep the open .mlog handle across consecutive full chunks (up to 128 KiB)
+         * to amortize FAT32 f_open/f_close overhead under sustained 1000 SPS bursts,
+         * while still closing periodically so data is committed and readable. */
+        if (st->sd_in_psram && !st->sd_closing && st->sd_fill >= st->sd_tx_cap &&
+            st->pd_fill == 0u && lg->io_open_written < (128u * 1024u)) {
+            stage_sd_flush(st);
+            if (st->sd_tx_len > 0u) {
+                uint32_t chunk = st->sd_tx_len > MLOG_IO_WRITE_CHUNK ? MLOG_IO_WRITE_CHUNK : st->sd_tx_len;
+                io_dispatch(lg, lg->fs.write(lg->io_fd, st->sd_tx, chunk, io_cb, lg));
+                return;
+            }
+        }
         io_finish_slot(lg, st, 0);
         return;
 
@@ -1773,7 +1799,7 @@ static void io_cb(void *arg, int rc) {
         lg->io_state = MLOG_IO_WRITE_MPD;
         {
             uint32_t rem = st->pd_tx_len - st->pd_tx_off;
-            uint32_t chunk = rem > 512u ? 512u : rem;
+            uint32_t chunk = rem > MLOG_IO_WRITE_CHUNK ? MLOG_IO_WRITE_CHUNK : rem;
             io_dispatch(lg, lg->fs.write(lg->io_fd, st->pd_tx + st->pd_tx_off,
                                          chunk, io_cb, lg));
         }
@@ -1786,7 +1812,7 @@ static void io_cb(void *arg, int rc) {
         lg->total_sd_bytes += (uint32_t)rc;
         if (st->pd_tx_off < st->pd_tx_len) {
             uint32_t rem = st->pd_tx_len - st->pd_tx_off;
-            uint32_t chunk = rem > 512u ? 512u : rem;
+            uint32_t chunk = rem > MLOG_IO_WRITE_CHUNK ? MLOG_IO_WRITE_CHUNK : rem;
             io_dispatch(lg, lg->fs.write(lg->io_fd, st->pd_tx + st->pd_tx_off,
                                          chunk, io_cb, lg));
             return;
@@ -1816,7 +1842,7 @@ static void io_cb(void *arg, int rc) {
         lg->io_state = MLOG_IO_WRITE_MROL;
         {
             uint32_t rem = lg->mrol_tx_len - lg->mrol_tx_off;
-            uint32_t chunk = rem > 512u ? 512u : rem;
+            uint32_t chunk = rem > MLOG_IO_WRITE_CHUNK ? MLOG_IO_WRITE_CHUNK : rem;
             io_dispatch(lg, lg->fs.write(lg->io_fd, lg->mrol_tx + lg->mrol_tx_off,
                                          chunk, io_cb, lg));
         }
@@ -1832,7 +1858,7 @@ static void io_cb(void *arg, int rc) {
         lg->total_sd_bytes += (uint32_t)rc;
         if (lg->mrol_tx_off < lg->mrol_tx_len) {
             uint32_t rem = lg->mrol_tx_len - lg->mrol_tx_off;
-            uint32_t chunk = rem > 512u ? 512u : rem;
+            uint32_t chunk = rem > MLOG_IO_WRITE_CHUNK ? MLOG_IO_WRITE_CHUNK : rem;
             io_dispatch(lg, lg->fs.write(lg->io_fd, lg->mrol_tx + lg->mrol_tx_off,
                                          chunk, io_cb, lg));
             return;
@@ -1894,10 +1920,12 @@ static int mrol_tier_due(const meter_log_stream_t *st, const mrol_tier_t *t,
 }
 
 static void io_kick(meter_logger_t *lg) {
+    if (lg->io_in_kick) { return; }
+    lg->io_in_kick = 1u;
     /* Loop while sync FS completes operations inline, break as soon as async
      * (io_state != MLOG_IO_IDLE) or nothing left to do. */
     for (int iter = 0; iter < 64; iter++) {
-        if (lg->io_state != MLOG_IO_IDLE) { return; }
+        if (lg->io_state != MLOG_IO_IDLE) { break; }
 
         /* 1. Pending SD writes (mlog / mpd first, then rollups) across streams take
          * priority over background session pruning so 1000 SPS live logging never drops. */
@@ -2043,6 +2071,7 @@ static void io_kick(meter_logger_t *lg) {
 
         break;
     }
+    lg->io_in_kick = 0u;
 }
 
 int meter_log_has_urgent_write(const meter_logger_t *lg) {

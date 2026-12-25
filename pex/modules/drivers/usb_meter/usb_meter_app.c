@@ -42,6 +42,7 @@ PEX_WEAK_IMPORT(pex_psram_free);
 #define UM_MAX_DRIVERS       8u
 #define UM_MAX_HANDLES       16u
 #define UM_LIVE_FRAME_MAX    1400u
+#define UM_LIVE_FRAME_PSRAM  2800u
 #define UM_QUERY_FRAME_MAX   1200u
 #define UM_QUERY_FRAME_MIN   1024u
 #define UM_QUERY_FRAME_PSRAM 3400u
@@ -182,13 +183,16 @@ typedef struct {
     char     client_id[16];
 } um_qjob_req_t;
 
-/* PSRAM-backed query staging workspace (zero static SRAM impact) */
+/* PSRAM-backed query & live-batch staging workspace (zero static SRAM impact) */
 typedef struct {
     uint8_t       io_buf[4096];
     mrol_record_t recs[UM_MROL_PSRAM_RECS];
     uint8_t       wire[2560];
     char          b64[3456];
     char          emit[3584];
+    uint8_t       live_raw[METER_MAX_DEVICES][METER_LIVE_PSRAM_RAW_CAP];
+    char          live_b64[2432];
+    char          live_emit[2880];
 } um_qbuf_t;
 
 typedef struct {
@@ -1052,14 +1056,20 @@ static void emit_adc_batch(um_meter_t *m) {
     if (m->batch.pts == 0u || m->batch.len == 0u) { return; }
     uint8_t fmt = (m->batch.fmt == 2u) ? 2u : 1u;
     uint32_t stride = (uint32_t)meter_live_batch_stride(fmt, m->desc.n_channels);
-    size_t b64_len = meter_log_b64_encode(m->batch.raw, m->batch.len, s_b64_buf, sizeof(s_b64_buf));
+    int use_psram = (s_um.qbuf != NULL);
+    char  *b64_buf  = use_psram ? s_um.qbuf->live_b64  : s_b64_buf;
+    size_t b64_cap  = use_psram ? sizeof(s_um.qbuf->live_b64) : sizeof(s_b64_buf);
+    char  *emit_buf = use_psram ? s_um.qbuf->live_emit : s_emit_buf;
+    size_t emit_cap = use_psram ? UM_LIVE_FRAME_PSRAM  : UM_LIVE_FRAME_MAX;
+    const uint8_t *raw_buf = meter_live_batch_buf(&m->batch);
+    size_t b64_len = meter_log_b64_encode(raw_buf, m->batch.len, b64_buf, b64_cap);
     if (b64_len == 0u) {
         m->live_drops++;
         meter_live_batch_reset(&m->batch);
         return;
     }
     pex_jw_t w;
-    pex_jw_init(&w, s_emit_buf, UM_LIVE_FRAME_MAX);
+    pex_jw_init(&w, emit_buf, emit_cap);
     pex_jw_obj(&w, NULL);
     pex_jw_str(&w, "serial", m->desc.serial);
     pex_jw_int(&w, "dev_id", (int64_t)m->dev_id);
@@ -1073,17 +1083,24 @@ static void emit_adc_batch(um_meter_t *m) {
     pex_jw_int(&w, "n", (int64_t)m->batch.pts);
     pex_jw_int(&w, "energy_nwh", m->energy_nwh);
     pex_jw_int(&w, "charge_nah", m->charge_nah);
-    pex_jw_str(&w, "b64", s_b64_buf);
+    pex_jw_str(&w, "b64", b64_buf);
     pex_jw_end(&w);
     int len = pex_jw_finish(&w);
-    if (len > 0 && (size_t)len <= UM_LIVE_FRAME_MAX) {
-        if (pex_bus_emit("usb_meter.adc", s_emit_buf) != PEX_OK) {
+    if (len > 0 && (size_t)len <= emit_cap) {
+        if (pex_bus_emit("usb_meter.adc", emit_buf) != PEX_OK) {
             m->live_drops++;
         }
     } else {
         m->live_drops++;
     }
     meter_live_batch_reset(&m->batch);
+    if (!m->batch.ext_raw && s_um.qbuf) {
+        int slot = (int)(m - s_um.meters);
+        if (slot >= 0 && (unsigned)slot < METER_MAX_DEVICES) {
+            m->batch.ext_raw = s_um.qbuf->live_raw[slot];
+            m->batch.ext_cap = METER_LIVE_PSRAM_RAW_CAP;
+        }
+    }
     m->last_adc_emit_ms = pex_ms();
 }
 
@@ -2924,10 +2941,15 @@ static int um_tick(void *arg) {
 
         /* Live emits for subscribed clients */
         if (sub_matches_meter(m)) {
+            if (!m->batch.ext_raw && m->batch.pts == 0u && s_um.qbuf) {
+                m->batch.ext_raw = s_um.qbuf->live_raw[i];
+                m->batch.ext_cap = METER_LIVE_PSRAM_RAW_CAP;
+            }
             uint16_t pt_sz = meter_live_batch_stride(m->batch.fmt, m->desc.n_channels);
+            uint16_t raw_cap = meter_live_batch_cap(&m->batch);
             if (m->batch.pts > 0u &&
                 ((now - m->last_adc_emit_ms) >= batch_ms ||
-                 m->batch.len + pt_sz > UM_LIVE_RAW_CAP)) {
+                 m->batch.len + pt_sz > raw_cap)) {
                 emit_adc_batch(m);
             }
             if (m->have_sample && (now - m->last_readout_ms) >= UM_READOUT_MS) {
@@ -3083,7 +3105,7 @@ static int op_status(void *arg, const char *params, char *reply, size_t cap) {
 static int op_subscribe(void *arg, const char *params, char *reply, size_t cap) {
     (void)arg;
     char serial[32] = "";
-    int64_t max_sps = 1000, batch_hz = 20, ttl_ms = 30000;
+    int64_t max_sps = 1000, batch_hz = 15, ttl_ms = 30000;
     int want_pd = 1;
 
     if (params) {
@@ -3103,6 +3125,7 @@ static int op_subscribe(void *arg, const char *params, char *reply, size_t cap) 
     if (ttl_ms == 0) {
         s_um.sub.active = 0u;
     } else {
+        (void)ensure_qbuf();
         s_um.sub.active = 1u;
         cpy_str(s_um.sub.serial, sizeof(s_um.sub.serial), serial);
         s_um.sub.max_sps = (uint16_t)max_sps;

@@ -314,6 +314,47 @@ void km_stamp_adc_batch(struct km_adc_sample *samples, int n, uint64_t t_last_us
     }
 }
 
+void km_stamp_adc_batch_monotonic(km_ts_pll_t *pll, struct km_adc_sample *samples,
+                                  int n, uint64_t rx_ts_us) {
+    if (n <= 0) {
+        return;
+    }
+    if (!pll) {
+        km_stamp_adc_batch(samples, n, rx_ts_us);
+        return;
+    }
+    uint16_t seq_first = samples[0].seq;
+    uint16_t seq_last  = samples[n - 1].seq;
+    uint64_t batch_span_us = (uint64_t)(uint16_t)(seq_last - seq_first) * 1000ull;
+
+    uint64_t t_last;
+    if (!pll->anchored) {
+        t_last = rx_ts_us;
+        pll->anchored = 1u;
+    } else {
+        uint16_t dticks = (uint16_t)(seq_last - pll->anchor_seq);
+        uint64_t pred = pll->anchor_us + (uint64_t)dticks * 1000ull;
+        int64_t err = (int64_t)rx_ts_us - (int64_t)pred;
+        if (dticks == 0u || dticks >= 32768u || err > 500000ll || err < -500000ll) {
+            /* Long pause, wraparound, or rate restart: re-anchor cleanly */
+            t_last = rx_ts_us;
+        } else {
+            /* Gentle 1/16 drift-tracking PLL rejects 1-5 ms USB poll jitter */
+            int64_t adj = (int64_t)pred + (err / 16ll);
+            t_last = (adj > 0) ? (uint64_t)adj : rx_ts_us;
+        }
+        /* Strict monotonicity guarantee across consecutive batches */
+        uint64_t min_last = pll->last_us + 1ull + batch_span_us;
+        if (t_last < min_last) {
+            t_last = min_last;
+        }
+    }
+    km_stamp_adc_batch(samples, n, t_last);
+    pll->anchor_seq = seq_last;
+    pll->anchor_us  = samples[n - 1].t_us;
+    pll->last_us    = samples[n - 1].t_us;
+}
+
 /* Unsigned 64x64 -> 128-bit multiply */
 static void mul_u64_u64(uint64_t a, uint64_t b, uint64_t *hi_out, uint64_t *lo_out) {
     uint64_t a_lo = (uint32_t)a;

@@ -389,6 +389,14 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
         return mapWsFsErr(e);
       }
     },
+    async sdSetBus(bus, reboot = false) {
+      try {
+        const r = await callWsRetryBusy('sd.set_bus', { bus, reboot: !!reboot });
+        return { ok: true, ...r };
+      } catch (e) {
+        return mapWsFsErr(e);
+      }
+    },
   };
   return backend;
 }
@@ -527,6 +535,9 @@ export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
     },
     async sdBench() {
       return { ok: false, error: 'SD benchmark requires WebSocket or HTTP', status: 501 };
+    },
+    async sdSetBus() {
+      return { ok: false, error: 'SD bus switch requires WebSocket or HTTP', status: 501 };
     },
   };
 }
@@ -891,3 +902,4 @@ export function rename(from, to) {
 export const sdStatus = () => (activeBackend ? activeBackend.sdStatus() : send('GET', '/api/sd', undefined, 'json'));
 export const sdFormat = (fs, cluster = 0) => (activeBackend ? activeBackend.sdFormat(fs, cluster) : send('POST', '/api/sd/format', JSON.stringify({ fs, cluster }), 'json'));
 export const sdBench = (mb = 10) => (activeBackend ? activeBackend.sdBench(mb) : send('POST', '/api/sd/bench', JSON.stringify({ mb }), 'json'));
+export const sdSetBus = (bus, reboot = false) => (activeBackend ? activeBackend.sdSetBus(bus, reboot) : send('POST', '/api/sd/bus', JSON.stringify({ bus, reboot: !!reboot }), 'json'));

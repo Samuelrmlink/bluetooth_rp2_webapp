@@ -28,7 +28,7 @@ import { luaShown } from '../settings/caps.js';
 import { initialState, handle as vimHandle, modeLabel, clampNormal, searchMatches } from '../editor/vim.js';
 import { copyText } from '../clipboard.js';
 import { openCellMenu } from '../controls/cellmenu.js';
-import { fileMenuItems, fileInfo, dirInfo, folderSize, sizeInfo } from '../editor/filemenu.js';
+import { fileMenuItems, fileInfo, dirInfo, folderSize, sizeInfo, sizeProgressInfo, formatSizeErrors } from '../editor/filemenu.js';
 import { pexNameOf, pexFileName, pexHomeOnSd, pexHomePaths, pexRunningPaths, isPexFile, startPex, stopPex } from '../editor/pexrun.js';
 import { buildIdOf } from '../editor/pexmap.js';
 import { PexPartition, PEX_PART, mergePartition } from '../editor/pexpart.js';
@@ -3127,7 +3127,7 @@ export class EditorWindow {
       anchor, menuEl: this._fileMenu, title: node.dir ? `${path}/` : path, items, value: path,
       info: node.dir ? dirInfo(node.children) : this._fileLine(node, siblings),
       wrap: this._files, paneId: 'editor-file-menu',
-      onClose: () => { this.tree.menuPath = null; this.tree.invalidate(); this._menu = null; },
+      onClose: () => { this._sizeAbort?.abort(); this.tree.menuPath = null; this.tree.invalidate(); this._menu = null; },
     });
     return this._menu;
   }
@@ -3139,15 +3139,51 @@ export class EditorWindow {
   }
 
   // Calculate size: every file under the folder, listed one folder at a time,
-  // only when asked. Answers on the menu's info line.
+  // only when asked. Answers on the menu's info line with live running totals.
   async sizeFolder(node) {
     const menu = this._menu;
+    this._sizeAbort?.abort();
+    const ac = new AbortController();
+    this._sizeAbort = ac;
     menu?.setInfo('counting…');
+    menu?.setInfoDetails(null);
+    const updateDetails = (errs) => {
+      if (this._menu !== menu) return;
+      if (!errs?.length) { menu?.setInfoDetails(null); return; }
+      menu?.setInfoDetails({
+        summary: `Show ${errs.length} path error${errs.length === 1 ? '' : 's'}`,
+        lines: formatSizeErrors(errs),
+      });
+    };
     try {
-      const t = await folderSize(fs.list, node.path, (p) => menu?.setInfo(`counting… ${p.files} files so far`));
+      let block = 0;
+      if (fs.isSd(node.path)) {
+        try {
+          const st = await fs.sdStatus();
+          block = Number(st?.geom?.cluster_bytes) || 0;
+        } catch { /* fall back to 4 KB floor estimate */ }
+        if (ac.signal.aborted || this._menu !== menu) return;
+      }
+      const t = await folderSize(
+        fs.list,
+        node.path,
+        (p) => {
+          if (this._menu !== menu) return;
+          menu?.setInfo(sizeProgressInfo(p, node.path));
+          if (p.errors?.length) updateDetails(p.errors);
+        },
+        { signal: ac.signal, block },
+      );
+      if (ac.signal.aborted || this._menu !== menu) return;
       menu?.setInfo(sizeInfo(t, node.path));
+      updateDetails(t.errors);
+      if (t.errors?.length) {
+        console.warn('[editor] folderSize errors:\n' + formatSizeErrors(t.errors).join('\n'));
+      }
     } catch (e) {
+      if (ac.signal.aborted || this._menu !== menu) return;
       menu?.setInfo(`Could not count: ${e.message}`);
+      updateDetails([{ path: node.path, error: e.message, length: node.path.length }]);
     }
   }
 

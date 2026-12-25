@@ -61,17 +61,18 @@
 #define METER_LOG_PD_RAM_CAP  16u         /* per-meter in-RAM PD ring */
 #define METER_LOG_MAX_SESSIONS 16u        /* cached SD session directory cap */
 #endif
-#define METER_LOG_PSRAM_SD_CAP    (64u * 1024u) /* 64 KiB PSRAM circular SD staging buffer */
-#define METER_LOG_PSRAM_SD_TX_CAP 4096u         /* 4 KiB inflight SD write chunk from PSRAM */
-#define METER_LOG_PSRAM_PD_CAP    (4u * 1024u)  /* 4 KiB PSRAM circular PD staging buffer */
-#define METER_LOG_PSRAM_PD_TX_CAP 1024u         /* 1 KiB inflight PD write chunk from PSRAM */
+#define METER_LOG_PSRAM_SD_CAP    (256u * 1024u) /* 256 KiB PSRAM circular SD staging buffer */
+#define METER_LOG_PSRAM_SD_TX_CAP (32u * 1024u)  /* 32 KiB (1 FAT32 cluster) inflight SD write chunk */
+#define METER_LOG_PSRAM_PD_CAP    (8u * 1024u)   /* 8 KiB PSRAM circular PD staging buffer */
+#define METER_LOG_PSRAM_PD_TX_CAP 4096u          /* 4 KiB inflight PD write chunk from PSRAM */
 #define METER_LOG_PSRAM_RAM_CAP   2048u         /* 2048-sample PSRAM sample ring */
 #define METER_LOG_PSRAM_PD_RAM    256u          /* 256-event PSRAM PD ring */
 #define METER_LOG_DEFAULT_SPS     10u           /* default persisted auto-start rate */
 #define METER_LOG_DEFAULT_QUOTA_MB 64u    /* default SD log quota */
 #define METER_LOG_DEFAULT_MIN_FREE_PCT 10u /* default min free SD % (0..50) */
 #define METER_LOG_DEL_Q_CAP   4u          /* async background deletion queue cap */
-#define METER_LIVE_RAW_CAP    768u        /* <= 768 B -> <= 1024 B b64 -> < 1300 B JSON */
+#define METER_LIVE_RAW_CAP        704u    /* <= 704 B -> <= 940 B b64 -> < 1200 B JSON (SRAM fallback) */
+#define METER_LIVE_PSRAM_RAW_CAP  1792u   /* <= 1792 B -> <= 2392 B b64 -> < 2700 B JSON (~68 fmt:2 pts in PSRAM) */
 
 #define METER_LOG_FS_READ     0
 #define METER_LOG_FS_WRITE    1
@@ -388,6 +389,8 @@ typedef struct {
     int                  io_slot;
     uint8_t              io_tier;          /* 0..3 for MLOG_IO_*_MROL */
     uint8_t              io_is_first_write;
+    uint8_t              io_in_kick;
+    uint32_t             io_open_written;
     uint8_t              scan_requested;
     uint8_t              scan_active;
     uint32_t             scan_dir_idx;
@@ -511,8 +514,17 @@ typedef struct {
     uint64_t last_ts_us;
     uint32_t seq0;
     uint32_t last_seq;
+    uint8_t *ext_raw;     /* optional PSRAM-backed staging buffer (>= METER_LIVE_RAW_CAP) */
+    uint16_t ext_cap;
     uint8_t  raw[METER_LIVE_RAW_CAP];
 } meter_live_batch_t;
+
+static inline uint8_t *meter_live_batch_buf(meter_live_batch_t *b) {
+    return (b && b->ext_raw && b->ext_cap >= METER_LIVE_RAW_CAP) ? b->ext_raw : b->raw;
+}
+static inline uint16_t meter_live_batch_cap(const meter_live_batch_t *b) {
+    return (b && b->ext_raw && b->ext_cap >= METER_LIVE_RAW_CAP) ? b->ext_cap : (uint16_t)METER_LIVE_RAW_CAP;
+}
 
 typedef void (*meter_live_flush_fn)(void *ctx);
 

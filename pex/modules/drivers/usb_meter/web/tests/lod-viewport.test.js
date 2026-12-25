@@ -1322,3 +1322,95 @@ test('internal batch gap tracked in ringHoles, partial _execLogSlice never over-
   store2.dispose();
   store.dispose();
 });
+
+test('1000 SPS seq-jump detects 60 ms dropped WS frame, triggers SD backfill, and steps down adaptiveMaxSps on sustained drops', async () => {
+  const subCalls = [];
+  const backfillCalls = [];
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'WG1K',
+            sps: 1000,
+            rates: [2, 10, 50, 1000],
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1f,
+            log_session_id: 's_wg1k',
+            log_t_start_us: 1_000_000,
+            log_t_end_us: 2_000_000,
+          }],
+        };
+      }
+      if (op === 'usb_meter.subscribe') {
+        subCalls.push(params);
+        return { subscribed: true };
+      }
+      if (op === 'usb_meter.log_query') {
+        backfillCalls.push(params);
+        const pts = [];
+        for (let t = params.t_start_us; t <= params.t_end_us; t += 10_000) {
+          pts.push({ tUs: t, seq: Math.floor(t / 1000), values: [5_000_000, 1_000_000, 0, 0, 0, 0] });
+        }
+        return { b64: encodeSampleBatch(pts, 6), n_ch: 6, cursor_next: 0, done: true };
+      }
+      return { ok: true };
+    },
+    on: () => () => {},
+  };
+
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.liveSeamSealed = true;
+  sess.initialBackfillDone = true;
+  store.acquireLease('graph', 1);
+
+  // Batch 1: consecutive seq 100..101 (t = 1_100_000 .. 1_101_000)
+  store._onSamples({
+    dev_id: 1,
+    b64: encodeSampleBatch([
+      { tUs: 1_100_000, seq: 100, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+      { tUs: 1_101_000, seq: 101, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+    ], 6),
+    n_ch: 6,
+  });
+  assert.equal(sess.ringHoles.length, 0);
+
+  // Drop 60 ms WS frame (seq 102..161 missing!); next batch starts at seq 162 (t = 1_162_000)
+  store._onSamples({
+    dev_id: 1,
+    b64: encodeSampleBatch([
+      { tUs: 1_162_000, seq: 162, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+      { tUs: 1_163_000, seq: 163, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+    ], 6),
+    n_ch: 6,
+  });
+  assert.equal(sess.ringHoles.length, 1, '60 ms seq drop MUST be recorded in ringHoles');
+  assert.deepEqual(sess.ringHoles[0], [1_101_000, 1_162_000]);
+
+  // Two more rapid seq drops within 5 s -> adaptiveMaxSps steps down to 200 SPS
+  store._onSamples({
+    dev_id: 1,
+    b64: encodeSampleBatch([{ tUs: 1_260_000, seq: 260, values: [5_000_000, 1_000_000, 0, 0, 0, 0] }], 6),
+    n_ch: 6,
+  });
+  store._onSamples({
+    dev_id: 1,
+    b64: encodeSampleBatch([{ tUs: 1_340_000, seq: 340, values: [5_000_000, 1_000_000, 0, 0, 0, 0] }], 6),
+    n_ch: 6,
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(sess.adaptiveMaxSps, 200, 'sustained 1000 SPS WS drops MUST step down adaptiveMaxSps to 200');
+  assert.ok(subCalls.some((c) => c.max_sps === 200), 'usb_meter.subscribe re-issued with capped max_sps=200');
+  assert.ok(backfillCalls.length >= 1, 'dropped 60 ms frame triggered SD backfill');
+
+  store.dispose();
+});

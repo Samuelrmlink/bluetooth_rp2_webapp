@@ -25,6 +25,7 @@
 #include "autoconf.h"
 #if CONFIG_SD
 #include "sd/sd_api.h"
+#include "sd/sd_card.h"
 #endif
 #if CONFIG_PEX
 #include "pex/pex_gw.h"
@@ -348,11 +349,12 @@ static bool psram_qparam(const char *path, const char *key, char *out, size_t ca
 
 static bool conn_held(const http_conn_t *c) {
     return c->sending_file || c->sending_tar || c->sending_remove || c->closing || c->pending_file || c->is_ws
+           || c->taking_fs_body || c->taking_post_body || c->taking_psram_cache
 #if CONFIG_SD
            || c->sd_on || c->sd_wait
 #endif
 #if CONFIG_PEX
-           || c->pex_stream_on
+           || c->pex_stream_on || c->taking_pex_install
 #endif
         ;
 }
@@ -967,10 +969,10 @@ static bool header_has_token_ci(const char *value, size_t len, const char *token
  * has closed, so the target needs to still be safely dereferenceable
  * (and checkable for "is this still that same live connection") at that
  * later point. */
-static void ws_reply_line(const char *line, void *ctx) {
+static bool ws_reply_line_checked(const char *line, void *ctx) {
     http_conn_t *c = (http_conn_t *)ctx;
     if (!c->pcb || !c->is_ws) {
-        return;
+        return true;
     }
     /* static: WS_TX_MAX is far too large for core0's stack, and this runs from
      * an lwIP callback which is already the deepest path we have. Safe because
@@ -979,7 +981,7 @@ static void ws_reply_line(const char *line, void *ctx) {
     size_t n = ws_encode_text_frame((const uint8_t *)line, strlen(line), frame, sizeof(frame));
     if (n == 0) {
         c->dropped++;   /* over WS_TX_MAX: counted, never silently discarded */
-        return;
+        return false;
     }
     /* No tcp_output() here, deliberately. Pushing every line out as its own
      * segment meant a follower could have at most TCP_SND_QUEUELEN (16) lines
@@ -987,14 +989,20 @@ static void ws_reply_line(const char *line, void *ctx) {
      * of data at 10 SPS, seen live as gaps in the graph. Left alone, lwIP
      * packs consecutive writes into one MSS-sized segment (TCP_OVERSIZE) and
      * Nagle sends it as soon as the previous one is ACKed: ~one RTT of
-     * latency, and the buffer becomes TCP_SND_BUF's 5.8 KB (~45 lines) rather
+     * latency, and the buffer becomes TCP_SND_BUF's 5.8-11.7 KB rather
      * than 16 segments. http_flush_ws() at the end of each drain pass sends
      * what is pending; a stall no longer turns into loss until that buffer is
      * genuinely full, and then it is counted. No new memory: the copies come
      * from the same lwIP heap they always did. */
     if (tcp_write(c->pcb, frame, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK) {
         c->dropped++;
+        return false;
     }
+    return true;
+}
+
+static void ws_reply_line(const char *line, void *ctx) {
+    (void)ws_reply_line_checked(line, ctx);
 }
 
 /* One tcp_output() per WS follower per drain pass — see ws_reply_line(). */
@@ -1072,13 +1080,21 @@ void http_send_line(void *ctx, const char *line) {
     }
 }
 
-void http_broadcast_line_masked(uint16_t topic_bit, const char *line) {
-    if (!topic_bit) { return; }
+int http_broadcast_line_masked_drops(uint16_t topic_bit, const char *line) {
+    if (!topic_bit) { return 0; }
+    int drops = 0;
     for (int i = 0; i < HTTP_CONNS; i++) {
         if (conns[i].pcb && conns[i].is_ws && (conns[i].sub_mask & topic_bit) != 0) {
-            ws_reply_line(line, &conns[i]);
+            if (!ws_reply_line_checked(line, &conns[i])) {
+                drops++;
+            }
         }
     }
+    return drops;
+}
+
+void http_broadcast_line_masked(uint16_t topic_bit, const char *line) {
+    (void)http_broadcast_line_masked_drops(topic_bit, line);
 }
 
 void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *user) {
@@ -1564,6 +1580,28 @@ static int sd_routes(http_conn_t *c, struct tcp_pcb *tpcb, const char *method, c
         }
         return http_reply(tpcb, 202, "application/json", "{\"ok\":true}");
     }
+    if (path_is(path, "/api/sd/bus")) {
+        if (strcmp(method, "POST") != 0) {
+            return http_reply(tpcb, 404, "application/json", "{\"ok\":false,\"error\":\"POST\"}");
+        }
+        char bus[16] = "";
+        json_str_field(body, "bus", bus, sizeof(bus));
+        bool reboot = body && strstr(body, "\"reboot\":true") != NULL;
+        char err[64] = "";
+        if (!sd_card_set_bus_cfg(bus, err, sizeof(err))) {
+            snprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"error\":\"%s\"}", err[0] ? err : "cannot set bus");
+            return http_reply(tpcb, 400, "application/json", json_buf);
+        }
+        const char *active = sd_card_bus() ? sd_card_bus()->name : "-";
+        bool need_reboot = (strcmp(active, bus) != 0);
+        if (reboot && need_reboot) {
+            api_reboot_in(400);
+        }
+        snprintf(json_buf, sizeof(json_buf),
+                 "{\"ok\":true,\"bus\":\"%s\",\"active\":\"%s\",\"reboot_required\":%s,\"rebooting\":%s}",
+                 bus, active, need_reboot ? "true" : "false", (reboot && need_reboot) ? "true" : "false");
+        return http_reply(tpcb, 200, "application/json", json_buf);
+    }
     bool rename = path_is(path, "/api/sd/rename");
     bool files = strncmp(path, "/api/sd/files", 13) == 0 &&
                  (path[13] == 0 || path[13] == '/' || path[13] == '?' || path[13] == '#');
@@ -1584,8 +1622,13 @@ static int sd_routes(http_conn_t *c, struct tcp_pcb *tpcb, const char *method, c
         }
         op = SD_OP_RENAME;
     } else {
-        if (path[13] == '/' && !copy_path_token(path + 14, p1, sizeof(s_sdp1))) {
-            p1[0] = 0; /* "/api/sd/files/" = the root */
+        if (path[13] == '/') {
+            const char *rest = path + 14;
+            if (*rest && *rest != '?' && *rest != '#') {
+                if (!copy_path_token(rest, p1, sizeof(s_sdp1))) {
+                    return http_reply(tpcb, 400, "application/json", "{\"ok\":false,\"error\":\"bad path\"}");
+                }
+            }
         }
         if (!sd_path_clean(p1, sizeof(s_sdp1))) {
             return http_reply(tpcb, 400, "application/json", "{\"ok\":false,\"error\":\"bad path\"}");
@@ -2344,6 +2387,7 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
         pbuf_free(p);
         return http_reply(tpcb, 409, "application/json", "{\"ok\":false,\"error\":\"busy\"}");
     }
+    c->retries = 0;
 
     if (c->is_ws) {
         bool closed = false;

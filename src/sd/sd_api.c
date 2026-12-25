@@ -996,6 +996,8 @@ static void fill_status_info(sd_status_info_t *st, const struct sd_format_status
     st->free_bytes = p->free_bytes;
 
     st->bus.type = sd_card_bus() ? sd_card_bus()->name : "-";
+    st->bus.dual = sd_card_bus_dual();
+    st->bus.configured = sd_card_bus_configured();
     st->bus.width = ci->valid ? (uint8_t)ci->bus_width : 0u;
     st->bus.clock_khz = ci->valid ? ci->clock_khz : 0u;
     st->bus.crc = ci->valid && ci->crc;

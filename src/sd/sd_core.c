@@ -9,6 +9,7 @@
 #include "autoconf.h"
 #include "fs/fs_watch.h"
 #include "sd/sd_api.h"
+#include "sd/sd_card.h"
 #if CONFIG_SD_CRASHLOG
 #include "sd/sd_crash.h"
 #endif
@@ -137,6 +138,7 @@ void sd_init(void) {
     static bool started;
     if (started) { return; }
     started = true;
+    sd_card_load_cfg();
     sdw_start(sd_core_worker_body);
 }
 

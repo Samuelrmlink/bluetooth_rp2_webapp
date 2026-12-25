@@ -5,7 +5,7 @@
 // confirmation naming the card), and a speed bench. The files themselves are
 // in the editor, under its top-level sd/ folder. docs/sd.md.
 import { makeSection, kvRows, setNote, PolledSection } from './common.js';
-import { sdStatus, sdFormat, sdBench } from '../fs.js';
+import { sdStatus, sdFormat, sdBench, sdSetBus } from '../fs.js';
 import { CLUSTERS, defaultFs, defaultCluster, derive, fmtBytes, fmtCluster, fmtDuration } from './sd-format.js';
 
 const STATE_TEXT = {
@@ -27,6 +27,12 @@ export function sdRows(s) {
   const geomText = g?.clusters
     ? `${g.clusters.toLocaleString()} clusters${g.fat_sectors ? ` · FAT ${fmtBytes(g.fat_sectors * (g.sector_bytes || 512))}${g.n_fats > 1 ? ` × ${g.n_fats}` : ''}` : ''}`
     : null;
+  const busBase = s.bus?.width
+    ? `${s.bus.type.toUpperCase()} ${s.bus.width}-bit · ${(s.bus.clock_khz / 1000).toFixed(1)} MHz`
+    : s.bus?.type?.toUpperCase();
+  const busText = busBase && s.bus?.reboot_required && s.bus?.configured
+    ? `${busBase} (reboot -> ${String(s.bus.configured).toUpperCase()})`
+    : busBase;
   return [
     ['State', STATE_TEXT[s.state] || s.state],
     ['Card', c ? `${c.type} · ${fmtBytes(c.bytes)}` : null],
@@ -35,7 +41,7 @@ export function sdRows(s) {
     ['Cluster', clusterText],
     ['Geometry', geomText],
     ['Space', s.mounted ? `${fmtBytes(s.free)} free of ${fmtBytes(s.total)}` : null],
-    ['Bus', s.bus?.width ? `${s.bus.type.toUpperCase()} ${s.bus.width}-bit · ${(s.bus.clock_khz / 1000).toFixed(1)} MHz` : s.bus?.type?.toUpperCase()],
+    ['Bus', busText],
   ];
 }
 
@@ -48,6 +54,21 @@ export class SdCardSection extends PolledSection {
     const d = makeSection(this.id, 'SD card', `
       <div class="kv-list sdc-status"></div>
       <div class="dim">The card's files are in the editor, under <code>sd/</code>.</div>
+      <div class="sdc-bus-wrap" hidden>
+        <hr>
+        <div class="row"><strong>Bus mode</strong></div>
+        <div class="row"><label for="sd-bus">Interface</label>
+          <select id="sd-bus">
+            <option value="sdio">SDIO (4-bit PIO · faster)</option>
+            <option value="spi">SPI (1-bit · saves PIO &amp; DMA)</option>
+          </select></div>
+        <div class="dim sdc-bus-hint">SPI frees 2 PIO state machines and 4 DMA channels. Takes effect on reboot (SPI → SDIO also requires a power cycle or reseating the card).</div>
+        <div class="row">
+          <button type="button" class="pane-btn sdc-bus-save">Save</button>
+          <button type="button" class="pane-btn sdc-bus-reboot">Save &amp; reboot</button>
+        </div>
+        <div class="dim sdc-bus-note"></div>
+      </div>
       <hr>
       <form class="sdc-format">
         <div class="row"><strong>Format</strong></div>
@@ -70,6 +91,8 @@ export class SdCardSection extends PolledSection {
       _status: q('.sdc-status'), _form: q('.sdc-format'), _fs: q('#sd-fs'), _cluster: q('#sd-cluster'),
       _derived: q('.sdc-derived'), _go: q('.sdc-format-go'), _bar: q('.sdc-progress'), _bench: q('.sdc-bench'),
       _benchGo: q('.sdc-bench-go'), _note: q('.sdc-note'),
+      _busWrap: q('.sdc-bus-wrap'), _busSel: q('#sd-bus'),
+      _busSave: q('.sdc-bus-save'), _busReboot: q('.sdc-bus-reboot'), _busNote: q('.sdc-bus-note'),
     });
     this.st = null;
     this._seeded = false;
@@ -77,6 +100,8 @@ export class SdCardSection extends PolledSection {
     this._cluster.addEventListener('change', () => this._showDerived());
     this._form.addEventListener('submit', (e) => { e.preventDefault(); this._format(); });
     this._benchGo.addEventListener('click', () => this._runBench());
+    this._busSave.addEventListener('click', () => this._setBus(false));
+    this._busReboot.addEventListener('click', () => this._setBus(true));
   }
 
   _fillClusters() {
@@ -136,6 +161,25 @@ export class SdCardSection extends PolledSection {
     this.soon();
   }
 
+  async _setBus(reboot) {
+    const bus = this._busSel.value;
+    const active = this.st?.bus?.type;
+    if (reboot && bus !== active && !confirm(`Switch SD card bus to ${bus.toUpperCase()} and reboot the board now?`)) return;
+    const r = await this._wsCallOrFallback('sd.set_bus', { bus, reboot: !!reboot }, () => sdSetBus(bus, reboot));
+    if (!r.ok) {
+      setNote(this._busNote, `bus mode: ${r.error}`, true);
+      return;
+    }
+    if (r.rebooting) {
+      setNote(this._busNote, `saved ${bus.toUpperCase()} — rebooting…`);
+    } else if (r.reboot_required) {
+      setNote(this._busNote, `saved ${bus.toUpperCase()} — reboot to apply`);
+    } else {
+      setNote(this._busNote, `using ${bus.toUpperCase()}`);
+    }
+    this.soon();
+  }
+
   async poll() {
     const s = await this._wsCallOrFallback('sd.status', {}, () => sdStatus());
     if (!s.ok) {
@@ -144,6 +188,18 @@ export class SdCardSection extends PolledSection {
     }
     this.st = s;
     kvRows(this._status, sdRows(s));
+    const modes = Array.isArray(s.bus?.modes) ? s.bus.modes : [];
+    const dual = modes.length > 1;
+    this._busWrap.hidden = !dual;
+    if (dual) {
+      const cfg = s.bus.configured || s.bus.type || 'sdio';
+      if (document.activeElement !== this._busSel) this._busSel.value = cfg;
+      if (s.bus.reboot_required) {
+        setNote(this._busNote, `saved ${cfg.toUpperCase()} — reboot to switch from ${(s.bus.type || '').toUpperCase()}`);
+      } else if (!this._busNote.textContent.includes('rebooting')) {
+        setNote(this._busNote, '');
+      }
+    }
     if (!this._seeded && s.card) {
       this._fs.value = s.defaults?.fs || defaultFs(s.card.bytes);
       this._seeded = true;

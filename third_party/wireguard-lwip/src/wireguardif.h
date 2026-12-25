@@ -38,8 +38,9 @@
 #include "lwip/netif.h"
 #include "lwip/ip_addr.h"
 
-// Default MTU for WireGuard is 1420 bytes
-#define WIREGUARDIF_MTU (1420)
+// 1280-byte MTU avoids Path-MTU blackholes over cellular, PPPoE, and nested VPN links
+// (lwIP clamps TCP MSS to netif->mtu - 40 = 1240 bytes in SYN/SYN-ACK).
+#define WIREGUARDIF_MTU (1280)
 
 #define WIREGUARDIF_DEFAULT_PORT		(51820)
 #define WIREGUARDIF_KEEPALIVE_DEFAULT	(0xFFFF)

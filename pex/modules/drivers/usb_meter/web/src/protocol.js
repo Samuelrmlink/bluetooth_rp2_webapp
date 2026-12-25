@@ -259,7 +259,7 @@ export function detectTransport(app) {
 }
 
 export const TRANSPORT_LIMITS = Object.freeze({
-  ws:       { maxSps: 1000, defaultSps: 1000, pushHz: 50, batchMax: 64, fetchOnZoom: false, maxFrame: 3000, targetPts: 260, maxPages: 4, debounceMs: 150, queryDelayMs: 0,   tierBias: 1.5, previewPts: 144, detailPts: 260 },
+  ws:       { maxSps: 1000, defaultSps: 1000, pushHz: 15, batchMax: 68, fetchOnZoom: false, maxFrame: 3000, targetPts: 260, maxPages: 4, debounceMs: 150, queryDelayMs: 0,   tierBias: 1.5, previewPts: 144, detailPts: 260 },
   peer_fwd: { maxSps: 100,  defaultSps: 50,   pushHz: 10, batchMax: 32, fetchOnZoom: true,  maxFrame: 2048, targetPts: 200, maxPages: 3, debounceMs: 200, queryDelayMs: 25,  tierBias: 2.0, previewPts: 90,  detailPts: 200 },
   serial:   { maxSps: 50,   defaultSps: 20,   pushHz: 10, batchMax: 16, fetchOnZoom: true,  maxFrame: 1200, targetPts: 140, maxPages: 3, debounceMs: 220, queryDelayMs: 40,  tierBias: 2.5, previewPts: 72,  detailPts: 140 },
   ble:      { maxSps: 5,    defaultSps: 5,    pushHz: 2,  batchMax: 8,  fetchOnZoom: true,  maxFrame: 1200, targetPts: 100, maxPages: 2, debounceMs: 250, queryDelayMs: 120, tierBias: 3.5, previewPts: 54,  detailPts: 100 },

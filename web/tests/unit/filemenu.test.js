@@ -41,7 +41,7 @@ test('a PEX app gets start / stop / install, and uninstall only when it is in th
   assert.equal(installed.find((i) => i.id === 'pex-uninstall').label, 'Uninstall anker');
 });
 
-import { bytes, fileInfo, dirInfo, folderSize, sizeInfo } from '../../js/editor/filemenu.js';
+import { bytes, fileInfo, dirInfo, folderSize, sizeInfo, sizeProgressInfo, formatSizeErrors } from '../../js/editor/filemenu.js';
 
 test('a folder: Delete when empty, Delete with everything in it otherwise; Calculate size keeps the menu open', () => {
   assert.equal(fileMenuItems({ dir: true }, { empty: false }).at(-1).label, 'Delete folder and everything in it…');
@@ -146,4 +146,63 @@ test('an sd/pex/ home file gets the full PEX app menu, like pex/', () => {
   const good = ids(fileMenuItems({ dir: false, path: 'sd/pex/good/anker.m33.pex', name: 'anker.m33.pex' }, { pex: null, installed: true }));
   assert.ok(!good.includes('pex-start') && !good.includes('pex-uninstall'));
   assert.ok(good.includes('pex-install') && good.includes('pex-restore'));
+});
+
+test('Calculate size skips unreadable subfolders instead of aborting and reports live allocated totals', async () => {
+  const tree = {
+    sd: [
+      { name: 'good', dir: true },
+      { name: 'System Volume Information', dir: true },
+      { name: 'throws', dir: true },
+      { name: 'root.txt', size: 100 },
+    ],
+    'sd/good': [{ name: 'log.bin', size: 50000 }],
+  };
+  const updates = [];
+  const t = await folderSize(async (p) => {
+    if (p === 'sd/System Volume Information') return { ok: false, error: 'bad path', status: 400 };
+    if (p === 'sd/throws') throw new Error('network timeout');
+    return { ok: true, files: tree[p] };
+  }, 'sd', (p) => updates.push(sizeProgressInfo(p, 'sd')), { block: 32768 });
+
+  assert.equal(t.files, 2);
+  assert.equal(t.dirs, 1);
+  assert.equal(t.bytes, 50100);
+  assert.equal(t.skipped, 2);
+  assert.equal(t.rootFailed, false);
+  assert.equal(t.errors[0].path, 'sd/System Volume Information');
+  assert.equal(t.errors[0].status, 400);
+  assert.equal(t.errors[1].path, 'sd/throws');
+  // 2 dirs (sd + sd/good) * 32 KB + root.txt (32 KB) + log.bin (64 KB) = 160 KB
+  assert.equal(t.alloc, 5 * 32768);
+  assert.ok(updates.length >= 2);
+  assert.match(updates[0], /counting… 100 B \(64\.0 KB allocated\) in 1 file/);
+  assert.match(sizeInfo(t, 'sd'), /48\.9 KB in 2 files and 1 subfolder · 160\.0 KB allocated on the SD card · skipped 2 folders \(bad path\)/);
+  const lines = formatSizeErrors(t.errors);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], 'sd/System Volume Information: bad path (HTTP 400, 28 chars)');
+  assert.equal(lines[1], 'sd/throws: network timeout (9 chars)');
+});
+
+test('Calculate size reports verbose root error without throwing', async () => {
+  const t = await folderSize(async () => ({ ok: false, error: 'bad path', status: 400, code: 'bad_request' }), 'sd/deep/broken');
+  assert.equal(t.rootFailed, true);
+  assert.equal(sizeInfo(t, 'sd/deep/broken'), 'Could not count: bad path');
+  assert.deepEqual(formatSizeErrors(t.errors), ['sd/deep/broken: bad path (HTTP 400, bad_request, 14 chars)']);
+});
+
+test('Calculate size stops cleanly when aborted via AbortSignal', async () => {
+  const ac = new AbortController();
+  const seen = [];
+  const t = await folderSize(async (p) => {
+    seen.push(p);
+    if (p === 'lua') return { ok: true, block: 4096, files: [{ name: 'a', dir: true }, { name: 'b', dir: true }] };
+    if (p === 'lua/a') {
+      ac.abort();
+      return { ok: true, block: 4096, files: [{ name: 'x.lua', size: 10, alloc: 0 }] };
+    }
+    return { ok: true, block: 4096, files: [] };
+  }, 'lua', () => {}, { signal: ac.signal });
+  assert.deepEqual(seen, ['lua', 'lua/a']);
+  assert.equal(t.files, 0);
 });

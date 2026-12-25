@@ -140,3 +140,26 @@ test('sdRows renders canonical ESP32 SPI status payload without CID', () => {
   assert.equal(rows.Bus, 'SPI 1-bit · 12.0 MHz');
   assert.match(rows.Space, /free of/);
 });
+
+test('sdRows shows pending bus switch and createWsFsBackend routes sdSetBus', async () => {
+  const rows = Object.fromEntries(sdRows({
+    state: 'ok',
+    mounted: true,
+    fs: 'fat32',
+    total: 31e9,
+    free: 30e9,
+    bus: { type: 'sdio', width: 4, clock_khz: 25000, configured: 'spi', modes: ['sdio', 'spi'], reboot_required: true },
+  }));
+  assert.equal(rows.Bus, 'SDIO 4-bit · 25.0 MHz (reboot -> SPI)');
+
+  const calls = [];
+  const be = createWsFsBackend({
+    async call(op, params) {
+      calls.push([op, params]);
+      return { ok: true, bus: params.bus, active: 'sdio', reboot_required: true };
+    },
+  }, { transport: 'ws' });
+  const r = await be.sdSetBus('spi', true);
+  assert.equal(r.ok, true);
+  assert.deepEqual(calls, [['sd.set_bus', { bus: 'spi', reboot: true }]]);
+});

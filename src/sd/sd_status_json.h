@@ -33,7 +33,9 @@ typedef struct {
     const char *error;      /* optional top-level error (emitted when non-empty) */
 
     struct {
-        const char *type;   /* "sdio", "spi", "-" */
+        const char *type;       /* "sdio", "spi", "-" */
+        const char *configured; /* saved bus mode when dual-bus build, else NULL */
+        bool        dual;       /* true when runtime SDIO/SPI switching is supported */
         uint8_t     width;
         uint32_t    clock_khz;
         bool        crc;

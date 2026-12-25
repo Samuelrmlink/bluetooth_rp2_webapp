@@ -86,9 +86,20 @@ config SD_SDIO_KHZ
     help
       Default Speed is 25 MHz. Identification always runs at 400 kHz.
 
+config SD_BUS_DUAL
+    bool "Also compile SPI fallback (selectable at runtime in Settings)"
+    depends on SD_BUS_SDIO
+    select SPI_BUS
+    default n
+    help
+      Compile both the 4-bit PIO SDIO driver and the 1-bit hardware SPI
+      driver into the firmware. Default is SDIO; switching to SPI in
+      Settings (saved to cfg/sd.json, applied on reboot) skips SDIO init
+      completely so its 2 PIO state machines and 4 DMA channels stay free.
+
 endif
 
-if SD_BUS_SPI
+if SD_BUS_SPI || SD_BUS_DUAL
 
 config SD_SPI_BUS
     int "SPI block (0 or 1)"

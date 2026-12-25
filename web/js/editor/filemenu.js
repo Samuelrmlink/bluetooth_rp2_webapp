@@ -137,34 +137,106 @@ export function dirInfo(children) {
 // list(path) -> { ok, files: [{name, dir, size, alloc}], block }.
 // alloc counts each folder's own metadata too: a LittleFS directory is a
 // pair of blocks, where inline files also live.
-export async function folderSize(list, path, onProgress = () => {}) {
-  const t = { files: 0, dirs: 0, bytes: 0, alloc: 0, block: 0 };
-  const walk = async (p) => {
-    const r = await list(p);
-    if (!r.ok) throw new Error(r.error || `could not list ${p}`);
-    t.block = r.block || t.block || 4096;
-    t.dirs++;
-    t.alloc += 2 * t.block;
-    for (const f of r.files) {
-      const child = p ? `${p}/${f.name}` : f.name;
-      if (f.dir) { await walk(child); continue; }
-      t.files++;
-      t.bytes += f.size || 0;
-      t.alloc += f.alloc ?? Math.ceil((f.size || 0) / t.block) * t.block;
-    }
-    onProgress({ ...t });
+export async function folderSize(list, path, onProgress = () => {}, { signal = null, block = 0 } = {}) {
+  const sd = onSd(path);
+  const t = {
+    files: 0, dirs: 0, bytes: 0, alloc: 0, block: block || 0,
+    allocEstimated: false, skipped: 0, rootFailed: false, errors: [],
   };
-  await walk(path);
-  t.dirs--;                         // the folder itself is not one of its subfolders
+  const visited = new Set();
+  const walk = async (p, isRoot = false) => {
+    if (signal?.aborted) return;
+    if (visited.has(p)) return;
+    visited.add(p);
+    let r;
+    try {
+      r = await list(p);
+    } catch (e) {
+      r = { ok: false, error: e?.message || String(e) };
+    }
+    if (signal?.aborted) return;
+    if (!r || !r.ok) {
+      const err = {
+        path: p,
+        error: r?.error || 'could not list',
+        status: r?.status || 0,
+        code: r?.code || '',
+        length: String(p || '').length,
+      };
+      t.errors.push(err);
+      if (isRoot) {
+        t.rootFailed = true;
+        onProgress({ ...t, errors: t.errors.slice() });
+        return;
+      }
+      t.skipped++;
+      onProgress({ ...t, errors: t.errors.slice() });
+      return;
+    }
+    const blk = r.block || t.block || 4096;
+    if (sd && !r.block && !t.block) t.allocEstimated = true;
+    t.block = blk;
+    t.dirs++;
+    // LittleFS directories take a pair of blocks; FAT/exFAT directories take 1 cluster.
+    t.alloc += sd ? blk : 2 * blk;
+    const subdirs = [];
+    for (const f of (r.files || [])) {
+      const child = p ? `${p}/${f.name}` : f.name;
+      if (f.dir) { subdirs.push(child); continue; }
+      t.files++;
+      const sz = f.size || 0;
+      t.bytes += sz;
+      if (f.alloc != null) {
+        t.alloc += f.alloc;
+      } else if (sz > 0) {
+        t.alloc += Math.ceil(sz / blk) * blk;
+      }
+    }
+    onProgress({ ...t, errors: t.errors.slice() });
+    for (const child of subdirs) {
+      if (signal?.aborted) return;
+      await walk(child, false);
+    }
+  };
+  await walk(path, true);
+  t.dirs = Math.max(0, t.dirs - 1); // the folder itself is not one of its subfolders
   return t;
 }
 
+export function formatSizeErrors(errors = []) {
+  return errors.map((e) => {
+    const meta = [];
+    if (e.status) meta.push(`HTTP ${e.status}`);
+    if (e.code) meta.push(e.code);
+    if (e.length != null) meta.push(`${e.length} chars`);
+    return `${e.path || '(root)'}: ${e.error || 'could not list'}${meta.length ? ` (${meta.join(', ')})` : ''}`;
+  });
+}
+
+export function sizeProgressInfo(t, path = '') {
+  const files = `${t.files} file${t.files === 1 ? '' : 's'}`;
+  const skip = t.skipped ? ` · ${t.skipped} error${t.skipped === 1 ? '' : 's'}` : '';
+  const est = t.allocEstimated ? '~' : '';
+  if (onSd(path)) {
+    return `counting… ${bytes(t.bytes)} (${est}${bytes(t.alloc)} allocated) in ${files}${skip}`;
+  }
+  return `counting… ${bytes(t.bytes)} (${bytes(t.alloc)} on flash) in ${files}${skip}`;
+}
+
 export function sizeInfo(t, path = '') {
+  if (t.rootFailed) {
+    return `Could not count: ${t.errors?.[0]?.error || 'could not list'}`;
+  }
+  const skip = t.skipped
+    ? ` · skipped ${t.skipped} folder${t.skipped === 1 ? '' : 's'}${t.errors?.[0]?.error ? ` (${t.errors[0].error})` : ''}`
+    : '';
   if (onSd(path)) {
     const sub = t.dirs ? ` and ${t.dirs} subfolder${t.dirs === 1 ? '' : 's'}` : '';
-    return `${bytes(t.bytes)} in ${t.files} file${t.files === 1 ? '' : 's'}${sub} on the SD card`;
+    const est = t.allocEstimated ? '~' : '';
+    const alloc = t.alloc > 0 ? ` · ${est}${bytes(t.alloc)} allocated` : '';
+    return `${bytes(t.bytes)} in ${t.files} file${t.files === 1 ? '' : 's'}${sub}${alloc} on the SD card${skip}`;
   }
   const sub = t.dirs ? ` and ${t.dirs} subfolder${t.dirs === 1 ? '' : 's'}` : '';
   return `${bytes(t.bytes)} in ${t.files} file${t.files === 1 ? '' : 's'}${sub} · ${bytes(t.alloc)} on flash, `
-    + `counting each folder's ${bytes(2 * (t.block || 4096))} of metadata`;
+    + `counting each folder's ${bytes(2 * (t.block || 4096))} of metadata${skip}`;
 }

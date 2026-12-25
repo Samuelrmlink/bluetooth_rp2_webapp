@@ -820,6 +820,15 @@ table.grid td.is-menu-cell { outline: 2px solid var(--orange); outline-offset: -
   background: var(--bg);
 }
 .s-menu .sm-info { font-size: 12px; margin: -2px 0 4px; max-width: 34ch; }
+.s-menu .sm-details { font-size: 11px; margin: 0 0 6px; max-width: 38ch; }
+.s-menu .sm-details summary { cursor: pointer; color: var(--orange); user-select: none; }
+.s-menu .sm-details-list {
+  margin: 4px 0 4px; padding: 4px 6px; max-height: 160px; overflow: auto;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+  font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.s-menu .sm-details-copy { font-size: 11px; padding: 2px 8px; }
 
 /* Restore archive (editor/restore.js) */
 .rs-body { display: flex; flex-direction: column; gap: 10px; padding: 4px 2px; min-width: 0; }

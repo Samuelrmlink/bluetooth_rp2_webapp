@@ -171,7 +171,7 @@ int sd_status_fmt_json(char *dst, size_t cap, const sd_status_info_t *st) {
 
     int n = snprintf(dst, cap,
                      "{\"ok\":true,\"present\":%s,\"mounted\":%s,\"state\":\"%s\",\"fs\":\"%s\","
-                     "\"total\":%llu,\"free\":%llu,\"bus\":{\"type\":\"%s\",\"width\":%u,\"clock_khz\":%lu,\"crc\":%s},",
+                     "\"total\":%llu,\"free\":%llu,\"bus\":{\"type\":\"%s\",\"width\":%u,\"clock_khz\":%lu,\"crc\":%s",
                      st->present ? "true" : "false",
                      st->mounted ? "true" : "false",
                      state, fs,
@@ -183,6 +183,18 @@ int sd_status_fmt_json(char *dst, size_t cap, const sd_status_info_t *st) {
     if (n < 0 || (size_t)n >= cap) { return -1; }
 
     int m;
+    if (st->bus.dual) {
+        const char *cfg = (st->bus.configured && st->bus.configured[0]) ? st->bus.configured : btype;
+        bool reboot_req = (strcmp(cfg, btype) != 0);
+        m = snprintf(dst + n, cap - (size_t)n,
+                     ",\"configured\":\"%s\",\"modes\":[\"sdio\",\"spi\"],\"reboot_required\":%s},",
+                     cfg, reboot_req ? "true" : "false");
+    } else {
+        m = snprintf(dst + n, cap - (size_t)n, "},");
+    }
+    if (m < 0 || (size_t)(n + m) >= cap) { return -1; }
+    n += m;
+
     if (st->mounted && st->has_geom) {
         m = snprintf(dst + n, cap - (size_t)n,
                      "\"geom\":{\"sector_bytes\":%lu,\"sectors_per_cluster\":%lu,\"cluster_bytes\":%lu,"

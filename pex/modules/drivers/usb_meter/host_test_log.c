@@ -591,10 +591,10 @@ static void test_live_batch_v2_zero_drop(void) {
 
     assert(cap.last_fmt == 2u);
     assert(cap.frames == 4u);
-    assert(cap.frame_pts[0] == 29u);
-    assert(cap.frame_pts[1] == 29u);
-    assert(cap.frame_pts[2] == 29u);
-    assert(cap.frame_pts[3] == 13u);
+    assert(cap.frame_pts[0] == 27u);
+    assert(cap.frame_pts[1] == 27u);
+    assert(cap.frame_pts[2] == 27u);
+    assert(cap.frame_pts[3] == 19u);
     assert(cap.total_pts == 100u);
     for (uint32_t i = 0; i < 100u; i++) {
         assert(cap.decoded[i].ts_us == 1000000ull + (uint64_t)i * 1000ull);
@@ -724,8 +724,8 @@ static void test_psram_alloc_and_burst_absorption(const char *root_dir) {
     snprintf(mlog_path, sizeof(mlog_path), "%s", st->mlog_path);
     snprintf(mpd_path, sizeof(mpd_path), "%s", st->mpd_path);
 
-    /* Burst 1000 samples (32 KiB) + 30 PD events (2.6 KiB) with ZERO meter_log_poll() -> 0 drops! */
-    for (uint32_t i = 0; i < 1000u; i++) {
+    /* Burst 1100 samples (>32 KiB) + 30 PD events (2.6 KiB) with ZERO meter_log_poll() -> 0 drops! */
+    for (uint32_t i = 0; i < 1100u; i++) {
         meter_sample_t smp;
         memset(&smp, 0, sizeof(smp));
         smp.ts_us = 1000000ull + (uint64_t)i * 1000ull;
@@ -746,18 +746,18 @@ static void test_psram_alloc_and_burst_absorption(const char *root_dir) {
     }
     assert(lg.sd_drops == 0u);
     assert(meter_log_has_urgent_write(&lg) == 1);
-    assert(st->ram_count == 1000u);
+    assert(st->ram_count == 1100u);
     assert(st->pd_count == 30u);
 
-    /* Close drains entire 64 KiB PSRAM buffer and frees all PSRAM blocks cleanly */
+    /* Close drains entire PSRAM buffer and frees all PSRAM blocks cleanly */
     meter_log_stream_close(&lg, 1u);
     for (int k = 0; k < 32; k++) { meter_log_poll(&lg); }
     assert(s_psram_frees == s_psram_allocs);
 
-    /* Verify all 1000 samples and 30 PD events landed cleanly on disk */
+    /* Verify all 1100 samples and 30 PD events landed cleanly on disk */
     meter_log_query_res_t qres;
     assert(meter_log_query_file_sync(&fs, mlog_path, 0, 0, 100, 0, &qres, NULL) == 0);
-    assert(qres.total_records == 1000u);
+    assert(qres.total_records == 1100u);
     meter_pd_query_res_t pdq;
     assert(meter_log_pd_query_file_sync(&fs, mpd_path, 0, 0, 16, 0, &pdq) == 0);
     assert(pdq.total_events == 30u);

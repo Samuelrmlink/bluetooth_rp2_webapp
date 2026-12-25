@@ -29,6 +29,23 @@ export function openCellMenu(app, { anchor, menuEl, title, info = '', items = []
   infoEl.textContent = info;
   infoEl.hidden = !info;
   m.appendChild(infoEl);
+  const detailsEl = document.createElement('details');
+  detailsEl.className = 'sm-details';
+  detailsEl.hidden = true;
+  const detailsSummary = document.createElement('summary');
+  const detailsList = document.createElement('pre');
+  detailsList.className = 'sm-details-list';
+  const detailsCopy = document.createElement('button');
+  detailsCopy.type = 'button';
+  detailsCopy.className = 'pane-btn sm-details-copy';
+  detailsCopy.textContent = 'Copy errors';
+  detailsCopy.addEventListener('click', (e) => {
+    e.stopPropagation();
+    copyWithToast(detailsList.textContent, 'Copied error details');
+  });
+  detailsEl.addEventListener('toggle', () => app.popover.reposition());
+  detailsEl.append(detailsSummary, detailsList, detailsCopy);
+  m.appendChild(detailsEl);
   const add = (label, fn, cls = '', keep = false) => {
     const b = document.createElement('button');
     b.type = 'button';
@@ -61,5 +78,18 @@ export function openCellMenu(app, { anchor, menuEl, title, info = '', items = []
   });
   return {
     setInfo: (text) => { infoEl.textContent = text; infoEl.hidden = !text; app.popover.reposition(); },
+    setInfoDetails: (opts) => {
+      const lines = opts?.lines || [];
+      if (!lines.length) {
+        detailsEl.hidden = true;
+        detailsEl.open = false;
+        detailsList.textContent = '';
+      } else {
+        detailsSummary.textContent = opts.summary || `Details (${lines.length})`;
+        detailsList.textContent = lines.join('\n');
+        detailsEl.hidden = false;
+      }
+      app.popover.reposition();
+    },
   };
 }
