@@ -37,9 +37,10 @@ Body `a1 01 21 · a2 <len> <type> <value> · fe 05 03 <epoch u32 LE>`: types 01 
 | Screen Timeout wheel | 0x0046 | u16 **seconds** | 20, 1800 — wheel 20s, 30s, 1, 5, 30 min | 0x0840 `d3` |
 | Screen Brightness Low/Mid/High | 0x004C | u8 | 1, 2, 3 | 0x0840 `d9` |
 | Temperature ℃/℉ | 0x0050 | u8 | 0 ℃, 1 ℉ | 0x0840 `dd` |
-| Car Charger Output Power Saving Mode | 0x0076 | u8 | 0, 1 | not seen yet (no 0x0840 between) |
-| Smart AC Output Mode | 0x0077 | u8 | 1, 0 | not seen yet |
-| Output Port Memory Switch | 0x0079 | u8 | 0, 1 | not seen yet |
+| UltraFast Charging switch | 0x005E | u8 | 1 on, 0 off (only enabled while AC charging) | 0x0402 & 0x0840 `e5` |
+| Car Charger Output Power Saving Mode | 0x0076 | u8 | 0 off, 1 on | 0x0402 & 0x0840 `f8` byte 0 (`1` off, `2` on) |
+| Smart AC Output Mode | 0x0077 | u8 | 0 off, 1 on | 0x0402 & 0x0840 `f8` byte 1 (`1` off, `2` on) |
+| Output Port Memory Switch | 0x0079 | u8 | 0 off, 1 on | 0x0402 & 0x0840 `f7` bit 0 (`0` off, `1` on) |
 | Wi‑Fi page open / closed | 0x0059 | u8 | 1 on entering, 0 on leaving | — |
 
 Corrections to older notes: 0x004C takes **1/2/3** from the app (AnkerControls.txt had 0x80 = dim,
@@ -52,8 +53,9 @@ will enter sleep mode and shut down after a set time". Car power saving — "bel
 hours, car charging automatically stops". Smart AC — "if no electrical appliances are plugged into the
 AC output port, the AC output will automatically turn off after 15 minutes". Output Port Memory — an
 output closed by the discharge limit "will automatically reopen when the battery level recovers to
-discharge limit + 10%". UltraFast Charging — "can only be turned on when charging" (greyed out here:
-no AC input, so its opcode was not captured; `e5` reads it).
+discharge limit + 10%". UltraFast Charging — "can only be turned on when charging" (captured on
+2026-12-24 using `anker_sim` simulating an AC-charging C1000: opcode **`0x005E`**, `a2` u8 `1` on /
+`0` off, read back on `e5` in both `0x0402` and `0x0840`).
 
 ## Telemetry tags this capture pinned down (0x0402 unless noted)
 | tag | was in A1761.lua | what it is |
@@ -63,7 +65,12 @@ no AC input, so its opcode was not captured; `e5` reads it).
 | `cc` | `car1_work_state` | **car output on** (0/1), the live mirror of `d8` |
 | `b5` | `unknown_b5` | the inverter's firmware version (115), reported only while AC is on |
 | `b0` | `total_output_power_w` | 1 / 2 / 3 with the light bar at Low / Mid / High, 2 in SOS, 0 off — fits a total-output W (nothing else was drawing) |
-| `bf` | `bms_state_major` | 1 while the light bar was on, 0 off (discharging vs idle) |
+| `bf` | `bms_state_major` | 0 idle, 1 discharging (while light bar on), **2 charging** (confirmed via `anker_sim`) |
+| `b2` | `ac_cable_plugged` | **1** plugged, 0 unplugged (confirmed via `anker_sim`; earlier Dart AOT note `==2` was Smi-tagged `1 << 1`) |
+| `bc` | `charge_source_state` | **2** AC in, 1 DC/solar in, 0 none (confirmed via `anker_sim`; earlier Dart AOT notes `2`/`4` were Smi-tagged `<< 1`) |
+| `e5` | `ultra_fast_charging` | **confirmed**: 1 on, 0 off (toggles the app's UltraFast Charging switch) |
+| `f7` | `memory_port_bits` | **confirmed** (2026-12-25 MITM): u32 LE bit 0 = Output Port Memory Switch (`0` off, `1` on), live in `0x0402` & `0x0840` |
+| `f8` | `capability_block` | **confirmed** (2026-12-25 MITM): byte 0 = Car Charger Power Saving (`1` off, `2` on); byte 1 = Smart AC Output Mode (`1` off, `2` on), live in `0x0402` & `0x0840` |
 | `bd` | `bms_temp_major_c` | °C: 22 = the app's 71 ℉ |
 
 Not offered by the app for this unit (so not captured): AC frequency (`da` reads 60), energy-saving

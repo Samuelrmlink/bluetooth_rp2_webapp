@@ -33,7 +33,7 @@ PEX_META_STR("description", "Autonomous PIO UART Espressif ROM SLIP flasher with
 /* ---- Constants ------------------------------------------------------------ */
 #define ESP_FL_DEFAULT_ROOT          "sd:/fw/c6"
 #define ESP_FL_DEFAULT_BAUD          921600u
-#define ESP_FL_DEFAULT_HEALTH_MS     20000u
+#define ESP_FL_DEFAULT_HEALTH_MS     45000u
 #define ESP_FL_HEALTH_SOAK_POLLS     3u
 #define ESP_FL_HEALTH_SOAK_MS        3000u
 #define ESP_FL_DEFAULT_BOOT_DELAY_MS 500u
@@ -133,6 +133,10 @@ typedef enum {
     OP_RB_STAT_UPD_BIN,
     OP_RB_STAT_UPD_Z,
     OP_RB_STAT_UPD_ZLIB,
+    OP_RB_RM_LFS_BIN,
+    OP_RB_RM_LFS_Z,
+    OP_RB_RM_LFS_ZLIB,
+    OP_RB_RM_LFS_DONE,
     OP_RB_FINALIZE,
 } op_step_t;
 
@@ -672,7 +676,8 @@ static void handle_flash_finished(void) {
             s_app.mgr_state = MGR_FAILED;
             str_copy(s_app.last_error, sizeof(s_app.last_error),
                      s_app.flash_err[0] ? s_app.flash_err : "rollback flash failed");
-            begin_save_state(OP_RB_FINALIZE);
+            /* Still quarantine bad update.bin (SD and LFS) so we never boot-loop. */
+            s_app.op = OP_RB_AFTER_FLASH;
             return;
         }
         /* Rollback flash + MD5 succeeded; move any bad update.bin -> failed.bin */
@@ -1386,8 +1391,8 @@ static int step_once(void) {
     case OP_FL_BEGIN_SEND:
         emit_progress(s_app.job_is_rollback ? "rollback" : "erase", 0u, 0u, s_app.img_size, 1);
         esp_slip_dec_reset(&s_app.slip_dec);
-        /* Erase timeout: generous for multi-MB flash */
-        s_app.deadline = now + 15000u;
+        /* Erase timeout: generous for multi-MB flash (ROM erases up-front) */
+        s_app.deadline = now + 30000u;
         {
             int flen;
             if (s_app.job_compressed) {
@@ -1491,12 +1496,34 @@ static int step_once(void) {
             return 1;
         }
         if (r < 0) {
+            uint32_t fb = next_fallback_baud(s_app.job_active_baud);
+            if (fb > 0u) {
+                pex_log(PEX_LOG_WARN, "esp_flasher: flash_data err=%u @ %u baud, retrying @ %u",
+                        (unsigned)resp.err, (unsigned)s_app.job_active_baud, (unsigned)fb);
+                close_fd(&s_app.img_fd);
+                s_app.job_try_baud = fb;
+                (void)active_uart()->set_baud(s_app.uart_ctx, 115200u);
+                s_app.job_active_baud = 115200u;
+                s_app.op = OP_FL_BOOT_ENTER_0;
+                return 1;
+            }
             char msg[64];
             pex_snprintf(msg, sizeof(msg), "flash_data rom error: %s", esp_slip_err_str(resp.err));
             flash_fail(msg);
             return 1;
         }
         if (time_reached(now, s_app.deadline)) {
+            uint32_t fb = next_fallback_baud(s_app.job_active_baud);
+            if (fb > 0u) {
+                pex_log(PEX_LOG_WARN, "esp_flasher: flash_data timeout @ %u baud, retrying @ %u",
+                        (unsigned)s_app.job_active_baud, (unsigned)fb);
+                close_fd(&s_app.img_fd);
+                s_app.job_try_baud = fb;
+                (void)active_uart()->set_baud(s_app.uart_ctx, 115200u);
+                s_app.job_active_baud = 115200u;
+                s_app.op = OP_FL_BOOT_ENTER_0;
+                return 1;
+            }
             flash_fail("flash_data timeout");
             return 1;
         }
@@ -1626,7 +1653,9 @@ static int step_once(void) {
         return 0;
 
     case OP_FL_DONE_CLOSE:
-        if (s_app.flash_ok && !time_reached(now, s_app.wait_until)) { return 0; }
+        /* Always wait out the 50 ms post-RESET strap settle so C6 finishes
+         * sampling BOOT=HIGH before pio_uart_close() releases GP23 pull-up. */
+        if (s_app.uart_open && !time_reached(now, s_app.wait_until)) { return 0; }
         close_fd(&s_app.img_fd);
         uart_close_safe();
         handle_flash_finished();
@@ -1716,8 +1745,8 @@ static int step_once(void) {
             c6_quiesce_set(0);
             s_app.mgr_state = MGR_FAILED;
             str_copy(s_app.last_error, sizeof(s_app.last_error), "prev.bin missing for rollback");
-            emit_event("failed", s_app.last_error);
-            begin_save_state(OP_IDLE);
+            /* Still quarantine/remove any staged SD or LFS update.bin so we never boot-loop. */
+            s_app.op = OP_RB_AFTER_FLASH;
             return 1;
         }
         {
@@ -1730,9 +1759,13 @@ static int step_once(void) {
                 .boot_pin  = s_app.def_boot,
                 .baud      = 115200u,
             };
+            /* Use a conservative baud rate on rollback (<= 460800, with automatic
+             * fallback to 115200) so a flaky high-baud link cannot fail rollback. */
+            uint32_t rb_baud = s_app.persisted_baud ? s_app.persisted_baud : s_app.def_baud;
+            if (rb_baud > 460800u) { rb_baud = 460800u; }
             begin_save_state(OP_FL_OPEN_UART);
             begin_flash_engine(prev_path, s_app.persisted_offset,
-                               s_app.persisted_baud ? s_app.persisted_baud : s_app.def_baud,
+                               rb_baud,
                                &uc, s_app.def_block_size, 1, 1, 1);
             s_app.op = OP_SAVE_STATE_OPEN;
         }
@@ -1752,7 +1785,7 @@ static int step_once(void) {
             char src[ESP_FL_MAX_PATH], dst[ESP_FL_MAX_PATH];
             build_path(src, sizeof(src), "update.bin");
             build_path(dst, sizeof(dst), "failed.bin");
-            begin_move_over(src, dst, OP_RB_FINALIZE);
+            begin_move_over(src, dst, OP_RB_RM_LFS_BIN);
             return 1;
         }
         {
@@ -1769,7 +1802,7 @@ static int step_once(void) {
             char src[ESP_FL_MAX_PATH], dst[ESP_FL_MAX_PATH];
             build_path(src, sizeof(src), "update.bin.z");
             build_path(dst, sizeof(dst), "failed.bin");
-            begin_move_over(src, dst, OP_RB_FINALIZE);
+            begin_move_over(src, dst, OP_RB_RM_LFS_BIN);
             return 1;
         }
         {
@@ -1786,20 +1819,43 @@ static int step_once(void) {
             char src[ESP_FL_MAX_PATH], dst[ESP_FL_MAX_PATH];
             build_path(src, sizeof(src), "update.bin.zlib");
             build_path(dst, sizeof(dst), "failed.bin");
-            begin_move_over(src, dst, OP_RB_FINALIZE);
+            begin_move_over(src, dst, OP_RB_RM_LFS_BIN);
             return 1;
         }
+        s_app.op = OP_RB_RM_LFS_BIN;
+        return 1;
+
+    case OP_RB_RM_LFS_BIN:
+        /* Always remove any LittleFS-staged C6 update (from BTGB bundle / ota.apply)
+         * so a bad co-processor image cannot re-trigger on the next boot. */
+        s_app.op = OP_RB_RM_LFS_Z;
+        fs_kick(pex_fs_remove("lfs:/fw/c6/update.bin", fs_cb, NULL));
+        return 1;
+
+    case OP_RB_RM_LFS_Z:
+        if (!fs_take_result(&rc)) { return 0; }
+        s_app.op = OP_RB_RM_LFS_ZLIB;
+        fs_kick(pex_fs_remove("lfs:/fw/c6/update.bin.z", fs_cb, NULL));
+        return 1;
+
+    case OP_RB_RM_LFS_ZLIB:
+        if (!fs_take_result(&rc)) { return 0; }
+        s_app.op = OP_RB_RM_LFS_DONE;
+        fs_kick(pex_fs_remove("lfs:/fw/c6/update.bin.zlib", fs_cb, NULL));
+        return 1;
+
+    case OP_RB_RM_LFS_DONE:
+        if (!fs_take_result(&rc)) { return 0; }
         s_app.op = OP_RB_FINALIZE;
         return 1;
 
     case OP_RB_FINALIZE:
         if (s_app.mgr_state == MGR_ROLLED_BACK) {
             emit_event("rolled_back", s_app.rb_reason);
-            begin_save_state(OP_IDLE);
         } else {
             emit_event("failed", s_app.last_error);
-            s_app.op = OP_IDLE;
         }
+        begin_save_state(OP_IDLE);
         return 1;
     }
 

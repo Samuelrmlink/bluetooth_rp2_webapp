@@ -16,6 +16,7 @@ const RULES = {
   'sect-uplinks': { modules: ['uplink'] },
   'sect-wireguard': { modules: ['wg'] },
   'sect-bluetooth': { modules: ['bt'], transports: ['le', 'classic', 'bnep'] },
+  'sect-anker': { modules: ['bt'] },
   'sect-sd': { modules: ['sd'] },
   'sect-crashlog': { modules: ['crashlog'] },
   'sect-firmware': { modules: ['ota'] },

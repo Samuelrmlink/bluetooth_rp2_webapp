@@ -9,7 +9,7 @@ import { SystemSection } from './system.js';
 export const CORE_SECTIONS = [UiSection, FirmwareSection, StartupSection, SystemSection];
 
 export const SECTION_ORDER = ['sect-ui', 'sect-name', 'sect-peers', 'sect-wifi', 'sect-nap', 'sect-ethernet', 'sect-uplinks',
-  'sect-wireguard', 'sect-bluetooth', 'sect-sd', 'sect-crashlog', 'sect-firmware', 'sect-startup', 'sect-system', 'sect-assets'];
+  'sect-wireguard', 'sect-bluetooth', 'sect-anker', 'sect-sd', 'sect-crashlog', 'sect-firmware', 'sect-startup', 'sect-system', 'sect-assets'];
 
 // Moves a section's element to its place among the ones already there.
 export function placeSection(el, order = SECTION_ORDER) {

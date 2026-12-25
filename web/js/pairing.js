@@ -27,6 +27,13 @@ export function promptFor(topic, ev) {
     return { kind: 'display', title: 'Passkey', number: six(ev.number),
              text: `Type this number into ${who}.` };
   }
+  if (topic === 'profile.anker.pair_prompt') {
+    const label = ev?.model ? `${ev.model} (${who})` : who;
+    const secs = Number(ev?.timeout_s) || 120;
+    return { kind: 'anker_button', title: 'Press pairing button', number: `${secs}s`,
+             timeout_s: secs,
+             text: `Press the IoT / Bluetooth button on ${label} to confirm local guest pairing.` };
+  }
   return null;
 }
 
@@ -73,11 +80,18 @@ export class PairingPrompt {
       const hint = ev?.reason === 3 ? ' — check Settings → Bluetooth Pairing method' : '';
       toast(`Pairing with ${ev?.addr || 'device'} failed (status ${ev?.status}, reason ${ev?.reason}${hint})`);
     });
+    bus.on('profile.anker.pair_prompt', (ev) => this.ask('profile.anker.pair_prompt', ev));
+    bus.on('profile.anker.pair_done', (ev) => {
+      if (this.addr && ev?.addr === this.addr) this.done();
+      if (ev?.paired) toast(`Anker local pairing confirmed for ${ev?.addr || 'device'}`);
+      else if (ev?.addr) toast(`Anker pairing window timed out for ${ev.addr}`);
+    });
   }
 
   ask(topic, ev) {
     const p = promptFor(topic, ev);
     if (!p) return;
+    this._clearTimer();
     this.addr = ev.addr;
     this.kind = p.kind;
     this.dlg._overlay.querySelector('.dlg-title').textContent = p.title;
@@ -87,17 +101,32 @@ export class PairingPrompt {
     num.textContent = p.number || '';
     this.q('.pair-input').hidden = p.kind !== 'input';
     this.q('.pair-yes').hidden = p.kind !== 'compare';
-    this.q('.pair-no').textContent = p.kind === 'compare' ? 'Reject' : p.kind === 'display' ? 'Cancel pairing' : 'Cancel';
+    this.q('.pair-no').textContent = p.kind === 'compare' ? 'Reject'
+      : p.kind === 'anker_button' ? 'Dismiss'
+      : p.kind === 'display' ? 'Cancel pairing' : 'Cancel';
     this.q('.pair-note').textContent = '';
     this.q('.pair-pin').value = '';
+    if (p.kind === 'anker_button' && p.timeout_s > 0) {
+      let rem = p.timeout_s;
+      this._timer = setInterval(() => {
+        rem = Math.max(0, rem - 1);
+        num.textContent = `${rem}s`;
+        if (rem <= 0) this._clearTimer();
+      }, 1000);
+    }
     this.dlg.open();
     // Focus inside it, so its keys (Enter, Esc) are its own.
     setTimeout(() => (p.kind === 'input' ? this.q('.pair-pin').focus() : this.dlg.focusPanel()), 0);
   }
 
+  _clearTimer() {
+    if (this._timer) { clearInterval(this._timer); this._timer = null; }
+  }
+
   async answer(how) {
     const device = this.addr;
     if (!device) return;
+    if (this.kind === 'anker_button') { this.done(); return; }
     try {
       if (how === 'passkey') {
         const v = this.q('.pair-pin').value.trim();
@@ -117,6 +146,7 @@ export class PairingPrompt {
   }
 
   done(note) {
+    this._clearTimer();
     this.addr = null;
     if (note) toast(note);
     this.closing = true;

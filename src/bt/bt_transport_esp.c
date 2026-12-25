@@ -75,11 +75,26 @@ static void (*s_pkt_handler)(uint8_t packet_type, uint8_t *packet, uint16_t size
 static uint8_t s_rx_buf[ESP_HCI_RX_BUF_SZ] __attribute__((aligned(4)));
 static uint8_t s_tx_buf[ESP_HCI_TX_MAX];
 
+#define ESP_HCI_CMD_TIMEOUT_MS    6000u
+#define ESP_HCI_RESET_SETTLE_MS   150u
+#define ESP_HCI_HALT_TIMEOUT_MS   2000u
+#define ESP_HCI_RESET_COOLDOWN_MS 15000u
+
 static bool     s_inited;
 static bool     s_opened;
 static bool     s_tx_wait;
 static bool     s_reinit_pending;
+static uint32_t s_reinit_after_ms;
+static uint32_t s_halt_start_ms;
 static uint32_t s_last_epoch;
+
+/* HCI command watchdog: detects lost Command Complete/Status across the SPI
+ * bridge so BTstack's num_cmd_packets can never remain wedged at 0. */
+static bool     s_cmd_pending;
+static uint16_t s_cmd_opcode;
+static uint32_t s_cmd_sent_ms;
+static uint32_t s_last_reset_ms;
+static uint32_t s_hci_resets;
 
 static btstack_tlv_flash_bank_t s_tlv_ctx;
 
@@ -90,12 +105,14 @@ static void esp_hci_init(const void *transport_config) {
 static int esp_hci_open(void) {
     s_opened = true;
     s_tx_wait = false;
+    s_cmd_pending = false;
     return 0;
 }
 
 static int esp_hci_close(void) {
     s_opened = false;
     s_tx_wait = false;
+    s_cmd_pending = false;
     return 0;
 }
 
@@ -123,6 +140,11 @@ static int esp_hci_send_packet(uint8_t packet_type, uint8_t *packet, int size) {
     if (!esp_c6_spi_send_ble(s_tx_buf, (uint16_t)(size + 1))) {
         s_tx_wait = true;
         return -1;
+    }
+    if (packet_type == HCI_COMMAND_DATA_PACKET && size >= 2) {
+        s_cmd_pending = true;
+        s_cmd_opcode  = (uint16_t)((uint16_t)packet[0] | ((uint16_t)packet[1] << 8));
+        s_cmd_sent_ms = hal_time_ms();
     }
     return 0;
 }
@@ -152,6 +174,12 @@ static void on_ble_rx(const uint8_t *hci, uint16_t len) {
 
     uint8_t pkt_type = hci[0];
     uint16_t payload_len = (uint16_t)(len - 1u);
+
+    /* Clear HCI command watchdog on Command Complete (0x0E) or Command Status (0x0F). */
+    if (pkt_type == HCI_EVENT_PACKET && payload_len >= 4u &&
+        (hci[1] == HCI_EVENT_COMMAND_COMPLETE || hci[1] == HCI_EVENT_COMMAND_STATUS)) {
+        s_cmd_pending = false;
+    }
 
     /* Track HCI_Reset Command Complete (opcode 0x0C03, status 0x00) for c6.health. */
     if (pkt_type == HCI_EVENT_PACKET && payload_len >= 6u &&
@@ -198,6 +226,27 @@ bool bt_transport_esp_init(void) {
     return true;
 }
 
+bool bt_transport_esp_request_reset(void) {
+    if (!s_inited || !esp_c6_spi_ready()) {
+        return false;
+    }
+    static const char cmd[] = "{\"op\":\"ble.reset\"}";
+    (void)esp_c6_spi_send_ctrl(cmd, (uint16_t)(sizeof(cmd) - 1u));
+    esp_c6_spi_set_hci_ok(false);
+    s_cmd_pending = false;
+    s_last_reset_ms = hal_time_ms();
+    s_hci_resets++;
+    s_reinit_after_ms = s_last_reset_ms + ESP_HCI_RESET_SETTLE_MS;
+    s_halt_start_ms = s_last_reset_ms;
+    if (s_opened || hci_get_state() != HCI_STATE_OFF) {
+        hci_power_control(HCI_POWER_OFF);
+    }
+    s_reinit_pending = true;
+    printf("bt: BLE-only HCI reset requested (reset #%lu, Wi-Fi preserved)\n",
+           (unsigned long)s_hci_resets);
+    return true;
+}
+
 void bt_transport_esp_poll(void) {
     if (!s_inited) { return; }
 
@@ -205,17 +254,46 @@ void bt_transport_esp_poll(void) {
      * (epoch advanced while BTstack was already open), cycle HCI power so
      * BTstack cleanly re-issues HCI_Reset and restores hci_ok=true. */
     if (esp_c6_spi_ready()) {
+        uint32_t now = hal_time_ms();
         uint32_t ep = esp_c6_spi_epoch();
         if (ep != s_last_epoch) {
             uint32_t prev = s_last_epoch;
             s_last_epoch = ep;
             if (prev > 0 && s_opened) {
                 printf("bt: C6 re-handshaked (epoch %lu), restarting HCI\n", (unsigned long)ep);
+                s_cmd_pending = false;
                 hci_power_control(HCI_POWER_OFF);
                 s_reinit_pending = true;
+                s_reinit_after_ms = now;
+                s_halt_start_ms = now;
             }
         }
-        if (s_reinit_pending && hci_get_state() == HCI_STATE_OFF) {
+        if (s_cmd_pending && s_opened && !s_reinit_pending &&
+            (uint32_t)(now - s_cmd_sent_ms) >= ESP_HCI_CMD_TIMEOUT_MS &&
+            (s_last_reset_ms == 0 || (uint32_t)(now - s_last_reset_ms) >= ESP_HCI_RESET_COOLDOWN_MS)) {
+            printf("bt: HCI cmd 0x%04x timed out (%lu ms, no C6 response) -- resetting BLE HCI\n",
+                   (unsigned)s_cmd_opcode, (unsigned long)(now - s_cmd_sent_ms));
+            (void)bt_transport_esp_request_reset();
+        }
+        if (s_reinit_pending && hci_get_state() != HCI_STATE_OFF &&
+            (uint32_t)(now - s_halt_start_ms) >= ESP_HCI_HALT_TIMEOUT_MS) {
+            /* If an HCI command was in flight when C6 quiesced, BTstack's
+             * num_cmd_packets can be 0, wedging HCI_STATE_HALTING forever.
+             * Inject a synthetic Command Complete (HCI_Reset) to restore
+             * command credit so halting finishes and HCI_POWER_ON runs. */
+            s_halt_start_ms = now;
+            if (s_pkt_handler) {
+                printf("bt: HCI_STATE_HALTING stalled -- restoring command credit\n");
+                static uint8_t cc_reset[6] = {
+                    HCI_EVENT_COMMAND_COMPLETE, 0x04u, 0x01u, 0x03u, 0x0Cu, 0x00u
+                };
+                uint8_t *dst = &s_rx_buf[ESP_HCI_PRE_ALIGNED];
+                memcpy(dst, cc_reset, sizeof cc_reset);
+                s_pkt_handler(HCI_EVENT_PACKET, dst, sizeof cc_reset);
+            }
+        }
+        if (s_reinit_pending && hci_get_state() == HCI_STATE_OFF &&
+            (int32_t)(now - s_reinit_after_ms) >= 0) {
             s_reinit_pending = false;
             hci_power_control(HCI_POWER_ON);
         }

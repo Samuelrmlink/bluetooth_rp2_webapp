@@ -31,4 +31,17 @@ config OTA_RP2040
       kept only after an explicit MCUmgr confirm. The other Pico W
       defconfigs leave this off and stay a single image at 0x10000000.
 
+config OTA_TBYB_REVERT_S
+    int "Auto-revert unconfirmed TBYB firmware after N seconds (0 = disabled)"
+    default 180
+    range 0 3600
+    depends on OTA || OTA_RP2040
+    help
+      Safety deadline for try-before-you-buy (TBYB) boots. If a newly booted
+      firmware runs the main loop (so the hardware watchdog keeps getting fed)
+      but Wi-Fi, C6 SPI, or WireGuard is broken and no operator confirms it
+      within this many seconds, the firmware discards any staged co-processor
+      update and reboots without buying so the bootloader automatically
+      reverts to the previous known-good slot.
+
 endmenu

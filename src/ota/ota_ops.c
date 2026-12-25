@@ -14,6 +14,10 @@
 #include "net/http.h"
 #include "net/ws_link.h"
 #include "ota/ota_slot.h"
+#if CONFIG_OTA
+#include "ota/ota_stream.h"
+#include "ota/ota_seq.h"
+#endif
 #include "ota/smp.h"
 
 bool img_mgmt_test_armed(void);
@@ -120,21 +124,34 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
     }
     int chk = other < 0 ? -1 : img_mgmt_slot_check(other);
     char *buf = api_scratch();
+#if CONFIG_OTA
+    char seq_j[320];
+    ota_seq_status_json(seq_j, sizeof seq_j);
+#endif
     snprintf(buf, api_scratch_size(),
              "{\"slot\":%d,\"active\":\"%c\",\"version\":\"%s\",\"other_version\":\"%s\","
              "\"boot_type\":%u,\"buy_pending\":%s,\"bought\":%s,\"test_armed\":%s,"
+             "\"tbyb_revert_in_s\":%ld,"
              "\"upload\":{\"active\":%s,\"off\":%lu,\"len\":%lu},"
              "\"other_image_check\":%d,\"other_matches_signed\":%s,"
              "\"other_file_sha256\":\"%s\",\"smp_port\":1337"
+#if CONFIG_OTA
+             ",\"seq\":%s"
+#endif
 #if CONFIG_RADIO_ESP_C6
              ",\"c6_ok\":%s"
 #endif
              "}",
              me, me < 0 ? '-' : "AB"[me], me == 1 ? vb : va, me == 1 ? va : vb,
              ota_boot_type(), ota_buy_pending() ? "true" : "false", ota_bought() ? "true" : "false",
-             img_mgmt_test_armed() ? "true" : "false", up ? "true" : "false",
+             img_mgmt_test_armed() ? "true" : "false",
+             (long)ota_tbyb_revert_remaining_s(),
+             up ? "true" : "false",
              (unsigned long)off, (unsigned long)len, chk,
              chk == 0 ? "true" : "false", other_sha
+#if CONFIG_OTA
+             , seq_j
+#endif
 #if CONFIG_RADIO_ESP_C6
              , esp_c6_spi_is_healthy() ? "true" : "false"
 #endif
@@ -142,10 +159,115 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
     api_reply_ok(reply, ctx, id, buf);
 }
 
+#if CONFIG_OTA
+static void op_ota_apply(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool arm = true, reboot = false;
+    (void)api_json_bool(params, "arm", &arm);
+    (void)api_json_bool(params, "reboot", &reboot);
+    char err[96] = "";
+    int rc;
+    char path[OTA_SEQ_PATH_MAX] = "";
+    if (params && strstr(params, "\"steps\"")) {
+        rc = ota_seq_start_json(params, arm, reboot, err, sizeof err);
+    } else if (api_json_str(params, "path", path, sizeof path) && path[0]) {
+        rc = ota_seq_start_path(path, arm, reboot, err, sizeof err);
+    } else {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"path\" (sd:/... or lfs:/...) or \"steps\"");
+        return;
+    }
+    if (rc != 0) {
+        api_reply_err(reply, ctx, id, rc == -16 ? "busy" : "ota_failed", err[0] ? err : "failed to start OTA");
+        return;
+    }
+    char out[320];
+    ota_seq_status_json(out, sizeof out);
+    api_reply_ok(reply, ctx, id, out);
+}
+
+static void op_ota_confirm(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool force = false;
+    if (params) (void)api_json_bool(params, "force", &force);
+#if CONFIG_RADIO_ESP_C6
+    if (!force && !esp_c6_spi_is_healthy()) {
+        api_reply_err(reply, ctx, id, "unhealthy",
+                      "C6 co-processor not healthy; pass force:true to confirm anyway");
+        return;
+    }
+#endif
+    int rc = img_mgmt_confirm_running();
+    if (rc != 0) {
+        api_reply_err(reply, ctx, id, "confirm_failed", "image confirmation failed");
+        return;
+    }
+    char out[128];
+    snprintf(out, sizeof out, "{\"confirmed\":true,\"coproc_pending\":%s}",
+             ota_seq_coproc_pending() ? "true" : "false");
+    api_reply_ok(reply, ctx, id, out);
+}
+
+static void op_ota_rollback(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool reboot = true;
+    if (params) (void)api_json_bool(params, "reboot", &reboot);
+    ota_seq_abort();
+    ota_seq_discard_pending();
+    if (ota_buy_pending()) {
+        img_mgmt_disarm();
+        if (reboot) smp_os_schedule_reboot(250u);
+        api_reply_ok(reply, ctx, id,
+                     reboot ? "{\"mode\":\"tbyb_revert\",\"rebooting\":true}"
+                            : "{\"mode\":\"tbyb_revert\",\"rebooting\":false}");
+        return;
+    }
+    int me = ota_slot_active();
+    int other = me < 0 ? -1 : (me ^ 1);
+    if (other < 0 || img_mgmt_slot_check(other) != 0) {
+        api_reply_err(reply, ctx, id, "no_image", "inactive slot has no valid signed image to roll back to");
+        return;
+    }
+    int rc = img_mgmt_arm_inactive();
+    if (rc != 0) {
+        api_reply_err(reply, ctx, id, "no_image", "failed to arm inactive slot for rollback");
+        return;
+    }
+    if (reboot) smp_os_schedule_reboot(250u);
+    api_reply_ok(reply, ctx, id,
+                 reboot ? "{\"mode\":\"slot_swap\",\"armed\":true,\"rebooting\":true}"
+                        : "{\"mode\":\"slot_swap\",\"armed\":true,\"rebooting\":false}");
+}
+
+static void op_ota_arm(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool reboot = false;
+    (void)api_json_bool(params, "reboot", &reboot);
+    int rc = img_mgmt_arm_inactive();
+    if (rc != 0) {
+        api_reply_err(reply, ctx, id, "no_image", "inactive slot has no valid image");
+        return;
+    }
+    if (reboot) smp_os_schedule_reboot(250u);
+    api_reply_ok(reply, ctx, id, reboot ? "{\"armed\":true,\"rebooting\":true}" : "{\"armed\":true,\"rebooting\":false}");
+}
+
+static void op_ota_abort(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    ota_seq_abort();
+    img_mgmt_stream_abort();
+    api_reply_ok(reply, ctx, id, "{\"aborted\":true}");
+}
+#endif
+
 static const op_def_t ota_ops[] = {
-    { "ota.status", op_ota_status },
-    { "smp.call",   op_smp_call },
+    { "ota.status",  op_ota_status },
+#if CONFIG_OTA
+    { "ota.apply",    op_ota_apply },
+    { "ota.confirm",  op_ota_confirm },
+    { "ota.rollback", op_ota_rollback },
+    { "ota.arm",      op_ota_arm },
+    { "ota.abort",    op_ota_abort },
+#endif
+    { "smp.call",    op_smp_call },
     { NULL, NULL }
 };
 
-const op_module_t op_module_ota = { .ns = "ota", .ops = ota_ops, .topics = NULL, .init = NULL };
+static const char *const ota_topics[] = { "ota.progress", NULL };
+
+const op_module_t op_module_ota = { .ns = "ota", .ops = ota_ops, .topics = ota_topics, .init = NULL };

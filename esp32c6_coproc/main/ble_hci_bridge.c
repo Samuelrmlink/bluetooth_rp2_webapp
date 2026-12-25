@@ -15,7 +15,8 @@
 
 static const char *TAG = "ble_hci";
 
-#define BLE_HCI_TX_QUEUE_DEPTH 20
+#define BLE_HCI_TX_QUEUE_DEPTH 24
+#define BLE_HCI_TX_CMD_RESERVE 4
 
 typedef struct {
     uint16_t len;
@@ -43,12 +44,32 @@ static void vhci_notify_send_available(void)
     }
 }
 
+static bool is_droppable_hci_rx(const uint8_t *data, uint16_t len)
+{
+    /* H4 Event (0x04), LE Meta Event (0x3E), subevent 0x02 (LE Advertising Report)
+     * or 0x0D (LE Extended Advertising Report). Safe to shed under SPI queue load
+     * so critical Command Complete / Command Status / Disconnection / ACL frames
+     * are never lost. */
+    if (len >= 4u && data[0] == 0x04u && data[1] == 0x3Eu) {
+        uint8_t sub = data[3];
+        if (sub == 0x02u || sub == 0x0Du) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int vhci_notify_host_recv(uint8_t *data, uint16_t len)
 {
     if (data == NULL || len == 0 || len > ESP_C6_MAX_PAYLOAD) {
         return 0;
     }
-    (void)spi_link_send(ESP_C6_CH_BLE_HCI, data, len);
+    if (is_droppable_hci_rx(data, len)) {
+        (void)spi_link_send_droppable(ESP_C6_CH_BLE_HCI, data, len);
+    } else if (spi_link_send(ESP_C6_CH_BLE_HCI, data, len) != ESP_OK) {
+        ESP_LOGW(TAG, "Dropped critical BLE HCI RX pkt (type=0x%02x evt=0x%02x len=%u)",
+                 data[0], len > 1u ? data[1] : 0u, (unsigned)len);
+    }
     return 0;
 }
 
@@ -159,6 +180,14 @@ esp_err_t ble_hci_bridge_rx_from_spi(const uint8_t *data, uint16_t len)
     if (data[0] != 0x01u && data[0] != 0x02u && data[0] != 0x05u) {
         ESP_LOGW(TAG, "Ignoring unexpected H4 packet type 0x%02x (len=%u)", data[0], (unsigned)len);
         return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Reserve BLE_HCI_TX_CMD_RESERVE slots exclusively for H4 CMD (0x01) so
+     * ACL TX bursts can never cause an HCI command to be dropped. */
+    if (data[0] != 0x01u &&
+        uxQueueSpacesAvailable(s_hci_tx_q) <= BLE_HCI_TX_CMD_RESERVE) {
+        ESP_LOGW(TAG, "BLE HCI TX queue low (cmd reserve), dropping type=0x%02x", data[0]);
+        return ESP_ERR_NO_MEM;
     }
 
     uint8_t *copy = (uint8_t *)malloc(len);

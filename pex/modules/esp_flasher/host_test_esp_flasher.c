@@ -1379,6 +1379,57 @@ static void test_boot_recovery_flashing_and_crash_loop_soak(void) {
     pex_main(NULL, PEX_APP_STOP, NULL);
 }
 
+/* ============================================================================
+ * Test 7: LFS-staged C6 Rollback Cleanup (No Boot Loop on Bad Bundle)
+ * ==========================================================================*/
+static void test_lfs_rollback_cleanup_no_boot_loop(void) {
+    printf("[Test 7] LFS-staged C6 rollback removes lfs:/fw/c6/update.bin (no boot loop)...\n");
+
+    mock_fs_reset();
+    bus_reset();
+    rom_reset();
+    memset(g_tasks, 0, sizeof(g_tasks));
+
+    uint8_t fw_v1[2048], fw_bad[2048];
+    fill_pattern(fw_v1, sizeof(fw_v1), 0x42u);
+    fill_pattern(fw_bad, sizeof(fw_bad), 0xEEu);
+    mock_fs_put("sd:/fw/c6/active.bin", fw_v1, sizeof(fw_v1));
+    mock_fs_put("lfs:/fw/c6/update.bin", fw_bad, sizeof(fw_bad));
+    g_c6_health_ok_after = -1; /* bad C6 never passes health */
+
+    esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":2500,\"auto_stop\":false}");
+    pump_ms(7000u);
+
+    check(memcmp(g_rom.flash, fw_v1, sizeof(fw_v1)) == 0,
+          "LFS bad C6 update rolled back to sd:/fw/c6/prev.bin");
+    check(mock_fs_get("lfs:/fw/c6/update.bin") == NULL,
+          "lfs:/fw/c6/update.bin removed after rollback (no boot loop)");
+    check(has_event("esp_flasher.event", "\"rolled_back\""),
+          "LFS rollback emitted rolled_back event");
+    pex_main(NULL, PEX_APP_STOP, NULL);
+
+    /* 7b. Even if prev.bin is missing, bad lfs:/fw/c6/update.bin is still removed */
+    mock_fs_reset();
+    bus_reset();
+    rom_reset();
+    memset(g_tasks, 0, sizeof(g_tasks));
+    mock_fs_put("lfs:/fw/c6/update.bin", fw_bad, sizeof(fw_bad));
+    g_c6_health_ok_after = -1;
+
+    esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":2000,\"auto_stop\":false}");
+    pump_ms(6000u);
+
+    check(mock_fs_get("lfs:/fw/c6/update.bin") == NULL,
+          "lfs:/fw/c6/update.bin removed even when prev.bin missing");
+    check(has_event("esp_flasher.event", "\"failed\""),
+          "missing prev.bin emitted failed event");
+    pex_main(NULL, PEX_APP_STOP, NULL);
+}
+
 int main(void) {
     test_unit_slip_md5_pio();
     test_happy_path_autonomous_update();
@@ -1386,6 +1437,7 @@ int main(void) {
     test_boot_recovery_testing_state();
     test_md5_mismatch_baud_fallback_defl_rpcs();
     test_boot_recovery_flashing_and_crash_loop_soak();
+    test_lfs_rollback_cleanup_no_boot_loop();
 
     printf("\n=== esp_flasher host tests: %d checks, %d failures ===\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

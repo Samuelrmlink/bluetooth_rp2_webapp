@@ -22,15 +22,69 @@ if(NOT PEX_DRIVER_TARGETS STREQUAL "m33")
     set(_drv_cflags CFLAGS -fno-jump-tables)
 endif()
 
+# Optional built-in codec/crypto fallback so anker.pex also runs on hosts built
+# without CONFIG_PROTO_ANKER (e.g. Fruit Jam), while still preferring host
+# PEX_GROUP_CODEC at runtime when present.
+get_filename_component(_drv_repo "${_d}/../../.." ABSOLUTE)
+if(NOT DEFINED PEX_ANKER_BUILTIN_CODEC)
+    set(PEX_ANKER_BUILTIN_CODEC ON)
+endif()
+set(_anker_extra_srcs)
+set(_anker_extra_incs)
+set(_anker_extra_cflags)
+if(PEX_ANKER_BUILTIN_CODEC)
+    if(NOT ANKER_DRIVER_UECC_DIR)
+        if(DEFINED ENV{PICO_SDK_PATH} AND EXISTS "$ENV{PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc/uECC.c")
+            set(ANKER_DRIVER_UECC_DIR "$ENV{PICO_SDK_PATH}/lib/btstack/3rd-party/micro-ecc")
+        else()
+            file(GLOB _uecc_cands "$ENV{HOME}/.pico-sdk/sdk/*/lib/btstack/3rd-party/micro-ecc")
+            if(_uecc_cands)
+                list(SORT _uecc_cands)
+                list(GET _uecc_cands -1 ANKER_DRIVER_UECC_DIR)
+            endif()
+        endif()
+    endif()
+    if(ANKER_DRIVER_UECC_DIR AND EXISTS "${ANKER_DRIVER_UECC_DIR}/uECC.c")
+        set(_anker_extra_srcs
+            ${_d}/anker_codec_fallback.c
+            ${_drv_repo}/src/codec/anker_frame.c
+            ${_drv_repo}/src/codec/anker_tlv.c
+            ${_drv_repo}/src/crypto/anker_crypto.c
+            ${_drv_repo}/src/crypto/ghash.c
+            ${_drv_repo}/src/crypto/sha256.c
+            ${_drv_repo}/third_party/tiny-AES-c/aes.c
+            ${ANKER_DRIVER_UECC_DIR}/uECC.c)
+        set(_anker_extra_incs
+            INCLUDES
+                ${_d}
+                ${_drv_repo}/src
+                ${_drv_repo}/third_party/tiny-AES-c
+                ${ANKER_DRIVER_UECC_DIR})
+        set(_anker_extra_cflags
+            -DANKER_BUILTIN_CODEC=1 -DCBC=1 -DECB=1 -DCTR=1 -DAES256=1 -DAES128=1)
+    endif()
+endif()
+
+set(_anker_cflags_arg)
+if(_drv_cflags OR _anker_extra_cflags)
+    set(_anker_cflags_arg CFLAGS)
+    if(_drv_cflags)
+        list(SUBLIST _drv_cflags 1 -1 _dc_only)
+        list(APPEND _anker_cflags_arg ${_dc_only})
+    endif()
+    list(APPEND _anker_cflags_arg ${_anker_extra_cflags})
+endif()
+
 pex_add_module(anker
-    SOURCES ${_d}/anker_app.c ${_d}/anker_adv.c ${_d}/anker_wire.c ${_d}/anker_models.c
+    SOURCES ${_d}/anker_app.c ${_d}/anker_adv.c ${_d}/anker_wire.c ${_d}/anker_models.c ${_anker_extra_srcs}
     TARGETS ${PEX_DRIVER_TARGETS}
     MODEL reloc
     KIND app
     LUA
     VERSION 1.1.0
     DESCRIPTION "Anker SOLIX / Prime driver"
-    ${_drv_cflags}
+    ${_anker_cflags_arg}
+    ${_anker_extra_incs}
     OUTPUT_DIR ${PEX_DRIVER_OUT})
 
 pex_add_module(pinecil

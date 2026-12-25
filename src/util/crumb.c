@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include "hardware/watchdog.h"
 
 uint32_t crumb_last, crumb_last_fault_pc;
 /* Weak: src/pex/pex_gw.c attributes a fault to a PEX module (pex/ is optional). */
@@ -65,6 +66,11 @@ void crumb_hardfault_c(uint32_t *frame, uint32_t exc_lr) {
     r->fault = 1;
     watchdog_hw->scratch[1] = frame[6] | 1u;
     if (crumb_fault_hook) { crumb_fault_hook(frame); }   /* PEX: which module, persisted */
+    /* Guarantee a watchdog reset even if something disabled the watchdog
+     * earlier in the boot (e.g., bootrom explicit_buy). Keep pause_on_debug
+     * true so an actively halted SWD session can still inspect state, while
+     * any running board recovers automatically within 200 ms. */
+    watchdog_enable(200, true);
     for (;;) { __asm volatile("nop"); }
 }
 

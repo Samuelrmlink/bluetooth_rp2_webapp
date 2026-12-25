@@ -123,24 +123,27 @@ export class ControlsWindow {
   }
 
   _applyExpired(expired) {
+    const full = this.dev.sample || {};
     for (const x of expired) {
       const hit = this.controls.find((k) => k.c.field === x.field);
       if (!hit) continue;
       hit.ctl.setPending(null);
-      hit.ctl.set(hit.c.display ? this.dev.sample?.[hit.c.display] : x.actual);
+      hit.ctl.set(hit.c.display ? full[hit.c.display] : x.actual, full);
       if (!same(x.actual, x.target)) hit.ctl.flash(`device kept ${x.actual ?? 'its value'}`);
     }
   }
 
   update(sample) {
+    const full = this.dev.sample || sample;
     const { confirmed, expired } = this.pending.observe(sample);
     for (const { c, ctl } of this.controls) {
       // `display`: the field shown, when it is not the one a write confirms
       // against (a timer shows the time left, and confirms the time set)
       const shown = c.display || c.field;
-      if (!(shown in sample)) continue;
+      const depHit = Array.isArray(c.deps) && c.deps.some((d) => d in sample);
+      if (!(shown in sample) && !(depHit && shown in full)) continue;
       if (this.pending.get(c.field)) continue;       // still waiting: keep showing the target
-      ctl.set(sample[shown]);
+      ctl.set(shown in sample ? sample[shown] : full[shown], full);
       if (confirmed.includes(c.field)) ctl.setPending(null);
     }
     this._applyExpired(expired);
@@ -154,7 +157,7 @@ export class ControlsWindow {
         const hit = this.controls.find((k) => k.c.field === field);
         if (!hit) continue;
         const shown = hit.c.display || hit.c.field;
-        if (shown in sample) hit.ctl.set(sample[shown]);
+        if (shown in sample) hit.ctl.set(sample[shown], sample);
         hit.ctl.setPending(null);
       }
       this._applyExpired(expired);

@@ -44,6 +44,7 @@ import socket
 import struct
 import sys
 import time
+import zlib
 from typing import Any, Callable, Optional
 
 import cbor2
@@ -58,6 +59,27 @@ BTGD_OP_LITERAL = 0x01
 BTGD_OP_COPY = 0x02
 BTGD_OP_PATCH = 0x03
 BTGD_BODY_SKIP = 4096
+
+BTGB_MAGIC = b"BTGB"
+BTGB_VERSION = 1
+BTGB_HDR_SIZE = 128
+BTGB_HDR_SIGNED_LEN = 64
+BTGB_ENTRY_SIZE = 96
+BTGB_MAX_ENTRIES = 8
+BTGB_BOARD_MAX = 16
+BTGB_PATH_MAX = 48
+BTGB_F_SIGNED = 0x01
+BTGB_KIND_HOST_FW = 1
+BTGB_KIND_COPROC_FW = 2
+BTGB_KIND_LFS_FILE = 3
+BTGB_EF_DELTA = 0x01
+BTGB_EF_ZLIB = 0x02
+BTGB_EF_OPTIONAL = 0x04
+BTGB_KIND_NAMES = {
+    BTGB_KIND_HOST_FW: "host_fw",
+    BTGB_KIND_COPROC_FW: "coproc_fw",
+    BTGB_KIND_LFS_FILE: "lfs_file",
+}
 
 MCUBOOT_MAGIC = 0x96F3B83D
 MCUBOOT_HDR_SIZE = 32
@@ -1428,8 +1450,11 @@ async def _smp_upload_image(tr: SMPTransport, payload: bytes, label: str,
 
 async def cmd_ota(args: argparse.Namespace) -> int:
     fw_path = pathlib.Path(args.firmware)
-    if args.raw_upload:
-        upload_bytes = fw_path.read_bytes()
+    raw_file_bytes = fw_path.read_bytes()
+    auto_bundle = is_btgb_image(raw_file_bytes)
+    has_c6_arg = bool(getattr(args, "c6", None) or getattr(args, "c6_build_dir", None))
+    if args.raw_upload or auto_bundle:
+        upload_bytes = raw_file_bytes
         signed_bytes = None
         target_ver = args.version or ""
     else:
@@ -1456,12 +1481,14 @@ async def cmd_ota(args: argparse.Namespace) -> int:
         # 2. Probe delta capability (Group 1, ID 7)
         delta_supported = False
         delta_info: Optional[dict[str, Any]] = None
-        if not args.raw_upload:
+        if not args.raw_upload and not auto_bundle:
             di = await tr.call(SMP_OP_READ, SMP_GROUP_IMAGE, 7, {})
             if not _smp_err(di) and int(di.get("proto", 0)) >= 1:
                 delta_supported = True
                 delta_info = di
-                print(f"Board supports BTGD delta v{di['proto']} (base len={di['len']}, "
+                b_str = f", bundle=v{di['bundle']}" if di.get("bundle") else ""
+                c_str = f", coproc={di['coproc']}" if di.get("coproc") else ""
+                print(f"Board supports BTGD delta v{di['proto']}{b_str}{c_str} (base len={di['len']}, "
                       f"body={di.get('body', False)}, sha={di['sha'].hex()[:12]}...)")
             else:
                 print("Board runs legacy firmware (no delta/MCUboot support) -> using legacy full upload")
@@ -1471,16 +1498,25 @@ async def cmd_ota(args: argparse.Namespace) -> int:
         expected_slot_hash: Optional[bytes] = None
         fallback_legacy: Optional[bytes] = signed_bytes
         flash_bytes: Optional[int] = None
+        bundle_has_host = True
 
-        if args.raw_upload:
+        if args.raw_upload or auto_bundle:
             assert upload_bytes is not None
-            mode_label = "raw-upload"
+            mode_label = "mcuboot+bundle" if auto_bundle else "raw-upload"
             inner_probe = upload_bytes
             if len(upload_bytes) >= 4 and struct.unpack_from("<I", upload_bytes, 0)[0] == MCUBOOT_MAGIC:
                 inner_probe, expected_slot_hash, _ = unwrap_mcuboot(upload_bytes)
             else:
                 expected_slot_hash = hashlib.sha256(upload_bytes).digest()
-            if inner_probe[:4] == BTGD_MAGIC:
+            if inner_probe[:4] == BTGB_MAGIC:
+                bhdr, bents = parse_btgb(inner_probe)
+                bundle_has_host = any(e["kind"] == BTGB_KIND_HOST_FW for e, _ in bents)
+                print(f"Uploading BTGB bundle ({bhdr['entry_count']} entries, board={bhdr['board'] or 'any'}, "
+                      f"host_fw={bundle_has_host})")
+                for e, _ in bents:
+                    if e["kind"] == BTGB_KIND_HOST_FW and e.get("uncomp_len"):
+                        flash_bytes = int(e["uncomp_len"])
+            elif inner_probe[:4] == BTGD_MAGIC:
                 flash_bytes = int(parse_btgd_header(inner_probe)["new_len"])
         elif delta_supported and delta_info is not None:
             assert signed_bytes is not None
@@ -1501,6 +1537,8 @@ async def cmd_ota(args: argparse.Namespace) -> int:
                     else:
                         print(f"No cached base matching {delta_info['sha'].hex()[:12]}... -> uploading full image")
 
+            host_payload = signed_bytes
+            host_is_delta = False
             if base_bytes is not None and not args.full:
                 t_diff = time.monotonic()
                 btgd = make_btgd(base_bytes, target_img, sig=target_sig,
@@ -1508,24 +1546,55 @@ async def cmd_ota(args: argparse.Namespace) -> int:
                                  base_body=base_body)
                 # Offline round-trip sanity check before touching the radio!
                 assert apply_btgd(base_bytes, btgd) == target_img
-                wrapped, tlv_sha = wrap_mcuboot(btgd, target_ver)
-                pct = 100.0 * len(wrapped) / len(signed_bytes)
-                print(f"Generated MCUboot+BTGD delta in {time.monotonic() - t_diff:.2f}s: "
-                      f"{len(wrapped):,} B vs {len(signed_bytes):,} B full ({pct:.2f}%)")
-                if len(wrapped) < len(signed_bytes):
-                    upload_bytes = wrapped
-                    expected_slot_hash = tlv_sha
-                    mode_label = "mcuboot+delta"
-                    flash_bytes = len(target_img)
+                if len(btgd) < len(signed_bytes):
+                    host_payload = btgd
+                    host_is_delta = True
+                    pct = 100.0 * len(btgd) / len(signed_bytes)
+                    print(f"Generated BTGD delta in {time.monotonic() - t_diff:.2f}s: "
+                          f"{len(btgd):,} B vs {len(signed_bytes):,} B full ({pct:.2f}%)")
                 else:
-                    print("Delta not smaller than full image -> uploading MCUboot+full")
+                    print("Delta not smaller than full image -> using full host image")
 
-            if upload_bytes is None:
-                wrapped, tlv_sha = wrap_mcuboot(signed_bytes, target_ver)
+            if has_c6_arg:
+                c6_raw = (merge_esp_c6_build_dir(pathlib.Path(args.c6_build_dir))
+                          if getattr(args, "c6_build_dir", None)
+                          else pathlib.Path(args.c6).read_bytes())
+                c6_z = zlib.compress(c6_raw, 9)
+                b_entries = [
+                    {
+                        "kind": BTGB_KIND_HOST_FW,
+                        "flags": BTGB_EF_DELTA if host_is_delta else 0,
+                        "payload": host_payload,
+                        "uncomp_len": len(target_img),
+                    },
+                    {
+                        "kind": BTGB_KIND_COPROC_FW,
+                        "flags": BTGB_EF_ZLIB,
+                        "payload": c6_z,
+                        "uncomp_len": len(c6_raw),
+                        "target_off": 0,
+                        "path": "fw/c6/update.bin.z",
+                    },
+                ]
+                btgb = make_btgb(b_entries, board=getattr(args, "board", "") or "")
+                wrapped, tlv_sha = wrap_mcuboot(btgb, target_ver)
                 upload_bytes = wrapped
                 expected_slot_hash = tlv_sha
-                mode_label = "mcuboot+full"
+                mode_label = "mcuboot+bundle+delta" if host_is_delta else "mcuboot+bundle"
+                flash_bytes = len(target_img)
+                fallback_legacy = None
+                print(f"Built MCUboot+BTGB bundle: host={len(host_payload):,} B + c6_zlib={len(c6_z):,} B "
+                      f"(raw {len(c6_raw):,} B) -> total {len(wrapped):,} B")
+            else:
+                wrapped, tlv_sha = wrap_mcuboot(host_payload, target_ver)
+                upload_bytes = wrapped
+                expected_slot_hash = tlv_sha
+                mode_label = "mcuboot+delta" if host_is_delta else "mcuboot+full"
+                if host_is_delta:
+                    flash_bytes = len(target_img)
         else:
+            if has_c6_arg:
+                raise RuntimeError("Board does not report BTGB bundle support; cannot bundle --c6")
             assert signed_bytes is not None
             upload_bytes = signed_bytes
             expected_slot_hash = hashlib.sha256(signed_bytes).digest()
@@ -1542,6 +1611,16 @@ async def cmd_ota(args: argparse.Namespace) -> int:
             ok, uerr = await _smp_upload_image(tr, upload_bytes, mode_label, reconnect_ble=args.ble)
         if not ok:
             raise RuntimeError(f"Upload failed: {uerr}")
+
+        if not bundle_has_host:
+            print("Bundle staged non-host payloads (e.g. co-processor update); no host slot to arm.")
+            if not args.no_reset:
+                print("Resetting board so esp_flasher applies staged co-processor update...")
+                try:
+                    await tr.call(SMP_OP_WRITE, SMP_GROUP_OS, 5, {})
+                except (ConnectionError, TimeoutError, RuntimeError):
+                    pass
+            return 0
 
         # 5. Verify inactive slot hash & arm for test
         st2 = await tr.call(SMP_OP_READ, SMP_GROUP_IMAGE, 0, {})
@@ -1893,6 +1972,309 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sign_sha256_digest(digest: bytes) -> bytes:
+    """Sign a 32-byte SHA-256 digest with the local OTA P-256 private key (raw r||s)."""
+    import subprocess
+    import tempfile
+    import ota_sign  # noqa: E402
+    assert len(digest) == 32
+    with tempfile.NamedTemporaryFile(suffix=".sha", delete=False) as tf:
+        tf.write(digest)
+        tname = tf.name
+    try:
+        der = subprocess.check_output([
+            "openssl", "pkeyutl", "-sign", "-inkey", ota_sign.KEY,
+            "-in", tname, "-pkeyopt", "digest:sha256",
+        ])
+    finally:
+        os.unlink(tname)
+    return ota_sign.der_to_raw(der)
+
+
+def merge_esp_c6_build_dir(build_dir: pathlib.Path) -> bytes:
+    """Merge bootloader (0x0), partition table (0x8000), and app (0x10000) into one flat image."""
+    flash_args = build_dir / "flash_args"
+    parts: list[tuple[int, bytes]] = []
+    if flash_args.exists():
+        for line in flash_args.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("-"):
+                continue
+            toks = line.split(None, 1)
+            if len(toks) == 2 and toks[0].lower().startswith("0x"):
+                off = int(toks[0], 16)
+                p = build_dir / toks[1].strip()
+                parts.append((off, p.read_bytes()))
+    if not parts:
+        for off, rel in (
+            (0x0, "bootloader/bootloader.bin"),
+            (0x8000, "partition_table/partition-table.bin"),
+            (0x10000, "btgw-c6-coproc.bin"),
+        ):
+            p = build_dir / rel
+            if not p.exists():
+                raise FileNotFoundError(f"Missing C6 image component: {p}")
+            parts.append((off, p.read_bytes()))
+    parts.sort(key=lambda x: x[0])
+    total = max(off + len(blob) for off, blob in parts)
+    merged = bytearray(b"\xff" * total)
+    for off, blob in parts:
+        merged[off : off + len(blob)] = blob
+    return bytes(merged)
+
+
+def make_btgb(
+    entries: list[dict[str, Any]],
+    board: str = "",
+    sign_fn: Optional[Callable[[bytes], bytes]] = None,
+) -> bytes:
+    """Build a signed BTGB v1 multi-image bundle.
+
+    Each entry dict contains:
+      kind: BTGB_KIND_HOST_FW | BTGB_KIND_COPROC_FW | BTGB_KIND_LFS_FILE
+      payload: bytes
+      flags: bitmask of BTGB_EF_* (default 0)
+      uncomp_len: int (default 0)
+      target_off: int (default 0)
+      path: str (default "")
+    """
+    if not (1 <= len(entries) <= BTGB_MAX_ENTRIES):
+        raise ValueError(f"BTGB entry_count must be 1..{BTGB_MAX_ENTRIES}")
+    board_b = board.encode("ascii")
+    if len(board_b) > BTGB_BOARD_MAX:
+        raise ValueError(f"board name too long (max {BTGB_BOARD_MAX} B)")
+    board_padded = board_b.ljust(BTGB_BOARD_MAX, b"\x00")
+    manifest_size = BTGB_HDR_SIZE + len(entries) * BTGB_ENTRY_SIZE
+
+    hdr_pre = bytearray(BTGB_HDR_SIGNED_LEN)
+    hdr_pre[0:4] = BTGB_MAGIC
+    hdr_pre[4] = BTGB_VERSION
+    hdr_pre[5] = BTGB_F_SIGNED
+    hdr_pre[6] = len(entries)
+    hdr_pre[7] = 0
+    struct.pack_into("<II", hdr_pre, 8, manifest_size, 0)
+    hdr_pre[16:32] = board_padded
+
+    entry_table = bytearray()
+    payload_buf = bytearray()
+    for ent in entries:
+        kind = int(ent["kind"])
+        eflags = int(ent.get("flags", 0))
+        payload = bytes(ent["payload"])
+        if not payload:
+            raise ValueError("BTGB entry payload cannot be empty")
+        uncomp_len = int(ent.get("uncomp_len", 0))
+        target_off = int(ent.get("target_off", 0))
+        path_b = str(ent.get("path", "")).encode("ascii")
+        if len(path_b) >= BTGB_PATH_MAX:
+            raise ValueError(f"BTGB entry path too long: {ent.get('path')!r}")
+        path_padded = path_b.ljust(BTGB_PATH_MAX, b"\x00")
+        psha = hashlib.sha256(payload).digest()
+
+        eb = bytearray(BTGB_ENTRY_SIZE)
+        struct.pack_into("<BBHIII", eb, 0, kind, eflags, 0, len(payload), uncomp_len, target_off)
+        eb[16:48] = psha
+        eb[48:96] = path_padded
+        entry_table.extend(eb)
+        payload_buf.extend(payload)
+
+    manifest_sha = hashlib.sha256(bytes(hdr_pre) + bytes(entry_table)).digest()
+    signer = sign_fn or _sign_sha256_digest
+    sig = signer(manifest_sha)
+    if len(sig) != SIG_LEN:
+        raise ValueError(f"BTGB signature must be {SIG_LEN} bytes")
+
+    return bytes(hdr_pre) + sig + bytes(entry_table) + bytes(payload_buf)
+
+
+def parse_btgb(data: bytes) -> tuple[dict[str, Any], list[tuple[dict[str, Any], bytes]]]:
+    """Parse and SHA-256 verify a raw BTGB v1 bundle."""
+    if len(data) < BTGB_HDR_SIZE or data[0:4] != BTGB_MAGIC:
+        raise ValueError("Not a BTGB bundle")
+    ver, flags, count, rsv = data[4], data[5], data[6], data[7]
+    if ver != BTGB_VERSION:
+        raise ValueError(f"Unsupported BTGB version {ver}")
+    if rsv != 0 or not (1 <= count <= BTGB_MAX_ENTRIES):
+        raise ValueError("Invalid BTGB header")
+    manifest_size, bundle_flags = struct.unpack_from("<II", data, 8)
+    expect_msz = BTGB_HDR_SIZE + count * BTGB_ENTRY_SIZE
+    if manifest_size != expect_msz or len(data) < manifest_size:
+        raise ValueError("Invalid BTGB manifest size")
+    board = data[16:32].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    sig = data[64:128]
+    entry_bytes = data[BTGB_HDR_SIZE:manifest_size]
+    manifest_sha = hashlib.sha256(data[0:BTGB_HDR_SIGNED_LEN] + entry_bytes).digest()
+
+    pos = manifest_size
+    parsed: list[tuple[dict[str, Any], bytes]] = []
+    for i in range(count):
+        eb = entry_bytes[i * BTGB_ENTRY_SIZE : (i + 1) * BTGB_ENTRY_SIZE]
+        kind, eflags, ersv, plen, ulen, toff = struct.unpack_from("<BBHIII", eb, 0)
+        if ersv != 0 or plen == 0 or pos + plen > len(data):
+            raise ValueError(f"Invalid BTGB entry {i}")
+        psha = eb[16:48]
+        epath = eb[48:96].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        payload = data[pos : pos + plen]
+        pos += plen
+        if hashlib.sha256(payload).digest() != psha:
+            raise ValueError(f"BTGB entry {i} SHA-256 mismatch")
+        parsed.append(({
+            "kind": kind,
+            "kind_name": BTGB_KIND_NAMES.get(kind, f"unknown({kind})"),
+            "flags": eflags,
+            "payload_len": plen,
+            "uncomp_len": ulen,
+            "target_off": toff,
+            "sha256": psha,
+            "path": epath,
+        }, payload))
+    if pos != len(data):
+        raise ValueError(f"BTGB trailing bytes: {len(data) - pos}")
+    header = {
+        "version": ver,
+        "flags": flags,
+        "entry_count": count,
+        "manifest_size": manifest_size,
+        "bundle_flags": bundle_flags,
+        "board": board,
+        "sig": sig,
+        "manifest_sha256": manifest_sha,
+    }
+    return header, parsed
+
+
+def is_btgb_image(data: bytes) -> bool:
+    """Return True if data is a raw BTGB bundle or MCUboot-wrapped BTGB bundle."""
+    if len(data) >= 4 and data[:4] == BTGB_MAGIC:
+        return True
+    if len(data) >= MCUBOOT_HDR_SIZE + 4 and struct.unpack_from("<I", data, 0)[0] == MCUBOOT_MAGIC:
+        hdr_size = struct.unpack_from("<H", data, 8)[0]
+        if hdr_size >= MCUBOOT_HDR_SIZE and len(data) >= hdr_size + 4:
+            return data[hdr_size : hdr_size + 4] == BTGB_MAGIC
+    return False
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    if args.inspect:
+        raw = pathlib.Path(args.inspect).read_bytes()
+        if len(raw) >= 4 and struct.unpack_from("<I", raw, 0)[0] == MCUBOOT_MAGIC:
+            inner, tlv_sha, ver = unwrap_mcuboot(raw)
+            print(f"MCUboot v{ver[0]}.{ver[1]}.{ver[2]} envelope ({len(raw):,} B, tlv_sha={tlv_sha.hex()})")
+        else:
+            inner = raw
+            print(f"Raw BTGB bundle ({len(raw):,} B)")
+        hdr, ents = parse_btgb(inner)
+        print(f"  board={hdr['board'] or 'any'} entries={hdr['entry_count']} "
+              f"signed={bool(hdr['flags'] & BTGB_F_SIGNED)} manifest_sha={hdr['manifest_sha256'].hex()[:16]}...")
+        for i, (e, _) in enumerate(ents):
+            fl = []
+            if e["flags"] & BTGB_EF_DELTA: fl.append("delta")
+            if e["flags"] & BTGB_EF_ZLIB: fl.append("zlib")
+            if e["flags"] & BTGB_EF_OPTIONAL: fl.append("optional")
+            fl_s = f" [{','.join(fl)}]" if fl else ""
+            extra = f" uncomp={e['uncomp_len']:,}" if e["uncomp_len"] else ""
+            if e["target_off"]:
+                extra += f" off=0x{e['target_off']:x}"
+            if e["path"]:
+                extra += f" path={e['path']}"
+            print(f"  [{i}] {e['kind_name']}{fl_s}: {e['payload_len']:,} B{extra} sha={e['sha256'].hex()[:16]}...")
+        return 0
+
+    if not args.out:
+        raise SystemExit("bundle requires -o/--out (or --inspect <file>)")
+
+    entries: list[dict[str, Any]] = []
+    det_ver: Optional[str] = None
+
+    if args.host:
+        signed_new, h_ver = _load_or_sign_firmware(pathlib.Path(args.host))
+        det_ver = det_ver or h_ver
+        cache_release(signed_new, version=args.version or h_ver or "0.0.0", label=pathlib.Path(args.host).name)
+        if args.host_base:
+            base_raw = pathlib.Path(args.host_base).read_bytes()
+            base_img = base_raw[:-SIG_LEN] if (len(base_raw) > SIG_LEN and (looks_like_signed_release(base_raw) or args.host_base.endswith(".smp.bin"))) else base_raw
+            new_img = signed_new[:-SIG_LEN]
+            sig = signed_new[-SIG_LEN:]
+            btgd = make_btgd(base_img, new_img, sig=sig,
+                             new_file_sha256=hashlib.sha256(signed_new).digest(),
+                             base_body=not args.no_rp2350_body)
+            assert apply_btgd(base_img, btgd) == new_img
+            entries.append({
+                "kind": BTGB_KIND_HOST_FW,
+                "flags": BTGB_EF_DELTA,
+                "payload": btgd,
+                "uncomp_len": len(new_img),
+            })
+        else:
+            entries.append({
+                "kind": BTGB_KIND_HOST_FW,
+                "flags": 0,
+                "payload": signed_new,
+                "uncomp_len": len(signed_new) - SIG_LEN,
+            })
+
+    c6_raw: Optional[bytes] = None
+    if args.c6_build_dir:
+        c6_raw = merge_esp_c6_build_dir(pathlib.Path(args.c6_build_dir))
+    elif args.c6:
+        c6_raw = pathlib.Path(args.c6).read_bytes()
+
+    if c6_raw is not None:
+        eflags = BTGB_EF_OPTIONAL if args.c6_optional else 0
+        if args.no_compress:
+            c6_payload = c6_raw
+            c6_path = args.c6_path or "fw/c6/update.bin"
+        else:
+            c6_payload = zlib.compress(c6_raw, 9)
+            eflags |= BTGB_EF_ZLIB
+            c6_path = args.c6_path or "fw/c6/update.bin.z"
+        entries.append({
+            "kind": BTGB_KIND_COPROC_FW,
+            "flags": eflags,
+            "payload": c6_payload,
+            "uncomp_len": len(c6_raw),
+            "target_off": int(args.c6_offset, 0),
+            "path": c6_path,
+        })
+
+    for spec in (args.file or []):
+        if ":" not in spec:
+            raise SystemExit(f"--file must be LOCAL:REMOTE, got {spec!r}")
+        local_s, remote_s = spec.split(":", 1)
+        data = pathlib.Path(local_s).read_bytes()
+        entries.append({
+            "kind": BTGB_KIND_LFS_FILE,
+            "flags": 0,
+            "payload": data,
+            "path": remote_s.lstrip("/"),
+        })
+
+    if not entries:
+        raise SystemExit("bundle requires at least one component (--host, --c6, --c6-build-dir, or --file)")
+
+    ver = args.version or det_ver or "0.0.0"
+    btgb = make_btgb(entries, board=args.board or "")
+    # Verify offline before writing!
+    parse_btgb(btgb)
+
+    if args.no_mcuboot:
+        out_bytes = btgb
+        extra = f"raw BTGB ({len(entries)} entries)"
+    else:
+        out_bytes, tlv_sha = wrap_mcuboot(btgb, ver)
+        extra = f"MCUboot+BTGB v{ver} ({len(entries)} entries), tlv_sha={tlv_sha.hex()[:16]}..."
+
+    out_path = pathlib.Path(args.out)
+    out_path.write_bytes(out_bytes)
+    print(f"{out_path}: {len(out_bytes):,} B [{extra}]")
+    for i, e in enumerate(entries):
+        kname = BTGB_KIND_NAMES.get(e["kind"], str(e["kind"]))
+        print(f"  [{i}] {kname}: {len(e['payload']):,} B"
+              + (f" (uncomp {e['uncomp_len']:,} B)" if e.get("uncomp_len") else "")
+              + (f" -> {e['path']}" if e.get("path") else ""))
+    return 0
+
+
 def cmd_cache_add(args: argparse.Namespace) -> int:
     p = pathlib.Path(args.path)
     if args.file:
@@ -1999,7 +2381,36 @@ def self_check() -> int:
     assert extract_firmware_version(_mk_brv2((2 << 8) | 0, 4040)) == "2.0.4040"
     assert extract_firmware_version(_mk_brv2(1, 399)) == "1.399.0"
 
-    print(f"ota_delta.py self-check ok (32 KB diff = {len(d1)} B, rp2350 diff = {len(d3)} B, serial crc16=0x31c3, ver=ok)")
+    # 7. Multi-image BTGB bundle (host delta + zlib coproc + lfs file) inside MCUboot envelope
+    c6_fake = b"ESP32C6_FAKE_IMG" * 200
+    c6_z = zlib.compress(c6_fake, 9)
+    lfs_fake = b'{"bundle_test":true}\n'
+    btgb = make_btgb([
+        {"kind": BTGB_KIND_HOST_FW, "flags": BTGB_EF_DELTA, "payload": d3, "uncomp_len": len(rp_target)},
+        {"kind": BTGB_KIND_COPROC_FW, "flags": BTGB_EF_ZLIB, "payload": c6_z, "uncomp_len": len(c6_fake),
+         "target_off": 0, "path": "fw/c6/update.bin.z"},
+        {"kind": BTGB_KIND_LFS_FILE, "flags": 0, "payload": lfs_fake, "path": "cfg/bundle_test.json"},
+    ], board="fruit_jam", sign_fn=lambda d: bytes((b ^ 0x5A) for b in (d + d)))
+    b_env, b_sha = wrap_mcuboot(btgb, "2.0.4201")
+    assert is_btgb_image(btgb) and is_btgb_image(b_env)
+    b_inner, b_sha2, b_ver = unwrap_mcuboot(b_env)
+    assert b_sha == b_sha2 and b_ver[:3] == (2, 0, 4201)
+    bhdr, bents = parse_btgb(b_inner)
+    assert bhdr["board"] == "fruit_jam" and bhdr["entry_count"] == 3
+    assert bents[0][0]["kind"] == BTGB_KIND_HOST_FW and bents[0][1] == d3
+    assert bents[1][0]["kind"] == BTGB_KIND_COPROC_FW and zlib.decompress(bents[1][1]) == c6_fake
+    assert bents[2][0]["kind"] == BTGB_KIND_LFS_FILE and bents[2][1] == lfs_fake
+    # Tamper detection
+    bad_btgb = bytearray(btgb)
+    bad_btgb[-1] ^= 0x01
+    try:
+        parse_btgb(bytes(bad_btgb))
+        raise AssertionError("parse_btgb should reject corrupted payload")
+    except ValueError:
+        pass
+
+    print(f"ota_delta.py self-check ok (32 KB diff = {len(d1)} B, rp2350 diff = {len(d3)} B, "
+          f"bundle = {len(b_env)} B, serial crc16=0x31c3, ver=ok)")
     return 0
 
 
@@ -2019,6 +2430,9 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--serial", help="USB CDC-ACM / UART serial device (e.g. /dev/ttyACM0)")
     po.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
     po.add_argument("--base", help="Explicit base firmware file (default: lookup in local cache)")
+    po.add_argument("--c6", help="Bundle a merged ESP32-C6 co-processor image alongside the host firmware")
+    po.add_argument("--c6-build-dir", help="Merge & bundle an ESP32-C6 co-processor build dir alongside host firmware")
+    po.add_argument("--board", help="Optional BTGB board filter when bundling (e.g. fruit_jam)")
     po.add_argument("--version", help="Override MCUboot header version string")
     po.add_argument("--full", action="store_true", help="Force full image upload instead of delta")
     po.add_argument("--raw-upload", action="store_true", help="Upload file bytes verbatim without wrapping/diffing")
@@ -2085,6 +2499,24 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("delta")
     pa.add_argument("-o", "--out", required=True)
 
+    # bundle
+    pb = sub.add_parser("bundle", help="Pack or inspect an MCUmgr-deployable multi-image BTGB bundle (RP2350 + ESP32-C6 + files)")
+    pb.add_argument("--host", help="Host MCU firmware (.bin or signed .smp.bin)")
+    pb.add_argument("--host-base", help="Optional base host firmware to embed a BTGD delta instead of full image")
+    pb.add_argument("--no-rp2350-body", action="store_true", help="Do not use RP2350 base_body=True for --host-base delta")
+    pb.add_argument("--c6", help="Pre-merged ESP32-C6 co-processor firmware image (.bin)")
+    pb.add_argument("--c6-build-dir", help="ESP32-C6 co-processor build directory (auto-merges 0x0 + 0x8000 + 0x10000)")
+    pb.add_argument("--c6-offset", default="0", help="Co-processor flash offset metadata (default: 0)")
+    pb.add_argument("--c6-path", help="Override LittleFS staging path for C6 image (default: fw/c6/update.bin[.z])")
+    pb.add_argument("--c6-optional", action="store_true", help="Mark C6 image optional (skipped on boards without C6)")
+    pb.add_argument("--no-compress", action="store_true", help="Store C6 image uncompressed instead of zlib (.z)")
+    pb.add_argument("--file", action="append", help="Embed a LittleFS file (LOCAL:REMOTE, repeatable)")
+    pb.add_argument("--board", help="Optional board filter in BTGB header (e.g. fruit_jam)")
+    pb.add_argument("--version", help="Override MCUboot outer envelope version string")
+    pb.add_argument("--no-mcuboot", action="store_true", help="Emit raw BTGB without MCUboot outer envelope")
+    pb.add_argument("--inspect", help="Inspect and verify an existing BTGB or MCUboot+BTGB bundle file")
+    pb.add_argument("-o", "--out", help="Output bundle file path")
+
     # cache-add
     pc = sub.add_parser("cache-add", help="Add a firmware release or file to the local delta cache")
     pc.add_argument("path")
@@ -2112,6 +2544,8 @@ def main() -> int:
         return cmd_wrap(args)
     if args.cmd == "apply":
         return cmd_apply(args)
+    if args.cmd == "bundle":
+        return cmd_bundle(args)
     if args.cmd == "cache-add":
         return cmd_cache_add(args)
     parser.print_help()

@@ -66,7 +66,14 @@ static bool dequeue_tx_item(spi_tx_item_t *out)
     return false;
 }
 
-esp_err_t spi_link_send(uint8_t channel, const void *payload, uint16_t len)
+/* Reserve headroom in s_tx_hi_q so bursts of droppable BLE Advertising Reports
+ * can never starve CTRL JSON or critical HCI events (Command Complete/Status,
+ * Disconnection Complete, ACL). Losing a single Command Complete permanently
+ * stalls BTstack's num_cmd_packets credit on the RP2350 host. */
+#define SPI_TX_HI_RESERVE ((CONFIG_COPROC_TX_HI_QUEUE_LEN >= 16) ? 8u : (CONFIG_COPROC_TX_HI_QUEUE_LEN / 2u))
+
+static esp_err_t spi_link_send_internal(uint8_t channel, const void *payload,
+                                        uint16_t len, bool droppable)
 {
     if (!s_tx_hi_q || !s_tx_lo_q) {
         return ESP_ERR_INVALID_STATE;
@@ -75,12 +82,28 @@ esp_err_t spi_link_send(uint8_t channel, const void *payload, uint16_t len)
         return ESP_ERR_INVALID_ARG;
     }
 
+    QueueHandle_t q = (channel == ESP_C6_CH_CTRL || channel == ESP_C6_CH_BLE_HCI)
+                          ? s_tx_hi_q
+                          : s_tx_lo_q;
+
+    if (droppable && q == s_tx_hi_q &&
+        uxQueueSpacesAvailable(s_tx_hi_q) <= SPI_TX_HI_RESERVE) {
+        portENTER_CRITICAL(&s_mux);
+        s_stats.adv_drops++;
+        portEXIT_CRITICAL(&s_mux);
+        return ESP_ERR_NO_MEM;
+    }
+
     uint8_t *copy = NULL;
     if (len > 0) {
         copy = (uint8_t *)malloc(len);
         if (!copy) {
             portENTER_CRITICAL(&s_mux);
-            s_stats.drops++;
+            if (droppable) {
+                s_stats.adv_drops++;
+            } else {
+                s_stats.drops++;
+            }
             portEXIT_CRITICAL(&s_mux);
             return ESP_ERR_NO_MEM;
         }
@@ -93,20 +116,30 @@ esp_err_t spi_link_send(uint8_t channel, const void *payload, uint16_t len)
         .data = copy,
     };
 
-    QueueHandle_t q = (channel == ESP_C6_CH_CTRL || channel == ESP_C6_CH_BLE_HCI)
-                          ? s_tx_hi_q
-                          : s_tx_lo_q;
-
     if (xQueueSend(q, &item, 0) != pdTRUE) {
         free(copy);
         portENTER_CRITICAL(&s_mux);
-        s_stats.drops++;
+        if (droppable) {
+            s_stats.adv_drops++;
+        } else {
+            s_stats.drops++;
+        }
         portEXIT_CRITICAL(&s_mux);
         return ESP_ERR_NO_MEM;
     }
 
     irq_set_high();
     return ESP_OK;
+}
+
+esp_err_t spi_link_send(uint8_t channel, const void *payload, uint16_t len)
+{
+    return spi_link_send_internal(channel, payload, len, false);
+}
+
+esp_err_t spi_link_send_droppable(uint8_t channel, const void *payload, uint16_t len)
+{
+    return spi_link_send_internal(channel, payload, len, true);
 }
 
 void spi_link_get_stats(spi_link_stats_t *out)

@@ -103,7 +103,8 @@
       "files": ["js/devices/*.js"]
     },
     "dev-anker": { "title": "Anker devices", "needs": { "modules": ["bt"] }, "requires": ["devices"],
-                   "files": ["js/devices/anker-pps/*", "js/devices/anker-scp/*"] },
+                   "files": ["js/devices/anker-pps/*", "js/devices/anker-scp/*", "js/settings/anker.js"],
+                   "sections": [{ "id": "sect-anker", "module": "js/settings/anker.js", "export": "AnkerSection" }] },
     "dev-pinecil": { "title": "Pinecil", "needs": { "modules": ["bt"] }, "requires": ["devices"],
                      "files": ["js/devices/pinecil/*"] },
     "dev-ws2812": { "title": "WS2812", "needs": { "modules": ["io"] }, "kconfig": ["CONFIG_IO_PINS"], "requires": ["devices"],

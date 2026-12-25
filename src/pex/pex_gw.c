@@ -12,6 +12,9 @@
 #include "fs/fs.h"
 #include "pico/stdlib.h"
 #include "util/crumb.h"
+#if CONFIG_RADIO_ESP_C6
+#include "net/esp_c6_spi.h"
+#endif
 #if CONFIG_OTA || CONFIG_OTA_RP2040
 #include "ota/ota_pubkey.h"
 #endif
@@ -138,6 +141,9 @@ static void on_unload(pex_mod_t *m) {
 #if CONFIG_IO_PINS
     pex_gw_gpio_unload(m);
 #endif
+#if CONFIG_RADIO_ESP_C6
+    esp_c6_spi_quiesce_release_owner(m);
+#endif
 #if CONFIG_PEX_USB
     pex_gw_usb_unload(m);
 #endif
@@ -149,6 +155,9 @@ static void on_unload(pex_mod_t *m) {
  * has stopped draining, and the pane goes away with the running app. */
 static void on_stop(pex_mod_t *m) {
     pex_gw_pio_stop(m);
+#if CONFIG_RADIO_ESP_C6
+    esp_c6_spi_quiesce_release_owner(m);
+#endif
 #if CONFIG_PEX_USB
     pex_gw_usb_unload(m);
 #endif

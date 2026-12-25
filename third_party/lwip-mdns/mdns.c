@@ -1704,8 +1704,13 @@ mdns_handle_tc_question(void *arg)
 {
   struct mdns_packet *pkt = (struct mdns_packet *)arg;
   struct netif *from = netif_get_by_index(pkt->pbuf->if_idx);
-  /* timer as elapsed, now handle this question */
-  mdns_handle_question(pkt, from);
+  /* LOCAL CHANGE (btgw): netif may have been removed from mDNS while this
+   * 400-500 ms TC timer was pending; skip handling instead of dereferencing
+   * a NULL mdns_host. */
+  if (from && NETIF_TO_HOST(from) != NULL) {
+    /* timer as elapsed, now handle this question */
+    mdns_handle_question(pkt, from);
+  }
   /* remove from pending list */
   if (pending_tc_questions == pkt) {
     pending_tc_questions = pkt->next_tc_question;
@@ -2339,6 +2344,10 @@ mdns_probe_and_announce(void* arg)
   struct mdns_host* mdns = NETIF_TO_HOST(netif);
   u32_t announce_delay;
 
+  if (mdns == NULL) {
+    return;
+  }
+
 
   switch (mdns->state) {
     case MDNS_STATE_OFF:
@@ -2488,6 +2497,24 @@ mdns_resp_remove_netif(struct netif *netif)
   LWIP_ERROR("mdns_resp_remove_netif: Not an active netif", (mdns != NULL), return ERR_VAL);
 
   sys_untimeout(mdns_probe_and_announce, netif);
+  /* LOCAL CHANGE (btgw): cancel all delayed-send and rate-limit timers for
+   * this netif before freeing mdns_host and clearing netif client data;
+   * otherwise a pending timer fires after removal with netif_mdns_data()==NULL
+   * and HardFaults inside mdns_send_outpacket(). */
+#if LWIP_IPV4
+  sys_untimeout(mdns_multicast_timeout_reset_ipv4, netif);
+  sys_untimeout(mdns_multicast_probe_timeout_reset_ipv4, netif);
+  sys_untimeout(mdns_multicast_timeout_25ttl_reset_ipv4, netif);
+  sys_untimeout(mdns_send_multicast_msg_delayed_ipv4, netif);
+  sys_untimeout(mdns_send_unicast_msg_delayed_ipv4, netif);
+#endif
+#if LWIP_IPV6
+  sys_untimeout(mdns_multicast_timeout_reset_ipv6, netif);
+  sys_untimeout(mdns_multicast_probe_timeout_reset_ipv6, netif);
+  sys_untimeout(mdns_multicast_timeout_25ttl_reset_ipv6, netif);
+  sys_untimeout(mdns_send_multicast_msg_delayed_ipv6, netif);
+  sys_untimeout(mdns_send_unicast_msg_delayed_ipv6, netif);
+#endif
 
   for (i = 0; i < MDNS_MAX_SERVICES; i++) {
     struct mdns_service *service = mdns->services[i];

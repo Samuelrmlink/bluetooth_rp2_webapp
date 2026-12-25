@@ -35,20 +35,25 @@
 
 #include "api/api.h"
 #include "api/ops.h"
+#include "config/config.h"
 #include "io/spibus.h"
+#include "net/wifi.h"
 #include "ota/crc32.h"
 #if CONFIG_IO_PINS
 #include "io/pins.h"
 #endif
 
-#define C6_PIN_OWNER       "esp_c6"
-#define C6_HI_Q_DEPTH      6u
-#define C6_HI_BLE_RESERVE  2u
-#define C6_HI_PAYLOAD_MAX  320u
-#define C6_HELLO_RETRY_MS  500u
-#define C6_KEEPALIVE_MS    2000u
-#define C6_BAD_BACKOFF_MS  250u
-#define C6_MAX_ROUNDS      4
+#define C6_PIN_OWNER           "esp_c6"
+#define C6_HI_Q_DEPTH          8u
+#define C6_HI_BLE_RESERVE      3u
+#define C6_HI_PAYLOAD_MAX      320u
+#define C6_HELLO_RETRY_MS      500u
+#define C6_KEEPALIVE_MS        2000u
+#define C6_BAD_BACKOFF_MS      250u
+#define C6_QUIESCE_TIMEOUT_MS  180000u
+#define C6_RESUME_RESET_MS     8000u
+#define C6_RESUME_MAX_RESETS   3u
+#define C6_MAX_ROUNDS          4
 
 typedef struct {
     uint8_t  channel;
@@ -61,6 +66,10 @@ static spidev_t  s_dev;
 
 static bool     s_inited;
 static bool     s_quiesced;
+static void    *s_quiesce_owner;
+static uint32_t s_quiesce_since_ms;
+static uint32_t s_resume_since_ms;
+static uint8_t  s_resume_resets;
 static bool     s_pins_held;
 static bool     s_in_flight;
 static bool     s_last_more;
@@ -240,6 +249,8 @@ static void handle_ctrl_rx(const uint8_t *payload, uint16_t len) {
                 else        { s_flags &= (uint16_t)~ESP_C6_FLAG_BLE_UP; }
             }
             s_hello_ok = true;
+            s_resume_since_ms = 0;
+            s_resume_resets = 0;
             if (!was_ready) {
                 s_ready_since_ms = now_ms();
                 s_epoch++;
@@ -488,9 +499,51 @@ bool esp_c6_spi_init(void) {
     return true;
 }
 
+static bool quiesce_resume_internal(bool do_reset) {
+    if (!s_quiesced) { return true; }
+    if (!s_pins_held && !claim_ctrl_pins()) {
+        return false;
+    }
+    configure_ctrl_gpios(do_reset);
+    hi_clear();
+    s_hello_ok = false;
+    s_hci_ok = false;
+    s_flags = 0;
+    s_bad_magic_consec = 0;
+    s_last_hello_tx_ms = 0;
+    s_last_poll_ms = 0;
+    s_quiesced = false;
+    s_quiesce_owner = NULL;
+    s_quiesce_since_ms = 0;
+    s_resume_since_ms = now_ms();
+    s_resume_resets = 0;
+    printf("c6: resumed (pins re-claimed%s, re-handshaking)\n",
+           do_reset ? ", hard-reset C6" : "");
+    return true;
+}
+
 void esp_c6_spi_poll(void) {
-    if (!s_inited || s_quiesced) { return; }
+    if (!s_inited) { return; }
     uint32_t now = now_ms();
+    if (s_quiesced) {
+        if (s_quiesce_since_ms && (uint32_t)(now - s_quiesce_since_ms) >= C6_QUIESCE_TIMEOUT_MS) {
+            printf("c6: quiesce safety timeout (%u s) -- reclaiming & resetting C6\n",
+                   (unsigned)(C6_QUIESCE_TIMEOUT_MS / 1000u));
+            (void)quiesce_resume_internal(true);
+        }
+        return;
+    }
+    if (!s_hello_ok && s_resume_since_ms && s_resume_resets < C6_RESUME_MAX_RESETS &&
+        (uint32_t)(now - s_resume_since_ms) >= C6_RESUME_RESET_MS) {
+        s_resume_resets++;
+        s_resume_since_ms = now;
+        printf("c6: no hello after resume (%u/%u) -- issuing normal-boot reset pulse\n",
+               (unsigned)s_resume_resets, (unsigned)C6_RESUME_MAX_RESETS);
+        configure_ctrl_gpios(true);
+        s_bad_magic_consec = 0;
+        s_last_hello_tx_ms = 0;
+        s_last_poll_ms = 0;
+    }
     for (int round = 0; round < C6_MAX_ROUNDS; round++) {
         spibus_poll();
         if (s_in_flight) { break; }
@@ -498,12 +551,18 @@ void esp_c6_spi_poll(void) {
     }
 }
 
-bool esp_c6_spi_quiesce(bool hold) {
+bool esp_c6_spi_quiesce_owned(bool hold, void *owner) {
     if (!s_inited) { return false; }
 
     if (hold) {
-        if (s_quiesced) { return true; }
+        if (s_quiesced) {
+            if (owner) { s_quiesce_owner = owner; }
+            s_quiesce_since_ms = now_ms();
+            return true;
+        }
         s_quiesced = true;
+        s_quiesce_owner = owner;
+        s_quiesce_since_ms = now_ms();
 
         /* Wait up to 5 ms for any in-flight 1600 B DMA (~640 us) to finish. */
         uint32_t t0 = now_ms();
@@ -523,6 +582,7 @@ bool esp_c6_spi_quiesce(bool hold) {
         s_hci_ok = false;
         s_flags = 0;
         s_ready_since_ms = 0;
+        s_resume_since_ms = 0;
         release_ctrl_pins();
         printf("c6: quiesced (SPI suspended, RESET GP%d & IRQ GP%d released)\n",
                CONFIG_RADIO_ESP_C6_RESET, CONFIG_RADIO_ESP_C6_IRQ);
@@ -531,23 +591,17 @@ bool esp_c6_spi_quiesce(bool hold) {
     }
 
     /* Resume from quiesce: re-claim pins and re-handshake with C6. */
-    if (!s_quiesced) { return true; }
-    if (!s_pins_held && !claim_ctrl_pins()) {
-        return false;
-    }
-    /* Do NOT force another hardware reset: esp_flasher just hard-reset C6 into
-     * its freshly flashed app. Configure GPIOs cleanly and re-handshake. */
-    configure_ctrl_gpios(false);
-    hi_clear();
-    s_hello_ok = false;
-    s_hci_ok = false;
-    s_flags = 0;
-    s_bad_magic_consec = 0;
-    s_last_hello_tx_ms = 0;
-    s_last_poll_ms = 0;
-    s_quiesced = false;
-    printf("c6: resumed (pins re-claimed, re-handshaking)\n");
-    return true;
+    return quiesce_resume_internal(false);
+}
+
+bool esp_c6_spi_quiesce(bool hold) {
+    return esp_c6_spi_quiesce_owned(hold, NULL);
+}
+
+void esp_c6_spi_quiesce_release_owner(void *owner) {
+    if (!s_inited || !s_quiesced || !owner || s_quiesce_owner != owner) { return; }
+    printf("c6: quiesce owner stopped/faulted -- reclaiming & resetting C6\n");
+    (void)quiesce_resume_internal(true);
 }
 
 bool     esp_c6_spi_is_quiesced(void) { return s_quiesced; }
@@ -600,12 +654,28 @@ void esp_c6_spi_set_link_cb(esp_c6_link_cb_t cb) { s_link_cb = cb; }
 
 bool esp_c6_spi_is_healthy(void) {
     bool wifi_up = (s_flags & ESP_C6_FLAG_WIFI_UP) != 0;
+    bool ap_up   = (s_flags & ESP_C6_FLAG_AP_UP) != 0;
     bool ble_up  = (s_flags & ESP_C6_FLAG_BLE_UP) != 0;
     (void)wifi_up;
+    (void)ap_up;
     (void)ble_up;
+#if CONFIG_NET_WIFI
+    /* Require end-to-end Wi-Fi health: when STA is expected, BOTH C6 L2
+     * association (wifi_up) AND RP2350 L3 IP acquisition (wifi_is_up()) must
+     * succeed so a C6 image with broken SPI L2 frame forwarding cannot pass. */
+    bool wifi_ok = false;
+    const char *m = cfg_mode();
+    if (wifi_is_off() || cfg_net_count() == 0) {
+        wifi_ok = true;
+    } else if (strcmp(m, "ap") == 0) {
+        wifi_ok = ap_up;
+    } else {
+        wifi_ok = wifi_up && wifi_is_up();
+    }
+#endif
     return s_inited && !s_quiesced && s_hello_ok
 #if CONFIG_NET_WIFI
-           && wifi_up
+           && wifi_ok
 #endif
 #if CONFIG_BT_LE
            && ble_up && s_hci_ok
@@ -615,15 +685,21 @@ bool esp_c6_spi_is_healthy(void) {
 
 size_t esp_c6_spi_health_json(char *dst, size_t cap) {
     bool wifi_up = (s_flags & ESP_C6_FLAG_WIFI_UP) != 0;
+#if CONFIG_NET_WIFI
+    bool wifi_ip = wifi_is_up();
+#else
+    bool wifi_ip = false;
+#endif
     bool ble_up  = (s_flags & ESP_C6_FLAG_BLE_UP) != 0;
     bool ok      = esp_c6_spi_is_healthy();
     int n = snprintf(dst, cap,
                      "{\"ok\":%s,\"fw\":\"%s\",\"ver\":\"%s\","
-                     "\"wifi_up\":%s,\"ble_up\":%s,\"hci_ok\":%s,\"uptime_ms\":%lu}",
+                     "\"wifi_up\":%s,\"wifi_ip\":%s,\"ble_up\":%s,\"hci_ok\":%s,\"uptime_ms\":%lu}",
                      ok ? "true" : "false",
                      s_fw[0] ? s_fw : "",
                      s_ver[0] ? s_ver : "",
                      wifi_up ? "true" : "false",
+                     wifi_ip ? "true" : "false",
                      ble_up ? "true" : "false",
                      s_hci_ok ? "true" : "false",
                      (unsigned long)esp_c6_spi_uptime_ms());
@@ -655,9 +731,27 @@ static void op_c6_health(const char *params, api_reply_fn reply, void *ctx, long
     api_reply_ok(reply, ctx, id, r);
 }
 
+#if CONFIG_BT_LE
+extern bool bt_transport_esp_request_reset(void);
+#endif
+
+static void op_c6_ble_reset(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+#if CONFIG_BT_LE
+    if (!bt_transport_esp_request_reset()) {
+        api_reply_err(reply, ctx, id, "not_ready", "C6 SPI link not ready");
+        return;
+    }
+    api_reply_ok(reply, ctx, id, "{\"resetting\":true}");
+#else
+    api_reply_err(reply, ctx, id, "unsupported", "BLE not enabled");
+#endif
+}
+
 static const op_def_t c6_ops[] = {
-    { "c6.quiesce", op_c6_quiesce },
-    { "c6.health",  op_c6_health  },
+    { "c6.quiesce",   op_c6_quiesce   },
+    { "c6.health",    op_c6_health    },
+    { "c6.ble_reset", op_c6_ble_reset },
     { NULL, NULL }
 };
 

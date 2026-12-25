@@ -11,8 +11,12 @@
  * sending the next frame -- and a second one arriving while the first is
  * still being processed is dropped, which the client retries.
  */
+#include "autoconf.h"
 #include "ota/smp.h"
 #include "ota/ota_slot.h"
+#if CONFIG_OTA
+#include "ota/ota_seq.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -95,15 +99,44 @@ void ota_init(void) {
  * feeding the watchdog, a power-cycle, or any normal reboot -- reverts to the
  * previous slot, which stays intact until the buy. (RP2350 datasheet 5.1.17.)
  */
+#ifndef CONFIG_OTA_TBYB_REVERT_S
+#define CONFIG_OTA_TBYB_REVERT_S 180
+#endif
+
+static uint32_t tbyb_revert_at_ms;
+
+int32_t ota_tbyb_revert_remaining_s(void) {
+    if (!ota_buy_pending() || CONFIG_OTA_TBYB_REVERT_S <= 0) return -1;
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    uint32_t deadline = tbyb_revert_at_ms
+                            ? tbyb_revert_at_ms
+                            : ((uint32_t)CONFIG_OTA_TBYB_REVERT_S * 1000u);
+    int32_t rem = (int32_t)(deadline - now);
+    return rem > 0 ? (rem + 999) / 1000 : 0;
+}
+
 void ota_tick(void) {
     uint32_t now = to_ms_since_boot(get_absolute_time());
     static bool announced;
     if (!announced && ota_buy_pending()) {
         announced = true;
+        if (CONFIG_OTA_TBYB_REVERT_S > 0) {
+            tbyb_revert_at_ms = now + (uint32_t)CONFIG_OTA_TBYB_REVERT_S * 1000u;
+            if (tbyb_revert_at_ms == 0) tbyb_revert_at_ms = 1;
+        }
         int me = ota_slot_active();
         printf("ota: running a try-before-you-buy image (slot %c) -- awaiting "
-               "'image state-write --confirm'; any reboot before that reverts\n",
-               me < 0 ? '?' : (char)("AB"[me]));
+               "'image state-write --confirm' (auto-revert in %d s)\n",
+               me < 0 ? '?' : (char)("AB"[me]), (int)CONFIG_OTA_TBYB_REVERT_S);
+    }
+    if (ota_buy_pending() && tbyb_revert_at_ms &&
+        (int32_t)(now - tbyb_revert_at_ms) >= 0) {
+        printf("ota: TBYB image still unconfirmed after %d s -- auto-reverting to previous slot\n",
+               (int)CONFIG_OTA_TBYB_REVERT_S);
+#if CONFIG_OTA
+        ota_seq_discard_pending();
+#endif
+        ota_reboot(false);
     }
     if (req_pending) {
         smp_done_fn cb = req_cb;

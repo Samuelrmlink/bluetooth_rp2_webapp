@@ -162,6 +162,9 @@ typedef struct {
     int64_t ac_w;
     int have_c1;
     double c1_w;
+    int have_cps, cps;
+    int have_sac, sac;
+    int have_pm, pm;
 } got_t;
 
 static int next_host(void *st, anker_in *item) {
@@ -189,6 +192,9 @@ static void eg_str(void *c, const char *k, const char *v) { (void)c; (void)k; (v
 static void eg_i64(void *c, const char *k, int64_t v) {
     got_t *g = c;
     if (k && strcmp(k, "ac_output_power_w") == 0) { g->have_ac = 1; g->ac_w = v; }
+    if (k && strcmp(k, "car_power_saving") == 0) { g->have_cps = 1; g->cps = (int)v; }
+    if (k && strcmp(k, "smart_ac_output") == 0) { g->have_sac = 1; g->sac = (int)v; }
+    if (k && strcmp(k, "output_port_memory") == 0) { g->have_pm = 1; g->pm = (int)v; }
 }
 static void eg_num(void *c, const char *k, double v) {
     got_t *g = c;
@@ -214,6 +220,31 @@ static void test_decode(void) {
     anker_emit em = { &g, eg_str, eg_i64, eg_num, eg_bool, eg_obj, eg_end, NULL };
     expect(anker_decode(ANKER_MODEL_A1761, next_host, &w, 0, &em, NULL) == 0, "a1761 decode");
     expect(g.have_ac && g.ac_w == 250, "a6 is ac_output_power_w");
+
+    /* A1761 f7 (output_port_memory) & f8 (car_power_saving, smart_ac_output) */
+    uint8_t f8_val[6] = { 0x02, 0x01, 0x01, 0x01, 0x00, 0x01 };
+    anker_tlv_spec_t sp2[2];
+    memset(sp2, 0, sizeof sp2);
+    sp2[0].tag = 0xf7; sp2[0].enc = ANKER_ENC_U32; sp2[0].type_byte = -1; sp2[0].ival = 1;
+    sp2[1].tag = 0xf8; sp2[1].enc = ANKER_ENC_BYTES; sp2[1].type_byte = -1; sp2[1].data = f8_val; sp2[1].data_len = 6;
+    n = anker_tlv_build_payload(sp2, 2, body, sizeof body);
+    expect(n > 0, "f7+f8 built");
+    w.body = body; w.n = (size_t)n; w.off = 0;
+    memset(&g, 0, sizeof g);
+    expect(anker_decode(ANKER_MODEL_A1761, next_host, &w, 0, &em, NULL) == 0, "a1761 f7/f8 decode");
+    expect(g.have_pm && g.pm == 1, "f7 bit 0 -> output_port_memory=1");
+    expect(g.have_cps && g.cps == 1, "f8[0]==2 -> car_power_saving=1");
+    expect(g.have_sac && g.sac == 0, "f8[1]==1 -> smart_ac_output=0");
+
+    /* Verify newly added A1761 setters exist with expected opcodes */
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "ultra_fast_charging")->opcode == 0x005E, "0x005E setter");
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "car_power_saving")->opcode == 0x0076, "0x0076 setter");
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "smart_ac_output")->opcode == 0x0077, "0x0077 setter");
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "output_port_memory")->opcode == 0x0079, "0x0079 setter");
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "device_timeout_min")->opcode == 0x0045, "0x0045 setter");
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "screen_timeout_s")->opcode == 0x0046, "0x0046 setter");
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "lcd_brightness")->opcode == 0x004C, "0x004C setter");
+    expect(anker_setter_by_name(ANKER_MODEL_A1761, "temp_unit")->opcode == 0x0050, "0x0050 setter");
 
     uint8_t port[7] = { 1, 0x10, 0x27, 0x00, 0x00, 0xdc, 0x05 };
     memset(&sp, 0, sizeof sp);

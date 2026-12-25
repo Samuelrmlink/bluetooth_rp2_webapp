@@ -61,10 +61,11 @@ menu "Fruit Jam ESP32-C6 RF Co-Processor"
     config COPROC_TX_HI_QUEUE_LEN
         int "High-priority TX queue depth (CTRL + BLE HCI)"
         range 4 64
-        default 16
+        default 32
         help
             Number of queued outgoing frames for high-priority CTRL and BLE HCI
-            channels before dropping.
+            channels before dropping. Eight slots are reserved for non-droppable
+            CTRL and critical HCI events (Command Complete/Status, ACL).
 
     config COPROC_TX_LO_QUEUE_LEN
         int "Bulk TX queue depth (Wi-Fi STA + SoftAP)"

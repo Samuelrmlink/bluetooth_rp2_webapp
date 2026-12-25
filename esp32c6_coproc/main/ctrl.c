@@ -191,7 +191,7 @@ static void handle_hello_or_ping(const char *op)
              "{\"ok\":true,\"op\":\"%s\",\"fw\":\"btgw-c6-coproc\",\"ver\":\"%s\","
              "\"sta_mac\":\"" MACSTR "\",\"ap_mac\":\"" MACSTR "\",\"bt_mac\":\"" MACSTR "\","
              "\"wifi_up\":%s,\"ap_up\":%s,\"ble_up\":%s,\"free_heap\":%lu,"
-             "\"tx_frames\":%lu,\"rx_frames\":%lu,\"crc_err\":%lu,\"drops\":%lu}",
+             "\"tx_frames\":%lu,\"rx_frames\":%lu,\"crc_err\":%lu,\"drops\":%lu,\"adv_drops\":%lu}",
              op, ver,
              MAC2STR(sta_mac), MAC2STR(ap_mac), MAC2STR(bt_mac),
              wifi_l2_sta_is_up() ? "true" : "false",
@@ -201,7 +201,8 @@ static void handle_hello_or_ping(const char *op)
              (unsigned long)st.tx_frames,
              (unsigned long)st.rx_frames,
              (unsigned long)st.crc_err,
-             (unsigned long)st.drops);
+             (unsigned long)st.drops,
+             (unsigned long)st.adv_drops);
     send_json(buf);
 }
 

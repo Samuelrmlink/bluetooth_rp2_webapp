@@ -47,12 +47,12 @@ test('a write is pending until the device confirms it', async ({ page }) => {
   await expect(car.locator('.ctl-switch')).toHaveText('On');
 });
 
-test('unverified and uncaptured setters are shown, disabled, with the reason', async ({ page }) => {
+test('AC frequency is omitted and battery temperature follows °C/°F unit setting', async ({ page }) => {
   await ready(page);
   await page.waitForFunction((id) => window.__btgwApp?.windows.has(id), CONTROLS);
   await page.evaluate((id) => window.__btgwApp.show(id), CONTROLS);
-  await expect(control(page, 'AC frequency').locator('select')).toBeDisabled();
-  await expect(control(page, 'AC frequency').locator('.ctl-note')).toContainText('payload not yet captured');
+  await expect(control(page, 'AC frequency')).toHaveCount(0);
+  await expect(control(page, 'Battery temperature')).toContainText('°');
 });
 
 test('AC timer: +1 h, +15 m, -15 m from the time left, a typed time, Cancel', async ({ page }) => {

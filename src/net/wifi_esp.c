@@ -98,6 +98,7 @@ static bool         s_ap_dhcp_on;
 
 static uint32_t     s_last_epoch;
 static uint64_t     s_boot_ms;
+static uint64_t     s_recover_ms;
 static uint64_t     s_join_start;
 static uint64_t     s_last_fail;
 static uint64_t     s_scan_start;
@@ -562,7 +563,7 @@ static bool ap_wanted(uint64_t now) {
     const char *m = active_mode();
     if (strcmp(m, "ap") == 0 || strcmp(m, "both") == 0) { return true; }
     if (strcmp(m, "auto") != 0) { return false; }
-    if (!timed_out(now, s_boot_ms, WIFI_AP_GRACE_MS)) { return false; }
+    if (!timed_out(now, s_recover_ms, WIFI_AP_GRACE_MS)) { return false; }
     return s_state != ST_UP;
 #endif
 }
@@ -619,7 +620,9 @@ static const cfg_net_t *known_in_scan(void) {
 }
 
 static bool want_idle_scan(uint64_t now) {
-    if (!timed_out(now, s_boot_ms, WIFI_BOOT_MS)) { return true; }
+    if (!timed_out(now, s_recover_ms, WIFI_BOOT_MS)) {
+        return s_last_scan_end == 0 || timed_out(now, s_last_scan_end, 3000u);
+    }
     return timed_out(now, s_last_scan_end, WIFI_IDLE_RESCAN_MS);
 }
 
@@ -628,6 +631,7 @@ static bool want_idle_scan(uint64_t now) {
 bool wifi_init(void) {
     cfg_seed_defaults();
     s_boot_ms = now_ms();
+    s_recover_ms = s_boot_ms;
 
     esp_c6_spi_set_ctrl_cb(on_ctrl_rx);
     esp_c6_spi_set_wifi_cbs(wifi_rx_frame, wifi_tx_pop);
@@ -684,9 +688,19 @@ void wifi_poll(void) {
         s_ap_up = false;
         s_scanning = false;
         s_scan_done = false;
+        s_last_fail = 0;
+        s_last_scan_end = 0;
+        s_recover_ms = now;
         s_pending_mode = true;
         if (!wifi_is_off() && cfg_net_count() > 0) {
-            s_pending_scan = true;
+            const char *m = active_mode();
+            bool sta_ok = (strcmp(m, "sta") == 0 || strcmp(m, "auto") == 0 || strcmp(m, "both") == 0);
+            if (sta_ok && s_cur_ssid[0] && cfg_net_find(s_cur_ssid)) {
+                snprintf(s_pending_ssid, sizeof s_pending_ssid, "%s", s_cur_ssid);
+                s_pending_join = true;
+            } else {
+                s_pending_scan = true;
+            }
         }
     }
 

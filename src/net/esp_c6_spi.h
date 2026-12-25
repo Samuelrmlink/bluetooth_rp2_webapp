@@ -25,6 +25,8 @@ void esp_c6_spi_poll(void);
  * esp_flasher.pex can flash the ESP32-C6 over UART1 cleanly (hold=true),
  * then re-claim pins and re-handshake when hold=false. */
 bool esp_c6_spi_quiesce(bool hold);
+bool esp_c6_spi_quiesce_owned(bool hold, void *owner);
+void esp_c6_spi_quiesce_release_owner(void *owner);
 bool esp_c6_spi_is_quiesced(void);
 
 /* Handshake & link status. */

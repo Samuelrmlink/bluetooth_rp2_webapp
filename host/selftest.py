@@ -5,7 +5,9 @@ proxy GET /api and a WebSocket text op, and LAN mode must forward a frame
 that starts with node (without that field) and hand the reply back.
 """
 
+import base64
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -14,12 +16,18 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import zipfile
 from http.client import HTTPConnection, HTTPSConnection
 
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "host"
+
+from . import anker_cloud
 from . import server as server_mod
 from .assets import AssetStore
 from .mdns import Browser, _encode_name
@@ -29,6 +37,7 @@ from .server import (
     ThreadingHTTPSServer,
     build_config,
     ensure_tls_cert,
+    is_loopback_client,
     is_target_allowed,
     parse_board,
     parse_mount,
@@ -699,12 +708,15 @@ def test_packs_and_hosted(fake, root):
         assert ble_res["cache"] == "public, max-age=31536000, immutable", ble_res
         assert gzip.decompress(ble_res["body"]) == ble_json
 
-        phtml = _http(port, "GET", "/packs/1.0.29/index.html")
+        phtml = _http(port, "GET", "/packs/1.0.29/index.html", headers={"Accept-Encoding": "gzip"})
         assert phtml["status"] == 200, phtml
         assert phtml["encoding"] == "gzip", phtml
         assert phtml["type"].startswith("text/html"), phtml
         assert phtml["cache"] == "no-store", phtml
-        assert gzip.decompress(phtml["body"]) == pack_html
+        phtml_body = gzip.decompress(phtml["body"]).decode("utf-8")
+        assert '<meta name="btgw-hosted" content="1">' in phtml_body, phtml_body
+        assert '<meta name="btgw-packs" content="/packs/index.json">' in phtml_body, phtml_body
+        assert "<body>pack</body>" in phtml_body, phtml_body
 
         assert _http(port, "GET", "/packs/../marker.txt")["status"] == 400
         assert _http(port, "GET", "/packs/%2e%2e/secret")["status"] == 400
@@ -920,9 +932,222 @@ def test_no_lan_mdns(root):
         HostHTTPServer.serve_forever = orig_serve
 
 
+def test_anker_crypto():
+    # NIST FIPS-197 Appendix C.3 (AES-256 single block)
+    key = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+    expected = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
+    assert anker_cloud.aes256_encrypt_block(key, pt) == expected
+
+    # NIST SP 800-38A Section F.2.5 (AES-256-CBC, 4 blocks unpadded)
+    cbc_key = bytes.fromhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+    cbc_iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+    cbc_pt = bytes.fromhex(
+        "6bc1bee22e409f96e93d7e117393172a"
+        "ae2d8a571e03ac9c9eb76fac45af8e51"
+        "30c81c46a35ce411e5fbc1191a0a52ef"
+        "f69f2445df4f9b17ad2b417be66c3710"
+    )
+    cbc_expected = bytes.fromhex(
+        "f58c4c04d6e5f1ba779eabfb5f7bfbd6"
+        "9cfc4e967edb808d679f777bc6702c7d"
+        "39f23369a9d9bacfa530e26304231461"
+        "b2eb05e2c39be9fcda6c19078c6a9d1b"
+    )
+    assert anker_cloud.aes256_cbc_encrypt(cbc_key, cbc_iv, cbc_pt, pad=False) == cbc_expected
+
+    # NIST SP 800-56A / CAVP P-256 ECDH known-answer test vector
+    da = 0xC88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433
+    qa_x = 0xDAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180
+    qa_y = 0x5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3
+    db = 0xC6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53
+    qb_x = 0xD12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63
+    qb_y = 0x56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB
+    expected_z = bytes.fromhex("D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE")
+
+    qa_hex = anker_cloud.p256_public_key_hex(da)
+    qb_hex = anker_cloud.p256_public_key_hex(db)
+    assert qa_hex == anker_cloud.p256_encode_public_key((qa_x, qa_y))
+    assert qb_hex == anker_cloud.p256_encode_public_key((qb_x, qb_y))
+    assert anker_cloud.p256_ecdh(da, qb_hex) == expected_z
+    assert anker_cloud.p256_ecdh(db, qa_hex) == expected_z
+
+    # Verify Anker SERVER_PUBLIC_KEY is on secp256r1 and password encryption decrypts via OpenSSL
+    srv_x, srv_y = anker_cloud.p256_decode_public_key(anker_cloud.SERVER_PUBLIC_KEY)
+    assert anker_cloud.p256_is_on_curve(srv_x, srv_y)
+    client_pub, enc_b64 = anker_cloud.encrypt_login_password("correct-horse-battery", priv_int=da)
+    assert client_pub == qa_hex
+    shared = anker_cloud.p256_ecdh(da, anker_cloud.SERVER_PUBLIC_KEY)
+    dec = subprocess.check_output(
+        ["openssl", "enc", "-aes-256-cbc", "-d", "-K", shared.hex(), "-iv", shared[:16].hex()],
+        input=base64.b64decode(enc_b64),
+    )
+    assert dec == b"correct-horse-battery", dec
+
+    # Local key & guest UUIDv4 helpers
+    k1 = anker_cloud.generate_local_private_key()
+    k2 = anker_cloud.generate_local_private_key()
+    assert len(k1) == 64 and k1 != k2 and anker_cloud.is_valid_private_key_hex(k1)
+    assert not anker_cloud.is_valid_private_key_hex("0" * 64)
+    assert not anker_cloud.is_valid_private_key_hex(f"{anker_cloud.P256_N:064x}")
+    gid = anker_cloud.generate_guest_user_id()
+    assert len(gid) == 36 and gid[14] == "4"
+
+
+def test_anker_cloud_login_and_host(root):
+    # 1. Mocked successful login + bound device discovery; verify gtoken & non-leakage
+    calls = []
+
+    def mock_success(url, payload, headers):
+        calls.append((url, payload, headers))
+        if url.endswith("/passport/login"):
+            assert payload["email"] == "alice@example.com"
+            assert payload["ab"] == "DE"
+            assert len(payload["client_secret_info"]["public_key"]) == 130
+            assert payload["password"] != "s3cret!"
+            return {
+                "code": 0,
+                "msg": "success!",
+                "data": {
+                    "user_id": "uid-12345-abc",
+                    "auth_token": "tok-MUST-NEVER-LEAK",
+                    "ab_code": "DE",
+                    "domain": "ankerpower-api-eu.anker.com",
+                },
+            }
+        if url.endswith("/power_service/v1/app/get_relate_and_bind_devices"):
+            assert headers["x-auth-token"] == "tok-MUST-NEVER-LEAK"
+            assert headers["gtoken"] == hashlib.md5(b"uid-12345-abc").hexdigest()
+            return {
+                "code": 0,
+                "msg": "success!",
+                "data": {
+                    "data": [
+                        {
+                            "device_name": "SOLIX C1000",
+                            "device_pn": "A1761",
+                            "device_sn": "AZ1761TEST0001",
+                            "bt_ble_mac": "aabbccddeeff",
+                            "secret_extra": "drop-me",
+                        },
+                    ],
+                },
+            }
+        raise AssertionError(f"unexpected URL {url}")
+
+    ok_res = anker_cloud.login_and_discover(
+        "alice@example.com", "s3cret!", country="DE", tz_offset_sec=3600, _post=mock_success,
+    )
+    assert ok_res["ok"] is True, ok_res
+    assert ok_res["user_id"] == "uid-12345-abc"
+    assert ok_res["region"] == "EU" and ok_res["country"] == "DE"
+    assert ok_res["devices"] == [{
+        "name": "SOLIX C1000",
+        "sku": "A1761",
+        "sn": "AZ1761TEST0001",
+        "mac": "AA:BB:CC:DD:EE:FF",
+    }], ok_res
+    dumped = json.dumps(ok_res)
+    for forbidden in ("auth_token", "tok-MUST-NEVER-LEAK", "gtoken", "s3cret!", "alice@example.com", "secret_extra"):
+        assert forbidden not in dumped, (forbidden, dumped)
+    assert len(calls) == 2
+
+    # 2. CAPTCHA (100032): must NOT retry or bypass
+    cap_calls = []
+
+    def mock_captcha(url, payload, headers):
+        cap_calls.append(url)
+        return {"code": 100032, "msg": "captcha required", "data": {"captcha_id": "cap-1"}}
+
+    cap_res = anker_cloud.login_and_discover("a@b.com", "pw", _post=mock_captcha)
+    assert cap_res["ok"] is False and cap_res["code"] == "captcha" and cap_res["anker_code"] == 100032, cap_res
+    assert len(cap_calls) == 1, cap_calls
+
+    # 3. MFA / need_verify_code (26052 and code=0 with need_verify_code=True): must NOT retry
+    mfa_calls = []
+
+    def mock_mfa_26052(url, payload, headers):
+        mfa_calls.append(url)
+        return {"code": 26052, "msg": "need verify code", "data": {}}
+
+    mfa_res = anker_cloud.login_and_discover("a@b.com", "pw", _post=mock_mfa_26052)
+    assert mfa_res["ok"] is False and mfa_res["code"] == "mfa" and mfa_res["anker_code"] == 26052, mfa_res
+    assert len(mfa_calls) == 1
+
+    mfa_calls2 = []
+
+    def mock_mfa_flag(url, payload, headers):
+        mfa_calls2.append(url)
+        return {"code": 0, "msg": "ok", "data": {"need_verify_code": True}}
+
+    mfa_res2 = anker_cloud.login_and_discover("a@b.com", "pw", _post=mock_mfa_flag)
+    assert mfa_res2["ok"] is False and mfa_res2["code"] == "mfa", mfa_res2
+    assert len(mfa_calls2) == 1
+
+    # 4. Loopback helper & HTTP endpoints (/api/host/anker/status & /api/host/anker/login)
+    assert is_loopback_client("127.0.0.1")
+    assert is_loopback_client("::1")
+    assert is_loopback_client("::ffff:127.0.0.1")
+    assert not is_loopback_client("192.168.1.50")
+    assert not is_loopback_client("10.0.0.5")
+    assert not is_loopback_client("8.8.8.8")
+
+    cfg = build_config(os.path.join(root, "web"), [], None, None, quiet=True)
+    httpd, port = _start(cfg)
+    orig_login = anker_cloud.login_and_discover
+    orig_loopback = server_mod.is_loopback_client
+    try:
+        st = _http(port, "GET", "/api/host/anker/status")
+        assert st["status"] == 200 and st["cache"] == "no-store", st
+        assert json.loads(st["body"].decode()) == {"ok": True, "available": True}
+
+        def stub_login(email, password, **kwargs):
+            return {
+                "ok": True,
+                "user_id": "uid-host-99",
+                "region": "US",
+                "country": "US",
+                "devices": [{"name": "Prime 250W", "sku": "A2345", "sn": "SN1", "mac": "11:22:33:44:55:66"}],
+                "auth_token": "should-be-stripped-by-server",
+                "gtoken": "should-be-stripped-too",
+            }
+
+        anker_cloud.login_and_discover = stub_login
+        body = json.dumps({"email": "u@example.com", "password": "pw", "country": "US"}).encode()
+        ok_http = _http(port, "POST", "/api/host/anker/login", body=body, headers={"Content-Type": "application/json"})
+        assert ok_http["status"] == 200 and ok_http["cache"] == "no-store", ok_http
+        ok_json = json.loads(ok_http["body"].decode())
+        assert ok_json["ok"] is True and ok_json["user_id"] == "uid-host-99", ok_json
+        assert "auth_token" not in ok_json and "gtoken" not in ok_json, ok_json
+
+        # Simulate non-loopback client IP -> must reject with 403 and Cache-Control: no-store
+        called_remote = []
+
+        def fail_if_called(*args, **kwargs):
+            called_remote.append(True)
+            return stub_login(*args, **kwargs)
+
+        anker_cloud.login_and_discover = fail_if_called
+        server_mod.is_loopback_client = lambda _addr: False
+        denied = _http(port, "POST", "/api/host/anker/login", body=body, headers={"Content-Type": "application/json"})
+        assert denied["status"] == 403 and denied["cache"] == "no-store", denied
+        assert not called_remote, "non-loopback request must not invoke login_and_discover"
+
+        # With explicit allow_remote_anker_login=True, remote client is permitted
+        cfg.allow_remote_anker_login = True
+        allowed = _http(port, "POST", "/api/host/anker/login", body=body, headers={"Content-Type": "application/json"})
+        assert allowed["status"] == 200 and allowed["cache"] == "no-store", allowed
+        assert called_remote == [True]
+    finally:
+        anker_cloud.login_and_discover = orig_login
+        server_mod.is_loopback_client = orig_loopback
+        stop_httpd(httpd)
+
+
 def self_test():
     test_mdns()
     test_config_parse()
+    test_anker_crypto()
     root = tempfile.mkdtemp(prefix="btgw-host-")
     web = os.path.join(root, "web")
     printer = os.path.join(root, "printer")
@@ -947,7 +1172,12 @@ def self_test():
         test_packs_and_hosted(fake, root)
         test_dynamic_target_and_ssrf(fake, root)
         test_https(root)
+        test_anker_cloud_login_and_host(root)
     finally:
         fake.close()
         shutil.rmtree(root, ignore_errors=True)
     print("host self-test ok")
+
+
+if __name__ == "__main__":
+    self_test()

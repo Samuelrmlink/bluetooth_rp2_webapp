@@ -31,6 +31,11 @@
 #include "pex/pex_gw.h"
 #include "pex_rt.h"
 #endif
+#if CONFIG_OTA
+#include "ota/ota_stream.h"
+#include "ota/ota_seq.h"
+#include "ota/ota_slot.h"
+#endif
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"
 #include "config/config.h"
@@ -152,6 +157,13 @@ typedef struct {
     bool pex_install_done;
     int pex_install_err;
     pex_install_t *pex_sess;
+#endif
+#if CONFIG_OTA
+    /* direct streaming OTA upload (POST /api/ota: full, delta, MCUboot, or BTGB bundle) */
+    bool taking_ota;
+    bool ota_arm;
+    bool ota_reboot;
+    int  ota_err;
 #endif
     /* raw binary HTTP upload straight into the system PSRAM cache (POST /api/psram/cache) */
     bool taking_psram_cache;
@@ -300,6 +312,12 @@ static void conn_cleanup(http_conn_t *c) {
         c->pex_hold = NULL;
     }
 #endif
+#if CONFIG_OTA
+    if (c->taking_ota) {
+        img_mgmt_stream_abort();
+        c->taking_ota = false;
+    }
+#endif
 }
 
 static uint32_t conn_epoch_next = 1;
@@ -355,6 +373,9 @@ static bool conn_held(const http_conn_t *c) {
 #endif
 #if CONFIG_PEX
            || c->pex_stream_on || c->taking_pex_install
+#endif
+#if CONFIG_OTA
+           || c->taking_ota
 #endif
         ;
 }
@@ -2525,6 +2546,33 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             return e;
         } else
 #endif
+#if CONFIG_OTA
+        if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) && path_is(path, "/api/ota")) {
+            if (c->content_len == 0) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 400, "application/json", "{\"ok\":false,\"error\":\"empty body\"}");
+            }
+            if (ota_seq_active()) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 409, "application/json", "{\"ok\":false,\"error\":\"ota sequence busy\"}");
+            }
+            int orc = img_mgmt_stream_begin((uint32_t)c->content_len, NULL);
+            if (orc != 0) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"ota begin failed\",\"rc\":%d}", orc);
+                return http_reply(tpcb, 400, "application/json", json_buf);
+            }
+            char qv[8] = "";
+            c->ota_arm = !(psram_qparam(path, "arm", qv, sizeof qv) && strcmp(qv, "0") == 0);
+            c->ota_reboot = (psram_qparam(path, "reboot", qv, sizeof qv) && strcmp(qv, "1") == 0);
+            c->taking_ota = true;
+            c->ota_err = 0;
+            c->body_got = 0;
+        } else
+#endif
         if (strcmp(method, "POST") == 0 && path_is(path, "/api/psram/cache")) {
             if (!psram_available()) {
                 pbuf_free(p);
@@ -2714,6 +2762,68 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             snprintf(json_buf, sizeof json_buf,
                      "{\"ok\":true,\"installed\":true,\"slot\":%d,\"already\":%s,\"bytes\":%u}",
                      slot, already ? "true" : "false", (unsigned)total);
+            return http_reply(tpcb, 200, "application/json", json_buf);
+        }
+        return ERR_OK;
+    }
+#endif
+
+#if CONFIG_OTA
+    if (c->taking_ota) {
+        while (offset < p->tot_len && c->body_got < c->content_len) {
+            size_t room = c->content_len - c->body_got;
+            if (room > sizeof(file_chunk)) room = sizeof(file_chunk);
+            uint16_t chunk = pbuf_copy_partial(p, file_chunk, (uint16_t)room, (uint16_t)offset);
+            if (!chunk) break;
+            if (c->ota_err == 0) {
+                int rc = img_mgmt_stream_feed(file_chunk, chunk);
+                if (rc != 0) c->ota_err = rc;
+            }
+            c->body_got += chunk;
+            offset += chunk;
+        }
+        pbuf_free(p);
+        if (c->body_got >= c->content_len) {
+            int oerr = c->ota_err;
+            bool do_arm = c->ota_arm;
+            bool do_reboot = c->ota_reboot;
+            size_t total = c->body_got;
+            c->taking_ota = false;
+            if (oerr != 0) {
+                img_mgmt_stream_abort();
+                conn_drop(tpcb);
+                snprintf(json_buf, sizeof json_buf,
+                         "{\"ok\":false,\"error\":\"ota stream failed\",\"rc\":%d}", oerr);
+                return http_reply(tpcb, 400, "application/json", json_buf);
+            }
+            uint8_t h[32];
+            memset(h, 0, sizeof h);
+            bool has_host = false;
+            uint8_t staged = 0;
+            int frc = img_mgmt_stream_finish(h, &has_host, &staged);
+            conn_drop(tpcb);
+            if (frc != 0) {
+                snprintf(json_buf, sizeof json_buf,
+                         "{\"ok\":false,\"error\":\"ota verification failed\",\"rc\":%d}", frc);
+                return http_reply(tpcb, 400, "application/json", json_buf);
+            }
+            bool armed = false, rebooting = false;
+            if (has_host && do_arm && img_mgmt_arm_inactive() == 0) armed = true;
+            if (!has_host && staged > 0 && !ota_buy_pending()) {
+                ota_seq_on_confirmed();
+            }
+            if (do_reboot && has_host) {
+                smp_os_schedule_reboot(250u);
+                rebooting = true;
+            }
+            char hhex[65];
+            for (int i = 0; i < 32; i++) snprintf(hhex + i * 2, 3, "%02x", h[i]);
+            snprintf(json_buf, sizeof json_buf,
+                     "{\"ok\":true,\"bytes\":%u,\"host_fw\":%s,\"staged_files\":%u,"
+                     "\"armed\":%s,\"rebooting\":%s,\"coproc_pending\":%s,\"hash\":\"%s\"}",
+                     (unsigned)total, has_host ? "true" : "false", (unsigned)staged,
+                     armed ? "true" : "false", rebooting ? "true" : "false",
+                     ota_seq_coproc_pending() ? "true" : "false", hhex);
             return http_reply(tpcb, 200, "application/json", json_buf);
         }
         return ERR_OK;

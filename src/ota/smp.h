@@ -82,4 +82,7 @@ void smp_fs_tick(uint32_t now_ms);
 void ota_init(void);
 void ota_tick(void);
 
+/* Seconds remaining before an unconfirmed TBYB image auto-reverts (-1 if N/A). */
+int32_t ota_tbyb_revert_remaining_s(void);
+
 #endif

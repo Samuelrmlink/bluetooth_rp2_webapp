@@ -584,6 +584,10 @@ mdns_create_outpacket(struct netif *netif, struct mdns_outmsg *msg,
   int i;
   u16_t answers = 0;
 
+  if (mdns == NULL) {
+    return ERR_VAL;
+  }
+
 #if LWIP_MDNS_SEARCH
   res = mdns_add_query_question_to_outpacket(outpkt, msg);
   if (res != ERR_OK) {
@@ -814,6 +818,7 @@ mdns_multicast_timeout_reset_ipv4(void *arg)
 {
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
+  if (mdns == NULL) { return; }
 
   LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: multicast timeout finished - IPv4\n"));
 
@@ -832,6 +837,7 @@ mdns_multicast_probe_timeout_reset_ipv4(void *arg)
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
   err_t res;
+  if (mdns == NULL) { return; }
 
   LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: multicast probe timeout finished - IPv4\n"));
 
@@ -862,6 +868,7 @@ mdns_multicast_timeout_25ttl_reset_ipv4(void *arg)
 {
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
+  if (mdns == NULL) { return; }
 
   LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: multicast timeout 1/4 of ttl finished - IPv4\n"));
 
@@ -879,6 +886,7 @@ mdns_send_multicast_msg_delayed_ipv4(void *arg)
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
   err_t res;
+  if (mdns == NULL) { return; }
 
   res = mdns_send_outpacket(&mdns->ipv4.delayed_msg_multicast, netif);
   if(res != ERR_OK) {
@@ -903,6 +911,7 @@ mdns_send_unicast_msg_delayed_ipv4(void *arg)
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
   err_t res;
+  if (mdns == NULL) { return; }
 
   res = mdns_send_outpacket(&mdns->ipv4.delayed_msg_unicast, netif);
   if(res != ERR_OK) {
@@ -927,6 +936,7 @@ void
 mdns_start_multicast_timeouts_ipv4(struct netif *netif)
 {
   struct mdns_host *mdns = netif_mdns_data(netif);
+  if (mdns == NULL) { return; }
 
   mdns_set_timeout(netif, MDNS_MULTICAST_TIMEOUT, mdns_multicast_timeout_reset_ipv4,
                    &mdns->ipv4.multicast_timeout);
@@ -951,6 +961,7 @@ mdns_multicast_timeout_reset_ipv6(void *arg)
 {
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
+  if (mdns == NULL) { return; }
 
   LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: multicast timeout finished - IPv6\n"));
 
@@ -969,6 +980,7 @@ mdns_multicast_probe_timeout_reset_ipv6(void *arg)
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
   err_t res;
+  if (mdns == NULL) { return; }
 
   LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: multicast probe timeout finished - IPv6\n"));
 
@@ -999,6 +1011,7 @@ mdns_multicast_timeout_25ttl_reset_ipv6(void *arg)
 {
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
+  if (mdns == NULL) { return; }
 
   LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: multicast timeout 1/4 of ttl finished - IPv6\n"));
 
@@ -1016,6 +1029,7 @@ mdns_send_multicast_msg_delayed_ipv6(void *arg)
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
   err_t res;
+  if (mdns == NULL) { return; }
 
   res = mdns_send_outpacket(&mdns->ipv6.delayed_msg_multicast, netif);
   if(res != ERR_OK) {
@@ -1040,6 +1054,7 @@ mdns_send_unicast_msg_delayed_ipv6(void *arg)
   struct netif *netif = (struct netif*)arg;
   struct mdns_host *mdns = netif_mdns_data(netif);
   err_t res;
+  if (mdns == NULL) { return; }
 
   res = mdns_send_outpacket(&mdns->ipv6.delayed_msg_unicast, netif);
   if(res != ERR_OK) {
@@ -1064,6 +1079,7 @@ void
 mdns_start_multicast_timeouts_ipv6(struct netif *netif)
 {
   struct mdns_host *mdns = netif_mdns_data(netif);
+  if (mdns == NULL) { return; }
 
   mdns_set_timeout(netif, MDNS_MULTICAST_TIMEOUT, mdns_multicast_timeout_reset_ipv6,
                    &mdns->ipv6.multicast_timeout);

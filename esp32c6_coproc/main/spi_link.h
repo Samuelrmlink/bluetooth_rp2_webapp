@@ -13,6 +13,7 @@ typedef struct {
     uint32_t rx_frames;
     uint32_t crc_err;
     uint32_t drops;
+    uint32_t adv_drops;
     uint32_t bad_magic;
 } spi_link_stats_t;
 
@@ -32,6 +33,13 @@ esp_err_t spi_link_init(spi_link_rx_cb_t rx_cb, spi_link_flags_cb_t flags_cb);
  *        if the target queue is full. Immediately raises IRQ=1.
  */
 esp_err_t spi_link_send(uint8_t channel, const void *payload, uint16_t len);
+
+/**
+ * @brief Queue a droppable high-priority frame (e.g. BLE LE Advertising Report)
+ *        while strictly preserving headroom in s_tx_hi_q for critical CTRL and
+ *        HCI Command Complete/Status/ACL frames.
+ */
+esp_err_t spi_link_send_droppable(uint8_t channel, const void *payload, uint16_t len);
 
 /**
  * @brief Snapshot current framing and error counters.

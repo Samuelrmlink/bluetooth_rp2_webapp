@@ -153,6 +153,8 @@ bool ota_buy_pending(void) {
 
 bool ota_bought(void) { return g_bought; }
 
+static uint8_t s_work_buf[4096] __attribute__((aligned(4)));
+uint8_t *ota_slot_work_buf(void) { return s_work_buf; }
 void ota_reserve_buy_buf(void) { /* no ROM work area on RP2040 */ }
 
 int ota_buy(void) {

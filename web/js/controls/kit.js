@@ -36,9 +36,9 @@ function row(label, input, extra) {
   return { r, note };
 }
 
-function fmt(c, v) {
+function fmt(c, v, sample) {
   if (v == null || v === '') return '—';
-  if (c.format) return c.format(v);
+  if (c.format) return c.format(v, sample);
   const n = Number(v);
   const s = Number.isFinite(n) && c.digits != null ? n.toFixed(c.digits) : String(v);
   return c.unit ? `${s} ${c.unit}` : s;
@@ -48,6 +48,7 @@ export function buildControl(c, onWrite) {
   let input;
   let set;
   let current;
+  let lastSample;
   let tick = null;
   let extraEls = [];
   const unit = document.createElement('span');
@@ -196,7 +197,7 @@ export function buildControl(c, onWrite) {
       input.type = 'button';
       input.className = 'ctl-readout';
       input.title = 'Copy…';
-      set = (v) => { input.textContent = fmt(c, v); };
+      set = (v) => { input.textContent = fmt(c, v, lastSample); };
     }
   }
 
@@ -212,7 +213,7 @@ export function buildControl(c, onWrite) {
 
   const api = {
     el: r,
-    set(v) { current = v; set(v); },
+    set(v, sample) { current = v; if (sample) lastSample = sample; set(v, false); },
     setPending(target) {
       r.classList.toggle('is-pending', target != null);
       if (target != null) set(target);

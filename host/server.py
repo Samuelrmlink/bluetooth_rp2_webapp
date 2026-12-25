@@ -25,6 +25,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import anker_cloud
 from .assets import IMPORT_MAX, AssetError, default_imports, open_store
 from .mdns import Browser
 from .wsutil import (
@@ -408,6 +409,7 @@ class Config:
         self.assets = None
         self.packs = None
         self.allow_targets = False
+        self.allow_remote_anker_login = False
         self.peers_enabled = True
 
     @property
@@ -488,6 +490,19 @@ def is_target_allowed(host, allow_all=False):
     if ip.ipv4_mapped is not None:
         return any(ip.ipv4_mapped in net for net in _ALLOWED_NETS)
     return ip.is_loopback or ip.is_link_local or ip.is_private
+
+
+def is_loopback_client(addr):
+    """True only for IPv4 127.0.0.0/8, IPv6 ::1, or IPv4-mapped loopback."""
+    if not addr:
+        return False
+    try:
+        ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
 
 
 def discover_ipv4_addrs():
@@ -1237,10 +1252,80 @@ class Handler(BaseHTTPRequestHandler):
                 return part.split("=", 1)[1].strip().strip('"')
         return ""
 
+    def _host_anker_login(self):
+        if not self.server.config.allow_remote_anker_login and not is_loopback_client(self.client_address[0]):
+            msg = "Anker sign-in is only allowed from localhost (loopback)."
+            self._send(403, js({
+                "ok": False,
+                "code": "forbidden",
+                "anker_code": 0,
+                "message": msg,
+                "error": msg,
+            }))
+            return
+        body = self._read_body(16384)
+        if body is None:
+            return
+        try:
+            req = json.loads(body.decode("utf-8")) if body else {}
+        except (UnicodeError, json.JSONDecodeError):
+            self._json_err(400, "invalid JSON body")
+            return
+        if not isinstance(req, dict):
+            self._json_err(400, "expected a JSON object")
+            return
+        email = req.get("email")
+        password = req.get("password")
+        country = req.get("country") or "US"
+        region = req.get("region") or None
+        tz_offset_sec = req.get("tz_offset_sec", 0)
+        fetch_devices = bool(req.get("fetch_devices", True))
+        result = anker_cloud.login_and_discover(
+            email,
+            password,
+            country=country,
+            region=region,
+            tz_offset_sec=tz_offset_sec,
+            fetch_devices=fetch_devices,
+        )
+        if result.get("ok"):
+            safe = {
+                "ok": True,
+                "user_id": result["user_id"],
+                "region": result["region"],
+                "country": result["country"],
+                "devices": result.get("devices") or [],
+            }
+            if result.get("warning"):
+                safe["warning"] = result["warning"]
+            self._send(200, js(safe))
+            return
+        code = result.get("code") or "anker_error"
+        msg = result.get("message") or "Anker sign-in failed."
+        status = (
+            400 if code == "bad_request"
+            else 401 if code == "auth_failed"
+            else 403 if code in ("captcha", "mfa")
+            else 502
+        )
+        self._send(status, js({
+            "ok": False,
+            "code": code,
+            "anker_code": result.get("anker_code", 0),
+            "message": msg,
+            "error": msg,
+        }))
+
     def _host_api(self, method):
         path = urlparse(self.path).path
         if len(path) > 1 and path.endswith("/"):
             path = path[:-1]
+        if path == "/api/host/anker/status" and method == "GET":
+            self._send(200, js({"ok": True, "available": True}))
+            return
+        if path == "/api/host/anker/login" and method == "POST":
+            self._host_anker_login()
+            return
         store = self.server.config.assets
         if path == "/api/host/apps" and method == "GET":
             if store is None:
@@ -1571,7 +1656,7 @@ def default_web():
 
 def build_config(
     web, mounts, board, browser, quiet=False, assets=None,
-    packs=None, allow_targets=False,
+    packs=None, allow_targets=False, allow_remote_anker_login=False,
 ):
     cfg = Config()
     cfg.web = web
@@ -1582,6 +1667,7 @@ def build_config(
     cfg.assets = assets
     cfg.packs = os.path.abspath(packs) if packs else None
     cfg.allow_targets = bool(allow_targets)
+    cfg.allow_remote_anker_login = bool(allow_remote_anker_login)
     if board is None and browser is None:
         cfg.peers_enabled = False
     return cfg
@@ -1598,6 +1684,7 @@ def serve_background(httpd):
 def run_server(
     web, addr, port, mounts, board, quiet=False, apps=None, imports=None,
     packs=None, https_port=0, allow_targets=False, lan_mdns=False,
+    allow_remote_anker_login=False,
 ):
     """Bind and serve until the process stops. Used by the CLI and by the Android app."""
     if not os.path.isfile(os.path.join(web, "index.html")):
@@ -1622,6 +1709,7 @@ def run_server(
     cfg = build_config(
         web, mounts, board, browser, quiet=quiet, assets=store,
         packs=packs, allow_targets=allow_targets,
+        allow_remote_anker_login=allow_remote_anker_login,
     )
     httpsd = None
     ips = discover_ipv4_addrs() if (https_port > 0 or addr in ("0.0.0.0", "::", "")) else []

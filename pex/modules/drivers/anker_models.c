@@ -170,9 +170,11 @@ int anker_is_report(int id, uint16_t opcode) {
 }
 
 static const int32_t V01[] = { 0, 1 };
-static const int32_t V013[] = { 0, 1, 3 };
+static const int32_t V123[] = { 1, 2, 3 };
 static const int32_t V04[] = { 0, 1, 2, 3, 4 };
 static const int32_t V03[] = { 0, 1, 2, 3 };
+static const int32_t V_DEV_TO[] = { 0, 30, 60, 120, 240, 360, 720, 1440 };
+static const int32_t V_SCR_TO[] = { 20, 30, 60, 300, 1800 };
 static const char *const N_AI[] = { "ai", "standard" };
 static const int32_t N_AI_V[] = { 0, 1 };
 static const char *const N_FIX[] = { "c1_priority", "laptop_mode" };
@@ -184,11 +186,19 @@ static const char *const N_LANG[] = { "en", "zh", "ja", "de" };
 static const anker_setter SET_A1761[] = {
     { "ac_output_enabled", 0x004A, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
     { "car_output_enabled", 0x004B, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
-    { "ambient_light", 0x004F, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 3, 0, 0, 1, 0, V013, NULL, NULL, {{0}} },
+    { "ambient_light", 0x004F, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 5, 0, 0, 1, 0, V04, NULL, NULL, {{0}} },
     { "screen_enabled", 0x0052, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
     { "ac_countdown_s", 0x0042, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U32, 0, 0, 1, 0, 0, 0, 0, 86400, NULL, NULL, NULL, {{0}} },
     { "car_countdown_s", 0x0043, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U32, 0, 0, 1, 0, 0, 0, 0, 86400, NULL, NULL, NULL, {{0}} },
     { "ac_charge_power_w", 0x0044, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U16, 0, 0, 1, 0, 0, 0, 100, 1300, NULL, NULL, NULL, {{0}} },
+    { "device_timeout_min", 0x0045, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U16, 0, 0, 1, 8, 0, 0, 1, 0, V_DEV_TO, NULL, NULL, {{0}} },
+    { "screen_timeout_s", 0x0046, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U16, 0, 0, 1, 5, 0, 0, 1, 0, V_SCR_TO, NULL, NULL, {{0}} },
+    { "lcd_brightness", 0x004C, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 3, 0, 0, 1, 0, V123, NULL, NULL, {{0}} },
+    { "temp_unit", 0x0050, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
+    { "ultra_fast_charging", 0x005E, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
+    { "car_power_saving", 0x0076, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
+    { "smart_ac_output", 0x0077, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
+    { "output_port_memory", 0x0079, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
 };
 
 static const anker_setter SET_A2687[] = {
@@ -582,6 +592,8 @@ typedef struct {
     int active[3];
     uint32_t cd[3], rem[3];
     int have_ss, ss_on;
+    int have_f7, port_mem;
+    int have_f8, car_ps, smart_ac;
 } derived_t;
 
 static void emit_port(const anker_emit *em, const char *key, const uint8_t *v, size_t n, int idx, derived_t *d) {
@@ -629,14 +641,28 @@ static void emit_one(const anker_emit *em, uint8_t kind, const char *name, const
     int has = take_num(in, &num);
     switch (kind) {
     case K_NUM:
-        if (has) { em->i64(em->ctx, name, (int64_t)num); }
+        if (has) {
+            em->i64(em->ctx, name, (int64_t)num);
+            if (in->tag == 0xf7 && d) {
+                d->have_f7 = 1;
+                d->port_mem = (num & 1u) != 0;
+            }
+        }
         break;
     case K_TENTH:
         if (has) { em->num(em->ctx, name, (double)num * 0.1); }
         break;
     case K_STR:
-        if (p && n) { put_str(em, name, p, n); }
-        else if (in->val && in->val_len) { put_str(em, name, in->val, in->val_len); }
+        if (p && n) {
+            put_str(em, name, p, n);
+            if (in->tag == 0xf8 && d && n >= 2) {
+                d->have_f8 = 1;
+                d->car_ps = (p[0] == 2);
+                d->smart_ac = (p[1] == 2);
+            }
+        } else if (in->val && in->val_len) {
+            put_str(em, name, in->val, in->val_len);
+        }
         break;
     case K_PWR:
         emit_port(em, name, p, n, (int)in->tag - 0xa5, d);
@@ -919,6 +945,13 @@ int anker_decode_filtered(int id, anker_next_fn next, void *st, int want_unknown
             em->str(em->ctx, k, uhex[i]);
         }
         em->end(em->ctx);
+    }
+    if (id == ANKER_MODEL_A1761) {
+        if (d.have_f7) { em->i64(em->ctx, "output_port_memory", d.port_mem ? 1 : 0); }
+        if (d.have_f8) {
+            em->i64(em->ctx, "car_power_saving", d.car_ps ? 1 : 0);
+            em->i64(em->ctx, "smart_ac_output", d.smart_ac ? 1 : 0);
+        }
     }
     if (id == ANKER_MODEL_A2687) {
         for (int i = 0; i < 3; i++) {

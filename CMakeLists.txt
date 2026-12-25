@@ -624,7 +624,7 @@ if(CONFIG_OTA)
     # MCUmgr/SMP on UDP 1337. See src/ota/ and partitions.json.
     target_sources(btgw PRIVATE
         src/ota/cbor.c src/ota/smp.c src/ota/smp_udp.c src/ota/ota_slot.c
-        src/ota/delta.c src/ota/img_mgmt.c src/ota/os_mgmt.c src/ota/fs_mgmt.c src/ota/stat_mgmt.c
+        src/ota/delta.c src/ota/bundle.c src/ota/ota_seq.c src/ota/img_mgmt.c src/ota/os_mgmt.c src/ota/fs_mgmt.c src/ota/stat_mgmt.c
         src/ota/ota_ops.c)
     if(NOT CONFIG_PROTO_ANKER_CRYPTO)
         target_sources(btgw PRIVATE src/crypto/sha256.c)

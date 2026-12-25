@@ -6,9 +6,13 @@
  * firmware's task system -- plus a `main` pseudo-task whose context-switch
  * count is the number of loop passes.
  */
+#include "autoconf.h"
 #include "ota/smp.h"
 #include "ota/ota_slot.h"
-#include "autoconf.h"
+#include "ota/ota_stream.h"
+#if CONFIG_OTA
+#include "ota/ota_seq.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -61,10 +65,16 @@ static int h_taskstat(const smp_req_t *req, cbor_enc_t *e) {
     return 0;
 }
 
+void smp_os_schedule_reboot(uint32_t delay_ms) {
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    reset_at_ms = now + (delay_ms ? delay_ms : 150u);
+    if (reset_at_ms == 0) { reset_at_ms = 1; }
+}
+
 static int h_reset(const smp_req_t *req, cbor_enc_t *e) {
     (void)req; (void)e;
     /* Deferred so the reply gets out first. */
-    reset_at_ms = to_ms_since_boot(get_absolute_time()) + 150;
+    smp_os_schedule_reboot(150u);
     return 0;
 }
 
@@ -112,6 +122,9 @@ static int h_bootloader_info(const smp_req_t *req, cbor_enc_t *e) {
 
 void smp_os_tick(uint32_t now) {
     passes++;
+#if CONFIG_OTA
+    ota_seq_poll(now);
+#endif
     if (reset_at_ms && (int32_t)(now - reset_at_ms) >= 0) {
         ota_reboot(img_mgmt_test_armed());
     }

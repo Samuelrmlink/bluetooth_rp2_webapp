@@ -49,6 +49,10 @@ def main(argv=None):
         help="allow non-private hosts in /api/target/ and /ws/target/ dynamic proxy",
     )
     parser.add_argument(
+        "--allow-remote-anker-login", action="store_true", default=False,
+        help="allow non-loopback clients to call POST /api/host/anker/login (off by default)",
+    )
+    parser.add_argument(
         "--lan-mdns", action="store_true", default=False,
         help="enable local LAN mDNS browsing on UDP 5353 (off by default)",
     )
@@ -68,6 +72,7 @@ def main(argv=None):
             packs=args.packs, https_port=args.https_port,
             allow_targets=args.allow_targets,
             lan_mdns=args.lan_mdns,
+            allow_remote_anker_login=args.allow_remote_anker_login,
         )
     except ConfigError as exc:
         sys.exit(str(exc))

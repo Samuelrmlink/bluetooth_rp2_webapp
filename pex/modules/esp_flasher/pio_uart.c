@@ -77,9 +77,8 @@ const uint16_t pio_uart_rx_prog[8] = {
     0x8000u,
 };
 
-#define PIO_UART_DMA_RING_WORDS 256u
-#define PIO_UART_DMA_RING_BYTES (PIO_UART_DMA_RING_WORDS * 4u)
-#define PIO_UART_DMA_RING_MASK  (PIO_UART_DMA_RING_WORDS - 1u)
+#define PIO_UART_DMA_RING_WORDS     256u
+#define PIO_UART_DMA_RING_MIN_WORDS 64u
 
 typedef struct {
     int            open;
@@ -89,6 +88,7 @@ typedef struct {
     int            reset_claimed;
     int            boot_claimed;
     uint32_t      *rx_ring;
+    uint32_t       rx_ring_words;
     int            dma_active;
     uint32_t       rx_tail;
     uint32_t       rx_overruns;
@@ -154,15 +154,30 @@ static void start_dma_rx(void) {
         return;
     }
     if (!s_uart.rx_ring) {
-        s_uart.rx_ring = (uint32_t *)pex_alloc_ex(
-            PIO_UART_DMA_RING_BYTES, PEX_MEM_DMA | PIO_UART_DMA_RING_BYTES);
+        /* Try 256-word (1 KB) ring first, then fall back to 64-word (256 B) ring
+         * if the PEX pool is tight or fragmented so ROM SLIP replies (>8 B) never
+         * overflow the bare 8-word PIO FIFO. */
+        uint32_t words = PIO_UART_DMA_RING_WORDS;
+        while (words >= PIO_UART_DMA_RING_MIN_WORDS) {
+            uint32_t bytes = words * 4u;
+            uint32_t *ring = (uint32_t *)pex_alloc_ex(bytes, PEX_MEM_DMA | bytes);
+            if (ring) {
+                s_uart.rx_ring = ring;
+                s_uart.rx_ring_words = words;
+                break;
+            }
+            words >>= 1;
+        }
         if (!s_uart.rx_ring) {
+            pex_log(PEX_LOG_WARN, "esp_flasher: DMA RX ring alloc failed; capping baud to 115200");
             return;
         }
     }
-    memset(s_uart.rx_ring, 0, PIO_UART_DMA_RING_BYTES);
-    if (pex_pio_dma_rx(s_uart.rx_h, s_uart.rx_ring, PIO_UART_DMA_RING_WORDS) == PEX_OK) {
+    memset(s_uart.rx_ring, 0, s_uart.rx_ring_words * 4u);
+    if (pex_pio_dma_rx(s_uart.rx_h, s_uart.rx_ring, s_uart.rx_ring_words) == PEX_OK) {
         s_uart.dma_active = 1;
+    } else {
+        pex_log(PEX_LOG_WARN, "esp_flasher: pex_pio_dma_rx failed; capping baud to 115200");
     }
 }
 
@@ -172,6 +187,7 @@ static void pio_uart_close(void *ctx) {
     if (s_uart.rx_ring) {
         pex_free(s_uart.rx_ring);
         s_uart.rx_ring = NULL;
+        s_uart.rx_ring_words = 0u;
     }
     if (s_uart.tx_h >= 0) {
         if (pex_avail(pex_pio_enable))  { (void)pex_pio_enable(s_uart.tx_h, 0); }
@@ -302,6 +318,7 @@ static int pio_uart_set_baud(void *ctx, uint32_t baud) {
     (void)ctx;
     if (!s_uart.open || s_uart.tx_h < 0 || s_uart.rx_h < 0) { return PEX_ESTATE; }
     if (baud < 9600u || baud > 3000000u) { return PEX_EINVAL; }
+    if (!s_uart.dma_active && baud > 115200u) { return PEX_ENOTSUP; }
 
     /* Drain TX FIFO briefly (bounded <= 10 ms) so stop bit finishes cleanly */
     if (pex_avail(pex_pio_levels)) {
@@ -378,19 +395,20 @@ static int pio_uart_read(void *ctx, uint8_t *buf, size_t cap) {
     if (cap == 0u) { return 0; }
 
     size_t got = 0u;
-    if (s_uart.dma_active && s_uart.rx_ring) {
+    if (s_uart.dma_active && s_uart.rx_ring && s_uart.rx_ring_words > 0u) {
         uint32_t head = 0u;
         if (pex_pio_dma_rx_head(s_uart.rx_h, &head) != PEX_OK) {
             return 0;
         }
+        uint32_t mask = s_uart.rx_ring_words - 1u;
         uint32_t avail = head - s_uart.rx_tail;
-        if (avail > PIO_UART_DMA_RING_WORDS) {
-            s_uart.rx_overruns += (avail - PIO_UART_DMA_RING_WORDS);
-            s_uart.rx_tail = head - PIO_UART_DMA_RING_WORDS;
-            avail = PIO_UART_DMA_RING_WORDS;
+        if (avail > s_uart.rx_ring_words) {
+            s_uart.rx_overruns += (avail - s_uart.rx_ring_words);
+            s_uart.rx_tail = head - s_uart.rx_ring_words;
+            avail = s_uart.rx_ring_words;
         }
         while (got < cap && s_uart.rx_tail != head) {
-            uint32_t w = s_uart.rx_ring[s_uart.rx_tail & PIO_UART_DMA_RING_MASK];
+            uint32_t w = s_uart.rx_ring[s_uart.rx_tail & mask];
             buf[got++] = (uint8_t)(w >> 24);
             s_uart.rx_tail++;
         }

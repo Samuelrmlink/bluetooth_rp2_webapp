@@ -9,7 +9,14 @@
 #include "anker_adv.h"
 #include "anker_wire.h"
 #include "anker_models.h"
+#ifdef ANKER_BUILTIN_CODEC
+#include "anker_codec_fallback.h"
+#endif
 #include <string.h>
+
+PEX_WEAK_IMPORT(pex_psram_info);
+PEX_WEAK_IMPORT(pex_psram_alloc);
+PEX_WEAK_IMPORT(pex_psram_free);
 
 PEX_WEAK_IMPORT(pexlua_newtable);
 PEX_WEAK_IMPORT(pexlua_register);
@@ -108,15 +115,19 @@ typedef struct {
     uint8_t want_snapshot;
     uint8_t force_emit;
     uint8_t rb_dirty;
+    uint8_t pair_waiting;
+    uint32_t pair_t0;
+    uint32_t pair_next_ms;
 } sess_t;
 
-static sess_t S[2];
 /* pex_bt_devices returns the first `max` LE devices in registry order, not
  * by RSSI. The gateway keeps 48 (BT_REGISTRY_MAX). A shorter list hides a
  * charger behind other advertisers, which is the normal case in a car.
  * Decrypt and the JSON scratch are unused while a slot is only hunting, and
- * link events are delivered after the tick, so they share this object. A
- * separate 48-entry table would grow RW past the bytes reserved at boot. */
+ * link events are delivered after the tick, so they share this object.
+ * The ~19.6 KB workspace (two sessions + IO scratch) lives in PSRAM when
+ * available (e.g. Fruit Jam) and otherwise in pex_alloc_long(), keeping the
+ * module's static RW reservation under 1 KB so it loads alongside usb_meter. */
 #define ANKER_SCAN_MAX 48
 /* While a station is missing: a 25 s scan burst once a minute (low priority). */
 #define ANKER_SCAN_BURST_MS  25000u
@@ -124,11 +135,21 @@ static sess_t S[2];
 #define ANKER_HB_MS          10000u
 #define ANKER_PWR_MAX_MS      5000u
 #define ANKER_SNAP_GAP_MS      200u
-static union {
-    pex_bt_dev_t dev[ANKER_SCAN_MAX];
-    uint8_t dec[640];
-    char emit[3072];
-} s_io;
+#define ANKER_PAIR_WAIT_MS  120000u
+#define ANKER_PAIR_RETRY_MS   3000u
+typedef struct {
+    sess_t slots[2];
+    union {
+        pex_bt_dev_t dev[ANKER_SCAN_MAX];
+        uint8_t dec[640];
+        char emit[3072];
+    } io;
+} anker_dyn_t;
+static anker_dyn_t *s_dyn;
+static uint8_t s_dyn_in_psram;
+static uint8_t s_use_host_codec;
+#define S    (s_dyn->slots)
+#define s_io (s_dyn->io)
 static uint8_t g_priv[32];
 static char g_user[48], g_tz[48], g_client[24], g_region[8];
 static char g_target[24], g_target2[24];
@@ -743,6 +764,7 @@ static void enter_stream(sess_t *s) {
 static void release_sessions(void) {
     s_stop = 1;
     s_running = 0;
+    if (!s_dyn) { return; }
     for (int i = 0; i < 2; i++) {
         sess_t *s = &S[i];
         if (!s->on) { continue; }
@@ -776,6 +798,7 @@ static void drop_link(sess_t *s) {
     s->have_session = 0;
     s->neg_on = 0;
     s->streaming = 0;
+    s->pair_waiting = 0;
     s->last_body_len = 0;
     s->seq = 0;
     s->last_emit_ms = 0;
@@ -798,6 +821,7 @@ static void fail_attempt(sess_t *s) {
     s->tx_len = 0;
     s->have_session = 0;
     s->neg_on = 0;
+    s->pair_waiting = 0;
     if (s->attempts < 4) {
         s->st = ST_GAP;
         s->t0 = pex_ms();
@@ -882,6 +906,21 @@ static void after_auth(sess_t *s) {
     enter_stream(s);
 }
 
+static void emit_pair_event(const sess_t *s, const char *topic, int paired, int status, uint32_t timeout_s) {
+    if (!s || !s->addr_str[0]) { return; }
+    pex_jw_t w;
+    pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
+    pex_jw_obj(&w, NULL);
+    pex_jw_str(&w, "addr", s->addr_str);
+    if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+    if (s->model_name[0]) { pex_jw_str(&w, "model", s->model_name); }
+    if (timeout_s) { pex_jw_int(&w, "timeout_s", (int64_t)timeout_s); }
+    if (status >= 0) { pex_jw_int(&w, "status", (int64_t)status); }
+    if (paired >= 0) { pex_jw_bool(&w, "paired", paired != 0); }
+    pex_jw_end(&w);
+    if (pex_jw_finish(&w) >= 0) { pex_bus_emit(topic, s_io.emit); }
+}
+
 static void on_neg_ok(sess_t *s) {
     uint8_t epb[4];
     anker_le32(anker_epoch(pex_ms()), epb);
@@ -921,6 +960,11 @@ static void on_neg_ok(sess_t *s) {
         s->np = NP_AUTH;
         break;
     case NP_AUTH:
+        if (s->pair_waiting) {
+            s->pair_waiting = 0;
+            pex_log(PEX_LOG_INFO, "anker: button-press pairing confirmed by %s", s->addr_str);
+            emit_pair_event(s, "profile.anker.pair_done", 1, 0, 0);
+        }
         s->np = NP_AUTH;
         after_auth(s);
         return;
@@ -948,7 +992,29 @@ static void on_neg_fail(sess_t *s) {
         return;
     }
     if (s->np == NP_AUTH) {
-        pex_log(PEX_LOG_WARN, "anker: 0x0027 was not accepted; the device may refuse to report");
+        if (s->fail_why == WHY_STATUS && s->got_status != 0) {
+            uint32_t now = pex_ms();
+            if (!s->pair_waiting) {
+                s->pair_waiting = 1;
+                s->pair_t0 = now;
+                pex_log(PEX_LOG_WARN,
+                        "anker: 0x0027 rejected (status=%u) -- press the IoT/pairing button on %s within 120 s",
+                        (unsigned)s->got_status, s->addr_str);
+                emit_pair_event(s, "profile.anker.pair_prompt", -1, (int)s->got_status,
+                                ANKER_PAIR_WAIT_MS / 1000u);
+            }
+            if ((uint32_t)(now - s->pair_t0) < ANKER_PAIR_WAIT_MS) {
+                s->pair_next_ms = now + ANKER_PAIR_RETRY_MS;
+                if (s_hs == slot_of(s)) { s_hs_at = now; }
+                s->phase = PH_IDLE;
+                return;
+            }
+            s->pair_waiting = 0;
+            pex_log(PEX_LOG_WARN, "anker: 120 s button-press pairing window expired for %s", s->addr_str);
+            emit_pair_event(s, "profile.anker.pair_done", 0, (int)s->got_status, 0);
+        } else {
+            pex_log(PEX_LOG_WARN, "anker: 0x0027 was not accepted; the device may refuse to report");
+        }
         after_auth(s);
         return;
     }
@@ -982,6 +1048,7 @@ static int build_neg(sess_t *s) {
     }
     if (s->np == NP_0029) {
         item_bytes(&it[ni++], 0xa1, ep, 4);
+        if (g_user[0]) { item_bytes(&it[ni++], 0xa2, (const uint8_t *)g_user, (uint16_t)strlen(g_user)); }
         return emit_launch(s, FT_ZX, 0x0029, it, ni, 0x0829, 3000, 0, 0, 0);
     }
     if (s->np == NP_0005) {
@@ -1065,6 +1132,7 @@ static void begin_neg(sess_t *s) {
     s->neg_on = s->fam_gcm;
     s->have_session = 0;
     s->cbc_cand = 0;
+    s->pair_waiting = 0;
     pex_codec_reasm_reset(s->reasm);
     pex_log(PEX_LOG_INFO, "anker: link up, negotiating %s first", s->fam_gcm ? "gcm" : "cbc");
 }
@@ -1480,6 +1548,12 @@ static void slot_tick(sess_t *s) {
         return;
     }
     if (s->st == ST_NEG) {
+        if (s->pair_waiting && s_hs == slot_of(s)) {
+            s_hs_at = pex_ms();
+            if (s->phase == PH_IDLE && (int32_t)(pex_ms() - s->pair_next_ms) < 0) {
+                return;
+            }
+        }
         if (s_hs == slot_of(s) && pex_ms() - s_hs_at > 45000u) {
             pex_log(PEX_LOG_WARN, "anker: handshake took more than 45 s");
             fail_attempt(s);
@@ -2084,10 +2158,94 @@ static void reset_slot(sess_t *s, int on, const char *target) {
     if (target) { copy_str(s->target, sizeof s->target, target); }
 }
 
+static int alloc_dyn(void) {
+    if (s_dyn) { return PEX_OK; }
+    s_dyn_in_psram = 0;
+    if (pex_has(PEX_GROUP_PSRAM) >= 0x00010000u &&
+        pex_avail(pex_psram_info) && pex_avail(pex_psram_alloc)) {
+        pex_psram_info_t pi;
+        if (pex_psram_info(&pi) == PEX_OK && pi.present && pi.largest_free >= sizeof *s_dyn) {
+            s_dyn = (anker_dyn_t *)pex_psram_alloc(sizeof *s_dyn);
+            if (s_dyn) { s_dyn_in_psram = 1; }
+        }
+    }
+    if (!s_dyn) {
+        s_dyn = (anker_dyn_t *)pex_alloc_long(sizeof *s_dyn);
+    }
+    if (!s_dyn) { return PEX_ENOMEM; }
+    memset(s_dyn, 0, sizeof *s_dyn);
+    return PEX_OK;
+}
+
+static void free_dyn(void) {
+    if (!s_dyn) { return; }
+    memset(s_dyn, 0, sizeof *s_dyn);
+    if (s_dyn_in_psram && pex_avail(pex_psram_free)) { pex_psram_free(s_dyn); }
+    else { pex_free(s_dyn); }
+    s_dyn = NULL;
+    s_dyn_in_psram = 0;
+}
+
+static void derive_local_guest_key(uint8_t out[32]) {
+    uint8_t uid[16];
+    memset(uid, 0, sizeof uid);
+    int ul = pex_board_uid(uid, sizeof uid);
+    if (ul <= 0) { ul = 8; }
+    uint32_t st = 0x811c9dc5u;
+    for (int i = 0; i < ul; i++) {
+        st ^= uid[i];
+        st *= 0x01000193u;
+    }
+    st ^= 0x414e4b52u; /* "ANKR" */
+    for (int i = 0; i < 32; i++) {
+        st ^= (uint32_t)(i + 1) * 0x9e3779b9u;
+        st ^= st << 13;
+        st ^= st >> 17;
+        st ^= st << 5;
+        out[i] = (uint8_t)(st & 0xffu);
+    }
+    /* Clamp MSB < 0xFF so scalar is strictly within secp256r1 [1, n-1]. */
+    out[0] &= 0x7fu;
+    out[31] |= 0x01u;
+}
+
+static void derive_local_guest_uuid(char out[48]) {
+    uint8_t uid[16];
+    memset(uid, 0, sizeof uid);
+    int ul = pex_board_uid(uid, sizeof uid);
+    if (ul <= 0) { ul = 8; }
+    uint32_t st = 0x243f6a88u;
+    for (int i = 0; i < ul; i++) {
+        st ^= uid[i];
+        st *= 0x01000193u;
+    }
+    uint8_t b[16];
+    for (int i = 0; i < 16; i++) {
+        st ^= (uint32_t)(i + 17) * 0x85ebca6bu;
+        st ^= st << 13;
+        st ^= st >> 17;
+        st ^= st << 5;
+        b[i] = (uint8_t)(st & 0xffu);
+    }
+    b[6] = (uint8_t)((b[6] & 0x0fu) | 0x40u); /* UUID v4 */
+    b[8] = (uint8_t)((b[8] & 0x3fu) | 0x80u); /* RFC 4122 variant */
+    pex_snprintf(out, 48,
+                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
 int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     (void)host;
     switch (reason) {
-    case PEX_INIT:
+    case PEX_INIT: {
+#ifdef ANKER_BUILTIN_CODEC
+        s_use_host_codec = (uint8_t)anker_fb_init();
+#else
+        s_use_host_codec = 1;
+#endif
+        int rc = alloc_dyn();
+        if (rc < 0) { return rc; }
         anker_set_ghash(ghash_wrap);
         pex_bus_op("anker.set", op_set, NULL);
         pex_bus_op("anker.setters", op_setters, NULL);
@@ -2095,23 +2253,33 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("anker.history", op_hist, NULL);
         pex_bus_op("anker.snapshot", op_snapshot, NULL);
         return PEX_OK;
+    }
     case PEX_LUA_OPEN:
         if (!pex_avail(pexlua_newtable)) { return PEX_ENOTSUP; }
         pexlua_newtable(arg, 0, 4);
         pexlua_register(arg, s_regs, 4);
         return 1;
     case PEX_APP_RUN: {
+        if (!s_dyn) {
+            int rc = alloc_dyn();
+            if (rc < 0) { return rc; }
+        }
         char key[80];
         int kn = pex_sys_secret("anker", "private_key", key, sizeof key);
+        int local_key = 0;
         if (kn < 0 || parse_key(key, g_priv) != 0) {
-            memset(key, 0, sizeof key);
-            pex_log(PEX_LOG_ERR, "anker: cfg/anker.json has no 32-byte private_key");
-            return PEX_EINVAL;
+            derive_local_guest_key(g_priv);
+            local_key = 1;
+            pex_log(PEX_LOG_INFO, "anker: no cfg/anker.json private_key; using local guest P-256 key");
         }
         memset(key, 0, sizeof key);
         g_have_key = 1;
         load_cfg(arg);
-        if (!g_user[0]) { pex_log(PEX_LOG_WARN, "anker: no user_id; the device may refuse to report"); }
+        if (!g_user[0]) {
+            derive_local_guest_uuid(g_user);
+            pex_log(PEX_LOG_INFO, "anker: no user_id in cfg; using local guest UUID %s", g_user);
+        }
+        (void)local_key;
         s_stop = 0;
         s_running = 1;
         reset_slot(&S[0], 1, g_target);
@@ -2122,7 +2290,10 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         if (s_listen < 0) { s_running = 0; return s_listen; }
         s_task = pex_sched_every(50, tick, NULL);
         if (s_task <= 0) { s_running = 0; return s_task; }
-        pex_log(PEX_LOG_INFO, "anker: running%s", S[1].on ? " (two devices)" : "");
+        pex_log(PEX_LOG_INFO, "anker: running%s (codec=%s, mem=%s)",
+                S[1].on ? " (two devices)" : "",
+                s_use_host_codec ? "host" : "builtin",
+                s_dyn_in_psram ? "psram" : "heap");
         return PEX_OK;
     }
     case PEX_APP_STOP:
@@ -2130,6 +2301,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         return PEX_OK;
     case PEX_DEINIT:
         release_sessions();
+        free_dyn();
         memset(g_priv, 0, sizeof g_priv);
         return PEX_OK;
     default:

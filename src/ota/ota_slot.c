@@ -1,4 +1,5 @@
 #include "ota/ota_slot.h"
+#include "ota/ota_stream.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -185,24 +186,19 @@ static inline uint32_t primask(void) {
     return v;
 }
 
-/* The ROM work area for explicit_buy. It used to be a static 4 KB buffer.
- * That left the C heap (BSS end .. 0x20080000) at 5572 bytes. newlib turns
- * the radio's malloc(4096) in cyw43_driver_init into an 8192-byte sbrk, so
- * 1.249 .. 1.252 panicked in check_alloc before the first crumb. The buffer
- * is taken from that heap once the radio's own malloc has been freed, and
- * held so a later confirm does not depend on whatever else has allocated. */
-static uint8_t *buy_buf;
+/* Shared 4 KB internal-SRAM work buffer used by rom_explicit_buy() and by
+ * img_mgmt's held-back sector 0 during OTA uploads (mutually exclusive:
+ * ota_buy() aborts any active upload before calling rom_explicit_buy()).
+ * Eliminates the 4 KB C-heap malloc() in ota_reserve_buy_buf() completely. */
+static uint8_t s_work_buf[4096] __attribute__((aligned(4)));
 
-void ota_reserve_buy_buf(void) {
-    if (buy_buf) return;
-    buy_buf = malloc(4096);
-    if (!buy_buf) printf("ota: no buy buffer\n");
-}
+uint8_t *ota_slot_work_buf(void) { return s_work_buf; }
+
+void ota_reserve_buy_buf(void) {}
 
 int ota_buy(void) {
     if (!ota_buy_pending()) return 0;
-    if (!buy_buf) ota_reserve_buy_buf();
-    if (!buy_buf) return -1;
+    img_mgmt_stream_abort();
     watchdog_update();
     /* NOT inside our own flash_safe_execute(): since SDK 2.3.0
      * rom_explicit_buy() is a wrapper that runs the ROM call under
@@ -216,8 +212,12 @@ int ota_buy(void) {
      * pending; root-caused through the probe). The same nesting is what
      * "rom_flash_op() took the USB-NCM link down" was, below. */
     uint64_t t0 = time_us_64();
-    int rc = rom_explicit_buy(buy_buf, 4096);
+    int rc = rom_explicit_buy(s_work_buf, sizeof s_work_buf);
     uint32_t took_us = (uint32_t)(time_us_64() - t0);
+    /* RP2350 bootrom explicit_buy() clears WATCHDOG_CTRL_ENABLE to cancel its
+     * TBYB revert timer, which otherwise leaves the firmware with no hardware
+     * watchdog for the rest of the boot. Re-arm the 8 s main-loop watchdog. */
+    watchdog_enable(8000, true);
     if (rc == 0) {
         bought = true;
         rom_get_boot_info(&boot);
@@ -225,9 +225,10 @@ int ota_buy(void) {
          * on a version downgrade (RP2350 datasheet 5.1.17), so we do NOT do it
          * again here -- that was a redundant second flash blackout. */
     }
-    printf("ota: explicit_buy -> %d in %lu us (tbyb now %02x, interrupts %s)\n",
+    printf("ota: explicit_buy -> %d in %lu us (tbyb now %02x, interrupts %s, wdog %s)\n",
            rc, (unsigned long)took_us, boot.tbyb_and_update_info,
-           primask() ? "STILL MASKED" : "on");
+           primask() ? "STILL MASKED" : "on",
+           (watchdog_hw->ctrl & WATCHDOG_CTRL_ENABLE_BITS) ? "on" : "OFF");
     return rc;
 }
 

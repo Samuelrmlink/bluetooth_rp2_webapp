@@ -91,7 +91,7 @@ int pex_bus_call(const char *op, const char *params_json, char *reply, size_t ca
         if (strcmp(op, "c6.quiesce") == 0) {
             bool hold = false;
             if (params_json) { (void)api_json_bool(params_json, "hold", &hold); }
-            if (!esp_c6_spi_quiesce(hold)) { return PEX_EBUSY; }
+            if (!esp_c6_spi_quiesce_owned(hold, pex_self())) { return PEX_EBUSY; }
             int n = snprintf(reply, cap, "{\"quiesced\":%s}",
                              esp_c6_spi_is_quiesced() ? "true" : "false");
             return (n < 0) ? PEX_EINVAL : ((size_t)n < cap ? n : (int)(cap - 1u));
