@@ -45,6 +45,7 @@
 
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { gzipSync, constants as zc } from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -60,6 +61,25 @@ const DYN = '__btgwdyn:';
 const CSS = ['css/shell.css', 'css/app.css'];   // page stylesheets, in order
 const ENTRY = 'js/app.js';
 const BLOCK = 4096;                              // LittleFS block
+const SHELL_API = 1;
+
+// Unified BTGW version matching cmake/btgw_version.cmake: 2.0.<git_count * 10>.
+function autoVersion(repoDir = REPO) {
+  try {
+    const out = execFileSync('git', ['rev-list', '--count', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (/^\d+$/.test(out)) {
+      const patch = Number(out) * 10;
+      if (Number.isFinite(patch) && patch >= 0 && patch <= 65535) {
+        return `2.0.${patch}`;
+      }
+    }
+  } catch { /* fallback when built outside git */ }
+  return '2.0.0';
+}
 
 function args() {
   const a = {
@@ -244,7 +264,13 @@ const hash = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 const gz = (buf) => gzipSync(buf, { level: zc.Z_BEST_COMPRESSION });
 
 function page(manifest) {
-  const loader = fs.readFileSync(path.join(WEB, 'dev', 'pack-loader.js'), 'utf8');
+  let loader = fs.readFileSync(path.join(WEB, 'dev', 'pack-loader.js'), 'utf8');
+  if (!loader.includes('shellApi:')) {
+    loader = loader.replace(
+      'appVersion: pack.appVersion || M.appVersion || null,',
+      'appVersion: pack.appVersion || M.appVersion || null,\n      shellApi: pack.shellApi || M.shellApi || 1,',
+    );
+  }
   let html = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
   const before = html;
   html = html.replace(/[ \t]*<link rel="stylesheet" href="css\/[^"]+">\n/g, '');
@@ -374,15 +400,17 @@ async function main() {
     console.error(problems.join('\n'));
     process.exit(1);
   }
-  if (a.layout === 'files') return writeFiles(a, pick, shipped, files);
+  const explicitVersion = !!a.version;
+  const appVersion = a.version || autoVersion(REPO);
+
+  if (a.layout === 'files') return writeFiles(a, pick, shipped, files, appVersion);
 
   const packs = [];   // { id, name, text }
   const coreFiles = {};
   for (const c of CSS) coreFiles[c] = fs.readFileSync(path.join(WEB, c), 'utf8');
   for (const f of files) if (own.get(f) === 'core') coreFiles[f] = src.get(f);
   const coreV = hash(JSON.stringify(coreFiles));
-  const coreObj = { v: coreV, entry: ENTRY, css: CSS, files: coreFiles };
-  if (a.version) coreObj.appVersion = a.version;
+  const coreObj = { v: coreV, entry: ENTRY, css: CSS, files: coreFiles, appVersion, shellApi: SHELL_API };
   packs.push({ id: 'core', name: 'pack.json', v: coreV, text: JSON.stringify(coreObj) });
 
   const table = {};
@@ -411,8 +439,9 @@ async function main() {
     shipped: [...shipped].filter((id) => id !== 'core'),
     table,
     owner: fileOwner,
+    appVersion,
+    shellApi: SHELL_API,
   };
-  if (a.version) manifest.appVersion = a.version;
   const html = page(manifest);
 
   for (const d of ['js', 'css', 'p']) if (fs.existsSync(path.join(a.out, d))) fs.rmSync(path.join(a.out, d), { recursive: true });
@@ -427,12 +456,17 @@ async function main() {
     rows.push([name, raw.length, z.length]);
   }
   const listing = rows.map(([n, , z]) => ({ path: `${n}.gz`, bytes: z }));
-  const packMeta = { profile: pick.name, features: manifest.shipped, files: listing };
-  if (a.version) packMeta.appVersion = a.version;
+  const packMeta = {
+    profile: pick.name,
+    appVersion,
+    shellApi: SHELL_API,
+    features: manifest.shipped,
+    files: listing,
+  };
   fs.writeFileSync(path.join(a.out, 'pack.manifest.json'), JSON.stringify(packMeta, null, 1) + '\n');
 
   let indexPath = a.packsIndex;
-  if (!indexPath && a.version) {
+  if (!indexPath && (explicitVersion || a.updateIndex)) {
     const parentIndex = path.join(path.dirname(a.out), 'index.json');
     if (a.updateIndex) {
       indexPath = parentIndex;
@@ -446,7 +480,7 @@ async function main() {
     }
   }
   if (indexPath) {
-    const ver = a.version || path.basename(a.out);
+    const ver = appVersion || path.basename(a.out);
     updatePacksIndex(indexPath, a.out, ver, coreV, manifest.shipped);
   }
   if (a.quiet) return;
@@ -459,7 +493,7 @@ async function main() {
 }
 
 // The selection as separate files, each with its .gz beside it.
-function writeFiles(a, pick, shipped, files) {
+function writeFiles(a, pick, shipped, files, appVersion = autoVersion(REPO)) {
   const table = {};
   for (const id of shipped) table[id] = TABLE[id];
   const out = [
@@ -482,7 +516,12 @@ function writeFiles(a, pick, shipped, files) {
     blocks += Math.ceil(z.length / BLOCK);
   }
   fs.writeFileSync(path.join(a.out, 'pack.manifest.json'), JSON.stringify({
-    profile: pick.name, layout: 'files', features: [...shipped].filter((id) => id !== 'core'), files: out.map(([r]) => r + '.gz'),
+    profile: pick.name,
+    layout: 'files',
+    appVersion,
+    shellApi: SHELL_API,
+    features: [...shipped].filter((id) => id !== 'core'),
+    files: out.map(([r]) => r + '.gz'),
   }, null, 1) + '\n');
   if (!a.quiet) {
     console.log(`profile ${pick.name} (files): ${[...shipped].filter((id) => id !== 'core').join(', ') || '(core only)'}`);
@@ -490,7 +529,7 @@ function writeFiles(a, pick, shipped, files) {
   }
 }
 
-export { kconfigFeatures, chooseFeatures, closure };
+export { kconfigFeatures, chooseFeatures, closure, autoVersion, SHELL_API };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((e) => { console.error(e.message || e); process.exit(1); });

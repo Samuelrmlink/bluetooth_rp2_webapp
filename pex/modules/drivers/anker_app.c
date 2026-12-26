@@ -18,6 +18,8 @@ PEX_WEAK_IMPORT(pex_psram_info);
 PEX_WEAK_IMPORT(pex_psram_alloc);
 PEX_WEAK_IMPORT(pex_psram_free);
 
+PEX_WEAK_IMPORT(pex_board_uid);
+
 PEX_WEAK_IMPORT(pex_ui_register);
 PEX_WEAK_IMPORT(pex_ui_unregister);
 
@@ -146,6 +148,7 @@ typedef struct {
     uint8_t guest_mode;
     uint8_t manual_connect;
     int8_t known_idx;
+    char dev_ui_id[20];
 } sess_t;
 
 typedef struct {
@@ -424,6 +427,7 @@ static void add_identity(pex_jw_t *w, sess_t *s, int with_hex, const uint8_t *bo
     if (s->cipher) { pex_jw_str(w, "cipher", cip_name(s->cipher)); }
     if (s->serial_number[0]) { pex_jw_str(w, "serial", s->serial_number); }
     else if (s->serial[0]) { pex_jw_str(w, "serial", s->serial); }
+    if (s->dev_ui_id[0]) { pex_jw_str(w, "pex_ui", s->dev_ui_id); }
     for (int i = 0; i < 4; i++) {
         if (!s->rb[i].used) { continue; }
         emit_rb_slot(w, s, i);
@@ -538,6 +542,7 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
         pex_jw_obj(&w, NULL);
         pex_jw_str(&w, "addr", s->addr_str);
         if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+        if (s->dev_ui_id[0]) { pex_jw_str(&w, "pex_ui", s->dev_ui_id); }
         pex_jw_bool(&w, "delta", 1);
         pex_jw_int(&w, "seq", (int64_t)next_seq);
         em.ctx = &w;
@@ -588,6 +593,7 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
         pex_jw_obj(&w, NULL);
         pex_jw_str(&w, "addr", s->addr_str);
         if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+        if (s->dev_ui_id[0]) { pex_jw_str(&w, "pex_ui", s->dev_ui_id); }
         pex_jw_bool(&w, "delta", 1);
         pex_jw_bool(&w, "hb", 1);
         pex_jw_int(&w, "seq", (int64_t)s->seq);
@@ -798,11 +804,18 @@ static void bytes_to_hex_lower(const uint8_t *src, size_t n, char *dst) {
     dst[n * 2] = 0;
 }
 
+static int read_board_uid(uint8_t *uid, size_t cap) {
+    memset(uid, 0, cap);
+    if (pex_has(PEX_GROUP_BOARD) >= 0x00010000u && pex_avail(pex_board_uid)) {
+        int n = pex_board_uid(uid, cap);
+        if (n > 0) { return n; }
+    }
+    return 8;
+}
+
 static void generate_fresh_guest_key(const uint8_t *salt, size_t salt_len, uint8_t out[32]) {
     uint8_t uid[16];
-    memset(uid, 0, sizeof uid);
-    int ul = pex_board_uid(uid, sizeof uid);
-    if (ul <= 0) { ul = 8; }
+    int ul = read_board_uid(uid, sizeof uid);
     uint64_t us = pex_us();
     uint32_t ms = pex_ms();
     uint32_t seq = ++s_rng_seq;
@@ -820,9 +833,7 @@ static void generate_fresh_guest_key(const uint8_t *salt, size_t salt_len, uint8
 
 static void generate_fresh_guest_uuid(const uint8_t *salt, size_t salt_len, char out[48]) {
     uint8_t uid[16];
-    memset(uid, 0, sizeof uid);
-    int ul = pex_board_uid(uid, sizeof uid);
-    if (ul <= 0) { ul = 8; }
+    int ul = read_board_uid(uid, sizeof uid);
     uint64_t us = pex_us();
     uint32_t ms = pex_ms();
     uint32_t seq = ++s_rng_seq;
@@ -892,6 +903,79 @@ static void known_sync_from_sess(const sess_t *s) {
     if (dirty) { (void)known_save(); }
 }
 
+typedef struct {
+    const char *id;
+    const char *title;
+    const char *entry;
+    const char *fs_path;
+} dev_ui_spec_t;
+
+static int resolve_dev_ui_spec(const char *code, dev_ui_spec_t *out) {
+    if (!code || !code[0] || !out) { return 0; }
+    if (eq_ci(code, "A1761") || eq_ci(code, "A1753") ||
+        eq_ci(code, "A1770") || eq_ci(code, "A1771")) {
+        out->id      = "anker_a1761";
+        out->title   = "SOLIX C1000";
+        out->entry   = "js/pexui/anker_a1761/index.js";
+        out->fs_path = "lfs:/js/pexui/anker_a1761/index.js";
+        return 1;
+    }
+    if (eq_ci(code, "A2687")) {
+        out->id      = "anker_a2687";
+        out->title   = "Prime 160W";
+        out->entry   = "js/pexui/anker_a2687/index.js";
+        out->fs_path = "lfs:/js/pexui/anker_a2687/index.js";
+        return 1;
+    }
+    return 0;
+}
+
+static int dev_ui_file_exists(const char *fs_path) {
+    if (!fs_path || !fs_path[0]) { return 0; }
+    if (pex_has(PEX_GROUP_FS) < 0x00010000u ||
+        !pex_avail(pex_fs_open) || !pex_avail(pex_fs_close)) {
+        return 0;
+    }
+    int fd = pex_fs_open(fs_path, PEX_FS_READ, NULL, NULL);
+    if (fd < 0) { return 0; }
+    (void)pex_fs_close(fd);
+    return 1;
+}
+
+static void unregister_device_ui(sess_t *s) {
+    if (!s || !s->dev_ui_id[0]) { return; }
+    char id[sizeof s->dev_ui_id];
+    copy_str(id, sizeof id, s->dev_ui_id);
+    s->dev_ui_id[0] = 0;
+    if (!s_dyn) { return; }
+    const sess_t *other = &S[slot_of(s) ^ 1];
+    if (other->on && other->streaming && strcmp(other->dev_ui_id, id) == 0) {
+        return;
+    }
+    if (pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_unregister)) {
+        (void)pex_ui_unregister(id);
+        pex_log(PEX_LOG_INFO, "anker: unregistered device UI %s", id);
+    }
+}
+
+static void register_device_ui(sess_t *s) {
+    if (!s || !s_dyn) { return; }
+    if (s->dev_ui_id[0]) { unregister_device_ui(s); }
+    dev_ui_spec_t spec;
+    if (!resolve_dev_ui_spec(s->code, &spec)) { return; }
+    if (pex_has(PEX_GROUP_UI) < 0x00010000u || !pex_avail(pex_ui_register)) { return; }
+    if (!dev_ui_file_exists(spec.fs_path)) { return; }
+    const sess_t *other = &S[slot_of(s) ^ 1];
+    if (other->on && other->streaming && strcmp(other->dev_ui_id, spec.id) == 0) {
+        copy_str(s->dev_ui_id, sizeof s->dev_ui_id, spec.id);
+        return;
+    }
+    if (pex_ui_register(spec.id, spec.title, spec.entry) == PEX_OK) {
+        copy_str(s->dev_ui_id, sizeof s->dev_ui_id, spec.id);
+        pex_log(PEX_LOG_INFO, "anker: registered device UI %s for %s", spec.id, s->code);
+    }
+}
+
 static void enter_stream(sess_t *s) {
     hs_release(slot_of(s));
     s->st = ST_STREAM;
@@ -917,6 +1001,7 @@ static void enter_stream(sess_t *s) {
     pex_log(PEX_LOG_INFO, "anker: streaming from %s (%s) cipher %s", s->addr_str,
             s->code[0] ? s->code : "?", cip_name(s->cipher));
     known_sync_from_sess(s);
+    register_device_ui(s);
     emit_devices_changed();
 }
 
@@ -929,6 +1014,7 @@ static void release_sessions(void) {
     if (!s_dyn) { return; }
     for (int i = 0; i < 2; i++) {
         sess_t *s = &S[i];
+        unregister_device_ui(s);
         if (!s->on) { continue; }
         if (s->saw_link || (s->st != ST_OFF && s->st != ST_HUNT && s->st != ST_IDLE)) {
             pex_bt_disconnect(s->addr);
@@ -977,6 +1063,7 @@ static void release_slot_to_hunt(sess_t *s) {
 static void drop_link(sess_t *s) {
     pex_bt_disconnect(s->addr);
     hs_release(slot_of(s));
+    unregister_device_ui(s);
     if (s->have_sample && s->addr_str[0]) {
         pex_jw_t w;
         pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
@@ -2362,6 +2449,7 @@ static int op_status(void *arg, const char *params, char *reply, size_t cap) {
             pex_jw_int(&w, "np", s->np);
             pex_jw_str(&w, "cipher", cip_name(s->cipher));
             pex_jw_bool(&w, "streaming", s->streaming != 0);
+            if (s->dev_ui_id[0]) { pex_jw_str(&w, "ui_id", s->dev_ui_id); }
             pex_jw_bool(&w, "pair_waiting", s->pair_waiting != 0);
             if (s->pair_waiting) {
                 uint32_t el = now - s->pair_t0;
@@ -2655,6 +2743,7 @@ static int op_devices(void *arg, const char *params, char *reply, size_t cap) {
         pex_jw_str(&w, "state", s ? st_name(s->st) : "idle");
         pex_jw_bool(&w, "streaming", s && s->streaming);
         if (s && s->cipher) { pex_jw_str(&w, "cipher", cip_name(s->cipher)); }
+        if (s && s->dev_ui_id[0]) { pex_jw_str(&w, "ui_id", s->dev_ui_id); }
         pex_jw_bool(&w, "pair_waiting", s && s->pair_waiting);
         if (s && s->pair_waiting) {
             uint32_t el = now - s->pair_t0;
@@ -3029,6 +3118,7 @@ static int op_connect(void *arg, const char *params, char *reply, size_t cap) {
 
     if (s->saw_link) { pex_bt_disconnect(s->addr); }
     hs_release(slot_of(s));
+    unregister_device_ui(s);
     s->on = 1;
     s->attempts = 0;
     s->manual_connect = 1;
@@ -3252,6 +3342,7 @@ static void load_cfg(const char *json) {
 }
 
 static void reset_slot(sess_t *s, int on, const char *target) {
+    unregister_device_ui(s);
     memset(s, 0, sizeof *s);
     s->on = (uint8_t)on;
     s->st = on ? ST_HUNT : ST_OFF;
@@ -3291,9 +3382,7 @@ static void free_dyn(void) {
 
 static void derive_local_guest_key(uint8_t out[32]) {
     uint8_t uid[16];
-    memset(uid, 0, sizeof uid);
-    int ul = pex_board_uid(uid, sizeof uid);
-    if (ul <= 0) { ul = 8; }
+    int ul = read_board_uid(uid, sizeof uid);
     uint32_t st = 0x811c9dc5u;
     for (int i = 0; i < ul; i++) {
         st ^= uid[i];
@@ -3314,9 +3403,7 @@ static void derive_local_guest_key(uint8_t out[32]) {
 
 static void derive_local_guest_uuid(char out[48]) {
     uint8_t uid[16];
-    memset(uid, 0, sizeof uid);
-    int ul = pex_board_uid(uid, sizeof uid);
-    if (ul <= 0) { ul = 8; }
+    int ul = read_board_uid(uid, sizeof uid);
     uint32_t st = 0x243f6a88u;
     for (int i = 0; i < ul; i++) {
         st ^= uid[i];

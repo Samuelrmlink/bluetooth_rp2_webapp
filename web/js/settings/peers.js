@@ -1,6 +1,14 @@
 // Settings -> LAN peers: enable/disable outbound mDNS peer discovery
 // (cfg/peers.json) and show currently discovered BTGW boards on the LAN.
 import { makeSection, kvRows, setNote, PolledSection } from './common.js';
+import { compareVersions } from '../uihost.js';
+
+function peerUrl(p, fallbackMeta) {
+  const ip = p.ip || (Array.isArray(p.ips) && p.ips[0]) || fallbackMeta?.ip || '';
+  if (!ip) return '';
+  const port = Number(p.port || fallbackMeta?.port || 80);
+  return port && port !== 80 ? `http://${ip}:${port}/` : `http://${ip}/`;
+}
 
 export class PeersSection extends PolledSection {
   constructor(app, settings) {
@@ -13,6 +21,7 @@ export class PeersSection extends PolledSection {
         <label><input type="checkbox" id="peers-enabled"> Discover other BTGW boards on LAN (mDNS)</label>
       </div>
       <div class="kv-list peers-status"></div>
+      <div class="peers-list"></div>
       <div class="row">
         <button type="button" class="pane-btn peers-scan-btn">Scan now</button>
       </div>
@@ -21,6 +30,7 @@ export class PeersSection extends PolledSection {
     d.hidden = true;
     this._chk = d.querySelector('#peers-enabled');
     this._status = d.querySelector('.peers-status');
+    this._list = d.querySelector('.peers-list');
     this._scan = d.querySelector('.peers-scan-btn');
     this._note = d.querySelector('.peers-note');
     this._saving = false;
@@ -43,6 +53,54 @@ export class PeersSection extends PolledSection {
       ['Discovery', on ? 'Enabled' : 'Disabled'],
       ['Peers', !on ? '—' : names.length ? `${names.length} (${names.join(', ')})` : 'None'],
     ]);
+    this._renderPeerList(on ? list : []);
+  }
+
+  _renderPeerList(list) {
+    if (!this._list) return;
+    if (!list.length) {
+      this._list.replaceChildren();
+      return;
+    }
+    const localVer = String(globalThis.btgwPack?.appVersion || this.app.sysInfo?.version || '').trim();
+    const frag = document.createDocumentFragment();
+    for (const p of list) {
+      const peerRow = this.app.peerHost?.peers?.get?.(p.name);
+      const tableMeta = this.app.peerHost?._table?.[p.name];
+      const peerVer = String(peerRow?.version || peerRow?.info?.version || p.version || '').trim();
+      const effectiveLocal = String(peerRow?.localVersion || localVer).trim();
+      const newer = peerRow?.newerThanLocal ?? !!(peerVer && effectiveLocal && compareVersions(peerVer, effectiveLocal) > 0);
+      const url = peerUrl(p, tableMeta);
+
+      const row = document.createElement('div');
+      row.className = 'row peer-entry';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'peer-name';
+      nameEl.textContent = p.name;
+      row.appendChild(nameEl);
+
+      if (peerVer) {
+        const verEl = document.createElement('span');
+        verEl.className = 'dim peer-ver';
+        verEl.textContent = `v${peerVer.replace(/^v/i, '')}`;
+        row.appendChild(verEl);
+      }
+
+      if (newer && url) {
+        const link = document.createElement('a');
+        link.className = 'pane-btn peer-newer-ui';
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = 'Newer UI ↗';
+        link.title = `Peer is v${peerVer.replace(/^v/i, '')} (this page is v${effectiveLocal.replace(/^v/i, '')}) — open ${url}`;
+        row.appendChild(link);
+      }
+
+      frag.appendChild(row);
+    }
+    this._list.replaceChildren(frag);
   }
 
   async _toggle(on) {

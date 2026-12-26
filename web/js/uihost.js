@@ -11,8 +11,60 @@
 
 import { apiUrl } from './fs.js';
 import { importBoardModule, clearBoardModuleCache } from './board_import.js';
+import { FILE_RAW } from './xfer/link.js';
+import { writeChunks } from './xfer/wsfile.js';
+
+export const SHELL_API = 1;
 
 const ID_RE = /^[A-Za-z0-9_-]{1,31}$/;
+
+function parseVersion(v) {
+  if (v == null) return null;
+  const s = String(v).trim().replace(/^v/i, '');
+  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(s);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2] ?? 0), Number(m[3] ?? 0)];
+}
+
+export function compareVersions(a, b) {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+// Push a PEX UI module or asset directly over WebSocket via chunked base64 fs.write,
+// then trigger ui.reload (ignoring unknown_op if the board auto-notifies on fs.write).
+export async function pushUiFileOverWs(ws, path, text, { chunkBytes = FILE_RAW, reason = 'ws_update', signal, onProgress } = {}) {
+  const call = typeof ws === 'function' ? ws : (op, params) => ws.call(op, params);
+  const cleanPath = String(path || '').replace(/^\/+/, '');
+  if (!cleanPath || cleanPath.includes('..')) {
+    throw Object.assign(new Error('invalid path'), { code: 'bad_request' });
+  }
+  const bytes = text instanceof Uint8Array
+    ? text
+    : (text instanceof ArrayBuffer
+      ? new Uint8Array(text)
+      : new TextEncoder().encode(String(text ?? '')));
+  const raw = Math.max(1, Number(chunkBytes) || FILE_RAW);
+  const wr = await writeChunks(call, cleanPath, bytes, { raw, signal, onProgress });
+  if (!wr.ok) {
+    throw Object.assign(new Error(wr.error || 'write failed'), {
+      code: wr.code,
+      aborted: !!wr.aborted,
+    });
+  }
+  let reload = null;
+  try {
+    reload = await call('ui.reload', { path: cleanPath, reason });
+  } catch (e) {
+    if (e?.code !== 'unknown_op' && e?.code !== 'unsupported') throw e;
+  }
+  return { ok: true, path: cleanPath, bytes: bytes.length, reload };
+}
 
 // One absolute URL for a registered entry. An entry is a device path
 // (js/pexui/<name>/index.js). An absolute URL is left alone, so a second
@@ -115,9 +167,16 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     loaded.delete(row.id);
     if (force) clearBoardModuleCache(entryDir(row.entry), cacheScope);
     const done = (async () => {
+      let apiTooOld = false;
+      let reqApi = 0;
       try {
         const mod = await doImport(row.entry, rev);
         if (disposed || gen.get(row.id) !== token) return;
+        reqApi = Number(mod.MIN_SHELL_API);
+        apiTooOld = Number.isFinite(reqApi) && reqApi > SHELL_API;
+        if (apiTooOld) {
+          app.log?.('!', `pex ui ${row.id} requires shell API v${reqApi}, this page is v${SHELL_API}`);
+        }
         if (typeof mod.register !== 'function') throw new Error('index.js exports no register(app)');
         await mod.register(app, savedState);
         if (typeof mod.unregister === 'function') unregs.set(row.id, mod.unregister);
@@ -132,7 +191,10 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
         if (disposed || gen.get(row.id) !== token) return;
         loaded.delete(row.id);
         drop(row.id);
-        app.log?.('!', `pex ui ${row.id}: ${e?.message || e}`);
+        const hint = apiTooOld
+          ? ` (requires shell API v${reqApi}, this page is v${SHELL_API} — open the board's newer web UI)`
+          : '';
+        app.log?.('!', `pex ui ${row.id}: ${e?.message || e}${hint}`);
       } finally {
         if (inflight.get(row.id)?.token === token) inflight.delete(row.id);
       }
@@ -212,6 +274,14 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     sub('_open', () => sync());
   }
 
+  function has(id) {
+    return !!id && (loaded.has(id) || inflight.has(id));
+  }
+
+  function updateUiFile(path, text, opts) {
+    return pushUiFileOverWs(doCall, path, text, opts);
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
@@ -222,5 +292,5 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     clearAll();
   }
 
-  return { loaded, sync, reload, clearAll, dispose };
+  return { loaded, has, sync, reload, updateUiFile, clearAll, dispose };
 }

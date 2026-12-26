@@ -89,6 +89,7 @@ export class DeviceHost {
     this._graceUntil = 0;
     this.scope = app.bus.owner();
     this.scope.on('profile.*', (d, topic) => this._onEvent(topic, d));
+    this.scope.on('ui.added', (u) => this._onUiAdded(u), { passive: true });
     this.scope.on('_open', () => this.requestSnapshot());
     this.scope.on('_close', () => this.clearAll('connection closed'));
     this._timer = setInterval(() => this._sweep(), 5000);
@@ -184,6 +185,33 @@ export class DeviceHost {
     }
   }
 
+  _uiHost() {
+    return this.app?.pexUi || this.app?._peerRow?.uiHost || null;
+  }
+
+  _hasPexUi(pexUiId) {
+    if (typeof pexUiId !== 'string' || !pexUiId) return false;
+    const host = this._uiHost();
+    if (!host) return false;
+    if (typeof host.has === 'function') return host.has(pexUiId);
+    if (host.loaded && typeof host.loaded.has === 'function') return host.loaded.has(pexUiId);
+    return false;
+  }
+
+  _dropRedundantForPexUi(pexUiId) {
+    if (!pexUiId) return;
+    for (const [key, dev] of [...this.devices]) {
+      if (dev.pexUi !== pexUiId) continue;
+      for (const id of dev.windows.keys()) this.app.removeWindow?.(id);
+      this.devices.delete(key);
+    }
+  }
+
+  _onUiAdded(u) {
+    const id = typeof u?.id === 'string' ? u.id : '';
+    if (id) this._dropRedundantForPexUi(id);
+  }
+
   _onEvent(topic, d) {
     const gone = /^profile\.(.+)\.gone$/.exec(topic);
     if (gone) {
@@ -195,6 +223,16 @@ export class DeviceHost {
     const { delta, full, seq, hb, ...fields } = d;
     const key = deviceKey(topic, fields);
     let dev = this.devices.get(key);
+    const pexUiId = (topic === 'profile.anker.telemetry' && typeof fields.pex_ui === 'string' && fields.pex_ui)
+      ? fields.pex_ui
+      : '';
+    if (pexUiId && this._hasPexUi(pexUiId)) {
+      if (dev) {
+        for (const id of dev.windows.keys()) this.app.removeWindow?.(id);
+        this.devices.delete(key);
+      }
+      return;
+    }
     const now = Date.now();
 
     if (full === true) {
@@ -202,12 +240,14 @@ export class DeviceHost {
         const plugin = pluginFor(topic, fields);
         const name = plugin.name(fields, topic);
         dev = {
-          key, plugin, topic, addr: fields.addr || '', sample: {}, seen: 0, gone: false,
+          key, plugin, topic, addr: fields.addr || '', pexUi: pexUiId, sample: {}, seen: 0, gone: false,
           hasFull: true, seq: seq ?? null, resyncAt: 0,
           name: this._uniqueName(name, fields.addr), listeners: new Set(), windows: new Map(),
         };
         this.devices.set(key, dev);
         this._register(dev);
+      } else if (pexUiId) {
+        dev.pexUi = pexUiId;
       }
       dev.sample = { ...fields };
       dev.hasFull = true;
@@ -264,12 +304,14 @@ export class DeviceHost {
       const plugin = pluginFor(topic, fields);
       const name = plugin.name(fields, topic);
       dev = {
-        key, plugin, topic, addr: fields.addr || '', sample: {}, seen: 0, gone: false,
+        key, plugin, topic, addr: fields.addr || '', pexUi: pexUiId, sample: {}, seen: 0, gone: false,
         hasFull: true, seq: null, resyncAt: 0,
         name: this._uniqueName(name, fields.addr), listeners: new Set(), windows: new Map(),
       };
       this.devices.set(key, dev);
       this._register(dev);
+    } else if (pexUiId) {
+      dev.pexUi = pexUiId;
     }
     dev.sample = { ...dev.sample, ...fields };
     dev.seen = now;

@@ -19,7 +19,7 @@ import { SmpClient, WsSmpAdapter } from '../smp.js';
 import { createWsFsBackend, createSmpFsBackend, getTargetHost, isBleFs } from '../fs.js';
 import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from '../board_import.js';
 import { loadExtensions, unloadExtensions } from '../extensions.js';
-import { startUiHost } from '../uihost.js';
+import { startUiHost, compareVersions } from '../uihost.js';
 import { ConsoleWindow } from './console.js';
 import { ScannerWindow } from './scanner.js';
 import { GattWindow } from './gatt.js';
@@ -74,6 +74,7 @@ class PeerApp {
   get features() { return this._app.features; }
   get keys() { return this._app.keys; }
   get sysInfo() { return this._s.info || null; }
+  get pexUi() { return this._s.uiHost || null; }
 
   _scopeId(id) {
     const s = String(id || '');
@@ -465,7 +466,19 @@ export class PeerHost {
     }
     for (const name of Object.keys(kept)) {
       if (this.peers.has(name)) continue;
-      const row = { ids: [], session: new PeerSession(this.app, name), info: null, fails: 0, nextTry: 0 };
+      const session = new PeerSession(this.app, name);
+      const row = {
+        ids: [],
+        session,
+        info: null,
+        fails: 0,
+        nextTry: 0,
+        offs: [],
+        version: '',
+        localVersion: '',
+        newerThanLocal: false,
+        get uiHost() { return this.session.uiHost; },
+      };
       row.session.bindRowIds(row.ids);
       this.peers.set(name, row);
       this._addRoles(name, row, peerRoles(null));
@@ -523,6 +536,20 @@ export class PeerHost {
       row.session.info = row.info;
       row.fails = 0;
       row.nextTry = 0;
+
+      const localVer = String(globalThis.btgwPack?.appVersion || this.app.sysInfo?.version || '').trim();
+      const peerVer = String(row.info?.version || '').trim();
+      row.version = peerVer;
+      row.localVersion = localVer;
+      row.newerThanLocal = !!(peerVer && localVer && compareVersions(peerVer, localVer) > 0);
+      if (row.newerThanLocal) {
+        const meta = this._table[name];
+        const ip = meta?.ip || `${name}.local`;
+        const port = Number(meta?.port) || 80;
+        const url = port !== 80 ? `http://${ip}:${port}/` : `http://${ip}/`;
+        this.app.log?.('mdns', `Peer ${name} is v${peerVer.replace(/^v/i, '')} (this page is v${localVer.replace(/^v/i, '')}) — open ${url} for latest built-in UI`);
+      }
+
       const smpMax = Number(row.info.smp_max) || 0;
       if (smpMax > 0) {
         const eff = Math.min(smpMax, 600);
@@ -530,8 +557,6 @@ export class PeerHost {
         row.session.peerSmp.smpBufSize = Math.min(row.session.peerSmp.smpBufSize, eff);
       }
       this._addRoles(name, row, peerRoles(row.info));
-      await row.session.deviceHost?.requestSnapshot?.();
-      if (this.peers.get(name) !== row) return;
 
       const cacheScope = `peer:${name}`;
       const doImport = this._importBoardModule || importBoardModule;
@@ -550,6 +575,20 @@ export class PeerHost {
           cacheScope,
         });
       }
+      if (!row._offUiReload) {
+        row._offUiReload = row.session.ws.on('ui.reload', (ev) => {
+          if (!ev || typeof ev !== 'object') return;
+          const scope = String(ev.scope || 'all');
+          if (scope === 'pexui' || scope === 'all') {
+            row.session.uiHost?.reload?.({
+              id: typeof ev.id === 'string' ? ev.id : '',
+              path: typeof ev.path === 'string' ? ev.path : '',
+              rev: Number(ev.rev) > 0 ? Number(ev.rev) : Date.now(),
+            });
+          }
+        });
+        if (typeof row._offUiReload === 'function') row.offs.push(row._offUiReload);
+      }
       try {
         const uiList = await row.session.ws.call('ui.list');
         if (this.peers.get(name) !== row) return;
@@ -559,6 +598,9 @@ export class PeerHost {
           // Stay quiet on older firmware without ui.list.
         }
       }
+      if (this.peers.get(name) !== row) return;
+
+      await row.session.deviceHost?.requestSnapshot?.();
       if (this.peers.get(name) !== row) return;
 
       try {
@@ -610,6 +652,11 @@ export class PeerHost {
   }
 
   _drop(name, row) {
+    for (const off of row.offs || []) {
+      try { off(); } catch {}
+    }
+    if (Array.isArray(row.offs)) row.offs.length = 0;
+    row._offUiReload = null;
     row.session.dispose();
     for (const id of [...row.ids]) this.app.removeWindow(id);
     row.ids.length = 0;

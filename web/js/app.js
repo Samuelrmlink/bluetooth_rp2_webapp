@@ -39,7 +39,7 @@ import {
 } from './prefs.js';
 import { CORE_WINDOWS, WINDOW_ORDER, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions, unloadExtensions } from './extensions.js';
-import { startUiHost } from './uihost.js';
+import { startUiHost, SHELL_API } from './uihost.js';
 import { startLiveReload } from './livereload.js';
 import { createRegistry, loadFolderLaunchers, loadHostLaunchers, normalizeLauncher } from './launchers.js';
 import { CORE_SECTIONS, placeSection } from './settings/index.js';
@@ -47,6 +47,12 @@ import { restoreTabName, showTabName, boardName } from './tabtitle.js';
 import { Features, needsMet } from './features.js';
 import { LazyWindow } from './lazywin.js';
 import { list, readText, setSd, absentAtRoot, setFsBackend, createWsFsBackend, createSmpFsBackend, fsSupportsSd, setTargetHost } from './fs.js';
+
+export { SHELL_API };
+globalThis.btgwShellApi = SHELL_API;
+if (globalThis.btgwPack && globalThis.btgwPack.shellApi == null) {
+  globalThis.btgwPack.shellApi = SHELL_API;
+}
 
 // A frame opened for one other board. The outer window already has the title
 // and the connection line, so this page is only the editor.
