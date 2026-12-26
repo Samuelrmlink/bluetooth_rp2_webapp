@@ -106,7 +106,7 @@ static int s_n;
 static entry_t s_ent[LAUNCH_MAX];
 
 /* One file buffer shared between load, fallback re-read, and launch.set. */
-static char s_file[4096];
+static char s_file[2048];
 
 static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 

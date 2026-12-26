@@ -351,21 +351,15 @@ bool lbind_dispatch(const char *name, const char *params_json,
         enc_buf[0] = 0;
         ljson_encode(gL, lua_gettop(gL), enc_buf, sizeof(enc_buf), &enc_trunc);
         lua_pop(gL, 1);
-        /* Static for the same reason api.c's buffers are: every caller runs
-         * from the single cooperative loop and consumes this within the call,
-         * and core0's stack is too small to hold a whole frame. It has to be
-         * able to hold enc_buf plus the envelope, or a large result is
-         * truncated here after surviving the encoder. */
-        static char out[WS_TX_MAX];
+        /* Reuse api.c's shared reply buffer via api_reply_ok/err rather than
+         * keeping a duplicate 4 KB static buffer here (single cooperative loop). */
         if (enc_trunc) {
-            snprintf(out, sizeof(out),
-                     "{\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"result_too_large\","
-                     "\"message\":\"op result does not fit %u bytes\"}}",
-                     id, (unsigned)sizeof(enc_buf));
+            char msg[64];
+            snprintf(msg, sizeof(msg), "op result does not fit %u bytes", (unsigned)sizeof(enc_buf));
+            api_reply_err(reply, ctx, id, "result_too_large", msg);
         } else {
-            snprintf(out, sizeof(out), "{\"id\":%ld,\"ok\":true,\"result\":%s}", id, enc_buf);
+            api_reply_ok(reply, ctx, id, enc_buf);
         }
-        reply(out, ctx);
         return true;
     }
     return false;
