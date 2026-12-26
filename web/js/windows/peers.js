@@ -30,7 +30,9 @@ import { peerRoles, roleTitle, scopeOf, toolGroup } from './peercaps.js';
 import { applyPeerMap } from './peertrack.js';
 
 const SAFETY_MS = 60000;
+const REFRESH_RETRY_MS = [3000, 6000, 12000, SAFETY_MS];
 const LEARN_BACKOFF_MS = [8000, 16000, 32000, 60000];
+const PEER_HTTP_TIMEOUT_MS = 12000;
 
 const TOOLS = {
   console: ConsoleWindow,
@@ -285,46 +287,75 @@ class PeerSession {
     if (!this._canUseHttpProxy()) return null;
     const cleanPath = String(path || '').replace(/^\/+/, '');
     if (!cleanPath || cleanPath.includes('..')) return null;
-    const base = `/api/peer/${encodeURIComponent(this.name)}/api/fs/`;
-    const tryOne = async (rel) => {
-      const res = await fetch(`${base}${rel}`, { cache: 'no-store' });
-      if (res.status === 405 || res.status === 501) {
-        this._httpProxyUnsupported = true;
-        if (this.host) this.host._httpProxyUnsupported = true;
-        return { ok: false, status: res.status, unsupported: true };
-      }
-      if (res.status === 200) {
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        return { ok: true, status: 200, bytes, path: rel };
-      }
-      return { ok: false, status: res.status };
-    };
-    try {
-      let r = await tryOne(cleanPath);
-      if (!r.ok && r.status === 503) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        r = await tryOne(cleanPath);
-      }
-      if (!r.ok && !r.unsupported && r.status === 404 && !isGz(cleanPath)) {
-        r = await tryOne(`${cleanPath}.gz`);
+    const run = async () => {
+      if (!this._canUseHttpProxy()) return null;
+      const base = `/api/peer/${encodeURIComponent(this.name)}/api/fs/`;
+      const timeoutMs = this.host?._httpTimeoutMs ?? PEER_HTTP_TIMEOUT_MS;
+      const tryOne = async (rel) => {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        let timer = null;
+        const opts = ctrl ? { cache: 'no-store', signal: ctrl.signal } : { cache: 'no-store' };
+        try {
+          const res = await new Promise((resolve, reject) => {
+            timer = setTimeout(() => {
+              if (ctrl) { try { ctrl.abort(); } catch {} }
+              reject(new Error('peer http timeout'));
+            }, timeoutMs);
+            fetch(`${base}${rel}`, opts).then(resolve, reject);
+          });
+          if (res.status === 405 || res.status === 501) {
+            this._httpProxyUnsupported = true;
+            if (this.host) this.host._httpProxyUnsupported = true;
+            return { ok: false, status: res.status, unsupported: true };
+          }
+          if (res.status === 200) {
+            const buf = await new Promise((resolve, reject) => {
+              if (timer != null) clearTimeout(timer);
+              timer = setTimeout(() => {
+                if (ctrl) { try { ctrl.abort(); } catch {} }
+                reject(new Error('peer http body timeout'));
+              }, timeoutMs);
+              res.arrayBuffer().then(resolve, reject);
+            });
+            const bytes = new Uint8Array(buf);
+            return { ok: true, status: 200, bytes, path: rel };
+          }
+          return { ok: false, status: res.status };
+        } finally {
+          if (timer != null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }
+      };
+      try {
+        let r = await tryOne(cleanPath);
         if (!r.ok && r.status === 503) {
           await new Promise((resolve) => setTimeout(resolve, 150));
-          r = await tryOne(`${cleanPath}.gz`);
+          r = await tryOne(cleanPath);
         }
+        if (!r.ok && !r.unsupported && r.status === 404 && !isGz(cleanPath)) {
+          r = await tryOne(`${cleanPath}.gz`);
+          if (!r.ok && r.status === 503) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            r = await tryOne(`${cleanPath}.gz`);
+          }
+        }
+        if (!r.ok) return null;
+        let bytes = r.bytes;
+        let decompressed = false;
+        if (!isGz(cleanPath) && isGzipBytes(bytes)) {
+          try {
+            bytes = await gunzipBytes(bytes);
+            decompressed = true;
+          } catch { /* fall back to raw bytes */ }
+        }
+        return { ok: true, bytes, decompressed, path: cleanPath };
+      } catch {
+        return null;
       }
-      if (!r.ok) return null;
-      let bytes = r.bytes;
-      let decompressed = false;
-      if (!isGz(cleanPath) && isGzipBytes(bytes)) {
-        try {
-          bytes = await gunzipBytes(bytes);
-          decompressed = true;
-        } catch { /* fall back to raw bytes */ }
-      }
-      return { ok: true, bytes, decompressed, path: cleanPath };
-    } catch {
-      return null;
-    }
+    };
+    return this.host?._withHttpSlot ? this.host._withHttpSlot(run) : run();
   }
 
   async readPeerTextFast(path) {
@@ -408,12 +439,26 @@ class PeerSession {
 }
 
 export class PeerHost {
-  constructor(app, { importModule = null } = {}) {
+  constructor(app, {
+    importModule = null,
+    maxHttp = 2,
+    refreshRetryMs = REFRESH_RETRY_MS,
+    httpTimeoutMs = PEER_HTTP_TIMEOUT_MS,
+  } = {}) {
     this.app = app;
     this._importBoardModule = importModule;
+    this._maxHttp = Math.max(1, Number(maxHttp) || 2);
+    this._httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || PEER_HTTP_TIMEOUT_MS);
+    this._refreshRetryMs = Array.isArray(refreshRetryMs) && refreshRetryMs.length
+      ? refreshRetryMs
+      : REFRESH_RETRY_MS;
+    this._httpActive = 0;
+    this._httpWaiters = [];
     this.peers = new Map();
     this._table = {};
     this._timer = null;
+    this._retryTimer = null;
+    this._refreshFails = 0;
     this._learnTimer = null;
     this._offPeer = null;
     this._flight = false;
@@ -427,6 +472,24 @@ export class PeerHost {
     });
     app.ws.on('_close', () => this._stop());
     if (app.ws.connected) this._start();
+  }
+
+  async _withHttpSlot(fn) {
+    if (this._httpActive < this._maxHttp) {
+      this._httpActive++;
+    } else {
+      await new Promise((resolve) => this._httpWaiters.push(resolve));
+    }
+    try {
+      return await fn();
+    } finally {
+      const next = this._httpWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        this._httpActive = Math.max(0, this._httpActive - 1);
+      }
+    }
   }
 
   _usePeerBridge() {
@@ -497,8 +560,17 @@ export class PeerHost {
     }
   }
 
+  _clearRetryTimer() {
+    if (this._retryTimer != null) {
+      clearTimeout(this._retryTimer);
+      this._retryTimer = null;
+    }
+  }
+
   _start() {
     if (!this._enabled || this._timer) return;
+    this._refreshFails = 0;
+    this._clearRetryTimer();
     this._offPeer = this.app.ws.on('mdns.peer', (data) => {
       if (this._enabled) this._apply(data);
     });
@@ -514,6 +586,8 @@ export class PeerHost {
   _stop() {
     clearInterval(this._timer);
     this._timer = null;
+    this._clearRetryTimer();
+    this._refreshFails = 0;
     clearTimeout(this._learnTimer);
     this._learnTimer = null;
     this._offPeer?.();
@@ -522,20 +596,37 @@ export class PeerHost {
 
   async _refresh() {
     if (this._flight || !this._enabled) return;
+    this._clearRetryTimer();
     this._flight = true;
+    let r;
     try {
-      const r = await this.app.ws.call('mdns.peers');
-      if (r?.enabled === false) {
-        this.setEnabled(false);
-        return;
-      }
-      if (!this._enabled) return;
-      this._apply({ peers: Array.isArray(r?.peers) ? r.peers : [] });
+      r = await this.app.ws.call('mdns.peers');
     } catch {
-      // Not connected yet, or this image has no peer list.
+      // Not connected yet, timed out, or this image has no peer list.
+      if (this._enabled && this.app.ws.connected) {
+        const idx = Math.min(this._refreshFails, this._refreshRetryMs.length - 1);
+        const delay = Math.min(this._refreshRetryMs[idx], SAFETY_MS);
+        this._refreshFails++;
+        this._clearRetryTimer();
+        this._retryTimer = setTimeout(() => {
+          this._retryTimer = null;
+          if (!this._enabled || !this.app.ws.connected) return;
+          this._refresh();
+        }, delay);
+        this._retryTimer.unref?.();
+      }
+      return;
     } finally {
       this._flight = false;
     }
+    this._refreshFails = 0;
+    this._clearRetryTimer();
+    if (r?.enabled === false) {
+      this.setEnabled(false);
+      return;
+    }
+    if (!this._enabled) return;
+    this._apply({ peers: Array.isArray(r?.peers) ? r.peers : [] });
   }
 
   // `msg` is one mdns.peer event, or `{ peers }` from mdns.peers.

@@ -10,6 +10,8 @@
   'use strict';
   var M = JSON.parse(document.getElementById('btgw-manifest').textContent);
   var DB = 'btgw-pack';
+  var STALL_MS = 8000;
+  var RETRY_DELAYS = [500, 1200];
   var urls = {};
   var loads = {};
 
@@ -62,31 +64,125 @@
     return '';
   }
 
-  // The pack's text, from IndexedDB or one GET. onProgress(got, total) as
-  // the body arrives (total: the manifest's uncompressed size).
+  // The pack's text, from IndexedDB or GET with stall watchdog & retries.
+  // onProgress(got, total) as the body arrives (total: the manifest's uncompressed size).
   function get(name, v, total, onProgress) {
     var base = resolveBase();
     var key = base ? base + name : name;
     var url = base + name + '?v=' + v;
+
+    function fetchOnce() {
+      return new Promise(function (resolve, reject) {
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer = null;
+        var timedOut = false;
+        var reader = null;
+        var settled = false;
+
+        function clearWatch() {
+          if (timer != null) { clearTimeout(timer); timer = null; }
+        }
+        function done(err, val) {
+          if (settled) return;
+          settled = true;
+          clearWatch();
+          if (err) reject(err); else resolve(val);
+        }
+        function cancelReader() {
+          if (reader && reader.cancel) {
+            try {
+              var c = reader.cancel();
+              if (c && c.catch) c.catch(function () {});
+            } catch (e) {}
+          }
+        }
+        function armWatch() {
+          clearWatch();
+          timer = setTimeout(function () {
+            timedOut = true;
+            cancelReader();
+            if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+            var err = new Error(name + ': stalled after ' + STALL_MS + ' ms');
+            err.retryable = true;
+            done(err);
+          }, STALL_MS);
+        }
+
+        armWatch();
+        var req = ctrl ? fetch(url, { signal: ctrl.signal }) : fetch(url);
+        req.then(function (r) {
+          if (timedOut) {
+            if (r && r.body && r.body.cancel) {
+              try {
+                var bc = r.body.cancel();
+                if (bc && bc.catch) bc.catch(function () {});
+              } catch (e) {}
+            }
+            return;
+          }
+          if (!r.ok) {
+            var httpErr = new Error(name + ': HTTP ' + r.status);
+            httpErr.status = r.status;
+            httpErr.retryable = r.status >= 500 && r.status < 600;
+            done(httpErr);
+            return;
+          }
+          if (!r.body || !r.body.getReader) {
+            armWatch();
+            r.text().then(function (txt) {
+              if (!timedOut) done(null, txt);
+            }, function (e) {
+              done(e);
+            });
+            return;
+          }
+          reader = r.body.getReader();
+          var parts = [];
+          var got = 0;
+          var pump = function () {
+            armWatch();
+            return reader.read().then(function (x) {
+              if (timedOut) return;
+              if (x.done) return;
+              parts.push(x.value);
+              got += x.value.length;
+              if (onProgress) onProgress(Math.min(got, total), total);
+              return pump();
+            });
+          };
+          pump().then(function () {
+            if (timedOut) return;
+            clearWatch();
+            return new Blob(parts).text();
+          }).then(function (txt) {
+            if (!timedOut) done(null, txt);
+          }, function (e) {
+            done(e);
+          });
+        }, function (e) {
+          done(e);
+        });
+      });
+    }
+
+    function fetchWithRetry(attempt) {
+      return fetchOnce().catch(function (err) {
+        if ((err && err.retryable === false) || attempt >= RETRY_DELAYS.length) {
+          throw err;
+        }
+        var delay = RETRY_DELAYS[attempt];
+        return new Promise(function (resolve) {
+          setTimeout(resolve, delay);
+        }).then(function () {
+          if (onProgress) onProgress(0, total);
+          return fetchWithRetry(attempt + 1);
+        });
+      });
+    }
+
     return cached(key, v).then(function (t) {
       if (t != null) { if (onProgress) onProgress(total, total); return t; }
-      return fetch(url).then(function (r) {
-        if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
-        if (!r.body || !r.body.getReader || !onProgress) return r.text();
-        var reader = r.body.getReader();
-        var parts = [];
-        var got = 0;
-        var pump = function () {
-          return reader.read().then(function (x) {
-            if (x.done) return;
-            parts.push(x.value);
-            got += x.value.length;
-            onProgress(Math.min(got, total), total);
-            return pump();
-          });
-        };
-        return pump().then(function () { return new Blob(parts).text(); });
-      }).then(function (text) {
+      return fetchWithRetry(0).then(function (text) {
         // Every pack starts {"v":"<hash>", (make_pack.mjs). A different hash
         // is an older copy: this index.html arrived before its packs did (an
         // upload under way, or one that failed). Never keep it under this hash.

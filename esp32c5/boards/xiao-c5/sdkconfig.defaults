@@ -34,3 +34,11 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 # The 72 KB module pool in PSRAM as well (executable through the cache).
 CONFIG_BTGW_PEX_POOL_IN_PSRAM=y
+
+# Generous lwIP TCP windows (allocated in 8 MB PSRAM via SPIRAM_TRY_ALLOCATE_WIFI_LWIP)
+# so high-RTT WireGuard transfers sustain full burst and continuous throughput
+# instead of being BDP-capped by the 5760 B default.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64

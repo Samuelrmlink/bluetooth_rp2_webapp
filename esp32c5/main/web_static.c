@@ -11,11 +11,21 @@
 #include "web_static.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "fs_lfs.h"
 
 #define PATH_MAX_WEB 160
+#if CONFIG_SPIRAM
+#define STATIC_HEAP_CHUNK 4096u
+#else
+#define STATIC_HEAP_CHUNK 2048u
+#define STATIC_HEAP_RESERVE 6144u
+#endif
 
 static const struct { const char *ext, *type; } TYPES[] = {
     { ".html", "text/html; charset=utf-8" },
@@ -81,18 +91,29 @@ bool web_static_has_index(void) {
     return fs_stat("index.html.gz", NULL) || fs_stat("index.html", NULL);
 }
 
+static bool uri_is_versioned(const char *uri) {
+    if (!uri) return false;
+    const char *q = strchr(uri, '?');
+    if (!q) return false;
+    const char *p = strstr(q, "?v=");
+    if (!p) p = strstr(q, "&v=");
+    return p && p[3] && p[3] != '&' && p[3] != '#';
+}
+
 esp_err_t web_static_get(httpd_req_t *req, esp_err_t (*no_assets)(httpd_req_t *)) {
     char rel[PATH_MAX_WEB], file[PATH_MAX_WEB + 16];
     bool gz = false;
     size_t size = 0;
     if (!rel_path(req->uri, rel, sizeof rel) || !resolve(rel, file, sizeof file, &gz, &size)) {
         if (!rel[0] || !strcmp(rel, "index.html")) return no_assets(req);
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
         httpd_resp_set_status(req, "404 Not Found");
         httpd_resp_set_type(req, "text/plain");
         return httpd_resp_send(req, "not found", HTTPD_RESP_USE_STRLEN);
     }
     fs_rd_t *f = fs_open_read(file, NULL);
     if (!f) {
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_send(req, NULL, 0);
     }
@@ -102,16 +123,36 @@ esp_err_t web_static_get(httpd_req_t *req, esp_err_t (*no_assets)(httpd_req_t *)
     if (gz) typed[strlen(typed) - 3] = 0;
     httpd_resp_set_type(req, type_of(typed));
     if (gz) httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    uint8_t chunk[1024];
+    httpd_resp_set_hdr(req, "Cache-Control",
+                       uri_is_versioned(req->uri)
+                           ? "public, max-age=31536000, immutable"
+                           : "no-cache");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    uint8_t stack_chunk[512];
+    uint8_t *heap_chunk = (uint8_t *)malloc(STATIC_HEAP_CHUNK);
+    uint8_t *chunk = heap_chunk ? heap_chunk : stack_chunk;
+    uint32_t chunk_cap = heap_chunk ? STATIC_HEAP_CHUNK : (uint32_t)sizeof stack_chunk;
     uint32_t off = 0;
     esp_err_t er = ESP_OK;
     while (off < size) {
-        uint32_t n = size - off > sizeof chunk ? sizeof chunk : (uint32_t)(size - off);
+#if !CONFIG_SPIRAM
+        /* On no-PSRAM targets (ESP32-C6), leave >= 6 KB of internal SRAM free
+         * so WireGuard TX encryption pbufs (1.5 KB) and Wi-Fi TX buffers never
+         * starve while streaming large static assets, without stalling when
+         * multiple sockets sit queued (~10-12 KB free). */
+        for (int wait = 0; wait < 10; wait++) {
+            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= STATIC_HEAP_RESERVE) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+#endif
+        uint32_t n = size - off > chunk_cap ? chunk_cap : (uint32_t)(size - off);
         if (fs_pread(f, off, chunk, n) != (int)n) { er = ESP_FAIL; break; }
         if (httpd_resp_send_chunk(req, (const char *)chunk, n) != ESP_OK) { er = ESP_FAIL; break; }
         off += n;
     }
+    free(heap_chunk);
     fs_close_read(f);
     if (er == ESP_OK) httpd_resp_send_chunk(req, NULL, 0);
     return er;

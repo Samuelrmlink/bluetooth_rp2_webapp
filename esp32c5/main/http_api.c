@@ -32,6 +32,7 @@
 #include "cfg_wifi.h"
 #include "fs_lfs.h"
 #include "fs/fs_untar.h"
+#include "img_mgmt.h"
 #include "mdns_adv.h"
 #include "net/eth_w5500.h"
 #include "net/wg.h"
@@ -239,14 +240,13 @@ static esp_err_t fs_put(httpd_req_t *req) {
 
 typedef struct {
     fs_untar_t untar;
-    uint8_t    buf[1024];
+    uint8_t    buf[4096];
     fs_wr_t   *wr;
     char       cur_path[140];
     bool       io_err;
 } esp_untar_ctx_t;
 
 static int esp_untar_begin_cb(void *vctx, const char *path, uint32_t size) {
-    (void)size;
     esp_untar_ctx_t *c = (esp_untar_ctx_t *)vctx;
     bool is_cfg = strcmp(path, "cfg") == 0 || strncmp(path, "cfg/", 4) == 0;
     bool is_staged = strcmp(path, "staged") == 0 || strncmp(path, "staged/", 7) == 0;
@@ -254,9 +254,22 @@ static int esp_untar_begin_cb(void *vctx, const char *path, uint32_t size) {
         fs_untar_set_err(&c->untar, "forbidden path");
         return -1;
     }
+    /* On tight LittleFS volumes (e.g. 384 KB on ESP32-C6), LittleFS copy-on-write
+     * keeps the old file's blocks allocated until the replacement closes, so
+     * fs_open_write() can succeed and then hit ENOSPC mid-write. If free space
+     * cannot hold both copies (plus 16 KB metadata headroom), delete the old
+     * copy upfront so its blocks are reclaimed before writing. */
+    if (fs_stat(path, NULL)) {
+        uint32_t used = 0, total = 0;
+        if (fs_usage(&used, &total, NULL, NULL, NULL) == 0) {
+            uint32_t free_b = total > used ? (total - used) : 0u;
+            if (free_b < size + 16384u) {
+                (void)fs_delete(path);
+            }
+        }
+    }
     c->wr = fs_open_write(path);
     if (!c->wr && fs_stat(path, NULL)) {
-        /* Tight LittleFS volume: delete old copy first so blocks reclaim, then retry once. */
         (void)fs_delete(path);
         c->wr = fs_open_write(path);
     }
@@ -636,6 +649,135 @@ static void reply_err(char *dst, size_t cap, long id, const char *code, const ch
 }
 
 static void reboot_timer(void *arg) { (void)arg; esp_restart(); }
+
+static const char *http_status_str(int code) {
+    switch (code) {
+    case 409: return "409 Conflict";
+    case 500: return "500 Internal Server Error";
+    case 503: return "503 Service Unavailable";
+    default:  return "400 Bad Request";
+    }
+}
+
+static esp_err_t ota_http_post(httpd_req_t *req) {
+    if (req->content_len <= 0) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"empty body\"}");
+    }
+    uint32_t total = (uint32_t)req->content_len;
+    int brc = img_mgmt_stream_begin(total, NULL);
+    if (brc != 0) {
+        int code = 400;
+        const char *msg = img_mgmt_err_str(brc, &code);
+        char resp[128];
+        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", msg);
+        return send_json(req, http_status_str(code), resp);
+    }
+
+    size_t buf_cap = 4096u;
+    uint8_t *buf = (uint8_t *)malloc(buf_cap);
+    if (!buf) {
+        buf_cap = 2048u;
+        buf = (uint8_t *)malloc(buf_cap);
+    }
+    if (!buf) {
+        img_mgmt_stream_abort();
+        return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"out of memory\"}");
+    }
+
+    wifi_ps_type_t prev_ps = WIFI_PS_MIN_MODEM;
+    bool ps_saved = (esp_wifi_get_ps(&prev_ps) == ESP_OK);
+    if (ps_saved && prev_ps != WIFI_PS_NONE) {
+        (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+
+    uint32_t left = total;
+    int feed_err = 0;
+    bool recv_err = false;
+    int timeouts = 0;
+    while (left > 0) {
+        int want = left > (uint32_t)buf_cap ? (int)buf_cap : (int)left;
+        int n = httpd_req_recv(req, (char *)buf, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts > 6) {
+                recv_err = true;
+                break;
+            }
+            continue;
+        }
+        if (n <= 0) {
+            recv_err = true;
+            break;
+        }
+        timeouts = 0;
+        left -= (uint32_t)n;
+        feed_err = img_mgmt_stream_feed(buf, (size_t)n);
+        if (feed_err != 0) break;
+    }
+
+    free(buf);
+    if (ps_saved && prev_ps != WIFI_PS_NONE) {
+        (void)esp_wifi_set_ps(prev_ps);
+    }
+
+    if (recv_err || feed_err != 0) {
+        img_mgmt_stream_abort();
+        if (recv_err) {
+            return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"connection interrupted\"}");
+        }
+        int code = 400;
+        const char *msg = img_mgmt_err_str(feed_err, &code);
+        char resp[128];
+        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", msg);
+        return send_json(req, http_status_str(code), resp);
+    }
+
+    uint8_t hash[32];
+    memset(hash, 0, sizeof hash);
+    int frc = img_mgmt_stream_finish(hash);
+    if (frc != 0) {
+        int code = 400;
+        const char *msg = img_mgmt_err_str(frc, &code);
+        char resp[128];
+        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", msg);
+        return send_json(req, http_status_str(code), resp);
+    }
+
+    char qv[16] = "";
+    bool do_arm = !(query_param(req->uri, "arm", qv, sizeof qv) && strcmp(qv, "0") == 0);
+    bool do_reboot = query_param(req->uri, "reboot", qv, sizeof qv) &&
+                     (strcmp(qv, "1") == 0 || strcmp(qv, "true") == 0);
+    bool armed = false;
+    if (do_arm) {
+        int arc = img_mgmt_arm_inactive();
+        if (arc != 0) {
+            int code = 500;
+            const char *msg = img_mgmt_err_str(arc, &code);
+            char resp[128];
+            snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", msg);
+            return send_json(req, http_status_str(code), resp);
+        }
+        armed = true;
+    }
+
+    char hhex[65];
+    for (int i = 0; i < 32; i++) snprintf(hhex + i * 2, 3, "%02x", hash[i]);
+    char resp[192];
+    snprintf(resp, sizeof resp,
+             "{\"ok\":true,\"bytes\":%u,\"armed\":%s,\"rebooting\":%s,\"hash\":\"%s\"}",
+             (unsigned)total, armed ? "true" : "false",
+             do_reboot ? "true" : "false", hhex);
+    esp_err_t er = send_json(req, "200 OK", resp);
+    if (do_reboot) {
+        const esp_timer_create_args_t args = { .callback = reboot_timer, .name = "ota_reboot" };
+        esp_timer_handle_t t = NULL;
+        if (esp_timer_create(&args, &t) == ESP_OK) {
+            (void)esp_timer_start_once(t, 500 * 1000);
+        } else {
+            ESP_LOGE(TAG, "ota reboot timer create failed");
+        }
+    }
+    return er;
+}
 
 /* ---- Per-client topic subscription masks (WS, BLE-WS, Serial-WS) -------- */
 typedef enum {
@@ -2973,15 +3115,15 @@ void http_api_start(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.max_uri_handlers = 36;
+    cfg.max_uri_handlers = 40;
     cfg.lru_purge_enable = true;
     cfg.keep_alive_enable = true;
     cfg.keep_alive_idle = 20;
     cfg.keep_alive_interval = 5;
     cfg.keep_alive_count = 3;
     cfg.close_fn = ws_close_fn;
-    cfg.send_wait_timeout = 5;
-    cfg.recv_wait_timeout = 5;
+    cfg.send_wait_timeout = 20;
+    cfg.recv_wait_timeout = 15;
     cfg.stack_size = CONFIG_BTGW_HTTPD_STACK;
     /* Peer dials are raw lwIP pcbs, not httpd client sockets. httpd also takes
      * a listen and a control socket; SMP and mDNS take one UDP socket each.
@@ -2998,6 +3140,8 @@ void http_api_start(void) {
     const httpd_uri_t routes[] = {
         { .uri = "/ws", .method = HTTP_GET, .handler = ws_handler, .is_websocket = true },
         { .uri = "/api/op", .method = HTTP_POST, .handler = op_http_post },
+        { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_http_post },
+        { .uri = "/api/ota", .method = HTTP_PUT, .handler = ota_http_post },
         { .uri = "/api/fs/tar", .method = HTTP_POST, .handler = fs_tar_upload },
         { .uri = "/api/fs/tar", .method = HTTP_PUT, .handler = fs_tar_upload },
         { .uri = "/api/fs", .method = HTTP_GET, .handler = fs_get },

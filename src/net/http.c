@@ -66,6 +66,9 @@
 #define FILE_CHUNK 1460
 #define HTTP_POLL_INT 2
 #define HTTP_MAX_RETRIES 20
+/* Cap concurrent active file/tar streams so parallel browser GETs cannot flood
+ * lwIP's MEM_SIZE heap and starve WireGuard TX pbufs or WebSocket frames. */
+#define HTTP_MAX_ACTIVE_FILES 2
 #define WS_PATH "/ws"
 
 static char json_buf[4096];
@@ -124,6 +127,7 @@ typedef struct {
     bool closing;
     bool pending_file;
     bool pending_gzip;
+    bool pending_immutable;
     uint8_t retries;
     bool is_ws;
     bool follow;
@@ -487,10 +491,17 @@ static int untar_begin_cb(void *ctx, const char *path, uint32_t size) {
         fs_untar_set_err(&s_untar, "file too large");
         return -1;
     }
+    if (fs_stat(path, NULL)) {
+        uint32_t used = 0, total = 0;
+        if (fs_usage(&used, &total)) {
+            uint32_t free_b = total > used ? (total - used) : 0u;
+            if (free_b < size + 16384u) {
+                (void)fs_delete(path);
+            }
+        }
+    }
     int werr = fs_begin_write(path);
     if (werr < 0 && fs_stat(path, NULL)) {
-        /* Replacing an existing file on a tight LittleFS volume: delete old copy
-         * first so its blocks are reclaimed, then retry once. */
         (void)fs_delete(path);
         werr = fs_begin_write(path);
     }
@@ -712,9 +723,60 @@ static const char *mime_of(const char *name) {
     return "application/octet-stream";
 }
 
-static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *name, bool gzipped);
+static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *name,
+                             bool gzipped, bool immutable);
 static err_t http_finish_file(http_conn_t *c, struct tcp_pcb *tpcb, int rc);
+static void http_kick_pending_except(struct tcp_pcb *skip_pcb);
 static void http_kick_pending(void);
+
+static int http_active_file_count(void) {
+    int n = 0;
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && (conns[i].sending_file || conns[i].sending_tar)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Keep at least 8 KB of lwIP's MEM_SIZE heap free (on 32 KB+ builds; 1/4 of
+ * MEM_SIZE on smaller RP2040 builds) so WireGuard encryption pbufs, TCP ACKs,
+ * and WebSocket control frames never starve under concurrent HTTP GETs, while
+ * leaving 24 KB for 2 full 11.7 KB TCP send windows over high-RTT WireGuard. */
+static bool http_mem_low(void) {
+#if LWIP_STATS && MEM_STATS
+    if (lwip_stats.mem.avail == 0) {
+        return false;
+    }
+    if (lwip_stats.mem.used >= lwip_stats.mem.avail) {
+        return true;
+    }
+    uint32_t reserve = lwip_stats.mem.avail > 20480u ? 8192u : (lwip_stats.mem.avail / 4u);
+    return (uint32_t)(lwip_stats.mem.avail - lwip_stats.mem.used) < reserve;
+#else
+    return false;
+#endif
+}
+
+/* Content-hashed asset URLs carry a non-empty ?v=<hash> or &v=<hash> query
+ * parameter and can be cached immutably by the browser. */
+static bool path_has_version(const char *path) {
+    const char *q = strchr(path, '?');
+    if (!q) {
+        return false;
+    }
+    for (const char *p = q + 1; *p && *p != '#'; ) {
+        if (p[0] == 'v' && p[1] == '=' && p[2] && p[2] != '&' && p[2] != '#') {
+            return true;
+        }
+        const char *amp = strpbrk(p, "&#");
+        if (!amp || *amp == '#') {
+            break;
+        }
+        p = amp + 1;
+    }
+    return false;
+}
 
 static void http_try_close(http_conn_t *c, struct tcp_pcb *tpcb) {
     if (c->sending_file) {
@@ -735,6 +797,12 @@ static void http_try_close(http_conn_t *c, struct tcp_pcb *tpcb) {
 /* 1 = all bytes queued, 0 = wait for sent/poll, -1 = abort. */
 static int http_pump_file(http_conn_t *c, struct tcp_pcb *tpcb) {
     while (c->file_left) {
+        if (http_mem_low()) {
+            if (tpcb->unacked != NULL) {
+                c->retries = 0;
+            }
+            break;
+        }
         u16_t room = tcp_sndbuf(tpcb);
         if (room < 32) {
             break;
@@ -768,6 +836,12 @@ static int http_pump_file(http_conn_t *c, struct tcp_pcb *tpcb) {
  * aborting shows the browser a failed download instead of a wrong archive. */
 static int http_pump_tar(http_conn_t *c, struct tcp_pcb *tpcb) {
     while (c->tar_left) {
+        if (http_mem_low()) {
+            if (tpcb->unacked != NULL) {
+                c->retries = 0;
+            }
+            break;
+        }
         if (tar_buf_pos == tar_buf_len) {
             size_t want = sizeof(tar_buf) < c->tar_left ? sizeof(tar_buf) : (size_t)c->tar_left;
             int n = fs_tar_read(tar_buf, want);
@@ -968,19 +1042,27 @@ static err_t http_finish_file(http_conn_t *c, struct tcp_pcb *tpcb, int rc) {
     return ERR_OK;
 }
 
-static void http_park_file(http_conn_t *c, const char *name, bool gzipped) {
-    snprintf(c->fs_name, sizeof(c->fs_name), "%s", name);
+static void http_park_file(http_conn_t *c, const char *name, bool gzipped, bool immutable) {
+    if (name != c->fs_name) {
+        snprintf(c->fs_name, sizeof(c->fs_name), "%s", name);
+    }
     c->pending_file = true;
     c->pending_gzip = gzipped;
+    c->pending_immutable = immutable;
     c->sending_file = false;
     c->file_h = -1;
 }
 
-static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *name, bool gzipped) {
+static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *name,
+                             bool gzipped, bool immutable) {
+    if (http_active_file_count() >= HTTP_MAX_ACTIVE_FILES || http_mem_low()) {
+        http_park_file(c, name, gzipped, immutable);
+        return ERR_OK;
+    }
     size_t sz = 0;
     int h = fs_begin_read(name, &sz);
     if (h < 0) {
-        http_park_file(c, name, gzipped);
+        http_park_file(c, name, gzipped, immutable);
         return ERR_OK;
     }
     char hdr[400];
@@ -989,17 +1071,19 @@ static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *n
                       "Content-Type: %s\r\n"
                       "Content-Length: %u\r\n"
                       "%s"
-                      "Cache-Control: no-cache\r\n"
+                      "Cache-Control: %s\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
                       "Access-Control-Allow-Methods: %s\r\n"
                       "Access-Control-Allow-Headers: Content-Type\r\n"
                       "Connection: close\r\n\r\n",
                       mime_of(name), (unsigned)sz,
                       gzipped ? "Content-Encoding: gzip\r\n" : "",
+                      immutable ? "public, max-age=31536000, immutable" : "no-cache",
                       cors_methods());
-    if (tcp_write(tpcb, hdr, (uint16_t)hl, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+    if (hl <= 0 || (size_t)hl >= sizeof(hdr) ||
+        tcp_write(tpcb, hdr, (uint16_t)hl, TCP_WRITE_FLAG_COPY) != ERR_OK) {
         fs_end_read(h);
-        http_park_file(c, name, gzipped);
+        http_park_file(c, name, gzipped, immutable);
         return ERR_OK;
     }
     c->pending_file = false;
@@ -1010,16 +1094,47 @@ static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *n
     return http_finish_file(c, tpcb, http_pump_file(c, tpcb));
 }
 
-static void http_kick_pending(void) {
-    for (int i = 0; i < HTTP_CONNS; i++) {
+static void http_kick_pending_except(struct tcp_pcb *skip_pcb) {
+    static bool kicking;
+    if (kicking) {
+        return;
+    }
+    kicking = true;
+    for (int i = 0; i < HTTP_CONNS && !http_mem_low(); i++) {
         http_conn_t *c = &conns[i];
-        if (c->pcb && c->pending_file) {
-            http_start_file(c, c->pcb, c->fs_name, c->pending_gzip);
-            if (!c->pending_file) {
+        if (!c->pcb || c->pcb == skip_pcb || c->pcb->unacked != NULL || c->pcb->unsent != NULL) {
+            continue;
+        }
+        if (c->sending_file) {
+            (void)http_finish_file(c, c->pcb, http_pump_file(c, c->pcb));
+        } else if (c->sending_tar) {
+            (void)http_finish_file(c, c->pcb, http_pump_tar(c, c->pcb));
+        }
+    }
+    for (;;) {
+        if (http_active_file_count() >= HTTP_MAX_ACTIVE_FILES || http_mem_low()) {
+            break;
+        }
+        bool started = false;
+        for (int i = 0; i < HTTP_CONNS; i++) {
+            http_conn_t *c = &conns[i];
+            if (c->pcb && c->pcb != skip_pcb && c->pending_file) {
+                http_start_file(c, c->pcb, c->fs_name, c->pending_gzip, c->pending_immutable);
+                if (!c->pending_file) {
+                    started = true;
+                }
                 break;
             }
         }
+        if (!started) {
+            break;
+        }
     }
+    kicking = false;
+}
+
+static void http_kick_pending(void) {
+    http_kick_pending_except(NULL);
 }
 
 /* --- WebSocket upgrade + proto_stub tunnel ---------------------------- */
@@ -2247,7 +2362,7 @@ static int dispatch(struct tcp_pcb *tpcb, http_conn_t *c, const char *method, co
         if (!fs_valid_path(name) || !fs_stat(name, NULL)) {
             return http_reply(tpcb, 404, "application/json", "{\"ok\":false,\"error\":\"not found\"}");
         }
-        return http_start_file(c, tpcb, name, ends_with(name, ".gz"));
+        return http_start_file(c, tpcb, name, ends_with(name, ".gz"), false);
     }
 #if CONFIG_NET_WIFI
     if (strncmp(path, "/api/wifi", 9) == 0) {
@@ -2331,7 +2446,9 @@ static int dispatch(struct tcp_pcb *tpcb, http_conn_t *c, const char *method, co
         static char name[FS_PATH_MAX + 1];
         bool gzipped = false;
         if (static_req_name(path, req, sizeof(req)) && resolve_static(req, name, sizeof(name), &gzipped)) {
-            return http_start_file(c, tpcb, name, gzipped);
+            bool is_index = strcmp(name, "index.html") == 0 || strcmp(name, "index.html.gz") == 0
+                            || ends_with(name, "/index.html") || ends_with(name, "/index.html.gz");
+            return http_start_file(c, tpcb, name, gzipped, !is_index && path_has_version(path));
         }
         if (path_is(path, "/") || path_is(path, "/index.html")) {
             return http_reply(tpcb, 200, "text/plain",
@@ -2366,18 +2483,31 @@ static err_t http_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
     (void)len;
     http_conn_t *c = conn_find(tpcb);
     if (!c) {
+        http_kick_pending_except(tpcb);
         return ERR_OK;
     }
     if (c->closing) {
         http_try_close(c, tpcb);
+        http_kick_pending_except(tpcb);
         return ERR_OK;
     }
     if (c->sending_file) {
-        return http_finish_file(c, tpcb, http_pump_file(c, tpcb));
+        c->retries = 0;
+        err_t rc = http_finish_file(c, tpcb, http_pump_file(c, tpcb));
+        if (rc == ERR_OK) {
+            http_kick_pending_except(tpcb);
+        }
+        return rc;
     }
     if (c->sending_tar) {
-        return http_finish_file(c, tpcb, http_pump_tar(c, tpcb));
+        c->retries = 0;
+        err_t rc = http_finish_file(c, tpcb, http_pump_tar(c, tpcb));
+        if (rc == ERR_OK) {
+            http_kick_pending_except(tpcb);
+        }
+        return rc;
     }
+    http_kick_pending_except(tpcb);
     return ERR_OK;
 }
 
@@ -2396,11 +2526,11 @@ static err_t http_poll(void *arg, struct tcp_pcb *tpcb) {
          * actually gone away. */
         return ERR_OK;
     }
-    /* A batch delete holds the connection with no bytes in flight. The 1 Hz
-     * poll would otherwise abort it after HTTP_MAX_RETRIES. */
-    /* A queued card GET has no bytes in flight. The poll would otherwise
-     * abort it after HTTP_MAX_RETRIES, behind a long download. */
+    /* A batch delete, queued card GET, or parked file waiting behind active
+     * streams has no bytes in flight. The 1 Hz poll would otherwise abort it
+     * after HTTP_MAX_RETRIES. */
     if (c->sending_remove
+        || (c->pending_file && http_active_file_count() > 0)
 #if CONFIG_SD
         || c->sd_wait
 #endif
@@ -2414,10 +2544,11 @@ static err_t http_poll(void *arg, struct tcp_pcb *tpcb) {
         conn_cleanup(c);
         conn_reset(c);
         tcp_abort(tpcb);
+        http_kick_pending();
         return ERR_ABRT;
     }
     if (c->pending_file) {
-        return http_start_file(c, tpcb, c->fs_name, c->pending_gzip);
+        return http_start_file(c, tpcb, c->fs_name, c->pending_gzip, c->pending_immutable);
     }
     if (c->sending_file) {
         return http_finish_file(c, tpcb, http_pump_file(c, tpcb));
@@ -2453,6 +2584,7 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
 #endif
         conn_drop(tpcb);
         tcp_close(tpcb);
+        http_kick_pending();
         return ERR_OK;
     }
 #if CONFIG_SD
@@ -3148,6 +3280,7 @@ static void http_err(void *arg, err_t err) {
     /* lwIP has already freed the pcb by the time this runs, so there is
      * nothing to close -- just release our slot. */
     conn_drop((struct tcp_pcb *)arg);
+    http_kick_pending();
 }
 
 static err_t http_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {

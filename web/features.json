@@ -43,6 +43,43 @@
         { "id": "sect-system", "module": "js/settings/system.js", "export": "SystemSection" }
       ]
     },
+    "ble": {
+      "title": "Bluetooth",
+      "needs": { "modules": ["bt"], "transports": ["le", "classic", "bnep"] },
+      "kconfig": ["CONFIG_BT_LE", "CONFIG_C5_BLE"],
+      "install": "js/ble/feature.js",
+      "files": ["js/ble/*.js", "js/windows/scanner.js", "js/windows/gatt.js", "js/windows/gattevents.js",
+                "js/adparse.js", "js/gattdb.js", "js/gattfmt.js", "js/gattlog.js",
+                "js/pairing.js", "js/drivers.js", "js/settings/bluetooth.js"],
+      "windows": [
+        { "id": "scanner", "title": "Scanner", "group": "Tools", "module": "js/windows/scanner.js", "export": "ScannerWindow" },
+        { "id": "gatt", "title": "GATT", "group": "Tools", "module": "js/windows/gatt.js", "export": "GattWindow" },
+        { "id": "gatt-events", "title": "GATT Events", "group": "Tools", "module": "js/windows/gattevents.js", "export": "GattEventsWindow" }
+      ],
+      "sections": [
+        { "id": "sect-bluetooth", "module": "js/settings/bluetooth.js", "export": "BluetoothSection" }
+      ]
+    },
+    "web-ble": {
+      "title": "Web Bluetooth & Web Serial transports + MCUmgr SMP",
+      "files": ["js/cbor.js", "js/smp.js", "js/ble_link.js", "js/serial_link.js"]
+    },
+    "devices": {
+      "title": "Device windows",
+      "needs": { "modules": ["bt", "io"] },
+      "requires": ["ble"],
+      "install": "js/devices/feature.js",
+      "files": ["js/devices/*.js"]
+    },
+    "peers": {
+      "title": "Other boards",
+      "needs": { "modules": ["mdns"] },
+      "kconfig": ["CONFIG_NET_MDNS", "CONFIG_C5_RADIO_WIFI"],
+      "requires": ["ble", "web-ble", "devices"],
+      "install": "js/windows/peers-feature.js",
+      "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peertrack.js", "js/windows/peers-feature.js", "js/settings/peers.js"],
+      "sections": [{ "id": "sect-peers", "module": "js/settings/peers.js", "export": "PeersSection" }]
+    },
     "files": {
       "title": "Editor",
       "needs": { "modules": ["fs"] },
@@ -71,36 +108,12 @@
                 "js/editor/pexlink.js", "js/editor/pexmod.js", "js/editor/pexproj.js",
                 "js/editor/wasi.js", "js/editor/sha256.js", "js/editor/drivermanifests.js"]
     },
-    "ble": {
-      "title": "Bluetooth",
-      "needs": { "modules": ["bt"], "transports": ["le", "classic", "bnep"] },
-      "kconfig": ["CONFIG_BT_LE", "CONFIG_C5_BLE"],
-      "install": "js/ble/feature.js",
-      "files": ["js/ble/*.js", "js/windows/scanner.js", "js/windows/gatt.js", "js/windows/gattevents.js",
-                "js/adparse.js", "js/gattdb.js", "js/gattfmt.js", "js/gattlog.js",
-                "js/pairing.js", "js/drivers.js", "js/settings/bluetooth.js"],
-      "windows": [
-        { "id": "scanner", "title": "Scanner", "group": "Tools", "module": "js/windows/scanner.js", "export": "ScannerWindow" },
-        { "id": "gatt", "title": "GATT", "group": "Tools", "module": "js/windows/gatt.js", "export": "GattWindow" },
-        { "id": "gatt-events", "title": "GATT Events", "group": "Tools", "module": "js/windows/gattevents.js", "export": "GattEventsWindow" }
-      ],
-      "sections": [
-        { "id": "sect-bluetooth", "module": "js/settings/bluetooth.js", "export": "BluetoothSection" }
-      ]
-    },
     "nap": {
       "title": "Phone network (Bluetooth Classic PAN over BNEP)",
       "needs": { "transports": ["bnep"] },
       "kconfig": ["CONFIG_BT_CLASSIC_NAP"],
       "files": ["js/settings/nap.js"],
       "sections": [{ "id": "sect-nap", "module": "js/settings/nap.js", "export": "NapSection" }]
-    },
-    "devices": {
-      "title": "Device windows",
-      "needs": { "modules": ["bt", "io"] },
-      "requires": ["ble"],
-      "install": "js/devices/feature.js",
-      "files": ["js/devices/*.js"]
     },
     "dev-anker": { "title": "Anker devices", "needs": { "modules": ["bt"] }, "requires": ["devices"],
                    "files": ["js/devices/anker-pps/*", "js/devices/anker-scp/*", "js/settings/anker.js"],
@@ -109,15 +122,6 @@
                      "files": ["js/devices/pinecil/*"] },
     "dev-ws2812": { "title": "WS2812", "needs": { "modules": ["io"] }, "kconfig": ["CONFIG_IO_PINS"], "requires": ["devices"],
                     "files": ["js/devices/ws2812/*"] },
-    "peers": {
-      "title": "Other boards",
-      "needs": { "modules": ["mdns"] },
-      "kconfig": ["CONFIG_NET_MDNS", "CONFIG_C5_RADIO_WIFI"],
-      "requires": ["ble", "web-ble", "devices"],
-      "install": "js/windows/peers-feature.js",
-      "files": ["js/windows/peers.js", "js/windows/peercaps.js", "js/windows/peertrack.js", "js/windows/peers-feature.js", "js/settings/peers.js"],
-      "sections": [{ "id": "sect-peers", "module": "js/settings/peers.js", "export": "PeersSection" }]
-    },
     "name": {
       "title": "Hostname (Settings -> Name)",
       "needs": { "modules": ["mdns"] },
@@ -130,10 +134,6 @@
       "hostOnly": true,
       "files": ["js/settings/assets.js"],
       "sections": [{ "id": "sect-assets", "module": "js/settings/assets.js", "export": "AssetsSection" }]
-    },
-    "web-ble": {
-      "title": "Web Bluetooth & Web Serial transports + MCUmgr SMP",
-      "files": ["js/cbor.js", "js/smp.js", "js/ble_link.js", "js/serial_link.js"]
     },
     "sd": {
       "title": "SD card",
