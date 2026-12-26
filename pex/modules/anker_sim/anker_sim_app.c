@@ -189,6 +189,8 @@ static struct {
     char       adv_name[28];
     uint8_t    adv_mac[6];
     int        have_adv_mac;
+    int        adv_addr_public;
+    int        adv_addr_public_applied;
     uint8_t    target_addr[6];
     int        have_target;
     int        hold_target;     /* In SIM mode, hold Central link to target silently (no forwarding) */
@@ -853,6 +855,7 @@ static void write_status_json(pex_jw_t *w) {
     }
     pex_jw_str(w, "adv_name", S.adv_name);
     pex_jw_str(w, "adv_mac", mac_s);
+    pex_jw_bool(w, "adv_addr_public", S.adv_addr_public);
     pex_jw_str(w, "target_addr", S.have_target ? tgt_s : "");
     pex_jw_bool(w, "clone_adv", S.clone_adv);
     pex_jw_bool(w, "preserve_mfg_mac", S.preserve_mfg_mac);
@@ -935,24 +938,43 @@ static int start_advertising(void) {
         derive_default_mac(S.adv_mac);
         S.have_adv_mac = 1;
     }
-    S.adv_mac[0] = (uint8_t)((S.adv_mac[0] & 0x3Fu) | 0xC0u);
-    /* Stop advertising before changing the random address so the controller
-     * never rejects HCI LE Set Random Address with Command Disallowed (0x0C). */
+    uint8_t use_mac[6];
+    memcpy(use_mac, S.adv_mac, 6);
+    /* Stop advertising before changing the BLE address so the controller
+     * never rejects address updates with Command Disallowed (0x0C). */
     (void)pex_adv_stop();
-    (void)pex_bt_set_addr(S.adv_mac, 1);
+    if (S.adv_addr_public) {
+        int arc = pex_bt_set_addr(use_mac, 0);
+        if (arc == PEX_OK) {
+            S.adv_addr_public_applied = 1;
+        } else {
+            pex_log(PEX_LOG_WARN, "anker_sim: public BD_ADDR unsupported (rc=%d), falling back to static random", arc);
+            use_mac[0] = (uint8_t)((use_mac[0] & 0x3Fu) | 0xC0u);
+            S.adv_addr_public_applied = 0;
+            (void)pex_bt_set_addr(use_mac, 1);
+        }
+    } else {
+        use_mac[0] = (uint8_t)((use_mac[0] & 0x3Fu) | 0xC0u);
+        if (S.adv_addr_public_applied) {
+            static const uint8_t zeros[6] = { 0 };
+            (void)pex_bt_set_addr(zeros, 0);
+            S.adv_addr_public_applied = 0;
+        }
+        (void)pex_bt_set_addr(use_mac, 1);
+    }
     (void)pex_gatt_name(S.adv_name);
 
     uint8_t adv[31], scan[31];
     uint16_t adv_len = 0, scan_len = 0;
     int rc;
     if (S.clone_adv && S.cloned_mfg_len >= 12) {
-        const uint8_t *mfg_mac = S.preserve_mfg_mac ? (S.cloned_mfg + 3) : S.adv_mac;
+        const uint8_t *mfg_mac = S.preserve_mfg_mac ? (S.cloned_mfg + 3) : use_mac;
         memcpy(S.dyn->ctx.sim_mac, mfg_mac, 6);
         rc = anker_sim_clone_adv(S.cloned_mfg, S.cloned_mfg_len, mfg_mac, S.adv_name,
                                  adv, &adv_len, scan, &scan_len);
     } else {
-        memcpy(S.dyn->ctx.sim_mac, S.adv_mac, 6);
-        rc = anker_sim_build_adv_for_ctx(&S.dyn->ctx, S.adv_mac, S.adv_name,
+        memcpy(S.dyn->ctx.sim_mac, use_mac, 6);
+        rc = anker_sim_build_adv_for_ctx(&S.dyn->ctx, use_mac, S.adv_name,
                                          adv, &adv_len, scan, &scan_len);
     }
     if (rc != 0) { return PEX_EINVAL; }
@@ -1300,6 +1322,11 @@ static int on_tick(void *arg) {
 static int sim_stop_active(void) {
     S.active = 0;
     (void)pex_adv_stop();
+    if (S.adv_addr_public_applied) {
+        static const uint8_t zeros[6] = { 0 };
+        (void)pex_bt_set_addr(zeros, 0);
+        S.adv_addr_public_applied = 0;
+    }
     (void)pex_gatt_reset();
     S.gatt_ready = 0;
     S.cmd_chr = S.tel_chr = -1;
@@ -1465,11 +1492,13 @@ static int apply_config_params(const char *params, char *err, size_t err_cap) {
         if (pex_json_str(params, "adv_mac", s, sizeof s)) {
             if (!s[0]) { S.have_adv_mac = 0; }
             else if (pex_bt_addr(s, S.adv_mac) == PEX_OK) {
-                S.adv_mac[0] = (uint8_t)((S.adv_mac[0] & 0x3Fu) | 0xC0u);
                 S.have_adv_mac = 1;
             } else {
                 return reply_err(err, err_cap, PEX_EINVAL, "invalid adv_mac");
             }
+        }
+        if (pex_json_bool(params, "adv_addr_public", &bv)) {
+            S.adv_addr_public = bv ? 1 : 0;
         }
         if (pex_json_str(params, "serial", s, sizeof s) && s[0]) {
             set_str(S.dyn->ctx.st.serial, sizeof S.dyn->ctx.st.serial, s);

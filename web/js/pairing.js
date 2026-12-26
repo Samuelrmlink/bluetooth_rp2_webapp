@@ -30,9 +30,14 @@ export function promptFor(topic, ev) {
   if (topic === 'profile.anker.pair_prompt') {
     const label = ev?.model ? `${ev.model} (${who})` : who;
     const secs = Number(ev?.timeout_s) || 120;
+    const code = String(ev?.product_code || '').toUpperCase();
+    const isPrime = code === 'A2687' || code === 'A2345' || code === 'A1340'
+      || String(ev?.model || '').toLowerCase().includes('prime');
+    const hint = isPrime
+      ? `Wake the display and tap the touch button on ${label} (tap twice if asleep) to confirm pairing.`
+      : `Press the IoT / Bluetooth button on ${label} to confirm local guest pairing.`;
     return { kind: 'anker_button', title: 'Press pairing button', number: `${secs}s`,
-             timeout_s: secs,
-             text: `Press the IoT / Bluetooth button on ${label} to confirm local guest pairing.` };
+             timeout_s: secs, text: hint };
   }
   return null;
 }

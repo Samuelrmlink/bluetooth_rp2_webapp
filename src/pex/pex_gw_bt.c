@@ -717,11 +717,9 @@ int pex_bt_set_addr(const uint8_t addr[6], int random) {
 #else
     if (!addr || (random != 0 && random != 1)) { return PEX_EINVAL; }
     if (!random) {
-        /* Public address is CYW43439 OTP. BTstack cannot change it. */
-        return PEX_ENOTSUP;
+        return bt_adv_set_public_addr(addr) == 0 ? PEX_OK : PEX_EINVAL;
     }
     /* Static random. BTstack forces the two MSBs and queues HCI LE Set Random Address. */
-    gap_random_address_set(addr);
-    return PEX_OK;
+    return bt_adv_set_addr(addr) == 0 ? PEX_OK : PEX_EINVAL;
 #endif
 }

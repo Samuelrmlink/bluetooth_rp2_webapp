@@ -18,6 +18,15 @@ PEX_WEAK_IMPORT(pex_psram_info);
 PEX_WEAK_IMPORT(pex_psram_alloc);
 PEX_WEAK_IMPORT(pex_psram_free);
 
+PEX_WEAK_IMPORT(pex_ui_register);
+PEX_WEAK_IMPORT(pex_ui_unregister);
+
+PEX_WEAK_IMPORT(pex_fs_open);
+PEX_WEAK_IMPORT(pex_fs_read);
+PEX_WEAK_IMPORT(pex_fs_write);
+PEX_WEAK_IMPORT(pex_fs_size);
+PEX_WEAK_IMPORT(pex_fs_close);
+
 PEX_WEAK_IMPORT(pexlua_newtable);
 PEX_WEAK_IMPORT(pexlua_register);
 PEX_WEAK_IMPORT(pexlua_setfield);
@@ -39,6 +48,13 @@ PEX_WEAK_IMPORT(pexlua_rawlen);
 #define SVC_UUID "8c850001-0302-41c5-b46e-cf057c562025"
 #define CMD_UUID "8c850002-0302-41c5-b46e-cf057c562025"
 #define TEL_UUID "8c850003-0302-41c5-b46e-cf057c562025"
+
+#define ANKER_UI_ID          "anker_pair"
+#define ANKER_UI_TITLE       "Anker Pairing"
+#define ANKER_UI_ENTRY       "js/pexui/anker_pair/index.js"
+#define ANKER_DEVICES_PATH   "lfs:/cfg/anker_devices.json"
+#define ANKER_KNOWN_MAX      8
+#define ANKER_MANUAL_SCAN_MS 15000u
 
 enum {
     ST_OFF = 0, ST_HUNT, ST_IDLE, ST_LOCK, ST_CONN, ST_DISC, ST_GAP,
@@ -116,9 +132,37 @@ typedef struct {
     uint8_t force_emit;
     uint8_t rb_dirty;
     uint8_t pair_waiting;
+    uint8_t pair_status;
     uint32_t pair_t0;
-    uint32_t pair_next_ms;
+    uint32_t pair_timeout_ms;
+    uint16_t last_rx_op;
+    uint8_t last_rx_ft;
+    uint8_t last_rx_status;
+    uint8_t last_rx_len;
+    uint8_t last_rx_body[24];
+    uint8_t priv[32];
+    uint8_t have_priv;
+    char user_id[48];
+    uint8_t guest_mode;
+    uint8_t manual_connect;
+    int8_t known_idx;
 } sess_t;
+
+typedef struct {
+    uint8_t used;
+    uint8_t addr[6];
+    char mac[18];
+    char product_code[12];
+    char model[64];
+    char product_type[6];
+    char serial[32];
+    char user_id[48];
+    uint8_t priv[32];
+    uint8_t have_priv;
+    uint8_t guest;
+    uint8_t auto_connect;
+    uint8_t manual_hold;
+} known_dev_t;
 
 /* pex_bt_devices returns the first `max` LE devices in registry order, not
  * by RSSI. The gateway keeps 48 (BT_REGISTRY_MAX). A shorter list hides a
@@ -136,25 +180,32 @@ typedef struct {
 #define ANKER_PWR_MAX_MS      5000u
 #define ANKER_SNAP_GAP_MS      200u
 #define ANKER_PAIR_WAIT_MS  120000u
-#define ANKER_PAIR_RETRY_MS   3000u
 typedef struct {
     sess_t slots[2];
+    known_dev_t known[ANKER_KNOWN_MAX];
     union {
         pex_bt_dev_t dev[ANKER_SCAN_MAX];
         uint8_t dec[640];
-        char emit[3072];
+        char emit[4096];
+        char fsbuf[4096];
     } io;
 } anker_dyn_t;
 static anker_dyn_t *s_dyn;
 static uint8_t s_dyn_in_psram;
 static uint8_t s_use_host_codec;
+static uint8_t s_ui_registered;
+static uint8_t s_known_loaded;
+static uint8_t s_explicit_cfg_target;
+static uint32_t s_manual_scan_until;
+static uint32_t s_rng_seq;
 #define S    (s_dyn->slots)
+#define K    (s_dyn->known)
 #define s_io (s_dyn->io)
 static uint8_t g_priv[32];
 static char g_user[48], g_tz[48], g_client[24], g_region[8];
 static char g_target[24], g_target2[24];
 static uint32_t g_tz_neg;
-static int g_have_key, s_running, s_stop, s_task, s_listen = -1;
+static int g_have_key, g_guest, s_running, s_stop, s_task, s_listen = -1;
 static int s_hs = -1;
 static uint32_t s_hs_at;
 static uint32_t s_last_snap_ms;
@@ -732,6 +783,115 @@ static int emit_launch(sess_t *s, uint8_t ft, uint16_t op, anker_item *it, size_
     return launch(s, ft, op, s->pt, (size_t)n, want, ms, nak, busy, accept);
 }
 
+static void emit_devices_changed(void);
+static int known_find_addr(const uint8_t addr[6]);
+static int known_save(void);
+static void derive_local_guest_key(uint8_t out[32]);
+static void derive_local_guest_uuid(char out[48]);
+
+static void bytes_to_hex_lower(const uint8_t *src, size_t n, char *dst) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        dst[i * 2] = hx[src[i] >> 4];
+        dst[i * 2 + 1] = hx[src[i] & 0x0f];
+    }
+    dst[n * 2] = 0;
+}
+
+static void generate_fresh_guest_key(const uint8_t *salt, size_t salt_len, uint8_t out[32]) {
+    uint8_t uid[16];
+    memset(uid, 0, sizeof uid);
+    int ul = pex_board_uid(uid, sizeof uid);
+    if (ul <= 0) { ul = 8; }
+    uint64_t us = pex_us();
+    uint32_t ms = pex_ms();
+    uint32_t seq = ++s_rng_seq;
+    uint32_t st = 0x811c9dc5u ^ (uint32_t)us ^ (uint32_t)(us >> 32) ^ (ms * 2654435761u) ^ (seq * 0x9e3779b9u);
+    for (int i = 0; i < ul; i++) { st ^= uid[i]; st *= 0x01000193u; }
+    for (size_t i = 0; salt && i < salt_len; i++) { st ^= salt[i]; st *= 0x01000193u; }
+    for (int i = 0; i < 32; i++) {
+        st ^= (uint32_t)(i + 1) * 0x9e3779b9u;
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        out[i] = (uint8_t)(st & 0xffu);
+    }
+    out[0] &= 0x7fu;
+    out[31] |= 0x01u;
+}
+
+static void generate_fresh_guest_uuid(const uint8_t *salt, size_t salt_len, char out[48]) {
+    uint8_t uid[16];
+    memset(uid, 0, sizeof uid);
+    int ul = pex_board_uid(uid, sizeof uid);
+    if (ul <= 0) { ul = 8; }
+    uint64_t us = pex_us();
+    uint32_t ms = pex_ms();
+    uint32_t seq = ++s_rng_seq;
+    uint32_t st = 0x243f6a88u ^ (uint32_t)us ^ (uint32_t)(us >> 32) ^ (ms * 2246822519u) ^ (seq * 0x85ebca6bu);
+    for (int i = 0; i < ul; i++) { st ^= uid[i]; st *= 0x01000193u; }
+    for (size_t i = 0; salt && i < salt_len; i++) { st ^= salt[i]; st *= 0x01000193u; }
+    uint8_t b[16];
+    for (int i = 0; i < 16; i++) {
+        st ^= (uint32_t)(i + 17) * 0x85ebca6bu;
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        b[i] = (uint8_t)(st & 0xffu);
+    }
+    b[6] = (uint8_t)((b[6] & 0x0fu) | 0x40u);
+    b[8] = (uint8_t)((b[8] & 0x3fu) | 0x80u);
+    pex_snprintf(out, 48,
+                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+static void sess_load_creds(sess_t *s, int kidx) {
+    s->known_idx = (int8_t)((kidx >= 0 && kidx < ANKER_KNOWN_MAX && s_dyn && K[kidx].used) ? kidx : -1);
+    if (s->known_idx >= 0) {
+        const known_dev_t *kd = &K[s->known_idx];
+        if (kd->have_priv) {
+            memcpy(s->priv, kd->priv, 32);
+            s->have_priv = 1;
+        } else {
+            memcpy(s->priv, g_priv, 32);
+            s->have_priv = (uint8_t)(g_have_key != 0);
+        }
+        if (kd->user_id[0]) {
+            copy_str(s->user_id, sizeof s->user_id, kd->user_id);
+        } else {
+            copy_str(s->user_id, sizeof s->user_id, g_user);
+        }
+        s->guest_mode = kd->guest;
+    } else {
+        memcpy(s->priv, g_priv, 32);
+        s->have_priv = (uint8_t)(g_have_key != 0);
+        copy_str(s->user_id, sizeof s->user_id, g_user);
+        s->guest_mode = (uint8_t)(g_guest != 0);
+    }
+}
+
+static void known_sync_from_sess(const sess_t *s) {
+    if (!s_dyn || s->known_idx < 0 || s->known_idx >= ANKER_KNOWN_MAX) { return; }
+    known_dev_t *kd = &K[s->known_idx];
+    if (!kd->used) { return; }
+    int dirty = 0;
+    if (s->code[0] && strcmp(kd->product_code, s->code) != 0) {
+        copy_str(kd->product_code, sizeof kd->product_code, s->code);
+        dirty = 1;
+    }
+    if (s->model_name[0] && strcmp(kd->model, s->model_name) != 0) {
+        copy_str(kd->model, sizeof kd->model, s->model_name);
+        dirty = 1;
+    }
+    if (s->product_type[0] && strcmp(kd->product_type, s->product_type) != 0) {
+        copy_str(kd->product_type, sizeof kd->product_type, s->product_type);
+        dirty = 1;
+    }
+    if (s->serial[0] && strcmp(kd->serial, s->serial) != 0) {
+        copy_str(kd->serial, sizeof kd->serial, s->serial);
+        dirty = 1;
+    }
+    if (dirty) { (void)known_save(); }
+}
+
 static void enter_stream(sess_t *s) {
     hs_release(slot_of(s));
     s->st = ST_STREAM;
@@ -756,6 +916,8 @@ static void enter_stream(sess_t *s) {
     }
     pex_log(PEX_LOG_INFO, "anker: streaming from %s (%s) cipher %s", s->addr_str,
             s->code[0] ? s->code : "?", cip_name(s->cipher));
+    known_sync_from_sess(s);
+    emit_devices_changed();
 }
 
 /* Stop owns the links and the page's device windows. A session that has
@@ -792,13 +954,43 @@ static void release_sessions(void) {
     pex_bt_scan_stop();
 }
 
+static int sess_should_auto_retry(const sess_t *s) {
+    if (!s) { return 0; }
+    if (s->known_idx >= 0 && s->known_idx < ANKER_KNOWN_MAX && s_dyn && K[s->known_idx].used) {
+        return K[s->known_idx].auto_connect && !K[s->known_idx].manual_hold;
+    }
+    return !s->manual_connect && s_explicit_cfg_target && s->target[0];
+}
+
+static void release_slot_to_hunt(sess_t *s) {
+    s->manual_connect = 0;
+    s->known_idx = -1;
+    s->addr_str[0] = 0;
+    memset(s->addr, 0, sizeof s->addr);
+    s->code[0] = s->model_name[0] = s->product_type[0] = s->serial[0] = 0;
+    s->attempts = 0;
+    s->st = ST_HUNT;
+    s->hunt_t0 = pex_ms();
+    s->last_look = 0;
+}
+
 static void drop_link(sess_t *s) {
     pex_bt_disconnect(s->addr);
     hs_release(slot_of(s));
+    if (s->have_sample && s->addr_str[0]) {
+        pex_jw_t w;
+        pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "addr", s->addr_str);
+        if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+        pex_jw_end(&w);
+        if (pex_jw_finish(&w) >= 0) { pex_bus_emit("profile.anker.gone", s_io.emit); }
+    }
     s->have_session = 0;
     s->neg_on = 0;
     s->streaming = 0;
     s->pair_waiting = 0;
+    s->have_sample = 0;
     s->last_body_len = 0;
     s->seq = 0;
     s->last_emit_ms = 0;
@@ -808,10 +1000,16 @@ static void drop_link(sess_t *s) {
     s->force_emit = 0;
     s->tx_len = 0;
     s->phase = PH_IDLE;
-    s->st = ST_BACKOFF;
     s->t0 = pex_ms();
     s->saw_link = 0;
-    pex_log(PEX_LOG_WARN, "anker: link dropped, looking again");
+    if (!sess_should_auto_retry(s)) {
+        pex_log(PEX_LOG_INFO, "anker: link dropped (auto-connect off); slot idle");
+        release_slot_to_hunt(s);
+    } else {
+        s->st = ST_BACKOFF;
+        pex_log(PEX_LOG_WARN, "anker: link dropped, looking again");
+    }
+    emit_devices_changed();
 }
 
 static void fail_attempt(sess_t *s) {
@@ -822,16 +1020,23 @@ static void fail_attempt(sess_t *s) {
     s->have_session = 0;
     s->neg_on = 0;
     s->pair_waiting = 0;
-    if (s->attempts < 4) {
+    if (s->attempts < 4 && (s->manual_connect || sess_should_auto_retry(s))) {
         s->st = ST_GAP;
         s->t0 = pex_ms();
+        emit_devices_changed();
         return;
     }
     hs_release(slot_of(s));
     s->attempts = 0;
-    s->st = ST_BACKOFF;
     s->t0 = pex_ms();
-    pex_log(PEX_LOG_WARN, "anker: connect failed, backing off");
+    if (!sess_should_auto_retry(s)) {
+        pex_log(PEX_LOG_WARN, "anker: manual connect failed; slot idle");
+        release_slot_to_hunt(s);
+    } else {
+        s->st = ST_BACKOFF;
+        pex_log(PEX_LOG_WARN, "anker: connect failed, backing off");
+    }
+    emit_devices_changed();
 }
 
 static void family_fail(sess_t *s) {
@@ -879,7 +1084,7 @@ static int install_cbc(sess_t *s) {
             s->have_session = 1;
             return 1;
         }
-        if (!g_user[0] || pex_codec_account_key(g_user, s->key, s->iv) < 0) { return 0; }
+        if (!s->user_id[0] || pex_codec_account_key(s->user_id, s->key, s->iv) < 0) { return 0; }
         s->keylen = 32;
         s->cipher = CIP_ACCOUNT;
         s->have_session = 1;
@@ -895,13 +1100,13 @@ static int probe_body_ok(const sess_t *s) {
 }
 
 static void after_auth(sess_t *s) {
-    if (anker_model_post_auth(s->model_id) && g_user[0]) {
+    if (anker_model_post_auth(s->model_id) && s->user_id[0]) {
         s->np = NP_B0;
         s->phase = PH_IDLE;
         return;
     }
     if (anker_model_post_auth(s->model_id)) {
-        pex_log(PEX_LOG_WARN, "anker: this model needs the bind burst and cfg has no user_id");
+        pex_log(PEX_LOG_WARN, "anker: this model needs the bind burst and has no user_id");
     }
     enter_stream(s);
 }
@@ -927,10 +1132,11 @@ static void on_neg_ok(sess_t *s) {
     switch (s->np) {
     case NP_0029:
         take_info(s);
+        known_sync_from_sess(s);
         s->np = NP_0005;
         break;
     case NP_0021:
-        if (take_peer(s) < 0 || pex_codec_ecdh(g_priv, s->peer, s->peer_len, s->Z) != 32) {
+        if (take_peer(s) < 0 || pex_codec_ecdh(s->priv, s->peer, s->peer_len, s->Z) != 32) {
             pex_log(PEX_LOG_WARN, "anker: no device public key");
             family_fail(s);
             return;
@@ -964,6 +1170,7 @@ static void on_neg_ok(sess_t *s) {
             s->pair_waiting = 0;
             pex_log(PEX_LOG_INFO, "anker: button-press pairing confirmed by %s", s->addr_str);
             emit_pair_event(s, "profile.anker.pair_done", 1, 0, 0);
+            emit_devices_changed();
         }
         s->np = NP_AUTH;
         after_auth(s);
@@ -983,6 +1190,27 @@ static void on_neg_ok(sess_t *s) {
     s->phase = PH_IDLE;
 }
 
+static uint32_t take_pair_timeout_s(const sess_t *s) {
+    const uint8_t *p = s->body;
+    size_t n = s->body_len;
+    pex_codec_tlv_t it;
+    while (pex_codec_tlv_neg(&p, &n, &it) == 1) {
+        if (it.tag == 0xa1 && it.val) {
+            uint32_t sec = 0;
+            if (it.val_len == 2) {
+                sec = (uint32_t)it.val[0] | ((uint32_t)it.val[1] << 8);
+            } else if (it.val_len == 4) {
+                sec = (uint32_t)it.val[0] | ((uint32_t)it.val[1] << 8)
+                    | ((uint32_t)it.val[2] << 16) | ((uint32_t)it.val[3] << 24);
+            } else if (it.val_len == 1) {
+                sec = it.val[0];
+            }
+            if (sec >= 10u && sec <= 600u) { return sec; }
+        }
+    }
+    return ANKER_PAIR_WAIT_MS / 1000u;
+}
+
 static void on_neg_fail(sess_t *s) {
     if (s->np == NP_PROOF && !s->fam_gcm) {
         s->have_session = 0;
@@ -992,29 +1220,58 @@ static void on_neg_fail(sess_t *s) {
         return;
     }
     if (s->np == NP_AUTH) {
-        if (s->fail_why == WHY_STATUS && s->got_status != 0) {
-            uint32_t now = pex_ms();
-            if (!s->pair_waiting) {
-                s->pair_waiting = 1;
-                s->pair_t0 = now;
-                pex_log(PEX_LOG_WARN,
-                        "anker: 0x0027 rejected (status=%u) -- press the IoT/pairing button on %s within 120 s",
-                        (unsigned)s->got_status, s->addr_str);
-                emit_pair_event(s, "profile.anker.pair_prompt", -1, (int)s->got_status,
-                                ANKER_PAIR_WAIT_MS / 1000u);
-            }
-            if ((uint32_t)(now - s->pair_t0) < ANKER_PAIR_WAIT_MS) {
-                s->pair_next_ms = now + ANKER_PAIR_RETRY_MS;
+        uint32_t now = pex_ms();
+        if (!s->pair_waiting && s->fail_why == WHY_STATUS && s->got_status != 0) {
+            uint32_t wait_s = take_pair_timeout_s(s);
+            s->pair_waiting = 1;
+            s->pair_status = s->got_status;
+            s->pair_t0 = now;
+            s->pair_timeout_ms = wait_s * 1000u;
+            pex_log(PEX_LOG_WARN,
+                    "anker: 0x0027 status=%u (timeout=%us) -- waiting passively for button press on %s",
+                    (unsigned)s->got_status, (unsigned)wait_s, s->addr_str);
+            emit_pair_event(s, "profile.anker.pair_prompt", -1, (int)s->got_status, wait_s);
+            emit_devices_changed();
+            /* Official Anker devices do not want 0x0027 polled; they push an
+             * unsolicited 0x0827 (status=0) once the physical button is pressed. */
+            s->want_op = 0x0827;
+            s->wait_ms = s->pair_timeout_ms;
+            s->deadline = now + s->pair_timeout_ms;
+            s->got = 0;
+            s->check_nak = 0;
+            s->busy_ok = 0;
+            s->accept_status = 0;
+            s->phase = PH_WAIT;
+            if (s_hs == slot_of(s)) { s_hs_at = now; }
+            return;
+        }
+        if (s->pair_waiting) {
+            uint32_t elapsed = now - s->pair_t0;
+            if (s->fail_why == WHY_STATUS && s->got_status == 9 && elapsed < s->pair_timeout_ms) {
+                /* Duplicate prompt while still inside window: keep listening. */
+                s->want_op = 0x0827;
+                s->deadline = s->pair_t0 + s->pair_timeout_ms;
+                s->got = 0;
+                s->phase = PH_WAIT;
                 if (s_hs == slot_of(s)) { s_hs_at = now; }
-                s->phase = PH_IDLE;
                 return;
             }
+            uint8_t st_code = (s->fail_why == WHY_STATUS) ? s->got_status : s->pair_status;
             s->pair_waiting = 0;
-            pex_log(PEX_LOG_WARN, "anker: 120 s button-press pairing window expired for %s", s->addr_str);
-            emit_pair_event(s, "profile.anker.pair_done", 0, (int)s->got_status, 0);
-        } else {
-            pex_log(PEX_LOG_WARN, "anker: 0x0027 was not accepted; the device may refuse to report");
+            pex_log(PEX_LOG_WARN,
+                    "anker: button-press pairing ended without confirmation for %s (why=%u status=%u)",
+                    s->addr_str, (unsigned)s->fail_why, (unsigned)st_code);
+            emit_pair_event(s, "profile.anker.pair_done", 0, (int)st_code, 0);
+            /* If this was a one-shot manual pairing attempt, stop retrying immediately. */
+            if (s->manual_connect && !sess_should_auto_retry(s)) { s->attempts = 4; }
+            fail_attempt(s);
+            return;
         }
+        if (s->fail_why == WHY_LINK) {
+            fail_attempt(s);
+            return;
+        }
+        pex_log(PEX_LOG_WARN, "anker: 0x0027 was not accepted; the device may refuse to report");
         after_auth(s);
         return;
     }
@@ -1048,7 +1305,7 @@ static int build_neg(sess_t *s) {
     }
     if (s->np == NP_0029) {
         item_bytes(&it[ni++], 0xa1, ep, 4);
-        if (g_user[0]) { item_bytes(&it[ni++], 0xa2, (const uint8_t *)g_user, (uint16_t)strlen(g_user)); }
+        if (s->user_id[0]) { item_bytes(&it[ni++], 0xa2, (const uint8_t *)s->user_id, (uint16_t)strlen(s->user_id)); }
         return emit_launch(s, FT_ZX, 0x0029, it, ni, 0x0829, 3000, 0, 0, 0);
     }
     if (s->np == NP_0005) {
@@ -1062,7 +1319,7 @@ static int build_neg(sess_t *s) {
     }
     if (s->np == NP_0021) {
         uint8_t xy[64];
-        if (pex_codec_pubkey(g_priv, xy) != 64) { return -1; }
+        if (pex_codec_pubkey(s->priv, xy) != 64) { return -1; }
         item_bytes(&it[0], 0xa1, xy, 64);
         return emit_launch(s, FT_ZX, 0x0021, it, 1, 0x0821, 8000, 0, 0, 0);
     }
@@ -1079,9 +1336,9 @@ static int build_neg(sess_t *s) {
         return emit_launch(s, FT_CH, 0x0040, it, 1, 0x0840, 4000, 0, 0, 0);
     }
     if (s->np == NP_AUTH) {
-        if (!g_user[0]) { after_auth(s); return 0; }
+        if (!s->user_id[0]) { after_auth(s); return 0; }
         item_bytes(&it[ni++], 0xa1, ep2, 4);
-        item_bytes(&it[ni++], 0xa2, (const uint8_t *)g_user, (uint16_t)strlen(g_user));
+        item_bytes(&it[ni++], 0xa2, (const uint8_t *)s->user_id, (uint16_t)strlen(s->user_id));
         return emit_launch(s, FT_ZX, 0x0027, it, ni, 0x0827, 4000, 0, 0, 0);
     }
     if (s->np == NP_B0) {
@@ -1094,7 +1351,7 @@ static int build_neg(sess_t *s) {
     }
     if (s->np == NP_B1) {
         item_bytes(&it[0], 0xa1, ep, 4);
-        item_bytes(&it[1], 0xa2, (const uint8_t *)g_user, (uint16_t)strlen(g_user));
+        item_bytes(&it[1], 0xa2, (const uint8_t *)s->user_id, (uint16_t)strlen(s->user_id));
         return emit_launch(s, FT_CH, 0x0030, it, 2, 0x0830, 4000, 0, 0, 0);
     }
     if (s->np == NP_B2) {
@@ -1104,7 +1361,7 @@ static int build_neg(sess_t *s) {
         b[1].tag = 0xa2; b[1].enc = ANKER_ENC_STRING; b[1].type_byte = 0x04;
         b[1].data = (const uint8_t *)g_region; b[1].data_len = (uint16_t)strlen(g_region);
         b[2].tag = 0xa3; b[2].enc = ANKER_ENC_STRING; b[2].type_byte = 0x04;
-        b[2].data = (const uint8_t *)g_user; b[2].data_len = (uint16_t)strlen(g_user);
+        b[2].data = (const uint8_t *)s->user_id; b[2].data_len = (uint16_t)strlen(s->user_id);
         b[3].tag = 0xa5; b[3].enc = ANKER_ENC_U8; b[3].type_byte = 0x01; b[3].ival = 1;
         item_bytes(&b[4], 0xfe, ep, 4);
         return emit_launch(s, FT_CH, 0x020A, b, 5, 0x0A0A, 4000, 0, 0, 0);
@@ -1149,6 +1406,46 @@ static void start_connect(sess_t *s) {
     s->t0 = pex_ms();
 }
 
+static void populate_sess_meta(sess_t *s, const uint8_t addr[6], const anker_adv_t *a, const known_dev_t *kd) {
+    memcpy(s->addr, addr, 6);
+    pex_bt_addr_str(s->addr, s->addr_str);
+    s->product_type[0] = s->sku[0] = s->code[0] = s->model_name[0] = s->region[0] = s->serial_number[0] = 0;
+    s->gcm_hint = 0;
+    s->inferred = 0;
+    if (a && a->product_type[0]) {
+        copy_str(s->product_type, sizeof s->product_type, a->product_type);
+        copy_str(s->sku, sizeof s->sku, a->sku);
+        s->gcm_hint = (uint8_t)(a->gcm_hint ? 1 : 0);
+    } else if (kd && kd->product_type[0]) {
+        copy_str(s->product_type, sizeof s->product_type, kd->product_type);
+    }
+    if (s->product_type[0] && anker_lookup(s->product_type, s->code, s->model_name, &s->inferred)) {
+        const char *cc = anker_country(s->code, s->sku);
+        if (cc) { copy_str(s->region, sizeof s->region, cc); }
+        pex_log(PEX_LOG_INFO, "anker: %s is %s%s%s", s->product_type, s->code,
+                s->model_name[0] ? " " : "", s->model_name);
+        if (s->inferred) { pex_log(PEX_LOG_WARN, "anker: that mapping is marked inferred"); }
+    } else if (kd && kd->product_code[0]) {
+        copy_str(s->code, sizeof s->code, kd->product_code);
+        copy_str(s->model_name, sizeof s->model_name, kd->model);
+    } else if (s->product_type[0]) {
+        pex_log(PEX_LOG_WARN, "anker: productType %s is not in the table", s->product_type);
+    }
+    if (!a && s->code[0]) {
+        /* Prime chargers (A2687, etc.) negotiate GCM first. */
+        if (strcmp(s->code, "A2687") == 0 || strcmp(s->code, "A2345") == 0 || strcmp(s->code, "A1340") == 0) {
+            s->gcm_hint = 1;
+        }
+    }
+    s->model_id = anker_model_id(s->code);
+    s->polling = (uint8_t)anker_model_poll(s->model_id, &s->poll_ft, &s->poll_op, &s->poll_want, &s->poll_period);
+    if (!s->model_id && s->code[0]) {
+        pex_log(PEX_LOG_WARN, "anker: no schema for %s; reporting raw tags", s->code);
+    }
+    memset(s->samp, 0, sizeof s->samp);
+    s->have_sample = 0;
+}
+
 static void hunt_look(sess_t *s) {
     int n = pex_bt_devices(s_io.dev, ANKER_SCAN_MAX, NULL, NULL);
     if (n < 0) { n = 0; }
@@ -1163,31 +1460,28 @@ static void hunt_look(sess_t *s) {
             continue;
         }
         if (claimed_by_other(slot_of(s), s_io.dev[i].addr)) { continue; }
-        if (!match_target(s->target, s_io.dev[i].addr, a.product_type)) { continue; }
-        memcpy(s->addr, s_io.dev[i].addr, 6);
-        pex_bt_addr_str(s->addr, s->addr_str);
-        copy_str(s->product_type, sizeof s->product_type, a.product_type);
-        copy_str(s->sku, sizeof s->sku, a.sku);
-        s->gcm_hint = (uint8_t)(a.gcm_hint ? 1 : 0);
-        s->code[0] = s->model_name[0] = s->region[0] = s->serial_number[0] = 0;
-        s->inferred = 0;
-        if (anker_lookup(a.product_type, s->code, s->model_name, &s->inferred)) {
-            const char *cc = anker_country(s->code, s->sku);
-            if (cc) { copy_str(s->region, sizeof s->region, cc); }
-            pex_log(PEX_LOG_INFO, "anker: %s is %s%s%s", a.product_type, s->code,
-                    s->model_name[0] ? " " : "", s->model_name);
-            if (s->inferred) { pex_log(PEX_LOG_WARN, "anker: that mapping is marked inferred"); }
+
+        int kidx = known_find_addr(s_io.dev[i].addr);
+        if (s_explicit_cfg_target && s->target[0]) {
+            if (!match_target(s->target, s_io.dev[i].addr, a.product_type)) { continue; }
+            /* Explicit CLI cfg override (e.g. guest test) honors target directly. */
+            if (kidx >= 0 && !g_guest) {
+                if (!K[kidx].auto_connect || K[kidx].manual_hold) { continue; }
+            }
+            s->manual_connect = 0;
+            sess_load_creds(s, g_guest ? -1 : kidx);
         } else {
-            pex_log(PEX_LOG_WARN, "anker: productType %s is not in the table", a.product_type);
+            /* Standard mode: NEVER auto-connect unknown devices; only auto-connect
+             * known devices with auto_connect enabled and not manually held. */
+            if (kidx < 0) { continue; }
+            if (!K[kidx].auto_connect || K[kidx].manual_hold) { continue; }
+            s->manual_connect = 0;
+            sess_load_creds(s, kidx);
         }
-        s->model_id = anker_model_id(s->code);
-        s->polling = (uint8_t)anker_model_poll(s->model_id, &s->poll_ft, &s->poll_op, &s->poll_want, &s->poll_period);
-        if (!s->model_id && s->code[0]) {
-            pex_log(PEX_LOG_WARN, "anker: no schema for %s; reporting raw tags", s->code);
-        }
-        memset(s->samp, 0, sizeof s->samp);
-        s->have_sample = 0;
+
+        populate_sess_meta(s, s_io.dev[i].addr, &a, kidx >= 0 ? &K[kidx] : NULL);
         s->st = ST_LOCK;
+        emit_devices_changed();
         return;
     }
 }
@@ -1550,9 +1844,6 @@ static void slot_tick(sess_t *s) {
     if (s->st == ST_NEG) {
         if (s->pair_waiting && s_hs == slot_of(s)) {
             s_hs_at = pex_ms();
-            if (s->phase == PH_IDLE && (int32_t)(pex_ms() - s->pair_next_ms) < 0) {
-                return;
-            }
         }
         if (s_hs == slot_of(s) && pex_ms() - s_hs_at > 45000u) {
             pex_log(PEX_LOG_WARN, "anker: handshake took more than 45 s");
@@ -1649,6 +1940,16 @@ static void on_bt(void *arg, const pex_bt_event_t *ev) {
         memmove(s->body, s->body + 1, (size_t)s->body_len - 1);
         s->body_len--;
     }
+    s->last_rx_op = f.opcode;
+    s->last_rx_ft = f.function_type;
+    s->last_rx_status = s->got_status;
+    s->last_rx_len = (uint8_t)(s->body_len > sizeof s->last_rx_body ? sizeof s->last_rx_body : s->body_len);
+    if (s->last_rx_len) { memcpy(s->last_rx_body, s->body, s->last_rx_len); }
+    if (s->pair_waiting) {
+        pex_log(PEX_LOG_INFO, "anker: pair_wait rx ft=0x%02x op=0x%04x status=%u len=%u",
+                (unsigned)f.function_type, (unsigned)f.opcode,
+                (unsigned)s->got_status, (unsigned)s->body_len);
+    }
     if (s->want_op && f.opcode == s->want_op) {
         s->got = 1;
         return;
@@ -1658,6 +1959,23 @@ static void on_bt(void *arg, const pex_bt_event_t *ev) {
     } else if (s->streaming && s->want_op && anker_is_report(s->model_id, f.opcode) && f.opcode != s->want_op) {
         publish(s, s->body, s->body_len);
     }
+}
+
+static int any_auto_known_disconnected(void) {
+    if (!s_dyn) { return 0; }
+    for (int i = 0; i < ANKER_KNOWN_MAX; i++) {
+        if (!K[i].used || !K[i].auto_connect || K[i].manual_hold) { continue; }
+        int active = 0;
+        for (int j = 0; j < 2; j++) {
+            if (S[j].on && S[j].st != ST_OFF && S[j].st != ST_HUNT && S[j].st != ST_IDLE
+                && memcmp(S[j].addr, K[i].addr, 6) == 0) {
+                active = 1;
+                break;
+            }
+        }
+        if (!active) { return 1; }
+    }
+    return 0;
 }
 
 static int tick(void *arg) {
@@ -1674,15 +1992,19 @@ static int tick(void *arg) {
             }
         }
     }
-    int want = 0;
-    for (int i = 0; i < 2; i++) {
-        if (S[i].on && S[i].st == ST_HUNT) { want = 1; }
+    int manual_scan = (s_manual_scan_until && (int32_t)(s_manual_scan_until - now) > 0);
+    if (!manual_scan && s_manual_scan_until) {
+        s_manual_scan_until = 0;
+        emit_devices_changed();
     }
-    /* Low priority: finding a station a minute late is fine, and a burst
-     * every minute leaves the radio to modules that need its throughput.
-     * The same request each tick keeps its schedule; the firmware holds it
-     * off during another module's quiet slot and gives it a burst after. */
-    if (want) {
+    int free_hunt = 0;
+    for (int i = 0; i < 2; i++) {
+        if (S[i].on && S[i].st == ST_HUNT) { free_hunt = 1; }
+    }
+    int want_auto = free_hunt && (s_explicit_cfg_target || any_auto_known_disconnected());
+    if (manual_scan) {
+        pex_bt_scan_periodic(ANKER_MANUAL_SCAN_MS, ANKER_MANUAL_SCAN_MS, 1);
+    } else if (want_auto) {
         pex_bt_scan_periodic(ANKER_SCAN_BURST_MS, ANKER_SCAN_PERIOD_MS, 1);
     } else if (pex_bt_scan_state() != PEX_BT_SCAN_NONE) {
         pex_bt_scan_stop();
@@ -1988,6 +2310,92 @@ static int op_hist(void *arg, const char *params, char *reply, size_t cap) {
     return n < 0 ? PEX_ENOSPC : n;
 }
 
+static const char *st_name(uint8_t st) {
+    switch (st) {
+    case ST_OFF:     return "off";
+    case ST_HUNT:    return "hunt";
+    case ST_IDLE:    return "idle";
+    case ST_LOCK:    return "lock";
+    case ST_CONN:    return "conn";
+    case ST_DISC:    return "disc";
+    case ST_GAP:     return "gap";
+    case ST_NEG:     return "neg";
+    case ST_STREAM:  return "stream";
+    case ST_BACKOFF: return "backoff";
+    default:         return "?";
+    }
+}
+
+static int op_status(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    (void)params;
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "running", s_running != 0);
+    pex_jw_bool(&w, "guest", g_guest != 0);
+    if (g_user[0]) {
+        if (g_guest) {
+            pex_jw_str(&w, "user_id", g_user);
+        } else {
+            char mask[16];
+            size_t n = strlen(g_user);
+            if (n > 8) { n = 8; }
+            memcpy(mask, g_user, n);
+            mask[n] = 0;
+            pex_jw_str(&w, "user_id_prefix", mask);
+        }
+    }
+    pex_jw_arr(&w, "slots");
+    if (s_dyn) {
+        uint32_t now = pex_ms();
+        for (int i = 0; i < 2; i++) {
+            const sess_t *s = &S[i];
+            if (!s->on) { continue; }
+            pex_jw_obj(&w, NULL);
+            pex_jw_int(&w, "slot", i);
+            if (s->target[0]) { pex_jw_str(&w, "target", s->target); }
+            if (s->addr_str[0]) { pex_jw_str(&w, "addr", s->addr_str); }
+            if (s->code[0]) { pex_jw_str(&w, "product_code", s->code); }
+            if (s->model_name[0]) { pex_jw_str(&w, "model", s->model_name); }
+            pex_jw_str(&w, "state", st_name(s->st));
+            pex_jw_int(&w, "np", s->np);
+            pex_jw_str(&w, "cipher", cip_name(s->cipher));
+            pex_jw_bool(&w, "streaming", s->streaming != 0);
+            pex_jw_bool(&w, "pair_waiting", s->pair_waiting != 0);
+            if (s->pair_waiting) {
+                uint32_t el = now - s->pair_t0;
+                uint32_t rem = el < s->pair_timeout_ms ? (s->pair_timeout_ms - el + 999u) / 1000u : 0u;
+                pex_jw_int(&w, "pair_status", s->pair_status);
+                pex_jw_int(&w, "pair_timeout_s", (int64_t)(s->pair_timeout_ms / 1000u));
+                pex_jw_int(&w, "pair_remaining_s", (int64_t)rem);
+            }
+            if (s->last_rx_op) {
+                char oph[8];
+                pex_snprintf(oph, sizeof oph, "0x%04x", (unsigned)s->last_rx_op);
+                pex_jw_str(&w, "last_rx_op", oph);
+                pex_jw_int(&w, "last_rx_ft", s->last_rx_ft);
+                pex_jw_int(&w, "last_rx_status", s->last_rx_status);
+                if (s->last_rx_len) {
+                    static const char hx[] = "0123456789abcdef";
+                    char hex[52];
+                    for (uint8_t k = 0; k < s->last_rx_len; k++) {
+                        hex[k * 2] = hx[s->last_rx_body[k] >> 4];
+                        hex[k * 2 + 1] = hx[s->last_rx_body[k] & 0x0f];
+                    }
+                    hex[s->last_rx_len * 2] = 0;
+                    pex_jw_str(&w, "last_rx_hex", hex);
+                }
+            }
+            pex_jw_end(&w);
+        }
+    }
+    pex_jw_end(&w);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
 static int op_snapshot(void *arg, const char *params, char *reply, size_t cap) {
     (void)arg;
     char dev[24];
@@ -2013,6 +2421,686 @@ static int op_snapshot(void *arg, const char *params, char *reply, size_t cap) {
     pex_jw_end(&w);
     int n = pex_jw_finish(&w);
     return n < 0 ? PEX_ENOSPC : n;
+}
+
+/* ---- Known Devices & Per-Device Key Registry (lfs:/cfg/anker_devices.json) ---- */
+
+static void emit_devices_changed(void) {
+    if (!s_dyn) { return; }
+    pex_bus_emit("profile.anker.devices", "{\"changed\":true}");
+}
+
+static int known_find_addr(const uint8_t addr[6]) {
+    if (!s_dyn || !addr) { return -1; }
+    for (int i = 0; i < ANKER_KNOWN_MAX; i++) {
+        if (K[i].used && memcmp(K[i].addr, addr, 6) == 0) { return i; }
+    }
+    return -1;
+}
+
+static int known_find_mac(const char *mac) {
+    uint8_t a[6];
+    if (!mac || !parse_addr(mac, a)) { return -1; }
+    return known_find_addr(a);
+}
+
+static int known_alloc(const uint8_t addr[6]) {
+    int idx = known_find_addr(addr);
+    if (idx >= 0) { return idx; }
+    if (!s_dyn) { return -1; }
+    for (int i = 0; i < ANKER_KNOWN_MAX; i++) {
+        if (!K[i].used) {
+            memset(&K[i], 0, sizeof K[i]);
+            K[i].used = 1;
+            memcpy(K[i].addr, addr, 6);
+            pex_bt_addr_str(addr, K[i].mac);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int known_save(void) {
+    if (!s_dyn) { return PEX_ESTATE; }
+    if (pex_has(PEX_GROUP_FS) < 0x00010000u || !pex_avail(pex_fs_open) ||
+        !pex_avail(pex_fs_write) || !pex_avail(pex_fs_close)) {
+        return PEX_ENOTSUP;
+    }
+    pex_jw_t w;
+    pex_jw_init(&w, s_io.fsbuf, sizeof s_io.fsbuf);
+    pex_jw_obj(&w, NULL);
+    pex_jw_int(&w, "version", 1);
+    pex_jw_arr(&w, "devices");
+    for (int i = 0; i < ANKER_KNOWN_MAX; i++) {
+        const known_dev_t *kd = &K[i];
+        if (!kd->used) { continue; }
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "mac", kd->mac);
+        if (kd->product_code[0]) { pex_jw_str(&w, "product_code", kd->product_code); }
+        if (kd->model[0]) { pex_jw_str(&w, "model", kd->model); }
+        if (kd->product_type[0]) { pex_jw_str(&w, "product_type", kd->product_type); }
+        if (kd->serial[0]) { pex_jw_str(&w, "serial", kd->serial); }
+        if (kd->user_id[0]) { pex_jw_str(&w, "user_id", kd->user_id); }
+        if (kd->have_priv) {
+            char kh[65];
+            bytes_to_hex_lower(kd->priv, 32, kh);
+            pex_jw_str(&w, "private_key", kh);
+            memset(kh, 0, sizeof kh);
+        }
+        pex_jw_bool(&w, "guest", kd->guest != 0);
+        pex_jw_bool(&w, "auto_connect", kd->auto_connect != 0);
+        pex_jw_end(&w);
+    }
+    pex_jw_end(&w);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    if (n < 0) { return PEX_ENOSPC; }
+    int fd = pex_fs_open(ANKER_DEVICES_PATH, PEX_FS_WRITE, NULL, NULL);
+    if (fd < 0) { return fd; }
+    int wr = pex_fs_write(fd, s_io.fsbuf, (size_t)n, NULL, NULL);
+    (void)pex_fs_close(fd);
+    memset(s_io.fsbuf, 0, sizeof s_io.fsbuf);
+    return wr == n ? PEX_OK : PEX_EIO;
+}
+
+static void known_seed_legacy_target(const char *target) {
+    uint8_t a[6];
+    if (!target || !target[0] || !parse_addr(target, a)) { return; }
+    if (known_find_addr(a) >= 0) { return; }
+    int idx = known_alloc(a);
+    if (idx < 0) { return; }
+    known_dev_t *kd = &K[idx];
+    if (g_have_key) {
+        memcpy(kd->priv, g_priv, 32);
+        kd->have_priv = 1;
+    }
+    if (g_user[0]) { copy_str(kd->user_id, sizeof kd->user_id, g_user); }
+    kd->guest = (uint8_t)(g_guest != 0);
+    kd->auto_connect = 1;
+}
+
+static void known_load(void) {
+    if (!s_dyn) { return; }
+    memset(K, 0, sizeof s_dyn->known);
+    s_known_loaded = 1;
+    if (pex_has(PEX_GROUP_FS) >= 0x00010000u && pex_avail(pex_fs_open) &&
+        pex_avail(pex_fs_read) && pex_avail(pex_fs_close)) {
+        int fd = pex_fs_open(ANKER_DEVICES_PATH, PEX_FS_READ, NULL, NULL);
+        if (fd >= 0) {
+            int n = pex_fs_read(fd, s_io.fsbuf, sizeof s_io.fsbuf - 1, NULL, NULL);
+            (void)pex_fs_close(fd);
+            if (n > 0) {
+                s_io.fsbuf[n] = 0;
+                int count = pex_json_len(s_io.fsbuf, "devices");
+                if (count > ANKER_KNOWN_MAX) { count = ANKER_KNOWN_MAX; }
+                for (int i = 0; i < count; i++) {
+                    char path[48], mac[24], kh[80];
+                    uint8_t addr[6];
+                    pex_snprintf(path, sizeof path, "devices.%d.mac", i);
+                    mac[0] = 0;
+                    if (!pex_json_str(s_io.fsbuf, path, mac, sizeof mac) || !parse_addr(mac, addr)) {
+                        continue;
+                    }
+                    int idx = known_alloc(addr);
+                    if (idx < 0) { break; }
+                    known_dev_t *kd = &K[idx];
+                    pex_snprintf(path, sizeof path, "devices.%d.product_code", i);
+                    (void)pex_json_str(s_io.fsbuf, path, kd->product_code, sizeof kd->product_code);
+                    pex_snprintf(path, sizeof path, "devices.%d.model", i);
+                    (void)pex_json_str(s_io.fsbuf, path, kd->model, sizeof kd->model);
+                    pex_snprintf(path, sizeof path, "devices.%d.product_type", i);
+                    (void)pex_json_str(s_io.fsbuf, path, kd->product_type, sizeof kd->product_type);
+                    pex_snprintf(path, sizeof path, "devices.%d.serial", i);
+                    (void)pex_json_str(s_io.fsbuf, path, kd->serial, sizeof kd->serial);
+                    pex_snprintf(path, sizeof path, "devices.%d.user_id", i);
+                    (void)pex_json_str(s_io.fsbuf, path, kd->user_id, sizeof kd->user_id);
+                    pex_snprintf(path, sizeof path, "devices.%d.private_key", i);
+                    kh[0] = 0;
+                    if (pex_json_str(s_io.fsbuf, path, kh, sizeof kh) && parse_key(kh, kd->priv) == 0) {
+                        kd->have_priv = 1;
+                    }
+                    memset(kh, 0, sizeof kh);
+                    int b = 0;
+                    pex_snprintf(path, sizeof path, "devices.%d.guest", i);
+                    if (pex_json_bool(s_io.fsbuf, path, &b)) { kd->guest = (uint8_t)(b ? 1 : 0); }
+                    b = 0;
+                    pex_snprintf(path, sizeof path, "devices.%d.auto_connect", i);
+                    if (pex_json_bool(s_io.fsbuf, path, &b)) { kd->auto_connect = (uint8_t)(b ? 1 : 0); }
+                }
+                memset(s_io.fsbuf, 0, sizeof s_io.fsbuf);
+                return;
+            }
+            memset(s_io.fsbuf, 0, sizeof s_io.fsbuf);
+        }
+    }
+    /* First boot without cfg/anker_devices.json: seed from legacy cfg/anker.json targets. */
+    known_seed_legacy_target(g_target);
+    known_seed_legacy_target(g_target2);
+}
+
+static sess_t *find_active_slot_by_addr(const uint8_t addr[6]) {
+    if (!s_dyn || !addr) { return NULL; }
+    for (int i = 0; i < 2; i++) {
+        if (S[i].on && S[i].st != ST_OFF && S[i].st != ST_HUNT && S[i].st != ST_IDLE
+            && memcmp(S[i].addr, addr, 6) == 0) {
+            return &S[i];
+        }
+    }
+    return NULL;
+}
+
+static int find_adv_for_addr(const uint8_t addr[6], anker_adv_t *out, char *name_out, size_t name_cap) {
+    if (!s_dyn || !addr) { return 0; }
+    int n = pex_bt_devices(s_io.dev, ANKER_SCAN_MAX, NULL, NULL);
+    if (n < 0) { n = 0; }
+    if (n > ANKER_SCAN_MAX) { n = ANKER_SCAN_MAX; }
+    for (int i = 0; i < n; i++) {
+        if (memcmp(s_io.dev[i].addr, addr, 6) != 0) { continue; }
+        int ff09 = 0;
+        for (uint8_t u = 0; u < s_io.dev[i].n_uuid16 && u < 4; u++) {
+            if (s_io.dev[i].uuid16[u] == 0xFF09) { ff09 = 1; }
+        }
+        if (name_out && name_cap) { copy_str(name_out, name_cap, s_io.dev[i].name); }
+        return anker_adv_identify(s_io.dev[i].mfg, s_io.dev[i].mfg_len, s_io.dev[i].addr, ff09, out, NULL) ? 1 : 0;
+    }
+    return 0;
+}
+
+static int op_devices(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    (void)params;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    if (!s_known_loaded) { known_load(); }
+    uint32_t now = pex_ms();
+    int scanning = (s_manual_scan_until && (int32_t)(s_manual_scan_until - now) > 0);
+    uint32_t scan_rem = scanning ? (s_manual_scan_until - now + 999u) / 1000u : 0u;
+
+    int nd = pex_bt_devices(s_io.dev, ANKER_SCAN_MAX, NULL, NULL);
+    if (nd < 0) { nd = 0; }
+    if (nd > ANKER_SCAN_MAX) { nd = ANKER_SCAN_MAX; }
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "running", s_running != 0);
+    pex_jw_bool(&w, "scanning", scanning);
+    pex_jw_int(&w, "scan_remaining_s", (int64_t)scan_rem);
+
+    pex_jw_arr(&w, "known");
+    for (int i = 0; i < ANKER_KNOWN_MAX; i++) {
+        const known_dev_t *kd = &K[i];
+        if (!kd->used) { continue; }
+        const sess_t *s = find_active_slot_by_addr(kd->addr);
+        int rssi = 0, seen = 0;
+        for (int d = 0; d < nd; d++) {
+            if (memcmp(s_io.dev[d].addr, kd->addr, 6) == 0) {
+                rssi = s_io.dev[d].rssi;
+                seen = 1;
+                break;
+            }
+        }
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "mac", kd->mac);
+        pex_jw_str(&w, "product_code", kd->product_code);
+        pex_jw_str(&w, "model", kd->model);
+        pex_jw_str(&w, "product_type", kd->product_type);
+        pex_jw_str(&w, "serial", kd->serial);
+        pex_jw_str(&w, "user_id", kd->user_id);
+        pex_jw_bool(&w, "has_priv", kd->have_priv != 0);
+        pex_jw_bool(&w, "guest", kd->guest != 0);
+        pex_jw_bool(&w, "auto_connect", kd->auto_connect != 0);
+        pex_jw_bool(&w, "manual_hold", kd->manual_hold != 0);
+        pex_jw_bool(&w, "seen", seen);
+        if (seen) { pex_jw_int(&w, "rssi", rssi); }
+        pex_jw_str(&w, "state", s ? st_name(s->st) : "idle");
+        pex_jw_bool(&w, "streaming", s && s->streaming);
+        if (s && s->cipher) { pex_jw_str(&w, "cipher", cip_name(s->cipher)); }
+        pex_jw_bool(&w, "pair_waiting", s && s->pair_waiting);
+        if (s && s->pair_waiting) {
+            uint32_t el = now - s->pair_t0;
+            uint32_t rem = el < s->pair_timeout_ms ? (s->pair_timeout_ms - el + 999u) / 1000u : 0u;
+            pex_jw_int(&w, "pair_status", s->pair_status);
+            pex_jw_int(&w, "pair_timeout_s", (int64_t)(s->pair_timeout_ms / 1000u));
+            pex_jw_int(&w, "pair_remaining_s", (int64_t)rem);
+        }
+        pex_jw_end(&w);
+    }
+    pex_jw_end(&w);
+
+    pex_jw_arr(&w, "discovered");
+    for (int d = 0; d < nd; d++) {
+        int ff09 = 0;
+        for (uint8_t u = 0; u < s_io.dev[d].n_uuid16 && u < 4; u++) {
+            if (s_io.dev[d].uuid16[u] == 0xFF09) { ff09 = 1; }
+        }
+        anker_adv_t a;
+        if (!anker_adv_identify(s_io.dev[d].mfg, s_io.dev[d].mfg_len, s_io.dev[d].addr, ff09, &a, NULL)) {
+            continue;
+        }
+        char mac[18], code[12], model[64];
+        int inferred = 0;
+        pex_bt_addr_str(s_io.dev[d].addr, mac);
+        code[0] = model[0] = 0;
+        (void)anker_lookup(a.product_type, code, model, &inferred);
+        int kidx = known_find_addr(s_io.dev[d].addr);
+        const sess_t *s = find_active_slot_by_addr(s_io.dev[d].addr);
+        pex_jw_obj(&w, NULL);
+        pex_jw_str(&w, "mac", mac);
+        pex_jw_str(&w, "name", s_io.dev[d].name);
+        pex_jw_str(&w, "product_type", a.product_type);
+        pex_jw_str(&w, "product_code", code);
+        pex_jw_str(&w, "model", model);
+        pex_jw_str(&w, "sku", a.sku);
+        pex_jw_int(&w, "rssi", s_io.dev[d].rssi);
+        pex_jw_bool(&w, "gcm_hint", a.gcm_hint != 0);
+        pex_jw_bool(&w, "known", kidx >= 0);
+        pex_jw_bool(&w, "auto_connect", kidx >= 0 && K[kidx].auto_connect);
+        pex_jw_bool(&w, "connected", s != NULL);
+        pex_jw_str(&w, "state", s ? st_name(s->st) : "idle");
+        pex_jw_end(&w);
+    }
+    pex_jw_end(&w);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_scan(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    int64_t dur_s = 15;
+    if (params) { (void)pex_json_int(params, "duration_s", &dur_s); }
+    if (dur_s < 3) { dur_s = 3; }
+    if (dur_s > 60) { dur_s = 60; }
+    s_manual_scan_until = pex_ms() + (uint32_t)dur_s * 1000u;
+    pex_bt_scan_periodic((uint32_t)dur_s * 1000u, (uint32_t)dur_s * 1000u, 1);
+    emit_devices_changed();
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "scanning", 1);
+    pex_jw_int(&w, "duration_s", dur_s);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_device_save(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    if (!s_known_loaded) { known_load(); }
+    char mac[24];
+    uint8_t addr[6];
+    mac[0] = 0;
+    if (!params || !pex_json_str(params, "mac", mac, sizeof mac) || !parse_addr(mac, addr)) {
+        return reply_obj(reply, cap, "bad_request", "valid mac is required");
+    }
+    int is_new = (known_find_addr(addr) < 0);
+    int idx = known_alloc(addr);
+    if (idx < 0) { return reply_obj(reply, cap, "full", "maximum 8 known Anker devices reached"); }
+    known_dev_t *kd = &K[idx];
+
+    char buf[80];
+    if (pex_json_str(params, "product_code", buf, sizeof buf)) { copy_str(kd->product_code, sizeof kd->product_code, buf); }
+    if (pex_json_str(params, "model", buf, sizeof buf)) { copy_str(kd->model, sizeof kd->model, buf); }
+    if (pex_json_str(params, "product_type", buf, sizeof buf)) { copy_str(kd->product_type, sizeof kd->product_type, buf); }
+    if (pex_json_str(params, "serial", buf, sizeof buf)) { copy_str(kd->serial, sizeof kd->serial, buf); }
+    if (pex_json_str(params, "user_id", buf, sizeof buf)) { copy_str(kd->user_id, sizeof kd->user_id, buf); }
+    if (pex_json_str(params, "private_key", buf, sizeof buf) && buf[0]) {
+        uint8_t pk[32];
+        if (parse_key(buf, pk) != 0) {
+            memset(buf, 0, sizeof buf);
+            if (is_new) { kd->used = 0; }
+            return reply_obj(reply, cap, "bad_request", "private_key must be 64 hex chars");
+        }
+        memcpy(kd->priv, pk, 32);
+        kd->have_priv = 1;
+        memset(pk, 0, sizeof pk);
+    }
+    memset(buf, 0, sizeof buf);
+    int b = 0;
+    if (pex_json_bool(params, "guest", &b)) { kd->guest = (uint8_t)(b ? 1 : 0); }
+    if (pex_json_bool(params, "auto_connect", &b)) {
+        kd->auto_connect = (uint8_t)(b ? 1 : 0);
+        if (kd->auto_connect) { kd->manual_hold = 0; }
+    }
+    /* Ensure every saved device has a valid P-256 key and UUID if neither was provided. */
+    if (!kd->have_priv) {
+        generate_fresh_guest_key(addr, 6, kd->priv);
+        kd->have_priv = 1;
+    }
+    if (!kd->user_id[0]) {
+        generate_fresh_guest_uuid(addr, 6, kd->user_id);
+        kd->guest = 1;
+    }
+    int rc = known_save();
+    if (rc < 0) { return reply_obj(reply, cap, "io_error", "failed to save cfg/anker_devices.json"); }
+    emit_devices_changed();
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "saved", 1);
+    pex_jw_str(&w, "mac", kd->mac);
+    pex_jw_str(&w, "user_id", kd->user_id);
+    pex_jw_bool(&w, "guest", kd->guest != 0);
+    pex_jw_bool(&w, "auto_connect", kd->auto_connect != 0);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_device_keygen(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    if (!s_known_loaded) { known_load(); }
+    char mac[24];
+    uint8_t addr[6];
+    mac[0] = 0;
+    if (!params || !pex_json_str(params, "mac", mac, sizeof mac) || !parse_addr(mac, addr)) {
+        return reply_obj(reply, cap, "bad_request", "valid mac is required");
+    }
+    int idx = known_alloc(addr);
+    if (idx < 0) { return reply_obj(reply, cap, "full", "maximum 8 known Anker devices reached"); }
+    known_dev_t *kd = &K[idx];
+
+    char buf[80];
+    if (pex_json_str(params, "product_code", buf, sizeof buf) && buf[0]) { copy_str(kd->product_code, sizeof kd->product_code, buf); }
+    if (pex_json_str(params, "model", buf, sizeof buf) && buf[0]) { copy_str(kd->model, sizeof kd->model, buf); }
+    if (pex_json_str(params, "product_type", buf, sizeof buf) && buf[0]) { copy_str(kd->product_type, sizeof kd->product_type, buf); }
+    if (pex_json_str(params, "serial", buf, sizeof buf) && buf[0]) { copy_str(kd->serial, sizeof kd->serial, buf); }
+    int b = 0;
+    if (pex_json_bool(params, "auto_connect", &b)) { kd->auto_connect = (uint8_t)(b ? 1 : 0); }
+
+    generate_fresh_guest_key(addr, 6, kd->priv);
+    kd->have_priv = 1;
+    generate_fresh_guest_uuid(addr, 6, kd->user_id);
+    kd->guest = 1;
+    int rc = known_save();
+    if (rc < 0) { return reply_obj(reply, cap, "io_error", "failed to save cfg/anker_devices.json"); }
+    emit_devices_changed();
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "generated", 1);
+    pex_jw_str(&w, "mac", kd->mac);
+    pex_jw_str(&w, "user_id", kd->user_id);
+    pex_jw_bool(&w, "guest", 1);
+    pex_jw_bool(&w, "auto_connect", kd->auto_connect != 0);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_device_export(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    if (!s_known_loaded) { known_load(); }
+    char mac[24];
+    mac[0] = 0;
+    if (!params || !pex_json_str(params, "mac", mac, sizeof mac)) {
+        return reply_obj(reply, cap, "bad_request", "mac is required");
+    }
+    int idx = known_find_mac(mac);
+    if (idx < 0) { return reply_obj(reply, cap, "not_found", "known device not found"); }
+    const known_dev_t *kd = &K[idx];
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_str(&w, "format", "btgw-anker-key-v1");
+    pex_jw_str(&w, "mac", kd->mac);
+    pex_jw_str(&w, "product_code", kd->product_code);
+    pex_jw_str(&w, "model", kd->model);
+    pex_jw_str(&w, "product_type", kd->product_type);
+    pex_jw_str(&w, "serial", kd->serial);
+    pex_jw_str(&w, "user_id", kd->user_id);
+    if (kd->have_priv) {
+        char kh[65];
+        bytes_to_hex_lower(kd->priv, 32, kh);
+        pex_jw_str(&w, "private_key", kh);
+        memset(kh, 0, sizeof kh);
+    }
+    pex_jw_bool(&w, "guest", kd->guest != 0);
+    pex_jw_bool(&w, "auto_connect", kd->auto_connect != 0);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_device_delete(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    if (!s_known_loaded) { known_load(); }
+    char mac[24];
+    mac[0] = 0;
+    if (!params || !pex_json_str(params, "mac", mac, sizeof mac)) {
+        return reply_obj(reply, cap, "bad_request", "mac is required");
+    }
+    int idx = known_find_mac(mac);
+    if (idx < 0) { return reply_obj(reply, cap, "not_found", "known device not found"); }
+    sess_t *s = find_active_slot_by_addr(K[idx].addr);
+    if (s) {
+        s->known_idx = -1;
+        s->manual_connect = 0;
+        drop_link(s);
+    }
+    memset(&K[idx], 0, sizeof K[idx]);
+    (void)known_save();
+    emit_devices_changed();
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "deleted", 1);
+    pex_jw_str(&w, "mac", mac);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_autoconnect(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    if (!s_known_loaded) { known_load(); }
+    char mac[24];
+    int ac = 0;
+    mac[0] = 0;
+    if (!params || !pex_json_str(params, "mac", mac, sizeof mac) || !pex_json_bool(params, "auto_connect", &ac)) {
+        return reply_obj(reply, cap, "bad_request", "mac and auto_connect boolean are required");
+    }
+    int idx = known_find_mac(mac);
+    if (idx < 0) { return reply_obj(reply, cap, "not_found", "known device not found"); }
+    K[idx].auto_connect = (uint8_t)(ac ? 1 : 0);
+    if (ac) {
+        K[idx].manual_hold = 0;
+        /* Kick any idle slot back into hunt so auto-connect engages right away. */
+        for (int i = 0; i < 2; i++) {
+            if (S[i].on && (S[i].st == ST_IDLE || S[i].st == ST_BACKOFF)) {
+                S[i].st = ST_HUNT;
+                S[i].hunt_t0 = pex_ms();
+                S[i].last_look = 0;
+            }
+        }
+    }
+    int rc = known_save();
+    if (rc < 0) { return reply_obj(reply, cap, "io_error", "failed to save cfg/anker_devices.json"); }
+    emit_devices_changed();
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_str(&w, "mac", K[idx].mac);
+    pex_jw_bool(&w, "auto_connect", K[idx].auto_connect != 0);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_connect(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    if (!s_running) { return reply_obj(reply, cap, "not_running", "anker driver is not running"); }
+    if (!s_known_loaded) { known_load(); }
+
+    char mac[24];
+    uint8_t addr[6];
+    mac[0] = 0;
+    if (!params || !pex_json_str(params, "mac", mac, sizeof mac) || !parse_addr(mac, addr)) {
+        return reply_obj(reply, cap, "bad_request", "valid mac is required");
+    }
+
+    int idx = known_find_addr(addr);
+    int created = 0;
+    if (idx < 0) {
+        idx = known_alloc(addr);
+        if (idx < 0) { return reply_obj(reply, cap, "full", "maximum 8 known Anker devices reached"); }
+        created = 1;
+        K[idx].auto_connect = 1;
+    }
+    known_dev_t *kd = &K[idx];
+    char buf[80];
+    if (pex_json_str(params, "product_code", buf, sizeof buf) && buf[0]) { copy_str(kd->product_code, sizeof kd->product_code, buf); }
+    if (pex_json_str(params, "model", buf, sizeof buf) && buf[0]) { copy_str(kd->model, sizeof kd->model, buf); }
+    if (pex_json_str(params, "product_type", buf, sizeof buf) && buf[0]) { copy_str(kd->product_type, sizeof kd->product_type, buf); }
+    if (pex_json_str(params, "serial", buf, sizeof buf) && buf[0]) { copy_str(kd->serial, sizeof kd->serial, buf); }
+    if (pex_json_str(params, "user_id", buf, sizeof buf) && buf[0]) { copy_str(kd->user_id, sizeof kd->user_id, buf); }
+    if (pex_json_str(params, "private_key", buf, sizeof buf) && buf[0]) {
+        uint8_t pk[32];
+        if (parse_key(buf, pk) == 0) {
+            memcpy(kd->priv, pk, 32);
+            kd->have_priv = 1;
+            memset(pk, 0, sizeof pk);
+        }
+    }
+    memset(buf, 0, sizeof buf);
+    int b = 0;
+    if (pex_json_bool(params, "guest", &b)) { kd->guest = (uint8_t)(b ? 1 : 0); }
+    if (pex_json_bool(params, "auto_connect", &b)) { kd->auto_connect = (uint8_t)(b ? 1 : 0); }
+    int regen = 0;
+    if (pex_json_bool(params, "generate_keys", &regen) && regen) {
+        generate_fresh_guest_key(addr, 6, kd->priv);
+        kd->have_priv = 1;
+        generate_fresh_guest_uuid(addr, 6, kd->user_id);
+        kd->guest = 1;
+    }
+    if (!kd->have_priv) {
+        generate_fresh_guest_key(addr, 6, kd->priv);
+        kd->have_priv = 1;
+    }
+    if (!kd->user_id[0]) {
+        generate_fresh_guest_uuid(addr, 6, kd->user_id);
+        kd->guest = 1;
+    }
+    kd->manual_hold = 0;
+
+    anker_adv_t adv;
+    memset(&adv, 0, sizeof adv);
+    char adv_name[32];
+    adv_name[0] = 0;
+    int has_adv = find_adv_for_addr(addr, &adv, adv_name, sizeof adv_name);
+    if (has_adv) {
+        if (!kd->product_type[0] && adv.product_type[0]) { copy_str(kd->product_type, sizeof kd->product_type, adv.product_type); }
+        if (!kd->serial[0] && adv_name[0] && strncmp(adv_name, "Anker ", 6) != 0) { copy_str(kd->serial, sizeof kd->serial, adv_name); }
+        char lc[12], lm[64];
+        int inf = 0;
+        lc[0] = lm[0] = 0;
+        if (anker_lookup(adv.product_type, lc, lm, &inf)) {
+            if (!kd->product_code[0] && lc[0]) { copy_str(kd->product_code, sizeof kd->product_code, lc); }
+            if (!kd->model[0] && lm[0]) { copy_str(kd->model, sizeof kd->model, lm); }
+        }
+    }
+    (void)created;
+    (void)known_save();
+
+    /* Reuse slot already holding this MAC, or pick an idle/hunting slot. */
+    sess_t *s = find_active_slot_by_addr(addr);
+    if (!s) {
+        for (int i = 0; i < 2; i++) {
+            if (S[i].st == ST_OFF || S[i].st == ST_HUNT || S[i].st == ST_IDLE || S[i].st == ST_BACKOFF) {
+                s = &S[i];
+                break;
+            }
+        }
+    }
+    if (!s) {
+        return reply_obj(reply, cap, "busy", "both BLE slots are active -- disconnect a device first");
+    }
+
+    if (s->saw_link) { pex_bt_disconnect(s->addr); }
+    hs_release(slot_of(s));
+    s->on = 1;
+    s->attempts = 0;
+    s->manual_connect = 1;
+    s->pair_waiting = 0;
+    s->streaming = 0;
+    sess_load_creds(s, idx);
+    populate_sess_meta(s, addr, has_adv ? &adv : NULL, kd);
+    s->st = ST_LOCK;
+    emit_devices_changed();
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "connecting", 1);
+    pex_jw_str(&w, "mac", kd->mac);
+    pex_jw_int(&w, "slot", slot_of(s));
+    pex_jw_str(&w, "user_id", kd->user_id);
+    pex_jw_bool(&w, "guest", kd->guest != 0);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_disconnect(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) { return reply_obj(reply, cap, "not_ready", "anker not initialized"); }
+    char mac[24];
+    uint8_t addr[6];
+    mac[0] = 0;
+    if (!params || !pex_json_str(params, "mac", mac, sizeof mac) || !parse_addr(mac, addr)) {
+        return reply_obj(reply, cap, "bad_request", "valid mac is required");
+    }
+    int idx = known_find_addr(addr);
+    if (idx >= 0) { K[idx].manual_hold = 1; }
+    sess_t *s = find_active_slot_by_addr(addr);
+    int was_active = (s != NULL);
+    if (s) {
+        if (s->pair_waiting) {
+            s->pair_waiting = 0;
+            emit_pair_event(s, "profile.anker.pair_done", 0, (int)s->pair_status, 0);
+        }
+        s->manual_connect = 0;
+        drop_link(s);
+    }
+    emit_devices_changed();
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "disconnected", 1);
+    pex_jw_bool(&w, "was_active", was_active);
+    pex_jw_str(&w, "mac", mac);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
+}
+
+static int op_pair(void *arg, const char *params, char *reply, size_t cap) {
+    char act[24];
+    act[0] = 0;
+    if (params) { (void)pex_json_str(params, "action", act, sizeof act); }
+    if (!act[0] || strcmp(act, "devices") == 0) { return op_devices(arg, params, reply, cap); }
+    if (strcmp(act, "status") == 0)      { return op_status(arg, params, reply, cap); }
+    if (strcmp(act, "scan") == 0)        { return op_scan(arg, params, reply, cap); }
+    if (strcmp(act, "save") == 0)        { return op_device_save(arg, params, reply, cap); }
+    if (strcmp(act, "keygen") == 0)      { return op_device_keygen(arg, params, reply, cap); }
+    if (strcmp(act, "export") == 0)      { return op_device_export(arg, params, reply, cap); }
+    if (strcmp(act, "delete") == 0)      { return op_device_delete(arg, params, reply, cap); }
+    if (strcmp(act, "autoconnect") == 0) { return op_autoconnect(arg, params, reply, cap); }
+    if (strcmp(act, "connect") == 0)     { return op_connect(arg, params, reply, cap); }
+    if (strcmp(act, "disconnect") == 0)  { return op_disconnect(arg, params, reply, cap); }
+    return reply_obj(reply, cap, "bad_request",
+                     "action must be devices|status|scan|save|keygen|export|delete|autoconnect|connect|disconnect");
 }
 
 static sess_t *pref_sample(const char *addr) {
@@ -2133,7 +3221,12 @@ static void load_cfg(const char *json) {
     copy_str(g_tz, sizeof g_tz, "UTC0");
     g_user[0] = g_target[0] = g_target2[0] = 0;
     g_tz_neg = 0;
+    g_guest = 0;
+    s_explicit_cfg_target = 0;
     char buf[80];
+    if (pex_sys_secret("anker", "guest", buf, sizeof buf) >= 0) {
+        if (eq_ci(buf, "true") || strcmp(buf, "1") == 0) { g_guest = 1; }
+    }
     if (pex_sys_secret("anker", "user_id", g_user, sizeof g_user) < 0) { g_user[0] = 0; }
     if (pex_sys_secret("anker", "tz", g_tz, sizeof g_tz) < 0) { copy_str(g_tz, sizeof g_tz, "UTC0"); }
     if (pex_sys_secret("anker", "client_id", buf, sizeof buf) >= 0 && buf[0]) { copy_str(g_client, sizeof g_client, buf); }
@@ -2144,8 +3237,17 @@ static void load_cfg(const char *json) {
     if (pex_sys_secret("anker", "target", g_target, sizeof g_target) < 0) { g_target[0] = 0; }
     if (pex_sys_secret("anker", "target2", g_target2, sizeof g_target2) < 0) { g_target2[0] = 0; }
     if (json) {
-        if (pex_json_str(json, "target", buf, sizeof buf) && buf[0]) { copy_str(g_target, sizeof g_target, buf); }
-        if (pex_json_str(json, "target2", buf, sizeof buf) && buf[0]) { copy_str(g_target2, sizeof g_target2, buf); }
+        int b = 0;
+        if (pex_json_bool(json, "guest", &b)) { g_guest = b ? 1 : 0; }
+        if (pex_json_str(json, "target", buf, sizeof buf)) {
+            copy_str(g_target, sizeof g_target, buf);
+            if (buf[0]) { s_explicit_cfg_target = 1; }
+        }
+        if (pex_json_str(json, "target2", buf, sizeof buf)) {
+            copy_str(g_target2, sizeof g_target2, buf);
+            if (buf[0]) { s_explicit_cfg_target = 1; }
+        }
+        if (pex_json_str(json, "user_id", buf, sizeof buf)) { copy_str(g_user, sizeof g_user, buf); }
     }
 }
 
@@ -2155,6 +3257,7 @@ static void reset_slot(sess_t *s, int on, const char *target) {
     s->st = on ? ST_HUNT : ST_OFF;
     s->hunt_t0 = pex_ms();
     s->cmd_chr = s->tel_chr = -1;
+    s->known_idx = -1;
     if (target) { copy_str(s->target, sizeof s->target, target); }
 }
 
@@ -2235,6 +3338,48 @@ static void derive_local_guest_uuid(char out[48]) {
                  b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
+static void register_pairing_ui(void) {
+    if (pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_register)) {
+        if (pex_ui_register(ANKER_UI_ID, ANKER_UI_TITLE, ANKER_UI_ENTRY) == PEX_OK) {
+            s_ui_registered = 1;
+        }
+    }
+}
+
+static void unregister_pairing_ui(void) {
+    if (s_ui_registered && pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_unregister)) {
+        (void)pex_ui_unregister(ANKER_UI_ID);
+    }
+    s_ui_registered = 0;
+}
+
+static void load_default_creds(const char *arg) {
+    char key[80];
+    if (g_guest) {
+        derive_local_guest_key(g_priv);
+        char arg_uid[48];
+        arg_uid[0] = 0;
+        if (!arg || !pex_json_str(arg, "user_id", arg_uid, sizeof arg_uid) || !arg_uid[0]) {
+            derive_local_guest_uuid(g_user);
+        }
+        pex_log(PEX_LOG_INFO, "anker: guest mode active (local P-256 key, UUID %s)", g_user);
+    } else {
+        int kn = pex_sys_secret("anker", "private_key", key, sizeof key);
+        if (kn < 0 || parse_key(key, g_priv) != 0) {
+            derive_local_guest_key(g_priv);
+            g_guest = 1;
+            pex_log(PEX_LOG_INFO, "anker: no cfg/anker.json private_key; using local guest P-256 key");
+        }
+        memset(key, 0, sizeof key);
+        if (!g_user[0]) {
+            derive_local_guest_uuid(g_user);
+            g_guest = 1;
+            pex_log(PEX_LOG_INFO, "anker: no user_id in cfg; using local guest UUID %s", g_user);
+        }
+    }
+    g_have_key = 1;
+}
+
 int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     (void)host;
     switch (reason) {
@@ -2247,11 +3392,16 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         int rc = alloc_dyn();
         if (rc < 0) { return rc; }
         anker_set_ghash(ghash_wrap);
+        load_cfg(NULL);
+        load_default_creds(NULL);
+        known_load();
         pex_bus_op("anker.set", op_set, NULL);
         pex_bus_op("anker.setters", op_setters, NULL);
         pex_bus_op("anker.screensaver", op_ss, NULL);
         pex_bus_op("anker.history", op_hist, NULL);
         pex_bus_op("anker.snapshot", op_snapshot, NULL);
+        pex_bus_op("anker.pair", op_pair, NULL);
+        register_pairing_ui();
         return PEX_OK;
     }
     case PEX_LUA_OPEN:
@@ -2264,44 +3414,42 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
             int rc = alloc_dyn();
             if (rc < 0) { return rc; }
         }
-        char key[80];
-        int kn = pex_sys_secret("anker", "private_key", key, sizeof key);
-        int local_key = 0;
-        if (kn < 0 || parse_key(key, g_priv) != 0) {
-            derive_local_guest_key(g_priv);
-            local_key = 1;
-            pex_log(PEX_LOG_INFO, "anker: no cfg/anker.json private_key; using local guest P-256 key");
-        }
-        memset(key, 0, sizeof key);
-        g_have_key = 1;
         load_cfg(arg);
-        if (!g_user[0]) {
-            derive_local_guest_uuid(g_user);
-            pex_log(PEX_LOG_INFO, "anker: no user_id in cfg; using local guest UUID %s", g_user);
-        }
-        (void)local_key;
+        load_default_creds(arg);
+        known_load();
+        register_pairing_ui();
         s_stop = 0;
         s_running = 1;
-        reset_slot(&S[0], 1, g_target);
-        reset_slot(&S[1], g_target2[0] != 0, g_target2);
+        s_manual_scan_until = 0;
+        if (s_explicit_cfg_target) {
+            reset_slot(&S[0], 1, g_target);
+            reset_slot(&S[1], g_target2[0] != 0, g_target2);
+        } else {
+            reset_slot(&S[0], 1, "");
+            reset_slot(&S[1], 1, "");
+        }
         s_hs = -1;
         s_last_snap_ms = 0;
         s_listen = pex_bt_listen(NULL, on_bt, NULL);
         if (s_listen < 0) { s_running = 0; return s_listen; }
         s_task = pex_sched_every(50, tick, NULL);
         if (s_task <= 0) { s_running = 0; return s_task; }
-        pex_log(PEX_LOG_INFO, "anker: running%s (codec=%s, mem=%s)",
-                S[1].on ? " (two devices)" : "",
+        pex_log(PEX_LOG_INFO, "anker: running (slots=2, codec=%s, mem=%s)",
                 s_use_host_codec ? "host" : "builtin",
                 s_dyn_in_psram ? "psram" : "heap");
+        emit_devices_changed();
         return PEX_OK;
     }
     case PEX_APP_STOP:
         release_sessions();
+        s_manual_scan_until = 0;
+        emit_devices_changed();
         return PEX_OK;
     case PEX_DEINIT:
+        unregister_pairing_ui();
         release_sessions();
         free_dyn();
+        s_known_loaded = 0;
         memset(g_priv, 0, sizeof g_priv);
         return PEX_OK;
     default:

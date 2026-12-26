@@ -15,6 +15,9 @@
 
 static const char *TAG = "ble_hci";
 
+/* Espressif ESP32-C6 BLE LL runtime public BD_ADDR setter (takes 6B LE). */
+extern int r_esp_ble_ll_set_public_addr(const uint8_t *addr);
+
 #define BLE_HCI_TX_QUEUE_DEPTH 24
 #define BLE_HCI_TX_CMD_RESERVE 4
 
@@ -27,6 +30,46 @@ static QueueHandle_t     s_hci_tx_q = NULL;
 static SemaphoreHandle_t s_tx_avail_sem = NULL;
 static SemaphoreHandle_t s_ctrl_lock = NULL;
 static volatile bool     s_ble_up = false;
+static uint8_t           s_public_mac[6] = {0};
+static bool              s_have_custom_mac = false;
+
+static void handle_write_bd_addr_locked(const uint8_t le_in[6])
+{
+    uint8_t le[6];
+    bool all_zero = true;
+    for (int i = 0; i < 6; i++) {
+        if (le_in[i] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
+        uint8_t factory_be[6] = {0};
+        (void)esp_read_mac(factory_be, ESP_MAC_BT);
+        memcpy(s_public_mac, factory_be, 6);
+        for (int i = 0; i < 6; i++) {
+            le[i] = factory_be[5 - i];
+        }
+        s_have_custom_mac = false;
+    } else {
+        memcpy(le, le_in, 6);
+        for (int i = 0; i < 6; i++) {
+            s_public_mac[i] = le[5 - i];
+        }
+        s_have_custom_mac = true;
+    }
+
+    int rc = r_esp_ble_ll_set_public_addr(le);
+    ESP_LOGI(TAG, "Public BD_ADDR %s to " MACSTR " (rc=%d)",
+             all_zero ? "restored" : "set", MAC2STR(s_public_mac), rc);
+
+    /* Synthesize standard HCI Command Complete for 0xFC01 (Write BD_ADDR). */
+    uint8_t cc[7] = {
+        0x04u, 0x0Eu, 0x04u, 0x01u,
+        0x01u, 0xFCu, (rc == 0) ? 0x00u : 0x1Fu
+    };
+    (void)spi_link_send(ESP_C6_CH_BLE_HCI, cc, sizeof(cc));
+}
 
 static void vhci_notify_send_available(void)
 {
@@ -94,6 +137,19 @@ static void ble_hci_tx_task(void *arg)
 
         xSemaphoreTake(s_ctrl_lock, portMAX_DELAY);
         if (s_ble_up) {
+            /* Intercept vendor Write BD_ADDR (0xFC01, 6B LE) so the RP2350
+             * BTstack host can set/restore the C6 public BLE address with
+             * strict HCI command ordering (identical opcode to CYW43439). */
+            if (pkt.len == 10u &&
+                pkt.data[0] == 0x01u &&
+                pkt.data[1] == 0x01u &&
+                pkt.data[2] == 0xFCu &&
+                pkt.data[3] == 0x06u) {
+                handle_write_bd_addr_locked(&pkt.data[4]);
+                xSemaphoreGive(s_ctrl_lock);
+                free(pkt.data);
+                continue;
+            }
             int retries = 0;
             while (s_ble_up && !esp_vhci_host_check_send_available()) {
                 xSemaphoreGive(s_ctrl_lock);
@@ -230,7 +286,16 @@ esp_err_t ble_hci_bridge_reset(void)
         }
     }
 
+    s_have_custom_mac = false;
+    (void)esp_read_mac(s_public_mac, ESP_MAC_BT);
     esp_err_t err = ble_controller_start_locked();
+    if (err == ESP_OK) {
+        uint8_t le[6];
+        for (int i = 0; i < 6; i++) {
+            le[i] = s_public_mac[5 - i];
+        }
+        (void)r_esp_ble_ll_set_public_addr(le);
+    }
     xSemaphoreGive(s_ctrl_lock);
     return err;
 }
@@ -243,5 +308,9 @@ bool ble_hci_bridge_is_up(void)
 void ble_hci_bridge_get_mac(uint8_t mac[6])
 {
     memset(mac, 0, 6);
+    if (s_have_custom_mac) {
+        memcpy(mac, s_public_mac, 6);
+        return;
+    }
     (void)esp_read_mac(mac, ESP_MAC_BT);
 }

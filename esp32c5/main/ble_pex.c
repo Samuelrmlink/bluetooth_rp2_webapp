@@ -25,6 +25,7 @@
 #include <strings.h>
 
 #include "sdkconfig.h"
+#include "esp_mac.h"
 
 int pex_bt_addr(const char *s, uint8_t *addr) {
     unsigned v[6];
@@ -4122,12 +4123,37 @@ int pex_bt_pair(const uint8_t *addr) {
     return nim_rc(rc);
 }
 
+extern int r_esp_ble_ll_set_public_addr(const uint8_t *addr);
+extern int ble_hs_id_set_pub(const uint8_t *pub_addr);
+
 int pex_bt_set_addr(const uint8_t addr[6], int random) {
     if (!addr || (random != 0 && random != 1)) return PEX_EINVAL;
     if (!random) {
-        /* Public identity is the eFuse MAC copied into the controller once
-         * at init. esp_iface_mac_addr_set only updates the software table. */
-        return PEX_ENOTSUP;
+        uint8_t disp[6], le[6];
+        bool all_zero = true;
+        for (int i = 0; i < 6; i++) {
+            if (addr[i] != 0) { all_zero = false; break; }
+        }
+        if (all_zero) {
+            if (esp_read_mac(disp, ESP_MAC_BT) != ESP_OK) return PEX_EIO;
+        } else {
+            memcpy(disp, addr, 6);
+        }
+        addr_to_le(le, disp);
+        if (s_synced && ble_gap_adv_active()) {
+            (void)ble_gap_adv_stop();
+        }
+        if (r_esp_ble_ll_set_public_addr(le) != 0) return PEX_EIO;
+        if (s_synced) {
+            (void)ble_hs_id_set_pub(le);
+        }
+        s_rnd_valid = 0;
+        s_own = BLE_OWN_ADDR_PUBLIC;
+        s_adv_dirty = true;
+        if (s_synced) {
+            adv_eval(true);
+        }
+        return PEX_OK;
     }
     uint8_t disp[6], le[6];
     memcpy(disp, addr, 6);

@@ -90,6 +90,7 @@ int  bt_adv_data(const uint8_t *adv, uint16_t adv_len,
 int  bt_adv_start(uint16_t interval_min, uint16_t interval_max);
 void bt_adv_stop(void);
 int  bt_adv_set_addr(const uint8_t addr[6]);
+int  bt_adv_set_public_addr(const uint8_t addr[6]);
 
 /* bt.smp RPC: enable/disable System MCUmgr OTA over BLE (persisted in cfg/bt.json). */
 void op_bt_smp(const char *params, api_reply_fn reply, void *ctx, long id);

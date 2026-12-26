@@ -128,6 +128,18 @@ static uint8_t        s_cur_type;
 static uint16_t       s_cur_imin;
 static uint16_t       s_cur_imax;
 
+#ifndef BTGW_PERIPH_HOST_TEST
+/* Pending public BD_ADDR update (0xFC01 Write BD_ADDR -> 0x1009 Read BD_ADDR). */
+#define HCI_OPCODE_WRITE_BD_ADDR_VENDOR 0xFC01u
+#define PUB_ADDR_TIMEOUT_MS             1500u
+static const hci_cmd_t s_hci_write_bd_addr = { HCI_OPCODE_WRITE_BD_ADDR_VENDOR, "B" };
+static uint8_t         s_pub_addr_state; /* 0=idle, 1=send_wr, 2=wait_wr, 3=send_rd, 4=wait_rd */
+static uint8_t         s_pub_addr[6];
+static uint32_t        s_pub_addr_ts_ms;
+static uint8_t         s_factory_bd_addr[6];
+static bool            s_have_factory_bd_addr;
+#endif
+
 static bt_periph_state_cb_t s_state_cb;
 static int                  s_last_state_flags = -1;
 static bt_disc_mode_t       s_last_state_mode  = BT_DISC_NEVER;
@@ -399,6 +411,11 @@ static void reconcile_adv(bool force_restart) {
         notify_state_if_changed();
         return;
     }
+#ifndef BTGW_PERIPH_HOST_TEST
+    if (s_pub_addr_state != 0) {
+        return;
+    }
+#endif
     uint32_t now = periph_now_ms();
 
     /* Layer 1: Transient arbitrary non-connectable beacon burst (works even when all links full!) */
@@ -466,10 +483,73 @@ static void reconcile_adv(bool force_restart) {
     notify_state_if_changed();
 }
 
+#ifndef BTGW_PERIPH_HOST_TEST
+static void pump_pub_addr(void) {
+    if (!s_hci_up || s_pub_addr_state == 0) { return; }
+    uint32_t now = periph_now_ms();
+    if ((uint32_t)(now - s_pub_addr_ts_ms) >= PUB_ADDR_TIMEOUT_MS) {
+        printf("bt: public BD_ADDR update timed out in state %u\n", (unsigned)s_pub_addr_state);
+        s_pub_addr_state = 0;
+        reconcile_adv(true);
+        return;
+    }
+    if (!hci_can_send_command_packet_now()) { return; }
+    if (s_pub_addr_state == 1) {
+        uint8_t target[6];
+        bool all_zero = true;
+        for (int i = 0; i < 6; i++) {
+            if (s_pub_addr[i] != 0) { all_zero = false; break; }
+        }
+        if (all_zero && s_have_factory_bd_addr) {
+            memcpy(target, s_factory_bd_addr, 6);
+        } else {
+            memcpy(target, s_pub_addr, 6);
+        }
+        s_pub_addr_state = 2;
+        s_pub_addr_ts_ms = now;
+        hci_send_cmd(&s_hci_write_bd_addr, target);
+    } else if (s_pub_addr_state == 3) {
+        s_pub_addr_state = 4;
+        s_pub_addr_ts_ms = now;
+        hci_send_cmd(&hci_read_bd_addr);
+    }
+}
+#endif
+
 static void hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
     (void)channel; (void)size;
     if (type != HCI_EVENT_PACKET) { return; }
     uint8_t ev = hci_event_packet_get_type(packet);
+#ifndef BTGW_PERIPH_HOST_TEST
+    if (ev == HCI_EVENT_COMMAND_COMPLETE && s_pub_addr_state != 0) {
+        uint16_t op = hci_event_command_complete_get_command_opcode(packet);
+        if (s_pub_addr_state == 2 && op == HCI_OPCODE_WRITE_BD_ADDR_VENDOR) {
+            uint8_t st = hci_event_command_complete_get_return_parameters(packet)[0];
+            if (st != ERROR_CODE_SUCCESS) {
+                printf("bt: Write BD_ADDR (0xFC01) failed status=0x%02x\n", (unsigned)st);
+                s_pub_addr_state = 0;
+                reconcile_adv(true);
+            } else {
+                s_pub_addr_state = 3;
+                s_pub_addr_ts_ms = periph_now_ms();
+                pump_pub_addr();
+            }
+            return;
+        }
+        if (s_pub_addr_state == 4 && op == HCI_OPCODE_HCI_READ_BD_ADDR) {
+            bd_addr_t cur;
+            gap_local_bd_addr(cur);
+            printf("bt: public BD_ADDR active: %s\n", bd_addr_to_str(cur));
+            s_pub_addr_state = 0;
+            reconcile_adv(true);
+            return;
+        }
+    }
+    if (ev == HCI_EVENT_TRANSPORT_PACKET_SENT && (s_pub_addr_state == 1 || s_pub_addr_state == 3)) {
+        pump_pub_addr();
+        return;
+    }
+#endif
     if (ev == HCI_EVENT_META_GAP &&
         hci_event_gap_meta_get_subevent_code(packet) == GAP_SUBEVENT_LE_CONNECTION_COMPLETE &&
         gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS &&
@@ -481,11 +561,24 @@ static void hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_
     if (ev != BTSTACK_EVENT_STATE) { return; }
     if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
         s_hci_up = 1;
+#ifndef BTGW_PERIPH_HOST_TEST
+        if (!s_have_factory_bd_addr) {
+            gap_local_bd_addr(s_factory_bd_addr);
+            s_have_factory_bd_addr = true;
+        }
+        if (s_pub_addr_state != 0) {
+            pump_pub_addr();
+            return;
+        }
+#endif
         reconcile_adv(true);
     } else {
         bool was_up = (s_hci_up != 0);
         s_hci_up = 0;
         s_adv_on = 0;
+#ifndef BTGW_PERIPH_HOST_TEST
+        s_pub_addr_state = 0;
+#endif
         if (was_up) {
             s_periph_links = 0;
             gatt_server_reset_all_links();
@@ -535,6 +628,12 @@ void bt_peripheral_init(const char *name) {
 
 void bt_peripheral_tick(void) {
     if (!s_hci_up) { return; }
+#ifndef BTGW_PERIPH_HOST_TEST
+    if (s_pub_addr_state != 0) {
+        pump_pub_addr();
+        return;
+    }
+#endif
     uint32_t now = periph_now_ms();
 
     /* Rotate Layer-3 ScanRsp when multiple 128-bit advertised UUIDs are active. */
@@ -808,6 +907,25 @@ void bt_adv_stop(void) {
 
 int bt_adv_set_addr(const uint8_t addr[6]) {
     if (!addr) { return -1; }
+#ifndef BTGW_PERIPH_HOST_TEST
+    s_pub_addr_state = 0;
+#endif
+    bool was_on = (s_adv_on != 0);
+    if (was_on) { disable_adv_now(); }
     gap_random_address_set(addr);
+    if (was_on) { reconcile_adv(true); }
+    return 0;
+}
+
+int bt_adv_set_public_addr(const uint8_t addr[6]) {
+    if (!addr) { return -1; }
+#ifndef BTGW_PERIPH_HOST_TEST
+    memcpy(s_pub_addr, addr, 6);
+    if (s_adv_on) { disable_adv_now(); }
+    gap_random_address_set_mode(GAP_RANDOM_ADDRESS_TYPE_OFF);
+    s_pub_addr_state = 1;
+    s_pub_addr_ts_ms = periph_now_ms();
+    pump_pub_addr();
+#endif
     return 0;
 }
