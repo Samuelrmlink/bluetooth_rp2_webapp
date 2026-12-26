@@ -3,7 +3,7 @@
  *
  * Supports:
  *   - "lfs:/<path>" (and bare relative paths mapped to LittleFS, refusing
- *     ".." traversal and the private "cfg/" directory).
+ *     ".." traversal; matches RP2350 src/pex/pex_gw_fs.c including cfg/).
  *   - "psram:/<name>" read-only virtual volume backed by psram_esp_cache_*
  *     (matching RP2350 src/pex/pex_gw_fs.c). Returns PEX_ENOTSUP when PSRAM
  *     is absent and PEX_ENOENT when a cache entry does not exist.
@@ -124,10 +124,6 @@ static bool lfs_char_ok(unsigned char c) {
            c == '.' || c == '_' || c == '-';
 }
 
-static bool is_cfg_path(const char *rel) {
-    return strcmp(rel, "cfg") == 0 || strncmp(rel, "cfg/", 4) == 0;
-}
-
 static int parse_path(const char *in, char *out, size_t cap) {
     if (!in || !out || cap < 2u) { return VOL_NONE; }
     out[0] = '\0';
@@ -168,7 +164,7 @@ static int parse_path(const char *in, char *out, size_t cap) {
         return VOL_SD;
     }
 
-    /* VOL_LFS: validate segments, reject "..", ".", empty segments, and "cfg/". */
+    /* VOL_LFS: validate segments, reject "..", ".", and empty segments. */
     if (n > PEX_FS_PATH_MAX || n + 1u > cap) { return VOL_NONE; }
     size_t seg = 0u;
     size_t seg_start = 0u;
@@ -194,7 +190,6 @@ static int parse_path(const char *in, char *out, size_t cap) {
         }
     }
     out[n] = '\0';
-    if (out[0] && is_cfg_path(out)) { return VOL_NONE; }
     return VOL_LFS;
 }
 
@@ -471,7 +466,6 @@ typedef struct {
     pex_mod_t     *mod;
     pex_fs_list_cb each;
     void          *arg;
-    bool           at_root;
     int            n;
 } walk_ctx_t;
 
@@ -486,7 +480,6 @@ static void emit_list_entry(pex_mod_t *m, pex_fs_list_cb each, void *arg, const 
 
 static void walk_cb(const char *name, bool is_dir, size_t size, void *ctx) {
     walk_ctx_t *w = (walk_ctx_t *)ctx;
-    if (w->at_root && strcmp(name, "cfg") == 0) { return; }
     pex_fs_entry_t e;
     memset(&e, 0, sizeof e);
     snprintf(e.name, sizeof e.name, "%s", name);
@@ -550,7 +543,7 @@ int pex_fs_list(const char *dir, pex_fs_list_cb each, void *arg) {
         return cnt;
     }
 
-    walk_ctx_t w = { .mod = m, .each = each, .arg = arg, .at_root = (rel[0] == '\0'), .n = 0 };
+    walk_ctx_t w = { .mod = m, .each = each, .arg = arg, .n = 0 };
     if (fs_list_dir(rel, walk_cb, &w) < 0) { return PEX_ENOENT; }
     emit_list_entry(m, each, arg, NULL);
     return w.n;

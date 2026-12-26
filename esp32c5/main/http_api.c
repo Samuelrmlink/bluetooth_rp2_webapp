@@ -31,12 +31,14 @@
 #include "ble_web.h"
 #include "cfg_wifi.h"
 #include "fs_lfs.h"
+#include "fs/fs_untar.h"
 #include "mdns_adv.h"
 #include "net/eth_w5500.h"
 #include "net/wg.h"
 #include "net/ws_link.h"
 #include "ota/smp.h"
 #include "peer_fwd.h"
+#include "peer_http_proxy.h"
 #include "pex_esp_groups.h"
 #include "pex_host.h"
 #include "pex/pex_scan_sched.h"
@@ -233,6 +235,111 @@ static esp_err_t fs_put(httpd_req_t *req) {
         return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"write failed\"}");
     pex_esp_ui_notify_path(path, "write");
     return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
+typedef struct {
+    fs_untar_t untar;
+    uint8_t    buf[1024];
+    fs_wr_t   *wr;
+    char       cur_path[140];
+    bool       io_err;
+} esp_untar_ctx_t;
+
+static int esp_untar_begin_cb(void *vctx, const char *path, uint32_t size) {
+    (void)size;
+    esp_untar_ctx_t *c = (esp_untar_ctx_t *)vctx;
+    bool is_cfg = strcmp(path, "cfg") == 0 || strncmp(path, "cfg/", 4) == 0;
+    bool is_staged = strcmp(path, "staged") == 0 || strncmp(path, "staged/", 7) == 0;
+    if (is_cfg || is_staged || strstr(path, "..")) {
+        fs_untar_set_err(&c->untar, "forbidden path");
+        return -1;
+    }
+    c->wr = fs_open_write(path);
+    if (!c->wr && fs_stat(path, NULL)) {
+        /* Tight LittleFS volume: delete old copy first so blocks reclaim, then retry once. */
+        (void)fs_delete(path);
+        c->wr = fs_open_write(path);
+    }
+    if (!c->wr) {
+        c->io_err = true;
+        fs_untar_set_err(&c->untar, "fs open failed");
+        return -1;
+    }
+    snprintf(c->cur_path, sizeof c->cur_path, "%s", path);
+    return 0;
+}
+
+static int esp_untar_write_cb(void *vctx, const uint8_t *data, size_t len) {
+    esp_untar_ctx_t *c = (esp_untar_ctx_t *)vctx;
+    if (fs_pwrite(c->wr, data, (uint32_t)len) != 0) {
+        c->io_err = true;
+        fs_untar_set_err(&c->untar, "write failed");
+        return -1;
+    }
+    return 0;
+}
+
+static int esp_untar_end_cb(void *vctx, const char *path, bool ok) {
+    esp_untar_ctx_t *c = (esp_untar_ctx_t *)vctx;
+    if (!c->wr) return 0;
+    fs_wr_t *w = c->wr;
+    c->wr = NULL;
+    int err = fs_close_write(w, !ok);
+    if (!ok || err != 0) {
+        if (c->cur_path[0]) {
+            (void)fs_delete(c->cur_path);
+        }
+        c->cur_path[0] = 0;
+        if (ok) {
+            c->io_err = true;
+            fs_untar_set_err(&c->untar, "close failed");
+            return -1;
+        }
+        return 0;
+    }
+    c->cur_path[0] = 0;
+    pex_esp_ui_notify_path(path, "write");
+    return 0;
+}
+
+static esp_err_t fs_tar_upload(httpd_req_t *req) {
+    if (req->content_len == 0) {
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"empty body\"}");
+    }
+    esp_untar_ctx_t *c = calloc(1, sizeof *c);
+    if (!c) {
+        return send_json(req, "503 Service Unavailable", "{\"ok\":false,\"error\":\"out of memory\"}");
+    }
+    fs_untar_init(&c->untar, esp_untar_begin_cb, esp_untar_write_cb, esp_untar_end_cb, c);
+    int left = (int)req->content_len;
+    bool recv_err = false;
+    int feed_err = 0;
+    while (left > 0) {
+        int want = left > (int)sizeof c->buf ? (int)sizeof c->buf : left;
+        int n = httpd_req_recv(req, (char *)c->buf, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (n <= 0) { recv_err = true; break; }
+        left -= n;
+        feed_err = fs_untar_feed(&c->untar, c->buf, (size_t)n);
+        if (feed_err < 0) break;
+    }
+    if (recv_err || feed_err < 0 || fs_untar_finish(&c->untar) < 0) {
+        fs_untar_abort(&c->untar);
+        const char *status = c->io_err ? "500 Internal Server Error" : "400 Bad Request";
+        const char *emsg = recv_err ? "connection interrupted" :
+                           (c->untar.err[0] ? c->untar.err : "tar upload failed");
+        char esc[140];
+        api_json_escape(esc, sizeof esc, emsg);
+        char resp[200];
+        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", esc);
+        free(c);
+        return send_json(req, status, resp);
+    }
+    char resp[96];
+    snprintf(resp, sizeof resp, "{\"ok\":true,\"files\":%u,\"bytes\":%u}",
+             (unsigned)c->untar.files_written, (unsigned)c->untar.bytes_written);
+    free(c);
+    return send_json(req, "200 OK", resp);
 }
 
 static esp_err_t fs_del(httpd_req_t *req) {
@@ -2866,7 +2973,7 @@ void http_api_start(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.max_uri_handlers = 30;
+    cfg.max_uri_handlers = 36;
     cfg.lru_purge_enable = true;
     cfg.keep_alive_enable = true;
     cfg.keep_alive_idle = 20;
@@ -2891,6 +2998,8 @@ void http_api_start(void) {
     const httpd_uri_t routes[] = {
         { .uri = "/ws", .method = HTTP_GET, .handler = ws_handler, .is_websocket = true },
         { .uri = "/api/op", .method = HTTP_POST, .handler = op_http_post },
+        { .uri = "/api/fs/tar", .method = HTTP_POST, .handler = fs_tar_upload },
+        { .uri = "/api/fs/tar", .method = HTTP_PUT, .handler = fs_tar_upload },
         { .uri = "/api/fs", .method = HTTP_GET, .handler = fs_get },
         { .uri = "/api/fs/*", .method = HTTP_GET, .handler = fs_get },
         { .uri = "/api/fs/*", .method = HTTP_PUT, .handler = fs_put },
@@ -2899,6 +3008,10 @@ void http_api_start(void) {
         { .uri = "/api/psram/cache", .method = HTTP_POST, .handler = psram_cache_post },
         { .uri = "/api/pex/install", .method = HTTP_POST, .handler = pex_install_post },
         { .uri = "/api/pex/stream/*", .method = HTTP_POST, .handler = pex_stream_post },
+        { .uri = "/api/peer/*", .method = HTTP_GET, .handler = peer_http_proxy_handler },
+        { .uri = "/api/peer/*", .method = HTTP_POST, .handler = peer_http_proxy_handler },
+        { .uri = "/api/peer/*", .method = HTTP_PUT, .handler = peer_http_proxy_handler },
+        { .uri = "/api/peer/*", .method = HTTP_DELETE, .handler = peer_http_proxy_handler },
 #if CONFIG_BTGW_SD_SPI
         { .uri = "/api/sd", .method = HTTP_GET, .handler = sd_status_get },
         { .uri = "/api/sd/format", .method = HTTP_POST, .handler = sd_format_post },

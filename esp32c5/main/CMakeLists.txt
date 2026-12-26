@@ -56,6 +56,7 @@ set(c5_srcs
         "../../src/api/topic_mask.c"
         "mdns_adv.c"
         "peer_fwd.c"
+        "peer_http_proxy.c"
         "../../src/net/peer_fwd_msg.c"
         "pex_host.c"
         "launch_esp.c"
@@ -91,6 +92,7 @@ set(c5_srcs
         "../../src/ota/crc32.c"
         "../../src/crypto/sha256.c"
         "../../src/net/ws_link.c"
+        "../../src/fs/fs_untar.c"
         "../../src/fs/littlefs/lfs.c"
         "../../src/fs/littlefs/lfs_util.c"
 )

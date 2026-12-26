@@ -247,13 +247,12 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     const rows = Array.isArray(list?.ui) ? list.ui : [];
     const ids = new Set();
     for (const row of rows) {
-      if (!row?.id) continue;
-      ids.add(row.id);
-      await add(row);
+      if (row?.id) ids.add(row.id);
     }
     for (const id of [...loaded.keys()]) {
       if (!ids.has(id)) remove(id);
     }
+    await Promise.allSettled(rows.map((row) => add(row)));
   }
 
   function clearAll() {

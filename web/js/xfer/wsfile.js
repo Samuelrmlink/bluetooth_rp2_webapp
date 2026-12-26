@@ -9,6 +9,8 @@ import { FILE_RAW, b64encode, b64decode } from './link.js';
 const BUSY_CAP = 200;
 
 const yieldTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
+const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isBusyCode = (code) => code === 'busy' || code === 'peer_fwd_busy';
 
 function concat(parts) {
   const n = parts.reduce((s, p) => s + p.length, 0);
@@ -38,9 +40,13 @@ export async function readChunks(call, path, { signal, onProgress, node, raw = F
       result = await callOp(call, 'fs.read', { path, offset, len: raw }, node);
       busy = 0;
     } catch (e) {
-      if (e?.code === 'busy') {
-        if (++busy > busyCap) return { ok: false, error: e.message || 'busy', code: 'busy', bytes: concat(parts), got: offset, encoding };
-        await yieldTurn();
+      if (isBusyCode(e?.code)) {
+        if (++busy > busyCap) return { ok: false, error: e.message || e.code, code: e.code, bytes: concat(parts), got: offset, encoding };
+        if (e.code === 'peer_fwd_busy') {
+          await waitMs(40 * Math.min(busy, 5));
+        } else {
+          await yieldTurn();
+        }
         continue;
       }
       return { ok: false, error: e?.message || 'read failed', code: e?.code, bytes: concat(parts), got: offset, encoding };
@@ -78,9 +84,13 @@ export async function writeChunks(call, path, bytes, { signal, onProgress, node,
       }, node);
       busy = 0;
     } catch (e) {
-      if (e?.code === 'busy') {
-        if (++busy > busyCap) return { ok: false, error: e.message || 'busy', code: 'busy', got: offset, total };
-        await yieldTurn();
+      if (isBusyCode(e?.code)) {
+        if (++busy > busyCap) return { ok: false, error: e.message || e.code, code: e.code, got: offset, total };
+        if (e.code === 'peer_fwd_busy') {
+          await waitMs(40 * Math.min(busy, 5));
+        } else {
+          await yieldTurn();
+        }
         continue;
       }
       return { ok: false, error: e?.message || 'write failed', code: e?.code, got: offset, total };

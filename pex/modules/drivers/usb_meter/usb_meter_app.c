@@ -26,6 +26,8 @@
 
 PEX_WEAK_IMPORT(pex_ui_register);
 PEX_WEAK_IMPORT(pex_ui_unregister);
+PEX_WEAK_IMPORT(pex_fs_open);
+PEX_WEAK_IMPORT(pex_fs_close);
 PEX_WEAK_IMPORT(pex_psram_info);
 PEX_WEAK_IMPORT(pex_psram_alloc);
 PEX_WEAK_IMPORT(pex_psram_free);
@@ -34,6 +36,10 @@ PEX_WEAK_IMPORT(pex_psram_free);
 #define UM_UI_ID             "usb_meter"
 #define UM_UI_TITLE          "USB Meters"
 #define UM_UI_ENTRY          "js/pexui/usb_meter/index.js"
+#define UM_UI_ADV_ID         "usb_meter_adv"
+#define UM_UI_ADV_TITLE      "USB Meters (Advanced)"
+#define UM_UI_ADV_ENTRY      "js/pexui/usb_meter_adv/index.js"
+#define UM_MAX_DEV_UIS       4u
 
 #define UM_TICK_MS           20u
 #define UM_UNLOAD_GRACE_MS   3000u
@@ -273,6 +279,8 @@ typedef struct {
 static struct {
     uint8_t         running;
     uint8_t         ui_registered;
+    char            hub_ui_id[32];
+    char            dev_ui_ids[UM_MAX_DEV_UIS][32];
     int             usb_listener;
     int             tick_task;
     uint32_t        next_dev_id;
@@ -459,6 +467,7 @@ static PEX_PTR_TABLE meter_log_fs_t s_pex_fs_ops = {
 
 /* ---- Persisted logger config (lfs:/cfg/usb_meter.json) ------------------- */
 static void cfg_load_file(void) {
+    if (!pex_avail(pex_fs_open) || !pex_avail(pex_fs_close)) { return; }
     int fd = pex_fs_open(UM_CFG_PATH, PEX_FS_READ, NULL, NULL);
     if (fd < 0) { return; }
     int32_t sz = pex_fs_size(fd);
@@ -566,6 +575,7 @@ static void manifest_load_defaults(void) {
 }
 
 static void manifest_try_load_file(const char *path) {
+    if (!pex_avail(pex_fs_open) || !pex_avail(pex_fs_close)) { return; }
     int fd = pex_fs_open(path, PEX_FS_READ, NULL, NULL);
     if (fd < 0) { return; }
     int32_t sz = pex_fs_size(fd);
@@ -827,6 +837,152 @@ static void live_decimator_feed(um_meter_t *m, const meter_sample_t *s) {
     m->dec_cnt++;
 }
 
+/* ---- Dynamic per-meter-type PEX UI registration -------------------------- */
+static int um_is_alnum_us(char c) {
+    return (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') ||
+           c == '_';
+}
+
+static int um_ui_file_exists(const char *entry) {
+    if (!entry || !entry[0]) { return 0; }
+    if (pex_has(PEX_GROUP_FS) < 0x00010000u ||
+        !pex_avail(pex_fs_open) || !pex_avail(pex_fs_close)) {
+        return 0;
+    }
+    char path[96];
+    int n = pex_snprintf(path, sizeof(path), "lfs:/%s", entry);
+    if (n <= 0 || (size_t)n >= sizeof(path)) { return 0; }
+    int fd = pex_fs_open(path, PEX_FS_READ, NULL, NULL);
+    if (fd >= 0) {
+        (void)pex_fs_close(fd);
+        return 1;
+    }
+    n = pex_snprintf(path, sizeof(path), "lfs:/%s.gz", entry);
+    if (n <= 0 || (size_t)n >= sizeof(path)) { return 0; }
+    fd = pex_fs_open(path, PEX_FS_READ, NULL, NULL);
+    if (fd >= 0) {
+        (void)pex_fs_close(fd);
+        return 1;
+    }
+    return 0;
+}
+
+static int um_driver_ui_spec(const char *driver,
+                             char *id_out, size_t id_cap,
+                             char *title_out, size_t title_cap,
+                             char *entry_out, size_t entry_cap) {
+    if (!driver || !driver[0]) { return 0; }
+    size_t dlen = 0u;
+    while (driver[dlen]) {
+        if (!um_is_alnum_us(driver[dlen])) { return 0; }
+        dlen++;
+    }
+    /* "usb_meter_" (10) + dlen must fit in 31-char PEX UI id limit */
+    if (dlen == 0u || dlen > 21u) { return 0; }
+
+    const char *id_s = NULL;
+    const char *title_s = NULL;
+    const char *entry_s = NULL;
+    char id_buf[32];
+    char title_buf[49];
+    char entry_buf[64];
+
+    if (strcmp(driver, "km003c") == 0) {
+        id_s    = "usb_meter_km003c";
+        title_s = "KM003C";
+        entry_s = "js/pexui/usb_meter_km003c/index.js";
+    } else if (strcmp(driver, "km001") == 0) {
+        id_s    = "usb_meter_km001";
+        title_s = "KM001";
+        entry_s = "js/pexui/usb_meter_km001/index.js";
+    } else {
+        int n1 = pex_snprintf(id_buf, sizeof(id_buf), "usb_meter_%s", driver);
+        int n2 = pex_snprintf(title_buf, sizeof(title_buf), "USB Meter (%s)", driver);
+        int n3 = pex_snprintf(entry_buf, sizeof(entry_buf), "js/pexui/usb_meter_%s/index.js", driver);
+        if (n1 <= 0 || (size_t)n1 >= sizeof(id_buf) ||
+            n2 <= 0 || (size_t)n2 >= sizeof(title_buf) ||
+            n3 <= 0 || (size_t)n3 >= sizeof(entry_buf)) {
+            return 0;
+        }
+        id_s    = id_buf;
+        title_s = title_buf;
+        entry_s = entry_buf;
+    }
+
+    if (id_out && id_cap > 0u) {
+        if (strlen(id_s) + 1u > id_cap) { return 0; }
+        cpy_str(id_out, id_cap, id_s);
+    }
+    if (title_out && title_cap > 0u) {
+        if (strlen(title_s) + 1u > title_cap) { return 0; }
+        cpy_str(title_out, title_cap, title_s);
+    }
+    if (entry_out && entry_cap > 0u) {
+        if (strlen(entry_s) + 1u > entry_cap) { return 0; }
+        cpy_str(entry_out, entry_cap, entry_s);
+    }
+    return 1;
+}
+
+static int um_dev_ui_find(const char *id) {
+    if (!id || !id[0]) { return -1; }
+    for (uint32_t i = 0; i < UM_MAX_DEV_UIS; i++) {
+        if (s_um.dev_ui_ids[i][0] && strcmp(s_um.dev_ui_ids[i], id) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void um_dev_ui_register_for_driver(const char *driver) {
+    char id[32], title[49], entry[64];
+    if (!um_driver_ui_spec(driver, id, sizeof(id), title, sizeof(title), entry, sizeof(entry))) {
+        return;
+    }
+    if (um_dev_ui_find(id) >= 0) { return; }
+    int empty = -1;
+    for (uint32_t i = 0; i < UM_MAX_DEV_UIS; i++) {
+        if (!s_um.dev_ui_ids[i][0]) { empty = (int)i; break; }
+    }
+    if (empty < 0) { return; }
+    if (pex_has(PEX_GROUP_UI) < 0x00010000u || !pex_avail(pex_ui_register)) { return; }
+    if (!um_ui_file_exists(entry)) { return; }
+    if (pex_ui_register(id, title, entry) == PEX_OK) {
+        cpy_str(s_um.dev_ui_ids[empty], sizeof(s_um.dev_ui_ids[empty]), id);
+        pex_log(PEX_LOG_INFO, "usb_meter: registered device UI %s for %s", id, driver);
+    }
+}
+
+static void um_dev_ui_unregister_if_unused(const char *driver) {
+    char id[32];
+    if (!um_driver_ui_spec(driver, id, sizeof(id), NULL, 0u, NULL, 0u)) { return; }
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        if (s_um.meters[i].in_use &&
+            strcmp(s_um.meters[i].desc.driver_name, driver) == 0) {
+            return;
+        }
+    }
+    int slot = um_dev_ui_find(id);
+    if (slot < 0) { return; }
+    s_um.dev_ui_ids[slot][0] = '\0';
+    if (pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_unregister)) {
+        (void)pex_ui_unregister(id);
+        pex_log(PEX_LOG_INFO, "usb_meter: unregistered device UI %s", id);
+    }
+}
+
+static void um_dev_ui_unregister_all(void) {
+    for (uint32_t i = 0; i < UM_MAX_DEV_UIS; i++) {
+        if (!s_um.dev_ui_ids[i][0]) { continue; }
+        if (pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_unregister)) {
+            (void)pex_ui_unregister(s_um.dev_ui_ids[i]);
+        }
+        s_um.dev_ui_ids[i][0] = '\0';
+    }
+}
+
 /* ---- Exported Coordinator Vtable (meter_coord_api) ----------------------- */
 static int coord_dev_register(const meter_desc_t *desc, meter_ctrl_fn ctrl, void *ctrl_ctx) {
     if (!desc) { return PEX_EINVAL; }
@@ -862,6 +1018,7 @@ static int coord_dev_register(const meter_desc_t *desc, meter_ctrl_fn ctrl, void
     if (s_um.logger.cfg.auto_log && !slot->desc.is_bootloader && slot->ctrl) {
         slot->auto_start_pending = 1u;
     }
+    um_dev_ui_register_for_driver(slot->desc.driver_name);
     s_um.roster_dirty = 1u;
     pex_log(PEX_LOG_INFO, "usb_meter: registered %s (%s) serial=%s dev_id=%u",
             slot->desc.model, slot->desc.driver_name, slot->desc.serial,
@@ -875,10 +1032,13 @@ static void coord_dev_unregister(uint32_t dev_id, uint8_t reason) {
     pex_log(PEX_LOG_INFO, "usb_meter: unregistered %s serial=%s dev_id=%u reason=%u",
             m->desc.model, m->desc.serial, (unsigned)dev_id, (unsigned)reason);
 
-    int drv_idx = driver_slot_get(m->desc.driver_name, 0);
+    char drv_name[sizeof(m->desc.driver_name)];
+    cpy_str(drv_name, sizeof(drv_name), m->desc.driver_name);
+    int drv_idx = driver_slot_get(drv_name, 0);
     meter_log_stream_close(&s_um.logger, dev_id);
     memset(m, 0, sizeof(*m));
 
+    um_dev_ui_unregister_if_unused(drv_name);
     if (drv_idx >= 0 && s_um.drivers[drv_idx].reg_count > 0u) {
         s_um.drivers[drv_idx].reg_count--;
         driver_check_idle(drv_idx);
@@ -978,6 +1138,14 @@ static void write_meter_schema(pex_jw_t *w, const um_meter_t *m, int full) {
     pex_jw_bool(w, "streaming", m->streaming);
     pex_jw_int(w, "sps", (int64_t)m->sps);
     pex_jw_bool(w, "pd_on", m->pd_on);
+    {
+        char ui_id[32];
+        if (um_driver_ui_spec(m->desc.driver_name, ui_id, sizeof(ui_id),
+                              NULL, 0u, NULL, 0u) &&
+            um_dev_ui_find(ui_id) >= 0) {
+            pex_jw_str(w, "pex_ui", ui_id);
+        }
+    }
     if (full) {
         if (m->desc.fw_ver[0]) { pex_jw_str(w, "fw_ver", m->desc.fw_ver); }
         if (m->desc.hw_ver[0]) { pex_jw_str(w, "hw_ver", m->desc.hw_ver); }
@@ -4393,8 +4561,12 @@ static void um_shutdown(void) {
     meter_log_finalize_all(&s_um.logger);
     meter_log_flush_all(&s_um.logger);
     meter_log_deinit(&s_um.logger);
-    if (s_um.ui_registered && pex_avail(pex_ui_unregister)) {
-        pex_ui_unregister(UM_UI_ID);
+    um_dev_ui_unregister_all();
+    if (s_um.hub_ui_id[0]) {
+        if (pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_unregister)) {
+            (void)pex_ui_unregister(s_um.hub_ui_id);
+        }
+        s_um.hub_ui_id[0] = '\0';
         s_um.ui_registered = 0u;
     }
 }
@@ -4429,8 +4601,17 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         cfg_load_file();
         s_um.running = 1u;
 
-        if (pex_avail(pex_ui_register)) {
-            if (pex_ui_register(UM_UI_ID, UM_UI_TITLE, UM_UI_ENTRY) == PEX_OK) {
+        if (pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_register)) {
+            const char *hub_id    = UM_UI_ID;
+            const char *hub_title = UM_UI_TITLE;
+            const char *hub_entry = UM_UI_ENTRY;
+            if (um_ui_file_exists(UM_UI_ADV_ENTRY)) {
+                hub_id    = UM_UI_ADV_ID;
+                hub_title = UM_UI_ADV_TITLE;
+                hub_entry = UM_UI_ADV_ENTRY;
+            }
+            if (pex_ui_register(hub_id, hub_title, hub_entry) == PEX_OK) {
+                cpy_str(s_um.hub_ui_id, sizeof(s_um.hub_ui_id), hub_id);
                 s_um.ui_registered = 1u;
             }
         }

@@ -17,6 +17,8 @@
 #include "lwip/netif.h"
 #include "lwip/stats.h"
 #include "fs/fs.h"
+#include "fs/fs_untar.h"
+#include "fs/fs_watch.h"
 #include "mem/psram.h"
 #include "net/ws.h"
 #include "net/ws_link.h"
@@ -74,6 +76,14 @@ static uint8_t file_chunk[FILE_CHUNK];
 static uint8_t tar_buf[FILE_CHUNK];
 static size_t tar_buf_len, tar_buf_pos;
 
+/* Single in-flight streaming tar upload (POST/PUT /api/fs/tar) so we do not
+ * bloat every http_conn_t slot with a 750-byte parser state machine. */
+static fs_untar_t s_untar;
+static bool s_untar_busy;
+static bool s_untar_file_open;
+static char s_untar_cur_path[FS_PATH_MAX + 1];
+static int s_untar_fs_err;
+
 typedef struct {
     struct tcp_pcb *pcb;
     /* HTTP request buffers (hdr + post_body) and WebSocket frame parser (ws)
@@ -95,6 +105,7 @@ typedef struct {
     size_t content_len;
     size_t body_got;
     bool taking_fs_body;
+    bool taking_fs_tar;
     bool taking_post_body;
     bool sending_file;
     bool sending_tar;       /* streaming a folder as tar (fs_tar_*) */
@@ -271,6 +282,11 @@ static void conn_cleanup(http_conn_t *c) {
             fs_delete(c->fs_name);
         }
     }
+    if (c->taking_fs_tar) {
+        c->taking_fs_tar = false;
+        fs_untar_abort(&s_untar);
+        s_untar_busy = false;
+    }
     if (c->taking_psram_cache) {
         psram_cache_abort(c->psram_h);
         c->taking_psram_cache = false;
@@ -367,7 +383,7 @@ static bool psram_qparam(const char *path, const char *key, char *out, size_t ca
 
 static bool conn_held(const http_conn_t *c) {
     return c->sending_file || c->sending_tar || c->sending_remove || c->closing || c->pending_file || c->is_ws
-           || c->taking_fs_body || c->taking_post_body || c->taking_psram_cache
+           || c->taking_fs_body || c->taking_fs_tar || c->taking_post_body || c->taking_psram_cache
 #if CONFIG_SD
            || c->sd_on || c->sd_wait
 #endif
@@ -456,6 +472,79 @@ static bool path_is_staged(const char *name) {
 static bool path_reserved(const char *name) {
     (void)name;
     return false;
+}
+
+static int untar_begin_cb(void *ctx, const char *path, uint32_t size) {
+    (void)ctx;
+    bool is_cfg = strcmp(path, "cfg") == 0 ||
+                  strncmp(path, CFG_PREFIX, sizeof(CFG_PREFIX) - 1) == 0;
+    bool is_staged = strcmp(path, "staged") == 0 || path_is_staged(path);
+    if (!fs_valid_path(path) || path_reserved(path) || is_cfg || is_staged) {
+        fs_untar_set_err(&s_untar, "forbidden path");
+        return -1;
+    }
+    if (size > FS_FILE_MAX) {
+        fs_untar_set_err(&s_untar, "file too large");
+        return -1;
+    }
+    int werr = fs_begin_write(path);
+    if (werr < 0 && fs_stat(path, NULL)) {
+        /* Replacing an existing file on a tight LittleFS volume: delete old copy
+         * first so its blocks are reclaimed, then retry once. */
+        (void)fs_delete(path);
+        werr = fs_begin_write(path);
+    }
+    if (werr < 0) {
+        s_untar_fs_err = werr;
+        fs_untar_set_err(&s_untar, werr == FS_ERR_NOSPC ? "no space" : "fs open failed");
+        return werr;
+    }
+    s_untar_file_open = true;
+    snprintf(s_untar_cur_path, sizeof(s_untar_cur_path), "%s", path);
+    return 0;
+}
+
+static int untar_write_cb(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx;
+    int w = fs_write(data, len);
+    if (w < 0) {
+        s_untar_fs_err = w;
+        fs_untar_set_err(&s_untar, w == FS_ERR_NOSPC ? "no space" : "write failed");
+        return w;
+    }
+    return 0;
+}
+
+static int untar_end_cb(void *ctx, const char *path, bool ok) {
+    (void)ctx;
+    (void)path;
+    if (!ok) {
+        if (s_untar_file_open) {
+            fs_abort_write();
+            s_untar_file_open = false;
+        }
+        if (s_untar_cur_path[0]) {
+            (void)fs_delete(s_untar_cur_path);
+            s_untar_cur_path[0] = 0;
+        }
+        return 0;
+    }
+    int err = fs_end_write();
+    s_untar_file_open = false;
+    if (err < 0) {
+        s_untar_fs_err = err;
+        if (s_untar_cur_path[0]) {
+            (void)fs_delete(s_untar_cur_path);
+            s_untar_cur_path[0] = 0;
+        }
+        fs_untar_set_err(&s_untar, err == FS_ERR_NOSPC ? "no space" : "close failed");
+        return err;
+    }
+    s_untar_cur_path[0] = 0;
+    /* Flush fs_watch immediately so multi-file tar uploads (>8 files) never drop
+     * fs.changed / js/pexui/* hot-reload notices from the 8-slot ring queue. */
+    fs_watch_poll();
+    return 0;
 }
 
 static bool fs_api_name(const char *path, char *out, size_t cap) {
@@ -2617,6 +2706,31 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             c->psram_h = (int8_t)h;
             snprintf(c->psram_name, sizeof(c->psram_name), "%s", cname);
             c->body_got = 0;
+        } else if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) &&
+                   path_is(path, "/api/fs/tar")) {
+            if (c->content_len == 0) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 400, "application/json", "{\"ok\":false,\"error\":\"empty body\"}");
+            }
+            bool fs_busy = s_untar_busy;
+            for (int i = 0; i < HTTP_CONNS && !fs_busy; i++) {
+                if (conns[i].pcb && conns[i].taking_fs_body) {
+                    fs_busy = true;
+                }
+            }
+            if (fs_busy) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 409, "application/json", "{\"ok\":false,\"error\":\"fs write busy\"}");
+            }
+            s_untar_busy = true;
+            s_untar_file_open = false;
+            s_untar_cur_path[0] = 0;
+            s_untar_fs_err = 0;
+            fs_untar_init(&s_untar, untar_begin_cb, untar_write_cb, untar_end_cb, NULL);
+            c->taking_fs_tar = true;
+            c->body_got = 0;
         } else {
         bool want_fs_put = strcmp(method, "PUT") == 0 && strncmp(path, "/api/fs/", 8) == 0;
         bool want_post_body = c->content_len > 0 && !want_fs_put &&
@@ -2646,6 +2760,11 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
                 pbuf_free(p);
                 conn_drop(tpcb);
                 return http_reply(tpcb, 413, "application/json", "{\"ok\":false,\"error\":\"file too large\"}");
+            }
+            if (s_untar_busy) {
+                pbuf_free(p);
+                conn_drop(tpcb);
+                return http_reply(tpcb, 409, "application/json", "{\"ok\":false,\"error\":\"fs write busy\"}");
             }
             int werr = fs_begin_write(c->fs_name);
             if (werr < 0) {
@@ -2881,6 +3000,66 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             } else {
                 snprintf(json_buf, sizeof(json_buf), "{\"ok\":true,\"name\":\"%s\"}", esc);
             }
+            return http_reply(tpcb, 200, "application/json", json_buf);
+        }
+        return ERR_OK;
+    }
+
+    if (c->taking_fs_tar) {
+        while (offset < p->tot_len && c->body_got < c->content_len) {
+            size_t room = c->content_len - c->body_got;
+            if (room > sizeof(file_chunk)) {
+                room = sizeof(file_chunk);
+            }
+            uint16_t chunk = pbuf_copy_partial(p, file_chunk, (uint16_t)room, (uint16_t)offset);
+            if (!chunk) {
+                break;
+            }
+            if (fs_untar_feed(&s_untar, file_chunk, chunk) < 0) {
+                int fserr = s_untar_fs_err;
+                char emsg[64];
+                snprintf(emsg, sizeof(emsg), "%s", s_untar.err[0] ? s_untar.err : "tar error");
+                pbuf_free(p);
+                c->taking_fs_tar = false;
+                fs_untar_abort(&s_untar);
+                s_untar_busy = false;
+                conn_drop(tpcb);
+                int code = (fserr == FS_ERR_NOSPC) ? 507 :
+                           (fserr == FS_ERR_BUSY) ? 409 :
+                           (fserr < 0) ? 500 : 400;
+                char esc[140];
+                api_json_escape(esc, sizeof esc, emsg);
+                snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"%s\"}", esc);
+                return http_reply(tpcb, code, "application/json", json_buf);
+            }
+            c->body_got += chunk;
+            offset += chunk;
+        }
+        pbuf_free(p);
+        if (c->body_got >= c->content_len) {
+            int frc = fs_untar_finish(&s_untar);
+            uint32_t files = s_untar.files_written;
+            uint32_t bytes = s_untar.bytes_written;
+            int fserr = s_untar_fs_err;
+            char emsg[64];
+            snprintf(emsg, sizeof(emsg), "%s", s_untar.err[0] ? s_untar.err : "truncated tar");
+            c->taking_fs_tar = false;
+            if (frc < 0) {
+                fs_untar_abort(&s_untar);
+            }
+            s_untar_busy = false;
+            conn_drop(tpcb);
+            if (frc < 0) {
+                int code = (fserr == FS_ERR_NOSPC) ? 507 :
+                           (fserr == FS_ERR_BUSY) ? 409 :
+                           (fserr < 0) ? 500 : 400;
+                char esc[140];
+                api_json_escape(esc, sizeof esc, emsg);
+                snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"%s\"}", esc);
+                return http_reply(tpcb, code, "application/json", json_buf);
+            }
+            snprintf(json_buf, sizeof json_buf, "{\"ok\":true,\"files\":%u,\"bytes\":%u}",
+                     (unsigned)files, (unsigned)bytes);
             return http_reply(tpcb, 200, "application/json", json_buf);
         }
         return ERR_OK;

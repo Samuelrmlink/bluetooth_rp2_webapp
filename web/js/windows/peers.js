@@ -16,7 +16,8 @@ import { DeviceStore } from '../gattdb.js';
 import { GattLog } from '../gattlog.js';
 import { DeviceHost } from '../devices/host.js';
 import { SmpClient, WsSmpAdapter } from '../smp.js';
-import { createWsFsBackend, createSmpFsBackend, getTargetHost, isBleFs } from '../fs.js';
+import { createWsFsBackend, createSmpFsBackend, getTargetHost, isBleFs, mimeForPath } from '../fs.js';
+import { isGz, isGzipBytes, gunzipBytes } from '../gz.js';
 import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from '../board_import.js';
 import { loadExtensions, unloadExtensions } from '../extensions.js';
 import { startUiHost, compareVersions } from '../uihost.js';
@@ -49,6 +50,18 @@ function waitOpen(ws, ms = 4000) {
     const timer = setTimeout(() => { off(); reject(new Error('timed out')); }, ms);
     const off = ws.on('_open', () => { clearTimeout(timer); off(); resolve(); });
   });
+}
+
+function usePeerBridge(app) {
+  return !!(
+    isBleFs()
+    || app?.bleLink?.connected
+    || app?.serialLink?.connected
+    || app?.ws?.transport === 'ble'
+    || app?.ws?.transport === 'serial'
+    || app?.hostedMode
+    || getTargetHost()
+  );
 }
 
 // The app object a remote window sees. devices and the GATT log are that
@@ -85,7 +98,17 @@ class PeerApp {
   boardAssetUrl(path, opts = {}) {
     return boardAssetUrl(path, {
       ...opts,
-      readBlobFn: opts.readBlobFn || ((p) => this._s.peerFs.readBlob(p)),
+      readBlobFn: opts.readBlobFn || ((p) => this._s.readPeerBlobFast(p)),
+      cacheScope: opts.cacheScope ?? `peer:${this._s.name}`,
+      forceBoardFetch: opts.forceBoardFetch ?? true,
+    });
+  }
+
+  importBoardModule(entry, opts = {}) {
+    const doImport = this._s.host?._importBoardModule || importBoardModule;
+    return doImport(entry, {
+      ...opts,
+      readTextFn: opts.readTextFn || ((p) => this._s.readPeerTextFast(p)),
       cacheScope: opts.cacheScope ?? `peer:${this._s.name}`,
       forceBoardFetch: opts.forceBoardFetch ?? true,
     });
@@ -198,9 +221,11 @@ class PeerApp {
 }
 
 class PeerSession {
-  constructor(app, name) {
+  constructor(app, name, host = null) {
     this.app = app;
     this.name = name;
+    this.host = host;
+    this._httpProxyUnsupported = false;
     this.scope = scopeOf(name);
     this.info = null;
     this.toolIds = [];
@@ -246,6 +271,77 @@ class PeerSession {
 
   bindRowIds(ids) {
     this._rowIds = ids;
+  }
+
+  _canUseHttpProxy() {
+    if (this._httpProxyUnsupported || this.host?._httpProxyUnsupported) return false;
+    if (usePeerBridge(this.app)) return false;
+    if (typeof fetch !== 'function') return false;
+    if (typeof location === 'undefined' || !location?.protocol) return false;
+    return location.protocol === 'http:' || location.protocol === 'https:';
+  }
+
+  async _fetchPeerHttpBytes(path) {
+    if (!this._canUseHttpProxy()) return null;
+    const cleanPath = String(path || '').replace(/^\/+/, '');
+    if (!cleanPath || cleanPath.includes('..')) return null;
+    const base = `/api/peer/${encodeURIComponent(this.name)}/api/fs/`;
+    const tryOne = async (rel) => {
+      const res = await fetch(`${base}${rel}`, { cache: 'no-store' });
+      if (res.status === 405 || res.status === 501) {
+        this._httpProxyUnsupported = true;
+        if (this.host) this.host._httpProxyUnsupported = true;
+        return { ok: false, status: res.status, unsupported: true };
+      }
+      if (res.status === 200) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        return { ok: true, status: 200, bytes, path: rel };
+      }
+      return { ok: false, status: res.status };
+    };
+    try {
+      let r = await tryOne(cleanPath);
+      if (!r.ok && r.status === 503) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        r = await tryOne(cleanPath);
+      }
+      if (!r.ok && !r.unsupported && r.status === 404 && !isGz(cleanPath)) {
+        r = await tryOne(`${cleanPath}.gz`);
+        if (!r.ok && r.status === 503) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          r = await tryOne(`${cleanPath}.gz`);
+        }
+      }
+      if (!r.ok) return null;
+      let bytes = r.bytes;
+      let decompressed = false;
+      if (!isGz(cleanPath) && isGzipBytes(bytes)) {
+        try {
+          bytes = await gunzipBytes(bytes);
+          decompressed = true;
+        } catch { /* fall back to raw bytes */ }
+      }
+      return { ok: true, bytes, decompressed, path: cleanPath };
+    } catch {
+      return null;
+    }
+  }
+
+  async readPeerTextFast(path) {
+    const http = await this._fetchPeerHttpBytes(path);
+    if (http?.ok) {
+      return { ok: true, text: new TextDecoder().decode(http.bytes) };
+    }
+    return this.peerFs.readText(path);
+  }
+
+  async readPeerBlobFast(path) {
+    const http = await this._fetchPeerHttpBytes(path);
+    if (http?.ok) {
+      const cleanPath = String(path || '').replace(/^\/+/, '');
+      return { ok: true, blob: new Blob([http.bytes], { type: mimeForPath(cleanPath) }) };
+    }
+    return this.peerFs.readBlob(path);
   }
 
   trackExtraId(id) {
@@ -323,6 +419,7 @@ export class PeerHost {
     this._flight = false;
     this._learning = false;
     this._enabled = true;
+    this._httpProxyUnsupported = false;
     this._installBridge();
     app.ws.on('_open', () => {
       this._enabled = true;
@@ -333,15 +430,7 @@ export class PeerHost {
   }
 
   _usePeerBridge() {
-    return !!(
-      isBleFs()
-      || this.app.bleLink?.connected
-      || this.app.serialLink?.connected
-      || this.app.ws?.transport === 'ble'
-      || this.app.ws?.transport === 'serial'
-      || this.app.hostedMode
-      || getTargetHost()
-    );
+    return usePeerBridge(this.app);
   }
 
   _installBridge() {
@@ -466,7 +555,7 @@ export class PeerHost {
     }
     for (const name of Object.keys(kept)) {
       if (this.peers.has(name)) continue;
-      const session = new PeerSession(this.app, name);
+      const session = new PeerSession(this.app, name, this);
       const row = {
         ids: [],
         session,
@@ -559,13 +648,7 @@ export class PeerHost {
       this._addRoles(name, row, peerRoles(row.info));
 
       const cacheScope = `peer:${name}`;
-      const doImport = this._importBoardModule || importBoardModule;
-      const peerImport = (entry, rev) => doImport(entry, {
-        readTextFn: (p) => row.session.peerFs.readText(p),
-        cacheScope,
-        forceBoardFetch: true,
-        rev,
-      });
+      const peerImport = (entry, rev) => row.session.facade.importBoardModule(entry, { rev });
 
       if (!row.session.uiHost) {
         row.session.uiHost = startUiHost(row.session.facade, {

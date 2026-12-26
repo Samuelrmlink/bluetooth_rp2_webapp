@@ -99,9 +99,11 @@ test('board_import handles zero-whitespace static imports, exports, dynamic impo
         'js/windows/editor.js': 'blob:pack-feature-editor',
       },
     };
+    const fetched = [];
     const u = await loadBoardModuleBlob('js/pexui/usb_meter/index.js', {
       pack: fakePack,
       readTextFn: async (p) => {
+        fetched.push(p);
         if (p === 'js/pexui/usb_meter/index.js') {
           return {
             ok: true,
@@ -117,7 +119,8 @@ test('board_import handles zero-whitespace static imports, exports, dynamic impo
     const text = await blobs.get(u).text();
     assert.ok(text.includes('from"blob:pack-cellmenu"'));
     assert.ok(text.includes('from"blob:pack-feature-editor"'));
-    assert.ok(text.includes('import("blob:imp-1")'));
+    assert.deepEqual(fetched, ['js/pexui/usb_meter/index.js']);
+    assert.match(text, /globalThis\.__btgwBoardDynImport\([^)]*"js\/pexui\/usb_meter\/sqlite\.js"\)/);
   } finally {
     clearBoardModuleCache();
     URL.createObjectURL = origCreate;

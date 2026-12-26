@@ -142,6 +142,7 @@ add_executable(btgw
     src/fs/fs.c
     src/fs/fs_batch.c
     src/fs/fs_job.c
+    src/fs/fs_untar.c
     src/fs/fs_watch.c
     src/fs/fs_ops.c
     src/mem/psram.c

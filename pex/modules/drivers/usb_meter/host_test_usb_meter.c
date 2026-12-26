@@ -40,12 +40,27 @@
 #define PEX_FS_READ      0
 #define PEX_FS_WRITE     1
 #define PEX_FS_APPEND    2
+#define PEX_GROUP_FS     10u
+#define PEX_GROUP_UI     17u
 #define PEX_WEAK_IMPORT(sym)
 #define PEX_META_STR(k, v)
 #define PEX_EXPORT(fn)
 #define PEX_PTR_TABLE
 static int m_psram_enabled = 0;
-#define pex_avail(sym)   (m_psram_enabled)
+static int m_fs_enabled = 1;
+static int m_ui_enabled = 1;
+static uint32_t pex_has(uint32_t group) {
+    if (group == PEX_GROUP_FS) { return m_fs_enabled ? 0x00010000u : 0u; }
+    if (group == PEX_GROUP_UI) { return m_ui_enabled ? 0x00010000u : 0u; }
+    return 0x00010000u;
+}
+static int mock_pex_avail(const char *sym) {
+    if (strncmp(sym, "pex_psram_", 10) == 0) { return m_psram_enabled; }
+    if (strncmp(sym, "pex_fs_", 7) == 0)     { return m_fs_enabled; }
+    if (strncmp(sym, "pex_ui_", 7) == 0)     { return m_ui_enabled; }
+    return 1;
+}
+#define pex_avail(sym)   mock_pex_avail(#sym)
 
 typedef struct pex_mod pex_mod_t;
 typedef struct pex_host { uint32_t size; } pex_host_t;
@@ -189,6 +204,52 @@ static char   m_cfg_file[512];
 static size_t m_cfg_len = 0;
 static int    m_sd_present = 0;
 
+/* Mock LFS read-only files (e.g. lfs:/js/pexui/...) & PEX UI registry */
+#define MOCK_MAX_LFS_FILES 12
+static char m_lfs_files[MOCK_MAX_LFS_FILES][96];
+static int  m_lfs_n = 0;
+
+static void mock_lfs_reset(void) {
+    m_lfs_n = 0;
+    memset(m_lfs_files, 0, sizeof(m_lfs_files));
+}
+
+static void mock_lfs_add(const char *path) {
+    if (m_lfs_n < MOCK_MAX_LFS_FILES) {
+        snprintf(m_lfs_files[m_lfs_n++], sizeof(m_lfs_files[0]), "%s", path);
+    }
+}
+
+#define MOCK_MAX_UI_REGS 8
+typedef struct {
+    int  used;
+    char id[32];
+    char title[49];
+    char entry[64];
+} mock_ui_reg_t;
+static mock_ui_reg_t m_ui_regs[MOCK_MAX_UI_REGS];
+static int m_ui_reg_calls = 0;
+static int m_ui_unreg_calls = 0;
+
+static void mock_ui_reset(void) {
+    memset(m_ui_regs, 0, sizeof(m_ui_regs));
+    m_ui_reg_calls = 0;
+    m_ui_unreg_calls = 0;
+}
+
+static const mock_ui_reg_t *mock_ui_find(const char *id) {
+    for (int i = 0; i < MOCK_MAX_UI_REGS; i++) {
+        if (m_ui_regs[i].used && strcmp(m_ui_regs[i].id, id) == 0) { return &m_ui_regs[i]; }
+    }
+    return NULL;
+}
+
+static int mock_ui_count(void) {
+    int c = 0;
+    for (int i = 0; i < MOCK_MAX_UI_REGS; i++) { if (m_ui_regs[i].used) c++; }
+    return c;
+}
+
 #define MOCK_MAX_VFILES 24
 typedef struct {
     int       used;
@@ -320,8 +381,38 @@ static int pex_bus_call(const char *op, const char *p, char *r, size_t c) { (voi
 static int pex_bus_mod_launch(const char *n, const char *a) { (void)n; (void)a; return PEX_OK; }
 static int pex_bus_mod_stop(const char *n, int f) { (void)n; (void)f; return PEX_OK; }
 static int pex_bus_mod_state(const char *n, char *o, size_t c) { (void)n; snprintf(o, c, "running"); return PEX_OK; }
-static int pex_ui_register(const char *id, const char *t, const char *e) { (void)id; (void)t; (void)e; return PEX_OK; }
-static int pex_ui_unregister(const char *id) { (void)id; return PEX_OK; }
+static int pex_ui_register(const char *id, const char *t, const char *e) {
+    m_ui_reg_calls++;
+    if (!id || !id[0] || !t || !t[0] || !e || !e[0]) { return PEX_EINVAL; }
+    for (int i = 0; i < MOCK_MAX_UI_REGS; i++) {
+        if (m_ui_regs[i].used && strcmp(m_ui_regs[i].id, id) == 0) {
+            snprintf(m_ui_regs[i].title, sizeof(m_ui_regs[i].title), "%s", t);
+            snprintf(m_ui_regs[i].entry, sizeof(m_ui_regs[i].entry), "%s", e);
+            return PEX_OK;
+        }
+    }
+    for (int i = 0; i < MOCK_MAX_UI_REGS; i++) {
+        if (!m_ui_regs[i].used) {
+            m_ui_regs[i].used = 1;
+            snprintf(m_ui_regs[i].id, sizeof(m_ui_regs[i].id), "%s", id);
+            snprintf(m_ui_regs[i].title, sizeof(m_ui_regs[i].title), "%s", t);
+            snprintf(m_ui_regs[i].entry, sizeof(m_ui_regs[i].entry), "%s", e);
+            return PEX_OK;
+        }
+    }
+    return PEX_ENOMEM;
+}
+static int pex_ui_unregister(const char *id) {
+    m_ui_unreg_calls++;
+    if (!id || !id[0]) { return PEX_EINVAL; }
+    for (int i = 0; i < MOCK_MAX_UI_REGS; i++) {
+        if (m_ui_regs[i].used && strcmp(m_ui_regs[i].id, id) == 0) {
+            m_ui_regs[i].used = 0;
+            return PEX_OK;
+        }
+    }
+    return PEX_OK;
+}
 
 static int pex_fs_media(pex_fs_media_t *m) {
     memset(m, 0, sizeof(*m));
@@ -341,6 +432,19 @@ static int pex_fs_open(const char *p, int mode, pex_fs_cb cb, void *a) {
             }
         }
         return PEX_ENOMEM;
+    }
+    if (mode == PEX_FS_READ) {
+        for (int k = 0; k < m_lfs_n; k++) {
+            if (strcmp(p, m_lfs_files[k]) == 0) {
+                for (int i = 0; i < 8; i++) {
+                    if (!m_fds[i].used) {
+                        m_fds[i].used = 1; m_fds[i].is_cfg = 0; m_fds[i].is_sd = 0; m_fds[i].pos = 0;
+                        return i;
+                    }
+                }
+                return PEX_ENOMEM;
+            }
+        }
     }
     if (strncmp(p, "sd:/", 4) == 0 && m_sd_present) {
         mock_vfile_t *vf = mock_vf_find(p, mode != PEX_FS_READ);
@@ -1396,6 +1500,126 @@ static void test_desc_order_psram_raw_and_fmt4_fold_stride(void) {
     mock_sd_reset();
 }
 
+static void test_dynamic_pex_ui_and_adv_hub(void) {
+    m_now_ms = 90000u;
+    m_cfg_len = 0u; m_cfg_file[0] = '\0';
+    m_sd_present = 0;
+    m_fs_enabled = 1;
+    m_ui_enabled = 1;
+    mock_sd_reset();
+    mock_lfs_reset();
+    mock_ui_reset();
+
+    /* 1. Without usb_meter_adv/index.js(.gz), falls back to legacy usb_meter hub UI */
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+    CHECK(mock_ui_count() == 1, "fallback registers 1 hub UI");
+    const mock_ui_reg_t *hub = mock_ui_find("usb_meter");
+    CHECK(hub != NULL && strcmp(hub->title, "USB Meters") == 0 &&
+          strcmp(hub->entry, "js/pexui/usb_meter/index.js") == 0,
+          "fallback hub UI matches legacy UM_UI_*");
+    CHECK(mock_open_fd_count() == 0, "no leaked fds after hub file probe");
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    CHECK(mock_ui_count() == 0, "PEX_APP_STOP unregisters fallback hub UI");
+
+    /* 2. With usb_meter_adv/index.js.gz present, registers lightweight usb_meter_adv hub */
+    mock_lfs_reset();
+    mock_ui_reset();
+    mock_lfs_add("lfs:/js/pexui/usb_meter_adv/index.js.gz");
+    mock_lfs_add("lfs:/js/pexui/usb_meter_km003c/index.js.gz");
+    mock_lfs_add("lfs:/js/pexui/usb_meter_km001/index.js");
+    mock_lfs_add("lfs:/js/pexui/usb_meter_fnirsi_fnb58/index.js.gz");
+
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+    CHECK(mock_ui_count() == 1, "adv hub registers 1 UI on start");
+    hub = mock_ui_find("usb_meter_adv");
+    CHECK(hub != NULL && strcmp(hub->title, "USB Meters (Advanced)") == 0 &&
+          strcmp(hub->entry, "js/pexui/usb_meter_adv/index.js") == 0,
+          "adv hub UI registered via .gz detection");
+    CHECK(mock_ui_find("usb_meter") == NULL, "legacy hub UI not registered when adv exists");
+
+    /* 3. Attach first KM003C -> registers usb_meter_km003c and exposes pex_ui in status */
+    fake_drv_t d1, d2, d3, d4;
+    memset(&d1, 0, sizeof(d1)); memset(&d2, 0, sizeof(d2));
+    memset(&d3, 0, sizeof(d3)); memset(&d4, 0, sizeof(d4));
+    const meter_coord_vtable_t *vt = meter_coord_api();
+    meter_desc_t km1 = make_desc("KM3_01", 0u);
+    int id1 = vt->dev_register(&km1, fake_drv_ctrl, &d1);
+    CHECK(id1 > 0, "first KM003C registered");
+    const mock_ui_reg_t *km_ui = mock_ui_find("usb_meter_km003c");
+    CHECK(km_ui != NULL && strcmp(km_ui->title, "KM003C") == 0 &&
+          strcmp(km_ui->entry, "js/pexui/usb_meter_km003c/index.js") == 0,
+          "KM003C per-driver UI registered via .js.gz");
+
+    char reply[2048];
+    int rc = m_op_status(NULL, "{}", reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"pex_ui\":\"usb_meter_km003c\"") != NULL,
+          "usb_meter.status includes pex_ui on meter object");
+
+    /* 4. Attach second KM003C -> does NOT call pex_ui_register again */
+    int reg_calls_before = m_ui_reg_calls;
+    meter_desc_t km2 = make_desc("KM3_02", 0u);
+    km2.usb_handle = 0x0102u;
+    int id2 = vt->dev_register(&km2, fake_drv_ctrl, &d2);
+    CHECK(id2 > 0 && m_ui_reg_calls == reg_calls_before,
+          "second KM003C does not duplicate pex_ui_register");
+
+    /* 5. Detach first KM003C -> UI stays registered while second KM003C is active */
+    vt->dev_unregister((uint32_t)id1, METER_DETACH_UNPLUG);
+    CHECK(mock_ui_find("usb_meter_km003c") != NULL,
+          "KM003C UI stays registered while another KM003C remains");
+
+    /* 6. Detach second KM003C -> UI unregisters */
+    vt->dev_unregister((uint32_t)id2, METER_DETACH_UNPLUG);
+    CHECK(mock_ui_find("usb_meter_km003c") == NULL,
+          "KM003C UI unregistered when last KM003C detaches");
+
+    /* 7. Attach KM001 (uncompressed .js) + generic driver + driver without UI file */
+    meter_desc_t m_km001 = make_desc("KM1_01", 0u);
+    snprintf(m_km001.driver_name, sizeof(m_km001.driver_name), "km001");
+    snprintf(m_km001.model, sizeof(m_km001.model), "KM001C");
+    int id3 = vt->dev_register(&m_km001, fake_drv_ctrl, &d3);
+    CHECK(id3 > 0, "KM001 registered");
+    const mock_ui_reg_t *km001_ui = mock_ui_find("usb_meter_km001");
+    CHECK(km001_ui != NULL && strcmp(km001_ui->title, "KM001") == 0 &&
+          strcmp(km001_ui->entry, "js/pexui/usb_meter_km001/index.js") == 0,
+          "KM001 per-driver UI registered via uncompressed .js");
+
+    meter_desc_t m_gen = make_desc("FNB_01", 0u);
+    snprintf(m_gen.driver_name, sizeof(m_gen.driver_name), "fnirsi_fnb58");
+    snprintf(m_gen.model, sizeof(m_gen.model), "FNB58");
+    int id4 = vt->dev_register(&m_gen, fake_drv_ctrl, &d4);
+    CHECK(id4 > 0, "generic driver meter registered");
+    const mock_ui_reg_t *gen_ui = mock_ui_find("usb_meter_fnirsi_fnb58");
+    CHECK(gen_ui != NULL && strcmp(gen_ui->title, "USB Meter (fnirsi_fnb58)") == 0 &&
+          strcmp(gen_ui->entry, "js/pexui/usb_meter_fnirsi_fnb58/index.js") == 0,
+          "generic alphanumeric/underscore driver UI spec works");
+
+    /* Driver with missing UI file does not register and omits pex_ui */
+    meter_desc_t m_nofile = make_desc("NOUI_1", 0u);
+    snprintf(m_nofile.driver_name, sizeof(m_nofile.driver_name), "other_drv");
+    int id5 = vt->dev_register(&m_nofile, fake_drv_ctrl, &d1);
+    CHECK(id5 > 0 && mock_ui_find("usb_meter_other_drv") == NULL,
+          "missing UI file skips pex_ui_register");
+
+    /* Invalid driver name rejected by um_driver_ui_spec */
+    char tid[32], ttitle[49], tentry[64];
+    CHECK(um_driver_ui_spec("../bad", tid, sizeof(tid), ttitle, sizeof(ttitle), tentry, sizeof(tentry)) == 0,
+          "invalid driver name with path traversal rejected");
+    CHECK(um_driver_ui_spec("", tid, sizeof(tid), ttitle, sizeof(ttitle), tentry, sizeof(tentry)) == 0,
+          "empty driver name rejected");
+
+    /* 8. PEX_APP_STOP / PEX_DEINIT unregisters ALL tracked device UIs AND hub UI */
+    CHECK(mock_ui_count() == 3, "3 UIs active before stop (adv hub + km001 + fnirsi_fnb58)");
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    CHECK(mock_ui_count() == 0, "PEX_APP_STOP unregisters all device UIs and adv hub UI");
+    CHECK(mock_open_fd_count() == 0, "zero leaked fds after full dynamic UI lifecycle");
+
+    mock_lfs_reset();
+    mock_ui_reset();
+}
+
 int main(void) {
     test_auto_log_auto_starts_and_respects_manual_stop();
     test_default_sps_persist_and_roster_dirty_and_on_alias();
@@ -1405,6 +1629,7 @@ int main(void) {
     test_supersede_fmt2_and_raw_ram_tail_seam();
     test_1000sps_concurrent_query_zero_drop();
     test_desc_order_psram_raw_and_fmt4_fold_stride();
+    test_dynamic_pex_ui_and_adv_hub();
     printf("usb_meter host tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

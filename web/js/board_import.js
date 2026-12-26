@@ -14,6 +14,26 @@ import { isGz, isGzipBytes, gunzipBytes } from './gz.js';
 
 const blobCache = new Map();       // [cacheScope:]normalized board path -> blob: URL
 const assetBlobCache = new Map();  // [cacheScope:]normalized board path -> blob: URL
+const dynImportContexts = new Map(); // opaque token -> { entryPath, cacheScope, opts, loaded }
+let dynImportSeq = 0;
+
+function ensureDynImportHelper() {
+  if (typeof globalThis.__btgwBoardDynImport !== 'function') {
+    globalThis.__btgwBoardDynImport = (token, resolvedPath) => {
+      const ctx = dynImportContexts.get(token);
+      if (!ctx) {
+        return Promise.reject(new Error(`board dynamic import context expired: ${resolvedPath}`));
+      }
+      if (ctx.loaded.has(resolvedPath)) return ctx.loaded.get(resolvedPath);
+      const p = importBoardModule(resolvedPath, ctx.opts).catch((err) => {
+        if (ctx.loaded.get(resolvedPath) === p) ctx.loaded.delete(resolvedPath);
+        throw err;
+      });
+      ctx.loaded.set(resolvedPath, p);
+      return p;
+    };
+  }
+}
 
 function cacheKey(norm, cacheScope = '') {
   return cacheScope ? `${cacheScope}:${norm}` : norm;
@@ -56,7 +76,7 @@ function resolveHostedCoreSpec(resolvedPath, pack = globalThis.btgwPack) {
   return new URL(resolvedPath, pageBaseUrl()).href;
 }
 
-// Rewrite ES module import/export specifiers using an async resolver(spec) -> newSpec.
+// Rewrite ES module import/export specifiers using an async resolver(spec, info) -> newSpec | { replace }.
 export async function rewriteModuleSpecifiers(source, resolveSpec) {
   // Matches (including minified esbuild output with zero whitespace):
   //   import{a as b}from"spec" / import*as ns from"spec" / import def,{a}from"spec"
@@ -64,18 +84,38 @@ export async function rewriteModuleSpecifiers(source, resolveSpec) {
   //   export{x}from"spec" / export*from"spec" / export*as ns from"spec"
   //   import("spec")
   const RE = /((?<![.\w$])import(?:\s*\{[^'"();]*\}\s*\bfrom\s*|\s*\*\s*as\s+[\w$]+\s+\bfrom\s*|\s+[\w$]+(?:\s*,\s*(?:\{[^'"();]*\}\s*|\*\s*as\s+[\w$]+\s+)|\s+)\bfrom\s*|\s*\(\s*|\s*)|(?<![.\w$])export(?:\s*\{[^'"();]*\}|\s*\*(?:\s*as\s+[\w$]+)?)\s*\bfrom\s*)(['"])([^'"]+)\2/g;
+  const DYN_PREFIX_RE = /^import\s*\(\s*$/;
   const matches = [];
   let m;
   while ((m = RE.exec(source)) !== null) {
-    matches.push({ start: m.index, len: m[0].length, prefix: m[1], quote: m[2], spec: m[3] });
+    const dynamic = DYN_PREFIX_RE.test(m[1]);
+    let close = '';
+    if (dynamic) {
+      const cm = /^\s*\)/.exec(source.slice(m.index + m[0].length));
+      if (cm) close = cm[0];
+    }
+    matches.push({
+      start: m.index,
+      len: m[0].length + close.length,
+      prefix: m[1],
+      quote: m[2],
+      spec: m[3],
+      close,
+      dynamic,
+    });
   }
   if (!matches.length) return source;
   let out = '';
   let cur = 0;
   for (const hit of matches) {
     out += source.slice(cur, hit.start);
-    const nextSpec = await resolveSpec(hit.spec);
-    out += `${hit.prefix}${hit.quote}${nextSpec}${hit.quote}`;
+    const next = await resolveSpec(hit.spec, { dynamic: hit.dynamic, hasClose: !!hit.close });
+    if (next && typeof next === 'object' && typeof next.replace === 'string' && (!hit.dynamic || hit.close)) {
+      out += next.replace;
+    } else {
+      const nextSpec = (next && typeof next === 'object' && typeof next.spec === 'string') ? next.spec : next;
+      out += `${hit.prefix}${hit.quote}${nextSpec}${hit.quote}${hit.close}`;
+    }
     cur = hit.start + hit.len;
   }
   out += source.slice(cur);
@@ -202,6 +242,28 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
   if (visiting.has(key)) throw new Error(`cyclic board module import: ${norm}`);
   visiting.add(key);
 
+  let dynToken = null;
+  const getDynToken = () => {
+    if (dynToken) return dynToken;
+    ensureDynImportHelper();
+    dynToken = `bm${++dynImportSeq}`;
+    const savedOpts = {
+      readTextFn,
+      pack,
+      rev,
+      cacheScope,
+      forceBoardFetch: true,
+    };
+    if (typeof opts.importFn === 'function') savedOpts.importFn = opts.importFn;
+    dynImportContexts.set(dynToken, {
+      entryPath: norm,
+      cacheScope,
+      opts: savedOpts,
+      loaded: new Map(),
+    });
+    return dynToken;
+  };
+
   try {
     if (wantFresh && blobCache.has(key)) {
       try { URL.revokeObjectURL(blobCache.get(key)); } catch {}
@@ -214,7 +276,7 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
     }
     if (!r.ok) throw new Error(r.error || `could not fetch ${norm} from board`);
 
-    const rewritten = await rewriteModuleSpecifiers(r.text, async (spec) => {
+    const rewritten = await rewriteModuleSpecifiers(r.text, async (spec, info = {}) => {
       if (spec.startsWith('@btgw/') || /^[a-z][a-z0-9+.-]*:/i.test(spec)) return spec;
       if (!spec.startsWith('./') && !spec.startsWith('../') && !spec.startsWith('/')) return spec;
 
@@ -226,9 +288,17 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
       if (!isBoardLocalPath(resolved)) {
         return resolveHostedCoreSpec(resolved, pack);
       }
-      // Sibling board module -> recursively fetch from board & turn into blob: URL
+      // Dynamic import("./...") of a board-local module -> defer until executed!
+      if (info.dynamic && info.hasClose) {
+        const tok = getDynToken();
+        return {
+          replace: `globalThis.__btgwBoardDynImport(${JSON.stringify(tok)},${JSON.stringify(resolved)})`,
+        };
+      }
+      // Static sibling board module -> recursively fetch from board & turn into blob: URL
       return loadBoardModuleBlob(resolved, {
         readTextFn, pack, visiting, fresh: wantFresh, rev, refreshed, cacheScope, forceBoardFetch,
+        ...(typeof opts.importFn === 'function' ? { importFn: opts.importFn } : {}),
       });
     });
 
@@ -239,6 +309,9 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
     blobCache.set(key, url);
     if (wantFresh) refreshed.add(key);
     return url;
+  } catch (e) {
+    if (dynToken) dynImportContexts.delete(dynToken);
+    throw e;
   } finally {
     visiting.delete(key);
   }
@@ -297,6 +370,11 @@ export function clearBoardModuleCache(prefix = '', cacheScope = '') {
     if (match(k)) {
       try { URL.revokeObjectURL(u); } catch {}
       assetBlobCache.delete(k);
+    }
+  }
+  for (const [tok, ctx] of [...dynImportContexts.entries()]) {
+    if (match(cacheKey(ctx.entryPath, ctx.cacheScope))) {
+      dynImportContexts.delete(tok);
     }
   }
 }

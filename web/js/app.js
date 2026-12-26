@@ -20,7 +20,7 @@
 
 import { WsApi } from './wsapi.js';
 import { SessionFreshness } from './freshness.js';
-import { boardAssetUrl, clearBoardModuleCache } from './board_import.js';
+import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from './board_import.js';
 import { Bus } from './bus.js';
 import { Layout } from './tiles.js';
 import { LayoutManager } from './layout.js';
@@ -216,6 +216,7 @@ class App {
     this._bleWsFs = null;
     this._wsSmpCache = new WeakMap();
     this.boardAssetUrl = boardAssetUrl;
+    this.importBoardModule = (entry, opts) => importBoardModule(entry, opts);
     this._peerBridge = null;
     const peer = pagePeer();
     const embed = pageEmbed();
