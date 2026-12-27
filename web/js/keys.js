@@ -579,8 +579,11 @@ export class Keys {
     // Tab / Shift+Tab on a <select> step its value in place: the direction
     // keys are for moving on, and the native dropdown is a window we cannot
     // see into. Leaving a <select> is h/j/k/l like everything else.
-    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && document.activeElement?.tagName === 'SELECT') {
-      stepSelect(document.activeElement, e.shiftKey ? -1 : 1);
+    const activeSelect = document.activeElement?.tagName === 'SELECT'
+      ? document.activeElement
+      : document.activeElement?._select || null;
+    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && activeSelect) {
+      stepSelect(activeSelect, e.shiftKey ? -1 : 1);
       e.preventDefault();
       e.stopPropagation();
       this.refreshHint();
@@ -635,8 +638,9 @@ export class Keys {
     // got this far there was a bound shortcut, not a direction.
     if (!handled && plain && context !== 'drag' && !typing) {
       const ae = document.activeElement;
-      if ((e.code === 'Space' || e.code === 'Enter') && !e.shiftKey && ae?.tagName === 'SELECT') {
-        handled = this.dropdown.open(ae);
+      const aeSel = ae?.tagName === 'SELECT' ? ae : ae?._select || null;
+      if ((e.code === 'Space' || e.code === 'Enter') && !e.shiftKey && aeSel) {
+        handled = this.dropdown.open(aeSel);
       } else if (this.nav.handle(e)) {
         handled = true;
         this._markKeyboardUser();

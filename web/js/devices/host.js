@@ -86,6 +86,7 @@ export class DeviceHost {
     this._revs = new Map();            // plugin id -> cache-bust rev for live reload
     this._css = new Map();             // plugin id -> { link, count }
     this._resyncAt = new Map();        // addr key -> last anker.snapshot request timestamp
+    this._deferred = new Map();        // key -> { topic, ev, pexUiId } waiting on initial ui.list
     this._graceUntil = 0;
     this.scope = app.bus.owner();
     this.scope.on('profile.*', (d, topic) => this._onEvent(topic, d));
@@ -131,6 +132,7 @@ export class DeviceHost {
     }
     this.devices.clear();
     this._resyncAt.clear();
+    this._deferred.clear();
     for (const c of this._css.values()) c.link?.remove?.();
     this._css.clear();
   }
@@ -200,6 +202,9 @@ export class DeviceHost {
 
   _dropRedundantForPexUi(pexUiId) {
     if (!pexUiId) return;
+    for (const [key, item] of [...this._deferred]) {
+      if (item.pexUiId === pexUiId) this._deferred.delete(key);
+    }
     for (const [key, dev] of [...this.devices]) {
       if (dev.pexUi !== pexUiId) continue;
       for (const id of dev.windows.keys()) this.app.removeWindow?.(id);
@@ -207,9 +212,23 @@ export class DeviceHost {
     }
   }
 
+  onPexUiAdded(id) {
+    if (typeof id === 'string' && id) this._dropRedundantForPexUi(id);
+  }
+
+  onPexUiSynced() {
+    if (!this._deferred.size) return;
+    const pending = [...this._deferred.values()];
+    this._deferred.clear();
+    for (const item of pending) {
+      if (item.pexUiId && this._hasPexUi(item.pexUiId)) continue;
+      this._onEvent(item.topic, item.ev);
+    }
+  }
+
   _onUiAdded(u) {
     const id = typeof u?.id === 'string' ? u.id : '';
-    if (id) this._dropRedundantForPexUi(id);
+    if (id) this.onPexUiAdded(id);
   }
 
   _onEvent(topic, d) {
@@ -227,9 +246,22 @@ export class DeviceHost {
       ? fields.pex_ui
       : '';
     if (pexUiId && this._hasPexUi(pexUiId)) {
+      this._deferred.delete(key);
       if (dev) {
         for (const id of dev.windows.keys()) this.app.removeWindow?.(id);
         this.devices.delete(key);
+      }
+      return;
+    }
+    // Wait for the initial ui.list sync before registering a legacy fallback
+    // window for a device that advertises a dedicated PEX UI, preventing a
+    // startup race where telemetry arrives before ui.list completes.
+    if (pexUiId && !dev && this._uiHost()?.synced === false) {
+      const prev = this._deferred.get(key);
+      if (!prev || full === true || delta !== true) {
+        this._deferred.set(key, { topic, ev: d, pexUiId });
+      } else if (hb !== true) {
+        this._deferred.set(key, { topic, ev: { ...prev.ev, ...fields }, pexUiId });
       }
       return;
     }
@@ -384,6 +416,7 @@ export class DeviceHost {
   // every device window (even ones currently open) so stale devices never
   // linger across disconnects or reconnects.
   clearAll(reason = 'disconnected') {
+    this._deferred.clear();
     if (!this.devices.size) return;
     const names = [];
     for (const dev of this.devices.values()) {

@@ -161,8 +161,9 @@ function createWindow(el, app, sv) {
       sync();
     } catch (e) { if (!dead) note(`Status: ${e?.message || e}`, 'er'); }
   };
-  const renew = () => { if (!dead && ws?.call) { sub = true; const tr = detectTransport(app), m = act(); ws.call('usb_meter.subscribe', { serial: m?.serial || '*', max_sps: tr === 'ble' ? 5 : 10, batch_hz: tr === 'ble' ? 2 : 10, pd: false, ttl_ms: 30000 })?.catch?.(() => {}); } };
-  const release = () => { if (tmr) { clearInterval(tmr); tmr = null; } if (sub) { sub = false; ws?.call?.('usb_meter.subscribe', { ttl_ms: 0 })?.catch?.(() => {}); } };
+  const tok = {};
+  const renew = () => { if (!dead && ws?.call) { sub = true; (ws.__umSubs ||= new Set()).add(tok); const tr = detectTransport(app), m = act(); ws.call('usb_meter.subscribe', { serial: m?.serial || '*', max_sps: tr === 'ble' ? 5 : 10, batch_hz: tr === 'ble' ? 2 : 10, pd: false, ttl_ms: 30000 })?.catch?.(() => {}); } };
+  const release = () => { if (tmr) { clearInterval(tmr); tmr = null; } if (sub) { sub = false; ws?.__umSubs?.delete(tok); if (!ws?.__umSubs?.size) ws?.call?.('usb_meter.subscribe', { ttl_ms: 0 })?.catch?.(() => {}); } };
   const clearRec = (all) => (typeof globalThis.confirm !== 'function' || globalThis.confirm(all ? 'Erase all 5 KM001 channels?' : `Erase KM001 Ch ${grp + 1}?`)) && ctrl('record_clear', all ? { all: true } : { group: grp }, all ? 'Erased all.' : `Erased Ch ${grp + 1}.`);
 
   const acts = {

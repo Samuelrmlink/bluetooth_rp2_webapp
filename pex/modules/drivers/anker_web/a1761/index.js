@@ -33,8 +33,8 @@ function acquireStyle() {
     '.c1 .nt{padding:4px 8px;font-size:11px;border-bottom:var(--b)}.c1 .nt:empty{display:none}.c1 .nt.ok{color:#4fd07f}.c1 .nt.err{color:#e06c75}' +
     '.c1 main,.c1 .p.on,.c1 section{display:flex;flex-direction:column;gap:7px}.c1 main{flex:1;min-height:0;overflow:auto;padding:8px}.c1 .p{display:none}' +
     '.c1 h4{margin:0;font-size:11.5px;border-bottom:var(--b);padding-bottom:3px}.c1 .r{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}' +
-    '.c1 .g,.c1 label{display:inline-flex;align-items:center;gap:5px}.c1 label{cursor:pointer}.c1 input[type=checkbox]{accent-color:#4fd07f}' +
-    '.c1 select,.c1 input[type=number]{font:inherit;background:var(--bg);color:var(--fg);border:var(--b);border-radius:4px;padding:3px 6px}.c1 input[type=number]{width:58px}' +
+    '.c1 .g,.c1 label{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px}.c1 label{cursor:pointer}.c1 input[type=checkbox]{accent-color:#4fd07f}' +
+    '.c1 select,.c1 input[type=number],.c1 button{font:inherit;background:var(--bg);color:var(--fg);border:var(--b);border-radius:4px;padding:3px 6px}.c1 button{cursor:pointer}.c1 input[type=number]{width:54px}' +
     '.c1 summary{cursor:pointer;font-size:11px;color:var(--dim)}.c1 table{width:100%;border-collapse:collapse;margin-top:4px;font:11px monospace}' +
     '.c1 td{padding:2px 4px;border-top:var(--b);word-break:break-all}.c1 td:first-child{color:var(--dim);width:44%}';
   doc.head.appendChild(st);
@@ -78,7 +78,9 @@ const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').
 const norm = (a) => String(a || '').trim().toUpperCase();
 const sw = (f, l) => `<div class="r"><span>${l}</span><label><input type="checkbox" data-set="${f}" data-b="1"><span data-k="l_${f}">—</span></label></div>`;
 const sel = (f, l, s) => `<div class="r"><span>${l}</span><select data-set="${f}">${s.split(',').map((p) => { const [v, t] = p.split(':'); return `<option value="${esc(v)}">${esc(t)}</option>`; }).join('')}</select></div>`;
-const tmr = (f, l, kv, ki) => `<div class="r"><span>${l} (<strong data-k="${kv}">Off</strong>)</span><span class="g"><input type="number" min="1" max="1440" placeholder="min" data-k="${ki}"><button type="button" data-ts="${f}" data-ti="${ki}">Set</button><button type="button" data-tc="${f}">Clear</button></span></div>`;
+const TIMER_MAX = 86400;
+const TIMER_STEPS = [[-900, '−15 m'], [900, '+15 m'], [3600, '+1 h'], [0, 'Cancel']];
+const tmr = (f, l, kv, ki) => `<div class="r"><span>${l} (<strong data-k="${kv}">Off</strong>)</span><span class="g">${TIMER_STEPS.map(([d, lb]) => `<button type="button" data-tf="${f}" data-tstep="${d}">${lb}</button>`).join('')}<input type="number" min="1" max="1440" placeholder="min" data-k="${ki}"><button type="button" data-ts="${f}" data-ti="${ki}">Set</button></span></div>`;
 
 export class SolixC1000Window {
   constructor(el, app, saved = null) {
@@ -90,7 +92,10 @@ export class SolixC1000Window {
     this._addr = saved?.addr ? norm(saved.addr) : '';
     this._devices = new Map();
     this._sample = {};
+    this._tmr = {};
     this._resyncAt = 0;
+    this._tickId = setInterval(() => this._tickTimers(), 1000);
+    this._tickId.unref?.();
     this._render();
     this._wire();
     this._switchTab(this._tab);
@@ -126,6 +131,11 @@ export class SolixC1000Window {
       if (d?.tab) return this._switchTab(d.tab);
       if (d?.act === 'snap') return this._snap();
       if (d?.ts) { const m = Number(this.$(d.ti)?.value); return !Number.isFinite(m) || m < 1 || m > 1440 ? this._note('Enter 1–1440 min.', 'err') : this._write(d.ts, Math.round(m * 60)); }
+      if (d?.tf && d?.tstep != null) {
+        const step = Number(d.tstep);
+        const next = step === 0 ? 0 : Math.max(0, Math.min(TIMER_MAX, this._liveTimer(d.tf) + step));
+        return this._write(d.tf, next);
+      }
       if (d?.tc) return this._write(d.tc, 0);
     });
     this.el.addEventListener('change', (e) => {
@@ -169,11 +179,29 @@ export class SolixC1000Window {
 
   _note(msg, kind = '') { const e = this.$('note'); if (e) { e.textContent = msg || ''; e.className = 'nt' + (kind ? ` ${kind}` : ''); } }
 
+  _liveTimer(field) {
+    const rec = this._tmr[field];
+    if (!rec) return Math.max(0, Math.round(Number(this._sample?.[field]) || 0));
+    return Math.max(0, rec.left - Math.floor((Date.now() - rec.at) / 1000));
+  }
+
+  _tickTimers() {
+    if (this._disposed) return;
+    if (this._tmr.ac_countdown_s) this.t('acTmr', formatTimer(this._liveTimer('ac_countdown_s')));
+    if (this._tmr.car_countdown_s) this.t('dcTmr', formatTimer(this._liveTimer('car_countdown_s')));
+  }
+
   async _write(field, value) {
     if (!this._addr) return this._note('No C1000 connected.', 'err');
     this._note(`Sending ${field}…`);
-    try { await sendSet(this.ws, this._addr, field, value); this._note(`Sent ${field} = ${value}`, 'ok'); }
-    catch (e) { this._note(`${field}: ${e?.message || e}`, 'err'); this._sync(); }
+    try {
+      await sendSet(this.ws, this._addr, field, value);
+      if (field === 'ac_countdown_s' || field === 'car_countdown_s') {
+        this._tmr[field] = { left: Math.max(0, Math.min(TIMER_MAX, Math.round(Number(value) || 0))), at: Date.now() };
+        this._tickTimers();
+      }
+      this._note(`Sent ${field} = ${value}`, 'ok');
+    } catch (e) { this._note(`${field}: ${e?.message || e}`, 'err'); this._sync(); }
   }
 
   _sync() {
@@ -198,8 +226,13 @@ export class SolixC1000Window {
       if (c.dataset.b) { c.checked = !!Number(s[f]); this.t(`l_${f}`, c.checked ? 'On' : 'Off'); }
       else c.value = String(s[f]);
     });
-    this.t('acTmr', formatTimer(s.ac_countdown_s));
-    this.t('dcTmr', formatTimer(s.car_countdown_s));
+    const now = Date.now();
+    if (s.ac_countdown_s !== undefined) this._tmr.ac_countdown_s = { left: Math.max(0, Math.round(Number(s.ac_countdown_s) || 0)), at: now };
+    else delete this._tmr.ac_countdown_s;
+    if (s.car_countdown_s !== undefined) this._tmr.car_countdown_s = { left: Math.max(0, Math.round(Number(s.car_countdown_s) || 0)), at: now };
+    else delete this._tmr.car_countdown_s;
+    this.t('acTmr', formatTimer(this._liveTimer('ac_countdown_s')));
+    this.t('dcTmr', formatTimer(this._liveTimer('car_countdown_s')));
     this.t('rawCnt', String(Object.keys(s).length));
     if (this.$('rawBox').open) this._renderRaw();
   }
@@ -215,7 +248,7 @@ export class SolixC1000Window {
     if (typeof st.tab === 'string') this._switchTab(st.tab);
     if (typeof st.addr === 'string' && st.addr) { this._addr = norm(st.addr); if (this._devices.has(this._addr)) this._sync(); }
   }
-  dispose() { this._disposed = true; for (const off of this._offs) { try { off(); } catch {} } this._offs = []; }
+  dispose() { this._disposed = true; clearInterval(this._tickId); this._tickId = 0; for (const off of this._offs) { try { off(); } catch {} } this._offs = []; }
 }
 
 const instances = new WeakMap();

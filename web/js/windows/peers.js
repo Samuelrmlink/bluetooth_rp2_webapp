@@ -85,11 +85,13 @@ class PeerApp {
   }
 
   get tabsMode() { return this._app.tabsMode; }
+  get wm() { return this._app._layout || this._app.wm || null; }
   get windows() { return this._app.windows; }
   get features() { return this._app.features; }
   get keys() { return this._app.keys; }
   get sysInfo() { return this._s.info || null; }
   get pexUi() { return this._s.uiHost || null; }
+  get deviceHost() { return this._s.deviceHost || null; }
 
   _scopeId(id) {
     const s = String(id || '');
@@ -132,6 +134,7 @@ class PeerApp {
       title,
       short,
       group,
+      peer: this._s.name,
     };
     const session = this._s;
     const win = this._app.addWindow(scopedId, meta, (el) => {
@@ -691,11 +694,11 @@ export class PeerHost {
       if (row.ids.includes(id)) continue;
       const title = roleTitle(role.title, name);
       if (role.id === 'editor') {
-        this.app.addWindow(id, { title, short: title, group }, (el) => this._view(el, name));
+        this.app.addWindow(id, { title, short: title, group, peer: name }, (el) => this._view(el, name));
       } else {
         const Ctor = TOOLS[role.id];
         if (!Ctor) continue;
-        this.app.addWindow(id, { title, short: title, group }, (el) => this._mount(row.session, Ctor, id, el));
+        this.app.addWindow(id, { title, short: title, group, peer: name }, (el) => this._mount(row.session, Ctor, id, el));
         row.session.toolIds.push(id);
       }
       row.ids.push(id);

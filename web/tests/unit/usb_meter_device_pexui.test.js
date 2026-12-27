@@ -656,3 +656,32 @@ test('usb_meter_adv launcher defers loading until onShow/click, deduplicates, ha
   assert.equal(advUnregistered, 1, 'unregister() tears down loaded advanced module');
   assert.deepEqual(removed, ['usb_meter_adv']);
 });
+
+test('usb_meter_adv auto-hydrates saved usb_meter.* layout tiles on reload without stealing focus', async () => {
+  let importCount = 0;
+  let advRegistered = 0;
+  const { app, shown } = makeMockApp(async () => ({}), {
+    async importBoardModule(entry) {
+      importCount++;
+      assert.equal(entry, adv.ADV_ENTRY);
+      return {
+        register(a) {
+          advRegistered++;
+          a.windows.set('usb_meter.graph', {});
+        },
+        unregister() {},
+      };
+    },
+  });
+  app.wm = { layout: { windows: () => [{ pane: 'usb_meter.graph' }] } };
+
+  adv.register(app);
+  await flush();
+  try {
+    assert.equal(importCount, 1, 'auto-loads advanced bundle when saved layout has usb_meter.*');
+    assert.equal(advRegistered, 1);
+    assert.equal(shown.length, 0, 'auto-hydration does not steal focus');
+  } finally {
+    adv.unregister(app);
+  }
+});

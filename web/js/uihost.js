@@ -116,6 +116,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
   const inflight = new Map(); // id -> { entry, token, done }
   const offs = [];
   let disposed = false;
+  let synced = false;
 
   function bump(id) {
     const n = (gen.get(id) || 0) + 1;
@@ -166,6 +167,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     if (loaded.has(row.id)) drop(row.id);
     loaded.delete(row.id);
     if (force) clearBoardModuleCache(entryDir(row.entry), cacheScope);
+    app.deviceHost?.onPexUiAdded?.(row.id);
     const done = (async () => {
       let apiTooOld = false;
       let reqApi = 0;
@@ -186,6 +188,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
           return;
         }
         loaded.set(row.id, row.entry);
+        app.deviceHost?.onPexUiAdded?.(row.id);
         if (savedState !== undefined) restoreState(row.id, mod, savedState);
       } catch (e) {
         if (disposed || gen.get(row.id) !== token) return;
@@ -238,6 +241,10 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
       try {
         list = await doCall('ui.list');
       } catch (e) {
+        if (!disposed) {
+          synced = true;
+          app.deviceHost?.onPexUiSynced?.();
+        }
         if (e?.code === 'unknown_op' || e?.code === 'unsupported') return;
         app.log?.('!', `pex ui: ${e?.message || e}`);
         return;
@@ -252,10 +259,14 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     for (const id of [...loaded.keys()]) {
       if (!ids.has(id)) remove(id);
     }
-    await Promise.allSettled(rows.map((row) => add(row)));
+    const pending = rows.map((row) => add(row));
+    synced = true;
+    app.deviceHost?.onPexUiSynced?.();
+    await Promise.allSettled(pending);
   }
 
   function clearAll() {
+    synced = false;
     for (const id of [...inflight.keys()]) bump(id);
     inflight.clear();
     for (const id of [...loaded.keys()]) remove(id);
@@ -291,5 +302,5 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     clearAll();
   }
 
-  return { loaded, has, sync, reload, updateUiFile, clearAll, dispose };
+  return { loaded, has, get synced() { return synced; }, sync, reload, updateUiFile, clearAll, dispose };
 }

@@ -2,32 +2,75 @@
 //
 // The browser's own dropdown is a separate window the page cannot see
 // into: once it is open, no key we bind reaches it, so h/j/k/l cannot walk
-// it. This draws the option list in the page instead — Space or Enter on a
-// focused <select> opens it, j/k or the arrows move the highlight, Enter,
-// Space or l pick, Esc or h cancel, and a click on an option picks it too.
+// it, and any DOM mutation to its <option> list (as peer/device windows
+// register or deregister) makes browser engines reset the native popup's
+// scroll position back to the top.
 //
-// A mouse still gets the native dropdown. A finger does not, inside a
-// dialog: the phone sheet clips with overflow and its header is a drag
-// handle, and Chrome on Android then never opens the system picker. A tap
-// there opens this list instead. A <select> in the toolbar stays native.
+// This draws the option list in the page instead — Space or Enter on any
+// focused <select>, a click/tap on a pane picker (.pane-pick), or a tap on
+// a <select> inside a mobile modal opens it; j/k or arrows move the
+// highlight, Enter/Space/l pick, Esc/h cancel, and clicking an option picks
+// it too. Live <select> updates reconcile in place and anchor the scroll
+// viewport to the top visible item so scrolling never jumps back to the top.
 //
 // Picking sets the <select>'s value and fires `input` and `change`, so the
 // code listening to that <select> cannot tell the difference.
 
-const coarse = () => window.matchMedia('(pointer: coarse)').matches;
+const coarse = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  && window.matchMedia('(pointer: coarse)').matches;
 
-// The tap may land on the <select> or on the <label> wrapped around it
-// (the settings device row is a label). Anywhere else returns null.
+const usesCustomPopup = (sel) => !!(sel && (sel._trigger || sel.classList?.contains('pane-pick') || (coarse() && sel.closest?.('.modal'))));
+
+// The tap/click may land on a .pane-pick-btn trigger, on the <select>, or on
+// the <label> wrapped around a <select> (the settings device row is a label).
 function selectOf(target) {
-  const el = target instanceof Element ? target : target?.parentElement;
+  const el = typeof Element !== 'undefined' && target instanceof Element ? target : target?.parentElement;
   if (!el) return null;
-  const direct = el.closest('select');
+  const btn = el.closest?.('.pane-pick-btn');
+  if (btn?._select) return btn._select.disabled ? null : btn._select;
+  const direct = el.closest?.('select');
   if (direct) return direct.disabled ? null : direct;
-  const label = el.closest('label');
+  const label = el.closest?.('label');
   if (!label) return null;
   const via = label.htmlFor ? document.getElementById(label.htmlFor) : null;
-  const sel = via?.tagName === 'SELECT' ? via : label.querySelector('select');
+  const sel = via?.tagName === 'SELECT' ? via : label.querySelector?.('select');
   return sel && !sel.disabled ? sel : null;
+}
+
+const FILTER_STORE_KEY = 'btgw.picker.filters.v2';
+
+function loadHiddenFilters() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(FILTER_STORE_KEY) : null;
+    if (!raw) return { boards: new Set(), categories: new Set() };
+    const parsed = JSON.parse(raw);
+    return {
+      boards: new Set(Array.isArray(parsed?.boards) ? parsed.boards.map(String) : []),
+      categories: new Set(Array.isArray(parsed?.categories) ? parsed.categories.map(String) : []),
+    };
+  } catch {
+    return { boards: new Set(), categories: new Set() };
+  }
+}
+
+function saveHiddenFilters(hidden) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(FILTER_STORE_KEY, JSON.stringify({
+      boards: [...hidden.boards],
+      categories: [...hidden.categories],
+    }));
+  } catch {}
+}
+
+function deriveCategory(opt, groupLabel) {
+  const explicit = opt.dataset?.category;
+  if (explicit) return explicit;
+  let cat = String(groupLabel || '');
+  const peer = opt.dataset?.peer || '';
+  if (peer && cat.endsWith(` [${peer}]`)) cat = cat.slice(0, -(peer.length + 3)).trim();
+  if (!cat && opt.value) return 'Other';
+  return cat;
 }
 
 export class Dropdown {
@@ -35,34 +78,92 @@ export class Dropdown {
     this._select = null;
     this._items = [];
     this._values = [];
+    this._optIndices = [];
     this._index = 0;
     this._mo = null;
+    this._sig = '';
+    this._barSig = '';
+    this._openBelow = true;
+    this._hidden = loadHiddenFilters();
+
     this._el = document.createElement('div');
     this._el.id = 'dropdown';
     this._el.className = 'dropdown';
     this._el.setAttribute('role', 'listbox');
     this._el.hidden = true;
+
+    this._bar = document.createElement('div');
+    this._bar.className = 'dropdown-bar';
+    this._bar.hidden = true;
+    this._bar.addEventListener('click', (e) => {
+      const btn = e.target.closest?.('.dropdown-toggle');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const kind = btn.dataset.filterKind;
+      const key = btn.dataset.filterKey;
+      if (kind === 'board') {
+        if (key === '__all__') this.clearHidden('boards');
+        else this.toggleFilter('boards', key);
+      } else if (kind === 'category') {
+        if (key === '__all__') this.clearHidden('categories');
+        else this.toggleFilter('categories', key);
+      }
+    });
+
+    this._list = document.createElement('div');
+    this._list.className = 'dropdown-list';
+    this._el.append(this._bar, this._list);
     document.body.appendChild(this._el);
 
-    // A click anywhere else, a scroll or a resize: the popup no longer
-    // lines up with its <select>, so it goes. A finger on a dialog's
-    // <select> opens this list; see the note at the top.
-    document.addEventListener('pointerdown', (e) => {
+    // Intercept clicks/taps on pane pickers (all platforms) and coarse taps
+    // inside modals so our scroll-anchored in-page popup opens instead of the
+    // native OS <select> menu. Clicking an already-open picker toggles it off.
+    const handleOpenPointer = (e) => {
       if (e.button !== 0) return;
-      const sel = coarse() ? selectOf(e.target) : null;
-      if (sel?.closest('.modal')) {
+      const sel = selectOf(e.target);
+      if (usesCustomPopup(sel)) {
         e.preventDefault();
         e.stopPropagation();
+        if (this.isOpen && this._select === sel) {
+          this.close(false);
+          return;
+        }
+        const focusEl = sel._trigger || (coarse() ? null : sel);
+        focusEl?.focus?.({ preventScroll: true });
         this.open(sel);
         return;
       }
       if (this.isOpen && !this._el.contains(e.target)) this.close(false);
-    }, true);
+    };
+
+    if (typeof window !== 'undefined' && 'PointerEvent' in window) {
+      document.addEventListener('pointerdown', handleOpenPointer, true);
+      // Firefox and WebKit open the native <select> on mousedown even when
+      // pointerdown was preventDefault()'d, so suppress mousedown too without
+      // toggling twice.
+      document.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        const sel = selectOf(e.target);
+        if (usesCustomPopup(sel)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+    } else {
+      document.addEventListener('mousedown', handleOpenPointer, true);
+    }
+
     window.addEventListener('resize', () => this.close(false));
-    window.addEventListener('scroll', () => this.close(false), true);
-    this._el.addEventListener('click', (e) => {
-      const item = e.target.closest('.dropdown-item');
-      if (!item) return;
+    window.addEventListener('scroll', (e) => {
+      if (!this.isOpen) return;
+      const t = e.target;
+      if (t === this._el || t === this._list || (typeof Node !== 'undefined' && t instanceof Node && this._el.contains(t))) return;
+      this.close(false);
+    }, true);
+    this._list.addEventListener('click', (e) => {
+      const item = e.target.closest?.('.dropdown-item');
+      if (!item || item.getAttribute('aria-disabled') === 'true') return;
       this._index = Number(item.dataset.index);
       this.close(true);
     });
@@ -72,15 +173,52 @@ export class Dropdown {
     return !this._el.hidden;
   }
 
+  _isPanePicker(sel = this._select) {
+    return !!(sel && (sel._trigger || sel.classList?.contains('pane-pick')));
+  }
+
+  isVisible(kind, key) {
+    const set = this._hidden[kind];
+    return set ? !set.has(key) : true;
+  }
+
+  setFilter(kind, key, visible) {
+    const set = this._hidden[kind];
+    if (!set) return;
+    const hide = !visible;
+    const had = set.has(key);
+    if (hide === had) return;
+    if (hide) set.add(key);
+    else set.delete(key);
+    saveHiddenFilters(this._hidden);
+    if (this.isOpen) this.refresh();
+  }
+
+  toggleFilter(kind, key) {
+    this.setFilter(kind, key, !this.isVisible(kind, key));
+  }
+
+  clearHidden(kind) {
+    const set = this._hidden[kind];
+    if (!set || !set.size) return;
+    set.clear();
+    saveHiddenFilters(this._hidden);
+    if (this.isOpen) this.refresh();
+  }
+
   open(select) {
-    if (!select || !select.options.length) return false;
+    if (!select || !select.options?.length) return false;
     this.close(false);
     this._select = select;
+    this._sig = '';
+    this._barSig = '';
     this._render(null);
-    this._index = Math.max(0, Math.min(select.selectedIndex, this._items.length - 1));
+    const mapped = this._optIndices.indexOf(select.selectedIndex);
+    this._index = mapped >= 0 ? mapped : Math.max(0, Math.min(0, this._items.length - 1));
     this._el.hidden = false;
-    this._place();
-    this._highlight();
+    select._trigger?.setAttribute?.('aria-expanded', 'true');
+    this._place(true);
+    this._highlight({ scroll: true });
     if (typeof MutationObserver === 'function') {
       this._mo = new MutationObserver(() => this.refresh());
       this._mo.observe(select, {
@@ -88,100 +226,356 @@ export class Dropdown {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['label', 'disabled', 'value'],
+        attributeFilter: ['label', 'disabled', 'value', 'data-peer', 'data-category'],
       });
     }
     return true;
   }
 
   // Updates an open popup in place when its backing <select> gains, loses, or
-  // retitles options, preserving the user's current highlight by option value.
+  // retitles options (or when filter toggles change), preserving both the
+  // highlighted option (by value) and the user's scroll viewport.
   refresh() {
     if (!this.isOpen || !this._select) return;
-    if (!this._select.isConnected || !this._select.options.length) {
+    if (!this._select.isConnected || !this._select.options?.length) {
       this.close(false);
       return;
     }
     const prevVal = this._values[this._index];
-    this._render(prevVal);
-    this._place();
-    this._highlight();
+    const prevScroll = this._list.scrollTop || 0;
+    const anchor = this._captureAnchor(prevScroll);
+    const changed = this._render(prevVal);
+    if (!changed) return;
+    this._place(false);
+    this._highlight({ scroll: false });
+    this._restoreAnchor(anchor, prevScroll);
   }
 
-  _render(keepValue) {
-    const select = this._select;
-    this._items = [];
-    this._values = [];
-    const frag = document.createDocumentFragment();
-    // Walk the children rather than the flat options list, so that an
-    // <optgroup> can put its label in as a heading — without one, the
-    // keyboard list would lose the very grouping the picker is built around.
-    //
-    // Headings go into the fragment but NOT into _items, which is what keeps
-    // _items index-aligned with select.options: close() commits by setting
-    // selectedIndex to _index, so an extra row in here would quietly select
-    // the wrong entry.
-    const addOption = (o) => {
-      const item = document.createElement('div');
-      item.className = 'dropdown-item';
-      item.setAttribute('role', 'option');
-      item.dataset.index = String(this._items.length);
-      item.textContent = o.textContent.trim() || '\u00a0';
-      if (o.disabled) item.setAttribute('aria-disabled', 'true');
-      frag.appendChild(item);
-      this._items.push(item);
-      this._values.push(o.value);
-    };
-    for (const child of select.children) {
-      if (child.tagName === 'OPTGROUP') {
-        const head = document.createElement('div');
-        head.className = 'dropdown-group';
-        head.textContent = child.label;
-        frag.appendChild(head);
-        for (const o of child.children) if (o.tagName === 'OPTION') addOption(o);
-      } else if (child.tagName === 'OPTION') {
-        addOption(child);
+  _captureAnchor(scrollTop) {
+    if (scrollTop <= 0 || !this._items.length) return { atTop: true, candidates: [] };
+    let first = -1;
+    for (let i = 0; i < this._items.length; i++) {
+      const it = this._items[i];
+      const top = it.offsetTop || 0;
+      const h = it.offsetHeight || 0;
+      if (top + h > scrollTop || (h === 0 && top >= scrollTop)) {
+        first = i;
+        break;
       }
     }
-    this._el.replaceChildren(frag);
+    if (first < 0) first = this._items.length - 1;
+    const candidates = [];
+    for (const k of [first, first + 1, first - 1]) {
+      if (k < 0 || k >= this._items.length) continue;
+      candidates.push({
+        value: this._values[k],
+        delta: (this._items[k].offsetTop || 0) - scrollTop,
+      });
+    }
+    return { atTop: false, candidates };
+  }
+
+  _restoreAnchor(anchor, prevScroll) {
+    if (!anchor || anchor.atTop || !this._items.length) {
+      this._list.scrollTop = 0;
+      return;
+    }
+    for (const c of anchor.candidates) {
+      const idx = this._values.indexOf(c.value);
+      if (idx >= 0) {
+        const nextTop = (this._items[idx].offsetTop || 0) - c.delta;
+        const maxScroll = Math.max(0, (this._list.scrollHeight || 0) - (this._list.clientHeight || 0));
+        this._list.scrollTop = maxScroll > 0 ? Math.max(0, Math.min(nextTop, maxScroll)) : Math.max(0, nextTop);
+        return;
+      }
+    }
+    const maxScroll = Math.max(0, (this._list.scrollHeight || 0) - (this._list.clientHeight || 0));
+    this._list.scrollTop = maxScroll > 0 ? Math.max(0, Math.min(prevScroll, maxScroll)) : Math.max(0, prevScroll);
+  }
+
+  _renderBar(boards, categories) {
+    const showBoards = boards.length > 1;
+    const showCats = categories.length > 1;
+    if (!showBoards && !showCats) {
+      this._bar.hidden = true;
+      if (this._barSig) {
+        this._bar.replaceChildren();
+        this._barSig = '';
+      }
+      return;
+    }
+    this._bar.hidden = false;
+    const bSig = showBoards
+      ? boards.map((b) => `${b.key}:${this.isVisible('boards', b.key) ? 1 : 0}`).join(',')
+      : '';
+    const cSig = showCats
+      ? categories.map((c) => `${c}:${this.isVisible('categories', c) ? 1 : 0}`).join(',')
+      : '';
+    const nextBarSig = `${bSig}|${cSig}`;
+    if (nextBarSig === this._barSig) return;
+    this._barSig = nextBarSig;
+
+    const makeChip = (kind, key, label, pressed, title, extraCls = '') => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = extraCls ? `dropdown-toggle ${extraCls}` : 'dropdown-toggle';
+      btn.dataset.filterKind = kind;
+      btn.dataset.filterKey = key;
+      btn.textContent = label;
+      if (title) btn.title = title;
+      if (pressed != null) btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+      return btn;
+    };
+
+    const rows = [];
+    if (showBoards) {
+      const row = document.createElement('div');
+      row.className = 'dropdown-filter-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'dropdown-filter-lbl';
+      lbl.textContent = 'Board';
+      row.appendChild(lbl);
+      let anyHidden = false;
+      for (const b of boards) {
+        const on = this.isVisible('boards', b.key);
+        if (!on) anyHidden = true;
+        row.appendChild(makeChip('board', b.key, b.label, on, b.title));
+      }
+      if (anyHidden) row.appendChild(makeChip('board', '__all__', 'All', null, 'Show all boards', 'dropdown-toggle-reset'));
+      rows.push(row);
+    }
+    if (showCats) {
+      const row = document.createElement('div');
+      row.className = 'dropdown-filter-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'dropdown-filter-lbl';
+      lbl.textContent = 'Category';
+      row.appendChild(lbl);
+      let anyHidden = false;
+      for (const c of categories) {
+        const on = this.isVisible('categories', c);
+        if (!on) anyHidden = true;
+        row.appendChild(makeChip('category', c, c, on, `Show or hide ${c} windows`));
+      }
+      if (anyHidden) row.appendChild(makeChip('category', '__all__', 'All', null, 'Show all categories', 'dropdown-toggle-reset'));
+      rows.push(row);
+    }
+    this._bar.replaceChildren(...rows);
+  }
+
+  // Reconciles the popup's rows in place against select's children so touch
+  // momentum scrolling and mouse hovering aren't interrupted by full DOM wipes.
+  // Returns true if the rendered structure or labels changed.
+  _render(keepValue) {
+    const select = this._select;
+    const filterable = this._isPanePicker(select);
+
+    // First pass: collect available boards & categories in option order.
+    const boards = [];
+    const seenBoards = new Set();
+    const categories = [];
+    const seenCats = new Set();
+    if (filterable) {
+      const addMeta = (o, groupLabel) => {
+        if (!o.value) return;
+        const peer = o.dataset?.peer || '';
+        const bKey = peer || 'local';
+        if (!seenBoards.has(bKey)) {
+          seenBoards.add(bKey);
+          boards.push({
+            key: bKey,
+            label: peer || 'Local',
+            title: peer ? `Show or hide windows from ${peer}` : 'Show or hide this board’s windows',
+          });
+        }
+        const cat = deriveCategory(o, groupLabel);
+        if (cat && !seenCats.has(cat)) {
+          seenCats.add(cat);
+          categories.push(cat);
+        }
+      };
+      for (const child of select.children) {
+        if (child.tagName === 'OPTGROUP') {
+          for (const o of child.children) if (o.tagName === 'OPTION') addMeta(o, child.label);
+        } else if (child.tagName === 'OPTION') {
+          addMeta(child, '');
+        }
+      }
+      // Keep Local first in the board chip row when present.
+      const li = boards.findIndex((b) => b.key === 'local');
+      if (li > 0) boards.unshift(...boards.splice(li, 1));
+      this._renderBar(boards, categories);
+    } else {
+      this._bar.hidden = true;
+    }
+
+    const optionAllowed = (o, groupLabel) => {
+      if (!filterable || !o.value) return true;
+      const bKey = o.dataset?.peer || 'local';
+      if (boards.length > 1 && !this.isVisible('boards', bKey)) return false;
+      const cat = deriveCategory(o, groupLabel);
+      if (categories.length > 1 && cat && !this.isVisible('categories', cat)) return false;
+      return true;
+    };
+
+    const rows = [];
+    const sigParts = [this._barSig];
+    let optIdx = 0;
+    let realCount = 0;
+
+    const pushOption = (o, groupLabel, target) => {
+      const idx = optIdx++;
+      if (!optionAllowed(o, groupLabel)) return false;
+      const text = o.textContent.trim() || '\u00a0';
+      const disabled = !!o.disabled;
+      if (o.value) realCount++;
+      target.push({ kind: 'item', value: o.value, text, disabled, optIdx: idx });
+      sigParts.push(`o:${idx}:${o.value}\x1f${text}\x1f${disabled ? 1 : 0}`);
+      return true;
+    };
+
+    for (const child of select.children) {
+      if (child.tagName === 'OPTGROUP') {
+        const grpItems = [];
+        for (const o of child.children) {
+          if (o.tagName === 'OPTION') pushOption(o, child.label, grpItems);
+        }
+        if (grpItems.length) {
+          rows.push({ kind: 'group', label: child.label });
+          sigParts.push(`g:${child.label}`);
+          rows.push(...grpItems);
+        }
+      } else if (child.tagName === 'OPTION') {
+        pushOption(child, '', rows);
+      }
+    }
+
+    // If filters hid every real window, drop the lone "choose…" placeholder so
+    // the empty state message is shown instead.
+    if (filterable && realCount === 0) {
+      rows.length = 0;
+      sigParts.push('empty');
+    }
+
+    const nextSig = sigParts.join('\x1e');
+    if (nextSig === this._sig && (this._items.length > 0 || !rows.length)) return false;
+    this._sig = nextSig;
+
+    // Index existing nodes for in-place reuse.
+    const existingGroups = new Map();
+    const existingItems = new Map();
+    let existingEmpty = null;
+    for (const child of [...this._list.children]) {
+      if (child.classList?.contains('dropdown-group')) {
+        const key = child.dataset?.group ?? child.textContent;
+        if (!existingGroups.has(key)) existingGroups.set(key, child);
+      } else if (child.classList?.contains('dropdown-item')) {
+        const key = child.dataset?.value;
+        if (key != null && !existingItems.has(key)) existingItems.set(key, child);
+      } else if (child.classList?.contains('dropdown-empty')) {
+        existingEmpty = child;
+      }
+    }
+
+    this._items = [];
+    this._values = [];
+    this._optIndices = [];
+    const desired = [];
+    for (const r of rows) {
+      if (r.kind === 'group') {
+        let head = existingGroups.get(r.label);
+        if (head) existingGroups.delete(r.label);
+        else {
+          head = document.createElement('div');
+          head.className = 'dropdown-group';
+        }
+        head.dataset.group = r.label;
+        if (head.textContent !== r.label) head.textContent = r.label;
+        desired.push(head);
+      } else {
+        let item = existingItems.get(r.value);
+        if (item) existingItems.delete(r.value);
+        else {
+          item = document.createElement('div');
+          item.className = 'dropdown-item';
+          item.setAttribute('role', 'option');
+        }
+        item.dataset.value = r.value;
+        item.dataset.index = String(this._items.length);
+        if (item.textContent !== r.text) item.textContent = r.text;
+        if (r.disabled) item.setAttribute('aria-disabled', 'true');
+        else item.removeAttribute('aria-disabled');
+        this._items.push(item);
+        this._values.push(r.value);
+        this._optIndices.push(r.optIdx);
+        desired.push(item);
+      }
+    }
+
+    if (!desired.length) {
+      const empty = existingEmpty || document.createElement('div');
+      empty.className = 'dropdown-empty';
+      empty.textContent = 'No matching windows';
+      desired.push(empty);
+    }
+
+    const keep = new Set(desired);
+    for (const child of [...this._list.children]) {
+      if (!keep.has(child)) child.remove();
+    }
+    for (let i = 0; i < desired.length; i++) {
+      const node = desired[i];
+      const cur = this._list.children[i];
+      if (cur !== node) this._list.insertBefore(node, cur || null);
+    }
+
     if (keepValue != null) {
       const idx = this._values.indexOf(keepValue);
       if (idx >= 0) this._index = idx;
       else this._index = Math.max(0, Math.min(this._index, this._items.length - 1));
     }
+    return true;
   }
 
   // Positions the list under its <select>, or above it when the space
-  // below is short; never wider than the viewport.
-  _place() {
-    const r = this._select.getBoundingClientRect();
+  // below is short; never wider or taller than the viewport. Keeps the chosen
+  // side (below vs above) stable across live refresh() calls so the menu does
+  // not jump across the header while the user is scrolling.
+  _place(initial = true) {
+    const anchorEl = this._select._trigger || this._select;
+    const r = anchorEl.getBoundingClientRect();
     const st = this._el.style;
     st.minWidth = `${Math.max(120, r.width)}px`;
     st.maxWidth = `${window.innerWidth - 16}px`;
+    const below = Math.max(0, window.innerHeight - r.bottom - 8);
+    const above = Math.max(0, r.top - 8);
+    if (initial) this._openBelow = below >= 180 || below >= above;
+    const avail = Math.max(100, this._openBelow ? below : above);
+    st.maxHeight = `${Math.min(Math.round(window.innerHeight * 0.65), avail)}px`;
     const h = this._el.offsetHeight;
-    const below = window.innerHeight - r.bottom;
-    const top = below >= h + 8 || r.top < h + 8 ? r.bottom + 2 : r.top - h - 2;
+    const top = this._openBelow ? r.bottom + 2 : r.top - h - 2;
     st.top = `${Math.max(4, top)}px`;
     st.left = `${Math.max(4, Math.min(r.left, window.innerWidth - this._el.offsetWidth - 8))}px`;
   }
 
-  _highlight() {
+  _highlight({ scroll = true } = {}) {
     this._items.forEach((it, i) => {
       if (i === this._index) it.setAttribute('aria-selected', 'true');
       else it.removeAttribute('aria-selected');
     });
-    this._items[this._index]?.scrollIntoView?.({ block: 'nearest' });
+    if (scroll) this._items[this._index]?.scrollIntoView?.({ block: 'nearest' });
   }
 
   _move(delta) {
     const n = this._items.length;
+    if (!n) return;
     let i = this._index;
     for (let k = 0; k < n; k++) {
       i = (((i + delta) % n) + n) % n;
       if (this._items[i].getAttribute('aria-disabled') !== 'true') break;
     }
     this._index = i;
-    this._highlight();
+    this._highlight({ scroll: true });
   }
 
   // Keys while open. Returns true when consumed.
@@ -190,8 +584,8 @@ export class Dropdown {
     switch (e.code) {
       case 'KeyJ': case 'ArrowDown': this._move(1); return true;
       case 'KeyK': case 'ArrowUp': this._move(-1); return true;
-      case 'Home': this._index = 0; this._highlight(); return true;
-      case 'End': this._index = this._items.length - 1; this._highlight(); return true;
+      case 'Home': if (this._items.length) { this._index = 0; this._highlight({ scroll: true }); } return true;
+      case 'End': if (this._items.length) { this._index = this._items.length - 1; this._highlight({ scroll: true }); } return true;
       case 'Enter': case 'Space': case 'KeyL': case 'ArrowRight': this.close(true); return true;
       case 'Escape': case 'KeyH': case 'ArrowLeft': this.close(false); return true;
       default: return false;
@@ -205,20 +599,27 @@ export class Dropdown {
       this._mo = null;
     }
     const sel = this._select;
-    const i = this._index;
+    const optIdx = this._optIndices[this._index];
     this._el.hidden = true;
-    this._el.replaceChildren();
+    this._bar.hidden = true;
+    this._bar.replaceChildren();
+    this._list.replaceChildren();
     this._select = null;
     this._items = [];
     this._values = [];
+    this._optIndices = [];
+    this._sig = '';
+    this._barSig = '';
     if (!sel) return;
-    if (commit && i !== sel.selectedIndex && !sel.options[i]?.disabled) {
-      sel.selectedIndex = i;
+    sel._trigger?.setAttribute?.('aria-expanded', 'false');
+    if (commit && optIdx != null && optIdx !== sel.selectedIndex && !sel.options[optIdx]?.disabled) {
+      sel.selectedIndex = optIdx;
       sel.dispatchEvent(new Event('input', { bubbles: true }));
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     }
-    // Focus back where it was — unless picking re-rendered the <select>
-    // (the pane picker does), in which case its replacement has it.
-    if (sel.isConnected) sel.focus({ preventScroll: true });
+    // Focus back where it was — unless picking re-rendered the control,
+    // or on coarse touch where focusing a native <select> pops iOS's picker.
+    const focusEl = sel._trigger || (coarse() ? null : sel);
+    if (focusEl?.isConnected) focusEl.focus({ preventScroll: true });
   }
 }

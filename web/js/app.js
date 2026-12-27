@@ -670,7 +670,7 @@ class App {
     // Built after the key map exists. A window registered later still gets it,
     // before addPane mounts it and triggers onShow().
     if (this.keys) win?.attachKeys?.(this.keys);
-    this._layout.addPane({ id, title: meta.title, group: meta.group, short: meta.short, el });
+    this._layout.addPane({ id, title: meta.title, group: meta.group, short: meta.short, peer: meta.peer || '', el });
     return win;
   }
 
@@ -872,6 +872,7 @@ class App {
       paneTitle: (id) => paneTitleFallback(id, this._paneMeta),
       paneParts: (id) => panePartsFallback(id, this._paneMeta),
     });
+    this.wm = this._layout;
     if (!embed) this._layout.onCommit(() => this._persistLayout());
     // The manager builds nothing until asked: apply() is the first render, and
     // it ends in onChange, which runs _afterLayout.

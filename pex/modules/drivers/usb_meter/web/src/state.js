@@ -372,12 +372,13 @@ export class UsbMeterStore {
 
   acquireLease(owner, devId, { wantPd = false } = {}) {
     if (this._disposed) return;
+    const isNew = !this._leases.has(owner);
     if (devId == null || !this.meters.has(Number(devId))) {
       this._leases.delete(owner);
     } else {
       this._leases.set(owner, { devId: Number(devId), wantPd: !!wantPd });
     }
-    this._reconcileSubscriptions();
+    this._reconcileSubscriptions(isNew);
   }
 
   releaseLease(owner) {
@@ -453,11 +454,15 @@ export class UsbMeterStore {
       this._leaseRenewTimer = null;
       if (this._activeSub) {
         this._activeSub = null;
-        this.ws.call('usb_meter.subscribe', { ttl_ms: 0 }).catch(() => {});
+        this.ws.__umSubs?.delete(this);
+        if (!this.ws.__umSubs?.size) {
+          this.ws.call('usb_meter.subscribe', { ttl_ms: 0 }).catch(() => {});
+        }
       }
       return;
     }
 
+    (this.ws.__umSubs ||= new Set()).add(this);
     const prev = this._activeSub;
     const changed = forceRenew || !prev
       || prev.serial !== want.serial
@@ -2133,7 +2138,10 @@ export class UsbMeterStore {
     for (const s of this.offlineSessions.values()) s.hist?.dispose();
 
     if (this._activeSub && this.ws?.connected) {
-      this.ws.call('usb_meter.subscribe', { ttl_ms: 0 }).catch(() => {});
+      this.ws.__umSubs?.delete(this);
+      if (!this.ws.__umSubs?.size) {
+        this.ws.call('usb_meter.subscribe', { ttl_ms: 0 }).catch(() => {});
+      }
     }
     this._activeSub = null;
     this._leases.clear();

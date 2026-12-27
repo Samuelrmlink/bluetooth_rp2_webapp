@@ -13,43 +13,64 @@ function acquireStyle() {
 }
 const releaseStyle = () => { if (--styleUsers <= 0) { styleUsers = 0; globalThis.document?.getElementById(SID)?.remove(); } };
 
+function layoutNeedsAdv(app) {
+  const wins = (app?.wm || app?._layout)?.layout?.windows?.(), sfx = app?.peerName ? `@${app.peerName}` : '';
+  return Array.isArray(wins) && wins.some((w) => {
+    let p = typeof w?.pane === 'string' ? w.pane : '';
+    if (sfx) { if (!p.endsWith(sfx)) return false; p = p.slice(0, -sfx.length); }
+    else if (p.includes('@')) return false;
+    return p === 'usb_meter' || p.startsWith('usb_meter.');
+  });
+}
+
+function loadAdv(app, box, openAfter = false) {
+  if (box.dead || instances.get(app) !== box) return Promise.resolve(null);
+  const open = () => openAfter && app?.show?.(app?.windows?.has?.('usb_meter.graph') ? 'usb_meter.graph' : 'usb_meter');
+  if (box.mod) { open(); return Promise.resolve(box.mod); }
+  if (box.p) return openAfter ? box.p.then((m) => (m && !box.dead && open(), m)) : box.p;
+  box.set?.(`Loading ${ADV_ENTRY}…`, '', 'Loading…', true);
+  return (box.p = (async () => {
+    try {
+      const mod = await (typeof app?.importBoardModule === 'function' ? app.importBoardModule(ADV_ENTRY) : import(`/${ADV_ENTRY}`));
+      if (box.dead || instances.get(app) !== box) return null;
+      if (typeof mod?.register !== 'function') throw new Error('Missing register(app)');
+      mod.register(app, box.saved);
+      box.saved = null; box.mod = mod; box.p = null;
+      box.set?.('Loaded.', 'ok', 'Open Advanced Suite', false); open();
+      return mod;
+    } catch (e) {
+      box.p = null;
+      if (!box.dead) box.set?.(`Failed: ${e?.message || e}`, 'er', 'Load Advanced uPlot / LOD Suite', false);
+      return null;
+    }
+  })());
+}
+
 function createLauncher(el, app, box) {
   let dead = false;
-  const open = () => app?.show?.(app?.windows?.has?.('usb_meter.graph') ? 'usb_meter.graph' : 'usb_meter');
   const set = (m, cls, t, dis) => {
+    if (dead) return;
     const e = el.querySelector('[data-k=st]'), b = el.querySelector('[data-k=lb]');
     if (e) { e.textContent = m; e.className = `dm ${cls}`; }
     if (b) { b.textContent = t; b.disabled = dis; }
   };
-  const load = async () => {
-    if (dead) return null;
-    if (box.mod) { open(); return box.mod; }
-    if (box.p) return box.p;
-    set(`Loading ${ADV_ENTRY}…`, '', 'Loading…', true);
-    return (box.p = (async () => {
-      try {
-        const mod = await (typeof app?.importBoardModule === 'function' ? app.importBoardModule(ADV_ENTRY) : import(`/${ADV_ENTRY}`));
-        if (dead || instances.get(app) !== box) return null;
-        if (typeof mod?.register !== 'function') throw new Error('Missing register(app)');
-        mod.register(app, box.saved);
-        box.saved = null; box.mod = mod; box.p = null;
-        set('Loaded.', 'ok', 'Open Advanced Suite', false); open();
-        return mod;
-      } catch (e) { box.p = null; if (!dead) set(`Failed: ${e?.message || e}`, 'er', 'Load Advanced uPlot / LOD Suite', false); return null; }
-    })());
-  };
+  box.set = set;
+  const load = () => (dead ? null : loadAdv(app, box, true));
   el.innerHTML = '<div class=uma><div class=bx><b>USB Meters (Advanced)</b><div class=dm>uPlot LOD graph, SD logs, SQLite &amp; DFU.</div><div class=dm data-k=st>Ready.</div><button data-act=load data-k=lb>Load Advanced uPlot / LOD Suite</button></div></div>';
+  if (box.mod) set('Loaded.', 'ok', 'Open Advanced Suite', false);
+  else if (box.p) set(`Loading ${ADV_ENTRY}…`, '', 'Loading…', true);
   el.addEventListener('click', (e) => { if ((e.target?.closest?.('button') || e.target)?.dataset?.act === 'load') load(); });
-  return { onShow: () => { if (!dead) box.mod ? open() : load(); }, load, dispose: () => { dead = true; } };
+  return { onShow: () => !dead && loadAdv(app, box, true), load, dispose: () => { dead = true; if (box.set === set) box.set = null; } };
 }
 
 export function register(app, savedState) {
   if (!app) throw new Error('usb_meter_adv register(app): app is required');
   if (instances.has(app)) unregister(app);
   acquireStyle();
-  const box = { win: null, mod: null, p: null, saved: savedState ?? null };
+  const box = { win: null, mod: null, p: null, set: null, dead: false, saved: savedState ?? null };
   instances.set(app, box);
   app.addWindow?.(WIN_ID, { title: 'USB Meters (Advanced)', short: 'USB Meters (Adv)', group: 'USB Meters' }, (el) => (box.win = createLauncher(el, app, box)));
+  if (layoutNeedsAdv(app)) loadAdv(app, box, false);
   return box;
 }
-export function unregister(app) { const b = instances.get(app); if (!b) return; instances.delete(app); try { b.win?.dispose?.(); b.mod?.unregister?.(app); } finally { app?.removeWindow?.(WIN_ID); releaseStyle(); } }
+export function unregister(app) { const b = instances.get(app); if (!b) return; b.dead = true; instances.delete(app); try { b.win?.dispose?.(); b.mod?.unregister?.(app); } finally { app?.removeWindow?.(WIN_ID); releaseStyle(); } }

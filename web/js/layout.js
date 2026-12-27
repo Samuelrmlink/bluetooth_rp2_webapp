@@ -495,8 +495,9 @@ export class LayoutManager {
   focusPicker(id = this.active) {
     if (this._mode === 'tabs') return false;
     const pick = this._pickers.get(id);
-    if (!pick || pick.getClientRects().length === 0) return false;
-    pick.focus({ preventScroll: true });
+    const target = pick?._trigger || pick;
+    if (!target || target.getClientRects().length === 0) return false;
+    target.focus({ preventScroll: true });
     return true;
   }
 
@@ -564,8 +565,33 @@ export class LayoutManager {
     const pick = document.createElement('select');
     pick.className = 'pane-pick';
     pick.setAttribute('aria-label', 'Pane to show');
+    pick.hidden = true;
+    pick.tabIndex = -1;
+    pick.setAttribute('aria-hidden', 'true');
+
+    // Visible <button> trigger paired with the hidden <select>: tapping a real
+    // <select> on iOS Safari always invokes the native OS picker even when
+    // pointerdown/mousedown are preventDefault()'d, whereas a <button> opens
+    // only our scroll-anchored in-page Dropdown while keeping <select> intact
+    // as the live backing model for options, events, and keyboard/E2E tools.
+    const pickBtn = document.createElement('button');
+    pickBtn.type = 'button';
+    pickBtn.className = 'pane-pick-btn';
+    pickBtn.setAttribute('aria-label', 'Pane to show');
+    pickBtn.setAttribute('aria-haspopup', 'listbox');
+    pickBtn.setAttribute('aria-expanded', 'false');
+    const pickLabel = document.createElement('span');
+    pickLabel.className = 'pane-pick-label';
+    pickBtn.appendChild(pickLabel);
+    pick._trigger = pickBtn;
+    pick._labelEl = pickLabel;
+    pickBtn._select = pick;
+
     this._populatePicker(pick, win);
-    pick.addEventListener('change', () => this.setPane(win.id, pick.value || null));
+    pick.addEventListener('change', () => {
+      this._syncPickerLabel(pick);
+      this.setPane(win.id, pick.value || null);
+    });
     this._pickers.set(win.id, pick);
 
     const grab = document.createElement('span');
@@ -575,6 +601,7 @@ export class LayoutManager {
     const close = button('tile-close', 'Close (Alt+W)', 'close', () => this.close(win.id));
 
     head.append(
+      pickBtn,
       pick,
       button('split-h', 'Split horizontally (Alt+Enter)', 'split-h', () => this.split('row', win.id)),
       button('split-v', 'Split vertically (Alt+Shift+Enter)', 'split-v', () => this.split('col', win.id)),
@@ -615,14 +642,17 @@ export class LayoutManager {
   _populatePicker(pick, win) {
     const order = [];
     const byGroup = new Map();
-    const add = (group, value, text) => {
+    const add = (group, value, text, peer = '') => {
       if (!byGroup.has(group)) {
         byGroup.set(group, []);
         order.push(group);
       }
-      byGroup.get(group).push({ value, text });
+      let cat = group || '';
+      if (peer && cat.endsWith(` [${peer}]`)) cat = cat.slice(0, -(peer.length + 3)).trim();
+      if (!cat && value) cat = 'Other';
+      byGroup.get(group).push({ value, text, peer, category: cat });
     };
-    for (const p of this._panes.values()) add(p.group ?? '', p.id, p.short ?? p.title);
+    for (const p of this._panes.values()) add(p.group ?? '', p.id, p.short ?? p.title, p.peer ?? '');
     // A pane this tile is holding for a meter that is away: its own entry,
     // under its own kind, so the picker still says what the tile is for.
     if (win.pane && !this._panes.has(win.pane)) {
@@ -646,7 +676,7 @@ export class LayoutManager {
       }
     }
 
-    const getOpt = (value, text) => {
+    const getOpt = (value, text, peer = '', category = '') => {
       let o = existingOpts.get(value);
       if (!o) {
         o = document.createElement('option');
@@ -655,13 +685,23 @@ export class LayoutManager {
         existingOpts.delete(value);
       }
       if (o.textContent !== text) o.textContent = text;
+      if (peer) {
+        if (o.dataset?.peer !== peer) o.dataset.peer = peer;
+      } else if (o.dataset && 'peer' in o.dataset) {
+        delete o.dataset.peer;
+      }
+      if (category) {
+        if (o.dataset?.category !== category) o.dataset.category = category;
+      } else if (o.dataset && 'category' in o.dataset) {
+        delete o.dataset.category;
+      }
       return o;
     };
 
     const desiredTop = [getOpt('', 'choose\u2026')];
     const desiredGroupChildren = new Map();
     for (const g of order) {
-      const items = byGroup.get(g).map((e) => getOpt(e.value, e.text));
+      const items = byGroup.get(g).map((e) => getOpt(e.value, e.text, e.peer, e.category));
       if (!g) {
         desiredTop.push(...items);
       } else {
@@ -694,6 +734,26 @@ export class LayoutManager {
 
     const wantVal = win.pane || '';
     if (pick.value !== wantVal) pick.value = wantVal;
+    this._syncPickerLabel(pick);
+  }
+
+  _syncPickerLabel(pick) {
+    const lbl = pick?._labelEl;
+    if (!lbl) return;
+    let text = '';
+    const opts = pick.options;
+    if (opts && opts.length) {
+      const sel = pick.selectedIndex >= 0 ? opts[pick.selectedIndex] : null;
+      text = sel?.textContent?.trim() || '';
+      if (!text) {
+        for (const o of opts) {
+          if (o.value === pick.value) { text = o.textContent.trim(); break; }
+        }
+      }
+    }
+    if (!text) text = 'choose\u2026';
+    if (lbl.textContent !== text) lbl.textContent = text;
+    if (pick._trigger) pick._trigger.title = text;
   }
 
   _syncTileBody(win) {
@@ -848,7 +908,10 @@ export class LayoutManager {
     for (const w of this.layout.windows()) {
       const pick = this._pickers.get(w.id);
       const el = this._els.get(w.id);
-      if (pick && pick.value !== (w.pane || '')) pick.value = w.pane || '';
+      if (pick) {
+        if (pick.value !== (w.pane || '')) pick.value = w.pane || '';
+        this._syncPickerLabel(pick);
+      }
       if (el) el.dataset.pane = w.pane || '';
       // The last tile cannot be closed once it is already empty — there
       // would be nothing left to close it from.
@@ -871,23 +934,46 @@ export class LayoutManager {
 
   // --- tabs (small screens) -------------------------------------------------
 
+  // Reconciles #tabbar buttons in place so registering or deregistering panes
+  // never resets horizontal scrollLeft or flashes the bar.
   _rebuildTabs() {
-    this._tabbar.replaceChildren();
-    this._buildTabs();
+    const prevScroll = this._tabbar.scrollLeft || 0;
+    const existing = new Map();
+    for (const child of [...this._tabbar.children]) {
+      const id = child.dataset?.pane;
+      if (id != null && !existing.has(id)) existing.set(id, child);
+    }
+    const desired = [];
+    for (const pane of this._panes.values()) {
+      let btn = existing.get(pane.id);
+      if (btn) {
+        existing.delete(pane.id);
+      } else {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tab';
+        btn.dataset.pane = pane.id;
+        // Showing a pane in tabs mode is putting it in the active tile; the
+        // swap rule pulls it out of wherever it was, floating included.
+        btn.addEventListener('click', () => this.showPane(pane.id));
+      }
+      if (btn.textContent !== pane.title) btn.textContent = pane.title;
+      desired.push(btn);
+    }
+    const keep = new Set(desired);
+    for (const child of [...this._tabbar.children]) {
+      if (!keep.has(child)) child.remove();
+    }
+    for (let i = 0; i < desired.length; i++) {
+      const node = desired[i];
+      const cur = this._tabbar.children[i];
+      if (cur !== node) this._tabbar.insertBefore(node, cur || null);
+    }
+    if (this._tabbar.scrollLeft !== prevScroll) this._tabbar.scrollLeft = prevScroll;
   }
 
   _buildTabs() {
-    for (const pane of this._panes.values()) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'tab';
-      btn.dataset.pane = pane.id;
-      btn.textContent = pane.title;
-      // Showing a pane in tabs mode is putting it in the active tile; the
-      // swap rule pulls it out of wherever it was, floating included.
-      btn.addEventListener('click', () => this.showPane(pane.id));
-      this._tabbar.appendChild(btn);
-    }
+    this._rebuildTabs();
   }
 
   // Keep the active tab on screen: the bar scrolls now (style.css #tabbar),
@@ -899,11 +985,13 @@ export class LayoutManager {
   _syncTabs() {
     const a = this.layout.find(this.active);
     const leaf = a && a.kind === 'leaf' ? a : this.layout.leaves()[0];
+    const activePane = leaf?.pane ?? null;
+    const paneChanged = activePane !== this._lastTabPane;
+    this._lastTabPane = activePane;
     for (const btn of this._tabbar.querySelectorAll('.tab')) {
-      const active = btn.dataset.pane === leaf.pane;
-      const was = btn.classList.contains('active');
+      const active = btn.dataset.pane === activePane;
       btn.classList.toggle('active', active);
-      if (active && !was) this._scrollTabIntoView(btn);
+      if (active && paneChanged) this._scrollTabIntoView(btn);
     }
   }
 

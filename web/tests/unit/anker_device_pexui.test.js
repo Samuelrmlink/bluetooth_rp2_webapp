@@ -346,3 +346,46 @@ test('a1761 AC output OFF prompts confirm() and cancels write when declined', as
     a1761.unregister(env.app);
   }
 });
+
+test('a1761 timer increment buttons (-15m, +15m, +1h, Cancel) adjust from live remaining time and stack', async () => {
+  const env = makeMockApp(async () => ({ ok: true }));
+  const el = makeMockEl();
+  a1761.register(env.app);
+  env.added[0].factory(el);
+  try {
+    assert.match(el.innerHTML, /data-tstep="-900"/);
+    assert.match(el.innerHTML, /data-tstep="900"/);
+    assert.match(el.innerHTML, /data-tstep="3600"/);
+    assert.match(el.innerHTML, /data-tstep="0"/);
+
+    env.emit('profile.anker.telemetry', {
+      full: true,
+      addr: 'E8:EE:CC:00:00:01',
+      product_code: 'A1761',
+      ac_countdown_s: 1800,
+    });
+
+    // +15 m from 1800s -> 2700s
+    el.dispatch('click', { target: { dataset: { tf: 'ac_countdown_s', tstep: '900' } } });
+    await new Promise((r) => setTimeout(r, 0));
+    // +1 h stacked optimistically -> 6300s
+    el.dispatch('click', { target: { dataset: { tf: 'ac_countdown_s', tstep: '3600' } } });
+    await new Promise((r) => setTimeout(r, 0));
+    // -15 m -> 5400s
+    el.dispatch('click', { target: { dataset: { tf: 'ac_countdown_s', tstep: '-900' } } });
+    await new Promise((r) => setTimeout(r, 0));
+    // Cancel -> 0s
+    el.dispatch('click', { target: { dataset: { tf: 'ac_countdown_s', tstep: '0' } } });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const sets = env.calls.filter((c) => c.op === 'anker.set').map((c) => c.params);
+    assert.deepEqual(sets, [
+      { device: 'E8:EE:CC:00:00:01', field: 'ac_countdown_s', value: 2700 },
+      { device: 'E8:EE:CC:00:00:01', field: 'ac_countdown_s', value: 6300 },
+      { device: 'E8:EE:CC:00:00:01', field: 'ac_countdown_s', value: 5400 },
+      { device: 'E8:EE:CC:00:00:01', field: 'ac_countdown_s', value: 0 },
+    ]);
+  } finally {
+    a1761.unregister(env.app);
+  }
+});

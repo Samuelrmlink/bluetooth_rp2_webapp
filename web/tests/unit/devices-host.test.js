@@ -317,3 +317,49 @@ test('dispose tears down scope, timer, and windows; pauseEviction suppresses swe
   app.emit('profile.ws2812.telemetry', { on: 1 });
   assert.equal(host.devices.size, 0);
 });
+
+test('DeviceHost defers pex_ui telemetry until ui.list syncs, preventing legacy window race', () => {
+  const loaded = new Set();
+  const app = fakeApp();
+  let synced = false;
+  app.pexUi = {
+    get synced() { return synced; },
+    has: (id) => loaded.has(id),
+    loaded,
+  };
+  const host = new DeviceHost(app);
+  try {
+    // Telemetry arrives BEFORE initial ui.list sync completes
+    host._onEvent('profile.anker.telemetry', {
+      full: true,
+      seq: 1,
+      addr: 'E8:EE:CC:B6:89:7E',
+      product_code: 'A1761',
+      pex_ui: 'anker_a1761',
+    });
+    assert.equal(host.devices.size, 0, 'legacy window must wait while pexUi.synced === false');
+
+    // ui.list arrives WITH anker_a1761 -> legacy window never registers
+    loaded.add('anker_a1761');
+    host.onPexUiAdded('anker_a1761');
+    synced = true;
+    host.onPexUiSynced();
+    assert.equal(host.devices.size, 0, 'legacy window suppressed when pex_ui is present');
+
+    // Second device whose pex_ui is NOT in ui.list falls back cleanly after sync
+    synced = false;
+    host._onEvent('profile.anker.telemetry', {
+      full: true,
+      seq: 1,
+      addr: '7C:E9:13:60:1F:D8',
+      product_code: 'A2687',
+      pex_ui: 'anker_a2687',
+    });
+    assert.equal(host.devices.size, 0);
+    synced = true;
+    host.onPexUiSynced();
+    assert.equal(host.devices.size, 1, 'fallback legacy window registers when pex_ui absent from ui.list');
+  } finally {
+    host.dispose();
+  }
+});
