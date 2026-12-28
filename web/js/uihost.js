@@ -106,7 +106,7 @@ function entryFolderName(entry) {
   return m ? m[1] : '';
 }
 
-export function startUiHost(app, { call, on, importModule, cacheScope = '', autoSync = true } = {}) {
+export function startUiHost(app, { call, on, importModule, cacheScope = '', autoSync = true, clearOnClose = false } = {}) {
   const ws = app.ws;
   const doCall = call || ((op, params) => ws.call(op, params));
   const doOn = on || ((topic, fn) => ws.on(topic, fn));
@@ -284,7 +284,19 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
 
   sub('ui.added', (d) => { if (!disposed) add(d); });
   sub('ui.removed', (d) => { if (!disposed && d && d.id) remove(d.id); });
-  sub('_close', () => { if (!disposed) clearAll(); });
+  sub('_close', () => {
+    if (disposed) return;
+    if (clearOnClose) {
+      clearAll();
+      return;
+    }
+    // Preserve loaded PEX UIs (e.g. Meter Graph + tsgraph) in memory across
+    // transient disconnects such as mobile tab backgrounding; only abort
+    // in-flight fetches so reconnect reconciles cleanly via sync().
+    synced = false;
+    for (const id of [...inflight.keys()]) bump(id);
+    inflight.clear();
+  });
   if (autoSync) {
     sub('_open', () => sync());
   }

@@ -117,6 +117,23 @@ test('uihost: reconnect drops a pane the list no longer has', async () => {
   assert.deepEqual(h.removed, ['pe128128']);
 });
 
+test('uihost: transient _close -> _open keeps loaded PEX UIs in memory without re-importing', async () => {
+  const row = { id: 'pe128128', title: 'LCD', entry: 'js/pexui/pe128128/index.js', module: 'lcd' };
+  const h = harness([row]);
+  await h.events.get('_open')();
+  assert.equal(h.imported.length, 1);
+  assert.equal(h.registered.length, 1);
+
+  // Mobile tab backgrounding drops WS (_close) then reconnects (_open).
+  h.events.get('_close')();
+  assert.deepEqual(h.removed, [], 'transient disconnect must keep mounted PEX UI in memory');
+
+  await h.events.get('_open')();
+  assert.equal(h.imported.length, 1, 'reconnect to same entry must not re-import PEX UI');
+  assert.equal(h.registered.length, 1, 'reconnect to same entry must not re-register PEX UI');
+  assert.deepEqual(h.removed, []);
+});
+
 test('uihost: calls optional unregister(app) when a PEX pane is removed', async () => {
   const events = new Map();
   const calls = [];

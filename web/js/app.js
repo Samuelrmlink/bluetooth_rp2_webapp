@@ -456,9 +456,45 @@ class App {
     const btn = document.getElementById('reload-ui-btn');
     if (!btn) return;
     btn.hidden = false;
-    btn.title = ev?.path
-      ? `Web app updated (${ev.path}) — click to reload page`
-      : 'Web app updated — click to reload page';
+    if (ev?.reason === 'version' && ev?.to) {
+      btn.textContent = 'Update UI ↻';
+      btn.title = ev.from
+        ? `Server firmware updated (${ev.from} → ${ev.to}) — click to reload UI`
+        : `Server firmware updated (${ev.to}) — click to reload UI`;
+    } else if (ev?.reason === 'assets') {
+      btn.textContent = 'Update UI ↻';
+      btn.title = 'Server UI files updated — click to reload UI';
+    } else {
+      btn.textContent = 'Reload UI ↻';
+      btn.title = ev?.path
+        ? `Web app updated (${ev.path}) — click to reload page`
+        : 'Web app updated — click to reload page';
+    }
+  }
+
+  _resetBoardUi() {
+    this._extLoadedForConn = false;
+    this._loadedBoardKey = null;
+    this._loadedServerVer = null;
+    this._loadedAssetSig = null;
+    this.pexUi?.clearAll?.();
+    unloadExtensions(this);
+    clearBoardModuleCache();
+    const rbtn = document.getElementById('reload-ui-btn');
+    if (rbtn) rbtn.hidden = true;
+  }
+
+  async _checkServerAssetsChanged() {
+    try {
+      const r = await readText('.btgw-assets.json');
+      if (!r?.ok || typeof r.text !== 'string' || !r.text) return;
+      const sig = r.text;
+      if (!this._loadedAssetSig) {
+        this._loadedAssetSig = sig;
+      } else if (this._loadedAssetSig !== sig) {
+        this.notifyCoreUpdate({ reason: 'assets' });
+      }
+    } catch { /* board may not have an asset manifest */ }
   }
 
   _wireFeatureProgressPopover() {
@@ -1352,6 +1388,7 @@ class App {
     this._swapSplitsBtn.addEventListener('click', () => this._swapSplits());
     this._tabsBtn.addEventListener('click', () => this._toggleTabs());
     document.getElementById('reload-ui-btn')?.addEventListener('click', async () => {
+      try { clearBoardModuleCache(); } catch {}
       try { await globalThis.btgwPack?.clearCoreCache?.(); } catch {}
       location.reload();
     });
@@ -1675,7 +1712,7 @@ class App {
       await this.bleLink.connect();
       this._bleWsSmp = null;
       this._bleWsFs = null;
-      clearBoardModuleCache();
+      this._resetBoardUi();
       setTargetHost(null);
       const smpFallback = this.bleLink.hasSmp ? createSmpFsBackend(this.bleLink, { transport: 'ble' }) : null;
       if (this.bleLink.hasNus) {
@@ -1726,11 +1763,10 @@ class App {
       await this.serialLink.connect({ baudRate: baud });
       this._bleWsSmp = null;
       this._bleWsFs = null;
-      clearBoardModuleCache();
+      this._resetBoardUi();
       setTargetHost(null);
       const smpFallback = this.serialLink.smp ? createSmpFsBackend(this.serialLink.smp, { transport: 'serial' }) : null;
       setFsBackend(createWsFsBackend(this.ws, { transport: 'serial', fallback: smpFallback }));
-      this._extLoadedForConn = false;
       this.ws.attachSerial(this.serialLink);
       this._syncHostButtons();
       return true;
@@ -1880,9 +1916,8 @@ class App {
     this._wsFs = null;
     if (this.bleLink?.connected) this.bleLink.disconnect();
     if (this.serialLink?.connected) this.serialLink.disconnect();
-    clearBoardModuleCache();
+    this._resetBoardUi();
     setTargetHost(t.host, { viaProxy: t.viaProxy });
-    this._extLoadedForConn = false;
     this.ws.setUrl(t.url);
     this._syncFsBackend();
     this._syncHostButtons();
@@ -1935,7 +1970,7 @@ class App {
     this._bleWsSmp = null;
     this._bleWsFs = null;
     this._wsFs = null;
-    clearBoardModuleCache();
+    this._resetBoardUi();
     setFsBackend(null);
     if (this.ws.transport === 'serial' || this.serialLink?.connected) {
       this.ws.detachSerial();
@@ -1997,6 +2032,17 @@ class App {
       }
       try {
         const s = await this.ws.call('sys.info');
+        const boardKey = `${s.hostname || s.name || ''}|${s.board || ''}`;
+        if (this._loadedBoardKey && boardKey && this._loadedBoardKey !== boardKey) {
+          this._resetBoardUi();
+        }
+        if (boardKey) this._loadedBoardKey = boardKey;
+        const serverVer = s.build_number || s.version || '';
+        if (this._loadedServerVer && serverVer && this._loadedServerVer !== serverVer) {
+          this.notifyCoreUpdate({ reason: 'version', from: this._loadedServerVer, to: serverVer });
+        } else if (!this._loadedServerVer && serverVer) {
+          this._loadedServerVer = serverVer;
+        }
         this.sysInfo = s;
         this.freshness?.observeInfo(s);
         if (isBle && !this._peerBridge) await this._maybeUpgradeBleSmp(s);
@@ -2021,6 +2067,9 @@ class App {
         this._notifyMissingTiles();
       }
       if (this.pexUi) this.pexUi.sync();
+      if (!this._isEmbed && !this._peerBridge && !isBle && !isSerial) {
+        this._checkServerAssetsChanged();
+      }
       if (!this._isEmbed && !this._peerBridge && (isBle || isSerial || this.hostedMode || isWsFs()) && !this._extLoadedForConn) {
         this._extLoadedForConn = true;
         this.extensions = loadExtensions(this);
@@ -2046,12 +2095,11 @@ class App {
       this._bleWsSmp = null;
       this._bleWsFs = null;
       if (!this._peerBridge && (this.ws.transport === 'ble' || this.ws.transport === 'serial' || (pagePeer() && this.prefs.preferHttpBulk))) setFsBackend(null);
-      this._extLoadedForConn = false;
-      unloadExtensions(this);
-      clearBoardModuleCache();
+      // Keep loaded PEX UIs (e.g. Meter Graph), extensions, and board module
+      // cache in memory across transient disconnects (mobile tab suspend / VPN
+      // hiccup) so resuming catches up with server state instead of reloading.
+      // Explicit board/transport switches call _resetBoardUi().
       this.updateLanLink(null);
-      const rbtn = document.getElementById('reload-ui-btn');
-      if (rbtn) rbtn.hidden = true;
       this._syncHostButtons();
       this._notifyMissingTiles();
       for (const [, w] of this.windows) {

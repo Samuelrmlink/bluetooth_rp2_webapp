@@ -252,6 +252,7 @@ test('uihost and extensions deregister all board-loaded windows on disconnect', 
   };
 
   const host = startUiHost(app, {
+    clearOnClose: true,
     call: async () => ({ ui: [{ id: 'restomod', title: 'Restomod', entry: 'js/pexui/restomod/index.js' }] }),
     on(topic, fn) {
       if (!handlers.has(topic)) handlers.set(topic, new Set());
