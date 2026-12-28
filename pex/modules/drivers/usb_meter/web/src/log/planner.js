@@ -30,10 +30,18 @@ export function applyHighResCap(availMask, highResEnabled = true) {
   return coarse > 0 ? coarse : mask;
 }
 
-export function chooseTier(spanUs, plotPx, availMask = null, tierBias = 2.0) {
-  const px = Math.max(16, plotPx | 0);
+export function chooseTier(spanUs, plotPx, availMask = null, tierBias = 2.0, opts = null) {
+  let px = Math.max(16, plotPx | 0);
+  if (opts && typeof opts === 'object') {
+    const tPts = Number(opts.targetPts);
+    const pxCap = (Number.isFinite(tPts) && tPts > 0)
+      ? Math.max(600, Math.round(tPts * 3.1))
+      : 800;
+    if (px > pxCap) px = pxCap;
+  }
   const bias = Number.isFinite(Number(tierBias)) && Number(tierBias) > 0 ? Number(tierBias) : 2.0;
-  const ideal = Math.max(0, Number(spanUs) || 0) / px;
+  const span = Math.max(0, Number(spanUs) || 0);
+  const ideal = span / px;
 
   let available = null;
   if (typeof availMask === 'number') {
@@ -50,9 +58,47 @@ export function chooseTier(spanUs, plotPx, availMask = null, tierBias = 2.0) {
     const b = TIER_BUCKET_US[name];
     if (b <= ideal * bias) best = name;
   }
-  if (best) return best;
-  for (const name of TIERS) if (!available || available.indexOf(name) >= 0) return name;
-  return 'raw';
+  if (!best) {
+    for (const name of TIERS) {
+      if (!available || available.indexOf(name) >= 0) {
+        best = name;
+        break;
+      }
+    }
+  }
+  best = best || 'raw';
+
+  // Prevent high-SPS raw floods when zoomed out beyond individually displayable
+  // sample density (e.g., 1000 SPS over 10-60s on a wide monitor) whenever a
+  // rollup tier exists that still yields >= 4 buckets across the viewport.
+  if (best === 'raw' && opts && typeof opts === 'object') {
+    const sps = Number(opts.sps) || 0;
+    if (sps > 0 && span > 0) {
+      const tPts = Number(opts.targetPts) || 260;
+      const maxRawSamples = Math.max(600, Math.round(tPts * 6));
+      const estRaw = (span * 1e-6) * sps;
+      if (estRaw > maxRawSamples) {
+        for (let i = 1; i < TIERS.length; i++) {
+          const name = TIERS[i];
+          if (available && available.indexOf(name) < 0) continue;
+          const b = TIER_BUCKET_US[name];
+          if (b > 0 && span / b >= 4) {
+            return name;
+          }
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
+export function isViewportFetchRelevant(active, a, b, targetTier) {
+  if (!active) return false;
+  if (targetTier && active.tier !== targetTier) return false;
+  if (active.from === 0 && active.to === 0) return true;
+  if (!(b > a)) return false;
+  return active.from < b && active.to > a;
 }
 
 export function chooseOverviewTier(spanUs, availMask, targetTier, maxBuckets = 90) {

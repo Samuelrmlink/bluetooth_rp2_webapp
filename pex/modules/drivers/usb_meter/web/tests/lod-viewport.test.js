@@ -1414,3 +1414,540 @@ test('1000 SPS seq-jump detects 60 ms dropped WS frame, triggers SD backfill, an
 
   store.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// 9. Zoom-Aware Active Cancellation, Data Retention, Backfill Gating & LAN WS Proxy
+// ---------------------------------------------------------------------------
+
+test('zooming out mid-load cancels in-flight fine async SD query, retains already-received points, and immediately loads coarse tier', async () => {
+  installMinimalDom();
+  const handlers = new Map();
+  const queries = [];
+  let nextQid = 1;
+  let stalledRawQid = 0;
+  let coarseQid = 0;
+
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'ZOOM1',
+            sps: 50,
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1f,
+            log_session_id: 's_zoom1',
+            log_t_start_us: 0,
+            log_t_end_us: 7_200_000_000, // 2h session
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [] };
+      if (op === 'usb_meter.log_query') {
+        queries.push(params);
+        const qid = nextQid++;
+        if (params.tier === 'raw' && params.cursor === 0) {
+          // Page 0 of raw returns quickly with real samples + more pages pending
+          return {
+            b64: encodeSampleBatch([
+              { tUs: 1_005_000_000, seq: 100, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+              { tUs: 1_009_000_000, seq: 300, values: [5_100_000, 1_100_000, 0, 0, 0, 0] },
+            ], 6),
+            n_ch: 6,
+            order: 'desc',
+            cursor_next: 50,
+            done: false,
+          };
+        }
+        if (params.tier === 'raw' && params.cursor === 50) {
+          // Page 1 of raw is a slow async SD scan (never finishes quickly on its own!)
+          stalledRawQid = qid;
+          return { pending: true, query_id: qid };
+        }
+        if (params.tier === 't10s') {
+          coarseQid = qid;
+          return { pending: true, query_id: qid };
+        }
+        return { fmt: 4, tier: params.tier, n: 0, b64: '', done: true };
+      }
+      return { ok: true };
+    },
+    on: (topic, fn) => {
+      if (!handlers.has(topic)) handlers.set(topic, new Set());
+      handlers.get(topic).add(fn);
+      return () => handlers.get(topic)?.delete(fn);
+    },
+  };
+  const emit = (t, d) => { for (const fn of handlers.get(t) || []) fn(d); };
+
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.hist.diskListed = true;
+  // Seed coarse t1s so raw skips overview and goes straight to raw page 0 -> page 1
+  const t1sDec = decodeRollupBatch(encodeRollupBatch({
+    tier: 't1s',
+    bucketUs: 1_000_000,
+    t0Us: 0,
+    chMask: 0x03,
+    records: Array.from({ length: 10 }, (_, i) => ({
+      idx: 1000 + i,
+      count: 50,
+      mean: [5_000_000, 1_000_000],
+      min: [4_900_000, 900_000],
+      max: [5_100_000, 1_100_000],
+    })),
+  }), sess.desc.channels);
+  sess.hist.add(chunkFromRollup(t1sDec, sess.desc.channels, { from: 1_000_000_000, to: 1_010_000_000 }));
+
+  // 1. Start loading raw over [1000s .. 1010s] -> page 0 arrives, page 1 stalls in _waitAsyncQuery
+  const rawPromise = store.requestViewport(sess, 1_000_000_000, 1_010_000_000, 600, { immediate: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(stalledRawQid > 0, 'raw page 1 is in-flight waiting on async SD scan');
+  assert.equal(sess.hist.query('raw', 1_000_000_000, 1_010_000_000).length, 1, 'page 0 raw chunk cached');
+  assert.match(sess.backlogNote, /raw/);
+
+  // 2. User ZOOMS OUT to 2 hours [0 .. 7200s] (targetTier = 't10s') WHILE raw page 1 is still stalled!
+  const zoomOutT0 = Date.now();
+  const coarsePromise = store.requestViewport(sess, 0, 7_200_000_000, 600, { immediate: true });
+  const rawRes = await rawPromise;
+  const cancelElapsedMs = Date.now() - zoomOutT0;
+
+  assert.equal(rawRes.cancelled, true, 'in-flight raw fetch cancelled immediately on zoom-out');
+  assert.ok(cancelElapsedMs < 200, `raw fetch must cancel immediately without waiting for stalled SD query (${cancelElapsedMs}ms)`);
+
+  // Coarse t10s query MUST be dispatched immediately with supersede:true (NOT blocked behind stalled raw!)
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(coarseQid > 0, 'coarse t10s query dispatched immediately while old raw query was stalled');
+  const coarseCall = queries.find((q) => q.tier === 't10s');
+  assert.ok(coarseCall && coarseCall.supersede === true, 'coarse query sends supersede:true to abort board SD scan');
+  assert.match(sess.backlogNote, /t10s/, 'UI loading indicator reflects new coarse tier, not stale raw');
+
+  // 3. Even if a late valid raw chunk arrives for the cancelled raw page 1 right before board processed supersede,
+  //    accept & retain those points in HistStore cleanly without corrupting status or requesting raw page 2!
+  emit('usb_meter.log_chunk', {
+    query_id: stalledRawQid,
+    b64: encodeSampleBatch([
+      { tUs: 1_001_000_000, seq: 10, values: [5_050_000, 1_050_000, 0, 0, 0, 0] },
+      { tUs: 1_004_000_000, seq: 90, values: [5_060_000, 1_060_000, 0, 0, 0, 0] },
+    ], 6),
+    n_ch: 6,
+    order: 'desc',
+    cursor_next: 100,
+    done: false,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(queries.filter((q) => q.tier === 'raw').length, 2, 'ZERO follow-up raw pages issued after cancel');
+  assert.equal(sess.hist.query('raw', 1_000_000_000, 1_010_000_000).length, 2, 'both page 0 and late-arrived raw points retained in cache');
+  assert.deepEqual(sess.hist.absent.get('raw') || [], [], 'cancelled raw never poisons markAbsent');
+
+  // 4. Complete coarse t10s chunk -> renders cleanly and clears loading status
+  emit('usb_meter.log_chunk', {
+    query_id: coarseQid,
+    ...encodeRollupBatch({
+      tier: 't10s',
+      bucketUs: 10_000_000,
+      t0Us: 0,
+      chMask: 0x03,
+      records: [0, 100, 300, 719].map((idx) => ({
+        idx,
+        count: 500,
+        mean: [5_000_000, 1_000_000],
+        min: [4_900_000, 900_000],
+        max: [5_100_000, 1_100_000],
+      })),
+      done: true,
+    }),
+    order: 'desc',
+  });
+  const coarseRes = await coarsePromise;
+  assert.equal(coarseRes.cancelled, false);
+  assert.equal(coarseRes.tier, 't10s');
+  assert.equal(sess.backlogNote, '', 'status indicator cleared cleanly');
+  assert.equal(sess.hist.query('t10s', 0, 7_200_000_000).length, 1, 'coarse t10s stored');
+
+  store.dispose();
+});
+
+test('zooming in mid-load cancels stale coarse query, panning off-viewport cancels stale fetch, and pumpBackfill skips raw when zoomed out', async () => {
+  installMinimalDom();
+  const handlers = new Map();
+  const queries = [];
+  let nextQid = 1;
+  let coarseQid = 0;
+
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    call: async (op, params) => {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'ZOOM2',
+            sps: 50,
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1f,
+            log_session_id: 's_zoom2',
+            log_t_start_us: 0,
+            log_t_end_us: 36_000_000_000, // 10h
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [] };
+      if (op === 'usb_meter.log_query') {
+        queries.push(params);
+        const qid = nextQid++;
+        if (params.tier === 't1m' || (params.tier === 't10s' && params.t_start_us >= 10_000_000_000)) {
+          coarseQid = qid;
+          return { pending: true, query_id: qid };
+        }
+        if (params.tier === 't10s') {
+          return encodeRollupBatch({
+            tier: 't10s',
+            bucketUs: 10_000_000,
+            t0Us: 0,
+            chMask: 0x03,
+            records: [{ idx: 50, count: 500, mean: [5_000_000, 1_000_000], min: [5_000_000, 1_000_000], max: [5_000_000, 1_000_000] }],
+            done: true,
+          });
+        }
+        if (params.tier === 't100ms') {
+          return encodeRollupBatch({
+            tier: 't100ms',
+            bucketUs: 100_000,
+            t0Us: 0,
+            chMask: 0x03,
+            records: [{ idx: 5000, count: 5, mean: [5_000_000, 1_000_000], min: [5_000_000, 1_000_000], max: [5_000_000, 1_000_000] }],
+            done: true,
+          });
+        }
+        return {
+          b64: encodeSampleBatch([
+            { tUs: params.t_start_us + 10_000, seq: 1, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+          ], 6),
+          n_ch: 6,
+          done: true,
+        };
+      }
+      return { ok: true };
+    },
+    on: (topic, fn) => {
+      if (!handlers.has(topic)) handlers.set(topic, new Set());
+      handlers.get(topic).add(fn);
+      return () => handlers.get(topic)?.delete(fn);
+    },
+  };
+
+  const store = new UsbMeterStore({ ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.hist.diskListed = true;
+
+  // 1. Start slow 10h coarse t1m load -> zoom tightly into 100s [500s..600s] (t100ms) mid-load!
+  const pCoarse = store.requestViewport(sess, 0, 36_000_000_000, 600, { immediate: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(coarseQid > 0, 'coarse t1m query in-flight');
+
+  const pFine = store.requestViewport(sess, 500_000_000, 600_000_000, 600, { immediate: true });
+  const [rCoarse, rFine] = await Promise.all([pCoarse, pFine]);
+  assert.equal(rCoarse.cancelled, true, 'stale coarse query cancelled on zoom-in');
+  assert.equal(rFine.cancelled, false);
+  assert.equal(rFine.tier, 't100ms', 'switched immediately to finer t100ms band');
+
+  // 2. Off-viewport cancellation via cancelIfIrrelevant when panning away
+  queries.length = 0;
+  const pLeft = store.requestViewport(sess, 10_000_000_000, 15_000_000_000, 600, { immediate: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(store.viewportLoader.getActiveFetch(sess.id), 'left-viewport fetch active');
+  const didCancel = store.viewportLoader.cancelIfIrrelevant(sess.id, 25_000_000_000, 30_000_000_000, 't10s');
+  assert.equal(didCancel, true, 'panning to disjoint range cancels off-viewport fetch immediately');
+  const rLeft = await pLeft;
+  assert.equal(rLeft.cancelled, true);
+  assert.equal(sess.backlogNote, '', 'status cleared after off-viewport cancel');
+
+  // 3. pumpBackfill MUST NOT fetch 'raw' when zoomed out to 1h (t10s) or when hole is off-viewport!
+  queries.length = 0;
+  sess.ring.pushSample(500_000, 1, [5_000_000, 1_000_000, 0, 0, 0, 0], 0, 0);
+  sess.ring.pushSample(6_000_000, 200, [5_000_000, 1_000_000, 0, 0, 0, 0], 0, 0);
+  sess.ringHoles.push([1_000_000, 5_000_000]);
+  store.setViewWindow(0, 7_200_000_000, 600); // zoomed out to 2h (t10s)
+  const bfZoomedOut = await store.pumpBackfill(1);
+  assert.equal(bfZoomedOut, 0, 'pumpBackfill skips raw fetch when zoomed out to t10s');
+  assert.equal(queries.filter((q) => q.tier === 'raw').length, 0, 'zero raw backfill queries while zoomed out');
+
+  // Zoomed in to raw, but hole [1s..5s] is OFF-VIEWPORT ([100s..110s]) -> still skipped!
+  store.setViewWindow(100_000_000, 110_000_000, 600);
+  const bfOffView = await store.pumpBackfill(1);
+  assert.equal(bfOffView, 0, 'pumpBackfill skips off-viewport ringHole');
+  assert.equal(queries.filter((q) => q.tier === 'raw').length, 0);
+
+  // Zoomed in to raw AND hole [1s..5s] IS visible ([0..10s]) -> backfill runs!
+  store.setViewWindow(0, 10_000_000, 600);
+  const bfVisible = await store.pumpBackfill(1);
+  assert.equal(bfVisible, 1, 'pumpBackfill fills visible raw ringHole');
+
+  store.dispose();
+});
+
+test('LAN WebSocket proxy (peer_fwd, 100-180ms RTT): zoom-out preempts slow fine RPC, keeps late points, coalesces bursts, and lowers zoom-to-samples latency', async () => {
+  installMinimalDom();
+  const handlers = new Map();
+  const rpcLog = [];
+  let peerBusyOnce = true;
+
+  // Simulated scoped LAN WebSocket proxy (`ws.scope('bench-pico')`) with realistic RTT!
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    _node: 'bench-pico',
+    call: async (op, params) => {
+      const sentAt = Date.now();
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'PROXY1',
+            sps: 1000, // high-rate 1000 SPS meter accessed over LAN WS proxy!
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1f,
+            log_session_id: 's_proxy1',
+            log_t_start_us: 1_000_000,
+            log_t_end_us: 28_801_000_000, // 8h
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [] };
+      if (op === 'usb_meter.log_query') {
+        rpcLog.push({ op, params, sentAt });
+        // Obsolete fine-zoom RPC has high 180ms proxy+SD latency
+        if (params.tier === 'raw') {
+          await new Promise((r) => setTimeout(r, 180));
+          return {
+            b64: encodeSampleBatch([
+              { tUs: params.t_start_us + 50_000, seq: 50, values: [9_000_000, 2_000_000, 0, 0, 0, 0] },
+              { tUs: params.t_start_us + 100_000, seq: 100, values: [9_050_000, 2_050_000, 0, 0, 0, 0] },
+            ], 6),
+            n_ch: 6,
+            order: 'desc',
+            cursor_next: 200,
+            done: false,
+          };
+        }
+        // Simulate one transient peer_fwd_busy on the first coarse retry to verify fast proxy recovery
+        if (params.tier === 't10s' && peerBusyOnce) {
+          peerBusyOnce = false;
+          await new Promise((r) => setTimeout(r, 20));
+          const err = new Error('proxy busy');
+          err.code = 'peer_fwd_busy';
+          throw err;
+        }
+        // Normal LAN WS proxy RTT (~90ms) for coarse rollup
+        await new Promise((r) => setTimeout(r, 90));
+        const bUs = params.tier === 't1m' ? 60_000_000 : (params.tier === 't10s' ? 10_000_000 : (params.tier === 't1s' ? 1_000_000 : 100_000));
+        return {
+          ...encodeRollupBatch({
+            tier: params.tier,
+            bucketUs: bUs,
+            t0Us: 0,
+            chMask: 0x03,
+            records: [0, 1, 2, 3].map((i) => ({
+              idx: Math.floor(params.t_start_us / bUs) + i,
+              count: 1000,
+              mean: [9_000_000, 2_000_000],
+              min: [8_900_000, 1_900_000],
+              max: [9_100_000, 2_100_000],
+            })),
+            done: true,
+          }),
+          order: 'desc',
+        };
+      }
+      return { ok: true };
+    },
+    on: (topic, fn) => {
+      if (!handlers.has(topic)) handlers.set(topic, new Set());
+      handlers.get(topic).add(fn);
+      return () => handlers.get(topic)?.delete(fn);
+    },
+  };
+
+  const store = new UsbMeterStore({ peerName: 'bench-pico', ws, addWindow() {}, removeWindow() {} }, {});
+  assert.equal(store.transport, 'peer_fwd', 'scoped peer WS detected as peer_fwd');
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.hist.diskListed = true;
+
+  // 1. Wide desktop screen (1440px) at 1000 SPS zoomed to 10s MUST choose t100ms (not 10,000 raw pts!),
+  //    and 1s chooses raw (1,000 raw pts, actually displayable!).
+  const hvWide10s = store.histChunksForSession(sess, 1_000_000_000, 1_010_000_000, 1440);
+  assert.equal(hvWide10s.targetTier, 't100ms', '1000 SPS @ 10s on 1440px desktop selects t100ms instead of flooding raw');
+  const hvWide1s = store.histChunksForSession(sess, 1_000_000_000, 1_001_000_000, 1440);
+  assert.equal(hvWide1s.targetTier, 'raw', '1000 SPS @ 1s selects raw for visible detail');
+
+  // 2. Start a slow 1s raw RPC over LAN WS proxy (180ms RTT); 15ms later user zooms out to 1h (t10s)!
+  const pRaw = store.requestViewport(sess, 1_000_000_000, 1_001_000_000, 1440, { immediate: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(rpcLog.filter((r) => r.params.tier === 'raw').length, 1, 'fine raw RPC is in flight across LAN proxy');
+
+  const zoomOutAt = Date.now();
+  const pCoarse = store.requestViewport(sess, 0, 3_600_000_000, 1440, { immediate: false });
+  const rawResult = await pRaw;
+  assert.equal(rawResult.cancelled, true, 'in-flight raw RPC detached & cancelled immediately on zoom-out');
+
+  const coarseResult = await pCoarse;
+  const firstCoarseSent = rpcLog.find((r) => r.params.tier === 't10s');
+  assert.ok(firstCoarseSent, 'coarse t10s RPC dispatched');
+  const dispatchLatencyMs = firstCoarseSent.sentAt - zoomOutAt;
+  assert.ok(
+    dispatchLatencyMs < 130,
+    `coarse zoom-out dispatch latency (${dispatchLatencyMs}ms) MUST NOT block on 180ms obsolete raw RPC or 200ms legacy debounce`,
+  );
+  assert.equal(coarseResult.cancelled, false);
+  assert.equal(coarseResult.tier, 't10s');
+  assert.equal(sess.hist.query('t10s', 0, 3_600_000_000).length, 1, 'coarse t10s loaded & ready to render');
+
+  // Wait for the obsolete in-flight 180ms raw RPC response to finish arriving across the proxy ->
+  // its already-received valid points MUST be retained in cache without triggering raw page 2!
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(rpcLog.filter((r) => r.params.tier === 'raw').length, 1, 'no follow-up raw pages triggered after late reply');
+  assert.equal(sess.hist.query('raw', 1_000_000_000, 1_001_000_000).length, 1, 'late-arrived raw points retained cleanly in cache');
+  assert.equal(sess.backlogNote, '', 'status remains clean after late raw arrival');
+
+  // 3. Rapid wheel zoom burst over LAN WS proxy (5 ticks spaced 15ms apart: 10s -> 1m -> 5m -> 30m -> 8h)
+  //    MUST coalesce into ONLY ONE final 't1m' RPC with low post-burst dispatch latency!
+  rpcLog.length = 0;
+  const burstSpans = [10_000_000, 60_000_000, 300_000_000, 1_800_000_000, 28_800_000_000];
+  const burstPromises = [];
+  let lastTickAt = 0;
+  for (const sp of burstSpans) {
+    lastTickAt = Date.now();
+    burstPromises.push(store.requestViewport(sess, 1_000_000, 1_000_000 + sp, 1440));
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const burstResults = await Promise.all(burstPromises);
+  for (let i = 0; i < burstSpans.length - 1; i++) {
+    assert.equal(burstResults[i].cancelled, true, `intermediate burst tick ${i} cancelled`);
+  }
+  assert.equal(burstResults[burstSpans.length - 1].cancelled, false);
+  assert.equal(rpcLog.length, 1, 'rapid zoom burst sent ONLY 1 RPC for the final zoom level');
+  assert.equal(rpcLog[0].params.tier, 't1m', 'final 8h zoom level selected t1m');
+  const burstDispatchMs = rpcLog[0].sentAt - lastTickAt;
+  assert.ok(burstDispatchMs < 150, `post-burst dispatch latency (${burstDispatchMs}ms) is snappy (< 150ms vs old 200ms+)`);
+
+  store.dispose();
+});
+
+test('UsbMeterGraphWindow: zoom-out cancels continuation timer & updates lastView immediately; slider release loads immediately', async () => {
+  installMinimalDom();
+  const calls = [];
+  const ws = {
+    connected: true,
+    transport: 'ws',
+    _node: 'lan-proxy-peer',
+    call: async (op, params) => {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: 'GWIN1',
+            sps: 50,
+            streaming: true,
+            rec_state: 'recording',
+            tiers_mask: 0x1f,
+            log_session_id: 's_gwin1',
+            log_t_start_us: 0,
+            log_t_end_us: 7_200_000_000,
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [] };
+      if (op === 'usb_meter.log_query') {
+        calls.push(params);
+        if (params.tier === 'raw') {
+          const tSample = Math.max(params.t_start_us + 100_000, params.t_end_us - (params.cursor + 1) * 50_000);
+          return {
+            b64: encodeSampleBatch([
+              { tUs: tSample, seq: 100 + params.cursor, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+            ], 6),
+            n_ch: 6,
+            order: 'desc',
+            cursor_next: params.cursor + 10,
+            done: false,
+          };
+        }
+        const bUs = params.tier === 't1m' ? 60_000_000 : (params.tier === 't10s' ? 10_000_000 : 1_000_000);
+        return {
+          ...encodeRollupBatch({
+            tier: params.tier,
+            bucketUs: bUs,
+            t0Us: 0,
+            chMask: 0x03,
+            records: [
+              { idx: 0, count: 100, mean: [5_000_000, 1_000_000], min: [5_000_000, 1_000_000], max: [5_000_000, 1_000_000] },
+            ],
+            done: true,
+          }),
+          order: 'desc',
+        };
+      }
+      return { ok: true };
+    },
+    on: () => () => {},
+  };
+
+  const store = new UsbMeterStore({ peerName: 'lan-proxy-peer', ws, addWindow() {}, removeWindow() {} }, {});
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  sess.hist.diskListed = true;
+  sess.initialBackfillDone = true;
+  sess.liveSeamSealed = true;
+
+  const gWin = new UsbMeterGraphWindow(document.createElement('div'), store);
+  gWin._visible = true;
+  gWin.chart._captureT0Us = 0;
+  gWin.chart.live = false;
+  gWin.chart._xMin = 3000;
+  gWin.chart._xMax = 3010;
+  gWin.chart.lastView = { a: 3_000_000_000, b: 3_010_000_000, plotPx: 600 };
+
+  // Start a multi-wave raw load (done:false -> schedules _continueTimer after maxPages)
+  const pRaw = gWin._requestViewportWithContinue(sess, 3_000_000_000, 3_010_000_000, 600, {
+    chMask: 0x03,
+    immediate: true,
+  });
+  await pRaw;
+  assert.ok(gWin._continueTimer, 'raw multi-wave continuation timer scheduled');
+
+  // Now zoom out via chart._zoomAround BEFORE render() runs -> lastView MUST update immediately,
+  // _continueTimer MUST cancel, and NO more raw queries may fire!
+  const rawCallsBeforeZoomOut = calls.filter((c) => c.tier === 'raw').length;
+  gWin.chart._zoomAround(3005, 360); // 10s * 360 = 3600s (1h -> t10s on peer_fwd)
+  assert.equal(gWin._continueTimer, null, 'zoom-out immediately cancels pending raw continuation timer');
+  assert.ok(gWin.chart.lastView.b - gWin.chart.lastView.a >= 3_500_000_000, 'chart.lastView updated immediately on zoom before render()');
+
+  // Slider release ('change') triggers immediate load (0ms debounce) for the new coarse tier
+  const t0 = Date.now();
+  gWin._slider.dispatch('change');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(calls.filter((c) => c.tier === 'raw').length, rawCallsBeforeZoomOut, 'zero obsolete raw continuation calls after zoom-out');
+  assert.ok(calls.some((c) => c.tier === 't10s'), 'coarse t10s loaded immediately on zoom-out');
+  assert.ok(Date.now() - t0 < 120);
+
+  gWin.dispose();
+  store.dispose();
+});

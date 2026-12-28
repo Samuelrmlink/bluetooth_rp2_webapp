@@ -13,22 +13,96 @@ import {
   chooseTier,
   chunkFromBatch,
   chunkFromRollup,
+  isViewportFetchRelevant,
   tierIndex,
 } from './planner.js';
 
 const NEAR_LIVE_WINDOW_US = 5_000_000;
 
+export function chooseViewportTier(source, spanUs, plotPx, effectiveMask, policy = null) {
+  const bias = policy?.tierBias ?? 1.5;
+  const opts = {
+    targetPts: policy?.targetPts || 260,
+    sps: source?.kind === 'meter' ? (Number(source?.desc?.sps) || 0) : 0,
+  };
+  return chooseTier(spanUs, plotPx, effectiveMask, bias, opts);
+}
+
+// Conservatively caches valid, already-received samples/rollups into HistStore
+// (bounded strictly to [dataStart, dataEnd], never over-stamping requested span
+// and never marking absent) when a request is cancelled mid-flight right as data arrives.
+export function retainLogPageChunk(source, store, res, { fallbackTier = 'raw' } = {}) {
+  if (!source || !store || !res || res.__cancelled || res.cancelled === true || res.error) return null;
+  if (source.hist && source.hist !== store) return null;
+  const channels = source.desc?.channels;
+  if (Number(res.fmt) === 4) {
+    const decoded = decodeRollupBatch(res, channels);
+    if (!decoded || decoded.n <= 0) return null;
+    const effBucket = Math.max(1, decoded.effectiveBucketUs || decoded.bucketUs);
+    const dataStart = decoded.t[0];
+    const dataEnd = decoded.t[decoded.n - 1] + effBucket;
+    if (!source.captureT0Us && (source.desc?.logTStartUs || decoded.t0Us || dataStart)) {
+      source.captureT0Us = source.desc?.logTStartUs || decoded.t0Us || dataStart;
+      if (!store.t0Us) store.t0Us = source.captureT0Us;
+    }
+    const chunk = chunkFromRollup(decoded, channels, {
+      from: dataStart,
+      to: dataEnd,
+      t0Us: source.captureT0Us || decoded.t0Us,
+    });
+    if (chunk) {
+      store.add(chunk);
+      return chunk;
+    }
+    return null;
+  }
+  const batch = decodeSampleBatch(res, channels);
+  if (!batch.length) return null;
+  const actualTier = res.tier || fallbackTier || 'raw';
+  const dataStart = batch[0].tUs;
+  const dataEnd = batch[batch.length - 1].tUs + 1;
+  if (!source.captureT0Us && (source.desc?.logTStartUs || dataStart > 0)) {
+    source.captureT0Us = source.desc?.logTStartUs || dataStart;
+    if (!store.t0Us) store.t0Us = source.captureT0Us;
+  }
+  const chunk = chunkFromBatch(batch, channels, {
+    from: dataStart,
+    to: dataEnd,
+    t0Us: source.captureT0Us || dataStart,
+    tier: actualTier,
+  });
+  store.add(chunk);
+  return chunk;
+}
+
 function makeSignal() {
+  let listeners = [];
   const sig = {
     cancelled: false,
     _wake: null,
+    onCancel(fn) {
+      if (typeof fn !== 'function') return () => {};
+      if (sig.cancelled) {
+        try { fn(); } catch {}
+        return () => {};
+      }
+      listeners.push(fn);
+      return () => {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      };
+    },
     cancel() {
       if (sig.cancelled) return;
       sig.cancelled = true;
-      if (sig._wake) {
-        const fn = sig._wake;
-        sig._wake = null;
-        fn();
+      const wake = sig._wake;
+      sig._wake = null;
+      if (wake) {
+        try { wake(); } catch {}
+      }
+      const fns = listeners.splice(0);
+      for (const fn of fns) {
+        try { fn(); } catch {}
       }
     },
   };
@@ -95,29 +169,66 @@ export class ViewportLoader {
     fetchPage,
     onUpdate = null,
     onStatus = null,
+    onCancel = null,
+    getCurrentViewport = null,
     isConnected = null,
     clientId = makeClientId(),
   } = {}) {
     this._fetchPage = fetchPage;
     this._onUpdate = onUpdate;
     this._onStatus = onStatus;
+    this._onCancel = onCancel;
+    this._getCurrentViewport = getCurrentViewport;
     this._isConnected = isConnected;
     this.clientId = String(clientId || makeClientId());
     this._entries = new Map(); // sourceId -> active/debouncing state
+    this._lastReqAt = new Map();
+    this._lastTier = new Map();
     this._gen = 0;
   }
 
   _sleep(ms, signal) {
     if (!ms || ms <= 0 || signal?.cancelled) return Promise.resolve();
     return new Promise((resolve) => {
+      let off = null;
       const done = () => {
         clearTimeout(timer);
-        if (signal && signal._wake === done) signal._wake = null;
+        if (off) { off(); off = null; }
         resolve();
       };
       const timer = setTimeout(done, ms);
-      if (signal) signal._wake = done;
+      if (signal?.onCancel) off = signal.onCancel(done);
     });
+  }
+
+  _computeDebounceMs(sourceId, targetTier, policy, immediate) {
+    if (immediate) return 0;
+    const rawMs = Math.max(0, Number(policy?.debounceMs ?? 150));
+    if (rawMs <= 50) return rawMs;
+
+    const now = Date.now();
+    const prevAt = this._lastReqAt.get(sourceId) || 0;
+    const prevTier = this._lastTier.get(sourceId) || '';
+    const isBurst = prevAt > 0 && (now - prevAt) < 180;
+    const tierChanged = !!(prevTier && prevTier !== targetTier);
+    const transport = String(policy?.transport || 'ws').toLowerCase();
+
+    if (transport === 'ble') return Math.min(rawMs, isBurst ? 180 : 140);
+    if (transport === 'serial') return Math.min(rawMs, isBurst ? 140 : 110);
+    if (transport === 'peer_fwd') {
+      if (tierChanged && !isBurst) return Math.min(rawMs, 55);
+      return Math.min(rawMs, isBurst ? 95 : 75);
+    }
+    if (tierChanged && !isBurst) return Math.min(rawMs, 45);
+    return Math.min(rawMs, isBurst ? 75 : 60);
+  }
+
+  _isEntryRelevant(sourceId, entry) {
+    if (!entry || entry.signal.cancelled) return false;
+    if (typeof this._getCurrentViewport !== 'function') return true;
+    const cur = this._getCurrentViewport(sourceId);
+    if (!cur) return true;
+    return isViewportFetchRelevant(entry, cur.a, cur.b, cur.targetTier);
   }
 
   getActiveFetch(sourceId) {
@@ -135,12 +246,29 @@ export class ViewportLoader {
   cancel(sourceId) {
     const prev = this._entries.get(sourceId);
     if (!prev) return;
-    if (prev.timer) clearTimeout(prev.timer);
-    prev.signal.cancel();
-    this._entries.delete(sourceId);
-    if (prev.source && prev.statusShown) {
-      this._onStatus?.(prev.source, '', { tier: prev.tier, isRefining: false });
+    if (prev.timer) {
+      clearTimeout(prev.timer);
+      prev.timer = null;
     }
+    this._entries.delete(sourceId);
+    prev.signal.cancel();
+    this._onCancel?.(sourceId, prev);
+    if (prev.source) {
+      if (prev.statusShown) {
+        this._onStatus?.(prev.source, '', { tier: prev.tier, isRefining: false });
+      }
+      this._onUpdate?.(prev.source, prev.tier);
+    }
+  }
+
+  cancelIfIrrelevant(sourceId, a, b, targetTier) {
+    const cur = this._entries.get(sourceId);
+    if (!cur || cur.signal.cancelled) return false;
+    if (!isViewportFetchRelevant(cur, a, b, targetTier)) {
+      this.cancel(sourceId);
+      return true;
+    }
+    return false;
   }
 
   cancelAll() {
@@ -218,12 +346,16 @@ export class ViewportLoader {
       effectiveMask = applyHighResCap(rawAvailMask, highResEnabled);
     }
     const spanUs = sdUnknownBounds ? 3_600_000_000 : Math.max(1, b - a);
-    const targetTier = chooseTier(spanUs, plotPx, effectiveMask, policy.tierBias ?? 1.5);
+    const targetTier = chooseViewportTier(source, spanUs, plotPx, effectiveMask, policy);
     const liveIsThrottled = !!(
       source.kind === 'meter'
       && (policy.throttled || policy.fetchOnZoom)
       && (source.desc?.sps || 0) > (policy.maxSps || Infinity)
     );
+
+    const debounceMs = this._computeDebounceMs(sourceId, targetTier, policy, immediate);
+    this._lastReqAt.set(sourceId, Date.now());
+    this._lastTier.set(sourceId, targetTier);
 
     const store = source.hist;
     const preMissing = store.diskListed
@@ -251,15 +383,21 @@ export class ViewportLoader {
     };
     this._entries.set(sourceId, entry);
 
-    const debounceMs = immediate ? 0 : Math.max(0, Number(policy.debounceMs ?? 150));
-
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      let started = false;
       const startRun = async () => {
         entry.timer = null;
         if (signal.cancelled || this._entries.get(sourceId)?.gen !== gen) {
-          resolve({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
+          finish({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
           return;
         }
+        started = true;
         const result = await this._runFetch(sourceId, entry, {
           source,
           store,
@@ -272,20 +410,22 @@ export class ViewportLoader {
           liveIsThrottled,
           maxPagesOverride,
         });
-        resolve(result);
+        finish(result);
       };
 
       if (debounceMs <= 0) {
         startRun();
       } else {
         entry.timer = setTimeout(startRun, debounceMs);
-        signal._wake = () => {
+        signal.onCancel(() => {
           if (entry.timer) {
             clearTimeout(entry.timer);
             entry.timer = null;
           }
-          resolve({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
-        };
+          if (!started) {
+            finish({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
+          }
+        });
       }
     });
   }
@@ -317,10 +457,19 @@ export class ViewportLoader {
       if (reqB > reqA) {
         const disk = store.diskWanted(targetTier, reqA, reqB);
         for (let i = disk.length - 1; i >= 0; i--) {
-          if (signal.cancelled) return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+          if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+            return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+          }
           const ok = await store.loadFromDisk(disk[i]);
           if (ok) this._onUpdate?.(source, targetTier);
+          if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+            return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+          }
         }
+      }
+
+      if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+        return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
       }
 
       // 2. Recompute exact missing sub-spans strictly inside [reqA, reqB]
@@ -352,7 +501,11 @@ export class ViewportLoader {
           const ovMissing = this._computeMissing(source, store, overviewTier, reqA, reqB, false);
           if (ovMissing.length) {
             const [ovFrom, ovTo] = ovMissing[ovMissing.length - 1];
-            if (ovTo - ovFrom >= (TIER_BUCKET_US[overviewTier] || 1_000_000) * 2) {
+            // Skip extra overview RTT on short spans (< 5s or < 5 coarse buckets) where direct target fetch is faster.
+            if (ovTo - ovFrom >= Math.max(5_000_000, (TIER_BUCKET_US[overviewTier] || 1_000_000) * 5)) {
+              if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+                return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+              }
               entry.isRefining = false;
               entry.statusShown = true;
               this._onStatus?.(source, `Loading ${overviewTier}…`, { tier: overviewTier, isRefining: false });
@@ -374,7 +527,15 @@ export class ViewportLoader {
               };
               if (source.kind === 'sd') ovParams.source = source.meta?.source || 'sd';
               const ovRes = await this._fetchPage(source, ovParams, signal);
-              if (signal.cancelled || ovRes?.__cancelled || ovRes?.cancelled === true) {
+              if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+                const kept = retainLogPageChunk(source, store, ovRes, { fallbackTier: overviewTier });
+                if (kept) {
+                  totalFetched += kept.n;
+                  this._onUpdate?.(source, kept.tier);
+                }
+                return { fetched: totalFetched, tier: targetTier, cancelled: true, remaining: 0 };
+              }
+              if (ovRes?.__cancelled || ovRes?.cancelled === true) {
                 return { fetched: 0, tier: targetTier, cancelled: true, remaining: entry.spans.length };
               }
               if (ovRes && !ovRes.error && Number(ovRes.fmt) === 4) {
@@ -412,6 +573,10 @@ export class ViewportLoader {
         }
       }
 
+      if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+        return { fetched: totalFetched, tier: targetTier, cancelled: true, remaining: 0 };
+      }
+
       entry.isRefining = isRefining;
       entry.statusShown = true;
       const note = isRefining ? `Refining ${targetTier}…` : `Loading ${targetTier}…`;
@@ -447,13 +612,13 @@ export class ViewportLoader {
       let prevChunkFrom = 0;
 
       for (let page = 0; page < maxPages; page++) {
-        if (signal.cancelled || (this._isConnected && !this._isConnected())) {
+        if (signal.cancelled || !this._isEntryRelevant(sourceId, entry) || (this._isConnected && !this._isConnected())) {
           cancelled = true;
           break;
         }
         if (page > 0 && queryDelayMs > 0) {
           await this._sleep(queryDelayMs, signal);
-          if (signal.cancelled || (this._isConnected && !this._isConnected())) {
+          if (signal.cancelled || !this._isEntryRelevant(sourceId, entry) || (this._isConnected && !this._isConnected())) {
             cancelled = true;
             break;
           }
@@ -477,7 +642,17 @@ export class ViewportLoader {
         if (source.kind === 'sd') params.source = source.meta?.source || 'sd';
 
         const res = await this._fetchPage(source, params, signal);
-        if (!res || res.__cancelled || res.cancelled === true || signal.cancelled) {
+        if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+          // Accept & retain valid already-arrived data conservatively before stopping
+          const kept = retainLogPageChunk(source, store, res, { fallbackTier: targetTier });
+          if (kept) {
+            totalFetched += kept.n;
+            this._onUpdate?.(source, kept.tier);
+          }
+          cancelled = true;
+          break;
+        }
+        if (!res || res.__cancelled || res.cancelled === true) {
           cancelled = true;
           break;
         }

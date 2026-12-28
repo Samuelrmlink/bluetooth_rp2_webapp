@@ -32,7 +32,7 @@ import {
   tierIndex,
   CH_ENERGY,
 } from './log/planner.js';
-import { ViewportLoader, sourceTiersMask } from './log/viewport-loader.js';
+import { ViewportLoader, chooseViewportTier, retainLogPageChunk, sourceTiersMask } from './log/viewport-loader.js';
 import { requestPersist } from './log/idb.js';
 
 export const WIN_IDS = Object.freeze({
@@ -163,7 +163,8 @@ export class UsbMeterStore {
     this._leases = new Map();         // owner -> { devId, wantPd }
     this._activeSub = null;           // { serial, maxSps, batchHz, pd } | null
     this._leaseRenewTimer = null;
-    this._pendingQueries = new Map(); // query_id -> { resolve, reject, timer }
+    this._pendingQueries = new Map(); // query_id -> { resolve, reject, timer, offCancel }
+    this._lateCancelledQueries = new Map(); // query_id -> { source, store, tier, expiresAt }
     this._registeredWins = new Set();
     this._dialogs = new Set();
     this._logDialog = null;
@@ -187,6 +188,30 @@ export class UsbMeterStore {
         source.backlogBusy = !!note;
         source.backlogNote = note || '';
         this.emit('backlog');
+      },
+      onCancel: (sourceId) => {
+        this._cancelQueriesByKey(`viewport:${sourceId}`, { cancelActive: true });
+      },
+      getCurrentViewport: (sourceId) => {
+        if (!this.viewWindow || !(this.viewWindow.toUs > this.viewWindow.fromUs)) return null;
+        const cur = this.getSource();
+        if (!cur || cur.id !== sourceId) return null;
+        const pol = this.transportPolicyForSource(cur);
+        const mask = this.effectiveTiersMask(cur);
+        const plotPx = this._lastPlotPx || 600;
+        const targetTier = chooseViewportTier(
+          cur,
+          Math.max(1, this.viewWindow.toUs - this.viewWindow.fromUs),
+          plotPx,
+          mask,
+          pol,
+        );
+        return {
+          a: this.viewWindow.fromUs,
+          b: this.viewWindow.toUs,
+          plotPx,
+          targetTier,
+        };
       },
       isConnected: () => !!this.ws?.connected && !this._disposed,
     });
@@ -225,7 +250,22 @@ export class UsbMeterStore {
   setViewWindow(fromUs, toUs, plotPx = 0) {
     this.viewWindow = { fromUs: Number(fromUs) || 0, toUs: Number(toUs) || 0 };
     if (plotPx > 0) this._lastPlotPx = plotPx;
+    this._cancelIrrelevantBackfill();
     this.emit('view-window');
+  }
+
+  _cancelIrrelevantBackfill(source = this.getSource(), a = this.viewWindow.fromUs, b = this.viewWindow.toUs, plotPx = this._lastPlotPx) {
+    if (!source || source.kind !== 'meter' || !(b > a)) return;
+    const pol = this.transportPolicyForSource(source);
+    const mask = this.effectiveTiersMask(source);
+    const targetTier = chooseViewportTier(source, Math.max(1, b - a), plotPx || 600, mask, pol);
+    const rawRelevant = targetTier === 'raw'
+      && (mask & TIER_BIT.raw) !== 0
+      && (source.ringHoles || []).some((h) => h[0] < b && h[1] > a);
+    if (!rawRelevant) {
+      this._clearBackfillTimers(source.devId);
+      this._cancelQueriesByKey(`backfill:${source.devId}`, { cancelActive: true });
+    }
   }
 
   setHighResEnabled(enabled) {
@@ -512,9 +552,11 @@ export class UsbMeterStore {
       this._leaseRenewTimer = null;
       for (const q of this._pendingQueries.values()) {
         clearTimeout(q.timer);
+        q.offCancel?.();
         q.reject(new Error('disconnected'));
       }
       this._pendingQueries.clear();
+      this._lateCancelledQueries.clear();
       this.viewportLoader.cancelAll();
       this._cancelAllQueries();
       this._clearBackfillTimers();
@@ -536,23 +578,96 @@ export class UsbMeterStore {
     on('usb_meter.samples', (d) => this._onSamples(d));
   }
 
-  _resolvePendingQuery(d) {
-    const qid = Number(d?.query_id ?? 0);
-    if (!qid || !this._pendingQueries.has(qid)) return;
-    const entry = this._pendingQueries.get(qid);
-    this._pendingQueries.delete(qid);
-    clearTimeout(entry.timer);
-    if (d?.error) entry.reject(new Error(`SD query error (${d.error})`));
-    else entry.resolve(d);
+  _registerLateCancelledQuery(queryId, meta) {
+    if (!queryId || !meta?.source || !meta?.store) return;
+    const now = Date.now();
+    for (const [k, v] of this._lateCancelledQueries.entries()) {
+      if (v.expiresAt <= now) this._lateCancelledQueries.delete(k);
+    }
+    if (this._lateCancelledQueries.size >= 16) {
+      const oldest = this._lateCancelledQueries.keys().next().value;
+      if (oldest !== undefined) this._lateCancelledQueries.delete(oldest);
+    }
+    this._lateCancelledQueries.set(queryId, {
+      source: meta.source,
+      store: meta.store,
+      tier: meta.tier || 'raw',
+      expiresAt: now + 8000,
+    });
   }
 
-  _waitAsyncQuery(queryId) {
+  _retainLateLogChunk(meta, res) {
+    if (!meta?.source || !meta?.store || !res || res.cancelled === true || res.error || this._disposed) return false;
+    const kept = retainLogPageChunk(meta.source, meta.store, res, { fallbackTier: meta.tier || 'raw' });
+    if (kept) {
+      this.emit('backlog');
+      return true;
+    }
+    return false;
+  }
+
+  _resolvePendingQuery(d) {
+    const qid = Number(d?.query_id ?? 0);
+    if (!qid) return;
+    if (this._pendingQueries.has(qid)) {
+      const entry = this._pendingQueries.get(qid);
+      this._pendingQueries.delete(qid);
+      clearTimeout(entry.timer);
+      entry.offCancel?.();
+      if (d?.error) entry.reject(new Error(`SD query error (${d.error})`));
+      else entry.resolve(d);
+      return;
+    }
+    if (this._lateCancelledQueries.has(qid)) {
+      const late = this._lateCancelledQueries.get(qid);
+      this._lateCancelledQueries.delete(qid);
+      if (late.expiresAt > Date.now() && !d?.cancelled && !d?.error) {
+        this._retainLateLogChunk(late, d);
+      }
+    }
+  }
+
+  _waitAsyncQuery(queryId, signal = null, meta = null) {
+    if (signal?.cancelled) {
+      this._registerLateCancelledQuery(queryId, meta);
+      return Promise.resolve({ __cancelled: true, cancelled: true });
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let done = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (offCancel) { offCancel(); offCancel = null; }
         this._pendingQueries.delete(queryId);
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
         reject(new Error('SD query timed out'));
       }, ASYNC_QUERY_TIMEOUT_MS);
-      this._pendingQueries.set(queryId, { resolve, reject, timer });
+      let offCancel = signal?.onCancel
+        ? signal.onCancel(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          this._registerLateCancelledQuery(queryId, meta);
+          resolve({ __cancelled: true, cancelled: true });
+        })
+        : null;
+      this._pendingQueries.set(queryId, {
+        resolve: (val) => {
+          if (done) return;
+          done = true;
+          resolve(val);
+        },
+        reject: (err) => {
+          if (done) return;
+          done = true;
+          reject(err);
+        },
+        timer,
+        offCancel,
+      });
     });
   }
 
@@ -638,6 +753,8 @@ export class UsbMeterStore {
       t0Us: session.captureT0Us || 0,
       budget: this.histBudget,
     });
+    // Eagerly hydrate IDB index so diskListed is ready before the user zooms
+    session.hist.listDisk().catch(() => {});
     return session.hist;
   }
 
@@ -1026,11 +1143,16 @@ export class UsbMeterStore {
     if (!(logStart > 0 && ringStart > logStart)) return;
     session.liveSeamSealed = true;
     const vw = this.viewWindow;
-    const spanUs = (vw && vw.toUs > vw.fromUs) ? (vw.toUs - vw.fromUs) : 10_000_000;
-    const fromUs = Math.max(logStart, ringStart - spanUs);
+    const hasView = !!(vw && vw.toUs > vw.fromUs);
+    // Do not hijack the viewport if the user is paused looking at older off-seam history
+    if (hasView && (ringStart < vw.fromUs || ringStart > vw.toUs + 5_000_000)) return;
+    const spanUs = hasView ? (vw.toUs - vw.fromUs) : 10_000_000;
+    const fromUs = hasView ? Math.max(logStart, vw.fromUs) : Math.max(logStart, ringStart - spanUs);
+    const toUs = hasView ? Math.min(vw.toUs, ringStart) : ringStart;
+    if (!(toUs > fromUs)) return;
     const active = this.viewportLoader.getActiveFetch(session.id);
-    if (active && active.from <= fromUs && active.to >= ringStart) return;
-    this.requestViewport(session, fromUs, ringStart, this._lastPlotPx || 600, { immediate: true });
+    if (active && active.from <= fromUs && active.to >= toUs) return;
+    this.requestViewport(session, fromUs, toUs, this._lastPlotPx || 600, { immediate: true });
   }
 
   _onPd(d) {
@@ -1075,7 +1197,7 @@ export class UsbMeterStore {
     const store = session.hist;
     const pol = this.transportPolicyForSource(session);
     const availMask = this.effectiveTiersMask(session);
-    const targetTier = chooseTier(Math.max(1, b - a), plotPx || 600, availMask, pol.tierBias);
+    const targetTier = chooseViewportTier(session, Math.max(1, b - a), plotPx || 600, availMask, pol);
     const liveIsThrottled = !!(
       session.kind === 'meter'
       && (pol.throttled || pol.fetchOnZoom)
@@ -1118,7 +1240,7 @@ export class UsbMeterStore {
     const logged = session.kind === 'sd' ? !!this.ws?.connected : this.isSessionLogged(session);
     const absent = session.hist ? (session.hist.absent.get(targetTier) || []) : [];
     const active = this.viewportLoader.getActiveFetch(session.id);
-    const refiningSpans = (active && active.tier === targetTier && active.spans.length)
+    const refiningSpans = (active && active.tier === targetTier && active.isRefining && active.spans.length)
       ? active.spans
       : [];
     const t0Us = session.captureT0Us || session.desc?.logTStartUs || session.meta?.t_start_us || 0;
@@ -1149,12 +1271,14 @@ export class UsbMeterStore {
     if (source.kind === 'meter' && !this.isSessionLogged(source)) {
       return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false });
     }
+    const effPx = plotPx || this._lastPlotPx || 600;
+    if (b > a) this._cancelIrrelevantBackfill(source, a, b, effPx);
     const policy = this.transportPolicyForSource(source);
     return this.viewportLoader.request({
       source,
       a,
       b,
-      plotPx: plotPx || this._lastPlotPx || 600,
+      plotPx: effPx,
       chMask: opts.chMask ?? 0,
       policy,
       highResEnabled: this.highResEnabled,
@@ -1177,15 +1301,15 @@ export class UsbMeterStore {
         if (vpSignal?.cancelled || qSignal.cancelled) {
           return { __cancelled: true, cancelled: true };
         }
-        const combined = {
-          get cancelled() { return !!(vpSignal?.cancelled || qSignal.cancelled); },
-          set _wake(fn) {
-            qSignal._wake = fn;
-            if (vpSignal) vpSignal._wake = fn;
-          },
-          get _wake() { return qSignal._wake; },
-        };
-        return this._callQueryPageWithRetry('log', params, combined);
+        const combined = this._makeQuerySignal();
+        const offVp = vpSignal?.onCancel ? vpSignal.onCancel(() => combined.cancel()) : null;
+        const offQ = qSignal.onCancel(() => combined.cancel());
+        const meta = { source, store: source.hist, tier: params.tier || 'raw' };
+        return Promise.resolve(this._callQueryPageWithRetry('log', params, combined, meta))
+          .finally(() => {
+            offVp?.();
+            offQ?.();
+          });
       },
     });
   }
@@ -1193,16 +1317,33 @@ export class UsbMeterStore {
   // --- Serialized, cancellable, transport-paced historical query queue ------
 
   _makeQuerySignal() {
+    let listeners = [];
     const sig = {
       cancelled: false,
       _wake: null,
+      onCancel(fn) {
+        if (typeof fn !== 'function') return () => {};
+        if (sig.cancelled) {
+          try { fn(); } catch {}
+          return () => {};
+        }
+        listeners.push(fn);
+        return () => {
+          const idx = listeners.indexOf(fn);
+          if (idx >= 0) listeners.splice(idx, 1);
+        };
+      },
       cancel() {
         if (sig.cancelled) return;
         sig.cancelled = true;
-        if (sig._wake) {
-          const fn = sig._wake;
-          sig._wake = null;
-          fn();
+        const wake = sig._wake;
+        sig._wake = null;
+        if (wake) {
+          try { wake(); } catch {}
+        }
+        const fns = listeners.splice(0);
+        for (const fn of fns) {
+          try { fn(); } catch {}
         }
       },
     };
@@ -1212,22 +1353,42 @@ export class UsbMeterStore {
   _sleep(ms, signal) {
     if (!ms || ms <= 0 || signal?.cancelled || this._disposed) return Promise.resolve();
     return new Promise((resolve) => {
+      let off = null;
       const done = () => {
         clearTimeout(timer);
-        if (signal && signal._wake === done) signal._wake = null;
+        if (off) { off(); off = null; }
         resolve();
       };
       const timer = setTimeout(done, ms);
-      if (signal) signal._wake = done;
+      if (signal?.onCancel) off = signal.onCancel(done);
     });
   }
 
   _isRetryableQueryError(errOrRes) {
+    const code = typeof errOrRes === 'object' && errOrRes ? String(errOrRes.code || '').toLowerCase() : '';
+    if (code === 'peer_fwd_busy' || code === 'busy' || code === 'timeout' || code === 'ebusy' || code === 'etimedout') {
+      return true;
+    }
     const raw = typeof errOrRes === 'string'
       ? errOrRes
       : (errOrRes?.queryError ?? errOrRes?.error ?? errOrRes?.message ?? '');
     const msg = String(raw).toLowerCase();
     return msg.includes('busy') || msg.includes('timeout') || msg.includes('timed out') || msg.includes('ebusy') || msg.includes('etimedout');
+  }
+
+  _cancelQueriesByKey(supersedeKey, { cancelActive = true } = {}) {
+    if (!supersedeKey) return;
+    for (let i = this._queryQueue.length - 1; i >= 0; i--) {
+      const queued = this._queryQueue[i];
+      if (queued.supersedeKey === supersedeKey) {
+        this._queryQueue.splice(i, 1);
+        queued.signal.cancel();
+        queued.resolve(queued.cancelledValue);
+      }
+    }
+    if (cancelActive && this._activeQuery && this._activeQuery.supersedeKey === supersedeKey && this._activeQuery.cancellable) {
+      this._activeQuery.signal.cancel();
+    }
   }
 
   _cancelAllQueries() {
@@ -1245,15 +1406,22 @@ export class UsbMeterStore {
     if (this._disposed) return Promise.resolve(cancelledValue);
 
     if (supersedeKey) {
+      this._cancelQueriesByKey(supersedeKey, { cancelActive: true });
+    }
+    // Interactive viewport loads (priority >= 2) immediately preempt background raw backfill (priority 0)
+    // and obsolete viewport-scoped PD queries ('viewport-pd:*').
+    if (priority >= 2) {
+      const shouldPreempt = (job) => job.cancellable
+        && (job.priority === 0 || (typeof job.supersedeKey === 'string' && job.supersedeKey.startsWith('viewport-pd:')));
       for (let i = this._queryQueue.length - 1; i >= 0; i--) {
         const queued = this._queryQueue[i];
-        if (queued.supersedeKey === supersedeKey) {
+        if (shouldPreempt(queued)) {
           this._queryQueue.splice(i, 1);
           queued.signal.cancel();
           queued.resolve(queued.cancelledValue);
         }
       }
-      if (this._activeQuery && this._activeQuery.supersedeKey === supersedeKey && this._activeQuery.cancellable) {
+      if (this._activeQuery && shouldPreempt(this._activeQuery)) {
         this._activeQuery.signal.cancel();
       }
     }
@@ -1300,17 +1468,17 @@ export class UsbMeterStore {
       });
   }
 
-  async _callQueryPageWithRetry(kind, params, signal) {
+  async _callQueryPageWithRetry(kind, params, signal, meta = null) {
     const backoffs = this._retryBackoffsMs || [250, 500, 1000];
     for (let attempt = 0; attempt <= backoffs.length; attempt++) {
       if (signal?.cancelled || this._disposed || !this.ws?.connected) {
-        return { __cancelled: true };
+        return { __cancelled: true, cancelled: true };
       }
       try {
         const res = kind === 'pd'
-          ? await this._callPdQueryPage(params)
-          : await this._callLogQueryPage(params);
-        if (res?.cancelled === true || String(res?.error || '').toLowerCase() === 'cancelled') {
+          ? await this._callPdQueryPage(params, signal)
+          : await this._callLogQueryPage(params, signal, meta);
+        if (res?.__cancelled || res?.cancelled === true || String(res?.error || '').toLowerCase() === 'cancelled') {
           return { __cancelled: true, cancelled: true };
         }
         if (res && !res.error) return res;
@@ -1322,14 +1490,17 @@ export class UsbMeterStore {
         }
         throw err;
       } catch (err) {
+        if (signal?.cancelled) return { __cancelled: true, cancelled: true };
         if (this._isRetryableQueryError(err) && attempt < backoffs.length && !signal?.cancelled && !this._disposed && this.ws?.connected) {
-          await this._sleep(backoffs[attempt], signal);
+          const isProxyBusy = String(err?.code || '').toLowerCase() === 'peer_fwd_busy';
+          const delay = isProxyBusy ? Math.min(backoffs[attempt], 60 * (attempt + 1)) : backoffs[attempt];
+          await this._sleep(delay, signal);
           continue;
         }
         throw err;
       }
     }
-    return { __cancelled: true };
+    return { __cancelled: true, cancelled: true };
   }
 
   async _execLogSlice(session, fromUs, toUs, opts = {}, signal = null) {
@@ -1385,7 +1556,7 @@ export class UsbMeterStore {
           supersede: opts.supersede !== undefined ? !!opts.supersede : true,
           client_id: opts.clientId || this.viewportLoader.clientId,
           cursor,
-        }, signal);
+        }, signal, store ? { source: session, store, tier: reqTier } : null);
         if (res?.__cancelled || res?.cancelled === true) {
           cancelled = true;
           break;
@@ -1504,28 +1675,45 @@ export class UsbMeterStore {
     this._backfillRetryTimers.set(id, timer);
   }
 
-  _hasUncoveredRingHole(session) {
-    if (!session?.ringHoles?.length) return false;
+  _relevantRawBackfillHoles(session) {
+    if (!session?.ringHoles?.length) return [];
     this._pruneRingHoles(session);
-    if (!session.ringHoles.length) return false;
+    if (!session.ringHoles.length) return [];
+    const mask = this.effectiveTiersMask(session);
+    if (!(mask & TIER_BIT.raw)) return [];
+    const vw = this.viewWindow;
+    if (vw && vw.toUs > vw.fromUs) {
+      const pol = this.transportPolicyForSource(session);
+      const targetTier = chooseViewportTier(session, Math.max(1, vw.toUs - vw.fromUs), this._lastPlotPx || 600, mask, pol);
+      // When zoomed out beyond raw detail, ViewportLoader loads the appropriate coarse tier across ringHoles.
+      if (targetTier !== 'raw') return [];
+      return session.ringHoles.filter((h) => h[0] < vw.toUs && h[1] > vw.fromUs);
+    }
+    return session.ringHoles;
+  }
+
+  _hasUncoveredRingHole(session) {
+    const holes = this._relevantRawBackfillHoles(session);
+    if (!holes.length) return false;
     const store = session.hist;
     const covered = store ? store.covered('raw') : [];
     const step = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
-    for (let i = session.ringHoles.length - 1; i >= 0; i--) {
-      const hole = session.ringHoles[i];
+    for (let i = holes.length - 1; i >= 0; i--) {
+      const hole = holes[i];
       if (nextRequest(hole[0] + 1, hole[1], covered, step, 1)) return true;
     }
     return false;
   }
 
   // Auto-backfill ringHoles newest-first from board SD history via serialized query queue.
+  // Zoom-aware: only fetches 'raw' when raw detail is actually relevant to the current viewport.
   pumpBackfill(devId) {
     const id = Number(devId);
     const session = this.meters.get(id);
     if (!session || !this.ws?.connected || this._backfillActive.has(id)) return Promise.resolve(0);
     if (!this.isSessionLogged(session)) return Promise.resolve(0);
-    this._pruneRingHoles(session);
-    if (!session.ringHoles.length) return Promise.resolve(0);
+    const initialHoles = this._relevantRawBackfillHoles(session);
+    if (!initialHoles.length) return Promise.resolve(0);
     const pendingTimer = this._backfillRetryTimers.get(id);
     if (pendingTimer) {
       clearTimeout(pendingTimer);
@@ -1547,13 +1735,14 @@ export class UsbMeterStore {
           const store = this._ensureHist(cur);
           const pol = this.transportPolicyFor(id);
           const step = 1e6 / (cur.desc.sps > 0 ? cur.desc.sps : 50);
+          const holes = this._relevantRawBackfillHoles(cur);
           // Newest-first so the gap nearest "now" fills first
-          for (let i = cur.ringHoles.length - 1; i >= 0; i--) {
+          for (let i = holes.length - 1; i >= 0; i--) {
             if (signal.cancelled || this._disposed || !this.ws?.connected) {
               wasCancelled = true;
               break;
             }
-            const hole = cur.ringHoles[i];
+            const hole = holes[i];
             const req = nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, pol.detailPts);
             if (!req) continue;
             const added = await this._execLogSlice(cur, req.from, req.to, {
@@ -1623,18 +1812,94 @@ export class UsbMeterStore {
 
   // --- Seamless sync/async backlog stitching (usb_meter.log_query / pd_query) -
 
-  async _callLogQueryPage(params) {
-    const r = await this.ws.call('usb_meter.log_query', params);
+  async _callLogQueryPage(params, signal = null, meta = null) {
+    if (signal?.cancelled) return { __cancelled: true, cancelled: true };
+    const canPreemptRpc = !!(signal?.onCancel && (this.transport === 'ws' || this.transport === 'peer_fwd'));
+    const rpcPromise = this.ws.call('usb_meter.log_query', params);
+    let r;
+    if (canPreemptRpc) {
+      let detached = false;
+      r = await new Promise((resolve, reject) => {
+        let settled = false;
+        const off = signal.onCancel(() => {
+          if (settled) return;
+          settled = true;
+          detached = true;
+          resolve({ __cancelled: true, cancelled: true });
+        });
+        rpcPromise.then((res) => {
+          off();
+          if (detached) {
+            if (res?.pending && res.query_id) {
+              this._registerLateCancelledQuery(Number(res.query_id), meta);
+            } else if (res && !res.error && !res.cancelled) {
+              this._retainLateLogChunk(meta, res);
+            }
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            resolve(res);
+          }
+        }, (err) => {
+          off();
+          if (detached || settled) return;
+          settled = true;
+          reject(err);
+        });
+      });
+      if (detached) return r;
+    } else {
+      r = await rpcPromise;
+      if (signal?.cancelled) {
+        if (r?.pending && r.query_id) {
+          this._registerLateCancelledQuery(Number(r.query_id), meta);
+        } else if (r && !r.error && !r.cancelled) {
+          this._retainLateLogChunk(meta, r);
+        }
+        return { __cancelled: true, cancelled: true };
+      }
+    }
     if (r?.pending && r.query_id) {
-      return this._waitAsyncQuery(Number(r.query_id));
+      return this._waitAsyncQuery(Number(r.query_id), signal, meta);
     }
     return r;
   }
 
-  async _callPdQueryPage(params) {
-    const r = await this.ws.call('usb_meter.pd_query', params);
+  async _callPdQueryPage(params, signal = null) {
+    if (signal?.cancelled) return { __cancelled: true, cancelled: true };
+    const canPreemptRpc = !!(signal?.onCancel && (this.transport === 'ws' || this.transport === 'peer_fwd'));
+    const rpcPromise = this.ws.call('usb_meter.pd_query', params);
+    let r;
+    if (canPreemptRpc) {
+      let detached = false;
+      r = await new Promise((resolve, reject) => {
+        let settled = false;
+        const off = signal.onCancel(() => {
+          if (settled) return;
+          settled = true;
+          detached = true;
+          resolve({ __cancelled: true, cancelled: true });
+        });
+        rpcPromise.then((res) => {
+          off();
+          if (detached || settled) return;
+          settled = true;
+          resolve(res);
+        }, (err) => {
+          off();
+          if (detached || settled) return;
+          settled = true;
+          reject(err);
+        });
+      });
+      if (detached) return r;
+    } else {
+      r = await rpcPromise;
+      if (signal?.cancelled) return { __cancelled: true, cancelled: true };
+    }
     if (r?.pending && r.query_id) {
-      return this._waitAsyncQuery(Number(r.query_id));
+      return this._waitAsyncQuery(Number(r.query_id), signal, null);
     }
     return r;
   }
@@ -1767,6 +2032,7 @@ export class UsbMeterStore {
       t0Us: tStartUs,
       budget: this.histBudget,
     });
+    hist.listDisk().catch(() => {});
 
     const session = {
       id,
@@ -2127,9 +2393,11 @@ export class UsbMeterStore {
     }
     for (const q of this._pendingQueries.values()) {
       clearTimeout(q.timer);
+      q.offCancel?.();
       q.reject(new Error('disposed'));
     }
     this._pendingQueries.clear();
+    this._lateCancelledQueries.clear();
     this.viewportLoader.cancelAll();
     this._cancelAllQueries();
     this._clearBackfillTimers();

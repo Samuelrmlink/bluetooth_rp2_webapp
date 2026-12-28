@@ -1414,13 +1414,19 @@ export class AdaptiveChartGroup {
   }
 
   _notifyViewChange() {
+    const fromUs = Math.max(0, Math.floor(this._captureT0Us + this._xMin * 1e6));
+    const toUs = Math.max(0, Math.ceil(this._captureT0Us + this._xMax * 1e6));
+    const plotPx = this._shownWidth() || this.lastView?.plotPx || 600;
+    if (toUs > fromUs) {
+      this.lastView = { a: fromUs, b: toUs, plotPx };
+    }
     this.onViewChange?.({
       xMin: this._xMin,
       xMax: this._xMax,
       spanSeconds: Math.max(0, this._xMax - this._xMin),
       live: this.live,
-      fromUs: Math.max(0, Math.floor(this._captureT0Us + this._xMin * 1e6)),
-      toUs: Math.max(0, Math.ceil(this._captureT0Us + this._xMax * 1e6)),
+      fromUs,
+      toUs,
     });
   }
 
