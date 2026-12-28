@@ -312,15 +312,48 @@ class PeerSession {
             return { ok: false, status: res.status, unsupported: true };
           }
           if (res.status === 200) {
-            const buf = await new Promise((resolve, reject) => {
-              if (timer != null) clearTimeout(timer);
-              timer = setTimeout(() => {
-                if (ctrl) { try { ctrl.abort(); } catch {} }
-                reject(new Error('peer http body timeout'));
-              }, timeoutMs);
-              res.arrayBuffer().then(resolve, reject);
-            });
-            const bytes = new Uint8Array(buf);
+            // Large peer assets (e.g. 114 KB usb_meter/index.js.gz over WireGuard)
+            // legitimately take >5s total, so reset the stall timer on every chunk
+            // instead of aborting a healthy stream at the header timeout.
+            const stallMs = timeoutMs < 1000 ? timeoutMs : Math.max(timeoutMs, 10000);
+            const totalCapMs = timeoutMs < 1000 ? timeoutMs * 4 : Math.max(timeoutMs * 12, 60000);
+            let bytes;
+            if (res.body && typeof res.body.getReader === 'function') {
+              const reader = res.body.getReader();
+              const chunks = [];
+              let total = 0;
+              const deadline = Date.now() + totalCapMs;
+              while (true) {
+                const remain = Math.min(stallMs, Math.max(50, deadline - Date.now()));
+                const step = await new Promise((resolve, reject) => {
+                  if (timer != null) clearTimeout(timer);
+                  timer = setTimeout(() => {
+                    if (ctrl) { try { ctrl.abort(); } catch {} }
+                    try { reader.cancel?.(); } catch {}
+                    reject(new Error('peer http body stall'));
+                  }, remain);
+                  reader.read().then(resolve, reject);
+                });
+                if (step.done) break;
+                if (step.value?.byteLength) {
+                  chunks.push(step.value);
+                  total += step.value.byteLength;
+                }
+              }
+              bytes = new Uint8Array(total);
+              let off = 0;
+              for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
+            } else {
+              const buf = await new Promise((resolve, reject) => {
+                if (timer != null) clearTimeout(timer);
+                timer = setTimeout(() => {
+                  if (ctrl) { try { ctrl.abort(); } catch {} }
+                  reject(new Error('peer http body timeout'));
+                }, Math.max(timeoutMs, 15000));
+                res.arrayBuffer().then(resolve, reject);
+              });
+              bytes = new Uint8Array(buf);
+            }
             return { ok: true, status: 200, bytes, path: rel };
           }
           return { ok: false, status: res.status };
@@ -721,6 +754,7 @@ export class PeerHost {
       if (this.peers.get(name) !== row) return;
       row.info = info || {};
       row.session.info = row.info;
+      this.app._notifyMissingTiles?.();
       row.fails = 0;
       row.nextTry = 0;
 

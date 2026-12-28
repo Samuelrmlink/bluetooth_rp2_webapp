@@ -38,4 +38,28 @@ uint32_t pex_ui_tab_notify_path(const char *path, const char *reason,
 int pex_ui_tab_reload_op(const char *params, char *reply, size_t cap,
                          pex_ui_emit_fn emit, void *ctx);
 
+/* Platform probe hooks for ui.query (discovering filesystem js/pexui/<id> entries
+ * and probing whether each window's PEX backend module is running, loaded,
+ * installed, or missing). Any callback may be NULL. */
+typedef struct {
+    void (*list_ui_dirs)(void (*cb)(const char *id, void *cb_ctx), void *cb_ctx, void *ctx);
+    int  (*ui_entry_exists)(const char *id, void *ctx);
+    /* Probe a candidate module name (or window id). Returns "running", "loaded",
+     * "installed", or "missing". When matched, writes the resolved module name
+     * into resolved_mod (when non-NULL). */
+    const char *(*probe_module)(const char *name, int is_window_id,
+                                char *resolved_mod, size_t mod_cap, void *ctx);
+    void *ctx;
+} pex_ui_probe_t;
+
+/* Generate candidate PEX module names for a window id (exact id, underscore
+ * prefixes from longest to shortest, and final suffix). Returns count (0..max). */
+int pex_ui_tab_module_candidates(const char *id, char out[][24], int max);
+
+/* Handle a ui.query op: returns {"windows":[{id,title,entry,module,registered,
+ * ui_present,backend,can_start}, ...]}. Supports optional "id" and "module"
+ * filters in params JSON. Returns 0 on success, -1 on buffer overflow. */
+int pex_ui_tab_query_json(const char *params, const pex_ui_probe_t *probe,
+                          char *dst, size_t cap);
+
 #endif

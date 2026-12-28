@@ -32,6 +32,26 @@ static void emit(const char *topic, const char *json, void *ctx) {
     }
 }
 
+static void fake_list(void (*cb)(const char *, void *), void *cb_ctx, void *ctx) {
+    (void)ctx;
+    cb("anker_a1761", cb_ctx);
+    cb("rm_mode", cb_ctx);
+    cb("ghost_ui", cb_ctx);
+}
+
+static int fake_exists(const char *id, void *ctx) {
+    (void)ctx;
+    return strcmp(id, "anker_a1761") == 0 || strcmp(id, "rm_mode") == 0 || strcmp(id, "ghost_ui") == 0;
+}
+
+static const char *fake_probe(const char *name, int is_win, char *out, size_t cap, void *ctx) {
+    (void)ctx; (void)is_win;
+    if (strcmp(name, "anker") == 0) { snprintf(out, cap, "anker"); return "running"; }
+    if (strcmp(name, "rm_mode") == 0) { snprintf(out, cap, "rm_mode"); return "installed"; }
+    snprintf(out, cap, "ghost");
+    return "missing";
+}
+
 int main(void) {
     const char *entry = "js/pexui/pe128128/index.js";
     expect(pex_ui_tab_register("lcd", "bad.id", "LCD", entry, emit, 0) == -1, "a dotted id is refused");
@@ -149,6 +169,45 @@ int main(void) {
            "ui.reload rejects unknown scope");
     expect(pex_ui_tab_reload_op("{\"path\":\"../secret\"}", reply, sizeof reply, emit, 0) == -1,
            "ui.reload rejects .. in path");
+
+    /* ui.query: module candidate inference + registered/filesystem/missing probing */
+    char cands[6][24];
+    int nc = pex_ui_tab_module_candidates("usb_meter_km003c", cands, 6);
+    expect(nc == 4 && strcmp(cands[0], "usb_meter_km003c") == 0 &&
+           strcmp(cands[1], "usb_meter") == 0 && strcmp(cands[2], "usb") == 0 &&
+           strcmp(cands[3], "km003c") == 0,
+           "module candidates cover exact, prefixes, and suffix");
+
+    expect(pex_ui_tab_register("anker", "anker_a1761", "SOLIX C1000",
+                               "js/pexui/anker_a1761/index.js", emit, 0) == 0,
+           "register anker_a1761 for ui.query test");
+
+    /* Fake platform probe: anker running, rm_mode installed (stopped), ghost missing. */
+    pex_ui_probe_t probe = {
+        .list_ui_dirs = fake_list,
+        .ui_entry_exists = fake_exists,
+        .probe_module = fake_probe,
+        .ctx = NULL,
+    };
+
+    char qbuf[2048];
+    expect(pex_ui_tab_query_json("{}", &probe, qbuf, sizeof qbuf) == 0 &&
+           strstr(qbuf, "\"id\":\"anker_a1761\"") && strstr(qbuf, "\"backend\":\"running\"") &&
+           strstr(qbuf, "\"id\":\"rm_mode\"") && strstr(qbuf, "\"backend\":\"installed\"") &&
+           strstr(qbuf, "\"can_start\":true") &&
+           strstr(qbuf, "\"id\":\"ghost_ui\"") && strstr(qbuf, "\"backend\":\"missing\""),
+           "ui.query reports running, installed (can_start), and missing backends");
+
+    expect(pex_ui_tab_query_json("{\"id\":\"unknown_panel\"}", &probe, qbuf, sizeof qbuf) == 0 &&
+           strstr(qbuf, "\"id\":\"unknown_panel\"") && strstr(qbuf, "\"registered\":false") &&
+           strstr(qbuf, "\"ui_present\":false") && strstr(qbuf, "\"backend\":\"missing\""),
+           "ui.query by unknown id returns structured missing probe record");
+
+    expect(pex_ui_tab_query_json("{\"module\":\"rm_mode\"}", &probe, qbuf, sizeof qbuf) == 0 &&
+           strstr(qbuf, "\"id\":\"rm_mode\"") && !strstr(qbuf, "\"id\":\"anker_a1761\""),
+           "ui.query filters by module");
+
+    pex_ui_tab_release("anker", emit, 0);
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

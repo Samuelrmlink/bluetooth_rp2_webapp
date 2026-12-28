@@ -40,6 +40,7 @@ import {
 import { CORE_WINDOWS, WINDOW_ORDER, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions, unloadExtensions } from './extensions.js';
 import { startUiHost, SHELL_API } from './uihost.js';
+import { queryAllWindows, startWindowBackend, splitScopedWindowId } from './winquery.js';
 import { startLiveReload } from './livereload.js';
 import { createRegistry, loadFolderLaunchers, loadHostLaunchers, normalizeLauncher } from './launchers.js';
 import { CORE_SECTIONS, placeSection } from './settings/index.js';
@@ -329,7 +330,10 @@ class App {
       const f = this.windows.get(id)?.def.feature;
       if (f && !onScreen.includes(f)) onScreen.push(f);
     }
-    this.featuresReady = this.features.loadAll(this, onScreen).then(() => this._renderFeatureBar());
+    this.featuresReady = this.features.loadAll(this, onScreen).then(() => {
+      this._renderFeatureBar();
+      this._notifyMissingTiles();
+    });
   }
 
   _onFeature(id, st) {
@@ -572,6 +576,7 @@ class App {
       this._layout.setPaneTitle(id, remote ? `${w.def.title} [Local]` : w.def.title);
     }
     this.settingsModal.setDevices(list);
+    this._notifyMissingTiles();
     if (this._settingsPeer && !list.includes(this._settingsPeer)) {
       this.dropSettingsPeer();
       this._settingsPeer = '';
@@ -647,6 +652,21 @@ class App {
 
   window(paneId) {
     return this.windows.get(paneId)?.win ?? null;
+  }
+
+  get peers() {
+    return this.peerHost || null;
+  }
+
+  // Query local and/or LAN peer boards for available windows and whether each
+  // PEX module backend is running, loaded, installed (stopped), or missing.
+  queryWindows(opts = {}) {
+    return queryAllWindows(this, opts);
+  }
+
+  // Load/start the PEX backend for a window on its local or LAN peer board.
+  startWindowBackend(target, opts = {}) {
+    return startWindowBackend(this, target, opts);
   }
 
   // A window that arrives at runtime -- a device's. `create(el)` builds it.
@@ -871,6 +891,7 @@ class App {
       // place and displays its remembered title/group until it arrives.
       paneTitle: (id) => paneTitleFallback(id, this._paneMeta),
       paneParts: (id) => panePartsFallback(id, this._paneMeta),
+      onMissingTile: (id, ph) => this._wireMissingTile(id, ph),
     });
     this.wm = this._layout;
     if (!embed) this._layout.onCommit(() => this._persistLayout());
@@ -879,6 +900,229 @@ class App {
     this._layout.apply();
     const peer = q.get('peer');
     if (peer) this._layout.setPaneTitle('editor', peer);
+  }
+
+  _wireMissingTile(paneId, ph) {
+    if (!paneId || !ph || ph.querySelector('.backend-progress')) return;
+    const { board: targetBoard } = splitScopedWindowId(paneId);
+    const boardLabel = targetBoard === 'local' ? 'BTGW host (Local)' : `BTGW peer (${targetBoard})`;
+
+    const card = document.createElement('div');
+    card.className = 'backend-progress';
+
+    const makeStep = (label) => {
+      const row = document.createElement('div');
+      row.className = 'bp-step';
+      const dot = document.createElement('span');
+      dot.className = 'bp-dot bp-wait';
+      const name = document.createElement('span');
+      name.className = 'bp-name';
+      name.textContent = label;
+      const state = document.createElement('span');
+      state.className = 'bp-state';
+      row.append(dot, name, state);
+      return {
+        row,
+        set(kind, text) {
+          dot.className = `bp-dot bp-${kind}`;
+          state.textContent = text;
+        },
+      };
+    };
+
+    const hostStep = makeStep(boardLabel);
+    const modStep = makeStep('PEX backend');
+
+    const actions = document.createElement('div');
+    actions.className = 'pane-missing-actions';
+    const note = document.createElement('span');
+    note.className = 'pane-missing-note dim';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dropdown-toggle';
+    btn.textContent = 'Check status';
+    actions.append(btn, note);
+
+    card.append(hostStep.row, modStep.row, actions);
+    ph.appendChild(card);
+
+    let probedRec = null;
+    let running = false;
+    let rerunQueued = false;
+
+    const runCheck = async () => {
+      if (!ph.isConnected) return;
+      if (running) {
+        rerunQueued = true;
+        return;
+      }
+      running = true;
+      rerunQueued = false;
+      btn.disabled = true;
+      note.textContent = '';
+
+      // Step 1: Check BTGW board / host connectivity
+      const localUp = !!this.ws?.connected;
+      if (!localUp) {
+        hostStep.set('wait', 'Connecting to host…');
+        modStep.set('wait', 'Waiting for host…');
+        btn.textContent = 'Retry';
+        btn.disabled = false;
+        running = false;
+        return;
+      }
+
+      const fmtHostVer = (info) => {
+        const rawVer = String(info?.version || '').trim();
+        if (rawVer) return ` (v${rawVer.replace(/^v/i, '')})`;
+        const rawFw = String(info?.firmware || '').trim();
+        return rawFw ? ` (${rawFw})` : '';
+      };
+
+      if (targetBoard === 'local') {
+        hostStep.set('ok', `Connected${fmtHostVer(this.sysInfo)}`);
+      } else {
+        const peerRow = this.peerHost?.peers?.get(targetBoard);
+        if (!peerRow) {
+          if (!this.peerHost) {
+            hostStep.set('wait', 'Loading LAN peer discovery…');
+            modStep.set('wait', 'Waiting for peer…');
+            note.textContent = `Waiting for LAN peer subsystem to discover "${targetBoard}"…`;
+          } else {
+            hostStep.set('err', 'Not discovered on LAN');
+            modStep.set('wait', 'Waiting for peer…');
+            note.textContent = `Board "${targetBoard}" has not announced via mDNS yet.`;
+          }
+          btn.textContent = 'Re-check';
+          btn.disabled = false;
+          running = false;
+          if (rerunQueued && ph.isConnected) queueMicrotask(() => runCheck());
+          return;
+        }
+        hostStep.set('ok', `Available on LAN${fmtHostVer(peerRow.info)}`);
+      }
+
+      // Step 2: Query PEX module backend status (works even when module is absent/stopped)
+      modStep.set('wait', 'Probing PEX module…');
+      try {
+        const res = await this.queryWindows({
+          id: paneId,
+          includePeers: targetBoard !== 'local',
+          includeStopped: true,
+          includeBuiltin: false,
+        });
+        if (!ph.isConnected) return;
+        const rec = res.windows.find((w) => w.id === paneId) || res.windows[0] || null;
+        probedRec = rec;
+        if (!rec) {
+          modStep.set('err', 'Not found');
+          note.textContent = 'No matching PEX module or UI found on this board.';
+          btn.textContent = 'Re-check';
+          btn.removeAttribute('aria-pressed');
+        } else if (rec.backend === 'running') {
+          modStep.set('ok', `${rec.module || rec.baseId} running`);
+          note.textContent = rec.registered
+            ? 'Window registered — attaching…'
+            : 'Module is running; waiting for attached device or UI registration.';
+          btn.textContent = 'Re-check';
+          btn.removeAttribute('aria-pressed');
+        } else if (rec.canStart) {
+          modStep.set('warn', `${rec.module} ${rec.backend} (stopped)`);
+          note.textContent = `PEX module "${rec.module}" is ${rec.backend} on ${rec.board} but not running.`;
+          btn.textContent = `Start ${rec.module}`;
+          btn.setAttribute('aria-pressed', 'true');
+        } else {
+          const elsewhere = await this.queryWindows({
+            id: rec.baseId,
+            includePeers: true,
+            includeStopped: true,
+            includeBuiltin: false,
+          });
+          if (!ph.isConnected) return;
+          modStep.set('err', `${rec.module || rec.baseId} not installed`);
+          const others = elsewhere.windows
+            .filter((w) => w.board !== rec.board && w.backend !== 'missing')
+            .map((w) => `${w.board} (${w.backend})`);
+          note.textContent = others.length
+            ? `Not installed on ${rec.board}; available on ${others.join(', ')}.`
+            : `PEX module "${rec.module || rec.baseId}" is not installed on ${rec.board}.`;
+          btn.textContent = 'Re-check';
+          btn.removeAttribute('aria-pressed');
+        }
+      } catch (e) {
+        modStep.set('err', 'Probe failed');
+        note.textContent = e?.message || String(e);
+        btn.textContent = 'Retry';
+      } finally {
+        btn.disabled = false;
+        running = false;
+        if (rerunQueued && ph.isConnected) queueMicrotask(() => runCheck());
+      }
+    };
+
+    btn.addEventListener('click', async () => {
+      if (probedRec?.canStart) {
+        btn.disabled = true;
+        modStep.set('wait', `Starting ${probedRec.module}…`);
+        note.textContent = `Loading and starting "${probedRec.module}" on ${probedRec.board}…`;
+        const r = await this.startWindowBackend(probedRec);
+        if (r.ok) {
+          modStep.set('ok', `${probedRec.module} started`);
+          note.textContent = 'Syncing window UI…';
+          probedRec = null;
+          setTimeout(() => { if (ph.isConnected) runCheck(); }, 1200);
+        } else {
+          modStep.set('err', `Start failed`);
+          note.textContent = r.message || r.error || 'Could not start module.';
+          btn.disabled = false;
+        }
+        return;
+      }
+      await runCheck();
+    });
+
+    // Register for sys.info & peer updates so host firmware version and late-discovered
+    // LAN peers refresh automatically while this placeholder is mounted.
+    if (!this._missingTileChecks) this._missingTileChecks = new Set();
+    const checkIfConnected = () => {
+      if (!ph.isConnected) {
+        this._missingTileChecks.delete(checkIfConnected);
+        return;
+      }
+      runCheck();
+    };
+    this._missingTileChecks.add(checkIfConnected);
+
+    // Auto-run once on mount, again when WS opens, and (for peer tiles) once
+    // feature packs / mDNS peers arrive.
+    queueMicrotask(() => checkIfConnected());
+    if (this.ws?.on && !this.ws.connected) {
+      const off = this.ws.on('_open', () => {
+        off?.();
+        checkIfConnected();
+      });
+    }
+    if (targetBoard !== 'local') {
+      this.featuresReady?.then(() => {
+        if (ph.isConnected && !this.peerHost?.peers?.get(targetBoard)) {
+          // Give initial mdns.peers RPC a moment to settle after peers feature loads.
+          setTimeout(() => checkIfConnected(), 1200);
+        } else {
+          checkIfConnected();
+        }
+      });
+      if (this.ws?.on) {
+        const offPeer = this.ws.on('mdns.peer', () => {
+          if (!ph.isConnected) { offPeer?.(); return; }
+          setTimeout(() => checkIfConnected(), 250);
+        });
+      }
+    }
+  }
+
+  _notifyMissingTiles() {
+    if (!this._missingTileChecks) return;
+    for (const fn of [...this._missingTileChecks]) fn();
   }
 
   _collectLayoutMeta(state) {
@@ -1775,6 +2019,7 @@ class App {
         const liteTag = s.assets === 0 ? ' (Lite)' : '';
         info.textContent = s.firmware ? `firmware ${s.firmware}${liteTag}` : '';
         boardName(this.ws, s).then(showTabName);
+        this._notifyMissingTiles();
       } catch {
         info.textContent = '';
       }

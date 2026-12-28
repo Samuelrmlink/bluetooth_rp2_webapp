@@ -191,12 +191,13 @@ export class LayoutManager {
     active: index into layout.windows() to start focused on.
     onChange(): after every geometry pass. app.js re-measures uPlot here.
   */
-  constructor({ panes, layout, mode, active, onChange, paneTitle = null, paneParts = null, pinLast = [] }) {
+  constructor({ panes, layout, mode, active, onChange, paneTitle = null, paneParts = null, pinLast = [], onMissingTile = null }) {
     this._pinLast = pinLast;
     this._panes = new Map(panes.map((p) => [p.id, p]));
     this.layout = layout;
     this._onChange = onChange;
     this._onCommit = null;
+    this._onMissingTile = onMissingTile;
     // Names a pane that is not registered right now (a meter's, while the
     // meter is away) for the tile that is keeping its place.
     this._paneTitle = paneTitle;
@@ -624,7 +625,17 @@ export class LayoutManager {
       // in puts it exactly where it was.
       const ph = document.createElement('div');
       ph.className = 'tile-placeholder pane-missing dim';
-      ph.textContent = `${this.paneTitle(win.pane)} \u2014 not attached`;
+      ph.dataset.missingPane = win.pane;
+      const txt = `${this.paneTitle(win.pane)} \u2014 not attached`;
+      if (this._onMissingTile) {
+        const ttl = document.createElement('div');
+        ttl.className = 'pane-missing-title';
+        ttl.textContent = txt;
+        ph.appendChild(ttl);
+        this._onMissingTile(win.pane, ph);
+      } else {
+        ph.textContent = txt;
+      }
       body.appendChild(ph);
     }
 
@@ -771,12 +782,30 @@ export class LayoutManager {
     const wantTxt = win.pane ? `${this.paneTitle(win.pane)} \u2014 not attached` : 'Choose a pane above';
     const cur = body.firstElementChild;
     if (cur && body.children.length === 1 && cur.className === wantCls) {
-      if (cur.textContent !== wantTxt) cur.textContent = wantTxt;
-      return;
+      if (win.pane) {
+        if (cur.dataset?.missingPane === win.pane) {
+          const ttl = cur.querySelector?.('.pane-missing-title');
+          if (ttl && ttl.textContent !== wantTxt) ttl.textContent = wantTxt;
+          return;
+        }
+      } else {
+        if (cur.textContent !== wantTxt) cur.textContent = wantTxt;
+        return;
+      }
     }
     const ph = document.createElement('div');
     ph.className = wantCls;
-    ph.textContent = wantTxt;
+    if (win.pane && this._onMissingTile) {
+      ph.dataset.missingPane = win.pane;
+      const ttl = document.createElement('div');
+      ttl.className = 'pane-missing-title';
+      ttl.textContent = wantTxt;
+      ph.appendChild(ttl);
+      this._onMissingTile(win.pane, ph);
+    } else {
+      if (win.pane) ph.dataset.missingPane = win.pane;
+      ph.textContent = wantTxt;
+    }
     body.replaceChildren(ph);
   }
 

@@ -85,6 +85,10 @@ export class Dropdown {
     this._barSig = '';
     this._openBelow = true;
     this._hidden = loadHiddenFilters();
+    this._showStopped = false;
+    this._probing = false;
+    this._probed = []; // non-registered PEX windows discovered by app.queryWindows()
+    this._probeGen = 0;
 
     this._el = document.createElement('div');
     this._el.id = 'dropdown';
@@ -108,6 +112,8 @@ export class Dropdown {
       } else if (kind === 'category') {
         if (key === '__all__') this.clearHidden('categories');
         else this.toggleFilter('categories', key);
+      } else if (kind === 'stopped') {
+        this.setShowStopped(!this._showStopped);
       }
     });
 
@@ -162,6 +168,15 @@ export class Dropdown {
       this.close(false);
     }, true);
     this._list.addEventListener('click', (e) => {
+      const probedEl = e.target.closest?.('.dropdown-item-probed');
+      if (probedEl) {
+        const rec = probedEl._probedRec;
+        if (!rec?.canStart) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this._startProbed(rec, probedEl);
+        return;
+      }
       const item = e.target.closest?.('.dropdown-item');
       if (!item || item.getAttribute('aria-disabled') === 'true') return;
       this._index = Number(item.dataset.index);
@@ -204,6 +219,67 @@ export class Dropdown {
     set.clear();
     saveHiddenFilters(this._hidden);
     if (this.isOpen) this.refresh();
+  }
+
+  async setShowStopped(on) {
+    const next = !!on;
+    this._showStopped = next;
+    this._probeGen++;
+    if (!next) {
+      this._probing = false;
+      this._probed = [];
+      if (this.isOpen) this.refresh();
+      return;
+    }
+    const app = typeof window !== 'undefined' ? window.__btgwApp : null;
+    if (!app?.queryWindows) {
+      if (this.isOpen) this.refresh();
+      return;
+    }
+    const gen = this._probeGen;
+    this._probing = true;
+    if (this.isOpen) this.refresh();
+    try {
+      const res = await app.queryWindows({
+        includePeers: true,
+        includeStopped: true,
+        includeBuiltin: false,
+      });
+      if (gen !== this._probeGen || !this.isOpen) return;
+      this._probed = (res?.windows || []).filter((w) => !w.registered);
+    } catch {
+      if (gen !== this._probeGen) return;
+      this._probed = [];
+    } finally {
+      if (gen === this._probeGen) {
+        this._probing = false;
+        if (this.isOpen) this.refresh();
+      }
+    }
+  }
+
+  async _startProbed(rec, el) {
+    const app = typeof window !== 'undefined' ? window.__btgwApp : null;
+    if (!app?.startWindowBackend || !rec?.canStart) return;
+    const badge = el.querySelector?.('.dropdown-badge');
+    if (badge) badge.textContent = 'Starting…';
+    const sel = this._select;
+    const r = await app.startWindowBackend(rec);
+    if (r?.ok) {
+      this._probed = this._probed.filter((w) => w.id !== rec.id);
+      if (this.isOpen) this.refresh();
+      if (sel?.isConnected) {
+        const idx = [...sel.options].findIndex((o) => o.value === rec.id);
+        if (idx >= 0) {
+          sel.selectedIndex = idx;
+          sel.dispatchEvent(new Event('input', { bubbles: true }));
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          this.close(false);
+        }
+      }
+    } else if (badge) {
+      badge.textContent = r?.error || 'failed';
+    }
   }
 
   open(select) {
@@ -311,7 +387,8 @@ export class Dropdown {
     const cSig = showCats
       ? categories.map((c) => `${c}:${this.isVisible('categories', c) ? 1 : 0}`).join(',')
       : '';
-    const nextBarSig = `${bSig}|${cSig}`;
+    const canProbe = typeof window !== 'undefined' && typeof window.__btgwApp?.queryWindows === 'function';
+    const nextBarSig = `${bSig}|${cSig}|s:${canProbe ? (this._showStopped ? (this._probing ? 2 : 1) : 0) : -1}`;
     if (nextBarSig === this._barSig) return;
     this._barSig = nextBarSig;
 
@@ -358,6 +435,15 @@ export class Dropdown {
         row.appendChild(makeChip('category', c, c, on, `Show or hide ${c} windows`));
       }
       if (anyHidden) row.appendChild(makeChip('category', '__all__', 'All', null, 'Show all categories', 'dropdown-toggle-reset'));
+      if (canProbe) {
+        row.appendChild(makeChip(
+          'stopped',
+          '__stopped__',
+          this._probing ? 'Stopped…' : 'Stopped',
+          this._showStopped,
+          'Query local and LAN boards for stopped or missing-backend PEX windows',
+        ));
+      }
       rows.push(row);
     }
     this._bar.replaceChildren(...rows);
@@ -419,7 +505,18 @@ export class Dropdown {
     };
 
     const rows = [];
-    const sigParts = [this._barSig];
+    const probedVisible = (filterable && this._showStopped)
+      ? this._probed.filter((w) => {
+          const bKey = w.board || 'local';
+          if (!this.isVisible('boards', bKey)) return false;
+          if (w.category && categories.includes(w.category) && !this.isVisible('categories', w.category)) return false;
+          return true;
+        })
+      : [];
+    const probedSig = filterable && this._showStopped
+      ? `p:${this._probing ? 1 : 0}:${probedVisible.map((w) => `${w.id}:${w.backend}`).join(',')}`
+      : '';
+    const sigParts = [this._barSig, probedSig];
     let optIdx = 0;
     let realCount = 0;
 
@@ -450,9 +547,7 @@ export class Dropdown {
       }
     }
 
-    // If filters hid every real window, drop the lone "choose…" placeholder so
-    // the empty state message is shown instead.
-    if (filterable && realCount === 0) {
+    if (filterable && realCount === 0 && !probedVisible.length && !this._probing) {
       rows.length = 0;
       sigParts.push('empty');
     }
@@ -509,6 +604,39 @@ export class Dropdown {
         this._values.push(r.value);
         this._optIndices.push(r.optIdx);
         desired.push(item);
+      }
+    }
+
+    if (filterable && this._showStopped) {
+      const head = document.createElement('div');
+      head.className = 'dropdown-group';
+      head.dataset.group = '__stopped__';
+      head.textContent = this._probing ? 'Querying boards…' : 'Stopped / Available PEX';
+      desired.push(head);
+      if (this._probing && !probedVisible.length) {
+        const msg = document.createElement('div');
+        msg.className = 'dropdown-empty';
+        msg.textContent = 'Checking local & LAN PEX backends…';
+        desired.push(msg);
+      } else if (!probedVisible.length) {
+        const msg = document.createElement('div');
+        msg.className = 'dropdown-empty';
+        msg.textContent = 'No stopped PEX windows found';
+        desired.push(msg);
+      } else {
+        for (const w of probedVisible) {
+          const row = document.createElement('div');
+          row.className = 'dropdown-item dropdown-item-probed';
+          row._probedRec = w;
+          if (!w.canStart) row.setAttribute('aria-disabled', 'true');
+          const lbl = document.createElement('span');
+          lbl.textContent = w.board === 'local' ? w.title : `${w.title} [${w.board}]`;
+          const badge = document.createElement('span');
+          badge.className = w.canStart ? 'dropdown-badge dropdown-badge-start' : 'dropdown-badge';
+          badge.textContent = w.canStart ? `Start ${w.module}` : (w.backend === 'missing' ? 'no backend' : w.backend);
+          row.append(lbl, badge);
+          desired.push(row);
+        }
       }
     }
 
@@ -610,6 +738,10 @@ export class Dropdown {
     this._optIndices = [];
     this._sig = '';
     this._barSig = '';
+    this._showStopped = false;
+    this._probing = false;
+    this._probed = [];
+    this._probeGen++;
     if (!sel) return;
     sel._trigger?.setAttribute?.('aria-expanded', 'false');
     if (commit && optIdx != null && optIdx !== sel.selectedIndex && !sel.options[optIdx]?.disabled) {

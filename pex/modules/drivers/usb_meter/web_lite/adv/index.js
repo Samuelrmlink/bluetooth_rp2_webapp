@@ -1,4 +1,4 @@
-// On-demand launcher for USB Meters Advanced uPlot / LOD suite.
+// On-demand USB Meters Advanced launcher.
 export const MIN_SHELL_API = 1, UI_VERSION = '1.0.0', WIN_ID = 'usb_meter_adv', ADV_ENTRY = 'js/pexui/usb_meter/index.js';
 const SID = 'um-adv-st', instances = new WeakMap();
 let styleUsers = 0;
@@ -25,7 +25,7 @@ function layoutNeedsAdv(app) {
 
 function loadAdv(app, box, openAfter = false) {
   if (box.dead || instances.get(app) !== box) return Promise.resolve(null);
-  const open = () => openAfter && app?.show?.(app?.windows?.has?.('usb_meter.graph') ? 'usb_meter.graph' : 'usb_meter');
+  const G = 'usb_meter.graph', open = () => openAfter && app?.show?.(app?.window?.(G) || app?.windows?.has?.(G) ? G : 'usb_meter');
   if (box.mod) { open(); return Promise.resolve(box.mod); }
   if (box.p) return openAfter ? box.p.then((m) => (m && !box.dead && open(), m)) : box.p;
   box.set?.(`Loading ${ADV_ENTRY}…`, '', 'Loading…', true);

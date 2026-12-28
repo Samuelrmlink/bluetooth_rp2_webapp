@@ -27,12 +27,14 @@
 
 #define SLOTS 2
 #define HDR 640
-#define QMAX 1460
+#define BACK_QMAX 1460
+#define FRONT_QMAX 4380
 #define STALL_MS 8000
 #define POLL_TICKS 4
 
 typedef struct {
-    uint8_t data[QMAX];
+    uint8_t *data;
+    uint16_t cap;
     uint16_t len;
     uint16_t off;
 } q_t;
@@ -42,11 +44,14 @@ typedef struct slot {
     bool ws;
     bool ws_up;
     bool back_up;
+    bool back_eof;
     bool holding;
     struct tcp_pcb *front;
     struct tcp_pcb *back;
     q_t back_q;
     q_t front_q;
+    uint8_t back_buf[BACK_QMAX];
+    uint8_t front_buf[FRONT_QMAX];
     uint32_t preacked;
     uint32_t stall_ms;
     char hdr[HDR];
@@ -124,7 +129,7 @@ static void q_compact(q_t *q) {
 static bool q_put(q_t *q, const struct pbuf *p, uint16_t off, uint16_t n) {
     if (!n) return true;
     q_compact(q);
-    if ((uint32_t)q->len + n > QMAX) return false;
+    if ((uint32_t)q->len + n > q->cap) return false;
     if (pbuf_copy_partial(p, q->data + q->len, n, off) != n) return false;
     q->len = (uint16_t)(q->len + n);
     return true;
@@ -201,6 +206,7 @@ static void pump(slot_t *s) {
 
 static bool pending(const slot_t *s) {
     if (s->back && !s->back_up) return true;
+    if (s->back_eof) return true;
     if (s->hdr_off < s->hdr_len) return true;
     if (s->back_q.len) return true;
     if (s->front_q.len) return true;
@@ -215,6 +221,9 @@ static err_t on_poll(void *arg, struct tcp_pcb *tpcb) {
     uint16_t bl = s->back_q.len, fl = s->front_q.len, ho = s->hdr_off;
     bool was_up = s->back_up;
     pump(s);
+    if (s->back_eof && s->front_q.len == 0) {
+        return kill_slot(s, tpcb);
+    }
     /* back_up becoming true is the SYN completing. A connection that stays up
      * with nothing moving is not progress, or a retransmit would never expire. */
     bool progress = s->back_q.len != bl || s->front_q.len != fl || s->hdr_off != ho
@@ -311,7 +320,19 @@ static err_t back_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
     (void)err;
     slot_t *s = arg;
     if (!s || !s->used) { if (p) pbuf_free(p); return ERR_OK; }
-    if (!p) return kill_slot(s, tpcb);
+    if (!p) {
+        /* Backend closed (FIN). Close only the backend socket and finish
+         * draining any buffered front_q bytes to the browser before closing
+         * front so large HTTP responses never get truncated over slow links. */
+        s->back = NULL;
+        s->back_eof = true;
+        err_t r = pcb_shut(tpcb, tpcb);
+        pump(s);
+        if (s->front_q.len == 0) {
+            (void)kill_slot(s, NULL);
+        }
+        return r;
+    }
     if (s->ws) {
         int r = ws_take(s, p);
         if (r == WS_MEM) {
@@ -351,9 +372,13 @@ static void back_err(void *arg, err_t err) {
 }
 
 static err_t on_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
-    (void)tpcb; (void)len;
+    (void)len;
     slot_t *s = arg;
-    if (s && s->used) pump(s);
+    if (!s || !s->used) return ERR_OK;
+    pump(s);
+    if (s->back_eof && s->front_q.len == 0) {
+        return kill_slot(s, tpcb);
+    }
     return ERR_OK;
 }
 
@@ -423,6 +448,10 @@ bool peer_proxy_begin(struct tcp_pcb *front, const char *hdr, const char *method
     s->used = true;
     s->ws = ws;
     s->front = front;
+    s->back_q.data = s->back_buf;
+    s->back_q.cap = BACK_QMAX;
+    s->front_q.data = s->front_buf;
+    s->front_q.cap = FRONT_QMAX;
     ip4_addr_t addr;
     if (!ip4addr_aton(ip, &addr)) { s->used = false; fail(front, 404, "peer address is unusable"); return false; }
 
@@ -456,7 +485,7 @@ bool peer_proxy_begin(struct tcp_pcb *front, const char *hdr, const char *method
         s->hdr_len = (uint16_t)n;
         if (first && first->tot_len > body_off) {
             uint32_t bl = (uint32_t)(first->tot_len - body_off);
-            if (bl > QMAX) { s->used = false; fail(front, 500, "request too large"); return false; }
+            if (bl > s->back_q.cap) { s->used = false; fail(front, 500, "request too large"); return false; }
             pbuf_copy_partial(first, s->back_q.data, (uint16_t)bl, (uint16_t)body_off);
             s->back_q.len = (uint16_t)bl;
             s->preacked = bl;

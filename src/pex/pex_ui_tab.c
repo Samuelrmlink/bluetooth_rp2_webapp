@@ -5,6 +5,7 @@
 #include "pex/pex_ui_tab.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "api/json_escape.h"
@@ -399,4 +400,174 @@ int pex_ui_tab_reload_op(const char *params, char *reply, size_t cap,
         }
     }
     return 0;
+}
+
+static int add_cand(char out[][24], int count, int max, const char *s, size_t len) {
+    if (!s || len == 0 || len >= 24 || count >= max) { return count; }
+    char tmp[24];
+    memcpy(tmp, s, len);
+    tmp[len] = '\0';
+    if (!ident(tmp, 1, 23)) { return count; }
+    for (int i = 0; i < count; i++) {
+        if (strcmp(out[i], tmp) == 0) { return count; }
+    }
+    memcpy(out[count], tmp, len + 1);
+    return count + 1;
+}
+
+int pex_ui_tab_module_candidates(const char *id, char out[][24], int max) {
+    if (!id || !id[0] || !out || max <= 0) { return 0; }
+    size_t len = strlen(id);
+    int n = 0;
+    /* 1. Exact match (e.g. rm_mode -> rm_mode, usb_meter -> usb_meter). */
+    n = add_cand(out, n, max, id, len);
+    /* 2. Underscore-delimited prefixes, longest to shortest (usb_meter_adv -> usb_meter, anker_a1761 -> anker). */
+    for (size_t i = len; i > 0; i--) {
+        if (id[i - 1] == '_') {
+            n = add_cand(out, n, max, id, i - 1);
+        }
+    }
+    /* 3. Final suffix after last underscore (usb_meter_km003c -> km003c). */
+    const char *last_u = strrchr(id, '_');
+    if (last_u && last_u[1]) {
+        n = add_cand(out, n, max, last_u + 1, strlen(last_u + 1));
+    }
+    return n;
+}
+
+#define UI_QUERY_MAX 24
+
+typedef struct {
+    char id[UI_ID_N];
+    char title[UI_TITLE_N];
+    char entry[UI_ENTRY_N];
+    char module[UI_MOD_N];
+    uint8_t registered;
+} query_item_t;
+
+typedef struct {
+    query_item_t items[UI_QUERY_MAX];
+    int count;
+} query_list_t;
+
+static int query_find(const query_list_t *ql, const char *id) {
+    for (int i = 0; i < ql->count; i++) {
+        if (strcmp(ql->items[i].id, id) == 0) { return i; }
+    }
+    return -1;
+}
+
+static void on_fs_ui_dir(const char *id, void *cb_ctx) {
+    query_list_t *ql = (query_list_t *)cb_ctx;
+    if (!ql || !id || !ident(id, 1, UI_ID_N - 1)) { return; }
+    if (query_find(ql, id) >= 0) { return; }
+    if (ql->count >= UI_QUERY_MAX) { return; }
+    query_item_t *it = &ql->items[ql->count++];
+    memset(it, 0, sizeof *it);
+    snprintf(it->id, sizeof it->id, "%s", id);
+    snprintf(it->title, sizeof it->title, "%s", id);
+    snprintf(it->entry, sizeof it->entry, "js/pexui/%s/index.js", id);
+}
+
+int pex_ui_tab_query_json(const char *params, const pex_ui_probe_t *probe,
+                          char *dst, size_t cap) {
+    if (!dst || cap < 16) { return -1; }
+    char filter_id[UI_ID_N] = { 0 };
+    char filter_mod[UI_MOD_N] = { 0 };
+    if (params && params[0]) {
+        (void)json_str_field(params, "id", filter_id, sizeof filter_id);
+        (void)json_str_field(params, "module", filter_mod, sizeof filter_mod);
+    }
+
+    query_list_t *ql = (query_list_t *)calloc(1, sizeof *ql);
+    if (!ql) { return -1; }
+    int ret = -1;
+
+    /* 1. Registered live rows first (they carry authoritative title/module/entry). */
+    for (int i = 0; i < UI_SLOTS && ql->count < UI_QUERY_MAX; i++) {
+        if (!s_row[i].used) { continue; }
+        query_item_t *it = &ql->items[ql->count++];
+        memset(it, 0, sizeof *it);
+        snprintf(it->id, sizeof it->id, "%s", s_row[i].id);
+        snprintf(it->title, sizeof it->title, "%s", s_row[i].title);
+        snprintf(it->entry, sizeof it->entry, "%s", s_row[i].entry);
+        snprintf(it->module, sizeof it->module, "%s", s_row[i].module);
+        it->registered = 1;
+    }
+
+    /* 2. Filesystem-discovered js/pexui/<id> directories (even when backend stopped/missing). */
+    if (probe && probe->list_ui_dirs) {
+        probe->list_ui_dirs(on_fs_ui_dir, ql, probe->ctx);
+    }
+
+    /* 3. If caller queried a specific id not found yet, include a probe record for it. */
+    if (filter_id[0] && ident(filter_id, 1, UI_ID_N - 1) && query_find(ql, filter_id) < 0 &&
+        ql->count < UI_QUERY_MAX) {
+        query_item_t *it = &ql->items[ql->count++];
+        memset(it, 0, sizeof *it);
+        snprintf(it->id, sizeof it->id, "%s", filter_id);
+        snprintf(it->title, sizeof it->title, "%s", filter_id);
+        snprintf(it->entry, sizeof it->entry, "js/pexui/%s/index.js", filter_id);
+    }
+
+    size_t n = 0;
+    int wr = snprintf(dst, cap, "{\"windows\":[");
+    if (wr < 0 || (size_t)wr >= cap) { goto out; }
+    n = (size_t)wr;
+    int first = 1;
+
+    for (int i = 0; i < ql->count; i++) {
+        query_item_t *it = &ql->items[i];
+        if (filter_id[0] && strcmp(it->id, filter_id) != 0) { continue; }
+
+        int present = 0;
+        if (probe && probe->ui_entry_exists) {
+            present = probe->ui_entry_exists(it->id, probe->ctx) ? 1 : 0;
+        }
+        if (!it->registered && !present && !filter_id[0]) { continue; }
+
+        char resolved[UI_MOD_N] = { 0 };
+        const char *backend = "missing";
+        if (probe && probe->probe_module) {
+            if (it->module[0]) {
+                backend = probe->probe_module(it->module, 0, resolved, sizeof resolved, probe->ctx);
+            } else {
+                backend = probe->probe_module(it->id, 1, resolved, sizeof resolved, probe->ctx);
+            }
+            if (!backend || !backend[0]) { backend = "missing"; }
+        } else if (it->registered) {
+            backend = "running";
+        }
+
+        const char *mod = it->module[0] ? it->module : resolved;
+        if (filter_mod[0] && (!mod[0] || strcmp(mod, filter_mod) != 0)) { continue; }
+
+        int can_start = (strcmp(backend, "installed") == 0 || strcmp(backend, "loaded") == 0) && mod[0];
+
+        char eid[80], etitle[160], eentry[160], emod[64];
+        api_json_escape(eid, sizeof eid, it->id);
+        api_json_escape(etitle, sizeof etitle, it->title);
+        api_json_escape(eentry, sizeof eentry, it->entry);
+        api_json_escape(emod, sizeof emod, mod);
+
+        wr = snprintf(dst + n, cap - n,
+                      "%s{\"id\":\"%s\",\"title\":\"%s\",\"entry\":\"%s\",\"module\":\"%s\","
+                      "\"registered\":%s,\"ui_present\":%s,\"backend\":\"%s\",\"can_start\":%s}",
+                      first ? "" : ",",
+                      eid, etitle, eentry, emod,
+                      it->registered ? "true" : "false",
+                      present ? "true" : "false",
+                      backend,
+                      can_start ? "true" : "false");
+        if (wr < 0 || (size_t)wr >= cap - n) { goto out; }
+        n += (size_t)wr;
+        first = 0;
+    }
+
+    wr = snprintf(dst + n, cap - n, "]}");
+    if (wr < 0 || (size_t)wr >= cap - n) { goto out; }
+    ret = 0;
+out:
+    free(ql);
+    return ret;
 }

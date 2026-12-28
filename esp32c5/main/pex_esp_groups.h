@@ -37,6 +37,9 @@ uint32_t pex_esp_ui_emit_reload(const char *scope, const char *id,
 uint32_t pex_esp_ui_notify_path(const char *path, const char *reason);
 /* Handle WS / pex_bus_call "ui.reload" op (reads params.{scope,id,path,reason}). */
 int  pex_esp_ui_reload_op(const char *frame, char *dst, size_t cap, const char **err);
+/* Handle WS / pex_bus_call "ui.query" op (lists registered and js/pexui/<id> windows
+ * along with their PEX backend module presence/state). */
+int  pex_esp_ui_query_op(const char *frame, char *dst, size_t cap, const char **err);
 
 /* A websocket op a module registered. `frame` is the whole request. Writes
  * the module's JSON into dst. 0, PEX_BUS_NO_OP, or -1 with *err set. */

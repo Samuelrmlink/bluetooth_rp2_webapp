@@ -2735,12 +2735,13 @@ static int bus_builtin_hook(const char *op, const char *params_json, char *reply
         return (int)strlen(reply);
     }
     int is_ui_reload = !strcmp(op, "ui.reload");
+    int is_ui_query = !strcmp(op, "ui.query");
 #if CONFIG_BTGW_USBH_MAX3421
     int is_usb_op = !strncmp(op, "usb.", 4);
 #else
     int is_usb_op = 0;
 #endif
-    if (!is_ui_reload && !is_usb_op && strncmp(op, "psram.", 6) != 0) return PEX_ENOENT;
+    if (!is_ui_reload && !is_ui_query && !is_usb_op && strncmp(op, "psram.", 6) != 0) return PEX_ENOENT;
     /* Wrap params_json as {"params":...} so handlers can parse params.* */
     static char wrapped[512];
     int wn = snprintf(wrapped, sizeof wrapped, "{\"params\":%s}",
@@ -2749,6 +2750,8 @@ static int bus_builtin_hook(const char *op, const char *params_json, char *reply
     const char *err = NULL, *code = NULL;
     int rc = is_ui_reload
         ? pex_esp_ui_reload_op(wrapped, reply, cap, &err)
+        : is_ui_query
+            ? pex_esp_ui_query_op(wrapped, reply, cap, &err)
 #if CONFIG_BTGW_USBH_MAX3421
         : is_usb_op
             ? usbh_esp_rpc_op(op, wrapped, reply, cap, &err, &code)
@@ -2893,6 +2896,8 @@ static int dispatch_op(const char *frame, char *dst, size_t cap,
     else if (!strcmp(op, "ui.list")) {
         rc = pex_esp_ui_list_json(result, rcap);
         if (rc) err = "ui list too large";
+    } else if (!strcmp(op, "ui.query")) {
+        rc = pex_esp_ui_query_op(frame, result, rcap, &err);
     } else if (!strcmp(op, "ui.reload")) {
         rc = pex_esp_ui_reload_op(frame, result, rcap, &err);
     } else if (ble_web_owns(op)) rc = ble_web_op(op, frame, result, rcap, &err, &code);
