@@ -12,7 +12,7 @@ export class UiSection {
     d.className = 'sect';
     d.id = SECTION;
     d.innerHTML = `
-      <summary>UI</summary>
+      <summary>UI &amp; Transfers</summary>
       <div class="sect-body">
         <div class="row">
           <label for="layout-mode">Arrangement</label>
@@ -33,10 +33,11 @@ export class UiSection {
           operators. Off, the editor behaves like a plain text editor.</div>
         <hr>
         <div class="row">
-          <label><input type="checkbox" id="pref-http-bulk"> Prefer HTTP for bulk transfers</label>
+          <label><input type="checkbox" id="pref-http-bulk"> Use HTTP instead of WebSocket for bulk transfers &amp; assets</label>
         </div>
-        <div class="dim">Off (default) reuses the existing WebSocket to save TCP sockets and
-          RAM on the board; on uses HTTP Range slices for faster large transfers on LAN.</div>
+        <div class="dim">Off (default) reuses the existing WebSocket (with adaptive pipelining)
+          to save TCP sockets and RAM on the board; on uses bounded HTTP Range slices for faster
+          large downloads and peer assets on LAN.</div>
       </div>`;
     document.getElementById('settings-body').appendChild(d);
     this._mode = d.querySelector('#layout-mode');

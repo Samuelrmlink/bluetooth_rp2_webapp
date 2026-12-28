@@ -139,6 +139,7 @@ export class TransferPacer {
     this._trafficSamples = [];   // [{ at, bytes }]
     this._lastTrafficAt = -Infinity;
     this._baselineRpcMs = 0;
+    this._baselineBulkMs = 0;
     this._recentRpcMs = 0;
     this._lastRpcAt = -Infinity;
     this._inflightRpcs = 0;
@@ -237,8 +238,15 @@ export class TransferPacer {
     const rtt = Math.max(0, Number(ms) || 0);
     const now = this._now();
     this._lastRpcAt = now;
-    if (this._baselineRpcMs <= 0) {
-      this._baselineRpcMs = Math.min(rtt, 80);
+    const hadBaseline = this._baselineRpcMs > 0;
+    // On high-RTT WAN/WireGuard links where bulk reads have already established
+    // a steady baseline (e.g. 220-450ms), inherit that baseline so normal pings
+    // don't permanently look "severely congested". Without a prior bulk baseline
+    // (LAN or first-ever slow RPC), keep the strict 80ms floor.
+    if (!hadBaseline) {
+      this._baselineRpcMs = this._baselineBulkMs > 80
+        ? Math.min(rtt, this._baselineBulkMs)
+        : Math.min(rtt, 80);
     } else if (rtt < this._baselineRpcMs) {
       this._baselineRpcMs = this._baselineRpcMs * 0.7 + rtt * 0.3;
     } else {
@@ -249,8 +257,14 @@ export class TransferPacer {
       : rtt;
 
     if (this.preset.adaptive && !this._customMaxBps) {
-      const elevated = rtt >= HIGH_RTT_MS || (this._baselineRpcMs > 0 && rtt > this._baselineRpcMs * 2.5 && rtt > 80);
-      if (rtt >= SEVERE_RTT_MS) {
+      const delta = rtt - this._baselineRpcMs;
+      const severe = this._baselineBulkMs > 80
+        ? (delta >= SEVERE_RTT_MS && rtt >= this._baselineRpcMs * 1.8)
+        : (rtt >= SEVERE_RTT_MS);
+      const elevated = this._baselineBulkMs > 80
+        ? (delta >= HIGH_RTT_MS && rtt >= this._baselineRpcMs * 1.5)
+        : (rtt >= HIGH_RTT_MS || (this._baselineRpcMs > 0 && rtt > this._baselineRpcMs * 2.5 && rtt > 80));
+      if (severe) {
         this._autoCapBps = PACE_MODES.auto.minBytesPerSec;
       } else if (elevated) {
         this._autoCapBps = Math.max(
@@ -308,7 +322,19 @@ export class TransferPacer {
               () => {
                 const dt = pacer._now() - t0;
                 if (isBulkRead) {
-                  if (dt >= HIGH_RTT_MS) pacer.noteRpcLatency(dt);
+                  // Learn link baseline RTT (e.g., 220-450ms over WireGuard VPN) so
+                  // normal WAN RTT never false-triggers congestion, while sudden RTT
+                  // spikes above baseline still back off immediately.
+                  if (pacer._baselineBulkMs <= 0) {
+                    pacer._baselineBulkMs = dt;
+                  } else if (dt < pacer._baselineBulkMs) {
+                    pacer._baselineBulkMs = pacer._baselineBulkMs * 0.7 + dt * 0.3;
+                  } else {
+                    pacer._baselineBulkMs = pacer._baselineBulkMs * 0.95 + dt * 0.05;
+                  }
+                  if (dt > pacer._baselineBulkMs * 1.8 && (dt - pacer._baselineBulkMs) >= HIGH_RTT_MS) {
+                    pacer.noteRpcLatency(dt);
+                  }
                 } else {
                   pacer.endRpc(dt);
                 }
@@ -357,8 +383,19 @@ export class TransferPacer {
     if (!this.preset.adaptive || this._customMaxBps) return false;
     const live = this._liveTrafficStats(now);
     if (live.active || this._inflightRpcs > 0) return true;
-    if ((now - this._lastRpcAt) < 2000 && this._recentRpcMs >= HIGH_RTT_MS) return true;
+    const rpcThresh = this._baselineBulkMs > 80
+      ? Math.max(HIGH_RTT_MS, this._baselineRpcMs + HIGH_RTT_MS)
+      : HIGH_RTT_MS;
+    if ((now - this._lastRpcAt) < 2000 && this._recentRpcMs >= rpcThresh) return true;
     return false;
+  }
+
+  suggestedWindow(maxInflight = 6) {
+    const cap = Math.max(1, Number(maxInflight) || 1);
+    if (this._paused) return 0;
+    if (this._isCongested()) return 1;
+    if (this._mode === 'gentle') return Math.min(2, cap);
+    return cap;
   }
 
   get effectiveCapBps() {

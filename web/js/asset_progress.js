@@ -28,7 +28,8 @@ export function fmtAssetKb(bytes) {
 
 export class AssetProgressTracker {
   constructor() {
-    this._active = new Map(); // id -> { id, label, path, peer, transport, got, total, startedAt }
+    this._active = new Map(); // id -> { id, label, path, peer, transport, got, total, bps, startedAt }
+    this._recent = [];        // recently finished entries in current/last batch (max 8)
     this._doneCount = 0;
     this._doneBytes = 0;
     this._listeners = new Set();
@@ -48,6 +49,9 @@ export class AssetProgressTracker {
   }
 
   begin({ label = '', path = '', peer = '', transport = '', total = 0 } = {}) {
+    if (this._active.size === 0) {
+      this._recent = [];
+    }
     const id = `asset-${nextId++}`;
     const entry = {
       id,
@@ -57,21 +61,39 @@ export class AssetProgressTracker {
       transport: String(transport || ''),
       got: 0,
       total: Math.max(0, Number(total) || 0),
+      bps: 0,
       startedAt: Date.now(),
     };
     this._active.set(id, entry);
     this._emit();
 
     let finished = false;
-    const finish = (ok) => {
+    const finish = (ok, errMsg = '') => {
       if (finished) return;
       finished = true;
       const cur = this._active.get(id);
       if (cur) {
         this._active.delete(id);
+        const bytes = Math.max(cur.got, cur.total);
+        const elapsedMs = Math.max(1, Date.now() - cur.startedAt);
+        const avgBps = bytes > 0 ? Math.round((bytes * 1000) / elapsedMs) : cur.bps;
+        this._recent.unshift({
+          id: cur.id,
+          label: cur.label,
+          path: cur.path,
+          peer: cur.peer,
+          transport: cur.transport,
+          got: bytes,
+          total: bytes,
+          bps: avgBps,
+          elapsedMs,
+          ok: !!ok,
+          error: errMsg ? String(errMsg) : '',
+        });
+        if (this._recent.length > 8) this._recent.length = 8;
         if (ok) {
           this._doneCount += 1;
-          this._doneBytes += Math.max(cur.got, cur.total);
+          this._doneBytes += bytes;
         }
       }
       if (this._active.size === 0) {
@@ -83,7 +105,7 @@ export class AssetProgressTracker {
 
     return {
       id,
-      update: ({ got, total: nextTotal, label: nextLabel, transport: nextTransport } = {}) => {
+      update: ({ got, total: nextTotal, bps, label: nextLabel, transport: nextTransport } = {}) => {
         if (finished) return;
         const cur = this._active.get(id);
         if (!cur) return;
@@ -91,12 +113,31 @@ export class AssetProgressTracker {
         if (nextTotal != null && Number.isFinite(Number(nextTotal)) && Number(nextTotal) > 0) {
           cur.total = Number(nextTotal);
         }
+        if (bps != null && Number.isFinite(Number(bps)) && Number(bps) >= 0) {
+          cur.bps = Math.round(Number(bps));
+        } else if (cur.got > 0) {
+          const dt = Math.max(50, Date.now() - cur.startedAt);
+          cur.bps = Math.round((cur.got * 1000) / dt);
+        }
         if (nextLabel) cur.label = String(nextLabel);
         if (nextTransport) cur.transport = String(nextTransport);
         this._emit();
       },
       done: () => finish(true),
-      fail: () => finish(false),
+      fail: (err) => finish(false, err?.message || err || ''),
+    };
+  }
+
+  details() {
+    const now = Date.now();
+    const active = [...this._active.values()].map((a) => ({
+      ...a,
+      elapsedMs: Math.max(0, now - a.startedAt),
+      frac: a.total > 0 ? Math.max(0, Math.min(1, a.got / a.total)) : 0,
+    }));
+    return {
+      active,
+      recent: this._recent.slice(),
     };
   }
 
@@ -159,6 +200,7 @@ export class AssetProgressTracker {
         transport: cur.transport,
         got: cur.got,
         total: cur.total,
+        bps: cur.bps,
         frac: cur.total > 0 ? Math.max(0, Math.min(1, cur.got / cur.total)) : 0,
       },
     };
@@ -166,6 +208,7 @@ export class AssetProgressTracker {
 
   clear() {
     this._active.clear();
+    this._recent = [];
     this._doneCount = 0;
     this._doneBytes = 0;
     this._emit();

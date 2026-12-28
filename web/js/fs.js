@@ -213,7 +213,8 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       const prog = onProgress ? ({ got, total }) => onProgress({ got, total, raw: got }) : undefined;
       let fetchedPath = clean;
       let gzTried = false;
-      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: FILE_RAW, pacer });
+      const maxInflight = (transport === 'ble' || transport === 'serial') ? 1 : undefined;
+      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: FILE_RAW, pacer, maxInflight });
       if (!r.ok && r.aborted) return { ok: false, aborted: true, error: 'aborted' };
       if (!r.ok && isWsUnknownOp(r)) {
         unsupported.add('fs.read');
@@ -224,7 +225,7 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       if (!r.ok && !raw && !isGz(clean) && isWsNotFound(r)) {
         gzTried = true;
         fetchedPath = `${clean}.gz`;
-        const r2 = await readChunks(callWs, fetchedPath, { signal, onProgress: prog, raw: FILE_RAW, pacer });
+        const r2 = await readChunks(callWs, fetchedPath, { signal, onProgress: prog, raw: FILE_RAW, pacer, maxInflight });
         if (!r2.ok && r2.aborted) return { ok: false, aborted: true, error: 'aborted' };
         if (r2.ok) r = r2;
       }

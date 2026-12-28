@@ -20,7 +20,7 @@
 
 import { WsApi } from './wsapi.js';
 import { SessionFreshness } from './freshness.js';
-import { assetProgress, formatAssetProgress } from './asset_progress.js';
+import { assetProgress, formatAssetProgress, fmtAssetKb } from './asset_progress.js';
 import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from './board_import.js';
 import { Bus } from './bus.js';
 import { Layout } from './tiles.js';
@@ -348,6 +348,8 @@ class App {
   // appear as each arrives; the toolbar shows how far along it is.
   _startFeatures() {
     this._featureBar = document.getElementById('feature-progress');
+    this._featurePop = null;
+    this._wireFeatureProgressPopover();
     this.features.onChange((id, st) => this._onFeature(id, st));
     assetProgress.onChange(() => this._renderFeatureBar());
     const onScreen = [];
@@ -459,6 +461,106 @@ class App {
       : 'Web app updated — click to reload page';
   }
 
+  _wireFeatureProgressPopover() {
+    const bar = this._featureBar;
+    if (!bar || this._featurePop) return;
+    const pop = document.createElement('div');
+    pop.id = 'feature-progress-popover';
+    pop.className = 'fp-pop';
+    pop.hidden = true;
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Active transfers');
+    document.body.appendChild(pop);
+    this._featurePop = pop;
+
+    const closePop = () => {
+      pop.hidden = true;
+      bar.setAttribute('aria-expanded', 'false');
+    };
+    const openPop = () => {
+      pop.hidden = false;
+      bar.setAttribute('aria-expanded', 'true');
+      const r = bar.getBoundingClientRect();
+      const top = Math.min(window.innerHeight - 60, Math.max(36, Math.round(r.bottom + 6)));
+      const left = Math.min(window.innerWidth - 398, Math.max(8, Math.round(r.left)));
+      pop.style.top = `${top}px`;
+      pop.style.left = `${left}px`;
+      this._renderFeaturePopover();
+    };
+    bar.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (pop.hidden) openPop();
+      else closePop();
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (pop.hidden) return;
+      if (pop.contains(e.target) || bar.contains(e.target)) return;
+      closePop();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !pop.hidden) closePop();
+    });
+    pop.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('[data-fp-settings]');
+      if (btn) {
+        closePop();
+        this.settingsModal?.open?.('sect-ui');
+      }
+    });
+  }
+
+  _renderFeaturePopover() {
+    const pop = this._featurePop;
+    if (!pop || pop.hidden) return;
+    const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const fmtRate = (bps) => (bps > 0 ? `${fmtAssetKb(bps)}/s` : '');
+    const t = this.ws?.transport || 'ws';
+    const modeLbl = t === 'ble' ? 'BLE NUS' : t === 'serial' ? 'USB Serial' : (this.prefs?.preferHttpBulk ? 'HTTP Range' : 'WebSocket');
+
+    const rows = [];
+    // 1. Active feature packs
+    for (const [id, st] of this.features?.status || []) {
+      if (st.state !== 'loading' && st.state !== 'waiting') continue;
+      const title = this.features.table?.[id]?.title || id;
+      const total = Number(st.total) || 0;
+      const got = Number(st.got) || 0;
+      const pct = total > 0 ? Math.min(100, Math.round((got / total) * 100)) : 0;
+      const meta = st.state === 'waiting'
+        ? 'Queued'
+        : (total > 0 ? `${fmtAssetKb(got)} / ${fmtAssetKb(total)} (${pct}%)` : 'Loading…');
+      rows.push(`<div class="fp-pop-item"><div class="fp-pop-row"><span class="fp-pop-name">${esc(title)}</span><span class="fp-pop-pill">Pack</span></div><div class="fp-pop-track"><div class="fp-pop-fill" style="width:${pct}%"></div></div><div class="fp-pop-meta"><span>${esc(meta)}</span><span></span></div></div>`);
+    }
+
+    // 2. Active board/peer/lib asset transfers
+    const det = assetProgress.details();
+    for (const a of det.active) {
+      const pct = a.total > 0 ? Math.min(100, Math.round(a.frac * 100)) : 0;
+      const sz = a.total > 0 ? `${fmtAssetKb(a.got)} / ${fmtAssetKb(a.total)} (${pct}%)` : (a.got > 0 ? fmtAssetKb(a.got) : 'Starting…');
+      const rate = fmtRate(a.bps);
+      const sec = a.elapsedMs >= 1000 ? `${(a.elapsedMs / 1000).toFixed(1)}s` : '';
+      rows.push(`<div class="fp-pop-item"><div class="fp-pop-row"><span class="fp-pop-name" title="${esc(a.path)}">${esc(a.label)}</span>${a.transport ? `<span class="fp-pop-pill">${esc(a.transport)}</span>` : ''}</div><div class="fp-pop-track"><div class="fp-pop-fill" style="width:${a.total > 0 ? pct : 35}%"></div></div><div class="fp-pop-meta"><span>${esc(sz)}</span><span>${esc([rate, sec].filter(Boolean).join(' · '))}</span></div></div>`);
+    }
+
+    // 3. Recently completed items in this batch
+    for (const r of det.recent.slice(0, 5)) {
+      const mark = r.ok ? '✓' : '✕';
+      const sec = r.elapsedMs >= 1000 ? `${(r.elapsedMs / 1000).toFixed(1)}s` : `${r.elapsedMs}ms`;
+      const meta = r.ok
+        ? `${fmtAssetKb(r.total)} in ${sec}${r.bps > 0 ? ` (${fmtRate(r.bps)})` : ''}`
+        : (r.error || 'Failed');
+      rows.push(`<div class="fp-pop-item fp-pop-done"><div class="fp-pop-row"><span class="fp-pop-name">${mark} ${esc(r.label)}</span>${r.transport ? `<span class="fp-pop-pill">${esc(r.transport)}</span>` : ''}</div><div class="fp-pop-meta"><span>${esc(meta)}</span><span></span></div></div>`);
+    }
+
+    if (!rows.length) {
+      rows.push('<div class="dim">All assets loaded.</div>');
+    }
+
+    pop.innerHTML = `
+      <div class="fp-pop-hdr"><span>Asset &amp; Feature Transfers</span><span class="fp-pop-mode">${esc(modeLbl)}</span></div>
+      <div class="fp-pop-list">${rows.join('')}</div>
+      <div class="fp-pop-foot"><span class="dim">Transport setting: Settings → UI &amp; Transfers</span><button type="button" class="pane-btn" data-fp-settings="1">Settings…</button></div>`;
+  }
+
   _renderFeatureBar() {
     const bar = this._featureBar;
     if (!bar) return;
@@ -478,6 +580,7 @@ class App {
           ? `Loading ${s.current.title} (${s.done + 1} of ${s.total})`
           : `Loading (${s.done} of ${s.total})`;
       }
+      this._renderFeaturePopover();
       return;
     }
     const ap = formatAssetProgress(assetProgress.summary());
@@ -487,6 +590,9 @@ class App {
         fill.classList.remove('fp-indet');
         fill.style.width = '0%';
       }
+      if (this._featurePop && !this._featurePop.hidden) {
+        this._renderFeaturePopover();
+      }
       return;
     }
     if (fill) {
@@ -494,6 +600,7 @@ class App {
       fill.style.width = ap.indeterminate ? '35%' : `${Math.round(ap.frac * 100)}%`;
     }
     if (txt) txt.textContent = ap.text;
+    this._renderFeaturePopover();
   }
 
   // The real window into a LazyWindow's place, in the state it was left in.
@@ -1900,9 +2007,14 @@ class App {
         }
         setSd(fsSupportsSd() && (s.modules || []).includes('sd'));    // the editor's sd/ folder (fs.js)
         this._gateWindows(s);
-        const liteTag = s.assets === 0 ? ' (Lite)' : '';
-        info.textContent = s.firmware ? `firmware ${s.firmware}${liteTag}` : '';
-        boardName(this.ws, s).then(showTabName);
+        const liteTag = s.assets === 0 ? 'Lite' : '';
+        info.textContent = liteTag;
+        const verTag = s.version ? `v${String(s.version).replace(/^v/i, '')}` : '';
+        status.title = [s.name || s.board || '', verTag].filter(Boolean).join(' · ');
+        boardName(this.ws, s).then((nm) => {
+          showTabName(nm);
+          if (nm) status.title = [nm, verTag].filter(Boolean).join(' · ');
+        });
       } catch {
         info.textContent = '';
       } finally {

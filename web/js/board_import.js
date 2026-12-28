@@ -254,7 +254,7 @@ export async function boardAssetUrl(path, {
     : null;
   const emitProg = (st = {}) => {
     const via = st.via || st.transport || initialVia;
-    tracker?.update({ got: st.got, total: st.total, transport: via });
+    tracker?.update({ got: st.got, total: st.total, bps: st.bps, transport: via });
     onProgress?.({
       path: norm,
       label: shortAssetLabel(norm, resolvedPeer),
@@ -438,7 +438,7 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
     : null;
   const emitProg = (st = {}) => {
     const via = st.via || st.transport || initialVia;
-    tracker?.update({ got: st.got, total: st.total, transport: via });
+    tracker?.update({ got: st.got, total: st.total, bps: st.bps, transport: via });
     onProgress?.({
       path: norm,
       label: shortAssetLabel(norm, resolvedPeer),

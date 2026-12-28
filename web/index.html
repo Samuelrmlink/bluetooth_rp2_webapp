@@ -56,10 +56,10 @@
   <a id="lan-ui-link" class="host-btn lan-link" target="_blank" rel="noopener" hidden title="Open this board's local LAN web UI in a new tab">Open LAN UI ↗</a>
   <button id="reload-ui-btn" class="host-btn reload-ui-btn" type="button" hidden title="Web app updated — click to reload page">Reload UI ↻</button>
   <nav id="launchers" translate="no" aria-label="Apps"></nav>
-  <!-- The features still loading after the page is up (js/features.js). -->
-  <div id="feature-progress" role="progressbar" aria-label="Loading features" hidden>
+  <!-- The features & board assets loading (js/features.js, js/asset_progress.js). -->
+  <button id="feature-progress" type="button" role="progressbar" aria-label="Loading assets" aria-expanded="false" title="Click for transfer details" hidden>
     <span class="fp-text"></span><span class="fp-bar"><span class="fp-fill"></span></span>
-  </div>
+  </button>
   <span class="spacer"></span>
   <button id="jobs-btn" class="tool-btn jobs-btn" type="button" hidden
           title="Operations" aria-label="Operations">

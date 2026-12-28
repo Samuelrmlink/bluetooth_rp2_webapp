@@ -312,12 +312,16 @@ export async function* downloadFileChunks(opts = {}) {
         throw Object.assign(new Error('No WebSocket connection available for file download'), { offline: true });
       }
       const via = wsTransport === 'ble' ? 'BLE' : wsTransport === 'serial' ? 'Serial' : 'WS';
+      const maxInflight = (wsTransport === 'ble' || wsTransport === 'serial')
+        ? 1
+        : (peer ? 6 : 12);
       for await (const step of streamChunks(wsCall, clean, {
         signal,
         node: wsNode,
         raw: rawChunkBytes,
         startOffset: offset,
         pacer: activePacer,
+        maxInflight,
       })) {
         offset = step.offset + step.chunk.length;
         if (step.total > 0) total = step.total;

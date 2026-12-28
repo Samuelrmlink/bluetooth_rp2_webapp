@@ -354,3 +354,66 @@ test('USB Meters (Adv) launcher forwards live asset progress to UI and opens usb
 
   unregisterAdv(fakeApp);
 });
+
+test('wsfile readChunks adaptive pipelining reassembles out-of-order replies, slashes cwnd on busy, and keeps sd/ sequential', async () => {
+  const { readChunks } = await import('../../js/xfer/wsfile.js');
+  const payload = new Uint8Array(480 * 14 + 123);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 29 + (i >> 6)) & 0xff;
+
+  let inflight = 0;
+  let peakInflight = 0;
+  let busyInjected = false;
+  const call = async (op, params) => {
+    inflight++;
+    if (inflight > peakInflight) peakInflight = inflight;
+    // Deliberately vary latency so replies arrive out-of-order!
+    const delay = ((params.offset / 480) % 2 === 0) ? 12 : 3;
+    await new Promise((r) => setTimeout(r, delay));
+    inflight--;
+    if (!busyInjected && params.offset === 480 * 4) {
+      busyInjected = true;
+      const e = new Error('telemetry has the link');
+      e.code = 'busy';
+      throw e;
+    }
+    const len = Math.min(params.len || 480, payload.length - params.offset);
+    const slice = payload.subarray(params.offset, params.offset + len);
+    return {
+      offset: params.offset,
+      size: payload.length,
+      n: slice.length,
+      eof: params.offset + slice.length >= payload.length,
+      data: b64encode(slice),
+    };
+  };
+
+  const res = await readChunks(call, 'js/libs/tsgraph.js.gz');
+  assert.equal(res.ok, true);
+  assert.equal(busyInjected, true);
+  assert.ok(peakInflight >= 3, `expected pipelined inflight >= 3, got ${peakInflight}`);
+  assert.deepEqual(res.bytes, payload, 'out-of-order + busy retry must reassemble byte-for-byte');
+
+  // SD card paths stay strictly sequential (peakInflight === 1)
+  let sdPeak = 0;
+  let sdIn = 0;
+  const sdCall = async (op, params) => {
+    sdIn++;
+    if (sdIn > sdPeak) sdPeak = sdIn;
+    await new Promise((r) => setTimeout(r, 4));
+    sdIn--;
+    const len = Math.min(params.len || 480, payload.length - params.offset);
+    const slice = payload.subarray(params.offset, params.offset + len);
+    return {
+      offset: params.offset,
+      size: payload.length,
+      n: slice.length,
+      eof: params.offset + slice.length >= payload.length,
+      data: b64encode(slice),
+    };
+  };
+  const sdRes = await readChunks(sdCall, 'sd/test.bin');
+  assert.equal(sdRes.ok, true);
+  assert.equal(sdPeak, 1, 'sd/ paths must remain single-slot sequential');
+  assert.deepEqual(sdRes.bytes, payload);
+});
+
