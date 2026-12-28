@@ -218,11 +218,14 @@ test('board_import: loadBoardModuleBlob defers dynamic board-local imports (incl
 
   const realUsbMeterPath = resolve(REPO_ROOT, 'pex/modules/drivers/usb_meter/web/dist/index.js');
   const realUsbMeterSrc = readFileSync(realUsbMeterPath, 'utf8');
+  const realUsbGraphPath = resolve(REPO_ROOT, 'pex/modules/drivers/usb_meter/web/dist/graph.js');
+  const realUsbGraphSrc = readFileSync(realUsbGraphPath, 'utf8');
   const realTsgraphPath = resolve(REPO_ROOT, 'web/js/libs/tsgraph/dist/tsgraph.js');
   const realTsgraphSrc = readFileSync(realTsgraphPath, 'utf8');
 
   const files = {
     'js/pexui/usb_meter/index.js': realUsbMeterSrc,
+    'js/pexui/usb_meter/graph.js': realUsbGraphSrc,
     'js/libs/tsgraph.js': realTsgraphSrc,
     'js/pexui/usb_meter/sqlite.js': 'import { h } from "./sqlite_helper.js"; export const parseCaptureDb = () => h;',
     'js/pexui/usb_meter/sqlite_helper.js': 'export const h = "parsed-ok";',
@@ -261,12 +264,14 @@ test('board_import: loadBoardModuleBlob defers dynamic board-local imports (incl
 
     assert.deepEqual(
       fetchedMeter,
-      ['js/pexui/usb_meter/index.js', 'js/libs/tsgraph.js'],
-      'tsgraph.js resolved as shared board lib; sqlite.js must NOT be downloaded eagerly',
+      ['js/pexui/usb_meter/index.js'],
+      'core usb_meter bundle (Readout/USB-PD/Hub) must NOT download graph.js, tsgraph.js, or sqlite.js eagerly',
     );
     const meterRewritten = await stub.blobs.get(meterUrl).text();
     const dynMatch = /globalThis\.__btgwBoardDynImport\("([^"]+)","js\/pexui\/usb_meter\/sqlite\.js"\)/.exec(meterRewritten);
     assert.ok(dynMatch, 'dynamic import("./sqlite.js") rewritten to globalThis.__btgwBoardDynImport(...)');
+    const graphDynMatch = /globalThis\.__btgwBoardDynImport\("([^"]+)","js\/pexui\/usb_meter\/graph\.js"\)/.exec(meterRewritten);
+    assert.ok(graphDynMatch, 'dynamic import("./graph.js") rewritten to globalThis.__btgwBoardDynImport(...)');
     assert.equal(typeof globalThis.__btgwBoardDynImport, 'function');
 
     // Static core imports were rewritten to pack URLs
@@ -275,22 +280,29 @@ test('board_import: loadBoardModuleBlob defers dynamic board-local imports (incl
     const leftover = meterRewritten.match(/(?:import|export)[^;\n]{0,120}(?:from\s*|\(\s*)['"]\.\.?\//g);
     assert.equal(leftover, null, `no unrewritten relative imports allowed: ${JSON.stringify(leftover)}`);
 
-    // 2. Now actually execute the dynamic import -> lazily fetches sqlite.js AND its static sibling sqlite_helper.js
+    // 2a. Lazily loading graph.js pulls in graph.js AND its tsgraph.js dependency on demand
+    const graphMod = await globalThis.__btgwBoardDynImport(graphDynMatch[1], 'js/pexui/usb_meter/graph.js');
+    assert.ok(graphMod.url.startsWith('blob:'));
+    assert.ok(fetchedMeter.includes('js/pexui/usb_meter/graph.js'), 'graph.js fetched lazily');
+    assert.ok(fetchedMeter.includes('js/libs/tsgraph.js'), 'tsgraph.js fetched lazily only when graph.js loads');
+
+    // 2b. Now actually execute the dynamic import -> lazily fetches sqlite.js AND its static sibling sqlite_helper.js
     const token = dynMatch[1];
     const mod1 = await globalThis.__btgwBoardDynImport(token, 'js/pexui/usb_meter/sqlite.js');
     assert.deepEqual(fetchedMeter, [
       'js/pexui/usb_meter/index.js',
+      'js/pexui/usb_meter/graph.js',
       'js/libs/tsgraph.js',
       'js/pexui/usb_meter/sqlite.js',
       'js/pexui/usb_meter/sqlite_helper.js',
     ]);
-    assert.equal(importedBlobs.length, 1);
+    assert.equal(importedBlobs.length, 2);
     assert.match(mod1.src, /from "blob:usb-meter-test-/);
 
     // Second invocation reuses cached promise without refetching
     const mod2 = await globalThis.__btgwBoardDynImport(token, 'js/pexui/usb_meter/sqlite.js');
     assert.equal(mod2, mod1);
-    assert.equal(fetchedMeter.length, 4);
+    assert.equal(fetchedMeter.length, 5);
 
     // 3. Verify static sibling imports ARE still eagerly resolved while dynamic siblings stay lazy
     const fetchedDemo = [];

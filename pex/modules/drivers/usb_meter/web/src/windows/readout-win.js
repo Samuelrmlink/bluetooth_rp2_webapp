@@ -8,6 +8,7 @@
 // - Pure rAF pushSeq + stateSeq redraw gating (zero fixed-interval polling).
 
 import { READOUT_THEMES, ReadoutHost } from '../values/index.js';
+import { syncSelectOptions } from '../host-deps.js';
 import { WIN_IDS } from '../state.js';
 
 function sourceLabel(s) {
@@ -374,13 +375,11 @@ export class UsbMeterReadoutWindow {
     // Auto-hide meter picker when only 0 or 1 source exists
     this._srcSel.hidden = sources.length <= 1;
     if (sources.length > 1) {
-      this._srcSel.replaceChildren(...sources.map((s) => {
-        const o = document.createElement('option');
-        o.value = s.id;
-        o.textContent = sourceLabel(s);
-        return o;
-      }));
-      if (src) this._srcSel.value = src.id;
+      syncSelectOptions(
+        this._srcSel,
+        sources.map((s) => ({ value: s.id, label: sourceLabel(s) })),
+        src ? src.id : undefined,
+      );
     }
 
     const m = src && src.kind === 'meter' ? src : null;

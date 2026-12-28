@@ -211,13 +211,13 @@ test('all three USB meter lite modules have zero static imports, strict isolatio
   assert.equal(/\b(km003c|pdtest|qctest|cc1|cc2|usb_meter\.pd)\b/i.test(srcK1), false, 'km001 must be PD/KM003C-free');
   assert.equal(/\b(km001|record_start|record_clear|record_config|counters_refresh)\b/i.test(srcK3), false, 'km003c must be KM001-free');
 
-  // Compact budgets (dramatically smaller than 116 KB advanced uPlot bundle)
-  assert.ok(Buffer.byteLength(srcK3, 'utf8') <= 28 * 1024, 'km003c raw size compact');
-  assert.ok(gzipSync(srcK3, { level: 9 }).length <= 10.5 * 1024, 'km003c gzip size compact');
+  // Compact budgets (dramatically smaller than full uPlot + tsgraph bundle)
+  assert.ok(Buffer.byteLength(srcK3, 'utf8') <= 38 * 1024, 'km003c raw size compact');
+  assert.ok(gzipSync(srcK3, { level: 9 }).length <= 13 * 1024, 'km003c gzip size compact');
   assert.ok(Buffer.byteLength(srcK1, 'utf8') <= 24 * 1024, 'km001 raw size compact');
   assert.ok(gzipSync(srcK1, { level: 9 }).length <= 8.5 * 1024, 'km001 gzip size compact');
-  assert.ok(Buffer.byteLength(srcAdv, 'utf8') <= 4.5 * 1024, 'adv launcher raw size compact');
-  assert.ok(gzipSync(srcAdv, { level: 9 }).length <= 2 * 1024, 'adv launcher gzip size compact');
+  assert.ok(Buffer.byteLength(srcAdv, 'utf8') <= 6.5 * 1024, 'adv launcher raw size compact');
+  assert.ok(gzipSync(srcAdv, { level: 9 }).length <= 2.7 * 1024, 'adv launcher gzip size compact');
 });
 
 test('versioning exports, window metadata, and register/unregister contract match PEX UI spec', () => {
@@ -358,10 +358,53 @@ test('decodePdPacket decodes Source_Cap (Fixed + PPS), Request, GoodCRC, VDM, an
   const crc = km003c.decodePdPacket({ kind: 'msg', data_hex: 'a101' });
   assert.equal(crc.msg, 'GoodCRC');
 
-  // Non-message attach event
+  // Non-message attach, detach, hard_reset events + summarizePdState contract lifecycle
   const att = km003c.decodePdPacket({ kind: 1, cc_pin: 1, ts_us: 500_000 });
   assert.equal(att.kind, 'attach');
-  assert.equal(att.msg, 'ATTACH');
+  assert.equal(att.msg, 'Attach');
+  assert.match(att.summary, /CC1 attached/);
+
+  const det = km003c.decodePdPacket({ kind: 'disconnect', cc_pin: 1, meter_ms: 4200 });
+  assert.equal(det.kind, 'detach');
+  assert.equal(det.msg, 'Detach');
+  assert.match(det.summary, /CC1 detached/);
+
+  const hr = km003c.decodePdPacket({ kind: 3, cc_pin: 1, tx: false, meter_ms: 3000 });
+  assert.equal(hr.kind, 'hard_reset');
+  assert.equal(hr.msg, 'Hard Reset');
+
+  // Accept (ctrl type=3, ndo=0) & PS_RDY (ctrl type=6, ndo=0)
+  const acc = km003c.decodePdPacket({ kind: 'msg', cc_pin: 1, data_hex: 'a301' });
+  const rdy = km003c.decodePdPacket({ kind: 'msg', cc_pin: 1, data_hex: 'a601' });
+  // Request PDO #1 Fixed 5V/3A -> (1<<28)|(300<<10)|300 = 0x1004b12c -> LE 2c b1 04 10
+  const reqFixed = km003c.decodePdPacket({ kind: 'msg', cc_pin: 1, data_hex: '82102cb10410' });
+  // Request PDO #2 PPS 9.00V/2.50A -> (2<<28)|(450<<9)|50 = 0x20038432 -> LE 32 84 03 20
+  const reqPps = km003c.decodePdPacket({ kind: 'msg', cc_pin: 1, data_hex: '821032840320' });
+
+  const sumFixed = km003c.summarizePdState([att, cap, reqFixed, acc, rdy]);
+  assert.equal(sumFixed.attached, true);
+  assert.equal(sumFixed.cc, 'CC1');
+  assert.equal(sumFixed.attachCount, 1);
+  assert.equal(sumFixed.detachCount, 0);
+  assert.equal(sumFixed.sourceCaps.length, 2);
+  assert.equal(sumFixed.contract.pdoIdx, 1);
+  assert.equal(sumFixed.contract.type, 'Fixed');
+  assert.equal(sumFixed.contract.label, '5.0V / 3.00A');
+  assert.equal(sumFixed.contract.state, 'PS_RDY');
+
+  const sumPps = km003c.summarizePdState([att, cap, reqPps, acc, rdy]);
+  assert.equal(sumPps.contract.pdoIdx, 2);
+  assert.equal(sumPps.contract.type, 'PPS');
+  assert.equal(sumPps.contract.label, '9.00V / 2.50A');
+  assert.equal(sumPps.contract.state, 'PS_RDY');
+
+  const sumDet = km003c.summarizePdState([att, cap, reqPps, acc, rdy, hr, det]);
+  assert.equal(sumDet.attached, false);
+  assert.equal(sumDet.attachCount, 1);
+  assert.equal(sumDet.detachCount, 1);
+  assert.equal(sumDet.resetCount, 1);
+  assert.equal(sumDet.contract.state, 'Detached');
+  assert.equal(sumDet.sourceCaps.length, 0);
 });
 
 test('KM003C mounted lifecycle: peer_fwd gentle sps, live adc/pd, triggers with confirm gate, lease release, saveState', async () => {
@@ -444,10 +487,32 @@ test('KM003C mounted lifecycle: peer_fwd gentle sps, live adc/pd, triggers with 
     assert.equal(el.node('power').textContent, '18.100 W');
     assert.ok(el.ctx.ops.some((o) => o[0] === 'stroke' && o[1] === '#f59e0b'), 'canvas drew VBUS trace');
 
-    // Live PD packet updates table
-    emit('usb_meter.pd', { serial: 'KM3C-001', events: [{ kind: 'msg', cc_pin: 1, meter_ms: 500, data_hex: 'a1212c910100' }] });
-    assert.equal(el.node('pc').textContent, '1');
+    // Live PD attach + Source_Cap + Request + PS_RDY + Detach updates summary pills & table
+    emit('usb_meter.pd', {
+      serial: 'KM3C-001',
+      events: [
+        { kind: 1, cc_pin: 1, meter_ms: 400 },
+        { kind: 'msg', cc_pin: 1, meter_ms: 500, data_hex: 'a1112c910100' },
+        { kind: 'msg', cc_pin: 1, meter_ms: 520, data_hex: '82102cb10410' },
+        { kind: 'msg', cc_pin: 1, meter_ms: 550, data_hex: 'a601' },
+      ],
+    });
+    assert.equal(el.node('pc').textContent, '4');
     assert.match(el.node('pb2').innerHTML, /Source_Cap/);
+    assert.match(el.node('pb2').innerHTML, /Attach/);
+    assert.match(el.node('pdl').textContent, /Attached \(CC1\)/);
+    assert.match(el.node('pdsum').textContent, /5\.0V \/ 3\.00A.*PS_RDY/);
+    assert.match(el.node('pdcap').innerHTML, /5\.0V\/3\.00A/);
+
+    // Backlog button fetches buffered PD events via usb_meter.pd_query
+    el.dispatch('click', { target: { dataset: { act: 'pbkl' } } });
+    await flush();
+    assert.ok(calls.some((c) => c.op === 'usb_meter.pd_query' && c.params.serial === 'KM3C-001'));
+
+    // Detach updates link pill to Detached
+    emit('usb_meter.pd', { serial: 'KM3C-001', events: [{ kind: 2, cc_pin: 1, meter_ms: 900 }] });
+    assert.match(el.node('pdl').textContent, /Detached \(CC1\)/);
+    assert.match(el.node('pdsum').textContent, /Detached/);
 
     // Controls: VBUS toggle, SD log toggle, Advanced Graph launcher
     el.dispatch('click', { target: { dataset: { act: 'vb' } } });
@@ -681,6 +746,38 @@ test('usb_meter_adv auto-hydrates saved usb_meter.* layout tiles on reload witho
     assert.equal(importCount, 1, 'auto-loads advanced bundle when saved layout has usb_meter.*');
     assert.equal(advRegistered, 1);
     assert.equal(shown.length, 0, 'auto-hydration does not steal focus');
+  } finally {
+    adv.unregister(app);
+  }
+});
+
+test('usb_meter_adv prefers usb_meter Hub over usb_meter.graph so Readout/PD never eagerly load graphing', async () => {
+  const { app, added, shown } = makeMockApp(null, {
+    async importBoardModule() {
+      return {
+        register(a) {
+          a.windows.set('usb_meter', {});
+          a.windows.set('usb_meter.readout', {});
+          a.windows.set('usb_meter.pd', {});
+          a.windows.set('usb_meter.graph', {});
+        },
+        unregister() {},
+      };
+    },
+  });
+  adv.register(app);
+  const el = makeMockEl();
+  const win = added[0].factory(el);
+  try {
+    win.onShow();
+    await flush();
+    assert.deepEqual(shown, ['usb_meter'], 'default open lands on usb_meter Hub without opening Graph');
+    el.dispatch('click', { target: { dataset: { act: 'pd' } } });
+    await flush();
+    assert.equal(shown.at(-1), 'usb_meter.pd');
+    el.dispatch('click', { target: { dataset: { act: 'readout' } } });
+    await flush();
+    assert.equal(shown.at(-1), 'usb_meter.readout');
   } finally {
     adv.unregister(app);
   }

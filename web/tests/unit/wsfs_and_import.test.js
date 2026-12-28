@@ -39,14 +39,26 @@ test('board_import rewrites ALL imports in real minified usb_meter/web/dist/inde
     '../../toast.js',
     '../../fs.js',
     '../../modals/dialog.js',
-    '../../libs/tsgraph.js',
+    './graph.js',
     './sqlite.js',
   ];
   assert.deepEqual(
     [...new Set(seen)].sort(),
     [...expected].sort(),
-    'all static imports (including ../../libs/tsgraph.js) + dynamic ./sqlite.js must match',
+    'core index.js has zero ../../libs/tsgraph.js import and keeps ./graph.js + ./sqlite.js dynamic',
   );
+
+  // Also verify lazy graph.js bundle rewrites ../../libs/tsgraph.js cleanly with zero leftover relative imports
+  const graphPath = resolve(REPO_ROOT, 'pex/modules/drivers/usb_meter/web/dist/graph.js');
+  const graphSrc = readFileSync(graphPath, 'utf8');
+  const graphSeen = [];
+  const graphRewritten = await rewriteModuleSpecifiers(graphSrc, async (spec) => {
+    graphSeen.push(spec);
+    return `REWRITTEN:${spec}`;
+  });
+  assert.ok(graphSeen.includes('../../libs/tsgraph.js'), 'graph.js imports ../../libs/tsgraph.js');
+  const graphLeftover = graphRewritten.match(/(?:import|export)[^;\n]{0,120}(?:from\s*|\(\s*)['"]\.\.?\//g);
+  assert.equal(graphLeftover, null, `found unrewritten relative imports in graph.js: ${JSON.stringify(graphLeftover)}`);
 
   for (const spec of expected) {
     assert.ok(rewritten.includes(`"REWRITTEN:${spec}"`), `expected rewritten ${spec}`);

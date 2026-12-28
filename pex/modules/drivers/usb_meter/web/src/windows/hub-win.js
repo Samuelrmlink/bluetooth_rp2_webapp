@@ -5,7 +5,7 @@ import { importPdCsv } from '../pd-import.js';
 import { downloadText } from '../pd-export.js';
 import { PdRing, SampleRing } from '../ring.js';
 import { decodeSampleBatch } from '../protocol.js';
-import { askConfirm, toast } from '../host-deps.js';
+import { askConfirm, syncSelectOptions, toast } from '../host-deps.js';
 import { WIN_IDS } from '../state.js';
 
 function fmtBytes(n) {
@@ -548,16 +548,14 @@ export class UsbMeterHubWindow {
     const sources = this.store.allSources();
     const cur = this.store.getSource();
 
-    // Source dropdown
-    this._srcPick.replaceChildren(...(sources.length
-      ? sources.map((s) => {
-        const o = document.createElement('option');
-        o.value = s.id;
-        o.textContent = sourceLabel(s);
-        return o;
-      })
-      : [Object.assign(document.createElement('option'), { value: '', textContent: 'No meters attached' })]));
-    if (cur) this._srcPick.value = cur.id;
+    // Source dropdown (preserve open native dropdown across live updates)
+    syncSelectOptions(
+      this._srcPick,
+      sources.length
+        ? sources.map((s) => ({ value: s.id, label: sourceLabel(s) }))
+        : [{ value: '', label: 'No meters attached' }],
+      cur ? cur.id : '',
+    );
 
     // Host VBUS & drivers & transport badge
     this._vbusWrap.hidden = !this.store.host.vbus_ctrl;

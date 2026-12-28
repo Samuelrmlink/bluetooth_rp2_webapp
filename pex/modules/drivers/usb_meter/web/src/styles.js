@@ -1,7 +1,6 @@
 // Scoped CSS injection & reference-counted cleanup for the USB Meter PEX UI.
 // Visual tokens and rules matched against km003c_rp2_webapp/web/css/style.css.
-
-import { acquireTsGraphStyle, releaseTsGraphStyle } from '../../../../../../web/js/libs/tsgraph/src/styles.js';
+// (tsgraph chart CSS is acquired lazily by the graph bundle when Meter Graph opens.)
 
 export const STYLE_ID = 'usb-meter-style';
 
@@ -237,7 +236,6 @@ const SCOPED_CSS = `
 
 export function acquireStyle() {
   refCount++;
-  acquireTsGraphStyle();
   if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
   const st = document.createElement('style');
   st.id = STYLE_ID;
@@ -247,7 +245,6 @@ export function acquireStyle() {
 
 export function releaseStyle() {
   refCount = Math.max(0, refCount - 1);
-  releaseTsGraphStyle();
   if (refCount === 0 && typeof document !== 'undefined') {
     document.getElementById(STYLE_ID)?.remove();
   }

@@ -13,7 +13,7 @@
 import { parseMencrypt, checkFirmwareCompat, bootGen, LEGACY_APP_CEILING } from '../mencrypt.js';
 import { Cloud } from '../flash/cloud.js';
 import { fwLabel, buildLabel, cloudFileName } from '../flash/fw-name.js';
-import { askConfirm, copyWithToast, toast } from '../host-deps.js';
+import { askConfirm, copyWithToast, syncSelectOptions, toast } from '../host-deps.js';
 
 const STAGE_BIN = 'var/km003c_fw.bin';
 const STAGE_META = 'var/km003c_fw.meta';
@@ -154,7 +154,10 @@ export class UsbMeterFlasherWindow {
     } catch {}
 
     this._wireEvents(q);
-    this._unsub = store.subscribe(() => { this._dirty = true; });
+    this._unsub = store.subscribe((reason) => {
+      if (reason === 'samples' || reason === 'view-window' || reason === 'pd') return;
+      this._dirty = true;
+    });
   }
 
   _wireEvents(q) {
@@ -641,15 +644,16 @@ export class UsbMeterFlasherWindow {
     const cur = this._selectedMeter();
     if (cur) this._devId = cur.devId;
 
-    this._meterSel.replaceChildren(...(list.length
-      ? list.map((m) => {
-        const o = document.createElement('option');
-        o.value = String(m.devId);
-        o.textContent = `${m.desc.model}${m.desc.serial ? ` · ${m.desc.serial}` : ` #${m.devId}`}${m.desc.isBootloader ? ' [BOOTLOADER]' : ''}`;
-        return o;
-      })
-      : [Object.assign(document.createElement('option'), { value: '', textContent: 'No DFU-capable meter' })]));
-    if (cur) this._meterSel.value = String(cur.devId);
+    syncSelectOptions(
+      this._meterSel,
+      list.length
+        ? list.map((m) => ({
+          value: String(m.devId),
+          label: `${m.desc.model}${m.desc.serial ? ` · ${m.desc.serial}` : ` #${m.devId}`}${m.desc.isBootloader ? ' [BOOTLOADER]' : ''}`,
+        }))
+        : [{ value: '', label: 'No DFU-capable meter' }],
+      cur ? String(cur.devId) : '',
+    );
 
     this._bootBox.hidden = !cur?.desc.isBootloader;
 

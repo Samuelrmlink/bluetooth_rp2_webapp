@@ -459,3 +459,59 @@ test('serialized query queue: transport limits, no concurrent log/pd queries, bu
 
   store.dispose();
 });
+
+test('syncSelectOptions preserves open/focused select DOM and updates labels in place without replaceChildren churn', async () => {
+  const { syncSelectOptions } = await import('../src/host-deps.js');
+  let replaceCount = 0;
+  const sel = {
+    options: [],
+    value: '',
+    replaceChildren(...nodes) {
+      replaceCount++;
+      this.options = nodes;
+    },
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    activeElement: null,
+    createElement: (tag) => ({ tagName: tag.toUpperCase(), value: '', textContent: '' }),
+  };
+  try {
+    syncSelectOptions(sel, [
+      { value: 'meter:1', label: 'KM003C · SN1 10 SPS' },
+      { value: 'meter:2', label: 'KM001 · SN2 idle' },
+    ], 'meter:1');
+    assert.equal(replaceCount, 1);
+    assert.equal(sel.value, 'meter:1');
+
+    // Same options -> zero DOM rebuilds
+    syncSelectOptions(sel, [
+      { value: 'meter:1', label: 'KM003C · SN1 10 SPS' },
+      { value: 'meter:2', label: 'KM001 · SN2 idle' },
+    ], 'meter:1');
+    assert.equal(replaceCount, 1, 'identical options must not call replaceChildren');
+
+    // Label update only -> updates textContent in place without destroying <option> elements
+    const firstOpt = sel.options[0];
+    syncSelectOptions(sel, [
+      { value: 'meter:1', label: 'KM003C · SN1 50 SPS' },
+      { value: 'meter:2', label: 'KM001 · SN2 idle' },
+    ], 'meter:1');
+    assert.equal(replaceCount, 1, 'label change updates in place without replaceChildren');
+    assert.equal(firstOpt.textContent, 'KM003C · SN1 50 SPS');
+
+    // While focused (dropdown open) -> skips even list changes so native popup never snaps shut
+    globalThis.document.activeElement = sel;
+    syncSelectOptions(sel, [{ value: 'meter:1', label: 'KM003C · SN1 50 SPS' }], 'meter:1');
+    assert.equal(replaceCount, 1, 'focused select must not be mutated while user is interacting');
+    assert.equal(sel.options.length, 2);
+
+    // Once blurred -> applies structural change
+    globalThis.document.activeElement = null;
+    syncSelectOptions(sel, [{ value: 'meter:1', label: 'KM003C · SN1 50 SPS' }], 'meter:1');
+    assert.equal(replaceCount, 2);
+    assert.equal(sel.options.length, 1);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

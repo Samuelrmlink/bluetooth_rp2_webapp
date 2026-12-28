@@ -141,7 +141,14 @@ function createWindow(el, app, sv) {
   };
   const sync = () => {
     const m = act(), sel = $('ms'), ks = [...meters.keys()];
-    if (sel) { sel.hidden = ks.length <= 1; if (ks.length > 1) { sel.innerHTML = ks.map((k) => `<option value="${esc(k)}">${esc(meters.get(k).model || 'KM001')} · ${esc(k)}</option>`).join(''); sel.value = serial; } }
+    if (sel) {
+      sel.hidden = ks.length <= 1;
+      if (ks.length > 1 && !(typeof document !== 'undefined' && document.activeElement === sel)) {
+        const key = ks.map((k) => `${k}\0${meters.get(k).model || 'KM001'}`).join('\n');
+        if (sel._sk !== key) { sel._sk = key; sel.innerHTML = ks.map((k) => `<option value="${esc(k)}">${esc(meters.get(k).model || 'KM001')} · ${esc(k)}</option>`).join(''); }
+        if (sel.value !== serial) sel.value = serial;
+      }
+    }
     tx('pt', !m ? 'Waiting…' : m.is_bootloader ? 'Bootloader' : `${m.model || 'KM001'} ${m.streaming ? '● Live' : '○ Idle'}`);
     tx('sn', m ? m.serial : ''); tx('sb', m?.streaming ? 'Stop' : 'Start');
     const vb = $('vb'); if (vb) { vb.hidden = !host.vbus_ctrl; vb.textContent = `VBUS: ${host.vbus_on ? 'ON' : 'OFF'}`; vb.className = host.vbus_on ? 'pri' : 'wn'; }

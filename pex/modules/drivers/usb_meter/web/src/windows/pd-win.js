@@ -7,7 +7,7 @@ import { formatExport, exportFilename, downloadText, pickRows } from '../pd-expo
 import { importPdCsv, importedCells } from '../pd-import.js';
 import { PdRing } from '../ring.js';
 import { RegsPanel } from '../regs.js';
-import { Dialog, openCellMenu, copyWithToast, toast } from '../host-deps.js';
+import { Dialog, openCellMenu, copyWithToast, syncSelectOptions, toast } from '../host-deps.js';
 import { WIN_IDS } from '../state.js';
 
 const FULL_PAINT = 80;
@@ -166,7 +166,8 @@ export class UsbMeterPdWindow {
     this._buildDialogs();
     this._wireEvents();
 
-    this._unsubStore = store.subscribe(() => {
+    this._unsubStore = store.subscribe((reason) => {
+      if (reason === 'samples' || reason === 'view-window') return;
       this._dirty = true;
       if (this._visible) this._syncLease();
     });
@@ -502,15 +503,16 @@ export class UsbMeterPdWindow {
 
     const sources = this.store.allSources();
     const cur = this.store.getSource();
-    this._srcSel.replaceChildren(...sources.map((s) => {
-      const o = document.createElement('option');
-      o.value = s.id;
-      o.textContent = s.kind === 'meter'
-        ? `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`
-        : `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`;
-      return o;
-    }));
-    if (cur) this._srcSel.value = cur.id;
+    syncSelectOptions(
+      this._srcSel,
+      sources.map((s) => ({
+        value: s.id,
+        label: s.kind === 'meter'
+          ? `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`
+          : `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`,
+      })),
+      cur ? cur.id : undefined,
+    );
 
     const hasRegs = !!(cur?.kind === 'meter' && cur.desc.caps.regs);
     this._regsBtn.hidden = !hasRegs;

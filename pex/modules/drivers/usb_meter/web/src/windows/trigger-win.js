@@ -1,7 +1,7 @@
 // Shared Safe Protocol Trigger Window (`usb_meter.trigger`) for PDTEST & QCTEST.
 // Every voltage-changing trigger action is gated behind BTGW's askConfirm high-voltage warning!
 
-import { askConfirm, toast } from '../host-deps.js';
+import { askConfirm, syncSelectOptions, toast } from '../host-deps.js';
 
 const QC_PROTOCOLS = [
   { id: 'qc2', label: 'QC 2.0', presets: [5000, 9000, 12000, 20000], stepMv: 0 },
@@ -109,7 +109,10 @@ export class UsbMeterTriggerWindow {
     }
 
     this._wireEvents(q);
-    this._unsub = store.subscribe(() => { this._dirty = true; });
+    this._unsub = store.subscribe((reason) => {
+      if (reason === 'samples' || reason === 'view-window' || reason === 'pd') return;
+      this._dirty = true;
+    });
   }
 
   _wireEvents(q) {
@@ -295,15 +298,16 @@ export class UsbMeterTriggerWindow {
     const cur = this._selectedMeter();
     if (cur) this._devId = cur.devId;
 
-    this._meterSel.replaceChildren(...(list.length
-      ? list.map((m) => {
-        const o = document.createElement('option');
-        o.value = String(m.devId);
-        o.textContent = `${m.desc.model}${m.desc.serial ? ` · ${m.desc.serial}` : ` #${m.devId}`}`;
-        return o;
-      })
-      : [Object.assign(document.createElement('option'), { value: '', textContent: 'No trigger-capable meter' })]));
-    if (cur) this._meterSel.value = String(cur.devId);
+    syncSelectOptions(
+      this._meterSel,
+      list.length
+        ? list.map((m) => ({
+          value: String(m.devId),
+          label: `${m.desc.model}${m.desc.serial ? ` · ${m.desc.serial}` : ` #${m.devId}`}`,
+        }))
+        : [{ value: '', label: 'No trigger-capable meter' }],
+      cur ? String(cur.devId) : '',
+    );
 
     this._pdSec.hidden = !cur?.desc.caps.pdtest;
     this._qcSec.hidden = !cur?.desc.caps.qctest;

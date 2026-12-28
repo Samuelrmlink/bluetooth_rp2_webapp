@@ -1,11 +1,15 @@
 // KM003C Lightweight PEX Window — zero external imports.
-export const MIN_SHELL_API = 1, UI_VERSION = '1.0.0', WIN_ID = 'usb_meter_km003c';
+export const MIN_SHELL_API = 1, UI_VERSION = '1.1.0', WIN_ID = 'usb_meter_km003c';
 const SID = 'um-km003c-st';
 const DEF_CH = ['vbus', 'ibus', 'dp', 'dm', 'cc1', 'cc2'].map((id) => ({ id, scale: 1e-6 }));
 const PD_K = ['msg', 'attach', 'detach', 'hard_reset', 'cable_reset', 'error', 'usb'];
 const PD_C = ',GoodCRC,GotoMin,Accept,Reject,Ping,PS_RDY,Get_Src_Cap,Get_Snk_Cap,DR_Swap,PR_Swap,VCONN_Swap,Wait,Soft_Reset,,,Not_Supported,,Get_Status,,Get_PPS_Status'.split(',');
 const PD_D = ',Source_Cap,Request,BIST,Sink_Cap,Battery_Status,Alert,,,EPR_Request,EPR_Mode,Source_Info,Revision,,,VDM'.split(',');
 const PD_E = { 1: 'Src_Cap_Ext', 2: 'Status', 12: 'PPS_Status', 16: 'Ext_Ctrl', 17: 'EPR_Src_Cap' };
+const PD_RX_ERR = ['BMC', 'pulse count', 'frequency', 'K-code', 'SOP', 'EOP', 'CRC', 'data count', 'unknown', 'retries'];
+const VDM_CMD = { 1: 'Discover ID', 2: 'Discover SVIDs', 3: 'Discover Modes', 4: 'Enter Mode', 5: 'Exit Mode', 6: 'Attention' };
+const VDM_TYP = ['REQ', 'ACK', 'NAK', 'BUSY'];
+const PD_REV = ['1.0', '2.0', '3.0'];
 const QC_P = { qc2: [5, 9, 12, 20], qc3: [5, 9, 12], fcp: [5, 9, 12], afc: [5, 9, 12], scp: [5, 9, 10] };
 
 let styleUsers = 0;
@@ -28,7 +32,11 @@ function acquireStyle() {
     '.k3 .cw{height:150px;border:1px solid var(--border);border-radius:5px}.k3 canvas{width:100%;height:100%;display:block}' +
     '.k3 button,.k3 select,.k3 input{font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:2px 6px;cursor:pointer}' +
     '.k3 .pri,.k3 .sf{border-color:#4fd07f}.k3 .sf{font-weight:600}.k3 .dn{border-color:#e06c75}.k3 input[type=number]{width:50px}' +
-    '.k3 .tw{max-height:200px;overflow:auto;border:1px solid var(--border)}.k3 table{width:100%;border-collapse:collapse;font:11px monospace}.k3 th,.k3 td{padding:2px 4px;border-bottom:1px solid var(--border);text-align:left}';
+    '.k3 .pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border:1px solid var(--border);border-radius:999px;font-size:11px;font-weight:600}' +
+    '.k3 .pill.ok{border-color:#4fd07f;background:rgba(79,208,127,.12)}.k3 .pill.er{border-color:#e06c75;background:rgba(224,108,117,.12)}.k3 .pill.wn{border-color:#e5c07b;background:rgba(229,192,123,.12)}' +
+    '.k3 .pdo{display:inline-block;padding:1px 5px;border:1px solid var(--border);border-radius:4px;font:10.5px monospace}.k3 .pdo.act{border-color:#4fd07f;color:#4fd07f;background:rgba(79,208,127,.12);font-weight:600}' +
+    '.k3 .tw{max-height:220px;overflow:auto;border:1px solid var(--border)}.k3 table{width:100%;border-collapse:collapse;font:11px monospace}.k3 th,.k3 td{padding:2px 4px;border-bottom:1px solid var(--border);text-align:left}' +
+    '.k3 tr.pd-att{background:rgba(79,208,127,.12);color:#4fd07f}.k3 tr.pd-det{background:rgba(224,108,117,.12);color:#e06c75}.k3 tr.pd-rst{background:rgba(229,192,123,.12);color:#e5c07b}.k3 tr.pd-err{color:#e06c75}';
   d.head.appendChild(s);
 }
 const releaseStyle = () => { if (--styleUsers <= 0) { styleUsers = 0; globalThis.document?.getElementById(SID)?.remove(); } };
@@ -77,22 +85,125 @@ export function decodeSampleBatch(msg, chs) {
   }
   return out;
 }
+
+function normPdKind(k) {
+  if (typeof k === 'number') return PD_K[k] || 'event';
+  const s = String(k || 'msg').toLowerCase();
+  if (s === 'connect' || s === 'attach') return 'attach';
+  if (s === 'disconnect' || s === 'detach') return 'detach';
+  if (s === 'cable_rst' || s === 'cable_reset') return 'cable_reset';
+  if (s === 'usb_note' || s === 'usb') return 'usb';
+  return s;
+}
+
+function parsePdo(v, idx) {
+  const k = v >>> 30;
+  if (k === 0) {
+    const mv = ((v >> 10) & 0x3ff) * 50, ma = (v & 0x3ff) * 10;
+    return { idx, type: 'Fixed', mv, ma, label: `${(mv / 1e3).toFixed(1)}V/${(ma / 1e3).toFixed(2)}A` };
+  }
+  if (k === 1) {
+    const minMv = ((v >> 10) & 0x3ff) * 50, maxMv = ((v >> 20) & 0x3ff) * 50, mw = (v & 0x3ff) * 250;
+    return { idx, type: 'Batt', minMv, maxMv, mw, label: `${(minMv / 1e3).toFixed(1)}-${(maxMv / 1e3).toFixed(1)}V/${(mw / 1e3).toFixed(1)}W` };
+  }
+  if (k === 2) {
+    const minMv = ((v >> 10) & 0x3ff) * 50, maxMv = ((v >> 20) & 0x3ff) * 50, ma = (v & 0x3ff) * 10;
+    return { idx, type: 'Var', minMv, maxMv, ma, label: `${(minMv / 1e3).toFixed(1)}-${(maxMv / 1e3).toFixed(1)}V/${(ma / 1e3).toFixed(2)}A` };
+  }
+  if (((v >> 28) & 3) === 0) {
+    const minMv = ((v >> 8) & 0xff) * 100, maxMv = ((v >> 17) & 0xff) * 100, ma = (v & 0x7f) * 50;
+    return { idx, type: 'PPS', minMv, maxMv, ma, label: `PPS ${(minMv / 1e3).toFixed(1)}-${(maxMv / 1e3).toFixed(1)}V/${(ma / 1e3).toFixed(1)}A` };
+  }
+  return { idx, type: 'APDO', label: `PDO${idx}` };
+}
+
 export function decodePdPacket(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const kind = typeof raw.kind === 'number' ? (PD_K[raw.kind] || 'event') : String(raw.kind || 'msg').toLowerCase();
-  const hex = String(raw.data_hex ?? raw.hex ?? '').trim().toLowerCase(), cc = (+(raw.cc_pin ?? raw.cc) || 0) & 3, sn = (+raw.sop || 0) >>> 0;
-  const res = { tUs: +(raw.ts_us ?? raw.t_us) || 0, devMs: +(raw.meter_ms ?? raw.dev_ms) || 0, kind, cc: cc ? `CC${cc}` : '—', dir: raw.tx ? 'TX' : 'RX', role: '—', msg: kind.toUpperCase(), summary: hex };
+  const kind = normPdKind(raw.kind);
+  const hex = String(raw.data_hex ?? raw.dataHex ?? raw.hex ?? '').trim().toLowerCase();
+  const evByte = raw.ev != null ? (+raw.ev & 0xff) : 0;
+  const ccNum = (+(raw.cc_pin ?? raw.ccPin ?? raw.cc) || (evByte >> 4)) & 3;
+  const cc = ccNum === 1 || ccNum === 2 ? `CC${ccNum}` : '—';
+  const sn = (+raw.sop || 0) >>> 0;
+  const tUs = +(raw.ts_us ?? raw.t_us ?? raw.tUs) || 0;
+  const devMs = +(raw.meter_ms ?? raw.dev_ms ?? raw.devMs) || 0;
+  const tSec = devMs ? devMs / 1e3 : tUs / 1e6;
+  const res = { tUs, devMs, tSec, kind, cc, ccNum, dir: raw.tx ? 'TX' : 'RX', role: '—', rev: '', msg: kind.toUpperCase(), summary: hex, pdos: null, req: null };
+  if (kind === 'attach') return { ...res, msg: 'Attach', summary: cc !== '—' ? `${cc} attached` : 'USB-C attached' };
+  if (kind === 'detach') return { ...res, msg: 'Detach', summary: cc !== '—' ? `${cc} detached` : 'USB-C detached' };
+  if (kind === 'hard_reset') return { ...res, msg: 'Hard Reset', summary: raw.tx ? 'Sent Hard Reset' : 'Received Hard Reset' };
+  if (kind === 'cable_reset') return { ...res, msg: 'Cable Reset', summary: raw.tx ? 'Sent Cable Reset' : 'Received Cable Reset' };
+  if (kind === 'error') { const w = PD_RX_ERR[evByte >> 4] ?? (hex || `code ${evByte >> 4}`); return { ...res, msg: 'PD Error', summary: `${raw.tx ? 'TX' : 'RX'} error: ${w}` }; }
+  if (kind === 'usb') return { ...res, msg: 'USB Event', summary: String(raw.data_hex ?? raw.data ?? 'USB note') };
   if (kind !== 'msg' || hex.length < 4 || hex.length % 2) return res;
   const b = Uint8Array.from({ length: hex.length / 2 }, (_, i) => parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0);
   const h = b[0] | (b[1] << 8), tp = h & 31, ndo = (h >> 12) & 7, ext = (h >> 15) & 1;
+  res.rev = PD_REV[(h >> 6) & 3] || '';
   res.role = (sn === 0xc0 || sn === 0xa0 || (sn >= 1 && sn <= 4)) ? ((h >> 8) & 1 ? 'Cable' : 'Port') : `${(h >> 8) & 1 ? 'SRC' : 'SNK'}/${(h >> 5) & 1 ? 'DFP' : 'UFP'}`;
   res.msg = ext ? (PD_E[tp] || `Ext_${tp}`) : ndo ? (PD_D[tp] || `Data_${tp}`) : (PD_C[tp] || `Ctrl_${tp}`);
   if (ext || !ndo || b.length < 2 + ndo * 4) return { ...res, summary: ext ? `ext ${b.length - 2}B` : ndo ? 'short' : '' };
   const u = (i) => (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0;
-  if (tp === 1 || tp === 4) res.summary = Array.from({ length: ndo }, (_, i) => { const v = u(2 + i * 4), k = v >>> 30; return !k ? `${(((v >> 10) & 0x3ff) * 0.05).toFixed(1)}V/${((v & 0x3ff) * 0.01).toFixed(2)}A` : k === 3 && !((v >> 28) & 3) ? `PPS ${(((v >> 8) & 255) * 0.1).toFixed(1)}-${(((v >> 17) & 255) * 0.1).toFixed(1)}V/${((v & 127) * 0.05).toFixed(1)}A` : `PDO${i + 1}`; }).join(', ');
-  else if (tp === 2) { const r = u(2); res.summary = `PDO #${(r >>> 28) & 15}, ${(((r >> 10) & 0x3ff) * 0.01).toFixed(2)}A/${((r & 0x3ff) * 0.01).toFixed(2)}A`; }
-  else res.summary = tp === 15 ? `SVID ${((u(2) >>> 16) & 0xffff).toString(16).padStart(4, '0')}` : `${ndo} DO`;
+  if (tp === 1 || tp === 4) {
+    res.pdos = Array.from({ length: ndo }, (_, i) => parsePdo(u(2 + i * 4), i + 1));
+    res.summary = res.pdos.map((p) => p.label).join(', ');
+  } else if (tp === 2) {
+    const r = u(2), pdoIdx = (r >>> 28) & 15, opMa = ((r >> 10) & 0x3ff) * 10, maxMa = (r & 0x3ff) * 10;
+    const ppsMv = ((r >> 9) & 0x7ff) * 20, ppsMa = (r & 0x7f) * 50;
+    res.req = { pdoIdx, opMa, maxMa, ppsMv, ppsMa };
+    res.summary = `PDO #${pdoIdx}, ${(opMa / 1e3).toFixed(2)}A/${(maxMa / 1e3).toFixed(2)}A`;
+  } else if (tp === 15) {
+    const v = u(2), svid = ((v >>> 16) & 0xffff).toString(16).padStart(4, '0');
+    res.summary = ((v >>> 15) & 1) ? `SVID ${svid} ${VDM_CMD[v & 31] || `cmd ${v & 31}`} ${VDM_TYP[(v >> 6) & 3]}` : `SVID ${svid}`;
+  } else {
+    res.summary = `${ndo} DO`;
+  }
   return res;
+}
+
+export function summarizePdState(rows) {
+  const st = {
+    attached: null, cc: '', rev: '', attachCount: 0, detachCount: 0, resetCount: 0, msgCount: 0,
+    sourceCaps: [], pendingReq: null, contract: null, lastAttach: null, lastDetach: null, lastEvent: null,
+  };
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!r) continue;
+    if (r.cc && r.cc !== '—') st.cc = r.cc;
+    if (r.rev) st.rev = r.rev;
+    st.lastEvent = { kind: r.kind, msg: r.msg, cc: r.cc !== '—' ? r.cc : st.cc, tSec: r.tSec || 0 };
+    if (r.kind === 'attach') {
+      st.attached = true; st.attachCount++; st.lastAttach = { cc: st.cc, tSec: r.tSec || 0 };
+      if (st.contract?.state === 'Detached') st.contract = null;
+    } else if (r.kind === 'detach') {
+      st.attached = false; st.detachCount++; st.lastDetach = { cc: st.cc, tSec: r.tSec || 0 };
+      st.sourceCaps = []; st.pendingReq = null;
+      st.contract = { pdoIdx: 0, type: '', label: 'Detached', state: 'Detached' };
+    } else if (r.kind === 'hard_reset') {
+      st.resetCount++; st.pendingReq = null;
+      st.contract = { pdoIdx: 0, type: '', label: 'Hard Reset', state: 'Hard Reset' };
+    } else if (r.kind === 'msg') {
+      st.msgCount++;
+      if (st.attached === null) st.attached = true;
+      if (r.msg === 'Source_Cap' && Array.isArray(r.pdos)) {
+        st.sourceCaps = r.pdos;
+      } else if (r.msg === 'Request' && r.req) {
+        const cap = st.sourceCaps[r.req.pdoIdx - 1] || null;
+        let label;
+        if (cap?.type === 'PPS') label = `${(r.req.ppsMv / 1e3).toFixed(2)}V / ${(r.req.ppsMa / 1e3).toFixed(2)}A`;
+        else if (cap?.type === 'Fixed') label = `${(cap.mv / 1e3).toFixed(1)}V / ${(r.req.opMa / 1e3).toFixed(2)}A`;
+        else label = `PDO #${r.req.pdoIdx} · ${(r.req.opMa / 1e3).toFixed(2)}A`;
+        st.pendingReq = { pdoIdx: r.req.pdoIdx, type: cap?.type || '', label, state: 'Requested' };
+        if (!st.contract || st.contract.state === 'Detached' || st.contract.state === 'Hard Reset') st.contract = { ...st.pendingReq };
+      } else if (r.msg === 'Accept' && st.pendingReq) {
+        st.contract = { ...st.pendingReq, state: 'Accepted' };
+      } else if (r.msg === 'PS_RDY' && (st.pendingReq || st.contract)) {
+        const base = st.pendingReq || st.contract;
+        st.contract = { ...base, state: 'PS_RDY' };
+      } else if ((r.msg === 'Reject' || r.msg === 'Wait') && st.pendingReq) {
+        st.contract = { ...st.pendingReq, state: r.msg };
+      }
+    }
+  }
+  return st;
 }
 
 const bt = (a, t, c = '', k = '') => `<button data-act=${a}${c ? ` class=${c}` : ''}${k ? ` data-k=${k}` : ''}>${t}</button>`;
@@ -113,13 +224,16 @@ function createWindow(el, app, sv) {
   const ctrl = (cmd, ex = {}, ok = '') => { const m = act(); return m ? call('usb_meter.control', { serial: m.serial, dev_id: m.dev_id, cmd, ...ex }, ok) : (note('No KM003C.', 'er'), null); };
 
   el.innerHTML =
-    `<div class=k3><header><b data-k=pt>Waiting…</b><select data-k=ms hidden></select><span class="dm m" data-k=sn></span><span class=sp></span>${bt('ref', 'Refresh')}${bt('adv', 'Advanced Graph ↗', 'pri')}</header>` +
+    `<div class=k3><header><b data-k=pt>Waiting…</b><select data-k=ms hidden></select><span class="dm m" data-k=sn></span><span class=sp></span>${bt('ref', 'Refresh')}${bt('adv', 'Full Suite ↗', 'pri')}</header>` +
     `<nav><button data-tab=live>Live</button><button data-tab=pd>USB-PD (<span data-k=pc>0</span>)</button><button data-tab=ctrl>Controls / Trigger</button></nav>` +
     `<div class=nt data-k=nt></div><main><div class=p data-pane=live><div class=cds>${[['VBUS', 'vbus', '#f59e0b'], ['IBUS', 'ibus', '#38bdf8'], ['Power', 'power', '#4fd07f'], ['Energy', 'energy', ''], ['Charge', 'charge', '']].map(([l, k, c]) => `<div class=cd><span class=dm>${l}</span><span class=v${c ? ` style=color:${c}` : ''} data-k=${k}>—</span></div>`).join('')}</div>` +
     `<div class=r>${[['D+', 'dp'], ['D-', 'dm'], ['CC1', 'cc1'], ['CC2', 'cc2']].map(([l, k]) => `<span class=bd>${l} <b data-k=${k}>—</b></span>`).join('')}<span class=sp></span><span class="dm m" data-k=ri></span></div>` +
+    `<section><div class=r><span class=pill data-k=pdl>PD: Waiting…</span><span class=m data-k=pdsum>No PD contract yet</span><span class=sp></span><span class="dm m" data-k=pdcnt></span><button data-tab=pd>USB-PD ↗</button></div></section>` +
     `<section><div class=r><label>Rate <select data-k=rs><option value=2>2</option><option value=10>10</option><option value=50>50</option><option value=1000>1000</option></select></label>${bt('st', 'Stop', '', 'sb')}${bt('rw', 'Reset Wh/mAh')}<span class=sp></span><button data-act=vb data-k=vb hidden>VBUS</button>${bt('sd', '● SD Log', '', 'sd')}</div><div class="dm m" data-k=ss>SD: idle</div></section>` +
     `<section><div class=r><span class=dm><b style=color:#f59e0b>VBUS</b> <b style=color:#38bdf8>IBUS</b> <b style=color:#4fd07f>W</b></span><span class=sp></span><select data-k=ws><option value=30>30s</option><option value=60>60s</option><option value=300>5m</option></select>${bt('ps', 'Pause', '', 'pb')}${bt('cc', 'Clear')}</div><div class=cw><canvas data-k=cv></canvas></div></section></div>` +
-    `<div class=p data-pane=pd><section><div class=r><label><input type=checkbox data-k=pd> PD Sniffer</label><span class=sp></span><span class=dm data-k=pm>0</span>${bt('cp', 'Clear')}</div><div class=tw><table><thead><tr><th>Time</th><th>CC</th><th>Role</th><th>Msg</th><th>Summary</th></tr></thead><tbody data-k=pb2></tbody></table></div></section></div>` +
+    `<div class=p data-pane=pd>` +
+    `<section><div class=r><span class=pill data-k=pdl2>PD: Waiting…</span><b class=m data-k=pdcon>No contract</b><span class=sp></span><span class="dm m" data-k=pds2></span></div><div class=r data-k=pdcap></div></section>` +
+    `<section><div class=r><label><input type=checkbox data-k=pd> PD Sniffer</label>${bt('pbkl', 'Backlog')}<span class=sp></span><span class=dm data-k=pm>0</span>${bt('cp', 'Clear')}</div><div class=tw><table><thead><tr><th>Time</th><th>CC</th><th>Role</th><th>Msg</th><th>Summary</th></tr></thead><tbody data-k=pb2></tbody></table></div></section></div>` +
     `<div class=p data-pane=ctrl><div class=wn>⚠ Disconnect 5V-only loads before triggering high voltage.</div>` +
     `<section><div class=r><b>PD Fixed / PPS</b><span class=sp></span>${bt('rel', 'Release Trigger (Safe 5V)', 'sf')}</div><div class=r>${[5, 9, 12, 15, 20].map((v, i) => `<button data-pdv=${v * 1e3} data-pdo=${i + 1}>${v}V</button>`).join('')}${bt('pq', 'Query Caps')}</div><div class=r>${ni('PDO#', 'pi', 1, 1, 11)}${ni('mV', 'pv', 5000, 3300, 48000, 20)}${ni('mA', 'pa', 3000, 100, 5000, 50)}${bt('pr', 'Trigger…', 'wn')}</div></section>` +
     `<section><b>QC Trigger</b><div class=r><select data-k=qp>${Object.keys(QC_P).map((id) => `<option value=${id}>${id.toUpperCase()}</option>`).join('')}</select><span class=r data-k=qb></span>${bt('qa', 'Auto…', 'wn')}</div></section>` +
@@ -127,7 +241,53 @@ function createWindow(el, app, sv) {
 
   const renderQc = () => { const b = $('qb'); if (b) b.innerHTML = (QC_P[$('qp')?.value] || QC_P.qc2).map((v) => `<button data-qcv=${v * 1e3}>${v}V</button>`).join(''); };
   const setTab = (t) => { tab = ['live', 'pd', 'ctrl'].includes(t) ? t : 'live'; el.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab)); el.querySelectorAll('[data-pane]').forEach((p) => p.classList.toggle('on', p.dataset.pane === tab)); if (tab === 'live') sched(); };
-  const renderPd = () => { tx('pc', String(pdRows.length)); tx('pm', `${pdRows.length} ev`); const b = $('pb2'); if (b) b.innerHTML = pdRows.slice(-120).reverse().map((r) => `<tr><td>${esc((r.devMs ? r.devMs / 1e3 : r.tUs / 1e6).toFixed(3))}s</td><td>${esc(r.cc)} ${esc(r.dir)}</td><td>${esc(r.role)}</td><td>${esc(r.msg)}</td><td>${esc(r.summary)}</td></tr>`).join(''); };
+  const rowCls = (k) => (k === 'attach' ? ' class=pd-att' : k === 'detach' ? ' class=pd-det' : (k === 'hard_reset' || k === 'cable_reset') ? ' class=pd-rst' : k === 'error' ? ' class=pd-err' : '');
+  const renderPd = () => {
+    const m = act(), st = summarizePdState(pdRows);
+    const pdOn = m?.pd_on;
+    let pillTxt = pdOn === false ? 'PD: Off' : 'PD: Waiting…', pillCls = 'pill';
+    if (st.attached === true) {
+      pillTxt = st.contract?.state === 'Hard Reset' ? `PD: Hard Reset${st.cc ? ` (${st.cc})` : ''}` : `PD: Attached${st.cc ? ` (${st.cc})` : ''}`;
+      pillCls = st.contract?.state === 'Hard Reset' ? 'pill wn' : 'pill ok';
+    } else if (st.attached === false) {
+      pillTxt = `PD: Detached${st.cc ? ` (${st.cc})` : ''}`;
+      pillCls = 'pill er';
+    }
+    const conTxt = st.contract
+      ? (st.contract.pdoIdx ? `${st.contract.label} (PDO #${st.contract.pdoIdx}${st.contract.type ? ` · ${st.contract.type}` : ''} · ${st.contract.state})` : st.contract.label)
+      : (st.sourceCaps.length ? `${st.sourceCaps.length} Source PDOs` : (pdOn === false ? 'Enable PD Sniffer to monitor' : 'No PD contract yet'));
+    const cntParts = [];
+    if (st.attachCount || st.detachCount) cntParts.push(`↑${st.attachCount} ↓${st.detachCount}`);
+    if (st.resetCount) cntParts.push(`↻${st.resetCount}`);
+    if (st.rev) cntParts.push(`PD ${st.rev}`);
+    if (st.msgCount) cntParts.push(`${st.msgCount} msg`);
+    const cntTxt = cntParts.join(' · ');
+    const evTime = st.lastDetach && (!st.lastAttach || st.lastDetach.tSec >= st.lastAttach.tSec)
+      ? `Last detach @ ${st.lastDetach.tSec.toFixed(2)}s`
+      : (st.lastAttach ? `Last attach @ ${st.lastAttach.tSec.toFixed(2)}s` : '');
+    for (const k of ['pdl', 'pdl2']) { const e = $(k); if (e) { e.textContent = pillTxt; e.className = pillCls; } }
+    tx('pdsum', conTxt); tx('pdcon', conTxt); tx('pdcnt', cntTxt);
+    tx('pds2', [cntTxt, evTime].filter(Boolean).join(' · '));
+    const capEl = $('pdcap');
+    if (capEl) {
+      const actIdx = (st.contract && st.contract.state !== 'Detached' && st.contract.state !== 'Hard Reset') ? st.contract.pdoIdx : 0;
+      capEl.innerHTML = st.sourceCaps.length
+        ? st.sourceCaps.map((p) => `<span class="pdo${p.idx === actIdx ? ' act' : ''}">#${p.idx} ${esc(p.label)}</span>`).join('')
+        : '<span class=dm>No Source_Capabilities captured yet.</span>';
+    }
+    tx('pc', String(pdRows.length)); tx('pm', `${pdRows.length} ev`);
+    const b = $('pb2');
+    if (b) b.innerHTML = pdRows.slice(-120).reverse().map((r) => `<tr${rowCls(r.kind)}><td>${esc(r.tSec.toFixed(3))}s</td><td>${esc(r.cc)} ${esc(r.dir)}</td><td>${esc(r.role)}</td><td>${esc(r.msg)}</td><td>${esc(r.summary)}</td></tr>`).join('');
+  };
+  const ingestPdEvents = (list) => {
+    let added = 0;
+    for (const r of Array.isArray(list) ? list : [list]) {
+      const d = decodePdPacket(r);
+      if (d) { pdRows.push(d); added++; }
+    }
+    if (pdRows.length > 250) pdRows.splice(0, pdRows.length - 250);
+    if (added) renderPd();
+  };
   const syncRead = () => {
     tx('vbus', pt ? formatEngineering(pt.v, 'V', 4) : '—'); tx('ibus', pt ? formatEngineering(pt.i, 'A', 4) : '—');
     tx('power', pt ? formatEngineering(pt.p, 'W', 3) : '—'); tx('energy', formatEngineering(eNwh / 1e9, 'Wh', 3)); tx('charge', formatEngineering(cNah / 1e6, 'mAh', 1));
@@ -161,19 +321,25 @@ function createWindow(el, app, sv) {
     pt = { t: tUs / 1e6, v, i, p: v * i, dp: g('dp', 2), dm: g('dm', 3), cc1: g('cc1', 4), cc2: g('cc2', 5) };
     if (push && !paused) { samples.push(pt); if (samples.length > 3600) samples.splice(0, samples.length - 3600); }
   };
+  const syncSel = (sel, items, val) => {
+    if (!sel || (typeof document !== 'undefined' && document.activeElement === sel)) return;
+    const key = items.map(([v, l]) => `${v}\0${l}`).join('\n');
+    if (sel._sk !== key) { sel._sk = key; sel.innerHTML = items.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join(''); }
+    if (val != null && sel.value !== String(val)) sel.value = String(val);
+  };
   const sync = () => {
     const m = act(), sel = $('ms'), ks = [...meters.keys()];
-    if (sel) { sel.hidden = ks.length <= 1; if (ks.length > 1) { sel.innerHTML = ks.map((k) => `<option value="${esc(k)}">${esc(meters.get(k).model || 'KM003C')} · ${esc(k)}</option>`).join(''); sel.value = serial; } }
+    if (sel) { sel.hidden = ks.length <= 1; if (ks.length > 1) syncSel(sel, ks.map((k) => [k, `${meters.get(k).model || 'KM003C'} · ${k}`]), serial); }
     tx('pt', !m ? 'Waiting…' : m.is_bootloader ? 'Bootloader' : `${m.model || 'KM003C'} ${m.streaming ? '● Live' : '○ Idle'}`);
     tx('sn', m ? m.serial : ''); tx('sb', m?.streaming ? 'Stop' : 'Start');
-    const rs = $('rs'); if (rs && m) { const rt = m.rates?.length ? m.rates : [2, 10, 50, 1000]; rs.innerHTML = rt.map((r) => `<option value=${r}>${r} SPS</option>`).join(''); rs.value = String(m.sps || rt[1] || rt[0]); }
+    const rs = $('rs'); if (rs && m) { const rt = m.rates?.length ? m.rates : [2, 10, 50, 1000]; syncSel(rs, rt.map((r) => [r, `${r} SPS`]), m.sps || rt[1] || rt[0]); }
     if ($('pd') && m) $('pd').checked = !!m.pd_on;
     const vb = $('vb'); if (vb) { vb.hidden = !host.vbus_ctrl; vb.textContent = `VBUS: ${host.vbus_on ? 'ON' : 'OFF'}`; vb.className = host.vbus_on ? 'pri' : 'wn'; }
     const rec = m?.rec_state === 'recording', sb = $('sd'); if (sb) { sb.textContent = rec ? '■ Stop SD' : '● SD Log'; sb.className = rec ? 'dn' : ''; }
     tx('ss', m?.log_session_id ? `SD (${sd.state || 'ok'}): ${m.rec_state} · ${m.log_session_id} · ${m.log_samples || 0} pts · ${formatEngineering(m.log_bytes || 0, 'B')}` : `SD (${sd.state || 'none'}): ${m?.rec_state || 'idle'}`);
     tx('ri', m ? `${m.sps || 0} SPS · ${detectTransport(app)}` : '');
     tx('di', m ? `${m.model || 'KM003C'} · SN ${m.serial} · FW ${m.fw_ver || '—'} · HW ${m.hw_ver || '—'} · Handle ${m.usb_handle ?? '—'}` : 'No KM003C.');
-    syncRead(); sched();
+    syncRead(); renderPd(); sched();
   };
   const refresh = async () => {
     if (dead || !ws?.call) return;
@@ -208,6 +374,11 @@ function createWindow(el, app, sv) {
   const acts = {
     adv: () => app?.show?.('usb_meter_adv'), ref: refresh,
     ps: () => { paused = !paused; tx('pb', paused ? 'Resume' : 'Pause'); draw(); }, cc: () => { samples = []; draw(); }, cp: () => { pdRows = []; renderPd(); },
+    pbkl: async () => {
+      const m = act(); if (!m) return note('No KM003C.', 'er');
+      const r = await call('usb_meter.pd_query', { serial: m.serial, dev_id: m.dev_id, max_events: 120 });
+      if (r && Array.isArray(r.events)) ingestPdEvents(r.events);
+    },
     st: async () => { const m = act(); if (!m) return note('No KM003C.', 'er'); const cmd = m.streaming ? 'stop' : 'start'; if (await ctrl(cmd, cmd === 'start' ? { sps: +$('rs')?.value || m.sps || 10 } : {}, `Stream ${cmd}`)) { m.streaming = cmd === 'start'; sync(); } },
     rw: () => ctrl('energy_reset', {}, 'Counters reset.'),
     vb: async () => { const n = !host.vbus_on, r = await call('usb_meter.vbus', { on: n }); if (r) { host.vbus_on = r.vbus_on != null ? !!r.vbus_on : n; note(`VBUS ${host.vbus_on ? 'ON' : 'OFF'}`, 'ok'); sync(); } },
@@ -225,7 +396,7 @@ function createWindow(el, app, sv) {
     if (k === 'ms') { serial = t.value; samples = []; pdRows = []; sync(); if (vis) renew(); }
     else if (k === 'rs') { const sps = +t.value; if (sps && await ctrl('rate', { sps }, `Rate ${sps}`)) { const m = act(); if (m) m.sps = sps; sync(); if (vis) renew(); } }
     else if (k === 'ws') { winSec = +t.value || 60; draw(); }
-    else if (k === 'pd') ctrl('pd', { enable: t.checked ? 1 : 0 }, `PD ${t.checked ? 'on' : 'off'}`);
+    else if (k === 'pd') { const en = t.checked ? 1 : 0; if (await ctrl('pd', { enable: en }, `PD ${en ? 'on' : 'off'}`)) { const m = act(); if (m) m.pd_on = !!en; renderPd(); } }
     else if (k === 'qp') renderQc();
   });
   const onSamp = (ev) => {
@@ -238,8 +409,9 @@ function createWindow(el, app, sv) {
   };
   for (const [ev, fn] of Object.entries({
     'usb_meter.adc': onSamp, 'usb_meter.samples': onSamp, 'usb_meter.roster': refresh, 'usb_meter.attached': refresh, 'usb_meter.detached': refresh,
-    'usb_meter.readout': (ev) => { if (dead || !hit(ev)) return; const m = act(); if (ev.streaming != null) m.streaming = !!ev.streaming; if (ev.sps != null) m.sps = +ev.sps || m.sps; if (ev.pd_on != null) m.pd_on = !!ev.pd_on; if (ev.energy_nwh != null) eNwh = +ev.energy_nwh || 0; if (ev.charge_nah != null) cNah = +ev.charge_nah || 0; if (Array.isArray(ev.values)) ingest(+ev.ts_us || Date.now() * 1e3, ev.values, m._ch, !sub); syncRead(); },
-    'usb_meter.pd': (ev) => { if (dead || !hit(ev)) return; for (const r of Array.isArray(ev.events) ? ev.events : [ev]) { const d = decodePdPacket(r); if (d) pdRows.push(d); } if (pdRows.length > 250) pdRows.splice(0, pdRows.length - 250); renderPd(); },
+    'usb_meter.readout': (ev) => { if (dead || !hit(ev)) return; const m = act(); if (ev.streaming != null) m.streaming = !!ev.streaming; if (ev.sps != null) m.sps = +ev.sps || m.sps; if (ev.pd_on != null) m.pd_on = !!ev.pd_on; if (ev.energy_nwh != null) eNwh = +ev.energy_nwh || 0; if (ev.charge_nah != null) cNah = +ev.charge_nah || 0; if (Array.isArray(ev.values)) ingest(+ev.ts_us || Date.now() * 1e3, ev.values, m._ch, !sub); syncRead(); renderPd(); },
+    'usb_meter.pd': (ev) => { if (dead || !hit(ev)) return; ingestPdEvents(Array.isArray(ev.events) ? ev.events : [ev]); },
+    'usb_meter.pd_chunk': (ev) => { if (dead || !ev || !Array.isArray(ev.events)) return; ingestPdEvents(ev.events); },
     'usb_meter.warn': (e) => e?.message && note(e.message, 'er'), 'usb_meter.ctrl_result': (e) => e?.message && note(e.message, e.ok === false ? 'er' : 'ok'),
     _open: () => { refresh(); if (vis) renew(); },
   })) { const off = ws?.on?.(ev, fn) || bus?.on?.(ev, fn); if (typeof off === 'function') offs.push(off); }

@@ -7,6 +7,7 @@
 // - Visibility & transport-aware subscription leases via onShow/onHide.
 
 import { AdaptiveChartGroup, WINDOW_OPTIONS, ENERGY_CHANNEL_ID, ENERGY_CHANNEL_SPEC } from '../chart.js';
+import { syncSelectOptions } from '../host-deps.js';
 import { WIN_IDS } from '../state.js';
 import { TIERS } from '../log/planner.js';
 import { chooseViewportTier, sourceTiersMask } from '../log/viewport-loader.js';
@@ -511,15 +512,16 @@ export class UsbMeterGraphWindow {
     const sources = this.store.allSources();
     const cur = this.store.getSource();
 
-    this._srcSel.replaceChildren(...sources.map((s) => {
-      const o = document.createElement('option');
-      o.value = s.id;
-      o.textContent = s.kind === 'meter'
-        ? `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`
-        : `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`;
-      return o;
-    }));
-    if (cur) this._srcSel.value = cur.id;
+    syncSelectOptions(
+      this._srcSel,
+      sources.map((s) => ({
+        value: s.id,
+        label: s.kind === 'meter'
+          ? `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`
+          : `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`,
+      })),
+      cur ? cur.id : undefined,
+    );
 
     const prevSourceId = this._sourceId;
     const changed = cur?.id !== prevSourceId;

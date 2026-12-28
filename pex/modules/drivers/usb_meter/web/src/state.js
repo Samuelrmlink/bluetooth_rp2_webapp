@@ -15,8 +15,7 @@ import {
 } from './protocol.js';
 import { SampleRing, PdRing, UsbRing } from './ring.js';
 import { btgwFs } from './host-deps.js';
-import { HistBudget, HistStore } from './log/histstore.js';
-import { coverageBands, holeUs } from './log/bands.js';
+import * as initialGraphDeps from './graph-deps.js';
 import {
   TIERS,
   TIER_BIT,
@@ -24,16 +23,10 @@ import {
   TIER_MASK_COARSE,
   TIER_MASK_HIGH_RES,
   applyHighResCap,
-  chooseTier,
-  nextRequest,
-  chunkFromRing,
-  chunkFromBatch,
-  chunkFromRollup,
   tierIndex,
   CH_ENERGY,
-} from './log/planner.js';
-import { ViewportLoader, chooseViewportTier, retainLogPageChunk, sourceTiersMask } from './log/viewport-loader.js';
-import { requestPersist } from './log/idb.js';
+  sourceTiersMask,
+} from './graph-deps.js';
 
 export const WIN_IDS = Object.freeze({
   HUB:     'usb_meter',
@@ -156,8 +149,11 @@ export class UsbMeterStore {
     this.highResEnabled = !!(this.allowedTiersMask & TIER_MASK_HIGH_RES);
 
     this.logCfg = readStorageJson(LOGCFG_STORAGE_KEY, DEFAULT_LOG_CFG);
-    this.histBudget = new HistBudget();
-    this._applyLogConfig();
+    this._g = factories.graphDeps || (initialGraphDeps.isStub ? null : initialGraphDeps);
+    this._graphLoader = typeof factories.loadGraphBundle === 'function' ? factories.loadGraphBundle : null;
+    this._graphBundlePromise = null;
+    this.histBudget = null;
+    this.viewportLoader = null;
 
     this._listeners = new Set();
     this._leases = new Map();         // owner -> { devId, wantPd }
@@ -180,47 +176,85 @@ export class UsbMeterStore {
     this._querySeq = 0;
     this._retryBackoffsMs = [250, 500, 1000];
 
-    this.viewportLoader = new ViewportLoader({
-      fetchPage: (source, params, vpSignal) => this._fetchViewportPage(source, params, vpSignal),
-      onUpdate: () => this.emit('backlog'),
-      onStatus: (source, note) => {
-        if (!source) return;
-        source.backlogBusy = !!note;
-        source.backlogNote = note || '';
-        this.emit('backlog');
-      },
-      onCancel: (sourceId) => {
-        this._cancelQueriesByKey(`viewport:${sourceId}`, { cancelActive: true });
-      },
-      getCurrentViewport: (sourceId) => {
-        if (!this.viewWindow || !(this.viewWindow.toUs > this.viewWindow.fromUs)) return null;
-        const cur = this.getSource();
-        if (!cur || cur.id !== sourceId) return null;
-        const pol = this.transportPolicyForSource(cur);
-        const mask = this.effectiveTiersMask(cur);
-        const plotPx = this._lastPlotPx || 600;
-        const targetTier = chooseViewportTier(
-          cur,
-          Math.max(1, this.viewWindow.toUs - this.viewWindow.fromUs),
-          plotPx,
-          mask,
-          pol,
-        );
-        return {
-          a: this.viewWindow.fromUs,
-          b: this.viewWindow.toUs,
-          plotPx,
-          targetTier,
-        };
-      },
-      isConnected: () => !!this.ws?.connected && !this._disposed,
-    });
+    if (this._g) {
+      this.attachGraphDeps(this._g);
+    } else {
+      this._applyLogConfig();
+    }
 
     this._wireBus();
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this._visHandler = () => this._onVisibilityChange();
       document.addEventListener('visibilitychange', this._visHandler);
     }
+  }
+
+  attachGraphDeps(deps) {
+    if (!deps || deps.isStub) return;
+    this._g = deps;
+    if (!this.histBudget) {
+      this.histBudget = new deps.HistBudget();
+    }
+    if (!this.viewportLoader) {
+      this.viewportLoader = new deps.ViewportLoader({
+        fetchPage: (source, params, vpSignal) => this._fetchViewportPage(source, params, vpSignal),
+        onUpdate: () => this.emit('backlog'),
+        onStatus: (source, note) => {
+          if (!source) return;
+          source.backlogBusy = !!note;
+          source.backlogNote = note || '';
+          this.emit('backlog');
+        },
+        onCancel: (sourceId) => {
+          this._cancelQueriesByKey(`viewport:${sourceId}`, { cancelActive: true });
+        },
+        getCurrentViewport: (sourceId) => {
+          if (!this.viewWindow || !(this.viewWindow.toUs > this.viewWindow.fromUs)) return null;
+          const cur = this.getSource();
+          if (!cur || cur.id !== sourceId) return null;
+          const pol = this.transportPolicyForSource(cur);
+          const mask = this.effectiveTiersMask(cur);
+          const plotPx = this._lastPlotPx || 600;
+          const targetTier = deps.chooseViewportTier(
+            cur,
+            Math.max(1, this.viewWindow.toUs - this.viewWindow.fromUs),
+            plotPx,
+            mask,
+            pol,
+          );
+          return {
+            a: this.viewWindow.fromUs,
+            b: this.viewWindow.toUs,
+            plotPx,
+            targetTier,
+          };
+        },
+        isConnected: () => !!this.ws?.connected && !this._disposed,
+      });
+    }
+    this._applyLogConfig();
+    for (const session of this.meters.values()) {
+      if (!session.hist) this._ensureHist(session);
+    }
+  }
+
+  async ensureGraphBundle() {
+    if (this._graphBundlePromise) return this._graphBundlePromise;
+    if (!this._graphLoader) {
+      throw new Error('Meter Graph bundle loader unavailable');
+    }
+    const p = Promise.resolve()
+      .then(() => this._graphLoader())
+      .then((mod) => {
+        if (mod?.graphDeps) this.attachGraphDeps(mod.graphDeps);
+        return mod;
+      })
+      .catch((err) => {
+        if (this._graphBundlePromise === p) this._graphBundlePromise = null;
+        throw err;
+      });
+    this._graphBundlePromise = p;
+    return p;
   }
 
   subscribe(fn) {
@@ -255,10 +289,10 @@ export class UsbMeterStore {
   }
 
   _cancelIrrelevantBackfill(source = this.getSource(), a = this.viewWindow.fromUs, b = this.viewWindow.toUs, plotPx = this._lastPlotPx) {
-    if (!source || source.kind !== 'meter' || !(b > a)) return;
+    if (!this._g || !source || source.kind !== 'meter' || !(b > a)) return;
     const pol = this.transportPolicyForSource(source);
     const mask = this.effectiveTiersMask(source);
-    const targetTier = chooseViewportTier(source, Math.max(1, b - a), plotPx || 600, mask, pol);
+    const targetTier = this._g.chooseViewportTier(source, Math.max(1, b - a), plotPx || 600, mask, pol);
     const rawRelevant = targetTier === 'raw'
       && (mask & TIER_BIT.raw) !== 0
       && (source.ringHoles || []).some((h) => h[0] < b && h[1] > a);
@@ -280,7 +314,7 @@ export class UsbMeterStore {
       localStorage?.setItem?.(HIGH_RES_STORAGE_KEY, next ? 'true' : 'false');
       localStorage?.setItem?.(ALLOWED_TIERS_STORAGE_KEY, String(this.allowedTiersMask));
     } catch {}
-    if (!next) {
+    if (!next && this.viewportLoader) {
       // Immediately cancel any active high-res (raw/t100ms) viewport fetches
       for (const src of this.allSources()) {
         const active = this.viewportLoader.getActiveFetch(src.id);
@@ -309,7 +343,7 @@ export class UsbMeterStore {
       localStorage?.setItem?.(ALLOWED_TIERS_STORAGE_KEY, String(this.allowedTiersMask));
       localStorage?.setItem?.(HIGH_RES_STORAGE_KEY, this.highResEnabled ? 'true' : 'false');
     } catch {}
-    if (!enabled) {
+    if (!enabled && this.viewportLoader) {
       for (const src of this.allSources()) {
         const active = this.viewportLoader.getActiveFetch(src.id);
         if (active && active.tier === tierName) {
@@ -346,23 +380,25 @@ export class UsbMeterStore {
     next.chMask = Number.isFinite(Number(next.chMask)) ? (Number(next.chMask) & 0xff) : 0x3f;
     this.logCfg = next;
     try { localStorage?.setItem?.(LOGCFG_STORAGE_KEY, JSON.stringify(next)); } catch {}
-    if (next.saveToDisk) requestPersist();
+    if (next.saveToDisk) this._g?.requestPersist?.();
     this._applyLogConfig();
     this.emit('logcfg');
   }
 
   _applyLogConfig() {
     const ramBytes = Math.max(8, this.logCfg.ramMb || 64) * 1024 * 1024;
-    this.histBudget.limitBytes = Math.max(1024 * 1024, Math.floor(ramBytes * (1 - RING_SHARE)));
-    this.histBudget.saveToDisk = !!this.logCfg.saveToDisk;
-    this.histBudget.diskLimitBytes = Math.max(16, this.logCfg.diskMb || 256) * 1024 * 1024;
+    if (this.histBudget) {
+      this.histBudget.limitBytes = Math.max(1024 * 1024, Math.floor(ramBytes * (1 - RING_SHARE)));
+      this.histBudget.saveToDisk = !!this.logCfg.saveToDisk;
+      this.histBudget.diskLimitBytes = Math.max(16, this.logCfg.diskMb || 256) * 1024 * 1024;
+    }
     const nMeters = Math.max(1, this.meters.size);
     const ringBudgetEach = Math.floor((ramBytes * RING_SHARE) / nMeters);
     for (const s of this.meters.values()) {
       const bps = s.ring.bytesPerSample ? s.ring.bytesPerSample() : 52;
       s.ring.maxCap = Math.max(4096, Math.min(1_728_000, Math.floor(ringBudgetEach / bps)));
     }
-    this.histBudget.enforce();
+    this.histBudget?.enforce();
   }
 
   memoryUsage() {
@@ -384,7 +420,19 @@ export class UsbMeterStore {
     if (!this._logDialog && typeof this._factories.createLogDialog === 'function') {
       this._logDialog = this._factories.createLogDialog(this);
     }
-    this._logDialog?.open(source);
+    if (this._logDialog) {
+      this._logDialog.open(source);
+      return;
+    }
+    if (this._graphLoader) {
+      this.ensureGraphBundle()
+        .then((mod) => {
+          if (this._disposed || !mod?.LogDialog) return;
+          if (!this._logDialog) this._logDialog = new mod.LogDialog(this);
+          this._logDialog.open(source);
+        })
+        .catch(() => {});
+    }
   }
 
   get transport() {
@@ -557,7 +605,7 @@ export class UsbMeterStore {
       }
       this._pendingQueries.clear();
       this._lateCancelledQueries.clear();
-      this.viewportLoader.cancelAll();
+      this.viewportLoader?.cancelAll();
       this._cancelAllQueries();
       this._clearBackfillTimers();
       this.emit('disconnect');
@@ -597,8 +645,8 @@ export class UsbMeterStore {
   }
 
   _retainLateLogChunk(meta, res) {
-    if (!meta?.source || !meta?.store || !res || res.cancelled === true || res.error || this._disposed) return false;
-    const kept = retainLogPageChunk(meta.source, meta.store, res, { fallbackTier: meta.tier || 'raw' });
+    if (!this._g || !meta?.source || !meta?.store || !res || res.cancelled === true || res.error || this._disposed) return false;
+    const kept = this._g.retainLogPageChunk(meta.source, meta.store, res, { fallbackTier: meta.tier || 'raw' });
     if (kept) {
       this.emit('backlog');
       return true;
@@ -740,6 +788,7 @@ export class UsbMeterStore {
   }
 
   _ensureHist(session) {
+    if (!this._g || !this.histBudget) return null;
     const sessId = session.logSessionId || 'live';
     const serial = session.desc.serial || String(session.devId);
     if (session.hist && session.hist.session === sessId && session.hist.serial === serial) {
@@ -747,7 +796,7 @@ export class UsbMeterStore {
       return session.hist;
     }
     if (session.hist) session.hist.dispose();
-    session.hist = new HistStore({
+    session.hist = new this._g.HistStore({
       serial,
       session: sessId,
       t0Us: session.captureT0Us || 0,
@@ -881,7 +930,7 @@ export class UsbMeterStore {
   _removeMeter(devId, reason = 0, { silent = false } = {}) {
     const session = this.meters.get(devId);
     if (!session) return;
-    this.viewportLoader.cancel(session.id);
+    this.viewportLoader?.cancel(session.id);
     this._clearBackfillTimers(devId);
     session.hist?.dispose();
     this.meters.delete(devId);
@@ -932,8 +981,8 @@ export class UsbMeterStore {
     const ring = session.ring;
     if (ring.n + incomingCount <= ring.maxCap) return;
     const k = Math.max(incomingCount, Math.min(EVICT_BATCH_MAX, ring.cap >> 3));
-    if (this.logCfg.saveToDisk && session.hist && ring.n > k) {
-      const chunk = chunkFromRing(ring, 0, k, session.captureT0Us || ring.timeAt(0), (this.logCfg.chMask & 0x3f) | CH_ENERGY);
+    if (this._g && this.logCfg.saveToDisk && session.hist && ring.n > k) {
+      const chunk = this._g.chunkFromRing(ring, 0, k, session.captureT0Us || ring.timeAt(0), (this.logCfg.chMask & 0x3f) | CH_ENERGY);
       if (chunk.n > 0) {
         chunk.from = chunk.t[0];
         chunk.to = ring.timeAt(k);
@@ -1149,7 +1198,7 @@ export class UsbMeterStore {
     const spanUs = hasView ? (vw.toUs - vw.fromUs) : 10_000_000;
     const fromUs = hasView ? Math.max(logStart, vw.fromUs) : Math.max(logStart, ringStart - spanUs);
     const toUs = hasView ? Math.min(vw.toUs, ringStart) : ringStart;
-    if (!(toUs > fromUs)) return;
+    if (!(toUs > fromUs) || !this.viewportLoader) return;
     const active = this.viewportLoader.getActiveFetch(session.id);
     if (active && active.from <= fromUs && active.to >= toUs) return;
     this.requestViewport(session, fromUs, toUs, this._lastPlotPx || 600, { immediate: true });
@@ -1191,13 +1240,13 @@ export class UsbMeterStore {
   }
 
   histChunksForSession(session, a, b, plotPx) {
-    if (!session || (session.kind !== 'meter' && session.kind !== 'sd') || !session.hist) {
+    if (!this._g || !session || (session.kind !== 'meter' && session.kind !== 'sd') || !session.hist) {
       return { chunks: [], fallbackChunks: [], targetTier: 'raw', liveIsThrottled: false };
     }
     const store = session.hist;
     const pol = this.transportPolicyForSource(session);
     const availMask = this.effectiveTiersMask(session);
-    const targetTier = chooseViewportTier(session, Math.max(1, b - a), plotPx || 600, availMask, pol);
+    const targetTier = this._g.chooseViewportTier(session, Math.max(1, b - a), plotPx || 600, availMask, pol);
     const liveIsThrottled = !!(
       session.kind === 'meter'
       && (pol.throttled || pol.fetchOnZoom)
@@ -1232,7 +1281,7 @@ export class UsbMeterStore {
   }
 
   bandsForSession(session, a, b, plotPx) {
-    if (!session || (session.kind !== 'meter' && session.kind !== 'sd')) return [];
+    if (!this._g || !this.viewportLoader || !session || (session.kind !== 'meter' && session.kind !== 'sd')) return [];
     if (session.kind === 'meter') this._pruneRingHoles(session);
     const { chunks, fallbackChunks, targetTier } = this.histChunksForSession(session, a, b, plotPx);
     const ring = session.ring;
@@ -1247,7 +1296,7 @@ export class UsbMeterStore {
     const tEndUs = session.kind === 'sd'
       ? (Number(session.meta?.t_end_us) || 0)
       : (session.desc?.recState && session.desc.recState !== 'recording' ? (Number(session.desc.logTEndUs) || 0) : 0);
-    return coverageBands({
+    return this._g.coverageBands({
       a,
       b,
       t0Us,
@@ -1259,13 +1308,13 @@ export class UsbMeterStore {
       fallbackChunks,
       refiningSpans,
       absent,
-      gapUs: holeUs(targetTier, TIER_BUCKET_US[targetTier] || 0, session.desc?.sps || 50),
+      gapUs: this._g.holeUs(targetTier, TIER_BUCKET_US[targetTier] || 0, session.desc?.sps || 50),
       minUs: ((b - a) / Math.max(64, plotPx || 600)) * 2,
     });
   }
 
   requestViewport(source, a, b, plotPx = 600, opts = {}) {
-    if (!source || !source.hist || !this.ws?.connected || this._disposed) {
+    if (!this.viewportLoader || !source || !source.hist || !this.ws?.connected || this._disposed) {
       return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false });
     }
     if (source.kind === 'meter' && !this.isSessionLogged(source)) {
@@ -1554,7 +1603,7 @@ export class UsbMeterStore {
           ch_mask: opts.chMask ?? 0,
           max_frame: pol.maxFrame,
           supersede: opts.supersede !== undefined ? !!opts.supersede : true,
-          client_id: opts.clientId || this.viewportLoader.clientId,
+          client_id: opts.clientId || this.viewportLoader?.clientId || 'um',
           cursor,
         }, signal, store ? { source: session, store, tier: reqTier } : null);
         if (res?.__cancelled || res?.cancelled === true) {
@@ -1571,8 +1620,8 @@ export class UsbMeterStore {
             if (!session.captureT0Us && (decoded.t0Us || decoded.t[0])) {
               session.captureT0Us = decoded.t0Us || decoded.t[0];
             }
-            if (store) {
-              const chunk = chunkFromRollup(decoded, session.desc.channels, {
+            if (store && this._g) {
+              const chunk = this._g.chunkFromRollup(decoded, session.desc.channels, {
                 from: page === 0 ? lo : decoded.t[0],
                 to: res.done ? hi : (decoded.t[decoded.n - 1] + Math.max(1, decoded.bucketUs)),
                 t0Us: session.captureT0Us || decoded.t0Us,
@@ -1612,11 +1661,11 @@ export class UsbMeterStore {
       const seamSlackUs = 2 * samplePeriodUs;
 
       if (fetchedRaw.length > 0) {
-        if (store) {
+        if (store && this._g) {
           fetchedRaw.sort((a, b) => a.tUs - b.tUs);
           const dataEnd = fetchedRaw[fetchedRaw.length - 1].tUs + 1;
           const nearLiveGap = isNearLive && (hi - dataEnd > seamSlackUs);
-          const chunk = chunkFromBatch(fetchedRaw, session.desc.channels, {
+          const chunk = this._g.chunkFromBatch(fetchedRaw, session.desc.channels, {
             from: lo,
             to: (reachedEnd && !nearLiveGap) ? hi : dataEnd,
             t0Us: session.captureT0Us || fetchedRaw[0].tUs,
@@ -1676,7 +1725,7 @@ export class UsbMeterStore {
   }
 
   _relevantRawBackfillHoles(session) {
-    if (!session?.ringHoles?.length) return [];
+    if (!this._g || !session?.ringHoles?.length) return [];
     this._pruneRingHoles(session);
     if (!session.ringHoles.length) return [];
     const mask = this.effectiveTiersMask(session);
@@ -1684,7 +1733,7 @@ export class UsbMeterStore {
     const vw = this.viewWindow;
     if (vw && vw.toUs > vw.fromUs) {
       const pol = this.transportPolicyForSource(session);
-      const targetTier = chooseViewportTier(session, Math.max(1, vw.toUs - vw.fromUs), this._lastPlotPx || 600, mask, pol);
+      const targetTier = this._g.chooseViewportTier(session, Math.max(1, vw.toUs - vw.fromUs), this._lastPlotPx || 600, mask, pol);
       // When zoomed out beyond raw detail, ViewportLoader loads the appropriate coarse tier across ringHoles.
       if (targetTier !== 'raw') return [];
       return session.ringHoles.filter((h) => h[0] < vw.toUs && h[1] > vw.fromUs);
@@ -1693,6 +1742,7 @@ export class UsbMeterStore {
   }
 
   _hasUncoveredRingHole(session) {
+    if (!this._g) return false;
     const holes = this._relevantRawBackfillHoles(session);
     if (!holes.length) return false;
     const store = session.hist;
@@ -1700,7 +1750,7 @@ export class UsbMeterStore {
     const step = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
     for (let i = holes.length - 1; i >= 0; i--) {
       const hole = holes[i];
-      if (nextRequest(hole[0] + 1, hole[1], covered, step, 1)) return true;
+      if (this._g.nextRequest(hole[0] + 1, hole[1], covered, step, 1)) return true;
     }
     return false;
   }
@@ -1708,6 +1758,7 @@ export class UsbMeterStore {
   // Auto-backfill ringHoles newest-first from board SD history via serialized query queue.
   // Zoom-aware: only fetches 'raw' when raw detail is actually relevant to the current viewport.
   pumpBackfill(devId) {
+    if (!this._g || !this.viewportLoader) return Promise.resolve(0);
     const id = Number(devId);
     const session = this.meters.get(id);
     if (!session || !this.ws?.connected || this._backfillActive.has(id)) return Promise.resolve(0);
@@ -1743,7 +1794,7 @@ export class UsbMeterStore {
               break;
             }
             const hole = holes[i];
-            const req = nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, pol.detailPts);
+            const req = this._g.nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, pol.detailPts);
             if (!req) continue;
             const added = await this._execLogSlice(cur, req.from, req.to, {
               maxPoints: pol.detailPts,
@@ -2026,13 +2077,18 @@ export class UsbMeterStore {
     const rawMask = Number(sdEntry.tiers_mask ?? sdEntry.tiersMask ?? 0);
     const tiersMask = (Number.isFinite(rawMask) && rawMask > 0) ? (rawMask & 0x1f) : TIER_BITS.raw;
 
-    const hist = new HistStore({
-      serial: sdEntry.serial || '',
-      session: String(sdEntry.session_id),
-      t0Us: tStartUs,
-      budget: this.histBudget,
-    });
-    hist.listDisk().catch(() => {});
+    if (!this._g && this._graphLoader) {
+      await this.ensureGraphBundle();
+    }
+    const hist = (this._g && this.histBudget)
+      ? new this._g.HistStore({
+        serial: sdEntry.serial || '',
+        session: String(sdEntry.session_id),
+        t0Us: tStartUs,
+        budget: this.histBudget,
+      })
+      : null;
+    hist?.listDisk().catch(() => {});
 
     const session = {
       id,
@@ -2118,7 +2174,7 @@ export class UsbMeterStore {
   removeOfflineSession(id) {
     const existing = this.offlineSessions.get(id);
     if (!existing) return;
-    this.viewportLoader.cancel(id);
+    this.viewportLoader?.cancel(id);
     existing.hist?.dispose();
     this.offlineSessions.delete(id);
     if (this.selectedSourceId === id) {
@@ -2398,7 +2454,7 @@ export class UsbMeterStore {
     }
     this._pendingQueries.clear();
     this._lateCancelledQueries.clear();
-    this.viewportLoader.cancelAll();
+    this.viewportLoader?.cancelAll();
     this._cancelAllQueries();
     this._clearBackfillTimers();
 
