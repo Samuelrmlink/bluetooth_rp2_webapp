@@ -823,8 +823,8 @@ test('buildSeries & chart.js: yMin/yMax envelopes, auto-Y spike inclusion, liveI
 
   drawCalls.length = 0;
   chart.update(null, t0, null, null);
-  const voltSub = chart.subplots.find((s) => s.group.key === 'volt');
-  assert.equal(voltSub.envelopes.length, 1, 'envelope populated for VBUS spread');
+  const voltSub = chart.subplots.find((s) => s.group.key === 'volt' || s.group.key === 'vi');
+  assert.ok(voltSub.envelopes.some((e) => e.s.id === 'vbus'), 'envelope populated for VBUS spread');
   assert.ok(voltSub.yRange[1] >= 14.5, 'chart subplot Y-range accommodates spike');
 
   // Exercise _drawEnvelopes directly with mock uPlot context -> verifies alpha = 0.18 fill

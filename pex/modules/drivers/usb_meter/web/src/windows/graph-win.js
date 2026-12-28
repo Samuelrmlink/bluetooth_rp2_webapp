@@ -23,6 +23,36 @@ const TIER_LABELS = Object.freeze({
   t1m:    '1m',
 });
 
+const LAYOUT_PREF_KEY = 'usb-meter.graph.layout';
+
+function loadGraphLayoutPref() {
+  const def = { combineVI: true, separateYAxes: false, powerOwnPlot: false };
+  try {
+    if (typeof localStorage === 'undefined') return def;
+    const raw = JSON.parse(localStorage.getItem(LAYOUT_PREF_KEY) || 'null');
+    if (!raw || typeof raw !== 'object') return def;
+    return {
+      combineVI: raw.combineVI !== undefined ? !!raw.combineVI : true,
+      separateYAxes: !!raw.separateYAxes,
+      powerOwnPlot: !!raw.powerOwnPlot,
+    };
+  } catch {
+    return def;
+  }
+}
+
+function saveGraphLayoutPref(pref) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LAYOUT_PREF_KEY, JSON.stringify({
+        combineVI: !!pref.combineVI,
+        separateYAxes: !!pref.separateYAxes,
+        powerOwnPlot: !!pref.powerOwnPlot,
+      }));
+    }
+  } catch {}
+}
+
 export class UsbMeterGraphWindow {
   constructor(el, store) {
     this.el = el;
@@ -39,6 +69,7 @@ export class UsbMeterGraphWindow {
     this._lastHealMs = 0;
     this._healAttempts = 0;
     this._healSig = '';
+    this._layoutPref = loadGraphLayoutPref();
 
     el.innerHTML = `
       <div class="um-pane">
@@ -47,6 +78,8 @@ export class UsbMeterGraphWindow {
           <select class="um-g-rate" aria-label="Sample rate" title="Meter sample rate" hidden></select>
           <button type="button" class="pane-btn um-g-settings-btn" title="Graph channels, axes &amp; resolution tiers (Alt+,)">Channels ▾</button>
           <button type="button" class="pane-btn um-g-limits-btn" title="Manual Y-axis min/max limits">Limits ▾</button>
+          <button type="button" class="pane-btn um-g-split-btn" aria-pressed="false" title="Split Voltage and Current into separate lock-step stacked plots with draggable divider">Split V/I</button>
+          <button type="button" class="pane-btn um-g-axes-btn" aria-pressed="false" title="Show an independent color-coded left Y-axis and scale for each metric on the combined plot">Left Axes</button>
           <button type="button" class="live-btn um-live-btn" aria-pressed="true">Live</button>
           <button type="button" class="pane-btn um-g-rec-btn" title="Start / pause SD card recording">● Rec</button>
           <button type="button" class="pane-btn um-g-rec-stop" title="Stop and save current SD session">■</button>
@@ -64,6 +97,11 @@ export class UsbMeterGraphWindow {
           </div>
           <div class="um-row um-g-locks"></div>
           <div class="um-row um-g-tiers"></div>
+          <div class="um-row um-g-layout-row">
+            <label><input type="checkbox" class="um-g-split-cb"> Split V &amp; I graphs</label>
+            <label class="um-g-axes-lbl"><input type="checkbox" class="um-g-axes-cb"> Independent left Y-axes</label>
+            <label class="um-g-pwr-own-lbl" hidden><input type="checkbox" class="um-g-pwr-own-cb"> Power on own graph</label>
+          </div>
           <div class="um-row">
             <label><input type="checkbox" class="um-g-pd-cb"> Show PD markers</label>
             <label><input type="checkbox" class="um-g-pwr-cb"> Computed Power (W)</label>
@@ -82,6 +120,13 @@ export class UsbMeterGraphWindow {
     this._settingsEl = q('.um-g-settings');
     this._limitsBtn = q('.um-g-limits-btn');
     this._limitsEl = q('.um-g-limits');
+    this._splitBtn = q('.um-g-split-btn');
+    this._axesBtn = q('.um-g-axes-btn');
+    this._splitCb = q('.um-g-split-cb');
+    this._axesCb = q('.um-g-axes-cb');
+    this._axesLbl = q('.um-g-axes-lbl');
+    this._pwrOwnCb = q('.um-g-pwr-own-cb');
+    this._pwrOwnLbl = q('.um-g-pwr-own-lbl');
     this._chansEl = q('.um-g-chans');
     this._locksEl = q('.um-g-locks');
     this._tiersEl = q('.um-g-tiers');
@@ -103,6 +148,9 @@ export class UsbMeterGraphWindow {
 
     this.chart = new AdaptiveChartGroup(this._plotArea, {
       inspectBarEl: this._inspectBar,
+      combineVI: this._layoutPref.combineVI,
+      separateYAxes: this._layoutPref.separateYAxes,
+      powerOwnPlot: this._layoutPref.powerOwnPlot,
       onEventPick: (pick) => {
         if (!pick) return;
         this.store.setEventSelection(pick.isUsb ? -1 : pick.idx, pick.isUsb ? pick.idx : -1);
@@ -114,6 +162,7 @@ export class UsbMeterGraphWindow {
       onWindowChange: (spanSeconds) => this._syncWindowUi(spanSeconds),
       onViewChange: (view) => this._onViewChange(view),
     });
+    this._paintLayoutControls();
 
     this.chart.histProvider = (a, b, plotPx) => this.store.histChunksForSession(this.store.getSource(), a, b, plotPx);
     this.chart.bandsProvider = (a, b, plotPx) => this.store.bandsForSession(this.store.getSource(), a, b, plotPx);
@@ -211,13 +260,68 @@ export class UsbMeterGraphWindow {
     this._pwrCb.addEventListener('change', () => {
       const src = this.store.getSource();
       if (!src) return;
-      this.chart.setSchema(src.desc.channels, { includeComputedPower: this._pwrCb.checked, force: true });
+      this.chart.setSchema(src.desc.channels, {
+        includeComputedPower: this._pwrCb.checked,
+        combineVI: this._layoutPref.combineVI,
+        separateYAxes: this._layoutPref.separateYAxes,
+        powerOwnPlot: this._layoutPref.powerOwnPlot,
+        force: true,
+      });
+      this._paintLayoutControls();
       this._rebuildSettingsControls();
+      this._rebuildLimitsControls();
     });
+    const applyLayoutChange = (patch) => {
+      Object.assign(this._layoutPref, patch);
+      saveGraphLayoutPref(this._layoutPref);
+      this.chart.combineVI = this._layoutPref.combineVI;
+      this.chart.separateYAxes = this._layoutPref.separateYAxes;
+      this.chart.powerOwnPlot = this._layoutPref.powerOwnPlot;
+      const src = this.store.getSource();
+      if (src) {
+        this.chart.setSchema(src.desc.channels, {
+          includeComputedPower: this._pwrCb.checked,
+          combineVI: this._layoutPref.combineVI,
+          separateYAxes: this._layoutPref.separateYAxes,
+          powerOwnPlot: this._layoutPref.powerOwnPlot,
+          force: true,
+        });
+      }
+      this._paintLayoutControls();
+      this._rebuildSettingsControls();
+      this._rebuildLimitsControls();
+      this.chart.dirty = true;
+    };
+    this._splitBtn?.addEventListener('click', () => applyLayoutChange({ combineVI: !this._layoutPref.combineVI }));
+    this._axesBtn?.addEventListener('click', () => applyLayoutChange({ separateYAxes: !this._layoutPref.separateYAxes }));
+    this._splitCb?.addEventListener('change', () => applyLayoutChange({ combineVI: !this._splitCb.checked }));
+    this._axesCb?.addEventListener('change', () => applyLayoutChange({ separateYAxes: !!this._axesCb.checked }));
+    this._pwrOwnCb?.addEventListener('change', () => applyLayoutChange({ powerOwnPlot: !!this._pwrOwnCb.checked }));
     this._hiResCb?.addEventListener('change', () => {
       this.store.setHighResEnabled(this._hiResCb.checked);
       this._triggerViewportLoad({ immediate: true });
     });
+  }
+
+  _paintLayoutControls() {
+    const split = !this._layoutPref.combineVI;
+    const sep = !!this._layoutPref.separateYAxes;
+    const pwrOn = !!(this._pwrCb?.checked || this.chart?.includeComputedPower);
+    if (this._splitBtn) {
+      this._splitBtn.setAttribute('aria-pressed', split ? 'true' : 'false');
+      this._splitBtn.classList?.toggle('on', split);
+      this._splitBtn.textContent = split ? 'Combine V/I' : 'Split V/I';
+    }
+    if (this._axesBtn) {
+      this._axesBtn.hidden = split;
+      this._axesBtn.setAttribute('aria-pressed', sep ? 'true' : 'false');
+      this._axesBtn.classList?.toggle('on', sep);
+    }
+    if (this._splitCb) this._splitCb.checked = split;
+    if (this._axesCb) this._axesCb.checked = sep;
+    if (this._axesLbl) this._axesLbl.hidden = split;
+    if (this._pwrOwnCb) this._pwrOwnCb.checked = !!this._layoutPref.powerOwnPlot;
+    if (this._pwrOwnLbl) this._pwrOwnLbl.hidden = split || !pwrOn;
   }
 
   _syncWindowUi(spanSeconds) {
@@ -259,104 +363,111 @@ export class UsbMeterGraphWindow {
     const subs = activeSubs.length ? activeSubs : this.chart.subplots;
 
     for (const sub of subs) {
-      const key = sub.group.key;
-      const lim = this.chart.getAxisLimit(key);
-      const row = document.createElement('div');
-      row.className = 'um-lim-row';
+      const mergedByKey = new Map((sub.group?.mergedGroups || []).map((g) => [g.key, g]));
+      for (const ax of sub.axes) {
+        const key = ax.limitKey;
+        const mg = sub.axes.length > 1 ? mergedByKey.get(ax.spec.id) : null;
+        const title = mg ? mg.title : sub.group.title;
+        const unit = mg ? mg.unit : (ax.spec.unit || sub.group.unit);
+        const lim = this.chart.getAxisLimit(key);
+        const row = document.createElement('div');
+        row.className = 'um-lim-row';
 
-      const lbl = document.createElement('span');
-      lbl.className = 'um-lim-lbl';
-      lbl.textContent = sub.group.unit ? `${sub.group.title} (${sub.group.unit})` : sub.group.title;
+        const lbl = document.createElement('span');
+        lbl.className = 'um-lim-lbl';
+        lbl.textContent = unit ? `${title} (${unit})` : title;
+        if (ax.spec.color) lbl.style.color = ax.spec.color;
 
-      const minIn = document.createElement('input');
-      minIn.type = 'number';
-      minIn.step = 'any';
-      minIn.placeholder = 'Auto';
-      minIn.className = 'um-lim-in um-lim-min';
-      minIn.ariaLabel = `${sub.group.title} min`;
-      if (lim.mode !== 'auto' && lim.min !== null && Number.isFinite(lim.min)) {
-        minIn.value = String(Number(lim.min.toFixed(4)));
-      }
-
-      const maxIn = document.createElement('input');
-      maxIn.type = 'number';
-      maxIn.step = 'any';
-      maxIn.placeholder = 'Auto';
-      maxIn.className = 'um-lim-in um-lim-max';
-      maxIn.ariaLabel = `${sub.group.title} max`;
-      if (lim.mode !== 'auto' && lim.max !== null && Number.isFinite(lim.max)) {
-        maxIn.value = String(Number(lim.max.toFixed(4)));
-      }
-
-      const applyInputs = () => {
-        const minStr = minIn.value.trim();
-        const maxStr = maxIn.value.trim();
-        const hasMin = minStr !== '' && Number.isFinite(Number(minStr));
-        const hasMax = maxStr !== '' && Number.isFinite(Number(maxStr));
-        const minVal = hasMin ? Number(minStr) : null;
-        const maxVal = hasMax ? Number(maxStr) : null;
-
-        if (minVal !== null && maxVal !== null && maxVal <= minVal) {
-          minIn.classList.add('is-invalid');
-          maxIn.classList.add('is-invalid');
-          errEl.textContent = `${sub.group.title}: Max must be > Min`;
-          return;
+        const minIn = document.createElement('input');
+        minIn.type = 'number';
+        minIn.step = 'any';
+        minIn.placeholder = 'Auto';
+        minIn.className = 'um-lim-in um-lim-min';
+        minIn.ariaLabel = `${title} min`;
+        if (lim.mode !== 'auto' && lim.min !== null && Number.isFinite(lim.min)) {
+          minIn.value = String(Number(lim.min.toFixed(4)));
         }
-        minIn.classList.remove('is-invalid');
-        maxIn.classList.remove('is-invalid');
-        errEl.textContent = '';
 
-        if (minVal === null && maxVal === null) {
+        const maxIn = document.createElement('input');
+        maxIn.type = 'number';
+        maxIn.step = 'any';
+        maxIn.placeholder = 'Auto';
+        maxIn.className = 'um-lim-in um-lim-max';
+        maxIn.ariaLabel = `${title} max`;
+        if (lim.mode !== 'auto' && lim.max !== null && Number.isFinite(lim.max)) {
+          maxIn.value = String(Number(lim.max.toFixed(4)));
+        }
+
+        const applyInputs = () => {
+          const minStr = minIn.value.trim();
+          const maxStr = maxIn.value.trim();
+          const hasMin = minStr !== '' && Number.isFinite(Number(minStr));
+          const hasMax = maxStr !== '' && Number.isFinite(Number(maxStr));
+          const minVal = hasMin ? Number(minStr) : null;
+          const maxVal = hasMax ? Number(maxStr) : null;
+
+          if (minVal !== null && maxVal !== null && maxVal <= minVal) {
+            minIn.classList.add('is-invalid');
+            maxIn.classList.add('is-invalid');
+            errEl.textContent = `${title}: Max must be > Min`;
+            return;
+          }
+          minIn.classList.remove('is-invalid');
+          maxIn.classList.remove('is-invalid');
+          errEl.textContent = '';
+
+          if (minVal === null && maxVal === null) {
+            this.chart.setAxisLimit(key, { mode: 'auto' });
+          } else {
+            this.chart.setAxisLimit(key, { mode: 'manual', min: minVal, max: maxVal });
+          }
+          this._syncLimitsHighlight();
+          this._syncLockCheckboxes();
+        };
+
+        minIn.addEventListener('input', applyInputs);
+        minIn.addEventListener('change', applyInputs);
+        maxIn.addEventListener('input', applyInputs);
+        maxIn.addEventListener('change', applyInputs);
+
+        const lockBtn = document.createElement('button');
+        lockBtn.type = 'button';
+        lockBtn.className = 'pane-btn';
+        lockBtn.textContent = 'Lock';
+        lockBtn.title = 'Lock to current Y-axis bounds';
+        lockBtn.addEventListener('click', () => {
+          const [curMin, curMax] = ax.yRange || sub.yRange || [0, 1];
+          const rMin = Number(curMin.toFixed(4));
+          const rMax = Number(curMax.toFixed(4));
+          minIn.value = String(rMin);
+          maxIn.value = String(rMax);
+          minIn.classList.remove('is-invalid');
+          maxIn.classList.remove('is-invalid');
+          errEl.textContent = '';
+          this.chart.setAxisLimit(key, { mode: 'manual', min: rMin, max: rMax });
+          this._syncLimitsHighlight();
+          this._syncLockCheckboxes();
+        });
+
+        const autoBtn = document.createElement('button');
+        autoBtn.type = 'button';
+        autoBtn.className = 'pane-btn';
+        autoBtn.textContent = 'Auto';
+        autoBtn.title = 'Reset axis to auto-scale';
+        autoBtn.addEventListener('click', () => {
+          minIn.value = '';
+          maxIn.value = '';
+          minIn.classList.remove('is-invalid');
+          maxIn.classList.remove('is-invalid');
+          errEl.textContent = '';
           this.chart.setAxisLimit(key, { mode: 'auto' });
-        } else {
-          this.chart.setAxisLimit(key, { mode: 'manual', min: minVal, max: maxVal });
-        }
-        this._syncLimitsHighlight();
-        this._syncLockCheckboxes();
-      };
+          this._syncLimitsHighlight();
+          this._syncLockCheckboxes();
+        });
 
-      minIn.addEventListener('input', applyInputs);
-      minIn.addEventListener('change', applyInputs);
-      maxIn.addEventListener('input', applyInputs);
-      maxIn.addEventListener('change', applyInputs);
-
-      const lockBtn = document.createElement('button');
-      lockBtn.type = 'button';
-      lockBtn.className = 'pane-btn';
-      lockBtn.textContent = 'Lock';
-      lockBtn.title = 'Lock to current Y-axis bounds';
-      lockBtn.addEventListener('click', () => {
-        const [curMin, curMax] = sub.yRange || [0, 1];
-        const rMin = Number(curMin.toFixed(4));
-        const rMax = Number(curMax.toFixed(4));
-        minIn.value = String(rMin);
-        maxIn.value = String(rMax);
-        minIn.classList.remove('is-invalid');
-        maxIn.classList.remove('is-invalid');
-        errEl.textContent = '';
-        this.chart.setAxisLimit(key, { mode: 'manual', min: rMin, max: rMax });
-        this._syncLimitsHighlight();
-        this._syncLockCheckboxes();
-      });
-
-      const autoBtn = document.createElement('button');
-      autoBtn.type = 'button';
-      autoBtn.className = 'pane-btn';
-      autoBtn.textContent = 'Auto';
-      autoBtn.title = 'Reset axis to auto-scale';
-      autoBtn.addEventListener('click', () => {
-        minIn.value = '';
-        maxIn.value = '';
-        minIn.classList.remove('is-invalid');
-        maxIn.classList.remove('is-invalid');
-        errEl.textContent = '';
-        this.chart.setAxisLimit(key, { mode: 'auto' });
-        this._syncLimitsHighlight();
-        this._syncLockCheckboxes();
-      });
-
-      row.append(lbl, minIn, maxIn, lockBtn, autoBtn);
-      rows.push(row);
+        row.append(lbl, minIn, maxIn, lockBtn, autoBtn);
+        rows.push(row);
+      }
     }
 
     const foot = document.createElement('div');
@@ -425,23 +536,26 @@ export class UsbMeterGraphWindow {
     }
     this._chansEl.replaceChildren(...chLabels);
 
-    // Axis Y-lock checkboxes
+    // Axis Y-lock checkboxes (per axis so multi-left-axis combined mode has independent locks)
     const lockLabels = [];
     for (const sub of this.chart.subplots) {
       if (sub.el.hidden) continue;
-      const lbl = document.createElement('label');
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.dataset.axis = sub.group.key;
-      cb.checked = this.chart.isAxisLocked(sub.group.key);
-      cb.addEventListener('change', () => {
-        this.chart.setAxisLock(sub.group.key, cb.checked);
-        this._syncLimitsHighlight();
-      });
-      lbl.append(cb, document.createTextNode(sub.group.lockLabel));
-      lockLabels.push(lbl);
+      for (const ax of sub.axes) {
+        const lbl = document.createElement('label');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.dataset.axis = ax.limitKey;
+        cb.checked = this.chart.isAxisLocked(ax.limitKey);
+        cb.addEventListener('change', () => {
+          this.chart.setAxisLock(ax.limitKey, cb.checked);
+          this._syncLimitsHighlight();
+        });
+        lbl.append(cb, document.createTextNode(ax.spec.lockLabel || sub.group.lockLabel));
+        lockLabels.push(lbl);
+      }
     }
     this._locksEl.replaceChildren(...lockLabels);
+    this._paintLayoutControls();
     this._rebuildTierControls();
     if (this._hiResCb) this._hiResCb.checked = !!this.store.highResEnabled;
     this._syncLimitsHighlight();
@@ -537,7 +651,12 @@ export class UsbMeterGraphWindow {
     }
 
     if (cur) {
-      const rebuilt = this.chart.setSchema(cur.desc.channels, { includeComputedPower: this._pwrCb.checked });
+      const rebuilt = this.chart.setSchema(cur.desc.channels, {
+        includeComputedPower: this._pwrCb.checked,
+        combineVI: this._layoutPref.combineVI,
+        separateYAxes: this._layoutPref.separateYAxes,
+        powerOwnPlot: this._layoutPref.powerOwnPlot,
+      });
       if (rebuilt || changed) this._rebuildSettingsControls();
       this.chart.setSelection(this.store.selectedPd, this.store.selectedUsb);
 

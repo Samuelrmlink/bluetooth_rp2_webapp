@@ -113,19 +113,111 @@ export function buildAxisGroups(channels, { includeComputedPower = false, includ
   return groups;
 }
 
+function buildSeriesSpec(ch, g, plotId, axisId) {
+  return {
+    id: ch.id,
+    plotId,
+    axisId,
+    colIdx: ch.chIdx >= 0 ? ch.chIdx : null,
+    chIdx: ch.chIdx,
+    label: ch.label,
+    chipLabel: ch.chipLabel || ch.label,
+    color: ch.color,
+    unit: ch.unit,
+    decimals: ch.decimals,
+    defaultOn: ch.defaultOn,
+    envelope: ch.chIdx !== CH_IDX_ENERGY,
+    integrateFrom: ch.chIdx === CH_IDX_ENERGY ? 'power_calc' : null,
+    formatTooltip: (val, minVal, maxVal) => formatChannelTooltipValue(ch, g.axis, val, minVal, maxVal),
+    meta: { axis: g.axis, ch },
+  };
+}
+
 // Translates USB meter channels[] into a declarative tsgraph configuration.
+// Default mode: Voltage & Current combined on ONE plot sharing ONE vertical axis
+// (`combineVI: true`, `separateYAxes: false`).
+// Options:
+// - `combineVI`: true -> V & I share one plot; false -> separate stacked plots with visible splitter
+// - `separateYAxes`: true -> each metric sharing the combined plot gets its own color-coded LEFT Y-axis
+// - `powerOwnPlot`: true -> Power gets its own stacked subplot even when `combineVI` is true
 export function buildUsbMeterGraphConfig(channels, {
   includeComputedPower = false,
   includeComputedEnergy = false,
   pdVisible = false,
   persistKey = 'usb-meter-adv',
   getEnergyInfo = null,
+  combineVI = true,
+  separateYAxes = false,
+  powerOwnPlot = false,
 } = {}) {
   const groups = buildAxisGroups(channels, { includeComputedPower, includeComputedEnergy });
   const plots = [];
   const series = [];
 
+  const voltGroup = groups.find((g) => g.axis === METER_AXIS.VOLT) || null;
+  const currGroup = groups.find((g) => g.axis === METER_AXIS.CURR) || null;
+  const powerGroup = groups.find((g) => g.axis === METER_AXIS.POWER) || null;
+
+  const shouldCombine = !!combineVI && !!voltGroup && !!currGroup;
+  const mergedKeys = new Set();
+
+  if (shouldCombine) {
+    const merged = [voltGroup, currGroup];
+    if (powerGroup && !powerOwnPlot) merged.push(powerGroup);
+    for (const g of merged) mergedKeys.add(g.key);
+
+    const unitsLabel = merged.map((g) => g.unit).filter(Boolean).join(' / ');
+    const titleLabel = merged.length === 3 ? 'Voltage, Current & Power' : 'Voltage & Current';
+    const combinedGroupMeta = {
+      axis: METER_AXIS.VOLT,
+      key: 'vi',
+      title: titleLabel,
+      unit: unitsLabel,
+      lockLabel: 'Lock Y',
+      channels: merged.flatMap((g) => g.channels),
+      mergedGroups: merged,
+    };
+
+    const axes = separateYAxes
+      ? merged.map((g) => ({
+          id: g.key,
+          side: 'left',
+          label: g.unit || g.title,
+          unit: g.unit,
+          color: g.channels[0]?.color || null,
+          lockLabel: g.lockLabel,
+          defaultRange: g.axis === METER_AXIS.CURR ? [-0.1, 0.1] : [0, 1],
+        }))
+      : [{
+          id: 'vi',
+          side: 'left',
+          label: unitsLabel,
+          unit: unitsLabel,
+          lockLabel: 'Lock Y',
+          defaultRange: [0, 5],
+        }];
+
+    plots.push({
+      id: 'vi',
+      label: titleLabel,
+      heightRatio: 1.5,
+      minHeightPx: 96,
+      collapsible: true,
+      sharedAxis: !separateYAxes,
+      meta: combinedGroupMeta,
+      axes,
+    });
+
+    for (const g of merged) {
+      const axisId = separateYAxes ? g.key : 'vi';
+      for (const ch of g.channels) {
+        series.push(buildSeriesSpec(ch, g, 'vi', axisId));
+      }
+    }
+  }
+
   for (const g of groups) {
+    if (mergedKeys.has(g.key)) continue;
     plots.push({
       id: g.key,
       label: g.title,
@@ -144,23 +236,7 @@ export function buildUsbMeterGraphConfig(channels, {
     });
 
     for (const ch of g.channels) {
-      series.push({
-        id: ch.id,
-        plotId: g.key,
-        axisId: g.key,
-        colIdx: ch.chIdx >= 0 ? ch.chIdx : null,
-        chIdx: ch.chIdx,
-        label: ch.label,
-        chipLabel: ch.chipLabel || ch.label,
-        color: ch.color,
-        unit: ch.unit,
-        decimals: ch.decimals,
-        defaultOn: ch.defaultOn,
-        envelope: ch.chIdx !== CH_IDX_ENERGY,
-        integrateFrom: ch.chIdx === CH_IDX_ENERGY ? 'power_calc' : null,
-        formatTooltip: (val, minVal, maxVal) => formatChannelTooltipValue(ch, g.axis, val, minVal, maxVal),
-        meta: { axis: g.axis, ch },
-      });
+      series.push(buildSeriesSpec(ch, g, g.key, g.key));
     }
   }
 

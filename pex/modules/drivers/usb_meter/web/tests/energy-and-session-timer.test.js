@@ -316,14 +316,14 @@ test('AdaptiveChartGroup: Wh opt-in toggle, dedicated energy axis, Limits integr
   const chart = new AdaptiveChartGroup(document.createElement('div'));
   chart.setSchema(chs);
 
-  // Off by default -> zero extra subplot created
+  // Off by default -> single combined V+I plot, zero extra energy subplot created
   assert.equal(chart.isChannelVisible(ENERGY_CHANNEL_ID), false);
-  assert.deepEqual(chart.subplots.map((s) => s.group.key), ['volt', 'curr']);
+  assert.deepEqual(chart.subplots.map((s) => s.group.key), ['vi']);
 
   // Toggle Wh ON -> adds dedicated 'energy' subplot with 'Wh' unit
   chart.setChannelVisible(ENERGY_CHANNEL_ID, true);
   assert.equal(chart.isChannelVisible(ENERGY_CHANNEL_ID), true);
-  assert.deepEqual(chart.subplots.map((s) => s.group.key), ['volt', 'curr', 'energy']);
+  assert.deepEqual(chart.subplots.map((s) => s.group.key), ['vi', 'energy']);
 
   // Set manual Limits on 'energy' axis [0.0, 0.5] and feed data reaching 1.0 Wh -> triggers ▲ off-screen indicator!
   assert.equal(chart.setAxisLimit('energy', { mode: 'manual', min: 0, max: 0.5 }), true);
@@ -349,6 +349,10 @@ test('AdaptiveChartGroup: Wh opt-in toggle, dedicated energy axis, Limits integr
   // Toggle Wh OFF -> subplot removed completely (zero extra rendering work)
   chart.setChannelVisible(ENERGY_CHANNEL_ID, false);
   assert.equal(chart.isChannelVisible(ENERGY_CHANNEL_ID), false);
+  assert.deepEqual(chart.subplots.map((s) => s.group.key), ['vi']);
+
+  // Split mode separates V & I into stacked subplots
+  chart.setCombineVI(false);
   assert.deepEqual(chart.subplots.map((s) => s.group.key), ['volt', 'curr']);
 
   chart.destroy();

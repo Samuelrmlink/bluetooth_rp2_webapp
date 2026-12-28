@@ -27,6 +27,7 @@ const esbuild = require('esbuild');
 function btgwExternalPlugin({
   externalSqlite = false,
   externalGraph = false,
+  externalLogDialog = false,
   stubGraphDeps = false,
   externalTsgraph = true,
 } = {}) {
@@ -40,6 +41,9 @@ function btgwExternalPlugin({
         }
         if (externalGraph && (args.path === './graph-bundle.js' || args.path.endsWith('/graph-bundle.js'))) {
           return { path: './graph.js', external: true };
+        }
+        if (externalLogDialog && (args.path === './log-dialog-bundle.js' || args.path.endsWith('/log-dialog-bundle.js'))) {
+          return { path: './log-dialog.js', external: true };
         }
         if (stubGraphDeps && (args.path === './graph-deps.js' || args.path.endsWith('/graph-deps.js'))) {
           return { path: GRAPH_DEPS_STUB };
@@ -103,6 +107,14 @@ await buildBundle('src/index.js', 'index.js', {
 await buildBundle('src/graph-bundle.js', 'graph.js', {
   externalSqlite: false,
   externalGraph: false,
+  externalLogDialog: true,
+  stubGraphDeps: false,
+  externalTsgraph: true,
+});
+await buildBundle('src/log-dialog-bundle.js', 'log-dialog.js', {
+  externalSqlite: false,
+  externalGraph: false,
+  externalLogDialog: false,
   stubGraphDeps: false,
   externalTsgraph: true,
 });

@@ -426,9 +426,11 @@ export class UsbMeterStore {
     }
     if (this._graphLoader) {
       this.ensureGraphBundle()
-        .then((mod) => {
-          if (this._disposed || !mod?.LogDialog) return;
-          if (!this._logDialog) this._logDialog = new mod.LogDialog(this);
+        .then(async (mod) => {
+          if (this._disposed || !mod) return;
+          const LogDialogCtor = mod.LogDialog || (mod.loadLogDialog ? (await mod.loadLogDialog())?.LogDialog : null);
+          if (this._disposed || !LogDialogCtor) return;
+          if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
           this._logDialog.open(source);
         })
         .catch(() => {});

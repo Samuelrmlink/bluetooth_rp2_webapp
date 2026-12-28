@@ -4,2308 +4,849 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// web/js/libs/tsgraph/src/vendor/uplot.js
-var uPlot = (function() {
-  "use strict";
-  const Ie = "u-off", hi = "u-label", zl = "width", Dl = "height", Pl = "top", di = "bottom", tl = "left", mn = "right", gn = "#000", pi = gn + "0", xn = "mousemove", mi = "mousedown", wn = "mouseup", gi = "mouseenter", xi = "mouseleave", wi = "dblclick", bi = "change", Ul = "dppxchange", bn = "--", el = typeof window < "u", _n = el ? document : null, ll = el ? window : null, ds = el ? navigator : null;
-  let it, Vl;
-  function Jt(t, l) {
-    if (l != null) {
-      let s = t.classList;
-      !s.contains(l) && s.add(l);
+// web/js/libs/tsgraph/src/canvas-plot.js
+var AX = "#9aa4b2";
+var MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
+var SANS = "system-ui,-apple-system,sans-serif";
+var STEPS = [1e-3, 2e-3, 5e-3, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400];
+var fin = Number.isFinite;
+var cl = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+var p2 = (v) => String(v).padStart(2, "0");
+var syncs = /* @__PURE__ */ new Map();
+var seg = (c, x1, y1, x2, y2) => {
+  c.beginPath();
+  c.moveTo(x1, y1);
+  c.lineTo(x2, y2);
+  c.stroke();
+};
+var dot = (c, x, y, r) => {
+  c.beginPath();
+  c.arc ? c.arc(x, y, r, 0, Math.PI * 2) : c.rect(x - r, y - r, r * 2, r * 2);
+};
+var stepTicks = (st, min, max, step) => {
+  const eps = step * 1e-6, out = [];
+  for (let v = st, g = 0; v <= max + eps && g < 128; v += step, g++) {
+    const c = Math.abs(v) < eps ? 0 : +v.toPrecision(12);
+    if (c >= min - eps && c <= max + eps) out.push(c);
+  }
+  return out;
+};
+var isCoarsePointerDevice = () => {
+  try {
+    return !!window?.matchMedia?.("(pointer: coarse)").matches;
+  } catch {
+    return false;
+  }
+};
+var fmtClock = (sec) => {
+  if (!fin(sec)) return "--";
+  let ms = Math.round(Math.abs(sec) * 1e3), h = Math.floor(ms / 36e5);
+  ms %= 36e5;
+  return `${sec < 0 ? "\u2212" : ""}${h}:${p2(Math.floor(ms / 6e4))}:${p2(Math.floor(ms % 6e4 / 1e3))}.${String(ms % 1e3).padStart(3, "0")}`;
+};
+var fmtWallClock = (us) => {
+  const d = fin(us) ? new Date(us / 1e3) : null;
+  return !d || Number.isNaN(d.getTime()) ? "--" : `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+};
+function lowerBoundX(xs, x) {
+  let lo = 0, hi = xs?.length || 0;
+  while (lo < hi) {
+    const m = lo + hi >> 1;
+    xs[m] < x ? lo = m + 1 : hi = m;
+  }
+  return lo;
+}
+function nearestIndex(xs, x) {
+  const n = xs?.length || 0;
+  if (!n || !fin(x)) return -1;
+  if (x <= xs[0]) return 0;
+  if (x >= xs[n - 1]) return n - 1;
+  const hi = lowerBoundX(xs, x);
+  return x - xs[hi - 1] <= xs[hi] - x ? hi - 1 : hi;
+}
+function formatLinearTick(v, dec = 2) {
+  if (!fin(v)) return "";
+  if (Math.abs(v) < 1e-12) v = 0;
+  const a = Math.abs(v), d = cl(dec | 0, 0, 6);
+  return a >= 1e6 || a > 0 && a < 1e-4 ? v.toExponential(Math.min(2, d)) : d ? v.toFixed(d).replace(/\.?0+$/, "") : v.toFixed(0);
+}
+function generateLinearTicks(min, max, maxT = 6) {
+  if (!fin(min) || !fin(max)) return { ticks: [], step: 1, decimals: 0 };
+  if (max < min) [min, max] = [max, min];
+  if (!(max > min)) return { ticks: [min], step: 1, decimals: 2 };
+  const raw = (max - min) / Math.max(2, maxT | 0), mag = 10 ** Math.floor(Math.log10(raw)), n = raw / mag;
+  const mult = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10, step = mult * mag;
+  return { ticks: stepTicks(Math.ceil((min - step * 1e-6) / step) * step, min, max, step), step, decimals: Math.max(0, -Math.floor(Math.log10(step)) + (mult === 2.5 ? 1 : 0)) };
+}
+function formatElapsedTick(sec, step = 1) {
+  if (!fin(sec)) return "";
+  const sign = sec < -1e-9 ? "\u2212" : "", a = Math.abs(sec);
+  if (a < 60) return `${sign}${step < 1 ? a.toFixed(step < 0.01 ? 3 : step < 0.1 ? 2 : 1) : Math.round(a)}s`;
+  const f = fmtClock(a), b = a < 3600 ? f.slice(2) : f;
+  return sign + (step >= 1 ? b.slice(0, -4) : step >= 0.1 ? b.slice(0, -2) : step >= 0.01 ? b.slice(0, -1) : b);
+}
+var formatWallClockTick = (us, step = 1) => {
+  const f = fmtWallClock(us);
+  return f === "--" ? "" : step >= 1 ? f.slice(0, 8) : step < 0.1 ? f : f.slice(0, 10);
+};
+function generateTimeTicks(minS, maxS, wPx = 600, { xMode = "relative", t0Us = 0, minGapPx = 76 } = {}) {
+  if (!fin(minS) || !fin(maxS) || !(maxS > minS)) return { ticks: [], labels: [], step: 1 };
+  const tgt = (maxS - minS) / Math.max(2, Math.floor(Math.max(80, wPx) / Math.max(36, minGapPx)));
+  const step = STEPS.find((s) => s >= tgt) || Math.ceil(tgt / 86400) * 86400, eps = step * 1e-6;
+  const st = xMode === "wallClock" ? Math.ceil((t0Us * 1e-6 + minS - eps) / step) * step - t0Us * 1e-6 : Math.ceil((minS - eps) / step) * step;
+  const ticks = stepTicks(st, minS, maxS, step);
+  return { ticks, labels: ticks.map((c) => xMode === "wallClock" ? formatWallClockTick(t0Us + c * 1e6, step) : formatElapsedTick(c, step)), step };
+}
+var CanvasPlot = class {
+  constructor(opts = {}, data = null, mountEl = null) {
+    this._mount = mountEl;
+    this.title = opts.title || "";
+    this.xMode = opts.xMode || "relative";
+    this._getT0Us = opts.getT0Us || (() => 0);
+    this._syncKey = opts.cursor?.sync?.key || null;
+    this._ptSz = opts.cursor?.points?.size || 5;
+    this._showCur = opts.cursor?.show !== false;
+    this._gutters = null;
+    this.dpr = 1;
+    this.series = (opts.series?.length ? opts.series : [{}]).map((s = {}, i) => ({ label: s.label ?? (i ? `S${i}` : "X"), scale: s.scale || (i ? "y" : "x"), stroke: s.stroke || "#4fd07f", width: +s.width > 0 ? +s.width : 1.5, dash: s.dash || null, show: s.show !== false }));
+    this.scales = { x: { min: 0, max: 10 } };
+    for (const [k, sc = {}] of Object.entries(opts.scales || { x: {}, y: {} })) this.scales[k] = { min: fin(sc.min) ? sc.min : 0, max: fin(sc.max) ? sc.max : k === "x" ? 10 : 1 };
+    this.axes = (opts.axes?.length ? opts.axes : [{ scale: "x" }, { scale: "y", side: 3 }]).map((a = {}, i) => ({
+      scale: a.scale || (i ? "y" : "x"),
+      side: i ? a.side === 1 || a.side === "right" ? 1 : 3 : 2,
+      stroke: a.stroke || AX,
+      label: a.label || "",
+      grid: a.grid === false || a.grid?.show === false ? null : a.grid?.stroke || "rgba(255,255,255,.08)",
+      ticks: a.ticks === false || a.ticks?.show === false ? null : a.ticks?.stroke || "rgba(255,255,255,.18)",
+      values: typeof a.values === "function" ? a.values : null,
+      show: a.show !== false
+    }));
+    this.hooks = { drawClear: [], drawAxes: [], drawSeries: [], draw: [], setCursor: [] };
+    for (const k in this.hooks) if (opts.hooks?.[k]) this.hooks[k] = [...opts.hooks[k]];
+    this.data = Array.isArray(data) ? data : this.series.map(() => []);
+    this.cursor = { left: -10, top: -10, idx: null };
+    this.width = Math.max(1, Math.round(opts.width || mountEl?.clientWidth || 600));
+    this.height = Math.max(1, Math.round(opts.height || mountEl?.clientHeight || 180));
+    this._cssBbox = { left: 52, top: 22, width: Math.max(1, this.width - 66), height: Math.max(1, this.height - 46) };
+    this.bbox = { ...this._cssBbox };
+    this._ac = new AbortController();
+    this._buildDom();
+    if (this._syncKey) (syncs.get(this._syncKey) || syncs.set(this._syncKey, /* @__PURE__ */ new Set()).get(this._syncKey)).add(this);
+    this._applySize();
+    this.redraw();
+  }
+  _buildDom() {
+    if (typeof document === "undefined") {
+      this.root = this.canvas = this.ctx = null;
+      this.over = { style: {}, offsetParent: {}, getBoundingClientRect: () => this._cssBbox };
+      return;
     }
+    const mk = (t, c, s) => {
+      const e = Object.assign(document.createElement(t), { className: c });
+      if (s) Object.assign(e.style, s);
+      return e;
+    };
+    this.root = mk("div", "tsg-plot", { position: "relative", width: "100%", height: "100%", overflow: "hidden" });
+    this.canvas = mk("canvas", "tsg-canvas");
+    this.over = mk("div", "tsg-over", { position: "absolute", touchAction: "none", cursor: "crosshair" });
+    this.root.append(this.canvas, this.over);
+    this._mount?.replaceChildren ? this._mount.replaceChildren(this.root) : this._mount?.appendChild?.(this.root);
+    this.ctx = this.canvas.getContext?.("2d") || null;
+    const o = { signal: this._ac.signal };
+    this.over.addEventListener("pointermove", (e) => {
+      if (e.pointerType !== "mouse") return;
+      const r = this.over.getBoundingClientRect();
+      if (r.width > 0) this.setCursor({ left: cl(e.clientX - r.left, 0, Math.max(0, r.width - 1)), top: cl(e.clientY - r.top, 0, Math.max(0, r.height - 1)) }, true);
+    }, o);
+    this.over.addEventListener("pointerleave", () => this.setCursor({ left: -10, top: -10 }, true), o);
   }
-  function vn(t, l) {
-    let s = t.classList;
-    s.contains(l) && s.remove(l);
-  }
-  function ht(t, l, s) {
-    t.style[l] = s + "px";
-  }
-  function he(t, l, s, n) {
-    let r = _n.createElement(t);
-    return l != null && Jt(r, l), s != null && s.insertBefore(r, n), r;
-  }
-  function oe(t, l) {
-    return he("div", t, l);
-  }
-  const _i = /* @__PURE__ */ new WeakMap();
-  function we(t, l, s, n, r) {
-    let c = "translate(" + l + "px," + s + "px)";
-    c != _i.get(t) && (t.style.transform = c, _i.set(t, c), 0 > l || 0 > s || l > n || s > r ? Jt(t, Ie) : vn(t, Ie));
-  }
-  const vi = /* @__PURE__ */ new WeakMap();
-  function ki(t, l, s) {
-    let n = l + s;
-    n != vi.get(t) && (vi.set(t, n), t.style.background = l, t.style.borderColor = s);
-  }
-  const yi = /* @__PURE__ */ new WeakMap();
-  function Mi(t, l, s, n) {
-    let r = l + "" + s;
-    r != yi.get(t) && (yi.set(t, r), t.style.height = s + "px", t.style.width = l + "px", t.style.marginLeft = n ? -l / 2 + "px" : 0, t.style.marginTop = n ? -s / 2 + "px" : 0);
-  }
-  const kn = { passive: true }, ps = { ...kn, capture: true };
-  function Le(t, l, s, n) {
-    l.addEventListener(t, s, n ? ps : kn);
-  }
-  function yn(t, l, s) {
-    l.removeEventListener(t, s, kn);
-  }
-  function de(t, l, s, n) {
-    let r;
-    s = s || 0;
-    let c = 2147483647 >= (n = n || l.length - 1);
-    for (; n - s > 1; ) r = c ? s + n >> 1 : Qt((s + n) / 2), t > l[r] ? s = r : n = r;
-    return t - l[s] > l[n] - t ? n : s;
-  }
-  function Ti(t) {
-    return (l, s, n) => {
-      let r = -1, c = -1;
-      for (let a = s; n >= a; a++) if (t(l[a])) {
-        r = a;
-        break;
-      }
-      for (let a = n; a >= s; a--) if (t(l[a])) {
-        c = a;
-        break;
-      }
-      return [r, c];
+  addHook(st, fn2) {
+    if (!this.hooks[st] || typeof fn2 !== "function") return () => {
+    };
+    this.hooks[st].push(fn2);
+    return () => {
+      const i = this.hooks[st].indexOf(fn2);
+      if (i >= 0) this.hooks[st].splice(i, 1);
     };
   }
-  el && (function t() {
-    let l = devicePixelRatio;
-    it != l && (it = l, Vl && yn(bi, Vl, t), Vl = matchMedia(`(min-resolution: ${it - 1e-3}dppx) and (max-resolution: ${it + 1e-3}dppx)`), Le(bi, Vl, t), ll.dispatchEvent(new CustomEvent(Ul)));
-  })();
-  const Si = (t) => t != null, Ei = (t) => t != null && t > 0, Bl = Ti(Si), ms = Ti(Ei);
-  function $l(t, l, s, n) {
-    let r = Pi(t), c = Pi(l);
-    t == l && (r == -1 ? (t *= s, l /= s) : (t /= s, l *= s));
-    let a = s == 10 ? ke : Ai, p = c == 1 ? se : Qt, g = (r == 1 ? Qt : se)(a(zt(t))), m = p(a(zt(l))), w = nl(s, g), h = nl(s, m);
-    return s == 10 && (0 > g && (w = at(w, -g)), 0 > m && (h = at(h, -m))), n || s == 2 ? (t = w * r, l = h * c) : (t = Gi(t, w), l = ql(l, h)), [t, l];
+  _yLay(ax, maxY = 5) {
+    const sc = this.scales[ax.scale], g = sc?.max > sc?.min ? generateLinearTicks(sc.min, sc.max, maxY) : { ticks: [], decimals: 1 };
+    const labels = ax.values ? ax.values(this, g.ticks) : g.ticks.map((t) => formatLinearTick(t, g.decimals));
+    return { ax, ticks: g.ticks, labels, w: cl(Math.ceil(Math.max(4, String(ax.label || "").length, ...labels.map((l) => String(l ?? "").length)) * 6.8 + 14), 46, 86) };
   }
-  function Mn(t, l, s, n) {
-    let r = $l(t, l, s, n);
-    return t == 0 && (r[0] = 0), l == 0 && (r[1] = 0), r;
+  computeRequiredGutters() {
+    const lw = [], rw = [];
+    for (let i = 1; i < this.axes.length; i++) if (this.axes[i].show) (this.axes[i].side === 1 ? rw : lw).push(this._yLay(this.axes[i], 5).w);
+    return { left: lw.reduce((s, w) => s + w, 0) || 14, right: rw.reduce((s, w) => s + w, 0) || 14, leftWidths: lw, rightWidths: rw };
   }
-  const Tn = 0.1, zi = { mode: 3, pad: Tn }, Al = { pad: 0, soft: null, mode: 0 }, gs = { min: Al, max: Al };
-  function Kl(t, l, s, n) {
-    return Jl(s) ? Di(t, l, s) : (Al.pad = s, Al.soft = n ? 0 : null, Al.mode = n ? 3 : 0, Di(t, l, gs));
+  setGutters(g) {
+    this._gutters = g ? { left: g.left, right: g.right } : null;
+    this._updateBbox();
   }
-  function lt(t, l) {
-    return t ?? l;
-  }
-  function Di(t, l, s) {
-    let n = s.min, r = s.max, c = lt(n.pad, 0), a = lt(r.pad, 0), p = lt(n.hard, -ut), g = lt(r.hard, ut), m = lt(n.soft, ut), w = lt(r.soft, -ut), h = lt(n.mode, 0), y = lt(r.mode, 0), A = l - t, S = ke(A), P = Bt(zt(t), zt(l)), V = ke(P), G = zt(V - S);
-    (1e-24 > A || G > 10) && (A = 0, t != 0 && l != 0 || (A = 1e-24, h == 2 && m != ut && (c = 0), y == 2 && w != -ut && (a = 0)));
-    let M = A || P || 1e3, j = ke(M), z = nl(10, Qt(j)), C = at(Gi(t - M * (A == 0 ? t == 0 ? 0.1 : 1 : c), z / 10), 24), E = m > t || h != 1 && (h != 3 || C > m) && (h != 2 || m > C) ? ut : m, $ = Bt(p, E > C && t >= E ? E : pe(E, C)), K = at(ql(l + M * (A == 0 ? l == 0 ? 0.1 : 1 : a), z / 10), 24), q = l > w || y != 1 && (y != 3 || w > K) && (y != 2 || K > w) ? -ut : w, Z = pe(g, K > q && q >= l ? q : Bt(q, K));
-    return $ == Z && $ == 0 && (Z = 100), [$, Z];
-  }
-  const xs = new Intl.NumberFormat(el ? ds.language : "en-US"), Sn = (t) => xs.format(t), Zt = Math, Xl = Zt.PI, zt = Zt.abs, Qt = Zt.floor, Dt = Zt.round, se = Zt.ceil, pe = Zt.min, Bt = Zt.max, nl = Zt.pow, Pi = Zt.sign, ke = Zt.log10, Ai = Zt.log2, En = (t, l = 1) => Zt.asinh(t / l), ut = 1 / 0;
-  function Wi(t) {
-    return 1 + (0 | ke((t ^ t >> 31) - (t >> 31)));
-  }
-  function zn(t, l, s) {
-    return pe(Bt(t, l), s);
-  }
-  function Ci(t) {
-    return typeof t == "function";
-  }
-  function tt(t) {
-    return Ci(t) ? t : () => t;
-  }
-  const Yi = (t) => t, Hi = (t, l) => l, ws = () => null, Fi = () => true, Ri = (t, l) => t == l, bs = /\.\d*?(?=9{6,}|0{6,})/gm, Oe = (t) => {
-    if (Li(t) || ze.has(t)) return t;
-    const l = "" + t, s = l.match(bs);
-    if (s == null) return t;
-    let n = s[0].length - 1;
-    if (l.indexOf("e-") != -1) {
-      let [r, c] = l.split("e");
-      return +`${Oe(r)}e${c}`;
+  _updateBbox() {
+    let { left, right } = this._gutters || this.computeRequiredGutters();
+    const top = this.title || this.axes.slice(1).some((a) => a.show && a.label) ? 22 : 8, bot = this.axes[0]?.show === false ? 8 : 24, maxG = Math.max(0, this.width - 40);
+    if (left + right > maxG && left + right > 0) {
+      const s = maxG / (left + right);
+      left = Math.floor(left * s);
+      right = Math.floor(right * s);
     }
-    return at(t, n);
-  };
-  function Ne(t, l) {
-    return Oe(at(Oe(t / l)) * l);
+    const w = Math.max(1, this.width - left - right), h = Math.max(1, this.height - top - bot);
+    this._cssBbox = { left, top, width: w, height: h };
+    this.bbox = { left: Math.round(left * this.dpr), top: Math.round(top * this.dpr), width: Math.max(1, Math.round(w * this.dpr)), height: Math.max(1, Math.round(h * this.dpr)) };
+    if (this.over?.style) Object.assign(this.over.style, { left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
   }
-  function ql(t, l) {
-    return Oe(se(Oe(t / l)) * l);
+  _applySize() {
+    this.dpr = typeof window !== "undefined" && +window.devicePixelRatio > 0 ? Math.min(3, window.devicePixelRatio) : 1;
+    if (this.canvas) {
+      this.canvas.width = Math.max(1, Math.round(this.width * this.dpr));
+      this.canvas.height = Math.max(1, Math.round(this.height * this.dpr));
+      if (this.canvas.style) Object.assign(this.canvas.style, { width: `${this.width}px`, height: `${this.height}px` });
+    }
+    this._updateBbox();
   }
-  function Gi(t, l) {
-    return Oe(Qt(Oe(t / l)) * l);
+  setSize({ width, height } = {}) {
+    const w = Math.max(1, Math.round(+width || this.width)), h = Math.max(1, Math.round(+height || this.height));
+    if (w !== this.width || h !== this.height || this.canvas?.width !== Math.round(w * this.dpr)) {
+      this.width = w;
+      this.height = h;
+      this._applySize();
+      this.redraw();
+    }
   }
-  function at(t, l = 0) {
-    if (Li(t)) return t;
-    let s = 10 ** l;
-    return Dt(t * s * (1 + Number.EPSILON)) / s;
-  }
-  const ze = /* @__PURE__ */ new Map();
-  function Ii(t) {
-    return (("" + t).split(".")[1] || "").length;
-  }
-  function Wl(t, l, s, n) {
-    let r = [], c = n.map(Ii);
-    for (let a = l; s > a; a++) {
-      let p = zt(a), g = at(nl(t, a), p);
-      for (let m = 0; n.length > m; m++) {
-        let w = t == 10 ? +`${n[m]}e${a}` : n[m] * g, h = (0 > a ? p : 0) + (c[m] > a ? c[m] : 0), y = t == 10 ? w : at(w, h);
-        r.push(y), ze.set(y, h);
+  setData(data, reset = false) {
+    this.data = Array.isArray(data) ? data : this.series.map(() => []);
+    if (reset && this.data[0]?.length) {
+      const xs = this.data[0];
+      if (xs[xs.length - 1] > xs[0]) this.scales.x = { min: xs[0], max: xs[xs.length - 1] };
+      for (const k in this.scales) if (k !== "x") {
+        let lo = Infinity, hi = -Infinity;
+        this.series.forEach((s, i) => i && s.show && s.scale === k && this.data[i]?.forEach((v) => {
+          if (fin(v)) {
+            lo = Math.min(lo, v);
+            hi = Math.max(hi, v);
+          }
+        }));
+        if (fin(lo)) {
+          const p = (hi - lo) * 0.08 || Math.abs(lo) * 0.05 || 0.5;
+          this.scales[k] = { min: lo - p, max: hi + p };
+        }
       }
     }
-    return r;
+    this.redraw();
   }
-  const Cl = {}, Dn = [], il = [null, null], De = Array.isArray, Li = Number.isInteger;
-  function Oi(t) {
-    return typeof t == "string";
-  }
-  function Jl(t) {
-    let l = false;
-    if (t != null) {
-      let s = t.constructor;
-      l = s == null || s == Object;
-    }
-    return l;
-  }
-  function _s(t) {
-    return t != null && typeof t == "object";
-  }
-  const vs = Object.getPrototypeOf(Uint8Array), Ni = "__proto__";
-  function ol(t, l = Jl) {
-    let s;
-    if (De(t)) {
-      let n = t.find((r) => r != null);
-      if (De(n) || l(n)) {
-        s = Array(t.length);
-        for (let r = 0; t.length > r; r++) s[r] = ol(t[r], l);
-      } else s = t.slice();
-    } else if (t instanceof vs) s = t.slice();
-    else if (l(t)) {
-      s = {};
-      for (let n in t) n != Ni && (s[n] = ol(t[n], l));
-    } else s = t;
-    return s;
-  }
-  function Tt(t) {
-    let l = arguments;
-    for (let s = 1; l.length > s; s++) {
-      let n = l[s];
-      for (let r in n) r != Ni && (Jl(t[r]) ? Tt(t[r], ol(n[r])) : t[r] = ol(n[r]));
-    }
-    return t;
-  }
-  function ks(t, l, s) {
-    for (let n, r = 0, c = -1; l.length > r; r++) {
-      let a = l[r];
-      if (a > c) {
-        for (n = a - 1; n >= 0 && t[n] == null; ) t[n--] = null;
-        for (n = a + 1; s > n && t[n] == null; ) t[c = n++] = null;
-      }
+  setScale(k, r) {
+    if (r && fin(r.min) && fin(r.max)) {
+      this.scales[k] = { min: r.min, max: r.max };
+      this.redraw();
     }
   }
-  const ys = typeof queueMicrotask > "u" ? (t) => Promise.resolve().then(t) : queueMicrotask, ji = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"], Ui = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-  function Vi(t) {
-    return t.slice(0, 3);
+  setSeries(i, p) {
+    if (this.series[i] && p) {
+      Object.assign(this.series[i], p);
+      this.redraw();
+    }
   }
-  const Ms = Ui.map(Vi), Ts = ji.map(Vi), Ss = { MMMM: ji, MMM: Ts, WWWW: Ui, WWW: Ms };
-  function Yl(t) {
-    return (10 > t ? "0" : "") + t;
+  valToPos(v, k = "x", px = false) {
+    const sc = this.scales[k];
+    if (!sc || !fin(v) || !fin(sc.min) || !fin(sc.max)) return NaN;
+    const f = sc.max !== sc.min ? (v - sc.min) / (sc.max - sc.min) : 0.5;
+    return k === "x" ? px ? this.bbox.left + f * this.bbox.width : f * this._cssBbox.width : px ? this.bbox.top + (1 - f) * this.bbox.height : (1 - f) * this._cssBbox.height;
   }
-  const Es = { YYYY: (t) => t.getFullYear(), YY: (t) => (t.getFullYear() + "").slice(2), MMMM: (t, l) => l.MMMM[t.getMonth()], MMM: (t, l) => l.MMM[t.getMonth()], MM: (t) => Yl(t.getMonth() + 1), M: (t) => t.getMonth() + 1, DD: (t) => Yl(t.getDate()), D: (t) => t.getDate(), WWWW: (t, l) => l.WWWW[t.getDay()], WWW: (t, l) => l.WWW[t.getDay()], HH: (t) => Yl(t.getHours()), H: (t) => t.getHours(), h: (t) => {
-    let l = t.getHours();
-    return l == 0 ? 12 : l > 12 ? l - 12 : l;
-  }, AA: (t) => 12 > t.getHours() ? "AM" : "PM", aa: (t) => 12 > t.getHours() ? "am" : "pm", a: (t) => 12 > t.getHours() ? "a" : "p", mm: (t) => Yl(t.getMinutes()), m: (t) => t.getMinutes(), ss: (t) => Yl(t.getSeconds()), s: (t) => t.getSeconds(), fff: (t) => (function(l) {
-    return (10 > l ? "00" : 100 > l ? "0" : "") + l;
-  })(t.getMilliseconds()) };
-  function Pn(t, l) {
-    l = l || Ss;
-    let s, n = [], r = /\{([a-z]+)\}|[^{]+/gi;
-    for (; s = r.exec(t); ) n.push(s[0][0] == "{" ? Es[s[1]] : s[0]);
-    return (c) => {
-      let a = "";
-      for (let p = 0; n.length > p; p++) a += typeof n[p] == "string" ? n[p] : n[p](c, l);
-      return a;
+  posToVal(pos2, k = "x") {
+    const sc = this.scales[k];
+    if (!sc || !fin(pos2) || !fin(sc.min) || !fin(sc.max)) return NaN;
+    return k === "x" ? sc.min + pos2 / (this._cssBbox.width || 1) * (sc.max - sc.min) : sc.max - pos2 / (this._cssBbox.height || 1) * (sc.max - sc.min);
+  }
+  setCursor(pos2, emit = true, _sync = false) {
+    const left = pos2?.left ?? -10, top = pos2?.top ?? -10, xs = this.data?.[0];
+    let idx = left >= 0 && left <= this._cssBbox.width && xs?.length ? Number.isInteger(pos2?.idx) && pos2.idx >= 0 && pos2.idx < xs.length ? pos2.idx : nearestIndex(xs, this.posToVal(left, "x")) : null;
+    if (idx < 0) idx = null;
+    if (this.cursor.left !== left || this.cursor.top !== top || this.cursor.idx !== idx) {
+      this.cursor = { left, top, idx };
+      this.redraw();
+    }
+    if (!_sync && this._syncKey) {
+      for (const p of syncs.get(this._syncKey) || []) if (p !== this) p.setCursor({ left: left < 0 ? -10 : cl(left, 0, Math.max(0, p._cssBbox.width)), top: -10, idx }, false, true);
+    }
+    if (emit) this._run("setCursor");
+  }
+  _run(n) {
+    for (const fn2 of this.hooks[n]) try {
+      fn2(this);
+    } catch {
+    }
+  }
+  redraw() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this._updateBbox();
+    const dpr = this.dpr, cw = this.canvas?.width || Math.round(this.width * dpr), ch = this.canvas?.height || Math.round(this.height * dpr);
+    const { left, top, width, height } = this.bbox, right = left + width, bottom = top + height, pxH = (v) => Math.floor(v) + 0.5;
+    ctx.clearRect(0, 0, cw, ch);
+    this._run("drawClear");
+    const xSc = this.scales.x, xAx = this.axes[0], fPx = Math.round(11 * dpr), tLen = Math.round(4 * dpr);
+    const xT = xSc?.max > xSc?.min ? generateTimeTicks(xSc.min, xSc.max, this._cssBbox.width, { xMode: this.xMode, t0Us: this._getT0Us() }) : { ticks: [], labels: [] };
+    const yLays = this.axes.slice(1).filter((a) => a.show).map((ax) => this._yLay(ax, Math.max(2, Math.floor(this._cssBbox.height / 28))));
+    ctx.save();
+    ctx.lineWidth = Math.max(1, Math.round(dpr));
+    const gridLines = (col, fn2) => {
+      if (!col) return;
+      ctx.strokeStyle = col;
+      ctx.beginPath();
+      fn2();
+      ctx.stroke();
     };
+    gridLines(xAx?.grid, () => xT.ticks.forEach((tx) => {
+      const px = pxH(this.valToPos(tx, "x", true));
+      if (px >= left - 0.5 && px <= right + 0.5) {
+        ctx.moveTo(px, top);
+        ctx.lineTo(px, bottom);
+      }
+    }));
+    for (const { ax, ticks } of yLays) gridLines(ax.grid, () => ticks.forEach((ty) => {
+      const py = pxH(this.valToPos(ty, ax.scale, true));
+      if (py >= top - 0.5 && py <= bottom + 0.5) {
+        ctx.moveTo(left, py);
+        ctx.lineTo(right, py);
+      }
+    }));
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.beginPath();
+    ctx.rect(pxH(left), pxH(top), Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
+    ctx.stroke();
+    if (this.title) {
+      ctx.font = `600 ${Math.round(11.5 * dpr)}px ${SANS}`;
+      ctx.fillStyle = "#d8dee9";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(this.title, left + Math.round(4 * dpr), top / 2);
+    }
+    if (xAx?.show !== false && xT.ticks.length) {
+      ctx.font = `${fPx}px ${MONO}`;
+      ctx.fillStyle = xAx.stroke;
+      ctx.strokeStyle = xAx.ticks || AX;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      let lastR = -Infinity;
+      xT.ticks.forEach((tx, i) => {
+        const px = this.valToPos(tx, "x", true);
+        if (!fin(px) || px < left - 1 || px > right + 1) return;
+        const lbl = String(xT.labels[i] ?? ""), half = (ctx.measureText ? ctx.measureText(lbl).width : lbl.length * fPx * 0.6) / 2, cx = cl(px, left + half, right - half);
+        if (cx - half < lastR + 6 * dpr) return;
+        lastR = cx + half;
+        if (xAx.ticks) seg(ctx, pxH(px), bottom, pxH(px), bottom + tLen);
+        ctx.fillText(lbl, cx, bottom + tLen + 2 * dpr);
+      });
+    }
+    const minY = Math.round(16 * dpr), multi = yLays.length > 1;
+    for (const isR of [false, true]) {
+      const lays = yLays.filter((l) => l.ax.side === (isR ? 1 : 3));
+      if (!lays.length) continue;
+      const sf = Math.min(1.25, (isR ? cw - right : left) / dpr / (lays.reduce((s, l) => s + l.w, 0) || 1));
+      let cur = isR ? right : left;
+      for (const { ax, ticks, labels, w } of lays) {
+        const col = ax.stroke, slot = Math.max(Math.round(36 * dpr), Math.round(w * sf * dpr)), txtX = isR ? cur + tLen + 3 * dpr : cur - tLen - 3 * dpr;
+        if (multi) {
+          ctx.save();
+          ctx.strokeStyle = col;
+          ctx.globalAlpha = 0.55;
+          ctx.lineWidth = Math.max(1, Math.round(1.25 * dpr));
+          seg(ctx, pxH(cur), top, pxH(cur), bottom);
+          ctx.restore();
+        }
+        ctx.font = `${fPx}px ${MONO}`;
+        ctx.fillStyle = col;
+        ctx.strokeStyle = multi ? col : ax.ticks || AX;
+        ctx.textAlign = isR ? "left" : "right";
+        ctx.textBaseline = "middle";
+        let lastY = Infinity;
+        ticks.forEach((ty, i) => {
+          const py = this.valToPos(ty, ax.scale, true);
+          if (!fin(py) || py < top - 1 || py > bottom + 1 || Math.abs(lastY - py) < minY) return;
+          lastY = py;
+          if (ax.ticks) seg(ctx, cur, pxH(py), isR ? cur + tLen : cur - tLen, pxH(py));
+          ctx.fillText(String(labels[i] ?? ""), txtX, cl(py, top + fPx * 0.45, bottom - fPx * 0.45));
+        });
+        if (ax.label) {
+          ctx.font = `700 ${Math.round(10.5 * dpr)}px ${SANS}`;
+          ctx.fillText(ax.label, txtX, top >= 14 * dpr ? top / 2 : top + 8 * dpr);
+        }
+        cur = isR ? cur + slot : cur - slot;
+      }
+    }
+    ctx.restore();
+    this._run("drawAxes");
+    this._drawSeries(ctx);
+    this._run("drawSeries");
+    this._run("draw");
+    this._drawCrosshair(ctx);
   }
-  const zs = new Intl.DateTimeFormat().resolvedOptions().timeZone, Bi = (t) => t % 1 == 0, Zl = [1, 2, 2.5, 5], Ds = Wl(10, -32, 0, Zl), $i = Wl(10, 0, 32, Zl), Ps = $i.filter(Bi), je = Ds.concat($i), Ki = "{YYYY}", Xi = `
-` + Ki, qi = "{M}/{D}", Hl = `
-` + qi, Ql = Hl + "/{YY}", Ji = "{aa}", sl = "{h}:{mm}" + Ji, Zi = `
-` + sl, Qi = ":{ss}", st = null;
-  function to(t) {
-    let l = 1e3 * t, s = 60 * l, n = 60 * s, r = 24 * n, c = 30 * r, a = 365 * r;
-    return [(t == 1 ? Wl(10, 0, 3, Zl).filter(Bi) : Wl(10, -3, 0, Zl)).concat([l, 5 * l, 10 * l, 15 * l, 30 * l, s, 5 * s, 10 * s, 15 * s, 30 * s, n, 2 * n, 3 * n, 4 * n, 6 * n, 8 * n, 12 * n, r, 2 * r, 3 * r, 4 * r, 5 * r, 6 * r, 7 * r, 8 * r, 9 * r, 10 * r, 15 * r, c, 2 * c, 3 * c, 4 * c, 6 * c, a, 2 * a, 5 * a, 10 * a, 25 * a, 50 * a, 100 * a]), [[a, Ki, st, st, st, st, st, st, 1], [28 * r, "{MMM}", Xi, st, st, st, st, st, 1], [r, qi, Xi, st, st, st, st, st, 1], [n, "{h}" + Ji, Ql, st, Hl, st, st, st, 1], [s, sl, Ql, st, Hl, st, st, st, 1], [l, Qi, Ql + " " + sl, st, Hl + " " + sl, st, Zi, st, 1], [t, Qi + ".{fff}", Ql + " " + sl, st, Hl + " " + sl, st, Zi, st, 1]], function(p) {
-      return (g, m, w, h, y, A) => {
-        let S = [], P = y >= a, V = y >= c && a > y, G = p(w), M = at(G * t, 3), j = An(G.getFullYear(), P ? 0 : G.getMonth(), V || P ? 1 : G.getDate()), z = at(j * t, 3);
-        if (V || P) {
-          let C = V ? y / c : 0, E = P ? y / a : 0, $ = M == z ? M : at(An(j.getFullYear() + E, j.getMonth() + C, 1) * t, 3), K = new Date(Dt($ / t)), q = K.getFullYear(), Z = K.getMonth();
-          for (let W = 0; h >= $; W++) {
-            let F = An(q + E * W, Z + C * W, 1), O = F - p(at(F * t, 3));
-            $ = at((+F + O) * t, 3), $ > h || S.push($);
+  _drawSeries(ctx) {
+    const xs = this.data?.[0], xSc = this.scales.x, { left, top, width, height } = this.bbox;
+    if (!xs?.length || !(xSc?.max > xSc?.min) || width <= 0 || height <= 0) return;
+    const i0 = Math.max(0, lowerBoundX(xs, xSc.min) - 1), i1 = Math.min(xs.length, lowerBoundX(xs, xSc.max) + 1);
+    if (i1 <= i0) return;
+    const dpr = this.dpr, dec = i1 - i0 > width * 2, xS = width / (xSc.max - xSc.min);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, width, height);
+    ctx.clip();
+    ctx.lineJoin = ctx.lineCap = "round";
+    for (let si = 1; si < this.series.length; si++) {
+      const s = this.series[si], ys = this.data[si], ySc = this.scales[s.scale];
+      if (!s.show || !ys?.length || !(ySc?.max > ySc?.min)) continue;
+      const yS = height / (ySc.max - ySc.min), lim = Math.min(i1, ys.length), iso = [];
+      ctx.strokeStyle = s.stroke;
+      ctx.lineWidth = Math.max(1, s.width * dpr);
+      ctx.setLineDash?.(s.dash ? s.dash.map((d) => d * dpr) : []);
+      ctx.beginPath();
+      let inS = false, col = -1e9, cf = 0, cmn = 0, cmx = 0, clY = 0, cn = 0, sl = 0, px0 = 0, py0 = 0;
+      const fl = () => {
+        if (!cn) return;
+        const x = col + 0.5;
+        inS ? ctx.lineTo(x, cf) : (ctx.moveTo(x, cf), inS = true);
+        if (cmn !== cf) ctx.lineTo(x, cmn);
+        if (cmx !== cmn) ctx.lineTo(x, cmx);
+        if (clY !== cmx) ctx.lineTo(x, clY);
+        cn = 0;
+      };
+      for (let i = i0; i < lim; i++) {
+        const yv = ys[i], xv = xs[i];
+        if (yv == null || !fin(yv) || !fin(xv)) {
+          if (dec) {
+            fl();
+            inS = false;
+          } else {
+            if (sl === 1) iso.push([px0, py0]);
+            sl = 0;
+          }
+          continue;
+        }
+        const px = left + (xv - xSc.min) * xS, py = top + (ySc.max - yv) * yS;
+        if (dec) {
+          const c = Math.floor(px);
+          if (c !== col) {
+            fl();
+            col = c;
+            cf = cmn = cmx = clY = py;
+            cn = 1;
+          } else {
+            if (py < cmn) cmn = py;
+            if (py > cmx) cmx = py;
+            clY = py;
+            cn++;
           }
         } else {
-          let C = r > y ? y : r, E = z + (Qt(w) - Qt(M)) + ql(M - z, C);
-          S.push(E);
-          let $ = p(E), K = $.getHours() + $.getMinutes() / s + $.getSeconds() / n, q = y / n, Z = A / g.axes[m]._space;
-          for (; E = at(E + y, t == 1 ? 0 : 3), h >= E; ) if (q > 1) {
-            let W = Qt(at(K + q, 6)) % 24, F = p(E).getHours() - W;
-            F > 1 && (F = -1), E -= F * n, K = (K + q) % 24, 0.7 > at((E - S[S.length - 1]) / y, 3) * Z || S.push(E);
-          } else S.push(E);
-        }
-        return S;
-      };
-    }];
-  }
-  const [As, Ws, Cs] = to(1), [Ys, Hs, Fs] = to(1e-3);
-  function eo(t, l) {
-    return t.map((s) => s.map((n, r) => r == 0 || r == 8 || n == null ? n : l(r == 1 || s[8] == 0 ? n : s[1] + n)));
-  }
-  function lo(t, l) {
-    return (s, n, r, c, a) => {
-      let p, g, m, w, h, y, A = l.find((S) => a >= S[0]) || l[l.length - 1];
-      return n.map((S) => {
-        let P = t(S), V = P.getFullYear(), G = P.getMonth(), M = P.getDate(), j = P.getHours(), z = P.getMinutes(), C = P.getSeconds(), E = V != p && A[2] || G != g && A[3] || M != m && A[4] || j != w && A[5] || z != h && A[6] || C != y && A[7] || A[1];
-        return p = V, g = G, m = M, w = j, h = z, y = C, E(P);
-      });
-    };
-  }
-  function An(t, l, s) {
-    return new Date(t, l, s);
-  }
-  function no(t, l) {
-    return l(t);
-  }
-  function io(t, l) {
-    return (s, n, r, c) => c == null ? bn : l(t(n));
-  }
-  Wl(2, -53, 53, [1]);
-  const Rs = { show: true, live: true, isolate: false, mount: () => {
-  }, markers: { show: true, width: 2, stroke: function(t, l) {
-    let s = t.series[l];
-    return s.width ? s.stroke(t, l) : s.points.width ? s.points.stroke(t, l) : null;
-  }, fill: function(t, l) {
-    return t.series[l].fill(t, l);
-  }, dash: "solid" }, idx: null, idxs: null, values: [] }, Wn = [0, 0];
-  function tn(t, l, s, n = true) {
-    return (r) => {
-      r.button == 0 && (!n || r.target == l) && s(r);
-    };
-  }
-  function Cn(t, l, s, n = true) {
-    return (r) => {
-      (!n || r.target == l) && s(r);
-    };
-  }
-  const Gs = { show: true, x: true, y: true, lock: false, move: function(t, l, s) {
-    return Wn[0] = l, Wn[1] = s, Wn;
-  }, points: { one: false, show: function(t, l) {
-    let s = t.cursor.points, n = oe(), r = s.size(t, l);
-    ht(n, zl, r), ht(n, Dl, r);
-    let c = r / -2;
-    ht(n, "marginLeft", c), ht(n, "marginTop", c);
-    let a = s.width(t, l, r);
-    return a && ht(n, "borderWidth", a), n;
-  }, size: function(t, l) {
-    return t.series[l].points.size;
-  }, width: 0, stroke: function(t, l) {
-    let s = t.series[l].points;
-    return s._stroke || s._fill;
-  }, fill: function(t, l) {
-    let s = t.series[l].points;
-    return s._fill || s._stroke;
-  } }, bind: { mousedown: tn, mouseup: tn, click: tn, dblclick: tn, mousemove: Cn, mouseleave: Cn, mouseenter: Cn }, drag: { setScale: true, x: true, y: false, dist: 0, uni: null, click: (t, l) => {
-    l.stopPropagation(), l.stopImmediatePropagation();
-  }, _x: false, _y: false }, focus: { dist: (t, l, s, n, r) => n - r, prox: -1, bias: 0 }, hover: { skip: [void 0], prox: null, bias: 0 }, left: -10, top: -10, idx: null, dataIdx: null, idxs: null, event: null }, oo = { show: true, stroke: "rgba(0,0,0,0.07)", width: 2 }, Yn = Tt({}, oo, { filter: Hi }), so = Tt({}, Yn, { size: 10 }), ro = Tt({}, oo, { show: false }), Hn = '12px system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"', uo = "bold " + Hn, ao = { show: true, scale: "x", stroke: gn, space: 50, gap: 5, alignTo: 1, size: 50, labelGap: 0, labelSize: 30, labelFont: uo, side: 2, grid: Yn, ticks: so, border: ro, font: Hn, lineGap: 1.5, rotate: 0 }, fo = { show: true, scale: "x", auto: false, sorted: 1, min: ut, max: -ut, idxs: [] };
-  function Is(t, l) {
-    return l.map((s) => s == null ? "" : Sn(s));
-  }
-  function Ls(t, l, s, n, r, c, a) {
-    let p = [], g = ze.get(r) || 0;
-    for (let m = s = a ? s : at(ql(s, r), g); n >= m; m = at(m + r, g)) p.push(Object.is(m, -0) ? 0 : m);
-    return p;
-  }
-  function Fn(t, l, s, n, r) {
-    const c = [], a = t.scales[t.axes[l].scale].log, p = Qt((a == 10 ? ke : Ai)(s));
-    r = nl(a, p), a == 10 && (r = je[de(r, je)]);
-    let g = s, m = r * a;
-    a == 10 && (m = je[de(m, je)]);
-    do
-      c.push(g), g += r, a != 10 || ze.has(g) || (g = at(g, ze.get(r))), m > g || (m = (r = g) * a, a == 10 && (m = je[de(m, je)]));
-    while (n >= g);
-    return c;
-  }
-  function Os(t, l, s, n, r) {
-    let c = t.scales[t.axes[l].scale].asinh, a = n > c ? Fn(t, l, Bt(c, s), n, r) : [c], p = 0 > n || s > 0 ? [] : [0];
-    return (-c > s ? Fn(t, l, Bt(c, -n), -s, r) : [c]).reverse().map((g) => -g).concat(p, a);
-  }
-  const co = /./, Ns = /[12357]/, js = /[125]/, ho = /1/, Rn = (t, l, s, n) => t.map((r, c) => l == 4 && r == 0 || c % n == 0 && s.test(r.toExponential()[0 > r ? 1 : 0]) ? r : null);
-  function Us(t, l, s) {
-    let n = t.axes[s], r = n.scale, c = t.scales[r], a = t.valToPos, p = n._space, g = a(10, r), m = a(9, r) - g < p ? a(7, r) - g < p ? a(5, r) - g < p ? ho : js : Ns : co;
-    if (m == ho) {
-      let w = zt(a(1, r) - g);
-      if (p > w) return Rn(l.slice().reverse(), c.distr, m, se(p / w)).reverse();
-    }
-    return Rn(l, c.distr, m, 1);
-  }
-  function Vs(t, l, s) {
-    let n = t.axes[s], r = n.scale, c = n._space, a = t.valToPos, p = zt(a(1, r) - a(2, r));
-    return c > p ? Rn(l.slice().reverse(), 3, co, se(c / p)).reverse() : l;
-  }
-  function Bs(t, l, s, n) {
-    return n == null ? bn : l == null ? "" : Sn(l);
-  }
-  const po = { show: true, scale: "y", stroke: gn, space: 30, gap: 5, alignTo: 1, size: 50, labelGap: 0, labelSize: 30, labelFont: uo, side: 3, grid: Yn, ticks: so, border: ro, font: Hn, lineGap: 1.5, rotate: 0 }, mo = { scale: null, auto: true, sorted: 0, min: ut, max: -ut }, go = (t, l, s, n, r) => r, xo = { show: true, auto: true, sorted: 0, gaps: go, alpha: 1, facets: [Tt({}, mo, { scale: "x" }), Tt({}, mo, { scale: "y" })] }, wo = { scale: "y", auto: true, sorted: 0, show: true, spanGaps: false, gaps: go, alpha: 1, points: { show: function(t, l) {
-    let { scale: s, idxs: n } = t.series[0], r = t._data[0], c = t.valToPos(r[n[0]], s, true), a = t.valToPos(r[n[1]], s, true);
-    return zt(a - c) / (t.series[l].points.space * it) >= n[1] - n[0];
-  }, filter: null }, values: null, min: ut, max: -ut, idxs: [], path: null, clip: null };
-  function $s(t, l, s) {
-    return s / 10;
-  }
-  const bo = { time: true, auto: true, distr: 1, log: 10, asinh: 1, min: null, max: null, dir: 1, ori: 0 }, Ks = Tt({}, bo, { time: false, ori: 1 }), _o = {};
-  function vo(t) {
-    let l = _o[t];
-    return l || (l = { key: t, plots: [], sub(s) {
-      l.plots.push(s);
-    }, unsub(s) {
-      l.plots = l.plots.filter((n) => n != s);
-    }, pub(s, n, r, c, a, p, g) {
-      for (let m = 0; l.plots.length > m; m++) l.plots[m] != n && l.plots[m].pub(s, n, r, c, a, p, g);
-    } }, t != null && (_o[t] = l)), l;
-  }
-  function Ue(t, l, s) {
-    const n = t.mode, r = t.series[l], c = n == 2 ? t._data[l] : t._data, a = t.scales, p = t.bbox;
-    let g = c[0], m = n == 2 ? c[1] : c[l], w = n == 2 ? a[r.facets[0].scale] : a[t.series[0].scale], h = n == 2 ? a[r.facets[1].scale] : a[r.scale], y = p.left, A = p.top, S = p.width, P = p.height, V = t.valToPosH, G = t.valToPosV;
-    return w.ori == 0 ? s(r, g, m, w, h, V, G, y, A, S, P, ln, rl, on, Mo, So) : s(r, g, m, w, h, G, V, A, y, P, S, nn, ul, Ln, To, Eo);
-  }
-  function Gn(t, l) {
-    let s = 0, n = 0, r = lt(t.bands, Dn);
-    for (let c = 0; r.length > c; c++) {
-      let a = r[c];
-      a.series[0] == l ? s = a.dir : a.series[1] == l && (n |= a.dir == 1 ? 1 : 2);
-    }
-    return [s, n == 1 ? -1 : n == 2 ? 1 : n == 3 ? 2 : 0];
-  }
-  function Xs(t, l, s, n, r) {
-    let c = t.series[l], a = t.scales[t.mode == 2 ? c.facets[1].scale : c.scale];
-    return r == -1 ? a.min : r == 1 ? a.max : a.distr == 3 ? a.dir == 1 ? a.min : a.max : 0;
-  }
-  function ye(t, l, s, n, r, c) {
-    return Ue(t, l, (a, p, g, m, w, h, y, A, S, P, V) => {
-      let G = a.pxRound;
-      const M = m.ori == 0 ? rl : ul;
-      let j, z;
-      m.dir * (m.ori == 0 ? 1 : -1) == 1 ? (j = s, z = n) : (j = n, z = s);
-      let C = G(h(p[j], m, P, A)), E = G(y(g[j], w, V, S)), $ = G(h(p[z], m, P, A)), K = G(y(c == 1 ? w.max : w.min, w, V, S)), q = new Path2D(r);
-      return M(q, $, K), M(q, C, K), M(q, C, E), q;
-    });
-  }
-  function en(t, l, s, n, r, c) {
-    let a = null;
-    if (t.length > 0) {
-      a = new Path2D();
-      const p = l == 0 ? on : Ln;
-      let g = s;
-      for (let h = 0; t.length > h; h++) {
-        let y = t[h];
-        if (y[1] > y[0]) {
-          let A = y[0] - g;
-          A > 0 && p(a, g, n, A, n + c), g = y[1];
+          sl ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+          sl++;
+          px0 = px;
+          py0 = py;
         }
       }
-      let m = s + r - g, w = 10;
-      m > 0 && p(a, g, n - w / 2, m, n + c + w);
-    }
-    return a;
-  }
-  function In(t, l, s, n, r, c, a) {
-    let p = [], g = t.length;
-    for (let m = r == 1 ? s : n; m >= s && n >= m; m += r) if (l[m] === null) {
-      let w = m, h = m;
-      if (r == 1) for (; ++m <= n && l[m] === null; ) h = m;
-      else for (; --m >= s && l[m] === null; ) h = m;
-      let y = c(t[w]), A = h == w ? y : c(t[h]), S = w - r;
-      y = a > 0 || 0 > S || S >= g ? y : c(t[S]);
-      let P = h + r;
-      A = 0 > a || 0 > P || P >= g ? A : c(t[P]), y > A || p.push([y, A]);
-    }
-    return p;
-  }
-  function ko(t) {
-    return t == 0 ? Yi : t == 1 ? Dt : (l) => Ne(l, t);
-  }
-  function yo(t) {
-    let l = t == 0 ? ln : nn, s = t == 0 ? (r, c, a, p, g, m) => {
-      r.arcTo(c, a, p, g, m);
-    } : (r, c, a, p, g, m) => {
-      r.arcTo(a, c, g, p, m);
-    }, n = t == 0 ? (r, c, a, p, g) => {
-      r.rect(c, a, p, g);
-    } : (r, c, a, p, g) => {
-      r.rect(a, c, g, p);
-    };
-    return (r, c, a, p, g, m = 0, w = 0) => {
-      m == 0 && w == 0 ? n(r, c, a, p, g) : (m = pe(m, p / 2, g / 2), w = pe(w, p / 2, g / 2), l(r, c + m, a), s(r, c + p, a, c + p, a + g, m), s(r, c + p, a + g, c, a + g, w), s(r, c, a + g, c, a, w), s(r, c, a, c + p, a, m), r.closePath());
-    };
-  }
-  const ln = (t, l, s) => {
-    t.moveTo(l, s);
-  }, nn = (t, l, s) => {
-    t.moveTo(s, l);
-  }, rl = (t, l, s) => {
-    t.lineTo(l, s);
-  }, ul = (t, l, s) => {
-    t.lineTo(s, l);
-  }, on = yo(0), Ln = yo(1), Mo = (t, l, s, n, r, c) => {
-    t.arc(l, s, n, r, c);
-  }, To = (t, l, s, n, r, c) => {
-    t.arc(s, l, n, r, c);
-  }, So = (t, l, s, n, r, c, a) => {
-    t.bezierCurveTo(l, s, n, r, c, a);
-  }, Eo = (t, l, s, n, r, c, a) => {
-    t.bezierCurveTo(s, l, r, n, a, c);
-  };
-  function zo() {
-    return (t, l, s, n, r) => Ue(t, l, (c, a, p, g, m, w, h, y, A, S, P) => {
-      let V, G, { pxRound: M, points: j } = c;
-      g.ori == 0 ? (V = ln, G = Mo) : (V = nn, G = To);
-      const z = at(j.width * it, 3);
-      let C = (j.size - j.width) / 2 * it, E = at(2 * C, 3), $ = new Path2D(), K = new Path2D(), { left: q, top: Z, width: W, height: F } = t.bbox;
-      on(K, q - E, Z - E, W + 2 * E, F + 2 * E);
-      const O = (nt) => {
-        if (p[nt] != null) {
-          let I = M(w(a[nt], g, S, y)), Q = M(h(p[nt], m, P, A));
-          V($, I + C, Q), G($, I, Q, C, 0, 2 * Xl);
-        }
-      };
-      if (r) r.forEach(O);
-      else for (let nt = s; n >= nt; nt++) O(nt);
-      return { stroke: z > 0 ? $ : null, fill: $, clip: K, flags: 3 };
-    });
-  }
-  function Do(t) {
-    return (l, s, n, r, c, a) => {
-      n != r && (c != n && a != n && t(l, s, n), c != r && a != r && t(l, s, r), t(l, s, a));
-    };
-  }
-  const qs = Do(rl), Js = Do(ul);
-  function Po(t) {
-    const l = lt(t == null ? void 0 : t.alignGaps, 0);
-    return (s, n, r, c) => Ue(s, n, (a, p, g, m, w, h, y, A, S, P, V) => {
-      [r, c] = Bl(g, r, c);
-      let G, M, j = a.pxRound, z = (F) => j(h(F, m, P, A)), C = (F) => j(y(F, w, V, S));
-      m.ori == 0 ? (G = rl, M = qs) : (G = ul, M = Js);
-      const E = m.dir * (m.ori == 0 ? 1 : -1), $ = { stroke: new Path2D(), fill: null, clip: null, band: null, gaps: null, flags: 1 }, K = $.stroke;
-      let q = false;
-      if (c - r < 4 * P) for (let F = E == 1 ? r : c; F >= r && c >= F; F += E) {
-        let O = g[F];
-        O === null ? q = true : O != null && G(K, z(p[F]), C(O));
-      }
-      else {
-        let F, O, nt, I = (R) => s.posToVal(R, m.key, true), Q = null, xt = null, Pt = z(p[E == 1 ? r : c]), ft = z(p[r]), Ft = z(p[c]), J = I(E == 1 ? ft + 1 : Ft - 1);
-        for (let R = E == 1 ? r : c; R >= r && c >= R; R += E) {
-          let Y = p[R], wt = (E == 1 ? J > Y : Y > J) ? Pt : z(Y), _t = g[R];
-          wt == Pt ? _t != null ? (O = _t, Q == null ? (G(K, wt, C(O)), F = Q = xt = O) : Q > O ? Q = O : O > xt && (xt = O)) : _t === null && (q = true) : (Q != null && M(K, Pt, C(Q), C(xt), C(F), C(O)), _t != null ? (O = _t, G(K, wt, C(O)), Q = xt = F = O) : (Q = xt = null, _t === null && (q = true)), Pt = wt, J = I(Pt + E));
-        }
-        Q != null && Q != xt && nt != Pt && M(K, Pt, C(Q), C(xt), C(F), C(O));
-      }
-      let [Z, W] = Gn(s, n);
-      if (a.fill != null || Z != 0) {
-        let F = $.fill = new Path2D(K), O = C(a.fillTo(s, n, a.min, a.max, Z)), nt = z(p[r]), I = z(p[c]);
-        E == -1 && ([I, nt] = [nt, I]), G(F, I, O), G(F, nt, O);
-      }
-      if (!a.spanGaps) {
-        let F = [];
-        q && F.push(...In(p, g, r, c, E, z, l)), $.gaps = F = a.gaps(s, n, r, c, F), $.clip = en(F, m.ori, A, S, P, V);
-      }
-      return W != 0 && ($.band = W == 2 ? [ye(s, n, r, c, K, -1), ye(s, n, r, c, K, 1)] : ye(s, n, r, c, K, W)), $;
-    });
-  }
-  function Ao(t, l, s, n, r, c, a = ut) {
-    if (t.length > 1) {
-      let p = null;
-      for (let g = 0, m = 1 / 0; t.length > g; g++) if (l[g] !== void 0) {
-        if (p != null) {
-          let w = zt(t[g] - t[p]);
-          m > w && (m = w, a = zt(s(t[g], n, r, c) - s(t[p], n, r, c)));
-        }
-        p = g;
-      }
-    }
-    return a;
-  }
-  function Zs(t, l, s, n, r) {
-    const c = t.length;
-    if (2 > c) return null;
-    const a = new Path2D();
-    if (s(a, t[0], l[0]), c == 2) n(a, t[1], l[1]);
-    else {
-      let p = Array(c), g = Array(c - 1), m = Array(c - 1), w = Array(c - 1);
-      for (let h = 0; c - 1 > h; h++) m[h] = l[h + 1] - l[h], w[h] = t[h + 1] - t[h], g[h] = m[h] / w[h];
-      p[0] = g[0];
-      for (let h = 1; c - 1 > h; h++) g[h] === 0 || g[h - 1] === 0 || g[h - 1] > 0 != g[h] > 0 ? p[h] = 0 : (p[h] = 3 * (w[h - 1] + w[h]) / ((2 * w[h] + w[h - 1]) / g[h - 1] + (w[h] + 2 * w[h - 1]) / g[h]), isFinite(p[h]) || (p[h] = 0));
-      p[c - 1] = g[c - 2];
-      for (let h = 0; c - 1 > h; h++) r(a, t[h] + w[h] / 3, l[h] + p[h] * w[h] / 3, t[h + 1] - w[h] / 3, l[h + 1] - p[h + 1] * w[h] / 3, t[h + 1], l[h + 1]);
-    }
-    return a;
-  }
-  const On = /* @__PURE__ */ new Set();
-  function Wo() {
-    for (let t of On) t.syncRect(true);
-  }
-  el && (Le("resize", ll, Wo), Le("scroll", ll, Wo, true), Le(Ul, ll, () => {
-    Ot.pxRatio = it;
-  }));
-  const Qs = Po(), tr = zo();
-  function Co(t, l, s, n) {
-    return (n ? [t[0], t[1]].concat(t.slice(2)) : [t[0]].concat(t.slice(1))).map((r, c) => Nn(r, c, l, s));
-  }
-  function Nn(t, l, s, n) {
-    return Tt({}, l == 0 ? s : n, t);
-  }
-  function Yo(t, l, s) {
-    return l == null ? il : [l, s];
-  }
-  const er = Yo;
-  function lr(t, l, s) {
-    return l == null ? il : Kl(l, s, Tn, true);
-  }
-  function Ho(t, l, s, n) {
-    return l == null ? il : $l(l, s, t.scales[n].log, false);
-  }
-  const nr = Ho;
-  function Fo(t, l, s, n) {
-    return l == null ? il : Mn(l, s, t.scales[n].log, false);
-  }
-  const ir = Fo;
-  function or(t, l, s, n, r) {
-    let c = Bt(Wi(t), Wi(l)), a = l - t, p = de(r / n * a, s);
-    do {
-      let g = s[p], m = n * g / a;
-      if (m >= r && 17 >= c + (5 > g ? ze.get(g) : 0)) return [g, m];
-    } while (++p < s.length);
-    return [0, 0];
-  }
-  function Ro(t) {
-    let l, s;
-    return [t = t.replace(/(\d+)px/, (n, r) => (l = Dt((s = +r) * it)) + "px"), l, s];
-  }
-  function sr(t) {
-    t.show && [t.font, t.labelFont].forEach((l) => {
-      let s = at(l[2] * it, 1);
-      l[0] = l[0].replace(/[0-9.]+px/, s + "px"), l[1] = s;
-    });
-  }
-  function Ot(t, l, s) {
-    const n = { mode: lt(t.mode, 1) }, r = n.mode;
-    function c(e, i, o, u) {
-      let f = i.valToPct(e);
-      return u + o * (i.dir == -1 ? 1 - f : f);
-    }
-    function a(e, i, o, u) {
-      let f = i.valToPct(e);
-      return u + o * (i.dir == -1 ? f : 1 - f);
-    }
-    function p(e, i, o, u) {
-      return i.ori == 0 ? c(e, i, o, u) : a(e, i, o, u);
-    }
-    n.valToPosH = c, n.valToPosV = a;
-    let g = false;
-    n.status = 0;
-    const m = n.root = oe("uplot");
-    t.id != null && (m.id = t.id), Jt(m, t.class), t.title && (oe("u-title", m).textContent = t.title);
-    const w = he("canvas"), h = n.ctx = w.getContext("2d"), y = oe("u-wrap", m);
-    Le("click", y, (e) => {
-      e.target === S && (dt != kl || bt != yl) && It.click(n, e);
-    }, true);
-    const A = n.under = oe("u-under", y);
-    y.appendChild(w);
-    const S = n.over = oe("u-over", y), P = +lt((t = ol(t)).pxAlign, 1), V = ko(P);
-    (t.plugins || []).forEach((e) => {
-      e.opts && (t = e.opts(n, t) || t);
-    });
-    const G = t.ms || 1e-3, M = n.series = r == 1 ? Co(t.series || [], fo, wo, false) : (function(e, i) {
-      return e.map((o, u) => u == 0 ? {} : Tt({}, i, o));
-    })(t.series || [null], xo), j = n.axes = Co(t.axes || [], ao, po, true), z = n.scales = {}, C = n.bands = t.bands || [];
-    C.forEach((e) => {
-      e.fill = tt(e.fill || null), e.dir = lt(e.dir, -1);
-    });
-    const E = r == 2 ? M[1].facets[0].scale : M[0].scale, $ = { axes: function() {
-      for (let e = 0; j.length > e; e++) {
-        let i = j[e];
-        if (!i.show || !i._show) continue;
-        let o, u, f = i.side, d = f % 2, x = i.stroke(n, e), b = f == 0 || f == 3 ? -1 : 1, [_, v] = i._found;
-        if (i.label != null) {
-          let gt = Dt((i._lpos + i.labelGap * b) * it);
-          Uo(i.labelFont[0], x, "center", f == 2 ? Pl : di), h.save(), d == 1 ? (o = u = 0, h.translate(gt, Dt(Kt + Ke / 2)), h.rotate((f == 3 ? -Xl : Xl) / 2)) : (o = Dt(ue + ge / 2), u = gt);
-          let Vt = Ci(i.label) ? i.label(n, e, _, v) : i.label;
-          h.fillText(Vt, o, u), h.restore();
-        }
-        if (v == 0) continue;
-        let T = z[i.scale], H = d == 0 ? ge : Ke, et = d == 0 ? ue : Kt, B = i._splits, N = T.distr == 2 ? B.map((gt) => xe[gt]) : B, U = T.distr == 2 ? xe[B[1]] - xe[B[0]] : _, k = i.ticks, L = i.border, ot = k.show ? k.size : 0, Mt = Dt(ot * it), mt = Dt((i.alignTo == 2 ? i._size - ot - i.gap : i.gap) * it), rt = i._rotate * -Xl / 180, Lt = V(i._pos * it), jt = Lt + (Mt + mt) * b;
-        u = d == 0 ? jt : 0, o = d == 1 ? jt : 0, Uo(i.font[0], x, i.align == 1 ? tl : i.align == 2 ? mn : rt > 0 ? tl : 0 > rt ? mn : d == 0 ? "center" : f == 3 ? mn : tl, rt || d == 1 ? "middle" : f == 2 ? Pl : di);
-        let Ut = i.font[1] * i.lineGap, vt = B.map((gt) => V(p(gt, T, H, et))), ne = i._values;
-        for (let gt = 0; ne.length > gt; gt++) {
-          let Vt = ne[gt];
-          if (Vt != null) {
-            d == 0 ? o = vt[gt] : u = vt[gt], Vt = "" + Vt;
-            let qt = Vt.indexOf(`
-`) == -1 ? [Vt] : Vt.split(/\n/gm);
-            for (let ce = 0; qt.length > ce; ce++) {
-              let Ee = qt[ce];
-              rt ? (h.save(), h.translate(o, u + ce * Ut), h.rotate(rt), h.fillText(Ee, 0, 0), h.restore()) : h.fillText(Ee, o, u + ce * Ut);
-            }
-          }
-        }
-        k.show && ei(vt, k.filter(n, N, e, v, U), d, f, Lt, Mt, at(k.width * it, 3), k.stroke(n, e), k.dash, k.cap);
-        let Et = i.grid;
-        Et.show && ei(vt, Et.filter(n, N, e, v, U), d, d == 0 ? 2 : 1, d == 0 ? Kt : ue, d == 0 ? Ke : ge, at(Et.width * it, 3), Et.stroke(n, e), Et.dash, Et.cap), L.show && ei([Lt], [1], d == 0 ? 1 : 0, d == 0 ? 1 : 2, d == 1 ? Kt : ue, d == 1 ? Ke : ge, at(L.width * it, 3), L.stroke(n, e), L.dash, L.cap);
-      }
-      Ht("drawAxes");
-    }, series: function() {
-      if (Gt > 0) {
-        let e = M.some((i) => i._focus) && Xt != be.alpha;
-        e && (h.globalAlpha = Xt = be.alpha), M.forEach((i, o) => {
-          if (o > 0 && i.show && (Bo(o, false), Bo(o, true), i._paths == null)) {
-            let u = Xt;
-            Xt != i.alpha && (h.globalAlpha = Xt = i.alpha);
-            let f = r == 2 ? [0, l[o][0].length - 1] : (function(d) {
-              let x = zn(At - 1, 0, Gt - 1), b = zn(Wt + 1, 0, Gt - 1);
-              for (; d[x] == null && x > 0; ) x--;
-              for (; d[b] == null && Gt - 1 > b; ) b++;
-              return [x, b];
-            })(l[o]);
-            i._paths = i.paths(n, o, f[0], f[1]), Xt != u && (h.globalAlpha = Xt = u);
-          }
-        }), M.forEach((i, o) => {
-          if (o > 0 && i.show) {
-            let u = Xt;
-            Xt != i.alpha && (h.globalAlpha = Xt = i.alpha), i._paths != null && $o(o, false);
-            {
-              let f = i._paths != null ? i._paths.gaps : null, d = i.points.show(n, o, At, Wt, f), x = i.points.filter(n, o, d, f);
-              (d || x) && (i.points._paths = i.points.paths(n, o, At, Wt, x), $o(o, true));
-            }
-            Xt != u && (h.globalAlpha = Xt = u), Ht("drawSeries", o);
-          }
-        }), e && (h.globalAlpha = Xt = 1);
-      }
-    } }, K = (t.drawOrder || ["axes", "series"]).map((e) => $[e]);
-    function q(e) {
-      const i = e.distr == 3 ? (o) => ke(o > 0 ? o : e.clamp(n, o, e.min, e.max, e.key)) : e.distr == 4 ? (o) => En(o, e.asinh) : e.distr == 100 ? (o) => e.fwd(o) : (o) => o;
-      return (o) => {
-        let u = i(o), { _min: f, _max: d } = e;
-        return (u - f) / (d - f);
-      };
-    }
-    function Z(e) {
-      let i = z[e];
-      if (i == null) {
-        let o = (t.scales || Cl)[e] || Cl;
-        if (o.from != null) {
-          Z(o.from);
-          let u = Tt({}, z[o.from], o, { key: e });
-          u.valToPct = q(u), z[e] = u;
-        } else {
-          i = z[e] = Tt({}, e == E ? bo : Ks, o), i.key = e;
-          let u = i.time, f = i.range, d = De(f);
-          if ((e != E || r == 2 && !u) && (!d || f[0] != null && f[1] != null || (f = { min: f[0] == null ? zi : { mode: 1, hard: f[0], soft: f[0] }, max: f[1] == null ? zi : { mode: 1, hard: f[1], soft: f[1] } }, d = false), !d && Jl(f))) {
-            let x = f;
-            f = (b, _, v) => _ == null ? il : Kl(_, v, x);
-          }
-          i.range = tt(f || (u ? er : e == E ? i.distr == 3 ? nr : i.distr == 4 ? ir : Yo : i.distr == 3 ? Ho : i.distr == 4 ? Fo : lr)), i.auto = tt(!d && i.auto), i.clamp = tt(i.clamp || $s), i._min = i._max = null, i.valToPct = q(i);
+      if (dec) fl();
+      else if (sl === 1) iso.push([px0, py0]);
+      ctx.stroke();
+      if (iso.length) {
+        ctx.fillStyle = s.stroke;
+        const r = Math.max(2, s.width * dpr * 1.4);
+        for (const [px, py] of iso) {
+          dot(ctx, px, py, r);
+          ctx.fill();
         }
       }
     }
-    Z("x"), Z("y"), r == 1 && M.forEach((e) => {
-      Z(e.scale);
-    }), j.forEach((e) => {
-      Z(e.scale);
-    });
-    for (let e in t.scales) Z(e);
-    const W = z[E], F = W.distr;
-    let O, nt;
-    W.ori == 0 ? (Jt(m, "u-hz"), O = c, nt = a) : (Jt(m, "u-vt"), O = a, nt = c);
-    const I = {};
-    for (let e in z) {
-      let i = z[e];
-      i.min == null && i.max == null || (I[e] = { min: i.min, max: i.max }, i.min = i.max = null);
-    }
-    const Q = t.tzDate || ((e) => new Date(Dt(e / G))), xt = t.fmtDate || Pn, Pt = G == 1 ? Cs(Q) : Fs(Q), ft = lo(Q, eo(G == 1 ? Ws : Hs, xt)), Ft = io(Q, no("{YYYY}-{MM}-{DD} {h}:{mm}{aa}", xt)), J = [], R = n.legend = Tt({}, Rs, t.legend), Y = n.cursor = Tt({}, Gs, { drag: { y: r == 2 } }, t.cursor), wt = R.show, _t = Y.show, kt = R.markers;
-    let te, al, ee;
-    R.idxs = J, kt.width = tt(kt.width), kt.dash = tt(kt.dash), kt.stroke = tt(kt.stroke), kt.fill = tt(kt.fill);
-    let yt, le = [], Pe = [], re = false, Ae = {};
-    if (R.live) {
-      const e = M[1] ? M[1].values : null;
-      re = e != null, yt = re ? e(n, 1, 0) : { _: 0 };
-      for (let i in yt) Ae[i] = bn;
-    }
-    if (wt) if (te = he("table", "u-legend", m), ee = he("tbody", null, te), R.mount(n, te), re) {
-      al = he("thead", null, te, ee);
-      let e = he("tr", null, al);
-      for (var fl in he("th", null, e), yt) he("th", hi, e).textContent = fl;
-    } else Jt(te, "u-inline"), R.live && Jt(te, "u-live");
-    const cl = { show: true }, Fl = { show: false }, We = /* @__PURE__ */ new Map();
-    function $t(e, i, o, u = true) {
-      const f = We.get(i) || {}, d = Y.bind[e](n, i, o, u);
-      d && (Le(e, i, f[e] = d), We.set(i, f));
-    }
-    function hl(e, i) {
-      const o = We.get(i) || {};
-      for (let u in o) e != null && u != e || (yn(u, i, o[u]), delete o[u]);
-      e == null && We.delete(i);
-    }
-    let Me = 0, Ve = 0, X = 0, D = 0, ct = 0, Rt = 0, Be = ct, Te = Rt, $e = X, me = D, ue = 0, Kt = 0, ge = 0, Ke = 0;
-    n.bbox = {};
-    let jn = false, sn = false, dl = false, Xe = false, rn = false, ae = false;
-    function Un(e, i, o) {
-      (o || e != n.width || i != n.height) && Go(e, i), bl(false), dl = true, sn = true, Ml();
-    }
-    function Go(e, i) {
-      n.width = Me = X = e, n.height = Ve = D = i, ct = Rt = 0, (function() {
-        let u = false, f = false, d = false, x = false;
-        j.forEach((b) => {
-          if (b.show && b._show) {
-            let { side: _, _size: v } = b, T = v + (b.label != null ? b.labelSize : 0);
-            T > 0 && (_ % 2 ? (X -= T, _ == 3 ? (ct += T, x = true) : d = true) : (D -= T, _ == 0 ? (Rt += T, u = true) : f = true));
-          }
-        }), Je[0] = u, Je[1] = d, Je[2] = f, Je[3] = x, X -= Ce[1] + Ce[3], ct += Ce[3], D -= Ce[2] + Ce[0], Rt += Ce[0];
-      })(), (function() {
-        let u = ct + X, f = Rt + D, d = ct, x = Rt;
-        function b(_, v) {
-          switch (_) {
-            case 1:
-              return u += v, u - v;
-            case 2:
-              return f += v, f - v;
-            case 3:
-              return d -= v, d + v;
-            case 0:
-              return x -= v, x + v;
-          }
-        }
-        j.forEach((_) => {
-          if (_.show && _._show) {
-            let v = _.side;
-            _._pos = b(v, _._size), _.label != null && (_._lpos = b(v, _.labelSize));
-          }
-        });
-      })();
-      let o = n.bbox;
-      ue = o.left = Ne(ct * it, 0.5), Kt = o.top = Ne(Rt * it, 0.5), ge = o.width = Ne(X * it, 0.5), Ke = o.height = Ne(D * it, 0.5);
-    }
-    const rr = 3;
-    if (n.setSize = function({ width: e, height: i }) {
-      Un(e, i);
-    }, Y.dataIdx == null) {
-      let e = Y.hover, i = e.skip = new Set(e.skip ?? []);
-      i.add(void 0);
-      let o = e.prox = tt(e.prox), u = e.bias ?? (e.bias = 0);
-      Y.dataIdx = (f, d, x, b) => {
-        if (d == 0) return x;
-        let _ = x, v = o(f, d, x, b) ?? ut, T = v >= 0 && ut > v, H = W.ori == 0 ? X : D, et = Y.left, B = l[0], N = l[d];
-        if (i.has(N[x])) {
-          _ = null;
-          let U, k = null, L = null;
-          if (u == 0 || u == -1) for (U = x; k == null && U-- > 0; ) i.has(N[U]) || (k = U);
-          if (u == 0 || u == 1) for (U = x; L == null && U++ < N.length; ) i.has(N[U]) || (L = U);
-          if (k != null || L != null) if (T) {
-            let ot = et - (k == null ? -1 / 0 : O(B[k], W, H, 0)), Mt = (L == null ? 1 / 0 : O(B[L], W, H, 0)) - et;
-            ot > Mt ? Mt > v || (_ = L) : ot > v || (_ = k);
-          } else _ = L == null ? k : k == null || x - k > L - x ? L : k;
-        } else T && zt(et - O(B[x], W, H, 0)) > v && (_ = null);
-        return _;
-      };
-    }
-    const qe = (e) => {
-      Y.event = e;
-    };
-    Y.idxs = J, Y._lock = false;
-    let Nt = Y.points;
-    Nt.show = tt(Nt.show), Nt.size = tt(Nt.size), Nt.stroke = tt(Nt.stroke), Nt.width = tt(Nt.width), Nt.fill = tt(Nt.fill);
-    const be = n.focus = Tt({}, t.focus || { alpha: 0.3 }, Y.focus), pl = be.prox >= 0, ml = pl && Nt.one;
-    let fe = [], gl = [], xl = [];
-    function Io(e, i) {
-      let o = Nt.show(n, i);
-      if (o instanceof HTMLElement) return Jt(o, "u-cursor-pt"), Jt(o, e.class), we(o, -10, -10, X, D), S.insertBefore(o, fe[i]), o;
-    }
-    function Lo(e, i) {
-      if (r == 1 || i > 0) {
-        let o = r == 1 && z[e.scale].time, u = e.value;
-        e.value = o ? Oi(u) ? io(Q, no(u, xt)) : u || Ft : u || Bs, e.label = e.label || (o ? "Time" : "Value");
-      }
-      if (ml || i > 0) {
-        e.width = e.width == null ? 1 : e.width, e.paths = e.paths || Qs || ws, e.fillTo = tt(e.fillTo || Xs), e.pxAlign = +lt(e.pxAlign, P), e.pxRound = ko(e.pxAlign), e.stroke = tt(e.stroke || null), e.fill = tt(e.fill || null), e._stroke = e._fill = e._paths = e._focus = null;
-        let o = (function(f) {
-          return at(1 * (3 + 2 * (f || 1)), 3);
-        })(Bt(1, e.width)), u = e.points = Tt({}, { size: o, width: Bt(1, 0.2 * o), stroke: e.stroke, space: 2 * o, paths: tr, _stroke: null, _fill: null }, e.points);
-        u.show = tt(u.show), u.filter = tt(u.filter), u.fill = tt(u.fill), u.stroke = tt(u.stroke), u.paths = tt(u.paths), u.pxAlign = e.pxAlign;
-      }
-      if (wt) {
-        let o = (function(u, f) {
-          if (f == 0 && (re || !R.live || r == 2)) return il;
-          let d = [], x = he("tr", "u-series", ee, ee.childNodes[f]);
-          Jt(x, u.class), u.show || Jt(x, Ie);
-          let b = he("th", null, x);
-          if (kt.show) {
-            let T = oe("u-marker", b);
-            if (f > 0) {
-              let H = kt.width(n, f);
-              H && (T.style.border = H + "px " + kt.dash(n, f) + " " + kt.stroke(n, f)), T.style.background = kt.fill(n, f);
-            }
-          }
-          let _ = oe(hi, b);
-          for (var v in u.label instanceof HTMLElement ? _.appendChild(u.label) : _.textContent = u.label, f > 0 && (kt.show || (_.style.color = u.width > 0 ? kt.stroke(n, f) : kt.fill(n, f)), $t("click", b, (T) => {
-            if (Y._lock) return;
-            qe(T);
-            let H = M.indexOf(u);
-            if ((T.ctrlKey || T.metaKey) != R.isolate) {
-              let et = M.some((B, N) => N > 0 && N != H && B.show);
-              M.forEach((B, N) => {
-                N > 0 && _e(N, et ? N == H ? cl : Fl : cl, true, St.setSeries);
-              });
-            } else _e(H, { show: !u.show }, true, St.setSeries);
-          }, false), pl && $t(gi, b, (T) => {
-            Y._lock || (qe(T), _e(M.indexOf(u), Sl, true, St.setSeries));
-          }, false)), yt) {
-            let T = he("td", "u-value", x);
-            T.textContent = "--", d.push(T);
-          }
-          return [x, d];
-        })(e, i);
-        le.splice(i, 0, o[0]), Pe.splice(i, 0, o[1]), R.values.push(null);
-      }
-      if (_t) {
-        J.splice(i, 0, null);
-        let o = null;
-        ml ? i == 0 && (o = Io(e, i)) : i > 0 && (o = Io(e, i)), fe.splice(i, 0, o), gl.splice(i, 0, 0), xl.splice(i, 0, 0);
-      }
-      Ht("addSeries", i);
-    }
-    n.addSeries = function(e, i) {
-      i = i ?? M.length, e = r == 1 ? Nn(e, i, fo, wo) : Nn(e, i, {}, xo), M.splice(i, 0, e), Lo(M[i], i);
-    }, n.delSeries = function(e) {
-      if (M.splice(e, 1), wt) {
-        R.values.splice(e, 1), Pe.splice(e, 1);
-        let i = le.splice(e, 1)[0];
-        hl(null, i.firstChild), i.remove();
-      }
-      _t && (J.splice(e, 1), fe.splice(e, 1)[0].remove(), gl.splice(e, 1), xl.splice(e, 1)), Ht("delSeries", e);
-    };
-    const Je = [false, false, false, false];
-    function Rl(e, i, o) {
-      let [u, f, d, x] = o, b = i % 2, _ = 0;
-      return b == 0 && (x || f) && (_ = i == 0 && !u || i == 2 && !d ? Dt(ao.size / 3) : 0), b == 1 && (u || d) && (_ = i == 1 && !f || i == 3 && !x ? Dt(po.size / 2) : 0), _;
-    }
-    const Oo = n.padding = (t.padding || [Rl, Rl, Rl, Rl]).map((e) => tt(lt(e, Rl))), Ce = n._padding = Oo.map((e, i) => e(n, i, Je, 0));
-    let Gt, At = null, Wt = null;
-    const un = r == 1 ? M[0].idxs : null;
-    let an, wl, Vn, Bn, $n, Kn, Xn, qn, Jn, Xt, xe = null, Gl = false;
-    function No(e, i) {
-      if (n.data = n._data = l = e ?? [], r == 2) {
-        Gt = 0;
-        for (let o = 1; M.length > o; o++) Gt += l[o][0].length;
-      } else {
-        l.length == 0 && (n.data = n._data = l = [[]]), xe = l[0], Gt = xe.length;
-        let o = l;
-        if (F == 2) {
-          o = l.slice();
-          let u = o[0] = Array(Gt);
-          for (let f = 0; Gt > f; f++) u[f] = f;
-        }
-        n._data = l = o;
-      }
-      if (bl(true), Ht("setData"), F == 2 && (dl = true), i !== false) {
-        let o = W;
-        o.auto(n, Gl) ? Zn() : He(E, o.min, o.max), Xe = Xe || Y.left >= 0, ae = true, Ml();
-      }
-    }
-    function Zn() {
-      let e, i;
-      Gl = true, r == 1 && (Gt > 0 ? (At = un[0] = 0, Wt = un[1] = Gt - 1, e = l[0][At], i = l[0][Wt], F == 2 ? (e = At, i = Wt) : e == i && (F == 3 ? [e, i] = $l(e, e, W.log, false) : F == 4 ? [e, i] = Mn(e, e, W.log, false) : W.time ? i = e + Dt(86400 / G) : [e, i] = Kl(e, i, Tn, true))) : (At = un[0] = e = null, Wt = un[1] = i = null)), He(E, e, i);
-    }
-    function jo(e, i, o, u, f, d) {
-      e ?? (e = pi), o ?? (o = Dn), u ?? (u = "butt"), f ?? (f = pi), d ?? (d = "round"), e != an && (h.strokeStyle = an = e), f != wl && (h.fillStyle = wl = f), i != Vn && (h.lineWidth = Vn = i), d != $n && (h.lineJoin = $n = d), u != Kn && (h.lineCap = Kn = u), o != Bn && h.setLineDash(Bn = o);
-    }
-    function Uo(e, i, o, u) {
-      i != wl && (h.fillStyle = wl = i), e != Xn && (h.font = Xn = e), o != qn && (h.textAlign = qn = o), u != Jn && (h.textBaseline = Jn = u);
-    }
-    function Qn(e, i, o, u, f = 0) {
-      if (u.length > 0 && e.auto(n, Gl) && (i == null || i.min == null)) {
-        let d = lt(At, 0), x = lt(Wt, u.length - 1), b = o.min == null ? (function(_, v, T, H = 0, et = false) {
-          let B = et ? ms : Bl, N = et ? Ei : Si;
-          [v, T] = B(_, v, T);
-          let U = _[v], k = _[v];
-          if (v > -1) if (H == 1) U = _[v], k = _[T];
-          else if (H == -1) U = _[T], k = _[v];
-          else for (let L = v; T >= L; L++) {
-            let ot = _[L];
-            N(ot) && (U > ot ? U = ot : ot > k && (k = ot));
-          }
-          return [U ?? ut, k ?? -ut];
-        })(u, d, x, f, e.distr == 3) : [o.min, o.max];
-        e.min = pe(e.min, o.min = b[0]), e.max = Bt(e.max, o.max = b[1]);
-      }
-    }
-    n.setData = No;
-    const Vo = { min: null, max: null };
-    function Bo(e, i) {
-      let o = i ? M[e].points : M[e];
-      o._stroke = o.stroke(n, e), o._fill = o.fill(n, e);
-    }
-    function $o(e, i) {
-      let o = i ? M[e].points : M[e], { stroke: u, fill: f, clip: d, flags: x, _stroke: b = o._stroke, _fill: _ = o._fill, _width: v = o.width } = o._paths;
-      v = at(v * it, 3);
-      let T = null, H = v % 2 / 2;
-      i && _ == null && (_ = v > 0 ? "#fff" : b);
-      let et = o.pxAlign == 1 && H > 0;
-      if (et && h.translate(H, H), !i) {
-        let B = ue - v / 2, N = Kt - v / 2, U = ge + v, k = Ke + v;
-        T = new Path2D(), T.rect(B, N, U, k);
-      }
-      i ? ti(b, v, o.dash, o.cap, _, u, f, x, d) : (function(B, N, U, k, L, ot, Mt, mt, rt, Lt, jt) {
-        let Ut = false;
-        rt != 0 && C.forEach((vt, ne) => {
-          if (vt.series[0] == B) {
-            let Et, gt = M[vt.series[1]], Vt = l[vt.series[1]], qt = (gt._paths || Cl).band;
-            De(qt) && (qt = vt.dir == 1 ? qt[0] : qt[1]);
-            let ce = null;
-            gt.show && qt && (function(Ee, Ge, ie) {
-              for (Ge = lt(Ge, 0), ie = lt(ie, Ee.length - 1); ie >= Ge; ) {
-                if (Ee[Ge] != null) return true;
-                Ge++;
-              }
-              return false;
-            })(Vt, At, Wt) ? (ce = vt.fill(n, ne) || ot, Et = gt._paths.clip) : qt = null, ti(N, U, k, L, ce, Mt, mt, rt, Lt, jt, Et, qt), Ut = true;
-          }
-        }), Ut || ti(N, U, k, L, ot, Mt, mt, rt, Lt, jt);
-      })(e, b, v, o.dash, o.cap, _, u, f, x, T, d), et && h.translate(-H, -H);
-    }
-    const Ko = 3;
-    function ti(e, i, o, u, f, d, x, b, _, v, T, H) {
-      jo(e, i, o, u, f), (_ || v || H) && (h.save(), _ && h.clip(_), v && h.clip(v)), H ? (b & Ko) == Ko ? (h.clip(H), T && h.clip(T), cn(f, x), fn(e, d, i)) : 2 & b ? (cn(f, x), h.clip(H), fn(e, d, i)) : 1 & b && (h.save(), h.clip(H), T && h.clip(T), cn(f, x), h.restore(), fn(e, d, i)) : (cn(f, x), fn(e, d, i)), (_ || v || H) && h.restore();
-    }
-    function fn(e, i, o) {
-      o > 0 && (i instanceof Map ? i.forEach((u, f) => {
-        h.strokeStyle = an = f, h.stroke(u);
-      }) : i != null && e && h.stroke(i));
-    }
-    function cn(e, i) {
-      i instanceof Map ? i.forEach((o, u) => {
-        h.fillStyle = wl = u, h.fill(o);
-      }) : i != null && e && h.fill(i);
-    }
-    function ei(e, i, o, u, f, d, x, b, _, v) {
-      let T = x % 2 / 2;
-      P == 1 && h.translate(T, T), jo(b, x, _, v, b), h.beginPath();
-      let H, et, B, N, U = f + (u == 0 || u == 3 ? -d : d);
-      o == 0 ? (et = f, N = U) : (H = f, B = U);
-      for (let k = 0; e.length > k; k++) i[k] != null && (o == 0 ? H = B = e[k] : et = N = e[k], h.moveTo(H, et), h.lineTo(B, N));
-      h.stroke(), P == 1 && h.translate(-T, -T);
-    }
-    function ur(e) {
-      let i = true;
-      return j.forEach((o, u) => {
-        if (!o.show) return;
-        let f = z[o.scale];
-        if (f.min == null) return void (o._show && (i = false, o._show = false, bl(false)));
-        o._show || (i = false, o._show = true, bl(false));
-        let d = o.side, x = d % 2, { min: b, max: _ } = f, [v, T] = (function(k, L, ot, Mt) {
-          let mt, rt = j[k];
-          if (Mt > 0) {
-            let Lt = rt._space = rt.space(n, k, L, ot, Mt);
-            mt = or(L, ot, rt._incrs = rt.incrs(n, k, L, ot, Mt, Lt), Mt, Lt);
-          } else mt = [0, 0];
-          return rt._found = mt;
-        })(u, b, _, x == 0 ? X : D);
-        if (T == 0) return;
-        let H = o._splits = o.splits(n, u, b, _, v, T, f.distr == 2), et = f.distr == 2 ? H.map((k) => xe[k]) : H, B = f.distr == 2 ? xe[H[1]] - xe[H[0]] : v, N = o._values = o.values(n, o.filter(n, et, u, T, B), u, T, B);
-        o._rotate = d == 2 ? o.rotate(n, N, u, T) : 0;
-        let U = o._size;
-        o._size = se(o.size(n, N, u, e)), U != null && o._size != U && (i = false);
-      }), i;
-    }
-    function ar(e) {
-      let i = true;
-      return Oo.forEach((o, u) => {
-        let f = o(n, u, Je, e);
-        f != Ce[u] && (i = false), Ce[u] = f;
-      }), i;
-    }
-    function bl(e) {
-      M.forEach((i, o) => {
-        o > 0 && (i._paths = null, e && (r == 1 ? (i.min = null, i.max = null) : i.facets.forEach((u) => {
-          u.min = null, u.max = null;
-        })));
-      });
-    }
-    let li, ni, _l, vl, Xo, qo, kl, yl, Jo, Zo, dt, bt, hn = false, ii = false, Il = [];
-    function fr() {
-      ii = false;
-      for (let e = 0; Il.length > e; e++) Ht(...Il[e]);
-      Il.length = 0;
-    }
-    function Ml() {
-      hn || (ys(Qo), hn = true);
-    }
-    function Qo() {
-      if (jn && ((function() {
-        for (let u in z) {
-          let f = z[u];
-          I[u] == null && (f.min == null || I[E] != null && f.auto(n, Gl)) && (I[u] = Vo);
-        }
-        for (let u in z) {
-          let f = z[u];
-          I[u] == null && f.from != null && I[f.from] != null && (I[u] = Vo);
-        }
-        I[E] != null && bl(true);
-        let e = {};
-        for (let u in I) {
-          let f = I[u];
-          if (f != null) {
-            let d = e[u] = ol(z[u], _s);
-            if (f.min != null) Tt(d, f);
-            else if (u != E || r == 2) if (Gt == 0 && d.from == null) {
-              let x = d.range(n, null, null, u);
-              d.min = x[0], d.max = x[1];
-            } else d.min = ut, d.max = -ut;
-          }
-        }
-        if (Gt > 0) {
-          M.forEach((u, f) => {
-            if (r == 1) {
-              let d = u.scale, x = I[d];
-              if (x == null) return;
-              let b = e[d];
-              if (f == 0) {
-                let _ = b.range(n, b.min, b.max, d);
-                b.min = _[0], b.max = _[1], At = de(b.min, l[0]), Wt = de(b.max, l[0]), Wt - At > 1 && (b.min > l[0][At] && At++, l[0][Wt] > b.max && Wt--), u.min = xe[At], u.max = xe[Wt];
-              } else u.show && u.auto && Qn(b, x, u, l[f], u.sorted);
-              u.idxs[0] = At, u.idxs[1] = Wt;
-            } else if (f > 0 && u.show && u.auto) {
-              let [d, x] = u.facets, b = d.scale, _ = x.scale, [v, T] = l[f], H = e[b], et = e[_];
-              H != null && Qn(H, I[b], d, v, d.sorted), et != null && Qn(et, I[_], x, T, x.sorted), u.min = x.min, u.max = x.max;
-            }
-          });
-          for (let u in e) {
-            let f = e[u], d = I[u];
-            if (f.from == null && (d == null || d.min == null)) {
-              let x = f.range(n, f.min == ut ? null : f.min, f.max == -ut ? null : f.max, u);
-              f.min = x[0], f.max = x[1];
-            }
-          }
-        }
-        for (let u in e) {
-          let f = e[u];
-          if (f.from != null) {
-            let d = e[f.from];
-            if (d.min == null) f.min = f.max = null;
-            else {
-              let x = f.range(n, d.min, d.max, u);
-              f.min = x[0], f.max = x[1];
-            }
-          }
-        }
-        let i = {}, o = false;
-        for (let u in e) {
-          let f = e[u], d = z[u];
-          if (d.min != f.min || d.max != f.max) {
-            d.min = f.min, d.max = f.max;
-            let x = d.distr;
-            d._min = x == 3 ? ke(d.min) : x == 4 ? En(d.min, d.asinh) : x == 100 ? d.fwd(d.min) : d.min, d._max = x == 3 ? ke(d.max) : x == 4 ? En(d.max, d.asinh) : x == 100 ? d.fwd(d.max) : d.max, i[u] = o = true;
-          }
-        }
-        if (o) {
-          M.forEach((u, f) => {
-            r == 2 ? f > 0 && i.y && (u._paths = null) : i[u.scale] && (u._paths = null);
-          });
-          for (let u in i) dl = true, Ht("setScale", u);
-          _t && Y.left >= 0 && (Xe = ae = true);
-        }
-        for (let u in I) I[u] = null;
-      })(), jn = false), dl && ((function() {
-        let e = false, i = 0;
-        for (; !e; ) {
-          i++;
-          let o = ur(i), u = ar(i);
-          e = i == rr || o && u, e || (Go(n.width, n.height), sn = true);
-        }
-      })(), dl = false), sn) {
-        if (ht(A, tl, ct), ht(A, Pl, Rt), ht(A, zl, X), ht(A, Dl, D), ht(S, tl, ct), ht(S, Pl, Rt), ht(S, zl, X), ht(S, Dl, D), ht(y, zl, Me), ht(y, Dl, Ve), w.width = Dt(Me * it), w.height = Dt(Ve * it), j.forEach(({ _el: e, _show: i, _size: o, _pos: u, side: f }) => {
-          if (e != null) if (i) {
-            let d = f % 2 == 1;
-            ht(e, d ? "left" : "top", u - (f === 3 || f === 0 ? o : 0)), ht(e, d ? "width" : "height", o), ht(e, d ? "top" : "left", d ? Rt : ct), ht(e, d ? "height" : "width", d ? D : X), vn(e, Ie);
-          } else Jt(e, Ie);
-        }), an = wl = Vn = $n = Kn = Xn = qn = Jn = Bn = null, Xt = 1, Nl(true), ct != Be || Rt != Te || X != $e || D != me) {
-          bl(false);
-          let e = X / $e, i = D / me;
-          if (_t && !Xe && Y.left >= 0) {
-            Y.left *= e, Y.top *= i, _l && we(_l, Dt(Y.left), 0, X, D), vl && we(vl, 0, Dt(Y.top), X, D);
-            for (let o = 0; fe.length > o; o++) {
-              let u = fe[o];
-              u != null && (gl[o] *= e, xl[o] *= i, we(u, se(gl[o]), se(xl[o]), X, D));
-            }
-          }
-          if (pt.show && !rn && pt.left >= 0 && pt.width > 0) {
-            pt.left *= e, pt.width *= e, pt.top *= i, pt.height *= i;
-            for (let o in ui) ht(Tl, o, pt[o]);
-          }
-          Be = ct, Te = Rt, $e = X, me = D;
-        }
-        Ht("setSize"), sn = false;
-      }
-      Me > 0 && Ve > 0 && (h.clearRect(0, 0, w.width, w.height), Ht("drawClear"), K.forEach((e) => e()), Ht("draw")), pt.show && rn && (dn(pt), rn = false), _t && Xe && (Qe(null, true, false), Xe = false), R.show && R.live && ae && (si(), ae = false), g || (g = true, n.status = 1, Ht("ready")), Gl = false, hn = false;
-    }
-    function oi(e, i) {
-      let o = z[e];
-      if (o.from == null) {
-        if (Gt == 0) {
-          let u = o.range(n, i.min, i.max, e);
-          i.min = u[0], i.max = u[1];
-        }
-        if (i.min > i.max) {
-          let u = i.min;
-          i.min = i.max, i.max = u;
-        }
-        if (Gt > 1 && i.min != null && i.max != null && 1e-16 > i.max - i.min) return;
-        e == E && o.distr == 2 && Gt > 0 && (i.min = de(i.min, l[0]), i.max = de(i.max, l[0]), i.min == i.max && i.max++), I[e] = i, jn = true, Ml();
-      }
-    }
-    n.batch = function(e, i = false) {
-      hn = true, ii = i, e(n), Qo(), i && Il.length > 0 && queueMicrotask(fr);
-    }, n.redraw = (e, i) => {
-      dl = i || false, e !== false ? He(E, W.min, W.max) : Ml();
-    }, n.setScale = oi;
-    let Ye = false;
-    const It = Y.drag;
-    let Ct = It.x, Yt = It.y;
-    _t && (Y.x && (li = oe("u-cursor-x", S)), Y.y && (ni = oe("u-cursor-y", S)), W.ori == 0 ? (_l = li, vl = ni) : (_l = ni, vl = li), dt = Y.left, bt = Y.top);
-    const pt = n.select = Tt({ show: true, over: true, left: 0, width: 0, top: 0, height: 0 }, t.select), Tl = pt.show ? oe("u-select", pt.over ? S : A) : null;
-    function dn(e, i) {
-      if (pt.show) {
-        for (let o in e) pt[o] = e[o], o in ui && ht(Tl, o, e[o]);
-        i !== false && Ht("setSelect");
-      }
-    }
-    function He(e, i, o) {
-      oi(e, { min: i, max: o });
-    }
-    function _e(e, i, o, u) {
-      i.focus != null && (function(f) {
-        if (f != Ze) {
-          let d = f == null, x = be.alpha != 1;
-          M.forEach((b, _) => {
-            if (r == 1 || _ > 0) {
-              let v = d || _ == 0 || _ == f;
-              b._focus = d ? null : v, x && (function(T, H) {
-                M[T].alpha = H, _t && fe[T] != null && (fe[T].style.opacity = H), wt && le[T] && (le[T].style.opacity = H);
-              })(_, v ? 1 : be.alpha);
-            }
-          }), Ze = f, x && Ml();
-        }
-      })(e), i.show != null && M.forEach((f, d) => {
-        0 >= d || e != d && e != null || (f.show = i.show, (function(x) {
-          if (M[x].show) wt && vn(le[x], Ie);
-          else if (wt && Jt(le[x], Ie), _t) {
-            let b = ml ? fe[0] : fe[x];
-            b != null && we(b, -10, -10, X, D);
-          }
-        })(d), r == 2 ? (He(f.facets[0].scale, null, null), He(f.facets[1].scale, null, null)) : He(f.scale, null, null), Ml());
-      }), o !== false && Ht("setSeries", e, i), u && jl("setSeries", n, e, i);
-    }
-    let Se, Fe, Ze;
-    n.setSelect = dn, n.setSeries = _e, n.addBand = function(e, i) {
-      e.fill = tt(e.fill || null), e.dir = lt(e.dir, -1), C.splice(i = i ?? C.length, 0, e);
-    }, n.setBand = function(e, i) {
-      Tt(C[e], i);
-    }, n.delBand = function(e) {
-      e == null ? C.length = 0 : C.splice(e, 1);
-    };
-    const Sl = { focus: true };
-    function ve(e, i, o) {
-      let u = z[i];
-      o && (e = e / it - (u.ori == 1 ? Rt : ct));
-      let f = X;
-      u.ori == 1 && (f = D, e = f - e), u.dir == -1 && (e = f - e);
-      let d = u._min, x = d + e / f * (u._max - d), b = u.distr;
-      return b == 3 ? nl(10, x) : b == 4 ? ((_, v = 1) => Zt.sinh(_) * v)(x, u.asinh) : b == 100 ? u.bwd(x) : x;
-    }
-    function ts(e, i) {
-      ht(Tl, tl, pt.left = e), ht(Tl, zl, pt.width = i);
-    }
-    function es(e, i) {
-      ht(Tl, Pl, pt.top = e), ht(Tl, Dl, pt.height = i);
-    }
-    wt && pl && $t(xi, te, (e) => {
-      Y._lock || (qe(e), Ze != null && _e(null, Sl, true, St.setSeries));
-    }), n.valToIdx = (e) => de(e, l[0]), n.posToIdx = function(e, i) {
-      return de(ve(e, E, i), l[0], At, Wt);
-    }, n.posToVal = ve, n.valToPos = (e, i, o) => z[i].ori == 0 ? c(e, z[i], o ? ge : X, o ? ue : 0) : a(e, z[i], o ? Ke : D, o ? Kt : 0), n.setCursor = (e, i, o) => {
-      dt = e.left, bt = e.top, Qe(null, i, o);
-    };
-    let Ll = W.ori == 0 ? ts : es, Ol = W.ori == 1 ? ts : es;
-    function si(e, i) {
-      if (e != null && (e.idxs ? e.idxs.forEach((o, u) => {
-        J[u] = o;
-      }) : /* @__PURE__ */ ((o) => o === void 0)(e.idx) || J.fill(e.idx), R.idx = J[0]), wt && R.live) {
-        for (let o = 0; M.length > o; o++) (o > 0 || r == 1 && !re) && cr(o, J[o]);
-        (function() {
-          if (wt && R.live) for (let o = r == 2 ? 1 : 0; M.length > o; o++) {
-            if (o == 0 && re) continue;
-            let u = R.values[o], f = 0;
-            for (let d in u) Pe[o][f++].firstChild.nodeValue = u[d];
-          }
-        })();
-      }
-      ae = false, i !== false && Ht("setLegend");
-    }
-    function cr(e, i) {
-      let o, u = M[e], f = e == 0 && F == 2 ? xe : l[e];
-      re ? o = u.values(n, e, i) ?? Ae : (o = u.value(n, i == null ? null : f[i], e, i), o = o == null ? Ae : { _: o }), R.values[e] = o;
-    }
-    function Qe(e, i, o) {
-      let u;
-      Jo = dt, Zo = bt, [dt, bt] = Y.move(n, dt, bt), Y.left = dt, Y.top = bt, _t && (_l && we(_l, Dt(dt), 0, X, D), vl && we(vl, 0, Dt(bt), X, D)), Se = ut, Fe = null;
-      let f = W.ori == 0 ? X : D, d = W.ori == 1 ? X : D;
-      if (0 > dt || Gt == 0 || At > Wt) {
-        u = Y.idx = null;
-        for (let x = 0; M.length > x; x++) {
-          let b = fe[x];
-          b != null && we(b, -10, -10, X, D);
-        }
-        pl && _e(null, Sl, true, e == null && St.setSeries), R.live && (J.fill(u), ae = true);
-      } else {
-        let x, b, _;
-        r == 1 && (x = W.ori == 0 ? dt : bt, b = ve(x, E), u = Y.idx = de(b, l[0], At, Wt), _ = O(l[0][u], W, f, 0));
-        let v = -10, T = -10, H = 0, et = 0, B = true, N = "", U = "";
-        for (let k = r == 2 ? 1 : 0; M.length > k; k++) {
-          let L = M[k], ot = J[k], Mt = ot == null ? null : r == 1 ? l[k][ot] : l[k][1][ot], mt = Y.dataIdx(n, k, u, b), rt = mt == null ? null : r == 1 ? l[k][mt] : l[k][1][mt];
-          if (ae = ae || rt != Mt || mt != ot, J[k] = mt, k > 0 && L.show) {
-            let Lt = mt == null ? -10 : mt == u ? _ : O(r == 1 ? l[0][mt] : l[k][0][mt], W, f, 0), jt = rt == null ? -10 : nt(rt, r == 1 ? z[L.scale] : z[L.facets[1].scale], d, 0);
-            if (pl && rt != null) {
-              let Ut = W.ori == 1 ? dt : bt, vt = zt(be.dist(n, k, mt, jt, Ut));
-              if (Se > vt) {
-                let ne = be.bias;
-                if (ne != 0) {
-                  let Et = ve(Ut, L.scale), gt = 0 > Et ? -1 : 1;
-                  gt != (0 > rt ? -1 : 1) || (gt == 1 ? ne == 1 ? Et > rt : rt > Et : ne == 1 ? rt > Et : Et > rt) || (Se = vt, Fe = k);
-                } else Se = vt, Fe = k;
-              }
-            }
-            if (ae || ml) {
-              let Ut, vt;
-              W.ori == 0 ? (Ut = Lt, vt = jt) : (Ut = jt, vt = Lt);
-              let ne, Et, gt, Vt, qt, ce, Ee = true, Ge = Nt.bbox;
-              if (Ge != null) {
-                Ee = false;
-                let ie = Ge(n, k);
-                gt = ie.left, Vt = ie.top, ne = ie.width, Et = ie.height;
-              } else gt = Ut, Vt = vt, ne = Et = Nt.size(n, k);
-              if (ce = Nt.fill(n, k), qt = Nt.stroke(n, k), ml) k != Fe || Se > be.prox || (v = gt, T = Vt, H = ne, et = Et, B = Ee, N = ce, U = qt);
-              else {
-                let ie = fe[k];
-                ie != null && (gl[k] = gt, xl[k] = Vt, Mi(ie, ne, Et, Ee), ki(ie, ce, qt), we(ie, se(gt), se(Vt), X, D));
-              }
-            }
-          }
-        }
-        if (ml) {
-          let k = be.prox;
-          if (ae || (Ze == null ? k >= Se : Se > k || Fe != Ze)) {
-            let L = fe[0];
-            L != null && (gl[0] = v, xl[0] = T, Mi(L, H, et, B), ki(L, N, U), we(L, se(v), se(T), X, D));
-          }
-        }
-      }
-      if (pt.show && Ye) if (e != null) {
-        let [x, b] = St.scales, [_, v] = St.match, [T, H] = e.cursor.sync.scales, et = e.cursor.drag;
-        if (Ct = et._x, Yt = et._y, Ct || Yt) {
-          let B, N, U, k, L, { left: ot, top: Mt, width: mt, height: rt } = e.select, Lt = e.scales[T].ori, jt = e.posToVal, Ut = x != null && _(x, T), vt = b != null && v(b, H);
-          Ut && Ct ? (Lt == 0 ? (B = ot, N = mt) : (B = Mt, N = rt), U = z[x], k = O(jt(B, T), U, f, 0), L = O(jt(B + N, T), U, f, 0), Ll(pe(k, L), zt(L - k))) : Ll(0, f), vt && Yt ? (Lt == 1 ? (B = ot, N = mt) : (B = Mt, N = rt), U = z[b], k = nt(jt(B, H), U, d, 0), L = nt(jt(B + N, H), U, d, 0), Ol(pe(k, L), zt(L - k))) : Ol(0, d);
-        } else ai();
-      } else {
-        let x = zt(Jo - Xo), b = zt(Zo - qo);
-        if (W.ori == 1) {
-          let H = x;
-          x = b, b = H;
-        }
-        Ct = It.x && x >= It.dist, Yt = It.y && b >= It.dist;
-        let _, v, T = It.uni;
-        T != null ? Ct && Yt && (Ct = x >= T, Yt = b >= T, Ct || Yt || (b > x ? Yt = true : Ct = true)) : It.x && It.y && (Ct || Yt) && (Ct = Yt = true), Ct && (W.ori == 0 ? (_ = kl, v = dt) : (_ = yl, v = bt), Ll(pe(_, v), zt(v - _)), Yt || Ol(0, d)), Yt && (W.ori == 1 ? (_ = kl, v = dt) : (_ = yl, v = bt), Ol(pe(_, v), zt(v - _)), Ct || Ll(0, f)), Ct || Yt || (Ll(0, 0), Ol(0, 0));
-      }
-      if (It._x = Ct, It._y = Yt, e == null) {
-        if (o) {
-          if (hs != null) {
-            let [x, b] = St.scales;
-            St.values[0] = x != null ? ve(W.ori == 0 ? dt : bt, x) : null, St.values[1] = b != null ? ve(W.ori == 1 ? dt : bt, b) : null;
-          }
-          jl(xn, n, dt, bt, X, D, u);
-        }
-        if (pl) {
-          let x = o && St.setSeries, b = be.prox;
-          Ze == null ? Se > b || _e(Fe, Sl, true, x) : Se > b ? _e(null, Sl, true, x) : Fe != Ze && _e(Fe, Sl, true, x);
-        }
-      }
-      ae && (R.idx = u, si()), i !== false && Ht("setCursor");
-    }
-    n.setLegend = si;
-    let Re = null;
-    function Nl(e = false) {
-      e ? Re = null : (Re = S.getBoundingClientRect(), Ht("syncRect", Re));
-    }
-    function ls(e, i, o, u, f, d) {
-      Y._lock || Ye && e != null && e.movementX == 0 && e.movementY == 0 || (ri(e, i, o, u, f, d, 0, false, e != null), e != null ? Qe(null, true, true) : Qe(i, true, false));
-    }
-    function ri(e, i, o, u, f, d, x, b, _) {
-      if (Re == null && Nl(false), qe(e), e != null) o = e.clientX - Re.left, u = e.clientY - Re.top;
-      else {
-        if (0 > o || 0 > u) return dt = -10, void (bt = -10);
-        let [v, T] = St.scales, H = i.cursor.sync, [et, B] = H.values, [N, U] = H.scales, [k, L] = St.match, ot = i.axes[0].side % 2 == 1, Mt = W.ori == 0 ? X : D, mt = W.ori == 1 ? X : D, rt = ot ? d : f, Lt = ot ? f : d, jt = ot ? u : o, Ut = ot ? o : u;
-        if (o = N != null ? k(v, N) ? p(et, z[v], Mt, 0) : -10 : Mt * (jt / rt), u = U != null ? L(T, U) ? p(B, z[T], mt, 0) : -10 : mt * (Ut / Lt), W.ori == 1) {
-          let vt = o;
-          o = u, u = vt;
-        }
-      }
-      !_ || i != null && i.cursor.event.type != xn || (o > 1 && X - 1 > o || (o = Ne(o, X)), u > 1 && D - 1 > u || (u = Ne(u, D))), b ? (Xo = o, qo = u, [kl, yl] = Y.move(n, o, u)) : (dt = o, bt = u);
-    }
-    Object.defineProperty(n, "rect", { get: () => (Re == null && Nl(false), Re) });
-    const ui = { width: 0, height: 0, left: 0, top: 0 };
-    function ai() {
-      dn(ui, false);
-    }
-    let ns, is, os, ss;
-    function rs(e, i, o, u, f, d) {
-      Ye = true, Ct = Yt = It._x = It._y = false, ri(e, i, o, u, f, d, 0, true, false), e != null && ($t(wn, _n, us, false), jl(mi, n, kl, yl, X, D, null));
-      let { left: x, top: b, width: _, height: v } = pt;
-      ns = x, is = b, os = _, ss = v;
-    }
-    function us(e, i, o, u, f, d) {
-      Ye = It._x = It._y = false, ri(e, i, o, u, f, d, 0, false, true);
-      let { left: x, top: b, width: _, height: v } = pt, T = _ > 0 || v > 0, H = ns != x || is != b || os != _ || ss != v;
-      if (T && H && dn(pt), It.setScale && T && H) {
-        let et = x, B = _, N = b, U = v;
-        if (W.ori == 1 && (et = b, B = v, N = x, U = _), Ct && He(E, ve(et, E), ve(et + B, E)), Yt) for (let k in z) {
-          let L = z[k];
-          k != E && L.from == null && L.min != ut && He(k, ve(N + U, k), ve(N, k));
-        }
-        ai();
-      } else Y.lock && (Y._lock = !Y._lock, Qe(i, true, e != null));
-      e != null && (hl(wn, _n), jl(wn, n, dt, bt, X, D, null));
-    }
-    function as(e) {
-      Y._lock || (qe(e), Zn(), ai(), e != null && jl(wi, n, dt, bt, X, D, null));
-    }
-    function fs() {
-      j.forEach(sr), Un(n.width, n.height, true);
-    }
-    Le(Ul, ll, fs);
-    const El = {};
-    El.mousedown = rs, El.mousemove = ls, El.mouseup = us, El.dblclick = as, El.setSeries = (e, i, o, u) => {
-      (o = (0, St.match[2])(n, i, o)) != -1 && _e(o, u, true, false);
-    }, _t && ($t(mi, S, rs), $t(xn, S, ls), $t(gi, S, (e) => {
-      qe(e), Nl(false);
-    }), $t(xi, S, function(e) {
-      if (Y._lock) return;
-      qe(e);
-      let i = Ye;
-      if (Ye) {
-        let o, u, f = true, d = true, x = 10;
-        W.ori == 0 ? (o = Ct, u = Yt) : (o = Yt, u = Ct), o && u && (f = x >= dt || dt >= X - x, d = x >= bt || bt >= D - x), o && f && (dt = kl > dt ? 0 : X), u && d && (bt = yl > bt ? 0 : D), Qe(null, true, true), Ye = false;
-      }
-      dt = -10, bt = -10, J.fill(null), Qe(null, true, true), i && (Ye = i);
-    }), $t(wi, S, as), On.add(n), n.syncRect = Nl);
-    const pn = n.hooks = t.hooks || {};
-    function Ht(e, i, o) {
-      ii ? Il.push([e, i, o]) : e in pn && pn[e].forEach((u) => {
-        u.call(null, n, i, o);
-      });
-    }
-    (t.plugins || []).forEach((e) => {
-      for (let i in e.hooks) pn[i] = (pn[i] || []).concat(e.hooks[i]);
-    });
-    const cs = (e, i, o) => o, St = Tt({ key: null, setSeries: false, filters: { pub: Fi, sub: Fi }, scales: [E, M[1] ? M[1].scale : null], match: [Ri, Ri, cs], values: [null, null] }, Y.sync);
-    St.match.length == 2 && St.match.push(cs), Y.sync = St;
-    const hs = St.key, fi = vo(hs);
-    function jl(e, i, o, u, f, d, x) {
-      St.filters.pub(e, i, o, u, f, d, x) && fi.pub(e, i, o, u, f, d, x);
-    }
-    function ci() {
-      Ht("init", t, l), No(l || t.data, false), I[E] ? oi(E, I[E]) : Zn(), rn = pt.show && (pt.width > 0 || pt.height > 0), Xe = ae = true, Un(t.width, t.height);
-    }
-    return fi.sub(n), n.pub = function(e, i, o, u, f, d, x) {
-      St.filters.sub(e, i, o, u, f, d, x) && El[e](null, i, o, u, f, d, x);
-    }, n.destroy = function() {
-      fi.unsub(n), On.delete(n), We.clear(), yn(Ul, ll, fs), m.remove(), te == null || te.remove(), Ht("destroy");
-    }, M.forEach(Lo), j.forEach(function(e, i) {
-      if (e._show = e.show, e.show) {
-        let o = z[e.scale];
-        o == null && (e.scale = e.side % 2 ? M[1].scale : E, o = z[e.scale]);
-        let u = o.time;
-        e.size = tt(e.size), e.space = tt(e.space), e.rotate = tt(e.rotate), De(e.incrs) && e.incrs.forEach((d) => {
-          !ze.has(d) && ze.set(d, Ii(d));
-        }), e.incrs = tt(e.incrs || (o.distr == 2 ? Ps : u ? G == 1 ? As : Ys : je)), e.splits = tt(e.splits || (u && o.distr == 1 ? Pt : o.distr == 3 ? Fn : o.distr == 4 ? Os : Ls)), e.stroke = tt(e.stroke), e.grid.stroke = tt(e.grid.stroke), e.ticks.stroke = tt(e.ticks.stroke), e.border.stroke = tt(e.border.stroke);
-        let f = e.values;
-        e.values = De(f) && !De(f[0]) ? tt(f) : u ? De(f) ? lo(Q, eo(f, xt)) : Oi(f) ? (function(d, x) {
-          let b = Pn(x);
-          return (_, v) => v.map((T) => b(d(T)));
-        })(Q, f) : f || ft : f || Is, e.filter = tt(e.filter || (3 > o.distr || o.log != 10 ? o.distr == 3 && o.log == 2 ? Vs : Hi : Us)), e.font = Ro(e.font), e.labelFont = Ro(e.labelFont), e._size = e.size(n, null, i, 0), e._space = e._rotate = e._incrs = e._found = e._splits = e._values = null, e._size > 0 && (Je[i] = true, e._el = oe("u-axis", y));
-      }
-    }), s ? s instanceof HTMLElement ? (s.appendChild(m), ci()) : s(n, ci) : ci(), n;
+    ctx.restore();
   }
-  Ot.assign = Tt, Ot.fmtNum = Sn, Ot.rangeNum = Kl, Ot.rangeLog = $l, Ot.rangeAsinh = Mn, Ot.orient = Ue, Ot.pxRatio = it, Ot.join = function(t, l) {
-    if ((function(a) {
-      let p = a[0][0], g = p.length;
-      for (let m = 1; a.length > m; m++) {
-        let w = a[m][0];
-        if (w.length != g) return false;
-        if (w != p) {
-          for (let h = 0; g > h; h++) if (w[h] != p[h]) return false;
-        }
-      }
-      return true;
-    })(t)) {
-      let a = t[0].slice();
-      for (let p = 1; t.length > p; p++) a.push(...t[p].slice(1));
-      return (function(p, g = 100) {
-        const m = p.length;
-        if (1 >= m) return true;
-        let w = 0, h = m - 1;
-        for (; h >= w && p[w] == null; ) w++;
-        for (; h >= w && p[h] == null; ) h--;
-        if (w >= h) return true;
-        const y = Bt(1, Qt((h - w + 1) / g));
-        for (let A = p[w], S = w + y; h >= S; S += y) {
-          const P = p[S];
-          if (P != null) {
-            if (A >= P) return false;
-            A = P;
-          }
-        }
-        return true;
-      })(a[0]) || (a = (function(p) {
-        let g = p[0], m = g.length, w = Array(m);
-        for (let y = 0; w.length > y; y++) w[y] = y;
-        w.sort((y, A) => g[y] - g[A]);
-        let h = [];
-        for (let y = 0; p.length > y; y++) {
-          let A = p[y], S = Array(m);
-          for (let P = 0; m > P; P++) S[P] = A[w[P]];
-          h.push(S);
-        }
-        return h;
-      })(a)), a;
+  _drawCrosshair(ctx) {
+    if (!this._showCur) return;
+    const { left: cL, top: cT, idx } = this.cursor, { left, top, width, height } = this.bbox, dpr = this.dpr, xs = this.data?.[0];
+    if (cL < 0 || cL > this._cssBbox.width) return;
+    const xPx = idx != null && fin(xs?.[idx]) ? this.valToPos(xs[idx], "x", true) : left + cL * dpr;
+    if (!fin(xPx) || xPx < left - 1 || xPx > left + width + 1) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, width, height);
+    ctx.clip();
+    ctx.lineWidth = Math.max(1, Math.round(dpr));
+    ctx.setLineDash?.([4 * dpr, 3 * dpr]);
+    ctx.strokeStyle = "rgba(226,232,240,.48)";
+    seg(ctx, Math.floor(xPx) + 0.5, top, Math.floor(xPx) + 0.5, top + height);
+    if (cT >= 0 && cT <= this._cssBbox.height) {
+      ctx.strokeStyle = "rgba(226,232,240,.22)";
+      seg(ctx, left, Math.floor(top + cT * dpr) + 0.5, left + width, Math.floor(top + cT * dpr) + 0.5);
     }
-    let s = /* @__PURE__ */ new Set();
-    for (let a = 0; t.length > a; a++) {
-      let p = t[a][0], g = p.length;
-      for (let m = 0; g > m; m++) s.add(p[m]);
-    }
-    let n = [Array.from(s).sort((a, p) => a - p)], r = n[0].length, c = /* @__PURE__ */ new Map();
-    for (let a = 0; r > a; a++) c.set(n[0][a], a);
-    for (let a = 0; t.length > a; a++) {
-      let p = t[a], g = p[0];
-      for (let m = 1; p.length > m; m++) {
-        let w = p[m], h = Array(r).fill(void 0), y = l ? l[a][m] : 1, A = [];
-        for (let S = 0; w.length > S; S++) {
-          let P = w[S], V = c.get(g[S]);
-          P === null ? y != 0 && (h[V] = P, y == 2 && A.push(V)) : h[V] = P;
-        }
-        ks(h, A, r), n.push(h);
+    if (idx != null && idx < (xs?.length || 0)) {
+      ctx.setLineDash?.([]);
+      const r = Math.max(2.5, this._ptSz * 0.65 * dpr);
+      ctx.strokeStyle = "#111419";
+      for (let si = 1; si < this.series.length; si++) {
+        const s = this.series[si], v = this.data?.[si]?.[idx];
+        if (!s.show || v == null || !fin(v)) continue;
+        const py = this.valToPos(v, s.scale, true);
+        if (!fin(py) || py < top - r || py > top + height + r) continue;
+        ctx.fillStyle = s.stroke;
+        dot(ctx, xPx, py, r);
+        ctx.fill();
+        ctx.stroke();
       }
     }
-    return n;
-  }, Ot.fmtDate = Pn, Ot.tzDate = function(t, l) {
-    let s;
-    return l == "UTC" || l == "Etc/UTC" ? s = new Date(+t + 6e4 * t.getTimezoneOffset()) : l == zs ? s = t : (s = new Date(t.toLocaleString("en-US", { timeZone: l })), s.setMilliseconds(t.getMilliseconds())), s;
-  }, Ot.sync = vo;
-  {
-    Ot.addGap = function(l, s, n) {
-      let r = l[l.length - 1];
-      r && r[0] == s ? r[1] = n : l.push([s, n]);
-    }, Ot.clipGaps = en;
-    let t = Ot.paths = { points: zo };
-    t.linear = Po, t.stepped = function(l) {
-      const s = lt(l.align, 1), n = lt(l.ascDesc, false), r = lt(l.alignGaps, 0), c = lt(l.extend, false);
-      return (a, p, g, m) => Ue(a, p, (w, h, y, A, S, P, V, G, M, j, z) => {
-        [g, m] = Bl(y, g, m);
-        let C = w.pxRound, { left: E, width: $ } = a.bbox, K = (J) => C(P(J, A, j, G)), q = (J) => C(V(J, S, z, M)), Z = A.ori == 0 ? rl : ul;
-        const W = { stroke: new Path2D(), fill: null, clip: null, band: null, gaps: null, flags: 1 }, F = W.stroke, O = A.dir * (A.ori == 0 ? 1 : -1);
-        let nt = q(y[O == 1 ? g : m]), I = K(h[O == 1 ? g : m]), Q = I, xt = I;
-        c && s == -1 && (xt = E, Z(F, xt, nt)), Z(F, I, nt);
-        for (let J = O == 1 ? g : m; J >= g && m >= J; J += O) {
-          let R = y[J];
-          if (R == null) continue;
-          let Y = K(h[J]), wt = q(R);
-          s == 1 ? Z(F, Y, nt) : Z(F, Q, wt), Z(F, Y, wt), nt = wt, Q = Y;
-        }
-        let Pt = Q;
-        c && s == 1 && (Pt = E + $, Z(F, Pt, nt));
-        let [ft, Ft] = Gn(a, p);
-        if (w.fill != null || ft != 0) {
-          let J = W.fill = new Path2D(F), R = q(w.fillTo(a, p, w.min, w.max, ft));
-          Z(J, Pt, R), Z(J, xt, R);
-        }
-        if (!w.spanGaps) {
-          let J = [];
-          J.push(...In(h, y, g, m, O, K, r));
-          let R = w.width * it / 2, Y = n || s == 1 ? R : -R, wt = n || s == -1 ? -R : R;
-          J.forEach((_t) => {
-            _t[0] += Y, _t[1] += wt;
-          }), W.gaps = J = w.gaps(a, p, g, m, J), W.clip = en(J, A.ori, G, M, j, z);
-        }
-        return Ft != 0 && (W.band = Ft == 2 ? [ye(a, p, g, m, F, -1), ye(a, p, g, m, F, 1)] : ye(a, p, g, m, F, Ft)), W;
-      });
-    }, t.bars = function(l) {
-      const s = lt((l = l || Cl).size, [0.6, ut, 1]), n = l.align || 0, r = l.gap || 0;
-      let c = l.radius;
-      c = c == null ? [0, 0] : typeof c == "number" ? [c, 0] : c;
-      const a = tt(c), p = 1 - s[0], g = lt(s[1], ut), m = lt(s[2], 1), w = lt(l.disp, Cl), h = lt(l.each, () => {
-      }), { fill: y, stroke: A } = w;
-      return (S, P, V, G) => Ue(S, P, (M, j, z, C, E, $, K, q, Z, W, F) => {
-        let O, nt, I = M.pxRound, Q = n, xt = r * it, Pt = g * it, ft = m * it;
-        C.ori == 0 ? [O, nt] = a(S, P) : [nt, O] = a(S, P);
-        const Ft = C.dir * (C.ori == 0 ? 1 : -1);
-        let J, R, Y, wt = C.ori == 0 ? on : Ln, _t = C.ori == 0 ? h : (D, ct, Rt, Be, Te, $e, me) => {
-          h(D, ct, Rt, Te, Be, me, $e);
-        }, kt = lt(S.bands, Dn).find((D) => D.series[0] == P), te = M.fillTo(S, P, M.min, M.max, kt != null ? kt.dir : 0), al = I(K(te, E, F, Z)), ee = W, yt = I(M.width * it), le = false, Pe = null, re = null, Ae = null, fl = null;
-        y == null || yt != 0 && A == null || (le = true, Pe = y.values(S, P, V, G), re = /* @__PURE__ */ new Map(), new Set(Pe).forEach((D) => {
-          D != null && re.set(D, new Path2D());
-        }), yt > 0 && (Ae = A.values(S, P, V, G), fl = /* @__PURE__ */ new Map(), new Set(Ae).forEach((D) => {
-          D != null && fl.set(D, new Path2D());
-        })));
-        let { x0: cl, size: Fl } = w;
-        if (cl != null && Fl != null) {
-          Q = 1, j = cl.values(S, P, V, G), cl.unit == 2 && (j = j.map((ct) => S.posToVal(q + ct * W, C.key, true)));
-          let D = Fl.values(S, P, V, G);
-          R = Fl.unit == 2 ? D[0] * W : $(D[0], C, W, q) - $(0, C, W, q), ee = Ao(j, z, $, C, W, q, ee), Y = ee - R + xt;
-        } else ee = Ao(j, z, $, C, W, q, ee), Y = ee * p + xt, R = ee - Y;
-        1 > Y && (Y = 0), R / 2 > yt || (yt = 0), 5 > Y && (I = Yi);
-        let We = Y > 0;
-        R = I(zn(ee - Y - (We ? yt : 0), ft, Pt)), J = (Q == 0 ? R / 2 : Q == Ft ? 0 : R) - Q * Ft * ((Q == 0 ? xt / 2 : 0) + (We ? yt / 2 : 0));
-        const $t = { stroke: null, fill: null, clip: null, band: null, gaps: null, flags: 0 }, hl = le ? null : new Path2D();
-        let Me = null;
-        if (kt != null) Me = S.data[kt.series[1]];
-        else {
-          let { y0: D, y1: ct } = w;
-          D != null && ct != null && (z = ct.values(S, P, V, G), Me = D.values(S, P, V, G));
-        }
-        let Ve = O * R, X = nt * R;
-        for (let D = Ft == 1 ? V : G; D >= V && G >= D; D += Ft) {
-          let ct = z[D];
-          if (ct == null) continue;
-          if (Me != null) {
-            let Kt = Me[D] ?? 0;
-            if (ct - Kt == 0) continue;
-            al = K(Kt, E, F, Z);
-          }
-          let Rt = $(C.distr != 2 || w != null ? j[D] : D, C, W, q), Be = K(lt(ct, te), E, F, Z), Te = I(Rt - J), $e = I(Bt(Be, al)), me = I(pe(Be, al)), ue = $e - me;
-          if (ct != null) {
-            let Kt = 0 > ct ? X : Ve, ge = 0 > ct ? Ve : X;
-            le ? (yt > 0 && Ae[D] != null && wt(fl.get(Ae[D]), Te, me + Qt(yt / 2), R, Bt(0, ue - yt), Kt, ge), Pe[D] != null && wt(re.get(Pe[D]), Te, me + Qt(yt / 2), R, Bt(0, ue - yt), Kt, ge)) : wt(hl, Te, me + Qt(yt / 2), R, Bt(0, ue - yt), Kt, ge), _t(S, P, D, Te - yt / 2, me, R + yt, ue);
-          }
-        }
-        return yt > 0 ? $t.stroke = le ? fl : hl : le || ($t._fill = M.width == 0 ? M._fill : M._stroke ?? M._fill, $t.width = 0), $t.fill = le ? re : hl, $t;
-      });
-    }, t.spline = function(l) {
-      return (function(s, n) {
-        const r = lt(n == null ? void 0 : n.alignGaps, 0);
-        return (c, a, p, g) => Ue(c, a, (m, w, h, y, A, S, P, V, G, M, j) => {
-          [p, g] = Bl(h, p, g);
-          let z, C, E, $ = m.pxRound, K = (ft) => $(S(ft, y, M, V)), q = (ft) => $(P(ft, A, j, G));
-          y.ori == 0 ? (z = ln, E = rl, C = So) : (z = nn, E = ul, C = Eo);
-          const Z = y.dir * (y.ori == 0 ? 1 : -1);
-          let W = K(w[Z == 1 ? p : g]), F = W, O = [], nt = [];
-          for (let ft = Z == 1 ? p : g; ft >= p && g >= ft; ft += Z) if (h[ft] != null) {
-            let Ft = K(w[ft]);
-            O.push(F = Ft), nt.push(q(h[ft]));
-          }
-          const I = { stroke: s(O, nt, z, E, C, $), fill: null, clip: null, band: null, gaps: null, flags: 1 }, Q = I.stroke;
-          let [xt, Pt] = Gn(c, a);
-          if (m.fill != null || xt != 0) {
-            let ft = I.fill = new Path2D(Q), Ft = q(m.fillTo(c, a, m.min, m.max, xt));
-            E(ft, F, Ft), E(ft, W, Ft);
-          }
-          if (!m.spanGaps) {
-            let ft = [];
-            ft.push(...In(w, h, p, g, Z, K, r)), I.gaps = ft = m.gaps(c, a, p, g, ft), I.clip = en(ft, y.ori, V, G, M, j);
-          }
-          return Pt != 0 && (I.band = Pt == 2 ? [ye(c, a, p, g, Q, -1), ye(c, a, p, g, Q, 1)] : ye(c, a, p, g, Q, Pt)), I;
-        });
-      })(Zs, l);
-    };
+    ctx.restore();
   }
-  return Ot;
-})();
-var uplot_default = uPlot;
-
-// web/js/libs/tsgraph/src/vendor/uplot-css.js
-var UPLOT_CSS = `.uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing: border-box;}.uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}.u-title {text-align: center;font-size: 18px;font-weight: bold;}.u-wrap {position: relative;user-select: none;}.u-over, .u-under {position: absolute;}.u-under {overflow: hidden;}.uplot canvas {display: block;position: relative;width: 100%;height: 100%;}.u-axis {position: absolute;}.u-legend {font-size: 14px;margin: auto;text-align: center;}.u-inline {display: block;}.u-inline * {display: inline-block;}.u-inline tr {margin-right: 16px;}.u-legend th {font-weight: 600;}.u-legend th > * {vertical-align: middle;display: inline-block;}.u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}.u-inline.u-live th::after {content: ":";vertical-align: middle;}.u-inline:not(.u-live) .u-value {display: none;}.u-series > * {padding: 4px;}.u-series th {cursor: pointer;}.u-legend .u-off > * {opacity: 0.3;}.u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}.u-cursor-x, .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}.u-hz .u-cursor-x, .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}.u-hz .u-cursor-y, .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}.u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;background-clip: padding-box !important;}.u-axis.u-off, .u-select.u-off, .u-cursor-x.u-off, .u-cursor-y.u-off, .u-cursor-pt.u-off {display: none;}`;
+  destroy() {
+    this._ac.abort();
+    const s = this._syncKey && syncs.get(this._syncKey);
+    if (s) {
+      s.delete(this);
+      if (!s.size) syncs.delete(this._syncKey);
+    }
+    this.root?.remove?.();
+    this.root = this.canvas = this.ctx = null;
+  }
+};
 
 // web/js/libs/tsgraph/src/styles.js
 var TSGRAPH_STYLE_ID = "tsgraph-style";
-var refCount = 0;
-var TSGRAPH_CSS = `
-.tsg-root, .tsg-plot-area, .tsg-inspect-bar {
-  --tsg-bg: var(--bg, #111419);
-  --tsg-panel: var(--panel, #181c23);
-  --tsg-input: #1c1f24;
-  --tsg-fg: var(--fg, #e6edf3);
-  --tsg-dim: var(--dim, #8b949e);
-  --tsg-border: var(--border, #2b323d);
-  --tsg-accent: var(--green, #4fd07f);
-  --tsg-danger: var(--red, #f87171);
-}
-.tsg-root {
-  display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0;
-  overflow: hidden; background: var(--tsg-bg); color: var(--tsg-fg);
-  font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  position: relative;
-}
-@media (prefers-color-scheme: light) {
-  .tsg-root[data-theme="auto"] {
-    --tsg-bg: var(--bg, #f8fafc);
-    --tsg-panel: var(--panel, #ffffff);
-    --tsg-input: #ffffff;
-    --tsg-fg: var(--fg, #0f172a);
-    --tsg-dim: var(--dim, #64748b);
-    --tsg-border: var(--border, #cbd5e1);
-    --tsg-accent: var(--green, #16a34a);
-  }
-}
-.tsg-bar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  padding: 5px 8px; border-bottom: 1px solid var(--tsg-border);
-  background: var(--tsg-bg); flex: 0 0 auto; min-height: 32px;
-}
-.tsg-bar-slot { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.tsg-bar-secondary { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.tsg-spacer { flex: 1 1 auto; }
-.tsg-btn {
-  background: transparent; color: var(--tsg-fg); border: 1px solid var(--tsg-border);
-  border-radius: 4px; padding: 3px 8px; font: inherit; cursor: pointer;
-  line-height: 1.3; white-space: nowrap;
-}
-.tsg-btn:hover { background: rgba(255,255,255,0.06); }
-.tsg-btn:disabled { opacity: 0.45; cursor: default; }
-.tsg-btn.on, .tsg-btn[aria-pressed="true"] {
-  color: var(--tsg-accent); border-color: rgba(79,208,127,0.45); background: rgba(79,208,127,0.12);
-}
-.tsg-live-btn { font-weight: 600; letter-spacing: 0.04em; }
-.tsg-win-lbl { color: var(--tsg-dim); font-variant-numeric: tabular-nums; font-weight: 600; min-width: 2.5em; }
-.tsg-status { color: var(--tsg-dim); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
-.tsg-more-btn { display: none; }
-
-/* Responsive compact mobile layout (< 640px) */
-.tsg-root.tsg-mobile .tsg-bar { gap: 4px; padding: 4px 6px; }
-.tsg-root.tsg-mobile .tsg-bar-secondary { display: none; }
-.tsg-root.tsg-mobile .tsg-more-btn { display: inline-flex; align-items: center; }
-.tsg-root.tsg-mobile .tsg-status { max-width: 120px; font-size: 11px; }
-.tsg-mobile-drawer {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  padding: 6px 8px; border-bottom: 1px solid var(--tsg-border);
-  background: var(--tsg-panel); flex: 0 0 auto;
-}
-.tsg-mobile-drawer[hidden] { display: none; }
-
-/* Popovers (standalone fallback when no external popover host is given) */
-.tsg-popover {
-  position: absolute; top: 36px; left: 8px; z-index: 300;
-  background: var(--tsg-panel); color: var(--tsg-fg);
-  border: 1px solid var(--tsg-border); border-radius: 6px;
-  padding: 10px 12px; box-shadow: 0 10px 28px rgba(0,0,0,0.48);
-  display: flex; flex-direction: column; gap: 8px;
-  max-width: min(520px, calc(100% - 16px)); max-height: calc(100% - 48px);
-  overflow: auto;
-}
-.tsg-popover[hidden] { display: none; }
-.tsg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.tsg-row label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
-.tsg-chip { display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
-.tsg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: 0 0 auto; }
-.tsg-presets { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-.tsg-preset-btn { padding: 1px 6px; font-size: 11px; }
-.tsg-lim-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.tsg-lim-lbl { min-width: 96px; font-weight: 600; white-space: nowrap; }
-.tsg-lim-in {
-  width: 74px; font: inherit; background: var(--tsg-input); color: var(--tsg-fg);
-  border: 1px solid var(--tsg-border); border-radius: 3px; padding: 2px 6px;
-}
-.tsg-lim-in.is-invalid { border-color: var(--tsg-danger); background: rgba(248,113,113,0.14); }
-.tsg-lim-foot { display: flex; align-items: center; gap: 8px; padding-top: 4px; border-top: 1px solid var(--tsg-border); }
-.tsg-lim-err { color: var(--tsg-danger); font-size: 11px; }
-
-/* Mobile pinned inspection strip (never covered by fingertip) */
-.tsg-inspect-bar {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 4px 8px; border-bottom: 1px solid var(--tsg-border);
-  background: rgba(20,24,31,0.96); color: var(--tsg-fg);
-  font: 11.5px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-variant-numeric: tabular-nums; flex: 0 0 auto;
-}
-.tsg-inspect-bar[hidden] { display: none; }
-.tsg-inspect-time { font-weight: 700; color: var(--tsg-accent); white-space: nowrap; }
-.tsg-inspect-vals { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; flex: 1 1 auto; }
-.tsg-inspect-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-.tsg-inspect-close {
-  background: transparent; color: var(--tsg-dim); border: 1px solid var(--tsg-border);
-  border-radius: 3px; padding: 0 6px; cursor: pointer; font: inherit; line-height: 1.5;
-}
-
-/* Plot stack & touch-friendly draggable dividers */
-.tsg-plot-area {
-  display: flex; flex-direction: column; flex: 1 1 auto;
-  min-height: 0; min-width: 0; padding: 4px 8px 6px;
-  touch-action: none; overscroll-behavior: contain; overflow-y: auto; overflow-x: hidden;
-  position: relative;
-}
-.tsg-chart {
-  width: 100%; overflow: hidden; min-height: 0;
-  touch-action: none; overscroll-behavior: contain;
-}
-.tsg-chart[hidden], .tsg-splitter[hidden] { display: none; }
-.tsg-splitter {
-  flex: 0 0 12px; position: relative; cursor: row-resize; touch-action: none;
-  z-index: 4; display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(
-    to bottom,
-    transparent calc(50% - 0.5px),
-    var(--tsg-border, var(--border, #333b48)) calc(50% - 0.5px),
-    var(--tsg-border, var(--border, #333b48)) calc(50% + 0.5px),
-    transparent calc(50% + 0.5px)
-  );
-}
-.tsg-splitter::before {
-  content: ''; position: absolute; left: 0; right: 0; top: -6px; bottom: -6px;
-}
-.tsg-splitter::after {
-  content: ''; width: 48px; height: 4px; border-radius: 999px;
-  background: var(--tsg-dim, var(--dim, #8b949e)); opacity: 0.6;
-  transition: background 0.12s, width 0.12s, opacity 0.12s;
-}
-.tsg-splitter:hover, .tsg-splitter.dragging {
-  background: linear-gradient(
-    to bottom,
-    transparent calc(50% - 1px),
-    var(--tsg-accent, var(--green, #4fd07f)) calc(50% - 1px),
-    var(--tsg-accent, var(--green, #4fd07f)) calc(50% + 1px),
-    transparent calc(50% + 1px)
-  );
-}
-.tsg-splitter:hover::after, .tsg-splitter.dragging::after {
-  background: var(--tsg-accent, var(--green, #4fd07f)); width: 72px; opacity: 1;
-}
-@media (pointer: coarse) {
-  .tsg-splitter { flex: 0 0 16px; }
-  .tsg-splitter::before { top: -10px; bottom: -10px; }
-  .tsg-splitter::after { width: 56px; height: 4px; opacity: 0.72; }
-}
-
-/* Floating desktop tooltip */
-.tsg-tooltip {
-  position: absolute; z-index: 450; pointer-events: none;
-  background: rgba(18,21,26,0.95); color: #e6edf3; border: 1px solid #303846;
-  border-radius: 4px; padding: 5px 8px;
-  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  white-space: nowrap; box-shadow: 0 4px 16px rgba(0,0,0,0.5);
-}
-.tsg-tooltip[hidden] { display: none; }
-`;
+var UPLOT_CSS = "";
+var refs = 0;
+var TSGRAPH_CSS = `.tsg-root,.tsg-plot-area,.tsg-inspect-bar,.tsg-splitter{--tsg-fg:var(--fg,#e6edf3);--tsg-dim:var(--dim,#8b949e);--tsg-border:var(--border,#2b323d);--tsg-accent:var(--green,#4fd07f)}
+.tsg-plot-area{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;min-width:0;padding:4px 8px 6px;touch-action:none;overscroll-behavior:contain;overflow:hidden auto;position:relative}
+.tsg-chart,.tsg-plot{width:100%;overflow:hidden;min-height:0;position:relative;touch-action:none}.tsg-plot,.tsg-canvas{height:100%}.tsg-canvas{display:block;width:100%}.tsg-over{position:absolute;touch-action:none;cursor:crosshair}
+[hidden].tsg-chart,[hidden].tsg-splitter,[hidden].tsg-inspect-bar,[hidden].tsg-tooltip{display:none}
+.tsg-splitter{--c:var(--tsg-border,#394252);--h:.5px;flex:0 0 12px;width:100%;position:relative;cursor:row-resize;touch-action:none;z-index:4;display:flex;align-items:center;justify-content:center;user-select:none;background:linear-gradient(to bottom,transparent calc(50% - var(--h)),var(--c) calc(50% - var(--h)),var(--c) calc(50% + var(--h)),transparent calc(50% + var(--h)))}
+.tsg-splitter::before{content:'';position:absolute;inset:-6px 0}
+.tsg-splitter::after{content:'';width:52px;height:4px;border-radius:99px;background:var(--tsg-dim,#8b949e);opacity:.72;transition:.12s}
+.tsg-splitter:hover,.tsg-splitter.dragging{--c:var(--tsg-accent,#4fd07f);--h:1px}
+.tsg-splitter:hover::after,.tsg-splitter.dragging::after{background:var(--tsg-accent,#4fd07f);width:76px;opacity:1}
+@media(pointer:coarse){.tsg-splitter{flex:0 0 16px}.tsg-splitter::before{inset:-10px 0}.tsg-splitter::after{width:60px;opacity:.78}}
+.tsg-inspect-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 8px;border-bottom:1px solid var(--tsg-border);background:#14181ff5;color:var(--tsg-fg);font:11.5px/1.35 ui-monospace,monospace;flex:0 0 auto}
+.tsg-inspect-time,.tsg-inspect-vals,.tsg-inspect-item,.tsg-tooltip{white-space:nowrap}
+.tsg-inspect-time{font-weight:700;color:var(--tsg-accent)}.tsg-inspect-vals,.tsg-inspect-item{display:inline-flex;align-items:center;gap:4px 10px}.tsg-inspect-vals{flex-wrap:wrap;flex:1 1 auto}
+.tsg-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}.tsg-inspect-close{background:0 0;color:var(--tsg-dim);border:1px solid var(--tsg-border);border-radius:3px;padding:0 6px;cursor:pointer;font:inherit}
+.tsg-tooltip{position:absolute;z-index:450;pointer-events:none;background:#12151af2;color:#e6edf3;border:1px solid #303846;border-radius:4px;padding:5px 8px;font:12px/1.45 ui-monospace,monospace;box-shadow:0 4px 16px #0008}`;
 function acquireTsGraphStyle() {
-  refCount++;
-  if (typeof document === "undefined" || document.getElementById(TSGRAPH_STYLE_ID)) return;
-  const st = document.createElement("style");
-  st.id = TSGRAPH_STYLE_ID;
-  st.textContent = `${UPLOT_CSS}
-${TSGRAPH_CSS}`;
-  document.head.appendChild(st);
+  refs++;
+  if (typeof document !== "undefined" && !document.getElementById(TSGRAPH_STYLE_ID)) document.head.appendChild(Object.assign(document.createElement("style"), { id: TSGRAPH_STYLE_ID, textContent: TSGRAPH_CSS }));
 }
 function releaseTsGraphStyle() {
-  refCount = Math.max(0, refCount - 1);
-  if (refCount === 0 && typeof document !== "undefined") {
-    document.getElementById(TSGRAPH_STYLE_ID)?.remove();
-  }
+  if ((refs = Math.max(0, refs - 1)) === 0 && typeof document !== "undefined") document.getElementById(TSGRAPH_STYLE_ID)?.remove();
 }
 
 // web/js/libs/tsgraph/src/splitter.js
-function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(v, hi));
-}
-function makeSplitter(handle, {
-  axis = "y",
-  shouldStart,
-  onStart,
-  onDrag,
-  onEnd,
-  onReset
-} = {}) {
-  let activeId = null;
-  let startX = 0;
-  let startY = 0;
-  let moved = false;
-  let lastTapAt = 0;
-  let lastTapX = 0;
-  let lastTapY = 0;
-  const ac = new AbortController();
-  const opts = { signal: ac.signal };
+var clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
+function makeSplitter(handle, { axis = "y", shouldStart, onStart, onDrag, onEnd, onReset } = {}) {
+  let id = null, sx = 0, sy = 0, moved = false, tapAt = 0, tapX = 0, tapY = 0;
+  const ac = new AbortController(), opt = { signal: ac.signal };
+  const setSel = (v) => {
+    if (typeof document !== "undefined" && document.body?.style) document.body.style.userSelect = v;
+  };
   handle.addEventListener("pointerdown", (e) => {
-    if (!e.isPrimary || e.pointerType === "mouse" && e.button !== 0 || e.button > 0) return;
-    if (shouldStart && !shouldStart(e)) return;
-    activeId = e.pointerId;
-    startX = e.clientX;
-    startY = e.clientY;
+    if (!e.isPrimary || e.pointerType === "mouse" && e.button !== 0 || e.button > 0 || shouldStart && !shouldStart(e)) return;
+    id = e.pointerId;
+    sx = e.clientX;
+    sy = e.clientY;
     moved = false;
     try {
       handle.setPointerCapture?.(e.pointerId);
     } catch {
     }
     handle.classList?.add("dragging");
-    if (typeof document !== "undefined" && document.body?.style) {
-      document.body.style.userSelect = "none";
-    }
+    setSel("none");
     onStart?.();
     e.preventDefault();
-  }, opts);
+  }, opt);
   if (typeof window !== "undefined") {
     window.addEventListener("pointermove", (e) => {
-      if (e.pointerId !== activeId) return;
-      const dx = e.clientX - startX;
-      const dy = e.clientY - startY;
+      if (e.pointerId !== id) return;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
       if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
       onDrag?.(axis === "x" ? dx : dy, { dx, dy });
       e.preventDefault();
-    }, opts);
+    }, opt);
     const end = (e) => {
-      if (e.pointerId !== activeId) return;
-      activeId = null;
+      if (e.pointerId !== id) return;
+      id = null;
       try {
         handle.releasePointerCapture?.(e.pointerId);
       } catch {
       }
       handle.classList?.remove("dragging");
-      if (typeof document !== "undefined" && document.body?.style) {
-        document.body.style.userSelect = "";
-      }
+      setSel("");
       onEnd?.();
-      if (!moved && e.type === "pointerup" && e.pointerType !== "mouse" && typeof onReset === "function") {
+      if (!moved && e.type === "pointerup" && e.pointerType !== "mouse" && onReset) {
         const now = Date.now();
-        if (now - lastTapAt <= 320 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 28) {
-          lastTapAt = 0;
+        if (now - tapAt <= 320 && Math.hypot(e.clientX - tapX, e.clientY - tapY) < 28) {
+          tapAt = 0;
           onReset();
         } else {
-          lastTapAt = now;
-          lastTapX = e.clientX;
-          lastTapY = e.clientY;
+          tapAt = now;
+          tapX = e.clientX;
+          tapY = e.clientY;
         }
       }
     };
-    window.addEventListener("pointerup", end, opts);
-    window.addEventListener("pointercancel", end, opts);
+    window.addEventListener("pointerup", end, opt);
+    window.addEventListener("pointercancel", end, opt);
   }
-  if (typeof onReset === "function") {
-    handle.addEventListener("dblclick", (e) => {
-      e.preventDefault();
-      onReset();
-    }, opts);
-  }
+  if (onReset) handle.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    onReset();
+  }, opt);
   if (handle.style) {
     handle.style.cursor = axis === "x" ? "col-resize" : "row-resize";
     handle.style.touchAction = "none";
   }
-  return {
-    destroy() {
-      if (activeId !== null) {
-        activeId = null;
-        if (typeof document !== "undefined" && document.body?.style) {
-          document.body.style.userSelect = "";
-        }
-      }
-      ac.abort();
+  return { destroy() {
+    if (id !== null) {
+      id = null;
+      setSel("");
     }
-  };
+    ac.abort();
+  } };
 }
 
 // web/js/libs/tsgraph/src/config.js
-var WINDOW_OPTIONS = Object.freeze([
-  1,
-  2,
-  5,
-  10,
-  15,
-  30,
-  60,
-  120,
-  300,
-  600,
-  900,
-  1800,
-  3600,
-  7200,
-  10800,
-  18e3,
-  28800,
-  43200,
-  86400
-]);
-var WINDOW_LABELS = Object.freeze([
-  "1s",
-  "2s",
-  "5s",
-  "10s",
-  "15s",
-  "30s",
-  "1m",
-  "2m",
-  "5m",
-  "10m",
-  "15m",
-  "30m",
-  "1h",
-  "2h",
-  "3h",
-  "5h",
-  "8h",
-  "12h",
-  "24h"
-]);
+var WINDOW_OPTIONS = Object.freeze([1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 18e3, 28800, 43200, 86400]);
 var MIN_SPAN_SECONDS = 0.05;
 var MAX_SPAN_SECONDS = 86400;
-var DEFAULT_PALETTE = Object.freeze([
-  "#4fd07f",
-  "#e0625e",
-  "#3f95e0",
-  "#f59e0b",
-  "#c084fc",
-  "#40cce8",
-  "#f472b6",
-  "#a3e635"
-]);
-function formatSpanLabel(spanSeconds) {
-  const s = Number(spanSeconds);
-  if (!Number.isFinite(s) || s <= 0) return "--";
+var DEFAULT_PALETTE = Object.freeze(["#4fd07f", "#e0625e", "#3f95e0", "#f59e0b", "#c084fc", "#40cce8", "#f472b6", "#a3e635"]);
+var fin2 = Number.isFinite;
+var num = (v) => v != null && v !== "" && fin2(+v) ? +v : null;
+var pos = (v, fb, lo = 0) => fin2(+v) && +v > lo ? +v : fb;
+var fn = (v) => typeof v === "function" ? v : null;
+var int0 = (v, fb) => Number.isInteger(v) && v >= 0 ? v : fb;
+var upsert = (a, x) => a.some((i) => i.id === x.id) ? a.map((i) => i.id === x.id ? x : i) : [...a, x];
+var uniq = (list, fnMap) => {
+  const s = /* @__PURE__ */ new Set();
+  return list.map((x, i) => {
+    const n = fnMap(x, i);
+    if (s.has(n.id)) n.id += `_${i}`;
+    s.add(n.id);
+    return n;
+  });
+};
+function formatSpanLabel(sec) {
+  const s = +sec;
+  if (!fin2(s) || s <= 0) return "--";
   if (s < 1) return `${Math.round(s * 1e3)}ms`;
-  if (s < 60) {
-    return Math.abs(s - Math.round(s)) < 0.05 ? `${Math.round(s)}s` : `${s.toFixed(1)}s`;
-  }
-  if (s < 3600) {
-    const m = s / 60;
-    return Math.abs(m - Math.round(m)) < 0.05 ? `${Math.round(m)}m` : `${m.toFixed(1)}m`;
-  }
-  const h = s / 3600;
-  return Math.abs(h - Math.round(h)) < 0.05 ? `${Math.round(h)}h` : `${h.toFixed(1)}h`;
+  const [v, u] = s < 60 ? [s, "s"] : s < 3600 ? [s / 60, "m"] : [s / 3600, "h"];
+  return `${Math.abs(v - Math.round(v)) < 0.05 ? Math.round(v) : v.toFixed(1)}${u}`;
 }
-function nearestWindowIndex(spanSeconds, windows = WINDOW_OPTIONS) {
-  const list = Array.isArray(windows) && windows.length ? windows : WINDOW_OPTIONS;
-  const s = Math.max(1e-6, Number(spanSeconds) || list[0]);
-  const logS = Math.log(s);
-  let bestIdx = 0;
-  let bestDist = Infinity;
-  for (let i = 0; i < list.length; i++) {
-    const d = Math.abs(logS - Math.log(Math.max(1e-6, list[i])));
-    if (d < bestDist) {
-      bestDist = d;
-      bestIdx = i;
+var WINDOW_LABELS = Object.freeze(WINDOW_OPTIONS.map(formatSpanLabel));
+function nearestWindowIndex(spanSec, wins = WINDOW_OPTIONS) {
+  const list = wins?.length ? wins : WINDOW_OPTIONS, ls = Math.log(Math.max(1e-6, +spanSec || list[0]));
+  let best = 0, bd = Infinity;
+  list.forEach((w, i) => {
+    const d = Math.abs(ls - Math.log(Math.max(1e-6, w)));
+    if (d < bd) {
+      bd = d;
+      best = i;
     }
-  }
-  return bestIdx;
+  });
+  return best;
 }
-function normalizeLimit(lim) {
-  if (!lim || typeof lim !== "object") return { mode: "auto", min: null, max: null };
-  const mode = lim.mode === "lock" ? "lock" : lim.mode === "manual" ? "manual" : "auto";
-  const min = lim.min !== null && lim.min !== void 0 && lim.min !== "" && Number.isFinite(Number(lim.min)) ? Number(lim.min) : null;
-  const max = lim.max !== null && lim.max !== void 0 && lim.max !== "" && Number.isFinite(Number(lim.max)) ? Number(lim.max) : null;
-  if (mode === "manual" && min !== null && max !== null && max <= min) {
-    return { mode: "auto", min: null, max: null };
-  }
-  return { mode, min, max };
+function normalizeLimit(l) {
+  const mode = l?.mode === "lock" || l?.mode === "manual" ? l.mode : "auto", min = num(l?.min), max = num(l?.max);
+  return mode === "manual" && min !== null && max !== null && max <= min ? { mode: "auto", min: null, max: null } : { mode, min, max };
 }
-function normalizeAxis(raw, fallbackId, fallbackLabel = "") {
-  const ax = raw && typeof raw === "object" ? raw : {};
-  const id = String(ax.id || fallbackId || "y");
-  const side = ax.side === "right" ? "right" : "left";
-  const unit = ax.unit != null ? String(ax.unit) : "";
-  const label = ax.label != null ? String(ax.label) : unit || fallbackLabel || id;
-  const decimals = Number.isInteger(ax.decimals) && ax.decimals >= 0 ? ax.decimals : 3;
-  const autoPad = Number.isFinite(Number(ax.autoPad)) && Number(ax.autoPad) >= 0 ? Number(ax.autoPad) : 0.08;
+function normalizeAxis(a = {}, fbId, fbLbl = "") {
+  const id = String(a?.id || fbId || "y"), unit = String(a?.unit ?? ""), label = String(a?.label ?? (unit || fbLbl || id));
   return {
     id,
-    side,
+    side: a?.side === "right" ? "right" : "left",
     label,
     unit,
-    decimals,
-    autoPad,
-    color: ax.color ? String(ax.color) : null,
-    lockLabel: ax.lockLabel ? String(ax.lockLabel) : `Lock ${label || id}`,
-    formatValue: typeof ax.formatValue === "function" ? ax.formatValue : null,
-    limit: normalizeLimit(ax.limit),
-    defaultRange: Array.isArray(ax.defaultRange) && ax.defaultRange.length === 2 ? [ax.defaultRange[0], ax.defaultRange[1]] : null
+    decimals: int0(a?.decimals, 3),
+    autoPad: fin2(+a?.autoPad) && +a.autoPad >= 0 ? +a.autoPad : 0.08,
+    color: a?.color ? String(a.color) : null,
+    lockLabel: String(a?.lockLabel || `Lock ${label || id}`),
+    formatValue: fn(a?.formatValue),
+    limit: normalizeLimit(a?.limit),
+    defaultRange: a?.defaultRange?.length === 2 ? [...a.defaultRange] : null
   };
 }
-function normalizePlot(raw, idx = 0) {
-  const p = raw && typeof raw === "object" ? raw : {};
-  const id = String(p.id || `plot_${idx}`);
-  const label = String(p.label ?? p.title ?? id);
-  const heightRatio = Number.isFinite(Number(p.heightRatio)) && Number(p.heightRatio) > 0 ? Number(p.heightRatio) : 1;
-  const minHeightPx = Number.isFinite(Number(p.minHeightPx)) && Number(p.minHeightPx) >= 48 ? Number(p.minHeightPx) : 84;
-  const collapsible = p.collapsible !== false;
-  let axes;
-  if (Array.isArray(p.axes) && p.axes.length > 0) {
-    const seen = /* @__PURE__ */ new Set();
-    axes = [];
-    p.axes.forEach((ax, aIdx) => {
-      const norm = normalizeAxis(ax, aIdx === 0 ? id : `${id}_y${aIdx}`, label);
-      if (seen.has(norm.id)) norm.id = `${norm.id}_${aIdx}`;
-      seen.add(norm.id);
-      axes.push(norm);
-    });
-  } else {
-    axes = [normalizeAxis({
-      id,
-      side: p.side || "left",
-      label: p.axisLabel ?? p.unit ?? "",
-      unit: p.unit ?? "",
-      decimals: p.decimals ?? 3,
-      autoPad: p.autoPad ?? 0.08,
-      lockLabel: p.lockLabel ?? `Lock ${label}`,
-      formatValue: p.formatValue,
-      limit: p.limit,
-      defaultRange: p.defaultRange
-    }, id, label)];
-  }
-  return {
-    id,
-    label,
-    heightRatio,
-    minHeightPx,
-    collapsible,
-    axes,
-    meta: p.meta ?? null
-  };
+function normalizePlot(p = {}, i = 0) {
+  const id = String(p?.id || `plot_${i}`), label = String(p?.label ?? p?.title ?? id), sharedAxis = !!p?.sharedAxis;
+  const list = p?.axes?.length && !sharedAxis ? p.axes : [{ ...p, ...p?.axes?.[0] || {}, label: p?.axes?.[0]?.label ?? p?.axisLabel ?? p?.unit ?? "" }];
+  return { id, label, heightRatio: pos(p?.heightRatio, 1), minHeightPx: pos(p?.minHeightPx, 84, 47.99), collapsible: p?.collapsible !== false, sharedAxis, axes: uniq(list, (ax, j) => normalizeAxis(ax, j ? `${id}_y${j}` : id, label)), meta: p?.meta ?? null };
 }
-function normalizeSeries(raw, idx = 0, plotMap = /* @__PURE__ */ new Map(), firstPlotId = null) {
-  const s = raw && typeof raw === "object" ? raw : {};
-  const id = String(s.id || `series_${idx}`);
-  let plotId = s.plotId != null ? String(s.plotId) : firstPlotId;
-  if (!plotMap.has(plotId)) {
-    plotId = firstPlotId;
-  }
-  const plot = plotMap.get(plotId);
-  let axisId = s.axisId != null ? String(s.axisId) : plot?.axes[0]?.id ?? null;
-  if (plot && !plot.axes.some((a) => a.id === axisId)) {
-    axisId = plot.axes[0]?.id ?? null;
-  }
-  const axis = plot?.axes.find((a) => a.id === axisId) || null;
-  const derive = typeof s.derive === "function" ? s.derive : null;
-  const deriveBounds = typeof s.deriveBounds === "function" ? s.deriveBounds : null;
-  const integrateFrom = s.integrateFrom ? String(s.integrateFrom) : null;
-  const hasExplicitCol = Number.isInteger(s.colIdx);
-  const colIdx = hasExplicitCol ? s.colIdx : derive || integrateFrom ? null : idx;
+function normalizeSeries(s = {}, i = 0, pm = /* @__PURE__ */ new Map(), firstId = null) {
+  const id = String(s?.id || `series_${i}`), plotId = pm.has(String(s?.plotId)) ? String(s.plotId) : firstId, plot = pm.get(plotId);
+  let axisId = s?.axisId != null ? String(s.axisId) : plot?.axes[0]?.id ?? null;
+  if (plot && !plot.axes.some((a) => a.id === axisId)) axisId = plot.axes[0]?.id ?? null;
+  const ax = plot?.axes.find((a) => a.id === axisId), derive = fn(s?.derive), integrateFrom = s?.integrateFrom ? String(s.integrateFrom) : null;
+  const colIdx = Number.isInteger(s?.colIdx) ? s.colIdx : derive || integrateFrom ? null : i;
   return {
     id,
     plotId,
     axisId,
     colIdx,
-    chIdx: Number.isInteger(s.chIdx) ? s.chIdx : colIdx,
-    label: String(s.label ?? id),
-    chipLabel: String(s.chipLabel ?? s.label ?? id),
-    color: String(s.color || DEFAULT_PALETTE[idx % DEFAULT_PALETTE.length]),
-    unit: s.unit != null ? String(s.unit) : axis?.unit ?? "",
-    decimals: Number.isInteger(s.decimals) && s.decimals >= 0 ? s.decimals : axis?.decimals ?? 3,
-    defaultOn: s.defaultOn !== void 0 ? !!s.defaultOn : true,
-    envelope: s.envelope !== false,
-    width: Number.isFinite(Number(s.width)) && Number(s.width) > 0 ? Number(s.width) : 1.25,
+    chIdx: Number.isInteger(s?.chIdx) ? s.chIdx : colIdx,
+    label: String(s?.label ?? id),
+    chipLabel: String(s?.chipLabel ?? s?.label ?? id),
+    color: String(s?.color || DEFAULT_PALETTE[i % DEFAULT_PALETTE.length]),
+    unit: String(s?.unit ?? ax?.unit ?? ""),
+    decimals: int0(s?.decimals, ax?.decimals ?? 3),
+    defaultOn: s?.defaultOn !== false,
+    envelope: s?.envelope !== false,
+    width: pos(s?.width, 1.5),
     derive,
-    deriveBounds,
+    deriveBounds: fn(s?.deriveBounds),
     integrateFrom,
-    integrateScale: Number.isFinite(Number(s.integrateScale)) && Number(s.integrateScale) !== 0 ? Number(s.integrateScale) : 1 / 3600,
-    // default seconds -> hours (e.g. W -> Wh)
-    maxGapSec: Number.isFinite(Number(s.maxGapSec)) && Number(s.maxGapSec) > 0 ? Number(s.maxGapSec) : 5,
-    anchorKey: s.anchorKey ? String(s.anchorKey) : null,
-    formatTooltip: typeof s.formatTooltip === "function" ? s.formatTooltip : null,
-    meta: s.meta ?? null
+    integrateScale: fin2(+s?.integrateScale) && +s.integrateScale ? +s.integrateScale : 1 / 3600,
+    maxGapSec: pos(s?.maxGapSec, 5),
+    anchorKey: s?.anchorKey ? String(s.anchorKey) : null,
+    formatTooltip: fn(s?.formatTooltip),
+    meta: s?.meta ?? null
   };
 }
-function normalizeMarker(raw, idx = 0) {
-  const m = raw && typeof raw === "object" ? raw : {};
-  const id = String(m.id || `marker_${idx}`);
-  return {
-    id,
-    label: String(m.label ?? id),
-    defaultOn: m.defaultOn !== void 0 ? !!m.defaultOn : true,
-    plotIds: m.plotIds === "all" || Array.isArray(m.plotIds) ? m.plotIds : "first",
-    colorFor: typeof m.colorFor === "function" ? m.colorFor : (() => String(m.color || "#f2f2f2")),
-    selectedColor: String(m.selectedColor || "#ffd933"),
-    labelFor: typeof m.labelFor === "function" ? m.labelFor : null,
-    formatTooltip: typeof m.formatTooltip === "function" ? m.formatTooltip : null,
-    pickable: m.pickable !== false
-  };
-}
-function normalizeConfig(rawConfig = {}) {
-  const cfg = rawConfig && typeof rawConfig === "object" ? rawConfig : {};
-  const rawPlots = Array.isArray(cfg.plots) ? cfg.plots : [];
-  const plots = [];
-  const plotMap = /* @__PURE__ */ new Map();
-  rawPlots.forEach((p, idx) => {
-    const norm = normalizePlot(p, idx);
-    if (plotMap.has(norm.id)) norm.id = `${norm.id}_${idx}`;
-    plotMap.set(norm.id, norm);
-    plots.push(norm);
-  });
-  const rawSeries = Array.isArray(cfg.series) ? cfg.series : [];
-  if (!plots.length && rawSeries.length) {
-    const defPlot = normalizePlot({
-      id: "main",
-      label: rawSeries[0]?.label || "Plot",
-      unit: rawSeries[0]?.unit || ""
-    }, 0);
-    plotMap.set(defPlot.id, defPlot);
-    plots.push(defPlot);
-  }
-  const firstPlotId = plots[0]?.id ?? null;
-  const series = [];
-  const seenSeries = /* @__PURE__ */ new Set();
-  rawSeries.forEach((s, idx) => {
-    const norm = normalizeSeries(s, idx, plotMap, firstPlotId);
-    if (seenSeries.has(norm.id)) norm.id = `${norm.id}_${idx}`;
-    seenSeries.add(norm.id);
-    series.push(norm);
-  });
-  const markers = Array.isArray(cfg.markers) ? cfg.markers.map((m, idx) => normalizeMarker(m, idx)) : [];
-  const tl = cfg.timeline && typeof cfg.timeline === "object" ? cfg.timeline : {};
-  const rawWindows = Array.isArray(tl.windows) && tl.windows.length ? tl.windows.map(Number).filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b) : [...WINDOW_OPTIONS];
-  const minSpanSec = Number.isFinite(Number(tl.minSpanSec)) && Number(tl.minSpanSec) > 0 ? Number(tl.minSpanSec) : MIN_SPAN_SECONDS;
-  const maxSpanSec = Number.isFinite(Number(tl.maxSpanSec)) && Number(tl.maxSpanSec) > minSpanSec ? Number(tl.maxSpanSec) : MAX_SPAN_SECONDS;
-  const defaultWindowSec = Number.isFinite(Number(tl.defaultWindowSec)) && Number(tl.defaultWindowSec) > 0 ? Math.max(minSpanSec, Math.min(maxSpanSec, Number(tl.defaultWindowSec))) : 10;
-  const xMode = tl.xMode === "wallClock" || tl.xMode === "elapsed" ? tl.xMode : "relative";
-  const timeline = {
-    xMode,
-    windows: rawWindows.length ? rawWindows : [...WINDOW_OPTIONS],
-    defaultWindowSec,
-    minSpanSec,
-    maxSpanSec,
-    liveLock: tl.liveLock !== void 0 ? !!tl.liveLock : true,
-    allowUnlockOnPan: tl.allowUnlockOnPan !== void 0 ? !!tl.allowUnlockOnPan : true,
-    persistKey: tl.persistKey ? String(tl.persistKey) : ""
-  };
-  const uiRaw = cfg.ui && typeof cfg.ui === "object" ? cfg.ui : {};
-  const ui = {
-    title: uiRaw.title ? String(uiRaw.title) : "",
-    showToolbar: uiRaw.showToolbar !== false,
-    showChannels: uiRaw.showChannels !== false,
-    showLimits: uiRaw.showLimits !== false,
-    showLiveLock: uiRaw.showLiveLock !== false,
-    showWindowSlider: uiRaw.showWindowSlider !== false,
-    showWindowPresets: uiRaw.showWindowPresets !== false,
-    showTiers: !!uiRaw.showTiers,
-    showExport: !!uiRaw.showExport,
-    extraActions: Array.isArray(uiRaw.extraActions) ? uiRaw.extraActions : [],
-    mobileBreakpointPx: Number.isFinite(Number(uiRaw.mobileBreakpointPx)) && Number(uiRaw.mobileBreakpointPx) > 0 ? Number(uiRaw.mobileBreakpointPx) : 640
-  };
+var normalizeMarker = (m = {}, i = 0) => ({
+  id: String(m?.id || `marker_${i}`),
+  label: String(m?.label ?? m?.id ?? `marker_${i}`),
+  defaultOn: m?.defaultOn !== false,
+  plotIds: m?.plotIds === "all" || Array.isArray(m?.plotIds) ? m.plotIds : "first",
+  colorFor: fn(m?.colorFor) || (() => String(m?.color || "#f2f2f2")),
+  selectedColor: String(m?.selectedColor || "#ffd933"),
+  labelFor: fn(m?.labelFor),
+  formatTooltip: fn(m?.formatTooltip),
+  pickable: m?.pickable !== false
+});
+function normalizeConfig(c = {}) {
+  const plots = uniq(c?.plots || [], normalizePlot), rawS = c?.series || [];
+  if (!plots.length && rawS.length) plots.push(normalizePlot({ id: "main", label: rawS[0]?.label || "Plot", unit: rawS[0]?.unit || "" }));
+  const pm = new Map(plots.map((p) => [p.id, p])), series = uniq(rawS, (s, i) => normalizeSeries(s, i, pm, plots[0]?.id ?? null));
+  const tl = c?.timeline || {}, minSpanSec = pos(tl.minSpanSec, MIN_SPAN_SECONDS), maxSpanSec = pos(tl.maxSpanSec, MAX_SPAN_SECONDS, minSpanSec);
+  const wins = tl.windows?.length ? tl.windows.map(Number).filter((n) => fin2(n) && n > 0).sort((a, b) => a - b) : [...WINDOW_OPTIONS];
   return {
     plots,
     series,
-    markers,
-    timeline,
-    ui,
-    formatTooltipFooter: typeof cfg.formatTooltipFooter === "function" ? cfg.formatTooltipFooter : null
+    markers: (c?.markers || []).map(normalizeMarker),
+    timeline: {
+      xMode: tl.xMode === "wallClock" || tl.xMode === "elapsed" ? tl.xMode : "relative",
+      windows: wins.length ? wins : [...WINDOW_OPTIONS],
+      defaultWindowSec: Math.max(minSpanSec, Math.min(maxSpanSec, pos(tl.defaultWindowSec, 10))),
+      minSpanSec,
+      maxSpanSec,
+      liveLock: tl.liveLock !== false,
+      allowUnlockOnPan: tl.allowUnlockOnPan !== false,
+      persistKey: String(tl.persistKey || "")
+    },
+    ui: c?.ui && typeof c.ui === "object" ? { ...c.ui } : {},
+    formatTooltipFooter: fn(c?.formatTooltipFooter)
   };
 }
-function addPlotToConfig(config, plotSpec) {
-  const norm = normalizeConfig(config);
-  const next = normalizePlot(plotSpec, norm.plots.length);
-  if (norm.plots.some((p) => p.id === next.id)) {
-    return {
-      ...norm,
-      plots: norm.plots.map((p) => p.id === next.id ? next : p)
-    };
-  }
-  return {
-    ...norm,
-    plots: [...norm.plots, next]
-  };
-}
-function removePlotFromConfig(config, plotId) {
-  const norm = normalizeConfig(config);
-  const id = String(plotId);
-  return {
-    ...norm,
-    plots: norm.plots.filter((p) => p.id !== id),
-    series: norm.series.filter((s) => s.plotId !== id)
-  };
-}
-function addSeriesToConfig(config, seriesSpec) {
-  const norm = normalizeConfig(config);
-  const plotMap = new Map(norm.plots.map((p) => [p.id, p]));
-  const firstPlotId = norm.plots[0]?.id ?? null;
-  const next = normalizeSeries(seriesSpec, norm.series.length, plotMap, firstPlotId);
-  if (norm.series.some((s) => s.id === next.id)) {
-    return {
-      ...norm,
-      series: norm.series.map((s) => s.id === next.id ? next : s)
-    };
-  }
-  return {
-    ...norm,
-    series: [...norm.series, next]
-  };
-}
-function removeSeriesFromConfig(config, seriesId) {
-  const norm = normalizeConfig(config);
-  const id = String(seriesId);
-  return {
-    ...norm,
-    series: norm.series.filter((s) => s.id !== id)
-  };
-}
+var addPlotToConfig = (c, s) => {
+  const n = normalizeConfig(c);
+  return { ...n, plots: upsert(n.plots, normalizePlot(s, n.plots.length)) };
+};
+var removePlotFromConfig = (c, id) => {
+  const n = normalizeConfig(c), k = String(id);
+  return { ...n, plots: n.plots.filter((p) => p.id !== k), series: n.series.filter((s) => s.plotId !== k) };
+};
+var addSeriesToConfig = (c, s) => {
+  const n = normalizeConfig(c);
+  return { ...n, series: upsert(n.series, normalizeSeries(s, n.series.length, new Map(n.plots.map((p) => [p.id, p])), n.plots[0]?.id ?? null)) };
+};
+var removeSeriesFromConfig = (c, id) => {
+  const n = normalizeConfig(c);
+  return { ...n, series: n.series.filter((s) => s.id !== String(id)) };
+};
 
-// web/js/libs/tsgraph/src/ring.js
+// web/js/libs/tsgraph/src/ring-core.js
 var DEFAULT_MAX_CAP = 1728e3;
 function ringLowerBound(n, tMin, timeOf) {
-  let lo = 0;
-  let hi = n;
+  let lo = 0, hi = n;
   while (lo < hi) {
     const mid = lo + (hi - lo >> 1);
-    if (timeOf(mid) < tMin) lo = mid + 1;
-    else hi = mid;
+    timeOf(mid) < tMin ? lo = mid + 1 : hi = mid;
   }
   return lo;
 }
-function makeColArray(col, cap, defaultStorage) {
-  const kind = col?.storage || (defaultStorage === "int32" ? "int32" : col?.scaleNum !== void 0 || col?.scale !== void 0 && col.scale !== 1 ? "int32" : defaultStorage);
-  if (kind === "int32") return new Int32Array(cap);
-  if (kind === "float32") return new Float32Array(cap);
-  return new Float64Array(cap);
-}
 var SampleRing = class {
   constructor(columns = [{ id: "ch0", scale: 1 }], cap = 4096, maxCap = DEFAULT_MAX_CAP, opts = {}) {
-    const list = Array.isArray(columns) && columns.length ? columns.map((c, idx) => typeof c === "string" ? { id: c, scale: 1 } : { ...c, id: String(c?.id || `ch${idx}`), scale: c?.scale ?? 1 }) : [{ id: "ch0", scale: 1 }];
-    this.channels = list;
-    this.columns = list;
+    const list = columns?.length ? columns.map((c, i) => typeof c === "string" ? { id: c, scale: 1 } : { ...c, id: String(c?.id || `ch${i}`), scale: c?.scale ?? 1 }) : [{ id: "ch0", scale: 1 }];
+    this.channels = this.columns = list;
     this.nCh = list.length;
     this.cap = Math.max(16, cap | 0);
     this.maxCap = Math.max(this.cap, maxCap | 0);
-    this._defaultStorage = opts?.storage || "float64";
+    const def = opts?.storage || "float64";
     this.tUs = new Float64Array(this.cap);
-    this.seq = new Uint32Array(this.cap);
-    this.energyNwh = new Float64Array(this.cap);
-    this.chargeNah = new Float64Array(this.cap);
-    this.cols = list.map((c) => makeColArray(c, this.cap, this._defaultStorage));
-    this._isIntCol = this.cols.map((arr) => arr instanceof Int32Array);
-    this.head = 0;
-    this.n = 0;
+    this.cols = list.map((c) => {
+      const k = c?.storage || (def === "int32" || c?.scaleNum !== void 0 || c?.scale !== void 0 && c.scale !== 1 ? "int32" : def);
+      return k === "int32" ? new Int32Array(this.cap) : k === "float32" ? new Float32Array(this.cap) : new Float64Array(this.cap);
+    });
+    this._int = this.cols.map((a) => a instanceof Int32Array);
+    this.head = this.n = 0;
     this._byId = new Map(list.map((c, i) => [c.id.toLowerCase(), i]));
-    this._vbusIdx = this._findColumn(["vbus", "v"], 0);
-    this._ibusIdx = this._findColumn(["ibus", "i", "curr"], 1);
-  }
-  _findColumn(ids, axisCode) {
-    for (const id of ids) {
-      if (this._byId.has(id)) return this._byId.get(id);
-    }
-    if (axisCode !== void 0) {
-      return this.channels.findIndex((c) => c.axis === axisCode);
-    }
-    return -1;
   }
   columnIndex(id) {
-    const idx = this._byId.get(String(id || "").toLowerCase());
-    return idx === void 0 ? -1 : idx;
+    return this._byId.get(String(id || "").toLowerCase()) ?? -1;
   }
   channelIndex(id) {
     return this.columnIndex(id);
+  }
+  pushSample(tUs, _seq, values) {
+    if (this.n + 1 > this.cap && this.cap < this.maxCap) this.grow(Math.min(this.maxCap, this.cap * 2));
+    const idx = (this.head + this.n) % this.cap;
+    this.tUs[idx] = tUs;
+    for (let c = 0; c < this.nCh; c++) {
+      const r = values?.[c] ?? 0;
+      this.cols[c][idx] = this._int[c] ? r | 0 : +r;
+    }
+    if (this.n < this.cap) this.n++;
+    else this.head = (this.head + 1) % this.cap;
+  }
+  pushRow(tUs, row, meta = null) {
+    if (Array.isArray(row) || ArrayBuffer.isView(row)) return this.pushSample(tUs, meta?.seq ?? 0, row);
+    const arr = new Float64Array(this.nCh);
+    if (row && typeof row === "object") for (let c = 0; c < this.nCh; c++) {
+      const ch = this.channels[c], v = row[ch.id];
+      arr[c] = v === void 0 ? NaN : this._int[c] && ch.scale && ch.scale !== 1 ? Math.round(v / ch.scale) : +v;
+    }
+    this.pushSample(tUs, meta?.seq ?? 0, arr);
+  }
+  clear() {
+    this.head = this.n = 0;
+  }
+  grow(newCap) {
+    if (newCap <= this.cap) return;
+    const cp = (src) => {
+      const d = new src.constructor(newCap);
+      for (let i = 0; i < this.n; i++) d[i] = src[this.at(i)];
+      return d;
+    };
+    this.tUs = cp(this.tUs);
+    this.cols = this.cols.map(cp);
+    this.head = 0;
+    this.cap = newCap;
+  }
+  at(i) {
+    return (this.head + i) % this.cap;
+  }
+  timeAt(i) {
+    return this.tUs[this.at(i)];
+  }
+  lowerBound(tMin) {
+    return ringLowerBound(this.n, tMin, (i) => this.timeAt(i));
+  }
+  valueAt(c, p) {
+    const ch = this.channels[c];
+    return !ch ? 0 : (ch.scale ?? 1) === 1 ? this.cols[c][p] : this.cols[c][p] * ch.scale;
+  }
+  latestPhysIdx() {
+    return this.n > 0 ? this.at(this.n - 1) : -1;
+  }
+};
+
+// web/js/libs/tsgraph/src/ring.js
+var SampleRing2 = class extends SampleRing {
+  constructor(columns = [{ id: "ch0", scale: 1 }], cap = 4096, maxCap = DEFAULT_MAX_CAP, opts = {}) {
+    super(columns, cap, maxCap, opts);
+    this.seq = new Uint32Array(this.cap);
+    this.energyNwh = new Float64Array(this.cap);
+    this.chargeNah = new Float64Array(this.cap);
+    this._vbusIdx = this._byId.get("vbus") ?? this._byId.get("v") ?? this.channels.findIndex((c) => c.axis === 0);
+    this._ibusIdx = this._byId.get("ibus") ?? this._byId.get("i") ?? this._byId.get("curr") ?? this.channels.findIndex((c) => c.axis === 1);
   }
   get vbusIdx() {
     return this._vbusIdx;
@@ -2323,105 +864,87 @@ var SampleRing = class {
   pushSample(tUs, seq, values, energyNwh = 0, chargeNah = 0) {
     this._ensureRoom(1);
     const idx = (this.head + this.n) % this.cap;
-    this.tUs[idx] = tUs;
     this.seq[idx] = seq >>> 0;
     this.energyNwh[idx] = energyNwh;
     this.chargeNah[idx] = chargeNah;
-    for (let c = 0; c < this.nCh; c++) {
-      const raw = values && values[c] !== void 0 ? values[c] : 0;
-      this.cols[c][idx] = this._isIntCol[c] ? raw | 0 : Number(raw);
-    }
-    if (this.n < this.cap) this.n++;
-    else this.head = (this.head + 1) % this.cap;
+    super.pushSample(tUs, seq, values);
   }
-  // Generic convenience helper accepting a map or array of physical values.
-  pushRow(tUs, rowValues, meta = null) {
-    if (Array.isArray(rowValues) || ArrayBuffer.isView(rowValues)) {
-      this.pushSample(tUs, meta?.seq ?? 0, rowValues, meta?.energyNwh ?? 0, meta?.chargeNah ?? 0);
-      return;
-    }
+  pushRow(tUs, row, meta = null) {
+    if (Array.isArray(row) || ArrayBuffer.isView(row)) return this.pushSample(tUs, meta?.seq ?? 0, row, meta?.energyNwh ?? 0, meta?.chargeNah ?? 0);
     const arr = new Float64Array(this.nCh);
-    if (rowValues && typeof rowValues === "object") {
-      for (let c = 0; c < this.nCh; c++) {
-        const ch = this.channels[c];
-        const v = rowValues[ch.id];
-        if (v !== void 0) {
-          arr[c] = this._isIntCol[c] && ch.scale && ch.scale !== 1 ? Math.round(v / ch.scale) : Number(v);
-        } else {
-          arr[c] = NaN;
-        }
-      }
+    if (row && typeof row === "object") for (let c = 0; c < this.nCh; c++) {
+      const ch = this.channels[c], v = row[ch.id];
+      arr[c] = v === void 0 ? NaN : this._int[c] && ch.scale && ch.scale !== 1 ? Math.round(v / ch.scale) : +v;
     }
     this.pushSample(tUs, meta?.seq ?? 0, arr, meta?.energyNwh ?? 0, meta?.chargeNah ?? 0);
   }
+  dropOldest(count) {
+    const k = Math.max(0, Math.min(this.n, count | 0));
+    if (k) {
+      this.head = (this.head + k) % this.cap;
+      this.n -= k;
+    }
+    return k;
+  }
+  bytesPerSample() {
+    return 28 + this.cols.reduce((s, c) => s + c.BYTES_PER_ELEMENT, 0);
+  }
+  byteSize() {
+    return this.cap * this.bytesPerSample();
+  }
+  grow(newCap) {
+    if (newCap <= this.cap) return;
+    const cp = (src) => {
+      const d = new src.constructor(newCap);
+      for (let i = 0; i < this.n; i++) d[i] = src[this.at(i)];
+      return d;
+    };
+    this.seq = cp(this.seq);
+    this.energyNwh = cp(this.energyNwh);
+    this.chargeNah = cp(this.chargeNah);
+    super.grow(newCap);
+  }
+  valueAt(c, p) {
+    if (c === -1) return this._vbusIdx < 0 || this._ibusIdx < 0 ? NaN : super.valueAt(this._vbusIdx, p) * super.valueAt(this._ibusIdx, p);
+    return super.valueAt(c, p);
+  }
   mergeSortedBatch(samples) {
-    if (!Array.isArray(samples) || samples.length === 0) return 0;
+    if (!samples?.length) return 0;
     if (this.n === 0 || samples[0].tUs > this.timeAt(this.n - 1)) {
       this._ensureRoom(samples.length);
-      for (let i = 0; i < samples.length; i++) {
-        const s = samples[i];
-        this.pushSample(s.tUs, s.seq ?? 0, s.values, s.energyNwh ?? 0, s.chargeNah ?? 0);
-      }
+      for (const s of samples) this.pushSample(s.tUs, s.seq ?? 0, s.values, s.energyNwh ?? 0, s.chargeNah ?? 0);
       return samples.length;
     }
-    const totalEst = Math.min(this.maxCap, this.n + samples.length);
-    const newCap = Math.max(this.cap, totalEst);
-    const nT = new Float64Array(newCap);
-    const nSeq = new Uint32Array(newCap);
-    const nE = new Float64Array(newCap);
-    const nQ = new Float64Array(newCap);
-    const nCols = this.cols.map((arr) => new arr.constructor(newCap));
-    let a = 0;
-    let b = 0;
-    let out = 0;
-    let added = 0;
-    let lastT = -Infinity;
-    const writeExisting = (i) => {
-      const p = this.at(i);
-      const t = this.tUs[p];
-      if (t === lastT && out > 0) return;
-      nT[out] = t;
-      nSeq[out] = this.seq[p];
-      nE[out] = this.energyNwh[p];
-      nQ[out] = this.chargeNah[p];
-      for (let c = 0; c < this.nCh; c++) nCols[c][out] = this.cols[c][p];
-      lastT = t;
-      out++;
-    };
-    const writeIncoming = (s, countAsNew = true) => {
-      const t = s.tUs;
+    const newCap = Math.max(this.cap, Math.min(this.maxCap, this.n + samples.length));
+    const nT = new Float64Array(newCap), nSeq = new Uint32Array(newCap), nE = new Float64Array(newCap), nQ = new Float64Array(newCap);
+    const nCols = this.cols.map((a2) => new a2.constructor(newCap));
+    let a = 0, b = 0, out = 0, added = 0, lastT = -Infinity;
+    const put = (t, seq, e, q, getV, ow, isNew) => {
       if (t === lastT && out > 0) {
-        const idx = out - 1;
-        if (s.values) {
-          for (let c = 0; c < this.nCh; c++) {
-            const raw = s.values[c] ?? 0;
-            nCols[c][idx] = this._isIntCol[c] ? raw | 0 : Number(raw);
-          }
-        }
+        if (ow) for (let c = 0; c < this.nCh; c++) nCols[c][out - 1] = getV(c);
         return;
       }
       nT[out] = t;
-      nSeq[out] = (s.seq ?? 0) >>> 0;
-      nE[out] = s.energyNwh ?? 0;
-      nQ[out] = s.chargeNah ?? 0;
-      for (let c = 0; c < this.nCh; c++) {
-        const raw = s.values && s.values[c] !== void 0 ? s.values[c] : 0;
-        nCols[c][out] = this._isIntCol[c] ? raw | 0 : Number(raw);
-      }
+      nSeq[out] = seq >>> 0;
+      nE[out] = e;
+      nQ[out] = q;
+      for (let c = 0; c < this.nCh; c++) nCols[c][out] = getV(c);
       lastT = t;
       out++;
-      if (countAsNew) added++;
+      if (isNew) added++;
     };
     while ((a < this.n || b < samples.length) && out < newCap) {
-      const ta = a < this.n ? this.timeAt(a) : Infinity;
-      const tb = b < samples.length ? samples[b].tUs : Infinity;
-      if (tb < ta) {
-        writeIncoming(samples[b++], true);
-      } else if (ta < tb) {
-        writeExisting(a++);
+      const ta = a < this.n ? this.timeAt(a) : Infinity, tb = b < samples.length ? samples[b].tUs : Infinity;
+      if (ta < tb) {
+        const p = this.at(a++);
+        put(this.tUs[p], this.seq[p], this.energyNwh[p], this.chargeNah[p], (c) => this.cols[c][p], false, false);
       } else {
-        writeIncoming(samples[b++], false);
-        a++;
+        const s = samples[b++], isNew = tb < ta;
+        if (!isNew) a++;
+        put(s.tUs, s.seq ?? 0, s.energyNwh ?? 0, s.chargeNah ?? 0, (c) => {
+          const r = s.values?.[c] ?? 0;
+          return this._int[c] ? r | 0 : +r;
+        }, !!s.values, isNew);
       }
     }
     this.cap = newCap;
@@ -2434,65 +957,167 @@ var SampleRing = class {
     this.n = out;
     return added;
   }
-  clear() {
-    this.head = 0;
-    this.n = 0;
+};
+
+// web/js/libs/tsgraph/src/datasource-lite.js
+var fin3 = Number.isFinite;
+function buildLiteSeries({ a, b, t0Us, ring, chunks, seriesSpecs: specs = [], nCh, anchors }) {
+  const r = ring?.n ? ring : null, c0 = !r && chunks?.[0]?.t?.length ? chunks[0] : null;
+  const cols = /* @__PURE__ */ new Set(), nCols = nCh ?? r?.nCh ?? (c0?.nCh || specs.length || 1);
+  for (const s of specs) {
+    const k = Number.isInteger(s.colIdx) ? s.colIdx : s.chIdx;
+    if (k >= 0) cols.add(k);
+    if (s.derive) for (let c = 0; c < nCols; c++) cols.add(c);
   }
-  dropOldest(count) {
-    const k = Math.max(0, Math.min(this.n, count | 0));
-    if (!k) return 0;
-    this.head = (this.head + k) % this.cap;
-    this.n -= k;
-    return k;
-  }
-  bytesPerSample() {
-    let colBytes = 0;
-    for (const col of this.cols) colBytes += col.BYTES_PER_ELEMENT;
-    return 28 + colBytes;
-  }
-  byteSize() {
-    return this.cap * this.bytesPerSample();
-  }
-  grow(newCap) {
-    if (newCap <= this.cap) return;
-    const copyArr = (src) => {
-      const dst = new src.constructor(newCap);
-      for (let i = 0; i < this.n; i++) dst[i] = src[this.at(i)];
-      return dst;
-    };
-    this.tUs = copyArr(this.tUs);
-    this.seq = copyArr(this.seq);
-    this.energyNwh = copyArr(this.energyNwh);
-    this.chargeNah = copyArr(this.chargeNah);
-    this.cols = this.cols.map(copyArr);
-    this.head = 0;
-    this.cap = newCap;
-  }
-  at(i) {
-    return (this.head + i) % this.cap;
-  }
-  timeAt(i) {
-    return this.tUs[this.at(i)];
-  }
-  lowerBound(tMin) {
-    return ringLowerBound(this.n, tMin, (i) => this.timeAt(i));
-  }
-  valueAt(colIdx, physIdx) {
-    if (colIdx === -1) {
-      if (this._vbusIdx < 0 || this._ibusIdx < 0) return NaN;
-      const v = this.cols[this._vbusIdx][physIdx] * (this.channels[this._vbusIdx].scale ?? 1);
-      const a = this.cols[this._ibusIdx][physIdx] * (this.channels[this._ibusIdx].scale ?? 1);
-      return v * a;
+  const ysMap = /* @__PURE__ */ new Map(), ysById = /* @__PURE__ */ new Map(), loById = /* @__PURE__ */ new Map(), hiById = /* @__PURE__ */ new Map(), empty = /* @__PURE__ */ new Map();
+  let xs = new Float64Array(0);
+  const srcN = r ? r.n : c0 ? c0.n || c0.t.length : 0;
+  if (srcN) {
+    const getT = r ? (i) => r.timeAt(i) : (i) => c0.t[i], dc = c0 && (c0.v || c0.mean);
+    const getV = r ? (i, c) => r.valueAt(c, r.at(i)) : (i, c) => dc?.[c]?.[i] ?? NaN;
+    const lb = (t) => r ? r.lowerBound(t) : ringLowerBound(srcN, t, getT);
+    const s0 = Math.max(0, lb(a) - 1), s1 = Math.min(srcN, lb(b + 1) + 1), n = Math.max(0, s1 - s0);
+    xs = new Float64Array(n);
+    for (const c of cols) ysMap.set(c, new Float64Array(n));
+    for (let i = 0; i < n; i++) {
+      xs[i] = (getT(s0 + i) - t0Us) * 1e-6;
+      for (const c of cols) ysMap.get(c)[i] = getV(s0 + i, c);
     }
-    const ch = this.channels[colIdx];
-    if (!ch) return 0;
-    const scale = ch.scale ?? 1;
-    return scale === 1 ? this.cols[colIdx][physIdx] : this.cols[colIdx][physIdx] * scale;
   }
-  latestPhysIdx() {
-    return this.n > 0 ? this.at(this.n - 1) : -1;
+  const reg = (id, y) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const v of y) if (fin3(v)) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    ysById.set(id, y);
+    loById.set(id, lo);
+    hiById.set(id, hi);
+  };
+  const p = { tSec: 0, _i: 0, get: (k) => (typeof k === "number" ? ysMap.get(k) : ysById.get(k))?.[p._i] ?? NaN };
+  p.getMin = p.getMax = p.get;
+  for (const s of specs) {
+    const k = Number.isInteger(s.colIdx) ? s.colIdx : s.chIdx;
+    if (!s.derive && !s.integrateFrom && ysMap.has(k)) reg(s.id, ysMap.get(k));
+  }
+  for (const s of specs) {
+    if (s.derive) {
+      const y = new Float64Array(xs.length);
+      for (let i = 0; i < xs.length; i++) {
+        p._i = i;
+        p.tSec = xs[i];
+        const v = +s.derive(p, i, { ysMap, t0Us });
+        y[i] = fin3(v) ? v : NaN;
+      }
+      reg(s.id, y);
+    } else if (s.integrateFrom && ysById.has(s.integrateFrom)) {
+      const src = ysById.get(s.integrateFrom), y = new Float64Array(xs.length), mg = s.maxGapSec || 5, sc = s.integrateScale ?? 1 / 3600;
+      let acc = 0, px = NaN, py = NaN, lf = -1;
+      for (let i = 0; i < xs.length; i++) {
+        const xv = xs[i], yv = src[i];
+        if (!fin3(xv) || !fin3(yv)) {
+          y[i] = px = py = NaN;
+          continue;
+        }
+        if (fin3(px) && xv > px && xv - px <= mg) acc += 0.5 * (py + yv) * (xv - px) * sc;
+        y[i] = acc;
+        px = xv;
+        py = yv;
+        lf = i;
+      }
+      const av = s.anchorKey ? anchors?.[s.anchorKey] : null, off = fin3(av) && lf >= 0 ? av - y[lf] : 0;
+      if (off) {
+        for (let i = 0; i < xs.length; i++) if (fin3(y[i])) y[i] += off;
+      }
+      reg(s.id, y);
+    }
+  }
+  return { xs, ysMap, ysById, yMinById: empty, yMaxById: empty, loById, hiById };
+}
+var LiteSource = class {
+  constructor(id, kind, markers) {
+    this.id = id;
+    this.kind = kind;
+    this._ls = /* @__PURE__ */ new Set();
+    this._m = new Map(Object.entries(markers || {}));
+  }
+  _emit(i) {
+    for (const cb of [...this._ls]) try {
+      cb(i);
+    } catch {
+    }
+  }
+  onUpdate(cb) {
+    if (typeof cb !== "function") return () => {
+    };
+    this._ls.add(cb);
+    return () => this._ls.delete(cb);
+  }
+  getMarkers(id) {
+    return this._m.get(id) || [];
   }
 };
+var LiveRingDataSource = class extends LiteSource {
+  constructor({ id = "live", columns = [{ id: "ch0", scale: 1 }], cap = 8192, maxCap = 1728e3, ring = null, t0Us = 0, markers = null } = {}) {
+    super(id, "live", markers);
+    this.ring = ring || new SampleRing(columns, cap, maxCap);
+    this.t0Us = t0Us;
+  }
+  push(tUs, vals, meta = null) {
+    this.pushBatch([{ tUs, values: vals, ...meta }]);
+  }
+  pushBatch(list) {
+    if (!list?.length) return;
+    if (!this.t0Us && fin3(list[0].tUs)) this.t0Us = list[0].tUs;
+    for (const s of list) this.ring.pushRow(s.tUs, s.values, s);
+    this._emit({ reason: "samples" });
+  }
+  addMarker(id, ev) {
+    (this._m.get(id) || this._m.set(id, []).get(id)).push(ev);
+    this._emit({ reason: "markers", markerId: id });
+  }
+  clear() {
+    this.ring.clear();
+    this.t0Us = 0;
+    this._emit({ reason: "clear" });
+  }
+  getLiveRing() {
+    return this.ring;
+  }
+  getT0Us() {
+    return this.t0Us || (this.ring.n ? this.ring.timeAt(0) : 0);
+  }
+  getBounds() {
+    return this.ring.n ? { startUs: this.ring.timeAt(0), endUs: this.ring.timeAt(this.ring.n - 1) } : { startUs: this.t0Us, endUs: this.t0Us };
+  }
+  getCoverageBands(a, b) {
+    const st = this.ring.n ? this.ring.timeAt(0) : 0, t0 = this.getT0Us();
+    return this.ring.n && a < st && st > t0 && Math.min(b, st) > Math.max(a, t0) ? [{ from: Math.max(a, t0), to: Math.min(b, st), kind: "nodata" }] : [];
+  }
+};
+var MemoryDataSource = class extends LiteSource {
+  constructor({ id = "memory", tUs, columns, schema = null, t0Us = null, markers = null } = {}) {
+    super(id, "offline", markers);
+    const ts = Float64Array.from(tUs || []), cols = (columns || []).map((c) => ArrayBuffer.isView(c) ? c : Float32Array.from(c));
+    this.n = ts.length;
+    this.nCh = cols.length;
+    this.schema = schema || cols.map((_, i) => ({ id: `ch${i}`, label: `Ch ${i + 1}`, unit: "", colIdx: i }));
+    this.t0Us = t0Us ?? (ts[0] || 0);
+    this.startUs = ts[0] ?? this.t0Us;
+    this.endUs = ts[this.n - 1] ?? this.t0Us;
+    this._c = this.n && cols.length ? { tier: "raw", nCh: cols.length, bucketUs: 0, t0Us: this.t0Us, n: this.n, t: ts, v: cols, from: ts[0], to: ts[this.n - 1] + 1 } : null;
+  }
+  getT0Us() {
+    return this.t0Us;
+  }
+  getBounds() {
+    return { startUs: this.startUs, endUs: this.endUs };
+  }
+  getChunks() {
+    return { chunks: this._c ? [this._c] : [], fallbackChunks: [], liveIsThrottled: false, tier: "raw" };
+  }
+};
+MemoryDataSource.fromArrays = (o) => new MemoryDataSource(o);
 
 // web/js/libs/tsgraph/src/log/intervals.js
 function mergeIntervals(list) {
@@ -2755,7 +1380,7 @@ var requestPersist = defaultIdb.requestPersist;
 // web/js/libs/tsgraph/src/log/histstore.js
 var MOBILE_RAM_LIMIT_BYTES = 10 * 1024 * 1024;
 var DESKTOP_RAM_LIMIT_BYTES = 32 * 1024 * 1024;
-function isCoarsePointerDevice() {
+function isCoarsePointerDevice2() {
   try {
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
       if (window.matchMedia("(pointer: coarse)").matches) return true;
@@ -2767,7 +1392,7 @@ function isCoarsePointerDevice() {
   }
   return false;
 }
-function defaultRamLimitBytes(isMobile = isCoarsePointerDevice()) {
+function defaultRamLimitBytes(isMobile = isCoarsePointerDevice2()) {
   return isMobile ? MOBILE_RAM_LIMIT_BYTES : DESKTOP_RAM_LIMIT_BYTES;
 }
 var HistBudget = class {
@@ -3862,10 +2487,10 @@ function buildSeries(o) {
                 const iLo = minCols[ibusIdx][i];
                 const iHi = maxCols[ibusIdx][i];
                 const p1 = vLo * iLo;
-                const p2 = vLo * iHi;
+                const p22 = vLo * iHi;
                 const p3 = vHi * iLo;
                 const p4 = vHi * iHi;
-                updateMinMax(ch, k, Math.min(mp, p1, p2, p3, p4), Math.max(mp, p1, p2, p3, p4));
+                updateMinMax(ch, k, Math.min(mp, p1, p22, p3, p4), Math.max(mp, p1, p22, p3, p4));
               } else {
                 updateMinMax(ch, k, mp, mp);
               }
@@ -4382,20 +3007,20 @@ function makeSignal() {
   const sig = {
     cancelled: false,
     _wake: null,
-    onCancel(fn) {
-      if (typeof fn !== "function") return () => {
+    onCancel(fn2) {
+      if (typeof fn2 !== "function") return () => {
       };
       if (sig.cancelled) {
         try {
-          fn();
+          fn2();
         } catch {
         }
         return () => {
         };
       }
-      listeners.push(fn);
+      listeners.push(fn2);
       return () => {
-        const idx = listeners.indexOf(fn);
+        const idx = listeners.indexOf(fn2);
         if (idx >= 0) listeners.splice(idx, 1);
       };
     },
@@ -4411,9 +3036,9 @@ function makeSignal() {
         }
       }
       const fns = listeners.splice(0);
-      for (const fn of fns) {
+      for (const fn2 of fns) {
         try {
-          fn();
+          fn2();
         } catch {
         }
       }
@@ -5388,98 +4013,6 @@ function parseCsvDataset(text, { delimiter = null, timeColumn = null } = {}) {
     n
   };
 }
-var LiveRingDataSource = class {
-  constructor({
-    id = "live",
-    columns = [{ id: "ch0", scale: 1 }],
-    cap = 8192,
-    maxCap = 1728e3,
-    ring = null,
-    t0Us = 0,
-    markers = null
-  } = {}) {
-    this.id = id;
-    this.kind = "live";
-    this.ring = ring || new SampleRing(columns, cap, maxCap);
-    this.t0Us = t0Us;
-    this._markers = /* @__PURE__ */ new Map();
-    if (markers && typeof markers === "object") {
-      for (const [k, list] of Object.entries(markers)) {
-        this._markers.set(k, Array.isArray(list) ? list : []);
-      }
-    }
-    this._em = createEmitter();
-  }
-  push(tUs, values, meta = null) {
-    if (!this.t0Us && Number.isFinite(tUs)) this.t0Us = tUs;
-    this.ring.pushRow(tUs, values, meta);
-    this._em.emit({ reason: "samples" });
-  }
-  pushBatch(samples) {
-    if (!Array.isArray(samples) || !samples.length) return;
-    if (!this.t0Us && Number.isFinite(samples[0].tUs)) this.t0Us = samples[0].tUs;
-    for (const s of samples) {
-      this.ring.pushRow(s.tUs, s.values, s);
-    }
-    this._em.emit({ reason: "samples" });
-  }
-  addMarker(markerId, ev) {
-    let list = this._markers.get(markerId);
-    if (!list) {
-      list = [];
-      this._markers.set(markerId, list);
-    }
-    list.push(ev);
-    this._em.emit({ reason: "markers", markerId });
-  }
-  clear() {
-    this.ring.clear();
-    this.t0Us = 0;
-    this._em.emit({ reason: "clear" });
-  }
-  getLiveRing() {
-    return this.ring;
-  }
-  getHistStore() {
-    return null;
-  }
-  getT0Us() {
-    return this.t0Us || (this.ring.n ? this.ring.timeAt(0) : 0);
-  }
-  getBounds() {
-    if (!this.ring.n) return { startUs: this.t0Us, endUs: this.t0Us };
-    return { startUs: this.ring.timeAt(0), endUs: this.ring.timeAt(this.ring.n - 1) };
-  }
-  getMarkers(markerId) {
-    return this._markers.get(markerId) || [];
-  }
-  getChunks() {
-    return { chunks: [], fallbackChunks: [], liveIsThrottled: false };
-  }
-  getCoverageBands(aUs, bUs) {
-    if (!this.ring.n) return [];
-    const startUs = this.ring.timeAt(0);
-    return coverageBands({
-      a: aUs,
-      b: bUs,
-      t0Us: this.getT0Us(),
-      ringStart: startUs,
-      logged: false,
-      chunks: []
-    });
-  }
-  getHoles() {
-    return null;
-  }
-  requestViewport() {
-    return Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
-  }
-  cancelViewport() {
-  }
-  onUpdate(cb) {
-    return this._em.on(cb);
-  }
-};
 var OfflineDataSource = class _OfflineDataSource {
   constructor({
     id = "offline",
@@ -5620,6 +4153,9 @@ var OfflineDataSource = class _OfflineDataSource {
   getHoles() {
     return null;
   }
+  buildSeries(opts) {
+    return buildSeries(opts);
+  }
   requestViewport() {
     return Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
   }
@@ -5664,6 +4200,9 @@ var BackendLodDataSource = class {
   getAnchors() {
     return this._hooks.getAnchors?.() ?? null;
   }
+  buildSeries(opts) {
+    return this._hooks.buildSeries ? this._hooks.buildSeries(opts) : buildSeries(opts);
+  }
   requestViewport(aUs, bUs, opts) {
     return this._hooks.requestViewport?.(aUs, bUs, opts) ?? Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
   }
@@ -5680,299 +4219,120 @@ var BackendLodDataSource = class {
   }
 };
 
-// web/js/libs/tsgraph/src/chart.js
-var AXIS_STROKE = "#b8bcc4";
-var GRID_STROKE = "rgba(255,255,255,0.09)";
-var TICK_STROKE = "rgba(255,255,255,0.18)";
-var TITLE_HEIGHT = 27;
-var DRAG_PX_THRESHOLD = 5;
-var ZOOM_FACTOR = 1.15;
-var MIN_PINCH_DIST_PX = 8;
-var MOBILE_LIVE_FRAME_MS = 33;
-function withGaps(ys) {
-  let i = 0;
-  while (i < ys.length && !Number.isNaN(ys[i])) i++;
-  if (i === ys.length) return ys;
-  const out = Array.from(ys);
-  for (; i < out.length; i++) if (Number.isNaN(out[i])) out[i] = null;
-  return out;
+// web/js/libs/tsgraph/src/chart-lite.js
+var BANDS = {
+  loading: ["rgba(239,68,68,.12)", "rgba(250,204,21,.35)", "#fef08a", "loading\u2026"],
+  refining: ["rgba(56,189,248,.06)", "rgba(56,189,248,.2)", "#bae6fd", "refining\u2026"],
+  nodata: ["rgba(148,163,184,.07)", "rgba(148,163,184,.28)", "#cbd5e1", "no data"]
+};
+var fin4 = Number.isFinite;
+var limKey = (p, a, m) => m ? `${p}:${a}` : p;
+var el = (t, p) => Object.assign(document.createElement(t), p);
+var clip = (u, fn2) => {
+  const { ctx, bbox: b } = u;
+  if (!ctx || b.width <= 0 || b.height <= 0) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(b.left, b.top, b.width, b.height);
+  ctx.clip();
+  fn2(ctx, b, u.dpr || 1);
+  ctx.restore();
+};
+var stRef = () => typeof localStorage !== "undefined" ? localStorage : null;
+var withGaps = (ys) => ys.some?.(Number.isNaN) ? Array.from(ys, (v) => Number.isNaN(v) ? null : v) : ys;
+function formatSeriesValue(s, val, mn = NaN, mx = NaN) {
+  if (s?.formatTooltip) return s.formatTooltip(val, mn, mx, s);
+  if (!fin4(val)) return "--";
+  const d = Number.isInteger(s?.decimals) ? s.decimals : 3, rd = Math.min(3, d);
+  return `${val.toFixed(d)}${s?.unit ? ` ${s.unit}` : ""}${fin4(mn) && fin4(mx) && Math.abs(mx - mn) > 1e-6 ? ` (${mn.toFixed(rd)}\u2013${mx.toFixed(rd)})` : ""}`;
 }
-function fmtClock(sec) {
-  if (!Number.isFinite(sec)) return "--";
-  const neg = sec < 0;
-  let ms = Math.round(Math.abs(sec) * 1e3);
-  const h = Math.floor(ms / 36e5);
-  ms -= h * 36e5;
-  const m = Math.floor(ms / 6e4);
-  ms -= m * 6e4;
-  const s = Math.floor(ms / 1e3);
-  ms -= s * 1e3;
-  const p2 = (v) => String(v).padStart(2, "0");
-  return `${neg ? "\u2212" : ""}${h}:${p2(m)}:${p2(s)}.${String(ms).padStart(3, "0")}`;
+var classifyTouchGesture = (dx, dy, ptrs = 1, { thresholdPx = 6, canScrollY = false } = {}) => ptrs >= 2 ? "pinch" : Math.hypot(dx, dy) < thresholdPx ? "undecided" : canScrollY && Math.abs(dy) > Math.abs(dx) * 1.25 ? "scroll" : "pan";
+function computePinchRange({ xMin, xMax, live = false, prevMidFrac = 0.5, curMidFrac = 0.5, prevDist = 0, curDist = 0, minSpan = MIN_SPAN_SECONDS, maxSpan = MAX_SPAN_SECONDS }) {
+  if (!(prevDist >= 8 && curDist >= 8)) return null;
+  const cur = Math.max(minSpan, +xMax - +xMin), next = clamp(cur * (prevDist / curDist), minSpan, maxSpan);
+  const nx = live ? xMax - next : xMin + prevMidFrac * cur - curMidFrac * next;
+  return { xMin: nx, xMax: live ? xMax : nx + next, spanSeconds: next, live: !!live };
 }
-function fmtWallClock(epochUs) {
-  if (!Number.isFinite(epochUs)) return "--";
-  const d = new Date(epochUs / 1e3);
-  if (Number.isNaN(d.getTime())) return "--";
-  const p2 = (v) => String(v).padStart(2, "0");
-  const p3 = (v) => String(v).padStart(3, "0");
-  return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${p3(d.getMilliseconds())}`;
-}
-function formatSeriesValue(series, val, minVal = NaN, maxVal = NaN) {
-  if (typeof series?.formatTooltip === "function") {
-    return series.formatTooltip(val, minVal, maxVal, series);
-  }
-  if (!Number.isFinite(val)) return "--";
-  const dec = Number.isInteger(series?.decimals) ? series.decimals : 3;
-  let txt = series?.unit ? `${val.toFixed(dec)} ${series.unit}` : val.toFixed(dec);
-  if (Number.isFinite(minVal) && Number.isFinite(maxVal) && Math.abs(maxVal - minVal) > 1e-6) {
-    const rDec = dec > 3 ? 3 : dec;
-    txt += ` (${minVal.toFixed(rDec)}\u2013${maxVal.toFixed(rDec)})`;
-  }
-  return txt;
-}
-function classifyTouchGesture(dx, dy, pointerCount = 1, { thresholdPx = 6, canScrollY = false } = {}) {
-  if (pointerCount >= 2) return "pinch";
-  const adx = Math.abs(dx);
-  const ady = Math.abs(dy);
-  if (Math.hypot(adx, ady) < thresholdPx) return "undecided";
-  if (canScrollY && ady > adx * 1.25) return "scroll";
-  return "pan";
-}
-function computePinchRange({
-  xMin,
-  xMax,
-  live = false,
-  prevMidFrac = 0.5,
-  curMidFrac = 0.5,
-  prevDist = 0,
-  curDist = 0,
-  minSpan = MIN_SPAN_SECONDS,
-  maxSpan = MAX_SPAN_SECONDS
-}) {
-  if (!(prevDist >= MIN_PINCH_DIST_PX && curDist >= MIN_PINCH_DIST_PX)) return null;
-  const curSpan = Math.max(minSpan, Number(xMax) - Number(xMin));
-  const factor = prevDist / curDist;
-  const newSpan = clamp(curSpan * factor, minSpan, maxSpan);
-  if (live) {
-    return {
-      xMin: xMax - newSpan,
-      xMax,
-      spanSeconds: newSpan,
-      live: true
-    };
-  }
-  const anchorVal = xMin + prevMidFrac * curSpan;
-  const newXMin = anchorVal - curMidFrac * newSpan;
-  return {
-    xMin: newXMin,
-    xMax: newXMin + newSpan,
-    spanSeconds: newSpan,
-    live: false
-  };
-}
-function axisPad(lo, hi, padFrac = 0.08) {
-  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
-  if (lo === hi) {
-    const pad2 = Math.abs(lo) * 0.05 || 0.1;
-    return [lo - pad2, hi + pad2];
-  }
-  const pad = (hi - lo) * padFrac;
-  return [lo - pad, hi + pad];
-}
-function resolveAxisYRange(limit, dataLo, dataHi, currentRange = [0, 1], autoPad = 0.08) {
-  const autoRange = Number.isFinite(dataLo) && Number.isFinite(dataHi) ? axisPad(dataLo, dataHi, autoPad) : Array.isArray(currentRange) && currentRange.length === 2 ? [currentRange[0], currentRange[1]] : [0, 1];
-  if (!limit || limit.mode === "auto") return autoRange;
-  if (limit.mode === "lock") {
-    if (Number.isFinite(limit.min) && Number.isFinite(limit.max) && limit.max > limit.min) {
-      return [limit.min, limit.max];
-    }
-    return Array.isArray(currentRange) && currentRange.length === 2 ? [currentRange[0], currentRange[1]] : autoRange;
-  }
-  const hasMin = limit.min !== null && limit.min !== void 0 && Number.isFinite(limit.min);
-  const hasMax = limit.max !== null && limit.max !== void 0 && Number.isFinite(limit.max);
-  if (hasMin && hasMax && limit.max > limit.min) {
-    return [limit.min, limit.max];
-  }
-  if (hasMin) {
-    let hi = autoRange[1];
-    if (!Number.isFinite(hi) || hi <= limit.min) {
-      hi = limit.min + (Math.abs(limit.min) * 0.1 || 1);
-    }
-    return [limit.min, hi];
-  }
-  if (hasMax) {
-    let lo = autoRange[0];
-    if (!Number.isFinite(lo) || lo >= limit.max) {
-      lo = limit.max - (Math.abs(limit.max) * 0.1 || 1);
-    }
-    return [lo, limit.max];
-  }
-  return autoRange;
+function resolveAxisYRange(limit, lo, hi, cur = [0, 1], pad = 0.08) {
+  const auto = fin4(lo) && fin4(hi) ? ((d) => [lo - d, hi + d])((hi - lo) * pad || Math.abs(lo) * 0.05 || 0.1) : cur?.length === 2 ? [...cur] : [0, 1];
+  if (!limit || limit.mode === "auto") return auto;
+  if (limit.mode === "lock") return fin4(limit.min) && fin4(limit.max) && limit.max > limit.min ? [limit.min, limit.max] : cur?.length === 2 ? [...cur] : auto;
+  const hMn = limit.min != null && fin4(limit.min), hMx = limit.max != null && fin4(limit.max);
+  if (hMn && hMx && limit.max > limit.min) return [limit.min, limit.max];
+  if (hMn) return [limit.min, auto[1] > limit.min ? auto[1] : limit.min + (Math.abs(limit.min) * 0.1 || 1)];
+  if (hMx) return [auto[0] < limit.max ? auto[0] : limit.max - (Math.abs(limit.max) * 0.1 || 1), limit.max];
+  return auto;
 }
 function detectOffscreenClipping(xs, ys, yMin, yMax, { envMin = null, envMax = null } = {}) {
-  if (!xs || !ys || !xs.length || !Number.isFinite(yMin) || !Number.isFinite(yMax)) {
-    return { over: null, under: null };
-  }
-  const n = Math.min(xs.length, ys.length);
-  let overPeak = -Infinity;
-  let overPeakX = 0;
-  let overCount = 0;
-  const overSpans = [];
-  let inOver = false;
-  let underTrough = Infinity;
-  let underTroughX = 0;
-  let underCount = 0;
-  const underSpans = [];
-  let inUnder = false;
-  for (let i = 0; i < n; i++) {
-    const v = ys[i];
-    const x = xs[i];
-    if (v === null || v === void 0 || !Number.isFinite(v) || !Number.isFinite(x)) {
-      inOver = false;
-      inUnder = false;
+  if (!xs?.length || !ys?.length || !fin4(yMin) || !fin4(yMax)) return { over: null, under: null };
+  const ov = { e: -Infinity, x: 0, n: 0, on: 0, s: [] }, un = { e: Infinity, x: 0, n: 0, on: 0, s: [] };
+  const hit = (st, v, x, b) => {
+    st.n++;
+    if (b) {
+      st.e = v;
+      st.x = x;
+    }
+    st.on ? st.s[st.s.length - 1][1] = x : (st.s.push([x, x]), st.on = 1);
+  };
+  for (let i = 0, n = Math.min(xs.length, ys.length); i < n; i++) {
+    const v = ys[i], x = xs[i];
+    if (v == null || !fin4(v) || !fin4(x)) {
+      ov.on = un.on = 0;
       continue;
     }
-    const hiV = envMax && Number.isFinite(envMax[i]) ? Math.max(v, envMax[i]) : v;
-    const loV = envMin && Number.isFinite(envMin[i]) ? Math.min(v, envMin[i]) : v;
-    if (hiV > yMax) {
-      overCount++;
-      if (hiV > overPeak) {
-        overPeak = hiV;
-        overPeakX = x;
-      }
-      if (!inOver) {
-        overSpans.push([x, x]);
-        inOver = true;
-      } else {
-        overSpans[overSpans.length - 1][1] = x;
-      }
-    } else {
-      inOver = false;
-    }
-    if (loV < yMin) {
-      underCount++;
-      if (loV < underTrough) {
-        underTrough = loV;
-        underTroughX = x;
-      }
-      if (!inUnder) {
-        underSpans.push([x, x]);
-        inUnder = true;
-      } else {
-        underSpans[underSpans.length - 1][1] = x;
-      }
-    } else {
-      inUnder = false;
-    }
+    const hi = envMax && fin4(envMax[i]) ? Math.max(v, envMax[i]) : v, lo = envMin && fin4(envMin[i]) ? Math.min(v, envMin[i]) : v;
+    hi > yMax ? hit(ov, hi, x, hi > ov.e) : ov.on = 0;
+    lo < yMin ? hit(un, lo, x, lo < un.e) : un.on = 0;
   }
-  return {
-    over: overCount > 0 ? { peak: overPeak, peakX: overPeakX, spans: overSpans } : null,
-    under: underCount > 0 ? { trough: underTrough, troughX: underTroughX, spans: underSpans } : null
-  };
+  return { over: ov.n ? { peak: ov.e, peakX: ov.x, spans: ov.s } : null, under: un.n ? { trough: un.e, troughX: un.x, spans: un.s } : null };
 }
-function persistPlotRatios(persistKey, ratios, storage = typeof localStorage !== "undefined" ? localStorage : null) {
-  if (!persistKey || !storage || !ratios || typeof ratios !== "object") return false;
+var persistPlotRatios = (k, r, st = stRef()) => {
   try {
-    storage.setItem(`tsgraph.ratios.${persistKey}`, JSON.stringify(ratios));
+    if (!k || !st || !r || typeof r !== "object") return false;
+    st.setItem(`tsgraph.ratios.${k}`, JSON.stringify(r));
     return true;
   } catch {
     return false;
   }
-}
-function loadPlotRatios(persistKey, storage = typeof localStorage !== "undefined" ? localStorage : null) {
-  if (!persistKey || !storage) return null;
+};
+var loadPlotRatios = (k, st = stRef()) => {
   try {
-    const raw = storage.getItem(`tsgraph.ratios.${persistKey}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : null;
+    const p = k && st && JSON.parse(st.getItem(`tsgraph.ratios.${k}`) || "null");
+    return p && typeof p === "object" ? p : null;
   } catch {
     return null;
   }
-}
-function axisStyle(extra) {
-  return {
-    stroke: AXIS_STROKE,
-    grid: { stroke: GRID_STROKE, width: 1 },
-    ticks: { stroke: TICK_STROKE, width: 1 },
-    ...extra
-  };
-}
-function axisLimitKey(plotId, axisId, multiAxis) {
-  return multiAxis ? `${plotId}:${axisId}` : plotId;
-}
-function scaleKeyForAxis(axis, idx) {
-  return idx === 0 ? "y" : `y_${axis.id}`;
-}
-function pickThreshold(spanSeconds) {
-  return Math.max(spanSeconds * 0.02, 0.02);
-}
+};
 var LockStepChartGroup = class {
-  constructor(plotAreaEl, {
-    config = null,
-    dataSource = null,
-    inspectBarEl = null,
-    onMarkerPick = null,
-    onLiveChange = null,
-    onViewChange = null,
-    onWindowChange = null,
-    onRatiosChange = null,
-    onInspectChange = null
-  } = {}) {
+  constructor(plotAreaEl, opts = {}) {
     this._plotArea = plotAreaEl;
-    this._inspectBarEl = inspectBarEl;
-    this.onMarkerPick = onMarkerPick;
-    this.onLiveChange = onLiveChange;
-    this.onViewChange = onViewChange;
-    this.onWindowChange = onWindowChange;
-    this.onRatiosChange = onRatiosChange;
-    this.onInspectChange = onInspectChange;
-    this.config = normalizeConfig(config || {});
-    this.dataSource = dataSource || null;
+    this._inspectBarEl = opts.inspectBarEl || null;
+    this._seriesBuilder = typeof opts.seriesBuilder === "function" ? opts.seriesBuilder : null;
+    for (const k of ["onMarkerPick", "onLiveChange", "onViewChange", "onWindowChange", "onRatiosChange", "onInspectChange"]) this[k] = opts[k] || null;
+    this.config = normalizeConfig(opts.config || {});
+    this.dataSource = opts.dataSource || null;
     this.dirty = true;
     this.live = this.config.timeline.liveLock;
     this.windowSeconds = this.config.timeline.defaultWindowSec;
     this.lastView = null;
-    this._visibleBySeries = /* @__PURE__ */ new Map();
-    this._visibleByMarker = /* @__PURE__ */ new Map();
-    this._selectedMarkers = /* @__PURE__ */ new Map();
-    this._yLimits = /* @__PURE__ */ new Map();
-    this._plotRatios = /* @__PURE__ */ new Map();
+    this._visS = /* @__PURE__ */ new Map();
+    this._visM = /* @__PURE__ */ new Map();
+    this._selM = /* @__PURE__ */ new Map();
+    this._yLim = /* @__PURE__ */ new Map();
+    this._ratios = /* @__PURE__ */ new Map();
+    this._hooks = { drawClear: [], drawAxes: [], drawSeries: [], draw: [] };
     this._subplots = [];
     this._splitters = [];
-    this._ac = null;
-    this._lastSeries = null;
     this._bands = [];
-    this._bandPatterns = /* @__PURE__ */ new Map();
-    this._captureT0Us = 0;
-    this._tNow = 0;
-    this._xMin = 0;
+    this._lastSeries = this._lastPtr = this._pinned = this._ro = null;
+    this._t0Us = this._tNow = this._xMin = this._vA = this._vB = this._lastMs = 0;
     this._xMax = this.windowSeconds;
-    this._viewA = 0;
-    this._viewB = 0;
-    this._lastPointer = null;
-    this._pinnedInspect = null;
-    this._lastLiveDrawMs = 0;
-    this._syncKey = `tsg-sync-${Math.random().toString(36).slice(2)}`;
-    this._sync = { key: this._syncKey };
-    this._tooltipEl = typeof document !== "undefined" ? document.createElement("div") : null;
-    if (this._tooltipEl) {
-      this._tooltipEl.className = "tsg-tooltip";
-      this._tooltipEl.hidden = true;
-      document.body?.appendChild?.(this._tooltipEl);
-    }
+    this._sync = { key: `tsg-${Math.random().toString(36).slice(2)}` };
+    this._tip = typeof document !== "undefined" ? document.body?.appendChild?.(el("div", { className: "tsg-tooltip", hidden: true })) : null;
     this._gapAc = new AbortController();
-    this._ro = null;
     if (plotAreaEl) {
-      this._wireGapHover(plotAreaEl, this._gapAc.signal);
-      this._wirePlotInteraction(plotAreaEl, this._gapAc.signal);
-      if (typeof ResizeObserver === "function") {
-        this._ro = new ResizeObserver(() => {
-          if (this._subplots.length) this.resize();
-        });
-        this._ro.observe(plotAreaEl);
-      }
+      this._wireInteraction(plotAreaEl, this._gapAc.signal);
+      if (typeof ResizeObserver === "function") (this._ro = new ResizeObserver(() => this._subplots.length && this.resize())).observe(plotAreaEl);
     }
     this._applyConfig(this.config, { force: true });
   }
@@ -5988,1261 +4348,743 @@ var LockStepChartGroup = class {
   get liveLock() {
     return this.live;
   }
+  addDrawHook(st, fn2) {
+    if (!this._hooks[st] || typeof fn2 !== "function") return () => {
+    };
+    this._hooks[st].push(fn2);
+    const offs = this._subplots.map((sub) => sub.chart.addHook(st, (u) => fn2(u, sub)));
+    this.dirty = true;
+    return () => {
+      const i = this._hooks[st].indexOf(fn2);
+      if (i >= 0) this._hooks[st].splice(i, 1);
+      offs.forEach((o) => o());
+      this.dirty = true;
+    };
+  }
   setDataSource(ds) {
     this.dataSource = ds || null;
     this.dirty = true;
   }
-  setConfig(rawConfig, { force = false } = {}) {
-    const next = normalizeConfig(rawConfig || {});
-    const changed = this._applyConfig(next, { force });
+  setConfig(raw, { force = false } = {}) {
+    const chg = this._applyConfig(normalizeConfig(raw || {}), { force });
     this.dirty = true;
-    return changed;
+    if (chg) {
+      this._applyXScales();
+      if (this.dataSource && this._subplots.length) this.update({ force: true });
+    }
+    return chg;
   }
   _applyConfig(next, { force = false } = {}) {
-    const sig = JSON.stringify({
-      plots: next.plots.map((p) => [p.id, p.label, p.axes.map((a) => [a.id, a.side, a.label, a.unit])]),
-      series: next.series.map((s) => [s.id, s.plotId, s.axisId, s.color, s.width, s.unit])
-    });
+    const sig = JSON.stringify([next.plots.map((p) => [p.id, p.label, p.sharedAxis, p.axes.map((a) => [a.id, a.side, a.label, a.unit, a.color])]), next.series.map((s) => [s.id, s.plotId, s.axisId, s.color, s.width, s.unit])]);
     this.config = next;
-    for (const s of next.series) {
-      if (!this._visibleBySeries.has(s.id)) this._visibleBySeries.set(s.id, s.defaultOn);
-    }
-    for (const m of next.markers) {
-      if (!this._visibleByMarker.has(m.id)) this._visibleByMarker.set(m.id, m.defaultOn);
-    }
+    for (const s of next.series) if (!this._visS.has(s.id)) this._visS.set(s.id, s.defaultOn);
+    for (const m of next.markers) if (!this._visM.has(m.id)) this._visM.set(m.id, m.defaultOn);
+    const saved = next.timeline.persistKey ? loadPlotRatios(next.timeline.persistKey) : null;
     for (const p of next.plots) {
-      const multi = p.axes.length > 1;
+      if (!this._ratios.has(p.id)) this._ratios.set(p.id, +saved?.[p.id] > 0 ? +saved[p.id] : p.heightRatio);
       for (const ax of p.axes) {
-        const key = axisLimitKey(p.id, ax.id, multi);
-        if (!this._yLimits.has(key) && ax.limit && ax.limit.mode !== "auto") {
-          this._yLimits.set(key, { ...ax.limit });
+        const key = limKey(p.id, ax.id, p.axes.length > 1);
+        if (!this._yLim.has(key)) {
+          const carry = this._yLim.get(ax.id) || [...this._yLim].find(([k]) => k.endsWith(`:${ax.id}`))?.[1] || (ax.limit?.mode !== "auto" ? ax.limit : null);
+          if (carry) this._yLim.set(key, { ...carry });
         }
       }
     }
-    const savedRatios = next.timeline.persistKey ? loadPlotRatios(next.timeline.persistKey) : null;
-    for (const p of next.plots) {
-      if (!this._plotRatios.has(p.id)) {
-        const r = savedRatios && Number.isFinite(Number(savedRatios[p.id])) && Number(savedRatios[p.id]) > 0 ? Number(savedRatios[p.id]) : p.heightRatio;
-        this._plotRatios.set(p.id, r);
-      }
-    }
-    if (!force && sig === this._configSig && this._subplots.length === next.plots.length) {
-      return false;
-    }
-    this._configSig = sig;
+    if (!force && sig === this._sig && this._subplots.length === next.plots.length) return false;
+    this._sig = sig;
     this._rebuildSubplots();
     return true;
   }
-  addPlot(plotSpec) {
-    this.setConfig(addPlotToConfig(this.config, plotSpec), { force: true });
+  addPlot(s) {
+    this.setConfig(addPlotToConfig(this.config, s), { force: true });
   }
-  removePlot(plotId) {
-    this._plotRatios.delete(String(plotId));
-    this.setConfig(removePlotFromConfig(this.config, plotId), { force: true });
+  removePlot(id) {
+    this._ratios.delete(String(id));
+    this.setConfig(removePlotFromConfig(this.config, id), { force: true });
   }
-  addSeries(seriesSpec) {
-    this.setConfig(addSeriesToConfig(this.config, seriesSpec), { force: true });
+  addSeries(s) {
+    this.setConfig(addSeriesToConfig(this.config, s), { force: true });
   }
-  removeSeries(seriesId) {
-    this._visibleBySeries.delete(String(seriesId));
-    this.setConfig(removeSeriesFromConfig(this.config, seriesId), { force: true });
+  removeSeries(id) {
+    this._visS.delete(String(id));
+    this.setConfig(removeSeriesFromConfig(this.config, id), { force: true });
   }
   isSeriesVisible(id) {
-    if (this._visibleBySeries.has(id)) return !!this._visibleBySeries.get(id);
-    const s = this.config.series.find((c) => c.id === id);
-    return s ? !!s.defaultOn : true;
+    return this._visS.has(id) ? !!this._visS.get(id) : this.config.series.find((c) => c.id === id)?.defaultOn ?? true;
   }
-  setSeriesVisible(id, visible) {
-    const on = !!visible;
-    this._visibleBySeries.set(id, on);
+  setSeriesVisible(id, v) {
+    this._visS.set(id, !!v);
     this.dirty = true;
-    for (const sub of this._subplots) {
-      const sIdx = sub.series.findIndex((s) => s.id === id);
-      if (sIdx >= 0) {
-        sub.chart.setSeries(sIdx + 1, { show: on });
-      }
+    for (const s of this._subplots) {
+      const i = s.series.findIndex((x) => x.id === id);
+      if (i >= 0) s.chart.setSeries(i + 1, { show: !!v });
     }
-    this._syncHiddenSubplots();
+    this._syncHidden();
     this.resize();
   }
-  isMarkerVisible(markerId) {
-    if (this._visibleByMarker.has(markerId)) return !!this._visibleByMarker.get(markerId);
-    const m = this.config.markers.find((x) => x.id === markerId);
-    return m ? !!m.defaultOn : false;
+  isMarkerVisible(id) {
+    return this._visM.has(id) ? !!this._visM.get(id) : !!this.config.markers.find((x) => x.id === id)?.defaultOn;
   }
-  setMarkerVisible(markerId, visible) {
-    this._visibleByMarker.set(markerId, !!visible);
+  setMarkerVisible(id, v) {
+    this._visM.set(id, !!v);
     this.dirty = true;
   }
-  setMarkerSelection(markerId, idx) {
-    if (idx === null || idx === void 0 || idx < 0) this._selectedMarkers.delete(markerId);
-    else this._selectedMarkers.set(markerId, idx);
+  setMarkerSelection(id, idx) {
+    idx == null || idx < 0 ? this._selM.delete(id) : this._selM.set(id, idx);
     this.dirty = true;
   }
   getPlotRatios() {
-    const out = {};
-    for (const sub of this._subplots) {
-      out[sub.plot.id] = Number(sub.grow.toFixed(4));
-    }
-    return out;
+    return Object.fromEntries(this._subplots.map((s) => [s.plot.id, +s.grow.toFixed(4)]));
   }
   setPlotRatios(ratios, { persist = true } = {}) {
     if (!ratios) return;
-    if (Array.isArray(ratios)) {
-      this._subplots.forEach((sub, idx) => {
-        const val = Number(ratios[idx]);
-        if (Number.isFinite(val) && val > 0) {
-          sub.grow = val;
-          this._plotRatios.set(sub.plot.id, val);
-          if (sub.el?.style) sub.el.style.flex = `${val} 1 0`;
-        }
-      });
-    } else if (typeof ratios === "object") {
-      for (const sub of this._subplots) {
-        const val = Number(ratios[sub.plot.id]);
-        if (Number.isFinite(val) && val > 0) {
-          sub.grow = val;
-          this._plotRatios.set(sub.plot.id, val);
-          if (sub.el?.style) sub.el.style.flex = `${val} 1 0`;
-        }
+    this._subplots.forEach((s, i) => {
+      const v = +(Array.isArray(ratios) ? ratios[i] : ratios[s.plot.id]);
+      if (fin4(v) && v > 0) {
+        s.grow = v;
+        this._ratios.set(s.plot.id, v);
+        if (s.el?.style) s.el.style.flex = `${v} 1 0`;
       }
-    }
-    if (persist && this.config.timeline.persistKey) {
-      persistPlotRatios(this.config.timeline.persistKey, this.getPlotRatios());
-    }
+    });
+    if (persist && this.config.timeline.persistKey) persistPlotRatios(this.config.timeline.persistKey, this.getPlotRatios());
     this.onRatiosChange?.(this.getPlotRatios());
     this.resize();
   }
   resetPlotRatios() {
-    const equal = {};
-    for (const sub of this._subplots) equal[sub.plot.id] = sub.plot.heightRatio || 1;
-    this.setPlotRatios(equal);
+    this.setPlotRatios(Object.fromEntries(this._subplots.map((s) => [s.plot.id, s.plot.heightRatio || 1])));
   }
-  _resolveAxisEntry(key) {
-    for (const sub of this._subplots) {
-      const multi = sub.axes.length > 1;
-      for (const ax of sub.axes) {
-        const k = axisLimitKey(sub.plot.id, ax.spec.id, multi);
-        if (key === k || !multi && key === sub.plot.id || key === ax.spec.id) {
-          return { key: k, sub, ax };
-        }
+  _resolveAxis(key) {
+    for (const sub of this._subplots) for (const ax of sub.axes) {
+      if (key === ax.limitKey || sub.axes.length === 1 && key === sub.plot.id || key === ax.spec.id) return { key: ax.limitKey, ax };
+    }
+    return { key, ax: null };
+  }
+  getAxisLimit(k) {
+    const { key, ax } = this._resolveAxis(k), l = this._yLim.get(key) || this._yLim.get(k) || ax && this._yLim.get(ax.spec.id);
+    return l ? { ...l } : { mode: "auto", min: null, max: null };
+  }
+  setAxisLimit(k, spec) {
+    if (!k) return false;
+    const { key, ax } = this._resolveAxis(k), alt = ax?.spec?.id, pn = (v) => v != null && v !== "" && fin4(+v) ? +v : null;
+    const clr = () => {
+      this._yLim.delete(key);
+      this._yLim.delete(k);
+      if (alt) {
+        for (const x of [...this._yLim.keys()]) if (x === alt || x.endsWith(`:${alt}`)) this._yLim.delete(x);
       }
-    }
-    return { key, sub: null, ax: null };
+      return this.dirty = true;
+    };
+    const save = (v) => {
+      this._yLim.set(key, v);
+      if (alt && alt !== key) this._yLim.set(alt, { ...v });
+      return this.dirty = true;
+    };
+    if (!spec || spec.mode === "auto") return clr();
+    if (spec.mode === "lock") return save({ mode: "lock", min: pn(spec.min) ?? ax?.yRange?.[0] ?? null, max: pn(spec.max) ?? ax?.yRange?.[1] ?? null });
+    const min = pn(spec.min), max = pn(spec.max);
+    return min === null && max === null ? clr() : min !== null && max !== null && max <= min ? false : save({ mode: "manual", min, max });
   }
-  getAxisLimit(axisKey) {
-    const { key } = this._resolveAxisEntry(axisKey);
-    const lim = this._yLimits.get(key) || this._yLimits.get(axisKey);
-    if (!lim) return { mode: "auto", min: null, max: null };
-    return { mode: lim.mode, min: lim.min, max: lim.max };
-  }
-  setAxisLimit(axisKey, spec) {
-    if (!axisKey) return false;
-    const { key, ax } = this._resolveAxisEntry(axisKey);
-    if (!spec || spec.mode === "auto") {
-      this._yLimits.delete(key);
-      this._yLimits.delete(axisKey);
-      this.dirty = true;
-      return true;
-    }
-    if (spec.mode === "lock") {
-      const min2 = Number.isFinite(Number(spec.min)) && spec.min !== null && spec.min !== "" ? Number(spec.min) : ax?.yRange ? ax.yRange[0] : null;
-      const max2 = Number.isFinite(Number(spec.max)) && spec.max !== null && spec.max !== "" ? Number(spec.max) : ax?.yRange ? ax.yRange[1] : null;
-      this._yLimits.set(key, { mode: "lock", min: min2, max: max2 });
-      this.dirty = true;
-      return true;
-    }
-    const rawMin = spec.min;
-    const rawMax = spec.max;
-    const min = rawMin !== null && rawMin !== void 0 && rawMin !== "" && Number.isFinite(Number(rawMin)) ? Number(rawMin) : null;
-    const max = rawMax !== null && rawMax !== void 0 && rawMax !== "" && Number.isFinite(Number(rawMax)) ? Number(rawMax) : null;
-    if (min === null && max === null) {
-      this._yLimits.delete(key);
-      this.dirty = true;
-      return true;
-    }
-    if (min !== null && max !== null && max <= min) return false;
-    this._yLimits.set(key, { mode: "manual", min, max });
-    this.dirty = true;
-    return true;
-  }
-  setAxisLock(axisKey, locked) {
-    return this.setAxisLimit(axisKey, locked ? { mode: "lock" } : { mode: "auto" });
+  setAxisLock(k, locked) {
+    return this.setAxisLimit(k, locked ? { mode: "lock" } : { mode: "auto" });
   }
   resetAllAxisLimits() {
-    this._yLimits.clear();
+    this._yLim.clear();
     this.dirty = true;
   }
   hasCustomLimits() {
-    for (const lim of this._yLimits.values()) {
-      if (lim && lim.mode !== "auto") return true;
-    }
-    return false;
+    return [...this._yLim.values()].some((l) => l?.mode !== "auto");
   }
-  isAxisLocked(axisKey) {
-    return this.getAxisLimit(axisKey).mode !== "auto";
+  isAxisLocked(k) {
+    return this.getAxisLimit(k).mode !== "auto";
   }
   setLiveLock(live) {
     const next = !!live;
     this.dirty = true;
     if (!next && this.live && this._subplots.length) {
       const s = this._subplots[0].chart.scales.x;
-      if (Number.isFinite(s.min) && Number.isFinite(s.max)) {
+      if (fin4(s.min) && fin4(s.max)) {
         this._xMin = s.min;
         this._xMax = s.max;
       }
     }
-    const changed = this.live !== next;
-    this.live = next;
-    if (changed) this.onLiveChange?.(next);
+    if (this.live !== next) {
+      this.live = next;
+      this.onLiveChange?.(next);
+    }
     if (!this.live) this._notifyViewChange();
   }
   setLive(live) {
     this.setLiveLock(live);
   }
   setWindowSeconds(s) {
-    const clamped = clamp(Number(s) || 10, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
+    const c = clamp(+s || 10, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
     this.dirty = true;
-    this.windowSeconds = clamped;
-    if (Number.isFinite(this._xMax)) {
-      this._xMin = this._xMax - clamped;
+    this.windowSeconds = c;
+    if (fin4(this._xMax)) {
+      this._xMin = this._xMax - c;
       this._applyXScales();
       this._notifyViewChange();
     }
-    this.onWindowChange?.(clamped);
+    this.onWindowChange?.(c);
   }
   setViewRange(xMin, xMax) {
-    if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || !(xMax > xMin)) return;
-    const span = clamp(xMax - xMin, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
+    if (!(xMax > xMin) || !fin4(xMin) || !fin4(xMax)) return;
+    const sp = clamp(xMax - xMin, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
     this.dirty = true;
     if (this.live) {
       this.live = false;
       this.onLiveChange?.(false);
     }
     this._xMin = xMin;
-    this._xMax = xMin + span;
-    this.windowSeconds = span;
+    this._xMax = xMin + sp;
+    this.windowSeconds = sp;
     this._applyXScales();
-    this.onWindowChange?.(span);
+    this.onWindowChange?.(sp);
     this._notifyViewChange();
   }
-  showWholeRange(spanSeconds) {
-    const span = clamp(spanSeconds > 0 ? spanSeconds : 1, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
-    this.dirty = true;
-    if (this.live) {
-      this.live = false;
-      this.onLiveChange?.(false);
-    }
-    this.windowSeconds = span;
-    this._xMin = 0;
-    this._xMax = span;
-    this._applyXScales();
-    this.onWindowChange?.(span);
-    this._notifyViewChange();
+  showWholeRange(s) {
+    this.setViewRange(0, s > 0 ? s : 1);
   }
   _teardownSubplots() {
-    this._ac?.abort();
-    this._ac = null;
-    for (const sp of this._splitters) sp.destroy();
+    this._splitters.forEach((sp) => sp.destroy());
     this._splitters = [];
-    for (const sub of this._subplots) {
+    this._subplots.forEach((s) => {
       try {
-        sub.chart?.destroy();
+        s.chart?.destroy();
       } catch {
       }
-    }
+    });
     this._subplots = [];
     this._plotArea?.replaceChildren?.();
   }
   _rebuildSubplots() {
     this._teardownSubplots();
     if (!this._plotArea || !this.config.plots.length) return;
-    this._ac = new AbortController();
     this.config.plots.forEach((plot, idx) => {
-      if (idx > 0) {
-        const handle = document.createElement("div");
-        handle.className = "tsg-splitter";
-        handle.dataset.splitter = String(idx - 1);
-        handle.title = "Drag to resize plots (double-click to reset)";
-        this._plotArea.appendChild(handle);
-        let pair = null;
-        let topH0 = 0;
-        let botH0 = 0;
-        const sp = makeSplitter(handle, {
-          axis: "y",
+      if (idx) {
+        const h = el("div", { className: "tsg-splitter", title: "Drag to resize plots (double-click to reset)" });
+        h.dataset.splitter = String(idx - 1);
+        this._plotArea.appendChild(h);
+        let pair = null, t0 = 0, b0 = 0;
+        this._splitters.push(makeSplitter(h, {
           onStart: () => {
-            pair = this._adjacentVisiblePair(idx - 1);
-            if (!pair) return;
-            topH0 = pair.top.el.clientHeight || 150;
-            botH0 = pair.bot.el.clientHeight || 150;
+            pair = this._adj(idx - 1);
+            if (pair) {
+              t0 = pair.top.el.clientHeight || 150;
+              b0 = pair.bot.el.clientHeight || 150;
+            }
           },
           onDrag: (dy) => {
             if (!pair) return;
-            const minTop = pair.top.plot.minHeightPx || 84;
-            const minBot = pair.bot.plot.minHeightPx || 84;
-            const total = topH0 + botH0;
-            if (total <= minTop + minBot) return;
-            const nextTop = clamp(topH0 + dy, minTop, total - minBot);
-            const nextBot = total - nextTop;
-            pair.top.grow = nextTop;
-            pair.bot.grow = nextBot;
-            this._plotRatios.set(pair.top.plot.id, nextTop);
-            this._plotRatios.set(pair.bot.plot.id, nextBot);
-            pair.top.el.style.flex = `${nextTop} 1 0`;
-            pair.bot.el.style.flex = `${nextBot} 1 0`;
+            const mT = pair.top.plot.minHeightPx || 84, mB = pair.bot.plot.minHeightPx || 84, tot = t0 + b0;
+            if (tot <= mT + mB) return;
+            const nt = clamp(t0 + dy, mT, tot - mB);
+            [[pair.top, nt], [pair.bot, tot - nt]].forEach(([s, v]) => {
+              s.grow = v;
+              this._ratios.set(s.plot.id, v);
+              s.el.style.flex = `${v} 1 0`;
+            });
             this.resize();
           },
           onEnd: () => {
-            if (this.config.timeline.persistKey) {
-              persistPlotRatios(this.config.timeline.persistKey, this.getPlotRatios());
-            }
+            if (this.config.timeline.persistKey) persistPlotRatios(this.config.timeline.persistKey, this.getPlotRatios());
             this.onRatiosChange?.(this.getPlotRatios());
             this.resize();
           },
           onReset: () => this.resetPlotRatios()
-        });
-        this._splitters.push(sp);
+        }));
       }
-      const el = document.createElement("div");
-      el.className = "tsg-chart";
-      el.dataset.plot = plot.id;
-      const ratio = this._plotRatios.get(plot.id) || plot.heightRatio || 1;
-      el.style.flex = `${ratio} 1 0`;
-      el.style.minHeight = `${plot.minHeightPx || 84}px`;
-      this._plotArea.appendChild(el);
-      const plotSeries = this.config.series.filter((s) => s.plotId === plot.id);
-      const axesState = plot.axes.map((ax, aIdx) => ({
-        spec: ax,
-        scaleKey: scaleKeyForAxis(ax, aIdx),
-        limitKey: axisLimitKey(plot.id, ax.id, plot.axes.length > 1),
-        yRange: ax.defaultRange ? [...ax.defaultRange] : [0, 1]
-      }));
-      const sub = {
-        plot,
-        el,
-        chart: null,
-        series: plotSeries,
-        axes: axesState,
-        envelopes: [],
-        offscreen: [],
-        grow: ratio
-      };
-      const chart = new uplot_default(this._mkOpts(el, sub, idx), this._emptyData(plotSeries.length), el);
-      if (chart.over?.style) chart.over.style.touchAction = "none";
-      sub.chart = chart;
+      const box = el("div", { className: "tsg-chart" }), ratio = this._ratios.get(plot.id) || plot.heightRatio || 1;
+      box.dataset.plot = plot.id;
+      Object.assign(box.style, { flex: `${ratio} 1 0`, minHeight: `${plot.minHeightPx || 84}px` });
+      this._plotArea.appendChild(box);
+      const pSeries = this.config.series.filter((s) => s.plotId === plot.id);
+      const axes = plot.axes.map((ax, ai) => ({ spec: ax, scaleKey: ai ? `y_${ax.id}` : "y", limitKey: limKey(plot.id, ax.id, plot.axes.length > 1), yRange: ax.defaultRange ? [...ax.defaultRange] : [0, 1] }));
+      const sub = { plot, el: box, chart: null, series: pSeries, axes, envelopes: [], offscreen: [], grow: ratio };
+      const scales = { x: { min: this._xMin, max: this._xMax } }, cAxes = [{}];
+      axes.forEach((ax, ai) => {
+        scales[ax.scaleKey] = { min: ax.yRange[0], max: ax.yRange[1] };
+        cAxes.push({
+          scale: ax.scaleKey,
+          side: ax.spec.side === "right" ? 1 : 3,
+          stroke: ax.spec.color || (axes.length > 1 ? pSeries.find((s) => s.axisId === ax.spec.id)?.color : null),
+          label: ax.spec.label || ax.spec.unit || "",
+          grid: !ai,
+          values: ax.spec.formatValue ? (_u, vs) => vs.map((v) => ax.spec.formatValue(v)) : null
+        });
+      });
+      const hk = (st, base = []) => [...base, ...this._hooks[st].map((fn2) => (u) => fn2(u, sub))];
+      sub.chart = new CanvasPlot({
+        width: box.clientWidth || 600,
+        height: Math.max(64, box.clientHeight || 180),
+        title: plot.label,
+        xMode: this.config.timeline.xMode,
+        getT0Us: () => this._t0Us,
+        scales,
+        axes: cAxes,
+        series: [{}, ...pSeries.map((s) => ({ label: s.label, scale: (plot.sharedAxis ? axes[0] : axes.find((a) => a.spec.id === s.axisId) || axes[0])?.scaleKey || "y", stroke: s.color, width: s.width || 1.5, show: this.isSeriesVisible(s.id) }))],
+        cursor: { sync: this._sync },
+        hooks: { setCursor: [(u) => this._onSetCursor(u)], drawClear: hk("drawClear", [(u) => this._drawBands(u)]), drawAxes: hk("drawAxes", [(u) => this._drawEnvelopes(u, sub)]), drawSeries: hk("drawSeries"), draw: hk("draw", [(u) => {
+          this._drawMarkers(u, sub, idx);
+          this._drawOffscreen(u, sub);
+        }]) }
+      }, [[], ...pSeries.map(() => [])], box);
       this._subplots.push(sub);
     });
-    this._syncHiddenSubplots();
+    this._syncHidden();
     this.resize();
   }
-  _adjacentVisiblePair(handleIdx) {
-    let top = null;
-    for (let i = handleIdx; i >= 0; i--) {
-      if (this._subplots[i] && !this._subplots[i].el.hidden) {
-        top = this._subplots[i];
-        break;
-      }
-    }
-    let bot = null;
-    for (let i = handleIdx + 1; i < this._subplots.length; i++) {
-      if (this._subplots[i] && !this._subplots[i].el.hidden) {
-        bot = this._subplots[i];
-        break;
-      }
-    }
+  _adj(hi) {
+    let top = null, bot = null;
+    for (let i = hi; i >= 0 && !top; i--) if (!this._subplots[i]?.el.hidden) top = this._subplots[i];
+    for (let i = hi + 1; i < this._subplots.length && !bot; i++) if (!this._subplots[i]?.el.hidden) bot = this._subplots[i];
     return top && bot ? { top, bot } : null;
   }
-  _emptyData(nSeries) {
-    const d = [[]];
-    for (let i = 0; i < nSeries; i++) d.push([]);
-    return d;
+  _syncHidden() {
+    for (const s of this._subplots) s.el.hidden = s.plot.collapsible && s.series.length > 0 && !s.series.some((x) => this.isSeriesVisible(x.id));
+    const seen = /* @__PURE__ */ new Set();
+    (this._plotArea?.querySelectorAll?.(".tsg-splitter") || []).forEach((h, i) => {
+      const p = this._adj(i), k = p ? `${p.top.plot.id}->${p.bot.plot.id}` : "";
+      h.hidden = !(p && !seen.has(k));
+      if (!h.hidden) seen.add(k);
+    });
   }
-  _mkOpts(el, sub, plotIdx) {
-    const axisById = new Map(sub.axes.map((a) => [a.spec.id, a]));
-    const firstScale = sub.axes[0]?.scaleKey || "y";
-    const series = [{}];
-    for (const s of sub.series) {
-      const ax = axisById.get(s.axisId) || sub.axes[0];
-      series.push({
-        label: s.label,
-        scale: ax ? ax.scaleKey : firstScale,
-        stroke: s.color,
-        width: s.width || 1.25,
-        points: { show: false },
-        show: this.isSeriesVisible(s.id)
-      });
+  _alignGutters() {
+    let l = 14, r = 14;
+    for (const s of this._subplots) if (!s.el.hidden) {
+      const g = s.chart.computeRequiredGutters();
+      if (g.left > l) l = g.left;
+      if (g.right > r) r = g.right;
     }
-    const scales = { x: { time: false } };
-    const xAxis = axisStyle({
-      values: this.config.timeline.xMode === "wallClock" ? (u, vals) => vals.map((v) => fmtWallClock(this._captureT0Us + v * 1e6).slice(0, 8)) : void 0
-    });
-    const axes = [xAxis];
-    sub.axes.forEach((ax, aIdx) => {
-      scales[ax.scaleKey] = {};
-      const side = ax.spec.side === "right" ? 1 : 3;
-      const stroke = ax.spec.color || (sub.axes.length > 1 ? sub.series.find((s) => s.axisId === ax.spec.id)?.color || AXIS_STROKE : AXIS_STROKE);
-      axes.push(axisStyle({
-        scale: ax.scaleKey,
-        side,
-        stroke,
-        label: ax.spec.label || ax.spec.unit || "",
-        grid: aIdx === 0 ? { stroke: GRID_STROKE, width: 1 } : { show: false },
-        values: typeof ax.spec.formatValue === "function" ? (u, vals) => vals.map((v) => ax.spec.formatValue(v)) : void 0
-      }));
-    });
-    const hooks = {
-      setCursor: [(u) => this._onSetCursor(u)],
-      drawClear: [(u) => this._drawBands(u)],
-      drawAxes: [(u) => this._drawEnvelopes(u, sub)],
-      draw: [(u) => {
-        this._drawMarkers(u, sub, plotIdx);
-        this._drawOffscreenIndicators(u, sub);
-      }]
-    };
-    return {
-      width: el.clientWidth || 600,
-      height: Math.max(60, (el.clientHeight || 200) - TITLE_HEIGHT),
-      title: sub.plot.label,
-      series,
-      scales,
-      axes,
-      cursor: { sync: this._sync, points: { size: 5 } },
-      legend: { show: false },
-      hooks
-    };
-  }
-  _syncHiddenSubplots() {
-    for (const sub of this._subplots) {
-      if (!sub.plot.collapsible) {
-        sub.el.hidden = false;
-        continue;
-      }
-      const anyOn = sub.series.length === 0 || sub.series.some((s) => this.isSeriesVisible(s.id));
-      sub.el.hidden = !anyOn;
-    }
-    const handles = this._plotArea?.querySelectorAll?.(".tsg-splitter") || [];
-    const visibleIds = /* @__PURE__ */ new Set();
-    handles.forEach((h, idx) => {
-      const pair = this._adjacentVisiblePair(idx);
-      const pairKey = pair ? `${pair.top.plot.id}->${pair.bot.plot.id}` : "";
-      if (pair && !visibleIds.has(pairKey)) {
-        visibleIds.add(pairKey);
-        h.hidden = false;
-      } else {
-        h.hidden = true;
-      }
-    });
+    for (const s of this._subplots) if (!s.el.hidden) s.chart.setGutters({ left: l, right: r });
   }
   resize() {
     this.dirty = true;
-    for (const sub of this._subplots) {
-      if (sub.el.hidden) continue;
-      const w = sub.el.clientWidth;
-      const h = sub.el.clientHeight - TITLE_HEIGHT;
-      if (w > 0 && h > 0) {
-        sub.chart.setSize({ width: w, height: h });
-        sub.chart.syncRect(true);
-      }
-    }
+    this._alignGutters();
+    for (const s of this._subplots) if (!s.el.hidden && s.el.clientWidth > 0 && s.el.clientHeight > 0) s.chart.setSize({ width: s.el.clientWidth, height: s.el.clientHeight });
   }
   _shownWidth() {
-    for (const sub of this._subplots) {
-      if (!sub.el.hidden && sub.chart.over.offsetParent !== null && sub.chart.width > 0) {
-        return sub.chart.width;
-      }
-    }
+    for (const s of this._subplots) if (!s.el.hidden && s.chart.over.offsetParent !== null && s.chart.width > 0) return s.chart._cssBbox?.width || s.chart.width;
     return 0;
   }
   _applyXScales() {
-    for (const sub of this._subplots) {
-      sub.chart.setScale("x", { min: this._xMin, max: this._xMax });
-    }
+    for (const s of this._subplots) s.chart.setScale("x", { min: this._xMin, max: this._xMax });
   }
   update(opts = null) {
     if (!this._subplots.length || !this.dataSource) return false;
     if (this.live && !opts?.force && isCoarsePointerDevice()) {
       const now = Date.now();
-      if (now - this._lastLiveDrawMs < MOBILE_LIVE_FRAME_MS) return false;
-      this._lastLiveDrawMs = now;
+      if (now - this._lastMs < 33) return false;
+      this._lastMs = now;
     }
-    const ds = this.dataSource;
-    const ring = ds.getLiveRing?.() ?? null;
-    const bounds = ds.getBounds?.() ?? { startUs: 0, endUs: 0 };
-    const t0Us = ds.getT0Us?.() ?? bounds.startUs ?? 0;
-    this._captureT0Us = t0Us;
-    if (ring && ring.n > 0) {
-      this._tNow = ring.tUs[ring.at(ring.n - 1)];
-    } else if (bounds.endUs > 0) {
-      this._tNow = bounds.endUs;
-    }
-    const tNow = this._tNow;
-    if (this.live && !tNow && !ring?.n && !(bounds.endUs > bounds.startUs)) return false;
+    const ds = this.dataSource, ring = ds.getLiveRing?.() ?? null, bnd = ds.getBounds?.() ?? { startUs: 0, endUs: 0 };
+    const t0Us = this._t0Us = ds.getT0Us?.() ?? bnd.startUs ?? 0;
+    if (ring?.n) this._tNow = ring.tUs[ring.at(ring.n - 1)];
+    else if (bnd.endUs > 0) this._tNow = bnd.endUs;
+    if (this.live && !this._tNow && !ring?.n && !(bnd.endUs > bnd.startUs)) return false;
     if (this.live) {
-      this._xMax = (tNow - t0Us) * 1e-6;
+      this._xMax = (this._tNow - t0Us) * 1e-6;
       this._xMin = this._xMax - this.windowSeconds;
     }
-    const a = t0Us + this._xMin * 1e6;
-    const b = t0Us + this._xMax * 1e6;
-    this._viewA = a;
-    this._viewB = b;
-    const plotWidthPx = this._shownWidth() || 600;
-    this.lastView = { a, b, plotPx: plotWidthPx };
-    const histRes = ds.getChunks ? ds.getChunks(a, b, plotWidthPx) : { chunks: [], fallbackChunks: [], liveIsThrottled: false };
-    const chunks = Array.isArray(histRes) ? histRes : histRes?.chunks || [];
-    const fallbackChunks = Array.isArray(histRes) ? [] : histRes?.fallbackChunks || [];
-    const liveIsThrottled = Array.isArray(histRes) ? false : !!histRes?.liveIsThrottled;
-    this._bands = ds.getCoverageBands ? ds.getCoverageBands(a, b, plotWidthPx) : [];
-    const holes = ds.getHoles ? ds.getHoles() : null;
-    const anchors = ds.getAnchors ? ds.getAnchors() : opts?.anchors;
-    const activeSpecs = [];
-    const activeIds = /* @__PURE__ */ new Set();
-    const byId = new Map(this.config.series.map((s) => [s.id, s]));
-    const includeSpec = (s) => {
-      if (!s || activeIds.has(s.id)) return;
-      if (s.integrateFrom && byId.has(s.integrateFrom)) includeSpec(byId.get(s.integrateFrom));
-      activeIds.add(s.id);
-      activeSpecs.push(s);
+    const a = this._vA = t0Us + this._xMin * 1e6, b = this._vB = t0Us + this._xMax * 1e6, plotPx = this._shownWidth() || 600;
+    this.lastView = { a, b, plotPx };
+    const hr = ds.getChunks?.(a, b, plotPx), chunks = Array.isArray(hr) ? hr : hr?.chunks || [], fallbackChunks = Array.isArray(hr) ? [] : hr?.fallbackChunks || [];
+    this._bands = ds.getCoverageBands?.(a, b, plotPx) || [];
+    const anchors = ds.getAnchors?.() || opts?.anchors, active = [], seen = /* @__PURE__ */ new Set();
+    const inc = (s) => {
+      if (!s || seen.has(s.id)) return;
+      if (s.integrateFrom) inc(this.config.series.find((x) => x.id === s.integrateFrom));
+      seen.add(s.id);
+      active.push(s);
     };
-    for (const s of this.config.series) {
-      if (this.isSeriesVisible(s.id)) includeSpec(s);
-    }
-    const series = buildSeries({
+    for (const s of this.config.series) if (this.isSeriesVisible(s.id)) inc(s);
+    const builder = this._seriesBuilder || (ds.buildSeries ? (o) => ds.buildSeries(o) : buildLiteSeries);
+    const series = this._lastSeries = builder({
       a,
       b,
       t0Us,
-      plotPx: plotWidthPx,
-      seriesSpecs: activeSpecs,
+      plotPx,
+      seriesSpecs: active,
       nCh: ring?.nCh ?? (chunks[0]?.nCh || fallbackChunks[0]?.nCh || this.config.series.length || 1),
       vbusIdx: ring?.vbusIdx ?? 0,
       ibusIdx: ring?.ibusIdx ?? 1,
       chunks,
       fallbackChunks,
-      liveIsThrottled,
+      liveIsThrottled: !!hr?.liveIsThrottled,
       ring,
       breaks: this._bands,
-      holes,
+      holes: ds.getHoles?.() ?? null,
       anchors,
       anchorEnergyNwh: opts?.anchorEnergyNwh ?? anchors?.energyNwh
     });
-    this._lastSeries = series;
-    let blank = null;
+    const blank = new Float64Array(series.xs.length).fill(NaN);
     for (const sub of this._subplots) {
       if (sub.el.hidden) continue;
-      const data = [series.xs];
-      const envelopes = [];
-      const axisMinMax = /* @__PURE__ */ new Map();
-      for (const ax of sub.axes) axisMinMax.set(ax.spec.id, { lo: Infinity, hi: -Infinity });
-      const axisById = new Map(sub.axes.map((a2) => [a2.spec.id, a2]));
-      for (const s of sub.series) {
-        let ys = series.ysById.get(s.id);
-        if (!ys) {
-          if (!blank) blank = new Float64Array(series.xs.length).fill(NaN);
-          ys = blank;
-        } else if (this.isSeriesVisible(s.id)) {
-          ys = withGaps(ys);
-        }
-        data.push(ys);
-        if (this.isSeriesVisible(s.id)) {
-          const ax = axisById.get(s.axisId) || sub.axes[0];
-          const mm = axisMinMax.get(ax.spec.id);
-          const clo = series.loById.get(s.id);
-          const chi = series.hiById.get(s.id);
-          if (clo < mm.lo) mm.lo = clo;
-          if (chi > mm.hi) mm.hi = chi;
-          if (s.envelope) {
-            const yMin = series.yMinById.get(s.id);
-            const yMax = series.yMaxById.get(s.id);
-            if (yMin && yMax) {
-              let hasSpread = false;
-              const len = Math.min(series.xs.length, yMin.length, yMax.length);
-              for (let k = 0; k < len; k++) {
-                if (Number.isFinite(yMin[k]) && Number.isFinite(yMax[k]) && yMax[k] - yMin[k] > 1e-6) {
-                  hasSpread = true;
-                  break;
-                }
-              }
-              if (hasSpread) envelopes.push({ s, scaleKey: ax.scaleKey, xs: series.xs, yMin, yMax });
-            }
-          }
-        }
-      }
-      sub.envelopes = envelopes;
-      for (const ax of sub.axes) {
-        const mm = axisMinMax.get(ax.spec.id);
-        ax.yRange = resolveAxisYRange(
-          this.getAxisLimit(ax.limitKey),
-          mm.lo,
-          mm.hi,
-          ax.yRange,
-          ax.spec.autoPad
-        );
-      }
-      const offscreen = [];
-      sub.series.forEach((s, sIdx) => {
-        if (!this.isSeriesVisible(s.id)) return;
-        const ax = axisById.get(s.axisId) || sub.axes[0];
-        const clip = detectOffscreenClipping(series.xs, data[sIdx + 1], ax.yRange[0], ax.yRange[1], {
-          envMin: series.yMinById.get(s.id) || null,
-          envMax: series.yMaxById.get(s.id) || null
-        });
-        if (clip.over || clip.under) {
-          offscreen.push({ s, over: clip.over, under: clip.under });
-        }
+      const data = [series.xs], envs = [], axOf = (s) => sub.plot.sharedAxis ? sub.axes[0] : sub.axes.find((x) => x.spec.id === s.axisId) || sub.axes[0];
+      sub.axes.forEach((ax) => {
+        ax._lo = Infinity;
+        ax._hi = -Infinity;
       });
-      sub.offscreen = offscreen;
-      const cw = sub.el.clientWidth;
-      const ch = sub.el.clientHeight - TITLE_HEIGHT;
-      if (cw > 0 && ch > 0 && (sub.chart.width !== cw || sub.chart.height !== ch)) {
-        sub.chart.setSize({ width: cw, height: ch });
-        sub.chart.syncRect(true);
+      for (const s of sub.series) {
+        data.push(series.ysById.get(s.id) || blank);
+        if (!this.isSeriesVisible(s.id)) continue;
+        const ax = axOf(s), clo = series.loById.get(s.id), chi = series.hiById.get(s.id);
+        if (clo < ax._lo) ax._lo = clo;
+        if (chi > ax._hi) ax._hi = chi;
+        const yMn = s.envelope && series.yMinById?.get(s.id), yMx = s.envelope && series.yMaxById?.get(s.id);
+        if (yMn && yMx && yMn.some((v, k) => fin4(v) && fin4(yMx[k]) && yMx[k] - v > 1e-6)) envs.push({ s, scaleKey: ax.scaleKey, xs: series.xs, yMin: yMn, yMax: yMx });
       }
-      sub.chart.setData(data, false);
-      for (const ax of sub.axes) {
-        sub.chart.setScale(ax.scaleKey, { min: ax.yRange[0], max: ax.yRange[1] });
+      sub.envelopes = envs;
+      sub.offscreen = [];
+      for (const ax of sub.axes) ax.yRange = resolveAxisYRange(this.getAxisLimit(ax.limitKey), ax._lo, ax._hi, ax.yRange, ax.spec.autoPad);
+      sub.series.forEach((s, si) => {
+        if (!this.isSeriesVisible(s.id)) return;
+        const ax = axOf(s), c = detectOffscreenClipping(series.xs, data[si + 1], ax.yRange[0], ax.yRange[1], { envMin: series.yMinById?.get(s.id), envMax: series.yMaxById?.get(s.id) });
+        if (c.over || c.under) sub.offscreen.push({ s, ...c });
+      });
+      const ch = sub.chart;
+      ch.data = data;
+      ch.scales.x = { min: this._xMin, max: this._xMax };
+      for (const ax of sub.axes) ch.scales[ax.scaleKey] = { min: ax.yRange[0], max: ax.yRange[1] };
+      if (sub.el.clientWidth > 0 && sub.el.clientHeight > 0 && (sub.el.clientWidth !== ch.width || sub.el.clientHeight !== ch.height)) {
+        ch.width = sub.el.clientWidth;
+        ch.height = sub.el.clientHeight;
+        ch._applySize();
       }
     }
-    this._applyXScales();
-    if (this._pinnedInspect) {
-      this._renderPinnedInspect(this._pinnedInspect.idx);
-    }
+    this._alignGutters();
+    for (const s of this._subplots) if (!s.el.hidden) s.chart.redraw();
+    if (this._pinned) this._renderPinned(this._pinned.idx);
     return true;
   }
-  _bandPattern(ctx, kind, dpr) {
-    const key = `${kind}@${dpr}`;
-    let pat = this._bandPatterns.get(key);
-    if (pat) return pat;
-    const size = Math.round(14 * dpr);
-    const c = document.createElement("canvas");
-    c.width = c.height = size;
-    const g = c.getContext("2d");
-    if (!g || typeof ctx.createPattern !== "function") return "rgba(148,163,184,0.12)";
-    const stripe = (color, offset, width) => {
-      g.strokeStyle = color;
-      g.lineWidth = width;
-      for (const k of [-1, 0, 1]) {
-        g.beginPath();
-        g.moveTo(offset + k * size, size);
-        g.lineTo(offset + (k + 1) * size, 0);
-        g.stroke();
-      }
-    };
-    if (kind === "loading") {
-      stripe("rgba(239, 68, 68, 0.42)", 0, size * 0.16);
-      stripe("rgba(250, 204, 21, 0.38)", size / 2, size * 0.16);
-    } else if (kind === "refining") {
-      g.fillStyle = "rgba(56, 189, 248, 0.05)";
-      g.fillRect(0, 0, size, size);
-      stripe("rgba(56, 189, 248, 0.18)", 0, Math.max(1, dpr));
-    } else {
-      g.fillStyle = "rgba(148, 163, 184, 0.07)";
-      g.fillRect(0, 0, size, size);
-      stripe("rgba(148, 163, 184, 0.32)", 0, Math.max(1, dpr));
-    }
-    pat = ctx.createPattern(c, "repeat");
-    this._bandPatterns.set(key, pat);
-    return pat;
-  }
   _drawBands(u) {
-    const bands = this._bands;
-    if (!bands || !bands.length) return;
-    const ctx = u.ctx;
-    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
-    const t0 = this._captureT0Us;
-    const left = u.bbox.left;
-    const right = u.bbox.left + u.bbox.width;
-    const top = u.bbox.top;
-    const height = u.bbox.height;
-    ctx.save();
-    for (const band of bands) {
-      let x0 = u.valToPos((band.from - t0) * 1e-6, "x", true);
-      let x1 = u.valToPos((band.to - t0) * 1e-6, "x", true);
-      if (!Number.isFinite(x0) || !Number.isFinite(x1)) continue;
-      x0 = Math.max(left, x0);
-      x1 = Math.min(right, x1);
-      if (x1 - x0 < 1) continue;
-      ctx.fillStyle = this._bandPattern(ctx, band.kind, dpr);
-      ctx.fillRect(x0, top, x1 - x0, height);
-      const label = band.kind === "loading" ? "loading\u2026" : band.kind === "refining" ? "refining\u2026" : "no data";
-      ctx.font = `${Math.round(11 * dpr)}px system-ui, sans-serif`;
-      const w = typeof ctx.measureText === "function" ? ctx.measureText(label).width : 48;
-      if (x1 - x0 > w + 12 * dpr) {
-        ctx.fillStyle = band.kind === "loading" ? "rgba(254, 240, 138, 0.85)" : band.kind === "refining" ? "rgba(186, 230, 253, 0.72)" : "rgba(203, 213, 225, 0.75)";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "top";
-        ctx.fillText(label, (x0 + x1) / 2, top + 4 * dpr);
+    if (!this._bands?.length) return;
+    clip(u, (ctx, b, dpr) => {
+      const step = Math.round(12 * dpr);
+      for (const band of this._bands) {
+        const x0 = Math.max(b.left, u.valToPos((band.from - this._t0Us) * 1e-6, "x", true)), x1 = Math.min(b.left + b.width, u.valToPos((band.to - this._t0Us) * 1e-6, "x", true));
+        if (!(x1 - x0 >= 1)) continue;
+        const [bg, st, txt, lbl] = BANDS[band.kind] || BANDS.nodata;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x0, b.top, x1 - x0, b.height);
+        ctx.clip();
+        ctx.fillStyle = bg;
+        ctx.fillRect(x0, b.top, x1 - x0, b.height);
+        ctx.strokeStyle = st;
+        ctx.lineWidth = Math.max(1, (band.kind === "loading" ? 2 : 1) * dpr);
+        ctx.beginPath();
+        for (let x = x0 - b.height; x < x1; x += step) {
+          ctx.moveTo(x, b.top + b.height);
+          ctx.lineTo(x + b.height, b.top);
+        }
+        ctx.stroke();
+        if (x1 - x0 > 60 * dpr) {
+          ctx.font = `${Math.round(11 * dpr)}px sans-serif`;
+          ctx.fillStyle = txt;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "top";
+          ctx.fillText(lbl, (x0 + x1) / 2, b.top + 4 * dpr);
+        }
+        ctx.restore();
       }
-    }
-    ctx.restore();
+    });
   }
   _drawEnvelopes(u, sub) {
-    const envs = sub?.envelopes;
-    if (!envs || !envs.length) return;
-    const ctx = u.ctx;
-    if (!ctx || typeof ctx.beginPath !== "function" || typeof ctx.fill !== "function") return;
-    if (u.bbox.width <= 0 || u.bbox.height <= 0) return;
-    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(u.bbox.left, u.bbox.top, u.bbox.width, u.bbox.height);
-    ctx.clip();
-    for (const env of envs) {
-      const { s, scaleKey, xs, yMin, yMax } = env;
-      const n = Math.min(xs.length, yMin.length, yMax.length);
-      if (!n) continue;
-      ctx.fillStyle = s.color;
-      ctx.globalAlpha = 0.18;
-      let i = 0;
-      while (i < n) {
-        while (i < n && (!Number.isFinite(xs[i]) || !Number.isFinite(yMin[i]) || !Number.isFinite(yMax[i]))) i++;
-        if (i >= n) break;
-        const start = i;
-        while (i < n && Number.isFinite(xs[i]) && Number.isFinite(yMin[i]) && Number.isFinite(yMax[i])) i++;
-        const end = i - 1;
-        if (end === start) {
-          const px = u.valToPos(xs[start], "x", true);
-          const pyTop = u.valToPos(yMax[start], scaleKey, true);
-          const pyBot = u.valToPos(yMin[start], scaleKey, true);
-          if (Number.isFinite(px) && Number.isFinite(pyTop) && Number.isFinite(pyBot)) {
-            const h = Math.max(1, Math.abs(pyBot - pyTop));
-            ctx.fillRect(px - dpr, Math.min(pyTop, pyBot), Math.max(2, 2 * dpr), h);
+    if (!sub?.envelopes?.length) return;
+    clip(u, (ctx, _b, dpr) => {
+      for (const { s, scaleKey, xs, yMin, yMax } of sub.envelopes) {
+        const n = Math.min(xs.length, yMin.length, yMax.length);
+        ctx.fillStyle = s.color;
+        ctx.globalAlpha = 0.18;
+        for (let i = 0; i < n; ) {
+          while (i < n && (!fin4(xs[i]) || !fin4(yMin[i]) || !fin4(yMax[i]))) i++;
+          const st = i;
+          while (i < n && fin4(xs[i]) && fin4(yMin[i]) && fin4(yMax[i])) i++;
+          if (st >= n) break;
+          if (i - 1 === st) {
+            const px = u.valToPos(xs[st], "x", true), pt = u.valToPos(yMax[st], scaleKey, true), pb = u.valToPos(yMin[st], scaleKey, true);
+            ctx.fillRect(px - dpr, Math.min(pt, pb), Math.max(2, 2 * dpr), Math.max(1, Math.abs(pb - pt)));
+            continue;
           }
-          continue;
+          ctx.beginPath();
+          for (let k = st; k < i; k++) k === st ? ctx.moveTo(u.valToPos(xs[k], "x", true), u.valToPos(yMax[k], scaleKey, true)) : ctx.lineTo(u.valToPos(xs[k], "x", true), u.valToPos(yMax[k], scaleKey, true));
+          for (let k = i - 1; k >= st; k--) ctx.lineTo(u.valToPos(xs[k], "x", true), u.valToPos(yMin[k], scaleKey, true));
+          ctx.closePath();
+          ctx.fill();
         }
-        ctx.beginPath();
-        let moved = false;
-        for (let k = start; k <= end; k++) {
-          const px = u.valToPos(xs[k], "x", true);
-          const py = u.valToPos(yMax[k], scaleKey, true);
-          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
-          if (!moved) {
-            ctx.moveTo(px, py);
-            moved = true;
-          } else ctx.lineTo(px, py);
-        }
-        if (!moved) continue;
-        for (let k = end; k >= start; k--) {
-          const px = u.valToPos(xs[k], "x", true);
-          const py = u.valToPos(yMin[k], scaleKey, true);
-          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
-          ctx.lineTo(px, py);
-        }
-        ctx.closePath();
-        ctx.fill();
       }
-    }
-    ctx.restore();
+    });
   }
-  _iterMarkerEvents(markerId, aUs, bUs, fn) {
-    const raw = this.dataSource?.getMarkers?.(markerId);
+  _iterMarkers(id, a, b, fn2) {
+    const raw = this.dataSource?.getMarkers?.(id);
     if (!raw) return;
-    if (Array.isArray(raw)) {
-      for (let i = 0; i < raw.length; i++) {
-        const e = raw[i];
-        if (!e || e.tUs < aUs || e.tUs > bUs) continue;
-        fn(e, i);
-      }
-      return;
+    if (Array.isArray(raw)) raw.forEach((e, i) => e?.tUs >= a && e.tUs <= b && fn2(e, i));
+    else if (raw.get) for (let i = raw.lowerBound?.(a) ?? 0, e = raw.lowerBound?.(b + 1) ?? raw.n; i < e && i < raw.n; i++) {
+      const ev = raw.get(i);
+      if (ev?.tUs >= a && ev.tUs <= b) fn2(ev, i);
     }
-    if (typeof raw.n === "number" && typeof raw.get === "function") {
-      const start = typeof raw.lowerBound === "function" ? raw.lowerBound(aUs) : 0;
-      const end = typeof raw.lowerBound === "function" ? raw.lowerBound(bUs + 1) : raw.n;
-      for (let i = start; i < end && i < raw.n; i++) {
-        const e = raw.get(i);
-        if (e && e.tUs >= aUs && e.tUs <= bUs) fn(e, i);
-      }
-    }
-  }
-  _markerAppliesToPlot(marker, plotId, plotIdx) {
-    if (marker.plotIds === "all") return true;
-    if (Array.isArray(marker.plotIds)) return marker.plotIds.includes(plotId);
-    return plotIdx === 0;
   }
   _drawMarkers(u, sub, plotIdx) {
     if (!this.config.markers.length || !this.dataSource) return;
-    const ctx = u.ctx;
-    const t0 = this._captureT0Us;
-    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
-    const top = u.bbox.top;
-    const bot = u.bbox.top + u.bbox.height;
-    const drawLine = (xVal, color, width = 1, label = null) => {
-      const px = u.valToPos(xVal, "x", true);
-      if (px < u.bbox.left || px > u.bbox.left + u.bbox.width) return;
-      ctx.save();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = dpr * width;
-      ctx.beginPath();
-      ctx.moveTo(px, top);
-      ctx.lineTo(px, bot);
-      ctx.stroke();
-      if (label) {
-        ctx.font = `600 ${Math.round(10 * dpr)}px system-ui, sans-serif`;
-        ctx.fillStyle = color;
-        ctx.textAlign = "left";
-        ctx.textBaseline = "top";
-        ctx.fillText(label, px + 3 * dpr, top + 3 * dpr);
-      }
-      ctx.restore();
-    };
-    for (const marker of this.config.markers) {
-      if (!this._markerAppliesToPlot(marker, sub.plot.id, plotIdx)) continue;
-      const visible = this.isMarkerVisible(marker.id);
-      const selIdx = this._selectedMarkers.get(marker.id) ?? -1;
-      this._iterMarkerEvents(marker.id, this._viewA, this._viewB, (ev, idx) => {
-        if (idx === selIdx) return;
-        const color = marker.colorFor(ev, { visible });
-        if (!color) return;
-        const lbl = marker.labelFor ? marker.labelFor(ev) : null;
-        drawLine((ev.tUs - t0) * 1e-6, color, 1, lbl);
-      });
-      if (selIdx >= 0) {
-        const raw = this.dataSource?.getMarkers?.(marker.id);
-        const ev = Array.isArray(raw) ? raw[selIdx] : raw && typeof raw.get === "function" && selIdx < raw.n ? raw.get(selIdx) : null;
-        if (ev) {
-          drawLine((ev.tUs - t0) * 1e-6, marker.selectedColor || "#ffd933", 2, marker.labelFor ? marker.labelFor(ev) : null);
-        }
-      }
-    }
-  }
-  _drawOffscreenIndicators(u, sub) {
-    const list = sub?.offscreen;
-    if (!list || !list.length) return;
-    const ctx = u.ctx;
-    if (!ctx || typeof ctx.fillRect !== "function") return;
-    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
-    const left = u.bbox.left;
-    const right = u.bbox.left + u.bbox.width;
-    const top = u.bbox.top;
-    const bottom = u.bbox.top + u.bbox.height;
-    if (u.bbox.width <= 0 || u.bbox.height <= 0) return;
-    const barH = Math.max(2, Math.round(2 * dpr));
-    const fontSize = Math.round(10.5 * dpr);
-    const padX = Math.round(5 * dpr);
-    const padY = Math.round(2.5 * dpr);
-    const gap = Math.round(4 * dpr);
-    const pillH = fontSize + padY * 2;
-    const radius = Math.round(3 * dpr);
-    ctx.save();
-    for (const item of list) {
-      ctx.fillStyle = item.s.color;
-      for (const [dir, spans, yPos] of [
-        ["over", item.over?.spans, top],
-        ["under", item.under?.spans, bottom - barH]
-      ]) {
-        if (!spans) continue;
-        for (const [sx0, sx1] of spans) {
-          let px0 = u.valToPos(sx0, "x", true);
-          let px1 = u.valToPos(sx1, "x", true);
-          if (!Number.isFinite(px0) || !Number.isFinite(px1)) continue;
-          if (px1 < px0) [px0, px1] = [px1, px0];
-          if (px1 - px0 < 4 * dpr) {
-            const mid = (px0 + px1) / 2;
-            px0 = mid - 2 * dpr;
-            px1 = mid + 2 * dpr;
-          }
-          px0 = Math.max(left, px0);
-          px1 = Math.min(right, px1);
-          if (px1 > px0) ctx.fillRect(px0, yPos, px1 - px0, barH);
-        }
-      }
-    }
-    ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
-    const drawEdgePills = (edge) => {
-      const pills = [];
-      for (const item of list) {
-        const info = edge === "top" ? item.over : item.under;
-        if (!info) continue;
-        const val = edge === "top" ? info.peak : info.trough;
-        const anchorX = u.valToPos(edge === "top" ? info.peakX : info.troughX, "x", true);
-        const arrow = edge === "top" ? "\u25B2" : "\u25BC";
-        const unitPart = item.s.unit ? ` ${item.s.unit}` : "";
-        const text = `${arrow} ${item.s.label} ${val.toFixed(item.s.decimals)}${unitPart}`;
-        const tw = typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * fontSize * 0.62;
-        const w = Math.ceil(tw + padX * 2);
-        const desiredX = Number.isFinite(anchorX) ? anchorX - w / 2 : left + gap;
-        pills.push({ text, color: item.s.color, w, desiredX });
-      }
-      if (!pills.length) return;
-      pills.sort((a, b) => a.desiredX - b.desiredX);
-      const y = edge === "top" ? top + barH + gap : bottom - barH - gap - pillH;
-      let cursorX = left + gap;
-      for (const p of pills) {
-        const maxX = Math.max(left + gap, right - gap - p.w);
-        let x = clamp(p.desiredX, cursorX, maxX);
-        if (x + p.w > right - gap) x = maxX;
-        cursorX = x + p.w + gap;
-        ctx.fillStyle = "rgba(20,22,26,0.9)";
-        ctx.strokeStyle = p.color;
-        ctx.lineWidth = Math.max(1, dpr);
+    clip(u, (ctx, b, dpr) => {
+      const draw = (tUs, col, w, lbl) => {
+        const px = u.valToPos((tUs - this._t0Us) * 1e-6, "x", true);
+        if (px < b.left || px > b.left + b.width) return;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = dpr * w;
         ctx.beginPath();
-        if (typeof ctx.roundRect === "function") ctx.roundRect(x, y, p.w, pillH, radius);
-        else ctx.rect(x, y, p.w, pillH);
-        ctx.fill();
+        ctx.moveTo(px, b.top);
+        ctx.lineTo(px, b.top + b.height);
         ctx.stroke();
-        ctx.fillStyle = "#f1f5f9";
-        ctx.textAlign = "left";
-        ctx.textBaseline = "middle";
-        ctx.fillText(p.text, x + padX, y + pillH / 2);
-      }
-    };
-    drawEdgePills("top");
-    drawEdgePills("bottom");
-    ctx.restore();
-  }
-  _handleTapPick(sub, clientX, pointerType) {
-    const chart = sub?.chart;
-    if (!chart) return;
-    const rect = chart.over.getBoundingClientRect();
-    const relX = clamp(clientX - rect.left, 0, Math.max(0, rect.width - 1));
-    const xVal = chart.posToVal(relX, "x");
-    const span = Math.max(this.config.timeline.minSpanSec, this._xMax - this._xMin);
-    const threshold = pickThreshold(span);
-    let best = null;
-    for (const marker of this.config.markers) {
-      if (!marker.pickable) continue;
-      this._iterMarkerEvents(marker.id, this._viewA, this._viewB, (ev, idx) => {
-        const x = (ev.tUs - this._captureT0Us) * 1e-6;
-        const d = Math.abs(x - xVal);
-        if (d < (best ? best.d : threshold)) {
-          best = { markerId: marker.id, idx, event: ev, d };
+        if (lbl) {
+          ctx.font = `600 ${Math.round(10 * dpr)}px sans-serif`;
+          ctx.fillStyle = col;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          ctx.fillText(lbl, px + 3 * dpr, b.top + 3 * dpr);
         }
-      });
-    }
-    if (best) {
-      this.onMarkerPick?.({ markerId: best.markerId, idx: best.idx, event: best.event });
-    }
-    if (pointerType !== "mouse") {
-      this.pinInspectAtClientX(sub, clientX);
-    }
+      };
+      for (const m of this.config.markers) {
+        if (!(m.plotIds === "all" || (Array.isArray(m.plotIds) ? m.plotIds.includes(sub.plot.id) : !plotIdx))) continue;
+        const vis = this.isMarkerVisible(m.id), sel = this._selM.get(m.id) ?? -1;
+        this._iterMarkers(m.id, this._vA, this._vB, (ev, i) => {
+          const c = i === sel ? m.selectedColor || "#ffd933" : m.colorFor(ev, { visible: vis });
+          if (c) draw(ev.tUs, c, i === sel ? 2 : 1, m.labelFor?.(ev));
+        });
+      }
+    });
+  }
+  _drawOffscreen(u, sub) {
+    if (!sub?.offscreen?.length) return;
+    clip(u, (ctx, b, dpr) => {
+      const R = b.left + b.width, B = b.top + b.height, bh = Math.max(2, Math.round(2 * dpr)), fs = Math.round(10.5 * dpr), px = Math.round(5 * dpr), g = Math.round(4 * dpr), ph = fs + px;
+      ctx.font = `600 ${fs}px monospace`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = Math.max(1, dpr);
+      for (const top of [true, false]) {
+        const pills = [];
+        for (const { s, over, under } of sub.offscreen) {
+          const inf = top ? over : under;
+          if (!inf) continue;
+          ctx.fillStyle = s.color;
+          for (const [s0, s1] of inf.spans || []) {
+            let p0 = u.valToPos(s0, "x", true), p1 = u.valToPos(s1, "x", true);
+            if (!fin4(p0) || !fin4(p1)) continue;
+            if (p1 - p0 < 4 * dpr) {
+              p0 -= 2 * dpr;
+              p1 += 2 * dpr;
+            }
+            p0 = Math.max(b.left, p0);
+            p1 = Math.min(R, p1);
+            if (p1 > p0) ctx.fillRect(p0, top ? b.top : B - bh, p1 - p0, bh);
+          }
+          const t = `${top ? "\u25B2" : "\u25BC"} ${s.label} ${(top ? inf.peak : inf.trough).toFixed(s.decimals)}${s.unit ? ` ${s.unit}` : ""}`;
+          const w = Math.ceil((ctx.measureText?.(t).width ?? t.length * fs * 0.62) + px * 2), ax = u.valToPos(top ? inf.peakX : inf.troughX, "x", true);
+          pills.push([fin4(ax) ? ax - w / 2 : b.left + g, w, t, s.color]);
+        }
+        pills.sort((a, z) => a[0] - z[0]);
+        let cx = b.left + g;
+        const y = top ? b.top + bh + g : B - bh - g - ph;
+        for (const [dx, w, t, c] of pills) {
+          const x = clamp(dx, cx, Math.max(b.left + g, R - g - w));
+          cx = x + w + g;
+          ctx.fillStyle = "#14161ae6";
+          ctx.strokeStyle = c;
+          ctx.beginPath();
+          ctx.rect(x, y, w, ph);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = "#f1f5f9";
+          ctx.fillText(t, x + px, y + ph / 2);
+        }
+      }
+    });
+  }
+  _handleTapPick(sub, clientX, pType) {
+    const r = sub?.chart?.over.getBoundingClientRect();
+    if (!r) return;
+    const xv = sub.chart.posToVal(clamp(clientX - r.left, 0, Math.max(0, r.width - 1)), "x"), thr = Math.max(Math.max(this.config.timeline.minSpanSec, this._xMax - this._xMin) * 0.02, 0.02);
+    let best = null;
+    for (const m of this.config.markers) if (m.pickable) this._iterMarkers(m.id, this._vA, this._vB, (ev, idx) => {
+      const d = Math.abs((ev.tUs - this._t0Us) * 1e-6 - xv);
+      if (d < (best ? best.d : thr)) best = { markerId: m.id, idx, event: ev, d };
+    });
+    if (best) this.onMarkerPick?.({ markerId: best.markerId, idx: best.idx, event: best.event });
+    if (pType !== "mouse") this.pinInspectAtClientX(sub, clientX);
   }
   pinInspectAtClientX(sub, clientX) {
-    const targetSub = sub || this._subplots.find((s) => !s.el.hidden && s.chart);
-    if (!targetSub?.chart) return null;
-    const rect = targetSub.chart.over.getBoundingClientRect();
-    const left = clamp(clientX - rect.left, 0, Math.max(0, rect.width - 1));
-    targetSub.chart.setCursor({ left, top: Math.max(1, rect.height / 2) });
-    const idx = targetSub.chart.cursor?.idx;
-    if (idx == null || !targetSub.chart.data?.[0] || idx >= targetSub.chart.data[0].length) return null;
-    this._pinnedInspect = { idx, tSec: targetSub.chart.data[0][idx] };
-    this._renderPinnedInspect(idx);
-    this.onInspectChange?.(this._pinnedInspect);
-    return this._pinnedInspect;
+    const t = sub || this._subplots.find((s) => !s.el.hidden && s.chart);
+    if (!t?.chart) return null;
+    const r = t.chart.over.getBoundingClientRect();
+    t.chart.setCursor({ left: clamp(clientX - r.left, 0, Math.max(0, r.width - 1)), top: Math.max(1, r.height / 2) });
+    const idx = t.chart.cursor?.idx;
+    if (idx == null || idx >= (t.chart.data?.[0]?.length || 0)) return null;
+    this._pinned = { idx, tSec: t.chart.data[0][idx] };
+    this._renderPinned(idx);
+    this.onInspectChange?.(this._pinned);
+    return this._pinned;
   }
   clearPinnedInspect() {
-    this._pinnedInspect = null;
+    this._pinned = null;
     if (this._inspectBarEl) this._inspectBarEl.hidden = true;
     this._clearCursor();
     this.onInspectChange?.(null);
   }
-  _collectInspection(idx) {
-    const firstSub = this._subplots.find((s) => !s.el.hidden && s.chart?.data?.[0]?.length > idx);
-    if (!firstSub) return null;
-    const tSec = firstSub.chart.data[0][idx];
-    if (!Number.isFinite(tSec)) return null;
-    const timeLabel = this.config.timeline.xMode === "wallClock" ? fmtWallClock(this._captureT0Us + tSec * 1e6) : `${fmtClock(tSec)} (${tSec.toFixed(3)} s)`;
-    const items = [];
-    for (const sub of this._subplots) {
-      if (sub.el.hidden) continue;
-      sub.series.forEach((s, sIdx) => {
-        if (!this.isSeriesVisible(s.id)) return;
-        const rawVal = sub.chart.data[sIdx + 1]?.[idx];
-        const val = rawVal === null ? NaN : rawVal;
-        const minVal = this._lastSeries?.yMinById?.get(s.id)?.[idx];
-        const maxVal = this._lastSeries?.yMaxById?.get(s.id)?.[idx];
-        items.push({
-          series: s,
-          val,
-          minVal,
-          maxVal,
-          text: formatSeriesValue(s, val, minVal, maxVal)
-        });
-      });
-    }
+  _inspect(idx) {
+    const first = this._subplots.find((s) => !s.el.hidden && s.chart?.data?.[0]?.length > idx), tSec = first?.chart.data[0][idx];
+    if (!fin4(tSec)) return null;
+    const timeLabel = this.config.timeline.xMode === "wallClock" ? fmtWallClock(this._t0Us + tSec * 1e6) : `${fmtClock(tSec)} (${tSec.toFixed(3)} s)`, items = [];
+    for (const sub of this._subplots) if (!sub.el.hidden) sub.series.forEach((s, si) => {
+      if (!this.isSeriesVisible(s.id)) return;
+      const rv = sub.chart.data[si + 1]?.[idx], val = rv === null ? NaN : rv, mn = this._lastSeries?.yMinById?.get(s.id)?.[idx], mx = this._lastSeries?.yMaxById?.get(s.id)?.[idx];
+      items.push({ series: s, val, minVal: mn, maxVal: mx, text: formatSeriesValue(s, val, mn, mx) });
+    });
     return { idx, tSec, timeLabel, items };
   }
-  _renderPinnedInspect(idx) {
+  _renderPinned(idx) {
     if (!this._inspectBarEl) return;
-    const info = this._collectInspection(idx);
+    const info = this._inspect(idx);
     if (!info) {
       this._inspectBarEl.hidden = true;
       return;
     }
     this._inspectBarEl.hidden = false;
-    const timeEl = document.createElement("span");
-    timeEl.className = "tsg-inspect-time";
-    timeEl.textContent = info.timeLabel;
-    const valsEl = document.createElement("span");
-    valsEl.className = "tsg-inspect-vals";
-    for (const item of info.items) {
-      const sp = document.createElement("span");
-      sp.className = "tsg-inspect-item";
-      const dot = document.createElement("span");
-      dot.className = "tsg-dot";
-      dot.style.background = item.series.color;
-      sp.append(dot, document.createTextNode(`${item.series.label}: ${item.text}`));
-      valsEl.appendChild(sp);
+    const vEl = el("span", { className: "tsg-inspect-vals" }), cls = el("button", { type: "button", className: "tsg-inspect-close", ariaLabel: "Close inspection", textContent: "\xD7" });
+    for (const it of info.items) {
+      const sp = el("span", { className: "tsg-inspect-item" }), d = el("span", { className: "tsg-dot" });
+      d.style.background = it.series.color;
+      sp.append(d, el("span", { textContent: `${it.series.label}: ${it.text}` }));
+      vEl.appendChild(sp);
     }
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "tsg-inspect-close";
-    closeBtn.ariaLabel = "Close inspection";
-    closeBtn.textContent = "\xD7";
-    closeBtn.addEventListener("click", () => this.clearPinnedInspect());
-    this._inspectBarEl.replaceChildren(timeEl, valsEl, closeBtn);
-  }
-  _wireGapHover(plotAreaEl, signal) {
-    plotAreaEl.addEventListener("pointermove", (e) => {
-      if (e.pointerType !== "mouse") return;
-      this._lastPointer = { x: e.clientX, y: e.clientY };
-      if (e.target?.closest?.(".u-over")) return;
-      const shown = this._subplots.filter((s) => !s.el.hidden && s.chart.over.offsetParent !== null);
-      if (!shown.length) return;
-      let best = null;
-      let bestDist = Infinity;
-      for (const s of shown) {
-        const r = s.chart.over.getBoundingClientRect();
-        const d = e.clientY < r.top ? r.top - e.clientY : e.clientY > r.bottom ? e.clientY - r.bottom : 0;
-        if (d < bestDist) {
-          bestDist = d;
-          best = { chart: s.chart, rect: r };
-        }
-      }
-      if (!best) return;
-      const left = Math.max(0, Math.min(e.clientX - best.rect.left, best.rect.width - 1));
-      const top = Math.max(0, Math.min(e.clientY - best.rect.top, best.rect.height - 1));
-      best.chart.setCursor({ left, top });
-    }, { signal });
-    plotAreaEl.addEventListener("pointerleave", () => {
-      if (!this._pinnedInspect) this._clearCursor();
-    }, { signal });
+    cls.onclick = () => this.clearPinnedInspect();
+    this._inspectBarEl.replaceChildren(el("span", { className: "tsg-inspect-time", textContent: info.timeLabel }), vEl, cls);
   }
   _clearCursor() {
-    this._lastPointer = null;
-    for (const s of this._subplots) {
-      if (!s.el.hidden && s.chart.over.offsetParent !== null) {
-        s.chart.setCursor({ left: -10, top: -10 });
-      }
-    }
-    if (this._tooltipEl) this._tooltipEl.hidden = true;
+    this._lastPtr = null;
+    for (const s of this._subplots) if (!s.el.hidden && s.chart.over.offsetParent !== null) s.chart.setCursor({ left: -10, top: -10 }, false);
+    if (this._tip) this._tip.hidden = true;
   }
-  _referenceSubplot(target) {
-    const chartEl = target?.closest?.(".tsg-chart");
-    if (chartEl) {
-      const match = this._subplots.find((s) => s.el === chartEl && !s.el.hidden && s.chart);
-      if (match) return match;
-    }
-    return this._subplots.find((s) => !s.el.hidden && s.chart) || null;
+  _refSub(t) {
+    const c = t?.closest?.(".tsg-chart");
+    return c && this._subplots.find((s) => s.el === c && !s.el.hidden && s.chart) || this._subplots.find((s) => !s.el.hidden && s.chart) || null;
   }
-  _wirePlotInteraction(plotAreaEl, signal) {
-    const pointers = /* @__PURE__ */ new Map();
-    let tracking = false;
-    let gesture = "undecided";
-    let downSub = null;
-    let lastClientX = 0;
-    let lastClientY = 0;
-    let downClientX = 0;
-    let downClientY = 0;
-    let prevDist = 0;
-    let prevMidX = 0;
-    let longPressTimer = null;
-    if (plotAreaEl?.style) plotAreaEl.style.touchAction = "none";
-    const clearLongPress = () => {
-      if (longPressTimer) {
-        clearTimeout(longPressTimer);
-        longPressTimer = null;
+  _wireInteraction(area, signal) {
+    const ptrs = /* @__PURE__ */ new Map(), o = { signal }, clr = () => {
+      if (lp) {
+        clearTimeout(lp);
+        lp = null;
       }
     };
-    const spread = () => {
-      const [a, b] = [...pointers.values()];
-      return {
-        dist: Math.hypot(a.x - b.x, a.y - b.y),
-        midX: (a.x + b.x) / 2
-      };
+    let gest = "", sub0 = null, lx = 0, ly = 0, dx0 = 0, dy0 = 0, pd = 0, pm = 0, lp = null;
+    if (area?.style) area.style.touchAction = "none";
+    const sp = () => {
+      const [a, b] = [...ptrs.values()];
+      return [Math.hypot(a.x - b.x, a.y - b.y), (a.x + b.x) / 2];
     };
-    plotAreaEl.addEventListener("touchstart", (e) => {
-      if (e.target?.closest?.(".tsg-splitter")) return;
-      if (e.touches && e.touches.length >= 2) e.preventDefault();
-    }, { passive: false, signal });
-    plotAreaEl.addEventListener("touchmove", (e) => {
-      if (e.target?.closest?.(".tsg-splitter")) return;
-      if (gesture === "pan" || gesture === "pinch" || e.touches && e.touches.length >= 2) {
-        e.preventDefault();
-      }
-    }, { passive: false, signal });
-    plotAreaEl.addEventListener("pointerdown", (e) => {
-      if (e.pointerType === "mouse" && e.button !== 0) return;
-      if (e.target?.closest?.(".tsg-splitter")) return;
-      const ref = this._referenceSubplot(e.target);
+    area.addEventListener("pointermove", (e) => {
+      if (e.pointerType === "mouse") this._lastPtr = { x: e.clientX, y: e.clientY };
+    }, o);
+    area.addEventListener("pointerleave", () => !this._pinned && this._clearCursor(), o);
+    area.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0 || e.target?.closest?.(".tsg-splitter")) return;
+      const ref = this._refSub(e.target);
       if (!ref) return;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+      ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
       try {
-        plotAreaEl.setPointerCapture?.(e.pointerId);
+        area.setPointerCapture?.(e.pointerId);
       } catch {
       }
-      if (pointers.size === 1) {
-        tracking = true;
-        gesture = "undecided";
-        downSub = ref;
-        lastClientX = e.clientX;
-        lastClientY = e.clientY;
-        downClientX = e.clientX;
-        downClientY = e.clientY;
-        prevDist = 0;
+      if (ptrs.size === 1) {
+        gest = "undecided";
+        sub0 = ref;
+        lx = dx0 = e.clientX;
+        ly = dy0 = e.clientY;
+        pd = 0;
         if (e.pointerType !== "mouse") {
-          clearLongPress();
-          longPressTimer = setTimeout(() => {
-            longPressTimer = null;
-            if (tracking && gesture === "undecided") {
-              this.pinInspectAtClientX(downSub, downClientX);
-            }
+          clr();
+          lp = setTimeout(() => {
+            lp = null;
+            if (gest === "undecided") this.pinInspectAtClientX(sub0, dx0);
           }, 340);
         }
-      } else if (pointers.size === 2) {
-        clearLongPress();
-        tracking = false;
-        gesture = "pinch";
-        downSub = null;
+      } else if (ptrs.size === 2) {
+        clr();
+        gest = "pinch";
+        sub0 = null;
         this._clearCursor();
-        const s = spread();
-        prevDist = s.dist;
-        prevMidX = s.midX;
+        [pd, pm] = sp();
       }
-      if (e.pointerType === "mouse" || pointers.size >= 2) e.preventDefault();
-    }, { signal });
+      if (e.pointerType === "mouse" || ptrs.size >= 2) e.preventDefault();
+    }, o);
     if (typeof window !== "undefined") {
       window.addEventListener("pointermove", (e) => {
-        const p = pointers.get(e.pointerId);
+        const p = ptrs.get(e.pointerId);
         if (!p) return;
         p.x = e.clientX;
         p.y = e.clientY;
-        const ref = this._referenceSubplot(null);
-        if (!ref) return;
-        const chart = ref.chart;
-        const rect = chart.over.getBoundingClientRect();
-        if (!(rect.width > 0)) return;
-        if (pointers.size >= 2) {
-          const { dist, midX } = spread();
-          if (dist >= MIN_PINCH_DIST_PX && prevDist >= MIN_PINCH_DIST_PX) {
-            const prevMidFrac = (prevMidX - rect.left) / rect.width;
-            const curMidFrac = (midX - rect.left) / rect.width;
-            this._applyPinch(prevMidFrac, curMidFrac, prevDist, dist);
-            prevDist = dist;
-            prevMidX = midX;
-          } else if (prevDist < MIN_PINCH_DIST_PX && dist >= MIN_PINCH_DIST_PX) {
-            prevDist = dist;
-            prevMidX = midX;
+        const ref = this._refSub(null), r = ref?.chart.over.getBoundingClientRect();
+        if (!r?.width) return;
+        if (ptrs.size >= 2) {
+          const [d, m] = sp();
+          if (d >= 8 && pd >= 8) this._applyPinch((pm - r.left) / r.width, (m - r.left) / r.width, pd, d);
+          if (d >= 8) {
+            pd = d;
+            pm = m;
           }
           return;
         }
-        if (!tracking) return;
-        const dx = e.clientX - downClientX;
-        const dy = e.clientY - downClientY;
-        if (gesture === "undecided") {
-          const canScrollY = e.pointerType !== "mouse" && plotAreaEl.scrollHeight > plotAreaEl.clientHeight + 4;
-          gesture = classifyTouchGesture(dx, dy, 1, { thresholdPx: DRAG_PX_THRESHOLD, canScrollY });
-          if (gesture === "undecided") return;
-          clearLongPress();
+        if (!gest || gest === "pinch") return;
+        if (gest === "undecided") {
+          gest = classifyTouchGesture(e.clientX - dx0, e.clientY - dy0, 1, { thresholdPx: 5, canScrollY: e.pointerType !== "mouse" && area.scrollHeight > area.clientHeight + 4 });
+          if (gest === "undecided") return;
+          clr();
         }
-        if (gesture === "scroll") {
-          plotAreaEl.scrollTop -= e.clientY - lastClientY;
-          lastClientY = e.clientY;
+        if (gest === "scroll") {
+          area.scrollTop -= e.clientY - ly;
+          ly = e.clientY;
           return;
         }
-        const curVal = chart.posToVal(e.clientX - rect.left, "x");
-        const prevVal = chart.posToVal(lastClientX - rect.left, "x");
-        this._panBy(prevVal - curVal);
-        lastClientX = e.clientX;
-        lastClientY = e.clientY;
-      }, { signal });
-      const release = (e) => {
-        if (!pointers.delete(e.pointerId)) return;
-        clearLongPress();
-        if (pointers.size === 1) {
-          const [rest] = [...pointers.values()];
-          tracking = true;
-          gesture = "pan";
-          downSub = null;
-          lastClientX = rest.x;
-          lastClientY = rest.y;
-          downClientX = rest.x;
-          downClientY = rest.y;
-          prevDist = 0;
+        this._panBy(ref.chart.posToVal(lx - r.left, "x") - ref.chart.posToVal(e.clientX - r.left, "x"));
+        lx = e.clientX;
+        ly = e.clientY;
+      }, o);
+      const rel = (e) => {
+        if (!ptrs.delete(e.pointerId)) return;
+        clr();
+        if (ptrs.size === 1) {
+          const [q] = [...ptrs.values()];
+          gest = "pan";
+          sub0 = null;
+          lx = dx0 = q.x;
+          ly = dy0 = q.y;
+          pd = 0;
           return;
         }
-        if (pointers.size > 1) return;
-        const wasTracking = tracking;
-        const wasTap = gesture === "undecided";
-        const tapSub = downSub;
-        tracking = false;
-        gesture = "undecided";
-        downSub = null;
-        prevDist = 0;
-        if (wasTracking && wasTap && tapSub) {
-          this._handleTapPick(tapSub, e.clientX, e.pointerType);
-        }
-        if (e.pointerType !== "mouse" && !this._pinnedInspect) this._clearCursor();
+        if (ptrs.size > 1) return;
+        const tap = gest === "undecided" ? sub0 : null;
+        gest = "";
+        sub0 = null;
+        pd = 0;
+        if (tap) this._handleTapPick(tap, e.clientX, e.pointerType);
+        if (e.pointerType !== "mouse" && !this._pinned) this._clearCursor();
       };
-      window.addEventListener("pointerup", release, { signal });
-      window.addEventListener("pointercancel", release, { signal });
+      window.addEventListener("pointerup", rel, o);
+      window.addEventListener("pointercancel", rel, o);
     }
-    plotAreaEl.addEventListener("wheel", (e) => {
+    area.addEventListener("wheel", (e) => {
       if (e.target?.closest?.(".tsg-splitter")) return;
-      const ref = this._referenceSubplot(e.target);
+      const ref = this._refSub(e.target);
       if (!ref) return;
       e.preventDefault();
-      const chart = ref.chart;
-      const rect = chart.over.getBoundingClientRect();
-      const anchor = chart.posToVal(e.clientX - rect.left, "x");
-      this._zoomAround(anchor, e.deltaY > 0 ? ZOOM_FACTOR : 1 / ZOOM_FACTOR);
+      this._zoomAround(ref.chart.posToVal(e.clientX - ref.chart.over.getBoundingClientRect().left, "x"), e.deltaY > 0 ? 1.15 : 1 / 1.15);
     }, { passive: false, signal });
   }
-  _panBy(deltaSeconds) {
+  _panBy(d) {
     if (this.live && !this.config.timeline.allowUnlockOnPan) return;
-    this._xMin += deltaSeconds;
-    this._xMax += deltaSeconds;
-    this._applyXRange();
-  }
-  _applyPinch(prevMidFrac, curMidFrac, prevDist, curDist) {
-    const next = computePinchRange({
-      xMin: this._xMin,
-      xMax: this._xMax,
-      live: this.live,
-      prevMidFrac,
-      curMidFrac,
-      prevDist,
-      curDist,
-      minSpan: this.config.timeline.minSpanSec,
-      maxSpan: this.config.timeline.maxSpanSec
-    });
-    if (!next) return;
-    this._xMin = next.xMin;
-    this._xMax = next.xMax;
-    this.windowSeconds = next.spanSeconds;
-    this.dirty = true;
-    this._applyXScales();
-    this.onWindowChange?.(next.spanSeconds);
-    this._notifyViewChange();
-  }
-  _zoomAround(anchor, factor) {
-    const minS = this.config.timeline.minSpanSec;
-    const maxS = this.config.timeline.maxSpanSec;
-    const curSpan = Math.max(minS, this._xMax - this._xMin);
-    const newSpan = clamp(curSpan * factor, minS, maxS);
-    if (this.live) {
-      this.windowSeconds = newSpan;
-      this._xMin = this._xMax - newSpan;
-    } else {
-      const effFactor = newSpan / curSpan;
-      const min = anchor - (anchor - this._xMin) * effFactor;
-      this._xMin = min;
-      this._xMax = min + newSpan;
-      this.windowSeconds = newSpan;
-    }
-    this.dirty = true;
-    this._applyXScales();
-    this.onWindowChange?.(newSpan);
-    this._notifyViewChange();
-  }
-  _applyXRange() {
+    this._xMin += d;
+    this._xMax += d;
     if (this.live) {
       this.live = false;
       this.onLiveChange?.(false);
@@ -7251,91 +5093,198 @@ var LockStepChartGroup = class {
     this._applyXScales();
     this._notifyViewChange();
   }
-  _notifyViewChange() {
-    const fromUs = Math.max(0, Math.floor(this._captureT0Us + this._xMin * 1e6));
-    const toUs = Math.max(0, Math.ceil(this._captureT0Us + this._xMax * 1e6));
-    const plotPx = this._shownWidth() || this.lastView?.plotPx || 600;
-    if (toUs > fromUs) {
-      this.lastView = { a: fromUs, b: toUs, plotPx };
+  _applyPinch(prevMidFrac, curMidFrac, prevDist, curDist) {
+    const n = computePinchRange({ xMin: this._xMin, xMax: this._xMax, live: this.live, prevMidFrac, curMidFrac, prevDist, curDist, minSpan: this.config.timeline.minSpanSec, maxSpan: this.config.timeline.maxSpanSec });
+    if (!n) return;
+    this._xMin = n.xMin;
+    this._xMax = n.xMax;
+    this.windowSeconds = n.spanSeconds;
+    this.dirty = true;
+    this._applyXScales();
+    this.onWindowChange?.(n.spanSeconds);
+    this._notifyViewChange();
+  }
+  _zoomAround(anchor, factor) {
+    const { minSpanSec: mn, maxSpanSec: mx } = this.config.timeline, cur = Math.max(mn, this._xMax - this._xMin), next = clamp(cur * factor, mn, mx);
+    if (this.live) this._xMin = this._xMax - next;
+    else {
+      const m = anchor - (anchor - this._xMin) * (next / cur);
+      this._xMin = m;
+      this._xMax = m + next;
     }
-    this.onViewChange?.({
-      xMin: this._xMin,
-      xMax: this._xMax,
-      spanSeconds: Math.max(0, this._xMax - this._xMin),
-      live: this.live,
-      fromUs,
-      toUs
-    });
+    this.windowSeconds = next;
+    this.dirty = true;
+    this._applyXScales();
+    this.onWindowChange?.(next);
+    this._notifyViewChange();
+  }
+  _notifyViewChange() {
+    const fromUs = Math.max(0, Math.floor(this._t0Us + this._xMin * 1e6)), toUs = Math.max(0, Math.ceil(this._t0Us + this._xMax * 1e6));
+    if (toUs > fromUs) this.lastView = { a: fromUs, b: toUs, plotPx: this._shownWidth() || this.lastView?.plotPx || 600 };
+    this.onViewChange?.({ xMin: this._xMin, xMax: this._xMax, spanSeconds: Math.max(0, this._xMax - this._xMin), live: this.live, fromUs, toUs });
   }
   _onSetCursor(u) {
-    const idx = u.cursor.idx;
-    if (this._pinnedInspect) {
-      if (this._tooltipEl) this._tooltipEl.hidden = true;
+    const idx = u.cursor.idx, info = !this._pinned && idx != null && this._lastSeries?.xs?.length ? this._inspect(idx) : null;
+    if (!info || !this._tip) {
+      if (this._tip) this._tip.hidden = true;
       return;
     }
-    if (idx == null || !this._lastSeries?.xs?.length) {
-      if (this._tooltipEl) this._tooltipEl.hidden = true;
-      return;
-    }
-    const info = this._collectInspection(idx);
-    if (!info || !this._tooltipEl) {
-      if (this._tooltipEl) this._tooltipEl.hidden = true;
-      return;
-    }
-    const lines = [`Timestamp: ${info.timeLabel}`];
-    for (const item of info.items) {
-      lines.push(`${item.series.label}: ${item.text}`);
-    }
-    if (typeof this.config.formatTooltipFooter === "function") {
-      const extra = this.config.formatTooltipFooter({
-        tSec: info.tSec,
-        tUs: this._captureT0Us + info.tSec * 1e6,
-        items: info.items,
-        dataSource: this.dataSource
-      });
-      if (Array.isArray(extra)) lines.push(...extra.filter(Boolean));
-      else if (typeof extra === "string" && extra) lines.push(extra);
-    }
-    this._tooltipEl.hidden = false;
-    this._tooltipEl.innerHTML = lines.join("<br>");
-    const rect = u.over.getBoundingClientRect();
-    const ptr = this._lastPointer;
-    const sx = typeof window !== "undefined" ? window.scrollX : 0;
-    const sy = typeof window !== "undefined" ? window.scrollY : 0;
-    const anchorX = sx + (ptr ? ptr.x : rect.left + (u.cursor.left ?? 0));
-    const anchorY = sy + (ptr ? ptr.y : rect.top + (u.cursor.top ?? 0));
-    const GAP = 12;
-    const MARGIN = 2;
-    const w = this._tooltipEl.offsetWidth || 160;
-    const h = this._tooltipEl.offsetHeight || 60;
-    const viewRight = sx + (document.documentElement?.clientWidth || 1024);
-    const viewBottom = sy + (document.documentElement?.clientHeight || 768);
-    let x = anchorX + GAP;
-    if (x + w > viewRight - MARGIN) x = anchorX - GAP - w;
-    x = Math.max(sx + MARGIN, Math.min(x, viewRight - MARGIN - w));
-    let y = anchorY + GAP;
-    if (y + h > viewBottom - MARGIN) y = anchorY - GAP - h;
-    y = Math.max(sy + MARGIN, Math.min(y, viewBottom - MARGIN - h));
-    this._tooltipEl.style.left = `${x}px`;
-    this._tooltipEl.style.top = `${y}px`;
+    const lines = [`Timestamp: ${info.timeLabel}`, ...info.items.map((it) => `${it.series.label}: ${it.text}`)];
+    const ex = this.config.formatTooltipFooter?.({ tSec: info.tSec, tUs: this._t0Us + info.tSec * 1e6, items: info.items, dataSource: this.dataSource });
+    if (ex) lines.push(...Array.isArray(ex) ? ex.filter(Boolean) : [String(ex)]);
+    this._tip.hidden = false;
+    this._tip.innerHTML = lines.join("<br>");
+    const r = u.over.getBoundingClientRect(), sx = typeof window !== "undefined" ? window.scrollX : 0, sy = typeof window !== "undefined" ? window.scrollY : 0;
+    const ax = sx + (this._lastPtr?.x ?? r.left + (u.cursor.left ?? 0)), ay = sy + (this._lastPtr?.y ?? r.top + (u.cursor.top ?? 0));
+    const w = this._tip.offsetWidth || 160, h = this._tip.offsetHeight || 60, vr = sx + (document.documentElement?.clientWidth || 1024), vb = sy + (document.documentElement?.clientHeight || 768);
+    Object.assign(this._tip.style, { left: `${clamp(ax + 12 + w > vr - 2 ? ax - 12 - w : ax + 12, sx + 2, vr - 2 - w)}px`, top: `${clamp(ay + 12 + h > vb - 2 ? ay - 12 - h : ay + 12, sy + 2, vb - 2 - h)}px` });
   }
   destroy() {
     this._ro?.disconnect?.();
     this._ro = null;
     this._gapAc?.abort();
     this._teardownSubplots();
-    this._tooltipEl?.remove?.();
-    this._tooltipEl = null;
+    this._tip?.remove?.();
+    this._tip = null;
   }
 };
 
 // web/js/libs/tsgraph/src/shell.js
+function exportSeriesCsvBlob({ xs, ysById, series = [] }) {
+  const cols = series.filter((s) => ysById?.has?.(s.id));
+  const esc = (v) => {
+    const s = String(v ?? "");
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ["t_s", ...cols.map((s) => s.unit ? `${s.label} (${s.unit})` : s.label)].map(esc).join(",");
+  const rows = [header];
+  const n = xs?.length || 0;
+  for (let i = 0; i < n; i++) {
+    const line = [Number.isFinite(xs[i]) ? xs[i].toFixed(6) : ""];
+    for (const s of cols) {
+      const v = ysById.get(s.id)?.[i];
+      line.push(v !== null && v !== void 0 && Number.isFinite(v) ? v.toFixed(s.decimals ?? 4) : "");
+    }
+    rows.push(line.join(","));
+  }
+  return new Blob([`${rows.join("\n")}
+`], { type: "text/csv;charset=utf-8" });
+}
+function downloadCsvBlob(filename, blob) {
+  if (typeof document === "undefined" || typeof URL === "undefined") return;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body?.appendChild?.(a);
+  a.click?.();
+  a.remove?.();
+  setTimeout(() => URL.revokeObjectURL?.(url), 1e3);
+}
+var SHELL_STYLE_ID = "tsgraph-shell-style";
+var shellStyleRefs = 0;
+var TSGRAPH_SHELL_CSS = `
+.tsg-root {
+  --tsg-bg: var(--bg, #111419);
+  --tsg-panel: var(--panel, #181c23);
+  --tsg-danger: var(--red, #f87171);
+  --tsg-input: #1c1f24;
+  display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0;
+  overflow: hidden; background: var(--tsg-bg); color: var(--tsg-fg);
+  font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  position: relative;
+}
+@media (prefers-color-scheme: light) {
+  .tsg-root[data-theme="auto"] {
+    --tsg-bg: var(--bg, #f8fafc); --tsg-panel: var(--panel, #ffffff); --tsg-input: #ffffff;
+    --tsg-fg: var(--fg, #0f172a); --tsg-dim: var(--dim, #64748b);
+    --tsg-border: var(--border, #cbd5e1); --tsg-accent: var(--green, #16a34a);
+  }
+}
+.tsg-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 5px 8px; border-bottom: 1px solid var(--tsg-border);
+  background: var(--tsg-bg); flex: 0 0 auto; min-height: 32px;
+}
+.tsg-bar-slot, .tsg-bar-secondary { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tsg-spacer { flex: 1 1 auto; }
+.tsg-btn {
+  background: transparent; color: var(--tsg-fg); border: 1px solid var(--tsg-border);
+  border-radius: 4px; padding: 3px 8px; font: inherit; cursor: pointer; line-height: 1.3; white-space: nowrap;
+}
+.tsg-btn:hover { background: rgba(255,255,255,0.06); }
+.tsg-btn:disabled { opacity: 0.45; cursor: default; }
+.tsg-btn.on, .tsg-btn[aria-pressed="true"] {
+  color: var(--tsg-accent); border-color: rgba(79,208,127,0.45); background: rgba(79,208,127,0.12);
+}
+.tsg-live-btn { font-weight: 600; letter-spacing: 0.04em; }
+.tsg-win-lbl { color: var(--tsg-dim); font-variant-numeric: tabular-nums; font-weight: 600; min-width: 2.5em; }
+.tsg-status { color: var(--tsg-dim); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+.tsg-more-btn { display: none; }
+.tsg-root.tsg-mobile .tsg-bar { gap: 4px; padding: 4px 6px; }
+.tsg-root.tsg-mobile .tsg-bar-secondary { display: none; }
+.tsg-root.tsg-mobile .tsg-more-btn { display: inline-flex; align-items: center; }
+.tsg-root.tsg-mobile .tsg-status { max-width: 120px; font-size: 11px; }
+.tsg-mobile-drawer {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 8px; border-bottom: 1px solid var(--tsg-border); background: var(--tsg-panel); flex: 0 0 auto;
+}
+.tsg-mobile-drawer[hidden], .tsg-popover[hidden] { display: none; }
+.tsg-popover {
+  position: absolute; top: 36px; left: 8px; z-index: 300;
+  background: var(--tsg-panel); color: var(--tsg-fg); border: 1px solid var(--tsg-border);
+  border-radius: 6px; padding: 10px 12px; box-shadow: 0 10px 28px rgba(0,0,0,0.48);
+  display: flex; flex-direction: column; gap: 8px;
+  max-width: min(520px, calc(100% - 16px)); max-height: calc(100% - 48px); overflow: auto;
+}
+.tsg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.tsg-row label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.tsg-chip { display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
+.tsg-presets { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.tsg-preset-btn { padding: 1px 6px; font-size: 11px; }
+.tsg-lim-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tsg-lim-lbl { min-width: 96px; font-weight: 600; white-space: nowrap; }
+.tsg-lim-in {
+  width: 74px; font: inherit; background: var(--tsg-input); color: var(--tsg-fg);
+  border: 1px solid var(--tsg-border); border-radius: 3px; padding: 2px 6px;
+}
+.tsg-lim-in.is-invalid { border-color: var(--tsg-danger); background: rgba(248,113,113,0.14); }
+.tsg-lim-foot { display: flex; align-items: center; gap: 8px; padding-top: 4px; border-top: 1px solid var(--tsg-border); }
+.tsg-lim-err { color: var(--tsg-danger); font-size: 11px; }
+`;
+function acquireShellStyle() {
+  shellStyleRefs++;
+  if (typeof document === "undefined" || document.getElementById(SHELL_STYLE_ID)) return;
+  const st = document.createElement("style");
+  st.id = SHELL_STYLE_ID;
+  st.textContent = TSGRAPH_SHELL_CSS;
+  document.head.appendChild(st);
+}
+function releaseShellStyle() {
+  shellStyleRefs = Math.max(0, shellStyleRefs - 1);
+  if (shellStyleRefs === 0 && typeof document !== "undefined") document.getElementById(SHELL_STYLE_ID)?.remove();
+}
 var TimeSeriesGraphView = class {
   constructor(container, config = {}, dataSource = null, opts = {}) {
     if (!container) throw new Error("TimeSeriesGraphView: container element is required");
     acquireTsGraphStyle();
+    acquireShellStyle();
     this.container = container;
     this.config = normalizeConfig(config);
+    this.config.ui = {
+      title: "",
+      showToolbar: true,
+      showChannels: true,
+      showLimits: true,
+      showLiveLock: true,
+      showWindowSlider: true,
+      showWindowPresets: true,
+      showTiers: false,
+      showExport: false,
+      extraActions: [],
+      mobileBreakpointPx: 640,
+      ...this.config.ui || {}
+    };
     this.dataSource = dataSource || null;
     this._popoverHost = opts.popoverHost || null;
     this._onViewChangeCb = opts.onViewChange || null;
@@ -7394,6 +5343,7 @@ var TimeSeriesGraphView = class {
           </span>
           <button type="button" class="tsg-btn tsg-more-btn" aria-expanded="false">More \u25BE</button>
           <span class="tsg-spacer"></span>
+          <span class="tsg-bar-slot tsg-slot-right"></span>
           <span class="tsg-status"></span>
         </div>
         <div class="tsg-mobile-drawer" hidden></div>
@@ -7417,6 +5367,7 @@ var TimeSeriesGraphView = class {
     this._root = q(".tsg-root");
     this._bar = q(".tsg-bar");
     this._slotLeft = q(".tsg-slot-left");
+    this._slotRight = q(".tsg-slot-right");
     this._liveBtn = q(".tsg-live-btn");
     this._winLbl = q(".tsg-win-lbl");
     this._channelsBtn = q(".tsg-channels-btn");
@@ -7443,6 +5394,12 @@ var TimeSeriesGraphView = class {
   }
   get leftSlot() {
     return this._slotLeft;
+  }
+  get rightSlot() {
+    return this._slotRight;
+  }
+  get toolbarEl() {
+    return this._bar;
   }
   get settingsExtraSlot() {
     return this._popExtra;
@@ -7605,10 +5562,10 @@ var TimeSeriesGraphView = class {
         this._rebuildLimitsPopover();
         this.render({ force: true });
       });
-      const dot = document.createElement("span");
-      dot.className = "tsg-dot";
-      dot.style.background = s.color;
-      lbl.append(cb, dot, document.createTextNode(s.chipLabel || s.label));
+      const dot2 = document.createElement("span");
+      dot2.className = "tsg-dot";
+      dot2.style.background = s.color;
+      lbl.append(cb, dot2, document.createTextNode(s.chipLabel || s.label));
       chips.push(lbl);
     }
     this._popChans.replaceChildren(...chips);
@@ -7857,8 +5814,8 @@ var TimeSeriesGraphView = class {
     const last = this.chart._lastSeries;
     if (!last || !last.xs?.length) return null;
     const vis = this.config.series.filter((s) => this.chart.isSeriesVisible(s.id));
-    const blob = exportCsv({ xs: last.xs, ysById: last.ysById, series: vis });
-    if (typeof document !== "undefined") downloadBlob(filename, blob);
+    const blob = exportSeriesCsvBlob({ xs: last.xs, ysById: last.ysById, series: vis });
+    if (typeof document !== "undefined") downloadCsvBlob(filename, blob);
     return blob;
   }
   render(opts = null) {
@@ -7919,6 +5876,7 @@ var TimeSeriesGraphView = class {
     this._unsubDs?.();
     this._unsubDs = null;
     this.chart.destroy();
+    releaseShellStyle();
     releaseTsGraphStyle();
   }
 };
@@ -7930,6 +5888,7 @@ export {
   CH_ENERGY,
   CH_IDX_ENERGY,
   CH_IDX_POWER,
+  CanvasPlot,
   DEFAULT_MAX_CAP,
   DEFAULT_PALETTE,
   DESKTOP_RAM_LIMIT_BYTES,
@@ -7942,15 +5901,17 @@ export {
   MAX_SPAN_SECONDS,
   MIN_SPAN_SECONDS,
   MOBILE_RAM_LIMIT_BYTES,
+  MemoryDataSource,
   NODATA,
   OfflineDataSource,
   REFINING,
-  SampleRing,
+  SampleRing2 as SampleRing,
   TIERS,
   TIER_BIT,
   TIER_BUCKET_US,
   TIER_MASK_COARSE,
   TIER_MASK_HIGH_RES,
+  TSGRAPH_CSS,
   TSGRAPH_STYLE_ID,
   TimeSeriesGraphView,
   UPLOT_CSS,
@@ -7961,6 +5922,7 @@ export {
   addPlotToConfig,
   addSeriesToConfig,
   applyHighResCap,
+  buildLiteSeries,
   buildRollupChunkFromRaw,
   buildSeries,
   chooseOverviewTier,
@@ -7990,22 +5952,29 @@ export {
   exportCsv,
   fmtClock,
   fmtWallClock,
+  formatElapsedTick,
+  formatLinearTick,
   formatSeriesValue,
   formatSpanLabel,
+  formatWallClockTick,
+  generateLinearTicks,
+  generateTimeTicks,
   getChunk,
   hasCoarseFallbackCovering,
   holeUs,
   idbAvailable,
   integrateEnergyWh,
   integrateSeries,
-  isCoarsePointerDevice,
+  isCoarsePointerDevice2 as isCoarsePointerDevice,
   isViewportFetchRelevant,
   listAll,
   listSession,
   loadPlotRatios,
   lowerBound,
+  lowerBoundX,
   makeSplitter,
   mergeIntervals,
+  nearestIndex,
   nearestWindowIndex,
   nextRequest,
   normalizeAxis,
@@ -8035,6 +6004,5 @@ export {
   tierIndex,
   tiersOfMask,
   totalLength,
-  uplot_default as uPlot,
   withGaps
 };
