@@ -212,8 +212,8 @@ test('all three USB meter lite modules have zero static imports, strict isolatio
   assert.equal(/\b(km001|record_start|record_clear|record_config|counters_refresh)\b/i.test(srcK3), false, 'km003c must be KM001-free');
 
   // Compact budgets (dramatically smaller than full uPlot + tsgraph bundle)
-  assert.ok(Buffer.byteLength(srcK3, 'utf8') <= 38 * 1024, 'km003c raw size compact');
-  assert.ok(gzipSync(srcK3, { level: 9 }).length <= 13 * 1024, 'km003c gzip size compact');
+  assert.ok(Buffer.byteLength(srcK3, 'utf8') <= 40 * 1024, 'km003c raw size compact');
+  assert.ok(gzipSync(srcK3, { level: 9 }).length <= 13.5 * 1024, 'km003c gzip size compact');
   assert.ok(Buffer.byteLength(srcK1, 'utf8') <= 24 * 1024, 'km001 raw size compact');
   assert.ok(gzipSync(srcK1, { level: 9 }).length <= 8.5 * 1024, 'km001 gzip size compact');
   assert.ok(Buffer.byteLength(srcAdv, 'utf8') <= 6.5 * 1024, 'adv launcher raw size compact');

@@ -562,3 +562,62 @@ test('LazyGraphWindow forwards render(t), openSettings, openLimits, and acquireL
   win.dispose();
   assert.ok(calls.some((c) => c[0] === 'dispose'));
 });
+
+test('UsbMeterPdWindow builds resizable column handles and commits width changes + dblclick reset', async () => {
+  installMinimalDom();
+  const { pdColumns, widthOf } = await import('../src/events-columns.js');
+  const { UsbMeterPdWindow } = await import('../src/windows/pd-win.js');
+  pdColumns.reset();
+  const vis0 = pdColumns.visible();
+  const firstCol = vis0[0];
+  const origW = widthOf(pdColumns.state, firstCol.key);
+
+  const el = document.createElement('div');
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const tbody = document.createElement('tbody');
+  const wrap = document.createElement('div');
+  table.append(thead, tbody);
+  const subEls = new Map([
+    ['.um-pd-table', table],
+    ['thead', thead],
+    ['tbody', tbody],
+    ['.um-pd-wrap', wrap],
+  ]);
+  el.querySelector = (sel) => subEls.get(sel) || document.createElement('div');
+  table.querySelector = (sel) => (sel === 'colgroup' ? table.children.find((c) => c.tagName === 'COLGROUP') || null : null);
+
+  const store = {
+    app: { popover: null },
+    subscribe: () => () => {},
+    trackDialog: (d) => d,
+    allSources: () => [],
+    getSource: () => null,
+    acquireLease() {},
+    releaseLease() {},
+  };
+  const win = new UsbMeterPdWindow(el, store);
+  const hdrRow = thead.children[0];
+  assert.equal(hdrRow.children.length, vis0.length + 1, 'header includes trailing spacer column');
+  const firstTh = hdrRow.children[0];
+  const handle = firstTh.children.find((c) => c.className === 'um-col-resize');
+  assert.ok(handle, 'first column has .um-col-resize handle');
+
+  // Drag resize +40px
+  const fire = (target, evName, payload) => {
+    for (const fn of target._listeners.get(evName) || []) fn({ currentTarget: target, preventDefault() {}, stopPropagation() {}, ...payload });
+  };
+  fire(handle, 'pointerdown', { button: 0, pointerId: 1, clientX: 100 });
+  fire(handle, 'pointermove', { pointerId: 1, clientX: 140 });
+  assert.equal(win._colEls[0].style.width, `${origW + 40}px`, 'live col width updates during drag');
+  fire(handle, 'pointerup', { pointerId: 1, clientX: 140 });
+  assert.equal(widthOf(pdColumns.state, firstCol.key), origW + 40, 'width committed to pdColumns on release');
+
+  // Double-click resets back to default width
+  const handle2 = thead.children[0].children[0].children.find((c) => c.className === 'um-col-resize');
+  fire(handle2, 'dblclick', {});
+  assert.equal(widthOf(pdColumns.state, firstCol.key), firstCol.width, 'double-click resets column width');
+
+  win.dispose();
+  pdColumns.reset();
+});

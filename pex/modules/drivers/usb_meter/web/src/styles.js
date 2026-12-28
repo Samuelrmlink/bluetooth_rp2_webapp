@@ -169,9 +169,27 @@ const SCOPED_CSS = `
 /* PD Events virtualized table — matched against km003c_rp2_webapp row tints */
 .um-pd-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .um-pd-wrap:focus-visible, .um-pd-wrap[data-nav-active] { outline: 1px solid var(--green); outline-offset: -1px; }
-.um-pd-table { width: 100%; border-collapse: collapse; table-layout: fixed; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.um-pd-table { width: max-content; min-width: 100%; border-collapse: collapse; table-layout: fixed; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.um-pd-table.is-resizing { cursor: col-resize; user-select: none; }
 .um-pd-table th, .um-pd-table td { text-align: left; padding: 2px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 22px; }
-.um-pd-table th { position: sticky; top: 0; z-index: 2; background: var(--bg); color: var(--dim); font-weight: 600; }
+.um-pd-table th { position: sticky; top: 0; z-index: 2; background: var(--bg); color: var(--dim); font-weight: 600; padding-right: 12px; }
+.um-pd-table th.um-col-spacer, .um-pd-table td.um-col-spacer { padding: 0; width: auto; }
+.um-col-lbl { display: block; overflow: hidden; text-overflow: ellipsis; }
+.um-col-resize {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 9px;
+  cursor: col-resize; touch-action: none; z-index: 3;
+}
+.um-col-resize::after {
+  content: ''; position: absolute; top: 20%; bottom: 20%; right: 3px; width: 1px;
+  background: var(--border); transition: background 0.12s, width 0.12s;
+}
+.um-col-resize:hover::after, .um-col-resize.is-active::after, .um-pd-table.is-resizing .um-col-resize.is-active::after {
+  background: var(--green); width: 2px;
+}
+@media (pointer: coarse) {
+  .um-col-resize { width: 16px; }
+  .um-col-resize::after { right: 6px; width: 2px; }
+}
 .um-pd-table tbody tr.in-window td,
 .um-pd-table tbody tr.is-in-win td { background: rgba(50, 70, 50, 0.35); }
 .um-pd-table tbody tr.selected td,

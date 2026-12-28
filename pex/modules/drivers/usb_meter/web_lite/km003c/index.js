@@ -35,7 +35,8 @@ function acquireStyle() {
     '.k3 .pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border:1px solid var(--border);border-radius:999px;font-size:11px;font-weight:600}' +
     '.k3 .pill.ok{border-color:#4fd07f;background:rgba(79,208,127,.12)}.k3 .pill.er{border-color:#e06c75;background:rgba(224,108,117,.12)}.k3 .pill.wn{border-color:#e5c07b;background:rgba(229,192,123,.12)}' +
     '.k3 .pdo{display:inline-block;padding:1px 5px;border:1px solid var(--border);border-radius:4px;font:10.5px monospace}.k3 .pdo.act{border-color:#4fd07f;color:#4fd07f;background:rgba(79,208,127,.12);font-weight:600}' +
-    '.k3 .tw{max-height:220px;overflow:auto;border:1px solid var(--border)}.k3 table{width:100%;border-collapse:collapse;font:11px monospace}.k3 th,.k3 td{padding:2px 4px;border-bottom:1px solid var(--border);text-align:left}' +
+    '.k3 .tw{max-height:220px;overflow:auto;border:1px solid var(--border)}.k3 table{width:max-content;min-width:100%;border-collapse:collapse;table-layout:fixed;font:11px monospace}.k3 th,.k3 td{padding:2px 6px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+    '.k3 th{position:sticky;top:0;z-index:2;background:var(--bg);padding-right:9px}.k3 .cr{position:absolute;inset:0 0 0 auto;width:9px;cursor:col-resize;touch-action:none}.k3 .cr::after{content:"";position:absolute;inset:20% 3px 20% auto;width:1px;background:var(--border)}.k3 .cr:hover::after,.k3 .cr.on::after{background:#4fd07f;width:2px}' +
     '.k3 tr.pd-att{background:rgba(79,208,127,.12);color:#4fd07f}.k3 tr.pd-det{background:rgba(224,108,117,.12);color:#e06c75}.k3 tr.pd-rst{background:rgba(229,192,123,.12);color:#e5c07b}.k3 tr.pd-err{color:#e06c75}';
   d.head.appendChild(s);
 }
@@ -233,11 +234,27 @@ function createWindow(el, app, sv) {
     `<section><div class=r><span class=dm><b style=color:#f59e0b>VBUS</b> <b style=color:#38bdf8>IBUS</b> <b style=color:#4fd07f>W</b></span><span class=sp></span><select data-k=ws><option value=30>30s</option><option value=60>60s</option><option value=300>5m</option></select>${bt('ps', 'Pause', '', 'pb')}${bt('cc', 'Clear')}</div><div class=cw><canvas data-k=cv></canvas></div></section></div>` +
     `<div class=p data-pane=pd>` +
     `<section><div class=r><span class=pill data-k=pdl2>PD: Waiting…</span><b class=m data-k=pdcon>No contract</b><span class=sp></span><span class="dm m" data-k=pds2></span></div><div class=r data-k=pdcap></div></section>` +
-    `<section><div class=r><label><input type=checkbox data-k=pd> PD Sniffer</label>${bt('pbkl', 'Backlog')}<span class=sp></span><span class=dm data-k=pm>0</span>${bt('cp', 'Clear')}</div><div class=tw><table><thead><tr><th>Time</th><th>CC</th><th>Role</th><th>Msg</th><th>Summary</th></tr></thead><tbody data-k=pb2></tbody></table></div></section></div>` +
+    `<section><div class=r><label><input type=checkbox data-k=pd> PD Sniffer</label>${bt('pbkl', 'Backlog')}<span class=sp></span><span class=dm data-k=pm>0</span>${bt('cp', 'Clear')}</div><div class=tw><table data-k=pdt><colgroup><col style=width:62px><col style=width:50px><col style=width:60px><col style=width:108px><col style=width:220px><col></colgroup><thead><tr><th>Time<span class=cr data-ci=0></span></th><th>CC<span class=cr data-ci=1></span></th><th>Role<span class=cr data-ci=2></span></th><th>Msg<span class=cr data-ci=3></span></th><th>Summary<span class=cr data-ci=4></span></th><th></th></tr></thead><tbody data-k=pb2></tbody></table></div></section></div>` +
     `<div class=p data-pane=ctrl><div class=wn>⚠ Disconnect 5V-only loads before triggering high voltage.</div>` +
     `<section><div class=r><b>PD Fixed / PPS</b><span class=sp></span>${bt('rel', 'Release Trigger (Safe 5V)', 'sf')}</div><div class=r>${[5, 9, 12, 15, 20].map((v, i) => `<button data-pdv=${v * 1e3} data-pdo=${i + 1}>${v}V</button>`).join('')}${bt('pq', 'Query Caps')}</div><div class=r>${ni('PDO#', 'pi', 1, 1, 11)}${ni('mV', 'pv', 5000, 3300, 48000, 20)}${ni('mA', 'pa', 3000, 100, 5000, 50)}${bt('pr', 'Trigger…', 'wn')}</div></section>` +
     `<section><b>QC Trigger</b><div class=r><select data-k=qp>${Object.keys(QC_P).map((id) => `<option value=${id}>${id.toUpperCase()}</option>`).join('')}</select><span class=r data-k=qb></span>${bt('qa', 'Auto…', 'wn')}</div></section>` +
     `<section><b>Device Info</b><div class="dm m" data-k=di>No KM003C.</div><div class=r>${bt('ur', 'USB Reset')}${bt('rb', 'Reboot…', 'dn')}</div></section></div></main></div>`;
+
+  const pdW = [62, 50, 60, 108, 220], pdK = 'btgw.k3.pdW', pCols = () => [...(el.querySelectorAll?.('[data-k=pdt] col') || [])].slice(0, 5);
+  const saveW = () => { try { localStorage?.setItem(pdK, JSON.stringify(pCols().map((c, i) => parseInt(c.style.width, 10) || pdW[i]))); } catch {} };
+  try { const s = JSON.parse(localStorage?.getItem(pdK) || '0'); if (Array.isArray(s)) pCols().forEach((c, i) => { if (+s[i] >= 36) c.style.width = `${Math.min(600, +s[i] | 0)}px`; }); } catch {}
+  el.querySelectorAll?.('[data-k=pdt] .cr').forEach((h) => {
+    const i = +h.dataset.ci;
+    h.addEventListener('dblclick', (e) => { e.preventDefault(); const c = pCols()[i]; if (c) { c.style.width = `${pdW[i]}px`; saveW(); } });
+    h.addEventListener('pointerdown', (e) => {
+      const c = pCols()[i]; if (e.button > 0 || !c) return;
+      e.preventDefault(); h.setPointerCapture?.(e.pointerId); h.classList.add('on');
+      const x0 = e.clientX, w0 = parseInt(c.style.width, 10) || pdW[i];
+      const mv = (v) => { if (v.pointerId === e.pointerId) c.style.width = `${Math.max(36, Math.min(600, (w0 + v.clientX - x0) | 0))}px`; };
+      const up = (v) => { if (v && v.pointerId !== e.pointerId) return; h.classList.remove('on'); h.onpointermove = h.onpointerup = h.onpointercancel = null; saveW(); };
+      h.onpointermove = mv; h.onpointerup = h.onpointercancel = up;
+    });
+  });
 
   const renderQc = () => { const b = $('qb'); if (b) b.innerHTML = (QC_P[$('qp')?.value] || QC_P.qc2).map((v) => `<button data-qcv=${v * 1e3}>${v}V</button>`).join(''); };
   const setTab = (t) => { tab = ['live', 'pd', 'ctrl'].includes(t) ? t : 'live'; el.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab)); el.querySelectorAll('[data-pane]').forEach((p) => p.classList.toggle('on', p.dataset.pane === tab)); if (tab === 'live') sched(); };
@@ -277,7 +294,7 @@ function createWindow(el, app, sv) {
     }
     tx('pc', String(pdRows.length)); tx('pm', `${pdRows.length} ev`);
     const b = $('pb2');
-    if (b) b.innerHTML = pdRows.slice(-120).reverse().map((r) => `<tr${rowCls(r.kind)}><td>${esc(r.tSec.toFixed(3))}s</td><td>${esc(r.cc)} ${esc(r.dir)}</td><td>${esc(r.role)}</td><td>${esc(r.msg)}</td><td>${esc(r.summary)}</td></tr>`).join('');
+    if (b) b.innerHTML = pdRows.slice(-120).reverse().map((r) => `<tr${rowCls(r.kind)}><td>${esc(r.tSec.toFixed(3))}s</td><td>${esc(r.cc)} ${esc(r.dir)}</td><td>${esc(r.role)}</td><td>${esc(r.msg)}</td><td>${esc(r.summary)}</td><td></td></tr>`).join('');
   };
   const ingestPdEvents = (list) => {
     let added = 0;

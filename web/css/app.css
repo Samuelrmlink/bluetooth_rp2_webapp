@@ -650,6 +650,10 @@ table.grid .col-resize::after {
 table.grid .col-resize:hover::after,
 table.grid.is-resizing .col-resize::after { background: var(--green); }
 table.grid.is-resizing { cursor: col-resize; user-select: none; }
+@media (pointer: coarse) {
+  table.grid .col-resize { width: 14px; }
+  table.grid .col-resize::after { right: 5px; width: 2px; }
+}
 
 /* The row's action, visibly a button; green once connected. */
 .s-table .s-conn { border-color: var(--border); padding: 3px 8px; line-height: 1.2; }

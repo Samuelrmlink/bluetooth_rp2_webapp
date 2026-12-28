@@ -2,7 +2,7 @@
 
 import { mergeEvents, pdKindStr, pdEventLabel, pdEventClass } from '../events.js';
 import { decodePd, sopName } from '../pd-decode.js';
-import { PD_COLUMNS, EMPTY_PD_FILTER, rowMatches, pdColumns, widthOf } from '../events-columns.js';
+import { PD_COLUMNS, EMPTY_PD_FILTER, rowMatches, pdColumns, widthOf, clampWidth } from '../events-columns.js';
 import { formatExport, exportFilename, downloadText, pickRows } from '../pd-export.js';
 import { importPdCsv, importedCells } from '../pd-import.js';
 import { PdRing } from '../ring.js';
@@ -343,21 +343,76 @@ export class UsbMeterPdWindow {
     const cols = pdColumns.visible();
     this._table.querySelector('colgroup')?.remove();
     const cg = document.createElement('colgroup');
-    for (const c of cols) {
+    this._colEls = cols.map((c) => {
       const col = document.createElement('col');
       col.style.width = `${widthOf(pdColumns.state, c.key)}px`;
       cg.appendChild(col);
-    }
+      return col;
+    });
+    const spacerCol = document.createElement('col');
+    spacerCol.className = 'um-col-spacer';
+    cg.appendChild(spacerCol);
     this._table.prepend(cg);
 
     const tr = document.createElement('tr');
-    for (const c of cols) {
+    cols.forEach((c, idx) => {
       const th = document.createElement('th');
       th.dataset.key = c.key;
-      th.textContent = c.label;
+      const lbl = document.createElement('span');
+      lbl.className = 'um-col-lbl';
+      lbl.textContent = c.label;
+      th.appendChild(lbl);
+
+      const handle = document.createElement('span');
+      handle.className = 'um-col-resize';
+      handle.title = 'Drag to resize; double-click to reset';
+      handle.addEventListener('pointerdown', (e) => this._startColResize(e, c, idx));
+      handle.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        pdColumns.width(c.key, c.width);
+      });
+      th.appendChild(handle);
       tr.appendChild(th);
-    }
+    });
+    const spacerTh = document.createElement('th');
+    spacerTh.className = 'um-col-spacer';
+    tr.appendChild(spacerTh);
     this._thead.replaceChildren(tr);
+  }
+
+  _startColResize(e, col, idx) {
+    if (e.button > 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const handle = e.currentTarget;
+    const colEl = this._colEls?.[idx];
+    if (!colEl) return;
+    handle.setPointerCapture?.(e.pointerId);
+    const x0 = e.clientX;
+    const w0 = widthOf(pdColumns.state, col.key);
+    let w = w0;
+    this._table.classList.add('is-resizing');
+    handle.classList.add('is-active');
+    const move = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      w = clampWidth(w0 + ev.clientX - x0);
+      colEl.style.width = `${w}px`;
+      ev.preventDefault();
+    };
+    const finish = (ev) => {
+      if (ev && ev.pointerId !== e.pointerId) return;
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', finish);
+      handle.removeEventListener('pointercancel', finish);
+      try { handle.releasePointerCapture?.(e.pointerId); } catch {}
+      this._table.classList.remove('is-resizing');
+      handle.classList.remove('is-active');
+      if (w !== w0) pdColumns.width(col.key, w);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', finish);
+    handle.addEventListener('pointercancel', finish);
   }
 
   // Keyboard integration via BTGW's attachKeys hook (PeerApp-safe!)
@@ -379,6 +434,13 @@ export class UsbMeterPdWindow {
       },
       key: (e) => {
         if (e.altKey || e.ctrlKey || e.metaKey) return false;
+        if (e.shiftKey && (e.code === 'ArrowLeft' || e.code === 'KeyH' || e.code === 'ArrowRight' || e.code === 'KeyL')) {
+          const col = pdColumns.visible()[this._cursor.col];
+          if (!col) return false;
+          const delta = (e.code === 'ArrowLeft' || e.code === 'KeyH') ? -12 : 12;
+          pdColumns.width(col.key, widthOf(pdColumns.state, col.key) + delta);
+          return true;
+        }
         if (e.code === 'ArrowLeft' || e.code === 'KeyH') return this._moveCursor(this._cursor.row, this._cursor.col - 1);
         if (e.code === 'ArrowRight' || e.code === 'KeyL') return this._moveCursor(this._cursor.row, this._cursor.col + 1);
         if (e.key === '/') { this._filterDlg?.open(); return true; }
@@ -558,7 +620,7 @@ export class UsbMeterPdWindow {
       const topSpacer = document.createElement('tr');
       topSpacer.className = 'um-spacer-row';
       const td = document.createElement('td');
-      td.colSpan = cols.length;
+      td.colSpan = cols.length + 1;
       td.style.height = `${start * ROW_H}px`;
       topSpacer.appendChild(td);
       frag.appendChild(topSpacer);
@@ -588,6 +650,9 @@ export class UsbMeterPdWindow {
         if (navActive && this._cursor.row === i && this._cursor.col === c) td.classList.add('is-cursor');
         tr.appendChild(td);
       }
+      const spTd = document.createElement('td');
+      spTd.className = 'um-col-spacer';
+      tr.appendChild(spTd);
       frag.appendChild(tr);
     }
 
@@ -595,7 +660,7 @@ export class UsbMeterPdWindow {
       const botSpacer = document.createElement('tr');
       botSpacer.className = 'um-spacer-row';
       const td = document.createElement('td');
-      td.colSpan = cols.length;
+      td.colSpan = cols.length + 1;
       td.style.height = `${(n - end) * ROW_H}px`;
       botSpacer.appendChild(td);
       frag.appendChild(botSpacer);
