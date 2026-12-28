@@ -39,13 +39,14 @@ BTGW targets **standard off-the-shelf boards** across multiple MCU families and 
 |---|---|---|---|---|
 | **RP2350B + ESP32-C6** | **Adafruit Fruit Jam** | `BOARD_FRUIT_JAM` (`fruit_jam_defconfig`) | On-board **ESP32-C6** SPI co-processor ([`esp32c6_coproc/`](esp32c6_coproc/) — Wi-Fi 6 + BLE 5.3, flashed via [`esp_flasher`](pex/modules/esp_flasher/) PEX), WireGuard, USB-NCM | 16 MB flash, 8 MB PSRAM, 4-bit SDIO MicroSD, Dual-Role PIO-USB Host hub |
 | **RP2350A** | **Raspberry Pi Pico 2 W** | `BOARD_PICO2_W` (`pico2w*_defconfig`) | On-board **CYW43439** (2.4 GHz Wi-Fi + BLE, optional Classic SPP/NAP), WireGuard, USB-NCM, optional W5500 Ethernet | 4 MB flash, 520 KB SRAM, optional SDIO/SPI MicroSD |
-| **RP2350B** | **Waveshare RP2350B-Plus-W** | `BOARD_WAVESHARE_RP2350B_PLUS_W` | **Raspberry Pi RM2 (CYW43439)** (2.4 GHz Wi-Fi + BLE), WireGuard | 48 GPIOs, 520 KB SRAM |
+| **RP2350B** | **Waveshare RP2350B-Plus-W** | `BOARD_WAVESHARE_RP2350B_PLUS_W` (PSRAM / non-PSRAM) | **Raspberry Pi RM2 (CYW43439)** (2.4 GHz Wi-Fi + BLE), WireGuard | 48 GPIOs, 520 KB SRAM, optional QSPI PSRAM |
 | **RP2350A** | **Raspberry Pi Pico 2** | `BOARD_PICO2` (`pico2_defconfig`) | No radio — USB-NCM, W5500 SPI Ethernet, USB Serial / UART | 4 MB flash, 520 KB SRAM |
 | **RP2040** | **Raspberry Pi Pico W** | `BOARD_PICO_W` (`picow*_defconfig`) | On-board **CYW43439** (2.4 GHz Wi-Fi + BLE), optional W5500 Ethernet | 2 MB flash, 264 KB SRAM (compact PEX + BLE, optional dual-slot OTA) |
+| **RP2040** | **Raspberry Pi Pico** | `BOARD_PICO` (`pico_defconfig`) | No radio — USB-NCM, USB Serial, PEX `m0p` | 2 MB flash, 264 KB SRAM |
 | **RP2040** | **Adafruit Feather RP2040 USB Host** | `BOARD_FEATHER_RP2040_USBH` | Optional external **CYW43439** (custom SPI GPIOs) | 8 MB flash, 264 KB SRAM, PIO-USB Host |
-| **ESP32-C5** | **Seeed XIAO ESP32-C5** | `esp32c5/` (`xiao-c5`) | **Dual-band 2.4/5 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), WireGuard | 8 MB flash, 8 MB PSRAM, optional W5500 / MAX3421E USB Host / SPI SD |
-| **ESP32-C5** | **Waveshare ESP32-C5-MINI** | `esp32c5/` (`waveshare-c5-mini`) | **Dual-band 2.4/5 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), W5500 Ethernet, WireGuard | 4 MB flash (no PSRAM) |
-| **ESP32-C6** | **Seeed XIAO ESP32-C6** | `esp32c5/` (`xiao-c6`) | **2.4 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), GPIO antenna switch (on-board / U.FL), WireGuard | 4 MB flash (no PSRAM) |
+| **ESP32-C5** | **Seeed XIAO / Generic ESP32-C5 (PSRAM)** | `esp32c5/` (`xiao-c5`, `generic-c5-psram`) | **Dual-band 2.4/5 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), WireGuard | 8 MB flash, 8 MB PSRAM, optional W5500 / MAX3421E USB Host / SPI SD |
+| **ESP32-C5** | **Waveshare C5-MINI / Generic ESP32-C5** | `esp32c5/` (`waveshare-c5-mini`, `generic-c5`) | **Dual-band 2.4/5 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), optional W5500 Ethernet, WireGuard | 4 MB flash (no PSRAM) |
+| **ESP32-C6** | **Seeed XIAO / Generic ESP32-C6** | `esp32c5/` (`xiao-c6`, `generic-c6`) | **2.4 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), XIAO GPIO antenna switch (on-board / U.FL), WireGuard | 4 MB flash (no PSRAM) |
 
 All boards expose the same JSON-RPC API over **HTTP/WebSocket** (`:80`, `/ws`), **BLE Peripheral** (Nordic UART Service + MCUmgr SMP), **USB Serial / UART**, and **mDNS peer forwarding** — allowing one browser session to inspect and control every BTGW board on the LAN.
 

@@ -48,6 +48,13 @@ config BOARD_PICO_W
       ones: PEX and BLE, with Classic, Ethernet, and the HTTP server
       each optional. Not the product image.
 
+config BOARD_PICO
+    bool "Raspberry Pi Pico (RP2040, no radio)"
+    help
+      Standard Raspberry Pi Pico without CYW43439 radio. RP2040,
+      264 KB SRAM, 2 MB flash, USB-NCM / USB Serial / PEX m0p.
+      boards/pico.h sets rp2040.
+
 config BOARD_FEATHER_RP2040_USBH
     bool "Adafruit Feather RP2040 USB Host (RP2040, 8 MB flash)"
     help

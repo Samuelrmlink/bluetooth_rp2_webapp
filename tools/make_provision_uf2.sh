@@ -23,10 +23,18 @@
 set -eu
 cd "$(dirname "$0")/.."
 B=${1:-build}
+PT_JSON=${2:-}
+if [ -z "$PT_JSON" ]; then
+  if [ -f "$B/.config" ] && grep -q '^CONFIG_BOARD_FRUIT_JAM=y$' "$B/.config"; then
+    PT_JSON=partitions_fruit_jam.json
+  else
+    PT_JSON=partitions.json
+  fi
+fi
 PT=$B/_deps/picotool/picotool
 [ -x "$PT" ] || PT=picotool
 
-for f in partitions.json "$B/btgw.bin" "$B/btgw_wifi_firmware.bin"; do
+for f in "$PT_JSON" "$B/btgw.bin"; do
   [ -s "$f" ] || { echo "missing $f (build with CONFIG_OTA=y first)"; exit 1; }
 done
 
@@ -37,19 +45,29 @@ if "$PT" info "$B/btgw.bin" 2>/dev/null | grep -qi "tbyb"; then
   exit 1
 fi
 
-eval "$(python3 tools/provision_layout.py)"
-for v in PROV_PT PROV_PT_BYTES PROV_APP PROV_BLOB; do
+PROV_BLOB=""
+eval "$(python3 tools/provision_layout.py "$PT_JSON")"
+for v in PROV_PT PROV_PT_BYTES PROV_APP; do
   [ -n "${!v:-}" ] || { echo "provision_layout.py did not set $v"; exit 1; }
 done
+if [ -n "$PROV_BLOB" ] && [ ! -s "$B/btgw_wifi_firmware.bin" ]; then
+  echo "missing $B/btgw_wifi_firmware.bin (required by $PT_JSON)"
+  exit 1
+fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"$PT" partition create partitions.json "$tmp/pt.uf2"   --family absolute -o "$PROV_PT" >/dev/null
-"$PT" uf2 convert "$B/btgw.bin"               -t bin "$tmp/app.uf2"  -o "$PROV_APP" --family absolute >/dev/null
-"$PT" uf2 convert "$B/btgw_wifi_firmware.bin" -t bin "$tmp/blob.uf2" -o "$PROV_BLOB" --family absolute >/dev/null
-"$PT" uf2 combine "$tmp/pt.uf2"  "$tmp/app.uf2"  "$tmp/mid.uf2"          >/dev/null
-"$PT" uf2 combine "$tmp/mid.uf2" "$tmp/blob.uf2" "$B/btgw-provision.uf2" >/dev/null
-
-echo "wrote $B/btgw-provision.uf2 ($(stat -c%s "$B/btgw-provision.uf2") bytes)"
-echo "  app $PROV_APP, cyw43 blob $PROV_BLOB"
+"$PT" partition create "$PT_JSON" "$tmp/pt.uf2" --family absolute -o "$PROV_PT" >/dev/null
+"$PT" uf2 convert "$B/btgw.bin" -t bin "$tmp/app.uf2" -o "$PROV_APP" --family absolute >/dev/null
+if [ -n "$PROV_BLOB" ]; then
+  "$PT" uf2 convert "$B/btgw_wifi_firmware.bin" -t bin "$tmp/blob.uf2" -o "$PROV_BLOB" --family absolute >/dev/null
+  "$PT" uf2 combine "$tmp/pt.uf2"  "$tmp/app.uf2"  "$tmp/mid.uf2"          >/dev/null
+  "$PT" uf2 combine "$tmp/mid.uf2" "$tmp/blob.uf2" "$B/btgw-provision.uf2" >/dev/null
+  echo "wrote $B/btgw-provision.uf2 ($(stat -c%s "$B/btgw-provision.uf2") bytes)"
+  echo "  layout $PT_JSON: app $PROV_APP, cyw43 blob $PROV_BLOB"
+else
+  "$PT" uf2 combine "$tmp/pt.uf2" "$tmp/app.uf2" "$B/btgw-provision.uf2" >/dev/null
+  echo "wrote $B/btgw-provision.uf2 ($(stat -c%s "$B/btgw-provision.uf2") bytes)"
+  echo "  layout $PT_JSON: app $PROV_APP (no cyw43 blob)"
+fi
 echo "  hold BOOTSEL, plug in, and copy it onto the RP2350 drive (or: picotool load ...)"
