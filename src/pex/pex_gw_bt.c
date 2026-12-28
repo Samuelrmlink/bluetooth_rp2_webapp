@@ -711,7 +711,7 @@ int pex_bt_pair(const uint8_t *addr) {
 }
 
 int pex_bt_set_addr(const uint8_t addr[6], int random) {
-#if !CONFIG_BT_LE
+#if !CONFIG_BT_LE || !CONFIG_BT_PERIPHERAL
     (void)addr; (void)random;
     return PEX_ENOTSUP;
 #else
