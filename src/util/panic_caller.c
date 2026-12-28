@@ -66,6 +66,26 @@ void __attribute__((naked, noreturn)) __wrap_panic(const char *fmt, ...) {
         ".word __real_panic\n"
         ".syntax divided\n");
 }
+#elif defined(__riscv)
+_Static_assert((uintptr_t)CRUMB_REC == 0x20080100u, "RP2350 crumb address drifted from this asm");
+_Static_assert(WATCHDOG_BASE == 0x400d8000u, "RP2350 watchdog base drifted from this asm");
+
+void __attribute__((naked, noreturn)) __wrap_panic(const char *fmt, ...) {
+    __asm volatile(
+        "li    t0, 0x400d8000\n"          /* WATCHDOG_BASE */
+        "sw    ra, 12(t0)\n"              /* scratch[0] (last_crumb) = direct caller ra */
+        "li    t0, 0x20080100\n"          /* CRUMB_REC */
+        "sw    ra, 8(t0)\n"               /* ring[0] = direct caller ra */
+        "sw    a0, 12(t0)\n"              /* ring[1] = fmt pointer */
+        "sw    s0, 16(t0)\n"              /* ring[2] = frame pointer / s0 */
+        "lw    t1, 0(sp)\n"
+        "sw    t1, 20(t0)\n"              /* ring[3] = [sp + 0] */
+        "lw    t1, 4(sp)\n"
+        "sw    t1, 24(t0)\n"              /* ring[4] = [sp + 4] */
+        "li    t1, 5\n"
+        "sw    t1, 4(t0)\n"               /* n = 5 */
+        "tail  __real_panic\n");
+}
 #else
 _Static_assert((uintptr_t)CRUMB_REC == 0x20080100u, "RP2350 crumb address drifted from this asm");
 _Static_assert(WATCHDOG_BASE == 0x400d8000u, "RP2350 watchdog base drifted from this asm");

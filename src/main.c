@@ -117,7 +117,11 @@ int main(void) {
      * leaves interrupts enabled; this jump does not, and nothing in the
      * startup path turns them back on. USB and the radio then sit until the
      * watchdog fires. */
+#ifdef __riscv
+    __asm volatile("csrsi mstatus, 8" ::: "memory");
+#else
     __asm volatile("cpsie i" ::: "memory");
+#endif
 #if CONFIG_USBH_BACKEND_PIO
     /* Pico-PIO-USB requires a multiple of 12 MHz sysclk before anything
      * initializes USB or PIO clocks. */

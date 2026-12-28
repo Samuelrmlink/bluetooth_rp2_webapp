@@ -6,7 +6,7 @@
  * PICO_RP2350A=1 without an #ifndef guard.
  */
 
-pico_board_cmake_set(PICO_PLATFORM, rp2350-arm-s)
+pico_board_cmake_set_default(PICO_PLATFORM, rp2350-arm-s)
 pico_board_cmake_set(PICO_CYW43_SUPPORTED, 1)
 
 // For board detection

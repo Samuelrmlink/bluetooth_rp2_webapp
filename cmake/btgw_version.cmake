@@ -140,4 +140,136 @@ if(NOT _btgw_ver_existing STREQUAL "${BTGW_VERSION_STR}")
     file(WRITE "${_btgw_ver_file}" "${BTGW_VERSION_STR}\n")
 endif()
 
+# Git metadata & UTC build timestamp for build identification.
+execute_process(
+    COMMAND git rev-parse --short=7 HEAD
+    WORKING_DIRECTORY "${_btgw_ver_root}"
+    OUTPUT_VARIABLE BTGW_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE _btgw_sha_rc)
+if(NOT _btgw_sha_rc EQUAL 0 OR "${BTGW_GIT_SHA}" STREQUAL "")
+    set(BTGW_GIT_SHA "unknown")
+endif()
+
+execute_process(
+    COMMAND git diff --quiet HEAD
+    WORKING_DIRECTORY "${_btgw_ver_root}"
+    ERROR_QUIET
+    RESULT_VARIABLE _btgw_dirty_rc)
+if(_btgw_dirty_rc EQUAL 1)
+    set(BTGW_GIT_DIRTY 1)
+    set(BTGW_GIT_SHA_STR "${BTGW_GIT_SHA}-dirty")
+else()
+    set(BTGW_GIT_DIRTY 0)
+    set(BTGW_GIT_SHA_STR "${BTGW_GIT_SHA}")
+endif()
+
+execute_process(
+    COMMAND git rev-parse --abbrev-ref HEAD
+    WORKING_DIRECTORY "${_btgw_ver_root}"
+    OUTPUT_VARIABLE BTGW_GIT_BRANCH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE _btgw_br_rc)
+if(NOT _btgw_br_rc EQUAL 0 OR "${BTGW_GIT_BRANCH}" STREQUAL "HEAD")
+    set(BTGW_GIT_BRANCH "")
+endif()
+
+string(TIMESTAMP BTGW_BUILD_DATE_STR "%Y-%m-%dT%H:%M:%SZ" UTC)
+
+# Call after project() / SDK init so PICO_PLATFORM, IDF_TARGET, compiler, and
+# SDK versions are resolved. Attaches architecture-tagged build number and
+# build metadata compile definitions to `target`.
+function(btgw_set_build_info_defs target)
+    if(DEFINED IDF_TARGET AND IDF_TARGET STREQUAL "esp32c5")
+        set(_arch "esp32c5")
+        set(_cpu "ESP32-C5 RV32IMAC")
+        set(_pex "c5")
+    elseif(DEFINED IDF_TARGET AND IDF_TARGET STREQUAL "esp32c6")
+        set(_arch "esp32c6")
+        set(_cpu "ESP32-C6 RV32IMAC")
+        set(_pex "c6")
+    elseif(PICO_RISCV OR "${PICO_PLATFORM}" STREQUAL "rp2350-riscv")
+        set(_arch "rp2350-riscv")
+        set(_cpu "Hazard3 RV32IMAC")
+        set(_pex "h3")
+    elseif(PICO_RP2350 OR "${PICO_PLATFORM}" MATCHES "^rp2350")
+        set(_arch "rp2350-arm")
+        set(_cpu "Cortex-M33")
+        set(_pex "m33")
+    elseif(PICO_RP2040 OR "${PICO_PLATFORM}" STREQUAL "rp2040")
+        set(_arch "rp2040")
+        set(_cpu "Cortex-M0+")
+        set(_pex "m0p")
+    else()
+        set(_arch "unknown")
+        set(_cpu "unknown")
+        set(_pex "")
+    endif()
+
+    if(NOT "${BTGW_GIT_SHA}" STREQUAL "" AND NOT "${BTGW_GIT_SHA}" STREQUAL "unknown")
+        if(BTGW_GIT_DIRTY)
+            set(_build_num "${BTGW_VERSION_STR}-${_arch}+${BTGW_GIT_SHA}.dirty")
+        else()
+            set(_build_num "${BTGW_VERSION_STR}-${_arch}+${BTGW_GIT_SHA}")
+        endif()
+    else()
+        set(_build_num "${BTGW_VERSION_STR}-${_arch}")
+    endif()
+
+    set(_cc_id "${CMAKE_C_COMPILER_ID}")
+    if(_cc_id STREQUAL "GNU")
+        set(_cc_id "GCC")
+    endif()
+    if(_cc_id AND CMAKE_C_COMPILER_VERSION)
+        set(_compiler "${_cc_id} ${CMAKE_C_COMPILER_VERSION}")
+    elseif(_cc_id)
+        set(_compiler "${_cc_id}")
+    else()
+        set(_compiler "unknown")
+    endif()
+
+    if(DEFINED IDF_VER AND NOT "${IDF_VER}" STREQUAL "")
+        set(_sdk "ESP-IDF ${IDF_VER}")
+    elseif(DEFINED PICO_SDK_VERSION_STRING AND NOT "${PICO_SDK_VERSION_STRING}" STREQUAL "")
+        set(_sdk "Pico SDK ${PICO_SDK_VERSION_STRING}")
+    else()
+        set(_sdk "")
+    endif()
+
+    if(CMAKE_BUILD_TYPE)
+        set(_btype "${CMAKE_BUILD_TYPE}")
+    elseif(DEFINED IDF_TARGET)
+        set(_btype "Release")
+    else()
+        set(_btype "Default")
+    endif()
+
+    target_compile_definitions(${target} PRIVATE
+        BTGW_ARCH_STR=\"${_arch}\"
+        BTGW_CPU_STR=\"${_cpu}\"
+        BTGW_PEX_ARCH_STR=\"${_pex}\"
+        BTGW_BUILD_NUMBER=\"${_build_num}\"
+        BTGW_GIT_SHA_STR=\"${BTGW_GIT_SHA_STR}\"
+        BTGW_GIT_BRANCH_STR=\"${BTGW_GIT_BRANCH}\"
+        BTGW_BUILD_DATE_STR=\"${BTGW_BUILD_DATE_STR}\"
+        BTGW_COMPILER_STR=\"${_compiler}\"
+        BTGW_SDK_STR=\"${_sdk}\"
+        BTGW_BUILD_TYPE_STR=\"${_btype}\"
+    )
+
+    set(_info_file "${CMAKE_BINARY_DIR}/btgw_build_info.txt")
+    set(_info_content "${_build_num}\narch=${_arch}\ncpu=${_cpu}\npex=${_pex}\ngit=${BTGW_GIT_SHA_STR}\nbranch=${BTGW_GIT_BRANCH}\ndate=${BTGW_BUILD_DATE_STR}\ncompiler=${_compiler}\nsdk=${_sdk}\ntype=${_btype}\n")
+    set(_info_existing "")
+    if(EXISTS "${_info_file}")
+        file(READ "${_info_file}" _info_existing)
+    endif()
+    if(NOT _info_existing STREQUAL "${_info_content}")
+        file(WRITE "${_info_file}" "${_info_content}")
+    endif()
+
+    message(STATUS "btgw build ${_build_num} (${_cpu}, ${_compiler}, ${_sdk})")
+endfunction()
+
 message(STATUS "btgw unified version ${BTGW_VERSION_STR} (rp2=${BTGW_RP2_VER_MAJOR}.${BTGW_RP2_VER_MINOR})")

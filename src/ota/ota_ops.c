@@ -130,6 +130,7 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
 #endif
     snprintf(buf, api_scratch_size(),
              "{\"slot\":%d,\"active\":\"%c\",\"version\":\"%s\",\"other_version\":\"%s\","
+             "\"arch\":\"%s\",\"other_arch\":\"%s\","
              "\"boot_type\":%u,\"buy_pending\":%s,\"bought\":%s,\"test_armed\":%s,"
              "\"tbyb_revert_in_s\":%ld,"
              "\"upload\":{\"active\":%s,\"off\":%lu,\"len\":%lu},"
@@ -143,6 +144,8 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
 #endif
              "}",
              me, me < 0 ? '-' : "AB"[me], me == 1 ? vb : va, me == 1 ? va : vb,
+             me >= 0 ? ota_slot_arch_str(me) : "",
+             other >= 0 ? ota_slot_arch_str(other) : "",
              ota_boot_type(), ota_buy_pending() ? "true" : "false", ota_bought() ? "true" : "false",
              img_mgmt_test_armed() ? "true" : "false",
              (long)ota_tbyb_revert_remaining_s(),

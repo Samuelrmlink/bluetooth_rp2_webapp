@@ -6,7 +6,7 @@
 
 #define BTGW_PICO2
 
-pico_board_cmake_set(PICO_PLATFORM, rp2350-arm-s)
+pico_board_cmake_set_default(PICO_PLATFORM, rp2350-arm-s)
 pico_board_cmake_set_default(PICO_FLASH_SIZE_BYTES, (4 * 1024 * 1024))
 
 #include "boards/pico2.h"

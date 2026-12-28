@@ -342,9 +342,16 @@ export class LockStepChartGroup {
     }
 
     this._gapAc = new AbortController();
+    this._ro = null;
     if (plotAreaEl) {
       this._wireGapHover(plotAreaEl, this._gapAc.signal);
       this._wirePlotInteraction(plotAreaEl, this._gapAc.signal);
+      if (typeof ResizeObserver === 'function') {
+        this._ro = new ResizeObserver(() => {
+          if (this._subplots.length) this.resize();
+        });
+        this._ro.observe(plotAreaEl);
+      }
     }
 
     this._applyConfig(this.config, { force: true });
@@ -1034,6 +1041,12 @@ export class LockStepChartGroup {
       });
       sub.offscreen = offscreen;
 
+      const cw = sub.el.clientWidth;
+      const ch = sub.el.clientHeight - TITLE_HEIGHT;
+      if (cw > 0 && ch > 0 && (sub.chart.width !== cw || sub.chart.height !== ch)) {
+        sub.chart.setSize({ width: cw, height: ch });
+        sub.chart.syncRect(true);
+      }
       sub.chart.setData(data, false);
       for (const ax of sub.axes) {
         sub.chart.setScale(ax.scaleKey, { min: ax.yRange[0], max: ax.yRange[1] });
@@ -1819,6 +1832,8 @@ export class LockStepChartGroup {
   }
 
   destroy() {
+    this._ro?.disconnect?.();
+    this._ro = null;
     this._gapAc?.abort();
     this._teardownSubplots();
     this._tooltipEl?.remove?.();

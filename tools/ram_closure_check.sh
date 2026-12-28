@@ -14,13 +14,20 @@ set -euo pipefail
 ELF=${1:-build/btgw.elf}
 
 if [ -z "${OBJDUMP:-}" ]; then
-  OBJDUMP=$(command -v arm-none-eabi-objdump || true)
-fi
-if [ -z "$OBJDUMP" ]; then
-  OBJDUMP=$(ls -d "$HOME"/.pico-sdk/toolchain/*/bin/arm-none-eabi-objdump 2>/dev/null | tail -1 || true)
+  if readelf -h "$ELF" 2>/dev/null | grep -qi "RISC-V"; then
+    OBJDUMP=$(command -v riscv32-pico-elf-objdump || true)
+    if [ -z "$OBJDUMP" ]; then
+      OBJDUMP=$(ls -d "$HOME"/.pico-sdk/toolchain/RISCV_PICO_*/bin/riscv32-pico-elf-objdump 2>/dev/null | tail -1 || true)
+    fi
+  else
+    OBJDUMP=$(command -v arm-none-eabi-objdump || true)
+    if [ -z "$OBJDUMP" ]; then
+      OBJDUMP=$(ls -d "$HOME"/.pico-sdk/toolchain/*/bin/arm-none-eabi-objdump 2>/dev/null | tail -1 || true)
+    fi
+  fi
 fi
 if [ -z "$OBJDUMP" ] || [ ! -x "$OBJDUMP" ]; then
-  echo "ram_closure_check: no arm-none-eabi-objdump; set OBJDUMP=" >&2
+  echo "ram_closure_check: no objdump for $ELF; set OBJDUMP=" >&2
   exit 2
 fi
 OD=$OBJDUMP
@@ -47,6 +54,7 @@ HITS=$({ scan __data_start__ __data_end__; scan __scratch_x_start__ __scratch_x_
   awk '/^200[0-9a-f]+ <.*>:$/{fn=$2}
        /\.word\t0x10[0-7][0-9a-f]{5}/{print fn, $0}
        /\tbl\t0x10[0-7]|\tb\.w\t0x10[0-7]|\tb\t0x10[0-7]/{print fn, $0}
+       /10[0-7][0-9a-f]{5} </{print fn, $0}
        /\tbl\t.*_veneer>/{match($0,/<[^>]*_veneer>/); print fn, "->", substr($0,RSTART,RLENGTH)}' |
   sort | uniq -c | sort -k2 || true)
 

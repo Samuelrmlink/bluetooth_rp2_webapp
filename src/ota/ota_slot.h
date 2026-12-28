@@ -46,6 +46,9 @@ int  ota_buy(void);                          /* rom_explicit_buy, once */
 /* The VERSION item of the picobin block at the start of a slot. */
 bool ota_slot_version(int which, uint16_t *major, uint16_t *minor);
 void ota_slot_version_str(int which, char *dst, size_t cap);
+/* Architecture string of the image in `which` ("rp2350-riscv", "rp2350-arm",
+ * "rp2040", or "" if unreadable/empty). */
+const char *ota_slot_arch_str(int which);
 
 /* 4 KB sector erase / 256 B page program via rom_flash_op (storage space,
  * permission-checked against the partition table). Return 0 or a ROM error. */

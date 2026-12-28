@@ -27,7 +27,7 @@
 #define GUARD 0xC0FFEE5Du
 #define PAINT 0xA5A5A5A5u
 
-static uint32_t s_stack[CONFIG_SD_WORKER_STACK / 4] __attribute__((aligned(8)));
+static uint32_t s_stack[CONFIG_SD_WORKER_STACK / 4] __attribute__((aligned(16)));
 static uint32_t *s_main_sp;   /* saved main-loop stack pointer while the worker runs */
 static uint32_t *s_worker_sp; /* saved worker stack pointer while the main loop runs */
 static void (*s_body)(void);
@@ -39,6 +39,41 @@ static const char *s_phase = "idle";
 
 /* void sdw_switch(uint32_t **save_sp, uint32_t *load_sp) */
 __attribute__((naked, noinline)) static void sdw_switch(uint32_t **save_sp __attribute__((unused)), uint32_t *load_sp __attribute__((unused))) {
+#if defined(__riscv)
+    /* a0 = save_sp, a1 = load_sp (ILP32, 16-byte aligned 64-byte frame). */
+    __asm volatile(
+        "addi sp, sp, -64\n"
+        "sw   ra,  0(sp)\n"
+        "sw   s0,  4(sp)\n"
+        "sw   s1,  8(sp)\n"
+        "sw   s2, 12(sp)\n"
+        "sw   s3, 16(sp)\n"
+        "sw   s4, 20(sp)\n"
+        "sw   s5, 24(sp)\n"
+        "sw   s6, 28(sp)\n"
+        "sw   s7, 32(sp)\n"
+        "sw   s8, 36(sp)\n"
+        "sw   s9, 40(sp)\n"
+        "sw   s10, 44(sp)\n"
+        "sw   s11, 48(sp)\n"
+        "sw   sp, 0(a0)\n"
+        "mv   sp, a1\n"
+        "lw   ra,  0(sp)\n"
+        "lw   s0,  4(sp)\n"
+        "lw   s1,  8(sp)\n"
+        "lw   s2, 12(sp)\n"
+        "lw   s3, 16(sp)\n"
+        "lw   s4, 20(sp)\n"
+        "lw   s5, 24(sp)\n"
+        "lw   s6, 28(sp)\n"
+        "lw   s7, 32(sp)\n"
+        "lw   s8, 36(sp)\n"
+        "lw   s9, 40(sp)\n"
+        "lw   s10, 44(sp)\n"
+        "lw   s11, 48(sp)\n"
+        "addi sp, sp, 64\n"
+        "ret\n");
+#else
     /* r0 = save_sp, r1 = load_sp (AAPCS). Naked: asm only, no C here. */
     __asm volatile(
         "push {r4-r7, lr}\n"
@@ -64,6 +99,7 @@ __attribute__((naked, noinline)) static void sdw_switch(uint32_t **save_sp __att
         "mov r8, r2\n"
         "mov r9, r3\n"
         "pop {r4-r7, pc}\n");
+#endif
 }
 
 static void trampoline(void) {
@@ -87,6 +123,13 @@ void sdw_start(void (*body)(void)) {
      * the FPU registers are switched). */
     uint32_t *top = &s_stack[sizeof(s_stack) / 4];
     uint32_t *sp = top;
+#if defined(__riscv)
+    sp -= 16; /* 64-byte frame, 16-byte aligned */
+    for (int i = 0; i < 16; i++) {
+        sp[i] = 0;
+    }
+    sp[0] = (uint32_t)(uintptr_t)trampoline; /* ra */
+#else
     *--sp = (uint32_t)trampoline | 1u; /* pc */
     for (int i = 0; i < 4; i++) {
         *--sp = 0; /* r7..r4 */
@@ -98,6 +141,7 @@ void sdw_start(void (*body)(void)) {
     for (int i = 0; i < 16; i++) {
         *--sp = 0; /* s16-s31 */
     }
+#endif
 #endif
     s_worker_sp = sp;
     s_started = true;

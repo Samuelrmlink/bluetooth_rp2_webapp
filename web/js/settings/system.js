@@ -18,6 +18,44 @@ function pct(part, total) {
   return ` (${((part / total) * 100).toFixed(1)}%)`;
 }
 
+function fmtUptime(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return null;
+  const sec = Math.max(0, Math.floor(Number(ms) / 1000));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (d > 0) return `${d} d ${h} h ${m} min`;
+  if (h > 0) return `${h} h ${m} min`;
+  if (m > 0) return `${m} min ${s} s`;
+  return `${s} s`;
+}
+
+// Build & system identity rows from sys.info. Pure; tested.
+export function buildInfoRows(info) {
+  if (!info) return [];
+  const b = info.build && typeof info.build === 'object' ? info.build : {};
+  const buildNum = b.number || info.build_number || null;
+  const arch = b.arch || info.arch || null;
+  const cpu = b.cpu || null;
+  const archText = arch && cpu ? `${arch} (${cpu})` : (arch || cpu || null);
+  const git = b.git || null;
+  const gitText = git ? (b.branch ? `${git} (${b.branch})` : git) : null;
+  const toolchain = [b.compiler, b.sdk, b.type].filter(Boolean).join(' · ') || null;
+  const rows = [
+    ['Build number', buildNum],
+    ['Version', info.version || (!buildNum ? info.firmware : null)],
+    ['Architecture', archText],
+    ['Board', info.board || null],
+    ['PEX target', b.pex_arch || null],
+    ['Git commit', gitText],
+    ['Built', b.date || null],
+    ['Toolchain', toolchain],
+    ['Uptime', fmtUptime(info.uptime_ms)],
+  ];
+  return rows.filter(([, v]) => v != null && v !== '');
+}
+
 // LittleFS storage rows from fs.info or GET /api/fs ({total, free, block}). Pure; tested.
 export function fsRows(info) {
   if (!info) return [];
@@ -114,6 +152,10 @@ export class SystemSection extends PolledSection {
     const d = makeSection(this.id, 'System', `
       <div class="row sys-actions"></div>
       <div class="dim sys-note"></div>
+      <div class="sys-build">
+        <div class="row"><strong>Build &amp; System</strong></div>
+        <div class="kv-list sys-build-kv"></div>
+      </div>
       <div class="sys-fs">
         <div class="row"><strong>LittleFS storage</strong></div>
         <div class="kv-list sys-fs-kv"></div>
@@ -128,6 +170,8 @@ export class SystemSection extends PolledSection {
         <div class="kv-list sys-heap"></div>
         <div class="row sys-dump"></div>
       </div>`);
+    this._buildBox = d.querySelector('.sys-build');
+    this._build = d.querySelector('.sys-build-kv');
     this._fs = d.querySelector('.sys-fs-kv');
     this._psramBox = d.querySelector('.sys-psram');
     this._psram = d.querySelector('.sys-psram-kv');
@@ -148,6 +192,9 @@ export class SystemSection extends PolledSection {
   // Reboot is every image. The Lua rows are only a board that runs scripts.
   onDevice(info) {
     this._info = info;
+    const bRows = buildInfoRows(info);
+    this._buildBox.hidden = bRows.length === 0;
+    if (bRows.length) kvRows(this._build, bRows);
     this._hasLua = luaShown(info);
     this._lua.hidden = !this._hasLua;
     const p = info?.psram;
@@ -217,11 +264,18 @@ export class SystemSection extends PolledSection {
   }
 
   async poll() {
-    const [fsInfo, psramInfo, h] = await Promise.all([
+    const [sysInfo, fsInfo, psramInfo, h] = await Promise.all([
+      this.ws.call('sys.info').catch(() => this._info || null),
       this._fetchFsInfo(),
       this.ws.call('psram.info').catch(() => this._info?.psram || null),
       this._hasLua ? this.ws.call('script.heap').catch(() => null) : null,
     ]);
+    if (sysInfo) {
+      this._info = sysInfo;
+      const bRows = buildInfoRows(sysInfo);
+      this._buildBox.hidden = bRows.length === 0;
+      if (bRows.length) kvRows(this._build, bRows);
+    }
     if (fsInfo) kvRows(this._fs, fsRows(fsInfo));
     else kvRows(this._fs, [['LittleFS', 'unavailable']]);
     if (psramInfo?.present) {

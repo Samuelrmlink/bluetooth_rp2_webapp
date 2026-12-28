@@ -515,3 +515,50 @@ test('syncSelectOptions preserves open/focused select DOM and updates labels in 
     globalThis.document = prevDoc;
   }
 });
+
+test('LazyGraphWindow forwards render(t), openSettings, openLimits, and acquireLease options', async () => {
+  installMinimalDom();
+  const { LazyGraphWindow } = await import('../src/index.js');
+  const calls = [];
+  class FakeRealGraph {
+    constructor(el, store) {
+      this.el = el;
+      this.store = store;
+      this.chart = { dirty: true };
+    }
+    onShow() { calls.push(['onShow']); }
+    onHide() { calls.push(['onHide']); }
+    onResize() { calls.push(['onResize']); }
+    render(t) { calls.push(['render', t]); }
+    openSettings() { calls.push(['openSettings']); }
+    openLimits() { calls.push(['openLimits']); }
+    dispose() { calls.push(['dispose']); }
+  }
+  const leases = [];
+  const store = {
+    app: {},
+    graphPdVisible: true,
+    getSource: () => ({ kind: 'meter', devId: 7 }),
+    acquireLease: (...a) => leases.push(a),
+    releaseLease: (...a) => calls.push(['releaseLease', ...a]),
+    ensureGraphBundle: async () => ({ UsbMeterGraphWindow: FakeRealGraph }),
+  };
+  const el = document.createElement('div');
+  const win = new LazyGraphWindow(el, store);
+  win.onShow();
+  assert.deepEqual(leases, [['graph', 7, { wantPd: true }]]);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  win.render(1234);
+  win.onResize();
+  win.openSettings();
+  win.openLimits();
+  assert.ok(calls.some((c) => c[0] === 'onShow'), 'onShow forwarded after lazy load');
+  assert.ok(calls.some((c) => c[0] === 'render' && c[1] === 1234), 'render(t) forwarded to real graph window');
+  assert.ok(calls.some((c) => c[0] === 'onResize'));
+  assert.ok(calls.some((c) => c[0] === 'openSettings'));
+  assert.ok(calls.some((c) => c[0] === 'openLimits'));
+  win.dispose();
+  assert.ok(calls.some((c) => c[0] === 'dispose'));
+});

@@ -9,13 +9,13 @@
     {
       "name": "Main A", "id": 0,
       "start": "64K", "size": "1536K",
-      "families": ["rp2350-arm-s"],
+      "families": ["rp2350-arm-s", "rp2350-riscv"],
       "permissions": { "secure": "rw", "nonsecure": "rw", "bootloader": "rw" }
     },
     {
       "name": "Main B", "id": 0,
       "size": "1536K",
-      "families": ["rp2350-arm-s"],
+      "families": ["rp2350-arm-s", "rp2350-riscv"],
       "permissions": { "secure": "rw", "nonsecure": "rw", "bootloader": "rw" },
       "link": ["a", 0]
     },

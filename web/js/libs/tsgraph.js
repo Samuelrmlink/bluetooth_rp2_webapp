@@ -1640,7 +1640,7 @@ var UPLOT_CSS = `.uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing
 var TSGRAPH_STYLE_ID = "tsgraph-style";
 var refCount = 0;
 var TSGRAPH_CSS = `
-.tsg-root {
+.tsg-root, .tsg-plot-area, .tsg-inspect-bar {
   --tsg-bg: var(--bg, #111419);
   --tsg-panel: var(--panel, #181c23);
   --tsg-input: #1c1f24;
@@ -1649,6 +1649,8 @@ var TSGRAPH_CSS = `
   --tsg-border: var(--border, #2b323d);
   --tsg-accent: var(--green, #4fd07f);
   --tsg-danger: var(--red, #f87171);
+}
+.tsg-root {
   display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0;
   overflow: hidden; background: var(--tsg-bg); color: var(--tsg-fg);
   font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -1757,23 +1759,40 @@ var TSGRAPH_CSS = `
 }
 .tsg-chart[hidden], .tsg-splitter[hidden] { display: none; }
 .tsg-splitter {
-  flex: 0 0 10px; position: relative; cursor: row-resize; touch-action: none;
+  flex: 0 0 12px; position: relative; cursor: row-resize; touch-action: none;
   z-index: 4; display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(
+    to bottom,
+    transparent calc(50% - 0.5px),
+    var(--tsg-border, var(--border, #333b48)) calc(50% - 0.5px),
+    var(--tsg-border, var(--border, #333b48)) calc(50% + 0.5px),
+    transparent calc(50% + 0.5px)
+  );
 }
 .tsg-splitter::before {
-  content: ''; position: absolute; left: 0; right: 0; top: -4px; bottom: -4px;
+  content: ''; position: absolute; left: 0; right: 0; top: -6px; bottom: -6px;
 }
 .tsg-splitter::after {
-  content: ''; width: 42px; height: 3px; border-radius: 999px;
-  background: var(--tsg-border); opacity: 0.85; transition: background 0.12s, width 0.12s;
+  content: ''; width: 48px; height: 4px; border-radius: 999px;
+  background: var(--tsg-dim, var(--dim, #8b949e)); opacity: 0.6;
+  transition: background 0.12s, width 0.12s, opacity 0.12s;
+}
+.tsg-splitter:hover, .tsg-splitter.dragging {
+  background: linear-gradient(
+    to bottom,
+    transparent calc(50% - 1px),
+    var(--tsg-accent, var(--green, #4fd07f)) calc(50% - 1px),
+    var(--tsg-accent, var(--green, #4fd07f)) calc(50% + 1px),
+    transparent calc(50% + 1px)
+  );
 }
 .tsg-splitter:hover::after, .tsg-splitter.dragging::after {
-  background: var(--tsg-accent); width: 64px; opacity: 1;
+  background: var(--tsg-accent, var(--green, #4fd07f)); width: 72px; opacity: 1;
 }
 @media (pointer: coarse) {
-  .tsg-splitter { flex: 0 0 14px; }
+  .tsg-splitter { flex: 0 0 16px; }
   .tsg-splitter::before { top: -10px; bottom: -10px; }
-  .tsg-splitter::after { width: 52px; height: 4px; }
+  .tsg-splitter::after { width: 56px; height: 4px; opacity: 0.72; }
 }
 
 /* Floating desktop tooltip */
@@ -5944,9 +5963,16 @@ var LockStepChartGroup = class {
       document.body?.appendChild?.(this._tooltipEl);
     }
     this._gapAc = new AbortController();
+    this._ro = null;
     if (plotAreaEl) {
       this._wireGapHover(plotAreaEl, this._gapAc.signal);
       this._wirePlotInteraction(plotAreaEl, this._gapAc.signal);
+      if (typeof ResizeObserver === "function") {
+        this._ro = new ResizeObserver(() => {
+          if (this._subplots.length) this.resize();
+        });
+        this._ro.observe(plotAreaEl);
+      }
     }
     this._applyConfig(this.config, { force: true });
   }
@@ -6564,6 +6590,12 @@ var LockStepChartGroup = class {
         }
       });
       sub.offscreen = offscreen;
+      const cw = sub.el.clientWidth;
+      const ch = sub.el.clientHeight - TITLE_HEIGHT;
+      if (cw > 0 && ch > 0 && (sub.chart.width !== cw || sub.chart.height !== ch)) {
+        sub.chart.setSize({ width: cw, height: ch });
+        sub.chart.syncRect(true);
+      }
       sub.chart.setData(data, false);
       for (const ax of sub.axes) {
         sub.chart.setScale(ax.scaleKey, { min: ax.yRange[0], max: ax.yRange[1] });
@@ -7288,6 +7320,8 @@ var LockStepChartGroup = class {
     this._tooltipEl.style.top = `${y}px`;
   }
   destroy() {
+    this._ro?.disconnect?.();
+    this._ro = null;
     this._gapAc?.abort();
     this._teardownSubplots();
     this._tooltipEl?.remove?.();

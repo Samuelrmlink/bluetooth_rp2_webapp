@@ -72,7 +72,7 @@ export class UsbMeterGraphWindow {
         </div>
         <div class="pane-settings um-g-limits" hidden></div>
         <div class="tsg-inspect-bar" hidden></div>
-        <div class="um-plot-area"></div>
+        <div class="um-plot-area tsg-plot-area"></div>
       </div>`;
 
     const q = (s) => el.querySelector(s);

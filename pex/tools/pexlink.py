@@ -35,11 +35,11 @@ FORMAT_MAJOR, FORMAT_MINOR = 1, 1
 HEADER_SIZE = 92
 CRC_OFF = 72
 
-TARGETS = {"m0p": 0x0001, "m33": 0x0002, "m23": 0x0003, "m4f": 0x0004, "c5": 0x0103, "c6": 0x0104}
+TARGETS = {"m0p": 0x0001, "m33": 0x0002, "m23": 0x0003, "m4f": 0x0004, "c5": 0x0103, "c6": 0x0104, "h3": 0x0105}
 TARGET_NAMES = {v: k for k, v in TARGETS.items()}
-FEATURES = {"m33": 0b101, "m0p": 0, "c5": 0, "c6": 0}   # FPU_SP | DSP for the M33 build; c5/c6 have no FPU
-# The Espressif RISC-V targets: one ISA and ABI, a separate id per chip.
-RISCV = ("c5", "c6")
+FEATURES = {"m33": 0b101, "m0p": 0, "c5": 0, "c6": 0, "h3": 0}   # FPU_SP | DSP for the M33 build; RISC-V targets have no FPU
+# RISC-V targets: medany reloc (R_RISCV_32), one target id per chip.
+RISCV = ("c5", "c6", "h3")
 FEAT_NAMES = ["fpu-sp", "fpu-dp", "dsp", "cmse"]
 
 F = dict(pic=1 << 0, xip_ok=1 << 1, ram_only=1 << 2, lua_module=1 << 3, app=1 << 4,
@@ -841,7 +841,7 @@ def main():
     l = sp.add_parser("link")
     l.add_argument("elf")
     l.add_argument("-o", "--output", required=True)
-    l.add_argument("--target", choices=["m33", "m0p", "c5", "c6"], required=True)
+    l.add_argument("--target", choices=["m33", "m0p", "c5", "c6", "h3"], required=True)
     l.add_argument("--model", choices=["reloc", "pic"], required=True)
     l.add_argument("--api", default=os.path.join(HERE, "..", "host_api.json"))
     l.add_argument("--name")

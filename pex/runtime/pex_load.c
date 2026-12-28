@@ -50,6 +50,7 @@ static const char *tname(uint32_t t) {
     case PEX_TARGET_ARMV7EM_FP: return "m4f";
     case PEX_TARGET_RV32IMAC_C5: return "c5";
     case PEX_TARGET_RV32IMAC_C6: return "c6";
+    case PEX_TARGET_RV32IMAC_H3: return "h3";
     }
     return "?";
 }

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { heapRows, fsRows, psramRows, fetchArena, restartText, REBOOT_CONFIRM } from '../../js/settings/system.js';
+import { buildInfoRows, heapRows, fsRows, psramRows, fetchArena, restartText, REBOOT_CONFIRM } from '../../js/settings/system.js';
+import { firmwareStatusRows } from '../../js/settings/firmware.js';
 
 const heap = {
   arena: { bytes: 163840, used: 18016, peak: 133768, free_bytes: 145824, largest_free: 55120,
@@ -75,4 +76,71 @@ test('PSRAM rows appear only when detected and format size, free, and cache', ()
   assert.equal(rows['Total size'], '8.00 MB (GP47)');
   assert.equal(rows.Allocations, '1 active');
   assert.equal(rows['Image cache'], '1 entry (420.0 KB)');
+});
+
+test('build info rows surface architecture-tagged build number and toolchain details', () => {
+  assert.deepEqual(buildInfoRows(null), []);
+  const rows = Object.fromEntries(buildInfoRows({
+    board: 'adafruit_fruit_jam',
+    arch: 'rp2350-riscv',
+    version: '2.0.4384',
+    build_number: '2.0.4384-rp2350-riscv+8d4844b',
+    uptime_ms: 3665000,
+    build: {
+      number: '2.0.4384-rp2350-riscv+8d4844b',
+      arch: 'rp2350-riscv',
+      cpu: 'Hazard3 RV32IMAC',
+      pex_arch: 'h3',
+      git: '8d4844b',
+      branch: 'dev',
+      date: '2026-12-28T21:30:00Z',
+      compiler: 'GCC 16.1.0',
+      sdk: 'Pico SDK 2.3.0',
+      type: 'Release',
+    },
+  }));
+  assert.equal(rows['Build number'], '2.0.4384-rp2350-riscv+8d4844b');
+  assert.equal(rows.Version, '2.0.4384');
+  assert.equal(rows.Architecture, 'rp2350-riscv (Hazard3 RV32IMAC)');
+  assert.equal(rows.Board, 'adafruit_fruit_jam');
+  assert.equal(rows['PEX target'], 'h3');
+  assert.equal(rows['Git commit'], '8d4844b (dev)');
+  assert.equal(rows.Built, '2026-12-28T21:30:00Z');
+  assert.equal(rows.Toolchain, 'GCC 16.1.0 · Pico SDK 2.3.0 · Release');
+  assert.equal(rows.Uptime, '1 h 1 min');
+
+  // Legacy firmware without build object still degrades gracefully.
+  const legacy = Object.fromEntries(buildInfoRows({
+    firmware: 'btgw-esp32c5',
+    board: 'esp32c5',
+    version: '2.0.4370',
+    uptime_ms: 45000,
+  }));
+  assert.equal(legacy['Build number'], undefined);
+  assert.equal(legacy.Version, '2.0.4370');
+  assert.equal(legacy.Board, 'esp32c5');
+  assert.equal(legacy.Uptime, '45 s');
+});
+
+test('firmware status rows show build number, architecture, and per-slot architectures', () => {
+  const rows = Object.fromEntries(firmwareStatusRows(
+    { active: 'B', version: '2.0.4384', other_version: '2.0.4380', arch: 'rp2350-riscv', other_arch: 'rp2350-arm', buy_pending: false, c6_ok: true },
+    {
+      board: 'adafruit_fruit_jam',
+      arch: 'rp2350-riscv',
+      version: '2.0.4384',
+      build_number: '2.0.4384-rp2350-riscv+8d4844b',
+      uptime_ms: 7200000,
+      assets: 1,
+      clients: 2,
+      build: { number: '2.0.4384-rp2350-riscv+8d4844b', arch: 'rp2350-riscv', cpu: 'Hazard3 RV32IMAC', git: '8d4844b', branch: 'dev', date: '2026-12-28T21:30:00Z' },
+    },
+  ));
+  assert.equal(rows['Build number'], '2.0.4384-rp2350-riscv+8d4844b');
+  assert.equal(rows.Architecture, 'rp2350-riscv (Hazard3 RV32IMAC)');
+  assert.equal(rows.Board, 'adafruit_fruit_jam');
+  assert.equal(rows.Version, '2.0.4384 (slot B · rp2350-riscv)');
+  assert.equal(rows['Other slot'], '2.0.4380 (rp2350-arm)');
+  assert.equal(rows['Git commit'], '8d4844b (dev)');
+  assert.equal(rows.Built, '2026-12-28T21:30:00Z');
 });

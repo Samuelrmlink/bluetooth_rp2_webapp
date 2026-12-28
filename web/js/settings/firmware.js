@@ -13,6 +13,48 @@ function fmtSize(n) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+// Key-value rows for Settings -> Firmware. Pure; tested.
+export function firmwareStatusRows(o, s, smpState = null) {
+  const b = s?.build && typeof s.build === 'object' ? s.build : {};
+  const buildNum = b.number || s?.build_number || null;
+  const arch = b.arch || s?.arch || o?.arch || null;
+  const cpu = b.cpu || null;
+  const archText = arch && cpu ? `${arch} (${cpu})` : (arch || cpu || null);
+  const gitText = b.git ? (b.branch ? `${b.git} (${b.branch})` : b.git) : null;
+
+  const activeIm = smpState?.images?.find((im) => im.active) || null;
+  const otherIm = smpState?.images?.find((im) => !im.active) || null;
+  const versionText = o
+    ? `${o.version} (slot ${o.active}${o.arch ? ` · ${o.arch}` : ''})`
+    : activeIm
+      ? `${activeIm.version || s?.version || s?.firmware || '?'} (slot ${activeIm.slot})`
+      : (s?.version || s?.firmware || null);
+  const otherText = o?.other_version
+    ? `${o.other_version}${o.other_arch ? ` (${o.other_arch})` : ''}`
+    : (otherIm ? `${otherIm.version || '—'} (slot ${otherIm.slot})` : null);
+  const updateText = o
+    ? (o.buy_pending ? 'running on trial — not yet confirmed' : 'confirmed')
+    : activeIm
+      ? (activeIm.confirmed === false ? 'running on trial — not yet confirmed' : 'confirmed')
+      : null;
+
+  const up = s?.uptime_ms != null ? Math.round(s.uptime_ms / 1000) : null;
+  return [
+    ['Build number', buildNum],
+    ['Architecture', archText],
+    ['Board', s?.board || null],
+    ['Version', versionText],
+    ['Other slot', otherText],
+    ['Update', updateText],
+    ['Git commit', gitText],
+    ['Built', b.date || null],
+    ['RF co-proc', o?.c6_ok != null ? (o.c6_ok ? 'healthy (Wi-Fi & BLE)' : 'unhealthy / starting') : null],
+    ['Uptime', up != null ? `${Math.floor(up / 3600)} h ${Math.floor((up % 3600) / 60)} min` : null],
+    ['Web assets', s?.assets === 0 ? 'Lite (none on flash)' : s?.assets === 1 ? 'installed on flash' : null],
+    ['Clients', s?.clients],
+  ];
+}
+
 export class FirmwareSection extends PolledSection {
   constructor(app, settings) {
     super(app, settings, 'sect-firmware', Infinity);
@@ -156,30 +198,7 @@ export class FirmwareSection extends PolledSection {
       smpState = await smp.otaStateRead().catch(() => null);
     }
 
-    const activeIm = smpState?.images?.find((im) => im.active) || null;
-    const otherIm = smpState?.images?.find((im) => !im.active) || null;
-    const versionText = o
-      ? `${o.version} (slot ${o.active})`
-      : activeIm
-        ? `${activeIm.version || s?.firmware || '?'} (slot ${activeIm.slot})`
-        : s?.firmware;
-    const otherText = o?.other_version ?? (otherIm ? `${otherIm.version || '—'} (slot ${otherIm.slot})` : null);
-    const updateText = o
-      ? (o.buy_pending ? 'running on trial — not yet confirmed' : 'confirmed')
-      : activeIm
-        ? (activeIm.confirmed === false ? 'running on trial — not yet confirmed' : 'confirmed')
-        : null;
-
-    const up = s?.uptime_ms != null ? Math.round(s.uptime_ms / 1000) : null;
-    kvRows(this._status, [
-      ['Version', versionText],
-      ['Other slot', otherText],
-      ['Update', updateText],
-      ['RF co-proc', o?.c6_ok != null ? (o.c6_ok ? 'healthy (Wi-Fi & BLE)' : 'unhealthy / starting') : null],
-      ['Uptime', up != null ? `${Math.floor(up / 3600)} h ${Math.floor((up % 3600) / 60)} min` : null],
-      ['Web assets', s?.assets === 0 ? 'Lite (none on flash)' : s?.assets === 1 ? 'installed on flash' : null],
-      ['Clients', s?.clients],
-    ]);
+    kvRows(this._status, firmwareStatusRows(o, s, smpState));
 
     this._otaBox.hidden = !smp;
     this._hint.hidden = !!smp;

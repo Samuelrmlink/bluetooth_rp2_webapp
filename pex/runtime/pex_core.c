@@ -26,7 +26,11 @@ uint32_t pex__host_target(void) {
 #elif defined(__ARM_ARCH_7EM__)
     return PEX_TARGET_ARMV7EM_FP;
 #elif defined(__riscv)
+#if defined(PICO_RP2350) || defined(PICO_RISCV)
+    return PEX_TARGET_RV32IMAC_H3;
+#else
     return PEX_TARGET_RV32IMAC_C5;
+#endif
 #else
     return 0;
 #endif

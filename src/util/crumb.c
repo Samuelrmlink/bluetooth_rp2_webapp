@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "hardware/watchdog.h"
+#include "pico/platform.h"
 
 uint32_t crumb_last, crumb_last_fault_pc;
 /* Weak: src/pex/pex_gw.c attributes a fault to a PEX module (pex/ is optional). */
@@ -51,6 +52,47 @@ size_t crumb_report_json(char *dst, size_t cap) {
     return n + (size_t)snprintf(dst + n, cap - n, "]}");
 }
 
+#if defined(__riscv)
+/* RISC-V machine exception: keep in SRAM (.time_critical) so faults taken
+ * while QMI XIP is disabled still record mcause/mepc/mtval cleanly. */
+void __attribute__((noinline, section(".time_critical.crumb_riscv_exception_c")))
+crumb_riscv_exception_c(uint32_t mcause, uint32_t mepc, uint32_t mtval, uint32_t ra, uint32_t sp) {
+    volatile crumb_rec_t *r = CRUMB_REC;
+    r->r0 = 0; r->r1 = 0; r->r2 = 0; r->r3 = 0; r->r12 = 0;
+    r->lr = ra;
+    r->pc = mepc;
+    r->xpsr = 0;
+    r->sp = sp;
+    r->exc_lr = 0;
+    r->cfsr = mcause;
+    r->hfsr = 0;
+    r->mmfar = 0;
+    r->bfar = mtval;
+    r->fault = 1;
+    watchdog_hw->scratch[1] = mepc | 1u;
+    if (crumb_fault_hook && get_core_num() == 0 && ((uintptr_t)mepc >= SRAM_BASE || (uintptr_t)mepc >= 0x10000000u)) {
+        /* Only call flash-resident hook if XIP is active (mepc != flash fetch fault) */
+        if (mcause != 1u) {
+            uint32_t synth_frame[8] = { 0, 0, 0, 0, 0, ra, mepc, 0 };
+            crumb_fault_hook(synth_frame);
+        }
+    }
+    watchdog_enable(200, true);
+    for (;;) { __asm volatile("nop"); }
+}
+
+__attribute__((naked, section(".time_critical.isr_riscv_machine_exception")))
+void isr_riscv_machine_exception(void) {
+    __asm volatile(
+        "csrr a0, mcause\n"
+        "csrr a1, mepc\n"
+        "csrr a2, mtval\n"
+        "mv   a3, ra\n"
+        "mv   a4, sp\n"
+        "la   t0, crumb_riscv_exception_c\n"
+        "jr   t0\n");
+}
+#else
 /* HardFault: record the stacked frame and the fault status, then spin until
  * the watchdog resets us (nothing feeds it from here). */
 void crumb_hardfault_c(uint32_t *frame, uint32_t exc_lr) {
@@ -99,3 +141,4 @@ __attribute__((naked)) void isr_hardfault(void) {
         "b crumb_hardfault_c\n");
 #endif
 }
+#endif

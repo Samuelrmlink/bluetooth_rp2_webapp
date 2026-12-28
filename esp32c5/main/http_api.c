@@ -1153,9 +1153,45 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
         psram_esp_info_json(ps_buf, sizeof ps_buf);
         const esp_app_desc_t *app = esp_app_get_description();
         const char *ver = (app && app->version[0]) ? app->version : "dev";
+#ifndef BTGW_ARCH_STR
+#define BTGW_ARCH_STR BTGW_BOARD
+#endif
+#ifndef BTGW_CPU_STR
+#define BTGW_CPU_STR "RISC-V"
+#endif
+#ifndef BTGW_PEX_ARCH_STR
+#define BTGW_PEX_ARCH_STR BTGW_PEX_ARCH
+#endif
+#ifndef BTGW_BUILD_NUMBER
+#define BTGW_BUILD_NUMBER "dev-" BTGW_BOARD
+#endif
+#ifndef BTGW_GIT_SHA_STR
+#define BTGW_GIT_SHA_STR ""
+#endif
+#ifndef BTGW_GIT_BRANCH_STR
+#define BTGW_GIT_BRANCH_STR ""
+#endif
+#ifndef BTGW_BUILD_DATE_STR
+#define BTGW_BUILD_DATE_STR __DATE__ " " __TIME__
+#endif
+#ifndef BTGW_COMPILER_STR
+#define BTGW_COMPILER_STR ""
+#endif
+#ifndef BTGW_SDK_STR
+#define BTGW_SDK_STR ""
+#endif
+#ifndef BTGW_BUILD_TYPE_STR
+#define BTGW_BUILD_TYPE_STR ""
+#endif
+        const char *sdk_str = (BTGW_SDK_STR[0]) ? BTGW_SDK_STR : ((app && app->idf_ver[0]) ? app->idf_ver : "");
         _Static_assert(SMP_BUF == 1600, "smp_max must match SMP_BUF");
         snprintf(dst, cap,
-                 "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"version\":\"%s\",\"uptime_ms\":%llu,"
+                 "{\"firmware\":\"" BTGW_FIRMWARE "\",\"board\":\"" BTGW_BOARD "\",\"arch\":\"" BTGW_ARCH_STR "\",\"version\":\"%s\","
+                 "\"build_number\":\"" BTGW_BUILD_NUMBER "\",\"build\":{\"number\":\"" BTGW_BUILD_NUMBER "\","
+                 "\"arch\":\"" BTGW_ARCH_STR "\",\"cpu\":\"" BTGW_CPU_STR "\",\"pex_arch\":\"" BTGW_PEX_ARCH_STR "\","
+                 "\"git\":\"" BTGW_GIT_SHA_STR "\",\"branch\":\"" BTGW_GIT_BRANCH_STR "\","
+                 "\"date\":\"" BTGW_BUILD_DATE_STR "\",\"compiler\":\"" BTGW_COMPILER_STR "\","
+                 "\"sdk\":\"%s\",\"type\":\"" BTGW_BUILD_TYPE_STR "\"},\"uptime_ms\":%llu,"
 #if CONFIG_C5_BLE
                  "\"assets\":%d,\"hostname\":\"%s\",\"smp_max\":1600,\"transports\":[\"wifi\",\"le\"],\"clients\":%d,"
 #else
@@ -1176,7 +1212,7 @@ static int op_sys(const char *op, const char *frame, char *dst, size_t cap,
                  "],"
                  "\"fs\":{\"mounted\":%s,\"block\":%lu,\"size\":%lu,\"used\":%lu,\"free\":%lu,\"blocks\":%lu,\"used_blocks\":%lu},"
                  "\"psram\":%s}",
-                 ver,
+                 ver, sdk_str,
                  (unsigned long long)(esp_timer_get_time() / 1000), web_static_has_index() ? 1 : 0,
                  mdns_adv_hostname(), http_api_client_count(),
 #if CONFIG_C5_BLE

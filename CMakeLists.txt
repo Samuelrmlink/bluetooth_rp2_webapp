@@ -38,14 +38,20 @@ if(NOT EXISTS "${_btgw_board_src}")
 endif()
 file(STRINGS "${_btgw_board_src}" _btgw_board_lines)
 set(_btgw_board_sym "")
+set(_btgw_riscv OFF)
 foreach(_line IN LISTS _btgw_board_lines)
     if(_line MATCHES "^CONFIG_BOARD_([A-Z0-9_]+)=y$")
         if(_btgw_board_sym)
             message(FATAL_ERROR "more than one CONFIG_BOARD_*=y in ${_btgw_board_src}")
         endif()
         set(_btgw_board_sym "${CMAKE_MATCH_1}")
+    elseif(_line MATCHES "^CONFIG_RP2350_RISCV=y$")
+        set(_btgw_riscv ON)
     endif()
 endforeach()
+if(_btgw_riscv AND NOT DEFINED PICO_PLATFORM)
+    set(PICO_PLATFORM "rp2350-riscv" CACHE STRING "RP2350 Hazard3 RISC-V platform")
+endif()
 if(_btgw_board_sym STREQUAL "PICO2_W")
     set(_btgw_pico_board pico2_w)
 elseif(_btgw_board_sym STREQUAL "PICO2")
@@ -131,9 +137,7 @@ endif()
 if(PICO_RP2350 AND NOT (CONFIG_BOARD_PICO2_W OR CONFIG_BOARD_PICO2 OR CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W OR CONFIG_BOARD_FRUIT_JAM))
     message(FATAL_ERROR "RP2350 toolchain but no RP2350 board (CONFIG_BOARD_PICO2_W / CONFIG_BOARD_PICO2 / CONFIG_BOARD_WAVESHARE_RP2350B_PLUS_W / CONFIG_BOARD_FRUIT_JAM) is on")
 endif()
-if(PICO_RISCV AND CONFIG_USBH_BACKEND_PIO)
-    message(FATAL_ERROR "CONFIG_USBH_BACKEND_PIO requires ARM cores (not PICO_RISCV)")
-endif()
+# PIO-USB compiles cleanly for Hazard3 RISC-V as well as ARM Cortex-M33.
 
 add_executable(btgw
     src/main.c
@@ -729,6 +733,9 @@ if(CONFIG_PEX)
     if(CONFIG_PROTO_ANKER_CRYPTO)
         target_sources(btgw PRIVATE src/pex/pex_gw_codec.c)
     endif()
+    if(PICO_RISCV)
+        set(PEX_DRIVER_TARGETS h3)
+    endif()
     include(${CMAKE_CURRENT_LIST_DIR}/pex/modules/drivers/drivers.cmake)
     if(CONFIG_NET_HTTP_CLIENT)
         target_sources(btgw PRIVATE src/pex/pex_gw_net.c)
@@ -804,6 +811,7 @@ target_compile_definitions(btgw PRIVATE
     LFS_NAME_MAX=64
     CYW43_HOST_NAME=\"${CONFIG_NET_HOSTNAME}\"
 )
+btgw_set_build_info_defs(btgw)
 
 # The console is RTT over SWD: no UART is wired from the probe, and CDC-ACM is
 # off. See tools/debug.sh. The role-swap simulator build turns UART0 on so

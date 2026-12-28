@@ -28,6 +28,18 @@ config PEX_POOL_KB
       0 keeps the v1 behaviour: a pool of up to PEX_HEAP_POOL_KB taken from
       the C heap on first use.
 
+config PEX_POOL_PSRAM_KB
+    int "PEX pool in QMI XIP PSRAM (KB; 0 = use SRAM pool)"
+    depends on PEX && PSRAM
+    default 0
+    help
+      When non-zero on a board with QMI PSRAM (such as Adafruit Fruit Jam or
+      Waveshare RP2350B-Plus-W), allocate the PEX runtime pool from XIP-cached
+      PSRAM (0x11000000+) instead of internal SRAM. Especially useful on
+      RP2350 Hazard3 RISC-V (target 'h3'), where relocatable modules execute
+      from a contiguous code+RW RAM span. Falls back to the SRAM pool if PSRAM
+      is not detected at boot.
+
 config PEX_HEAP_POOL_KB
     int "PEX pool from the C heap (KB)"
     depends on PEX && PEX_POOL_KB = 0

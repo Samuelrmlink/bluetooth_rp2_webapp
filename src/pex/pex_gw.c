@@ -43,6 +43,10 @@ void pex_gw_usb_unload(pex_mod_t *m);
 #define CONFIG_PEX_SLICE_MS 500
 #endif
 
+#if CONFIG_PSRAM
+#include "mem/psram.h"
+#endif
+
 #if CONFIG_PEX_POOL_KB > 0
 #define POOL_KB_CONF CONFIG_PEX_POOL_KB
 #else
@@ -100,6 +104,8 @@ static void boot_record(void) {
 const char *pex_gw_arch(void) {
 #if PICO_RP2040
     return "m0p";
+#elif defined(__riscv)
+    return "h3";
 #else
     return "m33";
 #endif
@@ -241,18 +247,31 @@ bool pex_gw_ensure(void) {
     boot_record();
     if (s_failed) { return false; }
     size_t need = 0;
-#if CONFIG_PEX_POOL_KB > 0
-    s_pool = s_static_pool;
-    need = sizeof s_static_pool;
-#else
-    size_t want = (size_t)CONFIG_PEX_HEAP_POOL_KB * 1024u, keep = (size_t)CONFIG_PEX_HEAP_RESERVE_KB * 1024u;
-    s_pool = take_pool(want, keep, &need);
-    if (!s_pool) {
-        printf("pex: not starting: no %u KB block in the C heap (%u KB free in all, %u KB must stay free)\n",
-               6u, (unsigned)(heap_room() / 1024), (unsigned)(keep / 1024));
-        return false;
+    bool from_psram = false;
+#if CONFIG_PSRAM && defined(CONFIG_PEX_POOL_PSRAM_KB) && CONFIG_PEX_POOL_PSRAM_KB > 0
+    if (psram_available()) {
+        size_t pbytes = (size_t)CONFIG_PEX_POOL_PSRAM_KB * 1024u;
+        s_pool = (uint8_t *)psram_alloc(pbytes, (void *)&s_pool);
+        if (s_pool) {
+            need = pbytes;
+            from_psram = true;
+        }
     }
 #endif
+    if (!s_pool) {
+#if CONFIG_PEX_POOL_KB > 0
+        s_pool = s_static_pool;
+        need = sizeof s_static_pool;
+#else
+        size_t want = (size_t)CONFIG_PEX_HEAP_POOL_KB * 1024u, keep = (size_t)CONFIG_PEX_HEAP_RESERVE_KB * 1024u;
+        s_pool = take_pool(want, keep, &need);
+        if (!s_pool) {
+            printf("pex: not starting: no %u KB block in the C heap (%u KB free in all, %u KB must stay free)\n",
+                   6u, (unsigned)(heap_room() / 1024), (unsigned)(keep / 1024));
+            return false;
+        }
+#endif
+    }
     s_pool_size = (uint32_t)need;
 #if CONFIG_OTA || CONFIG_OTA_RP2040
     pex_sig_uecc_set_keys(&OTA_PUBKEY, 1);
@@ -277,19 +296,26 @@ bool pex_gw_ensure(void) {
         .flash = pex_gw_flash(),
     };
     if (pex_init(&cfg) != PEX_OK) {
+#if CONFIG_PSRAM
+        if (from_psram) { psram_free(s_pool); }
+#endif
 #if CONFIG_PEX_POOL_KB == 0
-        free(s_pool);
+        if (!from_psram) { free(s_pool); }
 #endif
         s_pool = NULL;
         s_failed = true;
         return false;
     }
+    if (from_psram) {
+        printf("pex: pool %u KB (PSRAM XIP @%p)\n", (unsigned)(need / 1024), (void *)s_pool);
+    } else {
 #if CONFIG_PEX_POOL_KB > 0
-    printf("pex: pool %u KB (static, apart from the Lua arena)\n", (unsigned)(need / 1024));
+        printf("pex: pool %u KB (static, apart from the Lua arena)\n", (unsigned)(need / 1024));
 #else
-    printf("pex: pool %u KB from the C heap (%u KB left free, %u KB of it at the top)\n", (unsigned)(need / 1024),
-           (unsigned)(heap_room() / 1024), (unsigned)(heap_top_gap() / 1024));
+        printf("pex: pool %u KB from the C heap (%u KB left free, %u KB of it at the top)\n", (unsigned)(need / 1024),
+               (unsigned)(heap_room() / 1024), (unsigned)(heap_top_gap() / 1024));
 #endif
+    }
     pex_register_group(&pex_group_sys);
     pex_register_group(&pex_group_board);
     pex_register_group(&pex_group_pio);

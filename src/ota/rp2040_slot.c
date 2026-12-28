@@ -299,6 +299,11 @@ static void reboot_quiesce(void) {
 #endif
 }
 
+const char *ota_slot_arch_str(int which) {
+    if (which < 0 || which > 1) return "";
+    return rp2040_slot_trailer_bootable(which) ? "rp2040" : "";
+}
+
 void ota_reboot(bool flash_update_other) {
     int me = ota_slot_active();
     launch_mark_requested();

@@ -140,7 +140,7 @@ def stubs_riscv(api, target):
 
 
 def stubs(api, target, model):
-    if target in ("c5", "c6"):
+    if target in ("c5", "c6", "h3"):
         if model != "reloc":
             raise SystemExit(f"{target} modules are model reloc only")
         return stubs_riscv(api, target)

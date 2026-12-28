@@ -21,7 +21,7 @@ const instances = new WeakMap();
 
 const loadGraphBundle = () => import('./graph-bundle.js');
 
-class LazyGraphWindow {
+export class LazyGraphWindow {
   constructor(el, store) {
     this.el = el;
     this.store = store;
@@ -70,6 +70,15 @@ class LazyGraphWindow {
       this._real = new mod.UsbMeterGraphWindow(this.el, this.store);
       if (this._visible) {
         this._real.onShow?.();
+        this._real.render?.();
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (!this._disposed && this._visible && this._real) {
+              this._real.onResize?.();
+              this._real.render?.();
+            }
+          });
+        }
       }
       return this._real;
     } catch (err) {
@@ -86,11 +95,12 @@ class LazyGraphWindow {
     this._visible = true;
     if (this._real) {
       this._real.onShow?.();
+      this._real.render?.();
       return;
     }
     const src = this.store.getSource?.();
     if (src?.kind === 'meter') {
-      this.store.acquireLease?.('graph', src.devId, !!this.store.graphPdVisible);
+      this.store.acquireLease?.('graph', src.devId, { wantPd: !!this.store.graphPdVisible });
     }
     this._ensureLoaded();
   }
@@ -106,6 +116,20 @@ class LazyGraphWindow {
 
   onResize() {
     this._real?.onResize?.();
+  }
+
+  render(t) {
+    this._real?.render?.(t);
+  }
+
+  openSettings() {
+    if (this._real) return this._real.openSettings?.();
+    this._ensureLoaded().then((r) => { if (this._visible) r?.openSettings?.(); });
+  }
+
+  openLimits() {
+    if (this._real) return this._real.openLimits?.();
+    this._ensureLoaded().then((r) => { if (this._visible) r?.openLimits?.(); });
   }
 
   dispose() {

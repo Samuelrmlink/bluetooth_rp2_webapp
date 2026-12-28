@@ -70,6 +70,15 @@ config BOARD_ESP32_C5
 
 endchoice
 
+config RP2350_RISCV
+    bool "Use RP2350 Hazard3 RISC-V cores (rp2350-riscv) instead of Cortex-M33"
+    depends on BOARD_PICO2_W || BOARD_PICO2 || BOARD_WAVESHARE_RP2350B_PLUS_W || BOARD_FRUIT_JAM
+    default n
+    help
+      Build BTGW for the RP2350's dual Hazard3 RV32IMAC+Zba/Zbb/Zbs/Zbkb
+      RISC-V cores instead of the Cortex-M33 ARM cores, with relocatable
+      PEX target 'h3'. Requires a riscv32-pico-elf toolchain.
+
 source "src/radio/Kconfig"
 
 if RADIO_CYW43

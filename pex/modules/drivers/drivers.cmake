@@ -97,13 +97,21 @@ pex_add_module(pinecil
     ${_drv_cflags}
     OUTPUT_DIR ${PEX_DRIVER_OUT})
 
+if("m33" IN_LIST PEX_DRIVER_TARGETS OR "h3" IN_LIST PEX_DRIVER_TARGETS)
+set(_ws2812_targets)
 if("m33" IN_LIST PEX_DRIVER_TARGETS)
+    list(APPEND _ws2812_targets m33)
+endif()
+if("h3" IN_LIST PEX_DRIVER_TARGETS)
+    list(APPEND _ws2812_targets h3)
+endif()
 pex_add_module(ws2812
     SOURCES ${_d}/ws2812_app.c
-    TARGETS m33
+    TARGETS ${_ws2812_targets}
     MODEL reloc
     KIND app
     VERSION 1.0.0
     DESCRIPTION "WS2812B strip"
+    ${_drv_cflags}
     OUTPUT_DIR ${PEX_DRIVER_OUT})
 endif()

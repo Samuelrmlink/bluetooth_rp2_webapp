@@ -182,8 +182,13 @@ bool ota_bought(void) { return bought; }
 
 static inline uint32_t primask(void) {
     uint32_t v;
+#ifdef __riscv
+    __asm volatile ("csrr %0, mstatus" : "=r" (v));
+    return (v & 8u) ? 0u : 1u;
+#else
     __asm volatile ("mrs %0, primask" : "=r" (v));
     return v;
+#endif
 }
 
 /* Shared 4 KB internal-SRAM work buffer used by rom_explicit_buy() and by
@@ -367,6 +372,38 @@ static void reboot_quiesce(void) {
 #endif
 }
 
+/* Read the PICOBIN IMAGE_TYPE CPU field of a slot (-1 if absent/unreadable). */
+static int ota_slot_cpu(int which) {
+    const uint8_t *b = ota_slot_bytes(which);
+    if (!b) return -1;
+    const uint32_t *w = (const uint32_t *)b;
+    for (size_t i = 0; i < 1024 - 4; i++) {
+        if (w[i] != PICOBIN_BLOCK_MARKER_START) continue;
+        size_t j = i + 1;
+        while (j < 1024 - 2) {
+            uint32_t h = w[j];
+            uint8_t type = h & 0x7f;
+            if ((h & 0xff) == 0xff) break;
+            uint32_t size = (h & 0x40) ? ((h >> 8) & 0xff) : ((h >> 8) & 0xffff);
+            if (size == 0) break;
+            if (type == (PICOBIN_BLOCK_ITEM_1BS_IMAGE_TYPE & 0x7f)) {
+                uint16_t img_type = (uint16_t)(h >> 16);
+                return (int)((img_type & PICOBIN_IMAGE_TYPE_EXE_CPU_BITS) >> PICOBIN_IMAGE_TYPE_EXE_CPU_LSB);
+            }
+            j += size;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+const char *ota_slot_arch_str(int which) {
+    int cpu = ota_slot_cpu(which);
+    if (cpu == PICOBIN_IMAGE_TYPE_EXE_CPU_RISCV) return "rp2350-riscv";
+    if (cpu == PICOBIN_IMAGE_TYPE_EXE_CPU_ARM) return "rp2350-arm";
+    return "";
+}
+
 void ota_reboot(bool flash_update_other) {
     int me = ota_slot_active();
     /* Before the reset, including the flash-update path. A plain reboot is a
@@ -374,9 +411,18 @@ void ota_reboot(bool flash_update_other) {
     launch_mark_requested();
     reboot_quiesce();
     if (flash_update_other && me >= 0) {
-        uint32_t base = XIP_BASE + slot[me ^ 1].start;
-        printf("ota: flash-update reboot into slot %c @%08lx\n", "AB"[me ^ 1], (unsigned long)base);
-        rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE, 500, base, 0);
+        int other = me ^ 1;
+        uint32_t base = XIP_BASE + slot[other].start;
+        uint32_t flags = REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE;
+        int cpu = ota_slot_cpu(other);
+        if (cpu == PICOBIN_IMAGE_TYPE_EXE_CPU_RISCV) {
+            flags |= REBOOT2_FLAG_REBOOT_TO_RISCV;
+        } else if (cpu == PICOBIN_IMAGE_TYPE_EXE_CPU_ARM) {
+            flags |= REBOOT2_FLAG_REBOOT_TO_ARM;
+        }
+        printf("ota: flash-update reboot into slot %c @%08lx (cpu=%d)\n",
+               "AB"[other], (unsigned long)base, cpu);
+        rom_reboot(flags, 500, base, 0);
     } else {
         printf("ota: reboot\n");
         watchdog_reboot(0, 0, 100);

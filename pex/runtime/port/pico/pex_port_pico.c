@@ -28,6 +28,12 @@ __attribute__((weak)) int pex_port_stack_bounds(uintptr_t *lo, uintptr_t *hi) {
     return 1;
 }
 
+#if defined(__riscv)
+/* Hazard3 RISC-V: slice preemption is not installed via Cortex-M EXC_RETURN;
+ * the hardware watchdog handles runaway calls cleanly. */
+void pex_port_slice_arm(uint32_t ms) { (void)ms; }
+void pex_port_slice_disarm(void) {}
+#else
 /* One hardware alarm, claimed on first use (the default pool owns alarm 3).
  * The handler is naked so it still sees the thread's exception frame: the
  * SDK alarm callback runs too late, after the C prologue has moved the stack.
@@ -102,3 +108,4 @@ void pex_port_slice_disarm(void) {
     pex_slice_note_disarmed();
     restore_interrupts(save);
 }
+#endif

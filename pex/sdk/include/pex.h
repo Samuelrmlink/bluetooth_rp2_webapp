@@ -39,6 +39,7 @@ extern "C" {
 #define PEX_TARGET_ARMV7EM_FP    0x0004u   /* m4f */
 #define PEX_TARGET_RV32IMAC_C5   0x0103u   /* c5: rv32imac_zicsr_zifencei, ilp32, ESP32-C5 */
 #define PEX_TARGET_RV32IMAC_C6   0x0104u   /* c6: same ISA and ABI as c5, ESP32-C6 */
+#define PEX_TARGET_RV32IMAC_H3   0x0105u   /* h3: Hazard3 rv32imac+zba/zbb/zbs/zbkb, ilp32, RP2350 */
 
 /* target_features */
 #define PEX_FEAT_FPU_SP   (1u << 0)

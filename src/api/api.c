@@ -432,8 +432,57 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
 #ifndef BTGW_VERSION_STR
 #define BTGW_VERSION_STR "dev"
 #endif
+#ifndef BTGW_ARCH_STR
+#if defined(__riscv)
+#define BTGW_ARCH_STR "rp2350-riscv"
+#elif defined(PICO_RP2350) && PICO_RP2350
+#define BTGW_ARCH_STR "rp2350-arm"
+#elif defined(PICO_RP2040) && PICO_RP2040
+#define BTGW_ARCH_STR "rp2040"
+#else
+#define BTGW_ARCH_STR "unknown"
+#endif
+#endif
+#ifndef BTGW_CPU_STR
+#if defined(__riscv)
+#define BTGW_CPU_STR "Hazard3 RV32IMAC"
+#elif defined(PICO_RP2350) && PICO_RP2350
+#define BTGW_CPU_STR "Cortex-M33"
+#elif defined(PICO_RP2040) && PICO_RP2040
+#define BTGW_CPU_STR "Cortex-M0+"
+#else
+#define BTGW_CPU_STR "unknown"
+#endif
+#endif
+#ifndef BTGW_PEX_ARCH_STR
+#define BTGW_PEX_ARCH_STR ""
+#endif
+#ifndef BTGW_BUILD_NUMBER
+#define BTGW_BUILD_NUMBER BTGW_VERSION_STR "-" BTGW_ARCH_STR
+#endif
+#ifndef BTGW_GIT_SHA_STR
+#define BTGW_GIT_SHA_STR ""
+#endif
+#ifndef BTGW_GIT_BRANCH_STR
+#define BTGW_GIT_BRANCH_STR ""
+#endif
+#ifndef BTGW_BUILD_DATE_STR
+#define BTGW_BUILD_DATE_STR __DATE__ " " __TIME__
+#endif
+#ifndef BTGW_COMPILER_STR
+#define BTGW_COMPILER_STR ""
+#endif
+#ifndef BTGW_SDK_STR
+#define BTGW_SDK_STR ""
+#endif
+#ifndef BTGW_BUILD_TYPE_STR
+#define BTGW_BUILD_TYPE_STR ""
+#endif
     snprintf(scratch, sizeof(scratch),
-             "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"version\":\"%s\",\"uptime_ms\":%lu,"
+             "{\"firmware\":\"bluetooth_rp2_webapp\",\"board\":\"%s\",\"arch\":\"%s\",\"version\":\"%s\","
+             "\"build_number\":\"%s\",\"build\":{\"number\":\"%s\",\"arch\":\"%s\",\"cpu\":\"%s\","
+             "\"pex_arch\":\"%s\",\"git\":\"%s\",\"branch\":\"%s\",\"date\":\"%s\","
+             "\"compiler\":\"%s\",\"sdk\":\"%s\",\"type\":\"%s\"},\"uptime_ms\":%lu,"
              "\"assets\":%d,\"watchdog_reboot\":%s,\"safe_mode\":%s,\"radio_wait_max_us\":%lu,"
              "\"radio_wait_max_at_ms\":%lu,\"radio_wait_max_asked_us\":%lu,"
              "\"radio_wait_usb_max_us\":%lu,\"radio_wait_total_ms\":%lu,"
@@ -461,7 +510,19 @@ static void op_sys_info(const char *params, api_reply_fn reply, void *ctx, long 
 #endif
              "}",
              PICO_BOARD,
+             BTGW_ARCH_STR,
              BTGW_VERSION_STR,
+             BTGW_BUILD_NUMBER,
+             BTGW_BUILD_NUMBER,
+             BTGW_ARCH_STR,
+             BTGW_CPU_STR,
+             BTGW_PEX_ARCH_STR,
+             BTGW_GIT_SHA_STR,
+             BTGW_GIT_BRANCH_STR,
+             BTGW_BUILD_DATE_STR,
+             BTGW_COMPILER_STR,
+             BTGW_SDK_STR,
+             BTGW_BUILD_TYPE_STR,
              (unsigned long)to_ms_since_boot(get_absolute_time()),
              has_assets,
              /* The previous boot's loop stopped running. Reported here

@@ -22,7 +22,7 @@
  *   - I2C0 (STEMMA QT): SDA=20, SCL=21
  */
 
-pico_board_cmake_set(PICO_PLATFORM, rp2350-arm-s)
+pico_board_cmake_set_default(PICO_PLATFORM, rp2350-arm-s)
 
 // For board detection
 #define ADAFRUIT_FRUIT_JAM

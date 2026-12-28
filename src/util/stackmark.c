@@ -8,7 +8,11 @@ extern uint32_t __StackTop;
 
 void stackmark_paint(void) {
     uint32_t sp;
+#ifdef __riscv
+    __asm volatile("mv %0, sp" : "=r"(sp));
+#else
     __asm volatile("mov %0, sp" : "=r"(sp));
+#endif
     for (volatile uint32_t *p = (volatile uint32_t *)PAINT_FROM; (uint32_t)p < sp - 64; p++) { *p = PAINT; }
 }
 

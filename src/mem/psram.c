@@ -254,7 +254,8 @@ static uint32_t s_m1_timing;
 static void __no_inline_not_in_flash_func(psram_apply_m1_timing)(uint32_t m1_timing) {
     uint32_t ints = save_and_disable_interrupts();
     qmi_hw->m[1].timing = m1_timing;
-    __asm volatile("dsb\nisb" ::: "memory");
+    __dsb();
+    __isb();
     restore_interrupts(ints);
 }
 
@@ -276,7 +277,7 @@ static bool psram_verify_uncached(uint32_t detected) {
                 p[i] = s;
             }
         }
-        __asm volatile("dsb" ::: "memory");
+        __dsb();
         /* Read back twice to catch intermittent single-bit RXDELAY edge errors. */
         for (int rd = 0; rd < 2; rd++) {
             for (int r = 0; r < 2; r++) {
@@ -299,7 +300,7 @@ static bool psram_verify_uncached(uint32_t detected) {
             p[i] = 0u;
         }
     }
-    __asm volatile("dsb" ::: "memory");
+    __dsb();
     return true;
 }
 

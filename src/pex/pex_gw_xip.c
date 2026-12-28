@@ -103,6 +103,25 @@ static int fl_erase(void *ctx, uint32_t off) {
 
 static int fl_prog(void *ctx, uint32_t off, const void *src, uint32_t n) {
     (void)ctx;
+    uintptr_t a = (uintptr_t)src;
+    /* flash_range_program() turns off QMI XIP (both flash CS0 and PSRAM CS1),
+     * so any source outside internal SRAM (e.g. PSRAM-backed PEX pool @0x11000000)
+     * must be bounced through an SRAM page buffer before entering flash_safe_execute. */
+    if (a < SRAM_BASE || a >= SRAM_END) {
+        const uint8_t *p = (const uint8_t *)src;
+        uint8_t page[256];
+        uint32_t done = 0;
+        while (done < n) {
+            uint32_t take = n - done;
+            if (take > sizeof page) { take = sizeof page; }
+            memcpy(page, p + done, take);
+            xjob_t j = { false, FS_PEX_OFF + off + done, page, take };
+            int rc = xjob(&j);
+            if (rc) { return rc; }
+            done += take;
+        }
+        return 0;
+    }
     xjob_t j = { false, FS_PEX_OFF + off, src, n };
     return xjob(&j);
 }
