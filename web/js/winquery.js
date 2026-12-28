@@ -7,6 +7,115 @@
 // older firmware images so every live board works immediately.
 
 const ID_RE = /^[A-Za-z0-9_-]{1,31}$/;
+const SLOW_TRANSPORT_RPC_TIMEOUT_MS = 15000;
+
+export function isSlowTransport(ws) {
+  return ws?.transport === 'ble' || ws?.transport === 'serial';
+}
+
+export function isBleSmpOnly(app) {
+  const ble = app?.bleLink || app?.ws?.ble || (app?.ws?.transport === 'ble' ? app?.ws?.link : null);
+  return !!(ble && ble.connected && !ble.hasNus);
+}
+
+function fmtHostVer(info) {
+  const rawVer = String(info?.version || '').trim();
+  if (rawVer) return ` (v${rawVer.replace(/^v/i, '')})`;
+  const rawFw = String(info?.firmware || '').trim();
+  return rawFw ? ` (${rawFw})` : '';
+}
+
+// Describe Step 1 host/transport connectivity status for progress screens and
+// diagnostics across WS/LAN, USB Serial, BLE NUS, BLE SMP-only, and hosted mode.
+export function describeTransportStatus(app) {
+  const ws = app?.ws;
+  const transport = ws?.transport || 'ws';
+  const ver = fmtHostVer(app?.sysInfo);
+
+  if (isBleSmpOnly(app)) {
+    return {
+      state: 'smp_only',
+      kind: 'warn',
+      label: 'Connected via BLE (SMP only — PEX RPC requires BLE NUS)',
+      note: 'BLE NUS service is unavailable on this link. Clear cached BLE device or connect over USB Serial / LAN to query and start PEX modules.',
+      canQueryPex: false,
+      transport: 'ble-smp',
+    };
+  }
+
+  if (ws?.connected) {
+    if (transport === 'serial') {
+      return {
+        state: 'connected',
+        kind: 'ok',
+        label: `Connected via USB Serial${ver}`,
+        note: '',
+        canQueryPex: true,
+        transport: 'serial',
+      };
+    }
+    if (transport === 'ble') {
+      return {
+        state: 'connected',
+        kind: 'ok',
+        label: `Connected via BLE NUS${ver}`,
+        note: '',
+        canQueryPex: true,
+        transport: 'ble',
+      };
+    }
+    return {
+      state: 'connected',
+      kind: 'ok',
+      label: `Connected${ver}`,
+      note: '',
+      canQueryPex: true,
+      transport: 'ws',
+    };
+  }
+
+  if (app?._serialStage === 'connecting') {
+    return {
+      state: 'connecting',
+      kind: 'wait',
+      label: 'Opening USB Serial…',
+      note: '',
+      canQueryPex: false,
+      transport: 'serial',
+    };
+  }
+
+  if (app?._bleStage === 'connecting' || app?._bleStage === 'gatt') {
+    return {
+      state: 'connecting',
+      kind: 'wait',
+      label: app._bleStage === 'gatt' ? 'Updating BLE GATT cache…' : 'Negotiating BLE…',
+      note: '',
+      canQueryPex: false,
+      transport: 'ble',
+    };
+  }
+
+  if (app?.hostedMode) {
+    return {
+      state: 'disconnected',
+      kind: 'warn',
+      label: 'Not connected — select Host, USB Serial, or BLE',
+      note: 'Select a BTGW Host, USB Serial port, or BLE device from the toolbar to connect.',
+      canQueryPex: false,
+      transport: 'none',
+    };
+  }
+
+  return {
+    state: 'connecting',
+    kind: 'wait',
+    label: 'Connecting to host…',
+    note: '',
+    canQueryPex: false,
+    transport: 'ws',
+  };
+}
 
 // Generate candidate PEX module names for a window id: exact match, underscore
 // prefixes longest-to-shortest, and final suffix (matches src/pex/pex_ui_tab.c).
@@ -80,16 +189,37 @@ function normalizeRpcWindow(w, board) {
 }
 
 // Fallback synthesis when a board's firmware does not yet implement `ui.query`.
-async function fallbackQueryBoard(call, { board = 'local', id = '', module = '' } = {}) {
+async function fallbackQueryBoard(call, {
+  board = 'local',
+  id = '',
+  module = '',
+  timeoutMs = null,
+  sequential = false,
+} = {}) {
   const safeCall = async (op, params) => {
-    try { return await call(op, params); } catch { return null; }
+    try {
+      return await (timeoutMs != null ? call(op, params, timeoutMs) : call(op, params));
+    } catch {
+      return null;
+    }
   };
-  const [uiListRes, pexListRes, pexInstRes, fsUiRes] = await Promise.all([
-    safeCall('ui.list', {}),
-    safeCall('pex.list', {}),
-    safeCall('pex.installed', {}),
-    safeCall('fs.list', { path: 'js/pexui' }),
-  ]);
+  let uiListRes;
+  let pexListRes;
+  let pexInstRes;
+  let fsUiRes;
+  if (sequential) {
+    uiListRes = await safeCall('ui.list', {});
+    pexListRes = await safeCall('pex.list', {});
+    pexInstRes = await safeCall('pex.installed', {});
+    fsUiRes = await safeCall('fs.list', { path: 'js/pexui' });
+  } else {
+    [uiListRes, pexListRes, pexInstRes, fsUiRes] = await Promise.all([
+      safeCall('ui.list', {}),
+      safeCall('pex.list', {}),
+      safeCall('pex.installed', {}),
+      safeCall('fs.list', { path: 'js/pexui' }),
+    ]);
+  }
 
   const loadedStates = new Map();
   for (const m of pexListRes?.modules || []) {
@@ -184,12 +314,18 @@ async function fallbackQueryBoard(call, { board = 'local', id = '', module = '' 
 }
 
 // Query a single board (local or peer) via `ui.query` with automatic fallback.
-export async function queryBoardWindows(call, { board = 'local', id = '', module = '' } = {}) {
+export async function queryBoardWindows(call, {
+  board = 'local',
+  id = '',
+  module = '',
+  timeoutMs = null,
+  sequential = false,
+} = {}) {
   const params = {};
   if (id) params.id = id;
   if (module) params.module = module;
   try {
-    const res = await call('ui.query', params);
+    const res = await (timeoutMs != null ? call('ui.query', params, timeoutMs) : call('ui.query', params));
     if (res && Array.isArray(res.windows)) {
       return res.windows.map((w) => normalizeRpcWindow(w, board)).filter(Boolean);
     }
@@ -198,7 +334,7 @@ export async function queryBoardWindows(call, { board = 'local', id = '', module
       // If the connection itself failed, fall through to fallback only if transient isn't fatal.
     }
   }
-  return fallbackQueryBoard(call, { board, id, module });
+  return fallbackQueryBoard(call, { board, id, module, timeoutMs, sequential });
 }
 
 function getPeerMap(app) {
@@ -222,16 +358,25 @@ export async function queryAllWindows(app, {
   id = '',
   board = '',
   module = '',
-  includePeers = true,
+  includePeers = undefined,
   includeStopped = true,
   includeBuiltin = true,
+  timeoutMs = null,
 } = {}) {
   const parsedId = id ? splitScopedWindowId(id) : { baseId: '', board: '' };
   const wantBoard = board || (id && parsedId.board !== 'local' ? parsedId.board : '');
   const wantBaseId = id ? parsedId.baseId : '';
+  const slow = isSlowTransport(app?.ws);
+  const peerMapAll = getPeerMap(app);
+  const effIncludePeers = includePeers === undefined
+    ? (slow ? !!(peerMapAll && peerMapAll.size > 0) : true)
+    : !!includePeers;
+  const rpcTimeout = timeoutMs != null ? timeoutMs : (slow ? SLOW_TRANSPORT_RPC_TIMEOUT_MS : null);
 
   const results = new Map(); // scopedId -> record
   const boardsQueried = [];
+  let transportError = '';
+  let transportMessage = '';
 
   // 1. Seed from currently registered webapp windows (if requested).
   if (includeBuiltin && app?.windows instanceof Map) {
@@ -284,17 +429,39 @@ export async function queryAllWindows(app, {
     }
   };
 
-  if ((!wantBoard || wantBoard === 'local') && app?.ws?.connected) {
-    boardsQueried.push('local');
-    const list = await queryBoardWindows(
-      (op, p) => app.ws.call(op, p),
-      { board: 'local', id: wantBaseId, module },
-    );
-    mergeList(list);
+  if (!wantBoard || wantBoard === 'local') {
+    if (isBleSmpOnly(app)) {
+      transportError = 'ble_smp_only';
+      transportMessage = 'Connected via BLE (SMP only — PEX RPC requires BLE NUS)';
+      if (wantBaseId && !results.has(wantBaseId)) {
+        results.set(wantBaseId, {
+          id: wantBaseId,
+          baseId: wantBaseId,
+          board: 'local',
+          title: wantBaseId,
+          entry: `js/pexui/${wantBaseId}/index.js`,
+          module: module || '',
+          category: inferCategoryForPexUi(wantBaseId, module || ''),
+          kind: 'pexui',
+          registered: false,
+          uiPresent: false,
+          backend: 'unavailable',
+          canStart: false,
+          reason: transportMessage,
+        });
+      }
+    } else if (app?.ws?.connected) {
+      boardsQueried.push('local');
+      const list = await queryBoardWindows(
+        (op, p, ms) => (ms != null ? app.ws.call(op, p, undefined, ms) : app.ws.call(op, p)),
+        { board: 'local', id: wantBaseId, module, timeoutMs: rpcTimeout, sequential: slow },
+      );
+      mergeList(list);
+    }
   }
 
   // 3. Query LAN-discovered peer boards sequentially (respecting 2-socket boards).
-  const peerMap = includePeers ? getPeerMap(app) : null;
+  const peerMap = effIncludePeers ? peerMapAll : null;
   if (peerMap) {
     for (const [peerName, row] of peerMap) {
       if (wantBoard && peerName !== wantBoard) continue;
@@ -303,11 +470,11 @@ export async function queryAllWindows(app, {
       const borrowed = sess.held === 0;
       if (borrowed) sess.acquire?.();
       try {
-        await waitWsOpen(sess.ws, 4000);
+        await waitWsOpen(sess.ws, slow ? 8000 : 4000);
         boardsQueried.push(peerName);
         const list = await queryBoardWindows(
-          (op, p) => sess.ws.call(op, p),
-          { board: peerName, id: wantBaseId, module },
+          (op, p, ms) => (ms != null ? sess.ws.call(op, p, undefined, ms) : sess.ws.call(op, p)),
+          { board: peerName, id: wantBaseId, module, timeoutMs: rpcTimeout, sequential: slow },
         );
         mergeList(list);
       } catch {
@@ -325,7 +492,11 @@ export async function queryAllWindows(app, {
   if (!includeStopped) {
     windows = windows.filter((w) => w.registered || w.backend === 'running' || w.backend === 'builtin');
   }
-  return { windows, boardsQueried };
+  return {
+    windows,
+    boardsQueried,
+    ...(transportError ? { transportError, transportMessage } : {}),
+  };
 }
 
 // Start (and load if needed) the PEX backend module for a window on its local
@@ -352,6 +523,26 @@ export async function startWindowBackend(app, target, { board = '' } = {}) {
 
   const targetBoard = board || rec.board || 'local';
   const mod = rec.module || '';
+  if (targetBoard === 'local' && isBleSmpOnly(app)) {
+    return {
+      ok: false,
+      error: 'ble_smp_only',
+      message: 'Connected via BLE (SMP only — PEX RPC requires BLE NUS)',
+      board: targetBoard,
+      module: mod,
+      id: rec.id,
+    };
+  }
+  if (rec.backend === 'unavailable') {
+    return {
+      ok: false,
+      error: 'unavailable',
+      message: rec.reason || 'PEX backend unavailable on current transport',
+      board: targetBoard,
+      module: mod,
+      id: rec.id,
+    };
+  }
   if (rec.backend === 'running') {
     if (targetBoard === 'local') await app?.pexUi?.sync?.();
     else await getPeerMap(app)?.get(targetBoard)?.session?.uiHost?.sync?.();
@@ -360,7 +551,8 @@ export async function startWindowBackend(app, target, { board = '' } = {}) {
   if (!mod || rec.backend === 'missing' || !rec.canStart) {
     // Check if another LAN board has this window's backend available.
     let availableOn = [];
-    if (rec.baseId) {
+    const peerMap = getPeerMap(app);
+    if (rec.baseId && peerMap && peerMap.size > 0) {
       const other = await queryAllWindows(app, {
         id: rec.baseId,
         includePeers: true,
@@ -368,7 +560,7 @@ export async function startWindowBackend(app, target, { board = '' } = {}) {
         includeBuiltin: false,
       });
       availableOn = other.windows
-        .filter((w) => w.board !== targetBoard && w.backend !== 'missing')
+        .filter((w) => w.board !== targetBoard && w.backend !== 'missing' && w.backend !== 'unavailable')
         .map((w) => ({ board: w.board, module: w.module, backend: w.backend, id: w.id }));
     }
     return { ok: false, error: 'backend_missing', board: targetBoard, module: mod, id: rec.id, availableOn };
@@ -387,12 +579,14 @@ export async function startWindowBackend(app, target, { board = '' } = {}) {
     uiHost = sess.uiHost;
   }
 
+  const slow = isSlowTransport(ws);
+  const rpcTimeout = slow ? SLOW_TRANSPORT_RPC_TIMEOUT_MS : undefined;
   try {
-    await waitWsOpen(ws, 4000);
+    await waitWsOpen(ws, slow ? 8000 : 4000);
     if (rec.backend === 'installed') {
-      await ws.call('pex.load', { name: mod });
+      await ws.call('pex.load', { name: mod }, undefined, rpcTimeout);
     }
-    await ws.call('pex.start', { name: mod });
+    await ws.call('pex.start', { name: mod }, undefined, rpcTimeout);
     if (uiHost?.sync) {
       try { await uiHost.sync(); } catch {}
     }
@@ -409,4 +603,256 @@ export async function startWindowBackend(app, target, { board = '' } = {}) {
   } finally {
     if (borrowed) sess?.release?.();
   }
+}
+
+// Mount the two-step Host/Transport + PEX Backend Progress Screen inside a
+// missing-tile placeholder (`app._wireMissingTile`). Works identically across
+// WS/LAN, USB Serial, BLE NUS, BLE SMP-only, and disconnected hosted mode.
+export function wireMissingTileProgress(app, paneId, ph) {
+  if (!paneId || !ph || ph.querySelector?.('.backend-progress')) return;
+  const { board: targetBoard } = splitScopedWindowId(paneId);
+  const boardLabel = targetBoard === 'local' ? 'BTGW host (Local)' : `BTGW peer (${targetBoard})`;
+
+  const card = document.createElement('div');
+  card.className = 'backend-progress';
+
+  const makeStep = (label) => {
+    const row = document.createElement('div');
+    row.className = 'bp-step';
+    const dot = document.createElement('span');
+    dot.className = 'bp-dot bp-wait';
+    const name = document.createElement('span');
+    name.className = 'bp-name';
+    name.textContent = label;
+    const state = document.createElement('span');
+    state.className = 'bp-state';
+    row.append(dot, name, state);
+    return {
+      row,
+      set(kind, text) {
+        dot.className = `bp-dot bp-${kind}`;
+        state.textContent = text;
+      },
+    };
+  };
+
+  const hostStep = makeStep(boardLabel);
+  const modStep = makeStep('PEX backend');
+
+  const actions = document.createElement('div');
+  actions.className = 'pane-missing-actions';
+  const note = document.createElement('span');
+  note.className = 'pane-missing-note dim';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'dropdown-toggle';
+  btn.textContent = 'Check status';
+  actions.append(btn, note);
+
+  card.append(hostStep.row, modStep.row, actions);
+  ph.appendChild(card);
+
+  let probedRec = null;
+  let running = false;
+  let rerunQueued = false;
+
+  const queryFn = typeof app?.queryWindows === 'function'
+    ? (opts) => app.queryWindows(opts)
+    : (opts) => queryAllWindows(app, opts);
+  const startFn = typeof app?.startWindowBackend === 'function'
+    ? (rec) => app.startWindowBackend(rec)
+    : (rec) => startWindowBackend(app, rec);
+
+  const runCheck = async () => {
+    if (!ph.isConnected) return;
+    if (running) {
+      rerunQueued = true;
+      return;
+    }
+    running = true;
+    rerunQueued = false;
+    btn.disabled = true;
+    note.textContent = '';
+
+    // Step 1: Check BTGW board / host / transport connectivity
+    const st = describeTransportStatus(app);
+    if (!st.canQueryPex) {
+      probedRec = null;
+      hostStep.set(st.kind, st.label);
+      if (st.state === 'smp_only') {
+        modStep.set('err', 'Unavailable (BLE SMP only)');
+        note.textContent = st.note;
+        btn.textContent = 'Re-check';
+      } else if (st.state === 'disconnected') {
+        modStep.set('wait', 'Waiting for connection…');
+        note.textContent = st.note;
+        btn.textContent = 'Check status';
+      } else {
+        modStep.set('wait', 'Waiting for host…');
+        note.textContent = st.note;
+        btn.textContent = 'Retry';
+      }
+      btn.removeAttribute('aria-pressed');
+      btn.disabled = false;
+      running = false;
+      if (rerunQueued && ph.isConnected) queueMicrotask(() => runCheck());
+      return;
+    }
+
+    if (targetBoard === 'local') {
+      hostStep.set(st.kind, st.label);
+    } else {
+      const peerRow = getPeerMap(app)?.get(targetBoard);
+      if (!peerRow) {
+        if (!app?.peerHost && !app?.peers) {
+          hostStep.set('wait', 'Loading LAN peer discovery…');
+          modStep.set('wait', 'Waiting for peer…');
+          note.textContent = `Waiting for LAN peer subsystem to discover "${targetBoard}"…`;
+        } else {
+          hostStep.set('err', 'Not discovered on LAN');
+          modStep.set('wait', 'Waiting for peer…');
+          note.textContent = `Board "${targetBoard}" has not announced via mDNS yet.`;
+        }
+        btn.textContent = 'Re-check';
+        btn.removeAttribute('aria-pressed');
+        btn.disabled = false;
+        running = false;
+        if (rerunQueued && ph.isConnected) queueMicrotask(() => runCheck());
+        return;
+      }
+      hostStep.set('ok', `Available on LAN${fmtHostVer(peerRow.info)}`);
+    }
+
+    // Step 2: Query PEX module backend status (works over WS, Serial, and BLE NUS)
+    modStep.set('wait', 'Probing PEX module…');
+    try {
+      const res = await queryFn({
+        id: paneId,
+        includePeers: targetBoard !== 'local',
+        includeStopped: true,
+        includeBuiltin: false,
+      });
+      if (!ph.isConnected) return;
+      const rec = res?.windows?.find((w) => w.id === paneId) || res?.windows?.[0] || null;
+      probedRec = rec;
+      if (res?.transportError === 'ble_smp_only' || rec?.backend === 'unavailable') {
+        modStep.set('err', 'Unavailable (BLE SMP only)');
+        note.textContent = rec?.reason || res?.transportMessage || 'PEX RPC requires BLE NUS.';
+        btn.textContent = 'Re-check';
+        btn.removeAttribute('aria-pressed');
+      } else if (!rec) {
+        modStep.set('err', 'Not found');
+        note.textContent = 'No matching PEX module or UI found on this board.';
+        btn.textContent = 'Re-check';
+        btn.removeAttribute('aria-pressed');
+      } else if (rec.backend === 'running') {
+        modStep.set('ok', `${rec.module || rec.baseId} running`);
+        note.textContent = rec.registered
+          ? 'Window registered — attaching…'
+          : 'Module is running; waiting for attached device or UI registration.';
+        btn.textContent = 'Re-check';
+        btn.removeAttribute('aria-pressed');
+      } else if (rec.canStart) {
+        modStep.set('warn', `${rec.module} ${rec.backend} (stopped)`);
+        note.textContent = `PEX module "${rec.module}" is ${rec.backend} on ${rec.board} but not running.`;
+        btn.textContent = `Start ${rec.module}`;
+        btn.setAttribute('aria-pressed', 'true');
+      } else {
+        let others = [];
+        const peerMap = getPeerMap(app);
+        if (peerMap && peerMap.size > 0) {
+          const elsewhere = await queryFn({
+            id: rec.baseId,
+            includePeers: true,
+            includeStopped: true,
+            includeBuiltin: false,
+          });
+          if (!ph.isConnected) return;
+          others = (elsewhere?.windows || [])
+            .filter((w) => w.board !== rec.board && w.backend !== 'missing' && w.backend !== 'unavailable')
+            .map((w) => `${w.board} (${w.backend})`);
+        }
+        modStep.set('err', `${rec.module || rec.baseId} not installed`);
+        note.textContent = others.length
+          ? `Not installed on ${rec.board}; available on ${others.join(', ')}.`
+          : `PEX module "${rec.module || rec.baseId}" is not installed on ${rec.board}.`;
+        btn.textContent = 'Re-check';
+        btn.removeAttribute('aria-pressed');
+      }
+    } catch (e) {
+      modStep.set('err', 'Probe failed');
+      note.textContent = e?.message || String(e);
+      btn.textContent = 'Retry';
+    } finally {
+      btn.disabled = false;
+      running = false;
+      if (rerunQueued && ph.isConnected) queueMicrotask(() => runCheck());
+    }
+  };
+
+  btn.addEventListener('click', async () => {
+    if (probedRec?.canStart) {
+      btn.disabled = true;
+      modStep.set('wait', `Starting ${probedRec.module}…`);
+      note.textContent = `Loading and starting "${probedRec.module}" on ${probedRec.board}…`;
+      const r = await startFn(probedRec);
+      if (r.ok) {
+        modStep.set('ok', `${probedRec.module} started`);
+        note.textContent = 'Syncing window UI…';
+        probedRec = null;
+        setTimeout(() => { if (ph.isConnected) runCheck(); }, 1200);
+      } else {
+        modStep.set('err', 'Start failed');
+        note.textContent = r.message || r.error || 'Could not start module.';
+        btn.disabled = false;
+      }
+      return;
+    }
+    await runCheck();
+  });
+
+  // Register for sys.info, transport (_open/_close), & peer updates so host
+  // transport/version and late-discovered LAN peers refresh immediately while
+  // this placeholder is mounted.
+  if (!app._missingTileChecks) app._missingTileChecks = new Set();
+  const offs = [];
+  const cleanup = () => {
+    app._missingTileChecks?.delete(checkIfConnected);
+    while (offs.length) {
+      const off = offs.pop();
+      try { off?.(); } catch {}
+    }
+  };
+  const checkIfConnected = () => {
+    if (!ph.isConnected) {
+      cleanup();
+      return;
+    }
+    runCheck();
+  };
+  app._missingTileChecks.add(checkIfConnected);
+
+  // Auto-run once on mount and whenever transport connects/disconnects.
+  queueMicrotask(() => checkIfConnected());
+  if (app?.ws?.on) {
+    offs.push(app.ws.on('_open', () => checkIfConnected()));
+    offs.push(app.ws.on('_close', () => checkIfConnected()));
+  }
+  if (targetBoard !== 'local') {
+    app?.featuresReady?.then(() => {
+      if (ph.isConnected && !getPeerMap(app)?.get(targetBoard)) {
+        // Give initial mdns.peers RPC a moment to settle after peers feature loads.
+        setTimeout(() => checkIfConnected(), 1200);
+      } else {
+        checkIfConnected();
+      }
+    });
+    if (app?.ws?.on) {
+      offs.push(app.ws.on('mdns.peer', () => {
+        if (!ph.isConnected) { cleanup(); return; }
+        setTimeout(() => checkIfConnected(), 250);
+      }));
+    }
+  }
+  return { runCheck, cleanup };
 }

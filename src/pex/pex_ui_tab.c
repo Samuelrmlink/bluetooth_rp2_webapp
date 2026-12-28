@@ -5,7 +5,6 @@
 #include "pex/pex_ui_tab.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "api/json_escape.h"
@@ -438,35 +437,23 @@ int pex_ui_tab_module_candidates(const char *id, char out[][24], int max) {
 #define UI_QUERY_MAX 24
 
 typedef struct {
-    char id[UI_ID_N];
-    char title[UI_TITLE_N];
-    char entry[UI_ENTRY_N];
-    char module[UI_MOD_N];
-    uint8_t registered;
-} query_item_t;
-
-typedef struct {
-    query_item_t items[UI_QUERY_MAX];
+    char ids[UI_QUERY_MAX][UI_ID_N];
     int count;
-} query_list_t;
+} query_ids_t;
 
-static int query_find(const query_list_t *ql, const char *id) {
+static int query_id_find(const query_ids_t *ql, const char *id) {
     for (int i = 0; i < ql->count; i++) {
-        if (strcmp(ql->items[i].id, id) == 0) { return i; }
+        if (strcmp(ql->ids[i], id) == 0) { return i; }
     }
     return -1;
 }
 
 static void on_fs_ui_dir(const char *id, void *cb_ctx) {
-    query_list_t *ql = (query_list_t *)cb_ctx;
+    query_ids_t *ql = (query_ids_t *)cb_ctx;
     if (!ql || !id || !ident(id, 1, UI_ID_N - 1)) { return; }
-    if (query_find(ql, id) >= 0) { return; }
+    if (query_id_find(ql, id) >= 0) { return; }
     if (ql->count >= UI_QUERY_MAX) { return; }
-    query_item_t *it = &ql->items[ql->count++];
-    memset(it, 0, sizeof *it);
-    snprintf(it->id, sizeof it->id, "%s", id);
-    snprintf(it->title, sizeof it->title, "%s", id);
-    snprintf(it->entry, sizeof it->entry, "js/pexui/%s/index.js", id);
+    snprintf(ql->ids[ql->count++], UI_ID_N, "%s", id);
 }
 
 int pex_ui_tab_query_json(const char *params, const pex_ui_probe_t *probe,
@@ -479,75 +466,76 @@ int pex_ui_tab_query_json(const char *params, const pex_ui_probe_t *probe,
         (void)json_str_field(params, "module", filter_mod, sizeof filter_mod);
     }
 
-    query_list_t *ql = (query_list_t *)calloc(1, sizeof *ql);
-    if (!ql) { return -1; }
-    int ret = -1;
+    /* Compact ID-only table (768 B on stack, 0 B heap): safe on both Fruit Jam's
+     * 2 KiB newlib heap and ESP32-C6's tight httpd task stack. */
+    query_ids_t ql;
+    ql.count = 0;
 
     /* 1. Registered live rows first (they carry authoritative title/module/entry). */
-    for (int i = 0; i < UI_SLOTS && ql->count < UI_QUERY_MAX; i++) {
+    for (int i = 0; i < UI_SLOTS && ql.count < UI_QUERY_MAX; i++) {
         if (!s_row[i].used) { continue; }
-        query_item_t *it = &ql->items[ql->count++];
-        memset(it, 0, sizeof *it);
-        snprintf(it->id, sizeof it->id, "%s", s_row[i].id);
-        snprintf(it->title, sizeof it->title, "%s", s_row[i].title);
-        snprintf(it->entry, sizeof it->entry, "%s", s_row[i].entry);
-        snprintf(it->module, sizeof it->module, "%s", s_row[i].module);
-        it->registered = 1;
+        snprintf(ql.ids[ql.count++], UI_ID_N, "%s", s_row[i].id);
     }
 
     /* 2. Filesystem-discovered js/pexui/<id> directories (even when backend stopped/missing). */
     if (probe && probe->list_ui_dirs) {
-        probe->list_ui_dirs(on_fs_ui_dir, ql, probe->ctx);
+        probe->list_ui_dirs(on_fs_ui_dir, &ql, probe->ctx);
     }
 
     /* 3. If caller queried a specific id not found yet, include a probe record for it. */
-    if (filter_id[0] && ident(filter_id, 1, UI_ID_N - 1) && query_find(ql, filter_id) < 0 &&
-        ql->count < UI_QUERY_MAX) {
-        query_item_t *it = &ql->items[ql->count++];
-        memset(it, 0, sizeof *it);
-        snprintf(it->id, sizeof it->id, "%s", filter_id);
-        snprintf(it->title, sizeof it->title, "%s", filter_id);
-        snprintf(it->entry, sizeof it->entry, "js/pexui/%s/index.js", filter_id);
+    if (filter_id[0] && ident(filter_id, 1, UI_ID_N - 1) && query_id_find(&ql, filter_id) < 0 &&
+        ql.count < UI_QUERY_MAX) {
+        snprintf(ql.ids[ql.count++], UI_ID_N, "%s", filter_id);
     }
 
     size_t n = 0;
     int wr = snprintf(dst, cap, "{\"windows\":[");
-    if (wr < 0 || (size_t)wr >= cap) { goto out; }
+    if (wr < 0 || (size_t)wr >= cap) { return -1; }
     n = (size_t)wr;
     int first = 1;
 
-    for (int i = 0; i < ql->count; i++) {
-        query_item_t *it = &ql->items[i];
-        if (filter_id[0] && strcmp(it->id, filter_id) != 0) { continue; }
+    for (int i = 0; i < ql.count; i++) {
+        const char *id = ql.ids[i];
+        if (filter_id[0] && strcmp(id, filter_id) != 0) { continue; }
+
+        row_t *row = find(id);
+        int registered = row ? 1 : 0;
+        const char *title = registered ? row->title : id;
+        const char *reg_mod = registered ? row->module : "";
+        char entry_buf[UI_ENTRY_N];
+        const char *entry = registered ? row->entry : entry_buf;
+        if (!registered) {
+            snprintf(entry_buf, sizeof entry_buf, "js/pexui/%s/index.js", id);
+        }
 
         int present = 0;
         if (probe && probe->ui_entry_exists) {
-            present = probe->ui_entry_exists(it->id, probe->ctx) ? 1 : 0;
+            present = probe->ui_entry_exists(id, probe->ctx) ? 1 : 0;
         }
-        if (!it->registered && !present && !filter_id[0]) { continue; }
+        if (!registered && !present && !filter_id[0]) { continue; }
 
         char resolved[UI_MOD_N] = { 0 };
         const char *backend = "missing";
         if (probe && probe->probe_module) {
-            if (it->module[0]) {
-                backend = probe->probe_module(it->module, 0, resolved, sizeof resolved, probe->ctx);
+            if (reg_mod[0]) {
+                backend = probe->probe_module(reg_mod, 0, resolved, sizeof resolved, probe->ctx);
             } else {
-                backend = probe->probe_module(it->id, 1, resolved, sizeof resolved, probe->ctx);
+                backend = probe->probe_module(id, 1, resolved, sizeof resolved, probe->ctx);
             }
             if (!backend || !backend[0]) { backend = "missing"; }
-        } else if (it->registered) {
+        } else if (registered) {
             backend = "running";
         }
 
-        const char *mod = it->module[0] ? it->module : resolved;
+        const char *mod = reg_mod[0] ? reg_mod : resolved;
         if (filter_mod[0] && (!mod[0] || strcmp(mod, filter_mod) != 0)) { continue; }
 
         int can_start = (strcmp(backend, "installed") == 0 || strcmp(backend, "loaded") == 0) && mod[0];
 
         char eid[80], etitle[160], eentry[160], emod[64];
-        api_json_escape(eid, sizeof eid, it->id);
-        api_json_escape(etitle, sizeof etitle, it->title);
-        api_json_escape(eentry, sizeof eentry, it->entry);
+        api_json_escape(eid, sizeof eid, id);
+        api_json_escape(etitle, sizeof etitle, title);
+        api_json_escape(eentry, sizeof eentry, entry);
         api_json_escape(emod, sizeof emod, mod);
 
         wr = snprintf(dst + n, cap - n,
@@ -555,19 +543,16 @@ int pex_ui_tab_query_json(const char *params, const pex_ui_probe_t *probe,
                       "\"registered\":%s,\"ui_present\":%s,\"backend\":\"%s\",\"can_start\":%s}",
                       first ? "" : ",",
                       eid, etitle, eentry, emod,
-                      it->registered ? "true" : "false",
+                      registered ? "true" : "false",
                       present ? "true" : "false",
                       backend,
                       can_start ? "true" : "false");
-        if (wr < 0 || (size_t)wr >= cap - n) { goto out; }
+        if (wr < 0 || (size_t)wr >= cap - n) { return -1; }
         n += (size_t)wr;
         first = 0;
     }
 
     wr = snprintf(dst + n, cap - n, "]}");
-    if (wr < 0 || (size_t)wr >= cap - n) { goto out; }
-    ret = 0;
-out:
-    free(ql);
-    return ret;
+    if (wr < 0 || (size_t)wr >= cap - n) { return -1; }
+    return 0;
 }

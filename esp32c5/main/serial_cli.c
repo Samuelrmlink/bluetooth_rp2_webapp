@@ -29,7 +29,7 @@
 #include "smp_udp.h"
 #include "wifi_sta.h"
 
-#define LINE_BUF_SZ 2560u
+#define LINE_BUF_SZ 4096u
 #define USB_RX_BUF  1536
 #define USB_TX_BUF  1024
 
@@ -175,13 +175,14 @@ bool serial_cli_port_rpc_active(int port_id) {
 void serial_cli_emit_event_port(int port_id, const char *line, size_t len) {
     if (!line || !len || !s_tx_mu || xPortInIsrContext()) return;
     if (port_id == 0) {
-        if (!s_usb.ready || s_usb.mode != SERIAL_MODE_RPC || !usb_serial_jtag_is_connected() || len >= (size_t)USB_TX_BUF)
+        if (!s_usb.ready || s_usb.mode != SERIAL_MODE_RPC || !usb_serial_jtag_is_connected() || len >= LINE_BUF_SZ)
             return;
         if (xSemaphoreTake(s_tx_mu, 0) != pdTRUE) return;
         if (s_usb.ready && s_usb.mode == SERIAL_MODE_RPC && usb_serial_jtag_is_connected()) {
-            if (usb_serial_jtag_write_bytes(line, len, 0) > 0) {
+            uint32_t tmo = len < (size_t)USB_TX_BUF ? 0u : 15u;
+            if (port_write_locked(&s_usb, (const uint8_t *)line, len, tmo) == 0) {
                 static const uint8_t nl = '\n';
-                usb_serial_jtag_write_bytes(&nl, 1, 0);
+                port_write_locked(&s_usb, &nl, 1, tmo);
             }
         }
         xSemaphoreGive(s_tx_mu);
@@ -334,7 +335,7 @@ static void process_line(serial_port_t *p) {
         int rn = http_api_dispatch_serial(port_id, p->line, p->line, LINE_BUF_SZ);
         if (rn > 0 && (size_t)rn < LINE_BUF_SZ) {
             p->line[rn++] = '\n';
-            port_write_tx(p, (const uint8_t *)p->line, (size_t)rn, 10);
+            port_write_tx(p, (const uint8_t *)p->line, (size_t)rn, 50);
         }
         return;
     }

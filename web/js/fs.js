@@ -46,6 +46,10 @@ export function isBleFs() {
   return !!activeBackend;
 }
 
+export function isWsFs() {
+  return activeBackend?.transport === 'ws';
+}
+
 export function fsTransport() {
   if (!activeBackend) return 'http';
   return activeBackend.transport || 'ble';
@@ -202,14 +206,14 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
         return mapWsFsErr(e);
       }
     },
-    async readFileStream(path, { signal, onProgress, raw = false } = {}) {
+    async readFileStream(path, { signal, onProgress, raw = false, pacer = null } = {}) {
       const clean = cleanRel(path);
       const fb = getFallback();
       if (unsupported.has('fs.read') && fb) return fb.readFileStream(path, { signal, onProgress, raw });
       const prog = onProgress ? ({ got, total }) => onProgress({ got, total, raw: got }) : undefined;
       let fetchedPath = clean;
       let gzTried = false;
-      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: FILE_RAW });
+      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: FILE_RAW, pacer });
       if (!r.ok && r.aborted) return { ok: false, aborted: true, error: 'aborted' };
       if (!r.ok && isWsUnknownOp(r)) {
         unsupported.add('fs.read');
@@ -220,7 +224,7 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       if (!r.ok && !raw && !isGz(clean) && isWsNotFound(r)) {
         gzTried = true;
         fetchedPath = `${clean}.gz`;
-        const r2 = await readChunks(callWs, fetchedPath, { signal, onProgress: prog, raw: FILE_RAW });
+        const r2 = await readChunks(callWs, fetchedPath, { signal, onProgress: prog, raw: FILE_RAW, pacer });
         if (!r2.ok && r2.aborted) return { ok: false, aborted: true, error: 'aborted' };
         if (r2.ok) r = r2;
       }
@@ -247,13 +251,13 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
         decompressed,
       };
     },
-    async readText(path) {
-      const r = await backend.readFileStream(path);
+    async readText(path, opts) {
+      const r = await backend.readFileStream(path, opts);
       if (!r.ok) return r;
       return { ok: true, text: new TextDecoder().decode(r.bytes) };
     },
-    async readBlob(path) {
-      const r = await backend.readFileStream(path);
+    async readBlob(path, opts) {
+      const r = await backend.readFileStream(path, opts);
       if (!r.ok) return r;
       return { ok: true, blob: new Blob([r.bytes], { type: mimeForPath(r.decompressed ? plainName(path) : path) }) };
     },
@@ -362,38 +366,71 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
     async usage() {
       return backend.info();
     },
-    async installPex() {
+    async installPex(data) {
+      if (transport === 'ws') {
+        const fb = getFallback();
+        if (fb?.installPex) return fb.installPex(data);
+        return send('POST', '/api/pex/install', data, 'json');
+      }
       return { ok: false, error: `Direct PEX partition install requires HTTP; upload .pex files into pex/ over ${via} instead`, status: 501 };
     },
     async sdStatus() {
+      const fb = getFallback();
+      if (unsupported.has('sd.status') && fb?.sdStatus) return fb.sdStatus();
       try {
         const r = await callWsRetryBusy('sd.status', {});
         return { ok: true, ...r };
       } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('sd.status');
+          const curFb = getFallback();
+          if (curFb?.sdStatus) return curFb.sdStatus();
+        }
         return mapWsFsErr(e);
       }
     },
     async sdFormat(fs = 'fat32', cluster = 0) {
+      const fb = getFallback();
+      if (unsupported.has('sd.format') && fb?.sdFormat) return fb.sdFormat(fs, cluster);
       try {
         const r = await callWsRetryBusy('sd.format', { fs, cluster });
         return { ok: true, ...r };
       } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('sd.format');
+          const curFb = getFallback();
+          if (curFb?.sdFormat) return curFb.sdFormat(fs, cluster);
+        }
         return mapWsFsErr(e);
       }
     },
     async sdBench(mb = 10) {
+      const fb = getFallback();
+      if (unsupported.has('sd.bench') && fb?.sdBench) return fb.sdBench(mb);
       try {
         const r = await callWsRetryBusy('sd.bench', { mb });
         return { ok: true, ...r };
       } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('sd.bench');
+          const curFb = getFallback();
+          if (curFb?.sdBench) return curFb.sdBench(mb);
+        }
         return mapWsFsErr(e);
       }
     },
     async sdSetBus(bus, reboot = false) {
+      const fb = getFallback();
+      if (unsupported.has('sd.set_bus') && fb?.sdSetBus) return fb.sdSetBus(bus, reboot);
       try {
         const r = await callWsRetryBusy('sd.set_bus', { bus, reboot: !!reboot });
         return { ok: true, ...r };
       } catch (e) {
+        if (isWsUnknownOp(e)) {
+          unsupported.add('sd.set_bus');
+          const curFb = getFallback();
+          if (curFb?.sdSetBus) return curFb.sdSetBus(bus, reboot);
+        }
         return mapWsFsErr(e);
       }
     },
@@ -474,13 +511,13 @@ export function createSmpFsBackend(smpClient, { transport = 'ble' } = {}) {
         return err;
       }
     },
-    async readText(path) {
-      const r = await this.readFileStream(path);
+    async readText(path, opts) {
+      const r = await this.readFileStream(path, opts);
       if (!r.ok) return r;
       return { ok: true, text: new TextDecoder().decode(r.bytes) };
     },
-    async readBlob(path) {
-      const r = await this.readFileStream(path);
+    async readBlob(path, opts) {
+      const r = await this.readFileStream(path, opts);
       if (!r.ok) return r;
       return { ok: true, blob: new Blob([r.bytes], { type: mimeForPath(r.decompressed ? plainName(path) : path) }) };
     },
@@ -689,8 +726,7 @@ export async function absentAtRoot(path) {
   return !r.files.some((f) => f.dir && f.name === top);
 }
 
-async function listNow(dir) {
-  if (activeBackend) return activeBackend.list(dir);
+async function listHttp(dir = '') {
   const sd = isSd(dir);
   const url = sd ? fsPath(dir) : dir ? fsPath(dir) + '/' : '/api/fs/';
   const r = await send('GET', url, undefined, 'json');
@@ -702,11 +738,15 @@ async function listNow(dir) {
   return { ok: true, files, block: sd ? undefined : r.block, sd };
 }
 
+async function listNow(dir) {
+  if (activeBackend) return activeBackend.list(dir);
+  return listHttp(dir);
+}
+
 // A file's URL (for a link or a drag out of the page).
 export const fileUrl = (path) => apiUrl(fsPath(path));
 
-export async function readText(path) {
-  if (activeBackend) return activeBackend.readText(path);
+async function readTextHttp(path) {
   const r = await send('GET', fsPath(path), undefined, 'text');
   if (!r.ok && r.status === 404 && !isGz(path)) {
     const gz = await fetchBody(fsPath(`${path}.gz`));
@@ -716,8 +756,12 @@ export async function readText(path) {
   return r;
 }
 
-export async function readBlob(path) {
-  if (activeBackend) return activeBackend.readBlob(path);
+export async function readText(path, opts) {
+  if (activeBackend) return activeBackend.readText(path, opts);
+  return readTextHttp(path);
+}
+
+async function readBlobHttp(path) {
   const r = await send('GET', fsPath(path), undefined, 'blob');
   if (!r.ok && r.status === 404 && !isGz(path)) {
     const gz = await fetchBody(fsPath(`${path}.gz`));
@@ -727,6 +771,11 @@ export async function readBlob(path) {
     return { ...r, gzTried: true };
   }
   return r;
+}
+
+export async function readBlob(path, opts) {
+  if (activeBackend) return activeBackend.readBlob(path, opts);
+  return readBlobHttp(path);
 }
 
 // A body read as it arrives, so a long open or download can say how far it
@@ -828,8 +877,7 @@ async function fetchBodyNow(url, { method = 'GET', body = undefined, signal, onP
   return { ok: true, bytes, total, size: bytes.length, decompressed };
 }
 
-export async function readFileStream(path, opts) {
-  if (activeBackend) return activeBackend.readFileStream(path, opts);
+async function readFileStreamHttp(path, opts) {
   const r = await fetchBody(fsPath(path), opts);
   if (!r.ok && r.status === 404 && !opts?.raw && !opts?.signal?.aborted && !isGz(path)) {
     const gz = await fetchBody(fsPath(`${path}.gz`), opts);
@@ -838,6 +886,21 @@ export async function readFileStream(path, opts) {
   }
   return r;
 }
+
+export async function readFileStream(path, opts) {
+  if (activeBackend) return activeBackend.readFileStream(path, opts);
+  return readFileStreamHttp(path, opts);
+}
+
+async function readTextStreamHttp(path, opts) {
+  const r = await readFileStreamHttp(path, opts);
+  if (!r.ok) return r;
+  if (opts?.signal?.aborted) return abortedBody();
+  await yieldToInput();
+  if (opts?.signal?.aborted) return abortedBody();
+  return { ...r, text: new TextDecoder().decode(r.bytes) };
+}
+
 export async function readTextStream(path, opts) {
   const r = await readFileStream(path, opts);
   if (!r.ok) return r;
@@ -849,8 +912,7 @@ export async function readTextStream(path, opts) {
   return { ...r, text: new TextDecoder().decode(r.bytes) };
 }
 
-export function write(path, data, opts) {
-  if (activeBackend) return activeBackend.write(path, data, opts);
+function writeHttp(path, data) {
   const size = typeof data === 'string' ? new TextEncoder().encode(data).length : (data?.byteLength ?? data?.size ?? 0);
   if (!isSd(path) && size > FILE_MAX) {
     return Promise.resolve({ ok: false, error: `larger than the device's ${FILE_MAX / 1024} KB file limit`, status: 413 });
@@ -859,14 +921,27 @@ export function write(path, data, opts) {
   return send('PUT', fsPath(path), data, 'json');
 }
 
-export const remove = (path) => (activeBackend ? activeBackend.remove(path) : send('DELETE', fsPath(path), undefined, 'json'));
+export function write(path, data, opts) {
+  if (activeBackend) return activeBackend.write(path, data, opts);
+  return writeHttp(path, data);
+}
+
+const removeHttp = (path) => send('DELETE', fsPath(path), undefined, 'json');
+export const remove = (path) => (activeBackend ? activeBackend.remove(path) : removeHttp(path));
 
 // Stream a .pex binary directly into the PEX flash partition without staging on LittleFS.
-export const installPex = (data) => (activeBackend ? activeBackend.installPex(data) : send('POST', '/api/pex/install', data, 'json'));
+// Allowed over HTTP when connected via WebSocket (there is no WS op for direct partition flashing).
+const installPexHttp = (data) => send('POST', '/api/pex/install', data, 'json');
+export const installPex = (data) => (
+  activeBackend && activeBackend.transport !== 'ws'
+    ? activeBackend.installPex(data)
+    : installPexHttp(data)
+);
 
 // A folder, parents and all (fw 1.95: PUT with a trailing slash). Files need
 // none -- a PUT makes its parents -- so this is for empty folders.
-export const mkdir = (path) => (activeBackend ? activeBackend.mkdir(path) : send('PUT', fsPath(path) + '/', '', 'json'));
+const mkdirHttp = (path) => send('PUT', fsPath(path) + '/', '', 'json');
+export const mkdir = (path) => (activeBackend ? activeBackend.mkdir(path) : mkdirHttp(path));
 
 // A folder ('' = everything) as a tar archive, streamed by the device
 // (fw 1.95). The editor fetches it so the download can be watched and
@@ -886,8 +961,7 @@ export const removePostUrl = () => (activeBackend ? null : apiUrl('/api/fs/remov
 
 // The device takes a JSON body here, as text/plain so a cross-origin dev page
 // does not provoke a CORS preflight it would not answer.
-export function rename(from, to) {
-  if (activeBackend) return activeBackend.rename(from, to);
+function renameHttp(from, to) {
   if (isSd(from) !== isSd(to)) {
     return Promise.resolve({ ok: false, error: 'moving between the SD card and flash is not supported (download, then upload)', status: 400 });
   }
@@ -898,8 +972,44 @@ export function rename(from, to) {
   return send('POST', '/api/fs/rename', JSON.stringify({ from, to }), 'json');
 }
 
+export function rename(from, to) {
+  if (activeBackend) return activeBackend.rename(from, to);
+  return renameHttp(from, to);
+}
+
 // GET /api/sd: the card's status (docs/sd.md).
-export const sdStatus = () => (activeBackend ? activeBackend.sdStatus() : send('GET', '/api/sd', undefined, 'json'));
-export const sdFormat = (fs, cluster = 0) => (activeBackend ? activeBackend.sdFormat(fs, cluster) : send('POST', '/api/sd/format', JSON.stringify({ fs, cluster }), 'json'));
-export const sdBench = (mb = 10) => (activeBackend ? activeBackend.sdBench(mb) : send('POST', '/api/sd/bench', JSON.stringify({ mb }), 'json'));
-export const sdSetBus = (bus, reboot = false) => (activeBackend ? activeBackend.sdSetBus(bus, reboot) : send('POST', '/api/sd/bus', JSON.stringify({ bus, reboot: !!reboot }), 'json'));
+const sdStatusHttp = () => send('GET', '/api/sd', undefined, 'json');
+const sdFormatHttp = (fs, cluster = 0) => send('POST', '/api/sd/format', JSON.stringify({ fs, cluster }), 'json');
+const sdBenchHttp = (mb = 10) => send('POST', '/api/sd/bench', JSON.stringify({ mb }), 'json');
+const sdSetBusHttp = (bus, reboot = false) => send('POST', '/api/sd/bus', JSON.stringify({ bus, reboot: !!reboot }), 'json');
+
+export const sdStatus = () => (activeBackend ? activeBackend.sdStatus() : sdStatusHttp());
+export const sdFormat = (fs, cluster = 0) => (activeBackend ? activeBackend.sdFormat(fs, cluster) : sdFormatHttp(fs, cluster));
+export const sdBench = (mb = 10) => (activeBackend ? activeBackend.sdBench(mb) : sdBenchHttp(mb));
+export const sdSetBus = (bus, reboot = false) => (activeBackend ? activeBackend.sdSetBus(bus, reboot) : sdSetBusHttp(bus, reboot));
+
+// Direct HTTP backend used as a fallback by createWsFsBackend() only when
+// legacy firmware rejects fs.* / sd.* RPCs with unknown_op.
+export function createHttpFsFallback() {
+  return {
+    transport: 'http',
+    supportsSd: true,
+    list: listHttp,
+    readText: readTextHttp,
+    readBlob: readBlobHttp,
+    readFileStream: readFileStreamHttp,
+    readTextStream: readTextStreamHttp,
+    write: writeHttp,
+    writeFile: writeHttp,
+    writeText: (path, text) => writeHttp(path, String(text ?? '')),
+    remove: removeHttp,
+    rm: removeHttp,
+    mkdir: mkdirHttp,
+    rename: renameHttp,
+    installPex: installPexHttp,
+    sdStatus: sdStatusHttp,
+    sdFormat: sdFormatHttp,
+    sdBench: sdBenchHttp,
+    sdSetBus: sdSetBusHttp,
+  };
+}

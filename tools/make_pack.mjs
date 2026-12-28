@@ -127,11 +127,18 @@ function globRe(g) {
   return new RegExp(`^${s}$`);
 }
 
+const BOARD_LOCAL_DIRS = new Set(['js/libs', 'js/pexui', 'js/ext']);
+
 function walk(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) walk(p, out);
-    else out.push(path.relative(WEB, p).split(path.sep).join('/'));
+    const rel = path.relative(WEB, p).split(path.sep).join('/');
+    if (e.isDirectory()) {
+      if (BOARD_LOCAL_DIRS.has(rel)) continue;
+      walk(p, out);
+    } else {
+      out.push(rel);
+    }
   }
   return out;
 }
@@ -350,6 +357,47 @@ sync();
   }
 }
 
+function copyHostExtras(outDir) {
+  // Ship shared browser libraries (js/libs/*.js + .js.gz) and standalone web apps
+  // (apps/*) alongside host-profile packs so PC host servers serve tsgraph.js and
+  // apps/graph-viewer/ locally even when connected to a board over BLE NUS or UART.
+  const libsSrc = path.join(WEB, 'js', 'libs');
+  const copied = [];
+  if (fs.existsSync(libsSrc)) {
+    const libsDst = path.join(outDir, 'js', 'libs');
+    for (const ent of fs.readdirSync(libsSrc, { withFileTypes: true })) {
+      if (!ent.isFile()) continue;
+      if (!/\.(m?js|js\.gz|mjs\.gz)$/i.test(ent.name)) continue;
+      fs.mkdirSync(libsDst, { recursive: true });
+      const srcPath = path.join(libsSrc, ent.name);
+      const dstPath = path.join(libsDst, ent.name);
+      fs.copyFileSync(srcPath, dstPath);
+      copied.push(`js/libs/${ent.name}`);
+    }
+  }
+  const appsSrc = path.join(WEB, 'apps');
+  if (fs.existsSync(appsSrc)) {
+    const appsDst = path.join(outDir, 'apps');
+    if (fs.existsSync(appsDst)) fs.rmSync(appsDst, { recursive: true });
+    const copyTree = (src, dst, relPrefix) => {
+      for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+        const sp = path.join(src, ent.name);
+        const dp = path.join(dst, ent.name);
+        const rp = `${relPrefix}/${ent.name}`;
+        if (ent.isDirectory()) {
+          copyTree(sp, dp, rp);
+        } else if (ent.isFile()) {
+          fs.mkdirSync(dst, { recursive: true });
+          fs.copyFileSync(sp, dp);
+          copied.push(rp);
+        }
+      }
+    };
+    copyTree(appsSrc, appsDst, 'apps');
+  }
+  return copied;
+}
+
 function updatePacksIndex(indexPath, outDir, ver, coreV, features) {
   let idx = { latest: ver, versions: {} };
   if (fs.existsSync(indexPath)) {
@@ -455,6 +503,7 @@ async function main() {
     fs.writeFileSync(path.join(a.out, name + '.gz'), z);
     rows.push([name, raw.length, z.length]);
   }
+  const extraFiles = shipped.has('host-assets') ? copyHostExtras(a.out) : [];
   const listing = rows.map(([n, , z]) => ({ path: `${n}.gz`, bytes: z }));
   const packMeta = {
     profile: pick.name,
@@ -462,6 +511,7 @@ async function main() {
     shellApi: SHELL_API,
     features: manifest.shipped,
     files: listing,
+    ...(extraFiles.length ? { hostAssets: extraFiles } : {}),
   };
   fs.writeFileSync(path.join(a.out, 'pack.manifest.json'), JSON.stringify(packMeta, null, 1) + '\n');
 
@@ -515,6 +565,7 @@ function writeFiles(a, pick, shipped, files, appVersion = autoVersion(REPO)) {
     total += z.length;
     blocks += Math.ceil(z.length / BLOCK);
   }
+  const extraFiles = shipped.has('host-assets') ? copyHostExtras(a.out) : [];
   fs.writeFileSync(path.join(a.out, 'pack.manifest.json'), JSON.stringify({
     profile: pick.name,
     layout: 'files',
@@ -522,6 +573,7 @@ function writeFiles(a, pick, shipped, files, appVersion = autoVersion(REPO)) {
     shellApi: SHELL_API,
     features: [...shipped].filter((id) => id !== 'core'),
     files: out.map(([r]) => r + '.gz'),
+    ...(extraFiles.length ? { hostAssets: extraFiles } : {}),
   }, null, 1) + '\n');
   if (!a.quiet) {
     console.log(`profile ${pick.name} (files): ${[...shipped].filter((id) => id !== 'core').join(', ') || '(core only)'}`);

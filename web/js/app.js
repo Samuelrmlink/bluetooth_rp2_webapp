@@ -20,6 +20,7 @@
 
 import { WsApi } from './wsapi.js';
 import { SessionFreshness } from './freshness.js';
+import { assetProgress, formatAssetProgress } from './asset_progress.js';
 import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from './board_import.js';
 import { Bus } from './bus.js';
 import { Layout } from './tiles.js';
@@ -40,14 +41,18 @@ import {
 import { CORE_WINDOWS, WINDOW_ORDER, DEFAULT_TREE } from './windows/index.js';
 import { loadExtensions, unloadExtensions } from './extensions.js';
 import { startUiHost, SHELL_API } from './uihost.js';
-import { queryAllWindows, startWindowBackend, splitScopedWindowId } from './winquery.js';
+import { queryAllWindows, startWindowBackend, wireMissingTileProgress } from './winquery.js';
 import { startLiveReload } from './livereload.js';
 import { createRegistry, loadFolderLaunchers, loadHostLaunchers, normalizeLauncher } from './launchers.js';
 import { CORE_SECTIONS, placeSection } from './settings/index.js';
 import { restoreTabName, showTabName, boardName } from './tabtitle.js';
 import { Features, needsMet } from './features.js';
 import { LazyWindow } from './lazywin.js';
-import { list, readText, setSd, absentAtRoot, setFsBackend, createWsFsBackend, createSmpFsBackend, fsSupportsSd, setTargetHost } from './fs.js';
+import {
+  list, readText, setSd, absentAtRoot, setFsBackend,
+  createWsFsBackend, createSmpFsBackend, createHttpFsFallback,
+  fsSupportsSd, setTargetHost, isWsFs,
+} from './fs.js';
 
 export { SHELL_API };
 globalThis.btgwShellApi = SHELL_API;
@@ -215,9 +220,20 @@ class App {
     this.serialLink = null;
     this._bleWsSmp = null;
     this._bleWsFs = null;
+    this._wsFs = null;
     this._wsSmpCache = new WeakMap();
-    this.boardAssetUrl = boardAssetUrl;
-    this.importBoardModule = (entry, opts) => importBoardModule(entry, opts);
+    this.assetProgress = assetProgress;
+    this.boardAssetUrl = (path, opts = {}) => boardAssetUrl(path, {
+      app: this,
+      fallbackFs: this._bleWsFs || null,
+      ...opts,
+    });
+    this.importBoardModule = (entry, opts = {}) => importBoardModule(entry, {
+      app: this,
+      hostedMode: this.hostedMode,
+      fallbackFs: this._bleWsFs || null,
+      ...opts,
+    });
     this._peerBridge = null;
     const peer = pagePeer();
     const embed = pageEmbed();
@@ -253,6 +269,7 @@ class App {
       }
       this.ws = new WsApi(initTarget.url, peer);
     }
+    this._syncFsBackend();
     this.bus = new Bus(this.ws);
     // The device mirror, the GATT log and the pairing prompt are the ble
     // feature's (ble/feature.js); device windows are the devices feature's.
@@ -291,9 +308,16 @@ class App {
     // (the peers feature, windows/peers-feature.js).
     this._settingsHold = '';
     // Windows from other projects, uploaded to js/ext/ on the gateway
-    // (extensions.js). On hosted/BLE pages without an initial target, load on _open.
+    // (extensions.js). On hosted/BLE/Serial or WS-FS pages, defer until _open
+    // so list('js/ext') never fails with disconnected before WS opens.
     this._extLoadedForConn = false;
-    this.extensions = (!embed && !this._peerBridge && initTarget?.url) ? loadExtensions(this) : Promise.resolve([]);
+    const deferExtToOpen = isWsFs() || this.hostedMode || this.ws.transport === 'ble' || this.ws.transport === 'serial';
+    if (!embed && !this._peerBridge && initTarget?.url && !deferExtToOpen) {
+      this._extLoadedForConn = true;
+      this.extensions = loadExtensions(this);
+    } else {
+      this.extensions = Promise.resolve([]);
+    }
     // PEX panes (js/pexui/), loaded when a module registers and removed when
     // it stops. Not part of the js/ext startup scan. Skipped in embedded peer Editor iframes.
     // autoSync: false so _wireConnection() finishes sys.info + FS backend setup first.
@@ -325,6 +349,7 @@ class App {
   _startFeatures() {
     this._featureBar = document.getElementById('feature-progress');
     this.features.onChange((id, st) => this._onFeature(id, st));
+    assetProgress.onChange(() => this._renderFeatureBar());
     const onScreen = [];
     for (const id of this._visible) {
       const f = this.windows.get(id)?.def.feature;
@@ -437,15 +462,38 @@ class App {
   _renderFeatureBar() {
     const bar = this._featureBar;
     if (!bar) return;
+    const fill = bar.querySelector('.fp-fill');
+    const txt = bar.querySelector('.fp-text');
     const s = this.features.summary();
-    const busy = s.total > 0 && s.done < s.total;
-    bar.hidden = !busy;
-    if (!busy) return;
-    const frac = (s.done + (s.current?.frac || 0)) / s.total;
-    bar.querySelector('.fp-fill').style.width = `${Math.round(frac * 100)}%`;
-    bar.querySelector('.fp-text').textContent = s.current
-      ? `Loading ${s.current.title} (${s.done + 1} of ${s.total})`
-      : `Loading (${s.done} of ${s.total})`;
+    const featBusy = s.total > 0 && s.done < s.total;
+    if (featBusy) {
+      bar.hidden = false;
+      const frac = (s.done + (s.current?.frac || 0)) / s.total;
+      if (fill) {
+        fill.classList.remove('fp-indet');
+        fill.style.width = `${Math.round(frac * 100)}%`;
+      }
+      if (txt) {
+        txt.textContent = s.current
+          ? `Loading ${s.current.title} (${s.done + 1} of ${s.total})`
+          : `Loading (${s.done} of ${s.total})`;
+      }
+      return;
+    }
+    const ap = formatAssetProgress(assetProgress.summary());
+    bar.hidden = !ap.busy;
+    if (!ap.busy) {
+      if (fill) {
+        fill.classList.remove('fp-indet');
+        fill.style.width = '0%';
+      }
+      return;
+    }
+    if (fill) {
+      fill.classList.toggle('fp-indet', !!ap.indeterminate);
+      fill.style.width = ap.indeterminate ? '35%' : `${Math.round(ap.frac * 100)}%`;
+    }
+    if (txt) txt.textContent = ap.text;
   }
 
   // The real window into a LazyWindow's place, in the state it was left in.
@@ -903,221 +951,7 @@ class App {
   }
 
   _wireMissingTile(paneId, ph) {
-    if (!paneId || !ph || ph.querySelector('.backend-progress')) return;
-    const { board: targetBoard } = splitScopedWindowId(paneId);
-    const boardLabel = targetBoard === 'local' ? 'BTGW host (Local)' : `BTGW peer (${targetBoard})`;
-
-    const card = document.createElement('div');
-    card.className = 'backend-progress';
-
-    const makeStep = (label) => {
-      const row = document.createElement('div');
-      row.className = 'bp-step';
-      const dot = document.createElement('span');
-      dot.className = 'bp-dot bp-wait';
-      const name = document.createElement('span');
-      name.className = 'bp-name';
-      name.textContent = label;
-      const state = document.createElement('span');
-      state.className = 'bp-state';
-      row.append(dot, name, state);
-      return {
-        row,
-        set(kind, text) {
-          dot.className = `bp-dot bp-${kind}`;
-          state.textContent = text;
-        },
-      };
-    };
-
-    const hostStep = makeStep(boardLabel);
-    const modStep = makeStep('PEX backend');
-
-    const actions = document.createElement('div');
-    actions.className = 'pane-missing-actions';
-    const note = document.createElement('span');
-    note.className = 'pane-missing-note dim';
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'dropdown-toggle';
-    btn.textContent = 'Check status';
-    actions.append(btn, note);
-
-    card.append(hostStep.row, modStep.row, actions);
-    ph.appendChild(card);
-
-    let probedRec = null;
-    let running = false;
-    let rerunQueued = false;
-
-    const runCheck = async () => {
-      if (!ph.isConnected) return;
-      if (running) {
-        rerunQueued = true;
-        return;
-      }
-      running = true;
-      rerunQueued = false;
-      btn.disabled = true;
-      note.textContent = '';
-
-      // Step 1: Check BTGW board / host connectivity
-      const localUp = !!this.ws?.connected;
-      if (!localUp) {
-        hostStep.set('wait', 'Connecting to host…');
-        modStep.set('wait', 'Waiting for host…');
-        btn.textContent = 'Retry';
-        btn.disabled = false;
-        running = false;
-        return;
-      }
-
-      const fmtHostVer = (info) => {
-        const rawVer = String(info?.version || '').trim();
-        if (rawVer) return ` (v${rawVer.replace(/^v/i, '')})`;
-        const rawFw = String(info?.firmware || '').trim();
-        return rawFw ? ` (${rawFw})` : '';
-      };
-
-      if (targetBoard === 'local') {
-        hostStep.set('ok', `Connected${fmtHostVer(this.sysInfo)}`);
-      } else {
-        const peerRow = this.peerHost?.peers?.get(targetBoard);
-        if (!peerRow) {
-          if (!this.peerHost) {
-            hostStep.set('wait', 'Loading LAN peer discovery…');
-            modStep.set('wait', 'Waiting for peer…');
-            note.textContent = `Waiting for LAN peer subsystem to discover "${targetBoard}"…`;
-          } else {
-            hostStep.set('err', 'Not discovered on LAN');
-            modStep.set('wait', 'Waiting for peer…');
-            note.textContent = `Board "${targetBoard}" has not announced via mDNS yet.`;
-          }
-          btn.textContent = 'Re-check';
-          btn.disabled = false;
-          running = false;
-          if (rerunQueued && ph.isConnected) queueMicrotask(() => runCheck());
-          return;
-        }
-        hostStep.set('ok', `Available on LAN${fmtHostVer(peerRow.info)}`);
-      }
-
-      // Step 2: Query PEX module backend status (works even when module is absent/stopped)
-      modStep.set('wait', 'Probing PEX module…');
-      try {
-        const res = await this.queryWindows({
-          id: paneId,
-          includePeers: targetBoard !== 'local',
-          includeStopped: true,
-          includeBuiltin: false,
-        });
-        if (!ph.isConnected) return;
-        const rec = res.windows.find((w) => w.id === paneId) || res.windows[0] || null;
-        probedRec = rec;
-        if (!rec) {
-          modStep.set('err', 'Not found');
-          note.textContent = 'No matching PEX module or UI found on this board.';
-          btn.textContent = 'Re-check';
-          btn.removeAttribute('aria-pressed');
-        } else if (rec.backend === 'running') {
-          modStep.set('ok', `${rec.module || rec.baseId} running`);
-          note.textContent = rec.registered
-            ? 'Window registered — attaching…'
-            : 'Module is running; waiting for attached device or UI registration.';
-          btn.textContent = 'Re-check';
-          btn.removeAttribute('aria-pressed');
-        } else if (rec.canStart) {
-          modStep.set('warn', `${rec.module} ${rec.backend} (stopped)`);
-          note.textContent = `PEX module "${rec.module}" is ${rec.backend} on ${rec.board} but not running.`;
-          btn.textContent = `Start ${rec.module}`;
-          btn.setAttribute('aria-pressed', 'true');
-        } else {
-          const elsewhere = await this.queryWindows({
-            id: rec.baseId,
-            includePeers: true,
-            includeStopped: true,
-            includeBuiltin: false,
-          });
-          if (!ph.isConnected) return;
-          modStep.set('err', `${rec.module || rec.baseId} not installed`);
-          const others = elsewhere.windows
-            .filter((w) => w.board !== rec.board && w.backend !== 'missing')
-            .map((w) => `${w.board} (${w.backend})`);
-          note.textContent = others.length
-            ? `Not installed on ${rec.board}; available on ${others.join(', ')}.`
-            : `PEX module "${rec.module || rec.baseId}" is not installed on ${rec.board}.`;
-          btn.textContent = 'Re-check';
-          btn.removeAttribute('aria-pressed');
-        }
-      } catch (e) {
-        modStep.set('err', 'Probe failed');
-        note.textContent = e?.message || String(e);
-        btn.textContent = 'Retry';
-      } finally {
-        btn.disabled = false;
-        running = false;
-        if (rerunQueued && ph.isConnected) queueMicrotask(() => runCheck());
-      }
-    };
-
-    btn.addEventListener('click', async () => {
-      if (probedRec?.canStart) {
-        btn.disabled = true;
-        modStep.set('wait', `Starting ${probedRec.module}…`);
-        note.textContent = `Loading and starting "${probedRec.module}" on ${probedRec.board}…`;
-        const r = await this.startWindowBackend(probedRec);
-        if (r.ok) {
-          modStep.set('ok', `${probedRec.module} started`);
-          note.textContent = 'Syncing window UI…';
-          probedRec = null;
-          setTimeout(() => { if (ph.isConnected) runCheck(); }, 1200);
-        } else {
-          modStep.set('err', `Start failed`);
-          note.textContent = r.message || r.error || 'Could not start module.';
-          btn.disabled = false;
-        }
-        return;
-      }
-      await runCheck();
-    });
-
-    // Register for sys.info & peer updates so host firmware version and late-discovered
-    // LAN peers refresh automatically while this placeholder is mounted.
-    if (!this._missingTileChecks) this._missingTileChecks = new Set();
-    const checkIfConnected = () => {
-      if (!ph.isConnected) {
-        this._missingTileChecks.delete(checkIfConnected);
-        return;
-      }
-      runCheck();
-    };
-    this._missingTileChecks.add(checkIfConnected);
-
-    // Auto-run once on mount, again when WS opens, and (for peer tiles) once
-    // feature packs / mDNS peers arrive.
-    queueMicrotask(() => checkIfConnected());
-    if (this.ws?.on && !this.ws.connected) {
-      const off = this.ws.on('_open', () => {
-        off?.();
-        checkIfConnected();
-      });
-    }
-    if (targetBoard !== 'local') {
-      this.featuresReady?.then(() => {
-        if (ph.isConnected && !this.peerHost?.peers?.get(targetBoard)) {
-          // Give initial mdns.peers RPC a moment to settle after peers feature loads.
-          setTimeout(() => checkIfConnected(), 1200);
-        } else {
-          checkIfConnected();
-        }
-      });
-      if (this.ws?.on) {
-        const offPeer = this.ws.on('mdns.peer', () => {
-          if (!ph.isConnected) { offPeer?.(); return; }
-          setTimeout(() => checkIfConnected(), 250);
-        });
-      }
-    }
+    return wireMissingTileProgress(this, paneId, ph);
   }
 
   _notifyMissingTiles() {
@@ -1717,8 +1551,20 @@ class App {
         this.bleLink = new BTGWBluetooth();
       }
       this.bleLink.onLog = (dir, text) => this.log('ble', `[${dir}] ${text}`);
-      this.bleLink.onServicesChanged = () => this._syncHostButtons();
-      this.bleLink.onStatus = (stage, label) => this._setBleStatus(stage, label);
+      this.bleLink.onServicesChanged = () => {
+        if (this.bleLink?.connected && this.bleLink.hasNus && (!this.ws.connected || this.ws.transport !== 'ble')) {
+          const smpFb = this.bleLink.hasSmp ? createSmpFsBackend(this.bleLink, { transport: 'ble' }) : null;
+          this._bleWsFs = createWsFsBackend(this.ws, { transport: 'ble', fallback: smpFb });
+          setFsBackend(this._bleWsFs);
+          this.ws.attachBle(this.bleLink);
+        }
+        this._syncHostButtons();
+        this._notifyMissingTiles();
+      };
+      this.bleLink.onStatus = (stage, label) => {
+        this._setBleStatus(stage, label);
+        this._notifyMissingTiles();
+      };
       await this.bleLink.connect();
       this._bleWsSmp = null;
       this._bleWsFs = null;
@@ -1739,6 +1585,7 @@ class App {
         if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
       }
       this._syncHostButtons();
+      this._notifyMissingTiles();
       return this.bleLink.hasNus;
     } catch (e) {
       this._setBleStatus('disconnected', 'Disconnected');
@@ -1764,7 +1611,10 @@ class App {
       }
       this.serialLink.onLog = (dir, text) => this.log('serial', `[${dir}] ${text}`);
       this.serialLink.onRawLog = (line) => this.log('serial', line);
-      this.serialLink.onStatus = (stage, label) => this._setSerialStatus(stage, label);
+      this.serialLink.onStatus = (stage, label) => {
+        this._setSerialStatus(stage, label);
+        this._notifyMissingTiles();
+      };
       const baud = Number(baudRate) || Number(document.getElementById('cm-serial-baud')?.value) || 115200;
       await this.serialLink.connect({ baudRate: baud });
       this._bleWsSmp = null;
@@ -1870,11 +1720,40 @@ class App {
     }
   }
 
+  // Sync the active fs.js backend with the current transport and preferHttpBulk
+  // preference. When preferHttpBulk is false (default), reuse the existing WS
+  // via createWsFsBackend (with HTTP fallback only on legacy unknown_op).
+  _syncFsBackend() {
+    if (this._peerBridge) {
+      if (this._peerBridge.peerFs) setFsBackend(this._peerBridge.peerFs);
+      return;
+    }
+    if (this.ws.transport === 'ble' || this.ws.transport === 'serial') return;
+    if (!this.prefs.preferHttpBulk) {
+      if (!this._wsFs) {
+        this._wsFs = createWsFsBackend(this.ws, {
+          transport: 'ws',
+          fallback: createHttpFsFallback(),
+        });
+      }
+      setFsBackend(this._wsFs);
+    } else {
+      setFsBackend(null);
+      if (pagePeer() && this.ws.connected) {
+        this._maybeFallbackPeerFs(this.sysInfo);
+      }
+    }
+  }
+
   // Inside a ?peer=<name> iframe, probe /api/peer/<name>/api/fs/; if the host
   // board has no HTTP peer reverse proxy (e.g. ESP32-C5/C6), fall back to
   // WebSocket fs.* (with SMP-over-WS fallback on older boards).
   async _maybeFallbackPeerFs(info) {
     if (!pagePeer() || !this.ws.connected) return;
+    if (!this.prefs.preferHttpBulk) {
+      this._syncFsBackend();
+      return;
+    }
     setFsBackend(null);
     const r = await list('');
     if (r && r.ok) return;
@@ -1891,13 +1770,14 @@ class App {
     this._rememberHost(t.host);
     this._bleWsSmp = null;
     this._bleWsFs = null;
+    this._wsFs = null;
     if (this.bleLink?.connected) this.bleLink.disconnect();
     if (this.serialLink?.connected) this.serialLink.disconnect();
     clearBoardModuleCache();
-    setFsBackend(null);
     setTargetHost(t.host, { viaProxy: t.viaProxy });
     this._extLoadedForConn = false;
     this.ws.setUrl(t.url);
+    this._syncFsBackend();
     this._syncHostButtons();
   }
 
@@ -1947,6 +1827,7 @@ class App {
   disconnectActive() {
     this._bleWsSmp = null;
     this._bleWsFs = null;
+    this._wsFs = null;
     clearBoardModuleCache();
     setFsBackend(null);
     if (this.ws.transport === 'serial' || this.serialLink?.connected) {
@@ -1960,6 +1841,7 @@ class App {
     }
     this.updateLanLink(null);
     this._syncHostButtons();
+    this._notifyMissingTiles();
   }
 
   updateLanLink(wifiSt) {
@@ -2003,6 +1885,8 @@ class App {
       this._syncHostButtons();
       if (this._peerBridge?.peerFs) {
         setFsBackend(this._peerBridge.peerFs);
+      } else if (!isBle && !isSerial) {
+        this._syncFsBackend();
       }
       try {
         const s = await this.ws.call('sys.info');
@@ -2019,12 +1903,13 @@ class App {
         const liteTag = s.assets === 0 ? ' (Lite)' : '';
         info.textContent = s.firmware ? `firmware ${s.firmware}${liteTag}` : '';
         boardName(this.ws, s).then(showTabName);
-        this._notifyMissingTiles();
       } catch {
         info.textContent = '';
+      } finally {
+        this._notifyMissingTiles();
       }
       if (this.pexUi) this.pexUi.sync();
-      if (!this._isEmbed && !this._peerBridge && (isBle || isSerial || this.hostedMode) && !this._extLoadedForConn) {
+      if (!this._isEmbed && !this._peerBridge && (isBle || isSerial || this.hostedMode || isWsFs()) && !this._extLoadedForConn) {
         this._extLoadedForConn = true;
         this.extensions = loadExtensions(this);
       }
@@ -2044,9 +1929,11 @@ class App {
     this.ws.on('_close', () => {
       status.textContent = 'Disconnected';
       status.className = 'disconnected';
+      info.textContent = '';
+      this.sysInfo = null;
       this._bleWsSmp = null;
       this._bleWsFs = null;
-      if (!this._peerBridge && (this.ws.transport === 'ble' || this.ws.transport === 'serial' || pagePeer())) setFsBackend(null);
+      if (!this._peerBridge && (this.ws.transport === 'ble' || this.ws.transport === 'serial' || (pagePeer() && this.prefs.preferHttpBulk))) setFsBackend(null);
       this._extLoadedForConn = false;
       unloadExtensions(this);
       clearBoardModuleCache();
@@ -2054,6 +1941,7 @@ class App {
       const rbtn = document.getElementById('reload-ui-btn');
       if (rbtn) rbtn.hidden = true;
       this._syncHostButtons();
+      this._notifyMissingTiles();
       for (const [, w] of this.windows) {
         if (w.win.ws && w.win.ws !== this.ws) continue;
         w.win.onDisconnect?.();
@@ -2064,6 +1952,7 @@ class App {
   setPref(key, value) {
     this.prefs[key] = value;
     writePrefs({ [key]: value });
+    if (key === 'preferHttpBulk') this._syncFsBackend();
     for (const [, w] of this.windows) {
       // A remote window keeps its own copy. Writing scan filters here must
       // not repaint that board's scanner with this board's prefs.

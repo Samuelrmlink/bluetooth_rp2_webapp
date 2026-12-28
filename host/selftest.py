@@ -180,7 +180,7 @@ class FakeBoard:
                 # Bytes past the header are a frame, not an HTTP body.
                 self._ws(conn, headers, rest)
                 return
-            self._http(conn, method, target)
+            self._http(conn, method, target, headers)
         except OSError:
             pass
         finally:
@@ -189,8 +189,38 @@ class FakeBoard:
             except OSError:
                 pass
 
-    def _http(self, conn, method, target):
+    def _http(self, conn, method, target, req_headers=None):
+        req_headers = req_headers or {}
         path = target.split("?", 1)[0]
+        if path == "/api/range":
+            payload = b"0123456789abcdefghijklmnopqrstuvwxyz"
+            rng = req_headers.get("range", "")
+            if rng.startswith("bytes="):
+                spec = rng[6:].split(",", 1)[0]
+                lo_s, _, hi_s = spec.partition("-")
+                lo = int(lo_s) if lo_s else 0
+                hi = int(hi_s) if hi_s else len(payload) - 1
+                if lo >= len(payload) or lo > hi:
+                    self._respond(
+                        conn, 416, b"", "application/octet-stream",
+                        extra={"Accept-Ranges": "bytes", "Content-Range": f"bytes */{len(payload)}"},
+                    )
+                    return
+                hi = min(hi, len(payload) - 1)
+                part = payload[lo:hi + 1]
+                self._respond(
+                    conn, 206, part, "application/octet-stream",
+                    extra={
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes {lo}-{hi}/{len(payload)}",
+                    },
+                )
+                return
+            self._respond(
+                conn, 200, payload, "application/octet-stream",
+                extra={"Accept-Ranges": "bytes"},
+            )
+            return
         if path == "/api/block":
             self.block_entered.set()
             self.block.wait(timeout=3)
@@ -217,7 +247,13 @@ class FakeBoard:
         self._respond(conn, 404, b'{"ok":false,"error":"not found"}', "application/json")
 
     def _respond(self, conn, status, body, content_type, extra=None):
-        reason = {200: "OK", 204: "No Content", 404: "Not Found"}.get(status, "OK")
+        reason = {
+            200: "OK",
+            204: "No Content",
+            206: "Partial Content",
+            404: "Not Found",
+            416: "Range Not Satisfiable",
+        }.get(status, "OK")
         headers = [
             f"HTTP/1.1 {status} {reason}",
             f"Content-Type: {content_type}",
@@ -283,6 +319,11 @@ def _http(port, method, path, body=None, headers=None):
         "encoding": resp.getheader("Content-Encoding"),
         "cache": resp.getheader("Cache-Control"),
         "cors": resp.getheader("Access-Control-Allow-Origin"),
+        "cors_headers": resp.getheader("Access-Control-Allow-Headers"),
+        "cors_expose": resp.getheader("Access-Control-Expose-Headers"),
+        "content_range": resp.getheader("Content-Range"),
+        "accept_ranges": resp.getheader("Accept-Ranges"),
+        "vary": resp.getheader("Vary"),
         "body": data,
     }
     conn.close()
@@ -824,6 +865,92 @@ def test_dynamic_target_and_ssrf(fake, root):
         stop_httpd(httpd)
 
 
+def test_range_and_local_libs(fake, root):
+    web_libs = os.path.join(root, "web-libs")
+    os.makedirs(os.path.join(web_libs, "js", "libs"))
+    os.makedirs(os.path.join(web_libs, "apps", "graph-viewer"))
+    with open(os.path.join(web_libs, "index.html"), "w", encoding="utf-8") as handle:
+        handle.write("<!doctype html><html><head></head><body>ok</body></html>\n")
+    tsgraph_src = b"export const TSGRAPH = 'local-host-copy';\n"
+    with open(os.path.join(web_libs, "js", "libs", "tsgraph.js"), "wb") as handle:
+        handle.write(tsgraph_src)
+    with open(os.path.join(web_libs, "js", "libs", "tsgraph.js.gz"), "wb") as handle:
+        handle.write(gzip.compress(tsgraph_src))
+    gz_only_src = b"export const GZ_ONLY = true;\n"
+    with open(os.path.join(web_libs, "js", "libs", "onlygz.js.gz"), "wb") as handle:
+        handle.write(gzip.compress(gz_only_src))
+    with open(os.path.join(web_libs, "apps", "graph-viewer", "index.html"), "wb") as handle:
+        handle.write(b"<!doctype html><title>tsgraph</title>\n")
+
+    # 1. Direct proxy Range / Content-Range / Accept-Ranges forwarding + local /js/libs/tsgraph.js
+    cfg_direct = build_config(web_libs, [], ("127.0.0.1", fake.port), None, quiet=True)
+    httpd, port = _start(cfg_direct)
+    try:
+        full_r = _http(port, "GET", "/api/range")
+        assert full_r["status"] == 200, full_r
+        assert full_r["accept_ranges"] == "bytes", full_r
+        assert full_r["body"] == b"0123456789abcdefghijklmnopqrstuvwxyz", full_r
+        assert "Range" in (full_r["cors_headers"] or ""), full_r
+        assert "Content-Range" in (full_r["cors_expose"] or ""), full_r
+
+        part_r = _http(port, "GET", "/api/range", headers={"Range": "bytes=10-15"})
+        assert part_r["status"] == 206, part_r
+        assert part_r["body"] == b"abcdef", part_r
+        assert part_r["content_range"] == "bytes 10-15/36", part_r
+        assert part_r["accept_ranges"] == "bytes", part_r
+
+        oor_r = _http(port, "GET", "/api/range", headers={"Range": "bytes=999-1000"})
+        assert oor_r["status"] == 416, oor_r
+        assert oor_r["content_range"] == "bytes */36", oor_r
+
+        # Local /js/libs/tsgraph.js plain & gzipped, plus .gz-only fallback
+        with fake.lock:
+            hits_before = len(fake.hits)
+        lib_plain = _http(port, "GET", "/js/libs/tsgraph.js")
+        assert lib_plain["status"] == 200, lib_plain
+        assert lib_plain["encoding"] is None, lib_plain
+        assert lib_plain["type"].startswith("text/javascript"), lib_plain
+        assert lib_plain["body"] == tsgraph_src, lib_plain
+
+        lib_gz = _http(port, "GET", "/js/libs/tsgraph.js", headers={"Accept-Encoding": "gzip"})
+        assert lib_gz["status"] == 200, lib_gz
+        assert lib_gz["encoding"] == "gzip", lib_gz
+        assert lib_gz["vary"] == "Accept-Encoding", lib_gz
+        assert lib_gz["type"].startswith("text/javascript"), lib_gz
+        assert gzip.decompress(lib_gz["body"]) == tsgraph_src, lib_gz
+
+        gz_only_gz = _http(port, "GET", "/js/libs/onlygz.js", headers={"Accept-Encoding": "gzip"})
+        assert gz_only_gz["status"] == 200 and gz_only_gz["encoding"] == "gzip", gz_only_gz
+        assert gzip.decompress(gz_only_gz["body"]) == gz_only_src, gz_only_gz
+
+        gz_only_plain = _http(port, "GET", "/js/libs/onlygz.js")
+        assert gz_only_plain["status"] == 200 and gz_only_plain["encoding"] is None, gz_only_plain
+        assert gz_only_plain["body"] == gz_only_src, gz_only_plain
+
+        gv = _http(port, "GET", "/apps/graph-viewer/")
+        assert gv["status"] == 200 and b"tsgraph" in gv["body"], gv
+        with fake.lock:
+            assert len(fake.hits) == hits_before, "local libs & graph-viewer must not hit the board"
+    finally:
+        stop_httpd(httpd)
+
+    # 2. Dynamic target proxy Range forwarding in hosted mode
+    cfg_hosted = build_config(web_libs, [], None, None, quiet=True)
+    httpd2, port2 = _start(cfg_hosted)
+    try:
+        t_part = _http(
+            port2, "GET", f"/api/target/127.0.0.1:{fake.port}/api/range",
+            headers={"Range": "bytes=0-9"},
+        )
+        assert t_part["status"] == 206, t_part
+        assert t_part["body"] == b"0123456789", t_part
+        assert t_part["content_range"] == "bytes 0-9/36", t_part
+        assert t_part["accept_ranges"] == "bytes", t_part
+    finally:
+        cfg_hosted.links.close_all()
+        stop_httpd(httpd2)
+
+
 def test_https(root):
     tls_dir = os.path.join(root, "tls-cache")
     cert, key = ensure_tls_cert([], cache_dir=tls_dir)
@@ -1171,6 +1298,7 @@ def self_test():
         test_assets(fake)
         test_packs_and_hosted(fake, root)
         test_dynamic_target_and_ssrf(fake, root)
+        test_range_and_local_libs(fake, root)
         test_https(root)
         test_anker_cloud_login_and_host(root)
     finally:

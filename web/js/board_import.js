@@ -9,8 +9,10 @@
  * BTGW core imports resolve to the hosted @btgw/ import map and relative
  * sibling files resolve to blob: URLs, and imported cleanly.
  */
-import { apiUrl, getTargetHost, isBleFs, mimeForPath, readBlob, readText } from './fs.js';
+import { apiUrl, getTargetHost, isBleFs, isWsFs, mimeForPath, readBlob, readText } from './fs.js';
 import { isGz, isGzipBytes, gunzipBytes } from './gz.js';
+import { assetProgress, shortAssetLabel } from './asset_progress.js';
+import { readPacedBoardAsset } from './xfer/downloader.js';
 
 const blobCache = new Map();       // [cacheScope:]normalized board path -> blob: URL
 const assetBlobCache = new Map();  // [cacheScope:]normalized board path -> blob: URL
@@ -67,7 +69,88 @@ function pageBaseUrl() {
 
 export function isBoardLocalPath(path) {
   const p = normalizeRelPath(path);
-  return p.startsWith('js/pexui/') || p.startsWith('js/ext/') || p.startsWith('apps/');
+  return p.startsWith('js/pexui/') || p.startsWith('js/ext/') || p.startsWith('js/libs/') || p.startsWith('apps/');
+}
+
+export function isSharedLibPath(path) {
+  return normalizeRelPath(path).startsWith('js/libs/');
+}
+
+function hasHostedMeta() {
+  return typeof document !== 'undefined'
+    && typeof document.querySelector === 'function'
+    && !!document.querySelector('meta[name="btgw-hosted"]');
+}
+
+function peerFromScope(cacheScope) {
+  const s = String(cacheScope || '');
+  return s.startsWith('peer:') ? s.slice(5) : '';
+}
+
+function defaultTransportLabel(app, preferHttpBulk) {
+  const t = app?.ws?.transport || 'ws';
+  if (t === 'ble') return 'BLE';
+  if (t === 'serial') return 'Serial';
+  const useHttp = typeof preferHttpBulk === 'boolean' ? preferHttpBulk : !!app?.prefs?.preferHttpBulk;
+  return useHttp ? 'HTTP Range' : 'WS';
+}
+
+async function readResponseBytesWithProgress(res, onProgress, via = 'Host') {
+  const cl = Number(res.headers?.get?.('Content-Length') || 0) || 0;
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let got = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          chunks.push(value);
+          got += value.byteLength;
+          onProgress?.({ got, total: cl > 0 ? Math.max(cl, got) : 0, via });
+        }
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch {}
+    }
+    const out = new Uint8Array(got);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    onProgress?.({ got, total: Math.max(cl, got), via });
+    return out;
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  onProgress?.({ got: buf.byteLength, total: Math.max(cl, buf.byteLength), via });
+  return buf;
+}
+
+/**
+ * Fetch a shared browser library (e.g. js/libs/tsgraph.js) directly from the
+ * hosting HTTP/HTTPS origin (PC host server) with transparent .gz fallback so
+ * BLE NUS / USB Serial sessions do not pull 65 KB+ libraries from the board.
+ */
+export async function readHostedLocalLibText(path, {
+  fetchFn = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null,
+  baseUrl = pageBaseUrl(),
+  onProgress = null,
+} = {}) {
+  const norm = normalizeRelPath(path);
+  if (!isSharedLibPath(norm) || !fetchFn) return { ok: false, status: 404 };
+  try {
+    let res = await fetchFn(new URL(norm, baseUrl).href, { cache: 'no-cache' });
+    if (!res.ok && res.status === 404 && !isGz(norm)) {
+      res = await fetchFn(new URL(`${norm}.gz`, baseUrl).href, { cache: 'no-cache' });
+    }
+    if (!res.ok) return { ok: false, status: res.status };
+    let bytes = await readResponseBytesWithProgress(res, onProgress, 'Host');
+    if (!isGz(norm) && isGzipBytes(bytes)) {
+      bytes = await gunzipBytes(bytes);
+    }
+    return { ok: true, text: new TextDecoder().decode(bytes), source: 'host', via: 'Host' };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
 
 function resolveHostedCoreSpec(resolvedPath, pack = globalThis.btgwPack) {
@@ -134,7 +217,15 @@ function withRev(url, rev) {
  * forceBoardFetch).
  */
 export async function boardAssetUrl(path, {
-  readBlobFn = readBlob,
+  readBlobFn = null,
+  app = null,
+  peer = '',
+  ws = null,
+  fallbackFs = null,
+  preferHttpBulk = undefined,
+  paceMode = 'auto',
+  onProgress = null,
+  trackProgress = true,
   rev = null,
   cacheScope = '',
   forceBoardFetch = false,
@@ -150,47 +241,76 @@ export async function boardAssetUrl(path, {
     assetBlobCache.delete(key);
   }
 
-  if (!forceBoardFetch && !isBleFs() && !getTargetHost()) {
+  const resolvedPeer = peer || peerFromScope(cacheScope);
+  const canPaceWithApp = !!(app && (typeof app.ws?.call === 'function' || typeof ws?.call === 'function' || preferHttpBulk === true));
+  const nonHttpFs = isBleFs() && !isWsFs();
+  if (!forceBoardFetch && !nonHttpFs && !getTargetHost() && !(canPaceWithApp && isBoardLocalPath(norm))) {
     return withRev(new URL(apiUrl('/' + norm), pageBaseUrl()).href, rev);
   }
 
-  let r = await readBlobFn(norm);
-  if (!r.ok && r.status === 404 && !r.gzTried && !isGz(norm)) {
-    const gz = await readBlobFn(`${norm}.gz`);
-    if (gz.ok) r = gz;
-  }
-  if (!r.ok) throw new Error(r.error || `could not load ${norm}`);
-  let blob = r.blob;
-  if (!isGz(norm)) {
-    const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
-    if (isGzipBytes(head)) {
-      try {
-        const plain = await gunzipBytes(new Uint8Array(await blob.arrayBuffer()));
-        blob = new Blob([plain], { type: mimeForPath(norm) });
-      } catch { /* fall back to raw bytes */ }
-    }
-  }
-  if (norm.endsWith('.css')) {
-    const cssText = await blob.text();
-    const rewritten = await rewriteCssUrls(cssText, norm, {
-      readBlobFn, rev, cacheScope, forceBoardFetch, pack,
+  const initialVia = defaultTransportLabel(app, preferHttpBulk);
+  const tracker = trackProgress
+    ? assetProgress.begin({ path: norm, peer: resolvedPeer, transport: initialVia })
+    : null;
+  const emitProg = (st = {}) => {
+    const via = st.via || st.transport || initialVia;
+    tracker?.update({ got: st.got, total: st.total, transport: via });
+    onProgress?.({
+      path: norm,
+      label: shortAssetLabel(norm, resolvedPeer),
+      got: st.got || 0,
+      total: st.total || 0,
+      bps: st.bps || 0,
+      via,
     });
-    blob = new Blob([rewritten], { type: 'text/css' });
-  } else if (!blob.type || blob.type === 'application/octet-stream') {
-    blob = new Blob([blob], { type: mimeForPath(norm) });
+  };
+  const effectiveReadBlob = typeof readBlobFn === 'function'
+    ? readBlobFn
+    : (canPaceWithApp
+      ? (p, cb) => readPacedBoardAsset(p, {
+          app, peer: resolvedPeer, ws, fallbackFs, preferHttpBulk, paceMode, onProgress: cb,
+        })
+      : (p, cb) => readBlob(p, cb ? { onProgress: cb } : undefined));
+
+  let okDone = false;
+  try {
+    let r = await effectiveReadBlob(norm, emitProg);
+    if (!r.ok && r.status === 404 && !r.gzTried && !isGz(norm)) {
+      const gz = await effectiveReadBlob(`${norm}.gz`, emitProg);
+      if (gz.ok) r = gz;
+    }
+    if (!r.ok) throw new Error(r.error || `could not load ${norm}`);
+    let blob = r.blob;
+    if (!isGz(norm)) {
+      const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+      if (isGzipBytes(head)) {
+        try {
+          const plain = await gunzipBytes(new Uint8Array(await blob.arrayBuffer()));
+          blob = new Blob([plain], { type: mimeForPath(norm) });
+        } catch { /* fall back to raw bytes */ }
+      }
+    }
+    if (norm.endsWith('.css')) {
+      const cssText = await blob.text();
+      const rewritten = await rewriteCssUrls(cssText, norm, {
+        readBlobFn, app, peer: resolvedPeer, ws, fallbackFs, preferHttpBulk, paceMode, onProgress, trackProgress,
+        rev, cacheScope, forceBoardFetch, pack,
+      });
+      blob = new Blob([rewritten], { type: 'text/css' });
+    } else if (!blob.type || blob.type === 'application/octet-stream') {
+      blob = new Blob([blob], { type: mimeForPath(norm) });
+    }
+    const u = URL.createObjectURL(blob);
+    assetBlobCache.set(key, u);
+    okDone = true;
+    return u;
+  } finally {
+    if (okDone) tracker?.done();
+    else tracker?.fail();
   }
-  const u = URL.createObjectURL(blob);
-  assetBlobCache.set(key, u);
-  return u;
 }
 
-async function rewriteCssUrls(cssText, cssPath, {
-  readBlobFn = readBlob,
-  rev = null,
-  cacheScope = '',
-  forceBoardFetch = false,
-  pack = globalThis.btgwPack,
-} = {}) {
+async function rewriteCssUrls(cssText, cssPath, opts = {}) {
   const RE = /url\(\s*(['"]?)([^)'"]+)\1\s*\)/g;
   const hits = [];
   let m;
@@ -207,7 +327,7 @@ async function rewriteCssUrls(cssText, cssPath, {
     } else {
       const target = resolveRelPath(cssPath, h.raw);
       try {
-        const u = await boardAssetUrl(target, { readBlobFn, rev, cacheScope, forceBoardFetch, pack });
+        const u = await boardAssetUrl(target, opts);
         out += `url("${u}")`;
       } catch {
         out += cssText.slice(h.start, h.start + h.len);
@@ -225,7 +345,16 @@ async function rewriteCssUrls(cssText, cssPath, {
  */
 export async function loadBoardModuleBlob(entryPath, opts = {}) {
   const {
-    readTextFn = readText,
+    readTextFn = null,
+    readLocalTextFn = null,
+    app = null,
+    peer = '',
+    ws = null,
+    fallbackFs = null,
+    preferHttpBulk = undefined,
+    paceMode = 'auto',
+    onProgress = null,
+    trackProgress = true,
     pack = globalThis.btgwPack,
     visiting = new Set(),
     fresh = false,
@@ -233,6 +362,10 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
     refreshed = new Set(),
     cacheScope = '',
     forceBoardFetch = false,
+    hostedMode = false,
+    tryHostLibs = true,
+    fetchFn = undefined,
+    hostBaseUrl = undefined,
   } = opts;
   const norm = normalizeRelPath(entryPath);
   const key = cacheKey(norm, cacheScope);
@@ -242,17 +375,52 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
   if (visiting.has(key)) throw new Error(`cyclic board module import: ${norm}`);
   visiting.add(key);
 
+  const resolvedPeer = peer || peerFromScope(cacheScope);
+  const canPaceWithApp = !!(app && (typeof app.ws?.call === 'function' || typeof ws?.call === 'function' || preferHttpBulk === true));
+
+  const effectiveReadText = typeof readTextFn === 'function'
+    ? readTextFn
+    : (canPaceWithApp
+      ? (p, cb) => readPacedBoardAsset(p, {
+          app, peer: resolvedPeer, ws, fallbackFs, preferHttpBulk, paceMode, onProgress: cb,
+          ...(typeof fetchFn === 'function' ? { fetchFn } : {}),
+        })
+      : (p, cb) => readText(p, cb ? { onProgress: cb } : undefined));
+
+  const effectiveLocalRead = typeof readLocalTextFn === 'function'
+    ? readLocalTextFn
+    : ((hostedMode || hasHostedMeta()) && tryHostLibs !== false
+      ? (p, cb) => readHostedLocalLibText(p, {
+          ...(typeof fetchFn === 'function' ? { fetchFn } : {}),
+          ...(hostBaseUrl ? { baseUrl: hostBaseUrl } : {}),
+          onProgress: cb,
+        })
+      : null);
+
   let dynToken = null;
   const getDynToken = () => {
     if (dynToken) return dynToken;
     ensureDynImportHelper();
     dynToken = `bm${++dynImportSeq}`;
     const savedOpts = {
-      readTextFn,
+      ...(typeof readTextFn === 'function' ? { readTextFn } : {}),
+      ...(typeof readLocalTextFn === 'function' ? { readLocalTextFn } : {}),
+      app,
+      peer: resolvedPeer,
+      ws,
+      fallbackFs,
+      preferHttpBulk,
+      paceMode,
+      onProgress,
+      trackProgress,
       pack,
       rev,
       cacheScope,
       forceBoardFetch: true,
+      hostedMode,
+      tryHostLibs,
+      ...(typeof fetchFn === 'function' ? { fetchFn } : {}),
+      ...(hostBaseUrl ? { hostBaseUrl } : {}),
     };
     if (typeof opts.importFn === 'function') savedOpts.importFn = opts.importFn;
     dynImportContexts.set(dynToken, {
@@ -264,17 +432,49 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
     return dynToken;
   };
 
+  const initialVia = defaultTransportLabel(app, preferHttpBulk);
+  const tracker = trackProgress
+    ? assetProgress.begin({ path: norm, peer: resolvedPeer, transport: initialVia })
+    : null;
+  const emitProg = (st = {}) => {
+    const via = st.via || st.transport || initialVia;
+    tracker?.update({ got: st.got, total: st.total, transport: via });
+    onProgress?.({
+      path: norm,
+      label: shortAssetLabel(norm, resolvedPeer),
+      got: st.got || 0,
+      total: st.total || 0,
+      bps: st.bps || 0,
+      via,
+    });
+  };
+
+  let fetchedOk = false;
   try {
     if (wantFresh && blobCache.has(key)) {
       try { URL.revokeObjectURL(blobCache.get(key)); } catch {}
       blobCache.delete(key);
     }
-    let r = await readTextFn(norm);
-    if (!r.ok && r.status === 404 && !r.gzTried && !isGz(norm)) {
-      const gz = await readTextFn(`${norm}.gz`);
-      if (gz.ok) r = gz;
+    let r = null;
+    if (isSharedLibPath(norm) && typeof effectiveLocalRead === 'function') {
+      try {
+        const loc = await effectiveLocalRead(norm, emitProg);
+        if (loc?.ok) r = loc;
+      } catch { /* fall back to board/peer readTextFn */ }
+    }
+    if (!r) {
+      r = await effectiveReadText(norm, emitProg);
+      if (!r.ok && r.status === 404 && !r.gzTried && !isGz(norm)) {
+        const gz = await effectiveReadText(`${norm}.gz`, emitProg);
+        if (gz.ok) r = gz;
+      }
     }
     if (!r.ok) throw new Error(r.error || `could not fetch ${norm} from board`);
+
+    // Mark this file's download complete before descending into static child imports
+    // so the progress bar cleanly advances (e.g., 1/2 -> 2/2) for tsgraph.js.
+    fetchedOk = true;
+    tracker?.done();
 
     const rewritten = await rewriteModuleSpecifiers(r.text, async (spec, info = {}) => {
       if (spec.startsWith('@btgw/') || /^[a-z][a-z0-9+.-]*:/i.test(spec)) return spec;
@@ -297,7 +497,13 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
       }
       // Static sibling board module -> recursively fetch from board & turn into blob: URL
       return loadBoardModuleBlob(resolved, {
-        readTextFn, pack, visiting, fresh: wantFresh, rev, refreshed, cacheScope, forceBoardFetch,
+        ...(typeof readTextFn === 'function' ? { readTextFn } : {}),
+        ...(typeof readLocalTextFn === 'function' ? { readLocalTextFn } : {}),
+        app, peer: resolvedPeer, ws, fallbackFs, preferHttpBulk, paceMode, onProgress, trackProgress,
+        pack, visiting, fresh: wantFresh, rev, refreshed, cacheScope, forceBoardFetch,
+        hostedMode, tryHostLibs,
+        ...(typeof fetchFn === 'function' ? { fetchFn } : {}),
+        ...(hostBaseUrl ? { hostBaseUrl } : {}),
         ...(typeof opts.importFn === 'function' ? { importFn: opts.importFn } : {}),
       });
     });
@@ -310,6 +516,7 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
     if (wantFresh) refreshed.add(key);
     return url;
   } catch (e) {
+    if (!fetchedOk) tracker?.fail();
     if (dynToken) dynImportContexts.delete(dynToken);
     throw e;
   } finally {
@@ -319,10 +526,12 @@ export async function loadBoardModuleBlob(entryPath, opts = {}) {
 
 /**
  * Main entrypoint for uihost.js & extensions.js.
- * - On standard board-served pages over HTTP: plain native import(url) (unchanged).
- * - On BLE, hosted dynamic-target, or forceBoardFetch (peer boards): hosted pack if
- *   known (except board-local paths when forceBoardFetch is true), else fetch from
- *   the board via readTextFn / fs.js, rewrite imports, and import via blob: URL.
+ * - On real app sessions (`opts.app` present) for board-local paths (js/pexui/*,
+ *   js/libs/*, js/ext/*), always uses loadBoardModuleBlob() so asset fetches are
+ *   paced via TransferPacer, respect app.prefs.preferHttpBulk, and report live
+ *   progress to the top toolbar (#feature-progress) across WS, HTTP Range, Serial,
+ *   BLE NUS, and LAN peers.
+ * - Without `opts.app` on non-hosted pages (standalone unit tests): plain native import(url).
  */
 export async function importBoardModule(entry, opts = {}) {
   const { rev = null, forceBoardFetch = false, importFn = (u) => import(u) } = opts;
@@ -334,10 +543,16 @@ export async function importBoardModule(entry, opts = {}) {
   const skipPack = forceBoardFetch && isBoardLocalPath(norm);
   if (!rev && !skipPack && pack?.urls?.[norm]) return importFn(pack.urls[norm]);
 
-  const hosted = forceBoardFetch || isBleFs() || !!getTargetHost() ||
-    (typeof document !== 'undefined' && typeof document.querySelector === 'function' && !!document.querySelector('meta[name="btgw-hosted"]'));
+  const canPaceWithApp = !!(opts.app && (typeof opts.app.ws?.call === 'function' || typeof opts.ws?.call === 'function' || opts.preferHttpBulk === true));
+  const nonHttpFs = isBleFs() && !isWsFs();
+  const useBoardLoader = forceBoardFetch
+    || !!opts.hostedMode
+    || nonHttpFs
+    || !!getTargetHost()
+    || hasHostedMeta()
+    || (canPaceWithApp && isBoardLocalPath(norm));
 
-  if (!hosted) {
+  if (!useBoardLoader) {
     const url = withRev(new URL(apiUrl('/' + norm), pageBaseUrl()).href, rev);
     return importFn(url);
   }

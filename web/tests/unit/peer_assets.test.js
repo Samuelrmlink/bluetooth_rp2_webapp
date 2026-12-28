@@ -425,11 +425,16 @@ test('PeerHost: loads peer PEX UIs & extensions via peer SMP fs_mgmt, scopes Pee
     bridge.release();
     assert.equal(rowB.session.held, 0);
 
-    // In direct HTTP mode (non-hosted, non-BLE/Serial), bridge returns null
+    // In direct HTTP mode (non-hosted, non-BLE/Serial):
+    // - default preferHttpBulk=false keeps using the WS bridge (zero extra HTTP sockets)
+    // - preferHttpBulk=true returns null so the iframe uses direct HTTP peer proxy
     fakeApp.hostedMode = false;
     fakeApp.bleLink = null;
     ws._transport = 'ws';
+    assert.ok(globalThis.window.__btgwPeerBridge('BoardB'));
+    fakeApp.prefs.preferHttpBulk = true;
     assert.equal(globalThis.window.__btgwPeerBridge('BoardB'), null);
+    fakeApp.prefs.preferHttpBulk = false;
     fakeApp.hostedMode = true;
 
     // Verify no periodic mdns.browse RPC was sent on startup (firmware browses continuously)

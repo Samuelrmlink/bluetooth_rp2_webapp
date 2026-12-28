@@ -68,6 +68,11 @@ async function mountOne(app, name, { importModule = null, rev = null, savedState
     const opts = {};
     if (rev) opts.rev = rev;
     if (cacheScope) opts.cacheScope = cacheScope;
+    if (app) {
+      opts.app = app;
+      if (app.hostedMode) opts.hostedMode = true;
+      if (app._bleWsFs) opts.fallbackFs = app._bleWsFs;
+    }
     mod = await importBoardModule(entry, opts);
   }
   if (typeof mod.register !== 'function') throw new Error('index.js exports no register(app)');

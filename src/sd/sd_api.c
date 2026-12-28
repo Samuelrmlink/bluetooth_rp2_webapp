@@ -13,6 +13,7 @@
 #include <strings.h>
 
 #include "fs/fs_watch.h"
+#include "net/http_range.h"
 #include "sd/sd_card.h"
 #include "sd/sd_core.h"
 #include "sd/sd_jobs.h"
@@ -34,7 +35,12 @@ struct xfer {
     char path[SD_PATH_MAX];
     char path2[SD_PATH_MAX];
     uint64_t len;  /* PUT: Content-Length */
-    uint64_t size; /* GET: file size (UINT64_MAX: listing); PUT: bytes written */
+    uint64_t size; /* GET: file/slice size (UINT64_MAX: listing); PUT: bytes written */
+    char range_hdr[64]; /* GET: optional raw Range header value */
+    bool is_partial;    /* GET: true when serving 206 Partial Content */
+    uint64_t total_size;
+    uint64_t range_start;
+    uint64_t range_end;
     const char *mime;
     bool site; /* public /sd: prefer .gz and a directory's index.html */
     bool gzip; /* the bytes are a .gz file */
@@ -195,6 +201,33 @@ int sd_xfer_start(enum sd_op op, const char *path, const char *path2, uint64_t l
     return x;
 }
 
+int sd_xfer_start_range(const char *path, const char *range_hdr, size_t range_len, struct sd_reply *r) {
+    sdw_lock();
+    int x = -1;
+    for (int i = 0; i < SD_XFERS && x < 0; i++) {
+        if (s_x[i].state == SDX_FREE) {
+            x = i;
+        }
+    }
+    if (x < 0) {
+        sdw_unlock();
+        set_reply(r, 503, 1, sd_card_state(), "card busy");
+        return -1;
+    }
+    struct xfer *t = &s_x[x];
+    memset(t, 0, offsetof(struct xfer, buf));
+    t->state = SDX_OPENING;
+    t->op = SD_OP_GET;
+    snprintf(t->path, sizeof(t->path), "%s", path ? path : "");
+    if (range_hdr && range_len > 0 && range_len < sizeof(t->range_hdr)) {
+        memcpy(t->range_hdr, range_hdr, range_len);
+        t->range_hdr[range_len] = 0;
+    }
+    sdw_unlock();
+    sdw_kick();
+    return x;
+}
+
 void sd_xfer_as_site(int x) {
     sdw_lock();
     if ((unsigned)x < SD_XFERS && s_x[x].state == SDX_OPENING) {
@@ -212,6 +245,20 @@ enum sd_xstate sd_xfer_state(int x) {
 
 uint64_t sd_xfer_size(int x) {
     return s_x[x].size;
+}
+
+bool sd_xfer_partial(int x, uint64_t *start, uint64_t *end, uint64_t *total) {
+    if (x < 0 || x >= SD_XFERS || !s_x[x].is_partial) {
+        return false;
+    }
+    if (start) { *start = s_x[x].range_start; }
+    if (end) { *end = s_x[x].range_end; }
+    if (total) { *total = s_x[x].total_size; }
+    return true;
+}
+
+uint64_t sd_xfer_total_size(int x) {
+    return (x >= 0 && x < SD_XFERS) ? s_x[x].total_size : 0;
 }
 
 const char *sd_xfer_mime(int x) {
@@ -661,12 +708,46 @@ static void run_get_file(struct xfer *t) {
         finish(t, SDX_FAIL, 404, 0, "not found");
         return;
     }
-    sdw_lock();
-    t->size = ls_size(f);
-    t->mime = mime_of(t->path);
-    t->gzip = ends_gz(t->path);
-    t->state = SDX_STREAM;
-    sdw_unlock();
+    uint64_t full_size = ls_size(f);
+    http_range_t rng;
+    http_range_status_t rst = t->range_hdr[0]
+        ? http_range_parse_str(t->range_hdr, full_size, &rng)
+        : HTTP_RANGE_NONE;
+    if (rst == HTTP_RANGE_UNSATISFIABLE) {
+        ls_close(f);
+        sdw_lock();
+        t->total_size = full_size;
+        sdw_unlock();
+        finish(t, SDX_FAIL, 416, 0, "range not satisfiable");
+        return;
+    }
+    if (rst == HTTP_RANGE_OK) {
+        if (rng.start > 0 && ls_seek(f, rng.start) != LS_OK) {
+            ls_close(f);
+            finish(t, SDX_FAIL, 500, 0, "seek failed");
+            return;
+        }
+        sdw_lock();
+        t->is_partial = true;
+        t->total_size = full_size;
+        t->range_start = rng.start;
+        t->range_end = rng.end;
+        t->size = rng.len;
+        /* Never send Content-Encoding: gzip on 206 byte slices so clients get raw stored bytes. */
+        t->mime = ends_gz(t->path) ? "application/octet-stream" : mime_of(t->path);
+        t->gzip = false;
+        t->state = SDX_STREAM;
+        sdw_unlock();
+    } else {
+        sdw_lock();
+        t->is_partial = false;
+        t->total_size = full_size;
+        t->size = full_size;
+        t->mime = mime_of(t->path);
+        t->gzip = ends_gz(t->path);
+        t->state = SDX_STREAM;
+        sdw_unlock();
+    }
     uint64_t left = t->size;
     while (left) {
         uint32_t space = ring_space(t);
@@ -684,6 +765,9 @@ static void run_get_file(struct xfer *t) {
         uint32_t off = t->wr % SD_XFER_BUF;
         uint32_t contig = SD_XFER_BUF - off < space ? SD_XFER_BUF - off : space;
         uint32_t want = contig / CHUNK * CHUNK;
+        if (want == 0) {
+            want = contig;
+        }
         if (want > left) {
             want = (uint32_t)left;
         }
@@ -704,7 +788,7 @@ static void run_get_file(struct xfer *t) {
         }
     }
     ls_close(f);
-    finish(t, SDX_DONE, 200, 0, NULL);
+    finish(t, SDX_DONE, t->is_partial ? 206 : 200, 0, NULL);
 }
 
 static void run_get(struct xfer *t) {

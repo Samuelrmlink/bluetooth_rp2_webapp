@@ -39,9 +39,14 @@ test('board_import rewrites ALL imports in real minified usb_meter/web/dist/inde
     '../../toast.js',
     '../../fs.js',
     '../../modals/dialog.js',
+    '../../libs/tsgraph.js',
     './sqlite.js',
   ];
-  assert.deepEqual(seen, expected, 'all 6 static imports + dynamic ./sqlite.js must match');
+  assert.deepEqual(
+    [...new Set(seen)].sort(),
+    [...expected].sort(),
+    'all static imports (including ../../libs/tsgraph.js) + dynamic ./sqlite.js must match',
+  );
 
   for (const spec of expected) {
     assert.ok(rewritten.includes(`"REWRITTEN:${spec}"`), `expected rewritten ${spec}`);

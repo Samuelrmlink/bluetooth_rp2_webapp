@@ -123,6 +123,7 @@ export class BTGWBluetooth extends SmpClient {
     this.bleWriteChunk = 180;
 
     this._nusBuf = '';
+    this._nusDec = new TextDecoder();
     this._nusWriteQueue = Promise.resolve();
 
     this._onDisconnectedBound = () => this._handleDisconnect();
@@ -418,6 +419,7 @@ export class BTGWBluetooth extends SmpClient {
       this._smpPending = null;
     }
     this._nusBuf = '';
+    this._nusDec = new TextDecoder();
     this._smpRx = [];
     this._smpRxLen = 0;
     this._smpRxWant = null;
@@ -429,8 +431,15 @@ export class BTGWBluetooth extends SmpClient {
 
   _onNusNotify(ev) {
     const dv = ev.target.value;
-    const chunk = textDec.decode(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength));
+    const chunk = this._nusDec.decode(
+      new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength),
+      { stream: true },
+    );
     this._nusBuf += chunk;
+    if (this._nusBuf.length > 32768) {
+      this._nusBuf = '';
+      return;
+    }
     let idx;
     while ((idx = this._nusBuf.indexOf('\n')) >= 0) {
       const line = this._nusBuf.slice(0, idx).replace(/\r$/, '');

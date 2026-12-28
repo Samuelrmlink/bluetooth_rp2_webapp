@@ -48,6 +48,9 @@ import { badPath, encodeTar, appendTar } from '../tar.js';
 import { gestureOf } from '../editor/select.js';
 import { createJobs, byteLine, byteFrac, fileLine, jobError } from '../editor/jobs.js';
 import { readChunks, writeChunks } from '../xfer/wsfile.js';
+import { TransferPacer, PACE_MODES } from '../xfer/pacer.js';
+import { exportBoardFile, EXPORT_FORMATS, suggestedFilename } from '../xfer/exporters.js';
+import { getTransferBar } from '../xfer/transfer-bar.js';
 import { JobList } from '../editor/joblist.js';
 import { archivePlan, pruneCovered } from '../editor/archive.js';
 import {
@@ -3119,10 +3122,16 @@ export class EditorWindow {
       inPicked: this.tree.picked.has(path),
       selected: this.tree.picked.has(path),
     }).map((it) => ({ label: it.label, keep: it.keep, cls: it.danger ? 'sm-danger' : '', fn: () => this._fileAct(it.id, node, it) }));
+    const anchor = this._files.querySelector(`.ft-row[data-path="${CSS.escape(path)}"]`) || row;
+    if (!node.dir) {
+      const dlIdx = items.findIndex((it) => it.label === 'Download');
+      const expItem = { label: 'Download / Export…', fn: () => this.openExportPopover(path, anchor) };
+      if (dlIdx >= 0) items.splice(dlIdx + 1, 0, expItem);
+      else items.push(expItem);
+    }
     this.tree.menuPath = path;
     this.tree.invalidate();
     this.tree.render();
-    const anchor = this._files.querySelector(`.ft-row[data-path="${CSS.escape(path)}"]`) || row;
     this._menu = openCellMenu(this.app, {
       anchor, menuEl: this._fileMenu, title: node.dir ? `${path}/` : path, items, value: path,
       info: node.dir ? dirInfo(node.children) : this._fileLine(node, siblings),
@@ -3546,7 +3555,7 @@ export class EditorWindow {
       if (job.signal.aborted) { job.aborted(); break; }
       const f = list[i];
       const dest = dir ? `${dir}/${f.name}` : f.name;
-      job.set(`Uploading ${f.name} · HTTP · ${i + 1} of ${list.length}`, list.length ? i / list.length : 0);
+      job.set(`Uploading ${f.name} · ${fsVia()} · ${i + 1} of ${list.length}`, list.length ? i / list.length : 0);
       const r = await fs.write(dest, f);
       if (job.signal.aborted) { job.aborted(); break; }
       if (!r.ok) {
@@ -3570,7 +3579,7 @@ export class EditorWindow {
     if (b && !b.binary) {
       const job = this._job(`Downloading ${name}`);
       const text = path === this.path ? this.core.value : b.text;
-      job.set(byteLine('Downloading', name, text.length, text.length, 'HTTP'));
+      job.set(byteLine('Downloading', name, text.length, text.length, fsVia()));
       this._saveBlob(new Blob([text], { type: 'text/plain' }), name);
       job.done(`Downloaded ${name}`);
       return;
@@ -3589,6 +3598,107 @@ export class EditorWindow {
     }
     this._saveBlob(new Blob([out]), name);
     job.done(`Downloaded ${name}`);
+  }
+
+  openExportPopover(path = this.path, anchor = null) {
+    if (!path || this._isVirtual(path)) return;
+    if (!this._exportPop) {
+      const pop = document.createElement('div');
+      pop.className = 'pane-settings ed-export-pop';
+      pop.hidden = true;
+      pop.style.minWidth = '250px';
+      pop.innerHTML = `
+        <div class="row" style="font-weight:600;margin-bottom:6px;word-break:break-all" data-role="path"></div>
+        <div class="row" style="margin-bottom:6px;gap:8px;align-items:center">
+          <label style="min-width:52px">Format</label>
+          <select data-role="fmt" style="flex:1"></select>
+        </div>
+        <div class="row" style="margin-bottom:6px;gap:8px;align-items:center">
+          <label style="min-width:52px">Speed</label>
+          <select data-role="speed" style="flex:1"></select>
+        </div>
+        <div class="dim" data-role="via" style="margin-bottom:8px;font-size:11px"></div>
+        <div class="row" style="justify-content:flex-end;gap:6px">
+          <button type="button" class="pane-btn" data-role="cancel">Cancel</button>
+          <button type="button" class="pane-btn" data-role="go">Download</button>
+        </div>`;
+      const fmtSel = pop.querySelector('[data-role="fmt"]');
+      for (const f of Object.values(EXPORT_FORMATS)) {
+        const opt = document.createElement('option');
+        opt.value = f.id;
+        opt.textContent = f.label;
+        fmtSel.appendChild(opt);
+      }
+      const speedSel = pop.querySelector('[data-role="speed"]');
+      for (const m of Object.values(PACE_MODES)) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = m.id === 'auto' ? 'Auto (Adaptive)' : `${m.label} (${Math.round(m.maxBytesPerSec / 1024)} KB/s)`;
+        speedSel.appendChild(opt);
+      }
+      pop.querySelector('[data-role="cancel"]').addEventListener('click', () => this.app.popover?.close());
+      pop.querySelector('[data-role="go"]').addEventListener('click', () => {
+        const target = pop.dataset.path;
+        const format = fmtSel.value || 'raw';
+        const paceMode = speedSel.value || 'auto';
+        this.app.popover?.close();
+        if (target) this.startBackgroundExport(target, { format, paceMode });
+      });
+      this.el.appendChild(pop);
+      this._exportPop = pop;
+    }
+
+    const pop = this._exportPop;
+    pop.dataset.path = path;
+    pop.querySelector('[data-role="path"]').textContent = _peerTabs ? `${path} [${_peerTabs}]` : path;
+    const t = this.ws?.transport || 'ws';
+    const viaNote = t === 'ble' ? 'Paced over BLE (zero extra sockets)'
+      : t === 'serial' ? 'Paced over Serial (zero extra sockets)'
+      : this.app?.prefs?.preferHttpBulk ? 'Paced HTTP Range slices (16–48 KiB)'
+      : 'Paced over existing WebSocket (zero extra sockets)';
+    pop.querySelector('[data-role="via"]').textContent = viaNote;
+    const hostAnchor = (anchor && anchor.isConnected) ? anchor : (this._titlebar || this.el);
+    this.app.popover?.open(hostAnchor, pop, 'editor-export');
+  }
+
+  startBackgroundExport(path, { format = 'raw', paceMode = 'auto' } = {}) {
+    if (!path || this._isVirtual(path)) return null;
+    const filename = suggestedFilename(path, format);
+    const pacer = new TransferPacer({ mode: paceMode });
+    const ac = new AbortController();
+    const initialVia = this.ws?.transport === 'ble' ? 'BLE'
+      : this.ws?.transport === 'serial' ? 'Serial'
+      : this.app?.prefs?.preferHttpBulk ? 'HTTP Range' : 'WS';
+    const handle = getTransferBar().track({
+      filename,
+      via: initialVia,
+      pacer,
+      abortController: ac,
+    });
+    const run = exportBoardFile({
+      path,
+      peer: _peerTabs || '',
+      app: this.app,
+      ws: this.ws,
+      format,
+      paceMode,
+      pacer,
+      signal: ac.signal,
+      onProgress: (p) => handle.update(p),
+    }).then((res) => {
+      if (res.aborted) {
+        handle.aborted();
+        this._say(`Cancelled export of ${filename}`);
+      } else if (!res.ok) {
+        handle.fail(jobError(res.error));
+        this._say(`Export failed (${filename}): ${jobError(res.error)}`, 'err');
+      } else {
+        handle.done(`Saved ${res.filename} (${bytes(res.outputBytes)})`);
+        this._say(`Exported ${res.filename} (${bytes(res.outputBytes)} via ${res.via})`);
+      }
+      return res;
+    });
+    return run;
   }
 
   // The socket this editor already holds. A page opened on one board does
@@ -3611,6 +3721,107 @@ export class EditorWindow {
     }
     this._saveBlob(new Blob([out]), name);
     job.done(`Downloaded ${name}`);
+  }
+
+  openExportPopover(path = this.path, anchor = null) {
+    if (!path || this._isVirtual(path)) return;
+    if (!this._exportPop) {
+      const pop = document.createElement('div');
+      pop.className = 'pane-settings ed-export-pop';
+      pop.hidden = true;
+      pop.style.minWidth = '250px';
+      pop.innerHTML = `
+        <div class="row" style="font-weight:600;margin-bottom:6px;word-break:break-all" data-role="path"></div>
+        <div class="row" style="margin-bottom:6px;gap:8px;align-items:center">
+          <label style="min-width:52px">Format</label>
+          <select data-role="fmt" style="flex:1"></select>
+        </div>
+        <div class="row" style="margin-bottom:6px;gap:8px;align-items:center">
+          <label style="min-width:52px">Speed</label>
+          <select data-role="speed" style="flex:1"></select>
+        </div>
+        <div class="dim" data-role="via" style="margin-bottom:8px;font-size:11px"></div>
+        <div class="row" style="justify-content:flex-end;gap:6px">
+          <button type="button" class="pane-btn" data-role="cancel">Cancel</button>
+          <button type="button" class="pane-btn" data-role="go">Download</button>
+        </div>`;
+      const fmtSel = pop.querySelector('[data-role="fmt"]');
+      for (const f of Object.values(EXPORT_FORMATS)) {
+        const opt = document.createElement('option');
+        opt.value = f.id;
+        opt.textContent = f.label;
+        fmtSel.appendChild(opt);
+      }
+      const speedSel = pop.querySelector('[data-role="speed"]');
+      for (const m of Object.values(PACE_MODES)) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = m.id === 'auto' ? 'Auto (Adaptive)' : `${m.label} (${Math.round(m.maxBytesPerSec / 1024)} KB/s)`;
+        speedSel.appendChild(opt);
+      }
+      pop.querySelector('[data-role="cancel"]').addEventListener('click', () => this.app.popover?.close());
+      pop.querySelector('[data-role="go"]').addEventListener('click', () => {
+        const target = pop.dataset.path;
+        const format = fmtSel.value || 'raw';
+        const paceMode = speedSel.value || 'auto';
+        this.app.popover?.close();
+        if (target) this.startBackgroundExport(target, { format, paceMode });
+      });
+      this.el.appendChild(pop);
+      this._exportPop = pop;
+    }
+
+    const pop = this._exportPop;
+    pop.dataset.path = path;
+    pop.querySelector('[data-role="path"]').textContent = _peerTabs ? `${path} [${_peerTabs}]` : path;
+    const t = this.ws?.transport || 'ws';
+    const viaNote = t === 'ble' ? 'Paced over BLE (zero extra sockets)'
+      : t === 'serial' ? 'Paced over Serial (zero extra sockets)'
+      : this.app?.prefs?.preferHttpBulk ? 'Paced HTTP Range slices (16–48 KiB)'
+      : 'Paced over existing WebSocket (zero extra sockets)';
+    pop.querySelector('[data-role="via"]').textContent = viaNote;
+    const hostAnchor = (anchor && anchor.isConnected) ? anchor : (this._titlebar || this.el);
+    this.app.popover?.open(hostAnchor, pop, 'editor-export');
+  }
+
+  startBackgroundExport(path, { format = 'raw', paceMode = 'auto' } = {}) {
+    if (!path || this._isVirtual(path)) return null;
+    const filename = suggestedFilename(path, format);
+    const pacer = new TransferPacer({ mode: paceMode });
+    const ac = new AbortController();
+    const initialVia = this.ws?.transport === 'ble' ? 'BLE'
+      : this.ws?.transport === 'serial' ? 'Serial'
+      : this.app?.prefs?.preferHttpBulk ? 'HTTP Range' : 'WS';
+    const handle = getTransferBar().track({
+      filename,
+      via: initialVia,
+      pacer,
+      abortController: ac,
+    });
+    const run = exportBoardFile({
+      path,
+      peer: _peerTabs || '',
+      app: this.app,
+      ws: this.ws,
+      format,
+      paceMode,
+      pacer,
+      signal: ac.signal,
+      onProgress: (p) => handle.update(p),
+    }).then((res) => {
+      if (res.aborted) {
+        handle.aborted();
+        this._say(`Cancelled export of ${filename}`);
+      } else if (!res.ok) {
+        handle.fail(jobError(res.error));
+        this._say(`Export failed (${filename}): ${jobError(res.error)}`, 'err');
+      } else {
+        handle.done(`Saved ${res.filename} (${bytes(res.outputBytes)})`);
+        this._say(`Exported ${res.filename} (${bytes(res.outputBytes)} via ${res.via})`);
+      }
+      return res;
+    });
+    return run;
   }
 
   async uploadWs(files, dir = this.tree.currentDir, node) {
@@ -3835,7 +4046,7 @@ export class EditorWindow {
   _actStates() {
     const s = new Map();
     const file = !!this.path && !this._isVirtual(this.path);
-    for (const act of ['save', 'download', 'rename', 'delete', 'reload']) s.set(act, { disabled: !file });
+    for (const act of ['save', 'download', 'export', 'rename', 'delete', 'reload']) s.set(act, { disabled: !file });
     const pexOff = !this._pexUsable();
     const name = this._activePex();
     s.set('pexpart', { hidden: pexOff });
@@ -3945,6 +4156,9 @@ export class EditorWindow {
       return null;
     };
     const items = selectionItems(picked).map((it) => ({ label: it.label, cls: it.danger ? 'sm-danger' : '', fn: () => run(it.id) }));
+    if (one && !one.dir) {
+      items.splice(1, 0, { label: 'Download / Export…', fn: () => this.openExportPopover(one.path, this._sel) });
+    }
     this._menu = openCellMenu(this.app, {
       anchor: this._sel, menuEl: this._fileMenu, title: selectionLabel(picked.length, picked.filter((p) => p.dir).length), items,
       info: picked.map((p) => p.path).slice(0, 4).join(', ') + (picked.length > 4 ? ` and ${picked.length - 4} more` : ''),
@@ -3958,6 +4172,7 @@ export class EditorWindow {
   _act_upload() { this._uploadVia = ''; this._uploadDir = undefined; this._upload.click(); }
   _act_save() { return this.save(); }
   _act_download() { return this.download(); }
+  _act_export() { return this.openExportPopover(this.path, this._titlebar); }
   _act_build() { return this.build(); }
   _act_brun() { return this.build({ run: true }); }
   _act_pexstart() { return this._pexStart(this._activePex()); }

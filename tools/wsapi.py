@@ -49,6 +49,8 @@ class WS:
             h = self._need(2)
         except (socket.timeout, TimeoutError):
             return None
+        if timeout is not None and timeout < 5.0:
+            self.s.settimeout(5.0)
         ln = h[1] & 0x7F
         if ln == 126:
             ln = struct.unpack(">H", self._need(2))[0]

@@ -29,9 +29,17 @@ function loadAdv(app, box, openAfter = false) {
   if (box.mod) { open(); return Promise.resolve(box.mod); }
   if (box.p) return openAfter ? box.p.then((m) => (m && !box.dead && open(), m)) : box.p;
   box.set?.(`Loading ${ADV_ENTRY}…`, '', 'Loading…', true);
+  const fmtKb = (n) => (n < 1024 ? `${Math.round(n)} B` : `${(n / 1024).toFixed(1)} KB`);
+  const onProgress = ({ label, got, total, via } = {}) => {
+    if (box.dead || instances.get(app) !== box) return;
+    const nm = label || ADV_ENTRY;
+    const pct = total > 0 ? ` ${Math.min(100, Math.round((got / total) * 100))}%` : '';
+    const sz = total > 0 ? ` (${fmtKb(got)} / ${fmtKb(total)}${via ? ` · ${via}` : ''})` : (got > 0 ? ` (${fmtKb(got)}${via ? ` · ${via}` : ''})` : '');
+    box.set?.(`Loading ${nm}${sz}…`, '', `Loading${pct}…`, true);
+  };
   return (box.p = (async () => {
     try {
-      const mod = await (typeof app?.importBoardModule === 'function' ? app.importBoardModule(ADV_ENTRY) : import(`/${ADV_ENTRY}`));
+      const mod = await (typeof app?.importBoardModule === 'function' ? app.importBoardModule(ADV_ENTRY, { onProgress }) : import(`/${ADV_ENTRY}`));
       if (box.dead || instances.get(app) !== box) return null;
       if (typeof mod?.register !== 'function') throw new Error('Missing register(app)');
       mod.register(app, box.saved);

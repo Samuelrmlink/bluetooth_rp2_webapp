@@ -71,7 +71,8 @@ MIME = {
 
 CORS_ORIGIN = "*"
 CORS_METHODS = "GET, POST, PUT, DELETE, OPTIONS"
-CORS_HEADERS = "Content-Type"
+CORS_HEADERS = "Content-Type, Range"
+CORS_EXPOSE = "Content-Range, Accept-Ranges, Content-Length"
 
 
 class ConfigError(Exception):
@@ -726,6 +727,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", CORS_ORIGIN)
         self.send_header("Access-Control-Allow-Methods", CORS_METHODS)
         self.send_header("Access-Control-Allow-Headers", CORS_HEADERS)
+        self.send_header("Access-Control-Expose-Headers", CORS_EXPOSE)
 
     def _send(self, code, body, content_type="application/json", extra=None):
         if isinstance(body, str):
@@ -919,6 +921,7 @@ class Handler(BaseHTTPRequestHandler):
     def _forward_http(self, ip, port, method, target, body):
         """Proxy one request. Raises OSError only before the status is sent."""
         ctype = self.headers.get("Content-Type")
+        req_range = self.headers.get("Range")
         req = [
             f"{method} {target} HTTP/1.1",
             f"Host: {_host_header(ip, port)}",
@@ -928,6 +931,8 @@ class Handler(BaseHTTPRequestHandler):
             req.append(f"Content-Length: {len(body)}")
         if ctype:
             req.append(f"Content-Type: {ctype}")
+        if req_range:
+            req.append(f"Range: {req_range}")
         raw = ("\r\n".join(req) + "\r\n\r\n").encode()
         if body:
             raw += body
@@ -939,6 +944,8 @@ class Handler(BaseHTTPRequestHandler):
             status, headers = _header_map(head)
             resp_type = headers.get("content-type", "application/octet-stream")
             encoding = headers.get("content-encoding")
+            content_range = headers.get("content-range")
+            accept_ranges = headers.get("accept-ranges")
             length_hdr = headers.get("content-length")
             known = bool(length_hdr) and length_hdr.isdigit()
             declared = int(length_hdr) if known else None
@@ -963,6 +970,10 @@ class Handler(BaseHTTPRequestHandler):
             self._cors()
             if encoding:
                 self.send_header("Content-Encoding", encoding)
+            if content_range:
+                self.send_header("Content-Range", content_range)
+            if accept_ranges:
+                self.send_header("Accept-Ranges", accept_ranges)
             self.send_header("Content-Length", str(declared))
             self.end_headers()
             if self.command == "HEAD":
@@ -1469,6 +1480,7 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, path):
         cfg = self.server.config
         kind, full = "miss", None
+        gz_fallback = False
         if cfg.assets is not None:
             parts = []
             bad = False
@@ -1486,24 +1498,43 @@ class Handler(BaseHTTPRequestHandler):
                 kind, full = cfg.assets.resolve(parts)
         if kind == "miss":
             kind, full = resolve_static(cfg.web, cfg.mounts, path)
+        if kind == "miss" and not path.endswith("/") and not path.lower().endswith(".gz"):
+            gz_kind, gz_full = resolve_static(cfg.web, cfg.mounts, path + ".gz")
+            if gz_kind == "ok":
+                kind, full = "ok", gz_full
+                gz_fallback = True
         if kind == "bad":
             self._json_err(400, "bad path")
             return
         if kind != "ok":
             self._json_err(404, "not found")
             return
-        ext = os.path.splitext(full)[1].lower()
+        logical = full[:-3] if gz_fallback else full
+        ext = os.path.splitext(logical)[1].lower()
         ctype = MIME.get(ext, "application/octet-stream")
+        ae = (self.headers.get("Accept-Encoding") or "").lower()
+        accepts_gz = "gzip" in ae
         web_index = os.path.realpath(os.path.join(cfg.web, "index.html"))
-        is_main_index = os.path.realpath(full) == web_index
+        is_main_index = os.path.realpath(logical) == web_index
         if is_main_index and not cfg.direct:
             with open(full, "rb") as handle:
                 raw = handle.read()
+            if gz_fallback:
+                try:
+                    raw = gzip.decompress(raw)
+                except OSError:
+                    pass
             raw = _inject_hosted_meta(raw, bool(cfg.packs))
+            send_gz = gz_fallback and accepts_gz
+            if send_gz:
+                raw = gzip.compress(raw)
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            if send_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self._cors()
             self.end_headers()
             if self.command != "HEAD":
@@ -1512,21 +1543,50 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             return
-        is_index = os.path.basename(full).lower() in ("index.html", "index.htm")
+        is_index = os.path.basename(logical).lower() in ("index.html", "index.htm")
         if not is_index and self._has_version_query():
             cache_control = "public, max-age=31536000, immutable"
         else:
             cache_control = "no-store"
-        size = os.path.getsize(full)
+        serve_path = full
+        send_gz = gz_fallback
+        if not gz_fallback and ext != ".gz" and accepts_gz:
+            gz_sibling = full + ".gz"
+            if os.path.isfile(gz_sibling):
+                serve_path = gz_sibling
+                send_gz = True
+        if gz_fallback and not accepts_gz:
+            with open(serve_path, "rb") as handle:
+                raw = handle.read()
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                pass
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", cache_control)
+            self._cors()
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+            return
+        size = os.path.getsize(serve_path)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", cache_control)
+        if send_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self._cors()
         self.end_headers()
         if self.command == "HEAD":
             return
-        with open(full, "rb") as handle:
+        with open(serve_path, "rb") as handle:
             while True:
                 chunk = handle.read(65536)
                 if not chunk:
@@ -1698,6 +1758,10 @@ def run_server(
         packs = os.path.abspath(packs)
         if not os.path.isdir(packs):
             raise ConfigError(f"packs directory does not exist: {packs}")
+    if apps is None:
+        cand_apps = os.path.join(web, "apps")
+        if os.path.isdir(cand_apps):
+            apps = cand_apps
     try:
         store = open_store(apps, default_imports() if imports is None else imports)
     except AssetError as exc:

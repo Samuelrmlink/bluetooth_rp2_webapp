@@ -88,6 +88,7 @@ export class Dropdown {
     this._showStopped = false;
     this._probing = false;
     this._probed = []; // non-registered PEX windows discovered by app.queryWindows()
+    this._probeNote = '';
     this._probeGen = 0;
 
     this._el = document.createElement('div');
@@ -228,6 +229,7 @@ export class Dropdown {
     if (!next) {
       this._probing = false;
       this._probed = [];
+      this._probeNote = '';
       if (this.isOpen) this.refresh();
       return;
     }
@@ -238,18 +240,20 @@ export class Dropdown {
     }
     const gen = this._probeGen;
     this._probing = true;
+    this._probeNote = '';
     if (this.isOpen) this.refresh();
     try {
       const res = await app.queryWindows({
-        includePeers: true,
         includeStopped: true,
         includeBuiltin: false,
       });
       if (gen !== this._probeGen || !this.isOpen) return;
-      this._probed = (res?.windows || []).filter((w) => !w.registered);
+      this._probeNote = res?.transportMessage || '';
+      this._probed = (res?.windows || []).filter((w) => !w.registered && w.backend !== 'unavailable');
     } catch {
       if (gen !== this._probeGen) return;
       this._probed = [];
+      this._probeNote = '';
     } finally {
       if (gen === this._probeGen) {
         this._probing = false;
@@ -514,7 +518,7 @@ export class Dropdown {
         })
       : [];
     const probedSig = filterable && this._showStopped
-      ? `p:${this._probing ? 1 : 0}:${probedVisible.map((w) => `${w.id}:${w.backend}`).join(',')}`
+      ? `p:${this._probing ? 1 : 0}:${this._probeNote}:${probedVisible.map((w) => `${w.id}:${w.backend}`).join(',')}`
       : '';
     const sigParts = [this._barSig, probedSig];
     let optIdx = 0;
@@ -621,7 +625,7 @@ export class Dropdown {
       } else if (!probedVisible.length) {
         const msg = document.createElement('div');
         msg.className = 'dropdown-empty';
-        msg.textContent = 'No stopped PEX windows found';
+        msg.textContent = this._probeNote || 'No stopped PEX windows found';
         desired.push(msg);
       } else {
         for (const w of probedVisible) {
@@ -741,6 +745,7 @@ export class Dropdown {
     this._showStopped = false;
     this._probing = false;
     this._probed = [];
+    this._probeNote = '';
     this._probeGen++;
     if (!sel) return;
     sel._trigger?.setAttribute?.('aria-expanded', 'false');

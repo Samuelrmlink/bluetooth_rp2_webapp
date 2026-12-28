@@ -18,7 +18,9 @@ import { DeviceHost } from '../devices/host.js';
 import { SmpClient, WsSmpAdapter } from '../smp.js';
 import { createWsFsBackend, createSmpFsBackend, getTargetHost, isBleFs, mimeForPath } from '../fs.js';
 import { isGz, isGzipBytes, gunzipBytes } from '../gz.js';
-import { boardAssetUrl, clearBoardModuleCache, importBoardModule } from '../board_import.js';
+import { boardAssetUrl, clearBoardModuleCache, importBoardModule, readHostedLocalLibText } from '../board_import.js';
+import { TransferPacer } from '../xfer/pacer.js';
+import { downloadBoardFile, readPacedBoardAsset } from '../xfer/downloader.js';
 import { loadExtensions, unloadExtensions } from '../extensions.js';
 import { startUiHost, compareVersions } from '../uihost.js';
 import { ConsoleWindow } from './console.js';
@@ -56,7 +58,8 @@ function waitOpen(ws, ms = 4000) {
 
 function usePeerBridge(app) {
   return !!(
-    isBleFs()
+    !app?.prefs?.preferHttpBulk
+    || isBleFs()
     || app?.bleLink?.connected
     || app?.serialLink?.connected
     || app?.ws?.transport === 'ble'
@@ -102,7 +105,11 @@ class PeerApp {
   boardAssetUrl(path, opts = {}) {
     return boardAssetUrl(path, {
       ...opts,
-      readBlobFn: opts.readBlobFn || ((p) => this._s.readPeerBlobFast(p)),
+      app: this._s.app,
+      peer: this._s.name,
+      ws: this._s.ws,
+      fallbackFs: this._s.peerSmpFs,
+      readBlobFn: opts.readBlobFn || ((p, cb) => this._s.readPeerBlobFast(p, cb)),
       cacheScope: opts.cacheScope ?? `peer:${this._s.name}`,
       forceBoardFetch: opts.forceBoardFetch ?? true,
     });
@@ -112,7 +119,12 @@ class PeerApp {
     const doImport = this._s.host?._importBoardModule || importBoardModule;
     return doImport(entry, {
       ...opts,
-      readTextFn: opts.readTextFn || ((p) => this._s.readPeerTextFast(p)),
+      app: this._s.app,
+      peer: this._s.name,
+      ws: this._s.ws,
+      fallbackFs: this._s.peerSmpFs,
+      readTextFn: opts.readTextFn || ((p, cb) => this._s.readPeerTextFast(p, cb)),
+      readLocalTextFn: opts.readLocalTextFn || ((p, cb) => this._s.readLocalLibTextFast(p, cb)),
       cacheScope: opts.cacheScope ?? `peer:${this._s.name}`,
       forceBoardFetch: opts.forceBoardFetch ?? true,
     });
@@ -279,6 +291,7 @@ class PeerSession {
   }
 
   _canUseHttpProxy() {
+    if (!this.app?.prefs?.preferHttpBulk) return false;
     if (this._httpProxyUnsupported || this.host?._httpProxyUnsupported) return false;
     if (usePeerBridge(this.app)) return false;
     if (typeof fetch !== 'function') return false;
@@ -286,98 +299,73 @@ class PeerSession {
     return location.protocol === 'http:' || location.protocol === 'https:';
   }
 
-  async _fetchPeerHttpBytes(path) {
+  _wsViaLabel() {
+    const t = this.app?.ws?.transport || this.ws?.transport || 'ws';
+    if (t === 'ble') return 'BLE';
+    if (t === 'serial') return 'Serial';
+    return 'WS';
+  }
+
+  async _fetchPeerHttpBytes(path, onProgress = null) {
     if (!this._canUseHttpProxy()) return null;
     const cleanPath = String(path || '').replace(/^\/+/, '');
     if (!cleanPath || cleanPath.includes('..')) return null;
     const run = async () => {
       if (!this._canUseHttpProxy()) return null;
-      const base = `/api/peer/${encodeURIComponent(this.name)}/api/fs/`;
       const timeoutMs = this.host?._httpTimeoutMs ?? PEER_HTTP_TIMEOUT_MS;
-      const tryOne = async (rel) => {
+      let proxyUnsupported = false;
+      // Bounded HTTP Range slices via downloadBoardFile + TransferPacer so
+      // peer_proxy & single-threaded ESP32 httpd slots are released between
+      // slices and live telemetry/RPCs are never starved.
+      const fetchWithTimeout = async (url, init = {}) => {
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const outer = init.signal;
+        const onOuter = () => { try { ctrl?.abort(); } catch {} };
+        if (outer) {
+          if (outer.aborted) onOuter();
+          else outer.addEventListener('abort', onOuter, { once: true });
+        }
         let timer = null;
-        const opts = ctrl ? { cache: 'no-store', signal: ctrl.signal } : { cache: 'no-store' };
         try {
           const res = await new Promise((resolve, reject) => {
             timer = setTimeout(() => {
-              if (ctrl) { try { ctrl.abort(); } catch {} }
+              try { ctrl?.abort(); } catch {}
               reject(new Error('peer http timeout'));
             }, timeoutMs);
-            fetch(`${base}${rel}`, opts).then(resolve, reject);
+            fetch(url, { ...init, ...(ctrl ? { signal: ctrl.signal } : {}) }).then(resolve, reject);
           });
           if (res.status === 405 || res.status === 501) {
+            proxyUnsupported = true;
             this._httpProxyUnsupported = true;
             if (this.host) this.host._httpProxyUnsupported = true;
-            return { ok: false, status: res.status, unsupported: true };
           }
-          if (res.status === 200) {
-            // Large peer assets (e.g. 114 KB usb_meter/index.js.gz over WireGuard)
-            // legitimately take >5s total, so reset the stall timer on every chunk
-            // instead of aborting a healthy stream at the header timeout.
-            const stallMs = timeoutMs < 1000 ? timeoutMs : Math.max(timeoutMs, 10000);
-            const totalCapMs = timeoutMs < 1000 ? timeoutMs * 4 : Math.max(timeoutMs * 12, 60000);
-            let bytes;
-            if (res.body && typeof res.body.getReader === 'function') {
-              const reader = res.body.getReader();
-              const chunks = [];
-              let total = 0;
-              const deadline = Date.now() + totalCapMs;
-              while (true) {
-                const remain = Math.min(stallMs, Math.max(50, deadline - Date.now()));
-                const step = await new Promise((resolve, reject) => {
-                  if (timer != null) clearTimeout(timer);
-                  timer = setTimeout(() => {
-                    if (ctrl) { try { ctrl.abort(); } catch {} }
-                    try { reader.cancel?.(); } catch {}
-                    reject(new Error('peer http body stall'));
-                  }, remain);
-                  reader.read().then(resolve, reject);
-                });
-                if (step.done) break;
-                if (step.value?.byteLength) {
-                  chunks.push(step.value);
-                  total += step.value.byteLength;
-                }
-              }
-              bytes = new Uint8Array(total);
-              let off = 0;
-              for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
-            } else {
-              const buf = await new Promise((resolve, reject) => {
-                if (timer != null) clearTimeout(timer);
-                timer = setTimeout(() => {
-                  if (ctrl) { try { ctrl.abort(); } catch {} }
-                  reject(new Error('peer http body timeout'));
-                }, Math.max(timeoutMs, 15000));
-                res.arrayBuffer().then(resolve, reject);
-              });
-              bytes = new Uint8Array(buf);
-            }
-            return { ok: true, status: 200, bytes, path: rel };
-          }
-          return { ok: false, status: res.status };
+          return res;
         } finally {
-          if (timer != null) {
-            clearTimeout(timer);
-            timer = null;
-          }
+          if (timer != null) clearTimeout(timer);
+          outer?.removeEventListener?.('abort', onOuter);
         }
       };
+
+      const tryRange = (rel) => downloadBoardFile({
+        path: rel,
+        peer: this.name,
+        app: this.app,
+        ws: this.app?.ws || this.ws,
+        // Disable internal WS fallback here so readPeerTextFast can handle
+        // .gz fallback first and then fall through to paced peerFs (WS + SMP).
+        allowWsFallback: false,
+        preferHttpBulk: true,
+        paceMode: 'auto',
+        fetchFn: fetchWithTimeout,
+        onProgress,
+      });
+
       try {
-        let r = await tryOne(cleanPath);
-        if (!r.ok && r.status === 503) {
-          await new Promise((resolve) => setTimeout(resolve, 150));
-          r = await tryOne(cleanPath);
+        let r = await tryRange(cleanPath);
+        if (!r.ok && !proxyUnsupported && r.status === 404 && !isGz(cleanPath)) {
+          r = await tryRange(`${cleanPath}.gz`);
         }
-        if (!r.ok && !r.unsupported && r.status === 404 && !isGz(cleanPath)) {
-          r = await tryOne(`${cleanPath}.gz`);
-          if (!r.ok && r.status === 503) {
-            await new Promise((resolve) => setTimeout(resolve, 150));
-            r = await tryOne(`${cleanPath}.gz`);
-          }
-        }
-        if (!r.ok) return null;
+        if (!r.ok || !(r.bytes instanceof Uint8Array)) return null;
         let bytes = r.bytes;
         let decompressed = false;
         if (!isGz(cleanPath) && isGzipBytes(bytes)) {
@@ -390,7 +378,7 @@ class PeerSession {
             return null;
           }
         }
-        return { ok: true, bytes, decompressed, path: cleanPath };
+        return { ok: true, bytes, decompressed, path: cleanPath, via: r.via || 'HTTP Range' };
       } catch {
         return null;
       }
@@ -398,21 +386,79 @@ class PeerSession {
     return this.host?._withHttpSlot ? this.host._withHttpSlot(run) : run();
   }
 
-  async readPeerTextFast(path) {
-    const http = await this._fetchPeerHttpBytes(path);
-    if (http?.ok) {
-      return { ok: true, text: new TextDecoder().decode(http.bytes) };
+  async readLocalLibTextFast(path, onProgress = null) {
+    const cleanPath = String(path || '').replace(/^\/+/, '');
+    if (!cleanPath.startsWith('js/libs/') || cleanPath.includes('..')) return { ok: false, status: 404 };
+    // PC host webapp: stream directly from the local PC host (zero MCU traffic).
+    if (this.app?.hostedMode) {
+      return readHostedLocalLibText(cleanPath, { onProgress });
     }
-    return this.peerFs.readText(path);
+    // MCU-hosted webapp: strictly respect app.prefs.preferHttpBulk!
+    // - preferHttpBulk === true  -> bounded HTTP Range slices from local board
+    // - preferHttpBulk === false -> paced WS fs.read from local board (0 extra HTTP sockets)
+    // Falls back cleanly to peer if 404 (e.g. ESP32-C6 without tsgraph.js.gz).
+    if (this.app?.ws && typeof this.app.ws.call === 'function') {
+      return readPacedBoardAsset(cleanPath, {
+        app: this.app,
+        peer: '',
+        paceMode: 'auto',
+        onProgress,
+      });
+    }
+    // Fallback for lightweight unit test fakes without app.ws.call when preferHttpBulk is true
+    if (!this._canUseHttpProxy()) return { ok: false, status: 404 };
+    try {
+      let res = await fetch(`/${cleanPath}`, { cache: 'no-cache' });
+      if (!res.ok && res.status === 404 && !isGz(cleanPath)) {
+        res = await fetch(`/${cleanPath}.gz`, { cache: 'no-cache' });
+      }
+      if (!res.ok) return { ok: false, status: res.status };
+      let bytes = new Uint8Array(await res.arrayBuffer());
+      if (!isGz(cleanPath) && isGzipBytes(bytes)) {
+        bytes = await gunzipBytes(bytes);
+      }
+      onProgress?.({ got: bytes.byteLength, total: bytes.byteLength, via: 'HTTP' });
+      return { ok: true, text: new TextDecoder().decode(bytes), via: 'HTTP' };
+    } catch {
+      return { ok: false, status: 0 };
+    }
   }
 
-  async readPeerBlobFast(path) {
-    const http = await this._fetchPeerHttpBytes(path);
+  async readPeerTextFast(path, onProgress = null) {
+    const http = await this._fetchPeerHttpBytes(path, onProgress);
+    if (http?.ok) {
+      return { ok: true, text: new TextDecoder().decode(http.bytes), via: http.via || 'HTTP Range' };
+    }
+    const pacer = new TransferPacer({ mode: 'auto' });
+    const detach = pacer.attachWs(this.app?.ws || this.ws);
+    const via = this._wsViaLabel();
+    try {
+      return await this.peerFs.readText(path, {
+        pacer,
+        onProgress: onProgress ? (st) => onProgress({ ...st, via }) : undefined,
+      });
+    } finally {
+      detach();
+    }
+  }
+
+  async readPeerBlobFast(path, onProgress = null) {
+    const http = await this._fetchPeerHttpBytes(path, onProgress);
     if (http?.ok) {
       const cleanPath = String(path || '').replace(/^\/+/, '');
-      return { ok: true, blob: new Blob([http.bytes], { type: mimeForPath(cleanPath) }) };
+      return { ok: true, blob: new Blob([http.bytes], { type: mimeForPath(cleanPath) }), via: http.via || 'HTTP Range' };
     }
-    return this.peerFs.readBlob(path);
+    const pacer = new TransferPacer({ mode: 'auto' });
+    const detach = pacer.attachWs(this.app?.ws || this.ws);
+    const via = this._wsViaLabel();
+    try {
+      return await this.peerFs.readBlob(path, {
+        pacer,
+        onProgress: onProgress ? (st) => onProgress({ ...st, via }) : undefined,
+      });
+    } finally {
+      detach();
+    }
   }
 
   trackExtraId(id) {
@@ -841,10 +887,7 @@ export class PeerHost {
       const cacheScope = `peer:${name}`;
       const peerImport = (entry, rev) => row.session.facade.importBoardModule(entry, { rev });
       await loadExtensions(row.session.facade, {
-        listDir: async (d) => {
-          const r = await row.session.ws.call('fs.list', { path: d });
-          return (r?.entries || []).map((e) => ({ name: e.name, path: e.path, size: e.size || 0, dir: !!e.dir }));
-        },
+        listDir: (d) => row.session.peerFs.list(d),
         absent: async () => false,
         importModule: peerImport,
         cacheScope,

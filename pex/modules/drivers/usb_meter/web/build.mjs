@@ -33,6 +33,11 @@ function btgwExternalPlugin({ externalSqlite = false } = {}) {
         }
         if (args.path.startsWith('.') || args.path.startsWith('/')) {
           const resolved = path.resolve(args.resolveDir, args.path);
+          const tsgraphDir = path.join(WEB_JS_DIR, 'libs', 'tsgraph');
+          const tsgraphFile = path.join(WEB_JS_DIR, 'libs', 'tsgraph.js');
+          if (resolved === tsgraphFile || resolved.startsWith(tsgraphDir + path.sep)) {
+            return { path: '../../libs/tsgraph.js', external: true };
+          }
           if (resolved.startsWith(WEB_JS_DIR + path.sep)) {
             const rel = path.relative(WEB_JS_DIR, resolved).split(path.sep).join('/');
             return { path: `../../${rel}`, external: true };

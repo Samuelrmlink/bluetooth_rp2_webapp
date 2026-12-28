@@ -8,6 +8,7 @@
 #include "board.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,7 @@
 #include "img_mgmt.h"
 #include "mdns_adv.h"
 #include "net/eth_w5500.h"
+#include "net/http_range.h"
 #include "net/wg.h"
 #include "net/ws_link.h"
 #include "ota/smp.h"
@@ -87,8 +89,20 @@ int pex_json_bool(const char *json, const char *path, int *out);
 static void cors(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, Range");
+    httpd_resp_set_hdr(req, "Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+}
+
+static esp_err_t send_416(httpd_req_t *req, uint64_t total) {
+    char cr[48];
+    snprintf(cr, sizeof cr, "bytes */%llu", (unsigned long long)total);
+    cors(req);
+    httpd_resp_set_status(req, "416 Range Not Satisfiable");
+    httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
+    httpd_resp_set_hdr(req, "Content-Range", cr);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, "{\"ok\":false,\"error\":\"range not satisfiable\"}", HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t send_status(httpd_req_t *req, const char *status, const char *type, const char *body) {
@@ -184,17 +198,36 @@ static esp_err_t fs_get(httpd_req_t *req) {
     }
     size_t sz = 0;
     if (!fs_stat(path, &sz)) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    char range_hdr[64] = "";
+    bool has_range = (httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof range_hdr) == ESP_OK);
+    http_range_t rng;
+    http_range_status_t rst = has_range ? http_range_parse_str(range_hdr, (uint64_t)sz, &rng) : HTTP_RANGE_NONE;
+    if (rst == HTTP_RANGE_UNSATISFIABLE) {
+        return send_416(req, (uint64_t)sz);
+    }
     fs_rd_t *f = fs_open_read(path, NULL);
     if (!f) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
     cors(req);
-    httpd_resp_set_status(req, "200 OK");
+    httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
+    char content_range[64];
+    uint32_t off = 0;
+    uint32_t end_off = (uint32_t)sz;
+    if (rst == HTTP_RANGE_OK) {
+        snprintf(content_range, sizeof content_range, "bytes %llu-%llu/%llu",
+                 (unsigned long long)rng.start, (unsigned long long)rng.end, (unsigned long long)sz);
+        httpd_resp_set_status(req, "206 Partial Content");
+        httpd_resp_set_hdr(req, "Content-Range", content_range);
+        off = (uint32_t)rng.start;
+        end_off = (uint32_t)(rng.start + rng.len);
+    } else {
+        httpd_resp_set_status(req, "200 OK");
+    }
     httpd_resp_set_type(req, "application/octet-stream");
     uint8_t chunk[1024];
-    uint32_t off = 0;
     esp_err_t er = ESP_OK;
-    bool hdr_checked = false;
-    while (off < sz) {
-        uint32_t n = sz - off > sizeof chunk ? sizeof chunk : (uint32_t)(sz - off);
+    bool hdr_checked = (rst == HTTP_RANGE_OK);
+    while (off < end_off) {
+        uint32_t n = end_off - off > sizeof chunk ? sizeof chunk : (uint32_t)(end_off - off);
         if (fs_pread(f, off, chunk, n) != (int)n) { er = ESP_FAIL; break; }
         if (!hdr_checked) {
             hdr_checked = true;
@@ -202,7 +235,7 @@ static esp_err_t fs_get(httpd_req_t *req) {
                 httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
             }
         }
-        if (httpd_resp_send_chunk(req, (const char *)chunk, n) != ESP_OK) { er = ESP_FAIL; break; }
+        if (httpd_resp_send_chunk(req, (const char *)chunk, (ssize_t)n) != ESP_OK) { er = ESP_FAIL; break; }
         off += n;
     }
     fs_close_read(f);
@@ -1444,16 +1477,47 @@ static esp_err_t sd_files_get(httpd_req_t *req) {
         return e;
     }
     if (!have_st) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    uint64_t total = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
+    char range_hdr[64] = "";
+    bool has_range = (httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof range_hdr) == ESP_OK);
+    http_range_t rng;
+    http_range_status_t rst = has_range ? http_range_parse_str(range_hdr, total, &rng) : HTTP_RANGE_NONE;
+    if (rst == HTTP_RANGE_UNSATISFIABLE) {
+        return send_416(req, total);
+    }
     FILE *fp = fopen(vpath, "rb");
     if (!fp) return send_json(req, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    if (rst == HTTP_RANGE_OK && rng.start > 0) {
+        if (rng.start > (uint64_t)LONG_MAX || fseek(fp, (long)rng.start, SEEK_SET) != 0) {
+            fclose(fp);
+            return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"seek failed\"}");
+        }
+    }
     cors(req);
-    httpd_resp_set_status(req, "200 OK");
+    httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
+    char content_range[64];
+    uint64_t left = total;
+    if (rst == HTTP_RANGE_OK) {
+        snprintf(content_range, sizeof content_range, "bytes %llu-%llu/%llu",
+                 (unsigned long long)rng.start, (unsigned long long)rng.end, (unsigned long long)total);
+        httpd_resp_set_status(req, "206 Partial Content");
+        httpd_resp_set_hdr(req, "Content-Range", content_range);
+        left = rng.len;
+    } else {
+        httpd_resp_set_status(req, "200 OK");
+    }
     httpd_resp_set_type(req, "application/octet-stream");
     uint8_t chunk[1024];
     esp_err_t er = ESP_OK;
-    bool hdr_checked = false;
-    size_t n;
-    while ((n = fread(chunk, 1, sizeof chunk, fp)) > 0) {
+    bool hdr_checked = (rst == HTTP_RANGE_OK);
+    while (rst == HTTP_RANGE_OK ? (left > 0) : true) {
+        size_t want = sizeof chunk;
+        if (rst == HTTP_RANGE_OK && left < want) want = (size_t)left;
+        size_t n = fread(chunk, 1, want, fp);
+        if (n == 0) {
+            if (rst == HTTP_RANGE_OK && left > 0) er = ESP_FAIL;
+            break;
+        }
         if (!hdr_checked) {
             hdr_checked = true;
             if (path_is_gz(rel) && n >= 2 && chunk[0] == 0x1fu && chunk[1] == 0x8bu) {
@@ -1461,6 +1525,7 @@ static esp_err_t sd_files_get(httpd_req_t *req) {
             }
         }
         if (httpd_resp_send_chunk(req, (const char *)chunk, (ssize_t)n) != ESP_OK) { er = ESP_FAIL; break; }
+        if (rst == HTTP_RANGE_OK) left -= n;
     }
     if (ferror(fp)) er = ESP_FAIL;
     fclose(fp);
@@ -3121,6 +3186,7 @@ void http_api_start(void) {
     cfg.server_port = 80;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.max_uri_handlers = 40;
+    cfg.max_resp_headers = 12;
     cfg.lru_purge_enable = true;
     cfg.keep_alive_enable = true;
     cfg.keep_alive_idle = 20;

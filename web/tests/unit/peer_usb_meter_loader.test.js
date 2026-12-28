@@ -218,9 +218,12 @@ test('board_import: loadBoardModuleBlob defers dynamic board-local imports (incl
 
   const realUsbMeterPath = resolve(REPO_ROOT, 'pex/modules/drivers/usb_meter/web/dist/index.js');
   const realUsbMeterSrc = readFileSync(realUsbMeterPath, 'utf8');
+  const realTsgraphPath = resolve(REPO_ROOT, 'web/js/libs/tsgraph/dist/tsgraph.js');
+  const realTsgraphSrc = readFileSync(realTsgraphPath, 'utf8');
 
   const files = {
     'js/pexui/usb_meter/index.js': realUsbMeterSrc,
+    'js/libs/tsgraph.js': realTsgraphSrc,
     'js/pexui/usb_meter/sqlite.js': 'import { h } from "./sqlite_helper.js"; export const parseCaptureDb = () => h;',
     'js/pexui/usb_meter/sqlite_helper.js': 'export const h = "parsed-ok";',
     'js/pexui/demo/index.js': 'import { s } from "./static_sib.js"; export const go = () => import("./lazy_sib.js");',
@@ -256,7 +259,11 @@ test('board_import: loadBoardModuleBlob defers dynamic board-local imports (incl
       },
     });
 
-    assert.deepEqual(fetchedMeter, ['js/pexui/usb_meter/index.js'], 'sqlite.js must NOT be downloaded eagerly');
+    assert.deepEqual(
+      fetchedMeter,
+      ['js/pexui/usb_meter/index.js', 'js/libs/tsgraph.js'],
+      'tsgraph.js resolved as shared board lib; sqlite.js must NOT be downloaded eagerly',
+    );
     const meterRewritten = await stub.blobs.get(meterUrl).text();
     const dynMatch = /globalThis\.__btgwBoardDynImport\("([^"]+)","js\/pexui\/usb_meter\/sqlite\.js"\)/.exec(meterRewritten);
     assert.ok(dynMatch, 'dynamic import("./sqlite.js") rewritten to globalThis.__btgwBoardDynImport(...)');
@@ -273,6 +280,7 @@ test('board_import: loadBoardModuleBlob defers dynamic board-local imports (incl
     const mod1 = await globalThis.__btgwBoardDynImport(token, 'js/pexui/usb_meter/sqlite.js');
     assert.deepEqual(fetchedMeter, [
       'js/pexui/usb_meter/index.js',
+      'js/libs/tsgraph.js',
       'js/pexui/usb_meter/sqlite.js',
       'js/pexui/usb_meter/sqlite_helper.js',
     ]);
@@ -282,7 +290,7 @@ test('board_import: loadBoardModuleBlob defers dynamic board-local imports (incl
     // Second invocation reuses cached promise without refetching
     const mod2 = await globalThis.__btgwBoardDynImport(token, 'js/pexui/usb_meter/sqlite.js');
     assert.equal(mod2, mod1);
-    assert.equal(fetchedMeter.length, 3);
+    assert.equal(fetchedMeter.length, 4);
 
     // 3. Verify static sibling imports ARE still eagerly resolved while dynamic siblings stay lazy
     const fetchedDemo = [];
@@ -419,7 +427,7 @@ test('PeerSession HTTP-first readPeerTextFast/readPeerBlobFast (.gz fallback, 40
   const windows = new Map();
   const fakeApp = {
     ws: fakeWs,
-    prefs: {},
+    prefs: { preferHttpBulk: true },
     popover: null,
     tabsMode: false,
     hostedMode: false,
@@ -537,4 +545,45 @@ test('app.js exposes importBoardModule on App', () => {
   const appSrc = readFileSync(resolve(REPO_ROOT, 'web/js/app.js'), 'utf8');
   assert.match(appSrc, /import\s*\{[^}]*\bimportBoardModule\b[^}]*\}\s*from\s*'\.\/board_import\.js'/);
   assert.match(appSrc, /this\.importBoardModule\s*=/);
+});
+
+test('board_import: js/libs/* is board-local and prefers local host copy with seamless peer fallback', async () => {
+  const { isBoardLocalPath, isSharedLibPath } = await import('../../js/board_import.js');
+  assert.equal(isBoardLocalPath('js/libs/tsgraph.js'), true);
+  assert.equal(isSharedLibPath('js/libs/tsgraph.js'), true);
+  assert.equal(isSharedLibPath('js/pexui/usb_meter/index.js'), false);
+
+  const stub = stubBlobUrls();
+  clearBoardModuleCache();
+  try {
+    // Case 1: local host carries js/libs/tsgraph.js -> peer readTextFn is NOT called
+    let peerReads = 0;
+    const uLocal = await loadBoardModuleBlob('js/libs/tsgraph.js', {
+      cacheScope: 'peer:fruitjam-local-hit',
+      forceBoardFetch: true,
+      readLocalTextFn: async () => ({ ok: true, text: 'export const fromLocal = true;' }),
+      readTextFn: async () => { peerReads++; return { ok: true, text: 'export const fromPeer = true;' }; },
+    });
+    assert.equal(peerReads, 0, 'local host copy avoids peer proxy fetch');
+    assert.match(await stub.blobs.get(uLocal).text(), /fromLocal = true/);
+
+    // Case 2: local host (e.g. ESP32-C6) returns 404 -> falls back seamlessly to peer board .gz
+    const peerCalls = [];
+    const uPeer = await loadBoardModuleBlob('js/libs/tsgraph.js', {
+      cacheScope: 'peer:fruitjam-c6-fallback',
+      forceBoardFetch: true,
+      readLocalTextFn: async () => ({ ok: false, status: 404 }),
+      readTextFn: async (p) => {
+        peerCalls.push(p);
+        if (p === 'js/libs/tsgraph.js') return { ok: false, status: 404 };
+        if (p === 'js/libs/tsgraph.js.gz') return { ok: true, text: 'export const fromPeerGz = true;' };
+        return { ok: false, status: 404 };
+      },
+    });
+    assert.deepEqual(peerCalls, ['js/libs/tsgraph.js', 'js/libs/tsgraph.js.gz']);
+    assert.match(await stub.blobs.get(uPeer).text(), /fromPeerGz = true/);
+  } finally {
+    clearBoardModuleCache();
+    stub.restore();
+  }
 });

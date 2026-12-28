@@ -85,12 +85,21 @@ bool sd_path_clean(char *path, size_t cap);
 /* -1 with *r filled (busy, bad path) or a slot. `len` is the upload's
  * Content-Length (PUT). path2 is the rename target. */
 int sd_xfer_start(enum sd_op op, const char *path, const char *path2, uint64_t len, struct sd_reply *r);
+/* Start an SD_OP_GET with an optional raw HTTP Range header value (e.g.
+ * "bytes=0-32767"). Evaluated once the worker opens the file and knows its
+ * exact size. Pass range_hdr=NULL or range_len=0 for a normal full GET. */
+int sd_xfer_start_range(const char *path, const char *range_hdr, size_t range_len, struct sd_reply *r);
 /* Call while the slot is still OPENING, before the worker runs it. */
 void sd_xfer_as_site(int x);
 enum sd_xstate sd_xfer_state(int x);
 /* GET, from SDX_STREAM: UINT64_MAX for a listing (no Content-Length, the
- * body ends with the connection). */
+ * body ends with the connection). For a partial (206) GET, returns the slice
+ * length (Content-Length). */
 uint64_t sd_xfer_size(int x);
+/* True from SDX_STREAM when a GET is answering 206 Partial Content. */
+bool sd_xfer_partial(int x, uint64_t *start, uint64_t *end, uint64_t *total);
+/* Full file size (valid from SDX_STREAM, and on SDX_FAIL with status 416). */
+uint64_t sd_xfer_total_size(int x);
 const char *sd_xfer_mime(int x);
 /* True from SDX_STREAM when the bytes are a stored .gz file. */
 bool sd_xfer_gzip(int x);

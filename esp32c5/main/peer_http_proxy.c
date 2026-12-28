@@ -45,8 +45,11 @@ typedef struct {
     char ctype[96];
     char cenc[32];
     char cdisp[128];
+    char crange[64];
+    char aranges[32];
     char req_ctype[96];
     char req_aenc[64];
+    char req_range[64];
     char hdr[PROXY_HDR_MAX + 1];
     char io[PROXY_IO_SZ];
     bool is_chunked;
@@ -71,7 +74,8 @@ typedef struct {
 static void set_cors_and_cache(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, Range");
+    httpd_resp_set_hdr(req, "Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 }
 
@@ -270,6 +274,10 @@ static int parse_response_headers(proxy_ctx_t *ctx, const char *end_hdr) {
                 copy_hdr_val(ctx->cenc, sizeof ctx->cenc, val, vlen);
             } else if (klen == 19 && strncasecmp(line, "Content-Disposition", 19) == 0) {
                 copy_hdr_val(ctx->cdisp, sizeof ctx->cdisp, val, vlen);
+            } else if (klen == 13 && strncasecmp(line, "Content-Range", 13) == 0) {
+                copy_hdr_val(ctx->crange, sizeof ctx->crange, val, vlen);
+            } else if (klen == 13 && strncasecmp(line, "Accept-Ranges", 13) == 0) {
+                copy_hdr_val(ctx->aranges, sizeof ctx->aranges, val, vlen);
             } else if (klen == 14 && strncasecmp(line, "Content-Length", 14) == 0) {
                 char tmp[24];
                 copy_hdr_val(tmp, sizeof tmp, val, vlen);
@@ -398,7 +406,15 @@ esp_err_t peer_http_proxy_handler(httpd_req_t *req) {
     } else {
         ctx->req_ctype[0] = 0;
     }
-    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", ctx->req_aenc, sizeof ctx->req_aenc) == ESP_OK) {
+    if (httpd_req_get_hdr_value_str(req, "Range", ctx->req_range, sizeof ctx->req_range) == ESP_OK) {
+        strip_crlf(ctx->req_range);
+    } else {
+        ctx->req_range[0] = 0;
+    }
+    if (ctx->req_range[0]) {
+        /* Avoid requesting gzip transfer coding for byte-range slices. */
+        ctx->req_aenc[0] = 0;
+    } else if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", ctx->req_aenc, sizeof ctx->req_aenc) == ESP_OK) {
         strip_crlf(ctx->req_aenc);
     } else if (req->method == HTTP_GET) {
         snprintf(ctx->req_aenc, sizeof ctx->req_aenc, "gzip");
@@ -424,6 +440,10 @@ esp_err_t peer_http_proxy_handler(httpd_req_t *req) {
     if (n > 0 && n < PROXY_HDR_MAX && ctx->req_aenc[0]) {
         n += snprintf(ctx->hdr + n, sizeof ctx->hdr - (size_t)n,
                       "Accept-Encoding: %s\r\n", ctx->req_aenc);
+    }
+    if (n > 0 && n < PROXY_HDR_MAX && ctx->req_range[0]) {
+        n += snprintf(ctx->hdr + n, sizeof ctx->hdr - (size_t)n,
+                      "Range: %s\r\n", ctx->req_range);
     }
     if (n > 0 && n < PROXY_HDR_MAX && ctx->req_ctype[0]) {
         n += snprintf(ctx->hdr + n, sizeof ctx->hdr - (size_t)n,
@@ -513,6 +533,12 @@ esp_err_t peer_http_proxy_handler(httpd_req_t *req) {
     }
     if (ctx->cdisp[0]) {
         httpd_resp_set_hdr(req, "Content-Disposition", ctx->cdisp);
+    }
+    if (ctx->crange[0]) {
+        httpd_resp_set_hdr(req, "Content-Range", ctx->crange);
+    }
+    if (ctx->aranges[0]) {
+        httpd_resp_set_hdr(req, "Accept-Ranges", ctx->aranges);
     }
 
     if (status_code == 204 || status_code == 304 ||

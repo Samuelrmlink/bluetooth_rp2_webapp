@@ -471,15 +471,18 @@ bool peer_proxy_begin(struct tcp_pcb *front, const char *hdr, const char *method
             "GET /ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", ip);
     } else {
-        size_t clen = 0, tlen = 0;
+        size_t clen = 0, tlen = 0, rlen = 0;
         const char *cl = hdr_val(hdr, "Content-Length", &clen);
         const char *ct = hdr_val(hdr, "Content-Type", &tlen);
+        const char *rg = hdr_val(hdr, "Range", &rlen);
         int n = snprintf(s->hdr, sizeof s->hdr, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n",
                          method, rest, ip);
         if (cl && clen && n > 0 && n < (int)sizeof s->hdr - 8)
             n += snprintf(s->hdr + n, sizeof s->hdr - (size_t)n, "Content-Length: %.*s\r\n", (int)clen, cl);
         if (ct && tlen && n > 0 && n < (int)sizeof s->hdr - 8)
             n += snprintf(s->hdr + n, sizeof s->hdr - (size_t)n, "Content-Type: %.*s\r\n", (int)tlen, ct);
+        if (rg && rlen && n > 0 && n < (int)sizeof s->hdr - 8)
+            n += snprintf(s->hdr + n, sizeof s->hdr - (size_t)n, "Range: %.*s\r\n", (int)rlen, rg);
         if (n < 0 || n >= (int)sizeof s->hdr - 4) { s->used = false; fail(front, 500, "request too large"); return false; }
         n += snprintf(s->hdr + n, sizeof s->hdr - (size_t)n, "\r\n");
         s->hdr_len = (uint16_t)n;

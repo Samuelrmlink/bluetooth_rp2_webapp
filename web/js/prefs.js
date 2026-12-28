@@ -170,6 +170,7 @@ const PREF_DEFAULTS = {
   vim: true,              // vim keys in the editor
   sidebar: true,          // editor sidebar open
   sidebarWidth: 220,      // px
+  preferHttpBulk: false,  // off: reuse existing WS; on: HTTP Range slices for bulk transfers
 };
 
 function touchFirst() {
@@ -188,6 +189,7 @@ export function readPrefs() {
   if (typeof rec.vim !== 'boolean') out.vim = !touchFirst();
   else if (typeof out.vim !== 'boolean') out.vim = PREF_DEFAULTS.vim;
   if (typeof out.sidebar !== 'boolean') out.sidebar = PREF_DEFAULTS.sidebar;
+  if (typeof out.preferHttpBulk !== 'boolean') out.preferHttpBulk = PREF_DEFAULTS.preferHttpBulk;
   if (!Number.isFinite(out.sidebarWidth) || out.sidebarWidth < 120 || out.sidebarWidth > 600) {
     out.sidebarWidth = PREF_DEFAULTS.sidebarWidth;
   }

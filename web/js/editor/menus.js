@@ -16,6 +16,7 @@ export const MENUS = [
     '-',
     { act: 'save', label: 'Save', icon: 'save', keys: 'Ctrl+S' },
     { act: 'download', label: 'Download this file', icon: 'download' },
+    { act: 'export', label: 'Download / Export…', icon: 'download', short: 'Export' },
     { act: 'tarall', label: 'Download everything (.tar)', icon: 'download', short: 'Tar all' },
     '-',
     { act: 'rename', label: 'Rename / move…', short: 'Rename' },

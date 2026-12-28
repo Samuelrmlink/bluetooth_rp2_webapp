@@ -48,6 +48,7 @@
 #endif
 
 #include "net/usb_ncm.h"
+#include "net/http_range.h"
 #include "net/peer_proxy.h"
 #include "net/peer_fwd.h"
 
@@ -225,10 +226,12 @@ static const char *status_text(int code) {
         case 201: return "Created";
         case 202: return "Accepted";
         case 204: return "No Content";
+        case 206: return "Partial Content";
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 409: return "Conflict";
         case 413: return "Payload Too Large";
+        case 416: return "Range Not Satisfiable";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
@@ -253,7 +256,7 @@ static err_t http_reply(struct tcp_pcb *tpcb, int code, const char *ctype, const
                       "Cache-Control: no-store\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
                       "Access-Control-Allow-Methods: %s\r\n"
-                      "Access-Control-Allow-Headers: Content-Type\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Range\r\n"
                       "Connection: close\r\n\r\n",
                       code, status_text(code), ctype, (unsigned)strlen(body), cors_methods());
     tcp_write(tpcb, hdr, (uint16_t)hl, TCP_WRITE_FLAG_COPY);
@@ -264,6 +267,30 @@ static err_t http_reply(struct tcp_pcb *tpcb, int code, const char *ctype, const
     tcp_close(tpcb);
     return ERR_OK;
 }
+
+#if CONFIG_SD
+static err_t http_reply_416(struct tcp_pcb *tpcb, uint64_t total) {
+    char hdr[420];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                      "Content-Range: bytes */%llu\r\n"
+                      "Accept-Ranges: bytes\r\n"
+                      "Content-Length: 0\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Access-Control-Allow-Methods: %s\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Range\r\n"
+                      "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+                      "Connection: close\r\n\r\n",
+                      (unsigned long long)total, cors_methods());
+    if (hl > 0 && (size_t)hl < sizeof(hdr)) {
+        tcp_write(tpcb, hdr, (uint16_t)hl, TCP_WRITE_FLAG_COPY);
+    }
+    tcp_output(tpcb);
+    tcp_close(tpcb);
+    return ERR_OK;
+}
+#endif
 
 static http_conn_t *conn_find(struct tcp_pcb *tpcb) {
     for (int i = 0; i < HTTP_CONNS; i++) {
@@ -728,6 +755,7 @@ static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *n
 static err_t http_finish_file(http_conn_t *c, struct tcp_pcb *tpcb, int rc);
 static void http_kick_pending_except(struct tcp_pcb *skip_pcb);
 static void http_kick_pending(void);
+static const char *find_header(const char *hdr, const char *name, size_t *len);
 
 static int http_active_file_count(void) {
     int n = 0;
@@ -1065,21 +1093,82 @@ static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *n
         http_park_file(c, name, gzipped, immutable);
         return ERR_OK;
     }
-    char hdr[400];
-    int hl = snprintf(hdr, sizeof(hdr),
+    size_t rlen = 0;
+    const char *rhdr = find_header(c->hdr, "Range", &rlen);
+    http_range_t rng;
+    http_range_status_t rst = http_range_parse(rhdr, rlen, (uint64_t)sz, &rng);
+    if (rst == HTTP_RANGE_UNSATISFIABLE) {
+        fs_end_read(h);
+        char hdr[420];
+        int hl = snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                          "Content-Range: bytes */%llu\r\n"
+                          "Accept-Ranges: bytes\r\n"
+                          "Content-Length: 0\r\n"
+                          "Cache-Control: no-store\r\n"
+                          "Access-Control-Allow-Origin: *\r\n"
+                          "Access-Control-Allow-Methods: %s\r\n"
+                          "Access-Control-Allow-Headers: Content-Type, Range\r\n"
+                          "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+                          "Connection: close\r\n\r\n",
+                          (unsigned long long)sz, cors_methods());
+        if (hl <= 0 || (size_t)hl >= sizeof(hdr) ||
+            tcp_write(tpcb, hdr, (uint16_t)hl, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+            http_park_file(c, name, gzipped, immutable);
+            return ERR_OK;
+        }
+        c->pending_file = false;
+        tcp_output(tpcb);
+        http_try_close(c, tpcb);
+        http_kick_pending();
+        return ERR_OK;
+    }
+    char hdr[540];
+    int hl;
+    size_t send_len = sz;
+    if (rst == HTTP_RANGE_OK) {
+        if (rng.start > 0 && fs_read_seek(h, (size_t)rng.start) < 0) {
+            fs_end_read(h);
+            c->pending_file = false;
+            http_reply(tpcb, 500, "application/json", "{\"ok\":false,\"error\":\"seek failed\"}");
+            conn_reset(c);
+            return ERR_OK;
+        }
+        send_len = (size_t)rng.len;
+        hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 206 Partial Content\r\n"
+                      "Content-Type: %s\r\n"
+                      "Accept-Ranges: bytes\r\n"
+                      "Content-Range: bytes %llu-%llu/%llu\r\n"
+                      "Content-Length: %llu\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Access-Control-Allow-Methods: %s\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Range\r\n"
+                      "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+                      "Connection: close\r\n\r\n",
+                      gzipped ? "application/octet-stream" : mime_of(name),
+                      (unsigned long long)rng.start, (unsigned long long)rng.end,
+                      (unsigned long long)sz, (unsigned long long)rng.len,
+                      cors_methods());
+    } else {
+        hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\n"
                       "Content-Type: %s\r\n"
+                      "Accept-Ranges: bytes\r\n"
                       "Content-Length: %u\r\n"
                       "%s"
                       "Cache-Control: %s\r\n"
                       "Access-Control-Allow-Origin: *\r\n"
                       "Access-Control-Allow-Methods: %s\r\n"
-                      "Access-Control-Allow-Headers: Content-Type\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Range\r\n"
+                      "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
                       "Connection: close\r\n\r\n",
                       mime_of(name), (unsigned)sz,
                       gzipped ? "Content-Encoding: gzip\r\n" : "",
                       immutable ? "public, max-age=31536000, immutable" : "no-cache",
                       cors_methods());
+    }
     if (hl <= 0 || (size_t)hl >= sizeof(hdr) ||
         tcp_write(tpcb, hdr, (uint16_t)hl, TCP_WRITE_FLAG_COPY) != ERR_OK) {
         fs_end_read(h);
@@ -1089,7 +1178,7 @@ static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *n
     c->pending_file = false;
     c->sending_file = true;
     c->file_h = h;
-    c->file_left = sz;
+    c->file_left = send_len;
     c->retries = 0;
     return http_finish_file(c, tpcb, http_pump_file(c, tpcb));
 }
@@ -1866,7 +1955,14 @@ static int sd_routes(http_conn_t *c, struct tcp_pcb *tpcb, const char *method, c
             return http_reply(tpcb, 404, "application/json", "{\"ok\":false,\"error\":\"GET, PUT or DELETE\"}");
         }
     }
-    int x = sd_xfer_start(op, p1, p2, 0, &r);
+    int x;
+    if (op == SD_OP_GET) {
+        size_t rlen = 0;
+        const char *rhdr = find_header(c->hdr, "Range", &rlen);
+        x = sd_xfer_start_range(p1, rhdr, rlen, &r);
+    } else {
+        x = sd_xfer_start(op, p1, p2, 0, &r);
+    }
     if (x < 0) {
         if (op == SD_OP_GET && sd_slots_busy(&r)) {
             return sd_park_get(c, method, path);
@@ -1983,17 +2079,42 @@ static void sd_service(http_conn_t *c) {
     }
     if (c->sd_op == SD_OP_GET && (st == SDX_STREAM || st == SDX_DONE || (st == SDX_FAIL && c->sd_hdr_sent))) {
         if (!c->sd_hdr_sent) {
-            char hdr[480], cl[40] = "";
+            char hdr[560];
             uint64_t size = sd_xfer_size(x);
-            if (size != UINT64_MAX) {
-                snprintf(cl, sizeof(cl), "Content-Length: %llu\r\n", (unsigned long long)size);
-            }
-            const char *enc = sd_xfer_gzip(x) ? "Content-Encoding: gzip\r\n" : "";
-            int hl = snprintf(hdr, sizeof(hdr),
+            uint64_t rstart = 0, rend = 0, rtotal = 0;
+            int hl;
+            if (sd_xfer_partial(x, &rstart, &rend, &rtotal)) {
+                hl = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 206 Partial Content\r\n"
+                              "Content-Type: %s\r\n"
+                              "Accept-Ranges: bytes\r\n"
+                              "Content-Range: bytes %llu-%llu/%llu\r\n"
+                              "Content-Length: %llu\r\n"
+                              "Cache-Control: no-store\r\n"
+                              "Access-Control-Allow-Origin: *\r\n"
+                              "Access-Control-Allow-Methods: %s\r\n"
+                              "Access-Control-Allow-Headers: Content-Type, Range\r\n"
+                              "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+                              "Connection: close\r\n\r\n",
+                              sd_xfer_mime(x),
+                              (unsigned long long)rstart, (unsigned long long)rend,
+                              (unsigned long long)rtotal, (unsigned long long)size,
+                              cors_methods());
+            } else {
+                char cl[64] = "";
+                if (size != UINT64_MAX) {
+                    snprintf(cl, sizeof(cl), "Accept-Ranges: bytes\r\nContent-Length: %llu\r\n",
+                             (unsigned long long)size);
+                }
+                const char *enc = sd_xfer_gzip(x) ? "Content-Encoding: gzip\r\n" : "";
+                hl = snprintf(hdr, sizeof(hdr),
                               "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n%s%sCache-Control: no-store\r\n"
                               "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: %s\r\n"
+                              "Access-Control-Allow-Headers: Content-Type, Range\r\n"
+                              "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
                               "Connection: close\r\n\r\n",
                               sd_xfer_mime(x), enc, cl, cors_methods());
+            }
             if (hl <= 0 || (size_t)hl >= sizeof(hdr) || tcp_sndbuf(tpcb) < hl ||
                 tcp_write(tpcb, hdr, (uint16_t)hl, TCP_WRITE_FLAG_COPY) != ERR_OK) {
                 return;
@@ -2048,7 +2169,11 @@ static void sd_service(http_conn_t *c) {
     if (st == SDX_FAIL) {
         static struct sd_reply r;
         sd_xfer_result(x, &r);
-        sd_http_err(tpcb, &r);
+        if (r.status == 416) {
+            http_reply_416(tpcb, sd_xfer_total_size(x));
+        } else {
+            sd_http_err(tpcb, &r);
+        }
         conn_cleanup(c);
         conn_reset(c);
     }

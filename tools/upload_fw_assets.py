@@ -356,7 +356,7 @@ def gzip_files(specs: list[str]) -> dict[str, bytes]:
 # .btgw-assets.json -- is never listed, compared or deleted here.
 ASSET_ROOT_FILES = {"index.html.gz", "pack.json.gz", "features.json.gz"}
 ASSET_DIRS = ("p", "js", "css")
-NOT_ASSETS = ("js/ext", "js/pexui")
+NOT_ASSETS = ("js/ext", "js/pexui", "js/libs")
 
 
 def is_asset(rel: str) -> bool:

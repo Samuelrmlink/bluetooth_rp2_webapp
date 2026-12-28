@@ -9,6 +9,7 @@
 import { linkElf } from './pexlink.js';
 import { compileToElf } from './pexcc_run.js';
 import { driverOf } from './pexmod.js';
+import { readFileStream } from '../fs.js';
 
 const SD = [
   'pex-cc/pexcc.wasm',
@@ -30,20 +31,17 @@ const SD_OPTIONAL = [
 let toolchain = null;
 
 async function fetchBytes(path) {
-  const url = '/api/sd/files/' + path.split('/').map(encodeURIComponent).join('/');
-  let res;
-  try {
-    res = await fetch(url, { cache: 'no-store' });
-  } catch {
-    throw new Error('The compiler lives on the SD card and this firmware has no SD.');
+  const r = await readFileStream(`sd/${path}`, { raw: true });
+  if (!r.ok) {
+    if (r.status === 404) {
+      throw new Error(`compiler file missing on the SD card: ${path}`);
+    }
+    if (r.offline) {
+      throw new Error('The compiler lives on the SD card and this firmware has no SD.');
+    }
+    throw new Error(`SD ${path}: ${r.error || `HTTP ${r.status || 0}`}`);
   }
-  if (res.status === 404) {
-    throw new Error(`compiler file missing on the SD card: ${path}`);
-  }
-  if (!res.ok) {
-    throw new Error(`SD ${path}: HTTP ${res.status}`);
-  }
-  return new Uint8Array(await res.arrayBuffer());
+  return r.bytes;
 }
 
 async function loadToolchain(onStatus) {

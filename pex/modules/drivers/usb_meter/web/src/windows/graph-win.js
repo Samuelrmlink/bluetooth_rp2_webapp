@@ -10,6 +10,9 @@ import { AdaptiveChartGroup, WINDOW_OPTIONS, ENERGY_CHANNEL_ID, ENERGY_CHANNEL_S
 import { WIN_IDS } from '../state.js';
 import { TIERS } from '../log/planner.js';
 import { chooseViewportTier, sourceTiersMask } from '../log/viewport-loader.js';
+import { formatSpanLabel, nearestWindowIndex } from '../../../../../../../web/js/libs/tsgraph/src/config.js';
+
+export { formatSpanLabel, nearestWindowIndex };
 
 const TIER_LABELS = Object.freeze({
   raw:    'Raw',
@@ -18,36 +21,6 @@ const TIER_LABELS = Object.freeze({
   t10s:   '10s',
   t1m:    '1m',
 });
-
-export function formatSpanLabel(spanSeconds) {
-  const s = Number(spanSeconds);
-  if (!Number.isFinite(s) || s <= 0) return '--';
-  if (s < 1) return `${Math.round(s * 1000)}ms`;
-  if (s < 60) {
-    return Math.abs(s - Math.round(s)) < 0.05 ? `${Math.round(s)}s` : `${s.toFixed(1)}s`;
-  }
-  if (s < 3600) {
-    const m = s / 60;
-    return Math.abs(m - Math.round(m)) < 0.05 ? `${Math.round(m)}m` : `${m.toFixed(1)}m`;
-  }
-  const h = s / 3600;
-  return Math.abs(h - Math.round(h)) < 0.05 ? `${Math.round(h)}h` : `${h.toFixed(1)}h`;
-}
-
-export function nearestWindowIndex(spanSeconds) {
-  const s = Math.max(1e-6, Number(spanSeconds) || WINDOW_OPTIONS[0]);
-  const logS = Math.log(s);
-  let bestIdx = 0;
-  let bestDist = Infinity;
-  for (let i = 0; i < WINDOW_OPTIONS.length; i++) {
-    const d = Math.abs(logS - Math.log(WINDOW_OPTIONS[i]));
-    if (d < bestDist) {
-      bestDist = d;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
-}
 
 export class UsbMeterGraphWindow {
   constructor(el, store) {
@@ -97,6 +70,7 @@ export class UsbMeterGraphWindow {
           </div>
         </div>
         <div class="pane-settings um-g-limits" hidden></div>
+        <div class="tsg-inspect-bar" hidden></div>
         <div class="um-plot-area"></div>
       </div>`;
 
@@ -123,9 +97,11 @@ export class UsbMeterGraphWindow {
     this._hiResCb = q('.um-g-hires-cb');
     if (this._hiResCb) this._hiResCb.checked = !!store.highResEnabled;
     this._statusEl = q('.um-g-status');
+    this._inspectBar = q('.tsg-inspect-bar');
     this._plotArea = q('.um-plot-area');
 
     this.chart = new AdaptiveChartGroup(this._plotArea, {
+      inspectBarEl: this._inspectBar,
       onEventPick: (pick) => {
         if (!pick) return;
         this.store.setEventSelection(pick.isUsb ? -1 : pick.idx, pick.isUsb ? pick.idx : -1);

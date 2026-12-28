@@ -372,6 +372,54 @@ static int get_meta(const char *path, uint8_t *out, size_t cap, size_t *len, boo
     return get_ex(path, out, cap, len, false, gzip, mime);
 }
 
+static int get_range(const char *path, const char *range_hdr, uint8_t *out, size_t cap, size_t *len,
+                     bool *partial, uint64_t *rstart, uint64_t *rend, uint64_t *rtotal, bool *gzip) {
+    struct sd_reply r;
+    char p[SD_PATH_MAX];
+    snprintf(p, sizeof p, "%s", path);
+    *len = 0;
+    if (partial) { *partial = false; }
+    if (rstart) { *rstart = 0; }
+    if (rend) { *rend = 0; }
+    if (rtotal) { *rtotal = 0; }
+    if (gzip) { *gzip = false; }
+    if (!sd_path_clean(p, sizeof p)) { return 400; }
+    if (!sd_api_gate(&r)) { return r.status; }
+    int x = sd_xfer_start_range(p, range_hdr, range_hdr ? strlen(range_hdr) : 0, &r);
+    if (x < 0) { return r.status; }
+    enum sd_xstate s = settle(x);
+    if (s == SDX_FAIL) {
+        if (rtotal) { *rtotal = sd_xfer_total_size(x); }
+        sd_xfer_result(x, &r);
+        sd_xfer_release(x);
+        return r.status;
+    }
+    for (int i = 0; i < 200000; i++) {
+        const uint8_t *q;
+        size_t k = sd_xfer_peek(x, &q);
+        if (k) {
+            if (*len + k <= cap) { memcpy(out + *len, q, k); }
+            *len += k;
+            sd_xfer_consume(x, k);
+            continue;
+        }
+        s = sd_xfer_state(x);
+        if (s == SDX_DONE || s == SDX_FAIL) {
+            if (sd_xfer_peek(x, &q) == 0) { break; }
+            continue;
+        }
+        pass();
+    }
+    bool part = sd_xfer_partial(x, rstart, rend, rtotal);
+    bool g = sd_xfer_gzip(x);
+    sd_xfer_result(x, &r);
+    int st = sd_xfer_state(x) == SDX_DONE ? (part ? 206 : 200) : r.status;
+    sd_xfer_release(x);
+    if (partial) { *partial = part; }
+    if (gzip) { *gzip = g; }
+    return st;
+}
+
 static int simple(enum sd_op op, const char *a, const char *b) {
     struct sd_reply r;
     char p[SD_PATH_MAX], q[SD_PATH_MAX];
@@ -450,6 +498,35 @@ static void stack(const char *fs) {
     CHECK(put("logs/2026/big.bin", big, sizeof big) == 200, "PUT 300 KB, parents made");
     CHECK(get("logs/2026/big.bin", back, sizeof back, &n) == 200 && n == sizeof big && !memcmp(back, big, n),
           "GET it back, byte for byte");
+    {
+        bool part = false, gz = false;
+        uint64_t rs = 0, re = 0, rt = 0;
+        CHECK(get_range("logs/2026/big.bin", "bytes=1000-17383", back, sizeof back, &n,
+                        &part, &rs, &re, &rt, &gz) == 206 &&
+              part && rs == 1000 && re == 17383 && rt == sizeof big && n == 16384 &&
+              !memcmp(back, big + 1000, 16384),
+              "Range GET mid-file 16 KiB slice (206)");
+        CHECK(get_range("logs/2026/big.bin", "bytes=0-0", back, sizeof back, &n,
+                        &part, &rs, &re, &rt, &gz) == 206 &&
+              part && rs == 0 && re == 0 && rt == sizeof big && n == 1 && back[0] == big[0],
+              "Range GET single byte 0-0 (206)");
+        char tail_hdr[48];
+        snprintf(tail_hdr, sizeof tail_hdr, "bytes=%zu-9999999", sizeof big - 777);
+        CHECK(get_range("logs/2026/big.bin", tail_hdr, back, sizeof back, &n,
+                        &part, &rs, &re, &rt, &gz) == 206 &&
+              part && rs == sizeof big - 777 && re == sizeof big - 1 && rt == sizeof big && n == 777 &&
+              !memcmp(back, big + sizeof big - 777, 777),
+              "Range GET clamped tail slice (206)");
+        snprintf(tail_hdr, sizeof tail_hdr, "bytes=%zu-", sizeof big);
+        CHECK(get_range("logs/2026/big.bin", tail_hdr, back, sizeof back, &n,
+                        &part, &rs, &re, &rt, &gz) == 416 && rt == sizeof big,
+              "Range GET start == total -> 416 with total_size");
+        CHECK(get_range("logs/2026/big.bin", "bytes=0-10,20-30", back, sizeof back, &n,
+                        &part, &rs, &re, &rt, &gz) == 200 && !part && n == sizeof big &&
+              !memcmp(back, big, n),
+              "Range GET multi-range falls back to 200");
+        CHECK(sd_xfer_active() == 0, "Range GET releases SD transfer slot immediately");
+    }
     meter("put+get");
     CHECK(put("hello.txt", (const uint8_t *)"hi there\n", 9) == 200, "PUT a small file");
     CHECK(get("", back, sizeof back, &n) == 200 && n < sizeof back, "list the root");

@@ -609,6 +609,7 @@ test('PeerSession._fetchPeerHttpBytes() enforces <= 2 concurrent HTTP proxy requ
       throw Object.assign(new Error('not found'), { code: 'not_found' });
     },
   });
+  app.prefs.preferHttpBulk = true;
 
   const host = new PeerHost(app, { httpTimeoutMs: 70 });
   try {

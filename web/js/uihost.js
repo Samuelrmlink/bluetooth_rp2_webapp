@@ -76,7 +76,7 @@ export function uiModuleUrl(entry) {
   return new URL(apiUrl(path), location.href).href;
 }
 
-function loadUrl(entry, rev, cacheScope = '') {
+function loadUrl(entry, rev, cacheScope = '', app = null) {
   // The page never sets this. Unit tests do, so the default importer can
   // be checked without a device.
   const hook = globalThis.__btgwUiImport;
@@ -87,6 +87,11 @@ function loadUrl(entry, rev, cacheScope = '') {
   const opts = {};
   if (rev) opts.rev = rev;
   if (cacheScope) opts.cacheScope = cacheScope;
+  if (app) {
+    opts.app = app;
+    if (app.hostedMode) opts.hostedMode = true;
+    if (app._bleWsFs) opts.fallbackFs = app._bleWsFs;
+  }
   return importBoardModule(entry, opts);
 }
 
@@ -108,7 +113,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
   // importModule, when a test or peer session supplies one, receives (entry, rev).
   // The default loads via board_import (native HTTP on board, or board-fallback
   // blob: loader over BLE / hosted mode).
-  const doImport = importModule || ((entry, rev) => loadUrl(entry, rev, cacheScope));
+  const doImport = importModule || ((entry, rev) => loadUrl(entry, rev, cacheScope, app));
   const loaded = new Map();   // id -> entry that register() finished for
   const mods = new Map();     // id -> imported module namespace
   const unregs = new Map();   // id -> optional unregister(app) hook

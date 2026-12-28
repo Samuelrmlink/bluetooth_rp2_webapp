@@ -31,6 +31,12 @@ export class UiSection {
         </div>
         <div class="dim">Normal, insert and visual modes with the everyday motions and
           operators. Off, the editor behaves like a plain text editor.</div>
+        <hr>
+        <div class="row">
+          <label><input type="checkbox" id="pref-http-bulk"> Prefer HTTP for bulk transfers</label>
+        </div>
+        <div class="dim">Off (default) reuses the existing WebSocket to save TCP sockets and
+          RAM on the board; on uses HTTP Range slices for faster large transfers on LAN.</div>
       </div>`;
     document.getElementById('settings-body').appendChild(d);
     this._mode = d.querySelector('#layout-mode');
@@ -38,6 +44,9 @@ export class UiSection {
     this._vim = d.querySelector('#pref-vim');
     this._vim.checked = app.prefs.vim;
     this._vim.addEventListener('change', () => app.setPref('vim', this._vim.checked));
+    this._httpBulk = d.querySelector('#pref-http-bulk');
+    this._httpBulk.checked = !!app.prefs.preferHttpBulk;
+    this._httpBulk.addEventListener('change', () => app.setPref('preferHttpBulk', this._httpBulk.checked));
   }
 
   syncLayout() {
