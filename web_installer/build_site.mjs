@@ -54,8 +54,15 @@ function copyDir(src, dst, skipNames = new Set()) {
 
 function ensureHostedMeta(indexHtmlPath) {
   let html = fs.readFileSync(indexHtmlPath, 'utf8');
+  let inject = '';
   if (!/name=["']btgw-hosted["']/i.test(html)) {
-    html = html.replace(/<head([^>]*)>/i, '<head$1>\n  <meta name="btgw-hosted" content="1">');
+    inject += '\n  <meta name="btgw-hosted" content="1">';
+  }
+  if (!html.includes("location.pathname.endsWith('/')")) {
+    inject += "\n  <script>if (!location.pathname.endsWith('/') && !location.pathname.endsWith('.html')) { location.replace(location.pathname + '/' + location.search + location.hash); }</script>";
+  }
+  if (inject) {
+    html = html.replace(/<head([^>]*)>/i, `<head$1>${inject}`);
     fs.writeFileSync(indexHtmlPath, html, 'utf8');
   }
 }
