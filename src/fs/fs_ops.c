@@ -21,6 +21,9 @@
 #include "fs/fs.h"
 #include "net/http.h"
 #include "net/ws_link.h"
+#if CONFIG_NET_HTTP_SERVER
+#include "lwip/opt.h"
+#endif
 
 #if CONFIG_SD
 #include "sd/sd_jobs.h"
@@ -170,12 +173,32 @@ static int reply_wrote(api_reply_fn reply, void *ctx, long id, const char *path,
     return 1;
 }
 
-static int clamp_read(long *offset, long *len) {
+static size_t fs_read_lfs_max_raw(size_t bcap, size_t prefix_est) {
+    size_t cap_fit = bcap > prefix_est + 16u ? (((bcap - prefix_est - 16u) / 4u) * 3u) : WS_FILE_RAW;
+#ifdef TCP_SND_BUF
+    unsigned hr = ws_link_bulk_headroom((unsigned)TCP_SND_BUF);
+    size_t hr_fit = hr > prefix_est + 96u ? (((hr - prefix_est - 96u) / 4u) * 3u) : WS_FILE_RAW;
+    if (hr_fit < cap_fit) {
+        cap_fit = hr_fit;
+    }
+#endif
+    /* Align down to a multiple of 3 (clean base64 blocks), bounded by [WS_FILE_RAW, WS_FILE_READ_MAX]. */
+    cap_fit = (cap_fit / 3u) * 3u;
+    if (cap_fit < WS_FILE_RAW) {
+        cap_fit = WS_FILE_RAW;
+    }
+    if (cap_fit > WS_FILE_READ_MAX) {
+        cap_fit = WS_FILE_READ_MAX;
+    }
+    return cap_fit;
+}
+
+static int clamp_read(long *offset, long *len, long max_len) {
     if (*offset < 0) {
         return -1;
     }
-    if (*len <= 0 || *len > (long)WS_FILE_RAW) {
-        *len = (long)WS_FILE_RAW;
+    if (*len <= 0 || *len > max_len) {
+        *len = max_len;
     }
     return 0;
 }
@@ -195,9 +218,17 @@ static void op_fs_read_lfs(const char *path, long offset, long len,
                       fs_is_dir(path) ? "not a file" : "not found");
         return;
     }
+    char *b = api_scratch();
+    size_t bcap = api_scratch_size();
+    api_json_escape(s_esc1, sizeof s_esc1, path);
+    size_t prefix_est = strlen(s_esc1) + 128u;
+    size_t max_raw = fs_read_lfs_max_raw(bcap, prefix_est);
     if ((uint32_t)offset >= sz) {
         reply_chunk(reply, ctx, id, path, (uint32_t)offset, (uint32_t)sz, 0, 1, s_raw);
         return;
+    }
+    if (len <= 0 || (size_t)len > max_raw) {
+        len = (long)max_raw;
     }
     n = (size_t)len;
     if ((size_t)offset + n > sz) {
@@ -217,14 +248,48 @@ static void op_fs_read_lfs(const char *path, long offset, long len,
         api_reply_err(reply, ctx, id, "io", "seek failed");
         return;
     }
-    got = fs_read(h, s_raw, n);
+    /* Read raw bytes into the tail of api_scratch() and base64-encode forward
+     * into the JSON envelope at the head of api_scratch() — zero extra static BSS. */
+    uint8_t *raw_tail = (uint8_t *)(b + bcap - n);
+    got = fs_read(h, raw_tail, n);
     fs_end_read(h);
     if (got < 0) {
         api_reply_err(reply, ctx, id, "io", "read failed");
         return;
     }
-    reply_chunk(reply, ctx, id, path, (uint32_t)offset, (uint32_t)sz, (unsigned)got,
-                (size_t)offset + (size_t)got >= sz, s_raw);
+    int eof = ((size_t)offset + (size_t)got >= sz);
+    size_t plen = strlen(path);
+    int is_gz = (offset == 0 && plen > 3 && path[plen - 3] == '.' &&
+                 (path[plen - 2] == 'g' || path[plen - 2] == 'G') &&
+                 (path[plen - 1] == 'z' || path[plen - 1] == 'Z') &&
+                 got >= 2 && raw_tail[0] == 0x1fu && raw_tail[1] == 0x8bu);
+    int pre = snprintf(b, bcap - n,
+                       "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u,\"eof\":%s%s,\"data\":\"",
+                       s_esc1, (unsigned long)offset, (unsigned long)sz, (unsigned)got,
+                       eof ? "true" : "false", is_gz ? ",\"encoding\":\"gzip\"" : "");
+    size_t b64_need = (((size_t)got + 2u) / 3u) * 4u;
+    if (pre <= 0 || (size_t)pre + b64_need + 4u > bcap) {
+        api_reply_err(reply, ctx, id, "io", "encode");
+        return;
+    }
+    size_t b64_len = (got > 0) ? ws_b64_encode(raw_tail, (size_t)got, b + pre, bcap - (size_t)pre) : 0u;
+    if (got > 0 && b64_len == 0u) {
+        api_reply_err(reply, ctx, id, "io", "encode");
+        return;
+    }
+    size_t end = (size_t)pre + b64_len;
+    b[end++] = '"';
+    b[end++] = '}';
+    b[end] = '\0';
+    unsigned frame = (unsigned)end + 48u;
+    if (frame > 65535u) {
+        frame = 65535u;
+    }
+    if (!http_ws_bulk_ok(ctx, (uint16_t)frame)) {
+        api_reply_err(reply, ctx, id, "busy", "telemetry has the link");
+        return;
+    }
+    api_reply_ok(reply, ctx, id, b);
 }
 
 static void op_fs_write_lfs(const char *path, long offset, const uint8_t *raw, unsigned n, int trunc,
@@ -863,16 +928,20 @@ static void op_fs_read(const char *params, api_reply_fn reply, void *ctx, long i
     }
     api_json_int(params, "offset", &offset);
     api_json_int(params, "len", &len);
-    if (clamp_read(&offset, &len) < 0) {
-        api_reply_err(reply, ctx, id, "bad_request", "bad offset");
-        return;
-    }
     if (is_sd_path(path)) {
+        if (clamp_read(&offset, &len, (long)WS_FILE_RAW) < 0) {
+            api_reply_err(reply, ctx, id, "bad_request", "bad offset");
+            return;
+        }
 #if CONFIG_SD
         op_fs_sd(path, sd_rel(path), (uint32_t)offset, (uint32_t)len, 0, NULL, reply, ctx, id);
 #else
         api_reply_err(reply, ctx, id, "nomedia", "no sd card");
 #endif
+        return;
+    }
+    if (clamp_read(&offset, &len, (long)WS_FILE_READ_MAX) < 0) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad offset");
         return;
     }
     op_fs_read_lfs(path, offset, len, reply, ctx, id);

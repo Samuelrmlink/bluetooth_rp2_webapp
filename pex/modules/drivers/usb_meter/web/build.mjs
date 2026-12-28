@@ -65,7 +65,7 @@ async function buildBundle(entry, outName, opts = {}) {
     bundle: true,
     format: 'esm',
     target: 'es2020',
-    minify: true,
+    minify: false,
     legalComments: 'none',
     plugins: [btgwExternalPlugin(opts)],
   });

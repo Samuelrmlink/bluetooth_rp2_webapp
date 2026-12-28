@@ -4,6 +4,8 @@
  * sender. Do not export a name the editor already uses for archive copies. */
 
 export const FILE_RAW = 480;
+export const FILE_PEER_READ_RAW = 2400;
+export const FILE_READ_RAW = 4800;
 export const FILE_FRAME = 900;
 export const RESERVE_MAX = 4096;
 export const LINK_SND_BUF = 5840;

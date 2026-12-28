@@ -1,8 +1,1645 @@
-var Ac=Object.defineProperty;var Ec=(s,t)=>{for(var e in t)Ac(s,e,{get:t[e],enumerable:!0})};var Uc=(function(){"use strict";let s="u-off",t="u-label",e="width",n="height",o="bottom",a="left",f="right",_="#000",b=_+"0",g="mousemove",d="mousedown",k="mouseup",C="mouseenter",A="mouseleave",E="dblclick",x="change",v="dppxchange",F="--",M=typeof window<"u",B=M?document:null,W=M?window:null,H=M?navigator:null,O,K;function Z(r,c){if(c!=null){let m=r.classList;!m.contains(c)&&m.add(c)}}function q(r,c){let m=r.classList;m.contains(c)&&m.remove(c)}function lt(r,c,m){r.style[c]=m+"px"}function z(r,c,m,u){let w=B.createElement(r);return c!=null&&Z(w,c),m?.insertBefore(w,u),w}function _t(r,c){return z("div",r,c)}let ie=new WeakMap;function vt(r,c,m,u,w){let U="translate("+c+"px,"+m+"px)";U!=ie.get(r)&&(r.style.transform=U,ie.set(r,U),0>c||0>m||c>u||m>w?Z(r,s):q(r,s))}let fe=new WeakMap;function it(r,c,m){let u=c+m;u!=fe.get(r)&&(fe.set(r,u),r.style.background=c,r.style.borderColor=m)}let St=new WeakMap;function Ce(r,c,m,u){let w=c+""+m;w!=St.get(r)&&(St.set(r,w),r.style.height=m+"px",r.style.width=c+"px",r.style.marginLeft=u?-c/2+"px":0,r.style.marginTop=u?-m/2+"px":0)}let Ue={passive:!0},bn={...Ue,capture:!0};function be(r,c,m,u){c.addEventListener(r,m,u?bn:Ue)}function Xe(r,c,m){c.removeEventListener(r,m,Ue)}function ue(r,c,m,u){let w;m=m||0;let U=2147483647>=(u=u||c.length-1);for(;u-m>1;)w=U?m+u>>1:wt((m+u)/2),r>c[w]?m=w:u=w;return r-c[m]>c[u]-r?u:m}function se(r){return(c,m,u)=>{let w=-1,U=-1;for(let S=m;u>=S;S++)if(r(c[S])){w=S;break}for(let S=u;S>=m;S--)if(r(c[S])){U=S;break}return[w,U]}}M&&(function r(){let c=devicePixelRatio;O!=c&&(O=c,K&&Xe(x,K,r),K=matchMedia(`(min-resolution: ${O-.001}dppx) and (max-resolution: ${O+.001}dppx)`),be(x,K,r),W.dispatchEvent(new CustomEvent(v)))})();let ge=r=>r!=null,Jt=r=>r!=null&&r>0,Ie=se(ge),De=se(Jt);function he(r,c,m,u){let w=Tt(r),U=Tt(c);r==c&&(w==-1?(r*=m,c/=m):(r/=m,c*=m));let S=m==10?de:Se,L=U==1?Mt:wt,D=(w==1?wt:Mt)(S(Q(r))),R=L(S(Q(c))),V=ae(m,D),I=ae(m,R);return m==10&&(0>D&&(V=oe(V,-D)),0>R&&(I=oe(I,-R))),u||m==2?(r=V*w,c=I*U):(r=Ji(r,V),c=si(c,I)),[r,c]}function kt(r,c,m,u){let w=he(r,c,m,u);return r==0&&(w[0]=0),c==0&&(w[1]=0),w}let j=.1,Lt={mode:3,pad:j},ut={pad:0,soft:null,mode:0},Et={min:ut,max:ut};function Xt(r,c,m,u){return vs(m)?Rt(r,c,m):(ut.pad=m,ut.soft=u?0:null,ut.mode=u?3:0,Rt(r,c,Et))}function ot(r,c){return r??c}function Rt(r,c,m){let u=m.min,w=m.max,U=ot(u.pad,0),S=ot(w.pad,0),L=ot(u.hard,-ce),D=ot(w.hard,ce),R=ot(u.soft,ce),V=ot(w.soft,-ce),I=ot(u.mode,0),tt=ot(w.mode,0),dt=c-r,st=de(dt),ft=Yt(Q(r),Q(c)),Ot=de(ft),At=Q(Ot-st);(1e-24>dt||At>10)&&(dt=0,r!=0&&c!=0||(dt=1e-24,I==2&&R!=ce&&(U=0),tt==2&&V!=-ce&&(S=0)));let et=dt||ft||1e3,Dt=de(et),ct=ae(10,wt(Dt)),gt=oe(Ji(r-et*(dt==0?r==0?.1:1:U),ct/10),24),rt=R>r||I!=1&&(I!=3||gt>R)&&(I!=2||R>gt)?ce:R,zt=Yt(L,rt>gt&&r>=rt?rt:Pt(rt,gt)),Ht=oe(si(c+et*(dt==0?c==0?.1:1:S),ct/10),24),Gt=c>V||tt!=1&&(tt!=3||V>Ht)&&(tt!=2||Ht>V)?-ce:V,jt=Pt(D,Ht>Gt&&Gt>=c?Gt:Yt(Gt,Ht));return zt==jt&&zt==0&&(jt=100),[zt,jt]}let Qt=new Intl.NumberFormat(M?H.language:"en-US"),te=r=>Qt.format(r),T=Math,mt=T.PI,Q=T.abs,wt=T.floor,at=T.round,Mt=T.ceil,Pt=T.min,Yt=T.max,ae=T.pow,Tt=T.sign,de=T.log10,Se=T.log2,Ze=(r,c=1)=>T.asinh(r/c),ce=1/0;function wi(r){return 1+(0|de((r^r>>31)-(r>>31)))}function Ye(r,c,m){return Pt(Yt(r,c),m)}function Pn(r){return typeof r=="function"}function Ct(r){return Pn(r)?r:()=>r}let Ki=r=>r,On=(r,c)=>c,ji=()=>null,Tn=()=>!0,qi=(r,c)=>r==c,_s=/\.\d*?(?=9{6,}|0{6,})/gm,Fn=r=>{if(wr(r)||Sn.has(r))return r;let c=""+r,m=c.match(_s);if(m==null)return r;let u=m[0].length-1;if(c.indexOf("e-")!=-1){let[w,U]=c.split("e");return+`${Fn(w)}e${U}`}return oe(r,u)};function Ln(r,c){return Fn(oe(Fn(r/c))*c)}function si(r,c){return Fn(Mt(Fn(r/c))*c)}function Ji(r,c){return Fn(wt(Fn(r/c))*c)}function oe(r,c=0){if(wr(r))return r;let m=10**c;return at(r*m*(1+Number.EPSILON))/m}let Sn=new Map;function xr(r){return((""+r).split(".")[1]||"").length}function Zi(r,c,m,u){let w=[],U=u.map(xr);for(let S=c;m>S;S++){let L=Q(S),D=oe(ae(r,S),L);for(let R=0;u.length>R;R++){let V=r==10?+`${u[R]}e${S}`:u[R]*D,I=(0>S?L:0)+(U[R]>S?U[R]:0),tt=r==10?V:oe(V,I);w.push(tt),Sn.set(tt,I)}}return w}let Qi={},eo=[],yi=[null,null],Yn=Array.isArray,wr=Number.isInteger;function yr(r){return typeof r=="string"}function vs(r){let c=!1;if(r!=null){let m=r.constructor;c=m==null||m==Object}return c}function Ra(r){return r!=null&&typeof r=="object"}let Ba=Object.getPrototypeOf(Uint8Array),_r="__proto__";function _i(r,c=vs){let m;if(Yn(r)){let u=r.find(w=>w!=null);if(Yn(u)||c(u)){m=Array(r.length);for(let w=0;r.length>w;w++)m[w]=_i(r[w],c)}else m=r.slice()}else if(r instanceof Ba)m=r.slice();else if(c(r)){m={};for(let u in r)u!=_r&&(m[u]=_i(r[u],c))}else m=r;return m}function Le(r){let c=arguments;for(let m=1;c.length>m;m++){let u=c[m];for(let w in u)w!=_r&&(vs(r[w])?Le(r[w],_i(u[w])):r[w]=_i(u[w]))}return r}function Da(r,c,m){for(let u,w=0,U=-1;c.length>w;w++){let S=c[w];if(S>U){for(u=S-1;u>=0&&r[u]==null;)r[u--]=null;for(u=S+1;m>u&&r[u]==null;)r[U=u++]=null}}}let $a=typeof queueMicrotask>"u"?r=>Promise.resolve().then(r):queueMicrotask,vr=["January","February","March","April","May","June","July","August","September","October","November","December"],Mr=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];function kr(r){return r.slice(0,3)}let Oa=Mr.map(kr),Wa=vr.map(kr),za={MMMM:vr,MMM:Wa,WWWW:Mr,WWW:Oa};function ts(r){return(10>r?"0":"")+r}let Ha={YYYY:r=>r.getFullYear(),YY:r=>(r.getFullYear()+"").slice(2),MMMM:(r,c)=>c.MMMM[r.getMonth()],MMM:(r,c)=>c.MMM[r.getMonth()],MM:r=>ts(r.getMonth()+1),M:r=>r.getMonth()+1,DD:r=>ts(r.getDate()),D:r=>r.getDate(),WWWW:(r,c)=>c.WWWW[r.getDay()],WWW:(r,c)=>c.WWW[r.getDay()],HH:r=>ts(r.getHours()),H:r=>r.getHours(),h:r=>{let c=r.getHours();return c==0?12:c>12?c-12:c},AA:r=>12>r.getHours()?"AM":"PM",aa:r=>12>r.getHours()?"am":"pm",a:r=>12>r.getHours()?"a":"p",mm:r=>ts(r.getMinutes()),m:r=>r.getMinutes(),ss:r=>ts(r.getSeconds()),s:r=>r.getSeconds(),fff:r=>(function(c){return(10>c?"00":100>c?"0":"")+c})(r.getMilliseconds())};function no(r,c){c=c||za;let m,u=[],w=/\{([a-z]+)\}|[^{]+/gi;for(;m=w.exec(r);)u.push(m[0][0]=="{"?Ha[m[1]]:m[0]);return U=>{let S="";for(let L=0;u.length>L;L++)S+=typeof u[L]=="string"?u[L]:u[L](U,c);return S}}let Va=new Intl.DateTimeFormat().resolvedOptions().timeZone,Sr=r=>r%1==0,Ms=[1,2,2.5,5],Xa=Zi(10,-32,0,Ms),Nr=Zi(10,0,32,Ms),Ya=Nr.filter(Sr),oi=Xa.concat(Nr),Cr="{YYYY}",Ar=`
-`+Cr,Er="{M}/{D}",es=`
-`+Er,ks=es+"/{YY}",Ur="{aa}",vi="{h}:{mm}"+Ur,Ir=`
-`+vi,Pr=":{ss}",re=null;function Tr(r){let c=1e3*r,m=60*c,u=60*m,w=24*u,U=30*w,S=365*w;return[(r==1?Zi(10,0,3,Ms).filter(Sr):Zi(10,-3,0,Ms)).concat([c,5*c,10*c,15*c,30*c,m,5*m,10*m,15*m,30*m,u,2*u,3*u,4*u,6*u,8*u,12*u,w,2*w,3*w,4*w,5*w,6*w,7*w,8*w,9*w,10*w,15*w,U,2*U,3*U,4*U,6*U,S,2*S,5*S,10*S,25*S,50*S,100*S]),[[S,Cr,re,re,re,re,re,re,1],[28*w,"{MMM}",Ar,re,re,re,re,re,1],[w,Er,Ar,re,re,re,re,re,1],[u,"{h}"+Ur,ks,re,es,re,re,re,1],[m,vi,ks,re,es,re,re,re,1],[c,Pr,ks+" "+vi,re,es+" "+vi,re,Ir,re,1],[r,Pr+".{fff}",ks+" "+vi,re,es+" "+vi,re,Ir,re,1]],function(L){return(D,R,V,I,tt,dt)=>{let st=[],ft=tt>=S,Ot=tt>=U&&S>tt,At=L(V),et=oe(At*r,3),Dt=io(At.getFullYear(),ft?0:At.getMonth(),Ot||ft?1:At.getDate()),ct=oe(Dt*r,3);if(Ot||ft){let gt=Ot?tt/U:0,rt=ft?tt/S:0,zt=et==ct?et:oe(io(Dt.getFullYear()+rt,Dt.getMonth()+gt,1)*r,3),Ht=new Date(at(zt/r)),Gt=Ht.getFullYear(),jt=Ht.getMonth();for(let pt=0;I>=zt;pt++){let yt=io(Gt+rt*pt,jt+gt*pt,1),Ft=yt-L(oe(yt*r,3));zt=oe((+yt+Ft)*r,3),zt>I||st.push(zt)}}else{let gt=w>tt?tt:w,rt=ct+(wt(V)-wt(et))+si(et-ct,gt);st.push(rt);let zt=L(rt),Ht=zt.getHours()+zt.getMinutes()/m+zt.getSeconds()/u,Gt=tt/u,jt=dt/D.axes[R]._space;for(;rt=oe(rt+tt,r==1?0:3),I>=rt;)if(Gt>1){let pt=wt(oe(Ht+Gt,6))%24,yt=L(rt).getHours()-pt;yt>1&&(yt=-1),rt-=yt*u,Ht=(Ht+Gt)%24,.7>oe((rt-st[st.length-1])/tt,3)*jt||st.push(rt)}else st.push(rt)}return st}}]}let[Ga,Ka,ja]=Tr(1),[qa,Ja,Za]=Tr(.001);function Fr(r,c){return r.map(m=>m.map((u,w)=>w==0||w==8||u==null?u:c(w==1||m[8]==0?u:m[1]+u)))}function Lr(r,c){return(m,u,w,U,S)=>{let L,D,R,V,I,tt,dt=c.find(st=>S>=st[0])||c[c.length-1];return u.map(st=>{let ft=r(st),Ot=ft.getFullYear(),At=ft.getMonth(),et=ft.getDate(),Dt=ft.getHours(),ct=ft.getMinutes(),gt=ft.getSeconds(),rt=Ot!=L&&dt[2]||At!=D&&dt[3]||et!=R&&dt[4]||Dt!=V&&dt[5]||ct!=I&&dt[6]||gt!=tt&&dt[7]||dt[1];return L=Ot,D=At,R=et,V=Dt,I=ct,tt=gt,rt(ft)})}}function io(r,c,m){return new Date(r,c,m)}function Rr(r,c){return c(r)}function Br(r,c){return(m,u,w,U)=>U==null?F:c(r(u))}Zi(2,-53,53,[1]);let Qa={show:!0,live:!0,isolate:!1,mount:()=>{},markers:{show:!0,width:2,stroke:function(r,c){let m=r.series[c];return m.width?m.stroke(r,c):m.points.width?m.points.stroke(r,c):null},fill:function(r,c){return r.series[c].fill(r,c)},dash:"solid"},idx:null,idxs:null,values:[]},so=[0,0];function Ss(r,c,m,u=!0){return w=>{w.button==0&&(!u||w.target==c)&&m(w)}}function oo(r,c,m,u=!0){return w=>{(!u||w.target==c)&&m(w)}}let tc={show:!0,x:!0,y:!0,lock:!1,move:function(r,c,m){return so[0]=c,so[1]=m,so},points:{one:!1,show:function(r,c){let m=r.cursor.points,u=_t(),w=m.size(r,c);lt(u,e,w),lt(u,n,w);let U=w/-2;lt(u,"marginLeft",U),lt(u,"marginTop",U);let S=m.width(r,c,w);return S&&lt(u,"borderWidth",S),u},size:function(r,c){return r.series[c].points.size},width:0,stroke:function(r,c){let m=r.series[c].points;return m._stroke||m._fill},fill:function(r,c){let m=r.series[c].points;return m._fill||m._stroke}},bind:{mousedown:Ss,mouseup:Ss,click:Ss,dblclick:Ss,mousemove:oo,mouseleave:oo,mouseenter:oo},drag:{setScale:!0,x:!0,y:!1,dist:0,uni:null,click:(r,c)=>{c.stopPropagation(),c.stopImmediatePropagation()},_x:!1,_y:!1},focus:{dist:(r,c,m,u,w)=>u-w,prox:-1,bias:0},hover:{skip:[void 0],prox:null,bias:0},left:-10,top:-10,idx:null,dataIdx:null,idxs:null,event:null},Dr={show:!0,stroke:"rgba(0,0,0,0.07)",width:2},ro=Le({},Dr,{filter:On}),$r=Le({},ro,{size:10}),Or=Le({},Dr,{show:!1}),lo='12px system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"',Wr="bold "+lo,zr={show:!0,scale:"x",stroke:_,space:50,gap:5,alignTo:1,size:50,labelGap:0,labelSize:30,labelFont:Wr,side:2,grid:ro,ticks:$r,border:Or,font:lo,lineGap:1.5,rotate:0},Hr={show:!0,scale:"x",auto:!1,sorted:1,min:ce,max:-ce,idxs:[]};function ec(r,c){return c.map(m=>m==null?"":te(m))}function nc(r,c,m,u,w,U,S){let L=[],D=Sn.get(w)||0;for(let R=m=S?m:oe(si(m,w),D);u>=R;R=oe(R+w,D))L.push(Object.is(R,-0)?0:R);return L}function ao(r,c,m,u,w){let U=[],S=r.scales[r.axes[c].scale].log,L=wt((S==10?de:Se)(m));w=ae(S,L),S==10&&(w=oi[ue(w,oi)]);let D=m,R=w*S;S==10&&(R=oi[ue(R,oi)]);do U.push(D),D+=w,S!=10||Sn.has(D)||(D=oe(D,Sn.get(w))),R>D||(R=(w=D)*S,S==10&&(R=oi[ue(R,oi)]));while(u>=D);return U}function ic(r,c,m,u,w){let U=r.scales[r.axes[c].scale].asinh,S=u>U?ao(r,c,Yt(U,m),u,w):[U],L=0>u||m>0?[]:[0];return(-U>m?ao(r,c,Yt(U,-u),-m,w):[U]).reverse().map(D=>-D).concat(L,S)}let Vr=/./,sc=/[12357]/,oc=/[125]/,Xr=/1/,co=(r,c,m,u)=>r.map((w,U)=>c==4&&w==0||U%u==0&&m.test(w.toExponential()[0>w?1:0])?w:null);function rc(r,c,m){let u=r.axes[m],w=u.scale,U=r.scales[w],S=r.valToPos,L=u._space,D=S(10,w),R=S(9,w)-D<L?S(7,w)-D<L?S(5,w)-D<L?Xr:oc:sc:Vr;if(R==Xr){let V=Q(S(1,w)-D);if(L>V)return co(c.slice().reverse(),U.distr,R,Mt(L/V)).reverse()}return co(c,U.distr,R,1)}function lc(r,c,m){let u=r.axes[m],w=u.scale,U=u._space,S=r.valToPos,L=Q(S(1,w)-S(2,w));return U>L?co(c.slice().reverse(),3,Vr,Mt(U/L)).reverse():c}function ac(r,c,m,u){return u==null?F:c==null?"":te(c)}let Yr={show:!0,scale:"y",stroke:_,space:30,gap:5,alignTo:1,size:50,labelGap:0,labelSize:30,labelFont:Wr,side:3,grid:ro,ticks:$r,border:Or,font:lo,lineGap:1.5,rotate:0},Gr={scale:null,auto:!0,sorted:0,min:ce,max:-ce},Kr=(r,c,m,u,w)=>w,jr={show:!0,auto:!0,sorted:0,gaps:Kr,alpha:1,facets:[Le({},Gr,{scale:"x"}),Le({},Gr,{scale:"y"})]},qr={scale:"y",auto:!0,sorted:0,show:!0,spanGaps:!1,gaps:Kr,alpha:1,points:{show:function(r,c){let{scale:m,idxs:u}=r.series[0],w=r._data[0],U=r.valToPos(w[u[0]],m,!0),S=r.valToPos(w[u[1]],m,!0);return Q(S-U)/(r.series[c].points.space*O)>=u[1]-u[0]},filter:null},values:null,min:ce,max:-ce,idxs:[],path:null,clip:null};function cc(r,c,m){return m/10}let Jr={time:!0,auto:!0,distr:1,log:10,asinh:1,min:null,max:null,dir:1,ori:0},uc=Le({},Jr,{time:!1,ori:1}),Zr={};function Qr(r){let c=Zr[r];return c||(c={key:r,plots:[],sub(m){c.plots.push(m)},unsub(m){c.plots=c.plots.filter(u=>u!=m)},pub(m,u,w,U,S,L,D){for(let R=0;c.plots.length>R;R++)c.plots[R]!=u&&c.plots[R].pub(m,u,w,U,S,L,D)}},r!=null&&(Zr[r]=c)),c}function ri(r,c,m){let u=r.mode,w=r.series[c],U=u==2?r._data[c]:r._data,S=r.scales,L=r.bbox,D=U[0],R=u==2?U[1]:U[c],V=u==2?S[w.facets[0].scale]:S[r.series[0].scale],I=u==2?S[w.facets[1].scale]:S[w.scale],tt=L.left,dt=L.top,st=L.width,ft=L.height,Ot=r.valToPosH,At=r.valToPosV;return V.ori==0?m(w,D,R,V,I,Ot,At,tt,dt,st,ft,Cs,Mi,Es,nl,sl):m(w,D,R,V,I,At,Ot,dt,tt,ft,st,As,ki,fo,il,ol)}function uo(r,c){let m=0,u=0,w=ot(r.bands,eo);for(let U=0;w.length>U;U++){let S=w[U];S.series[0]==c?m=S.dir:S.series[1]==c&&(u|=S.dir==1?1:2)}return[m,u==1?-1:u==2?1:u==3?2:0]}function hc(r,c,m,u,w){let U=r.series[c],S=r.scales[r.mode==2?U.facets[1].scale:U.scale];return w==-1?S.min:w==1?S.max:S.distr==3?S.dir==1?S.min:S.max:0}function Wn(r,c,m,u,w,U){return ri(r,c,(S,L,D,R,V,I,tt,dt,st,ft,Ot)=>{let At=S.pxRound,et=R.ori==0?Mi:ki,Dt,ct;R.dir*(R.ori==0?1:-1)==1?(Dt=m,ct=u):(Dt=u,ct=m);let gt=At(I(L[Dt],R,ft,dt)),rt=At(tt(D[Dt],V,Ot,st)),zt=At(I(L[ct],R,ft,dt)),Ht=At(tt(U==1?V.max:V.min,V,Ot,st)),Gt=new Path2D(w);return et(Gt,zt,Ht),et(Gt,gt,Ht),et(Gt,gt,rt),Gt})}function Ns(r,c,m,u,w,U){let S=null;if(r.length>0){S=new Path2D;let L=c==0?Es:fo,D=m;for(let I=0;r.length>I;I++){let tt=r[I];if(tt[1]>tt[0]){let dt=tt[0]-D;dt>0&&L(S,D,u,dt,u+U),D=tt[1]}}let R=m+w-D,V=10;R>0&&L(S,D,u-V/2,R,u+U+V)}return S}function ho(r,c,m,u,w,U,S){let L=[],D=r.length;for(let R=w==1?m:u;R>=m&&u>=R;R+=w)if(c[R]===null){let V=R,I=R;if(w==1)for(;++R<=u&&c[R]===null;)I=R;else for(;--R>=m&&c[R]===null;)I=R;let tt=U(r[V]),dt=I==V?tt:U(r[I]),st=V-w;tt=S>0||0>st||st>=D?tt:U(r[st]);let ft=I+w;dt=0>S||0>ft||ft>=D?dt:U(r[ft]),tt>dt||L.push([tt,dt])}return L}function tl(r){return r==0?Ki:r==1?at:c=>Ln(c,r)}function el(r){let c=r==0?Cs:As,m=r==0?(w,U,S,L,D,R)=>{w.arcTo(U,S,L,D,R)}:(w,U,S,L,D,R)=>{w.arcTo(S,U,D,L,R)},u=r==0?(w,U,S,L,D)=>{w.rect(U,S,L,D)}:(w,U,S,L,D)=>{w.rect(S,U,D,L)};return(w,U,S,L,D,R=0,V=0)=>{R==0&&V==0?u(w,U,S,L,D):(R=Pt(R,L/2,D/2),V=Pt(V,L/2,D/2),c(w,U+R,S),m(w,U+L,S,U+L,S+D,R),m(w,U+L,S+D,U,S+D,V),m(w,U,S+D,U,S,V),m(w,U,S,U+L,S,R),w.closePath())}}let Cs=(r,c,m)=>{r.moveTo(c,m)},As=(r,c,m)=>{r.moveTo(m,c)},Mi=(r,c,m)=>{r.lineTo(c,m)},ki=(r,c,m)=>{r.lineTo(m,c)},Es=el(0),fo=el(1),nl=(r,c,m,u,w,U)=>{r.arc(c,m,u,w,U)},il=(r,c,m,u,w,U)=>{r.arc(m,c,u,w,U)},sl=(r,c,m,u,w,U,S)=>{r.bezierCurveTo(c,m,u,w,U,S)},ol=(r,c,m,u,w,U,S)=>{r.bezierCurveTo(m,c,w,u,S,U)};function rl(){return(r,c,m,u,w)=>ri(r,c,(U,S,L,D,R,V,I,tt,dt,st,ft)=>{let Ot,At,{pxRound:et,points:Dt}=U;D.ori==0?(Ot=Cs,At=nl):(Ot=As,At=il);let ct=oe(Dt.width*O,3),gt=(Dt.size-Dt.width)/2*O,rt=oe(2*gt,3),zt=new Path2D,Ht=new Path2D,{left:Gt,top:jt,width:pt,height:yt}=r.bbox;Es(Ht,Gt-rt,jt-rt,pt+2*rt,yt+2*rt);let Ft=ee=>{if(L[ee]!=null){let Ut=et(V(S[ee],D,st,tt)),qt=et(I(L[ee],R,ft,dt));Ot(zt,Ut+gt,qt),At(zt,Ut,qt,gt,0,2*mt)}};if(w)w.forEach(Ft);else for(let ee=m;u>=ee;ee++)Ft(ee);return{stroke:ct>0?zt:null,fill:zt,clip:Ht,flags:3}})}function ll(r){return(c,m,u,w,U,S)=>{u!=w&&(U!=u&&S!=u&&r(c,m,u),U!=w&&S!=w&&r(c,m,w),r(c,m,S))}}let fc=ll(Mi),dc=ll(ki);function al(r){let c=ot(r?.alignGaps,0);return(m,u,w,U)=>ri(m,u,(S,L,D,R,V,I,tt,dt,st,ft,Ot)=>{[w,U]=Ie(D,w,U);let At,et,Dt=S.pxRound,ct=yt=>Dt(I(yt,R,ft,dt)),gt=yt=>Dt(tt(yt,V,Ot,st));R.ori==0?(At=Mi,et=fc):(At=ki,et=dc);let rt=R.dir*(R.ori==0?1:-1),zt={stroke:new Path2D,fill:null,clip:null,band:null,gaps:null,flags:1},Ht=zt.stroke,Gt=!1;if(U-w<4*ft)for(let yt=rt==1?w:U;yt>=w&&U>=yt;yt+=rt){let Ft=D[yt];Ft===null?Gt=!0:Ft!=null&&At(Ht,ct(L[yt]),gt(Ft))}else{let yt,Ft,ee,Ut=Nt=>m.posToVal(Nt,R.key,!0),qt=null,ve=null,$e=ct(L[rt==1?w:U]),pe=ct(L[w]),Ge=ct(L[U]),Kt=Ut(rt==1?pe+1:Ge-1);for(let Nt=rt==1?w:U;Nt>=w&&U>=Nt;Nt+=rt){let bt=L[Nt],Me=(rt==1?Kt>bt:bt>Kt)?$e:ct(bt),Ae=D[Nt];Me==$e?Ae!=null?(Ft=Ae,qt==null?(At(Ht,Me,gt(Ft)),yt=qt=ve=Ft):qt>Ft?qt=Ft:Ft>ve&&(ve=Ft)):Ae===null&&(Gt=!0):(qt!=null&&et(Ht,$e,gt(qt),gt(ve),gt(yt),gt(Ft)),Ae!=null?(Ft=Ae,At(Ht,Me,gt(Ft)),qt=ve=yt=Ft):(qt=ve=null,Ae===null&&(Gt=!0)),$e=Me,Kt=Ut($e+rt))}qt!=null&&qt!=ve&&ee!=$e&&et(Ht,$e,gt(qt),gt(ve),gt(yt),gt(Ft))}let[jt,pt]=uo(m,u);if(S.fill!=null||jt!=0){let yt=zt.fill=new Path2D(Ht),Ft=gt(S.fillTo(m,u,S.min,S.max,jt)),ee=ct(L[w]),Ut=ct(L[U]);rt==-1&&([Ut,ee]=[ee,Ut]),At(yt,Ut,Ft),At(yt,ee,Ft)}if(!S.spanGaps){let yt=[];Gt&&yt.push(...ho(L,D,w,U,rt,ct,c)),zt.gaps=yt=S.gaps(m,u,w,U,yt),zt.clip=Ns(yt,R.ori,dt,st,ft,Ot)}return pt!=0&&(zt.band=pt==2?[Wn(m,u,w,U,Ht,-1),Wn(m,u,w,U,Ht,1)]:Wn(m,u,w,U,Ht,pt)),zt})}function cl(r,c,m,u,w,U,S=ce){if(r.length>1){let L=null;for(let D=0,R=1/0;r.length>D;D++)if(c[D]!==void 0){if(L!=null){let V=Q(r[D]-r[L]);R>V&&(R=V,S=Q(m(r[D],u,w,U)-m(r[L],u,w,U)))}L=D}}return S}function pc(r,c,m,u,w){let U=r.length;if(2>U)return null;let S=new Path2D;if(m(S,r[0],c[0]),U==2)u(S,r[1],c[1]);else{let L=Array(U),D=Array(U-1),R=Array(U-1),V=Array(U-1);for(let I=0;U-1>I;I++)R[I]=c[I+1]-c[I],V[I]=r[I+1]-r[I],D[I]=R[I]/V[I];L[0]=D[0];for(let I=1;U-1>I;I++)D[I]===0||D[I-1]===0||D[I-1]>0!=D[I]>0?L[I]=0:(L[I]=3*(V[I-1]+V[I])/((2*V[I]+V[I-1])/D[I-1]+(V[I]+2*V[I-1])/D[I]),isFinite(L[I])||(L[I]=0));L[U-1]=D[U-2];for(let I=0;U-1>I;I++)w(S,r[I]+V[I]/3,c[I]+L[I]*V[I]/3,r[I+1]-V[I]/3,c[I+1]-L[I+1]*V[I]/3,r[I+1],c[I+1])}return S}let po=new Set;function ul(){for(let r of po)r.syncRect(!0)}M&&(be("resize",W,ul),be("scroll",W,ul,!0),be(v,W,()=>{Qe.pxRatio=O}));let mc=al(),gc=rl();function hl(r,c,m,u){return(u?[r[0],r[1]].concat(r.slice(2)):[r[0]].concat(r.slice(1))).map((w,U)=>mo(w,U,c,m))}function mo(r,c,m,u){return Le({},c==0?m:u,r)}function fl(r,c,m){return c==null?yi:[c,m]}let bc=fl;function xc(r,c,m){return c==null?yi:Xt(c,m,j,!0)}function dl(r,c,m,u){return c==null?yi:he(c,m,r.scales[u].log,!1)}let wc=dl;function pl(r,c,m,u){return c==null?yi:kt(c,m,r.scales[u].log,!1)}let yc=pl;function _c(r,c,m,u,w){let U=Yt(wi(r),wi(c)),S=c-r,L=ue(w/u*S,m);do{let D=m[L],R=u*D/S;if(R>=w&&17>=U+(5>D?Sn.get(D):0))return[D,R]}while(++L<m.length);return[0,0]}function ml(r){let c,m;return[r=r.replace(/(\d+)px/,(u,w)=>(c=at((m=+w)*O))+"px"),c,m]}function vc(r){r.show&&[r.font,r.labelFont].forEach(c=>{let m=oe(c[2]*O,1);c[0]=c[0].replace(/[0-9.]+px/,m+"px"),c[1]=m})}function Qe(r,c,m){let u={mode:ot(r.mode,1)},w=u.mode;function U(l,h,p,y){let N=h.valToPct(l);return y+p*(h.dir==-1?1-N:N)}function S(l,h,p,y){let N=h.valToPct(l);return y+p*(h.dir==-1?N:1-N)}function L(l,h,p,y){return h.ori==0?U(l,h,p,y):S(l,h,p,y)}u.valToPosH=U,u.valToPosV=S;let D=!1;u.status=0;let R=u.root=_t("uplot");r.id!=null&&(R.id=r.id),Z(R,r.class),r.title&&(_t("u-title",R).textContent=r.title);let V=z("canvas"),I=u.ctx=V.getContext("2d"),tt=_t("u-wrap",R);be("click",tt,l=>{l.target===st&&(xe!=Di||ke!=$i)&&qe.click(u,l)},!0);let dt=u.under=_t("u-under",tt);tt.appendChild(V);let st=u.over=_t("u-over",tt),ft=+ot((r=_i(r)).pxAlign,1),Ot=tl(ft);(r.plugins||[]).forEach(l=>{l.opts&&(r=l.opts(u,r)||r)});let At=r.ms||.001,et=u.series=w==1?hl(r.series||[],Hr,qr,!1):(function(l,h){return l.map((p,y)=>y==0?{}:Le({},h,p))})(r.series||[null],jr),Dt=u.axes=hl(r.axes||[],zr,Yr,!0),ct=u.scales={},gt=u.bands=r.bands||[];gt.forEach(l=>{l.fill=Ct(l.fill||null),l.dir=ot(l.dir,-1)});let rt=w==2?et[1].facets[0].scale:et[0].scale,zt={axes:function(){for(let l=0;Dt.length>l;l++){let h=Dt[l];if(!h.show||!h._show)continue;let p,y,N=h.side,P=N%2,$=h.stroke(u,l),X=N==0||N==3?-1:1,[Y,G]=h._found;if(h.label!=null){let _e=at((h._lpos+h.labelGap*X)*O);vl(h.labelFont[0],$,"center",N==2?"top":o),I.save(),P==1?(p=y=0,I.translate(_e,at(un+ui/2)),I.rotate((N==3?-mt:mt)/2)):(p=at(yn+Cn/2),y=_e);let sn=Pn(h.label)?h.label(u,l,Y,G):h.label;I.fillText(sn,p,y),I.restore()}if(G==0)continue;let nt=ct[h.scale],xt=P==0?Cn:ui,Zt=P==0?yn:un,Wt=h._splits,Bt=nt.distr==2?Wt.map(_e=>An[_e]):Wt,$t=nt.distr==2?An[Wt[1]]-An[Wt[0]]:Y,J=h.ticks,It=h.border,ne=J.show?J.size:0,Fe=at(ne*O),ye=at((h.alignTo==2?h._size-ne-h.gap:h.gap)*O),le=h._rotate*-mt/180,Je=Ot(h._pos*O),en=Je+(Fe+ye)*X;y=P==0?en:0,p=P==1?en:0,vl(h.font[0],$,h.align==1?a:h.align==2?f:le>0?a:0>le?f:P==0?"center":N==3?f:a,le||P==1?"middle":N==2?"top":o);let nn=h.font[1]*h.lineGap,Ee=Wt.map(_e=>Ot(L(_e,nt,xt,Zt))),mn=h._values;for(let _e=0;mn.length>_e;_e++){let sn=mn[_e];if(sn!=null){P==0?p=Ee[_e]:y=Ee[_e],sn=""+sn;let fn=sn.indexOf(`
-`)==-1?[sn]:sn.split(/\n/gm);for(let Mn=0;fn.length>Mn;Mn++){let Xn=fn[Mn];le?(I.save(),I.translate(p,y+Mn*nn),I.rotate(le),I.fillText(Xn,0,0),I.restore()):I.fillText(Xn,p,y+Mn*nn)}}}J.show&&Ao(Ee,J.filter(u,Bt,l,G,$t),P,N,Je,Fe,oe(J.width*O,3),J.stroke(u,l),J.dash,J.cap);let Be=h.grid;Be.show&&Ao(Ee,Be.filter(u,Bt,l,G,$t),P,P==0?2:1,P==0?un:yn,P==0?ui:Cn,oe(Be.width*O,3),Be.stroke(u,l),Be.dash,Be.cap),It.show&&Ao([Je],[1],P==0?1:0,P==0?1:2,P==1?un:yn,P==1?ui:Cn,oe(It.width*O,3),It.stroke(u,l),It.dash,It.cap)}Ve("drawAxes")},series:function(){if(je>0){let l=et.some(h=>h._focus)&&hn!=Rn.alpha;l&&(I.globalAlpha=hn=Rn.alpha),et.forEach((h,p)=>{if(p>0&&h.show&&(kl(p,!1),kl(p,!0),h._paths==null)){let y=hn;hn!=h.alpha&&(I.globalAlpha=hn=h.alpha);let N=w==2?[0,c[p][0].length-1]:(function(P){let $=Ye(Oe-1,0,je-1),X=Ye(We+1,0,je-1);for(;P[$]==null&&$>0;)$--;for(;P[X]==null&&je-1>X;)X++;return[$,X]})(c[p]);h._paths=h.paths(u,p,N[0],N[1]),hn!=y&&(I.globalAlpha=hn=y)}}),et.forEach((h,p)=>{if(p>0&&h.show){let y=hn;hn!=h.alpha&&(I.globalAlpha=hn=h.alpha),h._paths!=null&&Sl(p,!1);{let N=h._paths!=null?h._paths.gaps:null,P=h.points.show(u,p,Oe,We,N),$=h.points.filter(u,p,P,N);(P||$)&&(h.points._paths=h.points.paths(u,p,Oe,We,$),Sl(p,!0))}hn!=y&&(I.globalAlpha=hn=y),Ve("drawSeries",p)}}),l&&(I.globalAlpha=hn=1)}}},Ht=(r.drawOrder||["axes","series"]).map(l=>zt[l]);function Gt(l){let h=l.distr==3?p=>de(p>0?p:l.clamp(u,p,l.min,l.max,l.key)):l.distr==4?p=>Ze(p,l.asinh):l.distr==100?p=>l.fwd(p):p=>p;return p=>{let y=h(p),{_min:N,_max:P}=l;return(y-N)/(P-N)}}function jt(l){let h=ct[l];if(h==null){let p=(r.scales||Qi)[l]||Qi;if(p.from!=null){jt(p.from);let y=Le({},ct[p.from],p,{key:l});y.valToPct=Gt(y),ct[l]=y}else{h=ct[l]=Le({},l==rt?Jr:uc,p),h.key=l;let y=h.time,N=h.range,P=Yn(N);if((l!=rt||w==2&&!y)&&(!P||N[0]!=null&&N[1]!=null||(N={min:N[0]==null?Lt:{mode:1,hard:N[0],soft:N[0]},max:N[1]==null?Lt:{mode:1,hard:N[1],soft:N[1]}},P=!1),!P&&vs(N))){let $=N;N=(X,Y,G)=>Y==null?yi:Xt(Y,G,$)}h.range=Ct(N||(y?bc:l==rt?h.distr==3?wc:h.distr==4?yc:fl:h.distr==3?dl:h.distr==4?pl:xc)),h.auto=Ct(!P&&h.auto),h.clamp=Ct(h.clamp||cc),h._min=h._max=null,h.valToPct=Gt(h)}}}jt("x"),jt("y"),w==1&&et.forEach(l=>{jt(l.scale)}),Dt.forEach(l=>{jt(l.scale)});for(let l in r.scales)jt(l);let pt=ct[rt],yt=pt.distr,Ft,ee;pt.ori==0?(Z(R,"u-hz"),Ft=U,ee=S):(Z(R,"u-vt"),Ft=S,ee=U);let Ut={};for(let l in ct){let h=ct[l];h.min==null&&h.max==null||(Ut[l]={min:h.min,max:h.max},h.min=h.max=null)}let qt=r.tzDate||(l=>new Date(at(l/At))),ve=r.fmtDate||no,$e=At==1?ja(qt):Za(qt),pe=Lr(qt,Fr(At==1?Ka:Ja,ve)),Ge=Br(qt,Rr("{YYYY}-{MM}-{DD} {h}:{mm}{aa}",ve)),Kt=[],Nt=u.legend=Le({},Qa,r.legend),bt=u.cursor=Le({},tc,{drag:{y:w==2}},r.cursor),Me=Nt.show,Ae=bt.show,Pe=Nt.markers,xn,Si,dn;Nt.idxs=Kt,Pe.width=Ct(Pe.width),Pe.dash=Ct(Pe.dash),Pe.stroke=Ct(Pe.stroke),Pe.fill=Ct(Pe.fill);let Te,pn=[],Gn=[],wn=!1,Kn={};if(Nt.live){let l=et[1]?et[1].values:null;wn=l!=null,Te=wn?l(u,1,0):{_:0};for(let h in Te)Kn[h]=F}if(Me)if(xn=z("table","u-legend",R),dn=z("tbody",null,xn),Nt.mount(u,xn),wn){Si=z("thead",null,xn,dn);let l=z("tr",null,Si);for(var Ni in z("th",null,l),Te)z("th",t,l).textContent=Ni}else Z(xn,"u-inline"),Nt.live&&Z(xn,"u-live");let Ci={show:!0},ns={show:!1},jn=new Map;function ln(l,h,p,y=!0){let N=jn.get(h)||{},P=bt.bind[l](u,h,p,y);P&&(be(l,h,N[l]=P),jn.set(h,N))}function Ai(l,h){let p=jn.get(h)||{};for(let y in p)l!=null&&y!=l||(Xe(y,h,p[y]),delete p[y]);l==null&&jn.delete(h)}let zn=0,li=0,Vt=0,ht=0,me=0,Ke=0,ai=me,Hn=Ke,ci=Vt,Nn=ht,yn=0,un=0,Cn=0,ui=0;u.bbox={};let go=!1,Us=!1,Ei=!1,hi=!1,Is=!1,_n=!1;function bo(l,h,p){(p||l!=u.width||h!=u.height)&&gl(l,h),Li(!1),Ei=!0,Us=!0,Oi()}function gl(l,h){u.width=zn=Vt=l,u.height=li=ht=h,me=Ke=0,(function(){let y=!1,N=!1,P=!1,$=!1;Dt.forEach(X=>{if(X.show&&X._show){let{side:Y,_size:G}=X,nt=G+(X.label!=null?X.labelSize:0);nt>0&&(Y%2?(Vt-=nt,Y==3?(me+=nt,$=!0):P=!0):(ht-=nt,Y==0?(Ke+=nt,y=!0):N=!0))}}),di[0]=y,di[1]=P,di[2]=N,di[3]=$,Vt-=qn[1]+qn[3],me+=qn[3],ht-=qn[2]+qn[0],Ke+=qn[0]})(),(function(){let y=me+Vt,N=Ke+ht,P=me,$=Ke;function X(Y,G){switch(Y){case 1:return y+=G,y-G;case 2:return N+=G,N-G;case 3:return P-=G,P+G;case 0:return $-=G,$+G}}Dt.forEach(Y=>{if(Y.show&&Y._show){let G=Y.side;Y._pos=X(G,Y._size),Y.label!=null&&(Y._lpos=X(G,Y.labelSize))}})})();let p=u.bbox;yn=p.left=Ln(me*O,.5),un=p.top=Ln(Ke*O,.5),Cn=p.width=Ln(Vt*O,.5),ui=p.height=Ln(ht*O,.5)}let Mc=3;if(u.setSize=function({width:l,height:h}){bo(l,h)},bt.dataIdx==null){let l=bt.hover,h=l.skip=new Set(l.skip??[]);h.add(void 0);let p=l.prox=Ct(l.prox),y=l.bias??(l.bias=0);bt.dataIdx=(N,P,$,X)=>{if(P==0)return $;let Y=$,G=p(N,P,$,X)??ce,nt=G>=0&&ce>G,xt=pt.ori==0?Vt:ht,Zt=bt.left,Wt=c[0],Bt=c[P];if(h.has(Bt[$])){Y=null;let $t,J=null,It=null;if(y==0||y==-1)for($t=$;J==null&&$t-- >0;)h.has(Bt[$t])||(J=$t);if(y==0||y==1)for($t=$;It==null&&$t++<Bt.length;)h.has(Bt[$t])||(It=$t);if(J!=null||It!=null)if(nt){let ne=Zt-(J==null?-1/0:Ft(Wt[J],pt,xt,0)),Fe=(It==null?1/0:Ft(Wt[It],pt,xt,0))-Zt;ne>Fe?Fe>G||(Y=It):ne>G||(Y=J)}else Y=It==null?J:J==null||$-J>It-$?It:J}else nt&&Q(Zt-Ft(Wt[$],pt,xt,0))>G&&(Y=null);return Y}}let fi=l=>{bt.event=l};bt.idxs=Kt,bt._lock=!1;let tn=bt.points;tn.show=Ct(tn.show),tn.size=Ct(tn.size),tn.stroke=Ct(tn.stroke),tn.width=Ct(tn.width),tn.fill=Ct(tn.fill);let Rn=u.focus=Le({},r.focus||{alpha:.3},bt.focus),Ui=Rn.prox>=0,Ii=Ui&&tn.one,vn=[],Pi=[],Ti=[];function bl(l,h){let p=tn.show(u,h);if(p instanceof HTMLElement)return Z(p,"u-cursor-pt"),Z(p,l.class),vt(p,-10,-10,Vt,ht),st.insertBefore(p,vn[h]),p}function xl(l,h){if(w==1||h>0){let p=w==1&&ct[l.scale].time,y=l.value;l.value=p?yr(y)?Br(qt,Rr(y,ve)):y||Ge:y||ac,l.label=l.label||(p?"Time":"Value")}if(Ii||h>0){l.width=l.width==null?1:l.width,l.paths=l.paths||mc||ji,l.fillTo=Ct(l.fillTo||hc),l.pxAlign=+ot(l.pxAlign,ft),l.pxRound=tl(l.pxAlign),l.stroke=Ct(l.stroke||null),l.fill=Ct(l.fill||null),l._stroke=l._fill=l._paths=l._focus=null;let p=(function(N){return oe(1*(3+2*(N||1)),3)})(Yt(1,l.width)),y=l.points=Le({},{size:p,width:Yt(1,.2*p),stroke:l.stroke,space:2*p,paths:gc,_stroke:null,_fill:null},l.points);y.show=Ct(y.show),y.filter=Ct(y.filter),y.fill=Ct(y.fill),y.stroke=Ct(y.stroke),y.paths=Ct(y.paths),y.pxAlign=l.pxAlign}if(Me){let p=(function(y,N){if(N==0&&(wn||!Nt.live||w==2))return yi;let P=[],$=z("tr","u-series",dn,dn.childNodes[N]);Z($,y.class),y.show||Z($,s);let X=z("th",null,$);if(Pe.show){let nt=_t("u-marker",X);if(N>0){let xt=Pe.width(u,N);xt&&(nt.style.border=xt+"px "+Pe.dash(u,N)+" "+Pe.stroke(u,N)),nt.style.background=Pe.fill(u,N)}}let Y=_t(t,X);for(var G in y.label instanceof HTMLElement?Y.appendChild(y.label):Y.textContent=y.label,N>0&&(Pe.show||(Y.style.color=y.width>0?Pe.stroke(u,N):Pe.fill(u,N)),ln("click",X,nt=>{if(bt._lock)return;fi(nt);let xt=et.indexOf(y);if((nt.ctrlKey||nt.metaKey)!=Nt.isolate){let Zt=et.some((Wt,Bt)=>Bt>0&&Bt!=xt&&Wt.show);et.forEach((Wt,Bt)=>{Bt>0&&Bn(Bt,Zt?Bt==xt?Ci:ns:Ci,!0,Re.setSeries)})}else Bn(xt,{show:!y.show},!0,Re.setSeries)},!1),Ui&&ln(C,X,nt=>{bt._lock||(fi(nt),Bn(et.indexOf(y),zi,!0,Re.setSeries))},!1)),Te){let nt=z("td","u-value",$);nt.textContent="--",P.push(nt)}return[$,P]})(l,h);pn.splice(h,0,p[0]),Gn.splice(h,0,p[1]),Nt.values.push(null)}if(Ae){Kt.splice(h,0,null);let p=null;Ii?h==0&&(p=bl(l,h)):h>0&&(p=bl(l,h)),vn.splice(h,0,p),Pi.splice(h,0,0),Ti.splice(h,0,0)}Ve("addSeries",h)}u.addSeries=function(l,h){h=h??et.length,l=w==1?mo(l,h,Hr,qr):mo(l,h,{},jr),et.splice(h,0,l),xl(et[h],h)},u.delSeries=function(l){if(et.splice(l,1),Me){Nt.values.splice(l,1),Gn.splice(l,1);let h=pn.splice(l,1)[0];Ai(null,h.firstChild),h.remove()}Ae&&(Kt.splice(l,1),vn.splice(l,1)[0].remove(),Pi.splice(l,1),Ti.splice(l,1)),Ve("delSeries",l)};let di=[!1,!1,!1,!1];function is(l,h,p){let[y,N,P,$]=p,X=h%2,Y=0;return X==0&&($||N)&&(Y=h==0&&!y||h==2&&!P?at(zr.size/3):0),X==1&&(y||P)&&(Y=h==1&&!N||h==3&&!$?at(Yr.size/2):0),Y}let wl=u.padding=(r.padding||[is,is,is,is]).map(l=>Ct(ot(l,is))),qn=u._padding=wl.map((l,h)=>l(u,h,di,0)),je,Oe=null,We=null,Ps=w==1?et[0].idxs:null,Ts,Fi,xo,wo,yo,_o,vo,Mo,ko,hn,An=null,ss=!1;function yl(l,h){if(u.data=u._data=c=l??[],w==2){je=0;for(let p=1;et.length>p;p++)je+=c[p][0].length}else{c.length==0&&(u.data=u._data=c=[[]]),An=c[0],je=An.length;let p=c;if(yt==2){p=c.slice();let y=p[0]=Array(je);for(let N=0;je>N;N++)y[N]=N}u._data=c=p}if(Li(!0),Ve("setData"),yt==2&&(Ei=!0),h!==!1){let p=pt;p.auto(u,ss)?So():Zn(rt,p.min,p.max),hi=hi||bt.left>=0,_n=!0,Oi()}}function So(){let l,h;ss=!0,w==1&&(je>0?(Oe=Ps[0]=0,We=Ps[1]=je-1,l=c[0][Oe],h=c[0][We],yt==2?(l=Oe,h=We):l==h&&(yt==3?[l,h]=he(l,l,pt.log,!1):yt==4?[l,h]=kt(l,l,pt.log,!1):pt.time?h=l+at(86400/At):[l,h]=Xt(l,h,j,!0))):(Oe=Ps[0]=l=null,We=Ps[1]=h=null)),Zn(rt,l,h)}function _l(l,h,p,y,N,P){l??(l=b),p??(p=eo),y??(y="butt"),N??(N=b),P??(P="round"),l!=Ts&&(I.strokeStyle=Ts=l),N!=Fi&&(I.fillStyle=Fi=N),h!=xo&&(I.lineWidth=xo=h),P!=yo&&(I.lineJoin=yo=P),y!=_o&&(I.lineCap=_o=y),p!=wo&&I.setLineDash(wo=p)}function vl(l,h,p,y){h!=Fi&&(I.fillStyle=Fi=h),l!=vo&&(I.font=vo=l),p!=Mo&&(I.textAlign=Mo=p),y!=ko&&(I.textBaseline=ko=y)}function No(l,h,p,y,N=0){if(y.length>0&&l.auto(u,ss)&&(h==null||h.min==null)){let P=ot(Oe,0),$=ot(We,y.length-1),X=p.min==null?(function(Y,G,nt,xt=0,Zt=!1){let Wt=Zt?De:Ie,Bt=Zt?Jt:ge;[G,nt]=Wt(Y,G,nt);let $t=Y[G],J=Y[G];if(G>-1)if(xt==1)$t=Y[G],J=Y[nt];else if(xt==-1)$t=Y[nt],J=Y[G];else for(let It=G;nt>=It;It++){let ne=Y[It];Bt(ne)&&($t>ne?$t=ne:ne>J&&(J=ne))}return[$t??ce,J??-ce]})(y,P,$,N,l.distr==3):[p.min,p.max];l.min=Pt(l.min,p.min=X[0]),l.max=Yt(l.max,p.max=X[1])}}u.setData=yl;let Ml={min:null,max:null};function kl(l,h){let p=h?et[l].points:et[l];p._stroke=p.stroke(u,l),p._fill=p.fill(u,l)}function Sl(l,h){let p=h?et[l].points:et[l],{stroke:y,fill:N,clip:P,flags:$,_stroke:X=p._stroke,_fill:Y=p._fill,_width:G=p.width}=p._paths;G=oe(G*O,3);let nt=null,xt=G%2/2;h&&Y==null&&(Y=G>0?"#fff":X);let Zt=p.pxAlign==1&&xt>0;if(Zt&&I.translate(xt,xt),!h){let Wt=yn-G/2,Bt=un-G/2,$t=Cn+G,J=ui+G;nt=new Path2D,nt.rect(Wt,Bt,$t,J)}h?Co(X,G,p.dash,p.cap,Y,y,N,$,P):(function(Wt,Bt,$t,J,It,ne,Fe,ye,le,Je,en){let nn=!1;le!=0&&gt.forEach((Ee,mn)=>{if(Ee.series[0]==Wt){let Be,_e=et[Ee.series[1]],sn=c[Ee.series[1]],fn=(_e._paths||Qi).band;Yn(fn)&&(fn=Ee.dir==1?fn[0]:fn[1]);let Mn=null;_e.show&&fn&&(function(Xn,ei,gn){for(ei=ot(ei,0),gn=ot(gn,Xn.length-1);gn>=ei;){if(Xn[ei]!=null)return!0;ei++}return!1})(sn,Oe,We)?(Mn=Ee.fill(u,mn)||ne,Be=_e._paths.clip):fn=null,Co(Bt,$t,J,It,Mn,Fe,ye,le,Je,en,Be,fn),nn=!0}}),nn||Co(Bt,$t,J,It,ne,Fe,ye,le,Je,en)})(l,X,G,p.dash,p.cap,Y,y,N,$,nt,P),Zt&&I.translate(-xt,-xt)}let Nl=3;function Co(l,h,p,y,N,P,$,X,Y,G,nt,xt){_l(l,h,p,y,N),(Y||G||xt)&&(I.save(),Y&&I.clip(Y),G&&I.clip(G)),xt?(X&Nl)==Nl?(I.clip(xt),nt&&I.clip(nt),Ls(N,$),Fs(l,P,h)):2&X?(Ls(N,$),I.clip(xt),Fs(l,P,h)):1&X&&(I.save(),I.clip(xt),nt&&I.clip(nt),Ls(N,$),I.restore(),Fs(l,P,h)):(Ls(N,$),Fs(l,P,h)),(Y||G||xt)&&I.restore()}function Fs(l,h,p){p>0&&(h instanceof Map?h.forEach((y,N)=>{I.strokeStyle=Ts=N,I.stroke(y)}):h!=null&&l&&I.stroke(h))}function Ls(l,h){h instanceof Map?h.forEach((p,y)=>{I.fillStyle=Fi=y,I.fill(p)}):h!=null&&l&&I.fill(h)}function Ao(l,h,p,y,N,P,$,X,Y,G){let nt=$%2/2;ft==1&&I.translate(nt,nt),_l(X,$,Y,G,X),I.beginPath();let xt,Zt,Wt,Bt,$t=N+(y==0||y==3?-P:P);p==0?(Zt=N,Bt=$t):(xt=N,Wt=$t);for(let J=0;l.length>J;J++)h[J]!=null&&(p==0?xt=Wt=l[J]:Zt=Bt=l[J],I.moveTo(xt,Zt),I.lineTo(Wt,Bt));I.stroke(),ft==1&&I.translate(-nt,-nt)}function kc(l){let h=!0;return Dt.forEach((p,y)=>{if(!p.show)return;let N=ct[p.scale];if(N.min==null)return void(p._show&&(h=!1,p._show=!1,Li(!1)));p._show||(h=!1,p._show=!0,Li(!1));let P=p.side,$=P%2,{min:X,max:Y}=N,[G,nt]=(function(J,It,ne,Fe){let ye,le=Dt[J];if(Fe>0){let Je=le._space=le.space(u,J,It,ne,Fe);ye=_c(It,ne,le._incrs=le.incrs(u,J,It,ne,Fe,Je),Fe,Je)}else ye=[0,0];return le._found=ye})(y,X,Y,$==0?Vt:ht);if(nt==0)return;let xt=p._splits=p.splits(u,y,X,Y,G,nt,N.distr==2),Zt=N.distr==2?xt.map(J=>An[J]):xt,Wt=N.distr==2?An[xt[1]]-An[xt[0]]:G,Bt=p._values=p.values(u,p.filter(u,Zt,y,nt,Wt),y,nt,Wt);p._rotate=P==2?p.rotate(u,Bt,y,nt):0;let $t=p._size;p._size=Mt(p.size(u,Bt,y,l)),$t!=null&&p._size!=$t&&(h=!1)}),h}function Sc(l){let h=!0;return wl.forEach((p,y)=>{let N=p(u,y,di,l);N!=qn[y]&&(h=!1),qn[y]=N}),h}function Li(l){et.forEach((h,p)=>{p>0&&(h._paths=null,l&&(w==1?(h.min=null,h.max=null):h.facets.forEach(y=>{y.min=null,y.max=null})))})}let Eo,Uo,Ri,Bi,Cl,Al,Di,$i,El,Ul,xe,ke,Rs=!1,Io=!1,os=[];function Nc(){Io=!1;for(let l=0;os.length>l;l++)Ve(...os[l]);os.length=0}function Oi(){Rs||($a(Il),Rs=!0)}function Il(){if(go&&((function(){for(let y in ct){let N=ct[y];Ut[y]==null&&(N.min==null||Ut[rt]!=null&&N.auto(u,ss))&&(Ut[y]=Ml)}for(let y in ct){let N=ct[y];Ut[y]==null&&N.from!=null&&Ut[N.from]!=null&&(Ut[y]=Ml)}Ut[rt]!=null&&Li(!0);let l={};for(let y in Ut){let N=Ut[y];if(N!=null){let P=l[y]=_i(ct[y],Ra);if(N.min!=null)Le(P,N);else if(y!=rt||w==2)if(je==0&&P.from==null){let $=P.range(u,null,null,y);P.min=$[0],P.max=$[1]}else P.min=ce,P.max=-ce}}if(je>0){et.forEach((y,N)=>{if(w==1){let P=y.scale,$=Ut[P];if($==null)return;let X=l[P];if(N==0){let Y=X.range(u,X.min,X.max,P);X.min=Y[0],X.max=Y[1],Oe=ue(X.min,c[0]),We=ue(X.max,c[0]),We-Oe>1&&(X.min>c[0][Oe]&&Oe++,c[0][We]>X.max&&We--),y.min=An[Oe],y.max=An[We]}else y.show&&y.auto&&No(X,$,y,c[N],y.sorted);y.idxs[0]=Oe,y.idxs[1]=We}else if(N>0&&y.show&&y.auto){let[P,$]=y.facets,X=P.scale,Y=$.scale,[G,nt]=c[N],xt=l[X],Zt=l[Y];xt!=null&&No(xt,Ut[X],P,G,P.sorted),Zt!=null&&No(Zt,Ut[Y],$,nt,$.sorted),y.min=$.min,y.max=$.max}});for(let y in l){let N=l[y],P=Ut[y];if(N.from==null&&(P==null||P.min==null)){let $=N.range(u,N.min==ce?null:N.min,N.max==-ce?null:N.max,y);N.min=$[0],N.max=$[1]}}}for(let y in l){let N=l[y];if(N.from!=null){let P=l[N.from];if(P.min==null)N.min=N.max=null;else{let $=N.range(u,P.min,P.max,y);N.min=$[0],N.max=$[1]}}}let h={},p=!1;for(let y in l){let N=l[y],P=ct[y];if(P.min!=N.min||P.max!=N.max){P.min=N.min,P.max=N.max;let $=P.distr;P._min=$==3?de(P.min):$==4?Ze(P.min,P.asinh):$==100?P.fwd(P.min):P.min,P._max=$==3?de(P.max):$==4?Ze(P.max,P.asinh):$==100?P.fwd(P.max):P.max,h[y]=p=!0}}if(p){et.forEach((y,N)=>{w==2?N>0&&h.y&&(y._paths=null):h[y.scale]&&(y._paths=null)});for(let y in h)Ei=!0,Ve("setScale",y);Ae&&bt.left>=0&&(hi=_n=!0)}for(let y in Ut)Ut[y]=null})(),go=!1),Ei&&((function(){let l=!1,h=0;for(;!l;){h++;let p=kc(h),y=Sc(h);l=h==Mc||p&&y,l||(gl(u.width,u.height),Us=!0)}})(),Ei=!1),Us){if(lt(dt,a,me),lt(dt,"top",Ke),lt(dt,e,Vt),lt(dt,n,ht),lt(st,a,me),lt(st,"top",Ke),lt(st,e,Vt),lt(st,n,ht),lt(tt,e,zn),lt(tt,n,li),V.width=at(zn*O),V.height=at(li*O),Dt.forEach(({_el:l,_show:h,_size:p,_pos:y,side:N})=>{if(l!=null)if(h){let P=N%2==1;lt(l,P?"left":"top",y-(N===3||N===0?p:0)),lt(l,P?"width":"height",p),lt(l,P?"top":"left",P?Ke:me),lt(l,P?"height":"width",P?ht:Vt),q(l,s)}else Z(l,s)}),Ts=Fi=xo=yo=_o=vo=Mo=ko=wo=null,hn=1,as(!0),me!=ai||Ke!=Hn||Vt!=ci||ht!=Nn){Li(!1);let l=Vt/ci,h=ht/Nn;if(Ae&&!hi&&bt.left>=0){bt.left*=l,bt.top*=h,Ri&&vt(Ri,at(bt.left),0,Vt,ht),Bi&&vt(Bi,0,at(bt.top),Vt,ht);for(let p=0;vn.length>p;p++){let y=vn[p];y!=null&&(Pi[p]*=l,Ti[p]*=h,vt(y,Mt(Pi[p]),Mt(Ti[p]),Vt,ht))}}if(we.show&&!Is&&we.left>=0&&we.width>0){we.left*=l,we.width*=l,we.top*=h,we.height*=h;for(let p in Lo)lt(Wi,p,we[p])}ai=me,Hn=Ke,ci=Vt,Nn=ht}Ve("setSize"),Us=!1}zn>0&&li>0&&(I.clearRect(0,0,V.width,V.height),Ve("drawClear"),Ht.forEach(l=>l()),Ve("draw")),we.show&&Is&&(Bs(we),Is=!1),Ae&&hi&&(mi(null,!0,!1),hi=!1),Nt.show&&Nt.live&&_n&&(To(),_n=!1),D||(D=!0,u.status=1,Ve("ready")),ss=!1,Rs=!1}function Po(l,h){let p=ct[l];if(p.from==null){if(je==0){let y=p.range(u,h.min,h.max,l);h.min=y[0],h.max=y[1]}if(h.min>h.max){let y=h.min;h.min=h.max,h.max=y}if(je>1&&h.min!=null&&h.max!=null&&1e-16>h.max-h.min)return;l==rt&&p.distr==2&&je>0&&(h.min=ue(h.min,c[0]),h.max=ue(h.max,c[0]),h.min==h.max&&h.max++),Ut[l]=h,go=!0,Oi()}}u.batch=function(l,h=!1){Rs=!0,Io=h,l(u),Il(),h&&os.length>0&&queueMicrotask(Nc)},u.redraw=(l,h)=>{Ei=h||!1,l!==!1?Zn(rt,pt.min,pt.max):Oi()},u.setScale=Po;let Jn=!1,qe=bt.drag,ze=qe.x,He=qe.y;Ae&&(bt.x&&(Eo=_t("u-cursor-x",st)),bt.y&&(Uo=_t("u-cursor-y",st)),pt.ori==0?(Ri=Eo,Bi=Uo):(Ri=Uo,Bi=Eo),xe=bt.left,ke=bt.top);let we=u.select=Le({show:!0,over:!0,left:0,width:0,top:0,height:0},r.select),Wi=we.show?_t("u-select",we.over?st:dt):null;function Bs(l,h){if(we.show){for(let p in l)we[p]=l[p],p in Lo&&lt(Wi,p,l[p]);h!==!1&&Ve("setSelect")}}function Zn(l,h,p){Po(l,{min:h,max:p})}function Bn(l,h,p,y){h.focus!=null&&(function(N){if(N!=pi){let P=N==null,$=Rn.alpha!=1;et.forEach((X,Y)=>{if(w==1||Y>0){let G=P||Y==0||Y==N;X._focus=P?null:G,$&&(function(nt,xt){et[nt].alpha=xt,Ae&&vn[nt]!=null&&(vn[nt].style.opacity=xt),Me&&pn[nt]&&(pn[nt].style.opacity=xt)})(Y,G?1:Rn.alpha)}}),pi=N,$&&Oi()}})(l),h.show!=null&&et.forEach((N,P)=>{0>=P||l!=P&&l!=null||(N.show=h.show,(function($){if(et[$].show)Me&&q(pn[$],s);else if(Me&&Z(pn[$],s),Ae){let X=Ii?vn[0]:vn[$];X!=null&&vt(X,-10,-10,Vt,ht)}})(P),w==2?(Zn(N.facets[0].scale,null,null),Zn(N.facets[1].scale,null,null)):Zn(N.scale,null,null),Oi())}),p!==!1&&Ve("setSeries",l,h),y&&cs("setSeries",u,l,h)}let Vn,Qn,pi;u.setSelect=Bs,u.setSeries=Bn,u.addBand=function(l,h){l.fill=Ct(l.fill||null),l.dir=ot(l.dir,-1),gt.splice(h=h??gt.length,0,l)},u.setBand=function(l,h){Le(gt[l],h)},u.delBand=function(l){l==null?gt.length=0:gt.splice(l,1)};let zi={focus:!0};function Dn(l,h,p){let y=ct[h];p&&(l=l/O-(y.ori==1?Ke:me));let N=Vt;y.ori==1&&(N=ht,l=N-l),y.dir==-1&&(l=N-l);let P=y._min,$=P+l/N*(y._max-P),X=y.distr;return X==3?ae(10,$):X==4?((Y,G=1)=>T.sinh(Y)*G)($,y.asinh):X==100?y.bwd($):$}function Pl(l,h){lt(Wi,a,we.left=l),lt(Wi,e,we.width=h)}function Tl(l,h){lt(Wi,"top",we.top=l),lt(Wi,n,we.height=h)}Me&&Ui&&ln(A,xn,l=>{bt._lock||(fi(l),pi!=null&&Bn(null,zi,!0,Re.setSeries))}),u.valToIdx=l=>ue(l,c[0]),u.posToIdx=function(l,h){return ue(Dn(l,rt,h),c[0],Oe,We)},u.posToVal=Dn,u.valToPos=(l,h,p)=>ct[h].ori==0?U(l,ct[h],p?Cn:Vt,p?yn:0):S(l,ct[h],p?ui:ht,p?un:0),u.setCursor=(l,h,p)=>{xe=l.left,ke=l.top,mi(null,h,p)};let rs=pt.ori==0?Pl:Tl,ls=pt.ori==1?Pl:Tl;function To(l,h){if(l!=null&&(l.idxs?l.idxs.forEach((p,y)=>{Kt[y]=p}):(p=>p===void 0)(l.idx)||Kt.fill(l.idx),Nt.idx=Kt[0]),Me&&Nt.live){for(let p=0;et.length>p;p++)(p>0||w==1&&!wn)&&Cc(p,Kt[p]);(function(){if(Me&&Nt.live)for(let p=w==2?1:0;et.length>p;p++){if(p==0&&wn)continue;let y=Nt.values[p],N=0;for(let P in y)Gn[p][N++].firstChild.nodeValue=y[P]}})()}_n=!1,h!==!1&&Ve("setLegend")}function Cc(l,h){let p,y=et[l],N=l==0&&yt==2?An:c[l];wn?p=y.values(u,l,h)??Kn:(p=y.value(u,h==null?null:N[h],l,h),p=p==null?Kn:{_:p}),Nt.values[l]=p}function mi(l,h,p){let y;El=xe,Ul=ke,[xe,ke]=bt.move(u,xe,ke),bt.left=xe,bt.top=ke,Ae&&(Ri&&vt(Ri,at(xe),0,Vt,ht),Bi&&vt(Bi,0,at(ke),Vt,ht)),Vn=ce,Qn=null;let N=pt.ori==0?Vt:ht,P=pt.ori==1?Vt:ht;if(0>xe||je==0||Oe>We){y=bt.idx=null;for(let $=0;et.length>$;$++){let X=vn[$];X!=null&&vt(X,-10,-10,Vt,ht)}Ui&&Bn(null,zi,!0,l==null&&Re.setSeries),Nt.live&&(Kt.fill(y),_n=!0)}else{let $,X,Y;w==1&&($=pt.ori==0?xe:ke,X=Dn($,rt),y=bt.idx=ue(X,c[0],Oe,We),Y=Ft(c[0][y],pt,N,0));let G=-10,nt=-10,xt=0,Zt=0,Wt=!0,Bt="",$t="";for(let J=w==2?1:0;et.length>J;J++){let It=et[J],ne=Kt[J],Fe=ne==null?null:w==1?c[J][ne]:c[J][1][ne],ye=bt.dataIdx(u,J,y,X),le=ye==null?null:w==1?c[J][ye]:c[J][1][ye];if(_n=_n||le!=Fe||ye!=ne,Kt[J]=ye,J>0&&It.show){let Je=ye==null?-10:ye==y?Y:Ft(w==1?c[0][ye]:c[J][0][ye],pt,N,0),en=le==null?-10:ee(le,w==1?ct[It.scale]:ct[It.facets[1].scale],P,0);if(Ui&&le!=null){let nn=pt.ori==1?xe:ke,Ee=Q(Rn.dist(u,J,ye,en,nn));if(Vn>Ee){let mn=Rn.bias;if(mn!=0){let Be=Dn(nn,It.scale),_e=0>Be?-1:1;_e!=(0>le?-1:1)||(_e==1?mn==1?Be>le:le>Be:mn==1?le>Be:Be>le)||(Vn=Ee,Qn=J)}else Vn=Ee,Qn=J}}if(_n||Ii){let nn,Ee;pt.ori==0?(nn=Je,Ee=en):(nn=en,Ee=Je);let mn,Be,_e,sn,fn,Mn,Xn=!0,ei=tn.bbox;if(ei!=null){Xn=!1;let gn=ei(u,J);_e=gn.left,sn=gn.top,mn=gn.width,Be=gn.height}else _e=nn,sn=Ee,mn=Be=tn.size(u,J);if(Mn=tn.fill(u,J),fn=tn.stroke(u,J),Ii)J!=Qn||Vn>Rn.prox||(G=_e,nt=sn,xt=mn,Zt=Be,Wt=Xn,Bt=Mn,$t=fn);else{let gn=vn[J];gn!=null&&(Pi[J]=_e,Ti[J]=sn,Ce(gn,mn,Be,Xn),it(gn,Mn,fn),vt(gn,Mt(_e),Mt(sn),Vt,ht))}}}}if(Ii){let J=Rn.prox;if(_n||(pi==null?J>=Vn:Vn>J||Qn!=pi)){let It=vn[0];It!=null&&(Pi[0]=G,Ti[0]=nt,Ce(It,xt,Zt,Wt),it(It,Bt,$t),vt(It,Mt(G),Mt(nt),Vt,ht))}}}if(we.show&&Jn)if(l!=null){let[$,X]=Re.scales,[Y,G]=Re.match,[nt,xt]=l.cursor.sync.scales,Zt=l.cursor.drag;if(ze=Zt._x,He=Zt._y,ze||He){let Wt,Bt,$t,J,It,{left:ne,top:Fe,width:ye,height:le}=l.select,Je=l.scales[nt].ori,en=l.posToVal,nn=$!=null&&Y($,nt),Ee=X!=null&&G(X,xt);nn&&ze?(Je==0?(Wt=ne,Bt=ye):(Wt=Fe,Bt=le),$t=ct[$],J=Ft(en(Wt,nt),$t,N,0),It=Ft(en(Wt+Bt,nt),$t,N,0),rs(Pt(J,It),Q(It-J))):rs(0,N),Ee&&He?(Je==1?(Wt=ne,Bt=ye):(Wt=Fe,Bt=le),$t=ct[X],J=ee(en(Wt,xt),$t,P,0),It=ee(en(Wt+Bt,xt),$t,P,0),ls(Pt(J,It),Q(It-J))):ls(0,P)}else Ro()}else{let $=Q(El-Cl),X=Q(Ul-Al);if(pt.ori==1){let xt=$;$=X,X=xt}ze=qe.x&&$>=qe.dist,He=qe.y&&X>=qe.dist;let Y,G,nt=qe.uni;nt!=null?ze&&He&&(ze=$>=nt,He=X>=nt,ze||He||(X>$?He=!0:ze=!0)):qe.x&&qe.y&&(ze||He)&&(ze=He=!0),ze&&(pt.ori==0?(Y=Di,G=xe):(Y=$i,G=ke),rs(Pt(Y,G),Q(G-Y)),He||ls(0,P)),He&&(pt.ori==1?(Y=Di,G=xe):(Y=$i,G=ke),ls(Pt(Y,G),Q(G-Y)),ze||rs(0,N)),ze||He||(rs(0,0),ls(0,0))}if(qe._x=ze,qe._y=He,l==null){if(p){if(Vl!=null){let[$,X]=Re.scales;Re.values[0]=$!=null?Dn(pt.ori==0?xe:ke,$):null,Re.values[1]=X!=null?Dn(pt.ori==1?xe:ke,X):null}cs(g,u,xe,ke,Vt,ht,y)}if(Ui){let $=p&&Re.setSeries,X=Rn.prox;pi==null?Vn>X||Bn(Qn,zi,!0,$):Vn>X?Bn(null,zi,!0,$):Qn!=pi&&Bn(Qn,zi,!0,$)}}_n&&(Nt.idx=y,To()),h!==!1&&Ve("setCursor")}u.setLegend=To;let ti=null;function as(l=!1){l?ti=null:(ti=st.getBoundingClientRect(),Ve("syncRect",ti))}function Fl(l,h,p,y,N,P){bt._lock||Jn&&l!=null&&l.movementX==0&&l.movementY==0||(Fo(l,h,p,y,N,P,0,!1,l!=null),l!=null?mi(null,!0,!0):mi(h,!0,!1))}function Fo(l,h,p,y,N,P,$,X,Y){if(ti==null&&as(!1),fi(l),l!=null)p=l.clientX-ti.left,y=l.clientY-ti.top;else{if(0>p||0>y)return xe=-10,void(ke=-10);let[G,nt]=Re.scales,xt=h.cursor.sync,[Zt,Wt]=xt.values,[Bt,$t]=xt.scales,[J,It]=Re.match,ne=h.axes[0].side%2==1,Fe=pt.ori==0?Vt:ht,ye=pt.ori==1?Vt:ht,le=ne?P:N,Je=ne?N:P,en=ne?y:p,nn=ne?p:y;if(p=Bt!=null?J(G,Bt)?L(Zt,ct[G],Fe,0):-10:Fe*(en/le),y=$t!=null?It(nt,$t)?L(Wt,ct[nt],ye,0):-10:ye*(nn/Je),pt.ori==1){let Ee=p;p=y,y=Ee}}!Y||h!=null&&h.cursor.event.type!=g||(p>1&&Vt-1>p||(p=Ln(p,Vt)),y>1&&ht-1>y||(y=Ln(y,ht))),X?(Cl=p,Al=y,[Di,$i]=bt.move(u,p,y)):(xe=p,ke=y)}Object.defineProperty(u,"rect",{get:()=>(ti==null&&as(!1),ti)});let Lo={width:0,height:0,left:0,top:0};function Ro(){Bs(Lo,!1)}let Ll,Rl,Bl,Dl;function $l(l,h,p,y,N,P){Jn=!0,ze=He=qe._x=qe._y=!1,Fo(l,h,p,y,N,P,0,!0,!1),l!=null&&(ln(k,B,Ol,!1),cs(d,u,Di,$i,Vt,ht,null));let{left:$,top:X,width:Y,height:G}=we;Ll=$,Rl=X,Bl=Y,Dl=G}function Ol(l,h,p,y,N,P){Jn=qe._x=qe._y=!1,Fo(l,h,p,y,N,P,0,!1,!0);let{left:$,top:X,width:Y,height:G}=we,nt=Y>0||G>0,xt=Ll!=$||Rl!=X||Bl!=Y||Dl!=G;if(nt&&xt&&Bs(we),qe.setScale&&nt&&xt){let Zt=$,Wt=Y,Bt=X,$t=G;if(pt.ori==1&&(Zt=X,Wt=G,Bt=$,$t=Y),ze&&Zn(rt,Dn(Zt,rt),Dn(Zt+Wt,rt)),He)for(let J in ct){let It=ct[J];J!=rt&&It.from==null&&It.min!=ce&&Zn(J,Dn(Bt+$t,J),Dn(Bt,J))}Ro()}else bt.lock&&(bt._lock=!bt._lock,mi(h,!0,l!=null));l!=null&&(Ai(k,B),cs(k,u,xe,ke,Vt,ht,null))}function Wl(l){bt._lock||(fi(l),So(),Ro(),l!=null&&cs(E,u,xe,ke,Vt,ht,null))}function zl(){Dt.forEach(vc),bo(u.width,u.height,!0)}be(v,W,zl);let Hi={};Hi.mousedown=$l,Hi.mousemove=Fl,Hi.mouseup=Ol,Hi.dblclick=Wl,Hi.setSeries=(l,h,p,y)=>{(p=(0,Re.match[2])(u,h,p))!=-1&&Bn(p,y,!0,!1)},Ae&&(ln(d,st,$l),ln(g,st,Fl),ln(C,st,l=>{fi(l),as(!1)}),ln(A,st,function(l){if(bt._lock)return;fi(l);let h=Jn;if(Jn){let p,y,N=!0,P=!0,$=10;pt.ori==0?(p=ze,y=He):(p=He,y=ze),p&&y&&(N=$>=xe||xe>=Vt-$,P=$>=ke||ke>=ht-$),p&&N&&(xe=Di>xe?0:Vt),y&&P&&(ke=$i>ke?0:ht),mi(null,!0,!0),Jn=!1}xe=-10,ke=-10,Kt.fill(null),mi(null,!0,!0),h&&(Jn=h)}),ln(E,st,Wl),po.add(u),u.syncRect=as);let Ds=u.hooks=r.hooks||{};function Ve(l,h,p){Io?os.push([l,h,p]):l in Ds&&Ds[l].forEach(y=>{y.call(null,u,h,p)})}(r.plugins||[]).forEach(l=>{for(let h in l.hooks)Ds[h]=(Ds[h]||[]).concat(l.hooks[h])});let Hl=(l,h,p)=>p,Re=Le({key:null,setSeries:!1,filters:{pub:Tn,sub:Tn},scales:[rt,et[1]?et[1].scale:null],match:[qi,qi,Hl],values:[null,null]},bt.sync);Re.match.length==2&&Re.match.push(Hl),bt.sync=Re;let Vl=Re.key,Bo=Qr(Vl);function cs(l,h,p,y,N,P,$){Re.filters.pub(l,h,p,y,N,P,$)&&Bo.pub(l,h,p,y,N,P,$)}function Do(){Ve("init",r,c),yl(c||r.data,!1),Ut[rt]?Po(rt,Ut[rt]):So(),Is=we.show&&(we.width>0||we.height>0),hi=_n=!0,bo(r.width,r.height)}return Bo.sub(u),u.pub=function(l,h,p,y,N,P,$){Re.filters.sub(l,h,p,y,N,P,$)&&Hi[l](null,h,p,y,N,P,$)},u.destroy=function(){Bo.unsub(u),po.delete(u),jn.clear(),Xe(v,W,zl),R.remove(),xn?.remove(),Ve("destroy")},et.forEach(xl),Dt.forEach(function(l,h){if(l._show=l.show,l.show){let p=ct[l.scale];p==null&&(l.scale=l.side%2?et[1].scale:rt,p=ct[l.scale]);let y=p.time;l.size=Ct(l.size),l.space=Ct(l.space),l.rotate=Ct(l.rotate),Yn(l.incrs)&&l.incrs.forEach(P=>{!Sn.has(P)&&Sn.set(P,xr(P))}),l.incrs=Ct(l.incrs||(p.distr==2?Ya:y?At==1?Ga:qa:oi)),l.splits=Ct(l.splits||(y&&p.distr==1?$e:p.distr==3?ao:p.distr==4?ic:nc)),l.stroke=Ct(l.stroke),l.grid.stroke=Ct(l.grid.stroke),l.ticks.stroke=Ct(l.ticks.stroke),l.border.stroke=Ct(l.border.stroke);let N=l.values;l.values=Yn(N)&&!Yn(N[0])?Ct(N):y?Yn(N)?Lr(qt,Fr(N,ve)):yr(N)?(function(P,$){let X=no($);return(Y,G)=>G.map(nt=>X(P(nt)))})(qt,N):N||pe:N||ec,l.filter=Ct(l.filter||(3>p.distr||p.log!=10?p.distr==3&&p.log==2?lc:On:rc)),l.font=ml(l.font),l.labelFont=ml(l.labelFont),l._size=l.size(u,null,h,0),l._space=l._rotate=l._incrs=l._found=l._splits=l._values=null,l._size>0&&(di[h]=!0,l._el=_t("u-axis",tt))}}),m?m instanceof HTMLElement?(m.appendChild(R),Do()):m(u,Do):Do(),u}Qe.assign=Le,Qe.fmtNum=te,Qe.rangeNum=Xt,Qe.rangeLog=he,Qe.rangeAsinh=kt,Qe.orient=ri,Qe.pxRatio=O,Qe.join=function(r,c){if((function(S){let L=S[0][0],D=L.length;for(let R=1;S.length>R;R++){let V=S[R][0];if(V.length!=D)return!1;if(V!=L){for(let I=0;D>I;I++)if(V[I]!=L[I])return!1}}return!0})(r)){let S=r[0].slice();for(let L=1;r.length>L;L++)S.push(...r[L].slice(1));return(function(L,D=100){let R=L.length;if(1>=R)return!0;let V=0,I=R-1;for(;I>=V&&L[V]==null;)V++;for(;I>=V&&L[I]==null;)I--;if(V>=I)return!0;let tt=Yt(1,wt((I-V+1)/D));for(let dt=L[V],st=V+tt;I>=st;st+=tt){let ft=L[st];if(ft!=null){if(dt>=ft)return!1;dt=ft}}return!0})(S[0])||(S=(function(L){let D=L[0],R=D.length,V=Array(R);for(let tt=0;V.length>tt;tt++)V[tt]=tt;V.sort((tt,dt)=>D[tt]-D[dt]);let I=[];for(let tt=0;L.length>tt;tt++){let dt=L[tt],st=Array(R);for(let ft=0;R>ft;ft++)st[ft]=dt[V[ft]];I.push(st)}return I})(S)),S}let m=new Set;for(let S=0;r.length>S;S++){let L=r[S][0],D=L.length;for(let R=0;D>R;R++)m.add(L[R])}let u=[Array.from(m).sort((S,L)=>S-L)],w=u[0].length,U=new Map;for(let S=0;w>S;S++)U.set(u[0][S],S);for(let S=0;r.length>S;S++){let L=r[S],D=L[0];for(let R=1;L.length>R;R++){let V=L[R],I=Array(w).fill(void 0),tt=c?c[S][R]:1,dt=[];for(let st=0;V.length>st;st++){let ft=V[st],Ot=U.get(D[st]);ft===null?tt!=0&&(I[Ot]=ft,tt==2&&dt.push(Ot)):I[Ot]=ft}Da(I,dt,w),u.push(I)}}return u},Qe.fmtDate=no,Qe.tzDate=function(r,c){let m;return c=="UTC"||c=="Etc/UTC"?m=new Date(+r+6e4*r.getTimezoneOffset()):c==Va?m=r:(m=new Date(r.toLocaleString("en-US",{timeZone:c})),m.setMilliseconds(r.getMilliseconds())),m},Qe.sync=Qr;{Qe.addGap=function(c,m,u){let w=c[c.length-1];w&&w[0]==m?w[1]=u:c.push([m,u])},Qe.clipGaps=Ns;let r=Qe.paths={points:rl};r.linear=al,r.stepped=function(c){let m=ot(c.align,1),u=ot(c.ascDesc,!1),w=ot(c.alignGaps,0),U=ot(c.extend,!1);return(S,L,D,R)=>ri(S,L,(V,I,tt,dt,st,ft,Ot,At,et,Dt,ct)=>{[D,R]=Ie(tt,D,R);let gt=V.pxRound,{left:rt,width:zt}=S.bbox,Ht=Kt=>gt(ft(Kt,dt,Dt,At)),Gt=Kt=>gt(Ot(Kt,st,ct,et)),jt=dt.ori==0?Mi:ki,pt={stroke:new Path2D,fill:null,clip:null,band:null,gaps:null,flags:1},yt=pt.stroke,Ft=dt.dir*(dt.ori==0?1:-1),ee=Gt(tt[Ft==1?D:R]),Ut=Ht(I[Ft==1?D:R]),qt=Ut,ve=Ut;U&&m==-1&&(ve=rt,jt(yt,ve,ee)),jt(yt,Ut,ee);for(let Kt=Ft==1?D:R;Kt>=D&&R>=Kt;Kt+=Ft){let Nt=tt[Kt];if(Nt==null)continue;let bt=Ht(I[Kt]),Me=Gt(Nt);m==1?jt(yt,bt,ee):jt(yt,qt,Me),jt(yt,bt,Me),ee=Me,qt=bt}let $e=qt;U&&m==1&&($e=rt+zt,jt(yt,$e,ee));let[pe,Ge]=uo(S,L);if(V.fill!=null||pe!=0){let Kt=pt.fill=new Path2D(yt),Nt=Gt(V.fillTo(S,L,V.min,V.max,pe));jt(Kt,$e,Nt),jt(Kt,ve,Nt)}if(!V.spanGaps){let Kt=[];Kt.push(...ho(I,tt,D,R,Ft,Ht,w));let Nt=V.width*O/2,bt=u||m==1?Nt:-Nt,Me=u||m==-1?-Nt:Nt;Kt.forEach(Ae=>{Ae[0]+=bt,Ae[1]+=Me}),pt.gaps=Kt=V.gaps(S,L,D,R,Kt),pt.clip=Ns(Kt,dt.ori,At,et,Dt,ct)}return Ge!=0&&(pt.band=Ge==2?[Wn(S,L,D,R,yt,-1),Wn(S,L,D,R,yt,1)]:Wn(S,L,D,R,yt,Ge)),pt})},r.bars=function(c){let m=ot((c=c||Qi).size,[.6,ce,1]),u=c.align||0,w=c.gap||0,U=c.radius;U=U==null?[0,0]:typeof U=="number"?[U,0]:U;let S=Ct(U),L=1-m[0],D=ot(m[1],ce),R=ot(m[2],1),V=ot(c.disp,Qi),I=ot(c.each,()=>{}),{fill:tt,stroke:dt}=V;return(st,ft,Ot,At)=>ri(st,ft,(et,Dt,ct,gt,rt,zt,Ht,Gt,jt,pt,yt)=>{let Ft,ee,Ut=et.pxRound,qt=u,ve=w*O,$e=D*O,pe=R*O;gt.ori==0?[Ft,ee]=S(st,ft):[ee,Ft]=S(st,ft);let Ge=gt.dir*(gt.ori==0?1:-1),Kt,Nt,bt,Me=gt.ori==0?Es:fo,Ae=gt.ori==0?I:(ht,me,Ke,ai,Hn,ci,Nn)=>{I(ht,me,Ke,Hn,ai,Nn,ci)},Pe=ot(st.bands,eo).find(ht=>ht.series[0]==ft),xn=et.fillTo(st,ft,et.min,et.max,Pe!=null?Pe.dir:0),Si=Ut(Ht(xn,rt,yt,jt)),dn=pt,Te=Ut(et.width*O),pn=!1,Gn=null,wn=null,Kn=null,Ni=null;tt==null||Te!=0&&dt==null||(pn=!0,Gn=tt.values(st,ft,Ot,At),wn=new Map,new Set(Gn).forEach(ht=>{ht!=null&&wn.set(ht,new Path2D)}),Te>0&&(Kn=dt.values(st,ft,Ot,At),Ni=new Map,new Set(Kn).forEach(ht=>{ht!=null&&Ni.set(ht,new Path2D)})));let{x0:Ci,size:ns}=V;if(Ci!=null&&ns!=null){qt=1,Dt=Ci.values(st,ft,Ot,At),Ci.unit==2&&(Dt=Dt.map(me=>st.posToVal(Gt+me*pt,gt.key,!0)));let ht=ns.values(st,ft,Ot,At);Nt=ns.unit==2?ht[0]*pt:zt(ht[0],gt,pt,Gt)-zt(0,gt,pt,Gt),dn=cl(Dt,ct,zt,gt,pt,Gt,dn),bt=dn-Nt+ve}else dn=cl(Dt,ct,zt,gt,pt,Gt,dn),bt=dn*L+ve,Nt=dn-bt;1>bt&&(bt=0),Nt/2>Te||(Te=0),5>bt&&(Ut=Ki);let jn=bt>0;Nt=Ut(Ye(dn-bt-(jn?Te:0),pe,$e)),Kt=(qt==0?Nt/2:qt==Ge?0:Nt)-qt*Ge*((qt==0?ve/2:0)+(jn?Te/2:0));let ln={stroke:null,fill:null,clip:null,band:null,gaps:null,flags:0},Ai=pn?null:new Path2D,zn=null;if(Pe!=null)zn=st.data[Pe.series[1]];else{let{y0:ht,y1:me}=V;ht!=null&&me!=null&&(ct=me.values(st,ft,Ot,At),zn=ht.values(st,ft,Ot,At))}let li=Ft*Nt,Vt=ee*Nt;for(let ht=Ge==1?Ot:At;ht>=Ot&&At>=ht;ht+=Ge){let me=ct[ht];if(me==null)continue;if(zn!=null){let un=zn[ht]??0;if(me-un==0)continue;Si=Ht(un,rt,yt,jt)}let Ke=zt(gt.distr!=2||V!=null?Dt[ht]:ht,gt,pt,Gt),ai=Ht(ot(me,xn),rt,yt,jt),Hn=Ut(Ke-Kt),ci=Ut(Yt(ai,Si)),Nn=Ut(Pt(ai,Si)),yn=ci-Nn;if(me!=null){let un=0>me?Vt:li,Cn=0>me?li:Vt;pn?(Te>0&&Kn[ht]!=null&&Me(Ni.get(Kn[ht]),Hn,Nn+wt(Te/2),Nt,Yt(0,yn-Te),un,Cn),Gn[ht]!=null&&Me(wn.get(Gn[ht]),Hn,Nn+wt(Te/2),Nt,Yt(0,yn-Te),un,Cn)):Me(Ai,Hn,Nn+wt(Te/2),Nt,Yt(0,yn-Te),un,Cn),Ae(st,ft,ht,Hn-Te/2,Nn,Nt+Te,yn)}}return Te>0?ln.stroke=pn?Ni:Ai:pn||(ln._fill=et.width==0?et._fill:et._stroke??et._fill,ln.width=0),ln.fill=pn?wn:Ai,ln})},r.spline=function(c){return(function(m,u){let w=ot(u?.alignGaps,0);return(U,S,L,D)=>ri(U,S,(R,V,I,tt,dt,st,ft,Ot,At,et,Dt)=>{[L,D]=Ie(I,L,D);let ct,gt,rt,zt=R.pxRound,Ht=pe=>zt(st(pe,tt,et,Ot)),Gt=pe=>zt(ft(pe,dt,Dt,At));tt.ori==0?(ct=Cs,rt=Mi,gt=sl):(ct=As,rt=ki,gt=ol);let jt=tt.dir*(tt.ori==0?1:-1),pt=Ht(V[jt==1?L:D]),yt=pt,Ft=[],ee=[];for(let pe=jt==1?L:D;pe>=L&&D>=pe;pe+=jt)if(I[pe]!=null){let Ge=Ht(V[pe]);Ft.push(yt=Ge),ee.push(Gt(I[pe]))}let Ut={stroke:m(Ft,ee,ct,rt,gt,zt),fill:null,clip:null,band:null,gaps:null,flags:1},qt=Ut.stroke,[ve,$e]=uo(U,S);if(R.fill!=null||ve!=0){let pe=Ut.fill=new Path2D(qt),Ge=Gt(R.fillTo(U,S,R.min,R.max,ve));rt(pe,yt,Ge),rt(pe,pt,Ge)}if(!R.spanGaps){let pe=[];pe.push(...ho(V,I,L,D,jt,Ht,w)),Ut.gaps=pe=R.gaps(U,S,L,D,pe),Ut.clip=Ns(pe,tt.ori,Ot,At,et,Dt)}return $e!=0&&(Ut.band=$e==2?[Wn(U,S,L,D,qt,-1),Wn(U,S,L,D,qt,1)]:Wn(U,S,L,D,qt,$e)),Ut})})(pc,c)}}return Qe})(),$o=Uc;var Oo='.uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing: border-box;}.uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}.u-title {text-align: center;font-size: 18px;font-weight: bold;}.u-wrap {position: relative;user-select: none;}.u-over, .u-under {position: absolute;}.u-under {overflow: hidden;}.uplot canvas {display: block;position: relative;width: 100%;height: 100%;}.u-axis {position: absolute;}.u-legend {font-size: 14px;margin: auto;text-align: center;}.u-inline {display: block;}.u-inline * {display: inline-block;}.u-inline tr {margin-right: 16px;}.u-legend th {font-weight: 600;}.u-legend th > * {vertical-align: middle;display: inline-block;}.u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}.u-inline.u-live th::after {content: ":";vertical-align: middle;}.u-inline:not(.u-live) .u-value {display: none;}.u-series > * {padding: 4px;}.u-series th {cursor: pointer;}.u-legend .u-off > * {opacity: 0.3;}.u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}.u-cursor-x, .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}.u-hz .u-cursor-x, .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}.u-hz .u-cursor-y, .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}.u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;background-clip: padding-box !important;}.u-axis.u-off, .u-select.u-off, .u-cursor-x.u-off, .u-cursor-y.u-off, .u-cursor-pt.u-off {display: none;}';var Os="tsgraph-style",$s=0,Ic=`
+var __defProp = Object.defineProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+
+// web/js/libs/tsgraph/src/vendor/uplot.js
+var uPlot = (function() {
+  "use strict";
+  const Ie = "u-off", hi = "u-label", zl = "width", Dl = "height", Pl = "top", di = "bottom", tl = "left", mn = "right", gn = "#000", pi = gn + "0", xn = "mousemove", mi = "mousedown", wn = "mouseup", gi = "mouseenter", xi = "mouseleave", wi = "dblclick", bi = "change", Ul = "dppxchange", bn = "--", el = typeof window < "u", _n = el ? document : null, ll = el ? window : null, ds = el ? navigator : null;
+  let it, Vl;
+  function Jt(t, l) {
+    if (l != null) {
+      let s = t.classList;
+      !s.contains(l) && s.add(l);
+    }
+  }
+  function vn(t, l) {
+    let s = t.classList;
+    s.contains(l) && s.remove(l);
+  }
+  function ht(t, l, s) {
+    t.style[l] = s + "px";
+  }
+  function he(t, l, s, n) {
+    let r = _n.createElement(t);
+    return l != null && Jt(r, l), s != null && s.insertBefore(r, n), r;
+  }
+  function oe(t, l) {
+    return he("div", t, l);
+  }
+  const _i = /* @__PURE__ */ new WeakMap();
+  function we(t, l, s, n, r) {
+    let c = "translate(" + l + "px," + s + "px)";
+    c != _i.get(t) && (t.style.transform = c, _i.set(t, c), 0 > l || 0 > s || l > n || s > r ? Jt(t, Ie) : vn(t, Ie));
+  }
+  const vi = /* @__PURE__ */ new WeakMap();
+  function ki(t, l, s) {
+    let n = l + s;
+    n != vi.get(t) && (vi.set(t, n), t.style.background = l, t.style.borderColor = s);
+  }
+  const yi = /* @__PURE__ */ new WeakMap();
+  function Mi(t, l, s, n) {
+    let r = l + "" + s;
+    r != yi.get(t) && (yi.set(t, r), t.style.height = s + "px", t.style.width = l + "px", t.style.marginLeft = n ? -l / 2 + "px" : 0, t.style.marginTop = n ? -s / 2 + "px" : 0);
+  }
+  const kn = { passive: true }, ps = { ...kn, capture: true };
+  function Le(t, l, s, n) {
+    l.addEventListener(t, s, n ? ps : kn);
+  }
+  function yn(t, l, s) {
+    l.removeEventListener(t, s, kn);
+  }
+  function de(t, l, s, n) {
+    let r;
+    s = s || 0;
+    let c = 2147483647 >= (n = n || l.length - 1);
+    for (; n - s > 1; ) r = c ? s + n >> 1 : Qt((s + n) / 2), t > l[r] ? s = r : n = r;
+    return t - l[s] > l[n] - t ? n : s;
+  }
+  function Ti(t) {
+    return (l, s, n) => {
+      let r = -1, c = -1;
+      for (let a = s; n >= a; a++) if (t(l[a])) {
+        r = a;
+        break;
+      }
+      for (let a = n; a >= s; a--) if (t(l[a])) {
+        c = a;
+        break;
+      }
+      return [r, c];
+    };
+  }
+  el && (function t() {
+    let l = devicePixelRatio;
+    it != l && (it = l, Vl && yn(bi, Vl, t), Vl = matchMedia(`(min-resolution: ${it - 1e-3}dppx) and (max-resolution: ${it + 1e-3}dppx)`), Le(bi, Vl, t), ll.dispatchEvent(new CustomEvent(Ul)));
+  })();
+  const Si = (t) => t != null, Ei = (t) => t != null && t > 0, Bl = Ti(Si), ms = Ti(Ei);
+  function $l(t, l, s, n) {
+    let r = Pi(t), c = Pi(l);
+    t == l && (r == -1 ? (t *= s, l /= s) : (t /= s, l *= s));
+    let a = s == 10 ? ke : Ai, p = c == 1 ? se : Qt, g = (r == 1 ? Qt : se)(a(zt(t))), m = p(a(zt(l))), w = nl(s, g), h = nl(s, m);
+    return s == 10 && (0 > g && (w = at(w, -g)), 0 > m && (h = at(h, -m))), n || s == 2 ? (t = w * r, l = h * c) : (t = Gi(t, w), l = ql(l, h)), [t, l];
+  }
+  function Mn(t, l, s, n) {
+    let r = $l(t, l, s, n);
+    return t == 0 && (r[0] = 0), l == 0 && (r[1] = 0), r;
+  }
+  const Tn = 0.1, zi = { mode: 3, pad: Tn }, Al = { pad: 0, soft: null, mode: 0 }, gs = { min: Al, max: Al };
+  function Kl(t, l, s, n) {
+    return Jl(s) ? Di(t, l, s) : (Al.pad = s, Al.soft = n ? 0 : null, Al.mode = n ? 3 : 0, Di(t, l, gs));
+  }
+  function lt(t, l) {
+    return t ?? l;
+  }
+  function Di(t, l, s) {
+    let n = s.min, r = s.max, c = lt(n.pad, 0), a = lt(r.pad, 0), p = lt(n.hard, -ut), g = lt(r.hard, ut), m = lt(n.soft, ut), w = lt(r.soft, -ut), h = lt(n.mode, 0), y = lt(r.mode, 0), A = l - t, S = ke(A), P = Bt(zt(t), zt(l)), V = ke(P), G = zt(V - S);
+    (1e-24 > A || G > 10) && (A = 0, t != 0 && l != 0 || (A = 1e-24, h == 2 && m != ut && (c = 0), y == 2 && w != -ut && (a = 0)));
+    let M = A || P || 1e3, j = ke(M), z = nl(10, Qt(j)), C = at(Gi(t - M * (A == 0 ? t == 0 ? 0.1 : 1 : c), z / 10), 24), E = m > t || h != 1 && (h != 3 || C > m) && (h != 2 || m > C) ? ut : m, $ = Bt(p, E > C && t >= E ? E : pe(E, C)), K = at(ql(l + M * (A == 0 ? l == 0 ? 0.1 : 1 : a), z / 10), 24), q = l > w || y != 1 && (y != 3 || w > K) && (y != 2 || K > w) ? -ut : w, Z = pe(g, K > q && q >= l ? q : Bt(q, K));
+    return $ == Z && $ == 0 && (Z = 100), [$, Z];
+  }
+  const xs = new Intl.NumberFormat(el ? ds.language : "en-US"), Sn = (t) => xs.format(t), Zt = Math, Xl = Zt.PI, zt = Zt.abs, Qt = Zt.floor, Dt = Zt.round, se = Zt.ceil, pe = Zt.min, Bt = Zt.max, nl = Zt.pow, Pi = Zt.sign, ke = Zt.log10, Ai = Zt.log2, En = (t, l = 1) => Zt.asinh(t / l), ut = 1 / 0;
+  function Wi(t) {
+    return 1 + (0 | ke((t ^ t >> 31) - (t >> 31)));
+  }
+  function zn(t, l, s) {
+    return pe(Bt(t, l), s);
+  }
+  function Ci(t) {
+    return typeof t == "function";
+  }
+  function tt(t) {
+    return Ci(t) ? t : () => t;
+  }
+  const Yi = (t) => t, Hi = (t, l) => l, ws = () => null, Fi = () => true, Ri = (t, l) => t == l, bs = /\.\d*?(?=9{6,}|0{6,})/gm, Oe = (t) => {
+    if (Li(t) || ze.has(t)) return t;
+    const l = "" + t, s = l.match(bs);
+    if (s == null) return t;
+    let n = s[0].length - 1;
+    if (l.indexOf("e-") != -1) {
+      let [r, c] = l.split("e");
+      return +`${Oe(r)}e${c}`;
+    }
+    return at(t, n);
+  };
+  function Ne(t, l) {
+    return Oe(at(Oe(t / l)) * l);
+  }
+  function ql(t, l) {
+    return Oe(se(Oe(t / l)) * l);
+  }
+  function Gi(t, l) {
+    return Oe(Qt(Oe(t / l)) * l);
+  }
+  function at(t, l = 0) {
+    if (Li(t)) return t;
+    let s = 10 ** l;
+    return Dt(t * s * (1 + Number.EPSILON)) / s;
+  }
+  const ze = /* @__PURE__ */ new Map();
+  function Ii(t) {
+    return (("" + t).split(".")[1] || "").length;
+  }
+  function Wl(t, l, s, n) {
+    let r = [], c = n.map(Ii);
+    for (let a = l; s > a; a++) {
+      let p = zt(a), g = at(nl(t, a), p);
+      for (let m = 0; n.length > m; m++) {
+        let w = t == 10 ? +`${n[m]}e${a}` : n[m] * g, h = (0 > a ? p : 0) + (c[m] > a ? c[m] : 0), y = t == 10 ? w : at(w, h);
+        r.push(y), ze.set(y, h);
+      }
+    }
+    return r;
+  }
+  const Cl = {}, Dn = [], il = [null, null], De = Array.isArray, Li = Number.isInteger;
+  function Oi(t) {
+    return typeof t == "string";
+  }
+  function Jl(t) {
+    let l = false;
+    if (t != null) {
+      let s = t.constructor;
+      l = s == null || s == Object;
+    }
+    return l;
+  }
+  function _s(t) {
+    return t != null && typeof t == "object";
+  }
+  const vs = Object.getPrototypeOf(Uint8Array), Ni = "__proto__";
+  function ol(t, l = Jl) {
+    let s;
+    if (De(t)) {
+      let n = t.find((r) => r != null);
+      if (De(n) || l(n)) {
+        s = Array(t.length);
+        for (let r = 0; t.length > r; r++) s[r] = ol(t[r], l);
+      } else s = t.slice();
+    } else if (t instanceof vs) s = t.slice();
+    else if (l(t)) {
+      s = {};
+      for (let n in t) n != Ni && (s[n] = ol(t[n], l));
+    } else s = t;
+    return s;
+  }
+  function Tt(t) {
+    let l = arguments;
+    for (let s = 1; l.length > s; s++) {
+      let n = l[s];
+      for (let r in n) r != Ni && (Jl(t[r]) ? Tt(t[r], ol(n[r])) : t[r] = ol(n[r]));
+    }
+    return t;
+  }
+  function ks(t, l, s) {
+    for (let n, r = 0, c = -1; l.length > r; r++) {
+      let a = l[r];
+      if (a > c) {
+        for (n = a - 1; n >= 0 && t[n] == null; ) t[n--] = null;
+        for (n = a + 1; s > n && t[n] == null; ) t[c = n++] = null;
+      }
+    }
+  }
+  const ys = typeof queueMicrotask > "u" ? (t) => Promise.resolve().then(t) : queueMicrotask, ji = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"], Ui = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  function Vi(t) {
+    return t.slice(0, 3);
+  }
+  const Ms = Ui.map(Vi), Ts = ji.map(Vi), Ss = { MMMM: ji, MMM: Ts, WWWW: Ui, WWW: Ms };
+  function Yl(t) {
+    return (10 > t ? "0" : "") + t;
+  }
+  const Es = { YYYY: (t) => t.getFullYear(), YY: (t) => (t.getFullYear() + "").slice(2), MMMM: (t, l) => l.MMMM[t.getMonth()], MMM: (t, l) => l.MMM[t.getMonth()], MM: (t) => Yl(t.getMonth() + 1), M: (t) => t.getMonth() + 1, DD: (t) => Yl(t.getDate()), D: (t) => t.getDate(), WWWW: (t, l) => l.WWWW[t.getDay()], WWW: (t, l) => l.WWW[t.getDay()], HH: (t) => Yl(t.getHours()), H: (t) => t.getHours(), h: (t) => {
+    let l = t.getHours();
+    return l == 0 ? 12 : l > 12 ? l - 12 : l;
+  }, AA: (t) => 12 > t.getHours() ? "AM" : "PM", aa: (t) => 12 > t.getHours() ? "am" : "pm", a: (t) => 12 > t.getHours() ? "a" : "p", mm: (t) => Yl(t.getMinutes()), m: (t) => t.getMinutes(), ss: (t) => Yl(t.getSeconds()), s: (t) => t.getSeconds(), fff: (t) => (function(l) {
+    return (10 > l ? "00" : 100 > l ? "0" : "") + l;
+  })(t.getMilliseconds()) };
+  function Pn(t, l) {
+    l = l || Ss;
+    let s, n = [], r = /\{([a-z]+)\}|[^{]+/gi;
+    for (; s = r.exec(t); ) n.push(s[0][0] == "{" ? Es[s[1]] : s[0]);
+    return (c) => {
+      let a = "";
+      for (let p = 0; n.length > p; p++) a += typeof n[p] == "string" ? n[p] : n[p](c, l);
+      return a;
+    };
+  }
+  const zs = new Intl.DateTimeFormat().resolvedOptions().timeZone, Bi = (t) => t % 1 == 0, Zl = [1, 2, 2.5, 5], Ds = Wl(10, -32, 0, Zl), $i = Wl(10, 0, 32, Zl), Ps = $i.filter(Bi), je = Ds.concat($i), Ki = "{YYYY}", Xi = `
+` + Ki, qi = "{M}/{D}", Hl = `
+` + qi, Ql = Hl + "/{YY}", Ji = "{aa}", sl = "{h}:{mm}" + Ji, Zi = `
+` + sl, Qi = ":{ss}", st = null;
+  function to(t) {
+    let l = 1e3 * t, s = 60 * l, n = 60 * s, r = 24 * n, c = 30 * r, a = 365 * r;
+    return [(t == 1 ? Wl(10, 0, 3, Zl).filter(Bi) : Wl(10, -3, 0, Zl)).concat([l, 5 * l, 10 * l, 15 * l, 30 * l, s, 5 * s, 10 * s, 15 * s, 30 * s, n, 2 * n, 3 * n, 4 * n, 6 * n, 8 * n, 12 * n, r, 2 * r, 3 * r, 4 * r, 5 * r, 6 * r, 7 * r, 8 * r, 9 * r, 10 * r, 15 * r, c, 2 * c, 3 * c, 4 * c, 6 * c, a, 2 * a, 5 * a, 10 * a, 25 * a, 50 * a, 100 * a]), [[a, Ki, st, st, st, st, st, st, 1], [28 * r, "{MMM}", Xi, st, st, st, st, st, 1], [r, qi, Xi, st, st, st, st, st, 1], [n, "{h}" + Ji, Ql, st, Hl, st, st, st, 1], [s, sl, Ql, st, Hl, st, st, st, 1], [l, Qi, Ql + " " + sl, st, Hl + " " + sl, st, Zi, st, 1], [t, Qi + ".{fff}", Ql + " " + sl, st, Hl + " " + sl, st, Zi, st, 1]], function(p) {
+      return (g, m, w, h, y, A) => {
+        let S = [], P = y >= a, V = y >= c && a > y, G = p(w), M = at(G * t, 3), j = An(G.getFullYear(), P ? 0 : G.getMonth(), V || P ? 1 : G.getDate()), z = at(j * t, 3);
+        if (V || P) {
+          let C = V ? y / c : 0, E = P ? y / a : 0, $ = M == z ? M : at(An(j.getFullYear() + E, j.getMonth() + C, 1) * t, 3), K = new Date(Dt($ / t)), q = K.getFullYear(), Z = K.getMonth();
+          for (let W = 0; h >= $; W++) {
+            let F = An(q + E * W, Z + C * W, 1), O = F - p(at(F * t, 3));
+            $ = at((+F + O) * t, 3), $ > h || S.push($);
+          }
+        } else {
+          let C = r > y ? y : r, E = z + (Qt(w) - Qt(M)) + ql(M - z, C);
+          S.push(E);
+          let $ = p(E), K = $.getHours() + $.getMinutes() / s + $.getSeconds() / n, q = y / n, Z = A / g.axes[m]._space;
+          for (; E = at(E + y, t == 1 ? 0 : 3), h >= E; ) if (q > 1) {
+            let W = Qt(at(K + q, 6)) % 24, F = p(E).getHours() - W;
+            F > 1 && (F = -1), E -= F * n, K = (K + q) % 24, 0.7 > at((E - S[S.length - 1]) / y, 3) * Z || S.push(E);
+          } else S.push(E);
+        }
+        return S;
+      };
+    }];
+  }
+  const [As, Ws, Cs] = to(1), [Ys, Hs, Fs] = to(1e-3);
+  function eo(t, l) {
+    return t.map((s) => s.map((n, r) => r == 0 || r == 8 || n == null ? n : l(r == 1 || s[8] == 0 ? n : s[1] + n)));
+  }
+  function lo(t, l) {
+    return (s, n, r, c, a) => {
+      let p, g, m, w, h, y, A = l.find((S) => a >= S[0]) || l[l.length - 1];
+      return n.map((S) => {
+        let P = t(S), V = P.getFullYear(), G = P.getMonth(), M = P.getDate(), j = P.getHours(), z = P.getMinutes(), C = P.getSeconds(), E = V != p && A[2] || G != g && A[3] || M != m && A[4] || j != w && A[5] || z != h && A[6] || C != y && A[7] || A[1];
+        return p = V, g = G, m = M, w = j, h = z, y = C, E(P);
+      });
+    };
+  }
+  function An(t, l, s) {
+    return new Date(t, l, s);
+  }
+  function no(t, l) {
+    return l(t);
+  }
+  function io(t, l) {
+    return (s, n, r, c) => c == null ? bn : l(t(n));
+  }
+  Wl(2, -53, 53, [1]);
+  const Rs = { show: true, live: true, isolate: false, mount: () => {
+  }, markers: { show: true, width: 2, stroke: function(t, l) {
+    let s = t.series[l];
+    return s.width ? s.stroke(t, l) : s.points.width ? s.points.stroke(t, l) : null;
+  }, fill: function(t, l) {
+    return t.series[l].fill(t, l);
+  }, dash: "solid" }, idx: null, idxs: null, values: [] }, Wn = [0, 0];
+  function tn(t, l, s, n = true) {
+    return (r) => {
+      r.button == 0 && (!n || r.target == l) && s(r);
+    };
+  }
+  function Cn(t, l, s, n = true) {
+    return (r) => {
+      (!n || r.target == l) && s(r);
+    };
+  }
+  const Gs = { show: true, x: true, y: true, lock: false, move: function(t, l, s) {
+    return Wn[0] = l, Wn[1] = s, Wn;
+  }, points: { one: false, show: function(t, l) {
+    let s = t.cursor.points, n = oe(), r = s.size(t, l);
+    ht(n, zl, r), ht(n, Dl, r);
+    let c = r / -2;
+    ht(n, "marginLeft", c), ht(n, "marginTop", c);
+    let a = s.width(t, l, r);
+    return a && ht(n, "borderWidth", a), n;
+  }, size: function(t, l) {
+    return t.series[l].points.size;
+  }, width: 0, stroke: function(t, l) {
+    let s = t.series[l].points;
+    return s._stroke || s._fill;
+  }, fill: function(t, l) {
+    let s = t.series[l].points;
+    return s._fill || s._stroke;
+  } }, bind: { mousedown: tn, mouseup: tn, click: tn, dblclick: tn, mousemove: Cn, mouseleave: Cn, mouseenter: Cn }, drag: { setScale: true, x: true, y: false, dist: 0, uni: null, click: (t, l) => {
+    l.stopPropagation(), l.stopImmediatePropagation();
+  }, _x: false, _y: false }, focus: { dist: (t, l, s, n, r) => n - r, prox: -1, bias: 0 }, hover: { skip: [void 0], prox: null, bias: 0 }, left: -10, top: -10, idx: null, dataIdx: null, idxs: null, event: null }, oo = { show: true, stroke: "rgba(0,0,0,0.07)", width: 2 }, Yn = Tt({}, oo, { filter: Hi }), so = Tt({}, Yn, { size: 10 }), ro = Tt({}, oo, { show: false }), Hn = '12px system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"', uo = "bold " + Hn, ao = { show: true, scale: "x", stroke: gn, space: 50, gap: 5, alignTo: 1, size: 50, labelGap: 0, labelSize: 30, labelFont: uo, side: 2, grid: Yn, ticks: so, border: ro, font: Hn, lineGap: 1.5, rotate: 0 }, fo = { show: true, scale: "x", auto: false, sorted: 1, min: ut, max: -ut, idxs: [] };
+  function Is(t, l) {
+    return l.map((s) => s == null ? "" : Sn(s));
+  }
+  function Ls(t, l, s, n, r, c, a) {
+    let p = [], g = ze.get(r) || 0;
+    for (let m = s = a ? s : at(ql(s, r), g); n >= m; m = at(m + r, g)) p.push(Object.is(m, -0) ? 0 : m);
+    return p;
+  }
+  function Fn(t, l, s, n, r) {
+    const c = [], a = t.scales[t.axes[l].scale].log, p = Qt((a == 10 ? ke : Ai)(s));
+    r = nl(a, p), a == 10 && (r = je[de(r, je)]);
+    let g = s, m = r * a;
+    a == 10 && (m = je[de(m, je)]);
+    do
+      c.push(g), g += r, a != 10 || ze.has(g) || (g = at(g, ze.get(r))), m > g || (m = (r = g) * a, a == 10 && (m = je[de(m, je)]));
+    while (n >= g);
+    return c;
+  }
+  function Os(t, l, s, n, r) {
+    let c = t.scales[t.axes[l].scale].asinh, a = n > c ? Fn(t, l, Bt(c, s), n, r) : [c], p = 0 > n || s > 0 ? [] : [0];
+    return (-c > s ? Fn(t, l, Bt(c, -n), -s, r) : [c]).reverse().map((g) => -g).concat(p, a);
+  }
+  const co = /./, Ns = /[12357]/, js = /[125]/, ho = /1/, Rn = (t, l, s, n) => t.map((r, c) => l == 4 && r == 0 || c % n == 0 && s.test(r.toExponential()[0 > r ? 1 : 0]) ? r : null);
+  function Us(t, l, s) {
+    let n = t.axes[s], r = n.scale, c = t.scales[r], a = t.valToPos, p = n._space, g = a(10, r), m = a(9, r) - g < p ? a(7, r) - g < p ? a(5, r) - g < p ? ho : js : Ns : co;
+    if (m == ho) {
+      let w = zt(a(1, r) - g);
+      if (p > w) return Rn(l.slice().reverse(), c.distr, m, se(p / w)).reverse();
+    }
+    return Rn(l, c.distr, m, 1);
+  }
+  function Vs(t, l, s) {
+    let n = t.axes[s], r = n.scale, c = n._space, a = t.valToPos, p = zt(a(1, r) - a(2, r));
+    return c > p ? Rn(l.slice().reverse(), 3, co, se(c / p)).reverse() : l;
+  }
+  function Bs(t, l, s, n) {
+    return n == null ? bn : l == null ? "" : Sn(l);
+  }
+  const po = { show: true, scale: "y", stroke: gn, space: 30, gap: 5, alignTo: 1, size: 50, labelGap: 0, labelSize: 30, labelFont: uo, side: 3, grid: Yn, ticks: so, border: ro, font: Hn, lineGap: 1.5, rotate: 0 }, mo = { scale: null, auto: true, sorted: 0, min: ut, max: -ut }, go = (t, l, s, n, r) => r, xo = { show: true, auto: true, sorted: 0, gaps: go, alpha: 1, facets: [Tt({}, mo, { scale: "x" }), Tt({}, mo, { scale: "y" })] }, wo = { scale: "y", auto: true, sorted: 0, show: true, spanGaps: false, gaps: go, alpha: 1, points: { show: function(t, l) {
+    let { scale: s, idxs: n } = t.series[0], r = t._data[0], c = t.valToPos(r[n[0]], s, true), a = t.valToPos(r[n[1]], s, true);
+    return zt(a - c) / (t.series[l].points.space * it) >= n[1] - n[0];
+  }, filter: null }, values: null, min: ut, max: -ut, idxs: [], path: null, clip: null };
+  function $s(t, l, s) {
+    return s / 10;
+  }
+  const bo = { time: true, auto: true, distr: 1, log: 10, asinh: 1, min: null, max: null, dir: 1, ori: 0 }, Ks = Tt({}, bo, { time: false, ori: 1 }), _o = {};
+  function vo(t) {
+    let l = _o[t];
+    return l || (l = { key: t, plots: [], sub(s) {
+      l.plots.push(s);
+    }, unsub(s) {
+      l.plots = l.plots.filter((n) => n != s);
+    }, pub(s, n, r, c, a, p, g) {
+      for (let m = 0; l.plots.length > m; m++) l.plots[m] != n && l.plots[m].pub(s, n, r, c, a, p, g);
+    } }, t != null && (_o[t] = l)), l;
+  }
+  function Ue(t, l, s) {
+    const n = t.mode, r = t.series[l], c = n == 2 ? t._data[l] : t._data, a = t.scales, p = t.bbox;
+    let g = c[0], m = n == 2 ? c[1] : c[l], w = n == 2 ? a[r.facets[0].scale] : a[t.series[0].scale], h = n == 2 ? a[r.facets[1].scale] : a[r.scale], y = p.left, A = p.top, S = p.width, P = p.height, V = t.valToPosH, G = t.valToPosV;
+    return w.ori == 0 ? s(r, g, m, w, h, V, G, y, A, S, P, ln, rl, on, Mo, So) : s(r, g, m, w, h, G, V, A, y, P, S, nn, ul, Ln, To, Eo);
+  }
+  function Gn(t, l) {
+    let s = 0, n = 0, r = lt(t.bands, Dn);
+    for (let c = 0; r.length > c; c++) {
+      let a = r[c];
+      a.series[0] == l ? s = a.dir : a.series[1] == l && (n |= a.dir == 1 ? 1 : 2);
+    }
+    return [s, n == 1 ? -1 : n == 2 ? 1 : n == 3 ? 2 : 0];
+  }
+  function Xs(t, l, s, n, r) {
+    let c = t.series[l], a = t.scales[t.mode == 2 ? c.facets[1].scale : c.scale];
+    return r == -1 ? a.min : r == 1 ? a.max : a.distr == 3 ? a.dir == 1 ? a.min : a.max : 0;
+  }
+  function ye(t, l, s, n, r, c) {
+    return Ue(t, l, (a, p, g, m, w, h, y, A, S, P, V) => {
+      let G = a.pxRound;
+      const M = m.ori == 0 ? rl : ul;
+      let j, z;
+      m.dir * (m.ori == 0 ? 1 : -1) == 1 ? (j = s, z = n) : (j = n, z = s);
+      let C = G(h(p[j], m, P, A)), E = G(y(g[j], w, V, S)), $ = G(h(p[z], m, P, A)), K = G(y(c == 1 ? w.max : w.min, w, V, S)), q = new Path2D(r);
+      return M(q, $, K), M(q, C, K), M(q, C, E), q;
+    });
+  }
+  function en(t, l, s, n, r, c) {
+    let a = null;
+    if (t.length > 0) {
+      a = new Path2D();
+      const p = l == 0 ? on : Ln;
+      let g = s;
+      for (let h = 0; t.length > h; h++) {
+        let y = t[h];
+        if (y[1] > y[0]) {
+          let A = y[0] - g;
+          A > 0 && p(a, g, n, A, n + c), g = y[1];
+        }
+      }
+      let m = s + r - g, w = 10;
+      m > 0 && p(a, g, n - w / 2, m, n + c + w);
+    }
+    return a;
+  }
+  function In(t, l, s, n, r, c, a) {
+    let p = [], g = t.length;
+    for (let m = r == 1 ? s : n; m >= s && n >= m; m += r) if (l[m] === null) {
+      let w = m, h = m;
+      if (r == 1) for (; ++m <= n && l[m] === null; ) h = m;
+      else for (; --m >= s && l[m] === null; ) h = m;
+      let y = c(t[w]), A = h == w ? y : c(t[h]), S = w - r;
+      y = a > 0 || 0 > S || S >= g ? y : c(t[S]);
+      let P = h + r;
+      A = 0 > a || 0 > P || P >= g ? A : c(t[P]), y > A || p.push([y, A]);
+    }
+    return p;
+  }
+  function ko(t) {
+    return t == 0 ? Yi : t == 1 ? Dt : (l) => Ne(l, t);
+  }
+  function yo(t) {
+    let l = t == 0 ? ln : nn, s = t == 0 ? (r, c, a, p, g, m) => {
+      r.arcTo(c, a, p, g, m);
+    } : (r, c, a, p, g, m) => {
+      r.arcTo(a, c, g, p, m);
+    }, n = t == 0 ? (r, c, a, p, g) => {
+      r.rect(c, a, p, g);
+    } : (r, c, a, p, g) => {
+      r.rect(a, c, g, p);
+    };
+    return (r, c, a, p, g, m = 0, w = 0) => {
+      m == 0 && w == 0 ? n(r, c, a, p, g) : (m = pe(m, p / 2, g / 2), w = pe(w, p / 2, g / 2), l(r, c + m, a), s(r, c + p, a, c + p, a + g, m), s(r, c + p, a + g, c, a + g, w), s(r, c, a + g, c, a, w), s(r, c, a, c + p, a, m), r.closePath());
+    };
+  }
+  const ln = (t, l, s) => {
+    t.moveTo(l, s);
+  }, nn = (t, l, s) => {
+    t.moveTo(s, l);
+  }, rl = (t, l, s) => {
+    t.lineTo(l, s);
+  }, ul = (t, l, s) => {
+    t.lineTo(s, l);
+  }, on = yo(0), Ln = yo(1), Mo = (t, l, s, n, r, c) => {
+    t.arc(l, s, n, r, c);
+  }, To = (t, l, s, n, r, c) => {
+    t.arc(s, l, n, r, c);
+  }, So = (t, l, s, n, r, c, a) => {
+    t.bezierCurveTo(l, s, n, r, c, a);
+  }, Eo = (t, l, s, n, r, c, a) => {
+    t.bezierCurveTo(s, l, r, n, a, c);
+  };
+  function zo() {
+    return (t, l, s, n, r) => Ue(t, l, (c, a, p, g, m, w, h, y, A, S, P) => {
+      let V, G, { pxRound: M, points: j } = c;
+      g.ori == 0 ? (V = ln, G = Mo) : (V = nn, G = To);
+      const z = at(j.width * it, 3);
+      let C = (j.size - j.width) / 2 * it, E = at(2 * C, 3), $ = new Path2D(), K = new Path2D(), { left: q, top: Z, width: W, height: F } = t.bbox;
+      on(K, q - E, Z - E, W + 2 * E, F + 2 * E);
+      const O = (nt) => {
+        if (p[nt] != null) {
+          let I = M(w(a[nt], g, S, y)), Q = M(h(p[nt], m, P, A));
+          V($, I + C, Q), G($, I, Q, C, 0, 2 * Xl);
+        }
+      };
+      if (r) r.forEach(O);
+      else for (let nt = s; n >= nt; nt++) O(nt);
+      return { stroke: z > 0 ? $ : null, fill: $, clip: K, flags: 3 };
+    });
+  }
+  function Do(t) {
+    return (l, s, n, r, c, a) => {
+      n != r && (c != n && a != n && t(l, s, n), c != r && a != r && t(l, s, r), t(l, s, a));
+    };
+  }
+  const qs = Do(rl), Js = Do(ul);
+  function Po(t) {
+    const l = lt(t == null ? void 0 : t.alignGaps, 0);
+    return (s, n, r, c) => Ue(s, n, (a, p, g, m, w, h, y, A, S, P, V) => {
+      [r, c] = Bl(g, r, c);
+      let G, M, j = a.pxRound, z = (F) => j(h(F, m, P, A)), C = (F) => j(y(F, w, V, S));
+      m.ori == 0 ? (G = rl, M = qs) : (G = ul, M = Js);
+      const E = m.dir * (m.ori == 0 ? 1 : -1), $ = { stroke: new Path2D(), fill: null, clip: null, band: null, gaps: null, flags: 1 }, K = $.stroke;
+      let q = false;
+      if (c - r < 4 * P) for (let F = E == 1 ? r : c; F >= r && c >= F; F += E) {
+        let O = g[F];
+        O === null ? q = true : O != null && G(K, z(p[F]), C(O));
+      }
+      else {
+        let F, O, nt, I = (R) => s.posToVal(R, m.key, true), Q = null, xt = null, Pt = z(p[E == 1 ? r : c]), ft = z(p[r]), Ft = z(p[c]), J = I(E == 1 ? ft + 1 : Ft - 1);
+        for (let R = E == 1 ? r : c; R >= r && c >= R; R += E) {
+          let Y = p[R], wt = (E == 1 ? J > Y : Y > J) ? Pt : z(Y), _t = g[R];
+          wt == Pt ? _t != null ? (O = _t, Q == null ? (G(K, wt, C(O)), F = Q = xt = O) : Q > O ? Q = O : O > xt && (xt = O)) : _t === null && (q = true) : (Q != null && M(K, Pt, C(Q), C(xt), C(F), C(O)), _t != null ? (O = _t, G(K, wt, C(O)), Q = xt = F = O) : (Q = xt = null, _t === null && (q = true)), Pt = wt, J = I(Pt + E));
+        }
+        Q != null && Q != xt && nt != Pt && M(K, Pt, C(Q), C(xt), C(F), C(O));
+      }
+      let [Z, W] = Gn(s, n);
+      if (a.fill != null || Z != 0) {
+        let F = $.fill = new Path2D(K), O = C(a.fillTo(s, n, a.min, a.max, Z)), nt = z(p[r]), I = z(p[c]);
+        E == -1 && ([I, nt] = [nt, I]), G(F, I, O), G(F, nt, O);
+      }
+      if (!a.spanGaps) {
+        let F = [];
+        q && F.push(...In(p, g, r, c, E, z, l)), $.gaps = F = a.gaps(s, n, r, c, F), $.clip = en(F, m.ori, A, S, P, V);
+      }
+      return W != 0 && ($.band = W == 2 ? [ye(s, n, r, c, K, -1), ye(s, n, r, c, K, 1)] : ye(s, n, r, c, K, W)), $;
+    });
+  }
+  function Ao(t, l, s, n, r, c, a = ut) {
+    if (t.length > 1) {
+      let p = null;
+      for (let g = 0, m = 1 / 0; t.length > g; g++) if (l[g] !== void 0) {
+        if (p != null) {
+          let w = zt(t[g] - t[p]);
+          m > w && (m = w, a = zt(s(t[g], n, r, c) - s(t[p], n, r, c)));
+        }
+        p = g;
+      }
+    }
+    return a;
+  }
+  function Zs(t, l, s, n, r) {
+    const c = t.length;
+    if (2 > c) return null;
+    const a = new Path2D();
+    if (s(a, t[0], l[0]), c == 2) n(a, t[1], l[1]);
+    else {
+      let p = Array(c), g = Array(c - 1), m = Array(c - 1), w = Array(c - 1);
+      for (let h = 0; c - 1 > h; h++) m[h] = l[h + 1] - l[h], w[h] = t[h + 1] - t[h], g[h] = m[h] / w[h];
+      p[0] = g[0];
+      for (let h = 1; c - 1 > h; h++) g[h] === 0 || g[h - 1] === 0 || g[h - 1] > 0 != g[h] > 0 ? p[h] = 0 : (p[h] = 3 * (w[h - 1] + w[h]) / ((2 * w[h] + w[h - 1]) / g[h - 1] + (w[h] + 2 * w[h - 1]) / g[h]), isFinite(p[h]) || (p[h] = 0));
+      p[c - 1] = g[c - 2];
+      for (let h = 0; c - 1 > h; h++) r(a, t[h] + w[h] / 3, l[h] + p[h] * w[h] / 3, t[h + 1] - w[h] / 3, l[h + 1] - p[h + 1] * w[h] / 3, t[h + 1], l[h + 1]);
+    }
+    return a;
+  }
+  const On = /* @__PURE__ */ new Set();
+  function Wo() {
+    for (let t of On) t.syncRect(true);
+  }
+  el && (Le("resize", ll, Wo), Le("scroll", ll, Wo, true), Le(Ul, ll, () => {
+    Ot.pxRatio = it;
+  }));
+  const Qs = Po(), tr = zo();
+  function Co(t, l, s, n) {
+    return (n ? [t[0], t[1]].concat(t.slice(2)) : [t[0]].concat(t.slice(1))).map((r, c) => Nn(r, c, l, s));
+  }
+  function Nn(t, l, s, n) {
+    return Tt({}, l == 0 ? s : n, t);
+  }
+  function Yo(t, l, s) {
+    return l == null ? il : [l, s];
+  }
+  const er = Yo;
+  function lr(t, l, s) {
+    return l == null ? il : Kl(l, s, Tn, true);
+  }
+  function Ho(t, l, s, n) {
+    return l == null ? il : $l(l, s, t.scales[n].log, false);
+  }
+  const nr = Ho;
+  function Fo(t, l, s, n) {
+    return l == null ? il : Mn(l, s, t.scales[n].log, false);
+  }
+  const ir = Fo;
+  function or(t, l, s, n, r) {
+    let c = Bt(Wi(t), Wi(l)), a = l - t, p = de(r / n * a, s);
+    do {
+      let g = s[p], m = n * g / a;
+      if (m >= r && 17 >= c + (5 > g ? ze.get(g) : 0)) return [g, m];
+    } while (++p < s.length);
+    return [0, 0];
+  }
+  function Ro(t) {
+    let l, s;
+    return [t = t.replace(/(\d+)px/, (n, r) => (l = Dt((s = +r) * it)) + "px"), l, s];
+  }
+  function sr(t) {
+    t.show && [t.font, t.labelFont].forEach((l) => {
+      let s = at(l[2] * it, 1);
+      l[0] = l[0].replace(/[0-9.]+px/, s + "px"), l[1] = s;
+    });
+  }
+  function Ot(t, l, s) {
+    const n = { mode: lt(t.mode, 1) }, r = n.mode;
+    function c(e, i, o, u) {
+      let f = i.valToPct(e);
+      return u + o * (i.dir == -1 ? 1 - f : f);
+    }
+    function a(e, i, o, u) {
+      let f = i.valToPct(e);
+      return u + o * (i.dir == -1 ? f : 1 - f);
+    }
+    function p(e, i, o, u) {
+      return i.ori == 0 ? c(e, i, o, u) : a(e, i, o, u);
+    }
+    n.valToPosH = c, n.valToPosV = a;
+    let g = false;
+    n.status = 0;
+    const m = n.root = oe("uplot");
+    t.id != null && (m.id = t.id), Jt(m, t.class), t.title && (oe("u-title", m).textContent = t.title);
+    const w = he("canvas"), h = n.ctx = w.getContext("2d"), y = oe("u-wrap", m);
+    Le("click", y, (e) => {
+      e.target === S && (dt != kl || bt != yl) && It.click(n, e);
+    }, true);
+    const A = n.under = oe("u-under", y);
+    y.appendChild(w);
+    const S = n.over = oe("u-over", y), P = +lt((t = ol(t)).pxAlign, 1), V = ko(P);
+    (t.plugins || []).forEach((e) => {
+      e.opts && (t = e.opts(n, t) || t);
+    });
+    const G = t.ms || 1e-3, M = n.series = r == 1 ? Co(t.series || [], fo, wo, false) : (function(e, i) {
+      return e.map((o, u) => u == 0 ? {} : Tt({}, i, o));
+    })(t.series || [null], xo), j = n.axes = Co(t.axes || [], ao, po, true), z = n.scales = {}, C = n.bands = t.bands || [];
+    C.forEach((e) => {
+      e.fill = tt(e.fill || null), e.dir = lt(e.dir, -1);
+    });
+    const E = r == 2 ? M[1].facets[0].scale : M[0].scale, $ = { axes: function() {
+      for (let e = 0; j.length > e; e++) {
+        let i = j[e];
+        if (!i.show || !i._show) continue;
+        let o, u, f = i.side, d = f % 2, x = i.stroke(n, e), b = f == 0 || f == 3 ? -1 : 1, [_, v] = i._found;
+        if (i.label != null) {
+          let gt = Dt((i._lpos + i.labelGap * b) * it);
+          Uo(i.labelFont[0], x, "center", f == 2 ? Pl : di), h.save(), d == 1 ? (o = u = 0, h.translate(gt, Dt(Kt + Ke / 2)), h.rotate((f == 3 ? -Xl : Xl) / 2)) : (o = Dt(ue + ge / 2), u = gt);
+          let Vt = Ci(i.label) ? i.label(n, e, _, v) : i.label;
+          h.fillText(Vt, o, u), h.restore();
+        }
+        if (v == 0) continue;
+        let T = z[i.scale], H = d == 0 ? ge : Ke, et = d == 0 ? ue : Kt, B = i._splits, N = T.distr == 2 ? B.map((gt) => xe[gt]) : B, U = T.distr == 2 ? xe[B[1]] - xe[B[0]] : _, k = i.ticks, L = i.border, ot = k.show ? k.size : 0, Mt = Dt(ot * it), mt = Dt((i.alignTo == 2 ? i._size - ot - i.gap : i.gap) * it), rt = i._rotate * -Xl / 180, Lt = V(i._pos * it), jt = Lt + (Mt + mt) * b;
+        u = d == 0 ? jt : 0, o = d == 1 ? jt : 0, Uo(i.font[0], x, i.align == 1 ? tl : i.align == 2 ? mn : rt > 0 ? tl : 0 > rt ? mn : d == 0 ? "center" : f == 3 ? mn : tl, rt || d == 1 ? "middle" : f == 2 ? Pl : di);
+        let Ut = i.font[1] * i.lineGap, vt = B.map((gt) => V(p(gt, T, H, et))), ne = i._values;
+        for (let gt = 0; ne.length > gt; gt++) {
+          let Vt = ne[gt];
+          if (Vt != null) {
+            d == 0 ? o = vt[gt] : u = vt[gt], Vt = "" + Vt;
+            let qt = Vt.indexOf(`
+`) == -1 ? [Vt] : Vt.split(/\n/gm);
+            for (let ce = 0; qt.length > ce; ce++) {
+              let Ee = qt[ce];
+              rt ? (h.save(), h.translate(o, u + ce * Ut), h.rotate(rt), h.fillText(Ee, 0, 0), h.restore()) : h.fillText(Ee, o, u + ce * Ut);
+            }
+          }
+        }
+        k.show && ei(vt, k.filter(n, N, e, v, U), d, f, Lt, Mt, at(k.width * it, 3), k.stroke(n, e), k.dash, k.cap);
+        let Et = i.grid;
+        Et.show && ei(vt, Et.filter(n, N, e, v, U), d, d == 0 ? 2 : 1, d == 0 ? Kt : ue, d == 0 ? Ke : ge, at(Et.width * it, 3), Et.stroke(n, e), Et.dash, Et.cap), L.show && ei([Lt], [1], d == 0 ? 1 : 0, d == 0 ? 1 : 2, d == 1 ? Kt : ue, d == 1 ? Ke : ge, at(L.width * it, 3), L.stroke(n, e), L.dash, L.cap);
+      }
+      Ht("drawAxes");
+    }, series: function() {
+      if (Gt > 0) {
+        let e = M.some((i) => i._focus) && Xt != be.alpha;
+        e && (h.globalAlpha = Xt = be.alpha), M.forEach((i, o) => {
+          if (o > 0 && i.show && (Bo(o, false), Bo(o, true), i._paths == null)) {
+            let u = Xt;
+            Xt != i.alpha && (h.globalAlpha = Xt = i.alpha);
+            let f = r == 2 ? [0, l[o][0].length - 1] : (function(d) {
+              let x = zn(At - 1, 0, Gt - 1), b = zn(Wt + 1, 0, Gt - 1);
+              for (; d[x] == null && x > 0; ) x--;
+              for (; d[b] == null && Gt - 1 > b; ) b++;
+              return [x, b];
+            })(l[o]);
+            i._paths = i.paths(n, o, f[0], f[1]), Xt != u && (h.globalAlpha = Xt = u);
+          }
+        }), M.forEach((i, o) => {
+          if (o > 0 && i.show) {
+            let u = Xt;
+            Xt != i.alpha && (h.globalAlpha = Xt = i.alpha), i._paths != null && $o(o, false);
+            {
+              let f = i._paths != null ? i._paths.gaps : null, d = i.points.show(n, o, At, Wt, f), x = i.points.filter(n, o, d, f);
+              (d || x) && (i.points._paths = i.points.paths(n, o, At, Wt, x), $o(o, true));
+            }
+            Xt != u && (h.globalAlpha = Xt = u), Ht("drawSeries", o);
+          }
+        }), e && (h.globalAlpha = Xt = 1);
+      }
+    } }, K = (t.drawOrder || ["axes", "series"]).map((e) => $[e]);
+    function q(e) {
+      const i = e.distr == 3 ? (o) => ke(o > 0 ? o : e.clamp(n, o, e.min, e.max, e.key)) : e.distr == 4 ? (o) => En(o, e.asinh) : e.distr == 100 ? (o) => e.fwd(o) : (o) => o;
+      return (o) => {
+        let u = i(o), { _min: f, _max: d } = e;
+        return (u - f) / (d - f);
+      };
+    }
+    function Z(e) {
+      let i = z[e];
+      if (i == null) {
+        let o = (t.scales || Cl)[e] || Cl;
+        if (o.from != null) {
+          Z(o.from);
+          let u = Tt({}, z[o.from], o, { key: e });
+          u.valToPct = q(u), z[e] = u;
+        } else {
+          i = z[e] = Tt({}, e == E ? bo : Ks, o), i.key = e;
+          let u = i.time, f = i.range, d = De(f);
+          if ((e != E || r == 2 && !u) && (!d || f[0] != null && f[1] != null || (f = { min: f[0] == null ? zi : { mode: 1, hard: f[0], soft: f[0] }, max: f[1] == null ? zi : { mode: 1, hard: f[1], soft: f[1] } }, d = false), !d && Jl(f))) {
+            let x = f;
+            f = (b, _, v) => _ == null ? il : Kl(_, v, x);
+          }
+          i.range = tt(f || (u ? er : e == E ? i.distr == 3 ? nr : i.distr == 4 ? ir : Yo : i.distr == 3 ? Ho : i.distr == 4 ? Fo : lr)), i.auto = tt(!d && i.auto), i.clamp = tt(i.clamp || $s), i._min = i._max = null, i.valToPct = q(i);
+        }
+      }
+    }
+    Z("x"), Z("y"), r == 1 && M.forEach((e) => {
+      Z(e.scale);
+    }), j.forEach((e) => {
+      Z(e.scale);
+    });
+    for (let e in t.scales) Z(e);
+    const W = z[E], F = W.distr;
+    let O, nt;
+    W.ori == 0 ? (Jt(m, "u-hz"), O = c, nt = a) : (Jt(m, "u-vt"), O = a, nt = c);
+    const I = {};
+    for (let e in z) {
+      let i = z[e];
+      i.min == null && i.max == null || (I[e] = { min: i.min, max: i.max }, i.min = i.max = null);
+    }
+    const Q = t.tzDate || ((e) => new Date(Dt(e / G))), xt = t.fmtDate || Pn, Pt = G == 1 ? Cs(Q) : Fs(Q), ft = lo(Q, eo(G == 1 ? Ws : Hs, xt)), Ft = io(Q, no("{YYYY}-{MM}-{DD} {h}:{mm}{aa}", xt)), J = [], R = n.legend = Tt({}, Rs, t.legend), Y = n.cursor = Tt({}, Gs, { drag: { y: r == 2 } }, t.cursor), wt = R.show, _t = Y.show, kt = R.markers;
+    let te, al, ee;
+    R.idxs = J, kt.width = tt(kt.width), kt.dash = tt(kt.dash), kt.stroke = tt(kt.stroke), kt.fill = tt(kt.fill);
+    let yt, le = [], Pe = [], re = false, Ae = {};
+    if (R.live) {
+      const e = M[1] ? M[1].values : null;
+      re = e != null, yt = re ? e(n, 1, 0) : { _: 0 };
+      for (let i in yt) Ae[i] = bn;
+    }
+    if (wt) if (te = he("table", "u-legend", m), ee = he("tbody", null, te), R.mount(n, te), re) {
+      al = he("thead", null, te, ee);
+      let e = he("tr", null, al);
+      for (var fl in he("th", null, e), yt) he("th", hi, e).textContent = fl;
+    } else Jt(te, "u-inline"), R.live && Jt(te, "u-live");
+    const cl = { show: true }, Fl = { show: false }, We = /* @__PURE__ */ new Map();
+    function $t(e, i, o, u = true) {
+      const f = We.get(i) || {}, d = Y.bind[e](n, i, o, u);
+      d && (Le(e, i, f[e] = d), We.set(i, f));
+    }
+    function hl(e, i) {
+      const o = We.get(i) || {};
+      for (let u in o) e != null && u != e || (yn(u, i, o[u]), delete o[u]);
+      e == null && We.delete(i);
+    }
+    let Me = 0, Ve = 0, X = 0, D = 0, ct = 0, Rt = 0, Be = ct, Te = Rt, $e = X, me = D, ue = 0, Kt = 0, ge = 0, Ke = 0;
+    n.bbox = {};
+    let jn = false, sn = false, dl = false, Xe = false, rn = false, ae = false;
+    function Un(e, i, o) {
+      (o || e != n.width || i != n.height) && Go(e, i), bl(false), dl = true, sn = true, Ml();
+    }
+    function Go(e, i) {
+      n.width = Me = X = e, n.height = Ve = D = i, ct = Rt = 0, (function() {
+        let u = false, f = false, d = false, x = false;
+        j.forEach((b) => {
+          if (b.show && b._show) {
+            let { side: _, _size: v } = b, T = v + (b.label != null ? b.labelSize : 0);
+            T > 0 && (_ % 2 ? (X -= T, _ == 3 ? (ct += T, x = true) : d = true) : (D -= T, _ == 0 ? (Rt += T, u = true) : f = true));
+          }
+        }), Je[0] = u, Je[1] = d, Je[2] = f, Je[3] = x, X -= Ce[1] + Ce[3], ct += Ce[3], D -= Ce[2] + Ce[0], Rt += Ce[0];
+      })(), (function() {
+        let u = ct + X, f = Rt + D, d = ct, x = Rt;
+        function b(_, v) {
+          switch (_) {
+            case 1:
+              return u += v, u - v;
+            case 2:
+              return f += v, f - v;
+            case 3:
+              return d -= v, d + v;
+            case 0:
+              return x -= v, x + v;
+          }
+        }
+        j.forEach((_) => {
+          if (_.show && _._show) {
+            let v = _.side;
+            _._pos = b(v, _._size), _.label != null && (_._lpos = b(v, _.labelSize));
+          }
+        });
+      })();
+      let o = n.bbox;
+      ue = o.left = Ne(ct * it, 0.5), Kt = o.top = Ne(Rt * it, 0.5), ge = o.width = Ne(X * it, 0.5), Ke = o.height = Ne(D * it, 0.5);
+    }
+    const rr = 3;
+    if (n.setSize = function({ width: e, height: i }) {
+      Un(e, i);
+    }, Y.dataIdx == null) {
+      let e = Y.hover, i = e.skip = new Set(e.skip ?? []);
+      i.add(void 0);
+      let o = e.prox = tt(e.prox), u = e.bias ?? (e.bias = 0);
+      Y.dataIdx = (f, d, x, b) => {
+        if (d == 0) return x;
+        let _ = x, v = o(f, d, x, b) ?? ut, T = v >= 0 && ut > v, H = W.ori == 0 ? X : D, et = Y.left, B = l[0], N = l[d];
+        if (i.has(N[x])) {
+          _ = null;
+          let U, k = null, L = null;
+          if (u == 0 || u == -1) for (U = x; k == null && U-- > 0; ) i.has(N[U]) || (k = U);
+          if (u == 0 || u == 1) for (U = x; L == null && U++ < N.length; ) i.has(N[U]) || (L = U);
+          if (k != null || L != null) if (T) {
+            let ot = et - (k == null ? -1 / 0 : O(B[k], W, H, 0)), Mt = (L == null ? 1 / 0 : O(B[L], W, H, 0)) - et;
+            ot > Mt ? Mt > v || (_ = L) : ot > v || (_ = k);
+          } else _ = L == null ? k : k == null || x - k > L - x ? L : k;
+        } else T && zt(et - O(B[x], W, H, 0)) > v && (_ = null);
+        return _;
+      };
+    }
+    const qe = (e) => {
+      Y.event = e;
+    };
+    Y.idxs = J, Y._lock = false;
+    let Nt = Y.points;
+    Nt.show = tt(Nt.show), Nt.size = tt(Nt.size), Nt.stroke = tt(Nt.stroke), Nt.width = tt(Nt.width), Nt.fill = tt(Nt.fill);
+    const be = n.focus = Tt({}, t.focus || { alpha: 0.3 }, Y.focus), pl = be.prox >= 0, ml = pl && Nt.one;
+    let fe = [], gl = [], xl = [];
+    function Io(e, i) {
+      let o = Nt.show(n, i);
+      if (o instanceof HTMLElement) return Jt(o, "u-cursor-pt"), Jt(o, e.class), we(o, -10, -10, X, D), S.insertBefore(o, fe[i]), o;
+    }
+    function Lo(e, i) {
+      if (r == 1 || i > 0) {
+        let o = r == 1 && z[e.scale].time, u = e.value;
+        e.value = o ? Oi(u) ? io(Q, no(u, xt)) : u || Ft : u || Bs, e.label = e.label || (o ? "Time" : "Value");
+      }
+      if (ml || i > 0) {
+        e.width = e.width == null ? 1 : e.width, e.paths = e.paths || Qs || ws, e.fillTo = tt(e.fillTo || Xs), e.pxAlign = +lt(e.pxAlign, P), e.pxRound = ko(e.pxAlign), e.stroke = tt(e.stroke || null), e.fill = tt(e.fill || null), e._stroke = e._fill = e._paths = e._focus = null;
+        let o = (function(f) {
+          return at(1 * (3 + 2 * (f || 1)), 3);
+        })(Bt(1, e.width)), u = e.points = Tt({}, { size: o, width: Bt(1, 0.2 * o), stroke: e.stroke, space: 2 * o, paths: tr, _stroke: null, _fill: null }, e.points);
+        u.show = tt(u.show), u.filter = tt(u.filter), u.fill = tt(u.fill), u.stroke = tt(u.stroke), u.paths = tt(u.paths), u.pxAlign = e.pxAlign;
+      }
+      if (wt) {
+        let o = (function(u, f) {
+          if (f == 0 && (re || !R.live || r == 2)) return il;
+          let d = [], x = he("tr", "u-series", ee, ee.childNodes[f]);
+          Jt(x, u.class), u.show || Jt(x, Ie);
+          let b = he("th", null, x);
+          if (kt.show) {
+            let T = oe("u-marker", b);
+            if (f > 0) {
+              let H = kt.width(n, f);
+              H && (T.style.border = H + "px " + kt.dash(n, f) + " " + kt.stroke(n, f)), T.style.background = kt.fill(n, f);
+            }
+          }
+          let _ = oe(hi, b);
+          for (var v in u.label instanceof HTMLElement ? _.appendChild(u.label) : _.textContent = u.label, f > 0 && (kt.show || (_.style.color = u.width > 0 ? kt.stroke(n, f) : kt.fill(n, f)), $t("click", b, (T) => {
+            if (Y._lock) return;
+            qe(T);
+            let H = M.indexOf(u);
+            if ((T.ctrlKey || T.metaKey) != R.isolate) {
+              let et = M.some((B, N) => N > 0 && N != H && B.show);
+              M.forEach((B, N) => {
+                N > 0 && _e(N, et ? N == H ? cl : Fl : cl, true, St.setSeries);
+              });
+            } else _e(H, { show: !u.show }, true, St.setSeries);
+          }, false), pl && $t(gi, b, (T) => {
+            Y._lock || (qe(T), _e(M.indexOf(u), Sl, true, St.setSeries));
+          }, false)), yt) {
+            let T = he("td", "u-value", x);
+            T.textContent = "--", d.push(T);
+          }
+          return [x, d];
+        })(e, i);
+        le.splice(i, 0, o[0]), Pe.splice(i, 0, o[1]), R.values.push(null);
+      }
+      if (_t) {
+        J.splice(i, 0, null);
+        let o = null;
+        ml ? i == 0 && (o = Io(e, i)) : i > 0 && (o = Io(e, i)), fe.splice(i, 0, o), gl.splice(i, 0, 0), xl.splice(i, 0, 0);
+      }
+      Ht("addSeries", i);
+    }
+    n.addSeries = function(e, i) {
+      i = i ?? M.length, e = r == 1 ? Nn(e, i, fo, wo) : Nn(e, i, {}, xo), M.splice(i, 0, e), Lo(M[i], i);
+    }, n.delSeries = function(e) {
+      if (M.splice(e, 1), wt) {
+        R.values.splice(e, 1), Pe.splice(e, 1);
+        let i = le.splice(e, 1)[0];
+        hl(null, i.firstChild), i.remove();
+      }
+      _t && (J.splice(e, 1), fe.splice(e, 1)[0].remove(), gl.splice(e, 1), xl.splice(e, 1)), Ht("delSeries", e);
+    };
+    const Je = [false, false, false, false];
+    function Rl(e, i, o) {
+      let [u, f, d, x] = o, b = i % 2, _ = 0;
+      return b == 0 && (x || f) && (_ = i == 0 && !u || i == 2 && !d ? Dt(ao.size / 3) : 0), b == 1 && (u || d) && (_ = i == 1 && !f || i == 3 && !x ? Dt(po.size / 2) : 0), _;
+    }
+    const Oo = n.padding = (t.padding || [Rl, Rl, Rl, Rl]).map((e) => tt(lt(e, Rl))), Ce = n._padding = Oo.map((e, i) => e(n, i, Je, 0));
+    let Gt, At = null, Wt = null;
+    const un = r == 1 ? M[0].idxs : null;
+    let an, wl, Vn, Bn, $n, Kn, Xn, qn, Jn, Xt, xe = null, Gl = false;
+    function No(e, i) {
+      if (n.data = n._data = l = e ?? [], r == 2) {
+        Gt = 0;
+        for (let o = 1; M.length > o; o++) Gt += l[o][0].length;
+      } else {
+        l.length == 0 && (n.data = n._data = l = [[]]), xe = l[0], Gt = xe.length;
+        let o = l;
+        if (F == 2) {
+          o = l.slice();
+          let u = o[0] = Array(Gt);
+          for (let f = 0; Gt > f; f++) u[f] = f;
+        }
+        n._data = l = o;
+      }
+      if (bl(true), Ht("setData"), F == 2 && (dl = true), i !== false) {
+        let o = W;
+        o.auto(n, Gl) ? Zn() : He(E, o.min, o.max), Xe = Xe || Y.left >= 0, ae = true, Ml();
+      }
+    }
+    function Zn() {
+      let e, i;
+      Gl = true, r == 1 && (Gt > 0 ? (At = un[0] = 0, Wt = un[1] = Gt - 1, e = l[0][At], i = l[0][Wt], F == 2 ? (e = At, i = Wt) : e == i && (F == 3 ? [e, i] = $l(e, e, W.log, false) : F == 4 ? [e, i] = Mn(e, e, W.log, false) : W.time ? i = e + Dt(86400 / G) : [e, i] = Kl(e, i, Tn, true))) : (At = un[0] = e = null, Wt = un[1] = i = null)), He(E, e, i);
+    }
+    function jo(e, i, o, u, f, d) {
+      e ?? (e = pi), o ?? (o = Dn), u ?? (u = "butt"), f ?? (f = pi), d ?? (d = "round"), e != an && (h.strokeStyle = an = e), f != wl && (h.fillStyle = wl = f), i != Vn && (h.lineWidth = Vn = i), d != $n && (h.lineJoin = $n = d), u != Kn && (h.lineCap = Kn = u), o != Bn && h.setLineDash(Bn = o);
+    }
+    function Uo(e, i, o, u) {
+      i != wl && (h.fillStyle = wl = i), e != Xn && (h.font = Xn = e), o != qn && (h.textAlign = qn = o), u != Jn && (h.textBaseline = Jn = u);
+    }
+    function Qn(e, i, o, u, f = 0) {
+      if (u.length > 0 && e.auto(n, Gl) && (i == null || i.min == null)) {
+        let d = lt(At, 0), x = lt(Wt, u.length - 1), b = o.min == null ? (function(_, v, T, H = 0, et = false) {
+          let B = et ? ms : Bl, N = et ? Ei : Si;
+          [v, T] = B(_, v, T);
+          let U = _[v], k = _[v];
+          if (v > -1) if (H == 1) U = _[v], k = _[T];
+          else if (H == -1) U = _[T], k = _[v];
+          else for (let L = v; T >= L; L++) {
+            let ot = _[L];
+            N(ot) && (U > ot ? U = ot : ot > k && (k = ot));
+          }
+          return [U ?? ut, k ?? -ut];
+        })(u, d, x, f, e.distr == 3) : [o.min, o.max];
+        e.min = pe(e.min, o.min = b[0]), e.max = Bt(e.max, o.max = b[1]);
+      }
+    }
+    n.setData = No;
+    const Vo = { min: null, max: null };
+    function Bo(e, i) {
+      let o = i ? M[e].points : M[e];
+      o._stroke = o.stroke(n, e), o._fill = o.fill(n, e);
+    }
+    function $o(e, i) {
+      let o = i ? M[e].points : M[e], { stroke: u, fill: f, clip: d, flags: x, _stroke: b = o._stroke, _fill: _ = o._fill, _width: v = o.width } = o._paths;
+      v = at(v * it, 3);
+      let T = null, H = v % 2 / 2;
+      i && _ == null && (_ = v > 0 ? "#fff" : b);
+      let et = o.pxAlign == 1 && H > 0;
+      if (et && h.translate(H, H), !i) {
+        let B = ue - v / 2, N = Kt - v / 2, U = ge + v, k = Ke + v;
+        T = new Path2D(), T.rect(B, N, U, k);
+      }
+      i ? ti(b, v, o.dash, o.cap, _, u, f, x, d) : (function(B, N, U, k, L, ot, Mt, mt, rt, Lt, jt) {
+        let Ut = false;
+        rt != 0 && C.forEach((vt, ne) => {
+          if (vt.series[0] == B) {
+            let Et, gt = M[vt.series[1]], Vt = l[vt.series[1]], qt = (gt._paths || Cl).band;
+            De(qt) && (qt = vt.dir == 1 ? qt[0] : qt[1]);
+            let ce = null;
+            gt.show && qt && (function(Ee, Ge, ie) {
+              for (Ge = lt(Ge, 0), ie = lt(ie, Ee.length - 1); ie >= Ge; ) {
+                if (Ee[Ge] != null) return true;
+                Ge++;
+              }
+              return false;
+            })(Vt, At, Wt) ? (ce = vt.fill(n, ne) || ot, Et = gt._paths.clip) : qt = null, ti(N, U, k, L, ce, Mt, mt, rt, Lt, jt, Et, qt), Ut = true;
+          }
+        }), Ut || ti(N, U, k, L, ot, Mt, mt, rt, Lt, jt);
+      })(e, b, v, o.dash, o.cap, _, u, f, x, T, d), et && h.translate(-H, -H);
+    }
+    const Ko = 3;
+    function ti(e, i, o, u, f, d, x, b, _, v, T, H) {
+      jo(e, i, o, u, f), (_ || v || H) && (h.save(), _ && h.clip(_), v && h.clip(v)), H ? (b & Ko) == Ko ? (h.clip(H), T && h.clip(T), cn(f, x), fn(e, d, i)) : 2 & b ? (cn(f, x), h.clip(H), fn(e, d, i)) : 1 & b && (h.save(), h.clip(H), T && h.clip(T), cn(f, x), h.restore(), fn(e, d, i)) : (cn(f, x), fn(e, d, i)), (_ || v || H) && h.restore();
+    }
+    function fn(e, i, o) {
+      o > 0 && (i instanceof Map ? i.forEach((u, f) => {
+        h.strokeStyle = an = f, h.stroke(u);
+      }) : i != null && e && h.stroke(i));
+    }
+    function cn(e, i) {
+      i instanceof Map ? i.forEach((o, u) => {
+        h.fillStyle = wl = u, h.fill(o);
+      }) : i != null && e && h.fill(i);
+    }
+    function ei(e, i, o, u, f, d, x, b, _, v) {
+      let T = x % 2 / 2;
+      P == 1 && h.translate(T, T), jo(b, x, _, v, b), h.beginPath();
+      let H, et, B, N, U = f + (u == 0 || u == 3 ? -d : d);
+      o == 0 ? (et = f, N = U) : (H = f, B = U);
+      for (let k = 0; e.length > k; k++) i[k] != null && (o == 0 ? H = B = e[k] : et = N = e[k], h.moveTo(H, et), h.lineTo(B, N));
+      h.stroke(), P == 1 && h.translate(-T, -T);
+    }
+    function ur(e) {
+      let i = true;
+      return j.forEach((o, u) => {
+        if (!o.show) return;
+        let f = z[o.scale];
+        if (f.min == null) return void (o._show && (i = false, o._show = false, bl(false)));
+        o._show || (i = false, o._show = true, bl(false));
+        let d = o.side, x = d % 2, { min: b, max: _ } = f, [v, T] = (function(k, L, ot, Mt) {
+          let mt, rt = j[k];
+          if (Mt > 0) {
+            let Lt = rt._space = rt.space(n, k, L, ot, Mt);
+            mt = or(L, ot, rt._incrs = rt.incrs(n, k, L, ot, Mt, Lt), Mt, Lt);
+          } else mt = [0, 0];
+          return rt._found = mt;
+        })(u, b, _, x == 0 ? X : D);
+        if (T == 0) return;
+        let H = o._splits = o.splits(n, u, b, _, v, T, f.distr == 2), et = f.distr == 2 ? H.map((k) => xe[k]) : H, B = f.distr == 2 ? xe[H[1]] - xe[H[0]] : v, N = o._values = o.values(n, o.filter(n, et, u, T, B), u, T, B);
+        o._rotate = d == 2 ? o.rotate(n, N, u, T) : 0;
+        let U = o._size;
+        o._size = se(o.size(n, N, u, e)), U != null && o._size != U && (i = false);
+      }), i;
+    }
+    function ar(e) {
+      let i = true;
+      return Oo.forEach((o, u) => {
+        let f = o(n, u, Je, e);
+        f != Ce[u] && (i = false), Ce[u] = f;
+      }), i;
+    }
+    function bl(e) {
+      M.forEach((i, o) => {
+        o > 0 && (i._paths = null, e && (r == 1 ? (i.min = null, i.max = null) : i.facets.forEach((u) => {
+          u.min = null, u.max = null;
+        })));
+      });
+    }
+    let li, ni, _l, vl, Xo, qo, kl, yl, Jo, Zo, dt, bt, hn = false, ii = false, Il = [];
+    function fr() {
+      ii = false;
+      for (let e = 0; Il.length > e; e++) Ht(...Il[e]);
+      Il.length = 0;
+    }
+    function Ml() {
+      hn || (ys(Qo), hn = true);
+    }
+    function Qo() {
+      if (jn && ((function() {
+        for (let u in z) {
+          let f = z[u];
+          I[u] == null && (f.min == null || I[E] != null && f.auto(n, Gl)) && (I[u] = Vo);
+        }
+        for (let u in z) {
+          let f = z[u];
+          I[u] == null && f.from != null && I[f.from] != null && (I[u] = Vo);
+        }
+        I[E] != null && bl(true);
+        let e = {};
+        for (let u in I) {
+          let f = I[u];
+          if (f != null) {
+            let d = e[u] = ol(z[u], _s);
+            if (f.min != null) Tt(d, f);
+            else if (u != E || r == 2) if (Gt == 0 && d.from == null) {
+              let x = d.range(n, null, null, u);
+              d.min = x[0], d.max = x[1];
+            } else d.min = ut, d.max = -ut;
+          }
+        }
+        if (Gt > 0) {
+          M.forEach((u, f) => {
+            if (r == 1) {
+              let d = u.scale, x = I[d];
+              if (x == null) return;
+              let b = e[d];
+              if (f == 0) {
+                let _ = b.range(n, b.min, b.max, d);
+                b.min = _[0], b.max = _[1], At = de(b.min, l[0]), Wt = de(b.max, l[0]), Wt - At > 1 && (b.min > l[0][At] && At++, l[0][Wt] > b.max && Wt--), u.min = xe[At], u.max = xe[Wt];
+              } else u.show && u.auto && Qn(b, x, u, l[f], u.sorted);
+              u.idxs[0] = At, u.idxs[1] = Wt;
+            } else if (f > 0 && u.show && u.auto) {
+              let [d, x] = u.facets, b = d.scale, _ = x.scale, [v, T] = l[f], H = e[b], et = e[_];
+              H != null && Qn(H, I[b], d, v, d.sorted), et != null && Qn(et, I[_], x, T, x.sorted), u.min = x.min, u.max = x.max;
+            }
+          });
+          for (let u in e) {
+            let f = e[u], d = I[u];
+            if (f.from == null && (d == null || d.min == null)) {
+              let x = f.range(n, f.min == ut ? null : f.min, f.max == -ut ? null : f.max, u);
+              f.min = x[0], f.max = x[1];
+            }
+          }
+        }
+        for (let u in e) {
+          let f = e[u];
+          if (f.from != null) {
+            let d = e[f.from];
+            if (d.min == null) f.min = f.max = null;
+            else {
+              let x = f.range(n, d.min, d.max, u);
+              f.min = x[0], f.max = x[1];
+            }
+          }
+        }
+        let i = {}, o = false;
+        for (let u in e) {
+          let f = e[u], d = z[u];
+          if (d.min != f.min || d.max != f.max) {
+            d.min = f.min, d.max = f.max;
+            let x = d.distr;
+            d._min = x == 3 ? ke(d.min) : x == 4 ? En(d.min, d.asinh) : x == 100 ? d.fwd(d.min) : d.min, d._max = x == 3 ? ke(d.max) : x == 4 ? En(d.max, d.asinh) : x == 100 ? d.fwd(d.max) : d.max, i[u] = o = true;
+          }
+        }
+        if (o) {
+          M.forEach((u, f) => {
+            r == 2 ? f > 0 && i.y && (u._paths = null) : i[u.scale] && (u._paths = null);
+          });
+          for (let u in i) dl = true, Ht("setScale", u);
+          _t && Y.left >= 0 && (Xe = ae = true);
+        }
+        for (let u in I) I[u] = null;
+      })(), jn = false), dl && ((function() {
+        let e = false, i = 0;
+        for (; !e; ) {
+          i++;
+          let o = ur(i), u = ar(i);
+          e = i == rr || o && u, e || (Go(n.width, n.height), sn = true);
+        }
+      })(), dl = false), sn) {
+        if (ht(A, tl, ct), ht(A, Pl, Rt), ht(A, zl, X), ht(A, Dl, D), ht(S, tl, ct), ht(S, Pl, Rt), ht(S, zl, X), ht(S, Dl, D), ht(y, zl, Me), ht(y, Dl, Ve), w.width = Dt(Me * it), w.height = Dt(Ve * it), j.forEach(({ _el: e, _show: i, _size: o, _pos: u, side: f }) => {
+          if (e != null) if (i) {
+            let d = f % 2 == 1;
+            ht(e, d ? "left" : "top", u - (f === 3 || f === 0 ? o : 0)), ht(e, d ? "width" : "height", o), ht(e, d ? "top" : "left", d ? Rt : ct), ht(e, d ? "height" : "width", d ? D : X), vn(e, Ie);
+          } else Jt(e, Ie);
+        }), an = wl = Vn = $n = Kn = Xn = qn = Jn = Bn = null, Xt = 1, Nl(true), ct != Be || Rt != Te || X != $e || D != me) {
+          bl(false);
+          let e = X / $e, i = D / me;
+          if (_t && !Xe && Y.left >= 0) {
+            Y.left *= e, Y.top *= i, _l && we(_l, Dt(Y.left), 0, X, D), vl && we(vl, 0, Dt(Y.top), X, D);
+            for (let o = 0; fe.length > o; o++) {
+              let u = fe[o];
+              u != null && (gl[o] *= e, xl[o] *= i, we(u, se(gl[o]), se(xl[o]), X, D));
+            }
+          }
+          if (pt.show && !rn && pt.left >= 0 && pt.width > 0) {
+            pt.left *= e, pt.width *= e, pt.top *= i, pt.height *= i;
+            for (let o in ui) ht(Tl, o, pt[o]);
+          }
+          Be = ct, Te = Rt, $e = X, me = D;
+        }
+        Ht("setSize"), sn = false;
+      }
+      Me > 0 && Ve > 0 && (h.clearRect(0, 0, w.width, w.height), Ht("drawClear"), K.forEach((e) => e()), Ht("draw")), pt.show && rn && (dn(pt), rn = false), _t && Xe && (Qe(null, true, false), Xe = false), R.show && R.live && ae && (si(), ae = false), g || (g = true, n.status = 1, Ht("ready")), Gl = false, hn = false;
+    }
+    function oi(e, i) {
+      let o = z[e];
+      if (o.from == null) {
+        if (Gt == 0) {
+          let u = o.range(n, i.min, i.max, e);
+          i.min = u[0], i.max = u[1];
+        }
+        if (i.min > i.max) {
+          let u = i.min;
+          i.min = i.max, i.max = u;
+        }
+        if (Gt > 1 && i.min != null && i.max != null && 1e-16 > i.max - i.min) return;
+        e == E && o.distr == 2 && Gt > 0 && (i.min = de(i.min, l[0]), i.max = de(i.max, l[0]), i.min == i.max && i.max++), I[e] = i, jn = true, Ml();
+      }
+    }
+    n.batch = function(e, i = false) {
+      hn = true, ii = i, e(n), Qo(), i && Il.length > 0 && queueMicrotask(fr);
+    }, n.redraw = (e, i) => {
+      dl = i || false, e !== false ? He(E, W.min, W.max) : Ml();
+    }, n.setScale = oi;
+    let Ye = false;
+    const It = Y.drag;
+    let Ct = It.x, Yt = It.y;
+    _t && (Y.x && (li = oe("u-cursor-x", S)), Y.y && (ni = oe("u-cursor-y", S)), W.ori == 0 ? (_l = li, vl = ni) : (_l = ni, vl = li), dt = Y.left, bt = Y.top);
+    const pt = n.select = Tt({ show: true, over: true, left: 0, width: 0, top: 0, height: 0 }, t.select), Tl = pt.show ? oe("u-select", pt.over ? S : A) : null;
+    function dn(e, i) {
+      if (pt.show) {
+        for (let o in e) pt[o] = e[o], o in ui && ht(Tl, o, e[o]);
+        i !== false && Ht("setSelect");
+      }
+    }
+    function He(e, i, o) {
+      oi(e, { min: i, max: o });
+    }
+    function _e(e, i, o, u) {
+      i.focus != null && (function(f) {
+        if (f != Ze) {
+          let d = f == null, x = be.alpha != 1;
+          M.forEach((b, _) => {
+            if (r == 1 || _ > 0) {
+              let v = d || _ == 0 || _ == f;
+              b._focus = d ? null : v, x && (function(T, H) {
+                M[T].alpha = H, _t && fe[T] != null && (fe[T].style.opacity = H), wt && le[T] && (le[T].style.opacity = H);
+              })(_, v ? 1 : be.alpha);
+            }
+          }), Ze = f, x && Ml();
+        }
+      })(e), i.show != null && M.forEach((f, d) => {
+        0 >= d || e != d && e != null || (f.show = i.show, (function(x) {
+          if (M[x].show) wt && vn(le[x], Ie);
+          else if (wt && Jt(le[x], Ie), _t) {
+            let b = ml ? fe[0] : fe[x];
+            b != null && we(b, -10, -10, X, D);
+          }
+        })(d), r == 2 ? (He(f.facets[0].scale, null, null), He(f.facets[1].scale, null, null)) : He(f.scale, null, null), Ml());
+      }), o !== false && Ht("setSeries", e, i), u && jl("setSeries", n, e, i);
+    }
+    let Se, Fe, Ze;
+    n.setSelect = dn, n.setSeries = _e, n.addBand = function(e, i) {
+      e.fill = tt(e.fill || null), e.dir = lt(e.dir, -1), C.splice(i = i ?? C.length, 0, e);
+    }, n.setBand = function(e, i) {
+      Tt(C[e], i);
+    }, n.delBand = function(e) {
+      e == null ? C.length = 0 : C.splice(e, 1);
+    };
+    const Sl = { focus: true };
+    function ve(e, i, o) {
+      let u = z[i];
+      o && (e = e / it - (u.ori == 1 ? Rt : ct));
+      let f = X;
+      u.ori == 1 && (f = D, e = f - e), u.dir == -1 && (e = f - e);
+      let d = u._min, x = d + e / f * (u._max - d), b = u.distr;
+      return b == 3 ? nl(10, x) : b == 4 ? ((_, v = 1) => Zt.sinh(_) * v)(x, u.asinh) : b == 100 ? u.bwd(x) : x;
+    }
+    function ts(e, i) {
+      ht(Tl, tl, pt.left = e), ht(Tl, zl, pt.width = i);
+    }
+    function es(e, i) {
+      ht(Tl, Pl, pt.top = e), ht(Tl, Dl, pt.height = i);
+    }
+    wt && pl && $t(xi, te, (e) => {
+      Y._lock || (qe(e), Ze != null && _e(null, Sl, true, St.setSeries));
+    }), n.valToIdx = (e) => de(e, l[0]), n.posToIdx = function(e, i) {
+      return de(ve(e, E, i), l[0], At, Wt);
+    }, n.posToVal = ve, n.valToPos = (e, i, o) => z[i].ori == 0 ? c(e, z[i], o ? ge : X, o ? ue : 0) : a(e, z[i], o ? Ke : D, o ? Kt : 0), n.setCursor = (e, i, o) => {
+      dt = e.left, bt = e.top, Qe(null, i, o);
+    };
+    let Ll = W.ori == 0 ? ts : es, Ol = W.ori == 1 ? ts : es;
+    function si(e, i) {
+      if (e != null && (e.idxs ? e.idxs.forEach((o, u) => {
+        J[u] = o;
+      }) : /* @__PURE__ */ ((o) => o === void 0)(e.idx) || J.fill(e.idx), R.idx = J[0]), wt && R.live) {
+        for (let o = 0; M.length > o; o++) (o > 0 || r == 1 && !re) && cr(o, J[o]);
+        (function() {
+          if (wt && R.live) for (let o = r == 2 ? 1 : 0; M.length > o; o++) {
+            if (o == 0 && re) continue;
+            let u = R.values[o], f = 0;
+            for (let d in u) Pe[o][f++].firstChild.nodeValue = u[d];
+          }
+        })();
+      }
+      ae = false, i !== false && Ht("setLegend");
+    }
+    function cr(e, i) {
+      let o, u = M[e], f = e == 0 && F == 2 ? xe : l[e];
+      re ? o = u.values(n, e, i) ?? Ae : (o = u.value(n, i == null ? null : f[i], e, i), o = o == null ? Ae : { _: o }), R.values[e] = o;
+    }
+    function Qe(e, i, o) {
+      let u;
+      Jo = dt, Zo = bt, [dt, bt] = Y.move(n, dt, bt), Y.left = dt, Y.top = bt, _t && (_l && we(_l, Dt(dt), 0, X, D), vl && we(vl, 0, Dt(bt), X, D)), Se = ut, Fe = null;
+      let f = W.ori == 0 ? X : D, d = W.ori == 1 ? X : D;
+      if (0 > dt || Gt == 0 || At > Wt) {
+        u = Y.idx = null;
+        for (let x = 0; M.length > x; x++) {
+          let b = fe[x];
+          b != null && we(b, -10, -10, X, D);
+        }
+        pl && _e(null, Sl, true, e == null && St.setSeries), R.live && (J.fill(u), ae = true);
+      } else {
+        let x, b, _;
+        r == 1 && (x = W.ori == 0 ? dt : bt, b = ve(x, E), u = Y.idx = de(b, l[0], At, Wt), _ = O(l[0][u], W, f, 0));
+        let v = -10, T = -10, H = 0, et = 0, B = true, N = "", U = "";
+        for (let k = r == 2 ? 1 : 0; M.length > k; k++) {
+          let L = M[k], ot = J[k], Mt = ot == null ? null : r == 1 ? l[k][ot] : l[k][1][ot], mt = Y.dataIdx(n, k, u, b), rt = mt == null ? null : r == 1 ? l[k][mt] : l[k][1][mt];
+          if (ae = ae || rt != Mt || mt != ot, J[k] = mt, k > 0 && L.show) {
+            let Lt = mt == null ? -10 : mt == u ? _ : O(r == 1 ? l[0][mt] : l[k][0][mt], W, f, 0), jt = rt == null ? -10 : nt(rt, r == 1 ? z[L.scale] : z[L.facets[1].scale], d, 0);
+            if (pl && rt != null) {
+              let Ut = W.ori == 1 ? dt : bt, vt = zt(be.dist(n, k, mt, jt, Ut));
+              if (Se > vt) {
+                let ne = be.bias;
+                if (ne != 0) {
+                  let Et = ve(Ut, L.scale), gt = 0 > Et ? -1 : 1;
+                  gt != (0 > rt ? -1 : 1) || (gt == 1 ? ne == 1 ? Et > rt : rt > Et : ne == 1 ? rt > Et : Et > rt) || (Se = vt, Fe = k);
+                } else Se = vt, Fe = k;
+              }
+            }
+            if (ae || ml) {
+              let Ut, vt;
+              W.ori == 0 ? (Ut = Lt, vt = jt) : (Ut = jt, vt = Lt);
+              let ne, Et, gt, Vt, qt, ce, Ee = true, Ge = Nt.bbox;
+              if (Ge != null) {
+                Ee = false;
+                let ie = Ge(n, k);
+                gt = ie.left, Vt = ie.top, ne = ie.width, Et = ie.height;
+              } else gt = Ut, Vt = vt, ne = Et = Nt.size(n, k);
+              if (ce = Nt.fill(n, k), qt = Nt.stroke(n, k), ml) k != Fe || Se > be.prox || (v = gt, T = Vt, H = ne, et = Et, B = Ee, N = ce, U = qt);
+              else {
+                let ie = fe[k];
+                ie != null && (gl[k] = gt, xl[k] = Vt, Mi(ie, ne, Et, Ee), ki(ie, ce, qt), we(ie, se(gt), se(Vt), X, D));
+              }
+            }
+          }
+        }
+        if (ml) {
+          let k = be.prox;
+          if (ae || (Ze == null ? k >= Se : Se > k || Fe != Ze)) {
+            let L = fe[0];
+            L != null && (gl[0] = v, xl[0] = T, Mi(L, H, et, B), ki(L, N, U), we(L, se(v), se(T), X, D));
+          }
+        }
+      }
+      if (pt.show && Ye) if (e != null) {
+        let [x, b] = St.scales, [_, v] = St.match, [T, H] = e.cursor.sync.scales, et = e.cursor.drag;
+        if (Ct = et._x, Yt = et._y, Ct || Yt) {
+          let B, N, U, k, L, { left: ot, top: Mt, width: mt, height: rt } = e.select, Lt = e.scales[T].ori, jt = e.posToVal, Ut = x != null && _(x, T), vt = b != null && v(b, H);
+          Ut && Ct ? (Lt == 0 ? (B = ot, N = mt) : (B = Mt, N = rt), U = z[x], k = O(jt(B, T), U, f, 0), L = O(jt(B + N, T), U, f, 0), Ll(pe(k, L), zt(L - k))) : Ll(0, f), vt && Yt ? (Lt == 1 ? (B = ot, N = mt) : (B = Mt, N = rt), U = z[b], k = nt(jt(B, H), U, d, 0), L = nt(jt(B + N, H), U, d, 0), Ol(pe(k, L), zt(L - k))) : Ol(0, d);
+        } else ai();
+      } else {
+        let x = zt(Jo - Xo), b = zt(Zo - qo);
+        if (W.ori == 1) {
+          let H = x;
+          x = b, b = H;
+        }
+        Ct = It.x && x >= It.dist, Yt = It.y && b >= It.dist;
+        let _, v, T = It.uni;
+        T != null ? Ct && Yt && (Ct = x >= T, Yt = b >= T, Ct || Yt || (b > x ? Yt = true : Ct = true)) : It.x && It.y && (Ct || Yt) && (Ct = Yt = true), Ct && (W.ori == 0 ? (_ = kl, v = dt) : (_ = yl, v = bt), Ll(pe(_, v), zt(v - _)), Yt || Ol(0, d)), Yt && (W.ori == 1 ? (_ = kl, v = dt) : (_ = yl, v = bt), Ol(pe(_, v), zt(v - _)), Ct || Ll(0, f)), Ct || Yt || (Ll(0, 0), Ol(0, 0));
+      }
+      if (It._x = Ct, It._y = Yt, e == null) {
+        if (o) {
+          if (hs != null) {
+            let [x, b] = St.scales;
+            St.values[0] = x != null ? ve(W.ori == 0 ? dt : bt, x) : null, St.values[1] = b != null ? ve(W.ori == 1 ? dt : bt, b) : null;
+          }
+          jl(xn, n, dt, bt, X, D, u);
+        }
+        if (pl) {
+          let x = o && St.setSeries, b = be.prox;
+          Ze == null ? Se > b || _e(Fe, Sl, true, x) : Se > b ? _e(null, Sl, true, x) : Fe != Ze && _e(Fe, Sl, true, x);
+        }
+      }
+      ae && (R.idx = u, si()), i !== false && Ht("setCursor");
+    }
+    n.setLegend = si;
+    let Re = null;
+    function Nl(e = false) {
+      e ? Re = null : (Re = S.getBoundingClientRect(), Ht("syncRect", Re));
+    }
+    function ls(e, i, o, u, f, d) {
+      Y._lock || Ye && e != null && e.movementX == 0 && e.movementY == 0 || (ri(e, i, o, u, f, d, 0, false, e != null), e != null ? Qe(null, true, true) : Qe(i, true, false));
+    }
+    function ri(e, i, o, u, f, d, x, b, _) {
+      if (Re == null && Nl(false), qe(e), e != null) o = e.clientX - Re.left, u = e.clientY - Re.top;
+      else {
+        if (0 > o || 0 > u) return dt = -10, void (bt = -10);
+        let [v, T] = St.scales, H = i.cursor.sync, [et, B] = H.values, [N, U] = H.scales, [k, L] = St.match, ot = i.axes[0].side % 2 == 1, Mt = W.ori == 0 ? X : D, mt = W.ori == 1 ? X : D, rt = ot ? d : f, Lt = ot ? f : d, jt = ot ? u : o, Ut = ot ? o : u;
+        if (o = N != null ? k(v, N) ? p(et, z[v], Mt, 0) : -10 : Mt * (jt / rt), u = U != null ? L(T, U) ? p(B, z[T], mt, 0) : -10 : mt * (Ut / Lt), W.ori == 1) {
+          let vt = o;
+          o = u, u = vt;
+        }
+      }
+      !_ || i != null && i.cursor.event.type != xn || (o > 1 && X - 1 > o || (o = Ne(o, X)), u > 1 && D - 1 > u || (u = Ne(u, D))), b ? (Xo = o, qo = u, [kl, yl] = Y.move(n, o, u)) : (dt = o, bt = u);
+    }
+    Object.defineProperty(n, "rect", { get: () => (Re == null && Nl(false), Re) });
+    const ui = { width: 0, height: 0, left: 0, top: 0 };
+    function ai() {
+      dn(ui, false);
+    }
+    let ns, is, os, ss;
+    function rs(e, i, o, u, f, d) {
+      Ye = true, Ct = Yt = It._x = It._y = false, ri(e, i, o, u, f, d, 0, true, false), e != null && ($t(wn, _n, us, false), jl(mi, n, kl, yl, X, D, null));
+      let { left: x, top: b, width: _, height: v } = pt;
+      ns = x, is = b, os = _, ss = v;
+    }
+    function us(e, i, o, u, f, d) {
+      Ye = It._x = It._y = false, ri(e, i, o, u, f, d, 0, false, true);
+      let { left: x, top: b, width: _, height: v } = pt, T = _ > 0 || v > 0, H = ns != x || is != b || os != _ || ss != v;
+      if (T && H && dn(pt), It.setScale && T && H) {
+        let et = x, B = _, N = b, U = v;
+        if (W.ori == 1 && (et = b, B = v, N = x, U = _), Ct && He(E, ve(et, E), ve(et + B, E)), Yt) for (let k in z) {
+          let L = z[k];
+          k != E && L.from == null && L.min != ut && He(k, ve(N + U, k), ve(N, k));
+        }
+        ai();
+      } else Y.lock && (Y._lock = !Y._lock, Qe(i, true, e != null));
+      e != null && (hl(wn, _n), jl(wn, n, dt, bt, X, D, null));
+    }
+    function as(e) {
+      Y._lock || (qe(e), Zn(), ai(), e != null && jl(wi, n, dt, bt, X, D, null));
+    }
+    function fs() {
+      j.forEach(sr), Un(n.width, n.height, true);
+    }
+    Le(Ul, ll, fs);
+    const El = {};
+    El.mousedown = rs, El.mousemove = ls, El.mouseup = us, El.dblclick = as, El.setSeries = (e, i, o, u) => {
+      (o = (0, St.match[2])(n, i, o)) != -1 && _e(o, u, true, false);
+    }, _t && ($t(mi, S, rs), $t(xn, S, ls), $t(gi, S, (e) => {
+      qe(e), Nl(false);
+    }), $t(xi, S, function(e) {
+      if (Y._lock) return;
+      qe(e);
+      let i = Ye;
+      if (Ye) {
+        let o, u, f = true, d = true, x = 10;
+        W.ori == 0 ? (o = Ct, u = Yt) : (o = Yt, u = Ct), o && u && (f = x >= dt || dt >= X - x, d = x >= bt || bt >= D - x), o && f && (dt = kl > dt ? 0 : X), u && d && (bt = yl > bt ? 0 : D), Qe(null, true, true), Ye = false;
+      }
+      dt = -10, bt = -10, J.fill(null), Qe(null, true, true), i && (Ye = i);
+    }), $t(wi, S, as), On.add(n), n.syncRect = Nl);
+    const pn = n.hooks = t.hooks || {};
+    function Ht(e, i, o) {
+      ii ? Il.push([e, i, o]) : e in pn && pn[e].forEach((u) => {
+        u.call(null, n, i, o);
+      });
+    }
+    (t.plugins || []).forEach((e) => {
+      for (let i in e.hooks) pn[i] = (pn[i] || []).concat(e.hooks[i]);
+    });
+    const cs = (e, i, o) => o, St = Tt({ key: null, setSeries: false, filters: { pub: Fi, sub: Fi }, scales: [E, M[1] ? M[1].scale : null], match: [Ri, Ri, cs], values: [null, null] }, Y.sync);
+    St.match.length == 2 && St.match.push(cs), Y.sync = St;
+    const hs = St.key, fi = vo(hs);
+    function jl(e, i, o, u, f, d, x) {
+      St.filters.pub(e, i, o, u, f, d, x) && fi.pub(e, i, o, u, f, d, x);
+    }
+    function ci() {
+      Ht("init", t, l), No(l || t.data, false), I[E] ? oi(E, I[E]) : Zn(), rn = pt.show && (pt.width > 0 || pt.height > 0), Xe = ae = true, Un(t.width, t.height);
+    }
+    return fi.sub(n), n.pub = function(e, i, o, u, f, d, x) {
+      St.filters.sub(e, i, o, u, f, d, x) && El[e](null, i, o, u, f, d, x);
+    }, n.destroy = function() {
+      fi.unsub(n), On.delete(n), We.clear(), yn(Ul, ll, fs), m.remove(), te == null || te.remove(), Ht("destroy");
+    }, M.forEach(Lo), j.forEach(function(e, i) {
+      if (e._show = e.show, e.show) {
+        let o = z[e.scale];
+        o == null && (e.scale = e.side % 2 ? M[1].scale : E, o = z[e.scale]);
+        let u = o.time;
+        e.size = tt(e.size), e.space = tt(e.space), e.rotate = tt(e.rotate), De(e.incrs) && e.incrs.forEach((d) => {
+          !ze.has(d) && ze.set(d, Ii(d));
+        }), e.incrs = tt(e.incrs || (o.distr == 2 ? Ps : u ? G == 1 ? As : Ys : je)), e.splits = tt(e.splits || (u && o.distr == 1 ? Pt : o.distr == 3 ? Fn : o.distr == 4 ? Os : Ls)), e.stroke = tt(e.stroke), e.grid.stroke = tt(e.grid.stroke), e.ticks.stroke = tt(e.ticks.stroke), e.border.stroke = tt(e.border.stroke);
+        let f = e.values;
+        e.values = De(f) && !De(f[0]) ? tt(f) : u ? De(f) ? lo(Q, eo(f, xt)) : Oi(f) ? (function(d, x) {
+          let b = Pn(x);
+          return (_, v) => v.map((T) => b(d(T)));
+        })(Q, f) : f || ft : f || Is, e.filter = tt(e.filter || (3 > o.distr || o.log != 10 ? o.distr == 3 && o.log == 2 ? Vs : Hi : Us)), e.font = Ro(e.font), e.labelFont = Ro(e.labelFont), e._size = e.size(n, null, i, 0), e._space = e._rotate = e._incrs = e._found = e._splits = e._values = null, e._size > 0 && (Je[i] = true, e._el = oe("u-axis", y));
+      }
+    }), s ? s instanceof HTMLElement ? (s.appendChild(m), ci()) : s(n, ci) : ci(), n;
+  }
+  Ot.assign = Tt, Ot.fmtNum = Sn, Ot.rangeNum = Kl, Ot.rangeLog = $l, Ot.rangeAsinh = Mn, Ot.orient = Ue, Ot.pxRatio = it, Ot.join = function(t, l) {
+    if ((function(a) {
+      let p = a[0][0], g = p.length;
+      for (let m = 1; a.length > m; m++) {
+        let w = a[m][0];
+        if (w.length != g) return false;
+        if (w != p) {
+          for (let h = 0; g > h; h++) if (w[h] != p[h]) return false;
+        }
+      }
+      return true;
+    })(t)) {
+      let a = t[0].slice();
+      for (let p = 1; t.length > p; p++) a.push(...t[p].slice(1));
+      return (function(p, g = 100) {
+        const m = p.length;
+        if (1 >= m) return true;
+        let w = 0, h = m - 1;
+        for (; h >= w && p[w] == null; ) w++;
+        for (; h >= w && p[h] == null; ) h--;
+        if (w >= h) return true;
+        const y = Bt(1, Qt((h - w + 1) / g));
+        for (let A = p[w], S = w + y; h >= S; S += y) {
+          const P = p[S];
+          if (P != null) {
+            if (A >= P) return false;
+            A = P;
+          }
+        }
+        return true;
+      })(a[0]) || (a = (function(p) {
+        let g = p[0], m = g.length, w = Array(m);
+        for (let y = 0; w.length > y; y++) w[y] = y;
+        w.sort((y, A) => g[y] - g[A]);
+        let h = [];
+        for (let y = 0; p.length > y; y++) {
+          let A = p[y], S = Array(m);
+          for (let P = 0; m > P; P++) S[P] = A[w[P]];
+          h.push(S);
+        }
+        return h;
+      })(a)), a;
+    }
+    let s = /* @__PURE__ */ new Set();
+    for (let a = 0; t.length > a; a++) {
+      let p = t[a][0], g = p.length;
+      for (let m = 0; g > m; m++) s.add(p[m]);
+    }
+    let n = [Array.from(s).sort((a, p) => a - p)], r = n[0].length, c = /* @__PURE__ */ new Map();
+    for (let a = 0; r > a; a++) c.set(n[0][a], a);
+    for (let a = 0; t.length > a; a++) {
+      let p = t[a], g = p[0];
+      for (let m = 1; p.length > m; m++) {
+        let w = p[m], h = Array(r).fill(void 0), y = l ? l[a][m] : 1, A = [];
+        for (let S = 0; w.length > S; S++) {
+          let P = w[S], V = c.get(g[S]);
+          P === null ? y != 0 && (h[V] = P, y == 2 && A.push(V)) : h[V] = P;
+        }
+        ks(h, A, r), n.push(h);
+      }
+    }
+    return n;
+  }, Ot.fmtDate = Pn, Ot.tzDate = function(t, l) {
+    let s;
+    return l == "UTC" || l == "Etc/UTC" ? s = new Date(+t + 6e4 * t.getTimezoneOffset()) : l == zs ? s = t : (s = new Date(t.toLocaleString("en-US", { timeZone: l })), s.setMilliseconds(t.getMilliseconds())), s;
+  }, Ot.sync = vo;
+  {
+    Ot.addGap = function(l, s, n) {
+      let r = l[l.length - 1];
+      r && r[0] == s ? r[1] = n : l.push([s, n]);
+    }, Ot.clipGaps = en;
+    let t = Ot.paths = { points: zo };
+    t.linear = Po, t.stepped = function(l) {
+      const s = lt(l.align, 1), n = lt(l.ascDesc, false), r = lt(l.alignGaps, 0), c = lt(l.extend, false);
+      return (a, p, g, m) => Ue(a, p, (w, h, y, A, S, P, V, G, M, j, z) => {
+        [g, m] = Bl(y, g, m);
+        let C = w.pxRound, { left: E, width: $ } = a.bbox, K = (J) => C(P(J, A, j, G)), q = (J) => C(V(J, S, z, M)), Z = A.ori == 0 ? rl : ul;
+        const W = { stroke: new Path2D(), fill: null, clip: null, band: null, gaps: null, flags: 1 }, F = W.stroke, O = A.dir * (A.ori == 0 ? 1 : -1);
+        let nt = q(y[O == 1 ? g : m]), I = K(h[O == 1 ? g : m]), Q = I, xt = I;
+        c && s == -1 && (xt = E, Z(F, xt, nt)), Z(F, I, nt);
+        for (let J = O == 1 ? g : m; J >= g && m >= J; J += O) {
+          let R = y[J];
+          if (R == null) continue;
+          let Y = K(h[J]), wt = q(R);
+          s == 1 ? Z(F, Y, nt) : Z(F, Q, wt), Z(F, Y, wt), nt = wt, Q = Y;
+        }
+        let Pt = Q;
+        c && s == 1 && (Pt = E + $, Z(F, Pt, nt));
+        let [ft, Ft] = Gn(a, p);
+        if (w.fill != null || ft != 0) {
+          let J = W.fill = new Path2D(F), R = q(w.fillTo(a, p, w.min, w.max, ft));
+          Z(J, Pt, R), Z(J, xt, R);
+        }
+        if (!w.spanGaps) {
+          let J = [];
+          J.push(...In(h, y, g, m, O, K, r));
+          let R = w.width * it / 2, Y = n || s == 1 ? R : -R, wt = n || s == -1 ? -R : R;
+          J.forEach((_t) => {
+            _t[0] += Y, _t[1] += wt;
+          }), W.gaps = J = w.gaps(a, p, g, m, J), W.clip = en(J, A.ori, G, M, j, z);
+        }
+        return Ft != 0 && (W.band = Ft == 2 ? [ye(a, p, g, m, F, -1), ye(a, p, g, m, F, 1)] : ye(a, p, g, m, F, Ft)), W;
+      });
+    }, t.bars = function(l) {
+      const s = lt((l = l || Cl).size, [0.6, ut, 1]), n = l.align || 0, r = l.gap || 0;
+      let c = l.radius;
+      c = c == null ? [0, 0] : typeof c == "number" ? [c, 0] : c;
+      const a = tt(c), p = 1 - s[0], g = lt(s[1], ut), m = lt(s[2], 1), w = lt(l.disp, Cl), h = lt(l.each, () => {
+      }), { fill: y, stroke: A } = w;
+      return (S, P, V, G) => Ue(S, P, (M, j, z, C, E, $, K, q, Z, W, F) => {
+        let O, nt, I = M.pxRound, Q = n, xt = r * it, Pt = g * it, ft = m * it;
+        C.ori == 0 ? [O, nt] = a(S, P) : [nt, O] = a(S, P);
+        const Ft = C.dir * (C.ori == 0 ? 1 : -1);
+        let J, R, Y, wt = C.ori == 0 ? on : Ln, _t = C.ori == 0 ? h : (D, ct, Rt, Be, Te, $e, me) => {
+          h(D, ct, Rt, Te, Be, me, $e);
+        }, kt = lt(S.bands, Dn).find((D) => D.series[0] == P), te = M.fillTo(S, P, M.min, M.max, kt != null ? kt.dir : 0), al = I(K(te, E, F, Z)), ee = W, yt = I(M.width * it), le = false, Pe = null, re = null, Ae = null, fl = null;
+        y == null || yt != 0 && A == null || (le = true, Pe = y.values(S, P, V, G), re = /* @__PURE__ */ new Map(), new Set(Pe).forEach((D) => {
+          D != null && re.set(D, new Path2D());
+        }), yt > 0 && (Ae = A.values(S, P, V, G), fl = /* @__PURE__ */ new Map(), new Set(Ae).forEach((D) => {
+          D != null && fl.set(D, new Path2D());
+        })));
+        let { x0: cl, size: Fl } = w;
+        if (cl != null && Fl != null) {
+          Q = 1, j = cl.values(S, P, V, G), cl.unit == 2 && (j = j.map((ct) => S.posToVal(q + ct * W, C.key, true)));
+          let D = Fl.values(S, P, V, G);
+          R = Fl.unit == 2 ? D[0] * W : $(D[0], C, W, q) - $(0, C, W, q), ee = Ao(j, z, $, C, W, q, ee), Y = ee - R + xt;
+        } else ee = Ao(j, z, $, C, W, q, ee), Y = ee * p + xt, R = ee - Y;
+        1 > Y && (Y = 0), R / 2 > yt || (yt = 0), 5 > Y && (I = Yi);
+        let We = Y > 0;
+        R = I(zn(ee - Y - (We ? yt : 0), ft, Pt)), J = (Q == 0 ? R / 2 : Q == Ft ? 0 : R) - Q * Ft * ((Q == 0 ? xt / 2 : 0) + (We ? yt / 2 : 0));
+        const $t = { stroke: null, fill: null, clip: null, band: null, gaps: null, flags: 0 }, hl = le ? null : new Path2D();
+        let Me = null;
+        if (kt != null) Me = S.data[kt.series[1]];
+        else {
+          let { y0: D, y1: ct } = w;
+          D != null && ct != null && (z = ct.values(S, P, V, G), Me = D.values(S, P, V, G));
+        }
+        let Ve = O * R, X = nt * R;
+        for (let D = Ft == 1 ? V : G; D >= V && G >= D; D += Ft) {
+          let ct = z[D];
+          if (ct == null) continue;
+          if (Me != null) {
+            let Kt = Me[D] ?? 0;
+            if (ct - Kt == 0) continue;
+            al = K(Kt, E, F, Z);
+          }
+          let Rt = $(C.distr != 2 || w != null ? j[D] : D, C, W, q), Be = K(lt(ct, te), E, F, Z), Te = I(Rt - J), $e = I(Bt(Be, al)), me = I(pe(Be, al)), ue = $e - me;
+          if (ct != null) {
+            let Kt = 0 > ct ? X : Ve, ge = 0 > ct ? Ve : X;
+            le ? (yt > 0 && Ae[D] != null && wt(fl.get(Ae[D]), Te, me + Qt(yt / 2), R, Bt(0, ue - yt), Kt, ge), Pe[D] != null && wt(re.get(Pe[D]), Te, me + Qt(yt / 2), R, Bt(0, ue - yt), Kt, ge)) : wt(hl, Te, me + Qt(yt / 2), R, Bt(0, ue - yt), Kt, ge), _t(S, P, D, Te - yt / 2, me, R + yt, ue);
+          }
+        }
+        return yt > 0 ? $t.stroke = le ? fl : hl : le || ($t._fill = M.width == 0 ? M._fill : M._stroke ?? M._fill, $t.width = 0), $t.fill = le ? re : hl, $t;
+      });
+    }, t.spline = function(l) {
+      return (function(s, n) {
+        const r = lt(n == null ? void 0 : n.alignGaps, 0);
+        return (c, a, p, g) => Ue(c, a, (m, w, h, y, A, S, P, V, G, M, j) => {
+          [p, g] = Bl(h, p, g);
+          let z, C, E, $ = m.pxRound, K = (ft) => $(S(ft, y, M, V)), q = (ft) => $(P(ft, A, j, G));
+          y.ori == 0 ? (z = ln, E = rl, C = So) : (z = nn, E = ul, C = Eo);
+          const Z = y.dir * (y.ori == 0 ? 1 : -1);
+          let W = K(w[Z == 1 ? p : g]), F = W, O = [], nt = [];
+          for (let ft = Z == 1 ? p : g; ft >= p && g >= ft; ft += Z) if (h[ft] != null) {
+            let Ft = K(w[ft]);
+            O.push(F = Ft), nt.push(q(h[ft]));
+          }
+          const I = { stroke: s(O, nt, z, E, C, $), fill: null, clip: null, band: null, gaps: null, flags: 1 }, Q = I.stroke;
+          let [xt, Pt] = Gn(c, a);
+          if (m.fill != null || xt != 0) {
+            let ft = I.fill = new Path2D(Q), Ft = q(m.fillTo(c, a, m.min, m.max, xt));
+            E(ft, F, Ft), E(ft, W, Ft);
+          }
+          if (!m.spanGaps) {
+            let ft = [];
+            ft.push(...In(w, h, p, g, Z, K, r)), I.gaps = ft = m.gaps(c, a, p, g, ft), I.clip = en(ft, y.ori, V, G, M, j);
+          }
+          return Pt != 0 && (I.band = Pt == 2 ? [ye(c, a, p, g, Q, -1), ye(c, a, p, g, Q, 1)] : ye(c, a, p, g, Q, Pt)), I;
+        });
+      })(Zs, l);
+    };
+  }
+  return Ot;
+})();
+var uplot_default = uPlot;
+
+// web/js/libs/tsgraph/src/vendor/uplot-css.js
+var UPLOT_CSS = `.uplot, .uplot *, .uplot *::before, .uplot *::after {box-sizing: border-box;}.uplot {font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";line-height: 1.5;width: min-content;}.u-title {text-align: center;font-size: 18px;font-weight: bold;}.u-wrap {position: relative;user-select: none;}.u-over, .u-under {position: absolute;}.u-under {overflow: hidden;}.uplot canvas {display: block;position: relative;width: 100%;height: 100%;}.u-axis {position: absolute;}.u-legend {font-size: 14px;margin: auto;text-align: center;}.u-inline {display: block;}.u-inline * {display: inline-block;}.u-inline tr {margin-right: 16px;}.u-legend th {font-weight: 600;}.u-legend th > * {vertical-align: middle;display: inline-block;}.u-legend .u-marker {width: 1em;height: 1em;margin-right: 4px;background-clip: padding-box !important;}.u-inline.u-live th::after {content: ":";vertical-align: middle;}.u-inline:not(.u-live) .u-value {display: none;}.u-series > * {padding: 4px;}.u-series th {cursor: pointer;}.u-legend .u-off > * {opacity: 0.3;}.u-select {background: rgba(0,0,0,0.07);position: absolute;pointer-events: none;}.u-cursor-x, .u-cursor-y {position: absolute;left: 0;top: 0;pointer-events: none;will-change: transform;}.u-hz .u-cursor-x, .u-vt .u-cursor-y {height: 100%;border-right: 1px dashed #607D8B;}.u-hz .u-cursor-y, .u-vt .u-cursor-x {width: 100%;border-bottom: 1px dashed #607D8B;}.u-cursor-pt {position: absolute;top: 0;left: 0;border-radius: 50%;border: 0 solid;pointer-events: none;will-change: transform;background-clip: padding-box !important;}.u-axis.u-off, .u-select.u-off, .u-cursor-x.u-off, .u-cursor-y.u-off, .u-cursor-pt.u-off {display: none;}`;
+
+// web/js/libs/tsgraph/src/styles.js
+var TSGRAPH_STYLE_ID = "tsgraph-style";
+var refCount = 0;
+var TSGRAPH_CSS = `
 .tsg-root {
   --tsg-bg: var(--bg, #111419);
   --tsg-panel: var(--panel, #181c23);
@@ -148,24 +1785,5577 @@ var Ac=Object.defineProperty;var Ec=(s,t)=>{for(var e in t)Ac(s,e,{get:t[e],enum
   white-space: nowrap; box-shadow: 0 4px 16px rgba(0,0,0,0.5);
 }
 .tsg-tooltip[hidden] { display: none; }
-`;function Wo(){if($s++,typeof document>"u"||document.getElementById(Os))return;let s=document.createElement("style");s.id=Os,s.textContent=`${Oo}
-${Ic}`,document.head.appendChild(s)}function zo(){$s=Math.max(0,$s-1),$s===0&&typeof document<"u"&&document.getElementById(Os)?.remove()}function En(s,t,e){return Math.max(t,Math.min(s,e))}function Ho(s,{axis:t="y",shouldStart:e,onStart:n,onDrag:i,onEnd:o,onReset:a}={}){let f=null,_=0,b=0,g=!1,d=0,k=0,C=0,A=new AbortController,E={signal:A.signal};if(s.addEventListener("pointerdown",x=>{if(!(!x.isPrimary||x.pointerType==="mouse"&&x.button!==0||x.button>0)&&!(e&&!e(x))){f=x.pointerId,_=x.clientX,b=x.clientY,g=!1;try{s.setPointerCapture?.(x.pointerId)}catch{}s.classList?.add("dragging"),typeof document<"u"&&document.body?.style&&(document.body.style.userSelect="none"),n?.(),x.preventDefault()}},E),typeof window<"u"){window.addEventListener("pointermove",v=>{if(v.pointerId!==f)return;let F=v.clientX-_,M=v.clientY-b;(Math.abs(F)>4||Math.abs(M)>4)&&(g=!0),i?.(t==="x"?F:M,{dx:F,dy:M}),v.preventDefault()},E);let x=v=>{if(v.pointerId===f){f=null;try{s.releasePointerCapture?.(v.pointerId)}catch{}if(s.classList?.remove("dragging"),typeof document<"u"&&document.body?.style&&(document.body.style.userSelect=""),o?.(),!g&&v.type==="pointerup"&&v.pointerType!=="mouse"&&typeof a=="function"){let F=Date.now();F-d<=320&&Math.hypot(v.clientX-k,v.clientY-C)<28?(d=0,a()):(d=F,k=v.clientX,C=v.clientY)}}};window.addEventListener("pointerup",x,E),window.addEventListener("pointercancel",x,E)}return typeof a=="function"&&s.addEventListener("dblclick",x=>{x.preventDefault(),a()},E),s.style&&(s.style.cursor=t==="x"?"col-resize":"row-resize",s.style.touchAction="none"),{destroy(){f!==null&&(f=null,typeof document<"u"&&document.body?.style&&(document.body.style.userSelect="")),A.abort()}}}var Vi=Object.freeze([1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800,18e3,28800,43200,86400]),Xl=Object.freeze(["1s","2s","5s","10s","15s","30s","1m","2m","5m","10m","15m","30m","1h","2h","3h","5h","8h","12h","24h"]),zs=.05,Hs=86400,Vo=Object.freeze(["#4fd07f","#e0625e","#3f95e0","#f59e0b","#c084fc","#40cce8","#f472b6","#a3e635"]);function Xi(s){let t=Number(s);if(!Number.isFinite(t)||t<=0)return"--";if(t<1)return`${Math.round(t*1e3)}ms`;if(t<60)return Math.abs(t-Math.round(t))<.05?`${Math.round(t)}s`:`${t.toFixed(1)}s`;if(t<3600){let n=t/60;return Math.abs(n-Math.round(n))<.05?`${Math.round(n)}m`:`${n.toFixed(1)}m`}let e=t/3600;return Math.abs(e-Math.round(e))<.05?`${Math.round(e)}h`:`${e.toFixed(1)}h`}function Vs(s,t=Vi){let e=Array.isArray(t)&&t.length?t:Vi,n=Math.max(1e-6,Number(s)||e[0]),i=Math.log(n),o=0,a=1/0;for(let f=0;f<e.length;f++){let _=Math.abs(i-Math.log(Math.max(1e-6,e[f])));_<a&&(a=_,o=f)}return o}function Yl(s){if(!s||typeof s!="object")return{mode:"auto",min:null,max:null};let t=s.mode==="lock"?"lock":s.mode==="manual"?"manual":"auto",e=s.min!==null&&s.min!==void 0&&s.min!==""&&Number.isFinite(Number(s.min))?Number(s.min):null,n=s.max!==null&&s.max!==void 0&&s.max!==""&&Number.isFinite(Number(s.max))?Number(s.max):null;return t==="manual"&&e!==null&&n!==null&&n<=e?{mode:"auto",min:null,max:null}:{mode:t,min:e,max:n}}function Xo(s,t,e=""){let n=s&&typeof s=="object"?s:{},i=String(n.id||t||"y"),o=n.side==="right"?"right":"left",a=n.unit!=null?String(n.unit):"",f=n.label!=null?String(n.label):a||e||i,_=Number.isInteger(n.decimals)&&n.decimals>=0?n.decimals:3,b=Number.isFinite(Number(n.autoPad))&&Number(n.autoPad)>=0?Number(n.autoPad):.08;return{id:i,side:o,label:f,unit:a,decimals:_,autoPad:b,color:n.color?String(n.color):null,lockLabel:n.lockLabel?String(n.lockLabel):`Lock ${f||i}`,formatValue:typeof n.formatValue=="function"?n.formatValue:null,limit:Yl(n.limit),defaultRange:Array.isArray(n.defaultRange)&&n.defaultRange.length===2?[n.defaultRange[0],n.defaultRange[1]]:null}}function Ws(s,t=0){let e=s&&typeof s=="object"?s:{},n=String(e.id||`plot_${t}`),i=String(e.label??e.title??n),o=Number.isFinite(Number(e.heightRatio))&&Number(e.heightRatio)>0?Number(e.heightRatio):1,a=Number.isFinite(Number(e.minHeightPx))&&Number(e.minHeightPx)>=48?Number(e.minHeightPx):84,f=e.collapsible!==!1,_;if(Array.isArray(e.axes)&&e.axes.length>0){let b=new Set;_=[],e.axes.forEach((g,d)=>{let k=Xo(g,d===0?n:`${n}_y${d}`,i);b.has(k.id)&&(k.id=`${k.id}_${d}`),b.add(k.id),_.push(k)})}else _=[Xo({id:n,side:e.side||"left",label:e.axisLabel??e.unit??"",unit:e.unit??"",decimals:e.decimals??3,autoPad:e.autoPad??.08,lockLabel:e.lockLabel??`Lock ${i}`,formatValue:e.formatValue,limit:e.limit,defaultRange:e.defaultRange},n,i)];return{id:n,label:i,heightRatio:o,minHeightPx:a,collapsible:f,axes:_,meta:e.meta??null}}function Yo(s,t=0,e=new Map,n=null){let i=s&&typeof s=="object"?s:{},o=String(i.id||`series_${t}`),a=i.plotId!=null?String(i.plotId):n;e.has(a)||(a=n);let f=e.get(a),_=i.axisId!=null?String(i.axisId):f?.axes[0]?.id??null;f&&!f.axes.some(E=>E.id===_)&&(_=f.axes[0]?.id??null);let b=f?.axes.find(E=>E.id===_)||null,g=typeof i.derive=="function"?i.derive:null,d=typeof i.deriveBounds=="function"?i.deriveBounds:null,k=i.integrateFrom?String(i.integrateFrom):null,A=Number.isInteger(i.colIdx)?i.colIdx:g||k?null:t;return{id:o,plotId:a,axisId:_,colIdx:A,chIdx:Number.isInteger(i.chIdx)?i.chIdx:A,label:String(i.label??o),chipLabel:String(i.chipLabel??i.label??o),color:String(i.color||Vo[t%Vo.length]),unit:i.unit!=null?String(i.unit):b?.unit??"",decimals:Number.isInteger(i.decimals)&&i.decimals>=0?i.decimals:b?.decimals??3,defaultOn:i.defaultOn!==void 0?!!i.defaultOn:!0,envelope:i.envelope!==!1,width:Number.isFinite(Number(i.width))&&Number(i.width)>0?Number(i.width):1.25,derive:g,deriveBounds:d,integrateFrom:k,integrateScale:Number.isFinite(Number(i.integrateScale))&&Number(i.integrateScale)!==0?Number(i.integrateScale):1/3600,maxGapSec:Number.isFinite(Number(i.maxGapSec))&&Number(i.maxGapSec)>0?Number(i.maxGapSec):5,anchorKey:i.anchorKey?String(i.anchorKey):null,formatTooltip:typeof i.formatTooltip=="function"?i.formatTooltip:null,meta:i.meta??null}}function Gl(s,t=0){let e=s&&typeof s=="object"?s:{},n=String(e.id||`marker_${t}`);return{id:n,label:String(e.label??n),defaultOn:e.defaultOn!==void 0?!!e.defaultOn:!0,plotIds:e.plotIds==="all"||Array.isArray(e.plotIds)?e.plotIds:"first",colorFor:typeof e.colorFor=="function"?e.colorFor:(()=>String(e.color||"#f2f2f2")),selectedColor:String(e.selectedColor||"#ffd933"),labelFor:typeof e.labelFor=="function"?e.labelFor:null,formatTooltip:typeof e.formatTooltip=="function"?e.formatTooltip:null,pickable:e.pickable!==!1}}function Un(s={}){let t=s&&typeof s=="object"?s:{},e=Array.isArray(t.plots)?t.plots:[],n=[],i=new Map;e.forEach((M,B)=>{let W=Ws(M,B);i.has(W.id)&&(W.id=`${W.id}_${B}`),i.set(W.id,W),n.push(W)});let o=Array.isArray(t.series)?t.series:[];if(!n.length&&o.length){let M=Ws({id:"main",label:o[0]?.label||"Plot",unit:o[0]?.unit||""},0);i.set(M.id,M),n.push(M)}let a=n[0]?.id??null,f=[],_=new Set;o.forEach((M,B)=>{let W=Yo(M,B,i,a);_.has(W.id)&&(W.id=`${W.id}_${B}`),_.add(W.id),f.push(W)});let b=Array.isArray(t.markers)?t.markers.map((M,B)=>Gl(M,B)):[],g=t.timeline&&typeof t.timeline=="object"?t.timeline:{},d=Array.isArray(g.windows)&&g.windows.length?g.windows.map(Number).filter(M=>Number.isFinite(M)&&M>0).sort((M,B)=>M-B):[...Vi],k=Number.isFinite(Number(g.minSpanSec))&&Number(g.minSpanSec)>0?Number(g.minSpanSec):zs,C=Number.isFinite(Number(g.maxSpanSec))&&Number(g.maxSpanSec)>k?Number(g.maxSpanSec):Hs,A=Number.isFinite(Number(g.defaultWindowSec))&&Number(g.defaultWindowSec)>0?Math.max(k,Math.min(C,Number(g.defaultWindowSec))):10,x={xMode:g.xMode==="wallClock"||g.xMode==="elapsed"?g.xMode:"relative",windows:d.length?d:[...Vi],defaultWindowSec:A,minSpanSec:k,maxSpanSec:C,liveLock:g.liveLock!==void 0?!!g.liveLock:!0,allowUnlockOnPan:g.allowUnlockOnPan!==void 0?!!g.allowUnlockOnPan:!0,persistKey:g.persistKey?String(g.persistKey):""},v=t.ui&&typeof t.ui=="object"?t.ui:{},F={title:v.title?String(v.title):"",showToolbar:v.showToolbar!==!1,showChannels:v.showChannels!==!1,showLimits:v.showLimits!==!1,showLiveLock:v.showLiveLock!==!1,showWindowSlider:v.showWindowSlider!==!1,showWindowPresets:v.showWindowPresets!==!1,showTiers:!!v.showTiers,showExport:!!v.showExport,extraActions:Array.isArray(v.extraActions)?v.extraActions:[],mobileBreakpointPx:Number.isFinite(Number(v.mobileBreakpointPx))&&Number(v.mobileBreakpointPx)>0?Number(v.mobileBreakpointPx):640};return{plots:n,series:f,markers:b,timeline:x,ui:F,formatTooltipFooter:typeof t.formatTooltipFooter=="function"?t.formatTooltipFooter:null}}function us(s,t){let e=Un(s),n=Ws(t,e.plots.length);return e.plots.some(i=>i.id===n.id)?{...e,plots:e.plots.map(i=>i.id===n.id?n:i)}:{...e,plots:[...e.plots,n]}}function hs(s,t){let e=Un(s),n=String(t);return{...e,plots:e.plots.filter(i=>i.id!==n),series:e.series.filter(i=>i.plotId!==n)}}function fs(s,t){let e=Un(s),n=new Map(e.plots.map(a=>[a.id,a])),i=e.plots[0]?.id??null,o=Yo(t,e.series.length,n,i);return e.series.some(a=>a.id===o.id)?{...e,series:e.series.map(a=>a.id===o.id?o:a)}:{...e,series:[...e.series,o]}}function ds(s,t){let e=Un(s),n=String(t);return{...e,series:e.series.filter(i=>i.id!==n)}}var Pc=1728e3;function Kl(s,t,e){let n=0,i=s;for(;n<i;){let o=n+(i-n>>1);e(o)<t?n=o+1:i=o}return n}function Tc(s,t,e){let n=s?.storage||(e==="int32"||s?.scaleNum!==void 0||s?.scale!==void 0&&s.scale!==1?"int32":e);return n==="int32"?new Int32Array(t):n==="float32"?new Float32Array(t):new Float64Array(t)}var ps=class{constructor(t=[{id:"ch0",scale:1}],e=4096,n=1728e3,i={}){let o=Array.isArray(t)&&t.length?t.map((a,f)=>typeof a=="string"?{id:a,scale:1}:{...a,id:String(a?.id||`ch${f}`),scale:a?.scale??1}):[{id:"ch0",scale:1}];this.channels=o,this.columns=o,this.nCh=o.length,this.cap=Math.max(16,e|0),this.maxCap=Math.max(this.cap,n|0),this._defaultStorage=i?.storage||"float64",this.tUs=new Float64Array(this.cap),this.seq=new Uint32Array(this.cap),this.energyNwh=new Float64Array(this.cap),this.chargeNah=new Float64Array(this.cap),this.cols=o.map(a=>Tc(a,this.cap,this._defaultStorage)),this._isIntCol=this.cols.map(a=>a instanceof Int32Array),this.head=0,this.n=0,this._byId=new Map(o.map((a,f)=>[a.id.toLowerCase(),f])),this._vbusIdx=this._findColumn(["vbus","v"],0),this._ibusIdx=this._findColumn(["ibus","i","curr"],1)}_findColumn(t,e){for(let n of t)if(this._byId.has(n))return this._byId.get(n);return e!==void 0?this.channels.findIndex(n=>n.axis===e):-1}columnIndex(t){let e=this._byId.get(String(t||"").toLowerCase());return e===void 0?-1:e}channelIndex(t){return this.columnIndex(t)}get vbusIdx(){return this._vbusIdx}get ibusIdx(){return this._ibusIdx}_ensureRoom(t=1){let e=this.n+t;if(e<=this.cap||this.cap>=this.maxCap)return;let n=this.cap;for(;n<e&&n<this.maxCap;)n=Math.min(this.maxCap,n*2);n>this.cap&&this.grow(n)}pushSample(t,e,n,i=0,o=0){this._ensureRoom(1);let a=(this.head+this.n)%this.cap;this.tUs[a]=t,this.seq[a]=e>>>0,this.energyNwh[a]=i,this.chargeNah[a]=o;for(let f=0;f<this.nCh;f++){let _=n&&n[f]!==void 0?n[f]:0;this.cols[f][a]=this._isIntCol[f]?_|0:Number(_)}this.n<this.cap?this.n++:this.head=(this.head+1)%this.cap}pushRow(t,e,n=null){if(Array.isArray(e)||ArrayBuffer.isView(e)){this.pushSample(t,n?.seq??0,e,n?.energyNwh??0,n?.chargeNah??0);return}let i=new Float64Array(this.nCh);if(e&&typeof e=="object")for(let o=0;o<this.nCh;o++){let a=this.channels[o],f=e[a.id];f!==void 0?i[o]=this._isIntCol[o]&&a.scale&&a.scale!==1?Math.round(f/a.scale):Number(f):i[o]=NaN}this.pushSample(t,n?.seq??0,i,n?.energyNwh??0,n?.chargeNah??0)}mergeSortedBatch(t){if(!Array.isArray(t)||t.length===0)return 0;if(this.n===0||t[0].tUs>this.timeAt(this.n-1)){this._ensureRoom(t.length);for(let x=0;x<t.length;x++){let v=t[x];this.pushSample(v.tUs,v.seq??0,v.values,v.energyNwh??0,v.chargeNah??0)}return t.length}let e=Math.min(this.maxCap,this.n+t.length),n=Math.max(this.cap,e),i=new Float64Array(n),o=new Uint32Array(n),a=new Float64Array(n),f=new Float64Array(n),_=this.cols.map(x=>new x.constructor(n)),b=0,g=0,d=0,k=0,C=-1/0,A=x=>{let v=this.at(x),F=this.tUs[v];if(!(F===C&&d>0)){i[d]=F,o[d]=this.seq[v],a[d]=this.energyNwh[v],f[d]=this.chargeNah[v];for(let M=0;M<this.nCh;M++)_[M][d]=this.cols[M][v];C=F,d++}},E=(x,v=!0)=>{let F=x.tUs;if(F===C&&d>0){let M=d-1;if(x.values)for(let B=0;B<this.nCh;B++){let W=x.values[B]??0;_[B][M]=this._isIntCol[B]?W|0:Number(W)}return}i[d]=F,o[d]=(x.seq??0)>>>0,a[d]=x.energyNwh??0,f[d]=x.chargeNah??0;for(let M=0;M<this.nCh;M++){let B=x.values&&x.values[M]!==void 0?x.values[M]:0;_[M][d]=this._isIntCol[M]?B|0:Number(B)}C=F,d++,v&&k++};for(;(b<this.n||g<t.length)&&d<n;){let x=b<this.n?this.timeAt(b):1/0,v=g<t.length?t[g].tUs:1/0;v<x?E(t[g++],!0):x<v?A(b++):(E(t[g++],!1),b++)}return this.cap=n,this.tUs=i,this.seq=o,this.energyNwh=a,this.chargeNah=f,this.cols=_,this.head=0,this.n=d,k}clear(){this.head=0,this.n=0}dropOldest(t){let e=Math.max(0,Math.min(this.n,t|0));return e?(this.head=(this.head+e)%this.cap,this.n-=e,e):0}bytesPerSample(){let t=0;for(let e of this.cols)t+=e.BYTES_PER_ELEMENT;return 28+t}byteSize(){return this.cap*this.bytesPerSample()}grow(t){if(t<=this.cap)return;let e=n=>{let i=new n.constructor(t);for(let o=0;o<this.n;o++)i[o]=n[this.at(o)];return i};this.tUs=e(this.tUs),this.seq=e(this.seq),this.energyNwh=e(this.energyNwh),this.chargeNah=e(this.chargeNah),this.cols=this.cols.map(e),this.head=0,this.cap=t}at(t){return(this.head+t)%this.cap}timeAt(t){return this.tUs[this.at(t)]}lowerBound(t){return Kl(this.n,t,e=>this.timeAt(e))}valueAt(t,e){if(t===-1){if(this._vbusIdx<0||this._ibusIdx<0)return NaN;let o=this.cols[this._vbusIdx][e]*(this.channels[this._vbusIdx].scale??1),a=this.cols[this._ibusIdx][e]*(this.channels[this._ibusIdx].scale??1);return o*a}let n=this.channels[t];if(!n)return 0;let i=n.scale??1;return i===1?this.cols[t][e]:this.cols[t][e]*i}latestPhysIdx(){return this.n>0?this.at(this.n-1):-1}};function Ne(s){let t=(s||[]).filter(n=>n&&n[1]>n[0]).map(n=>[n[0],n[1]]).sort((n,i)=>n[0]-i[0]),e=[];for(let n of t){let i=e[e.length-1];i&&n[0]<=i[1]?n[1]>i[1]&&(i[1]=n[1]):e.push(n)}return e}function on(s,t,e){let n=[],i=s;for(let o of e||[])if(!(o[1]<=i)&&(o[0]>=t||(o[0]>i&&n.push([i,Math.min(o[0],t)]),i=Math.max(i,o[1]),i>=t)))break;return i<t&&n.push([i,t]),n}function Xs(s,t,e){return s[0]<e&&s[1]>t}function Fc(s){let t=0;for(let e of s||[])t+=Math.max(0,e[1]-e[0]);return t}var gi={};Ec(gi,{chunkKey:()=>Gs,clearSerial:()=>ea,createIdbCache:()=>Ko,diskUsage:()=>na,enforceDiskBudget:()=>ta,getChunk:()=>Jl,idbAvailable:()=>Ys,listAll:()=>Ql,listSession:()=>Zl,putChunk:()=>ql,requestPersist:()=>ia,sessKey:()=>ms});function Go(s){return new Promise((t,e)=>{s.onsuccess=()=>t(s.result),s.onerror=()=>e(s.error)})}function jl(s){return new Promise((t,e)=>{s.oncomplete=()=>t(),s.onerror=()=>e(s.error),s.onabort=()=>e(s.error)})}function Ys(){try{return typeof indexedDB<"u"&&indexedDB!==null}catch{return!1}}function ms(s,t){return`${s}|${t}`}function Gs(s,t,e,n){return`${s}|${t}|${e}|${n}`}function Ko(s="tsgraph-cache",t=1){let e=null,n=!1;function i(){return e||(e=new Promise(A=>{if(!Ys()){A(null);return}let E;try{E=indexedDB.open(s,t)}catch{A(null);return}E.onupgradeneeded=()=>{let x=E.result;if(!x.objectStoreNames.contains("meta")){let v=x.createObjectStore("meta",{keyPath:"key"});v.createIndex("sess","sess"),v.createIndex("ts","ts")}x.objectStoreNames.contains("data")||x.createObjectStore("data",{keyPath:"key"})},E.onsuccess=()=>A(E.result),E.onerror=()=>A(null),E.onblocked=()=>A(null)}),e)}async function o(A,E,x){let v=await i();if(!v)return null;let F=Gs(A,E,x.tier,x.from),M={key:F,sess:ms(A,E),serial:A,namespace:A,session:E,tier:x.tier,from:x.from,to:x.to,n:x.n,bytes:x.bytes,ts:Date.now()},B={key:F};for(let W of["tier","ch","nCh","bucketUs","t0Us","n","t","energy","v","mean","min","max","count","from","to","bytes"])x[W]!==void 0&&(B[W]=x[W]);try{let W=v.transaction(["meta","data"],"readwrite");return W.objectStore("meta").put(M),W.objectStore("data").put(B),await jl(W),M}catch{return null}}async function a(A){let E=await i();if(!E)return null;try{let x=E.transaction("data","readonly");return await Go(x.objectStore("data").get(A))||null}catch{return null}}async function f(A,E){let x=await i();if(!x)return[];try{let v=x.transaction("meta","readonly");return await Go(v.objectStore("meta").index("sess").getAll(ms(A,E)))||[]}catch{return[]}}async function _(){let A=await i();if(!A)return[];try{let E=A.transaction("meta","readonly");return await Go(E.objectStore("meta").getAll())||[]}catch{return[]}}async function b(A){let E=await i();if(!(!E||!A.length))try{let x=E.transaction(["meta","data"],"readwrite");for(let v of A)x.objectStore("meta").delete(v),x.objectStore("data").delete(v);await jl(x)}catch{}}async function g(A){let E=await _(),x=0;for(let F of E)x+=F.bytes||0;if(x<=A)return x;E.sort((F,M)=>F.ts-M.ts);let v=[];for(let F of E){if(x<=A)break;v.push(F.key),x-=F.bytes||0}return await b(v),x}async function d(A){let E=await _();await b(E.filter(x=>!A||x.serial===A||x.namespace===A).map(x=>x.key))}async function k(){let A=await _(),E=0;for(let F of A)E+=F.bytes||0;let x=0,v=0;try{if(typeof navigator<"u"&&navigator.storage&&navigator.storage.estimate){let F=await navigator.storage.estimate();x=F.quota||0,v=F.usage||0}}catch{}return{bytes:E,chunks:A.length,quota:x,usage:v}}function C(){if(!n){n=!0;try{typeof navigator<"u"&&navigator.storage&&navigator.storage.persist&&navigator.storage.persist().catch(()=>{})}catch{}}}return{dbName:s,idbAvailable:Ys,sessKey:ms,chunkKey:Gs,putChunk:o,getChunk:a,listSession:f,listAll:_,enforceDiskBudget:g,clearSerial:d,clearNamespace:d,diskUsage:k,requestPersist:C}}var ni=Ko("tsgraph-cache",1),ql=ni.putChunk,Jl=ni.getChunk,Zl=ni.listSession,Ql=ni.listAll,ta=ni.enforceDiskBudget,ea=ni.clearSerial,na=ni.diskUsage,ia=ni.requestPersist;var sa=10*1024*1024,oa=32*1024*1024;function Ks(){try{if(typeof window<"u"&&typeof window.matchMedia=="function"&&window.matchMedia("(pointer: coarse)").matches||typeof navigator<"u"&&Number(navigator.maxTouchPoints)>0&&typeof window<"u"&&window.innerWidth>0&&window.innerWidth<=900)return!0}catch{}return!1}function ra(s=Ks()){return s?sa:oa}var jo=class{constructor({limitBytes:t,saveToDisk:e=!1,diskLimitBytes:n=256*1024*1024,idb:i=gi}={}){this.limitBytes=Number.isFinite(Number(t))&&Number(t)>0?Number(t):ra(),this.saveToDisk=!!e,this.diskLimitBytes=Number.isFinite(Number(n))&&Number(n)>0?Number(n):256*1024*1024,this.idb=i||gi,this.used=0,this._stores=new Set,this._tick=0}register(t){this._stores.add(t)}unregister(t){for(let e of t.chunks.values())for(let n of e)this.used-=n.bytes||0;this._stores.delete(t),this.used<0&&(this.used=0)}touch(t){t.lastUsed=++this._tick}added(t){this.used+=t.bytes||0,this.touch(t),this.enforce()}enforce(t=this._tick){if(this.used<=this.limitBytes)return;let e=[];for(let n of this._stores)for(let i of n.chunks.values())for(let o of i)e.push([n,o]);e.sort((n,i)=>(n[1].lastUsed||0)-(i[1].lastUsed||0));for(let[n,i]of e){if(this.used<=this.limitBytes)break;(i.lastUsed||0)>=t||n.evict(i,this.saveToDisk)}}},gs=class{constructor({serial:t="",namespace:e="",session:n="",t0Us:i=0,budget:o=null,idb:a=null}={}){this.serial=String(e||t||""),this.namespace=this.serial,this.session=String(n||""),this.t0Us=i,this.budget=o,this.idb=a||o?.idb||gi,this.chunks=new Map,this.onDisk=new Map,this.absent=new Map,this.loading=new Set,this.diskListed=!1,o?.register(this)}dispose(){this.budget?.unregister(this),this.chunks.clear()}_list(t,e){let n=t.get(e);return n||(n=[],t.set(e,n)),n}add(t){let e=this._list(this.chunks,t.tier),n=0;for(;n<e.length&&e[n].from<t.from;)n++;n<e.length&&e[n].from===t.from&&e[n].to===t.to&&(this.budget&&(this.budget.used=Math.max(0,this.budget.used-(e[n].bytes||0))),e.splice(n,1)),e.splice(n,0,t),this.budget?.added(t)}markAbsent(t,e,n){this._list(this.absent,t).push([e,n])}evict(t,e){let n=this.chunks.get(t.tier),i=n?n.indexOf(t):-1;i<0||(n.splice(i,1),this.budget&&(this.budget.used=Math.max(0,this.budget.used-(t.bytes||0))),e&&t.n>0&&this.toDisk(t))}toDisk(t){let e=this._list(this.onDisk,t.tier),i={key:this.idb.chunkKey(this.serial,this.session,t.tier,t.from),tier:t.tier,from:t.from,to:t.to,pending:!0};e.push(i),this.idb.putChunk(this.serial,this.session,t).then(o=>{if(i.pending=!1,o)this.budget&&this.idb.enforceDiskBudget(this.budget.diskLimitBytes);else{let a=e.indexOf(i);a>=0&&e.splice(a,1)}})}async listDisk(){if(this.diskListed)return;this.diskListed=!0;let t=await this.idb.listSession(this.serial,this.session);for(let e of t)this._list(this.onDisk,e.tier).push({key:e.key,tier:e.tier,from:e.from,to:e.to,pending:!1})}covered(t){let e=[];for(let n of this.chunks.get(t)||[])e.push([n.from,n.to]);for(let n of this.onDisk.get(t)||[])e.push([n.from,n.to]);for(let n of this.absent.get(t)||[])e.push(n);return Ne(e)}query(t,e,n){let i=[];for(let o of this.chunks.get(t)||[])o.n>0&&Xs([o.from,o.to],e,n)&&(this.budget?.touch(o),i.push(o));return i}diskWanted(t,e,n){let i=this.chunks.get(t)||[],o=[];for(let a of this.onDisk.get(t)||[])a.pending||!Xs([a.from,a.to],e,n)||i.some(f=>f.from===a.from&&f.to===a.to)||this.loading.has(a.key)||o.push(a);return o}async loadFromDisk(t){this.loading.add(t.key);try{let e=await this.idb.getChunk(t.key);if(e)return e.from=t.from,e.to=t.to,this.add(e),!0;let n=this.onDisk.get(t.tier)||[],i=n.indexOf(t);return i>=0&&n.splice(i,1),!1}finally{this.loading.delete(t.key)}}ramBytes(){let t=0;for(let e of this.chunks.values())for(let n of e)t+=n.bytes||0;return t}};var an=["raw","t100ms","t1s","t10s","t1m"],kn=Object.freeze({raw:0,t100ms:1e5,t1s:1e6,t10s:1e7,t1m:6e7}),rn=Object.freeze({raw:1,t100ms:2,t1s:4,t10s:8,t1m:16}),Lc=rn.raw|rn.t100ms,la=rn.t1s|rn.t10s|rn.t1m,bs=64;function js(s){let t=an.indexOf(s);return t>=0?t:0}function qo(s,t=!0){let e=typeof s=="number"&&Number.isFinite(s)&&s>0?s&31:rn.raw;if(t)return e;let n=e&la;return n>0?n:e}function xs(s,t,e=null,n=2,i=null){let o=Math.max(16,t|0);if(i&&typeof i=="object"){let d=Number(i.targetPts),k=Number.isFinite(d)&&d>0?Math.max(600,Math.round(d*3.1)):800;o>k&&(o=k)}let a=Number.isFinite(Number(n))&&Number(n)>0?Number(n):2,f=Math.max(0,Number(s)||0),_=f/o,b=null;if(typeof e=="number"){let d=Number.isFinite(e)&&e>0?e&31:rn.raw;if(d===rn.raw)return"raw";b=aa(d)}else Array.isArray(e)&&(b=e);let g=null;for(let d of an){if(b&&b.indexOf(d)<0)continue;kn[d]<=_*a&&(g=d)}if(!g){for(let d of an)if(!b||b.indexOf(d)>=0){g=d;break}}if(g=g||"raw",g==="raw"&&i&&typeof i=="object"){let d=Number(i.sps)||0;if(d>0&&f>0){let k=Number(i.targetPts)||260,C=Math.max(600,Math.round(k*6));if(f*1e-6*d>C)for(let E=1;E<an.length;E++){let x=an[E];if(b&&b.indexOf(x)<0)continue;let v=kn[x];if(v>0&&f/v>=4)return x}}}return g}function qs(s,t,e,n){return!s||n&&s.tier!==n?!1:s.from===0&&s.to===0?!0:e>t?s.from<e&&s.to>t:!1}function Jo(s,t,e,n=90){let i=typeof t=="number"&&Number.isFinite(t)&&t>0?t&31:rn.raw,o=js(e),a=Math.max(1,Number(s)||0),f=null;for(let _=o+1;_<an.length;_++){let b=an[_];if(!(i&1<<_))continue;let g=kn[b];if(!g)continue;f=b;let d=a/g;if(d>=4&&d<=n)return b;if(d<4)return f}return f}function Rc(s,t,e,n,i){let o=on(s,t,e);if(!o.length)return null;let a=o[o.length-1],f=Math.max(1,n)*Math.max(1,i);return{from:Math.max(a[0],a[1]-f),to:a[1],missing:o}}function Bc(s,t){return s==="raw"?1e6/(t>0?t:50):s==="pd"?2e4:kn[s]||1e5}function aa(s){let t=[];for(let e=0;e<an.length;e++)s&1<<e&&t.push(an[e]);return t}function $n(s,t,e){let n=0,i=t;for(;n<i;){let o=n+i>>1;s[o]<e?n=o+1:i=o}return n}function bi(s){if(!s)return 0;let t=(s.t?s.t.byteLength:0)+(s.energy?s.energy.byteLength:0)+64;for(let e of["v","mean","min","max"])if(s[e])for(let n of s[e])n&&(t+=n.byteLength);return s.count&&(t+=s.count.byteLength),t}function Dc(s,t,e,n,i=255){let o=Math.max(0,Math.min(e,s.n-t)),a=s.nCh,f=new Float64Array(o),_=i&bs?new Float64Array(o):null,b=[];for(let d=0;d<a;d++)b.push(i&1<<d?new Float32Array(o):null);for(let d=0;d<o;d++){let k=s.at(t+d);f[d]=s.tUs[k];for(let C=0;C<a;C++)b[C]&&(b[C][d]=s.valueAt(C,k));_&&(_[d]=s.energyNwh[k])}let g={tier:"raw",ch:i,nCh:a,bucketUs:0,t0Us:n,n:o,t:f,v:b,energy:_,from:o?f[0]:0,to:o?f[o-1]+1:0};return g.bytes=bi(g),g}function Js(s,t,{from:e,to:n,t0Us:i=0,tier:o="raw",bucketUs:a=0}={}){let f=Array.isArray(s)?s.length:0,_=Math.max(1,t?.length||(f?s[0].values.length:2)),b=new Float64Array(f),g=new Float64Array(f),d=Array.from({length:_},()=>new Float32Array(f));for(let x=0;x<f;x++){let v=s[x];b[x]=v.tUs,g[x]=v.energyNwh||0;for(let F=0;F<_;F++){let M=t?.[F]?.scale??1;d[F][x]=(v.values?.[F]??0)*M}}let k=(1<<Math.min(30,_))-1|bs,C=e!==void 0?e:f?b[0]:0,A=n!==void 0?n:f?b[f-1]+1:C,E={tier:o,ch:k,nCh:_,bucketUs:a,t0Us:i,n:f,t:b,v:d,energy:g,from:C,to:A};return E.bytes=bi(E),E}function ws(s,t,{from:e,to:n,t0Us:i}={}){if(!s||typeof s!="object")return null;let o=String(s.tier||"t1s"),a=Number(s.bucketUs??kn[o]??1e6)||1e6,f=Math.max(1,Number(s.foldStride??1)||1),_=Number(s.effectiveBucketUs??a*f)||a,b=s.n??(s.t?s.t.length:0),g=Math.max(1,s.nCh||t?.length||s.mean?.length||2),d=s.t instanceof Float64Array?s.t:Float64Array.from(s.t||[]),k=s.count instanceof Uint16Array?s.count:Uint16Array.from(s.count||[]),C=s.scaled!==!1,A=H=>{let O=new Array(g).fill(null);if(!Array.isArray(H))return O;for(let K=0;K<g;K++){let Z=H[K];if(Z)if(C)O[K]=Z instanceof Float32Array?Z:Float32Array.from(Z);else{let q=t?.[K]?.scale??1e-6,lt=new Float32Array(b);for(let z=0;z<b;z++)lt[z]=(Z[z]??0)*q;O[K]=lt}}return O},E=A(s.mean),x=A(s.min),v=A(s.max),F=e!==void 0?e:s.tStartUs>0?s.tStartUs:b?d[0]:0,M=n!==void 0?n:s.tEndUs>F?s.tEndUs:b?d[b-1]+Math.max(1,_):F,B=i!==void 0?i:s.t0Us||F,W={tier:o,ch:s.chMask??(1<<Math.min(30,g))-1,nCh:g,bucketUs:_,rawBucketUs:a,foldStride:f,t0Us:B,tStartUs:F,tEndUs:M,from:F,to:M,n:b,t:d,mean:E,min:x,max:v,count:k};return W.bytes=bi(W),W}function Zo(s,t,e,n=0){let i=s?.length||0,o=kn[e];if(!i||!o)return null;let a=Array.isArray(t)?t.length:0;if(!a)return null;let f=n||s[0],_=0,b=NaN;for(let q=0;q<i;q++){let lt=Math.floor((s[q]-f)/o);lt!==b&&(_++,b=lt)}if(!_)return null;let g=new Float64Array(_),d=new Uint16Array(_),k=Array.from({length:a},()=>new Float32Array(_)),C=Array.from({length:a},()=>new Float32Array(_)),A=Array.from({length:a},()=>new Float32Array(_)),E=new Float64Array(a),x=new Int32Array(a),v=new Float64Array(a),F=new Float64Array(a),M=-1,B=NaN,W=0,H=()=>{if(!(M<0)){d[M]=Math.min(65535,W);for(let q=0;q<a;q++)x[q]>0?(k[q][M]=E[q]/x[q],C[q][M]=v[q],A[q][M]=F[q]):(k[q][M]=NaN,C[q][M]=NaN,A[q][M]=NaN)}};for(let q=0;q<i;q++){let lt=Math.floor((s[q]-f)/o);if(lt!==B){H(),M++,B=lt,W=0,g[M]=f+lt*o;for(let z=0;z<a;z++)E[z]=0,x[z]=0,v[z]=1/0,F[z]=-1/0}W++;for(let z=0;z<a;z++){let _t=t[z][q];Number.isFinite(_t)&&(E[z]+=_t,x[z]++,_t<v[z]&&(v[z]=_t),_t>F[z]&&(F[z]=_t))}}H();let O=s[0],K=Math.max(s[i-1]+1,g[_-1]+o),Z={tier:e,ch:(1<<Math.min(30,a))-1,nCh:a,bucketUs:o,rawBucketUs:o,foldStride:1,t0Us:f,tStartUs:O,tEndUs:K,from:O,to:K,n:_,t:g,mean:k,min:C,max:A,count:d};return Z.bytes=bi(Z),Z}var ua="loading",ha="refining",xi="nodata";function Zs(s){let{a:t,b:e}=s,n=[],i=s.minUs||0,o=(M,B,W)=>{let H=Math.max(M,t),O=Math.min(B,e);O-H>i&&n.push({from:H,to:O,kind:W})},a=s.ringStart===void 0?1/0:s.ringStart,f=s.t0Us||0,_=s.tEndUs&&s.tEndUs>f?s.tEndUs:1/0;f>t&&o(t,Math.min(f,a),xi),Number.isFinite(_)&&_<e&&o(Math.max(t,_),e,xi);let b=Math.min(e,_),g=[[Math.max(t,f),Math.min(b,a)]];for(let M of s.ringHoles||[])g.push([Math.max(t,f,M[0]),Math.min(b,M[1])]);let d=s.chunks||[],k=s.fallbackChunks||[],C=Ne(d.map(M=>[M.from,M.to])),A=Ne(s.absent||[]),E=Ne([...C,...A]),x=s.gapUs||2e6,v=(M,B,W,H)=>{if(!M||!M.n||W<=B)return!1;if(H)return!0;let O=(M.bucketUs||0)*.5;for(let K=0;K<M.n;K++){let Z=M.t[K]+O;if(Z>=B&&Z<=W)return!0;if(Z>W)break}return!1};for(let[M,B]of g){if(B<=M)continue;if(!s.logged){o(M,B,xi);continue}for(let H of A)o(Math.max(H[0],M),Math.min(H[1],B),xi);let W=[];for(let[H,O]of on(M,B,E)){let K=H<=t&&O>=e,Z=[];for(let q of k){if(!q||!q.n)continue;let lt=Math.max(H,q.from),z=Math.min(O,q.to);z>lt&&v(q,lt,z,K)&&(Z.push([lt,z]),W.push([lt,z]))}for(let q of on(H,O,Ne(Z)))o(q[0],q[1],ua)}for(let H of C){let O=Math.max(H[0],M),K=Math.min(H[1],B);if(K>O){let Z=Math.max(x,...d.map(q=>q?.bucketUs?Math.max(2e6,3*q.bucketUs):0));ca(d,O,K,Z,(q,lt)=>o(q,lt,xi))}}if(W.length){let H=Math.max(x,...k.map(O=>O?.bucketUs?Math.max(2e6,3*O.bucketUs):0));for(let O of Ne(W))ca(k,O[0],O[1],H,(K,Z)=>o(K,Z,xi))}}if(s.logged&&Array.isArray(s.refiningSpans)&&s.refiningSpans.length){let M=Ne(n.map(H=>[H.from,H.to])),B=Ne(C),W=Ne([...M,...B]);for(let[H,O]of Ne(s.refiningSpans)){let K=Math.max(t,f,H),Z=Math.min(b,O);if(!(Z<=K))for(let q of on(K,Z,W))o(q[0],q[1],ha)}}n.sort((M,B)=>M.from-B.from);let F=[];for(let M of n){let B=F[F.length-1];B&&B.kind===M.kind&&M.from<=B.to?M.to>B.to&&(B.to=M.to):F.push({...M})}return F}function ca(s,t,e,n,i){let o=t;for(let a of s){if(a.to<=t||a.from>=e||!a.n)continue;let f=a.bucketUs||0;for(let _=0;_<a.n;_++){let b=a.t[_];if(b<t)continue;if(b>=e)break;b-o>n&&i(o,b);let g=b+f;g>o&&(o=g)}}e-o>n&&i(o,e)}function $c(s,t,e){return s==="raw"||!t?Math.max(2e6,20*(1e6/(e>0?e:50))):Math.max(2e6,3*t)}var In=-1,cn=-2,Yi=5;function Oc(s,t,e){return s<t?t:s>e?e:s}function Qo(s,t,{maxGapSec:e=Yi,initialValue:n=0,scale:i=1/3600,anchorValue:o=null,anchorIdx:a=-1}={}){let f=Math.min(s?.length||0,t?.length||0),_=new Float64Array(f),b=Number.isFinite(n)?n:0,g=NaN,d=NaN,k=-1;for(let A=0;A<f;A++){let E=s[A],x=t[A];if(E==null||x===null||x===void 0||!Number.isFinite(E)||!Number.isFinite(x)){_[A]=NaN,g=NaN,d=NaN;continue}if(Number.isFinite(g)&&Number.isFinite(d)){let v=E-g;v>0&&v<=e&&(b+=.5*(d+x)*v*i)}_[A]=b,g=E,d=x,k=A}let C=a>=0&&a<f&&Number.isFinite(_[a])?a:k;if(o!=null&&Number.isFinite(o)&&C>=0){let A=o-_[C];if(A!==0)for(let E=0;E<f;E++)Number.isFinite(_[E])&&(_[E]+=A)}return _}function tr(s,t,{maxGapSec:e=Yi,initialWh:n=0,anchorWh:i=null,anchorIdx:o=-1}={}){return Qo(s,t,{maxGapSec:e,initialValue:n,scale:1/3600,anchorValue:i,anchorIdx:o})}function fa(s,t,e,n,i,o={}){let a=s?.length||0,f=new Float64Array(a),_=new Float64Array(a),b=new Float64Array(a),g=1/0,d=-1/0,k=o.ysMap||new Map,C=o.yMinMap||new Map,A=o.yMaxMap||new Map,E={tSec:0,get(x){let v=typeof x=="number"?k.get(x):t.get(x);return v?v[E._i]:NaN},getMin(x){let v=typeof x=="number"?C.get(x):e.get(x);return v?v[E._i]:E.get(x)},getMax(x){let v=typeof x=="number"?A.get(x):n.get(x);return v?v[E._i]:E.get(x)},_i:0};for(let x=0;x<a;x++){E._i=x,E.tSec=s[x];let v=Number(i.derive(E,x,o));if(!Number.isFinite(v)){f[x]=NaN,_[x]=NaN,b[x]=NaN;continue}f[x]=v;let F=v,M=v;if(typeof i.deriveBounds=="function"){let B=i.deriveBounds(E,x,v,o);Array.isArray(B)&&B.length===2&&(Number.isFinite(B[0])&&(F=Math.min(v,B[0])),Number.isFinite(B[1])&&(M=Math.max(v,B[1])))}_[x]=F,b[x]=M,F<g&&(g=F),M>d&&(d=M)}return{y:f,yMin:_,yMax:b,lo:g,hi:d}}function da(s,t,e=Yi){if(!s||s.n<2||t<=0||t>5e4)return 0;let n=Math.min(t,s.n-1),i=0,o=s.timeAt(0),a=s.valueAt(In,s.at(0));for(let f=1;f<=n;f++){let _=s.at(f),b=s.tUs[_],g=s.valueAt(In,_);if(Number.isFinite(a)&&Number.isFinite(g)){let d=(b-o)*1e-6;d>0&&d<=e&&(i+=.5*(a+g)*(d/3600))}o=b,a=g}return i}function Wc(s,t){if(Array.isArray(s.channels))return s.channels;let e=Array.isArray(s.seriesSpecs)?s.seriesSpecs:[];if(!e.length)return[0,1];let n=new Set,i=!1;for(let o of e)Number.isInteger(o.colIdx)&&o.colIdx>=0?n.add(o.colIdx):Number.isInteger(o.chIdx)&&n.add(o.chIdx),typeof o.derive=="function"&&(i=!0);if(i)for(let o=0;o<t;o++)n.add(o);return[...n]}function pa(s,t,e,n){let i=Array.isArray(t.seriesSpecs)?t.seriesSpecs:null,o=new Map,a=new Map,f=new Map,_=new Map,b=new Map;if(s.ysById=o,s.yMinById=a,s.yMaxById=f,s.loById=_,s.hiById=b,!i||!i.length)return s;for(let d of i){if(d.derive||d.integrateFrom)continue;let k=Number.isInteger(d.colIdx)?d.colIdx:d.chIdx;k!=null&&s.ysMap.has(k)&&(o.set(d.id,s.ysMap.get(k)),s.yMinMap.has(k)&&a.set(d.id,s.yMinMap.get(k)),s.yMaxMap.has(k)&&f.set(d.id,s.yMaxMap.get(k)),_.set(d.id,s.loMap.get(k)),b.set(d.id,s.hiMap.get(k)))}let g={ysMap:s.ysMap,yMinMap:s.yMinMap,yMaxMap:s.yMaxMap,t0Us:t.t0Us};for(let d of i){if(typeof d.derive!="function")continue;let k=fa(s.xs,o,a,f,d,g);o.set(d.id,k.y),a.set(d.id,k.yMin),f.set(d.id,k.yMax),_.set(d.id,k.lo),b.set(d.id,k.hi),Number.isInteger(d.chIdx)&&(s.ysMap.set(d.chIdx,k.y),s.yMinMap.set(d.chIdx,k.yMin),s.yMaxMap.set(d.chIdx,k.yMax),s.loMap.set(d.chIdx,k.lo),s.hiMap.set(d.chIdx,k.hi))}for(let d of i){if(!d.integrateFrom)continue;if(d.chIdx===cn&&s.ysMap.has(cn)){o.set(d.id,s.ysMap.get(cn)),_.set(d.id,s.loMap.get(cn)),b.set(d.id,s.hiMap.get(cn));continue}let k=o.get(d.integrateFrom);if(!k)continue;let C=e*1e-6,A=d.anchorKey&&t.anchors&&Number.isFinite(t.anchors[d.anchorKey])?t.anchors[d.anchorKey]:null,E=Qo(s.xs,k,{maxGapSec:Math.max(d.maxGapSec||Yi,n*1.5,C*1.5),scale:d.integrateScale??1/3600,anchorValue:A}),x=1/0,v=-1/0;for(let F=0;F<E.length;F++){let M=E[F];M<x&&(x=M),M>v&&(v=M)}o.set(d.id,E),_.set(d.id,x),b.set(d.id,v),Number.isInteger(d.chIdx)&&(s.ysMap.set(d.chIdx,E),s.loMap.set(d.chIdx,x),s.hiMap.set(d.chIdx,v))}return s}function er(s){let{a:t,b:e,t0Us:n}=s,i=s.chunks||[],o=s.fallbackChunks||[],a=s.ring&&s.ring.n?s.ring:null,f=s.nCh??a?.nCh??(i[0]?.nCh||o[0]?.nCh||6),_=Wc(s,f),b=s.vbusIdx??a?.vbusIdx??0,g=s.ibusIdx??a?.ibusIdx??1,d=a?a.timeAt(0):1/0,k=a?a.timeAt(a.n-1)+1:-1/0,C=[];for(let T of i)T&&T.n>0&&T.tier==="raw"&&C.push([T.from,T.to]);let A=!!(s.liveIsThrottled&&C.length>0),E=A?Ne(C):[],x=[],v=0;if(a){let T=A?on(t,e+1,E):[[t,e+1]];for(let[mt,Q]of T){let wt=a.lowerBound(mt),at=a.lowerBound(Q);at>wt&&(x.push([wt,at]),v+=at-wt)}}let F=x.length?x[0][0]:a?a.lowerBound(t):0,M=x.length?x[x.length-1][1]:F,B;if(A)B=[[t,e+1]];else{B=[[t,Math.min(e+1,d)]];for(let T of s.holes||[]){let mt=Math.max(t,T[0]+1),Q=Math.min(e+1,T[1]);Q>mt&&B.push([mt,Q])}}let W=[],H=[],O=(T,mt,Q,wt=!1)=>{if(!T||!T.n)return;let at=T.bucketUs||0,Mt=T.tier!=="raw"?at*.5:0;for(let[Pt,Yt]of mt){if(Yt<=Pt)continue;if(wt&&Mt>0&&!(Pt<=t&&Yt>=e)){let de=$n(T.t,T.n,Pt-Mt),Se=$n(T.t,T.n,Yt-Mt);for(;de<Se&&T.t[de]+Mt<Pt;)de++;for(;Se>de&&T.t[Se-1]+Mt>=Yt;)Se--;Se>de&&(Q.push({c:T,i0:de,i1:Se}),v+=Se-de);continue}let ae=$n(T.t,T.n,Pt);ae>0&&(Pt<=t||at>0&&T.t[ae-1]+at>Pt)&&(ae-=1);let Tt=$n(T.t,T.n,Yt);Tt<T.n&&Yt>=e&&(Tt-ae<2||at>0)&&(Tt+=1),Tt>ae&&(Q.push({c:T,i0:ae,i1:Tt}),v+=Tt-ae)}};for(let T of i)if(!(!T||!T.n)){O(T,B,W,!1);for(let[mt,Q]of B){let wt=Math.max(mt,T.from??T.t[0]),at=Math.min(Q,T.to??T.t[T.n-1]+Math.max(1,T.bucketUs||0));at>wt&&H.push([wt,at])}}if(o.length){let T=[...H];if(a){let Q=on(Math.max(t,d),Math.min(e+1,k),Ne(s.holes||[]));for(let wt of Q)T.push(wt)}let mt=Ne(T);for(let Q of o){if(!Q||!Q.n)continue;let wt=Math.max(t,Q.from??Q.t[0]),at=Math.min(e+1,Q.to??Q.t[Q.n-1]+Math.max(1,Q.bucketUs||0));if(at<=wt)continue;let Mt=on(wt,at,mt);if(!Mt.length)continue;let Pt=W.length;O(Q,Mt,W,!0),W.length>Pt&&(mt=Ne([...mt,...Mt]))}}let K=Oc(Math.floor(s.plotPx||600),64,4e3),Z=new Set(_),q=Z.has(cn),lt=Number.isFinite(s.energyMaxGapSec)&&s.energyMaxGapSec>0?s.energyMaxGapSec:Yi;if(v<=K*1.5)return zc(s,W,a,x,F,M,v,_,f,b,g,q,lt);let z=Math.max(1,Math.floor((e-t)/K)),_t=Math.floor((t-n)/z),ie=Math.floor((e-n)/z),vt=Math.max(1,ie-_t+1),fe=new Float64Array(vt);for(let T=0;T<vt;T++)fe[T]=((_t+T)*z+z/2)*1e-6;let it=new Float64Array(vt),St=[];for(let T of Z)T!==cn&&St.push(T);q&&!Z.has(In)&&St.push(In);let Ue=new Map,bn=new Map,be=new Map;for(let T of St)Ue.set(T,new Float64Array(vt)),bn.set(T,new Float64Array(vt).fill(1/0)),be.set(T,new Float64Array(vt).fill(-1/0));let Xe=T=>Math.floor((T-n)/z)-_t,ue=-1,se=0,ge=-1,Jt=0,Ie=Number.isFinite(s.anchorEnergyNwh)&&s.anchorEnergyNwh!==0,De=0,he=(T,mt,Q,wt)=>{let at=bn.get(T),Mt=be.get(T);Q<at[mt]&&(at[mt]=Q),wt>Mt[mt]&&(Mt[mt]=wt)};for(let{c:T,i0:mt,i1:Q}of W){let wt=T.tier!=="raw",at=wt?T.mean:T.v,Mt=wt?T.min:null,Pt=wt?T.max:null,Yt=q?T.energy:null,ae=wt&&T.bucketUs||0;ae>De&&(De=ae);for(let Tt=mt;Tt<Q;Tt++){let de=T.t[Tt],Se,Ze;if(ae>z)Se=Math.max(0,Xe(de)),Ze=Math.min(vt-1,Xe(de+ae-1));else{let Ye=Xe(de+ae*.5);Se=Ye,Ze=Ye}if(Ze<0||Se>=vt||Ze<Se)continue;Se<0&&(Se=0),Ze>=vt&&(Ze=vt-1);let ce=Ze-Se+1,wi=(wt&&T.count?.[Tt]||1)/ce;for(let Ye=Se;Ye<=Ze;Ye++){it[Ye]+=wi;for(let Pn=0;Pn<St.length;Pn++){let Ct=St[Pn],Ki=Ue.get(Ct);if(Ct===In){if(at?.[b]&&at?.[g]){let On=at[b][Tt],ji=at[g][Tt],Tn=On*ji;if(Ki[Ye]+=Tn*wi,Mt?.[b]&&Pt?.[b]&&Mt?.[g]&&Pt?.[g]){let qi=Mt[b][Tt],_s=Pt[b][Tt],Fn=Mt[g][Tt],Ln=Pt[g][Tt],si=qi*Fn,Ji=qi*Ln,oe=_s*Fn,Sn=_s*Ln;he(Ct,Ye,Math.min(Tn,si,Ji,oe,Sn),Math.max(Tn,si,Ji,oe,Sn))}else he(Ct,Ye,Tn,Tn)}}else if(at?.[Ct]){let On=at[Ct][Tt];if(Number.isFinite(On)){Ki[Ye]+=On*wi;let ji=Mt?.[Ct]&&Number.isFinite(Mt[Ct][Tt])?Mt[Ct][Tt]:On,Tn=Pt?.[Ct]&&Number.isFinite(Pt[Ct][Tt])?Pt[Ct][Tt]:On;he(Ct,Ye,ji,Tn)}}}if(Yt){let Pn=Yt[Tt];Number.isFinite(Pn)&&Pn!==0&&(Ie=!0,Ye>=ue&&(ue=Ye,se=Pn))}}}}if(a)for(let[T,mt]of x)for(let Q=T;Q<mt;Q++){let wt=a.at(Q),at=Xe(a.tUs[wt]);if(!(at<0||at>=vt)){it[at]+=1;for(let Mt=0;Mt<St.length;Mt++){let Pt=St[Mt],Yt=a.valueAt(Pt,wt);Number.isFinite(Yt)&&(Ue.get(Pt)[at]+=Yt,he(Pt,at,Yt,Yt))}if(q){let Mt=a.energyNwh[wt];at>=ge&&(ge=at,Jt=Number.isFinite(Mt)?Mt:0),Number.isFinite(Mt)&&Mt!==0&&(Ie=!0,at>=ue&&(ue=at,se=Mt))}}}for(let T of s.breaks||[]){if(T.kind==="refining")continue;let mt=Math.ceil((T.from-n)/z)-_t,Q=Math.floor((T.to-n)/z)-_t-1;for(let wt=Math.max(0,mt);wt<=Math.min(vt-1,Q);wt++)it[wt]=0}let kt=new Array(f).fill(null),j=new Array(f).fill(1/0),Lt=new Array(f).fill(-1/0),ut=new Map,Et=new Map,Xt=new Map,ot=new Map,Rt=new Map,Qt=null;for(let T of St){let mt=Ue.get(T),Q=bn.get(T),wt=be.get(T),at=new Float64Array(vt),Mt=new Float64Array(vt),Pt=new Float64Array(vt),Yt=1/0,ae=-1/0;for(let Tt=0;Tt<vt;Tt++)if(it[Tt]>0){let de=mt[Tt]/it[Tt],Se=Number.isFinite(Q[Tt])?Math.min(de,Q[Tt]):de,Ze=Number.isFinite(wt[Tt])?Math.max(de,wt[Tt]):de;at[Tt]=de,Mt[Tt]=Se,Pt[Tt]=Ze,Se<Yt&&(Yt=Se),Ze>ae&&(ae=Ze)}else at[Tt]=NaN,Mt[Tt]=NaN,Pt[Tt]=NaN;T===In&&(Qt=at),Z.has(T)&&(ut.set(T,at),Et.set(T,Mt),Xt.set(T,Pt),ot.set(T,Yt),Rt.set(T,ae),T>=0&&T<f&&(kt[T]=at,j[T]=Yt,Lt[T]=ae))}let te=z*1e-6;if(q&&Qt){let T=De*1e-6,mt=!!(a&&M===a.n&&a.n>0),Q=null,wt=-1;ge>=0&&Jt!==0&&it[ge]>0?(Q=Jt*1e-9,wt=ge):Ie&&mt&&Number.isFinite(s.anchorEnergyNwh)?(Q=s.anchorEnergyNwh*1e-9,wt=ge>=0&&it[ge]>0?ge:-1):ue>=0&&it[ue]>0&&(Q=se*1e-9,wt=ue);let at=Q===null&&a&&F>0&&!W.length?da(a,F,lt):0,Mt=tr(fe,Qt,{maxGapSec:Math.max(lt,te*1.5,T*1.5),initialWh:at,anchorWh:Q,anchorIdx:wt}),Pt=1/0,Yt=-1/0;for(let ae=0;ae<vt;ae++){let Tt=Mt[ae];Tt<Pt&&(Pt=Tt),Tt>Yt&&(Yt=Tt)}ut.set(cn,Mt),ot.set(cn,Pt),Rt.set(cn,Yt)}return pa({xs:fe,ys:kt,lo:j,hi:Lt,ysMap:ut,yMinMap:Et,yMaxMap:Xt,loMap:ot,hiMap:Rt,bucketed:!0,points:v},s,De,te)}function zc(s,t,e,n,i,o,a,f,_,b,g,d,k){let{t0Us:C}=s,A=new Set(f),E=[];for(let j of A)j!==cn&&E.push(j);let x=(s.breaks||[]).filter(j=>j.kind!=="refining"),v=a+t.length+n.length+2+x.length,F=new Float64Array(v),M=new Map,B=new Map,W=new Map;for(let j of E)M.set(j,new Float64Array(v)),B.set(j,new Float64Array(v)),W.set(j,new Float64Array(v));let H=d?new Float64Array(v):null,O=0,K=-1/0,Z=0,q=!1,lt=1/0,z=0,_t=0,ie=0;if(a>1){let j=1/0,Lt=-1/0,ut=0,Et=1/0,Xt=-1/0;for(let te of t){let T=te.c.tier!=="raw"?(te.c.bucketUs||0)*.5:0;te.c.tier!=="raw"&&(te.c.bucketUs||0)>ie&&(ie=te.c.bucketUs||0);let mt=te.c.t[te.i0]+T,Q=te.c.t[te.i1-1]+T;j=Math.min(j,mt),Lt=Math.max(Lt,Q),Et=Math.min(Et,mt),Xt=Math.max(Xt,Q),ut+=te.i1-te.i0}ut>1&&Xt>Et&&(_t=(Xt-Et)/(ut-1)*5);let ot=0,Rt=1/0,Qt=-1/0;for(let[te,T]of n){let mt=e.timeAt(te),Q=e.timeAt(T-1);j=Math.min(j,mt),Lt=Math.max(Lt,Q),Rt=Math.min(Rt,mt),Qt=Math.max(Qt,Q),ot+=T-te}ot>1&&Qt>Rt&&(z=(Qt-Rt)/(ot-1)*5),lt=Math.max(1,(Lt-j)/(a-1)*5)}else for(let j of t)j.c.tier!=="raw"&&(j.c.bucketUs||0)>ie&&(ie=j.c.bucketUs||0);let vt=(j,Lt)=>{for(let ut of x)if(ut.from<Lt&&ut.to>j)return!0;return!1},fe=-1,it=0,St=-1,Ce=0,Ue=Number.isFinite(s.anchorEnergyNwh)&&s.anchorEnergyNwh!==0,bn=(j,Lt,ut,Et,Xt,ot,Rt)=>{let Qt=!q&&Rt?Math.max(_t,z):0,te=Math.max(lt,Z*2.5,Lt*2.5,Qt);if(O>0&&(j-K>te||vt(K,j))){F[O]=((K+j)/2-C)*1e-6;for(let T=0;T<E.length;T++){let mt=E[T];M.get(mt)[O]=NaN,B.get(mt)[O]=NaN,W.get(mt)[O]=NaN}H&&(H[O]=NaN),O++}F[O]=(j-C)*1e-6;for(let T=0;T<E.length;T++){let mt=E[T],Q=ut(mt);M.get(mt)[O]=Q,B.get(mt)[O]=Et?Et(mt,Q):Q,W.get(mt)[O]=Xt?Xt(mt,Q):Q}if(H){H[O]=ut(In);let T=ot?ot():0;Rt&&(St=O,Ce=Number.isFinite(T)?T:0),Number.isFinite(T)&&T!==0&&(Ue=!0,fe=O,it=T)}O++,K=j,Z=Lt,q=!!Rt},be=t.map(({c:j,i0:Lt,i1:ut})=>{let Et=j.tier!=="raw",Xt=Et?j.mean:j.v,ot=Et?j.min:null,Rt=Et?j.max:null,Qt=Et&&j.bucketUs||0,te=Qt*.5;return{t:T=>j.t[T]+te,bucketUs:Qt,i:Lt,end:ut,isLive:!1,get:(T,mt)=>mt===In?Xt?.[b]&&Xt?.[g]?Xt[b][T]*Xt[g][T]:NaN:Xt?.[mt]?Xt[mt][T]:NaN,getMin:(T,mt,Q)=>{if(mt===In){if(ot?.[b]&&Rt?.[b]&&ot?.[g]&&Rt?.[g]){let wt=ot[b][T],at=Rt[b][T],Mt=ot[g][T],Pt=Rt[g][T];return Math.min(Q,wt*Mt,wt*Pt,at*Mt,at*Pt)}return Q}return ot?.[mt]?Math.min(Q,ot[mt][T]):Q},getMax:(T,mt,Q)=>{if(mt===In){if(ot?.[b]&&Rt?.[b]&&ot?.[g]&&Rt?.[g]){let wt=ot[b][T],at=Rt[b][T],Mt=ot[g][T],Pt=Rt[g][T];return Math.max(Q,wt*Mt,wt*Pt,at*Mt,at*Pt)}return Q}return Rt?.[mt]?Math.max(Q,Rt[mt][T]):Q},getEnergy:T=>j.energy?j.energy[T]:0}});for(let[j,Lt]of n)be.push({t:ut=>e.timeAt(ut),bucketUs:0,i:j,end:Lt,isLive:!0,get:(ut,Et)=>e.valueAt(Et,e.at(ut)),getMin:null,getMax:null,getEnergy:ut=>e.energyNwh[e.at(ut)]});for(;;){let j=null;for(let ut of be)ut.i<ut.end&&(!j||ut.t(ut.i)<j.t(j.i))&&(j=ut);if(!j)break;let Lt=j.i++;bn(j.t(Lt),j.bucketUs,ut=>j.get(Lt,ut),j.getMin?(ut,Et)=>j.getMin(Lt,ut,Et):null,j.getMax?(ut,Et)=>j.getMax(Lt,ut,Et):null,()=>j.getEnergy(Lt),j.isLive)}let Xe=new Array(_).fill(null),ue=new Array(_).fill(1/0),se=new Array(_).fill(-1/0),ge=new Map,Jt=new Map,Ie=new Map,De=new Map,he=new Map;for(let j of E){let Lt=M.get(j).subarray(0,O),ut=B.get(j).subarray(0,O),Et=W.get(j).subarray(0,O),Xt=1/0,ot=-1/0;for(let Rt=0;Rt<O;Rt++){let Qt=Lt[Rt],te=ut[Rt],T=Et[Rt];Qt<Xt&&(Xt=Qt),te<Xt&&(Xt=te),Qt>ot&&(ot=Qt),T>ot&&(ot=T)}ge.set(j,Lt),Jt.set(j,ut),Ie.set(j,Et),De.set(j,Xt),he.set(j,ot),j>=0&&j<_&&(Xe[j]=Lt,ue[j]=Xt,se[j]=ot)}let kt=F.subarray(0,O);if(d&&H){let j=!!(e&&o===e.n&&e.n>0),Lt=null,ut=-1;St>=0&&Ce!==0?(Lt=Ce*1e-9,ut=St):Ue&&j&&Number.isFinite(s.anchorEnergyNwh)?(Lt=s.anchorEnergyNwh*1e-9,ut=St):fe>=0&&(Lt=it*1e-9,ut=fe);let Et=Lt===null&&e&&i>0&&!t.length?da(e,i,k):0,Xt=ie*1e-6,ot=tr(kt,H.subarray(0,O),{maxGapSec:Math.max(k,Xt*1.5),initialWh:Et,anchorWh:Lt,anchorIdx:ut}),Rt=1/0,Qt=-1/0;for(let te=0;te<O;te++){let T=ot[te];T<Rt&&(Rt=T),T>Qt&&(Qt=T)}ge.set(cn,ot),De.set(cn,Rt),he.set(cn,Qt)}return pa({xs:kt,ys:Xe,lo:ue,hi:se,ysMap:ge,yMinMap:Jt,yMaxMap:Ie,loMap:De,hiMap:he,bucketed:!1,points:a},s,ie,0)}function Hc(s,t,e){if(t&&t.n&&s>=t.timeAt(0)){let n=t.lowerBound(s);return n>=t.n?n=t.n-1:n>0&&Math.abs(t.timeAt(n-1)-s)<=Math.abs(t.timeAt(n)-s)&&(n-=1),t.energyNwh[t.at(n)]}for(let n of e||[]){if(!n.energy||!n.n||s<n.t[0]||s>n.t[n.n-1]+(n.bucketUs||0))continue;let i=$n(n.t,n.n,s);return i>=n.n&&(i=n.n-1),n.energy[i]}return NaN}var nr=5e6;function ga(s,t,e,n,i=null){let o=i?.tierBias??1.5,a={targetPts:i?.targetPts||260,sps:s?.kind==="meter"?Number(s?.desc?.sps)||0:Number(s?.sps)||0};return xs(t,e,n,o,a)}function ir(s){return Array.isArray(s?.samples)?s.samples:[]}function sr(s){return s&&s.t&&s.mean?s:null}function or(s,t,e,{fallbackTier:n="raw",decodeRollup:i=sr,decodeSamples:o=ir}={}){if(!s||!t||!e||e.__cancelled||e.cancelled===!0||e.error||s.hist&&s.hist!==t)return null;let a=s.desc?.channels||s.channels;if(e.chunk&&e.chunk.n>0)return t.add(e.chunk),e.chunk;if(Number(e.fmt)===4||e.t&&e.mean){let k=i(e,a);if(!k||k.n<=0)return null;let C=Math.max(1,k.effectiveBucketUs||k.bucketUs||1),A=k.t[0],E=k.t[k.n-1]+C;!s.captureT0Us&&(s.desc?.logTStartUs||k.t0Us||A)&&(s.captureT0Us=s.desc?.logTStartUs||k.t0Us||A,t.t0Us||(t.t0Us=s.captureT0Us));let x=ws(k,a,{from:A,to:E,t0Us:s.captureT0Us||k.t0Us});return x?(t.add(x),x):null}let f=o(e,a);if(!f.length)return null;let _=e.tier||n||"raw",b=f[0].tUs,g=f[f.length-1].tUs+1;!s.captureT0Us&&(s.desc?.logTStartUs||b>0)&&(s.captureT0Us=s.desc?.logTStartUs||b,t.t0Us||(t.t0Us=s.captureT0Us));let d=Js(f,a,{from:b,to:g,t0Us:s.captureT0Us||b,tier:_});return t.add(d),d}function Vc(){let s=[],t={cancelled:!1,_wake:null,onCancel(e){if(typeof e!="function")return()=>{};if(t.cancelled){try{e()}catch{}return()=>{}}return s.push(e),()=>{let n=s.indexOf(e);n>=0&&s.splice(n,1)}},cancel(){if(t.cancelled)return;t.cancelled=!0;let e=t._wake;if(t._wake=null,e)try{e()}catch{}let n=s.splice(0);for(let i of n)try{i()}catch{}}};return t}function ma(){return`c${Math.random().toString(36).slice(2,8)}`}function ba(s){if(!s)return{startUs:0,endUs:0};if(typeof s.getBounds=="function"){let o=s.getBounds();if(o)return{startUs:Number(o.startUs||0)||0,endUs:Number(o.endUs||0)||0}}if(s.kind==="sd"){let o=Number(s.meta?.t_start_us??s.captureT0Us??0)||0,a=Number(s.meta?.t_end_us??0)||(o>0&&s.meta?.dur_us?o+Number(s.meta.dur_us):0);return{startUs:o,endUs:a}}let t=Number(s.desc?.logTStartUs||s.captureT0Us||0)||0,e=s.ring?.n?s.ring.timeAt(0):0,n=s.ring?.n?s.ring.timeAt(s.ring.n-1):0,i=Math.max(Number(s.desc?.logTEndUs||0)||0,Number(s.lastLiveUs||0)||0,e,n);return{startUs:t,endUs:i}}function xa(s){let t=Number(s?.tiersMask??s?.desc?.tiersMask??s?.meta?.tiers_mask??0);return Number.isFinite(t)&&t>0?t&31:rn.raw}function rr(s,t,e,n=-1/0,i=1/0){if(!s||!e?.length)return!1;let o=js(t);for(let a=o+1;a<an.length;a++){let f=an[a];for(let[_,b]of e){let g=_<=n&&b>=i,d=s.query(f,_,b);for(let k of d){if(!k||!k.n)continue;if(g)return!0;let C=Math.max(_,k.from),A=Math.min(b,k.to);if(A<=C)continue;let E=(k.bucketUs||0)*.5;for(let x=0;x<k.n;x++){let v=k.t[x]+E;if(v>=C&&v<=A)return!0;if(v>A)break}}}}return!1}var lr=class{constructor({fetchPage:t,decodeRollup:e=sr,decodeSamples:n=ir,onUpdate:i=null,onStatus:o=null,onCancel:a=null,getCurrentViewport:f=null,isConnected:_=null,clientId:b=ma()}={}){this._fetchPage=t,this._decodeRollup=e||sr,this._decodeSamples=n||ir,this._onUpdate=i,this._onStatus=o,this._onCancel=a,this._getCurrentViewport=f,this._isConnected=_,this.clientId=String(b||ma()),this._entries=new Map,this._lastReqAt=new Map,this._lastTier=new Map,this._gen=0}_sleep(t,e){return!t||t<=0||e?.cancelled?Promise.resolve():new Promise(n=>{let i=null,o=()=>{clearTimeout(a),i&&(i(),i=null),n()},a=setTimeout(o,t);e?.onCancel&&(i=e.onCancel(o))})}_computeDebounceMs(t,e,n,i){if(i)return 0;let o=Math.max(0,Number(n?.debounceMs??150));if(o<=50)return o;let a=Date.now(),f=this._lastReqAt.get(t)||0,_=this._lastTier.get(t)||"",b=f>0&&a-f<180,g=!!(_&&_!==e),d=String(n?.transport||"ws").toLowerCase();return d==="ble"?Math.min(o,b?180:140):d==="serial"?Math.min(o,b?140:110):d==="peer_fwd"?g&&!b?Math.min(o,55):Math.min(o,b?95:75):g&&!b?Math.min(o,45):Math.min(o,b?75:60)}_isEntryRelevant(t,e){if(!e||e.signal.cancelled)return!1;if(typeof this._getCurrentViewport!="function")return!0;let n=this._getCurrentViewport(t);return n?qs(e,n.a,n.b,n.targetTier):!0}getActiveFetch(t){let e=this._entries.get(t);return!e||e.signal.cancelled||!e.spans?.length?null:{tier:e.tier,spans:e.spans,from:e.from,to:e.to,isRefining:e.isRefining}}cancel(t){let e=this._entries.get(t);e&&(e.timer&&(clearTimeout(e.timer),e.timer=null),this._entries.delete(t),e.signal.cancel(),this._onCancel?.(t,e),e.source&&(e.statusShown&&this._onStatus?.(e.source,"",{tier:e.tier,isRefining:!1}),this._onUpdate?.(e.source,e.tier)))}cancelIfIrrelevant(t,e,n,i){let o=this._entries.get(t);return!o||o.signal.cancelled||qs(o,e,n,i)?!1:(this.cancel(t),!0)}cancelAll(){for(let t of[...this._entries.keys()])this.cancel(t)}_computeMissing(t,e,n,i,o,a){if(i===0&&o===0&&t.kind==="sd")return e.chunks.size===0?[[0,0]]:[];let f=[...e.covered(n)];if((t.kind==="meter"||t.ring)&&t.ring?.n>0&&!(a&&n==="raw")){let _=t.ring.timeAt(0),b=t.ring.timeAt(t.ring.n-1)+1,g=on(_,b,Ne(t.ringHoles||[]));for(let d of g)f.push(d)}return on(i,o,Ne(f))}request({source:t,a:e,b:n,plotPx:i=600,chMask:o=0,policy:a={},highResEnabled:f=!0,allowedTiersMask:_=0,immediate:b=!1,maxPagesOverride:g=0}={}){if(!t||!t.hist||typeof this._fetchPage!="function")return Promise.resolve({fetched:0,tier:"raw",cancelled:!1,remaining:0});let d=t.id||String(t.devId??""),{startUs:k,endUs:C}=ba(t),A=t.kind==="sd"&&k===0&&C===0&&!(n>e),E=0,x=0;if(!A){if(!(n>e))return this.cancel(d),Promise.resolve({fetched:0,tier:"raw",cancelled:!1,remaining:0});if(E=k>0?Math.max(e,k):Math.max(0,e),x=C>0?Math.min(n,C):n,x<=E)return this.cancel(d),Promise.resolve({fetched:0,tier:"raw",cancelled:!1,remaining:0})}this.cancel(d);let v=xa(t),F;if(typeof _=="number"&&_>0){let _t=v&(_&31);if(_t>0)F=_t;else{let ie=rn.raw;for(let vt=an.length-1;vt>=0;vt--)if(v&1<<vt){ie=1<<vt;break}F=ie}}else F=qo(v,f);let M=A?36e8:Math.max(1,n-e),B=ga(t,M,i,F,a),W=!!((t.kind==="meter"||t.isLive)&&(a.throttled||a.fetchOnZoom)&&(t.desc?.sps||t.sps||0)>(a.maxSps||1/0)),H=this._computeDebounceMs(d,B,a,b);this._lastReqAt.set(d,Date.now()),this._lastTier.set(d,B);let O=t.hist,K=O.diskListed?this._computeMissing(t,O,B,E,x,W):[[E,x]];if(!K.length)return Promise.resolve({fetched:0,tier:B,cancelled:!1,remaining:0});let Z=++this._gen,q=Vc(),lt=rr(O,B,K,E,x)||W&&B==="raw"&&t.ring?.n>0,z={gen:Z,source:t,signal:q,tier:B,from:E,to:x,spans:K,isRefining:lt,timer:null,statusShown:!1};return this._entries.set(d,z),new Promise(_t=>{let ie=!1,vt=St=>{ie||(ie=!0,_t(St))},fe=!1,it=async()=>{if(z.timer=null,q.cancelled||this._entries.get(d)?.gen!==Z){vt({fetched:0,tier:B,cancelled:!0,remaining:0});return}fe=!0;let St=await this._runFetch(d,z,{source:t,store:O,reqA:E,reqB:x,targetTier:B,effectiveMask:F,chMask:o>>>0,policy:a,liveIsThrottled:W,maxPagesOverride:g});vt(St)};H<=0?it():(z.timer=setTimeout(it,H),q.onCancel(()=>{z.timer&&(clearTimeout(z.timer),z.timer=null),fe||vt({fetched:0,tier:B,cancelled:!0,remaining:0})}))})}async _runFetch(t,e,{source:n,store:i,reqA:o,reqB:a,targetTier:f,effectiveMask:_,chMask:b,policy:g,liveIsThrottled:d,maxPagesOverride:k}){let{signal:C,gen:A}=e,E=0,x=!1,v=!1,F=!1;try{if(!i.diskListed&&(await i.listDisk(),C.cancelled))return{fetched:0,tier:f,cancelled:!0,remaining:0};if(a>o){let se=i.diskWanted(f,o,a);for(let ge=se.length-1;ge>=0;ge--){if(C.cancelled||!this._isEntryRelevant(t,e))return{fetched:0,tier:f,cancelled:!0,remaining:0};if(await i.loadFromDisk(se[ge])&&this._onUpdate?.(n,f),C.cancelled||!this._isEntryRelevant(t,e))return{fetched:0,tier:f,cancelled:!0,remaining:0}}}if(C.cancelled||!this._isEntryRelevant(t,e))return{fetched:0,tier:f,cancelled:!0,remaining:0};let M=this._computeMissing(n,i,f,o,a,d);if(e.spans=M,!M.length)return{fetched:0,tier:f,cancelled:!1,remaining:0};if(this._isConnected&&!this._isConnected())return{fetched:0,tier:f,cancelled:!0,remaining:M.length};let B=Math.max(1,Math.min(4,Number(k)||Number(g.maxPages)||3)),W=Math.max(18,Number(g.targetPts)||200),H=Math.max(512,Number(g.maxFrame)||3e3),O=Math.max(0,Number(g.queryDelayMs)||0),K=n.desc?.channels||n.channels,Z=rr(i,f,M,o,a)||d&&f==="raw"&&n.ring?.n>0;if(!Z&&(f==="raw"||f==="t100ms")&&a>o&&B>1){let se=Jo(a-o,_,f);if(se){let ge=this._computeMissing(n,i,se,o,a,!1);if(ge.length){let[Jt,Ie]=ge[ge.length-1];if(Ie-Jt>=Math.max(5e6,(kn[se]||1e6)*5)){if(C.cancelled||!this._isEntryRelevant(t,e))return{fetched:0,tier:f,cancelled:!0,remaining:0};e.isRefining=!1,e.statusShown=!0,this._onStatus?.(n,`Loading ${se}\u2026`,{tier:se,isRefining:!1}),this._onUpdate?.(n,se);let De={serial:n.desc?.serial||n.serial||"",session_id:n.logSessionId||n.sessionId||"",tier:se,t_start_us:Math.floor(Jt),t_end_us:Math.ceil(Ie),target_points:Math.min(W,120),max_points:Math.min(W,120),ch_mask:b,max_frame:H,order:"desc",supersede:!0,client_id:this.clientId,cursor:0};n.kind==="sd"&&(De.source=n.meta?.source||"sd");let he=await this._fetchPage(n,De,C);if(C.cancelled||!this._isEntryRelevant(t,e)){let kt=or(n,i,he,{fallbackTier:se,decodeRollup:this._decodeRollup,decodeSamples:this._decodeSamples});return kt&&(E+=kt.n,this._onUpdate?.(n,kt.tier)),{fetched:E,tier:f,cancelled:!0,remaining:0}}if(he?.__cancelled||he?.cancelled===!0)return{fetched:0,tier:f,cancelled:!0,remaining:e.spans.length};if(he&&!he.error&&(Number(he.fmt)===4||he.t&&he.mean)){let kt=this._decodeRollup(he,K);if(kt&&kt.n>0){let j=kt.effectiveBucketUs||kt.bucketUs||1e6,Lt=kt.t[kt.n-1]+j,ut=n.kind==="meter"?Math.max(n.ring?.n?n.ring.timeAt(n.ring.n-1):0,n.ring?.n?n.ring.timeAt(0):0,Number(n.lastLiveUs||0),Number(n.desc?.logTEndUs||0)):0,Et=n.kind==="meter"&&ut>0&&Ie>=ut-nr&&Ie-Lt>j,Xt=ws(kt,K,{from:he.done?Math.min(Jt,kt.t[0]):kt.t[0],to:!Et&&he.order==="desc"?Math.max(Lt,Ie):Lt,t0Us:n.captureT0Us||kt.t0Us});Xt&&(i.add(Xt),E+=kt.n,Z=!0,this._onUpdate?.(n,se))}}}}}}if(C.cancelled||!this._isEntryRelevant(t,e))return{fetched:E,tier:f,cancelled:!0,remaining:0};e.isRefining=Z,e.statusShown=!0;let q=Z?`Refining ${f}\u2026`:`Loading ${f}\u2026`;this._onStatus?.(n,q,{tier:f,isRefining:Z}),this._onUpdate?.(n,f);let[lt,z]=M[M.length-1],_t=n.kind==="meter"&&n.ring?.n?n.ring.timeAt(0):0,ie=n.kind==="meter"&&n.ring?.n?n.ring.timeAt(n.ring.n-1):0,vt=n.kind==="meter"?Math.max(ie,_t,Number(n.lastLiveUs||0),Number(n.desc?.logTEndUs||0)):0,fe=n.kind==="meter"&&vt>0&&z>=vt-nr,it=Math.max(1e3,Math.round(1e6/Math.max(1,Number(n.desc?.sps||n.sps)||50))),St=kn[f]||0,Ce=n.kind==="meter"&&_t>0&&z>=_t-nr&&z<=_t+1?Math.max(St,it):0,Ue=z>0?Math.ceil(z+Ce):0,bn=Math.max(St,2*it),be=0,Xe=0,ue=0;for(let se=0;se<B;se++){if(C.cancelled||!this._isEntryRelevant(t,e)||this._isConnected&&!this._isConnected()){x=!0;break}if(se>0&&O>0&&(await this._sleep(O,C),C.cancelled||!this._isEntryRelevant(t,e)||this._isConnected&&!this._isConnected())){x=!0;break}let ge={serial:n.desc?.serial||n.serial||"",session_id:n.logSessionId||n.sessionId||"",tier:f,t_start_us:Math.floor(lt),t_end_us:Ue,target_points:W,max_points:W,ch_mask:b,max_frame:H,order:"desc",supersede:!0,client_id:this.clientId,cursor:be};n.kind==="sd"&&(ge.source=n.meta?.source||"sd");let Jt=await this._fetchPage(n,ge,C);if(C.cancelled||!this._isEntryRelevant(t,e)){let kt=or(n,i,Jt,{fallbackTier:f,decodeRollup:this._decodeRollup,decodeSamples:this._decodeSamples});kt&&(E+=kt.n,this._onUpdate?.(n,kt.tier)),x=!0;break}if(!Jt||Jt.__cancelled||Jt.cancelled===!0){x=!0;break}if(Jt.error){v=!0;break}let Ie=Number(Jt.cursor_next||0),De=!!(Jt.done||!Ie||Ie<=be),he=Jt.order==="desc";if(Jt.chunk&&Jt.chunk.n>0)i.add(Jt.chunk),ue=Jt.chunk.from,Xe=Jt.chunk.to,E+=Jt.chunk.n;else if(Number(Jt.fmt)===4||Jt.t&&Jt.mean){let kt=this._decodeRollup(Jt,K);if(kt&&kt.n>0){let j=lt===0&&z===0,Lt=Math.max(1,kt.effectiveBucketUs||kt.bucketUs),ut=kt.t[0],Et=kt.t[kt.n-1]+Lt,Xt=fe&&z-Et>Math.max(bn,Lt),ot,Rt;j?(ot=kt.tStartUs,Rt=kt.tEndUs):he?(ot=De?Math.min(lt,ut):ut,Rt=se===0?Xt?Et:Math.max(z,Et):Math.max(Et,ue||Et)):(ot=se===0?lt:Math.min(Xe||ut,ut),Rt=De&&!Xt?Math.max(z,Et):Et),!n.captureT0Us&&(n.desc?.logTStartUs||kt.t0Us||ut)&&(n.captureT0Us=n.desc?.logTStartUs||kt.t0Us||ut,i.t0Us||(i.t0Us=n.captureT0Us)),n.kind==="sd"&&j&&n.meta&&(!n.meta.t_start_us&&kt.tStartUs&&(n.meta.t_start_us=kt.tStartUs),!n.meta.t_end_us&&kt.tEndUs&&(n.meta.t_end_us=kt.tEndUs));let Qt=ws(kt,K,{from:ot,to:Rt,t0Us:n.captureT0Us||kt.t0Us});Qt&&(i.add(Qt),ue=Qt.from,Xe=Qt.to,E+=kt.n)}}else{let kt=this._decodeSamples(Jt,K);if(kt.length>0){let j=Jt.tier||"raw",Lt=lt===0&&z===0,ut=kt[0].tUs,Et=kt[kt.length-1].tUs+1,Xt=fe&&z-Et>bn,ot,Rt;Lt?(ot=ut,Rt=Et):he?(ot=De?Math.min(lt,ut):ut,Rt=se===0?Xt?Et:Math.max(z,Et):Math.max(Et,ue||Et)):(ot=se===0?lt:Math.min(Xe||ut,ut),Rt=De&&!Xt?Math.max(z,Et):Et),!n.captureT0Us&&(n.desc?.logTStartUs||ut>0)&&(n.captureT0Us=n.desc?.logTStartUs||ut,i.t0Us||(i.t0Us=n.captureT0Us)),n.kind==="sd"&&Lt&&n.meta&&(n.meta.t_start_us||(n.meta.t_start_us=ut),n.meta.t_end_us||(n.meta.t_end_us=Et));let Qt=Js(kt,K,{from:ot,to:Rt,t0Us:n.captureT0Us||ut,tier:j});i.add(Qt),ue=Qt.from,Xe=Qt.to,E+=kt.length}}if(e.spans=this._computeMissing(n,i,f,o,a,d),this._onUpdate?.(n,f),De){F=!0;break}be=Ie}return E===0&&!v&&!x&&F&&z>lt&&!fe&&(i.markAbsent(f,lt,z),this._onUpdate?.(n,f)),{fetched:E,tier:f,cancelled:x,remaining:e.spans.length}}catch{return v=!0,{fetched:E,tier:f,cancelled:!1,remaining:e.spans?.length||0}}finally{this._entries.get(t)?.gen===A&&(this._entries.delete(t),e.statusShown&&this._onStatus?.(n,"",{tier:f,isRefining:!1}),this._onUpdate?.(n,f))}}};var wa=65536;function ii(s,t=6){return Number.isFinite(s)?s.toFixed(t):""}function ya(s,t,e=!0){let n=["t_s"];for(let i=0;i<s.length;i++){if(!(t&1<<i))continue;let o=s[i],a=o.unit?`_${o.unit.toLowerCase().replace(/[^a-z0-9]/g,"")}`:"";n.push(`${o.id}${a}`)}return e&&n.push("energy_wh"),`${n.join(",")}
-`}function Qs(s,t,e,n,i,o,a=!0){let f=$n(s.t,s.n,t),_=$n(s.t,s.n,e+1),b="";for(let g=f;g<_;g++){let d=s.t[g],k=ii((d-n)*1e-6,6);for(let C=0;C<i.length;C++){if(!(o&1<<C))continue;let A=s.v?.[C];k+=`,${A?ii(A[g],6):""}`}a&&(k+=`,${s.energy?ii(s.energy[g]*1e-9,9):""}`),b+=`${k}
-`}return b}function _a(s,t,e,n,i,o,a=!0){let f=s.lowerBound(t),_=s.lowerBound(e+1),b="";for(let g=f;g<_;g++){let d=s.at(g),k=s.tUs[d],C=ii((k-n)*1e-6,6);for(let A=0;A<i.length;A++)o&1<<A&&(C+=`,${ii(s.valueAt(A,d),6)}`);a&&(C+=`,${ii(s.energyNwh[d]*1e-9,9)}`),b+=`${C}
-`}return b}function ar({xs:s,ysById:t,series:e,timeHeader:n="t_s"}={}){let i=Array.isArray(e)?e:[],a=[`${[n,...i.map(b=>{let g=b.unit?`_${String(b.unit).toLowerCase().replace(/[^a-z0-9]/g,"")}`:"";return`${b.id}${g}`})].join(",")}
-`],f="",_=s?.length||0;for(let b=0;b<_;b++){let g=ii(s[b],6);for(let d of i){let k=t?.get?t.get(d.id):t?.[d.id],C=k?k[b]:NaN;g+=`,${ii(C,Math.max(4,d.decimals??4))}`}f+=`${g}
-`,f.length>=wa&&(a.push(f),f="")}return f&&a.push(f),new Blob(a,{type:"text/csv;charset=utf-8"})}async function Xc(s){let{session:t,channels:e,from:n,to:i,t0Us:o,chMask:a,includeEnergy:f=!!(a&bs),current:_=!0,fetchRange:b=null,fetchPd:g=null,wantPd:d=!1,signal:k=null,onProgress:C=null,idb:A=t?.hist?.idb||gi}=s,E=[ya(e,a,f)],x="",v=0,M={done:0,total:Math.max(1,i-n),fetched:0,cached:0},B=it=>{(x.length>=wa||it&&x)&&(E.push(x),x="")},W=it=>{if(it){x+=it;for(let St=0;St<it.length;St++)it.charCodeAt(St)===10&&v++;B(!1)}},H=()=>{if(k&&k.cancelled)throw new Error("cancelled")},O=_?t?.hist:null,K=_?t?.ring:null,Z=K&&K.n?K.timeAt(0):1/0,q=[],lt=O?O.query("raw",n,i+1):[],z=t?.desc?.serial||t?.serial||"",_t=t?.logSessionId||t?.sessionId||"",ie=z&&_t&&A?.listSession?(await A.listSession(z,_t)).filter(it=>it.tier==="raw"&&it.to>n&&it.from<=i):[];for(let it of lt)q.push({from:Math.max(n,it.from),to:Math.min(i,it.to),chunk:it});for(let it of ie)lt.some(St=>St.from===it.from)||q.push({from:Math.max(n,it.from),to:Math.min(i,it.to),disk:it});K&&K.n&&Z<=i&&q.push({from:Math.max(n,Z),to:Math.min(i,K.timeAt(K.n-1)),ring:!0});let vt=Ne(q.map(it=>[it.from,it.to]));if(typeof b=="function")for(let it of on(n,i+1,vt))q.push({from:it[0],to:it[1]-1,fetch:!0});q.sort((it,St)=>it.from-St.from);for(let it of q){if(H(),it.chunk)W(Qs(it.chunk,it.from,Math.min(it.to,Z-1),o,e,a,f)),M.cached++;else if(it.disk){let St=await A.getChunk(it.disk.key);St&&W(Qs(St,it.from,Math.min(it.to,Z-1),o,e,a,f)),M.cached++}else if(it.ring)W(_a(K,it.from,it.to,o,e,a,f));else if(it.fetch&&typeof b=="function"){let St=await b(it.from,it.to,k);St&&St.n&&W(Qs(St,it.from,it.to,o,e,a,f)),M.fetched++}M.done=Math.min(M.total,Math.max(M.done,it.to-n)),C?.(M)}B(!0);let fe=[];if(d){if(_&&t?.pdRing?.n){let it=t.pdRing;for(let St=it.lowerBound(n);St<it.n&&it.timeAt(St)<=i;St++)fe.push(it.get(St))}if(typeof g=="function"){let it=await g(n,i,k);if(Array.isArray(it)&&it.length){fe.push(...it),fe.sort((Ce,Ue)=>Ce.tUs-Ue.tUs);let St=new Set;fe=fe.filter(Ce=>{let Ue=`${Ce.tUs}|${Ce.kind}|${Ce.dataHex}|${Ce.ev}`;return St.has(Ue)?!1:(St.add(Ue),!0)})}}}return{csv:new Blob(E,{type:"text/csv;charset=utf-8"}),rows:v,pdEvents:fe}}function cr(s,t){let e=URL.createObjectURL(t),n=document.createElement("a");n.href=e,n.download=s,n.hidden=!0,document.body.appendChild(n),n.click(),n.remove(),setTimeout(()=>URL.revokeObjectURL(e),1e3)}function dr(){let s=new Set;return{on(t){return typeof t!="function"?()=>{}:(s.add(t),()=>s.delete(t))},emit(t){for(let e of[...s])try{e(t)}catch{}}}}function va(s,t){let e=[],n="",i=!1;for(let o=0;o<s.length;o++){let a=s[o];i?a==='"'&&s[o+1]==='"'?(n+='"',o++):a==='"'?i=!1:n+=a:a==='"'?i=!0:a===t?(e.push(n.trim()),n=""):n+=a}return e.push(n.trim()),e}function Yc(s){let t=String(s||"").trim(),e=/^(.+?)\s*\(([^)]+)\)\s*$/.exec(t);if(e)return{id:e[1].trim().toLowerCase().replace(/[^a-z0-9]+/g,"_"),label:e[1].trim(),unit:e[2].trim()};let n=/^([a-z0-9_]+?)_(mv|ma|mw|mwh|uv|ua|us|ms|v|a|w|wh|c|k|hz|pct|rpm|bar|psi)$/i.exec(t);if(n){let o=n[2],a=o.length<=2?o.toUpperCase():o;return{id:n[1].toLowerCase(),label:n[1].toUpperCase(),unit:a==="C"?"\xB0C":a}}let i=t.toLowerCase().replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"")||"col";return{id:i,label:t||i,unit:""}}function Gc(s){let t=String(s||"").trim().toLowerCase();return t.includes("us")||t.includes("micro")?1:t.includes("ms")||t.includes("milli")?1e3:t.includes("ns")||t.includes("nano")?.001:1e6}function Ma(s,{delimiter:t=null,timeColumn:e=null}={}){let n=String(s||"").replace(/\r\n?/g,`
-`).split(`
-`).map(M=>M.trim()).filter(M=>M.length>0&&!M.startsWith("#"));if(n.length<2)throw new Error("CSV must contain a header row and at least one data row");let i=n[0],o=t||(i.includes("	")?"	":i.includes(";")&&!i.includes(",")?";":","),a=va(i,o);if(a.length<2)throw new Error("CSV must have at least 2 columns (time + 1 data series)");let f=0;if(e!=null)if(Number.isInteger(e))f=e;else{let M=a.findIndex(B=>B.toLowerCase()===String(e).toLowerCase());M>=0&&(f=M)}else{let M=a.findIndex(B=>/^(t|t_s|t_ms|t_us|time|time_s|ts|ts_us|timestamp|elapsed|seconds|sec)$/i.test(B));M>=0&&(f=M)}let _=Gc(a[f]),b=[],g=[],d=new Set;for(let M=0;M<a.length;M++){if(M===f)continue;let B=Yc(a[M]),W=B.id,H=2;for(;d.has(W);)W=`${B.id}_${H++}`;d.add(W),b.push(M),g.push({id:W,label:B.label,unit:B.unit,colIdx:b.length-1})}let k=n.length-1,C=new Float64Array(k),A=b.map(()=>new Float32Array(k)),E=0,x=-1/0;for(let M=1;M<n.length;M++){let B=va(n[M],o);if(B.length<=f)continue;let W=B[f],H=Number(W);if(Number.isFinite(H))H*=_;else{let O=Date.parse(W);if(Number.isFinite(O))H=O*1e3;else continue}if(!(H<x)){x=H,C[E]=H;for(let O=0;O<b.length;O++){let K=B[b[O]],Z=K===""||K===void 0?NaN:Number(K);A[O][E]=Number.isFinite(Z)?Z:NaN}E++}}if(E===0)throw new Error("CSV contained no valid numeric sample rows");let v=E===k?C:C.slice(0,E),F=A.map(M=>E===k?M:M.slice(0,E));return{tUs:v,columns:F,schema:g,t0Us:v[0],n:E}}var ur=class{constructor({id:t="live",columns:e=[{id:"ch0",scale:1}],cap:n=8192,maxCap:i=1728e3,ring:o=null,t0Us:a=0,markers:f=null}={}){if(this.id=t,this.kind="live",this.ring=o||new ps(e,n,i),this.t0Us=a,this._markers=new Map,f&&typeof f=="object")for(let[_,b]of Object.entries(f))this._markers.set(_,Array.isArray(b)?b:[]);this._em=dr()}push(t,e,n=null){!this.t0Us&&Number.isFinite(t)&&(this.t0Us=t),this.ring.pushRow(t,e,n),this._em.emit({reason:"samples"})}pushBatch(t){if(!(!Array.isArray(t)||!t.length)){!this.t0Us&&Number.isFinite(t[0].tUs)&&(this.t0Us=t[0].tUs);for(let e of t)this.ring.pushRow(e.tUs,e.values,e);this._em.emit({reason:"samples"})}}addMarker(t,e){let n=this._markers.get(t);n||(n=[],this._markers.set(t,n)),n.push(e),this._em.emit({reason:"markers",markerId:t})}clear(){this.ring.clear(),this.t0Us=0,this._em.emit({reason:"clear"})}getLiveRing(){return this.ring}getHistStore(){return null}getT0Us(){return this.t0Us||(this.ring.n?this.ring.timeAt(0):0)}getBounds(){return this.ring.n?{startUs:this.ring.timeAt(0),endUs:this.ring.timeAt(this.ring.n-1)}:{startUs:this.t0Us,endUs:this.t0Us}}getMarkers(t){return this._markers.get(t)||[]}getChunks(){return{chunks:[],fallbackChunks:[],liveIsThrottled:!1}}getCoverageBands(t,e){if(!this.ring.n)return[];let n=this.ring.timeAt(0);return Zs({a:t,b:e,t0Us:this.getT0Us(),ringStart:n,logged:!1,chunks:[]})}getHoles(){return null}requestViewport(){return Promise.resolve({fetched:0,tier:"raw",cancelled:!1,remaining:0})}cancelViewport(){}onUpdate(t){return this._em.on(t)}},hr=class s{constructor({id:t="offline",tUs:e,columns:n,schema:i=null,t0Us:o=null,markers:a=null,rollupThreshold:f=2e3,tiers:_=["t100ms","t1s","t10s","t1m"]}={}){this.id=t,this.kind="offline";let b=e instanceof Float64Array?e:Float64Array.from(e||[]),g=b.length,d=(n||[]).map(C=>C instanceof Float32Array?C:Float32Array.from(C)),k=d.length;if(this.schema=i||d.map((C,A)=>({id:`ch${A}`,label:`Ch ${A+1}`,unit:"",colIdx:A})),this.t0Us=o??(g?b[0]:0),this.startUs=g?b[0]:this.t0Us,this.endUs=g?b[g-1]:this.t0Us,this.n=g,this.nCh=k,this.hist=new gs({namespace:"offline",session:t,t0Us:this.t0Us}),this.hist.diskListed=!0,this.tiersMask=rn.raw,g>0&&k>0){let C={tier:"raw",ch:(1<<Math.min(30,k))-1,nCh:k,bucketUs:0,t0Us:this.t0Us,n:g,t:b,v:d,from:b[0],to:b[g-1]+1};C.bytes=bi(C),this.hist.add(C);let A=this.endUs-this.startUs;if(g>=f&&A>0)for(let E of _){let x=kn[E];if(!x||A/x<4)continue;let v=Zo(b,d,E,this.t0Us);v&&v.n>0&&v.n<g*.75&&(this.hist.add(v),this.tiersMask|=rn[E]||0)}}if(this._markers=new Map,a&&typeof a=="object")for(let[C,A]of Object.entries(a))this._markers.set(C,Array.isArray(A)?A:[]);this._em=dr()}static fromArrays(t){return new s(t)}static fromCsv(t,e={}){let n=Ma(t,e);return new s({id:e.id||"csv",tUs:n.tUs,columns:n.columns,schema:n.schema,t0Us:n.t0Us,markers:e.markers||null,rollupThreshold:e.rollupThreshold})}static fromJson(t,e={}){if(!t||typeof t!="object")throw new Error("Invalid JSON dataset");if(Array.isArray(t.tUs)&&Array.isArray(t.columns))return new s({...t,...e});if(Array.isArray(t.samples)&&t.samples.length>0){let n=t.samples[0],i=Object.keys(n).filter(b=>!/^(t|tUs|t_us|t_s|time|timestamp)$/i.test(b)),o=t.samples.length,a=new Float64Array(o),f=i.map(()=>new Float32Array(o));for(let b=0;b<o;b++){let g=t.samples[b],d=g.tUs??g.t_us??(g.t_s??g.t??g.time??b)*1e6;a[b]=Number(d);for(let k=0;k<i.length;k++){let C=Number(g[i[k]]);f[k][b]=Number.isFinite(C)?C:NaN}}let _=i.map((b,g)=>({id:b,label:b,unit:"",colIdx:g}));return new s({id:e.id||"json",tUs:a,columns:f,schema:_,markers:t.markers||e.markers})}throw new Error("JSON dataset must contain { tUs, columns } or { samples: [...] }")}getLiveRing(){return null}getHistStore(){return this.hist}getT0Us(){return this.t0Us}getBounds(){return{startUs:this.startUs,endUs:this.endUs}}getMarkers(t){return this._markers.get(t)||[]}chooseTierFor(t,e,n=600){return xs(Math.max(1,e-t),n,this.tiersMask,1.5)}getChunks(t,e,n=600){let i=this.chooseTierFor(t,e,n),o=this.hist.query(i,t,e);return o.length?{chunks:o,fallbackChunks:[],liveIsThrottled:!1,tier:i}:{chunks:this.hist.query("raw",t,e),fallbackChunks:[],liveIsThrottled:!1,tier:"raw"}}getCoverageBands(t,e){return Zs({a:t,b:e,t0Us:this.startUs,tEndUs:this.endUs,logged:!1,chunks:this.hist.query("raw",t,e)})}getHoles(){return null}requestViewport(){return Promise.resolve({fetched:0,tier:"raw",cancelled:!1,remaining:0})}cancelViewport(){}onUpdate(t){return this._em.on(t)}},fr=class{constructor(t={}){this._hooks=t,this._em=dr()}notify(t){this._em.emit(t)}getLiveRing(){return this._hooks.getLiveRing?.()??null}getHistStore(){return this._hooks.getHistStore?.()??null}getT0Us(){return this._hooks.getT0Us?.()??0}getBounds(){return this._hooks.getBounds?.()??{startUs:0,endUs:0}}getMarkers(t){return this._hooks.getMarkers?.(t)??[]}getChunks(t,e,n){return this._hooks.getChunks?.(t,e,n)??{chunks:[],fallbackChunks:[],liveIsThrottled:!1}}getCoverageBands(t,e,n){return this._hooks.getCoverageBands?.(t,e,n)??[]}getHoles(){return this._hooks.getHoles?.()??null}getAnchors(){return this._hooks.getAnchors?.()??null}requestViewport(t,e,n){return this._hooks.requestViewport?.(t,e,n)??Promise.resolve({fetched:0,tier:"raw",cancelled:!1,remaining:0})}cancelViewport(){this._hooks.cancelViewport?.()}onUpdate(t){let e=this._em.on(t),n=typeof this._hooks.onUpdate=="function"?this._hooks.onUpdate(t):null;return()=>{e(),n?.()}}};var mr="#b8bcc4",Ca="rgba(255,255,255,0.09)",Kc="rgba(255,255,255,0.18)",ka=27,jc=5,Sa=1.15,Gi=8,qc=33;function Aa(s){let t=0;for(;t<s.length&&!Number.isNaN(s[t]);)t++;if(t===s.length)return s;let e=Array.from(s);for(;t<e.length;t++)Number.isNaN(e[t])&&(e[t]=null);return e}function Ea(s){if(!Number.isFinite(s))return"--";let t=s<0,e=Math.round(Math.abs(s)*1e3),n=Math.floor(e/36e5);e-=n*36e5;let i=Math.floor(e/6e4);e-=i*6e4;let o=Math.floor(e/1e3);e-=o*1e3;let a=f=>String(f).padStart(2,"0");return`${t?"\u2212":""}${n}:${a(i)}:${a(o)}.${String(e).padStart(3,"0")}`}function gr(s){if(!Number.isFinite(s))return"--";let t=new Date(s/1e3);if(Number.isNaN(t.getTime()))return"--";let e=i=>String(i).padStart(2,"0"),n=i=>String(i).padStart(3,"0");return`${e(t.getHours())}:${e(t.getMinutes())}:${e(t.getSeconds())}.${n(t.getMilliseconds())}`}function Ua(s,t,e=NaN,n=NaN){if(typeof s?.formatTooltip=="function")return s.formatTooltip(t,e,n,s);if(!Number.isFinite(t))return"--";let i=Number.isInteger(s?.decimals)?s.decimals:3,o=s?.unit?`${t.toFixed(i)} ${s.unit}`:t.toFixed(i);if(Number.isFinite(e)&&Number.isFinite(n)&&Math.abs(n-e)>1e-6){let a=i>3?3:i;o+=` (${e.toFixed(a)}\u2013${n.toFixed(a)})`}return o}function Ia(s,t,e=1,{thresholdPx:n=6,canScrollY:i=!1}={}){if(e>=2)return"pinch";let o=Math.abs(s),a=Math.abs(t);return Math.hypot(o,a)<n?"undecided":i&&a>o*1.25?"scroll":"pan"}function Pa({xMin:s,xMax:t,live:e=!1,prevMidFrac:n=.5,curMidFrac:i=.5,prevDist:o=0,curDist:a=0,minSpan:f=zs,maxSpan:_=Hs}){if(!(o>=Gi&&a>=Gi))return null;let b=Math.max(f,Number(t)-Number(s)),g=o/a,d=En(b*g,f,_);if(e)return{xMin:t-d,xMax:t,spanSeconds:d,live:!0};let C=s+n*b-i*d;return{xMin:C,xMax:C+d,spanSeconds:d,live:!1}}function Jc(s,t,e=.08){if(!Number.isFinite(s)||!Number.isFinite(t))return[0,1];if(s===t){let i=Math.abs(s)*.05||.1;return[s-i,t+i]}let n=(t-s)*e;return[s-n,t+n]}function Ta(s,t,e,n=[0,1],i=.08){let o=Number.isFinite(t)&&Number.isFinite(e)?Jc(t,e,i):Array.isArray(n)&&n.length===2?[n[0],n[1]]:[0,1];if(!s||s.mode==="auto")return o;if(s.mode==="lock")return Number.isFinite(s.min)&&Number.isFinite(s.max)&&s.max>s.min?[s.min,s.max]:Array.isArray(n)&&n.length===2?[n[0],n[1]]:o;let a=s.min!==null&&s.min!==void 0&&Number.isFinite(s.min),f=s.max!==null&&s.max!==void 0&&Number.isFinite(s.max);if(a&&f&&s.max>s.min)return[s.min,s.max];if(a){let _=o[1];return(!Number.isFinite(_)||_<=s.min)&&(_=s.min+(Math.abs(s.min)*.1||1)),[s.min,_]}if(f){let _=o[0];return(!Number.isFinite(_)||_>=s.max)&&(_=s.max-(Math.abs(s.max)*.1||1)),[_,s.max]}return o}function Fa(s,t,e,n,{envMin:i=null,envMax:o=null}={}){if(!s||!t||!s.length||!Number.isFinite(e)||!Number.isFinite(n))return{over:null,under:null};let a=Math.min(s.length,t.length),f=-1/0,_=0,b=0,g=[],d=!1,k=1/0,C=0,A=0,E=[],x=!1;for(let v=0;v<a;v++){let F=t[v],M=s[v];if(F==null||!Number.isFinite(F)||!Number.isFinite(M)){d=!1,x=!1;continue}let B=o&&Number.isFinite(o[v])?Math.max(F,o[v]):F,W=i&&Number.isFinite(i[v])?Math.min(F,i[v]):F;B>n?(b++,B>f&&(f=B,_=M),d?g[g.length-1][1]=M:(g.push([M,M]),d=!0)):d=!1,W<e?(A++,W<k&&(k=W,C=M),x?E[E.length-1][1]=M:(E.push([M,M]),x=!0)):x=!1}return{over:b>0?{peak:f,peakX:_,spans:g}:null,under:A>0?{trough:k,troughX:C,spans:E}:null}}function br(s,t,e=typeof localStorage<"u"?localStorage:null){if(!s||!e||!t||typeof t!="object")return!1;try{return e.setItem(`tsgraph.ratios.${s}`,JSON.stringify(t)),!0}catch{return!1}}function La(s,t=typeof localStorage<"u"?localStorage:null){if(!s||!t)return null;try{let e=t.getItem(`tsgraph.ratios.${s}`);if(!e)return null;let n=JSON.parse(e);return n&&typeof n=="object"?n:null}catch{return null}}function Na(s){return{stroke:mr,grid:{stroke:Ca,width:1},ticks:{stroke:Kc,width:1},...s}}function pr(s,t,e){return e?`${s}:${t}`:s}function Zc(s,t){return t===0?"y":`y_${s.id}`}function Qc(s){return Math.max(s*.02,.02)}var ys=class{constructor(t,{config:e=null,dataSource:n=null,inspectBarEl:i=null,onMarkerPick:o=null,onLiveChange:a=null,onViewChange:f=null,onWindowChange:_=null,onRatiosChange:b=null,onInspectChange:g=null}={}){this._plotArea=t,this._inspectBarEl=i,this.onMarkerPick=o,this.onLiveChange=a,this.onViewChange=f,this.onWindowChange=_,this.onRatiosChange=b,this.onInspectChange=g,this.config=Un(e||{}),this.dataSource=n||null,this.dirty=!0,this.live=this.config.timeline.liveLock,this.windowSeconds=this.config.timeline.defaultWindowSec,this.lastView=null,this._visibleBySeries=new Map,this._visibleByMarker=new Map,this._selectedMarkers=new Map,this._yLimits=new Map,this._plotRatios=new Map,this._subplots=[],this._splitters=[],this._ac=null,this._lastSeries=null,this._bands=[],this._bandPatterns=new Map,this._captureT0Us=0,this._tNow=0,this._xMin=0,this._xMax=this.windowSeconds,this._viewA=0,this._viewB=0,this._lastPointer=null,this._pinnedInspect=null,this._lastLiveDrawMs=0,this._syncKey=`tsg-sync-${Math.random().toString(36).slice(2)}`,this._sync={key:this._syncKey},this._tooltipEl=typeof document<"u"?document.createElement("div"):null,this._tooltipEl&&(this._tooltipEl.className="tsg-tooltip",this._tooltipEl.hidden=!0,document.body?.appendChild?.(this._tooltipEl)),this._gapAc=new AbortController,t&&(this._wireGapHover(t,this._gapAc.signal),this._wirePlotInteraction(t,this._gapAc.signal)),this._applyConfig(this.config,{force:!0})}get subplots(){return this._subplots}get xMin(){return this._xMin}get xMax(){return this._xMax}get liveLock(){return this.live}setDataSource(t){this.dataSource=t||null,this.dirty=!0}setConfig(t,{force:e=!1}={}){let n=Un(t||{}),i=this._applyConfig(n,{force:e});return this.dirty=!0,i}_applyConfig(t,{force:e=!1}={}){let n=JSON.stringify({plots:t.plots.map(o=>[o.id,o.label,o.axes.map(a=>[a.id,a.side,a.label,a.unit])]),series:t.series.map(o=>[o.id,o.plotId,o.axisId,o.color,o.width,o.unit])});this.config=t;for(let o of t.series)this._visibleBySeries.has(o.id)||this._visibleBySeries.set(o.id,o.defaultOn);for(let o of t.markers)this._visibleByMarker.has(o.id)||this._visibleByMarker.set(o.id,o.defaultOn);for(let o of t.plots){let a=o.axes.length>1;for(let f of o.axes){let _=pr(o.id,f.id,a);!this._yLimits.has(_)&&f.limit&&f.limit.mode!=="auto"&&this._yLimits.set(_,{...f.limit})}}let i=t.timeline.persistKey?La(t.timeline.persistKey):null;for(let o of t.plots)if(!this._plotRatios.has(o.id)){let a=i&&Number.isFinite(Number(i[o.id]))&&Number(i[o.id])>0?Number(i[o.id]):o.heightRatio;this._plotRatios.set(o.id,a)}return!e&&n===this._configSig&&this._subplots.length===t.plots.length?!1:(this._configSig=n,this._rebuildSubplots(),!0)}addPlot(t){this.setConfig(us(this.config,t),{force:!0})}removePlot(t){this._plotRatios.delete(String(t)),this.setConfig(hs(this.config,t),{force:!0})}addSeries(t){this.setConfig(fs(this.config,t),{force:!0})}removeSeries(t){this._visibleBySeries.delete(String(t)),this.setConfig(ds(this.config,t),{force:!0})}isSeriesVisible(t){if(this._visibleBySeries.has(t))return!!this._visibleBySeries.get(t);let e=this.config.series.find(n=>n.id===t);return e?!!e.defaultOn:!0}setSeriesVisible(t,e){let n=!!e;this._visibleBySeries.set(t,n),this.dirty=!0;for(let i of this._subplots){let o=i.series.findIndex(a=>a.id===t);o>=0&&i.chart.setSeries(o+1,{show:n})}this._syncHiddenSubplots(),this.resize()}isMarkerVisible(t){if(this._visibleByMarker.has(t))return!!this._visibleByMarker.get(t);let e=this.config.markers.find(n=>n.id===t);return e?!!e.defaultOn:!1}setMarkerVisible(t,e){this._visibleByMarker.set(t,!!e),this.dirty=!0}setMarkerSelection(t,e){e==null||e<0?this._selectedMarkers.delete(t):this._selectedMarkers.set(t,e),this.dirty=!0}getPlotRatios(){let t={};for(let e of this._subplots)t[e.plot.id]=Number(e.grow.toFixed(4));return t}setPlotRatios(t,{persist:e=!0}={}){if(t){if(Array.isArray(t))this._subplots.forEach((n,i)=>{let o=Number(t[i]);Number.isFinite(o)&&o>0&&(n.grow=o,this._plotRatios.set(n.plot.id,o),n.el?.style&&(n.el.style.flex=`${o} 1 0`))});else if(typeof t=="object")for(let n of this._subplots){let i=Number(t[n.plot.id]);Number.isFinite(i)&&i>0&&(n.grow=i,this._plotRatios.set(n.plot.id,i),n.el?.style&&(n.el.style.flex=`${i} 1 0`))}e&&this.config.timeline.persistKey&&br(this.config.timeline.persistKey,this.getPlotRatios()),this.onRatiosChange?.(this.getPlotRatios()),this.resize()}}resetPlotRatios(){let t={};for(let e of this._subplots)t[e.plot.id]=e.plot.heightRatio||1;this.setPlotRatios(t)}_resolveAxisEntry(t){for(let e of this._subplots){let n=e.axes.length>1;for(let i of e.axes){let o=pr(e.plot.id,i.spec.id,n);if(t===o||!n&&t===e.plot.id||t===i.spec.id)return{key:o,sub:e,ax:i}}}return{key:t,sub:null,ax:null}}getAxisLimit(t){let{key:e}=this._resolveAxisEntry(t),n=this._yLimits.get(e)||this._yLimits.get(t);return n?{mode:n.mode,min:n.min,max:n.max}:{mode:"auto",min:null,max:null}}setAxisLimit(t,e){if(!t)return!1;let{key:n,ax:i}=this._resolveAxisEntry(t);if(!e||e.mode==="auto")return this._yLimits.delete(n),this._yLimits.delete(t),this.dirty=!0,!0;if(e.mode==="lock"){let b=Number.isFinite(Number(e.min))&&e.min!==null&&e.min!==""?Number(e.min):i?.yRange?i.yRange[0]:null,g=Number.isFinite(Number(e.max))&&e.max!==null&&e.max!==""?Number(e.max):i?.yRange?i.yRange[1]:null;return this._yLimits.set(n,{mode:"lock",min:b,max:g}),this.dirty=!0,!0}let o=e.min,a=e.max,f=o!=null&&o!==""&&Number.isFinite(Number(o))?Number(o):null,_=a!=null&&a!==""&&Number.isFinite(Number(a))?Number(a):null;return f===null&&_===null?(this._yLimits.delete(n),this.dirty=!0,!0):f!==null&&_!==null&&_<=f?!1:(this._yLimits.set(n,{mode:"manual",min:f,max:_}),this.dirty=!0,!0)}setAxisLock(t,e){return this.setAxisLimit(t,e?{mode:"lock"}:{mode:"auto"})}resetAllAxisLimits(){this._yLimits.clear(),this.dirty=!0}hasCustomLimits(){for(let t of this._yLimits.values())if(t&&t.mode!=="auto")return!0;return!1}isAxisLocked(t){return this.getAxisLimit(t).mode!=="auto"}setLiveLock(t){let e=!!t;if(this.dirty=!0,!e&&this.live&&this._subplots.length){let i=this._subplots[0].chart.scales.x;Number.isFinite(i.min)&&Number.isFinite(i.max)&&(this._xMin=i.min,this._xMax=i.max)}let n=this.live!==e;this.live=e,n&&this.onLiveChange?.(e),this.live||this._notifyViewChange()}setLive(t){this.setLiveLock(t)}setWindowSeconds(t){let e=En(Number(t)||10,this.config.timeline.minSpanSec,this.config.timeline.maxSpanSec);this.dirty=!0,this.windowSeconds=e,Number.isFinite(this._xMax)&&(this._xMin=this._xMax-e,this._applyXScales(),this._notifyViewChange()),this.onWindowChange?.(e)}setViewRange(t,e){if(!Number.isFinite(t)||!Number.isFinite(e)||!(e>t))return;let n=En(e-t,this.config.timeline.minSpanSec,this.config.timeline.maxSpanSec);this.dirty=!0,this.live&&(this.live=!1,this.onLiveChange?.(!1)),this._xMin=t,this._xMax=t+n,this.windowSeconds=n,this._applyXScales(),this.onWindowChange?.(n),this._notifyViewChange()}showWholeRange(t){let e=En(t>0?t:1,this.config.timeline.minSpanSec,this.config.timeline.maxSpanSec);this.dirty=!0,this.live&&(this.live=!1,this.onLiveChange?.(!1)),this.windowSeconds=e,this._xMin=0,this._xMax=e,this._applyXScales(),this.onWindowChange?.(e),this._notifyViewChange()}_teardownSubplots(){this._ac?.abort(),this._ac=null;for(let t of this._splitters)t.destroy();this._splitters=[];for(let t of this._subplots)try{t.chart?.destroy()}catch{}this._subplots=[],this._plotArea?.replaceChildren?.()}_rebuildSubplots(){this._teardownSubplots(),!(!this._plotArea||!this.config.plots.length)&&(this._ac=new AbortController,this.config.plots.forEach((t,e)=>{if(e>0){let b=document.createElement("div");b.className="tsg-splitter",b.dataset.splitter=String(e-1),b.title="Drag to resize plots (double-click to reset)",this._plotArea.appendChild(b);let g=null,d=0,k=0,C=Ho(b,{axis:"y",onStart:()=>{g=this._adjacentVisiblePair(e-1),g&&(d=g.top.el.clientHeight||150,k=g.bot.el.clientHeight||150)},onDrag:A=>{if(!g)return;let E=g.top.plot.minHeightPx||84,x=g.bot.plot.minHeightPx||84,v=d+k;if(v<=E+x)return;let F=En(d+A,E,v-x),M=v-F;g.top.grow=F,g.bot.grow=M,this._plotRatios.set(g.top.plot.id,F),this._plotRatios.set(g.bot.plot.id,M),g.top.el.style.flex=`${F} 1 0`,g.bot.el.style.flex=`${M} 1 0`,this.resize()},onEnd:()=>{this.config.timeline.persistKey&&br(this.config.timeline.persistKey,this.getPlotRatios()),this.onRatiosChange?.(this.getPlotRatios()),this.resize()},onReset:()=>this.resetPlotRatios()});this._splitters.push(C)}let n=document.createElement("div");n.className="tsg-chart",n.dataset.plot=t.id;let i=this._plotRatios.get(t.id)||t.heightRatio||1;n.style.flex=`${i} 1 0`,n.style.minHeight=`${t.minHeightPx||84}px`,this._plotArea.appendChild(n);let o=this.config.series.filter(b=>b.plotId===t.id),a=t.axes.map((b,g)=>({spec:b,scaleKey:Zc(b,g),limitKey:pr(t.id,b.id,t.axes.length>1),yRange:b.defaultRange?[...b.defaultRange]:[0,1]})),f={plot:t,el:n,chart:null,series:o,axes:a,envelopes:[],offscreen:[],grow:i},_=new $o(this._mkOpts(n,f,e),this._emptyData(o.length),n);_.over?.style&&(_.over.style.touchAction="none"),f.chart=_,this._subplots.push(f)}),this._syncHiddenSubplots(),this.resize())}_adjacentVisiblePair(t){let e=null;for(let i=t;i>=0;i--)if(this._subplots[i]&&!this._subplots[i].el.hidden){e=this._subplots[i];break}let n=null;for(let i=t+1;i<this._subplots.length;i++)if(this._subplots[i]&&!this._subplots[i].el.hidden){n=this._subplots[i];break}return e&&n?{top:e,bot:n}:null}_emptyData(t){let e=[[]];for(let n=0;n<t;n++)e.push([]);return e}_mkOpts(t,e,n){let i=new Map(e.axes.map(d=>[d.spec.id,d])),o=e.axes[0]?.scaleKey||"y",a=[{}];for(let d of e.series){let k=i.get(d.axisId)||e.axes[0];a.push({label:d.label,scale:k?k.scaleKey:o,stroke:d.color,width:d.width||1.25,points:{show:!1},show:this.isSeriesVisible(d.id)})}let f={x:{time:!1}},b=[Na({values:this.config.timeline.xMode==="wallClock"?(d,k)=>k.map(C=>gr(this._captureT0Us+C*1e6).slice(0,8)):void 0})];e.axes.forEach((d,k)=>{f[d.scaleKey]={};let C=d.spec.side==="right"?1:3,A=d.spec.color||e.axes.length>1&&e.series.find(E=>E.axisId===d.spec.id)?.color||mr;b.push(Na({scale:d.scaleKey,side:C,stroke:A,label:d.spec.label||d.spec.unit||"",grid:k===0?{stroke:Ca,width:1}:{show:!1},values:typeof d.spec.formatValue=="function"?(E,x)=>x.map(v=>d.spec.formatValue(v)):void 0}))});let g={setCursor:[d=>this._onSetCursor(d)],drawClear:[d=>this._drawBands(d)],drawAxes:[d=>this._drawEnvelopes(d,e)],draw:[d=>{this._drawMarkers(d,e,n),this._drawOffscreenIndicators(d,e)}]};return{width:t.clientWidth||600,height:Math.max(60,(t.clientHeight||200)-ka),title:e.plot.label,series:a,scales:f,axes:b,cursor:{sync:this._sync,points:{size:5}},legend:{show:!1},hooks:g}}_syncHiddenSubplots(){for(let n of this._subplots){if(!n.plot.collapsible){n.el.hidden=!1;continue}let i=n.series.length===0||n.series.some(o=>this.isSeriesVisible(o.id));n.el.hidden=!i}let t=this._plotArea?.querySelectorAll?.(".tsg-splitter")||[],e=new Set;t.forEach((n,i)=>{let o=this._adjacentVisiblePair(i),a=o?`${o.top.plot.id}->${o.bot.plot.id}`:"";o&&!e.has(a)?(e.add(a),n.hidden=!1):n.hidden=!0})}resize(){this.dirty=!0;for(let t of this._subplots){if(t.el.hidden)continue;let e=t.el.clientWidth,n=t.el.clientHeight-ka;e>0&&n>0&&(t.chart.setSize({width:e,height:n}),t.chart.syncRect(!0))}}_shownWidth(){for(let t of this._subplots)if(!t.el.hidden&&t.chart.over.offsetParent!==null&&t.chart.width>0)return t.chart.width;return 0}_applyXScales(){for(let t of this._subplots)t.chart.setScale("x",{min:this._xMin,max:this._xMax})}update(t=null){if(!this._subplots.length||!this.dataSource)return!1;if(this.live&&!t?.force&&Ks()){let H=Date.now();if(H-this._lastLiveDrawMs<qc)return!1;this._lastLiveDrawMs=H}let e=this.dataSource,n=e.getLiveRing?.()??null,i=e.getBounds?.()??{startUs:0,endUs:0},o=e.getT0Us?.()??i.startUs??0;this._captureT0Us=o,n&&n.n>0?this._tNow=n.tUs[n.at(n.n-1)]:i.endUs>0&&(this._tNow=i.endUs);let a=this._tNow;if(this.live&&!a&&!n?.n&&!(i.endUs>i.startUs))return!1;this.live&&(this._xMax=(a-o)*1e-6,this._xMin=this._xMax-this.windowSeconds);let f=o+this._xMin*1e6,_=o+this._xMax*1e6;this._viewA=f,this._viewB=_;let b=this._shownWidth()||600;this.lastView={a:f,b:_,plotPx:b};let g=e.getChunks?e.getChunks(f,_,b):{chunks:[],fallbackChunks:[],liveIsThrottled:!1},d=Array.isArray(g)?g:g?.chunks||[],k=Array.isArray(g)?[]:g?.fallbackChunks||[],C=Array.isArray(g)?!1:!!g?.liveIsThrottled;this._bands=e.getCoverageBands?e.getCoverageBands(f,_,b):[];let A=e.getHoles?e.getHoles():null,E=e.getAnchors?e.getAnchors():t?.anchors,x=[],v=new Set,F=new Map(this.config.series.map(H=>[H.id,H])),M=H=>{!H||v.has(H.id)||(H.integrateFrom&&F.has(H.integrateFrom)&&M(F.get(H.integrateFrom)),v.add(H.id),x.push(H))};for(let H of this.config.series)this.isSeriesVisible(H.id)&&M(H);let B=er({a:f,b:_,t0Us:o,plotPx:b,seriesSpecs:x,nCh:n?.nCh??(d[0]?.nCh||k[0]?.nCh||this.config.series.length||1),vbusIdx:n?.vbusIdx??0,ibusIdx:n?.ibusIdx??1,chunks:d,fallbackChunks:k,liveIsThrottled:C,ring:n,breaks:this._bands,holes:A,anchors:E,anchorEnergyNwh:t?.anchorEnergyNwh??E?.energyNwh});this._lastSeries=B;let W=null;for(let H of this._subplots){if(H.el.hidden)continue;let O=[B.xs],K=[],Z=new Map;for(let z of H.axes)Z.set(z.spec.id,{lo:1/0,hi:-1/0});let q=new Map(H.axes.map(z=>[z.spec.id,z]));for(let z of H.series){let _t=B.ysById.get(z.id);if(_t?this.isSeriesVisible(z.id)&&(_t=Aa(_t)):(W||(W=new Float64Array(B.xs.length).fill(NaN)),_t=W),O.push(_t),this.isSeriesVisible(z.id)){let ie=q.get(z.axisId)||H.axes[0],vt=Z.get(ie.spec.id),fe=B.loById.get(z.id),it=B.hiById.get(z.id);if(fe<vt.lo&&(vt.lo=fe),it>vt.hi&&(vt.hi=it),z.envelope){let St=B.yMinById.get(z.id),Ce=B.yMaxById.get(z.id);if(St&&Ce){let Ue=!1,bn=Math.min(B.xs.length,St.length,Ce.length);for(let be=0;be<bn;be++)if(Number.isFinite(St[be])&&Number.isFinite(Ce[be])&&Ce[be]-St[be]>1e-6){Ue=!0;break}Ue&&K.push({s:z,scaleKey:ie.scaleKey,xs:B.xs,yMin:St,yMax:Ce})}}}}H.envelopes=K;for(let z of H.axes){let _t=Z.get(z.spec.id);z.yRange=Ta(this.getAxisLimit(z.limitKey),_t.lo,_t.hi,z.yRange,z.spec.autoPad)}let lt=[];H.series.forEach((z,_t)=>{if(!this.isSeriesVisible(z.id))return;let ie=q.get(z.axisId)||H.axes[0],vt=Fa(B.xs,O[_t+1],ie.yRange[0],ie.yRange[1],{envMin:B.yMinById.get(z.id)||null,envMax:B.yMaxById.get(z.id)||null});(vt.over||vt.under)&&lt.push({s:z,over:vt.over,under:vt.under})}),H.offscreen=lt,H.chart.setData(O,!1);for(let z of H.axes)H.chart.setScale(z.scaleKey,{min:z.yRange[0],max:z.yRange[1]})}return this._applyXScales(),this._pinnedInspect&&this._renderPinnedInspect(this._pinnedInspect.idx),!0}_bandPattern(t,e,n){let i=`${e}@${n}`,o=this._bandPatterns.get(i);if(o)return o;let a=Math.round(14*n),f=document.createElement("canvas");f.width=f.height=a;let _=f.getContext("2d");if(!_||typeof t.createPattern!="function")return"rgba(148,163,184,0.12)";let b=(g,d,k)=>{_.strokeStyle=g,_.lineWidth=k;for(let C of[-1,0,1])_.beginPath(),_.moveTo(d+C*a,a),_.lineTo(d+(C+1)*a,0),_.stroke()};return e==="loading"?(b("rgba(239, 68, 68, 0.42)",0,a*.16),b("rgba(250, 204, 21, 0.38)",a/2,a*.16)):e==="refining"?(_.fillStyle="rgba(56, 189, 248, 0.05)",_.fillRect(0,0,a,a),b("rgba(56, 189, 248, 0.18)",0,Math.max(1,n))):(_.fillStyle="rgba(148, 163, 184, 0.07)",_.fillRect(0,0,a,a),b("rgba(148, 163, 184, 0.32)",0,Math.max(1,n))),o=t.createPattern(f,"repeat"),this._bandPatterns.set(i,o),o}_drawBands(t){let e=this._bands;if(!e||!e.length)return;let n=t.ctx,i=typeof window<"u"&&window.devicePixelRatio||1,o=this._captureT0Us,a=t.bbox.left,f=t.bbox.left+t.bbox.width,_=t.bbox.top,b=t.bbox.height;n.save();for(let g of e){let d=t.valToPos((g.from-o)*1e-6,"x",!0),k=t.valToPos((g.to-o)*1e-6,"x",!0);if(!Number.isFinite(d)||!Number.isFinite(k)||(d=Math.max(a,d),k=Math.min(f,k),k-d<1))continue;n.fillStyle=this._bandPattern(n,g.kind,i),n.fillRect(d,_,k-d,b);let C=g.kind==="loading"?"loading\u2026":g.kind==="refining"?"refining\u2026":"no data";n.font=`${Math.round(11*i)}px system-ui, sans-serif`;let A=typeof n.measureText=="function"?n.measureText(C).width:48;k-d>A+12*i&&(n.fillStyle=g.kind==="loading"?"rgba(254, 240, 138, 0.85)":g.kind==="refining"?"rgba(186, 230, 253, 0.72)":"rgba(203, 213, 225, 0.75)",n.textAlign="center",n.textBaseline="top",n.fillText(C,(d+k)/2,_+4*i))}n.restore()}_drawEnvelopes(t,e){let n=e?.envelopes;if(!n||!n.length)return;let i=t.ctx;if(!i||typeof i.beginPath!="function"||typeof i.fill!="function"||t.bbox.width<=0||t.bbox.height<=0)return;let o=typeof window<"u"&&window.devicePixelRatio||1;i.save(),i.beginPath(),i.rect(t.bbox.left,t.bbox.top,t.bbox.width,t.bbox.height),i.clip();for(let a of n){let{s:f,scaleKey:_,xs:b,yMin:g,yMax:d}=a,k=Math.min(b.length,g.length,d.length);if(!k)continue;i.fillStyle=f.color,i.globalAlpha=.18;let C=0;for(;C<k;){for(;C<k&&(!Number.isFinite(b[C])||!Number.isFinite(g[C])||!Number.isFinite(d[C]));)C++;if(C>=k)break;let A=C;for(;C<k&&Number.isFinite(b[C])&&Number.isFinite(g[C])&&Number.isFinite(d[C]);)C++;let E=C-1;if(E===A){let v=t.valToPos(b[A],"x",!0),F=t.valToPos(d[A],_,!0),M=t.valToPos(g[A],_,!0);if(Number.isFinite(v)&&Number.isFinite(F)&&Number.isFinite(M)){let B=Math.max(1,Math.abs(M-F));i.fillRect(v-o,Math.min(F,M),Math.max(2,2*o),B)}continue}i.beginPath();let x=!1;for(let v=A;v<=E;v++){let F=t.valToPos(b[v],"x",!0),M=t.valToPos(d[v],_,!0);!Number.isFinite(F)||!Number.isFinite(M)||(x?i.lineTo(F,M):(i.moveTo(F,M),x=!0))}if(x){for(let v=E;v>=A;v--){let F=t.valToPos(b[v],"x",!0),M=t.valToPos(g[v],_,!0);!Number.isFinite(F)||!Number.isFinite(M)||i.lineTo(F,M)}i.closePath(),i.fill()}}}i.restore()}_iterMarkerEvents(t,e,n,i){let o=this.dataSource?.getMarkers?.(t);if(o){if(Array.isArray(o)){for(let a=0;a<o.length;a++){let f=o[a];!f||f.tUs<e||f.tUs>n||i(f,a)}return}if(typeof o.n=="number"&&typeof o.get=="function"){let a=typeof o.lowerBound=="function"?o.lowerBound(e):0,f=typeof o.lowerBound=="function"?o.lowerBound(n+1):o.n;for(let _=a;_<f&&_<o.n;_++){let b=o.get(_);b&&b.tUs>=e&&b.tUs<=n&&i(b,_)}}}}_markerAppliesToPlot(t,e,n){return t.plotIds==="all"?!0:Array.isArray(t.plotIds)?t.plotIds.includes(e):n===0}_drawMarkers(t,e,n){if(!this.config.markers.length||!this.dataSource)return;let i=t.ctx,o=this._captureT0Us,a=typeof window<"u"&&window.devicePixelRatio||1,f=t.bbox.top,_=t.bbox.top+t.bbox.height,b=(g,d,k=1,C=null)=>{let A=t.valToPos(g,"x",!0);A<t.bbox.left||A>t.bbox.left+t.bbox.width||(i.save(),i.strokeStyle=d,i.lineWidth=a*k,i.beginPath(),i.moveTo(A,f),i.lineTo(A,_),i.stroke(),C&&(i.font=`600 ${Math.round(10*a)}px system-ui, sans-serif`,i.fillStyle=d,i.textAlign="left",i.textBaseline="top",i.fillText(C,A+3*a,f+3*a)),i.restore())};for(let g of this.config.markers){if(!this._markerAppliesToPlot(g,e.plot.id,n))continue;let d=this.isMarkerVisible(g.id),k=this._selectedMarkers.get(g.id)??-1;if(this._iterMarkerEvents(g.id,this._viewA,this._viewB,(C,A)=>{if(A===k)return;let E=g.colorFor(C,{visible:d});if(!E)return;let x=g.labelFor?g.labelFor(C):null;b((C.tUs-o)*1e-6,E,1,x)}),k>=0){let C=this.dataSource?.getMarkers?.(g.id),A=Array.isArray(C)?C[k]:C&&typeof C.get=="function"&&k<C.n?C.get(k):null;A&&b((A.tUs-o)*1e-6,g.selectedColor||"#ffd933",2,g.labelFor?g.labelFor(A):null)}}}_drawOffscreenIndicators(t,e){let n=e?.offscreen;if(!n||!n.length)return;let i=t.ctx;if(!i||typeof i.fillRect!="function")return;let o=typeof window<"u"&&window.devicePixelRatio||1,a=t.bbox.left,f=t.bbox.left+t.bbox.width,_=t.bbox.top,b=t.bbox.top+t.bbox.height;if(t.bbox.width<=0||t.bbox.height<=0)return;let g=Math.max(2,Math.round(2*o)),d=Math.round(10.5*o),k=Math.round(5*o),C=Math.round(2.5*o),A=Math.round(4*o),E=d+C*2,x=Math.round(3*o);i.save();for(let F of n){i.fillStyle=F.s.color;for(let[M,B,W]of[["over",F.over?.spans,_],["under",F.under?.spans,b-g]])if(B)for(let[H,O]of B){let K=t.valToPos(H,"x",!0),Z=t.valToPos(O,"x",!0);if(!(!Number.isFinite(K)||!Number.isFinite(Z))){if(Z<K&&([K,Z]=[Z,K]),Z-K<4*o){let q=(K+Z)/2;K=q-2*o,Z=q+2*o}K=Math.max(a,K),Z=Math.min(f,Z),Z>K&&i.fillRect(K,W,Z-K,g)}}}i.font=`600 ${d}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;let v=F=>{let M=[];for(let H of n){let O=F==="top"?H.over:H.under;if(!O)continue;let K=F==="top"?O.peak:O.trough,Z=t.valToPos(F==="top"?O.peakX:O.troughX,"x",!0),q=F==="top"?"\u25B2":"\u25BC",lt=H.s.unit?` ${H.s.unit}`:"",z=`${q} ${H.s.label} ${K.toFixed(H.s.decimals)}${lt}`,_t=typeof i.measureText=="function"?i.measureText(z).width:z.length*d*.62,ie=Math.ceil(_t+k*2),vt=Number.isFinite(Z)?Z-ie/2:a+A;M.push({text:z,color:H.s.color,w:ie,desiredX:vt})}if(!M.length)return;M.sort((H,O)=>H.desiredX-O.desiredX);let B=F==="top"?_+g+A:b-g-A-E,W=a+A;for(let H of M){let O=Math.max(a+A,f-A-H.w),K=En(H.desiredX,W,O);K+H.w>f-A&&(K=O),W=K+H.w+A,i.fillStyle="rgba(20,22,26,0.9)",i.strokeStyle=H.color,i.lineWidth=Math.max(1,o),i.beginPath(),typeof i.roundRect=="function"?i.roundRect(K,B,H.w,E,x):i.rect(K,B,H.w,E),i.fill(),i.stroke(),i.fillStyle="#f1f5f9",i.textAlign="left",i.textBaseline="middle",i.fillText(H.text,K+k,B+E/2)}};v("top"),v("bottom"),i.restore()}_handleTapPick(t,e,n){let i=t?.chart;if(!i)return;let o=i.over.getBoundingClientRect(),a=En(e-o.left,0,Math.max(0,o.width-1)),f=i.posToVal(a,"x"),_=Math.max(this.config.timeline.minSpanSec,this._xMax-this._xMin),b=Qc(_),g=null;for(let d of this.config.markers)d.pickable&&this._iterMarkerEvents(d.id,this._viewA,this._viewB,(k,C)=>{let A=(k.tUs-this._captureT0Us)*1e-6,E=Math.abs(A-f);E<(g?g.d:b)&&(g={markerId:d.id,idx:C,event:k,d:E})});g&&this.onMarkerPick?.({markerId:g.markerId,idx:g.idx,event:g.event}),n!=="mouse"&&this.pinInspectAtClientX(t,e)}pinInspectAtClientX(t,e){let n=t||this._subplots.find(f=>!f.el.hidden&&f.chart);if(!n?.chart)return null;let i=n.chart.over.getBoundingClientRect(),o=En(e-i.left,0,Math.max(0,i.width-1));n.chart.setCursor({left:o,top:Math.max(1,i.height/2)});let a=n.chart.cursor?.idx;return a==null||!n.chart.data?.[0]||a>=n.chart.data[0].length?null:(this._pinnedInspect={idx:a,tSec:n.chart.data[0][a]},this._renderPinnedInspect(a),this.onInspectChange?.(this._pinnedInspect),this._pinnedInspect)}clearPinnedInspect(){this._pinnedInspect=null,this._inspectBarEl&&(this._inspectBarEl.hidden=!0),this._clearCursor(),this.onInspectChange?.(null)}_collectInspection(t){let e=this._subplots.find(a=>!a.el.hidden&&a.chart?.data?.[0]?.length>t);if(!e)return null;let n=e.chart.data[0][t];if(!Number.isFinite(n))return null;let i=this.config.timeline.xMode==="wallClock"?gr(this._captureT0Us+n*1e6):`${Ea(n)} (${n.toFixed(3)} s)`,o=[];for(let a of this._subplots)a.el.hidden||a.series.forEach((f,_)=>{if(!this.isSeriesVisible(f.id))return;let b=a.chart.data[_+1]?.[t],g=b===null?NaN:b,d=this._lastSeries?.yMinById?.get(f.id)?.[t],k=this._lastSeries?.yMaxById?.get(f.id)?.[t];o.push({series:f,val:g,minVal:d,maxVal:k,text:Ua(f,g,d,k)})});return{idx:t,tSec:n,timeLabel:i,items:o}}_renderPinnedInspect(t){if(!this._inspectBarEl)return;let e=this._collectInspection(t);if(!e){this._inspectBarEl.hidden=!0;return}this._inspectBarEl.hidden=!1;let n=document.createElement("span");n.className="tsg-inspect-time",n.textContent=e.timeLabel;let i=document.createElement("span");i.className="tsg-inspect-vals";for(let a of e.items){let f=document.createElement("span");f.className="tsg-inspect-item";let _=document.createElement("span");_.className="tsg-dot",_.style.background=a.series.color,f.append(_,document.createTextNode(`${a.series.label}: ${a.text}`)),i.appendChild(f)}let o=document.createElement("button");o.type="button",o.className="tsg-inspect-close",o.ariaLabel="Close inspection",o.textContent="\xD7",o.addEventListener("click",()=>this.clearPinnedInspect()),this._inspectBarEl.replaceChildren(n,i,o)}_wireGapHover(t,e){t.addEventListener("pointermove",n=>{if(n.pointerType!=="mouse"||(this._lastPointer={x:n.clientX,y:n.clientY},n.target?.closest?.(".u-over")))return;let i=this._subplots.filter(b=>!b.el.hidden&&b.chart.over.offsetParent!==null);if(!i.length)return;let o=null,a=1/0;for(let b of i){let g=b.chart.over.getBoundingClientRect(),d=n.clientY<g.top?g.top-n.clientY:n.clientY>g.bottom?n.clientY-g.bottom:0;d<a&&(a=d,o={chart:b.chart,rect:g})}if(!o)return;let f=Math.max(0,Math.min(n.clientX-o.rect.left,o.rect.width-1)),_=Math.max(0,Math.min(n.clientY-o.rect.top,o.rect.height-1));o.chart.setCursor({left:f,top:_})},{signal:e}),t.addEventListener("pointerleave",()=>{this._pinnedInspect||this._clearCursor()},{signal:e})}_clearCursor(){this._lastPointer=null;for(let t of this._subplots)!t.el.hidden&&t.chart.over.offsetParent!==null&&t.chart.setCursor({left:-10,top:-10});this._tooltipEl&&(this._tooltipEl.hidden=!0)}_referenceSubplot(t){let e=t?.closest?.(".tsg-chart");if(e){let n=this._subplots.find(i=>i.el===e&&!i.el.hidden&&i.chart);if(n)return n}return this._subplots.find(n=>!n.el.hidden&&n.chart)||null}_wirePlotInteraction(t,e){let n=new Map,i=!1,o="undecided",a=null,f=0,_=0,b=0,g=0,d=0,k=0,C=null;t?.style&&(t.style.touchAction="none");let A=()=>{C&&(clearTimeout(C),C=null)},E=()=>{let[x,v]=[...n.values()];return{dist:Math.hypot(x.x-v.x,x.y-v.y),midX:(x.x+v.x)/2}};if(t.addEventListener("touchstart",x=>{x.target?.closest?.(".tsg-splitter")||x.touches&&x.touches.length>=2&&x.preventDefault()},{passive:!1,signal:e}),t.addEventListener("touchmove",x=>{x.target?.closest?.(".tsg-splitter")||(o==="pan"||o==="pinch"||x.touches&&x.touches.length>=2)&&x.preventDefault()},{passive:!1,signal:e}),t.addEventListener("pointerdown",x=>{if(x.pointerType==="mouse"&&x.button!==0||x.target?.closest?.(".tsg-splitter"))return;let v=this._referenceSubplot(x.target);if(v){n.set(x.pointerId,{x:x.clientX,y:x.clientY,type:x.pointerType});try{t.setPointerCapture?.(x.pointerId)}catch{}if(n.size===1)i=!0,o="undecided",a=v,f=x.clientX,_=x.clientY,b=x.clientX,g=x.clientY,d=0,x.pointerType!=="mouse"&&(A(),C=setTimeout(()=>{C=null,i&&o==="undecided"&&this.pinInspectAtClientX(a,b)},340));else if(n.size===2){A(),i=!1,o="pinch",a=null,this._clearCursor();let F=E();d=F.dist,k=F.midX}(x.pointerType==="mouse"||n.size>=2)&&x.preventDefault()}},{signal:e}),typeof window<"u"){window.addEventListener("pointermove",v=>{let F=n.get(v.pointerId);if(!F)return;F.x=v.clientX,F.y=v.clientY;let M=this._referenceSubplot(null);if(!M)return;let B=M.chart,W=B.over.getBoundingClientRect();if(!(W.width>0))return;if(n.size>=2){let{dist:q,midX:lt}=E();if(q>=Gi&&d>=Gi){let z=(k-W.left)/W.width,_t=(lt-W.left)/W.width;this._applyPinch(z,_t,d,q),d=q,k=lt}else d<Gi&&q>=Gi&&(d=q,k=lt);return}if(!i)return;let H=v.clientX-b,O=v.clientY-g;if(o==="undecided"){let q=v.pointerType!=="mouse"&&t.scrollHeight>t.clientHeight+4;if(o=Ia(H,O,1,{thresholdPx:jc,canScrollY:q}),o==="undecided")return;A()}if(o==="scroll"){t.scrollTop-=v.clientY-_,_=v.clientY;return}let K=B.posToVal(v.clientX-W.left,"x"),Z=B.posToVal(f-W.left,"x");this._panBy(Z-K),f=v.clientX,_=v.clientY},{signal:e});let x=v=>{if(!n.delete(v.pointerId))return;if(A(),n.size===1){let[W]=[...n.values()];i=!0,o="pan",a=null,f=W.x,_=W.y,b=W.x,g=W.y,d=0;return}if(n.size>1)return;let F=i,M=o==="undecided",B=a;i=!1,o="undecided",a=null,d=0,F&&M&&B&&this._handleTapPick(B,v.clientX,v.pointerType),v.pointerType!=="mouse"&&!this._pinnedInspect&&this._clearCursor()};window.addEventListener("pointerup",x,{signal:e}),window.addEventListener("pointercancel",x,{signal:e})}t.addEventListener("wheel",x=>{if(x.target?.closest?.(".tsg-splitter"))return;let v=this._referenceSubplot(x.target);if(!v)return;x.preventDefault();let F=v.chart,M=F.over.getBoundingClientRect(),B=F.posToVal(x.clientX-M.left,"x");this._zoomAround(B,x.deltaY>0?Sa:1/Sa)},{passive:!1,signal:e})}_panBy(t){this.live&&!this.config.timeline.allowUnlockOnPan||(this._xMin+=t,this._xMax+=t,this._applyXRange())}_applyPinch(t,e,n,i){let o=Pa({xMin:this._xMin,xMax:this._xMax,live:this.live,prevMidFrac:t,curMidFrac:e,prevDist:n,curDist:i,minSpan:this.config.timeline.minSpanSec,maxSpan:this.config.timeline.maxSpanSec});o&&(this._xMin=o.xMin,this._xMax=o.xMax,this.windowSeconds=o.spanSeconds,this.dirty=!0,this._applyXScales(),this.onWindowChange?.(o.spanSeconds),this._notifyViewChange())}_zoomAround(t,e){let n=this.config.timeline.minSpanSec,i=this.config.timeline.maxSpanSec,o=Math.max(n,this._xMax-this._xMin),a=En(o*e,n,i);if(this.live)this.windowSeconds=a,this._xMin=this._xMax-a;else{let f=a/o,_=t-(t-this._xMin)*f;this._xMin=_,this._xMax=_+a,this.windowSeconds=a}this.dirty=!0,this._applyXScales(),this.onWindowChange?.(a),this._notifyViewChange()}_applyXRange(){this.live&&(this.live=!1,this.onLiveChange?.(!1)),this.dirty=!0,this._applyXScales(),this._notifyViewChange()}_notifyViewChange(){let t=Math.max(0,Math.floor(this._captureT0Us+this._xMin*1e6)),e=Math.max(0,Math.ceil(this._captureT0Us+this._xMax*1e6)),n=this._shownWidth()||this.lastView?.plotPx||600;e>t&&(this.lastView={a:t,b:e,plotPx:n}),this.onViewChange?.({xMin:this._xMin,xMax:this._xMax,spanSeconds:Math.max(0,this._xMax-this._xMin),live:this.live,fromUs:t,toUs:e})}_onSetCursor(t){let e=t.cursor.idx;if(this._pinnedInspect){this._tooltipEl&&(this._tooltipEl.hidden=!0);return}if(e==null||!this._lastSeries?.xs?.length){this._tooltipEl&&(this._tooltipEl.hidden=!0);return}let n=this._collectInspection(e);if(!n||!this._tooltipEl){this._tooltipEl&&(this._tooltipEl.hidden=!0);return}let i=[`Timestamp: ${n.timeLabel}`];for(let M of n.items)i.push(`${M.series.label}: ${M.text}`);if(typeof this.config.formatTooltipFooter=="function"){let M=this.config.formatTooltipFooter({tSec:n.tSec,tUs:this._captureT0Us+n.tSec*1e6,items:n.items,dataSource:this.dataSource});Array.isArray(M)?i.push(...M.filter(Boolean)):typeof M=="string"&&M&&i.push(M)}this._tooltipEl.hidden=!1,this._tooltipEl.innerHTML=i.join("<br>");let o=t.over.getBoundingClientRect(),a=this._lastPointer,f=typeof window<"u"?window.scrollX:0,_=typeof window<"u"?window.scrollY:0,b=f+(a?a.x:o.left+(t.cursor.left??0)),g=_+(a?a.y:o.top+(t.cursor.top??0)),d=12,k=2,C=this._tooltipEl.offsetWidth||160,A=this._tooltipEl.offsetHeight||60,E=f+(document.documentElement?.clientWidth||1024),x=_+(document.documentElement?.clientHeight||768),v=b+d;v+C>E-k&&(v=b-d-C),v=Math.max(f+k,Math.min(v,E-k-C));let F=g+d;F+A>x-k&&(F=g-d-A),F=Math.max(_+k,Math.min(F,x-k-A)),this._tooltipEl.style.left=`${v}px`,this._tooltipEl.style.top=`${F}px`}destroy(){this._gapAc?.abort(),this._teardownSubplots(),this._tooltipEl?.remove?.(),this._tooltipEl=null}};var to=class{constructor(t,e={},n=null,i={}){if(!t)throw new Error("TimeSeriesGraphView: container element is required");Wo(),this.container=t,this.config=Un(e),this.dataSource=n||null,this._popoverHost=i.popoverHost||null,this._onViewChangeCb=i.onViewChange||null,this._onLiveChangeCb=i.onLiveChange||null,this._onMarkerPickCb=i.onMarkerPick||null,this._onWindowChangeCb=i.onWindowChange||null,this._syncingSlider=!1,this._unsubDs=null,this._ro=null,this._ac=new AbortController,this._buildDom(),this.chart=new ys(this._plotArea,{config:this.config,dataSource:this.dataSource,inspectBarEl:this._inspectBar,onMarkerPick:o=>this._onMarkerPickCb?.(o),onLiveChange:o=>{this._paintLiveBtn(o),this._onLiveChangeCb?.(o)},onWindowChange:o=>{this._syncWindowUi(o),this._onWindowChangeCb?.(o)},onViewChange:o=>{this.dataSource?.requestViewport?.(o.fromUs,o.toUs,{plotPx:this.chart.lastView?.plotPx||600,immediate:!1}),this._onViewChangeCb?.(o)}}),this._wireControls(),this._wireResponsive(),this._bindDataSource(this.dataSource),this._paintLiveBtn(this.chart.live),this._syncWindowUi(this.chart.windowSeconds),this._rebuildChannelsPopover(),this._rebuildLimitsPopover()}_buildDom(){let t=this.config.ui,e=this.config.timeline.windows,n=Vs(this.config.timeline.defaultWindowSec,e);this.container.innerHTML=`
+`;
+function acquireTsGraphStyle() {
+  refCount++;
+  if (typeof document === "undefined" || document.getElementById(TSGRAPH_STYLE_ID)) return;
+  const st = document.createElement("style");
+  st.id = TSGRAPH_STYLE_ID;
+  st.textContent = `${UPLOT_CSS}
+${TSGRAPH_CSS}`;
+  document.head.appendChild(st);
+}
+function releaseTsGraphStyle() {
+  refCount = Math.max(0, refCount - 1);
+  if (refCount === 0 && typeof document !== "undefined") {
+    document.getElementById(TSGRAPH_STYLE_ID)?.remove();
+  }
+}
+
+// web/js/libs/tsgraph/src/splitter.js
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(v, hi));
+}
+function makeSplitter(handle, {
+  axis = "y",
+  shouldStart,
+  onStart,
+  onDrag,
+  onEnd,
+  onReset
+} = {}) {
+  let activeId = null;
+  let startX = 0;
+  let startY = 0;
+  let moved = false;
+  let lastTapAt = 0;
+  let lastTapX = 0;
+  let lastTapY = 0;
+  const ac = new AbortController();
+  const opts = { signal: ac.signal };
+  handle.addEventListener("pointerdown", (e) => {
+    if (!e.isPrimary || e.pointerType === "mouse" && e.button !== 0 || e.button > 0) return;
+    if (shouldStart && !shouldStart(e)) return;
+    activeId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+    moved = false;
+    try {
+      handle.setPointerCapture?.(e.pointerId);
+    } catch {
+    }
+    handle.classList?.add("dragging");
+    if (typeof document !== "undefined" && document.body?.style) {
+      document.body.style.userSelect = "none";
+    }
+    onStart?.();
+    e.preventDefault();
+  }, opts);
+  if (typeof window !== "undefined") {
+    window.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== activeId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+      onDrag?.(axis === "x" ? dx : dy, { dx, dy });
+      e.preventDefault();
+    }, opts);
+    const end = (e) => {
+      if (e.pointerId !== activeId) return;
+      activeId = null;
+      try {
+        handle.releasePointerCapture?.(e.pointerId);
+      } catch {
+      }
+      handle.classList?.remove("dragging");
+      if (typeof document !== "undefined" && document.body?.style) {
+        document.body.style.userSelect = "";
+      }
+      onEnd?.();
+      if (!moved && e.type === "pointerup" && e.pointerType !== "mouse" && typeof onReset === "function") {
+        const now = Date.now();
+        if (now - lastTapAt <= 320 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 28) {
+          lastTapAt = 0;
+          onReset();
+        } else {
+          lastTapAt = now;
+          lastTapX = e.clientX;
+          lastTapY = e.clientY;
+        }
+      }
+    };
+    window.addEventListener("pointerup", end, opts);
+    window.addEventListener("pointercancel", end, opts);
+  }
+  if (typeof onReset === "function") {
+    handle.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      onReset();
+    }, opts);
+  }
+  if (handle.style) {
+    handle.style.cursor = axis === "x" ? "col-resize" : "row-resize";
+    handle.style.touchAction = "none";
+  }
+  return {
+    destroy() {
+      if (activeId !== null) {
+        activeId = null;
+        if (typeof document !== "undefined" && document.body?.style) {
+          document.body.style.userSelect = "";
+        }
+      }
+      ac.abort();
+    }
+  };
+}
+
+// web/js/libs/tsgraph/src/config.js
+var WINDOW_OPTIONS = Object.freeze([
+  1,
+  2,
+  5,
+  10,
+  15,
+  30,
+  60,
+  120,
+  300,
+  600,
+  900,
+  1800,
+  3600,
+  7200,
+  10800,
+  18e3,
+  28800,
+  43200,
+  86400
+]);
+var WINDOW_LABELS = Object.freeze([
+  "1s",
+  "2s",
+  "5s",
+  "10s",
+  "15s",
+  "30s",
+  "1m",
+  "2m",
+  "5m",
+  "10m",
+  "15m",
+  "30m",
+  "1h",
+  "2h",
+  "3h",
+  "5h",
+  "8h",
+  "12h",
+  "24h"
+]);
+var MIN_SPAN_SECONDS = 0.05;
+var MAX_SPAN_SECONDS = 86400;
+var DEFAULT_PALETTE = Object.freeze([
+  "#4fd07f",
+  "#e0625e",
+  "#3f95e0",
+  "#f59e0b",
+  "#c084fc",
+  "#40cce8",
+  "#f472b6",
+  "#a3e635"
+]);
+function formatSpanLabel(spanSeconds) {
+  const s = Number(spanSeconds);
+  if (!Number.isFinite(s) || s <= 0) return "--";
+  if (s < 1) return `${Math.round(s * 1e3)}ms`;
+  if (s < 60) {
+    return Math.abs(s - Math.round(s)) < 0.05 ? `${Math.round(s)}s` : `${s.toFixed(1)}s`;
+  }
+  if (s < 3600) {
+    const m = s / 60;
+    return Math.abs(m - Math.round(m)) < 0.05 ? `${Math.round(m)}m` : `${m.toFixed(1)}m`;
+  }
+  const h = s / 3600;
+  return Math.abs(h - Math.round(h)) < 0.05 ? `${Math.round(h)}h` : `${h.toFixed(1)}h`;
+}
+function nearestWindowIndex(spanSeconds, windows = WINDOW_OPTIONS) {
+  const list = Array.isArray(windows) && windows.length ? windows : WINDOW_OPTIONS;
+  const s = Math.max(1e-6, Number(spanSeconds) || list[0]);
+  const logS = Math.log(s);
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < list.length; i++) {
+    const d = Math.abs(logS - Math.log(Math.max(1e-6, list[i])));
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+function normalizeLimit(lim) {
+  if (!lim || typeof lim !== "object") return { mode: "auto", min: null, max: null };
+  const mode = lim.mode === "lock" ? "lock" : lim.mode === "manual" ? "manual" : "auto";
+  const min = lim.min !== null && lim.min !== void 0 && lim.min !== "" && Number.isFinite(Number(lim.min)) ? Number(lim.min) : null;
+  const max = lim.max !== null && lim.max !== void 0 && lim.max !== "" && Number.isFinite(Number(lim.max)) ? Number(lim.max) : null;
+  if (mode === "manual" && min !== null && max !== null && max <= min) {
+    return { mode: "auto", min: null, max: null };
+  }
+  return { mode, min, max };
+}
+function normalizeAxis(raw, fallbackId, fallbackLabel = "") {
+  const ax = raw && typeof raw === "object" ? raw : {};
+  const id = String(ax.id || fallbackId || "y");
+  const side = ax.side === "right" ? "right" : "left";
+  const unit = ax.unit != null ? String(ax.unit) : "";
+  const label = ax.label != null ? String(ax.label) : unit || fallbackLabel || id;
+  const decimals = Number.isInteger(ax.decimals) && ax.decimals >= 0 ? ax.decimals : 3;
+  const autoPad = Number.isFinite(Number(ax.autoPad)) && Number(ax.autoPad) >= 0 ? Number(ax.autoPad) : 0.08;
+  return {
+    id,
+    side,
+    label,
+    unit,
+    decimals,
+    autoPad,
+    color: ax.color ? String(ax.color) : null,
+    lockLabel: ax.lockLabel ? String(ax.lockLabel) : `Lock ${label || id}`,
+    formatValue: typeof ax.formatValue === "function" ? ax.formatValue : null,
+    limit: normalizeLimit(ax.limit),
+    defaultRange: Array.isArray(ax.defaultRange) && ax.defaultRange.length === 2 ? [ax.defaultRange[0], ax.defaultRange[1]] : null
+  };
+}
+function normalizePlot(raw, idx = 0) {
+  const p = raw && typeof raw === "object" ? raw : {};
+  const id = String(p.id || `plot_${idx}`);
+  const label = String(p.label ?? p.title ?? id);
+  const heightRatio = Number.isFinite(Number(p.heightRatio)) && Number(p.heightRatio) > 0 ? Number(p.heightRatio) : 1;
+  const minHeightPx = Number.isFinite(Number(p.minHeightPx)) && Number(p.minHeightPx) >= 48 ? Number(p.minHeightPx) : 84;
+  const collapsible = p.collapsible !== false;
+  let axes;
+  if (Array.isArray(p.axes) && p.axes.length > 0) {
+    const seen = /* @__PURE__ */ new Set();
+    axes = [];
+    p.axes.forEach((ax, aIdx) => {
+      const norm = normalizeAxis(ax, aIdx === 0 ? id : `${id}_y${aIdx}`, label);
+      if (seen.has(norm.id)) norm.id = `${norm.id}_${aIdx}`;
+      seen.add(norm.id);
+      axes.push(norm);
+    });
+  } else {
+    axes = [normalizeAxis({
+      id,
+      side: p.side || "left",
+      label: p.axisLabel ?? p.unit ?? "",
+      unit: p.unit ?? "",
+      decimals: p.decimals ?? 3,
+      autoPad: p.autoPad ?? 0.08,
+      lockLabel: p.lockLabel ?? `Lock ${label}`,
+      formatValue: p.formatValue,
+      limit: p.limit,
+      defaultRange: p.defaultRange
+    }, id, label)];
+  }
+  return {
+    id,
+    label,
+    heightRatio,
+    minHeightPx,
+    collapsible,
+    axes,
+    meta: p.meta ?? null
+  };
+}
+function normalizeSeries(raw, idx = 0, plotMap = /* @__PURE__ */ new Map(), firstPlotId = null) {
+  const s = raw && typeof raw === "object" ? raw : {};
+  const id = String(s.id || `series_${idx}`);
+  let plotId = s.plotId != null ? String(s.plotId) : firstPlotId;
+  if (!plotMap.has(plotId)) {
+    plotId = firstPlotId;
+  }
+  const plot = plotMap.get(plotId);
+  let axisId = s.axisId != null ? String(s.axisId) : plot?.axes[0]?.id ?? null;
+  if (plot && !plot.axes.some((a) => a.id === axisId)) {
+    axisId = plot.axes[0]?.id ?? null;
+  }
+  const axis = plot?.axes.find((a) => a.id === axisId) || null;
+  const derive = typeof s.derive === "function" ? s.derive : null;
+  const deriveBounds = typeof s.deriveBounds === "function" ? s.deriveBounds : null;
+  const integrateFrom = s.integrateFrom ? String(s.integrateFrom) : null;
+  const hasExplicitCol = Number.isInteger(s.colIdx);
+  const colIdx = hasExplicitCol ? s.colIdx : derive || integrateFrom ? null : idx;
+  return {
+    id,
+    plotId,
+    axisId,
+    colIdx,
+    chIdx: Number.isInteger(s.chIdx) ? s.chIdx : colIdx,
+    label: String(s.label ?? id),
+    chipLabel: String(s.chipLabel ?? s.label ?? id),
+    color: String(s.color || DEFAULT_PALETTE[idx % DEFAULT_PALETTE.length]),
+    unit: s.unit != null ? String(s.unit) : axis?.unit ?? "",
+    decimals: Number.isInteger(s.decimals) && s.decimals >= 0 ? s.decimals : axis?.decimals ?? 3,
+    defaultOn: s.defaultOn !== void 0 ? !!s.defaultOn : true,
+    envelope: s.envelope !== false,
+    width: Number.isFinite(Number(s.width)) && Number(s.width) > 0 ? Number(s.width) : 1.25,
+    derive,
+    deriveBounds,
+    integrateFrom,
+    integrateScale: Number.isFinite(Number(s.integrateScale)) && Number(s.integrateScale) !== 0 ? Number(s.integrateScale) : 1 / 3600,
+    // default seconds -> hours (e.g. W -> Wh)
+    maxGapSec: Number.isFinite(Number(s.maxGapSec)) && Number(s.maxGapSec) > 0 ? Number(s.maxGapSec) : 5,
+    anchorKey: s.anchorKey ? String(s.anchorKey) : null,
+    formatTooltip: typeof s.formatTooltip === "function" ? s.formatTooltip : null,
+    meta: s.meta ?? null
+  };
+}
+function normalizeMarker(raw, idx = 0) {
+  const m = raw && typeof raw === "object" ? raw : {};
+  const id = String(m.id || `marker_${idx}`);
+  return {
+    id,
+    label: String(m.label ?? id),
+    defaultOn: m.defaultOn !== void 0 ? !!m.defaultOn : true,
+    plotIds: m.plotIds === "all" || Array.isArray(m.plotIds) ? m.plotIds : "first",
+    colorFor: typeof m.colorFor === "function" ? m.colorFor : (() => String(m.color || "#f2f2f2")),
+    selectedColor: String(m.selectedColor || "#ffd933"),
+    labelFor: typeof m.labelFor === "function" ? m.labelFor : null,
+    formatTooltip: typeof m.formatTooltip === "function" ? m.formatTooltip : null,
+    pickable: m.pickable !== false
+  };
+}
+function normalizeConfig(rawConfig = {}) {
+  const cfg = rawConfig && typeof rawConfig === "object" ? rawConfig : {};
+  const rawPlots = Array.isArray(cfg.plots) ? cfg.plots : [];
+  const plots = [];
+  const plotMap = /* @__PURE__ */ new Map();
+  rawPlots.forEach((p, idx) => {
+    const norm = normalizePlot(p, idx);
+    if (plotMap.has(norm.id)) norm.id = `${norm.id}_${idx}`;
+    plotMap.set(norm.id, norm);
+    plots.push(norm);
+  });
+  const rawSeries = Array.isArray(cfg.series) ? cfg.series : [];
+  if (!plots.length && rawSeries.length) {
+    const defPlot = normalizePlot({
+      id: "main",
+      label: rawSeries[0]?.label || "Plot",
+      unit: rawSeries[0]?.unit || ""
+    }, 0);
+    plotMap.set(defPlot.id, defPlot);
+    plots.push(defPlot);
+  }
+  const firstPlotId = plots[0]?.id ?? null;
+  const series = [];
+  const seenSeries = /* @__PURE__ */ new Set();
+  rawSeries.forEach((s, idx) => {
+    const norm = normalizeSeries(s, idx, plotMap, firstPlotId);
+    if (seenSeries.has(norm.id)) norm.id = `${norm.id}_${idx}`;
+    seenSeries.add(norm.id);
+    series.push(norm);
+  });
+  const markers = Array.isArray(cfg.markers) ? cfg.markers.map((m, idx) => normalizeMarker(m, idx)) : [];
+  const tl = cfg.timeline && typeof cfg.timeline === "object" ? cfg.timeline : {};
+  const rawWindows = Array.isArray(tl.windows) && tl.windows.length ? tl.windows.map(Number).filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b) : [...WINDOW_OPTIONS];
+  const minSpanSec = Number.isFinite(Number(tl.minSpanSec)) && Number(tl.minSpanSec) > 0 ? Number(tl.minSpanSec) : MIN_SPAN_SECONDS;
+  const maxSpanSec = Number.isFinite(Number(tl.maxSpanSec)) && Number(tl.maxSpanSec) > minSpanSec ? Number(tl.maxSpanSec) : MAX_SPAN_SECONDS;
+  const defaultWindowSec = Number.isFinite(Number(tl.defaultWindowSec)) && Number(tl.defaultWindowSec) > 0 ? Math.max(minSpanSec, Math.min(maxSpanSec, Number(tl.defaultWindowSec))) : 10;
+  const xMode = tl.xMode === "wallClock" || tl.xMode === "elapsed" ? tl.xMode : "relative";
+  const timeline = {
+    xMode,
+    windows: rawWindows.length ? rawWindows : [...WINDOW_OPTIONS],
+    defaultWindowSec,
+    minSpanSec,
+    maxSpanSec,
+    liveLock: tl.liveLock !== void 0 ? !!tl.liveLock : true,
+    allowUnlockOnPan: tl.allowUnlockOnPan !== void 0 ? !!tl.allowUnlockOnPan : true,
+    persistKey: tl.persistKey ? String(tl.persistKey) : ""
+  };
+  const uiRaw = cfg.ui && typeof cfg.ui === "object" ? cfg.ui : {};
+  const ui = {
+    title: uiRaw.title ? String(uiRaw.title) : "",
+    showToolbar: uiRaw.showToolbar !== false,
+    showChannels: uiRaw.showChannels !== false,
+    showLimits: uiRaw.showLimits !== false,
+    showLiveLock: uiRaw.showLiveLock !== false,
+    showWindowSlider: uiRaw.showWindowSlider !== false,
+    showWindowPresets: uiRaw.showWindowPresets !== false,
+    showTiers: !!uiRaw.showTiers,
+    showExport: !!uiRaw.showExport,
+    extraActions: Array.isArray(uiRaw.extraActions) ? uiRaw.extraActions : [],
+    mobileBreakpointPx: Number.isFinite(Number(uiRaw.mobileBreakpointPx)) && Number(uiRaw.mobileBreakpointPx) > 0 ? Number(uiRaw.mobileBreakpointPx) : 640
+  };
+  return {
+    plots,
+    series,
+    markers,
+    timeline,
+    ui,
+    formatTooltipFooter: typeof cfg.formatTooltipFooter === "function" ? cfg.formatTooltipFooter : null
+  };
+}
+function addPlotToConfig(config, plotSpec) {
+  const norm = normalizeConfig(config);
+  const next = normalizePlot(plotSpec, norm.plots.length);
+  if (norm.plots.some((p) => p.id === next.id)) {
+    return {
+      ...norm,
+      plots: norm.plots.map((p) => p.id === next.id ? next : p)
+    };
+  }
+  return {
+    ...norm,
+    plots: [...norm.plots, next]
+  };
+}
+function removePlotFromConfig(config, plotId) {
+  const norm = normalizeConfig(config);
+  const id = String(plotId);
+  return {
+    ...norm,
+    plots: norm.plots.filter((p) => p.id !== id),
+    series: norm.series.filter((s) => s.plotId !== id)
+  };
+}
+function addSeriesToConfig(config, seriesSpec) {
+  const norm = normalizeConfig(config);
+  const plotMap = new Map(norm.plots.map((p) => [p.id, p]));
+  const firstPlotId = norm.plots[0]?.id ?? null;
+  const next = normalizeSeries(seriesSpec, norm.series.length, plotMap, firstPlotId);
+  if (norm.series.some((s) => s.id === next.id)) {
+    return {
+      ...norm,
+      series: norm.series.map((s) => s.id === next.id ? next : s)
+    };
+  }
+  return {
+    ...norm,
+    series: [...norm.series, next]
+  };
+}
+function removeSeriesFromConfig(config, seriesId) {
+  const norm = normalizeConfig(config);
+  const id = String(seriesId);
+  return {
+    ...norm,
+    series: norm.series.filter((s) => s.id !== id)
+  };
+}
+
+// web/js/libs/tsgraph/src/ring.js
+var DEFAULT_MAX_CAP = 1728e3;
+function ringLowerBound(n, tMin, timeOf) {
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = lo + (hi - lo >> 1);
+    if (timeOf(mid) < tMin) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+function makeColArray(col, cap, defaultStorage) {
+  const kind = col?.storage || (defaultStorage === "int32" ? "int32" : col?.scaleNum !== void 0 || col?.scale !== void 0 && col.scale !== 1 ? "int32" : defaultStorage);
+  if (kind === "int32") return new Int32Array(cap);
+  if (kind === "float32") return new Float32Array(cap);
+  return new Float64Array(cap);
+}
+var SampleRing = class {
+  constructor(columns = [{ id: "ch0", scale: 1 }], cap = 4096, maxCap = DEFAULT_MAX_CAP, opts = {}) {
+    const list = Array.isArray(columns) && columns.length ? columns.map((c, idx) => typeof c === "string" ? { id: c, scale: 1 } : { ...c, id: String(c?.id || `ch${idx}`), scale: c?.scale ?? 1 }) : [{ id: "ch0", scale: 1 }];
+    this.channels = list;
+    this.columns = list;
+    this.nCh = list.length;
+    this.cap = Math.max(16, cap | 0);
+    this.maxCap = Math.max(this.cap, maxCap | 0);
+    this._defaultStorage = opts?.storage || "float64";
+    this.tUs = new Float64Array(this.cap);
+    this.seq = new Uint32Array(this.cap);
+    this.energyNwh = new Float64Array(this.cap);
+    this.chargeNah = new Float64Array(this.cap);
+    this.cols = list.map((c) => makeColArray(c, this.cap, this._defaultStorage));
+    this._isIntCol = this.cols.map((arr) => arr instanceof Int32Array);
+    this.head = 0;
+    this.n = 0;
+    this._byId = new Map(list.map((c, i) => [c.id.toLowerCase(), i]));
+    this._vbusIdx = this._findColumn(["vbus", "v"], 0);
+    this._ibusIdx = this._findColumn(["ibus", "i", "curr"], 1);
+  }
+  _findColumn(ids, axisCode) {
+    for (const id of ids) {
+      if (this._byId.has(id)) return this._byId.get(id);
+    }
+    if (axisCode !== void 0) {
+      return this.channels.findIndex((c) => c.axis === axisCode);
+    }
+    return -1;
+  }
+  columnIndex(id) {
+    const idx = this._byId.get(String(id || "").toLowerCase());
+    return idx === void 0 ? -1 : idx;
+  }
+  channelIndex(id) {
+    return this.columnIndex(id);
+  }
+  get vbusIdx() {
+    return this._vbusIdx;
+  }
+  get ibusIdx() {
+    return this._ibusIdx;
+  }
+  _ensureRoom(extra = 1) {
+    const need = this.n + extra;
+    if (need <= this.cap || this.cap >= this.maxCap) return;
+    let next = this.cap;
+    while (next < need && next < this.maxCap) next = Math.min(this.maxCap, next * 2);
+    if (next > this.cap) this.grow(next);
+  }
+  pushSample(tUs, seq, values, energyNwh = 0, chargeNah = 0) {
+    this._ensureRoom(1);
+    const idx = (this.head + this.n) % this.cap;
+    this.tUs[idx] = tUs;
+    this.seq[idx] = seq >>> 0;
+    this.energyNwh[idx] = energyNwh;
+    this.chargeNah[idx] = chargeNah;
+    for (let c = 0; c < this.nCh; c++) {
+      const raw = values && values[c] !== void 0 ? values[c] : 0;
+      this.cols[c][idx] = this._isIntCol[c] ? raw | 0 : Number(raw);
+    }
+    if (this.n < this.cap) this.n++;
+    else this.head = (this.head + 1) % this.cap;
+  }
+  // Generic convenience helper accepting a map or array of physical values.
+  pushRow(tUs, rowValues, meta = null) {
+    if (Array.isArray(rowValues) || ArrayBuffer.isView(rowValues)) {
+      this.pushSample(tUs, meta?.seq ?? 0, rowValues, meta?.energyNwh ?? 0, meta?.chargeNah ?? 0);
+      return;
+    }
+    const arr = new Float64Array(this.nCh);
+    if (rowValues && typeof rowValues === "object") {
+      for (let c = 0; c < this.nCh; c++) {
+        const ch = this.channels[c];
+        const v = rowValues[ch.id];
+        if (v !== void 0) {
+          arr[c] = this._isIntCol[c] && ch.scale && ch.scale !== 1 ? Math.round(v / ch.scale) : Number(v);
+        } else {
+          arr[c] = NaN;
+        }
+      }
+    }
+    this.pushSample(tUs, meta?.seq ?? 0, arr, meta?.energyNwh ?? 0, meta?.chargeNah ?? 0);
+  }
+  mergeSortedBatch(samples) {
+    if (!Array.isArray(samples) || samples.length === 0) return 0;
+    if (this.n === 0 || samples[0].tUs > this.timeAt(this.n - 1)) {
+      this._ensureRoom(samples.length);
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        this.pushSample(s.tUs, s.seq ?? 0, s.values, s.energyNwh ?? 0, s.chargeNah ?? 0);
+      }
+      return samples.length;
+    }
+    const totalEst = Math.min(this.maxCap, this.n + samples.length);
+    const newCap = Math.max(this.cap, totalEst);
+    const nT = new Float64Array(newCap);
+    const nSeq = new Uint32Array(newCap);
+    const nE = new Float64Array(newCap);
+    const nQ = new Float64Array(newCap);
+    const nCols = this.cols.map((arr) => new arr.constructor(newCap));
+    let a = 0;
+    let b = 0;
+    let out = 0;
+    let added = 0;
+    let lastT = -Infinity;
+    const writeExisting = (i) => {
+      const p = this.at(i);
+      const t = this.tUs[p];
+      if (t === lastT && out > 0) return;
+      nT[out] = t;
+      nSeq[out] = this.seq[p];
+      nE[out] = this.energyNwh[p];
+      nQ[out] = this.chargeNah[p];
+      for (let c = 0; c < this.nCh; c++) nCols[c][out] = this.cols[c][p];
+      lastT = t;
+      out++;
+    };
+    const writeIncoming = (s, countAsNew = true) => {
+      const t = s.tUs;
+      if (t === lastT && out > 0) {
+        const idx = out - 1;
+        if (s.values) {
+          for (let c = 0; c < this.nCh; c++) {
+            const raw = s.values[c] ?? 0;
+            nCols[c][idx] = this._isIntCol[c] ? raw | 0 : Number(raw);
+          }
+        }
+        return;
+      }
+      nT[out] = t;
+      nSeq[out] = (s.seq ?? 0) >>> 0;
+      nE[out] = s.energyNwh ?? 0;
+      nQ[out] = s.chargeNah ?? 0;
+      for (let c = 0; c < this.nCh; c++) {
+        const raw = s.values && s.values[c] !== void 0 ? s.values[c] : 0;
+        nCols[c][out] = this._isIntCol[c] ? raw | 0 : Number(raw);
+      }
+      lastT = t;
+      out++;
+      if (countAsNew) added++;
+    };
+    while ((a < this.n || b < samples.length) && out < newCap) {
+      const ta = a < this.n ? this.timeAt(a) : Infinity;
+      const tb = b < samples.length ? samples[b].tUs : Infinity;
+      if (tb < ta) {
+        writeIncoming(samples[b++], true);
+      } else if (ta < tb) {
+        writeExisting(a++);
+      } else {
+        writeIncoming(samples[b++], false);
+        a++;
+      }
+    }
+    this.cap = newCap;
+    this.tUs = nT;
+    this.seq = nSeq;
+    this.energyNwh = nE;
+    this.chargeNah = nQ;
+    this.cols = nCols;
+    this.head = 0;
+    this.n = out;
+    return added;
+  }
+  clear() {
+    this.head = 0;
+    this.n = 0;
+  }
+  dropOldest(count) {
+    const k = Math.max(0, Math.min(this.n, count | 0));
+    if (!k) return 0;
+    this.head = (this.head + k) % this.cap;
+    this.n -= k;
+    return k;
+  }
+  bytesPerSample() {
+    let colBytes = 0;
+    for (const col of this.cols) colBytes += col.BYTES_PER_ELEMENT;
+    return 28 + colBytes;
+  }
+  byteSize() {
+    return this.cap * this.bytesPerSample();
+  }
+  grow(newCap) {
+    if (newCap <= this.cap) return;
+    const copyArr = (src) => {
+      const dst = new src.constructor(newCap);
+      for (let i = 0; i < this.n; i++) dst[i] = src[this.at(i)];
+      return dst;
+    };
+    this.tUs = copyArr(this.tUs);
+    this.seq = copyArr(this.seq);
+    this.energyNwh = copyArr(this.energyNwh);
+    this.chargeNah = copyArr(this.chargeNah);
+    this.cols = this.cols.map(copyArr);
+    this.head = 0;
+    this.cap = newCap;
+  }
+  at(i) {
+    return (this.head + i) % this.cap;
+  }
+  timeAt(i) {
+    return this.tUs[this.at(i)];
+  }
+  lowerBound(tMin) {
+    return ringLowerBound(this.n, tMin, (i) => this.timeAt(i));
+  }
+  valueAt(colIdx, physIdx) {
+    if (colIdx === -1) {
+      if (this._vbusIdx < 0 || this._ibusIdx < 0) return NaN;
+      const v = this.cols[this._vbusIdx][physIdx] * (this.channels[this._vbusIdx].scale ?? 1);
+      const a = this.cols[this._ibusIdx][physIdx] * (this.channels[this._ibusIdx].scale ?? 1);
+      return v * a;
+    }
+    const ch = this.channels[colIdx];
+    if (!ch) return 0;
+    const scale = ch.scale ?? 1;
+    return scale === 1 ? this.cols[colIdx][physIdx] : this.cols[colIdx][physIdx] * scale;
+  }
+  latestPhysIdx() {
+    return this.n > 0 ? this.at(this.n - 1) : -1;
+  }
+};
+
+// web/js/libs/tsgraph/src/log/intervals.js
+function mergeIntervals(list) {
+  const s = (list || []).filter((iv) => iv && iv[1] > iv[0]).map((iv) => [iv[0], iv[1]]).sort((p, q) => p[0] - q[0]);
+  const out = [];
+  for (const iv of s) {
+    const last = out[out.length - 1];
+    if (last && iv[0] <= last[1]) {
+      if (iv[1] > last[1]) last[1] = iv[1];
+    } else {
+      out.push(iv);
+    }
+  }
+  return out;
+}
+function subtractIntervals(a, b, covered) {
+  const out = [];
+  let x = a;
+  for (const iv of covered || []) {
+    if (iv[1] <= x) continue;
+    if (iv[0] >= b) break;
+    if (iv[0] > x) out.push([x, Math.min(iv[0], b)]);
+    x = Math.max(x, iv[1]);
+    if (x >= b) break;
+  }
+  if (x < b) out.push([x, b]);
+  return out;
+}
+function overlaps(iv, a, b) {
+  return iv[0] < b && iv[1] > a;
+}
+function totalLength(list) {
+  let n = 0;
+  for (const iv of list || []) n += Math.max(0, iv[1] - iv[0]);
+  return n;
+}
+
+// web/js/libs/tsgraph/src/log/idb.js
+var idb_exports = {};
+__export(idb_exports, {
+  chunkKey: () => chunkKey,
+  clearSerial: () => clearSerial,
+  createIdbCache: () => createIdbCache,
+  diskUsage: () => diskUsage,
+  enforceDiskBudget: () => enforceDiskBudget,
+  getChunk: () => getChunk,
+  idbAvailable: () => idbAvailable,
+  listAll: () => listAll,
+  listSession: () => listSession,
+  putChunk: () => putChunk,
+  requestPersist: () => requestPersist,
+  sessKey: () => sessKey
+});
+function req(r) {
+  return new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+function idbAvailable() {
+  try {
+    return typeof indexedDB !== "undefined" && indexedDB !== null;
+  } catch {
+    return false;
+  }
+}
+function sessKey(namespace, session) {
+  return `${namespace}|${session}`;
+}
+function chunkKey(namespace, session, tier, from) {
+  return `${namespace}|${session}|${tier}|${from}`;
+}
+function createIdbCache(dbName = "tsgraph-cache", dbVersion = 1) {
+  let dbPromise = null;
+  let persistAsked = false;
+  function open() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve) => {
+      if (!idbAvailable()) {
+        resolve(null);
+        return;
+      }
+      let r;
+      try {
+        r = indexedDB.open(dbName, dbVersion);
+      } catch {
+        resolve(null);
+        return;
+      }
+      r.onupgradeneeded = () => {
+        const db = r.result;
+        if (!db.objectStoreNames.contains("meta")) {
+          const m = db.createObjectStore("meta", { keyPath: "key" });
+          m.createIndex("sess", "sess");
+          m.createIndex("ts", "ts");
+        }
+        if (!db.objectStoreNames.contains("data")) db.createObjectStore("data", { keyPath: "key" });
+      };
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => resolve(null);
+      r.onblocked = () => resolve(null);
+    });
+    return dbPromise;
+  }
+  async function putChunk2(namespace, session, chunk) {
+    const db = await open();
+    if (!db) return null;
+    const key = chunkKey(namespace, session, chunk.tier, chunk.from);
+    const meta = {
+      key,
+      sess: sessKey(namespace, session),
+      serial: namespace,
+      namespace,
+      session,
+      tier: chunk.tier,
+      from: chunk.from,
+      to: chunk.to,
+      n: chunk.n,
+      bytes: chunk.bytes,
+      ts: Date.now()
+    };
+    const data = { key };
+    for (const k of ["tier", "ch", "nCh", "bucketUs", "t0Us", "n", "t", "energy", "v", "mean", "min", "max", "count", "from", "to", "bytes"]) {
+      if (chunk[k] !== void 0) data[k] = chunk[k];
+    }
+    try {
+      const tx = db.transaction(["meta", "data"], "readwrite");
+      tx.objectStore("meta").put(meta);
+      tx.objectStore("data").put(data);
+      await txDone(tx);
+      return meta;
+    } catch {
+      return null;
+    }
+  }
+  async function getChunk2(key) {
+    const db = await open();
+    if (!db) return null;
+    try {
+      const tx = db.transaction("data", "readonly");
+      const v = await req(tx.objectStore("data").get(key));
+      return v || null;
+    } catch {
+      return null;
+    }
+  }
+  async function listSession2(namespace, session) {
+    const db = await open();
+    if (!db) return [];
+    try {
+      const tx = db.transaction("meta", "readonly");
+      const rows = await req(tx.objectStore("meta").index("sess").getAll(sessKey(namespace, session)));
+      return rows || [];
+    } catch {
+      return [];
+    }
+  }
+  async function listAll2() {
+    const db = await open();
+    if (!db) return [];
+    try {
+      const tx = db.transaction("meta", "readonly");
+      return await req(tx.objectStore("meta").getAll()) || [];
+    } catch {
+      return [];
+    }
+  }
+  async function deleteKeys(keys) {
+    const db = await open();
+    if (!db || !keys.length) return;
+    try {
+      const tx = db.transaction(["meta", "data"], "readwrite");
+      for (const k of keys) {
+        tx.objectStore("meta").delete(k);
+        tx.objectStore("data").delete(k);
+      }
+      await txDone(tx);
+    } catch {
+    }
+  }
+  async function enforceDiskBudget2(maxBytes) {
+    const rows = await listAll2();
+    let used = 0;
+    for (const r of rows) used += r.bytes || 0;
+    if (used <= maxBytes) return used;
+    rows.sort((a, b) => a.ts - b.ts);
+    const drop = [];
+    for (const r of rows) {
+      if (used <= maxBytes) break;
+      drop.push(r.key);
+      used -= r.bytes || 0;
+    }
+    await deleteKeys(drop);
+    return used;
+  }
+  async function clearSerial2(namespace) {
+    const rows = await listAll2();
+    await deleteKeys(rows.filter((r) => !namespace || r.serial === namespace || r.namespace === namespace).map((r) => r.key));
+  }
+  async function diskUsage2() {
+    const rows = await listAll2();
+    let bytes = 0;
+    for (const r of rows) bytes += r.bytes || 0;
+    let quota = 0;
+    let usage = 0;
+    try {
+      if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.estimate) {
+        const e = await navigator.storage.estimate();
+        quota = e.quota || 0;
+        usage = e.usage || 0;
+      }
+    } catch {
+    }
+    return { bytes, chunks: rows.length, quota, usage };
+  }
+  function requestPersist2() {
+    if (persistAsked) return;
+    persistAsked = true;
+    try {
+      if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.persist) {
+        navigator.storage.persist().catch(() => {
+        });
+      }
+    } catch {
+    }
+  }
+  return {
+    dbName,
+    idbAvailable,
+    sessKey,
+    chunkKey,
+    putChunk: putChunk2,
+    getChunk: getChunk2,
+    listSession: listSession2,
+    listAll: listAll2,
+    enforceDiskBudget: enforceDiskBudget2,
+    clearSerial: clearSerial2,
+    clearNamespace: clearSerial2,
+    diskUsage: diskUsage2,
+    requestPersist: requestPersist2
+  };
+}
+var defaultIdb = createIdbCache("tsgraph-cache", 1);
+var putChunk = defaultIdb.putChunk;
+var getChunk = defaultIdb.getChunk;
+var listSession = defaultIdb.listSession;
+var listAll = defaultIdb.listAll;
+var enforceDiskBudget = defaultIdb.enforceDiskBudget;
+var clearSerial = defaultIdb.clearSerial;
+var diskUsage = defaultIdb.diskUsage;
+var requestPersist = defaultIdb.requestPersist;
+
+// web/js/libs/tsgraph/src/log/histstore.js
+var MOBILE_RAM_LIMIT_BYTES = 10 * 1024 * 1024;
+var DESKTOP_RAM_LIMIT_BYTES = 32 * 1024 * 1024;
+function isCoarsePointerDevice() {
+  try {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      if (window.matchMedia("(pointer: coarse)").matches) return true;
+    }
+    if (typeof navigator !== "undefined" && Number(navigator.maxTouchPoints) > 0 && typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 900) {
+      return true;
+    }
+  } catch {
+  }
+  return false;
+}
+function defaultRamLimitBytes(isMobile = isCoarsePointerDevice()) {
+  return isMobile ? MOBILE_RAM_LIMIT_BYTES : DESKTOP_RAM_LIMIT_BYTES;
+}
+var HistBudget = class {
+  constructor({ limitBytes, saveToDisk = false, diskLimitBytes = 256 * 1024 * 1024, idb = idb_exports } = {}) {
+    this.limitBytes = Number.isFinite(Number(limitBytes)) && Number(limitBytes) > 0 ? Number(limitBytes) : defaultRamLimitBytes();
+    this.saveToDisk = !!saveToDisk;
+    this.diskLimitBytes = Number.isFinite(Number(diskLimitBytes)) && Number(diskLimitBytes) > 0 ? Number(diskLimitBytes) : 256 * 1024 * 1024;
+    this.idb = idb || idb_exports;
+    this.used = 0;
+    this._stores = /* @__PURE__ */ new Set();
+    this._tick = 0;
+  }
+  register(store) {
+    this._stores.add(store);
+  }
+  unregister(store) {
+    for (const list of store.chunks.values()) {
+      for (const c of list) this.used -= c.bytes || 0;
+    }
+    this._stores.delete(store);
+    if (this.used < 0) this.used = 0;
+  }
+  touch(chunk) {
+    chunk.lastUsed = ++this._tick;
+  }
+  added(chunk) {
+    this.used += chunk.bytes || 0;
+    this.touch(chunk);
+    this.enforce();
+  }
+  enforce(pinnedTick = this._tick) {
+    if (this.used <= this.limitBytes) return;
+    const all = [];
+    for (const s of this._stores) {
+      for (const list of s.chunks.values()) {
+        for (const c of list) all.push([s, c]);
+      }
+    }
+    all.sort((p, q) => (p[1].lastUsed || 0) - (q[1].lastUsed || 0));
+    for (const [s, c] of all) {
+      if (this.used <= this.limitBytes) break;
+      if ((c.lastUsed || 0) >= pinnedTick) continue;
+      s.evict(c, this.saveToDisk);
+    }
+  }
+};
+var HistStore = class {
+  constructor({ serial = "", namespace = "", session = "", t0Us = 0, budget = null, idb = null } = {}) {
+    this.serial = String(namespace || serial || "");
+    this.namespace = this.serial;
+    this.session = String(session || "");
+    this.t0Us = t0Us;
+    this.budget = budget;
+    this.idb = idb || budget?.idb || idb_exports;
+    this.chunks = /* @__PURE__ */ new Map();
+    this.onDisk = /* @__PURE__ */ new Map();
+    this.absent = /* @__PURE__ */ new Map();
+    this.loading = /* @__PURE__ */ new Set();
+    this.diskListed = false;
+    budget?.register(this);
+  }
+  dispose() {
+    this.budget?.unregister(this);
+    this.chunks.clear();
+  }
+  _list(map, tier) {
+    let l = map.get(tier);
+    if (!l) {
+      l = [];
+      map.set(tier, l);
+    }
+    return l;
+  }
+  add(chunk) {
+    const list = this._list(this.chunks, chunk.tier);
+    let i = 0;
+    while (i < list.length && list[i].from < chunk.from) i++;
+    if (i < list.length && list[i].from === chunk.from && list[i].to === chunk.to) {
+      if (this.budget) this.budget.used = Math.max(0, this.budget.used - (list[i].bytes || 0));
+      list.splice(i, 1);
+    }
+    list.splice(i, 0, chunk);
+    this.budget?.added(chunk);
+  }
+  markAbsent(tier, from, to) {
+    this._list(this.absent, tier).push([from, to]);
+  }
+  evict(chunk, toDisk) {
+    const list = this.chunks.get(chunk.tier);
+    const i = list ? list.indexOf(chunk) : -1;
+    if (i < 0) return;
+    list.splice(i, 1);
+    if (this.budget) this.budget.used = Math.max(0, this.budget.used - (chunk.bytes || 0));
+    if (toDisk && chunk.n > 0) this.toDisk(chunk);
+  }
+  toDisk(chunk) {
+    const disk = this._list(this.onDisk, chunk.tier);
+    const key = this.idb.chunkKey(this.serial, this.session, chunk.tier, chunk.from);
+    const row = { key, tier: chunk.tier, from: chunk.from, to: chunk.to, pending: true };
+    disk.push(row);
+    this.idb.putChunk(this.serial, this.session, chunk).then((meta) => {
+      row.pending = false;
+      if (!meta) {
+        const j = disk.indexOf(row);
+        if (j >= 0) disk.splice(j, 1);
+      } else if (this.budget) {
+        this.idb.enforceDiskBudget(this.budget.diskLimitBytes);
+      }
+    });
+  }
+  async listDisk() {
+    if (this.diskListed) return;
+    this.diskListed = true;
+    const rows = await this.idb.listSession(this.serial, this.session);
+    for (const r of rows) {
+      this._list(this.onDisk, r.tier).push({
+        key: r.key,
+        tier: r.tier,
+        from: r.from,
+        to: r.to,
+        pending: false
+      });
+    }
+  }
+  covered(tier) {
+    const iv = [];
+    for (const c of this.chunks.get(tier) || []) iv.push([c.from, c.to]);
+    for (const d of this.onDisk.get(tier) || []) iv.push([d.from, d.to]);
+    for (const a of this.absent.get(tier) || []) iv.push(a);
+    return mergeIntervals(iv);
+  }
+  query(tier, a, b) {
+    const out = [];
+    for (const c of this.chunks.get(tier) || []) {
+      if (c.n > 0 && overlaps([c.from, c.to], a, b)) {
+        this.budget?.touch(c);
+        out.push(c);
+      }
+    }
+    return out;
+  }
+  diskWanted(tier, a, b) {
+    const ram = this.chunks.get(tier) || [];
+    const out = [];
+    for (const d of this.onDisk.get(tier) || []) {
+      if (d.pending || !overlaps([d.from, d.to], a, b)) continue;
+      if (ram.some((c) => c.from === d.from && c.to === d.to)) continue;
+      if (this.loading.has(d.key)) continue;
+      out.push(d);
+    }
+    return out;
+  }
+  async loadFromDisk(row) {
+    this.loading.add(row.key);
+    try {
+      const chunk = await this.idb.getChunk(row.key);
+      if (chunk) {
+        chunk.from = row.from;
+        chunk.to = row.to;
+        this.add(chunk);
+        return true;
+      }
+      const disk = this.onDisk.get(row.tier) || [];
+      const i = disk.indexOf(row);
+      if (i >= 0) disk.splice(i, 1);
+      return false;
+    } finally {
+      this.loading.delete(row.key);
+    }
+  }
+  ramBytes() {
+    let b = 0;
+    for (const list of this.chunks.values()) {
+      for (const c of list) b += c.bytes || 0;
+    }
+    return b;
+  }
+};
+
+// web/js/libs/tsgraph/src/log/planner.js
+var TIERS = ["raw", "t100ms", "t1s", "t10s", "t1m"];
+var TIER_BUCKET_US = Object.freeze({
+  raw: 0,
+  t100ms: 1e5,
+  t1s: 1e6,
+  t10s: 1e7,
+  t1m: 6e7
+});
+var TIER_BIT = Object.freeze({ raw: 1, t100ms: 2, t1s: 4, t10s: 8, t1m: 16 });
+var TIER_MASK_HIGH_RES = TIER_BIT.raw | TIER_BIT.t100ms;
+var TIER_MASK_COARSE = TIER_BIT.t1s | TIER_BIT.t10s | TIER_BIT.t1m;
+var CH_ENERGY = 64;
+function tierIndex(tier) {
+  const idx = TIERS.indexOf(tier);
+  return idx >= 0 ? idx : 0;
+}
+function applyHighResCap(availMask, highResEnabled = true) {
+  const mask = typeof availMask === "number" && Number.isFinite(availMask) && availMask > 0 ? availMask & 31 : TIER_BIT.raw;
+  if (highResEnabled) return mask;
+  const coarse = mask & TIER_MASK_COARSE;
+  return coarse > 0 ? coarse : mask;
+}
+function chooseTier(spanUs, plotPx, availMask = null, tierBias = 2, opts = null) {
+  let px = Math.max(16, plotPx | 0);
+  if (opts && typeof opts === "object") {
+    const tPts = Number(opts.targetPts);
+    const pxCap = Number.isFinite(tPts) && tPts > 0 ? Math.max(600, Math.round(tPts * 3.1)) : 800;
+    if (px > pxCap) px = pxCap;
+  }
+  const bias = Number.isFinite(Number(tierBias)) && Number(tierBias) > 0 ? Number(tierBias) : 2;
+  const span = Math.max(0, Number(spanUs) || 0);
+  const ideal = span / px;
+  let available = null;
+  if (typeof availMask === "number") {
+    const mask = Number.isFinite(availMask) && availMask > 0 ? availMask & 31 : TIER_BIT.raw;
+    if (mask === TIER_BIT.raw) return "raw";
+    available = tiersOfMask(mask);
+  } else if (Array.isArray(availMask)) {
+    available = availMask;
+  }
+  let best = null;
+  for (const name of TIERS) {
+    if (available && available.indexOf(name) < 0) continue;
+    const b = TIER_BUCKET_US[name];
+    if (b <= ideal * bias) best = name;
+  }
+  if (!best) {
+    for (const name of TIERS) {
+      if (!available || available.indexOf(name) >= 0) {
+        best = name;
+        break;
+      }
+    }
+  }
+  best = best || "raw";
+  if (best === "raw" && opts && typeof opts === "object") {
+    const sps = Number(opts.sps) || 0;
+    if (sps > 0 && span > 0) {
+      const tPts = Number(opts.targetPts) || 260;
+      const maxRawSamples = Math.max(600, Math.round(tPts * 6));
+      const estRaw = span * 1e-6 * sps;
+      if (estRaw > maxRawSamples) {
+        for (let i = 1; i < TIERS.length; i++) {
+          const name = TIERS[i];
+          if (available && available.indexOf(name) < 0) continue;
+          const b = TIER_BUCKET_US[name];
+          if (b > 0 && span / b >= 4) {
+            return name;
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+function isViewportFetchRelevant(active, a, b, targetTier) {
+  if (!active) return false;
+  if (targetTier && active.tier !== targetTier) return false;
+  if (active.from === 0 && active.to === 0) return true;
+  if (!(b > a)) return false;
+  return active.from < b && active.to > a;
+}
+function chooseOverviewTier(spanUs, availMask, targetTier, maxBuckets = 90) {
+  const mask = typeof availMask === "number" && Number.isFinite(availMask) && availMask > 0 ? availMask & 31 : TIER_BIT.raw;
+  const tIdx = tierIndex(targetTier);
+  const span = Math.max(1, Number(spanUs) || 0);
+  let fallback = null;
+  for (let i = tIdx + 1; i < TIERS.length; i++) {
+    const name = TIERS[i];
+    if (!(mask & 1 << i)) continue;
+    const b = TIER_BUCKET_US[name];
+    if (!b) continue;
+    fallback = name;
+    const estBuckets = span / b;
+    if (estBuckets >= 4 && estBuckets <= maxBuckets) return name;
+    if (estBuckets < 4) return fallback;
+  }
+  return fallback;
+}
+function nextRequest(a, b, covered, stepUsVal, maxRecs) {
+  const missing = subtractIntervals(a, b, covered);
+  if (!missing.length) return null;
+  const last = missing[missing.length - 1];
+  const span = Math.max(1, stepUsVal) * Math.max(1, maxRecs);
+  return { from: Math.max(last[0], last[1] - span), to: last[1], missing };
+}
+function stepUs(tier, rateSps) {
+  if (tier === "raw") return 1e6 / (rateSps > 0 ? rateSps : 50);
+  if (tier === "pd") return 2e4;
+  return TIER_BUCKET_US[tier] || 1e5;
+}
+function tiersOfMask(mask) {
+  const out = [];
+  for (let i = 0; i < TIERS.length; i++) if (mask & 1 << i) out.push(TIERS[i]);
+  return out;
+}
+function lowerBound(t, n, x) {
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = lo + hi >> 1;
+    if (t[mid] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+function chunkBytes(chunk) {
+  if (!chunk) return 0;
+  let b = (chunk.t ? chunk.t.byteLength : 0) + (chunk.energy ? chunk.energy.byteLength : 0) + 64;
+  for (const key of ["v", "mean", "min", "max"]) {
+    if (!chunk[key]) continue;
+    for (const col of chunk[key]) if (col) b += col.byteLength;
+  }
+  if (chunk.count) b += chunk.count.byteLength;
+  return b;
+}
+function chunkFromRing(ring, first, count, t0Us, chMask = 255) {
+  const n = Math.max(0, Math.min(count, ring.n - first));
+  const nCh = ring.nCh;
+  const t = new Float64Array(n);
+  const energy = chMask & CH_ENERGY ? new Float64Array(n) : null;
+  const v = [];
+  for (let c = 0; c < nCh; c++) {
+    v.push(chMask & 1 << c ? new Float32Array(n) : null);
+  }
+  for (let i = 0; i < n; i++) {
+    const p = ring.at(first + i);
+    t[i] = ring.tUs[p];
+    for (let c = 0; c < nCh; c++) {
+      if (v[c]) v[c][i] = ring.valueAt(c, p);
+    }
+    if (energy) energy[i] = ring.energyNwh[p];
+  }
+  const chunk = {
+    tier: "raw",
+    ch: chMask,
+    nCh,
+    bucketUs: 0,
+    t0Us,
+    n,
+    t,
+    v,
+    energy,
+    from: n ? t[0] : 0,
+    to: n ? t[n - 1] + 1 : 0
+  };
+  chunk.bytes = chunkBytes(chunk);
+  return chunk;
+}
+function chunkFromBatch(batch, channels, { from, to, t0Us = 0, tier = "raw", bucketUs = 0 } = {}) {
+  const n = Array.isArray(batch) ? batch.length : 0;
+  const nCh = Math.max(1, channels?.length || (n ? batch[0].values.length : 2));
+  const t = new Float64Array(n);
+  const energy = new Float64Array(n);
+  const v = Array.from({ length: nCh }, () => new Float32Array(n));
+  for (let i = 0; i < n; i++) {
+    const s = batch[i];
+    t[i] = s.tUs;
+    energy[i] = s.energyNwh || 0;
+    for (let c = 0; c < nCh; c++) {
+      const scale = channels?.[c]?.scale ?? 1;
+      v[c][i] = (s.values?.[c] ?? 0) * scale;
+    }
+  }
+  const chMask = (1 << Math.min(30, nCh)) - 1 | CH_ENERGY;
+  const cFrom = from !== void 0 ? from : n ? t[0] : 0;
+  const cTo = to !== void 0 ? to : n ? t[n - 1] + 1 : cFrom;
+  const chunk = {
+    tier,
+    ch: chMask,
+    nCh,
+    bucketUs,
+    t0Us,
+    n,
+    t,
+    v,
+    energy,
+    from: cFrom,
+    to: cTo
+  };
+  chunk.bytes = chunkBytes(chunk);
+  return chunk;
+}
+function chunkFromRollup(decoded, channels, { from, to, t0Us } = {}) {
+  if (!decoded || typeof decoded !== "object") return null;
+  const tier = String(decoded.tier || "t1s");
+  const rawBucketUs = Number(decoded.bucketUs ?? TIER_BUCKET_US[tier] ?? 1e6) || 1e6;
+  const foldStride = Math.max(1, Number(decoded.foldStride ?? 1) || 1);
+  const bucketUs = Number(decoded.effectiveBucketUs ?? rawBucketUs * foldStride) || rawBucketUs;
+  const n = decoded.n ?? (decoded.t ? decoded.t.length : 0);
+  const nCh = Math.max(1, decoded.nCh || channels?.length || decoded.mean?.length || 2);
+  const t = decoded.t instanceof Float64Array ? decoded.t : Float64Array.from(decoded.t || []);
+  const count = decoded.count instanceof Uint16Array ? decoded.count : Uint16Array.from(decoded.count || []);
+  const alreadyScaled = decoded.scaled !== false;
+  const scaleCols = (src) => {
+    const out = new Array(nCh).fill(null);
+    if (!Array.isArray(src)) return out;
+    for (let c = 0; c < nCh; c++) {
+      const col = src[c];
+      if (!col) continue;
+      if (alreadyScaled) {
+        out[c] = col instanceof Float32Array ? col : Float32Array.from(col);
+      } else {
+        const scale = channels?.[c]?.scale ?? 1e-6;
+        const arr = new Float32Array(n);
+        for (let i = 0; i < n; i++) arr[i] = (col[i] ?? 0) * scale;
+        out[c] = arr;
+      }
+    }
+    return out;
+  };
+  const mean = scaleCols(decoded.mean);
+  const min = scaleCols(decoded.min);
+  const max = scaleCols(decoded.max);
+  const cFrom = from !== void 0 ? from : decoded.tStartUs > 0 ? decoded.tStartUs : n ? t[0] : 0;
+  const cTo = to !== void 0 ? to : decoded.tEndUs > cFrom ? decoded.tEndUs : n ? t[n - 1] + Math.max(1, bucketUs) : cFrom;
+  const effT0Us = t0Us !== void 0 ? t0Us : decoded.t0Us || cFrom;
+  const chunk = {
+    tier,
+    ch: decoded.chMask ?? (1 << Math.min(30, nCh)) - 1,
+    nCh,
+    bucketUs,
+    rawBucketUs,
+    foldStride,
+    t0Us: effT0Us,
+    tStartUs: cFrom,
+    tEndUs: cTo,
+    from: cFrom,
+    to: cTo,
+    n,
+    t,
+    mean,
+    min,
+    max,
+    count
+  };
+  chunk.bytes = chunkBytes(chunk);
+  return chunk;
+}
+function buildRollupChunkFromRaw(tUs, cols, tier, t0Us = 0) {
+  const n = tUs?.length || 0;
+  const bucketUs = TIER_BUCKET_US[tier];
+  if (!n || !bucketUs) return null;
+  const nCh = Array.isArray(cols) ? cols.length : 0;
+  if (!nCh) return null;
+  const baseT0 = t0Us || tUs[0];
+  let buckets = 0;
+  let prevB = NaN;
+  for (let i = 0; i < n; i++) {
+    const b = Math.floor((tUs[i] - baseT0) / bucketUs);
+    if (b !== prevB) {
+      buckets++;
+      prevB = b;
+    }
+  }
+  if (!buckets) return null;
+  const tOut = new Float64Array(buckets);
+  const cntOut = new Uint16Array(buckets);
+  const meanOut = Array.from({ length: nCh }, () => new Float32Array(buckets));
+  const minOut = Array.from({ length: nCh }, () => new Float32Array(buckets));
+  const maxOut = Array.from({ length: nCh }, () => new Float32Array(buckets));
+  const sumTmp = new Float64Array(nCh);
+  const cntTmp = new Int32Array(nCh);
+  const minTmp = new Float64Array(nCh);
+  const maxTmp = new Float64Array(nCh);
+  let outIdx = -1;
+  let curB = NaN;
+  let curSamples = 0;
+  const flush = () => {
+    if (outIdx < 0) return;
+    cntOut[outIdx] = Math.min(65535, curSamples);
+    for (let c = 0; c < nCh; c++) {
+      if (cntTmp[c] > 0) {
+        meanOut[c][outIdx] = sumTmp[c] / cntTmp[c];
+        minOut[c][outIdx] = minTmp[c];
+        maxOut[c][outIdx] = maxTmp[c];
+      } else {
+        meanOut[c][outIdx] = NaN;
+        minOut[c][outIdx] = NaN;
+        maxOut[c][outIdx] = NaN;
+      }
+    }
+  };
+  for (let i = 0; i < n; i++) {
+    const b = Math.floor((tUs[i] - baseT0) / bucketUs);
+    if (b !== curB) {
+      flush();
+      outIdx++;
+      curB = b;
+      curSamples = 0;
+      tOut[outIdx] = baseT0 + b * bucketUs;
+      for (let c = 0; c < nCh; c++) {
+        sumTmp[c] = 0;
+        cntTmp[c] = 0;
+        minTmp[c] = Infinity;
+        maxTmp[c] = -Infinity;
+      }
+    }
+    curSamples++;
+    for (let c = 0; c < nCh; c++) {
+      const val = cols[c][i];
+      if (!Number.isFinite(val)) continue;
+      sumTmp[c] += val;
+      cntTmp[c]++;
+      if (val < minTmp[c]) minTmp[c] = val;
+      if (val > maxTmp[c]) maxTmp[c] = val;
+    }
+  }
+  flush();
+  const from = tUs[0];
+  const to = Math.max(tUs[n - 1] + 1, tOut[buckets - 1] + bucketUs);
+  const chunk = {
+    tier,
+    ch: (1 << Math.min(30, nCh)) - 1,
+    nCh,
+    bucketUs,
+    rawBucketUs: bucketUs,
+    foldStride: 1,
+    t0Us: baseT0,
+    tStartUs: from,
+    tEndUs: to,
+    from,
+    to,
+    n: buckets,
+    t: tOut,
+    mean: meanOut,
+    min: minOut,
+    max: maxOut,
+    count: cntOut
+  };
+  chunk.bytes = chunkBytes(chunk);
+  return chunk;
+}
+
+// web/js/libs/tsgraph/src/log/bands.js
+var LOADING = "loading";
+var REFINING = "refining";
+var NODATA = "nodata";
+function coverageBands(o) {
+  const { a, b } = o;
+  const out = [];
+  const minUs = o.minUs || 0;
+  const add = (from, to, kind) => {
+    const f = Math.max(from, a);
+    const t = Math.min(to, b);
+    if (t - f > minUs) out.push({ from: f, to: t, kind });
+  };
+  const ringStart = o.ringStart === void 0 ? Infinity : o.ringStart;
+  const t0 = o.t0Us || 0;
+  const tEnd = o.tEndUs && o.tEndUs > t0 ? o.tEndUs : Infinity;
+  if (t0 > a) add(a, Math.min(t0, ringStart), NODATA);
+  if (Number.isFinite(tEnd) && tEnd < b) add(Math.max(a, tEnd), b, NODATA);
+  const hiBound = Math.min(b, tEnd);
+  const spans = [[Math.max(a, t0), Math.min(hiBound, ringStart)]];
+  for (const h of o.ringHoles || []) {
+    spans.push([Math.max(a, t0, h[0]), Math.min(hiBound, h[1])]);
+  }
+  const chunks = o.chunks || [];
+  const fallbackChunks = o.fallbackChunks || [];
+  const heldTarget = mergeIntervals(chunks.map((c) => [c.from, c.to]));
+  const absent = mergeIntervals(o.absent || []);
+  const knownTarget = mergeIntervals([...heldTarget, ...absent]);
+  const gapUs = o.gapUs || 2e6;
+  const fallbackHasVisibleSample = (fc, cf, ct, isWholeViewport) => {
+    if (!fc || !fc.n || ct <= cf) return false;
+    if (isWholeViewport) return true;
+    const halfB = (fc.bucketUs || 0) * 0.5;
+    for (let i = 0; i < fc.n; i++) {
+      const mid = fc.t[i] + halfB;
+      if (mid >= cf && mid <= ct) return true;
+      if (mid > ct) break;
+    }
+    return false;
+  };
+  for (const [hs, he] of spans) {
+    if (he <= hs) continue;
+    if (!o.logged) {
+      add(hs, he, NODATA);
+      continue;
+    }
+    for (const iv of absent) add(Math.max(iv[0], hs), Math.min(iv[1], he), NODATA);
+    const effFbAll = [];
+    for (const [u0, u1] of subtractIntervals(hs, he, knownTarget)) {
+      const isWholeViewport = u0 <= a && u1 >= b;
+      const effFb = [];
+      for (const fc of fallbackChunks) {
+        if (!fc || !fc.n) continue;
+        const cf = Math.max(u0, fc.from);
+        const ct = Math.min(u1, fc.to);
+        if (ct > cf && fallbackHasVisibleSample(fc, cf, ct, isWholeViewport)) {
+          effFb.push([cf, ct]);
+          effFbAll.push([cf, ct]);
+        }
+      }
+      for (const iv of subtractIntervals(u0, u1, mergeIntervals(effFb))) {
+        add(iv[0], iv[1], LOADING);
+      }
+    }
+    for (const iv of heldTarget) {
+      const f = Math.max(iv[0], hs);
+      const t = Math.min(iv[1], he);
+      if (t > f) {
+        const effTargetGap = Math.max(
+          gapUs,
+          ...chunks.map((c) => c?.bucketUs ? Math.max(2e6, 3 * c.bucketUs) : 0)
+        );
+        recordGaps(chunks, f, t, effTargetGap, (x, y) => add(x, y, NODATA));
+      }
+    }
+    if (effFbAll.length) {
+      const fbGapUs = Math.max(
+        gapUs,
+        ...fallbackChunks.map((c) => c?.bucketUs ? Math.max(2e6, 3 * c.bucketUs) : 0)
+      );
+      for (const sub of mergeIntervals(effFbAll)) {
+        recordGaps(fallbackChunks, sub[0], sub[1], fbGapUs, (x, y) => add(x, y, NODATA));
+      }
+    }
+  }
+  if (o.logged && Array.isArray(o.refiningSpans) && o.refiningSpans.length) {
+    const blocked = mergeIntervals(out.map((band) => [band.from, band.to]));
+    const targetDone = mergeIntervals(heldTarget);
+    const exclude = mergeIntervals([...blocked, ...targetDone]);
+    for (const [rf, rt] of mergeIntervals(o.refiningSpans)) {
+      const f = Math.max(a, t0, rf);
+      const t = Math.min(hiBound, rt);
+      if (t <= f) continue;
+      for (const iv of subtractIntervals(f, t, exclude)) {
+        add(iv[0], iv[1], REFINING);
+      }
+    }
+  }
+  out.sort((p, q) => p.from - q.from);
+  const joined = [];
+  for (const band of out) {
+    const last = joined[joined.length - 1];
+    if (last && last.kind === band.kind && band.from <= last.to) {
+      if (band.to > last.to) last.to = band.to;
+    } else {
+      joined.push({ ...band });
+    }
+  }
+  return joined;
+}
+function recordGaps(chunks, f, t, gapUs, emit) {
+  let prev = f;
+  for (const c of chunks) {
+    if (c.to <= f || c.from >= t || !c.n) continue;
+    const bucket = c.bucketUs || 0;
+    for (let i = 0; i < c.n; i++) {
+      const x = c.t[i];
+      if (x < f) continue;
+      if (x >= t) break;
+      if (x - prev > gapUs) emit(prev, x);
+      const end = x + bucket;
+      if (end > prev) prev = end;
+    }
+  }
+  if (t - prev > gapUs) emit(prev, t);
+}
+function holeUs(tier, bucketUs, rateSps) {
+  if (tier === "raw" || !bucketUs) {
+    return Math.max(2e6, 20 * (1e6 / (rateSps > 0 ? rateSps : 50)));
+  }
+  return Math.max(2e6, 3 * bucketUs);
+}
+
+// web/js/libs/tsgraph/src/log/view.js
+var CH_IDX_POWER = -1;
+var CH_IDX_ENERGY = -2;
+var ENERGY_MAX_GAP_S = 5;
+function clamp2(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+function integrateSeries(xs, ys, {
+  maxGapSec = ENERGY_MAX_GAP_S,
+  initialValue = 0,
+  scale = 1 / 3600,
+  anchorValue = null,
+  anchorIdx = -1
+} = {}) {
+  const n = Math.min(xs?.length || 0, ys?.length || 0);
+  const out = new Float64Array(n);
+  let acc = Number.isFinite(initialValue) ? initialValue : 0;
+  let prevX = NaN;
+  let prevY = NaN;
+  let lastFinite = -1;
+  for (let i = 0; i < n; i++) {
+    const x = xs[i];
+    const y = ys[i];
+    if (x === null || x === void 0 || y === null || y === void 0 || !Number.isFinite(x) || !Number.isFinite(y)) {
+      out[i] = NaN;
+      prevX = NaN;
+      prevY = NaN;
+      continue;
+    }
+    if (Number.isFinite(prevX) && Number.isFinite(prevY)) {
+      const dt = x - prevX;
+      if (dt > 0 && dt <= maxGapSec) {
+        acc += 0.5 * (prevY + y) * dt * scale;
+      }
+    }
+    out[i] = acc;
+    prevX = x;
+    prevY = y;
+    lastFinite = i;
+  }
+  const targetIdx = anchorIdx >= 0 && anchorIdx < n && Number.isFinite(out[anchorIdx]) ? anchorIdx : lastFinite;
+  if (anchorValue !== null && anchorValue !== void 0 && Number.isFinite(anchorValue) && targetIdx >= 0) {
+    const offset = anchorValue - out[targetIdx];
+    if (offset !== 0) {
+      for (let i = 0; i < n; i++) {
+        if (Number.isFinite(out[i])) out[i] += offset;
+      }
+    }
+  }
+  return out;
+}
+function integrateEnergyWh(xs, ps, {
+  maxGapSec = ENERGY_MAX_GAP_S,
+  initialWh = 0,
+  anchorWh = null,
+  anchorIdx = -1
+} = {}) {
+  return integrateSeries(xs, ps, {
+    maxGapSec,
+    initialValue: initialWh,
+    scale: 1 / 3600,
+    anchorValue: anchorWh,
+    anchorIdx
+  });
+}
+function deriveSeries(xs, ysById, yMinById, yMaxById, spec, ctx = {}) {
+  const n = xs?.length || 0;
+  const y = new Float64Array(n);
+  const yMin = new Float64Array(n);
+  const yMax = new Float64Array(n);
+  let lo = Infinity;
+  let hi = -Infinity;
+  const colsByIdx = ctx.ysMap || /* @__PURE__ */ new Map();
+  const minByIdx = ctx.yMinMap || /* @__PURE__ */ new Map();
+  const maxByIdx = ctx.yMaxMap || /* @__PURE__ */ new Map();
+  const sampleProxy = {
+    tSec: 0,
+    get(key) {
+      const arr = typeof key === "number" ? colsByIdx.get(key) : ysById.get(key);
+      return arr ? arr[sampleProxy._i] : NaN;
+    },
+    getMin(key) {
+      const arr = typeof key === "number" ? minByIdx.get(key) : yMinById.get(key);
+      if (arr) return arr[sampleProxy._i];
+      return sampleProxy.get(key);
+    },
+    getMax(key) {
+      const arr = typeof key === "number" ? maxByIdx.get(key) : yMaxById.get(key);
+      if (arr) return arr[sampleProxy._i];
+      return sampleProxy.get(key);
+    },
+    _i: 0
+  };
+  for (let i = 0; i < n; i++) {
+    sampleProxy._i = i;
+    sampleProxy.tSec = xs[i];
+    const val = Number(spec.derive(sampleProxy, i, ctx));
+    if (!Number.isFinite(val)) {
+      y[i] = NaN;
+      yMin[i] = NaN;
+      yMax[i] = NaN;
+      continue;
+    }
+    y[i] = val;
+    let loV = val;
+    let hiV = val;
+    if (typeof spec.deriveBounds === "function") {
+      const b = spec.deriveBounds(sampleProxy, i, val, ctx);
+      if (Array.isArray(b) && b.length === 2) {
+        if (Number.isFinite(b[0])) loV = Math.min(val, b[0]);
+        if (Number.isFinite(b[1])) hiV = Math.max(val, b[1]);
+      }
+    }
+    yMin[i] = loV;
+    yMax[i] = hiV;
+    if (loV < lo) lo = loV;
+    if (hiV > hi) hi = hiV;
+  }
+  return { y, yMin, yMax, lo, hi };
+}
+function integrateRingPrefixWh(ring, endIdx, maxGapSec = ENERGY_MAX_GAP_S) {
+  if (!ring || ring.n < 2 || endIdx <= 0 || endIdx > 5e4) return 0;
+  const last = Math.min(endIdx, ring.n - 1);
+  let acc = 0;
+  let prevT = ring.timeAt(0);
+  let prevP = ring.valueAt(CH_IDX_POWER, ring.at(0));
+  for (let i = 1; i <= last; i++) {
+    const p = ring.at(i);
+    const t = ring.tUs[p];
+    const pw = ring.valueAt(CH_IDX_POWER, p);
+    if (Number.isFinite(prevP) && Number.isFinite(pw)) {
+      const dt = (t - prevT) * 1e-6;
+      if (dt > 0 && dt <= maxGapSec) {
+        acc += 0.5 * (prevP + pw) * (dt / 3600);
+      }
+    }
+    prevT = t;
+    prevP = pw;
+  }
+  return acc;
+}
+function resolveRequestedChannels(o, nCh) {
+  if (Array.isArray(o.channels)) return o.channels;
+  const specs = Array.isArray(o.seriesSpecs) ? o.seriesSpecs : [];
+  if (!specs.length) return [0, 1];
+  const chSet = /* @__PURE__ */ new Set();
+  let hasDerive = false;
+  for (const s of specs) {
+    if (Number.isInteger(s.colIdx) && s.colIdx >= 0) chSet.add(s.colIdx);
+    else if (Number.isInteger(s.chIdx)) chSet.add(s.chIdx);
+    if (typeof s.derive === "function") hasDerive = true;
+  }
+  if (hasDerive) {
+    for (let c = 0; c < nCh; c++) chSet.add(c);
+  }
+  return [...chSet];
+}
+function finalizeDeclarativeSeries(result, o, maxRollupBucketUs, bucketS) {
+  const specs = Array.isArray(o.seriesSpecs) ? o.seriesSpecs : null;
+  const ysById = /* @__PURE__ */ new Map();
+  const yMinById = /* @__PURE__ */ new Map();
+  const yMaxById = /* @__PURE__ */ new Map();
+  const loById = /* @__PURE__ */ new Map();
+  const hiById = /* @__PURE__ */ new Map();
+  result.ysById = ysById;
+  result.yMinById = yMinById;
+  result.yMaxById = yMaxById;
+  result.loById = loById;
+  result.hiById = hiById;
+  if (!specs || !specs.length) return result;
+  for (const s of specs) {
+    if (s.derive || s.integrateFrom) continue;
+    const key = Number.isInteger(s.colIdx) ? s.colIdx : s.chIdx;
+    if (key !== null && key !== void 0 && result.ysMap.has(key)) {
+      ysById.set(s.id, result.ysMap.get(key));
+      if (result.yMinMap.has(key)) yMinById.set(s.id, result.yMinMap.get(key));
+      if (result.yMaxMap.has(key)) yMaxById.set(s.id, result.yMaxMap.get(key));
+      loById.set(s.id, result.loMap.get(key));
+      hiById.set(s.id, result.hiMap.get(key));
+    }
+  }
+  const ctx = {
+    ysMap: result.ysMap,
+    yMinMap: result.yMinMap,
+    yMaxMap: result.yMaxMap,
+    t0Us: o.t0Us
+  };
+  for (const s of specs) {
+    if (typeof s.derive !== "function") continue;
+    const d = deriveSeries(result.xs, ysById, yMinById, yMaxById, s, ctx);
+    ysById.set(s.id, d.y);
+    yMinById.set(s.id, d.yMin);
+    yMaxById.set(s.id, d.yMax);
+    loById.set(s.id, d.lo);
+    hiById.set(s.id, d.hi);
+    if (Number.isInteger(s.chIdx)) {
+      result.ysMap.set(s.chIdx, d.y);
+      result.yMinMap.set(s.chIdx, d.yMin);
+      result.yMaxMap.set(s.chIdx, d.yMax);
+      result.loMap.set(s.chIdx, d.lo);
+      result.hiMap.set(s.chIdx, d.hi);
+    }
+  }
+  for (const s of specs) {
+    if (!s.integrateFrom) continue;
+    if (s.chIdx === CH_IDX_ENERGY && result.ysMap.has(CH_IDX_ENERGY)) {
+      ysById.set(s.id, result.ysMap.get(CH_IDX_ENERGY));
+      loById.set(s.id, result.loMap.get(CH_IDX_ENERGY));
+      hiById.set(s.id, result.hiMap.get(CH_IDX_ENERGY));
+      continue;
+    }
+    const srcArr = ysById.get(s.integrateFrom);
+    if (!srcArr) continue;
+    const rollupS = maxRollupBucketUs * 1e-6;
+    const anchorVal = s.anchorKey && o.anchors && Number.isFinite(o.anchors[s.anchorKey]) ? o.anchors[s.anchorKey] : null;
+    const ey = integrateSeries(result.xs, srcArr, {
+      maxGapSec: Math.max(s.maxGapSec || ENERGY_MAX_GAP_S, bucketS * 1.5, rollupS * 1.5),
+      scale: s.integrateScale ?? 1 / 3600,
+      anchorValue: anchorVal
+    });
+    let elo = Infinity;
+    let ehi = -Infinity;
+    for (let k = 0; k < ey.length; k++) {
+      const val = ey[k];
+      if (val < elo) elo = val;
+      if (val > ehi) ehi = val;
+    }
+    ysById.set(s.id, ey);
+    loById.set(s.id, elo);
+    hiById.set(s.id, ehi);
+    if (Number.isInteger(s.chIdx)) {
+      result.ysMap.set(s.chIdx, ey);
+      result.loMap.set(s.chIdx, elo);
+      result.hiMap.set(s.chIdx, ehi);
+    }
+  }
+  return result;
+}
+function buildSeries(o) {
+  const { a, b, t0Us } = o;
+  const chunks = o.chunks || [];
+  const fallbackChunks = o.fallbackChunks || [];
+  const ring = o.ring && o.ring.n ? o.ring : null;
+  const nCh = o.nCh ?? ring?.nCh ?? (chunks[0]?.nCh || fallbackChunks[0]?.nCh || 6);
+  const channels = resolveRequestedChannels(o, nCh);
+  const vbusIdx = o.vbusIdx ?? ring?.vbusIdx ?? 0;
+  const ibusIdx = o.ibusIdx ?? ring?.ibusIdx ?? 1;
+  const ringStart = ring ? ring.timeAt(0) : Infinity;
+  const ringEnd = ring ? ring.timeAt(ring.n - 1) + 1 : -Infinity;
+  const primaryRawIntervals = [];
+  for (const c of chunks) {
+    if (c && c.n > 0 && c.tier === "raw") primaryRawIntervals.push([c.from, c.to]);
+  }
+  const rawBeatsRing = !!(o.liveIsThrottled && primaryRawIntervals.length > 0);
+  const rawCovered = rawBeatsRing ? mergeIntervals(primaryRawIntervals) : [];
+  const ringSlices = [];
+  let count = 0;
+  if (ring) {
+    const rWindows = rawBeatsRing ? subtractIntervals(a, b + 1, rawCovered) : [[a, b + 1]];
+    for (const [rw0, rw1] of rWindows) {
+      const s0 = ring.lowerBound(rw0);
+      const s1 = ring.lowerBound(rw1);
+      if (s1 > s0) {
+        ringSlices.push([s0, s1]);
+        count += s1 - s0;
+      }
+    }
+  }
+  const r0 = ringSlices.length ? ringSlices[0][0] : ring ? ring.lowerBound(a) : 0;
+  const r1 = ringSlices.length ? ringSlices[ringSlices.length - 1][1] : r0;
+  let windows;
+  if (rawBeatsRing) {
+    windows = [[a, b + 1]];
+  } else {
+    windows = [[a, Math.min(b + 1, ringStart)]];
+    for (const h of o.holes || []) {
+      const w0 = Math.max(a, h[0] + 1);
+      const w1 = Math.min(b + 1, h[1]);
+      if (w1 > w0) windows.push([w0, w1]);
+    }
+  }
+  const segs = [];
+  const primaryCovered = [];
+  const sliceChunkInto = (c, winList, targetSegs, isFallback = false) => {
+    if (!c || !c.n) return;
+    const cBucket = c.bucketUs || 0;
+    const halfB = c.tier !== "raw" ? cBucket * 0.5 : 0;
+    for (const [w0, w1] of winList) {
+      if (w1 <= w0) continue;
+      if (isFallback && halfB > 0 && !(w0 <= a && w1 >= b)) {
+        let i02 = lowerBound(c.t, c.n, w0 - halfB);
+        let i12 = lowerBound(c.t, c.n, w1 - halfB);
+        while (i02 < i12 && c.t[i02] + halfB < w0) i02++;
+        while (i12 > i02 && c.t[i12 - 1] + halfB >= w1) i12--;
+        if (i12 > i02) {
+          targetSegs.push({ c, i0: i02, i1: i12 });
+          count += i12 - i02;
+        }
+        continue;
+      }
+      let i0 = lowerBound(c.t, c.n, w0);
+      if (i0 > 0 && (w0 <= a || cBucket > 0 && c.t[i0 - 1] + cBucket > w0)) i0 -= 1;
+      let i1 = lowerBound(c.t, c.n, w1);
+      if (i1 < c.n && w1 >= b && (i1 - i0 < 2 || cBucket > 0)) i1 += 1;
+      if (i1 > i0) {
+        targetSegs.push({ c, i0, i1 });
+        count += i1 - i0;
+      }
+    }
+  };
+  for (const c of chunks) {
+    if (!c || !c.n) continue;
+    sliceChunkInto(c, windows, segs, false);
+    for (const [w0, w1] of windows) {
+      const cf = Math.max(w0, c.from ?? c.t[0]);
+      const ct = Math.min(w1, c.to ?? c.t[c.n - 1] + Math.max(1, c.bucketUs || 0));
+      if (ct > cf) primaryCovered.push([cf, ct]);
+    }
+  }
+  if (fallbackChunks.length) {
+    const higherCovered = [...primaryCovered];
+    if (ring) {
+      const ringValid = subtractIntervals(
+        Math.max(a, ringStart),
+        Math.min(b + 1, ringEnd),
+        mergeIntervals(o.holes || [])
+      );
+      for (const iv of ringValid) higherCovered.push(iv);
+    }
+    let coveredSoFar = mergeIntervals(higherCovered);
+    for (const fc of fallbackChunks) {
+      if (!fc || !fc.n) continue;
+      const fbFrom = Math.max(a, fc.from ?? fc.t[0]);
+      const fbTo = Math.min(b + 1, fc.to ?? fc.t[fc.n - 1] + Math.max(1, fc.bucketUs || 0));
+      if (fbTo <= fbFrom) continue;
+      const fbWins = subtractIntervals(fbFrom, fbTo, coveredSoFar);
+      if (!fbWins.length) continue;
+      const beforeSegs = segs.length;
+      sliceChunkInto(fc, fbWins, segs, true);
+      if (segs.length > beforeSegs) {
+        coveredSoFar = mergeIntervals([...coveredSoFar, ...fbWins]);
+      }
+    }
+  }
+  const nBuckets = clamp2(Math.floor(o.plotPx || 600), 64, 4e3);
+  const wantSet = new Set(channels);
+  const wantEnergy = wantSet.has(CH_IDX_ENERGY);
+  const maxGapSec = Number.isFinite(o.energyMaxGapSec) && o.energyMaxGapSec > 0 ? o.energyMaxGapSec : ENERGY_MAX_GAP_S;
+  if (count <= nBuckets * 1.5) {
+    return direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx, ibusIdx, wantEnergy, maxGapSec);
+  }
+  const bucketUs = Math.max(1, Math.floor((b - a) / nBuckets));
+  const firstB = Math.floor((a - t0Us) / bucketUs);
+  const lastB = Math.floor((b - t0Us) / bucketUs);
+  const nOut = Math.max(1, lastB - firstB + 1);
+  const xs = new Float64Array(nOut);
+  for (let k = 0; k < nOut; k++) xs[k] = ((firstB + k) * bucketUs + bucketUs / 2) * 1e-6;
+  const w = new Float64Array(nOut);
+  const sumChs = [];
+  for (const ch of wantSet) {
+    if (ch !== CH_IDX_ENERGY) sumChs.push(ch);
+  }
+  const needPowerSum = wantEnergy && !wantSet.has(CH_IDX_POWER);
+  if (needPowerSum) sumChs.push(CH_IDX_POWER);
+  const sums = /* @__PURE__ */ new Map();
+  const mins = /* @__PURE__ */ new Map();
+  const maxs = /* @__PURE__ */ new Map();
+  for (const ch of sumChs) {
+    sums.set(ch, new Float64Array(nOut));
+    mins.set(ch, new Float64Array(nOut).fill(Infinity));
+    maxs.set(ch, new Float64Array(nOut).fill(-Infinity));
+  }
+  const bucketOf = (t) => Math.floor((t - t0Us) / bucketUs) - firstB;
+  let lastNonZeroEnergyK = -1;
+  let lastNonZeroEnergyNwh = 0;
+  let tailLiveEnergyK = -1;
+  let tailLiveEnergyNwh = 0;
+  let hasAnyEnergy = Number.isFinite(o.anchorEnergyNwh) && o.anchorEnergyNwh !== 0;
+  let maxRollupBucketUs = 0;
+  const updateMinMax = (ch, k, loVal, hiVal) => {
+    const mn = mins.get(ch);
+    const mx = maxs.get(ch);
+    if (loVal < mn[k]) mn[k] = loVal;
+    if (hiVal > mx[k]) mx[k] = hiVal;
+  };
+  for (const { c, i0, i1 } of segs) {
+    const agg = c.tier !== "raw";
+    const cols = agg ? c.mean : c.v;
+    const minCols = agg ? c.min : null;
+    const maxCols = agg ? c.max : null;
+    const eCol = wantEnergy ? c.energy : null;
+    const cBucket = agg ? c.bucketUs || 0 : 0;
+    if (cBucket > maxRollupBucketUs) maxRollupBucketUs = cBucket;
+    for (let i = i0; i < i1; i++) {
+      const ti = c.t[i];
+      let k0;
+      let k1;
+      if (cBucket > bucketUs) {
+        k0 = Math.max(0, bucketOf(ti));
+        k1 = Math.min(nOut - 1, bucketOf(ti + cBucket - 1));
+      } else {
+        const k = bucketOf(ti + cBucket * 0.5);
+        k0 = k;
+        k1 = k;
+      }
+      if (k1 < 0 || k0 >= nOut || k1 < k0) continue;
+      if (k0 < 0) k0 = 0;
+      if (k1 >= nOut) k1 = nOut - 1;
+      const spanCells = k1 - k0 + 1;
+      const wt = (agg ? c.count?.[i] || 1 : 1) / spanCells;
+      for (let k = k0; k <= k1; k++) {
+        w[k] += wt;
+        for (let ci = 0; ci < sumChs.length; ci++) {
+          const ch = sumChs[ci];
+          const s = sums.get(ch);
+          if (ch === CH_IDX_POWER) {
+            if (cols?.[vbusIdx] && cols?.[ibusIdx]) {
+              const mv = cols[vbusIdx][i];
+              const mi = cols[ibusIdx][i];
+              const mp = mv * mi;
+              s[k] += mp * wt;
+              if (minCols?.[vbusIdx] && maxCols?.[vbusIdx] && minCols?.[ibusIdx] && maxCols?.[ibusIdx]) {
+                const vLo = minCols[vbusIdx][i];
+                const vHi = maxCols[vbusIdx][i];
+                const iLo = minCols[ibusIdx][i];
+                const iHi = maxCols[ibusIdx][i];
+                const p1 = vLo * iLo;
+                const p2 = vLo * iHi;
+                const p3 = vHi * iLo;
+                const p4 = vHi * iHi;
+                updateMinMax(ch, k, Math.min(mp, p1, p2, p3, p4), Math.max(mp, p1, p2, p3, p4));
+              } else {
+                updateMinMax(ch, k, mp, mp);
+              }
+            }
+          } else if (cols?.[ch]) {
+            const mv = cols[ch][i];
+            if (Number.isFinite(mv)) {
+              s[k] += mv * wt;
+              const loVal = minCols?.[ch] && Number.isFinite(minCols[ch][i]) ? minCols[ch][i] : mv;
+              const hiVal = maxCols?.[ch] && Number.isFinite(maxCols[ch][i]) ? maxCols[ch][i] : mv;
+              updateMinMax(ch, k, loVal, hiVal);
+            }
+          }
+        }
+        if (eCol) {
+          const en = eCol[i];
+          if (Number.isFinite(en) && en !== 0) {
+            hasAnyEnergy = true;
+            if (k >= lastNonZeroEnergyK) {
+              lastNonZeroEnergyK = k;
+              lastNonZeroEnergyNwh = en;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (ring) {
+    for (const [s0, s1] of ringSlices) {
+      for (let i = s0; i < s1; i++) {
+        const p = ring.at(i);
+        const k = bucketOf(ring.tUs[p]);
+        if (k < 0 || k >= nOut) continue;
+        w[k] += 1;
+        for (let ci = 0; ci < sumChs.length; ci++) {
+          const ch = sumChs[ci];
+          const val = ring.valueAt(ch, p);
+          if (Number.isFinite(val)) {
+            sums.get(ch)[k] += val;
+            updateMinMax(ch, k, val, val);
+          }
+        }
+        if (wantEnergy) {
+          const en = ring.energyNwh[p];
+          if (k >= tailLiveEnergyK) {
+            tailLiveEnergyK = k;
+            tailLiveEnergyNwh = Number.isFinite(en) ? en : 0;
+          }
+          if (Number.isFinite(en) && en !== 0) {
+            hasAnyEnergy = true;
+            if (k >= lastNonZeroEnergyK) {
+              lastNonZeroEnergyK = k;
+              lastNonZeroEnergyNwh = en;
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const br of o.breaks || []) {
+    if (br.kind === "refining") continue;
+    const k0 = Math.ceil((br.from - t0Us) / bucketUs) - firstB;
+    const k1 = Math.floor((br.to - t0Us) / bucketUs) - firstB - 1;
+    for (let k = Math.max(0, k0); k <= Math.min(nOut - 1, k1); k++) w[k] = 0;
+  }
+  const ys = new Array(nCh).fill(null);
+  const lo = new Array(nCh).fill(Infinity);
+  const hi = new Array(nCh).fill(-Infinity);
+  const ysMap = /* @__PURE__ */ new Map();
+  const yMinMap = /* @__PURE__ */ new Map();
+  const yMaxMap = /* @__PURE__ */ new Map();
+  const loMap = /* @__PURE__ */ new Map();
+  const hiMap = /* @__PURE__ */ new Map();
+  let powerMean = null;
+  for (const ch of sumChs) {
+    const s = sums.get(ch);
+    const mn = mins.get(ch);
+    const mx = maxs.get(ch);
+    const y = new Float64Array(nOut);
+    const yMin = new Float64Array(nOut);
+    const yMax = new Float64Array(nOut);
+    let clo = Infinity;
+    let chi = -Infinity;
+    for (let k = 0; k < nOut; k++) {
+      if (w[k] > 0) {
+        const val = s[k] / w[k];
+        const loV = Number.isFinite(mn[k]) ? Math.min(val, mn[k]) : val;
+        const hiV = Number.isFinite(mx[k]) ? Math.max(val, mx[k]) : val;
+        y[k] = val;
+        yMin[k] = loV;
+        yMax[k] = hiV;
+        if (loV < clo) clo = loV;
+        if (hiV > chi) chi = hiV;
+      } else {
+        y[k] = NaN;
+        yMin[k] = NaN;
+        yMax[k] = NaN;
+      }
+    }
+    if (ch === CH_IDX_POWER) powerMean = y;
+    if (wantSet.has(ch)) {
+      ysMap.set(ch, y);
+      yMinMap.set(ch, yMin);
+      yMaxMap.set(ch, yMax);
+      loMap.set(ch, clo);
+      hiMap.set(ch, chi);
+      if (ch >= 0 && ch < nCh) {
+        ys[ch] = y;
+        lo[ch] = clo;
+        hi[ch] = chi;
+      }
+    }
+  }
+  const bucketS = bucketUs * 1e-6;
+  if (wantEnergy && powerMean) {
+    const rollupS = maxRollupBucketUs * 1e-6;
+    const liveTailInView = !!(ring && r1 === ring.n && ring.n > 0);
+    let anchorWh = null;
+    let anchorIdx = -1;
+    if (tailLiveEnergyK >= 0 && tailLiveEnergyNwh !== 0 && w[tailLiveEnergyK] > 0) {
+      anchorWh = tailLiveEnergyNwh * 1e-9;
+      anchorIdx = tailLiveEnergyK;
+    } else if (hasAnyEnergy && liveTailInView && Number.isFinite(o.anchorEnergyNwh)) {
+      anchorWh = o.anchorEnergyNwh * 1e-9;
+      anchorIdx = tailLiveEnergyK >= 0 && w[tailLiveEnergyK] > 0 ? tailLiveEnergyK : -1;
+    } else if (lastNonZeroEnergyK >= 0 && w[lastNonZeroEnergyK] > 0) {
+      anchorWh = lastNonZeroEnergyNwh * 1e-9;
+      anchorIdx = lastNonZeroEnergyK;
+    }
+    const initialWh = anchorWh === null && ring && r0 > 0 && !segs.length ? integrateRingPrefixWh(ring, r0, maxGapSec) : 0;
+    const ey = integrateEnergyWh(xs, powerMean, {
+      maxGapSec: Math.max(maxGapSec, bucketS * 1.5, rollupS * 1.5),
+      initialWh,
+      anchorWh,
+      anchorIdx
+    });
+    let elo = Infinity;
+    let ehi = -Infinity;
+    for (let k = 0; k < nOut; k++) {
+      const val = ey[k];
+      if (val < elo) elo = val;
+      if (val > ehi) ehi = val;
+    }
+    ysMap.set(CH_IDX_ENERGY, ey);
+    loMap.set(CH_IDX_ENERGY, elo);
+    hiMap.set(CH_IDX_ENERGY, ehi);
+  }
+  return finalizeDeclarativeSeries(
+    { xs, ys, lo, hi, ysMap, yMinMap, yMaxMap, loMap, hiMap, bucketed: true, points: count },
+    o,
+    maxRollupBucketUs,
+    bucketS
+  );
+}
+function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx, ibusIdx, wantEnergy, maxGapSec) {
+  const { t0Us } = o;
+  const wantSet = new Set(channels);
+  const directChs = [];
+  for (const ch of wantSet) {
+    if (ch !== CH_IDX_ENERGY) directChs.push(ch);
+  }
+  const breaks = (o.breaks || []).filter((br) => br.kind !== "refining");
+  const room = count + segs.length + ringSlices.length + 2 + breaks.length;
+  const xs = new Float64Array(room);
+  const outMap = /* @__PURE__ */ new Map();
+  const minOutMap = /* @__PURE__ */ new Map();
+  const maxOutMap = /* @__PURE__ */ new Map();
+  for (const ch of directChs) {
+    outMap.set(ch, new Float64Array(room));
+    minOutMap.set(ch, new Float64Array(room));
+    maxOutMap.set(ch, new Float64Array(room));
+  }
+  const pArr = wantEnergy ? new Float64Array(room) : null;
+  let n = 0;
+  let prevT = -Infinity;
+  let prevBucketUs = 0;
+  let prevIsLive = false;
+  let gapUs = Infinity;
+  let liveCadenceUs = 0;
+  let histCadenceUs = 0;
+  let maxRollupBucketUs = 0;
+  if (count > 1) {
+    let firstT = Infinity;
+    let lastT = -Infinity;
+    let hCount = 0;
+    let hFirst = Infinity;
+    let hLast = -Infinity;
+    for (const s of segs) {
+      const bOff = s.c.tier !== "raw" ? (s.c.bucketUs || 0) * 0.5 : 0;
+      if (s.c.tier !== "raw" && (s.c.bucketUs || 0) > maxRollupBucketUs) {
+        maxRollupBucketUs = s.c.bucketUs || 0;
+      }
+      const s0T = s.c.t[s.i0] + bOff;
+      const s1T = s.c.t[s.i1 - 1] + bOff;
+      firstT = Math.min(firstT, s0T);
+      lastT = Math.max(lastT, s1T);
+      hFirst = Math.min(hFirst, s0T);
+      hLast = Math.max(hLast, s1T);
+      hCount += s.i1 - s.i0;
+    }
+    if (hCount > 1 && hLast > hFirst) {
+      histCadenceUs = (hLast - hFirst) / (hCount - 1) * 5;
+    }
+    let lCount = 0;
+    let lFirst = Infinity;
+    let lLast = -Infinity;
+    for (const [s0, s1] of ringSlices) {
+      const r0T = ring.timeAt(s0);
+      const r1T = ring.timeAt(s1 - 1);
+      firstT = Math.min(firstT, r0T);
+      lastT = Math.max(lastT, r1T);
+      lFirst = Math.min(lFirst, r0T);
+      lLast = Math.max(lLast, r1T);
+      lCount += s1 - s0;
+    }
+    if (lCount > 1 && lLast > lFirst) {
+      liveCadenceUs = (lLast - lFirst) / (lCount - 1) * 5;
+    }
+    gapUs = Math.max(1, (lastT - firstT) / (count - 1) * 5);
+  } else {
+    for (const s of segs) {
+      if (s.c.tier !== "raw" && (s.c.bucketUs || 0) > maxRollupBucketUs) {
+        maxRollupBucketUs = s.c.bucketUs || 0;
+      }
+    }
+  }
+  const across = (p, q) => {
+    for (const br of breaks) if (br.from < q && br.to > p) return true;
+    return false;
+  };
+  let lastNonZeroEnergyIdx = -1;
+  let lastNonZeroEnergyNwh = 0;
+  let tailLiveEnergyIdx = -1;
+  let tailLiveEnergyNwh = 0;
+  let hasAnyEnergy = Number.isFinite(o.anchorEnergyNwh) && o.anchorEnergyNwh !== 0;
+  const put = (t, curBucketUs, get, getMin, getMax, getEnergy, isLive) => {
+    const seamTol = !prevIsLive && isLive ? Math.max(histCadenceUs, liveCadenceUs) : 0;
+    const effGapUs = Math.max(gapUs, prevBucketUs * 2.5, curBucketUs * 2.5, seamTol);
+    if (n > 0 && (t - prevT > effGapUs || across(prevT, t))) {
+      xs[n] = ((prevT + t) / 2 - t0Us) * 1e-6;
+      for (let ci = 0; ci < directChs.length; ci++) {
+        const ch = directChs[ci];
+        outMap.get(ch)[n] = NaN;
+        minOutMap.get(ch)[n] = NaN;
+        maxOutMap.get(ch)[n] = NaN;
+      }
+      if (pArr) pArr[n] = NaN;
+      n++;
+    }
+    xs[n] = (t - t0Us) * 1e-6;
+    for (let ci = 0; ci < directChs.length; ci++) {
+      const ch = directChs[ci];
+      const val = get(ch);
+      outMap.get(ch)[n] = val;
+      minOutMap.get(ch)[n] = getMin ? getMin(ch, val) : val;
+      maxOutMap.get(ch)[n] = getMax ? getMax(ch, val) : val;
+    }
+    if (pArr) {
+      pArr[n] = get(CH_IDX_POWER);
+      const en = getEnergy ? getEnergy() : 0;
+      if (isLive) {
+        tailLiveEnergyIdx = n;
+        tailLiveEnergyNwh = Number.isFinite(en) ? en : 0;
+      }
+      if (Number.isFinite(en) && en !== 0) {
+        hasAnyEnergy = true;
+        lastNonZeroEnergyIdx = n;
+        lastNonZeroEnergyNwh = en;
+      }
+    }
+    n++;
+    prevT = t;
+    prevBucketUs = curBucketUs;
+    prevIsLive = !!isLive;
+  };
+  const pieces = segs.map(({ c, i0, i1 }) => {
+    const agg = c.tier !== "raw";
+    const cols = agg ? c.mean : c.v;
+    const minCols = agg ? c.min : null;
+    const maxCols = agg ? c.max : null;
+    const cBucket = agg ? c.bucketUs || 0 : 0;
+    const tOff = cBucket * 0.5;
+    return {
+      t: (i) => c.t[i] + tOff,
+      bucketUs: cBucket,
+      i: i0,
+      end: i1,
+      isLive: false,
+      get: (i, ch) => {
+        if (ch === CH_IDX_POWER) return cols?.[vbusIdx] && cols?.[ibusIdx] ? cols[vbusIdx][i] * cols[ibusIdx][i] : NaN;
+        return cols?.[ch] ? cols[ch][i] : NaN;
+      },
+      getMin: (i, ch, fallbackVal) => {
+        if (ch === CH_IDX_POWER) {
+          if (minCols?.[vbusIdx] && maxCols?.[vbusIdx] && minCols?.[ibusIdx] && maxCols?.[ibusIdx]) {
+            const vLo = minCols[vbusIdx][i];
+            const vHi = maxCols[vbusIdx][i];
+            const iLo = minCols[ibusIdx][i];
+            const iHi = maxCols[ibusIdx][i];
+            return Math.min(fallbackVal, vLo * iLo, vLo * iHi, vHi * iLo, vHi * iHi);
+          }
+          return fallbackVal;
+        }
+        return minCols?.[ch] ? Math.min(fallbackVal, minCols[ch][i]) : fallbackVal;
+      },
+      getMax: (i, ch, fallbackVal) => {
+        if (ch === CH_IDX_POWER) {
+          if (minCols?.[vbusIdx] && maxCols?.[vbusIdx] && minCols?.[ibusIdx] && maxCols?.[ibusIdx]) {
+            const vLo = minCols[vbusIdx][i];
+            const vHi = maxCols[vbusIdx][i];
+            const iLo = minCols[ibusIdx][i];
+            const iHi = maxCols[ibusIdx][i];
+            return Math.max(fallbackVal, vLo * iLo, vLo * iHi, vHi * iLo, vHi * iHi);
+          }
+          return fallbackVal;
+        }
+        return maxCols?.[ch] ? Math.max(fallbackVal, maxCols[ch][i]) : fallbackVal;
+      },
+      getEnergy: (i) => c.energy ? c.energy[i] : 0
+    };
+  });
+  for (const [s0, s1] of ringSlices) {
+    pieces.push({
+      t: (i) => ring.timeAt(i),
+      bucketUs: 0,
+      i: s0,
+      end: s1,
+      isLive: true,
+      get: (i, ch) => ring.valueAt(ch, ring.at(i)),
+      getMin: null,
+      getMax: null,
+      getEnergy: (i) => ring.energyNwh[ring.at(i)]
+    });
+  }
+  for (; ; ) {
+    let best = null;
+    for (const pc of pieces) {
+      if (pc.i < pc.end && (!best || pc.t(pc.i) < best.t(best.i))) best = pc;
+    }
+    if (!best) break;
+    const i = best.i++;
+    put(
+      best.t(i),
+      best.bucketUs,
+      (ch) => best.get(i, ch),
+      best.getMin ? (ch, v) => best.getMin(i, ch, v) : null,
+      best.getMax ? (ch, v) => best.getMax(i, ch, v) : null,
+      () => best.getEnergy(i),
+      best.isLive
+    );
+  }
+  const ys = new Array(nCh).fill(null);
+  const lo = new Array(nCh).fill(Infinity);
+  const hi = new Array(nCh).fill(-Infinity);
+  const ysMap = /* @__PURE__ */ new Map();
+  const yMinMap = /* @__PURE__ */ new Map();
+  const yMaxMap = /* @__PURE__ */ new Map();
+  const loMap = /* @__PURE__ */ new Map();
+  const hiMap = /* @__PURE__ */ new Map();
+  for (const ch of directChs) {
+    const y = outMap.get(ch).subarray(0, n);
+    const yMin = minOutMap.get(ch).subarray(0, n);
+    const yMax = maxOutMap.get(ch).subarray(0, n);
+    let clo = Infinity;
+    let chi = -Infinity;
+    for (let k = 0; k < n; k++) {
+      const val = y[k];
+      const loV = yMin[k];
+      const hiV = yMax[k];
+      if (val < clo) clo = val;
+      if (loV < clo) clo = loV;
+      if (val > chi) chi = val;
+      if (hiV > chi) chi = hiV;
+    }
+    ysMap.set(ch, y);
+    yMinMap.set(ch, yMin);
+    yMaxMap.set(ch, yMax);
+    loMap.set(ch, clo);
+    hiMap.set(ch, chi);
+    if (ch >= 0 && ch < nCh) {
+      ys[ch] = y;
+      lo[ch] = clo;
+      hi[ch] = chi;
+    }
+  }
+  const xsSub = xs.subarray(0, n);
+  if (wantEnergy && pArr) {
+    const liveTailInView = !!(ring && r1 === ring.n && ring.n > 0);
+    let anchorWh = null;
+    let anchorIdx = -1;
+    if (tailLiveEnergyIdx >= 0 && tailLiveEnergyNwh !== 0) {
+      anchorWh = tailLiveEnergyNwh * 1e-9;
+      anchorIdx = tailLiveEnergyIdx;
+    } else if (hasAnyEnergy && liveTailInView && Number.isFinite(o.anchorEnergyNwh)) {
+      anchorWh = o.anchorEnergyNwh * 1e-9;
+      anchorIdx = tailLiveEnergyIdx;
+    } else if (lastNonZeroEnergyIdx >= 0) {
+      anchorWh = lastNonZeroEnergyNwh * 1e-9;
+      anchorIdx = lastNonZeroEnergyIdx;
+    }
+    const initialWh = anchorWh === null && ring && r0 > 0 && !segs.length ? integrateRingPrefixWh(ring, r0, maxGapSec) : 0;
+    const rollupS = maxRollupBucketUs * 1e-6;
+    const ey = integrateEnergyWh(xsSub, pArr.subarray(0, n), {
+      maxGapSec: Math.max(maxGapSec, rollupS * 1.5),
+      initialWh,
+      anchorWh,
+      anchorIdx
+    });
+    let elo = Infinity;
+    let ehi = -Infinity;
+    for (let k = 0; k < n; k++) {
+      const val = ey[k];
+      if (val < elo) elo = val;
+      if (val > ehi) ehi = val;
+    }
+    ysMap.set(CH_IDX_ENERGY, ey);
+    loMap.set(CH_IDX_ENERGY, elo);
+    hiMap.set(CH_IDX_ENERGY, ehi);
+  }
+  return finalizeDeclarativeSeries(
+    { xs: xsSub, ys, lo, hi, ysMap, yMinMap, yMaxMap, loMap, hiMap, bucketed: false, points: count },
+    o,
+    maxRollupBucketUs,
+    0
+  );
+}
+function energyAt(t, ring, chunks) {
+  if (ring && ring.n && t >= ring.timeAt(0)) {
+    let i = ring.lowerBound(t);
+    if (i >= ring.n) i = ring.n - 1;
+    else if (i > 0 && Math.abs(ring.timeAt(i - 1) - t) <= Math.abs(ring.timeAt(i) - t)) i -= 1;
+    return ring.energyNwh[ring.at(i)];
+  }
+  for (const c of chunks || []) {
+    if (!c.energy || !c.n || t < c.t[0] || t > c.t[c.n - 1] + (c.bucketUs || 0)) continue;
+    let i = lowerBound(c.t, c.n, t);
+    if (i >= c.n) i = c.n - 1;
+    return c.energy[i];
+  }
+  return NaN;
+}
+
+// web/js/libs/tsgraph/src/log/viewport-loader.js
+var NEAR_LIVE_WINDOW_US = 5e6;
+function chooseViewportTier(source, spanUs, plotPx, effectiveMask, policy = null) {
+  const bias = policy?.tierBias ?? 1.5;
+  const opts = {
+    targetPts: policy?.targetPts || 260,
+    sps: source?.kind === "meter" ? Number(source?.desc?.sps) || 0 : Number(source?.sps) || 0
+  };
+  return chooseTier(spanUs, plotPx, effectiveMask, bias, opts);
+}
+function defaultDecodeSamples(res) {
+  if (Array.isArray(res?.samples)) return res.samples;
+  return [];
+}
+function defaultDecodeRollup(res) {
+  if (res && res.t && res.mean) return res;
+  return null;
+}
+function retainLogPageChunk(source, store, res, {
+  fallbackTier = "raw",
+  decodeRollup = defaultDecodeRollup,
+  decodeSamples = defaultDecodeSamples
+} = {}) {
+  if (!source || !store || !res || res.__cancelled || res.cancelled === true || res.error) return null;
+  if (source.hist && source.hist !== store) return null;
+  const channels = source.desc?.channels || source.channels;
+  if (res.chunk && res.chunk.n > 0) {
+    store.add(res.chunk);
+    return res.chunk;
+  }
+  if (Number(res.fmt) === 4 || res.t && res.mean) {
+    const decoded = decodeRollup(res, channels);
+    if (!decoded || decoded.n <= 0) return null;
+    const effBucket = Math.max(1, decoded.effectiveBucketUs || decoded.bucketUs || 1);
+    const dataStart2 = decoded.t[0];
+    const dataEnd2 = decoded.t[decoded.n - 1] + effBucket;
+    if (!source.captureT0Us && (source.desc?.logTStartUs || decoded.t0Us || dataStart2)) {
+      source.captureT0Us = source.desc?.logTStartUs || decoded.t0Us || dataStart2;
+      if (!store.t0Us) store.t0Us = source.captureT0Us;
+    }
+    const chunk2 = chunkFromRollup(decoded, channels, {
+      from: dataStart2,
+      to: dataEnd2,
+      t0Us: source.captureT0Us || decoded.t0Us
+    });
+    if (chunk2) {
+      store.add(chunk2);
+      return chunk2;
+    }
+    return null;
+  }
+  const batch = decodeSamples(res, channels);
+  if (!batch.length) return null;
+  const actualTier = res.tier || fallbackTier || "raw";
+  const dataStart = batch[0].tUs;
+  const dataEnd = batch[batch.length - 1].tUs + 1;
+  if (!source.captureT0Us && (source.desc?.logTStartUs || dataStart > 0)) {
+    source.captureT0Us = source.desc?.logTStartUs || dataStart;
+    if (!store.t0Us) store.t0Us = source.captureT0Us;
+  }
+  const chunk = chunkFromBatch(batch, channels, {
+    from: dataStart,
+    to: dataEnd,
+    t0Us: source.captureT0Us || dataStart,
+    tier: actualTier
+  });
+  store.add(chunk);
+  return chunk;
+}
+function makeSignal() {
+  let listeners = [];
+  const sig = {
+    cancelled: false,
+    _wake: null,
+    onCancel(fn) {
+      if (typeof fn !== "function") return () => {
+      };
+      if (sig.cancelled) {
+        try {
+          fn();
+        } catch {
+        }
+        return () => {
+        };
+      }
+      listeners.push(fn);
+      return () => {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      };
+    },
+    cancel() {
+      if (sig.cancelled) return;
+      sig.cancelled = true;
+      const wake = sig._wake;
+      sig._wake = null;
+      if (wake) {
+        try {
+          wake();
+        } catch {
+        }
+      }
+      const fns = listeners.splice(0);
+      for (const fn of fns) {
+        try {
+          fn();
+        } catch {
+        }
+      }
+    }
+  };
+  return sig;
+}
+function makeClientId() {
+  return `c${Math.random().toString(36).slice(2, 8)}`;
+}
+function sessionBoundsFor(source) {
+  if (!source) return { startUs: 0, endUs: 0 };
+  if (typeof source.getBounds === "function") {
+    const b = source.getBounds();
+    if (b) return { startUs: Number(b.startUs || 0) || 0, endUs: Number(b.endUs || 0) || 0 };
+  }
+  if (source.kind === "sd") {
+    const startUs2 = Number(source.meta?.t_start_us ?? source.captureT0Us ?? 0) || 0;
+    const endUs2 = Number(source.meta?.t_end_us ?? 0) || (startUs2 > 0 && source.meta?.dur_us ? startUs2 + Number(source.meta.dur_us) : 0);
+    return { startUs: startUs2, endUs: endUs2 };
+  }
+  const startUs = Number(source.desc?.logTStartUs || source.captureT0Us || 0) || 0;
+  const ringStart = source.ring?.n ? source.ring.timeAt(0) : 0;
+  const ringEnd = source.ring?.n ? source.ring.timeAt(source.ring.n - 1) : 0;
+  const endUs = Math.max(
+    Number(source.desc?.logTEndUs || 0) || 0,
+    Number(source.lastLiveUs || 0) || 0,
+    ringStart,
+    ringEnd
+  );
+  return { startUs, endUs };
+}
+function sourceTiersMask(source) {
+  const raw = Number(source?.tiersMask ?? source?.desc?.tiersMask ?? source?.meta?.tiers_mask ?? 0);
+  return Number.isFinite(raw) && raw > 0 ? raw & 31 : TIER_BIT.raw;
+}
+function hasCoarseFallbackCovering(store, targetTier, spans, viewA = -Infinity, viewB = Infinity) {
+  if (!store || !spans?.length) return false;
+  const tIdx = tierIndex(targetTier);
+  for (let i = tIdx + 1; i < TIERS.length; i++) {
+    const tier = TIERS[i];
+    for (const [s0, s1] of spans) {
+      const wholeView = s0 <= viewA && s1 >= viewB;
+      const chunks = store.query(tier, s0, s1);
+      for (const c of chunks) {
+        if (!c || !c.n) continue;
+        if (wholeView) return true;
+        const cf = Math.max(s0, c.from);
+        const ct = Math.min(s1, c.to);
+        if (ct <= cf) continue;
+        const halfB = (c.bucketUs || 0) * 0.5;
+        for (let k = 0; k < c.n; k++) {
+          const mid = c.t[k] + halfB;
+          if (mid >= cf && mid <= ct) return true;
+          if (mid > ct) break;
+        }
+      }
+    }
+  }
+  return false;
+}
+var ViewportLoader = class {
+  constructor({
+    fetchPage,
+    decodeRollup = defaultDecodeRollup,
+    decodeSamples = defaultDecodeSamples,
+    onUpdate = null,
+    onStatus = null,
+    onCancel = null,
+    getCurrentViewport = null,
+    isConnected = null,
+    clientId = makeClientId()
+  } = {}) {
+    this._fetchPage = fetchPage;
+    this._decodeRollup = decodeRollup || defaultDecodeRollup;
+    this._decodeSamples = decodeSamples || defaultDecodeSamples;
+    this._onUpdate = onUpdate;
+    this._onStatus = onStatus;
+    this._onCancel = onCancel;
+    this._getCurrentViewport = getCurrentViewport;
+    this._isConnected = isConnected;
+    this.clientId = String(clientId || makeClientId());
+    this._entries = /* @__PURE__ */ new Map();
+    this._lastReqAt = /* @__PURE__ */ new Map();
+    this._lastTier = /* @__PURE__ */ new Map();
+    this._gen = 0;
+  }
+  _sleep(ms, signal) {
+    if (!ms || ms <= 0 || signal?.cancelled) return Promise.resolve();
+    return new Promise((resolve) => {
+      let off = null;
+      const done = () => {
+        clearTimeout(timer);
+        if (off) {
+          off();
+          off = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      if (signal?.onCancel) off = signal.onCancel(done);
+    });
+  }
+  _computeDebounceMs(sourceId, targetTier, policy, immediate) {
+    if (immediate) return 0;
+    const rawMs = Math.max(0, Number(policy?.debounceMs ?? 150));
+    if (rawMs <= 50) return rawMs;
+    const now = Date.now();
+    const prevAt = this._lastReqAt.get(sourceId) || 0;
+    const prevTier = this._lastTier.get(sourceId) || "";
+    const isBurst = prevAt > 0 && now - prevAt < 180;
+    const tierChanged = !!(prevTier && prevTier !== targetTier);
+    const transport = String(policy?.transport || "ws").toLowerCase();
+    if (transport === "ble") return Math.min(rawMs, isBurst ? 180 : 140);
+    if (transport === "serial") return Math.min(rawMs, isBurst ? 140 : 110);
+    if (transport === "peer_fwd") {
+      if (tierChanged && !isBurst) return Math.min(rawMs, 55);
+      return Math.min(rawMs, isBurst ? 95 : 75);
+    }
+    if (tierChanged && !isBurst) return Math.min(rawMs, 45);
+    return Math.min(rawMs, isBurst ? 75 : 60);
+  }
+  _isEntryRelevant(sourceId, entry) {
+    if (!entry || entry.signal.cancelled) return false;
+    if (typeof this._getCurrentViewport !== "function") return true;
+    const cur = this._getCurrentViewport(sourceId);
+    if (!cur) return true;
+    return isViewportFetchRelevant(entry, cur.a, cur.b, cur.targetTier);
+  }
+  getActiveFetch(sourceId) {
+    const e = this._entries.get(sourceId);
+    if (!e || e.signal.cancelled || !e.spans?.length) return null;
+    return {
+      tier: e.tier,
+      spans: e.spans,
+      from: e.from,
+      to: e.to,
+      isRefining: e.isRefining
+    };
+  }
+  cancel(sourceId) {
+    const prev = this._entries.get(sourceId);
+    if (!prev) return;
+    if (prev.timer) {
+      clearTimeout(prev.timer);
+      prev.timer = null;
+    }
+    this._entries.delete(sourceId);
+    prev.signal.cancel();
+    this._onCancel?.(sourceId, prev);
+    if (prev.source) {
+      if (prev.statusShown) {
+        this._onStatus?.(prev.source, "", { tier: prev.tier, isRefining: false });
+      }
+      this._onUpdate?.(prev.source, prev.tier);
+    }
+  }
+  cancelIfIrrelevant(sourceId, a, b, targetTier) {
+    const cur = this._entries.get(sourceId);
+    if (!cur || cur.signal.cancelled) return false;
+    if (!isViewportFetchRelevant(cur, a, b, targetTier)) {
+      this.cancel(sourceId);
+      return true;
+    }
+    return false;
+  }
+  cancelAll() {
+    for (const id of [...this._entries.keys()]) {
+      this.cancel(id);
+    }
+  }
+  _computeMissing(source, store, targetTier, reqA, reqB, liveIsThrottled) {
+    if (reqA === 0 && reqB === 0 && source.kind === "sd") {
+      return store.chunks.size === 0 ? [[0, 0]] : [];
+    }
+    const cov = [...store.covered(targetTier)];
+    if ((source.kind === "meter" || source.ring) && source.ring?.n > 0 && !(liveIsThrottled && targetTier === "raw")) {
+      const rStart = source.ring.timeAt(0);
+      const rEnd = source.ring.timeAt(source.ring.n - 1) + 1;
+      const liveSpans = subtractIntervals(rStart, rEnd, mergeIntervals(source.ringHoles || []));
+      for (const iv of liveSpans) cov.push(iv);
+    }
+    return subtractIntervals(reqA, reqB, mergeIntervals(cov));
+  }
+  request({
+    source,
+    a,
+    b,
+    plotPx = 600,
+    chMask = 0,
+    policy = {},
+    highResEnabled = true,
+    allowedTiersMask = 0,
+    immediate = false,
+    maxPagesOverride = 0
+  } = {}) {
+    if (!source || !source.hist || typeof this._fetchPage !== "function") {
+      return Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
+    }
+    const sourceId = source.id || String(source.devId ?? "");
+    const { startUs, endUs } = sessionBoundsFor(source);
+    const sdUnknownBounds = source.kind === "sd" && startUs === 0 && endUs === 0 && !(b > a);
+    let reqA = 0;
+    let reqB = 0;
+    if (!sdUnknownBounds) {
+      if (!(b > a)) {
+        this.cancel(sourceId);
+        return Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
+      }
+      reqA = startUs > 0 ? Math.max(a, startUs) : Math.max(0, a);
+      reqB = endUs > 0 ? Math.min(b, endUs) : b;
+      if (reqB <= reqA) {
+        this.cancel(sourceId);
+        return Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
+      }
+    }
+    this.cancel(sourceId);
+    const rawAvailMask = sourceTiersMask(source);
+    let effectiveMask;
+    if (typeof allowedTiersMask === "number" && allowedTiersMask > 0) {
+      const masked = rawAvailMask & (allowedTiersMask & 31);
+      if (masked > 0) {
+        effectiveMask = masked;
+      } else {
+        let coarsestBit = TIER_BIT.raw;
+        for (let i = TIERS.length - 1; i >= 0; i--) {
+          if (rawAvailMask & 1 << i) {
+            coarsestBit = 1 << i;
+            break;
+          }
+        }
+        effectiveMask = coarsestBit;
+      }
+    } else {
+      effectiveMask = applyHighResCap(rawAvailMask, highResEnabled);
+    }
+    const spanUs = sdUnknownBounds ? 36e8 : Math.max(1, b - a);
+    const targetTier = chooseViewportTier(source, spanUs, plotPx, effectiveMask, policy);
+    const liveIsThrottled = !!((source.kind === "meter" || source.isLive) && (policy.throttled || policy.fetchOnZoom) && (source.desc?.sps || source.sps || 0) > (policy.maxSps || Infinity));
+    const debounceMs = this._computeDebounceMs(sourceId, targetTier, policy, immediate);
+    this._lastReqAt.set(sourceId, Date.now());
+    this._lastTier.set(sourceId, targetTier);
+    const store = source.hist;
+    const preMissing = store.diskListed ? this._computeMissing(source, store, targetTier, reqA, reqB, liveIsThrottled) : [[reqA, reqB]];
+    if (!preMissing.length) {
+      return Promise.resolve({ fetched: 0, tier: targetTier, cancelled: false, remaining: 0 });
+    }
+    const gen = ++this._gen;
+    const signal = makeSignal();
+    const isRefiningInit = hasCoarseFallbackCovering(store, targetTier, preMissing, reqA, reqB) || liveIsThrottled && targetTier === "raw" && source.ring?.n > 0;
+    const entry = {
+      gen,
+      source,
+      signal,
+      tier: targetTier,
+      from: reqA,
+      to: reqB,
+      spans: preMissing,
+      isRefining: isRefiningInit,
+      timer: null,
+      statusShown: false
+    };
+    this._entries.set(sourceId, entry);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      let started = false;
+      const startRun = async () => {
+        entry.timer = null;
+        if (signal.cancelled || this._entries.get(sourceId)?.gen !== gen) {
+          finish({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
+          return;
+        }
+        started = true;
+        const result = await this._runFetch(sourceId, entry, {
+          source,
+          store,
+          reqA,
+          reqB,
+          targetTier,
+          effectiveMask,
+          chMask: chMask >>> 0,
+          policy,
+          liveIsThrottled,
+          maxPagesOverride
+        });
+        finish(result);
+      };
+      if (debounceMs <= 0) {
+        startRun();
+      } else {
+        entry.timer = setTimeout(startRun, debounceMs);
+        signal.onCancel(() => {
+          if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+          }
+          if (!started) {
+            finish({ fetched: 0, tier: targetTier, cancelled: true, remaining: 0 });
+          }
+        });
+      }
+    });
+  }
+  async _runFetch(sourceId, entry, {
+    source,
+    store,
+    reqA,
+    reqB,
+    targetTier,
+    effectiveMask,
+    chMask,
+    policy,
+    liveIsThrottled,
+    maxPagesOverride
+  }) {
+    const { signal, gen } = entry;
+    let totalFetched = 0;
+    let cancelled = false;
+    let hadError = false;
+    let reachedEnd = false;
+    try {
+      if (!store.diskListed) {
+        await store.listDisk();
+        if (signal.cancelled) return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+      }
+      if (reqB > reqA) {
+        const disk = store.diskWanted(targetTier, reqA, reqB);
+        for (let i = disk.length - 1; i >= 0; i--) {
+          if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+            return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+          }
+          const ok = await store.loadFromDisk(disk[i]);
+          if (ok) this._onUpdate?.(source, targetTier);
+          if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+            return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+          }
+        }
+      }
+      if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+        return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+      }
+      const missing = this._computeMissing(source, store, targetTier, reqA, reqB, liveIsThrottled);
+      entry.spans = missing;
+      if (!missing.length) {
+        return { fetched: 0, tier: targetTier, cancelled: false, remaining: 0 };
+      }
+      if (this._isConnected && !this._isConnected()) {
+        return { fetched: 0, tier: targetTier, cancelled: true, remaining: missing.length };
+      }
+      const maxPages = Math.max(1, Math.min(4, Number(maxPagesOverride) || Number(policy.maxPages) || 3));
+      const targetPts = Math.max(18, Number(policy.targetPts) || 200);
+      const maxFrame = Math.max(512, Number(policy.maxFrame) || 3e3);
+      const queryDelayMs = Math.max(0, Number(policy.queryDelayMs) || 0);
+      const channels = source.desc?.channels || source.channels;
+      let isRefining = hasCoarseFallbackCovering(store, targetTier, missing, reqA, reqB) || liveIsThrottled && targetTier === "raw" && source.ring?.n > 0;
+      if (!isRefining && (targetTier === "raw" || targetTier === "t100ms") && reqB > reqA && maxPages > 1) {
+        const overviewTier = chooseOverviewTier(reqB - reqA, effectiveMask, targetTier);
+        if (overviewTier) {
+          const ovMissing = this._computeMissing(source, store, overviewTier, reqA, reqB, false);
+          if (ovMissing.length) {
+            const [ovFrom, ovTo] = ovMissing[ovMissing.length - 1];
+            if (ovTo - ovFrom >= Math.max(5e6, (TIER_BUCKET_US[overviewTier] || 1e6) * 5)) {
+              if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+                return { fetched: 0, tier: targetTier, cancelled: true, remaining: 0 };
+              }
+              entry.isRefining = false;
+              entry.statusShown = true;
+              this._onStatus?.(source, `Loading ${overviewTier}\u2026`, { tier: overviewTier, isRefining: false });
+              this._onUpdate?.(source, overviewTier);
+              const ovParams = {
+                serial: source.desc?.serial || source.serial || "",
+                session_id: source.logSessionId || source.sessionId || "",
+                tier: overviewTier,
+                t_start_us: Math.floor(ovFrom),
+                t_end_us: Math.ceil(ovTo),
+                target_points: Math.min(targetPts, 120),
+                max_points: Math.min(targetPts, 120),
+                ch_mask: chMask,
+                max_frame: maxFrame,
+                order: "desc",
+                supersede: true,
+                client_id: this.clientId,
+                cursor: 0
+              };
+              if (source.kind === "sd") ovParams.source = source.meta?.source || "sd";
+              const ovRes = await this._fetchPage(source, ovParams, signal);
+              if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+                const kept = retainLogPageChunk(source, store, ovRes, {
+                  fallbackTier: overviewTier,
+                  decodeRollup: this._decodeRollup,
+                  decodeSamples: this._decodeSamples
+                });
+                if (kept) {
+                  totalFetched += kept.n;
+                  this._onUpdate?.(source, kept.tier);
+                }
+                return { fetched: totalFetched, tier: targetTier, cancelled: true, remaining: 0 };
+              }
+              if (ovRes?.__cancelled || ovRes?.cancelled === true) {
+                return { fetched: 0, tier: targetTier, cancelled: true, remaining: entry.spans.length };
+              }
+              if (ovRes && !ovRes.error && (Number(ovRes.fmt) === 4 || ovRes.t && ovRes.mean)) {
+                const ovDec = this._decodeRollup(ovRes, channels);
+                if (ovDec && ovDec.n > 0) {
+                  const effB = ovDec.effectiveBucketUs || ovDec.bucketUs || 1e6;
+                  const ovDataEnd = ovDec.t[ovDec.n - 1] + effB;
+                  const ovTailRef = source.kind === "meter" ? Math.max(
+                    source.ring?.n ? source.ring.timeAt(source.ring.n - 1) : 0,
+                    source.ring?.n ? source.ring.timeAt(0) : 0,
+                    Number(source.lastLiveUs || 0),
+                    Number(source.desc?.logTEndUs || 0)
+                  ) : 0;
+                  const ovNearLiveGap = source.kind === "meter" && ovTailRef > 0 && ovTo >= ovTailRef - NEAR_LIVE_WINDOW_US && ovTo - ovDataEnd > effB;
+                  const ovChunk = chunkFromRollup(ovDec, channels, {
+                    from: ovRes.done ? Math.min(ovFrom, ovDec.t[0]) : ovDec.t[0],
+                    to: !ovNearLiveGap && ovRes.order === "desc" ? Math.max(ovDataEnd, ovTo) : ovDataEnd,
+                    t0Us: source.captureT0Us || ovDec.t0Us
+                  });
+                  if (ovChunk) {
+                    store.add(ovChunk);
+                    totalFetched += ovDec.n;
+                    isRefining = true;
+                    this._onUpdate?.(source, overviewTier);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+        return { fetched: totalFetched, tier: targetTier, cancelled: true, remaining: 0 };
+      }
+      entry.isRefining = isRefining;
+      entry.statusShown = true;
+      const note = isRefining ? `Refining ${targetTier}\u2026` : `Loading ${targetTier}\u2026`;
+      this._onStatus?.(source, note, { tier: targetTier, isRefining });
+      this._onUpdate?.(source, targetTier);
+      const [spanFrom, spanTo] = missing[missing.length - 1];
+      const ringStart = source.kind === "meter" && source.ring?.n ? source.ring.timeAt(0) : 0;
+      const ringEnd = source.kind === "meter" && source.ring?.n ? source.ring.timeAt(source.ring.n - 1) : 0;
+      const liveTailRef = source.kind === "meter" ? Math.max(ringEnd, ringStart, Number(source.lastLiveUs || 0), Number(source.desc?.logTEndUs || 0)) : 0;
+      const isNearLive = source.kind === "meter" && liveTailRef > 0 && spanTo >= liveTailRef - NEAR_LIVE_WINDOW_US;
+      const samplePeriodUs = Math.max(1e3, Math.round(1e6 / Math.max(1, Number(source.desc?.sps || source.sps) || 50)));
+      const tierBucketUs = TIER_BUCKET_US[targetTier] || 0;
+      const seamOverlapUs = source.kind === "meter" && ringStart > 0 && spanTo >= ringStart - NEAR_LIVE_WINDOW_US && spanTo <= ringStart + 1 ? Math.max(tierBucketUs, samplePeriodUs) : 0;
+      const wireEndUs = spanTo > 0 ? Math.ceil(spanTo + seamOverlapUs) : 0;
+      const seamSlackUs = Math.max(tierBucketUs, 2 * samplePeriodUs);
+      let cursor = 0;
+      let prevChunkTo = 0;
+      let prevChunkFrom = 0;
+      for (let page = 0; page < maxPages; page++) {
+        if (signal.cancelled || !this._isEntryRelevant(sourceId, entry) || this._isConnected && !this._isConnected()) {
+          cancelled = true;
+          break;
+        }
+        if (page > 0 && queryDelayMs > 0) {
+          await this._sleep(queryDelayMs, signal);
+          if (signal.cancelled || !this._isEntryRelevant(sourceId, entry) || this._isConnected && !this._isConnected()) {
+            cancelled = true;
+            break;
+          }
+        }
+        const params = {
+          serial: source.desc?.serial || source.serial || "",
+          session_id: source.logSessionId || source.sessionId || "",
+          tier: targetTier,
+          t_start_us: Math.floor(spanFrom),
+          t_end_us: wireEndUs,
+          target_points: targetPts,
+          max_points: targetPts,
+          ch_mask: chMask,
+          max_frame: maxFrame,
+          order: "desc",
+          supersede: true,
+          client_id: this.clientId,
+          cursor
+        };
+        if (source.kind === "sd") params.source = source.meta?.source || "sd";
+        const res = await this._fetchPage(source, params, signal);
+        if (signal.cancelled || !this._isEntryRelevant(sourceId, entry)) {
+          const kept = retainLogPageChunk(source, store, res, {
+            fallbackTier: targetTier,
+            decodeRollup: this._decodeRollup,
+            decodeSamples: this._decodeSamples
+          });
+          if (kept) {
+            totalFetched += kept.n;
+            this._onUpdate?.(source, kept.tier);
+          }
+          cancelled = true;
+          break;
+        }
+        if (!res || res.__cancelled || res.cancelled === true) {
+          cancelled = true;
+          break;
+        }
+        if (res.error) {
+          hadError = true;
+          break;
+        }
+        const nextCur = Number(res.cursor_next || 0);
+        const isLastPage = !!(res.done || !nextCur || nextCur <= cursor);
+        const isDesc = res.order === "desc";
+        if (res.chunk && res.chunk.n > 0) {
+          store.add(res.chunk);
+          prevChunkFrom = res.chunk.from;
+          prevChunkTo = res.chunk.to;
+          totalFetched += res.chunk.n;
+        } else if (Number(res.fmt) === 4 || res.t && res.mean) {
+          const decoded = this._decodeRollup(res, channels);
+          if (decoded && decoded.n > 0) {
+            const unknownSpan = spanFrom === 0 && spanTo === 0;
+            const effBucket = Math.max(1, decoded.effectiveBucketUs || decoded.bucketUs);
+            const dataStart = decoded.t[0];
+            const dataEnd = decoded.t[decoded.n - 1] + effBucket;
+            const nearLiveGap = isNearLive && spanTo - dataEnd > Math.max(seamSlackUs, effBucket);
+            let cFrom;
+            let cTo;
+            if (unknownSpan) {
+              cFrom = decoded.tStartUs;
+              cTo = decoded.tEndUs;
+            } else if (isDesc) {
+              cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
+              cTo = page === 0 ? !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd : Math.max(dataEnd, prevChunkFrom || dataEnd);
+            } else {
+              cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
+              cTo = isLastPage && !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd;
+            }
+            if (!source.captureT0Us && (source.desc?.logTStartUs || decoded.t0Us || dataStart)) {
+              source.captureT0Us = source.desc?.logTStartUs || decoded.t0Us || dataStart;
+              if (!store.t0Us) store.t0Us = source.captureT0Us;
+            }
+            if (source.kind === "sd" && unknownSpan && source.meta) {
+              if (!source.meta.t_start_us && decoded.tStartUs) source.meta.t_start_us = decoded.tStartUs;
+              if (!source.meta.t_end_us && decoded.tEndUs) source.meta.t_end_us = decoded.tEndUs;
+            }
+            const chunk = chunkFromRollup(decoded, channels, {
+              from: cFrom,
+              to: cTo,
+              t0Us: source.captureT0Us || decoded.t0Us
+            });
+            if (chunk) {
+              store.add(chunk);
+              prevChunkFrom = chunk.from;
+              prevChunkTo = chunk.to;
+              totalFetched += decoded.n;
+            }
+          }
+        } else {
+          const batch = this._decodeSamples(res, channels);
+          if (batch.length > 0) {
+            const actualTier = res.tier || "raw";
+            const unknownSpan = spanFrom === 0 && spanTo === 0;
+            const dataStart = batch[0].tUs;
+            const dataEnd = batch[batch.length - 1].tUs + 1;
+            const nearLiveGap = isNearLive && spanTo - dataEnd > seamSlackUs;
+            let cFrom;
+            let cTo;
+            if (unknownSpan) {
+              cFrom = dataStart;
+              cTo = dataEnd;
+            } else if (isDesc) {
+              cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
+              cTo = page === 0 ? !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd : Math.max(dataEnd, prevChunkFrom || dataEnd);
+            } else {
+              cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
+              cTo = isLastPage && !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd;
+            }
+            if (!source.captureT0Us && (source.desc?.logTStartUs || dataStart > 0)) {
+              source.captureT0Us = source.desc?.logTStartUs || dataStart;
+              if (!store.t0Us) store.t0Us = source.captureT0Us;
+            }
+            if (source.kind === "sd" && unknownSpan && source.meta) {
+              if (!source.meta.t_start_us) source.meta.t_start_us = dataStart;
+              if (!source.meta.t_end_us) source.meta.t_end_us = dataEnd;
+            }
+            const chunk = chunkFromBatch(batch, channels, {
+              from: cFrom,
+              to: cTo,
+              t0Us: source.captureT0Us || dataStart,
+              tier: actualTier
+            });
+            store.add(chunk);
+            prevChunkFrom = chunk.from;
+            prevChunkTo = chunk.to;
+            totalFetched += batch.length;
+          }
+        }
+        entry.spans = this._computeMissing(source, store, targetTier, reqA, reqB, liveIsThrottled);
+        this._onUpdate?.(source, targetTier);
+        if (isLastPage) {
+          reachedEnd = true;
+          break;
+        }
+        cursor = nextCur;
+      }
+      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom && !isNearLive) {
+        store.markAbsent(targetTier, spanFrom, spanTo);
+        this._onUpdate?.(source, targetTier);
+      }
+      return { fetched: totalFetched, tier: targetTier, cancelled, remaining: entry.spans.length };
+    } catch {
+      hadError = true;
+      return { fetched: totalFetched, tier: targetTier, cancelled: false, remaining: entry.spans?.length || 0 };
+    } finally {
+      if (this._entries.get(sourceId)?.gen === gen) {
+        this._entries.delete(sourceId);
+        if (entry.statusShown) {
+          this._onStatus?.(source, "", { tier: targetTier, isRefining: false });
+        }
+        this._onUpdate?.(source, targetTier);
+      }
+    }
+  }
+};
+
+// web/js/libs/tsgraph/src/log/export.js
+var PART_CHARS = 1 << 16;
+function fmt(v, d = 6) {
+  return Number.isFinite(v) ? v.toFixed(d) : "";
+}
+function csvHeader(channels, chMask, includeEnergy = true) {
+  const cols = ["t_s"];
+  for (let c = 0; c < channels.length; c++) {
+    if (!(chMask & 1 << c)) continue;
+    const ch = channels[c];
+    const u = ch.unit ? `_${ch.unit.toLowerCase().replace(/[^a-z0-9]/g, "")}` : "";
+    cols.push(`${ch.id}${u}`);
+  }
+  if (includeEnergy) cols.push("energy_wh");
+  return `${cols.join(",")}
+`;
+}
+function chunkCsv(chunk, from, to, t0Us, channels, chMask, includeEnergy = true) {
+  const i0 = lowerBound(chunk.t, chunk.n, from);
+  const i1 = lowerBound(chunk.t, chunk.n, to + 1);
+  let s = "";
+  for (let i = i0; i < i1; i++) {
+    const t = chunk.t[i];
+    let row = fmt((t - t0Us) * 1e-6, 6);
+    for (let c = 0; c < channels.length; c++) {
+      if (!(chMask & 1 << c)) continue;
+      const col = chunk.v?.[c];
+      row += `,${col ? fmt(col[i], 6) : ""}`;
+    }
+    if (includeEnergy) row += `,${chunk.energy ? fmt(chunk.energy[i] * 1e-9, 9) : ""}`;
+    s += `${row}
+`;
+  }
+  return s;
+}
+function ringCsv(ring, from, to, t0Us, channels, chMask, includeEnergy = true) {
+  const i0 = ring.lowerBound(from);
+  const i1 = ring.lowerBound(to + 1);
+  let s = "";
+  for (let i = i0; i < i1; i++) {
+    const p = ring.at(i);
+    const t = ring.tUs[p];
+    let row = fmt((t - t0Us) * 1e-6, 6);
+    for (let c = 0; c < channels.length; c++) {
+      if (!(chMask & 1 << c)) continue;
+      row += `,${fmt(ring.valueAt(c, p), 6)}`;
+    }
+    if (includeEnergy) row += `,${fmt(ring.energyNwh[p] * 1e-9, 9)}`;
+    s += `${row}
+`;
+  }
+  return s;
+}
+function exportCsv({ xs, ysById, series, timeHeader = "t_s" } = {}) {
+  const list = Array.isArray(series) ? series : [];
+  const headers = [timeHeader, ...list.map((s) => {
+    const u = s.unit ? `_${String(s.unit).toLowerCase().replace(/[^a-z0-9]/g, "")}` : "";
+    return `${s.id}${u}`;
+  })];
+  const parts = [`${headers.join(",")}
+`];
+  let buf = "";
+  const n = xs?.length || 0;
+  for (let i = 0; i < n; i++) {
+    let row = fmt(xs[i], 6);
+    for (const s of list) {
+      const arr = ysById?.get ? ysById.get(s.id) : ysById?.[s.id];
+      const v = arr ? arr[i] : NaN;
+      row += `,${fmt(v, Math.max(4, s.decimals ?? 4))}`;
+    }
+    buf += `${row}
+`;
+    if (buf.length >= PART_CHARS) {
+      parts.push(buf);
+      buf = "";
+    }
+  }
+  if (buf) parts.push(buf);
+  return new Blob(parts, { type: "text/csv;charset=utf-8" });
+}
+async function runExport(o) {
+  const {
+    session,
+    channels,
+    from,
+    to,
+    t0Us,
+    chMask,
+    includeEnergy = !!(chMask & CH_ENERGY),
+    current = true,
+    fetchRange = null,
+    fetchPd = null,
+    wantPd = false,
+    signal = null,
+    onProgress = null,
+    idb = session?.hist?.idb || idb_exports
+  } = o;
+  const parts = [csvHeader(channels, chMask, includeEnergy)];
+  let buf = "";
+  let rows = 0;
+  const totalSpan = Math.max(1, to - from);
+  const progress = { done: 0, total: totalSpan, fetched: 0, cached: 0 };
+  const flush = (force) => {
+    if (buf.length >= PART_CHARS || force && buf) {
+      parts.push(buf);
+      buf = "";
+    }
+  };
+  const emit = (text) => {
+    if (!text) return;
+    buf += text;
+    for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) rows++;
+    flush(false);
+  };
+  const check = () => {
+    if (signal && signal.cancelled) throw new Error("cancelled");
+  };
+  const store = current ? session?.hist : null;
+  const ring = current ? session?.ring : null;
+  const ringStart = ring && ring.n ? ring.timeAt(0) : Infinity;
+  const pieces = [];
+  const ram = store ? store.query("raw", from, to + 1) : [];
+  const serial = session?.desc?.serial || session?.serial || "";
+  const sessId = session?.logSessionId || session?.sessionId || "";
+  const diskRows = serial && sessId && idb?.listSession ? (await idb.listSession(serial, sessId)).filter((r) => r.tier === "raw" && r.to > from && r.from <= to) : [];
+  for (const c of ram) pieces.push({ from: Math.max(from, c.from), to: Math.min(to, c.to), chunk: c });
+  for (const d of diskRows) {
+    if (ram.some((c) => c.from === d.from)) continue;
+    pieces.push({ from: Math.max(from, d.from), to: Math.min(to, d.to), disk: d });
+  }
+  if (ring && ring.n && ringStart <= to) {
+    pieces.push({ from: Math.max(from, ringStart), to: Math.min(to, ring.timeAt(ring.n - 1)), ring: true });
+  }
+  const have = mergeIntervals(pieces.map((p) => [p.from, p.to]));
+  if (typeof fetchRange === "function") {
+    for (const m of subtractIntervals(from, to + 1, have)) {
+      pieces.push({ from: m[0], to: m[1] - 1, fetch: true });
+    }
+  }
+  pieces.sort((p, q) => p.from - q.from);
+  for (const p of pieces) {
+    check();
+    if (p.chunk) {
+      emit(chunkCsv(p.chunk, p.from, Math.min(p.to, ringStart - 1), t0Us, channels, chMask, includeEnergy));
+      progress.cached++;
+    } else if (p.disk) {
+      const c = await idb.getChunk(p.disk.key);
+      if (c) emit(chunkCsv(c, p.from, Math.min(p.to, ringStart - 1), t0Us, channels, chMask, includeEnergy));
+      progress.cached++;
+    } else if (p.ring) {
+      emit(ringCsv(ring, p.from, p.to, t0Us, channels, chMask, includeEnergy));
+    } else if (p.fetch && typeof fetchRange === "function") {
+      const fetchedChunk = await fetchRange(p.from, p.to, signal);
+      if (fetchedChunk && fetchedChunk.n) {
+        emit(chunkCsv(fetchedChunk, p.from, p.to, t0Us, channels, chMask, includeEnergy));
+      }
+      progress.fetched++;
+    }
+    progress.done = Math.min(progress.total, Math.max(progress.done, p.to - from));
+    onProgress?.(progress);
+  }
+  flush(true);
+  let pdEvents = [];
+  if (wantPd) {
+    if (current && session?.pdRing?.n) {
+      const pd = session.pdRing;
+      for (let i = pd.lowerBound(from); i < pd.n && pd.timeAt(i) <= to; i++) {
+        pdEvents.push(pd.get(i));
+      }
+    }
+    if (typeof fetchPd === "function") {
+      const extra = await fetchPd(from, to, signal);
+      if (Array.isArray(extra) && extra.length) {
+        pdEvents.push(...extra);
+        pdEvents.sort((a, b) => a.tUs - b.tUs);
+        const seen = /* @__PURE__ */ new Set();
+        pdEvents = pdEvents.filter((e) => {
+          const k = `${e.tUs}|${e.kind}|${e.dataHex}|${e.ev}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+      }
+    }
+  }
+  return {
+    csv: new Blob(parts, { type: "text/csv;charset=utf-8" }),
+    rows,
+    pdEvents
+  };
+}
+function downloadBlob(filename, blob) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.hidden = true;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1e3);
+}
+
+// web/js/libs/tsgraph/src/datasource.js
+function createEmitter() {
+  const listeners = /* @__PURE__ */ new Set();
+  return {
+    on(cb) {
+      if (typeof cb !== "function") return () => {
+      };
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    emit(info) {
+      for (const cb of [...listeners]) {
+        try {
+          cb(info);
+        } catch {
+        }
+      }
+    }
+  };
+}
+function splitCsvLine(line, delimiter) {
+  const out = [];
+  let cur = "";
+  let inQ = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQ) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') {
+        inQ = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQ = true;
+    } else if (ch === delimiter) {
+      out.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+function inferUnitAndLabel(rawHeader) {
+  const h = String(rawHeader || "").trim();
+  const paren = /^(.+?)\s*\(([^)]+)\)\s*$/.exec(h);
+  if (paren) {
+    return { id: paren[1].trim().toLowerCase().replace(/[^a-z0-9]+/g, "_"), label: paren[1].trim(), unit: paren[2].trim() };
+  }
+  const suffix = /^([a-z0-9_]+?)_(mv|ma|mw|mwh|uv|ua|us|ms|v|a|w|wh|c|k|hz|pct|rpm|bar|psi)$/i.exec(h);
+  if (suffix) {
+    const rawU = suffix[2];
+    const normU = rawU.length <= 2 ? rawU.toUpperCase() : rawU;
+    return { id: suffix[1].toLowerCase(), label: suffix[1].toUpperCase(), unit: normU === "C" ? "\xB0C" : normU };
+  }
+  const id = h.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "col";
+  return { id, label: h || id, unit: "" };
+}
+function detectTimeScaleUs(headerName) {
+  const h = String(headerName || "").trim().toLowerCase();
+  if (h.includes("us") || h.includes("micro")) return 1;
+  if (h.includes("ms") || h.includes("milli")) return 1e3;
+  if (h.includes("ns") || h.includes("nano")) return 1e-3;
+  return 1e6;
+}
+function parseCsvDataset(text, { delimiter = null, timeColumn = null } = {}) {
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n").map((l) => l.trim()).filter((l) => l.length > 0 && !l.startsWith("#"));
+  if (lines.length < 2) {
+    throw new Error("CSV must contain a header row and at least one data row");
+  }
+  const headerLine = lines[0];
+  const sep = delimiter || (headerLine.includes("	") ? "	" : headerLine.includes(";") && !headerLine.includes(",") ? ";" : ",");
+  const headers = splitCsvLine(headerLine, sep);
+  if (headers.length < 2) {
+    throw new Error("CSV must have at least 2 columns (time + 1 data series)");
+  }
+  let tColIdx = 0;
+  if (timeColumn !== null && timeColumn !== void 0) {
+    if (Number.isInteger(timeColumn)) {
+      tColIdx = timeColumn;
+    } else {
+      const idx = headers.findIndex((h) => h.toLowerCase() === String(timeColumn).toLowerCase());
+      if (idx >= 0) tColIdx = idx;
+    }
+  } else {
+    const idx = headers.findIndex((h) => /^(t|t_s|t_ms|t_us|time|time_s|ts|ts_us|timestamp|elapsed|seconds|sec)$/i.test(h));
+    if (idx >= 0) tColIdx = idx;
+  }
+  const tScaleUs = detectTimeScaleUs(headers[tColIdx]);
+  const valueIndices = [];
+  const schema = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  for (let c = 0; c < headers.length; c++) {
+    if (c === tColIdx) continue;
+    const meta = inferUnitAndLabel(headers[c]);
+    let id = meta.id;
+    let k = 2;
+    while (seenIds.has(id)) id = `${meta.id}_${k++}`;
+    seenIds.add(id);
+    valueIndices.push(c);
+    schema.push({ id, label: meta.label, unit: meta.unit, colIdx: valueIndices.length - 1 });
+  }
+  const maxRows = lines.length - 1;
+  const tUs = new Float64Array(maxRows);
+  const columns = valueIndices.map(() => new Float32Array(maxRows));
+  let n = 0;
+  let lastT = -Infinity;
+  for (let i = 1; i < lines.length; i++) {
+    const cells = splitCsvLine(lines[i], sep);
+    if (cells.length <= tColIdx) continue;
+    const rawT = cells[tColIdx];
+    let tVal = Number(rawT);
+    if (!Number.isFinite(tVal)) {
+      const parsedDate = Date.parse(rawT);
+      if (Number.isFinite(parsedDate)) {
+        tVal = parsedDate * 1e3;
+      } else {
+        continue;
+      }
+    } else {
+      tVal *= tScaleUs;
+    }
+    if (tVal < lastT) continue;
+    lastT = tVal;
+    tUs[n] = tVal;
+    for (let j = 0; j < valueIndices.length; j++) {
+      const cell = cells[valueIndices[j]];
+      const v = cell === "" || cell === void 0 ? NaN : Number(cell);
+      columns[j][n] = Number.isFinite(v) ? v : NaN;
+    }
+    n++;
+  }
+  if (n === 0) {
+    throw new Error("CSV contained no valid numeric sample rows");
+  }
+  const tOut = n === maxRows ? tUs : tUs.slice(0, n);
+  const colsOut = columns.map((c) => n === maxRows ? c : c.slice(0, n));
+  return {
+    tUs: tOut,
+    columns: colsOut,
+    schema,
+    t0Us: tOut[0],
+    n
+  };
+}
+var LiveRingDataSource = class {
+  constructor({
+    id = "live",
+    columns = [{ id: "ch0", scale: 1 }],
+    cap = 8192,
+    maxCap = 1728e3,
+    ring = null,
+    t0Us = 0,
+    markers = null
+  } = {}) {
+    this.id = id;
+    this.kind = "live";
+    this.ring = ring || new SampleRing(columns, cap, maxCap);
+    this.t0Us = t0Us;
+    this._markers = /* @__PURE__ */ new Map();
+    if (markers && typeof markers === "object") {
+      for (const [k, list] of Object.entries(markers)) {
+        this._markers.set(k, Array.isArray(list) ? list : []);
+      }
+    }
+    this._em = createEmitter();
+  }
+  push(tUs, values, meta = null) {
+    if (!this.t0Us && Number.isFinite(tUs)) this.t0Us = tUs;
+    this.ring.pushRow(tUs, values, meta);
+    this._em.emit({ reason: "samples" });
+  }
+  pushBatch(samples) {
+    if (!Array.isArray(samples) || !samples.length) return;
+    if (!this.t0Us && Number.isFinite(samples[0].tUs)) this.t0Us = samples[0].tUs;
+    for (const s of samples) {
+      this.ring.pushRow(s.tUs, s.values, s);
+    }
+    this._em.emit({ reason: "samples" });
+  }
+  addMarker(markerId, ev) {
+    let list = this._markers.get(markerId);
+    if (!list) {
+      list = [];
+      this._markers.set(markerId, list);
+    }
+    list.push(ev);
+    this._em.emit({ reason: "markers", markerId });
+  }
+  clear() {
+    this.ring.clear();
+    this.t0Us = 0;
+    this._em.emit({ reason: "clear" });
+  }
+  getLiveRing() {
+    return this.ring;
+  }
+  getHistStore() {
+    return null;
+  }
+  getT0Us() {
+    return this.t0Us || (this.ring.n ? this.ring.timeAt(0) : 0);
+  }
+  getBounds() {
+    if (!this.ring.n) return { startUs: this.t0Us, endUs: this.t0Us };
+    return { startUs: this.ring.timeAt(0), endUs: this.ring.timeAt(this.ring.n - 1) };
+  }
+  getMarkers(markerId) {
+    return this._markers.get(markerId) || [];
+  }
+  getChunks() {
+    return { chunks: [], fallbackChunks: [], liveIsThrottled: false };
+  }
+  getCoverageBands(aUs, bUs) {
+    if (!this.ring.n) return [];
+    const startUs = this.ring.timeAt(0);
+    return coverageBands({
+      a: aUs,
+      b: bUs,
+      t0Us: this.getT0Us(),
+      ringStart: startUs,
+      logged: false,
+      chunks: []
+    });
+  }
+  getHoles() {
+    return null;
+  }
+  requestViewport() {
+    return Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
+  }
+  cancelViewport() {
+  }
+  onUpdate(cb) {
+    return this._em.on(cb);
+  }
+};
+var OfflineDataSource = class _OfflineDataSource {
+  constructor({
+    id = "offline",
+    tUs,
+    columns,
+    schema = null,
+    t0Us = null,
+    markers = null,
+    rollupThreshold = 2e3,
+    tiers = ["t100ms", "t1s", "t10s", "t1m"]
+  } = {}) {
+    this.id = id;
+    this.kind = "offline";
+    const ts = tUs instanceof Float64Array ? tUs : Float64Array.from(tUs || []);
+    const n = ts.length;
+    const cols = (columns || []).map((c) => c instanceof Float32Array ? c : Float32Array.from(c));
+    const nCh = cols.length;
+    this.schema = schema || cols.map((_, idx) => ({ id: `ch${idx}`, label: `Ch ${idx + 1}`, unit: "", colIdx: idx }));
+    this.t0Us = t0Us !== null && t0Us !== void 0 ? t0Us : n ? ts[0] : 0;
+    this.startUs = n ? ts[0] : this.t0Us;
+    this.endUs = n ? ts[n - 1] : this.t0Us;
+    this.n = n;
+    this.nCh = nCh;
+    this.hist = new HistStore({ namespace: "offline", session: id, t0Us: this.t0Us });
+    this.hist.diskListed = true;
+    this.tiersMask = TIER_BIT.raw;
+    if (n > 0 && nCh > 0) {
+      const rawChunk = {
+        tier: "raw",
+        ch: (1 << Math.min(30, nCh)) - 1,
+        nCh,
+        bucketUs: 0,
+        t0Us: this.t0Us,
+        n,
+        t: ts,
+        v: cols,
+        from: ts[0],
+        to: ts[n - 1] + 1
+      };
+      rawChunk.bytes = chunkBytes(rawChunk);
+      this.hist.add(rawChunk);
+      const spanUs = this.endUs - this.startUs;
+      if (n >= rollupThreshold && spanUs > 0) {
+        for (const tier of tiers) {
+          const bUs = TIER_BUCKET_US[tier];
+          if (!bUs || spanUs / bUs < 4) continue;
+          const rc = buildRollupChunkFromRaw(ts, cols, tier, this.t0Us);
+          if (rc && rc.n > 0 && rc.n < n * 0.75) {
+            this.hist.add(rc);
+            this.tiersMask |= TIER_BIT[tier] || 0;
+          }
+        }
+      }
+    }
+    this._markers = /* @__PURE__ */ new Map();
+    if (markers && typeof markers === "object") {
+      for (const [k, list] of Object.entries(markers)) {
+        this._markers.set(k, Array.isArray(list) ? list : []);
+      }
+    }
+    this._em = createEmitter();
+  }
+  static fromArrays(opts) {
+    return new _OfflineDataSource(opts);
+  }
+  static fromCsv(text, opts = {}) {
+    const parsed = parseCsvDataset(text, opts);
+    return new _OfflineDataSource({
+      id: opts.id || "csv",
+      tUs: parsed.tUs,
+      columns: parsed.columns,
+      schema: parsed.schema,
+      t0Us: parsed.t0Us,
+      markers: opts.markers || null,
+      rollupThreshold: opts.rollupThreshold
+    });
+  }
+  static fromJson(obj, opts = {}) {
+    if (!obj || typeof obj !== "object") throw new Error("Invalid JSON dataset");
+    if (Array.isArray(obj.tUs) && Array.isArray(obj.columns)) {
+      return new _OfflineDataSource({ ...obj, ...opts });
+    }
+    if (Array.isArray(obj.samples) && obj.samples.length > 0) {
+      const first = obj.samples[0];
+      const keys = Object.keys(first).filter((k) => !/^(t|tUs|t_us|t_s|time|timestamp)$/i.test(k));
+      const n = obj.samples.length;
+      const tUs = new Float64Array(n);
+      const columns = keys.map(() => new Float32Array(n));
+      for (let i = 0; i < n; i++) {
+        const row = obj.samples[i];
+        const t = row.tUs ?? row.t_us ?? (row.t_s ?? row.t ?? row.time ?? i) * 1e6;
+        tUs[i] = Number(t);
+        for (let c = 0; c < keys.length; c++) {
+          const v = Number(row[keys[c]]);
+          columns[c][i] = Number.isFinite(v) ? v : NaN;
+        }
+      }
+      const schema = keys.map((k, idx) => ({ id: k, label: k, unit: "", colIdx: idx }));
+      return new _OfflineDataSource({ id: opts.id || "json", tUs, columns, schema, markers: obj.markers || opts.markers });
+    }
+    throw new Error("JSON dataset must contain { tUs, columns } or { samples: [...] }");
+  }
+  getLiveRing() {
+    return null;
+  }
+  getHistStore() {
+    return this.hist;
+  }
+  getT0Us() {
+    return this.t0Us;
+  }
+  getBounds() {
+    return { startUs: this.startUs, endUs: this.endUs };
+  }
+  getMarkers(markerId) {
+    return this._markers.get(markerId) || [];
+  }
+  chooseTierFor(aUs, bUs, plotPx = 600) {
+    return chooseTier(Math.max(1, bUs - aUs), plotPx, this.tiersMask, 1.5);
+  }
+  getChunks(aUs, bUs, plotPx = 600) {
+    const tier = this.chooseTierFor(aUs, bUs, plotPx);
+    const chunks = this.hist.query(tier, aUs, bUs);
+    if (chunks.length) return { chunks, fallbackChunks: [], liveIsThrottled: false, tier };
+    const raw = this.hist.query("raw", aUs, bUs);
+    return { chunks: raw, fallbackChunks: [], liveIsThrottled: false, tier: "raw" };
+  }
+  getCoverageBands(aUs, bUs) {
+    return coverageBands({
+      a: aUs,
+      b: bUs,
+      t0Us: this.startUs,
+      tEndUs: this.endUs,
+      logged: false,
+      chunks: this.hist.query("raw", aUs, bUs)
+    });
+  }
+  getHoles() {
+    return null;
+  }
+  requestViewport() {
+    return Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
+  }
+  cancelViewport() {
+  }
+  onUpdate(cb) {
+    return this._em.on(cb);
+  }
+};
+var BackendLodDataSource = class {
+  constructor(hooks = {}) {
+    this._hooks = hooks;
+    this._em = createEmitter();
+  }
+  notify(info) {
+    this._em.emit(info);
+  }
+  getLiveRing() {
+    return this._hooks.getLiveRing?.() ?? null;
+  }
+  getHistStore() {
+    return this._hooks.getHistStore?.() ?? null;
+  }
+  getT0Us() {
+    return this._hooks.getT0Us?.() ?? 0;
+  }
+  getBounds() {
+    return this._hooks.getBounds?.() ?? { startUs: 0, endUs: 0 };
+  }
+  getMarkers(markerId) {
+    return this._hooks.getMarkers?.(markerId) ?? [];
+  }
+  getChunks(aUs, bUs, plotPx) {
+    return this._hooks.getChunks?.(aUs, bUs, plotPx) ?? { chunks: [], fallbackChunks: [], liveIsThrottled: false };
+  }
+  getCoverageBands(aUs, bUs, plotPx) {
+    return this._hooks.getCoverageBands?.(aUs, bUs, plotPx) ?? [];
+  }
+  getHoles() {
+    return this._hooks.getHoles?.() ?? null;
+  }
+  getAnchors() {
+    return this._hooks.getAnchors?.() ?? null;
+  }
+  requestViewport(aUs, bUs, opts) {
+    return this._hooks.requestViewport?.(aUs, bUs, opts) ?? Promise.resolve({ fetched: 0, tier: "raw", cancelled: false, remaining: 0 });
+  }
+  cancelViewport() {
+    this._hooks.cancelViewport?.();
+  }
+  onUpdate(cb) {
+    const offLocal = this._em.on(cb);
+    const offExt = typeof this._hooks.onUpdate === "function" ? this._hooks.onUpdate(cb) : null;
+    return () => {
+      offLocal();
+      offExt?.();
+    };
+  }
+};
+
+// web/js/libs/tsgraph/src/chart.js
+var AXIS_STROKE = "#b8bcc4";
+var GRID_STROKE = "rgba(255,255,255,0.09)";
+var TICK_STROKE = "rgba(255,255,255,0.18)";
+var TITLE_HEIGHT = 27;
+var DRAG_PX_THRESHOLD = 5;
+var ZOOM_FACTOR = 1.15;
+var MIN_PINCH_DIST_PX = 8;
+var MOBILE_LIVE_FRAME_MS = 33;
+function withGaps(ys) {
+  let i = 0;
+  while (i < ys.length && !Number.isNaN(ys[i])) i++;
+  if (i === ys.length) return ys;
+  const out = Array.from(ys);
+  for (; i < out.length; i++) if (Number.isNaN(out[i])) out[i] = null;
+  return out;
+}
+function fmtClock(sec) {
+  if (!Number.isFinite(sec)) return "--";
+  const neg = sec < 0;
+  let ms = Math.round(Math.abs(sec) * 1e3);
+  const h = Math.floor(ms / 36e5);
+  ms -= h * 36e5;
+  const m = Math.floor(ms / 6e4);
+  ms -= m * 6e4;
+  const s = Math.floor(ms / 1e3);
+  ms -= s * 1e3;
+  const p2 = (v) => String(v).padStart(2, "0");
+  return `${neg ? "\u2212" : ""}${h}:${p2(m)}:${p2(s)}.${String(ms).padStart(3, "0")}`;
+}
+function fmtWallClock(epochUs) {
+  if (!Number.isFinite(epochUs)) return "--";
+  const d = new Date(epochUs / 1e3);
+  if (Number.isNaN(d.getTime())) return "--";
+  const p2 = (v) => String(v).padStart(2, "0");
+  const p3 = (v) => String(v).padStart(3, "0");
+  return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${p3(d.getMilliseconds())}`;
+}
+function formatSeriesValue(series, val, minVal = NaN, maxVal = NaN) {
+  if (typeof series?.formatTooltip === "function") {
+    return series.formatTooltip(val, minVal, maxVal, series);
+  }
+  if (!Number.isFinite(val)) return "--";
+  const dec = Number.isInteger(series?.decimals) ? series.decimals : 3;
+  let txt = series?.unit ? `${val.toFixed(dec)} ${series.unit}` : val.toFixed(dec);
+  if (Number.isFinite(minVal) && Number.isFinite(maxVal) && Math.abs(maxVal - minVal) > 1e-6) {
+    const rDec = dec > 3 ? 3 : dec;
+    txt += ` (${minVal.toFixed(rDec)}\u2013${maxVal.toFixed(rDec)})`;
+  }
+  return txt;
+}
+function classifyTouchGesture(dx, dy, pointerCount = 1, { thresholdPx = 6, canScrollY = false } = {}) {
+  if (pointerCount >= 2) return "pinch";
+  const adx = Math.abs(dx);
+  const ady = Math.abs(dy);
+  if (Math.hypot(adx, ady) < thresholdPx) return "undecided";
+  if (canScrollY && ady > adx * 1.25) return "scroll";
+  return "pan";
+}
+function computePinchRange({
+  xMin,
+  xMax,
+  live = false,
+  prevMidFrac = 0.5,
+  curMidFrac = 0.5,
+  prevDist = 0,
+  curDist = 0,
+  minSpan = MIN_SPAN_SECONDS,
+  maxSpan = MAX_SPAN_SECONDS
+}) {
+  if (!(prevDist >= MIN_PINCH_DIST_PX && curDist >= MIN_PINCH_DIST_PX)) return null;
+  const curSpan = Math.max(minSpan, Number(xMax) - Number(xMin));
+  const factor = prevDist / curDist;
+  const newSpan = clamp(curSpan * factor, minSpan, maxSpan);
+  if (live) {
+    return {
+      xMin: xMax - newSpan,
+      xMax,
+      spanSeconds: newSpan,
+      live: true
+    };
+  }
+  const anchorVal = xMin + prevMidFrac * curSpan;
+  const newXMin = anchorVal - curMidFrac * newSpan;
+  return {
+    xMin: newXMin,
+    xMax: newXMin + newSpan,
+    spanSeconds: newSpan,
+    live: false
+  };
+}
+function axisPad(lo, hi, padFrac = 0.08) {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+  if (lo === hi) {
+    const pad2 = Math.abs(lo) * 0.05 || 0.1;
+    return [lo - pad2, hi + pad2];
+  }
+  const pad = (hi - lo) * padFrac;
+  return [lo - pad, hi + pad];
+}
+function resolveAxisYRange(limit, dataLo, dataHi, currentRange = [0, 1], autoPad = 0.08) {
+  const autoRange = Number.isFinite(dataLo) && Number.isFinite(dataHi) ? axisPad(dataLo, dataHi, autoPad) : Array.isArray(currentRange) && currentRange.length === 2 ? [currentRange[0], currentRange[1]] : [0, 1];
+  if (!limit || limit.mode === "auto") return autoRange;
+  if (limit.mode === "lock") {
+    if (Number.isFinite(limit.min) && Number.isFinite(limit.max) && limit.max > limit.min) {
+      return [limit.min, limit.max];
+    }
+    return Array.isArray(currentRange) && currentRange.length === 2 ? [currentRange[0], currentRange[1]] : autoRange;
+  }
+  const hasMin = limit.min !== null && limit.min !== void 0 && Number.isFinite(limit.min);
+  const hasMax = limit.max !== null && limit.max !== void 0 && Number.isFinite(limit.max);
+  if (hasMin && hasMax && limit.max > limit.min) {
+    return [limit.min, limit.max];
+  }
+  if (hasMin) {
+    let hi = autoRange[1];
+    if (!Number.isFinite(hi) || hi <= limit.min) {
+      hi = limit.min + (Math.abs(limit.min) * 0.1 || 1);
+    }
+    return [limit.min, hi];
+  }
+  if (hasMax) {
+    let lo = autoRange[0];
+    if (!Number.isFinite(lo) || lo >= limit.max) {
+      lo = limit.max - (Math.abs(limit.max) * 0.1 || 1);
+    }
+    return [lo, limit.max];
+  }
+  return autoRange;
+}
+function detectOffscreenClipping(xs, ys, yMin, yMax, { envMin = null, envMax = null } = {}) {
+  if (!xs || !ys || !xs.length || !Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+    return { over: null, under: null };
+  }
+  const n = Math.min(xs.length, ys.length);
+  let overPeak = -Infinity;
+  let overPeakX = 0;
+  let overCount = 0;
+  const overSpans = [];
+  let inOver = false;
+  let underTrough = Infinity;
+  let underTroughX = 0;
+  let underCount = 0;
+  const underSpans = [];
+  let inUnder = false;
+  for (let i = 0; i < n; i++) {
+    const v = ys[i];
+    const x = xs[i];
+    if (v === null || v === void 0 || !Number.isFinite(v) || !Number.isFinite(x)) {
+      inOver = false;
+      inUnder = false;
+      continue;
+    }
+    const hiV = envMax && Number.isFinite(envMax[i]) ? Math.max(v, envMax[i]) : v;
+    const loV = envMin && Number.isFinite(envMin[i]) ? Math.min(v, envMin[i]) : v;
+    if (hiV > yMax) {
+      overCount++;
+      if (hiV > overPeak) {
+        overPeak = hiV;
+        overPeakX = x;
+      }
+      if (!inOver) {
+        overSpans.push([x, x]);
+        inOver = true;
+      } else {
+        overSpans[overSpans.length - 1][1] = x;
+      }
+    } else {
+      inOver = false;
+    }
+    if (loV < yMin) {
+      underCount++;
+      if (loV < underTrough) {
+        underTrough = loV;
+        underTroughX = x;
+      }
+      if (!inUnder) {
+        underSpans.push([x, x]);
+        inUnder = true;
+      } else {
+        underSpans[underSpans.length - 1][1] = x;
+      }
+    } else {
+      inUnder = false;
+    }
+  }
+  return {
+    over: overCount > 0 ? { peak: overPeak, peakX: overPeakX, spans: overSpans } : null,
+    under: underCount > 0 ? { trough: underTrough, troughX: underTroughX, spans: underSpans } : null
+  };
+}
+function persistPlotRatios(persistKey, ratios, storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  if (!persistKey || !storage || !ratios || typeof ratios !== "object") return false;
+  try {
+    storage.setItem(`tsgraph.ratios.${persistKey}`, JSON.stringify(ratios));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function loadPlotRatios(persistKey, storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  if (!persistKey || !storage) return null;
+  try {
+    const raw = storage.getItem(`tsgraph.ratios.${persistKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function axisStyle(extra) {
+  return {
+    stroke: AXIS_STROKE,
+    grid: { stroke: GRID_STROKE, width: 1 },
+    ticks: { stroke: TICK_STROKE, width: 1 },
+    ...extra
+  };
+}
+function axisLimitKey(plotId, axisId, multiAxis) {
+  return multiAxis ? `${plotId}:${axisId}` : plotId;
+}
+function scaleKeyForAxis(axis, idx) {
+  return idx === 0 ? "y" : `y_${axis.id}`;
+}
+function pickThreshold(spanSeconds) {
+  return Math.max(spanSeconds * 0.02, 0.02);
+}
+var LockStepChartGroup = class {
+  constructor(plotAreaEl, {
+    config = null,
+    dataSource = null,
+    inspectBarEl = null,
+    onMarkerPick = null,
+    onLiveChange = null,
+    onViewChange = null,
+    onWindowChange = null,
+    onRatiosChange = null,
+    onInspectChange = null
+  } = {}) {
+    this._plotArea = plotAreaEl;
+    this._inspectBarEl = inspectBarEl;
+    this.onMarkerPick = onMarkerPick;
+    this.onLiveChange = onLiveChange;
+    this.onViewChange = onViewChange;
+    this.onWindowChange = onWindowChange;
+    this.onRatiosChange = onRatiosChange;
+    this.onInspectChange = onInspectChange;
+    this.config = normalizeConfig(config || {});
+    this.dataSource = dataSource || null;
+    this.dirty = true;
+    this.live = this.config.timeline.liveLock;
+    this.windowSeconds = this.config.timeline.defaultWindowSec;
+    this.lastView = null;
+    this._visibleBySeries = /* @__PURE__ */ new Map();
+    this._visibleByMarker = /* @__PURE__ */ new Map();
+    this._selectedMarkers = /* @__PURE__ */ new Map();
+    this._yLimits = /* @__PURE__ */ new Map();
+    this._plotRatios = /* @__PURE__ */ new Map();
+    this._subplots = [];
+    this._splitters = [];
+    this._ac = null;
+    this._lastSeries = null;
+    this._bands = [];
+    this._bandPatterns = /* @__PURE__ */ new Map();
+    this._captureT0Us = 0;
+    this._tNow = 0;
+    this._xMin = 0;
+    this._xMax = this.windowSeconds;
+    this._viewA = 0;
+    this._viewB = 0;
+    this._lastPointer = null;
+    this._pinnedInspect = null;
+    this._lastLiveDrawMs = 0;
+    this._syncKey = `tsg-sync-${Math.random().toString(36).slice(2)}`;
+    this._sync = { key: this._syncKey };
+    this._tooltipEl = typeof document !== "undefined" ? document.createElement("div") : null;
+    if (this._tooltipEl) {
+      this._tooltipEl.className = "tsg-tooltip";
+      this._tooltipEl.hidden = true;
+      document.body?.appendChild?.(this._tooltipEl);
+    }
+    this._gapAc = new AbortController();
+    if (plotAreaEl) {
+      this._wireGapHover(plotAreaEl, this._gapAc.signal);
+      this._wirePlotInteraction(plotAreaEl, this._gapAc.signal);
+    }
+    this._applyConfig(this.config, { force: true });
+  }
+  get subplots() {
+    return this._subplots;
+  }
+  get xMin() {
+    return this._xMin;
+  }
+  get xMax() {
+    return this._xMax;
+  }
+  get liveLock() {
+    return this.live;
+  }
+  setDataSource(ds) {
+    this.dataSource = ds || null;
+    this.dirty = true;
+  }
+  setConfig(rawConfig, { force = false } = {}) {
+    const next = normalizeConfig(rawConfig || {});
+    const changed = this._applyConfig(next, { force });
+    this.dirty = true;
+    return changed;
+  }
+  _applyConfig(next, { force = false } = {}) {
+    const sig = JSON.stringify({
+      plots: next.plots.map((p) => [p.id, p.label, p.axes.map((a) => [a.id, a.side, a.label, a.unit])]),
+      series: next.series.map((s) => [s.id, s.plotId, s.axisId, s.color, s.width, s.unit])
+    });
+    this.config = next;
+    for (const s of next.series) {
+      if (!this._visibleBySeries.has(s.id)) this._visibleBySeries.set(s.id, s.defaultOn);
+    }
+    for (const m of next.markers) {
+      if (!this._visibleByMarker.has(m.id)) this._visibleByMarker.set(m.id, m.defaultOn);
+    }
+    for (const p of next.plots) {
+      const multi = p.axes.length > 1;
+      for (const ax of p.axes) {
+        const key = axisLimitKey(p.id, ax.id, multi);
+        if (!this._yLimits.has(key) && ax.limit && ax.limit.mode !== "auto") {
+          this._yLimits.set(key, { ...ax.limit });
+        }
+      }
+    }
+    const savedRatios = next.timeline.persistKey ? loadPlotRatios(next.timeline.persistKey) : null;
+    for (const p of next.plots) {
+      if (!this._plotRatios.has(p.id)) {
+        const r = savedRatios && Number.isFinite(Number(savedRatios[p.id])) && Number(savedRatios[p.id]) > 0 ? Number(savedRatios[p.id]) : p.heightRatio;
+        this._plotRatios.set(p.id, r);
+      }
+    }
+    if (!force && sig === this._configSig && this._subplots.length === next.plots.length) {
+      return false;
+    }
+    this._configSig = sig;
+    this._rebuildSubplots();
+    return true;
+  }
+  addPlot(plotSpec) {
+    this.setConfig(addPlotToConfig(this.config, plotSpec), { force: true });
+  }
+  removePlot(plotId) {
+    this._plotRatios.delete(String(plotId));
+    this.setConfig(removePlotFromConfig(this.config, plotId), { force: true });
+  }
+  addSeries(seriesSpec) {
+    this.setConfig(addSeriesToConfig(this.config, seriesSpec), { force: true });
+  }
+  removeSeries(seriesId) {
+    this._visibleBySeries.delete(String(seriesId));
+    this.setConfig(removeSeriesFromConfig(this.config, seriesId), { force: true });
+  }
+  isSeriesVisible(id) {
+    if (this._visibleBySeries.has(id)) return !!this._visibleBySeries.get(id);
+    const s = this.config.series.find((c) => c.id === id);
+    return s ? !!s.defaultOn : true;
+  }
+  setSeriesVisible(id, visible) {
+    const on = !!visible;
+    this._visibleBySeries.set(id, on);
+    this.dirty = true;
+    for (const sub of this._subplots) {
+      const sIdx = sub.series.findIndex((s) => s.id === id);
+      if (sIdx >= 0) {
+        sub.chart.setSeries(sIdx + 1, { show: on });
+      }
+    }
+    this._syncHiddenSubplots();
+    this.resize();
+  }
+  isMarkerVisible(markerId) {
+    if (this._visibleByMarker.has(markerId)) return !!this._visibleByMarker.get(markerId);
+    const m = this.config.markers.find((x) => x.id === markerId);
+    return m ? !!m.defaultOn : false;
+  }
+  setMarkerVisible(markerId, visible) {
+    this._visibleByMarker.set(markerId, !!visible);
+    this.dirty = true;
+  }
+  setMarkerSelection(markerId, idx) {
+    if (idx === null || idx === void 0 || idx < 0) this._selectedMarkers.delete(markerId);
+    else this._selectedMarkers.set(markerId, idx);
+    this.dirty = true;
+  }
+  getPlotRatios() {
+    const out = {};
+    for (const sub of this._subplots) {
+      out[sub.plot.id] = Number(sub.grow.toFixed(4));
+    }
+    return out;
+  }
+  setPlotRatios(ratios, { persist = true } = {}) {
+    if (!ratios) return;
+    if (Array.isArray(ratios)) {
+      this._subplots.forEach((sub, idx) => {
+        const val = Number(ratios[idx]);
+        if (Number.isFinite(val) && val > 0) {
+          sub.grow = val;
+          this._plotRatios.set(sub.plot.id, val);
+          if (sub.el?.style) sub.el.style.flex = `${val} 1 0`;
+        }
+      });
+    } else if (typeof ratios === "object") {
+      for (const sub of this._subplots) {
+        const val = Number(ratios[sub.plot.id]);
+        if (Number.isFinite(val) && val > 0) {
+          sub.grow = val;
+          this._plotRatios.set(sub.plot.id, val);
+          if (sub.el?.style) sub.el.style.flex = `${val} 1 0`;
+        }
+      }
+    }
+    if (persist && this.config.timeline.persistKey) {
+      persistPlotRatios(this.config.timeline.persistKey, this.getPlotRatios());
+    }
+    this.onRatiosChange?.(this.getPlotRatios());
+    this.resize();
+  }
+  resetPlotRatios() {
+    const equal = {};
+    for (const sub of this._subplots) equal[sub.plot.id] = sub.plot.heightRatio || 1;
+    this.setPlotRatios(equal);
+  }
+  _resolveAxisEntry(key) {
+    for (const sub of this._subplots) {
+      const multi = sub.axes.length > 1;
+      for (const ax of sub.axes) {
+        const k = axisLimitKey(sub.plot.id, ax.spec.id, multi);
+        if (key === k || !multi && key === sub.plot.id || key === ax.spec.id) {
+          return { key: k, sub, ax };
+        }
+      }
+    }
+    return { key, sub: null, ax: null };
+  }
+  getAxisLimit(axisKey) {
+    const { key } = this._resolveAxisEntry(axisKey);
+    const lim = this._yLimits.get(key) || this._yLimits.get(axisKey);
+    if (!lim) return { mode: "auto", min: null, max: null };
+    return { mode: lim.mode, min: lim.min, max: lim.max };
+  }
+  setAxisLimit(axisKey, spec) {
+    if (!axisKey) return false;
+    const { key, ax } = this._resolveAxisEntry(axisKey);
+    if (!spec || spec.mode === "auto") {
+      this._yLimits.delete(key);
+      this._yLimits.delete(axisKey);
+      this.dirty = true;
+      return true;
+    }
+    if (spec.mode === "lock") {
+      const min2 = Number.isFinite(Number(spec.min)) && spec.min !== null && spec.min !== "" ? Number(spec.min) : ax?.yRange ? ax.yRange[0] : null;
+      const max2 = Number.isFinite(Number(spec.max)) && spec.max !== null && spec.max !== "" ? Number(spec.max) : ax?.yRange ? ax.yRange[1] : null;
+      this._yLimits.set(key, { mode: "lock", min: min2, max: max2 });
+      this.dirty = true;
+      return true;
+    }
+    const rawMin = spec.min;
+    const rawMax = spec.max;
+    const min = rawMin !== null && rawMin !== void 0 && rawMin !== "" && Number.isFinite(Number(rawMin)) ? Number(rawMin) : null;
+    const max = rawMax !== null && rawMax !== void 0 && rawMax !== "" && Number.isFinite(Number(rawMax)) ? Number(rawMax) : null;
+    if (min === null && max === null) {
+      this._yLimits.delete(key);
+      this.dirty = true;
+      return true;
+    }
+    if (min !== null && max !== null && max <= min) return false;
+    this._yLimits.set(key, { mode: "manual", min, max });
+    this.dirty = true;
+    return true;
+  }
+  setAxisLock(axisKey, locked) {
+    return this.setAxisLimit(axisKey, locked ? { mode: "lock" } : { mode: "auto" });
+  }
+  resetAllAxisLimits() {
+    this._yLimits.clear();
+    this.dirty = true;
+  }
+  hasCustomLimits() {
+    for (const lim of this._yLimits.values()) {
+      if (lim && lim.mode !== "auto") return true;
+    }
+    return false;
+  }
+  isAxisLocked(axisKey) {
+    return this.getAxisLimit(axisKey).mode !== "auto";
+  }
+  setLiveLock(live) {
+    const next = !!live;
+    this.dirty = true;
+    if (!next && this.live && this._subplots.length) {
+      const s = this._subplots[0].chart.scales.x;
+      if (Number.isFinite(s.min) && Number.isFinite(s.max)) {
+        this._xMin = s.min;
+        this._xMax = s.max;
+      }
+    }
+    const changed = this.live !== next;
+    this.live = next;
+    if (changed) this.onLiveChange?.(next);
+    if (!this.live) this._notifyViewChange();
+  }
+  setLive(live) {
+    this.setLiveLock(live);
+  }
+  setWindowSeconds(s) {
+    const clamped = clamp(Number(s) || 10, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
+    this.dirty = true;
+    this.windowSeconds = clamped;
+    if (Number.isFinite(this._xMax)) {
+      this._xMin = this._xMax - clamped;
+      this._applyXScales();
+      this._notifyViewChange();
+    }
+    this.onWindowChange?.(clamped);
+  }
+  setViewRange(xMin, xMax) {
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || !(xMax > xMin)) return;
+    const span = clamp(xMax - xMin, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
+    this.dirty = true;
+    if (this.live) {
+      this.live = false;
+      this.onLiveChange?.(false);
+    }
+    this._xMin = xMin;
+    this._xMax = xMin + span;
+    this.windowSeconds = span;
+    this._applyXScales();
+    this.onWindowChange?.(span);
+    this._notifyViewChange();
+  }
+  showWholeRange(spanSeconds) {
+    const span = clamp(spanSeconds > 0 ? spanSeconds : 1, this.config.timeline.minSpanSec, this.config.timeline.maxSpanSec);
+    this.dirty = true;
+    if (this.live) {
+      this.live = false;
+      this.onLiveChange?.(false);
+    }
+    this.windowSeconds = span;
+    this._xMin = 0;
+    this._xMax = span;
+    this._applyXScales();
+    this.onWindowChange?.(span);
+    this._notifyViewChange();
+  }
+  _teardownSubplots() {
+    this._ac?.abort();
+    this._ac = null;
+    for (const sp of this._splitters) sp.destroy();
+    this._splitters = [];
+    for (const sub of this._subplots) {
+      try {
+        sub.chart?.destroy();
+      } catch {
+      }
+    }
+    this._subplots = [];
+    this._plotArea?.replaceChildren?.();
+  }
+  _rebuildSubplots() {
+    this._teardownSubplots();
+    if (!this._plotArea || !this.config.plots.length) return;
+    this._ac = new AbortController();
+    this.config.plots.forEach((plot, idx) => {
+      if (idx > 0) {
+        const handle = document.createElement("div");
+        handle.className = "tsg-splitter";
+        handle.dataset.splitter = String(idx - 1);
+        handle.title = "Drag to resize plots (double-click to reset)";
+        this._plotArea.appendChild(handle);
+        let pair = null;
+        let topH0 = 0;
+        let botH0 = 0;
+        const sp = makeSplitter(handle, {
+          axis: "y",
+          onStart: () => {
+            pair = this._adjacentVisiblePair(idx - 1);
+            if (!pair) return;
+            topH0 = pair.top.el.clientHeight || 150;
+            botH0 = pair.bot.el.clientHeight || 150;
+          },
+          onDrag: (dy) => {
+            if (!pair) return;
+            const minTop = pair.top.plot.minHeightPx || 84;
+            const minBot = pair.bot.plot.minHeightPx || 84;
+            const total = topH0 + botH0;
+            if (total <= minTop + minBot) return;
+            const nextTop = clamp(topH0 + dy, minTop, total - minBot);
+            const nextBot = total - nextTop;
+            pair.top.grow = nextTop;
+            pair.bot.grow = nextBot;
+            this._plotRatios.set(pair.top.plot.id, nextTop);
+            this._plotRatios.set(pair.bot.plot.id, nextBot);
+            pair.top.el.style.flex = `${nextTop} 1 0`;
+            pair.bot.el.style.flex = `${nextBot} 1 0`;
+            this.resize();
+          },
+          onEnd: () => {
+            if (this.config.timeline.persistKey) {
+              persistPlotRatios(this.config.timeline.persistKey, this.getPlotRatios());
+            }
+            this.onRatiosChange?.(this.getPlotRatios());
+            this.resize();
+          },
+          onReset: () => this.resetPlotRatios()
+        });
+        this._splitters.push(sp);
+      }
+      const el = document.createElement("div");
+      el.className = "tsg-chart";
+      el.dataset.plot = plot.id;
+      const ratio = this._plotRatios.get(plot.id) || plot.heightRatio || 1;
+      el.style.flex = `${ratio} 1 0`;
+      el.style.minHeight = `${plot.minHeightPx || 84}px`;
+      this._plotArea.appendChild(el);
+      const plotSeries = this.config.series.filter((s) => s.plotId === plot.id);
+      const axesState = plot.axes.map((ax, aIdx) => ({
+        spec: ax,
+        scaleKey: scaleKeyForAxis(ax, aIdx),
+        limitKey: axisLimitKey(plot.id, ax.id, plot.axes.length > 1),
+        yRange: ax.defaultRange ? [...ax.defaultRange] : [0, 1]
+      }));
+      const sub = {
+        plot,
+        el,
+        chart: null,
+        series: plotSeries,
+        axes: axesState,
+        envelopes: [],
+        offscreen: [],
+        grow: ratio
+      };
+      const chart = new uplot_default(this._mkOpts(el, sub, idx), this._emptyData(plotSeries.length), el);
+      if (chart.over?.style) chart.over.style.touchAction = "none";
+      sub.chart = chart;
+      this._subplots.push(sub);
+    });
+    this._syncHiddenSubplots();
+    this.resize();
+  }
+  _adjacentVisiblePair(handleIdx) {
+    let top = null;
+    for (let i = handleIdx; i >= 0; i--) {
+      if (this._subplots[i] && !this._subplots[i].el.hidden) {
+        top = this._subplots[i];
+        break;
+      }
+    }
+    let bot = null;
+    for (let i = handleIdx + 1; i < this._subplots.length; i++) {
+      if (this._subplots[i] && !this._subplots[i].el.hidden) {
+        bot = this._subplots[i];
+        break;
+      }
+    }
+    return top && bot ? { top, bot } : null;
+  }
+  _emptyData(nSeries) {
+    const d = [[]];
+    for (let i = 0; i < nSeries; i++) d.push([]);
+    return d;
+  }
+  _mkOpts(el, sub, plotIdx) {
+    const axisById = new Map(sub.axes.map((a) => [a.spec.id, a]));
+    const firstScale = sub.axes[0]?.scaleKey || "y";
+    const series = [{}];
+    for (const s of sub.series) {
+      const ax = axisById.get(s.axisId) || sub.axes[0];
+      series.push({
+        label: s.label,
+        scale: ax ? ax.scaleKey : firstScale,
+        stroke: s.color,
+        width: s.width || 1.25,
+        points: { show: false },
+        show: this.isSeriesVisible(s.id)
+      });
+    }
+    const scales = { x: { time: false } };
+    const xAxis = axisStyle({
+      values: this.config.timeline.xMode === "wallClock" ? (u, vals) => vals.map((v) => fmtWallClock(this._captureT0Us + v * 1e6).slice(0, 8)) : void 0
+    });
+    const axes = [xAxis];
+    sub.axes.forEach((ax, aIdx) => {
+      scales[ax.scaleKey] = {};
+      const side = ax.spec.side === "right" ? 1 : 3;
+      const stroke = ax.spec.color || (sub.axes.length > 1 ? sub.series.find((s) => s.axisId === ax.spec.id)?.color || AXIS_STROKE : AXIS_STROKE);
+      axes.push(axisStyle({
+        scale: ax.scaleKey,
+        side,
+        stroke,
+        label: ax.spec.label || ax.spec.unit || "",
+        grid: aIdx === 0 ? { stroke: GRID_STROKE, width: 1 } : { show: false },
+        values: typeof ax.spec.formatValue === "function" ? (u, vals) => vals.map((v) => ax.spec.formatValue(v)) : void 0
+      }));
+    });
+    const hooks = {
+      setCursor: [(u) => this._onSetCursor(u)],
+      drawClear: [(u) => this._drawBands(u)],
+      drawAxes: [(u) => this._drawEnvelopes(u, sub)],
+      draw: [(u) => {
+        this._drawMarkers(u, sub, plotIdx);
+        this._drawOffscreenIndicators(u, sub);
+      }]
+    };
+    return {
+      width: el.clientWidth || 600,
+      height: Math.max(60, (el.clientHeight || 200) - TITLE_HEIGHT),
+      title: sub.plot.label,
+      series,
+      scales,
+      axes,
+      cursor: { sync: this._sync, points: { size: 5 } },
+      legend: { show: false },
+      hooks
+    };
+  }
+  _syncHiddenSubplots() {
+    for (const sub of this._subplots) {
+      if (!sub.plot.collapsible) {
+        sub.el.hidden = false;
+        continue;
+      }
+      const anyOn = sub.series.length === 0 || sub.series.some((s) => this.isSeriesVisible(s.id));
+      sub.el.hidden = !anyOn;
+    }
+    const handles = this._plotArea?.querySelectorAll?.(".tsg-splitter") || [];
+    const visibleIds = /* @__PURE__ */ new Set();
+    handles.forEach((h, idx) => {
+      const pair = this._adjacentVisiblePair(idx);
+      const pairKey = pair ? `${pair.top.plot.id}->${pair.bot.plot.id}` : "";
+      if (pair && !visibleIds.has(pairKey)) {
+        visibleIds.add(pairKey);
+        h.hidden = false;
+      } else {
+        h.hidden = true;
+      }
+    });
+  }
+  resize() {
+    this.dirty = true;
+    for (const sub of this._subplots) {
+      if (sub.el.hidden) continue;
+      const w = sub.el.clientWidth;
+      const h = sub.el.clientHeight - TITLE_HEIGHT;
+      if (w > 0 && h > 0) {
+        sub.chart.setSize({ width: w, height: h });
+        sub.chart.syncRect(true);
+      }
+    }
+  }
+  _shownWidth() {
+    for (const sub of this._subplots) {
+      if (!sub.el.hidden && sub.chart.over.offsetParent !== null && sub.chart.width > 0) {
+        return sub.chart.width;
+      }
+    }
+    return 0;
+  }
+  _applyXScales() {
+    for (const sub of this._subplots) {
+      sub.chart.setScale("x", { min: this._xMin, max: this._xMax });
+    }
+  }
+  update(opts = null) {
+    if (!this._subplots.length || !this.dataSource) return false;
+    if (this.live && !opts?.force && isCoarsePointerDevice()) {
+      const now = Date.now();
+      if (now - this._lastLiveDrawMs < MOBILE_LIVE_FRAME_MS) return false;
+      this._lastLiveDrawMs = now;
+    }
+    const ds = this.dataSource;
+    const ring = ds.getLiveRing?.() ?? null;
+    const bounds = ds.getBounds?.() ?? { startUs: 0, endUs: 0 };
+    const t0Us = ds.getT0Us?.() ?? bounds.startUs ?? 0;
+    this._captureT0Us = t0Us;
+    if (ring && ring.n > 0) {
+      this._tNow = ring.tUs[ring.at(ring.n - 1)];
+    } else if (bounds.endUs > 0) {
+      this._tNow = bounds.endUs;
+    }
+    const tNow = this._tNow;
+    if (this.live && !tNow && !ring?.n && !(bounds.endUs > bounds.startUs)) return false;
+    if (this.live) {
+      this._xMax = (tNow - t0Us) * 1e-6;
+      this._xMin = this._xMax - this.windowSeconds;
+    }
+    const a = t0Us + this._xMin * 1e6;
+    const b = t0Us + this._xMax * 1e6;
+    this._viewA = a;
+    this._viewB = b;
+    const plotWidthPx = this._shownWidth() || 600;
+    this.lastView = { a, b, plotPx: plotWidthPx };
+    const histRes = ds.getChunks ? ds.getChunks(a, b, plotWidthPx) : { chunks: [], fallbackChunks: [], liveIsThrottled: false };
+    const chunks = Array.isArray(histRes) ? histRes : histRes?.chunks || [];
+    const fallbackChunks = Array.isArray(histRes) ? [] : histRes?.fallbackChunks || [];
+    const liveIsThrottled = Array.isArray(histRes) ? false : !!histRes?.liveIsThrottled;
+    this._bands = ds.getCoverageBands ? ds.getCoverageBands(a, b, plotWidthPx) : [];
+    const holes = ds.getHoles ? ds.getHoles() : null;
+    const anchors = ds.getAnchors ? ds.getAnchors() : opts?.anchors;
+    const activeSpecs = [];
+    const activeIds = /* @__PURE__ */ new Set();
+    const byId = new Map(this.config.series.map((s) => [s.id, s]));
+    const includeSpec = (s) => {
+      if (!s || activeIds.has(s.id)) return;
+      if (s.integrateFrom && byId.has(s.integrateFrom)) includeSpec(byId.get(s.integrateFrom));
+      activeIds.add(s.id);
+      activeSpecs.push(s);
+    };
+    for (const s of this.config.series) {
+      if (this.isSeriesVisible(s.id)) includeSpec(s);
+    }
+    const series = buildSeries({
+      a,
+      b,
+      t0Us,
+      plotPx: plotWidthPx,
+      seriesSpecs: activeSpecs,
+      nCh: ring?.nCh ?? (chunks[0]?.nCh || fallbackChunks[0]?.nCh || this.config.series.length || 1),
+      vbusIdx: ring?.vbusIdx ?? 0,
+      ibusIdx: ring?.ibusIdx ?? 1,
+      chunks,
+      fallbackChunks,
+      liveIsThrottled,
+      ring,
+      breaks: this._bands,
+      holes,
+      anchors,
+      anchorEnergyNwh: opts?.anchorEnergyNwh ?? anchors?.energyNwh
+    });
+    this._lastSeries = series;
+    let blank = null;
+    for (const sub of this._subplots) {
+      if (sub.el.hidden) continue;
+      const data = [series.xs];
+      const envelopes = [];
+      const axisMinMax = /* @__PURE__ */ new Map();
+      for (const ax of sub.axes) axisMinMax.set(ax.spec.id, { lo: Infinity, hi: -Infinity });
+      const axisById = new Map(sub.axes.map((a2) => [a2.spec.id, a2]));
+      for (const s of sub.series) {
+        let ys = series.ysById.get(s.id);
+        if (!ys) {
+          if (!blank) blank = new Float64Array(series.xs.length).fill(NaN);
+          ys = blank;
+        } else if (this.isSeriesVisible(s.id)) {
+          ys = withGaps(ys);
+        }
+        data.push(ys);
+        if (this.isSeriesVisible(s.id)) {
+          const ax = axisById.get(s.axisId) || sub.axes[0];
+          const mm = axisMinMax.get(ax.spec.id);
+          const clo = series.loById.get(s.id);
+          const chi = series.hiById.get(s.id);
+          if (clo < mm.lo) mm.lo = clo;
+          if (chi > mm.hi) mm.hi = chi;
+          if (s.envelope) {
+            const yMin = series.yMinById.get(s.id);
+            const yMax = series.yMaxById.get(s.id);
+            if (yMin && yMax) {
+              let hasSpread = false;
+              const len = Math.min(series.xs.length, yMin.length, yMax.length);
+              for (let k = 0; k < len; k++) {
+                if (Number.isFinite(yMin[k]) && Number.isFinite(yMax[k]) && yMax[k] - yMin[k] > 1e-6) {
+                  hasSpread = true;
+                  break;
+                }
+              }
+              if (hasSpread) envelopes.push({ s, scaleKey: ax.scaleKey, xs: series.xs, yMin, yMax });
+            }
+          }
+        }
+      }
+      sub.envelopes = envelopes;
+      for (const ax of sub.axes) {
+        const mm = axisMinMax.get(ax.spec.id);
+        ax.yRange = resolveAxisYRange(
+          this.getAxisLimit(ax.limitKey),
+          mm.lo,
+          mm.hi,
+          ax.yRange,
+          ax.spec.autoPad
+        );
+      }
+      const offscreen = [];
+      sub.series.forEach((s, sIdx) => {
+        if (!this.isSeriesVisible(s.id)) return;
+        const ax = axisById.get(s.axisId) || sub.axes[0];
+        const clip = detectOffscreenClipping(series.xs, data[sIdx + 1], ax.yRange[0], ax.yRange[1], {
+          envMin: series.yMinById.get(s.id) || null,
+          envMax: series.yMaxById.get(s.id) || null
+        });
+        if (clip.over || clip.under) {
+          offscreen.push({ s, over: clip.over, under: clip.under });
+        }
+      });
+      sub.offscreen = offscreen;
+      sub.chart.setData(data, false);
+      for (const ax of sub.axes) {
+        sub.chart.setScale(ax.scaleKey, { min: ax.yRange[0], max: ax.yRange[1] });
+      }
+    }
+    this._applyXScales();
+    if (this._pinnedInspect) {
+      this._renderPinnedInspect(this._pinnedInspect.idx);
+    }
+    return true;
+  }
+  _bandPattern(ctx, kind, dpr) {
+    const key = `${kind}@${dpr}`;
+    let pat = this._bandPatterns.get(key);
+    if (pat) return pat;
+    const size = Math.round(14 * dpr);
+    const c = document.createElement("canvas");
+    c.width = c.height = size;
+    const g = c.getContext("2d");
+    if (!g || typeof ctx.createPattern !== "function") return "rgba(148,163,184,0.12)";
+    const stripe = (color, offset, width) => {
+      g.strokeStyle = color;
+      g.lineWidth = width;
+      for (const k of [-1, 0, 1]) {
+        g.beginPath();
+        g.moveTo(offset + k * size, size);
+        g.lineTo(offset + (k + 1) * size, 0);
+        g.stroke();
+      }
+    };
+    if (kind === "loading") {
+      stripe("rgba(239, 68, 68, 0.42)", 0, size * 0.16);
+      stripe("rgba(250, 204, 21, 0.38)", size / 2, size * 0.16);
+    } else if (kind === "refining") {
+      g.fillStyle = "rgba(56, 189, 248, 0.05)";
+      g.fillRect(0, 0, size, size);
+      stripe("rgba(56, 189, 248, 0.18)", 0, Math.max(1, dpr));
+    } else {
+      g.fillStyle = "rgba(148, 163, 184, 0.07)";
+      g.fillRect(0, 0, size, size);
+      stripe("rgba(148, 163, 184, 0.32)", 0, Math.max(1, dpr));
+    }
+    pat = ctx.createPattern(c, "repeat");
+    this._bandPatterns.set(key, pat);
+    return pat;
+  }
+  _drawBands(u) {
+    const bands = this._bands;
+    if (!bands || !bands.length) return;
+    const ctx = u.ctx;
+    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
+    const t0 = this._captureT0Us;
+    const left = u.bbox.left;
+    const right = u.bbox.left + u.bbox.width;
+    const top = u.bbox.top;
+    const height = u.bbox.height;
+    ctx.save();
+    for (const band of bands) {
+      let x0 = u.valToPos((band.from - t0) * 1e-6, "x", true);
+      let x1 = u.valToPos((band.to - t0) * 1e-6, "x", true);
+      if (!Number.isFinite(x0) || !Number.isFinite(x1)) continue;
+      x0 = Math.max(left, x0);
+      x1 = Math.min(right, x1);
+      if (x1 - x0 < 1) continue;
+      ctx.fillStyle = this._bandPattern(ctx, band.kind, dpr);
+      ctx.fillRect(x0, top, x1 - x0, height);
+      const label = band.kind === "loading" ? "loading\u2026" : band.kind === "refining" ? "refining\u2026" : "no data";
+      ctx.font = `${Math.round(11 * dpr)}px system-ui, sans-serif`;
+      const w = typeof ctx.measureText === "function" ? ctx.measureText(label).width : 48;
+      if (x1 - x0 > w + 12 * dpr) {
+        ctx.fillStyle = band.kind === "loading" ? "rgba(254, 240, 138, 0.85)" : band.kind === "refining" ? "rgba(186, 230, 253, 0.72)" : "rgba(203, 213, 225, 0.75)";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText(label, (x0 + x1) / 2, top + 4 * dpr);
+      }
+    }
+    ctx.restore();
+  }
+  _drawEnvelopes(u, sub) {
+    const envs = sub?.envelopes;
+    if (!envs || !envs.length) return;
+    const ctx = u.ctx;
+    if (!ctx || typeof ctx.beginPath !== "function" || typeof ctx.fill !== "function") return;
+    if (u.bbox.width <= 0 || u.bbox.height <= 0) return;
+    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(u.bbox.left, u.bbox.top, u.bbox.width, u.bbox.height);
+    ctx.clip();
+    for (const env of envs) {
+      const { s, scaleKey, xs, yMin, yMax } = env;
+      const n = Math.min(xs.length, yMin.length, yMax.length);
+      if (!n) continue;
+      ctx.fillStyle = s.color;
+      ctx.globalAlpha = 0.18;
+      let i = 0;
+      while (i < n) {
+        while (i < n && (!Number.isFinite(xs[i]) || !Number.isFinite(yMin[i]) || !Number.isFinite(yMax[i]))) i++;
+        if (i >= n) break;
+        const start = i;
+        while (i < n && Number.isFinite(xs[i]) && Number.isFinite(yMin[i]) && Number.isFinite(yMax[i])) i++;
+        const end = i - 1;
+        if (end === start) {
+          const px = u.valToPos(xs[start], "x", true);
+          const pyTop = u.valToPos(yMax[start], scaleKey, true);
+          const pyBot = u.valToPos(yMin[start], scaleKey, true);
+          if (Number.isFinite(px) && Number.isFinite(pyTop) && Number.isFinite(pyBot)) {
+            const h = Math.max(1, Math.abs(pyBot - pyTop));
+            ctx.fillRect(px - dpr, Math.min(pyTop, pyBot), Math.max(2, 2 * dpr), h);
+          }
+          continue;
+        }
+        ctx.beginPath();
+        let moved = false;
+        for (let k = start; k <= end; k++) {
+          const px = u.valToPos(xs[k], "x", true);
+          const py = u.valToPos(yMax[k], scaleKey, true);
+          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+          if (!moved) {
+            ctx.moveTo(px, py);
+            moved = true;
+          } else ctx.lineTo(px, py);
+        }
+        if (!moved) continue;
+        for (let k = end; k >= start; k--) {
+          const px = u.valToPos(xs[k], "x", true);
+          const py = u.valToPos(yMin[k], scaleKey, true);
+          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+          ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+  _iterMarkerEvents(markerId, aUs, bUs, fn) {
+    const raw = this.dataSource?.getMarkers?.(markerId);
+    if (!raw) return;
+    if (Array.isArray(raw)) {
+      for (let i = 0; i < raw.length; i++) {
+        const e = raw[i];
+        if (!e || e.tUs < aUs || e.tUs > bUs) continue;
+        fn(e, i);
+      }
+      return;
+    }
+    if (typeof raw.n === "number" && typeof raw.get === "function") {
+      const start = typeof raw.lowerBound === "function" ? raw.lowerBound(aUs) : 0;
+      const end = typeof raw.lowerBound === "function" ? raw.lowerBound(bUs + 1) : raw.n;
+      for (let i = start; i < end && i < raw.n; i++) {
+        const e = raw.get(i);
+        if (e && e.tUs >= aUs && e.tUs <= bUs) fn(e, i);
+      }
+    }
+  }
+  _markerAppliesToPlot(marker, plotId, plotIdx) {
+    if (marker.plotIds === "all") return true;
+    if (Array.isArray(marker.plotIds)) return marker.plotIds.includes(plotId);
+    return plotIdx === 0;
+  }
+  _drawMarkers(u, sub, plotIdx) {
+    if (!this.config.markers.length || !this.dataSource) return;
+    const ctx = u.ctx;
+    const t0 = this._captureT0Us;
+    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
+    const top = u.bbox.top;
+    const bot = u.bbox.top + u.bbox.height;
+    const drawLine = (xVal, color, width = 1, label = null) => {
+      const px = u.valToPos(xVal, "x", true);
+      if (px < u.bbox.left || px > u.bbox.left + u.bbox.width) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = dpr * width;
+      ctx.beginPath();
+      ctx.moveTo(px, top);
+      ctx.lineTo(px, bot);
+      ctx.stroke();
+      if (label) {
+        ctx.font = `600 ${Math.round(10 * dpr)}px system-ui, sans-serif`;
+        ctx.fillStyle = color;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(label, px + 3 * dpr, top + 3 * dpr);
+      }
+      ctx.restore();
+    };
+    for (const marker of this.config.markers) {
+      if (!this._markerAppliesToPlot(marker, sub.plot.id, plotIdx)) continue;
+      const visible = this.isMarkerVisible(marker.id);
+      const selIdx = this._selectedMarkers.get(marker.id) ?? -1;
+      this._iterMarkerEvents(marker.id, this._viewA, this._viewB, (ev, idx) => {
+        if (idx === selIdx) return;
+        const color = marker.colorFor(ev, { visible });
+        if (!color) return;
+        const lbl = marker.labelFor ? marker.labelFor(ev) : null;
+        drawLine((ev.tUs - t0) * 1e-6, color, 1, lbl);
+      });
+      if (selIdx >= 0) {
+        const raw = this.dataSource?.getMarkers?.(marker.id);
+        const ev = Array.isArray(raw) ? raw[selIdx] : raw && typeof raw.get === "function" && selIdx < raw.n ? raw.get(selIdx) : null;
+        if (ev) {
+          drawLine((ev.tUs - t0) * 1e-6, marker.selectedColor || "#ffd933", 2, marker.labelFor ? marker.labelFor(ev) : null);
+        }
+      }
+    }
+  }
+  _drawOffscreenIndicators(u, sub) {
+    const list = sub?.offscreen;
+    if (!list || !list.length) return;
+    const ctx = u.ctx;
+    if (!ctx || typeof ctx.fillRect !== "function") return;
+    const dpr = typeof window !== "undefined" && window.devicePixelRatio || 1;
+    const left = u.bbox.left;
+    const right = u.bbox.left + u.bbox.width;
+    const top = u.bbox.top;
+    const bottom = u.bbox.top + u.bbox.height;
+    if (u.bbox.width <= 0 || u.bbox.height <= 0) return;
+    const barH = Math.max(2, Math.round(2 * dpr));
+    const fontSize = Math.round(10.5 * dpr);
+    const padX = Math.round(5 * dpr);
+    const padY = Math.round(2.5 * dpr);
+    const gap = Math.round(4 * dpr);
+    const pillH = fontSize + padY * 2;
+    const radius = Math.round(3 * dpr);
+    ctx.save();
+    for (const item of list) {
+      ctx.fillStyle = item.s.color;
+      for (const [dir, spans, yPos] of [
+        ["over", item.over?.spans, top],
+        ["under", item.under?.spans, bottom - barH]
+      ]) {
+        if (!spans) continue;
+        for (const [sx0, sx1] of spans) {
+          let px0 = u.valToPos(sx0, "x", true);
+          let px1 = u.valToPos(sx1, "x", true);
+          if (!Number.isFinite(px0) || !Number.isFinite(px1)) continue;
+          if (px1 < px0) [px0, px1] = [px1, px0];
+          if (px1 - px0 < 4 * dpr) {
+            const mid = (px0 + px1) / 2;
+            px0 = mid - 2 * dpr;
+            px1 = mid + 2 * dpr;
+          }
+          px0 = Math.max(left, px0);
+          px1 = Math.min(right, px1);
+          if (px1 > px0) ctx.fillRect(px0, yPos, px1 - px0, barH);
+        }
+      }
+    }
+    ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+    const drawEdgePills = (edge) => {
+      const pills = [];
+      for (const item of list) {
+        const info = edge === "top" ? item.over : item.under;
+        if (!info) continue;
+        const val = edge === "top" ? info.peak : info.trough;
+        const anchorX = u.valToPos(edge === "top" ? info.peakX : info.troughX, "x", true);
+        const arrow = edge === "top" ? "\u25B2" : "\u25BC";
+        const unitPart = item.s.unit ? ` ${item.s.unit}` : "";
+        const text = `${arrow} ${item.s.label} ${val.toFixed(item.s.decimals)}${unitPart}`;
+        const tw = typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * fontSize * 0.62;
+        const w = Math.ceil(tw + padX * 2);
+        const desiredX = Number.isFinite(anchorX) ? anchorX - w / 2 : left + gap;
+        pills.push({ text, color: item.s.color, w, desiredX });
+      }
+      if (!pills.length) return;
+      pills.sort((a, b) => a.desiredX - b.desiredX);
+      const y = edge === "top" ? top + barH + gap : bottom - barH - gap - pillH;
+      let cursorX = left + gap;
+      for (const p of pills) {
+        const maxX = Math.max(left + gap, right - gap - p.w);
+        let x = clamp(p.desiredX, cursorX, maxX);
+        if (x + p.w > right - gap) x = maxX;
+        cursorX = x + p.w + gap;
+        ctx.fillStyle = "rgba(20,22,26,0.9)";
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = Math.max(1, dpr);
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") ctx.roundRect(x, y, p.w, pillH, radius);
+        else ctx.rect(x, y, p.w, pillH);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#f1f5f9";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(p.text, x + padX, y + pillH / 2);
+      }
+    };
+    drawEdgePills("top");
+    drawEdgePills("bottom");
+    ctx.restore();
+  }
+  _handleTapPick(sub, clientX, pointerType) {
+    const chart = sub?.chart;
+    if (!chart) return;
+    const rect = chart.over.getBoundingClientRect();
+    const relX = clamp(clientX - rect.left, 0, Math.max(0, rect.width - 1));
+    const xVal = chart.posToVal(relX, "x");
+    const span = Math.max(this.config.timeline.minSpanSec, this._xMax - this._xMin);
+    const threshold = pickThreshold(span);
+    let best = null;
+    for (const marker of this.config.markers) {
+      if (!marker.pickable) continue;
+      this._iterMarkerEvents(marker.id, this._viewA, this._viewB, (ev, idx) => {
+        const x = (ev.tUs - this._captureT0Us) * 1e-6;
+        const d = Math.abs(x - xVal);
+        if (d < (best ? best.d : threshold)) {
+          best = { markerId: marker.id, idx, event: ev, d };
+        }
+      });
+    }
+    if (best) {
+      this.onMarkerPick?.({ markerId: best.markerId, idx: best.idx, event: best.event });
+    }
+    if (pointerType !== "mouse") {
+      this.pinInspectAtClientX(sub, clientX);
+    }
+  }
+  pinInspectAtClientX(sub, clientX) {
+    const targetSub = sub || this._subplots.find((s) => !s.el.hidden && s.chart);
+    if (!targetSub?.chart) return null;
+    const rect = targetSub.chart.over.getBoundingClientRect();
+    const left = clamp(clientX - rect.left, 0, Math.max(0, rect.width - 1));
+    targetSub.chart.setCursor({ left, top: Math.max(1, rect.height / 2) });
+    const idx = targetSub.chart.cursor?.idx;
+    if (idx == null || !targetSub.chart.data?.[0] || idx >= targetSub.chart.data[0].length) return null;
+    this._pinnedInspect = { idx, tSec: targetSub.chart.data[0][idx] };
+    this._renderPinnedInspect(idx);
+    this.onInspectChange?.(this._pinnedInspect);
+    return this._pinnedInspect;
+  }
+  clearPinnedInspect() {
+    this._pinnedInspect = null;
+    if (this._inspectBarEl) this._inspectBarEl.hidden = true;
+    this._clearCursor();
+    this.onInspectChange?.(null);
+  }
+  _collectInspection(idx) {
+    const firstSub = this._subplots.find((s) => !s.el.hidden && s.chart?.data?.[0]?.length > idx);
+    if (!firstSub) return null;
+    const tSec = firstSub.chart.data[0][idx];
+    if (!Number.isFinite(tSec)) return null;
+    const timeLabel = this.config.timeline.xMode === "wallClock" ? fmtWallClock(this._captureT0Us + tSec * 1e6) : `${fmtClock(tSec)} (${tSec.toFixed(3)} s)`;
+    const items = [];
+    for (const sub of this._subplots) {
+      if (sub.el.hidden) continue;
+      sub.series.forEach((s, sIdx) => {
+        if (!this.isSeriesVisible(s.id)) return;
+        const rawVal = sub.chart.data[sIdx + 1]?.[idx];
+        const val = rawVal === null ? NaN : rawVal;
+        const minVal = this._lastSeries?.yMinById?.get(s.id)?.[idx];
+        const maxVal = this._lastSeries?.yMaxById?.get(s.id)?.[idx];
+        items.push({
+          series: s,
+          val,
+          minVal,
+          maxVal,
+          text: formatSeriesValue(s, val, minVal, maxVal)
+        });
+      });
+    }
+    return { idx, tSec, timeLabel, items };
+  }
+  _renderPinnedInspect(idx) {
+    if (!this._inspectBarEl) return;
+    const info = this._collectInspection(idx);
+    if (!info) {
+      this._inspectBarEl.hidden = true;
+      return;
+    }
+    this._inspectBarEl.hidden = false;
+    const timeEl = document.createElement("span");
+    timeEl.className = "tsg-inspect-time";
+    timeEl.textContent = info.timeLabel;
+    const valsEl = document.createElement("span");
+    valsEl.className = "tsg-inspect-vals";
+    for (const item of info.items) {
+      const sp = document.createElement("span");
+      sp.className = "tsg-inspect-item";
+      const dot = document.createElement("span");
+      dot.className = "tsg-dot";
+      dot.style.background = item.series.color;
+      sp.append(dot, document.createTextNode(`${item.series.label}: ${item.text}`));
+      valsEl.appendChild(sp);
+    }
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "tsg-inspect-close";
+    closeBtn.ariaLabel = "Close inspection";
+    closeBtn.textContent = "\xD7";
+    closeBtn.addEventListener("click", () => this.clearPinnedInspect());
+    this._inspectBarEl.replaceChildren(timeEl, valsEl, closeBtn);
+  }
+  _wireGapHover(plotAreaEl, signal) {
+    plotAreaEl.addEventListener("pointermove", (e) => {
+      if (e.pointerType !== "mouse") return;
+      this._lastPointer = { x: e.clientX, y: e.clientY };
+      if (e.target?.closest?.(".u-over")) return;
+      const shown = this._subplots.filter((s) => !s.el.hidden && s.chart.over.offsetParent !== null);
+      if (!shown.length) return;
+      let best = null;
+      let bestDist = Infinity;
+      for (const s of shown) {
+        const r = s.chart.over.getBoundingClientRect();
+        const d = e.clientY < r.top ? r.top - e.clientY : e.clientY > r.bottom ? e.clientY - r.bottom : 0;
+        if (d < bestDist) {
+          bestDist = d;
+          best = { chart: s.chart, rect: r };
+        }
+      }
+      if (!best) return;
+      const left = Math.max(0, Math.min(e.clientX - best.rect.left, best.rect.width - 1));
+      const top = Math.max(0, Math.min(e.clientY - best.rect.top, best.rect.height - 1));
+      best.chart.setCursor({ left, top });
+    }, { signal });
+    plotAreaEl.addEventListener("pointerleave", () => {
+      if (!this._pinnedInspect) this._clearCursor();
+    }, { signal });
+  }
+  _clearCursor() {
+    this._lastPointer = null;
+    for (const s of this._subplots) {
+      if (!s.el.hidden && s.chart.over.offsetParent !== null) {
+        s.chart.setCursor({ left: -10, top: -10 });
+      }
+    }
+    if (this._tooltipEl) this._tooltipEl.hidden = true;
+  }
+  _referenceSubplot(target) {
+    const chartEl = target?.closest?.(".tsg-chart");
+    if (chartEl) {
+      const match = this._subplots.find((s) => s.el === chartEl && !s.el.hidden && s.chart);
+      if (match) return match;
+    }
+    return this._subplots.find((s) => !s.el.hidden && s.chart) || null;
+  }
+  _wirePlotInteraction(plotAreaEl, signal) {
+    const pointers = /* @__PURE__ */ new Map();
+    let tracking = false;
+    let gesture = "undecided";
+    let downSub = null;
+    let lastClientX = 0;
+    let lastClientY = 0;
+    let downClientX = 0;
+    let downClientY = 0;
+    let prevDist = 0;
+    let prevMidX = 0;
+    let longPressTimer = null;
+    if (plotAreaEl?.style) plotAreaEl.style.touchAction = "none";
+    const clearLongPress = () => {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    };
+    const spread = () => {
+      const [a, b] = [...pointers.values()];
+      return {
+        dist: Math.hypot(a.x - b.x, a.y - b.y),
+        midX: (a.x + b.x) / 2
+      };
+    };
+    plotAreaEl.addEventListener("touchstart", (e) => {
+      if (e.target?.closest?.(".tsg-splitter")) return;
+      if (e.touches && e.touches.length >= 2) e.preventDefault();
+    }, { passive: false, signal });
+    plotAreaEl.addEventListener("touchmove", (e) => {
+      if (e.target?.closest?.(".tsg-splitter")) return;
+      if (gesture === "pan" || gesture === "pinch" || e.touches && e.touches.length >= 2) {
+        e.preventDefault();
+      }
+    }, { passive: false, signal });
+    plotAreaEl.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (e.target?.closest?.(".tsg-splitter")) return;
+      const ref = this._referenceSubplot(e.target);
+      if (!ref) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+      try {
+        plotAreaEl.setPointerCapture?.(e.pointerId);
+      } catch {
+      }
+      if (pointers.size === 1) {
+        tracking = true;
+        gesture = "undecided";
+        downSub = ref;
+        lastClientX = e.clientX;
+        lastClientY = e.clientY;
+        downClientX = e.clientX;
+        downClientY = e.clientY;
+        prevDist = 0;
+        if (e.pointerType !== "mouse") {
+          clearLongPress();
+          longPressTimer = setTimeout(() => {
+            longPressTimer = null;
+            if (tracking && gesture === "undecided") {
+              this.pinInspectAtClientX(downSub, downClientX);
+            }
+          }, 340);
+        }
+      } else if (pointers.size === 2) {
+        clearLongPress();
+        tracking = false;
+        gesture = "pinch";
+        downSub = null;
+        this._clearCursor();
+        const s = spread();
+        prevDist = s.dist;
+        prevMidX = s.midX;
+      }
+      if (e.pointerType === "mouse" || pointers.size >= 2) e.preventDefault();
+    }, { signal });
+    if (typeof window !== "undefined") {
+      window.addEventListener("pointermove", (e) => {
+        const p = pointers.get(e.pointerId);
+        if (!p) return;
+        p.x = e.clientX;
+        p.y = e.clientY;
+        const ref = this._referenceSubplot(null);
+        if (!ref) return;
+        const chart = ref.chart;
+        const rect = chart.over.getBoundingClientRect();
+        if (!(rect.width > 0)) return;
+        if (pointers.size >= 2) {
+          const { dist, midX } = spread();
+          if (dist >= MIN_PINCH_DIST_PX && prevDist >= MIN_PINCH_DIST_PX) {
+            const prevMidFrac = (prevMidX - rect.left) / rect.width;
+            const curMidFrac = (midX - rect.left) / rect.width;
+            this._applyPinch(prevMidFrac, curMidFrac, prevDist, dist);
+            prevDist = dist;
+            prevMidX = midX;
+          } else if (prevDist < MIN_PINCH_DIST_PX && dist >= MIN_PINCH_DIST_PX) {
+            prevDist = dist;
+            prevMidX = midX;
+          }
+          return;
+        }
+        if (!tracking) return;
+        const dx = e.clientX - downClientX;
+        const dy = e.clientY - downClientY;
+        if (gesture === "undecided") {
+          const canScrollY = e.pointerType !== "mouse" && plotAreaEl.scrollHeight > plotAreaEl.clientHeight + 4;
+          gesture = classifyTouchGesture(dx, dy, 1, { thresholdPx: DRAG_PX_THRESHOLD, canScrollY });
+          if (gesture === "undecided") return;
+          clearLongPress();
+        }
+        if (gesture === "scroll") {
+          plotAreaEl.scrollTop -= e.clientY - lastClientY;
+          lastClientY = e.clientY;
+          return;
+        }
+        const curVal = chart.posToVal(e.clientX - rect.left, "x");
+        const prevVal = chart.posToVal(lastClientX - rect.left, "x");
+        this._panBy(prevVal - curVal);
+        lastClientX = e.clientX;
+        lastClientY = e.clientY;
+      }, { signal });
+      const release = (e) => {
+        if (!pointers.delete(e.pointerId)) return;
+        clearLongPress();
+        if (pointers.size === 1) {
+          const [rest] = [...pointers.values()];
+          tracking = true;
+          gesture = "pan";
+          downSub = null;
+          lastClientX = rest.x;
+          lastClientY = rest.y;
+          downClientX = rest.x;
+          downClientY = rest.y;
+          prevDist = 0;
+          return;
+        }
+        if (pointers.size > 1) return;
+        const wasTracking = tracking;
+        const wasTap = gesture === "undecided";
+        const tapSub = downSub;
+        tracking = false;
+        gesture = "undecided";
+        downSub = null;
+        prevDist = 0;
+        if (wasTracking && wasTap && tapSub) {
+          this._handleTapPick(tapSub, e.clientX, e.pointerType);
+        }
+        if (e.pointerType !== "mouse" && !this._pinnedInspect) this._clearCursor();
+      };
+      window.addEventListener("pointerup", release, { signal });
+      window.addEventListener("pointercancel", release, { signal });
+    }
+    plotAreaEl.addEventListener("wheel", (e) => {
+      if (e.target?.closest?.(".tsg-splitter")) return;
+      const ref = this._referenceSubplot(e.target);
+      if (!ref) return;
+      e.preventDefault();
+      const chart = ref.chart;
+      const rect = chart.over.getBoundingClientRect();
+      const anchor = chart.posToVal(e.clientX - rect.left, "x");
+      this._zoomAround(anchor, e.deltaY > 0 ? ZOOM_FACTOR : 1 / ZOOM_FACTOR);
+    }, { passive: false, signal });
+  }
+  _panBy(deltaSeconds) {
+    if (this.live && !this.config.timeline.allowUnlockOnPan) return;
+    this._xMin += deltaSeconds;
+    this._xMax += deltaSeconds;
+    this._applyXRange();
+  }
+  _applyPinch(prevMidFrac, curMidFrac, prevDist, curDist) {
+    const next = computePinchRange({
+      xMin: this._xMin,
+      xMax: this._xMax,
+      live: this.live,
+      prevMidFrac,
+      curMidFrac,
+      prevDist,
+      curDist,
+      minSpan: this.config.timeline.minSpanSec,
+      maxSpan: this.config.timeline.maxSpanSec
+    });
+    if (!next) return;
+    this._xMin = next.xMin;
+    this._xMax = next.xMax;
+    this.windowSeconds = next.spanSeconds;
+    this.dirty = true;
+    this._applyXScales();
+    this.onWindowChange?.(next.spanSeconds);
+    this._notifyViewChange();
+  }
+  _zoomAround(anchor, factor) {
+    const minS = this.config.timeline.minSpanSec;
+    const maxS = this.config.timeline.maxSpanSec;
+    const curSpan = Math.max(minS, this._xMax - this._xMin);
+    const newSpan = clamp(curSpan * factor, minS, maxS);
+    if (this.live) {
+      this.windowSeconds = newSpan;
+      this._xMin = this._xMax - newSpan;
+    } else {
+      const effFactor = newSpan / curSpan;
+      const min = anchor - (anchor - this._xMin) * effFactor;
+      this._xMin = min;
+      this._xMax = min + newSpan;
+      this.windowSeconds = newSpan;
+    }
+    this.dirty = true;
+    this._applyXScales();
+    this.onWindowChange?.(newSpan);
+    this._notifyViewChange();
+  }
+  _applyXRange() {
+    if (this.live) {
+      this.live = false;
+      this.onLiveChange?.(false);
+    }
+    this.dirty = true;
+    this._applyXScales();
+    this._notifyViewChange();
+  }
+  _notifyViewChange() {
+    const fromUs = Math.max(0, Math.floor(this._captureT0Us + this._xMin * 1e6));
+    const toUs = Math.max(0, Math.ceil(this._captureT0Us + this._xMax * 1e6));
+    const plotPx = this._shownWidth() || this.lastView?.plotPx || 600;
+    if (toUs > fromUs) {
+      this.lastView = { a: fromUs, b: toUs, plotPx };
+    }
+    this.onViewChange?.({
+      xMin: this._xMin,
+      xMax: this._xMax,
+      spanSeconds: Math.max(0, this._xMax - this._xMin),
+      live: this.live,
+      fromUs,
+      toUs
+    });
+  }
+  _onSetCursor(u) {
+    const idx = u.cursor.idx;
+    if (this._pinnedInspect) {
+      if (this._tooltipEl) this._tooltipEl.hidden = true;
+      return;
+    }
+    if (idx == null || !this._lastSeries?.xs?.length) {
+      if (this._tooltipEl) this._tooltipEl.hidden = true;
+      return;
+    }
+    const info = this._collectInspection(idx);
+    if (!info || !this._tooltipEl) {
+      if (this._tooltipEl) this._tooltipEl.hidden = true;
+      return;
+    }
+    const lines = [`Timestamp: ${info.timeLabel}`];
+    for (const item of info.items) {
+      lines.push(`${item.series.label}: ${item.text}`);
+    }
+    if (typeof this.config.formatTooltipFooter === "function") {
+      const extra = this.config.formatTooltipFooter({
+        tSec: info.tSec,
+        tUs: this._captureT0Us + info.tSec * 1e6,
+        items: info.items,
+        dataSource: this.dataSource
+      });
+      if (Array.isArray(extra)) lines.push(...extra.filter(Boolean));
+      else if (typeof extra === "string" && extra) lines.push(extra);
+    }
+    this._tooltipEl.hidden = false;
+    this._tooltipEl.innerHTML = lines.join("<br>");
+    const rect = u.over.getBoundingClientRect();
+    const ptr = this._lastPointer;
+    const sx = typeof window !== "undefined" ? window.scrollX : 0;
+    const sy = typeof window !== "undefined" ? window.scrollY : 0;
+    const anchorX = sx + (ptr ? ptr.x : rect.left + (u.cursor.left ?? 0));
+    const anchorY = sy + (ptr ? ptr.y : rect.top + (u.cursor.top ?? 0));
+    const GAP = 12;
+    const MARGIN = 2;
+    const w = this._tooltipEl.offsetWidth || 160;
+    const h = this._tooltipEl.offsetHeight || 60;
+    const viewRight = sx + (document.documentElement?.clientWidth || 1024);
+    const viewBottom = sy + (document.documentElement?.clientHeight || 768);
+    let x = anchorX + GAP;
+    if (x + w > viewRight - MARGIN) x = anchorX - GAP - w;
+    x = Math.max(sx + MARGIN, Math.min(x, viewRight - MARGIN - w));
+    let y = anchorY + GAP;
+    if (y + h > viewBottom - MARGIN) y = anchorY - GAP - h;
+    y = Math.max(sy + MARGIN, Math.min(y, viewBottom - MARGIN - h));
+    this._tooltipEl.style.left = `${x}px`;
+    this._tooltipEl.style.top = `${y}px`;
+  }
+  destroy() {
+    this._gapAc?.abort();
+    this._teardownSubplots();
+    this._tooltipEl?.remove?.();
+    this._tooltipEl = null;
+  }
+};
+
+// web/js/libs/tsgraph/src/shell.js
+var TimeSeriesGraphView = class {
+  constructor(container, config = {}, dataSource = null, opts = {}) {
+    if (!container) throw new Error("TimeSeriesGraphView: container element is required");
+    acquireTsGraphStyle();
+    this.container = container;
+    this.config = normalizeConfig(config);
+    this.dataSource = dataSource || null;
+    this._popoverHost = opts.popoverHost || null;
+    this._onViewChangeCb = opts.onViewChange || null;
+    this._onLiveChangeCb = opts.onLiveChange || null;
+    this._onMarkerPickCb = opts.onMarkerPick || null;
+    this._onWindowChangeCb = opts.onWindowChange || null;
+    this._syncingSlider = false;
+    this._unsubDs = null;
+    this._ro = null;
+    this._ac = new AbortController();
+    this._buildDom();
+    this.chart = new LockStepChartGroup(this._plotArea, {
+      config: this.config,
+      dataSource: this.dataSource,
+      inspectBarEl: this._inspectBar,
+      onMarkerPick: (pick) => this._onMarkerPickCb?.(pick),
+      onLiveChange: (live) => {
+        this._paintLiveBtn(live);
+        this._onLiveChangeCb?.(live);
+      },
+      onWindowChange: (span) => {
+        this._syncWindowUi(span);
+        this._onWindowChangeCb?.(span);
+      },
+      onViewChange: (view) => {
+        this.dataSource?.requestViewport?.(view.fromUs, view.toUs, {
+          plotPx: this.chart.lastView?.plotPx || 600,
+          immediate: false
+        });
+        this._onViewChangeCb?.(view);
+      }
+    });
+    this._wireControls();
+    this._wireResponsive();
+    this._bindDataSource(this.dataSource);
+    this._paintLiveBtn(this.chart.live);
+    this._syncWindowUi(this.chart.windowSeconds);
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+  }
+  _buildDom() {
+    const ui = this.config.ui;
+    const windows = this.config.timeline.windows;
+    const defIdx = nearestWindowIndex(this.config.timeline.defaultWindowSec, windows);
+    this.container.innerHTML = `
       <div class="tsg-root" data-theme="dark">
-        <div class="tsg-bar"${t.showToolbar?"":" hidden"}>
+        <div class="tsg-bar"${ui.showToolbar ? "" : " hidden"}>
           <span class="tsg-bar-slot tsg-slot-left"></span>
-          <button type="button" class="tsg-btn tsg-live-btn" aria-pressed="${this.config.timeline.liveLock?"true":"false"}"${t.showLiveLock?"":" hidden"}>Live</button>
-          <span class="tsg-win-lbl">${Xi(this.config.timeline.defaultWindowSec)}</span>
-          <button type="button" class="tsg-btn tsg-channels-btn"${t.showChannels?"":" hidden"}>Channels \u25BE</button>
-          <button type="button" class="tsg-btn tsg-limits-btn"${t.showLimits?"":" hidden"}>Limits \u25BE</button>
+          <button type="button" class="tsg-btn tsg-live-btn" aria-pressed="${this.config.timeline.liveLock ? "true" : "false"}"${ui.showLiveLock ? "" : " hidden"}>Live</button>
+          <span class="tsg-win-lbl">${formatSpanLabel(this.config.timeline.defaultWindowSec)}</span>
+          <button type="button" class="tsg-btn tsg-channels-btn"${ui.showChannels ? "" : " hidden"}>Channels \u25BE</button>
+          <button type="button" class="tsg-btn tsg-limits-btn"${ui.showLimits ? "" : " hidden"}>Limits \u25BE</button>
           <span class="tsg-bar-secondary">
-            <button type="button" class="tsg-btn tsg-export-btn"${t.showExport?"":" hidden"}>Export CSV</button>
+            <button type="button" class="tsg-btn tsg-export-btn"${ui.showExport ? "" : " hidden"}>Export CSV</button>
             <span class="tsg-extra-actions"></span>
           </span>
           <button type="button" class="tsg-btn tsg-more-btn" aria-expanded="false">More \u25BE</button>
@@ -175,9 +7365,9 @@ ${Ic}`,document.head.appendChild(s)}function zo(){$s=Math.max(0,$s-1),$s===0&&ty
         <div class="tsg-mobile-drawer" hidden></div>
         <div class="tsg-popover tsg-channels-pop" hidden>
           <div class="tsg-row tsg-pop-chans"></div>
-          <div class="tsg-row tsg-pop-win"${t.showWindowSlider?"":" hidden"}>
-            <label>Window <input type="range" class="tsg-win-slider" min="0" max="${Math.max(0,e.length-1)}" value="${n}"></label>
-            <span class="tsg-win-val">${Xi(this.config.timeline.defaultWindowSec)}</span>
+          <div class="tsg-row tsg-pop-win"${ui.showWindowSlider ? "" : " hidden"}>
+            <label>Window <input type="range" class="tsg-win-slider" min="0" max="${Math.max(0, windows.length - 1)}" value="${defIdx}"></label>
+            <span class="tsg-win-val">${formatSpanLabel(this.config.timeline.defaultWindowSec)}</span>
             <span class="tsg-presets"></span>
           </div>
           <div class="tsg-row tsg-pop-locks"></div>
@@ -188,4 +7378,629 @@ ${Ic}`,document.head.appendChild(s)}function zo(){$s=Math.max(0,$s-1),$s===0&&ty
         <div class="tsg-inspect-bar" hidden></div>
         <div class="tsg-plot-area"></div>
       </div>
-    `;let i=o=>this.container.querySelector(o);this._root=i(".tsg-root"),this._bar=i(".tsg-bar"),this._slotLeft=i(".tsg-slot-left"),this._liveBtn=i(".tsg-live-btn"),this._winLbl=i(".tsg-win-lbl"),this._channelsBtn=i(".tsg-channels-btn"),this._limitsBtn=i(".tsg-limits-btn"),this._exportBtn=i(".tsg-export-btn"),this._extraWrap=i(".tsg-extra-actions"),this._moreBtn=i(".tsg-more-btn"),this._mobileDrawer=i(".tsg-mobile-drawer"),this._statusEl=i(".tsg-status"),this._channelsPop=i(".tsg-channels-pop"),this._popChans=i(".tsg-pop-chans"),this._popWin=i(".tsg-pop-win"),this._slider=i(".tsg-win-slider"),this._winVal=i(".tsg-win-val"),this._presetsEl=i(".tsg-presets"),this._popLocks=i(".tsg-pop-locks"),this._popMarkers=i(".tsg-pop-markers"),this._popExtra=i(".tsg-pop-extra"),this._limitsPop=i(".tsg-limits-pop"),this._inspectBar=i(".tsg-inspect-bar"),this._plotArea=i(".tsg-plot-area"),this._renderExtraActions(),this._renderPresets()}get leftSlot(){return this._slotLeft}get settingsExtraSlot(){return this._popExtra}get plotAreaEl(){return this._plotArea}setStatus(t){this._statusEl&&(this._statusEl.textContent=String(t||""))}_renderExtraActions(){let t=this.config.ui.extraActions||[],e=()=>t.map(n=>{let i=document.createElement("button");return i.type="button",i.className=`tsg-btn ${n.className||""}`.trim(),n.id&&(i.dataset.action=n.id),i.textContent=n.label||n.id||"Action",n.title&&(i.title=n.title),i.addEventListener("click",()=>n.onClick?.(this,i)),i});if(this._extraWrap?.replaceChildren?.(...e()),this._mobileDrawer){let n=e();if(this.config.ui.showExport){let i=document.createElement("button");i.type="button",i.className="tsg-btn",i.textContent="Export CSV",i.addEventListener("click",()=>this.exportCsv()),n.unshift(i)}this._mobileDrawer.replaceChildren(...n),this._moreBtn&&(this._moreBtn.hidden=n.length===0)}}_renderPresets(){if(!this._presetsEl||!this.config.ui.showWindowPresets)return;let t=this.config.timeline.windows,e=[1,10,60,300,3600].filter(i=>t.includes(i)),n=e.length?e:t.slice(0,5);this._presetsEl.replaceChildren(...n.map(i=>{let o=document.createElement("button");return o.type="button",o.className="tsg-btn tsg-preset-btn",o.textContent=Xi(i),o.addEventListener("click",()=>this.setWindowSeconds(i)),o}))}_wireControls(){let t=this._ac.signal;this._liveBtn?.addEventListener("click",()=>{this.setLiveLock(!this.chart.live)},{signal:t}),this._channelsBtn?.addEventListener("click",e=>{e.stopPropagation(),this._togglePopover("channels")},{signal:t}),this._limitsBtn?.addEventListener("click",e=>{e.stopPropagation(),this._togglePopover("limits")},{signal:t}),this._exportBtn?.addEventListener("click",()=>this.exportCsv(),{signal:t}),this._moreBtn?.addEventListener("click",()=>{let e=this._mobileDrawer.hidden;this._mobileDrawer.hidden=!e,this._moreBtn.setAttribute("aria-expanded",e?"true":"false"),this.resize()},{signal:t}),this._slider?.addEventListener("input",()=>{if(this._syncingSlider)return;let e=this.config.timeline.windows,n=Math.max(0,Math.min(e.length-1,parseInt(this._slider.value,10)||0));this.setWindowSeconds(e[n])},{signal:t}),typeof document<"u"&&document.addEventListener("click",e=>{this._popoverHost||(!this._channelsPop.hidden&&!this._channelsPop.contains(e.target)&&e.target!==this._channelsBtn&&(this._channelsPop.hidden=!0),!this._limitsPop.hidden&&!this._limitsPop.contains(e.target)&&e.target!==this._limitsBtn&&(this._limitsPop.hidden=!0))},{signal:t})}_wireResponsive(){let t=()=>{let e=this.container?.clientWidth||0,n=this.config.ui.mobileBreakpointPx||640;e>0&&this._root?.classList?.toggle("tsg-mobile",e<n)};t(),typeof ResizeObserver=="function"&&(this._ro=new ResizeObserver(()=>{t(),this.chart.resize()}),this._ro.observe(this.container))}_togglePopover(t){if(t==="channels"){if(this._rebuildChannelsPopover(),this._popoverHost){this._popoverHost.open(this._channelsBtn,this._channelsPop,"tsg-channels");return}let e=this._channelsPop.hidden;this._limitsPop.hidden=!0,this._channelsPop.hidden=!e}else if(t==="limits"){if(this._rebuildLimitsPopover(),this._popoverHost){this._popoverHost.open(this._limitsBtn,this._limitsPop,"tsg-limits");return}let e=this._limitsPop.hidden;this._channelsPop.hidden=!0,this._limitsPop.hidden=!e}}_paintLiveBtn(t){this._liveBtn&&(this._liveBtn.setAttribute("aria-pressed",t?"true":"false"),this._liveBtn.textContent=t?"Live Lock":"Paused")}_syncWindowUi(t){let e=Xi(t);if(this._winLbl&&(this._winLbl.textContent=e),this._winVal&&(this._winVal.textContent=e),this._slider){let n=Vs(t,this.config.timeline.windows);this._syncingSlider=!0;try{this._slider.value=String(n)}finally{this._syncingSlider=!1}}}_syncLimitsHighlight(){this._limitsBtn?.classList?.toggle("on",this.chart.hasCustomLimits())}_rebuildChannelsPopover(){if(!this._popChans)return;let t=[];for(let i of this.config.series){let o=document.createElement("label");o.className="tsg-chip";let a=document.createElement("input");a.type="checkbox",a.dataset.series=i.id,a.checked=this.chart.isSeriesVisible(i.id),a.addEventListener("change",()=>{this.chart.setSeriesVisible(i.id,a.checked),this._rebuildLimitsPopover(),this.render({force:!0})});let f=document.createElement("span");f.className="tsg-dot",f.style.background=i.color,o.append(a,f,document.createTextNode(i.chipLabel||i.label)),t.push(o)}this._popChans.replaceChildren(...t);let e=[];for(let i of this.chart.subplots)if(!i.el.hidden)for(let o of i.axes){let a=document.createElement("label"),f=document.createElement("input");f.type="checkbox",f.dataset.axis=o.limitKey,f.checked=this.chart.isAxisLocked(o.limitKey),f.addEventListener("change",()=>{this.chart.setAxisLock(o.limitKey,f.checked),this._syncLimitsHighlight(),this.render({force:!0})});let _=i.axes.length>1?`Lock ${i.plot.label} (${o.spec.label||o.spec.id})`:o.spec.lockLabel;a.append(f,document.createTextNode(_)),e.push(a)}this._popLocks?.replaceChildren?.(...e);let n=[];for(let i of this.config.markers){let o=document.createElement("label"),a=document.createElement("input");a.type="checkbox",a.dataset.marker=i.id,a.checked=this.chart.isMarkerVisible(i.id),a.addEventListener("change",()=>{this.chart.setMarkerVisible(i.id,a.checked),this.render({force:!0})}),o.append(a,document.createTextNode(i.label)),n.push(o)}this._popMarkers&&(this._popMarkers.hidden=n.length===0,this._popMarkers.replaceChildren(...n)),this._syncLimitsHighlight()}_rebuildLimitsPopover(){if(!this._limitsPop)return;let t=[],e=document.createElement("span");e.className="tsg-lim-err";for(let o of this.chart.subplots)if(!o.el.hidden)for(let a of o.axes){let f=a.limitKey,_=this.chart.getAxisLimit(f),b=document.createElement("div");b.className="tsg-lim-row";let g=document.createElement("span");g.className="tsg-lim-lbl";let d=o.axes.length>1?` [${a.spec.side==="right"?"R":"L"}]`:"",k=a.spec.unit?` (${a.spec.unit})`:"";g.textContent=`${o.plot.label}${o.axes.length>1?` \xB7 ${a.spec.label||a.spec.id}`:""}${k}${d}`;let C=document.createElement("input");C.type="number",C.step="any",C.placeholder="Auto",C.className="tsg-lim-in",_.mode!=="auto"&&_.min!==null&&Number.isFinite(_.min)&&(C.value=String(Number(_.min.toFixed(4))));let A=document.createElement("input");A.type="number",A.step="any",A.placeholder="Auto",A.className="tsg-lim-in",_.mode!=="auto"&&_.max!==null&&Number.isFinite(_.max)&&(A.value=String(Number(_.max.toFixed(4))));let E=()=>{let F=C.value.trim(),M=A.value.trim(),B=F!==""&&Number.isFinite(Number(F))?Number(F):null,W=M!==""&&Number.isFinite(Number(M))?Number(M):null;if(B!==null&&W!==null&&W<=B){C.classList.add("is-invalid"),A.classList.add("is-invalid"),e.textContent=`${g.textContent}: Max must be > Min`;return}C.classList.remove("is-invalid"),A.classList.remove("is-invalid"),e.textContent="",this.chart.setAxisLimit(f,B===null&&W===null?{mode:"auto"}:{mode:"manual",min:B,max:W}),this._syncLimitsHighlight(),this.render({force:!0})};C.addEventListener("input",E),A.addEventListener("input",E);let x=document.createElement("button");x.type="button",x.className="tsg-btn",x.textContent="Lock",x.addEventListener("click",()=>{let[F,M]=a.yRange||[0,1],B=Number(F.toFixed(4)),W=Number(M.toFixed(4));C.value=String(B),A.value=String(W),this.chart.setAxisLimit(f,{mode:"manual",min:B,max:W}),this._syncLimitsHighlight(),this.render({force:!0})});let v=document.createElement("button");v.type="button",v.className="tsg-btn",v.textContent="Auto",v.addEventListener("click",()=>{C.value="",A.value="",this.chart.setAxisLimit(f,{mode:"auto"}),this._syncLimitsHighlight(),this.render({force:!0})}),b.append(g,C,A,x,v),t.push(b)}let n=document.createElement("div");n.className="tsg-lim-foot";let i=document.createElement("button");i.type="button",i.className="tsg-btn",i.textContent="Reset all to Auto",i.addEventListener("click",()=>{this.chart.resetAllAxisLimits(),this._rebuildLimitsPopover(),this._syncLimitsHighlight(),this.render({force:!0})}),n.append(i,e),t.push(n),this._limitsPop.replaceChildren(...t),this._syncLimitsHighlight()}_bindDataSource(t){this._unsubDs?.(),this._unsubDs=null,t&&typeof t.onUpdate=="function"&&(this._unsubDs=t.onUpdate(()=>{this.chart.dirty=!0}))}setConfig(t){this.config=Un(t),this.chart.setConfig(this.config,{force:!0}),this._renderExtraActions(),this._renderPresets(),this._rebuildChannelsPopover(),this._rebuildLimitsPopover(),this.render({force:!0})}setDataSource(t,{fitRange:e=!1}={}){if(this.dataSource=t||null,this.chart.setDataSource(this.dataSource),this._bindDataSource(this.dataSource),e&&t?.getBounds){let n=t.getBounds();n.endUs>n.startUs&&this.chart.showWholeRange((n.endUs-n.startUs)*1e-6)}this.render({force:!0})}setLiveLock(t){this.chart.setLiveLock(t),this._paintLiveBtn(this.chart.live),this.render({force:!0})}setWindowSeconds(t){this.chart.setWindowSeconds(t),this._syncWindowUi(this.chart.windowSeconds),this.render({force:!0})}setViewRange(t,e){this.chart.setViewRange(t,e),this.render({force:!0})}addPlot(t){this.config=us(this.config,t),this.chart.setConfig(this.config,{force:!0}),this._rebuildChannelsPopover(),this._rebuildLimitsPopover(),this.render({force:!0})}removePlot(t){this.config=hs(this.config,t),this.chart.removePlot(t),this._rebuildChannelsPopover(),this._rebuildLimitsPopover(),this.render({force:!0})}addSeries(t){this.config=fs(this.config,t),this.chart.setConfig(this.config,{force:!0}),this._rebuildChannelsPopover(),this._rebuildLimitsPopover(),this.render({force:!0})}removeSeries(t){this.config=ds(this.config,t),this.chart.removeSeries(t),this._rebuildChannelsPopover(),this._rebuildLimitsPopover(),this.render({force:!0})}setPlotRatios(t){this.chart.setPlotRatios(t)}getPlotRatios(){return this.chart.getPlotRatios()}setSeriesVisible(t,e){this.chart.setSeriesVisible(t,e),this._rebuildChannelsPopover(),this._rebuildLimitsPopover(),this.render({force:!0})}setMarkerVisible(t,e){this.chart.setMarkerVisible(t,e),this.render({force:!0})}setAxisLimit(t,e){let n=this.chart.setAxisLimit(t,e);return n&&(this._syncLimitsHighlight(),this.render({force:!0})),n}resetAllAxisLimits(){this.chart.resetAllAxisLimits(),this._rebuildLimitsPopover(),this.render({force:!0})}exportCsv(t="tsgraph-export.csv"){let e=this.chart._lastSeries;if(!e||!e.xs?.length)return null;let n=this.config.series.filter(o=>this.chart.isSeriesVisible(o.id)),i=ar({xs:e.xs,ysById:e.ysById,series:n});return typeof document<"u"&&cr(t,i),i}render(t=null){return!t?.force&&!this.chart.dirty?!1:(this.chart.dirty=!1,this.chart.update(t))}resize(){this.chart.resize()}saveState(){let t={};for(let n of this.config.series)t[n.id]=this.chart.isSeriesVisible(n.id);let e={};for(let n of this.chart.subplots)for(let i of n.axes){let o=this.chart.getAxisLimit(i.limitKey);o.mode!=="auto"&&(e[i.limitKey]=o)}return{liveLock:this.chart.live,windowSeconds:this.chart.windowSeconds,xMin:this.chart.xMin,xMax:this.chart.xMax,ratios:this.chart.getPlotRatios(),visibleSeries:t,limits:e}}restoreState(t){if(!(!t||typeof t!="object")){if(t.visibleSeries&&typeof t.visibleSeries=="object")for(let[e,n]of Object.entries(t.visibleSeries))this.chart.setSeriesVisible(e,!!n);if(t.limits&&typeof t.limits=="object")for(let[e,n]of Object.entries(t.limits))this.chart.setAxisLimit(e,n);t.ratios&&this.chart.setPlotRatios(t.ratios,{persist:!1}),Number.isFinite(t.windowSeconds)&&this.chart.setWindowSeconds(t.windowSeconds),t.liveLock===!1&&Number.isFinite(t.xMin)&&Number.isFinite(t.xMax)&&t.xMax>t.xMin?this.chart.setViewRange(t.xMin,t.xMax):typeof t.liveLock=="boolean"&&this.chart.setLiveLock(t.liveLock),this._rebuildChannelsPopover(),this._rebuildLimitsPopover(),this.render({force:!0})}}dispose(){this._ac.abort(),this._ro?.disconnect?.(),this._ro=null,this._unsubDs?.(),this._unsubDs=null,this.chart.destroy(),zo()}};function tu(s,t={},e=null,n={}){return new to(s,t,e,n)}export{fr as BackendLodDataSource,bs as CH_ENERGY,cn as CH_IDX_ENERGY,In as CH_IDX_POWER,Pc as DEFAULT_MAX_CAP,Vo as DEFAULT_PALETTE,oa as DESKTOP_RAM_LIMIT_BYTES,Yi as ENERGY_MAX_GAP_S,jo as HistBudget,gs as HistStore,ua as LOADING,ur as LiveRingDataSource,ys as LockStepChartGroup,Hs as MAX_SPAN_SECONDS,zs as MIN_SPAN_SECONDS,sa as MOBILE_RAM_LIMIT_BYTES,xi as NODATA,hr as OfflineDataSource,ha as REFINING,ps as SampleRing,an as TIERS,rn as TIER_BIT,kn as TIER_BUCKET_US,la as TIER_MASK_COARSE,Lc as TIER_MASK_HIGH_RES,Os as TSGRAPH_STYLE_ID,to as TimeSeriesGraphView,Oo as UPLOT_CSS,lr as ViewportLoader,Xl as WINDOW_LABELS,Vi as WINDOW_OPTIONS,Wo as acquireTsGraphStyle,us as addPlotToConfig,fs as addSeriesToConfig,qo as applyHighResCap,Zo as buildRollupChunkFromRaw,er as buildSeries,Jo as chooseOverviewTier,xs as chooseTier,ga as chooseViewportTier,bi as chunkBytes,Qs as chunkCsv,Js as chunkFromBatch,Dc as chunkFromRing,ws as chunkFromRollup,Gs as chunkKey,En as clamp,Ia as classifyTouchGesture,ea as clearSerial,Pa as computePinchRange,Zs as coverageBands,Ko as createIdbCache,tu as createTimeSeriesGraph,ya as csvHeader,ra as defaultRamLimitBytes,fa as deriveSeries,Fa as detectOffscreenClipping,na as diskUsage,cr as downloadBlob,Hc as energyAt,ta as enforceDiskBudget,ar as exportCsv,Ea as fmtClock,gr as fmtWallClock,Ua as formatSeriesValue,Xi as formatSpanLabel,Jl as getChunk,rr as hasCoarseFallbackCovering,$c as holeUs,Ys as idbAvailable,tr as integrateEnergyWh,Qo as integrateSeries,Ks as isCoarsePointerDevice,qs as isViewportFetchRelevant,Ql as listAll,Zl as listSession,La as loadPlotRatios,$n as lowerBound,Ho as makeSplitter,Ne as mergeIntervals,Vs as nearestWindowIndex,Rc as nextRequest,Xo as normalizeAxis,Un as normalizeConfig,Yl as normalizeLimit,Gl as normalizeMarker,Ws as normalizePlot,Yo as normalizeSeries,Xs as overlaps,Ma as parseCsvDataset,br as persistPlotRatios,ql as putChunk,zo as releaseTsGraphStyle,hs as removePlotFromConfig,ds as removeSeriesFromConfig,ia as requestPersist,Ta as resolveAxisYRange,or as retainLogPageChunk,_a as ringCsv,Kl as ringLowerBound,Xc as runExport,ms as sessKey,ba as sessionBoundsFor,xa as sourceTiersMask,Bc as stepUs,on as subtractIntervals,js as tierIndex,aa as tiersOfMask,Fc as totalLength,$o as uPlot,Aa as withGaps};
+    `;
+    const q = (s) => this.container.querySelector(s);
+    this._root = q(".tsg-root");
+    this._bar = q(".tsg-bar");
+    this._slotLeft = q(".tsg-slot-left");
+    this._liveBtn = q(".tsg-live-btn");
+    this._winLbl = q(".tsg-win-lbl");
+    this._channelsBtn = q(".tsg-channels-btn");
+    this._limitsBtn = q(".tsg-limits-btn");
+    this._exportBtn = q(".tsg-export-btn");
+    this._extraWrap = q(".tsg-extra-actions");
+    this._moreBtn = q(".tsg-more-btn");
+    this._mobileDrawer = q(".tsg-mobile-drawer");
+    this._statusEl = q(".tsg-status");
+    this._channelsPop = q(".tsg-channels-pop");
+    this._popChans = q(".tsg-pop-chans");
+    this._popWin = q(".tsg-pop-win");
+    this._slider = q(".tsg-win-slider");
+    this._winVal = q(".tsg-win-val");
+    this._presetsEl = q(".tsg-presets");
+    this._popLocks = q(".tsg-pop-locks");
+    this._popMarkers = q(".tsg-pop-markers");
+    this._popExtra = q(".tsg-pop-extra");
+    this._limitsPop = q(".tsg-limits-pop");
+    this._inspectBar = q(".tsg-inspect-bar");
+    this._plotArea = q(".tsg-plot-area");
+    this._renderExtraActions();
+    this._renderPresets();
+  }
+  get leftSlot() {
+    return this._slotLeft;
+  }
+  get settingsExtraSlot() {
+    return this._popExtra;
+  }
+  get plotAreaEl() {
+    return this._plotArea;
+  }
+  setStatus(text) {
+    if (this._statusEl) this._statusEl.textContent = String(text || "");
+  }
+  _renderExtraActions() {
+    const actions = this.config.ui.extraActions || [];
+    const mkButtons = () => actions.map((act) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `tsg-btn ${act.className || ""}`.trim();
+      if (act.id) btn.dataset.action = act.id;
+      btn.textContent = act.label || act.id || "Action";
+      if (act.title) btn.title = act.title;
+      btn.addEventListener("click", () => act.onClick?.(this, btn));
+      return btn;
+    });
+    this._extraWrap?.replaceChildren?.(...mkButtons());
+    if (this._mobileDrawer) {
+      const drawerBtns = mkButtons();
+      if (this.config.ui.showExport) {
+        const exp = document.createElement("button");
+        exp.type = "button";
+        exp.className = "tsg-btn";
+        exp.textContent = "Export CSV";
+        exp.addEventListener("click", () => this.exportCsv());
+        drawerBtns.unshift(exp);
+      }
+      this._mobileDrawer.replaceChildren(...drawerBtns);
+      if (this._moreBtn) this._moreBtn.hidden = drawerBtns.length === 0;
+    }
+  }
+  _renderPresets() {
+    if (!this._presetsEl || !this.config.ui.showWindowPresets) return;
+    const windows = this.config.timeline.windows;
+    const pick = [1, 10, 60, 300, 3600].filter((w) => windows.includes(w));
+    const list = pick.length ? pick : windows.slice(0, 5);
+    this._presetsEl.replaceChildren(...list.map((sec) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "tsg-btn tsg-preset-btn";
+      b.textContent = formatSpanLabel(sec);
+      b.addEventListener("click", () => this.setWindowSeconds(sec));
+      return b;
+    }));
+  }
+  _wireControls() {
+    const sig = this._ac.signal;
+    this._liveBtn?.addEventListener("click", () => {
+      this.setLiveLock(!this.chart.live);
+    }, { signal: sig });
+    this._channelsBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._togglePopover("channels");
+    }, { signal: sig });
+    this._limitsBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._togglePopover("limits");
+    }, { signal: sig });
+    this._exportBtn?.addEventListener("click", () => this.exportCsv(), { signal: sig });
+    this._moreBtn?.addEventListener("click", () => {
+      const open = this._mobileDrawer.hidden;
+      this._mobileDrawer.hidden = !open;
+      this._moreBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      this.resize();
+    }, { signal: sig });
+    this._slider?.addEventListener("input", () => {
+      if (this._syncingSlider) return;
+      const windows = this.config.timeline.windows;
+      const idx = Math.max(0, Math.min(windows.length - 1, parseInt(this._slider.value, 10) || 0));
+      this.setWindowSeconds(windows[idx]);
+    }, { signal: sig });
+    if (typeof document !== "undefined") {
+      document.addEventListener("click", (e) => {
+        if (this._popoverHost) return;
+        if (!this._channelsPop.hidden && !this._channelsPop.contains(e.target) && e.target !== this._channelsBtn) {
+          this._channelsPop.hidden = true;
+        }
+        if (!this._limitsPop.hidden && !this._limitsPop.contains(e.target) && e.target !== this._limitsBtn) {
+          this._limitsPop.hidden = true;
+        }
+      }, { signal: sig });
+    }
+  }
+  _wireResponsive() {
+    const check = () => {
+      const w = this.container?.clientWidth || 0;
+      const bp = this.config.ui.mobileBreakpointPx || 640;
+      if (w > 0) this._root?.classList?.toggle("tsg-mobile", w < bp);
+    };
+    check();
+    if (typeof ResizeObserver === "function") {
+      this._ro = new ResizeObserver(() => {
+        check();
+        this.chart.resize();
+      });
+      this._ro.observe(this.container);
+    }
+  }
+  _togglePopover(which) {
+    if (which === "channels") {
+      this._rebuildChannelsPopover();
+      if (this._popoverHost) {
+        this._popoverHost.open(this._channelsBtn, this._channelsPop, "tsg-channels");
+        return;
+      }
+      const next = this._channelsPop.hidden;
+      this._limitsPop.hidden = true;
+      this._channelsPop.hidden = !next;
+    } else if (which === "limits") {
+      this._rebuildLimitsPopover();
+      if (this._popoverHost) {
+        this._popoverHost.open(this._limitsBtn, this._limitsPop, "tsg-limits");
+        return;
+      }
+      const next = this._limitsPop.hidden;
+      this._channelsPop.hidden = true;
+      this._limitsPop.hidden = !next;
+    }
+  }
+  _paintLiveBtn(live) {
+    if (!this._liveBtn) return;
+    this._liveBtn.setAttribute("aria-pressed", live ? "true" : "false");
+    this._liveBtn.textContent = live ? "Live Lock" : "Paused";
+  }
+  _syncWindowUi(spanSeconds) {
+    const lbl = formatSpanLabel(spanSeconds);
+    if (this._winLbl) this._winLbl.textContent = lbl;
+    if (this._winVal) this._winVal.textContent = lbl;
+    if (this._slider) {
+      const idx = nearestWindowIndex(spanSeconds, this.config.timeline.windows);
+      this._syncingSlider = true;
+      try {
+        this._slider.value = String(idx);
+      } finally {
+        this._syncingSlider = false;
+      }
+    }
+  }
+  _syncLimitsHighlight() {
+    this._limitsBtn?.classList?.toggle("on", this.chart.hasCustomLimits());
+  }
+  _rebuildChannelsPopover() {
+    if (!this._popChans) return;
+    const chips = [];
+    for (const s of this.config.series) {
+      const lbl = document.createElement("label");
+      lbl.className = "tsg-chip";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.series = s.id;
+      cb.checked = this.chart.isSeriesVisible(s.id);
+      cb.addEventListener("change", () => {
+        this.chart.setSeriesVisible(s.id, cb.checked);
+        this._rebuildLimitsPopover();
+        this.render({ force: true });
+      });
+      const dot = document.createElement("span");
+      dot.className = "tsg-dot";
+      dot.style.background = s.color;
+      lbl.append(cb, dot, document.createTextNode(s.chipLabel || s.label));
+      chips.push(lbl);
+    }
+    this._popChans.replaceChildren(...chips);
+    const locks = [];
+    for (const sub of this.chart.subplots) {
+      if (sub.el.hidden) continue;
+      for (const ax of sub.axes) {
+        const lbl = document.createElement("label");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.dataset.axis = ax.limitKey;
+        cb.checked = this.chart.isAxisLocked(ax.limitKey);
+        cb.addEventListener("change", () => {
+          this.chart.setAxisLock(ax.limitKey, cb.checked);
+          this._syncLimitsHighlight();
+          this.render({ force: true });
+        });
+        const text = sub.axes.length > 1 ? `Lock ${sub.plot.label} (${ax.spec.label || ax.spec.id})` : ax.spec.lockLabel;
+        lbl.append(cb, document.createTextNode(text));
+        locks.push(lbl);
+      }
+    }
+    this._popLocks?.replaceChildren?.(...locks);
+    const mNodes = [];
+    for (const m of this.config.markers) {
+      const lbl = document.createElement("label");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.marker = m.id;
+      cb.checked = this.chart.isMarkerVisible(m.id);
+      cb.addEventListener("change", () => {
+        this.chart.setMarkerVisible(m.id, cb.checked);
+        this.render({ force: true });
+      });
+      lbl.append(cb, document.createTextNode(m.label));
+      mNodes.push(lbl);
+    }
+    if (this._popMarkers) {
+      this._popMarkers.hidden = mNodes.length === 0;
+      this._popMarkers.replaceChildren(...mNodes);
+    }
+    this._syncLimitsHighlight();
+  }
+  _rebuildLimitsPopover() {
+    if (!this._limitsPop) return;
+    const rows = [];
+    const errEl = document.createElement("span");
+    errEl.className = "tsg-lim-err";
+    for (const sub of this.chart.subplots) {
+      if (sub.el.hidden) continue;
+      for (const ax of sub.axes) {
+        const key = ax.limitKey;
+        const lim = this.chart.getAxisLimit(key);
+        const row = document.createElement("div");
+        row.className = "tsg-lim-row";
+        const lbl = document.createElement("span");
+        lbl.className = "tsg-lim-lbl";
+        const sideTag = sub.axes.length > 1 ? ` [${ax.spec.side === "right" ? "R" : "L"}]` : "";
+        const unitTag = ax.spec.unit ? ` (${ax.spec.unit})` : "";
+        lbl.textContent = `${sub.plot.label}${sub.axes.length > 1 ? ` \xB7 ${ax.spec.label || ax.spec.id}` : ""}${unitTag}${sideTag}`;
+        const minIn = document.createElement("input");
+        minIn.type = "number";
+        minIn.step = "any";
+        minIn.placeholder = "Auto";
+        minIn.className = "tsg-lim-in";
+        if (lim.mode !== "auto" && lim.min !== null && Number.isFinite(lim.min)) {
+          minIn.value = String(Number(lim.min.toFixed(4)));
+        }
+        const maxIn = document.createElement("input");
+        maxIn.type = "number";
+        maxIn.step = "any";
+        maxIn.placeholder = "Auto";
+        maxIn.className = "tsg-lim-in";
+        if (lim.mode !== "auto" && lim.max !== null && Number.isFinite(lim.max)) {
+          maxIn.value = String(Number(lim.max.toFixed(4)));
+        }
+        const apply = () => {
+          const minStr = minIn.value.trim();
+          const maxStr = maxIn.value.trim();
+          const minVal = minStr !== "" && Number.isFinite(Number(minStr)) ? Number(minStr) : null;
+          const maxVal = maxStr !== "" && Number.isFinite(Number(maxStr)) ? Number(maxStr) : null;
+          if (minVal !== null && maxVal !== null && maxVal <= minVal) {
+            minIn.classList.add("is-invalid");
+            maxIn.classList.add("is-invalid");
+            errEl.textContent = `${lbl.textContent}: Max must be > Min`;
+            return;
+          }
+          minIn.classList.remove("is-invalid");
+          maxIn.classList.remove("is-invalid");
+          errEl.textContent = "";
+          this.chart.setAxisLimit(key, minVal === null && maxVal === null ? { mode: "auto" } : { mode: "manual", min: minVal, max: maxVal });
+          this._syncLimitsHighlight();
+          this.render({ force: true });
+        };
+        minIn.addEventListener("input", apply);
+        maxIn.addEventListener("input", apply);
+        const lockBtn = document.createElement("button");
+        lockBtn.type = "button";
+        lockBtn.className = "tsg-btn";
+        lockBtn.textContent = "Lock";
+        lockBtn.addEventListener("click", () => {
+          const [curMin, curMax] = ax.yRange || [0, 1];
+          const rMin = Number(curMin.toFixed(4));
+          const rMax = Number(curMax.toFixed(4));
+          minIn.value = String(rMin);
+          maxIn.value = String(rMax);
+          this.chart.setAxisLimit(key, { mode: "manual", min: rMin, max: rMax });
+          this._syncLimitsHighlight();
+          this.render({ force: true });
+        });
+        const autoBtn = document.createElement("button");
+        autoBtn.type = "button";
+        autoBtn.className = "tsg-btn";
+        autoBtn.textContent = "Auto";
+        autoBtn.addEventListener("click", () => {
+          minIn.value = "";
+          maxIn.value = "";
+          this.chart.setAxisLimit(key, { mode: "auto" });
+          this._syncLimitsHighlight();
+          this.render({ force: true });
+        });
+        row.append(lbl, minIn, maxIn, lockBtn, autoBtn);
+        rows.push(row);
+      }
+    }
+    const foot = document.createElement("div");
+    foot.className = "tsg-lim-foot";
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "tsg-btn";
+    resetBtn.textContent = "Reset all to Auto";
+    resetBtn.addEventListener("click", () => {
+      this.chart.resetAllAxisLimits();
+      this._rebuildLimitsPopover();
+      this._syncLimitsHighlight();
+      this.render({ force: true });
+    });
+    foot.append(resetBtn, errEl);
+    rows.push(foot);
+    this._limitsPop.replaceChildren(...rows);
+    this._syncLimitsHighlight();
+  }
+  _bindDataSource(ds) {
+    this._unsubDs?.();
+    this._unsubDs = null;
+    if (ds && typeof ds.onUpdate === "function") {
+      this._unsubDs = ds.onUpdate(() => {
+        this.chart.dirty = true;
+      });
+    }
+  }
+  // --- Public Imperative API ---
+  setConfig(cfg) {
+    this.config = normalizeConfig(cfg);
+    this.chart.setConfig(this.config, { force: true });
+    this._renderExtraActions();
+    this._renderPresets();
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  setDataSource(ds, { fitRange = false } = {}) {
+    this.dataSource = ds || null;
+    this.chart.setDataSource(this.dataSource);
+    this._bindDataSource(this.dataSource);
+    if (fitRange && ds?.getBounds) {
+      const b = ds.getBounds();
+      if (b.endUs > b.startUs) {
+        this.chart.showWholeRange((b.endUs - b.startUs) * 1e-6);
+      }
+    }
+    this.render({ force: true });
+  }
+  setLiveLock(bool) {
+    this.chart.setLiveLock(bool);
+    this._paintLiveBtn(this.chart.live);
+    this.render({ force: true });
+  }
+  setWindowSeconds(sec) {
+    this.chart.setWindowSeconds(sec);
+    this._syncWindowUi(this.chart.windowSeconds);
+    this.render({ force: true });
+  }
+  setViewRange(xMin, xMax) {
+    this.chart.setViewRange(xMin, xMax);
+    this.render({ force: true });
+  }
+  addPlot(plotSpec) {
+    this.config = addPlotToConfig(this.config, plotSpec);
+    this.chart.setConfig(this.config, { force: true });
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  removePlot(plotId) {
+    this.config = removePlotFromConfig(this.config, plotId);
+    this.chart.removePlot(plotId);
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  addSeries(seriesSpec) {
+    this.config = addSeriesToConfig(this.config, seriesSpec);
+    this.chart.setConfig(this.config, { force: true });
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  removeSeries(seriesId) {
+    this.config = removeSeriesFromConfig(this.config, seriesId);
+    this.chart.removeSeries(seriesId);
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  setPlotRatios(ratios) {
+    this.chart.setPlotRatios(ratios);
+  }
+  getPlotRatios() {
+    return this.chart.getPlotRatios();
+  }
+  setSeriesVisible(id, vis) {
+    this.chart.setSeriesVisible(id, vis);
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  setMarkerVisible(id, vis) {
+    this.chart.setMarkerVisible(id, vis);
+    this.render({ force: true });
+  }
+  setAxisLimit(key, spec) {
+    const ok = this.chart.setAxisLimit(key, spec);
+    if (ok) {
+      this._syncLimitsHighlight();
+      this.render({ force: true });
+    }
+    return ok;
+  }
+  resetAllAxisLimits() {
+    this.chart.resetAllAxisLimits();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  exportCsv(filename = "tsgraph-export.csv") {
+    const last = this.chart._lastSeries;
+    if (!last || !last.xs?.length) return null;
+    const vis = this.config.series.filter((s) => this.chart.isSeriesVisible(s.id));
+    const blob = exportCsv({ xs: last.xs, ysById: last.ysById, series: vis });
+    if (typeof document !== "undefined") downloadBlob(filename, blob);
+    return blob;
+  }
+  render(opts = null) {
+    if (!opts?.force && !this.chart.dirty) return false;
+    this.chart.dirty = false;
+    return this.chart.update(opts);
+  }
+  resize() {
+    this.chart.resize();
+  }
+  saveState() {
+    const visibleSeries = {};
+    for (const s of this.config.series) visibleSeries[s.id] = this.chart.isSeriesVisible(s.id);
+    const limits = {};
+    for (const sub of this.chart.subplots) {
+      for (const ax of sub.axes) {
+        const lim = this.chart.getAxisLimit(ax.limitKey);
+        if (lim.mode !== "auto") limits[ax.limitKey] = lim;
+      }
+    }
+    return {
+      liveLock: this.chart.live,
+      windowSeconds: this.chart.windowSeconds,
+      xMin: this.chart.xMin,
+      xMax: this.chart.xMax,
+      ratios: this.chart.getPlotRatios(),
+      visibleSeries,
+      limits
+    };
+  }
+  restoreState(st) {
+    if (!st || typeof st !== "object") return;
+    if (st.visibleSeries && typeof st.visibleSeries === "object") {
+      for (const [id, v] of Object.entries(st.visibleSeries)) {
+        this.chart.setSeriesVisible(id, !!v);
+      }
+    }
+    if (st.limits && typeof st.limits === "object") {
+      for (const [k, lim] of Object.entries(st.limits)) {
+        this.chart.setAxisLimit(k, lim);
+      }
+    }
+    if (st.ratios) this.chart.setPlotRatios(st.ratios, { persist: false });
+    if (Number.isFinite(st.windowSeconds)) this.chart.setWindowSeconds(st.windowSeconds);
+    if (st.liveLock === false && Number.isFinite(st.xMin) && Number.isFinite(st.xMax) && st.xMax > st.xMin) {
+      this.chart.setViewRange(st.xMin, st.xMax);
+    } else if (typeof st.liveLock === "boolean") {
+      this.chart.setLiveLock(st.liveLock);
+    }
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+  }
+  dispose() {
+    this._ac.abort();
+    this._ro?.disconnect?.();
+    this._ro = null;
+    this._unsubDs?.();
+    this._unsubDs = null;
+    this.chart.destroy();
+    releaseTsGraphStyle();
+  }
+};
+function createTimeSeriesGraph(container, config = {}, dataSource = null, opts = {}) {
+  return new TimeSeriesGraphView(container, config, dataSource, opts);
+}
+export {
+  BackendLodDataSource,
+  CH_ENERGY,
+  CH_IDX_ENERGY,
+  CH_IDX_POWER,
+  DEFAULT_MAX_CAP,
+  DEFAULT_PALETTE,
+  DESKTOP_RAM_LIMIT_BYTES,
+  ENERGY_MAX_GAP_S,
+  HistBudget,
+  HistStore,
+  LOADING,
+  LiveRingDataSource,
+  LockStepChartGroup,
+  MAX_SPAN_SECONDS,
+  MIN_SPAN_SECONDS,
+  MOBILE_RAM_LIMIT_BYTES,
+  NODATA,
+  OfflineDataSource,
+  REFINING,
+  SampleRing,
+  TIERS,
+  TIER_BIT,
+  TIER_BUCKET_US,
+  TIER_MASK_COARSE,
+  TIER_MASK_HIGH_RES,
+  TSGRAPH_STYLE_ID,
+  TimeSeriesGraphView,
+  UPLOT_CSS,
+  ViewportLoader,
+  WINDOW_LABELS,
+  WINDOW_OPTIONS,
+  acquireTsGraphStyle,
+  addPlotToConfig,
+  addSeriesToConfig,
+  applyHighResCap,
+  buildRollupChunkFromRaw,
+  buildSeries,
+  chooseOverviewTier,
+  chooseTier,
+  chooseViewportTier,
+  chunkBytes,
+  chunkCsv,
+  chunkFromBatch,
+  chunkFromRing,
+  chunkFromRollup,
+  chunkKey,
+  clamp,
+  classifyTouchGesture,
+  clearSerial,
+  computePinchRange,
+  coverageBands,
+  createIdbCache,
+  createTimeSeriesGraph,
+  csvHeader,
+  defaultRamLimitBytes,
+  deriveSeries,
+  detectOffscreenClipping,
+  diskUsage,
+  downloadBlob,
+  energyAt,
+  enforceDiskBudget,
+  exportCsv,
+  fmtClock,
+  fmtWallClock,
+  formatSeriesValue,
+  formatSpanLabel,
+  getChunk,
+  hasCoarseFallbackCovering,
+  holeUs,
+  idbAvailable,
+  integrateEnergyWh,
+  integrateSeries,
+  isCoarsePointerDevice,
+  isViewportFetchRelevant,
+  listAll,
+  listSession,
+  loadPlotRatios,
+  lowerBound,
+  makeSplitter,
+  mergeIntervals,
+  nearestWindowIndex,
+  nextRequest,
+  normalizeAxis,
+  normalizeConfig,
+  normalizeLimit,
+  normalizeMarker,
+  normalizePlot,
+  normalizeSeries,
+  overlaps,
+  parseCsvDataset,
+  persistPlotRatios,
+  putChunk,
+  releaseTsGraphStyle,
+  removePlotFromConfig,
+  removeSeriesFromConfig,
+  requestPersist,
+  resolveAxisYRange,
+  retainLogPageChunk,
+  ringCsv,
+  ringLowerBound,
+  runExport,
+  sessKey,
+  sessionBoundsFor,
+  sourceTiersMask,
+  stepUs,
+  subtractIntervals,
+  tierIndex,
+  tiersOfMask,
+  totalLength,
+  uplot_default as uPlot,
+  withGaps
+};

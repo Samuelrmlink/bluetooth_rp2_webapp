@@ -393,7 +393,18 @@ export class TransferPacer {
   suggestedWindow(maxInflight = 6) {
     const cap = Math.max(1, Number(maxInflight) || 1);
     if (this._paused) return 0;
-    if (this._isCongested()) return 1;
+    const now = this._now();
+    const rpcThresh = this._baselineBulkMs > 80
+      ? Math.max(HIGH_RTT_MS, this._baselineRpcMs + HIGH_RTT_MS)
+      : HIGH_RTT_MS;
+    const rttSpike = (now - this._lastRpcAt) < 2000 && this._recentRpcMs >= rpcThresh;
+    if (rttSpike) return 1;
+    const live = this._liveTrafficStats(now);
+    // Heavy telemetry bursts drop to W=1 immediately; routine trickle telemetry
+    // (e.g. 1 Hz tel.sample / 4 Hz readout) or a single ping keeps W=4 pipelining
+    // active so high-RTT WireGuard WS transfers stay fast without starving telemetry.
+    if (live.count >= 8 || live.bps >= 4096) return 1;
+    if (live.active || this._inflightRpcs > 0) return Math.min(4, cap);
     if (this._mode === 'gentle') return Math.min(2, cap);
     return cap;
   }

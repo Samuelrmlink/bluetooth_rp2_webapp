@@ -12,18 +12,14 @@
  * hand that number back; it uses this constant and treats queued telemetry
  * as an empty send buffer. */
 #define WS_FILE_RAW        480u
+#define WS_FILE_READ_MAX   4800u
 #define WS_LINK_RESERVE_MAX 4096u
 #define WS_LINK_SND_BUF    5840u
 
-/* A bulk frame (a file chunk, or its ack) may go out only when what remains
- * of the send buffer after that frame is still enough for telemetry.
- * reserve is two thirds of the buffer, never more than WS_LINK_RESERVE_MAX,
- * and never the whole buffer. The caller sends at most one bulk frame per
- * connection per turn and answers `busy` when this is false. */
-static inline bool ws_link_allow_bulk(unsigned snd_buf, unsigned snd_avail, unsigned frame_len) {
+static inline unsigned ws_link_reserve(unsigned snd_buf) {
     unsigned reserve;
-    if (frame_len == 0 || snd_buf == 0) {
-        return false;
+    if (snd_buf == 0) {
+        return 0;
     }
     reserve = snd_buf > 1024u ? (snd_buf * 2u) / 3u : snd_buf / 2u;
     if (reserve > WS_LINK_RESERVE_MAX) {
@@ -32,6 +28,22 @@ static inline bool ws_link_allow_bulk(unsigned snd_buf, unsigned snd_avail, unsi
     if (reserve >= snd_buf) {
         reserve = snd_buf / 2u;
     }
+    return reserve;
+}
+
+static inline unsigned ws_link_bulk_headroom(unsigned snd_buf) {
+    unsigned reserve = ws_link_reserve(snd_buf);
+    return snd_buf > reserve ? (snd_buf - reserve) : 0u;
+}
+
+/* A bulk frame (a file chunk, or its ack) may go out only when what remains
+ * of the send buffer after that frame is still enough for telemetry. */
+static inline bool ws_link_allow_bulk(unsigned snd_buf, unsigned snd_avail, unsigned frame_len) {
+    unsigned reserve;
+    if (frame_len == 0 || snd_buf == 0) {
+        return false;
+    }
+    reserve = ws_link_reserve(snd_buf);
     if (snd_avail < frame_len) {
         return false;
     }

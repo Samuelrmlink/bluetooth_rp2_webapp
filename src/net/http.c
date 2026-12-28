@@ -134,7 +134,7 @@ typedef struct {
     bool follow;
     /* One file/bulk frame per connection per main-loop turn. Cleared in
      * http_flush_ws, which runs once at the end of the drain. */
-    bool bulk_turn;
+    bool bulk_turn; /* kept in struct for ABI/layout stability; live sndbuf reserve gates pipelined frames */
     /* Live lines this follower did not get because its TCP send buffer was
      * full (tcp_write ERR_MEM). Before this was counted the line went on the
      * floor silently, and a 1.6 s WiFi stall looked like a hole in the
@@ -1342,13 +1342,9 @@ bool http_ws_bulk_ok(void *ctx, uint16_t frame_len) {
         if (!c->pcb || !c->is_ws) {
             return true;
         }
-        if (c->bulk_turn) {
-            return false;
-        }
         if (!ws_link_allow_bulk(TCP_SND_BUF, tcp_sndbuf(c->pcb), frame_len)) {
             return false;
         }
-        c->bulk_turn = true;
         return true;
     }
     return true;

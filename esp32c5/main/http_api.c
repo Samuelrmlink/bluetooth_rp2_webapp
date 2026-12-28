@@ -2175,11 +2175,13 @@ static int op_fs_read(const char *frame, char *dst, size_t cap, const char **err
     int64_t offset = 0, len = WS_FILE_RAW;
     uint32_t size = 0, off, n;
     fs_rd_t *f;
-    static uint8_t raw[WS_FILE_RAW];
-    static char b64[((WS_FILE_RAW + 2) / 3) * 4 + 1];
-    int w;
-    unsigned avail = tel_n > 0 ? 0u : WS_LINK_SND_BUF;
-    if (!ws_link_allow_bulk(WS_LINK_SND_BUF, avail, 900u)) {
+#ifdef CONFIG_LWIP_TCP_SND_BUF_DEFAULT
+    const unsigned ws_snd_buf = (unsigned)CONFIG_LWIP_TCP_SND_BUF_DEFAULT;
+#else
+    const unsigned ws_snd_buf = WS_LINK_SND_BUF;
+#endif
+    unsigned avail = tel_n > 0 ? 0u : ws_snd_buf;
+    if (!ws_link_allow_bulk(ws_snd_buf, avail, 900u)) {
         *code = "busy";
         *err = "telemetry has the link";
         return -1;
@@ -2193,7 +2195,19 @@ static int op_fs_read(const char *frame, char *dst, size_t cap, const char **err
     pex_json_int(frame, "params.offset", &offset);
     pex_json_int(frame, "params.len", &len);
     if (offset < 0) { *code = "bad_request"; *err = "bad offset"; return -1; }
-    if (len <= 0 || len > WS_FILE_RAW) len = WS_FILE_RAW;
+
+    /* Dynamically size max raw bytes to fit BOTH `cap` (RESULT_SZ) and the
+     * telemetry-safe TCP send buffer headroom (PSRAM C5: 4800 B; non-PSRAM C6: ~1200 B). */
+    size_t prefix_est = strlen(path) + 128u;
+    size_t max_raw = cap > prefix_est + 16u ? (((cap - prefix_est - 16u) / 4u) * 3u) : WS_FILE_RAW;
+    unsigned hr = ws_link_bulk_headroom(ws_snd_buf);
+    size_t hr_fit = hr > prefix_est + 96u ? (((hr - prefix_est - 96u) / 4u) * 3u) : WS_FILE_RAW;
+    if (hr_fit < max_raw) max_raw = hr_fit;
+    max_raw = (max_raw / 3u) * 3u;
+    if (max_raw < WS_FILE_RAW) max_raw = WS_FILE_RAW;
+    if (max_raw > WS_FILE_READ_MAX) max_raw = WS_FILE_READ_MAX;
+    if (len <= 0 || (size_t)len > max_raw) len = (int64_t)max_raw;
+
 #if CONFIG_BTGW_SD_SPI
     {
         fs_norm_path(path);
@@ -2214,21 +2228,32 @@ static int op_fs_read(const char *frame, char *dst, size_t cap, const char **err
             }
             n = (uint32_t)len;
             if (off + n > size) n = size - off;
+            /* Zero-extra-RAM in-place tail-of-dst read + forward base64 encode. */
+            uint8_t *raw_tail = (uint8_t *)(dst + cap - n);
             FILE *fp = fopen(vpath, "rb");
             if (!fp) { *code = "not_found"; *err = "not found"; return -1; }
-            if (fseek(fp, (long)off, SEEK_SET) != 0 || fread(raw, 1, n, fp) != n) {
+            if (fseek(fp, (long)off, SEEK_SET) != 0 || fread(raw_tail, 1, n, fp) != n) {
                 fclose(fp);
                 *code = "io"; *err = "read failed"; return -1;
             }
             fclose(fp);
-            if (!ws_b64_encode(raw, n, b64, sizeof b64)) { *code = "io"; *err = "encode"; return -1; }
-            bool is_gz = (off == 0 && path_is_gz(path) && n >= 2 && raw[0] == 0x1fu && raw[1] == 0x8bu);
-            w = snprintf(dst, cap,
-                         "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%lu,\"eof\":%s%s,\"data\":\"%s\"}",
-                         path, (unsigned long)off, (unsigned long)size, (unsigned long)n,
-                         (off + n >= size) ? "true" : "false",
-                         is_gz ? ",\"encoding\":\"gzip\"" : "", b64);
-            if (w < 0 || (size_t)w >= cap) { *code = "too_large"; *err = "read"; return -1; }
+            bool is_gz = (off == 0 && path_is_gz(path) && n >= 2 && raw_tail[0] == 0x1fu && raw_tail[1] == 0x8bu);
+            int pre = snprintf(dst, cap - n,
+                               "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%lu,\"eof\":%s%s,\"data\":\"",
+                               path, (unsigned long)off, (unsigned long)size, (unsigned long)n,
+                               (off + n >= size) ? "true" : "false",
+                               is_gz ? ",\"encoding\":\"gzip\"" : "");
+            size_t b64_need = (((size_t)n + 2u) / 3u) * 4u;
+            if (pre <= 0 || (size_t)pre + b64_need + 4u > cap) { *code = "too_large"; *err = "read"; return -1; }
+            size_t b64_len = (n > 0) ? ws_b64_encode(raw_tail, n, dst + pre, cap - (size_t)pre) : 0u;
+            if (n > 0 && b64_len == 0u) { *code = "io"; *err = "encode"; return -1; }
+            size_t end = (size_t)pre + b64_len;
+            dst[end++] = '"';
+            dst[end++] = '}';
+            dst[end] = '\0';
+            if (!ws_link_allow_bulk(ws_snd_buf, avail, (unsigned)end + 48u)) {
+                *code = "busy"; *err = "telemetry has the link"; return -1;
+            }
             return 0;
         }
     }
@@ -2244,21 +2269,31 @@ static int op_fs_read(const char *frame, char *dst, size_t cap, const char **err
     }
     n = (uint32_t)len;
     if (off + n > size) n = size - off;
-    if (fs_pread(f, off, raw, n) != (int)n) {
+    uint8_t *raw_tail = (uint8_t *)(dst + cap - n);
+    if (fs_pread(f, off, raw_tail, n) != (int)n) {
         fs_close_read(f);
         *code = "io";
         *err = "read failed";
         return -1;
     }
     fs_close_read(f);
-    if (!ws_b64_encode(raw, n, b64, sizeof b64)) { *code = "io"; *err = "encode"; return -1; }
-    bool is_gz = (off == 0 && path_is_gz(path) && n >= 2 && raw[0] == 0x1fu && raw[1] == 0x8bu);
-    w = snprintf(dst, cap,
-                 "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%lu,\"eof\":%s%s,\"data\":\"%s\"}",
-                 path, (unsigned long)off, (unsigned long)size, (unsigned long)n,
-                 (off + n >= size) ? "true" : "false",
-                 is_gz ? ",\"encoding\":\"gzip\"" : "", b64);
-    if (w < 0 || (size_t)w >= cap) { *code = "too_large"; *err = "read"; return -1; }
+    bool is_gz = (off == 0 && path_is_gz(path) && n >= 2 && raw_tail[0] == 0x1fu && raw_tail[1] == 0x8bu);
+    int pre = snprintf(dst, cap - n,
+                       "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%lu,\"eof\":%s%s,\"data\":\"",
+                       path, (unsigned long)off, (unsigned long)size, (unsigned long)n,
+                       (off + n >= size) ? "true" : "false",
+                       is_gz ? ",\"encoding\":\"gzip\"" : "");
+    size_t b64_need = (((size_t)n + 2u) / 3u) * 4u;
+    if (pre <= 0 || (size_t)pre + b64_need + 4u > cap) { *code = "too_large"; *err = "read"; return -1; }
+    size_t b64_len = (n > 0) ? ws_b64_encode(raw_tail, n, dst + pre, cap - (size_t)pre) : 0u;
+    if (n > 0 && b64_len == 0u) { *code = "io"; *err = "encode"; return -1; }
+    size_t end = (size_t)pre + b64_len;
+    dst[end++] = '"';
+    dst[end++] = '}';
+    dst[end] = '\0';
+    if (!ws_link_allow_bulk(ws_snd_buf, avail, (unsigned)end + 48u)) {
+        *code = "busy"; *err = "telemetry has the link"; return -1;
+    }
     return 0;
 }
 

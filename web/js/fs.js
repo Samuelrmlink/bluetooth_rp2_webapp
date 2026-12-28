@@ -21,7 +21,7 @@
 //    device said no" without matching on prose.
 
 import { isGz, plainName, isGzipBytes, gunzipBytes } from './gz.js';
-import { FILE_RAW } from './xfer/link.js';
+import { FILE_RAW, FILE_PEER_READ_RAW, FILE_READ_RAW } from './xfer/link.js';
 import { readChunks, writeChunks } from './xfer/wsfile.js';
 
 const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
@@ -213,8 +213,13 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       const prog = onProgress ? ({ got, total }) => onProgress({ got, total, raw: got }) : undefined;
       let fetchedPath = clean;
       let gzTried = false;
-      const maxInflight = (transport === 'ble' || transport === 'serial') ? 1 : undefined;
-      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: FILE_RAW, pacer, maxInflight });
+      const isPeerView = !!(wsApi && wsApi._node);
+      const isSlow = transport === 'ble' || transport === 'serial';
+      const maxInflight = isSlow ? 1 : (isPeerView ? 6 : 12);
+      const readRaw = (isSlow || isSdPath(clean))
+        ? FILE_RAW
+        : (isPeerView ? FILE_PEER_READ_RAW : FILE_READ_RAW);
+      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: readRaw, pacer, maxInflight });
       if (!r.ok && r.aborted) return { ok: false, aborted: true, error: 'aborted' };
       if (!r.ok && isWsUnknownOp(r)) {
         unsupported.add('fs.read');
@@ -225,7 +230,7 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       if (!r.ok && !raw && !isGz(clean) && isWsNotFound(r)) {
         gzTried = true;
         fetchedPath = `${clean}.gz`;
-        const r2 = await readChunks(callWs, fetchedPath, { signal, onProgress: prog, raw: FILE_RAW, pacer, maxInflight });
+        const r2 = await readChunks(callWs, fetchedPath, { signal, onProgress: prog, raw: readRaw, pacer, maxInflight });
         if (!r2.ok && r2.aborted) return { ok: false, aborted: true, error: 'aborted' };
         if (r2.ok) r = r2;
       }

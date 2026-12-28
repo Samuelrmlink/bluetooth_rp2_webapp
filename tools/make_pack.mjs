@@ -390,6 +390,11 @@ function copyHostExtras(outDir) {
           fs.mkdirSync(dst, { recursive: true });
           fs.copyFileSync(sp, dp);
           copied.push(rp);
+          if (/\.(html?|m?js|css|json|svg)$/i.test(ent.name) && !ent.name.endsWith('.gz')) {
+            const rawBuf = fs.readFileSync(sp);
+            fs.writeFileSync(`${dp}.gz`, gz(rawBuf));
+            copied.push(`${rp}.gz`);
+          }
         }
       }
     };

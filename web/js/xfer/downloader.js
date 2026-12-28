@@ -12,7 +12,7 @@
 
 import { apiUrl, mimeForPath } from '../fs.js';
 import { isGz, isGzipBytes, gunzipBytes, plainName } from '../gz.js';
-import { FILE_RAW } from './link.js';
+import { FILE_RAW, FILE_PEER_READ_RAW, FILE_READ_RAW } from './link.js';
 import { TransferPacer, createAbortError } from './pacer.js';
 import { streamChunks } from './wsfile.js';
 
@@ -132,7 +132,7 @@ export async function* downloadFileChunks(opts = {}) {
     pacer = null,
     paceMode = 'auto',
     apiUrlFn = apiUrl,
-    rawChunkBytes = FILE_RAW,
+    rawChunkBytes = 0,
     startOffset = 0,
   } = opts;
 
@@ -315,10 +315,15 @@ export async function* downloadFileChunks(opts = {}) {
       const maxInflight = (wsTransport === 'ble' || wsTransport === 'serial')
         ? 1
         : (peer ? 6 : 12);
+      const effRaw = Number(rawChunkBytes) > 0
+        ? Number(rawChunkBytes)
+        : ((wsTransport === 'ble' || wsTransport === 'serial' || isSdRel(clean))
+          ? FILE_RAW
+          : (peer ? FILE_PEER_READ_RAW : FILE_READ_RAW));
       for await (const step of streamChunks(wsCall, clean, {
         signal,
         node: wsNode,
-        raw: rawChunkBytes,
+        raw: effRaw,
         startOffset: offset,
         pacer: activePacer,
         maxInflight,
