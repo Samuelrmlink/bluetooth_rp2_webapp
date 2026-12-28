@@ -318,18 +318,16 @@ test('dispose tears down scope, timer, and windows; pauseEviction suppresses swe
   assert.equal(host.devices.size, 0);
 });
 
-test('DeviceHost defers pex_ui telemetry until ui.list syncs, preventing legacy window race', () => {
-  const loaded = new Set();
+test('DeviceHost keeps legacy device windows alongside dedicated minimal PEX UIs', () => {
+  const loaded = new Set(['anker_a1761']);
   const app = fakeApp();
-  let synced = false;
   app.pexUi = {
-    get synced() { return synced; },
+    synced: true,
     has: (id) => loaded.has(id),
     loaded,
   };
   const host = new DeviceHost(app);
   try {
-    // Telemetry arrives BEFORE initial ui.list sync completes
     host._onEvent('profile.anker.telemetry', {
       full: true,
       seq: 1,
@@ -337,28 +335,12 @@ test('DeviceHost defers pex_ui telemetry until ui.list syncs, preventing legacy 
       product_code: 'A1761',
       pex_ui: 'anker_a1761',
     });
-    assert.equal(host.devices.size, 0, 'legacy window must wait while pexUi.synced === false');
+    assert.equal(host.devices.size, 1, 'legacy window must coexist alongside pex_ui');
 
-    // ui.list arrives WITH anker_a1761 -> legacy window never registers
-    loaded.add('anker_a1761');
+    // Late ui.added / onPexUiAdded must not tear down the legacy window
     host.onPexUiAdded('anker_a1761');
-    synced = true;
     host.onPexUiSynced();
-    assert.equal(host.devices.size, 0, 'legacy window suppressed when pex_ui is present');
-
-    // Second device whose pex_ui is NOT in ui.list falls back cleanly after sync
-    synced = false;
-    host._onEvent('profile.anker.telemetry', {
-      full: true,
-      seq: 1,
-      addr: '7C:E9:13:60:1F:D8',
-      product_code: 'A2687',
-      pex_ui: 'anker_a2687',
-    });
-    assert.equal(host.devices.size, 0);
-    synced = true;
-    host.onPexUiSynced();
-    assert.equal(host.devices.size, 1, 'fallback legacy window registers when pex_ui absent from ui.list');
+    assert.equal(host.devices.size, 1, 'legacy window remains registered when pex_ui arrives');
   } finally {
     host.dispose();
   }

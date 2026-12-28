@@ -212,24 +212,14 @@ export class DeviceHost {
     }
   }
 
-  onPexUiAdded(id) {
-    if (typeof id === 'string' && id) this._dropRedundantForPexUi(id);
-  }
+  // Legacy device windows (e.g. anker-pps / anker-scp) intentionally coexist
+  // alongside dedicated minimal PEX UIs (e.g. anker_a1761 / anker_a2687) both
+  // locally and over LAN peers, so PEX UI registration never suppresses them.
+  onPexUiAdded(_id) {}
 
-  onPexUiSynced() {
-    if (!this._deferred.size) return;
-    const pending = [...this._deferred.values()];
-    this._deferred.clear();
-    for (const item of pending) {
-      if (item.pexUiId && this._hasPexUi(item.pexUiId)) continue;
-      this._onEvent(item.topic, item.ev);
-    }
-  }
+  onPexUiSynced() {}
 
-  _onUiAdded(u) {
-    const id = typeof u?.id === 'string' ? u.id : '';
-    if (id) this.onPexUiAdded(id);
-  }
+  _onUiAdded(_u) {}
 
   _onEvent(topic, d) {
     const gone = /^profile\.(.+)\.gone$/.exec(topic);
@@ -245,26 +235,6 @@ export class DeviceHost {
     const pexUiId = (topic === 'profile.anker.telemetry' && typeof fields.pex_ui === 'string' && fields.pex_ui)
       ? fields.pex_ui
       : '';
-    if (pexUiId && this._hasPexUi(pexUiId)) {
-      this._deferred.delete(key);
-      if (dev) {
-        for (const id of dev.windows.keys()) this.app.removeWindow?.(id);
-        this.devices.delete(key);
-      }
-      return;
-    }
-    // Wait for the initial ui.list sync before registering a legacy fallback
-    // window for a device that advertises a dedicated PEX UI, preventing a
-    // startup race where telemetry arrives before ui.list completes.
-    if (pexUiId && !dev && this._uiHost()?.synced === false) {
-      const prev = this._deferred.get(key);
-      if (!prev || full === true || delta !== true) {
-        this._deferred.set(key, { topic, ev: d, pexUiId });
-      } else if (hb !== true) {
-        this._deferred.set(key, { topic, ev: { ...prev.ev, ...fields }, pexUiId });
-      }
-      return;
-    }
     const now = Date.now();
 
     if (full === true) {

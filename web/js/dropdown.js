@@ -294,8 +294,8 @@ export class Dropdown {
   }
 
   _renderBar(boards, categories) {
-    const showBoards = boards.length > 1;
-    const showCats = categories.length > 1;
+    const showBoards = boards.length >= 1;
+    const showCats = categories.length >= 1;
     if (!showBoards && !showCats) {
       this._bar.hidden = true;
       if (this._barSig) {
@@ -412,9 +412,9 @@ export class Dropdown {
     const optionAllowed = (o, groupLabel) => {
       if (!filterable || !o.value) return true;
       const bKey = o.dataset?.peer || 'local';
-      if (boards.length > 1 && !this.isVisible('boards', bKey)) return false;
+      if (boards.length >= 1 && !this.isVisible('boards', bKey)) return false;
       const cat = deriveCategory(o, groupLabel);
-      if (categories.length > 1 && cat && !this.isVisible('categories', cat)) return false;
+      if (categories.length >= 1 && cat && !this.isVisible('categories', cat)) return false;
       return true;
     };
 

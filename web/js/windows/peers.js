@@ -31,8 +31,8 @@ import { applyPeerMap } from './peertrack.js';
 
 const SAFETY_MS = 60000;
 const REFRESH_RETRY_MS = [3000, 6000, 12000, SAFETY_MS];
-const LEARN_BACKOFF_MS = [8000, 16000, 32000, 60000];
-const PEER_HTTP_TIMEOUT_MS = 12000;
+const LEARN_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
+const PEER_HTTP_TIMEOUT_MS = 5000;
 
 const TOOLS = {
   console: ConsoleWindow,
@@ -351,7 +351,11 @@ class PeerSession {
           try {
             bytes = await gunzipBytes(bytes);
             decompressed = true;
-          } catch { /* fall back to raw bytes */ }
+          } catch {
+            // Truncated or corrupt gzip body over HTTP proxy: discard and fall
+            // back to reliable chunked WS fs.read instead of importing binary junk.
+            return null;
+          }
         }
         return { ok: true, bytes, decompressed, path: cleanPath };
       } catch {
@@ -780,20 +784,39 @@ export class PeerHost {
       await row.session.deviceHost?.requestSnapshot?.();
       if (this.peers.get(name) !== row) return;
 
-      try {
-        await loadExtensions(row.session.facade, {
-          listDir: (d) => row.session.peerFs.list(d),
-          absent: async () => false,
-          importModule: peerImport,
-          cacheScope,
-        });
-      } catch {
-        // Boards without js/ext/ or SMP fs_mgmt stay quiet.
-      }
+      // Defer optional peer js/ext/ scanning until every peer has completed
+      // Phase 1 (sys.info, ui.list, device snapshot) so peer_fwd slots on
+      // 2-socket boards (Pico 2 W) are never held open while other peers wait.
+      row._extPending = true;
     } catch {
       const delay = LEARN_BACKOFF_MS[Math.min(row.fails || 0, LEARN_BACKOFF_MS.length - 1)];
       row.fails = (row.fails || 0) + 1;
       row.nextTry = Date.now() + delay;
+    } finally {
+      if (borrowed) row.session.release();
+    }
+  }
+
+  async _learnExtensions(name, row) {
+    row._extPending = false;
+    const borrowed = row.session.held === 0;
+    if (borrowed) row.session.acquire();
+    try {
+      await waitOpen(row.session.ws, 4000);
+      if (this.peers.get(name) !== row) return;
+      const cacheScope = `peer:${name}`;
+      const peerImport = (entry, rev) => row.session.facade.importBoardModule(entry, { rev });
+      await loadExtensions(row.session.facade, {
+        listDir: async (d) => {
+          const r = await row.session.ws.call('fs.list', { path: d });
+          return (r?.entries || []).map((e) => ({ name: e.name, path: e.path, size: e.size || 0, dir: !!e.dir }));
+        },
+        absent: async () => false,
+        importModule: peerImport,
+        cacheScope,
+      });
+    } catch {
+      // Boards without js/ext/ stay quiet.
     } finally {
       if (borrowed) row.session.release();
     }
@@ -805,6 +828,7 @@ export class PeerHost {
     this._learnTimer = null;
     const now = Date.now();
     let earliest = Infinity;
+    // Phase 1: learn sys.info, ui.list, and active devices on every peer first.
     for (const [name, row] of this.peers) {
       if (row.info) continue;
       if (row.nextTry && now < row.nextTry) {
@@ -813,6 +837,16 @@ export class PeerHost {
       }
       this._learning = true;
       this._learn(name, row).finally(() => {
+        this._learning = false;
+        this._scheduleLearn();
+      });
+      return;
+    }
+    // Phase 2: once no peer is ready for Phase 1, scan optional js/ext/ one at a time.
+    for (const [name, row] of this.peers) {
+      if (!row.info || !row._extPending) continue;
+      this._learning = true;
+      this._learnExtensions(name, row).finally(() => {
         this._learning = false;
         this._scheduleLearn();
       });

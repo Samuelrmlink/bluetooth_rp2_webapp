@@ -1,4 +1,4 @@
 {
-  "//": "Seeed XIAO ESP32-C6 (and C5) without BLE: sys.info modules fs, wifi, mdns, pex, ota, launch, wg, eth, sd. File editor for cfg/, PEX run/build, WS/Serial SMP OTA, and network/SD settings.",
-  "features": ["files", "pex", "wifi", "web-ble", "name", "wireguard", "sd", "ethernet"]
+  "//": "Seeed XIAO ESP32-C6 (384 KB LittleFS): full LAN peer mesh, BLE tools, legacy + minimal Anker/device UIs, and Wi-Fi/WG/name settings (omits 96 KB CodeMirror editor to fit 384 KB LittleFS).",
+  "features": ["peers", "dev-anker", "wifi", "name", "wireguard"]
 }

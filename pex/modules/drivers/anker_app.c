@@ -937,9 +937,24 @@ static int dev_ui_file_exists(const char *fs_path) {
         return 0;
     }
     int fd = pex_fs_open(fs_path, PEX_FS_READ, NULL, NULL);
-    if (fd < 0) { return 0; }
-    (void)pex_fs_close(fd);
-    return 1;
+    if (fd >= 0) {
+        (void)pex_fs_close(fd);
+        return 1;
+    }
+    /* Deployed assets are commonly stored gzip-compressed (.js.gz) and served
+     * transparently by the HTTP server for the uncompressed entry path. */
+    char gz[96];
+    size_t len = strlen(fs_path);
+    if (len + 4 <= sizeof gz) {
+        memcpy(gz, fs_path, len);
+        memcpy(gz + len, ".gz", 4);
+        fd = pex_fs_open(gz, PEX_FS_READ, NULL, NULL);
+        if (fd >= 0) {
+            (void)pex_fs_close(fd);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void unregister_device_ui(sess_t *s) {
