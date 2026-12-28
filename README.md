@@ -1,144 +1,144 @@
-# bluetooth_rp2_webapp
+# BTGW
 
-Gateway for a Raspberry Pi Pico 2 W (`PICO_BOARD=pico2_w`, RP2350). The boot ROM, the firmware image, native PEX modules, the Lua VM, and a browser session are separate layers. A higher layer can be left out of a build. The product image is the RP2350 one. `configs/picow_*_defconfig` builds the same firmware for a Pico W (`boards/pico_w.h`, RP2040). Those images keep PEX and BLE and leave Lua, WireGuard, and SD out. `picow_defconfig` turns on the RP2040 slot-pair OTA (`CONFIG_OTA_RP2040`). `picow_classic`, `picow_eth`, and `picow_nohttp` stay one image. `pex/test/host` also builds for `rp2040` / `pico`, which is how an `m0p` module is exercised.
+**BTGW** is a modular Bluetooth, Wi-Fi, USB, and hardware gateway firmware for **RP2350**, **RP2040**, **ESP32-C5**, and **ESP32-C6** microcontrollers. It combines an on-board (or PC-hosted) WebSocket/HTTP/BLE/Serial webapp, runtime-loadable native **PEX modules**, optional **Lua 5.4** scripting, **mDNS peer discovery** across multiple boards, and built-in **WireGuard** VPN connectivity.
 
-## Layers
+For build prerequisites, defconfigs, signing, OTA flashing, and asset deployment, see **[BUILD.md](BUILD.md)**.
 
-### Layer 0 — Bootloader
+---
 
-The RP2350 image uses the chip's boot ROM. Flash holds two application slots. A release image is try-before-you-buy: the ROM boots it on a flash-update, and rolls back to the other slot if that image is not confirmed. The ROM rejects an image whose picobin block it will not accept. The same ROM can require a signed firmware image once an OTP key is provisioned. This tree does not record that lock as programmed.
+## How BTGW Works
 
-The two slots hold the same image. The linker places it at `0x10000000` (`linker/pico_flash_region.ld`). The boot ROM points the QSPI XIP controller (QMI address translation) at whichever slot it picked, so that slot's bytes execute at `0x10000000`. Slot A is stored at `0x010000` and slot B at `0x0E8000`. Those are storage offsets. They are not the addresses the code runs at.
+BTGW is structured around a single **JSON-RPC + event bus** shared by every transport (HTTP/WebSocket `/ws`, BLE Nordic UART, USB Serial/UART, and mDNS LAN peer forwarding):
 
-An RP2040 build uses that chip's second-stage (`boot2`). Its XIP window is a straight map of the flash, with no translation: the byte at flash offset N executes at `0x10000000 + N`. An image linked for one slot has that slot's addresses in it, and the same bytes in the other slot would run at the wrong addresses. `CONFIG_OTA_RP2040` (on `picow_defconfig` only) builds a second-stage selector and two static images, slot 0 at `0x10008000` and slot 1 at `0x10098000`. `tools/build_rp2040_ota.sh` builds both and packs the provision UF2. The other Pico W defconfigs stay a single image linked at `0x10000000`, with the CYW43439 blob embedded. This is not the RP2350 boot ROM and not the ESP32-C5 IDF swap. The 2 MB map is in [docs/flash-layout.md](docs/flash-layout.md).
-
-The confirm step is in [OTA.md](OTA.md). The 4 MB map is in [docs/flash-layout.md](docs/flash-layout.md).
-
-### Layer 1 — Firmware
-
-Code linked into the image. Kconfig turns pieces on and off at build time, and a file under `configs/` is one image. `configs/pico2w_sd_defconfig` is the Pico 2 W image with the SD card.
-
-This layer owns:
-
-- the main loop, the heap, and DMA
-- Wi-Fi, mDNS, and Ethernet (the W5500 is opt-in; the SD image turns it on)
-- Bluetooth Low Energy as an ATT/GATT central
-- the HTTP server and the websocket router that carries the ops API
-- internal LittleFS, and an SD card formatted FAT32 or exFAT
-- generic crypto (mbed TLS, and the codec the device protocols share)
-- over-the-air update through MCUmgr SMP, writing the inactive slot
-
-`BT_CLASSIC` is a Kconfig option so the seam stays visible. It defaults off. Classic is not implemented.
-
-SMP is a UDP socket on port **1337**, the MCUmgr UDP port. USB-NCM, Wi-Fi, and WireGuard are three IP paths to that same socket. The groups are `os`, `image`, `stat`, and `fs`. `smpmgr --ip`, `mcumgr --conntype udp`, and mcumgr-client all speak it.
-
-UART is not an SMP transport. USB serial is not one either: `pico_enable_stdio_uart` and `pico_enable_stdio_usb` are off, and logs go out over SWD RTT. `smpmgr --port` names a serial device on the PC. It does not select UDP 1337, and this firmware does not accept SMP on a serial port.
-
-### Layer 2 — PEX modules
-
-Native freestanding C for a device protocol: Anker, Pinecil, a switch, a sensor, another device. A module calls the firmware only through the host API (`pex/host_api.json`, `pex/sdk/include/pex.h`). It does not call the pico-sdk.
-
-A module usually executes in place from the PEX flash partition. A smaller binary can run from the RAM pool instead. That pool is 64 KB on the `pico2w` and `pico2w_sd` images (the Lua arena on those images is 100 KB), so a module the size of the signed Anker app stays in flash. The format is [docs/pex-format.md](docs/pex-format.md).
-
-Stop ends the module's tasks and leaves the code loaded, including any ops it registered. Unload runs deinit and drops those ops. The file in `pex/` and an installed copy in the partition stay until uninstall. The editor's Stop button does both. Lua's `pex.stop` only stops, so a script can pause a module and start it again.
-
-Development images load unsigned PEX modules. `CONFIG_PEX_ALLOW_UNSIGNED` defaults on, including when OTA is on. A signed module still verifies with the OTA key (`pexlink sign`). A release image turns the flag off.
-
-### Layer 3 — Lua VM (optional)
-
-Lua 5.4.8, vendored in `third_party/lua`. The VM compiles a script to bytecode and runs that. `CONFIG_LUA_ENABLE` leaves the VM out of a build. With `CONFIG_PEX_LUA` (the default when Lua and PEX are both on), Lua can load and start PEX modules, and `require` finds a `<name>.<arch>.pex` before a Lua source.
-
-This is the place for high-level logic that changes often and keeps running with no client attached: a reaction to a GPIO input, a timer, a decision on a message from an outside node. Crypto, frames, and the device wire protocols stay in the firmware and in PEX modules. `lua/pinecil.lua` is a launcher. The scanner starts the Pinecil module from `pex/pinecil.m33.pex`. The Anker module starts from `pex.load` and `pex.start` with no Lua file.
-
-A manual unload of a module Lua is holding calls the global `pex.on_unload(name)` while the module is still callable, drops Lua's reference, then unloads. A later call raises `PEX module '<name>' was unloaded`. The log lines are in [docs/Development.md](docs/Development.md#unload-while-lua-holds-a-pex-module).
-
-### Layer 4 — External session
-
-The HTTP server and the websocket router are Layer 1. A browser, or any other client, is a session on that server. While the session is connected it can read and write configuration and drive the firmware, a PEX module, and Lua. When it disconnects, that live control stops.
-
-The session can leave the board able to run on its own: an OTA image, a PEX module in the partition, or a Lua script. After that, Layers 1–3 keep going with no client.
-
-The pages live in `web/`. Uploading them changes the UI on the board. It does not update the firmware.
-
-## Addresses
-
-| What | Where |
-|---|---|
-| HTTP, including the pages | TCP port 80 |
-| Ops websocket | `ws://<addr>/ws` on that same port |
-| One-shot ops | `POST /api/op` on port 80 |
-| SMP (`smpmgr`) | UDP port 1337 on the same IP |
-| USB-NCM | `192.168.8.1` |
-| Wi-Fi | the address DHCP gave the board |
-| WireGuard | the tunnel address. The bench uses `10.255.255.23` |
-| mDNS | `<CONFIG_NET_HOSTNAME>.local`. The SD image is `bluetooth-rp2-webapp.local` |
-
-## Building
-
-The commands are the short form. Signing, the confirm step, and what each artifact is allowed to do are in [docs/Development.md](docs/Development.md).
-
-### Firmware
-
-```sh
-export PICO_SDK_PATH=$HOME/.pico-sdk/sdk/2.3.0
-export PICO_TOOLCHAIN_PATH=$HOME/.pico-sdk/toolchain/15_2_Rel1
-cmake -S . -B build-ota-sd -G Ninja -DAPP_DEFCONFIG=configs/pico2w_sd_defconfig
-cmake --build build-ota-sd -j
-python3 tools/ota_release.py build-ota-sd/btgw.bin
+```text
+Browser Webapp / CLI / Script
+   │  JSON-RPC ops + live events  (WebSocket /ws, BLE NUS, USB Serial, or WireGuard)
+   ▼
+BTGW Firmware Core (Wi-Fi / BLE / USB Host / Ethernet / WireGuard / LittleFS / SD / OTA)
+   ├── Built-in ops: sys.*, fs.*, wifi.*, wg.*, bt.*, ota.*, pex.*, ui.*
+   ├── mDNS Peer Forwarder ──► forwards ops & assets to other BTGW boards on the LAN
+   ├── Lua 5.4 VM (optional) ──► autonomous scripts & PEX orchestration
+   └── PEX Runtime ──► native loadable C modules (.pex)
+         ├── register custom RPC ops   (e.g. anker.*, usb_meter.*, swd.*)
+         ├── emit async live events    (telemetry, PD packets, scan results)
+         └── register on-demand Web UIs (js/pexui/<name>/index.js.gz)
 ```
 
-`ota_release.py` writes `build-ota-sd/btgw-<version>.smp.bin`: the image followed by a 64-byte ECDSA P-256 signature. The version minor is the git commit count unless `-DBTGW_VERSION_MINOR` is set. Apply the file with `smpmgr --ip <addr>` over UDP 1337. A try-before-you-buy image stays unconfirmed until `image state-write --confirm`. The sequence is in [OTA.md](OTA.md).
+- **Backend PEX over WebSocket**: When a PEX module loads, it plugs its own ops and event topics directly into the firmware's WebSocket router and announces any browser windows via `ui.list`. Connected webapps (or CLI tools) invoke module ops and receive streamed events over the same `/ws` socket — locally or transparently proxied to another BTGW board on the LAN — without reflashing the base firmware.
+- **Headless operation**: Browser sessions are optional. Once configured, BTGW's networking, WireGuard tunnel, PEX drivers, SD logging, and Lua automations continue running autonomously with no client attached.
 
-The first image a blank board boots normally is built with `-DBTGW_TBYB=OFF` and written by `tools/provision.sh` or `tools/make_provision_uf2.sh`. Release images leave `BTGW_TBYB` at its default, ON.
+---
 
-The signing key stays outside this repository (`~/.config/btgw/ota-signing.pem`, or `$BTGW_OTA_KEY`). Development images, including `configs/pico2w_sd_defconfig`, load unsigned PEX modules. The editor Build button writes an unsigned `.pex` and cannot sign it. That file loads on these images. Turn `CONFIG_PEX_ALLOW_UNSIGNED` off for a release image that should refuse it. The host sign command is in [docs/Development.md](docs/Development.md).
+## Supported Boards & RF Options
 
-### Web assets
+BTGW targets **standard off-the-shelf boards** across multiple MCU families and RF radios — including Raspberry Pi's own CYW43439 boards, Seeed XIAO ESP32 boards, and **Adafruit Fruit Jam** (whose on-board ESP32-C6 RF co-processor runs custom SPI firmware in [`esp32c6_coproc/`](esp32c6_coproc/), flashable directly from the RP2350 host via the [`esp_flasher`](pex/modules/esp_flasher/) PEX module).
 
-```sh
-python3 tools/make_release.py
-python3 tools/upload_fw_assets.py --base http://<addr>
-```
+### Tested Boards
 
-`make_release.py` copies `web/` into `web-dist/` and gzips each file (`mtime=0`, level 9). The uploader PUTs only the `.gz` files to LittleFS over `PUT /api/fs/<path>`. The HTTP server prefers `<name>.gz`. No firmware reflash. Reload the page after the upload. Pass the board's address: the script's default base is `http://192.168.8.1`. `--sync` also deletes `.gz` files on the device that are not in `web-dist/`.
+| Platform | Off-the-Shelf Board | Target / Config | RF & Networking | Highlights |
+|---|---|---|---|---|
+| **RP2350B + ESP32-C6** | **Adafruit Fruit Jam** | `BOARD_FRUIT_JAM` (`fruit_jam_defconfig`) | On-board **ESP32-C6** SPI co-processor ([`esp32c6_coproc/`](esp32c6_coproc/) — Wi-Fi 6 + BLE 5.3, flashed via [`esp_flasher`](pex/modules/esp_flasher/) PEX), WireGuard, USB-NCM | 16 MB flash, 8 MB PSRAM, 4-bit SDIO MicroSD, Dual-Role PIO-USB Host hub |
+| **RP2350A** | **Raspberry Pi Pico 2 W** | `BOARD_PICO2_W` (`pico2w*_defconfig`) | On-board **CYW43439** (2.4 GHz Wi-Fi + BLE, optional Classic SPP/NAP), WireGuard, USB-NCM, optional W5500 Ethernet | 4 MB flash, 520 KB SRAM, optional SDIO/SPI MicroSD |
+| **RP2350B** | **Waveshare RP2350B-Plus-W** | `BOARD_WAVESHARE_RP2350B_PLUS_W` | **Raspberry Pi RM2 (CYW43439)** (2.4 GHz Wi-Fi + BLE), WireGuard | 48 GPIOs, 520 KB SRAM |
+| **RP2350A** | **Raspberry Pi Pico 2** | `BOARD_PICO2` (`pico2_defconfig`) | No radio — USB-NCM, W5500 SPI Ethernet, USB Serial / UART | 4 MB flash, 520 KB SRAM |
+| **RP2040** | **Raspberry Pi Pico W** | `BOARD_PICO_W` (`picow*_defconfig`) | On-board **CYW43439** (2.4 GHz Wi-Fi + BLE), optional W5500 Ethernet | 2 MB flash, 264 KB SRAM (compact PEX + BLE, optional dual-slot OTA) |
+| **RP2040** | **Adafruit Feather RP2040 USB Host** | `BOARD_FEATHER_RP2040_USBH` | Optional external **CYW43439** (custom SPI GPIOs) | 8 MB flash, 264 KB SRAM, PIO-USB Host |
+| **ESP32-C5** | **Seeed XIAO ESP32-C5** | `esp32c5/` (`xiao-c5`) | **Dual-band 2.4/5 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), WireGuard | 8 MB flash, 8 MB PSRAM, optional W5500 / MAX3421E USB Host / SPI SD |
+| **ESP32-C5** | **Waveshare ESP32-C5-MINI** | `esp32c5/` (`waveshare-c5-mini`) | **Dual-band 2.4/5 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), W5500 Ethernet, WireGuard | 4 MB flash (no PSRAM) |
+| **ESP32-C6** | **Seeed XIAO ESP32-C6** | `esp32c5/` (`xiao-c6`) | **2.4 GHz Wi-Fi 6** + **BLE 5.3** (NimBLE), GPIO antenna switch (on-board / U.FL), WireGuard | 4 MB flash (no PSRAM) |
 
-### PEX module
+All boards expose the same JSON-RPC API over **HTTP/WebSocket** (`:80`, `/ws`), **BLE Peripheral** (Nordic UART Service + MCUmgr SMP), **USB Serial / UART**, and **mDNS peer forwarding** — allowing one browser session to inspect and control every BTGW board on the LAN.
 
-The drivers in this tree, built on the host. The `.pex` this produces is unsigned:
+---
 
-```sh
-cmake -S pex/modules/drivers -B /tmp/pex-drivers -G Ninja
-cmake --build /tmp/pex-drivers
-python3 pex/tools/pexlink.py sign \
-  /tmp/pex-drivers/pex-drivers/anker.m33.pex -o /tmp/anker.m33.pex
-```
+## PEX Modules
 
-The signing key is `~/.config/btgw/ota-signing.pem`, or `$BTGW_OTA_KEY`. A firmware build with `CONFIG_PEX` also drops unsigned copies in `<build>/pex-drivers/`. A new module is a `pex_add_module()` call, described at the top of [pex/sdk/cmake/pex.cmake](pex/sdk/cmake/pex.cmake).
+**PEX** (*Portable Executable Extension*) modules are freestanding, relocatable native C binaries (`.m33.pex`, `.m0p.pex`, `.c5.pex`, `.c6.pex`) stored in LittleFS (`pex/`) and installed, loaded, started, or stopped at runtime **without reflashing BTGW**.
 
-The editor can compile a `Pexfile` on the SD card with the `pexcc` toolchain stored on the card. That output is unsigned. An OTA image refuses it until `pexlink sign` has been run. `pexcc` emits Cortex-M33 only. An `m0p` module is built with the host cmake and `TARGETS m0p`.
+- **Stable Host ABI**: Modules call firmware services exclusively through the versioned Host API ([pex/sdk/include/pex.h](pex/sdk/include/pex.h)) — BLE central/peripheral, USB Host, GPIO/I2C/SPI/UART/PIO, LittleFS/SD, JSON, crypto/codecs, timers, and the WebSocket op/event bus.
+- **Flash XIP or RAM/PSRAM Execution**: Modules run in place from the PEX flash partition on RP2350 or from RAM/PSRAM pools, with optional ECDSA P-256 signature verification.
+- **Dynamic Web UIs**: Any PEX module can register its own lightweight, gzipped browser window (`js/pexui/<name>/index.js.gz`) that loads on demand over WS, HTTP, Serial, BLE, or mDNS peers.
 
-The signed file is uploaded to LittleFS as `pex/<name>.<arch>.pex`, then `pex.install`, `pex.load`, and `pex.start`. On a Pico W that name is `pex/<name>.m0p.pex`. The HTTP images install it from the editor. `picow_nohttp_defconfig` has no HTTP server, so it has no browser install. Stop is `pex.stop` then `pex.unload`. Uninstall removes the partition copy. The file in `pex/` stays until it is deleted.
+### Included PEX Modules
 
-### Lua script or module
+| Module | Path | Description |
+|---|---|---|
+| **Anker** | `pex/modules/drivers/` | BLE driver for Anker SOLIX / Prime power stations & chargers (telemetry, controls, local & cloud key pairing, per-model UIs) |
+| **USB Meter** (`usb_meter`, `km003c`, `km001`) | `pex/modules/drivers/usb_meter/` | USB Host power meter coordinator + POWER-Z KM003C & KM001 drivers (live readout, USB-PD sniffer & summary, protocol triggers, SD logging, on-demand LOD graphing, DFU flasher) |
+| **Pinecil** | `pex/modules/drivers/` | Pinecil V2 BLE soldering iron telemetry & temperature control |
+| **WS2812** | `pex/modules/drivers/` | PIO-driven WS2812B LED strip controller (`m33`) |
+| **SWD** | `pex/modules/swd/` | SWD programmer/debugger (EFR32, RP2040, RP2350, SAMD21) with RTT console |
+| **ESP Flasher** | `pex/modules/esp_flasher/` | UART ROM flasher for attached ESP32 targets |
+| **RL78** | `pex/modules/rl78/` | Renesas RL78 TOOL0 flash programmer |
+| **MCU Commander** | `pex/modules/mcu_commander/` | Multi-target MCU control & programming helper |
+| **MCUmgr BLE** | `pex/modules/mcumgr_ble/` | BLE MCUmgr SMP client for updating remote BTGW/Zephyr boards over BLE |
+| **BLE & Sim Helpers** | `pex/modules/ble_*`, `anker_sim` | BLE central/peripheral utilities, GATT server demo, and Anker BLE simulator |
 
-There is no host compile step. The source is the file. The board compiles it to bytecode.
+---
 
-```sh
-curl -T lua/worker.lua http://<addr>/api/fs/lua/worker.lua
-curl -X POST http://<addr>/api/op \
-  -d '{"op":"script.start","params":{"name":"worker"}}'
-```
+## Remote Connectivity with WireGuard
 
-`script.start` accepts `name` or `script`. A file that other scripts `require`, under `lua/`, is compiled once and kept as `cache/<path>.luac`. Top-level `lua/*.lua` scripts are not cached. The editor's Run button sends the open buffer as a RAM draft and does not write the file. Save writes it. The source order at run time is the RAM draft, then `staged/<name>.lua`, then `lua/<name>.lua`.
+BTGW includes an embedded **lwIP WireGuard** VPN tunnel (`CONFIG_NET_WIREGUARD` on RP2, `CONFIG_BTGW_WIREGUARD` on ESP32) for encrypted remote access without opening firewall ports:
 
-## Reading next
+- Configure keys, endpoint, allowed IPs, and tunnel address in the webapp (**Settings → WireGuard**) or via `sys.secret_put` (persisted in `cfg/wireguard.json` on LittleFS).
+- Control and monitor the tunnel live via `wg.status`, `wg.up`, and `wg.down`.
+- The tunnel never steals the default route, so local Wi-Fi, Ethernet, USB-NCM, and BLE remain accessible if the VPN endpoint is unreachable.
+- Carries full WebSocket/HTTP webapp traffic, LAN peer proxying, and MCUmgr UDP SMP OTA (port `1337`).
 
-- [docs/Feature-Roadmap.md](docs/Feature-Roadmap.md) — what changes a layer, in priority order
-- [docs/Capabilities.md](docs/Capabilities.md) — which features each chip runs
-- [docs/Hardware-Testing.md](docs/Hardware-Testing.md) — checks that wait on a device on the bench
-- [docs/Development.md](docs/Development.md) — the build, the upload, the Lua unload contract, and how a feature branch reaches `dev`
-- [OTA.md](OTA.md) — slots, try-before-you-buy, confirm
-- [docs/flash-layout.md](docs/flash-layout.md) — the flash map and the LittleFS migration
-- [docs/memory-optimizations.md](docs/memory-optimizations.md) — measured flash and SRAM, and why the SD Classic image leaves HTTPS off
-- [docs/pex-format.md](docs/pex-format.md) — the module format and the runtime
-- [docs/network.md](docs/network.md), [docs/sd.md](docs/sd.md), [docs/lua-net-fs.md](docs/lua-net-fs.md)
+---
+
+## Lua Scripting
+
+When built with `CONFIG_LUA_ENABLE`, BTGW embeds **Lua 5.4.8** for autonomous on-board automation that continues running after every browser disconnects:
+
+- **Use cases**: GPIO/button triggers, periodic timers, HTTP client webhooks, custom telemetry rules, and coordinating PEX modules (`CONFIG_PEX_LUA` lets Lua `require` and drive `.pex` modules directly).
+- **Zero host toolchain**: Edit scripts directly in the webapp **Editor** (test immediately in RAM with **Run**, or **Save** to `lua/<name>.lua`) or upload via `PUT /api/fs/lua/<name>.lua` and launch with `script.start`.
+- **Bytecode caching**: Imported Lua modules under `lua/` are compiled on-board and cached in `cache/<path>.luac`.
+
+---
+
+## Key Kconfig Options
+
+RP2 boards configure options via `Kconfig` + `configs/*_defconfig`; ESP32-C5/C6 boards configure options via `esp32c5/main/Kconfig.projbuild` + `esp32c5/boards/<board>/sdkconfig.defaults`. See [BUILD.md](BUILD.md) for details.
+
+### Board & Radio
+- `BOARD_PICO2_W`, `BOARD_FRUIT_JAM`, `BOARD_WAVESHARE_RP2350B_PLUS_W`, `BOARD_PICO2`, `BOARD_PICO_W`, `BOARD_FEATHER_RP2040_USBH` — RP2 board target selection
+- `RADIO_CYW43` / `RADIO_CYW43_CUSTOM_PINS` — On-board or externally wired CYW43439 Wi-Fi + BT
+- `RADIO_ESP_C6` — ESP32-C6 SPI RF co-processor (Wi-Fi 6 + BLE 5.3, default on Fruit Jam)
+- `C5_RADIO_WIFI` / `BTGW_BOARD_RF_SWITCH` — ESP32-C5/C6 Wi-Fi mode and GPIO antenna switch (e.g. XIAO C6)
+
+### Networking, WireGuard & Transports
+- `NET_WIFI` (`NET_WIFI_STA`, `NET_WIFI_AP`) — Wi-Fi station and SoftAP
+- `NET_WIREGUARD` / `BTGW_WIREGUARD` — Built-in WireGuard VPN tunnel
+- `NET_ETH_W5500` (`ETH_W5500_*`) — External W5500 SPI Ethernet
+- `NET_USB_NCM`, `SERIAL_USB_CDC`, `SERIAL_UART` / `BTGW_SERIAL_UART` — USB-NCM IP link and Serial JSON-RPC/SMP transports
+- `NET_HTTP_SERVER`, `NET_HTTP_CLIENT`, `NET_HTTP_TLS`, `NET_MDNS`, `NET_SNTP` — Web server/WebSocket, outbound HTTP(S), mDNS discovery, SNTP clock
+- `NET_UPLINK`, `NET_GW_LAN`, `NET_NAT`, `NET_FORWARD` — Multi-uplink failover and LAN routing
+
+### Bluetooth
+- `BT_LE` / `C5_BLE` — BLE Central & Peripheral (BTstack on RP2, NimBLE on ESP32)
+- `BT_PERIPHERAL`, `BT_PERIPHERAL_SMP` / `BTGW_BLE_GATT_SMP` — Composable GATT server, BLE NUS `/ws`, and MCUmgr SMP over BLE
+- `BT_CLASSIC`, `BT_CLASSIC_NAP` — Optional Bluetooth Classic / NAP (RP2)
+
+### PEX Modules & Lua
+- `PEX`, `PEX_XIP`, `PEX_POOL_KB` / `BTGW_PEX_POOL_KB`, `BTGW_PEX_POOL_IN_PSRAM` — PEX runtime, flash XIP, and RAM/PSRAM execution pool
+- `PEX_ALLOW_UNSIGNED` — Permit unsigned `.pex` modules during development (disable for locked release images)
+- `PEX_LUA`, `LUA_ENABLE`, `LUA_HEAP_KB` — Embedded Lua 5.4 VM and Lua↔PEX bridge
+
+### Storage, USB Host, Hardware I/O & OTA
+- `SD` (`SD_BUS_SDIO` / `SD_BUS_SPI`), `SD_CRASHLOG` / `BTGW_SD_SPI` — FAT32/exFAT MicroSD storage & crash logs
+- `USBH` (`USBH_BACKEND_NATIVE` / `USBH_BACKEND_PIO` / `USBH_BACKEND_MAX3421`), `PEX_USB` / `BTGW_USBH_MAX3421`, `BTGW_PEX_USB` — USB Host stack + PEX USB API (for USB power meters, etc.)
+- `PSRAM` / `BTGW_BUFS_IN_PSRAM` — External PSRAM for larger buffers, PEX pools, and high-throughput networking
+- `IO_GPIO`, `IO_ADC`, `IO_PWM`, `IO_I2C`, `IO_SPI`, `IO_UART`, `CAN` — Exposed hardware peripherals
+- `OTA`, `OTA_RP2040`, `OTA_TBYB_REVERT_S` — Dual-slot signed OTA with try-before-you-buy rollback protection
+
+---
+
+## Documentation
+
+- **[BUILD.md](BUILD.md)** — Building firmware (RP2 & ESP32), web asset packs, PEX modules, signing, and flashing
+- **[OTA.md](OTA.md)** — Dual-slot OTA, try-before-you-buy confirmation, and delta updates
+- **[docs/Capabilities.md](docs/Capabilities.md)** — Per-chip feature matrix
+- **[docs/pex-api-guide.md](docs/pex-api-guide.md)** & **[docs/pex-format.md](docs/pex-format.md)** — Writing PEX modules and binary format
+- **[docs/lua-net-fs.md](docs/lua-net-fs.md)** — Lua runtime, networking, and filesystem API
+- **[docs/network.md](docs/network.md)**, **[docs/sd.md](docs/sd.md)**, **[docs/serial-transport.md](docs/serial-transport.md)**, **[docs/Development.md](docs/Development.md)** — Architecture and subsystem guides
