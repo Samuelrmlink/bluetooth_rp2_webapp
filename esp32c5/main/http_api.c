@@ -277,13 +277,14 @@ typedef struct {
     fs_wr_t   *wr;
     char       cur_path[140];
     bool       io_err;
+    bool       allow_cfg;
 } esp_untar_ctx_t;
 
 static int esp_untar_begin_cb(void *vctx, const char *path, uint32_t size) {
     esp_untar_ctx_t *c = (esp_untar_ctx_t *)vctx;
     bool is_cfg = strcmp(path, "cfg") == 0 || strncmp(path, "cfg/", 4) == 0;
     bool is_staged = strcmp(path, "staged") == 0 || strncmp(path, "staged/", 7) == 0;
-    if (is_cfg || is_staged || strstr(path, "..")) {
+    if ((is_cfg && !c->allow_cfg) || is_staged || strstr(path, "..")) {
         fs_untar_set_err(&c->untar, "forbidden path");
         return -1;
     }
@@ -1842,7 +1843,8 @@ static void ble_evq_drop_first(bool count_drop) {
 static int ws_file_frame(const char *frame) {
     char op[48];
     if (!pex_json_str(frame, "op", op, sizeof op)) return 0;
-    return strcmp(op, "fs.read") == 0 || strcmp(op, "fs.write") == 0;
+    return strcmp(op, "fs.read") == 0 || strcmp(op, "fs.write") == 0 ||
+           strcmp(op, "fs.untar.chunk") == 0;
 }
 
 /* Caller holds evq_mu. */
@@ -2373,6 +2375,113 @@ static int op_fs_write(const char *frame, char *dst, size_t cap, const char **er
     pex_esp_ui_notify_path(path, "write");
     snprintf(dst, cap, "{\"path\":\"%s\",\"offset\":%lu,\"size\":%lu,\"n\":%u}",
              path, (unsigned long)offset, (unsigned long)sz, (unsigned)wr);
+    return 0;
+}
+
+/* Streaming JSON-RPC tar extraction (fs.untar.*) over WS / Serial / BLE NUS. */
+static esp_untar_ctx_t *s_esp_op_untar;
+
+static void esp_op_untar_drop(void) {
+    if (!s_esp_op_untar) return;
+    fs_untar_abort(&s_esp_op_untar->untar);
+    free(s_esp_op_untar);
+    s_esp_op_untar = NULL;
+}
+
+static int op_fs_untar_begin(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    int force = 0, allow_cfg = 0;
+    pex_json_bool(frame, "params.force", &force);
+    pex_json_bool(frame, "params.allow_cfg", &allow_cfg);
+    if (s_esp_op_untar) {
+        if (!force) {
+            *code = "busy";
+            *err = "untar session already active";
+            return -1;
+        }
+        esp_op_untar_drop();
+    }
+    esp_untar_ctx_t *c = calloc(1, sizeof *c);
+    if (!c) {
+        *code = "io";
+        *err = "out of memory";
+        return -1;
+    }
+    c->allow_cfg = allow_cfg != 0;
+    fs_untar_init(&c->untar, esp_untar_begin_cb, esp_untar_write_cb, esp_untar_end_cb, c);
+    s_esp_op_untar = c;
+    snprintf(dst, cap, "{\"max_chunk\":%u,\"allow_cfg\":%s}",
+             (unsigned)WS_FILE_RAW, c->allow_cfg ? "true" : "false");
+    return 0;
+}
+
+static int op_fs_untar_chunk(const char *frame, char *dst, size_t cap, const char **err, const char **code) {
+    static char data[((WS_FILE_RAW + 2) / 3) * 4 + 1];
+    static uint8_t raw[WS_FILE_RAW];
+    if (!s_esp_op_untar) {
+        *code = "bad_request";
+        *err = "no active untar session";
+        return -1;
+    }
+    unsigned avail = tel_n > 0 ? 0u : WS_LINK_SND_BUF;
+    if (!ws_link_allow_bulk(WS_LINK_SND_BUF, avail, 256u)) {
+        *code = "busy";
+        *err = "telemetry has the link";
+        return -1;
+    }
+    if (!pex_json_str(frame, "params.data", data, sizeof data)) {
+        *code = "bad_request";
+        *err = "need \"data\"";
+        return -1;
+    }
+    int dec = ws_b64_decode(data, strlen(data), raw, sizeof raw);
+    if (dec < 0) {
+        *code = "bad_request";
+        *err = "bad base64 data";
+        return -1;
+    }
+    if (dec > 0 && fs_untar_feed(&s_esp_op_untar->untar, raw, (size_t)dec) < 0) {
+        static char emsg[64];
+        bool io_err = s_esp_op_untar->io_err;
+        snprintf(emsg, sizeof emsg, "%s",
+                 s_esp_op_untar->untar.err[0] ? s_esp_op_untar->untar.err : "tar error");
+        esp_op_untar_drop();
+        *code = io_err ? "io" : "bad_request";
+        *err = emsg;
+        return -1;
+    }
+    snprintf(dst, cap, "{\"fed\":%d,\"files\":%u,\"bytes\":%u}",
+             dec, (unsigned)s_esp_op_untar->untar.files_written,
+             (unsigned)s_esp_op_untar->untar.bytes_written);
+    return 0;
+}
+
+static int op_fs_untar_end(char *dst, size_t cap, const char **err, const char **code) {
+    if (!s_esp_op_untar) {
+        *code = "bad_request";
+        *err = "no active untar session";
+        return -1;
+    }
+    int rc = fs_untar_finish(&s_esp_op_untar->untar);
+    unsigned files = (unsigned)s_esp_op_untar->untar.files_written;
+    unsigned bytes = (unsigned)s_esp_op_untar->untar.bytes_written;
+    bool io_err = s_esp_op_untar->io_err;
+    static char emsg[64];
+    snprintf(emsg, sizeof emsg, "%s",
+             s_esp_op_untar->untar.err[0] ? s_esp_op_untar->untar.err : "truncated tar");
+    free(s_esp_op_untar);
+    s_esp_op_untar = NULL;
+    if (rc < 0) {
+        *code = io_err ? "io" : "bad_request";
+        *err = emsg;
+        return -1;
+    }
+    snprintf(dst, cap, "{\"done\":true,\"files\":%u,\"bytes\":%u}", files, bytes);
+    return 0;
+}
+
+static int op_fs_untar_abort(char *dst, size_t cap) {
+    esp_op_untar_drop();
+    snprintf(dst, cap, "{\"aborted\":true}");
     return 0;
 }
 
@@ -3009,6 +3118,10 @@ static int dispatch_op(const char *frame, char *dst, size_t cap,
     else if (!strcmp(op, "fs.rm")) rc = op_fs_rm(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "fs.mkdir")) rc = op_fs_mkdir(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "fs.rename")) rc = op_fs_rename(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.untar.begin")) rc = op_fs_untar_begin(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.untar.chunk")) rc = op_fs_untar_chunk(frame, result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.untar.end")) rc = op_fs_untar_end(result, rcap, &err, &code);
+    else if (!strcmp(op, "fs.untar.abort")) rc = op_fs_untar_abort(result, rcap);
     else if (!strcmp(op, "smp.call")) rc = op_smp_call(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "ota.status")) { img_mgmt_status_json(result, rcap); rc = 0; }
     else if ((rc = pex_bus_dispatch(op, frame, result, rcap, &err)) == PEX_BUS_NO_OP) {

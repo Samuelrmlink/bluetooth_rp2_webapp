@@ -1,0 +1,81 @@
+name: Deploy BTGW Web Installer & Hosted Web App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web_installer/**"
+      - "web/**"
+      - "tools/make_pack.mjs"
+      - ".github/workflows/deploy-installer.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      mirror_releases:
+        description: "Mirror latest GitHub release binaries into ./releases/ to avoid CORS blocks"
+        type: boolean
+        default: true
+      mirror_limit:
+        description: "Number of recent releases to mirror"
+        type: string
+        default: "2"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-btgw-installer"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web build dependencies (esbuild for make_pack)
+        run: npm ci --prefix web
+
+      - name: Run Web Installer unit tests
+        run: node --test web_installer/tests/*.test.js
+
+      - name: Build static site (Installer at / + Hosted PC Web App at /app/)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARGS="--out _site"
+          MIRROR="${{ github.event.inputs.mirror_releases }}"
+          if [ -z "$MIRROR" ] || [ "$MIRROR" = "true" ]; then
+            LIMIT="${{ github.event.inputs.mirror_limit }}"
+            LIMIT="${LIMIT:-2}"
+            ARGS="$ARGS --mirror-releases --repo ${{ github.repository }} --limit $LIMIT"
+          fi
+          node web_installer/build_site.mjs $ARGS
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

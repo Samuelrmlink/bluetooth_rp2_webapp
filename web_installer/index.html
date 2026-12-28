@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTGW Web Installer &amp; Provisioner</title>
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">BT</div>
+      <div>
+        <h1>BTGW Web Installer &amp; Provisioner</h1>
+        <div class="brand-sub">Bootloader Flash + Streaming TAR + Live Device Configuration</div>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="caps-group" id="caps-badges">
+        <span class="badge" id="cap-usb"><span class="dot"></span>WebUSB</span>
+        <span class="badge" id="cap-serial"><span class="dot"></span>WebSerial</span>
+        <span class="badge" id="cap-ble"><span class="dot"></span>WebBluetooth</span>
+      </div>
+      <a id="btn-open-hosted-top" class="btn btn-hosted btn-sm" href="./app/?transport=serial" target="_blank" rel="noopener">
+        Open Hosted BTGW Web App &#8599;
+      </a>
+      <button id="btn-theme" type="button" class="btn btn-ghost btn-sm" title="Toggle dark/light theme">Theme</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Step Pipeline Indicator -->
+    <section class="pipeline" aria-label="Provisioning steps">
+      <div class="pipe-step active" id="pipe-1">
+        <span class="pipe-num">1</span>
+        <div>
+          <div class="pipe-title">Board &amp; Release</div>
+          <div class="pipe-sub" id="pipe-1-sub">Select target</div>
+        </div>
+      </div>
+      <div class="pipe-step" id="pipe-2">
+        <span class="pipe-num">2</span>
+        <div>
+          <div class="pipe-title">Flash Bootloader</div>
+          <div class="pipe-sub" id="pipe-2-sub">WebUSB / WebSerial</div>
+        </div>
+      </div>
+      <div class="pipe-step" id="pipe-3">
+        <span class="pipe-num">3</span>
+        <div>
+          <div class="pipe-title">Deploy Web &amp; Config</div>
+          <div class="pipe-sub" id="pipe-3-sub">Streamable TAR</div>
+        </div>
+      </div>
+      <div class="pipe-step" id="pipe-4">
+        <span class="pipe-num">4</span>
+        <div>
+          <div class="pipe-title">Reboot &amp; Connect</div>
+          <div class="pipe-sub" id="pipe-4-sub">Ready to use</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Two-Column Workspace (Config always editable WHILE flashing!) -->
+    <div class="workspace">
+      <!-- LEFT COLUMN: Board, Release, Pipeline & Flash/Deploy Controls -->
+      <div class="col">
+        <section class="card">
+          <div class="card-head">
+            <h2>1. Select Board &amp; Release</h2>
+            <span class="badge accent" id="release-source-badge">Loading releases…</span>
+          </div>
+          <div class="card-body">
+            <div class="field-grid">
+              <div class="field full">
+                <label for="board-select">Target BTGW Board</label>
+                <select id="board-select"></select>
+              </div>
+              <div class="field grow">
+                <label for="release-select">Firmware Release</label>
+                <select id="release-select">
+                  <option value="">Loading GitHub Releases…</option>
+                </select>
+              </div>
+              <div class="field" style="justify-content: flex-end;">
+                <label>&nbsp;</label>
+                <div class="row">
+                  <button id="btn-refresh-releases" type="button" class="btn btn-sm">Refresh</button>
+                  <button id="btn-toggle-mirror" type="button" class="btn btn-ghost btn-sm">Mirror / URL</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="mirror-panel" class="callout hidden">
+              <div class="field-grid">
+                <div class="field">
+                  <label for="custom-manifest-url">Custom Manifest JSON URL</label>
+                  <input id="custom-manifest-url" type="url" placeholder="https://example.com/releases.json">
+                </div>
+                <div class="field">
+                  <label for="cors-proxy-prefix">CORS Asset Prefix (optional)</label>
+                  <input id="cors-proxy-prefix" type="url" placeholder="https://cors.example.com/?url=">
+                </div>
+              </div>
+              <div class="row" style="margin-top:8px;">
+                <button id="btn-apply-mirror" type="button" class="btn btn-sm">Load Manifest</button>
+                <span class="muted">GitHub Pages deploys mirror assets under <code>./releases/</code> to avoid CORS blocks.</span>
+              </div>
+            </div>
+
+            <div class="spec-grid" id="board-specs">
+              <div>
+                <div class="spec-k">MCU / Flasher</div>
+                <div class="spec-v" id="spec-mcu">—</div>
+              </div>
+              <div>
+                <div class="spec-k">Radio</div>
+                <div class="spec-v" id="spec-radio">—</div>
+              </div>
+              <div>
+                <div class="spec-k">Flash / Web UI</div>
+                <div class="spec-v" id="spec-flash">—</div>
+              </div>
+            </div>
+
+            <div class="callout info" id="board-boot-hint">
+              Select a board to see bootloader entry instructions.
+            </div>
+
+            <!-- Matched Release Assets & Local Dropzone -->
+            <div>
+              <div class="row-between" style="margin-bottom:6px;">
+                <strong style="font-size:12.5px;">Selected Images &amp; Archives</strong>
+                <label class="row small muted" style="cursor:pointer;">
+                  <input type="checkbox" id="chk-pex-tar"> Include PEX Drivers Tar
+                </label>
+              </div>
+              <div class="asset-list" id="asset-summary"></div>
+            </div>
+
+            <div class="dropzone" id="dropzone" tabindex="0">
+              <div style="font-weight:600; font-size:13px;">Drop local <code>.uf2</code>, <code>.bin</code>, <code>.tar</code>, or <code>.tar.gz</code> files here — or click to pick</div>
+              <div class="muted small" style="margin-top:3px;">Overrides release firmware or adds extra custom tar archives to deploy</div>
+              <input id="file-picker" type="file" multiple accept=".uf2,.bin,.tar,.gz,.tgz" class="hidden">
+            </div>
+
+            <div id="custom-tars-list" class="asset-list hidden"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>2. Provisioning Sequence &amp; Transport</h2>
+            <span class="badge" id="phase-badge">Idle</span>
+          </div>
+          <div class="card-body">
+            <!-- Automation Sequence Tickboxes -->
+            <div class="check-list">
+              <label class="check-item">
+                <input type="checkbox" id="chk-step-flash" checked>
+                <span>
+                  <span class="check-title">Flash firmware image</span>
+                  <span class="check-desc" id="desc-step-flash">Flash initial firmware from bootloader mode over WebUSB / WebSerial</span>
+                </span>
+              </label>
+              <label class="check-item">
+                <input type="checkbox" id="chk-step-webtar" checked>
+                <span>
+                  <span class="check-title">Install default web UI tar after flashing</span>
+                  <span class="check-desc">Uncheck for low-flash boards or fast setup — you can always control your board using the <strong>Hosted BTGW Web App</strong> one click away!</span>
+                </span>
+              </label>
+              <label class="check-item">
+                <input type="checkbox" id="chk-step-cfgtar" checked>
+                <span>
+                  <span class="check-title">Deploy device configuration tar (Hostname / Wi-Fi / WireGuard)</span>
+                  <span class="check-desc">Packs live edits from the Configuration panel into <code>cfg/*.json</code> right before upload</span>
+                </span>
+              </label>
+              <label class="check-item">
+                <input type="checkbox" id="chk-auto-reboot" checked>
+                <span>
+                  <span class="check-title">Automatically reboot after each step completes</span>
+                  <span class="check-desc">Reboots out of bootloader after flash and sends <code>sys.reboot</code> after deployment. Uncheck to pause between phases.</span>
+                </span>
+              </label>
+            </div>
+
+            <!-- Bootloader Flash Method Options -->
+            <div class="field-grid" id="rp2-flash-opts">
+              <div class="field">
+                <label for="rp2-method">RP2 Bootloader Flash Method</label>
+                <select id="rp2-method">
+                  <option value="picoboot">WebUSB PICOBOOT (Recommended)</option>
+                  <option value="drive">Mass-Storage Drive (RPI-RP2 / RP2350)</option>
+                  <option value="download">Download .uf2 (Manual Drag &amp; Drop)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>&nbsp;</label>
+                <button id="btn-download-fw" type="button" class="btn btn-sm">Download Firmware File</button>
+              </div>
+            </div>
+
+            <div class="field-grid hidden" id="esp-flash-opts">
+              <div class="field">
+                <label for="esp-baud">ESP32 ROM Flash Baud</label>
+                <select id="esp-baud">
+                  <option value="460800" selected>460800 baud (Fast)</option>
+                  <option value="921600">921600 baud (Max)</option>
+                  <option value="115200">115200 baud (Safe)</option>
+                </select>
+              </div>
+              <div class="field" style="justify-content:center;">
+                <label>&nbsp;</label>
+                <div class="row small">
+                  <label class="row" style="cursor:pointer;"><input type="checkbox" id="chk-esp-deflate" checked> Deflate</label>
+                  <label class="row" style="cursor:pointer;"><input type="checkbox" id="chk-esp-md5" checked> Verify MD5</label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Post-Flash TAR Transport Selector -->
+            <div>
+              <label style="font-size:12px; font-weight:600; color:var(--text-muted); display:block; margin-bottom:6px;">
+                TAR Deployment Transport (Step 3)
+              </label>
+              <div class="seg-tabs" role="tablist">
+                <button type="button" class="seg-tab active" data-transport="serial" role="tab" aria-selected="true">USB Serial</button>
+                <button type="button" class="seg-tab" data-transport="ble" role="tab" aria-selected="false">Bluetooth LE (NUS)</button>
+                <button type="button" class="seg-tab" data-transport="http" role="tab" aria-selected="false">USB-NCM / LAN</button>
+              </div>
+            </div>
+
+            <div id="transport-serial-opts" class="row">
+              <div class="field" style="width:180px;">
+                <label for="serial-baud">BTGW Serial Baud</label>
+                <select id="serial-baud">
+                  <option value="115200" selected>115200 (Default)</option>
+                  <option value="460800">460800</option>
+                  <option value="921600">921600</option>
+                </select>
+              </div>
+              <div class="muted grow">Streams via native <code>fs.untar.*</code> or auto-falls back to paced <code>fs.write</code> on older firmware.</div>
+            </div>
+
+            <div id="transport-ble-opts" class="callout hidden">
+              Connects to BTGW over Nordic UART Service (<code>6e400001-...</code>). Automatically negotiates MTU chunking and supports both native <code>fs.untar.*</code> and <code>fs.write</code> fallback.
+            </div>
+
+            <div id="transport-http-opts" class="hidden">
+              <div class="field-grid">
+                <div class="field full">
+                  <label for="http-host">Device Hostname or IP Address</label>
+                  <div class="row">
+                    <input id="http-host" type="text" class="grow" value="192.168.8.1" placeholder="192.168.8.1 or btgw-lab.local" spellcheck="false">
+                    <button type="button" class="pill-btn" data-host-preset="192.168.8.1">192.168.8.1 (USB-NCM)</button>
+                    <button type="button" class="pill-btn" data-host-preset="192.168.7.1">192.168.7.1</button>
+                    <button type="button" class="pill-btn" data-host-preset="192.168.4.1">192.168.4.1 (AP)</button>
+                  </div>
+                </div>
+              </div>
+              <div id="https-mixed-warn" class="callout warn hidden" style="margin-top:8px;">
+                This page is loaded over HTTPS; browsers block direct <code>http://</code> LAN requests. Use <strong>USB Serial</strong> or <strong>Bluetooth LE</strong> from HTTPS, or run the installer locally over HTTP for direct LAN/USB-NCM deployment.
+              </div>
+            </div>
+
+            <!-- Action Controls -->
+            <div class="row">
+              <button id="btn-start" type="button" class="btn btn-primary">Start Provisioning</button>
+              <button id="btn-continue" type="button" class="btn btn-warn hidden">Continue / Reboot Now</button>
+              <button id="btn-flash-only" type="button" class="btn btn-sm">Flash Only</button>
+              <button id="btn-deploy-only" type="button" class="btn btn-sm">Deploy Tars Only</button>
+              <button id="btn-reboot-only" type="button" class="btn btn-ghost btn-sm">Reboot Device</button>
+            </div>
+
+            <!-- Live Transfer Telemetry -->
+            <div class="telemetry">
+              <div class="row-between">
+                <strong id="tele-status" style="font-size:12.5px;">Ready — configure board &amp; settings, then click Start Provisioning</strong>
+                <span class="mono small" id="tele-pct">0%</span>
+              </div>
+              <div class="prog-track">
+                <div class="prog-fill" id="tele-bar"></div>
+              </div>
+              <div class="tele-meta">
+                <span id="tele-bytes">0 KB / 0 KB</span>
+                <span id="tele-speed">— KB/s</span>
+                <span id="tele-eta">ETA —</span>
+                <span id="tele-detail">Idle</span>
+              </div>
+            </div>
+
+            <!-- Completion / Hosted App Callout -->
+            <div id="complete-banner" class="callout ok hidden">
+              <div class="row-between">
+                <div>
+                  <strong id="complete-title">Provisioning Complete!</strong>
+                  <div class="small" id="complete-desc">Your BTGW board is flashed and configured. Control it directly from the Hosted BTGW Web App even without on-board web assets.</div>
+                </div>
+                <a id="btn-open-hosted-done" class="btn btn-hosted btn-sm" href="./app/?transport=serial" target="_blank" rel="noopener">
+                  Open Hosted BTGW Web App &#8599;
+                </a>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: Concurrent Device Configuration (Always Usable WHILE Flashing!) -->
+      <div class="col">
+        <section class="card">
+          <div class="card-head">
+            <h2>3. Device Configuration</h2>
+            <span class="badge ok"><span class="dot"></span>Editable while flashing</span>
+          </div>
+
+          <div class="cfg-tabs" role="tablist">
+            <button type="button" class="cfg-tab active" data-cfg-tab="hostname">
+              <span class="cfg-dot" id="dot-hostname"></span>Hostname
+            </button>
+            <button type="button" class="cfg-tab" data-cfg-tab="wifi">
+              <span class="cfg-dot" id="dot-wifi"></span>Wi-Fi
+            </button>
+            <button type="button" class="cfg-tab" data-cfg-tab="wireguard">
+              <span class="cfg-dot" id="dot-wireguard"></span>WireGuard
+            </button>
+            <button type="button" class="cfg-tab" data-cfg-tab="preview">
+              JSON &amp; Tar Preview
+            </button>
+          </div>
+
+          <div class="card-body">
+            <!-- Hostname Panel -->
+            <div class="cfg-panel active" id="cfg-panel-hostname">
+              <label class="row" style="cursor:pointer;">
+                <input type="checkbox" id="cfg-hn-enable">
+                <strong>Include <code>cfg/hostname.json</code></strong>
+              </label>
+              <div class="field">
+                <label for="cfg-hostname">mDNS Hostname (DNS label)</label>
+                <input id="cfg-hostname" type="text" placeholder="btgw-lab" maxlength="63" spellcheck="false" autocomplete="off">
+              </div>
+              <div class="callout" id="cfg-hn-status">
+                Leave empty or unchecked to keep the board's built-in serial hostname.
+              </div>
+            </div>
+
+            <!-- Wi-Fi Panel -->
+            <div class="cfg-panel" id="cfg-panel-wifi">
+              <label class="row" style="cursor:pointer;">
+                <input type="checkbox" id="cfg-wifi-enable">
+                <strong>Include <code>cfg/wifi.json</code></strong>
+              </label>
+
+              <div class="field-grid">
+                <div class="field">
+                  <label for="cfg-wifi-mode">Wi-Fi Mode</label>
+                  <select id="cfg-wifi-mode">
+                    <option value="auto" selected>auto (Join known, else SoftAP)</option>
+                    <option value="sta">sta (Station only)</option>
+                    <option value="ap">ap (Hotspot only)</option>
+                    <option value="both">both (Station + Hotspot)</option>
+                    <option value="off">off (Radio off)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfg-wifi-coex">BLE Coexistence (RP2 CYW43)</label>
+                  <select id="cfg-wifi-coex">
+                    <option value="window" selected>window (Pause BLE during join)</option>
+                    <option value="live">live (Keep BLE links up)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfg-ap-ssid">Fallback SoftAP SSID</label>
+                  <input id="cfg-ap-ssid" type="text" value="BTGW-Setup" maxlength="32" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="cfg-ap-psk">Fallback SoftAP Password</label>
+                  <input id="cfg-ap-psk" type="text" value="btgw-setup" maxlength="63" spellcheck="false">
+                </div>
+              </div>
+
+              <div>
+                <div class="row-between" style="margin-bottom:6px;">
+                  <strong style="font-size:12.5px;">Station Networks (up to 8)</strong>
+                  <button id="btn-add-wifi" type="button" class="btn btn-sm">+ Add Network</button>
+                </div>
+                <div id="wifi-nets-container" style="display:flex; flex-direction:column; gap:8px;"></div>
+              </div>
+              <div id="cfg-wifi-status" class="callout hidden"></div>
+            </div>
+
+            <!-- WireGuard Panel -->
+            <div class="cfg-panel" id="cfg-panel-wireguard">
+              <label class="row" style="cursor:pointer;">
+                <input type="checkbox" id="cfg-wg-enable">
+                <strong>Include <code>cfg/wireguard.json</code></strong>
+              </label>
+
+              <div class="callout info">
+                <div class="row-between" style="margin-bottom:6px;">
+                  <strong>Paste <code>wireguard.conf</code> / <code>wg0.conf</code> (Auto-Parses on Paste)</strong>
+                  <div class="row">
+                    <button id="btn-wg-parse" type="button" class="btn btn-primary btn-sm">Parse &amp; Fill</button>
+                    <button id="btn-wg-load-file" type="button" class="btn btn-sm">Load .conf</button>
+                    <input id="wg-file-input" type="file" accept=".conf,.txt,.ini" class="hidden">
+                  </div>
+                </div>
+                <textarea id="wg-conf-paste" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.255.255.30/24&#10;ListenPort = 51820&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 203.0.113.7:51820&#10;AllowedIPs = 0.0.0.0/0&#10;PersistentKeepalive = 25"></textarea>
+                <div id="wg-parse-note" class="small" style="margin-top:6px;"></div>
+              </div>
+
+              <div class="field-grid">
+                <div class="field full">
+                  <label for="wg-privkey">Private Key (32-byte base64)</label>
+                  <input id="wg-privkey" type="password" class="mono" placeholder="PrivateKey" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="field full">
+                  <label for="wg-pubkey">Peer Public Key (32-byte base64)</label>
+                  <input id="wg-pubkey" type="text" class="mono" placeholder="PublicKey" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="field full">
+                  <label for="wg-psk">Preshared Key (optional)</label>
+                  <input id="wg-psk" type="password" class="mono" placeholder="Optional 32-byte base64" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="wg-address">Tunnel IPv4 Address</label>
+                  <input id="wg-address" type="text" class="mono" placeholder="10.255.255.30" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="wg-netmask">Netmask</label>
+                  <input id="wg-netmask" type="text" class="mono" value="255.255.255.0" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="wg-allowed-ip">Allowed IP</label>
+                  <input id="wg-allowed-ip" type="text" class="mono" value="0.0.0.0" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="wg-allowed-mask">Allowed Mask</label>
+                  <input id="wg-allowed-mask" type="text" class="mono" value="0.0.0.0" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="wg-endpoint">Endpoint IPv4</label>
+                  <input id="wg-endpoint" type="text" class="mono" placeholder="203.0.113.7" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="wg-endpoint-port">Endpoint Port</label>
+                  <input id="wg-endpoint-port" type="number" min="1" max="65535" value="51820">
+                </div>
+                <div class="field">
+                  <label for="wg-listen-port">Listen Port</label>
+                  <input id="wg-listen-port" type="number" min="0" max="65535" value="51820">
+                </div>
+                <div class="field">
+                  <label for="wg-keepalive">Persistent Keepalive (s)</label>
+                  <input id="wg-keepalive" type="number" min="0" max="65535" value="25">
+                </div>
+                <div class="field full">
+                  <label for="wg-probe-ip">Probe IP (optional, defaults to subnet .1)</label>
+                  <input id="wg-probe-ip" type="text" class="mono" placeholder="10.255.255.1" spellcheck="false">
+                </div>
+              </div>
+              <div id="cfg-wg-status" class="callout hidden"></div>
+            </div>
+
+            <!-- JSON & Config Tar Preview Panel -->
+            <div class="cfg-panel" id="cfg-panel-preview">
+              <div class="row-between">
+                <span class="muted" id="cfg-tar-summary">No configuration files enabled yet.</span>
+                <button id="btn-download-cfgtar" type="button" class="btn btn-sm" disabled>Download btgw-config.tar</button>
+              </div>
+              <div id="cfg-preview-errors" class="callout err hidden"></div>
+              <pre class="json-preview" id="cfg-preview-code">{}</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- Hosted Web App Quick Launch Info Card -->
+        <section class="card">
+          <div class="card-head">
+            <h2>Hosted BTGW Web App</h2>
+            <span class="badge accent">No Flash Space Needed</span>
+          </div>
+          <div class="card-body">
+            <div class="muted">
+              You don't need to install the web UI onto the board's LittleFS partition to manage it.
+              Launch the hosted PC build directly from your browser and connect over <strong>USB Serial</strong>,
+              <strong>Bluetooth LE (NUS)</strong>, or <strong>LAN WebSocket</strong>.
+            </div>
+            <div class="row">
+              <a id="btn-open-hosted-card" class="btn btn-hosted" href="./app/?transport=serial" target="_blank" rel="noopener">
+                Open Hosted BTGW Web App &#8599;
+              </a>
+              <span class="muted small mono" id="hosted-url-preview">./app/?transport=serial</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Collapsible Protocol & Serial Log Console -->
+    <section class="card log-card">
+      <div class="card-head">
+        <h2>Protocol &amp; Telemetry Log</h2>
+        <div class="row">
+          <button id="btn-copy-log" type="button" class="btn btn-ghost btn-sm">Copy</button>
+          <button id="btn-clear-log" type="button" class="btn btn-ghost btn-sm">Clear</button>
+          <button id="btn-toggle-log" type="button" class="btn btn-ghost btn-sm">Collapse</button>
+        </div>
+      </div>
+      <div id="log-box" class="log-box" role="log" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

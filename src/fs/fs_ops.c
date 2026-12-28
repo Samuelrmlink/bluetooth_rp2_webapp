@@ -19,9 +19,10 @@
 #include "api/ops.h"
 #include "autoconf.h"
 #include "fs/fs.h"
+#include "fs/fs_untar.h"
 #include "net/http.h"
 #include "net/ws_link.h"
-#if CONFIG_NET_HTTP_SERVER
+#if CONFIG_NET_HTTP_SERVER && !defined(BTGW_HOST_TEST)
 #include "lwip/opt.h"
 #endif
 
@@ -1196,6 +1197,206 @@ static void op_fs_info(const char *params, api_reply_fn reply, void *ctx, long i
     api_reply_ok(reply, ctx, id, b);
 }
 
+/* --- streaming JSON-RPC tar extraction (fs.untar.*) ----------------------- */
+
+static fs_untar_t s_op_untar;
+static bool       s_op_untar_active;
+static bool       s_op_untar_allow_cfg;
+static bool       s_op_untar_file_open;
+static int        s_op_untar_fs_err;
+static char       s_op_untar_cur_path[FS_PATH_MAX + 1];
+
+static bool op_untar_is_prefix(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    return strcmp(path, dir) == 0 || (strncmp(path, dir, n) == 0 && path[n] == '/');
+}
+
+static int op_untar_begin_cb(void *ctx, const char *path, uint32_t size) {
+    (void)ctx;
+    bool is_cfg = op_untar_is_prefix(path, "cfg");
+    bool is_staged = op_untar_is_prefix(path, "staged");
+    if (!fs_valid_path(path) || is_staged || (is_cfg && !s_op_untar_allow_cfg)) {
+        fs_untar_set_err(&s_op_untar, "forbidden path");
+        return -1;
+    }
+    if (size > FS_FILE_MAX) {
+        fs_untar_set_err(&s_op_untar, "file too large");
+        return -1;
+    }
+    if (fs_stat(path, NULL)) {
+        uint32_t used = 0, total = 0;
+        if (fs_usage(&used, &total)) {
+            uint32_t free_b = total > used ? (total - used) : 0u;
+            if (free_b < size + 16384u) {
+                (void)fs_delete(path);
+            }
+        }
+    }
+    int werr = fs_begin_write(path);
+    if (werr < 0 && fs_stat(path, NULL)) {
+        (void)fs_delete(path);
+        werr = fs_begin_write(path);
+    }
+    if (werr < 0) {
+        s_op_untar_fs_err = werr;
+        fs_untar_set_err(&s_op_untar, werr == FS_ERR_NOSPC ? "no space" : "fs open failed");
+        return werr;
+    }
+    s_op_untar_file_open = true;
+    snprintf(s_op_untar_cur_path, sizeof s_op_untar_cur_path, "%s", path);
+    return 0;
+}
+
+static int op_untar_write_cb(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx;
+    int w = fs_write(data, len);
+    if (w < 0) {
+        s_op_untar_fs_err = w;
+        fs_untar_set_err(&s_op_untar, w == FS_ERR_NOSPC ? "no space" : "write failed");
+        return w;
+    }
+    return 0;
+}
+
+static int op_untar_end_cb(void *ctx, const char *path, bool ok) {
+    (void)ctx;
+    (void)path;
+    if (!ok) {
+        if (s_op_untar_file_open) {
+            fs_abort_write();
+            s_op_untar_file_open = false;
+        }
+        if (s_op_untar_cur_path[0]) {
+            (void)fs_delete(s_op_untar_cur_path);
+            s_op_untar_cur_path[0] = 0;
+        }
+        return 0;
+    }
+    int err = fs_end_write();
+    s_op_untar_file_open = false;
+    if (err < 0) {
+        s_op_untar_fs_err = err;
+        if (s_op_untar_cur_path[0]) {
+            (void)fs_delete(s_op_untar_cur_path);
+            s_op_untar_cur_path[0] = 0;
+        }
+        fs_untar_set_err(&s_op_untar, err == FS_ERR_NOSPC ? "no space" : "close failed");
+        return err;
+    }
+    s_op_untar_cur_path[0] = 0;
+    fs_watch_poll();
+    return 0;
+}
+
+static void op_untar_reset(void) {
+    if (s_op_untar_active) {
+        fs_untar_abort(&s_op_untar);
+        s_op_untar_active = false;
+    }
+    s_op_untar_allow_cfg = false;
+    s_op_untar_file_open = false;
+    s_op_untar_fs_err = 0;
+    s_op_untar_cur_path[0] = 0;
+}
+
+static const char *op_untar_err_code(int fserr) {
+    if (fserr == FS_ERR_NOSPC) { return "no_space"; }
+    if (fserr == FS_ERR_BUSY) { return "busy"; }
+    if (fserr < 0) { return "io"; }
+    return "bad_request";
+}
+
+static void op_fs_untar_begin(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool force = false;
+    bool allow_cfg = false;
+    if (params) {
+        api_json_bool(params, "force", &force);
+        api_json_bool(params, "allow_cfg", &allow_cfg);
+    }
+    if (s_op_untar_active) {
+        if (!force) {
+            api_reply_err(reply, ctx, id, "busy", "untar session already active");
+            return;
+        }
+        op_untar_reset();
+    }
+    s_op_untar_allow_cfg = allow_cfg;
+    s_op_untar_file_open = false;
+    s_op_untar_fs_err = 0;
+    s_op_untar_cur_path[0] = 0;
+    fs_untar_init(&s_op_untar, op_untar_begin_cb, op_untar_write_cb, op_untar_end_cb, NULL);
+    s_op_untar_active = true;
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"max_chunk\":%u,\"allow_cfg\":%s}",
+             (unsigned)WS_FILE_RAW, allow_cfg ? "true" : "false");
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_untar_chunk(const char *params, api_reply_fn reply, void *ctx, long id) {
+    if (!s_op_untar_active) {
+        api_reply_err(reply, ctx, id, "bad_request", "no active untar session");
+        return;
+    }
+    if (!http_ws_bulk_ok(ctx, 160u)) {
+        api_reply_err(reply, ctx, id, "busy", "telemetry has the link");
+        return;
+    }
+    if (!params || !api_json_str(params, "data", s_b64, sizeof s_b64)) {
+        api_reply_err(reply, ctx, id, "bad_request", "need \"data\"");
+        return;
+    }
+    int dec = ws_b64_decode(s_b64, strlen(s_b64), s_raw, sizeof s_raw);
+    if (dec < 0) {
+        api_reply_err(reply, ctx, id, "bad_request", "bad base64 data");
+        return;
+    }
+    if (dec > 0 && fs_untar_feed(&s_op_untar, s_raw, (size_t)dec) < 0) {
+        int fserr = s_op_untar_fs_err;
+        char emsg[64];
+        snprintf(emsg, sizeof emsg, "%s", s_op_untar.err[0] ? s_op_untar.err : "tar error");
+        op_untar_reset();
+        api_reply_err(reply, ctx, id, op_untar_err_code(fserr), emsg);
+        return;
+    }
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"fed\":%d,\"files\":%lu,\"bytes\":%lu}",
+             dec, (unsigned long)s_op_untar.files_written, (unsigned long)s_op_untar.bytes_written);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_untar_end(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    if (!s_op_untar_active) {
+        api_reply_err(reply, ctx, id, "bad_request", "no active untar session");
+        return;
+    }
+    int rc = fs_untar_finish(&s_op_untar);
+    uint32_t files = s_op_untar.files_written;
+    uint32_t bytes = s_op_untar.bytes_written;
+    int fserr = s_op_untar_fs_err;
+    char emsg[64];
+    snprintf(emsg, sizeof emsg, "%s", s_op_untar.err[0] ? s_op_untar.err : "truncated tar");
+    s_op_untar_active = false;
+    s_op_untar_allow_cfg = false;
+    s_op_untar_file_open = false;
+    s_op_untar_fs_err = 0;
+    s_op_untar_cur_path[0] = 0;
+    if (rc < 0) {
+        api_reply_err(reply, ctx, id, op_untar_err_code(fserr), emsg);
+        return;
+    }
+    char *b = api_scratch();
+    snprintf(b, api_scratch_size(), "{\"done\":true,\"files\":%lu,\"bytes\":%lu}",
+             (unsigned long)files, (unsigned long)bytes);
+    api_reply_ok(reply, ctx, id, b);
+}
+
+static void op_fs_untar_abort(const char *params, api_reply_fn reply, void *ctx, long id) {
+    (void)params;
+    op_untar_reset();
+    api_reply_ok(reply, ctx, id, "{\"aborted\":true}");
+}
+
 static bool fs_ops_init(void) {
     fs_on_watch(fs_watch_on_lfs);
     return true;
@@ -1210,6 +1411,10 @@ static const op_def_t fs_ops[] = {
     { "fs.rm", op_fs_rm },
     { "fs.mkdir", op_fs_mkdir },
     { "fs.rename", op_fs_rename },
+    { "fs.untar.begin", op_fs_untar_begin },
+    { "fs.untar.chunk", op_fs_untar_chunk },
+    { "fs.untar.end", op_fs_untar_end },
+    { "fs.untar.abort", op_fs_untar_abort },
     { NULL, NULL }
 };
 
