@@ -33,7 +33,11 @@ export class GattEventsView {
     this.store = ctx.app.devices;
     this.embedded = !!opts.embedded;
     this.device = '';               // '' = every device
-    this.search = { q: '', only: false };
+    const savedSearch = !ctx.scope && this.app?.prefs?.gattEventsSearch;
+    this.search = {
+      q: typeof savedSearch?.q === 'string' ? savedSearch.q : '',
+      only: !!savedSearch?.only,
+    };
     this._cur = null;               // the current match: { row, col } in the rows shown
     this._rows = [];
     this._dirty = true;
@@ -170,6 +174,7 @@ export class GattEventsView {
     if (act === 'search') { this.openSearch(); return; }
     if (act === 'search-clear') {
       this.search = { q: '', only: false };
+      this._saveSearch();
       if (this._q) this._q.value = '';
       if (this._only) this._only.checked = false;
       this._cur = null;
@@ -179,6 +184,12 @@ export class GattEventsView {
     }
     if (this.grid.handleColumnAction(act, () => this.columnsDlg?.toggle())) {
       this.menuBar?.sync();
+    }
+  }
+
+  _saveSearch() {
+    if (!this._scope && this.app?.setPref) {
+      this.app.setPref('gattEventsSearch', { q: this.search.q || '', only: !!this.search.only });
     }
   }
 
@@ -200,15 +211,18 @@ export class GattEventsView {
     this._q = q('.gs-q');
     this._only = q('.gs-only');
     this._sCount = q('.gs-count');
-    this._q.addEventListener('input', () => { this.search.q = this._q.value; this._cur = null; this._jump = true; this._dirty = true; });
+    this._q.value = this.search.q;
+    this._only.checked = this.search.only;
+    this._q.addEventListener('input', () => { this.search.q = this._q.value; this._saveSearch(); this._cur = null; this._jump = true; this._dirty = true; });
     this._q.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); this.step(e.shiftKey ? -1 : 1); }
     });
-    this._only.addEventListener('change', () => { this.search.only = this._only.checked; this._cur = null; this._dirty = true; });
+    this._only.addEventListener('change', () => { this.search.only = this._only.checked; this._saveSearch(); this._cur = null; this._dirty = true; });
     q('.gs-prev').addEventListener('click', () => this.step(-1));
     q('.gs-next').addEventListener('click', () => this.step(1));
     q('.gs-clear').addEventListener('click', () => {
       this.search = { q: '', only: false };
+      this._saveSearch();
       this._q.value = '';
       this._only.checked = false;
       this._cur = null;
