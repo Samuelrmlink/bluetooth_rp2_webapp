@@ -36,7 +36,7 @@ const TIER_LABELS = Object.freeze({
 const LAYOUT_PREF_KEY = 'usb-meter.graph.layout';
 
 function loadGraphLayoutPref() {
-  const def = { combineVI: true, separateYAxes: false, powerOwnPlot: false, energyOwnPlot: true };
+  const def = { combineVI: true, separateYAxes: false, powerOwnPlot: false, energyOwnPlot: false };
   try {
     if (typeof localStorage === 'undefined') return def;
     const raw = JSON.parse(localStorage.getItem(LAYOUT_PREF_KEY) || 'null');
@@ -45,7 +45,7 @@ function loadGraphLayoutPref() {
       combineVI: raw.combineVI !== undefined ? !!raw.combineVI : true,
       separateYAxes: !!raw.separateYAxes,
       powerOwnPlot: !!raw.powerOwnPlot,
-      energyOwnPlot: raw.energyOwnPlot !== undefined ? !!raw.energyOwnPlot : true,
+      energyOwnPlot: !!raw.energyOwnPlot,
     };
   } catch {
     return def;
@@ -190,6 +190,7 @@ export class UsbMeterGraphWindow {
           '-',
           { group: 'Show' },
           { act: 'show-pd', label: 'PD Markers', check: true, keepOpen: true, short: 'PD' },
+          { act: `ch:${ENERGY_CHANNEL_ID}`, label: 'Total Computed Energy (Wh)', check: true, keepOpen: true, short: 'Wh' },
           { act: 'open-limits', label: 'Y-Axis Limits…', short: 'Limits' },
           {
             sub: 'window',
