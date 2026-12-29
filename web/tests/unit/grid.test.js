@@ -74,7 +74,7 @@ test('the Scanner keeps every workspace binding', () => {
 });
 
 // --- column order, visibility and widths (controls/gridmodel.js) -------------
-import { columnOrder, visibleColumns, moveColumn, placeColumn, setWidth, clampWidth, nextSort, MIN_W } from '../../js/controls/gridmodel.js';
+import { columnOrder, visibleColumns, moveColumn, placeColumn, setWidth, clampWidth, nextSort, computeColumnDropTarget, MIN_W } from '../../js/controls/gridmodel.js';
 
 const COLS = [{ key: 'act', pinned: true, width: 80 }, { key: 'a', width: 100 }, { key: 'b', width: 60 }, { key: 'c', width: 200 }];
 
@@ -117,4 +117,76 @@ test('a column declared hidden starts hidden, until visibility is chosen', () =>
   const cols = [{ key: 'a' }, { key: 'b', hidden: true }];
   assert.deepEqual(visibleColumns(cols, {}).map((c) => c.key), ['a']);
   assert.deepEqual(visibleColumns(cols, { hidden: [] }).map((c) => c.key), ['a', 'b']);
+});
+
+test('column drag: swaps past wide right/left neighbors whose far edge is off-screen and snaps at visible edges', () => {
+  // Narrow 390px viewport: A=[0..80], B=[80..600] (midpoint 340, right edge 210px off-screen!), C=[600..700]
+  const wideRight = [
+    { key: 'a', left: 0, right: 80 },
+    { key: 'b', left: 80, right: 600 },
+    { key: 'c', left: 600, right: 700 },
+  ];
+  // Visible midpoint of B is (80 + 390) / 2 = 235 -> dragging A to 245 crosses B!
+  const r1 = computeColumnDropTarget(wideRight, 0, 245, 40, 0, 390);
+  assert.equal(r1.changed, true);
+  assert.equal(r1.beforeKey, 'c');
+  assert.equal(r1.markIdx, 1);
+  assert.equal(r1.markSide, 'after');
+  assert.equal(r1.clipped, true);
+
+  // Barely peeking right neighbor: A=[280..375], B=[375..900] -> dragging A to visible edge 380 snaps right past B
+  const edgeRight = [
+    { key: 'a', left: 280, right: 375 },
+    { key: 'b', left: 375, right: 900 },
+  ];
+  const r2 = computeColumnDropTarget(edgeRight, 0, 380, 320, 0, 390);
+  assert.equal(r2.changed, true);
+  assert.equal(r2.beforeKey, null);
+  assert.equal(r2.markIdx, 1);
+  assert.equal(r2.markSide, 'after');
+  assert.equal(r2.clipped, true);
+
+  // Completely off-screen right neighbor: A=[300..390], B=[390..800] -> dragging A to 380 snaps right past B
+  const offRight = [
+    { key: 'a', left: 300, right: 390 },
+    { key: 'b', left: 390, right: 800 },
+  ];
+  const r3 = computeColumnDropTarget(offRight, 0, 380, 340, 0, 390);
+  assert.equal(r3.changed, true);
+  assert.equal(r3.beforeKey, null);
+  assert.equal(r3.markIdx, 1);
+
+  // Wide left neighbor clipped on left: A=[-400..120], B=[120..220] -> visible midpoint of A is 60
+  const wideLeft = [
+    { key: 'a', left: -400, right: 120 },
+    { key: 'b', left: 120, right: 220 },
+  ];
+  const l1 = computeColumnDropTarget(wideLeft, 1, 55, 160, 0, 390);
+  assert.equal(l1.changed, true);
+  assert.equal(l1.beforeKey, 'a');
+  assert.equal(l1.markIdx, 0);
+  assert.equal(l1.markSide, 'before');
+  assert.equal(l1.clipped, true);
+
+  // Completely off-screen left neighbor: A=[-400..0], B=[0..100] -> dragging B left to x=12 snaps before A
+  const offLeft = [
+    { key: 'a', left: -400, right: 0 },
+    { key: 'b', left: 0, right: 100 },
+  ];
+  const l2 = computeColumnDropTarget(offLeft, 1, 12, 60, 0, 390);
+  assert.equal(l2.changed, true);
+  assert.equal(l2.beforeKey, 'a');
+  assert.equal(l2.markIdx, 0);
+  assert.equal(l2.clipped, true);
+
+  // Normal fully visible columns preserve standard midpoint drag
+  const normal = [
+    { key: 'a', left: 0, right: 100 },
+    { key: 'b', left: 100, right: 200 },
+    { key: 'c', left: 200, right: 300 },
+  ];
+  const n1 = computeColumnDropTarget(normal, 0, 160, 40, 0, 1000);
+  assert.equal(n1.changed, true);
+  assert.equal(n1.beforeKey, 'c');
+  assert.equal(n1.clipped, false);
 });

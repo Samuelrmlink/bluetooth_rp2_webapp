@@ -20,12 +20,21 @@
 //                sortable?, pinned?, fixed?, title? }.
 
 import { readPrefs, writePrefs } from '../prefs.js';
-import { sortRows, visibleColumns, columnOrder, moveColumn, placeColumn, setWidth, widthOf, nextSort, hiddenKeys } from './gridmodel.js';
+import { sortRows, visibleColumns, columnOrder, moveColumn, placeColumn, setWidth, widthOf, nextSort, hiddenKeys, computeColumnDropTarget } from './gridmodel.js';
 
-export { compareValues, sortRows } from './gridmodel.js';
+export { compareValues, sortRows, computeColumnDropTarget } from './gridmodel.js';
 
 const STEP = 8;                  // px per Shift+H / Shift+L
 const DRAG_PX = 6;               // a press that moves less than this is a click
+const PAN_ZONE = 44;             // px from visible edge that starts horizontal auto-pan
+const PAN_MAX_PX = 14;           // max px per frame during edge auto-pan
+
+function findHScroller(el) {
+  for (let n = el?.parentElement; n && n !== document.body; n = n.parentElement) {
+    if (n.scrollWidth > n.clientWidth + 1) return n;
+  }
+  return el?.parentElement || el;
+}
 
 function loadState(id) {
   const t = readPrefs().tables;
@@ -298,17 +307,73 @@ export class Grid {
 
   // Reorder by dragging a heading sideways (mouse, touch, or pen). Under DRAG_PX
   // it stays a tap/click (sort); past it, a marker shows where the column lands.
+  // Supports edge auto-panning and visible-edge snapping so columns can always
+  // swap past a wide neighbor whose opposite edge lies off-screen.
   _dragStart(e, c, b, srcTh) {
     if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
     if (e.cancelable) e.preventDefault();
     const pid = e.pointerId;
     const isTouch = e.pointerType && e.pointerType !== 'mouse';
     const x0 = e.clientX;
+    let lastX = x0;
     let dragging = false;
     let before = undefined;
     let done = false;
+    let panRaf = 0;
+    const scroller = findHScroller(this.table);
     try { b.setPointerCapture?.(pid); } catch {}
-    const marks = () => this._heads.forEach((th) => th.classList.remove('drop-before', 'drop-after', 'is-dragging'));
+    const marks = () => this._heads.forEach((th) => th.classList.remove('drop-before', 'drop-after', 'drop-clipped', 'is-dragging'));
+    const stopPan = () => {
+      if (panRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(panRaf);
+      panRaf = 0;
+    };
+    const getViewBounds = () => {
+      const sr = scroller?.getBoundingClientRect?.();
+      const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : Infinity;
+      return {
+        vL: Math.max(0, sr ? sr.left : 0),
+        vR: Math.min(winW, sr ? sr.right : winW),
+      };
+    };
+    const updateDrop = (clientX) => {
+      marks();
+      srcTh?.classList.add('is-dragging');
+      const cands = this._heads.filter((th) => !this.columns.find((k) => k.key === th.dataset.key)?.pinned);
+      const srcIdx = cands.findIndex((th) => th.dataset.key === c.key);
+      const rects = cands.map((th) => {
+        const r = th.getBoundingClientRect();
+        return { key: th.dataset.key, left: r.left, right: r.right };
+      });
+      const { vL, vR } = getViewBounds();
+      const res = computeColumnDropTarget(rects, srcIdx, clientX, x0, vL, vR);
+      if (!res || !res.changed) { before = undefined; return; }
+      before = res.beforeKey;
+      const markTh = cands[res.markIdx];
+      if (markTh) {
+        markTh.classList.add(res.markSide === 'before' ? 'drop-before' : 'drop-after');
+        if (res.clipped) markTh.classList.add('drop-clipped');
+      }
+    };
+    const panStep = () => {
+      panRaf = 0;
+      if (done || !dragging || !scroller || scroller.scrollWidth <= scroller.clientWidth + 1) return;
+      const { vL, vR } = getViewBounds();
+      let dx = 0;
+      if (lastX >= vR - PAN_ZONE && lastX > x0) {
+        const f = Math.min(1, (lastX - (vR - PAN_ZONE)) / PAN_ZONE);
+        dx = Math.max(3, Math.round(f * PAN_MAX_PX));
+      } else if (lastX <= vL + PAN_ZONE && lastX < x0) {
+        const f = Math.min(1, ((vL + PAN_ZONE) - lastX) / PAN_ZONE);
+        dx = -Math.max(3, Math.round(f * PAN_MAX_PX));
+      }
+      if (!dx) return;
+      const prev = scroller.scrollLeft;
+      scroller.scrollLeft = prev + dx;
+      if (scroller.scrollLeft !== prev) {
+        updateDrop(lastX);
+        if (typeof requestAnimationFrame === 'function') panRaf = requestAnimationFrame(panStep);
+      }
+    };
     const move = (ev) => {
       if (pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
       if (!dragging && Math.abs(ev.clientX - x0) < DRAG_PX) return;
@@ -317,17 +382,20 @@ export class Grid {
         this.table.classList.add('is-dragging-col');
       }
       if (ev.cancelable) ev.preventDefault();
-      marks();
-      srcTh?.classList.add('is-dragging');
-      const cands = this._heads.filter((th) => !this.columns.find((k) => k.key === th.dataset.key)?.pinned);
-      const hit = cands.find((th) => { const r = th.getBoundingClientRect(); return ev.clientX < r.left + r.width / 2; });
-      before = hit ? hit.dataset.key : null;
-      if (hit) hit.classList.add('drop-before'); else cands[cands.length - 1]?.classList.add('drop-after');
+      lastX = ev.clientX;
+      updateDrop(lastX);
+      if (!panRaf && typeof requestAnimationFrame === 'function') {
+        const { vL, vR } = getViewBounds();
+        if ((lastX >= vR - PAN_ZONE && lastX > x0) || (lastX <= vL + PAN_ZONE && lastX < x0)) {
+          panRaf = requestAnimationFrame(panStep);
+        }
+      }
     };
     const up = (ev) => {
       if (done) return;
       if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
       done = true;
+      stopPan();
       window.removeEventListener('pointermove', move, true);
       window.removeEventListener('pointerup', up, true);
       window.removeEventListener('pointercancel', up, true);

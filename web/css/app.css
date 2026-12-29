@@ -637,6 +637,8 @@ table.grid th.is-cursor .col-sort { color: var(--green); }
 table.grid th.is-dragging { opacity: 0.45; }
 table.grid th.drop-before { box-shadow: inset 3px 0 0 var(--green); }
 table.grid th.drop-after { box-shadow: inset -3px 0 0 var(--green); }
+table.grid th.drop-before.drop-clipped,
+table.grid th.drop-after.drop-clipped { box-shadow: inset 0 -3px 0 var(--green); }
 table.grid.is-dragging-col { cursor: grabbing; user-select: none; }
 table.grid.grid-resizable th,
 table.grid.grid-resizable td { overflow: hidden; text-overflow: ellipsis; }
