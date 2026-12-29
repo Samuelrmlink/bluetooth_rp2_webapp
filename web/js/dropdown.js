@@ -106,6 +106,7 @@ export class Dropdown {
     this._probeGen = 0;
     this._sheetMode = false;
     this._swipedInside = false;
+    this._openedAt = 0;
 
     this._backdrop = document.createElement('div');
     this._backdrop.className = 'sheet-backdrop dropdown-backdrop';
@@ -195,10 +196,13 @@ export class Dropdown {
     window.addEventListener('pointerup', clearInner, true);
     window.addEventListener('pointercancel', clearInner, true);
 
-    // Backdrop dismissal in mobile sheet mode: only a clean tap closes it.
+    // Backdrop dismissal in mobile sheet mode: ONLY a clean tap whose pointerdown
+    // actually started on the backdrop (after the sheet opened) dismisses it.
+    // Never dismiss on a trailing synthetic click from the trigger button that just opened us!
     let bdPtr = null;
     this._backdrop.addEventListener('pointerdown', (e) => {
       if (e.target !== this._backdrop) return;
+      if (typeof performance !== 'undefined' && performance.now() - this._openedAt < 250) return;
       bdPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
     });
     window.addEventListener('pointermove', (e) => {
@@ -209,13 +213,13 @@ export class Dropdown {
       if (!bdPtr || e.pointerId !== bdPtr.id) return;
       const p = bdPtr;
       bdPtr = null;
-      if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) this.close(false);
+      if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) {
+        if (e.cancelable) e.preventDefault();
+        this.close(false);
+      }
     };
     window.addEventListener('pointerup', endBd, true);
     window.addEventListener('pointercancel', endBd, true);
-    this._backdrop.addEventListener('click', (e) => {
-      if (e.target === this._backdrop && !bdPtr && this.isOpen && this._sheetMode) this.close(false);
-    });
 
     // Intercept clicks/taps on pane pickers (all platforms) and coarse taps
     // inside modals so our scroll-anchored in-page popup opens instead of the
@@ -458,6 +462,7 @@ export class Dropdown {
     const mapped = this._optIndices.indexOf(select.selectedIndex);
     this._index = mapped >= 0 ? mapped : Math.max(0, Math.min(0, this._items.length - 1));
     this._sheet.reset();
+    this._openedAt = typeof performance !== 'undefined' ? performance.now() : 0;
     this._el.hidden = false;
     select._trigger?.setAttribute?.('aria-expanded', 'true');
     this._applyMode();

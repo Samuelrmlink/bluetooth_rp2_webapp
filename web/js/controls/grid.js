@@ -191,6 +191,14 @@ export class Grid {
     if (!thead) { thead = document.createElement('thead'); t.prepend(thead); }
     t.prepend(cg);
 
+    const noTouchSel = (el) => {
+      // On iOS Safari, preventDefault() on non-passive touchstart stops the
+      // long-press text-selection loupe & Copy/Look Up callout and stops the
+      // scrollable container from stealing horizontal drags, while pointer
+      // events still fire cleanly.
+      el.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+      el.addEventListener('selectstart', (e) => e.preventDefault());
+    };
     const tr = document.createElement('tr');
     this._heads = vis.map((c, i) => {
       const th = document.createElement('th');
@@ -202,6 +210,7 @@ export class Grid {
         s.textContent = c.label;
         if (!c.pinned) {
           s.classList.add('col-drag');
+          noTouchSel(s);
           s.addEventListener('pointerdown', (e) => this._dragStart(e, c, s, th));
         }
         th.appendChild(s);
@@ -216,12 +225,15 @@ export class Grid {
           if (this._suppressClick) { this._suppressClick = false; return; }
           this.cycleSort(c.key);
         });
+        noTouchSel(b);
         if (!c.pinned) b.addEventListener('pointerdown', (e) => this._dragStart(e, c, b, th));
+        else b.addEventListener('pointerdown', (e) => { if (e.pointerType !== 'mouse') { e.preventDefault(); } });
         th.appendChild(b);
       }
       const h = document.createElement('span');
       h.className = 'col-resize';
       h.title = 'Drag to resize; double-click to reset';
+      noTouchSel(h);
       h.addEventListener('pointerdown', (e) => this._resizeDrag(e, c, i));
       h.addEventListener('dblclick', () => { this.state.widths = setWidth(this.columns, this.state, c.key, c.width); this._commit(); });
       th.appendChild(h);
@@ -247,41 +259,54 @@ export class Grid {
   }
 
   // Resize by dragging a heading's right edge: live while dragging (just the
-  // <col>), committed on release.
+  // <col>), committed on release. Window listeners guarantee touch drags work
+  // smoothly on iOS Safari where pointer capture on sticky headers can drop.
   _resizeDrag(e, c, i) {
+    if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
     e.preventDefault();
     e.stopPropagation();
     const h = e.currentTarget;
-    h.setPointerCapture?.(e.pointerId);
+    const pid = e.pointerId;
+    try { h.setPointerCapture?.(pid); } catch {}
     const x0 = e.clientX;
     const w0 = widthOf(c, this.state);
     let w = w0;
+    let done = false;
     this.table.classList.add('is-resizing');
     const move = (ev) => {
+      if (pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+      if (ev.cancelable) ev.preventDefault();
       w = setWidth(this.columns, this.state, c.key, w0 + ev.clientX - x0)[c.key] ?? c.width;
       this._cols[i].style.width = `${w}px`;
     };
-    const up = () => {
-      h.removeEventListener('pointermove', move);
-      h.removeEventListener('pointerup', up);
-      h.removeEventListener('pointercancel', up);
+    const up = (ev) => {
+      if (done) return;
+      if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+      done = true;
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', up, true);
+      window.removeEventListener('pointercancel', up, true);
+      try { h.releasePointerCapture?.(pid); } catch {}
       this.table.classList.remove('is-resizing');
       this.state.widths = setWidth(this.columns, this.state, c.key, w);
       this._commit();
     };
-    h.addEventListener('pointermove', move);
-    h.addEventListener('pointerup', up);
-    h.addEventListener('pointercancel', up);
+    window.addEventListener('pointermove', move, { capture: true, passive: false });
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', up, true);
   }
 
   // Reorder by dragging a heading sideways (mouse, touch, or pen). Under DRAG_PX
   // it stays a tap/click (sort); past it, a marker shows where the column lands.
   _dragStart(e, c, b, srcTh) {
     if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
+    if (e.cancelable) e.preventDefault();
     const pid = e.pointerId;
+    const isTouch = e.pointerType && e.pointerType !== 'mouse';
     const x0 = e.clientX;
     let dragging = false;
     let before = undefined;
+    let done = false;
     try { b.setPointerCapture?.(pid); } catch {}
     const marks = () => this._heads.forEach((th) => th.classList.remove('drop-before', 'drop-after', 'is-dragging'));
     const move = (ev) => {
@@ -291,7 +316,7 @@ export class Grid {
         dragging = true;
         this.table.classList.add('is-dragging-col');
       }
-      ev.preventDefault();
+      if (ev.cancelable) ev.preventDefault();
       marks();
       srcTh?.classList.add('is-dragging');
       const cands = this._heads.filter((th) => !this.columns.find((k) => k.key === th.dataset.key)?.pinned);
@@ -300,19 +325,30 @@ export class Grid {
       if (hit) hit.classList.add('drop-before'); else cands[cands.length - 1]?.classList.add('drop-after');
     };
     const up = (ev) => {
+      if (done) return;
       if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+      done = true;
       window.removeEventListener('pointermove', move, true);
       window.removeEventListener('pointerup', up, true);
       window.removeEventListener('pointercancel', up, true);
       try { b.releasePointerCapture?.(pid); } catch {}
       marks();
       this.table.classList.remove('is-dragging-col');
-      if (!dragging) return;
+      if (!dragging) {
+        // Because touchstart preventDefault() suppresses synthetic click on iOS Safari,
+        // trigger tap-to-sort directly on pointerup for non-mouse pointers.
+        if (isTouch && ev?.type === 'pointerup' && c.sortable !== false) {
+          this._suppressClick = true;
+          setTimeout(() => { this._suppressClick = false; }, 100);
+          this.cycleSort(c.key);
+        }
+        return;
+      }
       this._suppressClick = true;           // the click that follows a drag is not a sort
-      setTimeout(() => { this._suppressClick = false; }, 0);
+      setTimeout(() => { this._suppressClick = false; }, 100);
       if (ev?.type !== 'pointercancel' && before !== undefined && before !== c.key) this.place(c.key, before);
     };
-    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointermove', move, { capture: true, passive: false });
     window.addEventListener('pointerup', up, true);
     window.addEventListener('pointercancel', up, true);
   }
