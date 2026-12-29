@@ -436,7 +436,7 @@ static const char K_SCHEMA_GRAPH_OPTS[] =
     "{\"id\":1,\"t\":\"Total Output W\",\"icon\":3,\"act\":402},"
     "{\"id\":2,\"t\":\"Solar Input W\",\"icon\":5,\"act\":403},"
     "{\"id\":3,\"t\":\"AC Charge Limit\",\"icon\":22,\"act\":201},"
-    "{\"id\":4,\"t\":\"Reset Live\",\"icon\":14,\"act\":404}]}";
+    "{\"id\":4,\"t\":\"Follow Live\",\"icon\":14,\"act\":404}]}";
 
 static const char K_SCHEMA_P160_GRAPH_OPTS[] =
     "{\"kind\":\"menu\",\"title\":\"6h Graph Opts\",\"rows\":["
@@ -449,10 +449,10 @@ static const char K_SCHEMA_P160_GRAPH_OPTS[] =
 
 /* Relocatable Home Deck Widget Schemas */
 static const char K_WSCHEMA_C1000_HERO[] =
-    "{\"el\":[{\"id\":0,\"type\":\"bar\",\"hero\":1,\"fg\":204,\"warn_lo\":20,\"warn_hi\":95}]}";
+    "{\"el\":[{\"type\":\"bar\",\"hero\":1,\"fg\":204}]}";
 
 static const char K_WSCHEMA_P160_HERO[] =
-    "{\"el\":[{\"id\":0,\"type\":\"text\",\"hero\":1,\"fg\":252},{\"id\":1,\"type\":\"text\",\"fg\":234}]}";
+    "{\"el\":[{\"type\":\"text\",\"hero\":1,\"fg\":252}]}";
 
 static const char K_WSCHEMA_POWER[] =
     "{\"el\":[{\"id\":0,\"type\":\"text\"},"

@@ -57,6 +57,8 @@ PEX_WEAK_IMPORT(pex_fs_seek);
 PEX_WEAK_IMPORT(pex_fs_size);
 PEX_WEAK_IMPORT(pex_fs_close);
 
+#define PUI_MAX_SESS_ROWS  9u
+
 typedef struct {
     bool               attached;
     pui_meter_status_t live_st;
@@ -65,7 +67,7 @@ typedef struct {
     pui_meter_chmap_t  chmap;
     bool               viewing_archive;
     pui_meter_sess_t   active_sess;
-    pui_meter_sess_t   arch_sessions[9];
+    pui_meter_sess_t   arch_sessions[PUI_MAX_SESS_ROWS];
     uint8_t            n_arch_sessions;
     uint32_t           arch_last_mv[5];
     bool               arch_have_last;
@@ -74,7 +76,7 @@ typedef struct {
 
 /* Dynamically allocated (PSRAM / pex_alloc_long) workspace so module BSS stays < 16 KB */
 typedef struct {
-    char               rpc_buf[6144];
+    char               rpc_buf[8192];
     uint8_t            sd_buf[4096];
     char               tx_frame[PUI_CHAN_MAX_MSG + 1u];
     char               rx_reply[PUI_CHAN_MAX_MSG + 1u];
@@ -88,10 +90,19 @@ typedef struct {
     uint32_t           win_sum[PUI_DEMO_CHANS][80];
     uint16_t           win_cnt[80];
 
-    /* Scratch buffers for RPC parsing */
+    /* Scratch buffers for RPC parsing & session sorting (PSRAM, keeps PEX stack tiny) */
     pui_meter_sess_t   sessions[PUI_METER_MAX_SESS];
+    pui_meter_sess_t   sort_tmp[PUI_METER_MAX_SESS];
+    pui_meter_sess_t   prev_arch[PUI_MAX_SESS_ROWS];
+    uint32_t           prev_dur_s[PUI_MAX_SESS_ROWS];
+    uint8_t            prev_probed[PUI_MAX_SESS_ROWS];
+    pui_sess_row_t     menu_rows[PUI_MAX_SESS_ROWS + 1u];
     pui_meter_status_t poll_st[PUI_MAX_METERS];
     char               log_dir[48];
+
+    /* Cached async-probed closed SD session durations (seconds) */
+    uint32_t           sess_dur_s[PUI_MAX_METERS][PUI_MAX_SESS_ROWS];
+    uint8_t            sess_probed[PUI_MAX_METERS][PUI_MAX_SESS_ROWS];
 
     /* Per-meter independent slots (up to PUI_MAX_METERS = 4) */
     pui_meter_slot_ws_t slots[PUI_MAX_METERS];
@@ -102,6 +113,7 @@ typedef enum {
     SD_JOB_BACKFILL_LIVE,
     SD_JOB_LOAD_ARCHIVE,
     SD_JOB_FETCH_WINDOW,
+    SD_JOB_PROBE_SESS,
 } sd_job_kind_t;
 
 typedef enum {
@@ -130,6 +142,9 @@ typedef struct {
     uint8_t        req_mask;
     uint32_t       bucket_s;
     uint8_t        win_n_out;
+    uint8_t        probe_idx;
+    uint32_t       probe_dur_s;
+    char           probe_sid[32];
     uint32_t       gen;
     int            in_step;
     int            has_sync_rc;
@@ -162,6 +177,7 @@ static int      s_chr_caps = -1;
 static uint8_t  s_peer_addr[6];
 static int      s_have_peer;
 static int      s_sub_mode;
+static int      s_tx_retry_armed;
 
 static const pex_ev_desc_t K_PUI_EVENTS[] = {
     { "pui.patch",   PEX_EV_HIGH,  0u },
@@ -247,15 +263,50 @@ static void free_state(void) {
 
 /* ---- Formatting helpers for sessions menu & labels ---- */
 
-static void fmt_dur_short(uint32_t secs, char *out, size_t cap) {
-    if (secs >= 3600u) {
-        snprintf(out, cap, "%luh%02lum", (unsigned long)(secs / 3600u),
-                 (unsigned long)((secs % 3600u) / 60u));
-    } else if (secs >= 60u) {
-        snprintf(out, cap, "%lum%02lus", (unsigned long)(secs / 60u),
-                 (unsigned long)(secs % 60u));
+static void fmt_bytes_short(uint32_t bytes, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (bytes >= 1048576u) {
+        uint32_t tenths = (uint32_t)(((uint64_t)bytes * 10ull + 524288ull) / 1048576ull);
+        if (tenths >= 1000u) {
+            snprintf(out, cap, "%luMB", (unsigned long)(tenths / 10u));
+        } else {
+            snprintf(out, cap, "%lu.%luMB", (unsigned long)(tenths / 10u),
+                     (unsigned long)(tenths % 10u));
+        }
+    } else if (bytes >= 1024u) {
+        uint32_t kb = (bytes + 512u) / 1024u;
+        snprintf(out, cap, "%luKB", (unsigned long)kb);
+    } else if (bytes > 0u) {
+        snprintf(out, cap, "%luB", (unsigned long)bytes);
     } else {
-        snprintf(out, cap, "%lus", (unsigned long)secs);
+        out[0] = '\0';
+    }
+}
+
+static void fmt_sess_sub(const pui_meter_sess_t *se, uint32_t dur_s, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    char bstr[12] = {0};
+    uint32_t total_b = se ? (se->mlog_bytes + se->rollup_bytes) : 0u;
+    fmt_bytes_short(total_b, bstr, sizeof bstr);
+
+    if (dur_s > 0u) {
+        char dstr[20];
+        pui_core_fmt_elapsed_dhms(dur_s, dstr, sizeof dstr);
+        if (bstr[0]) {
+            snprintf(out, cap, "%s \xC2\xB7 %s", dstr, bstr);
+        } else if (se && se->samples >= 1000u) {
+            snprintf(out, cap, "%s \xC2\xB7 %luk", dstr, (unsigned long)(se->samples / 1000u));
+        } else if (se && se->samples > 0u) {
+            snprintf(out, cap, "%s \xC2\xB7 %lu", dstr, (unsigned long)se->samples);
+        } else {
+            snprintf(out, cap, "%s \xC2\xB7 SD", dstr);
+        }
+    } else if (bstr[0]) {
+        snprintf(out, cap, "%s \xC2\xB7 SD", bstr);
+    } else if (se && se->samples >= 1000u) {
+        snprintf(out, cap, "%luk pts \xC2\xB7 SD", (unsigned long)(se->samples / 1000u));
+    } else {
+        snprintf(out, cap, "SD capture");
     }
 }
 
@@ -272,8 +323,7 @@ static void fmt_short_sid(const char *sid, char *out, size_t cap) {
 }
 
 static uint32_t sess_span_s(const pui_meter_sess_t *se) {
-    if (!se || se->t_end_us <= se->t_start_us) return 0u;
-    return (uint32_t)((se->t_end_us - se->t_start_us) / 1000000ull);
+    return pui_meter_est_dur_s(se);
 }
 
 /* ---- Async Read-Only SD MROL Reader (Backfill + Archive Load + Multi-Hour Windows) ---- */
@@ -295,6 +345,9 @@ static void sd_build_path(const char *serial, const char *sid, const char *ext,
 static void sd_io_cb(void *arg, int rc);
 static bool sd_launch_job(uint8_t slot, sd_job_kind_t kind, uint32_t end_age_s, uint16_t stride_s,
                           uint8_t n_pts, uint8_t mask);
+static void sd_kick_probe_next(void);
+static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch_rpc);
+static void on_core_emit(const char *topic, const char *json, void *ctx);
 
 static void sd_issue(int rc) {
     if (rc == PEX_EPENDING) return;
@@ -316,6 +369,39 @@ static void sd_start_read_chunk(void) {
     sd_issue(pex_fs_read(s_sd.fd, s_mws->sd_buf, (size_t)want * rsz, sd_io_cb, NULL));
 }
 
+static void sd_kick_probe_next(void) {
+    if (!s_running || !s_mws || s_sd.kind != SD_JOB_NONE || !fs_async_ready()) return;
+    for (uint8_t k = 0; k < PUI_MAX_METERS; k++) {
+        pui_meter_slot_ws_t *sw = &s_mws->slots[k];
+        if (!sw->attached) continue;
+        for (uint8_t i = 0; i < sw->n_arch_sessions && i < PUI_MAX_SESS_ROWS; i++) {
+            if (s_mws->sess_probed[k][i] != 0u) continue;
+            const pui_meter_sess_t *se = &sw->arch_sessions[i];
+            if (!se->serial[0] || !se->session_id[0]) {
+                s_mws->sess_probed[k][i] = 2u;
+                continue;
+            }
+            const char *ext = NULL;
+            uint32_t bucket_s = 1u;
+            if (!pui_meter_pick_tier(1u, se->tiers_mask, &ext, &bucket_s) || !ext) {
+                s_mws->sess_probed[k][i] = 2u;
+                continue;
+            }
+            memset(&s_sd, 0, sizeof s_sd);
+            s_sd.slot = k;
+            s_sd.fd = -1;
+            s_sd.kind = SD_JOB_PROBE_SESS;
+            s_sd.state = SD_ST_OPEN;
+            s_sd.bucket_s = bucket_s;
+            s_sd.probe_idx = i;
+            snprintf(s_sd.probe_sid, sizeof s_sd.probe_sid, "%s", se->session_id);
+            sd_build_path(se->serial, se->session_id, ext, s_sd.path, sizeof s_sd.path);
+            sd_issue(pex_fs_open(s_sd.path, PEX_FS_READ, sd_io_cb, NULL));
+            return;
+        }
+    }
+}
+
 static void sd_kick_next_pending(uint8_t start_after) {
     if (!s_running || s_sd.kind != SD_JOB_NONE) return;
     for (uint8_t i = 0; i < PUI_MAX_METERS; i++) {
@@ -328,6 +414,7 @@ static void sd_kick_next_pending(uint8_t start_after) {
             }
         }
     }
+    sd_kick_probe_next();
 }
 
 static void sd_finish(bool ok) {
@@ -345,9 +432,46 @@ static void sd_finish(bool ok) {
     uint16_t stride = s_sd.req_stride_s;
     uint8_t  mask = s_sd.req_mask;
     uint8_t  n_out = s_sd.win_n_out;
+    uint8_t  probe_idx = s_sd.probe_idx;
+    uint32_t probe_dur_s = s_sd.probe_dur_s;
+    char     probe_sid[32];
+    memcpy(probe_sid, s_sd.probe_sid, sizeof probe_sid);
 
     s_sd.kind = SD_JOB_NONE;
     s_sd.state = SD_ST_IDLE;
+
+    if (kind == SD_JOB_PROBE_SESS) {
+        if (s_core && s_mws && slot < PUI_MAX_METERS && probe_idx < PUI_MAX_SESS_ROWS) {
+            pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
+            if (probe_idx < sw->n_arch_sessions &&
+                strcmp(sw->arch_sessions[probe_idx].session_id, probe_sid) == 0) {
+                if (ok && probe_dur_s > 0u) {
+                    s_mws->sess_dur_s[slot][probe_idx] = probe_dur_s;
+                    s_mws->sess_probed[slot][probe_idx] = 1u;
+                    populate_sessions_menu_slot(s_core, slot, false);
+                    char spath[40];
+                    snprintf(spath, sizeof spath, "/meter/m_%u/sessions", (unsigned)slot);
+                    if (strcmp(s_core->active_path, spath) == 0) {
+                        const pui_meter_sess_t *se = &sw->arch_sessions[probe_idx];
+                        char sub[28], patch[128];
+                        fmt_sess_sub(se, probe_dur_s, sub, sizeof sub);
+                        bool is_sel = sw->viewing_archive &&
+                                      strcmp(sw->active_sess.session_id, se->session_id) == 0;
+                        snprintf(patch, sizeof patch,
+                                 "{\"p\":\"%s\",\"r\":[[%u,\"%s\",\"%s\",%u]]}",
+                                 spath, (unsigned)(1u + probe_idx), sub,
+                                 is_sel ? "ON" : "SD", (unsigned)(is_sel ? 204u : 207u));
+                        s_core->patches_sent++;
+                        on_core_emit("pui.patch", patch, NULL);
+                    }
+                } else {
+                    s_mws->sess_probed[slot][probe_idx] = 2u;
+                }
+            }
+        }
+        sd_kick_next_pending(slot);
+        return;
+    }
 
     if (ok && s_core && s_mws && slot < PUI_MAX_METERS &&
         gen == s_mws->slots[slot].sd_gen) {
@@ -403,7 +527,7 @@ static void sd_finish(bool ok) {
         }
     }
 
-    /* Immediately start any queued pending SD request across slots */
+    /* Immediately start any queued pending SD request across slots (or next probe) */
     sd_kick_next_pending(slot);
 }
 
@@ -433,12 +557,35 @@ static void sd_step_once(int rc) {
             sd_finish(false);
             return;
         }
+        if (s_sd.kind == SD_JOB_PROBE_SESS) {
+            s_sd.probe_dur_s = pui_meter_calc_mrol_dur_s(&s_sd.hdr, s_sd.file_size);
+            sd_finish(s_sd.probe_dur_s > 0u);
+            return;
+        }
         s_sd.total_recs = (s_sd.file_size - (uint32_t)s_sd.hdr.hdr_size) / (uint32_t)s_sd.hdr.rec_size;
         if (s_sd.total_recs == 0u) { sd_finish(false); return; }
         {
             uint32_t bs = s_sd.hdr.bucket_us / 1000000u;
             if (bs == 0u) bs = 1u;
             s_sd.bucket_s = bs;
+        }
+        if (s_sd.kind == SD_JOB_LOAD_ARCHIVE && sw->viewing_archive && s_core) {
+            uint32_t dur_s = pui_meter_calc_mrol_dur_s(&s_sd.hdr, s_sd.file_size);
+            if (dur_s > 0u) {
+                for (uint8_t i = 0; i < sw->n_arch_sessions && i < PUI_MAX_SESS_ROWS; i++) {
+                    if (strcmp(sw->arch_sessions[i].session_id, sw->active_sess.session_id) == 0) {
+                        s_mws->sess_dur_s[s_sd.slot][i] = dur_s;
+                        s_mws->sess_probed[s_sd.slot][i] = 1u;
+                        break;
+                    }
+                }
+                if (s_core->meters[s_sd.slot].total_hist_s == 0u) {
+                    char short_id[16], hdr_lbl[28];
+                    fmt_short_sid(sw->active_sess.session_id, short_id, sizeof short_id);
+                    snprintf(hdr_lbl, sizeof hdr_lbl, "ARCHIVE %s", short_id);
+                    pui_core_set_archive_mode_slot(s_core, s_sd.slot, true, hdr_lbl, dur_s);
+                }
+            }
         }
 
         if (s_sd.kind == SD_JOB_BACKFILL_LIVE || s_sd.kind == SD_JOB_LOAD_ARCHIVE) {
@@ -713,48 +860,73 @@ static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch
             s_mws->rpc_buf[n] = '\0';
             int cnt = pui_meter_parse_sessions(s_mws->rpc_buf,
                                                s_mws->sessions, PUI_METER_MAX_SESS);
+            /* Snapshot previously probed durations for this slot so cache survives refresh */
+            uint8_t prev_n = sw->n_arch_sessions;
+            if (prev_n > PUI_MAX_SESS_ROWS) prev_n = PUI_MAX_SESS_ROWS;
+            for (uint8_t i = 0; i < prev_n; i++) {
+                s_mws->prev_arch[i] = sw->arch_sessions[i];
+                s_mws->prev_dur_s[i] = s_mws->sess_dur_s[slot][i];
+                s_mws->prev_probed[i] = s_mws->sess_probed[slot][i];
+            }
+
             /* Collect non-active SD captures strictly matching THIS meter's serial */
-            pui_meter_sess_t tmp[PUI_METER_MAX_SESS];
             uint8_t nt = 0u;
             for (int i = 0; i < cnt; i++) {
                 const pui_meter_sess_t *se = &s_mws->sessions[i];
                 if (!se->on_sd || se->active) continue;
                 if (sw->live_serial[0] && strcmp(se->serial, sw->live_serial) != 0) continue;
                 if (sw->live_sid[0] && strcmp(se->session_id, sw->live_sid) == 0) continue;
-                tmp[nt++] = *se;
+                s_mws->sort_tmp[nt++] = *se;
             }
             /* Insertion sort newest-first by t_end_us, tie-break by session_id desc */
             for (uint8_t i = 1u; i < nt; i++) {
-                pui_meter_sess_t key = tmp[i];
+                pui_meter_sess_t key = s_mws->sort_tmp[i];
                 int j = (int)i - 1;
                 while (j >= 0 &&
-                       (tmp[j].t_end_us < key.t_end_us ||
-                        (tmp[j].t_end_us == key.t_end_us &&
-                         strcmp(tmp[j].session_id, key.session_id) < 0))) {
-                    tmp[j + 1] = tmp[j];
+                       (s_mws->sort_tmp[j].t_end_us < key.t_end_us ||
+                        (s_mws->sort_tmp[j].t_end_us == key.t_end_us &&
+                         strcmp(s_mws->sort_tmp[j].session_id, key.session_id) < 0))) {
+                    s_mws->sort_tmp[j + 1] = s_mws->sort_tmp[j];
                     j--;
                 }
-                tmp[j + 1] = key;
+                s_mws->sort_tmp[j + 1] = key;
             }
-            sw->n_arch_sessions = (nt > 9u) ? 9u : nt;
+            sw->n_arch_sessions = (nt > PUI_MAX_SESS_ROWS) ? PUI_MAX_SESS_ROWS : nt;
+            memset(s_mws->sess_dur_s[slot], 0, sizeof s_mws->sess_dur_s[slot]);
+            memset(s_mws->sess_probed[slot], 0, sizeof s_mws->sess_probed[slot]);
             for (uint8_t i = 0; i < sw->n_arch_sessions; i++) {
-                sw->arch_sessions[i] = tmp[i];
+                sw->arch_sessions[i] = s_mws->sort_tmp[i];
+                uint32_t known = sess_span_s(&sw->arch_sessions[i]);
+                if (known > 0u) {
+                    s_mws->sess_dur_s[slot][i] = known;
+                    s_mws->sess_probed[slot][i] = 1u;
+                } else {
+                    for (uint8_t j = 0; j < prev_n; j++) {
+                        if (s_mws->prev_probed[j] != 0u &&
+                            strcmp(s_mws->prev_arch[j].session_id,
+                                   sw->arch_sessions[i].session_id) == 0) {
+                            s_mws->sess_dur_s[slot][i] = s_mws->prev_dur_s[j];
+                            s_mws->sess_probed[slot][i] = s_mws->prev_probed[j];
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
 
-    pui_sess_row_t rows[10];
-    memset(rows, 0, sizeof rows);
+    pui_sess_row_t *rows = s_mws->menu_rows;
+    memset(rows, 0, sizeof s_mws->menu_rows);
     uint8_t nr = 0u;
 
     /* Row 0 (act 30): Live Capture */
     snprintf(rows[nr].title, sizeof rows[nr].title, "Live Capture");
     if (sw->attached) {
-        char dstr[16];
+        char dstr[20];
         uint32_t lspan = (sw->live_st.log_t_end_us > sw->live_st.log_t_start_us)
                        ? (uint32_t)((sw->live_st.log_t_end_us - sw->live_st.log_t_start_us) / 1000000ull)
-                       : 0u;
-        fmt_dur_short(lspan, dstr, sizeof dstr);
+                       : (uint32_t)st->meters[slot].hist_n;
+        pui_core_fmt_elapsed_dhms(lspan, dstr, sizeof dstr);
         snprintf(rows[nr].sub, sizeof rows[nr].sub, "%s %s", dstr,
                  sw->live_st.model[0] ? sw->live_st.model : "USB");
     } else {
@@ -767,18 +939,14 @@ static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch
     nr++;
 
     /* Rows 1..9 (act 31..39): Archived SD captures newest-first for this meter */
-    for (uint8_t i = 0; i < sw->n_arch_sessions && nr < 10u; i++) {
+    for (uint8_t i = 0; i < sw->n_arch_sessions && nr <= PUI_MAX_SESS_ROWS; i++) {
         const pui_meter_sess_t *se = &sw->arch_sessions[i];
         fmt_short_sid(se->session_id, rows[nr].title, sizeof rows[nr].title);
-        char dstr[16];
-        fmt_dur_short(sess_span_s(se), dstr, sizeof dstr);
-        if (se->samples >= 1000u) {
-            snprintf(rows[nr].sub, sizeof rows[nr].sub, "%s %luk",
-                     dstr, (unsigned long)(se->samples / 1000u));
-        } else {
-            snprintf(rows[nr].sub, sizeof rows[nr].sub, "%s %lu",
-                     dstr, (unsigned long)se->samples);
+        uint32_t dur_s = sess_span_s(se);
+        if (dur_s == 0u && s_mws->sess_probed[slot][i] == 1u) {
+            dur_s = s_mws->sess_dur_s[slot][i];
         }
+        fmt_sess_sub(se, dur_s, rows[nr].sub, sizeof rows[nr].sub);
         bool is_sel = sw->viewing_archive &&
                       strcmp(sw->active_sess.session_id, se->session_id) == 0;
         snprintf(rows[nr].badge, sizeof rows[nr].badge, "%s", is_sel ? "ON" : "SD");
@@ -788,6 +956,10 @@ static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch
     }
 
     (void)pui_core_set_sessions_menu_slot(st, slot, rows, nr);
+
+    if (fetch_rpc) {
+        sd_kick_probe_next();
+    }
 }
 
 static void on_core_sessions_req_slot(pui_core_t *st, uint8_t slot, void *ctx) {
@@ -847,6 +1019,9 @@ static int on_core_session_sel_slot(pui_core_t *st, uint8_t slot, int32_t act_id
         snprintf(hdr, sizeof hdr, "ARCHIVE %s", short_id);
 
         uint32_t span = sess_span_s(&sw->active_sess);
+        if (span == 0u && idx < PUI_MAX_SESS_ROWS && s_mws->sess_probed[slot][idx] == 1u) {
+            span = s_mws->sess_dur_s[slot][idx];
+        }
         pui_core_reset_meter_hist_slot(st, slot);
         pui_core_set_archive_mode_slot(st, slot, true, hdr, span);
         (void)sd_launch_job(slot, SD_JOB_LOAD_ARCHIVE, 0u, 1u, 64u, st->meters[slot].gmask);
@@ -890,6 +1065,8 @@ static void poll_usb_meter(void) {
         if (s_mws->slots[k].attached && !slot_seen[k]) {
             sd_abort_slot(k);
             memset(&s_mws->slots[k], 0, sizeof s_mws->slots[k]);
+            memset(s_mws->sess_dur_s[k], 0, sizeof s_mws->sess_dur_s[k]);
+            memset(s_mws->sess_probed[k], 0, sizeof s_mws->sess_probed[k]);
             pui_core_unmount_meter_slot(s_core, k);
         }
     }
@@ -992,6 +1169,10 @@ static void on_core_emit(const char *topic, const char *json, void *ctx) {
         pex_bus_emit(topic, json);
     }
     if (s_have_peer && s_sub_mode > 0 && s_mws) {
+        /* Backpressure: never let 1 Hz patches pile up ahead of user RPC replies */
+        if (strcmp(topic, "pui.patch") == 0 && s_chan.tx_count >= 2u) {
+            return;
+        }
         int n = snprintf(s_mws->tx_frame, sizeof s_mws->tx_frame,
                          "{\"evt\":\"%s\",\"data\":%s}", topic, json);
         if (n > 0 && (size_t)n <= PUI_CHAN_MAX_MSG) {
@@ -1038,18 +1219,36 @@ static void on_chan_rx(const uint8_t *msg, size_t len, void *ctx) {
     }
 }
 
+static int on_tx_retry(void *arg) {
+    (void)arg;
+    s_tx_retry_armed = 0;
+    if (s_running && s_have_peer && s_sub_mode > 0) {
+        pui_chan_kick(&s_chan);
+        sync_ble_status();
+    }
+    return PEX_OK;
+}
+
 /* Send one ATT_MTU-3 chunk over PUI_TO_WATCH (Indicate for ble_central_channel, or Notify) */
 static int on_chan_tx_chunk(const uint8_t *chunk, size_t len, void *ctx) {
     (void)ctx;
     if (!s_have_peer || s_chr_tx < 0 || !chunk || len == 0u) return PEX_ESTATE;
     if (s_sub_mode == 2 && pex_avail(pex_gatt_indicate)) {
-        return pex_gatt_indicate(s_peer_addr, s_chr_tx, chunk, (uint16_t)len);
+        int rc = pex_gatt_indicate(s_peer_addr, s_chr_tx, chunk, (uint16_t)len);
+        if (rc < 0 && !s_tx_retry_armed) {
+            s_tx_retry_armed = 1;
+            pex_sched_after(15u, on_tx_retry, NULL);
+        }
+        return rc;
     }
     if (s_sub_mode == 1 && pex_avail(pex_gatt_notify)) {
         int rc = pex_gatt_notify(s_peer_addr, s_chr_tx, chunk, (uint16_t)len);
         if (rc >= 0) {
             /* Notify has no ATT confirmation event, so advance immediately */
             pui_chan_on_tx_done(&s_chan, 0);
+        } else if (!s_tx_retry_armed) {
+            s_tx_retry_armed = 1;
+            pex_sched_after(15u, on_tx_retry, NULL);
         }
         return rc;
     }
@@ -1121,6 +1320,7 @@ static void on_bt_event(void *arg, const pex_bt_event_t *e) {
             s_chr_rx = s_chr_tx = s_chr_caps = -1;
             s_have_peer = 0;
             s_sub_mode = 0;
+            s_tx_retry_armed = 0;
             pui_chan_reset(&s_chan);
             sync_ble_status();
         }
@@ -1143,6 +1343,7 @@ static void on_bt_event(void *arg, const pex_bt_event_t *e) {
         if (s_have_peer && memcmp(s_peer_addr, e->addr, 6u) == 0) {
             s_have_peer = 0;
             s_sub_mode = 0;
+            s_tx_retry_armed = 0;
             pui_chan_reset(&s_chan);
             sync_ble_status();
             on_core_emit("pui.status", "{\"ble_connected\":false}", NULL);
@@ -1195,6 +1396,7 @@ static int on_tick(void *arg) {
     if (!s_running || !s_core) return PEX_OK;
     pui_chan_kick(&s_chan);
     poll_usb_meter();
+    sd_kick_probe_next();
     bool want_emit = (s_have_peer && s_sub_mode > 0) ||
                      (!pex_avail(pex_bus_has_subs) || pex_bus_has_subs("pui.patch"));
     uint32_t up = pex_ms();
@@ -1303,6 +1505,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         }
         s_have_peer = 0;
         s_sub_mode = 0;
+        s_tx_retry_armed = 0;
         pui_chan_reset(&s_chan);
         if (reason == PEX_DEINIT) free_state();
         return PEX_OK;

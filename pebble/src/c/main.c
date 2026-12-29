@@ -8,6 +8,10 @@
 #include "pui_widgets.h"
 #include "pui_graph.h"
 
+#if defined(PBL_TOUCH) && defined(_PBL_API_EXISTS_tap_recognizer_create)
+#define PUI_HAS_TOUCH 1
+#endif
+
 static uint32_t now_ms_approx(void) {
   time_t sec = 0;
   uint16_t ms = 0;
@@ -52,7 +56,7 @@ typedef struct {
   uint32_t   id;
   uint32_t   sent_ms;
   rpc_kind_t kind;
-  char       path[32];
+  char       path[PUI_W_PATH_CAP + 4];
 } rpc_tag_t;
 
 typedef enum {
@@ -83,7 +87,7 @@ static union {
 #define s_mini_tmp   (s_scratch.mini_graph)
 
 static rpc_tag_t   s_rpcs[MAX_INFLIGHT_RPCS];
-static char        s_nav_paths[PUI_MAX_NAV_DEPTH][28];
+static char        s_nav_paths[PUI_MAX_NAV_DEPTH][PUI_W_PATH_CAP + 4];
 static pui_toast_t s_toast;
 
 static struct {
@@ -144,8 +148,8 @@ static struct {
   bool        d_urgent;
   bool        d_local_err_new;
 
-  char        scr_last_path[28];
-  char        saved_gpath[28];
+  char        scr_last_path[PUI_W_PATH_CAP + 4];
+  char        saved_gpath[PUI_W_PATH_CAP + 4];
   char        d_last_err[14];
 } s_st;
 
@@ -166,12 +170,12 @@ static bool tx_send_tracked(int n, uint32_t id, rpc_kind_t kind, const char *pat
   return pui_transport_send(s_tx_tmp, (size_t)n);
 }
 
-static bool rpc_take(uint32_t id, rpc_kind_t *out_kind, char out_path[32],
+static bool rpc_take(uint32_t id, rpc_kind_t *out_kind, char out_path[PUI_W_PATH_CAP + 4],
                      uint32_t *out_sent_ms) {
   for (int i = 0; i < MAX_INFLIGHT_RPCS; i++) {
     if (s_rpcs[i].id == id) {
       if (out_kind) *out_kind = s_rpcs[i].kind;
-      if (out_path) memcpy(out_path, s_rpcs[i].path, 32);
+      if (out_path) memcpy(out_path, s_rpcs[i].path, sizeof(s_rpcs[i].path));
       if (out_sent_ms) *out_sent_ms = s_rpcs[i].sent_ms;
       s_rpcs[i].id = 0;
       s_rpcs[i].kind = RPC_NONE;
@@ -567,6 +571,7 @@ static void restore_saved_graph_view(bool apply_backfill) {
     if (s_st.saved_view_count >= 8u) g->view_count = s_st.saved_view_count;
     g->pan_offset = s_st.saved_pan_offset;
     g->buf_end_age = s_st.saved_buf_end_age;
+    g->live_accum = 0u;
     if (s_st.saved_stride >= 1u) g->stride = s_st.saved_stride;
     if (apply_backfill) {
       bool need_backfill = s_st.saved_backfill && (s_st.saved_buf_end_age > 0u || s_st.saved_stride > 1u);
@@ -630,6 +635,25 @@ static void graph_fire_prefetch(uint32_t req_end_age, uint16_t req_stride, uint8
   s_st.g_pending_refetch = false;
   s_st.g_inflight_ms = now;
   s_st.g_rpc_id = send_pui_act(s_screen.path, "91", "view", true, packed, false, false);
+}
+
+static void graph_jump_to_live(pui_graph_t *g) {
+  if (!g || !g->nav_enabled) return;
+  cancel_timer(&s_st.g_sync_timer);
+  cancel_timer(&s_st.g_load_timer);
+  g->pan_offset = 0u;
+  g->buf_end_age = 0u;
+  g->stride = 1u;
+  g->live_accum = 0u;
+  g->nav_mode = 0u;
+  g->loading = false;
+  s_st.g_hold_streak = 0u;
+  s_st.g_dir = 0;
+  s_st.g_inflight = false;
+  s_st.g_pending_refetch = false;
+  graph_fire_prefetch(0u, 1u, 2u, false);
+  vibes_short_pulse();
+  if (s_st.scr_canvas) layer_mark_dirty(s_st.scr_canvas);
 }
 
 static void graph_maybe_prefetch(pui_graph_t *g, bool force_settle) {
@@ -813,6 +837,10 @@ static void scr_canvas_step(int8_t dir) {
         uint32_t next = (uint32_t)g->pan_offset + step;
         g->pan_offset = (uint16_t)(next > max_pan ? max_pan : next);
       } else {
+        if (g->pan_offset == 0u && g->buf_end_age > 0u) {
+          graph_jump_to_live(g);
+          return;
+        }
         g->pan_offset = (g->pan_offset > step) ? (uint16_t)(g->pan_offset - step) : 0;
       }
     }
@@ -869,6 +897,195 @@ static void scr_menu_ccp_wrap(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_BACK, scr_canvas_back);
 }
 
+#ifdef PUI_HAS_TOUCH
+static Recognizer *s_scr_recs[3];
+static uint8_t     s_scr_rec_n;
+static uint8_t     s_scr_touch_mode; /* 0=menu/bridge, 1=canvas, 2=graph */
+static AppTimer   *s_scr_touch_timer;
+static uint16_t    s_touch_pan_base;
+static uint8_t     s_touch_view_base;
+static int16_t     s_touch_prev_delta;
+static bool        s_touch_snapped_live;
+
+static void scr_detach_recognizers(Window *w) {
+  for (uint8_t i = 0; i < s_scr_rec_n; i++) {
+    if (s_scr_recs[i]) {
+      window_detach_recognizer(w, s_scr_recs[i]);
+      recognizer_destroy(s_scr_recs[i]);
+      s_scr_recs[i] = NULL;
+    }
+  }
+  s_scr_rec_n = 0;
+}
+
+static void scr_add_rec(Window *w, Recognizer *r) {
+  if (!r || s_scr_rec_n >= 3) return;
+  window_attach_recognizer(w, r);
+  s_scr_recs[s_scr_rec_n++] = r;
+}
+
+static void scr_canvas_tap_cb(const Recognizer *r, RecognizerEvent ev) {
+  if (ev != RecognizerEvent_Completed) return;
+  GPoint pt = tap_recognizer_get_tap_point(r);
+  if (pt.y < 36) {
+    scr_canvas_back(NULL, NULL);
+    return;
+  }
+  scr_canvas_sel(NULL, NULL);
+}
+
+static void scr_canvas_swipe_cb(const Recognizer *r, RecognizerEvent ev) {
+  if (ev != RecognizerEvent_Completed) return;
+  SwipeDirection d = swipe_recognizer_get_direction(r);
+  if (d == SwipeDirection_Right) scr_canvas_back(NULL, NULL);
+  else if (d == SwipeDirection_Up) scr_canvas_dn(NULL, NULL);
+  else if (d == SwipeDirection_Down) scr_canvas_up(NULL, NULL);
+}
+
+static void scr_graph_tap_cb(const Recognizer *r, RecognizerEvent ev) {
+  if (ev != RecognizerEvent_Completed || !s_st.scr_win) return;
+  GPoint pt = tap_recognizer_get_tap_point(r);
+  GRect b = layer_get_bounds(window_get_root_layer(s_st.scr_win));
+  if (pt.y < 36) {
+    scr_canvas_back(NULL, NULL);
+    return;
+  }
+  if (pt.y >= b.size.h - 28) {
+    scr_canvas_lsel(NULL, NULL);
+    return;
+  }
+  if (s_screen.kind == PUI_KIND_CANVAS && s_screen.u.canvas.has_graph &&
+      s_screen.u.canvas.graph.nav_enabled) {
+    pui_graph_t *g = &s_screen.u.canvas.graph;
+    if ((g->pan_offset > 0u || g->buf_end_age > 0u) &&
+        pt.y >= 36 && pt.y <= PBL_IF_ROUND_ELSE(96, 78) && pt.x >= b.size.w / 2) {
+      graph_jump_to_live(g);
+      return;
+    }
+  }
+  scr_canvas_sel(NULL, NULL);
+}
+
+static void scr_graph_pan_h_cb(const Recognizer *r, RecognizerEvent ev) {
+  if (s_screen.kind != PUI_KIND_CANVAS || !s_screen.u.canvas.has_graph ||
+      !s_screen.u.canvas.graph.nav_enabled) return;
+  pui_graph_t *g = &s_screen.u.canvas.graph;
+  uint8_t total = graph_max_series_pts(g);
+  if (total < 2) return;
+  if (g->view_count == 0) g->view_count = total;
+  uint8_t vis = (g->view_count < total) ? g->view_count : total;
+  uint16_t max_pan = (total > vis) ? (uint16_t)(total - vis) : 0;
+
+  if (ev == RecognizerEvent_Started) {
+    s_touch_pan_base = g->pan_offset;
+    s_touch_prev_delta = 0;
+    s_touch_snapped_live = false;
+    g->nav_mode = 1;
+    if (s_st.scr_canvas) layer_mark_dirty(s_st.scr_canvas);
+  } else if (ev == RecognizerEvent_Updated) {
+    if (s_touch_snapped_live) return;
+    int16_t dx = pan_recognizer_get_delta_since_start(r).x;
+    int16_t plot_w = PBL_DISPLAY_WIDTH - 16;
+    if (plot_w < 60) plot_w = 60;
+    int32_t d_pts = (int32_t)dx * (int32_t)vis / plot_w;
+    int32_t next = (int32_t)s_touch_pan_base + d_pts;
+    int32_t overshoot_px = (int32_t)dx + ((int32_t)s_touch_pan_base * (int32_t)plot_w) / (int32_t)vis;
+    if (overshoot_px < -15 && g->buf_end_age > 0u) {
+      s_touch_snapped_live = true;
+      graph_jump_to_live(g);
+      return;
+    }
+    if (next < 0) next = 0;
+    if (next > max_pan) next = max_pan;
+    int8_t dir = (dx > s_touch_prev_delta) ? -1 : (dx < s_touch_prev_delta ? +1 : 0);
+    s_touch_prev_delta = dx;
+    g->pan_offset = (uint16_t)next;
+    if (dir != 0) graph_track_hold(dir);
+    if (s_st.scr_canvas) layer_mark_dirty(s_st.scr_canvas);
+    graph_maybe_prefetch(g, false);
+    graph_schedule_sync();
+  } else if (ev == RecognizerEvent_Completed) {
+    if (s_touch_snapped_live) {
+      s_touch_snapped_live = false;
+      return;
+    }
+    graph_maybe_prefetch(g, true);
+    graph_schedule_sync();
+  }
+}
+
+static void scr_graph_pan_v_cb(const Recognizer *r, RecognizerEvent ev) {
+  if (s_screen.kind != PUI_KIND_CANVAS || !s_screen.u.canvas.has_graph ||
+      !s_screen.u.canvas.graph.nav_enabled) return;
+  pui_graph_t *g = &s_screen.u.canvas.graph;
+  uint8_t total = graph_max_series_pts(g);
+  if (total < 2) return;
+
+  if (ev == RecognizerEvent_Started) {
+    s_touch_view_base = g->view_count ? g->view_count : total;
+    s_touch_prev_delta = 0;
+    g->nav_mode = 0;
+    if (s_st.scr_canvas) layer_mark_dirty(s_st.scr_canvas);
+  } else if (ev == RecognizerEvent_Updated) {
+    int16_t dy = pan_recognizer_get_delta_since_start(r).y;
+    int32_t next = (int32_t)s_touch_view_base + ((int32_t)dy * (int32_t)s_touch_view_base) / 100;
+    if (next < 8) next = 8;
+    if (next > PUI_GRAPH_MAX_PTS) next = PUI_GRAPH_MAX_PTS;
+    if (total >= 8u && next > total) next = total;
+    int8_t dir = (dy > s_touch_prev_delta) ? +1 : (dy < s_touch_prev_delta ? -1 : 0);
+    s_touch_prev_delta = dy;
+    g->view_count = (uint8_t)next;
+    uint8_t vis = (g->view_count < total) ? g->view_count : total;
+    uint16_t max_pan = (total > vis) ? (uint16_t)(total - vis) : 0;
+    if (g->pan_offset > max_pan) g->pan_offset = max_pan;
+    if (dir != 0) graph_track_hold(dir);
+    if (s_st.scr_canvas) layer_mark_dirty(s_st.scr_canvas);
+    graph_maybe_prefetch(g, false);
+    graph_schedule_sync();
+  } else if (ev == RecognizerEvent_Completed) {
+    graph_maybe_prefetch(g, true);
+    graph_schedule_sync();
+  }
+}
+
+static void scr_apply_touch_mode(Window *w) {
+  if (!w || !s_st.scr_win || w != s_st.scr_win) return;
+  uint8_t want = 0;
+  if (s_st.scr_mode == PUI_KIND_CANVAS) {
+    want = (s_screen.u.canvas.has_graph && s_screen.u.canvas.graph.nav_enabled) ? 2 : 1;
+  }
+  if (want == s_scr_touch_mode) return;
+  scr_detach_recognizers(w);
+  s_scr_touch_mode = want;
+  if (want == 0) {
+    window_set_touch_bridge_disabled(w, false);
+  } else if (want == 1) {
+    window_set_touch_bridge_disabled(w, true);
+    scr_add_rec(w, tap_recognizer_create(scr_canvas_tap_cb, NULL));
+    scr_add_rec(w, swipe_recognizer_create(scr_canvas_swipe_cb, NULL,
+                                           SwipeDirection_Up | SwipeDirection_Down | SwipeDirection_Right));
+  } else {
+    window_set_touch_bridge_disabled(w, true);
+    scr_add_rec(w, tap_recognizer_create(scr_graph_tap_cb, NULL));
+    scr_add_rec(w, pan_recognizer_create(scr_graph_pan_h_cb, NULL, PanAxis_Horizontal));
+    scr_add_rec(w, pan_recognizer_create(scr_graph_pan_v_cb, NULL, PanAxis_Vertical));
+  }
+}
+
+static void scr_touch_mode_timer_cb(void *ctx) {
+  (void)ctx;
+  s_scr_touch_timer = NULL;
+  scr_apply_touch_mode(s_st.scr_win);
+}
+
+static void scr_update_touch_mode(Window *w) {
+  if (!w) return;
+  /* Defer recognizer re-attachment out of any active touch/swipe dispatch callback */
+  cancel_timer(&s_scr_touch_timer);
+  s_scr_touch_timer = app_timer_register(15, scr_touch_mode_timer_cb, NULL);
+}
+#endif
+
 static void scr_attach_mode(Window *w, uint8_t kind) {
   Layer *root = window_get_root_layer(w);
   GRect b = layer_get_bounds(root);
@@ -888,6 +1105,9 @@ static void scr_attach_mode(Window *w, uint8_t kind) {
       }
     }
     if (s_st.scr_canvas) layer_mark_dirty(s_st.scr_canvas);
+#ifdef PUI_HAS_TOUCH
+    scr_update_touch_mode(w);
+#endif
     return;
   }
 
@@ -927,6 +1147,9 @@ static void scr_attach_mode(Window *w, uint8_t kind) {
     layer_add_child(root, s_st.scr_canvas);
     window_set_click_config_provider_with_context(w, scr_canvas_clicks, NULL);
   }
+#ifdef PUI_HAS_TOUCH
+  scr_update_touch_mode(w);
+#endif
 }
 
 static void scr_win_load(Window *w) {
@@ -935,6 +1158,12 @@ static void scr_win_load(Window *w) {
 
 static void scr_win_unload(Window *w) {
   graph_stop_nav();
+#ifdef PUI_HAS_TOUCH
+  cancel_timer(&s_scr_touch_timer);
+  for (uint8_t i = 0; i < 3; i++) s_scr_recs[i] = NULL;
+  s_scr_rec_n = 0;
+  s_scr_touch_mode = 0;
+#endif
   if (s_st.scr_menu) { menu_layer_destroy(s_st.scr_menu); s_st.scr_menu = NULL; }
   if (s_st.scr_canvas) { layer_destroy(s_st.scr_canvas); s_st.scr_canvas = NULL; }
   s_st.scr_mode = PUI_KIND_NONE;
@@ -1288,9 +1517,22 @@ static void draw_home_mini_graph(GContext *ctx, const pui_mini_graph_t *mg, GRec
 #define HOME_IS_LARGE 0
 #endif
 
+#ifdef PUI_HAS_TOUCH
+typedef struct {
+  int16_t y0;
+  int16_t y1;
+  uint8_t wi;
+} home_card_hit_t;
+static home_card_hit_t s_home_hits[4];
+static uint8_t         s_home_hit_n;
+#endif
+
 static void home_draw(Layer *layer, GContext *ctx) {
   uint32_t t0 = now_ms_approx();
   GRect b = layer_get_bounds(layer);
+#ifdef PUI_HAS_TOUCH
+  s_home_hit_n = 0;
+#endif
   const int16_t pad = HOME_IS_ROUND ? (HOME_IS_LARGE ? 30 : 22) : (HOME_IS_LARGE ? 6 : 4);
   GFont f14  = fonts_get_system_font(FONT_KEY_GOTHIC_14);
   GFont f14b = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
@@ -1367,8 +1609,16 @@ static void home_draw(Layer *layer, GContext *ctx) {
   int16_t avail_h = (int16_t)(b.size.h - y - foot_h);
   const uint8_t max_vis = (!HOME_IS_ROUND && HOME_IS_LARGE) ? 3u : 2u;
   uint8_t visible = (s_home.count < max_vis) ? s_home.count : max_vis;
-  int16_t max_ch = HOME_IS_LARGE ? (visible <= 2 ? (HOME_IS_ROUND ? 74 : 78) : 56)
-                                 : (visible == 1 ? 68 : (HOME_IS_ROUND ? 54 : 58));
+  int16_t max_ch;
+#if HOME_IS_LARGE
+#if HOME_IS_ROUND
+  max_ch = (visible == 1) ? 104 : 74;
+#else
+  max_ch = (visible == 1) ? 120 : (visible == 2 ? 88 : 58);
+#endif
+#else
+  max_ch = (visible == 1) ? 68 : (HOME_IS_ROUND ? 54 : 58);
+#endif
   int16_t card_h = (int16_t)((avail_h - (visible - 1) * gap) / visible);
   if (card_h > max_ch) card_h = max_ch;
   if (card_h < 40) card_h = 40;
@@ -1386,6 +1636,14 @@ static void home_draw(Layer *layer, GContext *ctx) {
     const pui_widget_t *w = &s_home.widgets[wi];
     bool sel = (wi == s_st.home_sel);
     GRect cr = GRect(pad, y, b.size.w - 2 * pad, card_h);
+#ifdef PUI_HAS_TOUCH
+    if (s_home_hit_n < 4) {
+      s_home_hits[s_home_hit_n].y0 = cr.origin.y;
+      s_home_hits[s_home_hit_n].y1 = (int16_t)(cr.origin.y + cr.size.h);
+      s_home_hits[s_home_hit_n].wi = wi;
+      s_home_hit_n++;
+    }
+#endif
 
     GColor cbg = PBL_IF_COLOR_ELSE(sel ? GColorCobaltBlue : GColorOxfordBlue,
                                    sel ? GColorWhite : GColorBlack);
@@ -1458,8 +1716,10 @@ static void home_draw(Layer *layer, GContext *ctx) {
                HOME_IS_ROUND ? GTextAlignmentCenter : GTextAlignmentLeft, csub);
     } else if (w->style == PUI_WSTYLE_GRAPH && w->mini_slot >= 0 &&
                w->mini_slot < (int8_t)s_home.mini_graph_count) {
+      bool has_sub = (w->sub[0] != '\0' || w->sub2[0] != '\0');
+      int16_t sub_h = has_sub ? (HOME_IS_LARGE ? 19 : 15) : 0;
 #if HOME_IS_LARGE
-      if (has_icon) {
+      if (has_icon && !has_sub && cr.size.h >= 68) {
         pui_draw_icon(ctx, GRect(tx, cr.origin.y + (cr.size.h - 24) / 2, 24, 24),
                       w->icon_id, w->icon_hash, w->color, sel);
         tx = (int16_t)(tx + 28);
@@ -1468,8 +1728,29 @@ static void home_draw(Layer *layer, GContext *ctx) {
       int16_t tw = (int16_t)(ix + iw - tx);
       draw_card_hdr(ctx, tx, tw, w->title, (int16_t)(cr.origin.y + 1), f14b, cfg,
                     w->val, (int16_t)(cr.origin.y + 1), f14b, 17, 68, accent);
+      int16_t gh = (int16_t)(cr.size.h - 19 - sub_h - (has_sub ? 1 : 3));
+      if (gh < 12) gh = 12;
       draw_home_mini_graph(ctx, &s_home.mini_graphs[w->mini_slot],
-                           GRect(tx, cr.origin.y + 19, tw, cr.size.h - 22));
+                           GRect(tx, cr.origin.y + 18, tw, gh));
+      if (has_sub) {
+        GFont sf2 = HOME_IS_LARGE ? f18b : f14b;
+        GColor sub2_col = PBL_IF_COLOR_ELSE(sel ? GColorYellow : pui_gcolor(w->sub2_color, GColorYellow), cfg);
+        int16_t sub2_w = 0;
+        if (w->sub2[0]) {
+          sub2_w = (int16_t)(measure_w(w->sub2, sf2, iw) + 4);
+          int16_t max_s2w = (int16_t)(iw * 62 / 100);
+          if (sub2_w > max_s2w) sub2_w = max_s2w;
+          int16_t s2y = (int16_t)(cr.origin.y + cr.size.h - (HOME_IS_LARGE ? 21 : 17));
+          draw_txt(ctx, w->sub2, sf2,
+                   GRect((int16_t)(ix + iw - sub2_w), s2y, sub2_w, HOME_IS_LARGE ? 21 : 17),
+                   GTextAlignmentRight, sub2_col);
+        }
+        if (w->sub[0]) {
+          int16_t sub_w = (int16_t)(iw - (sub2_w ? (sub2_w + 4) : 0));
+          int16_t sy = (int16_t)(cr.origin.y + cr.size.h - (HOME_IS_LARGE ? 18 : 16));
+          draw_txt(ctx, w->sub, f14, GRect(ix, sy, sub_w, 16), GTextAlignmentLeft, csub);
+        }
+      }
     } else {
       if (has_icon) {
         pui_draw_icon(ctx, GRect(tx, cr.origin.y + (cr.size.h - 24) / 2, 24, 24),
@@ -1485,7 +1766,19 @@ static void home_draw(Layer *layer, GContext *ctx) {
         draw_home_bar(ctx, GRect(tx, cr.origin.y + cr.size.h - 10, tw, 6),
                       w->bar_pct, 2, GColorBlack, cfg, accent);
       } else {
-        draw_txt(ctx, w->sub, f14, GRect(tx, cr.origin.y + cr.size.h - 18, tw, 16),
+        int16_t sub2_w = 0;
+        if (w->sub2[0]) {
+          GFont sf2 = HOME_IS_LARGE ? f18b : f14b;
+          GColor sub2_col = PBL_IF_COLOR_ELSE(sel ? GColorYellow : pui_gcolor(w->sub2_color, GColorYellow), cfg);
+          sub2_w = (int16_t)(measure_w(w->sub2, sf2, tw) + 4);
+          if (sub2_w > tw * 60 / 100) sub2_w = (int16_t)(tw * 60 / 100);
+          draw_txt(ctx, w->sub2, sf2,
+                   GRect((int16_t)(tx + tw - sub2_w), cr.origin.y + cr.size.h - (HOME_IS_LARGE ? 21 : 17),
+                         sub2_w, HOME_IS_LARGE ? 21 : 17),
+                   GTextAlignmentRight, sub2_col);
+        }
+        draw_txt(ctx, w->sub, f14,
+                 GRect(tx, cr.origin.y + cr.size.h - 18, (int16_t)(tw - (sub2_w ? sub2_w + 3 : 0)), 16),
                  GTextAlignmentLeft, csub);
       }
     }
@@ -1556,11 +1849,60 @@ static void home_clicks(void *ctx) {
   window_long_click_subscribe(BUTTON_ID_SELECT, 600, home_long_sel, NULL);
 }
 
+#ifdef PUI_HAS_TOUCH
+static void home_tap_cb(const Recognizer *r, RecognizerEvent ev) {
+  if (ev != RecognizerEvent_Completed || !s_st.home_win) return;
+  GPoint pt = tap_recognizer_get_tap_point(r);
+  GRect b = layer_get_bounds(window_get_root_layer(s_st.home_win));
+  if (pt.y < (HOME_IS_ROUND ? 42 : 24)) {
+    if (pui_transport_state() == PUI_LINK_READY) send_pui_open("/", true);
+    else pui_transport_reconnect();
+    return;
+  }
+  if (pt.y >= b.size.h - (HOME_IS_ROUND ? 38 : 24)) {
+    push_util_menu(UTIL_DECK_EDIT);
+    return;
+  }
+  for (uint8_t i = 0; i < s_home_hit_n; i++) {
+    if (pt.y >= s_home_hits[i].y0 && pt.y <= s_home_hits[i].y1) {
+      s_st.home_sel = s_home_hits[i].wi;
+      if (s_st.home_layer) layer_mark_dirty(s_st.home_layer);
+      home_sel(NULL, NULL);
+      return;
+    }
+  }
+  home_sel(NULL, NULL);
+}
+
+static void home_swipe_cb(const Recognizer *r, RecognizerEvent ev) {
+  if (ev != RecognizerEvent_Completed) return;
+  SwipeDirection d = swipe_recognizer_get_direction(r);
+  if (d == SwipeDirection_Up) home_dn(NULL, NULL);
+  else if (d == SwipeDirection_Down) home_up(NULL, NULL);
+  else if (d == SwipeDirection_Left) {
+    if (pui_transport_state() == PUI_LINK_READY) send_pui_open("/", true);
+  }
+}
+#endif
+
 static void home_load(Window *w) {
   Layer *root = window_get_root_layer(w);
   s_st.home_layer = layer_create(layer_get_bounds(root));
   layer_set_update_proc(s_st.home_layer, home_draw);
   layer_add_child(root, s_st.home_layer);
+#ifdef PUI_HAS_TOUCH
+  window_set_touch_bridge_disabled(w, true);
+  window_attach_recognizer(w, tap_recognizer_create(home_tap_cb, NULL));
+  window_attach_recognizer(w, swipe_recognizer_create(home_swipe_cb, NULL,
+                                                      SwipeDirection_Up | SwipeDirection_Down | SwipeDirection_Left));
+#endif
+}
+
+static void home_appear(Window *w) {
+  (void)w;
+  if (pui_transport_state() == PUI_LINK_READY) {
+    send_pui_home();
+  }
 }
 
 static void home_unload(Window *w) {
@@ -1751,7 +2093,7 @@ static void on_pui_rx(const char *json, size_t len) {
     bool ok = true;
     pui_json_get_bool(json, len, "ok", &ok);
     rpc_kind_t rkind = RPC_NONE;
-    char rpath[32];
+    char rpath[PUI_W_PATH_CAP + 4];
     rpath[0] = '\0';
     uint32_t rsent_ms = 0;
     bool known = rpc_take(rid, &rkind, rpath, &rsent_ms);
@@ -1866,6 +2208,9 @@ static void on_link_state(pui_link_state_t st, pui_xport_kind_t kind) {
 }
 
 static void init(void) {
+#if defined(PBL_TOUCH) && defined(_PBL_API_EXISTS_app_touch_navigation_enable)
+  app_touch_navigation_enable(true);
+#endif
   pui_cache_init();
 
   uint32_t h = 0;
@@ -1878,6 +2223,7 @@ static void init(void) {
   window_set_click_config_provider(s_st.home_win, home_clicks);
   window_set_window_handlers(s_st.home_win, (WindowHandlers){
     .load   = home_load,
+    .appear = home_appear,
     .unload = home_unload,
   });
   window_stack_push(s_st.home_win, true);

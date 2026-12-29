@@ -49,18 +49,36 @@
 #define PUI_GRAPH_MAX_YLINES    8
 #define PUI_EL_ID_CAP           16
 #define PUI_EL_T_CAP            36
+#define PUI_EL_V_CAP            20
 #define PUI_EL_S_CAP            28
 #define PUI_EL_TO_CAP           28
+#define PUI_BIND_CAP            32
+#define PUI_W_PATH_CAP          28
+#define PUI_W_TITLE_CAP         24
+#define PUI_W_VAL_CAP           20
+#define PUI_W_SUB_CAP           28
+#define PUI_W_SUB2_CAP          16
+#define PUI_MODAL_BODY_CAP      88
+#define PUI_TOAST_CAP           48
 #else
 #define PUI_MAX_MENU_ROWS       10
 #define PUI_MAX_CANVAS_ELEMS    9
 #define PUI_MAX_CATALOG_WIDGETS 8
-#define PUI_GRAPH_MAX_PTS       48
+#define PUI_GRAPH_MAX_PTS       40
 #define PUI_GRAPH_MAX_YLINES    4
 #define PUI_EL_ID_CAP           12
-#define PUI_EL_T_CAP            32
-#define PUI_EL_S_CAP            24
-#define PUI_EL_TO_CAP           24
+#define PUI_EL_T_CAP            28
+#define PUI_EL_V_CAP            16
+#define PUI_EL_S_CAP            20
+#define PUI_EL_TO_CAP           20
+#define PUI_BIND_CAP            20
+#define PUI_W_PATH_CAP          20
+#define PUI_W_TITLE_CAP         20
+#define PUI_W_VAL_CAP           16
+#define PUI_W_SUB_CAP           22
+#define PUI_W_SUB2_CAP          12
+#define PUI_MODAL_BODY_CAP      56
+#define PUI_TOAST_CAP           32
 #endif
 #define PUI_MAX_HOME_WIDGETS    8
 #define PUI_MAX_NAV_DEPTH       4
@@ -184,8 +202,9 @@ typedef struct {
   uint32_t           buf_end_age; /* samples behind LIVE of buffer's rightmost point */
   uint32_t           total_hist;  /* total server history samples available (0 = local only) */
   uint32_t           sample_ms;   /* ms per raw sample for time labels (0 = sample count) */
+  uint16_t           live_accum;  /* live tick accumulator for zoomed-out (stride > 1) live following */
   uint8_t            series_mask; /* bit i = series[i] visible (default 0x1F) */
-  char               opt_path[32];/* screen path opened on 1s Long-Select */
+  char               opt_path[PUI_BIND_CAP];/* screen path opened on 1s Long-Select */
 } pui_graph_t;
 
 /* ---- Menu Screen ---- */
@@ -236,7 +255,7 @@ typedef struct {
   uint32_t icon_hash;
   char     id[PUI_EL_ID_CAP];
   char     t[PUI_EL_T_CAP];  /* title / text / key */
-  char     v[20];            /* primary value / badge */
+  char     v[PUI_EL_V_CAP];  /* primary value / badge */
   char     s[PUI_EL_S_CAP];  /* subtitle */
   char     to[PUI_EL_TO_CAP];/* optional click target */
   uint8_t  type;       /* pui_elem_type_t */
@@ -259,10 +278,10 @@ typedef struct {
   pui_elem_t  elems[PUI_MAX_CANVAS_ELEMS];
   bool        has_graph;
   pui_graph_t graph;
-  char        on_select[32];
-  char        on_up[32];
-  char        on_down[32];
-  char        on_long_select[32];
+  char        on_select[PUI_BIND_CAP];
+  char        on_up[PUI_BIND_CAP];
+  char        on_down[PUI_BIND_CAP];
+  char        on_long_select[PUI_BIND_CAP];
 } pui_canvas_t;
 
 typedef enum {
@@ -273,7 +292,7 @@ typedef enum {
 
 typedef struct {
   uint8_t  kind;
-  char     path[36];
+  char     path[PUI_W_PATH_CAP + 8];
   uint32_t hash;
   union {
     pui_menu_t   menu;
@@ -308,12 +327,14 @@ typedef struct {
 typedef struct {
   uint32_t icon_hash;
   char     id[20];
-  char     path[28];
-  char     title[24];
-  char     val[20];
-  char     sub[28];
+  char     path[PUI_W_PATH_CAP];
+  char     title[PUI_W_TITLE_CAP];
+  char     val[PUI_W_VAL_CAP];
+  char     sub[PUI_W_SUB_CAP];
+  char     sub2[PUI_W_SUB2_CAP];
   uint8_t  icon_id;
   uint8_t  color;
+  uint8_t  sub2_color;
   int8_t   bar_pct;   /* -1 = none, 0..100 = bar */
   uint8_t  style;     /* PUI_WSTYLE_* */
   int8_t   mini_slot; /* -1 = none, 0..PUI_HOME_MINI_MAX-1 */
@@ -356,11 +377,11 @@ typedef struct {
   uint8_t kind;
   uint8_t mode;    /* pui_adj_mode_t */
   uint8_t fmt;     /* pui_adj_fmt_t */
-  char    id[24];
-  char    path[32];
-  char    title[28];
-  char    body[88];
-  char    hint[32];
+  char    id[PUI_W_TITLE_CAP];
+  char    path[PUI_W_PATH_CAP + 4];
+  char    title[PUI_W_TITLE_CAP];
+  char    body[PUI_MODAL_BODY_CAP];
+  char    hint[PUI_BIND_CAP];
   char    unit[10];
   int32_t min_val;
   int32_t max_val;
@@ -372,7 +393,7 @@ typedef struct {
 } pui_modal_t;
 
 typedef struct {
-  char     text[48];
+  char     text[PUI_TOAST_CAP];
   uint8_t  color;
   uint16_t duration_ms;
 } pui_toast_t;

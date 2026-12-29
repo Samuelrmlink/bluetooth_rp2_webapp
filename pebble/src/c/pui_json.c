@@ -1000,6 +1000,7 @@ static void parse_widget_obj(const char *obj, size_t len, pui_widget_t *w,
                              pui_home_t *home_opt, int8_t idx_opt) {
   memset(w, 0, sizeof(*w));
   w->color = PUI_COLOR_CYAN;
+  w->sub2_color = PUI_COLOR_YELLOW;
   w->bar_pct = -1;
   w->style = PUI_WSTYLE_DEFAULT;
   w->mini_slot = -1;
@@ -1495,6 +1496,11 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
         pui_widget_t *w = &home->widgets[widget_idx];
         if (eid_n == 1 || strcmp(eid, "1") == 0) {
           copy_str(w->sub, sizeof(w->sub), txt);
+        } else if (eid_n == 2 || strcmp(eid, "2") == 0) {
+          copy_str(w->sub2, sizeof(w->sub2), txt);
+          if (nv >= 3 && v[2].type == PUI_J_NUM) {
+            w->sub2_color = pui_parse_color(v[2].p, v[2].len);
+          }
         } else {
           had_widget_t0 = true;
           copy_str(w->val, sizeof(w->val), txt);
@@ -1628,6 +1634,7 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
     size_t cur = 0;
     pui_jval_t tup;
     uint8_t appended_max = 0;
+    uint8_t stride_live_max = 0;
     uint8_t skipped_live_max = 0;
     bool any_replaced = false;
     while (pui_json_arr_next(gv.p, gv.len, &cur, &tup)) {
@@ -1667,16 +1674,35 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
       if (repl != 0 || s->count == 0) {
         push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, s_tmp_gpts, n, true);
         if (repl != 0) any_replaced = true;
-      } else {
-        /* Only append live 1:1 samples when buffer right edge is LIVE (buf_end_age==0, stride==1) */
-        if (target_g->nav_enabled && (target_g->buf_end_age > 0u || target_g->stride > 1u)) {
-          if ((uint8_t)n > skipped_live_max) skipped_live_max = (uint8_t)n;
+      } else if (target_g->nav_enabled && (target_g->buf_end_age > 0u || target_g->pan_offset > 0u)) {
+        /* Pin historical viewport while viewing history; age advances below */
+        if ((uint8_t)n > skipped_live_max) skipped_live_max = (uint8_t)n;
+      } else if (target_g->nav_enabled && target_g->stride > 1u) {
+        /* Zoomed-out LIVE following: update rightmost point immediately, shift every `stride` ticks */
+        if ((uint32_t)target_g->live_accum + (uint32_t)n >= (uint32_t)target_g->stride) {
+          push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, &s_tmp_gpts[n - 1], 1, false);
         } else {
-          push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, s_tmp_gpts, n, false);
-          if ((uint8_t)n > appended_max) appended_max = (uint8_t)n;
+          s->pts[s->count - 1] = s_tmp_gpts[n - 1];
         }
+        if ((uint8_t)n > stride_live_max) stride_live_max = (uint8_t)n;
+      } else {
+        push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, s_tmp_gpts, n, false);
+        if ((uint8_t)n > appended_max) appended_max = (uint8_t)n;
       }
       changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
+    }
+    if (target_g && (any_replaced || has_new_window)) {
+      target_g->live_accum = 0u;
+    }
+    if (target_g && stride_live_max > 0u) {
+      uint32_t acc = (uint32_t)target_g->live_accum + (uint32_t)stride_live_max;
+      target_g->live_accum = (acc >= (uint32_t)target_g->stride) ? 0u : (uint16_t)acc;
+      if (!has_gtot && target_g->total_hist > 0u) {
+        target_g->total_hist += (uint32_t)stride_live_max;
+      }
+    }
+    if (target_g && appended_max > 0u && !has_gtot && target_g->total_hist > 0u) {
+      target_g->total_hist += (uint32_t)appended_max;
     }
     if (target_g && skipped_live_max > 0u) {
       target_g->buf_end_age += (uint32_t)skipped_live_max;
@@ -1716,15 +1742,6 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
           target_g->pan_offset = (uint16_t)(np > max_pan ? max_pan : np);
         }
       }
-    } else if (target_g && appended_max > 0u && target_g->nav_enabled && target_g->pan_offset > 0u) {
-      uint8_t max_c = 0;
-      for (uint8_t i = 0; i < target_g->series_count && i < PUI_GRAPH_MAX_SERIES; i++) {
-        if (target_g->series[i].count > max_c) max_c = target_g->series[i].count;
-      }
-      uint8_t vis = (target_g->view_count > 0 && target_g->view_count < max_c) ? target_g->view_count : max_c;
-      uint16_t max_pan = (max_c > vis) ? (uint16_t)(max_c - vis) : 0u;
-      uint32_t np = (uint32_t)target_g->pan_offset + appended_max;
-      target_g->pan_offset = (uint16_t)(np > max_pan ? max_pan : np);
     }
   }
 

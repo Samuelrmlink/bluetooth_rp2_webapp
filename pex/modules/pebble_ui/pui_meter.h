@@ -70,6 +70,8 @@ typedef struct {
     uint64_t t_start_us;
     uint64_t t_end_us;
     uint32_t samples;
+    uint32_t mlog_bytes;
+    uint32_t rollup_bytes;
     uint8_t  tiers_mask;
     bool     active;
     bool     on_sd;
@@ -120,6 +122,12 @@ int pui_meter_parse_sessions(const char *json, pui_meter_sess_t *out, uint8_t ma
 
 /* Decode & validate 64-byte MROL binary rollup file header. */
 bool pui_meter_parse_mrol_hdr(const uint8_t buf[64], pui_mrol_hdr_t *out);
+
+/* Compute exact capture duration in seconds from validated MROL header + file size. */
+uint32_t pui_meter_calc_mrol_dur_s(const pui_mrol_hdr_t *hdr, uint32_t file_size);
+
+/* Return exact duration in seconds from session timestamps, or 0 if timestamps are absent. */
+uint32_t pui_meter_est_dur_s(const pui_meter_sess_t *s);
 
 /* Decode one MROL record into bucket_idx and quantized 5-channel bytes [VBUS,IBUS,CC1,CC2,PWR]. */
 bool pui_meter_unpack_mrol_rec(const uint8_t *rec, uint8_t n_ch,

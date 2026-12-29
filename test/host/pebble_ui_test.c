@@ -539,26 +539,35 @@ static void test_pui_meter_parsers(void) {
     CHK(rcap.v[1] == 10000u && rcap.i[1] == 1500u && rcap.p[1] == 15000u);
     CHK(rcap.v[2] == 15000u && rcap.i[2] == 1500u && rcap.p[2] == 22500u);
 
-    /* 3. pui_meter_parse_sessions */
+    /* 3. pui_meter_parse_sessions (incl. closed post-reboot SD session with 0 timestamps + bytes) */
     const char *sess_json =
         "{\"sessions\":["
         "{\"session_id\":\"20261229_101500\",\"serial\":\"003C-FJ9981\",\"model\":\"KM003C\","
         "\"source\":\"sd\",\"active\":true,\"tiers_mask\":29,\"samples\":91000,"
+        "\"mlog_bytes\":3276000,\"rollup_bytes\":440000,"
         "\"t_start_us\":100000000,\"t_end_us\":9200000000},"
         "{\"session_id\":\"20261228_220000\",\"serial\":\"003C-FJ9981\",\"model\":\"KM003C\","
         "\"source\":\"sd\",\"active\":false,\"tiers_mask\":29,\"samples\":36000,"
+        "\"mlog_bytes\":1296000,\"rollup_bytes\":172864,"
         "\"t_start_us\":1000000,\"t_end_us\":3601000000},"
         "{\"session_id\":\"20261228_180000\",\"serial\":\"003C-FJ9981\",\"model\":\"KM003C\","
-        "\"source\":\"sd\",\"active\":false,\"tiers_mask\":13,\"samples\":12000,"
-        "\"t_start_us\":1000000,\"t_end_us\":1201000000}]}";
+        "\"source\":\"sd\",\"active\":false,\"tiers_mask\":13,\"samples\":0,"
+        "\"mlog_bytes\":4718592,\"rollup_bytes\":215040,"
+        "\"t_start_us\":0,\"t_end_us\":0}]}";
     pui_meter_sess_t slist[6];
     int ns = pui_meter_parse_sessions(sess_json, slist, 6u);
     CHK(ns == 3);
     CHK(slist[0].active && slist[0].on_sd && strcmp(slist[0].session_id, "20261229_101500") == 0);
+    CHK(slist[0].mlog_bytes == 3276000u && slist[0].rollup_bytes == 440000u);
+    CHK(pui_meter_est_dur_s(&slist[0]) == 9100u);
     CHK(!slist[1].active && slist[1].on_sd && slist[1].samples == 36000u && slist[1].tiers_mask == 29u);
-    CHK(!slist[2].active && slist[2].tiers_mask == 13u);
+    CHK(slist[1].mlog_bytes == 1296000u && slist[1].rollup_bytes == 172864u);
+    CHK(pui_meter_est_dur_s(&slist[1]) == 3600u);
+    CHK(!slist[2].active && slist[2].tiers_mask == 13u && slist[2].samples == 0u);
+    CHK(slist[2].mlog_bytes == 4718592u && slist[2].rollup_bytes == 215040u);
+    CHK(pui_meter_est_dur_s(&slist[2]) == 0u);
 
-    /* 4. MROL header & record unpack */
+    /* 4. MROL header, exact duration calculation & record unpack */
     uint8_t hdr_buf[64];
     memset(hdr_buf, 0, sizeof hdr_buf);
     wr_u32_le_t(hdr_buf + 0, PUI_MROL_MAGIC);
@@ -576,6 +585,17 @@ static void test_pui_meter_parsers(void) {
     CHK(pui_meter_parse_mrol_hdr(hdr_buf, &mh));
     CHK(mh.rec_size == 48u && mh.n_channels == 6u && mh.bucket_us == 1000000u);
     CHK(mh.t0_us == 5000000ull && strcmp(mh.session_id, "20261228_220000") == 0);
+    /* Exact MROL duration calculation: 64B header + 8070 * 48B @ 1s = 8070s (2h14m30s) */
+    CHK(pui_meter_calc_mrol_dur_s(&mh, 64u + 8070u * 48u) == 8070u);
+    CHK(pui_meter_calc_mrol_dur_s(&mh, 64u) == 0u);
+    CHK(pui_meter_calc_mrol_dur_s(&mh, 32u) == 0u);
+    {
+        pui_mrol_hdr_t mh10 = mh;
+        mh10.bucket_us = 10000000u; /* 10s bucket */
+        CHK(pui_meter_calc_mrol_dur_s(&mh10, 64u + 360u * 48u) == 3600u);
+        mh10.bucket_us = 60000000u; /* 60s bucket */
+        CHK(pui_meter_calc_mrol_dur_s(&mh10, 64u + 1500u * 48u) == 90000u);
+    }
     hdr_buf[0] ^= 0xFFu;
     CHK(!pui_meter_parse_mrol_hdr(hdr_buf, &mh));
 
@@ -635,6 +655,23 @@ static void test_pui_meter_parsers(void) {
     CHK(bf_st.meters[1].hist[0][idx_oldest] == 10u);
     CHK(bf_st.meters[1].hist[2][idx_oldest] == 70u);
     CHK(bf_st.meters[1].hist[4][idx_oldest] == 130u);
+
+    /* 7. Elapsed d/h/m/s & prominent Wh formatters */
+    {
+        char fbuf[24];
+        pui_core_fmt_elapsed_dhms(0u, fbuf, sizeof fbuf);     CHK(strcmp(fbuf, "0s") == 0);
+        pui_core_fmt_elapsed_dhms(45u, fbuf, sizeof fbuf);    CHK(strcmp(fbuf, "45s") == 0);
+        pui_core_fmt_elapsed_dhms(848u, fbuf, sizeof fbuf);   CHK(strcmp(fbuf, "14m08s") == 0);
+        pui_core_fmt_elapsed_dhms(13092u, fbuf, sizeof fbuf); CHK(strcmp(fbuf, "3h38m12s") == 0);
+        pui_core_fmt_elapsed_dhms(90065u, fbuf, sizeof fbuf); CHK(strcmp(fbuf, "1d 01:01:05") == 0);
+        pui_core_fmt_elapsed_dhms(94445u, fbuf, sizeof fbuf); CHK(strcmp(fbuf, "1d 02:14:05") == 0);
+
+        pui_core_fmt_wh(0u, fbuf, sizeof fbuf);       CHK(strcmp(fbuf, "0.00Wh") == 0);
+        pui_core_fmt_wh(5420u, fbuf, sizeof fbuf);    CHK(strcmp(fbuf, "5.42Wh") == 0);
+        pui_core_fmt_wh(55800u, fbuf, sizeof fbuf);   CHK(strcmp(fbuf, "55.8Wh") == 0);
+        pui_core_fmt_wh(123400u, fbuf, sizeof fbuf);  CHK(strcmp(fbuf, "123.4Wh") == 0);
+        pui_core_fmt_wh(1250000u, fbuf, sizeof fbuf); CHK(strcmp(fbuf, "1250Wh") == 0);
+    }
 }
 
 /* ---- 3. Multi-Meter Mounting, Disambiguation, Channels, Multi-Hour & Sessions ---- */
@@ -775,10 +812,48 @@ static void test_multi_meter_and_sessions(void) {
         CHK(n > 0 && n < 920 && is_valid_json(reply));
     }
 
-    /* /meter/m_0/info links back to /meter/m_0 & /meter/m_0/sessions */
+    /* /meter/m_0/info links back to /meter/m_0 & /meter/m_0/sessions and highlights Wh hero */
+    pui_core_set_meter_meta_slot(&st, 0u, "KM003C", "003C-FJ9981", 13092u, 10u, true, 55800u, 2790u);
     CHK(pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0/info\",\"have\":0}", reply, sizeof reply) > 0);
+    CHK(strlen(reply) < 920u && is_valid_json(reply));
     CHK(strstr(reply, "\"sel\":\"/meter/m_0\"") != NULL);
     CHK(strstr(reply, "\"up\":\"/meter/m_0/sessions\"") != NULL);
+    CHK(strstr(reply, "[1,\"55.8 Wh\",252]") != NULL);
+    CHK(strstr(reply, "[6,\"3h38m12s\",252]") != NULL);
+
+    /* /meter/m_0/opts uses "Follow Live" (act 25) and emits immediate live-sync patch + toast */
+    CHK(pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0/opts\",\"have\":0}", reply, sizeof reply) > 0);
+    CHK(strlen(reply) < 920u && is_valid_json(reply));
+    CHK(strstr(reply, "\"Follow Live\"") != NULL);
+    CHK(strstr(reply, "\"Reset Live\"") == NULL);
+    CHK(strstr(reply, "\"Resume live scroll\"") != NULL);
+    g_evt_count = 0;
+    CHK(pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/opts\",\"id\":25}", reply, sizeof reply) > 0);
+    CHK(is_valid_json(reply) && strstr(reply, "\"Following LIVE\"") != NULL);
+    CHK(g_evt_count == 1 && strcmp(g_last_topic, "pui.patch") == 0);
+    CHK(strstr(g_last_evt, "\"gage\":0,\"gstr\":1,\"gpan\":0,\"gview\":32") != NULL);
+
+    /* meter/m_0 root widget values & 1 Hz live patch contain t[1] ticking time + t[2] prominent Wh */
+    CHK(pui_core_dispatch(&st, "pui.home", "{}", reply, sizeof reply) > 0);
+    CHK(strlen(reply) < 920u && is_valid_json(reply));
+    CHK(strstr(reply, "[1,\"3h38m12s\"],[2,\"55.8Wh\",252]") != NULL);
+    g_evt_count = 0;
+    pui_core_feed_meter_slot(&st, 0u, 19940u, 1420u, 1700u, 2990u, 28314u);
+    pui_core_tick(&st, 4000u, 50u, "WiFi", true);
+    CHK(g_evt_count >= 1 && strcmp(g_last_topic, "pui.patch") == 0);
+    CHK(strstr(reply, "\"wid\":\"m_0\"") != NULL);
+    /* Verify live home patch for m_0 ticked 3h38m12s -> 3h38m13s and includes 55.8Wh */
+    CHK(pui_core_dispatch(&st, "pui.home_set", "{\"deck\":[[\"meter\",\"m_0\"]]}", reply, sizeof reply) > 0);
+    CHK(pui_core_dispatch(&st, "pui.home", "{}", reply, sizeof reply) > 0);
+    g_evt_count = 0;
+    pui_core_tick(&st, 4500u, 50u, "WiFi", true);
+    CHK(g_evt_count == 1 && strcmp(g_last_topic, "pui.patch") == 0);
+    CHK(is_valid_json(g_last_evt));
+    CHK(strstr(g_last_evt, "\"w\":[\"meter\",\"m_0\"]") != NULL);
+    CHK(strstr(g_last_evt, "[1,\"3h38m14s\"],[2,\"55.8Wh\",252]") != NULL);
+    CHK(pui_core_dispatch(&st, "pui.home_set", "{\"deck\":[]}", reply, sizeof reply) > 0);
+    /* Restore total_hist_s=14400 for subsequent multi-hour act 91 tests */
+    pui_core_set_meter_meta_slot(&st, 0u, "KM003C", "003C-FJ9981", 14400u, 10u, true, 12500u, 620u);
 
     /* 4. Strict channel filtering on /meter/m_0: default gmask=0x03 (VBUS+IBUS ONLY) */
     CHK(st.meters[0].gmask == 0x03u && st.meters[1].gmask == 0x03u);
@@ -1279,9 +1354,9 @@ static void test_four_device_wire_budget(void) {
     feed_synth_meter(&st, 1u, 192u, 5100u, 2100u);
     pui_core_set_meter_meta_slot(&st, 1u, "KM001", "KM001-LIVE-1", 192u, 5u, true, 3200u, 640u);
 
-    /* 1. Cold pui.home with ALL 4 devices (< 950 B, valid JSON, all 4 in deck & items) */
+    /* 1. Cold pui.home with ALL 4 devices (< 920 B, valid JSON, all 4 in deck & items) */
     int hc = pui_core_dispatch(&st, "pui.home", "{}", reply, sizeof reply);
-    CHK(hc > 0 && hc < 950 && is_valid_json(reply));
+    CHK(hc > 0 && hc < 920 && is_valid_json(reply));
     g_4dev_home_cold = (size_t)hc;
     CHK(strstr(reply, "[\"anker\",\"c1000_0\"]") != NULL);
     CHK(strstr(reply, "[\"anker\",\"p160_1\"]") != NULL);

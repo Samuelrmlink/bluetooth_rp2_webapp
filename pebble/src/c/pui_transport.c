@@ -36,6 +36,7 @@ static struct {
   pui_msg_rx_cb_t  on_rx;
   pui_state_cb_t   on_state;
   AppTimer        *retry_timer;
+  AppTimer        *reconn_timer;
   uint32_t         rpc_id;
   uint32_t         sub_rpc_id;
   uint16_t         err_tx;
@@ -92,6 +93,27 @@ static void retry_timer_cb(void *ctx) {
 
 static void arm_retry(uint32_t ms) {
   if (!s_tr.retry_timer) s_tr.retry_timer = app_timer_register(ms, retry_timer_cb, NULL);
+}
+
+static void reconn_timer_cb(void *ctx) {
+  (void)ctx;
+  s_tr.reconn_timer = NULL;
+  if (s_tr.kind == PUI_XPORT_BLE &&
+      (s_tr.state == PUI_LINK_IDLE || s_tr.state == PUI_LINK_ERROR)) {
+    pui_transport_reconnect();
+  }
+}
+
+static void arm_reconn(uint32_t ms) {
+  if (s_tr.reconn_timer) app_timer_cancel(s_tr.reconn_timer);
+  s_tr.reconn_timer = app_timer_register(ms, reconn_timer_cb, NULL);
+}
+
+static void cancel_reconn(void) {
+  if (s_tr.reconn_timer) {
+    app_timer_cancel(s_tr.reconn_timer);
+    s_tr.reconn_timer = NULL;
+  }
 }
 
 static void txq_pump(void) {
@@ -269,6 +291,7 @@ static void prv_scan_done(BLECentralScanDoneReason reason, void *ctx) {
 
 static void prv_connected(const BLECentralConnectionInfo *info, void *ctx) {
   (void)info; (void)ctx;
+  cancel_reconn();
   set_state(PUI_LINK_OPENING_CH, "Opening PUI...");
   Uuid to_gw = PUI_SVC_UUID, to_w = PUI_SVC_UUID;
   to_gw.byte3 = 0x02;
@@ -286,8 +309,13 @@ static void prv_disconnected(BLECentralDisconnectReason reason, void *ctx) {
   txq_clear();
   s_tr.sub_sent = false;
   if (s_tr.kind == PUI_XPORT_BLE) {
-    if (reason != BLECentralDisconnectReasonLocal) diag_set_err(NULL, "ble_disc");
-    set_state(PUI_LINK_IDLE, "BLE disconnected");
+    if (reason != BLECentralDisconnectReasonLocal) {
+      diag_set_err(NULL, "ble_disc");
+      set_state(PUI_LINK_IDLE, "Reconnecting...");
+      arm_reconn(2500);
+    } else {
+      set_state(PUI_LINK_IDLE, "BLE disconnected");
+    }
   }
 }
 
@@ -322,7 +350,13 @@ static void prv_ch_closed(BLECentralChannelClosedReason reason, BLECentralStatus
   } else if (reason != BLECentralChannelClosedLocal) {
     diag_set_err(&s_tr.err_rx, "ble_ch_cls");
   }
-  if (s_tr.kind == PUI_XPORT_BLE) set_state(PUI_LINK_ERROR, "Channel closed");
+  if (s_tr.kind == PUI_XPORT_BLE) {
+    set_state(PUI_LINK_ERROR, "Reconnecting...");
+    if (reason != BLECentralChannelClosedLocal) {
+      ble_central_disconnect();
+      arm_reconn(2500);
+    }
+  }
 }
 
 static void prv_events_lost(uint32_t count, void *ctx) {
@@ -462,6 +496,7 @@ void pui_transport_init(pui_msg_rx_cb_t on_rx, pui_state_cb_t on_state) {
 }
 
 void pui_transport_deinit(void) {
+  cancel_reconn();
   if (s_tr.retry_timer) {
     app_timer_cancel(s_tr.retry_timer);
     s_tr.retry_timer = NULL;
@@ -477,6 +512,7 @@ void pui_transport_deinit(void) {
 }
 
 void pui_transport_reconnect(void) {
+  cancel_reconn();
   if (pui_cache_settings_get()->xport_pref == PUI_XPORT_PREF_APPMESSAGE ||
       !start_ble_mode()) {
     start_appmsg_mode();

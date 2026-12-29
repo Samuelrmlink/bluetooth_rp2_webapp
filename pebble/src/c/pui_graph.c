@@ -83,6 +83,12 @@ static inline uint8_t bw_pixel_from_argb(uint8_t argb) {
   return (r + g + b) >= 2u ? 1u : 0u;
 }
 
+#ifdef PBL_BW
+#define FB_IS_8BIT(f) (false)
+#else
+#define FB_IS_8BIT(f) ((f)->is_8bit)
+#endif
+
 static inline void row_put_px(GBitmapDataRowInfo row, bool is_8bit, int16_t x, uint8_t color_argb, uint8_t bw_bit) {
   if (is_8bit) {
     row.data[x] = color_argb;
@@ -100,7 +106,7 @@ static inline void fb_put_pixel(const fb_ctx_t *f, int16_t x, int16_t y, uint8_t
 
   GBitmapDataRowInfo row = gbitmap_get_data_row_info(f->fb, y);
   if (x < row.min_x || x > row.max_x) return;
-  row_put_px(row, f->is_8bit, x, color_argb, bw_pixel_from_argb(color_argb));
+  row_put_px(row, FB_IS_8BIT(f), x, color_argb, bw_pixel_from_argb(color_argb));
 }
 
 /* Scanline-batched solid fill (1 gbitmap_get_data_row_info per row instead of per pixel!) */
@@ -123,7 +129,7 @@ static void fb_fill_rect_solid(const fb_ctx_t *f, int16_t x0, int16_t y0,
     int16_t rx0 = x0 > row.min_x ? x0 : row.min_x;
     int16_t rx1 = x1 <= row.max_x ? x1 : (int16_t)(row.max_x + 1);
     if (rx0 >= rx1) continue;
-    if (f->is_8bit) {
+    if (FB_IS_8BIT(f)) {
       memset(row.data + rx0, color, (size_t)(rx1 - rx0));
     } else {
       for (int16_t x = rx0; x < rx1; x++) row_put_px(row, false, x, color, bw);
@@ -157,7 +163,7 @@ static void fb_fill_rect_pattern(const fb_ctx_t *f, int16_t x0, int16_t y0,
     int16_t rx1 = x1 <= row.max_x ? x1 : (int16_t)(row.max_x + 1);
     for (int16_t x = rx0; x < rx1; x++) {
       if (pui_graph_fill_hit(fill, x, y, is_color)) {
-        row_put_px(row, f->is_8bit, x, color, bw);
+        row_put_px(row, FB_IS_8BIT(f), x, color, bw);
       }
     }
   }
@@ -175,14 +181,14 @@ static void fb_draw_hline_dashed(const fb_ctx_t *f, int16_t x0, int16_t x1,
   if (x0 >= x1) return;
 
   uint8_t bw = bw_pixel_from_argb(color);
-  if (dash == 0 && f->is_8bit) {
+  if (dash == 0 && FB_IS_8BIT(f)) {
     memset(row.data + x0, color, (size_t)(x1 - x0));
     return;
   }
   uint16_t step = (uint16_t)(x0 - sx0);
   for (int16_t x = x0; x < x1; x++, step++) {
     if (pui_graph_dash_on(dash, step)) {
-      row_put_px(row, f->is_8bit, x, color, bw);
+      row_put_px(row, FB_IS_8BIT(f), x, color, bw);
     }
   }
 }
@@ -197,7 +203,7 @@ static void fb_draw_vline_dashed(const fb_ctx_t *f, int16_t x, int16_t y0,
     if (pui_graph_dash_on(dash, step)) {
       GBitmapDataRowInfo row = gbitmap_get_data_row_info(f->fb, y);
       if (x >= row.min_x && x <= row.max_x) {
-        row_put_px(row, f->is_8bit, x, color, bw);
+        row_put_px(row, FB_IS_8BIT(f), x, color, bw);
       }
     }
   }
@@ -428,7 +434,7 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
           int16_t rx1 = (px + pw) <= row.max_x ? (int16_t)(px + pw) : (int16_t)(row.max_x + 1);
           for (int16_t x = rx0; x < rx1; x++) {
             if (y >= s_col_top[x - px] && pui_graph_fill_hit(s->fill, x, y, is_color)) {
-              row_put_px(row, fc.is_8bit, x, fcol, bw);
+              row_put_px(row, FB_IS_8BIT(&fc), x, fcol, bw);
             }
           }
         }
@@ -559,20 +565,26 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
       uint32_t vis_raw = (uint32_t)vis * stride;
       pan_raw = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
       char dur[14];
-      if (g->nav_mode == 0) {
+      if (pan_raw > 0u) {
+        if (g->sample_ms > 0u) {
+          fmt_dur_hms(samples_to_secs(pan_raw, g->sample_ms), true, dur, sizeof(dur));
+        } else {
+          snprintf(dur, sizeof(dur), "-%lu", (unsigned long)pan_raw);
+        }
+        if (g->nav_mode == 1) {
+          snprintf(hud, sizeof(hud), "PAN %s", dur);
+        } else {
+          snprintf(hud, sizeof(hud), (pw >= 145) ? "%s >LIVE" : "%s >", dur);
+        }
+      } else if (g->nav_mode == 0) {
         if (g->sample_ms > 0u) {
           fmt_dur_hms(samples_to_secs(vis_raw, g->sample_ms), false, dur, sizeof(dur));
           snprintf(hud, sizeof(hud), "ZOOM %s", dur);
         } else {
           snprintf(hud, sizeof(hud), "ZOOM %lu", (unsigned long)vis_raw);
         }
-      } else if (pan_raw == 0u) {
-        snprintf(hud, sizeof(hud), "PAN LIVE");
-      } else if (g->sample_ms > 0u) {
-        fmt_dur_hms(samples_to_secs(pan_raw, g->sample_ms), true, dur, sizeof(dur));
-        snprintf(hud, sizeof(hud), "PAN %s", dur);
       } else {
-        snprintf(hud, sizeof(hud), "PAN -%lu", (unsigned long)pan_raw);
+        snprintf(hud, sizeof(hud), "PAN LIVE");
       }
       if (g->loading) {
         size_t hl = strlen(hud);
@@ -583,7 +595,8 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
     if (lw > pw - 4) lw = (int16_t)(pw - 4);
     int16_t lx = (int16_t)(px + pw - lw - 2);
     GColor hbg = PBL_IF_COLOR_ELSE(
-        (g->nav_mode == 0) ? GColorCobaltBlue : (pan_raw == 0u ? GColorIslamicGreen : GColorOrange),
+        (pan_raw > 0u) ? GColorOrange
+                       : ((g->nav_mode == 0) ? GColorCobaltBlue : GColorIslamicGreen),
         GColorWhite);
     GColor hfg = PBL_IF_COLOR_ELSE(GColorWhite, GColorBlack);
     graphics_context_set_fill_color(ctx, hbg);

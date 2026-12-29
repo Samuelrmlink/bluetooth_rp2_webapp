@@ -557,14 +557,51 @@ static size_t build_meter_graph_series_json(const pui_meter_slot_t *m, uint32_t 
     return o;
 }
 
-static void fmt_hist_span_short(uint32_t secs, char *out, size_t cap) {
-    if (secs >= 3600u) {
-        snprintf(out, cap, "%luh%02lum", (unsigned long)(secs / 3600u),
-                 (unsigned long)((secs % 3600u) / 60u));
+void pui_core_fmt_elapsed_dhms(uint32_t secs, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (secs >= 86400u) {
+        snprintf(out, cap, "%lud %02lu:%02lu:%02lu",
+                 (unsigned long)(secs / 86400u),
+                 (unsigned long)((secs % 86400u) / 3600u),
+                 (unsigned long)((secs % 3600u) / 60u),
+                 (unsigned long)(secs % 60u));
+    } else if (secs >= 3600u) {
+        snprintf(out, cap, "%luh%02lum%02lus",
+                 (unsigned long)(secs / 3600u),
+                 (unsigned long)((secs % 3600u) / 60u),
+                 (unsigned long)(secs % 60u));
     } else if (secs >= 60u) {
-        snprintf(out, cap, "%lum%02lus", (unsigned long)(secs / 60u), (unsigned long)(secs % 60u));
+        snprintf(out, cap, "%lum%02lus",
+                 (unsigned long)(secs / 60u),
+                 (unsigned long)(secs % 60u));
     } else {
         snprintf(out, cap, "%lus", (unsigned long)secs);
+    }
+}
+
+void pui_core_fmt_wh(uint32_t mwh, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (mwh < 10000u) {
+        snprintf(out, cap, "%lu.%02luWh",
+                 (unsigned long)(mwh / 1000u), (unsigned long)((mwh % 1000u) / 10u));
+    } else if (mwh < 1000000u) {
+        snprintf(out, cap, "%lu.%01luWh",
+                 (unsigned long)(mwh / 1000u), (unsigned long)((mwh % 1000u) / 100u));
+    } else {
+        snprintf(out, cap, "%luWh", (unsigned long)(mwh / 1000u));
+    }
+}
+
+static void fmt_wh_hero(uint32_t mwh, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (mwh < 10000u) {
+        snprintf(out, cap, "%lu.%02lu Wh",
+                 (unsigned long)(mwh / 1000u), (unsigned long)((mwh % 1000u) / 10u));
+    } else if (mwh < 1000000u) {
+        snprintf(out, cap, "%lu.%01lu Wh",
+                 (unsigned long)(mwh / 1000u), (unsigned long)((mwh % 1000u) / 100u));
+    } else {
+        snprintf(out, cap, "%lu Wh", (unsigned long)(mwh / 1000u));
     }
 }
 
@@ -598,6 +635,8 @@ static void refresh_meter_opts_vals(pui_core_t *st, uint8_t slot) {
     if (!opt) return;
     const pui_meter_slot_t *ms = &st->meters[slot];
     uint8_t m = ms->gmask ? ms->gmask : 0x03u;
+    char wh_s[16];
+    pui_core_fmt_wh(ms->energy_mwh, wh_s, sizeof wh_s);
     snprintf(opt->vals, sizeof opt->vals,
              "{\"r\":["
              "[0,\"%u.%02uV\",\"%s\",%u],"
@@ -605,8 +644,8 @@ static void refresh_meter_opts_vals(pui_core_t *st, uint8_t slot) {
              "[2,\"%u.%02uV\",\"%s\",%u],"
              "[3,\"%u.%02uV\",\"%s\",%u],"
              "[4,\"%u.%01uW\",\"%s\",%u],"
-             "[5,\"Jump live\",\"LIVE\",204],"
-             "[6,\"%u.%01uW %u.%02uWh\",\"INFO\",207],"
+             "[5,\"Resume live scroll\",\"LIVE\",204],"
+             "[6,\"%u.%01uW %s\",\"INFO\",207],"
              "[7,\"Browse SD\",\"%s\",%u]]}",
              (unsigned)(ms->vbus_mv / 1000u), (unsigned)((ms->vbus_mv % 1000u) / 10u),
              (m & 0x01u) ? "ON" : "OFF", (unsigned)((m & 0x01u) ? 240u : 213u),
@@ -619,7 +658,7 @@ static void refresh_meter_opts_vals(pui_core_t *st, uint8_t slot) {
              (unsigned)(ms->pwr_mw / 1000u), (unsigned)((ms->pwr_mw % 1000u) / 100u),
              (m & 0x10u) ? "ON" : "OFF", (unsigned)((m & 0x10u) ? 244u : 213u),
              (unsigned)(ms->pwr_mw / 1000u), (unsigned)((ms->pwr_mw % 1000u) / 100u),
-             (unsigned)(ms->energy_mwh / 1000u), (unsigned)((ms->energy_mwh % 1000u) / 10u),
+             wh_s,
              ms->archive_mode ? "ARCH" : "SD", (unsigned)(ms->archive_mode ? 252u : 207u));
 }
 
@@ -629,27 +668,61 @@ static void refresh_meter_info_vals(pui_core_t *st, uint8_t slot) {
     pui_screen_t *is = find_screen(st, p);
     if (!is) return;
     const pui_meter_slot_t *ms = &st->meters[slot];
-    char span[16];
-    fmt_hist_span_short(effective_hist_total(ms), span, sizeof span);
+    char span[20], wh_hero[20];
+    pui_core_fmt_elapsed_dhms(effective_hist_total(ms), span, sizeof span);
+    fmt_wh_hero(ms->energy_mwh, wh_hero, sizeof wh_hero);
     snprintf(is->vals, sizeof is->vals,
              "{\"t\":[[0,\"%s %s\",255],"
-             "[1,\"%u.%02uV  %u.%02uA\",255],"
-             "[2,\"%u.%02uW\",\"%u.%02uWh\"],"
-             "[3,\"%lumAh\",\"%u SPS\"],"
-             "[4,\"%u.%02uV / %u.%02uV\",255],"
-             "[5,\"%s\",255],"
-             "[6,\"SEL:Graph UP/DN:SD\",234]]}",
+             "[1,\"%s\",252],"
+             "[2,\"%u.%01uW\",\"%u SPS\"],"
+             "[3,\"%lumAh\",\"%s\"],"
+             "[4,\"%u.%02uV %u.%02uA\",255],"
+             "[5,\"%u.%02uV / %u.%02uV\",255],"
+             "[6,\"%s\",252],"
+             "[7,\"SEL:Graph UP/DN:SD\",234]]}",
              ms->title[0] ? ms->title : (ms->model[0] ? ms->model : "USB METER"),
+             ms->archive_mode ? "ARCH" : "LIVE",
+             wh_hero,
+             (unsigned)(ms->pwr_mw / 1000u), (unsigned)((ms->pwr_mw % 1000u) / 100u),
+             (unsigned)(ms->sps ? ms->sps : 1u),
+             (unsigned long)ms->charge_mah,
              ms->archive_mode ? "ARCH" : "LIVE",
              (unsigned)(ms->vbus_mv / 1000u), (unsigned)((ms->vbus_mv % 1000u) / 10u),
              (unsigned)(ms->ibus_ma / 1000u), (unsigned)((ms->ibus_ma % 1000u) / 10u),
-             (unsigned)(ms->pwr_mw / 1000u), (unsigned)((ms->pwr_mw % 1000u) / 10u),
-             (unsigned)(ms->energy_mwh / 1000u), (unsigned)((ms->energy_mwh % 1000u) / 10u),
-             (unsigned long)ms->charge_mah,
-             (unsigned)(ms->sps ? ms->sps : 1u),
              (unsigned)(ms->cc1_mv / 1000u), (unsigned)((ms->cc1_mv % 1000u) / 10u),
              (unsigned)(ms->cc2_mv / 1000u), (unsigned)((ms->cc2_mv % 1000u) / 10u),
              span);
+}
+
+static void refresh_meter_widget_vals(pui_core_t *st, uint8_t slot) {
+    if (!st || slot >= PUI_MAX_METERS) return;
+    const pui_meter_slot_t *ms = &st->meters[slot];
+    char wid[16];
+    snprintf(wid, sizeof wid, "m_%u", (unsigned)slot);
+    pui_widget_t *wg = find_widget(st, "meter", wid);
+    if (!wg) return;
+
+    char hdr[28], sub[32], elapsed[20], wh_s[16];
+    format_meter_hdr_sub(ms, hdr, sizeof hdr, sub, sizeof sub);
+    pui_core_fmt_elapsed_dhms(effective_hist_total(ms), elapsed, sizeof elapsed);
+    pui_core_fmt_wh(ms->energy_mwh, wh_s, sizeof wh_s);
+
+    if (ms->hist_n == 0u) {
+        snprintf(wg->vals, sizeof wg->vals,
+                 "{\"t\":[[0,\"%s\"],[1,\"%s\"],[2,\"%s\",252]],\"g\":[]}",
+                 sub, elapsed, wh_s);
+    } else {
+        uint8_t s0[10], s1[10];
+        uint8_t wn0 = meter_slice_chan(ms, 0u, 0u, 1u, 10u, s0);
+        uint8_t wn1 = meter_slice_chan(ms, 1u, 0u, 1u, 10u, s1);
+        char wb0[20], wb1[20];
+        pui_b64_encode(s0, wn0, wb0, sizeof wb0);
+        pui_b64_encode(s1, wn1, wb1, sizeof wb1);
+        snprintf(wg->vals, sizeof wg->vals,
+                 "{\"t\":[[0,\"%s\"],[1,\"%s\"],[2,\"%s\",252]],"
+                 "\"g\":[[1,0,\"%s\",1],[1,1,\"%s\",1]]}",
+                 sub, elapsed, wh_s, wb0, wb1);
+    }
 }
 
 static void refresh_meter_graph_vals(pui_core_t *st, uint8_t slot) {
@@ -679,27 +752,7 @@ static void refresh_meter_graph_vals(pui_core_t *st, uint8_t slot) {
 
     refresh_meter_opts_vals(st, slot);
     refresh_meter_info_vals(st, slot);
-
-    /* Keep Home Deck mini-graph widget in sync (10 recent points) */
-    char wid[16];
-    snprintf(wid, sizeof wid, "m_%u", (unsigned)slot);
-    pui_widget_t *wg = find_widget(st, "meter", wid);
-    if (wg) {
-        if (ms->hist_n == 0u) {
-            snprintf(wg->vals, sizeof wg->vals,
-                     "{\"t\":[[0,\"%s\"]],\"g\":[]}", sub);
-        } else {
-            uint8_t s0[10], s1[10];
-            uint8_t wn0 = meter_slice_chan(ms, 0u, 0u, 1u, 10u, s0);
-            uint8_t wn1 = meter_slice_chan(ms, 1u, 0u, 1u, 10u, s1);
-            char wb0[20], wb1[20];
-            pui_b64_encode(s0, wn0, wb0, sizeof wb0);
-            pui_b64_encode(s1, wn1, wb1, sizeof wb1);
-            snprintf(wg->vals, sizeof wg->vals,
-                     "{\"t\":[[0,\"%s\"]],\"g\":[[1,0,\"%s\",1],[1,1,\"%s\",1]]}",
-                     sub, wb0, wb1);
-        }
-    }
+    refresh_meter_widget_vals(st, slot);
 }
 
 /* Disambiguate display titles when multiple attached meters share the same model */
@@ -922,7 +975,7 @@ void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
             "{\"id\":2,\"t\":\"CC1 (V)\",\"icon\":4,\"act\":22},"
             "{\"id\":3,\"t\":\"CC2 (V)\",\"icon\":4,\"act\":23},"
             "{\"id\":4,\"t\":\"Power (W)\",\"icon\":10,\"act\":24},"
-            "{\"id\":5,\"t\":\"Reset Live\",\"icon\":14,\"act\":25},"
+            "{\"id\":5,\"t\":\"Follow Live\",\"icon\":14,\"act\":25},"
             "{\"id\":6,\"t\":\"Meter Details\",\"icon\":22,\"open\":\"%s\"},"
             "{\"id\":7,\"t\":\"SD Captures\",\"icon\":21,\"open\":\"/meter/m_%u/sessions\"}]}",
             p_info, (unsigned)slot);
@@ -937,9 +990,10 @@ void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
             "{\"id\":1,\"type\":\"text\",\"font\":\"lg\",\"align\":\"c\",\"fg\":252},"
             "{\"id\":2,\"type\":\"card\",\"span\":\"half\",\"label\":\"POWER\",\"fg\":207,\"bg\":193},"
             "{\"id\":3,\"type\":\"card\",\"span\":\"half\",\"label\":\"CHARGE\",\"fg\":204,\"bg\":193},"
-            "{\"id\":4,\"type\":\"kv\",\"k\":\"CC1/CC2\",\"fg\":255},"
-            "{\"id\":5,\"type\":\"kv\",\"k\":\"RECORD\",\"fg\":255},"
-            "{\"id\":6,\"type\":\"footer\",\"fg\":234}]}",
+            "{\"id\":4,\"type\":\"kv\",\"k\":\"VBUS/I\",\"fg\":255},"
+            "{\"id\":5,\"type\":\"kv\",\"k\":\"CC1/2\",\"fg\":255},"
+            "{\"id\":6,\"type\":\"kv\",\"k\":\"TIME\",\"fg\":252},"
+            "{\"id\":7,\"type\":\"footer\",\"fg\":234}]}",
             p_graph, (unsigned)slot, (unsigned)slot);
         (void)pui_core_set_screen(st, p_info, schema, "{}");
 
@@ -959,9 +1013,8 @@ void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
         /* Home Deck Widget: mod="meter", wid="m_<k>", ultra-compact mini-graph */
         (void)pui_core_set_widget(st, "meter", wid,
             ms->title[0] ? ms->title : "USB Meter", "graph", 1u, p_graph,
-            "{\"el\":[{\"id\":0,\"type\":\"text\"},"
-            "{\"id\":1,\"type\":\"graph\","
-            "\"series\":[{\"st\":2,\"c\":240},{\"st\":3,\"d\":[3,2],\"fill\":1,\"c\":207,\"fc\":199}]}]}",
+            "{\"el\":[{\"type\":\"graph\","
+            "\"series\":[{\"st\":2,\"c\":240},{\"st\":3,\"d\":50,\"fill\":1,\"c\":207,\"fc\":199}]}]}",
             "{}");
 
         refresh_meter_graph_vals(st, slot);
@@ -974,6 +1027,7 @@ void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
     bool title_changed = refresh_meter_titles(st);
     refresh_meter_info_vals(st, slot);
     refresh_meter_opts_vals(st, slot);
+    refresh_meter_widget_vals(st, slot);
     if (title_changed) {
         emit_tree_changed(st);
     }
@@ -1636,16 +1690,19 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                 uint8_t k = (uint8_t)(wid[2] - '0');
                 if (pushed[k]) {
                     const pui_meter_slot_t *ms = &st->meters[k];
-                    char b0[8], b1[8];
+                    char b0[8], b1[8], elapsed[20], wh_s[16];
                     pui_b64_encode(&qpts[k][0], 1u, b0, sizeof b0);
                     pui_b64_encode(&qpts[k][1], 1u, b1, sizeof b1);
+                    pui_core_fmt_elapsed_dhms(effective_hist_total(ms), elapsed, sizeof elapsed);
+                    pui_core_fmt_wh(ms->energy_mwh, wh_s, sizeof wh_s);
                     snprintf(patch, sizeof patch,
-                             "{\"w\":[\"meter\",\"m_%u\"],\"t\":[[0,\"%u.%02uV %u.%02uA\",255]],"
+                             "{\"w\":[\"meter\",\"m_%u\"],"
+                             "\"t\":[[0,\"%u.%02uV %u.%02uA\",255],[1,\"%s\"],[2,\"%s\",252]],"
                              "\"g\":[[1,0,\"%s\"],[1,1,\"%s\"]]}",
                              (unsigned)k,
                              (unsigned)(ms->vbus_mv / 1000u), (unsigned)((ms->vbus_mv % 1000u) / 10u),
                              (unsigned)(ms->ibus_ma / 1000u), (unsigned)((ms->ibus_ma % 1000u) / 10u),
-                             b0, b1);
+                             elapsed, wh_s, b0, b1);
                     st->patches_sent++;
                     st->emit("pui.patch", patch, st->cb_ctx);
                 }
@@ -1979,7 +2036,7 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
                     st->patches_sent++;
                     st->emit("pui.patch", patch, st->cb_ctx);
                 }
-                return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"Live view\",\"vibe\":\"short\"}");
+                return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"Following LIVE\",\"vibe\":\"short\"}");
             }
             if (act_id == 91 && has_val) {
                 /* Preemptive Zoom / Pan lookahead window slice (RAM instant + SD multi-hour) */

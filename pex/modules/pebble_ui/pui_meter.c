@@ -521,6 +521,8 @@ int pui_meter_parse_sessions(const char *json, pui_meter_sess_t *out, uint8_t ma
         (void)j_u64(p, "t_end_us", &se->t_end_us);
         uint64_t u = 0;
         if (j_u64(p, "samples", &u)) se->samples = (uint32_t)u;
+        if (j_u64(p, "mlog_bytes", &u)) se->mlog_bytes = (uint32_t)u;
+        if (j_u64(p, "rollup_bytes", &u)) se->rollup_bytes = (uint32_t)u;
         if (j_u64(p, "tiers_mask", &u)) se->tiers_mask = (uint8_t)u;
         (void)j_bool(p, "active", &se->active);
         char src[12] = {0};
@@ -559,6 +561,23 @@ bool pui_meter_parse_mrol_hdr(const uint8_t buf[64], pui_mrol_hdr_t *out) {
     uint16_t exp_rec = (uint16_t)(8u + 4u * (uint16_t)out->n_channels + 8u * (uint16_t)out->minmax_ch);
     if (out->rec_size != exp_rec) return false;
     return true;
+}
+
+uint32_t pui_meter_calc_mrol_dur_s(const pui_mrol_hdr_t *hdr, uint32_t file_size) {
+    if (!hdr || file_size <= (uint32_t)hdr->hdr_size || hdr->rec_size == 0u ||
+        hdr->bucket_us < 1000000u) {
+        return 0u;
+    }
+    uint32_t recs = (file_size - (uint32_t)hdr->hdr_size) / (uint32_t)hdr->rec_size;
+    return recs * (hdr->bucket_us / 1000000u);
+}
+
+uint32_t pui_meter_est_dur_s(const pui_meter_sess_t *s) {
+    if (!s) return 0u;
+    if (s->t_end_us > s->t_start_us) {
+        return (uint32_t)((s->t_end_us - s->t_start_us) / 1000000ull);
+    }
+    return 0u;
 }
 
 bool pui_meter_unpack_mrol_mv(const uint8_t *rec, uint8_t n_ch,

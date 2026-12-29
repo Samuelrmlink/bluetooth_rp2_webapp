@@ -234,6 +234,8 @@ bool pui_core_load_deck_json(pui_core_t *st, const char *deck_json);
 
 /* Real USB meter telemetry & multi-hour history integration (slot-aware + slot-0 wrappers) */
 uint8_t pui_core_quant_meter_ch(uint8_t ch, uint32_t val);
+void    pui_core_fmt_elapsed_dhms(uint32_t secs, char *out, size_t cap);
+void    pui_core_fmt_wh(uint32_t mwh, char *out, size_t cap);
 
 void pui_core_reset_meter_hist_slot(pui_core_t *st, uint8_t slot);
 void pui_core_push_meter_hist_slot(pui_core_t *st, uint8_t slot,
