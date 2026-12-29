@@ -44,17 +44,22 @@ export function renderMenuItemsHtml(items, icon) {
 
 function applyState(el, { disabled = false, hidden = false, checked, label, title } = {}, isBar = false) {
   if (!el) return;
-  el.disabled = !!disabled;
-  el.hidden = !!hidden;
+  const d = !!disabled, h = !!hidden;
+  if (el.disabled !== d) el.disabled = d;
+  if (el.hidden !== h) el.hidden = h;
   if (checked !== undefined) {
-    el.setAttribute(isBar ? 'aria-pressed' : 'aria-checked', String(!!checked));
-    el.classList.toggle(isBar ? 'on' : 'is-on', !!checked);
+    const attr = isBar ? 'aria-pressed' : 'aria-checked', val = String(!!checked), cls = isBar ? 'on' : 'is-on';
+    if (el.getAttribute(attr) !== val) el.setAttribute(attr, val);
+    if (el.classList.contains(cls) !== !!checked) el.classList.toggle(cls, !!checked);
   }
   if (label != null) {
-    if (!isBar) { const lbl = el.querySelector('.mi-label'); if (lbl) lbl.textContent = label; }
-    el.setAttribute('aria-label', label);
+    if (!isBar) { const lbl = el.querySelector('.mi-label'); if (lbl && lbl.textContent !== label) lbl.textContent = label; }
+    if (el.getAttribute('aria-label') !== label) el.setAttribute('aria-label', label);
   }
-  if (title != null || (isBar && label != null)) el.title = title ?? label;
+  if (title != null || (isBar && label != null)) {
+    const t = title ?? label;
+    if (el.title !== t) el.title = t;
+  }
 }
 
 export function setItem(menu, act, st) { applyState(menu?.querySelector(`[data-act="${cssEsc(act)}"]`), st, false); }
