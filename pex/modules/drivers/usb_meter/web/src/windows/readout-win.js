@@ -168,14 +168,6 @@ export class UsbMeterReadoutWindow {
         ],
       },
       buildLoggingMenuSpec({ includeResetWh: false }),
-      {
-        id: 'help',
-        label: 'Help',
-        title: 'Readout controls and info',
-        items: [
-          { act: 'ro-help', label: 'Readout Controls…', short: '?' },
-        ],
-      },
     ];
 
     const opts = {
@@ -184,7 +176,7 @@ export class UsbMeterReadoutWindow {
       slots: { status: this._statusSlot },
       slotMeta: [{ id: 'status', label: 'Live pill & recording timer', face: 'Live' }],
       defaultLayout: {
-        left: ['m:data', 'm:view', 'm:logging', 'm:help'],
+        left: ['m:data', 'm:view', 'm:logging'],
         center: [],
         right: ['status'],
       },
@@ -256,15 +248,6 @@ export class UsbMeterReadoutWindow {
       this._diagEl.hidden = !this._diagOpen;
       if (this._diagOpen) this._loadDiag();
       this.menuBar?.sync();
-      return;
-    }
-    if (act === 'ro-help') {
-      await this._confirm({
-        title: 'Meter Readout — Controls',
-        message: 'Data: Switch connected meter, set sample rate for the selected meter, start/pause sampling, or reset Wh · View: Switch display theme (KM003C / KM001 / Plain) or open USB/meter diagnostics · Logging: Control SD recording and open the Log & Export Manager without loading Meter Graph.',
-        ok: 'Close',
-        danger: false,
-      });
     }
   }
 

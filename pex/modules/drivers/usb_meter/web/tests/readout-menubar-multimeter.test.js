@@ -185,8 +185,8 @@ test('UsbMeterReadoutWindow: multi-meter selection & rate switching stays strict
   win.onShow();
   win.render();
 
-  // 1. Verify uncluttered standardized MenuBar (Data, View, Logging, Help) with zero legacy inline controls
-  assert.deepEqual(win.menuBar.menus.map((m) => m.id), ['data', 'view', 'logging', 'help']);
+  // 1. Verify uncluttered standardized MenuBar (Data, View, Logging) with zero legacy inline controls
+  assert.deepEqual(win.menuBar.menus.map((m) => m.id), ['data', 'view', 'logging']);
   assert.equal(el.querySelector('.um-ro-rate'), null, 'no inline rate select clutter');
   assert.equal(el.querySelector('.um-ro-toggle'), null, 'no inline start/stop clutter');
   assert.equal(el.querySelector('.um-ro-reset'), null, 'Reset Wh moved under Data menu');

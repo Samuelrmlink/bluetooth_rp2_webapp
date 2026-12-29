@@ -226,14 +226,6 @@ export class UsbMeterGraphWindow {
         ],
       },
       buildLoggingMenuSpec({ includeResetWh: true }),
-      {
-        id: 'help',
-        label: 'Help',
-        title: 'Graph gestures and shortcuts',
-        items: [
-          { act: 'graph-help', label: 'Gestures & Shortcuts…', short: '?' },
-        ],
-      },
     ];
 
     const opts = {
@@ -242,7 +234,7 @@ export class UsbMeterGraphWindow {
       slots: { status: this._statusEl },
       slotMeta: [{ id: 'status', label: 'Meter status readout', face: 'Status' }],
       defaultLayout: {
-        left: ['m:file', 'm:data', 'm:view', 'm:logging', 'm:help'],
+        left: ['m:file', 'm:data', 'm:view', 'm:logging'],
         center: [],
         right: ['status'],
       },
@@ -477,15 +469,6 @@ export class UsbMeterGraphWindow {
     }
     if (act === 'ind-multi-y') {
       this._applyLayoutChange({ separateYAxes: !this._layoutPref.separateYAxes });
-      return;
-    }
-    if (act === 'graph-help') {
-      await this._confirm({
-        title: 'Meter Graph — Gestures & Shortcuts',
-        message: 'Scroll / Pinch: Zoom timeline · Drag: Pan history (exits Live) · Corner Live pill or View → Follow Live: Snap back to live right-edge · Drag divider bar: Resize stacked graphs (double-click resets) · Hover / Tap: Inspect exact values.',
-        ok: 'Close',
-        danger: false,
-      });
     }
   }
 
