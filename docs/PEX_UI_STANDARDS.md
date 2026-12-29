@@ -133,10 +133,17 @@ const menus = [
 6. **Collapsible Submenu**: `{ sub, label, icon?, open?, items: [...] }` — inline expandable submenu (`.btgw-sub` / `.btgw-sub-items` with `▸`/`▾` chevron, left border rail, `app.popover.reposition()`). Touch, mouse, and keyboard friendly — **no hover-only flyouts**.
 7. **Embedded Control Row** *(optional)*: `{ widget: '<id>', render(el) }` — lets compact inputs (Filter search box, Y-axis Min/Max) live neatly inside a `View` submenu instead of cluttering the top bar.
 
-### 3.3 Navigation & Touch Ergonomics
+### 3.3 Navigation, Mobile Sheet & Touch Ergonomics
 - Click/tap top-level menu button toggles it; hovering a sibling menu button while one menu is open smoothly switches menus (pointerType `mouse`).
 - Full keyboard navigation: `ArrowDown`/`ArrowUp` (and `j`/`k` when not typing in an input) traverse visible enabled items; `ArrowRight`/`ArrowLeft` expand/collapse submenus or switch top-level menus; `Enter`/`Space` activate; `Escape` closes and restores focus.
-- Coarse pointers (`pointer: coarse`): touch-friendly row height (`min-height: 32px`).
+- **Open Dropdown Stability (Never Close on Tap/Swipe Inside)**:
+  - Tapping non-action areas inside an open dropdown or menu (headers, group labels, separators, disabled items, padding, filter chips) or swiping/scrolling inside it MUST NOT close the menu.
+  - Pointer movements `≥ 8 px` inside an open dropdown/menu suppress trailing clicks so swiping/scrolling across items never accidentally activates or dismisses them.
+  - Viewport `resize` events (such as mobile browser URL-bar collapse/expand during swipes) reposition instead of closing an open menu.
+- **Mobile Sheet Presentation (Matching Settings Modal)**:
+  - On mobile/touch viewports (`max-width: 767px` or `pointer: coarse`), all dropdown menus (`MenuBar` popovers `#pane-popover` and `<select>` / window pickers `#dropdown`) MUST open as a bottom modal sheet matching the Settings modal: dimmed backdrop, top `.sheet-grab` drag pill + title header + `×` close button, swipe-down to snap/dismiss via `makeSheet`, internal smooth scrolling (`overscroll-behavior: contain`), and clean-tap backdrop dismissal.
+  - Coarse pointers (`pointer: coarse`): touch-friendly row height (`min-height: 36px`).
+- **Window Picker Hygiene**: The window selection dropdown starts directly with real window entries/groups and MUST omit any blank `'choose…'` placeholder item.
 
 ### 3.4 Bar Slots, Dynamic Menus & Extension Points
 - **Slots (`slots`)**: Non-action widgets (Editor's `"2 files selected ▾"`, Meter selector `[KM003C ▾]`, Live status pill, event count) register by slot ID so they sit cleanly in `left`/`center`/`right` and optionally participate in toolbar customization.
@@ -226,7 +233,7 @@ const bar = app.ui.createMenuBar({
 Every UI displaying tabular rows and columns (USB-PD Analyzer, KM003C PD Sniffer, BLE Scanner, GATT Events, Recorder Logs, SD Sessions, Device Tables) MUST use the standard Data Grid (`app.ui.createGrid` / `web/js/controls/grid.js`):
 
 1. **Resizable Columns**: Visible right-edge drag handle on every column header (accent highlight on hover/drag, wide coarse-pointer hit area), live `<col>` resize with `setPointerCapture`, trailing spacer column + horizontal overflow scroll, double-click/tap reset, keyboard `Shift+H`/`Shift+L`.
-2. **Rearrangable Columns**: Drag any non-pinned column header horizontally past `6 px` with clear drop-edge indicator (`drop-before` / `drop-after`), plus keyboard header reorder.
+2. **Rearrangable Columns**: Drag any non-pinned column header horizontally past `6 px` with clear drop-edge indicator (`drop-before` / `drop-after`) and `touch-action: none` + immediate pointer capture on `pointerdown` so touch devices never hijack column drags for table scrolling; plus keyboard header reorder and one-tap `↑`/`↓` reorder controls inside `ColumnsDialog`.
 3. **Toggleable Column Visibility**: Auto-generates `View → Columns` submenu items via `grid.columnsMenuSpec()` so hiding/showing columns and `Reset Columns` work identically in every table window; never hides the last visible column.
 4. **Tap/Click Titlebar Sorting**: Cycles **Ascending (`▴`) → Descending (`▾`) → Default** with `aria-sort`, numeric-aware natural sorting, and stable tie-breaking.
 5. **Optional Row Virtualization**: High-rate tables (e.g., USB-PD Analyzer with thousands of live packets) enable virtualized `<tbody>` rendering on top of the exact same `Grid` header, resize, reorder, visibility, sort, and persistence engine.

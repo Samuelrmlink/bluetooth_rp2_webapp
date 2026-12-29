@@ -1697,3 +1697,126 @@ input.switch:focus-visible {
   font-size: 12px;
 }
 
+/* --- Mobile bottom-sheet presentation for Dropdowns & MenuBar Popovers --- */
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 245;
+  touch-action: none;
+}
+
+.sheet-backdrop[hidden] {
+  display: none;
+}
+
+.dropdown-backdrop {
+  z-index: 295;
+}
+
+.sheet-chrome[hidden] {
+  display: none;
+}
+
+.sheet-chrome {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.is-sheet .sheet-grab {
+  display: block;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 4px;
+  margin: 8px auto 4px;
+  border-radius: 2px;
+  background: var(--dim);
+  opacity: 0.5;
+  cursor: grab;
+  touch-action: none;
+}
+
+.sheet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 12px 8px;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.sheet-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet-close {
+  flex: 0 0 auto;
+  min-width: 28px;
+  min-height: 28px;
+}
+
+.popover-body {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.dropdown.is-sheet,
+.pane-popover.is-sheet {
+  position: fixed !important;
+  left: 0 !important;
+  right: 0 !important;
+  top: auto !important;
+  bottom: 0 !important;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  max-height: 82vh !important;
+  max-height: 82dvh !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border-radius: 12px 12px 0 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dropdown.is-sheet.snapping,
+.pane-popover.is-sheet.snapping {
+  transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.pane-popover.is-sheet .popover-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px 10px 16px;
+}
+
+.dropdown.is-sheet .dropdown-list {
+  padding-bottom: 16px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.dropdown.is-sheet .dropdown-item {
+  padding: 11px 14px;
+  font-size: 13px;
+}
+
+.pane-popover.is-sheet .ed-mi {
+  min-height: 36px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+
+

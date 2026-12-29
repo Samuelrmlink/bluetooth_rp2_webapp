@@ -1,33 +1,66 @@
-// The panel a pane's own settings live in.
+// The panel a pane's own settings or MenuBar dropdown lives in.
 //
-// Every pane carries a thin bar with a gear; the gear opens this. One host
-// element for the whole page, on the body — the content belongs to the
-// pane and is only lent to the host while it is open, so each pane keeps
-// its own controls, their state and their listeners for the life of the
-// session.
+// One host element on document.body: content belongs to its pane/MenuBar and is
+// lent to this host while open so controls keep their state and listeners.
 //
-// Why the host is on the body rather than inside the pane: .pane-events is
-// `container-type: inline-size` (the events header collapses on a narrow
-// pane), and container-type implies layout containment, which makes the
-// pane a containing block for position:fixed descendants. A panel anchored
-// inside it would be positioned against the pane and clipped by it. On the
-// body it is positioned against the viewport, like the hover tooltip and
-// the keyboard dropdown.
+// On desktop: anchored under/above the trigger button, clamped to viewport.
+// On mobile (max-width: 767px or coarse pointer): opens as a bottom modal sheet
+// matching the Settings modal (dimmed backdrop, grabber pill + header + × close,
+// swipe-down to dismiss via makeSheet, internal scrolling).
 //
-// Dismissal follows js/dropdown.js: a pointer outside, a scroll, a resize
-// or Esc puts it away. So does any layout change — the gear it is anchored
-// to has moved, and a panel left hanging over a rearranged workspace is
-// worse than one that closed.
+// Tapping non-action areas or swiping/scrolling inside an open menu never closes
+// it, and mobile URL-bar resizes reposition instead of dismissing.
+
+import { makeSheet } from './sheet.js';
 
 const GAP = 6;
 const MARGIN = 6;
+const MOBILE_MAX = 767;
+const TAP_SLOP_PX = 8;
+
+const isMobileSheet = () => {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    if (window.matchMedia(`(max-width: ${MOBILE_MAX}px)`).matches) return true;
+    if (window.matchMedia('(pointer: coarse)').matches) return true;
+  }
+  return Number(window.innerWidth) > 0 && window.innerWidth <= MOBILE_MAX;
+};
 
 export class Popover {
   constructor() {
+    this._backdrop = document.createElement('div');
+    this._backdrop.className = 'sheet-backdrop popover-backdrop';
+    this._backdrop.hidden = true;
+    document.body.appendChild(this._backdrop);
+
     this._el = document.createElement('div');
     this._el.id = 'pane-popover';
     this._el.className = 'pane-popover';
     this._el.hidden = true;
+
+    this._chrome = document.createElement('div');
+    this._chrome.className = 'sheet-chrome';
+    this._chrome.hidden = true;
+    this._grab = document.createElement('div');
+    this._grab.className = 'sheet-grab';
+    this._grab.setAttribute('aria-hidden', 'true');
+    this._header = document.createElement('div');
+    this._header.className = 'sheet-header';
+    this._titleEl = document.createElement('span');
+    this._titleEl.className = 'sheet-title';
+    this._closeBtn = document.createElement('button');
+    this._closeBtn.type = 'button';
+    this._closeBtn.className = 'modal-close sheet-close';
+    this._closeBtn.setAttribute('aria-label', 'Close');
+    this._closeBtn.textContent = '\u00d7';
+    this._closeBtn.addEventListener('click', () => this.close());
+    this._header.append(this._titleEl, this._closeBtn);
+    this._chrome.append(this._grab, this._header);
+
+    this._body = document.createElement('div');
+    this._body.className = 'popover-body';
+    this._el.append(this._chrome, this._body);
     document.body.appendChild(this._el);
 
     this._anchor = null;
@@ -35,44 +68,99 @@ export class Popover {
     this._home = null;
     this._openedAt = 0;
     this._scrollers = [];
+    this._sheetMode = false;
+    this._swipedInside = false;
 
-    // Capture phase: the charts and the tiles stop propagation on their own
-    // elements, and a click outside must close this wherever it landed.
+    this._sheet = makeSheet(this._el, {
+      handles: [this._grab, this._header],
+      enabled: () => this._sheetMode,
+      onDismiss: () => this.close(),
+    });
+
+    // Guard against swipes/scrolls inside an open menu accidentally firing a
+    // trailing click on a menu button and closing it.
+    let innerPtr = null;
+    this._el.addEventListener('pointerdown', (e) => {
+      innerPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+      this._swipedInside = false;
+    }, true);
+    window.addEventListener('pointermove', (e) => {
+      if (!innerPtr || e.pointerId !== innerPtr.id) return;
+      if (Math.hypot(e.clientX - innerPtr.x, e.clientY - innerPtr.y) >= TAP_SLOP_PX) {
+        innerPtr.moved = true;
+        this._swipedInside = true;
+      }
+    }, true);
+    const clearInner = (e) => {
+      if (!innerPtr || e.pointerId !== innerPtr.id) return;
+      const moved = innerPtr.moved;
+      innerPtr = null;
+      if (moved) {
+        this._swipedInside = true;
+        setTimeout(() => { this._swipedInside = false; }, 120);
+      }
+    };
+    window.addEventListener('pointerup', clearInner, true);
+    window.addEventListener('pointercancel', clearInner, true);
+    this._el.addEventListener('click', (e) => {
+      if (this._swipedInside) {
+        this._swipedInside = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+
+    // Backdrop dismissal in mobile sheet mode: only a clean tap (< TAP_SLOP_PX)
+    // dismisses; swiping across the backdrop does not close the menu.
+    let bdPtr = null;
+    this._backdrop.addEventListener('pointerdown', (e) => {
+      if (e.target !== this._backdrop) return;
+      bdPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!bdPtr || e.pointerId !== bdPtr.id) return;
+      if (Math.hypot(e.clientX - bdPtr.x, e.clientY - bdPtr.y) >= TAP_SLOP_PX) bdPtr.moved = true;
+    }, true);
+    const endBd = (e) => {
+      if (!bdPtr || e.pointerId !== bdPtr.id) return;
+      const p = bdPtr;
+      bdPtr = null;
+      if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) this.close();
+    };
+    window.addEventListener('pointerup', endBd, true);
+    window.addEventListener('pointercancel', endBd, true);
+    this._backdrop.addEventListener('click', (e) => {
+      if (e.target === this._backdrop && !bdPtr && this.isOpen && this._sheetMode) this.close();
+    });
+
+    // Desktop outside dismissal: capture phase so charts/tiles cannot swallow it.
+    // Mobile sheet mode uses the dimmed backdrop above instead.
     document.addEventListener(
       'pointerdown',
       (e) => {
-        if (!this.isOpen) return;
+        if (!this.isOpen || this._sheetMode) return;
         if (this._el.contains(e.target)) return;
-        if (this._anchor && this._anchor.contains(e.target)) return; // the gear toggles itself
+        if (this._anchor && this._anchor.contains(e.target)) return; // trigger toggles itself
         this.close();
       },
       true,
     );
-    // A resize closes it -- except while focus is inside it: on a phone,
-    // focusing a text box opens the on-screen keyboard, which resizes the
-    // window, and the panel vanished the moment it appeared.
+
+    // Resize repositions (never abruptly closes — mobile URL bar show/hide fires resize).
     window.addEventListener('resize', () => {
-      if (this.isOpen && this._el.contains(document.activeElement)) this.reposition();
-      else this.close();
+      if (!this.isOpen) return;
+      this._applyMode();
+      this.reposition();
     });
-    // Not a scroll in the first moments after opening: scroll events arrive a
-    // frame late, so the one that scrolled the anchor into view (or a
-    // finger's momentum scroll, just before the tap that opened this) would
-    // otherwise close it as soon as it opened.
-    //
-    // And only a scroll that moves the anchor: the page, or something the
-    // anchor is inside. Any scroll at all used to close it -- the Console,
-    // auto-scrolling a log line in its own tile every few hundred ms, closed
-    // the editor's file menu half a second after it opened on a desktop or
-    // an iPad (a phone shows one window at a time, so it never happened there).
+
+    // Desktop: only close if an outer ancestor of the anchor scrolls (not internal menu scroll).
+    // Mobile sheet: never close on scroll.
     window.addEventListener('scroll', (e) => {
-      if (!this.isOpen || performance.now() - this._openedAt <= 200) return;
-      // Its containers as they were when it opened: a list that redraws its
-      // rows (the editor's file tree) replaces the anchor itself, and the
-      // list it was in still scrolls it away.
+      if (!this.isOpen || this._sheetMode || performance.now() - this._openedAt <= 200) return;
       const t = e.target;
+      if (t === this._el || t === this._body || (t?.nodeType && this._el.contains(t))) return;
       const moves = t === document || t === document.documentElement || t === document.body
-        || !this._anchor || this._scrollers.includes(t) || (t.contains && t.contains(this._anchor));
+        || !this._anchor || this._scrollers.includes(t) || (t?.contains && t.contains(this._anchor));
       if (moves) this.close();
     }, true);
   }
@@ -85,18 +173,24 @@ export class Popover {
     return this._el;
   }
 
-  // The pane id this panel belongs to, or '' — tests assert on it, and it
-  // is what tells a caller whether the gear it just pressed is already up.
   get paneId() {
     return this._el.dataset.pane || '';
   }
 
-  /* anchor:  the gear button to hang under
-     content: the pane's own .pane-settings element
-     paneId:  for data-pane, and for toggle() */
-  /* opts.onClose: called after it closes, however that happens (Esc, a click
-     outside, an item) -- for a caller that must put the keyboard somewhere
-     other than the anchor, like a table back into its selection mode. */
+  _applyMode() {
+    const mobile = isMobileSheet();
+    this._sheetMode = mobile;
+    this._el.classList.toggle('is-sheet', mobile);
+    this._chrome.hidden = !mobile;
+    this._backdrop.hidden = !mobile || !this.isOpen;
+    if (mobile) {
+      this._el.style.left = '';
+      this._el.style.top = '';
+    } else {
+      this._sheet.reset();
+    }
+  }
+
   open(anchor, content, paneId = '', opts = {}) {
     if (this.isOpen) this.close();
     this._onClose = opts.onClose || null;
@@ -104,17 +198,21 @@ export class Popover {
     this._scrollers = [];
     for (let a = anchor?.parentElement; a; a = a.parentElement) this._scrollers.push(a);
     this._content = content;
-    // Where to put it back: its own pane, which is where it lives.
     this._home = content.parentElement;
     content.hidden = false;
-    this._el.replaceChildren(content);
+    this._body.replaceChildren(content);
     this._el.dataset.pane = paneId;
+    const title = opts.title || content.getAttribute?.('aria-label') || anchor?.textContent?.trim() || 'Menu';
+    this._titleEl.textContent = title;
+    this._sheet.reset();
     this._el.hidden = false;
     this._openedAt = performance.now();
+    this._applyMode();
     this.reposition();
-    // The first real control, so the keyboard lands somewhere useful.
-    const first = this._el.querySelector('input, select, button, [tabindex]:not([tabindex="-1"])');
-    first?.focus({ preventScroll: true });
+    if (!this._sheetMode) {
+      const first = this._body.querySelector('input, select, button, [tabindex]:not([tabindex="-1"])');
+      first?.focus({ preventScroll: true });
+    }
     return true;
   }
 
@@ -125,14 +223,17 @@ export class Popover {
       this._content.hidden = true;
       this._home.appendChild(this._content);
     }
-    this._el.replaceChildren();
+    this._body.replaceChildren();
     this._el.hidden = true;
+    this._el.classList.remove('is-sheet');
+    this._chrome.hidden = true;
+    this._backdrop.hidden = true;
+    this._sheet.reset();
+    this._sheetMode = false;
     this._el.dataset.pane = '';
     this._anchor = null;
     this._content = null;
     this._home = null;
-    // Put the keyboard back on the gear, not on the body, so h/j/k/l
-    // carries on from where it was.
     if (anchor && anchor.offsetParent !== null) anchor.focus({ preventScroll: true });
     const done = this._onClose;
     this._onClose = null;
@@ -140,16 +241,13 @@ export class Popover {
     return false;
   }
 
-  toggle(anchor, content, paneId = '') {
+  toggle(anchor, content, paneId = '', opts = {}) {
     if (this.isOpen && this.paneId === paneId) return this.close();
-    return this.open(anchor, content, paneId);
+    return this.open(anchor, content, paneId, opts);
   }
 
-  // Under the gear, flipped to stay on screen and then clamped — the same
-  // discipline as the hover tooltip, and for the same reason: a panel that
-  // overflows widens the document and lets the page scroll into dead space.
   reposition() {
-    if (!this.isOpen || !this._anchor) return;
+    if (!this.isOpen || this._sheetMode || !this._anchor) return;
     const a = this._anchor.getBoundingClientRect();
     const w = this._el.offsetWidth;
     const h = this._el.offsetHeight;

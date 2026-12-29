@@ -624,12 +624,21 @@ table.grid.grid-resizable { table-layout: fixed; width: 100%; }
 table.grid .col-spacer { padding: 0; }
 table.grid .is-cursor { outline: 1px solid var(--green); outline-offset: -1px; }
 table.grid th.is-cursor .col-sort { color: var(--green); }
-table.grid th.drop-before { box-shadow: inset 2px 0 0 var(--green); }
-table.grid th.drop-after { box-shadow: inset -2px 0 0 var(--green); }
+table.grid th.is-dragging { opacity: 0.45; }
+table.grid th.drop-before { box-shadow: inset 3px 0 0 var(--green); }
+table.grid th.drop-after { box-shadow: inset -3px 0 0 var(--green); }
 table.grid.is-dragging-col { cursor: grabbing; user-select: none; }
 table.grid.grid-resizable th,
 table.grid.grid-resizable td { overflow: hidden; text-overflow: ellipsis; }
 table.grid.grid-resizable th { padding: 0; }
+table.grid .col-drag {
+  display: block;
+  padding: 3px 8px;
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 table.grid .col-sort {
   display: flex;
   width: 100%;
@@ -642,7 +651,17 @@ table.grid .col-sort {
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
+.cd-list { display: flex; flex-direction: column; gap: 3px; }
+.cd-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.cd-row.is-hidden { opacity: 0.65; }
+.cd-check { flex: 1 1 auto; min-width: 0; margin: 0; }
+.cd-tag { font-size: 10px; margin-left: 6px; }
+.cd-move { flex: 0 0 auto; min-width: 24px; padding: 2px 6px; font-size: 11px; border: 1px solid var(--border); }
+.cd-move:disabled { opacity: 0.3; cursor: default; }
 table.grid .col-sort:hover,
 table.grid .col-sort:focus-visible { color: var(--fg, #ddd); }
 table.grid .col-label { overflow: hidden; text-overflow: ellipsis; }
