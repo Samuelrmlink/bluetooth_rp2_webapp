@@ -113,6 +113,7 @@ export class Popover {
     this._sheet = makeSheet(this._el, {
       handles: [this._grab, this._header],
       enabled: () => this._sheetMode,
+      expandable: true,
       onDismiss: () => this.close(),
     });
 
@@ -206,6 +207,10 @@ export class Popover {
       if (!this._sheetMode) return;
       const t = e.target;
       if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) {
+        // Expand sheet to full viewport height anchored at top so iOS keyboard
+        // can never cover the field being typed into.
+        this._el.style.transform = '';
+        this._el.classList.add('is-expanded');
         setTimeout(() => t.scrollIntoView?.({ block: 'center' }), 150);
       }
     });

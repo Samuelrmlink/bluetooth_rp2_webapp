@@ -1452,8 +1452,9 @@ kbd {
     position: fixed !important;
     left: 0 !important;
     right: 0 !important;
-    top: 7vh !important;
-    bottom: var(--kb-h, 0px) !important;
+    top: calc(env(safe-area-inset-top, 0px) + 6vh) !important;
+    bottom: auto !important;
+    height: calc(var(--app-h, 100dvh) - env(safe-area-inset-top, 0px) - 6vh) !important;
     width: auto !important;
     max-height: none !important;
     margin: 0 !important;
@@ -1802,6 +1803,16 @@ input.switch:focus-visible {
 .dropdown.is-sheet.snapping,
 .pane-popover.is-sheet.snapping {
   transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Expanded full-screen sheet (swipe up on grabber/header, or auto-expanded when
+   focusing an input on iOS so fields sit high in the upper screen above the keyboard). */
+.dropdown.is-sheet.is-expanded,
+.pane-popover.is-sheet.is-expanded {
+  top: calc(env(safe-area-inset-top, 0px) + 6vh) !important;
+  bottom: auto !important;
+  height: calc(var(--app-h, 100dvh) - env(safe-area-inset-top, 0px) - 6vh) !important;
+  max-height: none !important;
 }
 
 .pane-popover.is-sheet .popover-body {
