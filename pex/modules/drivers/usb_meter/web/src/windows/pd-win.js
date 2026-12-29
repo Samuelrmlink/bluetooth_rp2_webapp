@@ -180,6 +180,7 @@ export class UsbMeterPdWindow {
     this._unsubStore = store.subscribe((reason) => {
       if (reason === 'samples' || reason === 'view-window') return;
       this._dirty = true;
+      if (reason === 'pd' || reason === 'event-selection' || reason === 'backlog' || reason === 'gap' || reason === 'resume' || reason === 'highres') return;
       this._rebuildMetersSubmenu();
       this.menuBar?.sync();
       if (this._visible) this._syncLease();

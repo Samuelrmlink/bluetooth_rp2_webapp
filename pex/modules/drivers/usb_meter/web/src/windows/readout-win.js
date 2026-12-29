@@ -138,9 +138,8 @@ export class UsbMeterReadoutWindow {
         this.menuBar?.sync();
         return;
       }
-      if (reason === 'samples' || reason === 'view-window' || reason === 'event-selection' || reason === 'backlog' || reason === 'gap' || reason === 'resume' || reason === 'highres') return;
+      if (reason === 'samples' || reason === 'pd' || reason === 'view-window' || reason === 'event-selection' || reason === 'backlog' || reason === 'gap' || reason === 'resume' || reason === 'highres') return;
       this._dirty = true;
-      if (reason === 'pd') return;
       this._syncDataMenus();
       if (this._visible) this._syncLease();
     });
