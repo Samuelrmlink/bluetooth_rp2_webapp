@@ -32,6 +32,20 @@ const isMobileSheet = () => {
   return Number(window.innerWidth) > 0 && window.innerWidth <= MOBILE_MAX;
 };
 
+function swallowNextClick() {
+  if (typeof document === 'undefined' || typeof document.removeEventListener !== 'function') return;
+  const stop = (ev) => { ev.preventDefault?.(); ev.stopPropagation?.(); done(); };
+  const disarm = () => done();
+  const done = () => {
+    clearTimeout(timer);
+    document.removeEventListener('click', stop, true);
+    document.removeEventListener('pointerdown', disarm, true);
+  };
+  document.addEventListener('click', stop, true);
+  document.addEventListener('pointerdown', disarm, true);
+  const timer = setTimeout(done, 400);
+}
+
 const usesCustomPopup = (sel) => !!(sel && (sel._trigger || sel.classList?.contains('pane-pick') || (coarse() && sel.closest?.('.modal'))));
 
 // The tap/click may land on a .pane-pick-btn trigger, on the <select>, or on
@@ -146,6 +160,7 @@ export class Dropdown {
       if (e.type === 'pointerup' && Math.hypot((e.clientX ?? p.x) - p.x, (e.clientY ?? p.y) - p.y) < 36) {
         if (e?.cancelable) e.preventDefault?.();
         e?.stopPropagation?.();
+        swallowNextClick();
         this.close(false);
       }
     };
@@ -237,6 +252,7 @@ export class Dropdown {
       bdPtr = null;
       if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) {
         if (e.cancelable) e.preventDefault();
+        swallowNextClick();
         this.close(false);
       }
     };
