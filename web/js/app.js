@@ -27,6 +27,7 @@ import { Layout } from './tiles.js';
 import { LayoutManager } from './layout.js';
 import { Keys } from './keys.js';
 import { Popover } from './popover.js';
+import { createUiKit } from './controls/ui.js';
 import { SettingsModal } from './modals/settings.js';
 import { HelpModal } from './modals/help.js';
 import {
@@ -277,6 +278,8 @@ class App {
     this.windows = new Map();       // pane id -> window instance
     this._visible = new Set();      // pane ids currently in a tile or float
 
+    this.popover = new Popover();
+    this.ui = createUiKit(this);
     this._buildWindows();
     this.settingsModal = new SettingsModal(this);
     // Every Settings-shaped dialog (js/modals/dialog.js). Windows are built
@@ -285,7 +288,6 @@ class App {
     this.sections = CORE_SECTIONS.map((S) => new S(this, this.settingsModal));
     this.settingsModal.applyCapabilities(null);
     this.helpModal = new HelpModal();
-    this.popover = new Popover();
 
     this._initLayout();
     this._initKeys();

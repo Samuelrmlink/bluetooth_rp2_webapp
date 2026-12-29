@@ -259,7 +259,21 @@ table.s-table td:first-child { padding: 3px 4px; }
 }
 .ed-menu .ed-mi.is-on .mi-tick { background: var(--green); border-color: var(--green); color: #111; }
 .ed-menu .ed-mi.is-on .mi-tick::after { content: '✓'; }
+.ed-menu .mi-radio {
+  width: 12px; height: 12px; margin: 0 2px; border: 1px solid var(--dim); border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.ed-menu .ed-mi.is-on .mi-radio { border-color: var(--green); }
+.ed-menu .ed-mi.is-on .mi-radio::after { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
 .ed-menu .ed-mi.is-on .mi-label { color: var(--fg); }
+.ed-menu .ed-mi.mi-danger:not(:disabled) .mi-label { color: var(--red, #e5534b); }
+.ed-menu .mi-widget { padding: 3px 8px; }
+.btgw-bar { flex: 0 0 auto; display: flex; align-items: center; min-height: 28px; padding: 2px 6px; gap: 2px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.btgw-menu { max-height: min(75vh, 520px); overflow-y: auto; }
+@media (pointer: coarse) {
+  .ed-menu .ed-mi { min-height: 34px; padding: 5px 10px 5px 8px; }
+  .btgw-bar .btgw-m { min-height: 30px; padding: 0 9px; }
+}
 .ed-menu hr { border: 0; border-top: 1px solid var(--border); margin: 3px 0; width: 100%; }
 .ed-menu .mi-group { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); padding: 5px 10px 2px; }
 .ed-menu .ed-sub { display: flex; flex-direction: column; }
