@@ -22,6 +22,11 @@ PEX_WEAK_IMPORT(pex_board_uid);
 
 PEX_WEAK_IMPORT(pex_ui_register);
 PEX_WEAK_IMPORT(pex_ui_unregister);
+PEX_WEAK_IMPORT(pex_bus_declare_events);
+PEX_WEAK_IMPORT(pex_bus_caller);
+PEX_WEAK_IMPORT(pex_bus_caller_id);
+PEX_WEAK_IMPORT(pex_bus_emit_to);
+PEX_WEAK_IMPORT(pex_bus_has_subs);
 
 PEX_WEAK_IMPORT(pex_fs_open);
 PEX_WEAK_IMPORT(pex_fs_read);
@@ -76,6 +81,8 @@ typedef struct {
     uint32_t id, crc, size;
     uint16_t n, plen, count, dlen;
     uint8_t data[200];
+    uint64_t caller;
+    int32_t rid;
 } ss_job_t;
 
 typedef struct {
@@ -106,6 +113,10 @@ typedef struct {
     uint8_t hist_arm, hist_nudges, hist_packets;
     uint16_t hist_records;
     uint32_t hist_seq;
+    uint64_t hist_caller;
+    int32_t hist_rid;
+    uint64_t pair_caller;
+    int32_t pair_rid;
     int cmd_chr, tel_chr;
     uint16_t want_op, body_len, tx_len;
     uint32_t t0, hunt_t0, deadline, wait_ms, tx_busy_t0;
@@ -493,6 +504,19 @@ static int delta_keep(void *ctx, const anker_in *in) {
 
 static void publish(sess_t *s, const uint8_t *body, size_t n) {
     uint32_t now = pex_ms();
+    if (pex_avail(pex_bus_has_subs) && !pex_bus_has_subs("profile.anker.telemetry")) {
+        s->sample_ms = now;
+        s->have_sample = 1;
+        s->first_report = 0;
+        s->want_snapshot = 0;
+        s->force_emit = 0;
+        s->rb_dirty = 0;
+        if (s->model_id && body && n > 0 && n <= sizeof s->last_body) {
+            memcpy(s->last_body, body, n);
+            s->last_body_len = (uint16_t)n;
+        }
+        return;
+    }
     if (!s->model_id || s->last_body_len == 0 || s->want_snapshot || n > sizeof s->last_body) {
         uint32_t next_seq = s->seq + 1;
         if (emit_full(s, body, n, next_seq, 0)) {
@@ -1213,6 +1237,14 @@ static void after_auth(sess_t *s) {
     enter_stream(s);
 }
 
+static void anker_emit_to(uint64_t caller, int32_t rid, const char *topic, const char *json) {
+    if (caller != 0u && pex_avail(pex_bus_emit_to)) {
+        (void)pex_bus_emit_to(caller, rid, topic, json);
+        return;
+    }
+    (void)pex_bus_emit(topic, json);
+}
+
 static void emit_pair_event(const sess_t *s, const char *topic, int paired, int status, uint32_t timeout_s) {
     if (!s || !s->addr_str[0]) { return; }
     pex_jw_t w;
@@ -1225,7 +1257,13 @@ static void emit_pair_event(const sess_t *s, const char *topic, int paired, int 
     if (status >= 0) { pex_jw_int(&w, "status", (int64_t)status); }
     if (paired >= 0) { pex_jw_bool(&w, "paired", paired != 0); }
     pex_jw_end(&w);
-    if (pex_jw_finish(&w) >= 0) { pex_bus_emit(topic, s_io.emit); }
+    if (pex_jw_finish(&w) >= 0) {
+        if (strcmp(topic, "profile.anker.pair_done") == 0 && s->pair_caller != 0u) {
+            anker_emit_to(s->pair_caller, s->pair_rid, topic, s_io.emit);
+        } else {
+            (void)pex_bus_emit(topic, s_io.emit);
+        }
+    }
 }
 
 static void on_neg_ok(sess_t *s) {
@@ -1633,7 +1671,9 @@ static void hist_emit(sess_t *s, int done, const char *err, const uint8_t *rec, 
         if (rec && rn) { pex_jw_hex(&w, "hex", rec, rn); }
     }
     pex_jw_end(&w);
-    if (pex_jw_finish(&w) >= 0) { pex_bus_emit("profile.anker.history", s_io.emit); }
+    if (pex_jw_finish(&w) >= 0) {
+        anker_emit_to(s->hist_caller, s->hist_rid, "profile.anker.history", s_io.emit);
+    }
 }
 
 static int hist_parse(const uint8_t *body, size_t len, int *last, int *n, int *span,
@@ -1748,7 +1788,9 @@ static void ss_emit(sess_t *s, const ss_job_t *j, int ok) {
         pex_jw_str(&w, "error", s->fail_why == WHY_TIMEOUT ? "timeout" : "no reply");
     }
     pex_jw_end(&w);
-    if (pex_jw_finish(&w) >= 0) { pex_bus_emit("profile.anker.screensaver", s_io.emit); }
+    if (pex_jw_finish(&w) >= 0) {
+        anker_emit_to(j->caller, j->rid, "profile.anker.screensaver", s_io.emit);
+    }
 }
 
 static void dequeue_ss(sess_t *s) {
@@ -2376,6 +2418,8 @@ static int op_ss(void *arg, const char *params, char *reply, size_t cap) {
     } else {
         return reply_obj(reply, cap, "bad_request", "step is select, begin or data");
     }
+    j.caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
+    j.rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
     s->ss[(s->ssh + s->ssn) % 4] = j;
     s->ssn++;
     pex_jw_t w;
@@ -2403,6 +2447,8 @@ static int op_hist(void *arg, const char *params, char *reply, size_t cap) {
     if (s->hist_arm || s->sub == SUB_HIST) { return reply_obj(reply, cap, "busy", "a history read is under way"); }
     s->hist_arm = 1;
     s->hist_packets = 0;
+    s->hist_caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
+    s->hist_rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
     pex_jw_t w;
     pex_jw_init(&w, reply, cap);
     pex_jw_obj(&w, NULL);
@@ -3138,6 +3184,8 @@ static int op_connect(void *arg, const char *params, char *reply, size_t cap) {
     s->attempts = 0;
     s->manual_connect = 1;
     s->pair_waiting = 0;
+    s->pair_caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
+    s->pair_rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
     s->streaming = 0;
     sess_load_creds(s, idx);
     populate_sess_meta(s, addr, has_adv ? &adv : NULL, kd);
@@ -3503,6 +3551,16 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("anker.history", op_hist, NULL);
         pex_bus_op("anker.snapshot", op_snapshot, NULL);
         pex_bus_op("anker.pair", op_pair, NULL);
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "profile.anker.telemetry",   PEX_EV_MED,   0u },
+                { "profile.anker.gone",        PEX_EV_STATE, 0u },
+                { "profile.anker.devices",     PEX_EV_STATE, 0u },
+                { "profile.anker.pair_prompt", PEX_EV_STATE, 0u },
+                { "profile.anker.pair_done",   PEX_EV_STATE, 0u },
+            };
+            (void)pex_bus_declare_events(k_evs, (uint32_t)(sizeof(k_evs) / sizeof(k_evs[0])));
+        }
         register_pairing_ui();
         return PEX_OK;
     }

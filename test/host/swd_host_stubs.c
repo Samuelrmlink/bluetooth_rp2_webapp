@@ -46,3 +46,27 @@ __attribute__((weak)) int pex_fs_write(int fd, const void *buf, size_t n, pex_fs
 __attribute__((weak)) int64_t pex_sys_time(void) {
     return 0;
 }
+
+__attribute__((weak)) int pex_bus_declare_events(const pex_ev_desc_t *descs, uint32_t count) {
+    (void)descs; (void)count;
+    return PEX_OK;
+}
+
+__attribute__((weak)) uint64_t pex_bus_caller(void) {
+    return 0u;
+}
+
+__attribute__((weak)) int32_t pex_bus_caller_id(void) {
+    return 0;
+}
+
+__attribute__((weak)) int pex_bus_emit_to(uint64_t caller, int32_t rid,
+                                          const char *topic, const char *json) {
+    (void)caller; (void)rid;
+    return pex_bus_emit(topic, json);
+}
+
+__attribute__((weak)) int pex_bus_has_subs(const char *topic) {
+    (void)topic;
+    return 1;
+}

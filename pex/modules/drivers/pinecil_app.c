@@ -7,6 +7,9 @@
 #include "pinecil_live.h"
 #include <string.h>
 
+PEX_WEAK_IMPORT(pex_bus_declare_events);
+PEX_WEAK_IMPORT(pex_bus_has_subs);
+
 /* Advertised when the name is missing. Same UUID as the scanner manifest. */
 #define SVC_LIVE "d85ef000-168e-4a71-aa55-33e27f9bc533"
 #define SVC_BULK "9eae1000-9d0d-48c5-aa55-33e27f9bc533"
@@ -77,6 +80,7 @@ static void publish(void) {
         return;
     }
     if (t.max_tip_c) { s_max_tip = t.max_tip_c; }
+    if (pex_avail(pex_bus_has_subs) && !pex_bus_has_subs("profile.pinecil.telemetry")) { return; }
     pex_jw_t w;
     pex_jw_init(&w, s_emit, sizeof s_emit);
     pex_jw_obj(&w, NULL);
@@ -391,6 +395,12 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     switch (reason) {
     case PEX_INIT:
         pex_bus_op("pinecil.set_temp", op_set_temp, NULL);
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "profile.pinecil.telemetry", PEX_EV_MED, 0u },
+            };
+            (void)pex_bus_declare_events(k_evs, 1u);
+        }
         return PEX_OK;
     case PEX_APP_RUN: {
         s_poll_ms = 1000;

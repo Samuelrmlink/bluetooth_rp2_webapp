@@ -124,7 +124,6 @@ size_t ble_pex_smp_take(uint8_t *dst, size_t cap, uint16_t *conn_out, uint16_t *
 void ble_pex_smp_send_rsp(uint16_t conn, uint16_t handle, const uint8_t *rsp, size_t len);
 size_t ble_pex_ws_take(char *dst, size_t cap, uint16_t *conn_out);
 void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len);
-void ble_pex_ws_broadcast_line(const char *line, size_t len);
 bool ble_pex_ws_has_subs(void);
 int ble_pex_ws_list_subs(uint16_t *conns, int max);
 

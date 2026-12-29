@@ -173,12 +173,23 @@ static sim_evt_t g_evts[64];
 static int g_nevts;
 int pex_bus_emit(const char *topic, const char *json) {
     if (g_nevts < 64) {
-        snprintf(g_evts[g_nevts].topic, sizeof g_evts[g_nevts].topic, "%s", topic);
-        snprintf(g_evts[g_nevts].json, sizeof g_evts[g_nevts].json, "%s", json);
+        snprintf(g_evts[g_nevts].topic, sizeof g_evts[0].topic, "%s", topic);
+        snprintf(g_evts[g_nevts].json, sizeof g_evts[0].json, "%s", json);
         g_nevts++;
     }
     return PEX_OK;
 }
+int pex_bus_declare_events(const pex_ev_desc_t *descs, uint32_t count) {
+    (void)descs; (void)count;
+    return PEX_OK;
+}
+uint64_t pex_bus_caller(void) { return 0u; }
+int32_t pex_bus_caller_id(void) { return 0; }
+int pex_bus_emit_to(uint64_t caller, int32_t rid, const char *topic, const char *json) {
+    (void)caller; (void)rid;
+    return pex_bus_emit(topic, json);
+}
+int pex_bus_has_subs(const char *topic) { (void)topic; return 1; }
 
 static pex_task_fn g_task_fn;
 static void *g_task_arg;

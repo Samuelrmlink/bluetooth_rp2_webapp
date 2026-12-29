@@ -147,6 +147,9 @@ static void close_dst(bool abort_it) {
     }
 }
 
+static pipe_ref_t s_ota_origin;
+static long       s_ota_rid;
+
 static void emit_progress(bool force) {
     uint32_t now = to_ms_since_boot(get_absolute_time());
     uint8_t pct = (s.file_size > 0)
@@ -161,7 +164,11 @@ static void emit_progress(bool force) {
 
     char ev[320];
     ota_seq_status_json(ev, sizeof ev);
-    api_emit("ota.progress", ev);
+    if (pipe_ref_valid(s_ota_origin)) {
+        (void)api_emit_to(s_ota_origin, s_ota_rid, "ota.progress", ev);
+    } else {
+        api_emit("ota.progress", ev);
+    }
 }
 
 static void fail_seq(const char *msg) {
@@ -503,6 +510,8 @@ int ota_seq_start_plan(const ota_seq_plan_t *plan, char *err_buf, size_t err_cap
         return -16;
     }
     memset(&s, 0, sizeof s);
+    s_ota_origin = api_current_pipe();
+    s_ota_rid    = api_current_rpc_id();
     s.sd_x = -1;
     s.lfs_h = -1;
     s.plan = *plan;

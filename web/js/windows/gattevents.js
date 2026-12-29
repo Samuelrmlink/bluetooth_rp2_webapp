@@ -436,7 +436,7 @@ export class GattEventsWindow {
   action(id) { return this.view.action(id); }
   onPrefs() { this.view.onPrefs(); }
   onShow() {
-    this.ws?.setInterest?.(this._interestKey, ['gatt']);
+    this.ws?.setInterest?.(this._interestKey, ['gatt', 'gatt_raw']);
     this.view.invalidate();
   }
   onHide() {

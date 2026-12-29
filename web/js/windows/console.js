@@ -437,7 +437,7 @@ export class ConsoleWindow {
   }
 
   onShow() {
-    this.ws.setInterest?.(this._interestKey, ['log', 'script', 'pex', 'net', 'mdns']);
+    this.ws.setInterest?.(this._interestKey, ['log', 'script', 'pex', 'net', 'mdns', 'classic']);
     this._applyCaps(this.app?.sysInfo);
     if (this._caps.pex && this.ws?.connected) this._refreshPexModules();
     this._redraw();

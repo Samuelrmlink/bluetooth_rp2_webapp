@@ -14,6 +14,9 @@
  * idle and the latch time has passed. */
 #include "pex.h"
 
+PEX_WEAK_IMPORT(pex_bus_declare_events);
+PEX_WEAK_IMPORT(pex_bus_has_subs);
+
 #define WS_SECTION 256
 #define WS_MAX 65535
 #define WS_FRAME_US 20000u
@@ -134,6 +137,7 @@ static void describe(const char *err) {
 }
 
 static void publish(void) {
+    if (pex_avail(pex_bus_has_subs) && !pex_bus_has_subs("profile.ws2812.telemetry")) { return; }
     pex_jw_t w;
     pex_jw_init(&w, s_emit, sizeof s_emit);
     pex_jw_obj(&w, NULL);
@@ -525,6 +529,13 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     (void)arg;
     switch (reason) {
     case PEX_INIT:
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "profile.ws2812.telemetry", PEX_EV_MED,   0u },
+                { "profile.ws2812.gone",      PEX_EV_STATE, 0u },
+            };
+            (void)pex_bus_declare_events(k_evs, 2u);
+        }
         return pex_bus_op("ws2812.set", op_set, 0);
     case PEX_APP_RUN:
         if (s_handle >= 0) { drop_handle(); }

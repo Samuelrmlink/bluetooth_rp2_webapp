@@ -303,6 +303,17 @@ int pex_bus_emit(const char *topic, const char *json) {
     }
     return PEX_OK;
 }
+int pex_bus_declare_events(const pex_ev_desc_t *descs, uint32_t count) {
+    (void)descs; (void)count;
+    return PEX_OK;
+}
+uint64_t pex_bus_caller(void) { return 0u; }
+int32_t pex_bus_caller_id(void) { return 0; }
+int pex_bus_emit_to(uint64_t caller, int32_t rid, const char *topic, const char *json) {
+    (void)caller; (void)rid;
+    return pex_bus_emit(topic, json);
+}
+int pex_bus_has_subs(const char *topic) { (void)topic; return 1; }
 int pex_sched_every(uint32_t ms, pex_task_fn fn, void *arg) {
     for (int i = 0; i < 8; i++) {
         if (!g_tasks[i].kind) {

@@ -199,6 +199,8 @@ typedef struct {
     pex_install_t *sess;
     char path[SDJ_PATH_MAX + 1];
     char as[24];
+    pipe_ref_t origin;
+    long rid;
 } sdload_t;
 static sdload_t s_sd;
 
@@ -222,7 +224,11 @@ static void sd_done(int rc, const char *name) {
                  s_sd.install ? "install" : "load", s_sd.path, pex_strerror(rc), msg);
     }
     printf("pex: sd:/%s: %s %s\n", s_sd.path, s_sd.install ? "install" : "load", rc >= 0 ? "done" : pex_errmsg());
-    api_emit("pex.sd_done", ev);
+    if (pipe_ref_valid(s_sd.origin)) {
+        (void)api_emit_to(s_sd.origin, s_sd.rid, "pex.sd_done", ev);
+    } else {
+        api_emit("pex.sd_done", ev);
+    }
     if (rc >= 0) {
         pex_gw_emit_changed(s_sd.install ? "install" : "load", name);
     }
@@ -230,6 +236,8 @@ static void sd_done(int rc, const char *name) {
     if (s_sd.buf) { pex_free(s_sd.buf); }
     memset(&s_sd, 0, sizeof s_sd);
     s_sd.file = -1;
+    s_sd.origin = api_current_pipe();
+    s_sd.rid = api_current_rpc_id();
 }
 
 int pex_gw_sd_begin(const char *path, const char *as, bool install) {
@@ -243,6 +251,8 @@ int pex_gw_sd_begin(const char *path, const char *as, bool install) {
     if (!pex_gw_ensure()) { return PEX_ENOMEM; }
     memset(&s_sd, 0, sizeof s_sd);
     s_sd.file = -1;
+    s_sd.origin = api_current_pipe();
+    s_sd.rid = api_current_rpc_id();
     s_sd.stage = 1;
     s_sd.install = install;
     snprintf(s_sd.path, sizeof s_sd.path, "%s", rel);

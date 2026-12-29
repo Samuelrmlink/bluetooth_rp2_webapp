@@ -128,11 +128,17 @@ bool gatt_server_ws_enabled(void) { return false; }
 void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn) { (void)fn; }
 void gatt_server_ws_poll(void) {}
 void gatt_server_ws_send_line(uint16_t con_handle, const char *line) { (void)con_handle; (void)line; }
-void gatt_server_ws_emit(const char *line) { (void)line; }
 void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) { (void)topic_bit; (void)line; }
+void gatt_server_ws_emit_core(uint16_t core_bit, pipe_rate_t rate, const char *line) { (void)core_bit; (void)rate; (void)line; }
+void gatt_server_ws_emit_pex(int mod_slot, int ev_id, pipe_rate_t rate, const char *line) { (void)mod_slot; (void)ev_id; (void)rate; (void)line; }
 uint16_t gatt_server_ws_any_sub_mask(void) { return 0; }
+bool gatt_server_ws_any_wants_pex(int mod_slot, int ev_id) { (void)mod_slot; (void)ev_id; return false; }
+void gatt_server_ws_rebind_all_subs(void) {}
 bool gatt_server_ws_get_sub_mask(uint16_t con_handle, uint16_t *out) { (void)con_handle; (void)out; return false; }
 bool gatt_server_ws_set_sub_mask(uint16_t con_handle, uint16_t mask) { (void)con_handle; (void)mask; return false; }
+pipe_sub_t *gatt_server_ws_pipe_sub(uint16_t con_handle) { (void)con_handle; return NULL; }
+pipe_ref_t gatt_server_ws_pipe_ref(uint16_t con_handle) { (void)con_handle; pipe_ref_t r = {0,0,0,0}; return r; }
+bool gatt_server_ws_send_to_pipe(pipe_ref_t ref, const char *line) { (void)ref; (void)line; return false; }
 
 bool gatt_server_begin_owner(void *owner, const char **err) {
     (void)owner; if (err) { *err = "BLE peripheral disabled"; } return false;
@@ -297,7 +303,8 @@ static uint16_t s_ws_rx_handle;
 static uint16_t s_ws_tx_handle;
 static uint16_t s_ws_con[GATTS_MAX_LINKS];
 static uint8_t  s_ws_sub[GATTS_MAX_LINKS];
-static uint16_t s_ws_topic_mask[GATTS_MAX_LINKS];
+static uint32_t s_ws_epoch[GATTS_MAX_LINKS];
+static pipe_sub_t s_ws_filter[GATTS_MAX_LINKS];
 static pipe_health_t s_ws_health[GATTS_MAX_LINKS];
 static uint8_t  s_ws_emit_rr;
 
@@ -831,7 +838,9 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
         if (!prev && next) {
             for (int i = 0; i < GATTS_MAX_LINKS; i++) {
                 if (s_ws_sub[i] && s_ws_con[i] == con) {
-                    s_ws_topic_mask[i] = TOPIC_MASK_DEFAULT_SLOW;
+                    s_ws_epoch[i]++;
+                    if (s_ws_epoch[i] == 0u) { s_ws_epoch[i] = 1u; }
+                    pipe_sub_reset(&s_ws_filter[i]);
                     pipe_health_on_rx(&s_ws_health[i], gatts_now_ms());
                     break;
                 }
@@ -839,7 +848,8 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
         } else if (!next) {
             for (int i = 0; i < GATTS_MAX_LINKS; i++) {
                 if (!s_ws_sub[i]) {
-                    s_ws_topic_mask[i] = 0;
+                    s_ws_epoch[i]++;
+                    pipe_sub_reset(&s_ws_filter[i]);
                     pipe_health_reset(&s_ws_health[i]);
                 }
             }
@@ -1227,7 +1237,8 @@ void gatt_server_init(const char *name) {
     memset(s_smp_sub, 0, sizeof s_smp_sub);
     memset(s_ws_con, 0, sizeof s_ws_con);
     memset(s_ws_sub, 0, sizeof s_ws_sub);
-    memset(s_ws_topic_mask, 0, sizeof s_ws_topic_mask);
+    memset(s_ws_epoch, 0, sizeof s_ws_epoch);
+    memset(s_ws_filter, 0, sizeof s_ws_filter);
     memset(s_ws_health, 0, sizeof s_ws_health);
     s_db_hash_handle = 0;
     memset(s_db_hash, 0, sizeof s_db_hash);
@@ -1479,18 +1490,22 @@ void gatt_server_ws_send_line(uint16_t con_handle, const char *line) {
     (void)ble_tx_enqueue(con_handle, s_ws_tx_handle, (const uint8_t *)line, (uint16_t)len, true);
 }
 
-void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) {
-    /* Yield the shared TX FIFO whenever any reply/notify is queued, an RPC is
-     * queued or executing, or GATT SMP is active. */
-    if (!s_ws_tx_handle || !topic_bit || !line || !line[0]) { return; }
-    if (s_tx_active || s_tx_q_used != 0 || s_ws_rx_lines > 0 || s_ws_in_rpc) { return; }
+static bool ble_ws_emit_busy(void) {
+    if (!s_ws_tx_handle) { return true; }
+    if (s_tx_active || s_tx_q_used != 0 || s_ws_rx_lines > 0 || s_ws_in_rpc) { return true; }
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
-    if (s_smp_inflight_valid || s_smp_rx_ready || s_smp_rx_len > 0) { return; }
+    if (s_smp_inflight_valid || s_smp_rx_ready || s_smp_rx_len > 0) { return true; }
 #endif
+    return false;
+}
+
+void gatt_server_ws_emit_core(uint16_t core_bit, pipe_rate_t rate, const char *line) {
+    if (!core_bit || !line || !line[0] || ble_ws_emit_busy()) { return; }
+    uint32_t now = gatts_now_ms();
     for (int step = 0; step < GATTS_MAX_LINKS; step++) {
         int i = (int)((s_ws_emit_rr + (uint8_t)step) % GATTS_MAX_LINKS);
         if (s_ws_sub[i] && pipe_health_is_active(&s_ws_health[i]) &&
-            (s_ws_topic_mask[i] & topic_bit) != 0) {
+            pipe_sub_allows_core(&s_ws_filter[i], core_bit, rate, now)) {
             s_ws_emit_rr = (uint8_t)((i + 1) % GATTS_MAX_LINKS);
             gatt_server_ws_send_line(s_ws_con[i], line);
             return;
@@ -1498,8 +1513,22 @@ void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) {
     }
 }
 
-void gatt_server_ws_emit(const char *line) {
-    gatt_server_ws_emit_masked(TOPIC_MASK_ALL, line);
+void gatt_server_ws_emit_pex(int mod_slot, int ev_id, pipe_rate_t rate, const char *line) {
+    if (mod_slot < 0 || !line || !line[0] || ble_ws_emit_busy()) { return; }
+    uint32_t now = gatts_now_ms();
+    for (int step = 0; step < GATTS_MAX_LINKS; step++) {
+        int i = (int)((s_ws_emit_rr + (uint8_t)step) % GATTS_MAX_LINKS);
+        if (s_ws_sub[i] && pipe_health_is_active(&s_ws_health[i]) &&
+            pipe_sub_allows_pex(&s_ws_filter[i], mod_slot, ev_id, rate, now)) {
+            s_ws_emit_rr = (uint8_t)((i + 1) % GATTS_MAX_LINKS);
+            gatt_server_ws_send_line(s_ws_con[i], line);
+            return;
+        }
+    }
+}
+
+void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) {
+    gatt_server_ws_emit_core(topic_bit, PIPE_RATE_STATE, line);
 }
 
 uint16_t gatt_server_ws_any_sub_mask(void) {
@@ -1507,31 +1536,72 @@ uint16_t gatt_server_ws_any_sub_mask(void) {
     uint16_t m = 0;
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
         if (s_ws_sub[i] && pipe_health_is_active(&s_ws_health[i])) {
-            m |= s_ws_topic_mask[i];
+            m |= s_ws_filter[i].core_mask;
         }
     }
     return m;
 }
 
-bool gatt_server_ws_get_sub_mask(uint16_t con_handle, uint16_t *out) {
-    if (!out) { return false; }
+bool gatt_server_ws_any_wants_pex(int mod_slot, int ev_id) {
+    if (!s_ws_tx_handle) { return false; }
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_ws_sub[i] && s_ws_con[i] == con_handle) {
-            *out = s_ws_topic_mask[i];
+        if (s_ws_sub[i] && pipe_health_is_active(&s_ws_health[i]) &&
+            pipe_sub_wants_pex(&s_ws_filter[i], mod_slot, ev_id)) {
             return true;
         }
     }
     return false;
 }
 
-bool gatt_server_ws_set_sub_mask(uint16_t con_handle, uint16_t mask) {
+void gatt_server_ws_rebind_all_subs(void) {
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_ws_sub[i] && s_ws_con[i] == con_handle) {
-            s_ws_topic_mask[i] = (uint16_t)(mask & TOPIC_MASK_ALL);
-            return true;
+        if (s_ws_sub[i]) {
+            pipe_sub_rebind(&s_ws_filter[i]);
         }
     }
-    return false;
+}
+
+pipe_sub_t *gatt_server_ws_pipe_sub(uint16_t con_handle) {
+    int slot = ws_slot_find(con_handle);
+    return (slot >= 0) ? &s_ws_filter[slot] : NULL;
+}
+
+pipe_ref_t gatt_server_ws_pipe_ref(uint16_t con_handle) {
+    pipe_ref_t r = {0, 0, 0, 0};
+    int slot = ws_slot_find(con_handle);
+    if (slot < 0) { return r; }
+    r.kind   = PIPE_KIND_BLE;
+    r.slot   = (uint8_t)slot;
+    r.handle = con_handle;
+    r.epoch  = s_ws_epoch[slot];
+    return r;
+}
+
+bool gatt_server_ws_send_to_pipe(pipe_ref_t ref, const char *line) {
+    if (ref.kind != PIPE_KIND_BLE || ref.slot >= GATTS_MAX_LINKS || !line || !line[0]) {
+        return false;
+    }
+    int i = (int)ref.slot;
+    if (!s_ws_sub[i] || s_ws_con[i] != ref.handle || s_ws_epoch[i] != ref.epoch ||
+        !pipe_health_is_active(&s_ws_health[i])) {
+        return false;
+    }
+    gatt_server_ws_send_line(ref.handle, line);
+    return true;
+}
+
+bool gatt_server_ws_get_sub_mask(uint16_t con_handle, uint16_t *out) {
+    pipe_sub_t *s = gatt_server_ws_pipe_sub(con_handle);
+    if (!s || !out) { return false; }
+    *out = s->core_mask;
+    return true;
+}
+
+bool gatt_server_ws_set_sub_mask(uint16_t con_handle, uint16_t mask) {
+    pipe_sub_t *s = gatt_server_ws_pipe_sub(con_handle);
+    if (!s) { return false; }
+    s->core_mask = (uint16_t)(mask & TOPIC_MASK_ALL);
+    return true;
 }
 
 bool gatt_server_begin_owner(void *owner, const char **err) {
@@ -1925,7 +1995,8 @@ void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr) {
         cccd_set(s_ws_con, s_ws_sub, con_handle, 0);
         for (int i = 0; i < GATTS_MAX_LINKS; i++) {
             if (!s_ws_sub[i]) {
-                s_ws_topic_mask[i] = 0;
+                s_ws_epoch[i]++;
+                pipe_sub_reset(&s_ws_filter[i]);
                 pipe_health_reset(&s_ws_health[i]);
             }
         }
@@ -1974,7 +2045,8 @@ void gatt_server_reset_all_links(void) {
     }
     memset(s_ws_con, 0, sizeof s_ws_con);
     memset(s_ws_sub, 0, sizeof s_ws_sub);
-    memset(s_ws_topic_mask, 0, sizeof s_ws_topic_mask);
+    memset(s_ws_epoch, 0, sizeof s_ws_epoch);
+    memset(s_ws_filter, 0, sizeof s_ws_filter);
     memset(s_ws_health, 0, sizeof s_ws_health);
     for (int i = 0; i < GATTS_MAX_CHARS; i++) {
         if (!s_chrs[i].used) { continue; }

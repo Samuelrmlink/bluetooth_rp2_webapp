@@ -21,6 +21,7 @@
 
 #include "api/api.h"
 #include "api/ops.h"
+#include "api/pipe_sub.h"
 #include "api/topic_mask.h"
 #include "net/peer_fwd_msg.h"
 #include "net/http.h"
@@ -37,7 +38,9 @@
 
 #define NFWD    2
 #define NMAP    8
-#define NCSUBS  8
+#define NRID    12
+#define NCSUBS  6
+#define RID_IDLE_MS 30000u
 #define DIAL_MS 2500
 #define IDLE_MS 60000u
 #if PICO_RP2040
@@ -60,6 +63,8 @@ typedef struct {
     api_reply_fn reply;   /* non-NULL for BLE-WS / Serial-WS */
     void        *ctx;
     uint16_t     mask;
+    bool         allow_pex;
+    char         pex_json[64];
 } csub_t;
 
 typedef struct {
@@ -115,25 +120,149 @@ typedef struct {
     uint16_t peer_id;
 } map_t;
 
+typedef struct {
+    bool         used;
+    uint8_t      slot;
+    void        *conn;
+    uint32_t     epoch;
+    api_reply_fn reply;
+    void        *ctx;
+    long         browser_id;
+    uint16_t     peer_id;
+    uint32_t     last_ms;
+} rid_map_t;
+
 static slot_t slots[NFWD];
 static map_t maps[NMAP];
+static rid_map_t rid_maps[NRID];
 static uint16_t next_id = 1;
+
+static uint32_t mono_ms(void);
+
+static void rid_map_record(int si, uint16_t peer_id, long browser_id,
+                           void *conn, uint32_t epoch, api_reply_fn reply, void *ctx) {
+    uint32_t now = mono_ms();
+    int pick = -1;
+    uint32_t oldest = 0;
+    for (int i = 0; i < NRID; i++) {
+        if (rid_maps[i].used && rid_maps[i].slot == si && rid_maps[i].peer_id == peer_id) {
+            pick = i;
+            break;
+        }
+        if (!rid_maps[i].used) { pick = i; break; }
+        uint32_t age = (uint32_t)(now - rid_maps[i].last_ms);
+        if (pick < 0 || age > oldest) { oldest = age; pick = i; }
+    }
+    if (pick < 0) return;
+    rid_maps[pick].used = true;
+    rid_maps[pick].slot = (uint8_t)si;
+    rid_maps[pick].conn = conn;
+    rid_maps[pick].epoch = epoch;
+    rid_maps[pick].reply = reply;
+    rid_maps[pick].ctx = ctx;
+    rid_maps[pick].browser_id = browser_id;
+    rid_maps[pick].peer_id = peer_id;
+    rid_maps[pick].last_ms = now;
+}
+
+static rid_map_t *rid_map_find(int si, uint16_t peer_id) {
+    uint32_t now = mono_ms();
+    for (int i = 0; i < NRID; i++) {
+        if (!rid_maps[i].used) continue;
+        if ((uint32_t)(now - rid_maps[i].last_ms) > RID_IDLE_MS) {
+            rid_maps[i].used = false;
+            continue;
+        }
+        if (rid_maps[i].slot == si && rid_maps[i].peer_id == peer_id) {
+            rid_maps[i].last_ms = now;
+            return &rid_maps[i];
+        }
+    }
+    return NULL;
+}
+
+static void rid_map_clear_slot(int si) {
+    for (int i = 0; i < NRID; i++) {
+        if (rid_maps[i].used && rid_maps[i].slot == si) rid_maps[i].used = false;
+    }
+}
+
+/* Extract raw `"pex":{...}` value substring from params JSON if present. */
+static bool extract_pex_obj(const char *params, char *out, size_t cap) {
+    if (!params || !out || cap < 3u) return false;
+    const char *p = strstr(params, "\"pex\"");
+    if (!p) return false;
+    p += 5;
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (*p != '{') return false;
+    const char *start = p;
+    int depth = 0;
+    bool in_str = false;
+    while (*p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) { p += 2; continue; }
+            if (*p == '"') in_str = false;
+        } else {
+            if (*p == '"') in_str = true;
+            else if (*p == '{') depth++;
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) { p++; break; }
+            }
+        }
+        p++;
+    }
+    if (depth != 0) return false;
+    size_t n = (size_t)(p - start);
+    if (n >= cap) return false;
+    memcpy(out, start, n);
+    out[n] = '\0';
+    return true;
+}
+
+/* Check if a remote peer event topic is allowed by a client's remote pex_json rule. */
+static bool csub_allows_remote_pex(const csub_t *c, const char *topic, size_t tlen) {
+    if (!c || !c->allow_pex || !topic || tlen == 0) return false;
+    if (!c->pex_json[0] || strcmp(c->pex_json, "{}") == 0) return false;
+    /* Exact topic quoted inside pex_json, or wildcard `"*"` / module prefix match. */
+    char needle[48];
+    if (tlen + 2u < sizeof needle) {
+        needle[0] = '"';
+        memcpy(needle + 1, topic, tlen);
+        needle[tlen + 1] = '"';
+        needle[tlen + 2] = '\0';
+        if (strstr(c->pex_json, needle) != NULL) return true;
+    }
+    if (strstr(c->pex_json, "\"*\"") != NULL || strstr(c->pex_json, ":true") != NULL) return true;
+    /* Match module prefix before '.' (e.g. "usb_meter" or "anker" in "profile.anker.*"). */
+    const char *dot = (const char *)memchr(topic, '.', tlen);
+    size_t plen = dot ? (size_t)(dot - topic) : tlen;
+    if (plen + 3u < sizeof needle) {
+        needle[0] = '"';
+        memcpy(needle + 1, topic, plen);
+        needle[plen + 1] = '"';
+        needle[plen + 2] = '\0';
+        if (strstr(c->pex_json, needle) != NULL) return true;
+    }
+    return false;
+}
 
 static uint32_t mono_ms(void) {
     return to_ms_since_boot(get_absolute_time());
 }
 
+static char s_peer_line[360];
+
 static void reply_code(void *conn, uint32_t epoch, api_reply_fn reply, void *ctx,
                        const char *node, long id, const char *code, const char *msg) {
-    static char line[320];
     if (!reply && !http_conn_live(conn, epoch)) return;
-    snprintf(line, sizeof line,
+    snprintf(s_peer_line, sizeof s_peer_line,
              "{\"node\":\"%s\",\"id\":%ld,\"ok\":false,\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}",
              node ? node : "", id, code, msg);
     if (reply) {
-        reply(line, ctx);
+        reply(s_peer_line, ctx);
     } else {
-        http_send_line(conn, line);
+        http_send_line(conn, s_peer_line);
     }
 }
 
@@ -248,12 +377,12 @@ static uint16_t slot_want_mask(slot_t *s, bool *has_any, bool *has_nonzero) {
     for (int i = 0; i < NCSUBS; i++) {
         if (!s->csubs[i].used) continue;
         n_any++;
-        if (s->csubs[i].mask) n_nz++;
+        if (s->csubs[i].mask || s->csubs[i].allow_pex) n_nz++;
         agg |= s->csubs[i].mask;
     }
     if (has_any) *has_any = (n_any > 0);
     if (has_nonzero) *has_nonzero = (n_nz > 0);
-    return n_any > 0 ? agg : TOPIC_MASK_DEFAULT_PEER;
+    return agg;
 }
 
 static void pcb_quiet(struct tcp_pcb *pcb) {
@@ -276,6 +405,7 @@ static err_t close_out(slot_t *s, struct tcp_pcb *caller, const char *why) {
     s->pcb = NULL;
     s->used = false;
     fail_waiters(si, name, why);
+    rid_map_clear_slot(si);
     memset(s, 0, sizeof *s);
     printf("peer fwd %s: %s\n", name[0] ? name : "?", why);
     if (!pcb) return ERR_OK;
@@ -304,10 +434,25 @@ static int write_masked(slot_t *s, const char *line) {
 static void slot_sync_upstream_sub(slot_t *s) {
     if (!s || !s->used || s->state != ST_UP) return;
     uint16_t want = slot_want_mask(s, NULL, NULL);
-    if (s->sent_sub && want == s->sent_mask) return;
-    char cmd[64];
-    snprintf(cmd, sizeof cmd, "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u}}",
-             (unsigned)want);
+    /* Find any remote PEX subscription object from local clients. */
+    const char *pex_obj = NULL;
+    for (int i = 0; i < NCSUBS; i++) {
+        if (s->csubs[i].used && s->csubs[i].allow_pex && s->csubs[i].pex_json[0]) {
+            pex_obj = s->csubs[i].pex_json;
+            break;
+        }
+    }
+    if (s->sent_sub && want == s->sent_mask && !pex_obj) return;
+    char cmd[320];
+    if (pex_obj) {
+        snprintf(cmd, sizeof cmd,
+                 "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":%s}}",
+                 (unsigned)want, pex_obj);
+    } else {
+        snprintf(cmd, sizeof cmd,
+                 "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":{}}}",
+                 (unsigned)want);
+    }
     if (write_masked(s, cmd)) {
         s->sent_mask = want;
         s->sent_sub = true;
@@ -315,17 +460,19 @@ static void slot_sync_upstream_sub(slot_t *s) {
 }
 
 typedef struct {
-    slot_t  *s;
-    uint16_t bit;
+    slot_t     *s;
+    uint16_t    bit;
+    const char *topic;
+    size_t      tlen;
 } peer_filter_ctx_t;
 
 static bool peer_http_filter(void *conn, uint32_t epoch, uint16_t conn_sub_mask, void *user) {
+    (void)conn_sub_mask;
     peer_filter_ctx_t *f = (peer_filter_ctx_t *)user;
     csub_t *c = csub_find(f->s, conn, epoch, NULL, NULL);
-    if (c) {
-        return (c->mask & f->bit) != 0;
-    }
-    return (TOPIC_MASK_DEFAULT_PEER & f->bit) != 0 && (conn_sub_mask & f->bit) != 0;
+    if (!c) return false; /* Default-deny: unsubscribed clients never receive peer events */
+    if (f->bit) return (c->mask & f->bit) != 0;
+    return csub_allows_remote_pex(c, f->topic, f->tlen);
 }
 
 static void deliver(slot_t *s) {
@@ -334,6 +481,7 @@ static void deliver(slot_t *s) {
     long peer_id = 0;
     int kind;
     map_t *m;
+    int si = (int)(s - slots);
     s->buf.pay[s->pay_got] = 0;
     /* A leading node on the way back would be a second hop. Drop it. */
     {
@@ -342,32 +490,43 @@ static void deliver(slot_t *s) {
     }
     kind = peer_msg_kind(s->buf.pay, &peer_id);
     if (kind == 2) {
-        uint16_t bit = topic_mask_from_json(s->buf.pay, s->pay_got);
-        /* Drop 1 Hz peer telemetry early before tagging or fanning out. */
+        /* Class 2 originating-pipe async reply carrying "rid": route strictly to caller! */
+        long rid = 0;
+        if (pipe_json_extract_rid(s->buf.pay, s->pay_got, &rid) && rid > 0) {
+            rid_map_t *rm = rid_map_find(si, (uint16_t)rid);
+            if (!rm) return;
+            if (peer_msg_tag(s->buf.pay, s->name, 0, 0, tagged, tagged_cap) > 0) {
+                if (rm->reply) {
+                    rm->reply(tagged, rm->ctx);
+                } else if (http_conn_live(rm->conn, rm->epoch)) {
+                    http_send_line(rm->conn, tagged);
+                }
+            }
+            return;
+        }
+        const char *topic = NULL;
+        size_t tlen = 0;
+        if (!pipe_json_extract_evt(s->buf.pay, s->pay_got, &topic, &tlen)) return;
+        uint16_t bit = topic_mask_bit_n(topic, tlen);
         if (bit == TOPIC_BIT_TEL) return;
-        if (!bit) bit = TOPIC_BIT_SYS;
         csub_prune(s);
         if (peer_msg_tag(s->buf.pay, s->name, 0, 0, tagged, tagged_cap) < 0) return;
 
-        peer_filter_ctx_t fctx = { .s = s, .bit = bit };
+        peer_filter_ctx_t fctx = { .s = s, .bit = bit, .topic = topic, .tlen = tlen };
         http_broadcast_filtered(tagged, peer_http_filter, &fctx);
 
-        bool any_cb_csub = false;
         for (int i = 0; i < NCSUBS; i++) {
             csub_t *c = &s->csubs[i];
             if (!c->used || !c->reply) continue;
-            any_cb_csub = true;
-            if ((c->mask & bit) != 0) {
+            bool ok = bit ? ((c->mask & bit) != 0) : csub_allows_remote_pex(c, topic, tlen);
+            if (ok) {
                 c->reply(tagged, c->ctx);
             }
-        }
-        if (!any_cb_csub && (TOPIC_MASK_DEFAULT_PEER & bit) != 0) {
-            api_emit_raw_slow(bit, tagged);
         }
         return;
     }
     if (kind != 1) return;
-    m = map_find((int)(s - slots), (uint16_t)peer_id);
+    m = map_find(si, (uint16_t)peer_id);
     if (!m) return;
     {
         void *conn = m->conn;
@@ -375,6 +534,7 @@ static void deliver(slot_t *s) {
         api_reply_fn reply = m->reply;
         void *ctx = m->ctx;
         long bid = m->browser_id;
+        rid_map_record(si, m->peer_id, bid, conn, epoch, reply, ctx);
         m->used = false;
         if (peer_msg_tag(s->buf.pay, s->name, bid, 1, tagged, tagged_cap) > 0) {
             if (reply) {
@@ -523,7 +683,7 @@ static err_t on_poll(void *arg, struct tcp_pcb *tpcb) {
 
 static err_t on_connected(void *arg, struct tcp_pcb *tpcb, err_t err) {
     slot_t *s = arg;
-    static char req[220];
+    char req[220];
     int n;
     if (!s || !s->used) return ERR_OK;
     if (err != ERR_OK) {
@@ -656,16 +816,23 @@ static void handle_peer_sub(const char *text, const char *name, long browser_id,
                             api_reply_fn reply, void *ctx) {
     slot_t *s = find_name(name);
     csub_t *cs = s ? csub_find(s, conn, epoch, reply, ctx) : NULL;
-    uint16_t cur = cs ? cs->mask : TOPIC_MASK_DEFAULT_PEER;
-    uint16_t next = cur;
+    const char *params = api_json_params(text);
+    pipe_sub_t ps;
+    pipe_sub_reset(&ps);
+    ps.core_mask = cs ? cs->mask : 0u;
 
-    if (!api_parse_sub_params(api_json_params(text), is_unsub, cur, &next)) {
+    if (!pipe_sub_apply_json(&ps, params, is_unsub)) {
         reply_code(conn, epoch, reply, ctx, name, browser_id,
-                   "bad_request", "need \"topics\" array or \"mask\"");
+                   "bad_request", "invalid subscription params");
         return;
     }
+    uint16_t next = ps.core_mask;
+    char pex_obj[192] = "";
+    bool has_pex_obj = extract_pex_obj(params, pex_obj, sizeof pex_obj);
+    bool allow_pex = has_pex_obj ? (strcmp(pex_obj, "{}") != 0 && !is_unsub)
+                                 : (cs ? cs->allow_pex : false);
 
-    if (!s && next != 0) {
+    if (!s && (next != 0 || allow_pex)) {
         char ip[16];
         uint16_t port = 80;
         if (!mdns_browse_enabled()) {
@@ -691,6 +858,11 @@ static void handle_peer_sub(const char *text, const char *name, long browser_id,
         snprintf(s->ip, sizeof s->ip, "%s", ip);
         s->port = port ? port : 80;
         csub_set(s, conn, epoch, reply, ctx, next);
+        cs = csub_find(s, conn, epoch, reply, ctx);
+        if (cs) {
+            cs->allow_pex = allow_pex;
+            if (has_pex_obj) snprintf(cs->pex_json, sizeof cs->pex_json, "%s", pex_obj);
+        }
         if (!dial(s)) {
             close_out(s, NULL, "connection failed");
             reply_code(conn, epoch, reply, ctx, name, browser_id,
@@ -699,20 +871,25 @@ static void handle_peer_sub(const char *text, const char *name, long browser_id,
         }
     } else if (s) {
         csub_set(s, conn, epoch, reply, ctx, next);
+        cs = csub_find(s, conn, epoch, reply, ctx);
+        if (cs) {
+            cs->allow_pex = allow_pex;
+            if (has_pex_obj) snprintf(cs->pex_json, sizeof cs->pex_json, "%s", pex_obj);
+            else if (is_unsub) { cs->allow_pex = false; cs->pex_json[0] = '\0'; }
+        }
         s->last_rpc = mono_ms();
         slot_sync_upstream_sub(s);
     }
 
-    char topics[140];
-    static char line[300];
+    char topics[160];
     topic_mask_format_json(next, topics, sizeof topics);
-    snprintf(line, sizeof line,
-             "{\"node\":\"%s\",\"id\":%ld,\"ok\":true,\"result\":{\"mask\":%u,\"topics\":%s}}",
-             name, browser_id, (unsigned)next, topics);
+    snprintf(s_peer_line, sizeof s_peer_line,
+             "{\"node\":\"%s\",\"id\":%ld,\"ok\":true,\"result\":{\"proto\":2,\"mask\":%u,\"topics\":%s,\"core\":%s}}",
+             name, browser_id, (unsigned)next, topics, topics);
     if (reply) {
-        reply(line, ctx);
+        reply(s_peer_line, ctx);
     } else if (http_conn_live(conn, epoch)) {
-        http_send_line(conn, line);
+        http_send_line(conn, s_peer_line);
     }
 }
 
@@ -720,7 +897,9 @@ static bool handle_common(const char *text, void *conn, api_reply_fn reply, void
     char name[64];
     char ip[16];
     char op[48];
-    static char fwd[PEND];
+    char *fwd = api_scratch();
+    size_t fwd_cap = api_scratch_size();
+    if (fwd_cap > PEND) fwd_cap = PEND;
     long browser_id = 0;
     uint32_t epoch;
     uint16_t port = 80;
@@ -778,7 +957,7 @@ static bool handle_common(const char *text, void *conn, api_reply_fn reply, void
         s->port = port ? port : 80;
         si = (int)(s - slots);
         m = map_add(si, conn, epoch, reply, ctx, browser_id);
-        if (!m || peer_msg_forward(text, m ? m->peer_id : 0, fwd, sizeof fwd) < 0) {
+        if (!m || peer_msg_forward(text, m ? m->peer_id : 0, fwd, fwd_cap) < 0) {
             if (m) m->used = false;
             s->used = false;
             reply_code(conn, epoch, reply, ctx, name, browser_id, "peer_connect", "no free peer socket");
@@ -790,7 +969,7 @@ static bool handle_common(const char *text, void *conn, api_reply_fn reply, void
     }
     si = (int)(s - slots);
     m = map_add(si, conn, epoch, reply, ctx, browser_id);
-    if (!m || peer_msg_forward(text, m->peer_id, fwd, sizeof fwd) < 0) {
+    if (!m || peer_msg_forward(text, m->peer_id, fwd, fwd_cap) < 0) {
         if (m) m->used = false;
         reply_code(conn, epoch, reply, ctx, name, browser_id, "peer_connect", "no free peer socket");
         return true;

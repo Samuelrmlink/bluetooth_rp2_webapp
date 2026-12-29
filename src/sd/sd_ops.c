@@ -39,6 +39,9 @@ static void op_sd_remount(const char *params, api_reply_fn reply, void *ctx, lon
     api_reply_ok(reply, ctx, id, buf);
 }
 
+static pipe_ref_t s_fmt_origin, s_bench_origin;
+static long       s_fmt_rid, s_bench_rid;
+
 static void op_sd_format(const char *params, api_reply_fn reply, void *ctx, long id) {
     char fs[16] = "";
     long cluster = 0;
@@ -51,6 +54,8 @@ static void op_sd_format(const char *params, api_reply_fn reply, void *ctx, long
         api_reply_err(reply, ctx, id, "sd_error", r.error[0] ? r.error : "format rejected");
         return;
     }
+    s_fmt_origin = api_current_pipe();
+    s_fmt_rid = id;
     api_reply_ok(reply, ctx, id, "{\"ok\":true}");
 }
 
@@ -64,6 +69,8 @@ static void op_sd_bench(const char *params, api_reply_fn reply, void *ctx, long 
         api_reply_err(reply, ctx, id, "sd_error", r.error[0] ? r.error : "bench rejected");
         return;
     }
+    s_bench_origin = api_current_pipe();
+    s_bench_rid = id;
     api_reply_ok(reply, ctx, id, "{\"ok\":true}");
 }
 
@@ -155,7 +162,11 @@ void sd_ops_poll(void) {
                  "\"done\":%lu,\"total\":%lu,\"error\":\"%s\"}",
                  sdf_state_str(f.state), f.phase ? f.phase : "",
                  (unsigned long)f.done, (unsigned long)f.total, err_esc);
-        api_emit("sd.progress", ev);
+        if (pipe_ref_valid(s_fmt_origin)) {
+            (void)api_emit_to(s_fmt_origin, s_fmt_rid, "sd.progress", ev);
+        } else {
+            api_emit("sd.progress", ev);
+        }
     }
 
     bool bench_changed = (b.state != s_bench_state);
@@ -171,7 +182,11 @@ void sd_ops_poll(void) {
                  "\"write_kBps\":%lu,\"read_kBps\":%lu,\"error\":\"%s\"}",
                  sdf_state_str(b.state), (unsigned long)b.mb, (unsigned long)b.done_kb,
                  (unsigned long)b.write_kbps, (unsigned long)b.read_kbps, err_esc);
-        api_emit("sd.progress", ev);
+        if (pipe_ref_valid(s_bench_origin)) {
+            (void)api_emit_to(s_bench_origin, s_bench_rid, "sd.progress", ev);
+        } else {
+            api_emit("sd.progress", ev);
+        }
     }
 }
 

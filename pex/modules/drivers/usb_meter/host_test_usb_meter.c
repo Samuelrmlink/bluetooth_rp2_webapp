@@ -42,6 +42,12 @@
 #define PEX_FS_APPEND    2
 #define PEX_GROUP_FS     10u
 #define PEX_GROUP_UI     17u
+#define PEX_EV_STATE      0u
+#define PEX_EV_RPC        1u
+#define PEX_EV_MED        2u
+#define PEX_EV_HIGH       3u
+#define PEX_EV_BURST      4u
+typedef struct { const char *topic; uint8_t rate; uint8_t flags; } pex_ev_desc_t;
 #define PEX_WEAK_IMPORT(sym)
 #define PEX_META_STR(k, v)
 #define PEX_EXPORT(fn)
@@ -377,6 +383,15 @@ static int pex_bus_emit(const char *t, const char *j) {
     }
     return PEX_OK;
 }
+static int pex_bus_declare_events(const pex_ev_desc_t *evs, uint32_t count) {
+    (void)evs; (void)count; return PEX_OK;
+}
+static uint64_t pex_bus_caller(void) { return 0u; }
+static int32_t pex_bus_caller_id(void) { return 0; }
+static int pex_bus_emit_to(uint64_t caller, int32_t rid, const char *t, const char *j) {
+    (void)caller; (void)rid; return pex_bus_emit(t, j);
+}
+static int pex_bus_has_subs(const char *t) { (void)t; return 1; }
 static int pex_bus_call(const char *op, const char *p, char *r, size_t c) { (void)op; (void)p; (void)r; (void)c; return -1; }
 static int pex_bus_mod_launch(const char *n, const char *a) { (void)n; (void)a; return PEX_OK; }
 static int pex_bus_mod_stop(const char *n, int f) { (void)n; (void)f; return PEX_OK; }

@@ -25,6 +25,7 @@
 
 PEX_WEAK_IMPORT(pex_ui_register);
 PEX_WEAK_IMPORT(pex_ui_unregister);
+PEX_WEAK_IMPORT(pex_bus_declare_events);
 
 static const char SMP_SVC_UUID[] = "8d53dc1d-1db7-4cd3-868b-8a527460aa84";
 static const char SMP_CHR_UUID[] = "da2e7828-fbce-4e01-ae9e-261174997c48";
@@ -1194,6 +1195,17 @@ int pex_main(const pex_host_t *host, uint32_t event, void *arg) {
             (rc = pex_bus_op("mcumgr.upload", op_upload, NULL)) < 0) {
             stop_all();
             return rc;
+        }
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "mcumgr.ready",      PEX_EV_STATE, 0u },
+                { "mcumgr.down",       PEX_EV_STATE, 0u },
+                { "mcumgr.rsp",        PEX_EV_RPC,   0u },
+                { "mcumgr.progress",   PEX_EV_HIGH,  0u },
+                { "mcumgr.chunk.done", PEX_EV_RPC,   0u },
+                { "mcumgr.done",       PEX_EV_RPC,   0u },
+            };
+            (void)pex_bus_declare_events(k_evs, 6u);
         }
         if (pex_has(17u) >= 0x00010000u && pex_avail(pex_ui_register)) {
             (void)pex_ui_register("mcumgr_ble", "MCUmgr BLE Flasher", "js/pexui/mcumgr_ble/index.js");

@@ -16,6 +16,8 @@ typedef struct {
     int total;
     char path[128];
     uint32_t size;
+    pipe_ref_t origin;
+    long rid;
 } fs_job_note_t;
 
 static fs_job_note_t note;
@@ -23,6 +25,13 @@ static fs_job_note_t note;
 void fs_job_set(uint32_t id, const char *kind, const char *state,
                 int index, int total, const char *path, uint32_t size) {
     if (!id) { return; }
+    if (note.id != id || !pipe_ref_valid(note.origin)) {
+        pipe_ref_t cur = api_current_pipe();
+        if (pipe_ref_valid(cur)) {
+            note.origin = cur;
+            note.rid = api_current_rpc_id();
+        }
+    }
     note.id = id;
     snprintf(note.kind, sizeof note.kind, "%s", kind ? kind : "");
     snprintf(note.state, sizeof note.state, "%s", state ? state : "run");
@@ -46,5 +55,9 @@ void fs_job_poll(void) {
     u += e;
     int t = snprintf(dst + u, cap - u, "\",\"size\":%lu}", (unsigned long)note.size);
     if (t < 0 || u + (size_t)t >= cap) { return; }
-    api_emit("fs.job", dst);
+    if (pipe_ref_valid(note.origin)) {
+        (void)api_emit_to(note.origin, note.rid, "fs.job", dst);
+    } else {
+        api_emit("fs.job", dst);
+    }
 }

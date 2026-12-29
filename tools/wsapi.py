@@ -305,10 +305,44 @@ class SerialWS:
             self._ser = None
 
 
+def _parse_sub_arg(sub_arg):
+    """Parse --sub spec like 'sys,log' or 'usb_meter:usb_meter.readout' or JSON."""
+    if not sub_arg:
+        return None
+    s = sub_arg.strip()
+    if s.startswith("{"):
+        return json.loads(s)
+    core = []
+    pex = {}
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" in tok:
+            mod, ev = tok.split(":", 1)
+            mod = mod.strip()
+            ev = ev.strip() or "*"
+            pex.setdefault(mod, []).append(ev)
+        else:
+            core.append(tok)
+    return {"core": core, "pex": pex}
+
+
 async def _run_ble(a):
     ws = BLEWS(a.ble)
     await ws.connect()
     try:
+        sub_params = _parse_sub_arg(a.sub)
+        if sub_params is not None:
+            req = {"id": 999, "op": "sys.sub", "params": sub_params}
+            if a.node:
+                req = {"node": a.node, **req}
+            await ws.send(req)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                r = await ws.recv(timeout=max(0.2, deadline - time.time()))
+                if r is None or '"id":999' in r or '"id": 999' in r:
+                    break
         if a.op:
             req = {"id": 1, "op": a.op, "params": json.loads(a.params)}
             if a.node:
@@ -336,6 +370,17 @@ def _run_serial(a):
     ws = SerialWS(a.serial, baud=a.baud)
     ws.connect()
     try:
+        sub_params = _parse_sub_arg(a.sub)
+        if sub_params is not None:
+            req = {"id": 999, "op": "sys.sub", "params": sub_params}
+            if a.node:
+                req = {"node": a.node, **req}
+            ws.send(req)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                r = ws.recv(timeout=max(0.2, deadline - time.time()))
+                if r is None or '"id":999' in r or '"id": 999' in r:
+                    break
         if a.op:
             req = {"id": 1, "op": a.op, "params": json.loads(a.params)}
             if a.node:
@@ -369,6 +414,7 @@ def main():
     ap.add_argument("--ble", help="connect over BLE Nordic UART (MAC address or name) instead of TCP")
     ap.add_argument("--serial", help="connect over USB CDC-ACM / UART serial device (e.g. /dev/ttyACM0)")
     ap.add_argument("--baud", type=int, default=115200, help="serial baud rate (default: 115200)")
+    ap.add_argument("--sub", help="Pipe Protocol v2 subscription (e.g. 'sys,log,usb_meter:usb_meter.readout' or JSON)")
     ap.add_argument("--listen", type=float, default=0, metavar="SECONDS",
                     help="after the reply, print events for this long")
     a = ap.parse_args()
@@ -383,6 +429,17 @@ def main():
         return
 
     ws = WS(a.host, port=a.port)
+    sub_params = _parse_sub_arg(a.sub)
+    if sub_params is not None:
+        req = {"id": 999, "op": "sys.sub", "params": sub_params}
+        if a.node:
+            req = {"node": a.node, **req}
+        ws.send(req)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            r = ws.recv(timeout=max(0.2, deadline - time.time()))
+            if r is None or '"id":999' in r or '"id": 999' in r:
+                break
     if a.op:
         req = {"id": 1, "op": a.op, "params": json.loads(a.params)}
         if a.node:

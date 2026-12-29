@@ -86,9 +86,11 @@ Host -> Board (request):
 Board -> Host (reply):
 {"id":1,"ok":true,"result":{"firmware":"1.98","smp_max":1600,...}}\n
 
-Board -> Host (async event):
+Board -> Host (async event — only emitted after subscribing via `sys.sub`; see [PIPE_PROTOCOL.md](PIPE_PROTOCOL.md)):
 {"evt":"log","data":{"src":"wifi","message":"connected"}}\n
 ```
+
+> **Default-Deny Subscription Firewall**: Entering JSON-RPC or SMP mode on USB CDC-ACM, ESP32 USB-Serial-JTAG, or Hardware UART starts with `pipe_sub_t = 0x0000` (zero unsolicited events, and plain-text `ESP_LOG*` output is suppressed on ESP32 until `core: ["log"]` is subscribed). Call `sys.services` to discover core domains and loaded PEX modules, then `sys.sub` to allow specific streams. See **[PIPE_PROTOCOL.md](PIPE_PROTOCOL.md)**.
 
 ### 1.3 Serial Control Signals (`DTR` / `RTS`)
 
@@ -196,8 +198,12 @@ Because `smp.call` over NUS (and Serial / WebSocket) provides full SMP parity, t
 # Query sys.info over USB CDC-ACM / UART serial:
 python3 tools/wsapi.py --serial /dev/ttyACM0 sys.info
 
-# Query at 921600 baud over UART and stream events for 10 seconds:
-python3 tools/wsapi.py --serial /dev/ttyUSB0 --baud 921600 wifi.status --listen 10
+# Discover services and subscribe to logs + Anker PEX events over USB Serial:
+python3 tools/wsapi.py --serial /dev/ttyACM0 sys.services '{"compact":true}'
+python3 tools/wsapi.py --serial /dev/ttyACM0 --sub "log,anker:*" --listen 10
+
+# Query at 921600 baud over UART and stream telemetry events for 10 seconds:
+python3 tools/wsapi.py --serial /dev/ttyUSB0 --baud 921600 --sub tel wifi.status --listen 10
 
 # Forward an RPC op to a peer board over LAN WebSocket:
 python3 tools/wsapi.py --host 192.168.1.205 --node btgw-rp2 sys.info

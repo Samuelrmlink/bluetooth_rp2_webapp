@@ -12,6 +12,11 @@
 
 #include <string.h>
 
+PEX_WEAK_IMPORT(pex_bus_declare_events);
+PEX_WEAK_IMPORT(pex_bus_caller);
+PEX_WEAK_IMPORT(pex_bus_caller_id);
+PEX_WEAK_IMPORT(pex_bus_emit_to);
+
 #define KM001_MAX_SLOTS        4u
 #define KM001_TICK_MS          25u
 #define KM001_KEEPALIVE_US     5000000ull
@@ -95,6 +100,8 @@ typedef struct {
     uint8_t  reply_bytes[16];
     uint8_t  reply_len;
     char     cmd_name[24];
+    uint64_t caller;
+    int32_t  rid;
 } km001_job_t;
 
 typedef struct {
@@ -491,7 +498,16 @@ static void register_meter(km001_dev_t *d) {
 }
 
 /* ---- Job completion notifications ---------------------------------------- */
-static void emit_job_event(const km001_dev_t *d, const char *kind, int ok, const char *msg) {
+static void km001_emit_ctrl(uint64_t caller, int32_t rid, const char *json) {
+    if (caller != 0u && pex_avail(pex_bus_emit_to)) {
+        (void)pex_bus_emit_to(caller, rid, "usb_meter.ctrl_result", json);
+        return;
+    }
+    (void)pex_bus_emit("usb_meter.ctrl_result", json);
+}
+
+static void emit_job_event(const km001_dev_t *d, uint64_t caller, int32_t rid,
+                           const char *kind, int ok, const char *msg) {
     pex_jw_t w;
     pex_jw_init(&w, s_ev_buf, sizeof(s_ev_buf));
     pex_jw_obj(&w, NULL);
@@ -500,13 +516,15 @@ static void emit_job_event(const km001_dev_t *d, const char *kind, int ok, const
     pex_jw_bool(&w, "ok", ok);
     if (msg && msg[0]) { pex_jw_str(&w, "message", msg); }
     pex_jw_end(&w);
-    if (pex_jw_finish(&w) > 0) { pex_bus_emit("usb_meter.ctrl_result", s_ev_buf); }
+    if (pex_jw_finish(&w) > 0) { km001_emit_ctrl(caller, rid, s_ev_buf); }
 }
 
 static void job_fail(km001_dev_t *d, const char *why) {
     uint8_t was_dl = (d->job.kind == JOB_OFFLINE_GET);
+    uint64_t caller = d->job.caller;
+    int32_t rid = d->job.rid;
     memset(&d->job, 0, sizeof(d->job));
-    emit_job_event(d, was_dl ? "offline_read" : "ctrl", 0, why);
+    emit_job_event(d, caller, rid, was_dl ? "offline_read" : "ctrl", 0, why);
     if (was_dl && d->state == KP_POLL) {
         d->last_keepalive_us = pex_us();
         d->last_frame_us = 0u;
@@ -568,8 +586,10 @@ static void job_step(km001_dev_t *d) {
         return;
     }
     if (j->kind == JOB_OFFLINE_REFRESH) {
+        uint64_t caller = j->caller;
+        int32_t rid = j->rid;
         memset(&d->job, 0, sizeof(d->job));
-        emit_job_event(d, "offline_list", 1, "directory refreshed");
+        emit_job_event(d, caller, rid, "offline_list", 1, "directory refreshed");
         return;
     }
     if (j->kind == JOB_REGS) {
@@ -580,6 +600,8 @@ static void job_step(km001_dev_t *d) {
                          KM001_PROBE_REPLY_MS, KM001_PROBE_RETRIES);
             return;
         }
+        uint64_t caller = j->caller;
+        int32_t rid = j->rid;
         memset(&d->job, 0, sizeof(d->job));
         pex_jw_t w;
         pex_jw_init(&w, s_ev_buf, sizeof(s_ev_buf));
@@ -590,7 +612,7 @@ static void job_step(km001_dev_t *d) {
         pex_jw_str(&w, "map", "01-10,3C-42");
         pex_jw_hex(&w, "hex", d->regs, KM001_REGS_COUNT);
         pex_jw_end(&w);
-        if (pex_jw_finish(&w) > 0) { pex_bus_emit("usb_meter.ctrl_result", s_ev_buf); }
+        if (pex_jw_finish(&w) > 0) { km001_emit_ctrl(caller, rid, s_ev_buf); }
         return;
     }
     if (j->kind == JOB_CMD) {
@@ -632,8 +654,10 @@ static void job_step(km001_dev_t *d) {
         pex_jw_int(&w, "status", (int64_t)j->cmd_status);
         if (j->reply_len > 0u) { pex_jw_hex(&w, "data", j->reply_bytes, j->reply_len); }
         pex_jw_end(&w);
+        uint64_t caller = j->caller;
+        int32_t rid = j->rid;
         memset(&d->job, 0, sizeof(d->job));
-        if (pex_jw_finish(&w) > 0) { pex_bus_emit("usb_meter.ctrl_result", s_ev_buf); }
+        if (pex_jw_finish(&w) > 0) { km001_emit_ctrl(caller, rid, s_ev_buf); }
         return;
     }
     if (j->kind == JOB_CONFIG_WRITE) {
@@ -686,8 +710,10 @@ static void job_step(km001_dev_t *d) {
             job_fail(d, "meter did not apply settings write");
             return;
         }
+        uint64_t caller = j->caller;
+        int32_t rid = j->rid;
         memset(&d->job, 0, sizeof(d->job));
-        emit_job_event(d, "record_config", 1, "settings committed");
+        emit_job_event(d, caller, rid, "record_config", 1, "settings committed");
         return;
     }
     if (j->kind == JOB_OFFLINE_GET) {
@@ -696,12 +722,14 @@ static void job_step(km001_dev_t *d) {
             if (!offline_open_group(d, j)) { return; }
         }
         if (j->chunk >= j->chunks) {
+            uint64_t caller = j->caller;
+            int32_t rid = j->rid;
             d->dl_ready = 1u;
             memset(&d->job, 0, sizeof(d->job));
             d->last_keepalive_us = pex_us();
             d->last_frame_us = 0u;
             send_read(d, KM001_ID_MEASURE);
-            emit_job_event(d, "offline_read", 1, "download complete");
+            emit_job_event(d, caller, rid, "offline_read", 1, "download complete");
             return;
         }
         send_offline_chunk(d, j->group, j->chunk);
@@ -872,6 +900,8 @@ static int start_job(km001_dev_t *d, uint8_t kind, char *out, size_t cap) {
     }
     memset(&d->job, 0, sizeof(d->job));
     d->job.kind = kind;
+    d->job.caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
+    d->job.rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
     return PEX_OK;
 }
 
@@ -985,6 +1015,8 @@ static int km001_ctrl(void *ctx, uint32_t dev_id, uint32_t cmd,
         if ((refresh || !d->have_cfg) && d->state == KP_POLL && d->job.kind == JOB_NONE) {
             memset(&d->job, 0, sizeof(d->job));
             d->job.kind = JOB_OFFLINE_REFRESH;
+            d->job.caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
+            d->job.rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
         }
         pex_jw_init(&w, out, cap);
         pex_jw_obj(&w, NULL);
@@ -1432,6 +1464,12 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     case PEX_INIT:
         memset(&s_km, 0, sizeof(s_km));
         s_km.usb_listener = -1;
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "usb_meter.ctrl_result", PEX_EV_RPC, 0u },
+            };
+            (void)pex_bus_declare_events(k_evs, 1u);
+        }
         return PEX_OK;
 
     case PEX_APP_RUN:

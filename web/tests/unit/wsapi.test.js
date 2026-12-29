@@ -205,7 +205,7 @@ test('off() removes a listener', () => {
   assert.equal(n, 1);
 });
 
-test('12-bit topic mask maps prefixes matching topic_mask.h', () => {
+test('14-bit topic mask maps core prefixes matching topic_mask.h', () => {
   assert.equal(TOPIC_BITS.sys, 1 << 0);
   assert.equal(TOPIC_BITS.tel, 1 << 1);
   assert.equal(TOPIC_BITS.scan, 1 << 2);
@@ -213,19 +213,26 @@ test('12-bit topic mask maps prefixes matching topic_mask.h', () => {
   assert.equal(TOPIC_BITS.security, 1 << 4);
   assert.equal(TOPIC_BITS.profile, 1 << 5);
   assert.equal(TOPIC_BITS.fs, 1 << 6);
+  assert.equal(TOPIC_BITS.pex_meta, 1 << 7);
   assert.equal(TOPIC_BITS.pex, 1 << 7);
   assert.equal(TOPIC_BITS.mdns, 1 << 8);
   assert.equal(TOPIC_BITS.net, 1 << 9);
   assert.equal(TOPIC_BITS.log, 1 << 10);
   assert.equal(TOPIC_BITS.script, 1 << 11);
+  assert.equal(TOPIC_BITS.classic, 1 << 12);
+  assert.equal(TOPIC_BITS.gatt_raw, 1 << 13);
 
   assert.equal(topicBitFor('profile.anker.telemetry'), TOPIC_BITS.profile);
   assert.equal(topicBitFor('scan.device'), TOPIC_BITS.scan);
   assert.equal(topicBitFor('char.value'), TOPIC_BITS.gatt);
   assert.equal(topicBitFor('eth.state'), TOPIC_BITS.net);
   assert.equal(topicBitFor('sd.progress'), TOPIC_BITS.fs);
-  assert.equal(topicBitFor('ui.added'), TOPIC_BITS.pex);
-  assert.equal(topicBitFor('custom.widget.evt'), TOPIC_BITS.pex);
+  assert.equal(topicBitFor('ui.added'), TOPIC_BITS.pex_meta);
+  assert.equal(topicBitFor('pex.changed'), TOPIC_BITS.pex_meta);
+  assert.equal(topicBitFor('classic.state'), TOPIC_BITS.classic);
+  assert.equal(topicBitFor('gatt_raw'), TOPIC_BITS.gatt_raw);
+  assert.equal(topicBitFor('custom.widget.evt'), 0, 'PEX module topics have no core bit (routed via pex map)');
+  assert.equal(topicBitFor('usb_meter.readout'), 0);
   assert.equal(topicBitFor('mdns.peer'), TOPIC_BITS.mdns);
   assert.equal(topicBitFor('log'), TOPIC_BITS.log);
   assert.equal(topicBitFor('script.changed'), TOPIC_BITS.script);

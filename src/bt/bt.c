@@ -593,6 +593,17 @@ bool ble_ws_set_sub_mask(api_reply_fn reply, void *ctx, uint16_t mask) {
     uint16_t con = (uint16_t)((uintptr_t)ctx - 1u);
     return gatt_server_ws_set_sub_mask(con, mask);
 }
+pipe_sub_t *ble_ws_pipe_sub(api_reply_fn reply, void *ctx) {
+    if (reply != ble_ws_reply || !ctx) { return NULL; }
+    uint16_t con = (uint16_t)((uintptr_t)ctx - 1u);
+    return gatt_server_ws_pipe_sub(con);
+}
+pipe_ref_t ble_ws_pipe_ref(api_reply_fn reply, void *ctx) {
+    pipe_ref_t r = {0, 0, 0, 0};
+    if (reply != ble_ws_reply || !ctx) { return r; }
+    uint16_t con = (uint16_t)((uintptr_t)ctx - 1u);
+    return gatt_server_ws_pipe_ref(con);
+}
 void ble_ws_on_disconnect_hook(uint16_t con_handle) {
     void *ctx = (void *)(uintptr_t)((uintptr_t)con_handle + 1u);
     peer_fwd_client_gone_cb(ble_ws_reply, ctx);

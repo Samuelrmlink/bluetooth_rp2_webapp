@@ -145,6 +145,7 @@ add_executable(btgw
     src/api/json_escape.c
     src/api/ops.c
     src/api/topic_mask.c
+    src/api/pipe_sub.c
     src/fs/fs.c
     src/fs/fs_batch.c
     src/fs/fs_job.c

@@ -831,14 +831,21 @@ def t_pipe_isolation():
     return _host_c("pipe_isolation", ["test/host/pipe_isolation_test.c", "src/net/ws_link.c"],
                    "btgw_pipe_isolation", defs="")
 
+def t_pipe_sub():
+    """Pipe Protocol v2: default-deny firewall, service catalog, per-module/event rules, throttling."""
+    return _host_c("pipe_sub",
+                   ["test/host/pipe_sub_test.c", "src/api/pipe_sub.c", "src/api/topic_mask.c"],
+                   "btgw_pipe_sub", defs="")
+
 def t_serial_link():
-    """Real src/net/serial_link.c: USB CDC & UART TX stall, 45 s RX-idle, non-blocking UART ring."""
+    """Real src/net/serial_link.c: default-deny, USB CDC & UART TX stall, 45 s RX-idle, non-blocking UART ring."""
     d = f"{BUILD_PREFIX}serial_link"
     os.makedirs(d, exist_ok=True)
     binp = f"{d}/serial_link_test"
     rc, out = sh(
         f"gcc -O1 -Wall -Wextra -Werror -Itest/host/serial_stub -Isrc "
-        f"test/host/serial_link_test.c src/net/serial_link.c -o {binp}"
+        f"test/host/serial_link_test.c src/net/serial_link.c "
+        f"src/api/pipe_sub.c src/api/topic_mask.c -o {binp}"
     )
     if rc:
         errs = [l for l in out.splitlines() if "error" in l]
@@ -1661,7 +1668,8 @@ def t_bt_peripheral():
     rc, out = sh(
         f"gcc -O1 -Wall -Wextra -Werror -DBTGW_PERIPH_HOST_TEST -DTEST_NET_WIREGUARD=1 "
         f"-Itest/host/bt_stub -Isrc test/host/bt_peripheral_test.c "
-        f"src/bt/le/gattserver.c src/bt/le/peripheral.c -o {binp}"
+        f"src/bt/le/gattserver.c src/bt/le/peripheral.c "
+        f"src/api/pipe_sub.c src/api/topic_mask.c -o {binp}"
     )
     if rc:
         errs = [l for l in out.splitlines() if "error" in l]
@@ -2181,6 +2189,7 @@ def main():
     step(0, "PEX scan scheduler: priorities, quiet slots, guard", t_scan_sched)
     step(0, "BLE/Classic discoverable RPC & bt.smp across feature configs", t_bt_discoverable)
     step(0, "BLE peripheral: composable GATT, read modes, policy, 3-layer ADV", t_bt_peripheral)
+    step(0, "Pipe Protocol v2: default-deny firewall, service catalog, throttling", t_pipe_sub)
     step(0, "OTA delta: streaming BTGD decoder, MCUboot envelope, host differ", t_ota_delta)
     step(0, "MCUmgr fs_mgmt: Group 8 mkdir & rename", t_fs_mgmt)
     step(0, "MCUmgr serial framing: CRC-16/XMODEM & multiplexed line classifier", t_smp_serial)

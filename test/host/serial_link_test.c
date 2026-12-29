@@ -131,10 +131,12 @@ void uart_putc_raw(uart_inst_t *u, char c) {
 /* ---- API & peer_fwd stubs ---- */
 static int g_peer_gone_calls = 0;
 static int g_api_calls = 0;
+static void *g_last_ctx = NULL;
 
 void api_handle_text(const char *line, api_reply_fn reply, void *ctx) {
     (void)line;
     g_api_calls++;
+    g_last_ctx = ctx;
     if (reply) { reply("{\"ok\":true}", ctx); }
 }
 bool peer_fwd_handle_cb(const char *line, api_reply_fn reply, void *ctx) {
@@ -150,28 +152,49 @@ int main(void) {
     serial_link_init();
     CHECK(serial_ws_any_sub_mask() == 0, "idle on boot before any RPC RX");
 
-    /* 1. USB CDC-ACM: TX stall (>3 s) with DTR stuck high deactivates CDC */
+    /* 1. USB CDC-ACM: default-deny (0x0000) until subscribed; TX stall (>3 s) with DTR stuck high deactivates CDC */
     g_cdc_ready = true;
     g_cdc_conn = true;
     g_cdc_tx_avail = 1024;
     g_cdc_tx_len = 0;
     cdc_inject_rx("{\"id\":1,\"op\":\"sys.ping\"}\n");
     serial_link_poll();
+    void *cdc_ctx = g_last_ctx;
     CHECK(g_api_calls == 1, "CDC RPC dispatched");
-    CHECK(serial_ws_any_sub_mask() != 0, "CDC active after RPC RX");
+    CHECK(serial_ws_any_sub_mask() == 0, "Pipe Protocol v2: CDC starts at strict 0x0000 default-deny");
     CHECK(strstr(g_cdc_tx_log, "{\"ok\":true}\n") != NULL, "CDC RPC reply written");
+
+    /* Unsubscribed CDC blocks Class 3 events */
+    g_cdc_tx_len = 0;
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"tel.sample\",\"n\":0}");
+    CHECK(g_cdc_tx_len == 0, "unsubscribed CDC drops Class 3 event");
+
+    /* Class 2 originating-pipe reply passes even with 0x0000 subscription; stale epoch rejected */
+    pipe_ref_t cdc_ref = serial_ws_pipe_ref(cdc_ctx);
+    CHECK(pipe_ref_valid(cdc_ref), "CDC pipe_ref valid while active");
+    CHECK(serial_ws_send_to_pipe(cdc_ref, "{\"evt\":\"net.ping\",\"rid\":1,\"data\":{}}"),
+          "Class 2 send_to_pipe reaches unsubscribed CDC");
+    CHECK(strstr(g_cdc_tx_log, "\"net.ping\"") != NULL, "Class 2 reply written to CDC");
+    pipe_ref_t stale_ref = cdc_ref;
+    stale_ref.epoch ^= 1u;
+    CHECK(!serial_ws_send_to_pipe(stale_ref, "{\"evt\":\"net.ping\",\"rid\":1,\"data\":{}}"),
+          "stale epoch rejected by send_to_pipe");
+
+    /* Explicitly subscribe CDC to TOPIC_BIT_TEL */
+    CHECK(serial_ws_set_sub_mask(cdc_ctx, TOPIC_BIT_TEL), "CDC set_sub_mask succeeds");
+    CHECK((serial_ws_any_sub_mask() & TOPIC_BIT_TEL) != 0, "CDC subscribed to tel");
 
     /* Host stops draining USB IN buffer, but DTR stays asserted! */
     g_cdc_tx_avail = 0;
     g_cdc_tx_len = 0;
-    serial_ws_emit("{\"evt\":\"tel\",\"n\":1}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"tel\",\"n\":1}");
     g_ser_now_ms += 2500;
-    serial_ws_emit("{\"evt\":\"tel\",\"n\":2}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"tel\",\"n\":2}");
     CHECK(serial_ws_any_sub_mask() != 0, "CDC stays active during brief <3 s backpressure");
 
     int gone_before = g_peer_gone_calls;
     g_ser_now_ms += 600; /* total 3100 ms blocked */
-    serial_ws_emit("{\"evt\":\"tel\",\"n\":3}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"tel\",\"n\":3}");
     CHECK(serial_ws_any_sub_mask() == 0, "CDC deactivated after >3 s TX stall even with DTR stuck high");
     CHECK(g_peer_gone_calls == gone_before + 1, "CDC deactivation notifies peer_fwd_client_gone_cb");
 
@@ -180,7 +203,9 @@ int main(void) {
     g_cdc_tx_len = 0;
     cdc_inject_rx("{\"id\":2,\"op\":\"sys.ping\"}\n");
     serial_link_poll();
-    CHECK(serial_ws_any_sub_mask() != 0, "fresh CDC RX revives pipe");
+    CHECK(serial_ws_any_sub_mask() == 0, "revived CDC resets firewall to 0x0000 default-deny");
+    serial_ws_set_sub_mask(cdc_ctx, TOPIC_BIT_TEL);
+    CHECK(serial_ws_any_sub_mask() != 0, "revived CDC active after sys.sub");
 
     g_ser_now_ms += 44000;
     serial_link_poll();
@@ -194,11 +219,14 @@ int main(void) {
     g_uart_tx_len = 0;
     uart_inject_rx("{\"id\":3,\"op\":\"sys.ping\"}\n");
     serial_link_poll();
-    CHECK(serial_ws_any_sub_mask() != 0, "UART active after RPC RX");
+    void *uart_ctx = g_last_ctx;
+    CHECK(serial_ws_any_sub_mask() == 0, "UART starts at strict 0x0000 default-deny");
+    serial_ws_set_sub_mask(uart_ctx, TOPIC_BIT_TEL);
+    CHECK(serial_ws_any_sub_mask() != 0, "UART active after RPC RX + sys.sub");
     CHECK(strstr(g_uart_tx_log, "{\"ok\":true}\n") != NULL, "UART RPC reply drained");
 
     g_uart_tx_len = 0;
-    serial_ws_emit("{\"evt\":\"live\",\"v\":1}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"live\",\"v\":1}");
     CHECK(strstr(g_uart_tx_log, "{\"evt\":\"live\",\"v\":1}\n") != NULL,
           "UART receives telemetry while active");
 
@@ -207,12 +235,13 @@ int main(void) {
     serial_link_poll();
     CHECK(serial_ws_any_sub_mask() == 0, "unplugged UART deactivated after 45 s RX idle");
     g_uart_tx_len = 0;
-    serial_ws_emit("{\"evt\":\"should_drop\"}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"should_drop\"}");
     CHECK(g_uart_tx_len == 0, "no telemetry emitted to inactive UART");
 
     /* 4. Hardware UART: stuck CTS / full TX FIFO never blocks core0 and deactivates >3 s */
     uart_inject_rx("{\"id\":4,\"op\":\"sys.ping\"}\n");
     serial_link_poll();
+    serial_ws_set_sub_mask(uart_ctx, TOPIC_BIT_TEL);
     CHECK(serial_ws_any_sub_mask() != 0, "fresh UART RX revives pipe");
 
     g_uart_writable = false;
@@ -224,7 +253,7 @@ int main(void) {
     big[sizeof big - 2] = '}';
     big[sizeof big - 1] = '\0';
     for (int i = 0; i < 20; i++) {
-        serial_ws_emit(big);
+        serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, big);
     }
     CHECK(g_ser_now_ms == t0, "20 emits into CTS-stalled UART take 0 ms (strictly non-blocking)");
     CHECK(g_uart_tx_len == 0, "no bytes written while hardware FIFO unwritable");
@@ -239,17 +268,19 @@ int main(void) {
     cdc_inject_rx("{\"id\":5,\"op\":\"sys.ping\"}\n");
     uart_inject_rx("{\"id\":6,\"op\":\"sys.ping\"}\n");
     serial_link_poll();
+    serial_ws_set_sub_mask(cdc_ctx, TOPIC_BIT_TEL);
+    serial_ws_set_sub_mask(uart_ctx, TOPIC_BIT_TEL);
     CHECK(serial_ws_any_sub_mask() != 0, "both CDC and UART active");
 
     /* Wedge CDC TX while keeping UART healthy */
     g_cdc_tx_avail = 0;
     g_uart_tx_len = 0;
-    serial_ws_emit("{\"evt\":\"m\",\"n\":1}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"m\",\"n\":1}");
     g_ser_now_ms += 3100;
-    serial_ws_emit("{\"evt\":\"m\",\"n\":2}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"m\",\"n\":2}");
     CHECK(serial_ws_any_sub_mask() != 0, "healthy UART keeps sub mask non-zero after CDC dies");
     g_uart_tx_len = 0;
-    serial_ws_emit("{\"evt\":\"m\",\"n\":3}");
+    serial_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"m\",\"n\":3}");
     CHECK(strstr(g_uart_tx_log, "{\"evt\":\"m\",\"n\":3}\n") != NULL,
           "healthy UART keeps streaming seamlessly after CDC stall");
 

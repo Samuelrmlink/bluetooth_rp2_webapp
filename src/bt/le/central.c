@@ -58,8 +58,12 @@ static btstack_packet_callback_registration_t adv_cb;
 static le_scan_filter_t s_filter;
 static bool s_scanning;
 static uint8_t s_connect_addr[BT_ADDR_LEN];   /* the connect in flight, for its timeout */
+/* Shared single-threaded JSON scratch for Core-0 BT callbacks. */
+static char s_ble_json[800];
 static uint8_t s_connect_addr_type;
 static uint32_t s_scan_until_ms;
+static pipe_ref_t s_scan_origin;
+static long       s_scan_rid;
 static bool s_connecting;
 static uint32_t s_connect_deadline_ms;
 static uint8_t s_connect_retries;
@@ -105,6 +109,8 @@ static struct {
     uint16_t want_mtu;
     uint32_t deadline_ms;
     uint32_t next_ms;
+    pipe_ref_t origin;
+    long rid;
 } s_mtu_req;
 
 static void mtu_req_emit(const char *status, uint16_t new_mtu, bool changed, const char *msg) {
@@ -117,7 +123,11 @@ static void mtu_req_emit(const char *status, uint16_t new_mtu, bool changed, con
              s_mtu_req.addr[3], s_mtu_req.addr[4], s_mtu_req.addr[5],
              (unsigned)s_mtu_req.old_mtu, (unsigned)s_mtu_req.want_mtu,
              (unsigned)new_mtu, changed ? "true" : "false", status, msg);
-    api_emit("gatt.mtu", ev);
+    if (pipe_ref_valid(s_mtu_req.origin)) {
+        (void)api_emit_to(s_mtu_req.origin, s_mtu_req.rid, "gatt.mtu", ev);
+    } else {
+        api_emit("gatt.mtu", ev);
+    }
     s_mtu_req.active = false;
     s_mtu_req.stage = 0;
 }
@@ -251,9 +261,12 @@ static void on_advertisement(uint8_t *pkt) {
     }
     /* static: with the raw payloads a device's JSON outgrew what this
      * callback path should put on core0's small stack. */
-    static char json[768];
-    bt_device_json(d, json, sizeof(json));
-    api_emit("scan.device", json);
+    bt_device_json(d, s_ble_json, sizeof(s_ble_json));
+    if (pipe_ref_valid(s_scan_origin)) {
+        (void)api_emit_to(s_scan_origin, s_scan_rid, "scan.device", s_ble_json);
+    } else {
+        api_emit("scan.device", s_ble_json);
+    }
 }
 
 static void adv_handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t size) {
@@ -436,6 +449,8 @@ bool le_scan_start(const le_scan_filter_t *f, uint32_t duration_ms) {
     s_scan_gen++;
     s_scanning = true;
     s_scan_until_ms = duration_ms ? now_ms() + duration_ms : 0;
+    s_scan_origin = api_current_pipe();
+    s_scan_rid    = api_current_rpc_id();
     /* During a connect or GATT discovery the scan is held paused: it is
      * wanted (le_scanning() is true) but the radio is not scanning. The
      * tick starts it once bring-up is over. */
@@ -450,7 +465,12 @@ void le_scan_stop(void) {
     scan_radio_off();
     s_scanning = false;
     s_scan_until_ms = 0;
-    api_emit("scan.done", "{\"reason\":\"stopped\"}");
+    if (pipe_ref_valid(s_scan_origin)) {
+        (void)api_emit_to(s_scan_origin, s_scan_rid, "scan.done", "{\"reason\":\"stopped\"}");
+    } else {
+        api_emit("scan.done", "{\"reason\":\"stopped\"}");
+    }
+    s_scan_origin = (pipe_ref_t){0, 0, 0, 0};
 }
 
 /* Defined after the cascade they drive. */
@@ -578,6 +598,8 @@ typedef struct {
     bool     want_done;        /* write: report completion in the inbox (source "write") */
     uint16_t len;
     uint32_t deadline_ms;
+    pipe_ref_t origin;
+    long     rid;
     uint8_t  data[OP_DATA_MAX];
 } le_op_t;
 
@@ -622,6 +644,9 @@ typedef struct le_link {
      * Cleared on disconnect (the slot is zeroed), on a profile telemetry
      * report for this address, or when this moment passes. 0 means none. */
     uint32_t neg_until_ms;
+    /* Pipe that explicitly called gatt.subscribe on this link (Class 2 target).
+     * Zero for PEX-driver-owned links so raw notifies go only to gatt_raw. */
+    pipe_ref_t sub_origin;
 } le_link_t;
 
 /* What the tick should re-issue for a link whose last attempt was refused. */
@@ -864,14 +889,13 @@ gattdb_t *le_db_for_addr(const uint8_t *addr) {
 
 static void emit_device_event(const char *topic, const uint8_t *addr) {
     bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
-    static char json[768];          /* see on_advertisement */
     if (d) {
-        bt_device_json(d, json, sizeof(json));
+        bt_device_json(d, s_ble_json, sizeof(s_ble_json));
     } else {
-        snprintf(json, sizeof(json), "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\"}",
+        snprintf(s_ble_json, sizeof(s_ble_json), "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\"}",
                  addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
     }
-    api_emit(topic, json);
+    api_emit(topic, s_ble_json);
 }
 
 static void discover_next(le_link_t *l);
@@ -1462,14 +1486,13 @@ void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
     }
     {
         bt_device_t *e = bt_registry_find(addr, BT_TRANSPORT_LE);
-        static char json[800];
-        int n = e ? bt_device_json(e, json, sizeof json - 24) : 0;
-        if (n <= 1 || n >= (int)sizeof json - 24 || json[n - 1] != '}') {
-            n = snprintf(json, sizeof json, "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\"}",
+        int n = e ? bt_device_json(e, s_ble_json, sizeof s_ble_json - 24) : 0;
+        if (n <= 1 || n >= (int)sizeof s_ble_json - 24 || s_ble_json[n - 1] != '}') {
+            n = snprintf(s_ble_json, sizeof s_ble_json, "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\"}",
                          addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
         }
-        snprintf(json + n - 1, sizeof json - (size_t)(n - 1), ",\"reason\":%u}", (unsigned)reason);
-        api_emit("dev.disconnected", json);
+        snprintf(s_ble_json + n - 1, sizeof s_ble_json - (size_t)(n - 1), ",\"reason\":%u}", (unsigned)reason);
+        api_emit("dev.disconnected", s_ble_json);
     }
     LE_PEX(17, addr, -1, NULL, 0, 0);
     if (s_mtu_req.active && s_mtu_req.stage == 1 &&
@@ -1732,17 +1755,38 @@ static void emit_char_value(le_link_t *l, uint16_t value_handle,
             }
             char uuid[40];
             gattdb_uuid_str(db, db->chr[ci].uuid, uuid, sizeof(uuid));
-            static char ev[1600];
-            size_t n = (size_t)snprintf(ev, sizeof(ev),
+            char *ev = api_scratch();
+            size_t ev_cap = api_scratch_size();
+            if (ev_cap > 1600u) ev_cap = 1600u;
+            size_t n = (size_t)snprintf(ev, ev_cap,
                 "{\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"id\":\"%u.%u\",\"uuid\":\"%s\","
                 "\"source\":\"%s\",\"len\":%u,\"value\":\"",
                 l->addr[0], l->addr[1], l->addr[2], l->addr[3], l->addr[4], l->addr[5],
                 si, k, uuid, source, len);
-            for (uint16_t i = 0; i < len && n + 4 < sizeof(ev); i++) {
-                n += (size_t)snprintf(ev + n, sizeof(ev) - n, "%02x", data[i]);
+            for (uint16_t i = 0; i < len && n + 4 < ev_cap; i++) {
+                n += (size_t)snprintf(ev + n, ev_cap - n, "%02x", data[i]);
             }
-            snprintf(ev + n, sizeof(ev) - n, "\"}");
-            api_emit("char.value", ev);
+            snprintf(ev + n, ev_cap - n, "\"}");
+            if (source[0] == 'r') {
+                /* Class 2 originating-pipe reply for gatt.read */
+                pipe_ref_t orig = {0, 0, 0, 0};
+                long rid = 0;
+                if (l->op_count > 0 && l->opq[l->op_head].kind == OP_READ) {
+                    orig = l->opq[l->op_head].origin;
+                    rid  = l->opq[l->op_head].rid;
+                }
+                if (pipe_ref_valid(orig)) {
+                    (void)api_emit_to(orig, rid, "char.value", ev);
+                } else {
+                    api_emit("char.value", ev);
+                }
+            } else if (pipe_ref_valid(l->sub_origin)) {
+                /* Class 2 notify/indicate for an explicit pipe gatt.subscribe */
+                (void)api_emit_to(l->sub_origin, 0, "char.value", ev);
+            } else {
+                /* PEX-driver-owned BLE link notify: opt-in gatt_raw debug bit ONLY */
+                (void)api_emit_core_status(TOPIC_BIT_GATT_RAW, PIPE_RATE_BURST, "char.value", ev);
+            }
             LE_PEX(source[0] == 'n' ? 1 : source[0] == 'i' ? 2 : 3, l->addr, ci, data, len, -1);
 #if CONFIG_LUA_ENABLE
             /* Reads are queued alongside notifications, tagged with which
@@ -1917,7 +1961,11 @@ static void op_complete(struct le_link *l, uint8_t att_status) {
                  "\"chr\":%u,\"att_error\":%u}",
                  l->addr[0], l->addr[1], l->addr[2], l->addr[3], l->addr[4],
                  l->addr[5], op_kind_name(op->kind), op->chr_i, att_status);
-        api_emit("gatt.op_failed", ev);
+        if (pipe_ref_valid(op->origin)) {
+            (void)api_emit_to(op->origin, op->rid, "gatt.op_failed", ev);
+        } else {
+            api_emit("gatt.op_failed", ev);
+        }
         /* The same ATT errors discovery already acts on. A locked
          * characteristic is the usual way a peripheral asks for SMP, and
          * the read used to stop at gatt.op_failed. */
@@ -2026,7 +2074,8 @@ int le_read(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i) {
     int rc = op_link_for(addr, chr_i, &l);
     if (rc) { return rc; }
     le_op_t op = { .kind = OP_READ, .chr_i = chr_i,
-                   .deadline_ms = now_ms() + OP_TIMEOUT_MS };
+                   .deadline_ms = now_ms() + OP_TIMEOUT_MS,
+                   .origin = api_current_pipe(), .rid = api_current_rpc_id() };
     return op_enqueue(l, &op);
 }
 
@@ -2038,7 +2087,8 @@ int le_write(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i,
     if (rc) { return rc; }
     if (len > OP_DATA_MAX) { return -3; }
     le_op_t op = { .kind = OP_WRITE, .chr_i = chr_i, .with_response = with_response,
-                   .want_done = want_done, .len = len, .deadline_ms = now_ms() + OP_TIMEOUT_MS };
+                   .want_done = want_done, .len = len, .deadline_ms = now_ms() + OP_TIMEOUT_MS,
+                   .origin = api_current_pipe(), .rid = api_current_rpc_id() };
     if (len) { memcpy(op.data, data, len); }
     return op_enqueue(l, &op);
 }
@@ -2079,6 +2129,8 @@ int le_request_mtu(const uint8_t *addr, uint16_t want_mtu, uint16_t *old_mtu_out
     s_mtu_req.old_mtu = old_mtu;
     s_mtu_req.want_mtu = want_mtu;
     s_mtu_req.deadline_ms = now_ms() + 20000u;
+    s_mtu_req.origin = api_current_pipe();
+    s_mtu_req.rid    = api_current_rpc_id();
     if (!le_disconnect(d->addr)) {
         s_mtu_req.active = false;
         return -1;
@@ -2091,7 +2143,15 @@ int le_subscribe(const uint8_t *addr, uint8_t svc_i, uint8_t chr_i, int mode) {
     le_link_t *l = NULL;
     int rc = op_link_for(addr, chr_i, &l);
     if (rc) { return rc; }
+    pipe_ref_t caller = api_current_pipe();
+    if (mode > 0 && pipe_ref_valid(caller)) {
+        l->sub_origin = caller;
+    } else if (mode == 0 && pipe_ref_valid(caller) &&
+               pipe_ref_pack(l->sub_origin) == pipe_ref_pack(caller)) {
+        l->sub_origin = (pipe_ref_t){0, 0, 0, 0};
+    }
     le_op_t op = { .kind = OP_SUBSCRIBE, .chr_i = chr_i, .mode = (uint8_t)mode,
-                   .deadline_ms = now_ms() + OP_TIMEOUT_MS };
+                   .deadline_ms = now_ms() + OP_TIMEOUT_MS,
+                   .origin = caller, .rid = api_current_rpc_id() };
     return op_enqueue(l, &op);
 }

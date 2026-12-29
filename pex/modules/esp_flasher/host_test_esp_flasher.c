@@ -29,8 +29,9 @@
 #include "pio_uart.h"
 
 /* Satisfy PEX weak import GOT probes in host test binary */
-void *__pex_got_pex_bus_call         = (void *)1;
-void *__pex_got_pex_pio_load         = (void *)1;
+void *__pex_got_pex_bus_call           = (void *)1;
+void *__pex_got_pex_bus_declare_events = (void *)1;
+void *__pex_got_pex_pio_load           = (void *)1;
 void *__pex_got_pex_pio_pins         = (void *)1;
 void *__pex_got_pex_pio_init         = (void *)1;
 void *__pex_got_pex_pio_enable       = (void *)1;
@@ -209,6 +210,11 @@ int pex_bus_emit(const char *topic, const char *json) {
         snprintf(g_evts[g_evt_count].json, sizeof(g_evts[0].json), "%s", json ? json : "");
         g_evt_count++;
     }
+    return PEX_OK;
+}
+
+int pex_bus_declare_events(const pex_ev_desc_t *evs, uint32_t count) {
+    (void)evs; (void)count;
     return PEX_OK;
 }
 

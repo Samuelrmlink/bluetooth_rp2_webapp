@@ -35,6 +35,7 @@
 
 PEX_WEAK_IMPORT(pex_ui_register);
 PEX_WEAK_IMPORT(pex_ui_unregister);
+PEX_WEAK_IMPORT(pex_bus_declare_events);
 PEX_WEAK_IMPORT(pex_psram_info);
 PEX_WEAK_IMPORT(pex_psram_alloc);
 PEX_WEAK_IMPORT(pex_psram_free);
@@ -2049,6 +2050,15 @@ int pex_main(const pex_host_t *host, uint32_t event, void *arg) {
             (rc = pex_bus_op("anker_sim.clear", op_clear, NULL)) < 0) {
             stop_module();
             return rc;
+        }
+
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "anker_sim.frame", PEX_EV_BURST, 0u },
+                { "anker_sim.state", PEX_EV_STATE, 0u },
+                { "anker_sim.mark",  PEX_EV_STATE, 0u },
+            };
+            (void)pex_bus_declare_events(k_evs, 3u);
         }
 
         if (pex_has(PEX_GROUP_UI) >= 0x00010000u && pex_avail(pex_ui_register)) {
