@@ -1558,6 +1558,57 @@ static void test_watch_diag_telemetry(void) {
     CHK(strstr(frame, "\"watch\":{\"reports\":3,\"tr\":\"ble\"") != NULL);
 }
 
+/* ---- 8. BLE Channel TX Backpressure Retry & Watchdog Recovery ---- */
+typedef struct {
+    int  next_rc;
+    int  sent_chunks;
+    uint8_t last_chunk[256];
+    size_t  last_len;
+} mock_tx_t;
+
+static int mock_tx_chunk_cb(const uint8_t *chunk, size_t len, void *ctx) {
+    mock_tx_t *m = (mock_tx_t *)ctx;
+    if (m->next_rc < 0) return m->next_rc;
+    m->sent_chunks++;
+    size_t cp = len < sizeof(m->last_chunk) ? len : sizeof(m->last_chunk);
+    memcpy(m->last_chunk, chunk, cp);
+    m->last_len = len;
+    return m->next_rc;
+}
+
+static void test_chan_tx_retry_and_watchdog(void) {
+    pui_chan_t ch;
+    mock_tx_t mx;
+    memset(&mx, 0, sizeof mx);
+    pui_chan_init(&ch, NULL, mock_tx_chunk_cb, &mx);
+    pui_chan_set_mtu(&ch, 247u);
+
+    /* 1. Returning negative (e.g. PEX_EAGAIN / unsubscribed PEX_ESTATE) must NOT wedge tx_in_flight */
+    mx.next_rc = -5;
+    const char *m1 = "{\"id\":1,\"ok\":true}";
+    CHK(pui_chan_send(&ch, (const uint8_t *)m1, strlen(m1)));
+    CHK(!ch.tx_in_flight && ch.tx_count == 1u && mx.sent_chunks == 0);
+
+    /* 2. Retry succeeds once link is ready */
+    mx.next_rc = 1;
+    pui_chan_kick(&ch);
+    CHK(ch.tx_in_flight && mx.sent_chunks == 1 && ch.tx_off == strlen(m1) + 2u);
+    pui_chan_on_tx_done(&ch, 0);
+    CHK(!ch.tx_in_flight && ch.tx_count == 0u && ch.tx_msgs == 1u);
+
+    /* 3. Watchdog recovery (on_tx_done(-1)) clears wedged tx_in_flight and delivers next queued msg */
+    const char *m2 = "{\"id\":2,\"ok\":true}";
+    const char *m3 = "{\"id\":3,\"ok\":true}";
+    CHK(pui_chan_send(&ch, (const uint8_t *)m2, strlen(m2)));
+    CHK(pui_chan_send(&ch, (const uint8_t *)m3, strlen(m3)));
+    CHK(ch.tx_in_flight && ch.tx_count == 2u);
+    pui_chan_on_tx_done(&ch, -1); /* simulated 5s watchdog drop of m2 -> immediately kicks m3 */
+    CHK(ch.tx_drops == 1u && ch.tx_in_flight && ch.tx_count == 1u);
+    pui_chan_on_tx_done(&ch, 0);
+    CHK(!ch.tx_in_flight && ch.tx_count == 0u && ch.tx_msgs == 2u);
+    CHK(mx.last_len == strlen(m3) + 2u && memcmp(mx.last_chunk + 2, m3, strlen(m3)) == 0);
+}
+
 int main(void) {
     test_chan_framing();
     test_attached_only_empty_boot();
@@ -1566,6 +1617,7 @@ int main(void) {
     test_multi_anker_and_p160_6h();
     test_four_device_wire_budget();
     test_watch_diag_telemetry();
+    test_chan_tx_retry_and_watchdog();
     printf("pebble_ui_test: %d checks, 0 failed "
            "(empty_home=%zuB, 4dev_cold=%zuB, 4dev_warm=%zuB, max_screen=%zuB, max_act91=%zuB)\n",
            g_checks, g_empty_home_len, g_4dev_home_cold, g_4dev_home_warm,

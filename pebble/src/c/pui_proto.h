@@ -449,5 +449,18 @@ bool    pui_parse_toast(const char *json, size_t len, pui_toast_t *out);
 uint8_t pui_apply_patch(const char *json, size_t len, pui_screen_t *scr, pui_home_t *home);
 uint8_t pui_apply_values(const char *v_json, size_t v_len, pui_screen_t *scr, pui_home_t *home);
 
+/* ---- Navigation Stack & Stale-Open Guard ---- */
+typedef struct {
+  uint8_t  depth;
+  uint32_t open_rpc_id;
+  char     paths[PUI_MAX_NAV_DEPTH][PUI_W_PATH_CAP + 4];
+  char     want_path[PUI_W_PATH_CAP + 4];
+} pui_nav_t;
+
+void        pui_nav_reset(pui_nav_t *nav);
+void        pui_nav_push(pui_nav_t *nav, const char *path);
+const char *pui_nav_pop(pui_nav_t *nav);
+bool        pui_nav_accept_open(const pui_nav_t *nav, uint32_t rid, const char *path);
+
 /* Quantize a raw value in [y_min..y_max] to 0..255 (0=bottom, 255=top) */
 uint8_t pui_graph_quantize_y(int32_t val, int32_t y_min, int32_t y_max);

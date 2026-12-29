@@ -87,7 +87,7 @@ static union {
 #define s_mini_tmp   (s_scratch.mini_graph)
 
 static rpc_tag_t   s_rpcs[MAX_INFLIGHT_RPCS];
-static char        s_nav_paths[PUI_MAX_NAV_DEPTH][PUI_W_PATH_CAP + 4];
+static pui_nav_t   s_nav;
 static pui_toast_t s_toast;
 
 static struct {
@@ -106,6 +106,8 @@ static struct {
   AppTimer   *icon_timer;
   AppTimer   *g_sync_timer;
   AppTimer   *g_load_timer;
+  AppTimer   *open_timer;
+  AppTimer   *menu_open_timer;
   AppTimer   *d_timer;
 
   /* Graph nav + saved viewport */
@@ -134,7 +136,6 @@ static struct {
   /* Compact flags & small indices */
   uint8_t     home_sel;
   uint8_t     scr_mode;
-  uint8_t     nav_depth;
   uint8_t     util_kind;
   uint8_t     g_hold_streak;
   int8_t      g_dir;
@@ -150,6 +151,7 @@ static struct {
 
   char        scr_last_path[PUI_W_PATH_CAP + 4];
   char        saved_gpath[PUI_W_PATH_CAP + 4];
+  char        menu_open_path[PUI_W_PATH_CAP + 4];
   char        d_last_err[14];
 } s_st;
 
@@ -370,12 +372,33 @@ static void send_pui_home(void) {
   tx_send_tracked(off, id, RPC_HOME, "home");
 }
 
+static void open_timeout_cb(void *ctx) {
+  (void)ctx;
+  s_st.open_timer = NULL;
+  if (!s_st.scr_win || !s_nav.want_path[0]) return;
+  diag_record_err(&s_st.d_err_to, "open_to");
+  if (pui_transport_state() != PUI_LINK_READY) {
+    show_toast("Link offline", PUI_COLOR_RED, 1800);
+    pui_transport_reconnect();
+  } else {
+    show_toast("Open timed out", PUI_COLOR_ORANGE, 1800);
+  }
+  refresh_active_ui();
+}
+
 static void send_pui_open(const char *path, bool push_nav) {
   if (!path || !path[0]) path = "/";
 
-  if (push_nav && (s_st.nav_depth == 0 || strcmp(s_nav_paths[s_st.nav_depth - 1], path) != 0)) {
-    uint8_t dst = (s_st.nav_depth < PUI_MAX_NAV_DEPTH) ? s_st.nav_depth++ : (PUI_MAX_NAV_DEPTH - 1);
-    copy_str(s_nav_paths[dst], sizeof(s_nav_paths[0]), path);
+  if (pui_transport_state() != PUI_LINK_READY) {
+    show_toast("Offline - reconnecting", PUI_COLOR_ORANGE, 1600);
+    pui_transport_reconnect();
+    return;
+  }
+
+  if (push_nav) {
+    pui_nav_push(&s_nav, path);
+  } else {
+    copy_str(s_nav.want_path, sizeof(s_nav.want_path), path);
   }
 
   /* Instant cache hit preview if layout is cached */
@@ -389,6 +412,9 @@ static void send_pui_open(const char *path, bool push_nav) {
   }
 
   uint32_t id = pui_transport_next_id();
+  s_nav.open_rpc_id = id;
+  cancel_timer(&s_st.open_timer);
+  s_st.open_timer = app_timer_register(4000, open_timeout_cb, NULL);
   int n = snprintf(s_tx_tmp, sizeof(s_tx_tmp),
                    "{\"id\":%lu,\"op\":\"pui.open\",\"params\":{\"path\":\"%s\",\"have\":%lu}}",
                    (unsigned long)id, path, (unsigned long)have);
@@ -488,9 +514,28 @@ static int16_t scr_menu_hdr_height(MenuLayer *ml, uint16_t section, void *ctx) {
 
 static void scr_menu_draw_hdr(GContext *ctx, const Layer *cell, uint16_t section, void *data) {
   (void)section; (void)data;
-  if (s_screen.kind == PUI_KIND_MENU && s_screen.u.menu.title[0]) {
-    menu_cell_basic_header_draw(ctx, cell, s_screen.u.menu.title);
+  if (s_screen.kind != PUI_KIND_MENU || !s_screen.u.menu.title[0]) return;
+  pui_link_state_t ls = pui_transport_state();
+  if (ls != PUI_LINK_READY) {
+    GRect b = layer_get_bounds(cell);
+    GColor bg = PBL_IF_COLOR_ELSE(
+        (ls == PUI_LINK_ERROR || ls == PUI_LINK_IDLE) ? GColorRed : GColorChromeYellow,
+        GColorWhite);
+    GColor fg = PBL_IF_COLOR_ELSE(
+        (ls == PUI_LINK_ERROR || ls == PUI_LINK_IDLE) ? GColorWhite : GColorBlack,
+        GColorBlack);
+    graphics_context_set_fill_color(ctx, bg);
+    graphics_fill_rect(ctx, b, 0, GCornerNone);
+    char hdr[36];
+    snprintf(hdr, sizeof(hdr), "%s · %s", s_screen.u.menu.title, pui_transport_state_str());
+    graphics_context_set_text_color(ctx, fg);
+    graphics_draw_text(ctx, hdr, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
+                       GRect(4, -1, b.size.w - 8, b.size.h + 2),
+                       GTextOverflowModeTrailingEllipsis,
+                       PBL_IF_ROUND_ELSE(GTextAlignmentCenter, GTextAlignmentLeft), NULL);
+    return;
   }
+  menu_cell_basic_header_draw(ctx, cell, s_screen.u.menu.title);
 }
 
 static void scr_menu_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void *data) {
@@ -500,15 +545,34 @@ static void scr_menu_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, 
   schedule_icon_fetch();
 }
 
+static void menu_open_timer_cb(void *ctx) {
+  (void)ctx;
+  s_st.menu_open_timer = NULL;
+  if (s_st.menu_open_path[0]) {
+    char p[PUI_W_PATH_CAP + 4];
+    copy_str(p, sizeof(p), s_st.menu_open_path);
+    s_st.menu_open_path[0] = '\0';
+    send_pui_open(p, true);
+  }
+}
+
 static void scr_menu_select(MenuLayer *ml, MenuIndex *idx, void *data) {
   (void)ml; (void)data;
   if (s_screen.kind != PUI_KIND_MENU || idx->row >= s_screen.u.menu.row_count) return;
   const pui_menu_row_t *r = &s_screen.u.menu.rows[idx->row];
   if (r->flags & PUI_ROW_FLAG_DISABLED) return;
+  if (pui_transport_state() != PUI_LINK_READY) {
+    show_toast("Offline - reconnecting", PUI_COLOR_ORANGE, 1600);
+    pui_transport_reconnect();
+    return;
+  }
   if ((r->flags & (PUI_ROW_FLAG_ACT | PUI_ROW_FLAG_TOGGLE)) || (!r->target[0] && r->id[0])) {
     send_pui_act(s_screen.path, r->id, r->target[0] ? r->target : "tap", false, 0, false, false);
   } else if (r->target[0]) {
-    send_pui_open(r->target, true);
+    /* Defer open by 1ms so MenuLayer is never destroyed synchronously inside its own select callback */
+    copy_str(s_st.menu_open_path, sizeof(s_st.menu_open_path), r->target);
+    cancel_timer(&s_st.menu_open_timer);
+    s_st.menu_open_timer = app_timer_register(1, menu_open_timer_cb, NULL);
   }
 }
 
@@ -871,11 +935,20 @@ static void graph_stop_nav(void) {
 static void scr_canvas_back(ClickRecognizerRef r, void *ctx) {
   (void)r; (void)ctx;
   graph_stop_nav();
-  if (s_st.nav_depth > 1) {
-    s_st.nav_depth--;
-    send_pui_open(s_nav_paths[s_st.nav_depth - 1], false);
+  cancel_timer(&s_st.open_timer);
+  cancel_timer(&s_st.menu_open_timer);
+  s_st.menu_open_path[0] = '\0';
+  const char *prev = pui_nav_pop(&s_nav);
+  if (prev && prev[0]) {
+    if (pui_transport_state() == PUI_LINK_READY) {
+      send_pui_open(prev, false);
+    } else {
+      /* Offline: pop cleanly back to Home instead of getting trapped on a stale submenu */
+      pui_nav_reset(&s_nav);
+      reset_saved_graph_view();
+      window_stack_pop(true);
+    }
   } else {
-    s_st.nav_depth = 0;
     reset_saved_graph_view();
     window_stack_pop(true);
   }
@@ -1158,6 +1231,9 @@ static void scr_win_load(Window *w) {
 
 static void scr_win_unload(Window *w) {
   graph_stop_nav();
+  cancel_timer(&s_st.open_timer);
+  cancel_timer(&s_st.menu_open_timer);
+  s_st.menu_open_path[0] = '\0';
 #ifdef PUI_HAS_TOUCH
   cancel_timer(&s_scr_touch_timer);
   for (uint8_t i = 0; i < 3; i++) s_scr_recs[i] = NULL;
@@ -1170,7 +1246,7 @@ static void scr_win_unload(Window *w) {
   s_st.scr_last_path[0] = '\0';
   window_destroy(w);
   s_st.scr_win = NULL;
-  s_st.nav_depth = 0;
+  pui_nav_reset(&s_nav);
 }
 
 static void show_screen_window(void) {
@@ -1932,9 +2008,23 @@ static void handle_icons_payload(const char *obj, size_t len) {
 
 static void handle_screen_payload(const char *obj, size_t len, const char *fallback_path,
                                   bool only_if_visible) {
+  char path[36];
+  path[0] = '\0';
+  pui_json_get_str(obj, len, "path", path, sizeof(path));
+  if (!path[0] && fallback_path) copy_str(path, sizeof(path), fallback_path);
+
   bool cached = false;
   if ((pui_json_get_bool(obj, len, "hit", &cached) && cached) ||
       (pui_json_get_bool(obj, len, "cached", &cached) && cached)) {
+    if (path[0] && strcmp(s_screen.path, path) != 0) {
+      uint32_t h = 0;
+      if (pui_cache_schema_get(path, &h, s_cached_tmp, sizeof(s_cached_tmp)) &&
+          pui_parse_screen(s_cached_tmp, strlen(s_cached_tmp), &s_screen)) {
+        copy_str(s_screen.path, sizeof(s_screen.path), path);
+        s_screen.hash = h;
+        show_screen_window();
+      }
+    }
     pui_jval_t vv;
     if (pui_json_get(obj, len, "v", &vv) && vv.type == PUI_J_OBJ) {
       pui_apply_values(vv.p, vv.len, &s_screen, &s_home);
@@ -1950,12 +2040,9 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
   const char *s_ptr = has_s ? sv.p : obj;
   size_t      s_len = has_s ? sv.len : len;
 
-  char path[36];
-  path[0] = '\0';
-  if (!pui_json_get_str(obj, len, "path", path, sizeof(path)) && has_s) {
+  if (!path[0] && has_s) {
     pui_json_get_str(s_ptr, s_len, "path", path, sizeof(path));
   }
-  if (!path[0] && fallback_path) copy_str(path, sizeof(path), fallback_path);
 
   uint32_t hash = 0;
   if (!pui_json_get_uint(obj, len, "hash", &hash) && has_s) {
@@ -2047,14 +2134,17 @@ static void handle_event_topic(const char *topic, const char *data, size_t dlen)
         (pui_json_get(data, dlen, "items", &wv) && wv.type == PUI_J_ARR)) {
       handle_screen_payload(data, dlen, "home", false);
     } else {
-      if (s_st.scr_win && strcmp(s_screen.path, "/") == 0) {
-        if (pui_json_get(data, dlen, "rows", &wv) || pui_json_get(data, dlen, "s", &wv)) {
-          handle_screen_payload(data, dlen, "/", true);
-        } else {
-          send_pui_open("/", false);
+      if (s_st.scr_win) {
+        if (strcmp(s_screen.path, "/") == 0 && strcmp(s_nav.want_path, "/") == 0) {
+          if (pui_json_get(data, dlen, "rows", &wv) || pui_json_get(data, dlen, "s", &wv)) {
+            handle_screen_payload(data, dlen, "/", true);
+          } else {
+            send_pui_open("/", false);
+          }
         }
+      } else {
+        send_pui_home();
       }
-      send_pui_home();
     }
   } else if (strcmp(sub, "home") == 0) {
     handle_screen_payload(data, dlen, "home", false);
@@ -2181,7 +2271,14 @@ static void on_pui_rx(const char *json, size_t len) {
     } else if (rkind == RPC_HOME) {
       handle_screen_payload(res.p, res.len, "home", false);
     } else if (rkind == RPC_OPEN) {
-      handle_screen_payload(res.p, res.len, rpath[0] ? rpath : NULL, false);
+      char opath[36] = {0};
+      if (!pui_json_get_str(res.p, res.len, "path", opath, sizeof(opath)) && rpath[0]) {
+        copy_str(opath, sizeof(opath), rpath);
+      }
+      if (pui_nav_accept_open(&s_nav, rid, opath)) {
+        cancel_timer(&s_st.open_timer);
+        handle_screen_payload(res.p, res.len, opath[0] ? opath : NULL, false);
+      }
     } else if (!known && json_has_any(res.p, res.len, k_unk_scr, 4)) {
       handle_screen_payload(res.p, res.len, NULL, false);
     }
@@ -2196,13 +2293,18 @@ static void on_pui_rx(const char *json, size_t len) {
 static void on_link_state(pui_link_state_t st, pui_xport_kind_t kind) {
   (void)kind;
   if (st == PUI_LINK_READY) {
-    send_pui_home();
+    if (s_st.scr_win && s_nav.want_path[0]) {
+      send_pui_open(s_nav.want_path, false);
+    } else {
+      send_pui_home();
+    }
     if (!s_st.d_timer) {
       s_st.d_timer = app_timer_register(s_st.d_urgent ? DIAG_DEBOUNCE_MS : DIAG_PERIOD_MS,
                                         diag_timer_cb, NULL);
     }
   } else {
     cancel_timer(&s_st.d_timer);
+    cancel_timer(&s_st.open_timer);
   }
   refresh_active_ui();
 }
@@ -2233,6 +2335,8 @@ static void init(void) {
 
 static void deinit(void) {
   cancel_timer(&s_st.d_timer);
+  cancel_timer(&s_st.open_timer);
+  cancel_timer(&s_st.menu_open_timer);
   graph_stop_nav();
   cancel_timer(&s_st.toast_timer);
   cancel_timer(&s_st.icon_timer);

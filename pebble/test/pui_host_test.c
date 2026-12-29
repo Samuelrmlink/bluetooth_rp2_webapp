@@ -602,6 +602,63 @@ static int test_home_deck_multi_device_and_heroes(void) {
   return 0;
 }
 
+static int test_nav_stack_and_stale_open_guard(void) {
+  pui_nav_t nav;
+  pui_nav_reset(&nav);
+  CHECK(nav.depth == 0 && nav.want_path[0] == '\0' && nav.open_rpc_id == 0);
+
+  /* 1. Graph -> Opts -> Info -> Graph must UNWIND to depth 1 (zero cycles!) */
+  pui_nav_push(&nav, "/meter/m_0");
+  pui_nav_push(&nav, "/meter/m_0/opts");
+  pui_nav_push(&nav, "/meter/m_0/info");
+  CHECK(nav.depth == 3);
+  pui_nav_push(&nav, "/meter/m_0");
+  CHECK(nav.depth == 1);
+  CHECK(strcmp(nav.paths[0], "/meter/m_0") == 0);
+  CHECK(strcmp(nav.want_path, "/meter/m_0") == 0);
+
+  /* 2. Opening BTGW Root ("/") from a deep branch must anchor at depth 1 (never stack on top of graph!) */
+  pui_nav_push(&nav, "/meter/m_0/opts");
+  pui_nav_push(&nav, "/sys");
+  CHECK(nav.depth == 3);
+  pui_nav_push(&nav, "/");
+  CHECK(nav.depth == 1);
+  CHECK(strcmp(nav.paths[0], "/") == 0);
+  CHECK(strcmp(nav.want_path, "/") == 0);
+
+  /* 3. BTGW Root -> KM003C with stale in-flight pui.open("/") reply must NEVER bounce back to Root! */
+  nav.open_rpc_id = 10u;
+  pui_nav_push(&nav, "/meter/m_0");
+  nav.open_rpc_id = 11u;
+  CHECK(nav.depth == 2);
+  CHECK(!pui_nav_accept_open(&nav, 10u, "/"));           /* stale rid + wrong path -> REJECT */
+  CHECK(!pui_nav_accept_open(&nav, 10u, "/meter/m_0"));  /* stale rid -> REJECT */
+  CHECK(!pui_nav_accept_open(&nav, 11u, "/"));           /* wrong path -> REJECT */
+  CHECK(pui_nav_accept_open(&nav, 11u, "/meter/m_0"));   /* exact match -> ACCEPT */
+
+  /* 4. Popping from KM003C returns to Root ("/"), then popping Root returns NULL (back to Home) */
+  const char *p1 = pui_nav_pop(&nav);
+  CHECK(p1 != NULL && strcmp(p1, "/") == 0 && nav.depth == 1);
+  CHECK(strcmp(nav.want_path, "/") == 0);
+  const char *p2 = pui_nav_pop(&nav);
+  CHECK(p2 == NULL && nav.depth == 0 && nav.want_path[0] == '\0' && nav.open_rpc_id == 0u);
+
+  /* 5. Overflow (> PUI_MAX_NAV_DEPTH distinct paths) shifts oldest cleanly without duplicates */
+  pui_nav_push(&nav, "/a");
+  pui_nav_push(&nav, "/b");
+  pui_nav_push(&nav, "/c");
+  pui_nav_push(&nav, "/d");
+  pui_nav_push(&nav, "/e");
+  CHECK(nav.depth == PUI_MAX_NAV_DEPTH);
+  CHECK(strcmp(nav.paths[0], "/b") == 0);
+  CHECK(strcmp(nav.paths[PUI_MAX_NAV_DEPTH - 1], "/e") == 0);
+  CHECK(strcmp(pui_nav_pop(&nav), "/d") == 0);
+  CHECK(strcmp(pui_nav_pop(&nav), "/c") == 0);
+  CHECK(strcmp(pui_nav_pop(&nav), "/b") == 0);
+  CHECK(pui_nav_pop(&nav) == NULL);
+  return 0;
+}
+
 int main(void) {
   if (test_fnv1a()) return 1;
   if (test_base64()) return 1;
@@ -611,6 +668,7 @@ int main(void) {
   if (test_graph_math()) return 1;
   if (test_canonical_btgw_wire()) return 1;
   if (test_home_deck_multi_device_and_heroes()) return 1;
+  if (test_nav_stack_and_stale_open_guard()) return 1;
   printf("ALL %d PUI HOST TESTS PASSED!\n", g_pass);
   return 0;
 }

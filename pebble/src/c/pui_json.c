@@ -1967,3 +1967,63 @@ uint8_t pui_apply_values(const char *v_json, size_t v_len, pui_screen_t *scr, pu
 #endif /* PUI_HOST_TEST || EMERY || GABBRO */
   return changed;
 }
+
+/* ---- Navigation Stack & Stale-Open Guard ---- */
+void pui_nav_reset(pui_nav_t *nav) {
+  if (!nav) return;
+  memset(nav, 0, sizeof(*nav));
+}
+
+void pui_nav_push(pui_nav_t *nav, const char *path) {
+  if (!nav) return;
+  if (!path || !path[0]) path = "/";
+  copy_str(nav->want_path, sizeof(nav->want_path), path);
+
+  /* Root ("/") always anchors at depth 1 so it never stacks on top of a device branch */
+  if (strcmp(path, "/") == 0) {
+    nav->depth = 1u;
+    copy_str(nav->paths[0], sizeof(nav->paths[0]), "/");
+    return;
+  }
+
+  /* Unwind if path is already on the stack so cycles (graph -> opts -> info -> graph) never grow */
+  for (uint8_t i = 0; i < nav->depth; i++) {
+    if (strcmp(nav->paths[i], path) == 0) {
+      nav->depth = (uint8_t)(i + 1u);
+      return;
+    }
+  }
+
+  if (nav->depth < PUI_MAX_NAV_DEPTH) {
+    copy_str(nav->paths[nav->depth++], sizeof(nav->paths[0]), path);
+  } else {
+    for (uint8_t i = 1; i < PUI_MAX_NAV_DEPTH; i++) {
+      memcpy(nav->paths[i - 1], nav->paths[i], sizeof(nav->paths[0]));
+    }
+    copy_str(nav->paths[PUI_MAX_NAV_DEPTH - 1], sizeof(nav->paths[0]), path);
+  }
+}
+
+const char *pui_nav_pop(pui_nav_t *nav) {
+  if (!nav) return NULL;
+  if (nav->depth > 1u) {
+    nav->depth--;
+    copy_str(nav->want_path, sizeof(nav->want_path), nav->paths[nav->depth - 1u]);
+    return nav->paths[nav->depth - 1u];
+  }
+  nav->depth = 0u;
+  nav->want_path[0] = '\0';
+  nav->open_rpc_id = 0u;
+  return NULL;
+}
+
+bool pui_nav_accept_open(const pui_nav_t *nav, uint32_t rid, const char *path) {
+  if (!nav) return true;
+  if (nav->open_rpc_id != 0u && rid != 0u && rid != nav->open_rpc_id) {
+    return false;
+  }
+  if (nav->want_path[0] && path && path[0] && strcmp(nav->want_path, path) != 0) {
+    return false;
+  }
+  return true;
+}

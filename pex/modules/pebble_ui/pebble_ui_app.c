@@ -178,6 +178,7 @@ static uint8_t  s_peer_addr[6];
 static int      s_have_peer;
 static int      s_sub_mode;
 static int      s_tx_retry_armed;
+static uint32_t s_tx_inflight_ms;
 
 static const pex_ev_desc_t K_PUI_EVENTS[] = {
     { "pui.patch",   PEX_EV_HIGH,  0u },
@@ -1235,7 +1236,13 @@ static int on_chan_tx_chunk(const uint8_t *chunk, size_t len, void *ctx) {
     if (!s_have_peer || s_chr_tx < 0 || !chunk || len == 0u) return PEX_ESTATE;
     if (s_sub_mode == 2 && pex_avail(pex_gatt_indicate)) {
         int rc = pex_gatt_indicate(s_peer_addr, s_chr_tx, chunk, (uint16_t)len);
-        if (rc < 0 && !s_tx_retry_armed) {
+        /* gatt_server_indicate returns 1 when sent, 0 when peer is not subscribed (no IND_DONE!) */
+        if (rc == 0) return PEX_ESTATE;
+        if (rc > 0) {
+            s_tx_inflight_ms = pex_ms();
+            return rc;
+        }
+        if (!s_tx_retry_armed) {
             s_tx_retry_armed = 1;
             pex_sched_after(15u, on_tx_retry, NULL);
         }
@@ -1243,10 +1250,13 @@ static int on_chan_tx_chunk(const uint8_t *chunk, size_t len, void *ctx) {
     }
     if (s_sub_mode == 1 && pex_avail(pex_gatt_notify)) {
         int rc = pex_gatt_notify(s_peer_addr, s_chr_tx, chunk, (uint16_t)len);
-        if (rc >= 0) {
+        if (rc == 0) return PEX_ESTATE;
+        if (rc > 0) {
             /* Notify has no ATT confirmation event, so advance immediately */
             pui_chan_on_tx_done(&s_chan, 0);
-        } else if (!s_tx_retry_armed) {
+            return rc;
+        }
+        if (!s_tx_retry_armed) {
             s_tx_retry_armed = 1;
             pex_sched_after(15u, on_tx_retry, NULL);
         }
@@ -1373,6 +1383,7 @@ static void on_bt_event(void *arg, const pex_bt_event_t *e) {
         break;
     case PEX_BT_LOCAL_IND_DONE:
         if (e->chr == s_chr_tx) {
+            s_tx_inflight_ms = 0u;
             pui_chan_on_tx_done(&s_chan, (int)e->status);
             sync_ble_status();
         }
@@ -1394,12 +1405,19 @@ static int op_pui_dispatch(void *arg, const char *params, char *reply, size_t ca
 static int on_tick(void *arg) {
     (void)arg;
     if (!s_running || !s_core) return PEX_OK;
+    uint32_t up = pex_ms();
+    if (s_chan.tx_in_flight && s_tx_inflight_ms != 0u &&
+        (uint32_t)(up - s_tx_inflight_ms) >= 5000u) {
+        pex_log(PEX_LOG_WARN, "pebble_ui: BLE TX indication watchdog reset (stuck >=5s)");
+        s_tx_inflight_ms = 0u;
+        pui_chan_on_tx_done(&s_chan, -1);
+        sync_ble_status();
+    }
     pui_chan_kick(&s_chan);
     poll_usb_meter();
     sd_kick_probe_next();
     bool want_emit = (s_have_peer && s_sub_mode > 0) ||
                      (!pex_avail(pex_bus_has_subs) || pex_bus_has_subs("pui.patch"));
-    uint32_t up = pex_ms();
     uint32_t heap_pct = 38u + ((up / 1000u) % 24u);
     pui_core_tick(s_core, up, heap_pct, "OK", want_emit);
     pex_sched_after(1000u, on_tick, NULL);
