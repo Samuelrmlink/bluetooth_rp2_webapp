@@ -72,7 +72,7 @@ typedef struct {
     uintptr_t epoch;
     uint16_t mask;
     bool allow_pex;
-    char pex_json[192];
+    char pex_json[256];
 } csub_t;
 
 typedef struct {
@@ -574,29 +574,40 @@ static void slot_import_saved_csubs(slot_t *s) {
 
 static int write_masked(slot_t *s, const char *line);
 
+static bool slot_merge_pex_json(const slot_t *s, char *out, size_t cap) {
+    if (!s || !out || cap < 3u) return false;
+    size_t pos = 0;
+    out[pos++] = '{';
+    bool any = false;
+    for (int i = 0; i < PEER_MAX_CSUBS; i++) {
+        if (!s->csubs[i].used || !s->csubs[i].allow_pex) continue;
+        const char *pj = s->csubs[i].pex_json;
+        size_t len = strlen(pj);
+        if (len < 3u || pj[0] != '{' || pj[len - 1] != '}') continue;
+        size_t inner = len - 2u;
+        if (pos + (any ? 1u : 0u) + inner + 2u > cap) continue;
+        if (any) out[pos++] = ',';
+        memcpy(out + pos, pj + 1, inner);
+        pos += inner;
+        any = true;
+    }
+    out[pos++] = '}';
+    out[pos] = '\0';
+    return any;
+}
+
 /* Caller holds core_lock. Push fire-and-forget v2 sys.sub upstream when ST_UP. */
 static void send_upstream_sub(slot_t *s) {
     if (!s || !s->used || s->state != ST_UP) return;
     uint16_t want = slot_compute_want(s);
-    const char *pex_obj = NULL;
-    for (int i = 0; i < PEER_MAX_CSUBS; i++) {
-        if (s->csubs[i].used && s->csubs[i].allow_pex && s->csubs[i].pex_json[0]) {
-            pex_obj = s->csubs[i].pex_json;
-            break;
-        }
-    }
+    char pex_merged[384];
+    bool has_pex = slot_merge_pex_json(s, pex_merged, sizeof pex_merged);
     s->want_mask = want;
-    if (s->sent_mask_valid && s->sent_mask == want && !pex_obj) return;
-    char cmd[320];
-    if (pex_obj) {
-        snprintf(cmd, sizeof cmd,
-                 "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":%s}}",
-                 (unsigned)want, pex_obj);
-    } else {
-        snprintf(cmd, sizeof cmd,
-                 "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":{}}}",
-                 (unsigned)want);
-    }
+    if (s->sent_mask_valid && s->sent_mask == want && !has_pex) return;
+    char cmd[512];
+    snprintf(cmd, sizeof cmd,
+             "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":%s}}",
+             (unsigned)want, has_pex ? pex_merged : "{}");
     if (write_masked(s, cmd)) {
         s->sent_mask = want;
         s->sent_mask_valid = true;
@@ -1427,7 +1438,7 @@ static bool handle_peer_sub(const char *name, const char *op, const char *text,
     uint16_t bits = 0;
     bool has_spec = false;
     bool has_pex = false;
-    char pex_buf[192];
+    char pex_buf[256];
     int add = 0;
     char mode_s[16] = "";
     parse_peer_topic_params(text, &bits, &has_spec, &has_pex, pex_buf, sizeof pex_buf);

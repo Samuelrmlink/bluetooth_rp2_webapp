@@ -82,6 +82,7 @@ const PREFIX_BIT = Object.freeze({
 const STATIC_PEX_PREFIX_MOD = Object.freeze({
   mcumgr: 'mcumgr_ble',
   rl78: 'rl78_tool0',
+  pui: 'pebble_ui',
 });
 
 // Built-in PEX profile drivers seeded for wildcard 'profile.*' before sys.services resolves.
@@ -176,6 +177,19 @@ export function resolvePexSubs(patterns, catalog = null) {
   };
 
   const pexMods = Array.isArray(catalog?.pex) ? catalog.pex : null;
+  const catalogEvCount = new Map();
+  if (pexMods) {
+    for (const entry of pexMods) {
+      const mod = typeof entry?.name === 'string' ? entry.name
+        : (typeof entry?.mod === 'string' ? entry.mod
+          : (typeof entry?.m === 'string' ? entry.m : ''));
+      if (!mod) continue;
+      const evs = Array.isArray(entry.events) ? entry.events
+        : (Array.isArray(entry.evs) ? entry.evs
+          : (Array.isArray(entry.e) ? entry.e : []));
+      catalogEvCount.set(mod, evs.length);
+    }
+  }
   for (const raw of patterns || []) {
     if (!isPexPattern(raw)) continue;
     const pat = raw.trim();
@@ -219,6 +233,8 @@ export function resolvePexSubs(patterns, catalog = null) {
       const segs = pat.split('.');
       const mod = segs[1] || '';
       if (mod && mod !== '*') {
+        // Skip undeclared aliases for modules already cataloged with declared events.
+        if (catalogEvCount.get(mod) > 0 && byMod.has(mod)) continue;
         addRule(mod, pat.endsWith('*') ? '*' : pat);
       }
       continue;
@@ -227,12 +243,21 @@ export function resolvePexSubs(patterns, catalog = null) {
     const head = dot >= 0 ? pat.slice(0, dot) : pat;
     if (!head || head === '*') continue;
     const mod = STATIC_PEX_PREFIX_MOD[head] || head;
+    // Skip undeclared legacy aliases when the module is already in sys.services with
+    // declared events (keeps sys.sub compact and prevents peer_fwd overflow).
+    if (catalogEvCount.get(mod) > 0 && dot >= 0 && !pat.endsWith('*')) continue;
     addRule(mod, pat.endsWith('*') || dot < 0 ? '*' : pat);
   }
 
   const out = {};
   for (const mod of [...byMod.keys()].sort()) {
-    out[mod] = [...byMod.get(mod)].sort();
+    const set = byMod.get(mod);
+    const declCount = catalogEvCount.get(mod) || 0;
+    if (set.has('*') || (declCount > 0 && set.size >= declCount)) {
+      out[mod] = '*';
+    } else {
+      out[mod] = [...set].sort();
+    }
   }
   return out;
 }
@@ -955,6 +980,7 @@ class NodeView {
     let mask = TOPIC_BITS.sys;
     for (const b of this._activeBits.values()) mask |= b;
     for (const b of this._interests.values()) mask |= b;
+    if (this._hasPexDemand()) mask |= TOPIC_BITS.pex_meta;
     if (this._parked) mask = (mask & TOPIC_MASK_PARKED_PEER) | TOPIC_BITS.sys;
     if (this._subCap != null) mask = (mask & this._subCap) | TOPIC_BITS.sys;
     return mask & TOPIC_MASK_ALL;
@@ -1017,6 +1043,9 @@ class NodeView {
     clearTimeout(this._subTimer);
     this._subTimer = 0;
     if (!this.connected || this._subUnsupported) return null;
+    if (this._hasPexDemand() && !this._servicesCatalog && !this._servicesUnsupported) {
+      this.refreshServices({ resync: true });
+    }
     const mask = this.computeSubMask();
     const core = topicNamesFromMask(mask);
     const pex = this.computePexSubs();
@@ -1045,6 +1074,7 @@ class NodeView {
       if (this._interests.size || this._activeBits.size ||
           this._activeTopics.size || this._interestTopics.size ||
           this._subCap != null) {
+        if (this._hasPexDemand()) this.refreshServices({ resync: true });
         this._scheduleSub();
       }
     } else if (topic === '_close') {

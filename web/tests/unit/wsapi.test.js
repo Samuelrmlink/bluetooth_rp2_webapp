@@ -284,21 +284,21 @@ test('NodeView.park clamps peer mask to lightweight domains and unpark restores 
 
   // While parked (default), scan/gatt/log are excluded from peer_fwd mask
   assert.equal(view.parked, true);
-  assert.equal(view.computeSubMask(), (TOPIC_BITS.sys | TOPIC_BITS.profile) & TOPIC_MASK_PARKED_PEER);
+  assert.equal(view.computeSubMask(), (TOPIC_BITS.sys | TOPIC_BITS.profile | TOPIC_BITS.pex_meta) & TOPIC_MASK_PARKED_PEER);
 
   // Unparking restores scan/gatt/log and sends sys.sub with node first
   view.unpark();
   await new Promise((r) => setTimeout(r, 35));
   const sub1 = fake.sent.find((m) => m.op === 'sys.sub' && m.node === 'BoardB');
   assert.ok(sub1);
-  assert.equal(sub1.params.mask, TOPIC_BITS.sys | TOPIC_BITS.profile | TOPIC_BITS.scan | TOPIC_BITS.gatt | TOPIC_BITS.log);
+  assert.equal(sub1.params.mask, TOPIC_BITS.sys | TOPIC_BITS.profile | TOPIC_BITS.pex_meta | TOPIC_BITS.scan | TOPIC_BITS.gatt | TOPIC_BITS.log);
   fake.deliver({ node: 'BoardB', id: sub1.id, ok: true, result: { mask: sub1.params.mask } });
 
-  // Parking narrows upstream mask back down to sys | profile
+  // Parking narrows upstream mask back down to sys | profile | pex_meta
   view.park();
   await new Promise((r) => setTimeout(r, 35));
   const subs = fake.sent.filter((m) => m.op === 'sys.sub' && m.node === 'BoardB');
   assert.equal(subs.length, 2);
-  assert.equal(subs[1].params.mask, TOPIC_BITS.sys | TOPIC_BITS.profile);
+  assert.equal(subs[1].params.mask, TOPIC_BITS.sys | TOPIC_BITS.profile | TOPIC_BITS.pex_meta);
   api.close();
 });

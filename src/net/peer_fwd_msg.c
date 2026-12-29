@@ -161,3 +161,57 @@ int peer_msg_tag(const char *text, const char *name, long browser_id, int replac
     if (n < 0 || (size_t)n >= cap) return -1;
     return n;
 }
+
+int peer_msg_extract_pex(const char *params, char *out, size_t cap) {
+    if (!params || !out || cap < 3u) return 0;
+    const char *p = strstr(params, "\"pex\"");
+    if (!p) return 0;
+    p += 5;
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (*p != '{') return -1;
+    const char *start = p;
+    int depth = 0;
+    int in_str = 0;
+    while (*p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) { p += 2; continue; }
+            if (*p == '"') in_str = 0;
+        } else {
+            if (*p == '"') in_str = 1;
+            else if (*p == '{') depth++;
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) { p++; break; }
+            }
+        }
+        p++;
+    }
+    if (depth != 0) return -1;
+    size_t n = (size_t)(p - start);
+    if (n >= cap) return -1;
+    memcpy(out, start, n);
+    out[n] = '\0';
+    return 1;
+}
+
+int peer_msg_merge_pex(const char *const *objs, size_t count, char *out, size_t cap) {
+    if (!out || cap < 3u) return 0;
+    size_t pos = 0;
+    out[pos++] = '{';
+    int any = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *pj = objs ? objs[i] : NULL;
+        if (!pj) continue;
+        size_t len = strlen(pj);
+        if (len < 3u || pj[0] != '{' || pj[len - 1] != '}') continue;
+        size_t inner = len - 2u;
+        if (pos + (any ? 1u : 0u) + inner + 2u > cap) continue;
+        if (any) out[pos++] = ',';
+        memcpy(out + pos, pj + 1, inner);
+        pos += inner;
+        any = 1;
+    }
+    out[pos++] = '}';
+    out[pos] = '\0';
+    return any;
+}

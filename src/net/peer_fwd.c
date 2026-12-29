@@ -64,7 +64,7 @@ typedef struct {
     void        *ctx;
     uint16_t     mask;
     bool         allow_pex;
-    char         pex_json[64];
+    char         pex_json[256];
 } csub_t;
 
 typedef struct {
@@ -431,28 +431,38 @@ static int write_masked(slot_t *s, const char *line) {
     return 1;
 }
 
+static bool slot_merge_pex_json(const slot_t *s, char *out, size_t cap) {
+    if (!s || !out || cap < 3u) return false;
+    size_t pos = 0;
+    out[pos++] = '{';
+    bool any = false;
+    for (int i = 0; i < NCSUBS; i++) {
+        if (!s->csubs[i].used || !s->csubs[i].allow_pex) continue;
+        const char *pj = s->csubs[i].pex_json;
+        size_t len = strlen(pj);
+        if (len < 3u || pj[0] != '{' || pj[len - 1] != '}') continue;
+        size_t inner = len - 2u;
+        if (pos + (any ? 1u : 0u) + inner + 2u > cap) continue;
+        if (any) out[pos++] = ',';
+        memcpy(out + pos, pj + 1, inner);
+        pos += inner;
+        any = true;
+    }
+    out[pos++] = '}';
+    out[pos] = '\0';
+    return any;
+}
+
 static void slot_sync_upstream_sub(slot_t *s) {
     if (!s || !s->used || s->state != ST_UP) return;
     uint16_t want = slot_want_mask(s, NULL, NULL);
-    /* Find any remote PEX subscription object from local clients. */
-    const char *pex_obj = NULL;
-    for (int i = 0; i < NCSUBS; i++) {
-        if (s->csubs[i].used && s->csubs[i].allow_pex && s->csubs[i].pex_json[0]) {
-            pex_obj = s->csubs[i].pex_json;
-            break;
-        }
-    }
-    if (s->sent_sub && want == s->sent_mask && !pex_obj) return;
-    char cmd[320];
-    if (pex_obj) {
-        snprintf(cmd, sizeof cmd,
-                 "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":%s}}",
-                 (unsigned)want, pex_obj);
-    } else {
-        snprintf(cmd, sizeof cmd,
-                 "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":{}}}",
-                 (unsigned)want);
-    }
+    char pex_merged[384];
+    bool has_pex = slot_merge_pex_json(s, pex_merged, sizeof pex_merged);
+    if (s->sent_sub && want == s->sent_mask && !has_pex) return;
+    char cmd[512];
+    snprintf(cmd, sizeof cmd,
+             "{\"id\":0,\"op\":\"sys.sub\",\"params\":{\"mask\":%u,\"pex\":%s}}",
+             (unsigned)want, has_pex ? pex_merged : "{}");
     if (write_masked(s, cmd)) {
         s->sent_mask = want;
         s->sent_sub = true;
@@ -827,7 +837,7 @@ static void handle_peer_sub(const char *text, const char *name, long browser_id,
         return;
     }
     uint16_t next = ps.core_mask;
-    char pex_obj[192] = "";
+    char pex_obj[256] = "";
     bool has_pex_obj = extract_pex_obj(params, pex_obj, sizeof pex_obj);
     bool allow_pex = has_pex_obj ? (strcmp(pex_obj, "{}") != 0 && !is_unsub)
                                  : (cs ? cs->allow_pex : false);

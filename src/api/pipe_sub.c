@@ -144,6 +144,39 @@ int pipe_catalog_resolve_event(int slot, const char *topic, pipe_rate_t *rate_ou
     return id;
 }
 
+int pipe_catalog_resolve_emit(int self_slot, const char *topic,
+                              int *slot_out, pipe_rate_t *rate_out) {
+    if (slot_out) *slot_out = self_slot;
+    if (self_slot < 0 || self_slot >= (int)PIPE_PEX_SLOTS || !s_cat[self_slot].used ||
+        !topic || !topic[0]) {
+        if (rate_out) *rate_out = PIPE_RATE_MED;
+        return -1;
+    }
+    /* 1. Fast path: topic already registered on caller's own slot. */
+    pex_mod_cat_t *m = &s_cat[self_slot];
+    for (int i = 0; i < (int)PIPE_PEX_EV_MAX; i++) {
+        if (m->evs[i].used && strcmp(m->evs[i].topic, topic) == 0) {
+            if (rate_out) *rate_out = m->evs[i].rate;
+            return i;
+        }
+    }
+    /* 2. Cross-module callback path (e.g., driver calling coordinator vtable):
+     *    if another live PEX module declared this exact topic, attribute to it
+     *    instead of creating a shadow entry under `self_slot`. */
+    int owner_slot = -1;
+    int owner_ev = -1;
+    pipe_rate_t owner_rate = PIPE_RATE_MED;
+    if (pipe_catalog_find_topic(topic, strlen(topic), &owner_slot, &owner_ev, &owner_rate)) {
+        if (slot_out) *slot_out = owner_slot;
+        if (rate_out) *rate_out = owner_rate;
+        return owner_ev;
+    }
+    /* 3. Legacy fallback: auto-observe under caller's slot. */
+    int id = pipe_catalog_declare_event(self_slot, topic, PIPE_RATE_MED);
+    if (rate_out) *rate_out = PIPE_RATE_MED;
+    return id;
+}
+
 bool pipe_catalog_find_topic(const char *topic, size_t len,
                              int *slot_out, int *ev_id_out, pipe_rate_t *rate_out) {
     if (!topic || len == 0) return false;

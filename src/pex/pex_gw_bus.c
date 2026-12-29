@@ -126,7 +126,7 @@ int pex_bus_has_subs(const char *topic) {
     if (slot < 0) { return 0; }
     int ev_id = -1;
     if (topic && *topic) {
-        ev_id = pipe_catalog_resolve_event(slot, topic, NULL);
+        ev_id = pipe_catalog_resolve_emit(slot, topic, &slot, NULL);
     }
     return api_any_wants_pex(slot, ev_id) ? 1 : 0;
 }
@@ -138,7 +138,7 @@ int pex_bus_emit(const char *topic, const char *json) {
         int slot = mod_ensure_cat_slot(m);
         if (slot < 0) { return PEX_OK; }
         pipe_rate_t rate = PIPE_RATE_MED;
-        int ev_id = pipe_catalog_resolve_event(slot, topic, &rate);
+        int ev_id = pipe_catalog_resolve_emit(slot, topic, &slot, &rate);
         int drops = api_emit_pex_status(slot, ev_id, rate, topic, json && *json ? json : "null");
         return drops > 0 ? PEX_ENOSPC : PEX_OK;
     }

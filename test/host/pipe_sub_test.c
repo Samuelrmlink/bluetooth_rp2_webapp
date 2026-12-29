@@ -234,6 +234,47 @@ static void test_pipe_ref_and_json_helpers(void) {
           "pipe_json_extract_rid returns false when absent");
 }
 
+static void test_cross_module_emit_attribution_and_10_mod_capacity(void) {
+    pipe_catalog_reset();
+    int um_slot = pipe_catalog_register_mod("usb_meter");
+    int km_slot = pipe_catalog_register_mod("km003c");
+    CHECK(um_slot == 0 && km_slot == 1, "usb_meter=0, km003c=1");
+    int ev_readout = pipe_catalog_declare_event(um_slot, "usb_meter.readout", PIPE_RATE_HIGH);
+    int ev_adc     = pipe_catalog_declare_event(um_slot, "usb_meter.adc", PIPE_RATE_BURST);
+    CHECK(ev_readout == 0 && ev_adc == 1, "usb_meter declared readout=0 adc=1");
+
+    /* Simulate km003c invoking usb_meter's vtable callback (pex_self() == km003c)
+     * and emitting "usb_meter.adc": MUST attribute to usb_meter (slot 0), NOT km003c! */
+    int resolved_slot = -1;
+    pipe_rate_t resolved_rate = PIPE_RATE_STATE;
+    int resolved_ev = pipe_catalog_resolve_emit(km_slot, "usb_meter.adc",
+                                                &resolved_slot, &resolved_rate);
+    CHECK(resolved_slot == um_slot, "cross-module emit attributes to owning usb_meter slot");
+    CHECK(resolved_ev == ev_adc, "cross-module emit resolves to usb_meter.adc ev_id=1");
+    CHECK(resolved_rate == PIPE_RATE_BURST, "cross-module emit preserves declared burst rate");
+    CHECK(pipe_catalog_event_topic(km_slot, 0, NULL) == NULL,
+          "km003c slot NOT polluted with shadow usb_meter.adc event");
+
+    /* Client subscribed ONLY to usb_meter still passes firewall for the callback emit */
+    pipe_sub_t sub;
+    pipe_sub_reset(&sub);
+    CHECK(pipe_sub_apply_json(&sub, "{\"pex\":{\"usb_meter\":\"*\"}}", false),
+          "subscribe usb_meter:*");
+    CHECK(pipe_sub_allows_pex(&sub, resolved_slot, resolved_ev, resolved_rate, 100u),
+          "usb_meter subscriber receives km003c->usb_meter callback adc batch");
+
+    /* 10 concurrent PEX rules on one pipe: alphabetical tail ("usb_meter", "ws2812")
+     * MUST NOT be silently evicted! */
+    pipe_sub_reset(&sub);
+    const char *many =
+        "{\"pex\":{\"anker\":\"*\",\"anker_sim\":\"*\",\"km003c\":\"*\","
+        "\"mcumgr_ble\":\"*\",\"pebble_ui\":\"*\",\"pinecil\":\"*\","
+        "\"rl78_tool0\":\"*\",\"swd_rp2350\":\"*\",\"usb_meter\":\"*\",\"ws2812\":\"*\"}}";
+    CHECK(pipe_sub_apply_json(&sub, many, false), "10 PEX module rules applied");
+    CHECK(pipe_sub_allows_pex(&sub, um_slot, ev_readout, PIPE_RATE_HIGH, 200u),
+          "usb_meter is NOT evicted when 10 PEX rules are active on one pipe");
+}
+
 int main(void) {
     test_topic_mask_14bit();
     test_catalog_and_services_json();
@@ -241,6 +282,7 @@ int main(void) {
     test_reload_safe_rebind();
     test_min_interval_throttling_and_state_exemption();
     test_pipe_ref_and_json_helpers();
+    test_cross_module_emit_attribution_and_10_mod_capacity();
 
     printf("pipe_sub_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

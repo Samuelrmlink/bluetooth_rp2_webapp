@@ -756,3 +756,57 @@ test('esp_flasher listeners and GATT Events gatt_raw opt-in pass firewall only w
 
   api.close();
 });
+
+test('resolvePexSubs collapses full usb_meter match to compact "*" and NodeView enables pex_meta + refreshServices', async () => {
+  const { resolvePexSubs } = await import('../../js/wsapi.js');
+  const catalog = {
+    rev: 2,
+    pex: [{
+      slot: 0,
+      name: 'usb_meter',
+      events: [
+        { id: 0, topic: 'usb_meter.readout', rate: 'high' },
+        { id: 1, topic: 'usb_meter.adc', rate: 'burst' },
+        { id: 2, topic: 'usb_meter.pd', rate: 'burst' },
+        { id: 3, topic: 'usb_meter.roster', rate: 'state' },
+        { id: 4, topic: 'usb_meter.warn', rate: 'state' },
+      ],
+    }],
+  };
+  const pex = resolvePexSubs([
+    'usb_meter.readout', 'usb_meter.adc', 'usb_meter.pd', 'usb_meter.roster', 'usb_meter.warn',
+    'usb_meter.attached', 'usb_meter.detached', 'usb_meter.samples', 'usb_meter.log_chunk',
+    'usb_meter.pd_chunk', 'usb_meter.ctrl_result',
+  ], catalog);
+  assert.deepEqual(pex, { usb_meter: '*' });
+  assert.ok(JSON.stringify(pex).length <= 24, `expected compact pex JSON, got ${JSON.stringify(pex)}`);
+
+  const sim = new StrictFirewallSim();
+  const { api, open } = sim.createApi();
+  open();
+  const scope = api.scope('fruitjam');
+  let sawServices = false;
+  let sawSub = null;
+  const origCall = scope.call.bind(scope);
+  scope.call = async (op, params) => {
+    if (op === 'sys.services') {
+      sawServices = true;
+      return catalog;
+    }
+    if (op === 'sys.sub') {
+      sawSub = params;
+      return { ok: true, mask: params.mask };
+    }
+    return origCall(op, params);
+  };
+  scope.on('usb_meter.readout', () => {});
+  scope.on('usb_meter.adc', () => {});
+  scope.on('usb_meter.pd', () => {});
+  scope.on('usb_meter.roster', () => {});
+  scope.on('usb_meter.warn', () => {});
+  await tick(90);
+  assert.equal(sawServices, true, 'NodeView refreshed sys.services when PEX demand exists');
+  assert.ok(sawSub && (sawSub.mask & TOPIC_BITS.pex_meta), 'NodeView includes TOPIC_BITS.pex_meta');
+  assert.deepEqual(sawSub.pex, { usb_meter: '*' }, 'NodeView sends compact usb_meter:"*" over peer_fwd');
+  api.close();
+});

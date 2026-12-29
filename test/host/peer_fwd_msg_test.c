@@ -50,6 +50,35 @@ int main(void) {
            "event keeps its body");
     expect(peer_msg_forward("{\"node\":\"Ab\",\"id\":1}", 3, buf, 8) < 0, "short buffer fails");
 
+    /* Pipe Protocol v2 peer_fwd PEX extraction & multi-client merge regressions */
+    char pex_out[256];
+    const char *large_sub =
+        "{\"mask\":129,\"pex\":{\"usb_meter\":[\"usb_meter.adc\",\"usb_meter.attached\","
+        "\"usb_meter.ctrl_result\",\"usb_meter.detached\",\"usb_meter.log_chunk\","
+        "\"usb_meter.pd\",\"usb_meter.pd_chunk\",\"usb_meter.readout\","
+        "\"usb_meter.roster\",\"usb_meter.samples\",\"usb_meter.warn\"]}}";
+    expect(peer_msg_extract_pex(large_sub, pex_out, sizeof pex_out) == 1,
+           "229-byte usb_meter pex object extracts cleanly in 256B buffer");
+    expect(strstr(pex_out, "\"usb_meter.readout\"") != NULL,
+           "extracted pex object preserves usb_meter.readout without truncation");
+    expect(pex_out[strlen(pex_out) - 1] == '}', "extracted pex object closes cleanly");
+    expect(peer_msg_extract_pex(large_sub, pex_out, 64) == -1,
+           "undersized buffer rejects instead of truncating into malformed JSON");
+    expect(peer_msg_extract_pex("{\"mask\":1}", pex_out, sizeof pex_out) == 0,
+           "missing pex returns 0");
+
+    const char *clients[3] = { "{\"usb_meter\":\"*\"}", "{}", "{\"pebble_ui\":\"*\"}" };
+    char merged[384];
+    expect(peer_msg_merge_pex(clients, 3, merged, sizeof merged) == 1,
+           "multi-client pex merge returns 1");
+    expect(strcmp(merged, "{\"usb_meter\":\"*\",\"pebble_ui\":\"*\"}") == 0,
+           "multi-client pex merge combines both usb_meter and pebble_ui rules");
+
+    const char *empty_clients[2] = { "{}", NULL };
+    expect(peer_msg_merge_pex(empty_clients, 2, merged, sizeof merged) == 0 &&
+           strcmp(merged, "{}") == 0,
+           "empty pex merge writes {}");
+
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

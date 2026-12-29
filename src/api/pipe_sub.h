@@ -17,7 +17,7 @@
 #define PIPE_PEX_EV_MAX      8u  /* max distinct message types per PEX module */
 #define PIPE_PEX_MOD_NAME   20u
 #define PIPE_PEX_TOPIC_MAX  28u
-#define PIPE_SUB_MOD_MAX     6u  /* max reload-safe module rules held per pipe */
+#define PIPE_SUB_MOD_MAX    PIPE_PEX_SLOTS  /* match PIPE_PEX_SLOTS so alphabetical ordering never evicts active modules */
 
 typedef enum {
     PIPE_KIND_NONE   = 0,
@@ -105,6 +105,13 @@ int pipe_catalog_declare_event(int slot, const char *topic, pipe_rate_t rate);
 
 /* Look up event id (0..7) for a topic within a module slot, or auto-observe if space remains. */
 int pipe_catalog_resolve_event(int slot, const char *topic, pipe_rate_t *rate_out);
+
+/* Resolve an emitted topic for `self_slot`: prefers `self_slot` if it already
+ * owns `topic`, otherwise routes to whichever live catalog slot declared `topic`
+ * (preventing cross-module vtable callbacks from creating shadow events),
+ * falling back to auto-observing under `self_slot` only if undeclared everywhere. */
+int pipe_catalog_resolve_emit(int self_slot, const char *topic,
+                              int *slot_out, pipe_rate_t *rate_out);
 
 /* Find an already-known event (declared or observed) across all live modules (for JSON sniffing). */
 bool pipe_catalog_find_topic(const char *topic, size_t len,

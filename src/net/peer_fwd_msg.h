@@ -26,4 +26,13 @@ int peer_msg_forward(const char *text, unsigned peer_id, char *dst, size_t cap);
 int peer_msg_tag(const char *text, const char *name, long browser_id, int replace_id,
                  char *dst, size_t cap);
 
+/* Extract the raw `"pex":{...}` JSON object substring into `out`.
+ * Returns 1 if extracted, 0 if absent, -1 if malformed or truncated. */
+int peer_msg_extract_pex(const char *params, char *out, size_t cap);
+
+/* Merge `count` per-client `"pex":{...}` objects into a single valid JSON object
+ * `out` (omitting empty `{}` entries). Returns 1 if any non-empty rule merged,
+ * 0 if empty (`"{}"` written). */
+int peer_msg_merge_pex(const char *const *objs, size_t count, char *out, size_t cap);
+
 #endif
