@@ -133,21 +133,26 @@ export class Dropdown {
     this._closeBtn.className = 'modal-close sheet-close';
     this._closeBtn.setAttribute('aria-label', 'Close');
     this._closeBtn.textContent = '\u00d7';
-    let closeDown = false;
+    let closePtr = null;
     this._closeBtn.addEventListener('pointerdown', (e) => {
-      closeDown = true;
+      closePtr = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      try { this._closeBtn.setPointerCapture?.(e.pointerId); } catch {}
       e?.stopPropagation?.();
     });
-    this._closeBtn.addEventListener('pointerup', (e) => {
-      if (!closeDown) return;
-      closeDown = false;
-      if (e?.cancelable) e.preventDefault?.();
-      e?.stopPropagation?.();
-      this.close(false);
-    });
-    this._closeBtn.addEventListener('pointercancel', () => { closeDown = false; });
+    const endClose = (e) => {
+      if (!closePtr || (e.pointerId != null && closePtr.id != null && e.pointerId !== closePtr.id)) return;
+      const p = closePtr;
+      closePtr = null;
+      if (e.type === 'pointerup' && Math.hypot((e.clientX ?? p.x) - p.x, (e.clientY ?? p.y) - p.y) < 36) {
+        if (e?.cancelable) e.preventDefault?.();
+        e?.stopPropagation?.();
+        this.close(false);
+      }
+    };
+    window.addEventListener('pointerup', endClose, true);
+    window.addEventListener('pointercancel', endClose, true);
     this._closeBtn.addEventListener('click', (e) => {
-      closeDown = false;
+      closePtr = null;
       e?.stopPropagation?.();
       this.close(false);
     });
