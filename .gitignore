@@ -21,3 +21,5 @@ esp32c6_coproc/sdkconfig
 esp32c6_coproc/sdkconfig.old
 pex/modules/drivers/usb_meter/web/dist/
 *.pex
+pebble/build/
+pebble/.lock-waf*
