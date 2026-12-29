@@ -126,7 +126,19 @@ typedef struct {
     uint8_t          pd_q_cnt;
 } um_meter_t;
 
-/* ---- Client subscription lease ------------------------------------------- */
+/* ---- Client subscription leases (per-client table + aggregated effective view) ---- */
+#define UM_MAX_SUBS 8u
+
+typedef struct {
+    uint8_t  active;
+    char     client_id[16];
+    char     serial[32];       /* empty or "*" = all meters */
+    uint16_t max_sps;          /* 1..1000 (default 1000) */
+    uint16_t batch_hz;         /* 1..50 (default 20) */
+    uint8_t  want_pd;
+    uint32_t expires_ms;
+} um_sub_slot_t;
+
 typedef struct {
     uint8_t  active;
     char     serial[32];       /* empty or "*" = all meters */
@@ -295,6 +307,7 @@ static struct {
     um_driver_t     drivers[UM_MAX_DRIVERS];
     um_usb_handle_t handles[UM_MAX_HANDLES];
     um_meter_t      meters[METER_MAX_DEVICES];
+    um_sub_slot_t   subs[UM_MAX_SUBS];
     um_sub_t        sub;
     meter_logger_t  logger;
     um_qjob_t       qjob;
@@ -773,6 +786,40 @@ static um_meter_t *meter_by_serial(const char *serial) {
         if (s_um.meters[i].in_use) { only = &s_um.meters[i]; cnt++; }
     }
     return cnt == 1u ? only : NULL;
+}
+
+static void recompute_effective_sub(uint32_t now) {
+    um_sub_t eff;
+    memset(&eff, 0, sizeof(eff));
+    uint8_t first = 1u;
+    for (uint32_t i = 0; i < UM_MAX_SUBS; i++) {
+        um_sub_slot_t *sl = &s_um.subs[i];
+        if (!sl->active) { continue; }
+        if ((int32_t)(now - sl->expires_ms) >= 0) {
+            sl->active = 0u;
+            continue;
+        }
+        eff.active = 1u;
+        if (sl->max_sps > eff.max_sps) { eff.max_sps = sl->max_sps; }
+        if (sl->batch_hz > eff.batch_hz) { eff.batch_hz = sl->batch_hz; }
+        if (sl->want_pd) { eff.want_pd = 1u; }
+        if (first) {
+            cpy_str(eff.serial, sizeof(eff.serial), sl->serial);
+            eff.expires_ms = sl->expires_ms;
+            first = 0u;
+        } else {
+            if ((int32_t)(sl->expires_ms - eff.expires_ms) > 0) {
+                eff.expires_ms = sl->expires_ms;
+            }
+            if (eff.serial[0] && strcmp(eff.serial, "*") != 0) {
+                if (!sl->serial[0] || strcmp(sl->serial, "*") == 0 ||
+                    strcmp(eff.serial, sl->serial) != 0) {
+                    eff.serial[0] = '\0'; /* multiple meters requested -> broadcast all */
+                }
+            }
+        }
+    }
+    s_um.sub = eff;
 }
 
 static int sub_matches_meter(const um_meter_t *m) {
@@ -3056,9 +3103,9 @@ static int um_tick(void *arg) {
         if (pex_jw_finish(&w) > 0) { pex_bus_emit("usb_meter.warn", s_emit_buf); }
     }
 
-    /* 3. Subscription lease expiry */
-    if (s_um.sub.active && (int32_t)(now - s_um.sub.expires_ms) >= 0) {
-        s_um.sub.active = 0u;
+    /* 3. Subscription lease expiry (per-client) */
+    if (s_um.sub.active) {
+        recompute_effective_sub(now);
     }
 
     /* 4. Per-meter watchdog + live batch / readout / PD emit */
@@ -3273,15 +3320,20 @@ static int op_status(void *arg, const char *params, char *reply, size_t cap) {
 static int op_subscribe(void *arg, const char *params, char *reply, size_t cap) {
     (void)arg;
     char serial[32] = "";
+    char client_id[16] = "";
     int64_t max_sps = 1000, batch_hz = 15, ttl_ms = 30000;
     int want_pd = 1;
 
     if (params) {
         pex_json_str(params, "serial", serial, sizeof(serial));
+        pex_json_str(params, "client_id", client_id, sizeof(client_id));
         pex_json_int(params, "max_sps", &max_sps);
         pex_json_int(params, "batch_hz", &batch_hz);
         pex_json_int(params, "ttl_ms", &ttl_ms);
         pex_json_bool(params, "pd", &want_pd);
+    }
+    if (!client_id[0]) {
+        cpy_str(client_id, sizeof(client_id), "legacy");
     }
     if (max_sps < 1) { max_sps = 1; }
     if (max_sps > 1000) { max_sps = 1000; }
@@ -3290,17 +3342,43 @@ static int op_subscribe(void *arg, const char *params, char *reply, size_t cap) 
     if (ttl_ms < 0) { ttl_ms = 0; }
     if (ttl_ms > 300000) { ttl_ms = 300000; }
 
+    uint32_t now = pex_ms();
+    int match = -1, free_idx = -1, oldest_idx = 0;
+    for (uint32_t i = 0; i < UM_MAX_SUBS; i++) {
+        um_sub_slot_t *sl = &s_um.subs[i];
+        if (sl->active && (int32_t)(now - sl->expires_ms) >= 0) {
+            sl->active = 0u;
+        }
+        if (sl->active && strcmp(sl->client_id, client_id) == 0) {
+            match = (int)i;
+            break;
+        }
+        if (!sl->active && free_idx < 0) {
+            free_idx = (int)i;
+        }
+        if (sl->active && (int32_t)(sl->expires_ms - s_um.subs[oldest_idx].expires_ms) < 0) {
+            oldest_idx = (int)i;
+        }
+    }
+
     if (ttl_ms == 0) {
-        s_um.sub.active = 0u;
+        /* Deactivate ONLY this client's lease; other connected browsers stay active! */
+        if (match >= 0) {
+            s_um.subs[match].active = 0u;
+        }
     } else {
         (void)ensure_qbuf();
-        s_um.sub.active = 1u;
-        cpy_str(s_um.sub.serial, sizeof(s_um.sub.serial), serial);
-        s_um.sub.max_sps = (uint16_t)max_sps;
-        s_um.sub.batch_hz = (uint16_t)batch_hz;
-        s_um.sub.want_pd = want_pd ? 1u : 0u;
-        s_um.sub.expires_ms = pex_ms() + (uint32_t)ttl_ms;
+        int idx = (match >= 0) ? match : (free_idx >= 0 ? free_idx : oldest_idx);
+        um_sub_slot_t *sl = &s_um.subs[idx];
+        sl->active = 1u;
+        cpy_str(sl->client_id, sizeof(sl->client_id), client_id);
+        cpy_str(sl->serial, sizeof(sl->serial), serial);
+        sl->max_sps = (uint16_t)max_sps;
+        sl->batch_hz = (uint16_t)batch_hz;
+        sl->want_pd = want_pd ? 1u : 0u;
+        sl->expires_ms = now + (uint32_t)ttl_ms;
     }
+    recompute_effective_sub(now);
 
     pex_jw_t w;
     pex_jw_init(&w, reply, cap);

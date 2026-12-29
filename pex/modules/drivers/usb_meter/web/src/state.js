@@ -556,6 +556,8 @@ export class UsbMeterStore {
       }
     }
 
+    const subClientId = this.viewportLoader?.clientId || (this._subClientId ||= `c${Math.random().toString(36).slice(2, 10)}`);
+
     if (!want) {
       clearInterval(this._leaseRenewTimer);
       this._leaseRenewTimer = null;
@@ -563,7 +565,7 @@ export class UsbMeterStore {
         this._activeSub = null;
         this.ws.__umSubs?.delete(this);
         if (!this.ws.__umSubs?.size) {
-          this.ws.call('usb_meter.subscribe', { ttl_ms: 0 }).catch(() => {});
+          this.ws.call('usb_meter.subscribe', { client_id: subClientId, ttl_ms: 0 }).catch(() => {});
         }
       }
       return;
@@ -580,6 +582,7 @@ export class UsbMeterStore {
     if (changed) {
       this._activeSub = want;
       this.ws.call('usb_meter.subscribe', {
+        client_id: subClientId,
         serial: want.serial,
         max_sps: want.maxSps,
         batch_hz: want.batchHz,
@@ -592,6 +595,7 @@ export class UsbMeterStore {
       this._leaseRenewTimer = setInterval(() => {
         if (this._disposed || !this._activeSub || this._isPageHidden() || !this.ws?.connected) return;
         this.ws.call('usb_meter.subscribe', {
+          client_id: subClientId,
           serial: this._activeSub.serial,
           max_sps: this._activeSub.maxSps,
           batch_hz: this._activeSub.batchHz,
@@ -2506,7 +2510,8 @@ export class UsbMeterStore {
     if (this._activeSub && this.ws?.connected) {
       this.ws.__umSubs?.delete(this);
       if (!this.ws.__umSubs?.size) {
-        this.ws.call('usb_meter.subscribe', { ttl_ms: 0 }).catch(() => {});
+        const subClientId = this.viewportLoader?.clientId || this._subClientId || 'um';
+        this.ws.call('usb_meter.subscribe', { client_id: subClientId, ttl_ms: 0 }).catch(() => {});
       }
     }
     this._activeSub = null;

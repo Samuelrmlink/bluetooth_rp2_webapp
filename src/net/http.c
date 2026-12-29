@@ -67,6 +67,10 @@
 #define FILE_CHUNK 1460
 #define HTTP_POLL_INT 2
 #define HTTP_MAX_RETRIES 20
+/* Reclaim a WebSocket that has un-ACKed data stuck in its send buffer with
+ * zero ACKs for this many 1 Hz polls (~8 s). Idle WebSockets (empty send
+ * buffer) are unaffected and stay alive via TCP keepalive. */
+#define WS_STALL_POLL_LIMIT 8
 /* Cap concurrent active file/tar streams so parallel browser GETs cannot flood
  * lwIP's MEM_SIZE heap and starve WireGuard TX pbufs or WebSocket frames. */
 #define HTTP_MAX_ACTIVE_FILES 2
@@ -130,6 +134,7 @@ typedef struct {
     bool pending_gzip;
     bool pending_immutable;
     uint8_t retries;
+    uint8_t ws_stall_polls;
     bool is_ws;
     bool follow;
     /* One file/bulk frame per connection per main-loop turn. Cleared in
@@ -828,6 +833,7 @@ static int http_pump_file(http_conn_t *c, struct tcp_pcb *tpcb) {
         if (http_mem_low()) {
             if (tpcb->unacked != NULL) {
                 c->retries = 0;
+    c->ws_stall_polls = 0;
             }
             break;
         }
@@ -854,6 +860,7 @@ static int http_pump_file(http_conn_t *c, struct tcp_pcb *tpcb) {
         }
         c->file_left -= (size_t)n;
         c->retries = 0;
+    c->ws_stall_polls = 0;
     }
     tcp_output(tpcb);
     return c->file_left == 0 ? 1 : 0;
@@ -867,6 +874,7 @@ static int http_pump_tar(http_conn_t *c, struct tcp_pcb *tpcb) {
         if (http_mem_low()) {
             if (tpcb->unacked != NULL) {
                 c->retries = 0;
+    c->ws_stall_polls = 0;
             }
             break;
         }
@@ -893,6 +901,7 @@ static int http_pump_tar(http_conn_t *c, struct tcp_pcb *tpcb) {
         tar_buf_pos += k;
         c->tar_left -= k;
         c->retries = 0;
+    c->ws_stall_polls = 0;
     }
     tcp_output(tpcb);
     if (c->tar_left) {
@@ -947,6 +956,7 @@ static err_t http_tar_arm(http_conn_t *c, struct tcp_pcb *tpcb, uint64_t len, co
     c->sending_tar = true;
     c->tar_left = len;
     c->retries = 0;
+    c->ws_stall_polls = 0;
     tar_buf_len = tar_buf_pos = 0;
     return http_finish_file(c, tpcb, http_pump_tar(c, tpcb));
 }
@@ -1017,6 +1027,7 @@ static err_t http_start_remove(http_conn_t *c, struct tcp_pcb *tpcb, const char 
     }
     c->sending_remove = true;
     c->retries = 0;
+    c->ws_stall_polls = 0;
     return ERR_OK;
 }
 
@@ -1180,6 +1191,7 @@ static err_t http_start_file(http_conn_t *c, struct tcp_pcb *tpcb, const char *n
     c->file_h = h;
     c->file_left = send_len;
     c->retries = 0;
+    c->ws_stall_polls = 0;
     return http_finish_file(c, tpcb, http_pump_file(c, tpcb));
 }
 
@@ -1277,13 +1289,23 @@ static bool header_has_token_ci(const char *value, size_t len, const char *token
     return false;
 }
 
+static unsigned ws_active_count(void) {
+    unsigned n = 0;
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && conns[i].is_ws) {
+            n++;
+        }
+    }
+    return n;
+}
+
 /* ctx is always one of conns[]'s (permanently allocated) slots, never a
  * raw tcp_pcb* — see http_send_line/http_broadcast_line below for why:
  * a reply from core1 can arrive well after the WS connection it was for
  * has closed, so the target needs to still be safely dereferenceable
  * (and checkable for "is this still that same live connection") at that
  * later point. */
-static bool ws_reply_line_checked(const char *line, void *ctx) {
+static bool ws_send_frame_checked(const char *line, void *ctx, bool is_broadcast) {
     http_conn_t *c = (http_conn_t *)ctx;
     if (!c->pcb || !c->is_ws) {
         return true;
@@ -1296,6 +1318,18 @@ static bool ws_reply_line_checked(const char *line, void *ctx) {
     if (n == 0) {
         c->dropped++;   /* over WS_TX_MAX: counted, never silently discarded */
         return false;
+    }
+    if (is_broadcast) {
+        unsigned mem_avail = 0u, mem_used = 0u;
+#if LWIP_STATS && MEM_STATS
+        mem_avail = (unsigned)lwip_stats.mem.avail;
+        mem_used  = (unsigned)lwip_stats.mem.used;
+#endif
+        if (!ws_link_allow_broadcast(TCP_SND_BUF, tcp_sndbuf(c->pcb), (unsigned)n,
+                                     ws_active_count(), mem_avail, mem_used)) {
+            c->dropped++;
+            return false;
+        }
     }
     /* No tcp_output() here, deliberately. Pushing every line out as its own
      * segment meant a follower could have at most TCP_SND_QUEUELEN (16) lines
@@ -1313,6 +1347,10 @@ static bool ws_reply_line_checked(const char *line, void *ctx) {
         return false;
     }
     return true;
+}
+
+static bool ws_reply_line_checked(const char *line, void *ctx) {
+    return ws_send_frame_checked(line, ctx, false);
 }
 
 static void ws_reply_line(const char *line, void *ctx) {
@@ -1395,7 +1433,7 @@ int http_broadcast_line_masked_drops(uint16_t topic_bit, const char *line) {
     int drops = 0;
     for (int i = 0; i < HTTP_CONNS; i++) {
         if (conns[i].pcb && conns[i].is_ws && (conns[i].sub_mask & topic_bit) != 0) {
-            if (!ws_reply_line_checked(line, &conns[i])) {
+            if (!ws_send_frame_checked(line, &conns[i], true)) {
                 drops++;
             }
         }
@@ -1412,7 +1450,7 @@ void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *u
     for (int i = 0; i < HTTP_CONNS; i++) {
         if (conns[i].pcb && conns[i].is_ws &&
             filter(&conns[i], conns[i].epoch, conns[i].sub_mask, user)) {
-            ws_reply_line(line, &conns[i]);
+            (void)ws_send_frame_checked(line, &conns[i], true);
         }
     }
 }
@@ -1786,6 +1824,7 @@ static err_t sd_hold_conn(http_conn_t *c, int x, enum sd_op op) {
     c->sd_x = (uint8_t)x;
     c->sd_op = (uint8_t)op;
     c->retries = 0;
+    c->ws_stall_polls = 0;
     return ERR_OK;      /* held: http_sd_pump answers */
 }
 
@@ -1806,6 +1845,7 @@ static int sd_park_get(http_conn_t *c, const char *method, const char *path) {
     }
     c->sd_wait = true;
     c->retries = 0;
+    c->ws_stall_polls = 0;
     return ERR_OK;
 }
 
@@ -2064,7 +2104,8 @@ static void sd_service(http_conn_t *c) {
     struct tcp_pcb *tpcb = c->pcb;
     int x = c->sd_x;
     enum sd_xstate st = sd_xfer_state(x);
-    c->retries = 0; /* the worker is on it; lwIP notices a vanished client */
+    c->retries = 0;
+    c->ws_stall_polls = 0; /* the worker is on it; lwIP notices a vanished client */
     if (c->sd_op == SD_OP_PUT && st == SDX_STREAM) {
         sd_feed(c);
         if (!c->sd_hold && c->sd_put_got >= c->content_len && !c->sd_in_ended) {
@@ -2188,6 +2229,7 @@ static void sd_kick_waiters(void) {
         }
         c->sd_wait = false;
         c->retries = 0;
+    c->ws_stall_polls = 0;
         struct tcp_pcb *tpcb = c->pcb;
         err_t e = dispatch(tpcb, c, c->method, c->path, "", 0);
         if (e == ERR_ABRT) {
@@ -2321,6 +2363,7 @@ static void pex_stream_service(http_conn_t *c) {
     int eof = (!c->pex_hold && c->pex_got >= c->content_len) ? 1 : 0;
     if (c->pex_hold || eof) {
         c->retries = 0;
+    c->ws_stall_polls = 0;
     }
     int r = pex_gw_stream_poll(c->pex_stream_h, eof, json_buf, sizeof(json_buf));
     if (r == PEX_EPENDING) {
@@ -2607,6 +2650,7 @@ static err_t http_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
         http_kick_pending_except(tpcb);
         return ERR_OK;
     }
+    c->ws_stall_polls = 0;
     if (c->closing) {
         http_try_close(c, tpcb);
         http_kick_pending_except(tpcb);
@@ -2614,6 +2658,7 @@ static err_t http_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
     }
     if (c->sending_file) {
         c->retries = 0;
+    c->ws_stall_polls = 0;
         err_t rc = http_finish_file(c, tpcb, http_pump_file(c, tpcb));
         if (rc == ERR_OK) {
             http_kick_pending_except(tpcb);
@@ -2622,6 +2667,7 @@ static err_t http_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
     }
     if (c->sending_tar) {
         c->retries = 0;
+    c->ws_stall_polls = 0;
         err_t rc = http_finish_file(c, tpcb, http_pump_tar(c, tpcb));
         if (rc == ERR_OK) {
             http_kick_pending_except(tpcb);
@@ -2642,9 +2688,25 @@ static err_t http_poll(void *arg, struct tcp_pcb *tpcb) {
         return ERR_OK;
     }
     if (c->is_ws) {
-        /* No retry budget: a WebSocket may be legitimately silent for minutes.
-         * TCP keepalive (armed at upgrade) is what reclaims a peer that has
-         * actually gone away. */
+        /* Idle WebSockets (empty send buffer) may be legitimately silent for
+         * minutes and are reclaimed by TCP keepalive. However, if a peer was
+         * force-closed / vanished while un-ACKed telemetry sits in snd_buf,
+         * TCP retransmission backoff would otherwise pin lwIP MEM_SIZE pbufs
+         * for minutes — abort it after WS_STALL_POLL_LIMIT (~8 s) with zero ACKs. */
+        if (tcp_sndbuf(tpcb) >= TCP_SND_BUF) {
+            c->ws_stall_polls = 0;
+            return ERR_OK;
+        }
+        if (c->ws_stall_polls < 255) {
+            c->ws_stall_polls++;
+        }
+        if (c->ws_stall_polls >= WS_STALL_POLL_LIMIT) {
+            conn_cleanup(c);
+            conn_reset(c);
+            tcp_abort(tpcb);
+            http_kick_pending();
+            return ERR_ABRT;
+        }
         return ERR_OK;
     }
     /* A batch delete, queued card GET, or parked file waiting behind active
@@ -2657,6 +2719,7 @@ static err_t http_poll(void *arg, struct tcp_pcb *tpcb) {
 #endif
        ) {
         c->retries = 0;
+    c->ws_stall_polls = 0;
     }
     if (c->retries < 255) {
         c->retries++;
@@ -2751,6 +2814,7 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
         return http_reply(tpcb, 409, "application/json", "{\"ok\":false,\"error\":\"busy\"}");
     }
     c->retries = 0;
+    c->ws_stall_polls = 0;
 
     if (c->is_ws) {
         bool closed = false;

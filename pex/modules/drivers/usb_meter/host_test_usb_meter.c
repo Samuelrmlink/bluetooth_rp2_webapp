@@ -1620,6 +1620,62 @@ static void test_dynamic_pex_ui_and_adv_hub(void) {
     mock_ui_reset();
 }
 
+static void test_multi_client_subscribe_isolation(void) {
+    m_now_ms = 1000u;
+    mock_sd_reset();
+    mock_lfs_reset();
+    mock_ui_reset();
+    pex_main(NULL, PEX_APP_RUN, NULL);
+
+    char rep[256];
+    /* Two devices subscribe with distinct client_ids (e.g. Fold + iPhone) */
+    int r1 = op_subscribe(NULL,
+                          "{\"client_id\":\"fold_1\",\"serial\":\"KM003C_1\",\"max_sps\":50,\"batch_hz\":15,\"pd\":true,\"ttl_ms\":30000}",
+                          rep, sizeof(rep));
+    CHECK(r1 > 0 && strstr(rep, "\"subscribed\":true") != NULL, "fold client subscribed");
+
+    int r2 = op_subscribe(NULL,
+                          "{\"client_id\":\"iphone_2\",\"serial\":\"KM003C_1\",\"max_sps\":10,\"batch_hz\":10,\"pd\":false,\"ttl_ms\":30000}",
+                          rep, sizeof(rep));
+    CHECK(r2 > 0 && strstr(rep, "\"subscribed\":true") != NULL, "iphone client subscribed alongside fold");
+    CHECK(s_um.sub.active == 1u && s_um.sub.max_sps == 50u && s_um.sub.want_pd == 1u,
+          "effective subscription takes max_sps and OR(pd) across active clients");
+
+    /* iPhone/Android switches tab or closes -> sends ttl_ms: 0 for iphone_2 ONLY */
+    int r3 = op_subscribe(NULL,
+                          "{\"client_id\":\"iphone_2\",\"ttl_ms\":0}",
+                          rep, sizeof(rep));
+    CHECK(r3 > 0 && strstr(rep, "\"subscribed\":true") != NULL,
+          "unsubscribing iphone_2 MUST keep fold_1 streaming without interruption");
+    CHECK(s_um.sub.active == 1u && s_um.sub.max_sps == 50u && s_um.sub.want_pd == 1u,
+          "fold_1 rate and PD preference remain intact after iphone_2 unsubscribes");
+
+    /* Legacy client without client_id sending ttl_ms: 0 must NOT cancel fold_1 either */
+    int r4 = op_subscribe(NULL, "{\"ttl_ms\":0}", rep, sizeof(rep));
+    CHECK(r4 > 0 && strstr(rep, "\"subscribed\":true") != NULL && s_um.sub.active == 1u,
+          "legacy unsubscribe without client_id does not disturb named clients");
+
+    /* Unsubscribing the last active client (fold_1) cleanly stops emits */
+    int r5 = op_subscribe(NULL,
+                          "{\"client_id\":\"fold_1\",\"ttl_ms\":0}",
+                          rep, sizeof(rep));
+    CHECK(r5 > 0 && strstr(rep, "\"subscribed\":false") != NULL && s_um.sub.active == 0u,
+          "unsubscribing last client sets effective subscribed=false");
+
+    /* Individual TTL expiry keeps non-expired client active */
+    m_now_ms = 1000u;
+    op_subscribe(NULL, "{\"client_id\":\"short_c\",\"ttl_ms\":5000}", rep, sizeof(rep));
+    op_subscribe(NULL, "{\"client_id\":\"long_c\",\"ttl_ms\":20000}", rep, sizeof(rep));
+    m_now_ms = 7000u; /* short_c expired, long_c still valid */
+    recompute_effective_sub(m_now_ms);
+    CHECK(s_um.sub.active == 1u, "expiring one client keeps other active client subscribed");
+    m_now_ms = 22000u; /* both expired */
+    recompute_effective_sub(m_now_ms);
+    CHECK(s_um.sub.active == 0u, "all clients expired stops effective subscription");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+}
+
 int main(void) {
     test_auto_log_auto_starts_and_respects_manual_stop();
     test_default_sps_persist_and_roster_dirty_and_on_alias();
@@ -1630,6 +1686,7 @@ int main(void) {
     test_1000sps_concurrent_query_zero_drop();
     test_desc_order_psram_raw_and_fmt4_fold_stride();
     test_dynamic_pex_ui_and_adv_hub();
+    test_multi_client_subscribe_isolation();
     printf("usb_meter host tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
