@@ -134,8 +134,15 @@ export class MenuBar {
     b.setAttribute('aria-haspopup', 'menu');
     b.title = m.title || m.label;
     b.textContent = m.label;
-    b.addEventListener('click', () => this.openMenu(m.id));
-    b.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse' && this._openId && this._openId !== m.id && this.isOpen()) this.openMenu(m.id); });
+    b.addEventListener('click', () => {
+      if (this._hoverId === m.id && performance.now() - (this._hoverAt || 0) < 350 && this.isOpen()) { this._hoverId = null; return; }
+      this.openMenu(m.id);
+    });
+    b.addEventListener('pointerenter', (e) => {
+      if (e.pointerType === 'mouse' && this._openId && this._openId !== m.id && this.isOpen()) {
+        this._hoverId = m.id; this._hoverAt = performance.now(); this.openMenu(m.id);
+      }
+    });
     return b;
   }
 
