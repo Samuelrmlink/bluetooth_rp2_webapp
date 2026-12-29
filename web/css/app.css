@@ -630,7 +630,20 @@ table.grid th.drop-after { box-shadow: inset -3px 0 0 var(--green); }
 table.grid.is-dragging-col { cursor: grabbing; user-select: none; }
 table.grid.grid-resizable th,
 table.grid.grid-resizable td { overflow: hidden; text-overflow: ellipsis; }
-table.grid.grid-resizable th { padding: 0; }
+table.grid.grid-resizable thead,
+table.grid.grid-resizable th {
+  padding: 0;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.btgw-bar,
+.btgw-bar .ed-m,
+.tile-head {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
 table.grid .col-drag {
   display: block;
   padding: 3px 8px;
@@ -638,6 +651,7 @@ table.grid .col-drag {
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
 }
 table.grid .col-sort {
   display: flex;
@@ -654,6 +668,7 @@ table.grid .col-sort {
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
 }
 .cd-list { display: flex; flex-direction: column; gap: 3px; }
 .cd-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
@@ -676,6 +691,9 @@ table.grid .col-resize {
   width: 7px;
   cursor: col-resize;
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
   z-index: 2;
 }
 table.grid .col-resize::after {
@@ -689,10 +707,10 @@ table.grid .col-resize::after {
 }
 table.grid .col-resize:hover::after,
 table.grid.is-resizing .col-resize::after { background: var(--green); }
-table.grid.is-resizing { cursor: col-resize; user-select: none; }
+table.grid.is-resizing { cursor: col-resize; -webkit-user-select: none; user-select: none; }
 @media (pointer: coarse) {
-  table.grid .col-resize { width: 14px; }
-  table.grid .col-resize::after { right: 5px; width: 2px; }
+  table.grid .col-resize { width: 18px; }
+  table.grid .col-resize::after { right: 6px; width: 2px; }
 }
 
 /* The row's action, visibly a button; green once connected. */

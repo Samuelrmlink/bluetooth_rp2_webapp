@@ -467,7 +467,12 @@ test('Dropdown & Popover: mobile sheet mode matches Settings modal, and swiping/
     dom.window._emit('scroll', { target: dom.document.createElement('div') }, true);
     assert.equal(dd.isOpen, true);
 
-    // Swiping on backdrop does NOT close; clean tap on backdrop DOES close
+    // Trailing synthetic click on backdrop right after quick tap on trigger MUST NOT close!
+    dd._backdrop.dispatchEvent({ type: 'click', target: dd._backdrop });
+    assert.equal(dd.isOpen, true, 'trailing synthetic click on backdrop must not close freshly opened sheet');
+
+    // Swiping on backdrop does NOT close; clean tap on backdrop (after 250ms open guard) DOES close
+    dd._openedAt = 0;
     dd._backdrop.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientX: 20, clientY: 20, target: dd._backdrop });
     dom.window._emit('pointermove', { pointerId: 2, clientX: 20, clientY: 60 }, true);
     dom.window._emit('pointerup', { type: 'pointerup', pointerId: 2, clientX: 20, clientY: 60 }, true);

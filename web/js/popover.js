@@ -110,11 +110,13 @@ export class Popover {
       }
     }, true);
 
-    // Backdrop dismissal in mobile sheet mode: only a clean tap (< TAP_SLOP_PX)
-    // dismisses; swiping across the backdrop does not close the menu.
+    // Backdrop dismissal in mobile sheet mode: ONLY a clean tap whose pointerdown
+    // actually started on the backdrop (after the sheet opened) dismisses it.
+    // Never dismiss on a trailing synthetic click from the menu button that just opened us!
     let bdPtr = null;
     this._backdrop.addEventListener('pointerdown', (e) => {
       if (e.target !== this._backdrop) return;
+      if (performance.now() - this._openedAt < 250) return;
       bdPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
     });
     window.addEventListener('pointermove', (e) => {
@@ -125,13 +127,13 @@ export class Popover {
       if (!bdPtr || e.pointerId !== bdPtr.id) return;
       const p = bdPtr;
       bdPtr = null;
-      if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) this.close();
+      if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) {
+        if (e.cancelable) e.preventDefault();
+        this.close();
+      }
     };
     window.addEventListener('pointerup', endBd, true);
     window.addEventListener('pointercancel', endBd, true);
-    this._backdrop.addEventListener('click', (e) => {
-      if (e.target === this._backdrop && !bdPtr && this.isOpen && this._sheetMode) this.close();
-    });
 
     // Desktop outside dismissal: capture phase so charts/tiles cannot swallow it.
     // Mobile sheet mode uses the dimmed backdrop above instead.
