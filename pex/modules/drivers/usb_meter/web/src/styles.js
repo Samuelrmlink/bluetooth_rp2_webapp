@@ -111,12 +111,12 @@ const SCOPED_CSS = `
 .um-km-peak { stroke: #fff; stroke-width: 1; stroke-opacity: 0.9; }
 .um-km-rule { stroke: #fff; stroke-opacity: 0.25; stroke-width: 0.5; }
 
-/* KM003C TFT SVG — matched to KM003C v2.0.7 RGB565 LVGL dashboard */
+/* KM003C TFT SVG — matched to KM003C v2.0.7 LVGL dashboard with ST7789 panel gamma */
 .um-km3 text { font-family: "Segoe UI", "Liberation Sans", "Helvetica Neue", Arial, system-ui, sans-serif; font-variant-numeric: tabular-nums; fill: #fff; }
-.um-km3-vbus { fill: #39be94; }
-.um-km3-ibus { fill: #f68194; }
-.um-km3-pwr  { fill: #29a1ff; }
-.um-km3-fill { fill: #838183; fill-opacity: 0.2; }
+.um-km3-vbus { fill: #16946b; }
+.um-km3-ibus { fill: #d93b58; }
+.um-km3-pwr  { fill: #1472e6; }
+.um-km3-fill { fill: #000; fill-opacity: 0.24; }
 .um-km3-glyph { fill: #fff; fill-rule: evenodd; }
 .um-km3-label { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.5px; font-weight: 600; fill: #fff; letter-spacing: 0.02em; }
 .um-km3-energy { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 8.5px; text-anchor: end; fill: #fff; fill-opacity: 0.88; }
