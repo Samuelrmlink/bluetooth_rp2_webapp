@@ -53,7 +53,24 @@ export class Popover {
     this._closeBtn.className = 'modal-close sheet-close';
     this._closeBtn.setAttribute('aria-label', 'Close');
     this._closeBtn.textContent = '\u00d7';
-    this._closeBtn.addEventListener('click', () => this.close());
+    let closeDown = false;
+    this._closeBtn.addEventListener('pointerdown', (e) => {
+      closeDown = true;
+      e?.stopPropagation?.();
+    });
+    this._closeBtn.addEventListener('pointerup', (e) => {
+      if (!closeDown) return;
+      closeDown = false;
+      if (e?.cancelable) e.preventDefault?.();
+      e?.stopPropagation?.();
+      this.close();
+    });
+    this._closeBtn.addEventListener('pointercancel', () => { closeDown = false; });
+    this._closeBtn.addEventListener('click', (e) => {
+      closeDown = false;
+      e?.stopPropagation?.();
+      this.close();
+    });
     this._header.append(this._titleEl, this._closeBtn);
     this._chrome.append(this._grab, this._header);
 
@@ -77,9 +94,10 @@ export class Popover {
     });
 
     // Guard against swipes/scrolls inside an open menu accidentally firing a
-    // trailing click on a menu button and closing it.
+    // trailing click on a menu button and closing it. Never block .sheet-close.
     let innerPtr = null;
     this._el.addEventListener('pointerdown', (e) => {
+      if (e.target?.closest?.('.sheet-close')) return;
       innerPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
       this._swipedInside = false;
     }, true);
@@ -102,6 +120,7 @@ export class Popover {
     window.addEventListener('pointerup', clearInner, true);
     window.addEventListener('pointercancel', clearInner, true);
     this._el.addEventListener('click', (e) => {
+      if (e.target?.closest?.('.sheet-close')) return;
       if (this._swipedInside) {
         this._swipedInside = false;
         e.preventDefault();

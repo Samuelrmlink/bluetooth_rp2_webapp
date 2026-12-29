@@ -1761,8 +1761,13 @@ input.switch:focus-visible {
 
 .sheet-close {
   flex: 0 0 auto;
-  min-width: 28px;
-  min-height: 28px;
+  min-width: 36px;
+  min-height: 36px;
+  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
 }
 
 .popover-body {

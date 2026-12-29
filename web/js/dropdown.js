@@ -133,7 +133,24 @@ export class Dropdown {
     this._closeBtn.className = 'modal-close sheet-close';
     this._closeBtn.setAttribute('aria-label', 'Close');
     this._closeBtn.textContent = '\u00d7';
-    this._closeBtn.addEventListener('click', () => this.close(false));
+    let closeDown = false;
+    this._closeBtn.addEventListener('pointerdown', (e) => {
+      closeDown = true;
+      e?.stopPropagation?.();
+    });
+    this._closeBtn.addEventListener('pointerup', (e) => {
+      if (!closeDown) return;
+      closeDown = false;
+      if (e?.cancelable) e.preventDefault?.();
+      e?.stopPropagation?.();
+      this.close(false);
+    });
+    this._closeBtn.addEventListener('pointercancel', () => { closeDown = false; });
+    this._closeBtn.addEventListener('click', (e) => {
+      closeDown = false;
+      e?.stopPropagation?.();
+      this.close(false);
+    });
     this._header.append(this._titleEl, this._closeBtn);
     this._chrome.append(this._grab, this._header);
 
@@ -170,9 +187,10 @@ export class Dropdown {
     document.body.appendChild(this._el);
 
     // Guard against swiping/scrolling inside an open dropdown accidentally
-    // triggering a click on a row or closing the menu.
+    // triggering a click on a row or closing the menu. Never block .sheet-close.
     let innerPtr = null;
     this._el.addEventListener('pointerdown', (e) => {
+      if (e.target?.closest?.('.sheet-close')) return;
       innerPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
       this._swipedInside = false;
     }, true);
