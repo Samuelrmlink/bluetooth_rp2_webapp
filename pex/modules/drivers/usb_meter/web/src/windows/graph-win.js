@@ -539,15 +539,6 @@ export class UsbMeterGraphWindow {
       checked: !!this._powerEnabled,
       keepOpen: true,
     });
-    if (this.chart?.supportsComputedEnergy()) {
-      items.push({
-        act: `ch:${ENERGY_CHANNEL_ID}`,
-        label: 'Total Computed Energy (Wh)',
-        check: true,
-        checked: !!this._energyEnabled,
-        keepOpen: true,
-      });
-    }
     this.menuBar?.setSubmenuItems('view', 'channels', items);
   }
 

@@ -142,3 +142,62 @@ test('phone-resume: old (>8s) genuinely empty gap settles to nodata even while r
   assert.equal(bands.some((b) => b.kind === NODATA), true, 'old empty gap settles cleanly to nodata');
   meterStore.dispose();
 });
+
+test('phone-resume: lagged t100ms near-live tail falls back to raw RAM ring immediately (no stuck loading band)', async () => {
+  const budget = new HistBudget(4 * 1024 * 1024);
+  const store = new HistStore(budget, 'dev1');
+  const ring = new SampleRing(CH, 1024);
+
+  const pts = [];
+  for (let s = 100; s <= 110; s++) pts.push({ tUs: s * 1e6, v: [19.9, 2.9] });
+  for (let s = 200; s <= 202; s++) pts.push({ tUs: s * 1e6, v: [19.9, 2.9] });
+  ring.mergeSortedBatch(pts);
+
+  const source = {
+    id: 'meter:1',
+    kind: 'meter',
+    devId: 1,
+    desc: { serial: 'S1', sps: 10, channels: CH, logTStartUs: 100e6, logTEndUs: 202e6, recState: 'recording', tiersMask: TIER_BIT.raw | TIER_BIT.t100ms },
+    ring,
+    ringHoles: [[192e6, 200e6]], // 8s gap right inside t100ms SD flush lag window!
+    hist: store,
+    lastLiveUs: 202e6,
+    captureT0Us: 100e6,
+  };
+
+  const tiersQueried = [];
+  const vl = new ViewportLoader({
+    fetchPage: async (_src, params) => {
+      tiersQueried.push(params.tier);
+      if (params.tier === 't100ms') {
+        // SD t100ms hasn't flushed 192..200s yet
+        return { ok: true, tier: 't100ms', done: true, samples: [] };
+      }
+      // Board RAM raw ring has 192..200s immediately!
+      const samples = [];
+      for (let s = 192; s <= 200; s++) samples.push({ tUs: s * 1e6, v: [19.9, 2.9] });
+      return { ok: true, tier: 'raw', source: 'ram', done: true, samples };
+    },
+  });
+
+  const res = await vl.request({
+    source, a: 100e6, b: 202e6, plotPx: 400,
+    policy: { transport: 'ws', debounceMs: 0, maxPages: 1, targetPts: 200 },
+    allowedTiersMask: TIER_BIT.raw | TIER_BIT.t100ms,
+    immediate: true,
+  });
+  assert.ok(tiersQueried.includes('t100ms'), 'queried t100ms first');
+  assert.ok(tiersQueried.includes('raw'), 'fell back to raw RAM ring for unflushed near-live gap');
+  assert.ok(res.fetched >= 8, `loaded raw RAM fallback points: ${res.fetched}`);
+
+  const bands = coverageBands({
+    a: 100e6, b: 202e6, t0Us: 100e6, tEndUs: 202e6,
+    ringStart: ring.timeAt(0),
+    ringHoles: source.ringHoles,
+    chunks: store.query('t100ms', 100e6, 202e6),
+    fallbackChunks: store.query('raw', 100e6, 202e6),
+    absent: store.absent.get('t100ms') || [],
+    logged: true,
+  });
+  assert.equal(bands.some((b) => b.kind === LOADING), false, `RAM fallback clears loading band immediately: ${JSON.stringify(bands)}`);
+});
