@@ -1,4 +1,4 @@
-// web/js/libs/tsgraph/src/shell.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/shell.js
 import { acquireTsGraphStyle, releaseTsGraphStyle } from "./tsgraph-lite.js";
 import { LockStepChartGroup } from "./tsgraph-lite.js";
 import {

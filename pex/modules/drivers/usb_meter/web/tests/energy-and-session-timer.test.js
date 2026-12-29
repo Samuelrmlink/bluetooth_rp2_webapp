@@ -298,6 +298,102 @@ test('buildSeries: Wh series across live ring (direct & bucketed), historical SD
   for (let i = 1; i < eyStitch.length; i++) {
     assert.ok(eyStitch[i] > eyStitch[i - 1], 'strictly smooth & monotonic without batch stair-steps');
   }
+
+  // 3. Time-invariance regression: Wh at any fixed historical timestamp MUST NOT drift/increase
+  //    as new live samples arrive, as readout anchorEnergyNwh increases, or across gaps!
+  const invRing = new AdcRing(512);
+  // Pre-gap segment: t = 0..20s at 20V * 3A = 60W (+1/60 Wh per sec, starting at 6.000 Wh)
+  for (let s = 0; s <= 20; s++) {
+    invRing.push({
+      tUs: t0 + s * 1_000_000,
+      seq: s,
+      vbusUv: 20_000_000,
+      iUa: 3_000_000,
+      energyNwh: Math.round((6.0 + (s * 60) / 3600) * 1e9),
+    });
+  }
+  const snapAt = (res, targetSec) => {
+    const idx = res.xs.findIndex((x) => Math.abs(x - targetSec) < 0.05);
+    assert.ok(idx >= 0, `timestamp ${targetSec}s present`);
+    return res.ysMap.get(CH_IDX_ENERGY)[idx];
+  };
+  const beforeRes = buildSeries({
+    a: t0, b: t0 + 120 * 1_000_000, t0Us: t0, plotPx: 4000,
+    channels: [0, 1, CH_IDX_ENERGY], ring: invRing, chunks: [],
+    anchorEnergyNwh: Math.round(6.35 * 1e9),
+  });
+  const whAt10Before = snapAt(beforeRes, 10);
+
+  // Now simulate a 50s gap (t=20..70s) + live samples resuming at t=70..100s + higher live readout anchor
+  for (let s = 70; s <= 100; s++) {
+    invRing.push({
+      tUs: t0 + s * 1_000_000,
+      seq: s,
+      vbusUv: 20_000_000,
+      iUa: 3_000_000,
+      energyNwh: Math.round((6.0 + (s * 60) / 3600) * 1e9),
+    });
+  }
+  const afterRes = buildSeries({
+    a: t0, b: t0 + 120 * 1_000_000, t0Us: t0, plotPx: 4000,
+    channels: [0, 1, CH_IDX_ENERGY], ring: invRing, chunks: [],
+    anchorEnergyNwh: Math.round(9.99 * 1e9), // wildly higher live readout anchor!
+  });
+  const whAt10After = snapAt(afterRes, 10);
+  const whAt80After = snapAt(afterRes, 80);
+  assert.ok(Math.abs(whAt10After - whAt10Before) < 1e-9,
+    `Wh at fixed t=10s must NEVER drift: before=${whAt10Before}, after=${whAt10After}`);
+  assert.ok(Math.abs(whAt80After - (6.0 + (80 * 60) / 3600)) < 1e-6,
+    `post-gap Wh at t=80s reflects real meter Wh across gap: got ${whAt80After}`);
+
+  // Also verify bucketed mode (high-density ring > 1.5 * plotPx) has zero historical Wh drift
+  const denseRing = new AdcRing(2048);
+  for (let i = 0; i <= 400; i++) {
+    const s = i * 0.1;
+    denseRing.push({
+      tUs: t0 + Math.round(s * 1_000_000),
+      seq: i,
+      vbusUv: 20_000_000,
+      iUa: 3_000_000,
+      energyNwh: Math.round((6.0 + (s * 60) / 3600) * 1e9),
+    });
+  }
+  const bBefore = buildSeries({
+    a: t0, b: t0 + 120 * 1_000_000, t0Us: t0, plotPx: 120,
+    channels: [0, 1, CH_IDX_ENERGY], ring: denseRing, chunks: [],
+    anchorEnergyNwh: Math.round(6.7 * 1e9),
+  });
+  assert.equal(bBefore.bucketed, true);
+  const bSnap = (res, sec) => {
+    let best = -1;
+    let bestD = Infinity;
+    for (let k = 0; k < res.xs.length; k++) {
+      const d = Math.abs(res.xs[k] - sec);
+      if (d < bestD) { bestD = d; best = k; }
+    }
+    return res.ysMap.get(CH_IDX_ENERGY)[best];
+  };
+  const bWh10Before = bSnap(bBefore, 10);
+  // Add a 30s gap + 300 more live samples + wildly larger readout anchor
+  for (let i = 700; i <= 1000; i++) {
+    const s = i * 0.1;
+    denseRing.push({
+      tUs: t0 + Math.round(s * 1_000_000),
+      seq: i,
+      vbusUv: 20_000_000,
+      iUa: 3_000_000,
+      energyNwh: Math.round((6.0 + (s * 60) / 3600) * 1e9),
+    });
+  }
+  const bAfter = buildSeries({
+    a: t0, b: t0 + 120 * 1_000_000, t0Us: t0, plotPx: 120,
+    channels: [0, 1, CH_IDX_ENERGY], ring: denseRing, chunks: [],
+    anchorEnergyNwh: Math.round(12.34 * 1e9),
+  });
+  assert.equal(bAfter.bucketed, true);
+  const bWh10After = bSnap(bAfter, 10);
+  assert.ok(Math.abs(bWh10After - bWh10Before) < 1e-9,
+    `bucketed Wh at fixed t=10s must NEVER drift: before=${bWh10Before}, after=${bWh10After}`);
 });
 
 test('AdaptiveChartGroup: Wh opt-in toggle, dedicated energy axis, Limits integration, and off-screen indicators', () => {

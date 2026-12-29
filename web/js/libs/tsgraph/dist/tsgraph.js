@@ -4,7 +4,7 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// web/js/libs/tsgraph/src/canvas-plot.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/canvas-plot.js
 var AX = "#9aa4b2";
 var MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
 var SANS = "system-ui,-apple-system,sans-serif";
@@ -507,7 +507,7 @@ var CanvasPlot = class {
   }
 };
 
-// web/js/libs/tsgraph/src/styles.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/styles.js
 var TSGRAPH_STYLE_ID = "tsgraph-style";
 var UPLOT_CSS = "";
 var refs = 0;
@@ -534,7 +534,7 @@ function releaseTsGraphStyle() {
   if ((refs = Math.max(0, refs - 1)) === 0 && typeof document !== "undefined") document.getElementById(TSGRAPH_STYLE_ID)?.remove();
 }
 
-// web/js/libs/tsgraph/src/splitter.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/splitter.js
 var clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
 function makeSplitter(handle, { axis = "y", shouldStart, onStart, onDrag, onEnd, onReset } = {}) {
   let id = null, sx = 0, sy = 0, moved = false, tapAt = 0, tapX = 0, tapY = 0;
@@ -607,7 +607,7 @@ function makeSplitter(handle, { axis = "y", shouldStart, onStart, onDrag, onEnd,
   } };
 }
 
-// web/js/libs/tsgraph/src/config.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/config.js
 var WINDOW_OPTIONS = Object.freeze([1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 18e3, 28800, 43200, 86400]);
 var MIN_SPAN_SECONDS = 0.05;
 var MAX_SPAN_SECONDS = 86400;
@@ -754,7 +754,7 @@ var removeSeriesFromConfig = (c, id) => {
   return { ...n, series: n.series.filter((s) => s.id !== String(id)) };
 };
 
-// web/js/libs/tsgraph/src/ring-core.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/ring-core.js
 var DEFAULT_MAX_CAP = 1728e3;
 function ringLowerBound(n, tMin, timeOf) {
   let lo = 0, hi = n;
@@ -840,7 +840,7 @@ var SampleRing = class {
   }
 };
 
-// web/js/libs/tsgraph/src/ring.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/ring.js
 var SampleRing2 = class extends SampleRing {
   constructor(columns = [{ id: "ch0", scale: 1 }], cap = 4096, maxCap = DEFAULT_MAX_CAP, opts = {}) {
     super(columns, cap, maxCap, opts);
@@ -961,7 +961,7 @@ var SampleRing2 = class extends SampleRing {
   }
 };
 
-// web/js/libs/tsgraph/src/datasource-lite.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/datasource-lite.js
 var fin3 = Number.isFinite;
 function buildLiteSeries({ a, b, t0Us, ring, chunks, seriesSpecs: specs = [], nCh, anchors }) {
   const r = ring?.n ? ring : null, c0 = !r && chunks?.[0]?.t?.length ? chunks[0] : null;
@@ -1121,7 +1121,7 @@ var MemoryDataSource = class extends LiteSource {
 };
 MemoryDataSource.fromArrays = (o) => new MemoryDataSource(o);
 
-// web/js/libs/tsgraph/src/log/intervals.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/intervals.js
 function mergeIntervals(list) {
   const s = (list || []).filter((iv) => iv && iv[1] > iv[0]).map((iv) => [iv[0], iv[1]]).sort((p, q) => p[0] - q[0]);
   const out = [];
@@ -1157,7 +1157,7 @@ function totalLength(list) {
   return n;
 }
 
-// web/js/libs/tsgraph/src/log/idb.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/idb.js
 var idb_exports = {};
 __export(idb_exports, {
   chunkKey: () => chunkKey,
@@ -1379,7 +1379,7 @@ var clearSerial = defaultIdb.clearSerial;
 var diskUsage = defaultIdb.diskUsage;
 var requestPersist = defaultIdb.requestPersist;
 
-// web/js/libs/tsgraph/src/log/histstore.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/histstore.js
 var MOBILE_RAM_LIMIT_BYTES = 10 * 1024 * 1024;
 var DESKTOP_RAM_LIMIT_BYTES = 32 * 1024 * 1024;
 function isCoarsePointerDevice2() {
@@ -1574,7 +1574,7 @@ var HistStore = class {
   }
 };
 
-// web/js/libs/tsgraph/src/log/planner.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/planner.js
 var TIERS = ["raw", "t100ms", "t1s", "t10s", "t1m"];
 var TIER_BUCKET_US = Object.freeze({
   raw: 0,
@@ -1929,7 +1929,7 @@ function buildRollupChunkFromRaw(tUs, cols, tier, t0Us = 0) {
   return chunk;
 }
 
-// web/js/libs/tsgraph/src/log/bands.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/bands.js
 var LOADING = "loading";
 var REFINING = "refining";
 var NODATA = "nodata";
@@ -2062,7 +2062,7 @@ function holeUs(tier, bucketUs, rateSps) {
   return Math.max(2e6, 3 * bucketUs);
 }
 
-// web/js/libs/tsgraph/src/log/view.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/view.js
 var CH_IDX_POWER = -1;
 var CH_IDX_ENERGY = -2;
 var ENERGY_MAX_GAP_S = 5;
@@ -2126,6 +2126,84 @@ function integrateEnergyWh(xs, ps, {
     anchorValue: anchorWh,
     anchorIdx
   });
+}
+function integrateEnergySegmented(xs, power, recNwh, {
+  maxGapSec = ENERGY_MAX_GAP_S,
+  initialWh = 0
+} = {}) {
+  const n = Math.min(xs?.length || 0, power?.length || 0);
+  const out = new Float64Array(n);
+  const raw = new Float64Array(n);
+  let runAcc = Number.isFinite(initialWh) ? initialWh : 0;
+  let i = 0;
+  while (i < n) {
+    if (!Number.isFinite(xs[i]) || !Number.isFinite(power[i])) {
+      out[i] = NaN;
+      i++;
+      continue;
+    }
+    const segStart = i;
+    let segEnd = i;
+    raw[segStart] = 0;
+    while (segEnd + 1 < n) {
+      const nx = xs[segEnd + 1];
+      const np = power[segEnd + 1];
+      if (!Number.isFinite(nx) || !Number.isFinite(np)) break;
+      const dt = nx - xs[segEnd];
+      if (!(dt >= 0) || dt > maxGapSec) break;
+      raw[segEnd + 1] = raw[segEnd] + 0.5 * (power[segEnd] + np) * (dt / 3600);
+      segEnd++;
+    }
+    const cps = [];
+    if (recNwh) {
+      for (let k = segStart; k <= segEnd; k++) {
+        const en = recNwh[k];
+        if (!Number.isFinite(en) || en === 0) continue;
+        const wh = en * 1e-9;
+        if (cps.length && cps[cps.length - 1].wh === wh) {
+          cps[cps.length - 1].idx = k;
+        } else {
+          cps.push({ idx: k, wh });
+        }
+      }
+    }
+    if (cps.length >= 3) {
+      const c0 = cps[0];
+      for (let k = segStart; k <= c0.idx; k++) {
+        out[k] = c0.wh - (raw[c0.idx] - raw[k]);
+      }
+      for (let ci = 0; ci + 1 < cps.length; ci++) {
+        const a = cps[ci];
+        const b = cps[ci + 1];
+        const dRaw = raw[b.idx] - raw[a.idx];
+        const residual = b.wh - a.wh - dRaw;
+        const spanT = Math.max(1e-9, xs[b.idx] - xs[a.idx]);
+        for (let k = a.idx + 1; k <= b.idx; k++) {
+          const tFrac = (xs[k] - xs[a.idx]) / spanT;
+          out[k] = a.wh + (raw[k] - raw[a.idx]) + tFrac * residual;
+        }
+      }
+      const cl2 = cps[cps.length - 1];
+      for (let k = cl2.idx + 1; k <= segEnd; k++) {
+        out[k] = cl2.wh + (raw[k] - raw[cl2.idx]);
+      }
+      runAcc = out[segEnd];
+    } else if (cps.length >= 1) {
+      const cl2 = cps[cps.length - 1];
+      const off = cl2.wh - raw[cl2.idx];
+      for (let k = segStart; k <= segEnd; k++) {
+        out[k] = raw[k] + off;
+      }
+      runAcc = out[segEnd];
+    } else {
+      for (let k = segStart; k <= segEnd; k++) {
+        out[k] = runAcc + raw[k];
+      }
+      runAcc = out[segEnd];
+    }
+    i = segEnd + 1;
+  }
+  return out;
 }
 function deriveSeries(xs, ysById, yMinById, yMaxById, spec, ctx = {}) {
   const n = xs?.length || 0;
@@ -2442,11 +2520,9 @@ function buildSeries(o) {
     maxs.set(ch, new Float64Array(nOut).fill(-Infinity));
   }
   const bucketOf = (t) => Math.floor((t - t0Us) / bucketUs) - firstB;
-  let lastNonZeroEnergyK = -1;
-  let lastNonZeroEnergyNwh = 0;
-  let tailLiveEnergyK = -1;
-  let tailLiveEnergyNwh = 0;
-  let hasAnyEnergy = Number.isFinite(o.anchorEnergyNwh) && o.anchorEnergyNwh !== 0;
+  const eSum = wantEnergy ? new Float64Array(nOut) : null;
+  const eW = wantEnergy ? new Float64Array(nOut) : null;
+  let hasRecEnergy = false;
   let maxRollupBucketUs = 0;
   const updateMinMax = (ch, k, loVal, hiVal) => {
     const mn = mins.get(ch);
@@ -2517,11 +2593,9 @@ function buildSeries(o) {
         if (eCol) {
           const en = eCol[i];
           if (Number.isFinite(en) && en !== 0) {
-            hasAnyEnergy = true;
-            if (k >= lastNonZeroEnergyK) {
-              lastNonZeroEnergyK = k;
-              lastNonZeroEnergyNwh = en;
-            }
+            eSum[k] += en * wt;
+            eW[k] += wt;
+            hasRecEnergy = true;
           }
         }
       }
@@ -2544,16 +2618,10 @@ function buildSeries(o) {
         }
         if (wantEnergy) {
           const en = ring.energyNwh[p];
-          if (k >= tailLiveEnergyK) {
-            tailLiveEnergyK = k;
-            tailLiveEnergyNwh = Number.isFinite(en) ? en : 0;
-          }
           if (Number.isFinite(en) && en !== 0) {
-            hasAnyEnergy = true;
-            if (k >= lastNonZeroEnergyK) {
-              lastNonZeroEnergyK = k;
-              lastNonZeroEnergyNwh = en;
-            }
+            eSum[k] += en;
+            eW[k] += 1;
+            hasRecEnergy = true;
           }
         }
       }
@@ -2644,25 +2712,15 @@ function buildSeries(o) {
   const bucketS = bucketUs * 1e-6;
   if (wantEnergy && powerMean) {
     const rollupS = maxRollupBucketUs * 1e-6;
-    const liveTailInView = !!(ring && r1 === ring.n && ring.n > 0);
-    let anchorWh = null;
-    let anchorIdx = -1;
-    if (tailLiveEnergyK >= 0 && tailLiveEnergyNwh !== 0 && oldToNew[tailLiveEnergyK] >= 0) {
-      anchorWh = tailLiveEnergyNwh * 1e-9;
-      anchorIdx = oldToNew[tailLiveEnergyK];
-    } else if (hasAnyEnergy && liveTailInView && Number.isFinite(o.anchorEnergyNwh)) {
-      anchorWh = o.anchorEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyK >= 0 && oldToNew[tailLiveEnergyK] >= 0 ? oldToNew[tailLiveEnergyK] : -1;
-    } else if (lastNonZeroEnergyK >= 0 && oldToNew[lastNonZeroEnergyK] >= 0) {
-      anchorWh = lastNonZeroEnergyNwh * 1e-9;
-      anchorIdx = oldToNew[lastNonZeroEnergyK];
+    const recNwh = new Float64Array(nComp);
+    for (let j = 0; j < nComp; j++) {
+      const k = keptIdx[j];
+      recNwh[j] = k >= 0 && eW[k] > 0 ? eSum[k] / eW[k] : NaN;
     }
-    const initialWh = anchorWh === null && ring && r0 > 0 && !segs.length ? integrateRingPrefixWh(ring, r0, maxGapSec) : 0;
-    const ey = integrateEnergyWh(xsOut, powerMean, {
+    const initialWh = !hasRecEnergy && ring && r0 > 0 && !segs.length ? integrateRingPrefixWh(ring, r0, maxGapSec) : 0;
+    const ey = integrateEnergySegmented(xsOut, powerMean, recNwh, {
       maxGapSec: Math.max(maxGapSec, bucketS * 1.5, rollupS * 1.5),
-      initialWh,
-      anchorWh,
-      anchorIdx
+      initialWh
     });
     let elo = Infinity;
     let ehi = -Infinity;
@@ -2701,6 +2759,7 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
     maxOutMap.set(ch, new Float64Array(room));
   }
   const pArr = wantEnergy ? new Float64Array(room) : null;
+  const recNwh = wantEnergy ? new Float64Array(room) : null;
   let n = 0;
   let prevT = -Infinity;
   let prevBucketUs = 0;
@@ -2758,11 +2817,7 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
     for (const br of breaks) if (br.from < q && br.to > p) return true;
     return false;
   };
-  let lastNonZeroEnergyIdx = -1;
-  let lastNonZeroEnergyNwh = 0;
-  let tailLiveEnergyIdx = -1;
-  let tailLiveEnergyNwh = 0;
-  let hasAnyEnergy = Number.isFinite(o.anchorEnergyNwh) && o.anchorEnergyNwh !== 0;
+  let hasRecEnergy = false;
   let prevDt = 0;
   const put = (t, curBucketUs, get, getMin, getMax, getEnergy, isLive) => {
     const seamTol = !prevIsLive && isLive ? Math.max(histCadenceUs, liveCadenceUs) : 0;
@@ -2777,6 +2832,7 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
         maxOutMap.get(ch)[n] = NaN;
       }
       if (pArr) pArr[n] = NaN;
+      if (recNwh) recNwh[n] = NaN;
       n++;
     }
     if (dt > 0 && dt <= effGapUs) prevDt = dt;
@@ -2791,14 +2847,11 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
     if (pArr) {
       pArr[n] = get(CH_IDX_POWER);
       const en = getEnergy ? getEnergy() : 0;
-      if (isLive) {
-        tailLiveEnergyIdx = n;
-        tailLiveEnergyNwh = Number.isFinite(en) ? en : 0;
-      }
       if (Number.isFinite(en) && en !== 0) {
-        hasAnyEnergy = true;
-        lastNonZeroEnergyIdx = n;
-        lastNonZeroEnergyNwh = en;
+        recNwh[n] = en;
+        hasRecEnergy = true;
+      } else {
+        recNwh[n] = NaN;
       }
     }
     n++;
@@ -2918,26 +2971,11 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
   }
   const xsSub = xs.subarray(0, n);
   if (wantEnergy && pArr) {
-    const liveTailInView = !!(ring && r1 === ring.n && ring.n > 0);
-    let anchorWh = null;
-    let anchorIdx = -1;
-    if (tailLiveEnergyIdx >= 0 && tailLiveEnergyNwh !== 0) {
-      anchorWh = tailLiveEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyIdx;
-    } else if (hasAnyEnergy && liveTailInView && Number.isFinite(o.anchorEnergyNwh)) {
-      anchorWh = o.anchorEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyIdx;
-    } else if (lastNonZeroEnergyIdx >= 0) {
-      anchorWh = lastNonZeroEnergyNwh * 1e-9;
-      anchorIdx = lastNonZeroEnergyIdx;
-    }
-    const initialWh = anchorWh === null && ring && r0 > 0 && !segs.length ? integrateRingPrefixWh(ring, r0, maxGapSec) : 0;
+    const initialWh = !hasRecEnergy && ring && r0 > 0 && !segs.length ? integrateRingPrefixWh(ring, r0, maxGapSec) : 0;
     const rollupS = maxRollupBucketUs * 1e-6;
-    const ey = integrateEnergyWh(xsSub, pArr.subarray(0, n), {
+    const ey = integrateEnergySegmented(xsSub, pArr.subarray(0, n), recNwh.subarray(0, n), {
       maxGapSec: Math.max(maxGapSec, rollupS * 1.5),
-      initialWh,
-      anchorWh,
-      anchorIdx
+      initialWh
     });
     let elo = Infinity;
     let ehi = -Infinity;
@@ -2958,23 +2996,35 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
   );
 }
 function energyAt(t, ring, chunks) {
-  if (ring && ring.n && t >= ring.timeAt(0)) {
+  let bestDist = Infinity;
+  let bestVal = NaN;
+  if (ring && ring.n && t >= ring.timeAt(0) && t <= ring.timeAt(ring.n - 1) + 2e6) {
     let i = ring.lowerBound(t);
     if (i >= ring.n) i = ring.n - 1;
     else if (i > 0 && Math.abs(ring.timeAt(i - 1) - t) <= Math.abs(ring.timeAt(i) - t)) i -= 1;
-    return ring.energyNwh[ring.at(i)];
+    const d = Math.abs(ring.timeAt(i) - t);
+    if (d <= 2e6) {
+      bestDist = d;
+      bestVal = ring.energyNwh[ring.at(i)];
+    }
   }
   for (const c of chunks || []) {
     if (!c.energy || !c.n || t < c.t[0] || t > c.t[c.n - 1] + (c.bucketUs || 0)) continue;
     let i = lowerBound(c.t, c.n, t);
     if (i >= c.n) i = c.n - 1;
-    return c.energy[i];
+    else if (i > 0 && Math.abs(c.t[i - 1] - t) <= Math.abs(c.t[i] - t)) i -= 1;
+    const d = Math.abs(c.t[i] - t);
+    if (d < bestDist && Number.isFinite(c.energy[i]) && c.energy[i] !== 0) {
+      bestDist = d;
+      bestVal = c.energy[i];
+    }
   }
-  return NaN;
+  return bestVal;
 }
 
-// web/js/libs/tsgraph/src/log/viewport-loader.js
-var NEAR_LIVE_WINDOW_US = 5e6;
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/viewport-loader.js
+var NEAR_LIVE_WINDOW_US = 15e6;
+var NEAR_LIVE_EMPTY_COOLDOWN_MS = 1500;
 function chooseViewportTier(source, spanUs, plotPx, effectiveMask, policy = null) {
   const bias = policy?.tierBias ?? 1.5;
   const opts = {
@@ -3164,7 +3214,37 @@ var ViewportLoader = class {
     this._entries = /* @__PURE__ */ new Map();
     this._lastReqAt = /* @__PURE__ */ new Map();
     this._lastTier = /* @__PURE__ */ new Map();
+    this._nearLiveCooldown = /* @__PURE__ */ new Map();
     this._gen = 0;
+  }
+  _spanCooldownKey(sourceId, tier, fromUs, toUs) {
+    return `${sourceId}:${tier}:${Math.round(fromUs / 5e5)}-${Math.round(toUs / 5e5)}`;
+  }
+  _noteNearLiveEmpty(sourceId, tier, fromUs, toUs) {
+    const now = Date.now();
+    for (const [k, exp] of this._nearLiveCooldown.entries()) {
+      if (exp <= now) this._nearLiveCooldown.delete(k);
+    }
+    this._nearLiveCooldown.set(this._spanCooldownKey(sourceId, tier, fromUs, toUs), now + NEAR_LIVE_EMPTY_COOLDOWN_MS);
+  }
+  _pickMissingSpan(sourceId, tier, missing) {
+    const now = Date.now();
+    for (let i = missing.length - 1; i >= 0; i--) {
+      const [f, t] = missing[i];
+      const exp = this._nearLiveCooldown.get(this._spanCooldownKey(sourceId, tier, f, t)) || 0;
+      if (exp <= now) return { span: missing[i], cooledOnly: false };
+    }
+    return { span: missing[missing.length - 1], cooledOnly: true };
+  }
+  clearCooldowns(sourceId = null) {
+    if (!sourceId) {
+      this._nearLiveCooldown.clear();
+      return;
+    }
+    const pfx = `${sourceId}:`;
+    for (const k of [...this._nearLiveCooldown.keys()]) {
+      if (k.startsWith(pfx)) this._nearLiveCooldown.delete(k);
+    }
   }
   _sleep(ms, signal) {
     if (!ms || ms <= 0 || signal?.cancelled) return Promise.resolve();
@@ -3522,7 +3602,8 @@ var ViewportLoader = class {
       const note = isRefining ? `Refining ${targetTier}\u2026` : `Loading ${targetTier}\u2026`;
       this._onStatus?.(source, note, { tier: targetTier, isRefining });
       this._onUpdate?.(source, targetTier);
-      const [spanFrom, spanTo] = missing[missing.length - 1];
+      const picked = this._pickMissingSpan(sourceId, targetTier, missing);
+      const [spanFrom, spanTo] = picked.span;
       const ringStart = source.kind === "meter" && source.ring?.n ? source.ring.timeAt(0) : 0;
       const ringEnd = source.kind === "meter" && source.ring?.n ? source.ring.timeAt(source.ring.n - 1) : 0;
       const liveTailRef = source.kind === "meter" ? Math.max(ringEnd, ringStart, Number(source.lastLiveUs || 0), Number(source.desc?.logTEndUs || 0)) : 0;
@@ -3535,6 +3616,7 @@ var ViewportLoader = class {
       let cursor = 0;
       let prevChunkTo = 0;
       let prevChunkFrom = 0;
+      let maxDataEnd = 0;
       for (let page = 0; page < maxPages; page++) {
         if (signal.cancelled || !this._isEntryRelevant(sourceId, entry) || this._isConnected && !this._isConnected()) {
           cancelled = true;
@@ -3630,6 +3712,7 @@ var ViewportLoader = class {
               store.add(chunk);
               prevChunkFrom = chunk.from;
               prevChunkTo = chunk.to;
+              if (dataEnd > maxDataEnd) maxDataEnd = dataEnd;
               totalFetched += decoded.n;
             }
           }
@@ -3670,6 +3753,7 @@ var ViewportLoader = class {
             store.add(chunk);
             prevChunkFrom = chunk.from;
             prevChunkTo = chunk.to;
+            if (dataEnd > maxDataEnd) maxDataEnd = dataEnd;
             totalFetched += batch.length;
           }
         }
@@ -3681,9 +3765,47 @@ var ViewportLoader = class {
         }
         cursor = nextCur;
       }
-      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom && !isNearLive) {
-        store.markAbsent(targetTier, spanFrom, spanTo);
-        this._onUpdate?.(source, targetTier);
+      if (!hadError && !cancelled && reachedEnd && targetTier !== "raw" && isNearLive && effectiveMask & TIER_BIT.raw && source.kind === "meter" && source.ringHoles?.length > 0 && (totalFetched === 0 || maxDataEnd > 0 && spanTo - maxDataEnd > seamSlackUs)) {
+        const ramFrom = Math.max(spanFrom, maxDataEnd > 0 ? maxDataEnd : spanFrom, liveTailRef - NEAR_LIVE_WINDOW_US);
+        if (spanTo > ramFrom && (!this._isConnected || this._isConnected())) {
+          const ramParams = {
+            serial: source.desc?.serial || source.serial || "",
+            session_id: source.logSessionId || source.sessionId || "",
+            tier: "raw",
+            t_start_us: Math.floor(ramFrom),
+            t_end_us: wireEndUs,
+            target_points: Math.min(targetPts, 160),
+            max_points: Math.min(targetPts, 160),
+            ch_mask: chMask,
+            max_frame: maxFrame,
+            order: "desc",
+            supersede: false,
+            client_id: `${this.clientId}-ram`,
+            cursor: 0
+          };
+          const ramRes = await this._fetchPage(source, ramParams, signal);
+          if (ramRes && !ramRes.__cancelled && ramRes.cancelled !== true && !ramRes.error) {
+            const kept = retainLogPageChunk(source, store, ramRes, {
+              fallbackTier: "raw",
+              decodeRollup: this._decodeRollup,
+              decodeSamples: this._decodeSamples
+            });
+            if (kept) {
+              totalFetched += kept.n;
+              this._onUpdate?.(source, kept.tier);
+            }
+          }
+        }
+      }
+      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom) {
+        if (!isNearLive) {
+          store.markAbsent(targetTier, spanFrom, spanTo);
+          this._onUpdate?.(source, targetTier);
+        } else {
+          this._noteNearLiveEmpty(sourceId, targetTier, spanFrom, spanTo);
+        }
+      } else if (isNearLive && targetTier !== "raw" && maxDataEnd < spanTo - seamSlackUs) {
+        this._noteNearLiveEmpty(sourceId, targetTier, Math.max(spanFrom, maxDataEnd || spanFrom), spanTo);
       }
       return { fetched: totalFetched, tier: targetTier, cancelled, remaining: entry.spans.length };
     } catch {
@@ -3701,7 +3823,7 @@ var ViewportLoader = class {
   }
 };
 
-// web/js/libs/tsgraph/src/log/export.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/log/export.js
 var PART_CHARS = 1 << 16;
 function fmt(v, d = 6) {
   return Number.isFinite(v) ? v.toFixed(d) : "";
@@ -3904,7 +4026,7 @@ function downloadBlob(filename, blob) {
   setTimeout(() => URL.revokeObjectURL(url), 1e3);
 }
 
-// web/js/libs/tsgraph/src/datasource.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/datasource.js
 function createEmitter() {
   const listeners = /* @__PURE__ */ new Set();
   return {
@@ -4259,7 +4381,7 @@ var BackendLodDataSource = class {
   }
 };
 
-// web/js/libs/tsgraph/src/chart-lite.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/chart-lite.js
 var BANDS = {
   loading: ["rgba(239,68,68,.12)", "rgba(250,204,21,.35)", "#fef08a", "loading\u2026"],
   refining: ["rgba(56,189,248,.06)", "rgba(56,189,248,.2)", "#bae6fd", "refining\u2026"],
@@ -4689,19 +4811,24 @@ var LockStepChartGroup = class {
       if (!h.hidden) seen.add(k);
     });
   }
+  _eachVis(fn2) {
+    for (const s of this._subplots) if (!s.el.hidden) fn2(s);
+  }
   _alignGutters() {
     let l = 14, r = 14;
-    for (const s of this._subplots) if (!s.el.hidden) {
+    this._eachVis((s) => {
       const g = s.chart.computeRequiredGutters();
       if (g.left > l) l = g.left;
       if (g.right > r) r = g.right;
-    }
-    for (const s of this._subplots) if (!s.el.hidden) s.chart.setGutters({ left: l, right: r });
+    });
+    this._eachVis((s) => s.chart.setGutters({ left: l, right: r }));
   }
   resize() {
     this.dirty = true;
     this._alignGutters();
-    for (const s of this._subplots) if (!s.el.hidden && s.el.clientWidth > 0 && s.el.clientHeight > 0) s.chart.setSize({ width: s.el.clientWidth, height: s.el.clientHeight });
+    this._eachVis((s) => {
+      if (s.el.clientWidth > 0 && s.el.clientHeight > 0) s.chart.setSize({ width: s.el.clientWidth, height: s.el.clientHeight });
+    });
   }
   _shownWidth() {
     for (const s of this._subplots) if (!s.el.hidden && s.chart.over.offsetParent !== null && s.chart.width > 0) return s.chart._cssBbox?.width || s.chart.width;
@@ -4793,8 +4920,27 @@ var LockStepChartGroup = class {
       }
     }
     this._alignGutters();
-    for (const s of this._subplots) if (!s.el.hidden) s.chart.redraw();
-    if (this._pinned) this._renderPinned(this._pinned.idx);
+    const xs = series.xs, p = this._pinned;
+    if (p) {
+      const i = nearestIndex(xs, p.tSec), ok = i >= 0 && xs[i] >= this._xMin && xs[i] <= this._xMax && Math.abs(xs[i] - p.tSec) <= Math.max(2, (this._xMax - this._xMin) * 0.05);
+      this._eachVis((s) => {
+        s.chart.cursor = ok ? { left: s.chart.valToPos(xs[i], "x", false), top: -10, idx: i } : { left: -10, top: -10, idx: null };
+      });
+      if (ok) {
+        p.idx = i;
+        this._renderPinned(i);
+      }
+    } else if (this._tip && !this._tip.hidden) {
+      const ref = this._subplots.find((s) => !s.el.hidden && s.chart.cursor.left >= 0);
+      if (ref) {
+        const i = nearestIndex(xs, ref.chart.posToVal(ref.chart.cursor.left, "x"));
+        this._eachVis((s) => {
+          s.chart.cursor.idx = i >= 0 ? i : null;
+        });
+        this._onSetCursor(ref.chart);
+      }
+    }
+    this._eachVis((s) => s.chart.redraw());
     return true;
   }
   _drawBands(u) {
@@ -5189,7 +5335,7 @@ var LockStepChartGroup = class {
   }
 };
 
-// web/js/libs/tsgraph/src/shell.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/shell.js
 function exportSeriesCsvBlob({ xs, ysById, series = [] }) {
   const cols = series.filter((s) => ysById?.has?.(s.id));
   const esc = (v) => {

@@ -1,5 +1,5 @@
 // LockStepChartGroup: Pure Canvas2D N-plot lock-step chart engine (Zero uPlot, Zero LOD).
-import { CanvasPlot, isCoarsePointerDevice, fmtClock, fmtWallClock } from './canvas-plot.js';
+import { CanvasPlot, isCoarsePointerDevice, fmtClock, fmtWallClock, nearestIndex } from './canvas-plot.js';
 import { buildLiteSeries } from './datasource-lite.js';
 import { makeSplitter, clamp } from './splitter.js';
 import {
@@ -276,15 +276,16 @@ export class LockStepChartGroup {
     });
   }
 
+  _eachVis(fn) { for (const s of this._subplots) if (!s.el.hidden) fn(s); }
   _alignGutters() {
     let l = 14, r = 14;
-    for (const s of this._subplots) if (!s.el.hidden) { const g = s.chart.computeRequiredGutters(); if (g.left > l) l = g.left; if (g.right > r) r = g.right; }
-    for (const s of this._subplots) if (!s.el.hidden) s.chart.setGutters({ left: l, right: r });
+    this._eachVis((s) => { const g = s.chart.computeRequiredGutters(); if (g.left > l) l = g.left; if (g.right > r) r = g.right; });
+    this._eachVis((s) => s.chart.setGutters({ left: l, right: r }));
   }
 
   resize() {
     this.dirty = true; this._alignGutters();
-    for (const s of this._subplots) if (!s.el.hidden && s.el.clientWidth > 0 && s.el.clientHeight > 0) s.chart.setSize({ width: s.el.clientWidth, height: s.el.clientHeight });
+    this._eachVis((s) => { if (s.el.clientWidth > 0 && s.el.clientHeight > 0) s.chart.setSize({ width: s.el.clientWidth, height: s.el.clientHeight }); });
   }
 
   _shownWidth() { for (const s of this._subplots) if (!s.el.hidden && s.chart.over.offsetParent !== null && s.chart.width > 0) return s.chart._cssBbox?.width || s.chart.width; return 0; }
@@ -342,8 +343,20 @@ export class LockStepChartGroup {
       if (sub.el.clientWidth > 0 && sub.el.clientHeight > 0 && (sub.el.clientWidth !== ch.width || sub.el.clientHeight !== ch.height)) { ch.width = sub.el.clientWidth; ch.height = sub.el.clientHeight; ch._applySize(); }
     }
     this._alignGutters();
-    for (const s of this._subplots) if (!s.el.hidden) s.chart.redraw();
-    if (this._pinned) this._renderPinned(this._pinned.idx);
+    const xs = series.xs, p = this._pinned;
+    if (p) {
+      const i = nearestIndex(xs, p.tSec), ok = i >= 0 && xs[i] >= this._xMin && xs[i] <= this._xMax && Math.abs(xs[i] - p.tSec) <= Math.max(2, (this._xMax - this._xMin) * 0.05);
+      this._eachVis((s) => { s.chart.cursor = ok ? { left: s.chart.valToPos(xs[i], 'x', false), top: -10, idx: i } : { left: -10, top: -10, idx: null }; });
+      if (ok) { p.idx = i; this._renderPinned(i); }
+    } else if (this._tip && !this._tip.hidden) {
+      const ref = this._subplots.find((s) => !s.el.hidden && s.chart.cursor.left >= 0);
+      if (ref) {
+        const i = nearestIndex(xs, ref.chart.posToVal(ref.chart.cursor.left, 'x'));
+        this._eachVis((s) => { s.chart.cursor.idx = i >= 0 ? i : null; });
+        this._onSetCursor(ref.chart);
+      }
+    }
+    this._eachVis((s) => s.chart.redraw());
     return true;
   }
 

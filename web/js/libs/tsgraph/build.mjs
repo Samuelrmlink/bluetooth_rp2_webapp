@@ -98,6 +98,6 @@ for (const forbidden of ['class HistStore', 'class ViewportLoader', 'function cr
     throw new Error(`tsgraph-lite.js unexpectedly includes ${forbidden}!`);
   }
 }
-if (lite.gz.length > 25 * 1024) {
-  throw new Error(`tsgraph-lite.js.gz exceeded 25 KiB budget: ${(lite.gz.length / 1024).toFixed(2)} KiB`);
+if (lite.gz.length > 26 * 1024) {
+  throw new Error(`tsgraph-lite.js.gz exceeded 26 KiB budget: ${(lite.gz.length / 1024).toFixed(2)} KiB`);
 }

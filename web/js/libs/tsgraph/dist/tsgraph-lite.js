@@ -1,4 +1,4 @@
-// web/js/libs/tsgraph/src/canvas-plot.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/canvas-plot.js
 var AX = "#9aa4b2";
 var MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
 var SANS = "system-ui,-apple-system,sans-serif";
@@ -501,7 +501,7 @@ var CanvasPlot = class {
   }
 };
 
-// web/js/libs/tsgraph/src/styles.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/styles.js
 var TSGRAPH_STYLE_ID = "tsgraph-style";
 var refs = 0;
 var TSGRAPH_CSS = `.tsg-root,.tsg-plot-area,.tsg-inspect-bar,.tsg-splitter{--tsg-fg:var(--fg,#e6edf3);--tsg-dim:var(--dim,#8b949e);--tsg-border:var(--border,#2b323d);--tsg-accent:var(--green,#4fd07f)}
@@ -527,7 +527,7 @@ function releaseTsGraphStyle() {
   if ((refs = Math.max(0, refs - 1)) === 0 && typeof document !== "undefined") document.getElementById(TSGRAPH_STYLE_ID)?.remove();
 }
 
-// web/js/libs/tsgraph/src/splitter.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/splitter.js
 var clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
 function makeSplitter(handle, { axis = "y", shouldStart, onStart, onDrag, onEnd, onReset } = {}) {
   let id = null, sx = 0, sy = 0, moved = false, tapAt = 0, tapX = 0, tapY = 0;
@@ -600,7 +600,7 @@ function makeSplitter(handle, { axis = "y", shouldStart, onStart, onDrag, onEnd,
   } };
 }
 
-// web/js/libs/tsgraph/src/config.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/config.js
 var WINDOW_OPTIONS = Object.freeze([1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 18e3, 28800, 43200, 86400]);
 var MIN_SPAN_SECONDS = 0.05;
 var MAX_SPAN_SECONDS = 86400;
@@ -747,7 +747,7 @@ var removeSeriesFromConfig = (c, id) => {
   return { ...n, series: n.series.filter((s) => s.id !== String(id)) };
 };
 
-// web/js/libs/tsgraph/src/ring-core.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/ring-core.js
 var DEFAULT_MAX_CAP = 1728e3;
 function ringLowerBound(n, tMin, timeOf) {
   let lo = 0, hi = n;
@@ -833,7 +833,7 @@ var SampleRing = class {
   }
 };
 
-// web/js/libs/tsgraph/src/datasource-lite.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/datasource-lite.js
 var fin3 = Number.isFinite;
 function buildLiteSeries({ a, b, t0Us, ring, chunks, seriesSpecs: specs = [], nCh, anchors }) {
   const r = ring?.n ? ring : null, c0 = !r && chunks?.[0]?.t?.length ? chunks[0] : null;
@@ -993,7 +993,7 @@ var MemoryDataSource = class extends LiteSource {
 };
 MemoryDataSource.fromArrays = (o) => new MemoryDataSource(o);
 
-// web/js/libs/tsgraph/src/chart-lite.js
+// ../../.gemini/antigravity-cli/worktrees/7334cc01-582e-452b-b9b3-353e8b96047a/subagent-Lightweight-Canvas2D-Graph-Architect-self-a4a102c3-bluetooth-rp2-webapp/web/js/libs/tsgraph/src/chart-lite.js
 var BANDS = {
   loading: ["rgba(239,68,68,.12)", "rgba(250,204,21,.35)", "#fef08a", "loading\u2026"],
   refining: ["rgba(56,189,248,.06)", "rgba(56,189,248,.2)", "#bae6fd", "refining\u2026"],
@@ -1423,19 +1423,24 @@ var LockStepChartGroup = class {
       if (!h.hidden) seen.add(k);
     });
   }
+  _eachVis(fn2) {
+    for (const s of this._subplots) if (!s.el.hidden) fn2(s);
+  }
   _alignGutters() {
     let l = 14, r = 14;
-    for (const s of this._subplots) if (!s.el.hidden) {
+    this._eachVis((s) => {
       const g = s.chart.computeRequiredGutters();
       if (g.left > l) l = g.left;
       if (g.right > r) r = g.right;
-    }
-    for (const s of this._subplots) if (!s.el.hidden) s.chart.setGutters({ left: l, right: r });
+    });
+    this._eachVis((s) => s.chart.setGutters({ left: l, right: r }));
   }
   resize() {
     this.dirty = true;
     this._alignGutters();
-    for (const s of this._subplots) if (!s.el.hidden && s.el.clientWidth > 0 && s.el.clientHeight > 0) s.chart.setSize({ width: s.el.clientWidth, height: s.el.clientHeight });
+    this._eachVis((s) => {
+      if (s.el.clientWidth > 0 && s.el.clientHeight > 0) s.chart.setSize({ width: s.el.clientWidth, height: s.el.clientHeight });
+    });
   }
   _shownWidth() {
     for (const s of this._subplots) if (!s.el.hidden && s.chart.over.offsetParent !== null && s.chart.width > 0) return s.chart._cssBbox?.width || s.chart.width;
@@ -1527,8 +1532,27 @@ var LockStepChartGroup = class {
       }
     }
     this._alignGutters();
-    for (const s of this._subplots) if (!s.el.hidden) s.chart.redraw();
-    if (this._pinned) this._renderPinned(this._pinned.idx);
+    const xs = series.xs, p = this._pinned;
+    if (p) {
+      const i = nearestIndex(xs, p.tSec), ok = i >= 0 && xs[i] >= this._xMin && xs[i] <= this._xMax && Math.abs(xs[i] - p.tSec) <= Math.max(2, (this._xMax - this._xMin) * 0.05);
+      this._eachVis((s) => {
+        s.chart.cursor = ok ? { left: s.chart.valToPos(xs[i], "x", false), top: -10, idx: i } : { left: -10, top: -10, idx: null };
+      });
+      if (ok) {
+        p.idx = i;
+        this._renderPinned(i);
+      }
+    } else if (this._tip && !this._tip.hidden) {
+      const ref = this._subplots.find((s) => !s.el.hidden && s.chart.cursor.left >= 0);
+      if (ref) {
+        const i = nearestIndex(xs, ref.chart.posToVal(ref.chart.cursor.left, "x"));
+        this._eachVis((s) => {
+          s.chart.cursor.idx = i >= 0 ? i : null;
+        });
+        this._onSetCursor(ref.chart);
+      }
+    }
+    this._eachVis((s) => s.chart.redraw());
     return true;
   }
   _drawBands(u) {
