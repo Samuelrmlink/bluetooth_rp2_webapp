@@ -189,6 +189,10 @@ export class Popover {
     return !this._el.hidden;
   }
 
+  get isSheet() {
+    return this._sheetMode;
+  }
+
   get el() {
     return this._el;
   }

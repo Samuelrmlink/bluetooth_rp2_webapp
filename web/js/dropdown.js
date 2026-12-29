@@ -347,6 +347,11 @@ export class Dropdown {
       const item = e.target.closest?.('.dropdown-item');
       if (!item || item.getAttribute('aria-disabled') === 'true') return;
       this._index = Number(item.dataset.index);
+      if (this._sheetMode) {
+        this._commitSelection(this._select, this._optIndices[this._index]);
+        this._highlight({ scroll: false });
+        return;
+      }
       this.close(true);
     });
   }
@@ -912,6 +917,14 @@ export class Dropdown {
     }
   }
 
+  _commitSelection(sel, optIdx) {
+    if (!sel || optIdx == null || optIdx === sel.selectedIndex || sel.options[optIdx]?.disabled) return false;
+    sel.selectedIndex = optIdx;
+    sel.dispatchEvent(new Event('input', { bubbles: true }));
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
   close(commit) {
     if (!this.isOpen) return;
     if (this._mo) {
@@ -942,11 +955,7 @@ export class Dropdown {
     this._probeGen++;
     if (!sel) return;
     sel._trigger?.setAttribute?.('aria-expanded', 'false');
-    if (commit && optIdx != null && optIdx !== sel.selectedIndex && !sel.options[optIdx]?.disabled) {
-      sel.selectedIndex = optIdx;
-      sel.dispatchEvent(new Event('input', { bubbles: true }));
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    }
+    if (commit) this._commitSelection(sel, optIdx);
     // Focus back where it was — unless picking re-rendered the control,
     // or on coarse touch where focusing a native <select> pops iOS's picker.
     const focusEl = sel._trigger || (coarse() ? null : sel);
