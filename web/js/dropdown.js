@@ -177,6 +177,7 @@ export class Dropdown {
     this._sheet = makeSheet(this._el, {
       handles: [this._grab, this._header],
       enabled: () => this._sheetMode,
+      expandable: true,
       onDismiss: () => this.close(false),
     });
 

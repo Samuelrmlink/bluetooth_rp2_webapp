@@ -33,7 +33,7 @@ const SWIPE_PX = 8;
 // header above the content is the rest of the natural grab area. They must
 // share ONE instance — two instances would each track their own offset and
 // fight over the same transform.
-export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
+export function makeSheet(panel, { handles, enabled, expandable = false, onDismiss } = {}) {
   let activeId = null;
   let pending = null; // deferred touch drag starting on a <select>
   let startY = 0;
@@ -43,6 +43,7 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
   let lastY = 0;
   let lastT = 0;
   let velocity = 0; // px/ms, positive downward
+  let upPull = 0;
 
   const setOffset = (v) => {
     offset = v;
@@ -54,7 +55,7 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
   // a sheet left at half height would reopen there, or worse, carry its
   // translate onto the desktop floating panel.
   const reset = () => {
-    panel.classList.remove('snapping');
+    panel.classList.remove('snapping', 'is-expanded');
     setOffset(0);
   };
 
@@ -73,6 +74,7 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
     lastY = cy;
     lastT = ts;
     velocity = 0;
+    upPull = 0;
     panel.classList.remove('snapping'); // a drag interrupting a snap takes over
     try {
       handle.setPointerCapture?.(pointerId);
@@ -113,9 +115,22 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
     lastY = e.clientY;
     lastT = e.timeStamp;
 
+    const dy = e.clientY - startY;
+    if (expandable && !panel.classList.contains('is-expanded') && startOffset === 0 && dy < 0) {
+      upPull = -dy;
+      if (upPull >= 28) {
+        panel.classList.add('is-expanded');
+        startY = e.clientY;
+        height = panel.getBoundingClientRect().height || height;
+        upPull = 0;
+        setOffset(0);
+        e.preventDefault();
+        return;
+      }
+    }
     // Clamped at 0: dragging up past fully-open does nothing, rather than
     // lifting the sheet off the bottom of the screen and showing a gap.
-    setOffset(Math.max(0, Math.min(startOffset + (e.clientY - startY), height)));
+    setOffset(Math.max(0, Math.min(startOffset + dy, height)));
     e.preventDefault();
   });
 
@@ -123,6 +138,14 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
     if (pending && e.pointerId === pending.id) pending = null;
     if (e.pointerId !== activeId) return;
     activeId = null;
+
+    if (expandable && !panel.classList.contains('is-expanded') && offset <= 4 && (upPull >= 18 || velocity < -FLICK_PX_PER_MS)) {
+      upPull = 0;
+      panel.classList.add('is-expanded');
+      snapTo(0);
+      return;
+    }
+    upPull = 0;
 
     const stops = [0, height * HALF, height]; // full, half, gone
     let target;
@@ -142,6 +165,12 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
         onDismiss?.();
         reset();
       }, SNAP_MS);
+      return;
+    }
+    if (expandable && panel.classList.contains('is-expanded') && target > 0) {
+      // Swiping down halfway from an expanded sheet collapses back to compact height.
+      panel.classList.remove('is-expanded');
+      snapTo(0);
       return;
     }
     snapTo(target);
