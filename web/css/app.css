@@ -170,8 +170,9 @@ table.s-table td:first-child { padding: 3px 4px; }
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px 6px;
+  gap: 1px;
+  padding: 1px 4px;
+  min-height: 18px;
   border-bottom: 1px solid var(--border);
   min-width: 0;
 }
@@ -222,7 +223,9 @@ table.s-table td:first-child { padding: 3px 4px; }
 .ed-zone > .ed-m + :not(.ed-m) { margin-left: 4px; }
 .ed-titlebar .ed-a[hidden] { display: none; }
 .ed-titlebar .ed-a:disabled { opacity: 0.45; cursor: default; }
-.ed-titlebar .ed-a:not(.ed-a-icon) { width: auto; padding: 0 6px; font-size: 12px; }
+.ed-titlebar .ed-a:not(.ed-a-icon) { width: auto; padding: 0 4px; font-size: 10.5px; min-height: 16px; min-width: 0; line-height: 1.2; }
+.ed-titlebar .ed-a-icon { min-width: 16px; min-height: 16px; }
+.ed-titlebar .ed-a-icon svg { width: 11px; height: 11px; }
 .ed-titlebar .ed-a.on:not(.ed-b-sidebar) { color: var(--green); }
 /* The sidebar button keeps its plain look: the file list itself shows it is on. */
 .ed-titlebar .ed-b-sidebar[aria-pressed='true'] { border-color: transparent; color: var(--dim); }
@@ -231,16 +234,19 @@ table.s-table td:first-child { padding: 3px 4px; }
 .ed-titlebar.ed-bar-centered > .spacer { display: none; }
 .ed-titlebar.ed-bar-centered > .ed-zone[data-zone="right"] { justify-self: end; }
 .ed-titlebar.ed-bar-centered > .ed-zone:empty { display: flex; }
-/* File / PEX / Lua / View / Help: words, each opening its menu. */
+/* File / Data / View / Logging / Help: compact menu bar words. */
 .ed-titlebar .ed-m {
   width: auto;
-  padding: 0 7px;
-  font-size: 12px;
+  min-width: 0;
+  min-height: 16px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  line-height: 1.2;
 }
 .ed-titlebar .ed-m[hidden],
 .ed-titlebar .ed-sel[hidden] { display: none; }
 /* The selection: "3 files selected ▾", on the right, only while rows are picked. */
-.ed-titlebar .ed-sel { width: auto; padding: 0 8px; gap: 6px; font-size: 12px; color: var(--fg); }
+.ed-titlebar .ed-sel { width: auto; min-height: 16px; padding: 0 5px; gap: 4px; font-size: 10.5px; color: var(--fg); }
 .ed-sel-tri { font-size: 10px; color: var(--dim); }
 
 /* A menu row: icon or tickbox, the label, its key on the right. */
@@ -268,11 +274,11 @@ table.s-table td:first-child { padding: 3px 4px; }
 .ed-menu .ed-mi.is-on .mi-label { color: var(--fg); }
 .ed-menu .ed-mi.mi-danger:not(:disabled) .mi-label { color: var(--red, #e5534b); }
 .ed-menu .mi-widget { padding: 3px 8px; }
-.btgw-bar { flex: 0 0 auto; display: flex; align-items: center; min-height: 28px; padding: 2px 6px; gap: 2px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.btgw-bar { flex: 0 0 auto; display: flex; align-items: center; min-height: 18px; padding: 1px 4px; gap: 1px; border-bottom: 1px solid var(--border); background: var(--panel); }
 .btgw-menu { max-height: min(75vh, 520px); overflow-y: auto; }
 @media (pointer: coarse) {
-  .ed-menu .ed-mi { min-height: 34px; padding: 5px 10px 5px 8px; }
-  .btgw-bar .btgw-m { min-height: 30px; padding: 0 9px; }
+  .ed-menu .ed-mi { min-height: 32px; padding: 4px 10px 4px 8px; }
+  .btgw-bar .ed-m, .ed-titlebar .ed-m { min-height: 19px; padding: 0 6px; }
 }
 .ed-menu hr { border: 0; border-top: 1px solid var(--border); margin: 3px 0; width: 100%; }
 .ed-menu .mi-group { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); padding: 5px 10px 2px; }
