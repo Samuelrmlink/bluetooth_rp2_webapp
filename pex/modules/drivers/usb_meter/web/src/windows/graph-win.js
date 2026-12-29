@@ -728,7 +728,6 @@ export class UsbMeterGraphWindow {
 
         const minIn = document.createElement('input');
         minIn.type = 'number';
-        minIn.inputMode = 'decimal';
         minIn.step = 'any';
         minIn.placeholder = 'Min (Auto)';
         minIn.className = 'um-lim-in um-lim-min';
@@ -739,7 +738,6 @@ export class UsbMeterGraphWindow {
 
         const maxIn = document.createElement('input');
         maxIn.type = 'number';
-        maxIn.inputMode = 'decimal';
         maxIn.step = 'any';
         maxIn.placeholder = 'Max (Auto)';
         maxIn.className = 'um-lim-in um-lim-max';
