@@ -556,7 +556,11 @@ export class UsbMeterPdWindow {
         arrow.textContent = activeSort.dir === 'desc' ? '▾' : '▴';
         btn.appendChild(arrow);
       }
-      // Tap/click sorts (asc -> desc -> default); horizontal drag > 6px reorders column
+      // Tap/click sorts (asc -> desc -> default); horizontal drag > 6px reorders column.
+      // Non-passive touchstart + selectstart preventDefault stops iOS Safari's
+      // long-press Copy/Look Up text selection callout on column headers.
+      btn.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+      btn.addEventListener('selectstart', (e) => e.preventDefault());
       btn.addEventListener('pointerdown', (e) => this._startHeaderPointer(e, c, th));
       btn.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -575,6 +579,8 @@ export class UsbMeterPdWindow {
       const handle = document.createElement('span');
       handle.className = 'um-col-resize';
       handle.title = 'Drag to resize; double-click to reset';
+      handle.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+      handle.addEventListener('selectstart', (e) => e.preventDefault());
       handle.addEventListener('pointerdown', (e) => this._startColResize(e, c, idx));
       handle.addEventListener('dblclick', (e) => {
         e.preventDefault();
@@ -591,12 +597,15 @@ export class UsbMeterPdWindow {
   }
 
   _startHeaderPointer(e, col, th) {
-    if (e.button > 0) return;
+    if (e.isPrimary === false || e.button > 0) return;
+    if (e.cancelable) e.preventDefault();
     const btn = e.currentTarget;
-    btn.setPointerCapture?.(e.pointerId);
+    const pid = e.pointerId;
+    try { btn.setPointerCapture?.(pid); } catch {}
     const x0 = e.clientX;
     let dragging = false;
     let dropTarget = null; // { key, after }
+    let done = false;
 
     const clearMarks = () => {
       for (const h of this._thead.querySelectorAll?.('th[data-key]') || []) {
@@ -605,13 +614,13 @@ export class UsbMeterPdWindow {
     };
 
     const move = (ev) => {
-      if (ev.pointerId !== e.pointerId) return;
+      if (done || (pid != null && ev.pointerId != null && ev.pointerId !== pid)) return;
       if (!dragging && Math.abs(ev.clientX - x0) >= DRAG_PX) {
         dragging = true;
         th.classList.add('is-dragging');
       }
       if (!dragging) return;
-      ev.preventDefault();
+      if (ev.cancelable) ev.preventDefault();
       clearMarks();
       th.classList.add('is-dragging');
       const headers = [...(this._thead.querySelectorAll?.('th[data-key]') || [])];
@@ -629,18 +638,26 @@ export class UsbMeterPdWindow {
       }
     };
 
+    const hasWin = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
     const finish = (ev) => {
-      if (ev && ev.pointerId !== e.pointerId) return;
+      if (done) return;
+      if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+      done = true;
       btn.removeEventListener('pointermove', move);
       btn.removeEventListener('pointerup', finish);
       btn.removeEventListener('pointercancel', finish);
-      try { btn.releasePointerCapture?.(e.pointerId); } catch {}
+      if (hasWin) {
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+      }
+      try { btn.releasePointerCapture?.(pid); } catch {}
       clearMarks();
       if (!dragging) {
         if (ev?.type === 'pointerup') pdColumns.cycleSort(col.key);
         return;
       }
-      if (dropTarget) {
+      if (ev?.type !== 'pointercancel' && dropTarget) {
         const vis = pdColumns.visible().map((c) => c.key);
         const targetIdx = vis.indexOf(dropTarget.key);
         const beforeKey = dropTarget.after ? (vis[targetIdx + 1] || null) : dropTarget.key;
@@ -651,33 +668,48 @@ export class UsbMeterPdWindow {
     btn.addEventListener('pointermove', move);
     btn.addEventListener('pointerup', finish);
     btn.addEventListener('pointercancel', finish);
+    if (hasWin) {
+      window.addEventListener('pointermove', move, { capture: true, passive: false });
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+    }
   }
 
   _startColResize(e, col, idx) {
-    if (e.button > 0) return;
-    e.preventDefault();
+    if (e.isPrimary === false || e.button > 0) return;
+    if (e.cancelable) e.preventDefault();
     e.stopPropagation();
     const handle = e.currentTarget;
     const colEl = this._colEls?.[idx];
     if (!colEl) return;
-    handle.setPointerCapture?.(e.pointerId);
+    const pid = e.pointerId;
+    try { handle.setPointerCapture?.(pid); } catch {}
     const x0 = e.clientX;
     const w0 = widthOf(pdColumns.state, col.key);
     let w = w0;
+    let done = false;
     this._table.classList.add('is-resizing');
     handle.classList.add('is-active');
     const move = (ev) => {
-      if (ev.pointerId !== e.pointerId) return;
+      if (done || (pid != null && ev.pointerId != null && ev.pointerId !== pid)) return;
       w = clampWidth(w0 + ev.clientX - x0);
       colEl.style.width = `${w}px`;
-      ev.preventDefault();
+      if (ev.cancelable) ev.preventDefault();
     };
+    const hasWin = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
     const finish = (ev) => {
-      if (ev && ev.pointerId !== e.pointerId) return;
+      if (done) return;
+      if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+      done = true;
       handle.removeEventListener('pointermove', move);
       handle.removeEventListener('pointerup', finish);
       handle.removeEventListener('pointercancel', finish);
-      try { handle.releasePointerCapture?.(e.pointerId); } catch {}
+      if (hasWin) {
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+      }
+      try { handle.releasePointerCapture?.(pid); } catch {}
       this._table.classList.remove('is-resizing');
       handle.classList.remove('is-active');
       if (w !== w0) pdColumns.width(col.key, w);
@@ -685,6 +717,11 @@ export class UsbMeterPdWindow {
     handle.addEventListener('pointermove', move);
     handle.addEventListener('pointerup', finish);
     handle.addEventListener('pointercancel', finish);
+    if (hasWin) {
+      window.addEventListener('pointermove', move, { capture: true, passive: false });
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+    }
   }
 
   // Keyboard integration via BTGW's attachKeys hook (PeerApp-safe!)
