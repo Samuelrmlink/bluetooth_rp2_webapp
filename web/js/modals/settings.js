@@ -94,7 +94,7 @@ export function guardTapOnlySelect(selectEl, { nearEl = null, swipePx = SWIPE_PX
     touchSwiped = false;
     if (wasSwiped) {
       markSwiped();
-      e.preventDefault();
+      if (e.cancelable) e.preventDefault();
       selectEl.blur?.();
     }
   };

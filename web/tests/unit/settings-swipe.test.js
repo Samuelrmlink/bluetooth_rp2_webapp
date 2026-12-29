@@ -21,6 +21,7 @@ class FakeTarget {
     let stopped = false;
     const e = {
       type,
+      cancelable: true,
       preventDefault() { prevented = true; },
       stopImmediatePropagation() { stopped = true; },
       ...ev,
