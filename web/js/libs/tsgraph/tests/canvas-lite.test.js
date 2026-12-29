@@ -14,12 +14,14 @@ import {
 import { LockStepChartGroup } from '../src/chart-lite.js';
 import { LiveRingDataSource, MemoryDataSource } from '../src/datasource-lite.js';
 import { TSGRAPH_CSS } from '../src/styles.js';
+import { buildSeries } from '../src/log/view.js';
 import {
   buildUsbMeterGraphConfig,
   AdaptiveChartGroup,
 } from '../../../../../pex/modules/drivers/usb_meter/web/src/chart.js';
 import { defaultChannels } from '../../../../../pex/modules/drivers/usb_meter/web/src/protocol.js';
 import { AdcRing } from '../../../../../pex/modules/drivers/usb_meter/web/src/ring.js';
+import { UsbMeterStore } from '../../../../../pex/modules/drivers/usb_meter/web/src/state.js';
 
 function createMockCanvasEnv() {
   const ctxOps = [];
@@ -402,4 +404,143 @@ test('USB Meter Graph: default Combined shared-axis, Independent left Y-axes (V+
   assert.ok(cfg.plots[0].axes.every((a) => a.side === 'left' && !!a.color));
 
   chart.destroy();
+});
+
+test('Sample-rate switching (1000<->2 SPS, 50<->2 SPS), dropped samples, and extreme zoom-in/out never erase graph lines', () => {
+  const { MockEl, ctxOps } = createMockCanvasEnv();
+
+  // 1. Mixed-rate BUCKETED window: 3s @ 1000 SPS (3000 pts) followed by 5s @ 2 SPS (10 pts)
+  const ringHiLo = new AdcRing(4096);
+  const t0 = 10_000_000;
+  let seq = 0;
+  for (let i = 0; i < 3000; i++) {
+    ringHiLo.push({ tUs: t0 + i * 1000, seq: seq++, vbusUv: 20_000_000, iUa: 100_000, energyNwh: 0 });
+  }
+  for (let i = 1; i <= 10; i++) {
+    ringHiLo.push({ tUs: t0 + 3_000_000 + i * 500_000, seq: seq++, vbusUv: 20_100_000, iUa: 120_000, energyNwh: 0 });
+  }
+  const serBucket = buildSeries({
+    a: t0,
+    b: t0 + 8_000_000,
+    t0Us: t0,
+    plotPx: 600,
+    ring: ringHiLo,
+    channels: [0, 1],
+  });
+  assert.equal(serBucket.bucketed, true);
+  const vBucket = serBucket.ys[0];
+  let nanCount = 0;
+  let tailFinite = 0;
+  for (let i = 0; i < serBucket.xs.length; i++) {
+    if (Number.isNaN(vBucket[i])) nanCount++;
+    else if (serBucket.xs[i] >= 3.0) tailFinite++;
+  }
+  assert.equal(nanCount, 0, 'bucketed mixed 1000->2 SPS window must have ZERO spurious NaN gaps');
+  assert.ok(tailFinite >= 9, `2 SPS tail must remain fully present (${tailFinite} pts)`);
+
+  // Explicit break in bucketed mode STILL emits a clean NaN separator
+  const serBreak = buildSeries({
+    a: t0,
+    b: t0 + 8_000_000,
+    t0Us: t0,
+    plotPx: 600,
+    ring: ringHiLo,
+    channels: [0],
+    breaks: [{ from: t0 + 1_000_000, to: t0 + 2_000_000, kind: 'nodata' }],
+  });
+  assert.ok([...serBreak.ys[0]].some((v) => Number.isNaN(v)), 'explicit nodata break still produces NaN gap');
+
+  // 2. Mixed-rate DIRECT window: 8s @ 50 SPS (400 pts) followed by 2s @ 2 SPS (4 pts) + dropped samples
+  const ringMidLo = new AdcRing(1024);
+  for (let i = 0; i < 400; i++) {
+    if (i === 100 || i === 101 || i === 102) continue; // dropped 3 samples
+    ringMidLo.push({ tUs: t0 + i * 20_000, seq: i, vbusUv: 12_000_000, iUa: 500_000, energyNwh: 0 });
+  }
+  for (let i = 1; i <= 4; i++) {
+    ringMidLo.push({ tUs: t0 + 8_000_000 + i * 500_000, seq: 400 + i, vbusUv: 12_200_000, iUa: 550_000, energyNwh: 0 });
+  }
+  const serDirect = buildSeries({
+    a: t0,
+    b: t0 + 10_000_000,
+    t0Us: t0,
+    plotPx: 600,
+    ring: ringMidLo,
+    channels: [0, 1],
+  });
+  assert.equal(serDirect.bucketed, false);
+  assert.equal([...serDirect.ys[0]].filter((v) => Number.isNaN(v)).length, 0, 'direct 50->2 SPS + dropped samples must have ZERO NaN breaks');
+
+  // 3. Extreme zoom-in narrower than sample period: 2 SPS (500 ms step) zoomed to a 100 ms window [5.15s .. 5.25s]
+  const serZoomIn = buildSeries({
+    a: t0 + 5_150_000,
+    b: t0 + 5_250_000,
+    t0Us: t0,
+    plotPx: 600,
+    ring: ringHiLo,
+    channels: [0],
+  });
+  assert.ok(serZoomIn.xs.length >= 2, `zooming into 100ms between 500ms samples must include bracketing points (got ${serZoomIn.xs.length})`);
+  assert.ok(serZoomIn.xs[0] <= 5.15 && serZoomIn.xs[serZoomIn.xs.length - 1] >= 5.25, 'bracketing samples span full zoomed viewport');
+
+  // 4. CanvasPlot decimated mode (dec = true) still draws isolated points around breaks
+  const mount = new MockEl('div');
+  const plot = new CanvasPlot({
+    width: 200,
+    height: 150,
+    series: [{}, { label: 'V', scale: 'y', stroke: '#4fd07f', width: 2 }],
+    scales: { x: { min: 0, max: 10 }, y: { min: 0, max: 25 } },
+    axes: [{ scale: 'x' }, { scale: 'y', side: 3 }],
+  }, null, mount);
+  ctxOps.length = 0;
+  const xs = [];
+  const ys = [];
+  for (let i = 0; i < 600; i++) {
+    xs.push(i * (10 / 600));
+    ys.push(i === 300 ? 12 : (i >= 295 && i <= 305 ? null : 20));
+  }
+  plot.setData([xs, ys], false);
+  assert.ok(ctxOps.some((o) => o.op === 'arc'), 'decimated mode renders isolated point as visible dot');
+  assert.ok(ctxOps.filter((o) => o.op === 'lineTo').length > 50, 'decimated mode draws continuous line segments');
+  plot.destroy();
+
+  // 5. UsbMeterStore rate switching 1000->2 SPS and 2->1000 SPS creates ZERO bogus ringHoles
+  const store = new UsbMeterStore({
+    ws: { connected: true, on: () => () => {}, call: async () => ({ ok: true }) },
+    bus: { on: () => () => {} },
+    addWindow() {},
+    removeWindow() {},
+    log() {},
+  }, {});
+  store._upsertMeter({
+    dev_id: 1,
+    serial: 'SN1',
+    model: 'KM003C',
+    sps: 1000,
+    streaming: true,
+    channels: defaultChannels({}),
+  });
+  const m = store.meters.get(1);
+  store._recordBatchGaps(m, [
+    { tUs: 1_000_000, seq: 10 },
+    { tUs: 1_001_000, seq: 11 },
+  ]);
+  m.ring.pushSample(1_000_000, 10, [5_000_000, 100_000], 0, 0);
+  m.ring.pushSample(1_001_000, 11, [5_000_000, 100_000], 0, 0);
+  store.control(1, 'set_rate', { sps: 2 });
+  store._recordBatchGaps(m, [
+    { tUs: 1_501_000, seq: 100 },
+    { tUs: 2_001_000, seq: 101 },
+  ]);
+  m.ring.pushSample(1_501_000, 100, [5_000_000, 100_000], 0, 0);
+  m.ring.pushSample(2_001_000, 101, [5_000_000, 100_000], 0, 0);
+  assert.equal(m.ringHoles.length, 0, 'switching 1000 -> 2 SPS creates zero bogus ringHoles');
+  store.control(1, 'set_rate', { sps: 1000 });
+  store._recordBatchGaps(m, [
+    { tUs: 2_501_000, seq: 500 },
+    { tUs: 2_502_000, seq: 501 },
+  ]);
+  m.ring.pushSample(2_501_000, 500, [5_000_000, 100_000], 0, 0);
+  m.ring.pushSample(2_502_000, 501, [5_000_000, 100_000], 0, 0);
+  assert.equal(m.ringHoles.length, 0, 'switching 2 -> 1000 SPS creates zero bogus ringHoles');
+  store.dispose();
 });

@@ -995,7 +995,11 @@ export class UsbMeterStore {
   }
 
   _gapThresholdUs(session) {
-    const periodUs = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
+    let effSps = session.desc.sps > 0 ? session.desc.sps : 50;
+    if (session.rateSwitchGraceUntil && Date.now() < session.rateSwitchGraceUntil && session.prevSps > 0) {
+      effSps = Math.min(effSps, session.prevSps);
+    }
+    const periodUs = 1e6 / effSps;
     return Math.max(150_000, Math.min(RESUME_GAP_US, 10 * periodUs));
   }
 
@@ -1046,9 +1050,10 @@ export class UsbMeterStore {
     if (!Array.isArray(batch) || !batch.length) return false;
     let sawGap = this._recordGapIfNeeded(session, batch[0].tUs);
     const first = batch[0];
+    const inRateGrace = !!(session.rateSwitchGraceUntil && Date.now() < session.rateSwitchGraceUntil);
     // Detect dropped WS frames via hardware/decimator seq discontinuities
     // (catches 20-200 ms dropped frames at 50-1000 SPS even below time threshold).
-    if (session.haveAdcSeq && Number.isFinite(first.seq) && first.seq > session.lastAdcSeq + 1) {
+    if (!inRateGrace && session.haveAdcSeq && Number.isFinite(first.seq) && first.seq > session.lastAdcSeq + 1) {
       const missed = first.seq - session.lastAdcSeq - 1;
       if (missed >= 2 && missed < 100_000 && first.tUs > session.lastAdcUs) {
         this._pushRingHole(session, session.lastAdcUs, first.tUs);
@@ -1062,7 +1067,7 @@ export class UsbMeterStore {
       const curT = batch[i].tUs;
       const prevSeq = batch[i - 1].seq;
       const curSeq = batch[i].seq;
-      const seqGap = Number.isFinite(prevSeq) && Number.isFinite(curSeq)
+      const seqGap = !inRateGrace && Number.isFinite(prevSeq) && Number.isFinite(curSeq)
         && curSeq > prevSeq + 1 && (curSeq - prevSeq - 1) >= 2 && (curSeq - prevSeq - 1) < 100_000;
       if ((curT - prevT > thresh) || (seqGap && curT > prevT)) {
         this._pushRingHole(session, prevT, curT);
@@ -2236,6 +2241,11 @@ export class UsbMeterStore {
     if ((cmd === 'set_rate' || cmd === 'start') && m) {
       const reqSps = Number(extra?.sps);
       if (Number.isFinite(reqSps) && reqSps > 0) {
+        m.prevSps = m.desc.sps || reqSps;
+        m.rateSwitchGraceUntil = Date.now() + 2500;
+        m.haveAdcSeq = false;
+        m.adaptiveMaxSps = 0;
+        m.dropWinCount = 0;
         m.desc.sps = reqSps;
         m.pendingSps = reqSps;
         m.ratePendingUntil = Date.now() + 1500;

@@ -266,15 +266,16 @@ export class CanvasPlot {
       const yS = height / (ySc.max - ySc.min), lim = Math.min(i1, ys.length), iso = [];
       ctx.strokeStyle = s.stroke; ctx.lineWidth = Math.max(1, s.width * dpr); ctx.setLineDash?.(s.dash ? s.dash.map((d) => d * dpr) : []); ctx.beginPath();
       let inS = false, col = -1e9, cf = 0, cmn = 0, cmx = 0, clY = 0, cn = 0, sl = 0, px0 = 0, py0 = 0;
-      const fl = () => { if (!cn) return; const x = col + 0.5; inS ? ctx.lineTo(x, cf) : (ctx.moveTo(x, cf), inS = true); if (cmn !== cf) ctx.lineTo(x, cmn); if (cmx !== cmn) ctx.lineTo(x, cmx); if (clY !== cmx) ctx.lineTo(x, clY); cn = 0; };
+      const fl = () => { if (!cn) return; const x = col + 0.5; inS ? ctx.lineTo(x, cf) : (ctx.moveTo(x, cf), inS = true); if (cmn !== cf) ctx.lineTo(x, cmn); if (cmx !== cmn) ctx.lineTo(x, cmx); if (clY !== cmx) ctx.lineTo(x, clY); sl += cmn !== cmx ? 2 : 1; px0 = x; py0 = cf; cn = 0; };
       for (let i = i0; i < lim; i++) {
         const yv = ys[i], xv = xs[i];
-        if (yv == null || !fin(yv) || !fin(xv)) { if (dec) { fl(); inS = false; } else { if (sl === 1) iso.push([px0, py0]); sl = 0; } continue; }
+        if (yv == null || !fin(yv) || !fin(xv)) { if (dec) { fl(); inS = false; } if (sl === 1) iso.push([px0, py0]); sl = 0; continue; }
         const px = left + (xv - xSc.min) * xS, py = top + (ySc.max - yv) * yS;
         if (dec) { const c = Math.floor(px); if (c !== col) { fl(); col = c; cf = cmn = cmx = clY = py; cn = 1; } else { if (py < cmn) cmn = py; if (py > cmx) cmx = py; clY = py; cn++; } }
         else { sl ? ctx.lineTo(px, py) : ctx.moveTo(px, py); sl++; px0 = px; py0 = py; }
       }
-      if (dec) fl(); else if (sl === 1) iso.push([px0, py0]);
+      if (dec) fl();
+      if (sl === 1) iso.push([px0, py0]);
       ctx.stroke();
       if (iso.length) { ctx.fillStyle = s.stroke; const r = Math.max(2, s.width * dpr * 1.4); for (const [px, py] of iso) { dot(ctx, px, py, r); ctx.fill(); } }
     }

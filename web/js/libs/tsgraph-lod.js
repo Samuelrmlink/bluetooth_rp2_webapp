@@ -1206,10 +1206,17 @@ function buildSeries(o) {
   const ringSlices = [];
   let count = 0;
   if (ring) {
+    const holes = o.holes || [];
+    const crossesHole = (t1, t2) => {
+      for (const h of holes) if (h[0] < t2 && h[1] > t1) return true;
+      return false;
+    };
     const rWindows = rawBeatsRing ? subtractIntervals(a, b + 1, rawCovered) : [[a, b + 1]];
     for (const [rw0, rw1] of rWindows) {
-      const s0 = ring.lowerBound(rw0);
-      const s1 = ring.lowerBound(rw1);
+      let s0 = ring.lowerBound(rw0);
+      let s1 = ring.lowerBound(rw1);
+      if (rw0 <= a && s0 > 0 && (s0 >= ring.n || ring.timeAt(s0) > rw0) && !crossesHole(ring.timeAt(s0 - 1), rw0)) s0 -= 1;
+      if (rw1 >= b && s1 > s0 && s1 < ring.n && ring.timeAt(s1 - 1) < b && !crossesHole(ring.timeAt(s1 - 1), ring.timeAt(s1))) s1 += 1;
       if (s1 > s0) {
         ringSlices.push([s0, s1]);
         count += s1 - s0;
@@ -1438,11 +1445,38 @@ function buildSeries(o) {
       }
     }
   }
+  const broken = new Uint8Array(nOut);
   for (const br of o.breaks || []) {
     if (br.kind === "refining") continue;
     const k0 = Math.ceil((br.from - t0Us) / bucketUs) - firstB;
     const k1 = Math.floor((br.to - t0Us) / bucketUs) - firstB - 1;
-    for (let k = Math.max(0, k0); k <= Math.min(nOut - 1, k1); k++) w[k] = 0;
+    for (let k = Math.max(0, k0); k <= Math.min(nOut - 1, k1); k++) {
+      w[k] = 0;
+      broken[k] = 1;
+    }
+  }
+  const keptIdx = [];
+  const oldToNew = new Int32Array(nOut).fill(-1);
+  let sawValid = false;
+  let pendingBreakK = -1;
+  for (let k = 0; k < nOut; k++) {
+    if (w[k] > 0) {
+      if (sawValid && pendingBreakK >= 0) {
+        keptIdx.push(-1 - pendingBreakK);
+        pendingBreakK = -1;
+      }
+      oldToNew[k] = keptIdx.length;
+      keptIdx.push(k);
+      sawValid = true;
+    } else if (broken[k] && sawValid && pendingBreakK < 0) {
+      pendingBreakK = k;
+    }
+  }
+  const nComp = keptIdx.length;
+  const xsOut = new Float64Array(nComp);
+  for (let j = 0; j < nComp; j++) {
+    const srcK = keptIdx[j] >= 0 ? keptIdx[j] : -1 - keptIdx[j];
+    xsOut[j] = xs[srcK];
   }
   const ys = new Array(nCh).fill(null);
   const lo = new Array(nCh).fill(Infinity);
@@ -1457,25 +1491,26 @@ function buildSeries(o) {
     const s = sums.get(ch);
     const mn = mins.get(ch);
     const mx = maxs.get(ch);
-    const y = new Float64Array(nOut);
-    const yMin = new Float64Array(nOut);
-    const yMax = new Float64Array(nOut);
+    const y = new Float64Array(nComp);
+    const yMin = new Float64Array(nComp);
+    const yMax = new Float64Array(nComp);
     let clo = Infinity;
     let chi = -Infinity;
-    for (let k = 0; k < nOut; k++) {
-      if (w[k] > 0) {
+    for (let j = 0; j < nComp; j++) {
+      const k = keptIdx[j];
+      if (k >= 0 && w[k] > 0) {
         const val = s[k] / w[k];
         const loV = Number.isFinite(mn[k]) ? Math.min(val, mn[k]) : val;
         const hiV = Number.isFinite(mx[k]) ? Math.max(val, mx[k]) : val;
-        y[k] = val;
-        yMin[k] = loV;
-        yMax[k] = hiV;
+        y[j] = val;
+        yMin[j] = loV;
+        yMax[j] = hiV;
         if (loV < clo) clo = loV;
         if (hiV > chi) chi = hiV;
       } else {
-        y[k] = NaN;
-        yMin[k] = NaN;
-        yMax[k] = NaN;
+        y[j] = NaN;
+        yMin[j] = NaN;
+        yMax[j] = NaN;
       }
     }
     if (ch === CH_IDX_POWER) powerMean = y;
@@ -1498,18 +1533,18 @@ function buildSeries(o) {
     const liveTailInView = !!(ring && r1 === ring.n && ring.n > 0);
     let anchorWh = null;
     let anchorIdx = -1;
-    if (tailLiveEnergyK >= 0 && tailLiveEnergyNwh !== 0 && w[tailLiveEnergyK] > 0) {
+    if (tailLiveEnergyK >= 0 && tailLiveEnergyNwh !== 0 && oldToNew[tailLiveEnergyK] >= 0) {
       anchorWh = tailLiveEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyK;
+      anchorIdx = oldToNew[tailLiveEnergyK];
     } else if (hasAnyEnergy && liveTailInView && Number.isFinite(o.anchorEnergyNwh)) {
       anchorWh = o.anchorEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyK >= 0 && w[tailLiveEnergyK] > 0 ? tailLiveEnergyK : -1;
-    } else if (lastNonZeroEnergyK >= 0 && w[lastNonZeroEnergyK] > 0) {
+      anchorIdx = tailLiveEnergyK >= 0 && oldToNew[tailLiveEnergyK] >= 0 ? oldToNew[tailLiveEnergyK] : -1;
+    } else if (lastNonZeroEnergyK >= 0 && oldToNew[lastNonZeroEnergyK] >= 0) {
       anchorWh = lastNonZeroEnergyNwh * 1e-9;
-      anchorIdx = lastNonZeroEnergyK;
+      anchorIdx = oldToNew[lastNonZeroEnergyK];
     }
     const initialWh = anchorWh === null && ring && r0 > 0 && !segs.length ? integrateRingPrefixWh(ring, r0, maxGapSec) : 0;
-    const ey = integrateEnergyWh(xs, powerMean, {
+    const ey = integrateEnergyWh(xsOut, powerMean, {
       maxGapSec: Math.max(maxGapSec, bucketS * 1.5, rollupS * 1.5),
       initialWh,
       anchorWh,
@@ -1517,8 +1552,8 @@ function buildSeries(o) {
     });
     let elo = Infinity;
     let ehi = -Infinity;
-    for (let k = 0; k < nOut; k++) {
-      const val = ey[k];
+    for (let j = 0; j < nComp; j++) {
+      const val = ey[j];
       if (val < elo) elo = val;
       if (val > ehi) ehi = val;
     }
@@ -1527,7 +1562,7 @@ function buildSeries(o) {
     hiMap.set(CH_IDX_ENERGY, ehi);
   }
   return finalizeDeclarativeSeries(
-    { xs, ys, lo, hi, ysMap, yMinMap, yMaxMap, loMap, hiMap, bucketed: true, points: count },
+    { xs: xsOut, ys, lo, hi, ysMap, yMinMap, yMaxMap, loMap, hiMap, bucketed: true, points: count },
     o,
     maxRollupBucketUs,
     bucketS
@@ -1614,10 +1649,12 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
   let tailLiveEnergyIdx = -1;
   let tailLiveEnergyNwh = 0;
   let hasAnyEnergy = Number.isFinite(o.anchorEnergyNwh) && o.anchorEnergyNwh !== 0;
+  let prevDt = 0;
   const put = (t, curBucketUs, get, getMin, getMax, getEnergy, isLive) => {
     const seamTol = !prevIsLive && isLive ? Math.max(histCadenceUs, liveCadenceUs) : 0;
-    const effGapUs = Math.max(gapUs, prevBucketUs * 2.5, curBucketUs * 2.5, seamTol);
-    if (n > 0 && (t - prevT > effGapUs || across(prevT, t))) {
+    const effGapUs = Math.max(2e6, gapUs, prevDt * 6, prevBucketUs * 2.5, curBucketUs * 2.5, seamTol);
+    const dt = prevT > -Infinity ? t - prevT : 0;
+    if (n > 0 && (dt > effGapUs || across(prevT, t))) {
       xs[n] = ((prevT + t) / 2 - t0Us) * 1e-6;
       for (let ci = 0; ci < directChs.length; ci++) {
         const ch = directChs[ci];
@@ -1628,6 +1665,7 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
       if (pArr) pArr[n] = NaN;
       n++;
     }
+    if (dt > 0 && dt <= effGapUs) prevDt = dt;
     xs[n] = (t - t0Us) * 1e-6;
     for (let ci = 0; ci < directChs.length; ci++) {
       const ch = directChs[ci];

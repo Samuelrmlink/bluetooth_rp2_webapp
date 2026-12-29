@@ -403,6 +403,9 @@ var CanvasPlot = class {
         if (cmn !== cf) ctx.lineTo(x, cmn);
         if (cmx !== cmn) ctx.lineTo(x, cmx);
         if (clY !== cmx) ctx.lineTo(x, clY);
+        sl += cmn !== cmx ? 2 : 1;
+        px0 = x;
+        py0 = cf;
         cn = 0;
       };
       for (let i = i0; i < lim; i++) {
@@ -411,10 +414,9 @@ var CanvasPlot = class {
           if (dec) {
             fl();
             inS = false;
-          } else {
-            if (sl === 1) iso.push([px0, py0]);
-            sl = 0;
           }
+          if (sl === 1) iso.push([px0, py0]);
+          sl = 0;
           continue;
         }
         const px = left + (xv - xSc.min) * xS, py = top + (ySc.max - yv) * yS;
@@ -439,7 +441,7 @@ var CanvasPlot = class {
         }
       }
       if (dec) fl();
-      else if (sl === 1) iso.push([px0, py0]);
+      if (sl === 1) iso.push([px0, py0]);
       ctx.stroke();
       if (iso.length) {
         ctx.fillStyle = s.stroke;
