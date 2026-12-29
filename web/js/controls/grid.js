@@ -116,6 +116,53 @@ export class Grid {
     this._commit();
   }
 
+  // Standardized View -> Columns submenu spec for MenuBar consumers.
+  columnsMenuItems({ includeDialog = false } = {}) {
+    const items = [];
+    const groups = new Set(this.columns.filter((c) => !c.pinned && !c.fixed).map((c) => c.group || ''));
+    const multiGroup = groups.size > 1;
+    let lastGroup = null;
+    for (const c of this.columns) {
+      if (c.pinned || c.fixed) continue;
+      if (multiGroup && (c.group || '') !== lastGroup) {
+        lastGroup = c.group || '';
+        if (lastGroup) items.push({ group: lastGroup });
+      }
+      items.push({ act: `col:${c.key}`, label: c.label, check: true, keepOpen: true, noPin: true });
+    }
+    items.push('-');
+    if (includeDialog) items.push({ act: 'cols-dlg', label: 'Columns Dialog…', noPin: true });
+    items.push({ act: 'cols-reset', label: 'Reset Columns', noPin: true });
+    return items;
+  }
+
+  // Populates checked/disabled states for columnsMenuItems(), preventing hiding the last column.
+  columnMenuStates(map) {
+    const visCount = this.visible.filter((c) => !c.pinned && !c.fixed).length;
+    for (const c of this.columns) {
+      if (c.pinned || c.fixed) continue;
+      const shown = !this.isHidden(c.key);
+      map.set(`col:${c.key}`, { checked: shown, disabled: shown && visCount <= 1 });
+    }
+  }
+
+  // Handles col:<key>, cols-reset, and cols-dlg actions from a MenuBar.
+  handleColumnAction(act, onDialog) {
+    if (act === 'cols-reset') { this.reset(); return true; }
+    if (act === 'cols-dlg') { onDialog?.(); return true; }
+    if (act.startsWith('col:')) {
+      const key = act.slice(4);
+      const col = this.columns.find((c) => c.key === key);
+      if (!col || col.pinned || col.fixed) return true;
+      const shown = !this.isHidden(key);
+      const visCount = this.visible.filter((c) => !c.pinned && !c.fixed).length;
+      if (shown && visCount <= 1) return true;
+      this.setHidden(key, shown);
+      return true;
+    }
+    return false;
+  }
+
   // A data row's trailing cell, under the spacer: windows append it so the row
   // reads to the edge (borders, hover) like the header does.
   appendSpacer(tr) {

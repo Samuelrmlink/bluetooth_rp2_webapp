@@ -24,6 +24,7 @@ import { GattEventsView } from './gattevents.js';
 import { makeSplitter, clamp } from '../splitter.js';
 import { copyText } from '../clipboard.js';
 import { isTextField } from '../nav.js';
+import { MenuBar } from '../controls/menubar.js';
 
 const OP_DATA_MAX = 244;            // the firmware's per-op limit (src/bt/le/central.c)
 const BADGES = [['read', 'R'], ['write', 'W'], ['write_no_response', 'w'], ['notify', 'N'], ['indicate', 'I']];
@@ -52,16 +53,7 @@ export class GattWindow {
     this._dirty = true;
 
     el.innerHTML = `
-      <div class="pane-bar g-bar">
-        <select class="g-dev" aria-label="Device"></select>
-        <button type="button" class="pane-btn g-disconnect">Disconnect</button>
-        <span class="dim g-note"></span>
-        <span class="spacer"></span>
-        <button type="button" class="pane-btn g-u128" aria-pressed="false" title="Show 128-bit UUIDs in full">UUID-128</button>
-        <button type="button" class="pane-btn g-mtu" title="Request a new ATT MTU for this connection" disabled></button>
-        <button type="button" class="pane-btn g-ev" aria-pressed="false" title="Show GATT events beside the tree (tabbed view)" hidden>Events</button>
-        <button type="button" class="pane-btn g-axis" title="Side by side / stacked" hidden></button>
-      </div>
+      <div class="gatt-bar-host"></div>
       <div class="gatt-body">
         <div class="gatt-tree" role="tree" aria-label="Services and characteristics"></div>
         <div class="splitter g-split" hidden></div>
@@ -85,16 +77,14 @@ export class GattWindow {
         <div class="g-mtu-status dim" role="status" aria-live="polite"></div>
       </div>`;
     const q = (s) => el.querySelector(s);
-    this._dev = q('.g-dev');
-    this._note = q('.g-note');
+    this._barHost = q('.gatt-bar-host');
+    this._note = document.createElement('span');
+    this._note.className = 'dim g-note';
+    this._note.style.cssText = 'font-size:11px;padding:0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
     this._tree = q('.gatt-tree');
     this._body = q('.gatt-body');
     this._split = q('.g-split');
     this._host = q('.gatt-events-host');
-    this._u128 = q('.g-u128');
-    this._mtuBtn = q('.g-mtu');
-    this._evBtn = q('.g-ev');
-    this._axisBtn = q('.g-axis');
     this._uuidMenu = q('.g-uuid-menu');
     this._copyMenu = q('.g-copy-menu');
     this._mtuMenu = q('.g-mtu-menu');
@@ -103,19 +93,13 @@ export class GattWindow {
     this._mtuStatusKind = '';
     this._mtuBusy = false;
     this._mtuTargetAddr = '';
+    this._devSig = '';
 
-    this._dev.addEventListener('change', () => this.showDevice(this._dev.value));
-    q('.g-disconnect').addEventListener('click', () => {
-      if (this.addr) this.ws.call('dev.disconnect', { device: this.addr }).catch((e) => this.app.log('!', e.message));
-    });
-    this._u128.addEventListener('click', () => this.app.setPref('gattUuid128', !this.app.prefs.gattUuid128));
-    this._mtuBtn.addEventListener('click', () => this._openMtuMenu());
+    this._initMenuBar();
     this._mtuMenu.querySelector('.g-mtu-form').addEventListener('submit', (e) => {
       e.preventDefault();
       this._requestMtu();
     });
-    this._evBtn.addEventListener('click', () => this._setSplit({ on: !this._splitPref().on }));
-    this._axisBtn.addEventListener('click', () => this._setSplit({ axis: this._splitPref().axis === 'x' ? 'y' : 'x' }));
     q('.g-uuid-copy').addEventListener('click', async () => {
       const ok = await copyText(q('.g-uuid-full').textContent);
       this._note.textContent = ok ? 'UUID copied' : 'Could not copy';
@@ -370,7 +354,8 @@ export class GattWindow {
     inp.max = String(this._mtuCeiling);
     infoEl.textContent = `Current: ${cur} (range 23–${this._mtuCeiling})`;
     this._setMtuStatus(this._mtuStatus, this._mtuStatusKind);
-    this.app.popover.toggle(this._mtuBtn, this._mtuMenu, 'gatt-mtu');
+    const anchor = this.menuBar?.el?.querySelector('[data-menu="device"]') || this._note;
+    this.app.popover.toggle(anchor, this._mtuMenu, 'gatt-mtu');
     const info = await this.ws.call('bt.mtu').catch(() => null);
     if (info && Number.isFinite(info.ceiling)) {
       this._mtuCeiling = info.ceiling;
@@ -653,22 +638,144 @@ export class GattWindow {
     this._layoutSplit();
   }
 
+  _buildMenus(conn = []) {
+    const devItems = conn.length
+      ? conn.map((d) => ({
+          act: `dev:${d.addr}`,
+          label: d.name ? `${d.name} · ${d.addr}` : d.addr,
+          radio: true,
+          noPin: true,
+        }))
+      : [{ act: 'dev:none', label: 'No device connected', noPin: true }];
+
+    return [
+      {
+        id: 'device',
+        label: 'Device',
+        items: [
+          { sub: 'devs', label: 'Select Device', items: devItems },
+          { act: 'mtu', label: 'Request ATT MTU…' },
+          '-',
+          { act: 'disconnect', label: 'Disconnect', danger: true },
+        ],
+      },
+      {
+        id: 'view',
+        label: 'View',
+        items: [
+          { act: 'u128', label: 'Full 128-bit UUIDs', check: true, keepOpen: true },
+          '-',
+          { act: 'expand-all', label: 'Expand All Services' },
+          { act: 'collapse-all', label: 'Collapse All Services' },
+          '-',
+          { act: 'split-ev', label: 'Split Events Panel', check: true, keepOpen: true },
+          {
+            sub: 'split-axis',
+            label: 'Split Orientation',
+            items: [
+              { act: 'axis:x', label: 'Side by side', radio: true, noPin: true },
+              { act: 'axis:y', label: 'Stacked', radio: true, noPin: true },
+            ],
+          },
+          '-',
+          { act: 'custombar', label: 'Customize toolbar…' },
+        ],
+      },
+    ];
+  }
+
+  _initMenuBar() {
+    const scope = this.ctx?.scope || '';
+    const id = scope ? `gatt${scope}` : 'gatt';
+    const opts = {
+      id,
+      prefKey: scope ? null : 'gattBar',
+      menus: this._buildMenus([]),
+      slots: { status: this._note },
+      slotMeta: [{ id: 'slot:status', label: 'Device status', face: 'Status' }],
+      defaultLayout: { left: ['m:device', 'm:view'], center: [], right: ['slot:status'] },
+      fixed: ['m:view'],
+      customizable: true,
+      getStates: () => this._menuStates(),
+      onAction: (act) => this._onMenuAction(act),
+    };
+    this.menuBar = this.app?.ui?.createMenuBar
+      ? this.app.ui.createMenuBar(opts)
+      : new MenuBar(this.app, opts);
+    this._barHost.replaceChildren(this.menuBar.el);
+    this.menuBar.sync();
+  }
+
+  _menuStates() {
+    const m = new Map();
+    const conn = this.store.connected();
+    const g = this._gatt();
+    const tabs = !!this.app.tabsMode;
+    const p = this._splitPref();
+    const splitOn = tabs && p.on;
+
+    m.set('dev:none', { disabled: true });
+    for (const d of conn) m.set(`dev:${d.addr}`, { checked: d.addr === this.addr });
+    m.set('mtu', {
+      label: g?.mtu ? `Request ATT MTU (${g.mtu})…` : 'Request ATT MTU…',
+      disabled: !this.addr || !conn.length,
+    });
+    m.set('disconnect', { disabled: !this.addr || !conn.length });
+    m.set('u128', { checked: !!this.app.prefs.gattUuid128 });
+    const hasSvcs = this._services().length > 0;
+    m.set('expand-all', { disabled: !hasSvcs });
+    m.set('collapse-all', { disabled: !hasSvcs });
+    m.set('split-ev', { checked: splitOn, hidden: !tabs });
+    m.set('axis:x', { checked: p.axis === 'x', hidden: !splitOn });
+    m.set('axis:y', { checked: p.axis === 'y', hidden: !splitOn });
+    return m;
+  }
+
+  _onMenuAction(act) {
+    if (act.startsWith('dev:')) {
+      const addr = act.slice(4);
+      if (addr && addr !== 'none') this.showDevice(addr);
+      return;
+    }
+    if (act === 'mtu') { this._openMtuMenu(); return; }
+    if (act === 'disconnect') {
+      if (this.addr) this.ws.call('dev.disconnect', { device: this.addr }).catch((e) => this.app.log('!', e.message));
+      return;
+    }
+    if (act === 'u128') {
+      this.app.setPref('gattUuid128', !this.app.prefs.gattUuid128);
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'expand-all') {
+      this.shut.clear();
+      this._struct = true;
+      this._dirty = true;
+      return;
+    }
+    if (act === 'collapse-all') {
+      this.shut.clear();
+      for (const s of this._services()) this.shut.add(`svc:${s.id}`);
+      this._struct = true;
+      this._dirty = true;
+      return;
+    }
+    if (act === 'split-ev') { this._setSplit({ on: !this._splitPref().on }); return; }
+    if (act === 'axis:x' || act === 'axis:y') { this._setSplit({ axis: act.slice(5) }); }
+  }
+
   // Shown only in tabbed view, where the GATT Events window cannot sit beside
   // this one; in tiled view, use that window.
   _layoutSplit() {
     const tabs = !!this.app.tabsMode;
     const p = this._splitPref();
     const on = tabs && p.on;
-    this._evBtn.hidden = !tabs;
-    this._evBtn.setAttribute('aria-pressed', String(on));
-    this._evBtn.classList.toggle('on', on);
-    this._axisBtn.hidden = !on;
-    this._axisBtn.textContent = p.axis === 'x' ? '⇅ Stack' : '⇄ Side by side';
     this._split.hidden = !on;
     this._host.hidden = !on;
     this._body.dataset.axis = p.axis;
     this._body.classList.toggle('is-split', on);
     this._tree.style.flexBasis = on ? `${(p.ratio * 100).toFixed(1)}%` : '';
+    this.menuBar?.sync();
     if (on && !this._events) {
       this._events = new GattEventsView(this._host, this.ctx, { embedded: true });
       if (this.keys) this._events.attachKeys(this.keys);
@@ -705,11 +812,13 @@ export class GattWindow {
   }
 
   onHide() {
+    this.menuBar?.close();
     this.ws.clearInterest?.(this._interestKey);
   }
 
   dispose() {
-    this.ws.clearInterest?.(this._interestKey);
+    this.onHide();
+    this.menuBar?.destroy();
     this._ro?.disconnect?.();
     this._splitter?.destroy?.();
     this._events?.destroy?.();
@@ -752,22 +861,23 @@ export class GattWindow {
   }
 
   _renderBar(conn) {
-    const keep = this.addr;
-    const opts = conn.map((d) => [d.addr, d.name ? `${d.name} · ${d.addr}` : d.addr]);
-    if (this._dev.options.length !== opts.length || [...this._dev.options].some((o, i) => o.value !== opts[i][0] || o.textContent !== opts[i][1])) {
-      this._dev.replaceChildren(...opts.map(([v, t]) => { const o = document.createElement('option'); o.value = v; o.textContent = t; return o; }));
+    const devSig = conn.map((d) => `${d.addr}=${d.name || ''}`).join('|');
+    if (devSig !== this._devSig && this.menuBar) {
+      this._devSig = devSig;
+      this.menuBar.menus = this._buildMenus(conn);
     }
-    this._dev.value = keep;
+    const cur = conn.find((d) => d.addr === this.addr);
     const g = this._gatt();
-    this._note.textContent = this._mtuStatus
-      ? this._mtuStatus
-      : !conn.length ? 'no device connected'
-      : !g ? 'discovering…' : g.truncated ? 'TRUNCATED — raise the GATT_MAX_* caps' : '';
-    this._mtuBtn.textContent = g?.mtu ? `MTU ${g.mtu}` : (conn.length ? 'MTU …' : '');
-    this._mtuBtn.disabled = !this.addr || !conn.length;
-    const full = !!this.app.prefs.gattUuid128;
-    this._u128.setAttribute('aria-pressed', String(full));
-    this._u128.classList.toggle('on', full);
+    if (this._mtuStatus) {
+      this._note.textContent = this._mtuStatus;
+    } else if (!conn.length) {
+      this._note.textContent = 'no device connected';
+    } else {
+      const who = cur?.name || this.addr;
+      const tail = !g ? 'discovering…' : g.truncated ? 'TRUNCATED' : (g.mtu ? `MTU ${g.mtu}` : '');
+      this._note.textContent = tail ? `${who} · ${tail}` : who;
+    }
+    this.menuBar?.sync();
   }
 
   _label(uuid) {

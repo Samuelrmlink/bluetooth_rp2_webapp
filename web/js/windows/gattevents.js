@@ -18,6 +18,7 @@ import { columnsDialog } from '../controls/columnsdialog.js';
 import { openCellMenu, copyWithToast } from '../controls/cellmenu.js';
 import { findMatches, matchCells, stepMatch, highlightHTML, cellText } from '../controls/gridsearch.js';
 import { formatValue, defaultFormat, formatKey, uuidDisplay } from '../gattfmt.js';
+import { MenuBar } from '../controls/menubar.js';
 import { toast } from '../toast.js';
 
 const time = (t) => new Date(t).toTimeString().slice(0, 8);
@@ -38,28 +39,22 @@ export class GattEventsView {
     this._dirty = true;
     const n = ++instances;
 
+    this._scope = ctx.scope || '';
+    this._devSig = '';
+    this._matchSummary = '';
+
     el.classList.add('gatt-events');
     el.innerHTML = `
-      <div class="pane-bar ge-bar">
-        ${this.embedded ? '' : '<select class="ge-dev" aria-label="Device"><option value="">All devices</option></select>'}
-        <button type="button" class="pane-btn ge-search-btn" title="Search (/)">Search</button>
-        <button type="button" class="pane-btn ge-cols-btn" title="Columns (c)">Columns</button>
-        <span class="spacer"></span>
-        <span class="dim ge-count"></span>
-        ${this.embedded ? '' : '<button type="button" class="pane-btn ge-clear">Clear</button>'}
-      </div>
+      <div class="ge-bar-host"></div>
       <div class="table-wrap ge-wrap"><table class="grid ge-table"><thead></thead><tbody></tbody></table></div>
       <div class="pane-settings s-menu" hidden></div>`;
+    this._barHost = el.querySelector('.ge-bar-host');
     this._tbody = el.querySelector('tbody');
     this._wrap = el.querySelector('.ge-wrap');
-    this._count = el.querySelector('.ge-count');
-    this._dev = el.querySelector('.ge-dev');
-    this._searchBtn = el.querySelector('.ge-search-btn');
+    this._count = document.createElement('span');
+    this._count.className = 'dim ge-count';
+    this._count.style.cssText = 'font-size:11px;padding:0 6px;white-space:nowrap;';
     this._menu = el.querySelector('.s-menu');
-    this._dev?.addEventListener('change', () => { this.device = this._dev.value; this._dirty = true; });
-    el.querySelector('.ge-clear')?.addEventListener('click', () => this.log.clear());
-    this._searchBtn.addEventListener('click', () => this.openSearch());
-    el.querySelector('.ge-cols-btn').addEventListener('click', () => this.columnsDlg.toggle());
     this._tbody.addEventListener('click', (e) => this._onClick(e));
 
     const fmtOf = (e) => this._format(e);
@@ -79,12 +74,112 @@ export class GattEventsView {
     ];
     this.grid = new Grid(el.querySelector('.ge-table'), {
       id: ctx.scope ? `gatt-events${ctx.scope}` : 'gatt-events', columns: this.columns, defaultSort: { key: 'time', dir: 'desc' },
-      onChange: () => { this._dirty = true; this.columnsDlg?.sync(); },
+      onChange: () => { this._dirty = true; this.columnsDlg?.sync(); this.menuBar?.sync(); },
     });
     this.columnsDlg = columnsDialog(this.app, this.grid, { id: `gatt-events-columns-${n}` });
     this._buildSearch(n);
+    this._initMenuBar(n);
     this._unsub = this.log.subscribe(() => { this._dirty = true; });
     this.store.subscribe(() => { this._dirty = true; });
+  }
+
+  _deviceOpts() {
+    return [
+      ['', 'All devices'],
+      ...this.store.list()
+        .filter((d) => d.connected || this.log.items.some((i) => i.addr === d.addr))
+        .map((d) => [d.addr, d.name ? `${d.name} · ${d.addr}` : d.addr]),
+    ];
+  }
+
+  _buildMenus(devOpts = [['', 'All devices']]) {
+    const menus = [];
+    if (!this.embedded) {
+      menus.push({
+        id: 'file',
+        label: 'File',
+        items: [
+          { act: 'clear', label: 'Clear Events', danger: true },
+        ],
+      });
+      menus.push({
+        id: 'data',
+        label: 'Data',
+        items: [
+          {
+            sub: 'devs',
+            label: 'Device',
+            items: devOpts.map(([v, label]) => ({ act: `dev:${v}`, label, radio: true, noPin: true })),
+          },
+        ],
+      });
+    }
+    const viewItems = [
+      { act: 'search', label: 'Search / Filter…' },
+      { act: 'search-clear', label: 'Clear Search' },
+      '-',
+      { sub: 'cols', label: 'Columns', items: this.grid.columnsMenuItems({ includeDialog: true }) },
+    ];
+    if (!this.embedded) viewItems.push('-', { act: 'custombar', label: 'Customize toolbar…' });
+    menus.push({ id: 'view', label: 'View', items: viewItems });
+    return menus;
+  }
+
+  _initMenuBar(n) {
+    const id = this.embedded
+      ? `gatt-events-emb-${n}`
+      : (this._scope ? `gatt-events${this._scope}` : 'gatt-events');
+    const left = this.embedded ? ['m:view'] : ['m:file', 'm:data', 'm:view'];
+    const opts = {
+      id,
+      prefKey: (!this._scope && !this.embedded) ? 'gattEventsBar' : null,
+      menus: this._buildMenus(this._deviceOpts()),
+      slots: { count: this._count },
+      slotMeta: [{ id: 'slot:count', label: 'Event count', face: '0 events' }],
+      defaultLayout: { left, center: [], right: ['slot:count'] },
+      fixed: ['m:view'],
+      customizable: !this.embedded,
+      getStates: () => this._menuStates(),
+      onAction: (act) => this._onMenuAction(act),
+    };
+    this.menuBar = this.app?.ui?.createMenuBar
+      ? this.app.ui.createMenuBar(opts)
+      : new MenuBar(this.app, opts);
+    this._barHost.replaceChildren(this.menuBar.el);
+    this.menuBar.sync();
+  }
+
+  _menuStates() {
+    const m = new Map();
+    m.set('clear', { disabled: this.log.items.length === 0 });
+    for (const [v] of this._deviceOpts()) m.set(`dev:${v}`, { checked: this.device === v });
+    m.set('search', { label: this._matchSummary ? `Search (${this._matchSummary})…` : 'Search / Filter…' });
+    m.set('search-clear', { disabled: !this.search.q && !this.search.only });
+    this.grid.columnMenuStates(m);
+    return m;
+  }
+
+  _onMenuAction(act) {
+    if (act === 'clear') { this.log.clear(); return; }
+    if (act.startsWith('dev:')) {
+      this.device = act.slice(4);
+      this._dirty = true;
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'search') { this.openSearch(); return; }
+    if (act === 'search-clear') {
+      this.search = { q: '', only: false };
+      if (this._q) this._q.value = '';
+      if (this._only) this._only.checked = false;
+      this._cur = null;
+      this._dirty = true;
+      this.menuBar?.sync();
+      return;
+    }
+    if (this.grid.handleColumnAction(act, () => this.columnsDlg?.toggle())) {
+      this.menuBar?.sync();
+    }
   }
 
   // --- the search ---------------------------------------------------------------------
@@ -255,14 +350,13 @@ export class GattEventsView {
   render() {
     if (!this._dirty) return;
     this._dirty = false;
-    if (this._dev) {
-      const keep = this.device;
-      const opts = [['', 'All devices'], ...this.store.list().filter((d) => d.connected || this.log.items.some((i) => i.addr === d.addr))
-        .map((d) => [d.addr, d.name ? `${d.name} · ${d.addr}` : d.addr])];
-      if (this._dev.options.length !== opts.length || [...this._dev.options].some((o, i) => o.value !== opts[i][0])) {
-        this._dev.replaceChildren(...opts.map(([v, t]) => { const o = document.createElement('option'); o.value = v; o.textContent = t; return o; }));
+    if (!this.embedded) {
+      const opts = this._deviceOpts();
+      const sig = opts.map(([v, t]) => `${v}=${t}`).join('|');
+      if (sig !== this._devSig && this.menuBar) {
+        this._devSig = sig;
+        this.menuBar.menus = this._buildMenus(opts);
       }
-      this._dev.value = keep;
     }
     const vis = this.grid.visible;
     let rows = this.grid.sort(this.log.list(this.device)).slice(0, ROWS_MAX);
@@ -280,10 +374,10 @@ export class GattEventsView {
     const curIdx = this._cur ? cells.findIndex((c) => c.row === this._cur.row && c.col === this._cur.col) : -1;
 
     const total = this.log.list(this.device).length;
-    this._count.textContent = `${rows.length === total ? total : `${rows.length} of ${total}`} event${total === 1 ? '' : 's'}`;
-    this._searchBtn.textContent = this.search.q ? `Search (${curIdx >= 0 ? curIdx + 1 : 0}/${cells.length})` : 'Search';
-    this._searchBtn.classList.toggle('on', !!this.search.q);
+    this._matchSummary = this.search.q ? `${curIdx >= 0 ? curIdx + 1 : 0}/${cells.length}` : '';
+    this._count.textContent = `${rows.length === total ? total : `${rows.length} of ${total}`} event${total === 1 ? '' : 's'}${this._matchSummary ? ` · ${this._matchSummary}` : ''}`;
     if (this._sCount) this._sCount.textContent = this.search.q ? `${curIdx >= 0 ? curIdx + 1 : 0} of ${cells.length}` : '';
+    this.menuBar?.sync();
 
     let curTd = null;
     this._tbody.replaceChildren(...rows.map((e, i) => {
@@ -310,7 +404,10 @@ export class GattEventsView {
     if (this._scrollMatch && curTd) { this._scrollMatch = false; curTd.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
   }
 
-  destroy() { this._unsub?.(); }
+  destroy() {
+    this.menuBar?.destroy();
+    this._unsub?.();
+  }
 }
 
 // The window: the view, standing alone.
@@ -329,6 +426,7 @@ export class GattEventsWindow {
     this.view.invalidate();
   }
   onHide() {
+    this.view.menuBar?.close();
     this.ws?.clearInterest?.(this._interestKey);
   }
   dispose() {
