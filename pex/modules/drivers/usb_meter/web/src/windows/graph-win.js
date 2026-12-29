@@ -596,7 +596,7 @@ export class UsbMeterGraphWindow {
     if (!this.app?.popover) return;
     this._rebuildLimitsControls();
     const anchor = this.menuBar?.el?.querySelector('[data-menu="view"]') || this.menuBar?.el || this.el;
-    this.app.popover.open(anchor, this._limitsEl, `${WIN_IDS.GRAPH}-limits`);
+    this.app.popover.open(anchor, this._limitsEl, `${WIN_IDS.GRAPH}-limits`, { title: 'Y-Axis Limits' });
   }
 
   _rebuildLimitsControls() {
@@ -625,8 +625,9 @@ export class UsbMeterGraphWindow {
 
         const minIn = document.createElement('input');
         minIn.type = 'number';
+        minIn.inputMode = 'decimal';
         minIn.step = 'any';
-        minIn.placeholder = 'Auto';
+        minIn.placeholder = 'Min (Auto)';
         minIn.className = 'um-lim-in um-lim-min';
         minIn.ariaLabel = `${title} min`;
         if (lim.mode !== 'auto' && lim.min !== null && Number.isFinite(lim.min)) {
@@ -635,8 +636,9 @@ export class UsbMeterGraphWindow {
 
         const maxIn = document.createElement('input');
         maxIn.type = 'number';
+        maxIn.inputMode = 'decimal';
         maxIn.step = 'any';
-        maxIn.placeholder = 'Auto';
+        maxIn.placeholder = 'Max (Auto)';
         maxIn.className = 'um-lim-in um-lim-max';
         maxIn.ariaLabel = `${title} max`;
         if (lim.mode !== 'auto' && lim.max !== null && Number.isFinite(lim.max)) {
