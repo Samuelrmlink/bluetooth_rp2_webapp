@@ -8,10 +8,17 @@ import { FILE_RAW, b64encode, b64decode } from './link.js';
 import { TransferPacer } from './pacer.js';
 
 const BUSY_CAP = 200;
+const TIMEOUT_CAP = 4;
+
+// Track active streams per transport `call` function so concurrent pane loads
+// (e.g. Editor + Scanner + Meter Graph) don't multiply their inflight windows
+// and overflow a small MCU's WebSocket RX ring.
+const activeStreamsByCall = new WeakMap();
 
 const yieldTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
 const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isBusyCode = (code) => code === 'busy' || code === 'peer_fwd_busy';
+const isTimeoutCode = (code) => code === 'timeout';
 const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
   ? performance.now()
   : Date.now());
@@ -66,6 +73,11 @@ export async function* streamChunks(call, path, {
   const startOff = Math.max(0, Number(startOffset) || 0);
   const maxWin = Math.max(1, Number(maxInflight ?? defaultMaxInflight(path, node)) || 1);
 
+  if (typeof call === 'function') {
+    activeStreamsByCall.set(call, (activeStreamsByCall.get(call) || 0) + 1);
+  }
+  try {
+
   const checkAbort = () => {
     if (signal?.aborted) {
       const err = new Error('aborted');
@@ -79,6 +91,7 @@ export async function* streamChunks(call, path, {
   let total = 0;
   let encoding = null;
   let busy = 0;
+  let timeouts = 0;
   let firstChunk = null;
   let firstEof = false;
   let firstDtMs = 0;
@@ -102,6 +115,11 @@ export async function* streamChunks(call, path, {
         } else {
           await yieldTurn();
         }
+        continue;
+      }
+      if (isTimeoutCode(e?.code) && ++timeouts <= TIMEOUT_CAP) {
+        activePacer?.noteRpcLatency?.(500);
+        await waitMs(150 * timeouts);
         continue;
       }
       throw Object.assign(new Error(e?.message || 'read failed'), { code: e?.code });
@@ -154,6 +172,11 @@ export async function* streamChunks(call, path, {
           }
           continue;
         }
+        if (isTimeoutCode(e?.code) && ++timeouts <= TIMEOUT_CAP) {
+          activePacer?.noteRpcLatency?.(500);
+          await waitMs(150 * timeouts);
+          continue;
+        }
         throw Object.assign(new Error(e?.message || 'read failed'), { code: e?.code });
       }
       const dtMs = nowMs() - t0;
@@ -176,8 +199,12 @@ export async function* streamChunks(call, path, {
   }
 
   // Phase 2: Adaptive AIMD sliding-window pipelining (in-order delivery, zero extra sockets).
-  // Ramps cwnd up to maxWin when link is clear; slashes immediately on busy / live telemetry.
-  let cwnd = Math.min(node ? 2 : 4, maxWin);
+  // Starts gently (W<=2) and adapts ceiling down when the MCU signals `busy` or drops
+  // a frame (`timeout`), preventing WS RX ring / TCP send-buffer starvation when
+  // multiple panes or live telemetry share the link.
+  let cwnd = Math.min(2, maxWin);
+  let softMaxWin = maxWin;
+  let busyHits = 0;
   let cleanSinceGrow = 0;
   let nextSend = nextEmit;
   let knownEnd = total;
@@ -217,8 +244,10 @@ export async function* streamChunks(call, path, {
       checkAbort();
     }
 
-    const pacerCap = activePacer ? activePacer.suggestedWindow(maxWin) : maxWin;
-    const effWin = backoffMs > 0 ? 0 : Math.min(cwnd, pacerCap);
+    const pacerCap = activePacer ? activePacer.suggestedWindow(softMaxWin) : softMaxWin;
+    const concurrentStreams = typeof call === 'function' ? (activeStreamsByCall.get(call) || 1) : 1;
+    const streamCap = concurrentStreams > 1 ? 1 : softMaxWin;
+    const effWin = backoffMs > 0 ? 0 : Math.min(cwnd, pacerCap, streamCap);
 
     // Prevent unbounded out-of-order buffering if head chunk hit busy
     const maxLead = nextEmit + stepLen * Math.max(maxWin * 2, 8);
@@ -254,11 +283,23 @@ export async function* streamChunks(call, path, {
         if (++busy > busyCap) {
           throw Object.assign(new Error(e.message || e.code), { code: e.code });
         }
+        busyHits++;
         activePacer?.noteRpcLatency?.(250);
+        const prevCwnd = cwnd;
         cwnd = e.code === 'peer_fwd_busy' ? 1 : Math.max(1, Math.floor(cwnd / 2));
+        if (busyHits >= 2) softMaxWin = Math.max(1, Math.min(softMaxWin, prevCwnd - 1));
         cleanSinceGrow = 0;
         pushRetry(done.off);
-        backoffMs = Math.max(backoffMs, e.code === 'peer_fwd_busy' ? 40 * Math.min(busy, 5) : 10);
+        backoffMs = Math.max(backoffMs, e.code === 'peer_fwd_busy' ? 40 * Math.min(busy, 5) : 15);
+        continue;
+      }
+      if (isTimeoutCode(e?.code) && ++timeouts <= TIMEOUT_CAP) {
+        activePacer?.noteRpcLatency?.(500);
+        cwnd = 1;
+        softMaxWin = 1;
+        cleanSinceGrow = 0;
+        pushRetry(done.off);
+        backoffMs = Math.max(backoffMs, 150 * timeouts);
         continue;
       }
       throw Object.assign(new Error(e?.message || 'read failed'), { code: e?.code });
@@ -278,7 +319,7 @@ export async function* streamChunks(call, path, {
     completed.set(done.off, { chunk, eof, dtMs: done.dtMs });
 
     cleanSinceGrow++;
-    if (cwnd < maxWin && cleanSinceGrow >= cwnd) {
+    if (cwnd < softMaxWin && cleanSinceGrow >= Math.max(cwnd, busyHits > 0 ? 4 : 1)) {
       cwnd++;
       cleanSinceGrow = 0;
     }
@@ -315,6 +356,13 @@ export async function* streamChunks(call, path, {
       // actually has debt (avoiding stop-and-wait stalls when link is below cap).
       const elapsed = cwnd > 1 ? Math.max(1, lastDt / cwnd) : lastDt;
       await activePacer.afterChunk(emittedBytes, elapsed, signal, { isSlice: false });
+    }
+  }
+  } finally {
+    if (typeof call === 'function') {
+      const rem = (activeStreamsByCall.get(call) || 1) - 1;
+      if (rem <= 0) activeStreamsByCall.delete(call);
+      else activeStreamsByCall.set(call, rem);
     }
   }
 }
