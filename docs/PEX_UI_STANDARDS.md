@@ -24,7 +24,7 @@ This document defines the architecture, size budgets, shell integration, top men
    - **`View`** — Follow live, Channels, Show section (markers, limits, time window, filters, columns), Independent Graphs / Layout toggles, **`Customize toolbar…`** *(always reachable)*
    - **`Logging`** *(when recording / historical queries apply)* — Start / Pause / Resume / Stop / Restart recording *(destructive restarts require confirm dialog)*, Reset counters (e.g., `Reset Wh`), Fetch Backlog, Manage Logs & Browser Cache
    - **Domain Menu(s)** *(only when needed — e.g., `PEX`, `Lua`, `Device`, `Trigger`)* — Hardware/protocol actions
-   - **`Help`** — Keyboard shortcuts, touch gestures, module/API info
+   - **`Help`** *(optional — only include when a window has substantial keyboard/reference docs; omit on compact windows like Readout and Meter Graph)*
 
 ---
 
@@ -188,7 +188,7 @@ const bar = app.ui.createMenuBar({
 - **`Help`**: Keyboard Shortcuts & Controls
 
 ### 4.3 USB Meter Graph (`usb_meter.graph`)
-- **Top Bar**: `File` `Data` `View` `Logging` `Help` · *(right: compact status e.g. `KM003C · 10 SPS · 10s`)*
+- **Top Bar**: `File` `Data` `View` `Logging` · *(right: compact status e.g. `KM003C · 10 SPS · 10s`)*
 - **Viewport Overlay Shortcut (Exception)**: Small **`Live`** pill button tucked in a corner of the graph viewport toggling right-edge live lock (strictly synced with `View → Follow Live`).
 - **`File`**: Open Local Capture…, Export CSV…
 - **`Data`**:
@@ -206,10 +206,9 @@ const bar = app.ui.createMenuBar({
     - `Multi-Y-Axis Left Legends` *(check — toggles persistent color-coded left-side multi-Y-axis scales; when off, multi-metric values are read cleanly on hover)*
   - `Customize toolbar…`
 - **`Logging`**: `Start / Pause / Resume Recording`, `Stop & Save Recording`, `Restart Recording…` *(confirm dialog)*, `Reset Wh…` *(confirm dialog)*, `Manage Logs & Browser Cache…`
-- **`Help`**: Gestures & Shortcuts
 
 ### 4.4 USB Meter Readout (`usb_meter.readout`)
-- **Top Bar**: `Data` `View` `Logging` `Help` · *(right: compact recording elapsed timer + `LIVE <sps> SPS` / `IDLE` pill)*
+- **Top Bar**: `Data` `View` `Logging` · *(right: compact recording elapsed timer + `LIVE <sps> SPS` / `IDLE` pill)*
 - **`Data`**:
   - `Meter ▸` *(collapsible submenu: radio list of connected meters; selecting a meter immediately updates `Sample Rate ▸` to that meter's supported rates and current rate)*
   - `Sample Rate ▸` *(collapsible submenu: radio items strictly bound to the selected meter's `devId` — changing sample rate MUST NEVER apply to an unselected meter, even if client and server state are out of sync)*
@@ -218,7 +217,6 @@ const bar = app.ui.createMenuBar({
 - **`View`**: `Theme ▸` *(KM003C TFT / KM001 OLED / Plain List)*, `USB & Meter Diagnostics` *(check)*, `Customize toolbar…`
 - **`Logging`** *(shared canonical Logging menu with Meter Graph; opens `LogDialog` directly without downloading Meter Graph or `tsgraph`)*:
   - `Start / Pause / Resume Recording`, `Stop & Save Recording`, `Restart Recording…` *(confirm dialog)*, `Manage Logs & Browser Cache…`
-- **`Help`**: Readout Controls & Info
 
 ---
 
