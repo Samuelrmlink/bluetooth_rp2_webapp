@@ -43,6 +43,7 @@ const SCOPED_CSS = `
 /* Standalone Meter Readout window & themes */
 .um-readout-pane { background: #0a0b0d; }
 .um-readout-pane > .um-bar { background: var(--bg); }
+.um-ro-status { display: inline-flex; align-items: center; gap: 6px; padding-right: 4px; }
 .um-live-pill {
   font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; padding: 2px 7px;
   border-radius: 3px; border: 1px solid var(--border); color: var(--dim); white-space: nowrap;

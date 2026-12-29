@@ -466,7 +466,7 @@ test('UsbMeterReadoutWindow: elapsed timer renders next to Live pill, freezes on
 
   const el = document.createElement('div');
   const win = new UsbMeterReadoutWindow(el, store);
-  assert.match(el.innerHTML, /um-rec-timer[\s\S]*um-live-pill/, 'elapsed timer placed right next to Live pill');
+  assert.match(win._statusSlot.innerHTML, /um-rec-timer[\s\S]*um-live-pill/, 'elapsed timer placed right next to Live pill');
 
   win.onShow();
   win.render();

@@ -20,6 +20,7 @@ import { UsbMeterFlasherWindow } from './windows/flasher-win.js';
 const instances = new WeakMap();
 
 const loadGraphBundle = () => import('./graph-bundle.js');
+const loadLogDialogBundle = () => import('./log-dialog-bundle.js');
 
 export class LazyGraphWindow {
   constructor(el, store) {
@@ -161,6 +162,7 @@ export function register(app, savedState) {
     createTrigger:   (el, st) => new UsbMeterTriggerWindow(el, st),
     createFlasher:   (el, st) => new UsbMeterFlasherWindow(el, st),
     loadGraphBundle,
+    loadLogDialog:   loadLogDialogBundle,
   });
   instances.set(app, store);
 

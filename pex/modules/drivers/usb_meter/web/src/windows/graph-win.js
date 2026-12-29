@@ -14,6 +14,14 @@ import { chooseViewportTier, sourceTiersMask } from '../log/viewport-loader.js';
 import { formatSpanLabel, nearestWindowIndex } from '../../../../../../../web/js/libs/tsgraph/src/config.js';
 import { MenuBar } from '../../../../../../../web/js/controls/menubar.js';
 import { askConfirm } from '../../../../../../../web/js/controls/confirm.js';
+import {
+  buildDataMenuSpec,
+  buildLoggingMenuSpec,
+  buildMetersSubmenuItems,
+  buildRatesSubmenuItems,
+  populateSharedMeterStates,
+  handleSharedMeterAction,
+} from './meter-menus.js';
 
 export { formatSpanLabel, nearestWindowIndex };
 
@@ -171,18 +179,7 @@ export class UsbMeterGraphWindow {
           { act: 'open-export', label: 'Export CSV / Manage Logs…', icon: 'download', short: 'Export' },
         ],
       },
-      {
-        id: 'data',
-        label: 'Data',
-        title: 'Meter selection, sample rate, and streaming control',
-        items: [
-          { sub: 'meters', label: 'Meter', open: false, items: [] },
-          { sub: 'rates', label: 'Sample Rate', open: false, items: [] },
-          '-',
-          { act: 'stream-start', label: 'Start Sampling', icon: 'run', short: 'Start' },
-          { act: 'stream-pause', label: 'Pause Sampling', icon: 'stop', short: 'Pause' },
-        ],
-      },
+      buildDataMenuSpec({ includeResetWh: false }),
       {
         id: 'view',
         label: 'View',
@@ -228,20 +225,7 @@ export class UsbMeterGraphWindow {
           { act: 'custombar', label: 'Customize toolbar…' },
         ],
       },
-      {
-        id: 'logging',
-        label: 'Logging',
-        title: 'SD card recording, restart, energy reset, and log manager',
-        items: [
-          { act: 'rec-toggle', label: 'Start Recording', icon: 'run', short: 'Rec' },
-          { act: 'rec-stop', label: 'Stop & Save Recording', icon: 'stop', short: 'Stop Rec' },
-          { act: 'rec-restart', label: 'Restart Recording…', danger: true, short: 'Restart Rec' },
-          '-',
-          { act: 'reset-wh', label: 'Reset Wh…', danger: true, short: 'Reset Wh' },
-          '-',
-          { act: 'open-log', label: 'Manage Logs & Browser Cache…', short: 'Logs' },
-        ],
-      },
+      buildLoggingMenuSpec({ includeResetWh: true }),
       {
         id: 'help',
         label: 'Help',
@@ -293,19 +277,7 @@ export class UsbMeterGraphWindow {
     const s = new Map();
     const cur = this.store.getSource();
     const isMeter = !!(cur && cur.kind === 'meter' && !cur.desc.isBootloader);
-    const streaming = isMeter && !!cur.desc.streaming;
-    const rs = isMeter ? (cur.desc.recState || 'stopped') : 'stopped';
-
-    // Data menu
-    for (const src of this.store.allSources()) {
-      s.set(`src:${src.id}`, { checked: cur?.id === src.id });
-    }
-    const rates = isMeter && cur.desc.rates?.length ? cur.desc.rates : [2, 10, 50, 1000];
-    for (const r of rates) {
-      s.set(`rate:${r}`, { disabled: !isMeter, checked: isMeter && Number(cur.desc.sps) === Number(r) });
-    }
-    s.set('stream-start', { disabled: !isMeter || streaming });
-    s.set('stream-pause', { disabled: !isMeter || !streaming });
+    populateSharedMeterStates(s, this.store, cur);
 
     // View menu
     s.set('live', { disabled: !isMeter, checked: !!(isMeter && this.chart?.live) });
@@ -363,15 +335,6 @@ export class UsbMeterGraphWindow {
         : 'Show color-coded independent Y-axis legends on the left side (otherwise values appear on hover)',
     });
 
-    // Logging menu
-    s.set('rec-toggle', {
-      disabled: !isMeter,
-      label: rs === 'recording' ? 'Pause Recording' : (rs === 'paused' ? 'Resume Recording' : 'Start Recording'),
-    });
-    s.set('rec-stop', { disabled: !isMeter || rs === 'stopped' });
-    s.set('rec-restart', { disabled: !isMeter });
-    s.set('reset-wh', { disabled: !isMeter });
-
     return s;
   }
 
@@ -404,42 +367,19 @@ export class UsbMeterGraphWindow {
     const src = this.store.getSource();
     const isMeter = !!(src && src.kind === 'meter' && !src.desc.isBootloader);
 
-    if (act === 'open-log' || act === 'open-export') {
-      this.store.openLogDialog(src);
-      return;
-    }
-    if (act.startsWith('src:')) {
-      this.store.selectSource(act.slice(4));
-      this._syncSource();
-      return;
-    }
-    if (act.startsWith('rate:')) {
-      if (!isMeter) return;
-      const sps = Number(act.slice(5));
-      if (!Number.isFinite(sps) || sps <= 0) return;
-      try {
-        await this.store.control(src.devId, 'set_rate', { sps });
-        this.store.refreshAll();
-      } catch {}
-      this.menuBar?.sync();
-      return;
-    }
-    if (act === 'stream-start') {
-      if (!isMeter) return;
-      try {
-        await this.store.control(src.devId, 'start', { sps: src.desc.sps || 10 });
-        this.store.refreshAll();
-      } catch {}
-      return;
-    }
-    if (act === 'stream-pause') {
-      if (!isMeter) return;
-      try {
-        await this.store.control(src.devId, 'stop');
-        this.store.refreshAll();
-      } catch {}
-      return;
-    }
+    const handled = await handleSharedMeterAction(act, {
+      store: this.store,
+      app: this.app,
+      cur: src,
+      confirm: (opts) => this._confirm(opts),
+      onSourceSelected: () => this._syncSource(),
+      onSynced: () => {
+        this._rebuildRatesSubmenu();
+        this.menuBar?.sync();
+      },
+    });
+    if (handled) return;
+
     if (act === 'live') {
       if (!isMeter) return;
       this.chart.setLive(!this.chart.live);
@@ -539,47 +479,6 @@ export class UsbMeterGraphWindow {
       this._applyLayoutChange({ separateYAxes: !this._layoutPref.separateYAxes });
       return;
     }
-    if (act === 'rec-toggle') {
-      if (!isMeter) return;
-      const rs = src.desc.recState;
-      const cmd = rs === 'recording' ? 'pause' : (rs === 'paused' ? 'resume' : 'start');
-      this.store.logControl(src.devId, cmd).catch(() => {});
-      return;
-    }
-    if (act === 'rec-stop') {
-      if (!isMeter) return;
-      this.store.logControl(src.devId, 'stop').catch(() => {});
-      return;
-    }
-    if (act === 'rec-restart') {
-      if (!isMeter) return;
-      const ok = await this._confirm({
-        title: 'Restart Recording',
-        message: 'Stop the current SD recording session and start a brand-new recording session now?',
-        ok: 'Restart Recording',
-        danger: true,
-      });
-      if (!ok) return;
-      try {
-        if (src.desc.recState && src.desc.recState !== 'stopped') {
-          await this.store.logControl(src.devId, 'stop');
-        }
-        await this.store.logControl(src.devId, 'start');
-      } catch {}
-      return;
-    }
-    if (act === 'reset-wh') {
-      if (!isMeter) return;
-      const ok = await this._confirm({
-        title: 'Reset Energy Counter (Wh)',
-        message: 'Reset the meter’s accumulated Energy (Wh) and Charge (Ah) counters to zero?',
-        ok: 'Reset Wh',
-        danger: true,
-      });
-      if (!ok) return;
-      this.store.control(src.devId, 'energy_reset').catch(() => {});
-      return;
-    }
     if (act === 'graph-help') {
       await this._confirm({
         title: 'Meter Graph — Gestures & Shortcuts',
@@ -613,33 +512,11 @@ export class UsbMeterGraphWindow {
   }
 
   _rebuildMetersSubmenu() {
-    const sources = this.store.allSources();
-    const cur = this.store.getSource();
-    const items = sources.length
-      ? sources.map((s) => ({
-          act: `src:${s.id}`,
-          label: s.kind === 'meter'
-            ? `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`
-            : `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`,
-          radio: 'meter',
-          checked: cur?.id === s.id,
-        }))
-      : [{ act: 'src:none', label: 'No meters connected', disabled: true }];
-    this.menuBar?.setSubmenuItems('data', 'meters', items);
+    this.menuBar?.setSubmenuItems('data', 'meters', buildMetersSubmenuItems(this.store, this.store.getSource()));
   }
 
   _rebuildRatesSubmenu() {
-    const cur = this.store.getSource();
-    const usable = !!(cur && cur.kind === 'meter' && !cur.desc.isBootloader);
-    const rates = usable && cur.desc.rates?.length ? cur.desc.rates : [2, 10, 50, 1000];
-    const items = rates.map((r) => ({
-      act: `rate:${r}`,
-      label: `${r} SPS`,
-      radio: 'rate',
-      checked: usable && Number(cur.desc.sps) === Number(r),
-      disabled: !usable,
-    }));
-    this.menuBar?.setSubmenuItems('data', 'rates', items);
+    this.menuBar?.setSubmenuItems('data', 'rates', buildRatesSubmenuItems(this.store.getSource()));
   }
 
   _rebuildChannelsSubmenu() {

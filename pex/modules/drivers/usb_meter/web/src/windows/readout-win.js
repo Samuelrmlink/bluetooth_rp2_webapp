@@ -1,23 +1,23 @@
 // Standalone Compact Meter Readout Window (`usb_meter.readout`).
 //
-// Modelled on km003c_rp2_webapp's Live Values pane:
-// - Compact .pane-bar: auto-hidden meter picker, theme selector (KM003C/KM001/Plain,
-//   persisted in localStorage), inline Rate select, Start/Stop toggle, Reset Wh,
-//   and live status pill (LIVE 1000 SPS / IDLE).
+// - Built on the boot-loaded BTGW MenuBar framework (`app.ui.createMenuBar`):
+//   Data | View | Logging | Help + compact right-side timer & Live pill.
+// - Shares the exact Data (Meter, Sample Rate, Start/Pause, Reset Wh) and
+//   Logging (Start/Pause/Stop/Restart Recording, Manage Logs & Browser Cache)
+//   menus with Meter Graph without loading any graphing/tsgraph bundles.
 // - All 3 original themes (KM003C TFT, KM001 OLED, Plain list) with mAh & Temp.
-// - Pure rAF pushSeq + stateSeq redraw gating (zero fixed-interval polling).
 
 import { READOUT_THEMES, ReadoutHost } from '../values/index.js';
-import { syncSelectOptions } from '../host-deps.js';
-import { WIN_IDS } from '../state.js';
-
-function sourceLabel(s) {
-  if (!s) return '(none)';
-  if (s.kind === 'meter') {
-    return `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`;
-  }
-  return `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`;
-}
+import { MenuBar } from '../../../../../../../web/js/controls/menubar.js';
+import { askConfirm } from '../../../../../../../web/js/controls/confirm.js';
+import {
+  buildDataMenuSpec,
+  buildLoggingMenuSpec,
+  buildMetersSubmenuItems,
+  buildRatesSubmenuItems,
+  populateSharedMeterStates,
+  handleSharedMeterAction,
+} from './meter-menus.js';
 
 function defaultPerfNow() {
   return (typeof performance !== 'undefined' && typeof performance.now === 'function')
@@ -25,7 +25,6 @@ function defaultPerfNow() {
     : Date.now();
 }
 
-// Formats non-negative elapsed seconds as `HH:MM:SS` (hours grow naturally past 99h).
 export function formatElapsedHMS(seconds) {
   const s = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
   const h = Math.floor(s / 3600);
@@ -34,9 +33,6 @@ export function formatElapsedHMS(seconds) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
 }
 
-// Computes active logging session elapsed time from device monotonic timestamps
-// (`logTStartUs`, `logTEndUs`, `lastLiveUs`) plus local `performance.now()` offset
-// while `recState === 'recording'`. Freezes at `logTEndUs - logTStartUs` when paused.
 export function computeSessionElapsed(src, nowPerfMs = defaultPerfNow()) {
   if (!src || src.kind !== 'meter' || src.desc?.isBootloader) {
     return { active: false, state: 'stopped', elapsedSec: 0 };
@@ -94,7 +90,6 @@ export class UsbMeterReadoutWindow {
     this._lastSeq = -1;
     this._lastSrcId = '';
     this._lastTheme = '';
-    this._busy = false;
     this._diagOpen = false;
     this._lastStaleCheck = 0;
     this._recTimer = null;
@@ -103,22 +98,7 @@ export class UsbMeterReadoutWindow {
 
     el.innerHTML = `
       <div class="um-pane um-readout-pane">
-        <div class="um-bar pane-bar">
-          <select class="um-ro-src" aria-label="Meter" hidden></select>
-          <select class="um-ro-theme" aria-label="Readout theme" title="Readout theme"></select>
-          <select class="um-ro-rate" aria-label="Sample rate" title="Sample rate"></select>
-          <button type="button" class="pane-btn um-ro-toggle" title="Start or stop streaming">Start</button>
-          <button type="button" class="pane-btn um-ro-reset" title="Reset energy counter">Reset Wh</button>
-          <button type="button" class="pane-btn um-ro-diag-btn" title="USB host & meter driver diagnostics" aria-expanded="false">Diag</button>
-          <span class="um-spacer"></span>
-          <span class="um-rec-timer" data-rec="stopped" hidden title="Active logging session elapsed time">00:00:00</span>
-          <span class="um-live-pill" data-live="false">IDLE</span>
-        </div>
-        <div class="pane-settings um-ro-settings" hidden>
-          <div class="um-row">
-            <label>Readout theme <select class="um-ro-pop-theme"></select></label>
-          </div>
-        </div>
+        <div class="um-ro-bar-host"></div>
         <div class="um-ro-diag" hidden>
           <div class="um-row">
             <strong class="dim">USB &amp; Meter Diagnostics</strong>
@@ -131,110 +111,161 @@ export class UsbMeterReadoutWindow {
       </div>`;
 
     const q = (s) => el.querySelector(s);
-    this._srcSel = q('.um-ro-src');
-    this._themeSel = q('.um-ro-theme');
-    this._popThemeSel = q('.um-ro-pop-theme');
-    this._settingsEl = q('.um-ro-settings');
-    this._rateSel = q('.um-ro-rate');
-    this._toggleBtn = q('.um-ro-toggle');
-    this._resetBtn = q('.um-ro-reset');
-    this._diagBtn = q('.um-ro-diag-btn');
+    this._barHost = q('.um-ro-bar-host');
     this._diagEl = q('.um-ro-diag');
     this._diagRefreshBtn = q('.um-ro-diag-refresh');
     this._diagPre = q('.um-ro-diag-pre');
-    this._recTimerEl = q('.um-rec-timer');
-    this._pill = q('.um-live-pill');
     this._bodyEl = q('.um-readout-body');
 
-    for (const sel of [this._themeSel, this._popThemeSel]) {
-      for (const t of READOUT_THEMES) {
-        const o = document.createElement('option');
-        o.value = t.id;
-        o.textContent = t.id === 'km003c' ? 'KM003C' : t.id === 'km001' ? 'KM001' : 'Plain';
-        sel.appendChild(o);
-      }
-      sel.value = store.themeId;
-    }
+    this._statusSlot = document.createElement('span');
+    this._statusSlot.className = 'um-ro-status';
+    this._statusSlot.innerHTML =
+      '<span class="um-rec-timer" data-rec="stopped" hidden title="Active logging session elapsed time">00:00:00</span>'
+      + '<span class="um-live-pill" data-live="false">IDLE</span>';
+    this._recTimerEl = this._statusSlot.querySelector('.um-rec-timer');
+    this._pill = this._statusSlot.querySelector('.um-live-pill');
 
     this._host = new ReadoutHost(this._bodyEl, store.themeId);
     this._lastTheme = this._host.themeId;
 
-    this._wireEvents();
+    this._buildMenuBar();
+    this._diagRefreshBtn.addEventListener('click', () => this._loadDiag());
+
     this._unsub = store.subscribe((reason) => {
       if (reason === 'theme') {
         this._syncTheme(store.themeId);
         this._dirty = true;
+        this.menuBar?.sync();
         return;
       }
-      if (reason === 'samples') {
-        // rAF render() checks pushSeq + stateSeq; no extra dirty flip needed for chrome
-        return;
-      }
+      if (reason === 'samples') return;
       this._dirty = true;
+      this._syncDataMenus();
       if (this._visible) this._syncLease();
     });
+    this._syncDataMenus();
   }
 
-  _wireEvents() {
-    this._srcSel.addEventListener('change', () => {
-      this.store.selectSource(this._srcSel.value);
-      this._dirty = true;
-      this._syncLease();
-    });
+  _buildMenuBar() {
+    const themeItems = READOUT_THEMES.map((t) => ({
+      act: `theme:${t.id}`,
+      label: t.id === 'km003c' ? 'KM003C (TFT)' : t.id === 'km001' ? 'KM001 (OLED)' : 'Plain List',
+      radio: 'theme',
+      checked: this.store.themeId === t.id,
+    }));
 
-    const onThemeChange = (val) => {
-      this.store.setThemeId(val);
-      this._syncTheme(val);
+    const menus = [
+      buildDataMenuSpec({ includeResetWh: true }),
+      {
+        id: 'view',
+        label: 'View',
+        title: 'Readout theme, diagnostics, and toolbar',
+        items: [
+          { sub: 'theme', label: 'Theme', open: false, items: themeItems },
+          { act: 'diag', label: 'USB & Meter Diagnostics', check: true, short: 'Diag' },
+          '-',
+          { act: 'custombar', label: 'Customize toolbar…' },
+        ],
+      },
+      buildLoggingMenuSpec({ includeResetWh: false }),
+      {
+        id: 'help',
+        label: 'Help',
+        title: 'Readout controls and info',
+        items: [
+          { act: 'ro-help', label: 'Readout Controls…', short: '?' },
+        ],
+      },
+    ];
+
+    const opts = {
+      id: 'usb_meter.readout',
+      menus,
+      slots: { status: this._statusSlot },
+      slotMeta: [{ id: 'status', label: 'Live pill & recording timer', face: 'Live' }],
+      defaultLayout: {
+        left: ['m:data', 'm:view', 'm:logging', 'm:help'],
+        center: [],
+        right: ['status'],
+      },
+      fixed: ['m:view'],
+      customizable: true,
+      getStates: () => this._actionStates(),
+      onOpenMenu: (which) => { if (which === 'data') this._syncDataMenus(); },
+      onAction: (act) => this._onMenuAction(act),
+    };
+    this.menuBar = this.app?.ui?.createMenuBar
+      ? this.app.ui.createMenuBar(opts)
+      : new MenuBar(this.app, opts);
+    this._barHost.appendChild(this.menuBar.el);
+  }
+
+  _confirm(opts) {
+    if (this.app?.ui?.confirm) return this.app.ui.confirm(opts);
+    return askConfirm(this.app, opts);
+  }
+
+  _syncDataMenus() {
+    const cur = this.store.getSource();
+    this.menuBar?.setSubmenuItems('data', 'meters', buildMetersSubmenuItems(this.store, cur));
+    this.menuBar?.setSubmenuItems('data', 'rates', buildRatesSubmenuItems(cur));
+    this.menuBar?.sync();
+  }
+
+  _actionStates() {
+    const s = new Map();
+    const cur = this.store.getSource();
+    populateSharedMeterStates(s, this.store, cur);
+    for (const t of READOUT_THEMES) {
+      s.set(`theme:${t.id}`, { checked: this._host?.themeId === t.id });
+    }
+    s.set('diag', { checked: !!this._diagOpen });
+    return s;
+  }
+
+  async _onMenuAction(act) {
+    const cur = this.store.getSource();
+    const handled = await handleSharedMeterAction(act, {
+      store: this.store,
+      app: this.app,
+      cur,
+      confirm: (opts) => this._confirm(opts),
+      onSourceSelected: () => {
+        this._dirty = true;
+        this._syncDataMenus();
+        this._syncLease();
+      },
+      onSynced: () => {
+        this._dirty = true;
+        this._syncDataMenus();
+      },
+    });
+    if (handled) return;
+
+    if (act.startsWith('theme:')) {
+      const id = act.slice(6);
+      this.store.setThemeId(id);
+      this._syncTheme(id);
       this._lastSeq = -1;
       this._dirty = true;
-    };
-    this._themeSel.addEventListener('change', () => onThemeChange(this._themeSel.value));
-    this._popThemeSel.addEventListener('change', () => onThemeChange(this._popThemeSel.value));
-
-    this._rateSel.addEventListener('change', async () => {
-      const m = this._activeMeter();
-      if (!m || m.desc.isBootloader) return;
-      const sps = Number(this._rateSel.value);
-      if (!Number.isFinite(sps) || sps <= 0) return;
-      try {
-        await this.store.control(m.devId, 'set_rate', { sps });
-        this.store.refreshAll();
-      } catch {}
-    });
-
-    this._toggleBtn.addEventListener('click', async () => {
-      const m = this._activeMeter();
-      if (!m || this._busy || m.desc.isBootloader) return;
-      this._busy = true;
-      this._toggleBtn.disabled = true;
-      try {
-        if (m.desc.streaming) {
-          await this.store.control(m.devId, 'stop');
-        } else {
-          const selSps = Number(this._rateSel.value);
-          const sps = (Number.isFinite(selSps) && selSps > 0) ? selSps : (m.desc.sps || 10);
-          await this.store.control(m.devId, 'start', { sps });
-        }
-        this.store.refreshAll();
-      } catch {} finally {
-        this._busy = false;
-        this._dirty = true;
-      }
-    });
-
-    this._resetBtn.addEventListener('click', () => {
-      const m = this._activeMeter();
-      if (m) this.store.control(m.devId, 'energy_reset').catch(() => {});
-    });
-
-    this._diagBtn.addEventListener('click', () => {
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'diag') {
       this._diagOpen = !this._diagOpen;
       this._diagEl.hidden = !this._diagOpen;
-      this._diagBtn.setAttribute('aria-expanded', this._diagOpen ? 'true' : 'false');
       if (this._diagOpen) this._loadDiag();
-    });
-
-    this._diagRefreshBtn.addEventListener('click', () => this._loadDiag());
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'ro-help') {
+      await this._confirm({
+        title: 'Meter Readout — Controls',
+        message: 'Data: Switch connected meter, set sample rate for the selected meter, start/pause sampling, or reset Wh · View: Switch display theme (KM003C / KM001 / Plain) or open USB/meter diagnostics · Logging: Control SD recording and open the Log & Export Manager without loading Meter Graph.',
+        ok: 'Close',
+        danger: false,
+      });
+    }
   }
 
   async _loadDiag() {
@@ -301,16 +332,12 @@ export class UsbMeterReadoutWindow {
   }
 
   openSettings() {
-    if (!this.app.popover) return;
-    this.app.popover.open(this._themeSel, this._settingsEl, WIN_IDS.READOUT);
+    this.menuBar?.openMenu('view');
   }
 
   _syncTheme(id) {
     this._host.setTheme(id);
-    const resolved = this._host.themeId;
-    this._themeSel.value = resolved;
-    this._popThemeSel.value = resolved;
-    this._lastTheme = resolved;
+    this._lastTheme = this._host.themeId;
   }
 
   _activeMeter() {
@@ -331,12 +358,14 @@ export class UsbMeterReadoutWindow {
     this._visible = true;
     this._dirty = true;
     this._lastSeq = -1;
+    this._syncDataMenus();
     this._syncLease();
     this._paintRecTimer(this.store.getSource());
   }
 
   onHide() {
     this._visible = false;
+    this.menuBar?.close();
     this._stopRecTimer();
     this.store.releaseLease('readout');
   }
@@ -355,8 +384,6 @@ export class UsbMeterReadoutWindow {
       this._lastSeq = -1;
     }
 
-    // Pure rAF pushSeq + stateSeq gating: repaint readout only when new data or state arrived,
-    // plus a ~1 Hz staleness check while streaming so STALLED / RECOVERING surfaces promptly.
     const nowMs = Date.now();
     if (seq !== this._lastSeq) {
       this._lastSeq = seq;
@@ -371,42 +398,7 @@ export class UsbMeterReadoutWindow {
   }
 
   _paintChrome(src) {
-    const sources = this.store.allSources();
-    // Auto-hide meter picker when only 0 or 1 source exists
-    this._srcSel.hidden = sources.length <= 1;
-    if (sources.length > 1) {
-      syncSelectOptions(
-        this._srcSel,
-        sources.map((s) => ({ value: s.id, label: sourceLabel(s) })),
-        src ? src.id : undefined,
-      );
-    }
-
-    const m = src && src.kind === 'meter' ? src : null;
-    const usable = !!m && !m.desc.isBootloader;
-    this._rateSel.hidden = !usable;
-    this._toggleBtn.hidden = !usable;
-    this._resetBtn.disabled = !usable;
-
-    if (usable) {
-      const rates = m.desc.rates?.length ? m.desc.rates : [2, 10, 50, 1000];
-      const rateFocused = typeof document !== 'undefined' && document.activeElement === this._rateSel;
-      if (!rateFocused) {
-        const curRates = [...this._rateSel.options].map((o) => Number(o.value));
-        if (curRates.length !== rates.length || curRates.some((v, i) => v !== rates[i])) {
-          this._rateSel.replaceChildren(...rates.map((r) => {
-            const o = document.createElement('option');
-            o.value = String(r);
-            o.textContent = `${r} SPS`;
-            return o;
-          }));
-        }
-        const wantRate = String(m.desc.sps || rates[0]);
-        if (this._rateSel.value !== wantRate) this._rateSel.value = wantRate;
-      }
-      this._toggleBtn.disabled = this._busy;
-      this._toggleBtn.textContent = m.desc.streaming ? 'Stop' : 'Start';
-    }
+    this._syncDataMenus();
     this._paintStatusPill(src);
     this._paintRecTimer(src);
   }
@@ -499,6 +491,7 @@ export class UsbMeterReadoutWindow {
 
   dispose() {
     this._visible = false;
+    this.menuBar?.destroy();
     this._stopRecTimer();
     this.store.releaseLease('readout');
     this._unsub?.();

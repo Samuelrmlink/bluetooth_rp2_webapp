@@ -101,6 +101,7 @@ fs.mkdirSync(DIST_DIR, { recursive: true });
 await buildBundle('src/index.js', 'index.js', {
   externalSqlite: true,
   externalGraph: true,
+  externalLogDialog: true,
   stubGraphDeps: true,
   externalTsgraph: false,
 });
@@ -116,7 +117,7 @@ await buildBundle('src/log-dialog-bundle.js', 'log-dialog.js', {
   externalGraph: false,
   externalLogDialog: false,
   stubGraphDeps: false,
-  externalTsgraph: true,
+  externalTsgraph: false,
 });
 await buildBundle('src/sqlite-bundle.js', 'sqlite.js', {
   externalSqlite: false,

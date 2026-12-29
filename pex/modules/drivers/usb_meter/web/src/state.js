@@ -151,6 +151,7 @@ export class UsbMeterStore {
     this.logCfg = readStorageJson(LOGCFG_STORAGE_KEY, DEFAULT_LOG_CFG);
     this._g = factories.graphDeps || (initialGraphDeps.isStub ? null : initialGraphDeps);
     this._graphLoader = typeof factories.loadGraphBundle === 'function' ? factories.loadGraphBundle : null;
+    this._logDialogLoader = typeof factories.loadLogDialog === 'function' ? factories.loadLogDialog : null;
     this._graphBundlePromise = null;
     this.histBudget = null;
     this.viewportLoader = null;
@@ -422,6 +423,18 @@ export class UsbMeterStore {
     }
     if (this._logDialog) {
       this._logDialog.open(source);
+      return;
+    }
+    if (this._logDialogLoader) {
+      Promise.resolve(this._logDialogLoader())
+        .then((mod) => {
+          if (this._disposed || !mod) return;
+          const LogDialogCtor = mod.LogDialog || mod.default;
+          if (!LogDialogCtor) return;
+          if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
+          this._logDialog.open(source);
+        })
+        .catch(() => {});
       return;
     }
     if (this._graphLoader) {
