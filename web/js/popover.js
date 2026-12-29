@@ -21,8 +21,7 @@ const TAP_SLOP_PX = 8;
 const isMobileSheet = () => {
   if (typeof window === 'undefined') return false;
   if (typeof window.matchMedia === 'function') {
-    if (window.matchMedia(`(max-width: ${MOBILE_MAX}px)`).matches) return true;
-    if (window.matchMedia('(pointer: coarse)').matches) return true;
+    return window.matchMedia(`(max-width: ${MOBILE_MAX}px)`).matches;
   }
   return Number(window.innerWidth) > 0 && window.innerWidth <= MOBILE_MAX;
 };
@@ -253,8 +252,8 @@ export class Popover {
     const a = this._anchor.getBoundingClientRect();
     const w = this._el.offsetWidth;
     const h = this._el.offsetHeight;
-    const vw = document.documentElement.clientWidth;
-    const vh = document.documentElement.clientHeight;
+    const vw = document.documentElement?.clientWidth || window.innerWidth || 1024;
+    const vh = document.documentElement?.clientHeight || window.innerHeight || 768;
 
     let x = a.left;
     if (x + w > vw - MARGIN) x = a.right - w;
