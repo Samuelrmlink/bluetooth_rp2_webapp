@@ -1,24 +1,27 @@
-// 16-column layout & filter rules for the shared USB-PD table.
+// 16-column layout, sorting & filter rules for the shared USB-PD table.
+// Reuses core gridmodel.js sorting rules so USB-PD follows the exact BTGW Data Grid standard.
+
+import { nextSort, sortRows } from '../../../../../../web/js/controls/gridmodel.js';
 
 const STORAGE = 'btgw.usbMeter.pdColumns';
 
 export const PD_COLUMNS = [
-  { key: 't',        label: 'Net time',   group: 'When',   width: 96,  visible: true },
-  { key: 'kind',     label: 'Event Type', group: 'Event',  width: 100, visible: true },
-  { key: 'sop',      label: 'Frame Type', group: 'Event',  width: 104, visible: true },
-  { key: 'message',  label: 'Message',    group: 'Header', width: 164, visible: true },
-  { key: 'summary',  label: 'Summary',    group: 'Header', width: 280, visible: true },
-  { key: 'len',      label: 'Len',        group: 'Event',  width: 48,  visible: true },
-  { key: 'rev',      label: 'Spec rev',   group: 'Header', width: 72,  visible: false },
-  { key: 'msgid',    label: 'Message ID', group: 'Header', width: 84,  visible: false },
-  { key: 'prole',    label: 'Power role', group: 'Header', width: 96,  visible: false },
-  { key: 'drole',    label: 'Data role',  group: 'Header', width: 84,  visible: false },
-  { key: 'extended', label: 'Extended',   group: 'Header', width: 72,  visible: false },
-  { key: 'ndo',      label: 'Objects',    group: 'Header', width: 64,  visible: false },
-  { key: 'sop_n',    label: 'SOP byte',   group: 'Event',  width: 72,  visible: false },
-  { key: 'dev_ms',   label: 'Meter Time', group: 'When',   width: 96,  visible: false },
-  { key: 't_us',     label: 't (µs)',     group: 'When',   width: 132, visible: false },
-  { key: 'data',     label: 'Data',       group: 'Raw',    width: 220, visible: false },
+  { key: 't',        label: 'Net time',   group: 'When',   type: 'num',  width: 96,  visible: true },
+  { key: 'kind',     label: 'Event Type', group: 'Event',  type: 'text', width: 100, visible: true },
+  { key: 'sop',      label: 'Frame Type', group: 'Event',  type: 'text', width: 104, visible: true },
+  { key: 'message',  label: 'Message',    group: 'Header', type: 'text', width: 164, visible: true },
+  { key: 'summary',  label: 'Summary',    group: 'Header', type: 'text', width: 280, visible: true },
+  { key: 'len',      label: 'Len',        group: 'Event',  type: 'num',  width: 48,  visible: true },
+  { key: 'rev',      label: 'Spec rev',   group: 'Header', type: 'text', width: 72,  visible: false },
+  { key: 'msgid',    label: 'Message ID', group: 'Header', type: 'num',  width: 84,  visible: false },
+  { key: 'prole',    label: 'Power role', group: 'Header', type: 'text', width: 96,  visible: false },
+  { key: 'drole',    label: 'Data role',  group: 'Header', type: 'text', width: 84,  visible: false },
+  { key: 'extended', label: 'Extended',   group: 'Header', type: 'text', width: 72,  visible: false },
+  { key: 'ndo',      label: 'Objects',    group: 'Header', type: 'num',  width: 64,  visible: false },
+  { key: 'sop_n',    label: 'SOP byte',   group: 'Event',  type: 'num',  width: 72,  visible: false },
+  { key: 'dev_ms',   label: 'Meter Time', group: 'When',   type: 'num',  width: 96,  visible: false },
+  { key: 't_us',     label: 't (µs)',     group: 'When',   type: 'num',  width: 132, visible: false },
+  { key: 'data',     label: 'Data',       group: 'Raw',    type: 'text', width: 220, visible: false },
 ];
 
 export const EMPTY_PD_FILTER = Object.freeze({
@@ -56,6 +59,7 @@ export function defaultColumnState() {
     order: PD_COLUMNS.map((c) => c.key),
     hidden: PD_COLUMNS.filter((c) => !c.visible).map((c) => c.key),
     widths: {},
+    sort: null,
   };
 }
 
@@ -79,6 +83,7 @@ export function normalizeColumnState(raw) {
   const base = defaultColumnState();
   if (!raw || typeof raw !== 'object') return base;
   const hidden = new Set(Array.isArray(raw.hidden) ? raw.hidden.filter((k) => BY_KEY.has(k)) : base.hidden);
+  if (hidden.size >= PD_COLUMNS.length) hidden.delete(PD_COLUMNS[0].key);
   const widths = {};
   if (raw.widths && typeof raw.widths === 'object') {
     for (const [k, v] of Object.entries(raw.widths)) {
@@ -86,7 +91,11 @@ export function normalizeColumnState(raw) {
       if (BY_KEY.has(k) && Number.isFinite(n)) widths[k] = clampWidth(n);
     }
   }
-  return { order: known(raw.order), hidden: [...hidden], widths };
+  let sort = null;
+  if (raw.sort && typeof raw.sort === 'object' && BY_KEY.has(raw.sort.key) && (raw.sort.dir === 'asc' || raw.sort.dir === 'desc')) {
+    sort = { key: raw.sort.key, dir: raw.sort.dir };
+  }
+  return { order: known(raw.order), hidden: [...hidden], widths, sort };
 }
 
 export function widthOf(state, key) {
@@ -134,6 +143,24 @@ export function setColumnWidth(state, key, px) {
   return { ...state, widths: { ...state.widths, [key]: clampWidth(px) } };
 }
 
+export function sortPdRows(rows, sort) {
+  if (!sort || !sort.key || !BY_KEY.has(sort.key) || !Array.isArray(rows) || rows.length <= 1) return rows;
+  const col = BY_KEY.get(sort.key);
+  const type = col.type || 'text';
+  const dir = sort.dir === 'desc' ? -1 : 1;
+  const valOf = (r) => {
+    if (sort.key === 't' && Number.isFinite(r.tUs)) return r.tUs;
+    const raw = r.cells?.[sort.key];
+    if (type === 'num') {
+      if (raw === '' || raw == null) return null;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : null;
+    }
+    return raw == null ? '' : String(raw);
+  };
+  return sortRows(rows, { type, get: valOf }, dir);
+}
+
 function readStored() {
   try {
     if (typeof localStorage === 'undefined') return null;
@@ -164,6 +191,8 @@ export function createColumnStore(initial) {
     place(key, beforeKey) { store.commit(placeColumn(store.state, key, beforeKey)); },
     hide(key, hidden) { store.commit(setHidden(store.state, key, hidden)); },
     width(key, px) { store.commit(setColumnWidth(store.state, key, px)); },
+    cycleSort(key) { if (BY_KEY.has(key)) store.commit({ ...store.state, sort: nextSort(store.state.sort, key) }); },
+    setSort(key, dir) { store.commit({ ...store.state, sort: key && dir ? { key, dir } : null }); },
     visible() { return visibleColumnKeys(store.state).map((k) => BY_KEY.get(k)); },
   };
   return store;

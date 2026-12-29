@@ -202,9 +202,20 @@ const SCOPED_CSS = `
 .um-pd-table { width: max-content; min-width: 100%; border-collapse: collapse; table-layout: fixed; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .um-pd-table.is-resizing { cursor: col-resize; user-select: none; }
 .um-pd-table th, .um-pd-table td { text-align: left; padding: 2px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 22px; }
-.um-pd-table th { position: sticky; top: 0; z-index: 2; background: var(--bg); color: var(--dim); font-weight: 600; padding-right: 12px; }
+.um-pd-table th { position: sticky; top: 0; z-index: 2; background: var(--bg); color: var(--dim); font-weight: 600; padding: 0 12px 0 0; user-select: none; }
 .um-pd-table th.um-col-spacer, .um-pd-table td.um-col-spacer { padding: 0; width: auto; }
-.um-col-lbl { display: block; overflow: hidden; text-overflow: ellipsis; }
+.um-pd-table th.is-dragging { opacity: 0.45; }
+.um-pd-table th.drop-before { box-shadow: inset 2px 0 0 var(--green); }
+.um-pd-table th.drop-after { box-shadow: inset -2px 0 0 var(--green); }
+.um-col-btn {
+  display: flex; align-items: center; gap: 4px; width: 100%; height: 22px;
+  padding: 2px 6px; border: 0; background: none; color: inherit; font: inherit;
+  text-align: left; cursor: pointer; touch-action: none;
+}
+.um-col-btn:hover, .um-pd-table th[aria-sort="ascending"] .um-col-btn, .um-pd-table th[aria-sort="descending"] .um-col-btn { color: var(--fg); }
+.um-col-lbl { display: block; overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 0; }
+.um-col-sort { flex: 0 0 auto; font-size: 9px; color: var(--green); }
+.um-pd-count-slot { font-size: 11px; padding: 0 6px; white-space: nowrap; }
 .um-col-resize {
   position: absolute; top: 0; right: 0; bottom: 0; width: 9px;
   cursor: col-resize; touch-action: none; z-index: 3;
