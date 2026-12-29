@@ -193,7 +193,7 @@ export class MenuBar {
       }
       const b = e.target.closest?.('[data-act]');
       if (!b || b.disabled) return;
-      const keep = b.dataset.keepOpen === '1';
+      const keep = b.dataset.keepOpen === '1' || !!this.app?.popover?.isSheet;
       if (!keep) this.close();
       onAct(b.dataset.act, b);
       if (keep) this.sync();

@@ -70,6 +70,7 @@ export class Dialog {
   get hasFocus() { return this.isOpen && this._panel.contains(document.activeElement); }
 
   open() {
+    if (typeof window !== 'undefined') window.__btgwApp?.popover?.close?.();
     this._sheet.reset();
     if (!this.isOpen) {
       const ae = document.activeElement;

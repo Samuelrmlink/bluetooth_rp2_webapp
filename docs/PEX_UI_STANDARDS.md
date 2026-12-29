@@ -142,6 +142,7 @@ const menus = [
   - Viewport `resize` events (such as mobile browser URL-bar collapse/expand during swipes) reposition instead of closing an open menu.
 - **Narrow Phone Sheet Presentation (Matching Settings Modal)**:
   - On narrow phone viewports (`max-width: 767px`, matching the Settings modal breakpoint), all dropdown menus (`MenuBar` popovers `#pane-popover` and `<select>` / window pickers `#dropdown`) MUST open as a bottom modal sheet: dimmed backdrop, top `.sheet-grab` drag pill + title header + `×` close button, swipe-down to snap/dismiss via `makeSheet`, internal smooth scrolling (`overscroll-behavior: contain`), and clean-tap backdrop dismissal.
+  - Selecting an option inside a narrow-phone bottom sheet applies the selection/action immediately while **keeping the sheet open** until explicitly dismissed by swiping down, tapping `×`, or tapping the backdrop (automatically closing only if the action opens a full modal dialog on top).
   - On wider screens (`>= 768px` — Galaxy Fold unfolded, iPad, tablets, Desktop PC), dropdown menus keep their standard anchored popup presentation while retaining full swipe-safe / tap-safe behavior.
   - Coarse pointers (`pointer: coarse`): touch-friendly row height (`min-height: 36px`).
 - **Window Picker Hygiene**: The window selection dropdown starts directly with real window entries/groups and MUST omit any blank `'choose…'` placeholder item.
