@@ -369,7 +369,9 @@ export class Dropdown {
       const item = e.target.closest?.('.dropdown-item');
       if (!item || item.getAttribute('aria-disabled') === 'true') return;
       this._index = Number(item.dataset.index);
-      if (this._sheetMode) {
+      // Window selector modal dismisses immediately on picking a window so the
+      // chosen window is shown right away; other narrow-phone <select> sheets stay open.
+      if (this._sheetMode && !this._isPanePicker()) {
         this._commitSelection(this._select, this._optIndices[this._index]);
         this._highlight({ scroll: false });
         return;
