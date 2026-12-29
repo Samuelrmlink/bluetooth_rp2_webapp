@@ -208,6 +208,18 @@ const bar = app.ui.createMenuBar({
 - **`Logging`**: `Start / Pause / Resume Recording`, `Stop & Save Recording`, `Restart Recording…` *(confirm dialog)*, `Reset Wh…` *(confirm dialog)*, `Manage Logs & Browser Cache…`
 - **`Help`**: Gestures & Shortcuts
 
+### 4.4 USB Meter Readout (`usb_meter.readout`)
+- **Top Bar**: `Data` `View` `Logging` `Help` · *(right: compact recording elapsed timer + `LIVE <sps> SPS` / `IDLE` pill)*
+- **`Data`**:
+  - `Meter ▸` *(collapsible submenu: radio list of connected meters; selecting a meter immediately updates `Sample Rate ▸` to that meter's supported rates and current rate)*
+  - `Sample Rate ▸` *(collapsible submenu: radio items strictly bound to the selected meter's `devId` — changing sample rate MUST NEVER apply to an unselected meter, even if client and server state are out of sync)*
+  - `Start Sampling` / `Pause Sampling`
+  - `Reset Wh…` *(confirm dialog, stashed under `Data`)*
+- **`View`**: `Theme ▸` *(KM003C TFT / KM001 OLED / Plain List)*, `USB & Meter Diagnostics` *(check)*, `Customize toolbar…`
+- **`Logging`** *(shared canonical Logging menu with Meter Graph; opens `LogDialog` directly without downloading Meter Graph or `tsgraph`)*:
+  - `Start / Pause / Resume Recording`, `Stop & Save Recording`, `Restart Recording…` *(confirm dialog)*, `Manage Logs & Browser Cache…`
+- **`Help`**: Readout Controls & Info
+
 ---
 
 ## 5. Standard Spreadsheet / Data Grid Component (`web/js/controls/grid.js`)
