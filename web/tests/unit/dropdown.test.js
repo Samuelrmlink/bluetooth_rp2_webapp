@@ -514,5 +514,22 @@ test('Dropdown & Popover: mobile sheet mode matches Settings modal, and swiping/
     pop._closeBtn.dispatchEvent({ type: 'click', target: pop._closeBtn });
     assert.equal(pop.isOpen, false);
     assert.equal(pop._backdrop.hidden, true);
+
+    // 3. Wide touch screen (e.g. Galaxy Fold / iPad >= 768px, pointer: coarse) MUST use standard anchored popup, NOT mobile sheet!
+    dom.window.innerWidth = 900;
+    dom.window.matchMedia = (q) => ({ matches: q.includes('coarse') });
+    dd.open(sel);
+    assert.equal(dd.isOpen, true);
+    assert.equal(dd._el.classList.contains('is-sheet'), false, 'wide touch device must not use phone sheet');
+    assert.equal(dd._backdrop.hidden, true);
+    dd.close(false);
+
+    content.querySelector = () => null;
+    pop._body.querySelector = () => null;
+    pop.open(anchor, content, 'menubar-test-view');
+    assert.equal(pop.isOpen, true);
+    assert.equal(pop._el.classList.contains('is-sheet'), false, 'wide touch popover must not use phone sheet');
+    assert.equal(pop._backdrop.hidden, true);
+    pop.close();
   });
 });

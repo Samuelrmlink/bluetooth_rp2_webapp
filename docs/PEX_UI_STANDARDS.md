@@ -140,8 +140,9 @@ const menus = [
   - Tapping non-action areas inside an open dropdown or menu (headers, group labels, separators, disabled items, padding, filter chips) or swiping/scrolling inside it MUST NOT close the menu.
   - Pointer movements `≥ 8 px` inside an open dropdown/menu suppress trailing clicks so swiping/scrolling across items never accidentally activates or dismisses them.
   - Viewport `resize` events (such as mobile browser URL-bar collapse/expand during swipes) reposition instead of closing an open menu.
-- **Mobile Sheet Presentation (Matching Settings Modal)**:
-  - On mobile/touch viewports (`max-width: 767px` or `pointer: coarse`), all dropdown menus (`MenuBar` popovers `#pane-popover` and `<select>` / window pickers `#dropdown`) MUST open as a bottom modal sheet matching the Settings modal: dimmed backdrop, top `.sheet-grab` drag pill + title header + `×` close button, swipe-down to snap/dismiss via `makeSheet`, internal smooth scrolling (`overscroll-behavior: contain`), and clean-tap backdrop dismissal.
+- **Narrow Phone Sheet Presentation (Matching Settings Modal)**:
+  - On narrow phone viewports (`max-width: 767px`, matching the Settings modal breakpoint), all dropdown menus (`MenuBar` popovers `#pane-popover` and `<select>` / window pickers `#dropdown`) MUST open as a bottom modal sheet: dimmed backdrop, top `.sheet-grab` drag pill + title header + `×` close button, swipe-down to snap/dismiss via `makeSheet`, internal smooth scrolling (`overscroll-behavior: contain`), and clean-tap backdrop dismissal.
+  - On wider screens (`>= 768px` — Galaxy Fold unfolded, iPad, tablets, Desktop PC), dropdown menus keep their standard anchored popup presentation while retaining full swipe-safe / tap-safe behavior.
   - Coarse pointers (`pointer: coarse`): touch-friendly row height (`min-height: 36px`).
 - **Window Picker Hygiene**: The window selection dropdown starts directly with real window entries/groups and MUST omit any blank `'choose…'` placeholder item.
 

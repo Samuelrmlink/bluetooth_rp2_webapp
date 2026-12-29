@@ -27,8 +27,7 @@ const coarse = () => typeof window !== 'undefined' && typeof window.matchMedia =
 const isMobileSheet = () => {
   if (typeof window === 'undefined') return false;
   if (typeof window.matchMedia === 'function') {
-    if (window.matchMedia(`(max-width: ${MOBILE_MAX}px)`).matches) return true;
-    if (window.matchMedia('(pointer: coarse)').matches) return true;
+    return window.matchMedia(`(max-width: ${MOBILE_MAX}px)`).matches;
   }
   return Number(window.innerWidth) > 0 && window.innerWidth <= MOBILE_MAX;
 };
