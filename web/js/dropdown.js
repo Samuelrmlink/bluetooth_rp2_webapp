@@ -126,19 +126,36 @@ export class Dropdown {
     // Intercept clicks/taps on pane pickers (all platforms) and coarse taps
     // inside modals so our scroll-anchored in-page popup opens instead of the
     // native OS <select> menu. Clicking an already-open picker toggles it off.
+    // On touch/pen pointers (or inside a modal header), wait for pointerup with
+    // < 8px movement so swiping near/over the Settings device selector drags the
+    // modal/sheet instead of accidentally opening the dropdown.
+    const TAP_SLOP_PX = 8;
+    let pendingTap = null;
+
+    const togglePopup = (sel) => {
+      if (this.isOpen && this._select === sel) {
+        this.close(false);
+        return;
+      }
+      const focusEl = sel._trigger || (coarse() ? null : sel);
+      focusEl?.focus?.({ preventScroll: true });
+      this.open(sel);
+    };
+
     const handleOpenPointer = (e) => {
       if (e.button !== 0) return;
       const sel = selectOf(e.target);
       if (usesCustomPopup(sel)) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (this.isOpen && this._select === sel) {
-          this.close(false);
+        const deferTap = e.pointerType && e.pointerType !== 'mouse' && !!sel.closest?.('.modal');
+        if (deferTap) {
+          // Do not stopPropagation so modal drag / bottom-sheet swipe handlers
+          // receive the gesture if the finger moves past TAP_SLOP_PX.
+          pendingTap = { sel, id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
           return;
         }
-        const focusEl = sel._trigger || (coarse() ? null : sel);
-        focusEl?.focus?.({ preventScroll: true });
-        this.open(sel);
+        e.preventDefault();
+        e.stopPropagation();
+        togglePopup(sel);
         return;
       }
       if (this.isOpen && !this._el.contains(e.target)) this.close(false);
@@ -146,6 +163,24 @@ export class Dropdown {
 
     if (typeof window !== 'undefined' && 'PointerEvent' in window) {
       document.addEventListener('pointerdown', handleOpenPointer, true);
+      window.addEventListener('pointermove', (e) => {
+        if (!pendingTap || e.pointerId !== pendingTap.id) return;
+        if (Math.hypot(e.clientX - pendingTap.x, e.clientY - pendingTap.y) >= TAP_SLOP_PX) {
+          pendingTap.moved = true;
+        }
+      }, true);
+      window.addEventListener('pointerup', (e) => {
+        if (!pendingTap || e.pointerId !== pendingTap.id) return;
+        const p = pendingTap;
+        pendingTap = null;
+        if (p.moved) return;
+        e.preventDefault();
+        e.stopPropagation();
+        togglePopup(p.sel);
+      }, true);
+      window.addEventListener('pointercancel', (e) => {
+        if (pendingTap && e.pointerId === pendingTap.id) pendingTap = null;
+      }, true);
       // Firefox and WebKit open the native <select> on mousedown even when
       // pointerdown was preventDefault()'d, so suppress mousedown too without
       // toggling twice.
@@ -153,6 +188,13 @@ export class Dropdown {
         if (e.button !== 0) return;
         const sel = selectOf(e.target);
         if (usesCustomPopup(sel)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+      document.addEventListener('click', (e) => {
+        const sel = selectOf(e.target);
+        if (usesCustomPopup(sel) && sel.closest?.('.modal')) {
           e.preventDefault();
           e.stopPropagation();
         }
