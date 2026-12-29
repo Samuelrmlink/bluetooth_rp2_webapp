@@ -103,10 +103,10 @@ html.is-embed .tile-head {
 #toolbar {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 6px;
-  font-size: 11px;
-  line-height: 1.2;
+  gap: 7px;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.25;
   border-bottom: 1px solid var(--border);
   /* Was absent, which is why 11 children laid out on one unbreakable row and
      ran off the right edge of a phone. */
@@ -117,13 +117,13 @@ html.is-embed .tile-head {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 1px 5px;
+  padding: 1.5px 6px;
   border-radius: 3px;
   border: 1px solid var(--border);
   background: #1c1f24;
   color: var(--fg);
   font: inherit;
-  font-size: 10.5px;
+  font-size: 11px;
   text-decoration: none;
   cursor: pointer;
 }
@@ -160,23 +160,23 @@ html.is-embed .tile-head {
   border: 1px solid transparent;
   border-radius: 3px;
   color: var(--dim);
-  padding: 1px;
-  min-width: 17px;
-  min-height: 17px;
+  padding: 1.5px;
+  min-width: 21px;
+  min-height: 21px;
   cursor: pointer;
   flex: 0 0 auto;
 }
 
 .tool-btn svg {
-  width: 11px;
-  height: 11px;
+  width: 13px;
+  height: 13px;
 }
 
 /* The operations ring. .tool-btn is inline-flex, which would otherwise
    beat the hidden attribute and leave an empty button in the bar. */
 .jobs-btn[hidden] { display: none; }
 .jobs-btn { color: var(--green); }
-.jobs-ring { width: 13px; height: 13px; display: block; }
+.jobs-ring { width: 15px; height: 15px; display: block; }
 .jobs-count {
   fill: currentColor;
   font-size: 6.5px;
@@ -313,9 +313,9 @@ html.is-embed .tile-head {
 .tile-head {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 1px 5px;
-  min-height: 18px;
+  gap: 3px;
+  padding: 2px 6px;
+  min-height: 24px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -332,10 +332,10 @@ html.is-embed .tile-head {
   border: 1px solid transparent;
   border-radius: 3px;
   font: inherit;
-  font-size: 10.5px;
-  line-height: 1.2;
+  font-size: 11.5px;
+  line-height: 1.25;
   font-weight: 600;
-  padding: 1px 4px;
+  padding: 1.5px 5px;
   min-width: 0;
   /* Two caps, because there are two ways for this to sprawl. The ch bound
      holds it to a meter name however long a pane gets called; the percentage
@@ -348,7 +348,7 @@ html.is-embed .tile-head {
 .pane-pick-btn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   cursor: pointer;
   text-align: left;
 }
@@ -377,18 +377,18 @@ html.is-embed .tile-head {
   justify-content: center;
   background: none;
   border: 1px solid transparent;
-  border-radius: 2px;
+  border-radius: 3px;
   color: var(--dim);
-  padding: 1px;
-  min-width: 15px;
-  min-height: 15px;
+  padding: 1.5px;
+  min-width: 20px;
+  min-height: 20px;
   cursor: pointer;
   flex: 0 0 auto;
 }
 
 .tile-btn svg {
-  width: 10px;
-  height: 10px;
+  width: 13px;
+  height: 13px;
 }
 
 .tile-btn:hover:not(:disabled) {
@@ -1393,10 +1393,10 @@ kbd {
     margin-left: -22px;
   }
 
-  /* Compact touch targets (~50% smaller chrome) while remaining tappable. */
+  /* Balanced compact touch targets (~75% of original) while comfortably tappable. */
   .tile-btn {
-    min-width: 19px;
-    min-height: 19px;
+    min-width: 26px;
+    min-height: 26px;
   }
 
   .dropdown-item {
@@ -1427,14 +1427,14 @@ kbd {
      mini it just left every label sitting on the rounded corner. Content needs
      a visible margin from the screen edge more than it needs the 8px. */
   #toolbar {
-    gap: 4px;
-    padding: 2px 6px;
+    gap: 5px;
+    padding: 4px 8px;
   }
 
   /* Same reasoning for the other chrome rows, so the left edge of the toolbar,
      the pane picker and the events header all line up at one margin. */
   .tile-head {
-    padding: 1px 6px;
+    padding: 2px 8px;
   }
 
   #settings-modal,
