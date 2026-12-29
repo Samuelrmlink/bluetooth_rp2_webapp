@@ -149,6 +149,7 @@ export function buildUsbMeterGraphConfig(channels, {
   combineVI = true,
   separateYAxes = false,
   powerOwnPlot = false,
+  energyOwnPlot = true,
 } = {}) {
   const groups = buildAxisGroups(channels, { includeComputedPower, includeComputedEnergy });
   const plots = [];
@@ -157,6 +158,7 @@ export function buildUsbMeterGraphConfig(channels, {
   const voltGroup = groups.find((g) => g.axis === METER_AXIS.VOLT) || null;
   const currGroup = groups.find((g) => g.axis === METER_AXIS.CURR) || null;
   const powerGroup = groups.find((g) => g.axis === METER_AXIS.POWER) || null;
+  const energyGroup = groups.find((g) => g.axis === METER_AXIS.ENERGY) || null;
 
   const shouldCombine = !!combineVI && !!voltGroup && !!currGroup;
   const mergedKeys = new Set();
@@ -164,10 +166,11 @@ export function buildUsbMeterGraphConfig(channels, {
   if (shouldCombine) {
     const merged = [voltGroup, currGroup];
     if (powerGroup && !powerOwnPlot) merged.push(powerGroup);
+    if (energyGroup && !energyOwnPlot) merged.push(energyGroup);
     for (const g of merged) mergedKeys.add(g.key);
 
     const unitsLabel = merged.map((g) => g.unit).filter(Boolean).join(' / ');
-    const titleLabel = merged.length === 3 ? 'Voltage, Current & Power' : 'Voltage & Current';
+    const titleLabel = merged.map((g) => g.title).join(', ').replace(/, ([^,]+)$/, ' & $1');
     const combinedGroupMeta = {
       axis: METER_AXIS.VOLT,
       key: 'vi',

@@ -55,6 +55,7 @@ export class AdaptiveChartGroup {
     combineVI = true,
     separateYAxes = false,
     powerOwnPlot = false,
+    energyOwnPlot = true,
   } = {}) {
     this._plotArea = plotAreaEl;
     this.onEventPick = onEventPick;
@@ -67,6 +68,7 @@ export class AdaptiveChartGroup {
     this.combineVI = !!combineVI;
     this.separateYAxes = !!separateYAxes;
     this.powerOwnPlot = !!powerOwnPlot;
+    this.energyOwnPlot = !!energyOwnPlot;
     this.pdVisible = false;
     this.selectedPd = -1;
     this.selectedUsb = -1;
@@ -208,12 +210,20 @@ export class AdaptiveChartGroup {
     return this._channels.length ? this.setSchema(this._channels, { force: true }) : false;
   }
 
+  setEnergyOwnPlot(ownPlot) {
+    const next = !!ownPlot;
+    if (next === this.energyOwnPlot) return false;
+    this.energyOwnPlot = next;
+    return this._channels.length ? this.setSchema(this._channels, { force: true }) : false;
+  }
+
   setSchema(channels, {
     includeComputedPower = this.includeComputedPower,
     includeComputedEnergy = this.includeComputedEnergy,
     combineVI = this.combineVI,
     separateYAxes = this.separateYAxes,
     powerOwnPlot = this.powerOwnPlot,
+    energyOwnPlot = this.energyOwnPlot,
     force = false,
   } = {}) {
     this.includeComputedPower = !!includeComputedPower;
@@ -221,6 +231,7 @@ export class AdaptiveChartGroup {
     this.combineVI = !!combineVI;
     this.separateYAxes = !!separateYAxes;
     this.powerOwnPlot = !!powerOwnPlot;
+    this.energyOwnPlot = !!energyOwnPlot;
     this._channels = Array.isArray(channels) ? channels : [];
     const { groups, config } = buildUsbMeterGraphConfig(this._channels, {
       includeComputedPower: this.includeComputedPower,
@@ -229,6 +240,7 @@ export class AdaptiveChartGroup {
       combineVI: this.combineVI,
       separateYAxes: this.separateYAxes,
       powerOwnPlot: this.powerOwnPlot,
+      energyOwnPlot: this.energyOwnPlot,
       getEnergyInfo: () => ({ ring: this._ring, chunks: this._histChunks }),
     });
     this._groups = groups;

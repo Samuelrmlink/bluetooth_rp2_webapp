@@ -136,8 +136,30 @@ const SCOPED_CSS = `
 .um-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 
 /* Graph window */
+.um-plot-wrap { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; }
 .um-plot-area { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; padding: 6px 8px; touch-action: none; overscroll-behavior: contain; }
 .um-chart { width: 100%; overflow: hidden; min-height: 0; touch-action: none; overscroll-behavior: contain; }
+.um-g-status-slot { font-size: 11px; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+.um-live-corner {
+  position: absolute; top: 8px; right: 12px; z-index: 6;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; font: 600 11px/1.3 inherit; border-radius: 999px;
+  border: 1px solid var(--border); background: rgba(16, 18, 22, 0.82);
+  color: var(--dim); cursor: pointer; backdrop-filter: blur(4px);
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+.um-live-corner::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.7; }
+.um-live-corner[aria-pressed="true"] {
+  color: #4fd07f; border-color: rgba(79, 208, 127, 0.55); background: rgba(18, 36, 26, 0.88);
+}
+.um-live-corner[aria-pressed="true"]::before { opacity: 1; box-shadow: 0 0 6px rgba(79, 208, 127, 0.8); }
+.um-live-corner:hover:not(:disabled) { border-color: var(--fg); }
+.um-live-corner:disabled, .um-live-corner[hidden] { display: none; }
+.um-win-slider-row { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.um-win-slider-row input[type="range"] { flex: 1 1 auto; min-width: 110px; }
+@media (pointer: coarse) {
+  .um-live-corner { padding: 4px 10px; font-size: 12px; }
+}
 .um-chart[hidden], .um-splitter-vc[hidden] { display: none; }
 .um-g-limits { display: flex; flex-direction: column; gap: 6px; min-width: 290px; }
 .um-lim-row { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }

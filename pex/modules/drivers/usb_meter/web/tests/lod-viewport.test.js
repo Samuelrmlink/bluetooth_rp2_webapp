@@ -514,12 +514,11 @@ test('two-tier loading/refining bands & high-res toggle cap in UsbMeterStore and
   const bandsAfter = store.bandsForSession(sess, viewA, viewB, 600);
   assert.equal(bandsAfter.filter((b) => b.kind === REFINING).length, 0, 'refining overlay cleared when done');
 
-  // Now untick "Stream high-res on zoom" via Graph window checkbox (persisted in localStorage)
+  // Now untick "Stream high-res on zoom" via View -> History Detail menu action (persisted in localStorage)
   const graphEl = document.createElement('div');
   const gWin = new UsbMeterGraphWindow(graphEl, store);
-  assert.equal(gWin._hiResCb.checked, true);
-  gWin._hiResCb.checked = false;
-  gWin._hiResCb.dispatch('change');
+  assert.equal(gWin._actionStates().get('hist-hires')?.checked, true);
+  await gWin._onMenuAction('hist-hires');
   assert.equal(store.highResEnabled, false);
   assert.equal(localStorage.getItem('btgw.usb_meter.highResDetail'), 'false');
 
@@ -1029,11 +1028,43 @@ test('ViewportLoader: coarse-first overview + newest-first order:desc + GraphWin
   assert.equal(qCalls[2].params.cursor, 100);
   assert.deepEqual(sess.hist.covered('raw'), [[40_000_000, 60_000_000]], 'raw desc pages stitched into contiguous [40s..60s]');
 
-  // GraphWindow exposes live rate dropdown (.um-g-rate) & individual tier tick boxes (setTierEnabled)
+  // GraphWindow exposes standardized MenuBar (File, Data, View, Logging, Help) with live Sample Rate submenu & tier toggles
   const gWin = new UsbMeterGraphWindow(document.createElement('div'), store);
-  assert.equal(gWin._rateSel.hidden, false);
-  assert.deepEqual(gWin._rateSel.options.map((o) => Number(o.value)), [2, 10, 50, 1000]);
-  assert.equal(gWin._rateSel.value, '10');
+  assert.ok(gWin.menuBar, 'GraphWindow mounts MenuBar');
+  const states = gWin._actionStates();
+  assert.equal(states.get('rate:10')?.checked, true, 'Data -> Sample Rate reflects current 10 SPS');
+  assert.equal(states.get('rate:1000')?.checked, false);
+  assert.equal(states.get('ind-energy-own')?.disabled, true, 'Total Computed Energy (Wh) own-graph toggle is greyed out when unticked in Channels');
+  assert.equal(states.get('ind-power-own')?.disabled, true, 'Computed Power (W) own-graph toggle is greyed out when unticked in Channels');
+  assert.equal(states.get('live')?.checked, true, 'View -> Follow Live synced with corner Live button');
+  assert.equal(gWin._liveBtn.attributes['aria-pressed'], 'true');
+
+  // Ticking Energy (Wh) in Channels enables Total Computed Energy (Wh) on Own Graph
+  await gWin._onMenuAction('ch:energy_wh');
+  assert.equal(gWin._actionStates().get('ind-energy-own')?.disabled, false, 'Enabling Energy (Wh) in Channels enables own-graph toggle');
+
+  // Corner Live button toggles Follow Live in lock-step with View -> Follow Live
+  gWin._liveBtn.dispatch('click');
+  assert.equal(gWin.chart.live, false);
+  assert.equal(gWin._actionStates().get('live')?.checked, false);
+  await gWin._onMenuAction('live');
+  assert.equal(gWin.chart.live, true);
+  assert.equal(gWin._liveBtn.attributes['aria-pressed'], 'true');
+
+  // Logging -> Restart Recording requires confirm dialog
+  let confirmed = 0;
+  let logActions = [];
+  const origLogCtrl = store.logControl.bind(store);
+  store.logControl = async (_id, act) => { logActions.push(act); };
+  gWin._confirm = async () => { confirmed++; return false; };
+  await gWin._onMenuAction('rec-restart');
+  assert.equal(confirmed, 1);
+  assert.deepEqual(logActions, [], 'cancelling Restart Recording confirm dialog sends no logControl');
+  gWin._confirm = async () => { confirmed++; return true; };
+  await gWin._onMenuAction('rec-restart');
+  assert.equal(confirmed, 2);
+  assert.ok(logActions.includes('start'), 'confirming Restart Recording restarts recording');
+  store.logControl = origLogCtrl;
 
   // Unticking 'raw' and 't1s' restricts effectiveTiersMask to t10s | t1m
   store.setTierEnabled('raw', false);
