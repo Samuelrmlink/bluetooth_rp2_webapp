@@ -471,15 +471,17 @@ test('Dropdown & Popover: mobile sheet mode matches Settings modal, and swiping/
     dd._backdrop.dispatchEvent({ type: 'click', target: dd._backdrop });
     assert.equal(dd.isOpen, true, 'trailing synthetic click on backdrop must not close freshly opened sheet');
 
-    // Tapping an option in narrow-phone sheet commits selection AND keeps the sheet open!
+    // Exception: tapping a window option in the narrow-phone window selector commits AND dismisses immediately!
     let sheetChanged = false;
     sel.addEventListener('change', () => { sheetChanged = true; });
     dd._swipedInside = false;
     dd._list.dispatchEvent({ type: 'click', target: dd._items[1] });
-    assert.equal(sheetChanged, true, 'tapping option in mobile sheet commits selection');
+    assert.equal(sheetChanged, true, 'tapping window option commits selection');
     assert.equal(sel.selectedIndex, 2);
-    assert.equal(dd.isOpen, true, 'tapping option in narrow mobile sheet must NOT dismiss sheet');
+    assert.equal(dd.isOpen, false, 'narrow-phone window selector dismisses after selecting a window');
 
+    // Reopen to test backdrop swipe vs tap dismissal
+    dd.open(sel);
     // Swiping on backdrop does NOT close; clean tap on backdrop (after 250ms open guard) DOES close
     dd._openedAt = 0;
     dd._backdrop.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientX: 20, clientY: 20, target: dd._backdrop });
