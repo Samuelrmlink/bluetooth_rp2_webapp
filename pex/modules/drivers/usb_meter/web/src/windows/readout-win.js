@@ -348,7 +348,7 @@ export class UsbMeterReadoutWindow {
   _syncLease() {
     const m = this._activeMeter();
     if (this._visible && m && !m.desc.isBootloader) {
-      this.store.acquireLease('readout', m.devId, { wantPd: false });
+      this.store.acquireLease('readout', m.devId, { wantPd: true });
     } else {
       this.store.releaseLease('readout');
     }

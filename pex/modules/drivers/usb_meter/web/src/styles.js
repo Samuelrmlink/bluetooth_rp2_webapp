@@ -111,22 +111,29 @@ const SCOPED_CSS = `
 .um-km-peak { stroke: #fff; stroke-width: 1; stroke-opacity: 0.9; }
 .um-km-rule { stroke: #fff; stroke-opacity: 0.25; stroke-width: 0.5; }
 
-/* KM003C TFT SVG */
-.um-km3 text { font-family: system-ui, sans-serif; font-variant-numeric: tabular-nums; fill: #fff; }
-.um-km3-vbus { fill: #5fa85c; } .um-km3-vbus-fill { fill: #3f7d3d; }
-.um-km3-ibus { fill: #e0625e; } .um-km3-ibus-fill { fill: #ad3f3c; }
-.um-km3-pwr  { fill: #3f95e0; } .um-km3-pwr-fill  { fill: #2a6aa8; }
-.um-km3-label { font-size: 11px; font-weight: 600; fill: #fff; fill-opacity: 0.78; }
-.um-km3-value { font-size: 30px; font-weight: 600; }
-.um-km3-dim { fill-opacity: 0.5; }
-.um-km3-unit { font-size: 19px; font-weight: 600; text-anchor: end; fill-opacity: 0.9; }
-.um-km3-arrow { fill: #fff; fill-rule: evenodd; fill-opacity: 0.92; }
-.um-km3-foot-label { font-size: 10px; fill-opacity: 0.6; }
-.um-km3-foot-temp { font-size: 10px; fill-opacity: 0.75; text-anchor: end; }
-.um-km3-foot-value { font-size: 15.5px; font-weight: 600; }
-.um-km3-foot-sub { font-size: 10.5px; fill-opacity: 0.65; }
-.um-km3-aux { font-size: 10px; text-anchor: end; }
-.um-km3-badge-text { font-size: 7px; font-weight: 700; text-anchor: middle; fill: #000; }
+/* KM003C TFT SVG — matched to KM003C v2.0.7 RGB565 LVGL dashboard */
+.um-km3 text { font-family: "Segoe UI", "Liberation Sans", "Helvetica Neue", Arial, system-ui, sans-serif; font-variant-numeric: tabular-nums; fill: #fff; }
+.um-km3-vbus { fill: #39be94; }
+.um-km3-ibus { fill: #f68194; }
+.um-km3-pwr  { fill: #29a1ff; }
+.um-km3-fill { fill: #838183; fill-opacity: 0.2; }
+.um-km3-glyph { fill: #fff; fill-rule: evenodd; }
+.um-km3-label { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.5px; font-weight: 600; fill: #fff; letter-spacing: 0.02em; }
+.um-km3-energy { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 8.5px; text-anchor: end; fill: #fff; fill-opacity: 0.88; }
+.um-km3-unit { font-size: 22px; font-weight: 600; text-anchor: end; fill: #fff; }
+.um-km3-arrow { fill: #fff; fill-rule: evenodd; }
+.um-km3-temp-icon { fill: #fff; fill-rule: evenodd; }
+.um-km3-temp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.5px; text-anchor: end; fill: #fff; }
+.um-km3-proto-bg { fill: #202020; }
+.um-km3-proto-hdr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.5px; fill: #e6ebee; }
+.um-km3-proto-main { font-size: 16.5px; font-weight: 600; fill: #fff; }
+.um-km3-proto-main.is-compact { font-size: 14px; }
+.um-km3-proto-sub { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.2px; fill: #fff; }
+.um-km3-proto-src { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.2px; fill: #e6ebee; }
+.um-km3-cc-bar { fill: #001c73; stroke: #00ff73; stroke-width: 1; }
+.um-km3-aux-icon { fill-rule: evenodd; }
+.um-km3-aux { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 9.5px; text-anchor: end; fill: #fff; }
+.um-km3-badge-text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 7px; font-weight: 700; text-anchor: middle; fill: #000; }
 
 /* Roster & Lists */
 .um-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 3px; max-height: 180px; overflow: auto; }
