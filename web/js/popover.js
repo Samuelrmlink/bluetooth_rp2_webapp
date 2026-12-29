@@ -190,11 +190,24 @@ export class Popover {
       true,
     );
 
-    // Resize repositions (never abruptly closes — mobile URL bar show/hide fires resize).
-    window.addEventListener('resize', () => {
+    // Resize repositions (never abruptly closes — mobile URL bar & iOS keyboard fire resize).
+    const onResize = () => {
       if (!this.isOpen) return;
       this._applyMode();
       this.reposition();
+      const ae = document.activeElement;
+      if (this._sheetMode && ae && this._body.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) {
+        ae.scrollIntoView?.({ block: 'center' });
+      }
+    };
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener?.('resize', onResize);
+    this._body.addEventListener('focusin', (e) => {
+      if (!this._sheetMode) return;
+      const t = e.target;
+      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) {
+        setTimeout(() => t.scrollIntoView?.({ block: 'center' }), 150);
+      }
     });
 
     // Desktop: only close if an outer ancestor of the anchor scrolls (not internal menu scroll).
