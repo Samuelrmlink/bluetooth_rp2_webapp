@@ -24,6 +24,7 @@
 #include "api/topic_mask.h"
 #include "cfg_wifi.h"
 #include "http_api.h"
+#include "net/pipe_health.h"
 #include "ota/smp_serial.h"
 #include "peer_fwd.h"
 #include "smp_udp.h"
@@ -47,7 +48,25 @@ typedef struct {
     char *line;
     size_t len;
     smp_serial_rx_t *smp_rx;
+    pipe_health_t health;
 } serial_port_t;
+
+static uint32_t ser_now_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000LL);
+}
+
+static void port_deactivate_rpc(serial_port_t *p) {
+    if (!p) return;
+    int port_id = p->is_uart ? 1 : 0;
+    if (p->mode == SERIAL_MODE_RPC) {
+        http_api_serial_closed(port_id);
+    }
+    p->mode = SERIAL_MODE_CLI;
+    p->len = 0;
+    p->drop = false;
+    pipe_health_reset(&p->health);
+    if (p->smp_rx) smp_serial_rx_reset(p->smp_rx);
+}
 
 static serial_port_t s_usb;
 #if CONFIG_BTGW_SERIAL_UART
@@ -165,38 +184,63 @@ static int log_vprintf(const char *fmt, va_list ap) {
 }
 
 bool serial_cli_port_rpc_active(int port_id) {
-    if (port_id == 0) return s_usb.ready && s_usb.mode == SERIAL_MODE_RPC && usb_serial_jtag_is_connected();
+    if (port_id == 0) {
+        return s_usb.ready && s_usb.mode == SERIAL_MODE_RPC &&
+               pipe_health_is_active(&s_usb.health) && usb_serial_jtag_is_connected();
+    }
 #if CONFIG_BTGW_SERIAL_UART
-    if (port_id == 1) return s_uart.ready && s_uart.mode == SERIAL_MODE_RPC;
+    if (port_id == 1) {
+        return s_uart.ready && s_uart.mode == SERIAL_MODE_RPC &&
+               pipe_health_is_active(&s_uart.health);
+    }
 #endif
     return false;
 }
 
 void serial_cli_emit_event_port(int port_id, const char *line, size_t len) {
     if (!line || !len || !s_tx_mu || xPortInIsrContext()) return;
+    uint32_t now = ser_now_ms();
     if (port_id == 0) {
-        if (!s_usb.ready || s_usb.mode != SERIAL_MODE_RPC || !usb_serial_jtag_is_connected() || len >= LINE_BUF_SZ)
+        if (!s_usb.ready || s_usb.mode != SERIAL_MODE_RPC ||
+            !pipe_health_is_active(&s_usb.health) || !usb_serial_jtag_is_connected() || len >= LINE_BUF_SZ)
             return;
         if (xSemaphoreTake(s_tx_mu, 0) != pdTRUE) return;
-        if (s_usb.ready && s_usb.mode == SERIAL_MODE_RPC && usb_serial_jtag_is_connected()) {
-            uint32_t tmo = len < (size_t)USB_TX_BUF ? 0u : 15u;
-            if (port_write_locked(&s_usb, (const uint8_t *)line, len, tmo) == 0) {
+        bool stalled = false;
+        if (s_usb.ready && s_usb.mode == SERIAL_MODE_RPC &&
+            pipe_health_is_active(&s_usb.health) && usb_serial_jtag_is_connected()) {
+            /* Non-blocking telemetry emit: never stall s_tx_mu or other clients. */
+            if (port_write_locked(&s_usb, (const uint8_t *)line, len, 0u) == 0) {
                 static const uint8_t nl = '\n';
-                port_write_locked(&s_usb, &nl, 1, tmo);
+                (void)port_write_locked(&s_usb, &nl, 1, 0u);
+                pipe_health_on_tx_ok(&s_usb.health, now);
+            } else {
+                stalled = pipe_health_on_tx_blocked(&s_usb.health, now, PIPE_TX_STALL_MS);
             }
         }
         xSemaphoreGive(s_tx_mu);
+        if (stalled) port_deactivate_rpc(&s_usb);
         return;
     }
 #if CONFIG_BTGW_SERIAL_UART
     if (port_id == 1) {
-        if (!s_uart.ready || s_uart.mode != SERIAL_MODE_RPC) return;
+        if (!s_uart.ready || s_uart.mode != SERIAL_MODE_RPC ||
+            !pipe_health_is_active(&s_uart.health)) return;
         if (xSemaphoreTake(s_tx_mu, 0) != pdTRUE) return;
-        if (s_uart.ready && s_uart.mode == SERIAL_MODE_RPC) {
-            uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, line, len);
-            uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, "\n", 1);
+        bool stalled = false;
+        if (s_uart.ready && s_uart.mode == SERIAL_MODE_RPC &&
+            pipe_health_is_active(&s_uart.health)) {
+            size_t avail = 0;
+            if (uart_get_tx_buffer_free_size(CONFIG_BTGW_SERIAL_UART_PORT, &avail) == ESP_OK &&
+                avail >= len + 1u) {
+                uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, line, len);
+                uart_write_bytes(CONFIG_BTGW_SERIAL_UART_PORT, "\n", 1);
+                pipe_health_on_tx_ok(&s_uart.health, now);
+            } else {
+                stalled = pipe_health_on_tx_blocked(&s_uart.health, now, PIPE_TX_STALL_MS);
+            }
         }
         xSemaphoreGive(s_tx_mu);
+        if (stalled) port_deactivate_rpc(&s_uart);
     }
 #endif
 }
@@ -326,6 +370,7 @@ static void process_line(serial_port_t *p) {
     smp_serial_line_kind_t k = smp_serial_classify((const uint8_t *)p->line, p->len);
     if (k == SMP_SERIAL_LINE_JSON) {
         int port_id = p->is_uart ? 1 : 0;
+        pipe_health_on_rx(&p->health, ser_now_ms());
         if (p->mode != SERIAL_MODE_RPC) {
             p->mode = SERIAL_MODE_RPC;
             http_api_serial_open(port_id);
@@ -471,24 +516,24 @@ void serial_cli_init(void) {
 bool serial_cli_poll(void) {
     uint8_t buf[128];
     bool rx_any = false;
+    uint32_t now_ms = ser_now_ms();
     if (s_usb.ready) {
         if (!usb_serial_jtag_is_connected()) {
-            if (s_usb.mode == SERIAL_MODE_RPC) {
-                http_api_serial_closed(0);
-            }
             if (s_usb.mode != SERIAL_MODE_CLI || s_usb.len > 0 || s_usb.drop ||
                 (s_usb.smp_rx && s_usb.smp_rx->active)) {
-                s_usb.mode = SERIAL_MODE_CLI;
-                s_usb.len = 0;
-                s_usb.drop = false;
-                smp_serial_rx_reset(s_usb.smp_rx);
+                port_deactivate_rpc(&s_usb);
             }
         } else {
             for (int iter = 0; iter < 16; iter++) {
                 int n = usb_serial_jtag_read_bytes(buf, sizeof buf, 0);
                 if (n <= 0) break;
                 rx_any = true;
+                if (s_usb.mode == SERIAL_MODE_RPC) pipe_health_on_rx(&s_usb.health, now_ms);
                 feed_bytes(&s_usb, buf, n);
+            }
+            if (s_usb.mode == SERIAL_MODE_RPC &&
+                pipe_health_poll(&s_usb.health, now_ms, PIPE_RX_IDLE_TIMEOUT_MS, PIPE_TX_STALL_MS)) {
+                port_deactivate_rpc(&s_usb);
             }
         }
     }
@@ -498,7 +543,12 @@ bool serial_cli_poll(void) {
             int n = uart_read_bytes(CONFIG_BTGW_SERIAL_UART_PORT, buf, sizeof buf, 0);
             if (n <= 0) break;
             rx_any = true;
+            if (s_uart.mode == SERIAL_MODE_RPC) pipe_health_on_rx(&s_uart.health, now_ms);
             feed_bytes(&s_uart, buf, n);
+        }
+        if (s_uart.mode == SERIAL_MODE_RPC &&
+            pipe_health_poll(&s_uart.health, now_ms, PIPE_RX_IDLE_TIMEOUT_MS, PIPE_TX_STALL_MS)) {
+            port_deactivate_rpc(&s_uart);
         }
     }
 #endif

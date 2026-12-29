@@ -138,6 +138,9 @@ export class WsApi {
     this._closed = false;
     this._parked = false;
     this._retry = 0;
+    this._keepaliveTimer = 0;
+    this._lastTxAt = 0;
+    this.keepaliveMs = 15000;
     this.timeoutMs = 10000;
   }
 
@@ -178,6 +181,7 @@ export class WsApi {
     const prevDisc = link.onDisconnect;
     link.onDisconnect = () => {
       if (this._link !== link) return;
+      this._stopKeepalive();
       this._link = null;
       const was = this._connected;
       this._connected = false;
@@ -194,10 +198,31 @@ export class WsApi {
       : !!link.connected;
     if (ready) {
       this._connected = true;
+      this._lastTxAt = Date.now();
       this._subUnsupported = false;
       this._subMaskSent = null;
       this._emit('_open', {});
       this._scheduleSub();
+      this._startKeepalive();
+    }
+  }
+
+  _startKeepalive() {
+    this._stopKeepalive();
+    if (!this._link || !(this.keepaliveMs > 0)) return;
+    this._keepaliveTimer = setInterval(() => {
+      if (!this._connected || !this._link) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (Date.now() - this._lastTxAt < this.keepaliveMs) return;
+      this.call('sys.ping', {}).catch(() => {});
+    }, this.keepaliveMs);
+    this._keepaliveTimer?.unref?.();
+  }
+
+  _stopKeepalive() {
+    if (this._keepaliveTimer) {
+      clearInterval(this._keepaliveTimer);
+      this._keepaliveTimer = 0;
     }
   }
 
@@ -295,6 +320,7 @@ export class WsApi {
   _silence() {
     clearTimeout(this._subTimer);
     this._subTimer = 0;
+    this._stopKeepalive();
     this._subMaskSent = null;
     this._subUnsupported = false;
     const ws = this._ws;
@@ -403,6 +429,7 @@ export class WsApi {
       const dest = node || this._node;
       const msg = dest ? { node: dest, id, op, params } : { id, op, params };
       const wire = JSON.stringify(msg);
+      this._lastTxAt = Date.now();
       if (this._link) {
         this._link.sendLine(wire).catch((err) => {
           const p = this._pending.get(id);

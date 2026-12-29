@@ -20,6 +20,7 @@
 #include "pico/time.h"
 #endif
 #include "api/topic_mask.h"
+#include "net/pipe_health.h"
 #include "bt/le/gattserver.h"
 #include "bt/registry.h"
 #include "autoconf.h"
@@ -297,6 +298,15 @@ static uint16_t s_ws_tx_handle;
 static uint16_t s_ws_con[GATTS_MAX_LINKS];
 static uint8_t  s_ws_sub[GATTS_MAX_LINKS];
 static uint16_t s_ws_topic_mask[GATTS_MAX_LINKS];
+static pipe_health_t s_ws_health[GATTS_MAX_LINKS];
+static uint8_t  s_ws_emit_rr;
+
+static int ws_slot_find(uint16_t con) {
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_ws_sub[i] && s_ws_con[i] == con) { return i; }
+    }
+    return -1;
+}
 void ble_ws_on_disconnect_hook(uint16_t con_handle) __attribute__((weak));
 static char     s_ws_rx[BLE_WS_RX_BUF];
 static uint16_t s_ws_rx_len;
@@ -602,6 +612,10 @@ static void ble_tx_pump(void) {
             }
             s_tx_cur_off = (uint16_t)(s_tx_cur_off + n);
             s_tx_last_progress_ms = gatts_now_ms();
+            if (s_tx_cur_handle == s_ws_tx_handle) {
+                int slot = ws_slot_find(con);
+                if (slot >= 0) { pipe_health_on_tx_ok(&s_ws_health[slot], s_tx_last_progress_ms); }
+            }
         }
         if (s_tx_active && s_tx_cur_off >= s_tx_cur_len) {
             ble_tx_pop_head();
@@ -639,6 +653,10 @@ static void ble_tx_pump(void) {
     }
     s_tx_cur_off = (uint16_t)(s_tx_cur_off + n);
     s_tx_last_progress_ms = gatts_now_ms();
+    if (s_tx_cur_handle == s_ws_tx_handle) {
+        int slot = ws_slot_find(con);
+        if (slot >= 0) { pipe_health_on_tx_ok(&s_ws_health[slot], s_tx_last_progress_ms); }
+    }
     if (s_tx_cur_off < s_tx_cur_len) {
         ble_tx_schedule(con);
     } else {
@@ -814,12 +832,16 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
             for (int i = 0; i < GATTS_MAX_LINKS; i++) {
                 if (s_ws_sub[i] && s_ws_con[i] == con) {
                     s_ws_topic_mask[i] = TOPIC_MASK_DEFAULT_SLOW;
+                    pipe_health_on_rx(&s_ws_health[i], gatts_now_ms());
                     break;
                 }
             }
         } else if (!next) {
             for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-                if (!s_ws_sub[i]) { s_ws_topic_mask[i] = 0; }
+                if (!s_ws_sub[i]) {
+                    s_ws_topic_mask[i] = 0;
+                    pipe_health_reset(&s_ws_health[i]);
+                }
             }
         }
         return 0;
@@ -827,6 +849,10 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
     if (s_ws_rx_handle && handle == s_ws_rx_handle) {
         uint8_t berr = gatts_bond_check(con, 0, true);
         if (berr != ATT_ERROR_SUCCESS) { return berr; }
+        {
+            int slot = ws_slot_find(con);
+            if (slot >= 0) { pipe_health_on_rx(&s_ws_health[slot], gatts_now_ms()); }
+        }
         if (off != 0) { return ATT_ERROR_INVALID_OFFSET; }
         if (s_ws_rx_lines > 0 && s_ws_rx_con != con) { return ATT_ERROR_UNLIKELY_ERROR; }
         if (s_ws_rx_len > 0 && s_ws_rx_lines == 0 && s_ws_rx_con != con) { s_ws_rx_len = 0; }
@@ -1202,6 +1228,7 @@ void gatt_server_init(const char *name) {
     memset(s_ws_con, 0, sizeof s_ws_con);
     memset(s_ws_sub, 0, sizeof s_ws_sub);
     memset(s_ws_topic_mask, 0, sizeof s_ws_topic_mask);
+    memset(s_ws_health, 0, sizeof s_ws_health);
     s_db_hash_handle = 0;
     memset(s_db_hash, 0, sizeof s_db_hash);
     s_gatt_end_handle = 0;
@@ -1345,13 +1372,34 @@ bool gatt_server_ws_enabled(void) { return s_ws_enabled; }
 void gatt_server_set_ws_handler(gatts_ws_rx_fn_t fn) { s_ws_rx_fn = fn; }
 
 void gatt_server_ws_poll(void) {
-    /* TX stall recovery watchdog (~4 s): never let a stuck link wedge the FIFO. */
-    if (s_tx_active && (uint32_t)(gatts_now_ms() - s_tx_last_progress_ms) >= BLE_TX_STALL_MS) {
-        printf("bt: BLE TX stalled >%ums on con 0x%04x, dropping frame\n",
-               (unsigned)BLE_TX_STALL_MS, (unsigned)s_tx_cur_con);
-        ble_tx_pop_head();
-        if (ble_tx_load_next()) {
-            ble_tx_schedule(s_tx_cur_con);
+    uint32_t now = gatts_now_ms();
+    /* TX stall recovery watchdog (~4 s): never let a stuck link wedge the shared
+     * BLE TX FIFO. Mark the stalled NUS link inactive and purge its queued frames
+     * so other BLE links and WS peers keep streaming unimpeded; fresh RX revives it. */
+    if (s_tx_active && (uint32_t)(now - s_tx_last_progress_ms) >= BLE_TX_STALL_MS) {
+        hci_con_handle_t stalled_con = s_tx_cur_con;
+        uint16_t stalled_handle = s_tx_cur_handle;
+        printf("bt: BLE TX stalled >%ums on con 0x%04x, marking pipe inactive\n",
+               (unsigned)BLE_TX_STALL_MS, (unsigned)stalled_con);
+        if (stalled_handle == s_ws_tx_handle) {
+            int slot = ws_slot_find(stalled_con);
+            if (slot >= 0) {
+                (void)pipe_health_on_tx_stall_strike(&s_ws_health[slot], now, PIPE_BLE_STALL_STRIKES);
+            }
+            ble_tx_drop_con(stalled_con);
+        } else {
+            ble_tx_pop_head();
+            if (ble_tx_load_next()) {
+                ble_tx_schedule(s_tx_cur_con);
+            }
+        }
+    }
+    /* RX inactivity watchdog (45 s): mark silently vanished BLE NUS peers
+     * inactive even before HCI supervision timeout fires. */
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_ws_sub[i] &&
+            pipe_health_poll(&s_ws_health[i], now, PIPE_RX_IDLE_TIMEOUT_MS, 0u)) {
+            ble_tx_drop_con(s_ws_con[i]);
         }
     }
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
@@ -1439,8 +1487,11 @@ void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) {
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
     if (s_smp_inflight_valid || s_smp_rx_ready || s_smp_rx_len > 0) { return; }
 #endif
-    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_ws_sub[i] && (s_ws_topic_mask[i] & topic_bit) != 0) {
+    for (int step = 0; step < GATTS_MAX_LINKS; step++) {
+        int i = (int)((s_ws_emit_rr + (uint8_t)step) % GATTS_MAX_LINKS);
+        if (s_ws_sub[i] && pipe_health_is_active(&s_ws_health[i]) &&
+            (s_ws_topic_mask[i] & topic_bit) != 0) {
+            s_ws_emit_rr = (uint8_t)((i + 1) % GATTS_MAX_LINKS);
             gatt_server_ws_send_line(s_ws_con[i], line);
             return;
         }
@@ -1455,7 +1506,7 @@ uint16_t gatt_server_ws_any_sub_mask(void) {
     if (!s_ws_tx_handle) { return 0; }
     uint16_t m = 0;
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-        if (s_ws_sub[i]) {
+        if (s_ws_sub[i] && pipe_health_is_active(&s_ws_health[i])) {
             m |= s_ws_topic_mask[i];
         }
     }
@@ -1873,7 +1924,10 @@ void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr) {
     if (cccd_get(s_ws_con, s_ws_sub, con_handle)) {
         cccd_set(s_ws_con, s_ws_sub, con_handle, 0);
         for (int i = 0; i < GATTS_MAX_LINKS; i++) {
-            if (!s_ws_sub[i]) { s_ws_topic_mask[i] = 0; }
+            if (!s_ws_sub[i]) {
+                s_ws_topic_mask[i] = 0;
+                pipe_health_reset(&s_ws_health[i]);
+            }
         }
         if (ble_ws_on_disconnect_hook) { ble_ws_on_disconnect_hook(con_handle); }
     }
@@ -1921,6 +1975,7 @@ void gatt_server_reset_all_links(void) {
     memset(s_ws_con, 0, sizeof s_ws_con);
     memset(s_ws_sub, 0, sizeof s_ws_sub);
     memset(s_ws_topic_mask, 0, sizeof s_ws_topic_mask);
+    memset(s_ws_health, 0, sizeof s_ws_health);
     for (int i = 0; i < GATTS_MAX_CHARS; i++) {
         if (!s_chrs[i].used) { continue; }
         memset(s_chrs[i].cccd_con, 0, sizeof s_chrs[i].cccd_con);

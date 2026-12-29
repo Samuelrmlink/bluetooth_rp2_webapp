@@ -22,6 +22,7 @@
 #include "api/api.h"
 #include "api/topic_mask.h"
 #include "net/peer_fwd.h"
+#include "net/pipe_health.h"
 #include "pico/time.h"
 
 #if CONFIG_OTA || CONFIG_OTA_RP2040
@@ -67,11 +68,16 @@ typedef struct {
     serial_mode_t mode;
     bool          was_connected;
     uint16_t      sub_mask;
+    pipe_health_t health;
 #if CONFIG_OTA || CONFIG_OTA_RP2040
     smp_serial_rx_t smp_rx;
     bool          smp_inflight;
 #endif
 } serial_port_t;
+
+static uint32_t serial_now_ms(void) {
+    return to_ms_since_boot(get_absolute_time());
+}
 
 #if CONFIG_SERIAL_USB_CDC
 static serial_port_t s_cdc_port;
@@ -81,7 +87,7 @@ static int cdc0_write_all(const uint8_t *data, size_t len, bool flush) {
         return -1;
     }
     size_t off = 0;
-    absolute_time_t deadline = make_timeout_time_ms(50);
+    absolute_time_t deadline = make_timeout_time_ms(15);
     while (off < len) {
         if (!tud_cdc_n_ready(0)) {
             return -1;
@@ -97,11 +103,13 @@ static int cdc0_write_all(const uint8_t *data, size_t len, bool flush) {
             if (off < len || flush) {
                 tud_cdc_n_write_flush(0);
             }
-            deadline = make_timeout_time_ms(50);
+            pipe_health_on_tx_ok(&s_cdc_port.health, serial_now_ms());
+            deadline = make_timeout_time_ms(15);
         } else {
             tud_cdc_n_write_flush(0);
             tud_task();
             if (time_reached(deadline)) {
+                (void)pipe_health_on_tx_blocked(&s_cdc_port.health, serial_now_ms(), PIPE_TX_STALL_MS);
                 return -1;
             }
         }
@@ -156,12 +164,17 @@ static stdio_driver_t s_cdc1_stdio = {
 
 #define UART_RX_RING_SZ   2048u
 #define UART_RX_RING_MASK (UART_RX_RING_SZ - 1u)
+#define UART_TX_RING_SZ   2048u
+#define UART_TX_RING_MASK (UART_TX_RING_SZ - 1u)
 
 static serial_port_t    s_uart_port;
 static bool             s_uart_ok;
 static uint8_t          s_uart_rx[UART_RX_RING_SZ];
 static volatile uint16_t s_uart_rx_head;
 static volatile uint16_t s_uart_rx_tail;
+static uint8_t          s_uart_tx[UART_TX_RING_SZ];
+static uint16_t         s_uart_tx_head;
+static uint16_t         s_uart_tx_tail;
 
 static void on_uart_rx_irq(void) {
     while (uart_is_readable(SERIAL_UART_INST)) {
@@ -174,11 +187,74 @@ static void on_uart_rx_irq(void) {
     }
 }
 
+static uint16_t uart_tx_free(void) {
+    uint16_t used = (uint16_t)((s_uart_tx_head - s_uart_tx_tail) & UART_TX_RING_MASK);
+    return (uint16_t)((UART_TX_RING_SZ - 1u) - used);
+}
+
+static void uart_tx_drain(uint32_t now_ms) {
+    if (!s_uart_ok) { return; }
+    bool sent = false;
+    while (s_uart_tx_tail != s_uart_tx_head && uart_is_writable(SERIAL_UART_INST)) {
+        uart_putc_raw(SERIAL_UART_INST, (char)s_uart_tx[s_uart_tx_tail]);
+        s_uart_tx_tail = (uint16_t)((s_uart_tx_tail + 1u) & UART_TX_RING_MASK);
+        sent = true;
+    }
+    if (sent) {
+        pipe_health_on_tx_ok(&s_uart_port.health, now_ms);
+    } else if (s_uart_tx_tail != s_uart_tx_head) {
+        /* Hardware TX FIFO stuck full (e.g. CTS held high) */
+        (void)pipe_health_on_tx_blocked(&s_uart_port.health, now_ms, PIPE_TX_STALL_MS);
+    }
+}
+
+static int uart_tx_enqueue_nonblock(const uint8_t *data, size_t len, bool add_nl) {
+    if (!s_uart_ok) { return -1; }
+    size_t need = len + (add_nl ? 1u : 0u);
+    uint32_t now = serial_now_ms();
+    uart_tx_drain(now);
+    if (need > (size_t)uart_tx_free()) {
+        (void)pipe_health_on_tx_blocked(&s_uart_port.health, now, PIPE_TX_STALL_MS);
+        return -1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        s_uart_tx[s_uart_tx_head] = data[i];
+        s_uart_tx_head = (uint16_t)((s_uart_tx_head + 1u) & UART_TX_RING_MASK);
+    }
+    if (add_nl) {
+        s_uart_tx[s_uart_tx_head] = '\n';
+        s_uart_tx_head = (uint16_t)((s_uart_tx_head + 1u) & UART_TX_RING_MASK);
+    }
+    uart_tx_drain(now);
+    return 0;
+}
+
 static int uart_write_all(const uint8_t *data, size_t len) {
     if (!s_uart_ok) {
         return -1;
     }
-    uart_write_blocking(SERIAL_UART_INST, data, len);
+    /* Non-blocking enqueue into UART TX ring (with bounded 15 ms drain wait for
+     * RPC/SMP replies) so a disconnected/CTS-stalled UART can NEVER deadlock core0. */
+    size_t off = 0;
+    absolute_time_t deadline = make_timeout_time_ms(15);
+    while (off < len) {
+        uart_tx_drain(serial_now_ms());
+        uint16_t room = uart_tx_free();
+        if (room > 0u) {
+            size_t chunk = len - off;
+            if (chunk > room) { chunk = room; }
+            for (size_t i = 0; i < chunk; i++) {
+                s_uart_tx[s_uart_tx_head] = data[off + i];
+                s_uart_tx_head = (uint16_t)((s_uart_tx_head + 1u) & UART_TX_RING_MASK);
+            }
+            off += chunk;
+            uart_tx_drain(serial_now_ms());
+            deadline = make_timeout_time_ms(15);
+        } else if (time_reached(deadline)) {
+            (void)pipe_health_on_tx_blocked(&s_uart_port.health, serial_now_ms(), PIPE_TX_STALL_MS);
+            return -1;
+        }
+    }
     return 0;
 }
 #endif /* CONFIG_SERIAL_UART */
@@ -211,6 +287,13 @@ static void port_reset_session(serial_port_t *p) {
     p->line_overflow = false;
     p->mode = SERIAL_MODE_NONE;
     p->sub_mask = TOPIC_MASK_DEFAULT_SLOW;
+    pipe_health_reset(&p->health);
+#if CONFIG_SERIAL_UART
+    if (p->kind == PORT_KIND_UART) {
+        s_uart_tx_head = 0;
+        s_uart_tx_tail = 0;
+    }
+#endif
 #if CONFIG_OTA || CONFIG_OTA_RP2040
     smp_serial_rx_reset(&p->smp_rx);
     p->smp_inflight = false;
@@ -253,6 +336,7 @@ static void serial_smp_done(void *ctx, const uint8_t *rsp, size_t rsp_len) {
 static void dispatch_json_line(serial_port_t *p, uint8_t *line, size_t len) {
     line[len] = '\0';
     p->mode = SERIAL_MODE_JSON;
+    pipe_health_on_rx(&p->health, serial_now_ms());
     if (peer_fwd_handle_cb((const char *)line, serial_reply_cb, p)) {
         return;
     }
@@ -326,23 +410,30 @@ void serial_ws_emit_masked(uint16_t topic_bit, const char *line) {
         return;
     }
     size_t len = strlen(line);
+    uint32_t now = serial_now_ms();
 #if CONFIG_SERIAL_USB_CDC
     if (s_cdc_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_cdc_port.health) &&
         (s_cdc_port.sub_mask & topic_bit) != 0 &&
         tud_cdc_n_ready(0)) {
         if (tud_cdc_n_write_available(0) >= len + 1u) {
             tud_cdc_n_write(0, line, (uint32_t)len);
             tud_cdc_n_write_char(0, '\n');
             tud_cdc_n_write_flush(0);
+            pipe_health_on_tx_ok(&s_cdc_port.health, now);
+        } else if (pipe_health_on_tx_blocked(&s_cdc_port.health, now, PIPE_TX_STALL_MS)) {
+            port_reset_session(&s_cdc_port);
         }
     }
 #endif
 #if CONFIG_SERIAL_UART
     if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_uart_port.health) &&
         (s_uart_port.sub_mask & topic_bit) != 0) {
-        const uint8_t nl = '\n';
-        uart_write_blocking(SERIAL_UART_INST, (const uint8_t *)line, len);
-        uart_write_blocking(SERIAL_UART_INST, &nl, 1);
+        if (uart_tx_enqueue_nonblock((const uint8_t *)line, len, true) != 0 &&
+            !pipe_health_is_active(&s_uart_port.health)) {
+            port_reset_session(&s_uart_port);
+        }
     }
 #endif
 }
@@ -354,12 +445,15 @@ void serial_ws_emit(const char *line) {
 uint16_t serial_ws_any_sub_mask(void) {
     uint16_t m = 0;
 #if CONFIG_SERIAL_USB_CDC
-    if (s_cdc_port.mode == SERIAL_MODE_JSON && tud_cdc_n_ready(0)) {
+    if (s_cdc_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_cdc_port.health) &&
+        tud_cdc_n_ready(0)) {
         m |= s_cdc_port.sub_mask;
     }
 #endif
 #if CONFIG_SERIAL_UART
-    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON) {
+    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_uart_port.health)) {
         m |= s_uart_port.sub_mask;
     }
 #endif
@@ -444,6 +538,7 @@ void serial_link_init(void) {
 }
 
 void serial_link_poll(void) {
+    uint32_t now = serial_now_ms();
 #if CONFIG_SERIAL_USB_CDC
     {
         serial_port_t *p = &s_cdc_port;
@@ -467,10 +562,17 @@ void serial_link_poll(void) {
                 if (n == 0) {
                     break;
                 }
+                if (p->mode == SERIAL_MODE_JSON) {
+                    pipe_health_on_rx(&p->health, now);
+                }
                 budget -= n;
                 for (uint32_t i = 0; i < n; i++) {
                     port_feed_byte(p, tmp[i]);
                 }
+            }
+            if (p->mode == SERIAL_MODE_JSON &&
+                pipe_health_poll(&p->health, now, PIPE_RX_IDLE_TIMEOUT_MS, PIPE_TX_STALL_MS)) {
+                port_reset_session(p);
             }
         }
     }
@@ -479,6 +581,7 @@ void serial_link_poll(void) {
 #if CONFIG_SERIAL_UART
     if (s_uart_ok) {
         serial_port_t *p = &s_uart_port;
+        uart_tx_drain(now);
         size_t budget = 1024;
         while (budget > 0 && s_uart_rx_tail != s_uart_rx_head) {
 #if CONFIG_OTA || CONFIG_OTA_RP2040
@@ -488,8 +591,16 @@ void serial_link_poll(void) {
 #endif
             uint8_t ch = s_uart_rx[s_uart_rx_tail];
             s_uart_rx_tail = (uint16_t)((s_uart_rx_tail + 1u) & UART_RX_RING_MASK);
+            if (p->mode == SERIAL_MODE_JSON) {
+                pipe_health_on_rx(&p->health, now);
+            }
             budget--;
             port_feed_byte(p, ch);
+        }
+        uart_tx_drain(now);
+        if (p->mode == SERIAL_MODE_JSON &&
+            pipe_health_poll(&p->health, now, PIPE_RX_IDLE_TIMEOUT_MS, PIPE_TX_STALL_MS)) {
+            port_reset_session(p);
         }
     }
 #endif
