@@ -112,7 +112,7 @@ typedef struct {
     uint8_t got, got_status, streaming, first_report, logged_chr;
     uint8_t polling, tx_busy, no_wait, opaque;
     uint8_t qn, qh, ssn, ssh;
-    uint8_t hist_arm, hist_nudges, hist_packets;
+    uint8_t hist_arm, hist_nudges, hist_packets, hist_bg;
     uint16_t hist_records;
     uint32_t hist_seq;
     uint64_t hist_caller;
@@ -228,6 +228,8 @@ static uint32_t s_hs_at;
 static uint32_t s_last_snap_ms;
 static sess_t *s_pub;
 static int s_depth;
+static char s_obj_key[24];
+static uint8_t s_pui_avail;
 
 int anker_tlv_emit(const anker_item *it, size_t n, uint8_t *out, size_t cap) {
     if (!it || !out || n > 12) { return -1; }
@@ -385,21 +387,52 @@ static int samp_get(const sess_t *s, const char *name, double *out) {
 
 static void em_str(void *ctx, const char *key, const char *v) {
     pex_jw_str(ctx, key, v);
-    if (s_pub && key && strcmp(key, "serial_number") == 0) {
-        copy_str(s_pub->serial_number, sizeof s_pub->serial_number, v);
+    if (s_pub && key) {
+        if (strcmp(key, "serial_number") == 0) {
+            copy_str(s_pub->serial_number, sizeof s_pub->serial_number, v);
+        } else if (s_depth == 0 && strcmp(key, "screen_off") == 0 && v) {
+            int so = -1;
+            if (strcmp(v, "30s") == 0) so = 0;
+            else if (strcmp(v, "1min") == 0) so = 1;
+            else if (strcmp(v, "5min") == 0) so = 2;
+            else if (strcmp(v, "30min") == 0) so = 3;
+            else if (strcmp(v, "12h") == 0) so = 4;
+            if (so >= 0) { samp_put(s_pub, "screen_off", (double)so); }
+        }
     }
 }
 static void em_i64(void *ctx, const char *key, int64_t v) {
     pex_jw_int(ctx, key, v);
-    if (s_depth == 0 && s_pub) { samp_put(s_pub, key, (double)v); }
+    if (s_pub && key) {
+        if (s_depth == 0) {
+            samp_put(s_pub, key, (double)v);
+        } else if (s_depth == 1 && s_obj_key[0] == 'c' &&
+                   s_obj_key[1] >= '1' && s_obj_key[1] <= '3' &&
+                   strcmp(s_obj_key + 2, "_power") == 0) {
+            if (strcmp(key, "mv") == 0 || strcmp(key, "ma") == 0) {
+                char fk[8];
+                fk[0] = 'c'; fk[1] = s_obj_key[1]; fk[2] = '_';
+                fk[3] = key[0]; fk[4] = key[1]; fk[5] = 0;
+                samp_put(s_pub, fk, (double)v);
+            }
+        }
+    }
 }
 static void em_num(void *ctx, const char *key, double v) {
     pex_jw_num(ctx, key, v);
     if (s_depth == 0 && s_pub) { samp_put(s_pub, key, v); }
 }
 static void em_bool(void *ctx, const char *key, int v) { pex_jw_bool(ctx, key, v); }
-static void em_obj(void *ctx, const char *key) { s_depth++; pex_jw_obj(ctx, key); }
-static void em_end(void *ctx) { if (s_depth) { s_depth--; } pex_jw_end(ctx); }
+static void em_obj(void *ctx, const char *key) {
+    if (s_depth == 0 && key) { copy_str(s_obj_key, sizeof s_obj_key, key); }
+    s_depth++;
+    pex_jw_obj(ctx, key);
+}
+static void em_end(void *ctx) {
+    if (s_depth) { s_depth--; }
+    if (s_depth == 0) { s_obj_key[0] = 0; }
+    pex_jw_end(ctx);
+}
 static void em_hex(void *ctx, const char *key, const void *p, size_t n) { pex_jw_hex(ctx, key, p, n); }
 
 typedef struct { const uint8_t *p; size_t n; } walk_t;
@@ -517,8 +550,8 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
         if (s->model_id && body && n > 0 && n <= sizeof s->last_body) {
             memcpy(s->last_body, body, n);
             s->last_body_len = (uint16_t)n;
-            /* Keep samp[] updated when Pebble UI is mounted so watch gets live C1000 telemetry without a browser open */
-            if (s_dyn && s_dyn->pui.mounted) {
+            /* Keep samp[] updated when Pebble UI is available/mounted (or first sample) so watch gets live C1000/A2687 telemetry without a browser open */
+            if (s_dyn && (s_dyn->pui.any_mounted || s_pui_avail || !s->samp[0].used)) {
                 anker_emit em = { NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex };
                 pex_jw_t w;
                 pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
@@ -526,6 +559,7 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
                 em.ctx = &w;
                 s_pub = s;
                 s_depth = 0;
+                s_obj_key[0] = 0;
                 walk_t wk = { body, n };
                 anker_decode(s->model_id, next_pex, &wk, 0, &em, NULL);
                 s_pub = NULL;
@@ -1119,6 +1153,12 @@ static void drop_link(sess_t *s) {
     pex_bt_disconnect(s->addr);
     hs_release(slot_of(s));
     unregister_device_ui(s);
+    if (s_dyn) {
+        uint8_t idx = (uint8_t)slot_of(s);
+        if (idx < ANKER_PUI_MAX_DEVS && s_dyn->pui.devs[idx].mounted) {
+            anker_pui_slot_unmount(&s_dyn->pui, idx);
+        }
+    }
     if (s->have_sample && s->addr_str[0]) {
         pex_jw_t w;
         pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
@@ -1740,24 +1780,41 @@ static int hist_send(sess_t *s, int more) {
 }
 
 static void on_hist(sess_t *s, int ok) {
+    uint8_t idx = (uint8_t)slot_of(s);
+    int emit_web = (!s->hist_bg || s->hist_caller != 0u);
     if (!ok) {
         if (s->fail_why != WHY_TIMEOUT) {
-            hist_emit(s, 1, "link", NULL, 0, 0, 0, 0);
+            if (emit_web) { hist_emit(s, 1, "link", NULL, 0, 0, 0, 0); }
+            if (s_dyn && idx < ANKER_PUI_MAX_DEVS) {
+                s_dyn->pui.devs[idx].p160.hist_loading = false;
+                if (s_dyn->pui.devs[idx].mounted) { (void)anker_pui_slot_push_values(&s_dyn->pui, idx); }
+            }
             s->hist_arm = 0;
+            s->hist_bg = 0;
             s->sub = SUB_IDLE;
             if (s->fail_why == WHY_LINK) { drop_link(s); }
             return;
         }
         s->hist_nudges++;
         if (s->hist_nudges > 4) {
-            hist_emit(s, 1, "no more packets", NULL, 0, 0, 0, 0);
+            if (emit_web) { hist_emit(s, 1, "no more packets", NULL, 0, 0, 0, 0); }
+            if (s_dyn && idx < ANKER_PUI_MAX_DEVS) {
+                s_dyn->pui.devs[idx].p160.hist_loading = false;
+                if (s_dyn->pui.devs[idx].mounted) { (void)anker_pui_slot_push_values(&s_dyn->pui, idx); }
+            }
             s->hist_arm = 0;
+            s->hist_bg = 0;
             s->sub = SUB_IDLE;
             return;
         }
         if (hist_send(s, 1) < 0) {
-            hist_emit(s, 1, "write refused", NULL, 0, 0, 0, 0);
+            if (emit_web) { hist_emit(s, 1, "write refused", NULL, 0, 0, 0, 0); }
+            if (s_dyn && idx < ANKER_PUI_MAX_DEVS) {
+                s_dyn->pui.devs[idx].p160.hist_loading = false;
+                if (s_dyn->pui.devs[idx].mounted) { (void)anker_pui_slot_push_values(&s_dyn->pui, idx); }
+            }
             s->hist_arm = 0;
+            s->hist_bg = 0;
             s->sub = SUB_IDLE;
         }
         return;
@@ -1769,10 +1826,18 @@ static void on_hist(sess_t *s, int ok) {
         s->hist_packets++;
         s->hist_records = (uint16_t)(s->hist_records + n);
         s->hist_nudges = 0;
-        hist_emit(s, 0, NULL, rec, rn, n, last, span);
-        if (last || s->hist_packets >= 40) {
-            hist_emit(s, 1, s->hist_packets >= 40 ? "too many packets" : NULL, NULL, 0, 0, 0, 0);
+        bool is_done = (last || s->hist_packets >= 40);
+        if (s_dyn && idx < ANKER_PUI_MAX_DEVS) {
+            anker_pui_feed_p160_hist(&s_dyn->pui, idx, rec, (uint16_t)n,
+                                     s->hist_packets == 1, is_done);
+        }
+        if (emit_web) { hist_emit(s, 0, NULL, rec, rn, n, last, span); }
+        if (is_done) {
+            if (emit_web) {
+                hist_emit(s, 1, s->hist_packets >= 40 ? "too many packets" : NULL, NULL, 0, 0, 0, 0);
+            }
             s->hist_arm = 0;
+            s->hist_bg = 0;
             s->sub = SUB_IDLE;
             return;
         }
@@ -2465,6 +2530,7 @@ static int op_hist(void *arg, const char *params, char *reply, size_t cap) {
     if (!s) { return reply_obj(reply, cap, "not_this_device", "no Anker session with history holds that device"); }
     if (s->hist_arm || s->sub == SUB_HIST) { return reply_obj(reply, cap, "busy", "a history read is under way"); }
     s->hist_arm = 1;
+    s->hist_bg = 0;
     s->hist_packets = 0;
     s->hist_caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
     s->hist_rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
@@ -3263,22 +3329,16 @@ static int pui_bus_bridge(const char *op, const char *params, char *reply, size_
     return pex_bus_call(op, params, reply, cap);
 }
 
-static sess_t *find_c1000_sess(void) {
-    if (!s_dyn) return NULL;
-    sess_t *fallback = NULL;
-    for (int i = 0; i < 2; i++) {
-        if (!S[i].on || S[i].st == ST_OFF) continue;
-        if (S[i].model_id == ANKER_MODEL_A1761) return &S[i];
-        if (!fallback && S[i].streaming) fallback = &S[i];
-    }
-    return fallback;
-}
-
-static int pui_set_bridge(const char *field, int32_t value, char *err_buf, size_t err_cap, void *ctx) {
+static int pui_set_dev_bridge(uint8_t slot, const char *field, int32_t value,
+                              char *err_buf, size_t err_cap, void *ctx) {
     (void)ctx;
-    sess_t *s = find_c1000_sess();
-    if (!s || !s->streaming) {
-        if (err_buf && err_cap) copy_str(err_buf, err_cap, "C1000 offline");
+    if (!s_dyn || slot >= 2u) {
+        if (err_buf && err_cap) copy_str(err_buf, err_cap, "Invalid slot");
+        return -1;
+    }
+    sess_t *s = &S[slot];
+    if (!s->on || !s->streaming) {
+        if (err_buf && err_cap) copy_str(err_buf, err_cap, "Device offline");
         return -1;
     }
     anker_val av;
@@ -3290,6 +3350,22 @@ static int pui_set_bridge(const char *field, int32_t value, char *err_buf, size_
         if (err_buf && err_cap) copy_str(err_buf, err_cap, msg ? msg : (err ? err : "failed"));
         return -1;
     }
+    return 0;
+}
+
+static int pui_hist_req_bridge(uint8_t slot, void *ctx) {
+    (void)ctx;
+    if (!s_dyn || slot >= 2u) return -1;
+    sess_t *s = &S[slot];
+    if (!s->on || !s->streaming || !anker_model_history(s->model_id)) return -1;
+    if (s->hist_arm || s->sub == SUB_HIST) return -2;
+    s->hist_arm = 1;
+    s->hist_bg = 1;
+    s->hist_packets = 0;
+    s->hist_records = 0;
+    s->hist_nudges = 0;
+    s->hist_caller = 0;
+    s->hist_rid = 0;
     return 0;
 }
 
@@ -3305,15 +3381,7 @@ static int16_t samp_i16(const sess_t *s, const char *name, int16_t def) {
     return def;
 }
 
-static void sync_c1000_to_pui(anker_pui_t *p) {
-    anker_c1000_state_t *st = &p->st;
-    sess_t *s = find_c1000_sess();
-    if (!s) {
-        st->connected = false;
-        st->streaming = false;
-        copy_str(st->state_label, sizeof st->state_label, "IDLE");
-        return;
-    }
+static void sync_c1000_slot(const sess_t *s, anker_c1000_state_t *st) {
     st->connected = (s->st == ST_CONN || s->st == ST_DISC || s->st == ST_GAP ||
                      s->st == ST_NEG || s->st == ST_STREAM);
     st->streaming = (s->streaming != 0);
@@ -3387,33 +3455,170 @@ static void sync_c1000_to_pui(anker_pui_t *p) {
     }
 }
 
+static void sync_p160_slot(const sess_t *s, anker_p160_state_t *st) {
+    st->connected = (s->st == ST_CONN || s->st == ST_DISC || s->st == ST_GAP ||
+                     s->st == ST_NEG || s->st == ST_STREAM);
+    st->streaming = (s->streaming != 0);
+    if (s->streaming) copy_str(st->state_label, sizeof st->state_label, "LIVE");
+    else if (s->pair_waiting) copy_str(st->state_label, sizeof st->state_label, "PAIR");
+    else if (st->connected) copy_str(st->state_label, sizeof st->state_label, "CONN");
+    else copy_str(st->state_label, sizeof st->state_label, "HUNT");
+
+    copy_str(st->addr, sizeof st->addr, s->addr_str);
+    if (s->serial_number[0]) copy_str(st->serial, sizeof st->serial, s->serial_number);
+    else if (s->serial[0]) copy_str(st->serial, sizeof st->serial, s->serial);
+
+    if (!s->have_sample) return;
+    double dv = 0.0;
+    st->c1_mv = (uint16_t)samp_u32(s, "c1_mv", st->c1_mv);
+    st->c1_ma = (uint16_t)samp_u32(s, "c1_ma", st->c1_ma);
+    st->c2_mv = (uint16_t)samp_u32(s, "c2_mv", st->c2_mv);
+    st->c2_ma = (uint16_t)samp_u32(s, "c2_ma", st->c2_ma);
+    st->c3_mv = (uint16_t)samp_u32(s, "c3_mv", st->c3_mv);
+    st->c3_ma = (uint16_t)samp_u32(s, "c3_ma", st->c3_ma);
+
+    if (samp_get(s, "c1_w", &dv) && dv >= 0.0) st->c1_mw = (uint32_t)(dv * 1000.0 + 0.5);
+    else st->c1_mw = ((uint32_t)st->c1_mv * (uint32_t)st->c1_ma) / 1000u;
+
+    if (samp_get(s, "c2_w", &dv) && dv >= 0.0) st->c2_mw = (uint32_t)(dv * 1000.0 + 0.5);
+    else st->c2_mw = ((uint32_t)st->c2_mv * (uint32_t)st->c2_ma) / 1000u;
+
+    if (samp_get(s, "c3_w", &dv) && dv >= 0.0) st->c3_mw = (uint32_t)(dv * 1000.0 + 0.5);
+    else st->c3_mw = ((uint32_t)st->c3_mv * (uint32_t)st->c3_ma) / 1000u;
+
+    st->total_mw = st->c1_mw + st->c2_mw + st->c3_mw;
+    st->total_w_tenths = (uint16_t)((st->total_mw + 50u) / 100u);
+
+    st->c1_on = samp_u32(s, "c1_on", st->c1_on ? 1u : 0u) != 0u;
+    st->c2_on = samp_u32(s, "c2_on", st->c2_on ? 1u : 0u) != 0u;
+    st->c3_on = samp_u32(s, "c3_on", st->c3_on ? 1u : 0u) != 0u;
+    st->mode = (uint8_t)samp_u32(s, "charging_protocol", st->mode);
+    st->backlight_pct = (uint8_t)samp_u32(s, "backlight_pct", st->backlight_pct ? st->backlight_pct : 80u);
+    st->screen_off = (uint8_t)samp_u32(s, "screen_off", st->screen_off);
+    st->gyroscope = samp_u32(s, "gyroscope", st->gyroscope ? 1u : 0u) != 0u;
+    st->screensaver_enabled = samp_u32(s, "screensaver_enabled", st->screensaver_enabled ? 1u : 0u) != 0u;
+    st->error_code = samp_u32(s, "error_code", st->error_code);
+    st->temp_c = samp_i16(s, "temp_c", st->temp_c);
+}
+
+static void sync_all_slots_to_pui(anker_pui_t *p) {
+    if (!s_dyn || !p) return;
+    for (uint8_t i = 0; i < 2u; i++) {
+        const sess_t *s = &S[i];
+        if (!s->on || !s->streaming || !s->have_sample) continue;
+        if (s->model_id == ANKER_MODEL_A1761) {
+            sync_c1000_slot(s, &p->devs[i].c1000);
+        } else if (s->model_id == ANKER_MODEL_A2687) {
+            sync_p160_slot(s, &p->devs[i].p160);
+        }
+    }
+}
+
+static void ensure_pui_init(anker_pui_t *p) {
+    if (!p->bus_call) {
+        anker_pui_init(p, pui_bus_bridge, NULL, NULL);
+        anker_pui_set_dev_callbacks(p, pui_set_dev_bridge, pui_hist_req_bridge, NULL);
+    }
+}
+
 static void anker_pui_tick(uint32_t now) {
     if (!s_dyn || !pex_avail(pex_bus_call)) return;
     anker_pui_t *p = &s_dyn->pui;
-    if (!p->bus_call) anker_pui_init(p, pui_bus_bridge, pui_set_bridge, NULL);
+    ensure_pui_init(p);
     if (p->last_push_ms && (now - p->last_push_ms) < 1000u) return;
     p->last_push_ms = now ? now : 1u;
 
-    sync_c1000_to_pui(p);
-    if (!p->mounted) {
-        char st_rep[128];
-        if (pex_bus_call("pui.status", "{}", st_rep, sizeof st_rep) > 0) {
-            if (anker_pui_mount_all(p) == 0) {
-                pex_log(PEX_LOG_INFO, "anker: mounted C1000 UI into pebble_ui");
-            }
+    /* Check if any attached & sampled Anker device needs mounting */
+    bool any_attached = false;
+    for (uint8_t i = 0; i < 2u; i++) {
+        sess_t *s = &S[i];
+        bool attached = (s->on && s->streaming && s->have_sample &&
+                         (s->model_id == ANKER_MODEL_A1761 || s->model_id == ANKER_MODEL_A2687));
+        if (attached) {
+            any_attached = true;
+        } else if (p->devs[i].mounted) {
+            /* Strict attached-only visibility: immediately remove disconnected devices */
+            anker_pui_slot_unmount(p, i);
+            pex_log(PEX_LOG_INFO, "anker: unmounted slot %u from pebble_ui", (unsigned)i);
         }
-        return;
     }
-    if (p->st.streaming) anker_pui_record_sample(p);
-    (void)anker_pui_push_values(p);
+    if (!any_attached) return;
+
+    if (!p->any_mounted) {
+        char st_rep[128];
+        if (pex_bus_call("pui.status", "{}", st_rep, sizeof st_rep) <= 0) {
+            s_pui_avail = 0;
+            return;
+        }
+        s_pui_avail = 1;
+    }
+
+    for (uint8_t i = 0; i < 2u; i++) {
+        sess_t *s = &S[i];
+        bool attached = (s->on && s->streaming && s->have_sample &&
+                         (s->model_id == ANKER_MODEL_A1761 || s->model_id == ANKER_MODEL_A2687));
+        if (!attached) continue;
+
+        uint8_t kind = (s->model_id == ANKER_MODEL_A1761) ? ANKER_PUI_KIND_C1000 : ANKER_PUI_KIND_P160;
+        if (p->devs[i].mounted &&
+            (p->devs[i].kind != kind || strcmp(p->devs[i].addr, s->addr_str) != 0)) {
+            anker_pui_slot_unmount(p, i);
+        }
+
+        if (!p->devs[i].mounted) {
+            int same_before = 0;
+            for (uint8_t j = 0; j < i; j++) {
+                if (S[j].on && S[j].streaming && S[j].have_sample && S[j].model_id == s->model_id) {
+                    same_before++;
+                }
+            }
+            char lbl[24];
+            if (kind == ANKER_PUI_KIND_P160) {
+                if (same_before > 0) pex_snprintf(lbl, sizeof lbl, "Prime 160W #%d", same_before + 1);
+                else copy_str(lbl, sizeof lbl, "Prime 160W");
+            } else {
+                if (same_before > 0) pex_snprintf(lbl, sizeof lbl, "SOLIX C1000 #%d", same_before + 1);
+                else copy_str(lbl, sizeof lbl, "SOLIX C1000");
+            }
+            anker_pui_slot_configure(p, i, kind, s->addr_str, lbl);
+            if (kind == ANKER_PUI_KIND_C1000) sync_c1000_slot(s, &p->devs[i].c1000);
+            else sync_p160_slot(s, &p->devs[i].p160);
+
+            if (anker_pui_slot_mount(p, i) == 0) {
+                pex_log(PEX_LOG_INFO, "anker: mounted %s (slot %u) into pebble_ui", lbl, (unsigned)i);
+                /* Automatically pull 6h history once for newly mounted Prime 160W */
+                if (kind == ANKER_PUI_KIND_P160 && !s->hist_arm &&
+                    s->sub == SUB_IDLE && p->devs[i].p160_hist_n == 0u) {
+                    s->hist_arm = 1;
+                    s->hist_bg = 1;
+                    s->hist_packets = 0;
+                    s->hist_records = 0;
+                    s->hist_nudges = 0;
+                    s->hist_caller = 0;
+                    s->hist_rid = 0;
+                    p->devs[i].p160.hist_loading = true;
+                    (void)anker_pui_slot_push_values(p, i);
+                }
+            }
+            continue;
+        }
+
+        if (kind == ANKER_PUI_KIND_C1000) {
+            sync_c1000_slot(s, &p->devs[i].c1000);
+            anker_pui_slot_record_sample(p, i);
+        } else {
+            sync_p160_slot(s, &p->devs[i].p160);
+        }
+        (void)anker_pui_slot_push_values(p, i);
+    }
 }
 
 static int op_pui_act(void *arg, const char *params, char *reply, size_t cap) {
     (void)arg;
     if (!s_dyn) return reply_obj(reply, cap, "not_ready", "anker not initialized");
     anker_pui_t *p = &s_dyn->pui;
-    if (!p->bus_call) anker_pui_init(p, pui_bus_bridge, pui_set_bridge, NULL);
-    sync_c1000_to_pui(p);
+    ensure_pui_init(p);
+    sync_all_slots_to_pui(p);
     return anker_pui_handle_act(p, params ? params : "{}", reply, cap);
 }
 

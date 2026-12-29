@@ -6,7 +6,13 @@
 #include "sdk_compat/wristla_compat.h"
 #include "pui_cache.h"
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 #define PUI_SCAN_MAX_BOARDS 8
+#define PUI_TX_MSG_MAX      256
+#else
+#define PUI_SCAN_MAX_BOARDS 4
+#define PUI_TX_MSG_MAX      200
+#endif
 
 typedef enum {
   PUI_XPORT_NONE       = 0,
@@ -30,7 +36,6 @@ typedef struct {
   int8_t            rssi;
   bool              has_pui_svc;
   char              name[20];
-  char              mac_str[18];
 } pui_scan_board_t;
 
 typedef void (*pui_msg_rx_cb_t)(const char *json, size_t len);
@@ -57,3 +62,8 @@ void pui_transport_ble_connect_idx(uint8_t idx);
 
 uint8_t                 pui_transport_scan_count(void);
 const pui_scan_board_t *pui_transport_scan_item(uint8_t idx);
+
+/* Lightweight Diagnostics */
+void pui_transport_get_diag(uint16_t *err_tx, uint16_t *err_rx,
+                            char *last_err, size_t cap,
+                            const char **mode_str);

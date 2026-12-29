@@ -47,15 +47,31 @@
 #define PUI_MAX_CATALOG_WIDGETS 16
 #define PUI_GRAPH_MAX_PTS       128
 #define PUI_GRAPH_MAX_YLINES    8
+#define PUI_EL_ID_CAP           16
+#define PUI_EL_T_CAP            36
+#define PUI_EL_S_CAP            28
+#define PUI_EL_TO_CAP           28
 #else
 #define PUI_MAX_MENU_ROWS       10
 #define PUI_MAX_CANVAS_ELEMS    9
 #define PUI_MAX_CATALOG_WIDGETS 8
 #define PUI_GRAPH_MAX_PTS       48
 #define PUI_GRAPH_MAX_YLINES    4
+#define PUI_EL_ID_CAP           12
+#define PUI_EL_T_CAP            32
+#define PUI_EL_S_CAP            24
+#define PUI_EL_TO_CAP           24
 #endif
-#define PUI_MAX_HOME_WIDGETS    6
+#define PUI_MAX_HOME_WIDGETS    8
 #define PUI_MAX_NAV_DEPTH       4
+
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO) || defined(PUI_HOST_TEST)
+#define PUI_HOME_MINI_MAX       3
+#else
+#define PUI_HOME_MINI_MAX       2
+#endif
+#define PUI_MINI_PTS            16
+#define PUI_MINI_SERIES         2
 
 #define PUI_GRAPH_MAX_SERIES    5
 #define PUI_GRAPH_MAX_BANDS     4
@@ -160,14 +176,15 @@ typedef struct {
   pui_graph_yline_t  ylines[PUI_GRAPH_MAX_YLINES];
   /* Interactive Zoom / Pan / Channel Mask state (generic across all graphs) */
   bool               nav_enabled;
+  bool               loading;     /* true while async historical window read is in flight */
   uint8_t            nav_mode;    /* 0 = ZOOM, 1 = PAN */
   uint8_t            view_count;  /* visible samples (8..PUI_GRAPH_MAX_PTS; 0 = all) */
   uint16_t           pan_offset;  /* samples scrolled back from buffer right edge */
-  uint16_t           buf_end_age; /* samples behind LIVE of buffer's rightmost point */
-  uint16_t           total_hist;  /* total server history samples available (0 = local only) */
-  uint8_t            stride;      /* decimation stride (1, 2, 4, 8; 0 treated as 1) */
-  uint8_t            series_mask; /* bit i = series[i] visible (default 0x1F) */
+  uint16_t           stride;      /* decimation stride (1,2,4,10,30,60,300; 0 treated as 1) */
+  uint32_t           buf_end_age; /* samples behind LIVE of buffer's rightmost point */
+  uint32_t           total_hist;  /* total server history samples available (0 = local only) */
   uint32_t           sample_ms;   /* ms per raw sample for time labels (0 = sample count) */
+  uint8_t            series_mask; /* bit i = series[i] visible (default 0x1F) */
   char               opt_path[32];/* screen path opened on 1s Long-Select */
 } pui_graph_t;
 
@@ -177,13 +194,13 @@ typedef struct {
 #define PUI_ROW_FLAG_TOGGLE   (1u << 2)
 
 typedef struct {
+  uint32_t icon_hash;   /* custom 24x24 1-bit icon hash, 0=none */
   char     id[12];
   char     title[24];
   char     sub[26];
   char     badge[10];
   char     target[28];
   uint8_t  icon_id;     /* 1..24 built-in, 0=none */
-  uint32_t icon_hash;   /* custom 24x24 1-bit icon hash, 0=none */
   uint8_t  icon_color;  /* GColor8 argb */
   uint8_t  badge_color; /* GColor8 argb */
   uint8_t  flags;
@@ -207,18 +224,22 @@ typedef enum {
   PUI_EL_DIVIDER = 7,
   PUI_EL_FOOTER  = 8,
   PUI_EL_ALERT   = 9, /* conditional alert banner */
+  PUI_EL_BUTTON  = 10, /* focusable button / toggle pill */
 } pui_elem_type_t;
 
 #define PUI_EL_FLAG_HIDDEN (1u << 0)
+#define PUI_EL_FLAG_ACT    (1u << 1)
+#define PUI_EL_FLAG_ON     (1u << 2)
 
 typedef struct {
-  uint8_t  type;       /* pui_elem_type_t */
-  char     id[16];
-  char     t[36];      /* title / text / key */
-  char     v[20];      /* primary value / badge */
-  char     s[28];      /* subtitle */
-  char     to[28];     /* optional click target */
   int32_t  num;        /* 0..100 for bar/radial */
+  uint32_t icon_hash;
+  char     id[PUI_EL_ID_CAP];
+  char     t[PUI_EL_T_CAP];  /* title / text / key */
+  char     v[20];            /* primary value / badge */
+  char     s[PUI_EL_S_CAP];  /* subtitle */
+  char     to[PUI_EL_TO_CAP];/* optional click target */
+  uint8_t  type;       /* pui_elem_type_t */
   uint8_t  color;      /* GColor8 argb */
   uint8_t  bg_color;   /* GColor8 argb */
   uint8_t  style;      /* bar: 0=rect, 1=radial */
@@ -229,12 +250,12 @@ typedef struct {
   uint8_t  hi;         /* bar high threshold % */
   uint8_t  flags;
   uint8_t  icon_id;
-  uint32_t icon_hash;
 } pui_elem_t;
 
 typedef struct {
   uint8_t     bg_color;
   uint8_t     elem_count;
+  uint8_t     focus_idx; /* focused PUI_EL_BUTTON index, or 0xFF if none */
   pui_elem_t  elems[PUI_MAX_CANVAS_ELEMS];
   bool        has_graph;
   pui_graph_t graph;
@@ -261,25 +282,50 @@ typedef struct {
 } pui_screen_t;
 
 /* ---- Home Deck (Relocatable Pinned Widgets) ---- */
+#define PUI_WSTYLE_DEFAULT  0
+#define PUI_WSTYLE_HERO_BAR 1  /* Big value + chunky rounded fill bar + status subline */
+#define PUI_WSTYLE_HERO_VAL 2  /* Big bold primary metric + full-width smaller subline */
+#define PUI_WSTYLE_GRAPH    3  /* Compact title/value + live mini-graph */
+
 typedef struct {
+  uint8_t style;      /* pui_graph_style_t 0..8 */
+  uint8_t dash;       /* (on<<4)|gap */
+  uint8_t fill;       /* pui_graph_fill_t 0..5 */
+  uint8_t color;      /* GColor8 argb */
+  uint8_t fill_color; /* GColor8 argb (0 => same as color) */
+  uint8_t count;      /* 0..PUI_MINI_PTS */
+  uint8_t pts[PUI_MINI_PTS];
+} pui_mini_series_t;
+
+typedef struct {
+  uint8_t           bg_color;
+  uint8_t           border_color;
+  uint8_t           grid_color;
+  uint8_t           series_count;
+  pui_mini_series_t series[PUI_MINI_SERIES];
+} pui_mini_graph_t;
+
+typedef struct {
+  uint32_t icon_hash;
   char     id[20];
-  char     path[32];
+  char     path[28];
   char     title[24];
   char     val[20];
   char     sub[28];
   uint8_t  icon_id;
-  uint32_t icon_hash;
   uint8_t  color;
-  int8_t   bar_pct; /* -1 = none, 0..100 = bar */
+  int8_t   bar_pct;   /* -1 = none, 0..100 = bar */
+  uint8_t  style;     /* PUI_WSTYLE_* */
+  int8_t   mini_slot; /* -1 = none, 0..PUI_HOME_MINI_MAX-1 */
 } pui_widget_t;
 
 typedef struct {
-  char         title[24];
-  uint32_t     hash;
-  uint8_t      count;
-  pui_widget_t widgets[PUI_MAX_HOME_WIDGETS];
-  int8_t       mini_graph_idx; /* index in widgets[] that has a live mini_graph, or -1 */
-  pui_graph_t  mini_graph;
+  char             title[24];
+  uint32_t         hash;
+  uint8_t          count;
+  pui_widget_t     widgets[PUI_MAX_HOME_WIDGETS];
+  uint8_t          mini_graph_count;
+  pui_mini_graph_t mini_graphs[PUI_HOME_MINI_MAX];
 } pui_home_t;
 
 typedef struct {

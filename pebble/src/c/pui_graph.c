@@ -271,12 +271,37 @@ static void series_viewport(const pui_graph_t *g, uint8_t total,
 #endif
 static int16_t s_col_top[PUI_GRAPH_MAX_W];
 
+static uint32_t samples_to_secs(uint32_t samples, uint32_t dt_ms) {
+  if (dt_ms == 1000u) return samples;
+  return (samples / 1000u) * dt_ms + ((samples % 1000u) * dt_ms + 500u) / 1000u;
+}
+
+static int16_t scale_u32_px(uint32_t num, int16_t px_w, uint32_t den) {
+  if (den == 0u || px_w <= 0) return 0;
+  while (den > 1000000u) {
+    num >>= 4;
+    den >>= 4;
+  }
+  return (int16_t)((num * (uint32_t)px_w) / den);
+}
+
+static void fmt_dur_hms(uint32_t secs, bool minus, char *buf, size_t cap) {
+  const char *p = minus ? "-" : "";
+  if (secs >= 3600u) {
+    uint32_t hrs = secs / 3600u;
+    uint32_t mins = (secs % 3600u) / 60u;
+    snprintf(buf, cap, "%s%luh%02lum", p, (unsigned long)hrs, (unsigned long)mins);
+  } else if (secs >= 60u) {
+    snprintf(buf, cap, "%s%lum%02lus", p, (unsigned long)(secs / 60u), (unsigned long)(secs % 60u));
+  } else {
+    snprintf(buf, cap, "%s%lus", p, (unsigned long)secs);
+  }
+}
+
 static void fmt_span_lbl(uint32_t samples, uint32_t dt_ms, bool is_offset, char *buf, size_t cap) {
-  if (is_offset && samples == 0) { snprintf(buf, cap, "LIVE"); return; }
-  if (dt_ms > 0) {
-    uint32_t secs = (samples * dt_ms + 500u) / 1000u;
-    if (secs < 60u) snprintf(buf, cap, "-%lus", (unsigned long)secs);
-    else snprintf(buf, cap, "-%lum%02lus", (unsigned long)(secs / 60u), (unsigned long)(secs % 60u));
+  if (is_offset && samples == 0u) { snprintf(buf, cap, "LIVE"); return; }
+  if (dt_ms > 0u) {
+    fmt_dur_hms(samples_to_secs(samples, dt_ms), true, buf, cap);
   } else {
     if (is_offset) snprintf(buf, cap, "-%lu", (unsigned long)samples);
     else snprintf(buf, cap, "%lu pts", (unsigned long)samples);
@@ -471,17 +496,17 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
     if (g->nav_enabled && max_total > 2) {
       uint8_t st = 0, vis = 0;
       series_viewport(g, max_total, &st, &vis);
-      uint8_t stride = g->stride ? g->stride : 1;
+      uint16_t stride = g->stride ? g->stride : 1u;
       uint32_t local_span = (uint32_t)max_total * stride;
       uint32_t tot_hist = (g->total_hist > local_span) ? g->total_hist : local_span;
       uint32_t vis_raw = (uint32_t)vis * stride;
-      uint32_t right_age = (uint32_t)g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
-      if (vis_raw > 0 && vis_raw < tot_hist) {
-        int32_t left_pos = (int32_t)tot_hist - (int32_t)(right_age + vis_raw);
-        if (left_pos < 0) left_pos = 0;
-        int16_t tx0 = (int16_t)(px + (int32_t)left_pos * pw / (int32_t)tot_hist);
-        int16_t tw  = (int16_t)((int32_t)vis_raw * pw / (int32_t)tot_hist);
+      uint32_t right_age = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
+      if (vis_raw > 0u && vis_raw < tot_hist && tot_hist > 0u) {
+        uint32_t left_pos = (tot_hist > right_age + vis_raw) ? (tot_hist - (right_age + vis_raw)) : 0u;
+        int16_t tx0 = (int16_t)(px + scale_u32_px(left_pos, pw, tot_hist));
+        int16_t tw  = scale_u32_px(vis_raw, pw, tot_hist);
         if (tw < 8) tw = 8;
+        if (tw > pw) tw = pw;
         if (tx0 + tw > px + pw) tx0 = (int16_t)(px + pw - tw);
         uint8_t tcol = (g->nav_mode == 1) ? PUI_COLOR_ORANGE : PUI_COLOR_CYAN;
         fb_draw_hline_dashed(&fc, tx0, (int16_t)(tx0 + tw), (int16_t)(gy + gh - 2), tcol, 0);
@@ -513,36 +538,52 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
                        GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
   }
 
+  /* Empty graph waiting state (no samples yet) */
+  if (max_total == 0) {
+    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
+    graphics_draw_text(ctx, g->loading ? "Loading..." : "Waiting...", f14,
+                       GRect(px + 2, py + ph / 2 - 9, pw - 4, 18),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+  }
+
   /* Interactive ZOOM / PAN mode pill in top-right corner */
-  if (g->nav_enabled && max_total > 0) {
-    uint8_t st = 0, vis = 0;
-    series_viewport(g, max_total, &st, &vis);
-    uint8_t stride = g->stride ? g->stride : 1;
-    uint32_t vis_raw = (uint32_t)vis * stride;
-    uint32_t pan_raw = (uint32_t)g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
-    char hud[18];
-    if (g->nav_mode == 0) {
-      if (g->sample_ms > 0) {
-        uint32_t secs = (vis_raw * g->sample_ms + 500u) / 1000u;
-        if (secs < 60u) snprintf(hud, sizeof(hud), "ZOOM %lus", (unsigned long)secs);
-        else snprintf(hud, sizeof(hud), "ZOOM %lum%02lu", (unsigned long)(secs / 60u), (unsigned long)(secs % 60u));
-      } else {
-        snprintf(hud, sizeof(hud), "ZOOM %lu", (unsigned long)vis_raw);
-      }
-    } else if (pan_raw == 0) {
-      snprintf(hud, sizeof(hud), "PAN LIVE");
-    } else if (g->sample_ms > 0) {
-      uint32_t secs = (pan_raw * g->sample_ms + 500u) / 1000u;
-      if (secs < 60u) snprintf(hud, sizeof(hud), "PAN -%lus", (unsigned long)secs);
-      else snprintf(hud, sizeof(hud), "PAN -%lum%02lu", (unsigned long)(secs / 60u), (unsigned long)(secs % 60u));
+  if (g->nav_enabled && (max_total > 0 || g->loading)) {
+    char hud[22];
+    uint32_t pan_raw = g->buf_end_age;
+    if (max_total == 0) {
+      snprintf(hud, sizeof(hud), "LOAD...");
     } else {
-      snprintf(hud, sizeof(hud), "PAN -%lu", (unsigned long)pan_raw);
+      uint8_t st = 0, vis = 0;
+      series_viewport(g, max_total, &st, &vis);
+      uint16_t stride = g->stride ? g->stride : 1u;
+      uint32_t vis_raw = (uint32_t)vis * stride;
+      pan_raw = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
+      char dur[14];
+      if (g->nav_mode == 0) {
+        if (g->sample_ms > 0u) {
+          fmt_dur_hms(samples_to_secs(vis_raw, g->sample_ms), false, dur, sizeof(dur));
+          snprintf(hud, sizeof(hud), "ZOOM %s", dur);
+        } else {
+          snprintf(hud, sizeof(hud), "ZOOM %lu", (unsigned long)vis_raw);
+        }
+      } else if (pan_raw == 0u) {
+        snprintf(hud, sizeof(hud), "PAN LIVE");
+      } else if (g->sample_ms > 0u) {
+        fmt_dur_hms(samples_to_secs(pan_raw, g->sample_ms), true, dur, sizeof(dur));
+        snprintf(hud, sizeof(hud), "PAN %s", dur);
+      } else {
+        snprintf(hud, sizeof(hud), "PAN -%lu", (unsigned long)pan_raw);
+      }
+      if (g->loading) {
+        size_t hl = strlen(hud);
+        if (hl + 3u < sizeof(hud)) memcpy(hud + hl, "...", 4u);
+      }
     }
     int16_t lw = (int16_t)(strlen(hud) * 7 + 12);
     if (lw > pw - 4) lw = (int16_t)(pw - 4);
     int16_t lx = (int16_t)(px + pw - lw - 2);
     GColor hbg = PBL_IF_COLOR_ELSE(
-        (g->nav_mode == 0) ? GColorCobaltBlue : (pan_raw == 0 ? GColorIslamicGreen : GColorOrange),
+        (g->nav_mode == 0) ? GColorCobaltBlue : (pan_raw == 0u ? GColorIslamicGreen : GColorOrange),
         GColorWhite);
     GColor hfg = PBL_IF_COLOR_ELSE(GColorWhite, GColorBlack);
     graphics_context_set_fill_color(ctx, hbg);
@@ -606,9 +647,9 @@ int16_t pui_graph_draw(GContext *ctx, const pui_graph_t *g, GRect bounds, int16_
     if (max_total > 0) {
       uint8_t st = 0, vis = 0;
       series_viewport(g, max_total, &st, &vis);
-      uint8_t stride = g->stride ? g->stride : 1;
+      uint16_t stride = g->stride ? g->stride : 1u;
       uint32_t vis_raw = (uint32_t)vis * stride;
-      uint32_t pan_raw = (uint32_t)g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
+      uint32_t pan_raw = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
       fmt_span_lbl(vis_raw + pan_raw, g->sample_ms, false, xl_buf, sizeof(xl_buf));
       fmt_span_lbl(pan_raw, g->sample_ms, true, xr_buf, sizeof(xr_buf));
       xl = xl_buf;

@@ -526,6 +526,42 @@ void pui_draw_canvas(GContext *ctx, GRect b, const pui_canvas_t *c,
         break;
       }
 
+      case PUI_EL_BUTTON: {
+        bool focused = (c->focus_idx == i);
+        int16_t bpad = is_round ? 28 : pad;
+        GRect br = GRect(bpad, y, b.size.w - 2 * bpad, 24);
+        GColor bg = PBL_IF_COLOR_ELSE(
+            focused ? GColorCobaltBlue : pui_gcolor(el->bg_color, GColorOxfordBlue),
+            focused ? GColorWhite : GColorBlack);
+        GColor fg = PBL_IF_COLOR_ELSE(GColorWhite, focused ? GColorBlack : GColorWhite);
+        graphics_context_set_fill_color(ctx, bg);
+        graphics_fill_rect(ctx, br, 4, GCornersAll);
+        if (focused || !PBL_IF_COLOR_ELSE(true, false)) {
+          graphics_context_set_stroke_color(ctx, PBL_IF_COLOR_ELSE(GColorCyan, GColorWhite));
+          graphics_draw_round_rect(ctx, br, 4);
+        }
+        int16_t rw = el->v[0] ? 38 : 0;
+        if (el->v[0]) {
+          GRect pr = GRect(br.origin.x + br.size.w - rw - 3, br.origin.y + 3, rw, 18);
+          GColor pbg = PBL_IF_COLOR_ELSE(((el->flags & PUI_EL_FLAG_ON) != 0) ? GColorIslamicGreen : GColorDarkGray,
+                                         focused ? GColorBlack : GColorWhite);
+          GColor pfg = PBL_IF_COLOR_ELSE(GColorWhite, focused ? GColorWhite : GColorBlack);
+          graphics_context_set_fill_color(ctx, pbg);
+          graphics_fill_rect(ctx, pr, 3, GCornersAll);
+          graphics_context_set_text_color(ctx, pfg);
+          graphics_draw_text(ctx, el->v, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
+                             GRect(pr.origin.x + 1, pr.origin.y, pr.size.w - 2, 16),
+                             GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+        }
+        graphics_context_set_text_color(ctx, fg);
+        graphics_draw_text(ctx, el->t, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
+                           GRect(br.origin.x + 6, br.origin.y + 3, br.size.w - rw - 12, 18),
+                           GTextOverflowModeTrailingEllipsis,
+                           el->v[0] ? GTextAlignmentLeft : GTextAlignmentCenter, NULL);
+        y = (int16_t)(y + 28);
+        break;
+      }
+
       default:
         break;
     }

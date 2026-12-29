@@ -333,12 +333,15 @@ static int test_canonical_btgw_wire(void) {
   CHECK(strcmp(home.widgets[0].id, "sys/status") == 0);
   CHECK(home.widgets[0].bar_pct == 42 && strcmp(home.widgets[0].val, "42% OK") == 0);
   CHECK(home.widgets[0].icon_hash == 123456u);
-  CHECK(home.mini_graph_idx == 1 && home.mini_graph.series[0].count == 3);
+  CHECK(home.widgets[0].style == PUI_WSTYLE_DEFAULT);
+  CHECK(home.widgets[1].style == PUI_WSTYLE_GRAPH);
+  CHECK(home.widgets[1].mini_slot == 0 && home.mini_graph_count == 1);
+  CHECK(home.mini_graphs[0].series[0].count == 3);
 
   const char *wpatch = "{\"w\":[\"demo\",\"live_graph\"],\"t\":[[0,\"20.1V\"]],\"g\":[[1,0,\"iA==\"]]}";
   CHECK((pui_apply_patch(wpatch, strlen(wpatch), NULL, &home) & PUI_PATCH_HOME) != 0);
   CHECK(strcmp(home.widgets[1].val, "20.1V") == 0);
-  CHECK(home.mini_graph.series[0].count == 4);
+  CHECK(home.mini_graphs[0].series[0].count == 4);
 
   /* Timer & duration-formatted preset modals */
   const char *tmod = "{\"kind\":\"adjust\",\"path\":\"/anker/inverter\",\"act\":103,"
@@ -378,6 +381,171 @@ static int test_canonical_btgw_wire(void) {
   CHECK(gscr.u.canvas.graph.stride == 2);
   CHECK(gscr.u.canvas.graph.view_count == 16); /* 32 / 2 = 16 -> exact same time span! */
   CHECK(gscr.u.canvas.graph.pan_offset == 4);  /* (20 - 12) / 2 = 4 -> exact same timestamp, zero jump! */
+
+  /* Multi-hour uint32_t gtot/gage/gstr (stride=60 and stride=300) zero-jump stitch */
+  gscr.u.canvas.graph.buf_end_age = 7200u; /* 2h ago */
+  gscr.u.canvas.graph.stride = 60u;        /* 1 min/pt */
+  gscr.u.canvas.graph.view_count = 30u;    /* 30 min window (1800s) */
+  gscr.u.canvas.graph.pan_offset = 10u;    /* abs_age = 7200 + 600 = 7800s */
+  const char *mh_patch =
+      "{\"p\":\"/demo/graph\",\"gm\":3,\"gage\":6600,\"gstr\":300,\"gtot\":10800,"
+      "\"g\":[[2,0,\"gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+g\",1],"
+      "[2,1,\"PD4/QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1w=\",1]]}";
+  CHECK((pui_apply_patch(mh_patch, strlen(mh_patch), &gscr, NULL) & PUI_PATCH_GRAPH) != 0);
+  CHECK(gscr.u.canvas.graph.total_hist == 10800u);
+  CHECK(gscr.u.canvas.graph.buf_end_age == 6600u);
+  CHECK(gscr.u.canvas.graph.stride == 300u);
+  CHECK(gscr.u.canvas.graph.view_count == 8u); /* 1800 / 300 = 6 -> clamped to min 8 */
+  CHECK(gscr.u.canvas.graph.pan_offset == 4u); /* (7800 - 6600) / 300 = 4 -> exact timestamp! */
+
+  /* Channel-mask toggle patch clears disabled series points cleanly */
+  const char *mask_patch = "{\"p\":\"/demo/graph\",\"gm\":1}";
+  CHECK((pui_apply_patch(mask_patch, strlen(mask_patch), &gscr, NULL) & PUI_PATCH_GRAPH) != 0);
+  CHECK(gscr.u.canvas.graph.series_mask == 1u);
+  CHECK(gscr.u.canvas.graph.series[0].count > 0u);
+  CHECK(gscr.u.canvas.graph.series[1].count == 0u);
+
+  /* Empty graph replace (count == 0, no meter attached) without crash/div-by-zero */
+  const char *empty_patch = "{\"p\":\"/demo/graph\",\"gage\":0,\"gstr\":1,\"gtot\":0,\"g\":[[2,0,\"\",1]]}";
+  CHECK((pui_apply_patch(empty_patch, strlen(empty_patch), &gscr, NULL) & PUI_PATCH_GRAPH) != 0);
+  CHECK(gscr.u.canvas.graph.series[0].count == 0u);
+  CHECK(gscr.u.canvas.graph.pan_offset == 0u);
+  CHECK(gscr.u.canvas.graph.total_hist == 0u);
+
+  /* Integer btn bindings + focusable Canvas button/toggle element parsing */
+  const char *btn_s =
+      "{\"kind\":\"canvas\",\"title\":\"Power Demo\",\"btn\":{\"up\":10,\"sel\":11,\"dn\":10,\"lsel\":12},"
+      "\"el\":["
+      "{\"id\":0,\"type\":\"header\",\"t\":\"Demo\"},"
+      "{\"id\":1,\"type\":\"toggle\",\"t\":\"Output\",\"v\":\"OFF\",\"act\":11},"
+      "{\"id\":2,\"type\":\"button\",\"t\":\"Boost\",\"v\":\"OFF\",\"act\":12,\"on\":true}]}";
+  pui_screen_t bscr;
+  CHECK(pui_parse_screen(btn_s, strlen(btn_s), &bscr));
+  strncpy(bscr.path, "/demo/bars", sizeof(bscr.path) - 1);
+  CHECK(strcmp(bscr.u.canvas.on_up, "10") == 0);
+  CHECK(strcmp(bscr.u.canvas.on_select, "11") == 0);
+  CHECK(strcmp(bscr.u.canvas.on_down, "10") == 0);
+  CHECK(strcmp(bscr.u.canvas.on_long_select, "12") == 0);
+  CHECK(bscr.u.canvas.focus_idx == 1u);
+  CHECK(bscr.u.canvas.elems[1].type == PUI_EL_BUTTON);
+  CHECK((bscr.u.canvas.elems[1].flags & PUI_EL_FLAG_ACT) != 0);
+  CHECK(strcmp(bscr.u.canvas.elems[1].to, "11") == 0);
+  CHECK((bscr.u.canvas.elems[2].flags & PUI_EL_FLAG_ON) != 0);
+  const char *btn_patch = "{\"p\":\"/demo/bars\",\"t\":[[1,\"ON\"]]}";
+  CHECK((pui_apply_patch(btn_patch, strlen(btn_patch), &bscr, NULL) & PUI_PATCH_SCREEN) != 0);
+  CHECK(strcmp(bscr.u.canvas.elems[1].v, "ON") == 0);
+  CHECK((bscr.u.canvas.elems[1].flags & PUI_EL_FLAG_ON) != 0);
+  return 0;
+}
+
+static int test_home_deck_multi_device_and_heroes(void) {
+  /* Multi-device Home Deck with hero_bar, hero_val, 3 simultaneous mini-graphs, and 8 total widgets */
+  const char *home_j =
+      "{\"title\":\"Home\",\"items\":["
+      "{\"mod\":\"bat0\",\"wid\":\"soc\",\"title\":\"Station 1\",\"target\":\"/d/0\",\"icon\":2,"
+       "\"s\":{\"el\":[{\"id\":0,\"type\":\"text\"},{\"id\":1,\"type\":\"bar\",\"hero\":1,\"fg\":204}]},"
+       "\"v\":{\"t\":[[0,\"82%\",204]],\"b\":[[1,82,204,\"+245W 2h15m\"]]}},"
+      "{\"mod\":\"chg0\",\"wid\":\"pwr\",\"title\":\"Charger 1\",\"target\":\"/d/1\",\"icon\":1,"
+       "\"s\":{\"el\":[{\"id\":0,\"type\":\"text\",\"hero\":1,\"fg\":252},{\"id\":1,\"type\":\"text\",\"fg\":234}]},"
+       "\"v\":{\"t\":[[0,\"87.4W\",252],[1,\"C1:65W C2:22W C3:0W\",234]]}},"
+      "{\"mod\":\"mtr0\",\"wid\":\"live\",\"title\":\"Meter 1\",\"target\":\"/d/2\",\"icon\":10,"
+       "\"s\":{\"el\":[{\"id\":0,\"type\":\"text\"},{\"id\":1,\"type\":\"graph\",\"series\":[{\"st\":2,\"c\":240},{\"st\":3,\"c\":207}]}]},"
+       "\"v\":{\"t\":[[0,\"19.96V 1.09A\",207]],\"g\":[[1,0,\"gIKD\",1],[1,1,\"PD4/\",1]]}},"
+      "{\"mod\":\"mtr1\",\"wid\":\"live\",\"title\":\"Meter 2\",\"target\":\"/d/3\",\"icon\":10,"
+       "\"s\":{\"el\":[{\"id\":0,\"type\":\"text\"},{\"id\":1,\"type\":\"graph\",\"series\":[{\"st\":1,\"c\":204}]}]},"
+       "\"v\":{\"t\":[[0,\"5.08V 2.40A\",204]],\"g\":[[1,0,\"QEFC\",1]]}},"
+      "{\"mod\":\"mtr2\",\"wid\":\"live\",\"title\":\"Meter 3\",\"target\":\"/d/4\",\"icon\":10,"
+       "\"s\":{\"el\":[{\"id\":0,\"type\":\"text\"},{\"id\":1,\"type\":\"graph\",\"series\":[{\"st\":7,\"c\":252}]}]},"
+       "\"v\":{\"t\":[[0,\"9.01V 1.50A\",252]],\"g\":[[1,0,\"ERE=\",1]]}},"
+      "{\"mod\":\"bat1\",\"wid\":\"soc\",\"title\":\"Station 2\",\"target\":\"/d/5\",\"icon\":2,"
+       "\"s\":{\"el\":[{\"id\":0,\"type\":\"bar\",\"hero\":1,\"fg\":244}]},"
+       "\"v\":{\"b\":[[0,35,244,\"-90W 4h10m\"]]}},"
+      "{\"mod\":\"chg1\",\"wid\":\"pwr\",\"title\":\"Charger 2\",\"target\":\"/d/6\",\"icon\":1,"
+       "\"s\":{\"el\":[{\"id\":0,\"type\":\"text\",\"hero\":1,\"fg\":207}]},"
+       "\"v\":{\"t\":[[0,\"142.5W\",207],[1,\"C1:100W C2:42W\",234]]}},"
+      "{\"mod\":\"sys\",\"wid\":\"hub\",\"title\":\"Hub Info\",\"target\":\"/sys\",\"icon\":16,"
+       "\"v\":{\"t\":[[0,\"OK\",204],[1,\"8 devices\"]]}}"
+      "]}";
+
+  pui_home_t home;
+  CHECK(pui_parse_home(home_j, strlen(home_j), &home));
+  CHECK(home.count == PUI_MAX_HOME_WIDGETS);
+  CHECK(home.count == 8);
+
+  /* Widget 0: hero_bar with t + b */
+  CHECK(home.widgets[0].style == PUI_WSTYLE_HERO_BAR);
+  CHECK(home.widgets[0].bar_pct == 82);
+  CHECK(home.widgets[0].color == 204);
+  CHECK(strcmp(home.widgets[0].val, "82%") == 0);
+  CHECK(strcmp(home.widgets[0].sub, "+245W 2h15m") == 0);
+
+  /* Widget 1: hero_val with id:0 val+color and id:1 sub (must preserve val color 252!) */
+  CHECK(home.widgets[1].style == PUI_WSTYLE_HERO_VAL);
+  CHECK(strcmp(home.widgets[1].val, "87.4W") == 0);
+  CHECK(strcmp(home.widgets[1].sub, "C1:65W C2:22W C3:0W") == 0);
+  CHECK(home.widgets[1].color == 252);
+
+  /* Widgets 2, 3, 4: 3 simultaneous mini-graphs with independent slots */
+  CHECK(home.mini_graph_count == 3);
+  CHECK(home.widgets[2].style == PUI_WSTYLE_GRAPH && home.widgets[2].mini_slot == 0);
+  CHECK(home.widgets[3].style == PUI_WSTYLE_GRAPH && home.widgets[3].mini_slot == 1);
+  CHECK(home.widgets[4].style == PUI_WSTYLE_GRAPH && home.widgets[4].mini_slot == 2);
+  CHECK(home.mini_graphs[0].series_count == 2);
+  CHECK(home.mini_graphs[0].series[0].count == 3 && home.mini_graphs[0].series[1].count == 3);
+  CHECK(home.mini_graphs[1].series[0].count == 3 && home.mini_graphs[1].series[0].pts[0] == 0x40);
+  CHECK(home.mini_graphs[2].series[0].count == 2 && home.mini_graphs[2].series[0].pts[0] == 0x11);
+
+  /* Widget 5: hero_bar with b-only auto-formatted val ("35%") + sub */
+  CHECK(home.widgets[5].style == PUI_WSTYLE_HERO_BAR);
+  CHECK(home.widgets[5].bar_pct == 35);
+  CHECK(strcmp(home.widgets[5].val, "35%") == 0);
+  CHECK(strcmp(home.widgets[5].sub, "-90W 4h10m") == 0);
+
+  /* Widget 6 & 7 */
+  CHECK(home.widgets[6].style == PUI_WSTYLE_HERO_VAL);
+  CHECK(strcmp(home.widgets[6].val, "142.5W") == 0);
+  CHECK(home.widgets[7].style == PUI_WSTYLE_DEFAULT);
+  CHECK(strcmp(home.widgets[7].val, "OK") == 0);
+  CHECK(strcmp(home.widgets[7].sub, "8 devices") == 0);
+
+  /* Live patch on hero_bar (t + b) */
+  const char *p_hbar = "{\"w\":[\"bat0\",\"soc\"],\"t\":[[0,\"85%\",204]],\"b\":[[1,85,204,\"+310W 1h40m\"]]}";
+  CHECK((pui_apply_patch(p_hbar, strlen(p_hbar), NULL, &home) & PUI_PATCH_HOME) != 0);
+  CHECK(home.widgets[0].bar_pct == 85);
+  CHECK(strcmp(home.widgets[0].val, "85%") == 0);
+  CHECK(strcmp(home.widgets[0].sub, "+310W 1h40m") == 0);
+
+  /* Live patch on b-only hero_bar updates auto-formatted percentage */
+  const char *p_hbar2 = "{\"w\":[\"bat1\",\"soc\"],\"b\":[[0,31,240,\"-110W 3h20m\"]]}";
+  CHECK((pui_apply_patch(p_hbar2, strlen(p_hbar2), NULL, &home) & PUI_PATCH_HOME) != 0);
+  CHECK(home.widgets[5].bar_pct == 31 && home.widgets[5].color == 240);
+  CHECK(strcmp(home.widgets[5].val, "31%") == 0);
+  CHECK(strcmp(home.widgets[5].sub, "-110W 3h20m") == 0);
+
+  /* Live patch on hero_val (id:0 + id:1) */
+  const char *p_hval = "{\"w\":[\"chg0\",\"pwr\"],\"t\":[[0,\"118.2W\",244],[1,\"C1:96W C2:22W C3:0W\",234]]}";
+  CHECK((pui_apply_patch(p_hval, strlen(p_hval), NULL, &home) & PUI_PATCH_HOME) != 0);
+  CHECK(strcmp(home.widgets[1].val, "118.2W") == 0);
+  CHECK(strcmp(home.widgets[1].sub, "C1:96W C2:22W C3:0W") == 0);
+  CHECK(home.widgets[1].color == 244);
+
+  /* Independent live graph patches on mini-graph 0 and mini-graph 1 without cross-talk */
+  const char *p_mg0 = "{\"w\":[\"mtr0\",\"live\"],\"t\":[[0,\"20.02V 1.15A\"]],\"g\":[[1,0,\"iQ==\"],[1,1,\"RQ==\"]]}";
+  const char *p_mg1 = "{\"w\":[\"mtr1\",\"live\"],\"t\":[[0,\"5.12V 2.55A\"]],\"g\":[[1,0,\"R0g=\"]]}";
+  CHECK((pui_apply_patch(p_mg0, strlen(p_mg0), NULL, &home) & PUI_PATCH_HOME) != 0);
+  CHECK((pui_apply_patch(p_mg1, strlen(p_mg1), NULL, &home) & PUI_PATCH_HOME) != 0);
+  CHECK(strcmp(home.widgets[2].val, "20.02V 1.15A") == 0);
+  CHECK(home.mini_graphs[0].series[0].count == 4 && home.mini_graphs[0].series[0].pts[3] == 0x89);
+  CHECK(home.mini_graphs[0].series[1].count == 4 && home.mini_graphs[0].series[1].pts[3] == 0x45);
+  CHECK(strcmp(home.widgets[3].val, "5.12V 2.55A") == 0);
+  CHECK(home.mini_graphs[1].series[0].count == 5 && home.mini_graphs[1].series[0].pts[4] == 0x48);
+  CHECK(home.mini_graphs[2].series[0].count == 2); /* Meter 3 untouched! */
+
+  /* Sliding window clamping at PUI_MINI_PTS (16) when >16 pts replace arrives */
+  const char *p_mg2_long = "{\"w\":[\"mtr2\",\"live\"],\"g\":[[1,0,\"AAECAwQFBgcICQoLDA0ODxAREhMU\",1]]}";
+  CHECK((pui_apply_patch(p_mg2_long, strlen(p_mg2_long), NULL, &home) & PUI_PATCH_HOME) != 0);
+  CHECK(home.mini_graphs[2].series[0].count == PUI_MINI_PTS);
+  CHECK(home.mini_graphs[2].series[0].pts[0] == 5 && home.mini_graphs[2].series[0].pts[15] == 20);
   return 0;
 }
 
@@ -389,6 +557,7 @@ int main(void) {
   if (test_cache_and_pins()) return 1;
   if (test_graph_math()) return 1;
   if (test_canonical_btgw_wire()) return 1;
+  if (test_home_deck_multi_device_and_heroes()) return 1;
   printf("ALL %d PUI HOST TESTS PASSED!\n", g_pass);
   return 0;
 }

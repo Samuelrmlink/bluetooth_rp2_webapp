@@ -9,19 +9,20 @@
  * BTGW Dynamic Pebble UI Protocol (PUI v1) — Portable Core Engine
  *
  * Manages:
- *   - Root UI Tree ("/") mounts from core & PEX modules
+ *   - Strict attached-only Root UI Tree ("/") mounts from core & PEX modules
  *   - Screen schemas + FNV-1a hashes + dynamic values (cache hit/miss)
- *   - Relocatable Main-Page Widget Deck + per-module embeddable widgets
+ *   - Dynamic auto-built & relocatable Main-Page Widget Deck
+ *   - Multi-USB-Meter live + historical graphs (up to PUI_MAX_METERS = 4)
  *   - 24x24 1-bit Custom Icon registry (72 B raw -> 96 B base64)
- *   - Live differential value patches (text, bar/radial, menu row, graph append,
- *     dynamic colored/dashed Y-axis reference lines, conditional alert badges)
+ *   - Live differential value patches (text, bar/radial, menu row, graph append)
  */
 
-#define PUI_MAX_MOUNTS     10u
-#define PUI_MAX_SCREENS    18u
-#define PUI_MAX_WIDGETS    14u
-#define PUI_MAX_DECK       6u
+#define PUI_MAX_MOUNTS     12u
+#define PUI_MAX_SCREENS    28u
+#define PUI_MAX_WIDGETS    16u
+#define PUI_MAX_DECK       8u
 #define PUI_MAX_ICONS      12u
+#define PUI_MAX_METERS     4u
 #define PUI_ICON_RAW_BYTES 72u   /* 24 * 24 / 8 */
 #define PUI_ICON_B64_MAX   104u
 
@@ -29,13 +30,51 @@
 #define PUI_VALS_MAX       768u
 #define PUI_W_SCHEMA_MAX   512u
 #define PUI_W_VALS_MAX     320u
-#define PUI_DEMO_HIST_MAX  512u
+#define PUI_DEMO_HIST_MAX  1024u
 #define PUI_DEMO_CHANS     5u
 
+typedef struct pui_core_s pui_core_t;
 typedef void (*pui_emit_fn)(const char *topic, const char *json, void *ctx);
 typedef void (*pui_deck_save_fn)(const char *deck_json, void *ctx);
 typedef int  (*pui_act_fn)(const char *mod, const char *path, const char *params,
                            char *reply, size_t cap, void *ctx);
+
+/* Legacy slot-0 meter history & sessions callbacks */
+typedef int  (*pui_hist_req_fn)(uint32_t end_age_s, uint16_t stride_s,
+                                uint8_t n_pts, uint8_t mask, void *ctx);
+typedef void (*pui_sessions_req_fn)(pui_core_t *st, void *ctx);
+typedef int  (*pui_session_sel_fn)(pui_core_t *st, int32_t act_id,
+                                   char *reply, size_t cap, void *ctx);
+
+/* Slot-aware multi-meter callbacks (slot 0..PUI_MAX_METERS-1) */
+typedef int  (*pui_hist_req_slot_fn)(uint8_t slot, uint32_t end_age_s, uint16_t stride_s,
+                                     uint8_t n_pts, uint8_t mask, void *ctx);
+typedef void (*pui_sessions_req_slot_fn)(pui_core_t *st, uint8_t slot, void *ctx);
+typedef int  (*pui_session_sel_slot_fn)(pui_core_t *st, uint8_t slot, int32_t act_id,
+                                        char *reply, size_t cap, void *ctx);
+
+typedef struct {
+    uint32_t reports;
+    uint32_t heap_free;
+    uint16_t rtt_avg_ms;
+    uint16_t rtt_max_ms;
+    uint16_t rtt_n;
+    uint16_t draw_max_ms;
+    uint16_t err_parse;
+    uint16_t err_tx;
+    uint16_t err_timeout;
+    char     tr[8];        /* "ble" | "am" */
+    char     last_err[32];
+} pui_watch_diag_t;
+typedef void (*pui_watch_diag_fn)(const pui_watch_diag_t *diag, void *ctx);
+
+typedef struct {
+    char    title[24];
+    char    sub[28];
+    char    badge[10];
+    uint8_t badge_col;
+    int32_t act_id;   /* 30 = Live Capture, 31..39 = archived SD capture */
+} pui_sess_row_t;
 
 typedef struct {
     bool     used;
@@ -83,12 +122,39 @@ typedef struct {
 } pui_icon_t;
 
 typedef struct {
+    bool     mounted;
+    bool     ext_feed;
+    bool     streaming;
+    bool     archive_mode;
+    uint8_t  gmask;          /* bitmask: 0x03 = VBUS+IBUS default */
+    uint16_t hist_head;      /* next write index in circular buffer */
+    uint16_t hist_n;         /* valid sample count (0..PUI_DEMO_HIST_MAX) */
+    uint8_t  hist[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX];
+    uint32_t vbus_mv;
+    uint32_t ibus_ma;
+    uint32_t cc1_mv;
+    uint32_t cc2_mv;
+    uint32_t pwr_mw;
+    uint32_t total_hist_s;   /* full session span in seconds (RAM + SD rollups) */
+    uint32_t energy_mwh;
+    uint32_t charge_mah;
+    uint16_t sps;
+    char     model[24];
+    char     serial[32];
+    char     title[28];      /* display title, e.g. "KM003C" or "KM003C #2" */
+    char     hdr_label[28];  /* archive header label */
+} pui_meter_slot_t;
+
+struct pui_core_s {
     pui_mount_t     mounts[PUI_MAX_MOUNTS];
     pui_screen_t    screens[PUI_MAX_SCREENS];
     pui_widget_t    widgets[PUI_MAX_WIDGETS];
     pui_deck_item_t deck[PUI_MAX_DECK];
     uint8_t         deck_len;
+    bool            deck_custom;
     pui_icon_t      icons[PUI_MAX_ICONS];
+    uint32_t        ico_radio;
+    uint32_t        ico_pulse;
 
     char     active_path[40];
     bool     home_active;
@@ -96,26 +162,10 @@ typedef struct {
     uint32_t cache_hits;
     uint32_t cache_misses;
     uint32_t patches_sent;
+    uint32_t tick_count;
 
-    /* Demo/USB-Meter live 5-channel graph history (VBUS, IBUS, CC1, CC2, PWR) */
-    uint32_t demo_tick;
-    int32_t  demo_limit_w;
-    bool     demo_output_on;
-    uint8_t  demo_yline_y;
-    uint8_t  demo_yline_dash_on;
-    uint8_t  demo_yline_dash_gap;
-    uint8_t  demo_yline_col;
-    bool     demo_alert_on;
-    uint8_t  demo_gmask;        /* bitmask: 0x03 = VBUS+IBUS default */
-    uint16_t demo_hist_head;    /* next write index in circular buffer */
-    uint16_t demo_hist_n;       /* valid sample count (0..PUI_DEMO_HIST_MAX) */
-    uint8_t  demo_hist[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX];
-    bool     demo_ext_feed;     /* true when real usb_meter telemetry is feeding samples */
-    uint32_t demo_vbus_mv;
-    uint32_t demo_ibus_ma;
-    uint32_t demo_cc1_mv;
-    uint32_t demo_cc2_mv;
-    uint32_t demo_pwr_mw;
+    /* Up to PUI_MAX_METERS simultaneous independent USB meters */
+    pui_meter_slot_t meters[PUI_MAX_METERS];
 
     /* BLE status snapshot for pui.status */
     bool     ble_registered;
@@ -125,18 +175,39 @@ typedef struct {
     uint32_t ble_rx_msgs;
     uint32_t ble_tx_msgs;
 
-    pui_emit_fn      emit;
-    pui_deck_save_fn on_deck_save;
-    void            *cb_ctx;
-    pui_act_fn       on_act;
-    void            *act_ctx;
-} pui_core_t;
+    /* Watch telemetry diagnostics (from pui.act path="/sys", id=99) */
+    pui_watch_diag_t         watch_diag;
+    pui_watch_diag_fn        on_watch_diag;
+    void                    *watch_diag_ctx;
+
+    pui_emit_fn              emit;
+    pui_deck_save_fn         on_deck_save;
+    void                    *cb_ctx;
+    pui_act_fn               on_act;
+    void                    *act_ctx;
+    pui_hist_req_fn          hist_req;
+    pui_hist_req_slot_fn     hist_req_slot;
+    void                    *hist_req_ctx;
+    pui_sessions_req_fn      sessions_req;
+    pui_session_sel_fn       session_sel;
+    pui_sessions_req_slot_fn sessions_req_slot;
+    pui_session_sel_slot_fn  session_sel_slot;
+    void                    *sessions_ctx;
+};
 
 uint32_t pui_fnv1a(const void *data, size_t len);
 size_t   pui_b64_encode(const uint8_t *in, size_t len, char *out, size_t cap);
 
 void pui_core_init(pui_core_t *st, pui_emit_fn emit, pui_deck_save_fn on_deck_save, void *ctx);
 void pui_core_set_act_handler(pui_core_t *st, pui_act_fn on_act, void *ctx);
+void pui_core_set_hist_req_handler(pui_core_t *st, pui_hist_req_fn fn, void *ctx);
+void pui_core_set_hist_req_slot_handler(pui_core_t *st, pui_hist_req_slot_fn fn, void *ctx);
+void pui_core_set_sessions_req_handler(pui_core_t *st, pui_sessions_req_fn req_fn,
+                                       pui_session_sel_fn sel_fn, void *ctx);
+void pui_core_set_sessions_req_slot_handler(pui_core_t *st, pui_sessions_req_slot_fn req_fn,
+                                            pui_session_sel_slot_fn sel_fn, void *ctx);
+void pui_core_set_watch_diag_handler(pui_core_t *st, pui_watch_diag_fn fn, void *ctx);
+size_t pui_core_format_watch_diag(const pui_watch_diag_t *diag, char *out, size_t cap);
 
 /* Register/update a custom 24x24 1-bit icon (72 raw bytes). Returns hash or 0. */
 uint32_t pui_core_reg_icon_raw(pui_core_t *st, const uint8_t raw[PUI_ICON_RAW_BYTES]);
@@ -148,22 +219,74 @@ int pui_core_mount(pui_core_t *st, const char *id, const char *title,
                    const char *badge, uint8_t badge_col);
 int pui_core_unmount(pui_core_t *st, const char *id);
 
-/* Register/update a screen or relocatable home widget. */
+/* Register/update/remove a screen or relocatable home widget. */
 int pui_core_set_screen(pui_core_t *st, const char *path, const char *schema_json,
                         const char *vals_json);
+int pui_core_remove_screen(pui_core_t *st, const char *path);
 int pui_core_set_widget(pui_core_t *st, const char *mod, const char *wid,
                         const char *title, const char *size, uint32_t icon,
                         const char *target, const char *schema_json,
                         const char *vals_json);
+int pui_core_remove_widget(pui_core_t *st, const char *mod, const char *wid);
 
-/* Load persisted deck JSON array [["mod","wid"], ...]. */
+/* Load persisted deck JSON array [["mod","wid"], ...]. Empty [] restores auto mode. */
 bool pui_core_load_deck_json(pui_core_t *st, const char *deck_json);
 
-/* Optional: push real live USB meter readings into the 5-ch graph history */
+/* Real USB meter telemetry & multi-hour history integration (slot-aware + slot-0 wrappers) */
+uint8_t pui_core_quant_meter_ch(uint8_t ch, uint32_t val);
+
+void pui_core_reset_meter_hist_slot(pui_core_t *st, uint8_t slot);
+void pui_core_push_meter_hist_slot(pui_core_t *st, uint8_t slot,
+                                   uint32_t vbus_mv, uint32_t ibus_ma,
+                                   uint32_t cc1_mv, uint32_t cc2_mv, uint32_t pwr_mw);
+void pui_core_prepend_meter_hist_slot(pui_core_t *st, uint8_t slot,
+                                      const uint8_t *ch0, const uint8_t *ch1,
+                                      const uint8_t *ch2, const uint8_t *ch3,
+                                      const uint8_t *ch4, uint16_t count);
+void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
+                                  const char *model, const char *serial,
+                                  uint32_t total_hist_s, uint16_t sps, bool streaming,
+                                  uint32_t energy_mwh, uint32_t charge_mah);
+void pui_core_unmount_meter_slot(pui_core_t *st, uint8_t slot);
+void pui_core_deliver_hist_window_slot(pui_core_t *st, uint8_t slot,
+                                       uint32_t end_age_s, uint16_t stride_s,
+                                       uint8_t mask, uint8_t n_pts,
+                                       const uint8_t *ch0, const uint8_t *ch1,
+                                       const uint8_t *ch2, const uint8_t *ch3,
+                                       const uint8_t *ch4);
+void pui_core_feed_meter_slot(pui_core_t *st, uint8_t slot,
+                              uint32_t vbus_mv, uint32_t ibus_ma,
+                              uint32_t cc1_mv, uint32_t cc2_mv, uint32_t pwr_mw);
+int  pui_core_set_sessions_menu_slot(pui_core_t *st, uint8_t slot,
+                                     const pui_sess_row_t *rows, uint8_t count);
+void pui_core_set_archive_mode_slot(pui_core_t *st, uint8_t slot, bool archive,
+                                    const char *label, uint32_t total_hist_s);
+void pui_core_refresh_graph_slot(pui_core_t *st, uint8_t slot, bool emit_patch);
+
+/* Slot-0 backward-compatible wrappers */
+void pui_core_reset_meter_hist(pui_core_t *st);
+void pui_core_push_meter_hist(pui_core_t *st, uint32_t vbus_mv, uint32_t ibus_ma,
+                              uint32_t cc1_mv, uint32_t cc2_mv, uint32_t pwr_mw);
+void pui_core_prepend_meter_hist(pui_core_t *st,
+                                 const uint8_t *ch0, const uint8_t *ch1,
+                                 const uint8_t *ch2, const uint8_t *ch3,
+                                 const uint8_t *ch4, uint16_t count);
+void pui_core_set_meter_meta(pui_core_t *st, const char *model, const char *serial,
+                             uint32_t total_hist_s, uint16_t sps, bool streaming,
+                             uint32_t energy_mwh, uint32_t charge_mah);
+void pui_core_deliver_hist_window(pui_core_t *st, uint32_t end_age_s, uint16_t stride_s,
+                                  uint8_t mask, uint8_t n_pts,
+                                  const uint8_t *ch0, const uint8_t *ch1,
+                                  const uint8_t *ch2, const uint8_t *ch3,
+                                  const uint8_t *ch4);
 void pui_core_feed_meter(pui_core_t *st, uint32_t vbus_mv, uint32_t ibus_ma,
                          uint32_t cc1_mv, uint32_t cc2_mv, uint32_t pwr_mw);
+int  pui_core_set_sessions_menu(pui_core_t *st, const pui_sess_row_t *rows, uint8_t count);
+void pui_core_set_archive_mode(pui_core_t *st, bool archive, const char *label,
+                               uint32_t total_hist_s);
+void pui_core_refresh_graph(pui_core_t *st, bool emit_patch);
 
-/* Periodic 1 Hz tick to update built-in sys/demo live metrics & push patches. */
+/* Periodic 1 Hz tick to update built-in sys & live attached meter metrics & push patches. */
 void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                    const char *wifi_label, bool emit_patches);
 

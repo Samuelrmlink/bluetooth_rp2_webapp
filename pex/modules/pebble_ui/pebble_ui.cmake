@@ -29,6 +29,7 @@ pex_add_module(pebble_ui
         ${_d}/pebble_ui_app.c
         ${_d}/pui_core.c
         ${_d}/pui_chan.c
+        ${_d}/pui_meter.c
     TARGETS ${PEBBLE_UI_TARGETS}
     MODEL ${PEBBLE_UI_MODEL}
     KIND app
