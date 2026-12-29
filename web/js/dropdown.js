@@ -120,6 +120,7 @@ export class Dropdown {
     this._sheetMode = false;
     this._swipedInside = false;
     this._openedAt = 0;
+    this._awaitingPostOpenTap = false;
 
     this._backdrop = document.createElement('div');
     this._backdrop.className = 'sheet-backdrop dropdown-backdrop';
@@ -211,6 +212,7 @@ export class Dropdown {
     // triggering a click on a row or closing the menu. Never block .sheet-close.
     let innerPtr = null;
     this._el.addEventListener('pointerdown', (e) => {
+      this._awaitingPostOpenTap = false;
       if (e.target?.closest?.('.sheet-close')) return;
       innerPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
       this._swipedInside = false;
@@ -268,7 +270,7 @@ export class Dropdown {
     // modal/sheet instead of accidentally opening the dropdown.
     let pendingTap = null;
 
-    const togglePopup = (sel) => {
+    const togglePopup = (sel, fromTouch = false) => {
       if (this.isOpen && this._select === sel) {
         this.close(false);
         return;
@@ -276,22 +278,27 @@ export class Dropdown {
       const focusEl = sel._trigger || (coarse() ? null : sel);
       focusEl?.focus?.({ preventScroll: true });
       this.open(sel);
+      if (fromTouch && this._sheetMode) {
+        this._awaitingPostOpenTap = true;
+      }
     };
 
     const handleOpenPointer = (e) => {
       if (e.button !== 0) return;
       const sel = selectOf(e.target);
       if (usesCustomPopup(sel)) {
-        const deferTap = e.pointerType && e.pointerType !== 'mouse' && !!sel.closest?.('.modal');
-        if (deferTap) {
-          // Do not stopPropagation so modal drag / bottom-sheet swipe handlers
-          // receive the gesture if the finger moves past TAP_SLOP_PX.
+        const isTouch = !!(e.pointerType && e.pointerType !== 'mouse');
+        // On touch/pen pointers, wait for pointerup with < 8px movement so:
+        // 1. Swiping over a picker or modal header never pops open the sheet.
+        // 2. The bottom sheet appears AFTER finger-up so iOS/Android's trailing
+        //    synthetic click cannot land on a .dropdown-item and immediately close it.
+        if (isTouch) {
           pendingTap = { sel, id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
           return;
         }
         e.preventDefault();
         e.stopPropagation();
-        togglePopup(sel);
+        togglePopup(sel, false);
         return;
       }
       if (this.isOpen && !this._sheetMode && !this._el.contains(e.target)) this.close(false);
@@ -312,7 +319,8 @@ export class Dropdown {
         if (p.moved) return;
         e.preventDefault();
         e.stopPropagation();
-        togglePopup(p.sel);
+        swallowNextClick();
+        togglePopup(p.sel, true);
       }, true);
       window.addEventListener('pointercancel', (e) => {
         if (pendingTap && e.pointerId === pendingTap.id) pendingTap = null;
@@ -330,7 +338,7 @@ export class Dropdown {
       }, true);
       document.addEventListener('click', (e) => {
         const sel = selectOf(e.target);
-        if (usesCustomPopup(sel) && sel.closest?.('.modal')) {
+        if (usesCustomPopup(sel)) {
           e.preventDefault();
           e.stopPropagation();
         }
@@ -351,6 +359,13 @@ export class Dropdown {
       this.close(false);
     }, true);
     this._list.addEventListener('click', (e) => {
+      if (this._awaitingPostOpenTap) {
+        // Ignore any synthetic ghost click left over from the opening touch tap
+        // that did not originate from a fresh pointerdown inside the sheet.
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (this._swipedInside) {
         this._swipedInside = false;
         e.preventDefault();
@@ -509,6 +524,7 @@ export class Dropdown {
     this._index = mapped >= 0 ? mapped : Math.max(0, Math.min(0, this._items.length - 1));
     this._sheet.reset();
     this._openedAt = typeof performance !== 'undefined' ? performance.now() : 0;
+    this._awaitingPostOpenTap = false;
     this._el.hidden = false;
     select._trigger?.setAttribute?.('aria-expanded', 'true');
     this._applyMode();
