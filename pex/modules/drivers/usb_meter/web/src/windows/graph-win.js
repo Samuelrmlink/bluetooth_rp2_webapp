@@ -155,6 +155,16 @@ export class UsbMeterGraphWindow {
         this.chart.dirty = true;
         return;
       }
+      if (reason === 'resume' || reason === 'gap') {
+        this._healSig = '';
+        this._healAttempts = 0;
+        this._continueRetries = 0;
+        this.chart.dirty = true;
+        if (this._visible) {
+          this._triggerViewportLoad({ immediate: true });
+        }
+        return;
+      }
       if (reason === 'samples' && !this.chart.live) {
         const cur = this.store.getSource();
         const lv = this.chart.lastView;
@@ -964,10 +974,11 @@ export class UsbMeterGraphWindow {
       this._statusEl.textContent = statusText;
     }
 
-    if (!this.chart.dirty) return;
-    this.chart.dirty = false;
-    const anchorEnergyNwh = cur.kind === 'meter' ? (Number(cur.desc?.energyNwh) || 0) : 0;
-    this.chart.update(cur.ring, cur.captureT0Us, cur.pdRing, cur.usbRing, { anchorEnergyNwh });
+    if (this.chart.dirty) {
+      this.chart.dirty = false;
+      const anchorEnergyNwh = cur.kind === 'meter' ? (Number(cur.desc?.energyNwh) || 0) : 0;
+      this.chart.update(cur.ring, cur.captureT0Us, cur.pdRing, cur.usbRing, { anchorEnergyNwh });
+    }
     if (this.chart.lastView) {
       const { a, b, plotPx } = this.chart.lastView;
       const vw = this.store.viewWindow;
@@ -988,8 +999,8 @@ export class UsbMeterGraphWindow {
               this._healAttempts = 0;
             }
             const now = Date.now();
-            const cooldown = 800 * Math.pow(2, Math.min(2, this._healAttempts));
-            if (this._healAttempts < 4 && (now - this._lastHealMs) >= cooldown) {
+            const cooldown = Math.min(6400, 800 * Math.pow(2, Math.min(3, this._healAttempts)));
+            if (this._healAttempts < 10 && (now - this._lastHealMs) >= cooldown) {
               this._lastHealMs = now;
               this._healAttempts++;
               this._requestViewportWithContinue(cur, a, b, effPx, {

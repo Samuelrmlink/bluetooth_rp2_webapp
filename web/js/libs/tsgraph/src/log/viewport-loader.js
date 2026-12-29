@@ -16,7 +16,8 @@ import {
   tierIndex,
 } from './planner.js';
 
-const NEAR_LIVE_WINDOW_US = 5_000_000;
+const NEAR_LIVE_WINDOW_US = 8_000_000;
+const NEAR_LIVE_EMPTY_COOLDOWN_MS = 1500;
 
 export function chooseViewportTier(source, spanUs, plotPx, effectiveMask, policy = null) {
   const bias = policy?.tierBias ?? 1.5;
@@ -209,7 +210,38 @@ export class ViewportLoader {
     this._entries = new Map();
     this._lastReqAt = new Map();
     this._lastTier = new Map();
+    this._nearLiveCooldown = new Map();
     this._gen = 0;
+  }
+
+  _spanCooldownKey(sourceId, tier, fromUs, toUs) {
+    return `${sourceId}:${tier}:${Math.round(fromUs / 5e5)}-${Math.round(toUs / 5e5)}`;
+  }
+
+  _noteNearLiveEmpty(sourceId, tier, fromUs, toUs) {
+    const now = Date.now();
+    for (const [k, exp] of this._nearLiveCooldown.entries()) {
+      if (exp <= now) this._nearLiveCooldown.delete(k);
+    }
+    this._nearLiveCooldown.set(this._spanCooldownKey(sourceId, tier, fromUs, toUs), now + NEAR_LIVE_EMPTY_COOLDOWN_MS);
+  }
+
+  _pickMissingSpan(sourceId, tier, missing) {
+    const now = Date.now();
+    for (let i = missing.length - 1; i >= 0; i--) {
+      const [f, t] = missing[i];
+      const exp = this._nearLiveCooldown.get(this._spanCooldownKey(sourceId, tier, f, t)) || 0;
+      if (exp <= now) return { span: missing[i], cooledOnly: false };
+    }
+    return { span: missing[missing.length - 1], cooledOnly: true };
+  }
+
+  clearCooldowns(sourceId = null) {
+    if (!sourceId) { this._nearLiveCooldown.clear(); return; }
+    const pfx = `${sourceId}:`;
+    for (const k of [...this._nearLiveCooldown.keys()]) {
+      if (k.startsWith(pfx)) this._nearLiveCooldown.delete(k);
+    }
   }
 
   _sleep(ms, signal) {
@@ -604,7 +636,8 @@ export class ViewportLoader {
       this._onStatus?.(source, note, { tier: targetTier, isRefining });
       this._onUpdate?.(source, targetTier);
 
-      const [spanFrom, spanTo] = missing[missing.length - 1];
+      const picked = this._pickMissingSpan(sourceId, targetTier, missing);
+      const [spanFrom, spanTo] = picked.span;
       const ringStart = (source.kind === 'meter' && source.ring?.n) ? source.ring.timeAt(0) : 0;
       const ringEnd = (source.kind === 'meter' && source.ring?.n) ? source.ring.timeAt(source.ring.n - 1) : 0;
       const liveTailRef = source.kind === 'meter'
@@ -782,9 +815,15 @@ export class ViewportLoader {
         cursor = nextCur;
       }
 
-      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom && !isNearLive) {
-        store.markAbsent(targetTier, spanFrom, spanTo);
-        this._onUpdate?.(source, targetTier);
+      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom) {
+        if (!isNearLive) {
+          store.markAbsent(targetTier, spanFrom, spanTo);
+          this._onUpdate?.(source, targetTier);
+        } else {
+          // Near-live empty reply (e.g. SD flush lag): briefly cool down this sliver so
+          // older missing spans (like the bulk of a phone-sleep gap) are fetched next instead of starved.
+          this._noteNearLiveEmpty(sourceId, targetTier, spanFrom, spanTo);
+        }
       }
 
       return { fetched: totalFetched, tier: targetTier, cancelled, remaining: entry.spans.length };

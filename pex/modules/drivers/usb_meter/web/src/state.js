@@ -503,8 +503,11 @@ export class UsbMeterStore {
     }
     const sleptMs = this._hiddenAt ? (Date.now() - this._hiddenAt) : 0;
     this._hiddenAt = 0;
+    this._backfillRetries.clear();
+    this.viewportLoader?.clearCooldowns?.();
     this._reconcileSubscriptions(true);
     if (sleptMs > 1500) {
+      if (this.ws?.connected) this.refreshAll();
       const cur = this.getSource();
       if (cur && (cur.kind === 'meter' || cur.kind === 'sd') && this.viewWindow.toUs > this.viewWindow.fromUs) {
         const { fromUs, toUs } = this.viewWindow;
@@ -519,6 +522,7 @@ export class UsbMeterStore {
           }
         }
       }
+      this.emit('resume');
     }
   }
 
@@ -767,7 +771,13 @@ export class UsbMeterStore {
       this._applyLogConfig();
       this._syncDynamicWindows();
       this._reconcileSubscriptions();
+      this._backfillRetries.clear();
+      this.viewportLoader?.clearCooldowns?.();
       this.emit('list');
+      this.emit('resume');
+      for (const [devId, session] of this.meters.entries()) {
+        if (session.ringHoles?.length) this.pumpBackfill(devId);
+      }
     } catch {
       // Coordinator may still be starting up
     }
@@ -1198,7 +1208,10 @@ export class UsbMeterStore {
     if (wasEmptyRing && !session.liveSeamSealed) {
       this._maybeSealLiveSeam(session);
     }
-    if (sawGap) this.pumpBackfill(session.devId);
+    if (sawGap) {
+      this.pumpBackfill(session.devId);
+      this.emit('gap');
+    }
     this.emit('samples');
   }
 
@@ -1676,7 +1689,7 @@ export class UsbMeterStore {
         Number(session.lastLiveUs || 0),
         Number(session.desc?.logTEndUs || 0),
       );
-      const isNearLive = liveTailRef > 0 && hi >= (liveTailRef - 5_000_000);
+      const isNearLive = liveTailRef > 0 && hi >= (liveTailRef - 8_000_000);
       const samplePeriodUs = Math.max(1_000, Math.round(1e6 / Math.max(1, Number(session.desc?.sps) || 50)));
       const seamSlackUs = 2 * samplePeriodUs;
 
@@ -1770,7 +1783,7 @@ export class UsbMeterStore {
     const step = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
     for (let i = holes.length - 1; i >= 0; i--) {
       const hole = holes[i];
-      if (this._g.nextRequest(hole[0] + 1, hole[1], covered, step, 1)) return true;
+      if (this._g.nextRequest(hole[0], hole[1], covered, step, 1)) return true;
     }
     return false;
   }
@@ -1799,11 +1812,13 @@ export class UsbMeterStore {
       cancelledValue: 0,
       run: async (signal) => {
         let filled = 0;
+        let madeProgress = false;
         let wasCancelled = false;
         try {
           const cur = this.meters.get(id);
           if (!cur || !this.ws?.connected) return 0;
           const store = this._ensureHist(cur);
+          const covBefore = store.covered('raw').reduce((sum, iv) => sum + (iv[1] - iv[0]), 0);
           const pol = this.transportPolicyFor(id);
           const step = 1e6 / (cur.desc.sps > 0 ? cur.desc.sps : 50);
           const holes = this._relevantRawBackfillHoles(cur);
@@ -1814,7 +1829,7 @@ export class UsbMeterStore {
               break;
             }
             const hole = holes[i];
-            const req = this._g.nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, pol.detailPts);
+            const req = this._g.nextRequest(hole[0], hole[1], store.covered('raw'), step, pol.detailPts);
             if (!req) continue;
             const added = await this._execLogSlice(cur, req.from, req.to, {
               maxPoints: pol.detailPts,
@@ -1822,7 +1837,7 @@ export class UsbMeterStore {
               mergeToRing: false,
               addToHist: true,
               showBusyStatus: false,
-              noMarkAbsent: cur.desc.recState === 'recording',
+              noMarkAbsent: false,
               supersede: false,
               clientId: `${this.viewportLoader.clientId}-bf`,
             }, signal);
@@ -1832,12 +1847,14 @@ export class UsbMeterStore {
               break;
             }
           }
+          const covAfter = store.covered('raw').reduce((sum, iv) => sum + (iv[1] - iv[0]), 0);
+          madeProgress = filled > 0 || covAfter > covBefore;
           return filled;
         } finally {
           this._backfillActive.delete(id);
           const cur = this.meters.get(id);
           if (cur && !this._disposed && this.ws?.connected && this._hasUncoveredRingHole(cur)) {
-            if (filled > 0) {
+            if (madeProgress) {
               this._backfillRetries.set(id, 0);
               this._scheduleBackfillRetry(id, 120);
             } else if (wasCancelled) {
