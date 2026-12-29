@@ -80,6 +80,8 @@ export function computeSessionElapsed(src, nowPerfMs = defaultPerfNow()) {
   return { active: true, state: 'recording', elapsedSec: baseSec + deltaSec };
 }
 
+let diagDlgSeq = 0;
+
 export class UsbMeterReadoutWindow {
   constructor(el, store) {
     this.el = el;
@@ -101,7 +103,7 @@ export class UsbMeterReadoutWindow {
         <div class="um-ro-bar-host"></div>
         <div class="um-ro-diag" hidden>
           <div class="um-row">
-            <strong class="dim">USB &amp; Meter Diagnostics</strong>
+            <span class="dim um-ro-diag-sub">usb.info · usb.log · km003c.diag</span>
             <span class="um-spacer"></span>
             <button type="button" class="pane-btn um-ro-diag-refresh">Refresh</button>
           </div>
@@ -116,6 +118,23 @@ export class UsbMeterReadoutWindow {
     this._diagRefreshBtn = q('.um-ro-diag-refresh');
     this._diagPre = q('.um-ro-diag-pre');
     this._bodyEl = q('.um-readout-body');
+    this._diagPanel = null;
+    if (this.app?.ui?.createAdaptivePanel && this._diagEl) {
+      this._diagEl.remove?.();
+      this._diagEl.hidden = false;
+      this._diagEl.classList?.add?.('um-ro-diag-body');
+      this._diagPanel = this.app.ui.createAdaptivePanel({
+        id: `um-ro-diag-dlg-${++diagDlgSeq}`,
+        title: 'USB & Meter Diagnostics',
+        className: 'um-diag-modal',
+        content: this._diagEl,
+        onOpen: () => this._loadDiag(),
+        onClose: () => {
+          this._diagOpen = false;
+          this.menuBar?.sync();
+        },
+      });
+    }
 
     this._statusSlot = document.createElement('span');
     this._statusSlot.className = 'um-ro-status';
@@ -163,6 +182,7 @@ export class UsbMeterReadoutWindow {
         items: [
           { sub: 'theme', label: 'Theme', open: false, items: themeItems },
           { act: 'diag', label: 'USB & Meter Diagnostics', check: true, short: 'Diag' },
+          ...(this._diagPanel ? [this._diagPanel.widgetItem('diag-inline')] : []),
           '-',
           { act: 'custombar', label: 'Customize toolbar…' },
         ],
@@ -183,7 +203,10 @@ export class UsbMeterReadoutWindow {
       fixed: ['m:view'],
       customizable: true,
       getStates: () => this._actionStates(),
-      onOpenMenu: (which) => { if (which === 'data') this._syncDataMenus(); },
+      onOpenMenu: (which) => {
+        if (which === 'data') this._syncDataMenus();
+        if (which === 'view') this._diagPanel?.sync();
+      },
       onAction: (act) => this._onMenuAction(act),
     };
     this.menuBar = this.app?.ui?.createMenuBar
@@ -244,9 +267,17 @@ export class UsbMeterReadoutWindow {
       return;
     }
     if (act === 'diag') {
-      this._diagOpen = !this._diagOpen;
-      this._diagEl.hidden = !this._diagOpen;
-      if (this._diagOpen) this._loadDiag();
+      if (this._diagPanel) {
+        this._diagPanel.toggle();
+        this._diagOpen = this._diagPanel.isOpen;
+        if (this._diagOpen && this.app?.ui?.isNarrowMobile?.() && !this.menuBar?.isOpen()) {
+          this.menuBar?.openMenu('view');
+        }
+      } else {
+        this._diagOpen = !this._diagOpen;
+        this._diagEl.hidden = !this._diagOpen;
+        if (this._diagOpen) this._loadDiag();
+      }
       this.menuBar?.sync();
     }
   }
@@ -474,6 +505,7 @@ export class UsbMeterReadoutWindow {
 
   dispose() {
     this._visible = false;
+    this._diagPanel?.destroy();
     this.menuBar?.destroy();
     this._stopRecTimer();
     this.store.releaseLease('readout');

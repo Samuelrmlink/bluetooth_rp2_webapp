@@ -80,11 +80,18 @@ const SCOPED_CSS = `
   border-bottom: 1px solid var(--border); background: #121418; padding: 6px 8px;
   display: flex; flex-direction: column; gap: 4px; flex: 0 0 auto;
 }
+.um-ro-diag.um-ro-diag-body {
+  border-bottom: 0; background: transparent; padding: 0; gap: 6px; min-width: 0;
+}
+.um-ro-diag-sub { font-size: 11px; }
 .um-ro-diag[hidden] { display: none; }
 .um-ro-diag-pre {
-  margin: 0; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word;
-  font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg);
+  margin: 0; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  font: 11px/1.38 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg);
+  -webkit-user-select: text; user-select: text;
 }
+.um-diag-modal .modal { width: min(560px, 94vw); }
+.um-diag-modal .um-ro-diag-pre { max-height: min(60vh, 520px); }
 .um-readout-body { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; overflow: hidden; }
 .um-readout-body[data-theme="plain"] { display: block; overflow: auto; padding: 10px 12px; background: var(--bg); }
 .um-readout-body svg { width: 100%; height: 100%; display: block; }
