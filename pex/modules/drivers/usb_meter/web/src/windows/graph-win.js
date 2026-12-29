@@ -289,13 +289,6 @@ export class UsbMeterGraphWindow {
                   host.replaceChildren(row);
                 },
               },
-              '-',
-              ...WINDOW_OPTIONS.map((secs, i) => ({
-                act: `win:${i}`,
-                label: formatSpanLabel(secs),
-                radio: 'window',
-                keepOpen: true,
-              })),
             ],
           },
           { sub: 'history', label: 'History Detail', open: false, items: [] },
@@ -374,11 +367,6 @@ export class UsbMeterGraphWindow {
     const energyOn = !!this._energyEnabled;
     s.set('ch:power_calc', { checked: pwrOn });
     s.set(`ch:${ENERGY_CHANNEL_ID}`, { checked: energyOn, disabled: !this.chart?.supportsComputedEnergy() });
-
-    // Time Window radios
-    for (let i = 0; i < WINDOW_OPTIONS.length; i++) {
-      s.set(`win:${i}`, { checked: i === this._windowIdx });
-    }
 
     // History Detail
     s.set('hist-hires', { checked: !!this.store.highResEnabled });
