@@ -226,9 +226,10 @@ table.s-table td:first-child { padding: 3px 4px; }
 .ed-titlebar .ed-a:not(.ed-a-icon) { width: auto; padding: 0 5px; font-size: 11.5px; min-height: 20px; min-width: 0; line-height: 1.25; }
 .ed-titlebar .ed-a-icon { min-width: 20px; min-height: 20px; }
 .ed-titlebar .ed-a-icon svg { width: 13px; height: 13px; }
-.ed-titlebar .ed-a.on:not(.ed-b-sidebar) { color: var(--green); }
+.ed-titlebar .ed-a.on:not(.ed-b-sidebar):not([data-bar-act="sidebar"]) { color: var(--green); }
 /* The sidebar button keeps its plain look: the file list itself shows it is on. */
-.ed-titlebar .ed-b-sidebar[aria-pressed='true'] { border-color: transparent; color: var(--dim); }
+.ed-titlebar .ed-b-sidebar[aria-pressed='true'],
+.ed-titlebar [data-bar-act="sidebar"][aria-pressed='true'] { border-color: transparent; color: var(--dim); }
 /* With something in the center, a grid keeps it centered however wide the sides are. */
 .ed-titlebar.ed-bar-centered { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
 .ed-titlebar.ed-bar-centered > .spacer { display: none; }

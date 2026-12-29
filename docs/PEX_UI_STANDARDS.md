@@ -180,12 +180,13 @@ const bar = app.ui.createMenuBar({
 - Preserves all current menus, dynamic menus, `registerPexMenuItems`, and existing `edBar` layouts.
 
 ### 4.2 USB-PD Analyzer (`usb_meter.pd`)
-- **Bar**: `[Meter/Capture ▾]` `File` `View` `Logging` `Device` `Help` · *(right: `124 events`)*
+- **Top Bar**: `File` `Data` `View` `Logging` `Device` · *(right: compact event count)*
 - **`File`**: Import PD CSV…, Export (CSV / TSV / JSON)…, Clear Buffer
-- **`View`**: `Follow Live` *(check)*, `Filter ▸` *(collapsible submenu: Only matching, Message/Event/USB checks, SOP, Message, Search box, Reset)*, `Columns ▸` *(grouped visibility checkboxes + `Reset Columns`)*, `Customize toolbar…`
-- **`Logging`**: Fetch Backlog from SD/Ring
+- **`Data`**: `Source ▸` *(collapsible submenu: radio list of connected meters & local captures)*
+- **`View`**: `Follow Live` *(check)*, `Filter ▸` *(collapsible submenu: Only matching, PD Messages / PHY Events / USB Traffic checks, Advanced Filter…, Clear Filter)*, `Columns ▸` *(grouped visibility checkboxes + `Reset Columns`)*, `Reset Sort Order`, `Customize toolbar…`
+- **`Logging`**: Fetch Backlog from SD/Ring, Manage Logs & Browser Cache…
 - **`Device`**: FUSB302B PHY Registers…
-- **`Help`**: Keyboard Shortcuts & Controls
+- **Grid Header Compliance**: Resizable columns (drag handle + dblclick reset + `Shift+H/L`), drag-to-reorder headers (`drop-before`/`drop-after` + `Shift+ArrowLeft/Right`), hide/show columns (last-column guard), and tap/click column titlebar sort (`asc ▴` → `desc ▾` → default, numeric & natural-text aware with `aria-sort`).
 
 ### 4.3 USB Meter Graph (`usb_meter.graph`)
 - **Top Bar**: `File` `Data` `View` `Logging` · *(right: compact status e.g. `KM003C · 10 SPS · 10s`)*
