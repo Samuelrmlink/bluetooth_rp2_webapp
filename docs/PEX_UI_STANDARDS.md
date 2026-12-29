@@ -260,6 +260,7 @@ Every UI displaying tabular rows and columns (USB-PD Analyzer, KM003C PD Sniffer
 ## 7. Lifecycle, Resume & Mobile Rules
 
 - **Background / Resume Preservation**: Transient disconnects keep PEX UIs, `MenuBar` state, `Grid` state, and charts resident in memory; reconnect catches up incrementally and offers `Update UI ↻` only when server firmware or `.btgw-assets.json` changed.
+- **Local Browser Persistence (`localStorage`)**: User view and filter settings (Meter Graph channels, Computed Power / Energy Wh toggles, PD markers, Y-Axis limits, time window, independent graph layout, history tiers; USB-PD filter criteria & follow state; Scanner/Console/Hardware filters; Grid column order/widths/hidden/sort) MUST persist locally in `localStorage` so full page reloads preserve the user's configuration.
 - **No Hover-Only UX**: Every menu, submenu, resize handle, and sort control works cleanly with touch, mouse, and keyboard.
 
 ---
