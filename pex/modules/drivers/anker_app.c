@@ -9,6 +9,7 @@
 #include "anker_adv.h"
 #include "anker_wire.h"
 #include "anker_models.h"
+#include "anker_pui.h"
 #ifdef ANKER_BUILTIN_CODEC
 #include "anker_codec_fallback.h"
 #endif
@@ -27,6 +28,7 @@ PEX_WEAK_IMPORT(pex_bus_caller);
 PEX_WEAK_IMPORT(pex_bus_caller_id);
 PEX_WEAK_IMPORT(pex_bus_emit_to);
 PEX_WEAK_IMPORT(pex_bus_has_subs);
+PEX_WEAK_IMPORT(pex_bus_call);
 
 PEX_WEAK_IMPORT(pex_fs_open);
 PEX_WEAK_IMPORT(pex_fs_read);
@@ -197,6 +199,7 @@ typedef struct {
 typedef struct {
     sess_t slots[2];
     known_dev_t known[ANKER_KNOWN_MAX];
+    anker_pui_t pui;
     union {
         pex_bt_dev_t dev[ANKER_SCAN_MAX];
         uint8_t dec[640];
@@ -514,6 +517,19 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
         if (s->model_id && body && n > 0 && n <= sizeof s->last_body) {
             memcpy(s->last_body, body, n);
             s->last_body_len = (uint16_t)n;
+            /* Keep samp[] updated when Pebble UI is mounted so watch gets live C1000 telemetry without a browser open */
+            if (s_dyn && s_dyn->pui.mounted) {
+                anker_emit em = { NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex };
+                pex_jw_t w;
+                pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
+                pex_jw_obj(&w, NULL);
+                em.ctx = &w;
+                s_pub = s;
+                s_depth = 0;
+                walk_t wk = { body, n };
+                anker_decode(s->model_id, next_pex, &wk, 0, &em, NULL);
+                s_pub = NULL;
+            }
         }
         return;
     }
@@ -2122,11 +2138,14 @@ static int any_auto_known_disconnected(void) {
     return 0;
 }
 
+static void anker_pui_tick(uint32_t now);
+
 static int tick(void *arg) {
     (void)arg;
     if (s_stop) { return PEX_TASK_DONE; }
     for (int i = 0; i < 2; i++) { slot_tick(&S[i]); }
     uint32_t now = pex_ms();
+    anker_pui_tick(now);
     if (!s_last_snap_ms || (now - s_last_snap_ms) >= ANKER_SNAP_GAP_MS) {
         for (int i = 0; i < 2; i++) {
             if (S[i].on && S[i].streaming && S[i].want_snapshot && S[i].last_body_len > 0) {
@@ -3238,6 +3257,166 @@ static int op_disconnect(void *arg, const char *params, char *reply, size_t cap)
     return n < 0 ? PEX_ENOSPC : n;
 }
 
+static int pui_bus_bridge(const char *op, const char *params, char *reply, size_t cap, void *ctx) {
+    (void)ctx;
+    if (!pex_avail(pex_bus_call)) return -1;
+    return pex_bus_call(op, params, reply, cap);
+}
+
+static sess_t *find_c1000_sess(void) {
+    if (!s_dyn) return NULL;
+    sess_t *fallback = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (!S[i].on || S[i].st == ST_OFF) continue;
+        if (S[i].model_id == ANKER_MODEL_A1761) return &S[i];
+        if (!fallback && S[i].streaming) fallback = &S[i];
+    }
+    return fallback;
+}
+
+static int pui_set_bridge(const char *field, int32_t value, char *err_buf, size_t err_cap, void *ctx) {
+    (void)ctx;
+    sess_t *s = find_c1000_sess();
+    if (!s || !s->streaming) {
+        if (err_buf && err_cap) copy_str(err_buf, err_cap, "C1000 offline");
+        return -1;
+    }
+    anker_val av;
+    memset(&av, 0, sizeof av);
+    av.is_int = 1;
+    av.i = value;
+    const char *err = NULL, *msg = NULL;
+    if (enqueue(s, field, &av, &err, &msg) != 0) {
+        if (err_buf && err_cap) copy_str(err_buf, err_cap, msg ? msg : (err ? err : "failed"));
+        return -1;
+    }
+    return 0;
+}
+
+static uint32_t samp_u32(const sess_t *s, const char *name, uint32_t def) {
+    double v = 0.0;
+    if (s && samp_get(s, name, &v)) return (v < 0.0) ? 0u : (uint32_t)(v + 0.5);
+    return def;
+}
+
+static int16_t samp_i16(const sess_t *s, const char *name, int16_t def) {
+    double v = 0.0;
+    if (s && samp_get(s, name, &v)) return (int16_t)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
+    return def;
+}
+
+static void sync_c1000_to_pui(anker_pui_t *p) {
+    anker_c1000_state_t *st = &p->st;
+    sess_t *s = find_c1000_sess();
+    if (!s) {
+        st->connected = false;
+        st->streaming = false;
+        copy_str(st->state_label, sizeof st->state_label, "IDLE");
+        return;
+    }
+    st->connected = (s->st == ST_CONN || s->st == ST_DISC || s->st == ST_GAP ||
+                     s->st == ST_NEG || s->st == ST_STREAM);
+    st->streaming = (s->streaming != 0);
+    if (s->streaming) copy_str(st->state_label, sizeof st->state_label, "LIVE");
+    else if (s->pair_waiting) copy_str(st->state_label, sizeof st->state_label, "PAIR");
+    else if (st->connected) copy_str(st->state_label, sizeof st->state_label, "CONN");
+    else copy_str(st->state_label, sizeof st->state_label, "HUNT");
+
+    if (s->serial_number[0]) copy_str(st->serial, sizeof st->serial, s->serial_number);
+    else if (s->serial[0]) copy_str(st->serial, sizeof st->serial, s->serial);
+
+    if (!s->have_sample) return;
+    double dv = 0.0;
+    st->battery_pct        = (uint8_t)samp_u32(s, "battery_pct", st->battery_pct);
+    st->battery_pct_minor  = (uint8_t)samp_u32(s, "battery_pct_minor", st->battery_pct_minor);
+    st->sub_battery_present= samp_u32(s, "sub_battery_present", st->sub_battery_present ? 1u : 0u) != 0u;
+    st->bms_state_major    = (uint8_t)samp_u32(s, "bms_state_major", st->bms_state_major);
+    st->bms_temp_major_c   = samp_i16(s, "bms_temp_major_c", st->bms_temp_major_c);
+    st->bms_temp_minor_c   = samp_i16(s, "bms_temp_minor_c", st->bms_temp_minor_c);
+    if (samp_get(s, "remaining_time_h", &dv) && dv >= 0.0) {
+        st->remaining_tenths_h = (uint16_t)(dv * 10.0 + 0.5);
+    }
+    st->total_input_w      = (uint16_t)samp_u32(s, "total_input_power_w", st->total_input_w);
+    st->total_output_w     = (uint16_t)samp_u32(s, "total_output_power_w", st->total_output_w);
+    st->ac_input_w         = (uint16_t)samp_u32(s, "ac_input_power_w", st->ac_input_w);
+    st->ac_output_w        = (uint16_t)samp_u32(s, "ac_output_power_w", st->ac_output_w);
+    st->solar_input_w      = (uint16_t)samp_u32(s, "solar_input_power_w", st->solar_input_w);
+    st->pd1_w              = (uint16_t)samp_u32(s, "pd1_output_power_w", st->pd1_w);
+    st->pd2_w              = (uint16_t)samp_u32(s, "pd2_output_power_w", st->pd2_w);
+    st->usb1_w             = (uint16_t)samp_u32(s, "usb1_output_power_w", st->usb1_w);
+    st->usb2_w             = (uint16_t)samp_u32(s, "usb2_output_power_w", st->usb2_w);
+    st->usb3_w             = (uint16_t)samp_u32(s, "usb3_output_power_w", st->usb3_w);
+    st->usb4_w             = (uint16_t)samp_u32(s, "usb4_output_power_w", st->usb4_w);
+    st->car1_w             = (uint16_t)samp_u32(s, "car1_output_power_w", st->car1_w);
+    st->pd1_state          = (uint8_t)samp_u32(s, "pd1_work_state", st->pd1_state);
+    st->pd2_state          = (uint8_t)samp_u32(s, "pd2_work_state", st->pd2_state);
+    st->usb1_state         = (uint8_t)samp_u32(s, "usb1_work_state", st->usb1_state);
+    st->usb2_state         = (uint8_t)samp_u32(s, "usb2_work_state", st->usb2_state);
+    st->usb3_state         = (uint8_t)samp_u32(s, "usb3_work_state", st->usb3_state);
+    st->usb4_state         = (uint8_t)samp_u32(s, "usb4_work_state", st->usb4_state);
+    st->car1_state         = (uint8_t)samp_u32(s, "car1_work_state", st->car1_state);
+    st->ac_cable_plugged   = samp_u32(s, "ac_cable_plugged", st->ac_cable_plugged ? 1u : 0u) != 0u;
+    st->charge_source_state= (uint8_t)samp_u32(s, "charge_source_state", st->charge_source_state);
+    st->ac_charge_power_w  = (uint16_t)samp_u32(s, "ac_charge_power_w", st->ac_charge_power_w);
+    st->ultra_fast_charging= samp_u32(s, "ultra_fast_charging", st->ultra_fast_charging ? 1u : 0u) != 0u;
+    st->ac_output_enabled  = samp_u32(s, "ac_output_enabled", st->ac_output_enabled ? 1u : 0u) != 0u;
+    st->ac_frequency_hz    = (uint16_t)samp_u32(s, "ac_frequency_hz", st->ac_frequency_hz);
+    st->ac_countdown_s     = samp_u32(s, "ac_countdown_s", st->ac_countdown_s);
+    st->car_output_enabled = samp_u32(s, "car_output_enabled", st->car_output_enabled ? 1u : 0u) != 0u;
+    st->car_countdown_s    = samp_u32(s, "car_countdown_s", st->car_countdown_s);
+    st->screen_enabled     = samp_u32(s, "screen_enabled", st->screen_enabled ? 1u : 0u) != 0u;
+    st->ambient_light      = (uint8_t)samp_u32(s, "ambient_light", st->ambient_light);
+    st->lcd_brightness     = (uint8_t)samp_u32(s, "lcd_brightness", st->lcd_brightness);
+    st->temp_unit          = (uint8_t)samp_u32(s, "temp_unit", st->temp_unit);
+    st->power_saving_mode  = samp_u32(s, "power_saving_mode", st->power_saving_mode ? 1u : 0u) != 0u;
+    st->device_timeout_min = (uint16_t)samp_u32(s, "device_timeout_min", st->device_timeout_min);
+    st->screen_timeout_s   = (uint16_t)samp_u32(s, "screen_timeout_s", st->screen_timeout_s);
+    st->firmware_ver       = samp_u32(s, "firmware_version", st->firmware_ver);
+    st->sub_pkg_ver        = samp_u32(s, "sub_package_version", st->sub_pkg_ver);
+    st->voltage_type       = (uint8_t)samp_u32(s, "voltage_type", st->voltage_type);
+    st->fault_major        = samp_u32(s, "fault_major", st->fault_major);
+    st->fault_minor        = samp_u32(s, "fault_minor", st->fault_minor);
+    st->device_error_code  = samp_u32(s, "device_error_code", st->device_error_code);
+    uint32_t mpb = samp_u32(s, "memory_port_bits", 0xFFFFFFFFu);
+    if (mpb != 0xFFFFFFFFu) st->output_port_memory = (mpb & 1u) != 0u;
+    for (int i = 0; i < 4; i++) {
+        if (!s->rb[i].used) continue;
+        if (strcmp(s->rb[i].field, "smart_ac_output") == 0) st->smart_ac_output = (s->rb[i].v != 0);
+        else if (strcmp(s->rb[i].field, "car_power_saving") == 0) st->car_power_saving = (s->rb[i].v != 0);
+        else if (strcmp(s->rb[i].field, "output_port_memory") == 0) st->output_port_memory = (s->rb[i].v != 0);
+    }
+}
+
+static void anker_pui_tick(uint32_t now) {
+    if (!s_dyn || !pex_avail(pex_bus_call)) return;
+    anker_pui_t *p = &s_dyn->pui;
+    if (!p->bus_call) anker_pui_init(p, pui_bus_bridge, pui_set_bridge, NULL);
+    if (p->last_push_ms && (now - p->last_push_ms) < 1000u) return;
+    p->last_push_ms = now ? now : 1u;
+
+    sync_c1000_to_pui(p);
+    if (!p->mounted) {
+        char st_rep[128];
+        if (pex_bus_call("pui.status", "{}", st_rep, sizeof st_rep) > 0) {
+            if (anker_pui_mount_all(p) == 0) {
+                pex_log(PEX_LOG_INFO, "anker: mounted C1000 UI into pebble_ui");
+            }
+        }
+        return;
+    }
+    if (p->st.streaming) anker_pui_record_sample(p);
+    (void)anker_pui_push_values(p);
+}
+
+static int op_pui_act(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    if (!s_dyn) return reply_obj(reply, cap, "not_ready", "anker not initialized");
+    anker_pui_t *p = &s_dyn->pui;
+    if (!p->bus_call) anker_pui_init(p, pui_bus_bridge, pui_set_bridge, NULL);
+    sync_c1000_to_pui(p);
+    return anker_pui_handle_act(p, params ? params : "{}", reply, cap);
+}
+
 static int op_pair(void *arg, const char *params, char *reply, size_t cap) {
     char act[24];
     act[0] = 0;
@@ -3551,6 +3730,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("anker.history", op_hist, NULL);
         pex_bus_op("anker.snapshot", op_snapshot, NULL);
         pex_bus_op("anker.pair", op_pair, NULL);
+        pex_bus_op("anker.pui_act", op_pui_act, NULL);
         if (pex_avail(pex_bus_declare_events)) {
             static const pex_ev_desc_t k_evs[] = {
                 { "profile.anker.telemetry",   PEX_EV_MED,   0u },
@@ -3601,11 +3781,13 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         return PEX_OK;
     }
     case PEX_APP_STOP:
+        if (s_dyn) anker_pui_unmount(&s_dyn->pui);
         release_sessions();
         s_manual_scan_until = 0;
         emit_devices_changed();
         return PEX_OK;
     case PEX_DEINIT:
+        if (s_dyn) anker_pui_unmount(&s_dyn->pui);
         unregister_pairing_ui();
         release_sessions();
         free_dyn();

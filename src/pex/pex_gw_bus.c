@@ -16,7 +16,7 @@
 #include "net/esp_c6_spi.h"
 #endif
 
-#define BUS_OPS 32
+#define BUS_OPS 64
 typedef struct { char name[40]; pex_mod_t *mod; pex_op_fn fn; void *arg; } bus_op_t;
 static bus_op_t s_ops[BUS_OPS];
 static pex_mod_t *s_cat_mod[PIPE_PEX_SLOTS];

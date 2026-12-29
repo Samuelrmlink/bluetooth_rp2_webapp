@@ -76,7 +76,7 @@ if(_drv_cflags OR _anker_extra_cflags)
 endif()
 
 pex_add_module(anker
-    SOURCES ${_d}/anker_app.c ${_d}/anker_adv.c ${_d}/anker_wire.c ${_d}/anker_models.c ${_anker_extra_srcs}
+    SOURCES ${_d}/anker_app.c ${_d}/anker_adv.c ${_d}/anker_wire.c ${_d}/anker_models.c ${_d}/anker_pui.c ${_anker_extra_srcs}
     TARGETS ${PEX_DRIVER_TARGETS}
     MODEL reloc
     KIND app

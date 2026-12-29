@@ -1,0 +1,39 @@
+{
+  "name": "btgw-pebble-ui",
+  "author": "BTGW Project",
+  "version": "1.0.0",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "BTGW UI",
+    "uuid": "b760a1e4-5055-4901-8b76-005055497631",
+    "sdkVersion": "3",
+    "manifestVersion": 1,
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "basalt",
+      "chalk",
+      "diorite",
+      "emery",
+      "flint",
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [
+      "PUI_MSG",
+      "PUI_STATE",
+      "PUI_CFG_HOST"
+    ],
+    "resources": {
+      "media": []
+    },
+    "capabilities": [
+      "configurable"
+    ]
+  }
+}

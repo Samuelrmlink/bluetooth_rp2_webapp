@@ -837,6 +837,15 @@ def t_pipe_sub():
                    ["test/host/pipe_sub_test.c", "src/api/pipe_sub.c", "src/api/topic_mask.c"],
                    "btgw_pipe_sub", defs="")
 
+def t_pebble_ui():
+    """PEX Pebble UI Protocol (PUI v1): ble_central_channel framing, root tree, icon/schema cache, graphs & Anker C1000."""
+    return _host_c("pebble_ui",
+                   ["test/host/pebble_ui_test.c",
+                    "pex/modules/pebble_ui/pui_chan.c",
+                    "pex/modules/pebble_ui/pui_core.c",
+                    "pex/modules/drivers/anker_pui.c"],
+                   "btgw_pebble_ui", defs="-Ipex/modules/pebble_ui -Ipex/modules/drivers")
+
 def t_serial_link():
     """Real src/net/serial_link.c: default-deny, USB CDC & UART TX stall, 45 s RX-idle, non-blocking UART ring."""
     d = f"{BUILD_PREFIX}serial_link"
@@ -2190,6 +2199,7 @@ def main():
     step(0, "BLE/Classic discoverable RPC & bt.smp across feature configs", t_bt_discoverable)
     step(0, "BLE peripheral: composable GATT, read modes, policy, 3-layer ADV", t_bt_peripheral)
     step(0, "Pipe Protocol v2: default-deny firewall, service catalog, throttling", t_pipe_sub)
+    step(0, "PEX Pebble UI (PUI v1): channel framing, root tree, cache & graphs", t_pebble_ui)
     step(0, "OTA delta: streaming BTGD decoder, MCUboot envelope, host differ", t_ota_delta)
     step(0, "MCUmgr fs_mgmt: Group 8 mkdir & rename", t_fs_mgmt)
     step(0, "MCUmgr serial framing: CRC-16/XMODEM & multiplexed line classifier", t_smp_serial)

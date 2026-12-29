@@ -1,0 +1,379 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef PUI_HOST_TEST
+/* Minimal Pebble color definitions for host unit tests */
+#define PUI_COLOR_CLEAR      0x00
+#define PUI_COLOR_BLACK      0xC0
+#define PUI_COLOR_WHITE      0xFF
+#define PUI_COLOR_RED        0xF0
+#define PUI_COLOR_GREEN      0xCC
+#define PUI_COLOR_BLUE       0xC3
+#define PUI_COLOR_CYAN       0xCF
+#define PUI_COLOR_YELLOW     0xFC
+#define PUI_COLOR_ORANGE     0xF4
+#define PUI_COLOR_DARK_GRAY  0xD5
+#define PUI_COLOR_LIGHT_GRAY 0xEA
+#define PUI_COLOR_COBALT     0xC7
+#define PUI_COLOR_OXFORD     0xC1
+#define PUI_COLOR_PURPLE     0xE7
+#define PUI_COLOR_MAGENTA    0xF3
+#else
+#include <pebble.h>
+#define PUI_COLOR_CLEAR      0x00
+#define PUI_COLOR_BLACK      0xC0
+#define PUI_COLOR_WHITE      0xFF
+#define PUI_COLOR_RED        0xF0
+#define PUI_COLOR_GREEN      0xCC
+#define PUI_COLOR_BLUE       0xC3
+#define PUI_COLOR_CYAN       0xCF
+#define PUI_COLOR_YELLOW     0xFC
+#define PUI_COLOR_ORANGE     0xF4
+#define PUI_COLOR_DARK_GRAY  0xD5
+#define PUI_COLOR_LIGHT_GRAY 0xEA
+#define PUI_COLOR_COBALT     0xC7
+#define PUI_COLOR_OXFORD     0xC1
+#define PUI_COLOR_PURPLE     0xE7
+#define PUI_COLOR_MAGENTA    0xF3
+#endif
+
+/* ---- Protocol Limits (sized for Pebble 64 KB RAM safety) ---- */
+#define PUI_MAX_MENU_ROWS       16
+#define PUI_MAX_CANVAS_ELEMS    12
+#define PUI_MAX_HOME_WIDGETS    6
+#define PUI_MAX_CATALOG_WIDGETS 16
+#define PUI_MAX_NAV_DEPTH       4
+
+#define PUI_GRAPH_MAX_SERIES    5
+#define PUI_GRAPH_MAX_PTS       128
+#define PUI_GRAPH_MAX_BANDS     4
+#define PUI_GRAPH_MAX_YLINES    8
+
+#define PUI_ICON_W              24
+#define PUI_ICON_H              24
+#define PUI_ICON_BYTES          72   /* 24 * 24 / 8 */
+
+/* ---- Graph Series Style Codes (`st` 1..7, canonical PUI v1 spec) ---- */
+typedef enum {
+  PUI_GST_NONE       = 0, /* defaults to solid_1 */
+  PUI_GST_SOLID_1    = 1, /* 1px solid line */
+  PUI_GST_SOLID_2    = 2, /* 2px solid line */
+  PUI_GST_DASHED     = 3, /* custom dashed line (uses dash byte) */
+  PUI_GST_DOTTED     = 4, /* 1px on / 2px gap dotted line */
+  PUI_GST_DOTS       = 5, /* scatter dots (3x3 markers) */
+  PUI_GST_SOLID_DOTS = 6, /* 1px line with 3x3 markers */
+  PUI_GST_BARS       = 7, /* WarnWeather vertical base histogram bars */
+  PUI_GST_STEP       = 8, /* optional step curve */
+} pui_graph_style_t;
+
+/* ---- Graph Fill Pattern Codes (`fill` 0..5) ---- */
+typedef enum {
+  PUI_GFILL_NONE       = 0,
+  PUI_GFILL_CHECKER_50 = 1, /* (x + y) & 1 */
+  PUI_GFILL_CHECKER_25 = 2, /* (x & 1) == 0 && (y & 1) == 0 */
+  PUI_GFILL_HATCH_DIAG = 3, /* ((x + y) & 3) == 0 */
+  PUI_GFILL_HATCH_VERT = 4, /* (x & 1) == 0 */
+  PUI_GFILL_SOLID      = 5, /* solid (falls back to checker_50 on 1-bit B&W) */
+} pui_graph_fill_t;
+
+/* Pack/unpack custom 1-byte dash: high nibble = on_px (1..15), low nibble = gap_px (0..15) */
+static inline uint8_t pui_dash_pack(uint8_t on_px, uint8_t gap_px) {
+  if (on_px > 15) on_px = 15;
+  if (gap_px > 15) gap_px = 15;
+  return (uint8_t)((on_px << 4) | gap_px);
+}
+static inline uint8_t pui_dash_on(uint8_t dash) {
+  uint8_t v = (uint8_t)(dash >> 4);
+  return v ? v : 1;
+}
+static inline uint8_t pui_dash_gap(uint8_t dash) {
+  return (uint8_t)(dash & 0x0F);
+}
+
+/* ---- Graph Structures (ForecasWatch2 & WarnWeather superset) ---- */
+typedef struct {
+  uint16_t x;     /* 0..1000 normalized */
+  uint16_t y;     /* 0..1000 normalized */
+  uint16_t w;     /* 0..1000 normalized */
+  uint16_t h;     /* 0..1000 normalized */
+  uint8_t  h_pct; /* 0..100 percent of screen height (if !use_rect) */
+  bool     use_rect;
+} pui_graph_box_t;
+
+typedef struct {
+  uint16_t x0;    /* 0..1000 */
+  uint16_t x1;    /* 0..1000 */
+  uint8_t  fill;  /* pui_graph_fill_t */
+  uint8_t  color; /* GColor8 argb */
+} pui_graph_band_t;
+
+typedef struct {
+  uint8_t style;      /* pui_graph_style_t 0..8 */
+  uint8_t dash;       /* (on<<4)|gap */
+  uint8_t fill;       /* pui_graph_fill_t 0..5 */
+  uint8_t color;      /* GColor8 argb */
+  uint8_t fill_color; /* GColor8 argb (0 => same as color) */
+  uint8_t count;      /* 0..PUI_GRAPH_MAX_PTS */
+  char    name[10];   /* optional short channel label (e.g. "VBUS") */
+  uint8_t pts[PUI_GRAPH_MAX_PTS]; /* quantized 0..255 (0=bottom, 255=top) */
+} pui_graph_series_t;
+
+typedef struct {
+  uint8_t y_norm;      /* 0..255 (0=bottom, 255=top) */
+  bool    has_val;     /* if true, y_norm computed from val in [y_min..y_max] */
+  int32_t val;
+  uint8_t color;       /* GColor8 argb */
+  uint8_t dash;        /* (on<<4)|gap, 0 => solid */
+  bool    align_right; /* edge label alignment */
+  char    label[14];
+} pui_graph_yline_t;
+
+typedef struct {
+  pui_graph_box_t    box;
+  uint8_t            bg_color;
+  uint8_t            border_color;
+  uint8_t            grid_color;
+  uint8_t            grid_dash;
+  uint8_t            grid_nx;
+  uint8_t            grid_ny;
+  int32_t            y_min;
+  int32_t            y_max;
+  char               y_min_lbl[10];
+  char               y_max_lbl[10];
+  char               xl[14];
+  char               xr[14];
+  uint8_t            band_count;
+  pui_graph_band_t   bands[PUI_GRAPH_MAX_BANDS];
+  uint8_t            series_count;
+  pui_graph_series_t series[PUI_GRAPH_MAX_SERIES];
+  uint8_t            yline_count;
+  pui_graph_yline_t  ylines[PUI_GRAPH_MAX_YLINES];
+  /* Interactive Zoom / Pan / Channel Mask state (generic across all graphs) */
+  bool               nav_enabled;
+  uint8_t            nav_mode;    /* 0 = ZOOM, 1 = PAN */
+  uint8_t            view_count;  /* visible samples (8..PUI_GRAPH_MAX_PTS; 0 = all) */
+  uint16_t           pan_offset;  /* samples scrolled back from buffer right edge */
+  uint16_t           buf_end_age; /* samples behind LIVE of buffer's rightmost point */
+  uint16_t           total_hist;  /* total server history samples available (0 = local only) */
+  uint8_t            stride;      /* decimation stride (1, 2, 4, 8; 0 treated as 1) */
+  uint8_t            series_mask; /* bit i = series[i] visible (default 0x1F) */
+  uint32_t           sample_ms;   /* ms per raw sample for time labels (0 = sample count) */
+  char               opt_path[32];/* screen path opened on 1s Long-Select */
+} pui_graph_t;
+
+/* ---- Menu Screen ---- */
+#define PUI_ROW_FLAG_ACT      (1u << 0) /* invoke pui.act instead of pui.open */
+#define PUI_ROW_FLAG_DISABLED (1u << 1)
+#define PUI_ROW_FLAG_TOGGLE   (1u << 2)
+
+typedef struct {
+  char     id[20];
+  char     title[28];
+  char     sub[32];
+  char     badge[10];
+  char     target[32];
+  uint8_t  icon_id;     /* 1..24 built-in, 0=none */
+  uint32_t icon_hash;   /* custom 24x24 1-bit icon hash, 0=none */
+  uint8_t  icon_color;  /* GColor8 argb */
+  uint8_t  badge_color; /* GColor8 argb */
+  uint8_t  flags;
+} pui_menu_row_t;
+
+typedef struct {
+  char           title[28];
+  uint8_t        row_count;
+  pui_menu_row_t rows[PUI_MAX_MENU_ROWS];
+} pui_menu_t;
+
+/* ---- Canvas Screen ---- */
+typedef enum {
+  PUI_EL_NONE    = 0,
+  PUI_EL_HEADER  = 1,
+  PUI_EL_TEXT    = 2,
+  PUI_EL_BAR     = 3, /* rounded fill bar or radial ring (style=1) */
+  PUI_EL_CARD    = 4, /* 1-up or 2-up stat card (col=1 left, col=2 right) */
+  PUI_EL_GRAPH   = 5, /* ForecasWatch2 / WarnWeather graph */
+  PUI_EL_KV      = 6, /* key-value row */
+  PUI_EL_DIVIDER = 7,
+  PUI_EL_FOOTER  = 8,
+  PUI_EL_ALERT   = 9, /* conditional alert banner */
+} pui_elem_type_t;
+
+#define PUI_EL_FLAG_HIDDEN (1u << 0)
+
+typedef struct {
+  uint8_t  type;       /* pui_elem_type_t */
+  char     id[16];
+  char     t[36];      /* title / text / key */
+  char     v[20];      /* primary value / badge */
+  char     s[28];      /* subtitle */
+  char     to[28];     /* optional click target */
+  int32_t  num;        /* 0..100 for bar/radial */
+  uint8_t  color;      /* GColor8 argb */
+  uint8_t  bg_color;   /* GColor8 argb */
+  uint8_t  style;      /* bar: 0=rect, 1=radial */
+  uint8_t  font;       /* 0=14, 1=14b, 2=18, 3=18b, 4=24b, 5=28b, 6=32/38num */
+  uint8_t  align;      /* 0=left, 1=center, 2=right */
+  uint8_t  col;        /* card: 0=full, 1=left half, 2=right half */
+  uint8_t  lo;         /* bar low threshold % */
+  uint8_t  hi;         /* bar high threshold % */
+  uint8_t  flags;
+  uint8_t  icon_id;
+  uint32_t icon_hash;
+} pui_elem_t;
+
+typedef struct {
+  uint8_t     bg_color;
+  uint8_t     elem_count;
+  pui_elem_t  elems[PUI_MAX_CANVAS_ELEMS];
+  bool        has_graph;
+  pui_graph_t graph;
+  char        on_select[32];
+  char        on_up[32];
+  char        on_down[32];
+  char        on_long_select[32];
+} pui_canvas_t;
+
+typedef enum {
+  PUI_KIND_NONE   = 0,
+  PUI_KIND_MENU   = 1,
+  PUI_KIND_CANVAS = 2,
+} pui_screen_kind_t;
+
+typedef struct {
+  uint8_t  kind;
+  char     path[36];
+  uint32_t hash;
+  union {
+    pui_menu_t   menu;
+    pui_canvas_t canvas;
+  } u;
+} pui_screen_t;
+
+/* ---- Home Deck (Relocatable Pinned Widgets) ---- */
+typedef struct {
+  char     id[20];
+  char     path[32];
+  char     title[24];
+  char     val[20];
+  char     sub[28];
+  uint8_t  icon_id;
+  uint32_t icon_hash;
+  uint8_t  color;
+  int8_t   bar_pct; /* -1 = none, 0..100 = bar */
+} pui_widget_t;
+
+typedef struct {
+  char         title[24];
+  uint32_t     hash;
+  uint8_t      count;
+  pui_widget_t widgets[PUI_MAX_HOME_WIDGETS];
+  int8_t       mini_graph_idx; /* index in widgets[] that has a live mini_graph, or -1 */
+  pui_graph_t  mini_graph;
+} pui_home_t;
+
+typedef struct {
+  uint8_t      count;
+  pui_widget_t items[PUI_MAX_CATALOG_WIDGETS];
+} pui_widget_catalog_t;
+
+/* ---- Modals & Toast ---- */
+typedef enum {
+  PUI_MODAL_NONE    = 0,
+  PUI_MODAL_ADJUST  = 1,
+  PUI_MODAL_CONFIRM = 2,
+} pui_modal_kind_t;
+
+typedef enum {
+  PUI_ADJ_LINEAR  = 0,
+  PUI_ADJ_PRESETS = 1,
+  PUI_ADJ_TIMER   = 2,
+} pui_adj_mode_t;
+
+typedef enum {
+  PUI_FMT_NUM     = 0,
+  PUI_FMT_DUR_S   = 1,
+  PUI_FMT_DUR_MIN = 2,
+} pui_adj_fmt_t;
+
+typedef struct {
+  uint8_t kind;
+  uint8_t mode;    /* pui_adj_mode_t */
+  uint8_t fmt;     /* pui_adj_fmt_t */
+  char    id[24];
+  char    path[32];
+  char    title[28];
+  char    body[88];
+  char    hint[32];
+  char    unit[10];
+  int32_t min_val;
+  int32_t max_val;
+  int32_t step;
+  int32_t cur_val;
+  int32_t presets[12];
+  uint8_t preset_count;
+  bool    danger;
+} pui_modal_t;
+
+typedef struct {
+  char     text[48];
+  uint8_t  color;
+  uint16_t duration_ms;
+} pui_toast_t;
+
+/* ---- Patch Change Flags ---- */
+#define PUI_PATCH_SCREEN (1u << 0)
+#define PUI_PATCH_HOME   (1u << 1)
+#define PUI_PATCH_GRAPH  (1u << 2)
+
+/* ---- Zero-Malloc JSON Value View ---- */
+typedef enum {
+  PUI_J_NONE = 0,
+  PUI_J_OBJ  = 1,
+  PUI_J_ARR  = 2,
+  PUI_J_STR  = 3,
+  PUI_J_NUM  = 4,
+  PUI_J_BOOL = 5,
+  PUI_J_NULL = 6,
+} pui_jtype_t;
+
+typedef struct {
+  const char *p;
+  size_t      len;
+  uint8_t     type;
+} pui_jval_t;
+
+/* ---- Hashing & Base64 ---- */
+uint32_t pui_fnv1a(const void *data, size_t len);
+uint32_t pui_fnv1a_str(const char *s);
+int      pui_base64_decode(const char *src, size_t src_len, uint8_t *dst, size_t dst_cap);
+uint8_t  pui_parse_color(const char *s, size_t len);
+
+/* ---- Streaming JSON Helpers ---- */
+bool    pui_json_get(const char *obj, size_t obj_len, const char *key, pui_jval_t *out);
+bool    pui_json_get_str(const char *obj, size_t obj_len, const char *key, char *dst, size_t cap);
+bool    pui_json_get_int(const char *obj, size_t obj_len, const char *key, int32_t *out);
+bool    pui_json_get_uint(const char *obj, size_t obj_len, const char *key, uint32_t *out);
+bool    pui_json_get_bool(const char *obj, size_t obj_len, const char *key, bool *out);
+bool    pui_json_get_color(const char *obj, size_t obj_len, const char *key, uint8_t *out);
+uint8_t pui_json_get_dash(const char *obj, size_t obj_len, const char *key, uint8_t def_dash);
+bool    pui_json_arr_next(const char *arr, size_t arr_len, size_t *cursor, pui_jval_t *out);
+bool    pui_json_val_str(const pui_jval_t *v, char *dst, size_t cap);
+bool    pui_json_val_int(const pui_jval_t *v, int32_t *out);
+bool    pui_json_val_uint(const pui_jval_t *v, uint32_t *out);
+
+/* ---- PUI v1 High-Level Parsers ---- */
+bool    pui_parse_graph(const char *json, size_t len, pui_graph_t *out);
+bool    pui_parse_screen(const char *json, size_t len, pui_screen_t *out);
+bool    pui_parse_home(const char *json, size_t len, pui_home_t *out);
+bool    pui_parse_widget_catalog(const char *json, size_t len, pui_widget_catalog_t *out);
+bool    pui_parse_modal(const char *json, size_t len, pui_modal_t *out);
+bool    pui_parse_toast(const char *json, size_t len, pui_toast_t *out);
+uint8_t pui_apply_patch(const char *json, size_t len, pui_screen_t *scr, pui_home_t *home);
+uint8_t pui_apply_values(const char *v_json, size_t v_len, pui_screen_t *scr, pui_home_t *home);
+
+/* Quantize a raw value in [y_min..y_max] to 0..255 (0=bottom, 255=top) */
+uint8_t pui_graph_quantize_y(int32_t val, int32_t y_min, int32_t y_max);

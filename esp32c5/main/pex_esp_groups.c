@@ -97,7 +97,7 @@ int pex_sys_secret(const char *name, const char *key, char *out, size_t cap) {
 
 /* ---- bus (v1.2) ----------------------------------------------------------- */
 
-#define BUS_OPS     32
+#define BUS_OPS     64
 #define BUS_STREAMS 8
 
 typedef struct {
