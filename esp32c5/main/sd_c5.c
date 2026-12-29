@@ -36,24 +36,28 @@ static char          s_state[16] = "none";
 static char          s_error[64];
 
 static struct {
-    int      state;
-    char     phase[24];
-    uint32_t done;
-    uint32_t total;
-    int      fs;
-    uint32_t cluster;
-    char     error[64];
+    int        state;
+    char       phase[24];
+    uint32_t   done;
+    uint32_t   total;
+    int        fs;
+    uint32_t   cluster;
+    char       error[64];
+    pipe_ref_t origin;
+    long       rid;
 } s_fmt;
 
 static struct {
-    int      state;
-    uint32_t mb;
-    uint32_t chunk;
-    uint32_t done_kb;
-    uint32_t write_kbps;
-    uint32_t read_kbps;
-    uint32_t busy_max_us;
-    char     error[48];
+    int        state;
+    uint32_t   mb;
+    uint32_t   chunk;
+    uint32_t   done_kb;
+    uint32_t   write_kbps;
+    uint32_t   read_kbps;
+    uint32_t   busy_max_us;
+    char       error[48];
+    pipe_ref_t origin;
+    long       rid;
 } s_bench;
 
 static bool seg_valid(const char *rel) {
@@ -119,7 +123,11 @@ static void emit_fmt_progress(void) {
              "\"done\":%lu,\"total\":%lu,\"error\":\"%s\"}",
              sd_fmt_state_name(s_fmt.state), s_fmt.phase,
              (unsigned long)s_fmt.done, (unsigned long)s_fmt.total, err_esc);
-    http_api_emit("sd.progress", ev);
+    if (pipe_ref_valid(s_fmt.origin)) {
+        (void)http_api_emit_to(s_fmt.origin, s_fmt.rid, "sd.progress", ev);
+    } else {
+        http_api_emit("sd.progress", ev);
+    }
 }
 
 static void emit_bench_progress(void) {
@@ -131,7 +139,11 @@ static void emit_bench_progress(void) {
              sd_fmt_state_name(s_bench.state), (unsigned long)s_bench.mb,
              (unsigned long)s_bench.done_kb, (unsigned long)s_bench.write_kbps,
              (unsigned long)s_bench.read_kbps, err_esc);
-    http_api_emit("sd.progress", ev);
+    if (pipe_ref_valid(s_bench.origin)) {
+        (void)http_api_emit_to(s_bench.origin, s_bench.rid, "sd.progress", ev);
+    } else {
+        http_api_emit("sd.progress", ev);
+    }
 }
 
 bool sd_c5_init(void) {
@@ -365,6 +377,8 @@ bool sd_c5_format_start(const char *fs, uint32_t cluster, char *err, size_t err_
     s_fmt.fs = fid;
     s_fmt.cluster = cluster;
     s_fmt.total = sd_fmt_est_sectors(fid, cluster, card_bytes);
+    s_fmt.origin = http_api_current_pipe();
+    s_fmt.rid = http_api_current_rpc_id();
 
     if (xTaskCreate(sd_format_task, "sd_fmt", 4096, NULL, 3, NULL) != pdPASS) {
         s_fmt.state = SD_OP_STATE_ERROR;
@@ -475,6 +489,8 @@ bool sd_c5_bench_start(uint32_t mb, char *err, size_t err_cap) {
     s_bench.state = SD_OP_STATE_RUNNING;
     s_bench.mb = mb;
     s_bench.chunk = 4096u;
+    s_bench.origin = http_api_current_pipe();
+    s_bench.rid = http_api_current_rpc_id();
     if (xTaskCreate(sd_bench_task, "sd_bench", 4096, NULL, 3, NULL) != pdPASS) {
         s_bench.state = SD_OP_STATE_ERROR;
         snprintf(s_bench.error, sizeof s_bench.error, "task alloc failed");

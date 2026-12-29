@@ -18,6 +18,7 @@
 
 PEX_WEAK_IMPORT(pex_pio_load);
 PEX_WEAK_IMPORT(pex_gpio_claim);
+PEX_WEAK_IMPORT(pex_bus_declare_events);
 
 #define RL78_DEFAULT_TOOL0_PIN 20u
 #define RL78_DEFAULT_RESET_PIN 21
@@ -1019,6 +1020,13 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
             if (rc < 0) {
                 pex_bus_op_remove("rl78.ctl");
                 return rc;
+            }
+            if (pex_avail(pex_bus_declare_events)) {
+                static const pex_ev_desc_t k_evs[] = {
+                    { "rl78.progress", PEX_EV_HIGH, 0u },
+                    { "rl78.done",     PEX_EV_RPC,  0u },
+                };
+                (void)pex_bus_declare_events(k_evs, 2u);
             }
             s_app.ops_registered = 1;
         }

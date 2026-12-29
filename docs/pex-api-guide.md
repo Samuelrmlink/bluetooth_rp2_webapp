@@ -429,9 +429,9 @@ typedef struct {
 | `void pex_jw_hex(pex_jw_t *w, const char *key, const void *data, size_t n)` | bytes as a hex string |
 | `int pex_jw_finish(pex_jw_t *w)` | length, or PEX_ENOMEM if it did not fit |
 
-### Group 9: `bus` (v1.2)
+### Group 9: `bus` (v1.3)
 
-serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload. 1.1: call sibling bus ops and launch/stop/inspect installed PEX modules. 1.2: raw binary HTTP streaming endpoints (POST /api/pex/stream/<name>) with TCP backpressure.
+Serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload. 1.1: call sibling bus ops and launch/stop/inspect installed PEX modules. 1.2: raw binary HTTP streaming endpoints (`POST /api/pex/stream/<name>`) with TCP backpressure. 1.3: Pipe Protocol v2 service discovery (`pex_bus_declare_events`), producer short-circuiting (`pex_bus_has_subs`), and Class 2 originating-pipe async replies (`pex_bus_caller`, `pex_bus_caller_id`, `pex_bus_emit_to`). See **[docs/PIPE_PROTOCOL.md](PIPE_PROTOCOL.md)** for full subscription firewall usage and worked C examples.
 
 <details>
 <summary>Types &amp; Constants</summary>
@@ -459,7 +459,7 @@ typedef struct {
 |---|---|
 | `int pex_bus_op(const char *name, pex_op_fn fn, void *arg)` | register op "ns.name"; built-in and Lua op names are refused |
 | `int pex_bus_op_remove(const char *name)` |  |
-| `int pex_bus_emit(const char *topic, const char *json)` | broadcast {"evt":topic,"data":json} to every WebSocket client |
+| `int pex_bus_emit(const char *topic, const char *json)` | emit Class 3 event `{"evt":topic,"data":json}` to pipes subscribed to this module & topic (see [PIPE_PROTOCOL.md](PIPE_PROTOCOL.md)) |
 | `int pex_bus_call(const char *op, const char *params_json, char *reply, size_t cap)` | invoke a sibling module's registered bus op synchronously; returns reply length >= 0 or negative PEX_E* *(v1.1+)* |
 | `int pex_bus_mod_launch(const char *name, const char *cfg_json)` | load (if needed) and start an installed PEX module by name; PEX_OK if started or already running *(v1.1+)* |
 | `int pex_bus_mod_stop(const char *name, int unload)` | stop (and optionally unload) a sibling PEX module by name; refuses self *(v1.1+)* |
@@ -467,6 +467,11 @@ typedef struct {
 | `int pex_bus_mod_installed(char *json_out, size_t cap)` | write installed XIP PEX partition JSON into json_out; returns length or negative PEX_E* *(v1.1+)* |
 | `int pex_bus_stream_reg(const char *name, const pex_stream_ops_t *ops, void *arg)` | register raw binary HTTP stream handler at POST /api/pex/stream/<name> *(v1.2+)* |
 | `int pex_bus_stream_unreg(const char *name)` | unregister binary HTTP stream handler *(v1.2+)* |
+| `int pex_bus_declare_events(const pex_ev_desc_t *evs, uint32_t count)` | register this module's event topics & rate classes (`PEX_EV_STATE`/`MED`/`HIGH`/`BURST`) in `sys.services` *(v1.3+)* |
+| `uint64_t pex_bus_caller(void)` | capture opaque handle of the pipe invoking the current RPC (`0` outside RPC dispatch) *(v1.3+)* |
+| `int32_t pex_bus_caller_id(void)` | capture numeric `"id"` of the RPC currently executing *(v1.3+)* |
+| `int pex_bus_emit_to(uint64_t caller, int32_t rid, const char *topic, const char *json)` | emit Class 2 async completion `{"evt":topic,"rid":rid,"data":json}` strictly to `caller` (dropped if closed/recycled) *(v1.3+)* |
+| `int pex_bus_has_subs(const char *topic)` | return `1` if any active pipe allows `(self, topic)` (`NULL` = any event of self), `0` otherwise — skip JSON serialization when `0` *(v1.3+)* |
 
 ### Group 10: `fs` (v1.0)
 

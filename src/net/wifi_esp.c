@@ -118,6 +118,8 @@ static int          s_rssi;
 
 static scan_ap_t    s_scan[SCAN_MAX];
 static int          s_scan_n;
+static pipe_ref_t   s_scan_origin;
+static long         s_scan_rid;
 static bool         s_scanning;
 static bool         s_scan_done;
 
@@ -382,7 +384,11 @@ static void parse_scan_done(const char *json) {
     s_last_scan_end = now_ms();
     char ev[64];
     snprintf(ev, sizeof ev, "{\"count\":%d}", s_scan_n);
-    api_emit("wifi.scan_done", ev);
+    if (pipe_ref_valid(s_scan_origin)) {
+        (void)api_emit_to(s_scan_origin, s_scan_rid, "wifi.scan_done", ev);
+    } else {
+        api_emit("wifi.scan_done", ev);
+    }
 }
 
 static void on_sta_lost(const char *why) {
@@ -871,6 +877,8 @@ bool wifi_mode_built(const char *m) {
 }
 
 bool wifi_scan_start(void) {
+    s_scan_origin = api_current_pipe();
+    s_scan_rid    = api_current_rpc_id();
     if (!s_driver_up || !esp_c6_spi_ready() || s_scanning || wifi_is_off()) { return false; }
     s_pending_scan = true;
     return true;

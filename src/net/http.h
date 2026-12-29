@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "autoconf.h"
+#include "api/pipe_sub.h"
 
 #if CONFIG_NET_HTTP_SERVER
 
@@ -16,12 +17,18 @@ void http_server_start(void);
  * closed and the slot was reused. */
 void http_send_line(void *ctx, const char *line);
 
-/* Fan-out to every connected WebSocket client. Events go out this way. */
-void http_broadcast_line(const char *line);
-
-/* Fan-out to every connected WebSocket client whose sub_mask includes topic_bit. */
+/* Fan-out to every connected WebSocket client whose pipe_sub allows the event. */
 void http_broadcast_line_masked(uint16_t topic_bit, const char *line);
 int http_broadcast_line_masked_drops(uint16_t topic_bit, const char *line);
+int http_broadcast_core_drops(uint16_t core_bit, pipe_rate_t rate, uint32_t now_ms, const char *line);
+int http_broadcast_pex_drops(int mod_slot, int ev_id, pipe_rate_t rate, uint32_t now_ms, const char *line);
+bool http_any_wants_pex(int mod_slot, int ev_id);
+void http_rebind_all_subs(void);
+
+/* Originating-pipe identity & targeted Class 2 delivery. */
+pipe_ref_t http_conn_pipe_ref(void *ctx);
+bool http_send_to_pipe(pipe_ref_t ref, const char *line);
+pipe_sub_t *http_conn_pipe_sub(void *ctx);
 
 /* Fan-out to connected WebSocket clients selected by a per-client filter callback. */
 typedef bool (*http_ws_filter_fn)(void *conn, uint32_t epoch, uint16_t conn_sub_mask, void *user);
@@ -73,7 +80,6 @@ static inline void http_send_line(void *ctx, const char *line) {
     (void)ctx;
     (void)line;
 }
-static inline void http_broadcast_line(const char *line) { (void)line; }
 static inline void http_broadcast_line_masked(uint16_t topic_bit, const char *line) {
     (void)topic_bit;
     (void)line;
@@ -82,6 +88,32 @@ static inline int http_broadcast_line_masked_drops(uint16_t topic_bit, const cha
     (void)topic_bit;
     (void)line;
     return 0;
+}
+static inline int http_broadcast_core_drops(uint16_t core_bit, pipe_rate_t rate, uint32_t now_ms, const char *line) {
+    (void)core_bit; (void)rate; (void)now_ms; (void)line;
+    return 0;
+}
+static inline int http_broadcast_pex_drops(int mod_slot, int ev_id, pipe_rate_t rate, uint32_t now_ms, const char *line) {
+    (void)mod_slot; (void)ev_id; (void)rate; (void)now_ms; (void)line;
+    return 0;
+}
+static inline bool http_any_wants_pex(int mod_slot, int ev_id) {
+    (void)mod_slot; (void)ev_id;
+    return false;
+}
+static inline void http_rebind_all_subs(void) {}
+static inline pipe_ref_t http_conn_pipe_ref(void *ctx) {
+    (void)ctx;
+    pipe_ref_t r = {0, 0, 0, 0};
+    return r;
+}
+static inline bool http_send_to_pipe(pipe_ref_t ref, const char *line) {
+    (void)ref; (void)line;
+    return false;
+}
+static inline pipe_sub_t *http_conn_pipe_sub(void *ctx) {
+    (void)ctx;
+    return NULL;
 }
 typedef bool (*http_ws_filter_fn)(void *conn, uint32_t epoch, uint16_t conn_sub_mask, void *user);
 static inline void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *user) {

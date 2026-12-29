@@ -10,11 +10,13 @@ static const char *const k_names[TOPIC_COUNT] = {
     [TOPIC_IDX_SECURITY] = "security",
     [TOPIC_IDX_PROFILE]  = "profile",
     [TOPIC_IDX_FS]       = "fs",
-    [TOPIC_IDX_PEX]      = "pex",
+    [TOPIC_IDX_PEX]      = "pex_meta",
     [TOPIC_IDX_MDNS]     = "mdns",
     [TOPIC_IDX_NET]      = "net",
     [TOPIC_IDX_LOG]      = "log",
     [TOPIC_IDX_SCRIPT]   = "script",
+    [TOPIC_IDX_CLASSIC]  = "classic",
+    [TOPIC_IDX_GATT_RAW] = "gatt_raw",
 };
 
 static bool prefix_eq(const char *s, size_t len, const char *p) {
@@ -35,7 +37,7 @@ uint16_t topic_mask_bit_n(const char *topic, size_t len) {
         break;
     case 'c':
         if (prefix_eq(topic, len, "char"))     return TOPIC_BIT_GATT;
-        if (prefix_eq(topic, len, "classic"))  return TOPIC_BIT_SYS;
+        if (prefix_eq(topic, len, "classic"))  return TOPIC_BIT_CLASSIC;
         if (prefix_eq(topic, len, "crashlog")) return TOPIC_BIT_SYS;
         if (prefix_eq(topic, len, "console"))  return TOPIC_BIT_LOG;
         break;
@@ -50,7 +52,8 @@ uint16_t topic_mask_bit_n(const char *topic, size_t len) {
         if (prefix_eq(topic, len, "fs")) return TOPIC_BIT_FS;
         break;
     case 'g':
-        if (prefix_eq(topic, len, "gatt")) return TOPIC_BIT_GATT;
+        if (prefix_eq(topic, len, "gatt_raw")) return TOPIC_BIT_GATT_RAW;
+        if (prefix_eq(topic, len, "gatt"))     return TOPIC_BIT_GATT;
         break;
     case 'l':
         if (prefix_eq(topic, len, "log"))    return TOPIC_BIT_LOG;
@@ -70,10 +73,11 @@ uint16_t topic_mask_bit_n(const char *topic, size_t len) {
         if (prefix_eq(topic, len, "ota")) return TOPIC_BIT_SYS;
         break;
     case 'p':
-        if (prefix_eq(topic, len, "profile")) return TOPIC_BIT_PROFILE;
-        if (prefix_eq(topic, len, "pex"))     return TOPIC_BIT_PEX;
-        if (prefix_eq(topic, len, "peer"))    return TOPIC_BIT_MDNS;
-        if (prefix_eq(topic, len, "pair"))    return TOPIC_BIT_SECURITY;
+        if (prefix_eq(topic, len, "profile"))  return TOPIC_BIT_PROFILE;
+        if (prefix_eq(topic, len, "pex_meta")) return TOPIC_BIT_PEX;
+        if (prefix_eq(topic, len, "pex"))      return TOPIC_BIT_PEX;
+        if (prefix_eq(topic, len, "peer"))     return TOPIC_BIT_MDNS;
+        if (prefix_eq(topic, len, "pair"))     return TOPIC_BIT_SECURITY;
         break;
     case 's':
         if (prefix_eq(topic, len, "sys"))    return TOPIC_BIT_SYS;
@@ -98,8 +102,9 @@ uint16_t topic_mask_bit_n(const char *topic, size_t len) {
     default:
         break;
     }
-    /* Custom PEX module topics default to TOPIC_BIT_PEX. */
-    return TOPIC_BIT_PEX;
+    /* Custom PEX module topics are NOT lumped into TOPIC_BIT_PEX under v2;
+     * they must pass per-module firewall checks via pipe_sub. */
+    return 0;
 }
 
 uint16_t topic_mask_bit(const char *topic) {
@@ -111,12 +116,13 @@ uint16_t topic_mask_name(const char *name, size_t len) {
     if (len == 3 && memcmp(name, "all", 3) == 0) return TOPIC_MASK_ALL;
     if (len == 1 && name[0] == '*') return TOPIC_MASK_ALL;
     if (len == 4 && memcmp(name, "none", 4) == 0) return 0;
+    if (len == 3 && memcmp(name, "pex", 3) == 0) return TOPIC_BIT_PEX;
     for (unsigned i = 0; i < TOPIC_COUNT; i++) {
         size_t nlen = strlen(k_names[i]);
         if (len == nlen && memcmp(name, k_names[i], nlen) == 0)
             return (uint16_t)(1u << i);
     }
-    /* Accept full topic strings or prefixes like "profile.anker.*" / "scan.device". */
+    /* Accept full core topic strings or prefixes like "scan.device" / "wifi.*". */
     while (len > 0 && (name[len - 1] == '*' || name[len - 1] == '.')) len--;
     if (len == 0) return TOPIC_MASK_ALL;
     return topic_mask_bit_n(name, len);
@@ -126,9 +132,23 @@ const char *topic_mask_idx_name(unsigned idx) {
     return (idx < TOPIC_COUNT) ? k_names[idx] : NULL;
 }
 
+bool topic_mask_idx_is_high_rate(unsigned idx) {
+    switch (idx) {
+    case TOPIC_IDX_TEL:
+    case TOPIC_IDX_SCAN:
+    case TOPIC_IDX_GATT:
+    case TOPIC_IDX_PROFILE:
+    case TOPIC_IDX_LOG:
+    case TOPIC_IDX_CLASSIC:
+    case TOPIC_IDX_GATT_RAW:
+        return true;
+    default:
+        return false;
+    }
+}
+
 uint16_t topic_mask_from_json(const char *json, size_t len) {
     if (!json || len < 10) return 0;
-    /* Search for `"evt"` near the start of the frame (first 128 bytes is plenty). */
     size_t scan = len < 160 ? len : 160;
     for (size_t i = 0; i + 7 < scan; i++) {
         if (json[i] == '"' && memcmp(json + i, "\"evt\"", 5) == 0) {
@@ -173,7 +193,7 @@ size_t topic_mask_format_json(uint16_t mask, char *buf, size_t cap) {
         if (!(mask & (1u << i))) continue;
         const char *name = k_names[i];
         size_t nlen = strlen(name);
-        size_t need = (first ? 0 : 1) + nlen + 2 + 2; /* [,]"name"]\0 */
+        size_t need = (first ? 0 : 1) + nlen + 2 + 2;
         if (pos + need > cap) break;
         if (!first) buf[pos++] = ',';
         buf[pos++] = '"';

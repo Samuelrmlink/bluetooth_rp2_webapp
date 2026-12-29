@@ -147,8 +147,8 @@ typedef struct {
     uint32_t dropped;
     /* Bumped on every reset so a reused slot is not a peer-forward reply target. */
     uint32_t epoch;
-    /* Per-client event topic subscription bitmask (TOPIC_BIT_*). */
-    uint16_t sub_mask;
+    /* Per-client Pipe Protocol v2 egress firewall (default 0x0000). */
+    pipe_sub_t sub;
 #if CONFIG_SD
     /* an /api/sd transfer this connection is waiting on (sd_service) */
     bool sd_on;
@@ -1428,17 +1428,88 @@ void http_send_line(void *ctx, const char *line) {
     }
 }
 
-int http_broadcast_line_masked_drops(uint16_t topic_bit, const char *line) {
-    if (!topic_bit) { return 0; }
+int http_broadcast_core_drops(uint16_t core_bit, pipe_rate_t rate, uint32_t now_ms, const char *line) {
     int drops = 0;
+    if (!core_bit || !line) { return 0; }
     for (int i = 0; i < HTTP_CONNS; i++) {
-        if (conns[i].pcb && conns[i].is_ws && (conns[i].sub_mask & topic_bit) != 0) {
+        if (conns[i].pcb && conns[i].is_ws &&
+            pipe_sub_allows_core(&conns[i].sub, core_bit, rate, now_ms)) {
             if (!ws_send_frame_checked(line, &conns[i], true)) {
                 drops++;
             }
         }
     }
     return drops;
+}
+
+int http_broadcast_pex_drops(int mod_slot, int ev_id, pipe_rate_t rate, uint32_t now_ms, const char *line) {
+    int drops = 0;
+    if (mod_slot < 0 || !line) { return 0; }
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && conns[i].is_ws &&
+            pipe_sub_allows_pex(&conns[i].sub, mod_slot, ev_id, rate, now_ms)) {
+            if (!ws_send_frame_checked(line, &conns[i], true)) {
+                drops++;
+            }
+        }
+    }
+    return drops;
+}
+
+bool http_any_wants_pex(int mod_slot, int ev_id) {
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && conns[i].is_ws &&
+            pipe_sub_wants_pex(&conns[i].sub, mod_slot, ev_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void http_rebind_all_subs(void) {
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if (conns[i].pcb && conns[i].is_ws) {
+            pipe_sub_rebind(&conns[i].sub);
+        }
+    }
+}
+
+pipe_ref_t http_conn_pipe_ref(void *ctx) {
+    pipe_ref_t r = {0, 0, 0, 0};
+    if (!ctx) { return r; }
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if ((void *)&conns[i] == ctx && conns[i].pcb && conns[i].is_ws) {
+            r.kind   = PIPE_KIND_WS;
+            r.slot   = (uint8_t)i;
+            r.handle = (uint16_t)i;
+            r.epoch  = conns[i].epoch;
+            return r;
+        }
+    }
+    return r;
+}
+
+bool http_send_to_pipe(pipe_ref_t ref, const char *line) {
+    if (ref.kind != PIPE_KIND_WS || ref.slot >= HTTP_CONNS || !line) { return false; }
+    http_conn_t *c = &conns[ref.slot];
+    if (!c->pcb || !c->is_ws || c->epoch != ref.epoch) { return false; }
+    return ws_send_frame_checked(line, c, false);
+}
+
+pipe_sub_t *http_conn_pipe_sub(void *ctx) {
+    if (!ctx) { return NULL; }
+    for (int i = 0; i < HTTP_CONNS; i++) {
+        if ((void *)&conns[i] == ctx && conns[i].pcb && conns[i].is_ws) {
+            return &conns[i].sub;
+        }
+    }
+    return NULL;
+}
+
+int http_broadcast_line_masked_drops(uint16_t topic_bit, const char *line) {
+    if (!topic_bit) { return 0; }
+    return http_broadcast_core_drops(topic_bit, PIPE_RATE_STATE,
+                                     to_ms_since_boot(get_absolute_time()), line);
 }
 
 void http_broadcast_line_masked(uint16_t topic_bit, const char *line) {
@@ -1449,46 +1520,34 @@ void http_broadcast_filtered(const char *line, http_ws_filter_fn filter, void *u
     if (!line || !filter) { return; }
     for (int i = 0; i < HTTP_CONNS; i++) {
         if (conns[i].pcb && conns[i].is_ws &&
-            filter(&conns[i], conns[i].epoch, conns[i].sub_mask, user)) {
+            filter(&conns[i], conns[i].epoch, conns[i].sub.core_mask, user)) {
             (void)ws_send_frame_checked(line, &conns[i], true);
         }
     }
-}
-
-void http_broadcast_line(const char *line) {
-    http_broadcast_line_masked(TOPIC_MASK_ALL, line);
 }
 
 uint16_t http_any_sub_mask(void) {
     uint16_t m = 0;
     for (int i = 0; i < HTTP_CONNS; i++) {
         if (conns[i].pcb && conns[i].is_ws) {
-            m |= conns[i].sub_mask;
+            m |= conns[i].sub.core_mask;
         }
     }
     return m;
 }
 
 bool http_conn_get_sub_mask(void *ctx, uint16_t *out) {
-    if (!ctx || !out) { return false; }
-    for (int i = 0; i < HTTP_CONNS; i++) {
-        if ((void *)&conns[i] == ctx && conns[i].pcb && conns[i].is_ws) {
-            *out = conns[i].sub_mask;
-            return true;
-        }
-    }
-    return false;
+    pipe_sub_t *s = http_conn_pipe_sub(ctx);
+    if (!s || !out) { return false; }
+    *out = s->core_mask;
+    return true;
 }
 
 bool http_conn_set_sub_mask(void *ctx, uint16_t mask) {
-    if (!ctx) { return false; }
-    for (int i = 0; i < HTTP_CONNS; i++) {
-        if ((void *)&conns[i] == ctx && conns[i].pcb && conns[i].is_ws) {
-            conns[i].sub_mask = (uint16_t)(mask & TOPIC_MASK_ALL);
-            return true;
-        }
-    }
-    return false;
+    pipe_sub_t *s = http_conn_pipe_sub(ctx);
+    if (!s) { return false; }
+    s->core_mask = (uint16_t)(mask & TOPIC_MASK_ALL);
+    return true;
 }
 
 int http_client_count(void) {
@@ -1555,7 +1614,10 @@ static bool try_ws_upgrade(http_conn_t *c, struct tcp_pcb *tpcb, const char *met
     tpcb->keep_intvl = 5000;
     tpcb->keep_cnt   = 3;
     c->dropped = 0;
-    c->sub_mask = TOPIC_MASK_DEFAULT_WS;
+    pipe_sub_reset(&c->sub);
+    if (path && strstr(path, "sub=legacy") != NULL) {
+        c->sub.core_mask = TOPIC_MASK_LEGACY_WS;
+    }
     ws_parser_reset(&c->ws);
     return true;
 }

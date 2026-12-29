@@ -16,7 +16,7 @@ export const PROBE_TIMEOUT_WS_MS = 3000;
 export const PROBE_TIMEOUT_SLOW_MS = 4000;
 
 export const QUIET_MASK_WS =
-  TOPIC_MASK_ALL & ~(TOPIC_BITS.scan | TOPIC_BITS.gatt | TOPIC_BITS.tel | TOPIC_BITS.log);
+  TOPIC_MASK_ALL & ~(TOPIC_BITS.scan | TOPIC_BITS.gatt | TOPIC_BITS.gatt_raw | TOPIC_BITS.tel | TOPIC_BITS.log);
 
 export const QUIET_MASK_SLOW =
   QUIET_MASK_WS & ~TOPIC_BITS.profile;

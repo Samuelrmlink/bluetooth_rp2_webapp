@@ -883,15 +883,24 @@ static void test_con_handle_zero(void) {
     uint8_t cccd_not[2] = { 0x01, 0x00 };
     CHECK(g_att_write_cb(0x0000, (uint16_t)(sc_h + 1), 0, 0, cccd_ind, 2) == 0, "subscribe 0x2A05 on con=0");
     CHECK(g_att_write_cb(0x0000, (uint16_t)(tx_h + 1), 0, 0, cccd_not, 2) == 0, "subscribe NUS TX on con=0");
-    CHECK(gatt_server_ws_any_sub_mask() != 0, "gatt_server_ws_any_sub_mask() non-zero for con=0");
+    CHECK(gatt_server_ws_any_sub_mask() == 0, "Pipe Protocol v2: NUS CCCD starts at strict 0x0000 default-deny");
 
-    /* Emit unsolicited NUS event to con_handle=0x0000 */
+    /* Unsubscribed NUS drops Class 3 event */
     g_notify_count = 0;
     g_csn_cb = NULL;
-    gatt_server_ws_emit("{\"ev\":\"ping\"}");
+    gatt_server_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"ev\":\"blocked\"}");
+    if (g_csn_cb) { g_csn_cb->callback(g_csn_cb->context); }
+    CHECK(g_notify_count == 0, "unsubscribed NUS con=0 drops Class 3 event");
+
+    /* Subscribe con=0 to TOPIC_BIT_TEL -> now receives event */
+    gatt_server_ws_set_sub_mask(0x0000, TOPIC_BIT_TEL);
+    CHECK(gatt_server_ws_any_sub_mask() != 0, "gatt_server_ws_any_sub_mask() non-zero for con=0 after sys.sub");
+    g_notify_count = 0;
+    g_csn_cb = NULL;
+    gatt_server_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"ev\":\"ping\"}");
     if (g_csn_cb) { g_csn_cb->callback(g_csn_cb->context); }
     CHECK(g_notify_count == 1 && g_last_notify_con == 0x0000 && g_last_notify_handle == tx_h,
-          "gatt_server_ws_emit delivers notification to con_handle=0");
+          "gatt_server_ws_emit_core delivers notification to con_handle=0");
 
     /* Service Changed indication on con_handle=0x0000 when SMP toggles */
     g_ind_count = 0;
@@ -907,7 +916,7 @@ static void test_con_handle_zero(void) {
 static void on_ws_rx_priority_test(uint16_t con_handle, const char *line) {
     (void)line;
     /* Attempt unsolicited event emission while inside RPC dispatch: must be suppressed! */
-    gatt_server_ws_emit("{\"evt\":\"suppressed_during_rpc\"}");
+    gatt_server_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"suppressed_during_rpc\"}");
     /* Send the actual RPC reply: must succeed and be the ONLY frame delivered. */
     gatt_server_ws_send_line(con_handle, "{\"id\":42,\"ok\":true}");
 }
@@ -941,6 +950,7 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
 
     uint8_t cccd_not[2] = { 0x01, 0x00 };
     CHECK(g_att_write_cb(0x0050, (uint16_t)(tx_h + 1), 0, 0, cccd_not, 2) == 0, "subscribe NUS TX");
+    gatt_server_ws_set_sub_mask(0x0050, TOPIC_BIT_TEL);
 
     /* 1. Queue 3 concurrent BLE-WS replies while controller cannot send (g_can_send=0). */
     g_can_send = 0;
@@ -956,7 +966,7 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
     CHECK(g_notify_stream_len == 0 && g_csn_cb != NULL, "queued 3 replies wait for can_send_now");
 
     /* Unsolicited async event MUST be dropped while reply FIFO is non-empty */
-    gatt_server_ws_emit("{\"evt\":\"dropped_while_fifo_busy\"}");
+    gatt_server_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"dropped_while_fifo_busy\"}");
 
     /* Trigger BTSTACK_ACL_BUFFERS_FULL once mid-drain: must retry cleanly without truncation */
     g_can_send = 1;
@@ -1004,6 +1014,7 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
     uint8_t cccd_on_b[2] = { 0x01, 0x00 };
     CHECK(g_att_write_cb(0x0051, (uint16_t)(tx_h + 1u), 0, 0, cccd_on_b, 2) == 0,
           "enable NUS TX CCCD on second link 0x0051");
+    gatt_server_ws_set_sub_mask(0x0051, TOPIC_BIT_TEL);
     g_can_send = 0;
     g_csn_cb = NULL;
     g_notify_stream_len = 0;
@@ -1021,7 +1032,7 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
 
     /* 4b. Broadcast emits skip stalled 0x0050 and deliver to healthy 0x0051 */
     g_notify_stream_len = 0;
-    gatt_server_ws_emit("{\"evt\":\"live\",\"v\":1}");
+    gatt_server_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"live\",\"v\":1}");
     g_notify_stream[g_notify_stream_len] = '\0';
     CHECK(strstr((const char *)g_notify_stream, "{\"evt\":\"live\",\"v\":1}\n") != NULL,
           "emit reaches healthy 0x0051 while 0x0050 is inactive");
@@ -1032,7 +1043,7 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
     CHECK(gatt_server_ws_any_sub_mask() == 0,
           "silent BLE NUS link marked inactive after 45 s RX idle without disconnect");
     g_notify_stream_len = 0;
-    gatt_server_ws_emit("{\"evt\":\"dropped_when_silent\"}");
+    gatt_server_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"dropped_when_silent\"}");
     CHECK(g_notify_stream_len == 0,
           "no telemetry emitted once all BLE NUS links are inactive");
 
@@ -1048,10 +1059,23 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
     CHECK(strstr((const char *)g_notify_stream, "{\"id\":42,\"ok\":true}\n") != NULL,
           "revived 0x0050 answers RPC cleanly");
     g_notify_stream_len = 0;
-    gatt_server_ws_emit("{\"evt\":\"resumed\",\"v\":2}");
+    gatt_server_ws_emit_core(TOPIC_BIT_TEL, PIPE_RATE_MED, "{\"evt\":\"resumed\",\"v\":2}");
     g_notify_stream[g_notify_stream_len] = '\0';
     CHECK(strstr((const char *)g_notify_stream, "{\"evt\":\"resumed\",\"v\":2}\n") != NULL,
           "revived 0x0050 receives emits again");
+
+    /* 4e. Class 2 send_to_pipe delivers to matching epoch and rejects stale epoch */
+    pipe_ref_t ble_ref = gatt_server_ws_pipe_ref(0x0050);
+    CHECK(pipe_ref_valid(ble_ref), "BLE pipe_ref valid");
+    g_notify_stream_len = 0;
+    CHECK(gatt_server_ws_send_to_pipe(ble_ref, "{\"evt\":\"char.value\",\"rid\":7,\"data\":{}}"),
+          "Class 2 send_to_pipe delivers to BLE link");
+    CHECK(strstr((const char *)g_notify_stream, "\"char.value\"") != NULL,
+          "Class 2 reply delivered over BLE NUS");
+    pipe_ref_t bad_ref = ble_ref;
+    bad_ref.epoch ^= 1u;
+    CHECK(!gatt_server_ws_send_to_pipe(bad_ref, "{\"evt\":\"char.value\",\"rid\":7,\"data\":{}}"),
+          "Class 2 send_to_pipe rejects stale BLE epoch");
 
     /* 5. gatt_server_reset_all_links clears all CCCDs and queued TX state */
     g_can_send = 0;

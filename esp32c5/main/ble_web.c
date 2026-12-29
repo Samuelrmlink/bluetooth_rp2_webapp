@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include "sdkconfig.h"
+#include "api/pipe_sub.h"
 #include "ble_pex.h"
 #include "http_api.h"
 #include "pex_host.h"
@@ -53,6 +54,42 @@ bool ble_web_owns(const char *op) {
 #define FAIL(c, m) do { *code = (c); *err = (m); return -1; } while (0)
 
 static const char HELD[] = "a PEX module holds this link";
+
+/* Originating-pipe tracking for Class 2 async GATT replies (ESP32 has <= 4 links). */
+#define WEB_ORIGIN_SLOTS 4
+typedef struct {
+    bool       used;
+    uint8_t    addr[6];
+    pipe_ref_t read_origin;
+    long       read_rid;
+    pipe_ref_t write_origin;
+    long       write_rid;
+    pipe_ref_t sub_origin;
+    pipe_ref_t mtu_origin;
+    long       mtu_rid;
+} web_link_origin_t;
+static web_link_origin_t s_origins[WEB_ORIGIN_SLOTS];
+
+static web_link_origin_t *origin_for(const uint8_t addr[6], bool create) {
+    int free_i = -1;
+    for (int i = 0; i < WEB_ORIGIN_SLOTS; i++) {
+        if (s_origins[i].used && memcmp(s_origins[i].addr, addr, 6) == 0) return &s_origins[i];
+        if (!s_origins[i].used && free_i < 0) free_i = i;
+    }
+    if (!create || free_i < 0) return NULL;
+    memset(&s_origins[free_i], 0, sizeof s_origins[free_i]);
+    s_origins[free_i].used = true;
+    memcpy(s_origins[free_i].addr, addr, 6);
+    return &s_origins[free_i];
+}
+
+static void origin_clear(const uint8_t addr[6]) {
+    for (int i = 0; i < WEB_ORIGIN_SLOTS; i++) {
+        if (s_origins[i].used && memcmp(s_origins[i].addr, addr, 6) == 0) {
+            memset(&s_origins[i], 0, sizeof s_origins[i]);
+        }
+    }
+}
 
 /* {"device":"AA:BB:.."} */
 static int dev_param(const char *frame, uint8_t addr[6]) {
@@ -190,6 +227,11 @@ static int op_read(const char *frame, char *dst, size_t cap, const char **err, c
     if (resolve(frame, a, &chr, err, code)) return -1;
     int rc = pex_bt_read(a, chr);
     if (rc != PEX_OK) return queue_err(rc, "read_failed", err, code);
+    web_link_origin_t *orig = origin_for(a, true);
+    if (orig) {
+        orig->read_origin = http_api_current_pipe();
+        orig->read_rid = http_api_current_rpc_id();
+    }
     /* The value comes as char.value with source "read". */
     snprintf(dst, cap, "{\"reading\":true}");
     return 0;
@@ -216,6 +258,11 @@ static int op_write(const char *frame, char *dst, size_t cap, const char **err, 
     /* want_done: a failed write comes back as gatt.op_failed. */
     int rc = pex_bt_write(a, chr, buf, n, rsp, 1);
     if (rc != PEX_OK) return queue_err(rc, "write_failed", err, code);
+    web_link_origin_t *orig = origin_for(a, true);
+    if (orig) {
+        orig->write_origin = http_api_current_pipe();
+        orig->write_rid = http_api_current_rpc_id();
+    }
     snprintf(dst, cap, "{\"written\":%u,\"response\":%s}", (unsigned)n, rsp ? "true" : "false");
     return 0;
 }
@@ -229,6 +276,11 @@ static int op_subscribe(const char *frame, char *dst, size_t cap, const char **e
     int m = !strcmp(mode, "indicate") ? 2 : !strcmp(mode, "off") ? 0 : 1;
     int rc = pex_bt_subscribe(a, chr, m);
     if (rc != PEX_OK) return queue_err(rc, "subscribe_failed", err, code);
+    web_link_origin_t *orig = origin_for(a, true);
+    if (orig) {
+        if (m == 0) memset(&orig->sub_origin, 0, sizeof orig->sub_origin);
+        else orig->sub_origin = http_api_current_pipe();
+    }
     snprintf(dst, cap, "{\"mode\":\"%s\"}", m == 2 ? "indicate" : m == 0 ? "off" : "notify");
     return 0;
 }
@@ -492,6 +544,11 @@ static int op_gatt_mtu(const char *frame, char *dst, size_t cap, const char **er
     if (rc == PEX_EBUSY) FAIL("busy", "an MTU request is already in progress");
     if (rc == PEX_EINVAL) FAIL("bad_request", "mtu out of range");
     if (rc != PEX_OK) FAIL("failed", "could not request MTU");
+    web_link_origin_t *orig = origin_for(a, true);
+    if (orig) {
+        orig->mtu_origin = http_api_current_pipe();
+        orig->mtu_rid = http_api_current_rpc_id();
+    }
     snprintf(dst, cap,
              "{\"requesting\":true,\"previous\":%u,\"requested\":%u,\"ceiling\":%u}",
              (unsigned)old_mtu, (unsigned)want, (unsigned)ceil_mtu);
@@ -655,6 +712,7 @@ static void on_event(void *arg, const pex_bt_event_t *e) {
         if (device_json(e->addr, ev, sizeof ev) > 0) http_api_emit("dev.connected", ev);
         break;
     case PEX_BT_LINK_DOWN:
+        origin_clear(e->addr);
         snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"reason\":%d}", a, e->status);
         http_api_emit("dev.disconnected", ev);
         break;
@@ -681,10 +739,15 @@ static void on_event(void *arg, const pex_bt_event_t *e) {
     case PEX_BT_NOTIFY:
     case PEX_BT_INDICATE:
     case PEX_BT_READ: {
+        web_link_origin_t *orig = origin_for(e->addr, false);
         if (e->kind == PEX_BT_READ && e->status) {
             snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"op\":\"read\",\"chr\":%d,\"att_error\":%d}",
                      a, e->chr, e->status & 0xff);
-            http_api_emit("gatt.op_failed", ev);
+            if (orig && pipe_ref_valid(orig->read_origin)) {
+                (void)http_api_emit_to(orig->read_origin, orig->read_rid, "gatt.op_failed", ev);
+            } else {
+                http_api_emit("gatt.op_failed", ev);
+            }
             break;
         }
         int si, k;
@@ -697,14 +760,33 @@ static void on_event(void *arg, const pex_bt_event_t *e) {
         for (uint16_t i = 0; i < e->len && n + 4 < sizeof ev; i++)
             n += (size_t)snprintf(ev + n, sizeof ev - n, "%02x", e->data[i]);
         snprintf(ev + n, sizeof ev - n, "\"}");
-        http_api_emit("char.value", ev);
+        if (e->kind == PEX_BT_READ) {
+            if (orig && pipe_ref_valid(orig->read_origin)) {
+                (void)http_api_emit_to(orig->read_origin, orig->read_rid, "char.value", ev);
+            } else {
+                http_api_emit_bit(TOPIC_BIT_GATT_RAW, PIPE_RATE_MED, "char.value", ev);
+            }
+        } else {
+            ble_link_view_t v;
+            bool pex_owned = (ble_link_view(e->addr, &v) == PEX_OK && v.module);
+            if (!pex_owned && orig && pipe_ref_valid(orig->sub_origin)) {
+                (void)http_api_emit_to(orig->sub_origin, 0, "char.value", ev);
+            } else {
+                http_api_emit_bit(TOPIC_BIT_GATT_RAW, PIPE_RATE_HIGH, "char.value", ev);
+            }
+        }
         break;
     }
     case PEX_BT_WRITE:
         if (e->status) {
+            web_link_origin_t *orig = origin_for(e->addr, false);
             snprintf(ev, sizeof ev, "{\"addr\":\"%s\",\"op\":\"write\",\"chr\":%d,\"att_error\":%d}",
                      a, e->chr, e->status & 0xff);
-            http_api_emit("gatt.op_failed", ev);
+            if (orig && pipe_ref_valid(orig->write_origin)) {
+                (void)http_api_emit_to(orig->write_origin, orig->write_rid, "gatt.op_failed", ev);
+            } else {
+                http_api_emit("gatt.op_failed", ev);
+            }
         }
         break;
     case PEX_BT_JUST_WORKS:
@@ -762,7 +844,12 @@ static void on_mtu_done(const ble_mtu_result_t *r) {
              "\"changed\":%s,\"status\":\"%s\",\"message\":\"%s\"}",
              a, (unsigned)r->previous, (unsigned)r->requested, (unsigned)r->mtu,
              r->changed ? "true" : "false", r->status, r->message);
-    http_api_emit("gatt.mtu", ev);
+    web_link_origin_t *orig = origin_for(r->addr, false);
+    if (orig && pipe_ref_valid(orig->mtu_origin)) {
+        (void)http_api_emit_to(orig->mtu_origin, orig->mtu_rid, "gatt.mtu", ev);
+    } else {
+        http_api_emit("gatt.mtu", ev);
+    }
 }
 
 static void on_sec_cb(const uint8_t addr[6], int kind, uint32_t value, const char *detail) {

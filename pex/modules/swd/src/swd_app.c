@@ -16,6 +16,7 @@
 #ifdef CONFIG_SWD_RTT
 PEX_WEAK_IMPORT(pex_ui_register);
 PEX_WEAK_IMPORT(pex_ui_unregister);
+PEX_WEAK_IMPORT(pex_bus_declare_events);
 #define SWD_RTT_UI_ID    "swd_rtt"
 #define SWD_RTT_UI_TITLE "RTT Viewer"
 #define SWD_RTT_UI_ENTRY "js/pexui/swd_rtt/index.js"
@@ -1058,6 +1059,16 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         rc = pex_bus_op("swd.lfs", op_swd_lfs, NULL);
         if (rc < 0) { return rc; }
         (void)swd_stream_register();
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "swd.rtt.attached", PEX_EV_STATE, 0u },
+                { "swd.rtt.up",       PEX_EV_BURST, 0u },
+                { "swd.rtt.log",      PEX_EV_MED,   0u },
+                { "swd.job.step",     PEX_EV_RPC,   0u },
+                { "swd.job.done",     PEX_EV_RPC,   0u },
+            };
+            (void)pex_bus_declare_events(k_evs, 5u);
+        }
 #ifdef SWD_HAS_EFR32_DCI
         rc = pex_bus_op("swd.dci", op_swd_dci, NULL);
         if (rc < 0) { return rc; }

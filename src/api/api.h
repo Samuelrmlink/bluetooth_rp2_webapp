@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "api/pipe_sub.h"
 
 /* True when THIS boot followed a watchdog reset, i.e. the previous boot's main
  * loop stopped running. Set once in main() and reported by sys.info, because a
@@ -20,11 +21,24 @@ typedef void (*api_reply_fn)(const char *line, void *ctx);
  * module registry, and writes a reply through `reply`. */
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx);
 
-/* Emit an unsolicited event to every subscribed client:
+/* Emit an unsolicited Class 3 core event to every subscribed client:
  *   {"evt":"<topic>","data":<json>}
  * `json` must already be a valid JSON value. */
 void api_emit(const char *topic, const char *json);
 int api_emit_status(const char *topic, const char *json);
+int api_emit_core_status(uint16_t core_bit, pipe_rate_t rate, const char *topic, const char *json);
+
+/* Emit a Class 3 PEX module event attributed to catalog (mod_slot, ev_id). */
+int api_emit_pex_status(int mod_slot, int ev_id, pipe_rate_t rate, const char *topic, const char *json);
+bool api_any_wants_pex(int mod_slot, int ev_id);
+void api_rebind_all_subs(void);
+
+/* Originating-pipe context during RPC dispatch + Class 2 targeted async reply.
+ * Returns true if delivered to the live originating pipe, false if closed/inactive. */
+pipe_ref_t api_current_pipe(void);
+long api_current_rpc_id(void);
+bool api_emit_to(pipe_ref_t origin, long rid, const char *topic, const char *json);
+bool api_send_line_to(pipe_ref_t origin, const char *line);
 
 /* Broadcast an already-formatted JSON event line to all active transports
  * (HTTP WebSocket, BLE NUS, Serial), filtered by each client's topic mask. */

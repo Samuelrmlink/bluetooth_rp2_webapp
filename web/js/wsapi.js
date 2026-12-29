@@ -11,7 +11,8 @@
 
 export const TOPIC_NAMES = Object.freeze([
   'sys', 'tel', 'scan', 'gatt', 'security', 'profile',
-  'fs', 'pex', 'mdns', 'net', 'log', 'script',
+  'fs', 'pex_meta', 'mdns', 'net', 'log', 'script',
+  'classic', 'gatt_raw',
 ]);
 
 export const TOPIC_BITS = Object.freeze({
@@ -22,22 +23,24 @@ export const TOPIC_BITS = Object.freeze({
   security: 1 << 4,
   profile: 1 << 5,
   fs: 1 << 6,
-  pex: 1 << 7,
+  pex_meta: 1 << 7,
+  pex: 1 << 7,          // backward-compatible alias for pex_meta
   mdns: 1 << 8,
   net: 1 << 9,
   log: 1 << 10,
   script: 1 << 11,
+  classic: 1 << 12,
+  gatt_raw: 1 << 13,
 });
 
 export const TOPIC_MASK_ALL = (1 << TOPIC_NAMES.length) - 1;
 export const TOPIC_MASK_PARKED_PEER =
-  TOPIC_BITS.sys | TOPIC_BITS.profile | TOPIC_BITS.fs | TOPIC_BITS.pex | TOPIC_BITS.script;
+  TOPIC_BITS.sys | TOPIC_BITS.profile | TOPIC_BITS.fs | TOPIC_BITS.pex_meta | TOPIC_BITS.script;
 
 const PREFIX_BIT = Object.freeze({
   sys: TOPIC_BITS.sys,
   bt: TOPIC_BITS.sys,
   dev: TOPIC_BITS.sys,
-  classic: TOPIC_BITS.sys,
   ota: TOPIC_BITS.sys,
   launch: TOPIC_BITS.sys,
   crashlog: TOPIC_BITS.sys,
@@ -55,8 +58,9 @@ const PREFIX_BIT = Object.freeze({
   profile: TOPIC_BITS.profile,
   fs: TOPIC_BITS.fs,
   sd: TOPIC_BITS.fs,
-  pex: TOPIC_BITS.pex,
-  ui: TOPIC_BITS.pex,
+  pex: TOPIC_BITS.pex_meta,
+  pex_meta: TOPIC_BITS.pex_meta,
+  ui: TOPIC_BITS.pex_meta,
   mdns: TOPIC_BITS.mdns,
   peer: TOPIC_BITS.mdns,
   wifi: TOPIC_BITS.net,
@@ -69,9 +73,22 @@ const PREFIX_BIT = Object.freeze({
   console: TOPIC_BITS.log,
   script: TOPIC_BITS.script,
   lua: TOPIC_BITS.script,
+  classic: TOPIC_BITS.classic,
+  gatt_raw: TOPIC_BITS.gatt_raw,
 });
 
-// Map an event topic or domain prefix to its 12-bit mask bit (mirrors src/api/topic_mask.c).
+// Fallback prefix -> PEX module name used before sys.services resolves (or while a
+// module is being loaded so firmware's reload-safe mod_hashes[] binds immediately).
+const STATIC_PEX_PREFIX_MOD = Object.freeze({
+  mcumgr: 'mcumgr_ble',
+  rl78: 'rl78_tool0',
+});
+
+// Built-in PEX profile drivers seeded for wildcard 'profile.*' before sys.services resolves.
+const STATIC_PROFILE_PEX_MODS = Object.freeze(['anker', 'pinecil', 'ws2812']);
+
+// Map an event topic or core domain prefix to its 14-bit core mask bit (mirrors src/api/topic_mask.c).
+// Unknown prefixes (PEX module events) return 0 and are routed via the per-module `pex` map.
 export function topicBitFor(topic) {
   if (typeof topic !== 'string' || !topic) return 0;
   if (topic === '_open' || topic === '_close' || topic === '*') return 0;
@@ -83,7 +100,7 @@ export function topicBitFor(topic) {
   if (clean in TOPIC_BITS) return TOPIC_BITS[clean];
   const dot = clean.indexOf('.');
   const head = dot >= 0 ? clean.slice(0, dot) : clean;
-  return PREFIX_BIT[head] ?? TOPIC_BITS.pex;
+  return PREFIX_BIT[head] ?? 0;
 }
 
 export function topicMaskFromList(topics) {
@@ -107,9 +124,126 @@ export function topicNamesFromMask(mask) {
   return out;
 }
 
+function isPexPattern(topic) {
+  if (typeof topic !== 'string') return false;
+  const t = topic.trim();
+  if (!t || t === '*' || t === '_open' || t === '_close' || t === 'all' || t === 'none') return false;
+  if (t === 'profile' || t.startsWith('profile.')) return true;
+  return topicBitFor(t) === 0;
+}
+
+function extractTopicStrings(topics) {
+  const out = [];
+  if (typeof topics === 'string') {
+    if (topics.trim()) out.push(topics.trim());
+  } else if (topics && typeof topics[Symbol.iterator] === 'function') {
+    for (const t of topics) {
+      if (typeof t === 'string' && t.trim()) out.push(t.trim());
+    }
+  }
+  return out;
+}
+
+function patternMatchesEvent(pat, evTopic, modName) {
+  if (!pat || !evTopic) return false;
+  if (pat === evTopic) return true;
+  if (pat === modName) return true;
+  if (pat === 'profile' && evTopic.startsWith('profile.')) return true;
+  if (pat.endsWith('*')) {
+    const pfx = pat.slice(0, -1);
+    return evTopic.startsWith(pfx);
+  }
+  return false;
+}
+
+// Resolve active topic patterns into Pipe Protocol v2 `pex: { "<mod>": [...] }`.
+export function resolvePexSubs(patterns, catalog = null) {
+  const byMod = new Map();
+  const addRule = (mod, ev) => {
+    if (!mod) return;
+    let set = byMod.get(mod);
+    if (!set) {
+      set = new Set();
+      byMod.set(mod, set);
+    }
+    if (set.has('*')) return;
+    if (ev === '*') {
+      set.clear();
+      set.add('*');
+    } else if (ev) {
+      set.add(ev);
+    }
+  };
+
+  const pexMods = Array.isArray(catalog?.pex) ? catalog.pex : null;
+  for (const raw of patterns || []) {
+    if (!isPexPattern(raw)) continue;
+    const pat = raw.trim();
+    let matchedInCatalog = false;
+
+    if (pexMods) {
+      for (const entry of pexMods) {
+        const mod = typeof entry?.name === 'string' ? entry.name
+          : (typeof entry?.mod === 'string' ? entry.mod
+            : (typeof entry?.m === 'string' ? entry.m : ''));
+        if (!mod) continue;
+        const evs = Array.isArray(entry.events) ? entry.events
+          : (Array.isArray(entry.evs) ? entry.evs
+            : (Array.isArray(entry.e) ? entry.e : []));
+        if (pat === mod || pat === `${mod}.*`) {
+          addRule(mod, '*');
+          matchedInCatalog = true;
+          continue;
+        }
+        for (const ev of evs) {
+          const t = typeof ev === 'string' ? ev : (ev?.topic || ev?.t || '');
+          if (t && patternMatchesEvent(pat, t, mod)) {
+            addRule(mod, t);
+            matchedInCatalog = true;
+          }
+        }
+      }
+    }
+
+    if (matchedInCatalog) continue;
+
+    // Static / pre-catalog fallback so reload-safe mod_hashes[] binds before module load
+    // or before sys.services resolves on connect.
+    if (pat === 'profile' || pat === 'profile.*') {
+      if (!pexMods) {
+        for (const m of STATIC_PROFILE_PEX_MODS) addRule(m, '*');
+      }
+      continue;
+    }
+    if (pat.startsWith('profile.')) {
+      const segs = pat.split('.');
+      const mod = segs[1] || '';
+      if (mod && mod !== '*') {
+        addRule(mod, pat.endsWith('*') ? '*' : pat);
+      }
+      continue;
+    }
+    const dot = pat.indexOf('.');
+    const head = dot >= 0 ? pat.slice(0, dot) : pat;
+    if (!head || head === '*') continue;
+    const mod = STATIC_PEX_PREFIX_MOD[head] || head;
+    addRule(mod, pat.endsWith('*') || dot < 0 ? '*' : pat);
+  }
+
+  const out = {};
+  for (const mod of [...byMod.keys()].sort()) {
+    out[mod] = [...byMod.get(mod)].sort();
+  }
+  return out;
+}
+
 function isUnknownOpError(err) {
   return err?.code === 'unknown_op' || err?.code === 'unsupported'
     || /unknown_op|unknown op/i.test(String(err?.message || ''));
+}
+
+function isSubControlOp(op) {
+  return op === 'sys.sub' || op === 'sys.unsub' || op === 'sys.services' || op === 'sys.ping' || op === 'sys.info';
 }
 
 export class WsApi {
@@ -126,13 +260,18 @@ export class WsApi {
     this._nextId = 1;
     this._pending = new Map();      // id -> {resolve, reject, timer}
     this._listeners = new Map();    // topic -> Set<fn>
-    this._activeBits = new Map();   // fn -> number (topic bit contributed by non-passive listener)
-    this._interests = new Map();    // owner -> number (bitmask)
-    this._subCap = null;            // optional bitmask cap (e.g. dormancy quiet mode)
+    this._activeBits = new Map();   // fn -> number (core topic bit contributed by non-passive listener)
+    this._activeTopics = new Map(); // fn -> Set<string> (topic patterns for PEX resolution)
+    this._interests = new Map();    // owner -> number (core bitmask)
+    this._interestTopics = new Map(); // owner -> Set<string> (topic patterns for PEX resolution)
+    this._subCap = null;            // optional core bitmask cap (e.g. dormancy quiet mode)
     this._subUnsupported = false;
-    this._subMaskSent = null;
+    this._subPayloadSent = null;
     this._subTimer = 0;
     this._subDebounceMs = 60;
+    this._servicesCatalog = null;
+    this._servicesUnsupported = false;
+    this._servicesInflight = null;
     this._connected = false;
     this._backoff = 500;
     this._closed = false;
@@ -150,6 +289,7 @@ export class WsApi {
   get ble() { return this._transport === 'ble' ? this._link : null; }
   get serial() { return this._transport === 'serial' ? this._link : null; }
   get url() { return this._url; }
+  get servicesCatalog() { return this._servicesCatalog; }
 
   // Switch the WebSocket endpoint at runtime (hosted mode). Detaches any BLE
   // link, drops the current socket, and dials the new URL.
@@ -199,11 +339,27 @@ export class WsApi {
     if (ready) {
       this._connected = true;
       this._lastTxAt = Date.now();
-      this._subUnsupported = false;
-      this._subMaskSent = null;
-      this._emit('_open', {});
-      this._scheduleSub();
+      this._onTransportOpen();
       this._startKeepalive();
+    }
+  }
+
+  _onTransportOpen() {
+    this._subUnsupported = false;
+    this._subPayloadSent = null;
+    this._servicesCatalog = null;
+    this._servicesUnsupported = false;
+    this._servicesInflight = null;
+    // If listeners/interests are already registered before open, push sys.services +
+    // sys.sub BEFORE emitting _open so FIFO-ordered RPCs triggered by _open handlers
+    // (such as anker.snapshot or ui.list) never race ahead of the default-deny firewall.
+    if (this._hasSubDemand()) {
+      if (this._hasPexDemand()) this.refreshServices({ resync: true });
+      this.syncSub({ immediate: true });
+    }
+    this._emit('_open', {});
+    if (this._hasSubDemand() && !this._subPayloadSent) {
+      this._scheduleSub();
     }
   }
 
@@ -284,7 +440,9 @@ export class WsApi {
     this._silence();
     this._listeners.clear();
     this._activeBits.clear();
+    this._activeTopics.clear();
     this._interests.clear();
+    this._interestTopics.clear();
   }
 
   // Force an immediate WebSocket reconnect (used on sleep/wake liveness failure).
@@ -321,8 +479,11 @@ export class WsApi {
     clearTimeout(this._subTimer);
     this._subTimer = 0;
     this._stopKeepalive();
-    this._subMaskSent = null;
+    this._subPayloadSent = null;
     this._subUnsupported = false;
+    this._servicesCatalog = null;
+    this._servicesUnsupported = false;
+    this._servicesInflight = null;
     const ws = this._ws;
     this._ws = null;
     const link = this._link;
@@ -351,16 +512,16 @@ export class WsApi {
     ws.onopen = () => {
       this._connected = true;
       this._backoff = 500;
-      this._subUnsupported = false;
-      this._subMaskSent = null;
-      this._emit('_open', {});
-      this._scheduleSub();
+      this._onTransportOpen();
     };
     ws.onclose = () => {
       clearTimeout(this._subTimer);
       this._subTimer = 0;
-      this._subMaskSent = null;
+      this._subPayloadSent = null;
       this._subUnsupported = false;
+      this._servicesCatalog = null;
+      this._servicesUnsupported = false;
+      this._servicesInflight = null;
       this._connected = false;
       this._ws = null;
       // Every in-flight request is now unanswerable; fail them rather than
@@ -389,6 +550,9 @@ export class WsApi {
       // board, or a second hop, and is not delivered here.
       if (this._node) {
         if (node !== this._node) return;
+        if (msg.evt === 'pex.changed' && this._hasPexDemand()) {
+          this.refreshServices({ force: true, resync: true });
+        }
         this._emit(msg.evt, msg.data);
         this._emit('*', { evt: msg.evt, data: msg.data, node });
         return;
@@ -396,6 +560,9 @@ export class WsApi {
       if (node) {
         this._scopes.get(node)?._deliver(msg.evt, msg.data);
         return;
+      }
+      if (msg.evt === 'pex.changed' && this._hasPexDemand()) {
+        this.refreshServices({ force: true, resync: true });
       }
       this._emit(msg.evt, msg.data);
       this._emit('*', { evt: msg.evt, data: msg.data });
@@ -414,6 +581,17 @@ export class WsApi {
   /** Call an op. Resolves with `result`, rejects with an Error carrying .code.
    *  `node` is optional and names another board; this board forwards it. */
   call(op, params = {}, node, timeoutMs) {
+    // If a debounced sys.sub is pending on this pipe, flush it BEFORE sending
+    // any non-control RPC so the firmware firewall opens before the RPC executes.
+    const dest = node || this._node;
+    if (this._connected && !isSubControlOp(op)) {
+      if (!dest && this._subTimer) {
+        this.syncSub({ immediate: true });
+      } else if (dest && !this._node) {
+        const view = this._scopes.get(dest);
+        if (view?._subTimer) view.syncSub({ immediate: true });
+      }
+    }
     return new Promise((resolve, reject) => {
       if (!this._connected) { reject(new Error('not connected')); return; }
       const id = this._nextId++;
@@ -426,7 +604,6 @@ export class WsApi {
       /* `node` is the other board's mDNS name. It is serialized first so the
        * board that holds this socket can forward the op. Omit it for the
        * board this socket is already talking to. A pinned socket fills it in. */
-      const dest = node || this._node;
       const msg = dest ? { node: dest, id, op, params } : { id, op, params };
       const wire = JSON.stringify(msg);
       this._lastTxAt = Date.now();
@@ -448,32 +625,63 @@ export class WsApi {
     if (!this._listeners.has(topic)) this._listeners.set(topic, new Set());
     this._listeners.get(topic).add(fn);
     if (!opts?.passive) {
-      const bit = topicBitFor(opts?.topic || topic);
+      const effective = opts?.topic || topic;
+      const bit = topicBitFor(effective);
+      let changed = false;
       if (bit) {
-        this._activeBits.set(fn, (this._activeBits.get(fn) || 0) | bit);
-        this._scheduleSub();
+        const prev = this._activeBits.get(fn) || 0;
+        if ((prev | bit) !== prev) {
+          this._activeBits.set(fn, prev | bit);
+          changed = true;
+        }
       }
+      if (isPexPattern(effective)) {
+        let set = this._activeTopics.get(fn);
+        if (!set) {
+          set = new Set();
+          this._activeTopics.set(fn, set);
+        }
+        if (!set.has(effective)) {
+          set.add(effective);
+          changed = true;
+        }
+      }
+      if (changed) this._scheduleSub();
     }
     return () => this.off(topic, fn);
   }
 
   off(topic, fn) {
     this._listeners.get(topic)?.delete(fn);
-    if (this._activeBits.delete(fn)) this._scheduleSub();
+    const hadBit = this._activeBits.delete(fn);
+    const hadTop = this._activeTopics.delete(fn);
+    if (hadBit || hadTop) this._scheduleSub();
   }
 
   setInterest(owner, topics) {
     if (!owner) return;
     const mask = topicMaskFromList(topics);
-    const prev = this._interests.get(owner);
+    const prevMask = this._interests.get(owner);
     if (mask) this._interests.set(owner, mask);
     else this._interests.delete(owner);
-    if (prev !== (mask || undefined)) this._scheduleSub();
+
+    const pexList = extractTopicStrings(topics).filter(isPexPattern);
+    const prevSet = this._interestTopics.get(owner);
+    const prevSig = prevSet ? [...prevSet].sort().join('\0') : '';
+    const nextSig = [...new Set(pexList)].sort().join('\0');
+    if (pexList.length) this._interestTopics.set(owner, new Set(pexList));
+    else this._interestTopics.delete(owner);
+
+    if (prevMask !== (mask || undefined) || prevSig !== nextSig) {
+      this._scheduleSub();
+    }
   }
 
   clearInterest(owner) {
     if (!owner) return;
-    if (this._interests.delete(owner)) this._scheduleSub();
+    const a = this._interests.delete(owner);
+    const b = this._interestTopics.delete(owner);
+    if (a || b) this._scheduleSub();
   }
 
   setSubCap(maskOrNull, { immediate = false } = {}) {
@@ -484,16 +692,49 @@ export class WsApi {
     else this._scheduleSub();
   }
 
+  _collectPexPatterns() {
+    const out = new Set();
+    for (const set of this._activeTopics.values()) {
+      for (const t of set) out.add(t);
+    }
+    for (const set of this._interestTopics.values()) {
+      for (const t of set) out.add(t);
+    }
+    return out;
+  }
+
+  _hasPexDemand() {
+    return this._activeTopics.size > 0 || this._interestTopics.size > 0;
+  }
+
   computeSubMask() {
     let mask = TOPIC_BITS.sys;
     for (const b of this._activeBits.values()) mask |= b;
     for (const b of this._interests.values()) mask |= b;
+    if (this._hasPexDemand()) mask |= TOPIC_BITS.pex_meta;
     if (this._subCap != null) mask = (mask & this._subCap) | TOPIC_BITS.sys;
     return mask & TOPIC_MASK_ALL;
   }
 
+  computePexSubs() {
+    const patterns = this._collectPexPatterns();
+    if (!patterns.size) return {};
+    if (this._subCap != null && (this._subCap & TOPIC_BITS.profile) === 0) {
+      // Dormant slow-link cap mutes profile.* PEX streams as well.
+      const filtered = [];
+      for (const p of patterns) {
+        if (p === 'profile' || p.startsWith('profile.')) continue;
+        filtered.push(p);
+      }
+      return resolvePexSubs(filtered, this._servicesCatalog);
+    }
+    return resolvePexSubs(patterns, this._servicesCatalog);
+  }
+
   _hasSubDemand() {
-    return this._interests.size > 0 || this._activeBits.size > 0 || this._subCap != null;
+    return this._interests.size > 0 || this._activeBits.size > 0 ||
+      this._activeTopics.size > 0 || this._interestTopics.size > 0 ||
+      this._subCap != null;
   }
 
   _scheduleSub() {
@@ -506,6 +747,28 @@ export class WsApi {
     this._subTimer.unref?.();
   }
 
+  async refreshServices({ force = false, resync = true } = {}) {
+    if (!this._connected || this._servicesUnsupported) return null;
+    if (this._servicesInflight && !force) return this._servicesInflight;
+    const p = this.call('sys.services', {}).then((res) => {
+      if (this._servicesInflight === p) this._servicesInflight = null;
+      if (res && typeof res === 'object' && Array.isArray(res.pex)) {
+        const prevRev = this._servicesCatalog?.rev;
+        this._servicesCatalog = res;
+        if (resync && (prevRev !== res.rev || force)) {
+          this.syncSub({ immediate: true });
+        }
+      }
+      return res;
+    }).catch((e) => {
+      if (this._servicesInflight === p) this._servicesInflight = null;
+      if (isUnknownOpError(e)) this._servicesUnsupported = true;
+      return null;
+    });
+    this._servicesInflight = p;
+    return p;
+  }
+
   async syncSub({ immediate = true, force = false } = {}) {
     if (!immediate) {
       this._scheduleSub();
@@ -514,16 +777,22 @@ export class WsApi {
     clearTimeout(this._subTimer);
     this._subTimer = 0;
     if (!this._connected || this._subUnsupported) return null;
+    if (this._hasPexDemand() && !this._servicesCatalog && !this._servicesUnsupported && !this._servicesInflight) {
+      this.refreshServices({ resync: true });
+    }
     const mask = this.computeSubMask();
-    if (!force && mask === this._subMaskSent) return null;
-    this._subMaskSent = mask;
+    const core = topicNamesFromMask(mask);
+    const pex = this.computePexSubs();
+    const sig = JSON.stringify({ mask, pex });
+    if (!force && sig === this._subPayloadSent) return null;
+    this._subPayloadSent = sig;
     try {
-      return await this.call('sys.sub', { mask, topics: topicNamesFromMask(mask) });
+      return await this.call('sys.sub', { mask, topics: core, core, pex });
     } catch (e) {
       if (isUnknownOpError(e)) {
         this._subUnsupported = true;
-      } else if (this._subMaskSent === mask) {
-        this._subMaskSent = null;
+      } else if (this._subPayloadSent === sig) {
+        this._subPayloadSent = null;
       }
       return null;
     }
@@ -548,17 +817,23 @@ class NodeView {
     this._node = node;
     this._listeners = new Map();
     this._activeBits = new Map();
+    this._activeTopics = new Map();
     this._interests = new Map();
+    this._interestTopics = new Map();
     this._parked = true;
     this._subCap = null;
     this._subUnsupported = false;
-    this._subMaskSent = null;
+    this._subPayloadSent = null;
     this._subTimer = 0;
+    this._servicesCatalog = null;
+    this._servicesUnsupported = false;
+    this._servicesInflight = null;
   }
 
   get connected() { return this._api.connected; }
   get transport() { return this._api.transport; }
   get parked() { return this._parked; }
+  get servicesCatalog() { return this._servicesCatalog; }
 
   connect() { this._api.connect(); }
 
@@ -580,7 +855,9 @@ class NodeView {
     this._subTimer = 0;
     this._listeners.clear();
     this._activeBits.clear();
+    this._activeTopics.clear();
     this._interests.clear();
+    this._interestTopics.clear();
     this._api._scopes.delete(this._node);
   }
 
@@ -592,32 +869,63 @@ class NodeView {
     if (!this._listeners.has(topic)) this._listeners.set(topic, new Set());
     this._listeners.get(topic).add(fn);
     if (!opts?.passive) {
-      const bit = topicBitFor(opts?.topic || topic);
+      const effective = opts?.topic || topic;
+      const bit = topicBitFor(effective);
+      let changed = false;
       if (bit) {
-        this._activeBits.set(fn, (this._activeBits.get(fn) || 0) | bit);
-        this._scheduleSub();
+        const prev = this._activeBits.get(fn) || 0;
+        if ((prev | bit) !== prev) {
+          this._activeBits.set(fn, prev | bit);
+          changed = true;
+        }
       }
+      if (isPexPattern(effective)) {
+        let set = this._activeTopics.get(fn);
+        if (!set) {
+          set = new Set();
+          this._activeTopics.set(fn, set);
+        }
+        if (!set.has(effective)) {
+          set.add(effective);
+          changed = true;
+        }
+      }
+      if (changed) this._scheduleSub();
     }
     return () => this.off(topic, fn);
   }
 
   off(topic, fn) {
     this._listeners.get(topic)?.delete(fn);
-    if (this._activeBits.delete(fn)) this._scheduleSub();
+    const hadBit = this._activeBits.delete(fn);
+    const hadTop = this._activeTopics.delete(fn);
+    if (hadBit || hadTop) this._scheduleSub();
   }
 
   setInterest(owner, topics) {
     if (!owner) return;
     const mask = topicMaskFromList(topics);
-    const prev = this._interests.get(owner);
+    const prevMask = this._interests.get(owner);
     if (mask) this._interests.set(owner, mask);
     else this._interests.delete(owner);
-    if (prev !== (mask || undefined)) this._scheduleSub();
+
+    const pexList = extractTopicStrings(topics).filter(isPexPattern);
+    const prevSet = this._interestTopics.get(owner);
+    const prevSig = prevSet ? [...prevSet].sort().join('\0') : '';
+    const nextSig = [...new Set(pexList)].sort().join('\0');
+    if (pexList.length) this._interestTopics.set(owner, new Set(pexList));
+    else this._interestTopics.delete(owner);
+
+    if (prevMask !== (mask || undefined) || prevSig !== nextSig) {
+      this._scheduleSub();
+    }
   }
 
   clearInterest(owner) {
     if (!owner) return;
-    if (this._interests.delete(owner)) this._scheduleSub();
+    const a = this._interests.delete(owner);
+    const b = this._interestTopics.delete(owner);
+    if (a || b) this._scheduleSub();
   }
 
   setSubCap(maskOrNull, { immediate = false } = {}) {
@@ -626,6 +934,21 @@ class NodeView {
     this._subCap = next;
     if (immediate) this.syncSub({ immediate: true });
     else this._scheduleSub();
+  }
+
+  _collectPexPatterns() {
+    const out = new Set();
+    for (const set of this._activeTopics.values()) {
+      for (const t of set) out.add(t);
+    }
+    for (const set of this._interestTopics.values()) {
+      for (const t of set) out.add(t);
+    }
+    return out;
+  }
+
+  _hasPexDemand() {
+    return this._activeTopics.size > 0 || this._interestTopics.size > 0;
   }
 
   computeSubMask() {
@@ -637,15 +960,53 @@ class NodeView {
     return mask & TOPIC_MASK_ALL;
   }
 
+  computePexSubs() {
+    const patterns = this._collectPexPatterns();
+    if (!patterns.size) return {};
+    if (this._subCap != null && (this._subCap & TOPIC_BITS.profile) === 0) {
+      const filtered = [];
+      for (const p of patterns) {
+        if (p === 'profile' || p.startsWith('profile.')) continue;
+        filtered.push(p);
+      }
+      return resolvePexSubs(filtered, this._servicesCatalog);
+    }
+    return resolvePexSubs(patterns, this._servicesCatalog);
+  }
+
   _scheduleSub() {
     if (!this.connected || this._subUnsupported) return;
-    if (!this._interests.size && !this._activeBits.size && this._subCap == null && !this._parked) return;
+    if (!this._interests.size && !this._activeBits.size &&
+        !this._activeTopics.size && !this._interestTopics.size &&
+        this._subCap == null && !this._parked) return;
     clearTimeout(this._subTimer);
     this._subTimer = setTimeout(() => {
       this._subTimer = 0;
       this.syncSub({ immediate: true });
     }, this._api._subDebounceMs ?? 60);
     this._subTimer.unref?.();
+  }
+
+  async refreshServices({ force = false, resync = true } = {}) {
+    if (!this.connected || this._servicesUnsupported) return null;
+    if (this._servicesInflight && !force) return this._servicesInflight;
+    const p = this.call('sys.services', {}).then((res) => {
+      if (this._servicesInflight === p) this._servicesInflight = null;
+      if (res && typeof res === 'object' && Array.isArray(res.pex)) {
+        const prevRev = this._servicesCatalog?.rev;
+        this._servicesCatalog = res;
+        if (resync && (prevRev !== res.rev || force)) {
+          this.syncSub({ immediate: true });
+        }
+      }
+      return res;
+    }).catch((e) => {
+      if (this._servicesInflight === p) this._servicesInflight = null;
+      if (isUnknownOpError(e)) this._servicesUnsupported = true;
+      return null;
+    });
+    this._servicesInflight = p;
+    return p;
   }
 
   async syncSub({ immediate = true, force = false } = {}) {
@@ -657,15 +1018,18 @@ class NodeView {
     this._subTimer = 0;
     if (!this.connected || this._subUnsupported) return null;
     const mask = this.computeSubMask();
-    if (!force && mask === this._subMaskSent) return null;
-    this._subMaskSent = mask;
+    const core = topicNamesFromMask(mask);
+    const pex = this.computePexSubs();
+    const sig = JSON.stringify({ mask, pex });
+    if (!force && sig === this._subPayloadSent) return null;
+    this._subPayloadSent = sig;
     try {
-      return await this.call('sys.sub', { mask, topics: topicNamesFromMask(mask) });
+      return await this.call('sys.sub', { mask, topics: core, core, pex });
     } catch (e) {
       if (isUnknownOpError(e)) {
         this._subUnsupported = true;
-      } else if (this._subMaskSent === mask) {
-        this._subMaskSent = null;
+      } else if (this._subPayloadSent === sig) {
+        this._subPayloadSent = null;
       }
       return null;
     }
@@ -674,13 +1038,25 @@ class NodeView {
   _deliver(topic, data) {
     if (topic === '_open') {
       this._subUnsupported = false;
-      this._subMaskSent = null;
-      if (this._interests.size || this._activeBits.size || this._subCap != null) this._scheduleSub();
+      this._subPayloadSent = null;
+      this._servicesCatalog = null;
+      this._servicesUnsupported = false;
+      this._servicesInflight = null;
+      if (this._interests.size || this._activeBits.size ||
+          this._activeTopics.size || this._interestTopics.size ||
+          this._subCap != null) {
+        this._scheduleSub();
+      }
     } else if (topic === '_close') {
       clearTimeout(this._subTimer);
       this._subTimer = 0;
-      this._subMaskSent = null;
+      this._subPayloadSent = null;
       this._subUnsupported = false;
+      this._servicesCatalog = null;
+      this._servicesUnsupported = false;
+      this._servicesInflight = null;
+    } else if (topic === 'pex.changed' && this._hasPexDemand()) {
+      this.refreshServices({ force: true, resync: true });
     }
     for (const fn of this._listeners.get(topic) || []) {
       try { fn(data); } catch (e) { console.error('listener for', topic, e); }

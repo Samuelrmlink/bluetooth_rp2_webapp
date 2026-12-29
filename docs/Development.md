@@ -205,4 +205,4 @@ cd web && node --test
 cd web && npx playwright test
 ```
 
-`run_tests.py` includes the flash-layout agreement check and the PEX host tests. Playwright's config ignores `pexbuild.sim.spec.js`, which needs mcusim.
+`run_tests.py` includes the flash-layout agreement check, the PEX host tests, and the Pipe Protocol v2 subscription firewall & transport isolation tests (see [PIPE_PROTOCOL.md](PIPE_PROTOCOL.md)). Playwright's config ignores `pexbuild.sim.spec.js`, which needs mcusim.

@@ -31,6 +31,8 @@ static ip4_addr_t dest;
 static uint32_t sent_ms, rtt_ms;
 static char dest_str[16];
 static char iface[8];
+static pipe_ref_t s_ping_origin;
+static long       s_ping_rid;
 
 static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
@@ -63,7 +65,11 @@ static struct netif *route_for(const ip4_addr_t *dst) {
 static void emit(void) {
     char b[120];
     ping_status_json(b, sizeof b);
-    api_emit("net.ping", b);
+    if (pipe_ref_valid(s_ping_origin)) {
+        (void)api_emit_to(s_ping_origin, s_ping_rid, "net.ping", b);
+    } else {
+        api_emit("net.ping", b);
+    }
 }
 
 static u8_t ping_recv(void *arg, struct raw_pcb *raw, struct pbuf *p, const ip_addr_t *addr) {
@@ -120,6 +126,8 @@ bool ping_start(const char *ip, const char **why) {
         if (why) { *why = "need an IPv4 address"; }
         return false;
     }
+    s_ping_origin = api_current_pipe();
+    s_ping_rid    = api_current_rpc_id();
     if (state == PING_WAIT) {
         if (why) { *why = "busy"; }
         return false;

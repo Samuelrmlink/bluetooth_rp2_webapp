@@ -242,13 +242,62 @@ void api_reply_err(api_reply_fn reply, void *ctx, long id, const char *code, con
  * central the symbol stays null. */
 void le_on_profile_telemetry(const char *topic, const char *json) __attribute__((weak));
 void gatt_server_ws_emit_masked(uint16_t topic_bit, const char *line) __attribute__((weak));
+void gatt_server_ws_emit_core(uint16_t core_bit, pipe_rate_t rate, const char *line) __attribute__((weak));
+void gatt_server_ws_emit_pex(int mod_slot, int ev_id, pipe_rate_t rate, const char *line) __attribute__((weak));
 uint16_t gatt_server_ws_any_sub_mask(void) __attribute__((weak));
+bool gatt_server_ws_any_wants_pex(int mod_slot, int ev_id) __attribute__((weak));
+void gatt_server_ws_rebind_all_subs(void) __attribute__((weak));
+bool gatt_server_ws_send_to_pipe(pipe_ref_t ref, const char *line) __attribute__((weak));
 bool ble_ws_get_sub_mask(api_reply_fn reply, void *ctx, uint16_t *out) __attribute__((weak));
 bool ble_ws_set_sub_mask(api_reply_fn reply, void *ctx, uint16_t mask) __attribute__((weak));
+pipe_sub_t *ble_ws_pipe_sub(api_reply_fn reply, void *ctx) __attribute__((weak));
+pipe_ref_t ble_ws_pipe_ref(api_reply_fn reply, void *ctx) __attribute__((weak));
 void serial_ws_emit_masked(uint16_t topic_bit, const char *line) __attribute__((weak));
+void serial_ws_emit_core(uint16_t core_bit, pipe_rate_t rate, const char *line) __attribute__((weak));
+void serial_ws_emit_pex(int mod_slot, int ev_id, pipe_rate_t rate, const char *line) __attribute__((weak));
 uint16_t serial_ws_any_sub_mask(void) __attribute__((weak));
+bool serial_ws_any_wants_pex(int mod_slot, int ev_id) __attribute__((weak));
+void serial_ws_rebind_all_subs(void) __attribute__((weak));
+bool serial_ws_send_to_pipe(pipe_ref_t ref, const char *line) __attribute__((weak));
 bool serial_ws_get_sub_mask(void *ctx, uint16_t *out) __attribute__((weak));
 bool serial_ws_set_sub_mask(void *ctx, uint16_t mask) __attribute__((weak));
+pipe_sub_t *serial_ws_pipe_sub(void *ctx) __attribute__((weak));
+pipe_ref_t serial_ws_pipe_ref(void *ctx) __attribute__((weak));
+
+static pipe_ref_t s_cur_pipe;
+static long       s_cur_rpc_id;
+
+pipe_ref_t api_current_pipe(void) { return s_cur_pipe; }
+long api_current_rpc_id(void) { return s_cur_rpc_id; }
+
+static pipe_ref_t resolve_pipe_ref(api_reply_fn reply, void *ctx) {
+    pipe_ref_t r = http_conn_pipe_ref(ctx);
+    if (pipe_ref_valid(r)) { return r; }
+    if (serial_ws_pipe_ref) {
+        r = serial_ws_pipe_ref(ctx);
+        if (pipe_ref_valid(r)) { return r; }
+    }
+    if (ble_ws_pipe_ref) {
+        r = ble_ws_pipe_ref(reply, ctx);
+        if (pipe_ref_valid(r)) { return r; }
+    }
+    pipe_ref_t none = {0, 0, 0, 0};
+    return none;
+}
+
+static pipe_sub_t *client_pipe_sub(api_reply_fn reply, void *ctx) {
+    pipe_sub_t *s = http_conn_pipe_sub(ctx);
+    if (s) { return s; }
+    if (serial_ws_pipe_sub) {
+        s = serial_ws_pipe_sub(ctx);
+        if (s) { return s; }
+    }
+    if (ble_ws_pipe_sub) {
+        s = ble_ws_pipe_sub(reply, ctx);
+        if (s) { return s; }
+    }
+    return NULL;
+}
 
 static uint16_t any_client_sub_mask(void) {
     uint16_t m = http_any_sub_mask();
@@ -257,26 +306,70 @@ static uint16_t any_client_sub_mask(void) {
     return m;
 }
 
+bool api_any_wants_pex(int mod_slot, int ev_id) {
+    if (mod_slot < 0) { return false; }
+    if (http_any_wants_pex(mod_slot, ev_id)) { return true; }
+    if (gatt_server_ws_any_wants_pex && gatt_server_ws_any_wants_pex(mod_slot, ev_id)) { return true; }
+    if (serial_ws_any_wants_pex && serial_ws_any_wants_pex(mod_slot, ev_id)) { return true; }
+    return false;
+}
+
+void api_rebind_all_subs(void) {
+    http_rebind_all_subs();
+    if (gatt_server_ws_rebind_all_subs) { gatt_server_ws_rebind_all_subs(); }
+    if (serial_ws_rebind_all_subs)      { serial_ws_rebind_all_subs(); }
+}
+
 static uint16_t client_get_sub_mask(api_reply_fn reply, void *ctx) {
-    uint16_t m = TOPIC_MASK_DEFAULT_WS;
+    pipe_sub_t *s = client_pipe_sub(reply, ctx);
+    if (s) { return s->core_mask; }
+    uint16_t m = 0;
     if (http_conn_get_sub_mask(ctx, &m)) { return m; }
     if (serial_ws_get_sub_mask && serial_ws_get_sub_mask(ctx, &m)) { return m; }
     if (ble_ws_get_sub_mask && ble_ws_get_sub_mask(reply, ctx, &m)) { return m; }
-    return TOPIC_MASK_DEFAULT_WS;
+    return 0;
 }
 
-static void client_set_sub_mask(api_reply_fn reply, void *ctx, uint16_t mask) {
-    if (http_conn_set_sub_mask(ctx, mask)) { return; }
-    if (serial_ws_set_sub_mask && serial_ws_set_sub_mask(ctx, mask)) { return; }
-    if (ble_ws_set_sub_mask && ble_ws_set_sub_mask(reply, ctx, mask)) { return; }
+bool api_send_line_to(pipe_ref_t origin, const char *line) {
+    if (!pipe_ref_valid(origin) || !line || !line[0]) { return false; }
+    switch (origin.kind) {
+    case PIPE_KIND_WS:
+        return http_send_to_pipe(origin, line);
+    case PIPE_KIND_SERIAL:
+        return serial_ws_send_to_pipe ? serial_ws_send_to_pipe(origin, line) : false;
+    case PIPE_KIND_BLE:
+        return gatt_server_ws_send_to_pipe ? gatt_server_ws_send_to_pipe(origin, line) : false;
+    default:
+        return false;
+    }
+}
+
+bool api_emit_to(pipe_ref_t origin, long rid, const char *topic, const char *json) {
+    if (!pipe_ref_valid(origin) || !topic || !topic[0]) { return false; }
+    int n;
+    if (rid != 0) {
+        n = snprintf(out_buf, sizeof(out_buf), "{\"evt\":\"%s\",\"rid\":%ld,\"data\":%s}",
+                     topic, rid, json ? json : "null");
+    } else {
+        n = snprintf(out_buf, sizeof(out_buf), "{\"evt\":\"%s\",\"data\":%s}",
+                     topic, json ? json : "null");
+    }
+    if (n < 0 || (size_t)n >= sizeof(out_buf)) {
+        return false;
+    }
+    return api_send_line_to(origin, out_buf);
 }
 
 void api_emit_raw_slow(uint16_t topic_bit, const char *line) {
     if (!line || !line[0] || !topic_bit) { return; }
-    if (gatt_server_ws_emit_masked) {
+    if (gatt_server_ws_emit_core) {
+        gatt_server_ws_emit_core(topic_bit, PIPE_RATE_STATE, line);
+    } else if (gatt_server_ws_emit_masked) {
         gatt_server_ws_emit_masked(topic_bit, line);
     }
-    if (serial_ws_emit_masked) {
+    if (serial_ws_emit_core) {
+        serial_ws_emit_core(topic_bit, PIPE_RATE_STATE, line);
+    } else if (serial_ws_emit_masked) {
         serial_ws_emit_masked(topic_bit, line);
     }
 }
@@ -284,35 +377,67 @@ void api_emit_raw_slow(uint16_t topic_bit, const char *line) {
 void api_emit_raw(const char *line) {
     if (!line || !line[0]) { return; }
     uint16_t bit = topic_mask_from_json(line, strlen(line));
-    if (!bit) { bit = TOPIC_BIT_SYS; }
+    if (!bit) { return; }
     if ((any_client_sub_mask() & bit) == 0) { return; }
-    http_broadcast_line_masked(bit, line);
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    (void)http_broadcast_core_drops(bit, PIPE_RATE_STATE, now, line);
     api_emit_raw_slow(bit, line);
 }
 
-int api_emit_status(const char *topic, const char *json) {
+static pipe_rate_t core_bit_default_rate(uint16_t core_bit) {
+    for (unsigned i = 0; i < TOPIC_COUNT; i++) {
+        if (core_bit & (1u << i)) {
+            return topic_mask_idx_is_high_rate(i) ? PIPE_RATE_HIGH : PIPE_RATE_STATE;
+        }
+    }
+    return PIPE_RATE_STATE;
+}
+
+int api_emit_core_status(uint16_t core_bit, pipe_rate_t rate, const char *topic, const char *json) {
     if (le_on_profile_telemetry) { le_on_profile_telemetry(topic, json); }
-    uint16_t bit = topic_mask_bit(topic);
-    if ((any_client_sub_mask() & bit) == 0) { return 0; }
-    /* Reuse out_buf (WS_TX_MAX): api_reply_* and api_emit never nest, because
-     * reply sinks only enqueue bytes onto TCP / BLE / serial and never emit
-     * events. Sharing the 4 KB frame buffer saves 4 KB of SRAM on RP2350. */
+    if (!core_bit || (any_client_sub_mask() & core_bit) == 0) { return 0; }
     int n = snprintf(out_buf, sizeof(out_buf), "{\"evt\":\"%s\",\"data\":%s}",
                      topic, json ? json : "null");
+    uint32_t now = to_ms_since_boot(get_absolute_time());
     if (n < 0 || (size_t)n >= sizeof(out_buf)) {
-        /* Say so rather than emit half an object. */
-        bit = TOPIC_BIT_LOG;
-        if ((any_client_sub_mask() & bit) == 0) { return 1; }
+        if ((any_client_sub_mask() & TOPIC_BIT_LOG) == 0) { return 1; }
         snprintf(out_buf, sizeof(out_buf),
                  "{\"evt\":\"log\",\"data\":{\"level\":\"error\",\"message\":"
                  "\"event %s dropped: %d bytes exceeds the frame buffer\"}}", topic, n);
-        http_broadcast_line_masked(bit, out_buf);
-        api_emit_raw_slow(bit, out_buf);
+        (void)http_broadcast_core_drops(TOPIC_BIT_LOG, PIPE_RATE_STATE, now, out_buf);
+        api_emit_raw_slow(TOPIC_BIT_LOG, out_buf);
         return 1;
     }
-    int drops = http_broadcast_line_masked_drops(bit, out_buf);
-    api_emit_raw_slow(bit, out_buf);
+    int drops = http_broadcast_core_drops(core_bit, rate, now, out_buf);
+    if (gatt_server_ws_emit_core) { gatt_server_ws_emit_core(core_bit, rate, out_buf); }
+    if (serial_ws_emit_core)      { serial_ws_emit_core(core_bit, rate, out_buf); }
     return drops;
+}
+
+int api_emit_pex_status(int mod_slot, int ev_id, pipe_rate_t rate, const char *topic, const char *json) {
+    if (le_on_profile_telemetry) { le_on_profile_telemetry(topic, json); }
+    if (mod_slot < 0 || !api_any_wants_pex(mod_slot, ev_id)) { return 0; }
+    int n = snprintf(out_buf, sizeof(out_buf), "{\"evt\":\"%s\",\"data\":%s}",
+                     topic, json ? json : "null");
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (n < 0 || (size_t)n >= sizeof(out_buf)) {
+        if ((any_client_sub_mask() & TOPIC_BIT_LOG) == 0) { return 1; }
+        snprintf(out_buf, sizeof(out_buf),
+                 "{\"evt\":\"log\",\"data\":{\"level\":\"error\",\"message\":"
+                 "\"event %s dropped: %d bytes exceeds the frame buffer\"}}", topic, n);
+        (void)http_broadcast_core_drops(TOPIC_BIT_LOG, PIPE_RATE_STATE, now, out_buf);
+        api_emit_raw_slow(TOPIC_BIT_LOG, out_buf);
+        return 1;
+    }
+    int drops = http_broadcast_pex_drops(mod_slot, ev_id, rate, now, out_buf);
+    if (gatt_server_ws_emit_pex) { gatt_server_ws_emit_pex(mod_slot, ev_id, rate, out_buf); }
+    if (serial_ws_emit_pex)      { serial_ws_emit_pex(mod_slot, ev_id, rate, out_buf); }
+    return drops;
+}
+
+int api_emit_status(const char *topic, const char *json) {
+    uint16_t bit = topic_mask_bit(topic);
+    return api_emit_core_status(bit, core_bit_default_rate(bit), topic, json);
 }
 
 void api_emit(const char *topic, const char *json) {
@@ -329,9 +454,16 @@ void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {
         return;
     }
 
+    pipe_ref_t prev_pipe = s_cur_pipe;
+    long prev_id = s_cur_rpc_id;
+    s_cur_pipe = resolve_pipe_ref(reply, ctx);
+    s_cur_rpc_id = id;
+
     const op_def_t *def = ops_lookup(op);
     if (def) {
         def->fn(params_of(text), reply, ctx, id);
+        s_cur_pipe = prev_pipe;
+        s_cur_rpc_id = prev_id;
         return;
     }
 #if CONFIG_PEX
@@ -339,6 +471,8 @@ void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {
      * block: a no-Lua image still runs printer_hub and the other PEX apps,
      * and their ops have to answer. */
     if (pex_gw_dispatch(op, params_of(text), reply, ctx, id)) {
+        s_cur_pipe = prev_pipe;
+        s_cur_rpc_id = prev_id;
         return;
     }
 #endif
@@ -347,9 +481,13 @@ void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {
      * ops.register refuses to shadow one, so a client can trust that sys.info
      * always means what the firmware says it means. */
     if (lbind_dispatch(op, params_of(text), reply, ctx, id)) {
+        s_cur_pipe = prev_pipe;
+        s_cur_rpc_id = prev_id;
         return;
     }
 #endif
+    s_cur_pipe = prev_pipe;
+    s_cur_rpc_id = prev_id;
     api_reply_err(reply, ctx, id, "unknown_op", op);
 }
 
@@ -602,8 +740,10 @@ static void op_sys_secret_put(const char *params, api_reply_fn reply, void *ctx,
         return;
     }
 
-    static char body[1024];
-    if (!api_json_str(params, "body", body, sizeof(body))) {
+    char *body = api_scratch();
+    size_t body_cap = api_scratch_size();
+    if (body_cap > 1024u) body_cap = 1024u;
+    if (!api_json_str(params, "body", body, body_cap)) {
         api_reply_err(reply, ctx, id, "bad_request",
                       "need \"body\" (the file contents, as a JSON string)");
         return;
@@ -626,19 +766,29 @@ static void op_sys_secret_put(const char *params, api_reply_fn reply, void *ctx,
     api_reply_ok(reply, ctx, id, r);
 }
 
+static void op_sys_services(const char *params, api_reply_fn reply, void *ctx, long id) {
+    bool compact = false;
+    (void)api_json_bool(params, "compact", &compact);
+    char *buf = api_scratch();
+    size_t cap = api_scratch_size();
+    pipe_catalog_format_json(compact, buf, cap);
+    api_reply_ok(reply, ctx, id, buf);
+}
+
 static void op_sys_sub_common(const char *params, api_reply_fn reply, void *ctx,
                               long id, bool is_unsub) {
-    uint16_t cur = client_get_sub_mask(reply, ctx);
-    uint16_t next = cur;
-    if (!api_parse_sub_params(params, is_unsub, cur, &next)) {
-        api_reply_err(reply, ctx, id, "bad_request", "need \"topics\" array or \"mask\"");
+    pipe_sub_t *sub = client_pipe_sub(reply, ctx);
+    pipe_sub_t tmp;
+    if (!sub) {
+        pipe_sub_reset(&tmp);
+        sub = &tmp;
+    }
+    if (!pipe_sub_apply_json(sub, params, is_unsub)) {
+        api_reply_err(reply, ctx, id, "bad_request", "invalid subscription params");
         return;
     }
-    client_set_sub_mask(reply, ctx, next);
-    char topics[140];
-    topic_mask_format_json(next, topics, sizeof(topics));
-    char r[192];
-    snprintf(r, sizeof(r), "{\"mask\":%u,\"topics\":%s}", (unsigned)next, topics);
+    char *r = api_scratch();
+    pipe_sub_format_json(sub, r, api_scratch_size());
     api_reply_ok(reply, ctx, id, r);
 }
 
@@ -652,11 +802,12 @@ static void op_sys_unsub(const char *params, api_reply_fn reply, void *ctx, long
 
 static void op_sys_ping(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
-    char r[96];
-    snprintf(r, sizeof(r), "{\"uptime_ms\":%lu,\"dropped\":%lu,\"sub_mask\":%u}",
+    char r[128];
+    snprintf(r, sizeof(r), "{\"uptime_ms\":%lu,\"dropped\":%lu,\"sub_mask\":%u,\"rev\":%lu}",
              (unsigned long)to_ms_since_boot(get_absolute_time()),
              (unsigned long)http_conn_dropped(ctx),
-             (unsigned)client_get_sub_mask(reply, ctx));
+             (unsigned)client_get_sub_mask(reply, ctx),
+             (unsigned long)pipe_catalog_rev());
     api_reply_ok(reply, ctx, id, r);
 }
 
@@ -684,6 +835,7 @@ static const op_def_t sys_ops[] = {
     { "sys.fault", op_sys_fault },
     { "sys.reboot", op_sys_reboot },
     { "sys.secret_put", op_sys_secret_put },
+    { "sys.services", op_sys_services },
     { "sys.sub", op_sys_sub },
     { "sys.unsub", op_sys_unsub },
     { "sys.ping", op_sys_ping },

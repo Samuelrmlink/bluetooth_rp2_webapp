@@ -26,6 +26,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "api/pipe_sub.h"
 #include "ble_pex.h"
 #include "board.h"
 #include "fs_lfs.h"
@@ -116,7 +117,21 @@ typedef struct {
 
 static bus_op_t           s_ops[BUS_OPS];
 static bus_stream_t       s_streams[BUS_STREAMS];
+static pex_mod_t         *s_cat_mod[PIPE_PEX_SLOTS];
 static pex_bus_builtin_fn s_builtin_hook;
+
+static int mod_ensure_cat_slot(pex_mod_t *m) {
+    if (!m) return -1;
+    for (int i = 0; i < (int)PIPE_PEX_SLOTS; i++) {
+        if (s_cat_mod[i] == m) return i;
+    }
+    int slot = pipe_catalog_register_mod(pex_name(m));
+    if (slot >= 0) {
+        s_cat_mod[slot] = m;
+        http_api_rebind_all_subs();
+    }
+    return slot;
+}
 
 /* Namespaces http_api.c answers itself. A module cannot take these. */
 static const char *const BUILTIN[] = {
@@ -160,6 +175,7 @@ int pex_bus_op(const char *name, pex_op_fn fn, void *arg) {
     free_slot->mod = m;
     free_slot->fn  = fn;
     free_slot->arg = arg;
+    (void)mod_ensure_cat_slot(m);
     return PEX_OK;
 }
 
@@ -174,8 +190,61 @@ int pex_bus_op_remove(const char *name) {
     return PEX_ENOENT;
 }
 
+int pex_bus_declare_events(const pex_ev_desc_t *evs, uint32_t count) {
+    pex_mod_t *m = pex_self();
+    if (!m || (!evs && count > 0u)) return PEX_EINVAL;
+    int slot = mod_ensure_cat_slot(m);
+    if (slot < 0) return PEX_ENOMEM;
+    if (count > PIPE_PEX_EV_MAX) count = PIPE_PEX_EV_MAX;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!evs[i].topic || !evs[i].topic[0]) continue;
+        pipe_rate_t r = (evs[i].rate <= (uint8_t)PIPE_RATE_BURST)
+            ? (pipe_rate_t)evs[i].rate : PIPE_RATE_MED;
+        (void)pipe_catalog_declare_event(slot, evs[i].topic, r);
+    }
+    http_api_rebind_all_subs();
+    return PEX_OK;
+}
+
+uint64_t pex_bus_caller(void) {
+    return pipe_ref_pack(http_api_current_pipe());
+}
+
+int32_t pex_bus_caller_id(void) {
+    return (int32_t)http_api_current_rpc_id();
+}
+
+int pex_bus_emit_to(uint64_t caller, int32_t rid, const char *topic, const char *json) {
+    if (!topic || !*topic) return PEX_EINVAL;
+    pipe_ref_t ref = pipe_ref_unpack(caller);
+    if (!pipe_ref_valid(ref)) return PEX_ENOENT;
+    return http_api_emit_to(ref, (long)rid, topic, json && *json ? json : "null")
+        ? PEX_OK : PEX_ENOENT;
+}
+
+int pex_bus_has_subs(const char *topic) {
+    pex_mod_t *m = pex_self();
+    if (!m) return 0;
+    int slot = mod_ensure_cat_slot(m);
+    if (slot < 0) return 0;
+    int ev_id = -1;
+    if (topic && *topic) {
+        ev_id = pipe_catalog_resolve_event(slot, topic, NULL);
+    }
+    return http_api_any_wants_pex(slot, ev_id) ? 1 : 0;
+}
+
 int pex_bus_emit(const char *topic, const char *json) {
     if (!topic || !*topic) return PEX_EINVAL;
+    pex_mod_t *m = pex_self();
+    if (m) {
+        int slot = mod_ensure_cat_slot(m);
+        if (slot < 0) return PEX_OK;
+        pipe_rate_t rate = PIPE_RATE_MED;
+        int ev_id = pipe_catalog_resolve_event(slot, topic, &rate);
+        http_api_emit_pex(slot, ev_id, rate, topic, json && *json ? json : "null");
+        return PEX_OK;
+    }
     http_api_emit(topic, json && *json ? json : "null");
     return PEX_OK;
 }
@@ -631,5 +700,12 @@ void pex_esp_unload(pex_mod_t *m) {
     }
     for (int i = 0; i < BUS_STREAMS; i++) {
         if (s_streams[i].mod == m) memset(&s_streams[i], 0, sizeof s_streams[i]);
+    }
+    for (int i = 0; i < (int)PIPE_PEX_SLOTS; i++) {
+        if (s_cat_mod[i] == m) {
+            s_cat_mod[i] = NULL;
+            pipe_catalog_unregister_mod(i);
+            http_api_rebind_all_subs();
+        }
     }
 }

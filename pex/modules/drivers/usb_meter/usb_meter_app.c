@@ -31,6 +31,11 @@ PEX_WEAK_IMPORT(pex_fs_close);
 PEX_WEAK_IMPORT(pex_psram_info);
 PEX_WEAK_IMPORT(pex_psram_alloc);
 PEX_WEAK_IMPORT(pex_psram_free);
+PEX_WEAK_IMPORT(pex_bus_declare_events);
+PEX_WEAK_IMPORT(pex_bus_caller);
+PEX_WEAK_IMPORT(pex_bus_caller_id);
+PEX_WEAK_IMPORT(pex_bus_emit_to);
+PEX_WEAK_IMPORT(pex_bus_has_subs);
 
 #define UM_CFG_PATH          "lfs:/cfg/usb_meter.json"
 #define UM_UI_ID             "usb_meter"
@@ -199,6 +204,8 @@ typedef struct {
     char     serial[32];
     char     session_id[32];
     char     client_id[16];
+    uint64_t caller;
+    int32_t  rid;
 } um_qjob_req_t;
 
 /* PSRAM-backed query & live-batch staging workspace (zero static SRAM impact) */
@@ -236,6 +243,8 @@ typedef struct {
     uint16_t        mrol_max_out;
     uint32_t        pd_matched;     /* matched PD records for time-filtered MPD queries */
     uint32_t        query_id;
+    uint64_t        caller;
+    int32_t         rid;
     int             fd;
     char            path[128];
     char            serial[32];
@@ -1269,6 +1278,11 @@ static void emit_roster(void) {
 
 static void emit_adc_batch(um_meter_t *m) {
     if (m->batch.pts == 0u || m->batch.len == 0u) { return; }
+    if (pex_avail(pex_bus_has_subs) && !pex_bus_has_subs("usb_meter.adc")) {
+        meter_live_batch_reset(&m->batch);
+        m->last_adc_emit_ms = pex_ms();
+        return;
+    }
     uint8_t fmt = (m->batch.fmt == 2u) ? 2u : 1u;
     uint32_t stride = (uint32_t)meter_live_batch_stride(fmt, m->desc.n_channels);
     int use_psram = (s_um.qbuf != NULL);
@@ -1321,6 +1335,10 @@ static void emit_adc_batch(um_meter_t *m) {
 
 static void emit_readout(um_meter_t *m) {
     if (!m->have_sample) { return; }
+    if (pex_avail(pex_bus_has_subs) && !pex_bus_has_subs("usb_meter.readout")) {
+        m->last_readout_ms = pex_ms();
+        return;
+    }
     pex_jw_t w;
     pex_jw_init(&w, s_emit_buf, UM_LIVE_FRAME_MAX);
     pex_jw_obj(&w, NULL);
@@ -1347,6 +1365,11 @@ static void emit_readout(um_meter_t *m) {
 
 static void emit_pd_batch(um_meter_t *m) {
     if (m->pd_q_cnt == 0u) { return; }
+    if (pex_avail(pex_bus_has_subs) && !pex_bus_has_subs("usb_meter.pd")) {
+        m->pd_q_head = 0u;
+        m->pd_q_cnt = 0u;
+        return;
+    }
     pex_jw_t w;
     pex_jw_init(&w, s_emit_buf, UM_LIVE_FRAME_MAX);
     pex_jw_obj(&w, NULL);
@@ -1624,7 +1647,15 @@ static int encode_mrol_fmt4_json(char *out_json, size_t out_cap, uint16_t max_fr
 }
 
 /* ---- Superseding helpers ------------------------------------------------- */
-static void qjob_emit_cancelled(uint32_t query_id, uint8_t is_mpd) {
+static void qjob_bus_emit(uint64_t caller, int32_t rid, const char *topic, const char *json) {
+    if (caller != 0u && pex_avail(pex_bus_emit_to)) {
+        (void)pex_bus_emit_to(caller, rid, topic, json);
+        return;
+    }
+    (void)pex_bus_emit(topic, json);
+}
+
+static void qjob_emit_cancelled(uint32_t query_id, uint8_t is_mpd, uint64_t caller, int32_t rid) {
     if (query_id == 0u) { return; }
     pex_jw_t w;
     pex_jw_init(&w, s_emit_buf, UM_QUERY_FRAME_MAX);
@@ -1634,7 +1665,7 @@ static void qjob_emit_cancelled(uint32_t query_id, uint8_t is_mpd) {
     pex_jw_bool(&w, "done", 1);
     pex_jw_end(&w);
     if (pex_jw_finish(&w) > 0) {
-        pex_bus_emit(is_mpd ? "usb_meter.pd_chunk" : "usb_meter.log_chunk", s_emit_buf);
+        qjob_bus_emit(caller, rid, is_mpd ? "usb_meter.pd_chunk" : "usb_meter.log_chunk", s_emit_buf);
     }
 }
 
@@ -1643,6 +1674,8 @@ static void qjob_load_req(const um_qjob_req_t *req) {
     memset(q, 0, sizeof(*q));
     q->fd = -1;
     q->query_id = req->query_id;
+    q->caller = req->caller;
+    q->rid = req->rid;
     q->is_mpd = req->is_mpd;
     q->tier = req->tier;
     q->ch_mask = req->ch_mask;
@@ -1677,31 +1710,38 @@ static int qjob_is_swappable(um_qjob_state_t st) {
            st == QJOB_MROL_QUEUED || st == QJOB_YIELDED;
 }
 
-static int qjob_submit_req(const um_qjob_req_t *req, int supersede, char *reply, size_t cap) {
+static int qjob_submit_req(const um_qjob_req_t *req_in, int supersede, char *reply, size_t cap) {
+    um_qjob_req_t req = *req_in;
+    req.caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
+    req.rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
     if (s_um.qjob.state == QJOB_IDLE) {
-        qjob_load_req(req);
+        qjob_load_req(&req);
     } else if (!supersede) {
         return reply_err(reply, cap, "busy", "another SD query is in progress");
     } else if (qjob_is_swappable(s_um.qjob.state)) {
         if (s_um.qjob_next.valid) {
-            qjob_emit_cancelled(s_um.qjob_next.query_id, s_um.qjob_next.is_mpd);
+            qjob_emit_cancelled(s_um.qjob_next.query_id, s_um.qjob_next.is_mpd,
+                                s_um.qjob_next.caller, s_um.qjob_next.rid);
             s_um.qjob_next.valid = 0u;
         }
         uint32_t old_id = s_um.qjob.query_id;
         uint8_t was_mpd = s_um.qjob.is_mpd;
+        uint64_t old_caller = s_um.qjob.caller;
+        int32_t old_rid = s_um.qjob.rid;
         if (s_um.qjob.fd >= 0) {
             pex_fs_close(s_um.qjob.fd);
             s_um.qjob.fd = -1;
         }
         s_um.qjob.state = QJOB_IDLE;
-        qjob_emit_cancelled(old_id, was_mpd);
-        qjob_load_req(req);
+        qjob_emit_cancelled(old_id, was_mpd, old_caller, old_rid);
+        qjob_load_req(&req);
     } else {
         /* SD op is mid-flight: cancel on callback completion and swap in req */
         if (s_um.qjob_next.valid) {
-            qjob_emit_cancelled(s_um.qjob_next.query_id, s_um.qjob_next.is_mpd);
+            qjob_emit_cancelled(s_um.qjob_next.query_id, s_um.qjob_next.is_mpd,
+                                s_um.qjob_next.caller, s_um.qjob_next.rid);
         }
-        s_um.qjob_next = *req;
+        s_um.qjob_next = req;
         s_um.qjob_next.valid = 1u;
         s_um.qjob.cancel_pending = 1u;
     }
@@ -1710,8 +1750,8 @@ static int qjob_submit_req(const um_qjob_req_t *req, int supersede, char *reply,
     pex_jw_init(&w, reply, cap);
     pex_jw_obj(&w, NULL);
     pex_jw_bool(&w, "pending", 1);
-    pex_jw_int(&w, "query_id", (int64_t)req->query_id);
-    pex_jw_str(&w, "event", req->is_mpd ? "usb_meter.pd_chunk" : "usb_meter.log_chunk");
+    pex_jw_int(&w, "query_id", (int64_t)req.query_id);
+    pex_jw_str(&w, "event", req.is_mpd ? "usb_meter.pd_chunk" : "usb_meter.log_chunk");
     pex_jw_end(&w);
     int n = pex_jw_finish(&w);
     return n < 0 ? PEX_ENOSPC : n;
@@ -1733,7 +1773,7 @@ static void qjob_abort(int err_rc) {
     pex_jw_bool(&w, "done", 1);
     pex_jw_end(&w);
     if (pex_jw_finish(&w) > 0) {
-        pex_bus_emit(q->is_mpd ? "usb_meter.pd_chunk" : "usb_meter.log_chunk", s_emit_buf);
+        qjob_bus_emit(q->caller, q->rid, q->is_mpd ? "usb_meter.pd_chunk" : "usb_meter.log_chunk", s_emit_buf);
     }
     q->state = QJOB_IDLE;
     qjob_promote_next();
@@ -1802,7 +1842,7 @@ static void qjob_emit_mlog_result(void) {
     pex_jw_str(&w, "b64", b64_len ? bbuf : "");
     pex_jw_end(&w);
     if (pex_jw_finish(&w) > 0) {
-        pex_bus_emit("usb_meter.log_chunk", ebuf);
+        qjob_bus_emit(q->caller, q->rid, "usb_meter.log_chunk", ebuf);
     } else {
         qjob_abort(PEX_ENOSPC);
         return;
@@ -1939,7 +1979,7 @@ static void qjob_emit_mpd_result(um_qjob_t *q) {
     pex_jw_bool(&w, "done", is_done);
     pex_jw_raw(&w, "events", s_b64_buf);
     pex_jw_end(&w);
-    if (pex_jw_finish(&w) > 0) { pex_bus_emit("usb_meter.pd_chunk", s_emit_buf); }
+    if (pex_jw_finish(&w) > 0) { qjob_bus_emit(q->caller, q->rid, "usb_meter.pd_chunk", s_emit_buf); }
     q->state = QJOB_IDLE;
     qjob_promote_next();
 }
@@ -2092,7 +2132,7 @@ static void qjob_emit_mrol_result(um_qjob_t *q, const char *source) {
         qbuf_recs(), q->mrol_n_out, cnext, done, q->desc_order,
         qbuf_wire(), qbuf_wire_cap(), qbuf_b64(), qbuf_b64_cap());
     if (jlen > 0) {
-        pex_bus_emit("usb_meter.log_chunk", ebuf);
+        qjob_bus_emit(q->caller, q->rid, "usb_meter.log_chunk", ebuf);
     } else {
         qjob_abort(jlen < 0 ? jlen : PEX_ENOSPC);
         return;
@@ -2511,13 +2551,15 @@ static void qjob_cb(void *arg, int rc) {
         }
         uint32_t old_id = q->query_id;
         uint8_t was_mpd = q->is_mpd;
+        uint64_t old_caller = q->caller;
+        int32_t old_rid = q->rid;
         if (q->fd >= 0) {
             pex_fs_close(q->fd);
             q->fd = -1;
         }
         q->state = QJOB_IDLE;
         q->cancel_pending = 0u;
-        qjob_emit_cancelled(old_id, was_mpd);
+        qjob_emit_cancelled(old_id, was_mpd, old_caller, old_rid);
         qjob_promote_next();
         return;
     }
@@ -4669,6 +4711,16 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("usb_meter.log_control",  op_log_control,  NULL);
         pex_bus_op("usb_meter.log_delete",   op_log_delete,   NULL);
         pex_bus_op("usb_meter.dfu_status",   op_dfu_status,   NULL);
+        if (pex_avail(pex_bus_declare_events)) {
+            static const pex_ev_desc_t k_evs[] = {
+                { "usb_meter.readout", PEX_EV_HIGH,  0u },
+                { "usb_meter.adc",     PEX_EV_BURST, 0u },
+                { "usb_meter.pd",      PEX_EV_BURST, 0u },
+                { "usb_meter.roster",  PEX_EV_STATE, 0u },
+                { "usb_meter.warn",    PEX_EV_STATE, 0u },
+            };
+            (void)pex_bus_declare_events(k_evs, (uint32_t)(sizeof(k_evs) / sizeof(k_evs[0])));
+        }
         return PEX_OK;
 
     case PEX_APP_RUN:

@@ -25,6 +25,7 @@
 #endif
 
 PEX_WEAK_IMPORT(pex_bus_call);
+PEX_WEAK_IMPORT(pex_bus_declare_events);
 PEX_WEAK_IMPORT(pex_pio_load);
 PEX_WEAK_IMPORT(pex_gpio_claim);
 
@@ -2134,6 +2135,13 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
             if (rc < 0) { stop_all(); return rc; }
             rc = pex_bus_op("esp_flasher.rollback", op_rollback, NULL);
             if (rc < 0) { stop_all(); return rc; }
+            if (pex_avail(pex_bus_declare_events)) {
+                static const pex_ev_desc_t k_evs[] = {
+                    { "esp_flasher.progress", PEX_EV_HIGH,  0u },
+                    { "esp_flasher.event",    PEX_EV_STATE, 0u },
+                };
+                (void)pex_bus_declare_events(k_evs, 2u);
+            }
             s_app.ops_registered = 1;
         }
 

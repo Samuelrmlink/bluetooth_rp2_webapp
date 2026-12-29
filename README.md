@@ -25,6 +25,7 @@ BTGW Firmware Core (Wi-Fi / BLE / USB Host / Ethernet / WireGuard / LittleFS / S
 ```
 
 - **Backend PEX over WebSocket**: When a PEX module loads, it plugs its own ops and event topics directly into the firmware's WebSocket router and announces any browser windows via `ui.list`. Connected webapps (or CLI tools) invoke module ops and receive streamed events over the same `/ws` socket — locally or transparently proxied to another BTGW board on the LAN — without reflashing the base firmware.
+- **Default-deny subscription firewall ([docs/PIPE_PROTOCOL.md](docs/PIPE_PROTOCOL.md))**: Every transport pipe (WebSocket, BLE NUS, USB Serial, UART, and peer forwarding) starts silent (`0x0000`). Clients discover available core domains and loaded PEX event topics via `sys.services` and subscribe only to what they need via `sys.sub` (with optional per-pipe rate throttling and strict originating-pipe routing for async RPC replies).
 - **Headless operation**: Browser sessions are optional. Once configured, BTGW's networking, WireGuard tunnel, PEX drivers, SD logging, and Lua automations continue running autonomously with no client attached.
 
 ---
@@ -140,6 +141,7 @@ RP2 boards configure options via `Kconfig` + `configs/*_defconfig`; ESP32-C5/C6 
 - **[BUILD.md](BUILD.md)** — Building firmware (RP2 & ESP32), web asset packs, PEX modules, signing, and flashing
 - **[OTA.md](OTA.md)** — Dual-slot OTA, try-before-you-buy confirmation, and delta updates
 - **[docs/Capabilities.md](docs/Capabilities.md)** — Per-chip feature matrix
+- **[docs/PIPE_PROTOCOL.md](docs/PIPE_PROTOCOL.md)** — Pipe Protocol v2: default-deny subscription firewall, `sys.services` discovery, `sys.sub`/`sys.unsub`, Class 2 origin routing, and PEX/Webapp/CLI guides
 - **[docs/pex-api-guide.md](docs/pex-api-guide.md)** & **[docs/pex-format.md](docs/pex-format.md)** — Writing PEX modules and binary format
 - **[docs/lua-net-fs.md](docs/lua-net-fs.md)** — Lua runtime, networking, and filesystem API
 - **[docs/network.md](docs/network.md)**, **[docs/sd.md](docs/sd.md)**, **[docs/serial-transport.md](docs/serial-transport.md)**, **[docs/Development.md](docs/Development.md)** — Architecture and subsystem guides

@@ -54,6 +54,7 @@ set(c5_srcs
         "http_api.c"
         "../../src/api/json_escape.c"
         "../../src/api/topic_mask.c"
+        "../../src/api/pipe_sub.c"
         "mdns_adv.c"
         "peer_fwd.c"
         "peer_http_proxy.c"

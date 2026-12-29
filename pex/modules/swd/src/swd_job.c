@@ -12,6 +12,9 @@
 
 PEX_WEAK_IMPORT(pex_bus_stream_reg);
 PEX_WEAK_IMPORT(pex_bus_stream_unreg);
+PEX_WEAK_IMPORT(pex_bus_caller);
+PEX_WEAK_IMPORT(pex_bus_caller_id);
+PEX_WEAK_IMPORT(pex_bus_emit_to);
 
 #ifndef CONFIG_SWD_MAX_INFLIGHT
 #define CONFIG_SWD_MAX_INFLIGHT 4
@@ -77,6 +80,8 @@ typedef struct {
     uint32_t bin_addr;
     uint8_t  bin_verify;
     uint8_t  bin_reset;
+    uint64_t caller;
+    int32_t  rid;
 } job_slot_t;
 
 static struct {
@@ -255,7 +260,13 @@ static void emit_step(const job_slot_t *slot, int step, int rc, uint32_t done, u
         pex_jw_int(&w, "bytes_total", (int64_t)total);
     }
     pex_jw_end(&w);
-    if (pex_jw_finish(&w) > 0) { pex_bus_emit("swd.job.step", buf); }
+    if (pex_jw_finish(&w) > 0) {
+        if (slot->caller != 0u && pex_avail(pex_bus_emit_to)) {
+            (void)pex_bus_emit_to(slot->caller, slot->rid, "swd.job.step", buf);
+        } else {
+            (void)pex_bus_emit("swd.job.step", buf);
+        }
+    }
 }
 
 static void close_active_files(void) {
@@ -305,7 +316,13 @@ static void finish_active(int rc) {
     pex_jw_int(&w, "step", s_job.step_idx);
     if (rlen > 0) { pex_jw_raw(&w, "results", s_job.res_buf); }
     pex_jw_end(&w);
-    if (pex_jw_finish(&w) > 0) { pex_bus_emit("swd.job.done", ev); }
+    if (pex_jw_finish(&w) > 0) {
+        if (slot->caller != 0u && pex_avail(pex_bus_emit_to)) {
+            (void)pex_bus_emit_to(slot->caller, slot->rid, "swd.job.done", ev);
+        } else {
+            (void)pex_bus_emit("swd.job.done", ev);
+        }
+    }
 
     free_slot(slot);
     s_job.head = (s_job.head + 1) % CONFIG_SWD_MAX_INFLIGHT;
@@ -1774,6 +1791,8 @@ int swd_job_submit(const char *params_json, char *reply, size_t cap) {
     }
 
     slot->used = 1;
+    slot->caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
+    slot->rid    = pex_avail(pex_bus_caller_id) ? pex_bus_caller_id() : 0;
     s_job.count++;
 
     pex_jw_t w;

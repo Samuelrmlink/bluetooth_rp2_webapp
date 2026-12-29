@@ -213,9 +213,6 @@ size_t ble_pex_ws_take(char *dst, size_t cap, uint16_t *conn_out) {
 void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len) {
     (void)conn; (void)line; (void)len;
 }
-void ble_pex_ws_broadcast_line(const char *line, size_t len) {
-    (void)line; (void)len;
-}
 bool ble_pex_ws_has_subs(void) { return false; }
 int ble_pex_ws_list_subs(uint16_t *conns, int max) { (void)conns; (void)max; return 0; }
 
@@ -4802,28 +4799,6 @@ void ble_pex_ws_send_line(uint16_t conn, const char *line, size_t len) {
     }
     taskEXIT_CRITICAL(&s_mux);
     if (sub && vh) ws_notify_chunked(conn, vh, line, len);
-}
-
-void ble_pex_ws_broadcast_line(const char *line, size_t len) {
-    if (!s_ws_svc_live || s_ws_tx_slot < 0 || !line || !len) return;
-    uint16_t vh = 0;
-    uint16_t conns[NLINK];
-    int ncon = 0;
-    uint32_t now = pex_port_ms();
-    taskENTER_CRITICAL(&s_mux);
-    if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
-        vh = s_gchrs[s_ws_tx_slot].val_handle;
-        for (int i = 0; i < NLINK; i++) {
-            if (s_link[i].used && s_link[i].role == PEX_BT_ROLE_PERIPHERAL && s_gchrs[s_ws_tx_slot].subs[i]) {
-                (void)pipe_health_poll(&s_ws_health[i], now, PIPE_RX_IDLE_TIMEOUT_MS, 0u);
-                if (pipe_health_is_active(&s_ws_health[i])) {
-                    conns[ncon++] = s_link[i].handle;
-                }
-            }
-        }
-    }
-    taskEXIT_CRITICAL(&s_mux);
-    for (int i = 0; i < ncon; i++) ws_notify_chunked(conns[i], vh, line, len);
 }
 
 #endif

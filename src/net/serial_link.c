@@ -67,7 +67,8 @@ typedef struct {
     bool          line_overflow;
     serial_mode_t mode;
     bool          was_connected;
-    uint16_t      sub_mask;
+    uint32_t      epoch;
+    pipe_sub_t    sub;
     pipe_health_t health;
 #if CONFIG_OTA || CONFIG_OTA_RP2040
     smp_serial_rx_t smp_rx;
@@ -286,7 +287,9 @@ static void port_reset_session(serial_port_t *p) {
     p->line_len = 0;
     p->line_overflow = false;
     p->mode = SERIAL_MODE_NONE;
-    p->sub_mask = TOPIC_MASK_DEFAULT_SLOW;
+    p->epoch++;
+    if (p->epoch == 0u) { p->epoch = 1u; }
+    pipe_sub_reset(&p->sub);
     pipe_health_reset(&p->health);
 #if CONFIG_SERIAL_UART
     if (p->kind == PORT_KIND_UART) {
@@ -405,41 +408,75 @@ static void port_feed_byte(serial_port_t *p, uint8_t ch) {
     }
 }
 
-void serial_ws_emit_masked(uint16_t topic_bit, const char *line) {
-    if (!topic_bit || !line || !line[0]) {
-        return;
-    }
-    size_t len = strlen(line);
-    uint32_t now = serial_now_ms();
+static void serial_emit_to_port_nonblock(serial_port_t *p, const char *line, size_t len, uint32_t now) {
 #if CONFIG_SERIAL_USB_CDC
-    if (s_cdc_port.mode == SERIAL_MODE_JSON &&
-        pipe_health_is_active(&s_cdc_port.health) &&
-        (s_cdc_port.sub_mask & topic_bit) != 0 &&
-        tud_cdc_n_ready(0)) {
+    if (p->kind == PORT_KIND_CDC) {
+        if (!tud_cdc_n_ready(0)) { return; }
         if (tud_cdc_n_write_available(0) >= len + 1u) {
             tud_cdc_n_write(0, line, (uint32_t)len);
             tud_cdc_n_write_char(0, '\n');
             tud_cdc_n_write_flush(0);
-            pipe_health_on_tx_ok(&s_cdc_port.health, now);
-        } else if (pipe_health_on_tx_blocked(&s_cdc_port.health, now, PIPE_TX_STALL_MS)) {
-            port_reset_session(&s_cdc_port);
+            pipe_health_on_tx_ok(&p->health, now);
+        } else if (pipe_health_on_tx_blocked(&p->health, now, PIPE_TX_STALL_MS)) {
+            port_reset_session(p);
         }
+        return;
     }
 #endif
 #if CONFIG_SERIAL_UART
-    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
-        pipe_health_is_active(&s_uart_port.health) &&
-        (s_uart_port.sub_mask & topic_bit) != 0) {
+    if (p->kind == PORT_KIND_UART && s_uart_ok) {
         if (uart_tx_enqueue_nonblock((const uint8_t *)line, len, true) != 0 &&
-            !pipe_health_is_active(&s_uart_port.health)) {
-            port_reset_session(&s_uart_port);
+            !pipe_health_is_active(&p->health)) {
+            port_reset_session(p);
         }
     }
 #endif
 }
 
-void serial_ws_emit(const char *line) {
-    serial_ws_emit_masked(TOPIC_MASK_ALL, line);
+void serial_ws_emit_core(uint16_t core_bit, pipe_rate_t rate, const char *line) {
+    if (!core_bit || !line || !line[0]) { return; }
+    size_t len = strlen(line);
+    uint32_t now = serial_now_ms();
+#if CONFIG_SERIAL_USB_CDC
+    if (s_cdc_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_cdc_port.health) &&
+        tud_cdc_n_ready(0) &&
+        pipe_sub_allows_core(&s_cdc_port.sub, core_bit, rate, now)) {
+        serial_emit_to_port_nonblock(&s_cdc_port, line, len, now);
+    }
+#endif
+#if CONFIG_SERIAL_UART
+    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_uart_port.health) &&
+        pipe_sub_allows_core(&s_uart_port.sub, core_bit, rate, now)) {
+        serial_emit_to_port_nonblock(&s_uart_port, line, len, now);
+    }
+#endif
+}
+
+void serial_ws_emit_pex(int mod_slot, int ev_id, pipe_rate_t rate, const char *line) {
+    if (mod_slot < 0 || !line || !line[0]) { return; }
+    size_t len = strlen(line);
+    uint32_t now = serial_now_ms();
+#if CONFIG_SERIAL_USB_CDC
+    if (s_cdc_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_cdc_port.health) &&
+        tud_cdc_n_ready(0) &&
+        pipe_sub_allows_pex(&s_cdc_port.sub, mod_slot, ev_id, rate, now)) {
+        serial_emit_to_port_nonblock(&s_cdc_port, line, len, now);
+    }
+#endif
+#if CONFIG_SERIAL_UART
+    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_uart_port.health) &&
+        pipe_sub_allows_pex(&s_uart_port.sub, mod_slot, ev_id, rate, now)) {
+        serial_emit_to_port_nonblock(&s_uart_port, line, len, now);
+    }
+#endif
+}
+
+void serial_ws_emit_masked(uint16_t topic_bit, const char *line) {
+    serial_ws_emit_core(topic_bit, PIPE_RATE_STATE, line);
 }
 
 uint16_t serial_ws_any_sub_mask(void) {
@@ -448,16 +485,44 @@ uint16_t serial_ws_any_sub_mask(void) {
     if (s_cdc_port.mode == SERIAL_MODE_JSON &&
         pipe_health_is_active(&s_cdc_port.health) &&
         tud_cdc_n_ready(0)) {
-        m |= s_cdc_port.sub_mask;
+        m |= s_cdc_port.sub.core_mask;
     }
 #endif
 #if CONFIG_SERIAL_UART
     if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
         pipe_health_is_active(&s_uart_port.health)) {
-        m |= s_uart_port.sub_mask;
+        m |= s_uart_port.sub.core_mask;
     }
 #endif
     return m;
+}
+
+bool serial_ws_any_wants_pex(int mod_slot, int ev_id) {
+#if CONFIG_SERIAL_USB_CDC
+    if (s_cdc_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_cdc_port.health) &&
+        tud_cdc_n_ready(0) &&
+        pipe_sub_wants_pex(&s_cdc_port.sub, mod_slot, ev_id)) {
+        return true;
+    }
+#endif
+#if CONFIG_SERIAL_UART
+    if (s_uart_ok && s_uart_port.mode == SERIAL_MODE_JSON &&
+        pipe_health_is_active(&s_uart_port.health) &&
+        pipe_sub_wants_pex(&s_uart_port.sub, mod_slot, ev_id)) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+void serial_ws_rebind_all_subs(void) {
+#if CONFIG_SERIAL_USB_CDC
+    pipe_sub_rebind(&s_cdc_port.sub);
+#endif
+#if CONFIG_SERIAL_UART
+    pipe_sub_rebind(&s_uart_port.sub);
+#endif
 }
 
 static serial_port_t *serial_port_from_ctx(void *ctx) {
@@ -471,17 +536,50 @@ static serial_port_t *serial_port_from_ctx(void *ctx) {
     return NULL;
 }
 
+pipe_sub_t *serial_ws_pipe_sub(void *ctx) {
+    serial_port_t *p = serial_port_from_ctx(ctx);
+    return p ? &p->sub : NULL;
+}
+
+pipe_ref_t serial_ws_pipe_ref(void *ctx) {
+    pipe_ref_t r = {0, 0, 0, 0};
+    serial_port_t *p = serial_port_from_ctx(ctx);
+    if (!p || p->mode != SERIAL_MODE_JSON) { return r; }
+    r.kind   = PIPE_KIND_SERIAL;
+    r.slot   = (p->kind == PORT_KIND_UART) ? 1u : 0u;
+    r.handle = r.slot;
+    r.epoch  = p->epoch;
+    return r;
+}
+
+bool serial_ws_send_to_pipe(pipe_ref_t ref, const char *line) {
+    if (ref.kind != PIPE_KIND_SERIAL || !line || !line[0]) { return false; }
+    serial_port_t *p = NULL;
+#if CONFIG_SERIAL_USB_CDC
+    if (ref.slot == 0u) { p = &s_cdc_port; }
+#endif
+#if CONFIG_SERIAL_UART
+    if (ref.slot == 1u && s_uart_ok) { p = &s_uart_port; }
+#endif
+    if (!p || p->mode != SERIAL_MODE_JSON || p->epoch != ref.epoch ||
+        !pipe_health_is_active(&p->health)) {
+        return false;
+    }
+    serial_reply_cb(line, p);
+    return true;
+}
+
 bool serial_ws_get_sub_mask(void *ctx, uint16_t *out) {
     serial_port_t *p = serial_port_from_ctx(ctx);
     if (!p || !out) { return false; }
-    *out = p->sub_mask;
+    *out = p->sub.core_mask;
     return true;
 }
 
 bool serial_ws_set_sub_mask(void *ctx, uint16_t mask) {
     serial_port_t *p = serial_port_from_ctx(ctx);
     if (!p) { return false; }
-    p->sub_mask = (uint16_t)(mask & TOPIC_MASK_ALL);
+    p->sub.core_mask = (uint16_t)(mask & TOPIC_MASK_ALL);
     return true;
 }
 

@@ -840,8 +840,8 @@
       "name": "bus",
       "id": 9,
       "major": 1,
-      "minor": 2,
-      "doc": "serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload. 1.1: call sibling bus ops and launch/stop/inspect installed PEX modules. 1.2: raw binary HTTP streaming endpoints (POST /api/pex/stream/<name>) with TCP backpressure.",
+      "minor": 3,
+      "doc": "serve the web UI directly: register ops (request JSON in, reply JSON out, synchronous) and emit events; a module's ops go away at unload. 1.1: call sibling bus ops and launch/stop/inspect installed PEX modules. 1.2: raw binary HTTP streaming endpoints (POST /api/pex/stream/<name>) with TCP backpressure. 1.3: Pipe Protocol v2 event declarations, per-pipe subscriber checks, and originating-pipe async reply routing.",
       "types": [
         "/* Write the reply (a JSON value) into reply[0..cap) and return its length;",
         "   or return a negative PEX_E* with an error message in reply. */",
@@ -856,7 +856,18 @@
         "    int  (*data)(void *arg, const uint8_t *buf, uint32_t len);",
         "    int  (*poll)(void *arg, int eof, char *reply, size_t cap);",
         "    void (*abort)(void *arg);",
-        "} pex_stream_ops_t;"
+        "} pex_stream_ops_t;",
+        "/* Pipe Protocol v2 event descriptor for sys.services discovery & firewalling. */",
+        "#define PEX_EV_STATE 0u   /* low-rate state transitions; never rate-throttled */",
+        "#define PEX_EV_RPC   1u   /* Class 2 originating-pipe async reply */",
+        "#define PEX_EV_MED   2u   /* <= 1 Hz or large snapshots */",
+        "#define PEX_EV_HIGH  3u   /* 1..10 Hz telemetry */",
+        "#define PEX_EV_BURST 4u   /* > 10 Hz waveforms, RTT, packet sniffers */",
+        "typedef struct {",
+        "    const char *topic;",
+        "    uint8_t     rate;",
+        "    uint8_t     flags;",
+        "} pex_ev_desc_t;"
       ],
       "functions": [
         {
@@ -914,6 +925,36 @@
           "proto": "int pex_bus_stream_unreg(const char *name)",
           "since": 2,
           "doc": "unregister binary HTTP stream handler"
+        },
+        {
+          "name": "pex_bus_declare_events",
+          "proto": "int pex_bus_declare_events(const pex_ev_desc_t *evs, uint32_t count)",
+          "since": 3,
+          "doc": "register up to 8 event topics and rate classes for sys.services discovery and per-pipe firewalling"
+        },
+        {
+          "name": "pex_bus_caller",
+          "proto": "uint64_t pex_bus_caller(void)",
+          "since": 3,
+          "doc": "return opaque originating-pipe token of the currently executing bus op (0 outside an RPC)"
+        },
+        {
+          "name": "pex_bus_caller_id",
+          "proto": "int32_t pex_bus_caller_id(void)",
+          "since": 3,
+          "doc": "return JSON-RPC id of the currently executing bus op (0 outside an RPC)"
+        },
+        {
+          "name": "pex_bus_emit_to",
+          "proto": "int pex_bus_emit_to(uint64_t caller, int32_t rid, const char *topic, const char *json)",
+          "since": 3,
+          "doc": "deliver a Class 2 async reply strictly to the originating pipe; returns PEX_ENOENT if pipe closed/inactive"
+        },
+        {
+          "name": "pex_bus_has_subs",
+          "proto": "int pex_bus_has_subs(const char *topic)",
+          "since": 3,
+          "doc": "return 1 if at least one active pipe allows this module's event topic, 0 otherwise"
         }
       ]
     },
