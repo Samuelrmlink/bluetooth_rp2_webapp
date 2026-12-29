@@ -471,10 +471,39 @@ test('Dropdown & Popover: mobile sheet mode matches Settings modal, and swiping/
     dd._backdrop.dispatchEvent({ type: 'click', target: dd._backdrop });
     assert.equal(dd.isOpen, true, 'trailing synthetic click on backdrop must not close freshly opened sheet');
 
-    // Exception: tapping a window option in the narrow-phone window selector commits AND dismisses immediately!
+    // Quick touch tap on .pane-pick-btn opens on pointerup and MUST NOT close if
+    // the browser synthesizes a ghost click onto a .dropdown-item right under the finger!
+    dd.close(false);
+    const btn = dom.document.createElement('button');
+    btn.className = 'pane-pick-btn';
+    btn._select = sel;
+    sel._trigger = btn;
+    dom.document.body.appendChild(btn);
+    dom.document._emit('pointerdown', {
+      button: 0, pointerType: 'touch', pointerId: 11, clientX: 60, clientY: 420,
+      target: btn, preventDefault() {}, stopPropagation() {},
+    }, true);
+    assert.equal(dd.isOpen, false, 'touch tap defers opening until pointerup');
+    dom.window._emit('pointerup', {
+      type: 'pointerup', button: 0, pointerType: 'touch', pointerId: 11, clientX: 60, clientY: 420,
+      target: btn, preventDefault() {}, stopPropagation() {},
+    }, true);
+    assert.equal(dd.isOpen, true, 'touch pointerup opens window selector modal');
+    // Browser fires trailing synthetic click onto an item under the finger:
+    let ghostStopped = false;
+    dd._list.dispatchEvent({
+      type: 'click', target: dd._items[0],
+      preventDefault() { ghostStopped = true; }, stopPropagation() {},
+    });
+    assert.equal(ghostStopped, true, 'ghost click on item right after touch open must be ignored');
+    assert.equal(dd.isOpen, true, 'quick tap must leave narrow-phone window selector open');
+
+    // Real subsequent tap (pointerdown inside sheet -> click on item) commits AND dismisses!
     let sheetChanged = false;
     sel.addEventListener('change', () => { sheetChanged = true; });
     dd._swipedInside = false;
+    dd._el.dispatchEvent({ type: 'pointerdown', pointerId: 12, clientX: 60, clientY: 460, target: dd._items[1] });
+    dom.window._emit('pointerup', { type: 'pointerup', pointerId: 12, clientX: 60, clientY: 460 }, true);
     dd._list.dispatchEvent({ type: 'click', target: dd._items[1] });
     assert.equal(sheetChanged, true, 'tapping window option commits selection');
     assert.equal(sel.selectedIndex, 2);
