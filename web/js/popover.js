@@ -26,6 +26,23 @@ const isMobileSheet = () => {
   return Number(window.innerWidth) > 0 && window.innerWidth <= MOBILE_MAX;
 };
 
+// Swallows the trailing synthetic `click` after a pointerup-triggered sheet
+// dismiss so it cannot click through onto controls behind the closed sheet.
+// Disarms immediately if the user begins a new tap (pointerdown).
+function swallowNextClick() {
+  if (typeof document === 'undefined' || typeof document.removeEventListener !== 'function') return;
+  const stop = (ev) => { ev.preventDefault?.(); ev.stopPropagation?.(); done(); };
+  const disarm = () => done();
+  const done = () => {
+    clearTimeout(timer);
+    document.removeEventListener('click', stop, true);
+    document.removeEventListener('pointerdown', disarm, true);
+  };
+  document.addEventListener('click', stop, true);
+  document.addEventListener('pointerdown', disarm, true);
+  const timer = setTimeout(done, 400);
+}
+
 export class Popover {
   constructor() {
     this._backdrop = document.createElement('div');
@@ -66,6 +83,7 @@ export class Popover {
       if (e.type === 'pointerup' && Math.hypot((e.clientX ?? p.x) - p.x, (e.clientY ?? p.y) - p.y) < 36) {
         if (e?.cancelable) e.preventDefault?.();
         e?.stopPropagation?.();
+        swallowNextClick();
         this.close();
       }
     };
@@ -152,6 +170,7 @@ export class Popover {
       bdPtr = null;
       if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) {
         if (e.cancelable) e.preventDefault();
+        swallowNextClick();
         this.close();
       }
     };
