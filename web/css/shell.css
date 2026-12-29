@@ -1447,13 +1447,13 @@ kbd {
     pointer-events: auto;
   }
 
-  #settings-modal .modal,
+    #settings-modal .modal,
   .app-dialog .modal {
     position: fixed !important;
     left: 0 !important;
     right: 0 !important;
     top: 7vh !important;
-    bottom: 0 !important;
+    bottom: var(--kb-h, 0px) !important;
     width: auto !important;
     max-height: none !important;
     margin: 0 !important;
@@ -1783,12 +1783,11 @@ input.switch:focus-visible {
   left: 0 !important;
   right: 0 !important;
   top: auto !important;
-  bottom: 0 !important;
+  bottom: var(--kb-h, 0px) !important;
   width: auto !important;
   min-width: 0 !important;
   max-width: none !important;
-  max-height: 82vh !important;
-  max-height: 82dvh !important;
+  max-height: min(82vh, calc(var(--app-h, 82dvh) - 44px)) !important;
   margin: 0 !important;
   padding: 0 !important;
   border: 0;

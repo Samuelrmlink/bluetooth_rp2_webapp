@@ -49,12 +49,12 @@ function applyState(el, { disabled = false, hidden = false, checked, label, titl
   if (el.hidden !== h) el.hidden = h;
   if (checked !== undefined) {
     const attr = isBar ? 'aria-pressed' : 'aria-checked', val = String(!!checked), cls = isBar ? 'on' : 'is-on';
-    if (el.getAttribute(attr) !== val) el.setAttribute(attr, val);
-    if (el.classList.contains(cls) !== !!checked) el.classList.toggle(cls, !!checked);
+    if (el.getAttribute?.(attr) !== val) el.setAttribute?.(attr, val);
+    if (el.classList?.contains?.(cls) !== !!checked) el.classList?.toggle?.(cls, !!checked);
   }
   if (label != null) {
-    if (!isBar) { const lbl = el.querySelector('.mi-label'); if (lbl && lbl.textContent !== label) lbl.textContent = label; }
-    if (el.getAttribute('aria-label') !== label) el.setAttribute('aria-label', label);
+    if (!isBar) { const lbl = el.querySelector?.('.mi-label'); if (lbl && lbl.textContent !== label) lbl.textContent = label; }
+    if (el.getAttribute?.('aria-label') !== label) el.setAttribute?.('aria-label', label);
   }
   if (title != null || (isBar && label != null)) {
     const t = title ?? label;

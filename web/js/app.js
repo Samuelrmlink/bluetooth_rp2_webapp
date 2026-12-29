@@ -1415,7 +1415,10 @@ class App {
     const vv = window.visualViewport;
     if (!vv) return;
     const fit = () => {
-      document.documentElement.style.setProperty('--app-h', `${Math.round(vv.height)}px`);
+      const h = Math.round(vv.height);
+      const kb = Math.max(0, Math.round(window.innerHeight - h));
+      document.documentElement.style.setProperty('--app-h', `${h}px`);
+      document.documentElement.style.setProperty('--kb-h', `${kb}px`);
       if (window.scrollY || vv.offsetTop) window.scrollTo(0, 0);
     };
     vv.addEventListener('resize', fit);
