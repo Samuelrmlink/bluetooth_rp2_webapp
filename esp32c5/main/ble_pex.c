@@ -18,6 +18,7 @@
  */
 #include "ble_pex.h"
 #include "bt/le/central.h"
+#include "net/pipe_health.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -590,6 +591,7 @@ static bool s_smp_svc_live;
 static bool s_ws_enabled = true;
 static bool s_ws_svc_live;
 static int  s_ws_tx_slot = -1;
+static pipe_health_t s_ws_health[NLINK];
 
 static ble_scan_rate_t s_scan_rate = {
     .idle_interval_ms = 100u,
@@ -1529,6 +1531,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg) {
         if (s_gchrs[slot].used) {
             s_gchrs[slot].subs[li] = mode;
             if (mode != 2) s_gchrs[slot].ind_busy[li] = 0;
+            if (s_gchrs[slot].ws_role == 2) {
+                if (mode) pipe_health_on_rx(&s_ws_health[li], pex_port_ms());
+                else pipe_health_reset(&s_ws_health[li]);
+            }
             chr_id = s_gchrs[slot].id;
             is_sys = (s_gchrs[slot].smp || s_gchrs[slot].ws_role) ? 1 : 0;
         }
@@ -2131,6 +2137,9 @@ static int gatts_find_chr_by_id(int id) {
 
 static void gatts_on_disconnect(const uint8_t addr[6], int link_idx) {
     if (link_idx < 0 || link_idx >= NLINK) return;
+    taskENTER_CRITICAL(&s_mux);
+    pipe_health_reset(&s_ws_health[link_idx]);
+    taskEXIT_CRITICAL(&s_mux);
     for (int i = 0; i < GATTS_CHRS; i++) {
         int was_sub = 0;
         int chr_id = -1;
@@ -2302,6 +2311,12 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
     vh = s_gchrs[slot].val_handle;
     if (ws_role == 1) {
         uint32_t now = pex_port_ms();
+        for (int i = 0; i < NLINK; i++) {
+            if (s_link[i].used && s_link[i].handle == conn) {
+                pipe_health_on_rx(&s_ws_health[i], now);
+                break;
+            }
+        }
         if (s_ws.rx_len > 0 && s_ws.ready_lines == 0 &&
             (s_ws.conn != conn || (uint32_t)(now - s_ws.rx_ms) > 5000u)) {
             s_ws.rx_len = 0;
@@ -4690,41 +4705,61 @@ static void ws_notify_chunked(uint16_t conn, uint16_t vh, const char *line, size
     if (!vh || !line || !len) return;
     uint16_t mtu = ble_att_mtu(conn);
     uint16_t chunk = (mtu > 3u) ? (uint16_t)(mtu - 3u) : 20u;
-    /* Send line followed by '\n' framing terminator. */
+    /* Send line followed by '\n' framing terminator. Keep retries tightly bounded
+     * (<= 20 ms per chunk) so a wedged/dead BLE central can never stall HTTP/WS
+     * or other BLE clients. */
     size_t total = len + 1u;
     uint8_t tmp[256];
     if (chunk > sizeof tmp) chunk = sizeof tmp;
+    int rc = 0;
     for (size_t off = 0; off < total; ) {
         uint16_t n = (total - off > chunk) ? chunk : (uint16_t)(total - off);
         for (uint16_t k = 0; k < n; k++) {
             size_t idx = off + k;
             tmp[k] = (idx < len) ? (uint8_t)line[idx] : (uint8_t)'\n';
         }
-        int rc = BLE_HS_ENOMEM;
-        for (int tries = 0; tries < 40; tries++) {
+        rc = BLE_HS_ENOMEM;
+        for (int tries = 0; tries < 4; tries++) {
             struct os_mbuf *om = ble_hs_mbuf_from_flat(tmp, n);
             if (!om) {
-                vTaskDelay(pdMS_TO_TICKS(15));
+                vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
             rc = ble_gatts_notify_custom(conn, vh, om);
             if (rc == 0 || (rc != BLE_HS_ENOMEM && rc != BLE_HS_EBUSY)) break;
-            vTaskDelay(pdMS_TO_TICKS(15));
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
         if (rc != 0) break;
         off += n;
     }
+    uint32_t now = pex_port_ms();
+    taskENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < NLINK; i++) {
+        if (s_link[i].used && s_link[i].handle == conn) {
+            if (rc == 0) {
+                pipe_health_on_tx_ok(&s_ws_health[i], now);
+            } else {
+                (void)pipe_health_on_tx_stall_strike(&s_ws_health[i], now, PIPE_BLE_STALL_STRIKES);
+            }
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_mux);
 }
 
 bool ble_pex_ws_has_subs(void) {
     if (!s_ws_svc_live || s_ws_tx_slot < 0) return false;
     bool any = false;
+    uint32_t now = pex_port_ms();
     taskENTER_CRITICAL(&s_mux);
     if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
         for (int i = 0; i < NLINK; i++) {
             if (s_link[i].used && s_link[i].role == PEX_BT_ROLE_PERIPHERAL && s_gchrs[s_ws_tx_slot].subs[i]) {
-                any = true;
-                break;
+                (void)pipe_health_poll(&s_ws_health[i], now, PIPE_RX_IDLE_TIMEOUT_MS, 0u);
+                if (pipe_health_is_active(&s_ws_health[i])) {
+                    any = true;
+                    break;
+                }
             }
         }
     }
@@ -4735,11 +4770,15 @@ bool ble_pex_ws_has_subs(void) {
 int ble_pex_ws_list_subs(uint16_t *conns, int max) {
     if (!s_ws_svc_live || s_ws_tx_slot < 0 || !conns || max <= 0) return 0;
     int n = 0;
+    uint32_t now = pex_port_ms();
     taskENTER_CRITICAL(&s_mux);
     if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
         for (int i = 0; i < NLINK && n < max; i++) {
             if (s_link[i].used && s_link[i].role == PEX_BT_ROLE_PERIPHERAL && s_gchrs[s_ws_tx_slot].subs[i]) {
-                conns[n++] = s_link[i].handle;
+                (void)pipe_health_poll(&s_ws_health[i], now, PIPE_RX_IDLE_TIMEOUT_MS, 0u);
+                if (pipe_health_is_active(&s_ws_health[i])) {
+                    conns[n++] = s_link[i].handle;
+                }
             }
         }
     }
@@ -4770,12 +4809,16 @@ void ble_pex_ws_broadcast_line(const char *line, size_t len) {
     uint16_t vh = 0;
     uint16_t conns[NLINK];
     int ncon = 0;
+    uint32_t now = pex_port_ms();
     taskENTER_CRITICAL(&s_mux);
     if (s_ws_tx_slot >= 0 && s_gchrs[s_ws_tx_slot].used) {
         vh = s_gchrs[s_ws_tx_slot].val_handle;
         for (int i = 0; i < NLINK; i++) {
             if (s_link[i].used && s_link[i].role == PEX_BT_ROLE_PERIPHERAL && s_gchrs[s_ws_tx_slot].subs[i]) {
-                conns[ncon++] = s_link[i].handle;
+                (void)pipe_health_poll(&s_ws_health[i], now, PIPE_RX_IDLE_TIMEOUT_MS, 0u);
+                if (pipe_health_is_active(&s_ws_health[i])) {
+                    conns[ncon++] = s_link[i].handle;
+                }
             }
         }
     }

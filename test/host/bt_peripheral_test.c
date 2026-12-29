@@ -999,19 +999,59 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
           strstr((const char *)g_notify_stream, "\"too_large\"") != NULL,
           "oversized reply emits compact too_large JSON error with id");
 
-    /* 4. TX stall watchdog (> 4000 ms) drops wedged head frame and resumes next queued frame */
+    /* 4. TX stall watchdog (> 4000 ms) marks stalled NUS link inactive, purges its
+     *    wedged frames, and drains a healthy second BLE link without lockup */
+    uint8_t cccd_on_b[2] = { 0x01, 0x00 };
+    CHECK(g_att_write_cb(0x0051, (uint16_t)(tx_h + 1u), 0, 0, cccd_on_b, 2) == 0,
+          "enable NUS TX CCCD on second link 0x0051");
     g_can_send = 0;
     g_csn_cb = NULL;
     g_notify_stream_len = 0;
     gatt_server_ws_send_line(0x0050, "{\"id\":101,\"wedged\":true}");
-    gatt_server_ws_send_line(0x0050, "{\"id\":102,\"recovered\":true}");
+    gatt_server_ws_send_line(0x0050, "{\"id\":102,\"wedged2\":true}");
+    gatt_server_ws_send_line(0x0051, "{\"id\":201,\"healthy\":true}");
     g_now_ms += 4100;
     g_can_send = 1;
     gatt_server_ws_poll();
     g_notify_stream[g_notify_stream_len] = '\0';
     CHECK(strstr((const char *)g_notify_stream, "101") == NULL &&
-          strstr((const char *)g_notify_stream, "{\"id\":102,\"recovered\":true}\n") != NULL,
-          "TX stall watchdog drops wedged frame and drains next queued frame");
+          strstr((const char *)g_notify_stream, "102") == NULL &&
+          strstr((const char *)g_notify_stream, "{\"id\":201,\"healthy\":true}\n") != NULL,
+          "TX stall watchdog purges dead 0x0050 and drains healthy 0x0051");
+
+    /* 4b. Broadcast emits skip stalled 0x0050 and deliver to healthy 0x0051 */
+    g_notify_stream_len = 0;
+    gatt_server_ws_emit("{\"evt\":\"live\",\"v\":1}");
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strstr((const char *)g_notify_stream, "{\"evt\":\"live\",\"v\":1}\n") != NULL,
+          "emit reaches healthy 0x0051 while 0x0050 is inactive");
+
+    /* 4c. Silent 0x0051 with no incoming RX for >45 s becomes inactive even without HCI disconnect */
+    g_now_ms += 45001;
+    gatt_server_ws_poll();
+    CHECK(gatt_server_ws_any_sub_mask() == 0,
+          "silent BLE NUS link marked inactive after 45 s RX idle without disconnect");
+    g_notify_stream_len = 0;
+    gatt_server_ws_emit("{\"evt\":\"dropped_when_silent\"}");
+    CHECK(g_notify_stream_len == 0,
+          "no telemetry emitted once all BLE NUS links are inactive");
+
+    /* 4d. Fresh NUS RX write immediately revives 0x0050 */
+    uint8_t wake_cmd[] = "{\"id\":43,\"op\":\"sys.ping\"}\n";
+    CHECK(g_att_write_cb(0x0050, rx_h, 0, 0, wake_cmd, (uint16_t)(sizeof wake_cmd - 1)) == 0,
+          "fresh RX write on inactive 0x0050");
+    CHECK(gatt_server_ws_any_sub_mask() != 0,
+          "fresh RX immediately revives 0x0050 active state");
+    g_notify_stream_len = 0;
+    gatt_server_ws_poll();
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strstr((const char *)g_notify_stream, "{\"id\":42,\"ok\":true}\n") != NULL,
+          "revived 0x0050 answers RPC cleanly");
+    g_notify_stream_len = 0;
+    gatt_server_ws_emit("{\"evt\":\"resumed\",\"v\":2}");
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strstr((const char *)g_notify_stream, "{\"evt\":\"resumed\",\"v\":2}\n") != NULL,
+          "revived 0x0050 receives emits again");
 
     /* 5. gatt_server_reset_all_links clears all CCCDs and queued TX state */
     g_can_send = 0;

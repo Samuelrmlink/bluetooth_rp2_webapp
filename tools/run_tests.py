@@ -826,6 +826,30 @@ def t_ws_link():
     return _host_c("ws_link", ["test/host/ws_link_test.c", "src/net/ws_link.c"],
                    "btgw_ws_link", defs="")
 
+def t_pipe_isolation():
+    """Dead-pipe detection & cross-client isolation across WS, USB CDC, UART, and BLE NUS."""
+    return _host_c("pipe_isolation", ["test/host/pipe_isolation_test.c", "src/net/ws_link.c"],
+                   "btgw_pipe_isolation", defs="")
+
+def t_serial_link():
+    """Real src/net/serial_link.c: USB CDC & UART TX stall, 45 s RX-idle, non-blocking UART ring."""
+    d = f"{BUILD_PREFIX}serial_link"
+    os.makedirs(d, exist_ok=True)
+    binp = f"{d}/serial_link_test"
+    rc, out = sh(
+        f"gcc -O1 -Wall -Wextra -Werror -Itest/host/serial_stub -Isrc "
+        f"test/host/serial_link_test.c src/net/serial_link.c -o {binp}"
+    )
+    if rc:
+        errs = [l for l in out.splitlines() if "error" in l]
+        return False, (errs[0] if errs else out.strip()[-90:])[:100]
+    rc, out = sh(binp)
+    last = out.strip().splitlines()[-1] if out.strip() else ""
+    if rc:
+        first = next((l.strip() for l in out.splitlines() if l.startswith("FAIL")), last)
+        return False, first[:100]
+    return True, last.replace("serial_link_test: ", "")
+
 def t_fs_batch():
     """Path lists for a chosen tar or a batch delete: JSON paths (escapes,
     the 32-path cap, a path that does not fit), which roots cover a path,
@@ -2095,6 +2119,8 @@ def main():
     step(0, "json.decode: types, escapes, depth, malformed, bounds", t_lua_json_decode)
     step(0, "file module paths: volumes, charsets, limits", t_lfile_path)
     step(0, "websocket file chunks leave room for telemetry", t_ws_link)
+    step(0, "dead-pipe detection & isolation (WS, USB CDC, UART, BLE NUS)", t_pipe_isolation)
+    step(0, "serial_link.c: USB CDC & UART non-blocking ring, TX stall, RX-idle", t_serial_link)
     step(0, "peer forward envelope is one hop", t_peer_fwd_msg)
     step(0, "PIO claim ledger shadows instruction words", t_pio_res)
     step(0, "PEX pane table copies strings and emits ui.added", t_pex_ui)
