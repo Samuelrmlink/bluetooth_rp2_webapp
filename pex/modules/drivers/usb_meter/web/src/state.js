@@ -2278,7 +2278,7 @@ export class UsbMeterStore {
         m.dropWinCount = 0;
         m.desc.sps = reqSps;
         m.pendingSps = reqSps;
-        m.ratePendingUntil = Date.now() + 1500;
+        m.ratePendingUntil = Date.now() + 3000;
         m.stateSeq++;
         setPendingSps = true;
         this._reconcileSubscriptions();
