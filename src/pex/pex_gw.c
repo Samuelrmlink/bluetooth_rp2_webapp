@@ -111,10 +111,46 @@ const char *pex_gw_arch(void) {
 #endif
 }
 
-/* The gateway's log: printf (RTT), like everything else. */
+/* The gateway's log: printf (RTT/UART) plus live WS "log" events for Console. */
 void pex_port_log(int level, const char *line) {
-    (void)level;
+    if (!line) { return; }
     printf("%s\n", line);
+
+    /* Forward PEX runtime & module logs to Console subscribers under src "pex"
+     * or "pex:<module>". Guard against re-entrancy so api_emit can never loop. */
+    static bool s_in_pex_log = false;
+    if (s_in_pex_log) { return; }
+    s_in_pex_log = true;
+
+    const char *lvl = "info";
+    if (level <= 0) { lvl = "error"; }
+    else if (level == 1) { lvl = "warn"; }
+    else if (level >= 3) { lvl = "debug"; }
+
+    char src[48] = "pex";
+    const char *msg = line;
+    if (strncmp(line, "[pex:", 5) == 0) {
+        const char *rb = strchr(line + 5, ']');
+        if (rb && rb > line + 5 && (size_t)(rb - (line + 5)) < sizeof(src) - 5) {
+            size_t mlen = (size_t)(rb - (line + 5));
+            memcpy(src, "pex:", 4);
+            memcpy(src + 4, line + 5, mlen);
+            src[4 + mlen] = '\0';
+            msg = rb + 1;
+            if (*msg == ' ') { msg++; }
+        }
+    }
+
+    char src_esc[64];
+    char msg_esc[280];
+    char json[400];
+    api_json_escape(src_esc, sizeof src_esc, src);
+    api_json_escape(msg_esc, sizeof msg_esc, msg);
+    snprintf(json, sizeof json,
+             "{\"src\":\"%s\",\"level\":\"%s\",\"message\":\"%s\"}",
+             src_esc, lvl, msg_esc);
+    api_emit("log", json);
+    s_in_pex_log = false;
 }
 
 void pex_gw_emit_changed(const char *reason, const char *name) {

@@ -27,6 +27,7 @@ import { openCellMenu, copyWithToast } from '../controls/cellmenu.js';
 import { factsFromAd, matchingDrivers, driverStatus, driverLabel, loadDriverManifests, driverWatchPath } from '../drivers.js';
 import { startPex } from '../editor/pexrun.js';
 import { luaShown } from '../settings/caps.js';
+import { MenuBar } from '../controls/menubar.js';
 
 const lc = (s) => String(s || '').toLowerCase();
 
@@ -134,21 +135,15 @@ export class ScannerWindow {
     this._interestKey = ctx.owner || 'scanner';
 
     el.innerHTML = `
-      <div class="pane-bar scan-bar">
-        <button type="button" class="pane-btn s-toggle">Scan</button>
-        <button type="button" class="pane-btn s-filter-btn" title="Filter (/)">Filter</button>
-        <button type="button" class="pane-btn s-cols-btn" title="Columns (c)">Columns</button>
-        <button type="button" class="pane-btn s-clear" title="Clear the list (Shift+X) — devices come back as they advertise">Clear list</button>
-        <span class="spacer"></span>
-        <span class="dim s-count"></span>
-      </div>
+      <div class="scan-bar-host"></div>
       <div class="table-wrap s-wrap">
         <table class="grid s-table"><thead></thead><tbody></tbody></table>
       </div>
       <div class="pane-settings s-menu" hidden></div>`;
-    this._toggle = el.querySelector('.s-toggle');
-    this._filterBtn = el.querySelector('.s-filter-btn');
-    this._count = el.querySelector('.s-count');
+    this._barHost = el.querySelector('.scan-bar-host');
+    this._count = document.createElement('span');
+    this._count.className = 'dim s-count';
+    this._count.style.cssText = 'font-size:11px;padding:0 6px;white-space:nowrap;';
     this._wrap = el.querySelector('.s-wrap');
     this._tbody = el.querySelector('tbody');
     this._menu = el.querySelector('.s-menu');
@@ -157,13 +152,10 @@ export class ScannerWindow {
     this.columns = scannerColumns(p, () => Date.now(), (d) => this._driverText(d));
     this.grid = new Grid(el.querySelector('.s-table'), {
       id: this._dom ? `scanner${this._dom}` : 'scanner', columns: this.columns, defaultSort: { key: 'rssi', dir: 'desc' },
-      onChange: () => { this._dirty = true; this._columnsDlg?.sync(); },
+      onChange: () => { this._dirty = true; this._columnsDlg?.sync(); this.menuBar?.sync(); },
     });
 
-    this._toggle.addEventListener('click', () => this.toggleScan());
-    this._filterBtn.addEventListener('click', () => this.filterDlg.toggle());
-    el.querySelector('.s-cols-btn').addEventListener('click', () => this.columnsDlg.toggle());
-    el.querySelector('.s-clear').addEventListener('click', () => this.clearList());
+    this._initMenuBar();
     this._tbody.addEventListener('click', (e) => this._onClick(e));
     this._tbody.addEventListener('dblclick', (e) => {
       const addr = e.target.closest('tr')?.dataset.addr;
@@ -567,9 +559,93 @@ export class ScannerWindow {
     this._syncTimer();
   }
 
+  _initMenuBar() {
+    const id = this._dom ? `scanner${this._dom}` : 'scanner';
+    const menus = [
+      {
+        id: 'file',
+        label: 'File',
+        items: [
+          { act: 'clear', label: 'Clear List', danger: true },
+        ],
+      },
+      {
+        id: 'data',
+        label: 'Data',
+        items: [
+          { act: 'scan', label: 'Start Scan' },
+          { act: 'active', label: 'Active Scanning', check: true, keepOpen: true },
+          '-',
+          { act: 'drivers', label: 'Refresh Drivers' },
+        ],
+      },
+      {
+        id: 'view',
+        label: 'View',
+        items: [
+          { act: 'filter', label: 'Filter…' },
+          { act: 'filter-clear', label: 'Clear Filters' },
+          '-',
+          { sub: 'cols', label: 'Columns', items: this.grid.columnsMenuItems({ includeDialog: true }) },
+          '-',
+          { act: 'custombar', label: 'Customize toolbar…' },
+        ],
+      },
+    ];
+    const opts = {
+      id,
+      prefKey: this._dom ? null : 'scannerBar',
+      menus,
+      slots: { count: this._count },
+      slotMeta: [{ id: 'slot:count', label: 'Device count', face: '0 devices' }],
+      defaultLayout: { left: ['m:file', 'm:data', 'm:view'], center: [], right: ['slot:count'] },
+      fixed: ['m:view'],
+      customizable: true,
+      getStates: () => this._menuStates(),
+      onAction: (act) => this._onMenuAction(act),
+    };
+    this.menuBar = this.app?.ui?.createMenuBar
+      ? this.app.ui.createMenuBar(opts)
+      : new MenuBar(this.app, opts);
+    this._barHost.replaceChildren(this.menuBar.el);
+    this.menuBar.sync();
+  }
+
+  _menuStates() {
+    const m = new Map();
+    const nf = activeFilterCount(this.filters);
+    m.set('scan', { label: this.scanning ? 'Stop Scan' : 'Start Scan' });
+    m.set('active', { checked: !!this.filters.active });
+    m.set('filter', { label: nf ? `Filter (${nf})…` : 'Filter…' });
+    m.set('filter-clear', { disabled: nf === 0 });
+    m.set('clear', { disabled: this.store.devices.size === 0 });
+    this.grid.columnMenuStates(m);
+    return m;
+  }
+
+  _onMenuAction(act) {
+    if (act === 'scan') { this.toggleScan(); return; }
+    if (act === 'active') {
+      this.filters.active = !this.filters.active;
+      this.app.setPref?.('scanFilters', { ...this.filters });
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'drivers') { this._driversLoaded = false; this._loadDrivers(); this._refreshDriverState(); return; }
+    if (act === 'clear') { this.clearList(); return; }
+    if (act === 'filter') { this.filterDlg?.toggle(); return; }
+    if (act === 'filter-clear') {
+      this.clearFilters();
+      this.menuBar?.sync();
+      return;
+    }
+    if (this.grid.handleColumnAction(act, () => this.columnsDlg?.toggle())) {
+      this.menuBar?.sync();
+    }
+  }
+
   _syncToggle() {
-    this._toggle.textContent = this.scanning ? 'Stop' : 'Scan';
-    this._toggle.classList.toggle('on', this.scanning);
+    this.menuBar?.sync();
     this._dirty = true;              // the count says "scanning" too
   }
 
@@ -635,12 +711,14 @@ export class ScannerWindow {
 
   onHide() {
     this._shown = false;
+    this.menuBar?.close();
     this._syncInterest();
     this._syncTimer();
   }
 
   dispose() {
     this._shown = false;
+    this.menuBar?.destroy();
     clearInterval(this._expiryTimer);
     this._expiryTimer = 0;
     this.ws.clearInterest?.(this._interestKey);
@@ -655,10 +733,9 @@ export class ScannerWindow {
     this._rows = rows;
     const all = this.store.devices.size;
     const shown = rows.length === all ? `${all}` : `${rows.length} of ${all}`;
-    this._count.textContent = `${shown} device${all === 1 ? '' : 's'}${this.scanning ? ' · scanning' : ''}`;
     const nf = activeFilterCount(this.filters);
-    this._filterBtn.textContent = nf ? `Filter (${nf})` : 'Filter';
-    this._filterBtn.classList.toggle('on', nf > 0);
+    this._count.textContent = `${shown} device${all === 1 ? '' : 's'}${nf ? ` · ${nf} filter${nf === 1 ? '' : 's'}` : ''}${this.scanning ? ' · scanning' : ''}`;
+    this.menuBar?.sync();
 
     const vis = this.grid.visible;
     // "Last seen" counts up by itself: keep redrawing while it is shown.

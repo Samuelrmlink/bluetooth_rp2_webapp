@@ -1,39 +1,40 @@
-// The Hardware window: the pin broker's map, the ADC channels and an I2C
-// bus scan -- the gateway's own GPIO, as opposed to the devices it talks to.
-// Logic (pin states, formatting) is hw.js, unit-tested; this renders.
-//
-// What to draw comes from io.caps (docs/io-caps.md): a section for each
-// peripheral the board reports, sized and labelled from the report. No chip
-// or board facts live here -- an image without io.caps gets a note, not a
-// guess.
-//
-// It polls, because the pin map and the ADC have no events. Only while the
-// window is on screen: the old Hardware page polled every five seconds
-// whether or not anyone was looking, which is twelve pointless round trips
-// a minute over a link that may be a Starlink tunnel.
+// The Hardware window: the pin broker's map, the ADC channels, PIO state, and
+// an I2C bus scan -- the gateway's own GPIO, as opposed to the devices it talks to.
+// Conforms to docs/PEX_UI_STANDARDS.md using the shared boot-loaded MenuBar with
+// per-section visibility toggles under View (all supported sections visible by default).
 
 import { adcRows, i2cForm, pinClass, pinTitle, summarise, fmtVolts, fmtCelsius, fmtI2cResults, pioView, pioProgLine } from '../hw.js';
+import { MenuBar } from '../controls/menubar.js';
 
 const POLL_MS = 5000;
 const POLL_SLOW_MS = 12000;
 const PIO_COLORS = ['#4fd07f', '#7eb6ff', '#e0b45c', '#d07adf', '#5ec8c8', '#e07a62'];
 
+export const HW_SECTIONS = [
+  { id: 'gpio', cls: '.hw-s-pins', label: 'Pins' },
+  { id: 'pio',  cls: '.hw-s-pio',  label: 'PIO' },
+  { id: 'adc',  cls: '.hw-s-adc',  label: 'ADC' },
+  { id: 'i2c',  cls: '.hw-s-i2c',  label: 'I2C Scan' },
+];
+
 export class HardwareWindow {
   constructor(el, ctx) {
     this.app = ctx.app;
     this.ws = ctx.ws;
+    this._el = el;
+    this._scope = ctx.scope || '';
     this.pins = [];
     this.selected = null;
     this._timer = 0;
+    this._autoRefresh = true;
     this._hasAdcReadAll = null;
 
-    this.caps = undefined;          // io.caps: undefined not asked yet, null not reported
+    const savedHidden = this.app?.prefs?.hwHiddenSections;
+    this._hiddenSections = new Set(Array.isArray(savedHidden) ? savedHidden : []);
+
+    this.caps = undefined; // io.caps: undefined not asked yet, null not reported
     el.innerHTML = `
-      <div class="pane-bar">
-        <span class="dim h-sum"></span>
-        <span class="spacer"></span>
-        <button type="button" class="pane-btn h-refresh">Refresh</button>
-      </div>
+      <div class="hw-bar-host"></div>
       <div class="hw-body">
         <div class="dim hw-note" hidden></div>
         <section class="hw-s-pins" hidden><h4>Pins</h4><div class="hw-pins"></div><div class="hw-detail dim">Select a pin.</div></section>
@@ -49,9 +50,12 @@ export class HardwareWindow {
           <div class="dim hw-i2c-note"></div><div class="hw-i2c"></div>
         </section>
       </div>`;
-    this._el = el;
+
+    this._barHost = el.querySelector('.hw-bar-host');
     this._note = el.querySelector('.hw-note');
-    this._sum = el.querySelector('.h-sum');
+    this._sum = document.createElement('span');
+    this._sum.className = 'dim h-sum';
+    this._sum.style.cssText = 'font-size:11px;padding:0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
     this._grid = el.querySelector('.hw-pins');
     this._detail = el.querySelector('.hw-detail');
     this._pio = el.querySelector('.hw-pio');
@@ -59,8 +63,123 @@ export class HardwareWindow {
     this._i2c = el.querySelector('.hw-i2c');
     this._i2cNote = el.querySelector('.hw-i2c-note');
     this._f = { bus: el.querySelector('.h-bus'), sda: el.querySelector('.h-sda'), scl: el.querySelector('.h-scl') };
-    el.querySelector('.h-refresh').addEventListener('click', () => this.refresh());
+
+    this._initMenuBar();
     el.querySelector('.hw-i2c-form').addEventListener('submit', (e) => { e.preventDefault(); this.scanI2c(); });
+  }
+
+  _initMenuBar() {
+    const id = this._scope ? `hardware${this._scope}` : 'hardware';
+    const menus = [
+      {
+        id: 'data',
+        label: 'Data',
+        items: [
+          { act: 'refresh', label: 'Refresh Now' },
+          { act: 'auto-refresh', label: 'Auto-Refresh', check: true, keepOpen: true },
+        ],
+      },
+      {
+        id: 'view',
+        label: 'View',
+        items: [
+          { group: 'Sections' },
+          ...HW_SECTIONS.map((s) => ({
+            act: `sec:${s.id}`,
+            label: s.label,
+            check: true,
+            keepOpen: true,
+            noPin: true,
+          })),
+          '-',
+          { act: 'sec-all', label: 'Show All Sections', keepOpen: true, noPin: true },
+          '-',
+          { act: 'custombar', label: 'Customize toolbar…' },
+        ],
+      },
+    ];
+    const opts = {
+      id,
+      prefKey: this._scope ? null : 'hwBar',
+      menus,
+      slots: { summary: this._sum },
+      slotMeta: [{ id: 'slot:summary', label: 'Board summary', face: 'Summary' }],
+      defaultLayout: { left: ['m:data', 'm:view'], center: [], right: ['slot:summary'] },
+      fixed: ['m:view'],
+      customizable: true,
+      getStates: () => this._menuStates(),
+      onAction: (act) => this._onMenuAction(act),
+    };
+    this.menuBar = this.app?.ui?.createMenuBar
+      ? this.app.ui.createMenuBar(opts)
+      : new MenuBar(this.app, opts);
+    this._barHost.replaceChildren(this.menuBar.el);
+    this.menuBar.sync();
+  }
+
+  _menuStates() {
+    const m = new Map();
+    m.set('auto-refresh', { checked: this._autoRefresh });
+    for (const s of HW_SECTIONS) {
+      const supported = this.caps === undefined ? true : !!this.caps?.[s.id];
+      m.set(`sec:${s.id}`, {
+        checked: !this._hiddenSections.has(s.id),
+        disabled: !supported,
+        hidden: this.caps !== undefined && !supported,
+      });
+    }
+    m.set('sec-all', { disabled: this._hiddenSections.size === 0 });
+    return m;
+  }
+
+  _persistSections() {
+    if (!this._scope && this.app?.setPref) {
+      this.app.setPref('hwHiddenSections', [...this._hiddenSections]);
+    }
+  }
+
+  _applySectionVisibility() {
+    for (const s of HW_SECTIONS) {
+      const el = this._el.querySelector(s.cls);
+      if (!el) continue;
+      const supported = !!this.caps?.[s.id];
+      el.hidden = !supported || this._hiddenSections.has(s.id);
+    }
+    this.menuBar?.sync();
+  }
+
+  _sectionVisible(id) {
+    return !!this.caps?.[id] && !this._hiddenSections.has(id);
+  }
+
+  _onMenuAction(act) {
+    if (act === 'refresh') { this.refresh(); return; }
+    if (act === 'auto-refresh') {
+      this._autoRefresh = !this._autoRefresh;
+      this._syncTimer();
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'sec-all') {
+      this._hiddenSections.clear();
+      this._persistSections();
+      this._applySectionVisibility();
+      this.refresh();
+      return;
+    }
+    if (act.startsWith('sec:')) {
+      const id = act.slice(4);
+      const wasHidden = this._hiddenSections.has(id);
+      if (wasHidden) this._hiddenSections.delete(id);
+      else this._hiddenSections.add(id);
+      this._persistSections();
+      this._applySectionVisibility();
+      if (wasHidden && this.ws?.connected && this.caps?.[id]) {
+        if (id === 'gpio') this.refreshPins();
+        else if (id === 'pio') this.refreshPio();
+        else if (id === 'adc') this.refreshAdc();
+      }
+    }
   }
 
   _pollIntervalMs() {
@@ -68,27 +187,37 @@ export class HardwareWindow {
     return (t === 'ble' || t === 'serial' || this.ws?._node) ? POLL_SLOW_MS : POLL_MS;
   }
 
-  onShow() {
-    this.refresh();
+  _syncTimer() {
     clearInterval(this._timer);
-    this._timer = setInterval(() => this.refresh(), this._pollIntervalMs());
-    this._timer.unref?.();
+    this._timer = 0;
+    if (this._shown && this._autoRefresh) {
+      this._timer = setInterval(() => this.refresh(), this._pollIntervalMs());
+      this._timer.unref?.();
+    }
+  }
+
+  onShow() {
+    this._shown = true;
+    this.refresh();
+    this._syncTimer();
   }
 
   onHide() {
+    this._shown = false;
+    this.menuBar?.close();
     clearInterval(this._timer);
     this._timer = 0;
   }
 
   dispose() {
     this.onHide();
+    this.menuBar?.destroy();
   }
 
-  // Another board, or the same one reflashed: ask again.
   onConnect() {
     this.caps = undefined;
     this._hasAdcReadAll = null;
-    if (this._timer) this.refresh();
+    if (this._shown) this.refresh();
   }
 
   async refresh() {
@@ -96,13 +225,11 @@ export class HardwareWindow {
     if (this.caps === undefined) await this.loadCaps();
     const c = this.caps;
     if (!c) return;
-    if (c.gpio) this.refreshPins();
-    if (c.adc) this.refreshAdc();
-    if (c.pio) this.refreshPio();
+    if (this._sectionVisible('gpio')) this.refreshPins();
+    if (this._sectionVisible('adc')) this.refreshAdc();
+    if (this._sectionVisible('pio')) this.refreshPio();
   }
 
-  // io.caps, once per connection. Each section is shown only when its key
-  // is in the report; the I2C form takes its ranges and defaults from it.
   async loadCaps() {
     let caps = null;
     let why = '';
@@ -114,11 +241,7 @@ export class HardwareWindow {
         : `io.caps: ${e.message}`;
     }
     this.caps = caps;
-    const show = (cls, on) => { this._el.querySelector(cls).hidden = !on; };
-    show('.hw-s-pins', !!caps?.gpio);
-    show('.hw-s-pio', !!caps?.pio);
-    show('.hw-s-adc', !!caps?.adc);
-    show('.hw-s-i2c', !!caps?.i2c);
+    this._applySectionVisibility();
     this._note.hidden = !!caps;
     this._note.textContent = why;
     if (!caps) { this._sum.textContent = ''; return; }
