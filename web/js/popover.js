@@ -191,13 +191,20 @@ export class Popover {
       true,
     );
 
+    const isKeyboardInput = (el) => {
+      if (!el) return false;
+      if (el.tagName === 'TEXTAREA') return true;
+      if (el.tagName === 'INPUT') return !/^(range|checkbox|radio|button|submit|reset|color|file)$/i.test(el.type || 'text');
+      return false;
+    };
+
     // Resize repositions (never abruptly closes — mobile URL bar & iOS keyboard fire resize).
     const onResize = () => {
       if (!this.isOpen) return;
       this._applyMode();
       this.reposition();
       const ae = document.activeElement;
-      if (this._sheetMode && ae && this._body.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) {
+      if (this._sheetMode && isKeyboardInput(ae) && this._body.contains(ae)) {
         ae.scrollIntoView?.({ block: 'center' });
       }
     };
@@ -206,7 +213,7 @@ export class Popover {
     this._body.addEventListener('focusin', (e) => {
       if (!this._sheetMode) return;
       const t = e.target;
-      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) {
+      if (isKeyboardInput(t)) {
         // Expand sheet to full viewport height anchored at top so iOS keyboard
         // can never cover the field being typed into.
         this._el.style.transform = '';
