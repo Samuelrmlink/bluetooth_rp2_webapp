@@ -275,6 +275,16 @@ table.s-table td:first-child { padding: 3px 4px; }
 .ed-menu .ed-mi.is-on .mi-label { color: var(--fg); }
 .ed-menu .ed-mi.mi-danger:not(:disabled) .mi-label { color: var(--red, #e5534b); }
 .ed-menu .mi-widget { padding: 3px 8px; }
+.ed-menu .mi-widget[hidden] { display: none; }
+.ed-menu .mi-detail {
+  margin: 2px 8px 6px 26px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  max-width: calc(100% - 34px);
+  box-sizing: border-box;
+}
 .btgw-bar { flex: 0 0 auto; display: flex; align-items: center; min-height: 22px; padding: 1.5px 5px; gap: 1.5px; border-bottom: 1px solid var(--border); background: var(--panel); }
 .btgw-menu { max-height: min(75vh, 520px); overflow-y: auto; }
 @media (pointer: coarse) {
