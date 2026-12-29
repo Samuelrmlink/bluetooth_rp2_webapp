@@ -493,14 +493,17 @@ void pui_draw_canvas(GContext *ctx, GRect b, const pui_canvas_t *c,
       }
 
       case PUI_EL_KV: {
-        int16_t cw = (int16_t)(b.size.w - 2 * pad);
+        int16_t kpad = is_round ? 34 : pad;
+        int16_t cw = (int16_t)(b.size.w - 2 * kpad);
+        int16_t lw = (int16_t)(cw * 38 / 100);
+        int16_t rw = (int16_t)(cw - lw);
         graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
         graphics_draw_text(ctx, el->t, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                           GRect(pad, y, cw / 2 + 10, 16),
+                           GRect(kpad, y, lw + 4, 16),
                            GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
         graphics_context_set_text_color(ctx, pui_gcolor(el->color, GColorWhite));
         graphics_draw_text(ctx, el->v, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-                           GRect(pad + cw / 2 - 4, y, cw / 2 + 4, 16),
+                           GRect(kpad + lw, y, rw, 16),
                            GTextOverflowModeTrailingEllipsis, GTextAlignmentRight, NULL);
         y = (int16_t)(y + 17);
         break;
@@ -514,10 +517,11 @@ void pui_draw_canvas(GContext *ctx, GRect b, const pui_canvas_t *c,
       }
 
       case PUI_EL_FOOTER: {
-        int16_t fy = (int16_t)(b.size.h - (is_round ? 30 : 18));
+        int16_t fpad = is_round ? 42 : pad;
+        int16_t fy = (int16_t)(b.size.h - (is_round ? 34 : 18));
         graphics_context_set_text_color(ctx, pui_gcolor(el->color, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite)));
         graphics_draw_text(ctx, el->t, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                           GRect(pad, fy, b.size.w - 2 * pad, 16),
+                           GRect(fpad, fy, b.size.w - 2 * fpad, 16),
                            GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
         break;
       }
@@ -567,7 +571,12 @@ void pui_draw_menu_row(GContext *ctx, const Layer *cell_layer, const pui_menu_ro
     GRect br = GRect(rx - badge_w, (b.size.h - 18) / 2, badge_w, 18);
     GColor bbg = PBL_IF_COLOR_ELSE(hi ? GColorOxfordBlue : pui_gcolor(row->badge_color, GColorCobaltBlue),
                                    hi ? GColorBlack : GColorWhite);
-    GColor bfg = PBL_IF_COLOR_ELSE(GColorWhite, hi ? GColorWhite : GColorBlack);
+#if defined(PBL_COLOR)
+    unsigned br_r = (bbg.argb >> 4) & 3u, br_g = (bbg.argb >> 2) & 3u, br_b = bbg.argb & 3u;
+    GColor bfg = (!hi && (br_r + br_g * 2u + br_b) >= 7u) ? GColorBlack : GColorWhite;
+#else
+    GColor bfg = hi ? GColorWhite : GColorBlack;
+#endif
     graphics_context_set_fill_color(ctx, bbg);
     graphics_fill_rect(ctx, br, 4, GCornersAll);
     graphics_context_set_text_color(ctx, bfg);

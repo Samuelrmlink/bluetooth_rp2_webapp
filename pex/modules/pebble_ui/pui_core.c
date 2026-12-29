@@ -638,11 +638,11 @@ static void seed_defaults(pui_core_t *st) {
         "{}");
 
     /* Relocatable Main-Page Widgets (compact schemas so pui.home fits < 900B on cold boot) */
-    pui_core_set_widget(st, "sys", "status", "Board Status", "bar", ico_radio, "/sys",
+    pui_core_set_widget(st, "sys", "status", "BTGW RAM", "bar", ico_radio, "/sys",
         "{\"el\":[{\"id\":0,\"type\":\"bar\",\"fg\":207}]}",
         "{\"b\":[[0,42,207,\"42% OK\"]]}");
 
-    pui_core_set_widget(st, "demo", "live_graph", "Live Telemetry", "graph", ico_pulse, "/demo/graph",
+    pui_core_set_widget(st, "demo", "live_graph", "Live Graph", "graph", ico_pulse, "/demo/graph",
         "{\"el\":[{\"id\":0,\"type\":\"text\"},"
         "{\"id\":1,\"type\":\"graph\","
         "\"series\":[{\"st\":2,\"c\":240},{\"st\":3,\"d\":[3,2],\"fill\":1,\"c\":207,\"fc\":199}],"

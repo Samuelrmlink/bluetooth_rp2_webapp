@@ -26,7 +26,11 @@ static const uint8_t PUI_SVC_UUID_LE[16] = {
   0x00, 0x49, 0x55, 0x50, 0x01, 0x00, 0x60, 0xb7
 };
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 #define TX_QUEUE_SLOTS 4
+#else
+#define TX_QUEUE_SLOTS 2
+#endif
 #define TX_MSG_MAX     256
 #define SCAN_MS        10000
 #define CONN_TIMEOUT   5000

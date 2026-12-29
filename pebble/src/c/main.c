@@ -69,7 +69,7 @@ static bool rpc_take(uint32_t id, rpc_kind_t *out_kind, char out_path[36]) {
 static pui_home_t           s_home;
 static uint8_t              s_home_sel;
 static pui_screen_t         s_screen;
-static pui_widget_catalog_t s_catalog;
+static pui_widget_catalog_t *s_catalog;
 static pui_modal_t          s_modal_tmp;
 static char                 s_cached_tmp[PUI_SCHEMA_MAX_BYTES + 1];
 static char                 s_tx_tmp[256];
@@ -682,6 +682,13 @@ static void scr_canvas_clicks(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_BACK, scr_canvas_back);
 }
 
+static ClickConfigProvider s_menu_orig_ccp;
+
+static void scr_menu_ccp_wrap(void *ctx) {
+  if (s_menu_orig_ccp) s_menu_orig_ccp(ctx);
+  window_single_click_subscribe(BUTTON_ID_BACK, scr_canvas_back);
+}
+
 static void scr_attach_mode(Window *w, uint8_t kind) {
   Layer *root = window_get_root_layer(w);
   GRect b = layer_get_bounds(root);
@@ -725,6 +732,9 @@ static void scr_attach_mode(Window *w, uint8_t kind) {
       .select_click      = scr_menu_select,
     });
     menu_layer_set_click_config_onto_window(s_scr_menu, w);
+    s_menu_orig_ccp = window_get_click_config_provider(w);
+    window_set_click_config_provider_with_context(w, scr_menu_ccp_wrap,
+                                                  window_get_click_config_context(w));
     layer_add_child(root, menu_layer_get_layer(s_scr_menu));
   } else {
     s_scr_canvas = layer_create(b);
@@ -774,7 +784,7 @@ static uint16_t util_num_rows(MenuLayer *ml, uint16_t section, void *ctx) {
   (void)ml; (void)section; (void)ctx;
   switch (s_util_kind) {
     case UTIL_DECK_EDIT:   return 8;
-    case UTIL_ADD_WIDGET:  return s_catalog.count ? s_catalog.count : 1;
+    case UTIL_ADD_WIDGET:  return (s_catalog && s_catalog->count) ? s_catalog->count : 1;
     case UTIL_BLE_SCAN:    return (uint16_t)(1 + pui_transport_scan_count());
     case UTIL_CACHE_STATS: return 5;
     default:               return 0;
@@ -860,11 +870,11 @@ static void util_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void
   }
 
   if (s_util_kind == UTIL_ADD_WIDGET) {
-    if (s_catalog.count == 0) {
+    if (!s_catalog || s_catalog->count == 0) {
       menu_cell_basic_draw(ctx, cell, "Loading widgets...", "Waiting for pui.widgets", NULL);
       return;
     }
-    const pui_widget_t *w = &s_catalog.items[idx->row];
+    const pui_widget_t *w = &s_catalog->items[idx->row];
     r.icon_id = w->icon_id ? w->icon_id : 24;
     r.icon_hash = w->icon_hash;
     r.icon_color = w->color;
@@ -983,8 +993,8 @@ static void util_select(MenuLayer *ml, MenuIndex *idx, void *ctx) {
   }
 
   if (s_util_kind == UTIL_ADD_WIDGET) {
-    if (idx->row < s_catalog.count) {
-      if (pui_cache_pins_add(s_catalog.items[idx->row].id)) {
+    if (s_catalog && idx->row < s_catalog->count) {
+      if (pui_cache_pins_add(s_catalog->items[idx->row].id)) {
         send_pui_home_set();
         send_pui_home();
         show_toast("Widget pinned", PUI_COLOR_GREEN, 1400);
@@ -1517,7 +1527,8 @@ static void on_pui_rx(const char *json, size_t len) {
       return;
     }
     if (rkind == RPC_WIDGETS) {
-      if (pui_parse_widget_catalog(res.p, res.len, &s_catalog)) {
+      if (!s_catalog) s_catalog = calloc(1, sizeof(*s_catalog));
+      if (s_catalog && pui_parse_widget_catalog(res.p, res.len, s_catalog)) {
         refresh_active_ui();
       }
       return;

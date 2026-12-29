@@ -649,7 +649,6 @@ bool pui_parse_graph(const char *json, size_t len, pui_graph_t *out) {
       if (!pui_json_get_color(it.p, it.len, "fc", &s->fill_color)) {
         s->fill_color = s->color;
       }
-      pui_json_get_str(it.p, it.len, "n", s->name, sizeof(s->name));
       parse_series_points(it.p, it.len, s);
       out->series_count++;
     }
@@ -1081,6 +1080,7 @@ bool pui_parse_toast(const char *json, size_t len, pui_toast_t *out) {
 }
 
 /* ---- Live Patch Application (t/b/r/g/y/a/w) ---- */
+#if defined(PUI_HOST_TEST) || defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 static uint8_t apply_single_patch(const char *obj, size_t len, pui_screen_t *scr, pui_home_t *home) {
   uint8_t changed = 0;
   char id[24];
@@ -1265,6 +1265,7 @@ static uint8_t apply_single_patch(const char *obj, size_t len, pui_screen_t *scr
 
   return changed;
 }
+#endif /* PUI_HOST_TEST || EMERY || GABBRO */
 
 /* ---- Canonical Tuple-Array Values & Patches (`t`/`b`/`r`/`g`/`y`/`a`) ---- */
 static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr,
@@ -1655,6 +1656,7 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
 uint8_t pui_apply_patch(const char *json, size_t len, pui_screen_t *scr, pui_home_t *home) {
   if (!json || len < 2) return 0;
   uint8_t changed = apply_tuple_arrays(json, len, scr, home, -1);
+#if defined(PUI_HOST_TEST) || defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
   pui_jval_t ops;
   if (pui_json_get(json, len, "ops", &ops) && ops.type == PUI_J_ARR) {
     size_t cur = 0;
@@ -1667,6 +1669,7 @@ uint8_t pui_apply_patch(const char *json, size_t len, pui_screen_t *scr, pui_hom
   } else {
     changed |= apply_single_patch(json, len, scr, home);
   }
+#endif
   return changed;
 }
 

@@ -264,7 +264,12 @@ static void series_viewport(const pui_graph_t *g, uint8_t total,
 }
 
 /* Reusable static scanline buffer for ultra-fast area fill (zero stack impact!) */
-static int16_t s_col_top[260];
+#ifdef PBL_DISPLAY_WIDTH
+#define PUI_GRAPH_MAX_W PBL_DISPLAY_WIDTH
+#else
+#define PUI_GRAPH_MAX_W 260
+#endif
+static int16_t s_col_top[PUI_GRAPH_MAX_W];
 
 static void fmt_span_lbl(uint32_t samples, uint32_t dt_ms, bool is_offset, char *buf, size_t cap) {
   if (is_offset && samples == 0) { snprintf(buf, cap, "LIVE"); return; }
@@ -370,7 +375,7 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
       }
 
       /* Scanline-batched area fill beneath curve (1 row lookup per y instead of per pixel!) */
-      if (s->fill != PUI_GFILL_NONE && vis >= 2 && pw <= 260) {
+      if (s->fill != PUI_GFILL_NONE && vis >= 2 && pw <= PUI_GRAPH_MAX_W) {
         int16_t min_top = bottom_y + 1;
         for (int16_t k = 0; k < pw; k++) s_col_top[k] = (int16_t)(bottom_y + 1);
         for (uint8_t i = 0; i + 1 < vis; i++) {
@@ -533,7 +538,7 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
     } else {
       snprintf(hud, sizeof(hud), "PAN -%lu", (unsigned long)pan_raw);
     }
-    int16_t lw = (int16_t)(strlen(hud) * 6 + 8);
+    int16_t lw = (int16_t)(strlen(hud) * 7 + 12);
     if (lw > pw - 4) lw = (int16_t)(pw - 4);
     int16_t lx = (int16_t)(px + pw - lw - 2);
     GColor hbg = PBL_IF_COLOR_ELSE(

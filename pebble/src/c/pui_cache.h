@@ -10,14 +10,16 @@
 #define PUI_PERSIST_SCHEMA_BASE  0x2000u
 #define PUI_PERSIST_SCHEMA_SLOTS 6u      /* 0x2000..0x2005 */
 
-#define PUI_ICON_RAM_SLOTS       8u
 #if defined(PUI_HOST_TEST) || defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+#define PUI_ICON_RAM_SLOTS       8u
 #define PUI_SCHEMA_RAM_SLOTS     4u
+#define PUI_SCHEMA_MAX_BYTES     640u
 #else
-#define PUI_SCHEMA_RAM_SLOTS     2u
+#define PUI_ICON_RAM_SLOTS       4u
+#define PUI_SCHEMA_RAM_SLOTS     1u
+#define PUI_SCHEMA_MAX_BYTES     520u
 #endif
 #define PUI_SCHEMA_FLASH_BYTES   240u
-#define PUI_SCHEMA_MAX_BYTES     640u
 #define PUI_MAX_PENDING_ICONS    8u
 
 typedef enum {

@@ -575,12 +575,10 @@ static void fmt_vals_graph_opts(const anker_pui_t *p, char *out, size_t cap) {
 }
 
 static void fmt_wvals_soc(const anker_c1000_state_t *s, char *out, size_t cap) {
-    char rem[12];
-    fmt_rem(s->remaining_tenths_h, rem, sizeof rem);
     snprintf(out, cap,
-        "{\"b\":[[0,%u,%u,\"%u%% · %s %s\"]]}",
+        "{\"b\":[[0,%u,%u,\"%u%% %s\"]]}",
         (unsigned)s->battery_pct, (unsigned)soc_color(s),
-        (unsigned)s->battery_pct, bms_short(s->bms_state_major), rem);
+        (unsigned)s->battery_pct, bms_short(s->bms_state_major));
 }
 
 static void fmt_wvals_power(const anker_pui_t *p, char *out, size_t cap) {
@@ -765,7 +763,7 @@ int anker_pui_mount_all(anker_pui_t *p) {
 
     /* Relocatable Home Deck Widgets */
     fmt_wvals_soc(s, vals, sizeof vals);
-    (void)push_widget(p, "soc", "C1000 Battery", "bar", 2u, "/anker", K_WSCHEMA_SOC, vals);
+    (void)push_widget(p, "soc", "C1000 SoC", "bar", 2u, "/anker", K_WSCHEMA_SOC, vals);
 
     fmt_wvals_power(p, vals, sizeof vals);
     (void)push_widget(p, "power", "C1000 Power", "graph", 10u, "/anker/graph", K_WSCHEMA_POWER, vals);

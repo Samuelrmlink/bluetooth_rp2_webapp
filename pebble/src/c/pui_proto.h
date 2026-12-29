@@ -40,17 +40,25 @@
 #define PUI_COLOR_MAGENTA    0xF3
 #endif
 
-/* ---- Protocol Limits (sized for Pebble 64 KB RAM safety) ---- */
+/* ---- Protocol Limits (platform-tuned for 64 KB vs 128 KB Pebble RAM) ---- */
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO) || defined(PUI_HOST_TEST)
 #define PUI_MAX_MENU_ROWS       16
 #define PUI_MAX_CANVAS_ELEMS    12
-#define PUI_MAX_HOME_WIDGETS    6
 #define PUI_MAX_CATALOG_WIDGETS 16
+#define PUI_GRAPH_MAX_PTS       128
+#define PUI_GRAPH_MAX_YLINES    8
+#else
+#define PUI_MAX_MENU_ROWS       10
+#define PUI_MAX_CANVAS_ELEMS    9
+#define PUI_MAX_CATALOG_WIDGETS 8
+#define PUI_GRAPH_MAX_PTS       48
+#define PUI_GRAPH_MAX_YLINES    4
+#endif
+#define PUI_MAX_HOME_WIDGETS    6
 #define PUI_MAX_NAV_DEPTH       4
 
 #define PUI_GRAPH_MAX_SERIES    5
-#define PUI_GRAPH_MAX_PTS       128
 #define PUI_GRAPH_MAX_BANDS     4
-#define PUI_GRAPH_MAX_YLINES    8
 
 #define PUI_ICON_W              24
 #define PUI_ICON_H              24
@@ -117,7 +125,6 @@ typedef struct {
   uint8_t color;      /* GColor8 argb */
   uint8_t fill_color; /* GColor8 argb (0 => same as color) */
   uint8_t count;      /* 0..PUI_GRAPH_MAX_PTS */
-  char    name[10];   /* optional short channel label (e.g. "VBUS") */
   uint8_t pts[PUI_GRAPH_MAX_PTS]; /* quantized 0..255 (0=bottom, 255=top) */
 } pui_graph_series_t;
 
@@ -170,11 +177,11 @@ typedef struct {
 #define PUI_ROW_FLAG_TOGGLE   (1u << 2)
 
 typedef struct {
-  char     id[20];
-  char     title[28];
-  char     sub[32];
+  char     id[12];
+  char     title[24];
+  char     sub[26];
   char     badge[10];
-  char     target[32];
+  char     target[28];
   uint8_t  icon_id;     /* 1..24 built-in, 0=none */
   uint32_t icon_hash;   /* custom 24x24 1-bit icon hash, 0=none */
   uint8_t  icon_color;  /* GColor8 argb */
