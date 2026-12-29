@@ -108,3 +108,65 @@ export function nextSort(sort, key) {
   if (sort.dir === 'asc') return { key, dir: 'desc' };
   return null;
 }
+
+export const EDGE_SNAP_PX = 20;
+
+// Computes where a dragged column (`rects[srcIdx]`) should land given the
+// pointer's `clientX`, initial `startX`, and the scrollable container's visible
+// horizontal bounds `[viewLeft, viewRight]`.
+//
+// Uses each column's visible-clamped midpoint `(visL + visR) / 2` plus edge
+// snapping when dragging to the visible container edge so a column can always
+// swap left or right by one even when the neighboring column is wider than the
+// viewport (so its far edge / midpoint lies off-screen).
+export function computeColumnDropTarget(rects, srcIdx, clientX, startX, viewLeft, viewRight) {
+  if (!rects?.length || srcIdx < 0 || srcIdx >= rects.length) return null;
+  const vL = Number.isFinite(viewLeft) ? viewLeft : -Infinity;
+  const vR = Number.isFinite(viewRight) ? viewRight : Infinity;
+
+  const thresholdOf = (r) => {
+    if (r.right <= vL) return r.right;
+    if (r.left >= vR) return r.left;
+    const visL = Math.max(r.left, vL);
+    const visR = Math.min(r.right, vR);
+    return (visL + visR) / 2;
+  };
+
+  let insertIdx = rects.length;
+  for (let i = 0; i < rects.length; i++) {
+    if (clientX < thresholdOf(rects[i])) {
+      insertIdx = i;
+      break;
+    }
+  }
+
+  const noOp = insertIdx === srcIdx || insertIdx === srcIdx + 1;
+  if (noOp && Number.isFinite(vR) && clientX > startX && clientX >= vR - EDGE_SNAP_PX && srcIdx < rects.length - 1) {
+    insertIdx = srcIdx + 2;
+  } else if (noOp && Number.isFinite(vL) && clientX < startX && clientX <= vL + EDGE_SNAP_PX && srcIdx > 0) {
+    insertIdx = srcIdx - 1;
+  }
+
+  const changed = insertIdx !== srcIdx && insertIdx !== srcIdx + 1;
+  const beforeKey = insertIdx < rects.length ? rects[insertIdx].key : null;
+
+  let markIdx;
+  let markSide;
+  if (insertIdx > srcIdx + 1) {
+    markIdx = insertIdx - 1;
+    markSide = 'after';
+  } else if (insertIdx < srcIdx) {
+    markIdx = insertIdx;
+    markSide = 'before';
+  } else {
+    markIdx = srcIdx;
+    markSide = insertIdx === srcIdx ? 'before' : 'after';
+  }
+
+  const mr = rects[markIdx];
+  const clipped = changed && (
+    (markSide === 'after' && mr.right > vR + 1)
+    || (markSide === 'before' && mr.left < vL - 1)
+  );
+  return { insertIdx, beforeKey, changed, markIdx, markSide, clipped };
+}
