@@ -15,20 +15,17 @@
 // behaviours stay bound for the life of the page, each bailing at pointerdown
 // when the viewport isn't theirs. Rebinding on a media-query change instead
 // would risk orphaning a drag mid-gesture.
+const SWIPE_PX = 8;
+
 export function makeDraggable(panel, handle, { enabled } = {}) {
   let activeId = null;
+  let pending = null; // deferred touch drag starting on a <select>
   let startX = 0;
   let startY = 0;
   let startLeft = 0;
   let startTop = 0;
 
-  handle.addEventListener('pointerdown', (e) => {
-    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
-    if (enabled && !enabled()) return;
-    // Same as sheet.js: cancelling pointerdown on a <select> keeps the
-    // Android picker from opening. The device list sits in this header.
-    const hit = typeof e.target?.closest === 'function' ? e.target : e.target?.parentElement;
-    if (hit?.closest?.('button, a, input, select, textarea, label')) return;
+  const beginDrag = (pointerId, cx, cy) => {
     const rect = panel.getBoundingClientRect();
     panel.style.position = 'fixed';
     panel.style.left = `${rect.left}px`;
@@ -38,21 +35,42 @@ export function makeDraggable(panel, handle, { enabled } = {}) {
     panel.style.margin = '0';
     startLeft = rect.left;
     startTop = rect.top;
-    startX = e.clientX;
-    startY = e.clientY;
-    activeId = e.pointerId;
+    startX = cx;
+    startY = cy;
+    activeId = pointerId;
     try {
-      handle.setPointerCapture?.(e.pointerId);
+      handle.setPointerCapture?.(pointerId);
     } catch { /* see splitter.js: capture is an optimization, not a requirement */ }
     // Matches splitter.js: without it, dragging selects the header text and
     // the browser's drag-select fights the move.
     document.body.style.userSelect = 'none';
+  };
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
+    if (enabled && !enabled()) return;
+    const hit = typeof e.target?.closest === 'function' ? e.target : e.target?.parentElement;
+    if (hit?.closest?.('button, a, input, textarea, label')) return;
+    if (hit?.closest?.('select')) {
+      // Mouse clicks open native <select> on mousedown; touch/pen taps open on
+      // touchend/click, so defer drag until movement crosses SWIPE_PX.
+      if (e.pointerType === 'mouse') return;
+      pending = { id: e.pointerId, startX: e.clientX, startY: e.clientY };
+      return;
+    }
+    beginDrag(e.pointerId, e.clientX, e.clientY);
     e.preventDefault();
   });
 
   // window, not the handle — same reasoning as splitter.js: capture retargets
   // here anyway, and this is what keeps the drag alive if capture failed.
   window.addEventListener('pointermove', (e) => {
+    if (pending && e.pointerId === pending.id) {
+      if (Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY) < SWIPE_PX) return;
+      const p = pending;
+      pending = null;
+      beginDrag(p.id, p.startX, p.startY);
+    }
     if (e.pointerId !== activeId) return;
     const rect = panel.getBoundingClientRect();
     const vw = window.visualViewport?.width ?? window.innerWidth;
@@ -68,6 +86,7 @@ export function makeDraggable(panel, handle, { enabled } = {}) {
   });
 
   const end = (e) => {
+    if (pending && e.pointerId === pending.id) pending = null;
     if (e.pointerId !== activeId) return;
     activeId = null;
     try { handle.releasePointerCapture?.(e.pointerId); } catch { /* not captured */ }

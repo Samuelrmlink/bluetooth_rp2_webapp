@@ -24,6 +24,132 @@
 import { Dialog } from './dialog.js';
 import { sectionShown } from '../settings/caps.js';
 
+const SWIPE_PX = 8;
+const SUPPRESS_MS = 450;
+
+// Prevent swipes on or near a native <select> (especially inside a touch-action:none
+// modal header) from accidentally opening the dropdown on touchend/click, while
+// letting genuine taps (< SWIPE_PX movement) and keyboard activation work normally.
+export function guardTapOnlySelect(selectEl, { nearEl = null, swipePx = SWIPE_PX, suppressMs = SUPPRESS_MS } = {}) {
+  if (!selectEl) return () => {};
+  let touchId = null;
+  let touchX = 0;
+  let touchY = 0;
+  let touchSwiped = false;
+  let ptrId = null;
+  let ptrX = 0;
+  let ptrY = 0;
+  let ptrSwiped = false;
+  let suppressUntil = 0;
+
+  const markSwiped = () => {
+    suppressUntil = Date.now() + suppressMs;
+  };
+  const isSuppressed = () => touchSwiped || ptrSwiped || Date.now() < suppressUntil;
+  const block = (e) => {
+    if (!isSuppressed()) return;
+    e.preventDefault();
+    e.stopImmediatePropagation?.();
+    selectEl.blur?.();
+  };
+
+  const trackRoot = nearEl || selectEl;
+  const onTouchStart = (e) => {
+    if (e.touches && e.touches.length > 1) {
+      touchSwiped = true;
+      markSwiped();
+      return;
+    }
+    const t = e.changedTouches?.[0] || e.touches?.[0];
+    if (!t) return;
+    touchId = t.identifier;
+    touchX = t.clientX;
+    touchY = t.clientY;
+    touchSwiped = false;
+    suppressUntil = 0;
+  };
+  const onTouchMove = (e) => {
+    if (touchId === null) return;
+    const list = e.touches || e.changedTouches || [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (t.identifier !== touchId) continue;
+      if (Math.hypot(t.clientX - touchX, t.clientY - touchY) >= swipePx) {
+        touchSwiped = true;
+        markSwiped();
+      }
+      break;
+    }
+  };
+  const onTouchEnd = (e) => {
+    if (touchId === null) return;
+    const list = e.changedTouches || [];
+    let matched = list.length === 0;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].identifier === touchId) { matched = true; break; }
+    }
+    if (!matched) return;
+    const wasSwiped = touchSwiped || Date.now() < suppressUntil;
+    touchId = null;
+    touchSwiped = false;
+    if (wasSwiped) {
+      markSwiped();
+      e.preventDefault();
+      selectEl.blur?.();
+    }
+  };
+
+  const onPointerDown = (e) => {
+    if (e.isPrimary === false || e.pointerType === 'mouse') return;
+    ptrId = e.pointerId;
+    ptrX = e.clientX;
+    ptrY = e.clientY;
+    ptrSwiped = false;
+    suppressUntil = 0;
+  };
+  const onPointerMove = (e) => {
+    if (ptrId === null || e.pointerId !== ptrId) return;
+    if (Math.hypot(e.clientX - ptrX, e.clientY - ptrY) >= swipePx) {
+      ptrSwiped = true;
+      markSwiped();
+    }
+  };
+  const onPointerEnd = (e) => {
+    if (ptrId === null || e.pointerId !== ptrId) return;
+    if (ptrSwiped) markSwiped();
+    ptrId = null;
+    ptrSwiped = false;
+  };
+
+  trackRoot.addEventListener('touchstart', onTouchStart, { passive: true });
+  window.addEventListener('touchmove', onTouchMove, { passive: true });
+  selectEl.addEventListener('touchend', onTouchEnd, { passive: false });
+  window.addEventListener('touchend', onTouchEnd, { passive: true });
+  window.addEventListener('touchcancel', onTouchEnd, { passive: true });
+
+  trackRoot.addEventListener('pointerdown', onPointerDown);
+  window.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('pointerup', onPointerEnd);
+  window.addEventListener('pointercancel', onPointerEnd);
+
+  selectEl.addEventListener('mousedown', block, true);
+  selectEl.addEventListener('click', block, true);
+
+  return () => {
+    trackRoot.removeEventListener('touchstart', onTouchStart);
+    window.removeEventListener('touchmove', onTouchMove);
+    selectEl.removeEventListener('touchend', onTouchEnd);
+    window.removeEventListener('touchend', onTouchEnd);
+    window.removeEventListener('touchcancel', onTouchEnd);
+    trackRoot.removeEventListener('pointerdown', onPointerDown);
+    window.removeEventListener('pointermove', onPointerMove);
+    window.removeEventListener('pointerup', onPointerEnd);
+    window.removeEventListener('pointercancel', onPointerEnd);
+    selectEl.removeEventListener('mousedown', block, true);
+    selectEl.removeEventListener('click', block, true);
+  };
+}
+
 // The window/sheet behaviour is js/modals/dialog.js's (shared with the
 // Scanner's dialogs); this adds the sections and the toolbar button.
 export class SettingsModal extends Dialog {
@@ -36,6 +162,8 @@ export class SettingsModal extends Dialog {
     document.getElementById('settings-btn').addEventListener('click', () => this.toggle());
     this._device = document.getElementById('settings-device');
     this._pick = document.getElementById('settings-device-pick');
+    const header = this._overlay?.querySelector?.('.modal-header') || this._device;
+    this._unsubPickGuard = guardTapOnlySelect(this._pick, { nearEl: header });
     this._note = document.createElement('p');
     this._note.className = 'dim settings-device-note';
     this._note.hidden = true;

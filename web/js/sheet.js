@@ -27,6 +27,7 @@
 const HALF = 0.5; // of sheet height, measured from fully open
 const FLICK_PX_PER_MS = 0.5;
 const SNAP_MS = 180;
+const SWIPE_PX = 8;
 
 // `handles` rather than one handle: the grabber is a 20px strip and the
 // header above the content is the rest of the natural grab area. They must
@@ -34,6 +35,7 @@ const SNAP_MS = 180;
 // fight over the same transform.
 export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
   let activeId = null;
+  let pending = null; // deferred touch drag starting on a <select>
   let startY = 0;
   let startOffset = 0;
   let offset = 0; // px the sheet is translated DOWN from fully open
@@ -62,34 +64,49 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
     setTimeout(() => panel.classList.remove('snapping'), SNAP_MS);
   };
 
+  const beginDrag = (handle, pointerId, cy, ts) => {
+    height = panel.getBoundingClientRect().height;
+    if (height <= 0) return false;
+    activeId = pointerId;
+    startY = cy;
+    startOffset = offset;
+    lastY = cy;
+    lastT = ts;
+    velocity = 0;
+    panel.classList.remove('snapping'); // a drag interrupting a snap takes over
+    try {
+      handle.setPointerCapture?.(pointerId);
+    } catch { /* see splitter.js: capture is an optimization, not a requirement */ }
+    return true;
+  };
+
   for (const handle of handles) {
     if (!handle) continue;
     handle.addEventListener('pointerdown', (e) => {
       if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
       if (enabled && !enabled()) return;
-      // preventDefault on pointerdown is what stops Chrome on Android from
-      // opening a <select>. The device picker lives in this header.
       const hit = typeof e.target?.closest === 'function' ? e.target : e.target?.parentElement;
-      if (hit?.closest?.('button, a, input, select, textarea, label')) return;
+      if (hit?.closest?.('button, a, input, textarea, label')) return;
+      if (hit?.closest?.('select')) {
+        // Defer drag past SWIPE_PX so taps still open the native <select>, while
+        // swipes move the sheet and never pop open the device picker.
+        if (e.pointerType === 'mouse') return;
+        pending = { handle, id: e.pointerId, startX: e.clientX, startY: e.clientY, ts: e.timeStamp };
+        return;
+      }
 
-      height = panel.getBoundingClientRect().height;
-      if (height <= 0) return;
-      activeId = e.pointerId;
-      startY = e.clientY;
-      startOffset = offset;
-      lastY = e.clientY;
-      lastT = e.timeStamp;
-      velocity = 0;
-      panel.classList.remove('snapping'); // a drag interrupting a snap takes over
-      try {
-        handle.setPointerCapture?.(e.pointerId);
-      } catch { /* see splitter.js: capture is an optimization, not a requirement */ }
-      e.preventDefault();
+      if (beginDrag(handle, e.pointerId, e.clientY, e.timeStamp)) e.preventDefault();
     });
     handle.style.touchAction = 'none';
   }
 
   window.addEventListener('pointermove', (e) => {
+    if (pending && e.pointerId === pending.id) {
+      if (Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY) < SWIPE_PX) return;
+      const p = pending;
+      pending = null;
+      if (!beginDrag(p.handle, p.id, p.startY, p.ts)) return;
+    }
     if (e.pointerId !== activeId) return;
     const dt = e.timeStamp - lastT;
     if (dt > 0) velocity = (e.clientY - lastY) / dt;
@@ -103,6 +120,7 @@ export function makeSheet(panel, { handles, enabled, onDismiss } = {}) {
   });
 
   const release = (e) => {
+    if (pending && e.pointerId === pending.id) pending = null;
     if (e.pointerId !== activeId) return;
     activeId = null;
 
