@@ -34,34 +34,90 @@ const TIER_LABELS = Object.freeze({
 });
 
 const LAYOUT_PREF_KEY = 'usb-meter.graph.layout';
+const GRAPH_PREF_KEY = 'btgw.usbMeter.graphPrefs';
 
-function loadGraphLayoutPref() {
-  const def = { combineVI: true, separateYAxes: false, powerOwnPlot: false, energyOwnPlot: false };
+function loadGraphPrefs() {
+  const defLayout = { combineVI: true, separateYAxes: false, powerOwnPlot: false, energyOwnPlot: false };
+  const def = {
+    layout: { ...defLayout },
+    powerEnabled: false,
+    energyEnabled: false,
+    pdVisible: false,
+    windowSeconds: WINDOW_OPTIONS[3] || 10,
+    channels: {},
+    limits: {},
+  };
   try {
     if (typeof localStorage === 'undefined') return def;
-    const raw = JSON.parse(localStorage.getItem(LAYOUT_PREF_KEY) || 'null');
-    if (!raw || typeof raw !== 'object') return def;
-    return {
-      combineVI: raw.combineVI !== undefined ? !!raw.combineVI : true,
-      separateYAxes: !!raw.separateYAxes,
-      powerOwnPlot: !!raw.powerOwnPlot,
-      energyOwnPlot: !!raw.energyOwnPlot,
-    };
+    const raw = JSON.parse(localStorage.getItem(GRAPH_PREF_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      const l = raw.layout && typeof raw.layout === 'object' ? raw.layout : raw;
+      const channels = {};
+      if (raw.channels && typeof raw.channels === 'object') {
+        for (const [k, v] of Object.entries(raw.channels)) {
+          if (typeof v === 'boolean') channels[k] = v;
+        }
+      }
+      const limits = {};
+      if (raw.limits && typeof raw.limits === 'object') {
+        for (const [k, v] of Object.entries(raw.limits)) {
+          if (!v || typeof v !== 'object' || v.mode === 'auto') continue;
+          const min = v.min != null && Number.isFinite(Number(v.min)) ? Number(v.min) : null;
+          const max = v.max != null && Number.isFinite(Number(v.max)) ? Number(v.max) : null;
+          if (min === null && max === null) continue;
+          if (min !== null && max !== null && max <= min) continue;
+          limits[k] = { mode: v.mode === 'lock' ? 'lock' : 'manual', min, max };
+        }
+      }
+      const winSec = Number(raw.windowSeconds);
+      return {
+        layout: {
+          combineVI: l.combineVI !== undefined ? !!l.combineVI : true,
+          separateYAxes: !!l.separateYAxes,
+          powerOwnPlot: !!l.powerOwnPlot,
+          energyOwnPlot: !!l.energyOwnPlot,
+        },
+        powerEnabled: !!raw.powerEnabled,
+        energyEnabled: !!raw.energyEnabled,
+        pdVisible: !!raw.pdVisible,
+        windowSeconds: Number.isFinite(winSec) && winSec > 0 ? winSec : def.windowSeconds,
+        channels,
+        limits,
+      };
+    }
+    // Migrate legacy layout-only preference key if present
+    const legacy = JSON.parse(localStorage.getItem(LAYOUT_PREF_KEY) || 'null');
+    if (legacy && typeof legacy === 'object') {
+      def.layout = {
+        combineVI: legacy.combineVI !== undefined ? !!legacy.combineVI : true,
+        separateYAxes: !!legacy.separateYAxes,
+        powerOwnPlot: !!legacy.powerOwnPlot,
+        energyOwnPlot: !!legacy.energyOwnPlot,
+      };
+    }
+    return def;
   } catch {
     return def;
   }
 }
 
-function saveGraphLayoutPref(pref) {
+function saveGraphPrefs(prefs) {
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LAYOUT_PREF_KEY, JSON.stringify({
-        combineVI: !!pref.combineVI,
-        separateYAxes: !!pref.separateYAxes,
-        powerOwnPlot: !!pref.powerOwnPlot,
-        energyOwnPlot: !!pref.energyOwnPlot,
-      }));
-    }
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(GRAPH_PREF_KEY, JSON.stringify({
+      layout: {
+        combineVI: !!prefs.layout?.combineVI,
+        separateYAxes: !!prefs.layout?.separateYAxes,
+        powerOwnPlot: !!prefs.layout?.powerOwnPlot,
+        energyOwnPlot: !!prefs.layout?.energyOwnPlot,
+      },
+      powerEnabled: !!prefs.powerEnabled,
+      energyEnabled: !!prefs.energyEnabled,
+      pdVisible: !!prefs.pdVisible,
+      windowSeconds: Number(prefs.windowSeconds) || 10,
+      channels: prefs.channels || {},
+      limits: prefs.limits || {},
+    }));
   } catch {}
 }
 
@@ -71,7 +127,8 @@ export class UsbMeterGraphWindow {
     this.store = store;
     this.app = store.app;
     this._visible = false;
-    this._windowIdx = 3; // 10s default
+    this._prefs = loadGraphPrefs();
+    this._windowIdx = nearestWindowIndex(this._prefs.windowSeconds);
     this._syncingSlider = false;
     this._sourceId = '';
     this._lastStatusText = '';
@@ -81,9 +138,9 @@ export class UsbMeterGraphWindow {
     this._lastHealMs = 0;
     this._healAttempts = 0;
     this._healSig = '';
-    this._layoutPref = loadGraphLayoutPref();
-    this._powerEnabled = false;
-    this._energyEnabled = false;
+    this._layoutPref = this._prefs.layout;
+    this._powerEnabled = !!this._prefs.powerEnabled;
+    this._energyEnabled = !!this._prefs.energyEnabled;
 
     el.innerHTML = `
       <div class="um-pane">
@@ -115,7 +172,7 @@ export class UsbMeterGraphWindow {
     this._slider.value = String(this._windowIdx);
     this._winVal = document.createElement('span');
     this._winVal.className = 'um-g-win-val dim';
-    this._winVal.textContent = formatSpanLabel(WINDOW_OPTIONS[this._windowIdx]);
+    this._winVal.textContent = formatSpanLabel(this._prefs.windowSeconds || WINDOW_OPTIONS[this._windowIdx]);
 
     this._buildMenuBar();
 
@@ -137,6 +194,22 @@ export class UsbMeterGraphWindow {
       onWindowChange: (spanSeconds) => this._syncWindowUi(spanSeconds),
       onViewChange: (view) => this._onViewChange(view),
     });
+
+    // Restore persisted graph filter / channel / limit / PD marker / time window prefs
+    this.chart.windowSeconds = this._prefs.windowSeconds || WINDOW_OPTIONS[this._windowIdx] || 10;
+    for (const [chId, vis] of Object.entries(this._prefs.channels || {})) {
+      this.chart.setChannelVisible(chId, !!vis);
+    }
+    if (this._energyEnabled) {
+      this.chart.setChannelVisible(ENERGY_CHANNEL_ID, true);
+    }
+    if (this._prefs.pdVisible) {
+      this.chart.setPdVisible(true);
+      this.store.graphPdVisible = true;
+    }
+    for (const [axisKey, lim] of Object.entries(this._prefs.limits || {})) {
+      this.chart.setAxisLimit(axisKey, lim);
+    }
 
     this.chart.histProvider = (a, b, plotPx) => this.store.histChunksForSession(this.store.getSource(), a, b, plotPx);
     this.chart.bandsProvider = (a, b, plotPx) => this.store.bandsForSession(this.store.getSource(), a, b, plotPx);
@@ -341,9 +414,35 @@ export class UsbMeterGraphWindow {
     return s;
   }
 
+  _savePrefs() {
+    this._prefs.layout = this._layoutPref;
+    this._prefs.powerEnabled = !!this._powerEnabled;
+    this._prefs.energyEnabled = !!this._energyEnabled;
+    this._prefs.pdVisible = !!this.chart?.pdVisible;
+    saveGraphPrefs(this._prefs);
+  }
+
+  _persistAxisLimit(key, spec) {
+    if (!this._prefs.limits) this._prefs.limits = {};
+    if (!spec || spec.mode === 'auto') {
+      delete this._prefs.limits[key];
+      const suffix = key.includes(':') ? key.split(':').pop() : key;
+      for (const k of Object.keys(this._prefs.limits)) {
+        if (k === suffix || k.endsWith(`:${suffix}`)) delete this._prefs.limits[k];
+      }
+    } else {
+      this._prefs.limits[key] = {
+        mode: spec.mode === 'lock' ? 'lock' : 'manual',
+        min: spec.min ?? null,
+        max: spec.max ?? null,
+      };
+    }
+    this._savePrefs();
+  }
+
   _applyLayoutChange(patch) {
     Object.assign(this._layoutPref, patch);
-    saveGraphLayoutPref(this._layoutPref);
+    this._savePrefs();
     this.chart.combineVI = this._layoutPref.combineVI;
     this.chart.separateYAxes = this._layoutPref.separateYAxes;
     this.chart.powerOwnPlot = this._layoutPref.powerOwnPlot;
@@ -394,6 +493,7 @@ export class UsbMeterGraphWindow {
       const id = act.slice(3);
       if (id === 'power_calc') {
         this._powerEnabled = !this._powerEnabled;
+        this._savePrefs();
         if (src) {
           this.chart.setSchema(src.desc.channels, {
             includeComputedPower: this._powerEnabled,
@@ -411,6 +511,7 @@ export class UsbMeterGraphWindow {
       }
       if (id === ENERGY_CHANNEL_ID) {
         this._energyEnabled = !this._energyEnabled;
+        this._savePrefs();
         this.chart.setChannelVisible(ENERGY_CHANNEL_ID, this._energyEnabled);
         this._rebuildLimitsControls();
         if (this._energyEnabled) this._triggerViewportLoad({ immediate: false });
@@ -419,6 +520,8 @@ export class UsbMeterGraphWindow {
       }
       const next = !this.chart.isChannelVisible(id);
       this.chart.setChannelVisible(id, next);
+      this._prefs.channels[id] = next;
+      this._savePrefs();
       this._rebuildLimitsControls();
       if (next) this._triggerViewportLoad({ immediate: false });
       this.menuBar?.sync();
@@ -428,6 +531,7 @@ export class UsbMeterGraphWindow {
       const next = !this.chart.pdVisible;
       this.chart.setPdVisible(next);
       this.store.graphPdVisible = next;
+      this._savePrefs();
       this._syncLease();
       if (next) this._triggerViewportLoad({ immediate: true });
       this.menuBar?.sync();
@@ -442,6 +546,8 @@ export class UsbMeterGraphWindow {
       if (Number.isFinite(idx) && idx >= 0 && idx < WINDOW_OPTIONS.length) {
         this._windowIdx = idx;
         const secs = WINDOW_OPTIONS[idx];
+        this._prefs.windowSeconds = secs;
+        this._savePrefs();
         this._syncWindowUi(secs);
         this.chart.setWindowSeconds(secs);
         this._triggerViewportLoad({ immediate: true });
@@ -495,6 +601,8 @@ export class UsbMeterGraphWindow {
       if (this._syncingSlider) return;
       this._windowIdx = parseInt(this._slider.value, 10) || 0;
       const secs = WINDOW_OPTIONS[this._windowIdx];
+      this._prefs.windowSeconds = secs;
+      this._savePrefs();
       this._winVal.textContent = formatSpanLabel(secs);
       this.chart.setWindowSeconds(secs);
       this.menuBar?.sync();
@@ -579,6 +687,13 @@ export class UsbMeterGraphWindow {
     this._winVal.textContent = lbl;
     const idx = nearestWindowIndex(spanSeconds);
     this._windowIdx = idx;
+    const cur = this.store.getSource();
+    if (!cur || cur.kind === 'meter') {
+      if (Number.isFinite(spanSeconds) && spanSeconds > 0 && Math.abs(spanSeconds - (this._prefs.windowSeconds || 0)) > 0.05) {
+        this._prefs.windowSeconds = Number(spanSeconds.toFixed(3));
+        this._savePrefs();
+      }
+    }
     this._syncingSlider = true;
     try {
       this._slider.value = String(idx);
@@ -663,8 +778,14 @@ export class UsbMeterGraphWindow {
           maxIn.classList.remove('is-invalid');
           errEl.textContent = '';
 
-          if (minVal === null && maxVal === null) this.chart.setAxisLimit(key, { mode: 'auto' });
-          else this.chart.setAxisLimit(key, { mode: 'manual', min: minVal, max: maxVal });
+          if (minVal === null && maxVal === null) {
+            this.chart.setAxisLimit(key, { mode: 'auto' });
+            this._persistAxisLimit(key, { mode: 'auto' });
+          } else {
+            const spec = { mode: 'manual', min: minVal, max: maxVal };
+            this.chart.setAxisLimit(key, spec);
+            this._persistAxisLimit(key, spec);
+          }
           this.menuBar?.sync();
         };
 
@@ -687,7 +808,9 @@ export class UsbMeterGraphWindow {
           minIn.classList.remove('is-invalid');
           maxIn.classList.remove('is-invalid');
           errEl.textContent = '';
-          this.chart.setAxisLimit(key, { mode: 'manual', min: rMin, max: rMax });
+          const spec = { mode: 'manual', min: rMin, max: rMax };
+          this.chart.setAxisLimit(key, spec);
+          this._persistAxisLimit(key, spec);
           this.menuBar?.sync();
         });
 
@@ -703,6 +826,7 @@ export class UsbMeterGraphWindow {
           maxIn.classList.remove('is-invalid');
           errEl.textContent = '';
           this.chart.setAxisLimit(key, { mode: 'auto' });
+          this._persistAxisLimit(key, { mode: 'auto' });
           this.menuBar?.sync();
         });
 
@@ -719,6 +843,8 @@ export class UsbMeterGraphWindow {
     resetAllBtn.textContent = 'Reset all to Auto';
     resetAllBtn.addEventListener('click', () => {
       this.chart.resetAllAxisLimits();
+      this._prefs.limits = {};
+      this._savePrefs();
       this._rebuildLimitsControls();
       this.menuBar?.sync();
     });

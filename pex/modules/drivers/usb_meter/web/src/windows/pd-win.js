@@ -23,7 +23,40 @@ const OVERSCAN = 8;
 const ROW_H = 22;
 const DECODE_CAP = 8192;
 const DRAG_PX = 6;
+const PD_PREF_KEY = 'btgw.usbMeter.pdPrefs';
 let instanceSeq = 0;
+
+function loadPdPrefs() {
+  const def = { filter: { ...EMPTY_PD_FILTER }, follow: true };
+  try {
+    if (typeof localStorage === 'undefined') return def;
+    const raw = JSON.parse(localStorage.getItem(PD_PREF_KEY) || 'null');
+    if (!raw || typeof raw !== 'object') return def;
+    const f = raw.filter && typeof raw.filter === 'object' ? raw.filter : {};
+    return {
+      follow: raw.follow !== undefined ? !!raw.follow : true,
+      filter: {
+        only: !!f.only,
+        msg: f.msg !== undefined ? !!f.msg : true,
+        event: f.event !== undefined ? !!f.event : true,
+        usb: f.usb !== undefined ? !!f.usb : true,
+        sop: typeof f.sop === 'string' ? f.sop : '',
+        message: typeof f.message === 'string' ? f.message : '',
+        q: typeof f.q === 'string' ? f.q : '',
+      },
+    };
+  } catch {
+    return def;
+  }
+}
+
+function savePdPrefs(prefs) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PD_PREF_KEY, JSON.stringify(prefs));
+    }
+  } catch {}
+}
 
 const decodeCache = new Map();
 function cachedDecode(e) {
@@ -129,8 +162,9 @@ export class UsbMeterPdWindow {
     this._uid = ++instanceSeq;
     this._visible = false;
     this._dirty = true;
-    this._follow = true;
-    this._filter = { ...EMPTY_PD_FILTER };
+    const savedPrefs = loadPdPrefs();
+    this._follow = savedPrefs.follow;
+    this._filter = savedPrefs.filter;
     this._marks = new Set();
     this._allRows = [];
     this._visRows = [];
@@ -348,11 +382,13 @@ export class UsbMeterPdWindow {
     }
     if (act === 'follow') {
       this._follow = !this._follow;
+      this._savePrefs();
       this.menuBar?.sync();
       return;
     }
     if (act === 'filter-only') {
       this._filter = { ...this._filter, only: !this._filter.only };
+      this._savePrefs();
       this._syncFilterDialogInputs();
       this._dirty = true;
       this.menuBar?.sync();
@@ -363,6 +399,7 @@ export class UsbMeterPdWindow {
       const next = { ...this._filter, [k]: !this._filter[k] };
       if (!next.msg || !next.event || !next.usb) next.only = true;
       this._filter = next;
+      this._savePrefs();
       this._syncFilterDialogInputs();
       this._dirty = true;
       this.menuBar?.sync();
@@ -371,6 +408,7 @@ export class UsbMeterPdWindow {
     if (act === 'open-filter-dlg') { this._filterDlg?.toggle(); return; }
     if (act === 'filter-clear') {
       this._filter = { ...EMPTY_PD_FILTER };
+      this._savePrefs();
       this._syncFilterDialogInputs();
       this._dirty = true;
       this.menuBar?.sync();
@@ -409,6 +447,10 @@ export class UsbMeterPdWindow {
     }
   }
 
+  _savePrefs() {
+    savePdPrefs({ follow: !!this._follow, filter: { ...this._filter } });
+  }
+
   _syncFilterDialogInputs() {
     if (!this._filterBody) return;
     for (const cb of this._filterBody.querySelectorAll('input[data-k]')) cb.checked = !!this._filter[cb.dataset.k];
@@ -442,6 +484,7 @@ export class UsbMeterPdWindow {
         if (!this._filter.only && !onlyBox.checked) { onlyBox.checked = true; next.only = true; }
       }
       this._filter = next;
+      this._savePrefs();
       this._dirty = true;
       this.menuBar?.sync();
     };
@@ -451,10 +494,12 @@ export class UsbMeterPdWindow {
     }
     fBody.querySelector('.um-f-clear').addEventListener('click', () => {
       this._filter = { ...EMPTY_PD_FILTER };
+      this._savePrefs();
       this._syncFilterDialogInputs();
       this._dirty = true;
       this.menuBar?.sync();
     });
+    this._syncFilterDialogInputs();
     this._filterDlg = this.store.trackDialog(
       this.app.registerDialog
         ? this.app.registerDialog(new Dialog({ id: `um-pd-filter-${this._uid}`, title: 'Filter USB-PD Events', body: fBody }))
