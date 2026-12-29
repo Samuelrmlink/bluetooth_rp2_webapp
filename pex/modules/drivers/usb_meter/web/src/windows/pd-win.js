@@ -604,13 +604,97 @@ export class UsbMeterPdWindow {
     const pid = e.pointerId;
     try { btn.setPointerCapture?.(pid); } catch {}
     const x0 = e.clientX;
+    let lastX = x0;
     let dragging = false;
-    let dropTarget = null; // { key, after }
+    let beforeKey = undefined;
     let done = false;
+    let panRaf = 0;
+    const scroller = this._wrap;
+    const EDGE_SNAP = 20;
+    const PAN_ZONE = 44;
+    const PAN_MAX = 14;
 
     const clearMarks = () => {
       for (const h of this._thead.querySelectorAll?.('th[data-key]') || []) {
-        h.classList.remove('is-dragging', 'drop-before', 'drop-after');
+        h.classList.remove('is-dragging', 'drop-before', 'drop-after', 'drop-clipped');
+      }
+    };
+    const stopPan = () => {
+      if (panRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(panRaf);
+      panRaf = 0;
+    };
+    const getViewBounds = () => {
+      const sr = scroller?.getBoundingClientRect?.();
+      if (!sr) return { vL: -Infinity, vR: Infinity };
+      const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : Infinity;
+      return { vL: Math.max(0, sr.left), vR: Math.min(winW, sr.right) };
+    };
+    const computeDrop = (rects, srcIdx, clientX, vL, vR) => {
+      if (!rects.length || srcIdx < 0) return null;
+      const thresholdOf = (r) => {
+        if (r.right <= vL) return r.right;
+        if (r.left >= vR) return r.left;
+        return (Math.max(r.left, vL) + Math.min(r.right, vR)) / 2;
+      };
+      let insertIdx = rects.length;
+      for (let i = 0; i < rects.length; i++) {
+        if (clientX < thresholdOf(rects[i])) { insertIdx = i; break; }
+      }
+      const noOp = insertIdx === srcIdx || insertIdx === srcIdx + 1;
+      if (noOp && Number.isFinite(vR) && clientX > x0 && clientX >= vR - EDGE_SNAP && srcIdx < rects.length - 1) {
+        insertIdx = srcIdx + 2;
+      } else if (noOp && Number.isFinite(vL) && clientX < x0 && clientX <= vL + EDGE_SNAP && srcIdx > 0) {
+        insertIdx = srcIdx - 1;
+      }
+      const changed = insertIdx !== srcIdx && insertIdx !== srcIdx + 1;
+      const nextBefore = insertIdx < rects.length ? rects[insertIdx].key : null;
+      const markIdx = insertIdx > srcIdx + 1 ? insertIdx - 1 : insertIdx < srcIdx ? insertIdx : srcIdx;
+      const markSide = insertIdx > srcIdx + 1 ? 'after' : insertIdx < srcIdx ? 'before' : (insertIdx === srcIdx ? 'before' : 'after');
+      const mr = rects[markIdx];
+      const clipped = changed && ((markSide === 'after' && mr.right > vR + 1) || (markSide === 'before' && mr.left < vL - 1));
+      return { beforeKey: nextBefore, changed, markIdx, markSide, clipped };
+    };
+    const updateDrop = (clientX) => {
+      clearMarks();
+      th.classList.add('is-dragging');
+      const headers = [...(this._thead.querySelectorAll?.('th[data-key]') || [])];
+      const rects = [];
+      const validHeaders = [];
+      for (const h of headers) {
+        const rect = h.getBoundingClientRect?.();
+        if (!rect) continue;
+        rects.push({ key: h.dataset.key, left: rect.left, right: rect.right });
+        validHeaders.push(h);
+      }
+      const srcIdx = rects.findIndex((r) => r.key === col.key);
+      const { vL, vR } = getViewBounds();
+      const res = computeDrop(rects, srcIdx, clientX, vL, vR);
+      if (!res || !res.changed) { beforeKey = undefined; return; }
+      beforeKey = res.beforeKey;
+      const markH = validHeaders[res.markIdx];
+      if (markH) {
+        markH.classList.add(res.markSide === 'before' ? 'drop-before' : 'drop-after');
+        if (res.clipped) markH.classList.add('drop-clipped');
+      }
+    };
+    const panStep = () => {
+      panRaf = 0;
+      if (done || !dragging || !scroller || scroller.scrollWidth <= scroller.clientWidth + 1) return;
+      const { vL, vR } = getViewBounds();
+      let dx = 0;
+      if (lastX >= vR - PAN_ZONE && lastX > x0) {
+        const f = Math.min(1, (lastX - (vR - PAN_ZONE)) / PAN_ZONE);
+        dx = Math.max(3, Math.round(f * PAN_MAX));
+      } else if (lastX <= vL + PAN_ZONE && lastX < x0) {
+        const f = Math.min(1, ((vL + PAN_ZONE) - lastX) / PAN_ZONE);
+        dx = -Math.max(3, Math.round(f * PAN_MAX));
+      }
+      if (!dx) return;
+      const prev = scroller.scrollLeft;
+      scroller.scrollLeft = prev + dx;
+      if (scroller.scrollLeft !== prev) {
+        updateDrop(lastX);
+        if (typeof requestAnimationFrame === 'function') panRaf = requestAnimationFrame(panStep);
       }
     };
 
@@ -622,19 +706,12 @@ export class UsbMeterPdWindow {
       }
       if (!dragging) return;
       if (ev.cancelable) ev.preventDefault();
-      clearMarks();
-      th.classList.add('is-dragging');
-      const headers = [...(this._thead.querySelectorAll?.('th[data-key]') || [])];
-      dropTarget = null;
-      for (const h of headers) {
-        if (h.dataset.key === col.key) continue;
-        const rect = h.getBoundingClientRect?.();
-        if (!rect) continue;
-        if (ev.clientX >= rect.left && ev.clientX <= rect.right) {
-          const after = ev.clientX > rect.left + rect.width / 2;
-          h.classList.add(after ? 'drop-after' : 'drop-before');
-          dropTarget = { key: h.dataset.key, after };
-          break;
+      lastX = ev.clientX;
+      updateDrop(lastX);
+      if (!panRaf && typeof requestAnimationFrame === 'function') {
+        const { vL, vR } = getViewBounds();
+        if ((lastX >= vR - PAN_ZONE && lastX > x0) || (lastX <= vL + PAN_ZONE && lastX < x0)) {
+          panRaf = requestAnimationFrame(panStep);
         }
       }
     };
@@ -644,6 +721,7 @@ export class UsbMeterPdWindow {
       if (done) return;
       if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
       done = true;
+      stopPan();
       btn.removeEventListener('pointermove', move);
       btn.removeEventListener('pointerup', finish);
       btn.removeEventListener('pointercancel', finish);
@@ -658,11 +736,8 @@ export class UsbMeterPdWindow {
         if (ev?.type === 'pointerup') pdColumns.cycleSort(col.key);
         return;
       }
-      if (ev?.type !== 'pointercancel' && dropTarget) {
-        const vis = pdColumns.visible().map((c) => c.key);
-        const targetIdx = vis.indexOf(dropTarget.key);
-        const beforeKey = dropTarget.after ? (vis[targetIdx + 1] || null) : dropTarget.key;
-        if (beforeKey !== col.key) pdColumns.place(col.key, beforeKey);
+      if (ev?.type !== 'pointercancel' && beforeKey !== undefined && beforeKey !== col.key) {
+        pdColumns.place(col.key, beforeKey);
       }
     };
 

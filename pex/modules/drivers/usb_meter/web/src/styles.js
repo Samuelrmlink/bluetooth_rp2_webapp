@@ -218,6 +218,8 @@ const SCOPED_CSS = `
 .um-pd-table th.is-dragging { opacity: 0.45; }
 .um-pd-table th.drop-before { box-shadow: inset 3px 0 0 var(--green); }
 .um-pd-table th.drop-after { box-shadow: inset -3px 0 0 var(--green); }
+.um-pd-table th.drop-before.drop-clipped,
+.um-pd-table th.drop-after.drop-clipped { box-shadow: inset 0 -3px 0 var(--green); }
 .um-col-btn {
   display: flex; align-items: center; gap: 4px; width: 100%; height: 22px;
   padding: 2px 6px; border: 0; background: none; color: inherit; font: inherit;
