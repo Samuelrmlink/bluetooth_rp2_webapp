@@ -231,13 +231,32 @@ export class MenuBar {
     this._openId = null;
   }
 
+  _itemsSig(items) {
+    return (items || []).map((it) => {
+      if (!it || it === '-') return String(it);
+      if (it.group) return `g:${it.group}`;
+      if (it.widget) return `w:${it.widget}`;
+      if (it.sub) return `s:${it.sub}:${it.label}:[${this._itemsSig(it.items)}]`;
+      return `a:${it.act}:${it.label}:${it.check ? 1 : 0}:${it.radio || ''}:${it.danger ? 1 : 0}:${it.keepOpen ? 1 : 0}:${it.icon || ''}:${it.keys || ''}`;
+    }).join('|');
+  }
+
   _replace(menuId, target, items) {
     if (!target) return false;
-    target.innerHTML = renderMenuItemsHtml(items, this.icon);
-    this._widgets(target, items);
-    walkActs(items, this._actions, menuId);
-    this._syncMenu(this._menus.get(menuId));
-    this.app?.popover?.reposition?.();
+    const sig = this._itemsSig(items);
+    if (target._itemSig !== sig) {
+      target._itemSig = sig;
+      target.innerHTML = renderMenuItemsHtml(items, this.icon);
+      this._widgets(target, items);
+      walkActs(items, this._actions, menuId);
+      this._syncMenu(this._menus.get(menuId));
+      this.app?.popover?.reposition?.();
+    } else {
+      for (const it of items || []) {
+        if (it?.act) setItem(target, it.act, { disabled: !!it.disabled, checked: it.check || it.radio ? !!it.checked : undefined, label: it.label, title: it.title });
+      }
+      this._syncMenu(this._menus.get(menuId));
+    }
     return true;
   }
 
