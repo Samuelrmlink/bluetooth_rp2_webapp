@@ -212,7 +212,7 @@ const bar = app.ui.createMenuBar({
 - **`View`**:
   - `Follow Live` *(check — canonical action for corner `Live` button)*
   - `Channels ▸` *(collapsible submenu with `keepOpen: true` tickboxes: VBUS, IBUS, D+, D-, CC1, CC2, Computed Power (W), Total Computed Energy (Wh))*
-  - **Show** *(section)*: `PD Markers` *(check)*, `Y-Axis Limits…`, `Time Window ▸` *(1s–24h radio)*, `History Detail ▸` *(Stream high-res on zoom + resolution tier tickboxes)*
+  - **Show** *(section)*: `PD Markers` *(check)*, `Y-Axis Limits…`, `Time Window ▸` *(compact range slider with span readout)*, `History Detail ▸` *(Stream high-res on zoom + resolution tier tickboxes)*
   - **Independent Graphs** *(section)*:
     - `Separate Voltage / Current Graphs` *(check)*
     - `Computed Power (W) on Own Graph` *(check — disabled/greyed out when unticked in `Channels`)*
