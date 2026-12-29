@@ -97,6 +97,11 @@ export class Dialog {
 
   toggle() { if (this.isOpen) this.close(); else this.open(); }
 
+  destroy() {
+    this.close();
+    this._overlay?.remove?.();
+  }
+
   focusPanel() { if (this.isOpen) this._panel.focus({ preventScroll: true }); }
 
   // Pins the panel at its current spot, as the first drag does, so the

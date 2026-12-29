@@ -1331,6 +1331,12 @@ class App {
 
   registerDialog(d) { (this.dialogs ||= []).push(d); return d; }
 
+  unregisterDialog(d) {
+    if (!this.dialogs) return;
+    const i = this.dialogs.indexOf(d);
+    if (i >= 0) this.dialogs.splice(i, 1);
+  }
+
   activeDialog() {
     const open = (this.dialogs || []).filter((d) => d.isOpen);
     if (!open.length) return null;
