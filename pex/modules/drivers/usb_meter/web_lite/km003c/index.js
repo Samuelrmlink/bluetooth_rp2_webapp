@@ -369,20 +369,20 @@ function createWindow(el, app, sv) {
       sync();
     } catch (e) { if (!dead) note(`Status: ${e?.message || e}`, 'er'); }
   };
-  const tok = {};
+  const tok = {}, cid = `k3_${Math.random().toString(36).slice(2, 9)}`;
   const renew = () => {
     if (dead || !ws?.call) return;
     sub = true;
     (ws.__umSubs ||= new Set()).add(tok);
     const tr = detectTransport(app), m = act();
-    ws.call('usb_meter.subscribe', { serial: m?.serial || '*', max_sps: tr === 'ble' ? 5 : (tr === 'peer_fwd' || tr === 'serial') ? 10 : Math.min(50, +m?.sps || 50), batch_hz: tr === 'ble' ? 2 : (tr === 'peer_fwd' || tr === 'serial') ? 8 : 15, pd: true, ttl_ms: 30000 })?.catch?.(() => {});
+    ws.call('usb_meter.subscribe', { client_id: cid, serial: m?.serial || '*', max_sps: tr === 'ble' ? 5 : (tr === 'peer_fwd' || tr === 'serial') ? 10 : Math.min(50, +m?.sps || 50), batch_hz: tr === 'ble' ? 2 : (tr === 'peer_fwd' || tr === 'serial') ? 8 : 15, pd: true, ttl_ms: 30000 })?.catch?.(() => {});
   };
   const release = () => {
     if (tmr) { clearInterval(tmr); tmr = null; }
     if (sub) {
       sub = false;
       ws?.__umSubs?.delete(tok);
-      if (!ws?.__umSubs?.size) ws?.call?.('usb_meter.subscribe', { ttl_ms: 0 })?.catch?.(() => {});
+      if (!ws?.__umSubs?.size) ws?.call?.('usb_meter.subscribe', { client_id: cid, ttl_ms: 0 })?.catch?.(() => {});
     }
   };
   const trigPd = (pdoIdx, mv, ma) => hv(`Request PD PDO #${pdoIdx} (${(mv / 1e3).toFixed(2)}V / ${(ma / 1e3).toFixed(2)}A)?`) && ctrl('pdtest', { action: 'request', pdo_idx: pdoIdx, mv, ma }, `PD ${(mv / 1e3).toFixed(2)}V`);

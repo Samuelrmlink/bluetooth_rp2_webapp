@@ -50,6 +50,59 @@ static inline bool ws_link_allow_bulk(unsigned snd_buf, unsigned snd_avail, unsi
     return (snd_avail - frame_len) >= reserve;
 }
 
+/* Broadcast telemetry admission (e.g. usb_meter.adc / readout / pd):
+ * Prevents a single stalled or force-closed WS peer from filling its entire
+ * TCP_SND_BUF (~11.7 KB) inside the shared lwIP MEM_SIZE heap (32 KB) and
+ * starving healthy peers, WireGuard encryption pbufs, or TCP ACKs.
+ *
+ * - Multi-client fair-share cap: at most min(4096, snd_buf/2) queued bytes per
+ *   client so a dead peer cannot hoard >4 KB of shared heap.
+ * - Single-client cap: leave 2048 B of snd_buf for RPC replies/control frames.
+ * - Shared MEM_SIZE guard (when mem_avail > 0):
+ *     * Hard floor: always keep at least 3072 B free for WG TX / ACKs / RPCs.
+ *     * Under pressure (< 8 KB free on 32 KB+ builds, or < 1/4 mem_avail):
+ *       shed already-backlogged peers (queued > 0) first so healthy peers
+ *       (queued == 0) continue streaming without a single drop. */
+#define WS_BCAST_MULTI_MAX_QUEUED 4096u
+#define WS_BCAST_MEM_HARD_FLOOR   3072u
+
+static inline bool ws_link_allow_broadcast(unsigned snd_buf, unsigned snd_avail,
+                                           unsigned frame_len, unsigned ws_clients,
+                                           unsigned mem_avail, unsigned mem_used) {
+    unsigned queued;
+    unsigned max_queued;
+    if (frame_len == 0 || snd_buf == 0 || snd_avail < frame_len) {
+        return false;
+    }
+    queued = snd_buf > snd_avail ? (snd_buf - snd_avail) : 0u;
+    if (ws_clients > 1u) {
+        max_queued = snd_buf / 2u;
+        if (max_queued > WS_BCAST_MULTI_MAX_QUEUED) {
+            max_queued = WS_BCAST_MULTI_MAX_QUEUED;
+        }
+        /* Always allow at least one frame on a completely clear peer */
+        if (queued == 0u && frame_len <= snd_avail) {
+            max_queued = frame_len > max_queued ? frame_len : max_queued;
+        }
+    } else {
+        max_queued = snd_buf > 2048u ? (snd_buf - 2048u) : snd_buf;
+    }
+    if (queued + frame_len > max_queued) {
+        return false;
+    }
+    if (mem_avail > 0u) {
+        unsigned mem_free = mem_avail > mem_used ? (mem_avail - mem_used) : 0u;
+        unsigned reserve = mem_avail > 20480u ? 8192u : (mem_avail / 4u);
+        if (mem_free < WS_BCAST_MEM_HARD_FLOOR + frame_len) {
+            return false;
+        }
+        if (queued > 0u && mem_free < reserve + frame_len) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Standard base64, no newlines. encode returns the character count (not
  * including the NUL) or 0 if `out` cannot hold it. decode returns the byte
  * count, or -1 if the input is not valid base64 or does not fit. */

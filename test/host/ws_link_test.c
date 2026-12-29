@@ -145,12 +145,63 @@ static void test_greedy(void) {
     expect(tel_drop > 0, "ignoring the reserve drops telemetry");
 }
 
+static void test_broadcast_isolation(void) {
+    /* Fruit Jam geometry: 11680 B TCP_SND_BUF per PCB, 32768 B shared MEM_SIZE. */
+    const unsigned snd_buf = 8u * 1460u;
+    const unsigned mem_avail = 32768u;
+    const unsigned tel_frame = 400u;
+
+    /* Two clients: dead iPhone stops ACKing; healthy Fold ACKs every frame. */
+    unsigned dead_avail = snd_buf;
+    unsigned fold_avail = snd_buf;
+    unsigned mem_used = 16000u; /* baseline + WireGuard + other sockets */
+    unsigned dead_sent = 0, dead_drop = 0;
+    unsigned fold_sent = 0, fold_drop = 0;
+
+    for (unsigned i = 0; i < 100u; i++) {
+        if (ws_link_allow_broadcast(snd_buf, dead_avail, tel_frame, 2u, mem_avail, mem_used)) {
+            dead_avail -= tel_frame;
+            mem_used += tel_frame + 64u; /* include pbuf overhead */
+            dead_sent++;
+        } else {
+            dead_drop++;
+        }
+        if (ws_link_allow_broadcast(snd_buf, fold_avail, tel_frame, 2u, mem_avail, mem_used)) {
+            fold_avail -= tel_frame;
+            mem_used += tel_frame + 64u;
+            fold_sent++;
+            /* Healthy peer ACKs promptly */
+            fold_avail += tel_frame;
+            mem_used -= tel_frame + 64u;
+        } else {
+            fold_drop++;
+        }
+    }
+
+    expect((snd_buf - dead_avail) <= WS_BCAST_MULTI_MAX_QUEUED,
+           "dead WS peer capped at <= 4 KB queued telemetry");
+    expect(dead_drop > 0, "dead WS peer sheds excess frames instead of filling TCP_SND_BUF");
+    expect(fold_drop == 0 && fold_sent == 100u,
+           "healthy WS peer experiences zero drops while dead peer stalls");
+    expect((mem_avail - mem_used) >= 8192u,
+           "shared MEM_SIZE keeps >= 8 KB free for WireGuard and TCP ACKs");
+
+    /* Under memory pressure (< 8 KB free), backlogged peer sheds while clean peer still sends */
+    expect(ws_link_allow_broadcast(snd_buf, snd_buf - 500u, tel_frame, 2u, mem_avail, mem_avail - 6000u) == false,
+           "backlogged peer sheds first when MEM_SIZE free < 8 KB reserve");
+    expect(ws_link_allow_broadcast(snd_buf, snd_buf, tel_frame, 2u, mem_avail, mem_avail - 6000u) == true,
+           "clean healthy peer still receives telemetry while MEM_SIZE > 3 KB floor");
+    expect(ws_link_allow_broadcast(snd_buf, snd_buf, tel_frame, 2u, mem_avail, mem_avail - 2048u) == false,
+           "hard 3 KB MEM_SIZE floor protects WireGuard TX and TCP ACKs");
+}
+
 int main(void) {
     test_gate();
     test_b64();
     test_transfer();
     test_abort();
     test_greedy();
+    test_broadcast_isolation();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
