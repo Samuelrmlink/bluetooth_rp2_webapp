@@ -340,7 +340,7 @@ test('Dropdown.refresh anchors scroll position when windows register/deregister 
     assert.equal(t2NodeAfter.offsetTop, t2TopBefore + 112);
     assert.equal(dd._list.scrollTop, t2NodeAfter.offsetTop + 4);
     // Highlighted item did NOT trigger scrollIntoView during background refresh.
-    assert.equal(dd._items.find((el) => el.dataset.value === 'a1').scrollIntoViewCalls, prevScrollCalls[1]);
+    assert.equal(dd._items.find((el) => el.dataset.value === 'a1').scrollIntoViewCalls, prevScrollCalls[0]);
 
     // Now deregister the anchored item ('t2') itself -> falls back to neighbor 't3' without jumping to 0.
     const t3Node = dd._items.find((el) => el.dataset.value === 't3');
@@ -394,35 +394,37 @@ test('Dropdown Board and Category toggle chips filter dynamically, persist, and 
     // Category row collapses '[fruitjam]' suffixes into clean base categories.
     assert.deepEqual(barChips('category').map((b) => b.dataset.filterKey), ['Anker', 'USB Meters', 'Tools']);
     assert.equal(barChips('board')[0].getAttribute('aria-pressed'), 'true');
-    assert.equal(dd._items.length, 8);
+    // Blank 'choose…' placeholder is omitted from the window selection dropdown!
+    assert.equal(dd._items.length, 7);
+    assert.ok(!dd._values.includes(''), 'window dropdown must not show empty choose… item');
 
     // Click 'fruitjam' board chip off -> only Local options remain, dropdown stays open
     const fjChip = barChips('board').find((b) => b.dataset.filterKey === 'fruitjam');
     dd._bar.dispatchEvent({ type: 'click', target: fjChip, preventDefault() {}, stopPropagation() {} });
     assert.equal(dd.isOpen, true);
-    assert.deepEqual(dd._values, ['', 'a1', 'editor', 'console']);
+    assert.deepEqual(dd._values, ['a1', 'editor', 'console']);
     // Board row now shows an 'All' reset chip
     assert.ok(barChips('board').some((b) => b.dataset.filterKey === '__all__'));
 
-    // Also hide 'Tools' category -> only 'Anker Pairing' remains (plus choose…)
+    // Also hide 'Tools' category -> only 'Anker Pairing' remains (no choose…)
     const toolsChip = barChips('category').find((b) => b.dataset.filterKey === 'Tools');
     dd._bar.dispatchEvent({ type: 'click', target: toolsChip, preventDefault() {}, stopPropagation() {} });
-    assert.deepEqual(dd._values, ['', 'a1']);
+    assert.deepEqual(dd._values, ['a1']);
 
-    // Clicking 'a1' (visible index 1) must commit sel.selectedIndex = 5 (NOT 1!)
+    // Clicking 'a1' (visible index 0) must commit sel.selectedIndex = 5 (NOT 0!)
     let changed = false;
     sel.addEventListener('change', () => { changed = true; });
-    dd._list.dispatchEvent({ type: 'click', target: dd._items[1] });
+    dd._list.dispatchEvent({ type: 'click', target: dd._items[0] });
     assert.equal(dd.isOpen, false);
     assert.equal(sel.selectedIndex, 5);
     assert.equal(changed, true);
 
     // Reopening remembers hidden board + category from localStorage; clicking All restores board
     dd.open(sel);
-    assert.deepEqual(dd._values, ['', 'a1']);
+    assert.deepEqual(dd._values, ['a1']);
     const allBoardsChip = barChips('board').find((b) => b.dataset.filterKey === '__all__');
     dd._bar.dispatchEvent({ type: 'click', target: allBoardsChip, preventDefault() {}, stopPropagation() {} });
-    assert.deepEqual(dd._values, ['', 'a1@fruitjam', 'm1@fruitjam', 'a1']);
+    assert.deepEqual(dd._values, ['a1@fruitjam', 'm1@fruitjam', 'a1']);
 
     // Hide all remaining visible categories -> shows empty notice without crashing
     dd.setFilter('categories', 'Anker', false);
@@ -430,5 +432,82 @@ test('Dropdown Board and Category toggle chips filter dynamically, persist, and 
     assert.equal(dd._items.length, 0);
     assert.equal(dd._list.children.length, 1);
     assert.equal(dd._list.children[0].className, 'dropdown-empty');
+  });
+});
+
+test('Dropdown & Popover: mobile sheet mode matches Settings modal, and swiping/tapping inside never closes', async () => {
+  const { Dropdown } = await import('../../js/dropdown.js');
+  const { Popover } = await import('../../js/popover.js');
+  withDom((dom) => {
+    dom.window.innerWidth = 412;
+    dom.window.matchMedia = (q) => ({ matches: q.includes('767') || q.includes('coarse') });
+
+    // 1. Dropdown opens as bottom modal sheet with backdrop & grabber chrome, no 'choose…'
+    const dd = new Dropdown();
+    const sel = makePicker(dom, [['Tools', [['editor', 'Editor'], ['console', 'Console']]]]);
+    dd.open(sel);
+    assert.equal(dd.isOpen, true);
+    assert.equal(dd._el.classList.contains('is-sheet'), true);
+    assert.equal(dd._backdrop.hidden, false);
+    assert.equal(dd._chrome.hidden, false);
+    assert.ok(!dd._values.includes(''), 'no choose… item');
+
+    // Swiping inside the open dropdown suppresses click and keeps it open
+    const item0 = dd._items[0];
+    dd._el.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 50, clientY: 100, target: item0 });
+    dom.window._emit('pointermove', { pointerId: 1, clientX: 50, clientY: 140 }, true);
+    dom.window._emit('pointerup', { type: 'pointerup', pointerId: 1, clientX: 50, clientY: 140 }, true);
+    let prevented = false;
+    dd._list.dispatchEvent({ type: 'click', target: item0, preventDefault() { prevented = true; }, stopPropagation() {} });
+    assert.equal(prevented, true, 'swipe must suppress trailing click on item');
+    assert.equal(dd.isOpen, true, 'swiping inside dropdown must not close it');
+
+    // Mobile URL-bar resize & outer scroll must NOT close mobile sheet
+    dom.window._emit('resize', {}, false);
+    dom.window._emit('scroll', { target: dom.document.createElement('div') }, true);
+    assert.equal(dd.isOpen, true);
+
+    // Swiping on backdrop does NOT close; clean tap on backdrop DOES close
+    dd._backdrop.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientX: 20, clientY: 20, target: dd._backdrop });
+    dom.window._emit('pointermove', { pointerId: 2, clientX: 20, clientY: 60 }, true);
+    dom.window._emit('pointerup', { type: 'pointerup', pointerId: 2, clientX: 20, clientY: 60 }, true);
+    assert.equal(dd.isOpen, true, 'swipe on backdrop must not dismiss');
+    dd._backdrop.dispatchEvent({ type: 'pointerdown', pointerId: 3, clientX: 20, clientY: 20, target: dd._backdrop });
+    dom.window._emit('pointerup', { type: 'pointerup', pointerId: 3, clientX: 21, clientY: 21 }, true);
+    assert.equal(dd.isOpen, false, 'clean tap on backdrop dismisses sheet');
+    assert.equal(dd._backdrop.hidden, true);
+
+    // 2. Popover (MenuBar dropdown) also opens as mobile bottom sheet and resists swipes & resizes
+    const pop = new Popover();
+    const anchor = dom.document.createElement('button');
+    anchor.textContent = 'View';
+    const content = dom.document.createElement('div');
+    content.setAttribute('aria-label', 'View');
+    const host = dom.document.createElement('div');
+    host.appendChild(content);
+    pop.open(anchor, content, 'menubar-test-view');
+    assert.equal(pop.isOpen, true);
+    assert.equal(pop._el.classList.contains('is-sheet'), true);
+    assert.equal(pop._backdrop.hidden, false);
+    assert.equal(pop._chrome.hidden, false);
+
+    // Swipe inside popover suppresses click and stays open
+    pop._el.dispatchEvent({ type: 'pointerdown', pointerId: 4, clientX: 40, clientY: 120, target: content });
+    dom.window._emit('pointermove', { pointerId: 4, clientX: 40, clientY: 170 }, true);
+    dom.window._emit('pointerup', { type: 'pointerup', pointerId: 4, clientX: 40, clientY: 170 }, true);
+    let popPrevented = false;
+    pop._el.dispatchEvent({ type: 'click', target: content, preventDefault() { popPrevented = true; }, stopPropagation() {} });
+    assert.equal(popPrevented, true, 'swipe inside popover must suppress click');
+    assert.equal(pop.isOpen, true);
+
+    // Resize & scroll do not dismiss mobile sheet popover
+    dom.window._emit('resize', {}, false);
+    dom.window._emit('scroll', { target: dom.document }, true);
+    assert.equal(pop.isOpen, true);
+
+    // Close button dismisses cleanly
+    pop._closeBtn.dispatchEvent({ type: 'click', target: pop._closeBtn });
+    assert.equal(pop.isOpen, false);
+    assert.equal(pop._backdrop.hidden, true);
   });
 });

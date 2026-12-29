@@ -200,6 +200,10 @@ export class Grid {
         const s = document.createElement('span');
         s.className = 'col-label';
         s.textContent = c.label;
+        if (!c.pinned) {
+          s.classList.add('col-drag');
+          s.addEventListener('pointerdown', (e) => this._dragStart(e, c, s, th));
+        }
         th.appendChild(s);
       } else {
         const b = document.createElement('button');
@@ -212,7 +216,7 @@ export class Grid {
           if (this._suppressClick) { this._suppressClick = false; return; }
           this.cycleSort(c.key);
         });
-        if (!c.pinned) b.addEventListener('pointerdown', (e) => this._dragStart(e, c, b));
+        if (!c.pinned) b.addEventListener('pointerdown', (e) => this._dragStart(e, c, b, th));
         th.appendChild(b);
       }
       const h = document.createElement('span');
@@ -270,34 +274,43 @@ export class Grid {
     h.addEventListener('pointercancel', up);
   }
 
-  // Reorder by dragging a heading sideways. Under DRAG_PX it stays a click
-  // (a sort); past it, a marker shows where the column will land.
-  _dragStart(e, c, b) {
-    if (e.button !== 0) return;
+  // Reorder by dragging a heading sideways (mouse, touch, or pen). Under DRAG_PX
+  // it stays a tap/click (sort); past it, a marker shows where the column lands.
+  _dragStart(e, c, b, srcTh) {
+    if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0) || e.button > 0) return;
+    const pid = e.pointerId;
     const x0 = e.clientX;
     let dragging = false;
     let before = undefined;
-    const marks = () => this._heads.forEach((th) => th.classList.remove('drop-before', 'drop-after'));
+    try { b.setPointerCapture?.(pid); } catch {}
+    const marks = () => this._heads.forEach((th) => th.classList.remove('drop-before', 'drop-after', 'is-dragging'));
     const move = (ev) => {
+      if (pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
       if (!dragging && Math.abs(ev.clientX - x0) < DRAG_PX) return;
-      if (!dragging) { dragging = true; b.setPointerCapture?.(ev.pointerId); this.table.classList.add('is-dragging-col'); }
+      if (!dragging) {
+        dragging = true;
+        this.table.classList.add('is-dragging-col');
+      }
       ev.preventDefault();
       marks();
+      srcTh?.classList.add('is-dragging');
       const cands = this._heads.filter((th) => !this.columns.find((k) => k.key === th.dataset.key)?.pinned);
       const hit = cands.find((th) => { const r = th.getBoundingClientRect(); return ev.clientX < r.left + r.width / 2; });
       before = hit ? hit.dataset.key : null;
       if (hit) hit.classList.add('drop-before'); else cands[cands.length - 1]?.classList.add('drop-after');
     };
-    const up = () => {
+    const up = (ev) => {
+      if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
       window.removeEventListener('pointermove', move, true);
       window.removeEventListener('pointerup', up, true);
       window.removeEventListener('pointercancel', up, true);
+      try { b.releasePointerCapture?.(pid); } catch {}
       marks();
       this.table.classList.remove('is-dragging-col');
       if (!dragging) return;
       this._suppressClick = true;           // the click that follows a drag is not a sort
       setTimeout(() => { this._suppressClick = false; }, 0);
-      if (before !== c.key) this.place(c.key, before);
+      if (ev?.type !== 'pointercancel' && before !== undefined && before !== c.key) this.place(c.key, before);
     };
     window.addEventListener('pointermove', move, true);
     window.addEventListener('pointerup', up, true);

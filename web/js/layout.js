@@ -709,7 +709,7 @@ export class LayoutManager {
       return o;
     };
 
-    const desiredTop = [getOpt('', 'choose\u2026')];
+    const desiredTop = [];
     const desiredGroupChildren = new Map();
     for (const g of order) {
       const items = byGroup.get(g).map((e) => getOpt(e.value, e.text, e.peer, e.category));
@@ -744,7 +744,11 @@ export class LayoutManager {
     reconcile(pick, desiredTop);
 
     const wantVal = win.pane || '';
-    if (pick.value !== wantVal) pick.value = wantVal;
+    if (wantVal) {
+      if (pick.value !== wantVal) pick.value = wantVal;
+    } else {
+      pick.selectedIndex = -1;
+    }
     this._syncPickerLabel(pick);
   }
 
@@ -756,13 +760,13 @@ export class LayoutManager {
     if (opts && opts.length) {
       const sel = pick.selectedIndex >= 0 ? opts[pick.selectedIndex] : null;
       text = sel?.textContent?.trim() || '';
-      if (!text) {
+      if (!text && pick.value) {
         for (const o of opts) {
           if (o.value === pick.value) { text = o.textContent.trim(); break; }
         }
       }
     }
-    if (!text) text = 'choose\u2026';
+    if (!text) text = 'Window';
     if (lbl.textContent !== text) lbl.textContent = text;
     if (pick._trigger) pick._trigger.title = text;
   }

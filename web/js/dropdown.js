@@ -16,8 +16,22 @@
 // Picking sets the <select>'s value and fires `input` and `change`, so the
 // code listening to that <select> cannot tell the difference.
 
+import { makeSheet } from './sheet.js';
+
+const MOBILE_MAX = 767;
+const TAP_SLOP_PX = 8;
+
 const coarse = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function'
   && window.matchMedia('(pointer: coarse)').matches;
+
+const isMobileSheet = () => {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function') {
+    if (window.matchMedia(`(max-width: ${MOBILE_MAX}px)`).matches) return true;
+    if (window.matchMedia('(pointer: coarse)').matches) return true;
+  }
+  return Number(window.innerWidth) > 0 && window.innerWidth <= MOBILE_MAX;
+};
 
 const usesCustomPopup = (sel) => !!(sel && (sel._trigger || sel.classList?.contains('pane-pick') || (coarse() && sel.closest?.('.modal'))));
 
@@ -90,12 +104,44 @@ export class Dropdown {
     this._probed = []; // non-registered PEX windows discovered by app.queryWindows()
     this._probeNote = '';
     this._probeGen = 0;
+    this._sheetMode = false;
+    this._swipedInside = false;
+
+    this._backdrop = document.createElement('div');
+    this._backdrop.className = 'sheet-backdrop dropdown-backdrop';
+    this._backdrop.hidden = true;
+    document.body.appendChild(this._backdrop);
 
     this._el = document.createElement('div');
     this._el.id = 'dropdown';
     this._el.className = 'dropdown';
     this._el.setAttribute('role', 'listbox');
     this._el.hidden = true;
+
+    this._chrome = document.createElement('div');
+    this._chrome.className = 'sheet-chrome';
+    this._chrome.hidden = true;
+    this._grab = document.createElement('div');
+    this._grab.className = 'sheet-grab';
+    this._grab.setAttribute('aria-hidden', 'true');
+    this._header = document.createElement('div');
+    this._header.className = 'sheet-header';
+    this._titleEl = document.createElement('span');
+    this._titleEl.className = 'sheet-title';
+    this._closeBtn = document.createElement('button');
+    this._closeBtn.type = 'button';
+    this._closeBtn.className = 'modal-close sheet-close';
+    this._closeBtn.setAttribute('aria-label', 'Close');
+    this._closeBtn.textContent = '\u00d7';
+    this._closeBtn.addEventListener('click', () => this.close(false));
+    this._header.append(this._titleEl, this._closeBtn);
+    this._chrome.append(this._grab, this._header);
+
+    this._sheet = makeSheet(this._el, {
+      handles: [this._grab, this._header],
+      enabled: () => this._sheetMode,
+      onDismiss: () => this.close(false),
+    });
 
     this._bar = document.createElement('div');
     this._bar.className = 'dropdown-bar';
@@ -120,8 +166,56 @@ export class Dropdown {
 
     this._list = document.createElement('div');
     this._list.className = 'dropdown-list';
-    this._el.append(this._bar, this._list);
+    this._el.append(this._chrome, this._bar, this._list);
     document.body.appendChild(this._el);
+
+    // Guard against swiping/scrolling inside an open dropdown accidentally
+    // triggering a click on a row or closing the menu.
+    let innerPtr = null;
+    this._el.addEventListener('pointerdown', (e) => {
+      innerPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+      this._swipedInside = false;
+    }, true);
+    window.addEventListener('pointermove', (e) => {
+      if (!innerPtr || e.pointerId !== innerPtr.id) return;
+      if (Math.hypot(e.clientX - innerPtr.x, e.clientY - innerPtr.y) >= TAP_SLOP_PX) {
+        innerPtr.moved = true;
+        this._swipedInside = true;
+      }
+    }, true);
+    const clearInner = (e) => {
+      if (!innerPtr || e.pointerId !== innerPtr.id) return;
+      const moved = innerPtr.moved;
+      innerPtr = null;
+      if (moved) {
+        this._swipedInside = true;
+        setTimeout(() => { this._swipedInside = false; }, 120);
+      }
+    };
+    window.addEventListener('pointerup', clearInner, true);
+    window.addEventListener('pointercancel', clearInner, true);
+
+    // Backdrop dismissal in mobile sheet mode: only a clean tap closes it.
+    let bdPtr = null;
+    this._backdrop.addEventListener('pointerdown', (e) => {
+      if (e.target !== this._backdrop) return;
+      bdPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!bdPtr || e.pointerId !== bdPtr.id) return;
+      if (Math.hypot(e.clientX - bdPtr.x, e.clientY - bdPtr.y) >= TAP_SLOP_PX) bdPtr.moved = true;
+    }, true);
+    const endBd = (e) => {
+      if (!bdPtr || e.pointerId !== bdPtr.id) return;
+      const p = bdPtr;
+      bdPtr = null;
+      if (!p.moved && e.type === 'pointerup' && this.isOpen && this._sheetMode) this.close(false);
+    };
+    window.addEventListener('pointerup', endBd, true);
+    window.addEventListener('pointercancel', endBd, true);
+    this._backdrop.addEventListener('click', (e) => {
+      if (e.target === this._backdrop && !bdPtr && this.isOpen && this._sheetMode) this.close(false);
+    });
 
     // Intercept clicks/taps on pane pickers (all platforms) and coarse taps
     // inside modals so our scroll-anchored in-page popup opens instead of the
@@ -129,7 +223,6 @@ export class Dropdown {
     // On touch/pen pointers (or inside a modal header), wait for pointerup with
     // < 8px movement so swiping near/over the Settings device selector drags the
     // modal/sheet instead of accidentally opening the dropdown.
-    const TAP_SLOP_PX = 8;
     let pendingTap = null;
 
     const togglePopup = (sel) => {
@@ -158,7 +251,7 @@ export class Dropdown {
         togglePopup(sel);
         return;
       }
-      if (this.isOpen && !this._el.contains(e.target)) this.close(false);
+      if (this.isOpen && !this._sheetMode && !this._el.contains(e.target)) this.close(false);
     };
 
     if (typeof window !== 'undefined' && 'PointerEvent' in window) {
@@ -203,14 +296,24 @@ export class Dropdown {
       document.addEventListener('mousedown', handleOpenPointer, true);
     }
 
-    window.addEventListener('resize', () => this.close(false));
-    window.addEventListener('scroll', (e) => {
+    window.addEventListener('resize', () => {
       if (!this.isOpen) return;
+      this._applyMode();
+      this._place(false);
+    });
+    window.addEventListener('scroll', (e) => {
+      if (!this.isOpen || this._sheetMode) return;
       const t = e.target;
       if (t === this._el || t === this._list || (typeof Node !== 'undefined' && t instanceof Node && this._el.contains(t))) return;
       this.close(false);
     }, true);
     this._list.addEventListener('click', (e) => {
+      if (this._swipedInside) {
+        this._swipedInside = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const probedEl = e.target.closest?.('.dropdown-item-probed');
       if (probedEl) {
         const rec = probedEl._probedRec;
@@ -328,17 +431,36 @@ export class Dropdown {
     }
   }
 
+  _applyMode() {
+    const mobile = isMobileSheet();
+    this._sheetMode = mobile;
+    this._el.classList.toggle('is-sheet', mobile);
+    this._chrome.hidden = !mobile;
+    this._backdrop.hidden = !mobile || !this.isOpen;
+    if (mobile) {
+      const st = this._el.style;
+      st.top = st.left = st.minWidth = st.maxWidth = st.maxHeight = '';
+    } else {
+      this._sheet.reset();
+    }
+  }
+
   open(select) {
     if (!select || !select.options?.length) return false;
     this.close(false);
     this._select = select;
     this._sig = '';
     this._barSig = '';
+    this._titleEl.textContent = this._isPanePicker(select)
+      ? 'Select Window'
+      : (select.getAttribute?.('aria-label') || select.title || 'Select');
     this._render(null);
     const mapped = this._optIndices.indexOf(select.selectedIndex);
     this._index = mapped >= 0 ? mapped : Math.max(0, Math.min(0, this._items.length - 1));
+    this._sheet.reset();
     this._el.hidden = false;
     select._trigger?.setAttribute?.('aria-expanded', 'true');
+    this._applyMode();
     this._place(true);
     this._highlight({ scroll: true });
     if (typeof MutationObserver === 'function') {
@@ -568,6 +690,7 @@ export class Dropdown {
 
     const pushOption = (o, groupLabel, target) => {
       const idx = optIdx++;
+      if (filterable && !o.value) return false;
       if (!optionAllowed(o, groupLabel)) return false;
       const text = o.textContent.trim() || '\u00a0';
       const disabled = !!o.disabled;
@@ -716,6 +839,7 @@ export class Dropdown {
   // side (below vs above) stable across live refresh() calls so the menu does
   // not jump across the header while the user is scrolling.
   _place(initial = true) {
+    if (this._sheetMode) return;
     const anchorEl = this._select._trigger || this._select;
     const r = anchorEl.getBoundingClientRect();
     const st = this._el.style;
@@ -775,6 +899,11 @@ export class Dropdown {
     const sel = this._select;
     const optIdx = this._optIndices[this._index];
     this._el.hidden = true;
+    this._el.classList.remove('is-sheet');
+    this._chrome.hidden = true;
+    this._backdrop.hidden = true;
+    this._sheet.reset();
+    this._sheetMode = false;
     this._bar.hidden = true;
     this._bar.replaceChildren();
     this._list.replaceChildren();
