@@ -191,22 +191,24 @@ static const pex_ev_desc_t K_PUI_EVENTS[] = {
 };
 
 static const char *const K_PUI_OPS[] = {
+    /* Top 11 core ops ordered first so all sibling drivers fit even on BUS_OPS=32 firmware */
     "pui.status",
-    "pui.open",
-    "pui.home",
-    "pui.home_set",
-    "pui.widgets",
-    "pui.icons",
-    "pui.act",
-    "pui.close",
     "pui.mount",
     "pui.unmount",
     "pui.screen",
-    "pui.replace",
     "pui.widget",
-    "pui.icon",
-    "pui.patch",
+    "pui.home",
+    "pui.open",
+    "pui.act",
+    "pui.home_set",
+    "pui.widgets",
     "pui.toast",
+    /* Extended ops (registered when BUS_OPS >= 40, e.g. BUS_OPS=64) */
+    "pui.replace",
+    "pui.icons",
+    "pui.icon",
+    "pui.close",
+    "pui.patch",
     "pui.vibe",
 };
 

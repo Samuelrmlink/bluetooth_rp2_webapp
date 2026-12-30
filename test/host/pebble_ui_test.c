@@ -1609,6 +1609,46 @@ static void test_chan_tx_retry_and_watchdog(void) {
     CHK(mx.last_len == strlen(m3) + 2u && memcmp(mx.last_chunk + 2, m3, strlen(m3)) == 0);
 }
 
+/* ---- 9. Anker Re-Mount After pebble_ui Restart & pui.status Buffer Size ---- */
+static void test_anker_remount_after_pui_restart(void) {
+    static pui_core_t st;
+    static anker_pui_t ap;
+    char reply[1024];
+
+    pui_core_init(&st, mock_emit, mock_save_deck, NULL);
+    pui_core_set_act_handler(&st, test_ak_act, NULL);
+    g_ak_core = &st;
+    g_ak_pui = &ap;
+
+    /* pui.status reply is > 128 B (guard against small caller buffers in sibling PEX drivers) */
+    int st_n = pui_core_dispatch(&st, "pui.status", "{}", reply, sizeof reply);
+    CHK(st_n > 128 && st_n < (int)sizeof(reply) && is_valid_json(reply));
+    /* Caller with a 128-byte buffer fails (negative rc) */
+    char tiny[128];
+    CHK(pui_core_dispatch(&st, "pui.status", "{}", tiny, sizeof tiny) < 0);
+
+    anker_pui_init(&ap, test_ak_bus, test_ak_set, NULL);
+    anker_pui_set_dev_callbacks(&ap, test_ak_set_dev, test_ak_hist_req, NULL);
+    anker_pui_seed_demo(&ap);
+    CHK(anker_pui_slot_mount(&ap, 0u) == 0);
+    CHK(anker_pui_slot_push_values(&ap, 0u) == 0);
+
+    /* Simulate pebble_ui stop/start (clears all mounts/screens/widgets) */
+    pui_core_init(&st, mock_emit, mock_save_deck, NULL);
+    pui_core_set_act_handler(&st, test_ak_act, NULL);
+
+    /* Push now fails because pebble_ui no longer has /anker/c1000_0 registered */
+    CHK(anker_pui_slot_push_values(&ap, 0u) < 0);
+
+    /* Clearing mounted flag (as anker_pui_tick does) and re-mounting restores C1000 cleanly */
+    ap.devs[0].mounted = false;
+    ap.any_mounted = false;
+    CHK(anker_pui_slot_mount(&ap, 0u) == 0);
+    CHK(anker_pui_slot_push_values(&ap, 0u) == 0);
+    CHK(pui_core_dispatch(&st, "pui.home", "{}", reply, sizeof reply) > 0);
+    CHK(strstr(reply, "\"wid\":\"c1000_0\"") != NULL && strstr(reply, "\"title\":\"SOLIX C1000\"") != NULL);
+}
+
 int main(void) {
     test_chan_framing();
     test_attached_only_empty_boot();
@@ -1618,6 +1658,7 @@ int main(void) {
     test_four_device_wire_budget();
     test_watch_diag_telemetry();
     test_chan_tx_retry_and_watchdog();
+    test_anker_remount_after_pui_restart();
     printf("pebble_ui_test: %d checks, 0 failed "
            "(empty_home=%zuB, 4dev_cold=%zuB, 4dev_warm=%zuB, max_screen=%zuB, max_act91=%zuB)\n",
            g_checks, g_empty_home_len, g_4dev_home_cold, g_4dev_home_warm,

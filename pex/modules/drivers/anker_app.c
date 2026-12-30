@@ -3545,8 +3545,7 @@ static void anker_pui_tick(uint32_t now) {
     if (!any_attached) return;
 
     if (!p->any_mounted) {
-        char st_rep[128];
-        if (pex_bus_call("pui.status", "{}", st_rep, sizeof st_rep) <= 0) {
+        if (pex_bus_call("pui.status", "{}", s_io.emit, sizeof s_io.emit) <= 0) {
             s_pui_avail = 0;
             return;
         }
@@ -3609,7 +3608,11 @@ static void anker_pui_tick(uint32_t now) {
         } else {
             sync_p160_slot(s, &p->devs[i].p160);
         }
-        (void)anker_pui_slot_push_values(p, i);
+        if (anker_pui_slot_push_values(p, i) < 0) {
+            /* pebble_ui likely restarted and cleared its mounts/screens — re-mount on next tick */
+            p->devs[i].mounted = false;
+            p->any_mounted = (p->devs[0].mounted || p->devs[1].mounted);
+        }
     }
 }
 
