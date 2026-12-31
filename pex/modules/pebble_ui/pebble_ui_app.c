@@ -71,6 +71,7 @@ typedef struct {
     uint8_t            n_arch_sessions;
     uint32_t           arch_last_mv[5];
     bool               arch_have_last;
+    bool               sess_scan_retry;
     uint32_t           sd_gen;
 } pui_meter_slot_ws_t;
 
@@ -846,6 +847,17 @@ static int on_core_hist_req_slot(uint8_t slot, uint32_t end_age_s, uint16_t stri
     return sd_launch_job(slot, SD_JOB_FETCH_WINDOW, end_age_s, stride_s, n_pts, mask) ? 1 : 0;
 }
 
+static bool json_has_scanning_true(const char *s) {
+    static const char pat[] = "\"scanning\":true";
+    if (!s) return false;
+    for (const char *p = s; *p; p++) {
+        size_t i = 0;
+        while (pat[i] && p[i] == pat[i]) i++;
+        if (!pat[i]) return true;
+    }
+    return false;
+}
+
 static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch_rpc) {
     if (!st || !s_mws || slot >= PUI_MAX_METERS) return;
     pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
@@ -863,54 +875,61 @@ static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch
             s_mws->rpc_buf[n] = '\0';
             int cnt = pui_meter_parse_sessions(s_mws->rpc_buf,
                                                s_mws->sessions, PUI_METER_MAX_SESS);
-            /* Snapshot previously probed durations for this slot so cache survives refresh */
-            uint8_t prev_n = sw->n_arch_sessions;
-            if (prev_n > PUI_MAX_SESS_ROWS) prev_n = PUI_MAX_SESS_ROWS;
-            for (uint8_t i = 0; i < prev_n; i++) {
-                s_mws->prev_arch[i] = sw->arch_sessions[i];
-                s_mws->prev_dur_s[i] = s_mws->sess_dur_s[slot][i];
-                s_mws->prev_probed[i] = s_mws->sess_probed[slot][i];
-            }
-
-            /* Collect non-active SD captures strictly matching THIS meter's serial */
-            uint8_t nt = 0u;
-            for (int i = 0; i < cnt; i++) {
-                const pui_meter_sess_t *se = &s_mws->sessions[i];
-                if (!se->on_sd || se->active) continue;
-                if (sw->live_serial[0] && strcmp(se->serial, sw->live_serial) != 0) continue;
-                if (sw->live_sid[0] && strcmp(se->session_id, sw->live_sid) == 0) continue;
-                s_mws->sort_tmp[nt++] = *se;
-            }
-            /* Insertion sort newest-first by t_end_us, tie-break by session_id desc */
-            for (uint8_t i = 1u; i < nt; i++) {
-                pui_meter_sess_t key = s_mws->sort_tmp[i];
-                int j = (int)i - 1;
-                while (j >= 0 &&
-                       (s_mws->sort_tmp[j].t_end_us < key.t_end_us ||
-                        (s_mws->sort_tmp[j].t_end_us == key.t_end_us &&
-                         strcmp(s_mws->sort_tmp[j].session_id, key.session_id) < 0))) {
-                    s_mws->sort_tmp[j + 1] = s_mws->sort_tmp[j];
-                    j--;
+            bool scanning = json_has_scanning_true(s_mws->rpc_buf);
+            if (cnt == 0 && scanning) {
+                /* SD scan still running in usb_meter: preserve cached rows and retry next tick */
+                sw->sess_scan_retry = true;
+            } else {
+                sw->sess_scan_retry = scanning;
+                /* Snapshot previously probed durations for this slot so cache survives refresh */
+                uint8_t prev_n = sw->n_arch_sessions;
+                if (prev_n > PUI_MAX_SESS_ROWS) prev_n = PUI_MAX_SESS_ROWS;
+                for (uint8_t i = 0; i < prev_n; i++) {
+                    s_mws->prev_arch[i] = sw->arch_sessions[i];
+                    s_mws->prev_dur_s[i] = s_mws->sess_dur_s[slot][i];
+                    s_mws->prev_probed[i] = s_mws->sess_probed[slot][i];
                 }
-                s_mws->sort_tmp[j + 1] = key;
-            }
-            sw->n_arch_sessions = (nt > PUI_MAX_SESS_ROWS) ? PUI_MAX_SESS_ROWS : nt;
-            memset(s_mws->sess_dur_s[slot], 0, sizeof s_mws->sess_dur_s[slot]);
-            memset(s_mws->sess_probed[slot], 0, sizeof s_mws->sess_probed[slot]);
-            for (uint8_t i = 0; i < sw->n_arch_sessions; i++) {
-                sw->arch_sessions[i] = s_mws->sort_tmp[i];
-                uint32_t known = sess_span_s(&sw->arch_sessions[i]);
-                if (known > 0u) {
-                    s_mws->sess_dur_s[slot][i] = known;
-                    s_mws->sess_probed[slot][i] = 1u;
-                } else {
-                    for (uint8_t j = 0; j < prev_n; j++) {
-                        if (s_mws->prev_probed[j] != 0u &&
-                            strcmp(s_mws->prev_arch[j].session_id,
-                                   sw->arch_sessions[i].session_id) == 0) {
-                            s_mws->sess_dur_s[slot][i] = s_mws->prev_dur_s[j];
-                            s_mws->sess_probed[slot][i] = s_mws->prev_probed[j];
-                            break;
+
+                /* Collect non-active SD captures strictly matching THIS meter's serial */
+                uint8_t nt = 0u;
+                for (int i = 0; i < cnt; i++) {
+                    const pui_meter_sess_t *se = &s_mws->sessions[i];
+                    if (!se->on_sd || se->active) continue;
+                    if (sw->live_serial[0] && strcmp(se->serial, sw->live_serial) != 0) continue;
+                    if (sw->live_sid[0] && strcmp(se->session_id, sw->live_sid) == 0) continue;
+                    s_mws->sort_tmp[nt++] = *se;
+                }
+                /* Insertion sort newest-first by t_end_us, tie-break by session_id desc */
+                for (uint8_t i = 1u; i < nt; i++) {
+                    pui_meter_sess_t key = s_mws->sort_tmp[i];
+                    int j = (int)i - 1;
+                    while (j >= 0 &&
+                           (s_mws->sort_tmp[j].t_end_us < key.t_end_us ||
+                            (s_mws->sort_tmp[j].t_end_us == key.t_end_us &&
+                             strcmp(s_mws->sort_tmp[j].session_id, key.session_id) < 0))) {
+                        s_mws->sort_tmp[j + 1] = s_mws->sort_tmp[j];
+                        j--;
+                    }
+                    s_mws->sort_tmp[j + 1] = key;
+                }
+                sw->n_arch_sessions = (nt > PUI_MAX_SESS_ROWS) ? PUI_MAX_SESS_ROWS : nt;
+                memset(s_mws->sess_dur_s[slot], 0, sizeof s_mws->sess_dur_s[slot]);
+                memset(s_mws->sess_probed[slot], 0, sizeof s_mws->sess_probed[slot]);
+                for (uint8_t i = 0; i < sw->n_arch_sessions; i++) {
+                    sw->arch_sessions[i] = s_mws->sort_tmp[i];
+                    uint32_t known = sess_span_s(&sw->arch_sessions[i]);
+                    if (known > 0u) {
+                        s_mws->sess_dur_s[slot][i] = known;
+                        s_mws->sess_probed[slot][i] = 1u;
+                    } else {
+                        for (uint8_t j = 0; j < prev_n; j++) {
+                            if (s_mws->prev_probed[j] != 0u &&
+                                strcmp(s_mws->prev_arch[j].session_id,
+                                       sw->arch_sessions[i].session_id) == 0) {
+                                s_mws->sess_dur_s[slot][i] = s_mws->prev_dur_s[j];
+                                s_mws->sess_probed[slot][i] = s_mws->prev_probed[j];
+                                break;
+                            }
                         }
                     }
                 }
@@ -1122,6 +1141,10 @@ static void poll_usb_meter(void) {
                                      live_span_s, st_now->sps, st_now->streaming,
                                      energy_mwh, charge_mah);
 
+        if (sw->sess_scan_retry) {
+            sw->sess_scan_retry = false;
+            populate_sessions_menu_slot(s_core, k, true);
+        }
         if (!sw->viewing_archive) {
             snprintf(sw->active_sess.serial, sizeof sw->active_sess.serial, "%s", st_now->serial);
             snprintf(sw->active_sess.session_id, sizeof sw->active_sess.session_id, "%s", st_now->log_session_id);

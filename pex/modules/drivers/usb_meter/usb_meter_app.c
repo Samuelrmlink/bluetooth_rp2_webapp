@@ -3897,10 +3897,16 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
     pex_jw_obj(&w, NULL);
 
     /* SD & RAM sessions */
+    int truncated = 0;
     pex_jw_arr(&w, "sessions");
     for (uint32_t i = 0; i < s_um.logger.n_sessions; i++) {
         const meter_log_session_t *se = &s_um.logger.sessions[i];
         if (serial[0] && strcmp(se->serial, serial) != 0) { continue; }
+        /* Reserve headroom for the next session object + meter_recordings + closing envelope */
+        if (w.len + 384u >= cap) {
+            truncated = 1;
+            break;
+        }
         pex_jw_obj(&w, NULL);
         pex_jw_str(&w, "session_id", se->session_id);
         pex_jw_str(&w, "serial", se->serial);
@@ -3925,6 +3931,7 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
         um_meter_t *m = &s_um.meters[i];
         if (!m->in_use || !m->ctrl || !(m->desc.caps & METER_CAP_OFFLINE)) { continue; }
         if (serial[0] && strcmp(m->desc.serial, serial) != 0) { continue; }
+        if (w.len + 600u >= cap) { truncated = 1; break; }
         char mbuf[512];
         mbuf[0] = '\0';
         int rc = m->ctrl(m->ctrl_ctx, m->dev_id, METER_CMD_OFFLINE_LIST, 0u,
@@ -3940,6 +3947,7 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
     pex_jw_end(&w);
 
     pex_jw_bool(&w, "scanning", s_um.logger.scan_active);
+    if (truncated) { pex_jw_bool(&w, "truncated", 1); }
     pex_jw_end(&w);
     int n = pex_jw_finish(&w);
     return n < 0 ? PEX_ENOSPC : n;
