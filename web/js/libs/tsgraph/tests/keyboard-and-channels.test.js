@@ -616,3 +616,76 @@ test('TimeSeriesGraphView exposes listChannels/setChannelVisible/toggleChannel/o
 
   view.dispose();
 });
+
+test('panFraction right (l / ]) pans incrementally in history instead of jumping to the live end', () => {
+  installKeyboardDom();
+  const scope = document.createElement('div');
+  const plot = document.createElement('div');
+  scope.appendChild(plot);
+  document.body.appendChild(scope);
+
+  // Build 100 s of data (t = 1..101 s => relative x = 0..100 s) with a 10 s window (initially 90..100 s).
+  const ds = new LiveRingDataSource({ columns: [{ id: 'v' }] });
+  for (let s = 0; s <= 100; s++) ds.push((1 + s) * 1_000_000, [5.0 + 0.01 * s]);
+
+  const chart = new LockStepChartGroup(plot, {
+    dataSource: ds,
+    config: {
+      plots: [{ id: 'p1', label: 'P1', unit: 'V' }],
+      series: [{ id: 'v', plotId: 'p1', colIdx: 0, label: 'VBUS' }],
+      timeline: { liveLock: true, defaultWindowSec: 10 },
+    },
+  });
+  chart.update({ force: true });
+  assert.equal(chart.live, true);
+  assert.ok(Math.abs(chart.xMax - 100) < 1e-6);
+
+  const kbd = attachGraphKeyboard(chart, { scopeEl: scope, plotEl: plot });
+  plot.focus();
+  plot.dispatch('keydown', makeKeyEv(' ', { code: 'Space' }));
+  assert.equal(kbd.isActive, true);
+
+  // Pan left 10 times (10 * 2.0 s = 20 s -> viewing 70..80 s, well behind 100 s live edge).
+  // Calling update() after each pan mimics real rendering where _lastSeries.xs only spans [70..80].
+  for (let i = 0; i < 10; i++) {
+    plot.dispatch('keydown', makeKeyEv('h', { code: 'KeyH' }));
+    chart.update({ force: true });
+  }
+  assert.equal(chart.live, false);
+  assert.ok(Math.abs(chart.xMin - 70) < 1e-6 && Math.abs(chart.xMax - 80) < 1e-6, `expected [70,80], got [${chart.xMin},${chart.xMax}]`);
+  assert.ok(chart._lastSeries.xs[chart._lastSeries.xs.length - 1] <= 81 + 1e-6, 'rendered xs is clipped near viewport (well below 100s live edge)');
+  assert.ok(Math.abs(chart.getLiveEdgeX() - 100) < 1e-6, 'getLiveEdgeX() must still return true live edge 100s');
+
+  // Press 'l' once -> MUST pan right by +2.0 s to [72, 82], NOT jump to [90, 100]!
+  plot.dispatch('keydown', makeKeyEv('l', { code: 'KeyL' }));
+  chart.update({ force: true });
+  assert.equal(chart.live, false, 'single right pan in history must stay unlocked');
+  assert.ok(Math.abs(chart.xMin - 72) < 1e-6 && Math.abs(chart.xMax - 82) < 1e-6, `expected [72,82], got [${chart.xMin},${chart.xMax}]`);
+
+  // Press ']' once -> MUST pan right by another +2.0 s to [74, 84]
+  scope.dispatch('keydown', makeKeyEv(']', { code: 'BracketRight' }));
+  chart.update({ force: true });
+  assert.equal(chart.live, false, 'second right pan (]) must stay unlocked');
+  assert.ok(Math.abs(chart.xMin - 74) < 1e-6 && Math.abs(chart.xMax - 84) < 1e-6, `expected [74,84], got [${chart.xMin},${chart.xMax}]`);
+
+  // Pressing 'f' explicitly jumps straight to live edge [90, 100]
+  scope.dispatch('keydown', makeKeyEv('f', { code: 'KeyF' }));
+  assert.equal(chart.live, true);
+  assert.ok(Math.abs(chart.xMin - 90) < 1e-6 && Math.abs(chart.xMax - 100) < 1e-6);
+
+  // Pan left once to [88, 98], then pan right once -> reaches 100 s live edge and re-locks cleanly
+  scope.dispatch('keydown', makeKeyEv('[', { code: 'BracketLeft' }));
+  chart.update({ force: true });
+  assert.equal(chart.live, false);
+  scope.dispatch('keydown', makeKeyEv(']', { code: 'BracketRight' }));
+  assert.equal(chart.live, true, 'panning right onto live edge re-locks live');
+  assert.ok(Math.abs(chart.xMax - 100) < 1e-6);
+
+  // Historical / non-live mode (canFollowLive: false): panning right past end never enables live lock
+  chart.setLiveLock(false);
+  chart.panFraction(0.25, { canFollowLive: false });
+  assert.equal(chart.live, false, 'non-live historical capture never re-locks live on right pan');
+
+  kbd.dispose();
+  chart.destroy();
+});

@@ -1953,6 +1953,9 @@ var LockStepChartGroup = class {
     return (this.config?.series || []).some((s) => s.id === id) ? this.setChannelVisible(id, !this.isSeriesVisible(id)) : null;
   }
   getLiveEdgeX() {
+    const ds = this.dataSource, ring = ds?.getLiveRing?.(), bnd = ds?.getBounds?.(), t0Us = ds?.getT0Us?.() ?? bnd?.startUs ?? this._t0Us ?? 0;
+    const endUs = Math.max(ring?.n ? ring.tUs[ring.at(ring.n - 1)] : 0, bnd?.endUs || 0, this._tNow || 0);
+    if (endUs > t0Us || ring?.n) return (endUs - t0Us) * 1e-6;
     const xs = this._lastSeries?.xs, v = xs?.length ? xs[xs.length - 1] : NaN;
     return fin4(v) ? v : fin4(this._xMax) ? this._xMax : this.windowSeconds;
   }
@@ -1967,7 +1970,7 @@ var LockStepChartGroup = class {
   panFraction(f = 0.25, o = null) {
     if (!fin4(f) || !f) return false;
     const sp = Math.max(this.config.timeline.minSpanSec, this._xMax - this._xMin), le = this.getLiveEdgeX();
-    if (f > 0 && o?.reLockAtLiveEdge !== false && fin4(le) && this._xMax + sp * f >= le - 1e-6) return this.followLive();
+    if (f > 0 && o?.canFollowLive !== false && o?.reLockAtLiveEdge !== false && fin4(le) && this._xMax + sp * f >= le - 1e-6) return this.followLive();
     if (this.live && o?.unlockLive !== false) {
       this.live = false;
       this.onLiveChange?.(false);

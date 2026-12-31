@@ -599,13 +599,19 @@ export class LockStepChartGroup {
   listChannels() { return (this.config?.series || []).map((s, i) => ({ id: s.id, label: s.label || s.id, chipLabel: s.chipLabel || s.label || s.id, color: s.color || '#56b4e9', unit: s.unit || '', plotId: s.plotId || '', axisId: s.axisId || s.plotId || '', visible: this.isSeriesVisible(s.id), index: i + 1, shortcut: i < 9 ? String(i + 1) : '' })); }
   setChannelVisible(id, v) { this.setSeriesVisible(id, !!v); return this.isSeriesVisible(id); }
   toggleChannel(id) { return (this.config?.series || []).some((s) => s.id === id) ? this.setChannelVisible(id, !this.isSeriesVisible(id)) : null; }
-  getLiveEdgeX() { const xs = this._lastSeries?.xs, v = xs?.length ? xs[xs.length - 1] : NaN; return fin(v) ? v : (fin(this._xMax) ? this._xMax : this.windowSeconds); }
+  getLiveEdgeX() {
+    const ds = this.dataSource, ring = ds?.getLiveRing?.(), bnd = ds?.getBounds?.(), t0Us = ds?.getT0Us?.() ?? bnd?.startUs ?? this._t0Us ?? 0;
+    const endUs = Math.max(ring?.n ? ring.tUs[ring.at(ring.n - 1)] : 0, bnd?.endUs || 0, this._tNow || 0);
+    if (endUs > t0Us || ring?.n) return (endUs - t0Us) * 1e-6;
+    const xs = this._lastSeries?.xs, v = xs?.length ? xs[xs.length - 1] : NaN;
+    return fin(v) ? v : (fin(this._xMax) ? this._xMax : this.windowSeconds);
+  }
   zoomIn(f = 0.5) { this._zoomAround(this.live ? this._xMax : (this._xMin + this._xMax) / 2, fin(f) && f > 0 ? Math.min(0.95, f) : 0.5); return this.windowSeconds; }
   zoomOut(f = 2) { this._zoomAround(this.live ? this._xMax : (this._xMin + this._xMax) / 2, fin(f) && f > 1 ? f : 2); return this.windowSeconds; }
   panFraction(f = 0.25, o = null) {
     if (!fin(f) || !f) return false;
     const sp = Math.max(this.config.timeline.minSpanSec, this._xMax - this._xMin), le = this.getLiveEdgeX();
-    if (f > 0 && o?.reLockAtLiveEdge !== false && fin(le) && this._xMax + sp * f >= le - 1e-6) return this.followLive();
+    if (f > 0 && o?.canFollowLive !== false && o?.reLockAtLiveEdge !== false && fin(le) && this._xMax + sp * f >= le - 1e-6) return this.followLive();
     if (this.live && o?.unlockLive !== false) { this.live = false; this.onLiveChange?.(false); }
     this._panBy(sp * f); return true;
   }
