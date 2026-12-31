@@ -335,7 +335,7 @@ export class UsbMeterGraphWindow {
           { act: 'open-sd-dialog', label: 'Browse SD Captures…', short: 'SD Logs' },
           '-',
           { act: 'open-local', label: 'Open Local Capture…', icon: 'upload', short: 'Open' },
-          { act: 'open-export', label: 'Export CSV / Manage Logs…', icon: 'download', short: 'Export' },
+          { act: 'open-export', label: 'Export CSV…', icon: 'download', short: 'Export' },
           '-',
           { act: 'close-capture', label: 'Close Current Capture', short: 'Close' },
         ],

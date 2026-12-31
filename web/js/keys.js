@@ -664,6 +664,13 @@ export class Keys {
       if (e.key !== 'Escape' && !isAlt && !shortcut) return;
     }
 
+    // Non-text interactive controls in edit/grab mode (e.g. a Space-grabbed
+    // BlockGroups card) own plain keys and Escape until they clear data-nav-editing,
+    // so Escape drops/cancels the grab instead of closing the parent modal.
+    if (!typing && !isAlt && !e.metaKey && isFieldEditing(ae0) && !isTextField(ae0) && !isRangeField(ae0)) {
+      return;
+    }
+
     // Tab / Shift+Tab on a <select> step its value in place: the direction
     // keys are for moving on, and the native dropdown is a window we cannot
     // see into. Leaving a <select> is h/j/k/l like everything else.
@@ -797,6 +804,10 @@ export class Keys {
           : [{ keys: 'Space', label: 'edit text' }, { keys: 'h j k l', label: 'move' }];
       } else if (ae.tagName === 'SELECT' || ae._select) {
         items = [{ keys: 'Space', label: 'open dropdown' }, { keys: 'h j k l', label: 'move' }];
+      } else if (ae.classList?.contains('bg-card')) {
+        items = em
+          ? [{ keys: 'h j k l / arrows', label: 'move card' }, { keys: 'Space / Enter', label: 'drop' }, { keys: 'Esc', label: 'cancel' }]
+          : [{ keys: 'Space', label: 'grab' }, { keys: 'Ctrl+h j k l', label: 'move' }, { keys: 'h j k l', label: 'navigate' }];
       }
     }
     if (!items) items = resolveHints(context).filter((h) => h && !(h.tiled && tabs));

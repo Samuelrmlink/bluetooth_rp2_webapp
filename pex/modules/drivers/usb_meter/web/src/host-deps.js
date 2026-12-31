@@ -7,10 +7,12 @@
 
 export { openCellMenu, copyWithToast } from '../../../../../../web/js/controls/cellmenu.js';
 export { askConfirm } from '../../../../../../web/js/controls/confirm.js';
+export { BlockGroups, createBlockGroups } from '../../../../../../web/js/controls/blockgroups.js';
 export { makeSplitter, clamp } from '../../../../../../web/js/splitter.js';
 export { toast } from '../../../../../../web/js/toast.js';
 export * as btgwFs from '../../../../../../web/js/fs.js';
 export { Dialog } from '../../../../../../web/js/modals/dialog.js';
+export { guardTapOnlySelect } from '../../../../../../web/js/modals/settings.js';
 
 /**
  * Updates a <select>'s <option> list in place without closing an open native

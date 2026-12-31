@@ -129,8 +129,12 @@ export async function handleSharedMeterAction(act, {
   const doConfirm = confirm || ((opts) => (app?.ui?.confirm ? app.ui.confirm(opts) : askConfirm(app, opts)));
   const isMeter = !!(cur && cur.kind === 'meter' && !cur.desc.isBootloader);
 
-  if (act === 'open-log' || act === 'open-export') {
+  if (act === 'open-log') {
     store.openLogDialog(cur);
+    return true;
+  }
+  if (act === 'open-export') {
+    store.openExportDialog(cur, { isCurrentGraph: true });
     return true;
   }
   if (act.startsWith('src:')) {

@@ -9,7 +9,7 @@
 import { mergeEvents, pdKindStr, pdEventLabel, pdEventClass } from '../events.js';
 import { decodePd, sopName } from '../pd-decode.js';
 import { PD_COLUMNS, EMPTY_PD_FILTER, rowMatches, sortPdRows, pdColumns, widthOf, clampWidth } from '../events-columns.js';
-import { formatExport, exportFilename, downloadText, pickRows } from '../pd-export.js';
+import { pickRows } from '../pd-export.js';
 import { importPdCsv, importedCells } from '../pd-import.js';
 import { PdRing } from '../ring.js';
 import { RegsPanel } from '../regs.js';
@@ -391,7 +391,7 @@ export class UsbMeterPdWindow {
 
   async _onMenuAction(act) {
     if (act === 'import') { this._impIn.click(); return; }
-    if (act === 'export') { this._expDlg?.toggle(); return; }
+    if (act === 'export') { this.openExport(); return; }
     if (act.startsWith('src:')) {
       const id = act.slice(4);
       if (id !== 'none') {
@@ -526,37 +526,13 @@ export class UsbMeterPdWindow {
         ? this.app.registerDialog(new Dialog({ id: `um-pd-filter-${this._uid}`, title: 'Filter USB-PD Events', body: fBody }))
         : null,
     );
+  }
 
-    // Export dialog (CSV / TSV / JSON)
-    const eBody = document.createElement('div');
-    eBody.className = 'scan-dlg';
-    eBody.innerHTML = `
-      <div class="um-row">
-        <label>Format <select class="um-e-fmt"><option value="csv">CSV</option><option value="tsv">TSV</option><option value="json">JSON</option></select></label>
-        <label>Scope <select class="um-e-scope"><option value="all">All visible rows</option><option value="marked">Marked rows only</option></select></label>
-        <label><input type="checkbox" class="um-e-allcols"> Include hidden columns</label>
-      </div>
-      <div class="sd-actions">
-        <button type="button" class="pane-btn um-e-go">Download</button>
-      </div>`;
-    eBody.querySelector('.um-e-go').addEventListener('click', () => {
-      const fmt = eBody.querySelector('.um-e-fmt').value;
-      const scope = eBody.querySelector('.um-e-scope').value;
-      const allCols = eBody.querySelector('.um-e-allcols').checked;
-      const picked = pickRows(this._visRows, this._visRows, this._marks, scope);
-      if (!picked.rows.length) { toast('No rows to export'); return; }
-      const cols = (allCols ? PD_COLUMNS : pdColumns.visible()).map((c) => ({ ...c, on: true }));
-      const text = formatExport(picked.rows, cols, fmt);
-      const mime = fmt === 'json' ? 'application/json' : fmt === 'tsv' ? 'text/tab-separated-values' : 'text/csv';
-      downloadText(exportFilename(fmt), text, mime);
-      toast(`Exported ${picked.rows.length} PD rows`);
-      this._expDlg?.close();
+  openExport() {
+    return this.store.openPdExportDialog?.({
+      mode: 'export',
+      getRows: (scope) => pickRows(this._visRows, this._visRows, this._marks, scope),
     });
-    this._expDlg = this.store.trackDialog(
-      this.app.registerDialog
-        ? this.app.registerDialog(new Dialog({ id: `um-pd-exp-${this._uid}`, title: 'Export USB-PD Events', body: eBody }))
-        : null,
-    );
   }
 
   _wireEvents() {
@@ -900,7 +876,7 @@ export class UsbMeterPdWindow {
         if (e.code === 'ArrowRight' || e.code === 'KeyL') return this._moveCursor(this._cursor.row, this._cursor.col + 1);
         if (e.key === '/') { this._filterDlg?.open(); return true; }
         if (e.code === 'KeyC') { this.menuBar?.openMenu('view'); return true; }
-        if (e.code === 'KeyE') { this._expDlg?.open(); return true; }
+        if (e.code === 'KeyE') { this.openExport(); return true; }
         if (e.code === 'KeyA' || e.code === 'KeyD') {
           const col = pdColumns.visible()[this._cursor.col];
           if (col) { pdColumns.setSort(col.key, e.code === 'KeyD' ? 'desc' : 'asc'); return true; }

@@ -18,9 +18,17 @@ const MOBILE_MAX = 767;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
 
 let openSeq = 0;
+const openDialogs = [];
+
+function isFocusableTarget(el) {
+  if (!el || !el.isConnected) return false;
+  if (typeof el.closest === 'function' && el.closest('[hidden]')) return false;
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+  return true;
+}
 
 export class Dialog {
-  constructor({ overlay, id, title, body, closeBtn } = {}) {
+  constructor({ overlay, id, title, body, headerExtra, closeBtn } = {}) {
     if (!overlay) {
       overlay = document.createElement('div');
       overlay.id = id;
@@ -43,6 +51,14 @@ export class Dialog {
     this._panel = overlay.querySelector('.modal');
     const header = overlay.querySelector('.modal-header');
     const grab = overlay.querySelector('.sheet-grab');
+    if (headerExtra && header) {
+      const refClose = closeBtn || header.querySelector('.modal-close');
+      if (refClose && refClose.parentNode === header && typeof header.insertBefore === 'function') {
+        header.insertBefore(headerExtra, refClose);
+      } else {
+        header.appendChild(headerExtra);
+      }
+    }
 
     this._mq = window.matchMedia(`(max-width: ${MOBILE_MAX}px)`);
     const phone = () => this._mq.matches;
@@ -69,6 +85,13 @@ export class Dialog {
   get body() { return this._overlay.querySelector('.modal-body'); }
   get hasFocus() { return this.isOpen && this._panel.contains(document.activeElement); }
 
+  setTitle(text) {
+    const t = String(text ?? '');
+    const titleEl = this._overlay.querySelector('.dlg-title');
+    if (titleEl) titleEl.textContent = t;
+    this._panel?.setAttribute?.('aria-label', t);
+  }
+
   open() {
     if (typeof window !== 'undefined') window.__btgwApp?.popover?.close?.();
     this._sheet.reset();
@@ -78,6 +101,10 @@ export class Dialog {
     }
     this._overlay.hidden = false;
     this.openedAt = ++openSeq;
+    this._overlay.style.zIndex = String(1000 + this.openedAt);
+    const idx = openDialogs.indexOf(this);
+    if (idx >= 0) openDialogs.splice(idx, 1);
+    openDialogs.push(this);
     if (!this._panel.contains(document.activeElement)) this._panel.focus({ preventScroll: true });
     this.onOpen?.();
   }
@@ -86,11 +113,18 @@ export class Dialog {
     if (!this.isOpen) return;
     const inside = this._panel.contains(document.activeElement);
     this._overlay.hidden = true;
+    const idx = openDialogs.indexOf(this);
+    if (idx >= 0) openDialogs.splice(idx, 1);
     const to = this._restoreTo;
     this._restoreTo = null;
     if (inside) {
-      if (to && to.isConnected && to.getClientRects().length) to.focus({ preventScroll: true });
-      else document.activeElement?.blur?.();
+      if (isFocusableTarget(to)) {
+        to.focus({ preventScroll: true });
+      } else if (openDialogs.length) {
+        openDialogs[openDialogs.length - 1].focusPanel();
+      } else {
+        document.activeElement?.blur?.();
+      }
     }
     this.onClose?.();
   }

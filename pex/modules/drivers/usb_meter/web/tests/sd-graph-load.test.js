@@ -57,8 +57,8 @@ function installMockDom() {
           if (name === 'dev-default-sps') c.options = [];
           this.append(c);
         }
-      } else if (this._html.includes('um-log-sess-row')) {
-        const re = /data-(open|del)="(\d+)"/g;
+      } else if (this._html.includes('um-log-sess-row') || this._html.includes('um-sess-row')) {
+        const re = /data-(open|export|del)="(\d+)"/g;
         let m;
         while ((m = re.exec(this._html)) !== null) {
           const b = new MockEl('button');
@@ -119,6 +119,7 @@ function installMockDom() {
     }
     closest(sel) {
       if (sel === '[data-open]' && 'open' in this.dataset) return this;
+      if (sel === '[data-export]' && 'export' in this.dataset) return this;
       if (sel === '[data-del]' && 'del' in this.dataset) return this;
       return this.parentNode?.closest?.(sel) || null;
     }

@@ -165,6 +165,8 @@ export class UsbMeterStore {
     this._registeredWins = new Set();
     this._dialogs = new Set();
     this._logDialog = null;
+    this._exportDialog = null;
+    this._pdExportDialog = null;
     this._hiddenAt = 0;
     this._attachGen = 0;
     this._disposed = false;
@@ -425,37 +427,74 @@ export class UsbMeterStore {
     return { ringBytes, histBytes, budgetBytes };
   }
 
+  async _loadLogDialogBundle() {
+    if (this._logDialogLoader) return await this._logDialogLoader();
+    if (this._graphLoader) {
+      const mod = await this.ensureGraphBundle();
+      if (mod?.LogDialog || mod?.ExportCsvDialog || mod?.PdExportDialog) return mod;
+      if (typeof mod?.loadLogDialog === 'function') return await mod.loadLogDialog();
+    }
+    return null;
+  }
+
   openLogDialog(source = this.getSource(), opts = null) {
     if (!this._logDialog && typeof this._factories.createLogDialog === 'function') {
       this._logDialog = this._factories.createLogDialog(this);
     }
     if (this._logDialog) {
       this._logDialog.open(source, opts);
-      return;
+      return Promise.resolve(this._logDialog);
     }
-    if (this._logDialogLoader) {
-      Promise.resolve(this._logDialogLoader())
-        .then((mod) => {
-          if (this._disposed || !mod) return;
-          const LogDialogCtor = mod.LogDialog || mod.default;
-          if (!LogDialogCtor) return;
-          if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
-          this._logDialog.open(source, opts);
-        })
-        .catch(() => {});
-      return;
+    return Promise.resolve(this._loadLogDialogBundle())
+      .then((mod) => {
+        if (this._disposed || !mod) return null;
+        const LogDialogCtor = mod.LogDialog || mod.default;
+        if (!LogDialogCtor) return null;
+        if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
+        this._logDialog.open(source, opts);
+        return this._logDialog;
+      })
+      .catch(() => null);
+  }
+
+  openExportDialog(target = this.getSource(), opts = null) {
+    if (!this._exportDialog && typeof this._factories.createExportDialog === 'function') {
+      this._exportDialog = this._factories.createExportDialog(this);
     }
-    if (this._graphLoader) {
-      this.ensureGraphBundle()
-        .then(async (mod) => {
-          if (this._disposed || !mod) return;
-          const LogDialogCtor = mod.LogDialog || (mod.loadLogDialog ? (await mod.loadLogDialog())?.LogDialog : null);
-          if (this._disposed || !LogDialogCtor) return;
-          if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
-          this._logDialog.open(source, opts);
-        })
-        .catch(() => {});
+    if (this._exportDialog) {
+      this._exportDialog.open(target, opts);
+      return Promise.resolve(this._exportDialog);
     }
+    return Promise.resolve(this._loadLogDialogBundle())
+      .then((mod) => {
+        if (this._disposed || !mod) return null;
+        const ExportDialogCtor = mod.ExportCsvDialog;
+        if (!ExportDialogCtor) return null;
+        if (!this._exportDialog) this._exportDialog = new ExportDialogCtor(this);
+        this._exportDialog.open(target, opts);
+        return this._exportDialog;
+      })
+      .catch(() => null);
+  }
+
+  openPdExportDialog(opts = null) {
+    if (!this._pdExportDialog && typeof this._factories.createPdExportDialog === 'function') {
+      this._pdExportDialog = this._factories.createPdExportDialog(this);
+    }
+    if (this._pdExportDialog) {
+      this._pdExportDialog.open(opts);
+      return Promise.resolve(this._pdExportDialog);
+    }
+    return Promise.resolve(this._loadLogDialogBundle())
+      .then((mod) => {
+        if (this._disposed || !mod) return null;
+        const PdExportCtor = mod.PdExportDialog;
+        if (!PdExportCtor) return null;
+        if (!this._pdExportDialog) this._pdExportDialog = new PdExportCtor(this);
+        this._pdExportDialog.open(opts);
+        return this._pdExportDialog;
+      })
+      .catch(() => null);
   }
 
   get transport() {
@@ -2714,6 +2753,9 @@ export class UsbMeterStore {
       }
     }
 
+    this._logDialog?.dispose?.();
+    this._exportDialog?.dispose?.();
+    this._pdExportDialog?.dispose?.();
     for (const dlg of this._dialogs) {
       try { dlg.close?.(); } catch {}
       try { dlg._overlay?.remove?.(); } catch {}
@@ -2724,6 +2766,8 @@ export class UsbMeterStore {
     }
     this._dialogs.clear();
     this._logDialog = null;
+    this._exportDialog = null;
+    this._pdExportDialog = null;
 
     this.bus?.dispose?.();
     this._listeners.clear();

@@ -39,6 +39,7 @@ The framework is split into a **tiny boot-resident core** (loaded with `app.js` 
 | **Icon Sprite** | `#icon-sprite` inline `<svg>` in `index.html` | First paint (`<body>`) | Already inline (0 extra reqs) |
 | **Popover Host** | `web/js/popover.js` | Boot (`app.js`) | ≤ 3.0 KiB *(currently 2.5 KiB)* |
 | **MenuBar Core** | `web/js/controls/menubar.js` + `ui.js` | Boot (`app.js`) | **≤ 5.5 KiB** *(unminified gz, zero deps)* |
+| **Block-Groups Core** | `web/js/controls/blockgroups.js` | Boot (`app.js` via `ui.js`) | **≤ 5.5 KiB** *(unminified gz, currently ~5.1 KiB, zero deps)* |
 | **Data Grid Core** | `web/js/controls/grid.js` + `gridmodel.js` | Boot (`app.js`) or first grid window | **≤ 6.5 KiB** *(currently ~5.8 KiB)* |
 | **Toolbar Customizer** | `web/js/controls/barcustom.js` | Lazy `import()` on `Customize toolbar…` | ≤ 3.0 KiB *(0 B at boot)* |
 | **Columns Dialog** | `web/js/controls/columnsdialog.js` | Lazy `import()` on demand | ≤ 1.2 KiB *(0 B at boot)* |
@@ -51,6 +52,8 @@ The framework is split into a **tiny boot-resident core** (loaded with `app.js` 
 
 - **`app.ui.createMenuBar(opts)`** — Constructs a `MenuBar` wired directly to `app.popover`, `app.prefs`, `app.keys`, `app.registerDialog` (for lazy customizer), and `app.ui.icon`.
 - **`app.ui.createGrid(table, opts)`** — Constructs a `Grid` wired to `app.prefs.tables`, `nav.js` keyboard navigation, and optional `MenuBar` `View → Columns` binding.
+- **`app.ui.createBlockGroups(opts)`** — Constructs a `BlockGroups` multi-group draggable & keyboard-rearrangeable card control (`web/js/controls/blockgroups.js`) integrated with `nav.js` / `keys.js`.
+- **`app.ui.createDialog(opts)`** — Constructs and registers a floating/sheet `Dialog` (`web/js/modals/dialog.js`) with automatic z-index stacking and optional `headerExtra` header control slot.
 - **`app.ui.registerHints(contextId, hintsOrFn, opts?)`** — Registers contextual keyboard navigation instructions for a window or sub-context so the bottom `#keyhint` bar displays them **only while the user's navigation is inside that app/context** (`app.ui.unregisterHints(id)` / `app.ui.refreshHints()`).
 - **`app.ui.confirm({ title, message, ok, danger })`** — Keyboard-friendly confirmation dialog (`H/L/←→` between Cancel & Confirm, `Space`/`Enter` press, `Esc` cancel; never browser `window.confirm`).
 - **`app.ui.icon(id)`** — Renders `<svg class="btgw-ico" aria-hidden="true"><use href="#i-${id}"/></svg>` from the boot-inline `#icon-sprite`.
@@ -335,7 +338,61 @@ Every graphing PEX UI and built-in chart window MUST use the shared `tsgraph` ke
 
 ---
 
-## 7. Lifecycle, Resume & Mobile Rules
+## 7. Standard Modal Patterns, Primary Actions & Draggable Block-Groups
+
+### 7.1 Prominent Primary Action Button (`.btn-primary`)
+- Use **`.btn-primary`** (standalone or combined as `.pane-btn.btn-primary`) for the single primary call-to-action in a modal or form footer (e.g., **Export**, **Save**, **Apply**, **Create**).
+- Renders a solid high-contrast accent fill (`var(--green)` background with dark `#0b140e` bold text, distinct hover/active/focus-visible/disabled states) so the primary action is immediately scannable on dark surfaces.
+- **Rules**:
+  - Place at most **one** `.btn-primary` per action bar or modal.
+  - Secondary actions (Cancel, Reset, Browse) stay plain `.pane-btn`.
+  - Destructive confirmation actions continue to use `.cf-danger` via `app.ui.confirm({ danger: true })`.
+
+### 7.2 Collapsible Modal Sections (`<details class="sect">`)
+- Multi-part configuration dialogs (Export, Settings, Device Config) MUST organize option groups using native collapsible `<details class="sect">` sections matching Settings:
+  ```html
+  <details class="sect" open>
+    <summary>Section Title</summary>
+    <div class="sect-body">…</div>
+  </details>
+  ```
+- Requires zero JS for collapse state, uses the uniform `▸`/`▾` marker from `shell.css`, and automatically inherits `nav.js` `l`/`→` expand and `h`/`←` collapse navigation.
+
+### 7.3 Modal Header Selector (`.dlg-header-ctrl`) & Stacked Dialogs (`Dialog`)
+- **Header Control Slot (`headerExtra`)**: Pass `headerExtra` to `app.ui.createDialog({ id, title, body, headerExtra })` (or `new Dialog(...)`) to insert a compact selector/action control inside `.modal-header` right before `.modal-close` — matching Settings' mDNS device picker position (`#settings-device`).
+  - Wrap the selector and optional `+` create button in `<div class="dlg-header-ctrl"><select ...></select><button type="button" class="pane-btn" title="New…">+</button></div>`.
+  - Add `data-nav-include` to header controls that should be reachable via plain `hjkl`/arrow navigation (otherwise `.modal-header` controls stay out of the body walk like the close button).
+  - Use `dlg.setTitle(text)` to update the header title and `aria-label` dynamically.
+- **Stacked Dialogs**:
+  - Base `.modal-overlay` sits at `z-index: 1000`, and `Dialog.open()` stamps `z-index: 1000 + openedAt` on each open call so child modals (e.g., Create Preset, `app.ui.confirm`) always stack cleanly above parent modals while `#help-modal` (`1900`), `.pane-popover` (`1950`), `.dropdown` (`2000`), and `.toast` (`2100`) stay visible above dialogs.
+  - Closing a stacked child modal automatically restores focus to the trigger control inside the parent modal (or falls back to the topmost remaining open dialog's panel if the trigger was detached).
+
+### 7.4 Standardized Draggable Block-Groups (`web/js/controls/blockgroups.js`)
+Use **`app.ui.createBlockGroups(opts)`** (or `BlockGroups` / `createBlockGroups` from `web/js/controls/blockgroups.js`) whenever a UI lets users order items across one or more buckets/layers (for example, **Settings → Startup** trigger layers, or **Export** selected columns vs unused columns).
+
+- **Visual Anatomy**:
+  - Root `.bg-groups` contains one `.bg-group` per bucket (optional left `accent` border, `.bg-group-head` with `.bg-group-title`, `.bg-group-count`, and optional `renderGroupHeader(group, groupItems)` extras such as Startup's gate pill; optional `.bg-group-desc`; `.bg-list` with `.bg-empty` placeholder when empty).
+  - Each item renders as `.bg-card` (`role="listitem"`) with drag handle `.bg-handle` (`⋮⋮`), optional badge (**NO badge is rendered unless `item.badge` or `renderBadge(item)` is provided**), `.bg-label`, optional `renderExtras(item, group)` (`{ inline?, btns?, below? }`), and optional compact `▲`/`▼` move buttons (`showMoveButtons`, default `true`).
+  - **Disabled / Greyed Items**: Items with `disabled: true` render with `.is-disabled`, `draggable="false"`, `aria-disabled="true"`, `tabindex="-1"`, and cannot be dragged, grabbed, or moved.
+- **Pointer Drag-and-Drop**:
+  - HTML5 drag-and-drop across and within groups with exact midpoint insertion (`.bg-drop-before`, `.bg-drop-after`, `.bg-drop-end`, `.bg-group.drag-over`). Drags starting on nested `button, input, label, select, textarea, a` are ignored so inner controls work naturally.
+- **Dual Keyboard Contract (Integrated with `nav.js` & `keys.js`)**:
+  - Non-disabled `.bg-card` items are focusable (`tabindex="0"`).
+
+| Method | Keys | Action |
+|---|---|---|
+| **Method 1 — `Space` grab/drop** | **`Space`** on focused card | Enters grab mode (`.is-grabbed`, `aria-grabbed="true"`, `data-nav-editing="1"` so `nav.js` does not steal `hjkl`/arrows) and saves a pre-grab snapshot |
+| *(while grabbed)* | **`↑` / `k`**, **`↓` / `j`** | Move card up / down one slot, seamlessly crossing adjacent group boundaries |
+| *(while grabbed)* | **`←` / `h`**, **`→` / `l`** | Jump card directly to previous / next group |
+| *(while grabbed)* | **`Space` / `Enter`** | Drop card in its new position |
+| *(while grabbed)* | **`Esc`** | Cancel grab and restore pre-grab order *(stops propagation so the parent modal stays open)* |
+| **Method 2 — `Ctrl` + nav** | **`Ctrl+↑/k`**, **`Ctrl+↓/j`**, **`Ctrl+←/h`**, **`Ctrl+→/l`** | Immediately move the focused card (even when not grabbed) and keep focus on the moved card |
+
+- **Validation (`canMove`)**: Supply `canMove(item, targetGroupId, targetIndex)` returning `{ ok: true } | { ok: false, error?: string }` (paired with optional `onReject(error, meta)`) to enforce capacity or invariant limits (e.g., Startup's `LAUNCH_MAX = 16`).
+
+---
+
+## 8. Lifecycle, Resume & Mobile Rules
 
 - **Background / Resume Preservation**: Transient disconnects keep PEX UIs, `MenuBar` state, `Grid` state, and charts resident in memory; reconnect catches up incrementally and offers `Update UI ↻` only when server firmware or `.btgw-assets.json` changed.
 - **Local Browser Persistence (`localStorage`)**: User view and filter settings (Meter Graph channels, Computed Power / Energy Wh toggles, PD markers, Y-Axis limits, time window, independent graph layout, history tiers; USB-PD filter criteria & follow state; Scanner/Console/Hardware filters; Grid column order/widths/hidden/sort) MUST persist locally in `localStorage` so full page reloads preserve the user's configuration.
@@ -343,7 +400,7 @@ Every graphing PEX UI and built-in chart window MUST use the shared `tsgraph` ke
 
 ---
 
-## 8. Phased Implementation & Staging Plan
+## 9. Phased Implementation & Staging Plan
 
 > **Staging Target**: During rapid development, deploy and test builds **only on Adafruit Fruit Jam (`10.255.255.32`)**. Do not push rapid-iteration UI framework changes to other fleet boards until validated end-to-end on Fruit Jam.
 

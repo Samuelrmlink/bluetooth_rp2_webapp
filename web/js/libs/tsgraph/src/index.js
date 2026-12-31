@@ -132,6 +132,10 @@ export {
 } from './log/viewport-loader.js';
 
 export {
+  TIMESTAMP_FORMATS,
+  timestampHeader,
+  formatTimestamp,
+  inferWallBaseMs,
   exportCsv,
   csvHeader,
   chunkCsv,

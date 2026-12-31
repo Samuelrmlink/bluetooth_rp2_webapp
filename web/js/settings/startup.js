@@ -6,6 +6,7 @@
 // so LAUNCH_MAX (16) slots are never consumed by disabled items.
 import { makeSection, button, setNote, PolledSection } from './common.js';
 import { luaShown } from './caps.js';
+import { BlockGroups } from '../controls/blockgroups.js';
 
 export const LAUNCH_MAX = 16;
 export const GATE_MS_MIN = 0;
@@ -671,9 +672,9 @@ export class StartupSection extends PolledSection {
     this._got = false;
     this._info = null;
     this._loadGen = 0;
-    this._dragging = null;
     this._pendingPaint = false;
     this._lastSig = '';
+    this._paintStartedMap = new Map();
 
     const acts = d.querySelector('.launch-actions');
     this._saveBtn = button('Save', () => this.save());
@@ -691,10 +692,126 @@ export class StartupSection extends PolledSection {
     this._resetGatesBtn.classList.add('launch-gates-reset');
     gateActs.append(this._resetGatesBtn);
 
+    this._bg = new BlockGroups({
+      container: this._layersEl,
+      groupClass: 'launch-layer',
+      listClass: 'launch-list',
+      cardClass: 'launch-card',
+      labelClass: 'launch-name',
+      moveBtnClass: 'launch-mv',
+      canMove: (item, targetGroupId) => {
+        const activeCount = this._entries.filter((e) => e.when !== 'none').length;
+        if (item.group === 'none' && targetGroupId !== 'none' && activeCount >= LAUNCH_MAX) {
+          return { ok: false, error: `At most ${LAUNCH_MAX} autostart entries are allowed.` };
+        }
+        return { ok: true };
+      },
+      onReject: (error) => {
+        if (error) setNote(this._note, error, true);
+      },
+      onChange: (items, meta) => {
+        this._entries = items.map((it) => {
+          const orig = it.meta?.entry || { kind: 'pex', name: it.label };
+          const when = it.group;
+          return {
+            ...orig,
+            when,
+            enabled: when !== 'none',
+            stop_on_loss: supportsStopOnLoss(when) ? !!orig.stop_on_loss : false,
+          };
+        });
+        this._dirty = true;
+        setNote(this._note, '');
+        this._lastSig = '';
+        const focusOpts = meta.via === 'btn-up'
+          ? { focusId: meta.movedId, focusAction: 'up' }
+          : meta.via === 'btn-down'
+            ? { focusId: meta.movedId, focusAction: 'down' }
+            : meta.via === 'kbd-grab'
+              ? { focusId: meta.movedId, keepGrabbed: true }
+              : (meta.via === 'kbd-ctrl' || meta.via === 'cancel')
+                ? { focusId: meta.movedId }
+                : {};
+        this._paint(focusOpts);
+      },
+      onInteractEnd: () => {
+        if (this._pendingPaint) this._paint();
+      },
+      renderGroupHeader: (group) => {
+        const gate = layerGateState(this._status, group.id);
+        if (!gate) return null;
+        const rtt = layerGateRttMs(this._status, group.id);
+        const pill = document.createElement('span');
+        pill.className = `launch-gate is-${gate}`;
+        pill.textContent = formatGatePillText(gate, rtt);
+        if (GATE_TITLES[gate]) {
+          pill.title = rtt !== null ? `${GATE_TITLES[gate]} (last ICMP RTT: ${rtt} ms)` : GATE_TITLES[gate];
+        }
+        return pill;
+      },
+      renderBadge: (item) => {
+        const e = item.meta?.entry;
+        const kind = document.createElement('span');
+        kind.className = `launch-kind launch-kind-${e?.kind === 'lua' ? 'lua' : 'pex'}`;
+        kind.textContent = e?.kind === 'lua' ? 'Lua' : 'PEX';
+        return kind;
+      },
+      renderExtras: (item, group) => {
+        const e = item.meta?.entry;
+        if (!e) return null;
+        const inline = [];
+        const btns = [];
+        const below = [];
+        if (this._installed !== null && e.installed === false) {
+          const miss = document.createElement('span');
+          miss.className = 'launch-missing';
+          miss.textContent = '(not installed)';
+          inline.push(miss);
+
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'pane-btn launch-mv launch-rm';
+          rmBtn.dataset.do = 'remove';
+          rmBtn.textContent = '✕';
+          rmBtn.setAttribute('aria-label', `Remove ${e.name}`);
+          rmBtn.title = 'Remove uninstalled entry';
+          btns.push(rmBtn);
+        }
+        if (group.active) {
+          const started = this._paintStartedMap.get(item.id);
+          if (started === true || started === false) {
+            const pill = document.createElement('span');
+            pill.className = `launch-pill ${started ? 'is-started' : 'is-waiting'}`;
+            pill.textContent = started ? 'started' : 'waiting';
+            inline.push(pill);
+          }
+        }
+        if (supportsStopOnLoss(group.id)) {
+          const lbl = document.createElement('label');
+          lbl.className = 'launch-drop-opt';
+          lbl.title = STOP_ON_LOSS_TITLE;
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.className = 'launch-stop-loss';
+          chk.checked = e.stop_on_loss === true;
+          const txt = document.createElement('span');
+          txt.textContent = 'Unload on drop';
+          lbl.append(chk, txt);
+          below.push(lbl);
+        }
+        return { inline, btns, below };
+      },
+    });
+
     this._bindInteractions();
     this._bindGatesCfg();
     this._paintGatesCfg();
     this._paint();
+  }
+
+  dispose() {
+    super.dispose?.();
+    this._bg?.destroy?.();
   }
 
   onConnect() {
@@ -717,7 +834,6 @@ export class StartupSection extends PolledSection {
     this._installed = null;
     this._entries = [];
     this._gatesCfg = defaultGatesCfg();
-    this._dragging = null;
     this._pendingPaint = false;
     this._lastSig = '';
     this._loadGen += 1;
@@ -841,16 +957,16 @@ export class StartupSection extends PolledSection {
     return parts.join('|');
   }
 
-  _schedulePaint(focusTarget = null) {
+  _schedulePaint(focusOpts = null) {
     this._updateDirtyUI();
-    if (this._dragging) {
+    if (this._bg?.isDragging || this._bg?.grabbedId) {
       this._pendingPaint = true;
       return;
     }
-    this._paint(focusTarget);
+    this._paint(focusOpts);
   }
 
-  _paint(focusTarget = null) {
+  _paint(focusOpts = null) {
     this._pendingPaint = false;
     this._updateDirtyUI();
 
@@ -858,202 +974,38 @@ export class StartupSection extends PolledSection {
     const groups = groupByLayer(this._entries);
     const startedMap = this._startedMap();
     const sig = this._renderSignature(layers, groups, startedMap);
-    if (!focusTarget && sig === this._lastSig) return;
+    if (!focusOpts && sig === this._lastSig) return;
     this._lastSig = sig;
+    this._paintStartedMap = startedMap;
 
-    const frag = document.createDocumentFragment();
-    layers.forEach((layer, li) => {
-      const items = groups[layer.id];
-      const sec = document.createElement('section');
-      sec.className = 'launch-layer';
-      sec.dataset.layer = layer.id;
+    const bgGroups = layers.map((l) => ({
+      id: l.id,
+      title: l.title,
+      desc: l.desc,
+      active: l.active,
+      dataset: { layer: l.id },
+      listDataset: { layer: l.id },
+      emptyText: l.active
+        ? 'Drop modules or scripts here'
+        : (this._installed === null ? 'Discovering installed modules…' : 'All installed modules are set to autostart'),
+    }));
 
-      const head = document.createElement('div');
-      head.className = 'launch-layer-head';
-
-      const title = document.createElement('span');
-      title.className = 'launch-layer-title';
-      title.textContent = layer.title;
-
-      const count = document.createElement('span');
-      count.className = 'launch-layer-count';
-      count.textContent = String(items.length);
-
-      head.append(title, count);
-
-      const gate = layerGateState(this._status, layer.id);
-      if (gate) {
-        const rtt = layerGateRttMs(this._status, layer.id);
-        const pill = document.createElement('span');
-        pill.className = `launch-gate is-${gate}`;
-        pill.textContent = formatGatePillText(gate, rtt);
-        if (GATE_TITLES[gate]) {
-          pill.title = rtt !== null ? `${GATE_TITLES[gate]} (last ICMP RTT: ${rtt} ms)` : GATE_TITLES[gate];
-        }
-        head.append(pill);
-      }
-
-      const desc = document.createElement('div');
-      desc.className = 'launch-layer-desc';
-      desc.textContent = layer.desc;
-
-      const list = document.createElement('ol');
-      list.className = 'launch-list';
-      list.dataset.layer = layer.id;
-      list.setAttribute('aria-label', layer.title);
-
-      if (!items.length) {
-        const empty = document.createElement('li');
-        empty.className = 'launch-empty';
-        empty.textContent = layer.active
-          ? 'Drop modules or scripts here'
-          : (this._installed === null ? 'Discovering installed modules…' : 'All installed modules are set to autostart');
-        list.append(empty);
-      } else {
-        const showStopOnLoss = supportsStopOnLoss(layer.id);
-        items.forEach((e, idx) => {
-          const key = entryKey(e);
-          const liEl = document.createElement('li');
-          liEl.className = 'launch-card';
-          liEl.draggable = true;
-          liEl.dataset.key = key;
-          liEl.dataset.kind = e.kind;
-          liEl.dataset.name = e.name;
-          liEl.dataset.layer = layer.id;
-
-          const mainRow = document.createElement('div');
-          mainRow.className = 'launch-card-main';
-
-          const handle = document.createElement('span');
-          handle.className = 'launch-handle';
-          handle.setAttribute('aria-hidden', 'true');
-          handle.textContent = '⋮⋮';
-
-          const kind = document.createElement('span');
-          kind.className = `launch-kind launch-kind-${e.kind === 'lua' ? 'lua' : 'pex'}`;
-          kind.textContent = e.kind === 'lua' ? 'Lua' : 'PEX';
-
-          const name = document.createElement('span');
-          name.className = 'launch-name';
-          name.textContent = e.name;
-          name.title = e.name;
-
-          mainRow.append(handle, kind, name);
-
-          if (this._installed !== null && e.installed === false) {
-            const miss = document.createElement('span');
-            miss.className = 'launch-missing';
-            miss.textContent = '(not installed)';
-            mainRow.append(miss);
-          }
-
-          if (layer.active) {
-            const started = startedMap.get(key);
-            if (started === true || started === false) {
-              const pill = document.createElement('span');
-              pill.className = `launch-pill ${started ? 'is-started' : 'is-waiting'}`;
-              pill.textContent = started ? 'started' : 'waiting';
-              mainRow.append(pill);
-            }
-          }
-
-          const btns = document.createElement('span');
-          btns.className = 'launch-btns';
-
-          const upDisabled = li === 0 && idx === 0;
-          const upBtn = document.createElement('button');
-          upBtn.type = 'button';
-          upBtn.className = 'pane-btn launch-mv';
-          upBtn.dataset.do = 'up';
-          upBtn.disabled = upDisabled;
-          upBtn.textContent = '▲';
-          upBtn.setAttribute('aria-label', `Move ${e.name} up`);
-          upBtn.title = idx === 0 && li > 0 ? `Move to ${layers[li - 1].title}` : 'Move up';
-
-          const downDisabled = li === layers.length - 1 && idx === items.length - 1;
-          const downBtn = document.createElement('button');
-          downBtn.type = 'button';
-          downBtn.className = 'pane-btn launch-mv';
-          downBtn.dataset.do = 'down';
-          downBtn.disabled = downDisabled;
-          downBtn.textContent = '▼';
-          downBtn.setAttribute('aria-label', `Move ${e.name} down`);
-          downBtn.title = idx === items.length - 1 && li < layers.length - 1
-            ? `Move to ${layers[li + 1].title}`
-            : 'Move down';
-
-          btns.append(upBtn, downBtn);
-
-          if (this._installed !== null && e.installed === false) {
-            const rmBtn = document.createElement('button');
-            rmBtn.type = 'button';
-            rmBtn.className = 'pane-btn launch-mv launch-rm';
-            rmBtn.dataset.do = 'remove';
-            rmBtn.textContent = '✕';
-            rmBtn.setAttribute('aria-label', `Remove ${e.name}`);
-            rmBtn.title = 'Remove uninstalled entry';
-            btns.append(rmBtn);
-          }
-
-          mainRow.append(btns);
-          liEl.append(mainRow);
-
-          if (showStopOnLoss) {
-            const optsRow = document.createElement('div');
-            optsRow.className = 'launch-card-opts';
-            const lbl = document.createElement('label');
-            lbl.className = 'launch-drop-opt';
-            lbl.title = STOP_ON_LOSS_TITLE;
-            const chk = document.createElement('input');
-            chk.type = 'checkbox';
-            chk.className = 'launch-stop-loss';
-            chk.checked = e.stop_on_loss === true;
-            const txt = document.createElement('span');
-            txt.textContent = 'Unload on drop';
-            lbl.append(chk, txt);
-            optsRow.append(lbl);
-            liEl.append(optsRow);
-          }
-
-          list.append(liEl);
+    const bgItems = [];
+    for (const l of layers) {
+      for (const e of groups[l.id]) {
+        const key = entryKey(e);
+        bgItems.push({
+          id: key,
+          group: l.id,
+          label: e.name,
+          title: e.name,
+          dataset: { key, kind: e.kind, name: e.name, layer: l.id },
+          meta: { entry: e },
         });
       }
-
-      sec.append(head, desc, list);
-      frag.append(sec);
-    });
-
-    this._layersEl.replaceChildren(frag);
-
-    if (focusTarget?.key) {
-      const card = [...this._layersEl.querySelectorAll('.launch-card')]
-        .find((c) => c.dataset.key === focusTarget.key);
-      if (card) {
-        const preferred = card.querySelector(`[data-do="${focusTarget.action}"]`);
-        const target = preferred && !preferred.disabled
-          ? preferred
-          : card.querySelector('button:not(:disabled)');
-        target?.focus();
-      }
     }
-  }
 
-  _clearDragMarks() {
-    for (const el of this._layersEl.querySelectorAll('.drag-over, .launch-drop-before, .launch-drop-after, .launch-drop-end')) {
-      el.classList.remove('drag-over', 'launch-drop-before', 'launch-drop-after', 'launch-drop-end');
-    }
-  }
-
-  _dropTarget(layerEl, clientY) {
-    const listEl = layerEl.querySelector('.launch-list');
-    const cards = [...listEl.querySelectorAll('.launch-card')]
-      .filter((c) => c.dataset.key !== this._dragging);
-    const before = cards.find((c) => {
-      const rect = c.getBoundingClientRect();
-      return clientY < rect.top + rect.height / 2;
-    });
-    const index = before ? cards.indexOf(before) : cards.length;
-    return { listEl, cards, before, index };
+    this._bg.setState({ groups: bgGroups, items: bgItems }, focusOpts || {});
   }
 
   _bindInteractions() {
@@ -1076,105 +1028,17 @@ export class StartupSection extends PolledSection {
       }
     });
 
-    // Accessible click buttons (▲ / ▼ / ✕)
+    // Remove button for uninstalled entries (▲ / ▼, drag-and-drop, Space grab/drop,
+    // and Ctrl+Arrow/hjkl are handled by BlockGroups).
     this._layersEl.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-do]');
+      const btn = e.target.closest('button[data-do="remove"]');
       if (!btn || btn.disabled) return;
       const card = btn.closest('.launch-card');
       if (!card) return;
-      const key = card.dataset.key;
-      const action = btn.dataset.do;
-      if (action === 'remove') {
-        this._entries = removeEntryByKey(this._entries, key);
-        this._dirty = true;
-        setNote(this._note, '');
-        this._paint();
-        return;
-      }
-      const dir = action === 'up' ? -1 : 1;
-      const res = nudgeEntry(this._entries, key, dir);
-      if (res.error) {
-        setNote(this._note, res.error, true);
-        return;
-      }
-      if (res.changed) {
-        this._entries = res.entries;
-        this._dirty = true;
-        setNote(this._note, '');
-        this._paint({ key, action });
-      }
-    });
-
-    // HTML5 Drag-and-Drop across and within layers
-    this._layersEl.addEventListener('dragstart', (e) => {
-      if (e.target.closest?.('button, input, label, select')) {
-        e.preventDefault();
-        return;
-      }
-      const card = e.target.closest?.('.launch-card');
-      if (!card) return;
-      this._dragging = card.dataset.key;
-      card.classList.add('dragging');
-      if (e.dataTransfer) {
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', this._dragging);
-      }
-    });
-
-    this._layersEl.addEventListener('dragover', (e) => {
-      if (!this._dragging) return;
-      const layerEl = e.target.closest?.('.launch-layer');
-      if (!layerEl) return;
-      e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-      this._clearDragMarks();
-      layerEl.classList.add('drag-over');
-      const { listEl, cards, before } = this._dropTarget(layerEl, e.clientY);
-      if (before) before.classList.add('launch-drop-before');
-      else if (cards.length) cards[cards.length - 1].classList.add('launch-drop-after');
-      else listEl.classList.add('launch-drop-end');
-    });
-
-    this._layersEl.addEventListener('dragleave', (e) => {
-      if (!this._dragging) return;
-      if (!this._layersEl.contains(e.relatedTarget)) {
-        this._clearDragMarks();
-      }
-    });
-
-    this._layersEl.addEventListener('drop', (e) => {
-      if (!this._dragging) return;
-      const layerEl = e.target.closest?.('.launch-layer');
-      if (!layerEl) return;
-      e.preventDefault();
-      const key = this._dragging;
-      const targetLayer = layerEl.dataset.layer;
-      const { index } = this._dropTarget(layerEl, e.clientY);
-      this._dragging = null;
-      this._clearDragMarks();
-      for (const n of this._layersEl.querySelectorAll('.dragging')) n.classList.remove('dragging');
-
-      const res = moveEntryToLayer(this._entries, key, targetLayer, index);
-      if (res.error) {
-        setNote(this._note, res.error, true);
-        if (this._pendingPaint) this._paint();
-        return;
-      }
-      if (res.changed) {
-        this._entries = res.entries;
-        this._dirty = true;
-        setNote(this._note, '');
-        this._paint();
-      } else if (this._pendingPaint) {
-        this._paint();
-      }
-    });
-
-    this._layersEl.addEventListener('dragend', () => {
-      this._dragging = null;
-      this._clearDragMarks();
-      for (const n of this._layersEl.querySelectorAll('.dragging')) n.classList.remove('dragging');
-      if (this._pendingPaint) this._paint();
+      this._entries = removeEntryByKey(this._entries, card.dataset.key);
+      this._dirty = true;
+      setNote(this._note, '');
+      this._paint();
     });
   }
 

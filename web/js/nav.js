@@ -413,6 +413,10 @@ export class Nav {
     const inScope = active && active !== document.body && roots.some((r) => r.contains(active));
     const origin = inScope && active !== scope ? active : null;
 
+    // Custom interactive widgets in edit/grab mode (e.g. a Space-grabbed
+    // BlockGroups card) own plain navigation keys until they clear data-nav-editing.
+    if (origin && isFieldEditing(origin)) return false;
+
     // A list: Space/Enter enter it; once entered it takes the keys.
     // Only when focus is ON the list: a control inside it (a GATT
     // characteristic's panel) is an ordinary control -- Space presses it.

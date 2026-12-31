@@ -5,6 +5,7 @@
 
 import { MenuBar } from './menubar.js';
 import { Grid } from './grid.js';
+import { BlockGroups, createBlockGroups } from './blockgroups.js';
 import { askConfirm } from './confirm.js';
 import { Dialog } from '../modals/dialog.js';
 
@@ -157,12 +158,14 @@ export function createUiKit(app) {
   return {
     MenuBar,
     Grid,
+    BlockGroups,
     Dialog,
     AdaptivePanel,
     isNarrowMobile,
     icon: iconHtml,
     createMenuBar: (opts) => new MenuBar(app, { icon: iconHtml, ...opts }),
     createGrid: (table, opts) => new Grid(table, opts),
+    createBlockGroups: (opts) => createBlockGroups(opts),
     createDialog: (opts) => {
       const d = new Dialog(opts);
       return app?.registerDialog ? app.registerDialog(d) : d;

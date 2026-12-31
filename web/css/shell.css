@@ -769,7 +769,7 @@ kbd {
 
 .dropdown {
   position: fixed;
-  z-index: 300;
+  z-index: 2000;
   display: flex;
   flex-direction: column;
   max-height: min(65vh, 520px);
@@ -1004,6 +1004,7 @@ kbd {
 /* Unlike Settings this one blocks the page: it is read, not worked alongside. */
 #help-modal {
   pointer-events: auto;
+  z-index: 1900;
 }
 
 #help-modal .modal {
@@ -1094,7 +1095,7 @@ kbd {
 .modal-overlay {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: 1000;
   background: rgba(0, 0, 0, 0.5);
   display: flex;
   align-items: center;
@@ -1153,6 +1154,60 @@ kbd {
 }
 .settings-device-note { margin: 8px 2px 0; }
 .sys-lua[hidden] { display: none; }
+
+/* Standardized modal header control slot (selector + optional '+' button,
+   matching #settings-device right before .modal-close). */
+.dlg-header-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  font-weight: 400;
+}
+.dlg-header-ctrl[hidden] { display: none; }
+.dlg-header-ctrl select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 240px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: 12px;
+}
+.dlg-header-ctrl .pane-btn,
+.dlg-header-ctrl button {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #1c1f24;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+.dlg-header-ctrl .pane-btn:hover:not(:disabled),
+.dlg-header-ctrl button:hover:not(:disabled) {
+  border-color: var(--green);
+  color: var(--green);
+}
+@media (pointer: coarse) {
+  .dlg-header-ctrl select { min-height: 30px; }
+  .dlg-header-ctrl .pane-btn,
+  .dlg-header-ctrl button { min-width: 32px; min-height: 30px; }
+}
 
 .modal-close {
   background: none;
@@ -1601,6 +1656,47 @@ input.switch:focus-visible {
   border-color: var(--border);
 }
 
+/* Standardized prominent primary action button (Export, Save, Apply, Create). */
+.btn-primary,
+.pane-btn.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border: 1px solid var(--green);
+  border-radius: 4px;
+  background: var(--green);
+  color: #0b140e;
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background-color 0.12s, border-color 0.12s;
+}
+.btn-primary:hover:not(:disabled),
+.pane-btn.btn-primary:hover:not(:disabled) {
+  background: #62db8e;
+  border-color: #62db8e;
+  color: #08110b;
+}
+.btn-primary:active:not(:disabled),
+.pane-btn.btn-primary:active:not(:disabled) {
+  background: #3ec170;
+  border-color: #3ec170;
+  color: #08110b;
+}
+.btn-primary:focus-visible,
+.pane-btn.btn-primary:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+.btn-primary:disabled,
+.pane-btn.btn-primary:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 /* Scoped to the gear: .pane-btn is shared with the text buttons on the same
    bar ("Reset Wh", "Live"), which must keep their own line box. A touch
    smaller than the toolbar's 16px, to sit with the pane bar's text. */
@@ -1633,9 +1729,10 @@ input.switch:focus-visible {
    places. */
 .pane-popover {
   position: fixed;
-  /* Below .dropdown (300): the theme picker inside this panel opens the
-     keyboard dropdown, which has to render over the panel holding it. */
-  z-index: 250;
+  /* Below .dropdown (2000) and above stacked modals (1000+): the theme picker
+     inside this panel opens the keyboard dropdown, which has to render over
+     the panel holding it. */
+  z-index: 1950;
   max-width: min(22rem, calc(100vw - 12px));
   /* dvh so a collapsing mobile URL bar does not leave it taller than the
      visible viewport; vh first as the fallback. */
@@ -1716,7 +1813,7 @@ input.switch:focus-visible {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.5);
-  z-index: 245;
+  z-index: 1945;
   touch-action: none;
 }
 
@@ -1725,7 +1822,7 @@ input.switch:focus-visible {
 }
 
 .dropdown-backdrop {
-  z-index: 295;
+  z-index: 1995;
 }
 
 .sheet-chrome[hidden] {

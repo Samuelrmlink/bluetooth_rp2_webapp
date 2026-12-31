@@ -1,18 +1,13 @@
-// Logging Dialog (`LogDialog`) — 3-section modal matching km003c_rp2_webapp:
-//   1. Device logging: SD status, auto-log toggle, max_mb & min_free_pct, sessions table + delete
-//   2. This browser: RAM & Disk (IDB) cache budgets, live usage readout, Clear browser cache
-//   3. Export: session / visible range selector, channel checkboxes, streaming 64 KiB ADC CSV + PD CSV
+// Manage Logs Modal (`LogDialog`) — 3 Settings-style collapsible <details class="sect"> sections:
+//   1. Automatic Logging: SD status, Record/Pause/Stop controls, auto-log config + primary Apply
+//   2. Stored Sessions: compact narrow-phone-safe table (pulsating rec dot, SD/QFP SVG icon,
+//      session ID, hh:mm:ss length, size, Open / Export / red Delete SVG icon buttons)
+//   3. Cache Management: browser RAM & IndexedDB budgets, live usage readout, Clear browser cache
 
 import { Dialog, askConfirm, toast } from '../host-deps.js';
 import { WIN_IDS } from '../state.js';
-import { CH_ENERGY, chunkFromBatch } from '../log/planner.js';
-import { runExport, downloadBlob } from '../log/export.js';
 import * as idb from '../log/idb.js';
-import { defaultChannels, decodeSampleBatch, decodePdEvent } from '../protocol.js';
-import { pdColumns } from '../events-columns.js';
-import { formatExport } from '../pd-export.js';
-import { decodePd, sopName } from '../pd-decode.js';
-import { pdKindStr, pdEventLabel } from '../events.js';
+import { ExportCsvDialog } from './export-csv-dialog.js';
 
 let dlgSeq = 0;
 
@@ -36,90 +31,111 @@ export function fmtDuration(us) {
   return h ? `${h}h${String(m).padStart(2, '0')}m` : m ? `${m}m${String(ss).padStart(2, '0')}s` : `${ss}s`;
 }
 
+export function fmtHMSDuration(us) {
+  const n = Number(us);
+  if (!Number.isFinite(n) || n <= 0) return '--:--:--';
+  const totalSec = Math.max(0, Math.round(n / 1e6));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
 const CH_LABELS = ['VBUS', 'IBUS', 'D+', 'D−', 'CC1', 'CC2'];
+
+// Generic SD card SVG (notched corner rectangle + contact pins)
+const SVG_SD_CARD = `<svg class="um-store-ico um-store-sd" data-storage="sd" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" aria-label="SD card" role="img"><title>SD card</title><path d="M5 1.5h6.5a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V4.5L5 1.5z"/><line x1="6.5" y1="3.5" x2="6.5" y2="6.2"/><line x1="8.5" y1="3.2" x2="8.5" y2="6.2"/><line x1="10.5" y1="3.2" x2="10.5" y2="6.2"/></svg>`;
+
+// Generic SPI flash QFP IC chip SVG (square body with leads on all 4 sides)
+const SVG_QFP_CHIP = `<svg class="um-store-ico um-store-flash" data-storage="flash" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-label="Internal flash" role="img"><title>Internal flash</title><rect x="4" y="4" width="8" height="8" rx="1"/><line x1="6" y1="1.5" x2="6" y2="4"/><line x1="8" y1="1.5" x2="8" y2="4"/><line x1="10" y1="1.5" x2="10" y2="4"/><line x1="6" y1="12" x2="6" y2="14.5"/><line x1="8" y1="12" x2="8" y2="14.5"/><line x1="10" y1="12" x2="10" y2="14.5"/><line x1="1.5" y1="6" x2="4" y2="6"/><line x1="1.5" y1="8" x2="4" y2="8"/><line x1="1.5" y1="10" x2="4" y2="10"/><line x1="12" y1="6" x2="14.5" y2="6"/><line x1="12" y1="8" x2="14.5" y2="8"/><line x1="12" y1="10" x2="14.5" y2="10"/></svg>`;
+
+// Action button icons (Open in Graph, Export, Delete)
+const SVG_OPEN = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12.5V3.5"/><path d="M2 12.5h12"/><path d="M4.2 10.2l2.6-3.2 2.4 1.8 4-4.8"/></svg>`;
+const SVG_EXPORT = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5"/><path d="M5 7.2L8 10.2l3-3"/><path d="M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5"/></svg>`;
+const SVG_TRASH = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h11"/><path d="M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4"/><path d="M4 4.2l.7 9a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.7-9"/><line x1="6.7" y1="6.8" x2="6.7" y2="11.5"/><line x1="9.3" y1="6.8" x2="9.3" y2="11.5"/></svg>`;
 
 export class LogDialog {
   constructor(store) {
     this.store = store;
     this.app = store.app;
     this.source = null;
-    this._export = null;
     this._uid = ++dlgSeq;
+    this._fallbackExportDlg = null;
 
     const body = document.createElement('div');
     body.className = 'pd-dlg um-log-body';
     const cliCh = CH_LABELS.map((n, c) =>
       `<label class="pd-check um-log-inline"><input type="checkbox" data-cli-ch="${c}"> <span>${n}</span></label>`).join('');
-    const expCh = CH_LABELS.map((n, c) =>
-      `<label class="pd-check um-log-inline"><input type="checkbox" data-exp-ch="${c}" checked> <span>${n}</span></label>`).join('');
 
     body.innerHTML = `
-      <div class="pd-dlg-group">Device logging</div>
-      <div class="um-log-status dim" data-el="dev-status">Checking SD card…</div>
-      <div class="um-log-dev-form">
-        <div class="pd-dlg-actions">
-          <button type="button" class="pane-btn" data-el="rec-start">● Record</button>
-          <button type="button" class="pane-btn" data-el="rec-pause">Pause</button>
-          <button type="button" class="pane-btn" data-el="rec-stop">Stop</button>
-          <span class="dim" data-el="rec-msg"></span>
+      <details class="sect" data-sect="auto">
+        <summary>Automatic Logging</summary>
+        <div class="sect-body">
+          <div class="um-log-status dim" data-el="dev-status">Checking SD card…</div>
+          <div class="um-log-dev-form">
+            <div class="pd-dlg-actions">
+              <button type="button" class="pane-btn" data-el="rec-start">● Record</button>
+              <button type="button" class="pane-btn" data-el="rec-pause">Pause</button>
+              <button type="button" class="pane-btn" data-el="rec-stop">Stop</button>
+              <span class="dim" data-el="rec-msg"></span>
+            </div>
+            <label class="pd-check"><input type="checkbox" data-el="dev-enabled"> <span>Auto-log every session to SD card</span></label>
+            <div class="um-row">
+              <label class="pd-field-row"><span>Auto-start rate</span>
+                <select data-el="dev-default-sps">
+                  <option value="2">2 SPS</option>
+                  <option value="10" selected>10 SPS</option>
+                  <option value="50">50 SPS</option>
+                  <option value="1000">1000 SPS</option>
+                </select>
+              </label>
+              <label class="pd-field-row"><span>Max size</span><input type="number" data-el="dev-maxmb" min="1" max="32768" step="1" class="um-log-num"> <span class="dim">MB</span></label>
+              <label class="pd-field-row" title="When free space falls below this, oldest finished sessions are deleted"><span>Keep free</span><input type="number" data-el="dev-minfree" min="1" max="50" step="1" class="um-log-num"> <span class="dim">%</span></label>
+            </div>
+            <div class="pd-dlg-actions">
+              <button type="button" class="pane-btn btn-primary" data-el="dev-apply">Apply</button>
+              <span class="dim" data-el="dev-msg"></span>
+            </div>
+          </div>
         </div>
-        <label class="pd-check"><input type="checkbox" data-el="dev-enabled"> <span>Auto-log every session to SD card</span></label>
-        <div class="um-row">
-          <label class="pd-field-row"><span>Auto-start rate</span>
-            <select data-el="dev-default-sps">
-              <option value="2">2 SPS</option>
-              <option value="10" selected>10 SPS</option>
-              <option value="50">50 SPS</option>
-              <option value="1000">1000 SPS</option>
-            </select>
-          </label>
-          <label class="pd-field-row"><span>Max size</span><input type="number" data-el="dev-maxmb" min="1" max="32768" step="1" class="um-log-num"> <span class="dim">MB</span></label>
-          <label class="pd-field-row" title="When free space falls below this, oldest finished sessions are deleted"><span>Keep free</span><input type="number" data-el="dev-minfree" min="1" max="50" step="1" class="um-log-num"> <span class="dim">%</span></label>
-        </div>
-        <div class="pd-dlg-actions">
-          <button type="button" class="pane-btn" data-el="dev-apply">Apply</button>
-          <span class="dim" data-el="dev-msg"></span>
-        </div>
-        <div class="um-log-sub">Sessions on board <button type="button" class="pane-btn um-log-small" data-el="sess-refresh">Refresh</button></div>
-        <div class="um-log-sessions" data-el="sessions"></div>
-      </div>
+      </details>
 
-      <div class="pd-dlg-group">This browser</div>
-      <div class="um-log-sub">Cached history channels</div>
-      <div class="um-log-row">${cliCh}</div>
-      <label class="pd-check"><input type="checkbox" data-el="cli-pd"> <span>USB PD events</span></label>
-      <label class="pd-check"><input type="checkbox" data-el="cli-disk"> <span>Save to browser disk (IndexedDB) — evicted ring &amp; history chunks are kept</span></label>
-      <div class="um-row">
-        <label class="pd-field-row"><span>RAM budget</span><input type="number" data-el="cli-ram" min="8" max="4096" step="8" class="um-log-num"> <span class="dim">MB</span></label>
-        <label class="pd-field-row"><span>Disk budget</span><input type="number" data-el="cli-diskmb" min="16" max="65536" step="16" class="um-log-num"> <span class="dim">MB</span></label>
-      </div>
-      <div class="dim um-log-usage" data-el="cli-usage"></div>
-      <div class="pd-dlg-actions">
-        <button type="button" class="pane-btn" data-el="cli-clear">Clear browser cache</button>
-      </div>
+      <details class="sect" data-sect="sessions" open>
+        <summary>Stored Sessions</summary>
+        <div class="sect-body">
+          <div class="um-sess-head">
+            <span class="dim" data-el="sess-summary">0 sessions</span>
+            <button type="button" class="pane-btn um-log-small" data-el="sess-refresh">Refresh</button>
+          </div>
+          <div class="um-log-sessions" data-el="sessions"></div>
+        </div>
+      </details>
 
-      <div class="pd-dlg-group">Export</div>
-      <label class="pd-field-row"><span>Session</span><select data-el="exp-session"></select></label>
-      <div class="um-row">
-        <label class="pd-check um-log-inline"><input type="radio" name="um-exp-range-${this._uid}" value="session" checked> <span>Whole session</span></label>
-        <label class="pd-check um-log-inline"><input type="radio" name="um-exp-range-${this._uid}" value="view"> <span>What the graph shows</span></label>
-      </div>
-      <div class="um-log-row">${expCh}<label class="pd-check um-log-inline"><input type="checkbox" data-exp-ch="energy" checked> <span>Energy</span></label></div>
-      <label class="pd-check"><input type="checkbox" data-el="exp-pd" checked> <span>USB PD events (separate CSV file)</span></label>
-      <div class="pd-dlg-actions">
-        <button type="button" class="pane-btn" data-el="exp-go">Export CSV</button>
-        <button type="button" class="pane-btn" data-el="exp-cancel" hidden>Cancel</button>
-        <span class="dim" data-el="exp-msg"></span>
-      </div>`;
+      <details class="sect" data-sect="cache">
+        <summary>Cache Management</summary>
+        <div class="sect-body">
+          <div class="um-log-sub">Cached history channels</div>
+          <div class="um-log-row">${cliCh}</div>
+          <label class="pd-check"><input type="checkbox" data-el="cli-pd"> <span>USB PD events</span></label>
+          <label class="pd-check"><input type="checkbox" data-el="cli-disk"> <span>Save to browser disk (IndexedDB) — evicted ring &amp; history chunks are kept</span></label>
+          <div class="um-row">
+            <label class="pd-field-row"><span>RAM budget</span><input type="number" data-el="cli-ram" min="8" max="4096" step="8" class="um-log-num"> <span class="dim">MB</span></label>
+            <label class="pd-field-row"><span>Disk budget</span><input type="number" data-el="cli-diskmb" min="16" max="65536" step="16" class="um-log-num"> <span class="dim">MB</span></label>
+          </div>
+          <div class="dim um-log-usage" data-el="cli-usage"></div>
+          <div class="pd-dlg-actions">
+            <button type="button" class="pane-btn" data-el="cli-clear">Clear browser cache</button>
+          </div>
+        </div>
+      </details>`;
 
     this._body = body;
     this._q = (name) => body.querySelector(`[data-el="${name}"]`);
 
-    this._dlg = store.trackDialog(
-      this.app.registerDialog
-        ? this.app.registerDialog(new Dialog({ id: `um-log-dialog-${this._uid}`, title: 'Logging & Export', body }))
-        : new Dialog({ id: `um-log-dialog-${this._uid}`, title: 'Logging & Export', body }),
-    );
+    const rawDlg = new Dialog({ id: `um-log-dialog-${this._uid}`, title: 'Manage Logs', body });
+    this._dlg = store.trackDialog
+      ? store.trackDialog(this.app?.registerDialog ? this.app.registerDialog(rawDlg) : rawDlg)
+      : rawDlg;
     this._dlg._panel?.classList?.add('um-log-modal');
 
     this._wire();
@@ -128,11 +144,12 @@ export class LogDialog {
       if (reason === 'list' || reason === 'logs' || reason === 'logcfg' || reason === 'meters') {
         this._paintDevice();
         this._paintSessions();
-        this._paintExportSessions();
         this._paintUsage();
       }
     });
   }
+
+  get isOpen() { return !!this._dlg?.isOpen; }
 
   _wire() {
     const doRec = async (action) => {
@@ -157,10 +174,6 @@ export class LogDialog {
     this._q('dev-apply').addEventListener('click', () => this._applyDevice());
     this._q('sess-refresh').addEventListener('click', () => this.store.refreshSdLogs(true));
     this._q('cli-clear').addEventListener('click', () => this._clearCache());
-    this._q('exp-go').addEventListener('click', () => this._runExport());
-    this._q('exp-cancel').addEventListener('click', () => {
-      if (this._export) this._export.signal.cancelled = true;
-    });
 
     for (const el of this._body.querySelectorAll('[data-cli-ch], [data-el="cli-pd"], [data-el="cli-disk"], [data-el="cli-ram"], [data-el="cli-diskmb"]')) {
       el.addEventListener('change', () => this._applyClient());
@@ -184,12 +197,42 @@ export class LogDialog {
         }
         return;
       }
-      const del = e.target.closest?.('[data-del]');
-      if (del) {
-        const idx = Number(del.dataset.del);
+
+      const expBtn = e.target.closest?.('[data-export]');
+      if (expBtn) {
+        const idx = Number(expBtn.dataset.export);
         const s = this.store.sdLogs.sessions[idx];
         if (!s) return;
-        const ok = await askConfirm(this.app, {
+        const cur = this.store.getSource?.();
+        const sdId = `sd:${s.serial || ''}/${s.session_id}`;
+        const isOpenedSd = !!(cur && cur.id === sdId);
+        const isActiveMeter = !!(
+          s.active
+          && cur?.kind === 'meter'
+          && cur.desc?.serial === s.serial
+          && cur.logSessionId === s.session_id
+        );
+        const isCurrentGraph = isOpenedSd || isActiveMeter;
+        const target = isCurrentGraph ? cur : { kind: 'sd-entry', sdRow: s };
+        if (typeof this.store.openExportDialog === 'function') {
+          this.store.openExportDialog(target, { isCurrentGraph });
+        } else {
+          if (!this._fallbackExportDlg) this._fallbackExportDlg = new ExportCsvDialog(this.store);
+          this._fallbackExportDlg.open(target, { isCurrentGraph });
+        }
+        return;
+      }
+
+      const del = e.target.closest?.('[data-del]');
+      if (del) {
+        if (del.disabled) return;
+        const idx = Number(del.dataset.del);
+        const s = this.store.sdLogs.sessions[idx];
+        if (!s || s.active) return;
+        const confirmFn = this.app?.ui?.confirm
+          ? (opts) => this.app.ui.confirm(opts)
+          : (opts) => askConfirm(this.app, opts);
+        const ok = await confirmFn({
           title: 'Delete SD Session?',
           message: `Delete session "${s.session_id}" (${s.serial || 'meter'}) from the board?`,
           ok: 'Delete',
@@ -208,20 +251,26 @@ export class LogDialog {
 
   open(source = this.store.getSource(), opts = null) {
     this.source = source || this.store.getSource();
-    const titleEl = this._dlg._overlay?.querySelector?.('.dlg-title');
-    if (titleEl) {
-      const lbl = this.source?.desc?.serial
-        ? `${this.source.desc.model} ${this.source.desc.serial}`
-        : (this.source?.name || '');
-      titleEl.textContent = lbl ? `Logging · ${lbl}` : 'Logging & Export';
+    const lbl = this.source?.desc?.serial
+      ? `${this.source.desc.model} ${this.source.desc.serial}`
+      : (this.source?.name || '');
+    const title = lbl ? `Manage Logs · ${lbl}` : 'Manage Logs';
+    if (typeof this._dlg.setTitle === 'function') {
+      this._dlg.setTitle(title);
+    } else {
+      const titleEl = this._dlg._overlay?.querySelector?.('.dlg-title');
+      if (titleEl) titleEl.textContent = title;
     }
+
     this._paintDevice();
     this._paintClient();
     this._paintSessions();
-    this._paintExportSessions();
     this._paintUsage();
     this._dlg.open();
+
     if (opts?.focus === 'sessions') {
+      const sessSect = this._body.querySelector('details[data-sect="sessions"]');
+      if (sessSect) sessSect.open = true;
       const sessBox = this._q('sessions');
       sessBox?.scrollIntoView?.({ block: 'nearest' });
       const firstOpen = sessBox?.querySelector?.('[data-open]') || this._q('sess-refresh');
@@ -305,28 +354,55 @@ export class LogDialog {
 
   _paintSessions() {
     const el = this._q('sessions');
+    const sumEl = this._q('sess-summary');
     const rows = this.store.sdLogs?.sessions || [];
     const scanning = !!this.store.sdLogs?.scanning;
+    if (sumEl) {
+      const countText = `${rows.length} session${rows.length === 1 ? '' : 's'}`;
+      sumEl.textContent = scanning ? `${countText} · scanning…` : countText;
+    }
     if (!rows.length) {
-      el.innerHTML = `<div class="dim">${scanning ? 'Scanning SD card…' : 'No recorded sessions found on board.'}</div>`;
+      el.innerHTML = `<div class="dim um-sess-empty">${scanning ? 'Scanning SD card…' : 'No recorded sessions found on board.'}</div>`;
       return;
     }
-    const header = scanning ? '<div class="dim">Scanning SD card for more sessions…</div>' : '';
-    el.innerHTML = header + rows.map((r, idx) => {
-      const durUs = r.dur_us || (r.t_end_us > r.t_start_us ? (r.t_end_us - r.t_start_us) : 0);
-      const dur = durUs ? fmtDuration(durUs) : (r.samples ? `${r.samples} pts` : 'SD');
-      const size = fmtBytes(r.mlog_bytes ?? r.bytes ?? 0);
-      const state = r.active ? '<b>recording</b>' : esc(r.source || 'sd');
-      const openBtn = `<button type="button" class="pane-btn um-log-small" data-open="${idx}">Open</button>`;
-      const del = r.active ? '' : `<button type="button" class="pane-btn um-log-small" data-del="${idx}">Delete</button>`;
-      return `<div class="um-log-sess-row">`
-        + `<span class="um-mono">${esc(r.session_id)}</span>`
-        + `<span class="dim">${esc(r.model || r.serial || '')}</span>`
-        + `<span>${esc(dur)}</span>`
-        + `<span>${esc(size)}</span>`
-        + `<span class="dim">${state}</span>`
-        + `<span class="um-log-sess-acts">${openBtn}${del}</span></div>`;
+
+    const bodyRows = rows.map((r, idx) => {
+      const durUs = Number(r.dur_us) > 0
+        ? Number(r.dur_us)
+        : (Number(r.t_end_us) > Number(r.t_start_us) ? (Number(r.t_end_us) - Number(r.t_start_us)) : 0);
+      const durText = fmtHMSDuration(durUs);
+      const sizeText = fmtBytes(r.mlog_bytes ?? r.bytes ?? 0);
+      const isSd = !r.source || r.source === 'sd';
+      const storageSvg = isSd ? SVG_SD_CARD : SVG_QFP_CHIP;
+      const recCell = r.active
+        ? '<span class="um-rec-dot" title="Recording" aria-label="Recording"></span>'
+        : '';
+      const metaTip = [r.session_id, r.model, r.serial].filter(Boolean).join(' · ');
+      const delDis = r.active ? ' disabled' : '';
+
+      return `<tr class="um-sess-row${r.active ? ' is-active' : ''}" data-sess-idx="${idx}">`
+        + `<td class="um-sess-rec">${recCell}</td>`
+        + `<td class="um-sess-id" title="${esc(metaTip)}"><span class="um-sess-id-wrap">${storageSvg}<span class="um-sess-name um-mono">${esc(r.session_id)}</span></span></td>`
+        + `<td class="um-sess-dur um-mono">${esc(durText)}</td>`
+        + `<td class="um-sess-size um-mono">${esc(sizeText)}</td>`
+        + `<td class="um-sess-act-cell"><span class="um-sess-acts">`
+          + `<button type="button" class="pane-btn um-sess-act um-sess-open" data-open="${idx}" title="Open in Graph" aria-label="Open session in Graph">${SVG_OPEN}</button>`
+          + `<button type="button" class="pane-btn um-sess-act um-sess-exp" data-export="${idx}" title="Export CSV…" aria-label="Export session">${SVG_EXPORT}</button>`
+          + `<button type="button" class="pane-btn um-sess-act um-sess-del" data-del="${idx}"${delDis} title="Delete session" aria-label="Delete session">${SVG_TRASH}</button>`
+        + `</span></td>`
+        + `</tr>`;
     }).join('');
+
+    el.innerHTML = `<table class="um-sess-table">`
+      + `<colgroup>`
+        + `<col class="um-sess-col-rec">`
+        + `<col class="um-sess-col-id">`
+        + `<col class="um-sess-col-dur">`
+        + `<col class="um-sess-col-size">`
+        + `<col class="um-sess-col-act">`
+      + `</colgroup>`
+      + `<tbody>${bodyRows}</tbody>`
+      + `</table>`;
   }
 
   _paintClient() {
@@ -340,7 +416,9 @@ export class LogDialog {
     this._q('cli-diskmb').value = String(cfg.diskMb);
     if (!idb.idbAvailable()) {
       this._q('cli-disk').disabled = true;
-      this._q('cli-disk').parentElement.title = 'IndexedDB is unavailable in this browser context';
+      if (this._q('cli-disk').parentElement) {
+        this._q('cli-disk').parentElement.title = 'IndexedDB is unavailable in this browser context';
+      }
     }
   }
 
@@ -384,224 +462,9 @@ export class LogDialog {
     this._paintUsage();
   }
 
-  _paintExportSessions() {
-    const sel = this._q('exp-session');
-    const opts = [];
-    if (this.source) {
-      const lbl = this.source.kind === 'meter'
-        ? `Live · ${this.source.desc.model} ${this.source.desc.serial || `#${this.source.devId}`} (${this.source.ring.n} pts)`
-        : `${this.source.name} (${this.source.ring.n} pts)`;
-      opts.push(`<option value="__current__" selected>${esc(lbl)}</option>`);
-    }
-    const sdRows = this.store.sdLogs?.sessions || [];
-    sdRows.forEach((r, idx) => {
-      opts.push(`<option value="sd:${idx}">SD · ${esc(r.session_id)} · ${esc(r.model || r.serial || '')} (${r.samples || 0} pts)</option>`);
-    });
-    sel.innerHTML = opts.join('') || '<option value="">(no session)</option>';
-    this._q('exp-go').disabled = opts.length === 0;
-  }
-
-  async _runExport() {
-    if (this._export) return;
-    const val = this._q('exp-session').value;
-    if (!val) return;
-    const msg = this._q('exp-msg');
-    const go = this._q('exp-go');
-    const cancel = this._q('exp-cancel');
-
-    let chMask = 0;
-    let includeEnergy = false;
-    for (const box of this._body.querySelectorAll('[data-exp-ch]')) {
-      if (!box.checked) continue;
-      if (box.dataset.expCh === 'energy') { chMask |= CH_ENERGY; includeEnergy = true; }
-      else chMask |= 1 << Number(box.dataset.expCh);
-    }
-    if (!(chMask & 0x3f)) {
-      msg.textContent = 'Pick at least one channel.';
-      return;
-    }
-
-    const wantView = this._body.querySelector(`input[name="um-exp-range-${this._uid}"]:checked`)?.value === 'view';
-    const wantPd = this._q('exp-pd').checked;
-
-    const signal = { cancelled: false };
-    this._export = { signal };
-    go.disabled = true;
-    cancel.hidden = false;
-    msg.textContent = 'Exporting…';
-
-    try {
-      let session = this.source;
-      let channels = session?.desc?.channels || defaultChannels({ cc: true, dpdm: true });
-      let current = true;
-      let from = 0;
-      let to = 0;
-      let t0Us = 0;
-      let baseName = 'usb-meter';
-      let fetchRange = null;
-      let fetchPd = null;
-
-      if (val.startsWith('sd:')) {
-        const sdRow = this.store.sdLogs.sessions[Number(val.slice(3))];
-        if (!sdRow) throw new Error('SD session not found');
-        current = false;
-        channels = defaultChannels({ cc: true, dpdm: true });
-        baseName = `${sdRow.serial || 'meter'}-${sdRow.session_id}`;
-        from = 0;
-        to = Number.MAX_SAFE_INTEGER;
-        t0Us = 0;
-
-        fetchRange = async (a, b, sig) => {
-          const all = [];
-          let cursor = 0;
-          for (let page = 0; page < 48; page++) {
-            if (sig?.cancelled) throw new Error('cancelled');
-            const res = await this.store._callLogQueryPage({
-              serial: sdRow.serial || '',
-              session_id: sdRow.session_id,
-              source: sdRow.source || 'sd',
-              t_start_us: a > 0 ? Math.floor(a) : 0,
-              t_end_us: b < Number.MAX_SAFE_INTEGER ? Math.ceil(b) : 0,
-              max_points: 200,
-              cursor,
-            });
-            const batch = decodeSampleBatch(res, channels);
-            if (batch.length) all.push(...batch);
-            if (!res || res.done || !res.cursor_next || res.cursor_next <= cursor) break;
-            cursor = Number(res.cursor_next);
-          }
-          if (!all.length) return null;
-          if (!t0Us) t0Us = all[0].tUs;
-          return chunkFromBatch(all, channels, { from: all[0].tUs, to: all[all.length - 1].tUs + 1, t0Us });
-        };
-
-        if (wantPd && sdRow.has_pd) {
-          fetchPd = async (a, b, sig) => {
-            const evs = [];
-            let cursor = 0;
-            for (let page = 0; page < 48; page++) {
-              if (sig?.cancelled) throw new Error('cancelled');
-              const pr = await this.store._callPdQueryPage({
-                serial: sdRow.serial || '',
-                session_id: sdRow.session_id,
-                source: sdRow.source || 'sd',
-                t_start_us: a > 0 ? Math.floor(a) : 0,
-                t_end_us: b < Number.MAX_SAFE_INTEGER ? Math.ceil(b) : 0,
-                max_events: 10,
-                cursor,
-              });
-              const dec = (Array.isArray(pr?.events) ? pr.events : []).map(decodePdEvent).filter(Boolean);
-              if (dec.length) evs.push(...dec);
-              if (!pr || pr.done || !pr.cursor_next || pr.cursor_next <= cursor) break;
-              cursor = Number(pr.cursor_next);
-            }
-            return evs;
-          };
-        }
-      } else {
-        if (!session) throw new Error('No active session');
-        baseName = (session.desc?.serial || session.name || 'meter').replace(/[^A-Za-z0-9_-]/g, '_');
-        t0Us = session.captureT0Us || (session.ring.n ? session.ring.timeAt(0) : 0);
-        const oldest = session.ring.n ? session.ring.timeAt(0) : t0Us;
-        const newest = session.ring.n ? session.ring.timeAt(session.ring.n - 1) : oldest;
-        from = t0Us || oldest;
-        to = Math.max(from, newest);
-        if (wantView && this.store.viewWindow.toUs > this.store.viewWindow.fromUs) {
-          from = Math.max(0, Math.floor(this.store.viewWindow.fromUs));
-          to = Math.ceil(this.store.viewWindow.toUs);
-        }
-        if (session.kind === 'meter' && this.store.isSessionLogged(session)) {
-          fetchRange = async (a, b, sig) => {
-            const all = [];
-            let cursor = 0;
-            for (let page = 0; page < 24; page++) {
-              if (sig?.cancelled) throw new Error('cancelled');
-              const res = await this.store._callLogQueryPage({
-                serial: session.desc.serial,
-                session_id: session.logSessionId || '',
-                t_start_us: Math.floor(a),
-                t_end_us: Math.ceil(b),
-                max_points: 200,
-                cursor,
-              });
-              const batch = decodeSampleBatch(res, channels);
-              if (batch.length) all.push(...batch);
-              if (!res || res.done || !res.cursor_next || res.cursor_next <= cursor) break;
-              cursor = Number(res.cursor_next);
-            }
-            return all.length ? chunkFromBatch(all, channels, { from: a, to: b + 1, t0Us }) : null;
-          };
-        }
-      }
-
-      const res = await runExport({
-        session,
-        channels,
-        from,
-        to,
-        t0Us,
-        chMask,
-        includeEnergy,
-        current,
-        fetchRange,
-        fetchPd,
-        wantPd,
-        signal,
-        onProgress: (p) => {
-          const pct = Math.round((100 * p.done) / Math.max(1, p.total));
-          msg.textContent = `Exporting… ${pct}% (${p.fetched} fetched, ${p.cached} cached)`;
-        },
-      });
-
-      downloadBlob(`${baseName}.csv`, res.csv);
-      let pdNote = '';
-      if (wantPd && res.pdEvents.length) {
-        const pdCsv = this._formatPdCsv(res.pdEvents, t0Us);
-        downloadBlob(`${baseName}-pd-events.csv`, new Blob([pdCsv], { type: 'text/csv;charset=utf-8' }));
-        pdNote = `, ${res.pdEvents.length} PD events`;
-      }
-      msg.textContent = `Exported ${res.rows} rows${pdNote}.`;
-    } catch (e) {
-      msg.textContent = e?.message === 'cancelled' ? 'Cancelled.' : `Export failed: ${e?.message || e}`;
-    } finally {
-      this._export = null;
-      go.disabled = false;
-      cancel.hidden = true;
-    }
-  }
-
-  _formatPdCsv(events, t0Us) {
-    const rows = events.map((e) => {
-      const dec = e.kind === 'msg' ? decodePd(e) : null;
-      const tSec = t0Us ? ((e.tUs - t0Us) * 1e-6).toFixed(6) : (e.tUs * 1e-6).toFixed(6);
-      const evLabel = e.kind !== 'msg' ? pdEventLabel(e) : '';
-      return {
-        cells: {
-          t: tSec,
-          kind: pdKindStr(e.kind),
-          sop: dec ? dec.sop : (e.kind === 'msg' ? sopName(e.sop) : ''),
-          message: dec ? dec.message : evLabel,
-          summary: dec ? dec.summary : '',
-          len: e.kind === 'msg' ? String(e.dataLen) : '',
-          rev: dec ? dec.rev : '',
-          msgid: dec ? dec.msgid : '',
-          prole: dec ? dec.prole : '',
-          drole: dec ? dec.drole : '',
-          extended: dec ? dec.extended : '',
-          ndo: dec ? dec.ndo : '',
-          sop_n: e.kind === 'msg' ? String(e.sop) : '',
-          dev_ms: e.devMs ? String(e.devMs) : '',
-          t_us: String(Math.round(e.tUs)),
-          data: e.dataHex || evLabel,
-        },
-      };
-    });
-    const fields = pdColumns.visible().map((c) => ({ key: c.key, label: c.label, on: true }));
-    return formatExport(rows, fields, 'csv');
-  }
-
   dispose() {
     this._unsub?.();
+    this._fallbackExportDlg?.dispose?.();
     this._dlg?.close?.();
   }
 }
