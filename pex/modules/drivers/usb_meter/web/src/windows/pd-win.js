@@ -1,20 +1,62 @@
 // Shared Virtualized 16-Column USB-PD Sniffer, Decoder & FUSB302B Registers Window (`usb_meter.pd`).
+//
+// Conforms to the BTGW PEX UI Standard (`docs/PEX_UI_STANDARDS.md`):
+// - Boot-loaded MenuBar (`File`, `Data`, `View`, `Logging`, `Device`) + compact right-side event count.
+// - Standard Data Grid header contract: resizable columns (drag + dblclick reset + Shift+H/L),
+//   drag-to-reorder columns with drop-before/drop-after indicators, hide/show columns via
+//   `View -> Columns`, and tap/click column titlebar sorting (asc -> desc -> default).
 
 import { mergeEvents, pdKindStr, pdEventLabel, pdEventClass } from '../events.js';
 import { decodePd, sopName } from '../pd-decode.js';
-import { PD_COLUMNS, EMPTY_PD_FILTER, rowMatches, pdColumns, widthOf, clampWidth } from '../events-columns.js';
+import { PD_COLUMNS, EMPTY_PD_FILTER, rowMatches, sortPdRows, pdColumns, widthOf, clampWidth } from '../events-columns.js';
 import { formatExport, exportFilename, downloadText, pickRows } from '../pd-export.js';
 import { importPdCsv, importedCells } from '../pd-import.js';
 import { PdRing } from '../ring.js';
 import { RegsPanel } from '../regs.js';
-import { Dialog, openCellMenu, copyWithToast, syncSelectOptions, toast } from '../host-deps.js';
+import { Dialog, openCellMenu, copyWithToast, toast } from '../host-deps.js';
 import { WIN_IDS } from '../state.js';
+import { MenuBar } from '../../../../../../../web/js/controls/menubar.js';
+import { buildMetersSubmenuItems } from './meter-menus.js';
 
 const FULL_PAINT = 80;
 const OVERSCAN = 8;
 const ROW_H = 22;
 const DECODE_CAP = 8192;
+const DRAG_PX = 6;
+const PD_PREF_KEY = 'btgw.usbMeter.pdPrefs';
 let instanceSeq = 0;
+
+function loadPdPrefs() {
+  const def = { filter: { ...EMPTY_PD_FILTER }, follow: true };
+  try {
+    if (typeof localStorage === 'undefined') return def;
+    const raw = JSON.parse(localStorage.getItem(PD_PREF_KEY) || 'null');
+    if (!raw || typeof raw !== 'object') return def;
+    const f = raw.filter && typeof raw.filter === 'object' ? raw.filter : {};
+    return {
+      follow: raw.follow !== undefined ? !!raw.follow : true,
+      filter: {
+        only: !!f.only,
+        msg: f.msg !== undefined ? !!f.msg : true,
+        event: f.event !== undefined ? !!f.event : true,
+        usb: f.usb !== undefined ? !!f.usb : true,
+        sop: typeof f.sop === 'string' ? f.sop : '',
+        message: typeof f.message === 'string' ? f.message : '',
+        q: typeof f.q === 'string' ? f.q : '',
+      },
+    };
+  } catch {
+    return def;
+  }
+}
+
+function savePdPrefs(prefs) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PD_PREF_KEY, JSON.stringify(prefs));
+    }
+  } catch {}
+}
 
 const decodeCache = new Map();
 function cachedDecode(e) {
@@ -95,6 +137,23 @@ function buildRowObject(m, src, captureT0Us) {
   };
 }
 
+function buildColumnsMenuItems() {
+  const items = [];
+  const groups = new Map();
+  for (const c of PD_COLUMNS) {
+    if (!groups.has(c.group)) groups.set(c.group, []);
+    groups.get(c.group).push(c);
+  }
+  for (const [g, cols] of groups) {
+    items.push({ group: g });
+    for (const c of cols) {
+      items.push({ act: `col:${c.key}`, label: c.label, check: true, keepOpen: true });
+    }
+  }
+  items.push('-', { act: 'col-reset', label: 'Reset Columns' });
+  return items;
+}
+
 export class UsbMeterPdWindow {
   constructor(el, store) {
     this.el = el;
@@ -103,32 +162,19 @@ export class UsbMeterPdWindow {
     this._uid = ++instanceSeq;
     this._visible = false;
     this._dirty = true;
-    this._follow = true;
-    this._filter = { ...EMPTY_PD_FILTER };
+    const savedPrefs = loadPdPrefs();
+    this._follow = savedPrefs.follow;
+    this._filter = savedPrefs.filter;
     this._marks = new Set();
     this._allRows = [];
     this._visRows = [];
     this._cursor = { row: -1, col: 0 };
-    this._lastSig = '';
     this._autoBacklogSessions = new Set();
-    this._keys = null;
-    this._ac = new AbortController();
 
     el.innerHTML = `
       <div class="um-pane">
-        <div class="um-bar">
-          <select class="um-pd-src" aria-label="Meter or capture"></select>
-          <button type="button" class="pane-btn um-pd-filter-btn" title="Filter (/ in list)">Filter</button>
-          <button type="button" class="pane-btn um-pd-cols-btn" title="Columns (c in list)">Columns</button>
-          <button type="button" class="pane-btn um-pd-exp-btn" title="Export CSV/TSV/JSON">Export</button>
-          <button type="button" class="pane-btn um-pd-imp-btn" title="Import PD CSV">Import</button>
-          <input type="file" class="um-pd-imp-in" hidden accept=".csv,text/csv">
-          <button type="button" class="pane-btn um-pd-backlog-btn" title="Fetch PD backlog from SD/ring">Backlog</button>
-          <label><input type="checkbox" class="um-pd-follow" checked> Follow</label>
-          <span class="um-spacer"></span>
-          <span class="um-pd-count dim">0 events</span>
-          <button type="button" class="pane-btn um-pd-regs-btn" title="FUSB302B PHY registers" hidden>PHY Regs</button>
-        </div>
+        <div class="um-pd-bar-host"></div>
+        <input type="file" class="um-pd-imp-in" hidden accept=".csv,text/csv">
         <div class="um-pd-wrap" tabindex="0" aria-label="USB-PD events list">
           <table class="um-pd-table">
             <thead></thead>
@@ -140,22 +186,18 @@ export class UsbMeterPdWindow {
       </div>`;
 
     const q = (s) => el.querySelector(s);
-    this._srcSel = q('.um-pd-src');
-    this._filterBtn = q('.um-pd-filter-btn');
-    this._colsBtn = q('.um-pd-cols-btn');
-    this._expBtn = q('.um-pd-exp-btn');
-    this._impBtn = q('.um-pd-imp-btn');
+    this._barHost = q('.um-pd-bar-host');
     this._impIn = q('.um-pd-imp-in');
-    this._backlogBtn = q('.um-pd-backlog-btn');
-    this._followCb = q('.um-pd-follow');
-    this._countEl = q('.um-pd-count');
-    this._regsBtn = q('.um-pd-regs-btn');
     this._wrap = q('.um-pd-wrap');
     this._table = q('.um-pd-table');
     this._thead = q('thead');
     this._tbody = q('tbody');
     this._menuEl = q('.um-pd-menu');
     this._regsPopEl = q('.um-pd-regs-pop');
+
+    this._countEl = document.createElement('span');
+    this._countEl.className = 'um-pd-count um-pd-count-slot dim';
+    this._countEl.textContent = '0 events';
 
     this._regsPanel = new RegsPanel(this._regsPopEl, {
       onRead: () => {
@@ -165,19 +207,25 @@ export class UsbMeterPdWindow {
       },
     });
 
+    this._buildMenuBar();
     this._buildDialogs();
     this._wireEvents();
 
     this._unsubStore = store.subscribe((reason) => {
       if (reason === 'samples' || reason === 'view-window') return;
       this._dirty = true;
+      if (reason === 'pd' || reason === 'event-selection' || reason === 'backlog' || reason === 'gap' || reason === 'resume' || reason === 'highres') return;
+      this._rebuildMetersSubmenu();
+      this.menuBar?.sync();
       if (this._visible) this._syncLease();
     });
     this._unsubCols = pdColumns.subscribe(() => {
       this._buildHeader();
       this._dirty = true;
+      this.menuBar?.sync();
     });
     this._buildHeader();
+    this._rebuildMetersSubmenu();
     this._disposeHints = this.app?.ui?.registerHints?.(WIN_IDS.PD, () => (
       this._wrap?.hasAttribute?.('data-nav-active')
         ? [
@@ -191,18 +239,247 @@ export class UsbMeterPdWindow {
           { keys: 'Esc', label: 'leave table' },
         ]
         : [
+          { keys: 'Alt+U / F10', label: 'menu bar' },
           { keys: 'H/J/K/L', label: 'controls' },
           { keys: 'Space', label: 'enter table / press' },
           { keys: '/', label: 'filter' },
           { keys: 'c', label: 'columns' },
           { keys: 'e', label: 'export' },
-          { keys: 'Alt+HJKL', label: 'focus window' },
         ]
     )) || null;
   }
 
+  _buildMenuBar() {
+    const menus = [
+      {
+        id: 'file',
+        label: 'File',
+        title: 'Import and export USB-PD captures',
+        items: [
+          { act: 'import', label: 'Import PD CSV…', icon: 'upload', short: 'Import' },
+          { act: 'export', label: 'Export (CSV / TSV / JSON)…', icon: 'download', keys: 'E', short: 'Export' },
+        ],
+      },
+      {
+        id: 'data',
+        label: 'Data',
+        title: 'Select active meter or offline capture',
+        items: [
+          { sub: 'meters', label: 'Meter / Capture', open: false, items: [] },
+        ],
+      },
+      {
+        id: 'view',
+        label: 'View',
+        title: 'Follow live, filter, columns, sorting, and toolbar',
+        items: [
+          { act: 'follow', label: 'Follow Live', check: true, keepOpen: true, short: 'Follow' },
+          '-',
+          {
+            sub: 'filter',
+            label: 'Filter',
+            open: false,
+            items: [
+              { act: 'filter-only', label: 'Show Only Matching', check: true, keepOpen: true },
+              '-',
+              { act: 'filter-msg', label: 'PD Messages', check: true, keepOpen: true },
+              { act: 'filter-event', label: 'PD Events', check: true, keepOpen: true },
+              { act: 'filter-usb', label: 'USB Events', check: true, keepOpen: true },
+              '-',
+              { act: 'open-filter-dlg', label: 'Search Criteria (SOP / Msg / Text)…', keys: '/' },
+              { act: 'filter-clear', label: 'Clear Filter' },
+            ],
+          },
+          {
+            sub: 'columns',
+            label: 'Columns',
+            open: false,
+            items: buildColumnsMenuItems(),
+          },
+          '-',
+          { act: 'sort-clear', label: 'Reset Sort Order' },
+          '-',
+          { act: 'custombar', label: 'Customize toolbar…' },
+        ],
+      },
+      {
+        id: 'logging',
+        label: 'Logging',
+        title: 'PD backlog and log manager',
+        items: [
+          { act: 'backlog', label: 'Fetch PD Backlog from SD/Ring', short: 'Backlog' },
+          '-',
+          { act: 'open-log', label: 'Manage Logs & Browser Cache…', short: 'Logs' },
+        ],
+      },
+      {
+        id: 'device',
+        label: 'Device',
+        title: 'Meter PHY diagnostics and registers',
+        items: [
+          { act: 'open-regs', label: 'FUSB302B PHY Registers…', short: 'PHY Regs' },
+        ],
+      },
+    ];
+
+    const opts = {
+      id: 'usb_meter.pd',
+      menus,
+      slots: { count: this._countEl },
+      slotMeta: [{ id: 'count', label: 'Event counter', face: '0 events' }],
+      defaultLayout: {
+        left: ['m:file', 'm:data', 'm:view', 'm:logging', 'm:device'],
+        center: [],
+        right: ['count'],
+      },
+      fixed: ['m:view'],
+      customizable: true,
+      getStates: () => this._actionStates(),
+      onOpenMenu: (which) => { if (which === 'data') this._rebuildMetersSubmenu(); },
+      onAction: (act) => this._onMenuAction(act),
+    };
+    this.menuBar = this.app?.ui?.createMenuBar
+      ? this.app.ui.createMenuBar(opts)
+      : new MenuBar(this.app, opts);
+    this._barHost.appendChild(this.menuBar.el);
+  }
+
+  _rebuildMetersSubmenu() {
+    this.menuBar?.setSubmenuItems('data', 'meters', buildMetersSubmenuItems(this.store, this.store.getSource()));
+  }
+
+  _hasActiveFilter() {
+    const f = this._filter;
+    return !!(f.only || !f.msg || !f.event || !f.usb || f.sop || f.message || f.q);
+  }
+
+  _actionStates() {
+    const s = new Map();
+    const cur = this.store.getSource();
+    const isMeter = !!(cur && cur.kind === 'meter');
+    const hasPd = !!(isMeter && cur.desc?.caps?.pd);
+    const hasRegs = !!(isMeter && cur.desc?.caps?.regs);
+
+    for (const src of this.store.allSources()) {
+      s.set(`src:${src.id}`, { checked: cur?.id === src.id });
+    }
+
+    s.set('follow', { checked: !!this._follow });
+    s.set('filter-only', { checked: !!this._filter.only });
+    s.set('filter-msg', { checked: !!this._filter.msg });
+    s.set('filter-event', { checked: !!this._filter.event });
+    s.set('filter-usb', { checked: !!this._filter.usb });
+    s.set('filter-clear', { disabled: !this._hasActiveFilter() });
+
+    const hidden = new Set(pdColumns.state.hidden);
+    const visCount = PD_COLUMNS.length - hidden.size;
+    for (const c of PD_COLUMNS) {
+      const shown = !hidden.has(c.key);
+      s.set(`col:${c.key}`, { checked: shown, disabled: shown && visCount <= 1 });
+    }
+
+    const activeSort = pdColumns.state.sort;
+    s.set('sort-clear', {
+      disabled: !activeSort,
+      label: activeSort ? `Reset Sort Order (${activeSort.key} ${activeSort.dir === 'desc' ? '▾' : '▴'})` : 'Reset Sort Order',
+    });
+
+    s.set('backlog', { disabled: !hasPd });
+    s.set('open-regs', { disabled: !hasRegs });
+    return s;
+  }
+
+  async _onMenuAction(act) {
+    if (act === 'import') { this._impIn.click(); return; }
+    if (act === 'export') { this._expDlg?.toggle(); return; }
+    if (act.startsWith('src:')) {
+      const id = act.slice(4);
+      if (id !== 'none') {
+        this.store.selectSource(id);
+        this._syncLease();
+        this._dirty = true;
+      }
+      return;
+    }
+    if (act === 'follow') {
+      this._follow = !this._follow;
+      this._savePrefs();
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'filter-only') {
+      this._filter = { ...this._filter, only: !this._filter.only };
+      this._savePrefs();
+      this._syncFilterDialogInputs();
+      this._dirty = true;
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'filter-msg' || act === 'filter-event' || act === 'filter-usb') {
+      const k = act.slice(7);
+      const next = { ...this._filter, [k]: !this._filter[k] };
+      if (!next.msg || !next.event || !next.usb) next.only = true;
+      this._filter = next;
+      this._savePrefs();
+      this._syncFilterDialogInputs();
+      this._dirty = true;
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'open-filter-dlg') { this._filterDlg?.toggle(); return; }
+    if (act === 'filter-clear') {
+      this._filter = { ...EMPTY_PD_FILTER };
+      this._savePrefs();
+      this._syncFilterDialogInputs();
+      this._dirty = true;
+      this.menuBar?.sync();
+      return;
+    }
+    if (act.startsWith('col:')) {
+      const key = act.slice(4);
+      const isHidden = pdColumns.state.hidden.includes(key);
+      pdColumns.hide(key, !isHidden);
+      return;
+    }
+    if (act === 'col-reset') {
+      pdColumns.reset();
+      return;
+    }
+    if (act === 'sort-clear') {
+      pdColumns.setSort(null, null);
+      return;
+    }
+    if (act === 'backlog') {
+      const src = this.store.getSource();
+      if (!src || src.kind !== 'meter') return;
+      const added = await this.store.queryPdBacklog(src.devId, 0, Date.now() * 1000);
+      toast(added > 0 ? `Loaded ${added} PD events from backlog` : 'No older PD events in backlog');
+      return;
+    }
+    if (act === 'open-log') {
+      this.store.openLogDialog?.(this.store.getSource());
+      return;
+    }
+    if (act === 'open-regs') {
+      if (!this.app?.popover) return;
+      const anchor = this.menuBar?.el?.querySelector('[data-menu="device"]') || this.menuBar?.el || this.el;
+      this.app.popover.open(anchor, this._regsPopEl, `${WIN_IDS.PD}-regs`);
+      this._regsPanel.read();
+    }
+  }
+
+  _savePrefs() {
+    savePdPrefs({ follow: !!this._follow, filter: { ...this._filter } });
+  }
+
+  _syncFilterDialogInputs() {
+    if (!this._filterBody) return;
+    for (const cb of this._filterBody.querySelectorAll('input[data-k]')) cb.checked = !!this._filter[cb.dataset.k];
+    for (const inp of this._filterBody.querySelectorAll('input[data-t]')) inp.value = this._filter[inp.dataset.t] || '';
+  }
+
   _buildDialogs() {
-    // Filter dialog
+    // Filter criteria dialog (opened via View -> Filter -> Search Criteria... or '/' key)
     const fBody = document.createElement('div');
     fBody.className = 'scan-dlg';
     fBody.innerHTML = `
@@ -218,6 +495,7 @@ export class UsbMeterPdWindow {
       <div class="sd-actions">
         <button type="button" class="pane-btn um-f-clear">Clear filter</button>
       </div>`;
+    this._filterBody = fBody;
     const syncFilter = () => {
       const next = { ...this._filter };
       for (const cb of fBody.querySelectorAll('input[data-k]')) next[cb.dataset.k] = cb.checked;
@@ -227,7 +505,9 @@ export class UsbMeterPdWindow {
         if (!this._filter.only && !onlyBox.checked) { onlyBox.checked = true; next.only = true; }
       }
       this._filter = next;
+      this._savePrefs();
       this._dirty = true;
+      this.menuBar?.sync();
     };
     for (const inp of fBody.querySelectorAll('input')) {
       inp.addEventListener('input', syncFilter);
@@ -235,54 +515,17 @@ export class UsbMeterPdWindow {
     }
     fBody.querySelector('.um-f-clear').addEventListener('click', () => {
       this._filter = { ...EMPTY_PD_FILTER };
-      for (const cb of fBody.querySelectorAll('input[data-k]')) cb.checked = !!this._filter[cb.dataset.k];
-      for (const inp of fBody.querySelectorAll('input[data-t]')) inp.value = '';
+      this._savePrefs();
+      this._syncFilterDialogInputs();
       this._dirty = true;
+      this.menuBar?.sync();
     });
+    this._syncFilterDialogInputs();
     this._filterDlg = this.store.trackDialog(
       this.app.registerDialog
         ? this.app.registerDialog(new Dialog({ id: `um-pd-filter-${this._uid}`, title: 'Filter USB-PD Events', body: fBody }))
         : null,
     );
-
-    // Columns dialog (16 columns grouped by When/Event/Header/Raw)
-    const cBody = document.createElement('div');
-    cBody.className = 'scan-dlg cols-dlg';
-    const groups = new Map();
-    for (const c of PD_COLUMNS) {
-      if (!groups.has(c.group)) groups.set(c.group, []);
-      groups.get(c.group).push(c);
-    }
-    for (const [g, cols] of groups) {
-      const h = document.createElement('div');
-      h.className = 'cd-group';
-      h.textContent = g;
-      cBody.appendChild(h);
-      for (const c of cols) {
-        const lbl = document.createElement('label');
-        lbl.className = 'sd-check';
-        lbl.innerHTML = `<input type="checkbox" data-col="${c.key}"> <span></span>`;
-        lbl.querySelector('span').textContent = c.label;
-        lbl.querySelector('input').addEventListener('change', (e) => pdColumns.hide(c.key, !e.target.checked));
-        cBody.appendChild(lbl);
-      }
-    }
-    const cAct = document.createElement('div');
-    cAct.className = 'sd-actions';
-    cAct.innerHTML = '<button type="button" class="pane-btn um-c-reset">Reset columns</button>';
-    cAct.querySelector('.um-c-reset').addEventListener('click', () => pdColumns.reset());
-    cBody.appendChild(cAct);
-    this._colsDlg = this.store.trackDialog(
-      this.app.registerDialog
-        ? this.app.registerDialog(new Dialog({ id: `um-pd-cols-${this._uid}`, title: 'USB-PD Columns', body: cBody }))
-        : null,
-    );
-    if (this._colsDlg) {
-      this._colsDlg.onOpen = () => {
-        const hidden = new Set(pdColumns.state.hidden);
-        for (const cb of cBody.querySelectorAll('input[data-col]')) cb.checked = !hidden.has(cb.dataset.col);
-      };
-    }
 
     // Export dialog (CSV / TSV / JSON)
     const eBody = document.createElement('div');
@@ -317,45 +560,11 @@ export class UsbMeterPdWindow {
   }
 
   _wireEvents() {
-    this._srcSel.addEventListener('change', () => {
-      this.store.selectSource(this._srcSel.value);
-      this._syncLease();
-    });
-    this._filterBtn.addEventListener('click', () => this._filterDlg?.toggle());
-    this._colsBtn.addEventListener('click', () => this._colsDlg?.toggle());
-    this._expBtn.addEventListener('click', () => this._expDlg?.toggle());
-    this._impBtn.addEventListener('click', () => this._impIn.click());
     this._impIn.addEventListener('change', () => this._onImportFile());
-    this._followCb.addEventListener('change', () => { this._follow = this._followCb.checked; });
-    this._backlogBtn.addEventListener('click', async () => {
-      const src = this.store.getSource();
-      if (!src || src.kind !== 'meter') return;
-      const added = await this.store.queryPdBacklog(src.devId, 0, Date.now() * 1000);
-      toast(added > 0 ? `Loaded ${added} PD events from backlog` : 'No older PD events in backlog');
-    });
-    this._regsBtn.addEventListener('click', () => {
-      if (!this.app.popover) return;
-      this.app.popover.open(this._regsBtn, this._regsPopEl, `${WIN_IDS.PD}-regs`);
-      this._regsPanel.read();
-    });
     this._wrap.addEventListener('scroll', () => {
       if (this._visRows.length > FULL_PAINT) this._paintBody();
     }, { passive: true });
     this._tbody.addEventListener('click', (e) => this._onRowClick(e));
-    this._wrap.addEventListener('focusout', () => {
-      this._paintBody();
-      this.app?.ui?.refreshHints?.();
-    }, { signal: this._ac.signal });
-    this.el.addEventListener('keydown', (e) => {
-      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      if (this.app?.popover?.isOpen) return;
-      const ae = typeof document !== 'undefined' ? document.activeElement : null;
-      const tag = String(ae?.tagName || e.target?.tagName || '').toUpperCase();
-      if (tag === 'TEXTAREA' || (tag === 'INPUT' && !['checkbox', 'radio', 'button'].includes(String(ae?.type || '').toLowerCase()))) return;
-      if (e.key === '/') { e.preventDefault(); this._filterDlg?.open(); }
-      else if (e.code === 'KeyC' || e.key === 'c') { e.preventDefault(); this._colsDlg?.open(); }
-      else if (e.code === 'KeyE' || e.key === 'e') { e.preventDefault(); this._expDlg?.open(); }
-    }, { signal: this._ac.signal });
   }
 
   async _onImportFile() {
@@ -378,6 +587,7 @@ export class UsbMeterPdWindow {
 
   _buildHeader() {
     const cols = pdColumns.visible();
+    const activeSort = pdColumns.state.sort;
     this._table.querySelector('colgroup')?.remove();
     const cg = document.createElement('colgroup');
     this._colEls = cols.map((c) => {
@@ -395,14 +605,49 @@ export class UsbMeterPdWindow {
     cols.forEach((c, idx) => {
       const th = document.createElement('th');
       th.dataset.key = c.key;
+      const isSorted = activeSort?.key === c.key;
+      th.setAttribute('aria-sort', isSorted ? (activeSort.dir === 'desc' ? 'descending' : 'ascending') : 'none');
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'um-col-btn';
+      btn.title = `${c.label} — click to sort, drag horizontally to reorder`;
       const lbl = document.createElement('span');
       lbl.className = 'um-col-lbl';
       lbl.textContent = c.label;
-      th.appendChild(lbl);
+      btn.appendChild(lbl);
+      if (isSorted) {
+        const arrow = document.createElement('span');
+        arrow.className = 'um-col-sort';
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = activeSort.dir === 'desc' ? '▾' : '▴';
+        btn.appendChild(arrow);
+      }
+      // Tap/click sorts (asc -> desc -> default); horizontal drag > 6px reorders column.
+      // Non-passive touchstart + selectstart preventDefault stops iOS Safari's
+      // long-press Copy/Look Up text selection callout on column headers.
+      btn.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+      btn.addEventListener('selectstart', (e) => e.preventDefault());
+      btn.addEventListener('pointerdown', (e) => this._startHeaderPointer(e, c, th));
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          pdColumns.cycleSort(c.key);
+        } else if (e.shiftKey && (e.key === 'ArrowLeft' || e.code === 'KeyH')) {
+          e.preventDefault();
+          pdColumns.move(c.key, -1);
+        } else if (e.shiftKey && (e.key === 'ArrowRight' || e.code === 'KeyL')) {
+          e.preventDefault();
+          pdColumns.move(c.key, 1);
+        }
+      });
+      th.appendChild(btn);
 
       const handle = document.createElement('span');
       handle.className = 'um-col-resize';
       handle.title = 'Drag to resize; double-click to reset';
+      handle.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+      handle.addEventListener('selectstart', (e) => e.preventDefault());
       handle.addEventListener('pointerdown', (e) => this._startColResize(e, c, idx));
       handle.addEventListener('dblclick', (e) => {
         e.preventDefault();
@@ -418,31 +663,195 @@ export class UsbMeterPdWindow {
     this._thead.replaceChildren(tr);
   }
 
+  _startHeaderPointer(e, col, th) {
+    if (e.isPrimary === false || e.button > 0) return;
+    if (e.cancelable) e.preventDefault();
+    const btn = e.currentTarget;
+    const pid = e.pointerId;
+    try { btn.setPointerCapture?.(pid); } catch {}
+    const x0 = e.clientX;
+    let lastX = x0;
+    let dragging = false;
+    let beforeKey = undefined;
+    let done = false;
+    let panRaf = 0;
+    const scroller = this._wrap;
+    const EDGE_SNAP = 20;
+    const PAN_ZONE = 44;
+    const PAN_MAX = 14;
+
+    const clearMarks = () => {
+      for (const h of this._thead.querySelectorAll?.('th[data-key]') || []) {
+        h.classList.remove('is-dragging', 'drop-before', 'drop-after', 'drop-clipped');
+      }
+    };
+    const stopPan = () => {
+      if (panRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(panRaf);
+      panRaf = 0;
+    };
+    const getViewBounds = () => {
+      const sr = scroller?.getBoundingClientRect?.();
+      if (!sr) return { vL: -Infinity, vR: Infinity };
+      const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : Infinity;
+      return { vL: Math.max(0, sr.left), vR: Math.min(winW, sr.right) };
+    };
+    const computeDrop = (rects, srcIdx, clientX, vL, vR) => {
+      if (!rects.length || srcIdx < 0) return null;
+      const thresholdOf = (r) => {
+        if (r.right <= vL) return r.right;
+        if (r.left >= vR) return r.left;
+        return (Math.max(r.left, vL) + Math.min(r.right, vR)) / 2;
+      };
+      let insertIdx = rects.length;
+      for (let i = 0; i < rects.length; i++) {
+        if (clientX < thresholdOf(rects[i])) { insertIdx = i; break; }
+      }
+      const noOp = insertIdx === srcIdx || insertIdx === srcIdx + 1;
+      if (noOp && Number.isFinite(vR) && clientX > x0 && clientX >= vR - EDGE_SNAP && srcIdx < rects.length - 1) {
+        insertIdx = srcIdx + 2;
+      } else if (noOp && Number.isFinite(vL) && clientX < x0 && clientX <= vL + EDGE_SNAP && srcIdx > 0) {
+        insertIdx = srcIdx - 1;
+      }
+      const changed = insertIdx !== srcIdx && insertIdx !== srcIdx + 1;
+      const nextBefore = insertIdx < rects.length ? rects[insertIdx].key : null;
+      const markIdx = insertIdx > srcIdx + 1 ? insertIdx - 1 : insertIdx < srcIdx ? insertIdx : srcIdx;
+      const markSide = insertIdx > srcIdx + 1 ? 'after' : insertIdx < srcIdx ? 'before' : (insertIdx === srcIdx ? 'before' : 'after');
+      const mr = rects[markIdx];
+      const clipped = changed && ((markSide === 'after' && mr.right > vR + 1) || (markSide === 'before' && mr.left < vL - 1));
+      return { beforeKey: nextBefore, changed, markIdx, markSide, clipped };
+    };
+    const updateDrop = (clientX) => {
+      clearMarks();
+      th.classList.add('is-dragging');
+      const headers = [...(this._thead.querySelectorAll?.('th[data-key]') || [])];
+      const rects = [];
+      const validHeaders = [];
+      for (const h of headers) {
+        const rect = h.getBoundingClientRect?.();
+        if (!rect) continue;
+        rects.push({ key: h.dataset.key, left: rect.left, right: rect.right });
+        validHeaders.push(h);
+      }
+      const srcIdx = rects.findIndex((r) => r.key === col.key);
+      const { vL, vR } = getViewBounds();
+      const res = computeDrop(rects, srcIdx, clientX, vL, vR);
+      if (!res || !res.changed) { beforeKey = undefined; return; }
+      beforeKey = res.beforeKey;
+      const markH = validHeaders[res.markIdx];
+      if (markH) {
+        markH.classList.add(res.markSide === 'before' ? 'drop-before' : 'drop-after');
+        if (res.clipped) markH.classList.add('drop-clipped');
+      }
+    };
+    const panStep = () => {
+      panRaf = 0;
+      if (done || !dragging || !scroller || scroller.scrollWidth <= scroller.clientWidth + 1) return;
+      const { vL, vR } = getViewBounds();
+      let dx = 0;
+      if (lastX >= vR - PAN_ZONE && lastX > x0) {
+        const f = Math.min(1, (lastX - (vR - PAN_ZONE)) / PAN_ZONE);
+        dx = Math.max(3, Math.round(f * PAN_MAX));
+      } else if (lastX <= vL + PAN_ZONE && lastX < x0) {
+        const f = Math.min(1, ((vL + PAN_ZONE) - lastX) / PAN_ZONE);
+        dx = -Math.max(3, Math.round(f * PAN_MAX));
+      }
+      if (!dx) return;
+      const prev = scroller.scrollLeft;
+      scroller.scrollLeft = prev + dx;
+      if (scroller.scrollLeft !== prev) {
+        updateDrop(lastX);
+        if (typeof requestAnimationFrame === 'function') panRaf = requestAnimationFrame(panStep);
+      }
+    };
+
+    const move = (ev) => {
+      if (done || (pid != null && ev.pointerId != null && ev.pointerId !== pid)) return;
+      if (!dragging && Math.abs(ev.clientX - x0) >= DRAG_PX) {
+        dragging = true;
+        th.classList.add('is-dragging');
+      }
+      if (!dragging) return;
+      if (ev.cancelable) ev.preventDefault();
+      lastX = ev.clientX;
+      updateDrop(lastX);
+      if (!panRaf && typeof requestAnimationFrame === 'function') {
+        const { vL, vR } = getViewBounds();
+        if ((lastX >= vR - PAN_ZONE && lastX > x0) || (lastX <= vL + PAN_ZONE && lastX < x0)) {
+          panRaf = requestAnimationFrame(panStep);
+        }
+      }
+    };
+
+    const hasWin = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    const finish = (ev) => {
+      if (done) return;
+      if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+      done = true;
+      stopPan();
+      btn.removeEventListener('pointermove', move);
+      btn.removeEventListener('pointerup', finish);
+      btn.removeEventListener('pointercancel', finish);
+      if (hasWin) {
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+      }
+      try { btn.releasePointerCapture?.(pid); } catch {}
+      clearMarks();
+      if (!dragging) {
+        if (ev?.type === 'pointerup') pdColumns.cycleSort(col.key);
+        return;
+      }
+      if (ev?.type !== 'pointercancel' && beforeKey !== undefined && beforeKey !== col.key) {
+        pdColumns.place(col.key, beforeKey);
+      }
+    };
+
+    btn.addEventListener('pointermove', move);
+    btn.addEventListener('pointerup', finish);
+    btn.addEventListener('pointercancel', finish);
+    if (hasWin) {
+      window.addEventListener('pointermove', move, { capture: true, passive: false });
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+    }
+  }
+
   _startColResize(e, col, idx) {
-    if (e.button > 0) return;
-    e.preventDefault();
+    if (e.isPrimary === false || e.button > 0) return;
+    if (e.cancelable) e.preventDefault();
     e.stopPropagation();
     const handle = e.currentTarget;
     const colEl = this._colEls?.[idx];
     if (!colEl) return;
-    handle.setPointerCapture?.(e.pointerId);
+    const pid = e.pointerId;
+    try { handle.setPointerCapture?.(pid); } catch {}
     const x0 = e.clientX;
     const w0 = widthOf(pdColumns.state, col.key);
     let w = w0;
+    let done = false;
     this._table.classList.add('is-resizing');
     handle.classList.add('is-active');
     const move = (ev) => {
-      if (ev.pointerId !== e.pointerId) return;
+      if (done || (pid != null && ev.pointerId != null && ev.pointerId !== pid)) return;
       w = clampWidth(w0 + ev.clientX - x0);
       colEl.style.width = `${w}px`;
-      ev.preventDefault();
+      if (ev.cancelable) ev.preventDefault();
     };
+    const hasWin = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
     const finish = (ev) => {
-      if (ev && ev.pointerId !== e.pointerId) return;
+      if (done) return;
+      if (ev && pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+      done = true;
       handle.removeEventListener('pointermove', move);
       handle.removeEventListener('pointerup', finish);
       handle.removeEventListener('pointercancel', finish);
-      try { handle.releasePointerCapture?.(e.pointerId); } catch {}
+      if (hasWin) {
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+      }
+      try { handle.releasePointerCapture?.(pid); } catch {}
       this._table.classList.remove('is-resizing');
       handle.classList.remove('is-active');
       if (w !== w0) pdColumns.width(col.key, w);
@@ -450,6 +859,11 @@ export class UsbMeterPdWindow {
     handle.addEventListener('pointermove', move);
     handle.addEventListener('pointerup', finish);
     handle.addEventListener('pointercancel', finish);
+    if (hasWin) {
+      window.addEventListener('pointermove', move, { capture: true, passive: false });
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+    }
   }
 
   // Keyboard integration via BTGW's attachKeys hook (PeerApp-safe!)
@@ -485,8 +899,12 @@ export class UsbMeterPdWindow {
         if (e.code === 'ArrowLeft' || e.code === 'KeyH') return this._moveCursor(this._cursor.row, this._cursor.col - 1);
         if (e.code === 'ArrowRight' || e.code === 'KeyL') return this._moveCursor(this._cursor.row, this._cursor.col + 1);
         if (e.key === '/') { this._filterDlg?.open(); return true; }
-        if (e.code === 'KeyC') { this._colsDlg?.open(); return true; }
+        if (e.code === 'KeyC') { this.menuBar?.openMenu('view'); return true; }
         if (e.code === 'KeyE') { this._expDlg?.open(); return true; }
+        if (e.code === 'KeyA' || e.code === 'KeyD') {
+          const col = pdColumns.visible()[this._cursor.col];
+          if (col) { pdColumns.setSort(col.key, e.code === 'KeyD' ? 'desc' : 'asc'); return true; }
+        }
         if (e.code === 'KeyM') {
           const row = this._visRows[this._cursor.row];
           if (row) { this._toggleMark(row.id); return true; }
@@ -588,15 +1006,22 @@ export class UsbMeterPdWindow {
     this.store.queryPdBacklog(cur.devId, 0, Date.now() * 1000);
   }
 
+  openSettings() {
+    this.menuBar?.openMenu('view');
+  }
+
   onShow() {
     this._visible = true;
     this._dirty = true;
+    this._rebuildMetersSubmenu();
+    this.menuBar?.sync();
     this._syncLease();
     this._maybeAutoPdBacklog();
   }
 
   onHide() {
     this._visible = false;
+    this.menuBar?.close();
     this.store.releaseLease('pd');
   }
 
@@ -604,22 +1029,9 @@ export class UsbMeterPdWindow {
     if (!this._visible || !this._dirty) return;
     this._dirty = false;
 
-    const sources = this.store.allSources();
     const cur = this.store.getSource();
-    syncSelectOptions(
-      this._srcSel,
-      sources.map((s) => ({
-        value: s.id,
-        label: s.kind === 'meter'
-          ? `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`
-          : `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`,
-      })),
-      cur ? cur.id : undefined,
-    );
-
-    const hasRegs = !!(cur?.kind === 'meter' && cur.desc.caps.regs);
-    this._regsBtn.hidden = !hasRegs;
-    this._backlogBtn.hidden = !(cur?.kind === 'meter' && cur.desc.caps.pd);
+    this._rebuildMetersSubmenu();
+    this.menuBar?.sync();
 
     if (!cur) {
       this._allRows = [];
@@ -631,17 +1043,19 @@ export class UsbMeterPdWindow {
 
     const merged = mergeEvents(cur.pdRing, cur.usbRing);
     this._allRows = merged.map((m) => buildRowObject(m, cur, cur.captureT0Us));
-    this._visRows = this._filter.only
+    const filtered = this._filter.only
       ? this._allRows.filter((r) => rowMatches(r, this._filter))
       : this._allRows;
+    this._visRows = sortPdRows(filtered, pdColumns.state.sort);
 
     const total = this._allRows.length;
     const shown = this._visRows.length;
-    this._countEl.textContent = shown === total ? `${total} events` : `${shown} of ${total} events`;
-    this._filterBtn.classList.toggle('on', !!this._filter.only);
+    const sortTag = pdColumns.state.sort ? ` · ${pdColumns.state.sort.key} ${pdColumns.state.sort.dir === 'desc' ? '▾' : '▴'}` : '';
+    const filterTag = this._filter.only ? ' (filtered)' : '';
+    this._countEl.textContent = (shown === total ? `${total} events` : `${shown} of ${total} events`) + filterTag + sortTag;
 
     this._paintBody();
-    if (this._follow && shown > 0) {
+    if (this._follow && shown > 0 && !pdColumns.state.sort) {
       this._wrap.scrollTop = this._wrap.scrollHeight;
     }
   }
@@ -712,11 +1126,11 @@ export class UsbMeterPdWindow {
 
   dispose() {
     this._visible = false;
-    this._ac?.abort?.();
     this._keys?.nav?.unregisterList?.(this._wrap);
     this._keys = null;
-    this.store.releaseLease('pd');
     this._disposeHints?.();
+    this.menuBar?.destroy();
+    this.store.releaseLease('pd');
     this._unsubStore?.();
     this._unsubCols?.();
   }

@@ -1,7 +1,6 @@
-// Thin USB meter compatibility wrapper over tsgraph's LockStepChartGroup.
+// Thin USB meter compatibility wrapper over tsgraph's pure Canvas2D LockStepChartGroup.
 // Keeps 100% API and property parity for graph-win.js and all existing unit tests
-// while delegating uPlot, splitters, envelopes, bands, offscreen badges, tooltips,
-// and mobile gestures to the shared lazy-loaded tsgraph library.
+// while supporting Combined/Split V+I, Shared vs Independent Left Y-Axes, and Power placement.
 
 import { METER_AXIS } from './protocol.js';
 import {
@@ -43,6 +42,7 @@ export {
   detectOffscreenClipping,
   buildAxisGroups,
   formatChannelTooltipValue,
+  buildUsbMeterGraphConfig,
 };
 
 export class AdaptiveChartGroup {
@@ -52,6 +52,10 @@ export class AdaptiveChartGroup {
     onLiveChange = null,
     onViewChange = null,
     onWindowChange = null,
+    combineVI = true,
+    separateYAxes = false,
+    powerOwnPlot = false,
+    energyOwnPlot = true,
   } = {}) {
     this._plotArea = plotAreaEl;
     this.onEventPick = onEventPick;
@@ -61,6 +65,10 @@ export class AdaptiveChartGroup {
 
     this.includeComputedPower = false;
     this.includeComputedEnergy = false;
+    this.combineVI = !!combineVI;
+    this.separateYAxes = !!separateYAxes;
+    this.powerOwnPlot = !!powerOwnPlot;
+    this.energyOwnPlot = !!energyOwnPlot;
     this.pdVisible = false;
     this.selectedPd = -1;
     this.selectedUsb = -1;
@@ -144,7 +152,6 @@ export class AdaptiveChartGroup {
   get channels() { return this._channels; }
 
   get subplots() {
-    // Decorate each core subplot lazily with `.group` and `.yRange` aliases expected by callers/tests.
     for (const sub of this._core.subplots) {
       if (!sub.group) sub.group = sub.plot.meta;
       if (!Object.getOwnPropertyDescriptor(sub, 'yRange')) {
@@ -183,8 +190,8 @@ export class AdaptiveChartGroup {
   }
 
   isChannelVisible(id) {
-    if (id === ENERGY_CHANNEL_ID && !this._core._visibleBySeries.has(id)) return false;
-    if (id === 'power_calc' && !this._core._visibleBySeries.has(id)) return !!this.includeComputedPower;
+    if (id === ENERGY_CHANNEL_ID && !this._core._visS.has(id)) return false;
+    if (id === 'power_calc' && !this._core._visS.has(id)) return !!this.includeComputedPower;
     return this._core.isSeriesVisible(id);
   }
 
@@ -244,31 +251,79 @@ export class AdaptiveChartGroup {
   isAxisLocked(axisKey) { return this._core.isAxisLocked(axisKey); }
   setAxisLock(axisKey, locked) { this._core.setAxisLock(axisKey, locked); }
 
+  setCombineVI(combine) {
+    const next = !!combine;
+    if (next === this.combineVI) return false;
+    this.combineVI = next;
+    return this._channels.length ? this.setSchema(this._channels, { force: true }) : false;
+  }
+
+  setSeparateYAxes(separate) {
+    const next = !!separate;
+    if (next === this.separateYAxes) return false;
+    this.separateYAxes = next;
+    return this._channels.length ? this.setSchema(this._channels, { force: true }) : false;
+  }
+
+  setPowerOwnPlot(ownPlot) {
+    const next = !!ownPlot;
+    if (next === this.powerOwnPlot) return false;
+    this.powerOwnPlot = next;
+    return this._channels.length ? this.setSchema(this._channels, { force: true }) : false;
+  }
+
+  setEnergyOwnPlot(ownPlot) {
+    const next = !!ownPlot;
+    if (next === this.energyOwnPlot) return false;
+    this.energyOwnPlot = next;
+    return this._channels.length ? this.setSchema(this._channels, { force: true }) : false;
+  }
+
   setSchema(channels, {
     includeComputedPower = this.includeComputedPower,
     includeComputedEnergy = this.includeComputedEnergy,
+    combineVI = this.combineVI,
+    separateYAxes = this.separateYAxes,
+    powerOwnPlot = this.powerOwnPlot,
+    energyOwnPlot = this.energyOwnPlot,
     force = false,
   } = {}) {
     this.includeComputedPower = !!includeComputedPower;
     this.includeComputedEnergy = !!includeComputedEnergy;
+    this.combineVI = !!combineVI;
+    this.separateYAxes = !!separateYAxes;
+    this.powerOwnPlot = !!powerOwnPlot;
+    this.energyOwnPlot = !!energyOwnPlot;
     this._channels = Array.isArray(channels) ? channels : [];
     const { groups, config } = buildUsbMeterGraphConfig(this._channels, {
       includeComputedPower: this.includeComputedPower,
       includeComputedEnergy: this.includeComputedEnergy,
       pdVisible: this.pdVisible,
+      combineVI: this.combineVI,
+      separateYAxes: this.separateYAxes,
+      powerOwnPlot: this.powerOwnPlot,
+      energyOwnPlot: this.energyOwnPlot,
       getEnergyInfo: () => ({ ring: this._ring, chunks: this._histChunks }),
     });
     this._groups = groups;
-    return this._core.setConfig(config, { force });
+    const rebuilt = this._core.setConfig(config, { force });
+    if (rebuilt && ((this._ring && this._ring.n > 0) || this.histProvider)) {
+      this._core.update({ anchorEnergyNwh: this._anchorEnergyNwh, force: true });
+    }
+    return rebuilt;
   }
 
   setChannelVisible(id, visible) {
     const on = !!visible;
-    this._core._visibleBySeries.set(id, on);
+    this._core._visS.set(id, on);
     if (id === 'power_calc' && this.supportsComputedPower() && on !== this.includeComputedPower) {
       this.setSchema(this._channels, {
         includeComputedPower: on,
         includeComputedEnergy: this.includeComputedEnergy,
+        combineVI: this.combineVI,
+        separateYAxes: this.separateYAxes,
+        powerOwnPlot: this.powerOwnPlot,
+        energyOwnPlot: this.energyOwnPlot,
         force: true,
       });
       return on;
@@ -277,6 +332,10 @@ export class AdaptiveChartGroup {
       this.setSchema(this._channels, {
         includeComputedPower: this.includeComputedPower,
         includeComputedEnergy: on,
+        combineVI: this.combineVI,
+        separateYAxes: this.separateYAxes,
+        powerOwnPlot: this.powerOwnPlot,
+        energyOwnPlot: this.energyOwnPlot,
         force: true,
       });
       return on;
@@ -320,8 +379,8 @@ export class AdaptiveChartGroup {
   setWindowSeconds(s) { this._core.setWindowSeconds(s); }
   setLiveLock(live) { this._core.setLiveLock(live); }
   getLiveEdgeX() { return this._core.getLiveEdgeX(); }
-  zoomIn(factor) { this._core.zoomIn(factor); }
-  zoomOut(factor) { this._core.zoomOut(factor); }
+  zoomIn(factor) { return this._core.zoomIn(factor); }
+  zoomOut(factor) { return this._core.zoomOut(factor); }
   panFraction(fraction, opts) { return this._core.panFraction(fraction, opts); }
   followLive() { return this._core.followLive(); }
   resetYAxes() { return this._core.resetYAxes(); }

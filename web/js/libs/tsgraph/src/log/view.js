@@ -84,6 +84,93 @@ export function integrateEnergyWh(xs, ps, {
   });
 }
 
+// Segment-local, time-invariant energy integrator.
+// Splits on NaN or dt > maxGapSec and anchors each contiguous segment strictly to its
+// own immutable recorded hardware checkpoints (recNwh) so historical Wh at any fixed
+// horizontal timestamp NEVER drifts as new live samples or readout totals arrive.
+function integrateEnergySegmented(xs, power, recNwh, {
+  maxGapSec = ENERGY_MAX_GAP_S,
+  initialWh = 0,
+} = {}) {
+  const n = Math.min(xs?.length || 0, power?.length || 0);
+  const out = new Float64Array(n);
+  const raw = new Float64Array(n);
+  let runAcc = Number.isFinite(initialWh) ? initialWh : 0;
+  let i = 0;
+
+  while (i < n) {
+    if (!Number.isFinite(xs[i]) || !Number.isFinite(power[i])) {
+      out[i] = NaN;
+      i++;
+      continue;
+    }
+    const segStart = i;
+    let segEnd = i;
+    raw[segStart] = 0;
+    while (segEnd + 1 < n) {
+      const nx = xs[segEnd + 1];
+      const np = power[segEnd + 1];
+      if (!Number.isFinite(nx) || !Number.isFinite(np)) break;
+      const dt = nx - xs[segEnd];
+      if (!(dt >= 0) || dt > maxGapSec) break;
+      raw[segEnd + 1] = raw[segEnd] + 0.5 * (power[segEnd] + np) * (dt / 3600);
+      segEnd++;
+    }
+
+    const cps = [];
+    if (recNwh) {
+      for (let k = segStart; k <= segEnd; k++) {
+        const en = recNwh[k];
+        if (!Number.isFinite(en) || en === 0) continue;
+        const wh = en * 1e-9;
+        if (cps.length && cps[cps.length - 1].wh === wh) {
+          cps[cps.length - 1].idx = k;
+        } else {
+          cps.push({ idx: k, wh });
+        }
+      }
+    }
+
+    if (cps.length >= 3) {
+      const c0 = cps[0];
+      for (let k = segStart; k <= c0.idx; k++) {
+        out[k] = c0.wh - (raw[c0.idx] - raw[k]);
+      }
+      for (let ci = 0; ci + 1 < cps.length; ci++) {
+        const a = cps[ci];
+        const b = cps[ci + 1];
+        const dRaw = raw[b.idx] - raw[a.idx];
+        const residual = (b.wh - a.wh) - dRaw;
+        const spanT = Math.max(1e-9, xs[b.idx] - xs[a.idx]);
+        for (let k = a.idx + 1; k <= b.idx; k++) {
+          const tFrac = (xs[k] - xs[a.idx]) / spanT;
+          out[k] = a.wh + (raw[k] - raw[a.idx]) + tFrac * residual;
+        }
+      }
+      const cl = cps[cps.length - 1];
+      for (let k = cl.idx + 1; k <= segEnd; k++) {
+        out[k] = cl.wh + (raw[k] - raw[cl.idx]);
+      }
+      runAcc = out[segEnd];
+    } else if (cps.length >= 1) {
+      const cl = cps[cps.length - 1];
+      const off = cl.wh - raw[cl.idx];
+      for (let k = segStart; k <= segEnd; k++) {
+        out[k] = raw[k] + off;
+      }
+      runAcc = out[segEnd];
+    } else {
+      for (let k = segStart; k <= segEnd; k++) {
+        out[k] = runAcc + raw[k];
+      }
+      runAcc = out[segEnd];
+    }
+
+    i = segEnd + 1;
+  }
+  return out;
+}
+
 // Evaluates a declarative derived series spec over the built series arrays.
 export function deriveSeries(xs, ysById, yMinById, yMaxById, spec, ctx = {}) {
   const n = xs?.length || 0;
@@ -299,10 +386,19 @@ export function buildSeries(o) {
   const ringSlices = [];
   let count = 0;
   if (ring) {
+    const holes = o.holes || [];
+    const crossesHole = (t1, t2) => {
+      for (const h of holes) if (h[0] < t2 && h[1] > t1) return true;
+      return false;
+    };
     const rWindows = rawBeatsRing ? subtractIntervals(a, b + 1, rawCovered) : [[a, b + 1]];
     for (const [rw0, rw1] of rWindows) {
-      const s0 = ring.lowerBound(rw0);
-      const s1 = ring.lowerBound(rw1);
+      let s0 = ring.lowerBound(rw0);
+      let s1 = ring.lowerBound(rw1);
+      // Include one bracketing sample on each viewport edge when not crossing a hole,
+      // so zooming in narrower than the sample period (e.g. 2 SPS at 100 ms) keeps the line.
+      if (rw0 <= a && s0 > 0 && (s0 >= ring.n || ring.timeAt(s0) > rw0) && !crossesHole(ring.timeAt(s0 - 1), rw0)) s0 -= 1;
+      if (rw1 >= b && s1 > s0 && s1 < ring.n && ring.timeAt(s1 - 1) < b && !crossesHole(ring.timeAt(s1 - 1), ring.timeAt(s1))) s1 += 1;
       if (s1 > s0) {
         ringSlices.push([s0, s1]);
         count += s1 - s0;
@@ -424,11 +520,9 @@ export function buildSeries(o) {
   }
 
   const bucketOf = (t) => Math.floor((t - t0Us) / bucketUs) - firstB;
-  let lastNonZeroEnergyK = -1;
-  let lastNonZeroEnergyNwh = 0;
-  let tailLiveEnergyK = -1;
-  let tailLiveEnergyNwh = 0;
-  let hasAnyEnergy = Number.isFinite(o.anchorEnergyNwh) && o.anchorEnergyNwh !== 0;
+  const eSum = wantEnergy ? new Float64Array(nOut) : null;
+  const eW = wantEnergy ? new Float64Array(nOut) : null;
+  let hasRecEnergy = false;
   let maxRollupBucketUs = 0;
 
   const updateMinMax = (ch, k, loVal, hiVal) => {
@@ -503,11 +597,9 @@ export function buildSeries(o) {
         if (eCol) {
           const en = eCol[i];
           if (Number.isFinite(en) && en !== 0) {
-            hasAnyEnergy = true;
-            if (k >= lastNonZeroEnergyK) {
-              lastNonZeroEnergyK = k;
-              lastNonZeroEnergyNwh = en;
-            }
+            eSum[k] += en * wt;
+            eW[k] += wt;
+            hasRecEnergy = true;
           }
         }
       }
@@ -531,27 +623,53 @@ export function buildSeries(o) {
         }
         if (wantEnergy) {
           const en = ring.energyNwh[p];
-          if (k >= tailLiveEnergyK) {
-            tailLiveEnergyK = k;
-            tailLiveEnergyNwh = Number.isFinite(en) ? en : 0;
-          }
           if (Number.isFinite(en) && en !== 0) {
-            hasAnyEnergy = true;
-            if (k >= lastNonZeroEnergyK) {
-              lastNonZeroEnergyK = k;
-              lastNonZeroEnergyNwh = en;
-            }
+            eSum[k] += en;
+            eW[k] += 1;
+            hasRecEnergy = true;
           }
         }
       }
     }
   }
 
+  const broken = new Uint8Array(nOut);
   for (const br of o.breaks || []) {
     if (br.kind === 'refining') continue;
     const k0 = Math.ceil((br.from - t0Us) / bucketUs) - firstB;
     const k1 = Math.floor((br.to - t0Us) / bucketUs) - firstB - 1;
-    for (let k = Math.max(0, k0); k <= Math.min(nOut - 1, k1); k++) w[k] = 0;
+    for (let k = Math.max(0, k0); k <= Math.min(nOut - 1, k1); k++) {
+      w[k] = 0;
+      broken[k] = 1;
+    }
+  }
+
+  // Compact out empty buckets that are NOT inside an explicit break (e.g. a
+  // lower-rate 2/10 SPS segment sharing a window with a 1000 SPS segment, or
+  // transiently dropped samples). Leaving empty non-broken buckets as NaN
+  // turns sparse segments into isolated NaN-separated points with no line!
+  const keptIdx = [];
+  const oldToNew = new Int32Array(nOut).fill(-1);
+  let sawValid = false;
+  let pendingBreakK = -1;
+  for (let k = 0; k < nOut; k++) {
+    if (w[k] > 0) {
+      if (sawValid && pendingBreakK >= 0) {
+        keptIdx.push(-1 - pendingBreakK); // single NaN break sentinel
+        pendingBreakK = -1;
+      }
+      oldToNew[k] = keptIdx.length;
+      keptIdx.push(k);
+      sawValid = true;
+    } else if (broken[k] && sawValid && pendingBreakK < 0) {
+      pendingBreakK = k;
+    }
+  }
+  const nComp = keptIdx.length;
+  const xsOut = new Float64Array(nComp);
+  for (let j = 0; j < nComp; j++) {
+    const srcK = keptIdx[j] >= 0 ? keptIdx[j] : (-1 - keptIdx[j]);
+    xsOut[j] = xs[srcK];
   }
 
   const ys = new Array(nCh).fill(null);
@@ -568,25 +686,26 @@ export function buildSeries(o) {
     const s = sums.get(ch);
     const mn = mins.get(ch);
     const mx = maxs.get(ch);
-    const y = new Float64Array(nOut);
-    const yMin = new Float64Array(nOut);
-    const yMax = new Float64Array(nOut);
+    const y = new Float64Array(nComp);
+    const yMin = new Float64Array(nComp);
+    const yMax = new Float64Array(nComp);
     let clo = Infinity;
     let chi = -Infinity;
-    for (let k = 0; k < nOut; k++) {
-      if (w[k] > 0) {
+    for (let j = 0; j < nComp; j++) {
+      const k = keptIdx[j];
+      if (k >= 0 && w[k] > 0) {
         const val = s[k] / w[k];
         const loV = Number.isFinite(mn[k]) ? Math.min(val, mn[k]) : val;
         const hiV = Number.isFinite(mx[k]) ? Math.max(val, mx[k]) : val;
-        y[k] = val;
-        yMin[k] = loV;
-        yMax[k] = hiV;
+        y[j] = val;
+        yMin[j] = loV;
+        yMax[j] = hiV;
         if (loV < clo) clo = loV;
         if (hiV > chi) chi = hiV;
       } else {
-        y[k] = NaN;
-        yMin[k] = NaN;
-        yMax[k] = NaN;
+        y[j] = NaN;
+        yMin[j] = NaN;
+        yMax[j] = NaN;
       }
     }
     if (ch === CH_IDX_POWER) powerMean = y;
@@ -607,32 +726,22 @@ export function buildSeries(o) {
   const bucketS = bucketUs * 1e-6;
   if (wantEnergy && powerMean) {
     const rollupS = maxRollupBucketUs * 1e-6;
-    const liveTailInView = !!(ring && r1 === ring.n && ring.n > 0);
-    let anchorWh = null;
-    let anchorIdx = -1;
-    if (tailLiveEnergyK >= 0 && tailLiveEnergyNwh !== 0 && w[tailLiveEnergyK] > 0) {
-      anchorWh = tailLiveEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyK;
-    } else if (hasAnyEnergy && liveTailInView && Number.isFinite(o.anchorEnergyNwh)) {
-      anchorWh = o.anchorEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyK >= 0 && w[tailLiveEnergyK] > 0 ? tailLiveEnergyK : -1;
-    } else if (lastNonZeroEnergyK >= 0 && w[lastNonZeroEnergyK] > 0) {
-      anchorWh = lastNonZeroEnergyNwh * 1e-9;
-      anchorIdx = lastNonZeroEnergyK;
+    const recNwh = new Float64Array(nComp);
+    for (let j = 0; j < nComp; j++) {
+      const k = keptIdx[j];
+      recNwh[j] = (k >= 0 && eW[k] > 0) ? (eSum[k] / eW[k]) : NaN;
     }
-    const initialWh = (anchorWh === null && ring && r0 > 0 && !segs.length)
+    const initialWh = (!hasRecEnergy && ring && r0 > 0 && !segs.length)
       ? integrateRingPrefixWh(ring, r0, maxGapSec)
       : 0;
-    const ey = integrateEnergyWh(xs, powerMean, {
+    const ey = integrateEnergySegmented(xsOut, powerMean, recNwh, {
       maxGapSec: Math.max(maxGapSec, bucketS * 1.5, rollupS * 1.5),
       initialWh,
-      anchorWh,
-      anchorIdx,
     });
     let elo = Infinity;
     let ehi = -Infinity;
-    for (let k = 0; k < nOut; k++) {
-      const val = ey[k];
+    for (let j = 0; j < nComp; j++) {
+      const val = ey[j];
       if (val < elo) elo = val;
       if (val > ehi) ehi = val;
     }
@@ -642,7 +751,7 @@ export function buildSeries(o) {
   }
 
   return finalizeDeclarativeSeries(
-    { xs, ys, lo, hi, ysMap, yMinMap, yMaxMap, loMap, hiMap, bucketed: true, points: count },
+    { xs: xsOut, ys, lo, hi, ysMap, yMinMap, yMaxMap, loMap, hiMap, bucketed: true, points: count },
     o,
     maxRollupBucketUs,
     bucketS,
@@ -668,6 +777,7 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
     maxOutMap.set(ch, new Float64Array(room));
   }
   const pArr = wantEnergy ? new Float64Array(room) : null;
+  const recNwh = wantEnergy ? new Float64Array(room) : null;
 
   let n = 0;
   let prevT = -Infinity;
@@ -728,16 +838,16 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
     return false;
   };
 
-  let lastNonZeroEnergyIdx = -1;
-  let lastNonZeroEnergyNwh = 0;
-  let tailLiveEnergyIdx = -1;
-  let tailLiveEnergyNwh = 0;
-  let hasAnyEnergy = Number.isFinite(o.anchorEnergyNwh) && o.anchorEnergyNwh !== 0;
+  let hasRecEnergy = false;
 
+  let prevDt = 0;
   const put = (t, curBucketUs, get, getMin, getMax, getEnergy, isLive) => {
     const seamTol = (!prevIsLive && isLive) ? Math.max(histCadenceUs, liveCadenceUs) : 0;
-    const effGapUs = Math.max(gapUs, prevBucketUs * 2.5, curBucketUs * 2.5, seamTol);
-    if (n > 0 && (t - prevT > effGapUs || across(prevT, t))) {
+    // Floor at 2s (and 6x local step) so mixed-rate transitions (e.g. 50/1000 SPS -> 2 SPS)
+    // or a handful of dropped samples never inject spurious NaN breaks that erase the line.
+    const effGapUs = Math.max(2_000_000, gapUs, prevDt * 6, prevBucketUs * 2.5, curBucketUs * 2.5, seamTol);
+    const dt = prevT > -Infinity ? (t - prevT) : 0;
+    if (n > 0 && (dt > effGapUs || across(prevT, t))) {
       xs[n] = ((prevT + t) / 2 - t0Us) * 1e-6;
       for (let ci = 0; ci < directChs.length; ci++) {
         const ch = directChs[ci];
@@ -746,8 +856,10 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
         maxOutMap.get(ch)[n] = NaN;
       }
       if (pArr) pArr[n] = NaN;
+      if (recNwh) recNwh[n] = NaN;
       n++;
     }
+    if (dt > 0 && dt <= effGapUs) prevDt = dt;
     xs[n] = (t - t0Us) * 1e-6;
     for (let ci = 0; ci < directChs.length; ci++) {
       const ch = directChs[ci];
@@ -759,14 +871,11 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
     if (pArr) {
       pArr[n] = get(CH_IDX_POWER);
       const en = getEnergy ? getEnergy() : 0;
-      if (isLive) {
-        tailLiveEnergyIdx = n;
-        tailLiveEnergyNwh = Number.isFinite(en) ? en : 0;
-      }
       if (Number.isFinite(en) && en !== 0) {
-        hasAnyEnergy = true;
-        lastNonZeroEnergyIdx = n;
-        lastNonZeroEnergyNwh = en;
+        recNwh[n] = en;
+        hasRecEnergy = true;
+      } else {
+        recNwh[n] = NaN;
       }
     }
     n++;
@@ -891,28 +1000,13 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
 
   const xsSub = xs.subarray(0, n);
   if (wantEnergy && pArr) {
-    const liveTailInView = !!(ring && r1 === ring.n && ring.n > 0);
-    let anchorWh = null;
-    let anchorIdx = -1;
-    if (tailLiveEnergyIdx >= 0 && tailLiveEnergyNwh !== 0) {
-      anchorWh = tailLiveEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyIdx;
-    } else if (hasAnyEnergy && liveTailInView && Number.isFinite(o.anchorEnergyNwh)) {
-      anchorWh = o.anchorEnergyNwh * 1e-9;
-      anchorIdx = tailLiveEnergyIdx;
-    } else if (lastNonZeroEnergyIdx >= 0) {
-      anchorWh = lastNonZeroEnergyNwh * 1e-9;
-      anchorIdx = lastNonZeroEnergyIdx;
-    }
-    const initialWh = (anchorWh === null && ring && r0 > 0 && !segs.length)
+    const initialWh = (!hasRecEnergy && ring && r0 > 0 && !segs.length)
       ? integrateRingPrefixWh(ring, r0, maxGapSec)
       : 0;
     const rollupS = maxRollupBucketUs * 1e-6;
-    const ey = integrateEnergyWh(xsSub, pArr.subarray(0, n), {
+    const ey = integrateEnergySegmented(xsSub, pArr.subarray(0, n), recNwh.subarray(0, n), {
       maxGapSec: Math.max(maxGapSec, rollupS * 1.5),
       initialWh,
-      anchorWh,
-      anchorIdx,
     });
     let elo = Infinity;
     let ehi = -Infinity;
@@ -935,17 +1029,28 @@ function direct(o, segs, ring, ringSlices, r0, r1, count, channels, nCh, vbusIdx
 }
 
 export function energyAt(t, ring, chunks) {
-  if (ring && ring.n && t >= ring.timeAt(0)) {
+  let bestDist = Infinity;
+  let bestVal = NaN;
+  if (ring && ring.n && t >= ring.timeAt(0) && t <= ring.timeAt(ring.n - 1) + 2_000_000) {
     let i = ring.lowerBound(t);
     if (i >= ring.n) i = ring.n - 1;
     else if (i > 0 && Math.abs(ring.timeAt(i - 1) - t) <= Math.abs(ring.timeAt(i) - t)) i -= 1;
-    return ring.energyNwh[ring.at(i)];
+    const d = Math.abs(ring.timeAt(i) - t);
+    if (d <= 2_000_000) {
+      bestDist = d;
+      bestVal = ring.energyNwh[ring.at(i)];
+    }
   }
   for (const c of chunks || []) {
     if (!c.energy || !c.n || t < c.t[0] || t > c.t[c.n - 1] + (c.bucketUs || 0)) continue;
     let i = lowerBound(c.t, c.n, t);
     if (i >= c.n) i = c.n - 1;
-    return c.energy[i];
+    else if (i > 0 && Math.abs(c.t[i - 1] - t) <= Math.abs(c.t[i] - t)) i -= 1;
+    const d = Math.abs(c.t[i] - t);
+    if (d < bestDist && Number.isFinite(c.energy[i]) && c.energy[i] !== 0) {
+      bestDist = d;
+      bestVal = c.energy[i];
+    }
   }
-  return NaN;
+  return bestVal;
 }

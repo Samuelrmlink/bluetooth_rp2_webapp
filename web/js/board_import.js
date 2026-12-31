@@ -166,7 +166,7 @@ export async function rewriteModuleSpecifiers(source, resolveSpec) {
   //   import"spec"
   //   export{x}from"spec" / export*from"spec" / export*as ns from"spec"
   //   import("spec")
-  const RE = /((?<![.\w$])import(?:\s*\{[^'"();]*\}\s*\bfrom\s*|\s*\*\s*as\s+[\w$]+\s+\bfrom\s*|\s+[\w$]+(?:\s*,\s*(?:\{[^'"();]*\}\s*|\*\s*as\s+[\w$]+\s+)|\s+)\bfrom\s*|\s*\(\s*|\s*)|(?<![.\w$])export(?:\s*\{[^'"();]*\}|\s*\*(?:\s*as\s+[\w$]+)?)\s*\bfrom\s*)(['"])([^'"]+)\2/g;
+  const RE = /((?<![.\w$'"])import(?:\s*\{[^'"();]*\}\s*\bfrom\s*|\s*\*\s*as\s+[\w$]+\s+\bfrom\s*|\s+[\w$]+(?:\s*,\s*(?:\{[^'"();]*\}\s*|\*\s*as\s+[\w$]+\s+)|\s+)\bfrom\s*|\s*\(\s*|\s*)|(?<![.\w$'"])export(?:\s*\{[^'"();]*\}|\s*\*(?:\s*as\s+[\w$]+)?)\s*\bfrom\s*)(['"])([^'"]+)\2/g;
   const DYN_PREFIX_RE = /^import\s*\(\s*$/;
   const matches = [];
   let m;

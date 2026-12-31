@@ -1,18 +1,28 @@
 // Shared Adaptive USB Meter Graph Window (`usb_meter.graph`).
 //
-// - Dynamically adapts subplots, channel toggles, Y-locks, and tooltips to the
-//   selected meter's `channels[]` schema (KM003C, KM001, future meters).
+// - Built on the boot-loaded BTGW MenuBar framework (`app.ui.createMenuBar`):
+//   File | Data | View | Logging | Help + compact right-side status readout.
+// - Corner `Live` overlay button inside the graph viewport (targeted shortcut
+//   exception mirroring `View -> Follow Live` for right-edge live lock).
 // - Seamless Live + Backlog Stitching via usb_meter.log_query on pan-left,
 //   zoom-in on throttled transports (BLE/Serial/Peer), and wake from sleep.
-// - Visibility & transport-aware subscription leases via onShow/onHide.
 
 import { AdaptiveChartGroup, WINDOW_OPTIONS, ENERGY_CHANNEL_ID, ENERGY_CHANNEL_SPEC } from '../chart.js';
-import { syncSelectOptions } from '../host-deps.js';
 import { WIN_IDS } from '../state.js';
 import { TIERS } from '../log/planner.js';
 import { chooseViewportTier, sourceTiersMask } from '../log/viewport-loader.js';
 import { formatSpanLabel, nearestWindowIndex } from '../../../../../../../web/js/libs/tsgraph/src/config.js';
 import { attachGraphKeyboard, standardGraphHints } from '../../../../../../../web/js/libs/tsgraph/src/keyboard.js';
+import { MenuBar } from '../../../../../../../web/js/controls/menubar.js';
+import { askConfirm } from '../../../../../../../web/js/controls/confirm.js';
+import {
+  buildDataMenuSpec,
+  buildLoggingMenuSpec,
+  buildMetersSubmenuItems,
+  buildRatesSubmenuItems,
+  populateSharedMeterStates,
+  handleSharedMeterAction,
+} from './meter-menus.js';
 
 export { formatSpanLabel, nearestWindowIndex };
 
@@ -24,13 +34,102 @@ const TIER_LABELS = Object.freeze({
   t1m:    '1m',
 });
 
+const LAYOUT_PREF_KEY = 'usb-meter.graph.layout';
+const GRAPH_PREF_KEY = 'btgw.usbMeter.graphPrefs';
+
+function loadGraphPrefs() {
+  const defLayout = { combineVI: true, separateYAxes: false, powerOwnPlot: false, energyOwnPlot: false };
+  const def = {
+    layout: { ...defLayout },
+    powerEnabled: false,
+    energyEnabled: false,
+    pdVisible: false,
+    windowSeconds: WINDOW_OPTIONS[3] || 10,
+    channels: {},
+    limits: {},
+  };
+  try {
+    if (typeof localStorage === 'undefined') return def;
+    const raw = JSON.parse(localStorage.getItem(GRAPH_PREF_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      const l = raw.layout && typeof raw.layout === 'object' ? raw.layout : raw;
+      const channels = {};
+      if (raw.channels && typeof raw.channels === 'object') {
+        for (const [k, v] of Object.entries(raw.channels)) {
+          if (typeof v === 'boolean') channels[k] = v;
+        }
+      }
+      const limits = {};
+      if (raw.limits && typeof raw.limits === 'object') {
+        for (const [k, v] of Object.entries(raw.limits)) {
+          if (!v || typeof v !== 'object' || v.mode === 'auto') continue;
+          const min = v.min != null && Number.isFinite(Number(v.min)) ? Number(v.min) : null;
+          const max = v.max != null && Number.isFinite(Number(v.max)) ? Number(v.max) : null;
+          if (min === null && max === null) continue;
+          if (min !== null && max !== null && max <= min) continue;
+          limits[k] = { mode: v.mode === 'lock' ? 'lock' : 'manual', min, max };
+        }
+      }
+      const winSec = Number(raw.windowSeconds);
+      return {
+        layout: {
+          combineVI: l.combineVI !== undefined ? !!l.combineVI : true,
+          separateYAxes: !!l.separateYAxes,
+          powerOwnPlot: !!l.powerOwnPlot,
+          energyOwnPlot: !!l.energyOwnPlot,
+        },
+        powerEnabled: !!raw.powerEnabled,
+        energyEnabled: !!raw.energyEnabled,
+        pdVisible: !!raw.pdVisible,
+        windowSeconds: Number.isFinite(winSec) && winSec > 0 ? winSec : def.windowSeconds,
+        channels,
+        limits,
+      };
+    }
+    // Migrate legacy layout-only preference key if present
+    const legacy = JSON.parse(localStorage.getItem(LAYOUT_PREF_KEY) || 'null');
+    if (legacy && typeof legacy === 'object') {
+      def.layout = {
+        combineVI: legacy.combineVI !== undefined ? !!legacy.combineVI : true,
+        separateYAxes: !!legacy.separateYAxes,
+        powerOwnPlot: !!legacy.powerOwnPlot,
+        energyOwnPlot: !!legacy.energyOwnPlot,
+      };
+    }
+    return def;
+  } catch {
+    return def;
+  }
+}
+
+function saveGraphPrefs(prefs) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(GRAPH_PREF_KEY, JSON.stringify({
+      layout: {
+        combineVI: !!prefs.layout?.combineVI,
+        separateYAxes: !!prefs.layout?.separateYAxes,
+        powerOwnPlot: !!prefs.layout?.powerOwnPlot,
+        energyOwnPlot: !!prefs.layout?.energyOwnPlot,
+      },
+      powerEnabled: !!prefs.powerEnabled,
+      energyEnabled: !!prefs.energyEnabled,
+      pdVisible: !!prefs.pdVisible,
+      windowSeconds: Number(prefs.windowSeconds) || 10,
+      channels: prefs.channels || {},
+      limits: prefs.limits || {},
+    }));
+  } catch {}
+}
+
 export class UsbMeterGraphWindow {
   constructor(el, store) {
     this.el = el;
     this.store = store;
     this.app = store.app;
     this._visible = false;
-    this._windowIdx = 3; // 10s default
+    this._prefs = loadGraphPrefs();
+    this._windowIdx = nearestWindowIndex(this._prefs.windowSeconds);
     this._syncingSlider = false;
     this._sourceId = '';
     this._lastStatusText = '';
@@ -40,70 +139,50 @@ export class UsbMeterGraphWindow {
     this._lastHealMs = 0;
     this._healAttempts = 0;
     this._healSig = '';
+    this._layoutPref = this._prefs.layout;
+    this._powerEnabled = !!this._prefs.powerEnabled;
+    this._energyEnabled = !!this._prefs.energyEnabled;
 
     el.innerHTML = `
       <div class="um-pane">
-        <div class="um-bar">
-          <select class="um-g-src" aria-label="Meter or capture"></select>
-          <select class="um-g-rate" aria-label="Sample rate" title="Meter sample rate" hidden></select>
-          <button type="button" class="pane-btn um-g-settings-btn" title="Graph channels, axes &amp; resolution tiers (Alt+,)">Channels ▾</button>
-          <button type="button" class="pane-btn um-g-limits-btn" title="Manual Y-axis min/max limits">Limits ▾</button>
-          <button type="button" class="live-btn um-live-btn" aria-pressed="true">Live</button>
-          <button type="button" class="pane-btn um-g-rec-btn" title="Start / pause SD card recording">● Rec</button>
-          <button type="button" class="pane-btn um-g-rec-stop" title="Stop and save current SD session">■</button>
-          <button type="button" class="pane-btn um-g-reset-wh" title="Reset meter energy counter">Reset Wh</button>
-          <button type="button" class="pane-btn um-g-log-btn" title="Device logging, browser cache &amp; CSV export">Log</button>
-          <span class="um-g-win-lbl dim">10s</span>
-          <span class="um-spacer"></span>
-          <span class="um-g-status dim"></span>
-        </div>
-        <div class="pane-settings um-g-settings" hidden>
-          <div class="um-row um-g-chans"></div>
-          <div class="um-row">
-            <label>Window <input type="range" class="um-g-slider" min="0" max="${WINDOW_OPTIONS.length - 1}" value="3"></label>
-            <span class="um-g-win-val dim">10s</span>
-          </div>
-          <div class="um-row um-g-locks"></div>
-          <div class="um-row um-g-tiers"></div>
-          <div class="um-row">
-            <label><input type="checkbox" class="um-g-pd-cb"> Show PD markers</label>
-            <label><input type="checkbox" class="um-g-pwr-cb"> Computed Power (W)</label>
-            <label title="Fetch raw / 100ms detail when zooming in; untick to stay on coarse rollups (saves BLE/UART bandwidth)"><input type="checkbox" class="um-g-hires-cb"> Stream high-res on zoom</label>
-          </div>
-        </div>
+        <div class="um-g-bar-host"></div>
         <div class="pane-settings um-g-limits" hidden></div>
         <div class="tsg-inspect-bar" hidden></div>
-        <div class="um-plot-area tsg-plot-area"></div>
+        <div class="um-plot-wrap">
+          <button type="button" class="um-live-corner um-live-btn" aria-pressed="true" title="Toggle right-edge live lock (View → Follow Live)">Live</button>
+          <div class="um-plot-area tsg-plot-area"></div>
+        </div>
       </div>`;
 
     const q = (s) => el.querySelector(s);
-    this._srcSel = q('.um-g-src');
-    this._rateSel = q('.um-g-rate');
-    this._settingsBtn = q('.um-g-settings-btn');
-    this._settingsEl = q('.um-g-settings');
-    this._limitsBtn = q('.um-g-limits-btn');
+    this._barHost = q('.um-g-bar-host');
     this._limitsEl = q('.um-g-limits');
-    this._chansEl = q('.um-g-chans');
-    this._locksEl = q('.um-g-locks');
-    this._tiersEl = q('.um-g-tiers');
-    this._liveBtn = q('.um-live-btn');
-    this._recBtn = q('.um-g-rec-btn');
-    this._recStopBtn = q('.um-g-rec-stop');
-    this._resetWhBtn = q('.um-g-reset-wh');
-    this._logBtn = q('.um-g-log-btn');
-    this._slider = q('.um-g-slider');
-    this._winLbl = q('.um-g-win-lbl');
-    this._winVal = q('.um-g-win-val');
-    this._pdCb = q('.um-g-pd-cb');
-    this._pwrCb = q('.um-g-pwr-cb');
-    this._hiResCb = q('.um-g-hires-cb');
-    if (this._hiResCb) this._hiResCb.checked = !!store.highResEnabled;
-    this._statusEl = q('.um-g-status');
+    this._liveBtn = q('.um-live-corner');
     this._inspectBar = q('.tsg-inspect-bar');
     this._plotArea = q('.um-plot-area');
 
+    this._statusEl = document.createElement('span');
+    this._statusEl.className = 'um-g-status um-g-status-slot dim';
+
+    // Window slider widget (lives inside View -> Show -> Time Window submenu)
+    this._slider = document.createElement('input');
+    this._slider.type = 'range';
+    this._slider.className = 'um-g-slider';
+    this._slider.min = '0';
+    this._slider.max = String(WINDOW_OPTIONS.length - 1);
+    this._slider.value = String(this._windowIdx);
+    this._winVal = document.createElement('span');
+    this._winVal.className = 'um-g-win-val dim';
+    this._winVal.textContent = formatSpanLabel(this._prefs.windowSeconds || WINDOW_OPTIONS[this._windowIdx]);
+
+    this._buildMenuBar();
+
     this.chart = new AdaptiveChartGroup(this._plotArea, {
       inspectBarEl: this._inspectBar,
+      combineVI: this._layoutPref.combineVI,
+      separateYAxes: this._layoutPref.separateYAxes,
+      powerOwnPlot: this._layoutPref.powerOwnPlot,
+      energyOwnPlot: this._layoutPref.energyOwnPlot,
       onEventPick: (pick) => {
         if (!pick) return;
         this.store.setEventSelection(pick.isUsb ? -1 : pick.idx, pick.isUsb ? pick.idx : -1);
@@ -111,35 +190,54 @@ export class UsbMeterGraphWindow {
       },
       onLiveChange: (live) => {
         this._paintLiveBtn(live);
+        this.menuBar?.sync();
       },
       onWindowChange: (spanSeconds) => this._syncWindowUi(spanSeconds),
       onViewChange: (view) => this._onViewChange(view),
     });
+
+    // Restore persisted graph filter / channel / limit / PD marker / time window prefs
+    this.chart.windowSeconds = this._prefs.windowSeconds || WINDOW_OPTIONS[this._windowIdx] || 10;
+    for (const [chId, vis] of Object.entries(this._prefs.channels || {})) {
+      this.chart.setChannelVisible(chId, !!vis);
+    }
+    if (this._energyEnabled) {
+      this.chart.setChannelVisible(ENERGY_CHANNEL_ID, true);
+    }
+    if (this._prefs.pdVisible) {
+      this.chart.setPdVisible(true);
+      this.store.graphPdVisible = true;
+    }
+    for (const [axisKey, lim] of Object.entries(this._prefs.limits || {})) {
+      this.chart.setAxisLimit(axisKey, lim);
+    }
 
     this.chart.histProvider = (a, b, plotPx) => this.store.histChunksForSession(this.store.getSource(), a, b, plotPx);
     this.chart.bandsProvider = (a, b, plotPx) => this.store.bandsForSession(this.store.getSource(), a, b, plotPx);
     this.chart.holesProvider = () => this.store.getSource()?.ringHoles || null;
 
     this._wireControls();
-    this._mountMenuBar();
     this._kbd = attachGraphKeyboard(this.chart, {
       scopeEl: this.el,
       plotEl: this._plotArea,
-      anchorEl: this.menuBar?.el || this._settingsBtn,
+      anchorEl: this.menuBar?.el?.querySelector('[data-menu="view"]') || this.menuBar?.el || this._plotArea,
       popoverHost: this.app?.popover || null,
       paneId: `${WIN_IDS.GRAPH}-chpicker`,
       canFollowLive: () => this.store.getSource()?.kind === 'meter',
-      onChannelsChange: ({ visible } = {}) => {
-        if (this._pwrCb) this._pwrCb.checked = !!this.chart.includeComputedPower;
-        this._rebuildSettingsControls();
+      onChannelsChange: ({ id, visible } = {}) => {
+        if (id === 'power_calc') this._powerEnabled = !!this.chart.includeComputedPower;
+        else if (id === ENERGY_CHANNEL_ID) this._energyEnabled = !!this.chart.includeComputedEnergy;
+        else if (id) this._prefs.channels[id] = !!visible;
+        this._savePrefs();
+        this._rebuildChannelsSubmenu();
         this._rebuildLimitsControls();
         this.menuBar?.sync();
         if (visible) this._triggerViewportLoad({ immediate: false });
       },
       onLimitsReset: () => {
+        this._prefs.limits = {};
+        this._savePrefs();
         this._rebuildLimitsControls();
-        this._syncLimitsHighlight();
-        this._syncLockCheckboxes();
         this.menuBar?.sync();
       },
       onViewAction: () => {
@@ -153,26 +251,32 @@ export class UsbMeterGraphWindow {
       },
     });
     if (this.app?.keys) this._kbd.attachKeys(this.app.keys);
-
     this._unsub = store.subscribe((reason) => {
-      if (reason === 'view-window') return; // avoid redraw feedback loop from our own setViewWindow()
+      if (reason === 'view-window') return;
       if (reason === 'event-selection') {
         this.chart.setSelection(this.store.selectedPd, this.store.selectedUsb);
         return;
       }
       if (reason === 'highres') {
-        if (this._hiResCb) this._hiResCb.checked = !!this.store.highResEnabled;
-        this._rebuildTierControls();
+        this._rebuildHistorySubmenu();
+        this.menuBar?.sync();
         this.chart.dirty = true;
         return;
       }
+      if (reason === 'resume' || reason === 'gap') {
+        this._healSig = '';
+        this._healAttempts = 0;
+        this._continueRetries = 0;
+        this.chart.dirty = true;
+        if (this._visible) {
+          this._triggerViewportLoad({ immediate: true });
+        }
+        return;
+      }
       if (reason === 'samples' && !this.chart.live) {
-        // When paused viewing old history, ignore out-of-view live samples to avoid 10 Hz redraw churn
         const cur = this.store.getSource();
         const lv = this.chart.lastView;
-        if (cur?.kind === 'meter' && lv && lv.b > lv.a && cur.ring?.n > 2 && cur.lastLiveUs > lv.b) {
-          return;
-        }
+        if (cur?.kind === 'meter' && lv && lv.b > lv.a && cur.ring?.n > 2 && cur.lastLiveUs > lv.b) return;
       }
       this.chart.dirty = true;
       if (reason === 'selection' || reason === 'meters' || reason === 'list' || reason === 'offline') {
@@ -184,7 +288,7 @@ export class UsbMeterGraphWindow {
       active: !!this._kbd?.isActive,
       hasChannels: true,
       canFollow: this.store.getSource()?.kind === 'meter',
-      extra: [{ keys: 'Alt+,', label: 'settings' }],
+      extra: [{ keys: 'Alt+U', label: 'menu bar' }],
     })) || null;
   }
 
@@ -193,277 +297,458 @@ export class UsbMeterGraphWindow {
   }
 
   openChannelPicker(anchor = null) {
-    return this._kbd?.openChannelPicker(anchor || this._menuAnchor() || this._plotArea) || null;
+    return this._kbd?.openChannelPicker(anchor || this.menuBar?.el?.querySelector('[data-menu="view"]') || this.menuBar?.el || this._plotArea) || null;
   }
 
-  _menuAnchor() {
-    if (this.menuBar?.el?.isConnected) return this.menuBar.el;
-    return this._settingsBtn?.isConnected ? this._settingsBtn : this.el;
-  }
-
-  _mountMenuBar() {
-    if (typeof this.app?.ui?.createMenuBar !== 'function') {
-      this.menuBar = null;
-      return;
-    }
-    const bar = this.el.querySelector('.um-bar');
-    if (!bar) {
-      this.menuBar = null;
-      return;
-    }
-    const recWrap = document.createElement('span');
-    recWrap.className = 'um-g-rec-wrap';
-    recWrap.style.display = 'inline-flex';
-    recWrap.style.alignItems = 'center';
-    recWrap.style.gap = '3px';
-    recWrap.append(this._recBtn, this._recStopBtn);
-
+  _buildMenuBar() {
     const menus = [
       {
-        id: 'graph',
-        label: 'Graph',
-        title: 'Channels, Y-axis limits, zoom, pan, and live follow',
+        id: 'file',
+        label: 'File',
+        title: 'Open captures and export logs',
         items: [
-          { act: 'graph:channels', label: 'Channels & Axes…', keys: 'y' },
-          { act: 'graph:settings', label: 'Settings & Tiers…', keys: 'Alt+,' },
-          { act: 'graph:limits', label: 'Y-Axis Limits…' },
-          { act: 'graph:reset-y', label: 'Reset Y Limits', keys: '0' },
-          '-',
-          { act: 'graph:live', label: 'Follow Live', check: true, keys: 'f' },
-          { act: 'graph:zoom-in', label: 'Zoom In', keys: '+' },
-          { act: 'graph:zoom-out', label: 'Zoom Out', keys: '-' },
-          { act: 'graph:pan-left', label: 'Pan Earlier', keys: '[' },
-          { act: 'graph:pan-right', label: 'Pan Later', keys: ']' },
+          { act: 'open-log', label: 'Open Local Capture…', icon: 'upload', short: 'Open' },
+          { act: 'open-export', label: 'Export CSV / Manage Logs…', icon: 'download', short: 'Export' },
         ],
       },
-      {
-        id: 'capture',
-        label: 'Capture',
-        title: 'SD card recording, energy counter, and log export',
-        items: [
-          { act: 'capture:rec', label: 'Start / Pause Recording' },
-          { act: 'capture:stop', label: 'Stop & Save Session' },
-          '-',
-          { act: 'capture:reset-wh', label: 'Reset Energy (Wh)', danger: true },
-          { act: 'capture:log', label: 'Log & Export…' },
-        ],
-      },
+      buildDataMenuSpec({ includeResetWh: false }),
       {
         id: 'view',
         label: 'View',
-        title: 'Overlays, resolution tiers, and toolbar layout',
+        title: 'Channels, overlays, independent graphs, axes, and toolbar',
         items: [
-          { act: 'view:pd', label: 'Show PD Markers', check: true, keepOpen: true },
-          { act: 'view:pwr', label: 'Computed Power (W)', check: true, keepOpen: true },
-          { act: 'view:hires', label: 'Stream High-Res on Zoom', check: true, keepOpen: true },
+          { act: 'live', label: 'Follow Live', check: true, keepOpen: true, keys: 'L', short: 'Live' },
+          { sub: 'channels', label: 'Channels', open: false, items: [] },
+          '-',
+          { group: 'Show' },
+          { act: 'show-pd', label: 'PD Markers', check: true, keepOpen: true, short: 'PD' },
+          { act: `ch:${ENERGY_CHANNEL_ID}`, label: 'Total Computed Energy (Wh)', check: true, keepOpen: true, short: 'Wh' },
+          { act: 'open-limits', label: 'Y-Axis Limits…', short: 'Limits' },
+          {
+            sub: 'window',
+            label: 'Time Window',
+            open: false,
+            items: [
+              {
+                widget: 'win-slider',
+                render: (host) => {
+                  const row = document.createElement('div');
+                  row.className = 'um-win-slider-row';
+                  row.append(this._slider, this._winVal);
+                  host.replaceChildren(row);
+                },
+              },
+            ],
+          },
+          { sub: 'history', label: 'History Detail', open: false, items: [] },
+          '-',
+          { group: 'Independent Graphs' },
+          { act: 'ind-split-vi', label: 'Separate Voltage / Current Graphs', check: true, keepOpen: true, short: 'Split V/I' },
+          { act: 'ind-power-own', label: 'Computed Power (W) on Own Graph', check: true, keepOpen: true, short: 'Power Plot' },
+          { act: 'ind-energy-own', label: 'Total Computed Energy (Wh) on Own Graph', check: true, keepOpen: true, short: 'Wh Plot' },
+          { act: 'ind-multi-y', label: 'Multi-Y-Axis Left Legends', check: true, keepOpen: true, short: 'Left Axes' },
           '-',
           { act: 'custombar', label: 'Customize toolbar…' },
         ],
       },
+      buildLoggingMenuSpec({ includeResetWh: true }),
     ];
 
-    this.menuBar = this.app.ui.createMenuBar({
-      id: WIN_IDS.GRAPH,
-      prefKey: 'usbMeterGraphBar',
+    const opts = {
+      id: 'usb_meter.graph',
       menus,
-      slots: {
-        src: this._srcSel,
-        rate: this._rateSel,
-        live: this._liveBtn,
-        rec: recWrap,
-        win: this._winLbl,
-        status: this._statusEl,
-      },
-      slotMeta: [
-        { id: 'src', label: 'Meter / capture selector', face: 'KM003C ▾' },
-        { id: 'rate', label: 'Sample rate', face: '10 SPS ▾' },
-        { id: 'live', label: 'Live follow toggle', face: 'Live' },
-        { id: 'rec', label: 'SD record / stop buttons', face: '● Rec ■' },
-        { id: 'win', label: 'Time window span', face: '10s' },
-        { id: 'status', label: 'Status text', face: 'Ready' },
-      ],
+      slots: { status: this._statusEl },
+      slotMeta: [{ id: 'status', label: 'Meter status readout', face: 'Status' }],
       defaultLayout: {
-        left: ['m:graph', 'm:capture', 'm:view', 'src', 'rate'],
+        left: ['m:file', 'm:data', 'm:view', 'm:logging'],
         center: [],
-        right: ['live', 'rec', 'win', 'status'],
+        right: ['status'],
       },
       fixed: ['m:view'],
       customizable: true,
-      getStates: () => this._menuStates(),
+      getStates: () => this._actionStates(),
+      onOpenMenu: (which) => this._onOpenMenu(which),
       onAction: (act) => this._onMenuAction(act),
-    });
-    bar.replaceWith(this.menuBar.el);
-    this.menuBar.sync();
+    };
+    this.menuBar = this.app?.ui?.createMenuBar
+      ? this.app.ui.createMenuBar(opts)
+      : new MenuBar(this.app, opts);
+    this._barHost.appendChild(this.menuBar.el);
   }
 
-  _menuStates() {
-    const cur = this.store.getSource();
-    const isMeter = cur?.kind === 'meter' && !cur.desc?.isBootloader;
-    const rs = cur?.desc?.recState || 'stopped';
-    const recLabel = rs === 'recording' ? 'Pause SD Recording'
-      : rs === 'paused' ? 'Resume SD Recording'
-      : 'Start SD Recording';
-    return new Map([
-      ['graph:limits', { checked: !!this.chart?.hasCustomLimits?.() }],
-      ['graph:reset-y', { disabled: !this.chart?.hasCustomLimits?.() }],
-      ['graph:live', { checked: !!this.chart?.live, disabled: !isMeter }],
-      ['capture:rec', { disabled: !isMeter, label: recLabel }],
-      ['capture:stop', { disabled: !isMeter || (rs !== 'recording' && rs !== 'paused') }],
-      ['capture:reset-wh', { disabled: !isMeter }],
-      ['view:pd', { checked: !!this._pdCb?.checked }],
-      ['view:pwr', { checked: !!this._pwrCb?.checked }],
-      ['view:hires', { checked: !!this._hiResCb?.checked }],
-    ]);
+  _confirm(opts) {
+    if (this.app?.ui?.confirm) return this.app.ui.confirm(opts);
+    return askConfirm(this.app, opts);
   }
 
-  _onMenuAction(act) {
-    if (act === 'custombar') { this.menuBar?.openCustomize?.(); return; }
-    if (act === 'graph:channels') { this.openChannelPicker(this._menuAnchor()); return; }
-    if (act === 'graph:settings') { this.openSettings(); return; }
-    if (act === 'graph:limits') { this.openLimits(); return; }
-    if (act === 'graph:reset-y') {
-      this.chart.clearAllAxisLimits?.();
-      this._rebuildLimitsControls();
-      this._syncLimitsHighlight();
-      this._syncLockCheckboxes();
-      this.menuBar?.sync();
-      return;
+  _onOpenMenu(which) {
+    if (which === 'data') {
+      this._rebuildMetersSubmenu();
+      this._rebuildRatesSubmenu();
+    } else if (which === 'view') {
+      this._rebuildChannelsSubmenu();
+      this._rebuildHistorySubmenu();
     }
-    if (act === 'graph:live') {
-      const src = this.store.getSource();
-      if (src && src.kind !== 'meter') return;
+  }
+
+  _actionStates() {
+    const s = new Map();
+    const cur = this.store.getSource();
+    const isMeter = !!(cur && cur.kind === 'meter' && !cur.desc.isBootloader);
+    populateSharedMeterStates(s, this.store, cur);
+
+    // View menu
+    s.set('live', { disabled: !isMeter, checked: !!(isMeter && this.chart?.live) });
+    s.set('show-pd', { checked: !!this.chart?.pdVisible });
+    s.set('open-limits', { label: this.chart?.hasCustomLimits() ? 'Y-Axis Limits… (active)' : 'Y-Axis Limits…' });
+
+    // Channels tickboxes
+    const chVis = (id) => !!this.chart?.isChannelVisible(id);
+    if (this.chart) {
+      for (const sub of this.chart.subplots) {
+        for (const ch of sub.group.channels) {
+          if (ch.id === 'power_calc' || ch.id === ENERGY_CHANNEL_ID) continue;
+          s.set(`ch:${ch.id}`, { checked: chVis(ch.id) });
+        }
+      }
+    }
+    const pwrOn = !!this._powerEnabled;
+    const energyOn = !!this._energyEnabled;
+    s.set('ch:power_calc', { checked: pwrOn });
+    s.set(`ch:${ENERGY_CHANNEL_ID}`, { checked: energyOn, disabled: !this.chart?.supportsComputedEnergy() });
+
+    // History Detail
+    s.set('hist-hires', { checked: !!this.store.highResEnabled });
+    const availMask = cur ? sourceTiersMask(cur) : 0x1f;
+    const availTiers = TIERS.filter((_, i) => (availMask & (1 << i)) !== 0);
+    const enabledCount = availTiers.filter((t) => this.store.isTierEnabled(t)).length;
+    for (const tier of availTiers) {
+      const on = this.store.isTierEnabled(tier);
+      s.set(`tier:${tier}`, { checked: on, disabled: on && enabledCount <= 1 });
+    }
+
+    // Independent Graphs section
+    const split = !this._layoutPref.combineVI;
+    s.set('ind-split-vi', { checked: split });
+    s.set('ind-power-own', {
+      checked: !!this._layoutPref.powerOwnPlot,
+      disabled: !pwrOn || split,
+      title: !pwrOn ? 'Enable Computed Power (W) under Channels first' : 'Give Computed Power (W) its own stacked graph',
+    });
+    s.set('ind-energy-own', {
+      checked: !!this._layoutPref.energyOwnPlot,
+      disabled: !energyOn || split,
+      title: !energyOn ? 'Enable Total Computed Energy (Wh) under Channels first' : 'Give Total Computed Energy (Wh) its own stacked graph',
+    });
+    s.set('ind-multi-y', {
+      checked: !!this._layoutPref.separateYAxes,
+      disabled: split,
+      title: split
+        ? 'Independent graphs already have dedicated Y-axes; uncheck Separate Voltage / Current to use multi-Y-axis left legends on a combined graph'
+        : 'Show color-coded independent Y-axis legends on the left side (otherwise values appear on hover)',
+    });
+
+    return s;
+  }
+
+  _savePrefs() {
+    this._prefs.layout = this._layoutPref;
+    this._prefs.powerEnabled = !!this._powerEnabled;
+    this._prefs.energyEnabled = !!this._energyEnabled;
+    this._prefs.pdVisible = !!this.chart?.pdVisible;
+    saveGraphPrefs(this._prefs);
+  }
+
+  _persistAxisLimit(key, spec) {
+    if (!this._prefs.limits) this._prefs.limits = {};
+    if (!spec || spec.mode === 'auto') {
+      delete this._prefs.limits[key];
+      const suffix = key.includes(':') ? key.split(':').pop() : key;
+      for (const k of Object.keys(this._prefs.limits)) {
+        if (k === suffix || k.endsWith(`:${suffix}`)) delete this._prefs.limits[k];
+      }
+    } else {
+      this._prefs.limits[key] = {
+        mode: spec.mode === 'lock' ? 'lock' : 'manual',
+        min: spec.min ?? null,
+        max: spec.max ?? null,
+      };
+    }
+    this._savePrefs();
+  }
+
+  _applyLayoutChange(patch) {
+    Object.assign(this._layoutPref, patch);
+    this._savePrefs();
+    this.chart.combineVI = this._layoutPref.combineVI;
+    this.chart.separateYAxes = this._layoutPref.separateYAxes;
+    this.chart.powerOwnPlot = this._layoutPref.powerOwnPlot;
+    this.chart.energyOwnPlot = this._layoutPref.energyOwnPlot;
+    const src = this.store.getSource();
+    if (src) {
+      this.chart.setSchema(src.desc.channels, {
+        includeComputedPower: this._powerEnabled,
+        includeComputedEnergy: this._energyEnabled,
+        combineVI: this._layoutPref.combineVI,
+        separateYAxes: this._layoutPref.separateYAxes,
+        powerOwnPlot: this._layoutPref.powerOwnPlot,
+        energyOwnPlot: this._layoutPref.energyOwnPlot,
+        force: true,
+      });
+    }
+    this._rebuildChannelsSubmenu();
+    this._rebuildLimitsControls();
+    this.menuBar?.sync();
+    this.chart.dirty = true;
+  }
+
+  async _onMenuAction(act) {
+    const src = this.store.getSource();
+    const isMeter = !!(src && src.kind === 'meter' && !src.desc.isBootloader);
+
+    const handled = await handleSharedMeterAction(act, {
+      store: this.store,
+      app: this.app,
+      cur: src,
+      confirm: (opts) => this._confirm(opts),
+      onSourceSelected: () => this._syncSource(),
+      onSynced: () => {
+        this._rebuildRatesSubmenu();
+        this.menuBar?.sync();
+      },
+    });
+    if (handled) return;
+
+    if (act === 'live') {
+      if (!isMeter) return;
       this.chart.setLive(!this.chart.live);
       this._paintLiveBtn(this.chart.live);
       this.menuBar?.sync();
       return;
     }
-    if (act === 'graph:zoom-in') { this._kbd?.zoom?.(0.5); return; }
-    if (act === 'graph:zoom-out') { this._kbd?.zoom?.(2.0); return; }
-    if (act === 'graph:pan-left') { this._kbd?.pan?.(-0.25); return; }
-    if (act === 'graph:pan-right') { this._kbd?.pan?.(0.25); return; }
-    if (act === 'capture:rec') { this._recBtn?.click(); return; }
-    if (act === 'capture:stop') { this._recStopBtn?.click(); return; }
-    if (act === 'capture:reset-wh') { this._resetWhBtn?.click(); return; }
-    if (act === 'capture:log') { this._logBtn?.click(); return; }
-    if (act === 'view:pd' && this._pdCb) {
-      this._pdCb.checked = !this._pdCb.checked;
-      this._pdCb.dispatchEvent(new Event('change'));
+    if (act.startsWith('ch:')) {
+      const id = act.slice(3);
+      if (id === 'power_calc') {
+        this._powerEnabled = !this._powerEnabled;
+        this._savePrefs();
+        if (src) {
+          this.chart.setSchema(src.desc.channels, {
+            includeComputedPower: this._powerEnabled,
+            includeComputedEnergy: this._energyEnabled,
+            combineVI: this._layoutPref.combineVI,
+            separateYAxes: this._layoutPref.separateYAxes,
+            powerOwnPlot: this._layoutPref.powerOwnPlot,
+            energyOwnPlot: this._layoutPref.energyOwnPlot,
+            force: true,
+          });
+        }
+        this._rebuildLimitsControls();
+        this.menuBar?.sync();
+        return;
+      }
+      if (id === ENERGY_CHANNEL_ID) {
+        this._energyEnabled = !this._energyEnabled;
+        this._savePrefs();
+        this.chart.setChannelVisible(ENERGY_CHANNEL_ID, this._energyEnabled);
+        this._rebuildLimitsControls();
+        if (this._energyEnabled) this._triggerViewportLoad({ immediate: false });
+        this.menuBar?.sync();
+        return;
+      }
+      const next = !this.chart.isChannelVisible(id);
+      this.chart.setChannelVisible(id, next);
+      this._prefs.channels[id] = next;
+      this._savePrefs();
+      this._rebuildLimitsControls();
+      if (next) this._triggerViewportLoad({ immediate: false });
       this.menuBar?.sync();
       return;
     }
-    if (act === 'view:pwr' && this._pwrCb) {
-      this._pwrCb.checked = !this._pwrCb.checked;
-      this._pwrCb.dispatchEvent(new Event('change'));
+    if (act === 'show-pd') {
+      const next = !this.chart.pdVisible;
+      this.chart.setPdVisible(next);
+      this.store.graphPdVisible = next;
+      this._savePrefs();
+      this._syncLease();
+      if (next) this._triggerViewportLoad({ immediate: true });
       this.menuBar?.sync();
       return;
     }
-    if (act === 'view:hires' && this._hiResCb) {
-      this._hiResCb.checked = !this._hiResCb.checked;
-      this._hiResCb.dispatchEvent(new Event('change'));
+    if (act === 'open-limits') {
+      this.openLimits();
+      return;
+    }
+    if (act.startsWith('win:')) {
+      const idx = parseInt(act.slice(4), 10);
+      if (Number.isFinite(idx) && idx >= 0 && idx < WINDOW_OPTIONS.length) {
+        this._windowIdx = idx;
+        const secs = WINDOW_OPTIONS[idx];
+        this._prefs.windowSeconds = secs;
+        this._savePrefs();
+        this._syncWindowUi(secs);
+        this.chart.setWindowSeconds(secs);
+        this._triggerViewportLoad({ immediate: true });
+        this.menuBar?.sync();
+      }
+      return;
+    }
+    if (act === 'hist-hires') {
+      this.store.setHighResEnabled(!this.store.highResEnabled);
+      this._rebuildHistorySubmenu();
+      this._triggerViewportLoad({ immediate: true });
       this.menuBar?.sync();
+      return;
+    }
+    if (act.startsWith('tier:')) {
+      const tier = act.slice(5);
+      this.store.setTierEnabled(tier, !this.store.isTierEnabled(tier));
+      this._rebuildHistorySubmenu();
+      this._triggerViewportLoad({ immediate: true });
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'ind-split-vi') {
+      this._applyLayoutChange({ combineVI: !this._layoutPref.combineVI });
+      return;
+    }
+    if (act === 'ind-power-own') {
+      if (!this._powerEnabled) return;
+      this._applyLayoutChange({ powerOwnPlot: !this._layoutPref.powerOwnPlot });
+      return;
+    }
+    if (act === 'ind-energy-own') {
+      if (!this._energyEnabled) return;
+      this._applyLayoutChange({ energyOwnPlot: !this._layoutPref.energyOwnPlot });
+      return;
+    }
+    if (act === 'ind-multi-y') {
+      this._applyLayoutChange({ separateYAxes: !this._layoutPref.separateYAxes });
     }
   }
 
   _wireControls() {
-    this._srcSel.addEventListener('change', () => {
-      this.store.selectSource(this._srcSel.value);
-      this._syncSource();
-    });
-    this._rateSel?.addEventListener('change', async () => {
-      const src = this.store.getSource();
-      if (!src || src.kind !== 'meter' || src.desc.isBootloader) return;
-      const sps = Number(this._rateSel.value);
-      if (!Number.isFinite(sps) || sps <= 0) return;
-      try {
-        await this.store.control(src.devId, 'set_rate', { sps });
-        this.store.refreshAll();
-      } catch {}
-    });
-    this._settingsBtn.addEventListener('click', () => this.openSettings());
-    this._limitsBtn.addEventListener('click', () => this.openLimits());
     this._liveBtn.addEventListener('click', () => {
       const src = this.store.getSource();
       if (src && src.kind !== 'meter') return;
       this.chart.setLive(!this.chart.live);
       this._paintLiveBtn(this.chart.live);
-    });
-    this._recBtn.addEventListener('click', () => {
-      const src = this.store.getSource();
-      if (src?.kind !== 'meter' || src.desc.isBootloader) return;
-      const rs = src.desc.recState;
-      const act = rs === 'recording' ? 'pause' : (rs === 'paused' ? 'resume' : 'start');
-      this.store.logControl(src.devId, act).catch(() => {});
-    });
-    this._recStopBtn.addEventListener('click', () => {
-      const src = this.store.getSource();
-      if (src?.kind !== 'meter' || src.desc.isBootloader) return;
-      this.store.logControl(src.devId, 'stop').catch(() => {});
-    });
-    this._resetWhBtn.addEventListener('click', () => {
-      const src = this.store.getSource();
-      if (src?.kind === 'meter') this.store.control(src.devId, 'energy_reset').catch(() => {});
-    });
-    this._logBtn.addEventListener('click', () => {
-      this.store.openLogDialog(this.store.getSource());
+      this.menuBar?.sync();
     });
     this._slider.addEventListener('input', () => {
       if (this._syncingSlider) return;
       this._windowIdx = parseInt(this._slider.value, 10) || 0;
       const secs = WINDOW_OPTIONS[this._windowIdx];
-      const lbl = formatSpanLabel(secs);
-      this._winLbl.textContent = lbl;
-      this._winVal.textContent = lbl;
+      this._prefs.windowSeconds = secs;
+      this._savePrefs();
+      this._winVal.textContent = formatSpanLabel(secs);
       this.chart.setWindowSeconds(secs);
+      this.menuBar?.sync();
     });
     this._slider.addEventListener('change', () => {
       if (this._syncingSlider) return;
       this._triggerViewportLoad({ immediate: true });
     });
-    this._pdCb.addEventListener('change', () => {
-      this.chart.setPdVisible(this._pdCb.checked);
-      this.store.graphPdVisible = this._pdCb.checked;
-      if (this._pdCb.checked) this._triggerViewportLoad({ immediate: true });
+  }
+
+  _rebuildMetersSubmenu() {
+    this.menuBar?.setSubmenuItems('data', 'meters', buildMetersSubmenuItems(this.store, this.store.getSource()));
+  }
+
+  _rebuildRatesSubmenu() {
+    this.menuBar?.setSubmenuItems('data', 'rates', buildRatesSubmenuItems(this.store.getSource()));
+  }
+
+  _rebuildChannelsSubmenu() {
+    const items = [];
+    const seen = new Set();
+    if (this.chart) {
+      for (const sub of this.chart.subplots) {
+        for (const ch of sub.group.channels) {
+          if (seen.has(ch.id) || ch.id === 'power_calc' || ch.id === ENERGY_CHANNEL_ID) continue;
+          seen.add(ch.id);
+          items.push({
+            act: `ch:${ch.id}`,
+            label: ch.unit ? `${ch.label} (${ch.unit})` : ch.label,
+            check: true,
+            checked: this.chart.isChannelVisible(ch.id),
+            keepOpen: true,
+          });
+        }
+      }
+    }
+    items.push('-');
+    items.push({
+      act: 'ch:power_calc',
+      label: 'Computed Power (W)',
+      check: true,
+      checked: !!this._powerEnabled,
+      keepOpen: true,
     });
-    this._pwrCb.addEventListener('change', () => {
-      const src = this.store.getSource();
-      if (!src) return;
-      this.chart.setSchema(src.desc.channels, { includeComputedPower: this._pwrCb.checked, force: true });
-      this._rebuildSettingsControls();
-    });
-    this._hiResCb?.addEventListener('change', () => {
-      this.store.setHighResEnabled(this._hiResCb.checked);
-      this._triggerViewportLoad({ immediate: true });
-    });
+    this.menuBar?.setSubmenuItems('view', 'channels', items);
+  }
+
+  _rebuildHistorySubmenu() {
+    const cur = this.store.getSource();
+    const availMask = cur ? sourceTiersMask(cur) : 0x1f;
+    const sps = cur?.kind === 'meter' ? (cur.desc?.sps || 0) : 0;
+    const availTiers = TIERS.filter((_, i) => (availMask & (1 << i)) !== 0);
+    const enabledCount = availTiers.filter((t) => this.store.isTierEnabled(t)).length;
+    const items = [
+      {
+        act: 'hist-hires',
+        label: 'Stream high-res on zoom',
+        check: true,
+        checked: !!this.store.highResEnabled,
+        keepOpen: true,
+      },
+    ];
+    if (availTiers.length > 1) {
+      items.push('-');
+      for (const tier of availTiers) {
+        const checked = this.store.isTierEnabled(tier);
+        items.push({
+          act: `tier:${tier}`,
+          label: tier === 'raw' && sps > 0 ? `Raw (${sps} SPS)` : (TIER_LABELS[tier] || tier),
+          check: true,
+          checked,
+          disabled: checked && enabledCount <= 1,
+          keepOpen: true,
+        });
+      }
+    }
+    this.menuBar?.setSubmenuItems('view', 'history', items);
   }
 
   _syncWindowUi(spanSeconds) {
     const lbl = formatSpanLabel(spanSeconds);
-    this._winLbl.textContent = lbl;
     this._winVal.textContent = lbl;
     const idx = nearestWindowIndex(spanSeconds);
     this._windowIdx = idx;
+    const cur = this.store.getSource();
+    if (!cur || cur.kind === 'meter') {
+      if (Number.isFinite(spanSeconds) && spanSeconds > 0 && Math.abs(spanSeconds - (this._prefs.windowSeconds || 0)) > 0.05) {
+        this._prefs.windowSeconds = Number(spanSeconds.toFixed(3));
+        this._savePrefs();
+      }
+    }
     this._syncingSlider = true;
     try {
       this._slider.value = String(idx);
     } finally {
       this._syncingSlider = false;
     }
+    this.menuBar?.sync();
   }
 
   openSettings() {
-    if (!this.app.popover) return;
-    this._rebuildSettingsControls();
-    this.app.popover.open(this._menuAnchor(), this._settingsEl, WIN_IDS.GRAPH);
+    this.menuBar?.openMenu('view');
   }
 
   openLimits() {
-    if (!this.app.popover) return;
+    if (!this.app?.popover) return;
     this._rebuildLimitsControls();
-    this.app.popover.open(this._menuAnchor(), this._limitsEl, `${WIN_IDS.GRAPH}-limits`);
-  }
-
-  _syncLimitsHighlight() {
-    this._limitsBtn?.classList?.toggle('on', this.chart.hasCustomLimits());
+    const anchor = this.menuBar?.el?.querySelector('[data-menu="view"]') || this.menuBar?.el || this.el;
+    this.app.popover.open(anchor, this._limitsEl, `${WIN_IDS.GRAPH}-limits`, { title: 'Y-Axis Limits' });
   }
 
   _rebuildLimitsControls() {
@@ -475,104 +760,114 @@ export class UsbMeterGraphWindow {
     const subs = activeSubs.length ? activeSubs : this.chart.subplots;
 
     for (const sub of subs) {
-      const key = sub.group.key;
-      const lim = this.chart.getAxisLimit(key);
-      const row = document.createElement('div');
-      row.className = 'um-lim-row';
+      const mergedByKey = new Map((sub.group?.mergedGroups || []).map((g) => [g.key, g]));
+      for (const ax of sub.axes) {
+        const key = ax.limitKey;
+        const mg = sub.axes.length > 1 ? mergedByKey.get(ax.spec.id) : null;
+        const title = mg ? mg.title : sub.group.title;
+        const unit = mg ? mg.unit : (ax.spec.unit || sub.group.unit);
+        const lim = this.chart.getAxisLimit(key);
+        const row = document.createElement('div');
+        row.className = 'um-lim-row';
 
-      const lbl = document.createElement('span');
-      lbl.className = 'um-lim-lbl';
-      lbl.textContent = sub.group.unit ? `${sub.group.title} (${sub.group.unit})` : sub.group.title;
+        const lbl = document.createElement('span');
+        lbl.className = 'um-lim-lbl';
+        lbl.textContent = unit ? `${title} (${unit})` : title;
+        if (ax.spec.color) lbl.style.color = ax.spec.color;
 
-      const minIn = document.createElement('input');
-      minIn.type = 'number';
-      minIn.step = 'any';
-      minIn.placeholder = 'Auto';
-      minIn.className = 'um-lim-in um-lim-min';
-      minIn.ariaLabel = `${sub.group.title} min`;
-      if (lim.mode !== 'auto' && lim.min !== null && Number.isFinite(lim.min)) {
-        minIn.value = String(Number(lim.min.toFixed(4)));
-      }
-
-      const maxIn = document.createElement('input');
-      maxIn.type = 'number';
-      maxIn.step = 'any';
-      maxIn.placeholder = 'Auto';
-      maxIn.className = 'um-lim-in um-lim-max';
-      maxIn.ariaLabel = `${sub.group.title} max`;
-      if (lim.mode !== 'auto' && lim.max !== null && Number.isFinite(lim.max)) {
-        maxIn.value = String(Number(lim.max.toFixed(4)));
-      }
-
-      const applyInputs = () => {
-        const minStr = minIn.value.trim();
-        const maxStr = maxIn.value.trim();
-        const hasMin = minStr !== '' && Number.isFinite(Number(minStr));
-        const hasMax = maxStr !== '' && Number.isFinite(Number(maxStr));
-        const minVal = hasMin ? Number(minStr) : null;
-        const maxVal = hasMax ? Number(maxStr) : null;
-
-        if (minVal !== null && maxVal !== null && maxVal <= minVal) {
-          minIn.classList.add('is-invalid');
-          maxIn.classList.add('is-invalid');
-          errEl.textContent = `${sub.group.title}: Max must be > Min`;
-          return;
+        const minIn = document.createElement('input');
+        minIn.type = 'number';
+        minIn.step = 'any';
+        minIn.placeholder = 'Min (Auto)';
+        minIn.className = 'um-lim-in um-lim-min';
+        minIn.ariaLabel = `${title} min`;
+        if (lim.mode !== 'auto' && lim.min !== null && Number.isFinite(lim.min)) {
+          minIn.value = String(Number(lim.min.toFixed(4)));
         }
-        minIn.classList.remove('is-invalid');
-        maxIn.classList.remove('is-invalid');
-        errEl.textContent = '';
 
-        if (minVal === null && maxVal === null) {
+        const maxIn = document.createElement('input');
+        maxIn.type = 'number';
+        maxIn.step = 'any';
+        maxIn.placeholder = 'Max (Auto)';
+        maxIn.className = 'um-lim-in um-lim-max';
+        maxIn.ariaLabel = `${title} max`;
+        if (lim.mode !== 'auto' && lim.max !== null && Number.isFinite(lim.max)) {
+          maxIn.value = String(Number(lim.max.toFixed(4)));
+        }
+
+        const applyInputs = () => {
+          const minStr = minIn.value.trim();
+          const maxStr = maxIn.value.trim();
+          const hasMin = minStr !== '' && Number.isFinite(Number(minStr));
+          const hasMax = maxStr !== '' && Number.isFinite(Number(maxStr));
+          const minVal = hasMin ? Number(minStr) : null;
+          const maxVal = hasMax ? Number(maxStr) : null;
+
+          if (minVal !== null && maxVal !== null && maxVal <= minVal) {
+            minIn.classList.add('is-invalid');
+            maxIn.classList.add('is-invalid');
+            errEl.textContent = `${title}: Max must be > Min`;
+            return;
+          }
+          minIn.classList.remove('is-invalid');
+          maxIn.classList.remove('is-invalid');
+          errEl.textContent = '';
+
+          if (minVal === null && maxVal === null) {
+            this.chart.setAxisLimit(key, { mode: 'auto' });
+            this._persistAxisLimit(key, { mode: 'auto' });
+          } else {
+            const spec = { mode: 'manual', min: minVal, max: maxVal };
+            this.chart.setAxisLimit(key, spec);
+            this._persistAxisLimit(key, spec);
+          }
+          this.menuBar?.sync();
+        };
+
+        minIn.addEventListener('input', applyInputs);
+        minIn.addEventListener('change', applyInputs);
+        maxIn.addEventListener('input', applyInputs);
+        maxIn.addEventListener('change', applyInputs);
+
+        const lockBtn = document.createElement('button');
+        lockBtn.type = 'button';
+        lockBtn.className = 'pane-btn';
+        lockBtn.textContent = 'Lock';
+        lockBtn.title = 'Lock to current Y-axis bounds';
+        lockBtn.addEventListener('click', () => {
+          const [curMin, curMax] = ax.yRange || sub.yRange || [0, 1];
+          const rMin = Number(curMin.toFixed(4));
+          const rMax = Number(curMax.toFixed(4));
+          minIn.value = String(rMin);
+          maxIn.value = String(rMax);
+          minIn.classList.remove('is-invalid');
+          maxIn.classList.remove('is-invalid');
+          errEl.textContent = '';
+          const spec = { mode: 'manual', min: rMin, max: rMax };
+          this.chart.setAxisLimit(key, spec);
+          this._persistAxisLimit(key, spec);
+          this.menuBar?.sync();
+        });
+
+        const autoBtn = document.createElement('button');
+        autoBtn.type = 'button';
+        autoBtn.className = 'pane-btn';
+        autoBtn.textContent = 'Auto';
+        autoBtn.title = 'Reset axis to auto-scale';
+        autoBtn.addEventListener('click', () => {
+          minIn.value = '';
+          maxIn.value = '';
+          minIn.classList.remove('is-invalid');
+          maxIn.classList.remove('is-invalid');
+          errEl.textContent = '';
           this.chart.setAxisLimit(key, { mode: 'auto' });
-        } else {
-          this.chart.setAxisLimit(key, { mode: 'manual', min: minVal, max: maxVal });
-        }
-        this._syncLimitsHighlight();
-        this._syncLockCheckboxes();
-      };
+          this._persistAxisLimit(key, { mode: 'auto' });
+          this.menuBar?.sync();
+        });
 
-      minIn.addEventListener('input', applyInputs);
-      minIn.addEventListener('change', applyInputs);
-      maxIn.addEventListener('input', applyInputs);
-      maxIn.addEventListener('change', applyInputs);
-
-      const lockBtn = document.createElement('button');
-      lockBtn.type = 'button';
-      lockBtn.className = 'pane-btn';
-      lockBtn.textContent = 'Lock';
-      lockBtn.title = 'Lock to current Y-axis bounds';
-      lockBtn.addEventListener('click', () => {
-        const [curMin, curMax] = sub.yRange || [0, 1];
-        const rMin = Number(curMin.toFixed(4));
-        const rMax = Number(curMax.toFixed(4));
-        minIn.value = String(rMin);
-        maxIn.value = String(rMax);
-        minIn.classList.remove('is-invalid');
-        maxIn.classList.remove('is-invalid');
-        errEl.textContent = '';
-        this.chart.setAxisLimit(key, { mode: 'manual', min: rMin, max: rMax });
-        this._syncLimitsHighlight();
-        this._syncLockCheckboxes();
-      });
-
-      const autoBtn = document.createElement('button');
-      autoBtn.type = 'button';
-      autoBtn.className = 'pane-btn';
-      autoBtn.textContent = 'Auto';
-      autoBtn.title = 'Reset axis to auto-scale';
-      autoBtn.addEventListener('click', () => {
-        minIn.value = '';
-        maxIn.value = '';
-        minIn.classList.remove('is-invalid');
-        maxIn.classList.remove('is-invalid');
-        errEl.textContent = '';
-        this.chart.setAxisLimit(key, { mode: 'auto' });
-        this._syncLimitsHighlight();
-        this._syncLockCheckboxes();
-      });
-
-      row.append(lbl, minIn, maxIn, lockBtn, autoBtn);
-      rows.push(row);
+        row.append(lbl, minIn, maxIn, lockBtn, autoBtn);
+        rows.push(row);
+      }
     }
 
     const foot = document.createElement('div');
@@ -583,21 +878,15 @@ export class UsbMeterGraphWindow {
     resetAllBtn.textContent = 'Reset all to Auto';
     resetAllBtn.addEventListener('click', () => {
       this.chart.resetAllAxisLimits();
+      this._prefs.limits = {};
+      this._savePrefs();
       this._rebuildLimitsControls();
-      this._syncLimitsHighlight();
-      this._syncLockCheckboxes();
+      this.menuBar?.sync();
     });
     foot.append(resetAllBtn, errEl);
     rows.push(foot);
 
     this._limitsEl.replaceChildren(...rows);
-    this._syncLimitsHighlight();
-  }
-
-  _syncLockCheckboxes() {
-    for (const cb of this._locksEl.querySelectorAll?.('input[data-axis]') || []) {
-      cb.checked = this.chart.isAxisLocked(cb.dataset.axis);
-    }
   }
 
   _paintLiveBtn(live) {
@@ -605,140 +894,8 @@ export class UsbMeterGraphWindow {
     this._liveBtn.textContent = live ? 'Live' : 'Paused';
   }
 
-  _rebuildSettingsControls() {
-    // Channel checkboxes
-    const chLabels = [];
-    const seenIds = new Set();
-    const makeChip = (ch) => {
-      seenIds.add(ch.id);
-      const lbl = document.createElement('label');
-      lbl.className = 'um-ch-chip';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.dataset.ch = ch.id;
-      cb.checked = this.chart.isChannelVisible(ch.id);
-      cb.addEventListener('change', () => {
-        const wasEnergy = ch.id === ENERGY_CHANNEL_ID;
-        this.chart.setChannelVisible(ch.id, cb.checked);
-        if (wasEnergy) this._rebuildSettingsControls();
-        this._rebuildLimitsControls();
-        if (cb.checked) this._triggerViewportLoad({ immediate: false });
-      });
-      const dot = document.createElement('span');
-      dot.className = 'um-ch-dot';
-      dot.style.background = ch.color;
-      lbl.append(cb, dot, document.createTextNode(ch.chipLabel || ch.label));
-      return lbl;
-    };
-
-    for (const sub of this.chart.subplots) {
-      for (const ch of sub.group.channels) {
-        chLabels.push(makeChip(ch));
-      }
-    }
-    if (!seenIds.has(ENERGY_CHANNEL_ID) && this.chart.supportsComputedEnergy()) {
-      chLabels.push(makeChip(ENERGY_CHANNEL_SPEC));
-    }
-    this._chansEl.replaceChildren(...chLabels);
-
-    // Axis Y-lock checkboxes
-    const lockLabels = [];
-    for (const sub of this.chart.subplots) {
-      if (sub.el.hidden) continue;
-      const lbl = document.createElement('label');
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.dataset.axis = sub.group.key;
-      cb.checked = this.chart.isAxisLocked(sub.group.key);
-      cb.addEventListener('change', () => {
-        this.chart.setAxisLock(sub.group.key, cb.checked);
-        this._syncLimitsHighlight();
-      });
-      lbl.append(cb, document.createTextNode(sub.group.lockLabel));
-      lockLabels.push(lbl);
-    }
-    this._locksEl.replaceChildren(...lockLabels);
-    this._rebuildTierControls();
-    if (this._hiResCb) this._hiResCb.checked = !!this.store.highResEnabled;
-    this._syncLimitsHighlight();
-  }
-
-  _rebuildTierControls() {
-    if (!this._tiersEl) return;
-    const cur = this.store.getSource();
-    const availMask = cur ? sourceTiersMask(cur) : 0x1f;
-    const sps = cur?.kind === 'meter' ? (cur.desc?.sps || 0) : 0;
-    const availTiers = TIERS.filter((_, i) => (availMask & (1 << i)) !== 0);
-    if (availTiers.length <= 1) {
-      this._tiersEl.hidden = true;
-      this._tiersEl.replaceChildren();
-      return;
-    }
-    this._tiersEl.hidden = false;
-    const title = document.createElement('span');
-    title.className = 'dim';
-    title.textContent = 'History rates:';
-    const nodes = [title];
-    const enabledCount = availTiers.filter((t) => this.store.isTierEnabled(t)).length;
-    for (const tier of availTiers) {
-      const lbl = document.createElement('label');
-      lbl.className = 'um-ch-chip';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.dataset.tier = tier;
-      const checked = this.store.isTierEnabled(tier);
-      cb.checked = checked;
-      // Prevent unchecking the very last enabled tier
-      cb.disabled = checked && enabledCount <= 1;
-      cb.addEventListener('change', () => {
-        this.store.setTierEnabled(tier, cb.checked);
-        this._rebuildTierControls();
-        this._triggerViewportLoad({ immediate: true });
-      });
-      const text = tier === 'raw' && sps > 0 ? `Raw (${sps} SPS)` : (TIER_LABELS[tier] || tier);
-      lbl.append(cb, document.createTextNode(text));
-      nodes.push(lbl);
-    }
-    this._tiersEl.replaceChildren(...nodes);
-  }
-
-  _paintRateSel(cur) {
-    if (!this._rateSel) return;
-    const usable = !!(cur && cur.kind === 'meter' && !cur.desc.isBootloader);
-    this._rateSel.hidden = !usable;
-    if (!usable) return;
-    const rates = cur.desc.rates?.length ? cur.desc.rates : [2, 10, 50, 1000];
-    const rateFocused = typeof document !== 'undefined' && document.activeElement === this._rateSel;
-    if (!rateFocused) {
-      const curRates = [...(this._rateSel.options || [])].map((o) => Number(o.value));
-      if (curRates.length !== rates.length || curRates.some((v, i) => v !== rates[i])) {
-        this._rateSel.replaceChildren(...rates.map((r) => {
-          const o = document.createElement('option');
-          o.value = String(r);
-          o.textContent = `${r} SPS`;
-          return o;
-        }));
-      }
-      const wantRate = String(cur.desc.sps || rates[0]);
-      if (this._rateSel.value !== wantRate) this._rateSel.value = wantRate;
-    }
-  }
-
   _syncSource() {
-    const sources = this.store.allSources();
     const cur = this.store.getSource();
-
-    syncSelectOptions(
-      this._srcSel,
-      sources.map((s) => ({
-        value: s.id,
-        label: s.kind === 'meter'
-          ? `${s.desc.model}${s.desc.serial ? ` · ${s.desc.serial}` : ` #${s.devId}`}`
-          : `${s.kind === 'sd' ? '[SD] ' : '[File] '}${s.name}`,
-      })),
-      cur ? cur.id : undefined,
-    );
-
     const prevSourceId = this._sourceId;
     const changed = cur?.id !== prevSourceId;
     this._sourceId = cur?.id || '';
@@ -753,29 +910,36 @@ export class UsbMeterGraphWindow {
     }
 
     if (cur) {
-      const rebuilt = this.chart.setSchema(cur.desc.channels, { includeComputedPower: this._pwrCb.checked });
-      if (rebuilt || changed) this._rebuildSettingsControls();
+      const rebuilt = this.chart.setSchema(cur.desc.channels, {
+        includeComputedPower: this._powerEnabled,
+        includeComputedEnergy: this._energyEnabled,
+        combineVI: this._layoutPref.combineVI,
+        separateYAxes: this._layoutPref.separateYAxes,
+        powerOwnPlot: this._layoutPref.powerOwnPlot,
+        energyOwnPlot: this._layoutPref.energyOwnPlot,
+      });
+      if (rebuilt || changed) {
+        this._rebuildChannelsSubmenu();
+        this._rebuildLimitsControls();
+      }
       this.chart.setSelection(this.store.selectedPd, this.store.selectedUsb);
 
       if (changed) {
         if (cur.kind === 'meter') {
           this.chart.setLive(true);
           this._liveBtn.disabled = false;
-          this._resetWhBtn.disabled = false;
+          this._liveBtn.hidden = false;
         } else {
           const spanS = (cur.meta?.t_end_us > cur.meta?.t_start_us)
             ? (cur.meta.t_end_us - cur.meta.t_start_us) * 1e-6
             : (cur.ring.n > 1 ? (cur.ring.timeAt(cur.ring.n - 1) - cur.ring.timeAt(0)) * 1e-6 : 1);
           this.chart.showWholeRange(spanS);
           this._liveBtn.disabled = true;
-          this._resetWhBtn.disabled = true;
+          this._liveBtn.hidden = true;
         }
         this._paintLiveBtn(this.chart.live);
       }
 
-      // If we reconnected to an ongoing headless SD recording with history predating
-      // this browser tab, ask ViewportLoader for ONLY the currently visible viewport
-      // up to the exact live seam (Math.max(logTEndUs, lastLiveUs, ringStart)).
       if (cur.kind === 'meter' && this._visible && !cur.initialBackfillDone &&
           cur.desc.logTStartUs > 0 && this.store.isSessionLogged(cur)) {
         const ringStart = cur.ring.n > 0 ? cur.ring.timeAt(0) : 0;
@@ -793,32 +957,12 @@ export class UsbMeterGraphWindow {
       }
     }
 
-    this._paintRateSel(cur);
-    this._paintRecBtns(cur);
-    this._syncLease();
+    this._rebuildMetersSubmenu();
+    this._rebuildRatesSubmenu();
+    this._rebuildHistorySubmenu();
     this.menuBar?.sync();
+    this._syncLease();
     this.chart.dirty = true;
-  }
-
-  _paintRecBtns(cur) {
-    const isMeter = cur?.kind === 'meter' && !cur.desc.isBootloader;
-    this._recBtn.hidden = !isMeter;
-    this._recStopBtn.hidden = !isMeter;
-    if (!isMeter) return;
-    const rs = cur.desc.recState || 'stopped';
-    if (rs === 'recording') {
-      this._recBtn.textContent = '⏸ Pause Rec';
-      this._recBtn.title = 'Recording to SD — click to pause';
-      this._recStopBtn.disabled = false;
-    } else if (rs === 'paused') {
-      this._recBtn.textContent = '▶ Resume Rec';
-      this._recBtn.title = 'SD recording paused — click to resume';
-      this._recStopBtn.disabled = false;
-    } else {
-      this._recBtn.textContent = '● Record SD';
-      this._recBtn.title = 'Start a new SD card recording session';
-      this._recStopBtn.disabled = true;
-    }
   }
 
   _syncLease() {
@@ -897,8 +1041,6 @@ export class UsbMeterGraphWindow {
     return p;
   }
 
-  // Strict viewport-driven lazy loader trigger for pan, zoom, window change,
-  // resize, and Live-mode zoom-out (ZERO ±25% padding, ZERO off-screen preloading).
   _onViewChange(view) {
     const cur = this.store.getSource();
     if (!cur || (cur.kind !== 'meter' && cur.kind !== 'sd')) return;
@@ -908,7 +1050,6 @@ export class UsbMeterGraphWindow {
 
     this._requestViewportWithContinue(cur, view.fromUs, view.toUs, plotPx, { chMask });
 
-    // Gate PD backlog strictly on PD markers visible or PD window open, scoped to [a, b]
     if ((this.chart.pdVisible || this.store.isPdWindowOpen()) && cur.desc?.caps?.pd) {
       if (cur.kind === 'meter') {
         const pol = this.store.transportPolicyFor(cur.devId);
@@ -941,6 +1082,7 @@ export class UsbMeterGraphWindow {
 
   onHide() {
     this._visible = false;
+    this.menuBar?.close();
     this._kbd?.exitActive?.();
     this._kbd?.closeChannelPicker?.({ restore: false });
     this._viewportReqGen++;
@@ -969,41 +1111,40 @@ export class UsbMeterGraphWindow {
     let statusText = '';
     if (cur.kind === 'meter') {
       const pol = this.store.transportPolicyFor(cur.devId);
-      const parts = [cur.backlogNote || (pol.throttled ? `${pol.transport.toUpperCase()} ${pol.maxSps}/${cur.desc.sps} SPS (zoom for full-res)` : `${cur.desc.sps} SPS`)];
-      if (!this.store.highResEnabled) parts.push('Coarse only');
-      parts.push(`${cur.ring.n} pts`);
-      statusText = parts.filter(Boolean).join(' · ');
+      const name = cur.desc.model || `#${cur.devId}`;
+      const rate = cur.backlogNote || (pol.throttled ? `${pol.transport.toUpperCase()} ${pol.maxSps}/${cur.desc.sps} SPS` : `${cur.desc.sps} SPS`);
+      const rec = cur.desc.recState === 'recording' ? '● Rec' : (cur.desc.recState === 'paused' ? '⏸ Rec' : '');
+      const win = formatSpanLabel(this.chart.windowSeconds || WINDOW_OPTIONS[this._windowIdx] || 10);
+      statusText = [name, rate, rec, win].filter(Boolean).join(' · ');
     } else if (cur.kind === 'sd') {
-      const parts = [cur.backlogNote || 'SD log'];
-      if (!this.store.highResEnabled) parts.push('Coarse only');
+      const parts = [cur.name || 'SD log'];
+      if (cur.backlogNote) parts.push(cur.backlogNote);
       if (cur.meta?.samples) parts.push(`${cur.meta.samples} pts`);
       statusText = parts.filter(Boolean).join(' · ');
     } else {
-      statusText = `${cur.ring.n} samples (${cur.kind})`;
+      statusText = `${cur.name || cur.kind} · ${cur.ring.n} pts`;
     }
     if (statusText !== this._lastStatusText) {
       this._lastStatusText = statusText;
       this._statusEl.textContent = statusText;
     }
 
-    if (!this.chart.dirty) return;
-    this.chart.dirty = false;
-    const anchorEnergyNwh = cur.kind === 'meter' ? (Number(cur.desc?.energyNwh) || 0) : 0;
-    this.chart.update(cur.ring, cur.captureT0Us, cur.pdRing, cur.usbRing, { anchorEnergyNwh });
+    if (this.chart.dirty) {
+      this.chart.dirty = false;
+      const anchorEnergyNwh = cur.kind === 'meter' ? (Number(cur.desc?.energyNwh) || 0) : 0;
+      this.chart.update(cur.ring, cur.captureT0Us, cur.pdRing, cur.usbRing, { anchorEnergyNwh });
+    }
     if (this.chart.lastView) {
       const { a, b, plotPx } = this.chart.lastView;
       const vw = this.store.viewWindow;
       if (Math.abs(vw.fromUs - a) > 50_000 || Math.abs(vw.toUs - b) > 50_000) {
         this.store.setViewWindow(a, b, plotPx);
       }
-      // Cancel any active fetch that became irrelevant (wrong LOD tier or panned off-viewport)
       if (cur.kind === 'meter' || cur.kind === 'sd') {
         const effPx = plotPx || this.chart._shownWidth() || 600;
         const targetTier = this._targetTierForView(cur, a, b, effPx);
         this.store.viewportLoader.cancelIfIrrelevant(cur.id, a, b, targetTier);
 
-        // Self-heal any stranded visible 'loading' gap (e.g., after Live scroll,
-        // Android tab resume, or a cancelled/transiently failed fetch).
         if (this.store.ws?.connected) {
           const loadingBands = (this.chart._bands || []).filter((band) => band.kind === 'loading');
           if (loadingBands.length > 0 && !this.store.viewportLoader.getActiveFetch(cur.id) && !this._continueTimer) {
@@ -1013,8 +1154,8 @@ export class UsbMeterGraphWindow {
               this._healAttempts = 0;
             }
             const now = Date.now();
-            const cooldown = 800 * Math.pow(2, Math.min(2, this._healAttempts));
-            if (this._healAttempts < 4 && (now - this._lastHealMs) >= cooldown) {
+            const cooldown = Math.min(6400, 800 * Math.pow(2, Math.min(3, this._healAttempts)));
+            if (this._healAttempts < 10 && (now - this._lastHealMs) >= cooldown) {
               this._lastHealMs = now;
               this._healAttempts++;
               this._requestViewportWithContinue(cur, a, b, effPx, {
@@ -1036,6 +1177,9 @@ export class UsbMeterGraphWindow {
 
   dispose() {
     this._visible = false;
+    this.menuBar?.destroy();
+    this._kbd?.dispose?.();
+    this._disposeHints?.();
     this._viewportReqGen++;
     this._cancelContinue();
     const cur = this.store.getSource();
@@ -1046,9 +1190,6 @@ export class UsbMeterGraphWindow {
       }
     }
     this.store.releaseLease('graph');
-    this.menuBar?.destroy?.();
-    this._kbd?.dispose?.();
-    this._disposeHints?.();
     this._unsub?.();
     this.chart.destroy();
   }

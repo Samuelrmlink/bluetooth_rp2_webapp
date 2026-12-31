@@ -151,6 +151,7 @@ export class UsbMeterStore {
     this.logCfg = readStorageJson(LOGCFG_STORAGE_KEY, DEFAULT_LOG_CFG);
     this._g = factories.graphDeps || (initialGraphDeps.isStub ? null : initialGraphDeps);
     this._graphLoader = typeof factories.loadGraphBundle === 'function' ? factories.loadGraphBundle : null;
+    this._logDialogLoader = typeof factories.loadLogDialog === 'function' ? factories.loadLogDialog : null;
     this._graphBundlePromise = null;
     this.histBudget = null;
     this.viewportLoader = null;
@@ -424,11 +425,25 @@ export class UsbMeterStore {
       this._logDialog.open(source);
       return;
     }
+    if (this._logDialogLoader) {
+      Promise.resolve(this._logDialogLoader())
+        .then((mod) => {
+          if (this._disposed || !mod) return;
+          const LogDialogCtor = mod.LogDialog || mod.default;
+          if (!LogDialogCtor) return;
+          if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
+          this._logDialog.open(source);
+        })
+        .catch(() => {});
+      return;
+    }
     if (this._graphLoader) {
       this.ensureGraphBundle()
-        .then((mod) => {
-          if (this._disposed || !mod?.LogDialog) return;
-          if (!this._logDialog) this._logDialog = new mod.LogDialog(this);
+        .then(async (mod) => {
+          if (this._disposed || !mod) return;
+          const LogDialogCtor = mod.LogDialog || (mod.loadLogDialog ? (await mod.loadLogDialog())?.LogDialog : null);
+          if (this._disposed || !LogDialogCtor) return;
+          if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
           this._logDialog.open(source);
         })
         .catch(() => {});
@@ -488,8 +503,11 @@ export class UsbMeterStore {
     }
     const sleptMs = this._hiddenAt ? (Date.now() - this._hiddenAt) : 0;
     this._hiddenAt = 0;
+    this._backfillRetries.clear();
+    this.viewportLoader?.clearCooldowns?.();
     this._reconcileSubscriptions(true);
     if (sleptMs > 1500) {
+      if (this.ws?.connected) this.refreshAll();
       const cur = this.getSource();
       if (cur && (cur.kind === 'meter' || cur.kind === 'sd') && this.viewWindow.toUs > this.viewWindow.fromUs) {
         const { fromUs, toUs } = this.viewWindow;
@@ -504,6 +522,7 @@ export class UsbMeterStore {
           }
         }
       }
+      this.emit('resume');
     }
   }
 
@@ -756,7 +775,13 @@ export class UsbMeterStore {
       this._applyLogConfig();
       this._syncDynamicWindows();
       this._reconcileSubscriptions();
+      this._backfillRetries.clear();
+      this.viewportLoader?.clearCooldowns?.();
       this.emit('list');
+      this.emit('resume');
+      for (const [devId, session] of this.meters.entries()) {
+        if (session.ringHoles?.length) this.pumpBackfill(devId);
+      }
     } catch {
       // Coordinator may still be starting up
     }
@@ -997,7 +1022,11 @@ export class UsbMeterStore {
   }
 
   _gapThresholdUs(session) {
-    const periodUs = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
+    let effSps = session.desc.sps > 0 ? session.desc.sps : 50;
+    if (session.rateSwitchGraceUntil && Date.now() < session.rateSwitchGraceUntil && session.prevSps > 0) {
+      effSps = Math.min(effSps, session.prevSps);
+    }
+    const periodUs = 1e6 / effSps;
     return Math.max(150_000, Math.min(RESUME_GAP_US, 10 * periodUs));
   }
 
@@ -1048,9 +1077,10 @@ export class UsbMeterStore {
     if (!Array.isArray(batch) || !batch.length) return false;
     let sawGap = this._recordGapIfNeeded(session, batch[0].tUs);
     const first = batch[0];
+    const inRateGrace = !!(session.rateSwitchGraceUntil && Date.now() < session.rateSwitchGraceUntil);
     // Detect dropped WS frames via hardware/decimator seq discontinuities
     // (catches 20-200 ms dropped frames at 50-1000 SPS even below time threshold).
-    if (session.haveAdcSeq && Number.isFinite(first.seq) && first.seq > session.lastAdcSeq + 1) {
+    if (!inRateGrace && session.haveAdcSeq && Number.isFinite(first.seq) && first.seq > session.lastAdcSeq + 1) {
       const missed = first.seq - session.lastAdcSeq - 1;
       if (missed >= 2 && missed < 100_000 && first.tUs > session.lastAdcUs) {
         this._pushRingHole(session, session.lastAdcUs, first.tUs);
@@ -1064,7 +1094,7 @@ export class UsbMeterStore {
       const curT = batch[i].tUs;
       const prevSeq = batch[i - 1].seq;
       const curSeq = batch[i].seq;
-      const seqGap = Number.isFinite(prevSeq) && Number.isFinite(curSeq)
+      const seqGap = !inRateGrace && Number.isFinite(prevSeq) && Number.isFinite(curSeq)
         && curSeq > prevSeq + 1 && (curSeq - prevSeq - 1) >= 2 && (curSeq - prevSeq - 1) < 100_000;
       if ((curT - prevT > thresh) || (seqGap && curT > prevT)) {
         this._pushRingHole(session, prevT, curT);
@@ -1182,7 +1212,10 @@ export class UsbMeterStore {
     if (wasEmptyRing && !session.liveSeamSealed) {
       this._maybeSealLiveSeam(session);
     }
-    if (sawGap) this.pumpBackfill(session.devId);
+    if (sawGap) {
+      this.pumpBackfill(session.devId);
+      this.emit('gap');
+    }
     this.emit('samples');
   }
 
@@ -1660,7 +1693,7 @@ export class UsbMeterStore {
         Number(session.lastLiveUs || 0),
         Number(session.desc?.logTEndUs || 0),
       );
-      const isNearLive = liveTailRef > 0 && hi >= (liveTailRef - 5_000_000);
+      const isNearLive = liveTailRef > 0 && hi >= (liveTailRef - 8_000_000);
       const samplePeriodUs = Math.max(1_000, Math.round(1e6 / Math.max(1, Number(session.desc?.sps) || 50)));
       const seamSlackUs = 2 * samplePeriodUs;
 
@@ -1754,7 +1787,7 @@ export class UsbMeterStore {
     const step = 1e6 / (session.desc.sps > 0 ? session.desc.sps : 50);
     for (let i = holes.length - 1; i >= 0; i--) {
       const hole = holes[i];
-      if (this._g.nextRequest(hole[0] + 1, hole[1], covered, step, 1)) return true;
+      if (this._g.nextRequest(hole[0], hole[1], covered, step, 1)) return true;
     }
     return false;
   }
@@ -1783,11 +1816,13 @@ export class UsbMeterStore {
       cancelledValue: 0,
       run: async (signal) => {
         let filled = 0;
+        let madeProgress = false;
         let wasCancelled = false;
         try {
           const cur = this.meters.get(id);
           if (!cur || !this.ws?.connected) return 0;
           const store = this._ensureHist(cur);
+          const covBefore = store.covered('raw').reduce((sum, iv) => sum + (iv[1] - iv[0]), 0);
           const pol = this.transportPolicyFor(id);
           const step = 1e6 / (cur.desc.sps > 0 ? cur.desc.sps : 50);
           const holes = this._relevantRawBackfillHoles(cur);
@@ -1798,7 +1833,7 @@ export class UsbMeterStore {
               break;
             }
             const hole = holes[i];
-            const req = this._g.nextRequest(hole[0] + 1, hole[1], store.covered('raw'), step, pol.detailPts);
+            const req = this._g.nextRequest(hole[0], hole[1], store.covered('raw'), step, pol.detailPts);
             if (!req) continue;
             const added = await this._execLogSlice(cur, req.from, req.to, {
               maxPoints: pol.detailPts,
@@ -1806,7 +1841,7 @@ export class UsbMeterStore {
               mergeToRing: false,
               addToHist: true,
               showBusyStatus: false,
-              noMarkAbsent: cur.desc.recState === 'recording',
+              noMarkAbsent: false,
               supersede: false,
               clientId: `${this.viewportLoader.clientId}-bf`,
             }, signal);
@@ -1816,12 +1851,14 @@ export class UsbMeterStore {
               break;
             }
           }
+          const covAfter = store.covered('raw').reduce((sum, iv) => sum + (iv[1] - iv[0]), 0);
+          madeProgress = filled > 0 || covAfter > covBefore;
           return filled;
         } finally {
           this._backfillActive.delete(id);
           const cur = this.meters.get(id);
           if (cur && !this._disposed && this.ws?.connected && this._hasUncoveredRingHole(cur)) {
-            if (filled > 0) {
+            if (madeProgress) {
               this._backfillRetries.set(id, 0);
               this._scheduleBackfillRetry(id, 120);
             } else if (wasCancelled) {
@@ -2238,9 +2275,14 @@ export class UsbMeterStore {
     if ((cmd === 'set_rate' || cmd === 'start') && m) {
       const reqSps = Number(extra?.sps);
       if (Number.isFinite(reqSps) && reqSps > 0) {
+        m.prevSps = m.desc.sps || reqSps;
+        m.rateSwitchGraceUntil = Date.now() + 2500;
+        m.haveAdcSeq = false;
+        m.adaptiveMaxSps = 0;
+        m.dropWinCount = 0;
         m.desc.sps = reqSps;
         m.pendingSps = reqSps;
-        m.ratePendingUntil = Date.now() + 1500;
+        m.ratePendingUntil = Date.now() + 3000;
         m.stateSeq++;
         setPendingSps = true;
         this._reconcileSubscriptions();

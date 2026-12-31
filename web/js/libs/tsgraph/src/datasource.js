@@ -1,7 +1,7 @@
 // Normalized DataSource contract + built-in LiveRingDataSource, OfflineDataSource
 // (with CSV parser + client-side multi-tier rollup generation), and BackendLodDataSource.
 
-import { SampleRing } from './ring.js';
+import { LiveRingDataSource } from './datasource-lite.js';
 import { HistStore } from './log/histstore.js';
 import {
   TIERS,
@@ -12,6 +12,9 @@ import {
   chunkBytes,
 } from './log/planner.js';
 import { coverageBands } from './log/bands.js';
+import { buildSeries } from './log/view.js';
+
+export { LiveRingDataSource };
 
 function createEmitter() {
   const listeners = new Set();
@@ -178,90 +181,6 @@ export function parseCsvDataset(text, { delimiter = null, timeColumn = null } = 
 }
 
 /**
- * Live streaming data source backed by a generic SampleRing.
- */
-export class LiveRingDataSource {
-  constructor({
-    id = 'live',
-    columns = [{ id: 'ch0', scale: 1 }],
-    cap = 8192,
-    maxCap = 1_728_000,
-    ring = null,
-    t0Us = 0,
-    markers = null,
-  } = {}) {
-    this.id = id;
-    this.kind = 'live';
-    this.ring = ring || new SampleRing(columns, cap, maxCap);
-    this.t0Us = t0Us;
-    this._markers = new Map();
-    if (markers && typeof markers === 'object') {
-      for (const [k, list] of Object.entries(markers)) {
-        this._markers.set(k, Array.isArray(list) ? list : []);
-      }
-    }
-    this._em = createEmitter();
-  }
-
-  push(tUs, values, meta = null) {
-    if (!this.t0Us && Number.isFinite(tUs)) this.t0Us = tUs;
-    this.ring.pushRow(tUs, values, meta);
-    this._em.emit({ reason: 'samples' });
-  }
-
-  pushBatch(samples) {
-    if (!Array.isArray(samples) || !samples.length) return;
-    if (!this.t0Us && Number.isFinite(samples[0].tUs)) this.t0Us = samples[0].tUs;
-    for (const s of samples) {
-      this.ring.pushRow(s.tUs, s.values, s);
-    }
-    this._em.emit({ reason: 'samples' });
-  }
-
-  addMarker(markerId, ev) {
-    let list = this._markers.get(markerId);
-    if (!list) {
-      list = [];
-      this._markers.set(markerId, list);
-    }
-    list.push(ev);
-    this._em.emit({ reason: 'markers', markerId });
-  }
-
-  clear() {
-    this.ring.clear();
-    this.t0Us = 0;
-    this._em.emit({ reason: 'clear' });
-  }
-
-  getLiveRing() { return this.ring; }
-  getHistStore() { return null; }
-  getT0Us() { return this.t0Us || (this.ring.n ? this.ring.timeAt(0) : 0); }
-  getBounds() {
-    if (!this.ring.n) return { startUs: this.t0Us, endUs: this.t0Us };
-    return { startUs: this.ring.timeAt(0), endUs: this.ring.timeAt(this.ring.n - 1) };
-  }
-  getMarkers(markerId) { return this._markers.get(markerId) || []; }
-  getChunks() { return { chunks: [], fallbackChunks: [], liveIsThrottled: false }; }
-  getCoverageBands(aUs, bUs) {
-    if (!this.ring.n) return [];
-    const startUs = this.ring.timeAt(0);
-    return coverageBands({
-      a: aUs,
-      b: bUs,
-      t0Us: this.getT0Us(),
-      ringStart: startUs,
-      logged: false,
-      chunks: [],
-    });
-  }
-  getHoles() { return null; }
-  requestViewport() { return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false, remaining: 0 }); }
-  cancelViewport() {}
-  onUpdate(cb) { return this._em.on(cb); }
-}
-
-/**
  * Purely offline dataset backed by HistStore with automatic client-side
  * multi-tier rollup generation (t100ms, t1s, t10s, t1m) so large offline
  * datasets (100k–1M+ samples) zoom and pan smoothly at 60 fps with zero network.
@@ -406,6 +325,7 @@ export class OfflineDataSource {
   }
 
   getHoles() { return null; }
+  buildSeries(opts) { return buildSeries(opts); }
   requestViewport() { return Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false, remaining: 0 }); }
   cancelViewport() {}
   onUpdate(cb) { return this._em.on(cb); }
@@ -431,6 +351,7 @@ export class BackendLodDataSource {
   getCoverageBands(aUs, bUs, plotPx) { return this._hooks.getCoverageBands?.(aUs, bUs, plotPx) ?? []; }
   getHoles() { return this._hooks.getHoles?.() ?? null; }
   getAnchors() { return this._hooks.getAnchors?.() ?? null; }
+  buildSeries(opts) { return this._hooks.buildSeries ? this._hooks.buildSeries(opts) : buildSeries(opts); }
   requestViewport(aUs, bUs, opts) { return this._hooks.requestViewport?.(aUs, bUs, opts) ?? Promise.resolve({ fetched: 0, tier: 'raw', cancelled: false, remaining: 0 }); }
   cancelViewport() { this._hooks.cancelViewport?.(); }
   onUpdate(cb) {

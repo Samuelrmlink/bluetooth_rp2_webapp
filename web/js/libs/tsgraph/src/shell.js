@@ -3,8 +3,8 @@
 // standalone offline HTML pages with zero external dependencies.
 
 import { acquireTsGraphStyle, releaseTsGraphStyle } from './styles.js';
-import { LockStepChartGroup } from './chart.js';
-import { attachGraphKeyboard } from './keyboard.js';
+import { LockStepChartGroup } from './chart-lite.js';
+import { attachGraphKeyboard, standardGraphHints } from './keyboard.js';
 import {
   formatSpanLabel,
   nearestWindowIndex,
@@ -14,14 +14,138 @@ import {
   addSeriesToConfig,
   removeSeriesFromConfig,
 } from './config.js';
-import { exportCsv, downloadBlob } from './log/export.js';
+
+function exportSeriesCsvBlob({ xs, ysById, series = [] }) {
+  const cols = series.filter((s) => ysById?.has?.(s.id));
+  const esc = (v) => {
+    const s = String(v ?? '');
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ['t_s', ...cols.map((s) => (s.unit ? `${s.label} (${s.unit})` : s.label))].map(esc).join(',');
+  const rows = [header];
+  const n = xs?.length || 0;
+  for (let i = 0; i < n; i++) {
+    const line = [Number.isFinite(xs[i]) ? xs[i].toFixed(6) : ''];
+    for (const s of cols) {
+      const v = ysById.get(s.id)?.[i];
+      line.push(v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(s.decimals ?? 4) : '');
+    }
+    rows.push(line.join(','));
+  }
+  return new Blob([`${rows.join('\n')}\n`], { type: 'text/csv;charset=utf-8' });
+}
+
+function downloadCsvBlob(filename, blob) {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body?.appendChild?.(a);
+  a.click?.();
+  a.remove?.();
+  setTimeout(() => URL.revokeObjectURL?.(url), 1000);
+}
+
+const SHELL_STYLE_ID = 'tsgraph-shell-style';
+let shellStyleRefs = 0;
+
+const TSGRAPH_SHELL_CSS = `
+.tsg-root {
+  --tsg-bg: var(--bg, #111419);
+  --tsg-panel: var(--panel, #181c23);
+  --tsg-danger: var(--red, #f87171);
+  --tsg-input: #1c1f24;
+  display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0;
+  overflow: hidden; background: var(--tsg-bg); color: var(--tsg-fg);
+  font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  position: relative;
+}
+@media (prefers-color-scheme: light) {
+  .tsg-root[data-theme="auto"] {
+    --tsg-bg: var(--bg, #f8fafc); --tsg-panel: var(--panel, #ffffff); --tsg-input: #ffffff;
+    --tsg-fg: var(--fg, #0f172a); --tsg-dim: var(--dim, #64748b);
+    --tsg-border: var(--border, #cbd5e1); --tsg-accent: var(--green, #16a34a);
+  }
+}
+.tsg-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 5px 8px; border-bottom: 1px solid var(--tsg-border);
+  background: var(--tsg-bg); flex: 0 0 auto; min-height: 32px;
+}
+.tsg-bar-slot, .tsg-bar-secondary { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tsg-spacer { flex: 1 1 auto; }
+.tsg-btn {
+  background: transparent; color: var(--tsg-fg); border: 1px solid var(--tsg-border);
+  border-radius: 4px; padding: 3px 8px; font: inherit; cursor: pointer; line-height: 1.3; white-space: nowrap;
+}
+.tsg-btn:hover { background: rgba(255,255,255,0.06); }
+.tsg-btn:disabled { opacity: 0.45; cursor: default; }
+.tsg-btn.on, .tsg-btn[aria-pressed="true"] {
+  color: var(--tsg-accent); border-color: rgba(79,208,127,0.45); background: rgba(79,208,127,0.12);
+}
+.tsg-live-btn { font-weight: 600; letter-spacing: 0.04em; }
+.tsg-win-lbl { color: var(--tsg-dim); font-variant-numeric: tabular-nums; font-weight: 600; min-width: 2.5em; }
+.tsg-status { color: var(--tsg-dim); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+.tsg-more-btn { display: none; }
+.tsg-root.tsg-mobile .tsg-bar { gap: 4px; padding: 4px 6px; }
+.tsg-root.tsg-mobile .tsg-bar-secondary { display: none; }
+.tsg-root.tsg-mobile .tsg-more-btn { display: inline-flex; align-items: center; }
+.tsg-root.tsg-mobile .tsg-status { max-width: 120px; font-size: 11px; }
+.tsg-mobile-drawer {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 8px; border-bottom: 1px solid var(--tsg-border); background: var(--tsg-panel); flex: 0 0 auto;
+}
+.tsg-mobile-drawer[hidden], .tsg-popover[hidden] { display: none; }
+.tsg-popover {
+  position: absolute; top: 36px; left: 8px; z-index: 300;
+  background: var(--tsg-panel); color: var(--tsg-fg); border: 1px solid var(--tsg-border);
+  border-radius: 6px; padding: 10px 12px; box-shadow: 0 10px 28px rgba(0,0,0,0.48);
+  display: flex; flex-direction: column; gap: 8px;
+  max-width: min(520px, calc(100% - 16px)); max-height: calc(100% - 48px); overflow: auto;
+}
+.tsg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.tsg-row label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.tsg-chip { display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
+.tsg-presets { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.tsg-preset-btn { padding: 1px 6px; font-size: 11px; }
+.tsg-lim-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tsg-lim-lbl { min-width: 96px; font-weight: 600; white-space: nowrap; }
+.tsg-lim-in {
+  width: 74px; font: inherit; background: var(--tsg-input); color: var(--tsg-fg);
+  border: 1px solid var(--tsg-border); border-radius: 3px; padding: 2px 6px;
+}
+.tsg-lim-in.is-invalid { border-color: var(--tsg-danger); background: rgba(248,113,113,0.14); }
+.tsg-lim-foot { display: flex; align-items: center; gap: 8px; padding-top: 4px; border-top: 1px solid var(--tsg-border); }
+.tsg-lim-err { color: var(--tsg-danger); font-size: 11px; }
+`;
+
+function acquireShellStyle() {
+  shellStyleRefs++;
+  if (typeof document === 'undefined' || document.getElementById(SHELL_STYLE_ID)) return;
+  const st = document.createElement('style');
+  st.id = SHELL_STYLE_ID;
+  st.textContent = TSGRAPH_SHELL_CSS;
+  document.head.appendChild(st);
+}
+
+function releaseShellStyle() {
+  shellStyleRefs = Math.max(0, shellStyleRefs - 1);
+  if (shellStyleRefs === 0 && typeof document !== 'undefined') document.getElementById(SHELL_STYLE_ID)?.remove();
+}
 
 export class TimeSeriesGraphView {
   constructor(container, config = {}, dataSource = null, opts = {}) {
     if (!container) throw new Error('TimeSeriesGraphView: container element is required');
     acquireTsGraphStyle();
+    acquireShellStyle();
     this.container = container;
     this.config = normalizeConfig(config);
+    this.config.ui = {
+      title: '', showToolbar: true, showChannels: true, showLimits: true, showLiveLock: true,
+      showWindowSlider: true, showWindowPresets: true, showTiers: false, showExport: false,
+      extraActions: [], mobileBreakpointPx: 640, ...(this.config.ui || {}),
+    };
     this.dataSource = dataSource || null;
     this._popoverHost = opts.popoverHost || null;
     this._onViewChangeCb = opts.onViewChange || null;
@@ -60,29 +184,67 @@ export class TimeSeriesGraphView {
     this._wireControls();
     this._wireResponsive();
     this._bindDataSource(this.dataSource);
-    this.keyboard = opts.keyboard === false ? null : attachGraphKeyboard(this, {
-      scopeEl: this._root,
+    this._kbd = attachGraphKeyboard(this.chart, {
+      scopeEl: this.container,
       plotEl: this._plotArea,
-      anchorEl: this._channelsBtn,
-      popoverHost: this._popoverHost,
-      keys: opts.keys || null,
-      canFollowLive: opts.canFollowLive,
-      onActiveChange: opts.onActiveChange,
+      anchorEl: this._channelsBtn || this._bar || this._plotArea,
+      popoverHost: this._popoverHost || null,
+      paneId: `${this.config?.id || 'tsgraph'}-chpicker`,
+      canFollowLive: () => !!this.config?.ui?.showLiveLock,
       onChannelsChange: () => {
         this._rebuildChannelsPopover();
         this._rebuildLimitsPopover();
-        this.render({ force: true });
       },
       onLimitsReset: () => {
         this._rebuildLimitsPopover();
-        this._syncLimitsHighlight();
-        this.render({ force: true });
+      },
+      onViewAction: () => {
+        this._paintLiveBtn(this.chart.live);
+        this._syncWindowUi(this.chart.windowSeconds);
+      },
+      onActiveChange: () => {
+        this._onActiveChange?.(!!this._kbd?.isActive);
       },
     });
     this._paintLiveBtn(this.chart.live);
     this._syncWindowUi(this.chart.windowSeconds);
     this._rebuildChannelsPopover();
     this._rebuildLimitsPopover();
+  }
+
+  get keyboard() { return this._kbd; }
+  listChannels() { return this.chart.listChannels(); }
+  setChannelVisible(id, visible) {
+    const next = this.chart.setChannelVisible(id, visible);
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    return next;
+  }
+  toggleChannel(id) {
+    const next = this.chart.toggleChannel(id);
+    if (next !== null) {
+      this._rebuildChannelsPopover();
+      this._rebuildLimitsPopover();
+    }
+    return next;
+  }
+
+  attachKeys(keys) {
+    this._kbd?.attachKeys(keys);
+    return this;
+  }
+
+  openChannelPicker(anchor = null) {
+    return this._kbd?.openChannelPicker(anchor || this._channelsBtn || this._plotArea) || null;
+  }
+
+  hints(extra = []) {
+    return standardGraphHints({
+      active: !!this._kbd?.isActive,
+      hasChannels: (this.config?.series?.length || 0) > 0,
+      canFollow: !!this.config?.ui?.showLiveLock,
+      extra,
+    });
   }
 
   _buildDom() {
@@ -104,6 +266,7 @@ export class TimeSeriesGraphView {
           </span>
           <button type="button" class="tsg-btn tsg-more-btn" aria-expanded="false">More ▾</button>
           <span class="tsg-spacer"></span>
+          <span class="tsg-bar-slot tsg-slot-right"></span>
           <span class="tsg-status"></span>
         </div>
         <div class="tsg-mobile-drawer" hidden></div>
@@ -128,6 +291,7 @@ export class TimeSeriesGraphView {
     this._root = q('.tsg-root');
     this._bar = q('.tsg-bar');
     this._slotLeft = q('.tsg-slot-left');
+    this._slotRight = q('.tsg-slot-right');
     this._liveBtn = q('.tsg-live-btn');
     this._winLbl = q('.tsg-win-lbl');
     this._channelsBtn = q('.tsg-channels-btn');
@@ -155,6 +319,8 @@ export class TimeSeriesGraphView {
   }
 
   get leftSlot() { return this._slotLeft; }
+  get rightSlot() { return this._slotRight; }
+  get toolbarEl() { return this._bar; }
   get settingsExtraSlot() { return this._popExtra; }
   get plotAreaEl() { return this._plotArea; }
 
@@ -591,36 +757,6 @@ export class TimeSeriesGraphView {
     this.render({ force: true });
   }
 
-  listChannels() {
-    return this.chart.listChannels();
-  }
-
-  setChannelVisible(id, vis) {
-    const res = this.chart.setChannelVisible(id, vis);
-    this._rebuildChannelsPopover();
-    this._rebuildLimitsPopover();
-    this.render({ force: true });
-    return res;
-  }
-
-  toggleChannel(id) {
-    const res = this.chart.toggleChannel(id);
-    if (res !== null) {
-      this._rebuildChannelsPopover();
-      this._rebuildLimitsPopover();
-      this.render({ force: true });
-    }
-    return res;
-  }
-
-  openChannelPicker(anchor = null) {
-    return this.keyboard?.openChannelPicker(anchor || this._channelsBtn || this._plotArea) || null;
-  }
-
-  attachKeys(keys) {
-    this.keyboard?.attachKeys(keys);
-  }
-
   setMarkerVisible(id, vis) {
     this.chart.setMarkerVisible(id, vis);
     this.render({ force: true });
@@ -645,8 +781,8 @@ export class TimeSeriesGraphView {
     const last = this.chart._lastSeries;
     if (!last || !last.xs?.length) return null;
     const vis = this.config.series.filter((s) => this.chart.isSeriesVisible(s.id));
-    const blob = exportCsv({ xs: last.xs, ysById: last.ysById, series: vis });
-    if (typeof document !== 'undefined') downloadBlob(filename, blob);
+    const blob = exportSeriesCsvBlob({ xs: last.xs, ysById: last.ysById, series: vis });
+    if (typeof document !== 'undefined') downloadCsvBlob(filename, blob);
     return blob;
   }
 
@@ -706,14 +842,14 @@ export class TimeSeriesGraphView {
   }
 
   dispose() {
-    this.keyboard?.dispose?.();
-    this.keyboard = null;
+    this._kbd?.dispose?.();
     this._ac.abort();
     this._ro?.disconnect?.();
     this._ro = null;
     this._unsubDs?.();
     this._unsubDs = null;
     this.chart.destroy();
+    releaseShellStyle();
     releaseTsGraphStyle();
   }
 }

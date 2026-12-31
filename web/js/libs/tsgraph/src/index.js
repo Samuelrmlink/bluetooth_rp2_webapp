@@ -1,8 +1,24 @@
-// tsgraph: Standalone, generic, configuration-driven time-series graphing library.
-// Zero hard dependencies on BTGW internals.
+// tsgraph v2: Full pure-Canvas2D time-series graphing library (Zero uPlot).
+// Combines tsgraph-lite core + tsgraph-lod history/IDB/export + tsgraph-shell UI.
 
-export { default as uPlot } from './vendor/uplot.js';
-export { UPLOT_CSS, TSGRAPH_STYLE_ID, acquireTsGraphStyle, releaseTsGraphStyle } from './styles.js';
+export {
+  CanvasPlot,
+  generateLinearTicks,
+  generateTimeTicks,
+  formatLinearTick,
+  formatElapsedTick,
+  formatWallClockTick,
+  nearestIndex,
+  lowerBoundX,
+} from './canvas-plot.js';
+
+export {
+  UPLOT_CSS,
+  TSGRAPH_CSS,
+  TSGRAPH_STYLE_ID,
+  acquireTsGraphStyle,
+  releaseTsGraphStyle,
+} from './styles.js';
 
 export { makeSplitter, clamp } from './splitter.js';
 
@@ -27,6 +43,11 @@ export {
 } from './config.js';
 
 export { SampleRing, ringLowerBound, DEFAULT_MAX_CAP } from './ring.js';
+
+export {
+  MemoryDataSource,
+  buildLiteSeries,
+} from './datasource-lite.js';
 
 export {
   mergeIntervals,
@@ -138,7 +159,7 @@ export {
   detectOffscreenClipping,
   persistPlotRatios,
   loadPlotRatios,
-} from './chart.js';
+} from './chart-lite.js';
 
 export {
   TimeSeriesGraphView,

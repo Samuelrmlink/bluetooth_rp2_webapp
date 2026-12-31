@@ -16,7 +16,8 @@ import {
   tierIndex,
 } from './planner.js';
 
-const NEAR_LIVE_WINDOW_US = 5_000_000;
+const NEAR_LIVE_WINDOW_US = 15_000_000;
+const NEAR_LIVE_EMPTY_COOLDOWN_MS = 1500;
 
 export function chooseViewportTier(source, spanUs, plotPx, effectiveMask, policy = null) {
   const bias = policy?.tierBias ?? 1.5;
@@ -208,9 +209,39 @@ export class ViewportLoader {
     this.clientId = String(clientId || makeClientId());
     this._entries = new Map();
     this._lastReqAt = new Map();
-    this._nearLiveMiss = new Map();
     this._lastTier = new Map();
+    this._nearLiveCooldown = new Map();
     this._gen = 0;
+  }
+
+  _spanCooldownKey(sourceId, tier, fromUs, toUs) {
+    return `${sourceId}:${tier}:${Math.round(fromUs / 5e5)}-${Math.round(toUs / 5e5)}`;
+  }
+
+  _noteNearLiveEmpty(sourceId, tier, fromUs, toUs) {
+    const now = Date.now();
+    for (const [k, exp] of this._nearLiveCooldown.entries()) {
+      if (exp <= now) this._nearLiveCooldown.delete(k);
+    }
+    this._nearLiveCooldown.set(this._spanCooldownKey(sourceId, tier, fromUs, toUs), now + NEAR_LIVE_EMPTY_COOLDOWN_MS);
+  }
+
+  _pickMissingSpan(sourceId, tier, missing) {
+    const now = Date.now();
+    for (let i = missing.length - 1; i >= 0; i--) {
+      const [f, t] = missing[i];
+      const exp = this._nearLiveCooldown.get(this._spanCooldownKey(sourceId, tier, f, t)) || 0;
+      if (exp <= now) return { span: missing[i], cooledOnly: false };
+    }
+    return { span: missing[missing.length - 1], cooledOnly: true };
+  }
+
+  clearCooldowns(sourceId = null) {
+    if (!sourceId) { this._nearLiveCooldown.clear(); return; }
+    const pfx = `${sourceId}:`;
+    for (const k of [...this._nearLiveCooldown.keys()]) {
+      if (k.startsWith(pfx)) this._nearLiveCooldown.delete(k);
+    }
   }
 
   _sleep(ms, signal) {
@@ -605,21 +636,13 @@ export class ViewportLoader {
       this._onStatus?.(source, note, { tier: targetTier, isRefining });
       this._onUpdate?.(source, targetTier);
 
+      const picked = this._pickMissingSpan(sourceId, targetTier, missing);
+      const [spanFrom, spanTo] = picked.span;
       const ringStart = (source.kind === 'meter' && source.ring?.n) ? source.ring.timeAt(0) : 0;
       const ringEnd = (source.kind === 'meter' && source.ring?.n) ? source.ring.timeAt(source.ring.n - 1) : 0;
       const liveTailRef = source.kind === 'meter'
         ? Math.max(ringEnd, ringStart, Number(source.lastLiveUs || 0), Number(source.desc?.logTEndUs || 0))
         : 0;
-      const nlKey = `${sourceId}:${targetTier}`;
-      const nlMissedAt = this._nearLiveMiss.get(nlKey) || 0;
-      const lastSpan = missing[missing.length - 1];
-      const lastIsNearLive = source.kind === 'meter' && liveTailRef > 0 && lastSpan[1] >= (liveTailRef - NEAR_LIVE_WINDOW_US);
-      // If the rightmost near-live seam just returned empty, fetch the older
-      // missing interval on the left instead of starving older history.
-      const pickIdx = (missing.length > 1 && lastIsNearLive && (Date.now() - nlMissedAt) < 2500)
-        ? missing.length - 2
-        : missing.length - 1;
-      const [spanFrom, spanTo] = missing[pickIdx];
       const isNearLive = source.kind === 'meter'
         && liveTailRef > 0
         && spanTo >= (liveTailRef - NEAR_LIVE_WINDOW_US);
@@ -634,6 +657,7 @@ export class ViewportLoader {
       let cursor = 0;
       let prevChunkTo = 0;
       let prevChunkFrom = 0;
+      let maxDataEnd = 0;
 
       for (let page = 0; page < maxPages; page++) {
         if (signal.cancelled || !this._isEntryRelevant(sourceId, entry) || (this._isConnected && !this._isConnected())) {
@@ -743,6 +767,7 @@ export class ViewportLoader {
               }
               prevChunkFrom = chunk.from;
               prevChunkTo = chunk.to;
+              if (dataEnd > maxDataEnd) maxDataEnd = dataEnd;
               totalFetched += decoded.n;
             }
           }
@@ -794,6 +819,7 @@ export class ViewportLoader {
             }
             prevChunkFrom = chunk.from;
             prevChunkTo = chunk.to;
+            if (dataEnd > maxDataEnd) maxDataEnd = dataEnd;
             totalFetched += batch.length;
           }
         }
@@ -808,15 +834,65 @@ export class ViewportLoader {
         cursor = nextCur;
       }
 
+      // When a rollup tier (e.g. t100ms/t1s) lags behind live because SD blocks haven't
+      // flushed yet, pull 1 fast page from the board's raw RAM ring so a near-live resume
+      // ringHole renders real samples immediately instead of showing "loading..." until SD flushes.
+      if (
+        !hadError
+        && !cancelled
+        && reachedEnd
+        && targetTier !== 'raw'
+        && isNearLive
+        && (effectiveMask & TIER_BIT.raw)
+        && source.kind === 'meter'
+        && (source.ringHoles?.length > 0)
+        && (totalFetched === 0 || (maxDataEnd > 0 && spanTo - maxDataEnd > seamSlackUs))
+      ) {
+        const ramFrom = Math.max(spanFrom, maxDataEnd > 0 ? maxDataEnd : spanFrom, liveTailRef - NEAR_LIVE_WINDOW_US);
+        if (spanTo > ramFrom && (!this._isConnected || this._isConnected())) {
+          const ramParams = {
+            serial: source.desc?.serial || source.serial || '',
+            session_id: source.logSessionId || source.sessionId || '',
+            tier: 'raw',
+            t_start_us: Math.floor(ramFrom),
+            t_end_us: wireEndUs,
+            target_points: Math.min(targetPts, 160),
+            max_points: Math.min(targetPts, 160),
+            ch_mask: chMask,
+            max_frame: maxFrame,
+            order: 'desc',
+            supersede: false,
+            client_id: `${this.clientId}-ram`,
+            cursor: 0,
+          };
+          const ramRes = await this._fetchPage(source, ramParams, signal);
+          if (ramRes && !ramRes.__cancelled && ramRes.cancelled !== true && !ramRes.error) {
+            const kept = retainLogPageChunk(source, store, ramRes, {
+              fallbackTier: 'raw',
+              decodeRollup: this._decodeRollup,
+              decodeSamples: this._decodeSamples,
+            });
+            if (kept) {
+              totalFetched += kept.n;
+              this._onUpdate?.(source, kept.tier);
+            }
+          }
+        }
+      }
+
       if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom) {
-        if (isNearLive) {
-          this._nearLiveMiss.set(nlKey, Date.now());
-        } else {
+        if (!isNearLive) {
           store.markAbsent(targetTier, spanFrom, spanTo);
           this._onUpdate?.(source, targetTier);
+        } else {
+          // Near-live empty reply (e.g. SD flush lag): briefly cool down this sliver so
+          // older missing spans (like the bulk of a phone-sleep gap) are fetched next instead of starved.
+          this._noteNearLiveEmpty(sourceId, targetTier, spanFrom, spanTo);
         }
-      } else if (totalFetched > 0 && isNearLive) {
-        this._nearLiveMiss.delete(nlKey);
+      } else if (isNearLive && targetTier !== 'raw' && maxDataEnd < spanTo - seamSlackUs) {
+        // Cool down the unflushed rollup tail while RAM raw fallback displays it so older
+        // paused spans in the viewport are never starved behind SD rollup flush lag.
+        this._noteNearLiveEmpty(sourceId, targetTier, Math.max(spanFrom, maxDataEnd || spanFrom), spanTo);
       }
 
       return { fetched: totalFetched, tier: targetTier, cancelled, remaining: entry.spans.length };

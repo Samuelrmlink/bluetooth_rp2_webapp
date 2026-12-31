@@ -145,6 +145,15 @@ function installTestDom() {
       querySelectorAll(sel) {
         const out = [];
         const matchOne = (node, s) => {
+          const clsAttrM = s.match(/^\.([\w-]+)\[([^=\]]+)(?:="([^"]*)")?\]$/i);
+          if (clsAttrM) {
+            const [, cls, k, v] = clsAttrM;
+            const hasCls = node.classList?.contains(cls) || String(node.className || '').split(/\s+/).includes(cls);
+            if (!hasCls) return false;
+            const dk = k.startsWith('data-') ? k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase()) : null;
+            const val = node.attributes?.get(k) ?? (dk ? node.dataset?.[dk] : undefined);
+            return v === undefined ? val !== undefined : String(val) === v;
+          }
           if (s.startsWith('.')) {
             const cls = s.slice(1);
             return node.classList?.contains(cls) || String(node.className || '').split(/\s+/).includes(cls);
@@ -222,16 +231,17 @@ function installTestDom() {
           if (cm) for (const c of (cm[1] || cm[2] || '').split(/\s+/)) if (c) child.classList.add(c);
           const tm = attrs.match(/type=(?:"([^"]+)"|([^\s>]+))/i);
           if (tm) child.type = tm[1] || tm[2];
-          const km = attrs.match(/data-k=(?:"([^"]+)"|([^\s>]+))/i);
-          if (km) { child.dataset.k = km[1] || km[2]; child.setAttribute('data-k', child.dataset.k); }
-          const chm = attrs.match(/data-ch=(?:"([^"]+)"|([^\s>]+))/i);
-          if (chm) { child.dataset.ch = chm[1] || chm[2]; child.setAttribute('data-ch', child.dataset.ch); }
-          const dtm = attrs.match(/data-tab=(?:"([^"]+)"|([^\s>]+))/i);
-          if (dtm) { child.dataset.tab = dtm[1] || dtm[2]; child.setAttribute('data-tab', child.dataset.tab); }
-          const dpm = attrs.match(/data-pane=(?:"([^"]+)"|([^\s>]+))/i);
-          if (dpm) { child.dataset.pane = dpm[1] || dpm[2]; child.setAttribute('data-pane', child.dataset.pane); }
-          const gm = attrs.match(/data-grp=(?:"([^"]+)"|([^\s>]+))/i);
-          if (gm) { child.dataset.grp = gm[1] || gm[2]; child.setAttribute('data-grp', child.dataset.grp); }
+          const dataRe = /\b(data-[\w-]+|role|tabindex)=(?:"([^"]*)"|([^\s>]+))/gi;
+          let dm;
+          while ((dm = dataRe.exec(attrs)) !== null) {
+            const k = dm[1].toLowerCase();
+            const v = dm[2] ?? dm[3] ?? '';
+            child.setAttribute(k, v);
+            if (k.startsWith('data-')) {
+              const dk = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+              child.dataset[dk] = v;
+            }
+          }
           if (/\bchecked\b/i.test(attrs)) child.checked = true;
           if (/\bhidden\b/i.test(attrs)) child.hidden = true;
           if (/\btabindex=/i.test(attrs)) child.setAttribute('tabindex', '0');

@@ -35,11 +35,14 @@ test('board_import rewrites ALL imports in real minified usb_meter/web/dist/inde
   const expected = [
     '../../controls/cellmenu.js',
     '../../controls/confirm.js',
+    '../../controls/gridmodel.js',
+    '../../controls/menubar.js',
     '../../splitter.js',
     '../../toast.js',
     '../../fs.js',
     '../../modals/dialog.js',
     './graph.js',
+    './log-dialog.js',
     './sqlite.js',
   ];
   assert.deepEqual(

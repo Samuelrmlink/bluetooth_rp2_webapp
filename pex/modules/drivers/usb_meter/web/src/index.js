@@ -20,6 +20,7 @@ import { UsbMeterFlasherWindow } from './windows/flasher-win.js';
 const instances = new WeakMap();
 
 const loadGraphBundle = () => import('./graph-bundle.js');
+const loadLogDialogBundle = () => import('./log-dialog-bundle.js');
 
 export class LazyGraphWindow {
   constructor(el, store) {
@@ -33,6 +34,15 @@ export class LazyGraphWindow {
     this._keys = null;
     this._releaseTsStyle = null;
     this._renderPlaceholder('Meter Graph loads on demand when opened.', false);
+  }
+
+  attachKeys(keys) {
+    this._keys = keys;
+    this._real?.attachKeys?.(keys);
+  }
+
+  openChannelPicker(anchor = null) {
+    return this._real?.openChannelPicker?.(anchor) || null;
   }
 
   get chart() {
@@ -124,20 +134,6 @@ export class LazyGraphWindow {
     this._real?.render?.(t);
   }
 
-  attachKeys(keys) {
-    this._keys = keys;
-    this._real?.attachKeys?.(keys);
-  }
-
-  context() {
-    return this._real?.context?.();
-  }
-
-  openChannelPicker(anchor) {
-    if (this._real) return this._real.openChannelPicker?.(anchor);
-    this._ensureLoaded().then((r) => { if (this._visible) r?.openChannelPicker?.(anchor); });
-  }
-
   openSettings() {
     if (this._real) return this._real.openSettings?.();
     this._ensureLoaded().then((r) => { if (this._visible) r?.openSettings?.(); });
@@ -177,6 +173,7 @@ export function register(app, savedState) {
     createTrigger:   (el, st) => new UsbMeterTriggerWindow(el, st),
     createFlasher:   (el, st) => new UsbMeterFlasherWindow(el, st),
     loadGraphBundle,
+    loadLogDialog:   loadLogDialogBundle,
   });
   instances.set(app, store);
 
