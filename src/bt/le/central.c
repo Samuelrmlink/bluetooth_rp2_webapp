@@ -17,6 +17,7 @@
  *    never match, and silently finds nothing.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "btstack.h"
@@ -36,6 +37,9 @@
 #include "lua/lwait.h"
 #endif
 #include "autoconf.h"
+#if CONFIG_PSRAM
+#include "mem/psram.h"
+#endif
 #include "util/crashlog.h"
 #if CONFIG_NET_WIFI
 #include "net/wifi.h"   /* wifi_bt_hold(), wifi_bt_scan_pause(), wifi_scanning(): stagger BT behind WiFi */
@@ -283,7 +287,10 @@ static void adv_handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t size) 
     }
 }
 
+static void ensure_links_storage(void);
+
 void le_central_init(void) {
+    ensure_links_storage();
     adv_cb.callback = &adv_handler;
     hci_add_event_handler(&adv_cb);
 }
@@ -673,7 +680,28 @@ typedef struct le_link {
  * own handshake ceiling. The first telemetry report usually ends it sooner. */
 #define LE_NEG_HOLD_MS 45000
 
+#if CONFIG_PSRAM
+/* On PSRAM-equipped boards (e.g. Fruit Jam), keep the per-link GATT cache table
+ * in QSPI PSRAM rather than internal SRAM so 4+ concurrent BLE links fit with
+ * generous SRAM headroom. Only accessed from Core 0 main-loop / BTstack context. */
+static le_link_t *links;
+
+static void ensure_links_storage(void) {
+    if (links) { return; }
+    size_t sz = sizeof(le_link_t) * (size_t)CONFIG_BT_MAX_LINKS;
+    if (psram_available()) {
+        links = (le_link_t *)psram_alloc(sz, (void *)&links);
+    }
+    if (!links) {
+        links = (le_link_t *)calloc((size_t)CONFIG_BT_MAX_LINKS, sizeof(le_link_t));
+    } else {
+        memset(links, 0, sz);
+    }
+}
+#else
 static le_link_t links[CONFIG_BT_MAX_LINKS];
+static void ensure_links_storage(void) { }
+#endif
 
 /* A link's SLOT index, which is what the wait contract keys on: it is stable
  * for the life of a connection and small enough to index a table, where a
@@ -699,6 +727,7 @@ uint32_t le_addr_token(const char *addr) {
 }
 
 int le_link_slot(const char *addr) {
+    if (!links) { return -1; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (!links[i].active) { continue; }
         char a[18];
@@ -715,7 +744,9 @@ int le_link_slot(const char *addr) {
  * which is declared just above. */
 int le_link_count(void) {
     int n = s_connecting ? 1 : 0;
-    for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) { if (links[i].active) n++; }
+    if (links) {
+        for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) { if (links[i].active) n++; }
+    }
 #if CONFIG_BT_PERIPHERAL
     for (size_t i = 0; i < bt_registry_count(); i++) {
         bt_device_t *d = bt_registry_at(i);
@@ -735,7 +766,7 @@ int le_role(const uint8_t *addr) {
 int le_diag_snap(le_link_snap_t *out, int cap, bool *scanning_out) {
     if (scanning_out) { *scanning_out = s_scanning; }
     int total = 0;
-    for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
+    if (links) for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (!links[i].active) { continue; }
         if (out && total < cap) {
             memcpy(out[total].addr, links[i].addr, BT_ADDR_LEN);
@@ -780,7 +811,7 @@ int le_release_radio(const char *why) {
         api_emit("dev.connect_failed", "{\"reason\":\"wifi\"}");
     }
     int n = 0;
-    for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
+    if (links) for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (links[i].active) {
             gap_disconnect(links[i].con_handle);
             n++;
@@ -792,6 +823,7 @@ int le_release_radio(const char *why) {
 
 bool le_radio_busy(void) {
     if (le_scan_radio_active() || s_connecting) { return true; }
+    if (!links) { return false; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (links[i].active) { return true; }
     }
@@ -807,6 +839,7 @@ static bool link_discovering(const le_link_t *l) {
 
 bool le_bringup_busy(void) {
     if (s_connecting) { return true; }
+    if (!links) { return false; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         const le_link_t *l = &links[i];
         if (l->active && !l->db.ready && link_discovering(l)) { return true; }
@@ -815,6 +848,7 @@ bool le_bringup_busy(void) {
 }
 
 bool le_negotiation_pending(void) {
+    if (!links) { return false; }
     uint32_t now = now_ms();
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         le_link_t *l = &links[i];
@@ -846,6 +880,7 @@ static bool json_addr(const char *json, uint8_t addr[BT_ADDR_LEN]) {
 }
 
 void le_on_profile_telemetry(const char *topic, const char *json) {
+    if (!links) { return; }
     if (!topic || strncmp(topic, "profile.", 8) != 0) { return; }
     size_t n = strlen(topic);
     if (n < 11 || memcmp(topic + n - 11, ".telemetry", 11) != 0) { return; }
@@ -860,6 +895,7 @@ void le_on_profile_telemetry(const char *topic, const char *json) {
 }
 
 static le_link_t *link_by_handle(uint16_t h) {
+    if (!links) { return NULL; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (links[i].active && links[i].con_handle == h) {
             return &links[i];
@@ -869,6 +905,8 @@ static le_link_t *link_by_handle(uint16_t h) {
 }
 
 static le_link_t *link_alloc(void) {
+    ensure_links_storage();
+    if (!links) { return NULL; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (!links[i].active) {
             return &links[i];
@@ -1266,6 +1304,7 @@ static void start_discovery(le_link_t *l) {
 }
 
 static void discovery_tick(void) {
+    if (!links) { return; }
     /* Re-issue any discovery step that was refused, and fail loudly if a
      * cascade stops progressing. Both halves matter: without the retry a
      * second link never finishes discovering, and without the deadline a
@@ -1324,6 +1363,7 @@ void le_on_link_secured(uint16_t con_handle, bool ok) {
 }
 
 static void op_tick(void) {
+    if (!links) { return; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         op_pump(&links[i]);
     }
@@ -1460,6 +1500,8 @@ void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
 #if CONFIG_BT_PERIPHERAL
     if (was_periph) {
         bt_adv_on_periph_disconnect();
+    } else {
+        bt_adv_refresh();
     }
 #endif
 #if CONFIG_LUA_ENABLE
@@ -1854,6 +1896,7 @@ static void value_handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t size
 }
 
 void le_register_notifications(uint16_t con_handle) {
+    if (!links) { return; }
     for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) {
         if (links[i].active && links[i].con_handle == con_handle) {
             gatt_client_listen_for_characteristic_value_updates(
