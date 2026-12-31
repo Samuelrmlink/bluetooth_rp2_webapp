@@ -5,6 +5,7 @@ This document specifies the transport-agnostic **message firewall, service disco
 - **HTTP WebSocket** (`/ws`)
 - **BLE Peripheral Nordic UART Service** (BLE NUS)
 - **USB Serial** (RP2 USB CDC-ACM, ESP32 USB-Serial-JTAG) and **Hardware UART**
+- **Embedded Lua Scripts** (`PIPE_KIND_LUA` via the `bus.*` library)
 - **mDNS Peer Forwarding** (`peer_fwd`)
 - **Future low-throughput / low-duty-cycle links** (LoRa / Meshtastic, smartwatches, battery-powered MCUs)
 
@@ -118,9 +119,9 @@ Every JSON frame attempting to leave a BTGW pipe falls into one of three classes
 
 ### 3.3 Class 3 PEX Module Events (Per-Module & Per-Topic Allowlist)
 
-Every PEX module emitting via `pex_bus_emit(topic, json)` is attributed automatically via `pex_self()` to its producer slot (`0..15`, up to 8 event IDs per module).
+Every PEX module emitting via `pex_bus_emit(topic, json)` is attributed automatically via `pex_self()` to its producer slot (`0..9`, `PIPE_PEX_SLOTS = 10`, up to `PIPE_PEX_EV_MAX = 8` event IDs per module).
 
-- **Reload-safe name binding**: Each pipe stores up to 8 FNV-1a hashes of subscribed module names (`mod_hashes[]`) alongside the resolved slot bitmask. If an already-allowed module is stopped, unloaded, and reloaded into a different slot, the host rebinds the pipe automatically. Unrelated newly loaded modules remain **blocked by default**.
+- **Reload-safe name binding**: Each pipe stores up to `PIPE_SUB_MOD_MAX = 10` FNV-1a hashes of subscribed module names (`rule_hash[]`) alongside the resolved slot bitmask (`mod_mask` + `mod_ev_mask[]`). If an already-allowed module is stopped, unloaded, and reloaded into a different slot, the host rebinds the pipe automatically. Unrelated newly loaded modules remain **blocked by default**.
 - **Legacy `.pex` compatibility**: Older `.pex` binaries that do not call `pex_bus_declare_events()` are still firewalled per module; any topic they emit is auto-observed into the `sys.services` catalog (and bumps `rev`).
 - **Producer short-circuiting**: High-rate PEX drivers check `pex_bus_has_subs(topic)` before allocating or serializing JSON, eliminating wasted CPU when no pipe is subscribed.
 
@@ -244,7 +245,7 @@ Parameters:
 ```
 - **`cm`**: `uint16_t` core domain bitmask (`1 << bit`, e.g. `1` = `sys`, `129` = `sys | pex_meta`).
 - **`pm`**: Array of `[slot, ev_bitmask]` tuples from `sys.services` (`ev_bitmask = 255` = wildcard `*`, `1` = event ID 0 only).
-- **`ms`**: `min_interval_ms` (`0..65535`).
+- **`ms`**: `min_interval_ms` (`0..60000`, clamped in `pipe_sub_apply_json()`).
 
 #### Legacy Compatibility
 - `{"mask": N}` and `{"topics": [...]}` continue to work and map to `core_mask`.
@@ -303,7 +304,7 @@ static void emit_telemetry(const sensor_state_t *st) {
 }
 ```
 
-`pex_bus_has_subs(topic)` checks all active WS, BLE NUS, Serial, and `peer_fwd` pipes in O(active pipes) and returns `1` if at least one pipe allows `(self, topic)`, or `0` otherwise.
+`pex_bus_has_subs(topic)` checks all active WS, BLE NUS, Serial, Lua (`PIPE_KIND_LUA`), and `peer_fwd` pipes in O(active pipes) and returns `1` if at least one pipe allows `(self, topic)`, or `0` otherwise.
 
 ### 5.3 Routing Async RPC Completions to the Originating Pipe (Class 2)
 
@@ -413,12 +414,80 @@ A constrained master (e.g., Pebble watch over BLE NUS, UART microcontroller, or 
 
 ---
 
-## 8. Transport-Specific Rules & Isolation
+## 8. Transport Bindings (WebSocket, BLE NUS, Serial, Lua & Peer Forwarding)
 
-- **HTTP WebSocket (`/ws`)**: Opens at `0x0000`. `web/js/wsapi.js` sends `sys.services` + `sys.sub` v2 immediately in `onopen` before `_open`. `/ws?sub=legacy` is available as an explicit opt-in for legacy debug scripts.
-- **BLE NUS**: Enabling NUS TX CCCD (`0x0001`) marks the pipe active with `pipe_sub_t = 0x0000` (zero unsolicited notifications). Dead/stalled BLE pipes are isolated via TX stall & RX idle watchdogs so a dropped phone never stalls other clients.
-- **USB CDC-ACM / USB-Serial-JTAG & Hardware UART**: Entering JSON-RPC mode starts at `0x0000`. On ESP32 USB-Serial-JTAG (`esp32c5/main/serial_cli.c`), plain-text `ESP_LOG*` output is enabled only in interactive CLI mode and suppressed automatically upon entering JSON-RPC or SMP mode unless `core: ["log"]` is explicitly subscribed.
-- **`peer_fwd` (mDNS Peer Forwarding)**: Both RP2350 (`src/net/peer_fwd.c`) and ESP32-C5/C6 (`esp32c5/main/peer_fwd.c`) compute upstream `sys.sub` strictly as the union of local clients' peer `pipe_sub_t` filters (idle peer = `0x0000` upstream) and route Class 2 `"rid"` replies strictly back to the exact originating local pipe.
+All transports share the exact same `pipe_sub_t` firewall engine (`src/api/pipe_sub.h`), `sys.services` / `sys.sub` / `sys.unsub` wire semantics, and 64-bit originating-pipe identity (`pipe_ref_t` packing `kind`, `slot`, `handle`, `epoch`).
+
+| Transport | `pipe_kind_t` | Wire Framing | Max RX / TX Frame | Concurrent Pipes | Default Startup | Stall / Idle Guard |
+|---|---|---|---|---|---|---|
+| **WebSocket (`/ws`)** | `PIPE_KIND_WS` (`1`) | RFC 6455 UTF-8 text frame (1 JSON object/frame) | RP2: 1536 B RX (1024 B line) / 4096 B TX; ESP32: Kconfig `HTTP_REQ/OUT_BUF` | RP2350: 8 (`HTTP_CONNS`, 4 on RP2040); ESP32: 10 (`MAX_WS_SUBS`) | `0x0000` (opt-in `/ws?sub=legacy`) | TCP keepalive 20 s + 3×5 s; RP2 ~8 s TX stall abort |
+| **BLE NUS** | `PIPE_KIND_BLE` (`2`) | NDJSON (`\n`) over ATT MTU chunks | RP2: 1600 B RX / 4096 B TX; ESP32: 3072 B RX / `OUT_SZ` TX | 4 (`CONFIG_BT_MAX_LINKS` / `MAX_BLE_SUBS`) | `0x0000` on TX CCCD enable | 45 s RX idle; 4 s BLE TX stall watchdog |
+| **USB Serial & UART** | `PIPE_KIND_SERIAL` (`3`) | NDJSON (`\n`), muxed with MCUmgr SMP & CLI | RP2: 1600 B line; ESP32: 4096 B line | 2 (`slot 0` = USB CDC/USJ, `slot 1` = HW UART) | `0x0000` on first `{...}\n` | 45 s RX idle; 3 s TX stall; DTR/USB disconnect reset |
+| **Embedded Lua** | `PIPE_KIND_LUA` (`6`) | In-memory decoded Lua tables via `bus.*` | PSRAM: 976 B JSON × 32; SRAM: 464 B JSON × 4 | 8 (`LWAIT_MAX_OWNERS`, 1 per script slot) | `0x0000` per script | Bounded drop-oldest FIFO; auto-reset on stop/VM restart |
+| **mDNS Peer Fwd** | `PIPE_KIND_PEER` (`5`) | Upstream WS `/ws` text frames (`{"node":"<peer>",...}`) | Same as WebSocket | Upstream union of local subscribers | `0x0000` when no local listener | Cleaned up on local client close/epoch change |
+
+### 8.1 HTTP WebSocket (`/ws`)
+
+- **Endpoint**: `ws://<host>/ws` on port `80` (or `wss://` when terminated by an external reverse proxy). Implemented in `src/net/http.c` + `src/net/ws.c` (RP2) and `esp32c5/main/http_api.c` (ESP32).
+- **Framing**: Unfragmented RFC 6455 UTF-8 text frames (opcode `0x1`; client→server masked, server→client unmasked). Each text frame carries a single JSON object (no trailing `\n` required). On RP2, `WS_RX_MAX = 1536` B (`ws_on_text` clamps inbound lines to `1024` B) and `WS_TX_MAX = 4096` B.
+- **Concurrent slots**:
+  - **RP2350 / RP2040**: `HTTP_CONNS = 8` (`4` on RP2040), shared across HTTP and upgraded WebSocket connections.
+  - **ESP32-C5 / C6**: Up to `MAX_WS_SUBS = 10` tracked WebSocket subscriptions (within `cfg.max_open_sockets = CONFIG_LWIP_MAX_SOCKETS - 6`, with `lru_purge_enable = true`).
+- **Keepalive & stall recovery**:
+  - Both platforms enable TCP keepalive (`keep_idle = 20 s`, `keep_intvl = 5 s`, `keep_cnt = 3`) so vanished peers are reclaimed without wedging slots.
+  - On RP2, if a WebSocket's TCP send buffer stays non-empty with zero ACKs for `WS_STALL_POLL_LIMIT = 8` 1 Hz polls (~8 s), the connection is aborted while idle sockets stay open. On ESP32, failed async sends unregister the slot and close the socket.
+- **Discovery, subscriptions & `rid` routing**:
+  - Bare `/ws` opens at `pipe_sub_t = 0x0000`. `web/js/wsapi.js` immediately sends `sys.services` and `sys.sub` v2 in `onopen` before firing `_open`.
+  - `/ws?sub=legacy` is an explicit WebSocket-only opt-in that pre-enables `TOPIC_MASK_LEGACY_WS` (all 14 core domains except `tel` and `gatt_raw`) for unmodified debug scripts.
+  - Every RPC binds `(PIPE_KIND_WS, slot, handle, epoch)` so Class 2 `"rid"` async replies return strictly to the originating socket and are dropped if that slot closes or recycles. Requests beginning with `{"node":"<peer>",...}` are intercepted by `peer_fwd`.
+
+### 8.2 BLE Peripheral Nordic UART Service (BLE NUS)
+
+BLE NUS exposes the full Pipe Protocol v2 JSON-RPC API over Bluetooth Low Energy on both RP2 (`src/bt/le/gattserver.c`, `src/bt/le/peripheral.c`) and ESP32 (`esp32c5/main/ble_pex.c`, `esp32c5/main/http_api.c`), toggled via `bt.discoverable` (`params.ble_ws`).
+
+| Attribute | 128-bit UUID | Properties | Direction |
+|---|---|---|---|
+| **NUS Service** | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` | Primary Service (advertised in primary ADV when enabled) | — |
+| **RX Characteristic** | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | `Write`, `Write Without Response` | Client → Board |
+| **TX Characteristic** | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | `Notify` (CCCD `0x2902`) | Board → Client |
+
+- **Newline-delimited JSON across ATT MTU chunks**:
+  - **RX reassembly**: Clients split each `\n`-terminated JSON line (`\r` and `\0` are ignored) across as many ATT writes as needed (`<= ATT_MTU - 3` bytes per write). The firmware reassembles incoming bytes into a line buffer (`BLE_WS_RX_BUF = 1600` B on RP2, `3072` B on ESP32) and dispatches complete lines in order.
+  - **TX chunked notifications**: Every outgoing reply or event has `\n` appended and is sliced into notifications of `min(ATT_MTU - 3, 256)` bytes (`20` bytes at default MTU 23). RP2 paces chunks through a shared reply-priority circular TX FIFO (`BLE_TX_Q_CAP = 6144` B on RP2350, `3072` B on RP2040; `BLE_TX_LINE_MAX = 4096` B) driven by BTstack's `can_send_now` callback (one chunk per callback); ESP32 drains `ble_evq` (`3584` B) with bounded-retry NimBLE notifications (`ws_notify_chunked`).
+- **Default-deny & throttling on low-MTU links**:
+  - Enabling the NUS TX CCCD (`0x0001`) marks the link active with a fresh `epoch` and **`pipe_sub_t = 0x0000`** — zero unsolicited notifications are transmitted until the central sends `sys.sub`.
+  - Constrained centrals should query `sys.services` with `{"compact": true}` and pass **`min_interval_ms`** (compact alias **`ms`**, clamped `0..60000` ms) in `sys.sub` to throttle `med`/`high`/`burst` streams (e.g. `min_interval_ms: 500` or `1000`) while still receiving unthrottled `state` events and Class 1/2 RPC replies.
+- **Liveness & isolation (`src/net/pipe_health.h`)**:
+  - **TX stall watchdog**: On RP2, if an active BLE notification stalls for `BLE_TX_STALL_MS = 4000` ms (`PIPE_BLE_STALL_STRIKES = 1`), the link is marked inactive and its queued frames are purged so other BLE or WS clients never stall.
+  - **RX inactivity watchdog**: If no RX arrives for `PIPE_RX_IDLE_TIMEOUT_MS = 45000` ms (45 s), the pipe is marked inactive to shed broadcasts to silently vanished peers; clients should send periodic keepalives (e.g. `sys.ping` every ~15 s). Any fresh RX write immediately revives the pipe.
+
+### 8.3 USB Serial (CDC-ACM / USB-Serial-JTAG) & Hardware UART
+
+Implemented in `src/net/serial_link.c` (RP2) and `esp32c5/main/serial_cli.c` (ESP32), registered as `PIPE_KIND_SERIAL` with **`slot = 0`** for USB serial (`CDC0` on RP2, USB-Serial-JTAG on ESP32) and **`slot = 1`** for optional Hardware UART (`CONFIG_SERIAL_UART` / `CONFIG_BTGW_SERIAL_UART`).
+
+- **Newline-delimited JSON & SMP/CLI multiplexing**:
+  - JSON-RPC requests, replies, and events are single-line UTF-8 JSON objects terminated by `\n` (`\r` stripped; max line `SERIAL_LINE_MAX = 1600` B on RP2, `LINE_BUF_SZ = 4096` B on ESP32).
+  - The same byte stream seamlessly multiplexes **MCUmgr SMP** (`0x06 0x09` start / `0x04 0x14` continuation base64 lines), **BTGW JSON-RPC** (lines starting with `{` after optional whitespace), and interactive **CLI / raw logs**. See **[serial-transport.md](serial-transport.md)** for full SMP framing, CRC-16/XMODEM, and `smp.call` specifications.
+  - On RP2, an optional second USB CDC interface (`CDC1`, `CONFIG_USB_CDC_CONSOLE`) mirrors `printf` console logs separately whenever a terminal asserts DTR.
+- **Baud rate, flow control & DTR/RTS**:
+  - USB CDC-ACM and ESP32 USB-Serial-JTAG ignore baud rate; host tools **must** open the port with **`DTR = true, RTS = false`** to signal an active session without triggering ESP32 DevKit auto-reset circuits.
+  - Hardware UART defaults to `115200` baud (`CONFIG_SERIAL_UART_BAUD` / `CONFIG_BTGW_SERIAL_UART_BAUD`), 8N1, no hardware flow control. RP2 buffers UART via 2048 B IRQ-driven RX and non-blocking TX rings (15 ms bounded drain for replies) so an unplugged or stalled UART never blocks core0.
+- **Default-deny & watchdogs**:
+  - Receiving the first `{...}\n` switches the port into JSON-RPC mode starting at **`pipe_sub_t = 0x0000`**. On ESP32, plain-text `ESP_LOG*` output is enabled only in interactive CLI mode and suppressed automatically in RPC or SMP mode unless `core: ["log"]` is subscribed (emitting structured `{"evt":"log","data":{"msg":...}}\n`).
+  - Both USB and UART pipes run `pipe_health.h` guards: `PIPE_TX_STALL_MS = 3000` ms (3 s stuck TX buffer resets the session) and `PIPE_RX_IDLE_TIMEOUT_MS = 45000` ms (45 s RX inactivity resets the session), plus immediate session reset on USB disconnect or CDC DTR drop.
+
+### 8.4 Embedded Lua Scripts (`PIPE_KIND_LUA`)
+
+On RP2 builds with `CONFIG_LUA_ENABLE`, on-board Lua scripts are first-class Pipe Protocol v2 subscribers (`src/lua/lpipe.h`, `src/lua/lpipe.c`, `src/lua/lbind.c`):
+
+- Each script slot (`0..7`, `LWAIT_MAX_OWNERS = 8`) owns an independent default-deny `pipe_sub_t`, bumped `epoch`, and bounded drop-oldest FIFO (32 × 1024 B in QSPI PSRAM when `CONFIG_PSRAM=1`, or 4 × 512 B in SRAM otherwise).
+- Scripts discover services via `bus.services([compact])`, subscribe via `bus.sub(spec)` / `bus.unsub([spec])`, consume events via `bus.take()` / yielding `bus.await([timeout_ms])`, and invoke core or PEX RPC ops directly via `bus.call(op [, params])` (which stamps the script's `PIPE_KIND_LUA` identity so Class 2 `"rid"` async replies land in that script's inbox).
+- `pex_bus_has_subs()` counts active Lua subscriptions alongside external transports, and stopping or reloading a script automatically resets its slot back to `0x0000` and bumps its `epoch`.
+- See **[lua-net-fs.md](lua-net-fs.md)** for the full `bus.*` API reference and examples.
+
+### 8.5 mDNS Peer Forwarding (`peer_fwd`)
+
+Both RP2350 (`src/net/peer_fwd.c`) and ESP32-C5/C6 (`esp32c5/main/peer_fwd.c`) compute upstream `sys.sub` strictly as the union of local clients' peer `pipe_sub_t` filters (an idle peer sends `0x0000` upstream) and route Class 2 `"rid"` replies strictly back to the exact originating local pipe.
 
 ---
 

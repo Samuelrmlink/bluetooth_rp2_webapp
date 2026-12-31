@@ -16,7 +16,8 @@ unless an argument has the wrong type.
 | `file` on `sd:/` | every call except `h:tell`, `h:size`, `file.media` |
 | `file` on `lfs:/` | only `h:write` of more than 4 KiB (written in 4 KiB pieces, a yield between) |
 | `http` | `http.await` |
-| `json`, `sys.time`, `sys.hostname`, `bt.mtu` | never |
+| `bus` | `bus.await` (all other `bus.*` calls never yield) |
+| `json`, `sys.time`, `sys.hostname`, `bt.mtu`, `pex` / `usb_meter` | never |
 
 ## 1. `file`
 
@@ -374,6 +375,163 @@ overruns) and every script's state, without a collection or a filesystem walk;
 `script.heap` is the full census (after a collection: the free-block histogram,
 every object by type, the largest tables). `tools/lua_heapdump.py` reads raw
 dumps of either block format.
+
+## 9. `bus` — Pipe Protocol v2 Subscriber & PEX Control
+
+`src/lua/lpipe.c` and `src/lua/lbind.c` make every running Lua script a
+first-class **Pipe Protocol v2** subscriber (`PIPE_KIND_LUA`, see
+[PIPE_PROTOCOL.md](PIPE_PROTOCOL.md)), with the same default-deny firewall,
+topic discovery, per-module filtering, and originating-pipe Class 2 async
+routing as WebSocket, BLE NUS, and Serial clients.
+
+* **Default-deny per script**: Each script slot (`0..7`, `LWAIT_MAX_OWNERS = 8`)
+  owns its own `pipe_sub_t` filter starting at `0x0000` (zero events queued
+  until the script calls `bus.sub`). Active Lua subscriptions are visible to
+  `pex_bus_has_subs()`, so high-rate PEX drivers produce telemetry when a script
+  is listening and short-circuit when no pipe is subscribed. Subscriptions
+  survive PEX module reloads via FNV-1a module-name rebinding.
+* **Bounded drop-oldest FIFO**:
+  * `CONFIG_PSRAM=1` (when QSPI PSRAM is present): lazily allocated in PSRAM as
+    **32 entries × 1024 B = 32 KiB** (max 976 B JSON payload, 40 B topic),
+    capped at **8 queued events per script** so one noisy subscriber cannot
+    starve others. Falls back to 4 entries via `calloc` (4 per script) if PSRAM
+    is unavailable.
+  * `CONFIG_PSRAM=0`: static pool in internal SRAM of **4 entries × 512 B =
+    2 KiB** (max 464 B JSON payload, 40 B topic; up to 4 per script).
+  * When a script's quota or the shared pool is full, the **oldest** queued
+    event for that script is evicted first (preserving the freshest data) and
+    `bus.dropped()` is incremented.
+* **Automatic cleanup**: Stopping or reloading a script (or restarting the VM
+  with `sys.restart_vm()`) resets its `pipe_sub_t` to `0x0000`, flushes its
+  inbox, zeroes its dropped counter, and bumps its `epoch` so any in-flight
+  Class 2 async replies (`rid`) are silently discarded.
+
+### `bus` API Reference
+
+Calls marked *script-only* require an active script slot and raise an error if
+called from `script.eval`, an `ops.register` handler, or `bt.on_pairing`.
+
+| Call | Yields | Context | Returns |
+|---|---|---|---|
+| `bus.services([compact])` | No | Any | Decoded `sys.services` catalog table (`{proto=2, rev=, core=, pex=}`, or compact `{proto=2, rev=, c=, p=}` when `compact` is truthy), or `nil, err` |
+| `bus.sub([spec, ...])` | No | Script | Current subscription table (`{proto=2, rev=, mask=, topics=, core=, min_interval_ms=, pex=}`), or `nil, err` |
+| `bus.unsub([spec, ...])` | No | Script | Updated subscription table, or `nil, err` |
+| `bus.take()` | No | Script | `topic, data` (decoded JSON value, or raw string if non-JSON/truncated), or `nil` if empty |
+| `bus.await([timeout_ms])` | **Yes** | Script | `topic, data`, or `nil, reason` (`"timeout"` or `"cancelled"`) |
+| `bus.flush()` | No | Script | *(nothing)* — discards all queued events for the calling script |
+| `bus.dropped()` | No | Script | Integer count of events dropped for this script due to FIFO overflow |
+| `bus.call(op [, params])` | No | Any | Decoded `result` value on `ok=true`, or `nil, err_code, err_msg` |
+| `bus.emit(topic [, tbl])` | No | Any | *(nothing)* — broadcasts `{"evt":"profile.<topic>","data":...}` on core domain `profile` |
+
+#### Subscription Forms (`bus.sub` / `bus.unsub`)
+
+* **Query / reset**: `bus.sub()` (or `bus.sub(nil)`) returns the script's
+  current subscription state without changing it. `bus.unsub()` (or
+  `bus.unsub(nil)`) resets the script back to `0x0000` (silent).
+* **Table form**: Accepts the full Pipe Protocol v2 `sys.sub` / `sys.unsub`
+  parameter table — `mode` (`"replace"`, `"add"`, `"remove"`), `core` (array of
+  domain names/aliases), `pex` (map of module name to `"*"`, topic array, or
+  `false`), `min_interval_ms` (`0..60000`), compact `cm` / `pm` / `ms`, or
+  legacy `mask` / `topics` / `add` / `replace`, plus `{all = true}` for
+  `bus.unsub`.
+* **String shorthand**: `bus.sub("a", "b", ...)` adds one or more targets
+  (`mode = "add"`); `bus.unsub("a", ...)` removes them. Each string is resolved
+  in order: (1) live PEX event topic (e.g. `"usb_meter.readout"`), (2) live PEX
+  module name (e.g. `"usb_meter"` -> `"*"`), (3) core domain name/alias
+  (`"sys"`, `"sd"`, `"log"`, `"pex_meta"`, ...), (4) core topic (`"sd.state"`,
+  `"dev.connected"`), or (5) reload-safe pre-subscription for a not-yet-loaded
+  PEX module/topic.
+
+#### `bus.await([timeout_ms])`
+
+Returns immediately if an event is already queued in the script's inbox;
+otherwise yields the calling script until an event arrives or the deadline
+expires. Passing `0` or omitting `timeout_ms` uses `LWAIT_DEFAULT_MS`
+(`5000` ms); values above `LWAIT_MAX_MS` (`30000` ms) are clamped to `30000` ms
+(re-await in a loop for longer waits).
+
+#### `bus.call(op [, params])`
+
+Dispatches any built-in core op, native PEX op, or Lua-registered op
+synchronously through `api_dispatch_op()`. `params` may be a Lua table
+(JSON-encoded), a raw JSON string, or omitted/`nil` (`"{}"`). When called from a
+script, `bus.call` stamps the script's `PIPE_KIND_LUA` pipe identity so any
+**Class 2 async completions** (`pex_bus_emit_to` carrying `"rid"`) are routed
+straight into the script's `bus.take()` / `bus.await()` inbox without needing a
+Class 3 subscription.
+
+```lua
+-- Subscribe to USB meter readouts (throttled to 1 Hz) and SD state transitions
+bus.sub{
+  mode = "replace",
+  core = { "fs" },
+  pex  = { usb_meter = { "usb_meter.readout", "usb_meter.warn" } },
+  min_interval_ms = 1000,
+}
+
+-- Invoke a PEX RPC directly from Lua
+local status, code, msg = bus.call("usb_meter.status")
+if status then
+  log.info("meters online: " .. tostring(#(status.meters or {})))
+else
+  log.warn("usb_meter.status failed: " .. tostring(code) .. " " .. tostring(msg))
+end
+
+-- Event loop (yields cooperatively; no polling spin)
+while true do
+  local topic, data = bus.await(10000)
+  if topic == "usb_meter.readout" and type(data) == "table" then
+    log.info(string.format("V=%.3f I=%.3f", data.vbus or 0, data.ibus or 0))
+  elseif topic == nil and data == "cancelled" then
+    break
+  end
+end
+```
+
+## 10. Native PEX Lua Modules (`CONFIG_PEX_LUA`)
+
+When `CONFIG_PEX_LUA` is enabled (`pex/lua/pexlua.c`, `src/pex/pex_gw_lua.c`),
+every Lua state gains:
+
+1. **The global `pex` table**: `pex.load`, `pex.start`, `pex.stop`,
+   `pex.unload`, `pex.list`, `pex.info`, `pex.call`, `pex.install`,
+   `pex.installed`, `pex.uninstall`, and the optional `pex.on_unload(name)`
+   callback invoked before a loaded module is detached.
+2. **Native `require(name)` integration**: `require()` checks for a matching
+   `<name>.<arch>.pex` module implementing `PEX_LUA_OPEN` before falling back to
+   Lua files on LittleFS. Each returned function holds a weak-tracked module
+   anchor; if the PEX module is unloaded, calling a stale handle raises an error
+   rather than dereferencing freed memory.
+
+> **Tip**: Because `require("foo")` will load `foo.<arch>.pex` if it is not yet
+> loaded, scripts that should only attach to an *already running* service guard
+> it with `if pex and pex.info and pex.info("usb_meter") then ... end`.
+
+### `require("usb_meter")`
+
+The `usb_meter` PEX coordinator (`pex/modules/drivers/usb_meter/usb_meter_app.c`)
+exposes a direct native Lua interface via `PEX_LUA_OPEN` — faster and far lower
+memory than decoding JSON bus events, especially on tight Lua heaps (such as
+Fruit Jam's 24 KiB Lua arena). None of these calls yield.
+
+**Target resolution**: Everywhere `target` is accepted, `nil` / omitted / `""`
+selects the first active non-bootloader meter; a positive integer selects
+`dev_id`; a string matches (in priority order) exact `serial`, exact
+case-insensitive `model`, `serial` prefix, or case-insensitive `model` prefix.
+
+| Call | Returns | Notes |
+|---|---|---|
+| `um.meters()` | `{ {dev_id, serial, model, driver, streaming, sps, energy_wh, charge_ah, n_channels, channels = { {id, label, unit, scale_num, scale_den}, ... }}, ... }` | Snapshot of all connected meter descriptors and channel metadata |
+| `um.get(target, field)` | scalar (`number` / `integer` / `boolean`), or `nil` | **Zero-allocation** getter — builds no Lua tables. Accepts live state fields (`"streaming"`, `"sps"`, `"energy_wh"`, `"charge_ah"`), sample fields (`"ts_us"`, `"seq"`, `"age_ms"`, `"power"` / `"watts"`, `"vbus"`, `"ibus"`, any channel `id`), raw unscaled int32 fields (`"raw.<id>"`, `"raw.vbus"`, `"raw.ibus"`), or 1-based channel index (`1..n_channels`) |
+| `um.latest([target])` | `{dev_id, serial, model, ts_us, seq, age_ms, sps, streaming, vbus, ibus, power, energy_wh, charge_ah, <ch_id>=..., raw={...}}`, or `nil` | Full latest sample table plus `raw[1..n_channels]` unscaled int32 values |
+| `um.samples([target], [since_seq], [max_n])` | `batch, last_seq` (or `nil, nil` if no meter) | Reads from the meter's live RAM ring buffer; each entry is `{ts_us, seq, vbus, ibus, power, raw={...}}`. `max_n` defaults to `16` and is capped at `64`. Pass the returned `last_seq` as `since_seq` on the next call to drain without double-counting |
+| `um.control(target, cmd [, params])` | `true`, or `nil, err` | Sends a driver control command: `"start"`, `"stop"`, `"rate"`, `"reset_counters"` (alias `"energy_reset"`), or `"pd"`. Optional `params` accepts a number (`arg0`), boolean (`0`/`1`), JSON string, or table (`sps`, `arg0`, `enable`, or `on`). Errors: `"no_meter"`, `"not_supported"`, `"bad_cmd"`, or driver error |
+
+**Working example**: See [lua/meter_threshold_alert.lua](../lua/meter_threshold_alert.lua)
+for a complete, low-memory script that polls `um.get(TARGET, METRIC)` with zero
+steady-state table allocations, tracks hysteresis hold/cooldown timers, attaches
+a bounded raw ADC sample tail via `um.samples()`, and POSTs a JSON alert webhook
+using `json.encode()` and `http.start()` / `http.await()`.
 
 ## Notes for whoever changes this
 

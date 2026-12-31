@@ -51,6 +51,8 @@ The framework is split into a **tiny boot-resident core** (loaded with `app.js` 
 
 - **`app.ui.createMenuBar(opts)`** — Constructs a `MenuBar` wired directly to `app.popover`, `app.prefs`, `app.keys`, `app.registerDialog` (for lazy customizer), and `app.ui.icon`.
 - **`app.ui.createGrid(table, opts)`** — Constructs a `Grid` wired to `app.prefs.tables`, `nav.js` keyboard navigation, and optional `MenuBar` `View → Columns` binding.
+- **`app.ui.registerHints(contextId, hintsOrFn, opts?)`** — Registers contextual keyboard navigation instructions for a window or sub-context so the bottom `#keyhint` bar displays them **only while the user's navigation is inside that app/context** (`app.ui.unregisterHints(id)` / `app.ui.refreshHints()`).
+- **`app.ui.confirm({ title, message, ok, danger })`** — Keyboard-friendly confirmation dialog (`H/L/←→` between Cancel & Confirm, `Space`/`Enter` press, `Esc` cancel; never browser `window.confirm`).
 - **`app.ui.icon(id)`** — Renders `<svg class="btgw-ico" aria-hidden="true"><use href="#i-${id}"/></svg>` from the boot-inline `#icon-sprite`.
 - **Automatic Popover & Focus Integration**:
   - Opening any `MenuBar` dropdown uses the single viewport-anchored `app.popover` on `document.body`, so `app.getContext()` automatically enters `'popover'` mode (Esc closes cleanly, `hjkl`/Arrows navigate inside the menu, layout/tile changes dismiss cleanly).
@@ -133,9 +135,14 @@ const menus = [
 6. **Collapsible Submenu**: `{ sub, label, icon?, open?, items: [...] }` — inline expandable submenu (`.btgw-sub` / `.btgw-sub-items` with `▸`/`▾` chevron, left border rail, `app.popover.reposition()`). Touch, mouse, and keyboard friendly — **no hover-only flyouts**.
 7. **Embedded Control Row** *(optional)*: `{ widget: '<id>', render(el) }` — lets compact inputs (Filter search box, Y-axis Min/Max) live neatly inside a `View` submenu instead of cluttering the top bar.
 
-### 3.3 Navigation, Mobile Sheet & Touch Ergonomics
-- Click/tap top-level menu button toggles it; hovering a sibling menu button while one menu is open smoothly switches menus (pointerType `mouse`).
-- Full keyboard navigation: `ArrowDown`/`ArrowUp` (and `j`/`k` when not typing in an input) traverse visible enabled items; `ArrowRight`/`ArrowLeft` expand/collapse submenus or switch top-level menus; `Enter`/`Space` activate; `Escape` closes and restores focus.
+### 3.3 Keyboard Navigation, Mobile Sheet & Touch Ergonomics
+- **Pointer / Hover**: Click/tap a top-level menu button toggles it (`aria-expanded="true|false"`); hovering a sibling menu button while one menu is open smoothly switches menus (`pointerType === 'mouse'`).
+- **Full Keyboard Navigation Contract (Shared by All `MenuBar` Windows & PEX UIs)**:
+  - **Jump to Window Menu Bar (`Alt+U` / `F10`)**: Pressing `Alt+U` or `F10` from anywhere inside an active window focuses the first visible top-level menu button (`.ed-m`) in that window's `[role="menubar"]` (falling back to the first control in `.um-bar` / `.pane-bar` for legacy bars). Pressing `Alt+U` / `F10` again returns focus to where you were in the window. While focused on a closed `.ed-m` button, `ArrowDown`, `Space`, or `Enter` opens the dropdown, and `h`/`l`/`←`/`→` move across bar controls.
+  - **Capture-Phase Integration**: `MenuBar` passes an `onKey` handler into `app.popover.toggle(...)`, which `app.keys` invokes via `app.popover.handleKey(e)` ahead of generic `nav.js` spatial movement whenever `context === 'popover'`. Every core window (including **Editor**, **Console**, **Scanner**, **GATT**, **Hardware**) and every **PEX UI** using `app.ui.createMenuBar` inherits this behavior automatically with zero per-window code.
+  - **Top-Level Menu Switching (Respecting User Layout)**: While any menu is open, **`ArrowRight` / `l`** opens the next visible top-level menu to the right and **`ArrowLeft` / `h`** opens the previous visible top-level menu to the left, wrapping cleanly across all visible zones (`left` → `center` → `right`, including dynamically registered menus and excluding hidden/disabled/parked menus). Because traversal reads the live DOM order of visible `.ed-m` buttons, user toolbar customizations (`View → Customize toolbar…`) are always honored.
+  - **Item Traversal & Focus Hygiene**: Opening or switching to a menu automatically focuses its first visible, enabled control (never hidden or disabled buttons). **`ArrowDown` / `j`** and **`ArrowUp` / `k`** wrap through visible enabled menu items and embedded `.mi-widget` controls; **`Home`** / **`End`** jump to the first / last item; **`Space` / `Enter`** activates; **`Escape`** closes the menu and restores focus to its top-level menu button.
+  - **Inline Collapsible Submenus**: When focus is on a collapsible submenu toggle (`[data-sub-toggle]`), **`ArrowRight` / `l`** expands it if collapsed and **`ArrowLeft` / `h`** collapses it if expanded; otherwise left/right switches to the adjacent top-level menu. When typing inside an embedded `<input>`, `<select>`, or `<textarea>`, direction keys pass through to the field (`Esc` leaves the field first).
 - **Open Dropdown Stability (Never Close on Tap/Swipe Inside)**:
   - Tapping non-action areas inside an open dropdown or menu (headers, group labels, separators, disabled items, padding, filter chips) or swiping/scrolling inside it MUST NOT close the menu.
   - Pointer movements `≥ 8 px` inside an open dropdown/menu suppress trailing clicks so swiping/scrolling across items never accidentally activates or dismisses them.
@@ -184,11 +191,40 @@ const bar = app.ui.createMenuBar({
 // Mount bar.el into window header; call bar.sync() on state changes; bar.destroy() on dispose.
 ```
 
+### 3.7 Contextual Keyboard Hints Registration (`app.ui.registerHints`)
+Every PEX UI and core window with keyboard interactions SHOULD register its own bottom-bar hint items via `app.ui.registerHints(contextId, hintsOrFn, opts)` instead of mutating `keys.js`:
+
+```js
+// Simple per-window registration (contextId === window paneId):
+const disposeHints = app.ui.registerHints('usb_meter.graph', [
+  { keys: 'H/J/K/L', label: 'controls' },
+  { keys: 'Space', label: 'press / toggle' },
+  { keys: 'Alt+,', label: 'channels' },
+  { keys: 'Wheel / Drag', label: 'zoom & pan' },
+  { keys: 'Alt+HJKL', label: 'focus window' },
+]);
+
+// Dynamic sub-context registration (e.g. Editor's PEX Partition tab):
+const disposePartHints = app.ui.registerHints('editor-pexpart', () => [
+  { keys: 'J / K / ↑↓', label: 'modules & buttons' },
+  { keys: 'Space / Enter', label: isRunning ? `stop ${mod}` : `start ${mod}` },
+  { keys: 'F5 / Shift+F5', label: 'start / stop' },
+  { keys: 'Alt+HJKL', label: 'focus window' },
+], { inherit: 'editor' });
+```
+
+- **Strict Active-App Scoping**: Registered hints are displayed in `#keyhint` **only when the user's navigation is inside that window/context**. Switching to another tile, focusing the top bar (`Alt+0`), opening Settings (`Alt+I`), Operations (`Alt+A`), a popover menu, or a confirm dialog immediately replaces the hint bar with that target's own hints.
+- **Pane-ID Auto-Matching**: When `contextId` matches the window's `paneId` (passed to `app.addWindow(paneId, ...)`), the shell activates those hints automatically whenever the pane is focused—no custom `context()` method is required. For sub-views inside a window (such as Editor's `'editor-pexpart'`), return the sub-context ID from `win.context()` and call `app.ui.refreshHints()` on view/state transitions.
+- **Inheritance & Cleanup**: `workspaceLike` defaults to `true` (so global `Alt+HJKL`, `Alt+N`, `Alt+0`, `Alt+A`, `Alt+I`, `?` bindings stay active), and `{ inherit: '<parent>' }` inherits a parent context's bindings. `registerHints()` returns a `dispose()` function, and `app.removeWindow(paneId)` automatically unregisters hints registered under `paneId`.
+- **Interactive Tables & Confirmations**: Tables representing selectable items (such as the Editor's **PEX Partition** installed/loaded module tables) MUST make rows focusable (`tabindex="0"`), preserve keyboard focus across live re-renders, sync selection on `focusin`, and use `app.ui.confirm(...)` for state-changing actions like `Space`/`Enter` start/stop or uninstall.
+
 ---
 
 ## 4. Reference Menu Trees
 
 ### 4.1 Editor (First Consumer — Baseline Parity)
+- **Implementation**: Consumes the shared boot-loaded `app.ui.createMenuBar` ([`web/js/controls/menubar.js`](../web/js/controls/menubar.js)) directly in [`web/js/windows/editor.js`](../web/js/windows/editor.js), so all standard `MenuBar` keyboard navigation, mobile sheet presentation, and toolbar customization rules apply automatically.
+- **PEX Partition Tab (`pex://partition`)**: All installed and loaded module rows are keyboard-focusable (`j`/`k`/arrows move across header buttons and module tables while preserving focus across live refreshes), `Space`/`Enter` on a module row opens a keyboard-friendly `app.ui.confirm` Start/Stop dialog, and contextual hints are registered dynamically via `app.ui.registerHints('editor-pexpart', ..., { inherit: 'editor' })`.
 - **Bar**: `[sidebar]` `File` `PEX` `Lua` `View` `Help` · *(right: `n files selected ▾`)*
 - Preserves all current menus, dynamic menus, `registerPexMenuItems`, and existing `edBar` layouts.
 
@@ -249,11 +285,32 @@ Every UI displaying tabular rows and columns (USB-PD Analyzer, KM003C PD Sniffer
 
 ## 6. Standard Time-Series Graphing Component (`tsgraph`)
 
-- Pure-Canvas2D modular engine (`js/libs/tsgraph-lite.js` ≤ 25 KiB gz + optional `tsgraph-lod.js`) loaded lazily only by windows that plot waveforms.
+- Pure-Canvas2D modular engine (`web/js/libs/tsgraph` / `js/libs/tsgraph-lite.js` ≤ 25 KiB gz + optional `tsgraph-lod.js`) loaded lazily only by windows that plot waveforms.
 - Dynamic multi-plot & multi-axis registration (shared axis, multiple independent left Y-axes `[W] [A] [V] | plot`, right Y-axes, stacked lock-step plots).
 - Visible draggable resize divider between stacked plots by default (persisted ratio, double-tap reset).
 - Resilience guarantee: sample-rate switches, mixed-rate windows, dropped samples, and extreme zoom-in/out never erase lines; `ResizeObserver` prevents blank renders.
 - Clean separation of engine and chrome: host windows wrap `tsgraph` with `MenuBar`.
+
+### 6.1 Standardized Graphing Keyboard Navigation & Y-Axis Channel Management
+Every graphing PEX UI and built-in chart window MUST use the shared `tsgraph` keyboard & channel controller (`attachGraphKeyboard`, `openChannelPicker`, `standardGraphHints` exported from `web/js/libs/tsgraph/src/index.js`) so zooming, panning, live-follow, and Y-axis channel toggling behave identically across all graphs:
+
+| Keybind | Scope | Action |
+|---|---|---|
+| **`+` / `=`** | Graph window *(not typing)* | Zoom in (narrow time window) |
+| **`-`** | Graph window *(not typing)* | Zoom out (widen time window) |
+| **`[` / `]`** | Graph window *(not typing)* | Pan backward / forward in time *(automatically exits Follow Live when panning left; re-locks at live edge)* |
+| **`Space` / `Enter`** | Focused plot viewport (`tabindex="0"`) | Enter / toggle interactive plot navigation mode (`[data-graph-active]`) |
+| **`←` / `→` / `h` / `l`** | Interactive plot mode (`[data-graph-active]`) | Pan backward / forward (`Shift+` = fast 50% window jump) |
+| **`↑` / `↓` / `k` / `j`** | Interactive plot mode (`[data-graph-active]`) | Zoom in / zoom out |
+| **`f` / `End`** | Graph window *(not typing)* | Jump to live edge and enable **Follow Live** |
+| **`0` / `r`** | Graph window *(not typing)* | Reset Y-axis auto-fit / clear manual Y-axis locks |
+| **`y`** | Graph window *(not typing)* | Open standardized **Y-Axis Channels** add/remove picker (`j`/`k`/`↑↓` navigate, `Space`/`Enter` toggle channel on/off without closing, `Esc` close & restore focus) |
+| **`1` … `9`** | Graph window *(not typing)* | Quick-toggle Y-axis channel #1…#9 directly |
+| **`Esc`** | Interactive plot mode or Channel picker | Exit plot navigation mode or close Channel picker and restore focus |
+| **`Alt+U` / `F10`** | Any window | Jump to / from the window's menu bar |
+
+- **Standard Y-Axis Channel Programmatic API**: Every `tsgraph` chart/controller exposes `listChannels()`, `setChannelVisible(id, visible)`, `toggleChannel(id)`, `openChannelPicker(anchor)`, and `standardGraphHints(opts)` so host windows can wire `app.ui.registerHints(...)` and `View → Channels ▸` to the exact same channel state.
+- **No Text-Input Hijacking**: All plain-key graph shortcuts MUST ignore events while focus is inside `<input>`, `<textarea>`, `<select>`, or `[contenteditable]`, and MUST ignore events when `Alt`, `Ctrl`, or `Meta` is held.
 
 ---
 

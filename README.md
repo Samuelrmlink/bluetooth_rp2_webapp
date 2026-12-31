@@ -25,7 +25,7 @@ BTGW Firmware Core (Wi-Fi / BLE / USB Host / Ethernet / WireGuard / LittleFS / S
 ```
 
 - **Backend PEX over WebSocket**: When a PEX module loads, it plugs its own ops and event topics directly into the firmware's WebSocket router and announces any browser windows via `ui.list`. Connected webapps (or CLI tools) invoke module ops and receive streamed events over the same `/ws` socket — locally or transparently proxied to another BTGW board on the LAN — without reflashing the base firmware.
-- **Default-deny subscription firewall ([docs/PIPE_PROTOCOL.md](docs/PIPE_PROTOCOL.md))**: Every transport pipe (WebSocket, BLE NUS, USB Serial, UART, and peer forwarding) starts silent (`0x0000`). Clients discover available core domains and loaded PEX event topics via `sys.services` and subscribe only to what they need via `sys.sub` (with optional per-pipe rate throttling and strict originating-pipe routing for async RPC replies).
+- **Default-deny Pipe Protocol v2 ([docs/PIPE_PROTOCOL.md](docs/PIPE_PROTOCOL.md))**: Every transport pipe — WebSocket (`/ws`), BLE Peripheral Nordic UART (NUS), USB Serial/UART, mDNS peer forwarding, and embedded Lua scripts — starts silent (`0x0000`). Clients discover core domains and loaded PEX topics via `sys.services` and subscribe via `sys.sub`, with strict originating-pipe routing for async RPC replies.
 - **Headless operation**: Browser sessions are optional. Once configured, BTGW's networking, WireGuard tunnel, PEX drivers, SD logging, and Lua automations continue running autonomously with no client attached.
 
 ---
@@ -55,11 +55,11 @@ All boards expose the same JSON-RPC API over **HTTP/WebSocket** (`:80`, `/ws`), 
 
 ## PEX Modules
 
-**PEX** (*Portable Executable Extension*) modules are freestanding, relocatable native C binaries (`.m33.pex`, `.m0p.pex`, `.c5.pex`, `.c6.pex`) stored in LittleFS (`pex/`) and installed, loaded, started, or stopped at runtime **without reflashing BTGW**.
+**PEX** (*Portable Executable Extension*) modules are freestanding, relocatable native C binaries (`.m33.pex`, `.m0p.pex`, `.h3.pex`, `.c5.pex`, `.c6.pex`) installed, loaded, started, or stopped at runtime **without reflashing BTGW**.
 
-- **Stable Host ABI**: Modules call firmware services exclusively through the versioned Host API ([pex/sdk/include/pex.h](pex/sdk/include/pex.h)) — BLE central/peripheral, USB Host, GPIO/I2C/SPI/UART/PIO, LittleFS/SD, JSON, crypto/codecs, timers, and the WebSocket op/event bus.
-- **Flash XIP or RAM/PSRAM Execution**: Modules run in place from the PEX flash partition on RP2350 or from RAM/PSRAM pools, with optional ECDSA P-256 signature verification.
-- **Dynamic Web UIs**: Any PEX module can register its own lightweight, gzipped browser window (`js/pexui/<name>/index.js.gz`) that loads on demand over WS, HTTP, Serial, BLE, or mDNS peers.
+- **Dedicated Executable Partition**: Installed modules live in a **dedicated PEX flash partition** separate from LittleFS ([docs/flash-layout.md](docs/flash-layout.md)) for flash XIP execution (or run from RAM/PSRAM pools), with optional ECDSA P-256 signature verification. Partition updates/compaction program flash and may briefly pause execution or require stopping an active module first.
+- **Staging & Caching**: `.pex` files are commonly cached on the **MicroSD card (`sd/pex/`, preferred when available)** or LittleFS (`pex/`), or streamed directly, and copied into the PEX partition before running.
+- **Stable Host ABI & Dynamic Web UIs**: Modules call firmware services through the versioned Host API ([pex/sdk/include/pex.h](pex/sdk/include/pex.h)) and can register on-demand browser windows (`js/pexui/<name>/index.js.gz`) following [docs/PEX_UI_STANDARDS.md](docs/PEX_UI_STANDARDS.md).
 
 ### Included PEX Modules
 
@@ -67,6 +67,7 @@ All boards expose the same JSON-RPC API over **HTTP/WebSocket** (`:80`, `/ws`), 
 |---|---|---|
 | **Anker** | `pex/modules/drivers/` | BLE driver for Anker SOLIX / Prime power stations & chargers (telemetry, controls, local & cloud key pairing, per-model UIs) |
 | **USB Meter** (`usb_meter`, `km003c`, `km001`) | `pex/modules/drivers/usb_meter/` | USB Host power meter coordinator + POWER-Z KM003C & KM001 drivers (live readout, USB-PD sniffer & summary, protocol triggers, SD logging, on-demand LOD graphing, DFU flasher) |
+| **Pebble UI (`pebble_ui`)** | `pex/modules/pebble_ui/` | Generic remote smartwatch UI & graph server over network (`pui.*`) and direct BLE peripheral GATT ([docs/PUI_PROTOCOL.md](docs/PUI_PROTOCOL.md)) |
 | **Pinecil** | `pex/modules/drivers/` | Pinecil V2 BLE soldering iron telemetry & temperature control |
 | **WS2812** | `pex/modules/drivers/` | PIO-driven WS2812B LED strip controller (`m33`) |
 | **SWD** | `pex/modules/swd/` | SWD programmer/debugger (EFR32, RP2040, RP2350, SAMD21) with RTT console |
@@ -93,7 +94,7 @@ BTGW includes an embedded **lwIP WireGuard** VPN tunnel (`CONFIG_NET_WIREGUARD` 
 
 When built with `CONFIG_LUA_ENABLE`, BTGW embeds **Lua 5.4.8** for autonomous on-board automation that continues running after every browser disconnects:
 
-- **Use cases**: GPIO/button triggers, periodic timers, HTTP client webhooks, custom telemetry rules, and coordinating PEX modules (`CONFIG_PEX_LUA` lets Lua `require` and drive `.pex` modules directly).
+- **Use cases**: GPIO/button triggers, periodic timers, HTTP/MQTT webhooks, custom telemetry rules, and controlling PEX modules — scripts can subscribe directly to Pipe Protocol v2 telemetry and invoke PEX ops via `bus.*` ([docs/lua-net-fs.md](docs/lua-net-fs.md)) or `require()` native PEX Lua modules (`CONFIG_PEX_LUA`).
 - **Zero host toolchain**: Edit scripts directly in the webapp **Editor** (test immediately in RAM with **Run**, or **Save** to `lua/<name>.lua`) or upload via `PUT /api/fs/lua/<name>.lua` and launch with `script.start`.
 - **Bytecode caching**: Imported Lua modules under `lua/` are compiled on-board and cached in `cache/<path>.luac`.
 
@@ -141,7 +142,10 @@ RP2 boards configure options via `Kconfig` + `configs/*_defconfig`; ESP32-C5/C6 
 - **[BUILD.md](BUILD.md)** — Building firmware (RP2 & ESP32), web asset packs, PEX modules, signing, and flashing
 - **[OTA.md](OTA.md)** — Dual-slot OTA, try-before-you-buy confirmation, and delta updates
 - **[docs/Capabilities.md](docs/Capabilities.md)** — Per-chip feature matrix
-- **[docs/PIPE_PROTOCOL.md](docs/PIPE_PROTOCOL.md)** — Pipe Protocol v2: default-deny subscription firewall, `sys.services` discovery, `sys.sub`/`sys.unsub`, Class 2 origin routing, and PEX/Webapp/CLI guides
-- **[docs/pex-api-guide.md](docs/pex-api-guide.md)** & **[docs/pex-format.md](docs/pex-format.md)** — Writing PEX modules and binary format
-- **[docs/lua-net-fs.md](docs/lua-net-fs.md)** — Lua runtime, networking, and filesystem API
+- **[docs/PIPE_PROTOCOL.md](docs/PIPE_PROTOCOL.md)** — Pipe Protocol v2 over WebSocket, BLE NUS, Serial, and Lua (`sys.services`, `sys.sub`, origin routing)
+- **[docs/PEX_UI_STANDARDS.md](docs/PEX_UI_STANDARDS.md)** — PEX UI framework & graphing specification (`MenuBar`, `Grid`, `tsgraph`, keyboard nav, contextual hints)
+- **[docs/PUI_PROTOCOL.md](docs/PUI_PROTOCOL.md)** — PUI (Pebble UI) protocol over network (`pui.*`) and direct BLE peripheral GATT
+- **[docs/pex-api-guide.md](docs/pex-api-guide.md)** & **[docs/pex-format.md](docs/pex-format.md)** — Writing PEX modules, partition installation/caching, and binary format
+- **[docs/flash-layout.md](docs/flash-layout.md)** — Flash partitioning (OTA slots, LittleFS, dedicated executable PEX partition)
+- **[docs/lua-net-fs.md](docs/lua-net-fs.md)** — Lua runtime, `bus.*` Pipe Protocol control, native PEX bindings, networking, and filesystem API
 - **[docs/network.md](docs/network.md)**, **[docs/sd.md](docs/sd.md)**, **[docs/serial-transport.md](docs/serial-transport.md)**, **[docs/Development.md](docs/Development.md)** — Architecture and subsystem guides

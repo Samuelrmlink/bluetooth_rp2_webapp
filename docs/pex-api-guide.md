@@ -62,21 +62,101 @@ pex_add_module(my_mod
     OUTPUT_DIR ${CMAKE_BINARY_DIR}/pex)
 ```
 
-### Deploying & Running (Over BLE or Wi-Fi)
+### Deploying & Running (Over Wi-Fi or BLE)
 
 ```sh
-# Upload .pex over BLE (full transfer by default; skips if SHA-256 unchanged):
+# Preferred on RP2350/RP2040 over HTTP: stream straight into the PEX flash partition
+# (no LittleFS or SD copy required):
+curl --data-binary @build/pex/my_mod.m33.pex http://<IP>/api/pex/install
+
+# Or cache on MicroSD (preferred over LittleFS when a card is present) and install:
+curl -X PUT --data-binary @build/pex/my_mod.m33.pex http://<IP>/api/sd/files/pex/my_mod.m33.pex
+python3 tools/wsapi.py --host <IP> pex.install '{"path":"sd:/pex/my_mod.m33.pex"}'
+
+# Or upload to LittleFS over BLE (skips if SHA-256 unchanged; useful on boards without SD):
 python3 tools/ota_delta.py fs --ble <MAC> put build/pex/my_mod.c6.pex pex/my_mod.c6.pex
 
-# Load, start, call, and stop over BLE Nordic UART (or --host <IP> over Wi-Fi):
-python3 tools/wsapi.py --ble <MAC> pex.load '{"path":"pex/my_mod.c6.pex"}'
-python3 tools/wsapi.py --ble <MAC> pex.run  '{"name":"my_mod"}'
-python3 tools/wsapi.py --ble <MAC> demo.ping
-python3 tools/wsapi.py --ble <MAC> pex.stop   '{"name":"my_mod"}'
-python3 tools/wsapi.py --ble <MAC> pex.unload '{"name":"my_mod"}'
+# Load (uses installed XIP copy first, else lfs:/pex/<name>.<arch>.pex), start, call, stop:
+python3 tools/wsapi.py --host <IP> pex.load   '{"name":"my_mod"}'
+python3 tools/wsapi.py --host <IP> pex.run    '{"name":"my_mod"}'
+python3 tools/wsapi.py --host <IP> demo.ping
+python3 tools/wsapi.py --host <IP> pex.stop   '{"name":"my_mod"}'
+python3 tools/wsapi.py --host <IP> pex.unload '{"name":"my_mod"}'
 ```
 
 Or manage everything visually in the **Web Bluetooth PC Console** (`tools/ble_gui/index.html`).
+
+### Storage, Dedicated PEX Partition & Execution Modes
+
+#### Dedicated Executable PEX Flash Partition
+
+PEX modules are installed into a **dedicated raw flash partition** separate from
+LittleFS (see [flash-layout.md](flash-layout.md)):
+
+- **RP2350 Pico 2 W (4 MB):** `0x37C000`, **512 KiB** (mapped for cached XIP via
+  QMI `ATRANS1` at `0x10400000`).
+- **RP2350B Fruit Jam (16 MB):** `0xEFC000`, **1024 KiB**.
+- **RP2040 Pico W (2 MB) / Feather USBH (8 MB):** **256–752 KiB** (executed at
+  `XIP_BASE + FS_PEX_OFF`).
+- **ESP32-C5 (4 MiB):** `0x380000`, **512 KiB** (stores `.c5.pex` binaries raw
+  outside LittleFS; loaded into contiguous RAM at runtime).
+
+Keeping modules outside LittleFS leaves LittleFS free for `cfg/`, Lua scripts,
+and web assets, and on RP2350/RP2040 lets `.text` and `.rodata` execute directly
+in place (**XIP**) without consuming SRAM or PSRAM from the PEX pool (only RW
+`.data`/`.bss` and runtime allocations use the pool).
+
+#### Caching `.pex` Files: MicroSD (Preferred) vs LittleFS vs Direct Stream
+
+| Staging method | Path / Endpoint | Notes |
+|---|---|---|
+| **Direct HTTP stream** | `POST /api/pex/install` | Streams raw `.pex` bytes directly into the PEX partition without writing to LittleFS or SD. |
+| **MicroSD cache *(preferred)*** | `sd:/pex/` (`sd/pex/` in UI) | Preferred file cache whenever an SD card is available — avoids consuming limited LittleFS blocks and reduces internal flash wear. `pex.install {"path":"sd:/pex/..."}` streams chunks directly from SD to flash (async: replies `{"pending":true,"event":"pex.sd_done"}` and emits `pex.sd_done`) without buffering the whole file in RAM. |
+| **LittleFS cache** | `lfs:/pex/` (`pex/`) | Fallback when no SD card is attached. `pex.install {"name":"my_mod"}` installs `lfs:/pex/my_mod.<arch>.pex` synchronously. |
+
+Once a module is installed in the PEX partition, the cached `.pex` file on SD or
+LittleFS is not needed to run it.
+
+#### When Modules Execute XIP vs Load into RAM/PSRAM
+
+- **XIP from the PEX partition (default when installed on RP2350/RP2040):**
+  `pex.load {"name":"my_mod"}` (and autostart) looks up `xip:<name>` first.
+  Model B (`pic`) runs directly from any partition sector; Model A (`reloc`) has
+  its RO words pre-relocated at install time to its flash address and a reserved
+  RW slot at the top of the PEX pool.
+- **Loaded into RAM/PSRAM (the PEX pool — static SRAM, C heap, or PSRAM XIP when
+  `CONFIG_PSRAM` is enabled):**
+  - Loading directly by path (`pex.load {"path":"sd:/pex/..."}` or
+    `{"path":"lfs:/pex/..."}`) or passing `"ram":true` (note: loading from `sd:/`
+    buffers the entire file in the PEX pool asynchronously before linking).
+  - Loading by name when the module is not installed in the PEX partition (falls
+    back to `lfs:/pex/<name>.<arch>.pex`).
+  - Modules marked `PEX_F_RAM_ONLY` (not installable) or Espressif RISC-V
+    targets (`c5`/`c6`, which always copy code + RW into a contiguous RAM span).
+  - Installed Model A (`reloc`) fallback cases: loading a second concurrent
+    instance while the XIP copy is in use, before its fixed RW slot is reserved
+    (until next boot), or if firmware/pool addresses shifted with no free room to
+    re-relocate in flash.
+
+#### Updating the PEX Partition & Execution Pauses
+
+- **Flash write pauses:** Installing, replacing, uninstalling, or compacting
+  (`pex.compact`) erases 4 KiB flash sectors and programs 256-byte pages inside
+  `flash_safe_execute()`. Because QSPI flash programming temporarily takes XIP
+  (both flash CS0 and PSRAM CS1) offline, Core 1 is parked and Core 0 interrupts
+  are disabled during each erase/program op — causing brief execution pauses
+  across both cores (a full compaction can take several seconds; the watchdog is
+  fed per operation). Re-installing the exact same build (`build_id` + CRC-32)
+  skips flash writes.
+- **Stop & unload before replacing or uninstalling:** If an installed module is
+  currently loaded from its XIP copy, `pex.install` (replace) and
+  `pex.uninstall` return `PEX_EBUSY`. Call `pex.stop` and `pex.unload` first.
+- **Copy-then-commit & compaction:** Replacements write the new binary into free
+  sectors and verify it in place before atomically flipping the dual-sector
+  partition index (so the old copy stays intact if space runs out or power is
+  lost). Uninstalling updates only the index sector. `pex.compact` slides
+  non-running installed modules down to coalesce free space (journaled against
+  power loss), while **currently loaded XIP modules remain pinned in place**.
 
 ---
 

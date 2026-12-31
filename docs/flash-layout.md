@@ -44,6 +44,73 @@ describes. It has finished on that board (`cfg/migrated.json`).
 `migration pending: <why>`. PEX `state` is `inside the old LittleFS until it
 migrates` while the old geometry is still mounted.
 
+## The PEX partition
+
+Native PEX modules are installed into and executed from their own dedicated
+flash partition outside LittleFS (`FS_PEX_OFF` / `FS_PEX_SIZE` in
+`src/fs/fs.h`): 512 KiB at `0x37C000` on the 4 MB Pico 2 W, 1024 KiB at
+`0xEFC000` on the 16 MB Fruit Jam, and 256–752 KiB on 2 MB Pico W builds.
+Keeping modules in a separate raw partition:
+
+- **Preserves LittleFS** for `cfg/`, Lua scripts, and web assets.
+- **Executes in place (XIP)** on RP2350 and RP2040 so module `.text` and
+  `.rodata` run directly from flash instead of consuming SRAM/PSRAM from the
+  PEX pool (only `.data`/`.bss` and dynamic allocations use the pool).
+
+On RP2350, QMI `ATRANS0` maps the active Main A/B slot onto `0x10000000`, so
+`src/pex/pex_gw_xip.c` maps the PEX partition for cached execution through QMI
+**`ATRANS1` at `0x10400000`** (`XIP_BASE + 0x400000`) while reading/verifying
+through the untranslated alias (`XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE +
+FS_PEX_OFF`). On RP2040 there is no address translation, so PEX executes
+directly at `XIP_BASE + FS_PEX_OFF`. Inside the partition (`pex/runtime/pex_xip.c`),
+sectors 0 and 1 hold a dual copy-on-write index (`PXI1`, up to 32 modules,
+CRC-32 + sequence number) so power loss leaves the previous index intact;
+sectors 2 onward store `.pex` binaries on 4 KiB boundaries.
+
+### Updating, compaction, and execution pauses
+
+Every install, replacement, uninstall, or compaction (`pex.compact`) performs
+4 KiB sector erases and 256-byte page programs on QSPI flash via
+`flash_range_erase()` / `flash_range_program()` inside `flash_safe_execute()`:
+
+- **Brief XIP pauses:** Because flash programming disables QMI XIP (both flash
+  CS0 and PSRAM CS1), `flash_safe_execute()` parks Core 1 and disables
+  interrupts on Core 0 for each erase/program operation, briefly pausing
+  execution across both cores. Source buffers outside internal SRAM (such as a
+  PSRAM-backed PEX pool) are bounced through a 256-byte SRAM buffer; afterward
+  the SDK flushes the XIP cache and `pex_gw_xip_window()` restores `ATRANS1`.
+  The watchdog is fed per operation (a full compaction takes several seconds).
+  Re-installing an identical build (`build_id` + CRC-32) skips flash writes.
+- **Running modules stay locked:** Replacing (`pex.install`) or uninstalling
+  (`pex.uninstall`) a module that is currently loaded from its XIP copy fails
+  with `PEX_EBUSY` — stop and unload it first (`pex.stop`, `pex.unload`).
+- **Copy-then-commit & compaction:** A replacement writes the new image into
+  free sectors and verifies it in place before committing the alternate index
+  sector and dropping the old entry. Uninstalling only commits a new index
+  sector; uncovered sectors become free immediately. `pex.compact` slides
+  non-running installed modules down toward sector 2 to coalesce free space
+  (re-relocating Model A modules and journaling overlapping moves in the index
+  header against power loss) while **actively loaded XIP modules stay pinned in
+  place**.
+
+### Staging `.pex` files: MicroSD (preferred) vs LittleFS
+
+Raw `.pex` binaries do not need to live on LittleFS:
+
+- **MicroSD (`sd:/pex/`, shown as `sd/pex/`) is preferred** whenever a card is
+  present — it avoids consuming limited LittleFS blocks and reduces wear on
+  internal QSPI flash. `pex.install {"path":"sd:/pex/<mod>.m33.pex"}` streams
+  chunks directly from the SD worker into flash without buffering the whole
+  file in RAM.
+- **Direct HTTP install (`POST /api/pex/install`)** streams a `.pex` straight
+  into the PEX partition without staging a file on LittleFS or SD at all.
+- **LittleFS (`lfs:/pex/`)** is the fallback cache when no SD card is attached
+  (or for small self-contained setups). Once a module is installed in the PEX
+  partition, the staged `.pex` file is no longer required at runtime.
+
+See [pex-api-guide.md](pex-api-guide.md) for `pex.install`, `pex.load` (XIP vs
+RAM/PSRAM), and `pex.compact` usage.
+
 ## Why a migration is needed at all
 
 littlefs cannot shrink a filesystem, and refuses (`LFS_ERR_INVAL`) to mount
@@ -212,3 +279,27 @@ two slots fit. PEX stays 256 KiB at `0x1BC000`. BTstack NVM stays the last
 The first provision is `build-picow-slot0/btgw-provision.uf2`. It overlaps
 the old LittleFS, which used to start at `0x100000`. The other three Pico
 W defconfigs do not use this table.
+
+## Larger-flash boards
+
+### Adafruit Fruit Jam (16 MB RP2350B)
+
+`CONFIG_BOARD_FRUIT_JAM` uses `partitions_fruit_jam.json` and overrides
+`FS_FLASH_OFF`, `FS_REGION_SIZE`, `FS_PEX_SIZE`, and `FS_FILE_MAX` (2 MiB) in
+`CMakeLists.txt` (there is no CYW43439 Wi-Fi blob on flash):
+
+| Offset | Size | What | Notes |
+|---|---|---|---|
+| `0x000000` | 64 KiB | partition table | unpartitioned |
+| `0x010000` | 1536 KiB | Main A | firmware slot; executes at `0x10000000` |
+| `0x190000` | 1536 KiB | Main B | same linked image as A (QMI ATRANS0) |
+| `0x310000` | **12208 KiB** | LittleFS | `cfg/`, `lua/`, web assets. 3052 blocks |
+| `0xEFC000` | **1024 KiB** | **PEX** | native XIP modules (`ATRANS1` @ `0x10400000`). Id `0x7065780000000000` |
+| `0xFFC000` | 16 KiB | BTstack NVM | bonds + LE device DB; unpartitioned |
+
+### Adafruit Feather RP2040 USB Host (8 MB)
+
+`CONFIG_BOARD_FEATHER_RP2040_USBH` is a single RP2040 image with 1024 KiB
+firmware (`0x000000`), 6640 KiB LittleFS (`0x100000`), **512 KiB PEX**
+(`0x77C000`, executed at `XIP_BASE + 0x77C000`), and 16 KiB BTstack NVM
+(`0x7FC000`).
