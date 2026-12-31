@@ -1436,6 +1436,115 @@ static void test_lfs_rollback_cleanup_no_boot_loop(void) {
     pex_main(NULL, PEX_APP_STOP, NULL);
 }
 
+/* ============================================================================
+ * Test 8: Coordinated TBYB hold_confirm (verified -> confirm & verified -> rollback)
+ * ==========================================================================*/
+static void test_hold_confirm_and_rollback(void) {
+    printf("[Test 8] Coordinated TBYB hold_confirm (verified -> confirm & verified -> rollback)...\n");
+
+    /* 8a. hold_confirm: true -> passes soak -> holds in testing/verified past health_timeout_ms -> confirm promotes */
+    mock_fs_reset();
+    bus_reset();
+    rom_reset();
+    memset(g_tasks, 0, sizeof(g_tasks));
+
+    uint8_t fw_v1[3072], fw_v2[4096];
+    fill_pattern(fw_v1, sizeof(fw_v1), 0x15u);
+    fill_pattern(fw_v2, sizeof(fw_v2), 0x85u);
+    char md5_v1[33], md5_v2[33];
+    compute_md5_hex(fw_v1, sizeof(fw_v1), md5_v1);
+    compute_md5_hex(fw_v2, sizeof(fw_v2), md5_v2);
+
+    mock_fs_put("sd:/fw/c6/active.bin", fw_v1, sizeof(fw_v1));
+    mock_fs_put("sd:/fw/c6/update.bin", fw_v2, sizeof(fw_v2));
+    g_c6_health_ok_after = 1;
+
+    esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
+    check(pex_main(NULL, PEX_INIT, NULL) == PEX_OK, "hold_confirm init ok");
+    check(pex_main(NULL, PEX_APP_RUN,
+                   "{\"boot_delay_ms\":20,\"health_timeout_ms\":5000,\"auto_stop\":false,\"hold_confirm\":true}") == PEX_OK,
+          "hold_confirm run ok");
+
+    /* Pump well PAST health_timeout_ms (12 s > 5 s): must stay verified/testing, NOT timeout or auto-promote! */
+    pump_ms(12000u);
+
+    check(memcmp(g_rom.flash, fw_v2, sizeof(fw_v2)) == 0, "hold_confirm flashed fw_v2");
+    check(has_event("esp_flasher.event", "\"verified\""), "hold_confirm emitted verified event");
+    check(!has_event("esp_flasher.event", "\"confirmed\""), "hold_confirm did NOT auto-confirm");
+    check(!has_event("esp_flasher.event", "\"rolled_back\""), "hold_confirm did NOT timeout-rollback after verified");
+
+    char reply[384];
+    int rlen = call_registered_op("esp_flasher.status", "{}", reply, sizeof(reply));
+    check(rlen > 0 && strstr(reply, "\"state\":\"testing\"") != NULL &&
+          strstr(reply, "\"phase\":\"verified\"") != NULL &&
+          strstr(reply, "\"verified\":true") != NULL,
+          "status reports testing + phase=verified + verified=true");
+
+    /* state.json must still be "testing" and update.bin still present (not yet promoted) */
+    const mock_file_t *stf = mock_fs_get("sd:/fw/c6/state.json");
+    check(stf != NULL, "hold_confirm state.json exists");
+    if (stf) {
+        char js[384];
+        size_t n = stf->size < sizeof(js) - 1u ? stf->size : sizeof(js) - 1u;
+        memcpy(js, stf->data, n); js[n] = '\0';
+        char s_state[32] = "";
+        pex_json_str(js, "state", s_state, sizeof(s_state));
+        check(strcmp(s_state, "testing") == 0, "state.json held in testing while awaiting host confirm");
+    }
+    check(mock_fs_get("sd:/fw/c6/update.bin") != NULL, "update.bin not promoted before esp_flasher.confirm");
+
+    /* Host TBYB confirms -> esp_flasher.confirm promotes update.bin -> active.bin */
+    rlen = call_registered_op("esp_flasher.confirm", "{}", reply, sizeof(reply));
+    check(rlen > 0 && strstr(reply, "\"confirming\":true") != NULL, "hold_confirm esp_flasher.confirm accepted");
+    pump_ms(1000u);
+
+    const mock_file_t *act = mock_fs_get("sd:/fw/c6/active.bin");
+    check(act && act->size == sizeof(fw_v2) && memcmp(act->data, fw_v2, sizeof(fw_v2)) == 0,
+          "esp_flasher.confirm promoted fw_v2 to active.bin");
+    check(mock_fs_get("sd:/fw/c6/update.bin") == NULL, "update.bin removed after confirm");
+    check(has_event("esp_flasher.event", "\"confirmed\""), "confirmed event emitted after explicit confirm");
+    rlen = call_registered_op("esp_flasher.status", "{}", reply, sizeof(reply));
+    check(rlen > 0 && strstr(reply, "\"state\":\"idle\"") != NULL, "status returns to idle after confirm");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+
+    /* 8b. hold_confirm: true -> passes soak (verified) -> host TBYB fails & calls esp_flasher.rollback -> prev.bin restored! */
+    mock_fs_reset();
+    bus_reset();
+    rom_reset();
+    memset(g_tasks, 0, sizeof(g_tasks));
+
+    mock_fs_put("sd:/fw/c6/active.bin", fw_v1, sizeof(fw_v1));
+    mock_fs_put("sd:/fw/c6/update.bin", fw_v2, sizeof(fw_v2));
+    g_c6_health_ok_after = 1;
+
+    esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN,
+             "{\"boot_delay_ms\":20,\"health_timeout_ms\":5000,\"auto_stop\":false,\"hold_confirm\":true}");
+
+    pump_ms(6000u);
+    rlen = call_registered_op("esp_flasher.status", "{}", reply, sizeof(reply));
+    check(rlen > 0 && strstr(reply, "\"phase\":\"verified\"") != NULL, "8b reached verified state");
+
+    /* Host TBYB aborts -> call esp_flasher.rollback during OP_HEALTH_POLL */
+    rlen = call_registered_op("esp_flasher.rollback", "{}", reply, sizeof(reply));
+    check(rlen > 0 && strstr(reply, "\"rolling_back\":true") != NULL,
+          "esp_flasher.rollback allowed while holding in OP_HEALTH_POLL/verified");
+    pump_ms(4000u);
+
+    check(memcmp(g_rom.flash, fw_v1, sizeof(fw_v1)) == 0,
+          "hold_confirm rollback restored prev.bin (fw_v1) byte-for-byte");
+    check(mock_fs_get("sd:/fw/c6/update.bin") == NULL, "hold_confirm rollback quarantined update.bin");
+    check(mock_fs_get("sd:/fw/c6/failed.bin") != NULL, "hold_confirm rollback saved failed.bin");
+    check(has_event("esp_flasher.event", "\"rolled_back\""), "hold_confirm rollback emitted rolled_back");
+    rlen = call_registered_op("esp_flasher.status", "{}", reply, sizeof(reply));
+    check(rlen > 0 && strstr(reply, "\"state\":\"rolled_back\"") != NULL,
+          "status reports rolled_back after host-triggered rollback");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+}
+
 int main(void) {
     test_unit_slip_md5_pio();
     test_happy_path_autonomous_update();
@@ -1444,6 +1553,7 @@ int main(void) {
     test_md5_mismatch_baud_fallback_defl_rpcs();
     test_boot_recovery_flashing_and_crash_loop_soak();
     test_lfs_rollback_cleanup_no_boot_loop();
+    test_hold_confirm_and_rollback();
 
     printf("\n=== esp_flasher host tests: %d checks, %d failures ===\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

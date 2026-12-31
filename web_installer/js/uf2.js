@@ -228,6 +228,137 @@ export function planFlashOps(segments, { sectorSize = FLASH_SECTOR_SIZE, pageSiz
 }
 
 /**
+ * Extract a contiguous flash address range `[baseAddr, baseAddr + size)` from a
+ * UF2 image into a `Uint8Array(size)` (unwritten bytes default to erased `0xFF`).
+ */
+export function extractAddressRange(uf2Bytes, baseAddr, size, familyId = null) {
+  const bytes = uf2Bytes instanceof Uint8Array ? uf2Bytes : new Uint8Array(uf2Bytes);
+  if (bytes.length === 0 || (bytes.length % UF2_BLOCK_SIZE) !== 0) {
+    throw new Error(`Invalid UF2 length (${bytes.length} bytes; must be a non-zero multiple of 512)`);
+  }
+  const base = baseAddr >>> 0;
+  const end = base + size;
+  const out = new Uint8Array(size);
+  out.fill(0xff);
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const blockCount = bytes.length / UF2_BLOCK_SIZE;
+  let foundBlocks = 0;
+  let detectedFamily = familyId ?? 0;
+
+  for (let i = 0; i < blockCount; i++) {
+    const off = i * UF2_BLOCK_SIZE;
+    if (
+      dv.getUint32(off + 0, true) !== UF2_MAGIC_START0 ||
+      dv.getUint32(off + 4, true) !== UF2_MAGIC_START1 ||
+      dv.getUint32(off + 508, true) !== UF2_MAGIC_END
+    ) {
+      throw new Error(`Invalid UF2 magic at block ${i}`);
+    }
+    const flags = dv.getUint32(off + 8, true);
+    if (flags & UF2_FLAG_NOT_MAIN_FLASH) continue;
+
+    const hasFamily = (flags & UF2_FLAG_FAMILY_ID_PRESENT) !== 0;
+    const blkFam = hasFamily ? dv.getUint32(off + 28, true) : 0;
+    if (familyId != null && hasFamily && blkFam !== (familyId >>> 0)) continue;
+
+    const targetAddr = dv.getUint32(off + 12, true) >>> 0;
+    const payloadSize = dv.getUint32(off + 16, true);
+    if (payloadSize === 0 || payloadSize > 476) continue;
+
+    const blkEnd = targetAddr + payloadSize;
+    if (blkEnd <= base || targetAddr >= end) continue;
+
+    const copyStart = Math.max(base, targetAddr);
+    const copyEnd = Math.min(end, blkEnd);
+    const srcOff = off + 32 + (copyStart - targetAddr);
+    out.set(bytes.subarray(srcOff, srcOff + (copyEnd - copyStart)), copyStart - base);
+    foundBlocks++;
+    if (!detectedFamily && blkFam) detectedFamily = blkFam;
+  }
+
+  return { data: out, foundBlocks, familyId: detectedFamily };
+}
+
+/**
+ * Replace the LittleFS address range `[lfsBaseAddr, lfsBaseAddr + lfsBytes.length)`
+ * inside a UF2 image with sparse non-0xFF 256-byte UF2 blocks and cleanly
+ * renumbered `blockNo` / `numBlocks` across the entire image.
+ */
+export function patchUf2WithLfs(uf2Bytes, lfsBaseAddr, lfsBytes, familyId = UF2_FAMILY.ABSOLUTE) {
+  const bytes = uf2Bytes instanceof Uint8Array ? uf2Bytes : new Uint8Array(uf2Bytes);
+  const lfs = lfsBytes instanceof Uint8Array ? lfsBytes : new Uint8Array(lfsBytes);
+  if (bytes.length === 0 || (bytes.length % UF2_BLOCK_SIZE) !== 0) {
+    throw new Error(`Invalid UF2 length (${bytes.length} bytes; must be a non-zero multiple of 512)`);
+  }
+  const base = lfsBaseAddr >>> 0;
+  const end = base + lfs.length;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const blockCount = bytes.length / UF2_BLOCK_SIZE;
+
+  const keptBlocks = [];
+  for (let i = 0; i < blockCount; i++) {
+    const off = i * UF2_BLOCK_SIZE;
+    if (
+      dv.getUint32(off + 0, true) !== UF2_MAGIC_START0 ||
+      dv.getUint32(off + 4, true) !== UF2_MAGIC_START1 ||
+      dv.getUint32(off + 508, true) !== UF2_MAGIC_END
+    ) {
+      throw new Error(`Invalid UF2 magic at block ${i}`);
+    }
+    const targetAddr = dv.getUint32(off + 12, true) >>> 0;
+    const payloadSize = dv.getUint32(off + 16, true);
+    const blkEnd = targetAddr + payloadSize;
+    // Drop blocks overlapping the LittleFS partition region
+    if (blkEnd > base && targetAddr < end) continue;
+    keptBlocks.push({ addr: targetAddr, raw: bytes.slice(off, off + UF2_BLOCK_SIZE) });
+  }
+
+  // Emit sparse 256-byte UF2 blocks for all non-0xFF pages in lfsBytes
+  const lfsBlocks = [];
+  const fam = familyId >>> 0;
+  for (let off = 0; off < lfs.length; off += FLASH_PAGE_SIZE) {
+    const slice = lfs.subarray(off, Math.min(lfs.length, off + FLASH_PAGE_SIZE));
+    let allFF = true;
+    for (let k = 0; k < slice.length; k++) {
+      if (slice[k] !== 0xff) {
+        allFF = false;
+        break;
+      }
+    }
+    if (allFF) continue;
+
+    const blk = new Uint8Array(UF2_BLOCK_SIZE);
+    const bdv = new DataView(blk.buffer);
+    const addr = (base + off) >>> 0;
+    bdv.setUint32(0, UF2_MAGIC_START0, true);
+    bdv.setUint32(4, UF2_MAGIC_START1, true);
+    bdv.setUint32(8, fam ? UF2_FLAG_FAMILY_ID_PRESENT : 0, true);
+    bdv.setUint32(12, addr, true);
+    bdv.setUint32(16, FLASH_PAGE_SIZE, true);
+    bdv.setUint32(28, fam, true);
+    blk.fill(0xff, 32, 32 + FLASH_PAGE_SIZE);
+    blk.set(slice, 32);
+    bdv.setUint32(508, UF2_MAGIC_END, true);
+    lfsBlocks.push({ addr, raw: blk });
+  }
+
+  const all = [...keptBlocks, ...lfsBlocks];
+  all.sort((a, b) => a.addr - b.addr);
+
+  const total = all.length;
+  const out = new Uint8Array(total * UF2_BLOCK_SIZE);
+  const odv = new DataView(out.buffer);
+  for (let i = 0; i < total; i++) {
+    const off = i * UF2_BLOCK_SIZE;
+    out.set(all[i].raw, off);
+    odv.setUint32(off + 20, i, true);
+    odv.setUint32(off + 24, total, true);
+  }
+  return out;
+}
+
+/**
  * Helper to synthesize a valid UF2 buffer from [{ addr, data, familyId? }] (useful for tests).
  */
 export function buildUf2(segments, { defaultFamilyId = UF2_FAMILY.ABSOLUTE, blockPayloadSize = 256 } = {}) {

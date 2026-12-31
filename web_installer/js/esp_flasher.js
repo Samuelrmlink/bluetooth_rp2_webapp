@@ -79,6 +79,84 @@ export async function zlibCompress(bytes) {
   return out;
 }
 
+const textDec = new TextDecoder();
+
+export const ESP_PART_TABLE_OFFSET = 0x8000;
+export const ESP_PART_ENTRY_SIZE = 32;
+export const ESP_PART_TABLE_MAX_LEN = 0xc00;
+
+/**
+ * Parse an ESP-IDF binary partition table (`0xAA 0x50` entries at `tableOffset`,
+ * default `0x8000`) inside a merged ESP32 flash image.
+ *
+ * Returns `{ partitions, littlefs, pex, app }`.
+ */
+export function parseEspPartitionTable(mergedBin, tableOffset = ESP_PART_TABLE_OFFSET) {
+  const u8 = mergedBin instanceof Uint8Array ? mergedBin : new Uint8Array(mergedBin);
+  if (u8.length < tableOffset + ESP_PART_ENTRY_SIZE) {
+    throw new Error(`ESP32 image too small (${u8.length} B) to contain partition table at 0x${tableOffset.toString(16)}`);
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const partitions = [];
+  const limit = Math.min(u8.length, tableOffset + ESP_PART_TABLE_MAX_LEN);
+
+  for (let off = tableOffset; off + ESP_PART_ENTRY_SIZE <= limit; off += ESP_PART_ENTRY_SIZE) {
+    const m0 = u8[off];
+    const m1 = u8[off + 1];
+    // MD5 marker (0xEB 0xEB) or end of table (0xFF 0xFF)
+    if ((m0 === 0xeb && m1 === 0xeb) || (m0 === 0xff && m1 === 0xff)) break;
+    if (m0 !== 0xaa || m1 !== 0x50) {
+      throw new Error(`Invalid ESP32 partition table magic at 0x${off.toString(16)}: 0x${m0.toString(16)}${m1.toString(16)}`);
+    }
+    const type = u8[off + 2];
+    const subtype = u8[off + 3];
+    const offset = dv.getUint32(off + 4, true);
+    const size = dv.getUint32(off + 8, true);
+    const labelRaw = u8.subarray(off + 12, off + 28);
+    const nul = labelRaw.indexOf(0);
+    const name = textDec.decode(nul >= 0 ? labelRaw.subarray(0, nul) : labelRaw).trim();
+    const flags = dv.getUint32(off + 28, true);
+    partitions.push({ name, type, subtype, offset, size, flags });
+  }
+
+  const littlefs =
+    partitions.find((p) => p.name === 'littlefs' || p.name === 'storage') ||
+    partitions.find((p) => p.type === 0x01 && (p.subtype === 0x82 || p.subtype === 0x81)) ||
+    null;
+  const pex = partitions.find((p) => p.name === 'pex') || null;
+  const app =
+    partitions.find((p) => p.name === 'ota_0') ||
+    partitions.find((p) => p.name === 'factory') ||
+    partitions.find((p) => p.type === 0x00) ||
+    null;
+
+  return { partitions, littlefs, pex, app };
+}
+
+/**
+ * Patch a merged ESP32 factory binary by writing `lfsBytes` into the
+ * `littlefs` / `storage` partition located via its 0x8000 partition table.
+ */
+export function patchEspMergedBinWithLfs(mergedBin, lfsBytes, { tableOffset = ESP_PART_TABLE_OFFSET } = {}) {
+  const base = mergedBin instanceof Uint8Array ? mergedBin : new Uint8Array(mergedBin);
+  const lfs = lfsBytes instanceof Uint8Array ? lfsBytes : new Uint8Array(lfsBytes);
+  const table = parseEspPartitionTable(base, tableOffset);
+  if (!table.littlefs) {
+    throw new Error('ESP32 partition table does not contain a littlefs/storage partition');
+  }
+  const { offset, size } = table.littlefs;
+  if (lfs.length > size) {
+    throw new Error(`LittleFS image (${lfs.length} B) exceeds ESP32 partition size (${size} B)`);
+  }
+  const outLen = Math.max(base.length, offset + size);
+  const out = new Uint8Array(outLen);
+  out.fill(0xff);
+  out.set(base, 0);
+  out.fill(0xff, offset, offset + size);
+  out.set(lfs, offset);
+  return out;
+}
+
 export class EspRomFlasher {
   constructor({ onLog = null, onProgress = null } = {}) {
     this.port = null;
@@ -442,6 +520,143 @@ export class EspRomFlasher {
       writtenBytes: data.length,
       compressedBytes: compressed ? compressed.length : null,
       md5: verifiedMd5,
+      port: this.port,
+    };
+  }
+
+  /**
+   * Flash multiple `{ offset, data, label? }` regions in a single ROM loader
+   * session (e.g., bootloader + partition table + app + LittleFS + PEX).
+   */
+  async flashRegions(regions, {
+    flashSizeMB = 4,
+    compress = true,
+    verifyMd5 = true,
+    reboot = true,
+    flashBaud = 460800,
+    blockSize = 1024,
+  } = {}) {
+    if (!this.port) throw new Error('ESP flasher not connected');
+    if (!Array.isArray(regions) || regions.length === 0) {
+      throw new Error('flashRegions requires at least one region');
+    }
+
+    const normRegions = regions.map((r, i) => {
+      const data = r.data instanceof Uint8Array ? r.data : new Uint8Array(r.data);
+      if (data.length === 0) throw new Error(`Region #${i} is empty`);
+      return {
+        offset: Number(r.offset) >>> 0,
+        data,
+        label: r.label || `0x${(Number(r.offset) >>> 0).toString(16)}`,
+      };
+    });
+
+    const grandTotal = normRegions.reduce((s, r) => s + r.data.length, 0);
+    const startTime = Date.now();
+    let doneBefore = 0;
+
+    const emit = (phase, doneBytes, totalBytes, detail = '') => {
+      if (!this.onProgress) return;
+      const elapsedS = Math.max(0.05, (Date.now() - startTime) / 1000);
+      const bps = doneBytes / elapsedS;
+      this.onProgress({
+        phase,
+        doneBytes,
+        totalBytes,
+        pct: totalBytes > 0 ? Math.min(100, (doneBytes / totalBytes) * 100) : 0,
+        bps,
+        etaS: bps > 0 && totalBytes > doneBytes ? (totalBytes - doneBytes) / bps : 0,
+        detail,
+      });
+    };
+
+    this._log('info', `Attaching SPI flash (${flashSizeMB} MB) for ${normRegions.length} region(s)...`);
+    await this._command(ESP_CMD.SPI_ATTACH, cmdSpiAttach(0), { timeoutMs: 3000 });
+    await this._command(
+      ESP_CMD.SPI_SET_PARAMS,
+      cmdSpiSetParams({ totalSize: flashSizeMB * 1024 * 1024 }),
+      { timeoutMs: 3000 },
+    );
+    if (!this.isUsbJtag && flashBaud > 115200) {
+      await this._changeBaud(flashBaud);
+    }
+
+    const results = [];
+    for (let ri = 0; ri < normRegions.length; ri++) {
+      const reg = normRegions[ri];
+      const { offset, data, label } = reg;
+      let compressed = null;
+      if (compress) {
+        try {
+          compressed = await zlibCompress(data);
+          if (!compressed || compressed.length >= data.length) compressed = null;
+        } catch {
+          compressed = null;
+        }
+      }
+
+      const eraseSize = Math.ceil(data.length / 4096) * 4096;
+      const eraseTimeout = Math.max(10000, Math.ceil(eraseSize / 4096) * 120);
+
+      if (compressed) {
+        const deflBlockSize = 4096;
+        const numBlocks = Math.ceil(compressed.length / deflBlockSize);
+        emit('erasing', doneBefore, grandTotal, `[${ri + 1}/${normRegions.length}] Erasing ${label}...`);
+        await this._command(
+          ESP_CMD.FLASH_DEFL_BEGIN,
+          cmdFlashDeflBegin(eraseSize, numBlocks, deflBlockSize, offset, 0),
+          { timeoutMs: eraseTimeout },
+        );
+        for (let seq = 0; seq < numBlocks; seq++) {
+          const slice = compressed.subarray(seq * deflBlockSize, Math.min(compressed.length, (seq + 1) * deflBlockSize));
+          await this._command(ESP_CMD.FLASH_DEFL_DATA, cmdFlashDeflData(slice, seq), { timeoutMs: 8000 });
+          const approx = Math.round(((seq + 1) / numBlocks) * data.length);
+          emit('flashing', doneBefore + approx, grandTotal, `[${ri + 1}/${normRegions.length}] ${label} (${seq + 1}/${numBlocks})`);
+        }
+        await this._command(ESP_CMD.FLASH_DEFL_END, cmdFlashDeflEnd(1), { timeoutMs: 5000 });
+      } else {
+        const numBlocks = Math.ceil(data.length / blockSize);
+        emit('erasing', doneBefore, grandTotal, `[${ri + 1}/${normRegions.length}] Erasing ${label}...`);
+        await this._command(
+          ESP_CMD.FLASH_BEGIN,
+          cmdFlashBegin(eraseSize, numBlocks, blockSize, offset, 0),
+          { timeoutMs: eraseTimeout },
+        );
+        for (let seq = 0; seq < numBlocks; seq++) {
+          const slice = data.subarray(seq * blockSize, Math.min(data.length, (seq + 1) * blockSize));
+          await this._command(ESP_CMD.FLASH_DATA, cmdFlashData(slice, seq, blockSize), { timeoutMs: 5000 });
+          const sent = Math.min(data.length, (seq + 1) * blockSize);
+          emit('flashing', doneBefore + sent, grandTotal, `[${ri + 1}/${normRegions.length}] ${label} (${seq + 1}/${numBlocks})`);
+        }
+        await this._command(ESP_CMD.FLASH_END, cmdFlashEnd(1), { timeoutMs: 5000 });
+      }
+
+      let verifiedMd5 = null;
+      if (verifyMd5) {
+        const expectedMd5 = md5Hex(data);
+        const md5Resp = await this._command(
+          ESP_CMD.SPI_FLASH_MD5,
+          cmdSpiFlashMd5(offset, data.length),
+          { timeoutMs: Math.max(8000, Math.ceil(data.length / 65536) * 800) },
+        );
+        const gotMd5 = parseMd5Response(md5Resp);
+        if (gotMd5 && gotMd5 !== expectedMd5) {
+          throw new Error(`Region ${label} MD5 mismatch: expected ${expectedMd5}, got ${gotMd5}`);
+        }
+        verifiedMd5 = gotMd5;
+      }
+
+      doneBefore += data.length;
+      results.push({ offset, label, writtenBytes: data.length, md5: verifiedMd5 });
+    }
+
+    if (reboot) {
+      await this.hardReset();
+    }
+    return {
+      chip: this.chipName,
+      regions: results,
+      totalWrittenBytes: grandTotal,
       port: this.port,
     };
   }

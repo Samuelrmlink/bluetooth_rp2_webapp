@@ -71,16 +71,34 @@ function isBusyError(err) {
 }
 
 /**
- * Shared JSON-RPC line request/response multiplexer for Serial and BLE NUS.
+ * Shared JSON-RPC line request/response multiplexer + Pipe Protocol event bus
+ * for Serial, BLE NUS, and persistent WebSocket transports.
  */
-class LineRpcClient {
+export class LineRpcClient {
   constructor({ sendLine, maxChunkBytes = 480, paceMs = 0, onLog = null }) {
     this._sendLine = sendLine;
     this.maxChunkBytes = maxChunkBytes;
     this.paceMs = paceMs;
     this._nextId = 1;
     this._pending = new Map();
+    this._eventHandlers = new Set();
     this.onLog = onLog;
+  }
+
+  onEvent(handler) {
+    if (typeof handler !== 'function') return () => {};
+    this._eventHandlers.add(handler);
+    return () => this._eventHandlers.delete(handler);
+  }
+
+  _emitEvent(msg) {
+    for (const fn of this._eventHandlers) {
+      try {
+        fn(msg);
+      } catch (e) {
+        if (this.onLog) this.onLog('warn', `Event handler error: ${e?.message || e}`);
+      }
+    }
   }
 
   handleLine(line) {
@@ -92,7 +110,12 @@ class LineRpcClient {
     } catch {
       return;
     }
-    if (msg.id == null) return;
+    if (msg.id == null) {
+      if (typeof msg.ev === 'string' && msg.ev) {
+        this._emitEvent(msg);
+      }
+      return;
+    }
     const pend = this._pending.get(msg.id);
     if (!pend) return;
     this._pending.delete(msg.id);
@@ -104,6 +127,16 @@ class LineRpcClient {
     } else {
       pend.resolve(msg.result ?? msg);
     }
+  }
+
+  async subscribe(topics, opts = {}) {
+    const list = Array.isArray(topics) ? topics : [topics];
+    return this.callRetryBusy('sys.sub', { events: list }, opts);
+  }
+
+  async unsubscribe(topics, opts = {}) {
+    const list = Array.isArray(topics) ? topics : [topics];
+    return this.callRetryBusy('sys.unsub', { events: list }, opts);
   }
 
   abortAll(reason = 'Transport disconnected') {
@@ -280,6 +313,18 @@ export class SerialRpcTransport {
     return this.rpc.callRetryBusy(op, params, opts);
   }
 
+  onEvent(handler) {
+    return this.rpc.onEvent(handler);
+  }
+
+  subscribe(topics, opts = {}) {
+    return this.rpc.subscribe(topics, opts);
+  }
+
+  unsubscribe(topics, opts = {}) {
+    return this.rpc.unsubscribe(topics, opts);
+  }
+
   async reboot() {
     this._log('info', 'Sending sys.reboot over USB Serial...');
     await this.call('sys.reboot', {}, { retries: 2, timeoutMs: 4000 }).catch(() => {});
@@ -420,6 +465,18 @@ export class BleNusRpcTransport {
     return this.rpc.callRetryBusy(op, params, opts);
   }
 
+  onEvent(handler) {
+    return this.rpc.onEvent(handler);
+  }
+
+  subscribe(topics, opts = {}) {
+    return this.rpc.subscribe(topics, opts);
+  }
+
+  unsubscribe(topics, opts = {}) {
+    return this.rpc.unsubscribe(topics, opts);
+  }
+
   async reboot() {
     this._log('info', 'Sending sys.reboot over BLE NUS...');
     await this.call('sys.reboot', {}, { retries: 2, timeoutMs: 4000 }).catch(() => {});
@@ -451,8 +508,13 @@ export class HttpWsTransport {
     this.kind = 'http';
     this.host = String(host || '192.168.8.1').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
     this._fetch = fetchImpl || globalThis.fetch?.bind(globalThis);
+    this._customFetch = !!fetchImpl;
     this._WS = WebSocketImpl || globalThis.WebSocket;
     this.onLog = onLog;
+    this._ws = null;
+    this._wsRpc = null;
+    this._eventHandlers = new Set();
+    this._subscribedTopics = new Set();
   }
 
   get baseUrl() {
@@ -463,8 +525,130 @@ export class HttpWsTransport {
     return `ws://${this.host}/ws`;
   }
 
+  get connected() {
+    return !!(this._ws && this._ws.readyState === 1);
+  }
+
   _log(level, msg) {
     if (this.onLog) this.onLog(level, msg);
+  }
+
+  onEvent(handler) {
+    if (typeof handler !== 'function') return () => {};
+    this._eventHandlers.add(handler);
+    return () => this._eventHandlers.delete(handler);
+  }
+
+  async connectWs({ timeoutMs = 6000 } = {}) {
+    if (this.connected) return this;
+    if (!this._WS) throw new Error('WebSocket is not available in this environment');
+    this._closeWsOnly();
+
+    const ws = new this._WS(this.wsUrl);
+    const rpc = new LineRpcClient({
+      sendLine: (line) => {
+        if (!this._ws || this._ws.readyState !== 1) {
+          return Promise.reject(new Error('WebSocket not connected'));
+        }
+        this._ws.send(line);
+        return Promise.resolve();
+      },
+      maxChunkBytes: 1200,
+      paceMs: 0,
+      onLog: this.onLog,
+    });
+    rpc.onEvent((ev) => {
+      for (const fn of this._eventHandlers) {
+        try { fn(ev); } catch {}
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { ws.close(); } catch {}
+        reject(new Error(`WebSocket connect timeout (${this.wsUrl})`));
+      }, timeoutMs);
+
+      ws.addEventListener('open', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this._ws = ws;
+        this._wsRpc = rpc;
+        resolve();
+      });
+      ws.addEventListener('message', (ev) => {
+        rpc.handleLine(String(ev.data || ''));
+      });
+      ws.addEventListener('close', () => {
+        if (this._ws === ws) {
+          this._ws = null;
+          this._wsRpc = null;
+        }
+        rpc.abortAll('WebSocket closed');
+      });
+      ws.addEventListener('error', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Cannot connect to ${this.wsUrl}`));
+        }
+      });
+    });
+
+    if (this._subscribedTopics.size > 0) {
+      await rpc.subscribe([...this._subscribedTopics]).catch(() => {});
+    }
+    return this;
+  }
+
+  async reconnect({ timeoutMs = 6000 } = {}) {
+    this._closeWsOnly();
+    return this.connectWs({ timeoutMs });
+  }
+
+  _closeWsOnly() {
+    if (this._wsRpc) {
+      this._wsRpc.abortAll('Reconnecting');
+      this._wsRpc = null;
+    }
+    if (this._ws) {
+      const ws = this._ws;
+      this._ws = null;
+      try { ws.close(); } catch {}
+    }
+  }
+
+  async subscribe(topics, opts = {}) {
+    const list = Array.isArray(topics) ? topics : [topics];
+    for (const t of list) this._subscribedTopics.add(t);
+    if (!this.connected && this._WS) {
+      await this.connectWs({ timeoutMs: opts?.timeoutMs || 6000 });
+    }
+    if (this._wsRpc) {
+      return this._wsRpc.subscribe(list, opts);
+    }
+    return { subscribed: list };
+  }
+
+  async unsubscribe(topics, opts = {}) {
+    const list = Array.isArray(topics) ? topics : [topics];
+    for (const t of list) this._subscribedTopics.delete(t);
+    if (this._wsRpc && this.connected) {
+      return this._wsRpc.unsubscribe(list, opts);
+    }
+    return { unsubscribed: list };
+  }
+
+  async call(op, params = {}, opts = {}) {
+    const timeoutMs = typeof opts === 'number' ? opts : (opts?.timeoutMs || 8000);
+    if (this._wsRpc && this.connected) {
+      return this._wsRpc.callRetryBusy(op, params, { timeoutMs, retries: opts?.retries ?? 5 });
+    }
+    return this.wsCall(op, params, timeoutMs);
   }
 
   async probe() {
@@ -595,12 +779,157 @@ export class HttpWsTransport {
     return json;
   }
 
-  async reboot() {
-    this._log('info', `Sending sys.reboot to ${this.wsUrl}...`);
-    await this.wsCall('sys.reboot', {}, 5000).catch(() => {});
+  async postOtaRaw(tarBytes, queryParams = {}, onProgress = null) {
+    const progressCb = typeof onProgress === 'function' ? onProgress : onProgress?.onProgress || null;
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(queryParams || {})) {
+      if (v === undefined || v === null || v === '') continue;
+      qs.set(k, typeof v === 'boolean' ? (v ? '1' : '0') : String(v));
+    }
+    const qstr = qs.toString();
+    const url = `${this.baseUrl}/api/ota${qstr ? `?${qstr}` : ''}`;
+    const start = Date.now();
+
+    const makeHttpErr = (status, json) => {
+      const code = json?.error || `http_${status}`;
+      const detail = json?.step_id
+        ? `${code} (step=${json.step_id}${json.dst ? `, dst=${json.dst}` : ''})`
+        : (json?.message || json?.error || `HTTP ${status}`);
+      const err = new Error(`POST /api/ota failed: ${detail}`);
+      err.status = status;
+      err.code = code;
+      err.body = json || {};
+      if (json?.step_id) err.stepId = json.step_id;
+      if (json?.dst) err.dst = json.dst;
+      return err;
+    };
+
+    if (typeof globalThis.XMLHttpRequest === 'function' && !this._customFetch) {
+      return new Promise((resolve, reject) => {
+        const xhr = new globalThis.XMLHttpRequest();
+        xhr.open('POST', url, true);
+        xhr.setRequestHeader('Content-Type', 'application/x-tar');
+        xhr.upload.onprogress = (ev) => {
+          if (!progressCb || !ev.lengthComputable) return;
+          const elapsedS = Math.max(0.05, (Date.now() - start) / 1000);
+          const bps = ev.loaded / elapsedS;
+          progressCb({
+            phase: 'uploading',
+            doneBytes: ev.loaded,
+            totalBytes: ev.total,
+            pct: (ev.loaded / ev.total) * 100,
+            bps,
+            etaS: bps > 0 ? (ev.total - ev.loaded) / bps : 0,
+            detail: 'Streaming OTA package to POST /api/ota',
+          });
+        };
+        xhr.onload = () => {
+          let json = {};
+          try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300 && json.ok !== false) {
+            resolve(json);
+          } else {
+            reject(makeHttpErr(xhr.status, json));
+          }
+        };
+        xhr.onerror = () => reject(new Error(`Network error posting to ${url}`));
+        xhr.send(tarBytes);
+      });
+    }
+
+    const resp = await this._fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-tar' },
+      body: tarBytes,
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok || json.ok === false) {
+      throw makeHttpErr(resp.status, json);
+    }
+    if (progressCb) {
+      progressCb({
+        phase: 'uploading',
+        doneBytes: tarBytes.length,
+        totalBytes: tarBytes.length,
+        pct: 100,
+        bps: tarBytes.length / Math.max(0.05, (Date.now() - start) / 1000),
+        etaS: 0,
+        detail: 'Streamed via POST /api/ota',
+      });
+    }
+    return json;
   }
 
-  async disconnect() {}
+  async putSdFile(relPath, bytes, onProgress = null) {
+    const progressCb = typeof onProgress === 'function' ? onProgress : onProgress?.onProgress || null;
+    const clean = String(relPath || '').replace(/^sd:\/*/i, '').replace(/^\/+/, '');
+    const url = `${this.baseUrl}/api/sd/files/${clean}`;
+    const start = Date.now();
+
+    if (typeof globalThis.XMLHttpRequest === 'function' && !this._customFetch) {
+      return new Promise((resolve, reject) => {
+        const xhr = new globalThis.XMLHttpRequest();
+        xhr.open('PUT', url, true);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.upload.onprogress = (ev) => {
+          if (!progressCb || !ev.lengthComputable) return;
+          const elapsedS = Math.max(0.05, (Date.now() - start) / 1000);
+          const bps = ev.loaded / elapsedS;
+          progressCb({
+            phase: 'staging',
+            doneBytes: ev.loaded,
+            totalBytes: ev.total,
+            pct: (ev.loaded / ev.total) * 100,
+            bps,
+            etaS: bps > 0 ? (ev.total - ev.loaded) / bps : 0,
+            detail: `Staging sd:/${clean}`,
+          });
+        };
+        xhr.onload = () => {
+          let json = {};
+          try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300 && json.ok !== false) {
+            resolve(json);
+          } else {
+            reject(new Error(`PUT /api/sd/files/${clean}: ${json.error || `HTTP ${xhr.status}`}`));
+          }
+        };
+        xhr.onerror = () => reject(new Error(`Network error uploading to ${url}`));
+        xhr.send(bytes);
+      });
+    }
+
+    const resp = await this._fetch(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bytes,
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok || json.ok === false) {
+      throw new Error(`PUT /api/sd/files/${clean}: ${json.error || `HTTP ${resp.status}`}`);
+    }
+    if (progressCb) {
+      progressCb({
+        phase: 'staging',
+        doneBytes: bytes.length,
+        totalBytes: bytes.length,
+        pct: 100,
+        bps: bytes.length / Math.max(0.05, (Date.now() - start) / 1000),
+        etaS: 0,
+        detail: `Staged sd:/${clean}`,
+      });
+    }
+    return json;
+  }
+
+  async reboot() {
+    this._log('info', `Sending sys.reboot to ${this.wsUrl}...`);
+    await this.call('sys.reboot', {}, 5000).catch(() => {});
+  }
+
+  async disconnect() {
+    this._closeWsOnly();
+  }
 }
 
 // ---- Unified Streamable TAR Deployer ----

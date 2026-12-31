@@ -96,7 +96,9 @@ async function mirrorReleases(outDir, repo, limit) {
     const assetsOut = [];
     for (const a of rel.assets || []) {
       const name = String(a.name || '');
-      if (!/\.(uf2|bin|tar\.gz|tar)$/i.test(name)) continue;
+      if (!/(\.ota\.tar|\.ota\.mcuboot\.bin|-factory\.uf2|-factory\.bin|\.(uf2|bin|tar\.gz|tar))$/i.test(name)) {
+        continue;
+      }
       const dstFile = path.join(tagDir, name);
       console.log(`  mirroring ${tag}/${name} (${((a.size || 0) / 1024).toFixed(1)} KB)...`);
       const dl = await fetch(a.browser_download_url, { headers });
@@ -137,8 +139,13 @@ async function main() {
   }
   fs.mkdirSync(opts.out, { recursive: true });
 
-  // 1. Copy Web Installer static assets to <out>/
+  // 1. Copy Web Installer static assets (including wasm/ if built) to <out>/
   copyDir(INSTALLER_DIR, opts.out, new Set(['tests', 'build_site.mjs', 'node_modules', 'package.json']));
+  const wasmSrc = path.join(INSTALLER_DIR, 'wasm');
+  if (fs.existsSync(wasmSrc)) {
+    copyDir(wasmSrc, path.join(opts.out, 'wasm'));
+    console.log(`Copied LittleFS WASM assets -> ${path.join(opts.out, 'wasm')}`);
+  }
   // GitHub Pages .nojekyll ensures underscored/dotted paths work without Jekyll interference
   fs.writeFileSync(path.join(opts.out, '.nojekyll'), '');
   console.log(`Copied web_installer/ -> ${opts.out}`);

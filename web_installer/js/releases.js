@@ -9,9 +9,19 @@
  *   4. Local file drag-and-drop / file picker overrides
  */
 
+import { matchReleaseAssets } from './boards.js';
+
 export const DEFAULT_GITHUB_REPO = 'Samuelrmlink/bluetooth_rp2_webapp';
 export const DEFAULT_GITHUB_API = `https://api.github.com/repos/${DEFAULT_GITHUB_REPO}/releases?per_page=15`;
 export const DEFAULT_MIRROR_MANIFEST = './releases/releases.json';
+
+/**
+ * Match all release assets for a board, including BTGW-OTA v1 `.ota.tar`,
+ * `.ota.mcuboot.bin`, and `-factory.uf2` / `-factory.bin` provisioning images.
+ */
+export function matchBoardAssets(boardOrId, release) {
+  return matchReleaseAssets(boardOrId, release);
+}
 
 function normalizeRelease(raw, baseUrl = null) {
   const assets = (Array.isArray(raw.assets) ? raw.assets : []).map((a) => {

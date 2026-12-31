@@ -60,10 +60,11 @@ static const char *const k_phase_names[] = {
     [OTA_PHASE_APPLYING_DELTAS]  = "applying_deltas",
     [OTA_PHASE_INSTALLING_PEX]   = "installing_pex",
     [OTA_PHASE_FLASHING_COPROC]  = "flashing_coproc",
-    [OTA_PHASE_COMPLETE]         = "complete",
-    [OTA_PHASE_REVERTING]        = "reverting",
-    [OTA_PHASE_REVERTED]         = "reverted",
-    [OTA_PHASE_ERROR]            = "error",
+    [OTA_PHASE_COMPLETE]            = "complete",
+    [OTA_PHASE_REVERTING]           = "reverting",
+    [OTA_PHASE_ROLLING_BACK_COPROC] = "rolling_back_coproc",
+    [OTA_PHASE_REVERTED]            = "reverted",
+    [OTA_PHASE_ERROR]               = "error",
 };
 
 const char *ota_phase_name(ota_phase_t p) {
@@ -95,6 +96,18 @@ const char *ota_step_op_name(ota_step_op_t op) {
     case OTA_OP_FW_FLASH:      return "fw_flash";
     default:                   return "none";
     }
+}
+
+const char *ota_coproc_target_name(ota_coproc_target_t t) {
+    switch (t) {
+    case OTA_COPROC_CYW43439: return "cyw43439";
+    default:                  return "esp32c6";
+    }
+}
+
+ota_coproc_target_t ota_coproc_target_from_name(const char *s) {
+    if (s && strcmp(s, "cyw43439") == 0) return OTA_COPROC_CYW43439;
+    return OTA_COPROC_ESP32C6;
 }
 
 const char *ota_tbyb_mode_name(ota_tbyb_mode_t m) {
@@ -205,8 +218,9 @@ bool ota_pkg_step_staged_path(uint8_t step_idx, const ota_pkg_step_t *st,
     if (st->op == OTA_OP_CFG_PUT && st->phase == OTA_STEP_PHASE_PRE_REBOOT) {
         n = snprintf(dst, cap, "ota/stage/%s", st->dst);
     } else if (st->op == OTA_OP_COPROC_FLASH) {
-        n = snprintf(dst, cap, "%s",
-                     st->encoding == OTA_ENC_ZLIB ? "fw/c6/pending.bin.z" : "fw/c6/pending.bin");
+        const char *dir = (st->coproc_target == OTA_COPROC_CYW43439) ? "fw/cyw43" : "fw/c6";
+        n = snprintf(dst, cap, "%s/%s", dir,
+                     st->encoding == OTA_ENC_ZLIB ? "pending.bin.z" : "pending.bin");
     } else if (st->encoding == OTA_ENC_BTGD &&
                (st->op == OTA_OP_FILE_DELTA || st->op == OTA_OP_PEX_INSTALL ||
                 (st->op == OTA_OP_CFG_PUT && st->phase == OTA_STEP_PHASE_POST_CONFIRM))) {
@@ -611,12 +625,22 @@ static bool parse_step_obj(jp_t *j, ota_pkg_step_t *st, char *err_buf, size_t er
             if (!jp_str(j, pv, sizeof pv)) return false;
             if (strcmp(pv, "pre_reboot") == 0)        st->phase = OTA_STEP_PHASE_PRE_REBOOT;
             else if (strcmp(pv, "flash_slot") == 0)   st->phase = OTA_STEP_PHASE_FLASH_SLOT;
+            else if (strcmp(pv, "pre_confirm") == 0)  st->phase = OTA_STEP_PHASE_PRE_CONFIRM;
             else if (strcmp(pv, "post_confirm") == 0) st->phase = OTA_STEP_PHASE_POST_CONFIRM;
             else {
                 if (err_buf) snprintf(err_buf, err_cap, "invalid step phase");
                 return false;
             }
             has_phase = true;
+        } else if (strcmp(key, "target") == 0) {
+            char tv[24];
+            if (!jp_str(j, tv, sizeof tv)) return false;
+            if (strcmp(tv, "esp32c6") == 0)       st->coproc_target = OTA_COPROC_ESP32C6;
+            else if (strcmp(tv, "cyw43439") == 0) st->coproc_target = OTA_COPROC_CYW43439;
+            else {
+                if (err_buf) snprintf(err_buf, err_cap, "invalid coproc target");
+                return false;
+            }
         } else if (strcmp(key, "op") == 0) {
             char ov[24];
             if (!jp_str(j, ov, sizeof ov)) return false;
@@ -686,6 +710,7 @@ static bool parse_step_obj(jp_t *j, ota_pkg_step_t *st, char *err_buf, size_t er
     if (!has_phase) {
         if (st->op == OTA_OP_FW_FLASH) st->phase = OTA_STEP_PHASE_FLASH_SLOT;
         else if (st->op == OTA_OP_CFG_PUT) st->phase = OTA_STEP_PHASE_PRE_REBOOT;
+        else if (st->op == OTA_OP_COPROC_FLASH) st->phase = OTA_STEP_PHASE_PRE_CONFIRM;
         else st->phase = OTA_STEP_PHASE_POST_CONFIRM;
     }
 
@@ -693,14 +718,18 @@ static bool parse_step_obj(jp_t *j, ota_pkg_step_t *st, char *err_buf, size_t er
     switch (st->op) {
     case OTA_OP_CFG_PUT:
     case OTA_OP_FILE_PUT:
-        if (st->phase == OTA_STEP_PHASE_FLASH_SLOT) return false;
+        if (st->phase != OTA_STEP_PHASE_PRE_REBOOT &&
+            st->phase != OTA_STEP_PHASE_POST_CONFIRM) return false;
         break;
     case OTA_OP_FILE_DELTA:
     case OTA_OP_FILE_DELETE:
     case OTA_OP_PEX_INSTALL:
     case OTA_OP_PEX_UNINSTALL:
-    case OTA_OP_COPROC_FLASH:
         if (st->phase != OTA_STEP_PHASE_POST_CONFIRM) return false;
+        break;
+    case OTA_OP_COPROC_FLASH:
+        if (st->phase != OTA_STEP_PHASE_PRE_CONFIRM &&
+            st->phase != OTA_STEP_PHASE_POST_CONFIRM) return false;
         break;
     case OTA_OP_FW_FLASH:
         if (st->phase != OTA_STEP_PHASE_FLASH_SLOT) return false;
@@ -1585,6 +1614,7 @@ static int on_member_end(void *ctx, const char *path, bool ok) {
             if (st->op == OTA_OP_COPROC_FLASH) {
                 p->coproc_staged = true;
                 p->coproc_is_zlib = (st->encoding == OTA_ENC_ZLIB);
+                p->coproc_staged_target = st->coproc_target;
             } else {
                 track_staged_file(p, p->dst_stage_path);
             }
@@ -1741,12 +1771,22 @@ static int write_initial_state_json(ota_pkg_t *p, uint8_t next_step) {
     ota_hex_encode(p->manifest_sha256, 32, mhex);
     uint32_t tbyb_ms = (p->manifest.tbyb.present ? p->manifest.tbyb.timeout_s : 180u) * 1000u;
 
+    /* Determine initial coproc target if a coproc_flash step is declared */
+    ota_coproc_target_t coproc_tgt = OTA_COPROC_ESP32C6;
+    for (uint8_t i = 0; i < p->manifest.step_count; i++) {
+        if (p->manifest.steps[i].op == OTA_OP_COPROC_FLASH) {
+            coproc_tgt = (ota_coproc_target_t)p->manifest.steps[i].coproc_target;
+            break;
+        }
+    }
+
     int pos = snprintf(
         buf, sizeof buf,
         "{\"schema\":\"btgw.ota.state.v1\",\"pkg_id\":\"%s\",\"version\":\"%s\","
         "\"mode\":\"%s\",\"tar_path\":\"%s\",\"manifest_sha256\":\"%s\","
         "\"phase\":\"armed\",\"next_step\":%u,\"armed_slot\":%d,\"prev_slot\":%d,"
-        "\"has_fw_flash\":%s,\"cfg_backed_up\":[",
+        "\"has_fw_flash\":%s,\"coproc_flashed\":false,\"coproc_rollback_needed\":false,"
+        "\"coproc_target\":\"%s\",\"cfg_backed_up\":[",
         p->manifest.pkg_id,
         p->manifest.version,
         p->opts.mode == OTA_PKG_MODE_SD ? "sd" : "stream",
@@ -1755,7 +1795,8 @@ static int write_initial_state_json(ota_pkg_t *p, uint8_t next_step) {
         (unsigned)next_step,
         (int)p->opts.target_slot,
         (int)p->opts.active_slot,
-        p->manifest.has_fw_flash ? "true" : "false");
+        p->manifest.has_fw_flash ? "true" : "false",
+        ota_coproc_target_name(coproc_tgt));
     if (pos < 0 || (size_t)pos >= sizeof buf) return OTA_PKG_ERR_IO;
 
     for (uint8_t i = 0; i < p->cfg_backed_up_count; i++) {
@@ -1831,6 +1872,7 @@ int ota_pkg_finish(ota_pkg_t *p, ota_pkg_result_t *out_res) {
     }
 
     /* Verify all required file-backed steps were received */
+    bool has_pre_confirm = false;
     bool has_post_confirm = false;
     uint8_t first_post_step = p->manifest.step_count;
     for (uint8_t i = 0; i < p->manifest.step_count; i++) {
@@ -1839,6 +1881,9 @@ int ota_pkg_finish(ota_pkg_t *p, ota_pkg_result_t *out_res) {
             set_err(p, OTA_PKG_ERR_INCOMPLETE, "missing required package member");
             ota_pkg_abort(p);
             return OTA_PKG_ERR_INCOMPLETE;
+        }
+        if (st->phase == OTA_STEP_PHASE_PRE_CONFIRM) {
+            has_pre_confirm = true;
         }
         if (st->phase == OTA_STEP_PHASE_POST_CONFIRM) {
             if (!has_post_confirm) first_post_step = i;
@@ -1935,7 +1980,7 @@ int ota_pkg_finish(ota_pkg_t *p, ota_pkg_result_t *out_res) {
             out_res->reboot = false;
         }
         out_res->has_post_confirm = has_post_confirm;
-        out_res->needs_tbyb = p->manifest.has_fw_flash || p->manifest.tbyb.present;
+        out_res->needs_tbyb = p->manifest.has_fw_flash || p->manifest.tbyb.present || has_pre_confirm;
     }
 
     return OTA_PKG_OK;
@@ -1965,8 +2010,11 @@ void ota_pkg_abort(ota_pkg_t *p) {
             (void)p->io.fs_remove(p->io.ctx, p->staged_files[i]);
         }
         if (p->coproc_staged) {
-            (void)p->io.fs_remove(p->io.ctx,
-                                  p->coproc_is_zlib ? "fw/c6/pending.bin.z" : "fw/c6/pending.bin");
+            const char *cdir = (p->coproc_staged_target == OTA_COPROC_CYW43439) ? "fw/cyw43" : "fw/c6";
+            char cpath[40];
+            snprintf(cpath, sizeof cpath, "%s/%s", cdir,
+                     p->coproc_is_zlib ? "pending.bin.z" : "pending.bin");
+            (void)p->io.fs_remove(p->io.ctx, cpath);
         }
         for (uint8_t i = 0; i < p->cfg_backed_up_count; i++) {
             char bak[OTA_PKG_PATH_MAX + 12];

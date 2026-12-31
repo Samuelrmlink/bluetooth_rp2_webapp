@@ -31,8 +31,20 @@
   </header>
 
   <main class="container">
-    <!-- Step Pipeline Indicator -->
-    <section class="pipeline" aria-label="Provisioning steps">
+    <!-- Mode Switch: Factory Provision vs Live OTA -->
+    <section class="mode-switch" role="tablist" aria-label="Installer mode">
+      <button type="button" class="mode-btn active" id="mode-btn-factory" data-mode="factory" role="tab" aria-selected="true">
+        <span class="mode-title">Factory Provision</span>
+        <span class="mode-sub">USB Bootloader UF2 / ESP ROM + Optional Config Injection</span>
+      </button>
+      <button type="button" class="mode-btn" id="mode-btn-ota" data-mode="ota" role="tab" aria-selected="false">
+        <span class="mode-title">Live OTA (BTGW-OTA v1)</span>
+        <span class="mode-sub">.ota.tar / .ota.mcuboot.bin · HTTP, SD, Serial, BLE, WS</span>
+      </button>
+    </section>
+
+    <!-- Step Pipeline Indicator (Factory Mode) -->
+    <section class="pipeline" id="factory-pipeline" aria-label="Provisioning steps">
       <div class="pipe-step active" id="pipe-1">
         <span class="pipe-num">1</span>
         <div>
@@ -141,8 +153,8 @@
             </div>
 
             <div class="dropzone" id="dropzone" tabindex="0">
-              <div style="font-weight:600; font-size:13px;">Drop local <code>.uf2</code>, <code>.bin</code>, <code>.tar</code>, or <code>.tar.gz</code> files here — or click to pick</div>
-              <div class="muted small" style="margin-top:3px;">Overrides release firmware or adds extra custom tar archives to deploy</div>
+              <div style="font-weight:600; font-size:13px;">Drop local <code>.ota.tar</code>, <code>.ota.mcuboot.bin</code>, <code>.uf2</code>, <code>.bin</code>, or <code>.tar.gz</code> files here — or click to pick</div>
+              <div class="muted small" style="margin-top:3px;">Auto-detects BTGW-OTA v1 packages (with manifest preview), factory images, or extra tar archives</div>
               <input id="file-picker" type="file" multiple accept=".uf2,.bin,.tar,.gz,.tgz" class="hidden">
             </div>
 
@@ -150,7 +162,85 @@
           </div>
         </section>
 
-        <section class="card">
+        <!-- LIVE OTA CARD (Shown in Live OTA Mode) -->
+        <section class="card hidden" id="ota-card">
+          <div class="card-head">
+            <h2>2. Live OTA Update (<code>.ota.tar</code> / <code>.ota.mcuboot.bin</code>)</h2>
+            <span class="badge" id="ota-phase-badge">Idle</span>
+          </div>
+          <div class="card-body">
+            <!-- Parsed Manifest Preview -->
+            <div id="ota-manifest-preview" class="ota-manifest-box">
+              <div class="muted">Drop a <code>.ota.tar</code> or <code>.ota.mcuboot.bin</code> package above, pick a release with an OTA package, or compose a config-only <code>.ota.tar</code> from the Configuration panel.</div>
+            </div>
+
+            <!-- Live OTA Phase Stepper -->
+            <div class="ota-stepper" id="ota-stepper" aria-label="Live OTA phases">
+              <div class="ota-phase" data-ota-phase="verifying"><span class="ota-dot"></span>Verifying</div>
+              <div class="ota-phase" data-ota-phase="staging"><span class="ota-dot"></span>Staging</div>
+              <div class="ota-phase" data-ota-phase="flashing"><span class="ota-dot"></span>Flashing</div>
+              <div class="ota-phase" data-ota-phase="rebooting"><span class="ota-dot"></span>Rebooting</div>
+              <div class="ota-phase" data-ota-phase="trial_boot"><span class="ota-dot"></span>Trial Boot</div>
+              <div class="ota-phase" data-ota-phase="applying"><span class="ota-dot"></span>Applying</div>
+              <div class="ota-phase" data-ota-phase="done"><span class="ota-dot"></span>Done</div>
+            </div>
+
+            <div id="ota-verify-detail" class="callout info hidden"></div>
+
+            <!-- TBYB Trial Boot Gates & Manual Confirm / Revert Controls -->
+            <div id="ota-tbyb-box" class="callout warn hidden">
+              <div class="row-between">
+                <div>
+                  <strong id="ota-tbyb-title">Trial Boot (Self-TBYB) Active</strong>
+                  <div class="small" id="ota-tbyb-sub">Waiting for health gates / confirmation…</div>
+                </div>
+                <div class="row">
+                  <button id="btn-ota-confirm" type="button" class="btn btn-ok btn-sm">Confirm Update</button>
+                  <button id="btn-ota-abort" type="button" class="btn btn-err btn-sm">Revert / Abort</button>
+                </div>
+              </div>
+              <div id="ota-tbyb-gates" class="row" style="margin-top:8px;"></div>
+            </div>
+
+            <!-- Live OTA Delivery & TBYB Options -->
+            <div class="field-grid">
+              <div class="field">
+                <label for="ota-delivery-mode">OTA Delivery Channel</label>
+                <select id="ota-delivery-mode">
+                  <option value="auto" selected>Auto (HTTP POST /api/ota or SMP/Pipe)</option>
+                  <option value="sd-put">HTTP SD Staging (PUT /api/sd + ota.apply)</option>
+                  <option value="smp">MCUmgr SMP over Pipe (Serial / BLE / WS)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ota-tbyb-mode">Composed Package TBYB Mode</label>
+                <select id="ota-tbyb-mode">
+                  <option value="auto" selected>auto (Health Gates + Auto-Confirm)</option>
+                  <option value="manual">manual (Wait for Confirm Button)</option>
+                  <option value="hybrid">hybrid (Gates + Manual Confirm)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ota-tbyb-timeout">TBYB Timeout (seconds)</label>
+                <input id="ota-tbyb-timeout" type="number" min="30" max="1800" value="180">
+              </div>
+              <div class="field" style="justify-content:center;">
+                <label>&nbsp;</label>
+                <label class="row small" style="cursor:pointer;">
+                  <input type="checkbox" id="chk-ota-allow-unsigned"> Allow unsigned dev pkg (non-FW)
+                </label>
+              </div>
+            </div>
+
+            <div class="row">
+              <button id="btn-ota-start" type="button" class="btn btn-primary">Start Live OTA</button>
+              <button id="btn-ota-compose" type="button" class="btn btn-sm">Compose Config .ota.tar</button>
+              <button id="btn-ota-download" type="button" class="btn btn-ghost btn-sm" disabled>Download .ota.tar</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" id="factory-card">
           <div class="card-head">
             <h2>2. Provisioning Sequence &amp; Transport</h2>
             <span class="badge" id="phase-badge">Idle</span>
@@ -177,6 +267,13 @@
                 <span>
                   <span class="check-title">Deploy device configuration tar (Hostname / Wi-Fi / WireGuard)</span>
                   <span class="check-desc">Packs live edits from the Configuration panel into <code>cfg/*.json</code> right before upload</span>
+                </span>
+              </label>
+              <label class="check-item">
+                <input type="checkbox" id="chk-factory-inject-lfs">
+                <span>
+                  <span class="check-title">Inject <code>cfg/*.json</code> directly into Factory LittleFS partition <span class="badge" id="lfs-wasm-badge">Checking WASM…</span></span>
+                  <span class="check-desc">Patches the LittleFS partition inside a <code>-factory.uf2</code> / <code>-factory.bin</code> in-browser before flashing (zero post-boot serial setup).</span>
                 </span>
               </label>
               <label class="check-item">

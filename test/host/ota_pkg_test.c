@@ -134,6 +134,22 @@ typedef struct {
     uint32_t     pex_ticks;
     bool         coproc_flasher_launched;
 
+    /* Mock cooperative pre-confirm RF co-processor flasher / rollback state */
+    bool                coproc_wire_hooks;
+    int                 coproc_flash_starts;
+    bool                coproc_last_hold_confirm;
+    ota_coproc_target_t coproc_last_target;
+    int                 coproc_confirm_calls;
+    int                 coproc_rollback_starts;
+    int                 coproc_poll_calls;
+    int                 coproc_flash_ticks_needed;
+    int                 coproc_rb_ticks_needed;
+    int                 coproc_ticks_elapsed;
+    bool                coproc_in_rollback;
+    ota_coproc_status_t coproc_flash_outcome; /* VERIFIED, ROLLED_BACK, FAILED */
+    ota_coproc_status_t coproc_rb_outcome;    /* ROLLED_BACK, IDLE, FAILED */
+    char                coproc_err[48];
+
     /* Pipe event capture */
     sim_event_t  events[SIM_MAX_EVENTS];
     int          event_count;
@@ -639,6 +655,51 @@ static void cb_launch_coproc(void *ctx) {
     ((sim_dev_t *)ctx)->coproc_flasher_launched = true;
 }
 
+static int cb_coproc_flash_start(void *ctx, ota_coproc_target_t target, bool hold_confirm) {
+    sim_dev_t *d = (sim_dev_t *)ctx;
+    d->coproc_flash_starts++;
+    d->coproc_last_target = target;
+    d->coproc_last_hold_confirm = hold_confirm;
+    d->coproc_in_rollback = false;
+    d->coproc_ticks_elapsed = 0;
+    return 0;
+}
+
+static ota_coproc_status_t cb_coproc_poll(void *ctx, ota_coproc_target_t target,
+                                          uint8_t *pct_out, char *err_out, size_t err_cap) {
+    sim_dev_t *d = (sim_dev_t *)ctx;
+    d->coproc_poll_calls++;
+    d->coproc_last_target = target;
+    d->coproc_ticks_elapsed++;
+    int need = d->coproc_in_rollback ? d->coproc_rb_ticks_needed : d->coproc_flash_ticks_needed;
+    if (need <= 0) need = 1;
+    if (d->coproc_ticks_elapsed < need) {
+        if (pct_out) *pct_out = (uint8_t)((d->coproc_ticks_elapsed * 100) / need);
+        return OTA_COPROC_RUNNING;
+    }
+    if (pct_out) *pct_out = 100u;
+    if (err_out && err_cap > 0 && d->coproc_err[0]) {
+        snprintf(err_out, err_cap, "%s", d->coproc_err);
+    }
+    return d->coproc_in_rollback ? d->coproc_rb_outcome : d->coproc_flash_outcome;
+}
+
+static int cb_coproc_confirm(void *ctx, ota_coproc_target_t target) {
+    sim_dev_t *d = (sim_dev_t *)ctx;
+    d->coproc_confirm_calls++;
+    d->coproc_last_target = target;
+    return 0;
+}
+
+static int cb_coproc_rollback_start(void *ctx, ota_coproc_target_t target) {
+    sim_dev_t *d = (sim_dev_t *)ctx;
+    d->coproc_rollback_starts++;
+    d->coproc_last_target = target;
+    d->coproc_in_rollback = true;
+    d->coproc_ticks_elapsed = 0;
+    return 0;
+}
+
 static void cb_emit_event(void *ctx, const char *ev_name, const char *json) {
     sim_dev_t *d = (sim_dev_t *)ctx;
     if (d->event_count < SIM_MAX_EVENTS) {
@@ -714,6 +775,12 @@ static ota_tbyb_io_t make_tbyb_io(sim_dev_t *d) {
     io.probe_pipe_client     = cb_probe_pipe;
     io.pex_install_step      = cb_pex_install_step;
     io.launch_coproc_flasher = cb_launch_coproc;
+    if (d->coproc_wire_hooks) {
+        io.coproc_flash_start    = cb_coproc_flash_start;
+        io.coproc_poll           = cb_coproc_poll;
+        io.coproc_confirm        = cb_coproc_confirm;
+        io.coproc_rollback_start = cb_coproc_rollback_start;
+    }
     io.emit_event            = cb_emit_event;
     return io;
 }
@@ -1895,11 +1962,14 @@ static void test_state_roundtrip_and_coop_btgd_fw(void) {
     snprintf(a.tar_path, sizeof a.tar_path, "sd:/ota/pkg.ota.tar");
     for (int i = 0; i < 32; i++) a.manifest_sha256[i] = (uint8_t)(i * 7u);
     a.has_manifest_sha256 = true;
-    a.phase = OTA_PHASE_PROBING_TBYB;
+    a.phase = OTA_PHASE_ROLLING_BACK_COPROC;
     a.next_step = 4;
     a.armed_slot = 1;
     a.prev_slot = 0;
     a.has_fw_flash = true;
+    a.coproc_flashed = true;
+    a.coproc_rollback_needed = true;
+    a.coproc_target = OTA_COPROC_CYW43439;
     snprintf(a.cfg_backed_up[0], OTA_PKG_PATH_MAX, "cfg/wifi.json");
     a.cfg_backed_up_count = 1;
     snprintf(a.cfg_created[0], OTA_PKG_PATH_MAX, "cfg/wireguard.json");
@@ -1918,6 +1988,10 @@ static void test_state_roundtrip_and_coop_btgd_fw(void) {
     CHECK(a.mode == b.mode && a.phase == b.phase && a.next_step == b.next_step, "state enums match");
     CHECK(a.armed_slot == b.armed_slot && a.prev_slot == b.prev_slot && a.has_fw_flash == b.has_fw_flash,
           "state slots match");
+    CHECK(a.coproc_flashed == b.coproc_flashed &&
+          a.coproc_rollback_needed == b.coproc_rollback_needed &&
+          a.coproc_target == b.coproc_target,
+          "state coproc fields match");
     CHECK(memcmp(a.manifest_sha256, b.manifest_sha256, 32) == 0, "state manifest_sha256 match");
     CHECK(b.cfg_backed_up_count == 1 && strcmp(b.cfg_backed_up[0], "cfg/wifi.json") == 0, "state backed_up match");
     CHECK(b.cfg_created_count == 1 && strcmp(b.cfg_created[0], "cfg/wireguard.json") == 0, "state created match");
@@ -2235,6 +2309,366 @@ static void test_pex_btgd_delta(void) {
     free(tar.buf);
 }
 
+/* ============================================================================
+ *  Helper: Stage FW + cfg_put + pre_confirm coproc_flash + post_confirm asset
+ * ============================================================================ */
+static void install_coproc_trial_package(sim_dev_t *dev, const char *tbyb_json,
+                                         const char *pkg_id, const char *coproc_target) {
+    sim_init(dev);
+    dev->coproc_wire_hooks = true;
+    dev->coproc_flash_ticks_needed = 3;
+    dev->coproc_rb_ticks_needed = 3;
+    dev->coproc_flash_outcome = OTA_COPROC_VERIFIED;
+    dev->coproc_rb_outcome = OTA_COPROC_ROLLED_BACK;
+
+    fill_pattern(dev->slot[0], 8192, 0x01);
+    dev->slot_len[0] = 8192;
+    sim_put_file(dev, "cfg/wifi.json", "{\"ssid\":\"KnownGood\"}", 20);
+    sim_put_file(dev, "web/index.html.gz", "OLD_WEB", 7);
+
+    const char *new_wifi = "{\"ssid\":\"TrialNet\"}";
+    const char *new_wg   = "{\"endpoint\":\"198.51.100.2:51820\"}";
+    const char *new_web  = "NEW_WEB_POST";
+    uint8_t c6_img[2048];
+    fill_pattern(c6_img, sizeof c6_img, 0x91);
+    buf_t fw = {0};
+    build_signed_fw(&fw, 8192, 0x79);
+
+    char hw[65], hwg[65], hweb[65], hc6[65], hfw[65];
+    sha256_hex(new_wifi, strlen(new_wifi), hw);
+    sha256_hex(new_wg, strlen(new_wg), hwg);
+    sha256_hex(new_web, strlen(new_web), hweb);
+    sha256_hex(c6_img, sizeof c6_img, hc6);
+    sha256_hex(fw.buf, fw.len, hfw);
+
+    char tgt_kv[48] = "";
+    if (coproc_target && coproc_target[0]) {
+        snprintf(tgt_kv, sizeof tgt_kv, "\"target\":\"%s\",", coproc_target);
+    }
+
+    /* Omit "phase" on coproc_flash to verify it defaults to "pre_confirm"! */
+    char m[2048];
+    int ml = snprintf(
+        m, sizeof m,
+        "{\"schema\":\"btgw.ota.v1\",\"pkg_id\":\"%s\",\"version\":\"2.0.90\","
+        "\"tbyb\":%s,"
+        "\"steps\":["
+          "{\"id\":\"c1\",\"phase\":\"pre_reboot\",\"op\":\"cfg_put\","
+           "\"file\":\"cfg/wifi.json\",\"dst\":\"cfg/wifi.json\",\"size\":%zu,\"sha256\":\"%s\"},"
+          "{\"id\":\"c2\",\"phase\":\"pre_reboot\",\"op\":\"cfg_put\","
+           "\"file\":\"cfg/wireguard.json\",\"dst\":\"cfg/wireguard.json\",\"size\":%zu,\"sha256\":\"%s\"},"
+          "{\"id\":\"w1\",\"phase\":\"post_confirm\",\"op\":\"file_put\","
+           "\"file\":\"assets/index.html.gz\",\"dst\":\"web/index.html.gz\",\"size\":%zu,\"sha256\":\"%s\"},"
+          "{\"id\":\"rf1\",\"op\":\"coproc_flash\",%s"
+           "\"file\":\"coproc/rf.bin.z\",\"encoding\":\"zlib\",\"size\":%zu,\"sha256\":\"%s\"},"
+          "{\"id\":\"f1\",\"phase\":\"flash_slot\",\"op\":\"fw_flash\","
+           "\"file\":\"fw/btgw.bin\",\"size\":%zu,\"sha256\":\"%s\"}"
+        "]}",
+        pkg_id, tbyb_json,
+        strlen(new_wifi), hw,
+        strlen(new_wg), hwg,
+        strlen(new_web), hweb,
+        tgt_kv, sizeof c6_img, hc6,
+        fw.len, hfw);
+
+    uint8_t msha[32], msig[64];
+    sha256(m, (size_t)ml, msha);
+    mock_ecdsa_sign(msha, msig);
+
+    buf_t tar = {0};
+    tar_add_file(&tar, "manifest.json", m, (size_t)ml);
+    tar_add_file(&tar, "manifest.sig", msig, 64);
+    tar_add_file(&tar, "cfg/wifi.json", new_wifi, strlen(new_wifi));
+    tar_add_file(&tar, "cfg/wireguard.json", new_wg, strlen(new_wg));
+    tar_add_file(&tar, "assets/index.html.gz", new_web, strlen(new_web));
+    tar_add_file(&tar, "coproc/rf.bin.z", c6_img, sizeof c6_img);
+    tar_add_file(&tar, "fw/btgw.bin", fw.buf, fw.len);
+    tar_finish(&tar);
+
+    ota_pkg_io_t pio = make_pkg_io(dev);
+    ota_pkg_opts_t opts;
+    ota_pkg_opts_init(&opts);
+    ota_pkg_t pkg;
+    CHECK(ota_pkg_init(&pkg, &pio, &opts) == OTA_PKG_OK, "coproc trial init");
+    CHECK(ota_pkg_feed(&pkg, tar.buf, tar.len) == OTA_PKG_OK, "coproc trial feed");
+    CHECK(pkg.manifest.steps[3].phase == OTA_STEP_PHASE_PRE_CONFIRM,
+          "coproc_flash defaults to OTA_STEP_PHASE_PRE_CONFIRM");
+    CHECK(ota_pkg_finish(&pkg, NULL) == OTA_PKG_OK, "coproc trial finish");
+
+    free(fw.buf);
+    free(tar.buf);
+}
+
+/* ============================================================================
+ *  Test 11: Pre-Confirm RF Co-Processor Flash & All 3 Coordinated Rollback Cases
+ * ============================================================================ */
+static void test_pre_confirm_coproc_and_rollback(void) {
+    /* 11a: Happy path (TBYB trial -> flashing_coproc -> probing_tbyb -> ota_buy + coproc_confirm -> complete)
+     * Also verifies C6 flash duration (e.g. 50s > 30s TBYB timeout) does NOT eat into TBYB window! */
+    {
+        sim_dev_t dev;
+        install_coproc_trial_package(
+            &dev,
+            "{\"mode\":\"auto\",\"timeout_s\":30,\"min_uptime_s\":2,"
+            "\"revert_configs_on_fail\":true,"
+            "\"gates\":[{\"type\":\"uplink\",\"interface\":\"wifi\"},{\"type\":\"c6_ready\"}]}",
+            "coproc-happy", "esp32c6");
+        CHECK(sim_file_exists(&dev, "fw/c6/pending.bin.z"), "esp32c6 staged to fw/c6/pending.bin.z");
+
+        cb_reboot(&dev, true);
+        dev.uplink_ready = true;
+        dev.c6_ready = true;
+
+        ota_tbyb_io_t tio = make_tbyb_io(&dev);
+        ota_tbyb_t tbyb;
+        uint32_t now = 1000;
+        CHECK(ota_tbyb_init(&tbyb, &tio, now) == OTA_TBYB_OK, "11a tbyb init");
+        CHECK(tbyb.state.phase == OTA_PHASE_TRIAL_BOOT, "11a trial_boot");
+
+        /* Tick 1: TRIAL_BOOT -> FLASHING_COPROC */
+        now += 100;
+        ota_tbyb_poll(&tbyb, now);
+        CHECK(tbyb.state.phase == OTA_PHASE_FLASHING_COPROC, "11a entered flashing_coproc pre-confirm");
+        CHECK(dev.buy_calls == 0, "11a ota_buy NOT called before coproc flash");
+
+        /* Tick 2: promotes fw/c6/pending.bin.z -> fw/c6/update.bin.z and starts flasher with hold_confirm=true */
+        now += 100;
+        ota_tbyb_poll(&tbyb, now);
+        CHECK(sim_file_exists(&dev, "fw/c6/update.bin.z"), "11a promoted to fw/c6/update.bin.z");
+        CHECK(dev.coproc_flash_starts == 1 && dev.coproc_last_hold_confirm &&
+              dev.coproc_last_target == OTA_COPROC_ESP32C6,
+              "11a coproc_flash_start(ESP32C6, hold_confirm=true)");
+
+        /* Simulate 50 seconds elapsing during C6 flash (> 30s TBYB timeout!): must NOT time out TBYB! */
+        now += 20000;
+        ota_tbyb_poll(&tbyb, now); /* tick 1/3 -> RUNNING */
+        CHECK(tbyb.state.phase == OTA_PHASE_FLASHING_COPROC, "11a still flashing_coproc (1/3)");
+        now += 20000;
+        ota_tbyb_poll(&tbyb, now); /* tick 2/3 -> RUNNING */
+        CHECK(tbyb.state.phase == OTA_PHASE_FLASHING_COPROC, "11a still flashing_coproc (2/3)");
+        now += 10000;
+        ota_tbyb_poll(&tbyb, now); /* tick 3/3 -> VERIFIED -> PROBING_TBYB (start_ms reset!) */
+
+        CHECK(tbyb.state.phase == OTA_PHASE_PROBING_TBYB, "11a advanced to probing_tbyb after C6 verified");
+        CHECK(tbyb.state.coproc_flashed && dev.buy_calls == 0 && dev.coproc_confirm_calls == 0,
+              "11a coproc_flashed=true, still awaiting TBYB gates before buy+confirm");
+
+        /* Now advance past 2s min_uptime_s -> ota_buy() + coproc_confirm() -> post_confirm -> complete! */
+        now += 2500;
+        int guard = 0;
+        while (ota_tbyb_active(&tbyb) && guard++ < 50) {
+            now += 100;
+            ota_tbyb_poll(&tbyb, now);
+        }
+        CHECK(!ota_tbyb_active(&tbyb) && tbyb.state.phase == OTA_PHASE_COMPLETE, "11a complete");
+        CHECK(dev.buy_calls == 1 && dev.coproc_confirm_calls == 1,
+              "11a called both ota_buy() and coproc_confirm()");
+        CHECK(dev.coproc_rollback_starts == 0, "11a zero rollback calls on happy path");
+        CHECK(sim_file_eq_str(&dev, "web/index.html.gz", "NEW_WEB_POST"),
+              "11a post_confirm asset applied after buy");
+        CHECK(sim_has_event(&dev, "ota.progress", "\"phase\":\"flashing_coproc\""),
+              "11a emitted flashing_coproc progress");
+        CHECK(sim_has_event(&dev, "ota.done", "\"ok\":true"), "11a emitted ota.done ok:true");
+    }
+
+    /* 11b: Case 1 — coproc flash/health fails -> esp_flasher auto-rolled back -> restore configs & reboot RP2350 */
+    {
+        sim_dev_t dev;
+        install_coproc_trial_package(
+            &dev,
+            "{\"mode\":\"auto\",\"timeout_s\":30,\"min_uptime_s\":2,"
+            "\"revert_configs_on_fail\":true,"
+            "\"gates\":[{\"type\":\"uplink\",\"interface\":\"wifi\"}]}",
+            "coproc-fail-c1", "esp32c6");
+        dev.coproc_flash_outcome = OTA_COPROC_ROLLED_BACK;
+        snprintf(dev.coproc_err, sizeof dev.coproc_err, "health_timeout");
+
+        cb_reboot(&dev, true);
+        ota_tbyb_io_t tio = make_tbyb_io(&dev);
+        ota_tbyb_t tbyb;
+        uint32_t now = 1000;
+        CHECK(ota_tbyb_init(&tbyb, &tio, now) == OTA_TBYB_OK, "11b init");
+
+        int guard = 0;
+        while (ota_tbyb_active(&tbyb) && guard++ < 20) {
+            now += 200;
+            ota_tbyb_poll(&tbyb, now);
+        }
+        CHECK(!ota_tbyb_active(&tbyb) && tbyb.state.phase == OTA_PHASE_REVERTED, "11b reverted on C6 fail");
+        CHECK(dev.buy_calls == 0 && dev.coproc_confirm_calls == 0, "11b neither buy nor confirm called");
+        CHECK(dev.coproc_rollback_starts == 0, "11b no redundant rollback_start (esp_flasher already reverted)");
+        CHECK(dev.reboot_calls == 2 && !dev.last_reboot_flash_update && dev.active_slot == 0,
+              "11b RP2350 rebooted back to slot 0");
+        CHECK(sim_file_eq_str(&dev, "cfg/wifi.json", "{\"ssid\":\"KnownGood\"}"),
+              "11b original cfg/wifi.json restored");
+        CHECK(!sim_file_exists(&dev, "cfg/wireguard.json"), "11b new cfg/wireguard.json deleted");
+    }
+
+    /* 11c: Case 2 — C6 flash succeeds (hold_confirm), THEN TBYB times out -> rolling_back_coproc ->
+     * C6 rolls back -> configs restored -> RP2350 reboots to slot 0! */
+    {
+        sim_dev_t dev;
+        install_coproc_trial_package(
+            &dev,
+            "{\"mode\":\"auto\",\"timeout_s\":20,\"min_uptime_s\":2,"
+            "\"revert_configs_on_fail\":true,"
+            "\"gates\":[{\"type\":\"uplink\",\"interface\":\"wifi\"}]}",
+            "coproc-fail-c2", "esp32c6");
+        cb_reboot(&dev, true);
+        dev.uplink_ready = false; /* TBYB uplink gate never comes up */
+
+        ota_tbyb_io_t tio = make_tbyb_io(&dev);
+        ota_tbyb_t tbyb;
+        uint32_t now = 1000;
+        CHECK(ota_tbyb_init(&tbyb, &tio, now) == OTA_TBYB_OK, "11c init");
+
+        /* Run until PROBING_TBYB (C6 flashed and verified) */
+        int guard = 0;
+        while (tbyb.state.phase != OTA_PHASE_PROBING_TBYB && guard++ < 20) {
+            now += 200;
+            ota_tbyb_poll(&tbyb, now);
+        }
+        CHECK(tbyb.state.phase == OTA_PHASE_PROBING_TBYB && tbyb.state.coproc_flashed,
+              "11c reached probing_tbyb with coproc_flashed=true");
+
+        /* Expire TBYB 20s timeout -> MUST enter rolling_back_coproc BEFORE rebooting RP2350! */
+        now += 21000;
+        ota_tbyb_poll(&tbyb, now);
+        CHECK(tbyb.state.phase == OTA_PHASE_ROLLING_BACK_COPROC && ota_tbyb_active(&tbyb),
+              "11c entered rolling_back_coproc on TBYB timeout");
+        CHECK(dev.coproc_rollback_starts == 1, "11c invoked coproc_rollback_start");
+        CHECK(dev.reboot_calls == 1, "11c did NOT reboot RP2350 before C6 rollback finished");
+
+        /* Pump cooperative C6 rollback ticks until complete */
+        guard = 0;
+        while (ota_tbyb_active(&tbyb) && guard++ < 20) {
+            now += 500;
+            ota_tbyb_poll(&tbyb, now);
+        }
+        CHECK(!ota_tbyb_active(&tbyb) && tbyb.state.phase == OTA_PHASE_REVERTED, "11c reverted after C6 rollback");
+        CHECK(dev.buy_calls == 0 && dev.coproc_confirm_calls == 0, "11c not bought/confirmed");
+        CHECK(dev.reboot_calls == 2 && !dev.last_reboot_flash_update && dev.active_slot == 0,
+              "11c RP2350 rebooted back to slot 0 AFTER C6 rollback");
+        CHECK(sim_file_eq_str(&dev, "cfg/wifi.json", "{\"ssid\":\"KnownGood\"}"),
+              "11c cfg/wifi.json restored after C6 rollback");
+        CHECK(!sim_file_exists(&dev, "cfg/wireguard.json"), "11c cfg/wireguard.json deleted");
+        CHECK(sim_has_event(&dev, "ota.state", "\"phase\":\"rolling_back_coproc\""),
+              "11c emitted rolling_back_coproc state event");
+        CHECK(sim_has_event(&dev, "ota.done", "\"ok\":false"), "11c emitted ota.done ok:false");
+    }
+
+    /* 11c-2: Case 2 via operator ota_tbyb_abort() */
+    {
+        sim_dev_t dev;
+        install_coproc_trial_package(
+            &dev,
+            "{\"mode\":\"manual\",\"timeout_s\":60,\"min_uptime_s\":0,"
+            "\"manual_channels\":[\"pipe\"]}",
+            "coproc-abort-c2", "cyw43439");
+        CHECK(sim_file_exists(&dev, "fw/cyw43/pending.bin.z"), "cyw43439 staged to fw/cyw43/pending.bin.z");
+        cb_reboot(&dev, true);
+
+        ota_tbyb_io_t tio = make_tbyb_io(&dev);
+        ota_tbyb_t tbyb;
+        uint32_t now = 1000;
+        CHECK(ota_tbyb_init(&tbyb, &tio, now) == OTA_TBYB_OK, "11c2 init");
+        int guard = 0;
+        while (tbyb.state.phase != OTA_PHASE_AWAITING_CONFIRM && guard++ < 20) {
+            now += 200;
+            ota_tbyb_poll(&tbyb, now);
+        }
+        CHECK(tbyb.state.phase == OTA_PHASE_AWAITING_CONFIRM &&
+              dev.coproc_last_target == OTA_COPROC_CYW43439,
+              "11c2 cyw43439 flashed pre-confirm and awaiting manual confirm");
+
+        CHECK(ota_tbyb_abort(&tbyb, "operator_abort", now) == OTA_TBYB_OK, "11c2 abort ok");
+        CHECK(tbyb.state.phase == OTA_PHASE_ROLLING_BACK_COPROC &&
+              dev.coproc_rollback_starts == 1 &&
+              dev.coproc_last_target == OTA_COPROC_CYW43439,
+              "11c2 abort entered rolling_back_coproc for cyw43439");
+        guard = 0;
+        while (ota_tbyb_active(&tbyb) && guard++ < 20) {
+            now += 500;
+            ota_tbyb_poll(&tbyb, now);
+        }
+        CHECK(tbyb.state.phase == OTA_PHASE_REVERTED && dev.active_slot == 0,
+              "11c2 reverted and rebooted to slot 0 after cyw43439 rollback");
+    }
+
+    /* 11d: Case 3 — Hard crash / watchdog reset on new RP2350 AFTER C6 flashed (before ota_buy) ->
+     * bootrom boots old slot 0 -> ota_tbyb_boot_recover() restores configs + arms rolling_back_coproc ->
+     * old slot 0 rolls back C6 -> reverted with NO spurious RP2350 reboot! */
+    {
+        sim_dev_t dev;
+        install_coproc_trial_package(
+            &dev,
+            "{\"mode\":\"auto\",\"timeout_s\":60,\"min_uptime_s\":5,"
+            "\"revert_configs_on_fail\":true,"
+            "\"gates\":[{\"type\":\"uplink\",\"interface\":\"wifi\"}]}",
+            "coproc-crash-c3", "esp32c6");
+        cb_reboot(&dev, true); /* Boot trial slot 1 (reboot_calls == 1) */
+
+        ota_tbyb_io_t tio = make_tbyb_io(&dev);
+        ota_tbyb_t tbyb;
+        uint32_t now = 1000;
+        CHECK(ota_tbyb_init(&tbyb, &tio, now) == OTA_TBYB_OK, "11d trial init");
+
+        int guard = 0;
+        while (tbyb.state.phase != OTA_PHASE_PROBING_TBYB && guard++ < 20) {
+            now += 200;
+            ota_tbyb_poll(&tbyb, now);
+        }
+        CHECK(tbyb.state.phase == OTA_PHASE_PROBING_TBYB && tbyb.state.coproc_flashed,
+              "11d C6 flashed pre-confirm before crash");
+
+        /* HARD CRASH / WATCHDOG RESET -> bootrom boots previous slot 0 (!buy_pending) */
+        dev.active_slot = 0;
+        dev.buy_pending = false;
+
+        /* Early boot recovery BEFORE wifi_init() / wg_init() */
+        int rec = ota_tbyb_boot_recover(&tio);
+        CHECK(rec == 1, "11d boot_recover detected crash after C6 flash");
+        CHECK(sim_file_eq_str(&dev, "cfg/wifi.json", "{\"ssid\":\"KnownGood\"}"),
+              "11d boot_recover restored cfg/wifi.json immediately");
+        CHECK(!sim_file_exists(&dev, "cfg/wireguard.json"),
+              "11d boot_recover deleted cfg/wireguard.json immediately");
+
+        ota_tbyb_state_t st;
+        CHECK(ota_tbyb_state_load(&tio, &st) == OTA_TBYB_OK, "11d reload state.json");
+        CHECK(st.phase == OTA_PHASE_ROLLING_BACK_COPROC &&
+              st.coproc_rollback_needed && !st.has_fw_flash &&
+              st.coproc_target == OTA_COPROC_ESP32C6,
+              "11d state.json preserved rolling_back_coproc with has_fw_flash=false");
+
+        /* Second boot_recover call must be a clean no-op */
+        CHECK(ota_tbyb_boot_recover(&tio) == 0, "11d second boot_recover is idempotent no-op");
+
+        /* Later in boot on recovered old slot 0: ota_tbyb_init + poll rolls back C6! */
+        ota_tbyb_t tbyb_old;
+        uint32_t old_now = 500;
+        CHECK(ota_tbyb_init(&tbyb_old, &tio, old_now) == OTA_TBYB_OK,
+              "11d old slot ota_tbyb_init ok even without ota/manifest.json");
+        CHECK(ota_tbyb_active(&tbyb_old) && tbyb_old.state.phase == OTA_PHASE_ROLLING_BACK_COPROC,
+              "11d old slot active in rolling_back_coproc");
+
+        guard = 0;
+        while (ota_tbyb_active(&tbyb_old) && guard++ < 20) {
+            old_now += 500;
+            ota_tbyb_poll(&tbyb_old, old_now);
+        }
+        CHECK(!ota_tbyb_active(&tbyb_old) && tbyb_old.state.phase == OTA_PHASE_REVERTED,
+              "11d old slot finished C6 rollback -> reverted");
+        CHECK(strcmp(tbyb_old.state.error, "crash_or_watchdog") == 0,
+              "11d error preserved as crash_or_watchdog");
+        CHECK(dev.coproc_rollback_starts == 1 && dev.coproc_last_target == OTA_COPROC_ESP32C6,
+              "11d old slot invoked coproc_rollback_start(ESP32C6)");
+        CHECK(dev.reboot_calls == 1 && dev.active_slot == 0,
+              "11d ZERO spurious RP2350 reboot (already on previous slot 0!)");
+        CHECK(sim_has_event(&dev, "ota.done", "\"ok\":false"), "11d emitted ota.done ok:false");
+        CHECK(ota_tbyb_boot_recover(&tio) == 0, "11d boot_recover after reverted is no-op");
+    }
+}
+
 int main(void) {
     test_mode_b_full_lifecycle();
     test_mode_a_sd_staged();
@@ -2246,6 +2680,7 @@ int main(void) {
     test_state_roundtrip_and_coop_btgd_fw();
     test_precommit_base_sha256_drift();
     test_pex_btgd_delta();
+    test_pre_confirm_coproc_and_rollback();
 
     int passed = g_checks - g_fails;
     printf("ota_pkg_test: %d/%d checks passed\n", passed, g_checks);

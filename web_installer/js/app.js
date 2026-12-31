@@ -9,13 +9,20 @@ import {
   isWebUsbSupported,
   isDirectoryPickerSupported,
 } from './picoboot.js';
-import { EspRomFlasher, isWebSerialSupported } from './esp_flasher.js';
+import {
+  EspRomFlasher,
+  isWebSerialSupported,
+  parseEspPartitionTable,
+  patchEspMergedBinWithLfs,
+} from './esp_flasher.js';
 import {
   validateHostname,
   validateWifiConfig,
   validateWireguardConfig,
   parseWireguardConf,
+  buildConfigFiles,
   buildConfigTar,
+  buildTbybPolicy,
 } from './config.js';
 import {
   SerialRpcTransport,
@@ -25,6 +32,15 @@ import {
   isWebBluetoothSupported,
 } from './transports.js';
 import { fetchReleases, downloadAssetBytes } from './releases.js';
+import {
+  inspectOtaPackage,
+  composeOtaTar,
+  OtaRunner,
+  normalizeOtaPhase,
+  OTA_UI_PHASES,
+} from './ota.js';
+import { extractAddressRange, patchUf2WithLfs, UF2_FAMILY } from './uf2.js';
+import { isLfsWasmAvailable, injectFilesIntoLfs } from './lfs_wasm.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -73,14 +89,18 @@ class InstallerApp {
     this.releaseSource = '';
     this.selectedBoardId = BOARDS[0].id;
     this.selectedReleaseIdx = 0;
+    this.installerMode = 'factory'; // 'factory' | 'ota'
     this.transportKind = 'serial';
     this.busy = false;
     this._pauseResolve = null;
 
     // Local file overrides & custom tar list
-    this.localFirmware = null; // { name, bytes }
-    this.localWebTar = null;   // { name, bytes }
-    this.customTars = [];      // [{ name, bytes }]
+    this.localFirmware = null;   // { name, bytes }
+    this.localWebTar = null;     // { name, bytes }
+    this.localOtaPkg = null;     // { name, bytes, inspected }
+    this.customTars = [];        // [{ name, bytes }]
+    this.lfsWasmReady = false;
+    this.activeOtaRunner = null;
 
     // Live Wi-Fi network entries
     this.wifiNets = [{ ssid: '', psk: '' }];
@@ -97,6 +117,24 @@ class InstallerApp {
     this._refreshConfigPreview();
     this._updateHostedLinks();
     this._loadReleases();
+    this._probeLfsWasm();
+  }
+
+  async _probeLfsWasm() {
+    const badge = $('lfs-wasm-badge');
+    const chk = $('chk-factory-inject-lfs');
+    try {
+      this.lfsWasmReady = await isLfsWasmAvailable();
+    } catch {
+      this.lfsWasmReady = false;
+    }
+    if (badge) {
+      badge.textContent = this.lfsWasmReady ? 'WASM Ready' : 'WASM Unavailable (Post-boot fallback)';
+      badge.className = `badge ${this.lfsWasmReady ? 'ok' : 'warn'}`;
+    }
+    if (chk && !this.lfsWasmReady) {
+      chk.checked = false;
+    }
   }
 
   // ---- Logging & Telemetry ----
@@ -190,6 +228,26 @@ class InstallerApp {
     $('btn-theme').addEventListener('click', () => {
       const root = document.documentElement;
       root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    });
+
+    // Mode switch (Factory Provision vs Live OTA)
+    document.querySelectorAll('.mode-btn[data-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => this._setInstallerMode(btn.dataset.mode));
+    });
+
+    // Live OTA controls
+    $('btn-ota-start')?.addEventListener('click', () => this.runLiveOta());
+    $('btn-ota-compose')?.addEventListener('click', () => this._composeConfigOtaTar());
+    $('btn-ota-download')?.addEventListener('click', () => {
+      if (this.localOtaPkg?.bytes) {
+        triggerDownload(this.localOtaPkg.bytes, this.localOtaPkg.name || 'btgw-update.ota.tar');
+      }
+    });
+    $('btn-ota-confirm')?.addEventListener('click', () => {
+      this.activeOtaRunner?.confirm().catch((e) => this.log('err', `ota.confirm failed: ${e.message}`));
+    });
+    $('btn-ota-abort')?.addEventListener('click', () => {
+      this.activeOtaRunner?.abort().catch((e) => this.log('err', `ota.abort failed: ${e.message}`));
     });
 
     // Board & Release selection
@@ -339,6 +397,269 @@ class InstallerApp {
     if (prev) prev.textContent = url;
   }
 
+  _setInstallerMode(mode) {
+    this.installerMode = mode === 'ota' ? 'ota' : 'factory';
+    document.querySelectorAll('.mode-btn[data-mode]').forEach((b) => {
+      const on = b.dataset.mode === this.installerMode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    $('factory-pipeline')?.classList.toggle('hidden', this.installerMode !== 'factory');
+    $('factory-card')?.classList.toggle('hidden', this.installerMode !== 'factory');
+    $('ota-card')?.classList.toggle('hidden', this.installerMode !== 'ota');
+    this._renderAssetSummary();
+  }
+
+  _renderOtaManifestPreview() {
+    const box = $('ota-manifest-preview');
+    const dlBtn = $('btn-ota-download');
+    if (!box) return;
+    if (!this.localOtaPkg) {
+      box.innerHTML = '<div class="muted">Drop a <code>.ota.tar</code> or <code>.ota.mcuboot.bin</code> package above, select a release with an OTA package, or click <strong>Compose Config .ota.tar</strong>.</div>';
+      if (dlBtn) dlBtn.disabled = true;
+      return;
+    }
+    if (dlBtn) dlBtn.disabled = false;
+    const { name, bytes, inspected } = this.localOtaPkg;
+    const mf = inspected?.manifest;
+    box.replaceChildren();
+
+    const head = document.createElement('div');
+    head.className = 'row-between';
+    const title = document.createElement('strong');
+    title.className = 'mono';
+    title.textContent = `${name} (${fmtKb(bytes.length)})`;
+    const badges = document.createElement('div');
+    badges.className = 'row';
+    const fmtBadge = document.createElement('span');
+    fmtBadge.className = 'badge accent';
+    fmtBadge.textContent = inspected.format === 'mcuboot' ? 'MCUboot Envelope' : 'POSIX ustar .ota.tar';
+    const sigBadge = document.createElement('span');
+    sigBadge.className = `badge ${inspected.signed ? 'ok' : 'warn'}`;
+    sigBadge.textContent = inspected.signed ? 'Signed (manifest.sig)' : 'Unsigned (Dev)';
+    const shaBadge = document.createElement('span');
+    shaBadge.className = `badge ${inspected.ok ? 'ok' : 'warn'}`;
+    shaBadge.textContent = inspected.ok ? 'SHA-256 Verified' : `${inspected.errors.length} Issue(s)`;
+    badges.append(fmtBadge, sigBadge, shaBadge);
+    head.append(title, badges);
+    box.appendChild(head);
+
+    if (mf) {
+      const grid = document.createElement('div');
+      grid.className = 'ota-meta-grid';
+      const addMeta = (k, v) => {
+        const d = document.createElement('div');
+        d.innerHTML = `<div class="spec-k"></div><div class="spec-v mono"></div>`;
+        d.querySelector('.spec-k').textContent = k;
+        d.querySelector('.spec-v').textContent = v;
+        grid.appendChild(d);
+      };
+      addMeta('Package ID', mf.pkg_id || '—');
+      addMeta('Target', `${mf.target?.board || 'any'} / ${mf.target?.arch || 'any'}`);
+      addMeta('TBYB Policy', mf.tbyb ? `${mf.tbyb.mode} (${mf.tbyb.timeout_s}s, ${(mf.tbyb.gates || []).length} gates)` : 'default');
+      box.appendChild(grid);
+
+      if (Array.isArray(mf.steps) && mf.steps.length > 0) {
+        const list = document.createElement('div');
+        list.className = 'ota-step-list';
+        for (const st of mf.steps) {
+          const row = document.createElement('div');
+          row.className = 'ota-step-item';
+          const l = document.createElement('span');
+          l.textContent = `[${st.phase}] ${st.op} ${st.dst || st.name || st.file || ''}`;
+          const r = document.createElement('span');
+          r.className = 'muted';
+          r.textContent = st.size ? `${st.encoding || 'raw'} · ${fmtKb(st.size)}` : (st.encoding || '');
+          row.append(l, r);
+          list.appendChild(row);
+        }
+        box.appendChild(list);
+      }
+    }
+
+    if (inspected.errors?.length) {
+      const errEl = document.createElement('div');
+      errEl.className = 'callout err';
+      errEl.textContent = inspected.errors.join(' · ');
+      box.appendChild(errEl);
+    }
+  }
+
+  _updateOtaStepper(uiPhase, tone = null) {
+    const idx = OTA_UI_PHASES.indexOf(uiPhase);
+    document.querySelectorAll('#ota-stepper .ota-phase').forEach((el) => {
+      const p = el.dataset.otaPhase;
+      const pi = OTA_UI_PHASES.indexOf(p);
+      el.classList.remove('active', 'done', 'error');
+      if (uiPhase === 'failed' || uiPhase === 'reverted') {
+        if (el.dataset.otaPhase === 'done') el.classList.add('error');
+      } else if (idx >= 0) {
+        if (pi < idx || (uiPhase === 'done' && pi <= idx)) el.classList.add('done');
+        else if (pi === idx) el.classList.add(tone === 'error' ? 'error' : 'active');
+      }
+    });
+  }
+
+  async _composeConfigOtaTar() {
+    const state = this._readConfigState();
+    const cfg = buildConfigFiles(state);
+    if (!cfg.ok) {
+      this.log('err', `Fix config errors first: ${cfg.errors.join('; ')}`);
+      return;
+    }
+    if (!cfg.files.length) {
+      this.log('warn', 'Enable at least one configuration section (Hostname, Wi-Fi, or WireGuard) to compose a config .ota.tar.');
+      return;
+    }
+    const board = this.selectedBoard;
+    const tbyb = buildTbybPolicy({
+      ...state,
+      tbyb: {
+        mode: $('ota-tbyb-mode')?.value || 'auto',
+        timeout_s: Number($('ota-tbyb-timeout')?.value) || 180,
+      },
+    });
+    const built = await composeOtaTar({
+      target: { board: board.id, arch: board.arch, pex_arch: board.pexArch },
+      version: '0.0.1-cfg',
+      cfgFiles: cfg.files,
+      tbyb,
+      allowUnsigned: true,
+    });
+    const inspected = await inspectOtaPackage(built.tarBytes);
+    this.localOtaPkg = {
+      name: `${built.pkgId}.ota.tar`,
+      bytes: built.tarBytes,
+      inspected,
+    };
+    if ($('chk-ota-allow-unsigned')) $('chk-ota-allow-unsigned').checked = true;
+    this._renderOtaManifestPreview();
+    this.log('ok', `Composed ${this.localOtaPkg.name} (${fmtKb(built.tarBytes.length)}, ${cfg.files.length} config file(s), TBYB=${tbyb.mode})`);
+  }
+
+  async runLiveOta() {
+    if (this.busy) return;
+    this.busy = true;
+    $('btn-ota-start').disabled = true;
+    $('ota-tbyb-box')?.classList.add('hidden');
+    $('ota-verify-detail')?.classList.add('hidden');
+
+    try {
+      let pkg = this.localOtaPkg;
+      if (!pkg) {
+        const m = this._matchedAssets();
+        const asset = m.otaTar || m.otaMcuboot;
+        if (!asset) {
+          throw new Error('No .ota.tar or .ota.mcuboot.bin selected. Drop a package or click "Compose Config .ota.tar".');
+        }
+        this.log('info', `Downloading ${asset.name}...`);
+        const bytes = await downloadAssetBytes(asset, {
+          corsPrefix: $('cors-proxy-prefix').value,
+          onProgress: (p) => this.setTelemetry({ status: `Downloading ${asset.name}…`, ...p, detail: asset.name }),
+        });
+        const inspected = await inspectOtaPackage(bytes);
+        pkg = { name: asset.name, bytes, inspected };
+        this.localOtaPkg = pkg;
+        this._renderOtaManifestPreview();
+      }
+
+      if (!pkg.inspected?.ok) {
+        throw new Error(`Invalid OTA package: ${(pkg.inspected?.errors || ['unknown error']).join('; ')}`);
+      }
+
+      const transport = await this._connectTransport();
+      this.activeTransport = transport;
+
+      const badge = $('ota-phase-badge');
+      const verifyBox = $('ota-verify-detail');
+      const tbybBox = $('ota-tbyb-box');
+      const gatesBox = $('ota-tbyb-gates');
+
+      const runner = new OtaRunner({
+        transport,
+        onLog: (l, msg) => this.log(l, msg),
+        onProgress: (p) => {
+          this._updateOtaStepper(p.uiPhase);
+          if (badge) { badge.textContent = p.phase; badge.className = 'badge accent'; }
+          if (p.phase === 'verifying' && verifyBox) {
+            verifyBox.classList.remove('hidden');
+            verifyBox.textContent = `Verifying [${p.index || p.step}/${p.total || p.stepCount}] ${p.stepOp || ''} ${p.file || p.dst || ''} (${Math.round(p.pct)}%)`;
+          }
+          this.setTelemetry({
+            status: `OTA: ${p.phase}`,
+            pct: p.pct,
+            doneBytes: p.bytesDone,
+            totalBytes: p.bytesTotal,
+            bps: p.bps,
+            etaS: p.etaS,
+            detail: p.file || p.detail || p.phase,
+          });
+        },
+        onState: (st) => {
+          this._updateOtaStepper(st.uiPhase);
+          if (badge) { badge.textContent = st.phase; badge.className = 'badge accent'; }
+          if (st.uiPhase === 'trial_boot' && tbybBox) {
+            tbybBox.classList.remove('hidden');
+            $('ota-tbyb-sub').textContent = `Mode: ${st.tbybMode || 'auto'}${st.tbybRemainingS != null ? ` · Revert timer: ${st.tbybRemainingS}s` : ''}`;
+            if (gatesBox) {
+              gatesBox.replaceChildren();
+              for (const g of st.gates || []) {
+                const pill = document.createElement('span');
+                pill.className = `gate-pill ${g.state || ''}`;
+                pill.textContent = `${g.type}${g.host ? `(${g.host})` : ''}: ${g.state || 'pending'}`;
+                gatesBox.appendChild(pill);
+              }
+            }
+          }
+        },
+        onDone: (d) => {
+          this._updateOtaStepper(d.uiPhase);
+          if (tbybBox) tbybBox.classList.add('hidden');
+          if (badge) {
+            badge.textContent = d.ok ? 'Complete' : d.phase;
+            badge.className = `badge ${d.ok ? 'ok' : 'warn'}`;
+          }
+        },
+      });
+      this.activeOtaRunner = runner;
+
+      const deliveryMode = $('ota-delivery-mode')?.value || 'auto';
+      const allowUnsigned = !!$('chk-ota-allow-unsigned')?.checked;
+      const result = await runner.run(pkg.bytes, {
+        mode: deliveryMode,
+        stage: 'auto',
+        arm: true,
+        reboot: true,
+        allowUnsigned,
+        waitForCompletion: true,
+      });
+
+      if (result.ok) {
+        this.setTelemetry({ status: 'Live OTA complete!', pct: 100, detail: result.pkgId, tone: 'ok' });
+        this.log('ok', `Live OTA completed: ${result.pkgId}`);
+      } else {
+        throw new Error(result.done?.error || `OTA ended in phase ${result.done?.phase || 'error'}`);
+      }
+    } catch (err) {
+      this._updateOtaStepper('failed');
+      this.log('err', err?.message || String(err));
+      if ($('ota-phase-badge')) {
+        $('ota-phase-badge').textContent = 'Failed';
+        $('ota-phase-badge').className = 'badge warn';
+      }
+      this.setTelemetry({ status: `OTA Error: ${err?.message || err}`, pct: 100, detail: 'See log below', tone: 'err' });
+    } finally {
+      this.activeOtaRunner?.stop();
+      this.activeOtaRunner = null;
+      if (this.activeTransport) {
+        try { await this.activeTransport.disconnect(); } catch {}
+        this.activeTransport = null;
+      }
+      this.busy = false;
+      $('btn-ota-start').disabled = false;
+    }
+  }
+
   _setTransport(kind) {
     this.transportKind = kind;
     document.querySelectorAll('.seg-tab[data-transport]').forEach((b) => {
@@ -477,6 +798,21 @@ class InstallerApp {
       box.appendChild(row);
     };
 
+    if (this.localOtaPkg) {
+      addRow('OTA Pkg', this.localOtaPkg.name, this.localOtaPkg.bytes.length, () => {
+        this.localOtaPkg = null;
+        this._renderAssetSummary();
+        this._renderOtaManifestPreview();
+      });
+    } else if (m.otaTar || m.otaMcuboot) {
+      const ota = m.otaTar || m.otaMcuboot;
+      addRow('OTA Pkg', ota.name, ota.size);
+    }
+
+    if (m.factoryImage && !this.localFirmware) {
+      addRow('Factory', m.factoryImage.name, m.factoryImage.size);
+    }
+
     if (this.localFirmware) {
       addRow('Local FW', this.localFirmware.name, this.localFirmware.bytes.length, () => {
         this.localFirmware = null;
@@ -532,9 +868,27 @@ class InstallerApp {
     for (const file of Array.from(fileList || [])) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const lower = file.name.toLowerCase();
-      if (lower.endsWith('.uf2') || lower.endsWith('.bin')) {
-        this.localFirmware = { name: file.name, bytes };
-        this.log('ok', `Loaded local firmware: ${file.name} (${fmtKb(bytes.length)})`);
+      if (lower.endsWith('.ota.tar') || lower.endsWith('.ota.mcuboot.bin')) {
+        const inspected = await inspectOtaPackage(bytes);
+        this.localOtaPkg = { name: file.name, bytes, inspected };
+        this._setInstallerMode('ota');
+        this._renderOtaManifestPreview();
+        this.log(
+          inspected.ok ? 'ok' : 'warn',
+          `Loaded OTA package ${file.name} (${fmtKb(bytes.length)}, ${inspected.format}, ${inspected.ok ? 'SHA-256 OK' : inspected.errors.join('; ')})`,
+        );
+      } else if (lower.endsWith('.uf2') || lower.endsWith('.bin')) {
+        // Also auto-detect MCUboot-wrapped .ota.tar even if renamed *.bin
+        const probe = await inspectOtaPackage(bytes);
+        if (probe.format === 'mcuboot' && probe.manifest) {
+          this.localOtaPkg = { name: file.name, bytes, inspected: probe };
+          this._setInstallerMode('ota');
+          this._renderOtaManifestPreview();
+          this.log('ok', `Auto-detected MCUboot OTA package ${file.name} (${fmtKb(bytes.length)})`);
+        } else {
+          this.localFirmware = { name: file.name, bytes };
+          this.log('ok', `Loaded local firmware: ${file.name} (${fmtKb(bytes.length)})`);
+        }
       } else if (lower.endsWith('.tar') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
         if (/btgw-web-/i.test(file.name)) {
           this.localWebTar = { name: file.name, bytes };
@@ -833,16 +1187,53 @@ class InstallerApp {
         this.setStepState(2, 'active', 'Downloading…');
         this.setPhaseBadge('Flashing', 'accent');
         const fw = await this._resolveFirmwareBytes();
+        let fwBytesToFlash = fw.bytes;
+        let extraEraseRanges = [];
+
+        // Optional in-browser LittleFS config injection for Factory Images
+        if ($('chk-factory-inject-lfs')?.checked && this.lfsWasmReady && board.lfsSize > 0) {
+          const cfgBuilt = buildConfigFiles(this._readConfigState());
+          if (!cfgBuilt.ok) {
+            throw new Error(`Configuration error: ${cfgBuilt.errors.join('; ')}`);
+          }
+          if (cfgBuilt.files.length > 0) {
+            if (board.flasher === 'picoboot') {
+              const lfsBase = (0x10000000 + board.lfsOffset) >>> 0;
+              const extracted = extractAddressRange(fwBytesToFlash, lfsBase, board.lfsSize);
+              const patchedLfs = await injectFilesIntoLfs(extracted.data, cfgBuilt.files, {
+                blockSize: 4096,
+                formatIfNeeded: extracted.foundBlocks === 0,
+              });
+              const fam = extracted.familyId || (board.mcu === 'rp2040' ? UF2_FAMILY.RP2040 : UF2_FAMILY.ABSOLUTE);
+              fwBytesToFlash = patchUf2WithLfs(fwBytesToFlash, lfsBase, patchedLfs, fam);
+              extraEraseRanges = [{ addr: lfsBase, size: board.lfsSize }];
+              this.log('ok', `Injected ${cfgBuilt.files.length} config file(s) into Factory UF2 LittleFS @ 0x${lfsBase.toString(16)}`);
+            } else {
+              const pt = parseEspPartitionTable(fwBytesToFlash);
+              if (pt.littlefs) {
+                const slice = fwBytesToFlash.subarray(pt.littlefs.offset, pt.littlefs.offset + pt.littlefs.size);
+                const lfsIn = new Uint8Array(pt.littlefs.size).fill(0xff);
+                lfsIn.set(slice, 0);
+                const patchedLfs = await injectFilesIntoLfs(lfsIn, cfgBuilt.files, {
+                  blockSize: 4096,
+                  formatIfNeeded: slice.every((b) => b === 0xff),
+                });
+                fwBytesToFlash = patchEspMergedBinWithLfs(fwBytesToFlash, patchedLfs);
+                this.log('ok', `Injected ${cfgBuilt.files.length} config file(s) into ESP32 Factory LittleFS @ 0x${pt.littlefs.offset.toString(16)}`);
+              }
+            }
+          }
+        }
 
         if (board.flasher === 'picoboot') {
           const method = $('rp2-method').value;
           if (method === 'download') {
-            triggerDownload(fw.bytes, fw.name);
+            triggerDownload(fwBytesToFlash, fw.name);
             this.log('ok', `Downloaded ${fw.name}. Copy it onto the mounted RPI-RP2 / RP2350 drive.`);
             this.setStepState(2, 'done', 'Downloaded .uf2');
           } else if (method === 'drive') {
             this.setStepState(2, 'active', 'Writing UF2 drive…');
-            await flashUf2ToMassStorage(fw.bytes, fw.name, {
+            await flashUf2ToMassStorage(fwBytesToFlash, fw.name, {
               onLog: (l, m) => this.log(l, m),
               onProgress,
             });
@@ -855,7 +1246,7 @@ class InstallerApp {
             });
             this.activeFlasher = pb;
             await pb.connect({ mcuHint: board.mcu });
-            await pb.flashUf2(fw.bytes, { reboot: autoReboot });
+            await pb.flashUf2(fwBytesToFlash, { reboot: autoReboot, extraEraseRanges });
             if (!autoReboot) {
               await this._waitForContinue('Flash complete. Click "Continue / Reboot Now" to reboot out of PICOBOOT.');
               await pb.rebootNow();
@@ -871,7 +1262,7 @@ class InstallerApp {
           });
           this.activeFlasher = esp;
           await esp.connect({ baudRate: 115200 });
-          await esp.flashBinary(fw.bytes, {
+          await esp.flashBinary(fwBytesToFlash, {
             offset: board.flashOffset || 0x0,
             flashSizeMB: board.flashMB || 4,
             compress: $('chk-esp-deflate').checked,

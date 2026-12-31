@@ -16,9 +16,10 @@ Deploying a full BTGW update (host firmware, optional RF co-processor firmware, 
    - **Mode A (SD-Staged — preferred)**: Boards with a mounted SD card (e.g., Fruit Jam, Pico 2 W + SD, ESP32-C5/C6 + SD) save the single `.ota.tar` to `sd:/ota/`, verify it in-place, and execute every pre- and post-reboot step directly from the `.tar` without duplicating files.
    - **Mode B (Zero-Staging Streaming)**: Boards with **no SD card and no PSRAM** (e.g., bare Pico 2 W, Pico W, ESP32-C5/C6 without SD) apply the exact same `.ota.tar` in a single streaming pass by ordering tar members so small configs and file deltas stage to LittleFS while the host firmware streams directly into the inactive flash slot (never touching LittleFS).
    - **Mode C (Multi-Stage Orchestrated)**: Low-flash boards with no staging and no small delta available chain multiple `.ota.tar` stages explicitly declared via `stage` / `requires` metadata.
-3. **Provides manifest-driven Self-TBYB (Try-Before-You-Buy) with automatic config & file rollback**:
+3. **Provides manifest-driven Self-TBYB (Try-Before-You-Buy) with automatic config, firmware, and RF module rollback**:
    - New network configs (`cfg/wifi.json`, `cfg/wireguard.json`, etc.) are snapshotted before trial boot and **automatically restored** if TBYB verification fails, crashes, or times out — preventing a bad network config or firmware build from stranding a remote device.
-   - Destructive/in-place LittleFS asset deltas, PEX installations, and co-processor flashes are deferred until **after** the new firmware slot is permanently confirmed (`ota_buy()`).
+   - RF co-processor updates (`coproc_flash`, e.g., Fruit Jam ESP32-C6 or CYW43439 partition) default to **`pre_confirm`** — flashed **after** booting into the new host firmware image and **before** `ota_buy()` confirmation, with coordinated rollback of both host firmware and RF module on any flash, health, TBYB gate, abort, or hard-crash failure.
+   - Destructive/in-place LittleFS asset deltas and PEX installations are deferred until **after** the new firmware slot (and RF module) are permanently confirmed (`ota_buy()`).
 4. **Reports structured progress over the Pipe Protocol (`ota.*`)** across every phase (upload, verification, flashing, reboot, TBYB probing, confirmation, post-buy delta application, PEX install, co-processor flash, completion/rollback).
 5. **Unifies OTA packages and Factory Provisioning Images**:
    - The exact same manifest + payload set can compile into a single-file **factory provisioning image** (RP2350/RP2040 `.uf2` with baked partition table + firmware + CYW43 blob + **pre-built LittleFS** + optional **PEX partition**; or ESP32 merged `.bin` + `flasher_args.json`) consumable by `picotool`, `esptool`, and BTGW's browser `web_installer`.
@@ -44,7 +45,7 @@ To support single-pass **Mode B (Zero-Staging Streaming)** without seeking, prod
 | 3 | `cfg/<path>` | No | Snapshot existing `lfs:/cfg/<path>` → `lfs:/ota/bak/cfg/<path>`; stage new file → `lfs:/ota/stage/cfg/<path>` |
 | 4 | `assets/<path>` or `assets/<path>.btgd` | No | Full file staged → `lfs:/ota/stage/files/<idx>.bin`, or compact `BTGD` delta staged → `lfs:/ota/stage/deltas/<idx>.btgd` (applied **after** TBYB buy; unlinked one-by-one) |
 | 5 | `pex/<name>.<arch>.pex` or `.btgd` | No | Full `.pex` or `BTGD` binary delta staged to `sd:/ota/` (Mode A) or `lfs:/ota/stage/deltas/<idx>.btgd` (Mode B), reconstructed & installed via cooperative `pex.install` **after** TBYB buy |
-| 6 | `coproc/<file>` | No | Staged → `lfs:/fw/c6/pending.bin(.z)` (promoted & flashed by `esp_flasher` **after** TBYB buy) |
+| 6 | `coproc/<file>` | No | Staged → `lfs:/fw/c6/pending.bin(.z)` (or `lfs:/fw/cyw43/pending.bin(.z)` for `target: "cyw43439"`), promoted & flashed during **`pre_confirm`** (after booting into new host firmware, **before** `ota_buy()`, with coordinated rollback; or `post_confirm` if explicitly specified) |
 | 7 | `fw/<file>` | No | Streamed **directly into inactive firmware flash slot** (never LittleFS); sector 0 (`4096 B`) held in RAM until all hashes + ECDSA verify |
 
 > **Why `fw/*` is last:** If a network/BLE/serial stream drops mid-transfer, the inactive slot's sector 0 is never committed and `ota/state.json` is never armed; cleanup simply removes `lfs:/ota/stage/` on abort or next boot.
@@ -202,8 +203,9 @@ Every `BTGW-OTA` v1 package uses a **two-layer trust model**:
     },
     {
       "id": "coproc-c6",
-      "phase": "post_confirm",
+      "phase": "pre_confirm",
       "op": "coproc_flash",
+      "target": "esp32c6",
       "file": "coproc/btgw-c6-2.0.4920.bin.z",
       "encoding": "zlib",
       "size": 312400,
@@ -261,12 +263,16 @@ Every `BTGW-OTA` v1 package uses a **two-layer trust model**:
 | `file_delete` | `post_confirm` | — | Deletes an obsolete LittleFS file after `ota_buy()`. |
 | `pex_install` | `post_confirm` | `raw`, `btgd` | Stops/unloads existing module (if running), runs cooperative non-blocking `pex.install` (≤1 sector per main-loop tick), optionally updates `cfg/launch.json` (`autostart`), and loads/starts (`start_after`) **after** `ota_buy()`. When `encoding: "btgd"`, patches the existing base `.pex` binary (`base_path`, default `pex/<name>.<arch>.pex`, verifying `base_sha256` **pre-commit** and `target_sha256` before installing), then immediately deletes the `.btgd` delta. |
 | `pex_uninstall` | `post_confirm` | — | Stops, unloads, and uninstalls an obsolete PEX module after `ota_buy()`. |
-| `coproc_flash` | `post_confirm` | `raw`, `zlib` | Stages RF co-processor image (`fw/c6/pending.bin[.z]`), promoted to `update.bin[.z]` and flashed by `esp_flasher` (with SD backup + health soak + rollback) only **after** `ota_buy()`. |
+| `coproc_flash` | `pre_confirm` (default) or `post_confirm` | `raw`, `zlib` | Updates an RF module/co-processor identified by `target`: `"esp32c6"` (default, Fruit Jam) or `"cyw43439"` (Pico 2 W / Pico W / Waveshare RP2350B Plus W). In default `pre_confirm` phase, runs **after** booting into the new host firmware and **before** `ota_buy()`, holding confirmation until host TBYB gates pass and rolling back the RF module on any failure or crash. Explicit `post_confirm` remains accepted for backward compatibility. |
 | `fw_flash` | `flash_slot` | `raw`, `btgd` | Streams full signed image (`btgw.bin\|\|sig`) or `BTGD` delta directly into the inactive A/B firmware slot. Holds sector 0 in RAM until all prior members verify, then commits sector 0 and arms slot (`arm: true`, `reboot: true`). |
 
+> **RF Module Targets (`coproc_flash.target`):**
+> - **`"esp32c6"` (default — Adafruit Fruit Jam)**: Staged to `fw/c6/pending.bin(.z)` (Mode B) or read directly from `sd:/ota/<pkg>.ota.tar` (Mode A). In `pre_confirm`, `ota_tbyb` promotes the image to `fw/c6/update.bin(.z)` and launches `esp_flasher.pex` with `{"auto_check":true,"auto_stop":false,"hold_confirm":true}`: `esp_flasher` backs up `sd:/fw/c6/active.bin` → `sd:/fw/c6/prev.bin`, flashes the ESP32-C6 over PIO UART SLIP, runs the `c6.health` stability soak (3 s monotonic uptime), and then holds `sd:/fw/c6/state.json` in `"testing"` (`phase: "verified"`) until host TBYB either calls `esp_flasher.confirm` (after `ota_buy()`) or `esp_flasher.rollback` (on failure/abort/crash).
+> - **`"cyw43439"` (Pico 2 W / Pico W / Waveshare RP2350B Plus W)**: Targets the dedicated `cyw43-firmware` flash partition loaded at startup by `cyw43_arch_init()` (RP2350 partition table family `cyw43-firmware`; RP2040 `RP2040_CYW43_OFF`), allowing in-field Wi-Fi/BLE radio blob updates or reprovisioning without a factory UF2 reflash. Uses the exact same `coproc_flash` step schema and `ota_tbyb` pre-confirm / rollback hooks: optional `base_sha256` pre-flight check against the existing partition, backup of the existing partition to `sd:/fw/cyw43/prev.bin` (when SD is present), cooperative ≤1 flash sector (4 KB) per tick programming, reboot/re-init to validate the new CYW43439 blob under TBYB (`uplink` + `ble_ready`) before `ota_buy()`, and coordinated restore from `sd:/fw/cyw43/prev.bin` on TBYB failure or hard-crash boot recovery.
+>
 > **Ordering & Pre-Commit Base-Checksum Invariant:**
 > 1. **All-or-nothing delta pre-flight**: Every delta step (`fw_flash`, `file_delta`, and `pex_install` with `encoding: "btgd"`) MUST declare `base_sha256` and `target_sha256`. Before committing firmware sector 0, applying `pre_reboot` configs, arming the inactive slot, or rebooting, the device **MUST verify `base_sha256`** against every target base file/slot on flash. If any single base file is missing or differs by even one byte, the entire package is rejected cleanly with zero mutations (no partial deltas, no wasted reboot).
-> 2. **Reboot boundary**: If a package contains `fw_flash`, all `pre_reboot` steps MUST execute before `fw_flash` arms/reboots, and all `post_confirm` steps MUST wait until `ota_buy()` succeeds on the new firmware. If a package contains **no** `fw_flash` (config/assets/PEX-only package), `pre_reboot` and `post_confirm` steps execute immediately in order without rebooting (still obeying config backup if `tbyb` probe is requested for a network-config-only change!).
+> 2. **Reboot & confirmation boundaries**: If a package contains `fw_flash`, all `pre_reboot` steps MUST execute before `fw_flash` arms/reboots, all `pre_confirm` steps (`coproc_flash`) execute on the newly booted trial firmware **before** TBYB confirmation (`ota_buy()`), and all `post_confirm` steps (`file_delta`, `file_put`, `file_delete`, `pex_install`, `pex_uninstall`, or explicit `post_confirm` `coproc_flash`) MUST wait until `ota_buy()` succeeds on the new firmware. If a package contains **no** `fw_flash`, `pre_reboot`, `pre_confirm`, and `post_confirm` steps execute in order without rebooting (still obeying config backup and RF rollback if `tbyb` probe or `pre_confirm` `coproc_flash` is present).
 
 ---
 
@@ -307,6 +313,10 @@ State survives reboots and power cuts via a compact JSON checkpoint file `lfs:/o
   "next_step": 2,
   "armed_slot": 1,
   "prev_slot": 0,
+  "has_fw_flash": true,
+  "coproc_flashed": false,
+  "coproc_rollback_needed": false,
+  "coproc_target": "esp32c6",
   "cfg_backed_up": ["cfg/wifi.json", "cfg/wireguard.json"],
   "cfg_created": [],
   "tbyb_deadline_ms": 180000,
@@ -319,19 +329,25 @@ State survives reboots and power cuts via a compact JSON checkpoint file `lfs:/o
    - Original `cfg/*` files are copied to `lfs:/ota/bak/cfg/*` (and newly created config paths are listed in `cfg_created[]`).
    - Staged `cfg/*` files are moved into place **only after** `lfs:/ota/bak/` is flushed and `lfs:/ota/state.json` records `phase: "armed"`.
 2. **During trial boot (`ota_buy_pending() == true`)**:
-   - Firmware advances `state.json` to `phase: "trial_boot"`, boots with the new configs, feeds the hardware watchdog, and runs the TBYB timer (`tbyb.timeout_s`, capped by `CONFIG_OTA_TBYB_REVERT_S` safety max).
+   - Firmware advances `state.json` to `phase: "trial_boot"`, boots with the new configs, feeds the hardware watchdog, and checks for any `pre_confirm` `coproc_flash` step:
+     - If present (and `!coproc_flashed`): enters `phase: "flashing_coproc"` (`coproc_rollback_needed: true`, dedicated 120 s timeout), promotes the RF image, invokes `esp_flasher` with `hold_confirm: true`, and polls cooperatively (emitting `ota.progress`). Once verified (`phase: "verified"`), marks `coproc_flashed: true`, resets the TBYB timer (`start_ms = now_ms`) so RF flashing never eats into the TBYB probing window, and advances to `probing_tbyb` / `awaiting_confirm`.
+   - Runs the TBYB timer (`tbyb.timeout_s`, capped by `CONFIG_OTA_TBYB_REVERT_S` safety max).
    - **If TBYB passes / is confirmed**:
      1. Calls `ota_buy()` (RP2350 `rom_explicit_buy()`, RP2040 trailer confirm, or ESP-IDF `esp_ota_mark_app_valid_cancel_rollback()`).
-     2. Deletes `lfs:/ota/bak/` (new configs are now permanent).
-     3. Advances `state.json` to `phase: "post_confirm"` and cooperatively runs all `post_confirm` steps (`file_delta`, `file_put`, `file_delete`, `pex_install`, `coproc_flash`).
-     4. Cleans up `lfs:/ota/stage/`, records `lfs:/ota/last_completed.json`, sets `state.json` `phase: "complete"`, and emits `ota.done`.
-   - **If TBYB times out, a gate fails fatally, or `ota.abort` is called**:
-     1. Restores every file in `cfg_backed_up[]` from `lfs:/ota/bak/` via `fs_replace()`, deletes every file in `cfg_created[]`.
-     2. Deletes `lfs:/ota/stage/` and calls `ota_seq_discard_pending()`.
-     3. Marks `state.json` `phase: "reverted"` with reason, then calls `ota_reboot(false)` (boot ROM reverts to previous slot!).
-   - **If the new firmware hard-crashes, panics, or loses power before reaching software timeout**:
-     1. Boot ROM / watchdog automatically boots the **previous slot** (`ota_buy_pending() == false`).
-     2. Early in boot (**before** `wifi_init()` / `wg_init()`!), `ota_boot_recover()` inspects `lfs:/ota/state.json`: seeing `phase` in `{"armed", "trial_boot"}` while `ota_slot_active() == prev_slot` (or `!ota_buy_pending()`), it **immediately restores `lfs:/ota/bak/cfg/*`**, removes `cfg_created[]` and `lfs:/ota/stage/`, marks `phase: "reverted"` (`"reason": "crash_or_watchdog"`), and then normal boot brings up Wi-Fi/WireGuard with the known-good prior configs!
+     2. If `coproc_flashed`, calls `coproc_confirm()` (`esp_flasher.confirm`, promoting `update.bin` → `active.bin` and transitioning `sd:/fw/c6/state.json` to `"idle"`) and clears `coproc_rollback_needed: false`.
+     3. Deletes `lfs:/ota/bak/` (new configs are now permanent).
+     4. Advances cooperatively through all `post_confirm` steps (`file_delta`, `file_put`, `file_delete`, `pex_install`, `pex_uninstall`, and any explicit `post_confirm` `coproc_flash`).
+     5. Cleans up `lfs:/ota/stage/`, records `lfs:/ota/last_completed.json`, sets `state.json` `phase: "complete"`, and emits `ota.done`.
+   - **Coordinated Rollback Cases (Host + RF Co-Processor)**:
+     - **Case 1 — RF flash or `c6.health` soak fails during `flashing_coproc`**:
+       `esp_flasher.pex` automatically reflashes `sd:/fw/c6/prev.bin` and quarantines the bad image (`failed.bin`). `ota_tbyb` sees `OTA_COPROC_ROLLED_BACK` / `OTA_COPROC_FAILED` (or 120 s timeout), restores every file in `cfg_backed_up[]` from `lfs:/ota/bak/`, deletes `cfg_created[]` and `lfs:/ota/stage/`, marks `phase: "reverted"` (`"coproc_flash_failed"`), emits `ota.done`, and calls `ota_reboot(false)` to boot the previous RP2350 slot.
+     - **Case 2 — RF flash succeeds (`hold_confirm: true` keeps `sd:/fw/c6/state.json` in `"testing"`), THEN a TBYB gate fails / times out / operator calls `ota.abort`**:
+       `ota_tbyb` enters `phase: "rolling_back_coproc"` (`coproc_rollback_needed: true`), invokes `esp_flasher.rollback` to reflash `sd:/fw/c6/prev.bin`, and polls cooperatively (bounded by 90 s timeout, emitting `ota.progress`). Once the RF rollback finishes, `ota_tbyb` restores `cfg/*`, deletes `cfg_created[]` and `lfs:/ota/stage/`, marks `phase: "reverted"`, emits `ota.done`, and calls `ota_reboot(false)` back to the previous RP2350 slot.
+     - **Case 3 — Hard crash / watchdog reset / power loss on the new RP2350 AFTER RF flash started or succeeded (before `ota_buy()`)**:
+       1. Boot ROM / watchdog automatically boots the **previous known-good RP2350 slot** (`ota_buy_pending() == false`).
+       2. Early in boot (**before** `wifi_init()` / `wg_init()`!), `ota_tbyb_boot_recover()` inspects `lfs:/ota/state.json`: seeing a trial phase (`armed`, `trial_boot`, `flashing_coproc`, `probing_tbyb`, `awaiting_confirm`, `reverting`, `rolling_back_coproc`) while `!ota_buy_pending()`, it **immediately restores `lfs:/ota/bak/cfg/*`**, removes `cfg_created[]` and `lfs:/ota/stage/`.
+       3. If no RF co-processor was touched, it marks `phase: "reverted"` (`"crash_or_watchdog"`), emits `ota.done`, and normal boot brings up networking with the restored configs.
+       4. If `coproc_flashed || coproc_rollback_needed || phase == "flashing_coproc"`, it preserves `phase: "rolling_back_coproc"` with `coproc_rollback_needed: true` and `has_fw_flash: false`. When `ota_tbyb_init()` + `ota_tbyb_poll()` run later in boot on the recovered previous RP2350 slot, it invokes `esp_flasher.rollback` to restore `sd:/fw/c6/prev.bin` (matching `coproc_target`), waits cooperatively, and finishes as `phase: "reverted"` (`"crash_or_watchdog"`) **without** rebooting the RP2350 again!
 
 > **Config-Only Trial (No Firmware Swap):** When a package updates network configs (`cfg/wifi.json`, `cfg/wireguard.json`) with `fw_flash` absent and `tbyb` gates present, the same backup/probe/rollback engine runs in-place without flashing a slot: apply configs → reconnect → probe gates → commit (delete backup) or auto-restore old configs after `timeout_s`!
 
@@ -463,7 +479,7 @@ All OTA stages report live status via the Pipe Protocol ([PIPE_PROTOCOL.md](PIPE
    ```
 
 ### 8.2 Canonical Phase Enum
-`idle` → `receiving` → `verifying` → `staging_cfg` → `staging_files` → `flashing_fw` → `arming` → `rebooting` → `trial_boot` → `applying_cfg` → `probing_tbyb` → `awaiting_confirm` → `confirming` → `applying_deltas` → `installing_pex` → `flashing_coproc` → `complete` *(or `reverting` → `reverted` / `error`)*.
+`idle` → `receiving` → `verifying` → `staging_cfg` → `staging_files` → `flashing_fw` → `arming` → `armed` → `rebooting` → `trial_boot` → `applying_cfg` → `flashing_coproc` *(pre-confirm, default)* → `probing_tbyb` → `awaiting_confirm` → `confirming` → `applying_deltas` → `installing_pex` → `[flashing_coproc]` *(if explicit post-confirm)* → `complete` *(or `rolling_back_coproc` → `reverting` → `reverted` / `error`)*.
 
 ### 8.3 Cooperative Non-Starvation Contract
 Every OTA step (SD read, tar parse, SHA-256, `BTGD` patch, LittleFS write, flash slot erase/program, `pex.install`, ICMP probe) **MUST** run cooperatively from the main loop with **≤ 1 flash sector (4 KB) erase/program per tick**, yielding to Wi-Fi/SPI/CYW43/BTstack/USB between sectors. Host regression tests enforce this invariant.

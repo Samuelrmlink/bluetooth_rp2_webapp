@@ -131,7 +131,7 @@ OP_RULES: dict[str, dict[str, Any]] = {
         "file_prefix": "",
     },
     "coproc_flash": {
-        "phases": {"post_confirm"},
+        "phases": {"pre_confirm", "post_confirm"},
         "encodings": {"raw", "zlib"},
         "needs_file": True,
         "file_prefix": "coproc/",
@@ -143,6 +143,8 @@ OP_RULES: dict[str, dict[str, Any]] = {
         "file_prefix": "fw/",
     },
 }
+
+COPROC_TARGETS = {"esp32c6", "cyw43439"}
 
 # UF2 constants
 UF2_MAGIC0 = 0x0A324655
@@ -759,6 +761,8 @@ def pack_package(
     pex_uninstalls: Optional[list[str]] = None,
     coproc_path: Optional[pathlib.Path] = None,
     coproc_zlib: bool = False,
+    coproc_phase: str = "pre_confirm",
+    coproc_target: str = "esp32c6",
     fw_path: Optional[pathlib.Path] = None,
     fw_base_path: Optional[pathlib.Path] = None,
     fw_signed: bool = False,
@@ -980,6 +984,10 @@ def pack_package(
 
     # 4. coproc/*
     if coproc_path is not None:
+        if coproc_phase not in OP_RULES["coproc_flash"]["phases"]:
+            raise ValueError(f"invalid coproc_phase {coproc_phase!r} (expected pre_confirm or post_confirm)")
+        if coproc_target not in COPROC_TARGETS:
+            raise ValueError(f"invalid coproc_target {coproc_target!r} (expected one of {sorted(COPROC_TARGETS)})")
         raw_c = coproc_path.read_bytes()
         if coproc_zlib:
             comp = zlib.compress(raw_c, 9)
@@ -988,8 +996,9 @@ def pack_package(
             payloads[arc_path] = comp
             steps.append({
                 "id": sanitize_step_id("coproc", coproc_path.stem, used_ids),
-                "phase": "post_confirm",
+                "phase": coproc_phase,
                 "op": "coproc_flash",
+                "target": coproc_target,
                 "file": arc_path,
                 "encoding": "zlib",
                 "size": len(comp),
@@ -1002,8 +1011,9 @@ def pack_package(
             payloads[arc_path] = raw_c
             steps.append({
                 "id": sanitize_step_id("coproc", coproc_path.stem, used_ids),
-                "phase": "post_confirm",
+                "phase": coproc_phase,
                 "op": "coproc_flash",
+                "target": coproc_target,
                 "file": arc_path,
                 "encoding": "raw",
                 "size": len(raw_c),
@@ -1807,10 +1817,14 @@ def verify_package(
                     f"(manifest={st.get('sha256')}, actual={actual_sha})"
                 )
 
-            if op == "coproc_flash" and enc == "zlib":
-                uncomp = zlib.decompress(mdata)
-                if "uncomp_size" in st and len(uncomp) != st["uncomp_size"]:
-                    raise ValueError(f"step {sid!r}: zlib uncomp_size mismatch")
+            if op == "coproc_flash":
+                ctgt = st.get("target", "esp32c6")
+                if ctgt not in COPROC_TARGETS:
+                    raise ValueError(f"step {sid!r}: invalid coproc target {ctgt!r}")
+                if enc == "zlib":
+                    uncomp = zlib.decompress(mdata)
+                    if "uncomp_size" in st and len(uncomp) != st["uncomp_size"]:
+                        raise ValueError(f"step {sid!r}: zlib uncomp_size mismatch")
 
             if op == "file_delta":
                 hdr = ota_delta.parse_btgd_header(mdata)
@@ -3589,6 +3603,8 @@ def cmd_pack(args: argparse.Namespace) -> int:
         pex_uninstalls=args.pex_uninstall or [],
         coproc_path=pathlib.Path(args.coproc) if args.coproc else None,
         coproc_zlib=args.coproc_zlib,
+        coproc_phase=args.coproc_phase,
+        coproc_target=args.coproc_target,
         fw_path=pathlib.Path(args.fw) if args.fw else None,
         fw_base_path=pathlib.Path(args.fw_base) if args.fw_base else None,
         fw_signed=args.fw_signed,
@@ -3981,8 +3997,12 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--pex-start-after", action="store_true")
     pp.add_argument("--pex-autostart", action="store_true")
     pp.add_argument("--pex-uninstall", action="append", help="Obsolete PEX module name to uninstall (repeatable)")
-    pp.add_argument("--coproc", help="Co-processor firmware binary")
+    pp.add_argument("--coproc", help="Co-processor / RF module firmware binary")
     pp.add_argument("--coproc-zlib", action="store_true", help="Compress co-processor binary with zlib")
+    pp.add_argument("--coproc-phase", choices=("pre_confirm", "post_confirm"), default="pre_confirm",
+                    help="Execution phase for coproc_flash (default: pre_confirm)")
+    pp.add_argument("--coproc-target", choices=("esp32c6", "cyw43439"), default="esp32c6",
+                    help="RF module target for coproc_flash (default: esp32c6)")
     pp.add_argument("--fw", help="Host firmware .bin or signed .smp.bin")
     pp.add_argument("--fw-base", help="Base host firmware for BTGD firmware delta")
     pp.add_argument("--fw-signed", action="store_true", help="Treat --fw as already containing trailing 64 B ECDSA sig")

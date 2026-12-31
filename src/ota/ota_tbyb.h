@@ -33,6 +33,14 @@ typedef enum {
     OTA_TBYB_ERR_NOT_ACTIVE    = -7,
 } ota_tbyb_err_t;
 
+typedef enum {
+    OTA_COPROC_IDLE = 0,
+    OTA_COPROC_RUNNING,
+    OTA_COPROC_VERIFIED,
+    OTA_COPROC_ROLLED_BACK,
+    OTA_COPROC_FAILED,
+} ota_coproc_status_t;
+
 /* Persistent checkpoint stored in lfs:/ota/state.json */
 typedef struct {
     char           schema[24];
@@ -47,6 +55,9 @@ typedef struct {
     int8_t         armed_slot;
     int8_t         prev_slot;
     bool           has_fw_flash;
+    bool           coproc_flashed;
+    bool           coproc_rollback_needed;
+    uint8_t        coproc_target; /* ota_coproc_target_t */
     char           cfg_backed_up[OTA_PKG_MAX_CFGS][OTA_PKG_PATH_MAX];
     uint8_t        cfg_backed_up_count;
     char           cfg_created[OTA_PKG_MAX_CFGS][OTA_PKG_PATH_MAX];
@@ -99,11 +110,21 @@ typedef struct {
                               bool start_after, bool autostart,
                               bool *done_out, uint32_t *bytes_done_out);
     int   (*pex_uninstall)(void *ctx, const char *name);
-    int   (*coproc_promote)(void *ctx, const char *src_path, bool is_sd,
+    int   (*coproc_promote)(void *ctx, ota_coproc_target_t target,
+                            const char *src_path, bool is_sd,
                             uint32_t tar_off, uint32_t size, ota_step_enc_t enc,
                             bool *done_out, uint32_t *bytes_done_out); /* optional */
-    void  (*launch_coproc_flasher)(void *ctx);  /* optional */
+    void  (*launch_coproc_flasher)(void *ctx);  /* optional fallback */
     void  (*discard_pending_coproc)(void *ctx); /* optional */
+
+    /* Cooperative pre-confirm RF co-processor flash / confirm / rollback hooks */
+    int   (*coproc_flash_start)(void *ctx, ota_coproc_target_t target,
+                                bool hold_confirm); /* optional */
+    ota_coproc_status_t (*coproc_poll)(void *ctx, ota_coproc_target_t target,
+                                       uint8_t *pct_out, char *err_out,
+                                       size_t err_cap); /* optional */
+    int   (*coproc_confirm)(void *ctx, ota_coproc_target_t target);        /* optional */
+    int   (*coproc_rollback_start)(void *ctx, ota_coproc_target_t target); /* optional */
 
     /* Pipe Protocol event emitter (optional) */
     void  (*emit_event)(void *ctx, const char *ev_name, const char *json_payload);
@@ -126,6 +147,14 @@ typedef struct {
     bool               abort_requested;
     char               abort_reason[48];
     uint8_t            steps_done;
+
+    /* Cooperative pre-confirm / rollback RF co-processor tracking */
+    int8_t             coproc_step_idx;
+    bool               coproc_flash_started;
+    bool               coproc_rb_started;
+    bool               coproc_rb_reboot_after;
+    uint8_t            coproc_last_pct;
+    uint32_t           coproc_start_ms;
 
     /* Cooperative post-confirm step sub-state */
     uint8_t            step_substate;

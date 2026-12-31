@@ -158,6 +158,7 @@ typedef struct {
     uint32_t boot_delay_ms;
     uint8_t  auto_check;
     uint8_t  auto_stop;
+    uint8_t  hold_confirm;
 
     /* Runtime flags */
     int      ops_registered;
@@ -266,6 +267,7 @@ typedef struct {
     uint32_t       health_last_uptime_ms;
     uint8_t        health_ok_streak;
     uint8_t        health_has_uptime;
+    uint8_t        health_verified;
 
     /* Buffers */
     esp_slip_dec_t slip_dec;
@@ -612,6 +614,7 @@ static void start_rollback(const char *reason) {
     str_copy(s_app.last_error, sizeof(s_app.last_error), s_app.rb_reason);
     s_app.job_uncomp_size = 0u;
     s_app.job_has_expect_md5 = 0u;
+    s_app.health_verified = 0u;
     s_app.mgr_state = MGR_ROLLING_BACK;
     emit_progress("rollback", 0u, 0u, 0u, 1);
     emit_event("rolling_back", s_app.rb_reason);
@@ -651,6 +654,7 @@ static void start_managed_update(const char *src_path, uint32_t offset, uint32_t
 }
 
 static void start_promote(void) {
+    s_app.health_verified = 0u;
     char active_path[ESP_FL_MAX_PATH];
     build_path(active_path, sizeof(active_path), "active.bin");
 
@@ -723,6 +727,7 @@ static void handle_flash_finished(void) {
     s_app.health_last_uptime_ms = 0u;
     s_app.health_ok_streak = 0u;
     s_app.health_has_uptime = 0u;
+    s_app.health_verified = 0u;
     emit_progress("verify", 0u, 0u, s_app.health_timeout_ms, 1);
     begin_save_state(OP_HEALTH_POLL);
 }
@@ -1664,6 +1669,11 @@ static int step_once(void) {
 
     /* ---- Post-flash co-processor health verification ---------------------- */
     case OP_HEALTH_POLL: {
+        if (s_app.health_verified) {
+            /* Holding in MGR_TESTING ("verified") with state.json == "testing"
+             * until host TBYB calls esp_flasher.confirm or esp_flasher.rollback. */
+            return 0;
+        }
         uint32_t elapsed = (uint32_t)(now - s_app.health_start_ms);
         if (time_reached(now, s_app.health_next_poll_ms)) {
             s_app.health_next_poll_ms = now + ESP_FL_HEALTH_POLL_MS;
@@ -1692,6 +1702,12 @@ static int step_once(void) {
                 uint32_t soak_elapsed = (uint32_t)(now - s_app.health_first_ok_ms);
                 if (s_app.health_ok_streak >= ESP_FL_HEALTH_SOAK_POLLS &&
                     soak_elapsed >= ESP_FL_HEALTH_SOAK_MS) {
+                    if (s_app.hold_confirm) {
+                        s_app.health_verified = 1u;
+                        emit_progress("verified", 100u, elapsed, s_app.health_timeout_ms, 1);
+                        emit_event("verified", s_app.pending_md5);
+                        return 0;
+                    }
                     emit_progress("verify", 100u, elapsed, s_app.health_timeout_ms, 1);
                     start_promote();
                     return 1;
@@ -1912,6 +1928,7 @@ static int op_status(void *arg, const char *params, char *reply, size_t cap) {
     pex_jw_int(&w, "attempts", (int64_t)s_app.attempts);
     pex_jw_bool(&w, "busy", is_busy_op());
     pex_jw_bool(&w, "managed", s_app.job_managed != 0u);
+    pex_jw_bool(&w, "verified", s_app.health_verified != 0u);
     pex_jw_str(&w, "error", s_app.last_error);
     pex_jw_end(&w);
     return pex_jw_finish(&w);
@@ -1951,6 +1968,12 @@ static int op_flash(void *arg, const char *params, char *reply, size_t cap) {
     if (pex_json_int(params, "block_size", &iv) && (iv == 1024 || iv == 4096)) { blk_sz = (uint32_t)iv; }
     if (pex_json_int(params, "uncompressed_size", &iv) && iv > 0) { uncomp_sz = (uint32_t)iv; }
     (void)pex_json_bool(params, "managed", &managed);
+    {
+        int hc = 0;
+        if (pex_json_bool(params, "hold_confirm", &hc)) {
+            s_app.hold_confirm = (uint8_t)(hc != 0);
+        }
+    }
 
     if (ucfg.tx_pin == ucfg.rx_pin) {
         return reply_err(reply, cap, PEX_EINVAL, "tx and rx pins must differ");
@@ -1986,9 +2009,15 @@ static int op_flash(void *arg, const char *params, char *reply, size_t cap) {
 }
 
 static int op_check(void *arg, const char *params, char *reply, size_t cap) {
-    (void)arg; (void)params;
+    (void)arg;
     if (is_busy_op() || s_app.op == OP_HEALTH_POLL) {
         return reply_err(reply, cap, PEX_EBUSY, "flasher busy");
+    }
+    if (params && params[0]) {
+        int hc = 0;
+        if (pex_json_bool(params, "hold_confirm", &hc)) {
+            s_app.hold_confirm = (uint8_t)(hc != 0);
+        }
     }
     char upd[ESP_FL_MAX_PATH];
     build_path(upd, sizeof(upd), "update.bin");
@@ -2118,6 +2147,9 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
             }
             if (pex_json_bool(cfg_json, "auto_stop", &bv)) {
                 s_app.auto_stop = (uint8_t)(bv != 0);
+            }
+            if (pex_json_bool(cfg_json, "hold_confirm", &bv)) {
+                s_app.hold_confirm = (uint8_t)(bv != 0);
             }
         }
         s_app.boot_scan_done = 0u;

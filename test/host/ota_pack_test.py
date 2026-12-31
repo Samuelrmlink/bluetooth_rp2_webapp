@@ -321,6 +321,8 @@ def test_canonical_pack_and_verify() -> None:
         assert any(s["encoding"] == "raw" for s in step_by_op["pex_install"])
         assert len(step_by_op["pex_uninstall"]) == 1
         assert len(step_by_op["coproc_flash"]) == 1 and step_by_op["coproc_flash"][0]["encoding"] == "zlib"
+        assert step_by_op["coproc_flash"][0]["phase"] == "pre_confirm"
+        assert step_by_op["coproc_flash"][0]["target"] == "esp32c6"
         assert step_by_op["coproc_flash"][0]["uncomp_size"] == len(coproc_raw)
         assert step_by_op["coproc_flash"][0]["size"] < len(coproc_raw) // 10
         assert len(step_by_op["fw_flash"]) == 1 and step_by_op["fw_flash"][0]["encoding"] == "btgd"
@@ -368,6 +370,45 @@ def test_canonical_pack_and_verify() -> None:
         assert res_full["version"] == "2.0.4920"
         assert res_full["manifest"]["steps"][-1]["encoding"] == "raw"
         assert res_full["manifest"]["tbyb"]["mode"] == "hybrid"
+
+        # --- Case C: Explicit --coproc-phase post_confirm & --coproc-target cyw43439 ---
+        out_cyw_tar = tdp / "release-cyw43.ota.tar"
+        _run_cli(
+            "pack",
+            "-o", str(out_cyw_tar),
+            "--version", "2.0.4921",
+            "--board", "pico2_w",
+            "--arch", "rp2350-riscv",
+            "--key", str(priv),
+            "--coproc", str(coproc_bin),
+            "--coproc-phase", "post_confirm",
+            "--coproc-target", "cyw43439",
+            "--fw", str(fw_v2_path),
+        )
+        res_cyw = ota_pack.verify_package(out_cyw_tar.read_bytes(), pubkey_path=pub_h)
+        csteps = [s for s in res_cyw["manifest"]["steps"] if s["op"] == "coproc_flash"]
+        assert len(csteps) == 1
+        assert csteps[0]["phase"] == "post_confirm"
+        assert csteps[0]["target"] == "cyw43439"
+
+        # Invalid coproc target must be rejected by verify_package
+        cyw_members = dict(ota_pack.parse_ustar(out_cyw_tar.read_bytes()))
+        bad_m = json.loads(cyw_members["manifest.json"].decode("utf-8"))
+        for st in bad_m["steps"]:
+            if st["op"] == "coproc_flash":
+                st["target"] = "bogus_rf"
+        bad_m_raw = (json.dumps(bad_m, indent=2) + "\n").encode("utf-8")
+        bad_sig = ota_pack.sign_bytes(bad_m_raw, priv)
+        rebuilt_bad = ota_pack.build_ustar([
+            ("manifest.json", bad_m_raw),
+            ("manifest.sig", bad_sig),
+            *[(k, v) for k, v in cyw_members.items() if k not in ("manifest.json", "manifest.sig")],
+        ])
+        try:
+            ota_pack.verify_package(rebuilt_bad, pubkey_path=pub_h)
+            raise AssertionError("invalid coproc target should fail verify_package")
+        except ValueError as exc:
+            assert "coproc target" in str(exc)
 
     print("  [PASS] test_canonical_pack_and_verify")
 

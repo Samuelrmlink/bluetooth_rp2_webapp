@@ -13,6 +13,9 @@ export const WIFI_MODES = ['auto', 'sta', 'ap', 'both', 'off'];
 export const WIFI_COEX_MODES = ['window', 'live'];
 export const WIFI_MAX_NETS = 8;
 export const WIFI_CFG_MAX_BYTES = 1535; // CFG_BUF = 1536 in config.c / cfg_wifi.c
+export const TBYB_MODES = ['auto', 'manual', 'hybrid'];
+
+const textEnc = new TextEncoder();
 
 // ---- Hostname (cfg/hostname.json) ----
 
@@ -375,6 +378,112 @@ export function buildWireguardJson(cfg) {
   return res.json;
 }
 
+// ---- Config File Array & TBYB Policy Builders ----
+
+/**
+ * Build validated config file payloads `[{ path, bytes, json }]` for in-browser
+ * `.ota.tar` composition or LittleFS factory image injection.
+ */
+export function buildConfigFiles(state) {
+  const files = [];
+  const errors = [];
+
+  if (state?.hostname?.enabled && String(state.hostname.name || '').trim()) {
+    const hv = validateHostname(state.hostname.name);
+    if (!hv.ok) errors.push(`Hostname: ${hv.error}`);
+    else {
+      const json = JSON.stringify({ name: hv.value });
+      files.push({ path: 'cfg/hostname.json', bytes: textEnc.encode(json), json });
+    }
+  }
+
+  if (state?.wifi?.enabled) {
+    const wv = validateWifiConfig(state.wifi.config);
+    if (!wv.ok) errors.push(...wv.errors.map((e) => `Wi-Fi: ${e}`));
+    else {
+      files.push({ path: 'cfg/wifi.json', bytes: textEnc.encode(wv.json), json: wv.json });
+    }
+  }
+
+  if (state?.wireguard?.enabled) {
+    const wgv = validateWireguardConfig(state.wireguard.config);
+    if (!wgv.ok) errors.push(...wgv.errors.map((e) => `WireGuard: ${e}`));
+    else {
+      files.push({ path: 'cfg/wireguard.json', bytes: textEnc.encode(wgv.json), json: wgv.json });
+    }
+  }
+
+  return { ok: errors.length === 0, errors, files };
+}
+
+/**
+ * Build a BTGW-OTA v1 `tbyb` policy object from installer state.
+ *
+ * Supports `auto` / `manual` / `hybrid` modes, configurable timeout, and
+ * automatically seeds an `icmp_ping` gate from `wireguard.probe_ip` (or its
+ * default subnet .1 gateway) whenever WireGuard is configured.
+ */
+export function buildTbybPolicy(state = {}) {
+  const t = state?.tbyb || {};
+  const mode = TBYB_MODES.includes(t.mode) ? t.mode : 'auto';
+  const rawTimeout = Number(t.timeout_s ?? t.timeoutS ?? 180);
+  const timeout_s = Number.isFinite(rawTimeout) && rawTimeout >= 15
+    ? Math.min(3600, Math.round(rawTimeout))
+    : 180;
+  const rawMinUp = Number(t.min_uptime_s ?? t.minUptimeS ?? 10);
+  const min_uptime_s = Number.isFinite(rawMinUp) && rawMinUp >= 0
+    ? Math.min(timeout_s, Math.round(rawMinUp))
+    : 10;
+  const revert_configs_on_fail = t.revert_configs_on_fail !== false;
+
+  const gates = [];
+  if (Array.isArray(t.gates) && t.gates.length > 0) {
+    for (const g of t.gates) gates.push({ ...g });
+  } else {
+    if (state?.wifi?.enabled && state.wifi.config?.mode !== 'off' && state.wifi.config?.mode !== 'ap') {
+      gates.push({ type: 'uplink', interface: 'wifi', timeout_s: Math.min(45, timeout_s) });
+    }
+    // Auto-seed icmp_ping gate from WireGuard probe_ip if configured
+    const wgCfg = state?.wireguard?.config || state?.wireguard;
+    const wgOn = state?.wireguard?.enabled !== false && !!(wgCfg?.probe_ip || wgCfg?.address);
+    const explicitPing = String(t.pingHost || t.icmp_ping || '').trim();
+    const rawProbe = explicitPing || (wgOn
+      ? (String(wgCfg?.probe_ip || '').trim() || defaultProbeIp(wgCfg?.address, wgCfg?.netmask || '255.255.255.0'))
+      : '');
+    if (rawProbe && isValidIpv4(rawProbe)) {
+      gates.push({
+        type: 'icmp_ping',
+        host: rawProbe,
+        count: Number(t.pingCount) > 0 ? Number(t.pingCount) : 2,
+        timeout_s: Math.min(60, timeout_s),
+      });
+    }
+    if (t.bleReady) {
+      gates.push({ type: 'ble_ready', timeout_s: Math.min(30, timeout_s) });
+    }
+    if (t.c6Ready) {
+      gates.push({ type: 'c6_ready', timeout_s: Math.min(30, timeout_s) });
+    }
+  }
+
+  const manual_channels = Array.isArray(t.manual_channels) && t.manual_channels.length > 0
+    ? [...t.manual_channels]
+    : ['pipe', 'mcumgr_ble', 'mcumgr_udp'];
+
+  const policy = {
+    mode,
+    timeout_s,
+    min_uptime_s,
+    revert_configs_on_fail,
+    gates,
+    manual_channels,
+  };
+  if (mode === 'hybrid' && t.require_gates_for_manual !== undefined) {
+    policy.require_gates_for_manual = !!t.require_gates_for_manual;
+  }
+  return policy;
+}
+
 // ---- Bundle into in-memory POSIX ustar cfg/*.json archive ----
 
 /**
@@ -388,42 +497,15 @@ export function buildWireguardJson(cfg) {
  * }} state
  */
 export function buildConfigTar(state) {
-  const entries = [];
+  const built = buildConfigFiles(state);
   const files = {};
-  const errors = [];
-
-  if (state?.hostname?.enabled && String(state.hostname.name || '').trim()) {
-    const hv = validateHostname(state.hostname.name);
-    if (!hv.ok) errors.push(`Hostname: ${hv.error}`);
-    else {
-      const json = JSON.stringify({ name: hv.value });
-      files['cfg/hostname.json'] = json;
-      entries.push({ name: 'cfg/hostname.json', data: json });
-    }
+  for (const f of built.files) {
+    files[f.path] = f.json;
   }
-
-  if (state?.wifi?.enabled) {
-    const wv = validateWifiConfig(state.wifi.config);
-    if (!wv.ok) errors.push(...wv.errors.map((e) => `Wi-Fi: ${e}`));
-    else {
-      files['cfg/wifi.json'] = wv.json;
-      entries.push({ name: 'cfg/wifi.json', data: wv.json });
-    }
+  if (!built.ok) {
+    return { ok: false, errors: built.errors, files, tarBytes: null };
   }
-
-  if (state?.wireguard?.enabled) {
-    const wgv = validateWireguardConfig(state.wireguard.config);
-    if (!wgv.ok) errors.push(...wgv.errors.map((e) => `WireGuard: ${e}`));
-    else {
-      files['cfg/wireguard.json'] = wgv.json;
-      entries.push({ name: 'cfg/wireguard.json', data: wgv.json });
-    }
-  }
-
-  if (errors.length > 0) {
-    return { ok: false, errors, files, tarBytes: null };
-  }
-
+  const entries = built.files.map((f) => ({ name: f.path, data: f.bytes }));
   const tarBytes = entries.length > 0 ? encodeTar(entries, Math.floor(Date.now() / 1000)) : null;
   return { ok: true, errors: [], files, tarBytes };
 }

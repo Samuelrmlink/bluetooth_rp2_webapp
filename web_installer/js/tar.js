@@ -10,7 +10,7 @@ const encUtf8 = new TextEncoder();
 const decUtf8 = new TextDecoder();
 
 export const TAR_PATH_MAX = 127;
-export const TAR_FILE_MAX = 1024 * 1024;
+export const TAR_FILE_MAX = 16 * 1024 * 1024;
 
 export function isGzipBytes(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -68,6 +68,26 @@ function verifyHeaderChecksum(h) {
   return sum === readOctal(h, 148, 8);
 }
 
+/**
+ * Return true if `bytes` begins with a valid POSIX ustar header ("ustar" at
+ * offset 257 and a valid header checksum).
+ */
+export function isUstarTar(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (b.length < BLOCK) return false;
+  if (
+    b[257] !== 0x75 || // u
+    b[258] !== 0x73 || // s
+    b[259] !== 0x74 || // t
+    b[260] !== 0x61 || // a
+    b[261] !== 0x72 || // r
+    (b[262] !== 0x00 && b[262] !== 0x20)
+  ) {
+    return false;
+  }
+  return verifyHeaderChecksum(b.subarray(0, BLOCK));
+}
+
 function parsePax(b) {
   const out = {};
   const s = decUtf8.decode(b);
@@ -89,8 +109,9 @@ function parsePax(b) {
  * Parse a raw (uncompressed) POSIX ustar / GNU / PAX tar archive into entries.
  * Returns { files: [{ path, data }], dirs: [path], skipped: [{ path, why }], totalBytes }.
  */
-export function parseTar(bytes) {
+export function parseTar(bytes, { maxFileBytes = TAR_FILE_MAX } = {}) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const limitBytes = Number(maxFileBytes) > 0 ? Number(maxFileBytes) : TAR_FILE_MAX;
   const files = [];
   const dirs = [];
   const skipped = [];
@@ -153,8 +174,8 @@ export function parseTar(bytes) {
       dirs.push(path);
     } else if (isFile) {
       if (dataOff + size > b.length) throw new Error(`Truncated tar entry: ${path}`);
-      if (size > TAR_FILE_MAX) {
-        skipped.push({ path, why: 'exceeds 1 MiB file limit' });
+      if (size > limitBytes) {
+        skipped.push({ path, why: `exceeds ${Math.round(limitBytes / (1024 * 1024))} MiB file limit` });
       } else {
         files.push({ path, data: b.slice(dataOff, dataOff + size) });
       }

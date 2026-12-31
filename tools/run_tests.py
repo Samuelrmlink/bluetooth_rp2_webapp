@@ -2084,6 +2084,48 @@ def t_ota_pack():
     return True, f"{m.group(1)}/{m.group(2)} groups passed" if m else "passed"
 
 
+def t_web_installer():
+    """Web Installer JS unit tests (tar, config, boards, UF2/PICOBOOT, ESP32, BTGW-OTA v1, LittleFS factory) + lfs_wasm_shim C smoke test."""
+    rc, out = sh("node --test web_installer/tests/*.test.js")
+    if rc:
+        bad = [l for l in out.splitlines() if "not ok" in l or "Error" in l or "AssertionError" in l]
+        return False, (bad[-1] if bad else (out.strip().splitlines() or ["failed"])[-1])[:140]
+    m = re.search(r"# pass (\d+)", out)
+    f = re.search(r"# fail (\d+)", out)
+    npass = int(m.group(1)) if m else 0
+    nfail = int(f.group(1)) if f else -1
+    if nfail != 0:
+        return False, f"node --test had {nfail} failure(s)"
+
+    # Also compile & run tools/lfs_wasm_shim.c against src/fs/littlefs/lfs.c
+    d = f"{BUILD_PREFIX}lfsshim"
+    os.makedirs(d, exist_ok=True)
+    binp = f"{d}/lfs_wasm_shim_test"
+    rc2, out2 = sh(
+        f"gcc -O2 -Wall -Wextra -Werror -Isrc/fs/littlefs "
+        f"-DLFS_NO_MALLOC=1 -DLFS_NO_ASSERT=1 -DLFS_NO_DEBUG=1 -DLFS_NO_WARN=1 -DLFS_NO_ERROR=1 -DLFS_NAME_MAX=64 "
+        f"test/host/lfs_wasm_shim_test.c tools/lfs_wasm_shim.c "
+        f"src/fs/littlefs/lfs.c src/fs/littlefs/lfs_util.c -o {binp} && {binp}"
+    )
+    if rc2:
+        bad = [l for l in out2.splitlines() if "FAIL" in l or "error:" in l]
+        return False, (bad[-1] if bad else (out2.strip().splitlines() or ["lfs_wasm_shim failed"])[-1])[:140]
+    m2 = re.search(r"(\d+)/(\d+) checks passed", out2)
+    c_detail = m2.group(0) if m2 else "shim ok"
+    return True, f"{npass} JS tests + {c_detail}"
+
+
+def t_fs_untar_ops():
+    """Streaming fs.untar.begin / chunk / end / abort RPC ops in src/fs/fs_ops.c + src/fs/fs_untar.c."""
+    return _host_c(
+        "fs_untar_ops",
+        ["test/host/fs_untar_ops_test.c", "src/fs/fs_ops.c", "src/fs/fs_untar.c",
+         "src/net/ws_link.c", "src/api/json_escape.c"],
+        "btgw_fs_untar_ops",
+        defs="-DBTGW_HOST_TEST -DCONFIG_SD=0 -DCONFIG_NET_HTTP_SERVER=1 -DFS_FLASH_OFF=0 -Itest/host",
+    )
+
+
 def t_pkjs_aggregator():
     """PebbleKit JS multi-board WireGuard VPN aggregator, budgeter, dedup, coalescing & battery lifecycle."""
     rc, out = sh("node --test pebble/test/pkjs_aggregator.test.mjs")
@@ -2290,6 +2332,8 @@ def main():
     step(0, "OTA delta: streaming BTGD decoder, MCUboot envelope, host differ", t_ota_delta)
     step(0, "OTA package (BTGW-OTA v1): streaming/SD tar, base_sha256, Self-TBYB & rollback", t_ota_pkg)
     step(0, "OTA packer & factory image builder (mklfs, RP2350 UF2, ESP32 merged bin)", t_ota_pack)
+    step(0, "Web Installer: BTGW-OTA v1, Factory UF2/ESP32 LittleFS injection & WASM shim", t_web_installer)
+    step(0, "fs.untar.* streaming tar RPC ops (cfg policy, busy retry, abort recovery)", t_fs_untar_ops)
     step(0, "MCUmgr fs_mgmt: Group 8 mkdir & rename", t_fs_mgmt)
     step(0, "MCUmgr serial framing: CRC-16/XMODEM & multiplexed line classifier", t_smp_serial)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)

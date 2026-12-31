@@ -11,6 +11,7 @@
 #include "pico/time.h"
 
 #include "api/api.h"
+#include "api/ops.h"
 #include "bt/bt.h"
 #if CONFIG_BT_PERIPHERAL
 #include "bt/le/peripheral.h"
@@ -573,6 +574,169 @@ static void p_discard_coproc(void *ctx) {
     ota_seq_discard_pending();
 }
 
+#if CONFIG_RADIO_ESP_C6 && CONFIG_PEX
+static struct {
+    uint32_t            last_poll_ms;
+    uint32_t            op_start_ms;
+    bool                seen_active;
+    bool                in_rollback;
+    ota_coproc_status_t last_status;
+    uint8_t             last_pct;
+    char                last_err[64];
+} s_coproc;
+
+static int p_coproc_flash_start(void *ctx, ota_coproc_target_t target, bool hold_confirm) {
+    (void)ctx;
+    if (target != OTA_COPROC_ESP32C6) return -1;
+    if (!pex_gw_ensure()) return -1;
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    memset(&s_coproc, 0, sizeof s_coproc);
+    s_coproc.op_start_ms = now;
+    s_coproc.last_status = OTA_COPROC_RUNNING;
+
+    char cfg[128];
+    snprintf(cfg, sizeof cfg,
+             "{\"auto_check\":true,\"auto_stop\":false,\"hold_confirm\":%s,\"boot_delay_ms\":0}",
+             hold_confirm ? "true" : "false");
+    int rc = pex_gw_launch_one("esp_flasher", NULL, cfg);
+    if (rc == 1) {
+        /* Already running: trigger a managed check with hold_confirm */
+        char req[64];
+        char reply[128];
+        snprintf(req, sizeof req, "{\"hold_confirm\":%s}", hold_confirm ? "true" : "false");
+        int brc = pex_bus_call("esp_flasher.check", req, reply, sizeof reply);
+        if (brc < 0) {
+            /* If already actively flashing/testing, treat as running */
+            char st_reply[320];
+            if (pex_bus_call("esp_flasher.status", "{}", st_reply, sizeof st_reply) >= 0) {
+                char st[24] = "";
+                if (api_json_str(st_reply, "state", st, sizeof st) &&
+                    (strcmp(st, "flashing") == 0 || strcmp(st, "testing") == 0)) {
+                    s_coproc.seen_active = true;
+                    return 0;
+                }
+            }
+            return -1;
+        }
+        return 0;
+    }
+    return (rc == 0) ? 0 : -1;
+}
+
+static ota_coproc_status_t p_coproc_poll(void *ctx, ota_coproc_target_t target,
+                                         uint8_t *pct_out, char *err_out, size_t err_cap) {
+    (void)ctx;
+    if (target != OTA_COPROC_ESP32C6) {
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "unsupported coproc target");
+        return OTA_COPROC_FAILED;
+    }
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (s_coproc.last_poll_ms != 0u && (uint32_t)(now - s_coproc.last_poll_ms) < 200u) {
+        if (pct_out) *pct_out = s_coproc.last_pct;
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", s_coproc.last_err);
+        return s_coproc.last_status;
+    }
+    s_coproc.last_poll_ms = now ? now : 1u;
+
+    char reply[384];
+    int rc = pex_bus_call("esp_flasher.status", "{}", reply, sizeof reply);
+    if (rc < 0) {
+        if ((uint32_t)(now - s_coproc.op_start_ms) < 5000u) {
+            s_coproc.last_status = OTA_COPROC_RUNNING;
+        } else {
+            snprintf(s_coproc.last_err, sizeof s_coproc.last_err, "esp_flasher unreachable");
+            s_coproc.last_status = OTA_COPROC_FAILED;
+        }
+        if (pct_out) *pct_out = s_coproc.last_pct;
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", s_coproc.last_err);
+        return s_coproc.last_status;
+    }
+
+    char st[24] = "";
+    char ph[24] = "";
+    char er[64] = "";
+    long pct = 0;
+    bool busy = false;
+    (void)api_json_str(reply, "state", st, sizeof st);
+    (void)api_json_str(reply, "phase", ph, sizeof ph);
+    (void)api_json_str(reply, "error", er, sizeof er);
+    (void)api_json_int(reply, "pct", &pct);
+    (void)api_json_bool(reply, "busy", &busy);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    s_coproc.last_pct = (uint8_t)pct;
+    snprintf(s_coproc.last_err, sizeof s_coproc.last_err, "%s", er);
+
+    ota_coproc_status_t res = OTA_COPROC_IDLE;
+    if (strcmp(st, "flashing") == 0 || strcmp(st, "rolling_back") == 0 || busy) {
+        s_coproc.seen_active = true;
+        res = OTA_COPROC_RUNNING;
+    } else if (strcmp(st, "testing") == 0) {
+        s_coproc.seen_active = true;
+        res = (strcmp(ph, "verified") == 0) ? OTA_COPROC_VERIFIED : OTA_COPROC_RUNNING;
+    } else if (strcmp(st, "rolled_back") == 0) {
+        res = OTA_COPROC_ROLLED_BACK;
+    } else if (strcmp(st, "failed") == 0) {
+        res = OTA_COPROC_FAILED;
+    } else {
+        /* "idle" and !busy: allow startup grace while esp_flasher enters OP_BOOT_WAIT/scan */
+        if (!s_coproc.seen_active && (uint32_t)(now - s_coproc.op_start_ms) < 5000u) {
+            res = OTA_COPROC_RUNNING;
+        } else {
+            res = OTA_COPROC_IDLE;
+        }
+    }
+
+    s_coproc.last_status = res;
+    if (pct_out) *pct_out = s_coproc.last_pct;
+    if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", s_coproc.last_err);
+    return res;
+}
+
+static int p_coproc_confirm(void *ctx, ota_coproc_target_t target) {
+    (void)ctx;
+    if (target != OTA_COPROC_ESP32C6) return -1;
+    char reply[160];
+    int rc = pex_bus_call("esp_flasher.confirm", "{}", reply, sizeof reply);
+    return (rc >= 0) ? 0 : -1;
+}
+
+static int p_coproc_rollback_start(void *ctx, ota_coproc_target_t target) {
+    (void)ctx;
+    if (target != OTA_COPROC_ESP32C6) return -1;
+    if (!pex_gw_ensure()) return -1;
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    memset(&s_coproc, 0, sizeof s_coproc);
+    s_coproc.op_start_ms = now;
+    s_coproc.in_rollback = true;
+    s_coproc.last_status = OTA_COPROC_RUNNING;
+
+    int lrc = pex_gw_launch_one("esp_flasher", NULL,
+                                "{\"auto_check\":false,\"auto_stop\":false,\"boot_delay_ms\":0}");
+    if (lrc < 0 || lrc == 2) return -1;
+
+    char reply[160];
+    int brc = pex_bus_call("esp_flasher.rollback", "{}", reply, sizeof reply);
+    if (brc < 0) {
+        /* If esp_flasher's own boot recovery already started/finished rollback, succeed. */
+        char st_reply[320];
+        if (pex_bus_call("esp_flasher.status", "{}", st_reply, sizeof st_reply) >= 0) {
+            char st[24] = "";
+            if (api_json_str(st_reply, "state", st, sizeof st) &&
+                (strcmp(st, "rolling_back") == 0 || strcmp(st, "rolled_back") == 0)) {
+                s_coproc.seen_active = true;
+                return 0;
+            }
+        }
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 /* ---- Module state --------------------------------------------------------- */
 
 static ota_pkg_t  *s_pkg;
@@ -608,6 +772,12 @@ static void fill_tbyb_io(ota_tbyb_io_t *io) {
 #endif
     io->launch_coproc_flasher  = p_launch_coproc;
     io->discard_pending_coproc = p_discard_coproc;
+#if CONFIG_RADIO_ESP_C6 && CONFIG_PEX
+    io->coproc_flash_start     = p_coproc_flash_start;
+    io->coproc_poll            = p_coproc_poll;
+    io->coproc_confirm         = p_coproc_confirm;
+    io->coproc_rollback_start  = p_coproc_rollback_start;
+#endif
     io->emit_event       = p_emit_event;
 }
 

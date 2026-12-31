@@ -17,8 +17,10 @@
 #define CONFIG_OTA_TBYB_REVERT_S 180
 #endif
 
-#define TBYB_STATE_JSON_CAP  3072u
-#define TBYB_COOP_CHUNK      2048u
+#define TBYB_STATE_JSON_CAP             3072u
+#define TBYB_COOP_CHUNK                 2048u
+#define TBYB_COPROC_FLASH_TIMEOUT_MS    120000u
+#define TBYB_COPROC_ROLLBACK_TIMEOUT_MS  90000u
 
 enum {
     SUB_INIT = 0,
@@ -196,7 +198,8 @@ int ota_tbyb_state_serialize(const ota_tbyb_state_t *st, char *dst, size_t cap) 
         "{\"schema\":\"btgw.ota.state.v1\",\"pkg_id\":\"%s\",\"version\":\"%s\","
         "\"mode\":\"%s\",\"tar_path\":\"%s\",\"manifest_sha256\":\"%s\","
         "\"phase\":\"%s\",\"next_step\":%u,\"armed_slot\":%d,\"prev_slot\":%d,"
-        "\"has_fw_flash\":%s,\"cfg_backed_up\":[",
+        "\"has_fw_flash\":%s,\"coproc_flashed\":%s,\"coproc_rollback_needed\":%s,"
+        "\"coproc_target\":\"%s\",\"cfg_backed_up\":[",
         st->pkg_id,
         st->version,
         st->mode == OTA_PKG_MODE_SD ? "sd" : "stream",
@@ -206,7 +209,10 @@ int ota_tbyb_state_serialize(const ota_tbyb_state_t *st, char *dst, size_t cap) 
         (unsigned)st->next_step,
         (int)st->armed_slot,
         (int)st->prev_slot,
-        st->has_fw_flash ? "true" : "false");
+        st->has_fw_flash ? "true" : "false",
+        st->coproc_flashed ? "true" : "false",
+        st->coproc_rollback_needed ? "true" : "false",
+        ota_coproc_target_name((ota_coproc_target_t)st->coproc_target));
     if (pos < 0 || (size_t)pos >= cap) return OTA_TBYB_ERR_IO;
 
     for (uint8_t i = 0; i < st->cfg_backed_up_count; i++) {
@@ -276,7 +282,7 @@ int ota_tbyb_state_deserialize(const char *json, size_t len, ota_tbyb_state_t *o
                     out->has_manifest_sha256 = true;
                 }
             } else if (strcmp(key, "phase") == 0) {
-                char pv[24];
+                char pv[32];
                 if (!sjp_str(&j, pv, sizeof pv)) return OTA_TBYB_ERR_STATE;
                 out->phase = ota_phase_from_name(pv);
             } else if (strcmp(key, "next_step") == 0) {
@@ -293,6 +299,14 @@ int ota_tbyb_state_deserialize(const char *json, size_t len, ota_tbyb_state_t *o
                 out->prev_slot = (int8_t)v;
             } else if (strcmp(key, "has_fw_flash") == 0) {
                 if (!sjp_bool(&j, &out->has_fw_flash)) return OTA_TBYB_ERR_STATE;
+            } else if (strcmp(key, "coproc_flashed") == 0) {
+                if (!sjp_bool(&j, &out->coproc_flashed)) return OTA_TBYB_ERR_STATE;
+            } else if (strcmp(key, "coproc_rollback_needed") == 0) {
+                if (!sjp_bool(&j, &out->coproc_rollback_needed)) return OTA_TBYB_ERR_STATE;
+            } else if (strcmp(key, "coproc_target") == 0) {
+                char tv[24];
+                if (!sjp_str(&j, tv, sizeof tv)) return OTA_TBYB_ERR_STATE;
+                out->coproc_target = (uint8_t)ota_coproc_target_from_name(tv);
             } else if (strcmp(key, "cfg_backed_up") == 0) {
                 if (!parse_str_array(&j, out->cfg_backed_up, &out->cfg_backed_up_count,
                                      OTA_PKG_MAX_CFGS)) return OTA_TBYB_ERR_STATE;
@@ -422,6 +436,8 @@ static void cleanup_stage_and_pending(const ota_tbyb_io_t *io, bool discard_copr
         if (discard_coproc) {
             (void)io->fs_remove(io->ctx, "fw/c6/pending.bin.z");
             (void)io->fs_remove(io->ctx, "fw/c6/pending.bin");
+            (void)io->fs_remove(io->ctx, "fw/cyw43/pending.bin.z");
+            (void)io->fs_remove(io->ctx, "fw/cyw43/pending.bin");
         }
     }
     if (io->fs_remove_tree) {
@@ -505,8 +521,19 @@ int ota_tbyb_boot_recover(const ota_tbyb_io_t *io) {
                      st.phase == OTA_PHASE_TRIAL_BOOT ||
                      st.phase == OTA_PHASE_PROBING_TBYB ||
                      st.phase == OTA_PHASE_AWAITING_CONFIRM ||
-                     st.phase == OTA_PHASE_REVERTING);
+                     st.phase == OTA_PHASE_REVERTING ||
+                     st.phase == OTA_PHASE_ROLLING_BACK_COPROC ||
+                     (st.phase == OTA_PHASE_FLASHING_COPROC &&
+                      (st.coproc_rollback_needed || st.has_fw_flash ||
+                       st.cfg_backed_up_count > 0 || st.cfg_created_count > 0)));
     if (!in_trial) {
+        return 0;
+    }
+
+    /* Already recovered on the previous slot and awaiting coproc rollback in
+     * ota_tbyb_init()/poll() — make boot_recover() cleanly idempotent. */
+    if (st.phase == OTA_PHASE_ROLLING_BACK_COPROC && !st.has_fw_flash &&
+        st.cfg_backed_up_count == 0 && st.cfg_created_count == 0) {
         return 0;
     }
 
@@ -523,8 +550,25 @@ int ota_tbyb_boot_recover(const ota_tbyb_io_t *io) {
     restore_configs(io, &st);
     cleanup_stage_and_pending(io, true);
 
+    bool needs_coproc_rb = st.coproc_flashed || st.coproc_rollback_needed ||
+                           st.phase == OTA_PHASE_FLASHING_COPROC ||
+                           st.phase == OTA_PHASE_ROLLING_BACK_COPROC;
+    if (!st.error[0] || st.phase != OTA_PHASE_ROLLING_BACK_COPROC) {
+        snprintf(st.error, sizeof st.error, "crash_or_watchdog");
+    }
+
+    if (needs_coproc_rb) {
+        /* Preserve rolling_back_coproc so the recovered previous RP2350 slot
+         * invokes esp_flasher.rollback during ota_tbyb_poll() without rebooting
+         * the RP2350 again. */
+        st.phase = OTA_PHASE_ROLLING_BACK_COPROC;
+        st.coproc_rollback_needed = true;
+        st.has_fw_flash = false;
+        (void)ota_tbyb_state_save(io, &st);
+        return 1;
+    }
+
     st.phase = OTA_PHASE_REVERTED;
-    snprintf(st.error, sizeof st.error, "crash_or_watchdog");
     (void)ota_tbyb_state_save(io, &st);
     emit_done_ev(io, &st, false, 0, 0);
     return 1;
@@ -704,6 +748,44 @@ static void emit_step_progress(ota_tbyb_t *t, const ota_pkg_step_t *st,
     t->io.emit_event(t->io.ctx, "ota.progress", buf);
 }
 
+static void emit_coproc_progress(ota_tbyb_t *t, int8_t step_idx, const char *step_id,
+                                 const char *step_op, uint8_t pct) {
+    if (!t->io.emit_event) return;
+    if (pct > 100u) pct = 100u;
+    char buf[320];
+    snprintf(buf, sizeof buf,
+             "{\"ev\":\"ota.progress\",\"pkg_id\":\"%s\",\"mode\":\"%s\",\"phase\":\"%s\","
+             "\"step\":%d,\"step_count\":%u,\"step_id\":\"%s\",\"step_op\":\"%s\","
+             "\"bytes_done\":%u,\"bytes_total\":100,\"pct\":%u}",
+             t->state.pkg_id,
+             t->state.mode == OTA_PKG_MODE_SD ? "sd" : "stream",
+             ota_phase_name(t->state.phase),
+             (int)(step_idx >= 0 ? step_idx : 0),
+             (unsigned)t->manifest.step_count,
+             step_id ? step_id : "",
+             step_op ? step_op : "",
+             (unsigned)pct,
+             (unsigned)pct);
+    t->io.emit_event(t->io.ctx, "ota.progress", buf);
+}
+
+static int8_t find_pre_confirm_coproc_step(const ota_pkg_manifest_t *m) {
+    if (!m) return -1;
+    for (uint8_t i = 0; i < m->step_count; i++) {
+        if (m->steps[i].op == OTA_OP_COPROC_FLASH &&
+            m->steps[i].phase == OTA_STEP_PHASE_PRE_CONFIRM) {
+            return (int8_t)i;
+        }
+    }
+    return -1;
+}
+
+static void coproc_update_dst_path(const ota_pkg_step_t *st, char *dst, size_t cap) {
+    const char *dir = (st->coproc_target == OTA_COPROC_CYW43439) ? "fw/cyw43" : "fw/c6";
+    snprintf(dst, cap, "%s/%s", dir,
+             st->encoding == OTA_ENC_ZLIB ? "update.bin.z" : "update.bin");
+}
+
 static void close_step_handles(ota_tbyb_t *t, bool abort_write) {
     if (t->src_handle) {
         (void)t->io.fs_close(t->io.ctx, t->src_handle, false);
@@ -725,7 +807,7 @@ static void close_step_handles(ota_tbyb_t *t, bool abort_write) {
     t->delta_in_len = 0;
 }
 
-static void do_revert(ota_tbyb_t *t, uint32_t now_ms, const char *reason, bool request_reboot) {
+static void finish_revert(ota_tbyb_t *t, uint32_t now_ms, const char *reason, bool request_reboot) {
     close_step_handles(t, true);
     t->state.phase = OTA_PHASE_REVERTING;
     emit_state(t, now_ms);
@@ -737,6 +819,8 @@ static void do_revert(ota_tbyb_t *t, uint32_t now_ms, const char *reason, bool r
     }
     cleanup_stage_and_pending(&t->io, true);
 
+    t->state.coproc_flashed = false;
+    t->state.coproc_rollback_needed = false;
     t->state.phase = OTA_PHASE_REVERTED;
     snprintf(t->state.error, sizeof t->state.error, "%s", reason ? reason : "reverted");
     (void)ota_tbyb_state_save(&t->io, &t->state);
@@ -747,6 +831,37 @@ static void do_revert(ota_tbyb_t *t, uint32_t now_ms, const char *reason, bool r
     if (request_reboot && t->state.has_fw_flash && t->io.reboot) {
         t->io.reboot(t->io.ctx, false);
     }
+}
+
+static void do_revert(ota_tbyb_t *t, uint32_t now_ms, const char *reason, bool request_reboot) {
+    /* Case 2: If RF co-processor was flashed pre-confirm and is holding in
+     * "testing", roll back the co-processor FIRST before restoring configs and
+     * rebooting the host slot. */
+    if (t->state.coproc_flashed && t->io.coproc_rollback_start) {
+        close_step_handles(t, true);
+        t->state.phase = OTA_PHASE_ROLLING_BACK_COPROC;
+        t->state.coproc_rollback_needed = true;
+        snprintf(t->abort_reason, sizeof t->abort_reason, "%s", reason ? reason : "reverted");
+        snprintf(t->state.error, sizeof t->state.error, "%s", t->abort_reason);
+        t->coproc_rb_started = false;
+        t->coproc_rb_reboot_after = request_reboot;
+        t->coproc_start_ms = now_ms;
+        t->coproc_last_pct = 255u;
+        (void)ota_tbyb_state_save(&t->io, &t->state);
+        emit_state(t, now_ms);
+        if (t->io.coproc_rollback_start(t->io.ctx,
+                                        (ota_coproc_target_t)t->state.coproc_target) != 0) {
+            finish_revert(t, now_ms, t->abort_reason, request_reboot);
+            return;
+        }
+        t->coproc_rb_started = true;
+        emit_coproc_progress(t, t->coproc_step_idx,
+                             (t->coproc_step_idx >= 0 && t->manifest_loaded)
+                                 ? t->manifest.steps[t->coproc_step_idx].id : "coproc",
+                             "coproc_rollback", 0u);
+        return;
+    }
+    finish_revert(t, now_ms, reason, request_reboot);
 }
 
 static void fail_post_confirm(ota_tbyb_t *t, uint32_t now_ms, const char *reason) {
@@ -1343,6 +1458,7 @@ static void poll_post_confirm_step(ota_tbyb_t *t, uint32_t now_ms) {
     }
 
     case OTA_OP_COPROC_FLASH: {
+        ota_coproc_target_t ctgt = (ota_coproc_target_t)st->coproc_target;
         if (t->io.coproc_promote) {
             char sp[OTA_PKG_PATH_MAX];
             bool is_sd = (t->state.mode == OTA_PKG_MODE_SD);
@@ -1353,7 +1469,7 @@ static void poll_post_confirm_step(ota_tbyb_t *t, uint32_t now_ms) {
             }
             bool done = false;
             uint32_t bytes_done = 0;
-            int rc = t->io.coproc_promote(t->io.ctx, src_path, is_sd,
+            int rc = t->io.coproc_promote(t->io.ctx, ctgt, src_path, is_sd,
                                           st->tar_data_off, st->size, st->encoding,
                                           &done, &bytes_done);
             if (rc < 0) {
@@ -1362,7 +1478,9 @@ static void poll_post_confirm_step(ota_tbyb_t *t, uint32_t now_ms) {
             }
             emit_step_progress(t, st, done ? st->size : bytes_done, st->size);
             if (done) {
-                if (t->io.launch_coproc_flasher) {
+                if (t->io.coproc_flash_start) {
+                    (void)t->io.coproc_flash_start(t->io.ctx, ctgt, false);
+                } else if (t->io.launch_coproc_flasher) {
                     t->io.launch_coproc_flasher(t->io.ctx);
                 }
                 t->steps_done++;
@@ -1370,9 +1488,8 @@ static void poll_post_confirm_step(ota_tbyb_t *t, uint32_t now_ms) {
                 advance_to_next_post_step(t, now_ms);
             }
         } else {
-            const char *dst = (st->encoding == OTA_ENC_ZLIB)
-                                  ? "fw/c6/update.bin.z"
-                                  : "fw/c6/update.bin";
+            char dst[48];
+            coproc_update_dst_path(st, dst, sizeof dst);
             poll_file_or_coproc_put(t, st, dst, true, now_ms);
         }
         break;
@@ -1383,6 +1500,268 @@ static void poll_post_confirm_step(ota_tbyb_t *t, uint32_t now_ms) {
         advance_to_next_post_step(t, now_ms);
         break;
     }
+}
+
+/* ---------- Pre-confirm RF co-processor flash & rollback runners ---------- */
+
+static void start_pre_confirm_flasher(ota_tbyb_t *t, const ota_pkg_step_t *st, uint32_t now_ms) {
+    ota_coproc_target_t ctgt = (ota_coproc_target_t)st->coproc_target;
+    if (t->io.coproc_flash_start) {
+        if (t->io.coproc_flash_start(t->io.ctx, ctgt, true) != 0) {
+            t->state.coproc_rollback_needed = false;
+            do_revert(t, now_ms, "coproc_flash_failed", true);
+            return;
+        }
+    } else if (t->io.launch_coproc_flasher) {
+        t->io.launch_coproc_flasher(t->io.ctx);
+    } else {
+        t->state.coproc_rollback_needed = false;
+        do_revert(t, now_ms, "coproc_flash_failed", true);
+        return;
+    }
+    t->coproc_flash_started = true;
+    t->coproc_start_ms = now_ms;
+    t->coproc_last_pct = 0u;
+    emit_coproc_progress(t, t->coproc_step_idx, st->id, "coproc_flash", 0u);
+}
+
+static void poll_pre_confirm_coproc(ota_tbyb_t *t, uint32_t now_ms) {
+    const ota_pkg_step_t *st = &t->manifest.steps[t->coproc_step_idx];
+    ota_coproc_target_t ctgt = (ota_coproc_target_t)st->coproc_target;
+
+    if (t->abort_requested) {
+        t->state.coproc_rollback_needed = false;
+        do_revert(t, now_ms, t->abort_reason[0] ? t->abort_reason : "aborted", true);
+        return;
+    }
+
+    if ((uint32_t)(now_ms - t->coproc_start_ms) >= TBYB_COPROC_FLASH_TIMEOUT_MS) {
+        t->state.coproc_rollback_needed = false;
+        do_revert(t, now_ms, "coproc_flash_failed", true);
+        return;
+    }
+
+    /* Phase 1: Stage/promote coproc binary before starting the flasher */
+    if (!t->coproc_flash_started) {
+        if (t->io.coproc_promote) {
+            char sp[OTA_PKG_PATH_MAX];
+            bool is_sd = (t->state.mode == OTA_PKG_MODE_SD);
+            const char *src_path = t->state.tar_path;
+            if (!is_sd) {
+                if (!ota_pkg_step_staged_path((uint8_t)t->coproc_step_idx, st, sp, sizeof sp)) {
+                    t->state.coproc_rollback_needed = false;
+                    do_revert(t, now_ms, "coproc_flash_failed", true);
+                    return;
+                }
+                src_path = sp;
+            }
+            bool done = false;
+            uint32_t bytes_done = 0;
+            int rc = t->io.coproc_promote(t->io.ctx, ctgt, src_path, is_sd,
+                                          st->tar_data_off, st->size, st->encoding,
+                                          &done, &bytes_done);
+            if (rc < 0) {
+                t->state.coproc_rollback_needed = false;
+                do_revert(t, now_ms, "coproc_flash_failed", true);
+                return;
+            }
+            emit_step_progress(t, st, done ? st->size : bytes_done, st->size);
+            if (!done) return;
+            start_pre_confirm_flasher(t, st, now_ms);
+            return;
+        }
+
+        char dst_path[48];
+        coproc_update_dst_path(st, dst_path, sizeof dst_path);
+
+        if (t->state.mode == OTA_PKG_MODE_STREAM) {
+            char sp[OTA_PKG_PATH_MAX];
+            if (!ota_pkg_step_staged_path((uint8_t)t->coproc_step_idx, st, sp, sizeof sp)) {
+                t->state.coproc_rollback_needed = false;
+                do_revert(t, now_ms, "coproc_flash_failed", true);
+                return;
+            }
+            ensure_parents_io(&t->io, dst_path);
+            if (!t->io.fs_replace || t->io.fs_replace(t->io.ctx, sp, dst_path) < 0) {
+                t->state.coproc_rollback_needed = false;
+                do_revert(t, now_ms, "coproc_flash_failed", true);
+                return;
+            }
+            start_pre_confirm_flasher(t, st, now_ms);
+            return;
+        }
+
+        /* Mode A: cooperatively stream <= TBYB_COOP_CHUNK per tick from SD tar */
+        if (t->step_substate == SUB_INIT) {
+            if (!t->io.sd_read_at) {
+                t->state.coproc_rollback_needed = false;
+                do_revert(t, now_ms, "coproc_flash_failed", true);
+                return;
+            }
+            int tn = snprintf(t->dst_tmp_path, sizeof t->dst_tmp_path, "%s.tmp", dst_path);
+            if (tn <= 0 || (size_t)tn >= sizeof t->dst_tmp_path) {
+                t->state.coproc_rollback_needed = false;
+                do_revert(t, now_ms, "coproc_flash_failed", true);
+                return;
+            }
+            ensure_parents_io(&t->io, dst_path);
+            t->dst_handle = t->io.fs_open_write(t->io.ctx, t->dst_tmp_path);
+            if (!t->dst_handle) {
+                t->state.coproc_rollback_needed = false;
+                do_revert(t, now_ms, "coproc_flash_failed", true);
+                return;
+            }
+            sha256_init(&t->step_sha);
+            t->step_off = 0;
+            t->step_substate = SUB_SD_COPY_STREAM;
+            return;
+        }
+
+        if (t->step_substate == SUB_SD_COPY_STREAM) {
+            uint32_t budget = TBYB_COOP_CHUNK;
+            uint8_t buf[512];
+            while (t->step_off < st->size && budget > 0) {
+                uint32_t rem = st->size - t->step_off;
+                size_t want = rem < sizeof(buf) ? rem : sizeof(buf);
+                if (want > budget) want = budget;
+                int r = t->io.sd_read_at(t->io.ctx, t->state.tar_path,
+                                         st->tar_data_off + t->step_off, buf, want);
+                if (r <= 0) {
+                    t->state.coproc_rollback_needed = false;
+                    do_revert(t, now_ms, "coproc_flash_failed", true);
+                    return;
+                }
+                sha256_update(&t->step_sha, buf, (size_t)r);
+                if (t->io.fs_write(t->io.ctx, t->dst_handle, buf, (size_t)r) < 0) {
+                    t->state.coproc_rollback_needed = false;
+                    do_revert(t, now_ms, "coproc_flash_failed", true);
+                    return;
+                }
+                t->step_off += (uint32_t)r;
+                budget -= (uint32_t)r;
+            }
+            emit_step_progress(t, st, t->step_off, st->size);
+            if (t->step_off >= st->size) {
+                t->step_substate = SUB_SD_COPY_FINISH;
+            }
+            return;
+        }
+
+        /* SUB_SD_COPY_FINISH */
+        uint8_t digest[32];
+        sha256_final(&t->step_sha, digest);
+        if (st->has_sha256 && memcmp(digest, st->sha256, 32) != 0) {
+            t->state.coproc_rollback_needed = false;
+            do_revert(t, now_ms, "coproc_flash_failed", true);
+            return;
+        }
+        if (t->io.fs_close(t->io.ctx, t->dst_handle, false) < 0) {
+            t->dst_handle = NULL;
+            t->state.coproc_rollback_needed = false;
+            do_revert(t, now_ms, "coproc_flash_failed", true);
+            return;
+        }
+        t->dst_handle = NULL;
+        if (t->io.fs_replace(t->io.ctx, t->dst_tmp_path, dst_path) < 0) {
+            t->state.coproc_rollback_needed = false;
+            do_revert(t, now_ms, "coproc_flash_failed", true);
+            return;
+        }
+        t->dst_tmp_path[0] = '\0';
+        t->step_substate = SUB_INIT;
+        start_pre_confirm_flasher(t, st, now_ms);
+        return;
+    }
+
+    /* Phase 2: Poll RF co-processor flasher cooperatively */
+    ota_coproc_status_t cst = OTA_COPROC_IDLE;
+    uint8_t pct = 100u;
+    char err[64] = "";
+    if (t->io.coproc_poll) {
+        cst = t->io.coproc_poll(t->io.ctx, ctgt, &pct, err, sizeof err);
+    }
+
+    if (cst == OTA_COPROC_RUNNING) {
+        if (pct != t->coproc_last_pct) {
+            t->coproc_last_pct = pct;
+            emit_coproc_progress(t, t->coproc_step_idx, st->id, "coproc_flash", pct);
+        }
+        return;
+    }
+
+    if (cst == OTA_COPROC_VERIFIED || cst == OTA_COPROC_IDLE) {
+        emit_coproc_progress(t, t->coproc_step_idx, st->id, "coproc_flash", 100u);
+        t->state.coproc_flashed = true;
+        t->steps_done++;
+        /* Reset TBYB start clock so C6 flash time does NOT eat into the TBYB
+         * network/BLE probing window! */
+        t->start_ms = now_ms;
+        if (!t->state.has_fw_flash && !t->manifest.tbyb.present) {
+            t->state.phase = OTA_PHASE_CONFIRMING;
+        } else {
+            t->state.phase = (t->manifest.tbyb.mode == OTA_TBYB_MANUAL)
+                                 ? OTA_PHASE_AWAITING_CONFIRM
+                                 : OTA_PHASE_PROBING_TBYB;
+        }
+        (void)ota_tbyb_state_save(&t->io, &t->state);
+        emit_state(t, now_ms);
+        return;
+    }
+
+    /* Case 1: OTA_COPROC_ROLLED_BACK or OTA_COPROC_FAILED — C6 already reverted
+     * (or failed before flashing). Restore configs and reboot RP2350! */
+    t->state.coproc_rollback_needed = false;
+    do_revert(t, now_ms, err[0] ? err : "coproc_flash_failed", true);
+}
+
+static void poll_rolling_back_coproc(ota_tbyb_t *t, uint32_t now_ms) {
+    ota_coproc_target_t ctgt = (ota_coproc_target_t)t->state.coproc_target;
+    const char *reason = t->abort_reason[0]
+                             ? t->abort_reason
+                             : (t->state.error[0] ? t->state.error : "reverted");
+    const char *step_id = (t->coproc_step_idx >= 0 && t->manifest_loaded)
+                              ? t->manifest.steps[t->coproc_step_idx].id
+                              : "coproc";
+
+    if (!t->coproc_rb_started) {
+        if (!t->io.coproc_rollback_start) {
+            finish_revert(t, now_ms, reason, t->coproc_rb_reboot_after);
+            return;
+        }
+        if (t->io.coproc_rollback_start(t->io.ctx, ctgt) != 0) {
+            finish_revert(t, now_ms, reason, t->coproc_rb_reboot_after);
+            return;
+        }
+        t->coproc_rb_started = true;
+        t->coproc_start_ms = now_ms;
+        t->coproc_last_pct = 0u;
+        emit_coproc_progress(t, t->coproc_step_idx, step_id, "coproc_rollback", 0u);
+        return;
+    }
+
+    if ((uint32_t)(now_ms - t->coproc_start_ms) >= TBYB_COPROC_ROLLBACK_TIMEOUT_MS) {
+        finish_revert(t, now_ms, reason, t->coproc_rb_reboot_after);
+        return;
+    }
+
+    if (!t->io.coproc_poll) {
+        finish_revert(t, now_ms, reason, t->coproc_rb_reboot_after);
+        return;
+    }
+
+    uint8_t pct = 0u;
+    char err[64] = "";
+    ota_coproc_status_t cst = t->io.coproc_poll(t->io.ctx, ctgt, &pct, err, sizeof err);
+    if (cst == OTA_COPROC_RUNNING) {
+        if (pct != t->coproc_last_pct) {
+            t->coproc_last_pct = pct;
+            emit_coproc_progress(t, t->coproc_step_idx, step_id, "coproc_rollback", pct);
+        }
+        return;
+    }
+
+    emit_coproc_progress(t, t->coproc_step_idx, step_id, "coproc_rollback", 100u);
+    finish_revert(t, now_ms, reason, t->coproc_rb_reboot_after);
 }
 
 /* ---------- Gate evaluation ---------- */
@@ -1431,6 +1810,7 @@ int ota_tbyb_init(ota_tbyb_t *t, const ota_tbyb_io_t *io, uint32_t now_ms) {
     memset(t, 0, sizeof *t);
     t->io = *io;
     t->start_ms = now_ms;
+    t->coproc_step_idx = -1;
 
     if (ota_tbyb_state_load(io, &t->state) != OTA_TBYB_OK) {
         t->state.phase = OTA_PHASE_IDLE;
@@ -1444,13 +1824,34 @@ int ota_tbyb_init(ota_tbyb_t *t, const ota_tbyb_io_t *io, uint32_t now_ms) {
         return OTA_TBYB_OK;
     }
 
+    /* Case 3 recovery: previous RP2350 slot booted after hard crash with
+     * phase == ROLLING_BACK_COPROC (ota/manifest.json already cleaned by
+     * boot_recover). Do not fail on missing manifest — complete C6 rollback! */
+    if (t->state.phase == OTA_PHASE_ROLLING_BACK_COPROC) {
+        (void)load_manifest(t);
+        t->coproc_step_idx = t->manifest_loaded
+                                 ? find_pre_confirm_coproc_step(&t->manifest)
+                                 : -1;
+        t->coproc_rb_started = false;
+        t->coproc_rb_reboot_after = t->state.has_fw_flash;
+        t->coproc_start_ms = now_ms;
+        t->coproc_last_pct = 255u;
+        if (t->state.error[0]) {
+            snprintf(t->abort_reason, sizeof t->abort_reason, "%.47s", t->state.error);
+        }
+        t->active = true;
+        return OTA_TBYB_OK;
+    }
+
     int rc = load_manifest(t);
     if (rc != OTA_TBYB_OK) {
         /* Manifest missing/corrupt during trial boot -> safe revert! */
         if (t->state.phase == OTA_PHASE_ARMED ||
             t->state.phase == OTA_PHASE_TRIAL_BOOT ||
             t->state.phase == OTA_PHASE_PROBING_TBYB ||
-            t->state.phase == OTA_PHASE_AWAITING_CONFIRM) {
+            t->state.phase == OTA_PHASE_AWAITING_CONFIRM ||
+            (t->state.phase == OTA_PHASE_FLASHING_COPROC &&
+             (t->state.coproc_rollback_needed || t->state.has_fw_flash))) {
             do_revert(t, now_ms, "manifest_corrupt", true);
         } else {
             fail_post_confirm(t, now_ms, "manifest_corrupt");
@@ -1467,10 +1868,18 @@ int ota_tbyb_init(ota_tbyb_t *t, const ota_tbyb_io_t *io, uint32_t now_ms) {
     }
     t->timeout_ms = t_s * 1000u;
 
+    t->coproc_step_idx = find_pre_confirm_coproc_step(&t->manifest);
+    if (t->coproc_step_idx >= 0) {
+        t->state.coproc_target = t->manifest.steps[t->coproc_step_idx].coproc_target;
+    }
+
     /* Count pre-reboot / flash steps already done for final steps_done metric */
     t->steps_done = 0;
     for (uint8_t i = 0; i < t->manifest.step_count; i++) {
-        if (t->manifest.steps[i].phase != OTA_STEP_PHASE_POST_CONFIRM) {
+        ota_step_phase_t sp = t->manifest.steps[i].phase;
+        if (sp == OTA_STEP_PHASE_PRE_REBOOT ||
+            sp == OTA_STEP_PHASE_FLASH_SLOT ||
+            (sp == OTA_STEP_PHASE_PRE_CONFIRM && t->state.coproc_flashed)) {
             t->steps_done++;
         }
     }
@@ -1482,6 +1891,8 @@ int ota_tbyb_init(ota_tbyb_t *t, const ota_tbyb_io_t *io, uint32_t now_ms) {
                 do_revert(t, now_ms, "crash_or_watchdog", false);
                 return OTA_TBYB_OK;
             }
+            t->state.phase = OTA_PHASE_TRIAL_BOOT;
+        } else if (t->coproc_step_idx >= 0 && !t->state.coproc_flashed) {
             t->state.phase = OTA_PHASE_TRIAL_BOOT;
         } else if (t->manifest.tbyb.present) {
             t->state.phase = (t->manifest.tbyb.mode == OTA_TBYB_MANUAL)
@@ -1535,9 +1946,15 @@ int ota_tbyb_confirm(ota_tbyb_t *t, const char *channel) {
 
 int ota_tbyb_abort(ota_tbyb_t *t, const char *reason, uint32_t now_ms) {
     if (!t || !t->active) return OTA_TBYB_ERR_NOT_ACTIVE;
+    if (t->state.phase == OTA_PHASE_ROLLING_BACK_COPROC) {
+        return OTA_TBYB_OK;
+    }
+    bool is_pre_confirm_coproc = (t->state.phase == OTA_PHASE_FLASHING_COPROC &&
+                                  t->coproc_step_idx >= 0 && !t->state.coproc_flashed);
     if (t->state.phase == OTA_PHASE_TRIAL_BOOT ||
         t->state.phase == OTA_PHASE_PROBING_TBYB ||
-        t->state.phase == OTA_PHASE_AWAITING_CONFIRM) {
+        t->state.phase == OTA_PHASE_AWAITING_CONFIRM ||
+        is_pre_confirm_coproc) {
         do_revert(t, now_ms, reason ? reason : "aborted", true);
         return OTA_TBYB_OK;
     }
@@ -1548,12 +1965,40 @@ int ota_tbyb_abort(ota_tbyb_t *t, const char *reason, uint32_t now_ms) {
 void ota_tbyb_poll(ota_tbyb_t *t, uint32_t now_ms) {
     if (!t || !t->active) return;
 
+    if (t->state.phase == OTA_PHASE_ROLLING_BACK_COPROC) {
+        poll_rolling_back_coproc(t, now_ms);
+        return;
+    }
+
     if (t->state.phase == OTA_PHASE_TRIAL_BOOT) {
-        t->state.phase = (t->manifest.tbyb.mode == OTA_TBYB_MANUAL)
-                             ? OTA_PHASE_AWAITING_CONFIRM
-                             : OTA_PHASE_PROBING_TBYB;
+        if (t->coproc_step_idx >= 0 && !t->state.coproc_flashed) {
+            const ota_pkg_step_t *cst = &t->manifest.steps[t->coproc_step_idx];
+            t->state.phase = OTA_PHASE_FLASHING_COPROC;
+            t->state.coproc_target = cst->coproc_target;
+            t->state.coproc_rollback_needed = true;
+            t->coproc_flash_started = false;
+            t->coproc_start_ms = now_ms;
+            t->coproc_last_pct = 255u;
+            close_step_handles(t, false);
+            (void)ota_tbyb_state_save(&t->io, &t->state);
+            emit_state(t, now_ms);
+            return;
+        }
+        if (!t->state.has_fw_flash && !t->manifest.tbyb.present) {
+            t->state.phase = OTA_PHASE_CONFIRMING;
+        } else {
+            t->state.phase = (t->manifest.tbyb.mode == OTA_TBYB_MANUAL)
+                                 ? OTA_PHASE_AWAITING_CONFIRM
+                                 : OTA_PHASE_PROBING_TBYB;
+        }
         (void)ota_tbyb_state_save(&t->io, &t->state);
         emit_state(t, now_ms);
+        return;
+    }
+
+    if (t->state.phase == OTA_PHASE_FLASHING_COPROC &&
+        t->coproc_step_idx >= 0 && !t->state.coproc_flashed) {
+        poll_pre_confirm_coproc(t, now_ms);
         return;
     }
 
@@ -1642,7 +2087,13 @@ void ota_tbyb_poll(ota_tbyb_t *t, uint32_t now_ms) {
                 do_revert(t, now_ms, "buy_failed", true);
                 return;
             }
+            t->state.has_fw_flash = false;
         }
+        if (t->state.coproc_flashed && t->io.coproc_confirm) {
+            (void)t->io.coproc_confirm(t->io.ctx,
+                                       (ota_coproc_target_t)t->state.coproc_target);
+        }
+        t->state.coproc_rollback_needed = false;
         delete_backups(&t->io, &t->state);
         t->state.next_step = 0;
         advance_to_next_post_step(t, now_ms);

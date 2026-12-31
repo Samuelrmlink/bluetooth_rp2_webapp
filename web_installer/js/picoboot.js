@@ -314,11 +314,36 @@ export class PicobootFlasher {
     return rxData;
   }
 
-  async flashUf2(uf2Bytes, { reboot = true, writeChunkSize = 4096 } = {}) {
+  async flashUf2(uf2Bytes, { reboot = true, writeChunkSize = 4096, extraEraseRanges = [] } = {}) {
     if (!this.device) throw new Error('PICOBOOT device not connected');
 
     const parsed = parseUf2(uf2Bytes, { targetMcu: this.mcu });
     const plan = planFlashOps(parsed.segments);
+
+    if (Array.isArray(extraEraseRanges) && extraEraseRanges.length > 0) {
+      const merged = [...plan.erases];
+      for (const r of extraEraseRanges) {
+        if (!r || !(r.size > 0)) continue;
+        const s = Math.floor((r.addr >>> 0) / FLASH_SECTOR_SIZE) * FLASH_SECTOR_SIZE;
+        const e = Math.ceil(((r.addr >>> 0) + r.size) / FLASH_SECTOR_SIZE) * FLASH_SECTOR_SIZE;
+        merged.push({ addr: s >>> 0, size: (e - s) >>> 0 });
+      }
+      merged.sort((a, b) => a.addr - b.addr);
+      const coalesced = [];
+      for (const er of merged) {
+        if (coalesced.length > 0) {
+          const prev = coalesced[coalesced.length - 1];
+          if (er.addr <= prev.addr + prev.size) {
+            const end = Math.max(prev.addr + prev.size, er.addr + er.size);
+            prev.size = (end - prev.addr) >>> 0;
+            continue;
+          }
+        }
+        coalesced.push({ addr: er.addr, size: er.size });
+      }
+      plan.erases = coalesced;
+      plan.totalEraseBytes = coalesced.reduce((acc, e) => acc + e.size, 0);
+    }
 
     this._log(
       'info',

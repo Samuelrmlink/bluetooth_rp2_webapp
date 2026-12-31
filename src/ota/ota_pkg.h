@@ -81,6 +81,7 @@ typedef enum {
     OTA_PHASE_FLASHING_COPROC,
     OTA_PHASE_COMPLETE,
     OTA_PHASE_REVERTING,
+    OTA_PHASE_ROLLING_BACK_COPROC,
     OTA_PHASE_REVERTED,
     OTA_PHASE_ERROR,
 } ota_phase_t;
@@ -100,8 +101,14 @@ typedef enum {
 typedef enum {
     OTA_STEP_PHASE_PRE_REBOOT   = 0,
     OTA_STEP_PHASE_FLASH_SLOT   = 1,
-    OTA_STEP_PHASE_POST_CONFIRM = 2,
+    OTA_STEP_PHASE_PRE_CONFIRM  = 2,
+    OTA_STEP_PHASE_POST_CONFIRM = 3,
 } ota_step_phase_t;
+
+typedef enum {
+    OTA_COPROC_ESP32C6  = 0, /* Fruit Jam ESP32-C6 co-processor (default) */
+    OTA_COPROC_CYW43439 = 1, /* Pico 2 W / Pico W / Waveshare CYW43439 partition */
+} ota_coproc_target_t;
 
 typedef enum {
     OTA_ENC_RAW  = 0,
@@ -163,6 +170,7 @@ typedef struct {
     ota_step_phase_t phase;
     ota_step_op_t    op;
     ota_step_enc_t   encoding;
+    uint8_t          coproc_target; /* ota_coproc_target_t (for OTA_OP_COPROC_FLASH) */
     char             file[OTA_PKG_PATH_MAX];
     char             dst[OTA_PKG_PATH_MAX];
     char             base_path[OTA_PKG_PATH_MAX]; /* optional base path for btgd pex_install */
@@ -345,6 +353,7 @@ typedef struct {
     uint8_t            staged_file_count;
     bool               coproc_staged;
     bool               coproc_is_zlib;
+    uint8_t            coproc_staged_target; /* ota_coproc_target_t */
 } ota_pkg_t;
 
 /* Detect POSIX/GNU ustar archive magic ("ustar" at byte offset 257). */
@@ -386,6 +395,8 @@ bool ota_pkg_pex_base_path(const ota_pkg_manifest_t *m, const ota_pkg_step_t *st
 const char  *ota_phase_name(ota_phase_t p);
 ota_phase_t  ota_phase_from_name(const char *s);
 const char  *ota_step_op_name(ota_step_op_t op);
+const char  *ota_coproc_target_name(ota_coproc_target_t t);
+ota_coproc_target_t ota_coproc_target_from_name(const char *s);
 const char  *ota_tbyb_mode_name(ota_tbyb_mode_t m);
 const char  *ota_gate_type_name(ota_gate_type_t g);
 const char  *ota_gate_state_name(ota_gate_state_t s);

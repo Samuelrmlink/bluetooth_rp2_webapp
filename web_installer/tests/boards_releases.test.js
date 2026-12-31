@@ -12,6 +12,8 @@ const MOCK_RELEASE = {
     { name: 'btgw-pico2w-sd-v2.0.4370-provision.uf2', size: 1210000, browser_download_url: 'https://example/pico2w-sd.uf2' },
     { name: 'btgw-pico2w-sd-spp-v2.0.4370-provision.uf2', size: 1220000, browser_download_url: 'https://example/pico2w-sd-spp.uf2' },
     { name: 'btgw-fruit-jam-v2.0.4370-provision.uf2', size: 1300000, browser_download_url: 'https://example/fruit-jam.uf2' },
+    { name: 'btgw-fruit-jam-riscv-v2.0.4370-provision.uf2', size: 1280000, browser_download_url: 'https://example/fruit-jam-riscv.uf2' },
+    { name: 'btgw-pico2w-riscv-v2.0.4370-provision.uf2', size: 1180000, browser_download_url: 'https://example/pico2w-riscv.uf2' },
     { name: 'btgw-fruit-jam-esp32c6-rf-v2.0.4370-merged.bin', size: 900000, browser_download_url: 'https://example/fruit-jam-c6.bin' },
     { name: 'btgw-waveshare-rp2350b-plus-w-psram-v2.0.4370-provision.uf2', size: 1250000, browser_download_url: 'https://example/ws-psram.uf2' },
     { name: 'btgw-waveshare-rp2350b-plus-w-nopsram-v2.0.4370-provision.uf2', size: 1240000, browser_download_url: 'https://example/ws-nopsram.uf2' },
