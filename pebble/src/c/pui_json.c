@@ -1,4 +1,5 @@
 #include "pui_proto.h"
+#include "pui_graph.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -310,25 +311,31 @@ bool pui_json_get(const char *obj, size_t obj_len, const char *key, pui_jval_t *
   return false;
 }
 
-bool pui_json_get_str(const char *obj, size_t obj_len, const char *key, char *dst, size_t cap) {
+#if defined(__GNUC__)
+#define PUI_NOINLINE __attribute__((noinline))
+#else
+#define PUI_NOINLINE
+#endif
+
+PUI_NOINLINE bool pui_json_get_str(const char *obj, size_t obj_len, const char *key, char *dst, size_t cap) {
   pui_jval_t v;
   if (!pui_json_get(obj, obj_len, key, &v)) return false;
   return pui_json_val_str(&v, dst, cap);
 }
 
-bool pui_json_get_int(const char *obj, size_t obj_len, const char *key, int32_t *out) {
+PUI_NOINLINE bool pui_json_get_int(const char *obj, size_t obj_len, const char *key, int32_t *out) {
   pui_jval_t v;
   if (!pui_json_get(obj, obj_len, key, &v)) return false;
   return pui_json_val_int(&v, out);
 }
 
-bool pui_json_get_uint(const char *obj, size_t obj_len, const char *key, uint32_t *out) {
+PUI_NOINLINE bool pui_json_get_uint(const char *obj, size_t obj_len, const char *key, uint32_t *out) {
   pui_jval_t v;
   if (!pui_json_get(obj, obj_len, key, &v)) return false;
   return pui_json_val_uint(&v, out);
 }
 
-bool pui_json_get_bool(const char *obj, size_t obj_len, const char *key, bool *out) {
+PUI_NOINLINE bool pui_json_get_bool(const char *obj, size_t obj_len, const char *key, bool *out) {
   pui_jval_t v;
   if (!pui_json_get(obj, obj_len, key, &v)) return false;
   if (v.type == PUI_J_BOOL) {
@@ -345,7 +352,7 @@ bool pui_json_get_bool(const char *obj, size_t obj_len, const char *key, bool *o
   return false;
 }
 
-bool pui_json_get_color(const char *obj, size_t obj_len, const char *key, uint8_t *out) {
+PUI_NOINLINE bool pui_json_get_color(const char *obj, size_t obj_len, const char *key, uint8_t *out) {
   pui_jval_t v;
   if (!pui_json_get(obj, obj_len, key, &v)) return false;
   if (v.type == PUI_J_NUM || v.type == PUI_J_STR) {
@@ -377,29 +384,12 @@ bool pui_json_arr_next(const char *arr, size_t arr_len, size_t *cursor, pui_jval
   return (out->type != PUI_J_NONE);
 }
 
+static uint8_t parse_dash_val(const pui_jval_t *v, uint8_t def_dash);
+
 uint8_t pui_json_get_dash(const char *obj, size_t obj_len, const char *key, uint8_t def_dash) {
   pui_jval_t v;
   if (!pui_json_get(obj, obj_len, key, &v)) return def_dash;
-  if (v.type == PUI_J_NUM) {
-    uint32_t u = 0;
-    if (pui_json_val_uint(&v, &u)) return (uint8_t)(u & 0xFFu);
-  } else if (v.type == PUI_J_ARR) {
-    size_t cur = 0;
-    pui_jval_t a, b;
-    int32_t on_px = 4, gap_px = 2;
-    if (pui_json_arr_next(v.p, v.len, &cur, &a)) {
-      pui_json_val_int(&a, &on_px);
-      if (pui_json_arr_next(v.p, v.len, &cur, &b)) {
-        pui_json_val_int(&b, &gap_px);
-      } else {
-        gap_px = on_px;
-      }
-      if (on_px < 0) on_px = 0;
-      if (gap_px < 0) gap_px = 0;
-      return pui_dash_pack((uint8_t)on_px, (uint8_t)gap_px);
-    }
-  }
-  return def_dash;
+  return parse_dash_val(&v, def_dash);
 }
 
 uint8_t pui_graph_quantize_y(int32_t val, int32_t y_min, int32_t y_max) {
@@ -417,7 +407,7 @@ uint8_t pui_graph_quantize_y(int32_t val, int32_t y_min, int32_t y_max) {
 }
 
 /* Helper: read a JSON string OR integer into a short string buffer */
-static bool json_get_id_str(const char *obj, size_t len, const char *key, char *dst, size_t cap) {
+static PUI_NOINLINE bool json_get_id_str(const char *obj, size_t len, const char *key, char *dst, size_t cap) {
   pui_jval_t v;
   if (!pui_json_get(obj, len, key, &v)) return false;
   if (v.type == PUI_J_STR) return pui_json_val_str(&v, dst, cap);
@@ -449,23 +439,168 @@ static void parse_icon_fields(const char *obj, size_t len, uint8_t *icon_id, uin
 }
 
 /* Compact JSON lookup helpers (saves code size across parsers) */
-static bool json_get_str2(const char *o, size_t l, const char *k1, const char *k2, char *d, size_t cap) {
+static PUI_NOINLINE bool json_get_str2(const char *o, size_t l, const char *k1, const char *k2, char *d, size_t cap) {
   return pui_json_get_str(o, l, k1, d, cap) || pui_json_get_str(o, l, k2, d, cap);
 }
 
-static bool json_get_int2(const char *o, size_t l, const char *k1, const char *k2, int32_t *out) {
+static PUI_NOINLINE bool json_get_int2(const char *o, size_t l, const char *k1, const char *k2, int32_t *out) {
   return pui_json_get_int(o, l, k1, out) || pui_json_get_int(o, l, k2, out);
 }
 
-static bool json_get_color2(const char *o, size_t l, const char *k1, const char *k2, uint8_t *out) {
+static PUI_NOINLINE bool json_get_color2(const char *o, size_t l, const char *k1, const char *k2, uint8_t *out) {
   return pui_json_get_color(o, l, k1, out) || pui_json_get_color(o, l, k2, out);
 }
 
-static uint8_t json_arr_unpack(const pui_jval_t *arr, pui_jval_t *out, uint8_t max_n) {
+static PUI_NOINLINE uint8_t json_arr_unpack(const pui_jval_t *arr, pui_jval_t *out, uint8_t max_n) {
   size_t cur = 0;
   uint8_t n = 0;
   while (n < max_n && pui_json_arr_next(arr->p, arr->len, &cur, &out[n])) n++;
   return n;
+}
+
+static PUI_NOINLINE int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+  return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static PUI_NOINLINE bool json_get_t(const char *obj, size_t len, const char *key,
+                                    uint8_t want_ty, pui_jval_t *out) {
+  return pui_json_get(obj, len, key, out) && out->type == want_ty;
+}
+
+static PUI_NOINLINE bool json_get_arr2(const char *obj, size_t len, const char *k1, const char *k2,
+                                       pui_jval_t *out) {
+  return json_get_t(obj, len, k1, PUI_J_ARR, out) || json_get_t(obj, len, k2, PUI_J_ARR, out);
+}
+
+enum {
+  JF_STR = 0, JF_I32 = 1, JF_U32 = 2, JF_BOOL = 3,
+  JF_COL = 4, JF_DEC = 5, JF_ID = 6, JF_U8 = 7, JF_FLAG = 8
+};
+typedef struct {
+  char     key[8];
+  uint16_t off;
+  uint8_t  cap;
+  uint8_t  kind;
+} jfield_t;
+
+static PUI_NOINLINE bool json_parse_fields(const char *obj, size_t len, void *base,
+                                           const jfield_t *fs, uint8_t n) {
+  bool any = false;
+  uint8_t *b = (uint8_t *)base;
+  for (uint8_t i = 0; i < n; i++) {
+    void *p = b + fs[i].off;
+    bool ok = false;
+    switch (fs[i].kind) {
+      case JF_STR:  ok = pui_json_get_str(obj, len, fs[i].key, (char *)p, fs[i].cap); break;
+      case JF_I32:  ok = pui_json_get_int(obj, len, fs[i].key, (int32_t *)p); break;
+      case JF_U32:  ok = pui_json_get_uint(obj, len, fs[i].key, (uint32_t *)p); break;
+      case JF_BOOL: ok = pui_json_get_bool(obj, len, fs[i].key, (bool *)p); break;
+      case JF_COL:  ok = pui_json_get_color(obj, len, fs[i].key, (uint8_t *)p); break;
+      case JF_DEC: {
+        int32_t d = 0;
+        ok = pui_json_get_int(obj, len, fs[i].key, &d);
+        if (ok) *(uint8_t *)p = (uint8_t)clamp_i32(d, 0, 2);
+        break;
+      }
+      case JF_ID:   ok = json_get_id_str(obj, len, fs[i].key, (char *)p, fs[i].cap); break;
+      case JF_U8: {
+        int32_t d = 0;
+        ok = pui_json_get_int(obj, len, fs[i].key, &d);
+        if (ok) *(uint8_t *)p = (uint8_t)d;
+        break;
+      }
+      case JF_FLAG: {
+        bool bv = false;
+        ok = pui_json_get_bool(obj, len, fs[i].key, &bv);
+        if (ok && bv) *(uint8_t *)p |= fs[i].cap;
+        break;
+      }
+      default: break;
+    }
+    if (ok) any = true;
+  }
+  return any;
+}
+
+static PUI_NOINLINE uint8_t json_tup_next(const pui_jval_t *arr, size_t *cur,
+                                          pui_jval_t *v, uint8_t max_n) {
+  pui_jval_t tup;
+  while (pui_json_arr_next(arr->p, arr->len, cur, &tup)) {
+    if (tup.type == PUI_J_ARR) return json_arr_unpack(&tup, v, max_n);
+  }
+  return 0;
+}
+
+static PUI_NOINLINE bool jval_i32_in(const pui_jval_t *v, int32_t lo, int32_t hi, int32_t *out) {
+  int32_t x = 0;
+  if (!pui_json_val_int(v, &x) || x < lo || x > hi) return false;
+  *out = x;
+  return true;
+}
+
+static PUI_NOINLINE bool val_color(const pui_jval_t *v, uint8_t *out) {
+  if (v->type != PUI_J_NUM && v->type != PUI_J_STR) return false;
+  *out = pui_parse_color(v->p, v->len);
+  return true;
+}
+
+static PUI_NOINLINE bool tup_str(const pui_jval_t *v, uint8_t nv, uint8_t idx, char *dst, size_t cap) {
+  return idx < nv && v[idx].type == PUI_J_STR && pui_json_val_str(&v[idx], dst, cap);
+}
+
+static PUI_NOINLINE bool tup_num_col(const pui_jval_t *v, uint8_t nv, uint8_t idx, uint8_t *dst) {
+  if (idx >= nv || v[idx].type != PUI_J_NUM) return false;
+  *dst = pui_parse_color(v[idx].p, v[idx].len);
+  return true;
+}
+
+/* Shared scratch decode buffer for graph point arrays */
+static uint8_t s_tmp_gpts[PUI_GRAPH_MAX_PTS];
+
+static PUI_NOINLINE int decode_g_tup(const pui_jval_t *v, uint8_t nv, int32_t max_si,
+                                     int32_t *si_out, int32_t *repl_out) {
+  int32_t si = 0, repl = 0;
+  if (nv < 3 || !jval_i32_in(&v[1], 0, max_si, &si) || v[2].type != PUI_J_STR || v[2].len < 2) return -1;
+  if (nv >= 4) pui_json_val_int(&v[3], &repl);
+  int n = pui_base64_decode(v[2].p + 1, v[2].len - 2, s_tmp_gpts, PUI_GRAPH_MAX_PTS);
+  if (n < 0) return -1;
+  *si_out = si;
+  *repl_out = repl;
+  return n;
+}
+
+static PUI_NOINLINE bool parse_i32_pair(const char *obj, size_t len, const char *key,
+                                        int32_t *a, int32_t *b) {
+  pui_jval_t v;
+  if (!json_get_t(obj, len, key, PUI_J_ARR, &v)) return false;
+  pui_jval_t e[2];
+  if (json_arr_unpack(&v, e, 2) < 2) return false;
+  int32_t va = 0, vb = 0;
+  if (!pui_json_val_int(&e[0], &va) || !pui_json_val_int(&e[1], &vb)) return false;
+  *a = va;
+  *b = vb;
+  return true;
+}
+
+static __attribute__((noinline)) uint8_t parse_dash_val(const pui_jval_t *v, uint8_t def_dash) {
+  if (!v) return def_dash;
+  if (v->type == PUI_J_NUM) {
+    uint32_t u = 0;
+    if (pui_json_val_uint(v, &u)) return (uint8_t)(u & 0xFFu);
+  } else if (v->type == PUI_J_ARR) {
+    pui_jval_t e[2];
+    uint8_t ne = json_arr_unpack(v, e, 2);
+    int32_t on_px = 4, gap_px = 2;
+    if (ne >= 1) {
+      pui_json_val_int(&e[0], &on_px);
+      if (ne >= 2) pui_json_val_int(&e[1], &gap_px);
+      else gap_px = on_px;
+      if (on_px < 0) on_px = 0;
+      if (gap_px < 0) gap_px = 0;
+      return pui_dash_pack((uint8_t)on_px, (uint8_t)gap_px);
+    }
+  }
+  return def_dash;
 }
 
 static void val_to_id(const pui_jval_t *v, int32_t *num_out, char *dst, size_t cap) {
@@ -485,10 +620,15 @@ static pui_elem_t *find_canvas_elem(pui_canvas_t *c, const char *eid) {
   return NULL;
 }
 
-/* Shared scratch decode buffer for graph point arrays */
-static uint8_t s_tmp_gpts[PUI_GRAPH_MAX_PTS];
+static PUI_NOINLINE pui_elem_t *find_scr_elem(bool scr_ok, pui_screen_t *scr,
+                                              const pui_jval_t *idv, int32_t *num_out) {
+  char eid[16] = {0};
+  val_to_id(idv, num_out, eid, sizeof(eid));
+  if (!scr_ok || scr->kind != PUI_KIND_CANVAS) return NULL;
+  return find_canvas_elem(&scr->u.canvas, eid);
+}
 
-static void copy_str(char *dst, size_t cap, const char *src) {
+static PUI_NOINLINE void copy_str(char *dst, size_t cap, const char *src) {
   if (!dst || cap == 0) return;
   if (!src) { dst[0] = '\0'; return; }
   strncpy(dst, src, cap - 1);
@@ -508,16 +648,10 @@ static void parse_series_meta(const char *obj, size_t len, uint8_t *style, uint8
   *color = PUI_COLOR_CYAN;
   *dash = pui_dash_pack(4, 2);
   int32_t st = 1, fl = 0;
-  if (pui_json_get_int(obj, len, "st", &st)) {
-    *style = (uint8_t)(st < 0 ? 1 : (st > 8 ? 8 : st));
-  } else {
-    *style = PUI_GST_SOLID_1;
-  }
+  *style = pui_json_get_int(obj, len, "st", &st) ? (uint8_t)clamp_i32(st, 1, 8) : PUI_GST_SOLID_1;
   *dash = pui_json_get_dash(obj, len, "d", *dash);
-  if (!pui_json_get_int(obj, len, "f", &fl)) {
-    pui_json_get_int(obj, len, "fill", &fl);
-  }
-  *fill = (uint8_t)(fl < 0 ? 0 : (fl > 5 ? 5 : fl));
+  json_get_int2(obj, len, "f", "fill", &fl);
+  *fill = (uint8_t)clamp_i32(fl, 0, 5);
   pui_json_get_color(obj, len, "c", color);
   if (!pui_json_get_color(obj, len, "fc", fill_color)) {
     *fill_color = *color;
@@ -551,22 +685,18 @@ static void push_pts_u8(uint8_t *dst, uint8_t *count_io, uint8_t cap,
 /* ---- Graph Parser ---- */
 static void parse_series_points(const char *obj, size_t len, pui_graph_series_t *s) {
   pui_jval_t v;
-  if (pui_json_get(obj, len, "p64", &v) && v.type == PUI_J_STR && v.len >= 2) {
+  if (json_get_t(obj, len, "p64", PUI_J_STR, &v) && v.len >= 2) {
     int n = pui_base64_decode(v.p + 1, v.len - 2, s->pts, PUI_GRAPH_MAX_PTS);
     s->count = (n > 0) ? (uint8_t)n : 0;
     return;
   }
-  if (pui_json_get(obj, len, "p", &v) && v.type == PUI_J_ARR) {
+  if (json_get_t(obj, len, "p", PUI_J_ARR, &v)) {
     size_t cur = 0;
     pui_jval_t it;
     uint8_t n = 0;
     while (n < PUI_GRAPH_MAX_PTS && pui_json_arr_next(v.p, v.len, &cur, &it)) {
       int32_t pv = 0;
-      if (pui_json_val_int(&it, &pv)) {
-        if (pv < 0) pv = 0;
-        if (pv > 255) pv = 255;
-        s->pts[n++] = (uint8_t)pv;
-      }
+      if (pui_json_val_int(&it, &pv)) s->pts[n++] = (uint8_t)clamp_i32(pv, 0, 255);
     }
     s->count = n;
   }
@@ -586,29 +716,28 @@ static void parse_ylines_arr(const char *arr, size_t len, pui_graph_t *g) {
 
     int32_t tmp = 0;
     if (pui_json_get_int(it.p, it.len, "y", &tmp)) {
-      if (tmp < 0) tmp = 0;
-      if (tmp > 255) tmp = 255;
-      yl->y_norm = (uint8_t)tmp;
+      yl->y_norm = (uint8_t)clamp_i32(tmp, 0, 255);
       yl->has_val = false;
     } else if (pui_json_get_int(it.p, it.len, "v", &tmp)) {
       yl->val = tmp;
       yl->has_val = true;
       yl->y_norm = pui_graph_quantize_y(tmp, g->y_min, g->y_max);
     }
-    pui_json_get_color(it.p, it.len, "c", &yl->color);
+    static const jfield_t k_ylf[] = {
+      { "c",     offsetof(pui_graph_yline_t, color),       0,                 JF_COL  },
+      { "label", offsetof(pui_graph_yline_t, label),       sizeof(yl->label), JF_STR  },
+      { "lbl",   offsetof(pui_graph_yline_t, label),       sizeof(yl->label), JF_STR  },
+      { "l",     offsetof(pui_graph_yline_t, label),       sizeof(yl->label), JF_STR  },
+      { "r",     offsetof(pui_graph_yline_t, align_right), 0,                 JF_BOOL },
+      { "ax",    offsetof(pui_graph_yline_t, align_right), 0,                 JF_BOOL },
+    };
+    json_parse_fields(it.p, it.len, yl, k_ylf, 6);
     int32_t yst = 3;
     if (pui_json_get_int(it.p, it.len, "st", &yst)) {
       if (yst == 1 || yst == 2) yl->dash = 0;
       else if (yst == 4) yl->dash = pui_dash_pack(1, 2);
     }
     yl->dash = pui_json_get_dash(it.p, it.len, "d", yl->dash);
-    if (!json_get_str2(it.p, it.len, "l", "lbl", yl->label, sizeof(yl->label))) {
-      pui_json_get_str(it.p, it.len, "label", yl->label, sizeof(yl->label));
-    }
-    bool r = false;
-    int32_t ax = 0;
-    if (pui_json_get_bool(it.p, it.len, "r", &r)) yl->align_right = r;
-    else if (pui_json_get_int(it.p, it.len, "ax", &ax)) yl->align_right = (ax != 0);
     g->yline_count++;
   }
 }
@@ -632,75 +761,81 @@ bool pui_parse_graph(const char *json, size_t len, pui_graph_t *out) {
   out->total_hist = 0;
   out->stride = 1;
 
-  bool nav_b = false;
+  static const jfield_t k_gf[] = {
+    { "nav",    offsetof(pui_graph_t, nav_enabled),  0,                        JF_BOOL },
+    { "tot",    offsetof(pui_graph_t, total_hist),   0,                        JF_U32  },
+    { "gage",   offsetof(pui_graph_t, buf_end_age),  0,                        JF_U32  },
+    { "dt",     offsetof(pui_graph_t, sample_ms),    0,                        JF_U32  },
+    { "opt",    offsetof(pui_graph_t, opt_path),     sizeof(out->opt_path),    JF_STR  },
+    { "bg",     offsetof(pui_graph_t, bg_color),     0,                        JF_COL  },
+    { "bc",     offsetof(pui_graph_t, border_color), 0,                        JF_COL  },
+    { "ymin",   offsetof(pui_graph_t, y_min),        0,                        JF_I32  },
+    { "ymax",   offsetof(pui_graph_t, y_max),        0,                        JF_I32  },
+    { "sep_y",  offsetof(pui_graph_t, sep_y),        0,                        JF_BOOL },
+    { "y_dec",  offsetof(pui_graph_t, y_dec),        0,                        JF_DEC  },
+    { "y_unit", offsetof(pui_graph_t, y_unit),       sizeof(out->y_unit),      JF_STR  },
+    { "y_min",  offsetof(pui_graph_t, y_min_lbl),    sizeof(out->y_min_lbl),   JF_STR  },
+    { "y_max",  offsetof(pui_graph_t, y_max_lbl),    sizeof(out->y_max_lbl),   JF_STR  },
+    { "xl",     offsetof(pui_graph_t, xl),           sizeof(out->xl),          JF_STR  },
+    { "xr",     offsetof(pui_graph_t, xr),           sizeof(out->xr),          JF_STR  },
+  };
+  json_parse_fields(json, len, out, k_gf, (uint8_t)(sizeof(k_gf) / sizeof(k_gf[0])));
+
   int32_t nav_i = 0;
-  if ((pui_json_get_bool(json, len, "nav", &nav_b) && nav_b) ||
-      (pui_json_get_int(json, len, "nav", &nav_i) && nav_i != 0)) {
-    out->nav_enabled = true;
-  }
   if (pui_json_get_int(json, len, "view", &nav_i) && nav_i > 0) {
-    if (nav_i < 8) nav_i = 8;
-    if (nav_i > PUI_GRAPH_MAX_PTS) nav_i = PUI_GRAPH_MAX_PTS;
-    out->view_count = (uint8_t)nav_i;
+    out->view_count = (uint8_t)clamp_i32(nav_i, 8, PUI_GRAPH_MAX_PTS);
   }
   if (pui_json_get_int(json, len, "mask", &nav_i)) {
     out->series_mask = (uint8_t)(nav_i & 0x1F);
   }
-  if (pui_json_get_int(json, len, "dt", &nav_i) && nav_i > 0) {
-    out->sample_ms = (uint32_t)nav_i;
-  }
   uint32_t u32_tmp = 0;
-  if (pui_json_get_uint(json, len, "tot", &u32_tmp) && u32_tmp > 0u) {
-    out->total_hist = u32_tmp;
-  }
-  if (pui_json_get_uint(json, len, "gage", &u32_tmp)) {
-    out->buf_end_age = u32_tmp;
-  }
   if (pui_json_get_uint(json, len, "gstr", &u32_tmp) && u32_tmp >= 1u && u32_tmp <= 3600u) {
     out->stride = (uint16_t)u32_tmp;
   }
-  pui_json_get_str(json, len, "opt", out->opt_path, sizeof(out->opt_path));
 
   pui_jval_t v;
-  if (pui_json_get(json, len, "box", &v) && v.type == PUI_J_OBJ) {
+  if (json_get_t(json, len, "box", PUI_J_OBJ, &v)) {
     int32_t tmp = 0;
     if (pui_json_get_int(v.p, v.len, "h_pct", &tmp)) {
-      if (tmp < 10) tmp = 10;
-      if (tmp > 100) tmp = 100;
-      out->box.h_pct = (uint8_t)tmp;
+      out->box.h_pct = (uint8_t)clamp_i32(tmp, 10, 100);
       out->box.use_rect = false;
     }
-    int32_t bx = 0, by = 0, bw = 0, bh = 0;
-    if (pui_json_get_int(v.p, v.len, "w", &bw) &&
-        pui_json_get_int(v.p, v.len, "h", &bh)) {
-      pui_json_get_int(v.p, v.len, "x", &bx);
-      pui_json_get_int(v.p, v.len, "y", &by);
-      out->box.x = (uint16_t)(bx < 0 ? 0 : (bx > 1000 ? 1000 : bx));
-      out->box.y = (uint16_t)(by < 0 ? 0 : (by > 1000 ? 1000 : by));
-      out->box.w = (uint16_t)(bw < 0 ? 0 : (bw > 1000 ? 1000 : bw));
-      out->box.h = (uint16_t)(bh < 0 ? 0 : (bh > 1000 ? 1000 : bh));
+    int32_t b4[4] = {0, 0, 0, 0};
+    static const char k_bk[4][2] = { "x", "y", "w", "h" };
+    bool ok_wh = true;
+    for (int i = 0; i < 4; i++) {
+      bool got = pui_json_get_int(v.p, v.len, k_bk[i], &b4[i]);
+      if (i >= 2 && !got) ok_wh = false;
+      b4[i] = clamp_i32(b4[i], 0, 1000);
+    }
+    if (ok_wh) {
+      out->box.x = (uint16_t)b4[0]; out->box.y = (uint16_t)b4[1];
+      out->box.w = (uint16_t)b4[2]; out->box.h = (uint16_t)b4[3];
       out->box.use_rect = true;
     }
   }
 
-  pui_json_get_color(json, len, "bg", &out->bg_color);
-  pui_json_get_color(json, len, "bc", &out->border_color);
-  pui_json_get_int(json, len, "ymin", &out->y_min);
-  pui_json_get_int(json, len, "ymax", &out->y_max);
-  pui_json_get_str(json, len, "y_min", out->y_min_lbl, sizeof(out->y_min_lbl));
-  pui_json_get_str(json, len, "y_max", out->y_max_lbl, sizeof(out->y_max_lbl));
-  pui_json_get_str(json, len, "xl", out->xl, sizeof(out->xl));
-  pui_json_get_str(json, len, "xr", out->xr, sizeof(out->xr));
-
-  if (pui_json_get(json, len, "grid", &v) && v.type == PUI_J_OBJ) {
-    int32_t n = 0;
-    pui_json_get_color(v.p, v.len, "c", &out->grid_color);
-    out->grid_dash = pui_json_get_dash(v.p, v.len, "d", out->grid_dash);
-    if (pui_json_get_int(v.p, v.len, "nx", &n)) out->grid_nx = (uint8_t)(n < 0 ? 0 : n);
-    if (pui_json_get_int(v.p, v.len, "ny", &n)) out->grid_ny = (uint8_t)(n < 0 ? 0 : n);
+  bool has_y_pair = parse_i32_pair(json, len, "y", &out->y_min, &out->y_max);
+  bool has_q_pair = parse_i32_pair(json, len, "q", &out->q_min, &out->q_max);
+  if (!has_q_pair && has_y_pair) {
+    out->q_min = out->y_min;
+    out->q_max = out->y_max;
+  } else if (has_q_pair && !has_y_pair) {
+    out->y_min = out->q_min;
+    out->y_max = out->q_max;
   }
 
-  if (pui_json_get(json, len, "bands", &v) && v.type == PUI_J_ARR) {
+  if (json_get_t(json, len, "grid", PUI_J_OBJ, &v)) {
+    static const jfield_t k_grf[] = {
+      { "c",  offsetof(pui_graph_t, grid_color), 0, JF_COL },
+      { "nx", offsetof(pui_graph_t, grid_nx),    0, JF_U8  },
+      { "ny", offsetof(pui_graph_t, grid_ny),    0, JF_U8  },
+    };
+    json_parse_fields(v.p, v.len, out, k_grf, 3);
+    out->grid_dash = pui_json_get_dash(v.p, v.len, "d", out->grid_dash);
+  }
+
+  if (json_get_t(json, len, "bands", PUI_J_ARR, &v)) {
     size_t cur = 0;
     pui_jval_t it;
     while (out->band_count < PUI_GRAPH_MAX_BANDS &&
@@ -714,7 +849,6 @@ bool pui_parse_graph(const char *json, size_t len, pui_graph_t *out) {
         json_get_int2(it.p, it.len, "f", "fill", &fl);
         pui_json_get_color(it.p, it.len, "c", &b->color);
       } else if (it.type == PUI_J_ARR) {
-        /* Canonical tuple: [x0_pct, x1_pct, fill, color] */
         pui_jval_t e[4];
         uint8_t ne = json_arr_unpack(&it, e, 4);
         if (ne == 0) continue;
@@ -726,14 +860,14 @@ bool pui_parse_graph(const char *json, size_t len, pui_graph_t *out) {
       } else {
         continue;
       }
-      b->x0 = (uint16_t)(x0 < 0 ? 0 : (x0 > 1000 ? 1000 : x0));
-      b->x1 = (uint16_t)(x1 < 0 ? 0 : (x1 > 1000 ? 1000 : x1));
-      b->fill = (uint8_t)(fl < 0 ? 0 : (fl > 5 ? 5 : fl));
+      b->x0 = (uint16_t)clamp_i32(x0, 0, 1000);
+      b->x1 = (uint16_t)clamp_i32(x1, 0, 1000);
+      b->fill = (uint8_t)clamp_i32(fl, 0, 5);
       out->band_count++;
     }
   }
 
-  if (pui_json_get(json, len, "series", &v) && v.type == PUI_J_ARR) {
+  if (json_get_t(json, len, "series", PUI_J_ARR, &v)) {
     size_t cur = 0;
     pui_jval_t it;
     while (out->series_count < PUI_GRAPH_MAX_SERIES &&
@@ -742,12 +876,22 @@ bool pui_parse_graph(const char *json, size_t len, pui_graph_t *out) {
       pui_graph_series_t *s = &out->series[out->series_count];
       memset(s, 0, sizeof(*s));
       parse_series_meta(it.p, it.len, &s->style, &s->dash, &s->fill, &s->color, &s->fill_color);
+      static const jfield_t k_sf[] = {
+        { "u",   offsetof(pui_graph_series_t, unit),  sizeof(s->unit), JF_STR },
+        { "dec", offsetof(pui_graph_series_t, y_dec), 0,               JF_DEC },
+        { "tag", offsetof(pui_graph_series_t, tag),   sizeof(s->tag),  JF_STR },
+      };
+      json_parse_fields(it.p, it.len, s, k_sf, 3);
+      bool has_sq = parse_i32_pair(it.p, it.len, "q", &s->q_min, &s->q_max);
+      bool has_sy = parse_i32_pair(it.p, it.len, "y", &s->d_min, &s->d_max);
+      if (has_sq && !has_sy) { s->d_min = s->q_min; s->d_max = s->q_max; }
+      else if (has_sy && !has_sq) { s->q_min = s->d_min; s->q_max = s->d_max; }
       parse_series_points(it.p, it.len, s);
       out->series_count++;
     }
   }
 
-  if (pui_json_get(json, len, "y_lines", &v) && v.type == PUI_J_ARR) {
+  if (json_get_t(json, len, "y_lines", PUI_J_ARR, &v)) {
     parse_ylines_arr(v.p, v.len, out);
   }
   return true;
@@ -786,10 +930,9 @@ bool pui_parse_screen(const char *json, size_t len, pui_screen_t *out) {
   pui_json_get_str(json, len, "kind", kind, sizeof(kind));
 
   pui_jval_t rows_v, els_v;
-  bool has_rows = pui_json_get(json, len, "rows", &rows_v) && rows_v.type == PUI_J_ARR;
-  bool has_els = (pui_json_get(json, len, "el", &els_v) && els_v.type == PUI_J_ARR) ||
-                 (pui_json_get(json, len, "els", &els_v) && els_v.type == PUI_J_ARR) ||
-                 (pui_json_get(json, len, "elements", &els_v) && els_v.type == PUI_J_ARR);
+  bool has_rows = json_get_t(json, len, "rows", PUI_J_ARR, &rows_v);
+  bool has_els = json_get_arr2(json, len, "el", "els", &els_v) ||
+                 json_get_t(json, len, "elements", PUI_J_ARR, &els_v);
 
   if (strcmp(kind, "menu") == 0 || (kind[0] == '\0' && has_rows)) {
     out->kind = PUI_KIND_MENU;
@@ -806,25 +949,37 @@ bool pui_parse_screen(const char *json, size_t len, pui_screen_t *out) {
         r->icon_color = PUI_COLOR_WHITE;
         r->badge_color = PUI_COLOR_CYAN;
 
-        json_get_id_str(it.p, it.len, "id", r->id, sizeof(r->id));
-        json_get_str2(it.p, it.len, "t", "title", r->title, sizeof(r->title));
-        json_get_str2(it.p, it.len, "s", "sub", r->sub, sizeof(r->sub));
-        json_get_str2(it.p, it.len, "b", "badge", r->badge, sizeof(r->badge));
+        static const jfield_t k_rf[] = {
+          { "id",     offsetof(pui_menu_row_t, id),          sizeof(r->id),    JF_ID   },
+          { "title",  offsetof(pui_menu_row_t, title),       sizeof(r->title), JF_STR  },
+          { "t",      offsetof(pui_menu_row_t, title),       sizeof(r->title), JF_STR  },
+          { "sub",    offsetof(pui_menu_row_t, sub),         sizeof(r->sub),   JF_STR  },
+          { "s",      offsetof(pui_menu_row_t, sub),         sizeof(r->sub),   JF_STR  },
+          { "badge",  offsetof(pui_menu_row_t, badge),       sizeof(r->badge), JF_STR  },
+          { "b",      offsetof(pui_menu_row_t, badge),       sizeof(r->badge), JF_STR  },
+          { "c",      offsetof(pui_menu_row_t, icon_color),  0,                JF_COL  },
+          { "bc",     offsetof(pui_menu_row_t, badge_color), 0,                JF_COL  },
+          { "dis",    offsetof(pui_menu_row_t, flags),       PUI_ROW_FLAG_DISABLED, JF_FLAG },
+          { "toggle", offsetof(pui_menu_row_t, flags),       PUI_ROW_FLAG_TOGGLE,   JF_FLAG },
+        };
+        json_parse_fields(it.p, it.len, r, k_rf, (uint8_t)(sizeof(k_rf) / sizeof(k_rf[0])));
         if (!json_get_str2(it.p, it.len, "to", "open", r->target, sizeof(r->target))) {
           if (json_get_id_str(it.p, it.len, "act", r->target, sizeof(r->target))) {
             r->flags |= PUI_ROW_FLAG_ACT;
           }
         }
+        if (!json_get_str2(it.p, it.len, "lopen", "lo", r->ltarget, sizeof(r->ltarget))) {
+          bool lact_b = false;
+          if (json_get_id_str(it.p, it.len, "lact", r->ltarget, sizeof(r->ltarget)) ||
+              json_get_id_str(it.p, it.len, "la", r->ltarget, sizeof(r->ltarget))) {
+            r->flags |= PUI_ROW_FLAG_LACT;
+          } else if ((pui_json_get_bool(it.p, it.len, "lact", &lact_b) && lact_b) ||
+                     (pui_json_get_bool(it.p, it.len, "la", &lact_b) && lact_b)) {
+            copy_str(r->ltarget, sizeof(r->ltarget), "long");
+            r->flags |= PUI_ROW_FLAG_LACT;
+          }
+        }
         parse_icon_fields(it.p, it.len, &r->icon_id, &r->icon_hash);
-        pui_json_get_color(it.p, it.len, "c", &r->icon_color);
-        pui_json_get_color(it.p, it.len, "bc", &r->badge_color);
-        bool bflag = false;
-        if (pui_json_get_bool(it.p, it.len, "dis", &bflag) && bflag) {
-          r->flags |= PUI_ROW_FLAG_DISABLED;
-        }
-        if (pui_json_get_bool(it.p, it.len, "toggle", &bflag) && bflag) {
-          r->flags |= PUI_ROW_FLAG_TOGGLE;
-        }
         m->row_count++;
       }
     }
@@ -837,16 +992,16 @@ bool pui_parse_screen(const char *json, size_t len, pui_screen_t *out) {
     c->bg_color = PUI_COLOR_BLACK;
     c->focus_idx = 0xFFu;
     pui_json_get_color(json, len, "bg", &c->bg_color);
-    json_get_id_str(json, len, "sel", c->on_select, sizeof(c->on_select));
-    json_get_id_str(json, len, "up", c->on_up, sizeof(c->on_up));
-    json_get_id_str(json, len, "dn", c->on_down, sizeof(c->on_down));
-    json_get_id_str(json, len, "lsel", c->on_long_select, sizeof(c->on_long_select));
+    static const jfield_t k_bf[] = {
+      { "sel",  offsetof(pui_canvas_t, on_select),      sizeof(c->on_select),      JF_ID },
+      { "up",   offsetof(pui_canvas_t, on_up),          sizeof(c->on_up),          JF_ID },
+      { "dn",   offsetof(pui_canvas_t, on_down),        sizeof(c->on_down),        JF_ID },
+      { "lsel", offsetof(pui_canvas_t, on_long_select), sizeof(c->on_long_select), JF_ID },
+    };
+    json_parse_fields(json, len, c, k_bf, 4);
     pui_jval_t btn_v;
-    if (pui_json_get(json, len, "btn", &btn_v) && btn_v.type == PUI_J_OBJ) {
-      json_get_id_str(btn_v.p, btn_v.len, "sel", c->on_select, sizeof(c->on_select));
-      json_get_id_str(btn_v.p, btn_v.len, "up", c->on_up, sizeof(c->on_up));
-      json_get_id_str(btn_v.p, btn_v.len, "dn", c->on_down, sizeof(c->on_down));
-      json_get_id_str(btn_v.p, btn_v.len, "lsel", c->on_long_select, sizeof(c->on_long_select));
+    if (json_get_t(json, len, "btn", PUI_J_OBJ, &btn_v)) {
+      json_parse_fields(btn_v.p, btn_v.len, c, k_bf, 4);
     }
 
     if (has_els) {
@@ -871,26 +1026,38 @@ bool pui_parse_screen(const char *json, size_t len, pui_screen_t *out) {
         el->hi = 80;
         if (strcmp(ty, "radial") == 0) el->style = 1;
 
-        json_get_id_str(it.p, it.len, "id", el->id, sizeof(el->id));
-        if (!json_get_str2(it.p, it.len, "t", "title", el->t, sizeof(el->t))) {
-          pui_json_get_str(it.p, it.len, "label", el->t, sizeof(el->t));
-        }
-        json_get_str2(it.p, it.len, "v", "b", el->v, sizeof(el->v));
-        json_get_str2(it.p, it.len, "s", "sub", el->s, sizeof(el->s));
+        static const jfield_t k_ef[] = {
+          { "id",      offsetof(pui_elem_t, id),       sizeof(el->id), JF_ID   },
+          { "label",   offsetof(pui_elem_t, t),        sizeof(el->t),  JF_STR  },
+          { "title",   offsetof(pui_elem_t, t),        sizeof(el->t),  JF_STR  },
+          { "t",       offsetof(pui_elem_t, t),        sizeof(el->t),  JF_STR  },
+          { "b",       offsetof(pui_elem_t, v),        sizeof(el->v),  JF_STR  },
+          { "v",       offsetof(pui_elem_t, v),        sizeof(el->v),  JF_STR  },
+          { "sub",     offsetof(pui_elem_t, s),        sizeof(el->s),  JF_STR  },
+          { "s",       offsetof(pui_elem_t, s),        sizeof(el->s),  JF_STR  },
+          { "pct",     offsetof(pui_elem_t, num),      0,              JF_I32  },
+          { "v",       offsetof(pui_elem_t, num),      0,              JF_I32  },
+          { "st",      offsetof(pui_elem_t, style),    0,              JF_U8   },
+          { "warn_lo", offsetof(pui_elem_t, lo),       0,              JF_U8   },
+          { "lo",      offsetof(pui_elem_t, lo),       0,              JF_U8   },
+          { "warn_hi", offsetof(pui_elem_t, hi),       0,              JF_U8   },
+          { "hi",      offsetof(pui_elem_t, hi),       0,              JF_U8   },
+          { "fg",      offsetof(pui_elem_t, color),    0,              JF_COL  },
+          { "c",       offsetof(pui_elem_t, color),    0,              JF_COL  },
+          { "bg",      offsetof(pui_elem_t, bg_color), 0,              JF_COL  },
+          { "on",      offsetof(pui_elem_t, flags),    PUI_EL_FLAG_ON, JF_FLAG },
+        };
+        json_parse_fields(it.p, it.len, el, k_ef, (uint8_t)(sizeof(k_ef) / sizeof(k_ef[0])));
         if (!json_get_str2(it.p, it.len, "to", "open", el->to, sizeof(el->to))) {
           if (json_get_id_str(it.p, it.len, "act", el->to, sizeof(el->to))) {
             el->flags |= PUI_EL_FLAG_ACT;
           }
         }
-        bool on_b = false;
-        if ((pui_json_get_bool(it.p, it.len, "on", &on_b) && on_b) ||
-            (el->v[0] == 'O' && el->v[1] == 'N' && el->v[2] == '\0')) {
+        if (el->v[0] == 'O' && el->v[1] == 'N' && el->v[2] == '\0') {
           el->flags |= PUI_EL_FLAG_ON;
         }
 
         int32_t tmp = 0;
-        if (json_get_int2(it.p, it.len, "v", "pct", &tmp)) el->num = tmp;
-        if (pui_json_get_int(it.p, it.len, "st", &tmp)) el->style = (uint8_t)tmp;
         bool rad = false;
         if (pui_json_get_bool(it.p, it.len, "radial", &rad) && rad) el->style = 1;
 
@@ -912,9 +1079,7 @@ bool pui_parse_screen(const char *json, size_t len, pui_screen_t *out) {
         } else {
           char al[8];
           if (pui_json_get_str(it.p, it.len, "align", al, sizeof(al))) {
-            if (al[0] == 'c') el->align = 1;
-            else if (al[0] == 'r') el->align = 2;
-            else el->align = 0;
+            el->align = (al[0] == 'c') ? 1 : (al[0] == 'r' ? 2 : 0);
           }
         }
         if (pui_json_get_int(it.p, it.len, "col", &tmp)) {
@@ -929,11 +1094,7 @@ bool pui_parse_screen(const char *json, size_t len, pui_screen_t *out) {
             half_toggle = 0;
           }
         }
-        if (json_get_int2(it.p, it.len, "lo", "warn_lo", &tmp)) el->lo = (uint8_t)tmp;
-        if (json_get_int2(it.p, it.len, "hi", "warn_hi", &tmp)) el->hi = (uint8_t)tmp;
         parse_icon_fields(it.p, it.len, &el->icon_id, &el->icon_hash);
-        json_get_color2(it.p, it.len, "c", "fg", &el->color);
-        pui_json_get_color(it.p, it.len, "bg", &el->bg_color);
 
         bool show = true;
         if (pui_json_get_bool(it.p, it.len, "show", &show)) {
@@ -971,11 +1132,11 @@ static bool parse_mini_graph(const char *json, size_t len, pui_mini_graph_t *out
   pui_json_get_color(json, len, "bg", &out->bg_color);
   pui_json_get_color(json, len, "bc", &out->border_color);
   pui_jval_t v;
-  if (pui_json_get(json, len, "grid", &v) && v.type == PUI_J_OBJ) {
+  if (json_get_t(json, len, "grid", PUI_J_OBJ, &v)) {
     pui_json_get_color(v.p, v.len, "c", &out->grid_color);
   }
 
-  if (pui_json_get(json, len, "series", &v) && v.type == PUI_J_ARR) {
+  if (json_get_t(json, len, "series", PUI_J_ARR, &v)) {
     size_t cur = 0;
     pui_jval_t it;
     while (out->series_count < PUI_MINI_SERIES &&
@@ -985,7 +1146,7 @@ static bool parse_mini_graph(const char *json, size_t len, pui_mini_graph_t *out
       memset(s, 0, sizeof(*s));
       parse_series_meta(it.p, it.len, &s->style, &s->dash, &s->fill, &s->color, &s->fill_color);
       pui_jval_t pv;
-      if (pui_json_get(it.p, it.len, "p64", &pv) && pv.type == PUI_J_STR && pv.len >= 2) {
+      if (json_get_t(it.p, it.len, "p64", PUI_J_STR, &pv) && pv.len >= 2) {
         int n = pui_base64_decode(pv.p + 1, pv.len - 2, s_tmp_gpts, PUI_GRAPH_MAX_PTS);
         if (n > 0) push_pts_u8(s->pts, &s->count, PUI_MINI_PTS, s_tmp_gpts, n, true);
       }
@@ -1011,26 +1172,30 @@ static void parse_widget_obj(const char *obj, size_t len, pui_widget_t *w,
   } else {
     pui_json_get_str(obj, len, "id", w->id, sizeof(w->id));
   }
-  if (!json_get_str2(obj, len, "to", "target", w->path, sizeof(w->path))) {
-    pui_json_get_str(obj, len, "path", w->path, sizeof(w->path));
-  }
-  json_get_str2(obj, len, "t", "title", w->title, sizeof(w->title));
-  json_get_str2(obj, len, "v", "val", w->val, sizeof(w->val));
-  json_get_str2(obj, len, "s", "sub", w->sub, sizeof(w->sub));
+  static const jfield_t k_wf[] = {
+    { "path",   offsetof(pui_widget_t, path),  sizeof(w->path),  JF_STR },
+    { "target", offsetof(pui_widget_t, path),  sizeof(w->path),  JF_STR },
+    { "to",     offsetof(pui_widget_t, path),  sizeof(w->path),  JF_STR },
+    { "title",  offsetof(pui_widget_t, title), sizeof(w->title), JF_STR },
+    { "t",      offsetof(pui_widget_t, title), sizeof(w->title), JF_STR },
+    { "val",    offsetof(pui_widget_t, val),   sizeof(w->val),   JF_STR },
+    { "v",      offsetof(pui_widget_t, val),   sizeof(w->val),   JF_STR },
+    { "sub",    offsetof(pui_widget_t, sub),   sizeof(w->sub),   JF_STR },
+    { "s",      offsetof(pui_widget_t, sub),   sizeof(w->sub),   JF_STR },
+    { "c",      offsetof(pui_widget_t, color), 0,                JF_COL },
+  };
+  json_parse_fields(obj, len, w, k_wf, (uint8_t)(sizeof(k_wf) / sizeof(k_wf[0])));
   parse_icon_fields(obj, len, &w->icon_id, &w->icon_hash);
-  pui_json_get_color(obj, len, "c", &w->color);
   int32_t tmp = 0;
   if (json_get_int2(obj, len, "p", "pct", &tmp)) {
-    if (tmp < 0) tmp = 0;
-    if (tmp > 100) tmp = 100;
-    w->bar_pct = (int8_t)tmp;
+    w->bar_pct = (int8_t)clamp_i32(tmp, 0, 100);
   }
 
   /* Inspect canonical nested schema `s` (bar, hero_bar, hero_val, or mini-graph) */
   pui_jval_t sv;
-  if (pui_json_get(obj, len, "s", &sv) && sv.type == PUI_J_OBJ) {
+  if (json_get_t(obj, len, "s", PUI_J_OBJ, &sv)) {
     pui_jval_t elv;
-    if (pui_json_get(sv.p, sv.len, "el", &elv) && elv.type == PUI_J_ARR) {
+    if (json_get_t(sv.p, sv.len, "el", PUI_J_ARR, &elv)) {
       size_t cur = 0;
       pui_jval_t eit;
       while (pui_json_arr_next(elv.p, elv.len, &cur, &eit)) {
@@ -1068,7 +1233,7 @@ static void parse_widget_obj(const char *obj, size_t len, pui_widget_t *w,
 
   /* Apply canonical nested initial values `v` object if present */
   pui_jval_t vv;
-  if (home_opt && idx_opt >= 0 && pui_json_get(obj, len, "v", &vv) && vv.type == PUI_J_OBJ) {
+  if (home_opt && idx_opt >= 0 && json_get_t(obj, len, "v", PUI_J_OBJ, &vv)) {
     apply_tuple_arrays(vv.p, vv.len, NULL, home_opt, idx_opt);
   }
 }
@@ -1081,23 +1246,19 @@ bool pui_parse_home(const char *json, size_t len, pui_home_t *out) {
     out->widgets[i].mini_slot = -1;
   }
   if (!pui_json_get_str(json, len, "title", out->title, sizeof(out->title))) {
-    strncpy(out->title, "BTGW Home", sizeof(out->title) - 1);
+    copy_str(out->title, sizeof(out->title), "BTGW Home");
   }
   pui_json_get_uint(json, len, "hash", &out->hash);
   if (out->hash == 0) out->hash = pui_fnv1a(json, len);
 
   pui_jval_t arr;
-  if ((!pui_json_get(json, len, "widgets", &arr) || arr.type != PUI_J_ARR) &&
-      (!pui_json_get(json, len, "items", &arr) || arr.type != PUI_J_ARR)) {
-    return false;
-  }
+  if (!json_get_arr2(json, len, "widgets", "items", &arr)) return false;
   size_t cur = 0;
   pui_jval_t it;
   while (out->count < PUI_MAX_HOME_WIDGETS &&
          pui_json_arr_next(arr.p, arr.len, &cur, &it)) {
     if (it.type != PUI_J_OBJ) continue;
-    int8_t idx = (int8_t)out->count;
-    out->count++;
+    int8_t idx = (int8_t)out->count++;
     parse_widget_obj(it.p, it.len, &out->widgets[idx], out, idx);
   }
   return true;
@@ -1107,18 +1268,13 @@ bool pui_parse_widget_catalog(const char *json, size_t len, pui_widget_catalog_t
   if (!json || !out || len < 2) return false;
   memset(out, 0, sizeof(*out));
   pui_jval_t arr;
-  if (!pui_json_get(json, len, "widgets", &arr) || arr.type != PUI_J_ARR) {
-    if (!pui_json_get(json, len, "items", &arr) || arr.type != PUI_J_ARR) {
-      return false;
-    }
-  }
+  if (!json_get_arr2(json, len, "widgets", "items", &arr)) return false;
   size_t cur = 0;
   pui_jval_t it;
   while (out->count < PUI_MAX_CATALOG_WIDGETS &&
          pui_json_arr_next(arr.p, arr.len, &cur, &it)) {
     if (it.type != PUI_J_OBJ) continue;
-    parse_widget_obj(it.p, it.len, &out->items[out->count], NULL, -1);
-    out->count++;
+    parse_widget_obj(it.p, it.len, &out->items[out->count++], NULL, -1);
   }
   return true;
 }
@@ -1133,34 +1289,46 @@ bool pui_parse_modal(const char *json, size_t len, pui_modal_t *out) {
   pui_json_get_str(json, len, "kind", kind, sizeof(kind));
   if (strcmp(kind, "adjust") == 0) out->kind = PUI_MODAL_ADJUST;
   else if (strcmp(kind, "confirm") == 0) out->kind = PUI_MODAL_CONFIRM;
+  else if (strcmp(kind, "graph_adjust") == 0) out->kind = PUI_MODAL_GRAPH_ADJUST;
   else return false;
 
   if (!json_get_id_str(json, len, "id", out->id, sizeof(out->id))) {
     json_get_id_str(json, len, "act", out->id, sizeof(out->id));
   }
-  pui_json_get_str(json, len, "path", out->path, sizeof(out->path));
-  json_get_str2(json, len, "t", "title", out->title, sizeof(out->title));
-  json_get_str2(json, len, "body", "s", out->body, sizeof(out->body));
-  pui_json_get_str(json, len, "hint", out->hint, sizeof(out->hint));
-  pui_json_get_str(json, len, "unit", out->unit, sizeof(out->unit));
-
   out->min_val = 0;
   out->max_val = 100;
   out->step = 1;
   out->cur_val = 0;
-  pui_json_get_int(json, len, "min", &out->min_val);
-  pui_json_get_int(json, len, "max", &out->max_val);
-  pui_json_get_int(json, len, "step", &out->step);
+  out->ch = -1;
+  out->bound = 1;
+  static const jfield_t k_mf[] = {
+    { "path",   offsetof(pui_modal_t, path),      sizeof(out->path),  JF_STR  },
+    { "title",  offsetof(pui_modal_t, title),     sizeof(out->title), JF_STR  },
+    { "t",      offsetof(pui_modal_t, title),     sizeof(out->title), JF_STR  },
+    { "s",      offsetof(pui_modal_t, body),      sizeof(out->body),  JF_STR  },
+    { "body",   offsetof(pui_modal_t, body),      sizeof(out->body),  JF_STR  },
+    { "hint",   offsetof(pui_modal_t, hint),      sizeof(out->hint),  JF_STR  },
+    { "unit",   offsetof(pui_modal_t, unit),      sizeof(out->unit),  JF_STR  },
+    { "min",    offsetof(pui_modal_t, min_val),   0,                  JF_I32  },
+    { "max",    offsetof(pui_modal_t, max_val),   0,                  JF_I32  },
+    { "step",   offsetof(pui_modal_t, step),      0,                  JF_I32  },
+    { "val",    offsetof(pui_modal_t, cur_val),   0,                  JF_I32  },
+    { "v",      offsetof(pui_modal_t, cur_val),   0,                  JF_I32  },
+    { "danger", offsetof(pui_modal_t, danger),    0,                  JF_BOOL },
+    { "gpath",  offsetof(pui_modal_t, gpath),     sizeof(out->gpath), JF_STR  },
+    { "sep",    offsetof(pui_modal_t, sep_y),     0,                  JF_BOOL },
+    { "dec",    offsetof(pui_modal_t, dec),       0,                  JF_DEC  },
+    { "other",  offsetof(pui_modal_t, other_val), 0,                  JF_I32  },
+  };
+  json_parse_fields(json, len, out, k_mf, (uint8_t)(sizeof(k_mf) / sizeof(k_mf[0])));
   if (out->step <= 0) out->step = 1;
-  json_get_int2(json, len, "v", "val", &out->cur_val);
-  pui_json_get_bool(json, len, "danger", &out->danger);
   uint8_t bgc = 0;
   if (pui_json_get_color(json, len, "bg", &bgc) && (bgc == 224 || bgc == 240)) {
     out->danger = true;
   }
 
   pui_jval_t pv;
-  if (pui_json_get(json, len, "presets", &pv) && pv.type == PUI_J_ARR) {
+  if (json_get_t(json, len, "presets", PUI_J_ARR, &pv)) {
     size_t cur = 0;
     pui_jval_t it;
     while (out->preset_count < 12 && pui_json_arr_next(pv.p, pv.len, &cur, &it)) {
@@ -1189,6 +1357,23 @@ bool pui_parse_modal(const char *json, size_t len, pui_modal_t *out) {
     if (strcmp(fmt_s, "dur_s") == 0 || strcmp(fmt_s, "off_s") == 0) out->fmt = PUI_FMT_DUR_S;
     else if (strcmp(fmt_s, "dur_min") == 0) out->fmt = PUI_FMT_DUR_MIN;
     else out->fmt = PUI_FMT_NUM;
+  }
+
+  if (out->kind == PUI_MODAL_GRAPH_ADJUST) {
+    int32_t ch = -1;
+    if (pui_json_get_int(json, len, "ch", &ch) && ch >= -1 && ch < PUI_GRAPH_MAX_SERIES) {
+      out->ch = (int8_t)ch;
+    }
+    char bstr[12] = {0};
+    int32_t bint = 1;
+    if (pui_json_get_str(json, len, "bound", bstr, sizeof(bstr))) {
+      static const char k_bn[4][6] = { "min", "max", "color", "style" };
+      for (uint8_t i = 0; i < 4; i++) {
+        if (strcmp(bstr, k_bn[i]) == 0) { out->bound = i; break; }
+      }
+    } else if (pui_json_get_int(json, len, "bound", &bint) && bint >= 0 && bint <= 3) {
+      out->bound = (uint8_t)bint;
+    }
   }
   return true;
 }
@@ -1399,6 +1584,255 @@ static uint8_t apply_single_patch(const char *obj, size_t len, pui_screen_t *scr
 }
 #endif /* PUI_HOST_TEST || EMERY || GABBRO */
 
+/* ---- Direct Graph Patch Application (shared by active screen & background snapshot) ---- */
+PUI_NOINLINE bool pui_apply_graph_patch(const char *obj, size_t len, pui_graph_t *target_g) {
+  if (!obj || !target_g || len < 2) return false;
+  bool changed = false;
+
+  uint16_t old_str = target_g->stride ? target_g->stride : 1u;
+  uint32_t prev_abs_age = target_g->buf_end_age + (uint32_t)target_g->pan_offset * old_str;
+  uint32_t prev_abs_span = (uint32_t)target_g->view_count * old_str;
+  bool has_new_window = false;
+  bool has_gtot = false;
+  bool has_gy = false;
+  bool has_gq = false;
+  uint8_t gsy_has_d_mask = 0;
+  uint8_t gsy_has_q_mask = 0;
+
+  int32_t gm = 0;
+  uint32_t gu = 0;
+  if (pui_json_get_int(obj, len, "gm", &gm)) {
+    uint8_t new_mask = (uint8_t)(gm & 0x1F);
+    for (uint8_t i = 0; i < PUI_GRAPH_MAX_SERIES; i++) {
+      if (!(new_mask & (1u << i))) {
+        target_g->series[i].count = 0;
+      }
+    }
+    target_g->series_mask = new_mask;
+    changed = true;
+  }
+  if (pui_json_get_uint(obj, len, "gtot", &gu)) {
+    target_g->total_hist = gu;
+    has_gtot = true;
+    changed = true;
+  }
+  if (pui_json_get_uint(obj, len, "gage", &gu)) {
+    target_g->buf_end_age = gu;
+    has_new_window = true;
+    changed = true;
+  }
+  if (pui_json_get_uint(obj, len, "gstr", &gu) && gu >= 1u && gu <= 3600u) {
+    target_g->stride = (uint16_t)gu;
+    has_new_window = true;
+    changed = true;
+  }
+  if (pui_json_get_int(obj, len, "gview", &gm) && gm >= 8 && gm <= PUI_GRAPH_MAX_PTS) {
+    target_g->view_count = (uint8_t)gm;
+    changed = true;
+  }
+  if (pui_json_get_int(obj, len, "gpan", &gm) && gm >= 0) {
+    target_g->pan_offset = (uint16_t)gm;
+    has_new_window = false; /* explicit pan overrides stitch */
+    changed = true;
+  }
+  static const jfield_t k_gp[] = {
+    { "ymin", offsetof(pui_graph_t, y_min_lbl), sizeof(target_g->y_min_lbl), JF_STR  },
+    { "ymax", offsetof(pui_graph_t, y_max_lbl), sizeof(target_g->y_max_lbl), JF_STR  },
+    { "gsep", offsetof(pui_graph_t, sep_y),     0,                           JF_BOOL },
+  };
+  if (json_parse_fields(obj, len, target_g, k_gp, 3)) changed = true;
+  if (parse_i32_pair(obj, len, "gy", &target_g->y_min, &target_g->y_max)) {
+    has_gy = true;
+    if (target_g->q_max <= target_g->q_min) {
+      target_g->q_min = target_g->y_min;
+      target_g->q_max = target_g->y_max;
+    }
+    changed = true;
+  }
+  if (parse_i32_pair(obj, len, "gq", &target_g->q_min, &target_g->q_max)) {
+    has_gq = true;
+    changed = true;
+  }
+
+  /* Per-series Y-axis scale/domain updates: "gsy": [[si, d_min, d_max, q_min?, q_max?], ...] */
+  pui_jval_t arr_v;
+  if (json_get_t(obj, len, "gsy", PUI_J_ARR, &arr_v)) {
+    size_t cur = 0;
+    pui_jval_t v[5];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 5)) != 0) {
+      int32_t si = 0, d0 = 0, d1 = 0;
+      if (nv < 3 || !jval_i32_in(&v[0], 0, PUI_GRAPH_MAX_SERIES - 1, &si) ||
+          !pui_json_val_int(&v[1], &d0) || !pui_json_val_int(&v[2], &d1)) continue;
+      pui_graph_series_t *s = &target_g->series[si];
+      s->d_min = d0;
+      s->d_max = d1;
+      gsy_has_d_mask |= (uint8_t)(1u << si);
+      int32_t q0 = 0, q1 = 0;
+      if (nv >= 5 && pui_json_val_int(&v[3], &q0) && pui_json_val_int(&v[4], &q1)) {
+        s->q_min = q0;
+        s->q_max = q1;
+        gsy_has_q_mask |= (uint8_t)(1u << si);
+      } else if (s->q_max <= s->q_min) {
+        s->q_min = d0;
+        s->q_max = d1;
+      }
+      changed = true;
+    }
+  }
+
+  /* Per-series line style & color updates: "gss": [[si, style, color, dash?, fill?, fill_col?], ...] */
+  if (json_get_t(obj, len, "gss", PUI_J_ARR, &arr_v)) {
+    size_t cur = 0;
+    pui_jval_t v[6];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 6)) != 0) {
+      int32_t si = 0, st = 0;
+      if (nv < 3 || !jval_i32_in(&v[0], 0, PUI_GRAPH_MAX_SERIES - 1, &si)) continue;
+      pui_graph_series_t *s = &target_g->series[si];
+      uint8_t old_col = s->color;
+      if (jval_i32_in(&v[1], 1, 8, &st)) s->style = (uint8_t)st;
+      uint8_t nc = 0;
+      if (val_color(&v[2], &nc) && nc != PUI_COLOR_CLEAR) s->color = nc;
+      if (nv >= 4) s->dash = parse_dash_val(&v[3], s->dash);
+      if (s->style == PUI_GST_DASHED && s->dash == 0) s->dash = pui_dash_pack(4, 2);
+      int32_t fl = 0;
+      if (nv >= 5 && pui_json_val_int(&v[4], &fl)) s->fill = (uint8_t)clamp_i32(fl, 0, 5);
+      if (nv >= 6 && val_color(&v[5], &nc) && nc != PUI_COLOR_CLEAR) s->fill_color = nc;
+      else if (nv < 6 && s->color != old_col) s->fill_color = pui_dim_argb(s->color);
+      changed = true;
+    }
+  }
+
+  /* Graph point arrays: "g": [[el_id, series_idx, b64_pts, replace_flag?], ...] */
+  if (json_get_t(obj, len, "g", PUI_J_ARR, &arr_v)) {
+    size_t cur = 0;
+    pui_jval_t v[4];
+    uint8_t nv;
+    uint8_t appended_max = 0;
+    uint8_t stride_live_max = 0;
+    uint8_t skipped_live_max = 0;
+    bool any_replaced = false;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 4)) != 0) {
+      int32_t si = 0, repl = 0;
+      int n = decode_g_tup(v, nv, PUI_GRAPH_MAX_SERIES - 1, &si, &repl);
+      if (n < 0) continue;
+      if ((uint8_t)si >= target_g->series_count) target_g->series_count = (uint8_t)(si + 1);
+      pui_graph_series_t *s = &target_g->series[si];
+
+      if (repl != 0) {
+        if ((gsy_has_d_mask & (1u << si)) && !(gsy_has_q_mask & (1u << si))) {
+          s->q_min = s->d_min;
+          s->q_max = s->d_max;
+        }
+        if (has_gy && !has_gq) {
+          target_g->q_min = target_g->y_min;
+          target_g->q_max = target_g->y_max;
+        }
+      }
+
+      if (n == 0) {
+        if (repl != 0) { s->count = 0; any_replaced = true; changed = true; }
+        continue;
+      }
+      if (repl != 0 || s->count == 0) {
+        push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, s_tmp_gpts, n, true);
+        if (repl != 0) any_replaced = true;
+      } else if (target_g->nav_enabled && (target_g->buf_end_age > 0u || target_g->pan_offset > 0u)) {
+        if ((uint8_t)n > skipped_live_max) skipped_live_max = (uint8_t)n;
+      } else if (target_g->nav_enabled && target_g->stride > 1u) {
+        if ((uint32_t)target_g->live_accum + (uint32_t)n >= (uint32_t)target_g->stride) {
+          push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, &s_tmp_gpts[n - 1], 1, false);
+        } else {
+          s->pts[s->count - 1] = s_tmp_gpts[n - 1];
+        }
+        if ((uint8_t)n > stride_live_max) stride_live_max = (uint8_t)n;
+      } else {
+        push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, s_tmp_gpts, n, false);
+        if ((uint8_t)n > appended_max) appended_max = (uint8_t)n;
+      }
+      changed = true;
+    }
+    if (any_replaced || has_new_window) target_g->live_accum = 0u;
+    if (stride_live_max > 0u) {
+      uint32_t acc = (uint32_t)target_g->live_accum + (uint32_t)stride_live_max;
+      target_g->live_accum = (acc >= (uint32_t)target_g->stride) ? 0u : (uint16_t)acc;
+    }
+    if (skipped_live_max > 0u) target_g->buf_end_age += (uint32_t)skipped_live_max;
+    uint32_t add_hist = stride_live_max ? stride_live_max
+                      : (appended_max ? appended_max : skipped_live_max);
+    if (add_hist > 0u && !has_gtot && target_g->total_hist > 0u) {
+      target_g->total_hist += add_hist;
+    }
+    /* Zero-jump stitch when a lookahead/stride window replaces the buffer */
+    if (any_replaced && has_new_window && target_g->nav_enabled) {
+      uint16_t new_str = target_g->stride ? target_g->stride : 1u;
+      uint8_t mask = target_g->series_mask ? target_g->series_mask : 0x1Fu;
+      uint8_t max_c = 0, any_c = 0;
+      for (uint8_t i = 0; i < target_g->series_count && i < PUI_GRAPH_MAX_SERIES; i++) {
+        uint8_t sc = target_g->series[i].count;
+        if (sc > any_c) any_c = sc;
+        if ((mask & (1u << i)) && sc > max_c) max_c = sc;
+      }
+      if (max_c == 0) max_c = any_c;
+      if (max_c == 0u) {
+        target_g->pan_offset = 0u;
+      } else {
+        if (prev_abs_span > 0u) {
+          uint32_t nv32 = (prev_abs_span + (uint32_t)new_str / 2u) / (uint32_t)new_str;
+          if (nv32 < 8u) nv32 = 8u;
+          if (nv32 > max_c && max_c >= 8u) nv32 = max_c;
+          if (nv32 > PUI_GRAPH_MAX_PTS) nv32 = PUI_GRAPH_MAX_PTS;
+          target_g->view_count = (uint8_t)nv32;
+        }
+        uint8_t vis = (target_g->view_count > 0 && target_g->view_count < max_c) ? target_g->view_count : max_c;
+        uint16_t max_pan = (max_c > vis) ? (uint16_t)(max_c - vis) : 0u;
+        if (prev_abs_age <= target_g->buf_end_age) {
+          target_g->pan_offset = 0u;
+        } else {
+          uint32_t np = (prev_abs_age - target_g->buf_end_age + (uint32_t)new_str / 2u) / (uint32_t)new_str;
+          target_g->pan_offset = (uint16_t)(np > max_pan ? max_pan : np);
+        }
+      }
+    }
+  }
+
+  /* Dynamic Y-axis reference lines: "y": [[el_id, line_id, y_u8, style, col, lbl?, ax?, [on,gap]?], ...] */
+  if (json_get_t(obj, len, "y", PUI_J_ARR, &arr_v)) {
+    size_t cur = 0;
+    pui_jval_t v[8];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 8)) != 0) {
+      int32_t lid = 0, yu = 0, st = 3, ax = 0;
+      if (nv < 3 || !jval_i32_in(&v[1], 0, PUI_GRAPH_MAX_YLINES - 1, &lid) ||
+          !pui_json_val_int(&v[2], &yu)) continue;
+      if (yu >= 255) {
+        if ((uint8_t)lid < target_g->yline_count) {
+          target_g->ylines[lid].label[0] = '\0';
+          target_g->ylines[lid].color = PUI_COLOR_CLEAR;
+          if ((uint8_t)(lid + 1) == target_g->yline_count) target_g->yline_count--;
+        }
+        changed = true;
+        continue;
+      }
+      if ((uint8_t)lid >= target_g->yline_count) target_g->yline_count = (uint8_t)(lid + 1);
+      pui_graph_yline_t *yl = &target_g->ylines[lid];
+      yl->has_val = false;
+      yl->y_norm = (uint8_t)(yu < 0 ? 0 : yu);
+      if (nv >= 4 && pui_json_val_int(&v[3], &st)) {
+        yl->dash = (st == 1 || st == 2) ? 0 : (st == 4 ? pui_dash_pack(1, 2) : pui_dash_pack(4, 3));
+      }
+      if (nv >= 5) yl->color = pui_parse_color(v[4].p, v[4].len);
+      tup_str(v, nv, 5, yl->label, sizeof(yl->label));
+      if (nv >= 7 && pui_json_val_int(&v[6], &ax)) yl->align_right = (ax != 0);
+      if (nv >= 8 && v[7].type == PUI_J_ARR) yl->dash = parse_dash_val(&v[7], yl->dash);
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 /* ---- Canonical Tuple-Array Values & Patches (`t`/`b`/`r`/`g`/`y`/`a`) ---- */
 static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr,
                                   pui_home_t *home, int8_t widget_idx) {
@@ -1414,7 +1848,7 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
   /* Resolve optional `"w":["mod","wid"]` home widget target */
   pui_jval_t warr;
   if (home && home->count > 0 && widget_idx < 0 &&
-      pui_json_get(obj, len, "w", &warr) && warr.type == PUI_J_ARR) {
+      json_get_t(obj, len, "w", PUI_J_ARR, &warr)) {
     pui_jval_t wv[2];
     char mod[16] = {0}, wid[16] = {0}, key[20] = {0};
     if (json_arr_unpack(&warr, wv, 2) == 2 &&
@@ -1445,71 +1879,56 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
 
   /* 1. `"t"`: [[el_id, text, col_or_sub?, sub?], ...] */
   bool had_widget_t0 = false;
-  pui_jval_t tv;
-  if (pui_json_get(obj, len, "t", &tv) && tv.type == PUI_J_ARR) {
+  pui_jval_t arr_v;
+  if (json_get_t(obj, len, "t", PUI_J_ARR, &arr_v)) {
     size_t cur = 0;
-    pui_jval_t tup;
-    while (pui_json_arr_next(tv.p, tv.len, &cur, &tup)) {
-      if (tup.type != PUI_J_ARR) continue;
-      pui_jval_t v[4];
-      uint8_t nv = json_arr_unpack(&tup, v, 4);
+    pui_jval_t v[4];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 4)) != 0) {
       if (nv < 2) continue;
       int32_t eid_n = -1;
-      char eid[16] = {0}, txt[36] = {0};
-      val_to_id(&v[0], &eid_n, eid, sizeof(eid));
+      char txt[36] = {0};
+      pui_elem_t *el = find_scr_elem(scr_ok, scr, &v[0], &eid_n);
       pui_json_val_str(&v[1], txt, sizeof(txt));
 
-      if (scr_ok && scr->kind == PUI_KIND_CANVAS) {
-        pui_elem_t *el = find_canvas_elem(&scr->u.canvas, eid);
-        if (el) {
-          if (el->type == PUI_EL_CARD || el->type == PUI_EL_KV ||
-              (el->type == PUI_EL_BUTTON && el->t[0])) {
-            copy_str(el->v, sizeof(el->v), txt);
-            if (el->type == PUI_EL_BUTTON) {
-              if (strcmp(el->v, "ON") == 0) el->flags |= PUI_EL_FLAG_ON;
-              else if (strcmp(el->v, "OFF") == 0) el->flags &= (uint8_t)~PUI_EL_FLAG_ON;
-            }
-          } else {
-            copy_str(el->t, sizeof(el->t), txt);
+      if (el) {
+        if (el->type == PUI_EL_CARD || el->type == PUI_EL_KV ||
+            (el->type == PUI_EL_BUTTON && el->t[0])) {
+          copy_str(el->v, sizeof(el->v), txt);
+          if (el->type == PUI_EL_BUTTON) {
+            if (strcmp(el->v, "ON") == 0) el->flags |= PUI_EL_FLAG_ON;
+            else if (strcmp(el->v, "OFF") == 0) el->flags &= (uint8_t)~PUI_EL_FLAG_ON;
           }
-          if (nv >= 3) {
-            if (v[2].type == PUI_J_NUM) {
-              uint8_t c8 = pui_parse_color(v[2].p, v[2].len);
-              if (el->type == PUI_EL_HEADER) {
-                if (c8 != PUI_COLOR_WHITE) el->bg_color = c8;
-              } else {
-                el->color = c8;
-              }
-            } else if (v[2].type == PUI_J_STR) {
-              if (el->type == PUI_EL_HEADER) pui_json_val_str(&v[2], el->v, sizeof(el->v));
-              else pui_json_val_str(&v[2], el->s, sizeof(el->s));
-            }
-          }
-          if (nv >= 4 && v[3].type == PUI_J_STR) {
-            if (el->type == PUI_EL_HEADER) pui_json_val_str(&v[3], el->v, sizeof(el->v));
-            else pui_json_val_str(&v[3], el->s, sizeof(el->s));
-          }
-          changed |= PUI_PATCH_SCREEN;
+        } else {
+          copy_str(el->t, sizeof(el->t), txt);
         }
+        for (uint8_t k = 2; k < nv; k++) {
+          if (k == 2 && v[2].type == PUI_J_NUM) {
+            uint8_t c8 = pui_parse_color(v[2].p, v[2].len);
+            if (el->type == PUI_EL_HEADER) { if (c8 != PUI_COLOR_WHITE) el->bg_color = c8; }
+            else el->color = c8;
+          } else if (v[k].type == PUI_J_STR) {
+            if (el->type == PUI_EL_HEADER) pui_json_val_str(&v[k], el->v, sizeof(el->v));
+            else pui_json_val_str(&v[k], el->s, sizeof(el->s));
+          }
+        }
+        changed |= PUI_PATCH_SCREEN;
       }
       if (home && widget_idx >= 0 && widget_idx < (int8_t)home->count) {
         pui_widget_t *w = &home->widgets[widget_idx];
-        if (eid_n == 1 || strcmp(eid, "1") == 0) {
+        char eid_s[8] = {0};
+        if (eid_n < 0) pui_json_val_str(&v[0], eid_s, sizeof(eid_s));
+        if (eid_n == 1 || strcmp(eid_s, "1") == 0) {
           copy_str(w->sub, sizeof(w->sub), txt);
-        } else if (eid_n == 2 || strcmp(eid, "2") == 0) {
+        } else if (eid_n == 2 || strcmp(eid_s, "2") == 0) {
           copy_str(w->sub2, sizeof(w->sub2), txt);
-          if (nv >= 3 && v[2].type == PUI_J_NUM) {
-            w->sub2_color = pui_parse_color(v[2].p, v[2].len);
-          }
+          if (nv >= 3) val_color(&v[2], &w->sub2_color);
         } else {
           had_widget_t0 = true;
           copy_str(w->val, sizeof(w->val), txt);
-          if (nv >= 3) {
-            if (v[2].type == PUI_J_NUM) w->color = pui_parse_color(v[2].p, v[2].len);
-            else if (v[2].type == PUI_J_STR) pui_json_val_str(&v[2], w->sub, sizeof(w->sub));
-          }
-          if (nv >= 4 && v[3].type == PUI_J_STR) {
-            pui_json_val_str(&v[3], w->sub, sizeof(w->sub));
+          for (uint8_t k = 2; k < nv; k++) {
+            if (k == 2 && v[2].type == PUI_J_NUM) w->color = pui_parse_color(v[2].p, v[2].len);
+            else if (v[k].type == PUI_J_STR) pui_json_val_str(&v[k], w->sub, sizeof(w->sub));
           }
         }
         changed |= PUI_PATCH_HOME;
@@ -1518,44 +1937,37 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
   }
 
   /* 2. `"b"`: [[el_id, pct, fg_col?, val_str?], ...] */
-  pui_jval_t bv;
-  if (pui_json_get(obj, len, "b", &bv) && bv.type == PUI_J_ARR) {
+  if (json_get_t(obj, len, "b", PUI_J_ARR, &arr_v)) {
     size_t cur = 0;
-    pui_jval_t tup;
-    while (pui_json_arr_next(bv.p, bv.len, &cur, &tup)) {
-      if (tup.type != PUI_J_ARR) continue;
-      pui_jval_t v[4];
-      uint8_t nv = json_arr_unpack(&tup, v, 4);
+    pui_jval_t v[4];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 4)) != 0) {
       if (nv < 2) continue;
       int32_t pct = 0;
-      char eid[16] = {0};
-      val_to_id(&v[0], NULL, eid, sizeof(eid));
+      pui_elem_t *el = find_scr_elem(scr_ok, scr, &v[0], NULL);
       pui_json_val_int(&v[1], &pct);
-      if (pct < 0) pct = 0;
-      if (pct > 100) pct = 100;
+      pct = clamp_i32(pct, 0, 100);
 
-      if (scr_ok && scr->kind == PUI_KIND_CANVAS) {
-        pui_elem_t *el = find_canvas_elem(&scr->u.canvas, eid);
-        if (el) {
-          el->num = pct;
-          if (nv >= 3 && v[2].type == PUI_J_NUM) el->color = pui_parse_color(v[2].p, v[2].len);
-          if (nv >= 4 && v[3].type == PUI_J_STR) pui_json_val_str(&v[3], el->v, sizeof(el->v));
-          changed |= PUI_PATCH_SCREEN;
-        }
+      if (el) {
+        el->num = pct;
+        tup_num_col(v, nv, 2, &el->color);
+        tup_str(v, nv, 3, el->v, sizeof(el->v));
+        changed |= PUI_PATCH_SCREEN;
       }
       if (home && widget_idx >= 0 && widget_idx < (int8_t)home->count) {
         pui_widget_t *w = &home->widgets[widget_idx];
         w->bar_pct = (int8_t)pct;
-        if (nv >= 3 && v[2].type == PUI_J_NUM) w->color = pui_parse_color(v[2].p, v[2].len);
+        tup_num_col(v, nv, 2, &w->color);
         if (w->style == PUI_WSTYLE_HERO_BAR) {
-          if (nv >= 4 && v[3].type == PUI_J_STR) pui_json_val_str(&v[3], w->sub, sizeof(w->sub));
+          tup_str(v, nv, 3, w->sub, sizeof(w->sub));
           if (!had_widget_t0 &&
               (!w->val[0] || (w->val[0] >= '0' && w->val[0] <= '9' && strchr(w->val, '%') != NULL))) {
             snprintf(w->val, sizeof(w->val), "%ld%%", (long)pct);
           }
         } else {
-          if (nv >= 4 && v[3].type == PUI_J_STR) pui_json_val_str(&v[3], w->val, sizeof(w->val));
-          else if (!w->val[0]) snprintf(w->val, sizeof(w->val), "%ld%%", (long)pct);
+          if (!tup_str(v, nv, 3, w->val, sizeof(w->val)) && !w->val[0]) {
+            snprintf(w->val, sizeof(w->val), "%ld%%", (long)pct);
+          }
         }
         changed |= PUI_PATCH_HOME;
       }
@@ -1563,257 +1975,59 @@ static uint8_t apply_tuple_arrays(const char *obj, size_t len, pui_screen_t *scr
   }
 
   /* 3. `"r"`: [[row_idx, sub, badge?, bc?], ...] */
-  pui_jval_t rv;
-  if (scr_ok && scr->kind == PUI_KIND_MENU &&
-      pui_json_get(obj, len, "r", &rv) && rv.type == PUI_J_ARR) {
+  if (scr_ok && scr->kind == PUI_KIND_MENU && json_get_t(obj, len, "r", PUI_J_ARR, &arr_v)) {
     size_t cur = 0;
-    pui_jval_t tup;
-    while (pui_json_arr_next(rv.p, rv.len, &cur, &tup)) {
-      if (tup.type != PUI_J_ARR) continue;
-      pui_jval_t v[4];
-      uint8_t nv = json_arr_unpack(&tup, v, 4);
+    pui_jval_t v[4];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 4)) != 0) {
       int32_t ridx = -1;
-      if (nv < 2 || !pui_json_val_int(&v[0], &ridx)) continue;
-      if (ridx < 0 || ridx >= (int32_t)scr->u.menu.row_count) continue;
+      if (nv < 2 || !jval_i32_in(&v[0], 0, (int32_t)scr->u.menu.row_count - 1, &ridx)) continue;
       pui_menu_row_t *row = &scr->u.menu.rows[ridx];
-      if (v[1].type == PUI_J_STR) { pui_json_val_str(&v[1], row->sub, sizeof(row->sub)); changed |= PUI_PATCH_SCREEN; }
-      if (nv >= 3 && v[2].type == PUI_J_STR) { pui_json_val_str(&v[2], row->badge, sizeof(row->badge)); changed |= PUI_PATCH_SCREEN; }
-      if (nv >= 4 && v[3].type == PUI_J_NUM) { row->badge_color = pui_parse_color(v[3].p, v[3].len); changed |= PUI_PATCH_SCREEN; }
+      if (tup_str(v, nv, 1, row->sub, sizeof(row->sub)) |
+          tup_str(v, nv, 2, row->badge, sizeof(row->badge)) |
+          tup_num_col(v, nv, 3, &row->badge_color)) {
+        changed |= PUI_PATCH_SCREEN;
+      }
     }
   }
 
-  /* 4. `"g"`: [[el_id, series_idx, b64_pts, replace_flag?], ...] + optional `"gm"`/`"gage"`/`"gstr"`/`"gtot"` */
-  uint32_t prev_abs_age = 0;
-  uint32_t prev_abs_span = 0;
-  bool     has_new_window = false;
-  bool     has_gtot = false;
+  /* 4 & 5. Graph patches ("g"/"gm"/"gage"/"gstr"/"gtot"/"gview"/"gpan"/"ymin"/"ymax"/"gsep"/"gy"/"gq"/"gsy"/"gss"/"y") */
   if (target_g) {
-    uint16_t old_str = target_g->stride ? target_g->stride : 1u;
-    prev_abs_age = target_g->buf_end_age + (uint32_t)target_g->pan_offset * old_str;
-    prev_abs_span = (uint32_t)target_g->view_count * old_str;
-    int32_t gm = 0;
-    uint32_t gu = 0;
-    if (pui_json_get_int(obj, len, "gm", &gm)) {
-      uint8_t new_mask = (uint8_t)(gm & 0x1F);
-      for (uint8_t i = 0; i < PUI_GRAPH_MAX_SERIES; i++) {
-        if (!(new_mask & (1u << i))) {
-          target_g->series[i].count = 0;
-        }
-      }
-      target_g->series_mask = new_mask;
+    if (pui_apply_graph_patch(obj, len, target_g)) {
       changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
     }
-    if (pui_json_get_uint(obj, len, "gtot", &gu)) {
-      target_g->total_hist = gu;
-      has_gtot = true;
-    }
-    if (pui_json_get_uint(obj, len, "gage", &gu)) {
-      target_g->buf_end_age = gu;
-      has_new_window = true;
-      changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
-    }
-    if (pui_json_get_uint(obj, len, "gstr", &gu) && gu >= 1u && gu <= 3600u) {
-      target_g->stride = (uint16_t)gu;
-      has_new_window = true;
-      changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
-    }
-    if (pui_json_get_int(obj, len, "gview", &gm) && gm >= 8 && gm <= PUI_GRAPH_MAX_PTS) {
-      target_g->view_count = (uint8_t)gm;
-      changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
-    }
-    if (pui_json_get_int(obj, len, "gpan", &gm) && gm >= 0) {
-      target_g->pan_offset = (uint16_t)gm;
-      has_new_window = false; /* explicit pan overrides stitch */
-      changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
-    }
-    pui_json_get_str(obj, len, "ymin", target_g->y_min_lbl, sizeof(target_g->y_min_lbl));
-    pui_json_get_str(obj, len, "ymax", target_g->y_max_lbl, sizeof(target_g->y_max_lbl));
-  }
-  pui_jval_t gv;
-  if ((target_g || target_mg) && pui_json_get(obj, len, "g", &gv) && gv.type == PUI_J_ARR) {
+  } else if (target_mg && json_get_t(obj, len, "g", PUI_J_ARR, &arr_v)) {
     size_t cur = 0;
-    pui_jval_t tup;
-    uint8_t appended_max = 0;
-    uint8_t stride_live_max = 0;
-    uint8_t skipped_live_max = 0;
-    bool any_replaced = false;
-    while (pui_json_arr_next(gv.p, gv.len, &cur, &tup)) {
-      if (tup.type != PUI_J_ARR) continue;
-      pui_jval_t v[4];
-      uint8_t nv = json_arr_unpack(&tup, v, 4);
+    pui_jval_t v[4];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 4)) != 0) {
       int32_t si = 0, repl = 0;
-      if (nv < 3 || !pui_json_val_int(&v[1], &si) || v[2].type != PUI_J_STR || v[2].len < 2) continue;
-      if (nv >= 4) pui_json_val_int(&v[3], &repl);
-
-      int n = pui_base64_decode(v[2].p + 1, v[2].len - 2, s_tmp_gpts, PUI_GRAPH_MAX_PTS);
+      int n = decode_g_tup(v, nv, PUI_MINI_SERIES - 1, &si, &repl);
       if (n < 0) continue;
-
-      if (target_mg) {
-        if (si < 0 || si >= PUI_MINI_SERIES) continue;
-        if ((uint8_t)si >= target_mg->series_count) target_mg->series_count = (uint8_t)(si + 1);
-        pui_mini_series_t *ms = &target_mg->series[si];
-        if (n > 0 || repl != 0) {
-          push_pts_u8(ms->pts, &ms->count, PUI_MINI_PTS, s_tmp_gpts, n, repl != 0);
-          changed |= PUI_PATCH_HOME;
-        }
-        continue;
+      if ((uint8_t)si >= target_mg->series_count) target_mg->series_count = (uint8_t)(si + 1);
+      pui_mini_series_t *ms = &target_mg->series[si];
+      if (n > 0 || repl != 0) {
+        push_pts_u8(ms->pts, &ms->count, PUI_MINI_PTS, s_tmp_gpts, n, repl != 0);
+        changed |= PUI_PATCH_HOME;
       }
-
-      if (si < 0 || si >= PUI_GRAPH_MAX_SERIES) continue;
-      if ((uint8_t)si >= target_g->series_count) target_g->series_count = (uint8_t)(si + 1);
-      pui_graph_series_t *s = &target_g->series[si];
-
-      if (n == 0) {
-        if (repl != 0) {
-          s->count = 0;
-          any_replaced = true;
-          changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
-        }
-        continue;
-      }
-      if (repl != 0 || s->count == 0) {
-        push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, s_tmp_gpts, n, true);
-        if (repl != 0) any_replaced = true;
-      } else if (target_g->nav_enabled && (target_g->buf_end_age > 0u || target_g->pan_offset > 0u)) {
-        /* Pin historical viewport while viewing history; age advances below */
-        if ((uint8_t)n > skipped_live_max) skipped_live_max = (uint8_t)n;
-      } else if (target_g->nav_enabled && target_g->stride > 1u) {
-        /* Zoomed-out LIVE following: update rightmost point immediately, shift every `stride` ticks */
-        if ((uint32_t)target_g->live_accum + (uint32_t)n >= (uint32_t)target_g->stride) {
-          push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, &s_tmp_gpts[n - 1], 1, false);
-        } else {
-          s->pts[s->count - 1] = s_tmp_gpts[n - 1];
-        }
-        if ((uint8_t)n > stride_live_max) stride_live_max = (uint8_t)n;
-      } else {
-        push_pts_u8(s->pts, &s->count, PUI_GRAPH_MAX_PTS, s_tmp_gpts, n, false);
-        if ((uint8_t)n > appended_max) appended_max = (uint8_t)n;
-      }
-      changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
-    }
-    if (target_g && (any_replaced || has_new_window)) {
-      target_g->live_accum = 0u;
-    }
-    if (target_g && stride_live_max > 0u) {
-      uint32_t acc = (uint32_t)target_g->live_accum + (uint32_t)stride_live_max;
-      target_g->live_accum = (acc >= (uint32_t)target_g->stride) ? 0u : (uint16_t)acc;
-      if (!has_gtot && target_g->total_hist > 0u) {
-        target_g->total_hist += (uint32_t)stride_live_max;
-      }
-    }
-    if (target_g && appended_max > 0u && !has_gtot && target_g->total_hist > 0u) {
-      target_g->total_hist += (uint32_t)appended_max;
-    }
-    if (target_g && skipped_live_max > 0u) {
-      target_g->buf_end_age += (uint32_t)skipped_live_max;
-      if (!has_gtot && target_g->total_hist > 0u) {
-        target_g->total_hist += (uint32_t)skipped_live_max;
-      }
-    }
-    /* Zero-jump stitch when a lookahead/stride window replaces the buffer */
-    if (target_g && any_replaced && has_new_window && target_g->nav_enabled) {
-      uint16_t new_str = target_g->stride ? target_g->stride : 1u;
-      uint8_t mask = target_g->series_mask ? target_g->series_mask : 0x1Fu;
-      uint8_t max_c = 0;
-      for (uint8_t i = 0; i < target_g->series_count && i < PUI_GRAPH_MAX_SERIES; i++) {
-        if ((mask & (1u << i)) && target_g->series[i].count > max_c) max_c = target_g->series[i].count;
-      }
-      if (max_c == 0) {
-        for (uint8_t i = 0; i < target_g->series_count && i < PUI_GRAPH_MAX_SERIES; i++) {
-          if (target_g->series[i].count > max_c) max_c = target_g->series[i].count;
-        }
-      }
-      if (max_c == 0u) {
-        target_g->pan_offset = 0u;
-      } else {
-        if (prev_abs_span > 0u) {
-          uint32_t nv = (prev_abs_span + (uint32_t)new_str / 2u) / (uint32_t)new_str;
-          if (nv < 8u) nv = 8u;
-          if (nv > max_c && max_c >= 8u) nv = max_c;
-          if (nv > PUI_GRAPH_MAX_PTS) nv = PUI_GRAPH_MAX_PTS;
-          target_g->view_count = (uint8_t)nv;
-        }
-        uint8_t vis = (target_g->view_count > 0 && target_g->view_count < max_c) ? target_g->view_count : max_c;
-        uint16_t max_pan = (max_c > vis) ? (uint16_t)(max_c - vis) : 0u;
-        if (prev_abs_age <= target_g->buf_end_age) {
-          target_g->pan_offset = 0u;
-        } else {
-          uint32_t np = (prev_abs_age - target_g->buf_end_age + (uint32_t)new_str / 2u) / (uint32_t)new_str;
-          target_g->pan_offset = (uint16_t)(np > max_pan ? max_pan : np);
-        }
-      }
-    }
-  }
-
-  /* 5. `"y"`: [[el_id, line_id, y_u8, style, col, lbl?, ax?, [on,gap]?], ...] */
-  pui_jval_t yv;
-  if (target_g && pui_json_get(obj, len, "y", &yv) && yv.type == PUI_J_ARR) {
-    size_t cur = 0;
-    pui_jval_t tup;
-    while (pui_json_arr_next(yv.p, yv.len, &cur, &tup)) {
-      if (tup.type != PUI_J_ARR) continue;
-      pui_jval_t v[8];
-      uint8_t nv = json_arr_unpack(&tup, v, 8);
-      int32_t lid = 0, yu = 0, st = 3, ax = 0;
-      if (nv < 3 || !pui_json_val_int(&v[1], &lid) || !pui_json_val_int(&v[2], &yu)) continue;
-      if (lid < 0 || lid >= PUI_GRAPH_MAX_YLINES) continue;
-      if (yu >= 255) {
-        if ((uint8_t)lid < target_g->yline_count) {
-          target_g->ylines[lid].label[0] = '\0';
-          target_g->ylines[lid].color = PUI_COLOR_CLEAR;
-          if ((uint8_t)(lid + 1) == target_g->yline_count) target_g->yline_count--;
-        }
-        changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
-        continue;
-      }
-      if ((uint8_t)lid >= target_g->yline_count) target_g->yline_count = (uint8_t)(lid + 1);
-      pui_graph_yline_t *yl = &target_g->ylines[lid];
-      yl->has_val = false;
-      yl->y_norm = (uint8_t)(yu < 0 ? 0 : yu);
-      if (nv >= 4 && pui_json_val_int(&v[3], &st)) {
-        if (st == 1 || st == 2) yl->dash = 0;
-        else if (st == 4) yl->dash = pui_dash_pack(1, 2);
-        else yl->dash = pui_dash_pack(4, 3);
-      }
-      if (nv >= 5) yl->color = pui_parse_color(v[4].p, v[4].len);
-      if (nv >= 6 && v[5].type == PUI_J_STR) pui_json_val_str(&v[5], yl->label, sizeof(yl->label));
-      if (nv >= 7 && pui_json_val_int(&v[6], &ax)) yl->align_right = (ax != 0);
-      if (nv >= 8 && v[7].type == PUI_J_ARR) {
-        pui_jval_t dv[2];
-        uint8_t nd = json_arr_unpack(&v[7], dv, 2);
-        int32_t on_px = 4, gap_px = 2;
-        if (nd >= 1) {
-          pui_json_val_int(&dv[0], &on_px);
-          if (nd >= 2) pui_json_val_int(&dv[1], &gap_px);
-          yl->dash = pui_dash_pack((uint8_t)(on_px < 0 ? 0 : on_px),
-                                   (uint8_t)(gap_px < 0 ? 0 : gap_px));
-        }
-      }
-      changed |= PUI_PATCH_SCREEN | PUI_PATCH_GRAPH;
     }
   }
 
   /* 6. `"a"`: [[el_id, vis_0_1, text?, col?], ...] */
-  pui_jval_t av;
-  if (scr_ok && scr->kind == PUI_KIND_CANVAS &&
-      pui_json_get(obj, len, "a", &av) && av.type == PUI_J_ARR) {
+  if (scr_ok && scr->kind == PUI_KIND_CANVAS && json_get_t(obj, len, "a", PUI_J_ARR, &arr_v)) {
     size_t cur = 0;
-    pui_jval_t tup;
-    while (pui_json_arr_next(av.p, av.len, &cur, &tup)) {
-      if (tup.type != PUI_J_ARR) continue;
-      pui_jval_t v[4];
-      uint8_t nv = json_arr_unpack(&tup, v, 4);
+    pui_jval_t v[4];
+    uint8_t nv;
+    while ((nv = json_tup_next(&arr_v, &cur, v, 4)) != 0) {
       if (nv < 2) continue;
       int32_t vis = 0;
-      char eid[16] = {0};
-      val_to_id(&v[0], NULL, eid, sizeof(eid));
+      pui_elem_t *el = find_scr_elem(scr_ok, scr, &v[0], NULL);
       pui_json_val_int(&v[1], &vis);
-      pui_elem_t *el = find_canvas_elem(&scr->u.canvas, eid);
       if (el) {
         if (vis) el->flags &= (uint8_t)~PUI_EL_FLAG_HIDDEN;
         else el->flags |= PUI_EL_FLAG_HIDDEN;
-        if (nv >= 3 && v[2].type == PUI_J_STR) pui_json_val_str(&v[2], el->t, sizeof(el->t));
-        if (nv >= 4 && v[3].type == PUI_J_NUM) el->bg_color = pui_parse_color(v[3].p, v[3].len);
+        tup_str(v, nv, 2, el->t, sizeof(el->t));
+        tup_num_col(v, nv, 3, &el->bg_color);
         changed |= PUI_PATCH_SCREEN;
       }
     }

@@ -1649,6 +1649,95 @@ static void test_anker_remount_after_pui_restart(void) {
     CHK(strstr(reply, "\"wid\":\"c1000_0\"") != NULL && strstr(reply, "\"title\":\"SOLIX C1000\"") != NULL);
 }
 
+/* ---- 10. Graph Y-Axis Scaling, Separate Y-Axes, Line Color/Style & Live Preview Modal ---- */
+static void test_graph_yscale_and_line_style(void) {
+    static pui_core_t st;
+    static anker_pui_t ap;
+    char reply[1024];
+
+    pui_core_init(&st, mock_emit, mock_save_deck, NULL);
+    pui_core_set_act_handler(&st, test_ak_act, NULL);
+    g_ak_core = &st;
+    g_ak_pui = &ap;
+
+    /* Mount USB Meter slot 0 with live samples */
+    pui_core_set_meter_meta_slot(&st, 0u, "KM003C", "SN001", 60u, 1u, true, 12500u, 2500u);
+    for (int i = 0; i < 20; i++) {
+        pui_core_push_meter_hist_slot(&st, 0u, 20000u, 1850u, 1600u, 0u, 37000u);
+    }
+    pui_core_refresh_graph_slot(&st, 0u, false);
+
+    /* 1. Graph Options has long-select lo:/meter/m_0/y0..y4, Y-Axis Scale, and Separate Y-Axes at bottom (< 950B) */
+    int n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0/opts\"}", reply, sizeof reply);
+    CHK(n > 0 && n < 960 && is_valid_json(reply));
+    CHK(strstr(reply, "\"lo\":\"/meter/m_0/y0\"") != NULL);
+    CHK(strstr(reply, "\"open\":\"/meter/m_0/y\"") != NULL);
+    CHK(strstr(reply, "Separate Y-Axes") != NULL && strstr(reply, "\"act\":26") != NULL);
+
+    /* 2. Shared Y-Axis Settings (/meter/m_0/y) shows Y Max, Y Min, AND channel Line links even when sep_y==false */
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0/y\"}", reply, sizeof reply);
+    CHK(n > 0 && n < 960 && is_valid_json(reply));
+    CHK(strstr(reply, "\"act\":\"max\"") != NULL && strstr(reply, "\"act\":\"min\"") != NULL);
+    CHK(strstr(reply, "\"open\":\"/meter/m_0/y0\"") != NULL && strstr(reply, "\"open\":\"/meter/m_0/y1\"") != NULL);
+
+    /* 3. Adjust shared Y Max -> returns graph_adjust modal with ch:-1, bound:"max", sep:0 */
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/y\",\"id\":\"max\",\"act\":\"tap\"}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply));
+    CHK(strstr(reply, "\"kind\":\"graph_adjust\"") != NULL && strstr(reply, "\"ch\":-1") != NULL &&
+        strstr(reply, "\"bound\":\"max\"") != NULL && strstr(reply, "\"sep\":0") != NULL);
+
+    /* Commit shared Y Max = 24.0 (240) -> stays shared (sep_y == false) */
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/y\",\"id\":\"max\",\"act\":\"set\",\"val\":240}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && !st.meters[0].sep_y && st.meters[0].y_max == 240);
+
+    /* 4. Per-channel Line Color & Line Style in shared mode (sep_y == false) NEVER forces sep_y ON */
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0/y1\"}", reply, sizeof reply);
+    CHK(n > 0 && n < 960 && is_valid_json(reply));
+    CHK(strstr(reply, "\"act\":\"color\"") != NULL && strstr(reply, "\"act\":\"style\"") != NULL);
+
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/y1\",\"id\":\"color\",\"act\":\"tap\"}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && strstr(reply, "\"bound\":\"color\"") != NULL && strstr(reply, "\"sep\":0") != NULL);
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/y1\",\"id\":\"color\",\"act\":\"set\",\"val\":204}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && !st.meters[0].sep_y && st.meters[0].ch_color[1] == 204u);
+
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/y1\",\"id\":\"style\",\"act\":\"tap\"}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && strstr(reply, "\"bound\":\"style\"") != NULL && strstr(reply, "\"sep\":0") != NULL);
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/y1\",\"id\":\"style\",\"act\":\"set\",\"val\":4}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && !st.meters[0].sep_y && st.meters[0].ch_style[1] == 4u);
+
+    /* 5. Saving per-channel Y Max auto-enables Separate Y-Axes and emits gsep:1 + gsy + gss */
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/y0\",\"id\":\"max\",\"act\":\"set\",\"val\":220}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && st.meters[0].sep_y && st.meters[0].ch_ymax[0] == 220);
+
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0\"}", reply, sizeof reply);
+    CHK(n > 0 && n < 960 && is_valid_json(reply));
+    CHK(strstr(reply, "\"gsep\":1") != NULL && strstr(reply, "\"gsy\":") != NULL && strstr(reply, "\"gss\":") != NULL);
+
+    /* 6. Live 1 Hz ticks emit /meter/m_0 graph patches even while active_path is /meter/m_0/y1 (live preview!) */
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0/y1\"}", reply, sizeof reply);
+    CHK(n > 0);
+    g_evt_count = 0;
+    pui_core_tick(&st, 5000u, 40u, "OK", true);
+    CHK(g_evt_count >= 1 && strcmp(g_last_topic, "pui.patch") == 0 && strstr(g_last_evt, "\"p\":\"/meter/m_0\"") != NULL);
+
+    /* 7. Toggle Separate Y-Axes back OFF via act:26 */
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0/opts\",\"id\":26}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && !st.meters[0].sep_y);
+
+    /* 8. Anker Prime 160W & C1000 support the exact same Y-axis scale + color/style spec */
+    anker_pui_init(&ap, test_ak_bus, test_ak_set, NULL);
+    anker_pui_set_dev_callbacks(&ap, test_ak_set_dev, test_ak_hist_req, NULL);
+    anker_pui_seed_p160_demo(&ap, 1u);
+    CHK(anker_pui_slot_mount(&ap, 1u) == 0);
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/anker/p160_1/graph/opts\"}", reply, sizeof reply);
+    CHK(n > 0 && n < 960 && is_valid_json(reply));
+    CHK(strstr(reply, "\"lo\":\"/anker/p160_1/graph/y0\"") != NULL && strstr(reply, "Separate Y-Axes") != NULL);
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/anker/p160_1/graph/y2\",\"id\":\"style\",\"act\":\"set\",\"val\":5}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && !ap.devs[1].sep_y && ap.devs[1].ch_style[2] == 5u);
+    n = pui_core_dispatch(&st, "pui.act", "{\"path\":\"/anker/p160_1/graph/y2\",\"id\":\"max\",\"act\":\"set\",\"val\":20}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && ap.devs[1].sep_y && ap.devs[1].ch_ymax[2] == 20);
+}
+
 int main(void) {
     test_chan_framing();
     test_attached_only_empty_boot();
@@ -1659,6 +1748,7 @@ int main(void) {
     test_watch_diag_telemetry();
     test_chan_tx_retry_and_watchdog();
     test_anker_remount_after_pui_restart();
+    test_graph_yscale_and_line_style();
     printf("pebble_ui_test: %d checks, 0 failed "
            "(empty_home=%zuB, 4dev_cold=%zuB, 4dev_warm=%zuB, max_screen=%zuB, max_act91=%zuB)\n",
            g_checks, g_empty_home_len, g_4dev_home_cold, g_4dev_home_warm,

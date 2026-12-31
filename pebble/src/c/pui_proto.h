@@ -62,9 +62,9 @@
 #define PUI_TOAST_CAP           48
 #else
 #define PUI_MAX_MENU_ROWS       10
-#define PUI_MAX_CANVAS_ELEMS    9
+#define PUI_MAX_CANVAS_ELEMS    7
 #define PUI_MAX_CATALOG_WIDGETS 8
-#define PUI_GRAPH_MAX_PTS       40
+#define PUI_GRAPH_MAX_PTS       32
 #define PUI_GRAPH_MAX_YLINES    4
 #define PUI_EL_ID_CAP           12
 #define PUI_EL_T_CAP            28
@@ -81,7 +81,7 @@
 #define PUI_TOAST_CAP           32
 #endif
 #define PUI_MAX_HOME_WIDGETS    8
-#define PUI_MAX_NAV_DEPTH       4
+#define PUI_MAX_NAV_DEPTH       6
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO) || defined(PUI_HOST_TEST)
 #define PUI_HOME_MINI_MAX       3
@@ -159,6 +159,13 @@ typedef struct {
   uint8_t color;      /* GColor8 argb */
   uint8_t fill_color; /* GColor8 argb (0 => same as color) */
   uint8_t count;      /* 0..PUI_GRAPH_MAX_PTS */
+  uint8_t y_dec;      /* 0..2 fixed-point decimals */
+  char    unit[4];    /* short unit e.g. "V", "A", "W" */
+  char    tag[4];     /* 1-3 char tag for B&W edge labels */
+  int32_t q_min;      /* quantization domain min */
+  int32_t q_max;      /* quantization domain max */
+  int32_t d_min;      /* display range min */
+  int32_t d_max;      /* display range max */
   uint8_t pts[PUI_GRAPH_MAX_PTS]; /* quantized 0..255 (0=bottom, 255=top) */
 } pui_graph_series_t;
 
@@ -182,28 +189,33 @@ typedef struct {
   uint8_t            grid_ny;
   int32_t            y_min;
   int32_t            y_max;
-  char               y_min_lbl[10];
-  char               y_max_lbl[10];
-  char               xl[14];
-  char               xr[14];
-  uint8_t            band_count;
-  pui_graph_band_t   bands[PUI_GRAPH_MAX_BANDS];
-  uint8_t            series_count;
+  int32_t            q_min;
+  int32_t            q_max;
+  uint32_t           buf_end_age; /* samples behind LIVE of buffer's rightmost point */
+  uint32_t           total_hist;  /* total server history samples available (0 = local only) */
+  uint32_t           sample_ms;   /* ms per raw sample for time labels (0 = sample count) */
   pui_graph_series_t series[PUI_GRAPH_MAX_SERIES];
-  uint8_t            yline_count;
   pui_graph_yline_t  ylines[PUI_GRAPH_MAX_YLINES];
+  pui_graph_band_t   bands[PUI_GRAPH_MAX_BANDS];
+  uint16_t           pan_offset;  /* samples scrolled back from buffer right edge */
+  uint16_t           stride;      /* decimation stride (1,2,4,10,30,60,300; 0 treated as 1) */
+  uint16_t           live_accum;  /* live tick accumulator for zoomed-out (stride > 1) live following */
+  bool               sep_y;
+  uint8_t            y_dec;
+  uint8_t            band_count;
+  uint8_t            series_count;
+  uint8_t            yline_count;
   /* Interactive Zoom / Pan / Channel Mask state (generic across all graphs) */
   bool               nav_enabled;
   bool               loading;     /* true while async historical window read is in flight */
   uint8_t            nav_mode;    /* 0 = ZOOM, 1 = PAN */
   uint8_t            view_count;  /* visible samples (8..PUI_GRAPH_MAX_PTS; 0 = all) */
-  uint16_t           pan_offset;  /* samples scrolled back from buffer right edge */
-  uint16_t           stride;      /* decimation stride (1,2,4,10,30,60,300; 0 treated as 1) */
-  uint32_t           buf_end_age; /* samples behind LIVE of buffer's rightmost point */
-  uint32_t           total_hist;  /* total server history samples available (0 = local only) */
-  uint32_t           sample_ms;   /* ms per raw sample for time labels (0 = sample count) */
-  uint16_t           live_accum;  /* live tick accumulator for zoomed-out (stride > 1) live following */
   uint8_t            series_mask; /* bit i = series[i] visible (default 0x1F) */
+  char               y_unit[4];
+  char               y_min_lbl[10];
+  char               y_max_lbl[10];
+  char               xl[14];
+  char               xr[14];
   char               opt_path[PUI_BIND_CAP];/* screen path opened on 1s Long-Select */
 } pui_graph_t;
 
@@ -211,6 +223,7 @@ typedef struct {
 #define PUI_ROW_FLAG_ACT      (1u << 0) /* invoke pui.act instead of pui.open */
 #define PUI_ROW_FLAG_DISABLED (1u << 1)
 #define PUI_ROW_FLAG_TOGGLE   (1u << 2)
+#define PUI_ROW_FLAG_LACT     (1u << 3) /* invoke pui.act on long-select instead of pui.open */
 
 typedef struct {
   uint32_t icon_hash;   /* custom 24x24 1-bit icon hash, 0=none */
@@ -219,6 +232,7 @@ typedef struct {
   char     sub[26];
   char     badge[10];
   char     target[28];
+  char     ltarget[PUI_EL_TO_CAP]; /* long-select open path or act */
   uint8_t  icon_id;     /* 1..24 built-in, 0=none */
   uint8_t  icon_color;  /* GColor8 argb */
   uint8_t  badge_color; /* GColor8 argb */
@@ -356,9 +370,10 @@ typedef struct {
 
 /* ---- Modals & Toast ---- */
 typedef enum {
-  PUI_MODAL_NONE    = 0,
-  PUI_MODAL_ADJUST  = 1,
-  PUI_MODAL_CONFIRM = 2,
+  PUI_MODAL_NONE         = 0,
+  PUI_MODAL_ADJUST       = 1,
+  PUI_MODAL_CONFIRM      = 2,
+  PUI_MODAL_GRAPH_ADJUST = 3,
 } pui_modal_kind_t;
 
 typedef enum {
@@ -374,22 +389,28 @@ typedef enum {
 } pui_adj_fmt_t;
 
 typedef struct {
-  uint8_t kind;
-  uint8_t mode;    /* pui_adj_mode_t */
-  uint8_t fmt;     /* pui_adj_fmt_t */
-  char    id[PUI_W_TITLE_CAP];
-  char    path[PUI_W_PATH_CAP + 4];
-  char    title[PUI_W_TITLE_CAP];
-  char    body[PUI_MODAL_BODY_CAP];
-  char    hint[PUI_BIND_CAP];
-  char    unit[10];
   int32_t min_val;
   int32_t max_val;
   int32_t step;
   int32_t cur_val;
+  int32_t other_val; /* paired bound value (PUI_MODAL_GRAPH_ADJUST) */
   int32_t presets[12];
+  uint8_t kind;
+  uint8_t mode;    /* pui_adj_mode_t */
+  uint8_t fmt;     /* pui_adj_fmt_t */
   uint8_t preset_count;
   bool    danger;
+  int8_t  ch;        /* -1 = shared Y-axis, 0..4 = specific series */
+  uint8_t bound;     /* 0 = min, 1 = max, 2 = color, 3 = style */
+  uint8_t dec;       /* 0..2 fixed-point decimals */
+  bool    sep_y;     /* 0 = shared, 1 = separate per-channel Y-axes */
+  char    id[PUI_W_TITLE_CAP];
+  char    path[PUI_W_PATH_CAP + 4];
+  char    gpath[PUI_W_PATH_CAP + 4];
+  char    title[PUI_W_TITLE_CAP];
+  char    body[PUI_MODAL_BODY_CAP];
+  char    hint[PUI_BIND_CAP];
+  char    unit[10];
 } pui_modal_t;
 
 typedef struct {
@@ -448,6 +469,7 @@ bool    pui_parse_modal(const char *json, size_t len, pui_modal_t *out);
 bool    pui_parse_toast(const char *json, size_t len, pui_toast_t *out);
 uint8_t pui_apply_patch(const char *json, size_t len, pui_screen_t *scr, pui_home_t *home);
 uint8_t pui_apply_values(const char *v_json, size_t v_len, pui_screen_t *scr, pui_home_t *home);
+bool    pui_apply_graph_patch(const char *json, size_t len, pui_graph_t *g);
 
 /* ---- Navigation Stack & Stale-Open Guard ---- */
 typedef struct {

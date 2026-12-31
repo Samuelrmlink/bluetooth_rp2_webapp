@@ -18,7 +18,7 @@
  */
 
 #define PUI_MAX_MOUNTS     12u
-#define PUI_MAX_SCREENS    28u
+#define PUI_MAX_SCREENS    40u
 #define PUI_MAX_WIDGETS    16u
 #define PUI_MAX_DECK       8u
 #define PUI_MAX_ICONS      12u
@@ -130,7 +130,15 @@ typedef struct {
     uint8_t  gmask;          /* bitmask: 0x03 = VBUS+IBUS default */
     uint16_t hist_head;      /* next write index in circular buffer */
     uint16_t hist_n;         /* valid sample count (0..PUI_DEMO_HIST_MAX) */
-    uint8_t  hist[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX];
+    uint8_t  hist[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX];     /* legacy default-quantized view */
+    uint16_t hist_raw[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX]; /* full-precision raw: mV, mA, mV, mV, 10mW */
+    bool     sep_y;          /* false = shared Y-axis, true = separate per-channel Y-axes */
+    int32_t  y_min;          /* shared scale min in 0.1 units (default 0 -> 0.0) */
+    int32_t  y_max;          /* shared scale max in 0.1 units (default 280 -> 28.0) */
+    int32_t  ch_ymin[PUI_DEMO_CHANS];  /* per-ch display min (V:0.1V, A:0.01A, W:1W) */
+    int32_t  ch_ymax[PUI_DEMO_CHANS];  /* per-ch display max */
+    uint8_t  ch_style[PUI_DEMO_CHANS]; /* per-ch line style 1..8 */
+    uint8_t  ch_color[PUI_DEMO_CHANS]; /* per-ch GColor8 ARGB2222 */
     uint32_t vbus_mv;
     uint32_t ibus_ma;
     uint32_t cc1_mv;
@@ -235,6 +243,7 @@ bool pui_core_load_deck_json(pui_core_t *st, const char *deck_json);
 
 /* Real USB meter telemetry & multi-hour history integration (slot-aware + slot-0 wrappers) */
 uint8_t pui_core_quant_meter_ch(uint8_t ch, uint32_t val);
+uint8_t pui_core_quant_meter_slot_raw(const pui_meter_slot_t *ms, uint8_t ch, uint32_t raw_eng);
 void    pui_core_fmt_elapsed_dhms(uint32_t secs, char *out, size_t cap);
 void    pui_core_fmt_wh(uint32_t mwh, char *out, size_t cap);
 
@@ -246,6 +255,10 @@ void pui_core_prepend_meter_hist_slot(pui_core_t *st, uint8_t slot,
                                       const uint8_t *ch0, const uint8_t *ch1,
                                       const uint8_t *ch2, const uint8_t *ch3,
                                       const uint8_t *ch4, uint16_t count);
+void pui_core_prepend_meter_hist_raw_slot(pui_core_t *st, uint8_t slot,
+                                          const uint16_t *ch0, const uint16_t *ch1,
+                                          const uint16_t *ch2, const uint16_t *ch3,
+                                          const uint16_t *ch4, uint16_t count);
 void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
                                   const char *model, const char *serial,
                                   uint32_t total_hist_s, uint16_t sps, bool streaming,

@@ -84,13 +84,13 @@ typedef struct {
     char               tx_frame[PUI_CHAN_MAX_MSG + 1u];
     char               rx_reply[PUI_CHAN_MAX_MSG + 1u];
 
-    /* Backfill / archive tail staging (up to 1024 samples x 5 channels, shared across SD jobs) */
-    uint8_t            bf_ch[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX];
+    /* Backfill / archive tail staging (up to 1024 samples x 5 channels, full-precision raw: mV/mA/10mW) */
+    uint16_t           bf_ch[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX];
     uint16_t           bf_count;
 
-    /* On-demand multi-hour SD window accumulator (up to 80 pts x 5 channels) */
+    /* On-demand multi-hour SD window accumulator (up to 80 pts x 5 channels, engineering sums) */
     uint8_t            win_ch[PUI_DEMO_CHANS][80];
-    uint32_t           win_sum[PUI_DEMO_CHANS][80];
+    uint64_t           win_sum[PUI_DEMO_CHANS][80];
     uint16_t           win_cnt[80];
 
     /* Scratch buffers for RPC parsing & session sorting (PSRAM, keeps PEX stack tiny) */
@@ -491,7 +491,7 @@ static void sd_finish(bool ok) {
         gen == s_mws->slots[slot].sd_gen) {
         pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
         if (kind == SD_JOB_BACKFILL_LIVE && !sw->viewing_archive && s_mws->bf_count > 0u) {
-            pui_core_prepend_meter_hist_slot(s_core, slot,
+            pui_core_prepend_meter_hist_raw_slot(s_core, slot,
                 s_mws->bf_ch[0], s_mws->bf_ch[1], s_mws->bf_ch[2],
                 s_mws->bf_ch[3], s_mws->bf_ch[4], s_mws->bf_count);
             char gpath[32];
@@ -502,7 +502,7 @@ static void sd_finish(bool ok) {
         } else if (kind == SD_JOB_LOAD_ARCHIVE && sw->viewing_archive) {
             pui_core_reset_meter_hist_slot(s_core, slot);
             if (s_mws->bf_count > 0u) {
-                pui_core_prepend_meter_hist_slot(s_core, slot,
+                pui_core_prepend_meter_hist_raw_slot(s_core, slot,
                     s_mws->bf_ch[0], s_mws->bf_ch[1], s_mws->bf_ch[2],
                     s_mws->bf_ch[3], s_mws->bf_ch[4], s_mws->bf_count);
             }
@@ -522,7 +522,8 @@ static void sd_finish(bool ok) {
             for (uint8_t pt = 0; pt < n_out; pt++) {
                 if (s_mws->win_cnt[pt] > 0u) {
                     for (uint8_t ch = 0; ch < PUI_DEMO_CHANS; ch++) {
-                        uint8_t q = (uint8_t)(s_mws->win_sum[ch][pt] / s_mws->win_cnt[pt]);
+                        uint32_t avg = (uint32_t)(s_mws->win_sum[ch][pt] / (uint64_t)s_mws->win_cnt[pt]);
+                        uint8_t q = pui_core_quant_meter_slot_raw(&s_core->meters[slot], ch, avg);
                         s_mws->win_ch[ch][pt] = q;
                         last_q[ch] = q;
                     }
@@ -655,29 +656,23 @@ static void sd_step_once(int rc) {
             const uint8_t *rp = s_mws->sd_buf + (size_t)i * rsz;
             if (s_sd.kind == SD_JOB_BACKFILL_LIVE || s_sd.kind == SD_JOB_LOAD_ARCHIVE) {
                 if (s_mws->bf_count < PUI_DEMO_HIST_MAX) {
-                    uint8_t q5[5];
-                    if (s_sd.kind == SD_JOB_LOAD_ARCHIVE) {
-                        uint32_t mv5[5];
-                        if (pui_meter_unpack_mrol_mv(rp, s_sd.hdr.n_channels, cm, NULL, mv5)) {
-                            for (uint8_t ch = 0; ch < 5u; ch++) {
-                                sw->arch_last_mv[ch] = mv5[ch];
-                                q5[ch] = pui_core_quant_meter_ch(ch, mv5[ch]);
-                            }
+                    uint32_t mv5[5] = { 0u, 0u, 0u, 0u, 0u };
+                    if (pui_meter_unpack_mrol_mv(rp, s_sd.hdr.n_channels, cm, NULL, mv5)) {
+                        if (s_sd.kind == SD_JOB_LOAD_ARCHIVE) {
+                            for (uint8_t ch = 0; ch < 5u; ch++) sw->arch_last_mv[ch] = mv5[ch];
                             sw->arch_have_last = true;
-                        } else {
-                            memset(q5, 0, sizeof q5);
                         }
-                    } else {
-                        (void)pui_meter_unpack_mrol_rec(rp, s_sd.hdr.n_channels, cm, NULL, q5);
                     }
                     uint16_t dst = s_mws->bf_count++;
-                    for (uint8_t ch = 0; ch < PUI_DEMO_CHANS; ch++) {
-                        s_mws->bf_ch[ch][dst] = q5[ch];
+                    for (uint8_t ch = 0; ch < 4u; ch++) {
+                        s_mws->bf_ch[ch][dst] = (mv5[ch] > 65535u) ? 65535u : (uint16_t)mv5[ch];
                     }
+                    uint32_t p10 = mv5[4] / 10u;
+                    s_mws->bf_ch[4][dst] = (p10 > 65535u) ? 65535u : (uint16_t)p10;
                 }
             } else {
-                uint8_t q5[5];
-                if (pui_meter_unpack_mrol_rec(rp, s_sd.hdr.n_channels, cm, NULL, q5)) {
+                uint32_t mv5[5];
+                if (pui_meter_unpack_mrol_mv(rp, s_sd.hdr.n_channels, cm, NULL, mv5)) {
                     uint32_t rel = s_sd.rec_cur - s_sd.rec_lo;
                     uint32_t span = s_sd.rec_hi - s_sd.rec_lo;
                     uint32_t pt = (span > 0u)
@@ -685,7 +680,7 @@ static void sd_step_once(int rc) {
                                 : 0u;
                     if (pt >= s_sd.win_n_out) pt = (uint32_t)(s_sd.win_n_out - 1u);
                     for (uint8_t ch = 0; ch < PUI_DEMO_CHANS; ch++) {
-                        s_mws->win_sum[ch][pt] += q5[ch];
+                        s_mws->win_sum[ch][pt] += (uint64_t)mv5[ch];
                     }
                     s_mws->win_cnt[pt]++;
                 }

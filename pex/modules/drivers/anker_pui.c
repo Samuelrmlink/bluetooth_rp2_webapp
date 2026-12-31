@@ -34,6 +34,7 @@ enum {
     ACT_GRAPH_OUT        = 402,
     ACT_GRAPH_SOLAR      = 403,
     ACT_GRAPH_RESET      = 404,
+    ACT_GRAPH_SEP_Y      = 405,
 
     /* Prime 160W (A2687) */
     ACT_P160_C1_TOGGLE   = 501,
@@ -51,6 +52,7 @@ enum {
     ACT_P160_G_C3        = 523,
     ACT_P160_G_RESET     = 524,
     ACT_P160_G_REFRESH   = 525,
+    ACT_P160_G_SEP_Y     = 526,
 
     ACT_GRAPH_VIEW       = 91,
 };
@@ -101,9 +103,156 @@ static uint8_t quant_w(uint16_t w, uint16_t max_w) {
     return (uint8_t)(((uint32_t)w * 250u) / (uint32_t)max_w);
 }
 
-static uint8_t quant_p160_mw(uint32_t mw) {
-    if (mw >= 160000u) return 255u;
-    return (uint8_t)((mw * 255u + 80000u) / 160000u);
+static uint8_t quant_i64_range(int64_t val, int64_t lo, int64_t hi) {
+    if (hi <= lo) hi = lo + 1ll;
+    if (val <= lo) return 0u;
+    if (val >= hi) return 255u;
+    uint64_t span = (uint64_t)(hi - lo);
+    uint64_t q = ((uint64_t)(val - lo) * 255ull + (span / 2ull)) / span;
+    return (uint8_t)(q > 255ull ? 255u : q);
+}
+
+static uint8_t c1000_quant_ch(const anker_pui_dev_t *d, uint8_t ch, uint32_t w) {
+    int64_t lo = (d->sep_y && ch < 3u) ? (int64_t)d->ch_ymin[ch] : (int64_t)d->y_min;
+    int64_t hi = (d->sep_y && ch < 3u) ? (int64_t)d->ch_ymax[ch] : (int64_t)d->y_max;
+    return quant_i64_range((int64_t)w, lo, hi);
+}
+
+static uint8_t p160_quant_ch_dw(const anker_pui_dev_t *d, uint8_t ch, uint32_t dw) {
+    int64_t lo = (int64_t)((d->sep_y && ch < 4u) ? d->ch_ymin[ch] : d->y_min) * 10ll;
+    int64_t hi = (int64_t)((d->sep_y && ch < 4u) ? d->ch_ymax[ch] : d->y_max) * 10ll;
+    return quant_i64_range((int64_t)dw, lo, hi);
+}
+
+static const char *ak_style_name(uint8_t st) {
+    static const char *const k_st[9] = {
+        "Solid 1px", "Solid 1px", "Solid 2px", "Dashed",
+        "Dotted", "Dots", "Line+Dots", "Bars", "Step"
+    };
+    return (st <= 8u) ? k_st[st] : "Solid 1px";
+}
+
+static void ak_color_name(uint8_t col, char *out, size_t cap) {
+    const char *name = NULL;
+    switch (col) {
+    case 240u: name = "Red";     break;
+    case 244u: name = "Orange";  break;
+    case 252u: name = "Yellow";  break;
+    case 204u: name = "Green";   break;
+    case 207u: name = "Cyan";    break;
+    case 199u: name = "Cobalt";  break;
+    case 195u: name = "Blue";    break;
+    case 231u: name = "Purple";  break;
+    case 243u: name = "Magenta"; break;
+    case 255u: name = "White";   break;
+    case 234u: name = "Gray";    break;
+    default: break;
+    }
+    if (name) snprintf(out, cap, "%s", name);
+    else snprintf(out, cap, "#%02X", (unsigned)col);
+}
+
+typedef struct {
+    const char *name;
+    uint8_t     icon;
+    uint8_t     def_style;
+    uint8_t     def_color;
+} ak_ch_spec_t;
+
+static const ak_ch_spec_t K_C1000_CH[3] = {
+    { "Input",  1u, 2u, COL_GREEN  },
+    { "Output", 3u, 3u, COL_YELLOW },
+    { "Solar",  5u, 7u, COL_CYAN   },
+};
+
+static const ak_ch_spec_t K_P160_CH[4] = {
+    { "Total", 1u, 2u, COL_ORANGE },
+    { "C1",    4u, 3u, COL_CYAN   },
+    { "C2",    4u, 1u, COL_GREEN  },
+    { "C3",    4u, 4u, COL_YELLOW },
+};
+
+static void anker_init_scales(anker_pui_dev_t *d, uint8_t kind) {
+    if (!d) return;
+    d->sep_y = false;
+    if (kind == ANKER_PUI_KIND_P160) {
+        d->y_min = 0;
+        d->y_max = 160;
+        for (uint8_t c = 0u; c < 4u; c++) {
+            d->ch_ymin[c]  = 0;
+            d->ch_ymax[c]  = 160;
+            d->ch_style[c] = K_P160_CH[c].def_style;
+            d->ch_color[c] = K_P160_CH[c].def_color;
+        }
+    } else {
+        d->y_min = 0;
+        d->y_max = 1800;
+        for (uint8_t c = 0u; c < 3u; c++) {
+            d->ch_ymin[c]  = 0;
+            d->ch_ymax[c]  = 1800;
+            d->ch_style[c] = K_C1000_CH[c].def_style;
+            d->ch_color[c] = K_C1000_CH[c].def_color;
+        }
+        d->ch_ymin[3]  = 0;
+        d->ch_ymax[3]  = 1800;
+        d->ch_style[3] = 1u;
+        d->ch_color[3] = COL_WHITE;
+    }
+}
+
+static bool anker_has_custom_style(const anker_pui_dev_t *d, uint8_t kind) {
+    uint8_t n = (kind == ANKER_PUI_KIND_P160) ? 4u : 3u;
+    const ak_ch_spec_t *sp = (kind == ANKER_PUI_KIND_P160) ? K_P160_CH : K_C1000_CH;
+    for (uint8_t c = 0u; c < n; c++) {
+        if (d->ch_style[c] != sp[c].def_style || d->ch_color[c] != sp[c].def_color) return true;
+    }
+    return false;
+}
+
+static size_t append_anker_scale_json(const anker_pui_dev_t *d, uint8_t kind,
+                                      bool inc_lbls, char *out, size_t cap, size_t o) {
+    uint8_t n = (kind == ANKER_PUI_KIND_P160) ? 4u : 3u;
+    const ak_ch_spec_t *sp = (kind == ANKER_PUI_KIND_P160) ? K_P160_CH : K_C1000_CH;
+    int32_t def_max = (kind == ANKER_PUI_KIND_P160) ? 160 : 1800;
+    bool need_gsy = d->sep_y;
+    for (uint8_t c = 0u; c < n && !need_gsy; c++) {
+        if (d->ch_ymin[c] != 0 || d->ch_ymax[c] != def_max) need_gsy = true;
+    }
+    char tmp[112];
+    if (inc_lbls && (d->y_min != 0 || d->y_max != def_max)) {
+        snprintf(tmp, sizeof tmp,
+                 ",\"gsep\":%u,\"gy\":[%ld,%ld],\"ymin\":\"%ldW\",\"ymax\":\"%ldW\"",
+                 d->sep_y ? 1u : 0u, (long)d->y_min, (long)d->y_max,
+                 (long)d->y_min, (long)d->y_max);
+    } else {
+        snprintf(tmp, sizeof tmp,
+                 ",\"gsep\":%u,\"gy\":[%ld,%ld]",
+                 d->sep_y ? 1u : 0u, (long)d->y_min, (long)d->y_max);
+    }
+    o = append_s(out, cap, o, tmp);
+    if (need_gsy) {
+        o = append_s(out, cap, o, ",\"gsy\":[");
+        for (uint8_t c = 0u; c < n; c++) {
+            snprintf(tmp, sizeof tmp, "%s[%u,%ld,%ld]", c ? "," : "",
+                     (unsigned)c, (long)d->ch_ymin[c], (long)d->ch_ymax[c]);
+            o = append_s(out, cap, o, tmp);
+        }
+        o = append_s(out, cap, o, "]");
+    }
+
+    if (anker_has_custom_style(d, kind)) {
+        o = append_s(out, cap, o, ",\"gss\":[");
+        bool first = true;
+        for (uint8_t c = 0u; c < n; c++) {
+            if (d->ch_style[c] == sp[c].def_style && d->ch_color[c] == sp[c].def_color) continue;
+            snprintf(tmp, sizeof tmp, "%s[%u,%u,%u]", first ? "" : ",",
+                     (unsigned)c, (unsigned)d->ch_style[c], (unsigned)d->ch_color[c]);
+            o = append_s(out, cap, o, tmp);
+            first = false;
+        }
+        o = append_s(out, cap, o, "]");
+    }
+    return o;
 }
 
 static uint16_t rd_u16_le(const uint8_t *p) {
@@ -430,23 +579,6 @@ static const char K_SCHEMA_SYSTEM[] =
     "{\"id\":4,\"t\":\"Faults\",\"icon\":12},"
     "{\"id\":5,\"t\":\"Power Save\",\"icon\":11}]}";
 
-static const char K_SCHEMA_GRAPH_OPTS[] =
-    "{\"kind\":\"menu\",\"title\":\"Power Graph\",\"rows\":["
-    "{\"id\":0,\"t\":\"Total Input W\",\"icon\":1,\"act\":401},"
-    "{\"id\":1,\"t\":\"Total Output W\",\"icon\":3,\"act\":402},"
-    "{\"id\":2,\"t\":\"Solar Input W\",\"icon\":5,\"act\":403},"
-    "{\"id\":3,\"t\":\"AC Charge Limit\",\"icon\":22,\"act\":201},"
-    "{\"id\":4,\"t\":\"Follow Live\",\"icon\":14,\"act\":404}]}";
-
-static const char K_SCHEMA_P160_GRAPH_OPTS[] =
-    "{\"kind\":\"menu\",\"title\":\"6h Graph Opts\",\"rows\":["
-    "{\"id\":0,\"t\":\"Total (W)\",\"icon\":1,\"act\":520},"
-    "{\"id\":1,\"t\":\"Port C1 (W)\",\"icon\":4,\"act\":521},"
-    "{\"id\":2,\"t\":\"Port C2 (W)\",\"icon\":4,\"act\":522},"
-    "{\"id\":3,\"t\":\"Port C3 (W)\",\"icon\":4,\"act\":523},"
-    "{\"id\":4,\"t\":\"Reset 6h View\",\"icon\":14,\"act\":524},"
-    "{\"id\":5,\"t\":\"Refresh 6h\",\"icon\":10,\"act\":525}]}";
-
 /* Relocatable Home Deck Widget Schemas */
 static const char K_WSCHEMA_C1000_HERO[] =
     "{\"el\":[{\"type\":\"bar\",\"hero\":1,\"fg\":204}]}";
@@ -495,20 +627,32 @@ static void fmt_schema_c1000_graph(const char *base, char *out, size_t cap) {
     snprintf(out, cap,
         "{\"kind\":\"canvas\",\"title\":\"C1000 Power\",\"el\":["
         "{\"id\":0,\"type\":\"header\",\"bg\":204},"
-        "{\"id\":1,\"type\":\"text\",\"font\":\"md\",\"align\":\"c\"},"
+        "{\"id\":1,\"type\":\"text\",\"font\":2,\"align\":1},"
         "{\"id\":2,\"type\":\"graph\",\"box\":{\"h_pct\":54},"
         "\"nav\":1,\"view\":32,\"mask\":7,\"dt\":1000,\"opt\":\"%s/graph/opts\","
-        "\"y_min\":\"0W\",\"y_max\":\"1800W\","
+        "\"y_dec\":0,\"y_unit\":\"W\","
         "\"grid\":{\"c\":213,\"d\":[1,4]},"
         "\"series\":["
-          "{\"st\":2,\"c\":204},"
-          "{\"st\":3,\"d\":[4,2],\"fill\":1,\"c\":252,\"fc\":244},"
-          "{\"st\":7,\"c\":207}"
-        "],"
-        "\"y_lines\":[{\"id\":0,\"y\":70,\"st\":3,\"d\":[4,3],\"c\":207,\"lbl\":\"LIM\"}]},"
+          "{\"st\":2,\"c\":204,\"u\":\"W\",\"tag\":\"IN\"},"
+          "{\"st\":3,\"d\":[4,2],\"fill\":1,\"c\":252,\"fc\":244,\"u\":\"W\",\"tag\":\"OT\"},"
+          "{\"st\":7,\"c\":207,\"u\":\"W\",\"tag\":\"SL\"}"
+        "]},"
         "{\"id\":3,\"type\":\"alert\",\"c\":240},"
         "{\"id\":4,\"type\":\"footer\",\"fg\":234,\"t\":\"SEL:Mode HOLD:Opts\"}]}",
         base);
+}
+
+static void fmt_schema_c1000_graph_opts(const char *base, char *out, size_t cap) {
+    snprintf(out, cap,
+        "{\"kind\":\"menu\",\"title\":\"Power Graph\",\"rows\":["
+        "{\"t\":\"Total Input W\",\"ic\":1,\"act\":401,\"lo\":\"%s/graph/y0\"},"
+        "{\"t\":\"Total Output W\",\"ic\":3,\"act\":402,\"lo\":\"%s/graph/y1\"},"
+        "{\"t\":\"Solar Input W\",\"ic\":5,\"act\":403,\"lo\":\"%s/graph/y2\"},"
+        "{\"t\":\"AC Charge Limit\",\"ic\":22,\"act\":201},"
+        "{\"t\":\"Follow Live\",\"ic\":14,\"act\":404},"
+        "{\"t\":\"Y-Axis Scale\",\"ic\":22,\"open\":\"%s/graph/y\"},"
+        "{\"t\":\"Separate Y-Axes\",\"ic\":22,\"act\":405,\"toggle\":true}]}",
+        base, base, base, base);
 }
 
 static void fmt_schema_p160_dash(const char *base, char *out, size_t cap) {
@@ -544,24 +688,105 @@ static void fmt_schema_p160_graph(const char *base, char *out, size_t cap) {
     snprintf(out, cap,
         "{\"kind\":\"canvas\",\"title\":\"Prime 6h\",\"el\":["
         "{\"id\":0,\"type\":\"header\",\"bg\":244},"
-        "{\"id\":1,\"type\":\"text\",\"font\":\"md\",\"align\":\"c\"},"
+        "{\"id\":1,\"type\":\"text\",\"font\":2,\"align\":1},"
         "{\"id\":2,\"type\":\"graph\",\"box\":{\"h_pct\":56},"
         "\"nav\":1,\"view\":36,\"mask\":3,\"dt\":300000,\"opt\":\"%s/graph/opts\","
-        "\"y_min\":\"0W\",\"y_max\":\"160W\","
+        "\"y_unit\":\"W\",\"q\":[0,160],"
         "\"grid\":{\"c\":213,\"d\":[1,4]},"
         "\"series\":["
-          "{\"st\":2,\"c\":244},"
-          "{\"st\":3,\"d\":[4,2],\"fill\":1,\"c\":207,\"fc\":199},"
-          "{\"st\":1,\"c\":204},"
-          "{\"st\":4,\"c\":252}"
+          "{\"st\":2,\"c\":244,\"u\":\"W\",\"tag\":\"T\"},"
+          "{\"st\":3,\"d\":[4,2],\"fill\":1,\"c\":207,\"fc\":199,\"u\":\"W\",\"tag\":\"C1\"},"
+          "{\"st\":1,\"c\":204,\"u\":\"W\",\"tag\":\"C2\"},"
+          "{\"st\":4,\"c\":252,\"u\":\"W\",\"tag\":\"C3\"}"
         "]},"
         "{\"id\":3,\"type\":\"footer\",\"fg\":234,\"t\":\"SEL:Mode HOLD:Opts\"}]}",
         base);
 }
 
+static void fmt_schema_p160_graph_opts(const char *base, char *out, size_t cap) {
+    snprintf(out, cap,
+        "{\"kind\":\"menu\",\"title\":\"6h Graph Opts\",\"rows\":["
+        "{\"t\":\"Total (W)\",\"ic\":1,\"act\":520,\"lo\":\"%s/graph/y0\"},"
+        "{\"t\":\"Port C1 (W)\",\"ic\":4,\"act\":521,\"lo\":\"%s/graph/y1\"},"
+        "{\"t\":\"Port C2 (W)\",\"ic\":4,\"act\":522,\"lo\":\"%s/graph/y2\"},"
+        "{\"t\":\"Port C3 (W)\",\"ic\":4,\"act\":523,\"lo\":\"%s/graph/y3\"},"
+        "{\"t\":\"Reset 6h View\",\"ic\":14,\"act\":524},"
+        "{\"t\":\"Refresh 6h\",\"ic\":10,\"act\":525},"
+        "{\"t\":\"Y-Axis Scale\",\"ic\":22,\"open\":\"%s/graph/y\"},"
+        "{\"t\":\"Separate Y-Axes\",\"ic\":22,\"act\":526,\"toggle\":true}]}",
+        base, base, base, base, base);
+}
+
+static void fmt_schema_anker_y(const char *base, uint8_t kind, int8_t ch, char *out, size_t cap) {
+    uint8_t n = (kind == ANKER_PUI_KIND_P160) ? 4u : 3u;
+    const ak_ch_spec_t *sp = (kind == ANKER_PUI_KIND_P160) ? K_P160_CH : K_C1000_CH;
+    if (ch < 0) {
+        size_t o = 0u;
+        o = append_s(out, cap, o,
+            "{\"kind\":\"menu\",\"title\":\"Y-Axis Scale\",\"rows\":["
+            "{\"id\":\"max\",\"t\":\"Y Max\",\"ic\":22,\"act\":\"max\"},"
+            "{\"id\":\"min\",\"t\":\"Y Min\",\"ic\":22,\"act\":\"min\"}");
+        for (uint8_t c = 0u; c < n; c++) {
+            char row[84];
+            snprintf(row, sizeof row,
+                     ",{\"t\":\"%s Line\",\"ic\":%u,\"open\":\"%s/graph/y%u\"}",
+                     sp[c].name, (unsigned)sp[c].icon, base, (unsigned)c);
+            o = append_s(out, cap, o, row);
+        }
+        o = append_s(out, cap, o,
+            ",{\"id\":\"reset\",\"t\":\"Reset Default\",\"ic\":14,\"act\":\"reset\"}]}");
+    } else {
+        uint8_t c = (uint8_t)ch;
+        snprintf(out, cap,
+            "{\"kind\":\"menu\",\"title\":\"%s Scale\",\"rows\":["
+            "{\"id\":\"max\",\"t\":\"Y Max\",\"ic\":22,\"act\":\"max\"},"
+            "{\"id\":\"min\",\"t\":\"Y Min\",\"ic\":22,\"act\":\"min\"},"
+            "{\"id\":\"color\",\"t\":\"Line Color\",\"ic\":15,\"act\":\"color\"},"
+            "{\"id\":\"style\",\"t\":\"Line Style\",\"ic\":10,\"act\":\"style\"},"
+            "{\"id\":\"reset\",\"t\":\"Reset Default\",\"ic\":14,\"act\":\"reset\"}]}",
+            sp[c].name);
+    }
+}
+
+static void fmt_vals_anker_y(const anker_pui_dev_t *d, uint8_t kind, int8_t ch, char *out, size_t cap) {
+    uint8_t n = (kind == ANKER_PUI_KIND_P160) ? 4u : 3u;
+    int32_t def_max = (kind == ANKER_PUI_KIND_P160) ? 160 : 1800;
+    if (ch < 0) {
+        size_t o = 0u;
+        char head[96];
+        snprintf(head, sizeof head,
+                 "{\"r\":[[0,\"%ldW\",\"EDIT\",207],[1,\"%ldW\",\"EDIT\",207]",
+                 (long)d->y_max, (long)d->y_min);
+        o = append_s(out, cap, o, head);
+        for (uint8_t c = 0u; c < n; c++) {
+            char cname[12], row[72];
+            ak_color_name(d->ch_color[c], cname, sizeof cname);
+            snprintf(row, sizeof row, ",[%u,\"%s \xC2\xB7 %s\",\"LINE\",%u]",
+                     (unsigned)(2u + c), cname, ak_style_name(d->ch_style[c]),
+                     (unsigned)d->ch_color[c]);
+            o = append_s(out, cap, o, row);
+        }
+        char tail[48];
+        snprintf(tail, sizeof tail, ",[%u,\"0-%ldW\",\"RST\",252]]}",
+                 (unsigned)(2u + n), (long)def_max);
+        o = append_s(out, cap, o, tail);
+    } else {
+        uint8_t c = (uint8_t)ch;
+        char cname[12];
+        ak_color_name(d->ch_color[c], cname, sizeof cname);
+        snprintf(out, cap,
+            "{\"r\":[[0,\"%ldW\",\"EDIT\",207],[1,\"%ldW\",\"EDIT\",207],"
+            "[2,\"%s\",\"EDIT\",%u],[3,\"%s\",\"EDIT\",207],"
+            "[4,\"0-%ldW\",\"RST\",252]]}",
+            (long)d->ch_ymax[c], (long)d->ch_ymin[c],
+            cname, (unsigned)d->ch_color[c],
+            ak_style_name(d->ch_style[c]), (long)def_max);
+    }
+}
+
 /* ---- C1000 History & Value Builders ---- */
 
-static uint8_t c1000_hist_at_age(const anker_pui_dev_t *d, uint8_t ch, uint16_t age) {
+static uint16_t c1000_hist_at_age(const anker_pui_dev_t *d, uint8_t ch, uint16_t age) {
     if (d->hist_n == 0u) return 0u;
     if (age >= d->hist_n) age = (uint16_t)(d->hist_n - 1u);
     uint16_t idx = (uint16_t)((d->hist_head + ANKER_PUI_HIST_MAX - 1u - age) % ANKER_PUI_HIST_MAX);
@@ -586,7 +811,30 @@ static uint8_t c1000_hist_slice(const anker_pui_dev_t *d, uint8_t ch, uint16_t e
             uint16_t a = (uint16_t)(base + k);
             if (a < d->hist_n) { sum += c1000_hist_at_age(d, ch, a); cnt++; }
         }
-        out[i] = cnt ? (uint8_t)(sum / cnt) : 0u;
+        uint32_t avg_w = cnt ? (sum / cnt) : 0u;
+        out[i] = c1000_quant_ch(d, ch, avg_w);
+    }
+    return (uint8_t)n;
+}
+
+static uint8_t c1000_hist_slice_fixed(const anker_pui_dev_t *d, uint8_t ch, uint16_t end_age,
+                                      uint16_t stride, uint8_t max_pts, uint8_t *out) {
+    if (d->hist_n == 0u || max_pts == 0u || end_age >= d->hist_n) return 0u;
+    if (stride == 0u) stride = 1u;
+    uint16_t avail = (uint16_t)(d->hist_n - end_age);
+    uint16_t n = (uint16_t)(avail / stride);
+    if (n == 0u && avail > 0u) n = 1u;
+    if (n > max_pts) n = max_pts;
+    for (uint8_t i = 0; i < (uint8_t)n; i++) {
+        uint16_t base = (uint16_t)(end_age + (uint16_t)(n - 1u - i) * stride);
+        uint32_t sum = 0u;
+        uint16_t cnt = 0u;
+        for (uint16_t k = 0; k < stride; k++) {
+            uint16_t a = (uint16_t)(base + k);
+            if (a < d->hist_n) { sum += c1000_hist_at_age(d, ch, a); cnt++; }
+        }
+        uint16_t avg_w = cnt ? (uint16_t)(sum / cnt) : 0u;
+        out[i] = quant_w(avg_w, 1800u);
     }
     return (uint8_t)n;
 }
@@ -790,43 +1038,66 @@ static void fmt_vals_system(const anker_c1000_state_t *s, char *out, size_t cap)
         (unsigned)(s->power_saving_mode ? COL_GREEN : COL_DKGRAY));
 }
 
+static uint8_t c1000_count_bits(uint8_t m) {
+    uint8_t c = 0u;
+    for (uint8_t i = 0; i < 3u; i++) if (m & (1u << i)) c++;
+    return c ? c : 1u;
+}
+
 static void fmt_vals_c1000_graph(const anker_pui_dev_t *d, char *out, size_t cap) {
     const anker_c1000_state_t *s = &d->c1000;
-    char g_arr[240];
-    build_c1000_graph_series_json(d, 0u, 1u, 24u, g_arr, sizeof g_arr);
-    uint8_t lim_y = quant_w(s->ac_charge_power_w, 1800u);
-    bool alert = (s->fault_major || s->fault_minor || s->device_error_code || s->battery_pct <= 15u);
-    const char *atxt = (s->fault_major || s->fault_minor || s->device_error_code) ? "FAULT" : "LOW BATT";
     uint8_t gm = d->graph_mask ? (uint8_t)(d->graph_mask & 0x07u) : 0x07u;
+    uint8_t n_ch = c1000_count_bits(gm);
+    bool custom = anker_has_custom_style(d, ANKER_PUI_KIND_C1000);
+    uint8_t cold_pts = (n_ch <= 1u) ? 36u : (n_ch == 2u ? 18u : (custom ? 3u : 9u));
+    char g_arr[240];
+    build_c1000_graph_series_json(d, 0u, 1u, cold_pts, g_arr, sizeof g_arr);
+    uint8_t lim_y = quant_i64_range((int64_t)s->ac_charge_power_w,
+                                    (int64_t)d->y_min, (int64_t)d->y_max);
+    if (lim_y > 254u) lim_y = 254u;
+    bool alert = (s->fault_major || s->fault_minor || s->device_error_code || s->battery_pct <= 15u);
+    const char *atxt = !alert ? ""
+                     : ((s->fault_major || s->fault_minor || s->device_error_code) ? "FAULT" : "LOW BATT");
     snprintf(out, cap,
         "{\"t\":[[0,\"C1000 POWER\",%u,\"%u%%\"],"
-        "[1,\"IN %uW  OUT %uW\"]],"
-        "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gtot\":%u,"
-        "\"g\":%s,"
-        "\"y\":[[2,0,%u,3,207,\"LIM %uW\",0,[4,3]]],"
-        "\"a\":[[3,%d,\"%s\",240]]}",
+        "[1,\"IN %uW OUT %uW\"]],"
+        "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gtot\":%u",
         (unsigned)(s->streaming ? COL_GREEN : COL_ORANGE), (unsigned)s->battery_pct,
         (unsigned)s->total_input_w, (unsigned)s->total_output_w,
-        (unsigned)gm, (unsigned)d->hist_n,
-        g_arr,
-        (unsigned)lim_y, (unsigned)s->ac_charge_power_w,
-        alert ? 1 : 0, atxt);
+        (unsigned)gm, (unsigned)d->hist_n);
+    size_t o = strlen(out);
+    o = append_anker_scale_json(d, ANKER_PUI_KIND_C1000, !(custom && n_ch >= 3u), out, cap, o);
+    o = append_s(out, cap, o, ",\"g\":");
+    o = append_s(out, cap, o, g_arr);
+    char tail[140];
+    snprintf(tail, sizeof tail,
+             ",\"y\":[[2,0,%u,3,207,\"LIM %uW\",0,[4,3]]],\"a\":[[3,%d,\"%s\",240]]}",
+             (unsigned)lim_y, (unsigned)s->ac_charge_power_w, alert ? 1 : 0, atxt);
+    (void)append_s(out, cap, o, tail);
 }
 
 static void fmt_vals_c1000_graph_opts(const anker_pui_dev_t *d, char *out, size_t cap) {
     const anker_c1000_state_t *s = &d->c1000;
     uint8_t m = d->graph_mask ? (uint8_t)(d->graph_mask & 0x07u) : 0x07u;
+    char y_sub[32];
+    if (d->sep_y) snprintf(y_sub, sizeof y_sub, "Per-Ch ON");
+    else snprintf(y_sub, sizeof y_sub, "%ld-%ldW", (long)d->y_min, (long)d->y_max);
     snprintf(out, cap,
         "{\"r\":["
         "[0,\"%uW\",\"%s\",%u],"
         "[1,\"%uW\",\"%s\",%u],"
         "[2,\"%uW\",\"%s\",%u],"
         "[3,\"Adjust limit\",\"%uW\",207],"
-        "[4,\"Jump to live\",\"LIVE\",204]]}",
-        (unsigned)s->total_input_w, (m & 1u) ? "ON" : "OFF", (unsigned)((m & 1u) ? COL_GREEN : COL_DKGRAY),
-        (unsigned)s->total_output_w, (m & 2u) ? "ON" : "OFF", (unsigned)((m & 2u) ? COL_YELLOW : COL_DKGRAY),
-        (unsigned)s->solar_input_w, (m & 4u) ? "ON" : "OFF", (unsigned)((m & 4u) ? COL_CYAN : COL_DKGRAY),
-        (unsigned)s->ac_charge_power_w);
+        "[4,\"Jump to live\",\"LIVE\",204],"
+        "[5,\"%s\",\"Y\",207],"
+        "[6,\"%s\",\"%s\",%u]]}",
+        (unsigned)s->total_input_w, (m & 1u) ? "ON" : "OFF", (unsigned)((m & 1u) ? d->ch_color[0] : COL_DKGRAY),
+        (unsigned)s->total_output_w, (m & 2u) ? "ON" : "OFF", (unsigned)((m & 2u) ? d->ch_color[1] : COL_DKGRAY),
+        (unsigned)s->solar_input_w, (m & 4u) ? "ON" : "OFF", (unsigned)((m & 4u) ? d->ch_color[2] : COL_DKGRAY),
+        (unsigned)s->ac_charge_power_w,
+        y_sub,
+        d->sep_y ? "Per-ch min/max" : "Shared Y-axis",
+        d->sep_y ? "ON" : "OFF", (unsigned)(d->sep_y ? COL_GREEN : COL_DKGRAY));
 }
 
 static void fmt_wvals_c1000_hero(const anker_c1000_state_t *s, char *out, size_t cap) {
@@ -854,8 +1125,8 @@ static void fmt_wvals_c1000_hero(const anker_c1000_state_t *s, char *out, size_t
 static void fmt_wvals_power(const anker_pui_dev_t *d, char *out, size_t cap) {
     const anker_c1000_state_t *s = &d->c1000;
     uint8_t s0[12], s1[12];
-    uint8_t wn0 = c1000_hist_slice(d, 0u, 0u, 1u, 12u, s0);
-    uint8_t wn1 = c1000_hist_slice(d, 1u, 0u, 1u, 12u, s1);
+    uint8_t wn0 = c1000_hist_slice_fixed(d, 0u, 0u, 1u, 12u, s0);
+    uint8_t wn1 = c1000_hist_slice_fixed(d, 1u, 0u, 1u, 12u, s1);
     char wb0[24], wb1[24];
     b64_enc(s0, wn0, wb0, sizeof wb0);
     b64_enc(s1, wn1, wb1, sizeof wb1);
@@ -879,7 +1150,7 @@ static void fmt_wvals_outputs(const anker_c1000_state_t *s, char *out, size_t ca
 
 /* ---- Prime 160W (A2687) History & Value Builders ---- */
 
-static uint8_t p160_hist_at_age(const anker_pui_dev_t *d, uint8_t ch, uint16_t age) {
+static uint16_t p160_hist_at_age(const anker_pui_dev_t *d, uint8_t ch, uint16_t age) {
     if (d->p160_hist_n == 0u || ch >= 4u) return 0u;
     if (age >= d->p160_hist_n) age = (uint16_t)(d->p160_hist_n - 1u);
     uint16_t idx = (uint16_t)(d->p160_hist_n - 1u - age);
@@ -902,7 +1173,8 @@ static uint8_t p160_hist_slice(const anker_pui_dev_t *d, uint8_t ch, uint16_t en
             uint16_t a = (uint16_t)(base + k);
             if (a < d->p160_hist_n) { sum += p160_hist_at_age(d, ch, a); cnt++; }
         }
-        out[i] = cnt ? (uint8_t)(sum / cnt) : 0u;
+        uint32_t avg_dw = cnt ? (sum / cnt) : 0u;
+        out[i] = p160_quant_ch_dw(d, ch, avg_dw);
     }
     return (uint8_t)n;
 }
@@ -919,11 +1191,14 @@ static size_t build_p160_graph_series_json(const anker_pui_dev_t *d, uint16_t en
                                            bool is_cold_open, char *out, size_t cap) {
     uint8_t gm = d->p160_gmask ? (uint8_t)(d->p160_gmask & 0x0Fu) : 0x03u;
     uint8_t n_ch = p160_count_bits(gm);
+    bool custom = anker_has_custom_style(d, ANKER_PUI_KIND_P160);
     uint8_t per_ch = max_pts;
     if (is_cold_open) {
-        if (n_ch <= 2u && per_ch > 72u) per_ch = 72u;
-        else if (n_ch == 3u && per_ch > 48u) per_ch = 48u;
-        else if (n_ch >= 4u && per_ch > 36u) per_ch = 36u;
+        bool extra = d->sep_y || custom;
+        if (n_ch <= 1u && per_ch > 72u) per_ch = 72u;
+        else if (n_ch == 2u && per_ch > (extra ? 36u : 60u)) per_ch = extra ? 36u : 60u;
+        else if (n_ch == 3u && per_ch > (extra ? 12u : 24u)) per_ch = extra ? 12u : 24u;
+        else if (n_ch >= 4u && per_ch > (extra ? 6u : 18u)) per_ch = extra ? 6u : 18u;
     } else {
         if (per_ch > ANKER_P160_HIST_MAX) per_ch = ANKER_P160_HIST_MAX;
     }
@@ -1054,21 +1329,26 @@ static void fmt_vals_p160_graph(const anker_pui_dev_t *d, char *out, size_t cap)
     snprintf(out, cap,
         "{\"t\":[[0,\"PRIME 160W 6H\",%u,\"%s\"],"
         "[1,\"%s\",255]],"
-        "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gtot\":%u,"
-        "\"g\":%s}",
+        "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gtot\":%u",
         (unsigned)(s->streaming ? COL_ORANGE : COL_COBALT), badge,
         sub,
-        (unsigned)gm, (unsigned)d->p160_hist_n,
-        g_arr);
+        (unsigned)gm, (unsigned)d->p160_hist_n);
+    size_t o = strlen(out);
+    o = append_anker_scale_json(d, ANKER_PUI_KIND_P160, true, out, cap, o);
+    o = append_s(out, cap, o, ",\"g\":");
+    o = append_s(out, cap, o, g_arr);
+    (void)append_s(out, cap, o, "}");
 }
 
 static void fmt_vals_p160_graph_opts(const anker_pui_dev_t *d, char *out, size_t cap) {
     const anker_p160_state_t *s = &d->p160;
     uint8_t gm = d->p160_gmask ? (uint8_t)(d->p160_gmask & 0x0Fu) : 0x03u;
-    char tot[16], rsub[24];
+    char tot[16], rsub[24], y_sub[32];
     fmt_p160_total_w(s->total_w_tenths, tot, sizeof tot);
     if (s->hist_loading) snprintf(rsub, sizeof rsub, "Reading...");
     else snprintf(rsub, sizeof rsub, "%u pts (5m)", (unsigned)d->p160_hist_n);
+    if (d->sep_y) snprintf(y_sub, sizeof y_sub, "Per-Ch ON");
+    else snprintf(y_sub, sizeof y_sub, "%ld-%ldW", (long)d->y_min, (long)d->y_max);
 
     snprintf(out, cap,
         "{\"r\":["
@@ -1077,12 +1357,17 @@ static void fmt_vals_p160_graph_opts(const anker_pui_dev_t *d, char *out, size_t
         "[2,\"%uW\",\"%s\",%u],"
         "[3,\"%uW\",\"%s\",%u],"
         "[4,\"Full 6h span\",\"6H\",204],"
-        "[5,\"%s\",\"%s\",%u]]}",
-        tot, (gm & 1u) ? "ON" : "OFF", (unsigned)((gm & 1u) ? COL_ORANGE : COL_DKGRAY),
-        (unsigned)mw_to_w_round(s->c1_mw), (gm & 2u) ? "ON" : "OFF", (unsigned)((gm & 2u) ? COL_CYAN : COL_DKGRAY),
-        (unsigned)mw_to_w_round(s->c2_mw), (gm & 4u) ? "ON" : "OFF", (unsigned)((gm & 4u) ? COL_GREEN : COL_DKGRAY),
-        (unsigned)mw_to_w_round(s->c3_mw), (gm & 8u) ? "ON" : "OFF", (unsigned)((gm & 8u) ? COL_YELLOW : COL_DKGRAY),
-        rsub, s->hist_loading ? "WAIT" : "PULL", (unsigned)(s->hist_loading ? COL_YELLOW : COL_CYAN));
+        "[5,\"%s\",\"%s\",%u],"
+        "[6,\"%s\",\"Y\",207],"
+        "[7,\"%s\",\"%s\",%u]]}",
+        tot, (gm & 1u) ? "ON" : "OFF", (unsigned)((gm & 1u) ? d->ch_color[0] : COL_DKGRAY),
+        (unsigned)mw_to_w_round(s->c1_mw), (gm & 2u) ? "ON" : "OFF", (unsigned)((gm & 2u) ? d->ch_color[1] : COL_DKGRAY),
+        (unsigned)mw_to_w_round(s->c2_mw), (gm & 4u) ? "ON" : "OFF", (unsigned)((gm & 4u) ? d->ch_color[2] : COL_DKGRAY),
+        (unsigned)mw_to_w_round(s->c3_mw), (gm & 8u) ? "ON" : "OFF", (unsigned)((gm & 8u) ? d->ch_color[3] : COL_DKGRAY),
+        rsub, s->hist_loading ? "WAIT" : "PULL", (unsigned)(s->hist_loading ? COL_YELLOW : COL_CYAN),
+        y_sub,
+        d->sep_y ? "Per-ch min/max" : "Shared Y-axis",
+        d->sep_y ? "ON" : "OFF", (unsigned)(d->sep_y ? COL_GREEN : COL_DKGRAY));
 }
 
 static void fmt_wvals_p160_hero(const anker_p160_state_t *s, char *out, size_t cap) {
@@ -1133,6 +1418,7 @@ void anker_pui_init(anker_pui_t *p, anker_pui_bus_fn bus_call,
         init_p160_defaults(&p->devs[i].p160);
         p->devs[i].graph_mask = 0x07u;
         p->devs[i].p160_gmask = 0x03u;
+        anker_init_scales(&p->devs[i], ANKER_PUI_KIND_C1000);
     }
 }
 
@@ -1157,10 +1443,12 @@ void anker_pui_slot_configure(anker_pui_t *p, uint8_t slot, uint8_t kind,
             d->hist_head = 0u;
             d->hist_n = 0u;
             d->graph_mask = 0x07u;
+            anker_init_scales(d, ANKER_PUI_KIND_C1000);
         } else if (kind == ANKER_PUI_KIND_P160) {
             init_p160_defaults(&d->p160);
             d->p160_hist_n = 0u;
             d->p160_gmask = 0x03u;
+            anker_init_scales(d, ANKER_PUI_KIND_P160);
         }
     }
     d->active = (kind != ANKER_PUI_KIND_NONE);
@@ -1227,15 +1515,16 @@ void anker_pui_seed_demo(anker_pui_t *p) {
     snprintf(d->label, sizeof d->label, "SOLIX C1000");
     d->c1000 = *s;
     d->graph_mask = 0x07u;
+    if (d->y_max <= d->y_min) anker_init_scales(d, ANKER_PUI_KIND_C1000);
     d->hist_head = 0u;
     d->hist_n = 0u;
     for (uint8_t i = 0; i < 96u; i++) {
         uint16_t in_w  = (uint16_t)(300u + (i % 9u) * 28u);
         uint16_t out_w = (uint16_t)(120u + ((i * 3u) % 11u) * 20u);
         uint16_t sol_w = (uint16_t)(80u + (i % 7u) * 18u);
-        d->hist_in[d->hist_head]    = quant_w(in_w, 1800u);
-        d->hist_out[d->hist_head]   = quant_w(out_w, 1800u);
-        d->hist_solar[d->hist_head] = quant_w(sol_w, 1800u);
+        d->hist_in[d->hist_head]    = in_w;
+        d->hist_out[d->hist_head]   = out_w;
+        d->hist_solar[d->hist_head] = sol_w;
         d->hist_head = (uint16_t)((d->hist_head + 1u) % ANKER_PUI_HIST_MAX);
         d->hist_n++;
     }
@@ -1289,9 +1578,9 @@ void anker_pui_slot_record_sample(anker_pui_t *p, uint8_t slot) {
     if (!p || slot >= ANKER_PUI_MAX_DEVS) return;
     anker_pui_dev_t *d = &p->devs[slot];
     if (d->kind != ANKER_PUI_KIND_C1000) return;
-    d->hist_in[d->hist_head]    = quant_w(d->c1000.total_input_w, 1800u);
-    d->hist_out[d->hist_head]   = quant_w(d->c1000.total_output_w, 1800u);
-    d->hist_solar[d->hist_head] = quant_w(d->c1000.solar_input_w, 1800u);
+    d->hist_in[d->hist_head]    = d->c1000.total_input_w;
+    d->hist_out[d->hist_head]   = d->c1000.total_output_w;
+    d->hist_solar[d->hist_head] = d->c1000.solar_input_w;
     d->hist_head = (uint16_t)((d->hist_head + 1u) % ANKER_PUI_HIST_MAX);
     if (d->hist_n < ANKER_PUI_HIST_MAX) d->hist_n++;
 }
@@ -1329,15 +1618,20 @@ void anker_pui_feed_p160_hist(anker_pui_t *p, uint8_t slot,
             }
             if (d->p160_hist_n >= ANKER_P160_HIST_MAX) {
                 for (uint8_t ch = 0; ch < 4u; ch++) {
-                    memmove(&d->p160_hist[ch][0], &d->p160_hist[ch][1], ANKER_P160_HIST_MAX - 1u);
+                    memmove(&d->p160_hist[ch][0], &d->p160_hist[ch][1],
+                            (ANKER_P160_HIST_MAX - 1u) * sizeof(d->p160_hist[ch][0]));
                 }
                 d->p160_hist_n = ANKER_P160_HIST_MAX - 1u;
             }
             uint16_t k = d->p160_hist_n++;
-            d->p160_hist[0][k] = quant_p160_mw(tot_mw);
-            d->p160_hist[1][k] = quant_p160_mw(port_mw[0]);
-            d->p160_hist[2][k] = quant_p160_mw(port_mw[1]);
-            d->p160_hist[3][k] = quant_p160_mw(port_mw[2]);
+            uint32_t dw0 = (tot_mw + 50u) / 100u;
+            uint32_t dw1 = (port_mw[0] + 50u) / 100u;
+            uint32_t dw2 = (port_mw[1] + 50u) / 100u;
+            uint32_t dw3 = (port_mw[2] + 50u) / 100u;
+            d->p160_hist[0][k] = (dw0 > 65535u) ? 65535u : (uint16_t)dw0;
+            d->p160_hist[1][k] = (dw1 > 65535u) ? 65535u : (uint16_t)dw1;
+            d->p160_hist[2][k] = (dw2 > 65535u) ? 65535u : (uint16_t)dw2;
+            d->p160_hist[3][k] = (dw3 > 65535u) ? 65535u : (uint16_t)dw3;
         }
     }
     d->p160.hist_count = d->p160_hist_n;
@@ -1419,9 +1713,21 @@ static int mount_c1000_slot(anker_pui_t *p, uint8_t slot, bool legacy) {
     snprintf(path, sizeof path, "%s/graph", base);
     (void)push_screen(p, path, p->tx_schema, p->tx_vals);
 
+    fmt_schema_c1000_graph_opts(base, p->tx_schema, sizeof p->tx_schema);
     fmt_vals_c1000_graph_opts(d, p->tx_vals, sizeof p->tx_vals);
     snprintf(path, sizeof path, "%s/graph/opts", base);
-    (void)push_screen(p, path, K_SCHEMA_GRAPH_OPTS, p->tx_vals);
+    (void)push_screen(p, path, p->tx_schema, p->tx_vals);
+
+    fmt_schema_anker_y(base, ANKER_PUI_KIND_C1000, -1, p->tx_schema, sizeof p->tx_schema);
+    fmt_vals_anker_y(d, ANKER_PUI_KIND_C1000, -1, p->tx_vals, sizeof p->tx_vals);
+    snprintf(path, sizeof path, "%s/graph/y", base);
+    (void)push_screen(p, path, p->tx_schema, p->tx_vals);
+    for (int8_t ch = 0; ch < 3; ch++) {
+        fmt_schema_anker_y(base, ANKER_PUI_KIND_C1000, ch, p->tx_schema, sizeof p->tx_schema);
+        fmt_vals_anker_y(d, ANKER_PUI_KIND_C1000, ch, p->tx_vals, sizeof p->tx_vals);
+        snprintf(path, sizeof path, "%s/graph/y%d", base, (int)ch);
+        (void)push_screen(p, path, p->tx_schema, p->tx_vals);
+    }
 
     if (legacy) {
         fmt_wvals_c1000_hero(s, p->tx_vals, sizeof p->tx_vals);
@@ -1472,9 +1778,21 @@ static int mount_p160_slot(anker_pui_t *p, uint8_t slot) {
     snprintf(path, sizeof path, "%s/graph", base);
     (void)push_screen(p, path, p->tx_schema, p->tx_vals);
 
+    fmt_schema_p160_graph_opts(base, p->tx_schema, sizeof p->tx_schema);
     fmt_vals_p160_graph_opts(d, p->tx_vals, sizeof p->tx_vals);
     snprintf(path, sizeof path, "%s/graph/opts", base);
-    (void)push_screen(p, path, K_SCHEMA_P160_GRAPH_OPTS, p->tx_vals);
+    (void)push_screen(p, path, p->tx_schema, p->tx_vals);
+
+    fmt_schema_anker_y(base, ANKER_PUI_KIND_P160, -1, p->tx_schema, sizeof p->tx_schema);
+    fmt_vals_anker_y(d, ANKER_PUI_KIND_P160, -1, p->tx_vals, sizeof p->tx_vals);
+    snprintf(path, sizeof path, "%s/graph/y", base);
+    (void)push_screen(p, path, p->tx_schema, p->tx_vals);
+    for (int8_t ch = 0; ch < 4; ch++) {
+        fmt_schema_anker_y(base, ANKER_PUI_KIND_P160, ch, p->tx_schema, sizeof p->tx_schema);
+        fmt_vals_anker_y(d, ANKER_PUI_KIND_P160, ch, p->tx_vals, sizeof p->tx_vals);
+        snprintf(path, sizeof path, "%s/graph/y%d", base, (int)ch);
+        (void)push_screen(p, path, p->tx_schema, p->tx_vals);
+    }
 
     fmt_wvals_p160_hero(s, p->tx_vals, sizeof p->tx_vals);
     (void)push_widget(p, wid, title, "compact", 1u, base, K_WSCHEMA_P160_HERO, p->tx_vals);
@@ -1501,7 +1819,8 @@ int anker_pui_slot_mount(anker_pui_t *p, uint8_t slot) {
 static void unmount_c1000_screens(anker_pui_t *p, const char *base) {
     static const char *const k_sub[] = {
         "", "/menu", "/usb", "/inverter", "/charging",
-        "/display", "/system", "/graph", "/graph/opts"
+        "/display", "/system", "/graph", "/graph/opts",
+        "/graph/y", "/graph/y0", "/graph/y1", "/graph/y2"
     };
     char path[40];
     for (size_t i = 0; i < sizeof(k_sub) / sizeof(k_sub[0]); i++) {
@@ -1511,7 +1830,10 @@ static void unmount_c1000_screens(anker_pui_t *p, const char *base) {
 }
 
 static void unmount_p160_screens(anker_pui_t *p, const char *base) {
-    static const char *const k_sub[] = { "", "/menu", "/graph", "/graph/opts" };
+    static const char *const k_sub[] = {
+        "", "/menu", "/graph", "/graph/opts",
+        "/graph/y", "/graph/y0", "/graph/y1", "/graph/y2", "/graph/y3"
+    };
     char path[40];
     for (size_t i = 0; i < sizeof(k_sub) / sizeof(k_sub[0]); i++) {
         snprintf(path, sizeof path, "%s%s", base, k_sub[i]);
@@ -1664,6 +1986,7 @@ int anker_pui_mount_all(anker_pui_t *p) {
     d->kind = ANKER_PUI_KIND_C1000;
     if (!d->label[0]) snprintf(d->label, sizeof d->label, "Anker C1000");
     d->c1000 = p->st;
+    if (d->y_max <= d->y_min) anker_init_scales(d, ANKER_PUI_KIND_C1000);
     p->legacy_mode = true;
     if (mount_c1000_slot(p, 0u, true) < 0) return -1;
     p->mounted = true;
@@ -1862,13 +2185,38 @@ static int handle_p160_act(anker_pui_t *p, uint8_t slot, const char *base,
         uint8_t gm = d->p160_gmask ? (uint8_t)(d->p160_gmask & 0x0Fu) : 0x03u;
         build_p160_graph_series_json(d, 0u, 1u, ANKER_P160_HIST_MAX, false, g_arr, sizeof g_arr);
         (void)anker_pui_slot_push_values(p, slot);
-        int pn = snprintf(p->tx_req, sizeof p->tx_req,
-            "{\"p\":\"%s/graph\",\"gm\":%u,\"gage\":0,\"gstr\":1,\"gpan\":0,\"gview\":36,\"gtot\":%u,\"g\":%s}",
-            base, (unsigned)gm, (unsigned)d->p160_hist_n, g_arr);
-        if (pn > 0 && (size_t)pn < sizeof p->tx_req) {
+        snprintf(p->tx_req, sizeof p->tx_req,
+            "{\"p\":\"%s/graph\",\"gm\":%u,\"gage\":0,\"gstr\":1,\"gpan\":0,\"gview\":36,\"gtot\":%u",
+            base, (unsigned)gm, (unsigned)d->p160_hist_n);
+        size_t po = strlen(p->tx_req);
+        po = append_anker_scale_json(d, ANKER_PUI_KIND_P160, true, p->tx_req, sizeof p->tx_req, po);
+        po = append_s(p->tx_req, sizeof p->tx_req, po, ",\"g\":");
+        po = append_s(p->tx_req, sizeof p->tx_req, po, g_arr);
+        po = append_s(p->tx_req, sizeof p->tx_req, po, "}");
+        if (po > 0u && po < sizeof p->tx_req) {
             (void)bus_invoke(p, "pui.patch", p->tx_req);
         }
         return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"6h Reset\",\"vibe\":\"short\"}");
+    }
+    case ACT_P160_G_SEP_Y: {
+        d->sep_y = !d->sep_y;
+        char gpath[40];
+        fmt_vals_p160_graph(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(gpath, sizeof gpath, "%s/graph", base);
+        (void)push_screen(p, gpath, NULL, p->tx_vals);
+
+        fmt_vals_p160_graph_opts(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(gpath, sizeof gpath, "%s/graph/opts", base);
+        (void)push_screen(p, gpath, NULL, p->tx_vals);
+
+        if (p->tx_vals[0] == '{') {
+            return snprintf(reply, cap,
+                "{\"ok\":true,\"toast\":\"Separate Y %s\",\"vibe\":\"short\","
+                "\"patch\":{\"p\":\"%s/graph/opts\",%s}",
+                d->sep_y ? "ON" : "OFF", base, p->tx_vals + 1);
+        }
+        return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"Separate Y %s\",\"vibe\":\"short\"}",
+                        d->sep_y ? "ON" : "OFF");
     }
     case ACT_P160_G_REFRESH:
         if (p->req_p160_hist) {
@@ -1904,11 +2252,17 @@ static int handle_p160_act(anker_pui_t *p, uint8_t slot, const char *base,
             char g_arr[600];
             build_p160_graph_series_json(d, (uint16_t)req_end, stride, ANKER_P160_HIST_MAX,
                                          false, g_arr, sizeof g_arr);
-            return snprintf(reply, cap,
+            snprintf(reply, cap,
                 "{\"ok\":true,\"patch\":{\"p\":\"%s/graph\",\"gm\":%u,\"gage\":%lu,"
-                "\"gstr\":%u,\"gtot\":%u,\"g\":%s}}",
+                "\"gstr\":%u,\"gtot\":%u",
                 base, (unsigned)gm, (unsigned long)req_end, (unsigned)stride,
-                (unsigned)d->p160_hist_n, g_arr);
+                (unsigned)d->p160_hist_n);
+            size_t ro = strlen(reply);
+            ro = append_anker_scale_json(d, ANKER_PUI_KIND_P160, true, reply, cap, ro);
+            ro = append_s(reply, cap, ro, ",\"g\":");
+            ro = append_s(reply, cap, ro, g_arr);
+            ro = append_s(reply, cap, ro, "}}");
+            return (int)ro;
         }
         return snprintf(reply, cap, "{\"ok\":true}");
 
@@ -2100,6 +2454,27 @@ static int handle_c1000_act(anker_pui_t *p, uint8_t slot, const char *base,
         else (void)anker_pui_slot_push_values(p, slot);
         return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"Live view\",\"vibe\":\"short\"}");
 
+    case ACT_GRAPH_SEP_Y: {
+        d->sep_y = !d->sep_y;
+        char gpath[40];
+        fmt_vals_c1000_graph(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(gpath, sizeof gpath, "%s/graph", base);
+        (void)push_screen(p, gpath, NULL, p->tx_vals);
+
+        fmt_vals_c1000_graph_opts(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(gpath, sizeof gpath, "%s/graph/opts", base);
+        (void)push_screen(p, gpath, NULL, p->tx_vals);
+
+        if (p->tx_vals[0] == '{') {
+            return snprintf(reply, cap,
+                "{\"ok\":true,\"toast\":\"Separate Y %s\",\"vibe\":\"short\","
+                "\"patch\":{\"p\":\"%s/graph/opts\",%s}",
+                d->sep_y ? "ON" : "OFF", base, p->tx_vals + 1);
+        }
+        return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"Separate Y %s\",\"vibe\":\"short\"}",
+                        d->sep_y ? "ON" : "OFF");
+    }
+
     case ACT_GRAPH_VIEW:
         if (has_val) {
             uint32_t req_end = 0u;
@@ -2120,11 +2495,17 @@ static int handle_c1000_act(anker_pui_t *p, uint8_t slot, const char *base,
             uint8_t gm = d->graph_mask ? (uint8_t)(d->graph_mask & 0x07u) : 0x07u;
             char g_arr[360];
             build_c1000_graph_series_json(d, (uint16_t)req_end, stride, 48u, g_arr, sizeof g_arr);
-            return snprintf(reply, cap,
+            snprintf(reply, cap,
                 "{\"ok\":true,\"patch\":{\"p\":\"%s/graph\",\"gm\":%u,\"gage\":%lu,"
-                "\"gstr\":%u,\"gtot\":%u,\"g\":%s}}",
+                "\"gstr\":%u,\"gtot\":%u",
                 base, (unsigned)gm, (unsigned long)req_end, (unsigned)stride,
-                (unsigned)d->hist_n, g_arr);
+                (unsigned)d->hist_n);
+            size_t ro = strlen(reply);
+            ro = append_anker_scale_json(d, ANKER_PUI_KIND_C1000, true, reply, cap, ro);
+            ro = append_s(reply, cap, ro, ",\"g\":");
+            ro = append_s(reply, cap, ro, g_arr);
+            ro = append_s(reply, cap, ro, "}}");
+            return (int)ro;
         }
         return snprintf(reply, cap, "{\"ok\":true}");
 
@@ -2133,18 +2514,191 @@ static int handle_c1000_act(anker_pui_t *p, uint8_t slot, const char *base,
     }
 }
 
+static void push_anker_graph_and_scale_screens(anker_pui_t *p, uint8_t slot, uint8_t kind,
+                                               const char *base) {
+    anker_pui_dev_t *d = &p->devs[slot];
+    char spath[48];
+    if (kind == ANKER_PUI_KIND_P160) {
+        fmt_vals_p160_graph(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(spath, sizeof spath, "%s/graph", base);
+        (void)push_screen(p, spath, NULL, p->tx_vals);
+
+        fmt_vals_p160_graph_opts(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(spath, sizeof spath, "%s/graph/opts", base);
+        (void)push_screen(p, spath, NULL, p->tx_vals);
+    } else {
+        fmt_vals_c1000_graph(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(spath, sizeof spath, "%s/graph", base);
+        (void)push_screen(p, spath, NULL, p->tx_vals);
+
+        fmt_vals_c1000_graph_opts(d, p->tx_vals, sizeof p->tx_vals);
+        snprintf(spath, sizeof spath, "%s/graph/opts", base);
+        (void)push_screen(p, spath, NULL, p->tx_vals);
+    }
+    uint8_t n_ch = (kind == ANKER_PUI_KIND_P160) ? 4u : 3u;
+    fmt_vals_anker_y(d, kind, -1, p->tx_vals, sizeof p->tx_vals);
+    snprintf(spath, sizeof spath, "%s/graph/y", base);
+    (void)push_screen(p, spath, NULL, p->tx_vals);
+    for (int8_t c = 0; c < (int8_t)n_ch; c++) {
+        fmt_vals_anker_y(d, kind, c, p->tx_vals, sizeof p->tx_vals);
+        snprintf(spath, sizeof spath, "%s/graph/y%d", base, (int)c);
+        (void)push_screen(p, spath, NULL, p->tx_vals);
+    }
+}
+
+static int handle_anker_y_act(anker_pui_t *p, uint8_t slot, uint8_t kind, const char *base,
+                              const char *path, int8_t ych, const char *params,
+                              bool has_val, int32_t val, char *reply, size_t cap) {
+    anker_pui_dev_t *d = &p->devs[slot];
+    if (p->legacy_mode && slot == 0u && kind == ANKER_PUI_KIND_C1000) d->c1000 = p->st;
+
+    char id_s[16] = {0}, act_s[16] = {0};
+    (void)get_str(params, "id", id_s, sizeof id_s);
+    (void)get_str(params, "act", act_s, sizeof act_s);
+    if (!id_s[0] && act_s[0] && strcmp(act_s, "set") != 0 && strcmp(act_s, "tap") != 0) {
+        snprintf(id_s, sizeof id_s, "%s", act_s);
+    }
+    bool is_set = (strcmp(act_s, "set") == 0) || has_val;
+
+    const ak_ch_spec_t *sp = (kind == ANKER_PUI_KIND_P160) ? K_P160_CH : K_C1000_CH;
+    int32_t lim_lo  = 0;
+    int32_t lim_hi  = (kind == ANKER_PUI_KIND_P160) ? 160 : 2400;
+    int32_t def_hi  = (kind == ANKER_PUI_KIND_P160) ? 160 : 1800;
+    int32_t step    = (kind == ANKER_PUI_KIND_P160) ? 5   : 50;
+    const char *lbl = (ych < 0) ? "Y" : sp[ych].name;
+    char gpath[40];
+    snprintf(gpath, sizeof gpath, "%s/graph", base);
+
+    if (strcmp(id_s, "max") == 0 || strcmp(id_s, "min") == 0) {
+        bool is_max = (strcmp(id_s, "max") == 0);
+        int32_t *cur_p = (ych < 0) ? (is_max ? &d->y_max : &d->y_min)
+                                   : (is_max ? &d->ch_ymax[ych] : &d->ch_ymin[ych]);
+        int32_t other  = (ych < 0) ? (is_max ? d->y_min : d->y_max)
+                                   : (is_max ? d->ch_ymin[ych] : d->ch_ymax[ych]);
+        if (!is_set) {
+            return snprintf(reply, cap,
+                "{\"ok\":true,\"modal\":{\"kind\":\"graph_adjust\","
+                "\"path\":\"%s\",\"gpath\":\"%s\",\"id\":\"%s\","
+                "\"t\":\"%s %s\",\"ch\":%d,\"bound\":\"%s\",\"sep\":%u,"
+                "\"min\":%ld,\"max\":%ld,\"step\":%ld,\"v\":%ld,"
+                "\"other\":%ld,\"dec\":0,\"unit\":\"W\"}}",
+                path, gpath, id_s,
+                lbl, is_max ? "Max" : "Min", (int)ych, id_s,
+                (ych >= 0) ? 1u : 0u,
+                (long)lim_lo, (long)lim_hi, (long)step, (long)*cur_p,
+                (long)other);
+        }
+        int32_t nv = val;
+        if (is_max) {
+            if (nv < other + step) nv = other + step;
+            if (nv > lim_hi) nv = lim_hi;
+        } else {
+            if (nv > other - step) nv = other - step;
+            if (nv < lim_lo) nv = lim_lo;
+        }
+        *cur_p = nv;
+        if (ych >= 0) d->sep_y = true;
+        push_anker_graph_and_scale_screens(p, slot, kind, base);
+        fmt_vals_anker_y(d, kind, ych, p->tx_vals, sizeof p->tx_vals);
+        return snprintf(reply, cap,
+            "{\"ok\":true,\"toast\":\"%s %s %ldW\",\"vibe\":\"short\","
+            "\"patch\":{\"p\":\"%s\",%s}",
+            lbl, is_max ? "Max" : "Min", (long)nv, path, p->tx_vals + 1);
+    }
+
+    if (ych >= 0 && strcmp(id_s, "color") == 0) {
+        if (!is_set) {
+            return snprintf(reply, cap,
+                "{\"ok\":true,\"modal\":{\"kind\":\"graph_adjust\","
+                "\"path\":\"%s\",\"gpath\":\"%s\",\"id\":\"color\","
+                "\"t\":\"%s Color\",\"ch\":%d,\"bound\":\"color\",\"sep\":%u,"
+                "\"min\":0,\"max\":255,\"step\":1,\"v\":%u,\"dec\":0,\"unit\":\"\"}}",
+                path, gpath, lbl, (int)ych, d->sep_y ? 1u : 0u,
+                (unsigned)d->ch_color[ych]);
+        }
+        if (val >= 192 && val <= 255) {
+            d->ch_color[ych] = (uint8_t)val;
+        }
+        push_anker_graph_and_scale_screens(p, slot, kind, base);
+        fmt_vals_anker_y(d, kind, ych, p->tx_vals, sizeof p->tx_vals);
+        char cname[12];
+        ak_color_name(d->ch_color[ych], cname, sizeof cname);
+        return snprintf(reply, cap,
+            "{\"ok\":true,\"toast\":\"%s Color %s\",\"vibe\":\"short\","
+            "\"patch\":{\"p\":\"%s\",%s}",
+            lbl, cname, path, p->tx_vals + 1);
+    }
+
+    if (ych >= 0 && strcmp(id_s, "style") == 0) {
+        if (!is_set) {
+            return snprintf(reply, cap,
+                "{\"ok\":true,\"modal\":{\"kind\":\"graph_adjust\","
+                "\"path\":\"%s\",\"gpath\":\"%s\",\"id\":\"style\","
+                "\"t\":\"%s Style\",\"ch\":%d,\"bound\":\"style\",\"sep\":%u,"
+                "\"min\":1,\"max\":8,\"step\":1,\"v\":%u,\"dec\":0,\"unit\":\"\"}}",
+                path, gpath, lbl, (int)ych, d->sep_y ? 1u : 0u,
+                (unsigned)d->ch_style[ych]);
+        }
+        int32_t ns = val;
+        if (ns < 1) ns = 1;
+        if (ns > 8) ns = 8;
+        d->ch_style[ych] = (uint8_t)ns;
+        push_anker_graph_and_scale_screens(p, slot, kind, base);
+        fmt_vals_anker_y(d, kind, ych, p->tx_vals, sizeof p->tx_vals);
+        return snprintf(reply, cap,
+            "{\"ok\":true,\"toast\":\"%s Style %s\",\"vibe\":\"short\","
+            "\"patch\":{\"p\":\"%s\",%s}",
+            lbl, ak_style_name(d->ch_style[ych]), path, p->tx_vals + 1);
+    }
+
+    if (strcmp(id_s, "reset") == 0) {
+        if (ych < 0) {
+            d->y_min = lim_lo;
+            d->y_max = def_hi;
+        } else {
+            d->ch_ymin[ych]  = lim_lo;
+            d->ch_ymax[ych]  = def_hi;
+            d->ch_style[ych] = sp[ych].def_style;
+            d->ch_color[ych] = sp[ych].def_color;
+        }
+        push_anker_graph_and_scale_screens(p, slot, kind, base);
+        fmt_vals_anker_y(d, kind, ych, p->tx_vals, sizeof p->tx_vals);
+        return snprintf(reply, cap,
+            "{\"ok\":true,\"toast\":\"%s Reset\",\"vibe\":\"short\","
+            "\"patch\":{\"p\":\"%s\",%s}",
+            lbl, path, p->tx_vals + 1);
+    }
+
+    return snprintf(reply, cap, "{\"ok\":true}");
+}
+
+static bool parse_anker_y_sub(const char *path, const char *base, uint8_t kind, int8_t *ch_out) {
+    size_t blen = strlen(base);
+    if (strncmp(path, base, blen) != 0) return false;
+    const char *sub = path + blen;
+    if (strcmp(sub, "/graph/y") == 0) {
+        if (ch_out) *ch_out = -1;
+        return true;
+    }
+    uint8_t max_ch = (kind == ANKER_PUI_KIND_P160) ? 4u : 3u;
+    if (strncmp(sub, "/graph/y", 8) == 0 &&
+        sub[8] >= '0' && sub[8] < (char)('0' + max_ch) && sub[9] == '\0') {
+        if (ch_out) *ch_out = (int8_t)(sub[8] - '0');
+        return true;
+    }
+    return false;
+}
+
 int anker_pui_handle_act(anker_pui_t *p, const char *params, char *reply, size_t cap) {
     if (!p || !params || !reply || cap < 64u) return -1;
     int32_t act_id = 0, val = 0;
     bool has_val = get_i32(params, "val", &val);
     bool ok_flag = false;
     bool has_ok = get_bool(params, "ok", &ok_flag);
-    if (!get_i32(params, "id", &act_id)) {
-        return snprintf(reply, cap, "{\"ok\":true}");
-    }
+    bool has_int_id = get_i32(params, "id", &act_id);
 
     /* Route by path: /anker/p160_<slot>/..., /anker/c1000_<slot>/..., or legacy /anker/... */
-    char path[48];
+    char path[48] = {0};
     uint8_t slot = 0u;
     uint8_t kind = ANKER_PUI_KIND_C1000;
     char base[28];
@@ -2167,7 +2721,7 @@ int anker_pui_handle_act(anker_pui_t *p, const char *params, char *reply, size_t
             kind = ANKER_PUI_KIND_C1000;
             snprintf(base, sizeof base, "/anker");
         }
-    } else if (act_id >= 500 && act_id < 600) {
+    } else if (has_int_id && act_id >= 500 && act_id < 600) {
         /* Fallback if caller omitted path for P160 action: pick first active P160 slot */
         kind = ANKER_PUI_KIND_P160;
         for (uint8_t i = 0; i < ANKER_PUI_MAX_DEVS; i++) {
@@ -2177,6 +2731,15 @@ int anker_pui_handle_act(anker_pui_t *p, const char *params, char *reply, size_t
             }
         }
         snprintf(base, sizeof base, "/anker/p160_%u", (unsigned)slot);
+    }
+
+    int8_t ych = -1;
+    if (path[0] && parse_anker_y_sub(path, base, kind, &ych)) {
+        return handle_anker_y_act(p, slot, kind, base, path, ych, params, has_val, val, reply, cap);
+    }
+
+    if (!has_int_id) {
+        return snprintf(reply, cap, "{\"ok\":true}");
     }
 
     if (kind == ANKER_PUI_KIND_P160) {

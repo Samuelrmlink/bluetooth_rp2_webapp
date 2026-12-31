@@ -286,7 +286,7 @@ When `have` contains a matching `["mod","wid",hash]` tuple, that item returns `"
 
 1. **Menu Screen (`"kind": "menu"`)**:
    - Top-level fields: `title` (`t`), `icon_mode?`, `rows: [...]`
-   - Row object fields: `id` (int or string), `t`/`title`, `s`/`sub`, `b`/`badge`, `bc` (badge GColor8), `c` (icon GColor8), `icon` (`0`=none, `1..255`=built-in, `>=256`=custom hash; or legacy `ic`/`ih`), `open`/`to` (navigate to path), `act` (invoke `pui.act`), `dis` (disabled bool), `toggle` (bool).
+   - Row object fields: `id` (int or string), `t`/`title`, `s`/`sub`, `b`/`badge`, `bc` (badge GColor8), `c` (icon GColor8), `icon` (`0`=none, `1..255`=built-in, `>=256`=custom hash; or legacy `ic`/`ih`), `open`/`to` (navigate to path on short `SELECT`), `act` (invoke `pui.act` on short `SELECT`), `lopen`/`lo` (navigate to path on long-press `SELECT`), `lact`/`la` (invoke `pui.act` with `act: "long"` on long-press `SELECT`), `dis` (disabled bool), `toggle` (bool).
 2. **Canvas Screen (`"kind": "canvas"`)**:
    - Top-level fields: `title`, `bg` (GColor8), `btn: {"sel":..., "up":..., "dn":..., "lsel":...}` (each value starting with `"/"` opens a screen; otherwise invokes `pui.act`), `el` (or `els`/`elements`).
    - Element types (`type` / `k`):
@@ -347,7 +347,7 @@ Live updates arrive either inside an unsolicited `{"evt":"pui.patch","data":{...
 | **`t`** | `[[el_id, text, col_or_sub?, sub?], ...]` | **Text / Header / Card / KV / Button / Footer**: Sets `el->t` (or `el->v` for `card`, `kv`, and labeled `button`, auto-updating `ON`/`OFF` toggle flag). If arg 3 is a number, sets color (for `header`, updates `bg_color` if `!= 255`); if string, sets `sub` (`el->v` for `header`, `el->s` otherwise). On Home widgets: `el_id=0` sets primary `val` (+ optional color/sub), `el_id=1` sets `sub`, `el_id=2` sets `sub2` (+ optional `sub2_color`). |
 | **`b`** | `[[el_id, pct, fg_col?, val_str?], ...]` | **Bar / Radial Gauge**: Updates fill percentage (`0..100`), optional fill GColor8, and optional display label string (e.g. `"82%"`). |
 | **`r`** | `[[row_idx, sub, badge?, badge_col?], ...]` | **Menu Row**: Updates row `row_idx` subtitle, optional right-hand badge text, and optional badge GColor8. |
-| **`g`** | `[[el_id, series_idx, b64_pts, replace_flag?], ...]` | **Graph Append / Replace**: Base64-decodes `uint8_t` quantized samples (`0..255`, `0`=bottom, `255`=top) for `series_idx` (`0..4`). `replace_flag` omitted or `0` = append (shifting ring buffer when full); `replace_flag: 1` = replace series buffer (empty string + `replace_flag: 1` clears series). Paired with optional window keys: `gm` (5-bit series mask), `gage` (right-edge age in raw samples), `gstr` (stride), `gtot` (total server history samples), `gview` (visible sample count), `gpan` (explicit pan offset), `ymin`/`ymax` (axis labels). |
+| **`g`** | `[[el_id, series_idx, b64_pts, replace_flag?], ...]` | **Graph Append / Replace**: Base64-decodes `uint8_t` quantized samples (`0..255`, `0`=bottom, `255`=top) for `series_idx` (`0..4`). `replace_flag` omitted or `0` = append (shifting ring buffer when full); `replace_flag: 1` = replace series buffer (empty string + `replace_flag: 1` clears series). Paired with optional window/scale/style keys: `gm` (5-bit series mask), `gage` (right-edge age in raw samples), `gstr` (stride), `gtot` (total server history samples), `gview` (visible sample count), `gpan` (explicit pan offset), `ymin`/`ymax` (axis labels), `gsep` (`0`=shared Y-axis, `1`=separate per-channel Y-axes), `gy` (`[d_min, d_max]` shared Y-axis display range), `gq` (`[q_min, q_max]` shared quantization domain), `gsy` (`[[si, d_min, d_max, q_min?, q_max?], ...]` per-series Y-axis scale/domain updates), `gss` (`[[si, style, color, dash?, fill?, fill_col?], ...]` per-series line/dot pattern and color overrides). |
 | **`y`** | `[[el_id, line_id, y_u8, style?, col?, lbl?, ax?, [on,gap]?], ...]` | **Dynamic Y-Axis Reference Line**: `line_id` (`0..7`). If `y_u8` is `0..254`, adds or moves the horizontal reference line (`style`: `1`/`2`=solid, `3`=dashed default `[4,3]`, `4`=dotted `[1,2]`; `col`=GColor8; `lbl`=edge label; `ax`=non-zero right-aligned; `[on,gap]`=custom dash interval). If **`y_u8 >= 255`**, **removes** the reference line. |
 | **`a`** | `[[el_id, vis_0_1, text?, bg_col?], ...]` | **Conditional Alert Banner**: Shows (`vis=1`) or hides (`vis=0`) alert element `el_id`, optionally updating banner text and background GColor8. |
 
@@ -376,8 +376,9 @@ PUI v1 embeds a ForecasWatch2 / WarnWeather superset graph renderer (`pebble/src
 | `box` | Either `{"h_pct": 10..100}` (auto-width percentage of screen height, default `45`) or normalized `{"x":0..1000,"y":0..1000,"w":0..1000,"h":0..1000}`. |
 | `grid` | `{"c": <gcolor8>, "d": [on, gap] \| u8, "nx": 4, "ny": 3}`. |
 | `bands` | Up to 4 vertical shaded bands: `[[x0_pct, x1_pct, fill, color], ...]` or `{"x0":0..1000,"x1":0..1000,"f":fill,"c":color}`. |
-| `series` | Up to 5 series objects: `{"st": 1..8, "d": [on,gap] \| u8, "fill": 0..5, "c": <col>, "fc": <fill_col>, "p64"?: "<b64>"}`. |
+| `series` | Up to 5 series objects: `{"st": 1..8, "d": [on,gap] \| u8, "fill": 0..5, "c": <col>, "fc": <fill_col>, "u"?: "<unit>", "dec"?: 0..2, "tag"?: "<1-3ch>", "q"?: [q_min, q_max], "y"?: [d_min, d_max], "p64"?: "<b64>"}`. |
 | `y_lines` | Up to 8 reference lines: `{"id":..., "y":0..254 \| "v":<raw>, "st":1..4, "d":[on,gap], "c":<col>, "lbl":"...", "ax":0\|1}`. |
+| `sep_y`, `y_unit`, `y_dec`, `q`, `y` | Graph-level Y-axis scaling metadata: `sep_y: 0\|1` toggles shared Y-axis (default `0`) vs. separate per-channel Y-axes (`1`); `y_unit` & `y_dec` (`0..2` fixed-point decimals) format shared numeric Y-axis bounds; `q: [q_min, q_max]` sets the shared quantization domain and `y: [d_min, d_max]` sets the shared display range. |
 | `nav`, `view`, `mask`, `dt`, `opt`, `tot` | Interactive controls: `nav:1` enables Zoom/Pan; `view` sets initial visible sample window (`8..128`); `mask` sets 5-bit visible series bitmask (default `0x1F`); `dt` sets ms per raw sample (e.g. `1000` for 1 Hz meters, `300000` for Prime 160W 5-min history); `opt` is the options menu path opened on Long-Select. |
 
 **Series Style (`st`) & Fill Pattern (`fill`) Codes:**
@@ -426,16 +427,91 @@ Bit:  23   22   21..20   19..17             16..0
 3. **Zero-jump viewport stitch**: When a replacement window (`replace_flag = 1` + `gage`/`gstr`) arrives, the watch recomputes `view_count` and `pan_offset` from `prev_abs_age` and `prev_abs_span` so the trace does not jump visually across stride transitions.
 4. **Follow-Live sync**: While `buf_end_age == 0 && pan_offset == 0`, live 1 Hz samples append continuously; even when zoomed out (`stride > 1`), `live_accum` updates the rightmost point immediately and shifts the series every `stride` ticks. While paused in history (`buf_end_age > 0 || pan_offset > 0`), live ticks increment `buf_end_age` and `total_hist` without overwriting the pinned historical viewport.
 
+#### Adjustable Y-Axis Scaling, Separate Per-Channel Y-Axes & Live Graph Preview
+
+PUI v1 standardizes adjustable Y-axis scaling across **all** interactive graphs (USB meters, Anker SOLIX C1000, Anker Prime 160W, and future devices) so the watch app never requires device-specific code to configure scales:
+
+1. **Two Y-Axis Modes (Overlaid Full-Height Plot)**:
+   - **Default Shared Y-Axis (`sep_y: 0`, `gsep: 0`)**: All enabled channels share a single adjustable Y-axis range `[y_min, y_max]` (in fixed-point integer units scaled by `10^y_dec`) with left-edge min/max labels. On the main graph screen, short `SELECT` remains strictly the fast `ZOOM ↔ PAN` toggle.
+   - **Separate Per-Channel Y-Axes (`sep_y: 1`, `gsep: 1`)**: Enabled channels remain **overlaid in the single full-height plot** (maximizing vertical pixels on small watch screens), while each channel `i` maps independently to its own adjustable `[d_min, d_max]` scale. The watch automatically renders **color-coded edge labels** (series #0 top-left/bottom-left, series #1 top-right/bottom-right below the HUD pill, series #2+ stacked cleanly on the left; prefixed with short `tag` on 1-bit B&W displays).
+   - **Zero-Latency Watch Remapping**: Whenever a series' display range `[d_min, d_max]` differs from its quantization domain `[q_min, q_max]` (such as during live adjustment preview), the watch remaps each `uint8_t` sample locally in integer math:
+     `val = q_min + (pt * (q_max - q_min) + 127) / 255`, then `y_norm = clamp(0..255, ((val - d_min) * 255) / (d_max - d_min))`.
+     When committed to the backend, the server stores the new `[d_min, d_max]` and re-quantizes subsequent live samples and historical windows from full-precision raw storage (`uint16_t` mV/mA/10mW/W) for crisp full 8-bit precision across narrowed ranges.
+
+2. **Canonical Graph Options & Scale Submenu Hierarchy**:
+   - **Graph Options Menu (`opt_path`, opened via `LONG-SELECT` on graph)**:
+     - **Channel rows (`0..N-1`)**:
+       - Short `SELECT` (`act`): toggles channel visibility `ON` / `OFF` (always keeping `>= 1` channel enabled).
+       - Long `SELECT` (`lopen` / `lo`): opens that channel's dedicated **Scale Options submenu** (e.g. `<base>/y0`..`<base>/y4`). Saving a per-channel scale automatically enables `Separate Y-Axes` if it was off.
+     - Standard graph controls (`Follow Live`, details, SD captures, etc.).
+     - **`Y-Axis Scale`** row (`open: "<base>/y"`): opens the shared Y-axis Scale Options submenu (for adjusting min/max in the default shared view).
+     - **`Separate Y-Axes`** toggle row (at the **bottom** of the Graph Options page): toggles `sep_y` between `OFF` (shared axis) and `ON` (independent per-channel scales).
+   - **Scale & Line Appearance Submenus (`<base>/y` for shared, `<base>/y<ch>` for per-channel)**:
+     - **Shared Y-Axis Settings (`<base>/y`)**:
+       - Row 0: **`Y Max`** — invokes `pui.act` returning a `kind: "graph_adjust"` modal (`bound: "max"`).
+       - Row 1: **`Y Min`** — invokes `pui.act` returning a `kind: "graph_adjust"` modal (`bound: "min"`).
+       - Rows 2..N+1: **`<Channel> Line`** (for each channel `0..N-1`, showing current color & pattern e.g. `Red · Solid 2px`) — opens `<base>/y<ch>` so **line color and dot pattern customization is directly reachable from Y-axis settings even while Y-axis scaling is shared (`sep_y: 0`)**.
+       - Final row: **`Reset Default`** — restores default shared `[min, max]` and patches the submenu rows.
+     - **Per-Channel Y-Axis Settings (`<base>/y<ch>`, opened via Long-Select on a channel row OR from `<base>/y`)**:
+       - Row 0: **`Y Max`** — opens `kind: "graph_adjust"` (`bound: "max"`).
+       - Row 1: **`Y Min`** — opens `kind: "graph_adjust"` (`bound: "min"`).
+       - Row 2: **`Line Color`** — opens `kind: "graph_adjust"` (`bound: "color"`) to cycle curated high-contrast Pebble `GColor8` colors with live real-time graph preview (available even when `sep_y: 0`; saving does **not** force `sep_y: 1`).
+       - Row 3: **`Line Style`** — opens `kind: "graph_adjust"` (`bound: "style"`) to cycle PUI line & dot patterns (`1`=Solid 1px, `2`=Solid 2px, `3`=Dashed, `4`=Dotted, `5`=Dots, `6`=Line+Dots, `7`=Bars, `8`=Step) with live real-time graph preview (available even when `sep_y: 0`; saving does **not** force `sep_y: 1`).
+       - Row 4: **`Reset Default`** — restores default `[min, max]`, color, and line style for channel `ch`.
+
+3. **Live Graph Preview Adjuster Modal (`kind: "graph_adjust"`)**:
+   Instead of a numeric-only adjuster, Y-axis min/max adjustments use a dedicated **Live Graph Preview Modal** that shows the real graph data in real time while adjusting:
+   ```json
+   {
+     "modal": {
+       "kind": "graph_adjust",
+       "path": "/meter/m_0/y0",
+       "gpath": "/meter/m_0",
+       "id": "max",
+       "t": "VBUS Max",
+       "ch": 0,
+       "bound": "max",
+       "sep": 1,
+       "min": 0,
+       "max": 500,
+       "step": 5,
+       "v": 280,
+       "other": 0,
+       "dec": 1,
+       "unit": "V"
+     }
+   }
+   ```
+   | Field | Meaning |
+   |---|---|
+   | `kind` | `"graph_adjust"` |
+   | `path`, `id` | Target `pui.act` path and ID invoked with `act: "set", val: <cur_val>` when the user presses `SELECT` to save. |
+   | `gpath` | Graph screen path whose watch-side snapshot (`s_graph_snap`) is previewed using the **exact same viewport** (`view_count`, `pan_offset`, `stride`, `buf_end_age`, `series_mask`) active on the main graph screen. |
+   | `t` / `title` | Clear adjustment label shown in the top banner alongside the live formatted value (e.g., `VBUS MAX: 20.0V`). |
+   | `ch` | Series index (`0..4`) being adjusted, or `-1` for the shared Y-axis across all visible channels. |
+   | `bound` | `"min"` (Y-axis minimum), `"max"` (Y-axis maximum), `"color"` (series `ch` `GColor8` line color), or `"style"` (series `ch` `st` `1..8` line/dot pattern). For `"min"`/`"max"`, the watch enforces `min <= other - step` and `max >= other + step`, and highlights the moving top/bottom edge on the graph. For `"color"`/`"style"`, the watch previews the live curve in the candidate color or dot/dash pattern in real time (using `presets` if supplied, or the built-in 10-color palette / styles `1..8`) without changing `sep_y`. |
+   | `sep` | `0` (shared Y-axis preview) or `1` (separate per-channel Y-axes preview). |
+   | `min`, `max`, `step`, `v`, `other` | Fixed-point integer adjustment bounds, step size, current value, and paired bound value (for `"color"`/`"style"`, `v` is the current `GColor8` byte or style code `1..8`, and optional `presets: [...]` selects the cycle order). |
+   | `dec`, `unit` | Decimal places (`0..2`) and unit string (`"V"`, `"A"`, `"W"`, `""`) for formatting the top banner, `Was:` baseline, and live Y-axis edge labels. |
+
+   - **Real-Time Live Data During Preview**: While the user is inside Graph Options, a Scale Submenu, or the `graph_adjust` preview modal, the backend continues streaming live 1 Hz `pui.patch` frames for `gpath` (when viewing live data). The watch applies incoming patches to its background `s_graph_snap` and redraws the preview graph immediately in real time.
+   - **Save vs. Cancel & Return Flow**:
+     - `UP` / `DOWN` (repeating `80 ms`, 2× acceleration on hold; vertical drag on touchscreens): adjusts the candidate value immediately with 0 ms preview redraw.
+     - `SELECT`: commits the change via `pui.act(path, id, "set", val)`, updates the local graph snapshot in place, and pops back to the **Scale Options submenu** so the user can adjust another bound (`Y Min`/`Y Max`) immediately.
+     - `BACK`: discards all unsaved edits (zero `pui.act` sent) and pops back to the **Scale Options submenu**.
+     - From the Scale Options submenu, pressing `BACK` twice unwinds `Scale Submenu → Graph Options → Normal Graph View` (restoring the saved Zoom/Pan viewport with freshly quantized server data).
+
 #### Live + SD-Card Historical Capture Browsing (USB Meters)
 
-For each attached USB meter slot `k` (`0..3`), `pebble_ui` mounts four screens and one Home Deck widget:
+For each attached USB meter slot `k` (`0..3`), `pebble_ui` mounts four screens (plus dynamic Y-scale submenus) and one Home Deck widget:
 
 | Path | Screen Kind | Purpose & Actions |
 |---|---|---|
-| `/meter/m_<k>` | `canvas` (graph) | Interactive 5-channel graph (`0`=VBUS 0..28V, `1`=IBUS 0..5A, `2`=CC1 0..5V, `3`=CC2 0..5V, `4`=Power 0..100W; default `mask: 3` = VBUS+IBUS). Quantized linearly to `0..255`. |
-| `/meter/m_<k>/opts` | `menu` | Channel toggles (`act: 20..24`, always keeps `>= 1` channel enabled), Follow Live (`act: 25`, emits reset patch `gage:0, gstr:1, gpan:0, gview:32`), Meter Details (`open: /meter/m_<k>/info`), SD Captures (`open: /meter/m_<k>/sessions`). |
+| `/meter/m_<k>` | `canvas` (graph) | Interactive 5-channel graph (`0`=VBUS `0..28V`, `1`=IBUS `0..5A`, `2`=CC1 `0..5V`, `3`=CC2 `0..5V`, `4`=Power `0..100W`; default `mask: 3` = VBUS+IBUS). Supports shared Y-axis (`sep_y: 0`, default `0..28`) and separate per-channel Y-axes (`sep_y: 1`), quantized from full-precision `uint16_t` mV/mA/10mW history. |
+| `/meter/m_<k>/opts` | `menu` | Channel rows (`act: 20..24` short-press toggles ON/OFF keeping `>= 1` on; `lo: /meter/m_<k>/y0..y4` long-press opens per-channel Scale Submenu), Follow Live (`act: 25`), Meter Details (`open: /meter/m_<k>/info`), SD Captures (`open: /meter/m_<k>/sessions`), Y-Axis Scale (`open: /meter/m_<k>/y`), and Separate Y-Axes toggle (`act: 26`, at bottom). |
+| `/meter/m_<k>/y`, `/meter/m_<k>/y0..y4` | `menu` (dynamic) | Shared or per-channel Scale Options submenu (`Y Max`, `Y Min`, `Reset Default`); selecting `Y Max` or `Y Min` returns a `kind: "graph_adjust"` live preview modal. |
 | `/meter/m_<k>/info` | `canvas` | Live Energy (Wh), Power (W) & SPS, Charge (mAh), VBUS/IBUS, CC1/CC2, and total elapsed capture span. |
-| `/meter/m_<k>/sessions` | `menu` | Row 0 (`act: 30`): **Live Capture**. Rows 1..9 (`act: 31..39`): up to 9 archived SD captures for this meter's serial, sorted newest-first, with background async MROL header probing (`SD_JOB_PROBE_SESS`) that patches exact durations into the menu live. |
+| `/meter/m_<k>/sessions` | `menu` | Row 0 (`act: 30`): **Live Capture**. Rows 1..6 (`act: 31..54`) + paginated `More Captures...` (`/sessions/p1..p3`): up to 24 archived SD captures for this meter's serial, ranked newest/most-relevant first, with background async MROL header probing (`SD_JOB_PROBE_SESS`) that patches exact durations into the menu live. |
 
 **Tiered RAM + SD MROL Serving (`pebble_ui_app.c` & `pui_meter.c`):**
 - On meter attach or session roll, `pebble_ui` queries `usb_meter.log_query` (`source:"ram", tier:"raw", fmt:1`) for the recent RAM tail and launches an async non-blocking SD backfill (`SD_JOB_BACKFILL_LIVE`) up to `1024 s` into its in-RAM ring.
@@ -463,13 +539,13 @@ Optional fields: `"act"` (e.g. `"tap"`, `"toggle"`, `"btn"`, `"set"`, `"confirm"
 - `"vibe"`: `"short" | "double" | "long"` or `{"pat":"..."}`
 - `"patch"`: inline `pui.patch` object applied immediately
 - `"open"`: path string to push onto the navigation stack
-- `"modal"`: interactive modal object (`kind: "adjust"` with `mode: "linear"|"presets"|"timer"`, `fmt: "num"|"dur_s"|"dur_min"`, `min`, `max`, `step`, `v`, `unit`, `presets: [...]`; or `kind: "confirm"` with `title`, `body`, `danger: true|false`)
+- `"modal"`: interactive modal object (`kind: "adjust"` with `mode: "linear"|"presets"|"timer"`, `fmt: "num"|"dur_s"|"dur_min"`, `min`, `max`, `step`, `v`, `unit`, `presets: [...]`; `kind: "graph_adjust"` for live real-time graph Y-axis preview adjustment — see [Section 3.5](#35-interactive-graphing-protocol); or `kind: "confirm"` with `title`, `body`, `danger: true|false`)
 - `"loading": true`: marks active graph as awaiting an async `pui.patch` window
 - Full screen object (`rows`/`el`/`s`): hot-replaces the current screen
 
 #### Navigation Stack & Stale-Open Guard
 
-The watch maintains a `PUI_MAX_NAV_DEPTH = 4` navigation stack (`pui_nav_t`):
+The watch maintains a `PUI_MAX_NAV_DEPTH = 6` navigation stack (`pui_nav_t`):
 - `"/"` always anchors at depth 1; re-opening an existing ancestor unwinds cycles (`graph → opts → info → graph`).
 - Only the `pui.open` reply matching `open_rpc_id` and `want_path` is accepted (`pui_nav_accept_open`), preventing out-of-order stale screens after rapid Back/Open presses.
 - `pui.open` enforces a `4 s` timeout (`open_to`).

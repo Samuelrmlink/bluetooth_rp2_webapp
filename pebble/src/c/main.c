@@ -23,14 +23,14 @@ static uint32_t elapsed_ms(uint32_t now, uint32_t start) {
   return (now >= start) ? (now - start) : ((65536000u - start) + now);
 }
 
-static void copy_str(char *dst, size_t cap, const char *src) {
+static __attribute__((noinline)) void copy_str(char *dst, size_t cap, const char *src) {
   if (!dst || cap == 0) return;
   if (!src) { dst[0] = '\0'; return; }
   strncpy(dst, src, cap - 1);
   dst[cap - 1] = '\0';
 }
 
-static void cancel_timer(AppTimer **t) {
+static __attribute__((noinline)) void cancel_timer(AppTimer **t) {
   if (*t) {
     app_timer_cancel(*t);
     *t = NULL;
@@ -75,6 +75,8 @@ typedef enum {
 static pui_home_t           s_home;
 static pui_screen_t         s_screen;
 static pui_widget_catalog_t *s_catalog;
+static pui_graph_t          *s_graph_snap;
+static char                  s_graph_snap_path[PUI_W_PATH_CAP + 4];
 static union {
   char        cached[PUI_SCHEMA_MAX_BYTES + 1];
   char        tx[PUI_TX_MSG_MAX];
@@ -166,7 +168,7 @@ static void rpc_track(uint32_t id, rpc_kind_t kind, const char *path) {
   copy_str(s_rpcs[slot].path, sizeof(s_rpcs[slot].path), path);
 }
 
-static bool tx_send_tracked(int n, uint32_t id, rpc_kind_t kind, const char *path) {
+static __attribute__((noinline)) bool tx_send_tracked(int n, uint32_t id, rpc_kind_t kind, const char *path) {
   if (n <= 0 || n >= (int)sizeof(s_tx_tmp)) return false;
   if (kind != RPC_NONE) rpc_track(id, kind, path);
   return pui_transport_send(s_tx_tmp, (size_t)n);
@@ -310,7 +312,7 @@ static void toast_expire_cb(void *ctx) {
   refresh_active_ui();
 }
 
-static void show_toast(const char *text, uint8_t color, uint16_t ms) {
+static __attribute__((noinline)) void show_toast(const char *text, uint8_t color, uint16_t ms) {
   if (!text || !text[0]) return;
   copy_str(s_toast.text, sizeof(s_toast.text), text);
   s_toast.color = color ? color : PUI_COLOR_COBALT;
@@ -319,6 +321,19 @@ static void show_toast(const char *text, uint8_t color, uint16_t ms) {
   cancel_timer(&s_st.toast_timer);
   s_st.toast_timer = app_timer_register(s_toast.duration_ms, toast_expire_cb, NULL);
   refresh_active_ui();
+}
+
+static __attribute__((noinline)) bool require_ready(void) {
+  if (pui_transport_state() == PUI_LINK_READY) return true;
+  show_toast("Offline - reconnecting", PUI_COLOR_ORANGE, 1600);
+  pui_transport_reconnect();
+  return false;
+}
+
+static __attribute__((noinline)) pui_graph_t *active_graph(bool require_nav) {
+  if (s_screen.kind != PUI_KIND_CANVAS || !s_screen.u.canvas.has_graph) return NULL;
+  pui_graph_t *g = &s_screen.u.canvas.graph;
+  return (!require_nav || g->nav_enabled) ? g : NULL;
 }
 
 static void icon_fetch_cb(void *ctx) {
@@ -386,14 +401,9 @@ static void open_timeout_cb(void *ctx) {
   refresh_active_ui();
 }
 
-static void send_pui_open(const char *path, bool push_nav) {
+static __attribute__((noinline)) void send_pui_open(const char *path, bool push_nav) {
   if (!path || !path[0]) path = "/";
-
-  if (pui_transport_state() != PUI_LINK_READY) {
-    show_toast("Offline - reconnecting", PUI_COLOR_ORANGE, 1600);
-    pui_transport_reconnect();
-    return;
-  }
+  if (!require_ready()) return;
 
   if (push_nav) {
     pui_nav_push(&s_nav, path);
@@ -451,8 +461,8 @@ static void send_pui_home_set(void) {
   if (!first) tx_send_tracked(off, 0, RPC_NONE, NULL);
 }
 
-static uint32_t send_pui_act(const char *path, const char *id_str, const char *act,
-                             bool has_val, int32_t val, bool has_ok, bool ok) {
+static __attribute__((noinline)) uint32_t send_pui_act(const char *path, const char *id_str, const char *act,
+                                                       bool has_val, int32_t val, bool has_ok, bool ok) {
   uint32_t id = pui_transport_next_id();
   int off = snprintf(s_tx_tmp, sizeof(s_tx_tmp),
                      "{\"id\":%lu,\"op\":\"pui.act\",\"params\":{\"path\":\"%s\"",
@@ -486,6 +496,10 @@ static void send_pui_widgets(void) {
 
 /* ---- Modal Result Callbacks ---- */
 static void on_modal_adjust(const char *path, const char *id, int32_t value) {
+  const pui_modal_t *m = pui_modal_current();
+  if (m && m->kind == PUI_MODAL_GRAPH_ADJUST && s_graph_snap) {
+    pui_graph_commit_scale(s_graph_snap, m->ch, m->sep_y, m->bound, value);
+  }
   send_pui_act(path[0] ? path : s_screen.path, id, "set", true, value, false, false);
 }
 
@@ -518,21 +532,19 @@ static void scr_menu_draw_hdr(GContext *ctx, const Layer *cell, uint16_t section
   pui_link_state_t ls = pui_transport_state();
   if (ls != PUI_LINK_READY) {
     GRect b = layer_get_bounds(cell);
-    GColor bg = PBL_IF_COLOR_ELSE(
-        (ls == PUI_LINK_ERROR || ls == PUI_LINK_IDLE) ? GColorRed : GColorChromeYellow,
-        GColorWhite);
-    GColor fg = PBL_IF_COLOR_ELSE(
-        (ls == PUI_LINK_ERROR || ls == PUI_LINK_IDLE) ? GColorWhite : GColorBlack,
-        GColorBlack);
-    graphics_context_set_fill_color(ctx, bg);
-    graphics_fill_rect(ctx, b, 0, GCornerNone);
+#if defined(PBL_COLOR)
+    bool err = (ls == PUI_LINK_ERROR || ls == PUI_LINK_IDLE);
+    GColor bg = err ? GColorRed : GColorChromeYellow;
+    GColor fg = err ? GColorWhite : GColorBlack;
+#else
+    GColor bg = GColorWhite;
+    GColor fg = GColorBlack;
+#endif
+    pui_fill_rect(ctx, b, 0, GCornerNone, bg);
     char hdr[36];
     snprintf(hdr, sizeof(hdr), "%s · %s", s_screen.u.menu.title, pui_transport_state_str());
-    graphics_context_set_text_color(ctx, fg);
-    graphics_draw_text(ctx, hdr, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-                       GRect(4, -1, b.size.w - 8, b.size.h + 2),
-                       GTextOverflowModeTrailingEllipsis,
-                       PBL_IF_ROUND_ELSE(GTextAlignmentCenter, GTextAlignmentLeft), NULL);
+    pui_draw_txt(ctx, hdr, 1, GRect(4, -1, b.size.w - 8, b.size.h + 2),
+                 PBL_IF_ROUND_ELSE(GTextAlignmentCenter, GTextAlignmentLeft), fg);
     return;
   }
   menu_cell_basic_header_draw(ctx, cell, s_screen.u.menu.title);
@@ -556,24 +568,34 @@ static void menu_open_timer_cb(void *ctx) {
   }
 }
 
-static void scr_menu_select(MenuLayer *ml, MenuIndex *idx, void *data) {
-  (void)ml; (void)data;
+static void scr_menu_activate(MenuIndex *idx, bool is_long) {
   if (s_screen.kind != PUI_KIND_MENU || idx->row >= s_screen.u.menu.row_count) return;
   const pui_menu_row_t *r = &s_screen.u.menu.rows[idx->row];
   if (r->flags & PUI_ROW_FLAG_DISABLED) return;
-  if (pui_transport_state() != PUI_LINK_READY) {
-    show_toast("Offline - reconnecting", PUI_COLOR_ORANGE, 1600);
-    pui_transport_reconnect();
-    return;
-  }
-  if ((r->flags & (PUI_ROW_FLAG_ACT | PUI_ROW_FLAG_TOGGLE)) || (!r->target[0] && r->id[0])) {
-    send_pui_act(s_screen.path, r->id, r->target[0] ? r->target : "tap", false, 0, false, false);
-  } else if (r->target[0]) {
-    /* Defer open by 1ms so MenuLayer is never destroyed synchronously inside its own select callback */
-    copy_str(s_st.menu_open_path, sizeof(s_st.menu_open_path), r->target);
+  const char *tgt = is_long ? r->ltarget : r->target;
+  if (is_long && !tgt[0]) return;
+  if (!require_ready()) return;
+  if (is_long) vibes_short_pulse();
+  bool do_act = is_long
+      ? ((r->flags & PUI_ROW_FLAG_LACT) != 0)
+      : ((r->flags & (PUI_ROW_FLAG_ACT | PUI_ROW_FLAG_TOGGLE)) != 0 || (!tgt[0] && r->id[0]));
+  if (do_act) {
+    send_pui_act(s_screen.path, r->id, tgt[0] ? tgt : "tap", false, 0, false, false);
+  } else if (tgt[0]) {
+    copy_str(s_st.menu_open_path, sizeof(s_st.menu_open_path), tgt);
     cancel_timer(&s_st.menu_open_timer);
     s_st.menu_open_timer = app_timer_register(1, menu_open_timer_cb, NULL);
   }
+}
+
+static void scr_menu_select(MenuLayer *ml, MenuIndex *idx, void *data) {
+  (void)ml; (void)data;
+  scr_menu_activate(idx, false);
+}
+
+static void scr_menu_long_select(MenuLayer *ml, MenuIndex *idx, void *data) {
+  (void)ml; (void)data;
+  scr_menu_activate(idx, true);
 }
 
 static void scr_canvas_draw(Layer *layer, GContext *ctx) {
@@ -584,8 +606,7 @@ static void scr_canvas_draw(Layer *layer, GContext *ctx) {
                     s_screen.path, pui_transport_state_str(),
                     link_status_color(pui_transport_state()));
   } else {
-    graphics_context_set_fill_color(ctx, GColorBlack);
-    graphics_fill_rect(ctx, b, 0, GCornerNone);
+    pui_fill_rect(ctx, b, 0, GCornerNone, GColorBlack);
   }
   if (s_st.toast_active) pui_draw_toast(ctx, b, &s_toast);
   schedule_icon_fetch();
@@ -611,7 +632,16 @@ static uint8_t stride_to_idx(uint16_t stride) {
   return 6u;
 }
 
-static void reset_saved_graph_view(void) {
+static void free_graph_snap(void) {
+  if (s_graph_snap) {
+    free(s_graph_snap);
+    s_graph_snap = NULL;
+  }
+  s_graph_snap_path[0] = '\0';
+  pui_modal_set_graph_source(NULL);
+}
+
+static void reset_saved_graph_viewport(void) {
   s_st.saved_gpath[0] = '\0';
   s_st.saved_buf_end_age = 0u;
   s_st.saved_stride = 1u;
@@ -620,11 +650,14 @@ static void reset_saved_graph_view(void) {
   s_st.saved_backfill = false;
 }
 
+static void reset_saved_graph_view(void) {
+  reset_saved_graph_viewport();
+  free_graph_snap();
+}
+
 static void restore_saved_graph_view(bool apply_backfill) {
-  if (s_screen.kind == PUI_KIND_CANVAS && s_screen.u.canvas.has_graph &&
-      s_screen.u.canvas.graph.nav_enabled && s_st.saved_gpath[0] &&
-      strcmp(s_st.saved_gpath, s_screen.path) == 0) {
-    pui_graph_t *g = &s_screen.u.canvas.graph;
+  pui_graph_t *g = active_graph(true);
+  if (g && s_st.saved_gpath[0] && strcmp(s_st.saved_gpath, s_screen.path) == 0) {
     if (apply_backfill && g->total_hist > 0u &&
         (s_st.saved_buf_end_age >= g->total_hist ||
          (s_st.saved_total_hist > 0u && g->total_hist < s_st.saved_total_hist))) {
@@ -668,8 +701,9 @@ static void graph_load_timeout_cb(void *ctx) {
   s_st.g_inflight = false;
   s_st.g_pending_refetch = false;
   diag_record_err(&s_st.d_err_to, "sd_timeout");
-  if (s_screen.kind == PUI_KIND_CANVAS && s_screen.u.canvas.has_graph) {
-    s_screen.u.canvas.graph.loading = false;
+  pui_graph_t *g = active_graph(false);
+  if (g) {
+    g->loading = false;
     if (s_st.scr_canvas) layer_mark_dirty(s_st.scr_canvas);
   }
 }
@@ -764,8 +798,8 @@ static void graph_maybe_prefetch(pui_graph_t *g, bool force_settle) {
 static void on_graph_patch_arrived(void) {
   s_st.g_inflight = false;
   cancel_timer(&s_st.g_load_timer);
-  if (s_screen.kind == PUI_KIND_CANVAS && s_screen.u.canvas.has_graph) {
-    pui_graph_t *g = &s_screen.u.canvas.graph;
+  pui_graph_t *g = active_graph(false);
+  if (g) {
     g->loading = false;
     bool want_chain = s_st.g_pending_refetch ||
                       (elapsed_ms(now_ms_approx(), s_st.g_last_ms) < 400u);
@@ -777,9 +811,8 @@ static void on_graph_patch_arrived(void) {
 static void graph_sync_timer_cb(void *ctx) {
   (void)ctx;
   s_st.g_sync_timer = NULL;
-  if (s_screen.kind != PUI_KIND_CANVAS || !s_screen.u.canvas.has_graph) return;
-  pui_graph_t *g = &s_screen.u.canvas.graph;
-  if (!g->nav_enabled) return;
+  pui_graph_t *g = active_graph(true);
+  if (!g) return;
   s_st.g_hold_streak = 0;
   graph_maybe_prefetch(g, true);
 }
@@ -846,9 +879,8 @@ static void scr_canvas_sel(ClickRecognizerRef r, void *ctx) {
 
 static void scr_canvas_lsel(ClickRecognizerRef r, void *ctx) {
   (void)r; (void)ctx;
-  if (s_screen.kind == PUI_KIND_CANVAS && s_screen.u.canvas.has_graph &&
-      s_screen.u.canvas.graph.opt_path[0]) {
-    pui_graph_t *g = &s_screen.u.canvas.graph;
+  pui_graph_t *g = active_graph(false);
+  if (g && g->opt_path[0]) {
     copy_str(s_st.saved_gpath, sizeof(s_st.saved_gpath), s_screen.path);
     s_st.saved_nav_mode = g->nav_mode;
     s_st.saved_view_count = g->view_count;
@@ -857,6 +889,12 @@ static void scr_canvas_lsel(ClickRecognizerRef r, void *ctx) {
     s_st.saved_stride = g->stride ? g->stride : 1u;
     s_st.saved_total_hist = g->total_hist;
     s_st.saved_backfill = (g->buf_end_age > 0u || s_st.saved_stride > 1u);
+    if (!s_graph_snap) s_graph_snap = malloc(sizeof(*s_graph_snap));
+    if (s_graph_snap) {
+      *s_graph_snap = *g;
+      copy_str(s_graph_snap_path, sizeof(s_graph_snap_path), s_screen.path);
+      pui_modal_set_graph_source(s_graph_snap);
+    }
     vibes_short_pulse();
     send_pui_open(g->opt_path, true);
     return;
@@ -870,9 +908,8 @@ static void scr_canvas_lsel(ClickRecognizerRef r, void *ctx) {
 }
 
 static void scr_canvas_step(int8_t dir) {
-  if (s_screen.kind == PUI_KIND_CANVAS && s_screen.u.canvas.has_graph &&
-      s_screen.u.canvas.graph.nav_enabled) {
-    pui_graph_t *g = &s_screen.u.canvas.graph;
+  pui_graph_t *g = active_graph(true);
+  if (g) {
     uint8_t total = graph_max_series_pts(g);
     if (total == 0) return;
     graph_track_hold(dir);
@@ -1206,6 +1243,7 @@ static void scr_attach_mode(Window *w, uint8_t kind) {
       .draw_header       = scr_menu_draw_hdr,
       .draw_row          = scr_menu_draw_row,
       .select_click      = scr_menu_select,
+      .select_long_click = scr_menu_long_select,
     });
     layer_add_child(root, menu_layer_get_layer(s_st.scr_menu));
     menu_layer_set_click_config_onto_window(s_st.scr_menu, w);
@@ -1247,6 +1285,7 @@ static void scr_win_unload(Window *w) {
   window_destroy(w);
   s_st.scr_win = NULL;
   pui_nav_reset(&s_nav);
+  free_graph_snap();
 }
 
 static void show_screen_window(void) {
@@ -1315,27 +1354,21 @@ static void util_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void
                      : (cfg->xport_pref == PUI_XPORT_PREF_APPMESSAGE ? "AppMsg" : "Auto");
       r.icon_id = k_deck[idx->row].ic;
       copy_str(r.title, sizeof(r.title), k_deck[idx->row].title);
-      switch (idx->row) {
-        case 0: copy_str(r.sub, sizeof(r.sub), "All screens"); r.badge[0] = '/'; break;
-        case 1: copy_str(r.sub, sizeof(r.sub), "Pin widget"); break;
-        case 2:
-        case 3: snprintf(r.sub, sizeof(r.sub), "Slot #%u", (unsigned)(s_st.home_sel + 1)); break;
-        case 4:
-          r.icon_color = PUI_COLOR_ORANGE;
-          copy_str(r.sub, sizeof(r.sub),
-                   (s_st.home_sel < s_home.count) ? s_home.widgets[s_st.home_sel].title : "(none)");
-          break;
-        case 5:
-          copy_str(r.sub, sizeof(r.sub), pui_transport_ble_available() ? "BLE scan" : "AppMsg only");
-          break;
-        case 6:
-          snprintf(r.sub, sizeof(r.sub), "%s (%s)", pui_transport_kind_str(), xm);
-          copy_str(r.badge, sizeof(r.badge), xm);
-          break;
-        case 7:
-          snprintf(r.sub, sizeof(r.sub), "I:%u S:%u RAM",
-                   (unsigned)pui_cache_icon_ram_used(), (unsigned)pui_cache_schema_ram_used());
-          break;
+      if (idx->row == 0) { copy_str(r.sub, sizeof(r.sub), "All screens"); r.badge[0] = '/'; }
+      else if (idx->row == 1) copy_str(r.sub, sizeof(r.sub), "Pin widget");
+      else if (idx->row == 2 || idx->row == 3) snprintf(r.sub, sizeof(r.sub), "Slot #%u", (unsigned)(s_st.home_sel + 1));
+      else if (idx->row == 4) {
+        r.icon_color = PUI_COLOR_ORANGE;
+        copy_str(r.sub, sizeof(r.sub),
+                 (s_st.home_sel < s_home.count) ? s_home.widgets[s_st.home_sel].title : "(none)");
+      } else if (idx->row == 5) {
+        copy_str(r.sub, sizeof(r.sub), pui_transport_ble_available() ? "BLE scan" : "AppMsg only");
+      } else if (idx->row == 6) {
+        snprintf(r.sub, sizeof(r.sub), "%s (%s)", pui_transport_kind_str(), xm);
+        copy_str(r.badge, sizeof(r.badge), xm);
+      } else if (idx->row == 7) {
+        snprintf(r.sub, sizeof(r.sub), "I:%u S:%u RAM",
+                 (unsigned)pui_cache_icon_ram_used(), (unsigned)pui_cache_schema_ram_used());
       }
     }
     pui_draw_menu_row(ctx, cell, &r);
@@ -1513,53 +1546,67 @@ static void push_util_menu(util_kind_t kind) {
 }
 
 /* ---- Home Deck Main Page (Relocatable Pinned Widgets) ---- */
-static void draw_txt(GContext *ctx, const char *s, GFont f,
-                     GRect r, GTextAlignment al, GColor col) {
-  if (!s || !s[0] || r.size.w <= 0) return;
-  graphics_context_set_text_color(ctx, col);
-  graphics_draw_text(ctx, s, f, r, GTextOverflowModeTrailingEllipsis, al, NULL);
+static void fill_r(GContext *ctx, GRect r, uint16_t rad, GColor col) {
+  pui_fill_rect(ctx, r, rad, rad ? GCornersAll : GCornerNone, col);
 }
 
-static int16_t measure_w(const char *s, GFont f, int16_t max_w) {
-  return graphics_text_layout_get_content_size(s, f, GRect(0, 0, max_w, 36),
+static __attribute__((noinline)) int16_t measure_w(const char *s, uint8_t fc, int16_t max_w) {
+  return graphics_text_layout_get_content_size(s, pui_font(fc), GRect(0, 0, max_w, 36),
                                                GTextOverflowModeWordWrap, GTextAlignmentRight).w;
 }
 
-static void draw_card_hdr(GContext *ctx, int16_t tx, int16_t tw,
-                          const char *title, int16_t ty, GFont tf, GColor tcol,
-                          const char *val, int16_t vy, GFont vf, int16_t vh,
-                          int16_t max_pct, GColor vcol) {
+static __attribute__((noinline)) void draw_sub_pair(GContext *ctx, int16_t x, int16_t w,
+                                                    int16_t bottom_y, const pui_widget_t *wt,
+                                                    bool sel, GColor csub, GColor cfg,
+                                                    uint8_t sf2, bool large) {
+  int16_t sub2_w = 0;
+  if (wt->sub2[0]) {
+    GColor sub2_col = PBL_IF_COLOR_ELSE(sel ? GColorYellow : pui_gcolor(wt->sub2_color, GColorYellow), cfg);
+    sub2_w = (int16_t)(measure_w(wt->sub2, sf2, w) + 4);
+    int16_t max_s2w = (int16_t)(w * 60 / 100);
+    if (sub2_w > max_s2w) sub2_w = max_s2w;
+    int16_t s2h = large ? 21 : 17;
+    pui_draw_txt(ctx, wt->sub2, sf2, GRect((int16_t)(x + w - sub2_w), (int16_t)(bottom_y - s2h), sub2_w, s2h),
+                 GTextAlignmentRight, sub2_col);
+  }
+  if (wt->sub[0]) {
+    int16_t sub_w = (int16_t)(w - (sub2_w ? (sub2_w + 4) : 0));
+    pui_draw_txt(ctx, wt->sub, 0, GRect(x, (int16_t)(bottom_y - (large ? 18 : 16)), sub_w, 16),
+                 GTextAlignmentLeft, csub);
+  }
+}
+
+static __attribute__((noinline)) void draw_card_hdr(GContext *ctx, int16_t tx, int16_t tw,
+                                                    const char *title, int16_t ty, uint8_t tf, GColor tcol,
+                                                    const char *val, int16_t vy, uint8_t vf, int16_t vh,
+                                                    int16_t max_pct, GColor vcol) {
   int16_t val_w = 0;
   if (val && val[0]) {
     val_w = (int16_t)(measure_w(val, vf, tw) + 4);
     int16_t max_vw = (int16_t)(tw * max_pct / 100);
     if (val_w > max_vw) val_w = max_vw;
-    draw_txt(ctx, val, vf, GRect((int16_t)(tx + tw - val_w), vy, val_w, vh),
-             GTextAlignmentRight, vcol);
+    pui_draw_txt(ctx, val, vf, GRect((int16_t)(tx + tw - val_w), vy, val_w, vh),
+                 GTextAlignmentRight, vcol);
   }
-  draw_txt(ctx, title, tf, GRect(tx, ty, (int16_t)(tw - val_w - (val_w ? 2 : 0)), 18),
-           GTextAlignmentLeft, tcol);
+  pui_draw_txt(ctx, title, tf, GRect(tx, ty, (int16_t)(tw - val_w - (val_w ? 2 : 0)), 18),
+               GTextAlignmentLeft, tcol);
 }
 
-static void draw_home_bar(GContext *ctx, GRect r, int8_t pct, uint16_t rad,
-                          GColor bg, GColor border, GColor fill) {
+static __attribute__((noinline)) void draw_home_bar(GContext *ctx, GRect r, int8_t pct, uint16_t rad,
+                                                    GColor bg, GColor border, GColor fill) {
   int16_t ins = (r.size.h >= 8) ? 2 : 1;
-  if (r.size.h >= 8) {
-    graphics_context_set_fill_color(ctx, bg);
-    graphics_fill_rect(ctx, r, rad, GCornersAll);
-  }
+  if (r.size.h >= 8) fill_r(ctx, r, rad, bg);
   graphics_context_set_stroke_color(ctx, border);
   graphics_draw_round_rect(ctx, r, rad);
   int16_t p = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
   int16_t fw = (int16_t)((r.size.w - ins * 2) * p / 100);
   if (fw > 0) {
-    graphics_context_set_fill_color(ctx, fill);
-    graphics_fill_rect(ctx, GRect(r.origin.x + ins, r.origin.y + ins, fw, r.size.h - ins * 2),
-                       ins > 1 ? 2 : 1, GCornersAll);
+    fill_r(ctx, GRect(r.origin.x + ins, r.origin.y + ins, fw, r.size.h - ins * 2),
+           ins > 1 ? 2 : 1, fill);
   }
 }
 
-static void draw_home_mini_graph(GContext *ctx, const pui_mini_graph_t *mg, GRect gr) {
+static __attribute__((noinline)) void draw_home_mini_graph(GContext *ctx, const pui_mini_graph_t *mg, GRect gr) {
   if (!mg) return;
   memset(&s_mini_tmp, 0, sizeof(s_mini_tmp));
   s_mini_tmp.bg_color = mg->bg_color;
@@ -1610,13 +1657,8 @@ static void home_draw(Layer *layer, GContext *ctx) {
   s_home_hit_n = 0;
 #endif
   const int16_t pad = HOME_IS_ROUND ? (HOME_IS_LARGE ? 30 : 22) : (HOME_IS_LARGE ? 6 : 4);
-  GFont f14  = fonts_get_system_font(FONT_KEY_GOTHIC_14);
-  GFont f14b = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
-  GFont f18b = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
-  GFont f24b = fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD);
 
-  graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_rect(ctx, b, 0, GCornerNone);
+  fill_r(ctx, b, 0, GColorBlack);
 
   GColor hbg = PBL_IF_COLOR_ELSE(pui_gcolor(link_status_color(pui_transport_state()), GColorCobaltBlue),
                                  GColorWhite);
@@ -1629,26 +1671,24 @@ static void home_draw(Layer *layer, GContext *ctx) {
     const int16_t py = HOME_IS_LARGE ? 16 : 12;
     const int16_t ph = HOME_IS_LARGE ? 20 : 18;
     GRect pill = GRect(b.size.w / 2 - pw / 2, py, pw, ph);
-    graphics_context_set_fill_color(ctx, hbg);
-    graphics_fill_rect(ctx, pill, ph / 2, GCornersAll);
+    fill_r(ctx, pill, ph / 2, hbg);
     char hdr[28];
     snprintf(hdr, sizeof(hdr), "%s | %s",
              s_home.title[0] ? s_home.title : "BTGW",
              pui_transport_state_str());
-    draw_txt(ctx, hdr, f14b,
-             GRect(pill.origin.x + 6, pill.origin.y + (HOME_IS_LARGE ? 1 : 0), pill.size.w - 12, 18),
-             GTextAlignmentCenter, hfg);
+    pui_draw_txt(ctx, hdr, 1,
+                 GRect(pill.origin.x + 6, pill.origin.y + (HOME_IS_LARGE ? 1 : 0), pill.size.w - 12, 18),
+                 GTextAlignmentCenter, hfg);
     y = HOME_IS_LARGE ? 44 : 34;
   }
 #else
   {
     const int16_t hh = HOME_IS_LARGE ? 22 : 19;
-    graphics_context_set_fill_color(ctx, hbg);
-    graphics_fill_rect(ctx, GRect(0, 0, b.size.w, hh), 0, GCornerNone);
-    draw_txt(ctx, s_home.title[0] ? s_home.title : "BTGW UI",
-             HOME_IS_LARGE ? f18b : f14b, GRect(4, 0, b.size.w - 52, hh), GTextAlignmentLeft, hfg);
-    draw_txt(ctx, pui_transport_state_str(), f14b,
-             GRect(b.size.w - 50, 1, 46, hh), GTextAlignmentRight, hfg);
+    fill_r(ctx, GRect(0, 0, b.size.w, hh), 0, hbg);
+    pui_draw_txt(ctx, s_home.title[0] ? s_home.title : "BTGW UI",
+                 HOME_IS_LARGE ? 3 : 1, GRect(4, 0, b.size.w - 52, hh), GTextAlignmentLeft, hfg);
+    pui_draw_txt(ctx, pui_transport_state_str(), 1,
+                 GRect(b.size.w - 50, 1, 46, hh), GTextAlignmentRight, hfg);
     y = (int16_t)(hh + 4);
   }
 #endif
@@ -1658,7 +1698,7 @@ static void home_draw(Layer *layer, GContext *ctx) {
     GColor dim = PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
     graphics_context_set_text_color(ctx, GColorWhite);
     graphics_draw_text(ctx, ready ? "No devices" : "BTGW Client",
-                       HOME_IS_LARGE ? f24b : f18b,
+                       pui_font(HOME_IS_LARGE ? 4 : 3),
                        GRect(pad, y + (HOME_IS_ROUND ? 22 : 16), b.size.w - 2 * pad, 46),
                        GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
     char st[48];
@@ -1668,11 +1708,11 @@ static void home_draw(Layer *layer, GContext *ctx) {
       snprintf(st, sizeof(st), "%s\n%s", pui_transport_kind_str(), pui_transport_detail());
     }
     graphics_context_set_text_color(ctx, dim);
-    graphics_draw_text(ctx, st, f14, GRect(pad, y + 54, b.size.w - 2 * pad, 38),
+    graphics_draw_text(ctx, st, pui_font(0), GRect(pad, y + 54, b.size.w - 2 * pad, 38),
                        GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
-    draw_txt(ctx, "SEL: Root  HOLD: Deck", f14,
-             GRect(pad, b.size.h - (HOME_IS_ROUND ? 34 : 20), b.size.w - 2 * pad, 18),
-             GTextAlignmentCenter, dim);
+    pui_draw_txt(ctx, "SEL: Root  HOLD: Deck", 0,
+                 GRect(pad, b.size.h - (HOME_IS_ROUND ? 34 : 20), b.size.w - 2 * pad, 18),
+                 GTextAlignmentCenter, dim);
     if (s_st.toast_active) pui_draw_toast(ctx, b, &s_toast);
     diag_record_draw(t0);
     return;
@@ -1727,8 +1767,7 @@ static void home_draw(Layer *layer, GContext *ctx) {
     GColor csub = PBL_IF_COLOR_ELSE(sel ? GColorWhite : GColorLightGray, cfg);
     GColor accent = sel ? cfg : pui_gcolor(w->color, cfg);
 
-    graphics_context_set_fill_color(ctx, cbg);
-    graphics_fill_rect(ctx, cr, 5, GCornersAll);
+    fill_r(ctx, cr, 5, cbg);
     if (sel || !PBL_IF_COLOR_ELSE(true, false)) {
       graphics_context_set_stroke_color(ctx, PBL_IF_COLOR_ELSE(GColorCyan, GColorWhite));
       graphics_draw_round_rect(ctx, cr, 5);
@@ -1749,28 +1788,24 @@ static void home_draw(Layer *layer, GContext *ctx) {
       }
 #endif
       draw_card_hdr(ctx, tx, (int16_t)(ix + iw - tx),
-                    w->title, (int16_t)(cr.origin.y + (HOME_IS_LARGE ? 5 : 3)), f14b, cfg,
+                    w->title, (int16_t)(cr.origin.y + (HOME_IS_LARGE ? 5 : 3)), 1, cfg,
                     w->val, (int16_t)(cr.origin.y + (HOME_IS_LARGE ? -2 : 0)),
-                    HOME_IS_LARGE ? f24b : f18b, HOME_IS_LARGE ? 28 : 22, 58, accent);
+                    HOME_IS_LARGE ? 4 : 3, HOME_IS_LARGE ? 28 : 22, 58, accent);
       int16_t bar_y = tall ? (int16_t)(cr.origin.y + (cr.size.h - 9) / 2 + 1)
                            : (int16_t)(cr.origin.y + (HOME_IS_LARGE ? 26 : 22));
       draw_home_bar(ctx, GRect(ix, bar_y, iw, 9), w->bar_pct, 3,
                     PBL_IF_COLOR_ELSE(GColorBlack, sel ? GColorWhite : GColorBlack), cfg, accent);
-      draw_txt(ctx, w->sub, f14, GRect(ix, cr.origin.y + cr.size.h - (tall ? 21 : 18), iw, 17),
-               GTextAlignmentLeft, csub);
+      pui_draw_txt(ctx, w->sub, 0, GRect(ix, cr.origin.y + cr.size.h - (tall ? 21 : 18), iw, 17),
+                   GTextAlignmentLeft, csub);
     } else if (w->style == PUI_WSTYLE_HERO_VAL) {
-      GFont vf = f24b;
-#if HOME_IS_LARGE
-      GFont f28b = fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD);
-      if (cr.size.h >= 54) vf = f28b;
-#endif
+      uint8_t vf = (HOME_IS_LARGE && cr.size.h >= 54) ? 5 : 4;
       int16_t val_w = 0;
       if (w->val[0]) {
         int16_t vw = measure_w(w->val, vf, iw);
 #if HOME_IS_LARGE
-        if (vf == f28b && vw > iw - 48) { vf = f24b; vw = measure_w(w->val, vf, iw); }
+        if (vf == 5 && vw > iw - 48) { vf = 4; vw = measure_w(w->val, vf, iw); }
 #endif
-        if (vf == f24b && vw > iw - 42) { vf = f18b; vw = measure_w(w->val, vf, iw); }
+        if (vf == 4 && vw > iw - 42) { vf = 3; vw = measure_w(w->val, vf, iw); }
         val_w = (int16_t)(vw + 4);
         if (val_w > iw) val_w = iw;
       }
@@ -1781,15 +1816,15 @@ static void home_draw(Layer *layer, GContext *ctx) {
         tx = (int16_t)(tx + 25);
       }
 #endif
-      int16_t vy = (vf == f18b) ? (tall ? 10 : 4)
-                 : (vf == f24b ? (tall ? 7 : 1) : (tall ? 5 : -1));
-      draw_txt(ctx, w->title, f14b,
-               GRect(tx, cr.origin.y + (tall ? 11 : 6), (int16_t)(ix + iw - tx - val_w - (val_w ? 2 : 0)), 18),
-               GTextAlignmentLeft, cfg);
-      draw_txt(ctx, w->val, vf, GRect(ix + iw - val_w, cr.origin.y + vy, val_w, 34),
-               GTextAlignmentRight, accent);
-      draw_txt(ctx, w->sub, f14, GRect(ix, cr.origin.y + cr.size.h - (tall ? 22 : 19), iw, 17),
-               HOME_IS_ROUND ? GTextAlignmentCenter : GTextAlignmentLeft, csub);
+      int16_t vy = (vf == 3) ? (tall ? 10 : 4)
+                 : (vf == 4 ? (tall ? 7 : 1) : (tall ? 5 : -1));
+      pui_draw_txt(ctx, w->title, 1,
+                   GRect(tx, cr.origin.y + (tall ? 11 : 6), (int16_t)(ix + iw - tx - val_w - (val_w ? 2 : 0)), 18),
+                   GTextAlignmentLeft, cfg);
+      pui_draw_txt(ctx, w->val, vf, GRect(ix + iw - val_w, cr.origin.y + vy, val_w, 34),
+                   GTextAlignmentRight, accent);
+      pui_draw_txt(ctx, w->sub, 0, GRect(ix, cr.origin.y + cr.size.h - (tall ? 22 : 19), iw, 17),
+                   HOME_IS_ROUND ? GTextAlignmentCenter : GTextAlignmentLeft, csub);
     } else if (w->style == PUI_WSTYLE_GRAPH && w->mini_slot >= 0 &&
                w->mini_slot < (int8_t)s_home.mini_graph_count) {
       bool has_sub = (w->sub[0] != '\0' || w->sub2[0] != '\0');
@@ -1802,30 +1837,15 @@ static void home_draw(Layer *layer, GContext *ctx) {
       }
 #endif
       int16_t tw = (int16_t)(ix + iw - tx);
-      draw_card_hdr(ctx, tx, tw, w->title, (int16_t)(cr.origin.y + 1), f14b, cfg,
-                    w->val, (int16_t)(cr.origin.y + 1), f14b, 17, 68, accent);
+      draw_card_hdr(ctx, tx, tw, w->title, (int16_t)(cr.origin.y + 1), 1, cfg,
+                    w->val, (int16_t)(cr.origin.y + 1), 1, 17, 68, accent);
       int16_t gh = (int16_t)(cr.size.h - 19 - sub_h - (has_sub ? 1 : 3));
       if (gh < 12) gh = 12;
       draw_home_mini_graph(ctx, &s_home.mini_graphs[w->mini_slot],
                            GRect(tx, cr.origin.y + 18, tw, gh));
       if (has_sub) {
-        GFont sf2 = HOME_IS_LARGE ? f18b : f14b;
-        GColor sub2_col = PBL_IF_COLOR_ELSE(sel ? GColorYellow : pui_gcolor(w->sub2_color, GColorYellow), cfg);
-        int16_t sub2_w = 0;
-        if (w->sub2[0]) {
-          sub2_w = (int16_t)(measure_w(w->sub2, sf2, iw) + 4);
-          int16_t max_s2w = (int16_t)(iw * 62 / 100);
-          if (sub2_w > max_s2w) sub2_w = max_s2w;
-          int16_t s2y = (int16_t)(cr.origin.y + cr.size.h - (HOME_IS_LARGE ? 21 : 17));
-          draw_txt(ctx, w->sub2, sf2,
-                   GRect((int16_t)(ix + iw - sub2_w), s2y, sub2_w, HOME_IS_LARGE ? 21 : 17),
-                   GTextAlignmentRight, sub2_col);
-        }
-        if (w->sub[0]) {
-          int16_t sub_w = (int16_t)(iw - (sub2_w ? (sub2_w + 4) : 0));
-          int16_t sy = (int16_t)(cr.origin.y + cr.size.h - (HOME_IS_LARGE ? 18 : 16));
-          draw_txt(ctx, w->sub, f14, GRect(ix, sy, sub_w, 16), GTextAlignmentLeft, csub);
-        }
+        draw_sub_pair(ctx, ix, iw, (int16_t)(cr.origin.y + cr.size.h), w, sel, csub, cfg,
+                      HOME_IS_LARGE ? 3 : 1, HOME_IS_LARGE);
       }
     } else {
       if (has_icon) {
@@ -1835,27 +1855,15 @@ static void home_draw(Layer *layer, GContext *ctx) {
       }
       int16_t tw = (int16_t)(ix + iw - tx);
       bool long_val = strlen(w->val) > 8;
-      draw_card_hdr(ctx, tx, tw, w->title, (int16_t)(cr.origin.y + 2), f14b, cfg,
+      draw_card_hdr(ctx, tx, tw, w->title, (int16_t)(cr.origin.y + 2), 1, cfg,
                     w->val, (int16_t)(cr.origin.y + (long_val ? 2 : 0)),
-                    long_val ? f14b : f18b, long_val ? 16 : 22, 58, accent);
+                    long_val ? 1 : 3, long_val ? 16 : 22, 58, accent);
       if (w->bar_pct >= 0) {
         draw_home_bar(ctx, GRect(tx, cr.origin.y + cr.size.h - 10, tw, 6),
                       w->bar_pct, 2, GColorBlack, cfg, accent);
       } else {
-        int16_t sub2_w = 0;
-        if (w->sub2[0]) {
-          GFont sf2 = HOME_IS_LARGE ? f18b : f14b;
-          GColor sub2_col = PBL_IF_COLOR_ELSE(sel ? GColorYellow : pui_gcolor(w->sub2_color, GColorYellow), cfg);
-          sub2_w = (int16_t)(measure_w(w->sub2, sf2, tw) + 4);
-          if (sub2_w > tw * 60 / 100) sub2_w = (int16_t)(tw * 60 / 100);
-          draw_txt(ctx, w->sub2, sf2,
-                   GRect((int16_t)(tx + tw - sub2_w), cr.origin.y + cr.size.h - (HOME_IS_LARGE ? 21 : 17),
-                         sub2_w, HOME_IS_LARGE ? 21 : 17),
-                   GTextAlignmentRight, sub2_col);
-        }
-        draw_txt(ctx, w->sub, f14,
-                 GRect(tx, cr.origin.y + cr.size.h - 18, (int16_t)(tw - (sub2_w ? sub2_w + 3 : 0)), 16),
-                 GTextAlignmentLeft, csub);
+        draw_sub_pair(ctx, tx, tw, (int16_t)(cr.origin.y + cr.size.h), w, sel, csub, cfg,
+                      HOME_IS_LARGE ? 3 : 1, HOME_IS_LARGE);
       }
     }
     y = (int16_t)(y + card_h + gap);
@@ -1866,10 +1874,8 @@ static void home_draw(Layer *layer, GContext *ctx) {
     int16_t thumb_h = (int16_t)(deck_h * visible / s_home.count);
     if (thumb_h < 10) thumb_h = 10;
     int16_t thumb_y = (int16_t)(deck_top_y + (deck_h - thumb_h) * first / (s_home.count - visible));
-    graphics_context_set_fill_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
-    graphics_fill_rect(ctx, GRect(b.size.w - 3, deck_top_y, 2, deck_h), 0, GCornerNone);
-    graphics_context_set_fill_color(ctx, PBL_IF_COLOR_ELSE(GColorCyan, GColorWhite));
-    graphics_fill_rect(ctx, GRect(b.size.w - 3, thumb_y, 2, thumb_h), 1, GCornersAll);
+    fill_r(ctx, GRect(b.size.w - 3, deck_top_y, 2, deck_h), 0, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
+    fill_r(ctx, GRect(b.size.w - 3, thumb_y, 2, thumb_h), 1, PBL_IF_COLOR_ELSE(GColorCyan, GColorWhite));
   }
 #else
   (void)deck_top_y;
@@ -1878,9 +1884,9 @@ static void home_draw(Layer *layer, GContext *ctx) {
   char foot[24];
   snprintf(foot, sizeof(foot), "%u/%u  HOLD: Deck",
            (unsigned)(s_st.home_sel + 1), (unsigned)s_home.count);
-  draw_txt(ctx, foot, f14,
-           GRect(pad, b.size.h - (HOME_IS_ROUND ? (HOME_IS_LARGE ? 30 : 28) : 17), b.size.w - 2 * pad, 16),
-           GTextAlignmentCenter, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
+  pui_draw_txt(ctx, foot, 0,
+               GRect(pad, b.size.h - (HOME_IS_ROUND ? (HOME_IS_LARGE ? 30 : 28) : 17), b.size.w - 2 * pad, 16),
+               GTextAlignmentCenter, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
 
   if (s_st.toast_active) pui_draw_toast(ctx, b, &s_toast);
   schedule_icon_fetch();
@@ -1987,16 +1993,31 @@ static void home_unload(Window *w) {
 }
 
 /* ---- Incoming PUI v1 Message Dispatcher ---- */
+static __attribute__((noinline)) bool jget_t(const char *o, size_t l, const char *k,
+                                             uint8_t ty, pui_jval_t *v) {
+  return pui_json_get(o, l, k, v) && v->type == ty;
+}
+
+static __attribute__((noinline)) bool jget_path(const char *o, size_t l, char *dst, size_t cap) {
+  return pui_json_get_str(o, l, "p", dst, cap) || pui_json_get_str(o, l, "path", dst, cap);
+}
+
+static __attribute__((noinline)) bool try_push_modal(const char *p, size_t len) {
+  if (!pui_parse_modal(p, len, &s_modal_tmp)) return false;
+  pui_modal_push(&s_modal_tmp, on_modal_adjust, on_modal_confirm);
+  return true;
+}
+
 static void handle_icons_payload(const char *obj, size_t len) {
   pui_jval_t arr, it, b64;
-  if (!pui_json_get(obj, len, "icons", &arr) || arr.type != PUI_J_ARR) return;
+  if (!jget_t(obj, len, "icons", PUI_J_ARR, &arr)) return;
   size_t cur = 0;
   bool any = false;
   while (pui_json_arr_next(arr.p, arr.len, &cur, &it)) {
     uint32_t h = 0;
     if (it.type != PUI_J_OBJ || !pui_json_get_uint(it.p, it.len, "h", &h)) continue;
-    if ((!pui_json_get(it.p, it.len, "d", &b64) || b64.type != PUI_J_STR || b64.len < 2) &&
-        (!pui_json_get(it.p, it.len, "b64", &b64) || b64.type != PUI_J_STR || b64.len < 2)) continue;
+    if ((!jget_t(it.p, it.len, "d", PUI_J_STR, &b64) || b64.len < 2) &&
+        (!jget_t(it.p, it.len, "b64", PUI_J_STR, &b64) || b64.len < 2)) continue;
     uint8_t bits[PUI_ICON_BYTES];
     if (pui_base64_decode(b64.p + 1, b64.len - 2, bits, sizeof(bits)) == PUI_ICON_BYTES) {
       pui_cache_icon_put(h, bits);
@@ -2026,7 +2047,7 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
       }
     }
     pui_jval_t vv;
-    if (pui_json_get(obj, len, "v", &vv) && vv.type == PUI_J_OBJ) {
+    if (jget_t(obj, len, "v", PUI_J_OBJ, &vv)) {
       pui_apply_values(vv.p, vv.len, &s_screen, &s_home);
     }
     restore_saved_graph_view(true);
@@ -2035,8 +2056,8 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
   }
 
   pui_jval_t sv, vv, wv;
-  bool has_s = pui_json_get(obj, len, "s", &sv) && sv.type == PUI_J_OBJ;
-  bool has_v = pui_json_get(obj, len, "v", &vv) && vv.type == PUI_J_OBJ;
+  bool has_s = jget_t(obj, len, "s", PUI_J_OBJ, &sv);
+  bool has_v = jget_t(obj, len, "v", PUI_J_OBJ, &vv);
   const char *s_ptr = has_s ? sv.p : obj;
   size_t      s_len = has_s ? sv.len : len;
 
@@ -2051,8 +2072,8 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
   if (hash == 0) hash = pui_fnv1a(s_ptr, s_len);
   if (path[0] && s_len <= PUI_SCHEMA_MAX_BYTES) pui_cache_schema_put(path, hash, s_ptr, s_len);
 
-  if ((pui_json_get(s_ptr, s_len, "widgets", &wv) && wv.type == PUI_J_ARR) ||
-      (pui_json_get(s_ptr, s_len, "items", &wv) && wv.type == PUI_J_ARR)) {
+  if (jget_t(s_ptr, s_len, "widgets", PUI_J_ARR, &wv) ||
+      jget_t(s_ptr, s_len, "items", PUI_J_ARR, &wv)) {
     if (pui_parse_home(s_ptr, s_len, &s_home)) {
       if (s_st.home_sel >= s_home.count) s_st.home_sel = s_home.count ? (uint8_t)(s_home.count - 1) : 0;
       pui_cache_pins_sync_from_home(&s_home);
@@ -2084,6 +2105,11 @@ static void vibe_pat(const char *p) {
   else vibes_short_pulse();
 }
 
+static void handle_toast_obj(const char *obj, size_t len) {
+  pui_toast_t t;
+  if (pui_parse_toast(obj, len, &t)) show_toast(t.text, t.color, t.duration_ms);
+}
+
 static void handle_vibe_payload(const char *obj, size_t len) {
   char p[12] = {0};
   if (!pui_json_get_str(obj, len, "pat", p, sizeof(p)) &&
@@ -2094,6 +2120,15 @@ static void handle_vibe_payload(const char *obj, size_t len) {
 }
 
 static void apply_act_patch(const char *p, size_t len, uint32_t rid) {
+  if (s_graph_snap && s_graph_snap_path[0] &&
+      strcmp(s_screen.path, s_graph_snap_path) != 0) {
+    char pp[36] = {0};
+    if (jget_path(p, len, pp, sizeof(pp)) && strcmp(pp, s_graph_snap_path) == 0) {
+      if (pui_apply_graph_patch(p, len, s_graph_snap)) {
+        pui_modal_notify_graph_updated();
+      }
+    }
+  }
   uint8_t ch = pui_apply_patch(p, len, &s_screen, &s_home);
   if (ch & PUI_PATCH_GRAPH) {
     on_graph_patch_arrived();
@@ -2118,11 +2153,12 @@ static void handle_event_topic(const char *topic, const char *data, size_t dlen)
     if (s_st.saved_gpath[0] && strcmp(s_screen.path, s_st.saved_gpath) != 0) {
       char pp[36] = {0};
       uint32_t gage = 1u;
-      if ((pui_json_get_str(data, dlen, "p", pp, sizeof(pp)) ||
-           pui_json_get_str(data, dlen, "path", pp, sizeof(pp))) &&
+      int32_t gpan = 1;
+      if (jget_path(data, dlen, pp, sizeof(pp)) &&
           strcmp(pp, s_st.saved_gpath) == 0 &&
-          pui_json_get_uint(data, dlen, "gage", &gage) && gage == 0u) {
-        reset_saved_graph_view();
+          pui_json_get_uint(data, dlen, "gage", &gage) && gage == 0u &&
+          pui_json_get_int(data, dlen, "gpan", &gpan) && gpan == 0) {
+        reset_saved_graph_viewport();
       }
     }
     apply_act_patch(data, dlen, 0u);
@@ -2130,8 +2166,8 @@ static void handle_event_topic(const char *topic, const char *data, size_t dlen)
     handle_screen_payload(data, dlen, NULL, true);
   } else if (strcmp(sub, "tree") == 0) {
     pui_jval_t wv;
-    if ((pui_json_get(data, dlen, "widgets", &wv) && wv.type == PUI_J_ARR) ||
-        (pui_json_get(data, dlen, "items", &wv) && wv.type == PUI_J_ARR)) {
+    if (jget_t(data, dlen, "widgets", PUI_J_ARR, &wv) ||
+        jget_t(data, dlen, "items", PUI_J_ARR, &wv)) {
       handle_screen_payload(data, dlen, "home", false);
     } else {
       if (s_st.scr_win) {
@@ -2149,12 +2185,9 @@ static void handle_event_topic(const char *topic, const char *data, size_t dlen)
   } else if (strcmp(sub, "home") == 0) {
     handle_screen_payload(data, dlen, "home", false);
   } else if (strcmp(sub, "modal") == 0) {
-    if (pui_parse_modal(data, dlen, &s_modal_tmp)) {
-      pui_modal_push(&s_modal_tmp, on_modal_adjust, on_modal_confirm);
-    }
+    try_push_modal(data, dlen);
   } else if (strcmp(sub, "toast") == 0) {
-    pui_toast_t t;
-    if (pui_parse_toast(data, dlen, &t)) show_toast(t.text, t.color, t.duration_ms);
+    handle_toast_obj(data, dlen);
   } else if (strcmp(sub, "vibe") == 0) {
     handle_vibe_payload(data, dlen);
   } else if (strcmp(sub, "icons") == 0) {
@@ -2168,7 +2201,7 @@ static void on_pui_rx(const char *json, size_t len) {
   char evt[28];
   if (pui_json_get_str(json, len, "evt", evt, sizeof(evt))) {
     pui_jval_t dv;
-    bool has_d = pui_json_get(json, len, "data", &dv) && dv.type == PUI_J_OBJ;
+    bool has_d = jget_t(json, len, "data", PUI_J_OBJ, &dv);
     handle_event_topic(evt, has_d ? dv.p : json, has_d ? dv.len : len);
     return;
   }
@@ -2200,7 +2233,7 @@ static void on_pui_rx(const char *json, size_t len) {
       diag_record_err(&s_st.d_err_parse, "rpc_err");
       pui_jval_t ev;
       char err_msg[36] = {0};
-      if (pui_json_get(json, len, "error", &ev) && ev.type == PUI_J_OBJ) {
+      if (jget_t(json, len, "error", PUI_J_OBJ, &ev)) {
         pui_json_get_str(ev.p, ev.len, "message", err_msg, sizeof(err_msg));
       }
       show_toast(err_msg[0] ? err_msg : "RPC error", PUI_COLOR_RED, 2000);
@@ -2208,19 +2241,17 @@ static void on_pui_rx(const char *json, size_t len) {
     }
 
     pui_jval_t res, tmp;
-    if (!pui_json_get(json, len, "result", &res) || res.type != PUI_J_OBJ) {
+    if (!jget_t(json, len, "result", PUI_J_OBJ, &res)) {
       if (known) diag_record_err(&s_st.d_err_parse, "rpc_err");
       return;
     }
 
-    if (pui_json_get(res.p, res.len, "modal", &tmp) && tmp.type == PUI_J_OBJ &&
-        pui_parse_modal(tmp.p, tmp.len, &s_modal_tmp)) {
-      pui_modal_push(&s_modal_tmp, on_modal_adjust, on_modal_confirm);
+    if (jget_t(res.p, res.len, "modal", PUI_J_OBJ, &tmp)) {
+      try_push_modal(tmp.p, tmp.len);
     }
     if (pui_json_get(res.p, res.len, "toast", &tmp)) {
       if (tmp.type == PUI_J_OBJ) {
-        pui_toast_t t;
-        if (pui_parse_toast(tmp.p, tmp.len, &t)) show_toast(t.text, t.color, t.duration_ms);
+        handle_toast_obj(tmp.p, tmp.len);
       } else if (tmp.type == PUI_J_STR) {
         char tb[44];
         if (pui_json_val_str(&tmp, tb, sizeof(tb))) show_toast(tb, PUI_COLOR_GREEN, 1600);
@@ -2239,8 +2270,9 @@ static void on_pui_rx(const char *json, size_t len) {
       bool loading = false;
       pui_json_get_bool(res.p, res.len, "loading", &loading);
       if (loading) {
-        if (s_screen.kind == PUI_KIND_CANVAS && s_screen.u.canvas.has_graph) {
-          s_screen.u.canvas.graph.loading = true;
+        pui_graph_t *g = active_graph(false);
+        if (g) {
+          g->loading = true;
           graph_arm_load_timeout();
           refresh_active_ui();
         }
@@ -2248,12 +2280,12 @@ static void on_pui_rx(const char *json, size_t len) {
       }
       static const char * const k_act_scr[4] = { "rows", "els", "el", "s" };
       char open_path[36] = {0};
-      if (pui_json_get(res.p, res.len, "patch", &tmp) && tmp.type == PUI_J_OBJ) {
+      if (jget_t(res.p, res.len, "patch", PUI_J_OBJ, &tmp)) {
         apply_act_patch(tmp.p, tmp.len, rid);
       } else if (pui_json_get_str(res.p, res.len, "open", open_path, sizeof(open_path)) && open_path[0]) {
         send_pui_open(open_path, true);
-      } else if (pui_parse_modal(res.p, res.len, &s_modal_tmp)) {
-        pui_modal_push(&s_modal_tmp, on_modal_adjust, on_modal_confirm);
+      } else if (try_push_modal(res.p, res.len)) {
+        /* modal pushed */
       } else if (json_has_any(res.p, res.len, k_act_scr, 4)) {
         handle_screen_payload(res.p, res.len, rpath[0] ? rpath : NULL, false);
       } else {
@@ -2341,6 +2373,7 @@ static void deinit(void) {
   cancel_timer(&s_st.toast_timer);
   cancel_timer(&s_st.icon_timer);
   pui_modal_close();
+  free_graph_snap();
   pui_transport_deinit();
   if (s_st.home_win) { window_destroy(s_st.home_win); s_st.home_win = NULL; }
 }

@@ -456,6 +456,122 @@ static bool parse_meter_path(const char *path, uint8_t *slot_out, const char **s
     return true;
 }
 
+typedef struct {
+    const char *name;
+    const char *unit;
+    uint8_t     dec;
+    uint8_t     icon;
+    int32_t     def_min;
+    int32_t     def_max;
+    int32_t     lim_min;
+    int32_t     lim_max;
+    int32_t     step;
+    uint8_t     def_style;
+    uint8_t     def_color;
+} meter_ch_spec_t;
+
+static const meter_ch_spec_t K_METER_CH[PUI_DEMO_CHANS] = {
+    { "VBUS",  "V", 1u,  1u, 0, 280, 0,  500,  5, 2u, 240u },
+    { "IBUS",  "A", 2u,  9u, 0, 500, 0, 1200, 10, 3u, 207u },
+    { "CC1",   "V", 1u,  4u, 0,  50, 0,   60,  2, 1u, 204u },
+    { "CC2",   "V", 1u,  4u, 0,  50, 0,   60,  2, 4u, 252u },
+    { "Power", "W", 0u, 10u, 0, 100, 0,  240,  5, 7u, 244u },
+};
+
+static const int32_t K_METER_SHARED_DEF_MIN = 0;
+static const int32_t K_METER_SHARED_DEF_MAX = 280;
+static const int32_t K_METER_SHARED_LIM_MIN = 0;
+static const int32_t K_METER_SHARED_LIM_MAX = 2400;
+static const int32_t K_METER_SHARED_STEP    = 10;
+
+static void meter_init_scales(pui_meter_slot_t *ms) {
+    if (!ms) return;
+    ms->sep_y = false;
+    ms->y_min = K_METER_SHARED_DEF_MIN;
+    ms->y_max = K_METER_SHARED_DEF_MAX;
+    for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+        ms->ch_ymin[c]  = K_METER_CH[c].def_min;
+        ms->ch_ymax[c]  = K_METER_CH[c].def_max;
+        ms->ch_style[c] = K_METER_CH[c].def_style;
+        ms->ch_color[c] = K_METER_CH[c].def_color;
+    }
+}
+
+static void fmt_fixed_val(int32_t val, uint8_t dec, const char *unit, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    const char *u = unit ? unit : "";
+    bool neg = (val < 0);
+    uint32_t mag = neg ? (uint32_t)(-(int64_t)val) : (uint32_t)val;
+    if (dec == 1u) {
+        snprintf(out, cap, "%s%lu.%lu%s", neg ? "-" : "",
+                 (unsigned long)(mag / 10u), (unsigned long)(mag % 10u), u);
+    } else if (dec == 2u) {
+        snprintf(out, cap, "%s%lu.%02lu%s", neg ? "-" : "",
+                 (unsigned long)(mag / 100u), (unsigned long)(mag % 100u), u);
+    } else {
+        snprintf(out, cap, "%s%lu%s", neg ? "-" : "", (unsigned long)mag, u);
+    }
+}
+
+static const char *pui_style_name(uint8_t st) {
+    static const char *const k_st[9] = {
+        "Solid 1px", "Solid 1px", "Solid 2px", "Dashed",
+        "Dotted", "Dots", "Line+Dots", "Bars", "Step"
+    };
+    return (st <= 8u) ? k_st[st] : "Solid 1px";
+}
+
+static void pui_color_name(uint8_t col, char *out, size_t cap) {
+    const char *name = NULL;
+    switch (col) {
+    case 240u: name = "Red";     break;
+    case 244u: name = "Orange";  break;
+    case 252u: name = "Yellow";  break;
+    case 204u: name = "Green";   break;
+    case 207u: name = "Cyan";    break;
+    case 199u: name = "Cobalt";  break;
+    case 195u: name = "Blue";    break;
+    case 231u: name = "Purple";  break;
+    case 243u: name = "Magenta"; break;
+    case 255u: name = "White";   break;
+    case 234u: name = "Gray";    break;
+    default: break;
+    }
+    if (name) snprintf(out, cap, "%s", name);
+    else snprintf(out, cap, "#%02X", (unsigned)col);
+}
+
+static bool parse_meter_scale_sub(const char *sub, int8_t *ch_out) {
+    if (!sub) return false;
+    if (strcmp(sub, "/y") == 0) {
+        if (ch_out) *ch_out = -1;
+        return true;
+    }
+    if (sub[0] == '/' && sub[1] == 'y' &&
+        sub[2] >= '0' && sub[2] < (char)('0' + PUI_DEMO_CHANS) && sub[3] == '\0') {
+        if (ch_out) *ch_out = (int8_t)(sub[2] - '0');
+        return true;
+    }
+    return false;
+}
+
+static bool is_meter_live_preview_sub(const char *sub) {
+    if (!sub) return false;
+    return (sub[0] == '\0' || strcmp(sub, "/opts") == 0 || parse_meter_scale_sub(sub, NULL));
+}
+
+/* True if active_path equals path OR is a child /opts, /y, or /y<d> submenu of path */
+static bool is_screen_or_graph_sub_active(const char *active, const char *path) {
+    if (!active || !path || !active[0] || !path[0]) return false;
+    if (strcmp(active, path) == 0) return true;
+    size_t plen = strlen(path);
+    if (strncmp(active, path, plen) != 0 || active[plen] != '/') return false;
+    const char *sub = active + plen;
+    if (strcmp(sub, "/opts") == 0 || strcmp(sub, "/y") == 0) return true;
+    if (sub[0] == '/' && sub[1] == 'y' && sub[2] >= '0' && sub[2] <= '9' && sub[3] == '\0') return true;
+    return false;
+}
+
 uint8_t pui_core_quant_meter_ch(uint8_t ch, uint32_t val) {
     static const uint32_t k_max[PUI_DEMO_CHANS] = {
         28000u,  /* 0: VBUS 0..28V (mV) */
@@ -469,28 +585,73 @@ uint8_t pui_core_quant_meter_ch(uint8_t ch, uint32_t val) {
     return (uint8_t)(q > 255u ? 255u : q);
 }
 
+uint8_t pui_core_quant_meter_slot_raw(const pui_meter_slot_t *ms, uint8_t ch, uint32_t raw_eng) {
+    if (!ms || ch >= PUI_DEMO_CHANS) return pui_core_quant_meter_ch(ch, raw_eng);
+    int64_t lo = 0, hi = 28000;
+    if (!ms->sep_y) {
+        /* Shared scale in 0.1 units -> 100 mV / 100 mA / 100 mW per 0.1 unit */
+        lo = (int64_t)ms->y_min * 100ll;
+        hi = (int64_t)ms->y_max * 100ll;
+    } else if (ch == 1u) {
+        /* IBUS dec=2 (0.01 A = 10 mA) */
+        lo = (int64_t)ms->ch_ymin[ch] * 10ll;
+        hi = (int64_t)ms->ch_ymax[ch] * 10ll;
+    } else if (ch == 4u) {
+        /* PWR dec=0 (1 W = 1000 mW) */
+        lo = (int64_t)ms->ch_ymin[ch] * 1000ll;
+        hi = (int64_t)ms->ch_ymax[ch] * 1000ll;
+    } else {
+        /* VBUS / CC1 / CC2 dec=1 (0.1 V = 100 mV) */
+        lo = (int64_t)ms->ch_ymin[ch] * 100ll;
+        hi = (int64_t)ms->ch_ymax[ch] * 100ll;
+    }
+    if (hi <= lo) hi = lo + 100ll;
+    int64_t v = (int64_t)raw_eng;
+    if (v <= lo) return 0u;
+    if (v >= hi) return 255u;
+    uint64_t span = (uint64_t)(hi - lo);
+    uint64_t q = ((uint64_t)(v - lo) * 255ull + (span / 2ull)) / span;
+    return (uint8_t)(q > 255ull ? 255u : q);
+}
+
+static uint16_t meter_eng_to_raw16(uint8_t ch, uint32_t raw_eng) {
+    uint32_t v = (ch == 4u) ? (raw_eng / 10u) : raw_eng;
+    return (v > 65535u) ? 65535u : (uint16_t)v;
+}
+
+static uint32_t meter_raw16_to_eng(uint8_t ch, uint16_t raw16) {
+    return (ch == 4u) ? ((uint32_t)raw16 * 10u) : (uint32_t)raw16;
+}
+
 static uint32_t effective_hist_total(const pui_meter_slot_t *m) {
     uint32_t ram_n = (uint32_t)m->hist_n;
     return (m->total_hist_s > ram_n) ? m->total_hist_s : ram_n;
 }
 
-static void meter_hist_push(pui_meter_slot_t *m, uint8_t s0, uint8_t s1,
-                            uint8_t s2, uint8_t s3, uint8_t s4) {
+static void meter_hist_push_eng(pui_meter_slot_t *m, uint32_t vbus_mv, uint32_t ibus_ma,
+                                uint32_t cc1_mv, uint32_t cc2_mv, uint32_t pwr_mw) {
     uint16_t idx = m->hist_head;
-    m->hist[0][idx] = s0;
-    m->hist[1][idx] = s1;
-    m->hist[2][idx] = s2;
-    m->hist[3][idx] = s3;
-    m->hist[4][idx] = s4;
+    const uint32_t eng[PUI_DEMO_CHANS] = { vbus_mv, ibus_ma, cc1_mv, cc2_mv, pwr_mw };
+    for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+        m->hist[c][idx]     = pui_core_quant_meter_ch(c, eng[c]);
+        m->hist_raw[c][idx] = meter_eng_to_raw16(c, eng[c]);
+    }
     m->hist_head = (uint16_t)((idx + 1u) % PUI_DEMO_HIST_MAX);
     if (m->hist_n < PUI_DEMO_HIST_MAX) m->hist_n++;
 }
 
-static uint8_t meter_hist_at_age(const pui_meter_slot_t *m, uint8_t ch, uint16_t age) {
+static uint8_t meter_hist_at_age_default(const pui_meter_slot_t *m, uint8_t ch, uint16_t age) {
     if (m->hist_n == 0u || ch >= PUI_DEMO_CHANS) return 0u;
     if (age >= m->hist_n) age = (uint16_t)(m->hist_n - 1u);
     uint16_t idx = (uint16_t)((m->hist_head + PUI_DEMO_HIST_MAX - 1u - age) % PUI_DEMO_HIST_MAX);
     return m->hist[ch][idx];
+}
+
+static uint32_t meter_hist_raw_at_age(const pui_meter_slot_t *m, uint8_t ch, uint16_t age) {
+    if (m->hist_n == 0u || ch >= PUI_DEMO_CHANS) return 0u;
+    if (age >= m->hist_n) age = (uint16_t)(m->hist_n - 1u);
+    uint16_t idx = (uint16_t)((m->hist_head + PUI_DEMO_HIST_MAX - 1u - age) % PUI_DEMO_HIST_MAX);
+    return meter_raw16_to_eng(ch, m->hist_raw[ch][idx]);
 }
 
 /* Slice `out_n` decimated points ending at `end_age` raw samples behind LIVE with `stride` */
@@ -505,18 +666,106 @@ static uint8_t meter_slice_chan(const pui_meter_slot_t *m, uint8_t ch, uint32_t 
     if (n_pts > max_pts) n_pts = max_pts;
     for (uint8_t i = 0; i < (uint8_t)n_pts; i++) {
         uint32_t bucket_newest_age = end_age + (uint32_t)(n_pts - 1u - i) * stride;
+        uint64_t sum = 0ull;
+        uint16_t cnt = 0u;
+        for (uint16_t k = 0; k < stride; k++) {
+            uint32_t a = bucket_newest_age + k;
+            if (a < m->hist_n) {
+                sum += (uint64_t)meter_hist_raw_at_age(m, ch, (uint16_t)a);
+                cnt++;
+            }
+        }
+        uint32_t avg = cnt ? (uint32_t)(sum / cnt) : 0u;
+        out[i] = pui_core_quant_meter_slot_raw(m, ch, avg);
+    }
+    return (uint8_t)n_pts;
+}
+
+/* Slice using default per-channel quantization for Home Deck mini-graph sparkline */
+static uint8_t meter_slice_chan_default(const pui_meter_slot_t *m, uint8_t ch, uint32_t end_age,
+                                        uint16_t stride, uint8_t max_pts, uint8_t *out) {
+    if (m->hist_n == 0u || max_pts == 0u) return 0u;
+    if (stride == 0u) stride = 1u;
+    if (end_age >= m->hist_n) return 0u;
+    uint32_t avail = (uint32_t)m->hist_n - end_age;
+    uint32_t n_pts = avail / stride;
+    if (n_pts == 0u && avail > 0u) n_pts = 1u;
+    if (n_pts > max_pts) n_pts = max_pts;
+    for (uint8_t i = 0; i < (uint8_t)n_pts; i++) {
+        uint32_t bucket_newest_age = end_age + (uint32_t)(n_pts - 1u - i) * stride;
         uint32_t sum = 0u;
         uint16_t cnt = 0u;
         for (uint16_t k = 0; k < stride; k++) {
             uint32_t a = bucket_newest_age + k;
             if (a < m->hist_n) {
-                sum += meter_hist_at_age(m, ch, (uint16_t)a);
+                sum += meter_hist_at_age_default(m, ch, (uint16_t)a);
                 cnt++;
             }
         }
         out[i] = cnt ? (uint8_t)(sum / cnt) : 0u;
     }
     return (uint8_t)n_pts;
+}
+
+static size_t append_meter_scale_json(const pui_meter_slot_t *ms, uint8_t mask,
+                                      bool all_ch_gsy, bool include_lbls,
+                                      char *out, size_t cap, size_t o) {
+    bool need_gsy = ms->sep_y;
+    for (uint8_t c = 0u; c < PUI_DEMO_CHANS && !need_gsy; c++) {
+        if (ms->ch_ymin[c] != K_METER_CH[c].def_min ||
+            ms->ch_ymax[c] != K_METER_CH[c].def_max) {
+            need_gsy = true;
+        }
+    }
+    char tmp[128];
+    if (include_lbls && (ms->y_min != 0 || ms->y_max != 280)) {
+        char ymin_s[16], ymax_s[16];
+        fmt_fixed_val(ms->y_min, 1u, "", ymin_s, sizeof ymin_s);
+        fmt_fixed_val(ms->y_max, 1u, "", ymax_s, sizeof ymax_s);
+        snprintf(tmp, sizeof tmp,
+                 ",\"gsep\":%u,\"gy\":[%ld,%ld],\"ymin\":\"%s\",\"ymax\":\"%s\"",
+                 ms->sep_y ? 1u : 0u, (long)ms->y_min, (long)ms->y_max, ymin_s, ymax_s);
+    } else {
+        snprintf(tmp, sizeof tmp,
+                 ",\"gsep\":%u,\"gy\":[%ld,%ld]",
+                 ms->sep_y ? 1u : 0u, (long)ms->y_min, (long)ms->y_max);
+    }
+    o = append_s(out, cap, o, tmp);
+    if (need_gsy) {
+        o = append_s(out, cap, o, ",\"gsy\":[");
+        bool first = true;
+        for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+            if (!all_ch_gsy && !(mask & (1u << c))) continue;
+            snprintf(tmp, sizeof tmp, "%s[%u,%ld,%ld]", first ? "" : ",",
+                     (unsigned)c, (long)ms->ch_ymin[c], (long)ms->ch_ymax[c]);
+            o = append_s(out, cap, o, tmp);
+            first = false;
+        }
+        o = append_s(out, cap, o, "]");
+    }
+
+    bool any_custom = false;
+    for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+        if (ms->ch_style[c] != K_METER_CH[c].def_style ||
+            ms->ch_color[c] != K_METER_CH[c].def_color) {
+            any_custom = true;
+            break;
+        }
+    }
+    if (any_custom) {
+        o = append_s(out, cap, o, ",\"gss\":[");
+        bool first_s = true;
+        for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+            if (ms->ch_style[c] == K_METER_CH[c].def_style &&
+                ms->ch_color[c] == K_METER_CH[c].def_color) continue;
+            snprintf(tmp, sizeof tmp, "%s[%u,%u,%u]", first_s ? "" : ",",
+                     (unsigned)c, (unsigned)ms->ch_style[c], (unsigned)ms->ch_color[c]);
+            o = append_s(out, cap, o, tmp);
+            first_s = false;
+        }
+        o = append_s(out, cap, o, "]");
+    }
+    return o;
 }
 
 static uint8_t count_mask_bits(uint8_t m) {
@@ -635,8 +884,16 @@ static void refresh_meter_opts_vals(pui_core_t *st, uint8_t slot) {
     if (!opt) return;
     const pui_meter_slot_t *ms = &st->meters[slot];
     uint8_t m = ms->gmask ? ms->gmask : 0x03u;
-    char wh_s[16];
+    char wh_s[16], y_sub[24];
     pui_core_fmt_wh(ms->energy_mwh, wh_s, sizeof wh_s);
+    if (ms->sep_y) {
+        snprintf(y_sub, sizeof y_sub, "Per-Ch ON");
+    } else {
+        char lo_s[10], hi_s[10];
+        fmt_fixed_val(ms->y_min, 1u, "", lo_s, sizeof lo_s);
+        fmt_fixed_val(ms->y_max, 1u, "", hi_s, sizeof hi_s);
+        snprintf(y_sub, sizeof y_sub, "%s-%s", lo_s, hi_s);
+    }
     snprintf(opt->vals, sizeof opt->vals,
              "{\"r\":["
              "[0,\"%u.%02uV\",\"%s\",%u],"
@@ -646,20 +903,102 @@ static void refresh_meter_opts_vals(pui_core_t *st, uint8_t slot) {
              "[4,\"%u.%01uW\",\"%s\",%u],"
              "[5,\"Resume live scroll\",\"LIVE\",204],"
              "[6,\"%u.%01uW %s\",\"INFO\",207],"
-             "[7,\"Browse SD\",\"%s\",%u]]}",
+             "[7,\"Browse SD\",\"%s\",%u],"
+             "[8,\"%s\",\"Y\",207],"
+             "[9,\"%s\",\"%s\",%u]]}",
              (unsigned)(ms->vbus_mv / 1000u), (unsigned)((ms->vbus_mv % 1000u) / 10u),
-             (m & 0x01u) ? "ON" : "OFF", (unsigned)((m & 0x01u) ? 240u : 213u),
+             (m & 0x01u) ? "ON" : "OFF", (unsigned)((m & 0x01u) ? ms->ch_color[0] : 213u),
              (unsigned)(ms->ibus_ma / 1000u), (unsigned)((ms->ibus_ma % 1000u) / 10u),
-             (m & 0x02u) ? "ON" : "OFF", (unsigned)((m & 0x02u) ? 207u : 213u),
+             (m & 0x02u) ? "ON" : "OFF", (unsigned)((m & 0x02u) ? ms->ch_color[1] : 213u),
              (unsigned)(ms->cc1_mv / 1000u), (unsigned)((ms->cc1_mv % 1000u) / 10u),
-             (m & 0x04u) ? "ON" : "OFF", (unsigned)((m & 0x04u) ? 204u : 213u),
+             (m & 0x04u) ? "ON" : "OFF", (unsigned)((m & 0x04u) ? ms->ch_color[2] : 213u),
              (unsigned)(ms->cc2_mv / 1000u), (unsigned)((ms->cc2_mv % 1000u) / 10u),
-             (m & 0x08u) ? "ON" : "OFF", (unsigned)((m & 0x08u) ? 252u : 213u),
+             (m & 0x08u) ? "ON" : "OFF", (unsigned)((m & 0x08u) ? ms->ch_color[3] : 213u),
              (unsigned)(ms->pwr_mw / 1000u), (unsigned)((ms->pwr_mw % 1000u) / 100u),
-             (m & 0x10u) ? "ON" : "OFF", (unsigned)((m & 0x10u) ? 244u : 213u),
+             (m & 0x10u) ? "ON" : "OFF", (unsigned)((m & 0x10u) ? ms->ch_color[4] : 213u),
              (unsigned)(ms->pwr_mw / 1000u), (unsigned)((ms->pwr_mw % 1000u) / 100u),
              wh_s,
-             ms->archive_mode ? "ARCH" : "SD", (unsigned)(ms->archive_mode ? 252u : 207u));
+             ms->archive_mode ? "ARCH" : "SD", (unsigned)(ms->archive_mode ? 252u : 207u),
+             y_sub,
+             ms->sep_y ? "Per-ch min/max" : "Shared Y-axis",
+             ms->sep_y ? "ON" : "OFF", (unsigned)(ms->sep_y ? 204u : 213u));
+}
+
+static void build_meter_scale_submenu(const pui_meter_slot_t *ms, uint8_t slot, int8_t ch,
+                                      char *schema, size_t scap, char *vals, size_t vcap) {
+    if (ch < 0) {
+        /* Shared Y-Axis Scale submenu (/meter/m_<k>/y) — 8 rows */
+        if (schema && scap > 0u) {
+            size_t o = 0u;
+            o = append_s(schema, scap, o,
+                "{\"kind\":\"menu\",\"title\":\"Y-Axis Scale\",\"rows\":["
+                "{\"id\":\"max\",\"t\":\"Y Max\",\"ic\":22,\"act\":\"max\"},"
+                "{\"id\":\"min\",\"t\":\"Y Min\",\"ic\":22,\"act\":\"min\"}");
+            for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+                char row[80];
+                snprintf(row, sizeof row,
+                         ",{\"t\":\"%s Line\",\"ic\":%u,\"open\":\"/meter/m_%u/y%u\"}",
+                         K_METER_CH[c].name, (unsigned)K_METER_CH[c].icon,
+                         (unsigned)slot, (unsigned)c);
+                o = append_s(schema, scap, o, row);
+            }
+            o = append_s(schema, scap, o,
+                ",{\"id\":\"reset\",\"t\":\"Reset Default\",\"ic\":14,\"act\":\"reset\"}]}");
+        }
+        if (vals && vcap > 0u) {
+            char hi_s[12], lo_s[12], dlo[12], dhi[12];
+            fmt_fixed_val(ms->y_max, 1u, "", hi_s, sizeof hi_s);
+            fmt_fixed_val(ms->y_min, 1u, "", lo_s, sizeof lo_s);
+            fmt_fixed_val(K_METER_SHARED_DEF_MIN, 1u, "", dlo, sizeof dlo);
+            fmt_fixed_val(K_METER_SHARED_DEF_MAX, 1u, "", dhi, sizeof dhi);
+            size_t o = 0u;
+            char head[96];
+            snprintf(head, sizeof head,
+                     "{\"r\":[[0,\"%s\",\"EDIT\",207],[1,\"%s\",\"EDIT\",207]",
+                     hi_s, lo_s);
+            o = append_s(vals, vcap, o, head);
+            for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+                char cname[12], row[72];
+                pui_color_name(ms->ch_color[c], cname, sizeof cname);
+                snprintf(row, sizeof row, ",[%u,\"%s \xC2\xB7 %s\",\"LINE\",%u]",
+                         (unsigned)(2u + c), cname, pui_style_name(ms->ch_style[c]),
+                         (unsigned)ms->ch_color[c]);
+                o = append_s(vals, vcap, o, row);
+            }
+            char tail[48];
+            snprintf(tail, sizeof tail, ",[%u,\"%s-%s\",\"RST\",252]]}",
+                     (unsigned)(2u + PUI_DEMO_CHANS), dlo, dhi);
+            o = append_s(vals, vcap, o, tail);
+        }
+    } else {
+        /* Per-channel Scale & Line Appearance submenu (/meter/m_<k>/y<ch>) — 5 rows */
+        uint8_t c = (uint8_t)ch;
+        const meter_ch_spec_t *sp = &K_METER_CH[c];
+        if (schema && scap > 0u) {
+            snprintf(schema, scap,
+                "{\"kind\":\"menu\",\"title\":\"%s Scale\",\"rows\":["
+                "{\"id\":\"max\",\"t\":\"Y Max\",\"ic\":22,\"act\":\"max\"},"
+                "{\"id\":\"min\",\"t\":\"Y Min\",\"ic\":22,\"act\":\"min\"},"
+                "{\"id\":\"color\",\"t\":\"Line Color\",\"ic\":15,\"act\":\"color\"},"
+                "{\"id\":\"style\",\"t\":\"Line Style\",\"ic\":10,\"act\":\"style\"},"
+                "{\"id\":\"reset\",\"t\":\"Reset Default\",\"ic\":14,\"act\":\"reset\"}]}",
+                sp->name);
+        }
+        if (vals && vcap > 0u) {
+            char hi_s[14], lo_s[14], dlo[14], dhi[14], cname[12];
+            fmt_fixed_val(ms->ch_ymax[c], sp->dec, sp->unit, hi_s, sizeof hi_s);
+            fmt_fixed_val(ms->ch_ymin[c], sp->dec, sp->unit, lo_s, sizeof lo_s);
+            fmt_fixed_val(sp->def_min, sp->dec, "", dlo, sizeof dlo);
+            fmt_fixed_val(sp->def_max, sp->dec, sp->unit, dhi, sizeof dhi);
+            pui_color_name(ms->ch_color[c], cname, sizeof cname);
+            snprintf(vals, vcap,
+                "{\"r\":[[0,\"%s\",\"EDIT\",207],[1,\"%s\",\"EDIT\",207],"
+                "[2,\"%s\",\"EDIT\",%u],[3,\"%s\",\"EDIT\",207],"
+                "[4,\"%s-%s\",\"RST\",252]]}",
+                hi_s, lo_s, cname, (unsigned)ms->ch_color[c],
+                pui_style_name(ms->ch_style[c]), dlo, dhi);
+        }
+    }
 }
 
 static void refresh_meter_info_vals(pui_core_t *st, uint8_t slot) {
@@ -713,8 +1052,8 @@ static void refresh_meter_widget_vals(pui_core_t *st, uint8_t slot) {
                  sub, elapsed, wh_s);
     } else {
         uint8_t s0[10], s1[10];
-        uint8_t wn0 = meter_slice_chan(ms, 0u, 0u, 1u, 10u, s0);
-        uint8_t wn1 = meter_slice_chan(ms, 1u, 0u, 1u, 10u, s1);
+        uint8_t wn0 = meter_slice_chan_default(ms, 0u, 0u, 1u, 10u, s0);
+        uint8_t wn1 = meter_slice_chan_default(ms, 1u, 0u, 1u, 10u, s1);
         char wb0[20], wb1[20];
         pui_b64_encode(s0, wn0, wb0, sizeof wb0);
         pui_b64_encode(s1, wn1, wb1, sizeof wb1);
@@ -729,12 +1068,6 @@ static void refresh_meter_graph_vals(pui_core_t *st, uint8_t slot) {
     if (!st || slot >= PUI_MAX_METERS) return;
     const pui_meter_slot_t *ms = &st->meters[slot];
     uint8_t mask = ms->gmask ? ms->gmask : 0x03u;
-
-    char g_arr[420];
-    /* Cold-open includes full schema (~400 B) + vals; cap per-ch pts so even 5-ch fits < 920 B */
-    uint8_t n_ch = count_mask_bits(mask);
-    uint8_t cold_pts = (n_ch <= 2u) ? 48u : (n_ch == 3u ? 32u : (n_ch == 4u ? 24u : 16u));
-    build_meter_graph_series_json(ms, 0u, 1u, cold_pts, g_arr, sizeof g_arr);
     uint32_t tot_h = effective_hist_total(ms);
 
     char hdr[28], sub[32];
@@ -744,10 +1077,39 @@ static void refresh_meter_graph_vals(pui_core_t *st, uint8_t slot) {
     fmt_meter_path(slot, "", gpath, sizeof gpath);
     pui_screen_t *sc = find_screen(st, gpath);
     if (sc) {
-        snprintf(sc->vals, sizeof sc->vals,
-                 "{\"t\":[[0,\"%s\"],[1,\"%s\"]],"
-                 "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gtot\":%lu,\"g\":%s}",
-                 hdr, sub, (unsigned)mask, (unsigned long)tot_h, g_arr);
+        char prefix[340];
+        size_t po = 0u;
+        uint8_t n_ch = count_mask_bits(mask);
+        size_t sc_len = strlen(sc->schema);
+        bool inc_lbls = true;
+        for (int pass = 0; pass < 2; pass++) {
+            snprintf(prefix, sizeof prefix,
+                     "{\"t\":[[0,\"%s\"],[1,\"%s\"]],"
+                     "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gtot\":%lu",
+                     hdr, sub, (unsigned)mask, (unsigned long)tot_h);
+            po = strlen(prefix);
+            po = append_meter_scale_json(ms, mask, true, inc_lbls, prefix, sizeof prefix, po);
+            po = append_s(prefix, sizeof prefix, po, ",\"g\":");
+            if (64u + sc_len + po + (size_t)n_ch * 16u + 4u <= 916u || !inc_lbls) break;
+            inc_lbls = false;
+        }
+        /* Compute per-ch cold-open points so full pui.open (envelope + schema + vals) < 916 B */
+        size_t overhead = 64u + sc_len + po + 4u;
+        uint8_t cold_pts = 3u;
+        if (overhead < 912u) {
+            size_t avail = 912u - overhead;
+            size_t per_item = avail / n_ch;
+            if (per_item > 13u) {
+                size_t b64_avail = per_item - 13u; /* [2,c,"...",1], */
+                size_t pts = (b64_avail / 4u) * 3u;
+                if (pts < 3u) pts = 3u;
+                if (pts > 48u) pts = 48u;
+                cold_pts = (uint8_t)pts;
+            }
+        }
+        char g_arr[420];
+        build_meter_graph_series_json(ms, 0u, 1u, cold_pts, g_arr, sizeof g_arr);
+        snprintf(sc->vals, sizeof sc->vals, "%s%s}", prefix, g_arr);
     }
 
     refresh_meter_opts_vals(st, slot);
@@ -795,15 +1157,21 @@ void pui_core_refresh_graph_slot(pui_core_t *st, uint8_t slot, bool emit_patch) 
     pui_meter_slot_t *ms = &st->meters[slot];
     refresh_meter_graph_vals(st, slot);
     if (emit_patch && st->emit && ms->mounted) {
-        char gpath[40], g_arr[420], hdr[28], sub[32], patch[700];
+        uint8_t mask = ms->gmask ? ms->gmask : 0x03u;
+        char gpath[40], g_arr[420], hdr[28], sub[32], patch[860];
         fmt_meter_path(slot, "", gpath, sizeof gpath);
         format_meter_hdr_sub(ms, hdr, sizeof hdr, sub, sizeof sub);
         build_meter_graph_series_json(ms, 0u, 1u, 48u, g_arr, sizeof g_arr);
         snprintf(patch, sizeof patch,
                  "{\"p\":\"%s\",\"t\":[[0,\"%s\"],[1,\"%s\"]],"
-                 "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gpan\":0,\"gtot\":%lu,\"g\":%s}",
-                 gpath, hdr, sub, (unsigned)(ms->gmask ? ms->gmask : 0x03u),
-                 (unsigned long)effective_hist_total(ms), g_arr);
+                 "\"gm\":%u,\"gage\":0,\"gstr\":1,\"gpan\":0,\"gtot\":%lu",
+                 gpath, hdr, sub, (unsigned)mask,
+                 (unsigned long)effective_hist_total(ms));
+        size_t po = strlen(patch);
+        po = append_meter_scale_json(ms, mask, true, true, patch, sizeof patch, po);
+        po = append_s(patch, sizeof patch, po, ",\"g\":");
+        po = append_s(patch, sizeof patch, po, g_arr);
+        po = append_s(patch, sizeof patch, po, "}");
         st->patches_sent++;
         st->emit("pui.patch", patch, st->cb_ctx);
     }
@@ -830,18 +1198,13 @@ void pui_core_push_meter_hist_slot(pui_core_t *st, uint8_t slot,
     ms->cc1_mv  = cc1_mv;
     ms->cc2_mv  = cc2_mv;
     ms->pwr_mw  = pwr_mw;
-    meter_hist_push(ms,
-        pui_core_quant_meter_ch(0u, vbus_mv),
-        pui_core_quant_meter_ch(1u, ibus_ma),
-        pui_core_quant_meter_ch(2u, cc1_mv),
-        pui_core_quant_meter_ch(3u, cc2_mv),
-        pui_core_quant_meter_ch(4u, pwr_mw));
+    meter_hist_push_eng(ms, vbus_mv, ibus_ma, cc1_mv, cc2_mv, pwr_mw);
 }
 
-void pui_core_prepend_meter_hist_slot(pui_core_t *st, uint8_t slot,
-                                      const uint8_t *ch0, const uint8_t *ch1,
-                                      const uint8_t *ch2, const uint8_t *ch3,
-                                      const uint8_t *ch4, uint16_t count) {
+void pui_core_prepend_meter_hist_raw_slot(pui_core_t *st, uint8_t slot,
+                                          const uint16_t *ch0, const uint16_t *ch1,
+                                          const uint16_t *ch2, const uint16_t *ch3,
+                                          const uint16_t *ch4, uint16_t count) {
     if (!st || slot >= PUI_MAX_METERS || count == 0u || !ch0 || !ch1) return;
     pui_meter_slot_t *ms = &st->meters[slot];
     uint16_t room = (ms->hist_n < PUI_DEMO_HIST_MAX)
@@ -853,11 +1216,54 @@ void pui_core_prepend_meter_hist_slot(pui_core_t *st, uint8_t slot,
         uint16_t src = (uint16_t)(src_off + take - 1u - i);
         uint16_t age = (uint16_t)(ms->hist_n + i);
         uint16_t idx = (uint16_t)((ms->hist_head + PUI_DEMO_HIST_MAX - 1u - age) % PUI_DEMO_HIST_MAX);
-        ms->hist[0][idx] = ch0[src];
-        ms->hist[1][idx] = ch1[src];
-        ms->hist[2][idx] = ch2 ? ch2[src] : 0u;
-        ms->hist[3][idx] = ch3 ? ch3[src] : 0u;
-        ms->hist[4][idx] = ch4 ? ch4[src] : 0u;
+        uint16_t r0 = ch0[src];
+        uint16_t r1 = ch1[src];
+        uint16_t r2 = ch2 ? ch2[src] : 0u;
+        uint16_t r3 = ch3 ? ch3[src] : 0u;
+        uint16_t r4 = ch4 ? ch4[src] : 0u;
+        ms->hist_raw[0][idx] = r0;
+        ms->hist_raw[1][idx] = r1;
+        ms->hist_raw[2][idx] = r2;
+        ms->hist_raw[3][idx] = r3;
+        ms->hist_raw[4][idx] = r4;
+        ms->hist[0][idx] = pui_core_quant_meter_ch(0u, r0);
+        ms->hist[1][idx] = pui_core_quant_meter_ch(1u, r1);
+        ms->hist[2][idx] = pui_core_quant_meter_ch(2u, r2);
+        ms->hist[3][idx] = pui_core_quant_meter_ch(3u, r3);
+        ms->hist[4][idx] = pui_core_quant_meter_ch(4u, (uint32_t)r4 * 10u);
+    }
+    ms->hist_n = (uint16_t)(ms->hist_n + take);
+    if (ms->mounted) refresh_meter_graph_vals(st, slot);
+}
+
+void pui_core_prepend_meter_hist_slot(pui_core_t *st, uint8_t slot,
+                                      const uint8_t *ch0, const uint8_t *ch1,
+                                      const uint8_t *ch2, const uint8_t *ch3,
+                                      const uint8_t *ch4, uint16_t count) {
+    static const uint32_t k_max_raw[PUI_DEMO_CHANS] = {
+        28000u, 5000u, 5000u, 5000u, 10000u /* ch4 in 10mW units -> 100W */
+    };
+    if (!st || slot >= PUI_MAX_METERS || count == 0u || !ch0 || !ch1) return;
+    pui_meter_slot_t *ms = &st->meters[slot];
+    uint16_t room = (ms->hist_n < PUI_DEMO_HIST_MAX)
+                  ? (uint16_t)(PUI_DEMO_HIST_MAX - ms->hist_n) : 0u;
+    if (room == 0u) return;
+    uint16_t take = (count > room) ? room : count;
+    uint16_t src_off = (uint16_t)(count - take);
+    for (uint16_t i = 0; i < take; i++) {
+        uint16_t src = (uint16_t)(src_off + take - 1u - i);
+        uint16_t age = (uint16_t)(ms->hist_n + i);
+        uint16_t idx = (uint16_t)((ms->hist_head + PUI_DEMO_HIST_MAX - 1u - age) % PUI_DEMO_HIST_MAX);
+        uint8_t q[PUI_DEMO_CHANS] = {
+            ch0[src], ch1[src],
+            ch2 ? ch2[src] : 0u,
+            ch3 ? ch3[src] : 0u,
+            ch4 ? ch4[src] : 0u
+        };
+        for (uint8_t c = 0u; c < PUI_DEMO_CHANS; c++) {
+            ms->hist[c][idx] = q[c];
+            ms->hist_raw[c][idx] = (uint16_t)(((uint32_t)q[c] * k_max_raw[c] + 127u) / 255u);
+        }
     }
     ms->hist_n = (uint16_t)(ms->hist_n + take);
     if (ms->mounted) refresh_meter_graph_vals(st, slot);
@@ -937,6 +1343,7 @@ void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
     pui_meter_slot_t *ms = &st->meters[slot];
     bool first_mount = !ms->mounted;
     if (ms->gmask == 0u) ms->gmask = 0x03u;
+    if (ms->y_max <= ms->y_min) meter_init_scales(ms);
     if (model && model[0]) snprintf(ms->model, sizeof ms->model, "%s", model);
     if (serial && serial[0]) snprintf(ms->serial, sizeof ms->serial, "%s", serial);
     if (!ms->archive_mode) {
@@ -976,34 +1383,36 @@ void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
         snprintf(schema, sizeof schema,
             "{\"kind\":\"canvas\",\"title\":\"%s\",\"el\":["
             "{\"id\":0,\"type\":\"header\",\"bg\":195},"
-            "{\"id\":1,\"type\":\"text\",\"font\":\"md\",\"align\":\"c\"},"
+            "{\"id\":1,\"type\":\"text\",\"font\":2,\"align\":1},"
             "{\"id\":2,\"type\":\"graph\",\"box\":{\"h_pct\":54},"
             "\"nav\":1,\"view\":32,\"mask\":3,\"dt\":1000,\"opt\":\"%s\","
-            "\"y_min\":\"0V\",\"y_max\":\"28V\","
-            "\"grid\":{\"c\":213,\"d\":[1,4]},"
+            "\"y_dec\":1,\"grid\":{\"c\":213,\"d\":[1,4]},"
             "\"series\":["
-              "{\"st\":2,\"c\":240},"
-              "{\"st\":3,\"d\":[4,3],\"fill\":1,\"c\":207,\"fc\":199},"
-              "{\"st\":1,\"c\":204},"
-              "{\"st\":4,\"c\":252},"
-              "{\"st\":7,\"c\":244}"
+              "{\"st\":2,\"c\":240,\"u\":\"V\",\"dec\":1,\"tag\":\"V\"},"
+              "{\"st\":3,\"d\":[4,3],\"fill\":1,\"c\":207,\"fc\":199,\"u\":\"A\",\"dec\":2,\"tag\":\"I\"},"
+              "{\"st\":1,\"c\":204,\"u\":\"V\",\"dec\":1,\"tag\":\"C1\"},"
+              "{\"st\":4,\"c\":252,\"u\":\"V\",\"dec\":1,\"tag\":\"C2\"},"
+              "{\"st\":7,\"c\":244,\"u\":\"W\",\"tag\":\"W\"}"
             "]},"
             "{\"id\":3,\"type\":\"footer\",\"fg\":234,\"t\":\"SEL:Mode HOLD:Opts\"}]}",
             ms->title[0] ? ms->title : "USB Meter", p_opts);
         (void)pui_core_set_screen(st, p_graph, schema, "{}");
 
-        /* Screen 2: Graph Options Menu (/meter/m_<k>/opts) */
+        /* Screen 2: Graph Options Menu (/meter/m_<k>/opts) — 10 rows, < 920 B cold-open */
         snprintf(schema, sizeof schema,
             "{\"kind\":\"menu\",\"title\":\"Graph Options\",\"rows\":["
-            "{\"id\":0,\"t\":\"VBUS (V)\",\"icon\":1,\"act\":20},"
-            "{\"id\":1,\"t\":\"IBUS (A)\",\"icon\":9,\"act\":21},"
-            "{\"id\":2,\"t\":\"CC1 (V)\",\"icon\":4,\"act\":22},"
-            "{\"id\":3,\"t\":\"CC2 (V)\",\"icon\":4,\"act\":23},"
-            "{\"id\":4,\"t\":\"Power (W)\",\"icon\":10,\"act\":24},"
-            "{\"id\":5,\"t\":\"Follow Live\",\"icon\":14,\"act\":25},"
-            "{\"id\":6,\"t\":\"Meter Details\",\"icon\":22,\"open\":\"%s\"},"
-            "{\"id\":7,\"t\":\"SD Captures\",\"icon\":21,\"open\":\"/meter/m_%u/sessions\"}]}",
-            p_info, (unsigned)slot);
+            "{\"t\":\"VBUS (V)\",\"ic\":1,\"act\":20,\"lo\":\"/meter/m_%u/y0\"},"
+            "{\"t\":\"IBUS (A)\",\"ic\":9,\"act\":21,\"lo\":\"/meter/m_%u/y1\"},"
+            "{\"t\":\"CC1 (V)\",\"ic\":4,\"act\":22,\"lo\":\"/meter/m_%u/y2\"},"
+            "{\"t\":\"CC2 (V)\",\"ic\":4,\"act\":23,\"lo\":\"/meter/m_%u/y3\"},"
+            "{\"t\":\"Power (W)\",\"ic\":10,\"act\":24,\"lo\":\"/meter/m_%u/y4\"},"
+            "{\"t\":\"Follow Live\",\"ic\":14,\"act\":25},"
+            "{\"t\":\"Meter Details\",\"ic\":22,\"open\":\"%s\"},"
+            "{\"t\":\"SD Captures\",\"ic\":21,\"open\":\"/meter/m_%u/sessions\"},"
+            "{\"t\":\"Y-Axis Scale\",\"ic\":22,\"open\":\"/meter/m_%u/y\"},"
+            "{\"t\":\"Separate Y-Axes\",\"ic\":22,\"act\":26,\"toggle\":true}]}",
+            (unsigned)slot, (unsigned)slot, (unsigned)slot, (unsigned)slot, (unsigned)slot,
+            p_info, (unsigned)slot, (unsigned)slot);
         (void)pui_core_set_screen(st, p_opts, schema, "{}");
 
         /* Screen 3: Meter Details (/meter/m_<k>/info) */
@@ -1084,6 +1493,7 @@ void pui_core_unmount_meter_slot(pui_core_t *st, uint8_t slot) {
 
     memset(ms, 0, sizeof *ms);
     ms->gmask = 0x03u;
+    meter_init_scales(ms);
 
     (void)refresh_meter_titles(st);
     sync_auto_deck(st);
@@ -1139,12 +1549,17 @@ void pui_core_deliver_hist_window_slot(pui_core_t *st, uint8_t slot,
     }
     o = append_s(g_arr, sizeof g_arr, o, "]");
 
-    char gpath[40], patch[760];
+    char gpath[40], patch[896];
     fmt_meter_path(slot, "", gpath, sizeof gpath);
     snprintf(patch, sizeof patch,
-             "{\"p\":\"%s\",\"gm\":%u,\"gage\":%lu,\"gstr\":%u,\"gtot\":%lu,\"g\":%s}",
+             "{\"p\":\"%s\",\"gm\":%u,\"gage\":%lu,\"gstr\":%u,\"gtot\":%lu",
              gpath, (unsigned)mask, (unsigned long)end_age_s, (unsigned)stride_s,
-             (unsigned long)effective_hist_total(ms), g_arr);
+             (unsigned long)effective_hist_total(ms));
+    size_t po = strlen(patch);
+    po = append_meter_scale_json(ms, mask, true, true, patch, sizeof patch, po);
+    po = append_s(patch, sizeof patch, po, ",\"g\":");
+    po = append_s(patch, sizeof patch, po, g_arr);
+    po = append_s(patch, sizeof patch, po, "}");
     st->patches_sent++;
     st->emit("pui.patch", patch, st->cb_ctx);
 }
@@ -1223,6 +1638,7 @@ static void seed_defaults(pui_core_t *st) {
 
     for (uint8_t k = 0; k < PUI_MAX_METERS; k++) {
         st->meters[k].gmask = 0x03u;
+        meter_init_scales(&st->meters[k]);
     }
 
     /* Built-in Root Tree mount ONLY for sys (zero fake/demo mounts or widgets) */
@@ -1610,17 +2026,23 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
 
     /* Advance 5-channel circular history ONLY for mounted live meters feeding real telemetry */
     bool pushed[PUI_MAX_METERS] = { false };
-    uint8_t qpts[PUI_MAX_METERS][PUI_DEMO_CHANS];
+    uint8_t qpts_g[PUI_MAX_METERS][PUI_DEMO_CHANS];
+    uint8_t qpts_w[PUI_MAX_METERS][PUI_DEMO_CHANS];
     for (uint8_t k = 0; k < PUI_MAX_METERS; k++) {
         pui_meter_slot_t *ms = &st->meters[k];
         if (ms->mounted && ms->ext_feed && !ms->archive_mode) {
-            qpts[k][0] = pui_core_quant_meter_ch(0u, ms->vbus_mv);
-            qpts[k][1] = pui_core_quant_meter_ch(1u, ms->ibus_ma);
-            qpts[k][2] = pui_core_quant_meter_ch(2u, ms->cc1_mv);
-            qpts[k][3] = pui_core_quant_meter_ch(3u, ms->cc2_mv);
-            qpts[k][4] = pui_core_quant_meter_ch(4u, ms->pwr_mw);
+            qpts_g[k][0] = pui_core_quant_meter_slot_raw(ms, 0u, ms->vbus_mv);
+            qpts_g[k][1] = pui_core_quant_meter_slot_raw(ms, 1u, ms->ibus_ma);
+            qpts_g[k][2] = pui_core_quant_meter_slot_raw(ms, 2u, ms->cc1_mv);
+            qpts_g[k][3] = pui_core_quant_meter_slot_raw(ms, 3u, ms->cc2_mv);
+            qpts_g[k][4] = pui_core_quant_meter_slot_raw(ms, 4u, ms->pwr_mw);
+            qpts_w[k][0] = pui_core_quant_meter_ch(0u, ms->vbus_mv);
+            qpts_w[k][1] = pui_core_quant_meter_ch(1u, ms->ibus_ma);
+            qpts_w[k][2] = pui_core_quant_meter_ch(2u, ms->cc1_mv);
+            qpts_w[k][3] = pui_core_quant_meter_ch(3u, ms->cc2_mv);
+            qpts_w[k][4] = pui_core_quant_meter_ch(4u, ms->pwr_mw);
             if (ms->total_hist_s > 0u) ms->total_hist_s++;
-            meter_hist_push(ms, qpts[k][0], qpts[k][1], qpts[k][2], qpts[k][3], qpts[k][4]);
+            meter_hist_push_eng(ms, ms->vbus_mv, ms->ibus_ma, ms->cc1_mv, ms->cc2_mv, ms->pwr_mw);
             refresh_meter_graph_vals(st, k);
             pushed[k] = true;
         }
@@ -1664,7 +2086,7 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
     const char *msub = NULL;
     if (parse_meter_path(st->active_path, &mslot, &msub) && pushed[mslot]) {
         const pui_meter_slot_t *ms = &st->meters[mslot];
-        if (msub[0] == '\0') {
+        if (is_meter_live_preview_sub(msub)) {
             uint8_t m = ms->gmask ? ms->gmask : 0x03u;
             char g_part[140];
             size_t o = 0;
@@ -1673,7 +2095,7 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
             for (uint8_t ch = 0; ch < PUI_DEMO_CHANS; ch++) {
                 if (!(m & (1u << ch))) continue;
                 char b[8], item[24];
-                pui_b64_encode(&qpts[mslot][ch], 1u, b, sizeof b);
+                pui_b64_encode(&qpts_g[mslot][ch], 1u, b, sizeof b);
                 snprintf(item, sizeof item, "%s[2,%u,\"%s\"]", first ? "" : ",", (unsigned)ch, b);
                 o = append_s(g_part, sizeof g_part, o, item);
                 first = false;
@@ -1719,8 +2141,8 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                 if (pushed[k]) {
                     const pui_meter_slot_t *ms = &st->meters[k];
                     char b0[8], b1[8], elapsed[20], wh_s[16];
-                    pui_b64_encode(&qpts[k][0], 1u, b0, sizeof b0);
-                    pui_b64_encode(&qpts[k][1], 1u, b1, sizeof b1);
+                    pui_b64_encode(&qpts_w[k][0], 1u, b0, sizeof b0);
+                    pui_b64_encode(&qpts_w[k][1], 1u, b1, sizeof b1);
                     pui_core_fmt_elapsed_dhms(effective_hist_total(ms), elapsed, sizeof elapsed);
                     pui_core_fmt_wh(ms->energy_mwh, wh_s, sizeof wh_s);
                     snprintf(patch, sizeof patch,
@@ -1759,7 +2181,7 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
         for (size_t i = 0; i < PUI_MAX_SCREENS; i++) if (st->screens[i].used) ns++;
         char wjson[288];
         pui_core_format_watch_diag(&st->watch_diag, wjson, sizeof wjson);
-        return snprintf(reply, cap,
+        int sn = snprintf(reply, cap,
             "{\"proto\":1,\"ble_registered\":%s,\"ble_peer\":\"%s\",\"ble_mtu\":%u,"
             "\"ble_sub_mode\":%d,\"ble_rx_msgs\":%lu,\"ble_tx_msgs\":%lu,"
             "\"mounts\":%d,\"screens\":%d,\"widgets\":%d,\"deck_len\":%u,\"icons\":%d,"
@@ -1780,6 +2202,8 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
             (unsigned long)st->cache_misses,
             (unsigned long)st->patches_sent,
             wjson);
+        if (sn < 0 || (size_t)sn >= cap) return -2;
+        return sn;
     }
 
     if (strcmp(op, "pui.open") == 0) {
@@ -1811,12 +2235,33 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
 
         uint8_t mslot = 0u;
         const char *msub = NULL;
-        if (parse_meter_path(path, &mslot, &msub) &&
-            (strcmp(msub, "/sessions") == 0 || strncmp(msub, "/sessions/p", 11) == 0)) {
-            if (st->sessions_req_slot) {
-                st->sessions_req_slot(st, mslot, st->sessions_ctx);
-            } else if (mslot == 0u && st->sessions_req) {
-                st->sessions_req(st, st->sessions_ctx);
+        int8_t ych = -1;
+        if (parse_meter_path(path, &mslot, &msub)) {
+            if (parse_meter_scale_sub(msub, &ych)) {
+                const pui_meter_slot_t *ms = &st->meters[mslot];
+                if (!ms->mounted) return -11;
+                char dyn_schema[640], dyn_vals[320];
+                build_meter_scale_submenu(ms, mslot, ych, dyn_schema, sizeof dyn_schema,
+                                          dyn_vals, sizeof dyn_vals);
+                uint32_t hash = pui_fnv1a(dyn_schema, strlen(dyn_schema));
+                bool hit = (have != 0u && have == hash);
+                if (hit) {
+                    st->cache_hits++;
+                    return snprintf(reply, cap,
+                        "{\"hit\":true,\"path\":\"%s\",\"hash\":%lu,\"v\":%s}",
+                        path, (unsigned long)hash, dyn_vals);
+                }
+                st->cache_misses++;
+                return snprintf(reply, cap,
+                    "{\"hit\":false,\"path\":\"%s\",\"hash\":%lu,\"s\":%s,\"v\":%s}",
+                    path, (unsigned long)hash, dyn_schema, dyn_vals);
+            }
+            if (strcmp(msub, "/sessions") == 0 || strncmp(msub, "/sessions/p", 11) == 0) {
+                if (st->sessions_req_slot) {
+                    st->sessions_req_slot(st, mslot, st->sessions_ctx);
+                } else if (mslot == 0u && st->sessions_req) {
+                    st->sessions_req(st, st->sessions_ctx);
+                }
             }
         }
 
@@ -2018,6 +2463,146 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
         const char *msub = NULL;
         if (parse_meter_path(path, &mslot, &msub)) {
             pui_meter_slot_t *ms = &st->meters[mslot];
+            int8_t ych = -1;
+            if (parse_meter_scale_sub(msub, &ych)) {
+                char id_s[16] = {0}, act_s[16] = {0};
+                (void)json_get_str(params, "id", id_s, sizeof id_s);
+                (void)json_get_str(params, "act", act_s, sizeof act_s);
+                if (!id_s[0] && act_s[0] && strcmp(act_s, "set") != 0 && strcmp(act_s, "tap") != 0) {
+                    snprintf(id_s, sizeof id_s, "%s", act_s);
+                }
+                bool is_set = (strcmp(act_s, "set") == 0) || has_val;
+                char gpath[40];
+                fmt_meter_path(mslot, "", gpath, sizeof gpath);
+
+                int32_t lim_lo = (ych < 0) ? K_METER_SHARED_LIM_MIN : K_METER_CH[ych].lim_min;
+                int32_t lim_hi = (ych < 0) ? K_METER_SHARED_LIM_MAX : K_METER_CH[ych].lim_max;
+                int32_t step   = (ych < 0) ? K_METER_SHARED_STEP    : K_METER_CH[ych].step;
+                uint8_t dec    = (ych < 0) ? 1u                     : K_METER_CH[ych].dec;
+                const char *unit = (ych < 0) ? ""                   : K_METER_CH[ych].unit;
+                const char *ch_lbl = (ych < 0) ? "Y"                : K_METER_CH[ych].name;
+
+                if (strcmp(id_s, "max") == 0 || strcmp(id_s, "min") == 0) {
+                    bool is_max = (strcmp(id_s, "max") == 0);
+                    int32_t *cur_p = (ych < 0) ? (is_max ? &ms->y_max : &ms->y_min)
+                                               : (is_max ? &ms->ch_ymax[ych] : &ms->ch_ymin[ych]);
+                    int32_t other  = (ych < 0) ? (is_max ? ms->y_min : ms->y_max)
+                                               : (is_max ? ms->ch_ymin[ych] : ms->ch_ymax[ych]);
+                    if (!is_set) {
+                        return snprintf(reply, cap,
+                            "{\"ok\":true,\"modal\":{\"kind\":\"graph_adjust\","
+                            "\"path\":\"%s\",\"gpath\":\"%s\",\"id\":\"%s\","
+                            "\"t\":\"%s %s\",\"ch\":%d,\"bound\":\"%s\",\"sep\":%u,"
+                            "\"min\":%ld,\"max\":%ld,\"step\":%ld,\"v\":%ld,"
+                            "\"other\":%ld,\"dec\":%u,\"unit\":\"%s\"}}",
+                            path, gpath, id_s,
+                            ch_lbl, is_max ? "Max" : "Min", (int)ych, id_s,
+                            (ych >= 0) ? 1u : 0u,
+                            (long)lim_lo, (long)lim_hi, (long)step, (long)*cur_p,
+                            (long)other, (unsigned)dec, unit);
+                    }
+                    int32_t nv = val;
+                    if (is_max) {
+                        if (nv < other + step) nv = other + step;
+                        if (nv > lim_hi) nv = lim_hi;
+                    } else {
+                        if (nv > other - step) nv = other - step;
+                        if (nv < lim_lo) nv = lim_lo;
+                    }
+                    *cur_p = nv;
+                    if (ych >= 0) ms->sep_y = true;
+                    pui_core_refresh_graph_slot(st, mslot, true);
+                    char vals_s[320], vstr[16];
+                    build_meter_scale_submenu(ms, mslot, ych, NULL, 0u, vals_s, sizeof vals_s);
+                    fmt_fixed_val(nv, dec, unit, vstr, sizeof vstr);
+                    return snprintf(reply, cap,
+                        "{\"ok\":true,\"toast\":\"%s %s %s\",\"vibe\":\"short\","
+                        "\"patch\":{\"p\":\"%s\",%s}",
+                        ch_lbl, is_max ? "Max" : "Min", vstr, path, vals_s + 1);
+                }
+
+                if (ych >= 0 && strcmp(id_s, "color") == 0) {
+                    if (!is_set) {
+                        return snprintf(reply, cap,
+                            "{\"ok\":true,\"modal\":{\"kind\":\"graph_adjust\","
+                            "\"path\":\"%s\",\"gpath\":\"%s\",\"id\":\"color\","
+                            "\"t\":\"%s Color\",\"ch\":%d,\"bound\":\"color\",\"sep\":%u,"
+                            "\"min\":0,\"max\":255,\"step\":1,\"v\":%u,\"dec\":0,\"unit\":\"\"}}",
+                            path, gpath, ch_lbl, (int)ych, ms->sep_y ? 1u : 0u,
+                            (unsigned)ms->ch_color[ych]);
+                    }
+                    if (val >= 192 && val <= 255) {
+                        ms->ch_color[ych] = (uint8_t)val;
+                    }
+                    pui_core_refresh_graph_slot(st, mslot, true);
+                    char vals_s[320], cname[12];
+                    build_meter_scale_submenu(ms, mslot, ych, NULL, 0u, vals_s, sizeof vals_s);
+                    pui_color_name(ms->ch_color[ych], cname, sizeof cname);
+                    return snprintf(reply, cap,
+                        "{\"ok\":true,\"toast\":\"%s Color %s\",\"vibe\":\"short\","
+                        "\"patch\":{\"p\":\"%s\",%s}",
+                        ch_lbl, cname, path, vals_s + 1);
+                }
+
+                if (ych >= 0 && strcmp(id_s, "style") == 0) {
+                    if (!is_set) {
+                        return snprintf(reply, cap,
+                            "{\"ok\":true,\"modal\":{\"kind\":\"graph_adjust\","
+                            "\"path\":\"%s\",\"gpath\":\"%s\",\"id\":\"style\","
+                            "\"t\":\"%s Style\",\"ch\":%d,\"bound\":\"style\",\"sep\":%u,"
+                            "\"min\":1,\"max\":8,\"step\":1,\"v\":%u,\"dec\":0,\"unit\":\"\"}}",
+                            path, gpath, ch_lbl, (int)ych, ms->sep_y ? 1u : 0u,
+                            (unsigned)ms->ch_style[ych]);
+                    }
+                    int32_t ns = val;
+                    if (ns < 1) ns = 1;
+                    if (ns > 8) ns = 8;
+                    ms->ch_style[ych] = (uint8_t)ns;
+                    pui_core_refresh_graph_slot(st, mslot, true);
+                    char vals_s[320];
+                    build_meter_scale_submenu(ms, mslot, ych, NULL, 0u, vals_s, sizeof vals_s);
+                    return snprintf(reply, cap,
+                        "{\"ok\":true,\"toast\":\"%s Style %s\",\"vibe\":\"short\","
+                        "\"patch\":{\"p\":\"%s\",%s}",
+                        ch_lbl, pui_style_name(ms->ch_style[ych]), path, vals_s + 1);
+                }
+
+                if (strcmp(id_s, "reset") == 0) {
+                    if (ych < 0) {
+                        ms->y_min = K_METER_SHARED_DEF_MIN;
+                        ms->y_max = K_METER_SHARED_DEF_MAX;
+                    } else {
+                        ms->ch_ymin[ych]  = K_METER_CH[ych].def_min;
+                        ms->ch_ymax[ych]  = K_METER_CH[ych].def_max;
+                        ms->ch_style[ych] = K_METER_CH[ych].def_style;
+                        ms->ch_color[ych] = K_METER_CH[ych].def_color;
+                    }
+                    pui_core_refresh_graph_slot(st, mslot, true);
+                    char vals_s[320];
+                    build_meter_scale_submenu(ms, mslot, ych, NULL, 0u, vals_s, sizeof vals_s);
+                    return snprintf(reply, cap,
+                        "{\"ok\":true,\"toast\":\"%s Reset\",\"vibe\":\"short\","
+                        "\"patch\":{\"p\":\"%s\",%s}",
+                        ch_lbl, path, vals_s + 1);
+                }
+                return snprintf(reply, cap, "{\"ok\":true}");
+            }
+            if (act_id == 26) {
+                ms->sep_y = !ms->sep_y;
+                pui_core_refresh_graph_slot(st, mslot, true);
+                char opath[40];
+                fmt_meter_path(mslot, "/opts", opath, sizeof opath);
+                pui_screen_t *opt = find_screen(st, opath);
+                if (opt && opt->vals[0] == '{') {
+                    return snprintf(reply, cap,
+                        "{\"ok\":true,\"toast\":\"Separate Y %s\",\"vibe\":\"short\","
+                        "\"patch\":{\"p\":\"%s\",%s}",
+                        ms->sep_y ? "ON" : "OFF", opath, opt->vals + 1);
+                }
+                return snprintf(reply, cap,
+                    "{\"ok\":true,\"toast\":\"Separate Y %s\",\"vibe\":\"short\"}",
+                    ms->sep_y ? "ON" : "OFF");
+            }
             if (act_id >= 30 && act_id <= 69) {
                 if (st->session_sel_slot) {
                     int rc = st->session_sel_slot(st, mslot, act_id, reply, cap, st->sessions_ctx);
@@ -2123,11 +2708,17 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
                 char gpath[40], g_arr[560];
                 fmt_meter_path(mslot, "", gpath, sizeof gpath);
                 build_meter_graph_series_json(ms, req_end, stride, win_pts, g_arr, sizeof g_arr);
-                return snprintf(reply, cap,
+                snprintf(reply, cap,
                     "{\"ok\":true,\"patch\":{\"p\":\"%s\","
-                    "\"gm\":%u,\"gage\":%lu,\"gstr\":%u,\"gtot\":%lu,\"g\":%s}}",
+                    "\"gm\":%u,\"gage\":%lu,\"gstr\":%u,\"gtot\":%lu",
                     gpath, (unsigned)mask, (unsigned long)req_end, (unsigned)stride,
-                    (unsigned long)tot_h, g_arr);
+                    (unsigned long)tot_h);
+                size_t ro = strlen(reply);
+                ro = append_meter_scale_json(ms, mask, true, true, reply, cap, ro);
+                ro = append_s(reply, cap, ro, ",\"g\":");
+                ro = append_s(reply, cap, ro, g_arr);
+                ro = append_s(reply, cap, ro, "}}");
+                return (int)ro;
             }
             return snprintf(reply, cap, "{\"ok\":true}");
         }
@@ -2187,7 +2778,8 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
             pui_screen_t *sc = find_screen(st, path);
             if (!sc) return -11;
             snprintf(sc->vals, sizeof sc->vals, "%s", vals);
-            if (st->emit && strcmp(st->active_path, path) == 0 && vals[0] == '{' && vals[1] != '}') {
+            if (st->emit && is_screen_or_graph_sub_active(st->active_path, path) &&
+                vals[0] == '{' && vals[1] != '}') {
                 static char pv_ev[PUI_VALS_MAX + 64];
                 int pn = snprintf(pv_ev, sizeof pv_ev, "{\"p\":\"%s\",%s", sc->path, sc->vals + 1);
                 if (pn > 0 && (size_t)pn < sizeof pv_ev) {

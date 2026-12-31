@@ -307,6 +307,7 @@ class PuiSessRow(ctypes.Structure):
         ("badge", ctypes.c_char * 10),
         ("badge_col", ctypes.c_uint8),
         ("act_id", ctypes.c_int32),
+        ("open_path", ctypes.c_char * 40),
     ]
 
 

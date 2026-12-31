@@ -1,4 +1,7 @@
 #include "pui_graph.h"
+#ifndef PUI_HOST_TEST
+#include "pui_widgets.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +64,112 @@ bool pui_graph_dash_on(uint8_t dash, uint16_t step) {
   return (step % period) < on_px;
 }
 
+uint8_t pui_graph_remap_y(uint8_t pt, int32_t q_min, int32_t q_max,
+                          int32_t d_min, int32_t d_max) {
+  if (q_max <= q_min || d_max <= d_min) return pt;
+  if (q_min == d_min && q_max == d_max) return pt;
+  int64_t q_span = (int64_t)q_max - (int64_t)q_min;
+  int64_t d_span = (int64_t)d_max - (int64_t)d_min;
+  int64_t num = ((int64_t)q_min - (int64_t)d_min) * 255 + (int64_t)pt * q_span;
+  if (num <= 0) return 0;
+  int64_t max_num = d_span * 255;
+  if (num >= max_num) return 255;
+  /* Scale down to 32-bit unsigned division so Cortex-M3 never pulls in 64-bit div */
+  uint64_t u_num = (uint64_t)num;
+  uint64_t u_den = (uint64_t)d_span;
+  while (u_den > 0x00FFFFFFu || u_num > 0x7FFFFFFFu) {
+    u_num >>= 1;
+    u_den >>= 1;
+  }
+  if (u_den == 0u) return 0;
+  uint32_t q = ((uint32_t)u_num + ((uint32_t)u_den >> 1)) / (uint32_t)u_den;
+  return (uint8_t)(q > 255u ? 255u : q);
+}
+
+void pui_fmt_fixed(int32_t val, uint8_t dec, const char *unit,
+                   char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  const char *u = unit ? unit : "";
+  const char *sign = (val < 0) ? "-" : "";
+  uint32_t mag = (val < 0) ? ((uint32_t)(-(val + 1)) + 1u) : (uint32_t)val;
+  if (dec == 0) {
+    snprintf(out, cap, "%s%lu%s", sign, (unsigned long)mag, u);
+  } else if (dec == 1) {
+    snprintf(out, cap, "%s%lu.%lu%s", sign,
+             (unsigned long)(mag / 10u), (unsigned long)(mag % 10u), u);
+  } else {
+    snprintf(out, cap, "%s%lu.%02lu%s", sign,
+             (unsigned long)(mag / 100u), (unsigned long)(mag % 100u), u);
+  }
+}
+
+static void remap_series_pts(pui_graph_series_t *s, int32_t qmin, int32_t qmax,
+                             int32_t dmin, int32_t dmax) {
+  if (qmax <= qmin) return;
+  for (uint8_t i = 0; i < s->count && i < PUI_GRAPH_MAX_PTS; i++) {
+    s->pts[i] = pui_graph_remap_y(s->pts[i], qmin, qmax, dmin, dmax);
+  }
+}
+
+void pui_graph_commit_scale(pui_graph_t *g, int8_t ch, bool sep_y,
+                            uint8_t bound, int32_t new_val) {
+  if (!g) return;
+  if (bound == 2 || bound == 3) {
+    if (ch < 0 || ch >= PUI_GRAPH_MAX_SERIES) return;
+    pui_graph_series_t *s = &g->series[ch];
+    if (bound == 2) {
+      uint8_t new_col = (uint8_t)(new_val & 0xFF);
+      s->color = new_col;
+      s->fill_color = pui_dim_argb(new_col);
+    } else {
+      if (new_val < 1) new_val = 1;
+      if (new_val > 8) new_val = 8;
+      s->style = (uint8_t)new_val;
+      if (s->style == PUI_GST_DASHED && s->dash == 0) s->dash = pui_dash_pack(4, 2);
+    }
+    return;
+  }
+
+  int32_t g_qmin = (g->q_max > g->q_min) ? g->q_min : g->y_min;
+  int32_t g_qmax = (g->q_max > g->q_min) ? g->q_max : g->y_max;
+
+  if (ch >= 0 && ch < PUI_GRAPH_MAX_SERIES) {
+    bool was_sep = g->sep_y;
+    g->sep_y = true;
+    pui_graph_series_t *s = &g->series[ch];
+    int32_t oq0, oq1;
+    if (!was_sep && g_qmax > g_qmin) {
+      oq0 = pui_scale_dec(g_qmin, g->y_dec, s->y_dec);
+      oq1 = pui_scale_dec(g_qmax, g->y_dec, s->y_dec);
+    } else {
+      oq0 = (s->q_max > s->q_min) ? s->q_min : g_qmin;
+      oq1 = (s->q_max > s->q_min) ? s->q_max : g_qmax;
+    }
+    int32_t nd0 = (bound == 0) ? new_val : ((s->d_max > s->d_min) ? s->d_min : oq0);
+    int32_t nd1 = (bound != 0) ? new_val : ((s->d_max > s->d_min) ? s->d_max : oq1);
+    if (nd1 <= nd0) return;
+    remap_series_pts(s, oq0, oq1, nd0, nd1);
+    s->d_min = s->q_min = nd0;
+    s->d_max = s->q_max = nd1;
+    return;
+  }
+
+  bool was_sep = g->sep_y;
+  g->sep_y = sep_y;
+  int32_t nd0 = (bound == 0) ? new_val : g->y_min;
+  int32_t nd1 = (bound != 0) ? new_val : g->y_max;
+  if (nd1 <= nd0) return;
+  for (uint8_t si = 0; si < g->series_count && si < PUI_GRAPH_MAX_SERIES; si++) {
+    pui_graph_series_t *s = &g->series[si];
+    bool use_s = (was_sep && s->q_max > s->q_min) || (g_qmax <= g_qmin);
+    remap_series_pts(s, use_s ? s->q_min : g_qmin, use_s ? s->q_max : g_qmax, nd0, nd1);
+  }
+  g->y_min = g->q_min = nd0;
+  g->y_max = g->q_max = nd1;
+  pui_fmt_fixed(nd0, g->y_dec, g->y_unit, g->y_min_lbl, sizeof(g->y_min_lbl));
+  pui_fmt_fixed(nd1, g->y_dec, g->y_unit, g->y_max_lbl, sizeof(g->y_max_lbl));
+}
+
 #ifndef PUI_HOST_TEST
 
 typedef struct {
@@ -99,10 +208,9 @@ static inline void row_put_px(GBitmapDataRowInfo row, bool is_8bit, int16_t x, u
   }
 }
 
-static inline void fb_put_pixel(const fb_ctx_t *f, int16_t x, int16_t y, uint8_t color_argb) {
+static __attribute__((noinline)) void fb_put_pixel(const fb_ctx_t *f, int16_t x, int16_t y, uint8_t color_argb) {
   if (color_argb == PUI_COLOR_CLEAR) return;
   if (x < f->clip_x0 || x >= f->clip_x1 || y < f->clip_y0 || y >= f->clip_y1) return;
-  if (x < 0 || x >= f->fb_w || y < 0 || y >= f->fb_h) return;
 
   GBitmapDataRowInfo row = gbitmap_get_data_row_info(f->fb, y);
   if (x < row.min_x || x > row.max_x) return;
@@ -110,17 +218,13 @@ static inline void fb_put_pixel(const fb_ctx_t *f, int16_t x, int16_t y, uint8_t
 }
 
 /* Scanline-batched solid fill (1 gbitmap_get_data_row_info per row instead of per pixel!) */
-static void fb_fill_rect_solid(const fb_ctx_t *f, int16_t x0, int16_t y0,
-                               int16_t x1, int16_t y1, uint8_t color) {
+static __attribute__((noinline)) void fb_fill_rect_solid(const fb_ctx_t *f, int16_t x0, int16_t y0,
+                                                         int16_t x1, int16_t y1, uint8_t color) {
   if (color == PUI_COLOR_CLEAR) return;
   if (x0 < f->clip_x0) x0 = f->clip_x0;
   if (y0 < f->clip_y0) y0 = f->clip_y0;
   if (x1 > f->clip_x1) x1 = f->clip_x1;
   if (y1 > f->clip_y1) y1 = f->clip_y1;
-  if (x0 < 0) x0 = 0;
-  if (y0 < 0) y0 = 0;
-  if (x1 > f->fb_w) x1 = f->fb_w;
-  if (y1 > f->fb_h) y1 = f->fb_h;
   if (x0 >= x1 || y0 >= y1) return;
 
   uint8_t bw = bw_pixel_from_argb(color);
@@ -138,9 +242,9 @@ static void fb_fill_rect_solid(const fb_ctx_t *f, int16_t x0, int16_t y0,
 }
 
 /* Scanline-batched pattern fill (1 row lookup per scanline) */
-static void fb_fill_rect_pattern(const fb_ctx_t *f, int16_t x0, int16_t y0,
-                                 int16_t x1, int16_t y1, uint8_t fill,
-                                 uint8_t color, bool is_color) {
+static __attribute__((noinline)) void fb_fill_rect_pattern(const fb_ctx_t *f, int16_t x0, int16_t y0,
+                                                           int16_t x1, int16_t y1, uint8_t fill,
+                                                           uint8_t color, bool is_color) {
   if (fill == PUI_GFILL_NONE || color == PUI_COLOR_CLEAR) return;
   if (fill == PUI_GFILL_SOLID && is_color) {
     fb_fill_rect_solid(f, x0, y0, x1, y1, color);
@@ -150,10 +254,6 @@ static void fb_fill_rect_pattern(const fb_ctx_t *f, int16_t x0, int16_t y0,
   if (y0 < f->clip_y0) y0 = f->clip_y0;
   if (x1 > f->clip_x1) x1 = f->clip_x1;
   if (y1 > f->clip_y1) y1 = f->clip_y1;
-  if (x0 < 0) x0 = 0;
-  if (y0 < 0) y0 = 0;
-  if (x1 > f->fb_w) x1 = f->fb_w;
-  if (y1 > f->fb_h) y1 = f->fb_h;
   if (x0 >= x1 || y0 >= y1) return;
 
   uint8_t bw = bw_pixel_from_argb(color);
@@ -169,9 +269,9 @@ static void fb_fill_rect_pattern(const fb_ctx_t *f, int16_t x0, int16_t y0,
   }
 }
 
-static void fb_draw_hline_dashed(const fb_ctx_t *f, int16_t x0, int16_t x1,
-                                 int16_t y, uint8_t color, uint8_t dash) {
-  if (color == PUI_COLOR_CLEAR || y < f->clip_y0 || y >= f->clip_y1 || y < 0 || y >= f->fb_h) return;
+static __attribute__((noinline)) void fb_draw_hline_dashed(const fb_ctx_t *f, int16_t x0, int16_t x1,
+                                                           int16_t y, uint8_t color, uint8_t dash) {
+  if (color == PUI_COLOR_CLEAR || y < f->clip_y0 || y >= f->clip_y1) return;
   GBitmapDataRowInfo row = gbitmap_get_data_row_info(f->fb, y);
   int16_t sx0 = x0;
   if (x0 < f->clip_x0) x0 = f->clip_x0;
@@ -193,13 +293,13 @@ static void fb_draw_hline_dashed(const fb_ctx_t *f, int16_t x0, int16_t x1,
   }
 }
 
-static void fb_draw_vline_dashed(const fb_ctx_t *f, int16_t x, int16_t y0,
-                                 int16_t y1, uint8_t color, uint8_t dash) {
-  if (color == PUI_COLOR_CLEAR || x < f->clip_x0 || x >= f->clip_x1 || x < 0 || x >= f->fb_w) return;
+static __attribute__((noinline)) void fb_draw_vline_dashed(const fb_ctx_t *f, int16_t x, int16_t y0,
+                                                           int16_t y1, uint8_t color, uint8_t dash) {
+  if (color == PUI_COLOR_CLEAR || x < f->clip_x0 || x >= f->clip_x1) return;
   uint16_t step = 0;
   uint8_t bw = bw_pixel_from_argb(color);
   for (int16_t y = y0; y < y1; y++, step++) {
-    if (y < f->clip_y0 || y >= f->clip_y1 || y < 0 || y >= f->fb_h) continue;
+    if (y < f->clip_y0 || y >= f->clip_y1) continue;
     if (pui_graph_dash_on(dash, step)) {
       GBitmapDataRowInfo row = gbitmap_get_data_row_info(f->fb, y);
       if (x >= row.min_x && x <= row.max_x) {
@@ -209,9 +309,9 @@ static void fb_draw_vline_dashed(const fb_ctx_t *f, int16_t x, int16_t y0,
   }
 }
 
-static void fb_draw_line_styled(const fb_ctx_t *f, int16_t x0, int16_t y0,
-                                int16_t x1, int16_t y1, uint8_t color,
-                                uint8_t dash, bool thick, uint16_t *step_io) {
+static __attribute__((noinline)) void fb_draw_line_styled(const fb_ctx_t *f, int16_t x0, int16_t y0,
+                                                          int16_t x1, int16_t y1, uint8_t color,
+                                                          uint8_t dash, bool thick, uint16_t *step_io) {
   int16_t dx = (int16_t)abs(x1 - x0);
   int16_t sx = (x0 < x1) ? 1 : -1;
   int16_t dy = (int16_t)-abs(y1 - y0);
@@ -236,7 +336,7 @@ static void fb_draw_line_styled(const fb_ctx_t *f, int16_t x0, int16_t y0,
   if (step_io) *step_io = step;
 }
 
-static void fb_draw_dot_3x3(const fb_ctx_t *f, int16_t cx, int16_t cy, uint8_t color) {
+static __attribute__((noinline)) void fb_draw_dot_3x3(const fb_ctx_t *f, int16_t cx, int16_t cy, uint8_t color) {
   for (int16_t dy = -1; dy <= 1; dy++) {
     for (int16_t dx = -1; dx <= 1; dx++) {
       fb_put_pixel(f, (int16_t)(cx + dx), (int16_t)(cy + dy), color);
@@ -244,7 +344,7 @@ static void fb_draw_dot_3x3(const fb_ctx_t *f, int16_t cx, int16_t cy, uint8_t c
   }
 }
 
-static inline int16_t series_x(int16_t px, int16_t pw, uint8_t idx, uint8_t count) {
+static __attribute__((noinline)) int16_t series_x(int16_t px, int16_t pw, uint8_t idx, uint8_t count) {
   if (count <= 1) return (int16_t)(px + pw / 2);
   return (int16_t)(px + (int32_t)idx * (pw - 1) / (count - 1));
 }
@@ -253,9 +353,56 @@ static inline int16_t series_y(int16_t py, int16_t ph, uint8_t val_0_255) {
   return (int16_t)(py + ph - 1 - (int32_t)val_0_255 * (ph - 1) / 255);
 }
 
+static __attribute__((noinline)) uint8_t series_eff_y(const pui_graph_t *g, uint8_t si, uint8_t pt) {
+  const pui_graph_series_t *s = &g->series[si];
+  if (g->sep_y) {
+    if (s->q_max > s->q_min && s->d_max > s->d_min) {
+      return pui_graph_remap_y(pt, s->q_min, s->q_max, s->d_min, s->d_max);
+    }
+    return pt;
+  }
+  if (g->q_max > g->q_min && g->y_max > g->y_min) {
+    return pui_graph_remap_y(pt, g->q_min, g->q_max, g->y_min, g->y_max);
+  }
+  if (s->q_max > s->q_min && g->y_max > g->y_min) {
+    return pui_graph_remap_y(pt, s->q_min, s->q_max, g->y_min, g->y_max);
+  }
+  return pt;
+}
+
+static __attribute__((noinline)) int16_t series_eff_py(const pui_graph_t *g, uint8_t si,
+                                                       int16_t py, int16_t ph, uint8_t pt) {
+  return series_y(py, ph, series_eff_y(g, si, pt));
+}
+
+static __attribute__((noinline)) void draw_edge_pill(GContext *ctx, const char *txt,
+                                                     int16_t x, int16_t y,
+                                                     int16_t max_w, bool align_right, bool bold,
+                                                     GColor bg, GColor fg) {
+  if (!txt || !txt[0] || max_w < 8) return;
+  int16_t lw = (int16_t)(strlen(txt) * 7 + 5);
+  if (lw > max_w) lw = max_w;
+  int16_t rx = align_right ? (int16_t)(x - lw) : x;
+  graphics_context_set_fill_color(ctx, bg);
+  graphics_fill_rect(ctx, GRect(rx, y, lw, 13), 2, GCornersAll);
+  graphics_context_set_text_color(ctx, fg);
+  graphics_draw_text(ctx, txt, pui_font(bold ? 1 : 0), GRect(rx + 2, y - 3, lw - 3, 16),
+                     GTextOverflowModeTrailingEllipsis,
+                     align_right ? GTextAlignmentRight : GTextAlignmentLeft, NULL);
+}
+
+static __attribute__((noinline)) void draw_bound_pill(GContext *ctx, const char *txt,
+                                                      int16_t x, int16_t y,
+                                                      int16_t max_w, bool align_right, bool hi,
+                                                      GColor active_col, GColor fg_col) {
+  draw_edge_pill(ctx, txt, x, y, max_w, align_right, hi,
+                 hi ? PBL_IF_COLOR_ELSE(active_col, GColorWhite) : GColorBlack,
+                 hi ? GColorBlack : fg_col);
+}
+
 /* Compute visible [start, vis] slice inside s->pts[0..s->count-1] for Zoom/Pan */
-static void series_viewport(const pui_graph_t *g, uint8_t total,
-                            uint8_t *start_out, uint8_t *vis_out) {
+static __attribute__((noinline)) void series_viewport(const pui_graph_t *g, uint8_t total,
+                                                      uint8_t *start_out, uint8_t *vis_out) {
   if (total == 0) { *start_out = 0; *vis_out = 0; return; }
   uint8_t vis = total;
   if (g->nav_enabled && g->view_count > 0 && g->view_count < total) {
@@ -269,20 +416,20 @@ static void series_viewport(const pui_graph_t *g, uint8_t total,
   *vis_out = vis;
 }
 
-/* Reusable static scanline buffer for ultra-fast area fill (zero stack impact!) */
+/* Reusable static scanline buffer storing (cy - py) offsets (0..254, 255=empty; halves BSS!) */
 #ifdef PBL_DISPLAY_WIDTH
 #define PUI_GRAPH_MAX_W PBL_DISPLAY_WIDTH
 #else
 #define PUI_GRAPH_MAX_W 260
 #endif
-static int16_t s_col_top[PUI_GRAPH_MAX_W];
+static uint8_t s_col_top[PUI_GRAPH_MAX_W];
 
 static uint32_t samples_to_secs(uint32_t samples, uint32_t dt_ms) {
   if (dt_ms == 1000u) return samples;
   return (samples / 1000u) * dt_ms + ((samples % 1000u) * dt_ms + 500u) / 1000u;
 }
 
-static int16_t scale_u32_px(uint32_t num, int16_t px_w, uint32_t den) {
+static __attribute__((noinline)) int16_t scale_u32_px(uint32_t num, int16_t px_w, uint32_t den) {
   if (den == 0u || px_w <= 0) return 0;
   while (den > 1000000u) {
     num >>= 4;
@@ -291,12 +438,10 @@ static int16_t scale_u32_px(uint32_t num, int16_t px_w, uint32_t den) {
   return (int16_t)((num * (uint32_t)px_w) / den);
 }
 
-static void fmt_dur_hms(uint32_t secs, bool minus, char *buf, size_t cap) {
+static __attribute__((noinline)) void fmt_dur_hms(uint32_t secs, bool minus, char *buf, size_t cap) {
   const char *p = minus ? "-" : "";
   if (secs >= 3600u) {
-    uint32_t hrs = secs / 3600u;
-    uint32_t mins = (secs % 3600u) / 60u;
-    snprintf(buf, cap, "%s%luh%02lum", p, (unsigned long)hrs, (unsigned long)mins);
+    snprintf(buf, cap, "%s%luh%02lum", p, (unsigned long)(secs / 3600u), (unsigned long)((secs % 3600u) / 60u));
   } else if (secs >= 60u) {
     snprintf(buf, cap, "%s%lum%02lus", p, (unsigned long)(secs / 60u), (unsigned long)(secs % 60u));
   } else {
@@ -304,18 +449,53 @@ static void fmt_dur_hms(uint32_t secs, bool minus, char *buf, size_t cap) {
   }
 }
 
-static void fmt_span_lbl(uint32_t samples, uint32_t dt_ms, bool is_offset, char *buf, size_t cap) {
+static __attribute__((noinline)) void fmt_span_lbl(uint32_t samples, uint32_t dt_ms, bool is_offset, char *buf, size_t cap) {
   if (is_offset && samples == 0u) { snprintf(buf, cap, "LIVE"); return; }
   if (dt_ms > 0u) {
     fmt_dur_hms(samples_to_secs(samples, dt_ms), true, buf, cap);
   } else {
-    if (is_offset) snprintf(buf, cap, "-%lu", (unsigned long)samples);
-    else snprintf(buf, cap, "%lu pts", (unsigned long)samples);
+    snprintf(buf, cap, is_offset ? "-%lu" : "%lu pts", (unsigned long)samples);
   }
 }
 
+static __attribute__((noinline)) void graph_view_span(const pui_graph_t *g, uint8_t max_total,
+                                                      uint32_t *vis_raw_out, uint32_t *pan_raw_out) {
+  uint8_t st = 0, vis = 0;
+  series_viewport(g, max_total, &st, &vis);
+  uint16_t stride = g->stride ? g->stride : 1u;
+  if (vis_raw_out) *vis_raw_out = (uint32_t)vis * stride;
+  if (pan_raw_out) *pan_raw_out = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
+}
+
+static __attribute__((noinline)) uint8_t graph_max_total(const pui_graph_t *g) {
+  uint8_t mask = g->series_mask ? g->series_mask : 0x1Fu;
+  uint8_t max_total = 0;
+  for (uint8_t si = 0; si < g->series_count && si < PUI_GRAPH_MAX_SERIES; si++) {
+    if ((mask & (1u << si)) && g->series[si].count > max_total) max_total = g->series[si].count;
+  }
+  return max_total;
+}
+
+static __attribute__((noinline)) uint8_t yline_yn(const pui_graph_t *g, const pui_graph_yline_t *yl) {
+  return yl->has_val ? pui_graph_quantize_y(yl->val, g->y_min, g->y_max) : yl->y_norm;
+}
+
+static __attribute__((noinline)) void fmt_series_lbl(const pui_graph_series_t *s, int32_t v, char *out, size_t cap) {
+  char vb[12];
+  pui_fmt_fixed(v, s->y_dec, s->unit, vb, sizeof(vb));
+#ifdef PBL_BW
+  if (s->tag[0]) {
+    snprintf(out, cap, "%s:%s", s->tag, vb);
+    return;
+  }
+#endif
+  snprintf(out, cap, "%s", vb);
+}
+
 static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
-                            int16_t gx, int16_t gy, int16_t gw, int16_t gh, bool draw_labels) {
+                            int16_t gx, int16_t gy, int16_t gw, int16_t gh,
+                            bool draw_labels, bool preview_mode,
+                            int8_t hl_ch, uint8_t hl_bound) {
   bool is_color = PBL_IF_COLOR_ELSE(true, false);
 
   /* Inner plot area (1px border inset) */
@@ -326,12 +506,7 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
   if (pw < 4 || ph < 4) return;
 
   uint8_t mask = g->series_mask ? g->series_mask : 0x1Fu;
-  uint8_t max_total = 0;
-  for (uint8_t si = 0; si < g->series_count && si < PUI_GRAPH_MAX_SERIES; si++) {
-    if ((mask & (1u << si)) && g->series[si].count > max_total) {
-      max_total = g->series[si].count;
-    }
-  }
+  uint8_t max_total = graph_max_total(g);
 
   GBitmap *fb = graphics_capture_frame_buffer(ctx);
   if (fb) {
@@ -343,10 +518,10 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
       .is_8bit = (fmt == GBitmapFormat8Bit || fmt == GBitmapFormat8BitCircular),
       .fb_w    = fb_b.size.w,
       .fb_h    = fb_b.size.h,
-      .clip_x0 = gx,
-      .clip_y0 = gy,
-      .clip_x1 = (int16_t)(gx + gw),
-      .clip_y1 = (int16_t)(gy + gh),
+      .clip_x0 = gx < 0 ? 0 : gx,
+      .clip_y0 = gy < 0 ? 0 : gy,
+      .clip_x1 = (gx + gw) > fb_b.size.w ? fb_b.size.w : (int16_t)(gx + gw),
+      .clip_y1 = (gy + gh) > fb_b.size.h ? fb_b.size.h : (int16_t)(gy + gh),
     };
 
     /* 1. Background */
@@ -397,7 +572,7 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
           int16_t bx0 = (int16_t)(px + (int32_t)i * pw / vis);
           int16_t bx1 = (int16_t)(bx0 + bar_w);
           if (bx1 > px + pw) bx1 = (int16_t)(px + pw);
-          int16_t top_y = series_y(py, ph, pts[i]);
+          int16_t top_y = series_eff_py(g, si, py, ph, pts[i]);
           fb_fill_rect_pattern(&fc, bx0, top_y, bx1, (int16_t)(bottom_y + 1),
                                bfill, fcol, is_color);
           fb_draw_hline_dashed(&fc, bx0, bx1, top_y, col, 0);
@@ -406,14 +581,14 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
       }
 
       /* Scanline-batched area fill beneath curve (1 row lookup per y instead of per pixel!) */
-      if (s->fill != PUI_GFILL_NONE && vis >= 2 && pw <= PUI_GRAPH_MAX_W) {
+      if (s->fill != PUI_GFILL_NONE && vis >= 2 && pw <= PUI_GRAPH_MAX_W && ph < 255) {
         int16_t min_top = bottom_y + 1;
-        for (int16_t k = 0; k < pw; k++) s_col_top[k] = (int16_t)(bottom_y + 1);
+        memset(s_col_top, 255, (size_t)pw);
         for (uint8_t i = 0; i + 1 < vis; i++) {
           int16_t x0 = series_x(px, pw, i, vis);
-          int16_t y0 = series_y(py, ph, pts[i]);
+          int16_t y0 = series_eff_py(g, si, py, ph, pts[i]);
           int16_t x1 = series_x(px, pw, (uint8_t)(i + 1), vis);
-          int16_t y1 = series_y(py, ph, pts[i + 1]);
+          int16_t y1 = series_eff_py(g, si, py, ph, pts[i + 1]);
           int16_t span = (int16_t)(x1 - x0);
           for (int16_t x = x0; x <= x1; x++) {
             int16_t col_i = (int16_t)(x - px);
@@ -421,19 +596,23 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
             int16_t cy = (span > 0)
                 ? (int16_t)(y0 + (int32_t)(y1 - y0) * (x - x0) / span)
                 : y0;
-            if (cy < s_col_top[col_i]) s_col_top[col_i] = cy;
+            int16_t rel = (int16_t)(cy - py);
+            if (rel < 0) rel = 0;
+            if (rel > 254) rel = 254;
+            if ((uint8_t)rel < s_col_top[col_i]) s_col_top[col_i] = (uint8_t)rel;
             if (cy < min_top) min_top = cy;
           }
         }
         if (min_top < py) min_top = py;
         uint8_t bw = bw_pixel_from_argb(fcol);
         for (int16_t y = min_top; y <= bottom_y; y++) {
-          if (y < fc.clip_y0 || y >= fc.clip_y1 || y < 0 || y >= fc.fb_h) continue;
+          if (y < fc.clip_y0 || y >= fc.clip_y1) continue;
+          uint8_t rel_y = (uint8_t)(y - py);
           GBitmapDataRowInfo row = gbitmap_get_data_row_info(fc.fb, y);
           int16_t rx0 = px > row.min_x ? px : row.min_x;
           int16_t rx1 = (px + pw) <= row.max_x ? (int16_t)(px + pw) : (int16_t)(row.max_x + 1);
           for (int16_t x = rx0; x < rx1; x++) {
-            if (y >= s_col_top[x - px] && pui_graph_fill_hit(s->fill, x, y, is_color)) {
+            if (rel_y >= s_col_top[x - px] && pui_graph_fill_hit(s->fill, x, y, is_color)) {
               row_put_px(row, FB_IS_8BIT(&fc), x, fcol, bw);
             }
           }
@@ -461,9 +640,9 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
       if (draw_line && vis >= 2) {
         for (uint8_t i = 0; i + 1 < vis; i++) {
           int16_t x0 = series_x(px, pw, i, vis);
-          int16_t y0 = series_y(py, ph, pts[i]);
+          int16_t y0 = series_eff_py(g, si, py, ph, pts[i]);
           int16_t x1 = series_x(px, pw, (uint8_t)(i + 1), vis);
-          int16_t y1 = series_y(py, ph, pts[i + 1]);
+          int16_t y1 = series_eff_py(g, si, py, ph, pts[i + 1]);
           if (s->style == PUI_GST_STEP) {
             fb_draw_line_styled(&fc, x0, y0, x1, y0, col, dash, false, &dash_step);
             fb_draw_line_styled(&fc, x1, y0, x1, y1, col, dash, false, &dash_step);
@@ -475,7 +654,7 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
       if (draw_dots) {
         for (uint8_t i = 0; i < vis; i++) {
           int16_t x0 = series_x(px, pw, i, vis);
-          int16_t y0 = series_y(py, ph, pts[i]);
+          int16_t y0 = series_eff_py(g, si, py, ph, pts[i]);
           fb_draw_dot_3x3(&fc, x0, y0, col);
         }
       }
@@ -484,29 +663,27 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
     /* 5. Dynamic Y-axis reference lines (up to 8) */
     for (uint8_t i = 0; i < g->yline_count && i < PUI_GRAPH_MAX_YLINES; i++) {
       const pui_graph_yline_t *yl = &g->ylines[i];
-      uint8_t yn = yl->has_val
-          ? pui_graph_quantize_y(yl->val, g->y_min, g->y_max)
-          : yl->y_norm;
-      int16_t ly = series_y(py, ph, yn);
-      uint8_t col = yl->color ? yl->color : PUI_COLOR_WHITE;
-      fb_draw_hline_dashed(&fc, px, (int16_t)(px + pw), ly, col, yl->dash);
+      int16_t ly = series_y(py, ph, yline_yn(g, yl));
+      fb_draw_hline_dashed(&fc, px, (int16_t)(px + pw), ly, yl->color ? yl->color : PUI_COLOR_WHITE, yl->dash);
     }
 
-    /* 6. Crisp 1px outer border + optional 2px viewport scrollbar thumb */
+    /* 6. Crisp 1px outer border + preview moving-bound indicator OR viewport scrollbar */
     if (g->border_color != PUI_COLOR_CLEAR) {
       fb_draw_hline_dashed(&fc, gx, (int16_t)(gx + gw), gy, g->border_color, 0);
       fb_draw_hline_dashed(&fc, gx, (int16_t)(gx + gw), (int16_t)(gy + gh - 1), g->border_color, 0);
       fb_draw_vline_dashed(&fc, gx, gy, (int16_t)(gy + gh), g->border_color, 0);
       fb_draw_vline_dashed(&fc, (int16_t)(gx + gw - 1), gy, (int16_t)(gy + gh), g->border_color, 0);
     }
-    if (g->nav_enabled && max_total > 2) {
-      uint8_t st = 0, vis = 0;
-      series_viewport(g, max_total, &st, &vis);
+    if (preview_mode && (hl_bound == 0 || hl_bound == 1)) {
+      int16_t iy = (hl_bound == 1) ? py : (int16_t)(py + ph - 2);
+      fb_fill_rect_solid(&fc, px, iy, (int16_t)(px + pw), (int16_t)(iy + 2),
+                         PBL_IF_COLOR_ELSE(PUI_COLOR_CYAN, PUI_COLOR_WHITE));
+    } else if (!preview_mode && g->nav_enabled && max_total > 2) {
+      uint32_t vis_raw = 0, right_age = 0;
+      graph_view_span(g, max_total, &vis_raw, &right_age);
       uint16_t stride = g->stride ? g->stride : 1u;
       uint32_t local_span = (uint32_t)max_total * stride;
       uint32_t tot_hist = (g->total_hist > local_span) ? g->total_hist : local_span;
-      uint32_t vis_raw = (uint32_t)vis * stride;
-      uint32_t right_age = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
       if (vis_raw > 0u && vis_raw < tot_hist && tot_hist > 0u) {
         uint32_t left_pos = (tot_hist > right_age + vis_raw) ? (tot_hist - (right_age + vis_raw)) : 0u;
         int16_t tx0 = (int16_t)(px + scale_u32_px(left_pos, pw, tot_hist));
@@ -514,9 +691,8 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
         if (tw < 8) tw = 8;
         if (tw > pw) tw = pw;
         if (tx0 + tw > px + pw) tx0 = (int16_t)(px + pw - tw);
-        uint8_t tcol = (g->nav_mode == 1) ? PUI_COLOR_ORANGE : PUI_COLOR_CYAN;
-        fb_draw_hline_dashed(&fc, tx0, (int16_t)(tx0 + tw), (int16_t)(gy + gh - 2), tcol, 0);
-        fb_draw_hline_dashed(&fc, tx0, (int16_t)(tx0 + tw), (int16_t)(gy + gh - 1), tcol, 0);
+        fb_fill_rect_solid(&fc, tx0, (int16_t)(gy + gh - 2), (int16_t)(tx0 + tw), (int16_t)(gy + gh),
+                           (g->nav_mode == 1) ? PUI_COLOR_ORANGE : PUI_COLOR_CYAN);
       }
     }
 
@@ -525,23 +701,66 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
 
   if (!draw_labels) return;
 
-  /* 7. Edge labels for Y-axis min/max, Y-lines & Interactive Mode HUD */
-  GFont f14 = fonts_get_system_font(FONT_KEY_GOTHIC_14);
-  if (g->y_max_lbl[0]) {
-    int16_t lw = (int16_t)(strlen(g->y_max_lbl) * 7 + 4);
-    graphics_context_set_fill_color(ctx, GColorBlack);
-    graphics_fill_rect(ctx, GRect(px + 1, py + 1, lw, 13), 2, GCornersAll);
-    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
-    graphics_draw_text(ctx, g->y_max_lbl, f14, GRect(px + 3, py - 2, lw, 15),
-                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
-  }
-  if (g->y_min_lbl[0]) {
-    int16_t lw = (int16_t)(strlen(g->y_min_lbl) * 7 + 4);
-    graphics_context_set_fill_color(ctx, GColorBlack);
-    graphics_fill_rect(ctx, GRect(px + 1, py + ph - 14, lw, 13), 2, GCornersAll);
-    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
-    graphics_draw_text(ctx, g->y_min_lbl, f14, GRect(px + 3, py + ph - 17, lw, 15),
-                       GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
+  /* 7. Edge labels for Y-axis min/max (shared OR separate per-channel), Y-lines & HUD */
+  GFont f14 = pui_font(0);
+  int16_t max_lbl_w = (int16_t)(pw / 2);
+  if (!g->sep_y) {
+    char max_b[14] = {0}, min_b[14] = {0};
+    const char *ymax_s = g->y_max_lbl;
+    const char *ymin_s = g->y_min_lbl;
+    if (!ymax_s[0] && g->y_max > g->y_min) {
+      pui_fmt_fixed(g->y_max, g->y_dec, g->y_unit, max_b, sizeof(max_b));
+      ymax_s = max_b;
+    }
+    if (!ymin_s[0] && g->y_max > g->y_min) {
+      pui_fmt_fixed(g->y_min, g->y_dec, g->y_unit, min_b, sizeof(min_b));
+      ymin_s = min_b;
+    }
+    bool hi_max = preview_mode && hl_ch < 0 && hl_bound == 1;
+    bool hi_min = preview_mode && hl_ch < 0 && hl_bound == 0;
+    GColor dim = PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
+    if (ymax_s[0]) {
+      draw_bound_pill(ctx, ymax_s, (int16_t)(px + 1), (int16_t)(py + (hi_max ? 3 : 1)),
+                      max_lbl_w, false, hi_max, GColorCyan, dim);
+    }
+    if (ymin_s[0]) {
+      draw_bound_pill(ctx, ymin_s, (int16_t)(px + 1), (int16_t)(py + ph - (hi_min ? 16 : 14)),
+                      max_lbl_w, false, hi_min, GColorCyan, dim);
+    }
+  } else {
+    uint8_t active_idx = 0;
+    for (uint8_t si = 0; si < g->series_count && si < PUI_GRAPH_MAX_SERIES; si++) {
+      if (!(mask & (1u << si))) continue;
+      const pui_graph_series_t *s = &g->series[si];
+      int32_t dmin = (s->d_max > s->d_min) ? s->d_min : s->q_min;
+      int32_t dmax = (s->d_max > s->d_min) ? s->d_max : s->q_max;
+      if (dmax > dmin) {
+        char lmax[16], lmin[16];
+        fmt_series_lbl(s, dmax, lmax, sizeof(lmax));
+        fmt_series_lbl(s, dmin, lmin, sizeof(lmin));
+#ifdef PBL_BW
+        GColor sc = GColorWhite;
+#else
+        uint8_t sc8 = (s->color && s->color != PUI_COLOR_BLACK) ? s->color : PUI_COLOR_WHITE;
+        GColor sc = (GColor8){ .argb = sc8 };
+#endif
+        bool hi_max = preview_mode && (int8_t)si == hl_ch && hl_bound == 1;
+        bool hi_min = preview_mode && (int8_t)si == hl_ch && hl_bound == 0;
+        bool ar = (active_idx == 1);
+        int16_t lx = ar ? (int16_t)(px + pw - 1) : (int16_t)(px + 1);
+        int16_t ly_top = (active_idx == 1)
+            ? (int16_t)(py + ((!preview_mode && g->nav_enabled) ? 17 : (hi_max ? 3 : 1)))
+            : (int16_t)(py + (active_idx == 0 ? (hi_max ? 3 : 1) : (1 + (active_idx - 1) * 13)));
+        int16_t ly_bot = (active_idx >= 2)
+            ? (int16_t)(py + ph - 14 - (active_idx - 1) * 13)
+            : (int16_t)(py + ph - (hi_min ? 16 : 14));
+        if (active_idx < 2 || ly_top + 13 < ly_bot) {
+          draw_bound_pill(ctx, lmax, lx, ly_top, max_lbl_w, ar, hi_max, sc, sc);
+          draw_bound_pill(ctx, lmin, lx, ly_bot, max_lbl_w, ar, hi_min, sc, sc);
+        }
+      }
+      active_idx++;
+    }
   }
 
   /* Empty graph waiting state (no samples yet) */
@@ -552,37 +771,23 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
                        GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
   }
 
-  /* Interactive ZOOM / PAN mode pill in top-right corner */
-  if (g->nav_enabled && (max_total > 0 || g->loading)) {
+  /* Interactive ZOOM / PAN mode pill in top-right corner (suppressed during preview) */
+  if (!preview_mode && g->nav_enabled && (max_total > 0 || g->loading)) {
     char hud[22];
     uint32_t pan_raw = g->buf_end_age;
     if (max_total == 0) {
       snprintf(hud, sizeof(hud), "LOAD...");
     } else {
-      uint8_t st = 0, vis = 0;
-      series_viewport(g, max_total, &st, &vis);
-      uint16_t stride = g->stride ? g->stride : 1u;
-      uint32_t vis_raw = (uint32_t)vis * stride;
-      pan_raw = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
+      uint32_t vis_raw = 0;
+      graph_view_span(g, max_total, &vis_raw, &pan_raw);
       char dur[14];
+      uint32_t nval = pan_raw ? pan_raw : vis_raw;
+      if (g->sample_ms > 0u) fmt_dur_hms(samples_to_secs(nval, g->sample_ms), pan_raw > 0u, dur, sizeof(dur));
+      else snprintf(dur, sizeof(dur), pan_raw ? "-%lu" : "%lu", (unsigned long)nval);
       if (pan_raw > 0u) {
-        if (g->sample_ms > 0u) {
-          fmt_dur_hms(samples_to_secs(pan_raw, g->sample_ms), true, dur, sizeof(dur));
-        } else {
-          snprintf(dur, sizeof(dur), "-%lu", (unsigned long)pan_raw);
-        }
-        if (g->nav_mode == 1) {
-          snprintf(hud, sizeof(hud), "PAN %s", dur);
-        } else {
-          snprintf(hud, sizeof(hud), (pw >= 145) ? "%s >LIVE" : "%s >", dur);
-        }
+        snprintf(hud, sizeof(hud), (g->nav_mode == 1) ? "PAN %s" : ((pw >= 145) ? "%s >LIVE" : "%s >"), dur);
       } else if (g->nav_mode == 0) {
-        if (g->sample_ms > 0u) {
-          fmt_dur_hms(samples_to_secs(vis_raw, g->sample_ms), false, dur, sizeof(dur));
-          snprintf(hud, sizeof(hud), "ZOOM %s", dur);
-        } else {
-          snprintf(hud, sizeof(hud), "ZOOM %lu", (unsigned long)vis_raw);
-        }
+        snprintf(hud, sizeof(hud), "ZOOM %s", dur);
       } else {
         snprintf(hud, sizeof(hud), "PAN LIVE");
       }
@@ -591,51 +796,39 @@ static void draw_graph_core(GContext *ctx, const pui_graph_t *g,
         if (hl + 3u < sizeof(hud)) memcpy(hud + hl, "...", 4u);
       }
     }
-    int16_t lw = (int16_t)(strlen(hud) * 7 + 12);
-    if (lw > pw - 4) lw = (int16_t)(pw - 4);
-    int16_t lx = (int16_t)(px + pw - lw - 2);
     GColor hbg = PBL_IF_COLOR_ELSE(
         (pan_raw > 0u) ? GColorOrange
                        : ((g->nav_mode == 0) ? GColorCobaltBlue : GColorIslamicGreen),
         GColorWhite);
-    GColor hfg = PBL_IF_COLOR_ELSE(GColorWhite, GColorBlack);
-    graphics_context_set_fill_color(ctx, hbg);
-    graphics_fill_rect(ctx, GRect(lx, py + 1, lw, 14), 3, GCornersAll);
-    graphics_context_set_text_color(ctx, hfg);
-    graphics_draw_text(ctx, hud, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-                       GRect(lx + 1, py - 2, lw - 2, 16),
-                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    draw_edge_pill(ctx, hud, (int16_t)(px + pw - 2), (int16_t)(py + 1),
+                   (int16_t)(pw - 4), true, true, hbg, PBL_IF_COLOR_ELSE(GColorWhite, GColorBlack));
   }
 
   for (uint8_t i = 0; i < g->yline_count && i < PUI_GRAPH_MAX_YLINES; i++) {
     const pui_graph_yline_t *yl = &g->ylines[i];
     if (!yl->label[0]) continue;
-    uint8_t yn = yl->has_val
-        ? pui_graph_quantize_y(yl->val, g->y_min, g->y_max)
-        : yl->y_norm;
-    int16_t ly = series_y(py, ph, yn);
+    int16_t ly = series_y(py, ph, yline_yn(g, yl));
     int16_t ty = (int16_t)(ly - 14);
     if (ty < py + (g->nav_enabled ? 16 : 0)) ty = (int16_t)(ly + 2);
     if (ty + 14 > py + ph) ty = (int16_t)(py + ph - 14);
-
-    int16_t lw = (int16_t)(strlen(yl->label) * 7 + 6);
-    if (lw > pw - 4) lw = (int16_t)(pw - 4);
-    int16_t lx = (int16_t)(px + pw - lw - 2);
-    graphics_context_set_fill_color(ctx, GColorBlack);
-    graphics_fill_rect(ctx, GRect(lx, ty, lw, 13), 2, GCornersAll);
-
     GColor tc = PBL_IF_COLOR_ELSE((GColor8){ .argb = yl->color ? yl->color : PUI_COLOR_WHITE },
                                   GColorWhite);
-    graphics_context_set_text_color(ctx, tc);
-    graphics_draw_text(ctx, yl->label, f14,
-                       GRect(lx + 1, ty - 3, lw - 2, 16),
-                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    draw_edge_pill(ctx, yl->label, (int16_t)(px + pw - 2), ty,
+                   (int16_t)(pw - 4), true, false, GColorBlack, tc);
   }
 }
 
 void pui_graph_draw_in_rect(GContext *ctx, const pui_graph_t *g, GRect rect) {
   if (!ctx || !g) return;
-  draw_graph_core(ctx, g, rect.origin.x, rect.origin.y, rect.size.w, rect.size.h, false);
+  draw_graph_core(ctx, g, rect.origin.x, rect.origin.y, rect.size.w, rect.size.h,
+                  false, false, -1, 0);
+}
+
+void pui_graph_draw_preview(GContext *ctx, const pui_graph_t *g, GRect rect,
+                            int8_t target_ch, uint8_t bound) {
+  if (!ctx || !g) return;
+  draw_graph_core(ctx, g, rect.origin.x, rect.origin.y, rect.size.w, rect.size.h,
+                  true, true, target_ch, bound);
 }
 
 int16_t pui_graph_draw(GContext *ctx, const pui_graph_t *g, GRect bounds, int16_t cur_y) {
@@ -644,7 +837,7 @@ int16_t pui_graph_draw(GContext *ctx, const pui_graph_t *g, GRect bounds, int16_
   int16_t gx, gy, gw, gh;
   pui_graph_compute_rect(&g->box, bounds.size.w, bounds.size.h, cur_y, is_round,
                          &gx, &gy, &gw, &gh);
-  draw_graph_core(ctx, g, gx, gy, gw, gh, true);
+  draw_graph_core(ctx, g, gx, gy, gw, gh, true, false, -1, 0);
 
   int16_t next_y = (int16_t)(gy + gh + 2);
   char xl_buf[16] = {0}, xr_buf[16] = {0};
@@ -652,17 +845,10 @@ int16_t pui_graph_draw(GContext *ctx, const pui_graph_t *g, GRect bounds, int16_
   const char *xr = g->xr;
 
   if (g->nav_enabled && !xl[0] && !xr[0]) {
-    uint8_t mask = g->series_mask ? g->series_mask : 0x1Fu;
-    uint8_t max_total = 0;
-    for (uint8_t si = 0; si < g->series_count && si < PUI_GRAPH_MAX_SERIES; si++) {
-      if ((mask & (1u << si)) && g->series[si].count > max_total) max_total = g->series[si].count;
-    }
+    uint8_t max_total = graph_max_total(g);
     if (max_total > 0) {
-      uint8_t st = 0, vis = 0;
-      series_viewport(g, max_total, &st, &vis);
-      uint16_t stride = g->stride ? g->stride : 1u;
-      uint32_t vis_raw = (uint32_t)vis * stride;
-      uint32_t pan_raw = g->buf_end_age + (uint32_t)(max_total - st - vis) * stride;
+      uint32_t vis_raw = 0, pan_raw = 0;
+      graph_view_span(g, max_total, &vis_raw, &pan_raw);
       fmt_span_lbl(vis_raw + pan_raw, g->sample_ms, false, xl_buf, sizeof(xl_buf));
       fmt_span_lbl(pan_raw, g->sample_ms, true, xr_buf, sizeof(xr_buf));
       xl = xl_buf;
@@ -671,15 +857,15 @@ int16_t pui_graph_draw(GContext *ctx, const pui_graph_t *g, GRect bounds, int16_
   }
 
   if (xl[0] || xr[0]) {
-    GFont f14 = fonts_get_system_font(FONT_KEY_GOTHIC_14);
+    GFont f14 = pui_font(0);
     graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
-    if (xl[0]) {
-      graphics_draw_text(ctx, xl, f14, GRect(gx, next_y - 2, gw / 2, 15),
-                         GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
-    }
-    if (xr[0]) {
-      graphics_draw_text(ctx, xr, f14, GRect(gx + gw / 2, next_y - 2, gw / 2, 15),
-                         GTextOverflowModeTrailingEllipsis, GTextAlignmentRight, NULL);
+    const char *xs[2] = { xl, xr };
+    for (int k = 0; k < 2; k++) {
+      if (xs[k][0]) {
+        graphics_draw_text(ctx, xs[k], f14, GRect(gx + k * (gw / 2), next_y - 2, gw / 2, 15),
+                           GTextOverflowModeTrailingEllipsis,
+                           k ? GTextAlignmentRight : GTextAlignmentLeft, NULL);
+      }
     }
     next_y = (int16_t)(next_y + 14);
   }

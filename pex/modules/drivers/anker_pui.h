@@ -138,18 +138,27 @@ typedef struct {
     anker_c1000_state_t c1000;
     anker_p160_state_t  p160;
 
-    /* C1000 rolling 1 Hz power history */
-    uint8_t  hist_in[ANKER_PUI_HIST_MAX];
-    uint8_t  hist_out[ANKER_PUI_HIST_MAX];
-    uint8_t  hist_solar[ANKER_PUI_HIST_MAX];
+    /* C1000 rolling 1 Hz power history (raw Watts 0..2400W) */
+    uint16_t hist_in[ANKER_PUI_HIST_MAX];
+    uint16_t hist_out[ANKER_PUI_HIST_MAX];
+    uint16_t hist_solar[ANKER_PUI_HIST_MAX];
     uint16_t hist_head;
     uint16_t hist_n;
     uint8_t  graph_mask;         /* bit 0=Input, 1=Output, 2=Solar (default 0x07) */
 
     /* Prime 160W 6-hour 5-min history: index 0 = oldest, p160_hist_n-1 = newest */
-    uint8_t  p160_hist[4][ANKER_P160_HIST_MAX]; /* 0=Total W, 1=C1 W, 2=C2 W, 3=C3 W (0..255 over 0..160W) */
+    uint16_t p160_hist[4][ANKER_P160_HIST_MAX]; /* 0=Total, 1=C1, 2=C2, 3=C3 in 0.1W units */
     uint16_t p160_hist_n;
     uint8_t  p160_gmask;         /* default 0x03 = Total W + C1 W */
+
+    /* Generic Y-axis scaling & per-channel line appearance */
+    bool     sep_y;
+    int32_t  y_min;
+    int32_t  y_max;
+    int32_t  ch_ymin[4];
+    int32_t  ch_ymax[4];
+    uint8_t  ch_style[4];
+    uint8_t  ch_color[4];
 } anker_pui_dev_t;
 
 typedef int (*anker_pui_bus_fn)(const char *op, const char *params,

@@ -5,6 +5,10 @@
 
 /* Convert PUI GColor8 argb byte to platform GColor with safe fallback */
 GColor pui_gcolor(uint8_t argb, GColor fallback);
+GFont  pui_font(uint8_t code);
+void   pui_draw_txt(GContext *ctx, const char *s, uint8_t font_code,
+                    GRect r, GTextAlignment al, GColor col);
+void   pui_fill_rect(GContext *ctx, GRect r, uint16_t rad, GCornerMask mask, GColor col);
 
 /* Draw a 24x24 icon (cached 1-bit hash if available, else built-in vector 1..24).
  * Marks cache misses into pui_cache for batched pui.icons fetching. */
@@ -30,3 +34,6 @@ void pui_modal_push(const pui_modal_t *modal,
                     pui_modal_confirm_cb_t on_confirm);
 bool pui_modal_is_open(void);
 void pui_modal_close(void);
+const pui_modal_t *pui_modal_current(void);
+void pui_modal_set_graph_source(const pui_graph_t *graph_snap);
+void pui_modal_notify_graph_updated(void);

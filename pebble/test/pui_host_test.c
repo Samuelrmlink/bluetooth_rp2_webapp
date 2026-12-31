@@ -649,13 +649,120 @@ static int test_nav_stack_and_stale_open_guard(void) {
   pui_nav_push(&nav, "/c");
   pui_nav_push(&nav, "/d");
   pui_nav_push(&nav, "/e");
+  pui_nav_push(&nav, "/f");
+  pui_nav_push(&nav, "/g");
   CHECK(nav.depth == PUI_MAX_NAV_DEPTH);
   CHECK(strcmp(nav.paths[0], "/b") == 0);
-  CHECK(strcmp(nav.paths[PUI_MAX_NAV_DEPTH - 1], "/e") == 0);
+  CHECK(strcmp(nav.paths[PUI_MAX_NAV_DEPTH - 1], "/g") == 0);
+  CHECK(strcmp(pui_nav_pop(&nav), "/f") == 0);
+  CHECK(strcmp(pui_nav_pop(&nav), "/e") == 0);
   CHECK(strcmp(pui_nav_pop(&nav), "/d") == 0);
   CHECK(strcmp(pui_nav_pop(&nav), "/c") == 0);
   CHECK(strcmp(pui_nav_pop(&nav), "/b") == 0);
   CHECK(pui_nav_pop(&nav) == NULL);
+
+  /* 6. Deep Graph -> Opts -> Scale -> Back twice restores Normal Graph View cleanly */
+  pui_nav_push(&nav, "/meter/m_0");
+  pui_nav_push(&nav, "/meter/m_0/opts");
+  pui_nav_push(&nav, "/meter/m_0/y0");
+  CHECK(nav.depth == 3);
+  CHECK(strcmp(pui_nav_pop(&nav), "/meter/m_0/opts") == 0);
+  CHECK(strcmp(pui_nav_pop(&nav), "/meter/m_0") == 0);
+  CHECK(pui_nav_pop(&nav) == NULL);
+  return 0;
+}
+
+static int test_graph_yscale_color_style_and_preview_modal(void) {
+  /* 1. Pure integer remapping & fixed-point formatting */
+  CHECK(pui_graph_remap_y(0, 0, 280, 0, 280) == 0);
+  CHECK(pui_graph_remap_y(255, 0, 280, 0, 280) == 255);
+  /* 14.0V (mid of 0..28V => pt~128) mapped onto 0..14V => near 255 */
+  CHECK(pui_graph_remap_y(128, 0, 280, 0, 140) >= 253);
+  /* 20.0V (pt=182 of 0..28V) mapped onto 18..22V => ~128 */
+  uint8_t mid = pui_graph_remap_y(182, 0, 280, 180, 220);
+  CHECK(mid >= 120 && mid <= 136);
+  /* Clamping below min / above max */
+  CHECK(pui_graph_remap_y(10, 0, 280, 100, 280) == 0);
+  CHECK(pui_graph_remap_y(250, 0, 280, 0, 100) == 255);
+
+  char fb[16];
+  pui_fmt_fixed(280, 1, "V", fb, sizeof(fb));  CHECK(strcmp(fb, "28.0V") == 0);
+  pui_fmt_fixed(500, 2, "A", fb, sizeof(fb));  CHECK(strcmp(fb, "5.00A") == 0);
+  pui_fmt_fixed(160, 0, "W", fb, sizeof(fb));  CHECK(strcmp(fb, "160W") == 0);
+  pui_fmt_fixed(-15, 1, "A", fb, sizeof(fb));  CHECK(strcmp(fb, "-1.5A") == 0);
+
+  /* 2. Menu row long-select (`lo`/`lopen` and `la`/`lact`) parsing */
+  const char *opts_json =
+      "{\"kind\":\"menu\",\"title\":\"Graph Options\",\"rows\":["
+      "{\"id\":0,\"t\":\"VBUS (V)\",\"icon\":1,\"act\":20,\"lo\":\"/meter/m_0/y0\"},"
+      "{\"id\":1,\"t\":\"IBUS (A)\",\"icon\":9,\"act\":21,\"lact\":\"scale_1\"},"
+      "{\"id\":9,\"t\":\"Separate Y-Axes\",\"icon\":22,\"act\":26,\"toggle\":true}]}";
+  pui_screen_t scr;
+  CHECK(pui_parse_screen(opts_json, strlen(opts_json), &scr));
+  CHECK(scr.kind == PUI_KIND_MENU && scr.u.menu.row_count == 3);
+  CHECK(strcmp(scr.u.menu.rows[0].ltarget, "/meter/m_0/y0") == 0);
+  CHECK((scr.u.menu.rows[0].flags & PUI_ROW_FLAG_LACT) == 0);
+  CHECK(strcmp(scr.u.menu.rows[1].ltarget, "scale_1") == 0);
+  CHECK((scr.u.menu.rows[1].flags & PUI_ROW_FLAG_LACT) != 0);
+  CHECK((scr.u.menu.rows[2].flags & PUI_ROW_FLAG_TOGGLE) != 0);
+
+  /* 3. Graph schema + gsep/gy/gsy/gss patch parsing */
+  const char *g_json =
+      "{\"kind\":\"canvas\",\"title\":\"KM003C\",\"el\":["
+      "{\"id\":2,\"type\":\"graph\",\"nav\":1,\"view\":32,\"mask\":3,\"dt\":1000,"
+      "\"y_dec\":1,\"y\":[0,280],\"series\":["
+      "{\"st\":2,\"c\":240,\"u\":\"V\",\"dec\":1,\"tag\":\"V\",\"q\":[0,280]},"
+      "{\"st\":3,\"c\":207,\"u\":\"A\",\"dec\":2,\"tag\":\"I\",\"q\":[0,500]}]}]}";
+  CHECK(pui_parse_screen(g_json, strlen(g_json), &scr));
+  CHECK(scr.kind == PUI_KIND_CANVAS && scr.u.canvas.has_graph);
+  pui_graph_t *g = &scr.u.canvas.graph;
+  CHECK(!g->sep_y && g->y_dec == 1 && g->y_min == 0 && g->y_max == 280);
+  CHECK(g->series_count == 2 && strcmp(g->series[0].unit, "V") == 0 && strcmp(g->series[1].tag, "I") == 0);
+
+  const char *patch_json =
+      "{\"p\":\"/meter/m_0\",\"gsep\":1,\"gy\":[0,200],"
+      "\"gsy\":[[0,40,220],[1,0,300]],\"gss\":[[0,4,204],[1,5,252]],"
+      "\"g\":[[2,0,\"gIAA\",1],[2,1,\"/wAA\",1]]}";
+  CHECK(pui_apply_graph_patch(patch_json, strlen(patch_json), g));
+  CHECK(g->sep_y == true && g->y_min == 0 && g->y_max == 200);
+  CHECK(g->series[0].d_min == 40 && g->series[0].d_max == 220);
+  CHECK(g->series[0].q_min == 40 && g->series[0].q_max == 220); /* synced on repl=1 */
+  CHECK(g->series[1].d_min == 0 && g->series[1].d_max == 300);
+  CHECK(g->series[0].style == 4 && g->series[0].color == 204);
+  CHECK(g->series[1].style == 5 && g->series[1].color == 252);
+
+  /* 4. Live commit helper: color/style does NOT alter sep_y; per-ch min/max enables sep_y */
+  g->sep_y = false;
+  pui_graph_commit_scale(g, 0, false, 2 /*color*/, 244);
+  CHECK(g->series[0].color == 244 && g->sep_y == false);
+  pui_graph_commit_scale(g, 1, false, 3 /*style*/, 6);
+  CHECK(g->series[1].style == 6 && g->sep_y == false);
+  pui_graph_commit_scale(g, 0, true, 1 /*max*/, 240);
+  CHECK(g->sep_y == true && g->series[0].d_max == 240 && g->series[0].q_max == 240);
+
+  /* 5. graph_adjust modal parsing (min, max, color, style) */
+  const char *m_max =
+      "{\"kind\":\"graph_adjust\",\"path\":\"/meter/m_0/y0\",\"gpath\":\"/meter/m_0\","
+      "\"id\":\"max\",\"t\":\"VBUS Max\",\"ch\":0,\"bound\":\"max\",\"sep\":1,"
+      "\"min\":0,\"max\":500,\"step\":5,\"v\":280,\"other\":0,\"dec\":1,\"unit\":\"V\"}";
+  pui_modal_t mod;
+  CHECK(pui_parse_modal(m_max, strlen(m_max), &mod));
+  CHECK(mod.kind == PUI_MODAL_GRAPH_ADJUST && mod.ch == 0 && mod.bound == 1 && mod.sep_y);
+  CHECK(mod.cur_val == 280 && mod.other_val == 0 && mod.dec == 1 && strcmp(mod.unit, "V") == 0);
+
+  const char *m_col =
+      "{\"kind\":\"graph_adjust\",\"path\":\"/meter/m_0/y1\",\"gpath\":\"/meter/m_0\","
+      "\"id\":\"color\",\"t\":\"IBUS Color\",\"ch\":1,\"bound\":\"color\",\"sep\":0,"
+      "\"min\":0,\"max\":255,\"step\":1,\"v\":207}";
+  CHECK(pui_parse_modal(m_col, strlen(m_col), &mod));
+  CHECK(mod.kind == PUI_MODAL_GRAPH_ADJUST && mod.ch == 1 && mod.bound == 2 && !mod.sep_y && mod.cur_val == 207);
+
+  const char *m_sty =
+      "{\"kind\":\"graph_adjust\",\"path\":\"/meter/m_0/y1\",\"gpath\":\"/meter/m_0\","
+      "\"id\":\"style\",\"t\":\"IBUS Style\",\"ch\":1,\"bound\":\"style\",\"sep\":0,"
+      "\"min\":1,\"max\":8,\"step\":1,\"v\":3}";
+  CHECK(pui_parse_modal(m_sty, strlen(m_sty), &mod));
+  CHECK(mod.kind == PUI_MODAL_GRAPH_ADJUST && mod.ch == 1 && mod.bound == 3 && !mod.sep_y && mod.cur_val == 3);
   return 0;
 }
 
@@ -669,6 +776,7 @@ int main(void) {
   if (test_canonical_btgw_wire()) return 1;
   if (test_home_deck_multi_device_and_heroes()) return 1;
   if (test_nav_stack_and_stale_open_guard()) return 1;
+  if (test_graph_yscale_color_style_and_preview_modal()) return 1;
   printf("ALL %d PUI HOST TESTS PASSED!\n", g_pass);
   return 0;
 }
