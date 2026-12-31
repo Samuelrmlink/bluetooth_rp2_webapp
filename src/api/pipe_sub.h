@@ -71,6 +71,8 @@ typedef struct {
     uint16_t mod_mask;                    /* resolved bitmask of live catalog slots */
     uint16_t min_interval_ms;             /* optional throttle for med/high/burst */
     uint8_t  has_throttled_tx;
+    uint8_t  burst_max;                   /* 0/1 = 1 event per window; 2..8 = burst per window */
+    uint8_t  burst_used;                  /* throttled events emitted in current window */
     uint8_t  _pad;
     uint32_t last_throttled_ms;
     uint32_t rule_hash[PIPE_SUB_MOD_MAX]; /* reload-safe FNV-1a(mod_name), 0 = unused */

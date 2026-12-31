@@ -77,6 +77,10 @@
 #endif
 #if CONFIG_OTA || CONFIG_OTA_RP2040
 #include "ota/smp.h"
+#if CONFIG_OTA
+#include "ota/ota_pkg_pico.h"
+#include "ota/ota_slot.h"
+#endif
 #endif
 #if CONFIG_BT_LE
 #include "bt/bt.h"
@@ -182,6 +186,12 @@ int main(void) {
          * moved here (through the SD card), so Wi-Fi, Ethernet and WireGuard
          * come up from the restored cfg/. Does nothing on a migrated one. */
         fs_migrate_boot();
+#if CONFIG_OTA
+        /* BEFORE cfg_load(): if a TBYB trial crashed/reverted to the previous
+         * slot, restore backed-up cfg/* files so Wi-Fi/WireGuard come up cleanly. */
+        ota_slot_init();
+        ota_pkg_pico_boot_recover();
+#endif
         cfg_load();
     }
     crashlog_init();

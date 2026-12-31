@@ -13,6 +13,7 @@
  * against OTA_PUBKEY before esp_ota_end() / save_rec() makes it armable.
  */
 #include "img_mgmt.h"
+#include "ota_pkg_esp.h"
 #include "ota/smp.h"
 #include "ota/delta.h"
 #include "ota/ota_pubkey.h"
@@ -27,6 +28,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -102,13 +104,23 @@ static struct {
     uint8_t tlv_buf[256];
     size_t tlv_fill;
 
-    /* Inner payload tracking (either full signed image or BTGD delta). */
+    /* Inner payload tracking (full signed image, BTGD delta, or .ota.tar). */
     bool inner_decided;
-    bool is_delta;
-    uint8_t inner_peek[4];
+    bool is_pkg;
+    bool pkg_has_fw;
+    bool pkg_fw_done;
+    slot_rec_t pkg_fw_rec;
+    uint8_t inner_peek[264];
     size_t inner_peek_fill;
     uint32_t inner_len;
-    uint32_t inner_off;
+
+    /* Firmware stream state (standalone inner or fw_flash inside .ota.tar). */
+    bool fw_decided;
+    bool is_delta;
+    uint8_t fw_peek[4];
+    size_t fw_peek_fill;
+    uint32_t fw_len;
+    uint32_t fw_off;
     sha256_ctx_t inner_file_ctx;
     sha256_ctx_t img_sha;
     uint8_t sig[SIG_LEN];
@@ -116,6 +128,7 @@ static struct {
 } up;
 
 static bool test_armed;
+static bool s_allow_unsigned_next;
 
 static SemaphoreHandle_t s_ota_mu;
 static StaticSemaphore_t s_ota_mu_buf;
@@ -348,11 +361,16 @@ static esp_err_t ota_buf_write(const uint8_t *src, size_t n) {
 }
 
 static void abort_upload(void) {
+    if (up.is_pkg) {
+        up.is_pkg = false;
+        ota_pkg_esp_stream_abort();
+    }
     free_io_bufs();
     if (up.ota_begun) esp_ota_abort(up.handle);
     up.ota_begun = false;
     up.active = false;
     up.http_stream = false;
+    s_allow_unsigned_next = false;
 }
 
 static void version_str(int slot, char *dst, size_t cap) {
@@ -366,6 +384,43 @@ static bool pending_verify(void) {
     esp_ota_img_states_t st;
     if (!me || esp_ota_get_state_partition(me, &st) != ESP_OK) return false;
     return st == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+bool img_mgmt_verify_sig(const uint8_t digest[32], const uint8_t sig[64]) {
+    return sig_ok(digest, sig);
+}
+
+bool img_mgmt_pending_verify(void) {
+    return pending_verify();
+}
+
+int img_mgmt_running_slot(void) {
+    return running_slot();
+}
+
+bool img_mgmt_get_running_base(uint32_t *len_out, uint8_t sha_out[32]) {
+    int me = running_slot();
+    if (me < 0 || !len_out || !sha_out) return false;
+    return get_slot_base(me, len_out, sha_out);
+}
+
+int img_mgmt_confirm(void) {
+    if (!pending_verify()) return 0;
+    if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return -1;
+    int me = running_slot();
+    ESP_LOGI(TAG, "slot %c confirmed", me >= 0 ? "AB"[me] : '-');
+    return 0;
+}
+
+void img_mgmt_rollback_and_reboot(void) {
+    (void)esp_ota_mark_app_invalid_rollback_and_reboot();
+    esp_restart();
+}
+
+void img_mgmt_stream_set_allow_unsigned(bool allow) {
+    ota_lock();
+    s_allow_unsigned_next = allow;
+    ota_unlock();
 }
 
 static void encode_state(cbor_enc_t *e) {
@@ -423,12 +478,17 @@ static int h_state_write(const smp_req_t *req, cbor_enc_t *e) {
             ota_unlock();
             return rc;
         }
-        if (pending_verify()) {
-            if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+        if (ota_pkg_esp_tbyb_active()) {
+            int prc = ota_pkg_esp_confirm("mcumgr_udp");
+            if (prc != 0) {
                 ota_unlock();
                 return SMP_GERR(IMG_ERR_IMAGE_CONFIRMATION_DENIED);
             }
-            ESP_LOGI(TAG, "slot %c confirmed", "AB"[me]);
+        } else if (pending_verify()) {
+            if (img_mgmt_confirm() != 0) {
+                ota_unlock();
+                return SMP_GERR(IMG_ERR_IMAGE_CONFIRMATION_DENIED);
+            }
         }
     } else {
         if (!have_hash) { ota_unlock(); return MGMT_ERR_EINVAL; }
@@ -534,47 +594,58 @@ static int map_delta_err(int rc) {
     }
 }
 
-static int feed_full_inner(const uint8_t *p, size_t n) {
-    uint32_t img_len = up.inner_len - SIG_LEN;
+static int feed_full_fw(const uint8_t *p, size_t n) {
+    uint32_t img_len = up.fw_len - SIG_LEN;
     size_t img_part = 0;
-    if (up.inner_off < img_len)
-        img_part = (up.inner_off + n <= img_len) ? n : (img_len - up.inner_off);
+    if (up.fw_off < img_len)
+        img_part = (up.fw_off + n <= img_len) ? n : (img_len - up.fw_off);
     if (img_part) {
         sha256_update(&up.img_sha, p, img_part);
         if (ota_buf_write(p, img_part) != ESP_OK)
             return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
     }
     if (n > img_part) {
-        size_t sig_off = up.inner_off + img_part - img_len;
+        size_t sig_off = up.fw_off + img_part - img_len;
         memcpy(up.sig + sig_off, p + img_part, n - img_part);
     }
-    up.inner_off += (uint32_t)n;
+    up.fw_off += (uint32_t)n;
     return 0;
 }
 
-static int feed_inner(const uint8_t *p, size_t n) {
+static void fw_stream_reset(uint32_t fw_len) {
+    up.fw_decided = false;
+    up.is_delta = false;
+    up.fw_peek_fill = 0;
+    up.fw_len = fw_len;
+    up.fw_off = 0;
+    sha256_init(&up.img_sha);
+    sha256_init(&up.inner_file_ctx);
+    memset(up.sig, 0, sizeof up.sig);
+}
+
+static int feed_fw_stream(const uint8_t *p, size_t n) {
     if (!n) return 0;
     sha256_update(&up.inner_file_ctx, p, n);
-    if (!up.inner_decided) {
-        size_t need = 4 - up.inner_peek_fill;
+    if (!up.fw_decided) {
+        size_t need = 4 - up.fw_peek_fill;
         size_t take = n < need ? n : need;
-        memcpy(up.inner_peek + up.inner_peek_fill, p, take);
-        up.inner_peek_fill += take;
+        memcpy(up.fw_peek + up.fw_peek_fill, p, take);
+        up.fw_peek_fill += take;
         p += take;
         n -= take;
-        if (up.inner_peek_fill < 4) return 0;
+        if (up.fw_peek_fill < 4) return 0;
 
-        up.inner_decided = true;
-        if (btgd_is_magic(up.inner_peek)) {
+        up.fw_decided = true;
+        if (btgd_is_magic(up.fw_peek)) {
             up.is_delta = true;
             delta_init(&up.dec, esp_delta_on_hdr, esp_delta_read_base, esp_delta_write_out, NULL);
-            int rc = delta_feed(&up.dec, up.inner_peek, 4);
+            int rc = delta_feed(&up.dec, up.fw_peek, 4);
             if (rc != DELTA_OK) return map_delta_err(rc);
         } else {
             up.is_delta = false;
-            if (up.inner_len <= SIG_LEN) return SMP_GERR(IMG_ERR_INVALID_LENGTH);
-            if (up.inner_len - SIG_LEN > up.part->size) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
-            if (up.inner_peek[0] != ESP_IMAGE_HEADER_MAGIC)
+            if (up.fw_len <= SIG_LEN) return SMP_GERR(IMG_ERR_INVALID_LENGTH);
+            if (up.fw_len - SIG_LEN > up.part->size) return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
+            if (up.fw_peek[0] != ESP_IMAGE_HEADER_MAGIC)
                 return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER_MAGIC);
             disarm_boot_if_target(up.part, up.base_part);
             if (esp_ota_begin(up.part, OTA_WITH_SEQUENTIAL_WRITES, &up.handle) != ESP_OK)
@@ -582,7 +653,7 @@ static int feed_inner(const uint8_t *p, size_t n) {
             up.ota_begun = true;
             alloc_io_buf(&up.wr_buf, &up.wr_cap);
             drop_rec(up.target);
-            int rc = feed_full_inner(up.inner_peek, 4);
+            int rc = feed_full_fw(up.fw_peek, 4);
             if (rc != 0) return rc;
         }
     }
@@ -591,7 +662,175 @@ static int feed_inner(const uint8_t *p, size_t n) {
         int rc = delta_feed(&up.dec, p, n);
         return rc == DELTA_OK ? 0 : map_delta_err(rc);
     }
-    return feed_full_inner(p, n);
+    return feed_full_fw(p, n);
+}
+
+static int verify_and_end_fw(slot_rec_t *rec) {
+    if (!up.fw_decided || !up.ota_begun) {
+        return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+    }
+    memset(rec, 0, sizeof *rec);
+    if (up.is_delta) {
+        int rc = delta_finish(&up.dec);
+        if (rc != DELTA_OK) {
+            ESP_LOGW(TAG, "delta finish failed (%d)", rc);
+            return map_delta_err(rc);
+        }
+        if (!sig_ok(up.dec.hdr.new_sha256, up.dec.hdr.sig)) {
+            ESP_LOGW(TAG, "delta signature rejected");
+            return SMP_GERR(IMG_ERR_INVALID_HASH);
+        }
+        memcpy(rec->img, up.dec.hdr.new_sha256, 32);
+        memcpy(rec->canon, up.dec.hdr.new_file_sha256, 32);
+        rec->img_len = up.dec.hdr.new_len;
+    } else {
+        uint8_t digest[32];
+        sha256_final(&up.img_sha, digest);
+        if (!sig_ok(digest, up.sig)) {
+            ESP_LOGW(TAG, "signature rejected");
+            return SMP_GERR(IMG_ERR_INVALID_HASH);
+        }
+        memcpy(rec->img, digest, 32);
+        sha256_final(&up.inner_file_ctx, rec->canon);
+        rec->img_len = up.fw_len - SIG_LEN;
+    }
+    if (ota_buf_flush() != ESP_OK) {
+        return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+    }
+    free_io_bufs();
+    esp_err_t end_err = esp_ota_end(up.handle);
+    up.ota_begun = false;
+    if (end_err != ESP_OK) {
+        return end_err == ESP_ERR_OTA_VALIDATE_FAILED
+            ? SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER)
+            : SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+    }
+    esp_app_desc_t desc;
+    if (!desc_of(up.target, &desc)) {
+        ESP_LOGW(TAG, "slot %c app desc invalid", "AB"[up.target]);
+        return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+    }
+    return 0;
+}
+
+static int map_pkg_err(int prc) {
+    switch (prc) {
+    case OTA_PKG_ERR_SIG:
+    case OTA_PKG_ERR_HASH:
+    case OTA_PKG_ERR_BASE_FW:
+    case OTA_PKG_ERR_BASE_FILE:
+        return SMP_GERR(IMG_ERR_INVALID_HASH);
+    case OTA_PKG_ERR_NOSPC:
+    case OTA_PKG_ERR_IO:
+    case OTA_PKG_ERR_FW:
+        return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+    default:
+        return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+    }
+}
+
+static int pkg_fw_begin_cb(void *ctx, uint32_t payload_size, ota_step_enc_t enc,
+                           const uint8_t *base_sha256, const uint8_t *target_sha256,
+                           uint32_t target_size) {
+    (void)ctx; (void)enc; (void)base_sha256; (void)target_sha256; (void)target_size;
+    up.pkg_has_fw = true;
+    up.pkg_fw_done = false;
+    fw_stream_reset(payload_size);
+    return 0;
+}
+
+static int pkg_fw_write_cb(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx;
+    return feed_fw_stream(data, len) == 0 ? 0 : -1;
+}
+
+static int pkg_fw_finish_cb(void *ctx, uint8_t out_hash[32]) {
+    (void)ctx;
+    if (verify_and_end_fw(&up.pkg_fw_rec) != 0) return -1;
+    up.pkg_fw_done = true;
+    if (out_hash) memcpy(out_hash, up.pkg_fw_rec.canon, 32);
+    return 0;
+}
+
+static void pkg_fw_abort_cb(void *ctx) {
+    (void)ctx;
+    free_io_bufs();
+    if (up.ota_begun) {
+        esp_ota_abort(up.handle);
+        up.ota_begun = false;
+    }
+    up.pkg_has_fw = false;
+    up.pkg_fw_done = false;
+}
+
+static int pkg_running_fw_sha256_cb(void *ctx, uint8_t out_sha256[32]) {
+    (void)ctx;
+    uint32_t blen = 0;
+    return img_mgmt_get_running_base(&blen, out_sha256) ? 0 : -1;
+}
+
+static int feed_inner(const uint8_t *p, size_t n) {
+    if (!n) return 0;
+    if (!up.inner_decided) {
+        size_t target_peek = 4u;
+        if (up.inner_peek_fill >= 4u) {
+            if (!btgd_is_magic(up.inner_peek) &&
+                up.inner_peek[0] != ESP_IMAGE_HEADER_MAGIC &&
+                up.inner_len >= 512u) {
+                target_peek = sizeof up.inner_peek;
+            }
+        }
+        while (n && !up.inner_decided) {
+            size_t need = target_peek - up.inner_peek_fill;
+            size_t take = n < need ? n : need;
+            memcpy(up.inner_peek + up.inner_peek_fill, p, take);
+            up.inner_peek_fill += take;
+            p += take;
+            n -= take;
+            if (up.inner_peek_fill == 4u && target_peek == 4u) {
+                if (btgd_is_magic(up.inner_peek) ||
+                    up.inner_peek[0] == ESP_IMAGE_HEADER_MAGIC ||
+                    up.inner_len < 512u) {
+                    up.inner_decided = true;
+                    up.is_pkg = false;
+                    fw_stream_reset(up.inner_len);
+                    int rc = feed_fw_stream(up.inner_peek, 4u);
+                    if (rc != 0) return rc;
+                } else {
+                    target_peek = sizeof up.inner_peek;
+                }
+            } else if (up.inner_peek_fill >= sizeof up.inner_peek) {
+                up.inner_decided = true;
+                if (ota_pkg_detect_ustar(up.inner_peek, up.inner_peek_fill)) {
+                    up.is_pkg = true;
+                    ota_pkg_fw_hooks_t fwh = {
+                        .fw_begin          = pkg_fw_begin_cb,
+                        .fw_write          = pkg_fw_write_cb,
+                        .fw_finish         = pkg_fw_finish_cb,
+                        .fw_abort          = pkg_fw_abort_cb,
+                        .running_fw_sha256 = pkg_running_fw_sha256_cb,
+                        .ctx               = NULL,
+                    };
+                    int prc = ota_pkg_esp_stream_begin(&fwh, s_allow_unsigned_next, true, true);
+                    s_allow_unsigned_next = false;
+                    if (prc != OTA_PKG_OK) return map_pkg_err(prc);
+                    prc = ota_pkg_esp_stream_feed(up.inner_peek, up.inner_peek_fill);
+                    if (prc != OTA_PKG_OK) return map_pkg_err(prc);
+                } else {
+                    up.is_pkg = false;
+                    fw_stream_reset(up.inner_len);
+                    int rc = feed_fw_stream(up.inner_peek, up.inner_peek_fill);
+                    if (rc != 0) return rc;
+                }
+            }
+        }
+    }
+    if (!n) return 0;
+    if (up.is_pkg) {
+        int prc = ota_pkg_esp_stream_feed(p, n);
+        return prc == OTA_PKG_OK ? 0 : map_pkg_err(prc);
+    }
+    return feed_fw_stream(p, n);
 }
 
 static int feed_outer_span(uint32_t start_off, const uint8_t *p, size_t n) {
@@ -636,6 +875,7 @@ static void stream_init_locked(const esp_partition_t *dest, const esp_partition_
     sha256_init(&up.img_sha);
     sha256_init(&up.inner_file_ctx);
     sha256_init(&up.env_sha);
+    ota_pkg_esp_clear_last_info();
 }
 
 static int stream_feed_locked(const uint8_t *data, size_t dlen) {
@@ -705,81 +945,84 @@ static int stream_feed_locked(const uint8_t *data, size_t dlen) {
 
 static int stream_finish_locked(uint8_t out_hash[32]) {
     if (!up.active) return SMP_GERR(IMG_ERR_FLASH_CONTEXT_NOT_SET);
-    if (up.off < up.len || !up.env_decided || !up.inner_decided || !up.ota_begun) {
+    if (up.off < up.len || !up.env_decided || !up.inner_decided) {
         abort_upload();
         return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
     }
-    slot_rec_t rec;
-    memset(&rec, 0, sizeof rec);
 
-    if (up.is_delta) {
-        int rc = delta_finish(&up.dec);
-        if (rc != DELTA_OK) {
-            abort_upload();
-            ESP_LOGW(TAG, "delta finish failed (%d)", rc);
-            return map_delta_err(rc);
-        }
-        if (!sig_ok(up.dec.hdr.new_sha256, up.dec.hdr.sig)) {
-            abort_upload();
-            ESP_LOGW(TAG, "delta signature rejected");
-            return SMP_GERR(IMG_ERR_INVALID_HASH);
-        }
-        memcpy(rec.img, up.dec.hdr.new_sha256, 32);
-        memcpy(rec.canon, up.dec.hdr.new_file_sha256, 32);
-        rec.img_len = up.dec.hdr.new_len;
-    } else {
-        uint8_t digest[32];
-        sha256_final(&up.img_sha, digest);
-        if (!sig_ok(digest, up.sig)) {
-            abort_upload();
-            ESP_LOGW(TAG, "signature rejected");
-            return SMP_GERR(IMG_ERR_INVALID_HASH);
-        }
-        memcpy(rec.img, digest, 32);
-        sha256_final(&up.inner_file_ctx, rec.canon);
-        rec.img_len = up.inner_len - SIG_LEN;
-    }
-
+    uint8_t env_tlv_sha[32];
     if (up.env_wrapped) {
-        uint8_t tlv_sha[32], env_digest[32];
-        if (!mcuboot_find_sha256_tlv(up.tlv_buf, up.tlv_fill, tlv_sha)) {
+        uint8_t env_digest[32];
+        if (!mcuboot_find_sha256_tlv(up.tlv_buf, up.tlv_fill, env_tlv_sha)) {
             abort_upload();
             return SMP_GERR(IMG_ERR_INVALID_TLV);
         }
         sha256_final(&up.env_sha, env_digest);
-        if (memcmp(env_digest, tlv_sha, 32) != 0) {
+        if (memcmp(env_digest, env_tlv_sha, 32) != 0) {
             abort_upload();
             ESP_LOGW(TAG, "mcuboot TLV sha256 mismatch");
             return SMP_GERR(IMG_ERR_INVALID_HASH);
         }
-        memcpy(rec.file, tlv_sha, 32);
+    }
+
+    if (up.is_pkg) {
+        ota_pkg_result_t res;
+        memset(&res, 0, sizeof res);
+        int prc = ota_pkg_esp_stream_finish(&res);
+        up.is_pkg = false;
+        if (prc != OTA_PKG_OK) {
+            abort_upload();
+            return map_pkg_err(prc);
+        }
+        uint8_t file_h[32];
+        if (up.env_wrapped) memcpy(file_h, env_tlv_sha, 32);
+        else memcpy(file_h, res.manifest_sha256, 32);
+
+        if (res.has_fw_flash) {
+            if (!up.pkg_fw_done) {
+                abort_upload();
+                return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+            }
+            if (up.env_wrapped) memcpy(up.pkg_fw_rec.file, env_tlv_sha, 32);
+            else memcpy(up.pkg_fw_rec.file, up.pkg_fw_rec.canon, 32);
+            memcpy(file_h, up.pkg_fw_rec.file, 32);
+            if (!save_rec(up.target, &up.pkg_fw_rec)) {
+                abort_upload();
+                return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+            }
+        }
+        if (out_hash) memcpy(out_hash, file_h, 32);
+        up.active = false;
+        up.http_stream = false;
+        uint32_t elapsed_ms = (uint32_t)(esp_timer_get_time() / 1000) - up.started_ms;
+        ESP_LOGI(TAG, "pkg %s ok (fw=%d files=%lu %u ms)",
+                 res.pkg_id, (int)res.has_fw_flash,
+                 (unsigned long)res.verified_count, (unsigned)elapsed_ms);
+        return 0;
+    }
+
+    slot_rec_t rec;
+    int vrc = verify_and_end_fw(&rec);
+    if (vrc != 0) {
+        abort_upload();
+        return vrc;
+    }
+
+    if (up.env_wrapped) {
+        memcpy(rec.file, env_tlv_sha, 32);
     } else if (up.is_delta) {
         sha256_final(&up.inner_file_ctx, rec.file);
     } else {
         memcpy(rec.file, rec.canon, 32);
     }
 
-    if (ota_buf_flush() != ESP_OK) {
-        abort_upload();
-        return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
-    }
-    free_io_bufs();
-    esp_err_t end_err = esp_ota_end(up.handle);
-    up.ota_begun = false;
     up.active = false;
     up.http_stream = false;
-    if (end_err != ESP_OK) {
-        return end_err == ESP_ERR_OTA_VALIDATE_FAILED
-            ? SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER)
-            : SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
-    }
-    esp_app_desc_t desc;
-    if (!desc_of(up.target, &desc)) {
-        ESP_LOGW(TAG, "slot %c app desc invalid", "AB"[up.target]);
-        return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
-    }
     if (!save_rec(up.target, &rec)) return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
     if (out_hash) memcpy(out_hash, rec.file, 32);
+    esp_app_desc_t desc;
+    memset(&desc, 0, sizeof desc);
+    (void)desc_of(up.target, &desc);
     uint32_t elapsed_ms = (uint32_t)(esp_timer_get_time() / 1000) - up.started_ms;
     ESP_LOGI(TAG, "slot %c holds verified %s%s image %s (%u B in %u ms)",
              "AB"[up.target], up.env_wrapped ? "mcuboot+" : "",
@@ -798,7 +1041,7 @@ int img_mgmt_stream_begin(uint32_t total_len, const uint8_t *opt_sha32) {
     if (!dest || !base) { ota_unlock(); return MGMT_ERR_ENOTSUP; }
     if (up.active) { ota_unlock(); return MGMT_ERR_EBUSY; }
     if (total_len <= SIG_LEN) { ota_unlock(); return SMP_GERR(IMG_ERR_INVALID_LENGTH); }
-    if (total_len > dest->size + 512u) { ota_unlock(); return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE); }
+    if (total_len > dest->size + 512u * 1024u) { ota_unlock(); return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE); }
     stream_init_locked(dest, base, me ^ 1, total_len, opt_sha32, 0, true);
     ESP_LOGI(TAG, "http stream upload of %u bytes into slot %c", (unsigned)total_len, "AB"[up.target]);
     ota_unlock();
@@ -910,7 +1153,7 @@ static int h_upload(const smp_req_t *req, cbor_enc_t *e) {
             ota_unlock();
             return SMP_GERR(IMG_ERR_INVALID_LENGTH);
         }
-        if (len > dest->size + 512u) {
+        if (len > dest->size + 512u * 1024u) {
             ota_unlock();
             return SMP_GERR(IMG_ERR_INVALID_IMAGE_TOO_LARGE);
         }
@@ -1022,18 +1265,20 @@ void img_mgmt_status_json(char *dst, size_t cap) {
     char osha[65] = "";
     slot_rec_t rec;
     if (other >= 0 && load_rec(other, &rec) && is_nonzero32(rec.file)) {
-        for (int i = 0; i < 32; i++) snprintf(osha + i * 2, 3, "%02x", rec.file[i]);
+        ota_hex_encode(rec.file, 32, osha);
     }
+    char pkg_j[320];
+    ota_pkg_esp_status_json(pkg_j, sizeof pkg_j);
     snprintf(dst, cap,
              "{\"slot\":%d,\"active\":\"%c\",\"version\":\"%s\",\"other_version\":\"%s\","
              "\"confirmed\":%s,\"buy_pending\":%s,\"bought\":%s,\"test_armed\":%s,"
              "\"upload\":{\"active\":%s,\"off\":%lu,\"len\":%lu},"
-             "\"other_file_sha256\":\"%s\",\"smp_port\":1337}",
+             "\"other_file_sha256\":\"%s\",\"smp_port\":1337,\"pkg\":%s}",
              me, me < 0 ? '-' : "AB"[me], va, vb,
              pv ? "false" : "true", pv ? "true" : "false", pv ? "false" : "true",
              test_armed ? "true" : "false",
              up.active ? "true" : "false", (unsigned long)up.off, (unsigned long)up.len,
-             osha);
+             osha, pkg_j);
     ota_unlock();
 }
 

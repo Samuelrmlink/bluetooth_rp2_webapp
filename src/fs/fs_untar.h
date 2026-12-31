@@ -10,7 +10,7 @@
  * regular file. Safe to abort mid-stream without leaking open file handles. */
 
 #define FS_UNTAR_PATH_MAX      128u
-#define FS_UNTAR_MAX_FILE_SIZE (1024u * 1024u)
+#define FS_UNTAR_MAX_FILE_SIZE (4u * 1024u * 1024u)
 
 typedef int (*fs_untar_begin_fn)(void *ctx, const char *path, uint32_t size);
 typedef int (*fs_untar_write_fn)(void *ctx, const uint8_t *data, size_t len);

@@ -33,6 +33,11 @@
 #define PUI_DEMO_HIST_MAX  1024u
 #define PUI_DEMO_CHANS     5u
 
+#define PUI_FOCUS_DEFAULT_TTL_S 60u
+#define PUI_METER_DEADBAND_MV   20u
+#define PUI_METER_DEADBAND_MA   10u
+#define PUI_METER_HEARTBEAT_MS  5000u
+
 typedef struct pui_core_s pui_core_t;
 typedef void (*pui_emit_fn)(const char *topic, const char *json, void *ctx);
 typedef void (*pui_deck_save_fn)(const char *deck_json, void *ctx);
@@ -92,6 +97,7 @@ typedef struct {
     bool     used;
     char     path[40];
     uint32_t hash;
+    uint32_t last_patch_hash;
     char     schema[PUI_SCHEMA_MAX];
     char     vals[PUI_VALS_MAX];
 } pui_screen_t;
@@ -105,6 +111,7 @@ typedef struct {
     uint32_t icon;
     char     target[40];
     uint32_t hash;
+    uint32_t last_patch_hash;
     char     schema[PUI_W_SCHEMA_MAX];
     char     vals[PUI_W_VALS_MAX];
 } pui_widget_t;
@@ -144,6 +151,10 @@ typedef struct {
     uint32_t cc1_mv;
     uint32_t cc2_mv;
     uint32_t pwr_mw;
+    uint32_t last_tx_vbus_mv;
+    uint32_t last_tx_ibus_ma;
+    uint32_t last_tx_ms;
+    bool     has_last_tx;
     uint32_t total_hist_s;   /* full session span in seconds (RAM + SD rollups) */
     uint32_t energy_mwh;
     uint32_t charge_mah;
@@ -167,6 +178,12 @@ struct pui_core_s {
 
     char     active_path[40];
     bool     home_active;
+    bool     stream_armed;
+    bool     focus_pending_anchor;
+    bool     has_now_ms;
+    uint32_t now_ms;
+    uint32_t focus_ttl_ms;
+    uint32_t focus_expire_ms;
     uint32_t tree_rev;
     uint32_t cache_hits;
     uint32_t cache_misses;
@@ -305,6 +322,7 @@ void pui_core_set_archive_mode(pui_core_t *st, bool archive, const char *label,
 void pui_core_refresh_graph(pui_core_t *st, bool emit_patch);
 
 /* Periodic 1 Hz tick to update built-in sys & live attached meter metrics & push patches. */
+void pui_core_set_now_ms(pui_core_t *st, uint32_t now_ms);
 void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                    const char *wifi_label, bool emit_patches);
 

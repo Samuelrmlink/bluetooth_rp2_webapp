@@ -14,8 +14,9 @@
 #include <stdint.h>
 
 /* Begin a streaming OTA upload (full signed image, BTGD delta, MCUboot-wrapped,
- * or BTGB multi-image bundle). Returns 0 on success or SMP/negative error. */
+ * BTGB multi-image bundle, or BTGW-OTA v1 .ota.tar). Returns 0 or error. */
 int  img_mgmt_stream_begin(uint32_t total_len, const uint8_t *opt_sha32);
+void img_mgmt_stream_set_allow_unsigned(bool allow);
 
 /* Feed an arbitrary chunk of bytes into the active OTA stream. */
 int  img_mgmt_stream_feed(const uint8_t *data, size_t len);

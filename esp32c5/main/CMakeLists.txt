@@ -91,6 +91,9 @@ set(c5_srcs
         "../../src/ota/cbor.c"
         "../../src/ota/delta.c"
         "../../src/ota/crc32.c"
+        "../../src/ota/ota_pkg.c"
+        "../../src/ota/ota_tbyb.c"
+        "ota_pkg_esp.c"
         "../../src/crypto/sha256.c"
         "../../src/net/ws_link.c"
         "../../src/fs/fs_untar.c"
@@ -177,6 +180,8 @@ set_property(SOURCE ../../src/crypto/anker_crypto.c APPEND PROPERTY COMPILE_OPTI
     "-iquote" "${CMAKE_CURRENT_LIST_DIR}/crypto_psa")
 set_property(SOURCE ../../src/pex/pex_gw_codec.c APPEND PROPERTY COMPILE_OPTIONS
     "-iquote" "${CMAKE_CURRENT_LIST_DIR}/gw_compat")
+set_property(SOURCE ../../src/ota/ota_pkg.c ../../src/ota/ota_tbyb.c ota_pkg_esp.c
+    APPEND PROPERTY COMPILE_OPTIONS -Os)
 if(CONFIG_BTGW_WIREGUARD)
     set_source_files_properties(
         ../../third_party/wireguard-lwip/src/wireguard.c

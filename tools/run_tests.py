@@ -2055,6 +2055,45 @@ def t_rp2040_ota_boot():
     return True, msg
 
 
+def t_ota_pkg():
+    """BTGW-OTA v1 (.ota.tar): Mode A/B ingestion, pre-commit base_sha256, binary PEX delta, Self-TBYB & crash rollback."""
+    d = f"{BUILD_PREFIX}otapkg"
+    os.makedirs(d, exist_ok=True)
+    binp = f"{d}/ota_pkg_test"
+    rc, out = sh(
+        f"gcc -O1 -Wall -Wextra -Werror -DCONFIG_PEX_ALLOW_UNSIGNED=1 -Isrc "
+        f"test/host/ota_pkg_test.c src/ota/ota_pkg.c src/ota/ota_tbyb.c "
+        f"src/ota/delta.c src/fs/fs_untar.c src/crypto/sha256.c -o {binp} && {binp}"
+    )
+    if rc:
+        bad = [l for l in out.splitlines() if l.startswith("FAIL") or "error:" in l]
+        return False, (bad[-1] if bad else (out.strip().splitlines() or ["failed"])[-1])[:140]
+    m = re.search(r"(\d+)/(\d+) checks passed", out)
+    if not m or int(m.group(1)) != int(m.group(2)):
+        return False, (out.strip().splitlines() or ["no output"])[-1][:90]
+    return True, f"{m.group(1)}/{m.group(2)} checks passed"
+
+
+def t_ota_pack():
+    """BTGW-OTA v1 host packer, verifier, Mode C splitter, and RP2350/ESP32 factory LittleFS image builder."""
+    rc, out = sh("python3 test/host/ota_pack_test.py")
+    if rc:
+        bad = [l for l in out.splitlines() if "FAIL" in l or "Error" in l or "AssertionError" in l]
+        return False, (bad[-1] if bad else (out.strip().splitlines() or ["failed"])[-1])[:140]
+    m = re.search(r"(\d+)/(\d+)", out)
+    return True, f"{m.group(1)}/{m.group(2)} groups passed" if m else "passed"
+
+
+def t_pkjs_aggregator():
+    """PebbleKit JS multi-board WireGuard VPN aggregator, budgeter, dedup, coalescing & battery lifecycle."""
+    rc, out = sh("node --test pebble/test/pkjs_aggregator.test.mjs")
+    if rc:
+        bad = [l for l in out.splitlines() if "not ok" in l or "Error" in l or "AssertionError" in l]
+        return False, (bad[-1] if bad else (out.strip().splitlines() or ["failed"])[-1])[:140]
+    m = re.search(r"# pass (\d+)", out)
+    return True, f"{m.group(1)} tests passed" if m else "passed"
+
+
 def t_ota_delta():
     """Streaming BTGD delta decoder, MCUboot envelope parser, and host diff tool."""
     ok, msg = _host_c("ota_delta",
@@ -2247,7 +2286,10 @@ def main():
     step(0, "Lua Pipe Protocol v2 subscriber: firewall, lwait wake, rebind, overflow", t_lua_pipe)
     step(0, "fs_ops_poll SD job lifecycle: abandoned reads/lists never wedge sd_jobs", t_fs_ops_sd)
     step(0, "PEX Pebble UI (PUI v1): channel framing, root tree, cache & graphs", t_pebble_ui)
+    step(0, "PebbleKit JS multi-board VPN aggregator & battery lifecycle", t_pkjs_aggregator)
     step(0, "OTA delta: streaming BTGD decoder, MCUboot envelope, host differ", t_ota_delta)
+    step(0, "OTA package (BTGW-OTA v1): streaming/SD tar, base_sha256, Self-TBYB & rollback", t_ota_pkg)
+    step(0, "OTA packer & factory image builder (mklfs, RP2350 UF2, ESP32 merged bin)", t_ota_pack)
     step(0, "MCUmgr fs_mgmt: Group 8 mkdir & rename", t_fs_mgmt)
     step(0, "MCUmgr serial framing: CRC-16/XMODEM & multiplexed line classifier", t_smp_serial)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)

@@ -766,6 +766,331 @@ static int test_graph_yscale_color_style_and_preview_modal(void) {
   return 0;
 }
 
+/* ---- Multi-Board Prefixed Paths & Widget IDs ---- */
+static int test_multiboard_paths_and_widgets(void) {
+  /* Verify 64 KB path cap (28) fits longest multi-board session page path cleanly */
+  CHECK(strlen("/0/meter/m_0/sessions/p1") < 28u);
+
+  const char *mb_home =
+      "{\"deck\":[[\"0:meter\",\"m_0\"],[\"1:anker\",\"c1000_0\"]],"
+      "\"items\":["
+      "{\"mod\":\"0:meter\",\"wid\":\"m_0\",\"title\":\"RP2 KM003C\",\"target\":\"/0/meter/m_0\",\"icon\":1,"
+      "\"s\":{\"el\":[{\"id\":0,\"type\":\"text\"},{\"id\":1,\"type\":\"graph\",\"series\":[{\"st\":2,\"c\":240}]}]},"
+      "\"v\":{\"t\":[[0,\"20.05V 1.50A\"]],\"g\":[[1,0,\"gIKD\",1]]}},"
+      "{\"mod\":\"1:anker\",\"wid\":\"c1000_0\",\"title\":\"C5 C1000\",\"target\":\"/1/anker/c1000_0\",\"icon\":2,"
+      "\"s\":{\"el\":[{\"id\":0,\"type\":\"bar\",\"fg\":204}]},"
+      "\"v\":{\"b\":[[0,84,204,\"84%\"]]}}"
+      "]}";
+  pui_home_t home;
+  CHECK(pui_parse_home(mb_home, strlen(mb_home), &home));
+  CHECK(home.count == 2);
+  CHECK(strcmp(home.widgets[0].id, "0:meter/m_0") == 0);
+  CHECK(strcmp(home.widgets[0].path, "/0/meter/m_0") == 0);
+  CHECK(strcmp(home.widgets[1].id, "1:anker/c1000_0") == 0);
+  CHECK(strcmp(home.widgets[1].path, "/1/anker/c1000_0") == 0);
+  CHECK(home.widgets[1].bar_pct == 84);
+
+  /* Live patch addressed to ["0:meter","m_0"] updates widget 0 cleanly */
+  const char *wpatch = "{\"w\":[\"0:meter\",\"m_0\"],\"t\":[[0,\"20.12V 1.55A\"]],\"g\":[[1,0,\"iA==\"]]}";
+  CHECK((pui_apply_patch(wpatch, strlen(wpatch), NULL, &home) & PUI_PATCH_HOME) != 0);
+  CHECK(strcmp(home.widgets[0].val, "20.12V 1.55A") == 0);
+  CHECK(home.mini_graphs[0].series[0].count == 4);
+
+  /* Multi-board prefixed menu rows & nav stack with /0/meter/m_0/sessions/p1 */
+  const char *mb_menu =
+      "{\"kind\":\"menu\",\"path\":\"/0/meter/m_0/sessions\",\"title\":\"SD Captures\","
+      "\"rows\":[{\"id\":0,\"t\":\"More Captures\",\"to\":\"/0/meter/m_0/sessions/p1\","
+      "\"lo\":\"/0/meter/m_0/y0\",\"b\":\"RP2\",\"bc\":207}]}";
+  pui_screen_t scr;
+  CHECK(pui_parse_screen(mb_menu, strlen(mb_menu), &scr));
+  CHECK(scr.kind == PUI_KIND_MENU && scr.u.menu.row_count == 1);
+  CHECK(strcmp(scr.u.menu.rows[0].target, "/0/meter/m_0/sessions/p1") == 0);
+  CHECK(strcmp(scr.u.menu.rows[0].ltarget, "/0/meter/m_0/y0") == 0);
+
+  pui_nav_t nav;
+  pui_nav_reset(&nav);
+  pui_nav_push(&nav, "/");
+  pui_nav_push(&nav, "/0/meter/m_0");
+  pui_nav_push(&nav, "/0/meter/m_0/sessions/p1");
+  CHECK(nav.depth == 3);
+  CHECK(strcmp(nav.paths[2], "/0/meter/m_0/sessions/p1") == 0);
+  CHECK(strcmp(pui_nav_pop(&nav), "/0/meter/m_0") == 0);
+  return 0;
+}
+
+/* ---- Minimal Pebble SDK + BLE Central Host Mocks for Real pui_transport.c ---- */
+typedef struct {
+  uint8_t byte0, byte1, byte2, byte3, byte4, byte5, byte6, byte7;
+  uint8_t byte8, byte9, byte10, byte11, byte12, byte13, byte14, byte15;
+} Uuid;
+
+typedef struct { uint8_t type; uint8_t bytes[6]; } BLECentralAddress;
+typedef struct {
+  BLECentralAddress address;
+  int8_t rssi;
+  bool connectable;
+  uint8_t length;
+  const uint8_t *data;
+} BLECentralAdvertisement;
+typedef struct { BLECentralAddress address; } BLECentralConnectionInfo;
+typedef enum {
+  BLECentralStatusOk = 0,
+  BLECentralStatusBusy = 1,
+  BLECentralStatusNotSupported = 2,
+  BLECentralStatusNoConsent = 3,
+  BLECentralStatusBluetoothOff = 4,
+  BLECentralStatusError = 5,
+} BLECentralStatus;
+typedef enum {
+  BLECentralScanDoneTimeout = 0,
+  BLECentralScanDoneBluetoothOff = 1,
+} BLECentralScanDoneReason;
+typedef enum {
+  BLECentralDisconnectReasonLocal = 0,
+  BLECentralDisconnectReasonRemote = 1,
+} BLECentralDisconnectReason;
+typedef enum {
+  BLECentralChannelClosedLocal = 0,
+  BLECentralChannelClosedRemote = 1,
+  BLECentralChannelClosedTooLong = 2,
+  BLECentralChannelClosedSendFailed = 3,
+} BLECentralChannelClosedReason;
+typedef struct {
+  void (*scan_report)(const BLECentralAdvertisement *, void *);
+  void (*scan_done)(BLECentralScanDoneReason, void *);
+  void (*connected)(const BLECentralConnectionInfo *, void *);
+  void (*disconnected)(BLECentralDisconnectReason, void *);
+  void (*channel_opened)(void *);
+  void (*channel_sent)(BLECentralStatus, void *);
+  void (*channel_message)(const uint8_t *, size_t, void *);
+  void (*channel_closed)(BLECentralChannelClosedReason, BLECentralStatus, void *);
+  void (*events_lost)(uint32_t, void *);
+  void (*session_free)(void *);
+} BLECentralHandlers;
+
+#define BLE_CENTRAL_MESSAGE_MAX_LENGTH 1024
+#define PUI_HAS_BLE_CENTRAL 0
+
+enum {
+  MESSAGE_KEY_PUI_MSG      = 1,
+  MESSAGE_KEY_PUI_STATE    = 2,
+  MESSAGE_KEY_PUI_CFG_HOST = 3,
+  MESSAGE_KEY_PUI_CTL      = 4,
+  MESSAGE_KEY_PUI_CFG_MODE = 5,
+};
+typedef enum { TUPLE_CSTRING = 1, TUPLE_UINT = 2, TUPLE_INT = 3 } TupleType;
+typedef struct {
+  uint32_t key;
+  TupleType type;
+  uint16_t length;
+  union { char *cstring; uint32_t uint32; int32_t int32; } *value;
+} Tuple;
+typedef struct {
+  Tuple tuples[4];
+  uint8_t count;
+} DictionaryIterator;
+typedef enum { APP_MSG_OK = 0, APP_MSG_BUSY = 1 } AppMessageResult;
+typedef void (*AppTimerCallback)(void *);
+typedef struct AppTimer {
+  bool active;
+  uint32_t ms;
+  AppTimerCallback cb;
+  void *ctx;
+} AppTimer;
+
+static AppTimer g_mock_timers[8];
+static AppTimer *app_timer_register(uint32_t ms, AppTimerCallback cb, void *ctx) {
+  for (int i = 0; i < 8; i++) {
+    if (!g_mock_timers[i].active) {
+      g_mock_timers[i].active = true;
+      g_mock_timers[i].ms = ms;
+      g_mock_timers[i].cb = cb;
+      g_mock_timers[i].ctx = ctx;
+      return &g_mock_timers[i];
+    }
+  }
+  return NULL;
+}
+static void app_timer_cancel(AppTimer *t) { if (t) t->active = false; }
+static void mock_timers_fire_all(void) {
+  for (int pass = 0; pass < 4; pass++) {
+    bool fired = false;
+    for (int i = 0; i < 8; i++) {
+      if (g_mock_timers[i].active) {
+        AppTimerCallback cb = g_mock_timers[i].cb;
+        void *ctx = g_mock_timers[i].ctx;
+        g_mock_timers[i].active = false;
+        cb(ctx);
+        fired = true;
+      }
+    }
+    if (!fired) break;
+  }
+}
+
+static const BLECentralHandlers *g_ble_h = NULL;
+static bool g_ble_is_open = false;
+static uint32_t g_last_scan_ms = 0;
+static BLECentralStatus g_ble_open_rc = BLECentralStatusOk;
+
+static BLECentralStatus ble_central_open(const BLECentralHandlers *h, void *ctx) {
+  (void)ctx;
+  if (g_ble_open_rc != BLECentralStatusOk) return g_ble_open_rc;
+  g_ble_h = h;
+  g_ble_is_open = true;
+  return BLECentralStatusOk;
+}
+static void ble_central_close(void) { g_ble_is_open = false; g_ble_h = NULL; }
+static BLECentralStatus ble_central_scan_start(uint32_t ms) { g_last_scan_ms = ms; return BLECentralStatusOk; }
+static void ble_central_scan_stop(void) {}
+static BLECentralStatus ble_central_connect(const BLECentralAddress *a, uint32_t ms) { (void)a; (void)ms; return BLECentralStatusOk; }
+static void ble_central_disconnect(void) {}
+static BLECentralStatus ble_central_channel_open_with_max_length(const Uuid *s, const Uuid *w, const Uuid *r, size_t m) {
+  (void)s; (void)w; (void)r; (void)m; return BLECentralStatusOk;
+}
+static BLECentralStatus ble_central_channel_send(const uint8_t *d, size_t l) { (void)d; (void)l; return BLECentralStatusOk; }
+
+static void (*g_am_inbox)(DictionaryIterator *, void *);
+static void (*g_am_sent)(DictionaryIterator *, void *);
+static void (*g_am_failed)(DictionaryIterator *, AppMessageResult, void *);
+static void app_message_register_inbox_received(void (*cb)(DictionaryIterator *, void *)) { g_am_inbox = cb; }
+static void app_message_register_inbox_dropped(void (*cb)(AppMessageResult, void *)) { (void)cb; }
+static void app_message_register_outbox_sent(void (*cb)(DictionaryIterator *, void *)) { g_am_sent = cb; }
+static void app_message_register_outbox_failed(void (*cb)(DictionaryIterator *, AppMessageResult, void *)) { g_am_failed = cb; }
+static void app_message_deregister_callbacks(void) { g_am_inbox = NULL; g_am_sent = NULL; g_am_failed = NULL; }
+static uint32_t app_message_inbox_size_maximum(void) { return 1024; }
+static uint32_t app_message_outbox_size_maximum(void) { return 320; }
+static void app_message_open(uint32_t in_sz, uint32_t out_sz) { (void)in_sz; (void)out_sz; }
+
+static DictionaryIterator g_out_iter;
+static char g_ctl_log[16][16];
+static int g_ctl_log_n = 0;
+static char g_last_am_msg[256];
+static uint32_t g_last_out_key = 0;
+
+static AppMessageResult app_message_outbox_begin(DictionaryIterator **it) {
+  memset(&g_out_iter, 0, sizeof(g_out_iter));
+  *it = &g_out_iter;
+  g_last_out_key = 0;
+  return APP_MSG_OK;
+}
+static void dict_write_cstring(DictionaryIterator *it, uint32_t key, const char *val) {
+  (void)it;
+  g_last_out_key = key;
+  if (key == MESSAGE_KEY_PUI_CTL && g_ctl_log_n < 16) {
+    strncpy(g_ctl_log[g_ctl_log_n], val, 15);
+    g_ctl_log[g_ctl_log_n][15] = '\0';
+    g_ctl_log_n++;
+  } else if (key == MESSAGE_KEY_PUI_MSG) {
+    strncpy(g_last_am_msg, val, sizeof(g_last_am_msg) - 1);
+    g_last_am_msg[sizeof(g_last_am_msg) - 1] = '\0';
+  }
+}
+static AppMessageResult app_message_outbox_send(void) {
+  if (g_am_sent) g_am_sent(&g_out_iter, NULL);
+  return APP_MSG_OK;
+}
+static Tuple *dict_find(DictionaryIterator *it, uint32_t key) {
+  for (uint8_t i = 0; i < it->count; i++) {
+    if (it->tuples[i].key == key) return &it->tuples[i];
+  }
+  return NULL;
+}
+
+#include "../src/c/pui_transport.c"
+
+static char g_tr_rx_buf[256];
+static int g_tr_rx_calls = 0;
+static void mock_tr_rx(const char *json, size_t len) {
+  size_t c = len < sizeof(g_tr_rx_buf) - 1 ? len : sizeof(g_tr_rx_buf) - 1;
+  memcpy(g_tr_rx_buf, json, c);
+  g_tr_rx_buf[c] = '\0';
+  g_tr_rx_calls++;
+}
+static void mock_tr_state(pui_link_state_t st, pui_xport_kind_t k) { (void)st; (void)k; }
+
+static int test_auto_failover_and_pui_ctl(void) {
+  memset(g_mock_timers, 0, sizeof(g_mock_timers));
+  g_ctl_log_n = 0;
+  g_last_am_msg[0] = '\0';
+  g_tr_rx_calls = 0;
+  g_ble_open_rc = BLECentralStatusOk;
+
+  pui_cache_init();
+  pui_cache_settings_mut()->xport_pref = PUI_XPORT_PREF_AUTO;
+  pui_cache_settings_save();
+
+  /* 1. Auto mode starts 4 s BLE scan & sends PUI_CTL: "pause" to keep PKJS silent */
+  pui_transport_init(mock_tr_rx, mock_tr_state);
+  CHECK(pui_transport_kind() == PUI_XPORT_BLE);
+  CHECK(pui_transport_state() == PUI_LINK_SCANNING);
+  CHECK(g_last_scan_ms == 4000u);
+  CHECK(g_ctl_log_n >= 1 && strcmp(g_ctl_log[0], "pause") == 0);
+
+  /* 2. 4 s scan finishes with no BTGW -> auto-failover to AppMessage & sends PUI_CTL: "resume" */
+  CHECK(g_ble_h != NULL);
+  g_ble_h->scan_done(BLECentralScanDoneTimeout, NULL);
+  CHECK(pui_transport_kind() == PUI_XPORT_APPMESSAGE);
+  CHECK(!g_ble_is_open);
+  bool saw_resume = false;
+  for (int i = 0; i < g_ctl_log_n; i++) {
+    if (strcmp(g_ctl_log[i], "resume") == 0) saw_resume = true;
+  }
+  CHECK(saw_resume);
+
+  /* 3. Pipe v2 handshake omits "sys" and "pex_meta", uses core:[] and burst:4 */
+  CHECK(strstr(g_last_am_msg, "\"core\":[]") != NULL);
+  CHECK(strstr(g_last_am_msg, "\"pex_meta\"") == NULL);
+  CHECK(strstr(g_last_am_msg, "\"pui.patch\"") != NULL);
+  CHECK(strstr(g_last_am_msg, "\"burst\":4") != NULL);
+
+  /* 4. Deferred 1 ms AppTimer inbox dispatch (NOT synchronous inside prv_inbox_received!) */
+  char msg_str[] = "{\"id\":1,\"ok\":true,\"result\":{\"proto\":2}}";
+  union { char *cstring; uint32_t uint32; int32_t int32; } v1;
+  v1.cstring = msg_str;
+  DictionaryIterator in_it;
+  memset(&in_it, 0, sizeof(in_it));
+  in_it.count = 1;
+  in_it.tuples[0].key = MESSAGE_KEY_PUI_MSG;
+  in_it.tuples[0].type = TUPLE_CSTRING;
+  in_it.tuples[0].length = (uint16_t)(strlen(msg_str) + 1);
+  in_it.tuples[0].value = (void *)&v1;
+  g_am_inbox(&in_it, NULL);
+  CHECK(g_tr_rx_calls == 0); /* strictly deferred out of inbox callback */
+  mock_timers_fire_all();
+  CHECK(g_tr_rx_calls == 1);
+  CHECK(pui_transport_state() == PUI_LINK_READY);
+
+  /* 5. PUI_CTL idle / wake / retry / bye signaling */
+  g_ctl_log_n = 0;
+  CHECK(pui_transport_send_ctl("idle"));
+  CHECK(pui_transport_send_ctl("wake"));
+  CHECK(pui_transport_send_ctl("retry"));
+  CHECK(pui_transport_send_ctl("bye"));
+  CHECK(g_ctl_log_n == 4);
+  CHECK(strcmp(g_ctl_log[0], "idle") == 0);
+  CHECK(strcmp(g_ctl_log[1], "wake") == 0);
+  CHECK(strcmp(g_ctl_log[2], "retry") == 0);
+  CHECK(strcmp(g_ctl_log[3], "bye") == 0);
+
+  /* 6. PUI_CFG_MODE: "ble" from PKJS switches to BLE mode and sends PUI_CTL: "pause" */
+  g_ctl_log_n = 0;
+  char mode_str[] = "ble";
+  v1.cstring = mode_str;
+  in_it.count = 1;
+  in_it.tuples[0].key = MESSAGE_KEY_PUI_CFG_MODE;
+  in_it.tuples[0].type = TUPLE_CSTRING;
+  in_it.tuples[0].length = 4;
+  in_it.tuples[0].value = (void *)&v1;
+  g_am_inbox(&in_it, NULL);
+  mock_timers_fire_all();
+  CHECK(pui_transport_kind() == PUI_XPORT_BLE);
+  CHECK(g_ctl_log_n >= 1 && strcmp(g_ctl_log[0], "pause") == 0);
+
+  pui_transport_deinit();
+  return 0;
+}
+
 int main(void) {
   if (test_fnv1a()) return 1;
   if (test_base64()) return 1;
@@ -777,6 +1102,8 @@ int main(void) {
   if (test_home_deck_multi_device_and_heroes()) return 1;
   if (test_nav_stack_and_stale_open_guard()) return 1;
   if (test_graph_yscale_color_style_and_preview_modal()) return 1;
+  if (test_multiboard_paths_and_widgets()) return 1;
+  if (test_auto_failover_and_pui_ctl()) return 1;
   printf("ALL %d PUI HOST TESTS PASSED!\n", g_pass);
   return 0;
 }

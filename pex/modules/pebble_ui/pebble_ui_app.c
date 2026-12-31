@@ -1305,6 +1305,7 @@ static void load_saved_deck(void) {
 static void on_chan_rx(const uint8_t *msg, size_t len, void *ctx) {
     (void)ctx;
     if (!s_core || !s_mws || !msg || len == 0u) return;
+    pui_core_set_now_ms(s_core, pex_ms());
     int n = pui_core_handle_rpc_frame(s_core, (const char *)msg,
                                       s_mws->rx_reply, sizeof s_mws->rx_reply);
     sync_ble_status();
@@ -1490,6 +1491,7 @@ static int op_pui_dispatch(void *arg, const char *params, char *reply, size_t ca
     const char *op = (const char *)arg;
     if (!s_core) return PEX_ESTATE;
     sync_ble_status();
+    pui_core_set_now_ms(s_core, pex_ms());
     int n = pui_core_dispatch(s_core, op, params, reply, cap);
     if (n < 0) return (n == -11) ? PEX_ENOENT : PEX_EINVAL;
     return n;
@@ -1512,6 +1514,7 @@ static int on_tick(void *arg) {
     bool want_emit = (s_have_peer && s_sub_mode > 0) ||
                      (!pex_avail(pex_bus_has_subs) || pex_bus_has_subs("pui.patch"));
     uint32_t heap_pct = 38u + ((up / 1000u) % 24u);
+    pui_core_set_now_ms(s_core, up);
     pui_core_tick(s_core, up, heap_pct, "OK", want_emit);
     pex_sched_after(1000u, on_tick, NULL);
     return PEX_OK;

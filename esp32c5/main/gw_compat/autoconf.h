@@ -27,4 +27,12 @@
 #define CONFIG_NET_GW_LAN 1
 #endif
 
+#ifndef CONFIG_OTA_TBYB_REVERT_S
+#define CONFIG_OTA_TBYB_REVERT_S 180
+#endif
+
+#ifndef CONFIG_PEX_ALLOW_UNSIGNED
+#define CONFIG_PEX_ALLOW_UNSIGNED 0
+#endif
+
 #endif

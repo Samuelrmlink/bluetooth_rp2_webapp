@@ -1738,6 +1738,138 @@ static void test_graph_yscale_and_line_style(void) {
     CHK(n > 0 && is_valid_json(reply) && ap.devs[1].sep_y && ap.devs[1].ch_ymax[2] == 20);
 }
 
+/* ---- 11. Battery Fixes: stream:false, 60 s Focus Lease, pui.close, Hash Dedup & Meter Deadband ---- */
+static void test_focus_lease_stream_dedup_and_deadband(void) {
+    static pui_core_t st;
+    char reply[1024], frame[1024];
+
+    pui_core_init(&st, mock_emit, mock_save_deck, NULL);
+
+    /* 1. One-shot pull (stream:false) on pui.open and pui.home MUST NOT arm push streaming */
+    int n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/sys\",\"stream\":false}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && strstr(reply, "\"path\":\"/sys\"") != NULL);
+    CHK(!st.stream_armed && st.active_path[0] == '\0');
+    g_evt_count = 0;
+    pui_core_tick(&st, 2000u, 45u, "WiFi", true);
+    CHK(g_evt_count == 0);
+
+    n = pui_core_dispatch(&st, "pui.home", "{\"stream\":false}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && strstr(reply, "\"sys\"") != NULL);
+    CHK(!st.stream_armed && !st.home_active);
+    g_evt_count = 0;
+    pui_core_tick(&st, 3000u, 50u, "WiFi", true);
+    CHK(g_evt_count == 0);
+
+    /* 2. Default 60 s focus lease on pui.open("/sys"): emits while valid, stops at +60 s */
+    pui_core_set_now_ms(&st, 10000u);
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/sys\"}", reply, sizeof reply);
+    CHK(n > 0 && st.stream_armed && st.focus_expire_ms == 70000u);
+
+    g_evt_count = 0;
+    pui_core_tick(&st, 11000u, 45u, "WiFi", true);
+    CHK(g_evt_count == 1 && strcmp(g_last_topic, "pui.patch") == 0);
+
+    /* Identical tick at same ms & heap_pct suppressed by last_patch_hash! */
+    g_evt_count = 0;
+    pui_core_tick(&st, 11000u, 45u, "WiFi", true);
+    CHK(g_evt_count == 0);
+
+    /* Refresh via sys.ping at t=60000 extends lease to t=120000 */
+    pui_core_set_now_ms(&st, 60000u);
+    CHK(pui_core_handle_rpc_frame(&st, "{\"id\":9,\"op\":\"sys.ping\",\"params\":{}}",
+                                  frame, sizeof frame) > 0);
+    CHK(st.focus_expire_ms == 120000u);
+    g_evt_count = 0;
+    pui_core_tick(&st, 119000u, 46u, "WiFi", true);
+    CHK(g_evt_count == 1);
+
+    /* At t=120000 (>= focus_expire_ms) with no BLE peer: lease expires -> 0 frames */
+    g_evt_count = 0;
+    pui_core_tick(&st, 120000u, 47u, "WiFi", true);
+    CHK(g_evt_count == 0 && !st.stream_armed);
+
+    /* 3. Custom ttl_s=10 & BLE peer exemption */
+    pui_core_set_now_ms(&st, 200000u);
+    CHK(pui_core_dispatch(&st, "pui.open", "{\"path\":\"/sys\",\"ttl_s\":10}", reply, sizeof reply) > 0);
+    CHK(st.focus_expire_ms == 210000u);
+    snprintf(st.ble_peer, sizeof st.ble_peer, "AA:BB:CC:DD:EE:FF");
+    g_evt_count = 0;
+    pui_core_tick(&st, 250000u, 48u, "WiFi", true); /* past 10 s lease, but BLE peer connected */
+    CHK(g_evt_count == 1);
+
+    /* 4. pui.close immediately stops push streaming even when BLE peer is connected */
+    CHK(pui_core_dispatch(&st, "pui.close", "{}", reply, sizeof reply) > 0);
+    CHK(!st.stream_armed && st.active_path[0] == '\0' && !st.home_active);
+    g_evt_count = 0;
+    pui_core_tick(&st, 251000u, 49u, "WiFi", true);
+    CHK(g_evt_count == 0);
+    st.ble_peer[0] = '\0';
+
+    /* 5. Unchanged-patch hash suppression on Home Deck sys/status & sibling pui.screen/pui.widget */
+    pui_core_set_now_ms(&st, 300000u);
+    CHK(pui_core_dispatch(&st, "pui.home", "{}", reply, sizeof reply) > 0);
+    g_evt_count = 0;
+    pui_core_tick(&st, 301000u, 42u, "WiFi", true); /* first tick emits */
+    CHK(g_evt_count == 1);
+    g_evt_count = 0;
+    pui_core_tick(&st, 302000u, 42u, "WiFi", true); /* identical RAM% + wifi -> suppressed! */
+    CHK(g_evt_count == 0);
+    g_evt_count = 0;
+    pui_core_tick(&st, 303000u, 43u, "WiFi", true); /* changed RAM% -> emits! */
+    CHK(g_evt_count == 1);
+
+    /* Values-only sibling pui.screen dedup */
+    CHK(pui_core_set_screen(&st, "/custom", "{\"kind\":\"canvas\",\"el\":[{\"id\":0,\"type\":\"text\"}]}", "{}") == 0);
+    pui_core_set_now_ms(&st, 304000u);
+    CHK(pui_core_dispatch(&st, "pui.open", "{\"path\":\"/custom\"}", reply, sizeof reply) > 0);
+    g_evt_count = 0;
+    CHK(pui_core_dispatch(&st, "pui.screen", "{\"path\":\"/custom\",\"v\":{\"t\":[[0,\"VAL1\"]]}}", reply, sizeof reply) > 0);
+    CHK(g_evt_count == 1);
+    g_evt_count = 0;
+    CHK(pui_core_dispatch(&st, "pui.screen", "{\"path\":\"/custom\",\"v\":{\"t\":[[0,\"VAL1\"]]}}", reply, sizeof reply) > 0);
+    CHK(g_evt_count == 0); /* unchanged values suppressed */
+    g_evt_count = 0;
+    CHK(pui_core_dispatch(&st, "pui.screen", "{\"path\":\"/custom\",\"v\":{\"t\":[[0,\"VAL2\"]]}}", reply, sizeof reply) > 0);
+    CHK(g_evt_count == 1);
+
+    /* 6. Meter deadband (20 mV / 10 mA / 5 s heartbeat) */
+    pui_core_set_meter_meta_slot(&st, 0u, "KM003C", "SN-DB", 100u, 10u, true, 5000u, 250u);
+    pui_core_feed_meter_slot(&st, 0u, 20000u, 1500u, 1600u, 0u, 30000u);
+    pui_core_set_now_ms(&st, 400000u);
+    CHK(pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0\"}", reply, sizeof reply) > 0);
+
+    /* First tick emits immediately */
+    g_evt_count = 0;
+    pui_core_tick(&st, 401000u, 40u, "WiFi", true);
+    CHK(g_evt_count == 1);
+
+    /* Tiny jitter (+5 mV, +4 mA) within deadband (<20 mV, <10 mA) and < 5 s -> suppressed! */
+    pui_core_feed_meter_slot(&st, 0u, 20005u, 1504u, 1600u, 0u, 30087u);
+    g_evt_count = 0;
+    pui_core_tick(&st, 402000u, 40u, "WiFi", true);
+    pui_core_tick(&st, 403000u, 40u, "WiFi", true);
+    pui_core_tick(&st, 404000u, 40u, "WiFi", true);
+    pui_core_tick(&st, 405000u, 40u, "WiFi", true);
+    CHK(g_evt_count == 0);
+
+    /* 5 s heartbeat at t=406000 (406000 - 401000 >= 5000) -> emits! */
+    g_evt_count = 0;
+    pui_core_tick(&st, 406000u, 40u, "WiFi", true);
+    CHK(g_evt_count == 1);
+
+    /* Step >= 20 mV at t=407000 -> emits immediately without waiting 5 s! */
+    pui_core_feed_meter_slot(&st, 0u, 20025u, 1504u, 1600u, 0u, 30117u);
+    g_evt_count = 0;
+    pui_core_tick(&st, 407000u, 40u, "WiFi", true);
+    CHK(g_evt_count == 1);
+
+    /* Step >= 10 mA at t=408000 -> emits immediately without waiting 5 s! */
+    pui_core_feed_meter_slot(&st, 0u, 20025u, 1514u, 1600u, 0u, 30317u);
+    g_evt_count = 0;
+    pui_core_tick(&st, 408000u, 40u, "WiFi", true);
+    CHK(g_evt_count == 1);
+}
+
 int main(void) {
     test_chan_framing();
     test_attached_only_empty_boot();
@@ -1749,6 +1881,7 @@ int main(void) {
     test_chan_tx_retry_and_watchdog();
     test_anker_remount_after_pui_restart();
     test_graph_yscale_and_line_style();
+    test_focus_lease_stream_dedup_and_deadband();
     printf("pebble_ui_test: %d checks, 0 failed "
            "(empty_home=%zuB, 4dev_cold=%zuB, 4dev_warm=%zuB, max_screen=%zuB, max_act91=%zuB)\n",
            g_checks, g_empty_home_len, g_4dev_home_cold, g_4dev_home_warm,

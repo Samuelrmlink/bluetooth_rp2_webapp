@@ -378,6 +378,7 @@ int pui_core_set_screen(pui_core_t *st, const char *path, const char *schema_jso
     snprintf(sc->path, sizeof sc->path, "%s", path);
     snprintf(sc->schema, sizeof sc->schema, "%s", schema_json);
     sc->hash = pui_fnv1a(sc->schema, strlen(sc->schema));
+    sc->last_patch_hash = 0u;
     if (vals_json && vals_json[0]) snprintf(sc->vals, sizeof sc->vals, "%s", vals_json);
     else snprintf(sc->vals, sizeof sc->vals, "{}");
     return 0;
@@ -417,6 +418,7 @@ int pui_core_set_widget(pui_core_t *st, const char *mod, const char *wid,
     else snprintf(w->target, sizeof w->target, "/%s", mod);
     snprintf(w->schema, sizeof w->schema, "%s", schema_json);
     w->hash = pui_fnv1a(w->schema, strlen(w->schema));
+    w->last_patch_hash = 0u;
     if (vals_json && vals_json[0]) snprintf(w->vals, sizeof w->vals, "%s", vals_json);
     else snprintf(w->vals, sizeof w->vals, "{}");
     if (is_new) {
@@ -1515,6 +1517,7 @@ void pui_core_set_archive_mode_slot(pui_core_t *st, uint8_t slot, bool archive,
         ms->hdr_label[0] = '\0';
     }
     ms->total_hist_s = total_hist_s;
+    ms->has_last_tx = false;
     if (ms->mounted) refresh_meter_graph_vals(st, slot);
 }
 
@@ -2016,12 +2019,111 @@ static size_t build_home_response(pui_core_t *st, const char *params,
     return o;
 }
 
+/* ---- Focus Lease, Delta Hash Dedup & Meter Deadband Helpers ---- */
+
+void pui_core_set_now_ms(pui_core_t *st, uint32_t now_ms) {
+    if (!st) return;
+    st->now_ms = now_ms;
+    st->has_now_ms = true;
+}
+
+static void focus_arm(pui_core_t *st, uint32_t ttl_s) {
+    if (!st) return;
+    if (ttl_s == 0u) ttl_s = PUI_FOCUS_DEFAULT_TTL_S;
+    if (ttl_s > 3600u) ttl_s = 3600u;
+    st->stream_armed = true;
+    st->focus_ttl_ms = ttl_s * 1000u;
+    if (st->has_now_ms) {
+        st->focus_expire_ms = st->now_ms + st->focus_ttl_ms;
+        st->focus_pending_anchor = false;
+    } else {
+        st->focus_pending_anchor = true;
+    }
+}
+
+static void focus_refresh(pui_core_t *st) {
+    if (!st || !st->stream_armed) return;
+    if (st->focus_ttl_ms == 0u) st->focus_ttl_ms = PUI_FOCUS_DEFAULT_TTL_S * 1000u;
+    if (st->has_now_ms) {
+        st->focus_expire_ms = st->now_ms + st->focus_ttl_ms;
+        st->focus_pending_anchor = false;
+    } else {
+        st->focus_pending_anchor = true;
+    }
+}
+
+static void focus_clear(pui_core_t *st) {
+    if (!st) return;
+    st->stream_armed = false;
+    st->focus_pending_anchor = false;
+    st->focus_expire_ms = 0u;
+}
+
+static bool focus_is_active_tick(pui_core_t *st, uint32_t uptime_ms) {
+    if (!st || !st->stream_armed) return false;
+    if (st->ble_peer[0] != '\0') return true;
+    if (st->focus_pending_anchor) {
+        uint32_t ttl = st->focus_ttl_ms ? st->focus_ttl_ms : (PUI_FOCUS_DEFAULT_TTL_S * 1000u);
+        st->focus_expire_ms = uptime_ms + ttl;
+        st->focus_pending_anchor = false;
+        return true;
+    }
+    if ((int32_t)(uptime_ms - st->focus_expire_ms) >= 0) {
+        st->stream_armed = false;
+        return false;
+    }
+    return true;
+}
+
+static bool focus_is_armed(const pui_core_t *st) {
+    if (!st || !st->stream_armed) return false;
+    if (st->ble_peer[0] != '\0') return true;
+    if (!st->focus_pending_anchor && st->has_now_ms &&
+        (int32_t)(st->now_ms - st->focus_expire_ms) >= 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool emit_patch_dedup(pui_core_t *st, uint32_t *hash_slot, const char *patch) {
+    if (!st || !st->emit || !patch) return false;
+    uint32_t h = pui_fnv1a(patch, strlen(patch));
+    if (hash_slot && *hash_slot == h) return false;
+    if (hash_slot) *hash_slot = h;
+    st->patches_sent++;
+    st->emit("pui.patch", patch, st->cb_ctx);
+    return true;
+}
+
+static bool meter_should_emit(const pui_meter_slot_t *ms, uint32_t now_ms) {
+    if (!ms) return false;
+    if (!ms->has_last_tx) return true;
+    uint32_t dv = (ms->vbus_mv >= ms->last_tx_vbus_mv)
+                ? (ms->vbus_mv - ms->last_tx_vbus_mv)
+                : (ms->last_tx_vbus_mv - ms->vbus_mv);
+    uint32_t di = (ms->ibus_ma >= ms->last_tx_ibus_ma)
+                ? (ms->ibus_ma - ms->last_tx_ibus_ma)
+                : (ms->last_tx_ibus_ma - ms->ibus_ma);
+    if (dv >= PUI_METER_DEADBAND_MV || di >= PUI_METER_DEADBAND_MA) return true;
+    if ((uint32_t)(now_ms - ms->last_tx_ms) >= PUI_METER_HEARTBEAT_MS) return true;
+    return false;
+}
+
+static void meter_mark_tx(pui_meter_slot_t *ms, uint32_t now_ms) {
+    if (!ms) return;
+    ms->last_tx_vbus_mv = ms->vbus_mv;
+    ms->last_tx_ibus_ma = ms->ibus_ma;
+    ms->last_tx_ms = now_ms;
+    ms->has_last_tx = true;
+}
+
 /* ---- Periodic 1 Hz Tick ---- */
 
 void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                    const char *wifi_label, bool emit_patches) {
     if (!st) return;
     st->tick_count++;
+    if (st->has_now_ms) st->now_ms = uptime_ms;
     if (heap_pct > 100u) heap_pct = 100u;
 
     /* Advance 5-channel circular history ONLY for mounted live meters feeding real telemetry */
@@ -2080,44 +2182,51 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
         }
     }
 
-    if (!emit_patches || !st->emit) return;
+    if (!emit_patches || !st->emit || !focus_is_active_tick(st, uptime_ms)) return;
 
     uint8_t mslot = 0u;
     const char *msub = NULL;
     if (parse_meter_path(st->active_path, &mslot, &msub) && pushed[mslot]) {
-        const pui_meter_slot_t *ms = &st->meters[mslot];
+        pui_meter_slot_t *ms = &st->meters[mslot];
         if (is_meter_live_preview_sub(msub)) {
-            uint8_t m = ms->gmask ? ms->gmask : 0x03u;
-            char g_part[140];
-            size_t o = 0;
-            o = append_s(g_part, sizeof g_part, o, "[");
-            bool first = true;
-            for (uint8_t ch = 0; ch < PUI_DEMO_CHANS; ch++) {
-                if (!(m & (1u << ch))) continue;
-                char b[8], item[24];
-                pui_b64_encode(&qpts_g[mslot][ch], 1u, b, sizeof b);
-                snprintf(item, sizeof item, "%s[2,%u,\"%s\"]", first ? "" : ",", (unsigned)ch, b);
-                o = append_s(g_part, sizeof g_part, o, item);
-                first = false;
+            if (meter_should_emit(ms, uptime_ms)) {
+                uint8_t m = ms->gmask ? ms->gmask : 0x03u;
+                char g_part[140];
+                size_t o = 0;
+                o = append_s(g_part, sizeof g_part, o, "[");
+                bool first = true;
+                for (uint8_t ch = 0; ch < PUI_DEMO_CHANS; ch++) {
+                    if (!(m & (1u << ch))) continue;
+                    char b[8], item[24];
+                    pui_b64_encode(&qpts_g[mslot][ch], 1u, b, sizeof b);
+                    snprintf(item, sizeof item, "%s[2,%u,\"%s\"]", first ? "" : ",", (unsigned)ch, b);
+                    o = append_s(g_part, sizeof g_part, o, item);
+                    first = false;
+                }
+                o = append_s(g_part, sizeof g_part, o, "]");
+                char patch[280];
+                snprintf(patch, sizeof patch,
+                         "{\"p\":\"/meter/m_%u\",\"t\":[[1,\"%u.%02uV %u.%02uA\",255]],"
+                         "\"gtot\":%lu,\"g\":%s}",
+                         (unsigned)mslot,
+                         (unsigned)(ms->vbus_mv / 1000u), (unsigned)((ms->vbus_mv % 1000u) / 10u),
+                         (unsigned)(ms->ibus_ma / 1000u), (unsigned)((ms->ibus_ma % 1000u) / 10u),
+                         (unsigned long)effective_hist_total(ms), g_part);
+                pui_screen_t *gsc = find_screen(st, st->active_path);
+                if (emit_patch_dedup(st, gsc ? &gsc->last_patch_hash : NULL, patch)) {
+                    meter_mark_tx(ms, uptime_ms);
+                }
             }
-            o = append_s(g_part, sizeof g_part, o, "]");
-            char patch[280];
-            snprintf(patch, sizeof patch,
-                     "{\"p\":\"/meter/m_%u\",\"t\":[[1,\"%u.%02uV %u.%02uA\",255]],"
-                     "\"gtot\":%lu,\"g\":%s}",
-                     (unsigned)mslot,
-                     (unsigned)(ms->vbus_mv / 1000u), (unsigned)((ms->vbus_mv % 1000u) / 10u),
-                     (unsigned)(ms->ibus_ma / 1000u), (unsigned)((ms->ibus_ma % 1000u) / 10u),
-                     (unsigned long)effective_hist_total(ms), g_part);
-            st->patches_sent++;
-            st->emit("pui.patch", patch, st->cb_ctx);
         } else if (strcmp(msub, "/info") == 0) {
-            pui_screen_t *is = find_screen(st, st->active_path);
-            if (is && is->vals[0] == '{') {
-                char patch[PUI_VALS_MAX + 48];
-                snprintf(patch, sizeof patch, "{\"p\":\"%s\",%s", is->path, is->vals + 1);
-                st->patches_sent++;
-                st->emit("pui.patch", patch, st->cb_ctx);
+            if (meter_should_emit(ms, uptime_ms)) {
+                pui_screen_t *is = find_screen(st, st->active_path);
+                if (is && is->vals[0] == '{') {
+                    char patch[PUI_VALS_MAX + 48];
+                    snprintf(patch, sizeof patch, "{\"p\":\"%s\",%s", is->path, is->vals + 1);
+                    if (emit_patch_dedup(st, &is->last_patch_hash, patch)) {
+                        meter_mark_tx(ms, uptime_ms);
+                    }
+                }
             }
         }
     } else if (strcmp(st->active_path, "/sys") == 0) {
@@ -2127,8 +2236,7 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                  "\"b\":[[2,%u,%u,\"%u%%\"]]}",
                  mins, secs, mins,
                  (unsigned)heap_pct, (unsigned)hcol, (unsigned)heap_pct);
-        st->patches_sent++;
-        st->emit("pui.patch", patch, st->cb_ctx);
+        (void)emit_patch_dedup(st, sys_sc ? &sys_sc->last_patch_hash : NULL, patch);
     } else if (st->home_active) {
         if (!st->deck_custom) sync_auto_deck(st);
         char patch[260];
@@ -2139,7 +2247,8 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                 wid[2] >= '0' && (unsigned)(wid[2] - '0') < PUI_MAX_METERS && wid[3] == '\0') {
                 uint8_t k = (uint8_t)(wid[2] - '0');
                 if (pushed[k]) {
-                    const pui_meter_slot_t *ms = &st->meters[k];
+                    pui_meter_slot_t *ms = &st->meters[k];
+                    if (!meter_should_emit(ms, uptime_ms)) continue;
                     char b0[8], b1[8], elapsed[20], wh_s[16];
                     pui_b64_encode(&qpts_w[k][0], 1u, b0, sizeof b0);
                     pui_b64_encode(&qpts_w[k][1], 1u, b1, sizeof b1);
@@ -2153,14 +2262,15 @@ void pui_core_tick(pui_core_t *st, uint32_t uptime_ms, uint32_t heap_pct,
                              (unsigned)(ms->vbus_mv / 1000u), (unsigned)((ms->vbus_mv % 1000u) / 10u),
                              (unsigned)(ms->ibus_ma / 1000u), (unsigned)((ms->ibus_ma % 1000u) / 10u),
                              elapsed, wh_s, b0, b1);
-                    st->patches_sent++;
-                    st->emit("pui.patch", patch, st->cb_ctx);
+                    pui_widget_t *mw = find_widget(st, mod, wid);
+                    if (emit_patch_dedup(st, mw ? &mw->last_patch_hash : NULL, patch)) {
+                        meter_mark_tx(ms, uptime_ms);
+                    }
                 }
             } else if (strcmp(mod, "sys") == 0 && strcmp(wid, "status") == 0 && sys_w) {
                 snprintf(patch, sizeof patch,
                          "{\"w\":[\"sys\",\"status\"],%s", sys_w->vals + 1);
-                st->patches_sent++;
-                st->emit("pui.patch", patch, st->cb_ctx);
+                (void)emit_patch_dedup(st, &sys_w->last_patch_hash, patch);
             }
         }
     }
@@ -2212,9 +2322,22 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
         if (!path[0]) snprintf(path, sizeof path, "/");
         uint32_t have = 0u;
         (void)json_get_u32(params, "have", &have);
+        bool stream = true;
+        (void)json_get_bool(params, "stream", &stream);
+        uint32_t ttl_s = PUI_FOCUS_DEFAULT_TTL_S;
+        (void)json_get_u32(params, "ttl_s", &ttl_s);
 
-        st->home_active = false;
-        snprintf(st->active_path, sizeof st->active_path, "%s", path);
+        if (stream) {
+            st->home_active = false;
+            snprintf(st->active_path, sizeof st->active_path, "%s", path);
+            focus_arm(st, ttl_s);
+            pui_screen_t *asc = find_screen(st, path);
+            if (asc) asc->last_patch_hash = 0u;
+            uint8_t ms_open = 0u;
+            if (parse_meter_path(path, &ms_open, NULL)) {
+                st->meters[ms_open].has_last_tx = false;
+            }
+        }
 
         if (strcmp(path, "/") == 0) {
             char root_schema[PUI_SCHEMA_MAX];
@@ -2281,8 +2404,17 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
     }
 
     if (strcmp(op, "pui.home") == 0) {
-        st->home_active = true;
-        st->active_path[0] = '\0';
+        bool stream = true;
+        (void)json_get_bool(params, "stream", &stream);
+        uint32_t ttl_s = PUI_FOCUS_DEFAULT_TTL_S;
+        (void)json_get_u32(params, "ttl_s", &ttl_s);
+        if (stream) {
+            st->home_active = true;
+            st->active_path[0] = '\0';
+            focus_arm(st, ttl_s);
+            for (size_t i = 0; i < PUI_MAX_WIDGETS; i++) st->widgets[i].last_patch_hash = 0u;
+            for (size_t i = 0; i < PUI_MAX_METERS; i++) st->meters[i].has_last_tx = false;
+        }
 
         if (!st->deck_custom) sync_auto_deck(st);
 
@@ -2325,6 +2457,7 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
     }
 
     if (strcmp(op, "pui.home_set") == 0) {
+        focus_refresh(st);
         char deck_raw[256];
         if (!json_get_raw(params, "deck", deck_raw, sizeof deck_raw)) return -1;
         if (!pui_core_load_deck_json(st, deck_raw)) return -1;
@@ -2342,6 +2475,7 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
     }
 
     if (strcmp(op, "pui.widgets") == 0) {
+        focus_refresh(st);
         size_t o = 0;
         o = append_s(reply, cap, o, "{\"widgets\":[");
         bool first = true;
@@ -2368,6 +2502,7 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
     }
 
     if (strcmp(op, "pui.icons") == 0) {
+        focus_refresh(st);
         const char *arr = json_find_key(params, "hashes");
         size_t o = 0;
         o = append_s(reply, cap, o, "{\"icons\":[");
@@ -2424,10 +2559,14 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
             st->active_path[0] = '\0';
         }
         st->home_active = false;
+        focus_clear(st);
+        for (size_t i = 0; i < PUI_MAX_SCREENS; i++) st->screens[i].last_patch_hash = 0u;
+        for (size_t i = 0; i < PUI_MAX_WIDGETS; i++) st->widgets[i].last_patch_hash = 0u;
         return snprintf(reply, cap, "{\"closed\":true}");
     }
 
     if (strcmp(op, "pui.act") == 0) {
+        focus_refresh(st);
         char path[40] = {0};
         int32_t act_id = 0, val = 0;
         (void)json_get_str(params, "path", path, sizeof path);
@@ -2778,13 +2917,13 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
             pui_screen_t *sc = find_screen(st, path);
             if (!sc) return -11;
             snprintf(sc->vals, sizeof sc->vals, "%s", vals);
-            if (st->emit && is_screen_or_graph_sub_active(st->active_path, path) &&
+            if (st->emit && focus_is_armed(st) &&
+                is_screen_or_graph_sub_active(st->active_path, path) &&
                 vals[0] == '{' && vals[1] != '}') {
                 static char pv_ev[PUI_VALS_MAX + 64];
                 int pn = snprintf(pv_ev, sizeof pv_ev, "{\"p\":\"%s\",%s", sc->path, sc->vals + 1);
                 if (pn > 0 && (size_t)pn < sizeof pv_ev) {
-                    st->patches_sent++;
-                    st->emit("pui.patch", pv_ev, st->cb_ctx);
+                    (void)emit_patch_dedup(st, &sc->last_patch_hash, pv_ev);
                 }
             }
             return snprintf(reply, cap, "{\"ok\":true,\"hash\":%lu}", (unsigned long)sc->hash);
@@ -2825,7 +2964,8 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
             pui_widget_t *w = find_widget(st, mod, wid);
             if (!w) return -11;
             snprintf(w->vals, sizeof w->vals, "%s", vals);
-            if (st->emit && st->home_active && vals[0] == '{' && vals[1] != '}') {
+            if (st->emit && st->home_active && focus_is_armed(st) &&
+                vals[0] == '{' && vals[1] != '}') {
                 if (!st->deck_custom) sync_auto_deck(st);
                 bool pinned = false;
                 for (uint8_t i = 0; i < st->deck_len; i++) {
@@ -2839,8 +2979,7 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
                     int wn = snprintf(wv_ev, sizeof wv_ev,
                                       "{\"w\":[\"%s\",\"%s\"],%s", mod, wid, w->vals + 1);
                     if (wn > 0 && (size_t)wn < sizeof wv_ev) {
-                        st->patches_sent++;
-                        st->emit("pui.patch", wv_ev, st->cb_ctx);
+                        (void)emit_patch_dedup(st, &w->last_patch_hash, wv_ev);
                     }
                 }
             }
@@ -2909,6 +3048,7 @@ int pui_core_handle_rpc_frame(pui_core_t *st, const char *req_json,
                         (long)id);
     }
     if (strcmp(op, "sys.ping") == 0) {
+        focus_refresh(st);
         return snprintf(out_frame, cap,
                         "{\"id\":%ld,\"ok\":true,\"result\":{\"rev\":%lu}}",
                         (long)id, (unsigned long)st->tree_rev);

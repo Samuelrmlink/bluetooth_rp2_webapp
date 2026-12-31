@@ -491,7 +491,7 @@ bool pipe_sub_apply_json(pipe_sub_t *s, const char *params, bool is_unsub) {
         return true;
     }
 
-    /* Rate limit (`min_interval_ms` or compact `ms`) */
+    /* Rate limit (`min_interval_ms` or compact `ms`) and optional burst (`burst` or `b`, 1..8) */
     long iv = 0;
     bool has_ms = parse_long(obj_find(params, "min_interval_ms"), &iv) ||
                   parse_long(obj_find(params, "ms"), &iv);
@@ -499,6 +499,14 @@ bool pipe_sub_apply_json(pipe_sub_t *s, const char *params, bool is_unsub) {
         if (iv < 0) iv = 0;
         if (iv > 60000) iv = 60000;
         s->min_interval_ms = (uint16_t)iv;
+    }
+    long bv = 0;
+    bool has_burst = parse_long(obj_find(params, "burst"), &bv) ||
+                     parse_long(obj_find(params, "b"), &bv);
+    if (has_burst) {
+        if (bv < 1) bv = 1;
+        if (bv > 8) bv = 8;
+        s->burst_max = (uint8_t)bv;
     }
 
     /* Core domain mask: `core` (array), `topics` (legacy array), `mask` / `cm` (int) */
@@ -610,8 +618,10 @@ void pipe_sub_merge(pipe_sub_t *dst, const pipe_sub_t *src) {
 
 bool pipe_sub_equal(const pipe_sub_t *a, const pipe_sub_t *b) {
     if (!a || !b) return false;
+    uint8_t ba = (a->burst_max >= 1u) ? a->burst_max : 1u;
+    uint8_t bb = (b->burst_max >= 1u) ? b->burst_max : 1u;
     if (a->core_mask != b->core_mask || a->mod_mask != b->mod_mask ||
-        a->min_interval_ms != b->min_interval_ms) {
+        a->min_interval_ms != b->min_interval_ms || ba != bb) {
         return false;
     }
     if (memcmp(a->mod_ev_mask, b->mod_ev_mask, sizeof a->mod_ev_mask) != 0) return false;
@@ -629,13 +639,19 @@ bool pipe_sub_is_empty(const pipe_sub_t *s) {
 
 static bool rate_gate_allow(pipe_sub_t *s, pipe_rate_t rate, uint32_t now_ms) {
     if (!rate_is_throttlable(rate) || s->min_interval_ms == 0u) return true;
-    if (s->has_throttled_tx &&
-        (uint32_t)(now_ms - s->last_throttled_ms) < (uint32_t)s->min_interval_ms) {
-        return false;
+    uint8_t bmax = (s->burst_max >= 1u) ? s->burst_max : 1u;
+    if (!s->has_throttled_tx ||
+        (uint32_t)(now_ms - s->last_throttled_ms) >= (uint32_t)s->min_interval_ms) {
+        s->last_throttled_ms = now_ms;
+        s->has_throttled_tx = 1u;
+        s->burst_used = 1u;
+        return true;
     }
-    s->last_throttled_ms = now_ms;
-    s->has_throttled_tx = true;
-    return true;
+    if (s->burst_used < bmax) {
+        s->burst_used++;
+        return true;
+    }
+    return false;
 }
 
 bool pipe_sub_allows_core(pipe_sub_t *s, uint16_t core_bit, pipe_rate_t rate, uint32_t now_ms) {
@@ -662,11 +678,12 @@ size_t pipe_sub_format_json(const pipe_sub_t *s, char *dst, size_t cap) {
     if (!s || !dst || cap < 32u) return 0;
     char core_arr[200];
     topic_mask_format_json(s->core_mask, core_arr, sizeof core_arr);
+    uint8_t bmax = (s->burst_max >= 1u) ? s->burst_max : 1u;
     size_t n = (size_t)snprintf(
         dst, cap,
-        "{\"proto\":2,\"rev\":%lu,\"mask\":%u,\"topics\":%s,\"core\":%s,\"min_interval_ms\":%u,\"pex\":{",
+        "{\"proto\":2,\"rev\":%lu,\"mask\":%u,\"topics\":%s,\"core\":%s,\"min_interval_ms\":%u,\"burst\":%u,\"pex\":{",
         (unsigned long)s_rev, (unsigned)s->core_mask, core_arr, core_arr,
-        (unsigned)s->min_interval_ms);
+        (unsigned)s->min_interval_ms, (unsigned)bmax);
     bool first_m = true;
     for (int slot = 0; slot < (int)PIPE_PEX_SLOTS && n + 40u < cap; slot++) {
         if (!s_cat[slot].used || !(s->mod_mask & (uint16_t)(1u << slot))) continue;

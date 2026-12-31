@@ -35,6 +35,8 @@
 #include "fs_lfs.h"
 #include "fs/fs_untar.h"
 #include "img_mgmt.h"
+#include "ota_pkg_esp.h"
+#include "ota/ota_tbyb.h"
 #include "mdns_adv.h"
 #include "net/eth_w5500.h"
 #include "net/http_range.h"
@@ -693,13 +695,45 @@ static const char *http_status_str(int code) {
     }
 }
 
+static esp_err_t ota_http_pkg_err(httpd_req_t *req, const ota_pkg_last_info_t *pi, int fallback_rc) {
+    char resp[256];
+    if (pi->err_code == OTA_PKG_ERR_BASE_FILE) {
+        char esid[48], edst[96];
+        api_json_escape(esid, sizeof esid, pi->fail_step_id);
+        api_json_escape(edst, sizeof edst, pi->fail_dst);
+        snprintf(resp, sizeof resp,
+                 "{\"ok\":false,\"error\":\"base_mismatch\",\"rc\":%d,"
+                 "\"step_id\":\"%s\",\"dst\":\"%s\",\"verified_files\":%lu}",
+                 pi->err_code, esid, edst, (unsigned long)pi->verified_count);
+        return send_json(req, "409 Conflict", resp);
+    }
+    if (pi->err_code != 0) {
+        char emsg[96];
+        api_json_escape(emsg, sizeof emsg, pi->err_msg[0] ? pi->err_msg : "ota package failed");
+        snprintf(resp, sizeof resp,
+                 "{\"ok\":false,\"error\":\"%s\",\"rc\":%d,\"verified_files\":%lu}",
+                 emsg, pi->err_code, (unsigned long)pi->verified_count);
+        return send_json(req, "400 Bad Request", resp);
+    }
+    int code = 400;
+    const char *msg = img_mgmt_err_str(fallback_rc, &code);
+    snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", msg);
+    return send_json(req, http_status_str(code), resp);
+}
+
 static esp_err_t ota_http_post(httpd_req_t *req) {
     if (req->content_len <= 0) {
         return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"empty body\"}");
     }
+    char qv[16] = "";
+    bool allow_unsigned = query_param(req->uri, "allow_unsigned", qv, sizeof qv) &&
+                          (strcmp(qv, "1") == 0 || strcmp(qv, "true") == 0);
+    img_mgmt_stream_set_allow_unsigned(allow_unsigned);
+
     uint32_t total = (uint32_t)req->content_len;
     int brc = img_mgmt_stream_begin(total, NULL);
     if (brc != 0) {
+        img_mgmt_stream_set_allow_unsigned(false);
         int code = 400;
         const char *msg = img_mgmt_err_str(brc, &code);
         char resp[128];
@@ -754,34 +788,32 @@ static esp_err_t ota_http_post(httpd_req_t *req) {
     }
 
     if (recv_err || feed_err != 0) {
+        ota_pkg_last_info_t pi;
+        ota_pkg_esp_last_info(&pi);
         img_mgmt_stream_abort();
         if (recv_err) {
             return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"connection interrupted\"}");
         }
-        int code = 400;
-        const char *msg = img_mgmt_err_str(feed_err, &code);
-        char resp[128];
-        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", msg);
-        return send_json(req, http_status_str(code), resp);
+        return ota_http_pkg_err(req, &pi, feed_err);
     }
 
     uint8_t hash[32];
     memset(hash, 0, sizeof hash);
     int frc = img_mgmt_stream_finish(hash);
+    ota_pkg_last_info_t pi;
+    ota_pkg_esp_last_info(&pi);
     if (frc != 0) {
-        int code = 400;
-        const char *msg = img_mgmt_err_str(frc, &code);
-        char resp[128];
-        snprintf(resp, sizeof resp, "{\"ok\":false,\"error\":\"%s\"}", msg);
-        return send_json(req, http_status_str(code), resp);
+        return ota_http_pkg_err(req, &pi, frc);
     }
 
-    char qv[16] = "";
+    bool is_pkg = (pi.pkg_id[0] != '\0');
+    bool has_fw = is_pkg ? pi.has_fw_flash : true;
     bool do_arm = !(query_param(req->uri, "arm", qv, sizeof qv) && strcmp(qv, "0") == 0);
     bool do_reboot = query_param(req->uri, "reboot", qv, sizeof qv) &&
                      (strcmp(qv, "1") == 0 || strcmp(qv, "true") == 0);
     bool armed = false;
-    if (do_arm) {
+    bool rebooting = false;
+    if (has_fw && do_arm) {
         int arc = img_mgmt_arm_inactive();
         if (arc != 0) {
             int code = 500;
@@ -792,16 +824,21 @@ static esp_err_t ota_http_post(httpd_req_t *req) {
         }
         armed = true;
     }
+    if (has_fw && do_reboot) {
+        rebooting = true;
+    }
 
     char hhex[65];
-    for (int i = 0; i < 32; i++) snprintf(hhex + i * 2, 3, "%02x", hash[i]);
-    char resp[192];
+    ota_hex_encode(hash, 32, hhex);
+    char resp[288];
     snprintf(resp, sizeof resp,
-             "{\"ok\":true,\"bytes\":%u,\"armed\":%s,\"rebooting\":%s,\"hash\":\"%s\"}",
-             (unsigned)total, armed ? "true" : "false",
-             do_reboot ? "true" : "false", hhex);
+             "{\"ok\":true,\"bytes\":%u,\"pkg_id\":\"%s\",\"verified_files\":%lu,"
+             "\"host_fw\":%s,\"armed\":%s,\"rebooting\":%s,\"hash\":\"%s\"}",
+             (unsigned)total, pi.pkg_id, (unsigned long)pi.verified_count,
+             has_fw ? "true" : "false", armed ? "true" : "false",
+             rebooting ? "true" : "false", hhex);
     esp_err_t er = send_json(req, "200 OK", resp);
-    if (do_reboot) {
+    if (rebooting) {
         const esp_timer_create_args_t args = { .callback = reboot_timer, .name = "ota_reboot" };
         esp_timer_handle_t t = NULL;
         if (esp_timer_create(&args, &t) == ESP_OK) {
@@ -3298,6 +3335,34 @@ static int dispatch_op(const char *frame, char *dst, size_t cap,
     else if (!strcmp(op, "fs.rename")) rc = op_fs_rename(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "smp.call")) rc = op_smp_call(frame, result, rcap, &err, &code);
     else if (!strcmp(op, "ota.status")) { img_mgmt_status_json(result, rcap); rc = 0; }
+    else if (!strcmp(op, "ota.confirm")) {
+        if (ota_pkg_esp_tbyb_active()) {
+            int prc = ota_pkg_esp_confirm("pipe");
+            if (prc != 0) {
+                code = "confirm_failed";
+                err = (prc == OTA_TBYB_ERR_GATES_PENDING)
+                    ? "required TBYB gates have not passed yet"
+                    : "package TBYB confirmation rejected";
+                rc = -1;
+            } else {
+                snprintf(result, rcap, "{\"confirmed\":true,\"pkg_post_confirm\":true}");
+                rc = 0;
+            }
+        } else if (img_mgmt_confirm() != 0) {
+            code = "confirm_failed";
+            err = "image confirmation failed";
+            rc = -1;
+        } else {
+            snprintf(result, rcap, "{\"confirmed\":true}");
+            rc = 0;
+        }
+    }
+    else if (!strcmp(op, "ota.abort")) {
+        (void)ota_pkg_esp_abort("aborted");
+        img_mgmt_stream_abort();
+        snprintf(result, rcap, "{\"aborted\":true}");
+        rc = 0;
+    }
     else if ((rc = pex_bus_dispatch(op, frame, result, rcap, &err)) == PEX_BUS_NO_OP) {
         err = "not supported on this image";
         rc = -1;

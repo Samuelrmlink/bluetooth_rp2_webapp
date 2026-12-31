@@ -14,6 +14,7 @@
 #include "esp_event.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -25,6 +26,7 @@
 #include "mdns_adv.h"
 #include "net/eth_w5500.h"
 #include "net/wg.h"
+#include "ota_pkg_esp.h"
 #include "peer_fwd.h"
 #include "pex_host.h"
 #include "role_hw.h"
@@ -84,6 +86,7 @@ static void poll_task(void *arg) {
             eth_poll();
         }
         http_api_poll();
+        ota_pkg_esp_poll((uint32_t)(esp_timer_get_time() / 1000LL));
         bool ser_act = serial_cli_poll();
         TickType_t d = pdMS_TO_TICKS(ser_act ? 2 : 15);
         if (d < 1) d = 1;
@@ -114,6 +117,7 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     if (fs_mount() != 0) ESP_LOGW(TAG, "littlefs did not mount");
+    ota_pkg_esp_boot_recover();
     cfg_load();
     bool eth_up = eth_init();
     if (eth_up) {
@@ -134,6 +138,7 @@ void app_main(void) {
     wifi_start_from_cfg();
     http_api_start();
     mdns_adv_start();
+    ota_pkg_esp_init();
     /* 1.0.11 had 6524 bytes free and a 6144-byte hole, so an 8192 stack
      * cannot be created. 4096 fits that hole and the TCB. WireGuard is
      * initialized lazily on poll_task once app_main() returns and frees its

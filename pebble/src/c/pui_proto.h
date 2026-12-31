@@ -60,39 +60,55 @@
 #define PUI_W_SUB2_CAP          16
 #define PUI_MODAL_BODY_CAP      88
 #define PUI_TOAST_CAP           48
+#define PUI_PATH_EXTRA          8
+#define PUI_MAX_HOME_WIDGETS    8
+#define PUI_MAX_NAV_DEPTH       6
+#define PUI_MODAL_MAX_PRESETS   12
+#define PUI_GRAPH_MAX_BANDS     4
+#define PUI_ROW_ID_CAP          12
+#define PUI_ROW_TITLE_CAP       24
+#define PUI_ROW_SUB_CAP         26
+#define PUI_ROW_BADGE_CAP       10
 #else
 #define PUI_MAX_MENU_ROWS       10
 #define PUI_MAX_CANVAS_ELEMS    7
 #define PUI_MAX_CATALOG_WIDGETS 8
-#define PUI_GRAPH_MAX_PTS       32
-#define PUI_GRAPH_MAX_YLINES    4
-#define PUI_EL_ID_CAP           12
-#define PUI_EL_T_CAP            28
-#define PUI_EL_V_CAP            16
-#define PUI_EL_S_CAP            20
-#define PUI_EL_TO_CAP           20
+#define PUI_GRAPH_MAX_PTS       20
+#define PUI_GRAPH_MAX_YLINES    2
+#define PUI_GRAPH_MAX_BANDS     2
+#define PUI_EL_ID_CAP           10
+#define PUI_EL_T_CAP            22
+#define PUI_EL_V_CAP            14
+#define PUI_EL_S_CAP            14
+#define PUI_EL_TO_CAP           28
 #define PUI_BIND_CAP            20
-#define PUI_W_PATH_CAP          20
-#define PUI_W_TITLE_CAP         20
-#define PUI_W_VAL_CAP           16
-#define PUI_W_SUB_CAP           22
-#define PUI_W_SUB2_CAP          12
-#define PUI_MODAL_BODY_CAP      56
+#define PUI_W_PATH_CAP          28
+#define PUI_W_TITLE_CAP         18
+#define PUI_W_VAL_CAP           14
+#define PUI_W_SUB_CAP           20
+#define PUI_W_SUB2_CAP          10
+#define PUI_MODAL_BODY_CAP      48
 #define PUI_TOAST_CAP           32
+#define PUI_PATH_EXTRA          0
+#define PUI_MAX_HOME_WIDGETS    5
+#define PUI_MAX_NAV_DEPTH       5
+#define PUI_MODAL_MAX_PRESETS   12
+#define PUI_ROW_ID_CAP          10
+#define PUI_ROW_TITLE_CAP       18
+#define PUI_ROW_SUB_CAP         18
+#define PUI_ROW_BADGE_CAP       8
 #endif
-#define PUI_MAX_HOME_WIDGETS    8
-#define PUI_MAX_NAV_DEPTH       6
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO) || defined(PUI_HOST_TEST)
 #define PUI_HOME_MINI_MAX       3
-#else
-#define PUI_HOME_MINI_MAX       2
-#endif
 #define PUI_MINI_PTS            16
+#else
+#define PUI_HOME_MINI_MAX       1
+#define PUI_MINI_PTS            12
+#endif
 #define PUI_MINI_SERIES         2
 
 #define PUI_GRAPH_MAX_SERIES    5
-#define PUI_GRAPH_MAX_BANDS     4
 
 #define PUI_ICON_W              24
 #define PUI_ICON_H              24
@@ -227,10 +243,10 @@ typedef struct {
 
 typedef struct {
   uint32_t icon_hash;   /* custom 24x24 1-bit icon hash, 0=none */
-  char     id[12];
-  char     title[24];
-  char     sub[26];
-  char     badge[10];
+  char     id[PUI_ROW_ID_CAP];
+  char     title[PUI_ROW_TITLE_CAP];
+  char     sub[PUI_ROW_SUB_CAP];
+  char     badge[PUI_ROW_BADGE_CAP];
   char     target[28];
   char     ltarget[PUI_EL_TO_CAP]; /* long-select open path or act */
   uint8_t  icon_id;     /* 1..24 built-in, 0=none */
@@ -306,7 +322,7 @@ typedef enum {
 
 typedef struct {
   uint8_t  kind;
-  char     path[PUI_W_PATH_CAP + 8];
+  char     path[PUI_W_PATH_CAP + PUI_PATH_EXTRA];
   uint32_t hash;
   union {
     pui_menu_t   menu;
@@ -394,7 +410,7 @@ typedef struct {
   int32_t step;
   int32_t cur_val;
   int32_t other_val; /* paired bound value (PUI_MODAL_GRAPH_ADJUST) */
-  int32_t presets[12];
+  int32_t presets[PUI_MODAL_MAX_PRESETS];
   uint8_t kind;
   uint8_t mode;    /* pui_adj_mode_t */
   uint8_t fmt;     /* pui_adj_fmt_t */
@@ -405,8 +421,8 @@ typedef struct {
   uint8_t dec;       /* 0..2 fixed-point decimals */
   bool    sep_y;     /* 0 = shared, 1 = separate per-channel Y-axes */
   char    id[PUI_W_TITLE_CAP];
-  char    path[PUI_W_PATH_CAP + 4];
-  char    gpath[PUI_W_PATH_CAP + 4];
+  char    path[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
+  char    gpath[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
   char    title[PUI_W_TITLE_CAP];
   char    body[PUI_MODAL_BODY_CAP];
   char    hint[PUI_BIND_CAP];
@@ -475,8 +491,8 @@ bool    pui_apply_graph_patch(const char *json, size_t len, pui_graph_t *g);
 typedef struct {
   uint8_t  depth;
   uint32_t open_rpc_id;
-  char     paths[PUI_MAX_NAV_DEPTH][PUI_W_PATH_CAP + 4];
-  char     want_path[PUI_W_PATH_CAP + 4];
+  char     paths[PUI_MAX_NAV_DEPTH][PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
+  char     want_path[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
 } pui_nav_t;
 
 void        pui_nav_reset(pui_nav_t *nav);

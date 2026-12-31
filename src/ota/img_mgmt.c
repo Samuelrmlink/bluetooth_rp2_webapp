@@ -20,6 +20,7 @@
 #include "ota/smp.h"
 #include "ota/delta.h"
 #include "ota/bundle.h"
+#include "ota/ota_pkg_pico.h"
 #include "ota/ota_slot.h"
 #include "ota/ota_stream.h"
 #include "ota/ota_pubkey.h"
@@ -85,12 +86,13 @@ static struct {
     uint8_t tlv_buf[96];
     size_t tlv_fill;
 
-    /* Inner payload tracking (standalone or bundle HOST_FW entry). */
+    /* Inner payload tracking (standalone, BTGB bundle, or BTGW-OTA v1 .ota.tar). */
     bool inner_decided;
     bool is_delta;
     bool is_bundle;
+    bool is_pkg;
     bool slot_started;
-    uint8_t inner_peek[4];
+    uint8_t inner_peek[264];
     size_t inner_peek_fill;
     uint32_t inner_len;
     uint32_t inner_off;
@@ -204,7 +206,17 @@ static int flush_page(void) {
     return rc;
 }
 
+static bool s_allow_unsigned_next;
+
+void img_mgmt_stream_set_allow_unsigned(bool allow) {
+    s_allow_unsigned_next = allow;
+}
+
 static void abort_upload(void) {
+    if (up.is_pkg) {
+        ota_pkg_pico_stream_abort();
+        up.is_pkg = false;
+    }
     if (up.bundle_fs_open) {
         fs_abort_write();
         up.bundle_fs_open = false;
@@ -672,32 +684,113 @@ static int bundle_on_entry_end(void *ctx, uint8_t idx, const btgb_entry_t *e) {
     return BTGB_OK;
 }
 
+static int pkg_fw_begin_cb(void *ctx, uint32_t payload_size, ota_step_enc_t enc,
+                           const uint8_t *base_sha256, const uint8_t *target_sha256,
+                           uint32_t target_size) {
+    (void)ctx; (void)enc; (void)base_sha256; (void)target_sha256; (void)target_size;
+    up.bundle_has_host_fw = true;
+    up.bundle_host_done = false;
+    host_fw_reset(payload_size);
+    return 0;
+}
+
+static int pkg_fw_write_cb(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx;
+    return feed_host_fw(data, len) == 0 ? 0 : -1;
+}
+
+static int pkg_fw_finish_cb(void *ctx, uint8_t out_hash[32]) {
+    (void)ctx;
+    int rc = verify_host_fw(up.bundle_host_digest, up.bundle_host_canon, &up.bundle_host_img_len);
+    if (rc != 0) return -1;
+    up.bundle_host_done = true;
+    if (out_hash) memcpy(out_hash, up.bundle_host_canon, 32);
+    return 0;
+}
+
+static void pkg_fw_abort_cb(void *ctx) {
+    (void)ctx;
+    if (up.slot_started) {
+        ota_slot_erase_sector(up.target, 0);
+        up.slot_started = false;
+    }
+    up.bundle_has_host_fw = false;
+    up.bundle_host_done = false;
+}
+
+static int pkg_running_fw_sha256_cb(void *ctx, uint8_t out_sha256[32]) {
+    (void)ctx;
+    if (up.base_slot < 0 || up.base_slot > 1) return -1;
+    load_hashes();
+    if (!slot_hash_ok[up.base_slot] || !is_nonzero32(slot_rec[up.base_slot].canon)) return -1;
+    memcpy(out_sha256, slot_rec[up.base_slot].canon, 32);
+    return 0;
+}
+
 static int feed_inner(const uint8_t *p, size_t n) {
     if (!n) return 0;
     if (!up.inner_decided) {
-        size_t need = 4 - up.inner_peek_fill;
-        size_t take = n < need ? n : need;
-        memcpy(up.inner_peek + up.inner_peek_fill, p, take);
-        up.inner_peek_fill += take;
-        p += take;
-        n -= take;
-        if (up.inner_peek_fill < 4) return 0;
-
-        up.inner_decided = true;
-        if (btgb_is_magic(up.inner_peek)) {
-            up.is_bundle = true;
-            btgb_init(&up.bdec, bundle_on_manifest, bundle_on_entry_start,
-                      bundle_on_entry_data, bundle_on_entry_end, NULL);
-            int rc = btgb_feed(&up.bdec, up.inner_peek, 4);
-            if (rc != BTGB_OK) return map_bundle_err(rc);
-        } else {
-            up.is_bundle = false;
-            host_fw_reset(up.inner_len);
-            int rc = feed_host_fw(up.inner_peek, 4);
-            if (rc != 0) return rc;
+        size_t target_peek = 4u;
+        if (up.inner_peek_fill >= 4u) {
+            if (!btgb_is_magic(up.inner_peek) && !btgd_is_magic(up.inner_peek) && up.inner_len >= 512u) {
+                target_peek = sizeof up.inner_peek;
+            }
+        }
+        while (n && !up.inner_decided) {
+            size_t need = target_peek - up.inner_peek_fill;
+            size_t take = n < need ? n : need;
+            memcpy(up.inner_peek + up.inner_peek_fill, p, take);
+            up.inner_peek_fill += take;
+            p += take;
+            n -= take;
+            if (up.inner_peek_fill == 4u && target_peek == 4u) {
+                if (btgb_is_magic(up.inner_peek)) {
+                    up.inner_decided = true;
+                    up.is_bundle = true;
+                    btgb_init(&up.bdec, bundle_on_manifest, bundle_on_entry_start,
+                              bundle_on_entry_data, bundle_on_entry_end, NULL);
+                    int rc = btgb_feed(&up.bdec, up.inner_peek, 4);
+                    if (rc != BTGB_OK) return map_bundle_err(rc);
+                } else if (btgd_is_magic(up.inner_peek) || up.inner_len < 512u) {
+                    up.inner_decided = true;
+                    up.is_bundle = false;
+                    host_fw_reset(up.inner_len);
+                    int rc = feed_host_fw(up.inner_peek, 4);
+                    if (rc != 0) return rc;
+                } else {
+                    target_peek = sizeof up.inner_peek;
+                }
+            } else if (up.inner_peek_fill >= sizeof up.inner_peek) {
+                up.inner_decided = true;
+                if (ota_pkg_detect_ustar(up.inner_peek, up.inner_peek_fill)) {
+                    up.is_pkg = true;
+                    ota_pkg_fw_hooks_t fwh = {
+                        .fw_begin          = pkg_fw_begin_cb,
+                        .fw_write          = pkg_fw_write_cb,
+                        .fw_finish         = pkg_fw_finish_cb,
+                        .fw_abort          = pkg_fw_abort_cb,
+                        .running_fw_sha256 = pkg_running_fw_sha256_cb,
+                        .ctx               = NULL,
+                    };
+                    int prc = ota_pkg_pico_stream_begin(&fwh, s_allow_unsigned_next, true, true);
+                    s_allow_unsigned_next = false;
+                    if (prc != OTA_PKG_OK) return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+                    prc = ota_pkg_pico_stream_feed(up.inner_peek, up.inner_peek_fill);
+                    if (prc != OTA_PKG_OK) return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+                } else {
+                    up.is_bundle = false;
+                    host_fw_reset(up.inner_len);
+                    int rc = feed_host_fw(up.inner_peek, up.inner_peek_fill);
+                    if (rc != 0) return rc;
+                }
+            }
         }
     }
     if (!n) return 0;
+    if (up.is_pkg) {
+        int prc = ota_pkg_pico_stream_feed(p, n);
+        return prc == OTA_PKG_OK ? 0 : SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+    }
     if (up.is_bundle) {
         int rc = btgb_feed(&up.bdec, p, n);
         return rc == BTGB_OK ? 0 : map_bundle_err(rc);
@@ -847,6 +940,57 @@ int img_mgmt_stream_finish(uint8_t out_hash[32], bool *out_has_host_fw, uint8_t 
         }
     }
 
+    if (up.is_pkg) {
+        ota_pkg_result_t res;
+        memset(&res, 0, sizeof res);
+        int prc = ota_pkg_pico_stream_finish(&res);
+        up.is_pkg = false;
+        if (prc != OTA_PKG_OK) {
+            if (up.slot_started) ota_slot_erase_sector(up.target, 0);
+            abort_upload();
+            return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+        }
+        uint8_t file_h[32];
+        memset(file_h, 0, sizeof file_h);
+        if (up.env_wrapped) memcpy(file_h, env_tlv_sha, 32);
+        else memcpy(file_h, res.manifest_sha256, 32);
+
+        if (res.has_fw_flash) {
+            if (!up.bundle_host_done) {
+                ota_slot_erase_sector(up.target, 0);
+                abort_upload();
+                return SMP_GERR(IMG_ERR_INVALID_IMAGE_HEADER);
+            }
+            const uint8_t *sec0 = ota_slot_work_buf();
+            for (uint32_t o = 0; o < IMG_SECTOR0; o += 256) {
+                if (ota_slot_program_page(up.target, o, sec0 + o) != 0) {
+                    ota_slot_erase_sector(up.target, 0);
+                    abort_upload();
+                    return SMP_GERR(IMG_ERR_FLASH_WRITE_FAILED);
+                }
+            }
+            slot_rec_t r;
+            memset(&r, 0, sizeof r);
+            sha256_final(&up.body_ctx, r.body);
+            memcpy(r.img, up.bundle_host_digest, 32);
+            memcpy(r.canon, up.bundle_host_canon, 32);
+            r.img_len = up.bundle_host_img_len;
+            if (up.env_wrapped) memcpy(r.file, env_tlv_sha, 32);
+            else memcpy(r.file, r.canon, 32);
+            memcpy(file_h, r.file, 32);
+            save_rec(up.target, &r);
+        }
+        printf("ota: pkg %s committed (host_fw=%s, verified=%lu in %lu ms)\n",
+               res.pkg_id, res.has_fw_flash ? "yes" : "no",
+               (unsigned long)res.verified_count,
+               (unsigned long)(to_ms_since_boot(get_absolute_time()) - up.started_ms));
+        if (out_hash) memcpy(out_hash, file_h, 32);
+        if (out_has_host_fw) *out_has_host_fw = res.has_fw_flash;
+        if (out_staged_files) *out_staged_files = (uint8_t)(res.has_post_confirm ? 1u : 0u);
+        up.active = false;
+        return 0;
+    }
+
     if (up.is_bundle) {
         int brc = btgb_finish(&up.bdec);
         if (brc != BTGB_OK) {
@@ -967,6 +1111,10 @@ void img_mgmt_disarm(void) {
 int img_mgmt_confirm_running(void) {
     int me = ota_slot_active();
     if (me < 0) return MGMT_ERR_ENOTSUP;
+    if (ota_pkg_pico_tbyb_active()) {
+        int prc = ota_pkg_pico_confirm("mcumgr_udp");
+        if (prc == 0) return 0;
+    }
     if (ota_buy_pending() && ota_buy() != 0) {
         return SMP_GERR(IMG_ERR_IMAGE_CONFIRMATION_DENIED);
     }

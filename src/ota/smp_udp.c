@@ -15,6 +15,7 @@
 #include "ota/smp.h"
 #include "ota/ota_slot.h"
 #if CONFIG_OTA
+#include "ota/ota_pkg_pico.h"
 #include "ota/ota_seq.h"
 #endif
 
@@ -74,6 +75,9 @@ static void send_rsp(const ip_addr_t *addr, uint16_t port, size_t n) {
 
 void ota_init(void) {
     ota_slot_init();
+#if CONFIG_OTA
+    ota_pkg_pico_init();
+#endif
     pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
     if (!pcb) { printf("smp: no pcb\n"); return; }
     err_t err = udp_bind(pcb, IP_ANY_TYPE, SMP_PORT);
@@ -134,6 +138,7 @@ void ota_tick(void) {
         printf("ota: TBYB image still unconfirmed after %d s -- auto-reverting to previous slot\n",
                (int)CONFIG_OTA_TBYB_REVERT_S);
 #if CONFIG_OTA
+        (void)ota_pkg_pico_abort("tbyb_timeout");
         ota_seq_discard_pending();
 #endif
         ota_reboot(false);
@@ -155,4 +160,7 @@ void ota_tick(void) {
     }
     smp_os_tick(now);
     smp_fs_tick(now);
+#if CONFIG_OTA
+    ota_pkg_pico_poll(now);
+#endif
 }

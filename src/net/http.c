@@ -34,6 +34,7 @@
 #include "pex_rt.h"
 #endif
 #if CONFIG_OTA
+#include "ota/ota_pkg_pico.h"
 #include "ota/ota_stream.h"
 #include "ota/ota_seq.h"
 #include "ota/ota_slot.h"
@@ -3026,14 +3027,17 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
                 conn_drop(tpcb);
                 return http_reply(tpcb, 409, "application/json", "{\"ok\":false,\"error\":\"ota sequence busy\"}");
             }
+            char qv[8] = "";
+            bool allow_u = (psram_qparam(path, "allow_unsigned", qv, sizeof qv) && strcmp(qv, "1") == 0);
+            img_mgmt_stream_set_allow_unsigned(allow_u);
             int orc = img_mgmt_stream_begin((uint32_t)c->content_len, NULL);
             if (orc != 0) {
+                img_mgmt_stream_set_allow_unsigned(false);
                 pbuf_free(p);
                 conn_drop(tpcb);
                 snprintf(json_buf, sizeof json_buf, "{\"ok\":false,\"error\":\"ota begin failed\",\"rc\":%d}", orc);
                 return http_reply(tpcb, 400, "application/json", json_buf);
             }
-            char qv[8] = "";
             c->ota_arm = !(psram_qparam(path, "arm", qv, sizeof qv) && strcmp(qv, "0") == 0);
             c->ota_reboot = (psram_qparam(path, "reboot", qv, sizeof qv) && strcmp(qv, "1") == 0);
             c->taking_ota = true;
@@ -3288,10 +3292,23 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             size_t total = c->body_got;
             c->taking_ota = false;
             if (oerr != 0) {
+                ota_pkg_last_info_t pi;
+                ota_pkg_pico_last_info(&pi);
                 img_mgmt_stream_abort();
                 conn_drop(tpcb);
+                if (pi.err_code == OTA_PKG_ERR_BASE_FILE) {
+                    snprintf(json_buf, sizeof json_buf,
+                             "{\"ok\":false,\"error\":\"base_mismatch\",\"rc\":%d,"
+                             "\"step_id\":\"%s\",\"dst\":\"%s\",\"verified_files\":%lu}",
+                             pi.err_code, pi.fail_step_id, pi.fail_dst,
+                             (unsigned long)pi.verified_count);
+                    return http_reply(tpcb, 409, "application/json", json_buf);
+                }
                 snprintf(json_buf, sizeof json_buf,
-                         "{\"ok\":false,\"error\":\"ota stream failed\",\"rc\":%d}", oerr);
+                         "{\"ok\":false,\"error\":\"%s\",\"rc\":%d,\"verified_files\":%lu}",
+                         pi.err_msg[0] ? pi.err_msg : "ota stream failed",
+                         pi.err_code ? pi.err_code : oerr,
+                         (unsigned long)pi.verified_count);
                 return http_reply(tpcb, 400, "application/json", json_buf);
             }
             uint8_t h[32];
@@ -3299,15 +3316,27 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             bool has_host = false;
             uint8_t staged = 0;
             int frc = img_mgmt_stream_finish(h, &has_host, &staged);
+            ota_pkg_last_info_t pi;
+            ota_pkg_pico_last_info(&pi);
             conn_drop(tpcb);
             if (frc != 0) {
+                if (pi.err_code == OTA_PKG_ERR_BASE_FILE) {
+                    snprintf(json_buf, sizeof json_buf,
+                             "{\"ok\":false,\"error\":\"base_mismatch\",\"rc\":%d,"
+                             "\"step_id\":\"%s\",\"dst\":\"%s\",\"verified_files\":%lu}",
+                             pi.err_code, pi.fail_step_id, pi.fail_dst,
+                             (unsigned long)pi.verified_count);
+                    return http_reply(tpcb, 409, "application/json", json_buf);
+                }
                 snprintf(json_buf, sizeof json_buf,
-                         "{\"ok\":false,\"error\":\"ota verification failed\",\"rc\":%d}", frc);
+                         "{\"ok\":false,\"error\":\"%s\",\"rc\":%d}",
+                         pi.err_msg[0] ? pi.err_msg : "ota verification failed",
+                         pi.err_code ? pi.err_code : frc);
                 return http_reply(tpcb, 400, "application/json", json_buf);
             }
             bool armed = false, rebooting = false;
             if (has_host && do_arm && img_mgmt_arm_inactive() == 0) armed = true;
-            if (!has_host && staged > 0 && !ota_buy_pending()) {
+            if (!has_host && staged > 0 && !ota_buy_pending() && !ota_pkg_pico_tbyb_active()) {
                 ota_seq_on_confirmed();
             }
             if (do_reboot && has_host) {
@@ -3317,9 +3346,11 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
             char hhex[65];
             for (int i = 0; i < 32; i++) snprintf(hhex + i * 2, 3, "%02x", h[i]);
             snprintf(json_buf, sizeof json_buf,
-                     "{\"ok\":true,\"bytes\":%u,\"host_fw\":%s,\"staged_files\":%u,"
+                     "{\"ok\":true,\"bytes\":%u,\"pkg_id\":\"%s\",\"verified_files\":%lu,"
+                     "\"host_fw\":%s,\"staged_files\":%u,"
                      "\"armed\":%s,\"rebooting\":%s,\"coproc_pending\":%s,\"hash\":\"%s\"}",
-                     (unsigned)total, has_host ? "true" : "false", (unsigned)staged,
+                     (unsigned)total, pi.pkg_id, (unsigned long)pi.verified_count,
+                     has_host ? "true" : "false", (unsigned)staged,
                      armed ? "true" : "false", rebooting ? "true" : "false",
                      ota_seq_coproc_pending() ? "true" : "false", hhex);
             return http_reply(tpcb, 200, "application/json", json_buf);

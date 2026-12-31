@@ -27,7 +27,9 @@
     "messageKeys": [
       "PUI_MSG",
       "PUI_STATE",
-      "PUI_CFG_HOST"
+      "PUI_CFG_HOST",
+      "PUI_CTL",
+      "PUI_CFG_MODE"
     ],
     "resources": {
       "media": []

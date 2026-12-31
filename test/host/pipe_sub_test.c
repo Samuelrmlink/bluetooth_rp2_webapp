@@ -275,6 +275,71 @@ static void test_cross_module_emit_attribution_and_10_mod_capacity(void) {
           "usb_meter is NOT evicted when 10 PEX rules are active on one pipe");
 }
 
+static void test_burst_window_multi_widget_home_deck(void) {
+    pipe_catalog_reset();
+    int pui = pipe_catalog_register_mod("pebble_ui");
+    int ev_patch = pipe_catalog_declare_event(pui, "pui.patch", PIPE_RATE_HIGH);
+    int ev_tree  = pipe_catalog_declare_event(pui, "pui.tree",  PIPE_RATE_STATE);
+    CHECK(pui >= 0 && ev_patch == 0 && ev_tree == 1, "pebble_ui events declared");
+
+    pipe_sub_t sub;
+    pipe_sub_reset(&sub);
+
+    /* Watch/mobile profile: core: [], pebble_ui specific topics, 1000 ms interval, burst: 4 */
+    CHECK(pipe_sub_apply_json(&sub,
+        "{\"mode\":\"replace\",\"core\":[],"
+        "\"pex\":{\"pebble_ui\":[\"pui.patch\",\"pui.tree\"]},"
+        "\"min_interval_ms\":1000,\"burst\":4}", false),
+        "apply watch sys.sub with burst=4");
+    CHECK(sub.core_mask == 0u, "watch profile blocks all core domains");
+    CHECK(sub.min_interval_ms == 1000u && sub.burst_max == 4u, "min_interval_ms=1000 & burst=4");
+
+    /* 4 Home Deck widgets emitted in the exact same millisecond tick MUST ALL pass! */
+    for (int w = 0; w < 4; w++) {
+        CHECK(pipe_sub_allows_pex(&sub, pui, ev_patch, PIPE_RATE_HIGH, 5000u),
+              "Home Deck widget 1..4 passes in same tick without starvation");
+    }
+    /* 5th throttled patch in same ms or anywhere inside 1000 ms window is strictly blocked */
+    CHECK(!pipe_sub_allows_pex(&sub, pui, ev_patch, PIPE_RATE_HIGH, 5000u),
+          "5th patch in same tick blocked by burst cap");
+    CHECK(!pipe_sub_allows_pex(&sub, pui, ev_patch, PIPE_RATE_HIGH, 5500u),
+          "mid-window throttled patch blocked");
+    CHECK(!pipe_sub_allows_pex(&sub, pui, ev_patch, PIPE_RATE_HIGH, 5999u),
+          "end-of-window throttled patch blocked");
+
+    /* STATE events bypass burst cap and never consume burst budget */
+    CHECK(pipe_sub_allows_pex(&sub, pui, ev_tree, PIPE_RATE_STATE, 5500u),
+          "pui.tree state event bypasses saturated burst window");
+
+    /* Next window (t=6000 ms) resets burst allowance cleanly for all 4 widgets */
+    for (int w = 0; w < 4; w++) {
+        CHECK(pipe_sub_allows_pex(&sub, pui, ev_patch, PIPE_RATE_HIGH, 6000u),
+              "next window delivers all 4 Home Deck widgets cleanly");
+    }
+    CHECK(!pipe_sub_allows_pex(&sub, pui, ev_patch, PIPE_RATE_HIGH, 6001u),
+          "next window enforces burst=4 cap strictly");
+
+    /* Format JSON reports burst */
+    char fmt[512];
+    size_t flen = pipe_sub_format_json(&sub, fmt, sizeof fmt);
+    CHECK(flen > 20 && strstr(fmt, "\"burst\":4") != NULL && strstr(fmt, "\"core\":[]") != NULL,
+          "pipe_sub_format_json includes burst:4 and core:[]");
+
+    /* Compact "b" key & clamping to 1..8 */
+    pipe_sub_t sub2;
+    pipe_sub_reset(&sub2);
+    CHECK(pipe_sub_apply_json(&sub2, "{\"pm\":[[0,255]],\"ms\":500,\"b\":99}", false),
+          "compact b=99 parses");
+    CHECK(sub2.burst_max == 8u, "burst clamped to max 8");
+    CHECK(pipe_sub_apply_json(&sub2, "{\"b\":0}", false), "compact b=0 parses");
+    CHECK(sub2.burst_max == 1u, "burst clamped to min 1");
+
+    /* pipe_sub_equal distinguishes different burst values */
+    pipe_sub_t sub3 = sub;
+    sub3.burst_max = 2u;
+    CHECK(!pipe_sub_equal(&sub, &sub3), "pipe_sub_equal compares burst_max");
+}
+
 int main(void) {
     test_topic_mask_14bit();
     test_catalog_and_services_json();
@@ -283,6 +348,7 @@ int main(void) {
     test_min_interval_throttling_and_state_exemption();
     test_pipe_ref_and_json_helpers();
     test_cross_module_emit_attribution_and_10_mod_capacity();
+    test_burst_window_multi_widget_home_deck();
 
     printf("pipe_sub_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

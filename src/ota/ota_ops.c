@@ -17,6 +17,7 @@
 #if CONFIG_OTA
 #include "ota/ota_stream.h"
 #include "ota/ota_seq.h"
+#include "ota/ota_pkg_pico.h"
 #endif
 #include "ota/smp.h"
 
@@ -127,6 +128,8 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
 #if CONFIG_OTA
     char seq_j[320];
     ota_seq_status_json(seq_j, sizeof seq_j);
+    char pkg_j[320];
+    ota_pkg_pico_status_json(pkg_j, sizeof pkg_j);
 #endif
     snprintf(buf, api_scratch_size(),
              "{\"slot\":%d,\"active\":\"%c\",\"version\":\"%s\",\"other_version\":\"%s\","
@@ -137,7 +140,7 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
              "\"other_image_check\":%d,\"other_matches_signed\":%s,"
              "\"other_file_sha256\":\"%s\",\"smp_port\":1337"
 #if CONFIG_OTA
-             ",\"seq\":%s"
+             ",\"seq\":%s,\"pkg\":%s"
 #endif
 #if CONFIG_RADIO_ESP_C6
              ",\"c6_ok\":%s"
@@ -153,7 +156,7 @@ static void op_ota_status(const char *params, api_reply_fn reply, void *ctx, lon
              (unsigned long)off, (unsigned long)len, chk,
              chk == 0 ? "true" : "false", other_sha
 #if CONFIG_OTA
-             , seq_j
+             , seq_j, pkg_j
 #endif
 #if CONFIG_RADIO_ESP_C6
              , esp_c6_spi_is_healthy() ? "true" : "false"
@@ -197,6 +200,20 @@ static void op_ota_confirm(const char *params, api_reply_fn reply, void *ctx, lo
         return;
     }
 #endif
+    if (ota_pkg_pico_tbyb_active()) {
+        int prc = ota_pkg_pico_confirm("pipe");
+        if (prc != 0) {
+            api_reply_err(reply, ctx, id, "confirm_failed",
+                          prc == -5 ? "required TBYB gates have not passed yet"
+                                    : "package TBYB confirmation rejected");
+            return;
+        }
+        char out[128];
+        snprintf(out, sizeof out, "{\"confirmed\":true,\"pkg_post_confirm\":true,\"coproc_pending\":%s}",
+                 ota_seq_coproc_pending() ? "true" : "false");
+        api_reply_ok(reply, ctx, id, out);
+        return;
+    }
     int rc = img_mgmt_confirm_running();
     if (rc != 0) {
         api_reply_err(reply, ctx, id, "confirm_failed", "image confirmation failed");
@@ -213,6 +230,9 @@ static void op_ota_rollback(const char *params, api_reply_fn reply, void *ctx, l
     if (params) (void)api_json_bool(params, "reboot", &reboot);
     ota_seq_abort();
     ota_seq_discard_pending();
+    if (ota_pkg_pico_tbyb_active()) {
+        (void)ota_pkg_pico_abort("rollback");
+    }
     if (ota_buy_pending()) {
         img_mgmt_disarm();
         if (reboot) smp_os_schedule_reboot(250u);
@@ -252,6 +272,7 @@ static void op_ota_arm(const char *params, api_reply_fn reply, void *ctx, long i
 
 static void op_ota_abort(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
+    (void)ota_pkg_pico_abort("aborted");
     ota_seq_abort();
     img_mgmt_stream_abort();
     api_reply_ok(reply, ctx, id, "{\"aborted\":true}");
@@ -271,6 +292,6 @@ static const op_def_t ota_ops[] = {
     { NULL, NULL }
 };
 
-static const char *const ota_topics[] = { "ota.progress", NULL };
+static const char *const ota_topics[] = { "ota.progress", "ota.state", "ota.done", NULL };
 
 const op_module_t op_module_ota = { .ns = "ota", .ops = ota_ops, .topics = ota_topics, .init = NULL };

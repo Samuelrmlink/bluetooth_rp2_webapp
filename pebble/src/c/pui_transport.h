@@ -3,15 +3,17 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef PUI_HOST_TEST
 #include "sdk_compat/wristla_compat.h"
+#endif
 #include "pui_cache.h"
 
-#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO) || defined(PUI_HOST_TEST)
 #define PUI_SCAN_MAX_BOARDS 8
 #define PUI_TX_MSG_MAX      256
 #else
 #define PUI_SCAN_MAX_BOARDS 4
-#define PUI_TX_MSG_MAX      200
+#define PUI_TX_MSG_MAX      184
 #endif
 
 typedef enum {
@@ -53,6 +55,7 @@ bool             pui_transport_ble_available(void);
 
 uint32_t pui_transport_next_id(void);
 bool     pui_transport_send(const char *json, size_t len);
+bool     pui_transport_send_ctl(const char *cmd);
 
 /* Mode / BLE Controls */
 void pui_transport_set_pref(pui_xport_pref_t pref);

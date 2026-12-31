@@ -411,6 +411,7 @@ A constrained master (e.g., Pebble watch over BLE NUS, UART microcontroller, or 
    ```
    *(61 bytes!)*
 3. **Sleep & poll cheaply**: On wakeup, call `{"id":3,"op":"sys.ping"}` and compare `result.rev` against cached `rev`. Re-run `sys.services` only if `rev` changed.
+4. **Multi-widget burst windows (`burst` / `b`, `1..8`)**: When throttling with `min_interval_ms` / `ms`, specify `"burst": 4` (or `"b": 4`) so multi-widget bursts emitted in the same millisecond tick (e.g., Pebble Home Deck updates) pass without starving widgets 2..4 while still capping the per-window rate. See **[PUI_PKJS_VPN.md](PUI_PKJS_VPN.md)** for the watch/mobile Pipe v2 subscription profile (`core: []`, `pebble_ui` events, `burst: 4`) and hybrid HTTP/WS duty-cycling budget.
 
 ---
 
