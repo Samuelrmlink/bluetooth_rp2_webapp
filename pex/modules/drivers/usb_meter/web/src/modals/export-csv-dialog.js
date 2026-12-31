@@ -196,7 +196,9 @@ export class ExportCsvDialog {
 
     this._q('exp-go').addEventListener('click', () => this._runExport());
     this._q('exp-cancel').addEventListener('click', () => {
-      if (this._export) this._export.signal.cancelled = true;
+      if (!this._export) return;
+      this._export.signal.cancelled = true;
+      this._export.job?.request?.();
     });
   }
 
@@ -476,11 +478,11 @@ export class ExportCsvDialog {
     this._dlg?.close?.();
   }
 
-  _makeLogFetcher({ serial, sessionId, source = 'sd', channels, t0Ref }) {
+  _makeLogFetcher({ serial, sessionId, source = 'sd', channels, t0Ref, onPage = null }) {
     return async (a, b, sig) => {
       const all = [];
       let cursor = 0;
-      for (let page = 0; page < 64; page++) {
+      for (let page = 0; page < 20000; page++) {
         if (sig?.cancelled) throw new Error('cancelled');
         const res = await this.store._callLogQueryPage({
           serial: serial || '',
@@ -494,8 +496,18 @@ export class ExportCsvDialog {
         if (res?.__cancelled || res?.cancelled) throw new Error('cancelled');
         const batch = decodeSampleBatch(res, channels);
         if (batch.length) all.push(...batch);
-        if (!res || res.done || !res.cursor_next || Number(res.cursor_next) <= cursor) break;
-        cursor = Number(res.cursor_next);
+        const totalEst = Number(res?.total || 0);
+        const nextCur = Number(res?.cursor_next || 0);
+        const done = !res || !!res.done || !nextCur || nextCur <= cursor;
+        onPage?.({
+          page: page + 1,
+          points: all.length,
+          total: totalEst,
+          cursor: nextCur,
+          done,
+        });
+        if (done) break;
+        cursor = nextCur;
       }
       if (!all.length) return null;
       const baseT0 = t0Ref.value || all[0].tUs;
@@ -508,11 +520,11 @@ export class ExportCsvDialog {
     };
   }
 
-  _makePdFetcher({ serial, sessionId, source = 'sd' }) {
+  _makePdFetcher({ serial, sessionId, source = 'sd', onPage = null }) {
     return async (a, b, sig) => {
       const evs = [];
       let cursor = 0;
-      for (let page = 0; page < 64; page++) {
+      for (let page = 0; page < 20000; page++) {
         if (sig?.cancelled) throw new Error('cancelled');
         const pr = await this.store._callPdQueryPage({
           serial: serial || '',
@@ -526,8 +538,11 @@ export class ExportCsvDialog {
         if (pr?.__cancelled || pr?.cancelled) throw new Error('cancelled');
         const dec = (Array.isArray(pr?.events) ? pr.events : []).map(decodePdEvent).filter(Boolean);
         if (dec.length) evs.push(...dec);
-        if (!pr || pr.done || !pr.cursor_next || Number(pr.cursor_next) <= cursor) break;
-        cursor = Number(pr.cursor_next);
+        const nextCur = Number(pr?.cursor_next || 0);
+        const done = !pr || !!pr.done || !nextCur || nextCur <= cursor;
+        onPage?.({ page: page + 1, events: evs.length, done });
+        if (done) break;
+        cursor = nextCur;
       }
       return evs;
     };
@@ -559,6 +574,25 @@ export class ExportCsvDialog {
     const pdFields = interleavePd ? resolvePdExportFields(getActivePdExportProfile()) : null;
     const formatPdEvent = interleavePd ? ((ev, ctx) => buildPdRowCells(ev, ctx)) : null;
     const t0Ref = { value: 0 };
+    const signal = { cancelled: false };
+    let job = null;
+    let exportFileName = '';
+    const onAdcPage = ({ points, total, cursor, done }) => {
+      const frac = total > 0
+        ? Math.min(0.95, Math.max(0.02, (cursor > 0 ? cursor : points) / total))
+        : (done ? 0.92 : Math.min(0.9, 0.05 + points / (points + 2000)));
+      const pct = Math.round(frac * 100);
+      const label = total > 0
+        ? `${pct}% · ${points} pts`
+        : `${points} pts`;
+      msg.textContent = `Exporting… ${label}`;
+      job?.set(`Exporting ${exportFileName} · ${label}`, frac);
+    };
+    const onPdPage = ({ events }) => {
+      const label = `PD ${events} events`;
+      msg.textContent = `Exporting… ${label}`;
+      job?.set(`Exporting ${exportFileName} · ${label}`, 0.96);
+    };
 
     if (t.kind === 'sd-entry') {
       const sdRow = t.sdRow;
@@ -590,6 +624,7 @@ export class ExportCsvDialog {
           source: sdRow.source || 'sd',
           channels,
           t0Ref,
+          onPage: onAdcPage,
         });
       }
       if (interleavePd && typeof this.store._callPdQueryPage === 'function') {
@@ -597,6 +632,7 @@ export class ExportCsvDialog {
           serial: sdRow.serial || '',
           sessionId: sdRow.session_id,
           source: sdRow.source || 'sd',
+          onPage: onPdPage,
         });
       }
     } else if (t.kind === 'sd') {
@@ -627,6 +663,7 @@ export class ExportCsvDialog {
           source: sdSource,
           channels,
           t0Ref,
+          onPage: onAdcPage,
         });
       }
       if (interleavePd && typeof this.store._callPdQueryPage === 'function') {
@@ -634,6 +671,7 @@ export class ExportCsvDialog {
           serial: sdSerial,
           sessionId: sdSessId,
           source: sdSource,
+          onPage: onPdPage,
         });
       }
     } else {
@@ -670,10 +708,11 @@ export class ExportCsvDialog {
             source: 'sd',
             channels,
             t0Ref,
+            onPage: onAdcPage,
           });
         }
         if (interleavePd && session.desc?.caps?.pd && typeof this.store._callPdQueryPage === 'function') {
-          fetchPd = this._makePdFetcher({ serial, sessionId, source: 'sd' });
+          fetchPd = this._makePdFetcher({ serial, sessionId, source: 'sd', onPage: onPdPage });
         }
       }
     }
@@ -684,8 +723,13 @@ export class ExportCsvDialog {
       return;
     }
 
-    const signal = { cancelled: false };
-    this._export = { signal };
+    const ext = prof.format === 'tsv' ? 'tsv' : prof.format === 'json' ? 'json' : 'csv';
+    exportFileName = `${baseName}.${ext}`;
+    const startJobFn = this.app?.ui?.startJob || (this.app?.startJob ? (title, o) => this.app.startJob(title, o) : null);
+    job = startJobFn ? startJobFn(`Exporting ${exportFileName}`, {
+      onAbort: () => { signal.cancelled = true; },
+    }) : null;
+    this._export = { signal, job };
     go.disabled = true;
     cancel.hidden = false;
     msg.textContent = 'Exporting…';
@@ -709,14 +753,25 @@ export class ExportCsvDialog {
         wantPd: false,
         signal,
         onProgress: (p) => {
-          const pct = Math.round((100 * p.done) / Math.max(1, p.total));
+          const frac = Math.min(0.99, Math.max(0, p.done / Math.max(1, p.total)));
+          const pct = Math.round(frac * 100);
           msg.textContent = `Exporting… ${pct}% (${p.fetched} fetched, ${p.cached} cached)`;
+          job?.set(`Exporting ${exportFileName} · ${pct}%`, frac);
         },
       });
+      if (signal.cancelled) throw new Error('cancelled');
       downloadBlob(`${baseName}.${res.ext}`, res.blob);
       msg.textContent = `Exported ${res.rows} rows (${res.ext.toUpperCase()}).`;
+      job?.done(`Exporting ${baseName}.${res.ext} · ${res.rows} rows`);
     } catch (e) {
-      msg.textContent = e?.message === 'cancelled' ? 'Cancelled.' : `Export failed: ${e?.message || e}`;
+      if (signal.cancelled || e?.message === 'cancelled') {
+        msg.textContent = 'Cancelled.';
+        job?.aborted();
+      } else {
+        const errText = e?.message || String(e || 'Export failed');
+        msg.textContent = `Export failed: ${errText}`;
+        job?.fail(errText);
+      }
     } finally {
       this._export = null;
       go.disabled = !this._target;

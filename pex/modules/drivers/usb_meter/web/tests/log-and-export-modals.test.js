@@ -1065,3 +1065,153 @@ test('8. PdExportDialog stacks over ExportCsvDialog in config mode ("Close", no 
   pdWin.dispose();
   store.dispose();
 });
+
+test('9. Stored Sessions table sorts by Name, Length, and Size (asc -> desc -> default) while keeping row actions pinned to original entries', async () => {
+  resetGlobals();
+  const sessions = [
+    { session_id: 'b_mid', serial: '022862', model: 'KM003C', source: 'sd', active: false, mlog_bytes: 2_000_000, dur_us: 300_000_000 },
+    { session_id: 'c_small', serial: '022862', model: 'KM003C', source: 'sd', active: false, mlog_bytes: 100_000, dur_us: 0 },
+    { session_id: 'a_big', serial: '022862', model: 'KM003C', source: 'sd', active: true, mlog_bytes: 9_000_000, dur_us: 60_000_000 },
+  ];
+  const ws = {
+    connected: true,
+    on() { return () => {}; },
+    async call(op) {
+      if (op === 'usb_meter.status') return { meters: [], sd: { state: 'ok', sessions: 3 } };
+      if (op === 'usb_meter.log_sessions') return { sessions, scanning: false };
+      return { ok: true };
+    },
+  };
+  const { app } = makeFakeApp(ws);
+  const store = new UsbMeterStore(app, { graphDeps });
+  store.sdLogs = { sessions, meter_recordings: [], scanning: false };
+  const openedTargets = [];
+  store.openExportDialog = (target, opts) => { openedTargets.push({ target, opts }); };
+
+  const dlg = new LogDialog(store);
+  dlg.open();
+
+  const rowNames = () => dlg._q('sessions').querySelectorAll('tr.um-sess-row .um-sess-name').map((n) => n.textContent);
+  const clickSort = (key) => {
+    const btn = dlg._q('sessions').querySelector(`[data-sort="${key}"]`);
+    assert.ok(btn, `Sort header button data-sort="${key}" exists`);
+    btn.click();
+  };
+
+  assert.deepEqual(rowNames(), ['b_mid', 'c_small', 'a_big'], 'Default preserves incoming order');
+
+  // Name: asc -> desc -> default
+  clickSort('name');
+  assert.deepEqual(rowNames(), ['a_big', 'b_mid', 'c_small'], 'Name asc');
+  assert.equal(dlg._q('sessions').querySelector('th.um-sess-th-id').getAttribute('aria-sort'), 'ascending');
+  clickSort('name');
+  assert.deepEqual(rowNames(), ['c_small', 'b_mid', 'a_big'], 'Name desc');
+  assert.equal(dlg._q('sessions').querySelector('th.um-sess-th-id').getAttribute('aria-sort'), 'descending');
+  clickSort('name');
+  assert.deepEqual(rowNames(), ['b_mid', 'c_small', 'a_big'], 'Name cycles back to default');
+
+  // Length: asc -> desc (unknown duration stays at bottom)
+  clickSort('duration');
+  assert.deepEqual(rowNames(), ['a_big', 'b_mid', 'c_small'], 'Length asc (60s, 300s, unknown)');
+  clickSort('duration');
+  assert.deepEqual(rowNames(), ['b_mid', 'a_big', 'c_small'], 'Length desc (300s, 60s, unknown)');
+
+  // Size: asc -> desc
+  clickSort('size');
+  assert.deepEqual(rowNames(), ['c_small', 'b_mid', 'a_big'], 'Size asc');
+  clickSort('size');
+  assert.deepEqual(rowNames(), ['a_big', 'b_mid', 'c_small'], 'Size desc');
+
+  // Clicking Export on visual row 0 ('a_big', origIdx 2) exports 'a_big' (NOT 'b_mid'!)
+  const firstExportBtn = dlg._q('sessions').querySelectorAll('[data-export]')[0];
+  firstExportBtn.click();
+  assert.equal(openedTargets.length, 1);
+  assert.equal(openedTargets[0].target.sdRow.session_id, 'a_big', 'Sorted row Export targets exact underlying session');
+
+  dlg.dispose();
+  store.dispose();
+});
+
+test('10. Exporting reports live progress to Operations dialog (app.ui.startJob) and supports Abort cancellation', async () => {
+  resetGlobals();
+  const jobEvents = [];
+  const ws = {
+    connected: true,
+    on() { return () => {}; },
+    async call(op) {
+      if (op === 'usb_meter.status') return { meters: [], sd: { state: 'ok', sessions: 1 } };
+      if (op === 'usb_meter.log_sessions') return { sessions: [], scanning: false };
+      return { ok: true };
+    },
+  };
+  const { app } = makeFakeApp(ws);
+  let lastJobCtl = null;
+  app.ui.startJob = (title, opts = {}) => {
+    const rec = { title, updates: [], state: 'run', doneLine: '', error: '', onAbort: opts.onAbort };
+    jobEvents.push(rec);
+    const handle = {
+      set(line, progress) { rec.updates.push({ line, progress }); },
+      done(line) { rec.state = 'done'; rec.doneLine = line; },
+      fail(err) { rec.state = 'error'; rec.error = err; },
+      aborted() { rec.state = 'aborted'; },
+      request() { rec.state = 'aborting'; rec.onAbort?.(); },
+    };
+    lastJobCtl = { rec, handle };
+    return handle;
+  };
+
+  const store = new UsbMeterStore(app, { graphDeps });
+  const chs = defaultChannels({ cc: true, dpdm: true });
+  let queryCalls = 0;
+  let abortOnPage2 = false;
+  store._callLogQueryPage = async (params) => {
+    queryCalls++;
+    const pageIdx = Number(params.cursor || 0);
+    if (abortOnPage2 && pageIdx >= 200) {
+      lastJobCtl.handle.request();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const samples = [
+      { tUs: 1_000_000 + pageIdx * 1000, seq: pageIdx, values: [5_000_000, 1_000_000, 0, 0, 0, 0], energyNwh: 1000 },
+      { tUs: 1_000_500 + pageIdx * 1000, seq: pageIdx + 1, values: [5_010_000, 1_010_000, 0, 0, 0, 0], energyNwh: 2000 },
+    ];
+    const encoded = encodeSampleBatch(samples, 6);
+    const nextCursor = pageIdx + 200;
+    return { fmt: 1, n_ch: 6, n: samples.length, b64: encoded, total: 400, cursor_next: nextCursor < 400 ? nextCursor : 0, done: nextCursor >= 400 };
+  };
+
+  const sdRow = { session_id: 'long_sd_1', serial: '022862', model: 'KM003C', source: 'sd', t_start_us: 1_000_000, t_end_us: 2_000_000, mlog_bytes: 50_000 };
+  const expDlg = new ExportCsvDialog(store);
+  expDlg.open({ kind: 'sd-entry', sdRow }, { isCurrentGraph: false });
+  await expDlg._runExport();
+
+  assert.equal(jobEvents.length, 1, 'ExportCsvDialog started an Operations job');
+  assert.ok(jobEvents[0].title.includes('022862-long_sd_1.csv'));
+  assert.ok(jobEvents[0].updates.length >= 2, `Reported multi-page progress updates, got ${jobEvents[0].updates.length}`);
+  assert.equal(jobEvents[0].state, 'done');
+  assert.ok(jobEvents[0].doneLine.includes('4 rows'));
+  assert.equal(globalThis.__capturedDownloads.length, 1);
+
+  // Now verify Abort from Operations cancels an in-flight export without downloading
+  globalThis.__capturedDownloads.length = 0;
+  abortOnPage2 = true;
+  await expDlg._runExport();
+  assert.equal(jobEvents.length, 2);
+  assert.equal(jobEvents[1].state, 'aborted', 'Operations Abort settled job as aborted');
+  assert.equal(globalThis.__capturedDownloads.length, 0, 'Aborted export does not download a file');
+
+  // Verify PdExportDialog in export mode also reports to Operations
+  const pdDlg = new PdExportDialog(store);
+  pdDlg.open({
+    mode: 'export',
+    getRows: () => ({ rows: [{ id: 1, cells: { t: '0.000', message: 'GoodCRC', data: '6100' } }], leftOut: 0 }),
+  });
+  pdDlg._q('pd-primary').click();
+  assert.equal(jobEvents.length, 3, 'PdExportDialog started an Operations job');
+  assert.equal(jobEvents[2].state, 'done');
+  assert.ok(jobEvents[2].doneLine.includes('1 rows'));
+
+  pdDlg.dispose();
+  expDlg.dispose();
+  store.dispose();
+});

@@ -254,15 +254,25 @@ export class PdExportDialog {
       msg.textContent = 'No rows to export.';
       return;
     }
-    const text = formatExport(picked.rows, fields, prof.format);
-    const mime = prof.format === 'json'
-      ? 'application/json'
-      : prof.format === 'tsv'
-        ? 'text/tab-separated-values'
-        : 'text/csv';
-    downloadText(exportFilename(prof.format), text, mime);
-    toast(`Exported ${picked.rows.length} PD rows`);
-    this.close();
+    const filename = exportFilename(prof.format);
+    const startJobFn = this.app?.ui?.startJob || (this.app?.startJob ? (title, o) => this.app.startJob(title, o) : null);
+    const job = startJobFn ? startJobFn(`Exporting ${filename}`, { progress: 0.25 }) : null;
+    try {
+      const text = formatExport(picked.rows, fields, prof.format);
+      const mime = prof.format === 'json'
+        ? 'application/json'
+        : prof.format === 'tsv'
+          ? 'text/tab-separated-values'
+          : 'text/csv';
+      downloadText(filename, text, mime);
+      job?.done(`Exporting ${filename} · ${picked.rows.length} rows`);
+      toast(`Exported ${picked.rows.length} PD rows`);
+      this.close();
+    } catch (e) {
+      const errText = e?.message || String(e || 'Export failed');
+      job?.fail(errText);
+      msg.textContent = `Export failed: ${errText}`;
+    }
   }
 
   dispose() {

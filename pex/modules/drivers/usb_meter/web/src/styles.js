@@ -284,9 +284,23 @@ const SCOPED_CSS = `
 .um-sess-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11.5px; }
 .um-sess-col-rec { width: 14px; }
 .um-sess-col-id { width: auto; }
-.um-sess-col-dur { width: 58px; }
-.um-sess-col-size { width: 52px; }
+.um-sess-col-dur { width: 62px; }
+.um-sess-col-size { width: 54px; }
 .um-sess-col-act { width: 94px; }
+.um-sess-table thead th {
+  position: sticky; top: 0; z-index: 1; background: #16181d;
+  border-bottom: 1px solid var(--border); padding: 2px 3px;
+  font-size: 10.5px; font-weight: 600; color: var(--dim); text-align: left;
+  white-space: nowrap; overflow: hidden;
+}
+.um-sess-th-dur, .um-sess-th-size { text-align: right !important; }
+.um-sess-sort {
+  display: inline-flex; align-items: center; gap: 2px; max-width: 100%;
+  background: none; border: 0; padding: 2px 0; margin: 0; font: inherit; color: inherit;
+  cursor: pointer; white-space: nowrap;
+}
+.um-sess-sort-r { justify-content: flex-end; width: 100%; }
+.um-sess-sort:hover, .um-sess-sort.is-sorted { color: var(--fg); }
 .um-sess-table td { padding: 4px 3px; border-bottom: 1px solid rgba(255,255,255,0.06); vertical-align: middle; white-space: nowrap; overflow: hidden; }
 .um-sess-table tr:last-child td { border-bottom: none; }
 .um-sess-table tr:hover td { background: rgba(255,255,255,0.03); }

@@ -130,8 +130,8 @@ export class EditorWindow {
         if (this._shown) this._poll();
       }, { passive: true }),
     ];
-    this.jobs = createJobs();
-    this.jobList = new JobList(this.app, this.jobs);
+    this.jobs = this.app.jobs || (this.app.jobs = createJobs());
+    this.jobList = this.app.jobList || new JobList(this.app, this.jobs);
     this._boardSeq = 1;
     this._proj = null;
     this._projGen = 0;

@@ -301,6 +301,16 @@ Every UI displaying tabular rows and columns (USB-PD Analyzer, KM003C PD Sniffer
 5. **Optional Row Virtualization**: High-rate tables (e.g., USB-PD Analyzer with thousands of live packets) enable virtualized `<tbody>` rendering on top of the exact same `Grid` header, resize, reorder, visibility, sort, and persistence engine.
 6. **Persistence**: Widths, order, hidden list, and sort persist per table ID in `prefs.tables[id]`.
 
+### 5.1 Compact Modal Tables (Narrow-Phone Safe & Sortable)
+For compact tables embedded inside floating/bottom-sheet modals where horizontal scrolling would harm mobile ergonomics (e.g., **Manage Logs → Stored Sessions**):
+- **Zero Horizontal Scroll**: Use `table-layout: fixed; width: 100%` with explicit compact column widths and `text-overflow: ellipsis` on flexible identifier columns so layouts fit cleanly down to `320 px` viewports.
+- **Sticky Sortable Column Headers**: Include a sticky `<thead>` with `<button type="button">` header controls (`data-sort="<key>"`) on sortable columns (e.g., Name, Length, Size) with `aria-sort="ascending" | "descending" | "none"` on the enclosing `<th scope="col">`.
+- **Sort Cycle & Stability**: Clicking or activating a header button with `Enter`/`Space` cycles **Ascending (`▴`) → Descending (`▾`) → Default** using numeric-aware natural collation for text columns, placing unknown/empty numeric values cleanly at the end, and preserving stable original row indices/IDs so row action buttons (Open / Export / Delete) always target the exact underlying item.
+
+### 5.2 Operations Progress Integration (`app.ui.startJob`)
+Long-running transfers and exports (such as SD/live CSV/TSV/JSON exports) SHOULD register an operation via `app.ui.startJob(title, { onAbort })` (which lazily ensures `#jobs-dlg` and the `#jobs-btn` toolbar ring exist, even before Editor is opened):
+- Report incremental progress via `job.set(line, fraction)` (`0..0.99`), settle with `job.done(line)` / `job.fail(err)` / `job.aborted()`, and honor `onAbort` so clicking **Abort** inside the Operations dialog immediately cancels the export cleanly.
+
 ---
 
 ## 6. Standard Time-Series Graphing Component (`tsgraph`)

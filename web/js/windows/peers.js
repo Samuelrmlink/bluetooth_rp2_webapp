@@ -92,6 +92,8 @@ class PeerApp {
   get windows() { return this._app.windows; }
   get features() { return this._app.features; }
   get keys() { return this._app.keys; }
+  get ui() { return this._app.ui || null; }
+  startJob(title, opts) { return this._app.startJob?.(title, opts) || null; }
   get sysInfo() { return this._s.info || null; }
   get pexUi() { return this._s.uiHost || null; }
   get deviceHost() { return this._s.deviceHost || null; }

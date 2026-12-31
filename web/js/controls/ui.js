@@ -172,6 +172,7 @@ export function createUiKit(app) {
     },
     createAdaptivePanel: (opts) => new AdaptivePanel(app, opts),
     confirm: (opts) => askConfirm(app, opts),
+    startJob: (title, opts) => (app?.startJob ? app.startJob(title, opts) : null),
     registerHints: (contextId, hints, opts) => {
       if (app?.keys?.registerHints) return app.keys.registerHints(contextId, hints, opts);
       // Queued if called before app._initKeys() finishes during boot.

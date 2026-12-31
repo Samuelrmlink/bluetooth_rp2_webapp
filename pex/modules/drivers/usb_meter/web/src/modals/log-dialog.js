@@ -41,6 +41,56 @@ export function fmtHMSDuration(us) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+export function sessionDurationUs(r) {
+  if (!r) return 0;
+  if (Number(r.dur_us) > 0) return Number(r.dur_us);
+  const s = Number(r.t_start_us || 0);
+  const e = Number(r.t_end_us || 0);
+  return e > s ? (e - s) : 0;
+}
+
+export function sessionSizeBytes(r) {
+  if (!r) return 0;
+  const n = Number(r.mlog_bytes ?? r.bytes ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function nextSessionSort(cur, key) {
+  if (!key) return { key: null, dir: 'asc' };
+  if (cur?.key !== key) return { key, dir: 'asc' };
+  if (cur.dir === 'asc') return { key, dir: 'desc' };
+  return { key: null, dir: 'asc' };
+}
+
+export function sortSessionEntries(rows, sort = null) {
+  const list = (Array.isArray(rows) ? rows : []).map((row, origIdx) => ({ row, origIdx }));
+  const key = sort?.key || null;
+  if (!key) return list;
+  const mult = sort.dir === 'desc' ? -1 : 1;
+  list.sort((a, b) => {
+    let cmp = 0;
+    if (key === 'name') {
+      const an = String(a.row?.session_id || '');
+      const bn = String(b.row?.session_id || '');
+      cmp = an.localeCompare(bn, undefined, { numeric: true, sensitivity: 'base' });
+      if (cmp === 0) {
+        cmp = String(a.row?.serial || '').localeCompare(String(b.row?.serial || ''), undefined, { numeric: true, sensitivity: 'base' });
+      }
+    } else if (key === 'duration') {
+      const ad = sessionDurationUs(a.row);
+      const bd = sessionDurationUs(b.row);
+      if (ad <= 0 && bd <= 0) cmp = 0;
+      else if (ad <= 0) return 1; // keep unknown durations at the bottom
+      else if (bd <= 0) return -1;
+      else cmp = ad - bd;
+    } else if (key === 'size') {
+      cmp = sessionSizeBytes(a.row) - sessionSizeBytes(b.row);
+    }
+    return cmp !== 0 ? cmp * mult : (a.origIdx - b.origIdx);
+  });
+  return list;
+}
+
 const CH_LABELS = ['VBUS', 'IBUS', 'D+', 'D−', 'CC1', 'CC2'];
 
 // Generic SD card SVG (notched corner rectangle + contact pins)
@@ -61,6 +111,7 @@ export class LogDialog {
     this.source = null;
     this._uid = ++dlgSeq;
     this._fallbackExportDlg = null;
+    this._sort = { key: null, dir: 'asc' };
 
     const body = document.createElement('div');
     body.className = 'pd-dlg um-log-body';
@@ -180,6 +231,17 @@ export class LogDialog {
     }
 
     this._q('sessions').addEventListener('click', async (e) => {
+      const sortBtn = e.target.closest?.('[data-sort]');
+      if (sortBtn) {
+        const key = sortBtn.dataset.sort;
+        if (!key) return;
+        this._sort = nextSessionSort(this._sort, key);
+        this._paintSessions();
+        const nextBtn = this._q('sessions')?.querySelector?.(`[data-sort="${key}"]`);
+        nextBtn?.focus?.({ preventScroll: true });
+        return;
+      }
+
       const openBtn = e.target.closest?.('[data-open]');
       if (openBtn) {
         const idx = Number(openBtn.dataset.open);
@@ -366,12 +428,14 @@ export class LogDialog {
       return;
     }
 
-    const bodyRows = rows.map((r, idx) => {
-      const durUs = Number(r.dur_us) > 0
-        ? Number(r.dur_us)
-        : (Number(r.t_end_us) > Number(r.t_start_us) ? (Number(r.t_end_us) - Number(r.t_start_us)) : 0);
+    const sorted = sortSessionEntries(rows, this._sort);
+    const sortArrow = (k) => (this._sort?.key === k ? (this._sort.dir === 'asc' ? ' ▴' : ' ▾') : '');
+    const ariaSort = (k) => (this._sort?.key === k ? (this._sort.dir === 'asc' ? 'ascending' : 'descending') : 'none');
+
+    const bodyRows = sorted.map(({ row: r, origIdx: idx }) => {
+      const durUs = sessionDurationUs(r);
       const durText = fmtHMSDuration(durUs);
-      const sizeText = fmtBytes(r.mlog_bytes ?? r.bytes ?? 0);
+      const sizeText = fmtBytes(sessionSizeBytes(r));
       const isSd = !r.source || r.source === 'sd';
       const storageSvg = isSd ? SVG_SD_CARD : SVG_QFP_CHIP;
       const recCell = r.active
@@ -401,6 +465,13 @@ export class LogDialog {
         + `<col class="um-sess-col-size">`
         + `<col class="um-sess-col-act">`
       + `</colgroup>`
+      + `<thead><tr>`
+        + `<th class="um-sess-th-rec" scope="col" aria-label="Status"></th>`
+        + `<th class="um-sess-th-id" scope="col" aria-sort="${ariaSort('name')}"><button type="button" class="um-sess-sort${this._sort?.key === 'name' ? ' is-sorted' : ''}" data-sort="name">Name${sortArrow('name')}</button></th>`
+        + `<th class="um-sess-th-dur" scope="col" aria-sort="${ariaSort('duration')}"><button type="button" class="um-sess-sort um-sess-sort-r${this._sort?.key === 'duration' ? ' is-sorted' : ''}" data-sort="duration">Length${sortArrow('duration')}</button></th>`
+        + `<th class="um-sess-th-size" scope="col" aria-sort="${ariaSort('size')}"><button type="button" class="um-sess-sort um-sess-sort-r${this._sort?.key === 'size' ? ' is-sorted' : ''}" data-sort="size">Size${sortArrow('size')}</button></th>`
+        + `<th class="um-sess-th-act" scope="col" aria-label="Actions"></th>`
+      + `</tr></thead>`
       + `<tbody>${bodyRows}</tbody>`
       + `</table>`;
   }

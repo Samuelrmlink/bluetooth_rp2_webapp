@@ -1355,7 +1355,127 @@ class App {
   }
 
   _getJobList() {
-    return this.jobList || this.windows.get('editor')?.win?.jobList || null;
+    if (this.jobList) return this.jobList;
+    const edWin = this.windows?.get?.('editor')?.win;
+    if (edWin?.jobList) {
+      this.jobList = edWin.jobList;
+      if (edWin.jobs && !this.jobs) this.jobs = edWin.jobs;
+      return this.jobList;
+    }
+    return null;
+  }
+
+  async ensureJobList() {
+    const existing = this._getJobList();
+    if (existing && this.jobs) return existing;
+    if (this._jobListPromise) return this._jobListPromise;
+    this._jobListPromise = (async () => {
+      try {
+        if (this.features?.load && this.features.table?.files) {
+          await this.features.load('files', this);
+        }
+        const loaded = this._getJobList();
+        if (loaded && this.jobs) return loaded;
+        const mod = await (this.features?.import
+          ? this.features.import('js/editor/ops.js')
+          : import('./editor/ops.js'));
+        if (!this.jobs && typeof mod?.createJobs === 'function') {
+          this.jobs = mod.createJobs();
+        }
+        if (!this.jobList && this.jobs && typeof mod?.JobList === 'function') {
+          this.jobList = new mod.JobList(this, this.jobs);
+        }
+        return this.jobList || null;
+      } catch {
+        return this._getJobList();
+      } finally {
+        this._jobListPromise = null;
+      }
+    })();
+    return this._jobListPromise;
+  }
+
+  // Starts a tracked operation in the global Operations dialog (#jobs-dlg) and
+  // toolbar progress ring (#jobs-btn). Works synchronously even before the
+  // Editor / JobList feature pack has loaded by buffering early ticks until ready.
+  startJob(title, { boardId = 0, progress = 0, onAbort = null, onBoard = null } = {}) {
+    const ctl = new AbortController();
+    let settled = false;
+    let id = 0;
+    let jobs = this.jobs || this.windows?.get?.('editor')?.win?.jobs || null;
+    let pendingLine = title || 'Working';
+    let pendingProgress = progress;
+    let pendingFinish = null;
+    let abortRequested = false;
+
+    const attach = (targetJobs) => {
+      if (!targetJobs || id) return;
+      jobs = targetJobs;
+      id = jobs.start({
+        title: title || 'Working',
+        progress: pendingProgress,
+        boardId,
+        onAbort: () => { ctl.abort(); onAbort?.(); },
+        onBoard,
+      });
+      if (pendingLine && pendingLine !== (title || 'Working')) {
+        jobs.update(id, { line: pendingLine, progress: pendingProgress });
+      }
+      if (abortRequested && !pendingFinish) jobs.requestAbort(id);
+      if (pendingFinish) {
+        if (pendingFinish.line) jobs.update(id, { line: pendingFinish.line, progress: 1 });
+        jobs.finish(id, pendingFinish.opts);
+      }
+    };
+
+    if (jobs) {
+      if (!this.jobs) this.jobs = jobs;
+      attach(jobs);
+    } else {
+      this.ensureJobList().then((jl) => {
+        const j = this.jobs || jl?.jobs || null;
+        if (j) attach(j);
+      }).catch(() => {});
+    }
+
+    const settle = (opts, line) => {
+      if (settled) return;
+      settled = true;
+      if (jobs && id) {
+        if (line && !opts?.aborted && !opts?.error) jobs.update(id, { line, progress: 1 });
+        jobs.finish(id, opts);
+      } else {
+        pendingFinish = { opts, line };
+      }
+    };
+
+    return {
+      get id() { return id; },
+      boardId,
+      signal: ctl.signal,
+      set(line, frac) {
+        if (settled) return;
+        if (line != null) pendingLine = line;
+        if (frac != null) pendingProgress = frac;
+        if (jobs && id) jobs.update(id, { line, progress: frac });
+      },
+      done(line) {
+        if (ctl.signal.aborted) settle({ aborted: true });
+        else settle({}, line);
+      },
+      fail(error) {
+        if (ctl.signal.aborted) settle({ aborted: true });
+        else settle({ error: error || 'failed' });
+      },
+      aborted() {
+        settle({ aborted: true });
+      },
+      request() {
+        abortRequested = true;
+        if (jobs && id) jobs.requestAbort(id);
+        else { ctl.abort(); try { onAbort?.(); } catch {} }
+      },
+    };
   }
 
   _toggleOperations() {
@@ -1372,12 +1492,9 @@ class App {
       dlg.toggle();
       return;
     }
-    if (this.features?.load && this.features.table?.files) {
-      this.features.load('files', this).then(() => {
-        const loaded = this._getJobList();
-        if (loaded && !loaded.dlg.isOpen) loaded.toggle();
-      }).catch(() => {});
-    }
+    this.ensureJobList().then((loaded) => {
+      if (loaded && !loaded.dlg.isOpen) loaded.toggle();
+    }).catch(() => {});
   }
 
   _toggleWindowMenuBar() {
