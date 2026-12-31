@@ -3350,21 +3350,40 @@ def deploy_http(
     if not monitor or rj.get("phase") == "complete":
         return 0
 
-    # 3. Monitor ota.progress / ota.state / ota.done over WS across reboot
-    deadline = time.monotonic() + timeout_s
+    has_coproc = any(
+        isinstance(s, dict) and s.get("op") == "coproc_flash"
+        for s in (final_manifest.get("steps", []) if isinstance(final_manifest, dict) else [])
+    )
+    eff_timeout_s = max(float(timeout_s), 300.0) if has_coproc else float(timeout_s)
+
+    # 3. Monitor ota.progress / ota.state / ota.done (+ esp_flasher.* when RF
+    #    co-processor is flashing) over WS across reboot — fully autonomous.
+    deadline = time.monotonic() + eff_timeout_s
     confirmed_sent = False
     last_phase = rj.get("phase", "")
-    print(f"monitoring OTA progress (pkg_id={pkg_id or '?'}, timeout={timeout_s:.0f}s)...")
+    last_wait_log = 0.0
+    print(
+        f"monitoring OTA progress (pkg_id={pkg_id or '?'}, "
+        f"coproc={'yes' if has_coproc else 'no'}, timeout={eff_timeout_s:.0f}s)..."
+    )
 
     while time.monotonic() < deadline:
         try:
             ws = wsapi.WS(hostname, port=port, timeout=5)
         except OSError:
+            now_m = time.monotonic()
+            if now_m - last_wait_log >= 10.0:
+                note = "rebooting / flashing RF co-processor" if has_coproc else "rebooting"
+                print(f"[waiting] device unreachable ({note}; reconnecting...)")
+                last_wait_log = now_m
             time.sleep(1.5)
             continue
 
         try:
-            _ws_rpc(ws, "sys.sub", {"events": ["ota.progress", "ota.state", "ota.done"]}, req_id=10, timeout=5)
+            sub_events = ["ota.progress", "ota.state", "ota.done"]
+            if has_coproc:
+                sub_events.extend(["esp_flasher.progress", "esp_flasher.event"])
+            _ws_rpc(ws, "sys.sub", {"events": sub_events}, req_id=10, timeout=5)
             st_rsp = _ws_rpc(ws, "ota.status", req_id=11, timeout=5)
             st_res = st_rsp.get("result", {})
             if st_res:
@@ -3398,6 +3417,13 @@ def deploy_http(
                         f"[progress] phase={ev.get('phase')} step={ev.get('step')}/{ev.get('step_count')} "
                         f"{ev.get('step_id','')} ({ev.get('pct',0)}%)"
                     )
+                elif ev_name == "esp_flasher.progress":
+                    print(
+                        f"[coproc] phase={ev.get('phase','?')} "
+                        f"({ev.get('pct',0)}% {ev.get('bytes',0)}/{ev.get('total',0)} B)"
+                    )
+                elif ev_name == "esp_flasher.event":
+                    print(f"[coproc] event={ev.get('event','?')} detail={ev.get('detail','')}")
                 elif ev_name == "ota.state":
                     ph = ev.get("phase", "")
                     last_phase = ph
