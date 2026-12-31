@@ -309,6 +309,10 @@ Every graphing PEX UI and built-in chart window MUST use the shared `tsgraph` ke
 | **`Esc`** | Interactive plot mode or Channel picker | Exit plot navigation mode or close Channel picker and restore focus |
 | **`Alt+U` / `F10`** | Any window | Jump to / from the window's menu bar |
 
+- **Panning & Live-Edge Invariants**:
+  - `getLiveEdgeX()` MUST compute the true latest data timestamp from the underlying `DataSource` (`getLiveRing()`, `getBounds().endUs`, or live-head timestamp relative to `t0Us`) — NEVER solely from the viewport-clipped rendered series (`_lastSeries.xs`). When scrolled into history, panning right (`]` / `l` / `→`) MUST advance incrementally by the configured pan fraction instead of jumping straight to the live end.
+  - `panFraction(fraction, opts)` MUST only re-lock **Follow Live** when `fraction > 0`, `opts.canFollowLive !== false`, `opts.reLockAtLiveEdge !== false`, and the new right edge reaches or crosses the true live edge (`xMax + span * fraction >= getLiveEdgeX()`). Historical/offline captures (`canFollowLive === false`) MUST never enter Follow Live on right-pan.
+  - Explicit **Follow Live** (`f` / `End`) MUST immediately position `[xMin, xMax]` at `[liveEdgeX - windowSeconds, liveEdgeX]` and re-enable live tracking.
 - **Standard Y-Axis Channel Programmatic API**: Every `tsgraph` chart/controller exposes `listChannels()`, `setChannelVisible(id, visible)`, `toggleChannel(id)`, `openChannelPicker(anchor)`, and `standardGraphHints(opts)` so host windows can wire `app.ui.registerHints(...)` and `View → Channels ▸` to the exact same channel state.
 - **No Text-Input Hijacking**: All plain-key graph shortcuts MUST ignore events while focus is inside `<input>`, `<textarea>`, `<select>`, or `[contenteditable]`, and MUST ignore events when `Alt`, `Ctrl`, or `Meta` is held.
 
