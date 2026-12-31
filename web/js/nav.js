@@ -95,6 +95,7 @@ export function isFieldEditing(el) {
 export function enterFieldEdit(el, mode = 'edit') {
   if (!el) return;
   el.setAttribute('data-nav-editing', mode);
+  el.dispatchEvent?.(new Event('nav-edit', { bubbles: false }));
 }
 
 export function exitFieldEdit(el, { commit = false } = {}) {

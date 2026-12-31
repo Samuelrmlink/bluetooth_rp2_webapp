@@ -156,7 +156,13 @@ export function buildControl(c, onWrite) {
         if (txt !== shown) { shown = txt; input.value = txt; }
       };
       const send = (secs) => onWrite(Math.max(0, Math.min(max, Math.round(secs))));
-      input.addEventListener('focus', () => { if (input.value === 'off') input.value = ''; input.select(); });
+      input.addEventListener('focus', () => {
+        if (!document.body?.hasAttribute?.('data-kbd') || input.hasAttribute('data-nav-editing')) {
+          if (input.value === 'off') input.value = '';
+          input.select();
+        }
+      });
+      input.addEventListener('nav-edit', () => { if (input.value === 'off') input.value = ''; input.select(); });
       input.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && input.value !== shown) { e.stopPropagation(); input.value = shown; }
       });
