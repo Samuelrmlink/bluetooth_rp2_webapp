@@ -202,9 +202,13 @@ export function handleFieldKey(e, el) {
       exitFieldEdit(el, { commit: false });
       return 'consumed';
     }
-    if (e.code === 'Space' || e.code === 'Enter') {
+    if (e.code === 'Space') {
       exitFieldEdit(el, { commit: true });
       return 'consumed';
+    }
+    if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+      exitFieldEdit(el, { commit: true });
+      return false; // allow window/form Enter submit handlers to run after committing
     }
     if (mode === 'adjust') {
       if (dir === 'down') { stepNumber(el, -1); return 'consumed'; }

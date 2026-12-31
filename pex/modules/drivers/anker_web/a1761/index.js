@@ -16,28 +16,7 @@ function acquireStyle() {
   const doc = globalThis.document;
   if (!doc || doc.getElementById(STYLE_ID)) return;
   const st = doc.createElement('style'); st.id = STYLE_ID;
-  st.textContent =
-    '.c1{--b:1px solid var(--border);display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:12px;background:var(--bg);color:var(--fg)}' +
-    '.c1 header,.c1 nav,.c1 .hdr,.c1 section,.c1 details{background:var(--bg2,transparent)}' +
-    '.c1 header,.c1 nav,.c1 .r{display:flex;flex-wrap:wrap;align-items:center;gap:6px}' +
-    '.c1 header,.c1 nav{padding:5px 8px;border-bottom:var(--b)}.c1 .r{justify-content:space-between}' +
-    '.c1 nav{padding-bottom:0;gap:4px}.c1 nav button{padding:4px 10px;border:1px solid transparent;border-bottom:0;border-radius:4px 4px 0 0;background:none;color:var(--dim)}' +
-    '.c1 nav button.on{background:var(--bg);color:var(--fg);border-color:var(--border);font-weight:600}' +
-    '.c1 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:99px;border:var(--b);font-size:11px}' +
-    '.c1 .dot{width:7px;height:7px;border-radius:50%;background:var(--dim)}.c1 .pill.on .dot{background:#4fd07f}.c1 .pill.warn .dot{background:#e5c07b}' +
-    '.c1 .sp{flex:1}.c1 .dim{font-size:10.5px;color:var(--dim)}' +
-    '.c1 .hdr{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:6px;padding:7px 8px;border-bottom:var(--b)}' +
-    '.c1 .st,.c1 section,.c1 details{border:var(--b);border-radius:6px;padding:6px 8px}' +
-    '.c1 .st{background:var(--bg);display:flex;flex-direction:column;gap:2px}.c1 .v{font:600 15px/1.15 monospace}' +
-    '.c1 .tr{height:5px;border-radius:3px;background:rgba(128,128,128,.22);overflow:hidden}.c1 .fl{height:100%;background:#4fd07f}.c1 .fl.mid{background:#e5c07b}.c1 .fl.low{background:#e06c75}' +
-    '.c1 .nt{padding:4px 8px;font-size:11px;border-bottom:var(--b)}.c1 .nt:empty,.c1 .p{display:none}.c1 .nt.ok{color:#4fd07f}.c1 .nt.err{color:#e06c75}' +
-    '.c1 main,.c1 .p.on,.c1 section{display:flex;flex-direction:column;gap:7px}.c1 main{flex:1;min-height:0;overflow:auto;padding:8px}' +
-    '.c1 h4{margin:0;font-size:11.5px;border-bottom:var(--b);padding-bottom:3px}.c1 .g,.c1 label{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px}' +
-    '.c1 label,.c1 button,.c1 summary{cursor:pointer}.c1 input[type=checkbox]{accent-color:#4fd07f}' +
-    '.c1 select,.c1 input[type=number],.c1 button{font:inherit;background:var(--bg);color:var(--fg);border:var(--b);border-radius:4px;padding:3px 6px}.c1 input[type=number]{width:54px}' +
-    '.c1 summary{font-size:11px;color:var(--dim)}.c1 table{width:100%;border-collapse:collapse;margin-top:4px;font:11px monospace}' +
-    '.c1 td{padding:2px 4px;border-top:var(--b);word-break:break-all}.c1 td:first-child{color:var(--dim);width:44%}' +
-    'body[data-kbd] .c1 :focus-visible{outline:2px solid var(--green,#4fd07f);outline-offset:1px}';
+  st.textContent = `.c1{--b:1px solid var(--border);display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:12px;background:var(--bg);color:var(--fg)}.c1 header,.c1 nav,.c1 .hdr,.c1 section,.c1 details{background:var(--bg2,transparent)}.c1 header,.c1 nav,.c1 .r{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.c1 header,.c1 nav{padding:5px 8px;border-bottom:var(--b)}.c1 .r{justify-content:space-between}.c1 nav{padding-bottom:0;gap:4px}.c1 nav button{padding:4px 10px;border:1px solid transparent;border-bottom:0;border-radius:4px 4px 0 0;background:none;color:var(--dim)}.c1 nav button.on{background:var(--bg);color:var(--fg);border-color:var(--border);font-weight:600}.c1 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:99px;border:var(--b);font-size:11px}.c1 .dot{width:7px;height:7px;border-radius:50%;background:var(--dim)}.c1 .pill.on .dot{background:#4fd07f}.c1 .pill.warn .dot{background:#e5c07b}.c1 .sp{flex:1}.c1 .dim{font-size:10.5px;color:var(--dim)}.c1 .hdr{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:6px;padding:7px 8px;border-bottom:var(--b)}.c1 .st,.c1 section,.c1 details{border:var(--b);border-radius:6px;padding:6px 8px}.c1 .st{background:var(--bg);display:flex;flex-direction:column;gap:2px}.c1 .v{font:600 15px/1.15 monospace}.c1 .tr{height:5px;border-radius:3px;background:rgba(128,128,128,.22);overflow:hidden}.c1 .fl{height:100%;background:#4fd07f}.c1 .fl.mid{background:#e5c07b}.c1 .fl.low{background:#e06c75}.c1 .nt{padding:4px 8px;font-size:11px;border-bottom:var(--b)}.c1 .nt:empty,.c1 .p{display:none}.c1 .nt.ok{color:#4fd07f}.c1 .nt.err{color:#e06c75}.c1 main,.c1 .p.on,.c1 section{display:flex;flex-direction:column;gap:7px}.c1 main{flex:1;min-height:0;overflow:auto;padding:8px}.c1 h4{margin:0;font-size:11.5px;border-bottom:var(--b);padding-bottom:3px}.c1 .g,.c1 label{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px}.c1 label,.c1 button,.c1 summary{cursor:pointer}.c1 input[type=checkbox]{accent-color:#4fd07f}.c1 select,.c1 input[type=number],.c1 button{font:inherit;background:var(--bg);color:var(--fg);border:var(--b);border-radius:4px;padding:3px 6px}.c1 input[type=number]{width:54px}.c1 summary{font-size:11px;color:var(--dim)}.c1 table{width:100%;border-collapse:collapse;margin-top:4px;font:11px monospace}.c1 td{padding:2px 4px;border-top:var(--b);word-break:break-all}.c1 td:first-child{color:var(--dim);width:44%}body[data-kbd] .c1 :focus-visible{outline:2px solid var(--green,#4fd07f);outline-offset:1px}.c1 [data-nav-editing]{outline:2px solid var(--accent,#56b4e9)!important;outline-offset:1px}`;
   doc.head.appendChild(st);
 }
 function releaseStyle() { if ((styleUsers = Math.max(0, styleUsers - 1)) === 0) globalThis.document?.getElementById(STYLE_ID)?.remove(); }
@@ -94,22 +73,7 @@ export class SolixC1000Window {
   t(k, v) { const e = this.$(k); if (e) e.textContent = v; }
 
   _render() {
-    this.el.innerHTML =
-      `<div class="c1"><header><span class="pill" data-k="pill"><span class="dot"></span><span data-k="pillTxt">Waiting…</span></span>` +
-      `<select data-k="devSel" hidden></select><span class="dim" data-k="devAddr"></span><span class="sp"></span><button type="button" data-act="snap">Refresh</button></header>` +
-      `<div class="hdr">${stCard('Battery', 'soc', '<div class="tr"><div class="fl" data-k="socBar" style="width:0%"></div></div>')}` +
-      `${stCard('Remaining', 'rem', '<span class="dim" data-k="temp">Temp —</span>')}` +
-      `${stCard('Total Output', 'outW', '<span class="dim" data-k="outSub">AC —</span>')}` +
-      `${stCard('Total Input', 'inW', '<span class="dim" data-k="inSub">AC — · Solar —</span>')}</div>` +
-      `<nav role="tablist"><button type="button" role="tab" tabindex="0" aria-selected="true" data-tab="power">Outputs &amp; Charging</button><button type="button" role="tab" tabindex="0" aria-selected="false" data-tab="settings">Settings</button></nav>` +
-      `<div class="nt" data-k="note"></div><main><div class="p" role="tabpanel" data-pane="power">` +
-      `<section><h4>Outputs &amp; Display</h4>${sw('ac_output_enabled', 'AC Output')}${sw('car_output_enabled', 'Car Output')}${sw('screen_enabled', 'Display')}${sel('ambient_light', 'Ambient Light', '0:Off,1:Low,2:Mid,3:High,4:SOS')}</section>` +
-      `<section><h4>AC Charging</h4>${sel('ac_charge_power_w', 'AC Charge Limit', CHG_W)}${sw('ultra_fast_charging', 'Ultra-Fast Charging')}</section>` +
-      `<section><h4>Shutoff Timers</h4>${tmr('ac_countdown_s', 'AC Timer', 'acTmr', 'acIn')}${tmr('car_countdown_s', 'DC Timer', 'dcTmr', 'dcIn')}</section>` +
-      `</div><div class="p" role="tabpanel" data-pane="settings">` +
-      `<section><h4>Timeouts &amp; Display</h4>${sel('device_timeout_min', 'Device Auto-Off', '0:Never,30:30 min,60:1 h,120:2 h,240:4 h,360:6 h,720:12 h,1440:24 h')}${sel('screen_timeout_s', 'Screen Auto-Off', '20:20 s,30:30 s,60:1 min,300:5 min,1800:30 min')}${sel('lcd_brightness', 'Screen Brightness', '1:Low,2:Mid,3:High')}${sel('temp_unit', 'Temp Unit', '0:°C,1:°F')}</section>` +
-      `<section><h4>Power Behavior</h4>${sw('car_power_saving', 'Car Power Saving')}${sw('smart_ac_output', 'Smart AC Output')}${sw('output_port_memory', 'Output Port Memory')}</section>` +
-      `</div><details data-k="rawBox"><summary>Raw Telemetry (<span data-k="rawCnt">0</span>)</summary><table><tbody data-k="rawBody"></tbody></table></details></main></div>`;
+    this.el.innerHTML = `<div class="c1"><header><span class="pill" data-k="pill"><span class="dot"></span><span data-k="pillTxt">Waiting…</span></span><select data-k="devSel" hidden></select><span class="dim" data-k="devAddr"></span><span class="sp"></span><button type="button" data-act="snap">Refresh</button></header><div class="hdr">${stCard('Battery', 'soc', '<div class="tr"><div class="fl" data-k="socBar" style="width:0%"></div></div>')}${stCard('Remaining', 'rem', '<span class="dim" data-k="temp">Temp —</span>')}${stCard('Total Output', 'outW', '<span class="dim" data-k="outSub">AC —</span>')}${stCard('Total Input', 'inW', '<span class="dim" data-k="inSub">AC — · Solar —</span>')}</div><nav role="tablist"><button type="button" role="tab" tabindex="0" aria-selected="true" data-tab="power">Outputs &amp; Charging</button><button type="button" role="tab" tabindex="0" aria-selected="false" data-tab="settings">Settings</button></nav><div class="nt" data-k="note"></div><main><div class="p" role="tabpanel" data-pane="power"><section><h4>Outputs &amp; Display</h4>${sw('ac_output_enabled', 'AC Output')}${sw('car_output_enabled', 'Car Output')}${sw('screen_enabled', 'Display')}${sel('ambient_light', 'Ambient Light', '0:Off,1:Low,2:Mid,3:High,4:SOS')}</section><section><h4>AC Charging</h4>${sel('ac_charge_power_w', 'AC Charge Limit', CHG_W)}${sw('ultra_fast_charging', 'Ultra-Fast Charging')}</section><section><h4>Shutoff Timers</h4>${tmr('ac_countdown_s', 'AC Timer', 'acTmr', 'acIn')}${tmr('car_countdown_s', 'DC Timer', 'dcTmr', 'dcIn')}</section></div><div class="p" role="tabpanel" data-pane="settings"><section><h4>Timeouts &amp; Display</h4>${sel('device_timeout_min', 'Device Auto-Off', '0:Never,30:30 min,60:1 h,120:2 h,240:4 h,360:6 h,720:12 h,1440:24 h')}${sel('screen_timeout_s', 'Screen Auto-Off', '20:20 s,30:30 s,60:1 min,300:5 min,1800:30 min')}${sel('lcd_brightness', 'Screen Brightness', '1:Low,2:Mid,3:High')}${sel('temp_unit', 'Temp Unit', '0:°C,1:°F')}</section><section><h4>Power Behavior</h4>${sw('car_power_saving', 'Car Power Saving')}${sw('smart_ac_output', 'Smart AC Output')}${sw('output_port_memory', 'Output Port Memory')}</section></div><details data-k="rawBox"><summary>Raw Telemetry (<span data-k="rawCnt">0</span>)</summary><table><tbody data-k="rawBody"></tbody></table></details></main></div>`;
   }
 
   _wire() {
@@ -205,7 +169,8 @@ export class SolixC1000Window {
     this.t('outSub', `AC ${s.ac_output_power_w ?? '—'} W`);
     this.t('inW', s.total_input_power_w != null ? `${s.total_input_power_w} W` : '—');
     this.t('inSub', `AC ${s.ac_input_power_w ?? '—'} W · Solar ${s.solar_input_power_w ?? '—'} W`);
-    this.el.querySelectorAll('[data-set]').forEach((c) => { const f = c.dataset.set; if (s[f] === undefined) return; if (c.dataset.b) { c.checked = !!Number(s[f]); this.t(`l_${f}`, c.checked ? 'On' : 'Off'); } else c.value = String(s[f]); });
+    const ae = globalThis.document?.activeElement, busy = (c) => ae === c || c.hasAttribute?.('data-nav-editing');
+    this.el.querySelectorAll('[data-set]').forEach((c) => { const f = c.dataset.set; if (s[f] === undefined) return; if (c.dataset.b) { c.checked = !!Number(s[f]); this.t(`l_${f}`, c.checked ? 'On' : 'Off'); } else if (!busy(c)) c.value = String(s[f]); });
     const now = Date.now();
     for (const [f, k] of TMRS) { if (s[f] !== undefined) this._tmr[f] = { left: Math.max(0, Math.round(Number(s[f]) || 0)), at: now }; else delete this._tmr[f]; this.t(k, formatTimer(this._liveTimer(f))); }
     this.t('rawCnt', String(Object.keys(s).length));
@@ -229,7 +194,7 @@ export function register(app, savedState) {
   app.addWindow?.(WIN_ID, { title: 'SOLIX C1000', short: 'SOLIX C1000', group: 'Anker' }, (el) => {
     const win = new SolixC1000Window(el, app, box.saved);
     box.win = win; box.saved = null;
-    const off = app.ui?.registerHints?.(WIN_ID, () => [{ keys: 'H/J/K/L', label: 'controls' }, { keys: '←/→', label: 'tabs' }, { keys: 'Space/Enter', label: win._tab === 'power' ? 'toggle/timer' : 'toggle/select' }, { keys: 'Alt+HJKL', label: 'window' }]);
+    const off = app.ui?.registerHints?.(WIN_ID, () => [{ keys: 'H/J/K/L', label: 'controls' }, { keys: '←/→', label: 'tabs' }, { keys: 'Space', label: win._tab === 'power' ? 'toggle/open/adjust' : 'toggle/open' }, { keys: '0-9', label: 'timer min' }, { keys: 'Alt+HJKL', label: 'window' }]);
     if (off) win._offs.push(off);
     return win;
   });

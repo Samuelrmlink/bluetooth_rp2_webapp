@@ -496,3 +496,108 @@ test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus
     assert.equal(disposedHints, 1);
   }
 });
+
+test('Anker PEX UIs obey Browse-vs-Edit Mode: [data-nav-editing] styles, non-clobbering telemetry, numeric Enter submit, and Space slider adjust', async () => {
+  const { handleFieldKey, isFieldEditing } = await import('../../js/nav.js');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+  for (const rel of [
+    'pex/modules/drivers/anker_web/a1761/index.js',
+    'pex/modules/drivers/anker_web/a2687/index.js',
+    'pex/modules/drivers/anker_web/index.js',
+    'pex/modules/anker_sim/web/index.js',
+  ]) {
+    const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+    assert.match(src, /\[data-nav-editing\]/, `${rel} must style [data-nav-editing]`);
+  }
+
+  // 1. A1761: numeric timer input (acIn) + live telemetry non-clobbering on focused select
+  {
+    const env = makeMockApp(async () => ({ ok: true }));
+    const el = makeMockEl();
+    a1761.register(env.app);
+    env.added[0].factory(el);
+    try {
+      env.emit('profile.anker.telemetry', {
+        full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761',
+        ac_charge_power_w: 600,
+      });
+
+      const acIn = {
+        tagName: 'INPUT', type: 'number', value: '30', min: '1', max: '1440', step: '1',
+        dataset: { k: 'acIn' }, _attrs: new Map(),
+        getAttribute(k) { return this._attrs.get(k) ?? null; },
+        setAttribute(k, v) { this._attrs.set(k, String(v)); },
+        removeAttribute(k) { this._attrs.delete(k); },
+        hasAttribute(k) { return this._attrs.has(k); },
+        dispatchEvent() { return true; },
+      };
+
+      // Browse mode: j/k do not modify value
+      assert.equal(handleFieldKey({ key: 'j', code: 'KeyJ', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, acIn), false);
+      assert.equal(acIn.value, '30');
+
+      // Typing digits clears '30' and enters multi-digit typing mode -> '45'
+      assert.equal(handleFieldKey({ key: '4', code: 'Digit4', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, acIn), 'consumed');
+      assert.equal(acIn.value, '4');
+      assert.equal(isFieldEditing(acIn), true);
+      assert.equal(handleFieldKey({ key: '5', code: 'Digit5', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, acIn), false);
+      acIn.value = '45';
+
+      // Enter exits Edit Mode (returns false so a1761 keydown listener commits timer!)
+      const enterRes = handleFieldKey({ key: 'Enter', code: 'Enter', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, acIn);
+      assert.equal(enterRes, false);
+      assert.equal(isFieldEditing(acIn), false);
+      el.dispatch('keydown', { target: acIn, key: 'Enter', code: 'Enter', preventDefault() {}, stopPropagation() {} });
+      await new Promise((r) => setTimeout(r, 0));
+      const sets = env.calls.filter((c) => c.op === 'anker.set');
+      assert.equal(sets.length, 1);
+      assert.deepEqual(sets[0].params, { device: 'E8:EE:CC:00:00:01', field: 'ac_countdown_s', value: 2700 });
+    } finally {
+      a1761.unregister(env.app);
+    }
+  }
+
+  // 2. A2687: range slider (blSlider) requires Space to adjust and telemetry does not clobber editing controls
+  {
+    const env = makeMockApp(async () => ({ ok: true }));
+    const el = makeMockEl();
+    a2687.register(env.app);
+    env.added[0].factory(el);
+    try {
+      const bl = el.querySelector('[data-k="blSlider"]');
+      bl.tagName = 'INPUT'; bl.type = 'range'; bl.min = '25'; bl.max = '100'; bl.step = '5'; bl.value = '50';
+      bl._attrs = new Map();
+      bl.getAttribute = (k) => bl._attrs.get(k) ?? null;
+      bl.setAttribute = (k, v) => bl._attrs.set(k, String(v));
+      bl.removeAttribute = (k) => bl._attrs.delete(k);
+      bl.hasAttribute = (k) => bl._attrs.has(k);
+      bl.dispatchEvent = () => true;
+
+      // Browse mode: l/k pass through without stepping slider
+      assert.equal(handleFieldKey({ key: 'l', code: 'KeyL', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, bl), false);
+      assert.equal(bl.value, '50');
+
+      // Space enters Adjust Mode; k increments slider by step (50 -> 55)
+      assert.equal(handleFieldKey({ key: ' ', code: 'Space', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, bl), 'consumed');
+      assert.equal(isFieldEditing(bl), true);
+      assert.equal(handleFieldKey({ key: 'k', code: 'KeyK', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, bl), 'consumed');
+      assert.equal(bl.value, '55');
+
+      // Incoming telemetry must NOT overwrite blSlider while data-nav-editing is set
+      env.emit('profile.anker.telemetry', {
+        full: true, addr: '7C:E9:13:00:00:01', product_code: 'A2687', backlight_pct: 25,
+      });
+      assert.equal(bl.value, '55', 'telemetry must not clobber slider during [data-nav-editing]');
+
+      // Space exits Adjust Mode
+      assert.equal(handleFieldKey({ key: ' ', code: 'Space', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }, bl), 'consumed');
+      assert.equal(isFieldEditing(bl), false);
+    } finally {
+      a2687.unregister(env.app);
+    }
+  }
+});

@@ -62,6 +62,7 @@ function acquireStyle() {
 .asim-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 3px 8px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); background: var(--bg2, transparent); }
 .asim-spacer { flex: 1 1 auto; }
 body[data-kbd] .asim-win :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+.asim-win [data-nav-editing] { outline: 2px solid var(--accent, #56b4e9) !important; outline-offset: 1px; }
 body[data-kbd] .asim-row:focus-visible,
 body[data-kbd] .asim-tbl tr[data-cat-idx]:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -1px; background: rgba(79,208,127,0.12); }
 `;

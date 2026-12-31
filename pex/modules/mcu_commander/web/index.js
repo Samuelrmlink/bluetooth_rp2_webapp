@@ -98,6 +98,7 @@ function ensureStyle() {
 .mcu-tab:hover { color: var(--fg); }
 .mcu-tab.active, .mcu-tab[aria-selected="true"] { color: var(--fg); background: var(--bg); border-color: var(--border); font-weight: 600; }
 body[data-kbd] .mcu-pane :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+.mcu-pane [data-nav-editing] { outline: 2px solid var(--accent, #56b4e9) !important; outline-offset: 1px; }
 body[data-kbd] .mcu-pane .mcu-file:focus-visible,
 body[data-kbd] .mcu-pane .mcu-bit:focus-visible,
 body[data-kbd] .mcu-pane .mcu-log:focus-visible,
@@ -662,11 +663,12 @@ class McuRttTab {
     q('.mr-copy').addEventListener('click', () => navigator.clipboard?.writeText?.(this._out.textContent));
     q('.mcu-rtt-in').addEventListener('submit', (e) => { e.preventDefault(); this.send(); });
     this._cmd.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowUp' && this._hist.length) {
+      const editing = this._cmd.hasAttribute?.('data-nav-editing');
+      if (editing && e.key === 'ArrowUp' && this._hist.length) {
         e.preventDefault();
         this._hix = Math.min(this._hist.length - 1, this._hix + 1);
         this._cmd.value = this._hist[this._hist.length - 1 - this._hix];
-      } else if (e.key === 'ArrowDown') {
+      } else if (editing && e.key === 'ArrowDown') {
         e.preventDefault();
         this._hix = Math.max(-1, this._hix - 1);
         this._cmd.value = this._hix < 0 ? '' : this._hist[this._hist.length - 1 - this._hix];
@@ -695,6 +697,7 @@ class McuRttTab {
         e.preventDefault();
         e.stopPropagation();
         focusSafe(this._cmd);
+        this._cmd?.setAttribute?.('data-nav-editing', 'edit');
       }
     });
     this._pane.addEventListener('keydown', (e) => {
@@ -712,6 +715,7 @@ class McuRttTab {
         e.preventDefault();
         e.stopPropagation();
         focusSafe(this._cmd);
+        this._cmd?.setAttribute?.('data-nav-editing', 'edit');
       } else if (e.key === 'c' && !e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();

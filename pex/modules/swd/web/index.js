@@ -91,6 +91,7 @@ function acquireStyle() {
 .rtt-log-item { cursor: pointer; }
 .rtt-log-item.sel, .rtt-log-item:focus-within { border-color: var(--green, #4fd07f); background: rgba(79,208,127,0.08); }
 body[data-kbd] .rtt-win :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+.rtt-win [data-nav-editing] { outline: 2px solid var(--accent, #56b4e9) !important; outline-offset: 1px; }
 body[data-kbd] .rtt-win .rtt-term:focus-visible,
 body[data-kbd] .rtt-win .rtt-log-item:focus-visible,
 body[data-kbd] .rtt-win .rtt-ch:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -2px; }
@@ -901,11 +902,12 @@ export class RttViewerWindow {
     });
     this._q('.ri-ctrlc').addEventListener('click', () => this.sendRawHex('03'));
     this._cmd.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowUp' && this._hist.length) {
+      const editing = this._cmd.hasAttribute?.('data-nav-editing');
+      if (editing && e.key === 'ArrowUp' && this._hist.length) {
         e.preventDefault();
         this._hix = Math.min(this._hist.length - 1, this._hix + 1);
         this._cmd.value = this._hist[this._hist.length - 1 - this._hix];
-      } else if (e.key === 'ArrowDown') {
+      } else if (editing && e.key === 'ArrowDown') {
         e.preventDefault();
         this._hix = Math.max(-1, this._hix - 1);
         this._cmd.value = this._hix < 0 ? '' : this._hist[this._hist.length - 1 - this._hix];
@@ -1030,11 +1032,13 @@ export class RttViewerWindow {
       e.preventDefault();
       e.stopPropagation();
       focusSafe(this._cmd);
+      this._cmd?.setAttribute?.('data-nav-editing', 'edit');
       this.app?.ui?.refreshHints?.();
     } else if (e.key === '/' && !e.shiftKey) {
       e.preventDefault();
       e.stopPropagation();
       focusSafe(this._filter);
+      this._filter?.setAttribute?.('data-nav-editing', 'edit');
       this._filter.select?.();
       this.app?.ui?.refreshHints?.();
     } else if (e.key === 'c' && !e.shiftKey) {

@@ -16,30 +16,7 @@ function acquireStyle() {
   if (!doc || doc.getElementById(STYLE_ID)) return;
   const st = doc.createElement('style');
   st.id = STYLE_ID;
-  st.textContent =
-    '.p6{--b:1px solid var(--border);display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:12px;background:var(--bg);color:var(--fg)}' +
-    '.p6 header,.p6 nav,.p6 .cd,.p6 section,.p6 details{background:var(--bg2,transparent)}' +
-    '.p6 header,.p6 nav{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:5px 8px;border-bottom:var(--b)}' +
-    '.p6 nav{padding-bottom:0;gap:4px}.p6 nav button{padding:4px 10px;border:1px solid transparent;border-bottom:0;border-radius:4px 4px 0 0;background:none;color:var(--dim);cursor:pointer}' +
-    '.p6 nav button.on{background:var(--bg);color:var(--fg);border-color:var(--border);font-weight:600}' +
-    '.p6 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:99px;border:var(--b);font-size:11px}' +
-    '.p6 .dot{width:7px;height:7px;border-radius:50%;background:var(--dim)}.p6 .pill.on .dot{background:#4fd07f}.p6 .pill.warn .dot{background:#e5c07b}' +
-    '.p6 .tot{font:600 12px monospace;padding:2px 7px;border-radius:4px;border:var(--b);background:var(--bg)}' +
-    '.p6 .sp{flex:1}.p6 .dim{font-size:10.5px;color:var(--dim)}.p6 .m{font-family:monospace}' +
-    '.p6 .nt{padding:4px 8px;font-size:11px;border-bottom:var(--b)}.p6 .nt:empty{display:none}.p6 .nt.ok{color:#4fd07f}.p6 .nt.err,.p6 .err{color:#e06c75}' +
-    '.p6 main,.p6 .p.on,.p6 .cd,.p6 section{display:flex;flex-direction:column;gap:6px}.p6 main{flex:1;min-height:0;overflow:auto;padding:8px}.p6 .p{display:none}' +
-    '.p6 .cds{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:7px}' +
-    '.p6 .cd,.p6 section,.p6 details{border:var(--b);border-radius:6px;padding:6px 8px}' +
-    '.p6 .cd[data-st="charging"]{border-color:rgba(79,208,127,.55)}.p6 .cd[data-st="off"]{opacity:.75}' +
-    '.p6 .chd{display:flex;align-items:center;gap:5px}.p6 .bd{font-size:10px;padding:1px 5px;border-radius:4px;border:var(--b);color:var(--dim)}' +
-    '.p6 .bd.chg{border-color:rgba(79,208,127,.55);color:#4fd07f}.p6 .bd.cbl{border-color:rgba(97,175,239,.5);color:#7cc4fa}' +
-    '.p6 .w{font:700 18px/1.1 monospace}.p6 h4{margin:0;font-size:11.5px;border-bottom:var(--b);padding-bottom:3px}' +
-    '.p6 .r{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:5px}.p6 .g,.p6 label{display:inline-flex;align-items:center;gap:5px}' +
-    '.p6 label{cursor:pointer}.p6 input[type=checkbox]{accent-color:#4fd07f}.p6 input[type=range]{accent-color:#61afef}' +
-    '.p6 select,.p6 input[type=number]{font:inherit;background:var(--bg);color:var(--fg);border:var(--b);border-radius:4px;padding:3px 6px}.p6 input[type=number]{width:52px}' +
-    '.p6 summary{cursor:pointer;font-size:11px;color:var(--dim)}.p6 table{width:100%;border-collapse:collapse;margin-top:4px;font:11px monospace}' +
-    '.p6 td{padding:2px 4px;border-top:var(--b);word-break:break-all}.p6 td:first-child{color:var(--dim);width:44%}' +
-    'body[data-kbd] .p6 :focus-visible{outline:2px solid var(--green,#4fd07f);outline-offset:1px}';
+  st.textContent = `.p6{--b:1px solid var(--border);display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:12px;background:var(--bg);color:var(--fg)}.p6 header,.p6 nav,.p6 .cd,.p6 section,.p6 details{background:var(--bg2,transparent)}.p6 header,.p6 nav{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:5px 8px;border-bottom:var(--b)}.p6 nav{padding-bottom:0;gap:4px}.p6 nav button{padding:4px 10px;border:1px solid transparent;border-bottom:0;border-radius:4px 4px 0 0;background:none;color:var(--dim);cursor:pointer}.p6 nav button.on{background:var(--bg);color:var(--fg);border-color:var(--border);font-weight:600}.p6 .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:99px;border:var(--b);font-size:11px}.p6 .dot{width:7px;height:7px;border-radius:50%;background:var(--dim)}.p6 .pill.on .dot{background:#4fd07f}.p6 .pill.warn .dot{background:#e5c07b}.p6 .tot{font:600 12px monospace;padding:2px 7px;border-radius:4px;border:var(--b);background:var(--bg)}.p6 .sp{flex:1}.p6 .dim{font-size:10.5px;color:var(--dim)}.p6 .m{font-family:monospace}.p6 .nt{padding:4px 8px;font-size:11px;border-bottom:var(--b)}.p6 .nt:empty{display:none}.p6 .nt.ok{color:#4fd07f}.p6 .nt.err,.p6 .err{color:#e06c75}.p6 main,.p6 .p.on,.p6 .cd,.p6 section{display:flex;flex-direction:column;gap:6px}.p6 main{flex:1;min-height:0;overflow:auto;padding:8px}.p6 .p{display:none}.p6 .cds{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:7px}.p6 .cd,.p6 section,.p6 details{border:var(--b);border-radius:6px;padding:6px 8px}.p6 .cd[data-st="charging"]{border-color:rgba(79,208,127,.55)}.p6 .cd[data-st="off"]{opacity:.75}.p6 .chd{display:flex;align-items:center;gap:5px}.p6 .bd{font-size:10px;padding:1px 5px;border-radius:4px;border:var(--b);color:var(--dim)}.p6 .bd.chg{border-color:rgba(79,208,127,.55);color:#4fd07f}.p6 .bd.cbl{border-color:rgba(97,175,239,.5);color:#7cc4fa}.p6 .w{font:700 18px/1.1 monospace}.p6 h4{margin:0;font-size:11.5px;border-bottom:var(--b);padding-bottom:3px}.p6 .r{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:5px}.p6 .g,.p6 label{display:inline-flex;align-items:center;gap:5px}.p6 label{cursor:pointer}.p6 input[type=checkbox]{accent-color:#4fd07f}.p6 input[type=range]{accent-color:#61afef}.p6 select,.p6 input[type=number]{font:inherit;background:var(--bg);color:var(--fg);border:var(--b);border-radius:4px;padding:3px 6px}.p6 input[type=number]{width:52px}.p6 summary{cursor:pointer;font-size:11px;color:var(--dim)}.p6 table{width:100%;border-collapse:collapse;margin-top:4px;font:11px monospace}.p6 td{padding:2px 4px;border-top:var(--b);word-break:break-all}.p6 td:first-child{color:var(--dim);width:44%}body[data-kbd] .p6 :focus-visible{outline:2px solid var(--green,#4fd07f);outline-offset:1px}.p6 [data-nav-editing]{outline:2px solid var(--accent,#56b4e9)!important;outline-offset:1px}`;
   doc.head.appendChild(st);
 }
 
@@ -252,7 +229,8 @@ export class Prime160Window {
   }
 
   _sync() {
-    const rec = this._devices.get(this._addr), s = rec?.sample || {};
+    const rec = this._devices.get(this._addr), s = rec?.sample || {}, ae = globalThis.document?.activeElement;
+    const busy = (c) => ae === c || c?.hasAttribute?.('data-nav-editing');
     this._sample = s;
     this.$('pill').className = !rec ? 'pill' : rec.online ? 'pill on' : 'pill warn';
     this.t('pillTxt', !rec ? 'Waiting…' : rec.online ? 'Prime 160W Live' : 'Offline');
@@ -270,26 +248,25 @@ export class Prime160Window {
       if (on !== undefined) { cb.checked = !!Number(on); this.t(`on${n}`, cb.checked ? 'On' : 'Off'); }
       const rem = s[`c${n}_timer_remain_s`] ?? (ctl?.countdown_active ? ctl.countdown_remain_s : 0);
       this.t(`tr${n}`, rem ? `Off in ${formatTimer(rem)}` : 'Timer Off');
-      const tv = s[`c${n}_timer_s`] ?? (ctl?.countdown_active ? ctl.countdown_s : 0);
-      if (TMR_VALS.includes(Number(tv))) this.q(`[data-ptmr="${n}"]`).value = String(Number(tv));
+      const tv = s[`c${n}_timer_s`] ?? (ctl?.countdown_active ? ctl.countdown_s : 0), ts = this.q(`[data-ptmr="${n}"]`);
+      if (TMR_VALS.includes(Number(tv)) && !busy(ts)) ts.value = String(Number(tv));
     }
-    const mode = s.charging_protocol;
-    if (mode != null) this.$('modeSel').value = String(mode);
+    const mode = s.charging_protocol, ms = this.$('modeSel');
+    if (mode != null && !busy(ms)) ms.value = String(mode);
     this.$('fixedRow').hidden = Number(mode) !== 1;
     this.$('customBox').hidden = Number(mode) !== 2;
     this.t('modeNote', mode == null ? '' : Number(mode) === 0 ? 'AI shares 160 W dynamically.' : Number(mode) === 1 ? 'Standard uses fixed allocation.' : `Custom profile #${s.custom_mode_number ?? 1}.`);
-    const ae = globalThis.document?.activeElement;
     if (s.custom_power && typeof s.custom_power === 'object' && !this._customDirty) {
-      for (const n of [1, 2, 3]) { const w = s.custom_power[`c${n}_w`]; if (w != null) { const r = this.q(`[data-cwr="${n}"]`), num = this.q(`[data-cwn="${n}"]`); if (ae !== r) r.value = String(w); if (ae !== num) num.value = String(w); } }
+      for (const n of [1, 2, 3]) { const w = s.custom_power[`c${n}_w`]; if (w != null) { const r = this.q(`[data-cwr="${n}"]`), num = this.q(`[data-cwn="${n}"]`); if (!busy(r)) r.value = String(w); if (!busy(num)) num.value = String(w); } }
       this.$('customAuto').checked = !!s.custom_power.auto_exit;
       this._updateCustom();
     }
-    if (s.backlight_pct != null) { const bl = this.$('blSlider'); if (ae !== bl) bl.value = String(s.backlight_pct); this.t('blVal', `${s.backlight_pct}%`); }
+    if (s.backlight_pct != null) { const bl = this.$('blSlider'); if (!busy(bl)) bl.value = String(s.backlight_pct); this.t('blVal', `${s.backlight_pct}%`); }
     this.el.querySelectorAll('[data-set]').forEach((c) => {
       const f = c.dataset.set;
       if (s[f] === undefined) return;
       if (c.dataset.b) { c.checked = !!Number(s[f]); this.t(`l_${f}`, c.checked ? 'On' : 'Off'); }
-      else c.value = String(s[f]);
+      else if (!busy(c)) c.value = String(s[f]);
     });
     const err = s.error_code;
     this.t('errCode', err == null ? '—' : Number(err) === 0 ? '0 (OK)' : `0x${Number(err).toString(16)}`);
@@ -323,8 +300,9 @@ export function register(app, savedState) {
     const win = new Prime160Window(el, app, box.saved);
     box.win = win; box.saved = null;
     const off = app.ui?.registerHints?.(WIN_ID, () => [
-      { keys: 'H/J/K/L', label: 'ports & controls' }, { keys: '←/→', label: 'tabs/slider' },
-      { keys: 'Space/Enter', label: win._tab === 'ports' ? 'toggle/select' : 'adjust/select' }, { keys: 'Alt+HJKL', label: 'window' },
+      { keys: 'H/J/K/L', label: 'ports & controls' }, { keys: '←/→', label: 'tabs' },
+      { keys: 'Space', label: win._tab === 'ports' ? 'toggle/open/adjust' : 'adjust/open' },
+      { keys: '0-9', label: 'watts' }, { keys: 'Alt+HJKL', label: 'window' },
     ]);
     if (off) win._offs.push(off);
     return win;

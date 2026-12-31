@@ -101,6 +101,7 @@ function acquireStyle() {
 .apair-win button.danger { border-color: rgba(224,108,117,0.5); color: #e06c75; }
 body[data-kbd] .apair-win :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
 body[data-kbd] .apair-card:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; border-color: var(--green, #4fd07f); }
+.apair-win [data-nav-editing] { outline: 2px solid var(--accent, #56b4e9) !important; outline-offset: 1px; }
 `;
   document.head.appendChild(st);
 }

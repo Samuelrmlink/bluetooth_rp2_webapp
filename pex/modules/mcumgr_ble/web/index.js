@@ -61,6 +61,7 @@ function ensureStyle() {
 .mble-prog > div { height: 100%; width: 0%; background: var(--green); transition: width 0.1s linear; }
 .mble-log { margin: 0; flex: 1 1 120px; min-height: 100px; overflow: auto; background: #0c0e12; color: #d8dee9; border: 1px solid var(--border); border-radius: 3px; padding: 6px 8px; font: 11.5px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
 body[data-kbd] .mble :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+.mble [data-nav-editing] { outline: 2px solid var(--accent, #56b4e9) !important; outline-offset: 1px; }
 body[data-kbd] .mble .mble-item:focus-visible,
 body[data-kbd] .mble .mble-slot:focus-visible,
 body[data-kbd] .mble .mble-log:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -2px; }

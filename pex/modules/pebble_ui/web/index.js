@@ -2201,6 +2201,9 @@ function acquireStyle() {
 body[data-kbd] .pui-win :focus-visible,
 body[data-kbd] .pui-builder :focus-visible,
 body[data-kbd] .pui-insp :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+.pui-win [data-nav-editing],
+.pui-builder [data-nav-editing],
+.pui-insp [data-nav-editing] { outline: 2px solid var(--accent, #56b4e9) !important; outline-offset: 1px; }
 body[data-kbd] .pui-grid-tbl tr[data-row-key]:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -2px; background: rgba(79,208,127,0.14); }
 body[data-kbd] .pui-el-row:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; border-color: var(--green, #4fd07f); }
 body[data-kbd] .pui-canvas:focus-visible,
