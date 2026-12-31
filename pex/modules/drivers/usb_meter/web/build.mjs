@@ -106,7 +106,7 @@ await buildBundle('src/index.js', 'index.js', {
   externalTsgraph: false,
 });
 await buildBundle('src/graph-bundle.js', 'graph.js', {
-  externalSqlite: false,
+  externalSqlite: true,
   externalGraph: false,
   externalLogDialog: true,
   stubGraphDeps: false,

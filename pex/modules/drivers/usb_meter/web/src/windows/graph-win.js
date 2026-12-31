@@ -10,7 +10,9 @@
 import { AdaptiveChartGroup, WINDOW_OPTIONS, ENERGY_CHANNEL_ID, ENERGY_CHANNEL_SPEC } from '../chart.js';
 import { WIN_IDS } from '../state.js';
 import { TIERS } from '../log/planner.js';
-import { chooseViewportTier, sourceTiersMask } from '../log/viewport-loader.js';
+import { chooseViewportTier, sessionBoundsFor, sourceTiersMask } from '../log/viewport-loader.js';
+import { openCaptureFile, describeCapture } from '../capture.js';
+import { toast } from '../host-deps.js';
 import { formatSpanLabel, nearestWindowIndex } from '../../../../../../../web/js/libs/tsgraph/src/config.js';
 import { attachGraphKeyboard, standardGraphHints } from '../../../../../../../web/js/libs/tsgraph/src/keyboard.js';
 import { MenuBar } from '../../../../../../../web/js/controls/menubar.js';
@@ -132,6 +134,7 @@ export class UsbMeterGraphWindow {
     this._windowIdx = nearestWindowIndex(this._prefs.windowSeconds);
     this._syncingSlider = false;
     this._sourceId = '';
+    this._sdNeedsInitialFit = '';
     this._lastStatusText = '';
     this._continueTimer = null;
     this._continueRetries = 0;
@@ -163,6 +166,13 @@ export class UsbMeterGraphWindow {
 
     this._statusEl = document.createElement('span');
     this._statusEl.className = 'um-g-status um-g-status-slot dim';
+
+    this._fileIn = document.createElement('input');
+    this._fileIn.type = 'file';
+    this._fileIn.accept = '.csv,.sqlite,.db,.sqlite3';
+    this._fileIn.hidden = true;
+    this.el.appendChild(this._fileIn);
+    this._fileIn.addEventListener('change', () => this._onLocalFile());
 
     // Window slider widget (lives inside View -> Show -> Time Window submenu)
     this._slider = document.createElement('input');
@@ -215,6 +225,7 @@ export class UsbMeterGraphWindow {
     this.chart.histProvider = (a, b, plotPx) => this.store.histChunksForSession(this.store.getSource(), a, b, plotPx);
     this.chart.bandsProvider = (a, b, plotPx) => this.store.bandsForSession(this.store.getSource(), a, b, plotPx);
     this.chart.holesProvider = () => this.store.getSource()?.ringHoles || null;
+    this.chart.boundsProvider = () => sessionBoundsFor(this.store.getSource());
 
     this._wireControls();
     this._kbd = attachGraphKeyboard(this.chart, {
@@ -273,6 +284,19 @@ export class UsbMeterGraphWindow {
         }
         return;
       }
+      if (reason === 'logs') {
+        this._rebuildSdOpenSubmenu();
+        this.menuBar?.sync();
+        return;
+      }
+      if (reason === 'sd-bounds' || reason === 'backlog') {
+        const cur = this.store.getSource();
+        if (cur && cur.kind === 'sd' && this._sdNeedsInitialFit === cur.id && cur.meta?.t_end_us > cur.meta?.t_start_us) {
+          this._fitSdSourceRange(cur);
+        }
+        this.chart.dirty = true;
+        return;
+      }
       if (reason === 'samples' && !this.chart.live) {
         const cur = this.store.getSource();
         const lv = this.chart.lastView;
@@ -305,10 +329,15 @@ export class UsbMeterGraphWindow {
       {
         id: 'file',
         label: 'File',
-        title: 'Open captures and export logs',
+        title: 'Open SD card captures, local files, and export logs',
         items: [
-          { act: 'open-log', label: 'Open Local Capture…', icon: 'upload', short: 'Open' },
+          { sub: 'sd-open', label: 'Open from SD Card', open: false, items: [] },
+          { act: 'open-sd-dialog', label: 'Browse SD Captures…', short: 'SD Logs' },
+          '-',
+          { act: 'open-local', label: 'Open Local Capture…', icon: 'upload', short: 'Open' },
           { act: 'open-export', label: 'Export CSV / Manage Logs…', icon: 'download', short: 'Export' },
+          '-',
+          { act: 'close-capture', label: 'Close Current Capture', short: 'Close' },
         ],
       },
       buildDataMenuSpec({ includeResetWh: false }),
@@ -382,7 +411,12 @@ export class UsbMeterGraphWindow {
   }
 
   _onOpenMenu(which) {
-    if (which === 'data') {
+    if (which === 'file') {
+      this._rebuildSdOpenSubmenu();
+      if (!this.store.sdLogs?.sessions?.length && this.store.ws?.connected) {
+        this.store.refreshSdLogs(false);
+      }
+    } else if (which === 'data') {
       this._rebuildMetersSubmenu();
       this._rebuildRatesSubmenu();
     } else if (which === 'view') {
@@ -396,6 +430,12 @@ export class UsbMeterGraphWindow {
     const cur = this.store.getSource();
     const isMeter = !!(cur && cur.kind === 'meter' && !cur.desc.isBootloader);
     populateSharedMeterStates(s, this.store, cur);
+    const isOfflineCap = !!(cur && (cur.kind === 'sd' || cur.kind === 'offline'));
+    s.set('close-capture', { disabled: !isOfflineCap });
+    for (const row of this.store.sdLogs?.sessions || []) {
+      const id = `sd:${row.serial || ''}/${row.session_id}`;
+      s.set(`sdopen:${row.serial || ''}/${row.session_id}`, { checked: cur?.id === id });
+    }
 
     // View menu
     s.set('live', { disabled: !isMeter, checked: !!(isMeter && this.chart?.live) });
@@ -505,6 +545,39 @@ export class UsbMeterGraphWindow {
   async _onMenuAction(act) {
     const src = this.store.getSource();
     const isMeter = !!(src && src.kind === 'meter' && !src.desc.isBootloader);
+
+    if (act === 'open-sd-dialog') {
+      this.store.openLogDialog(src, { focus: 'sessions' });
+      return;
+    }
+    if (act === 'open-local') {
+      this._fileIn?.click?.();
+      return;
+    }
+    if (act === 'sd-refresh') {
+      this.store.refreshSdLogs(true);
+      return;
+    }
+    if (act.startsWith('sdopen:')) {
+      const key = act.slice(7);
+      const entry = (this.store.sdLogs?.sessions || []).find((r) => `${r.serial || ''}/${r.session_id}` === key);
+      if (entry) {
+        try {
+          await this.store.openSdSession(entry);
+          this._syncSource();
+        } catch (err) {
+          toast(`Open SD log failed: ${err?.message || err}`);
+        }
+      }
+      return;
+    }
+    if (act === 'close-capture') {
+      if (src && (src.kind === 'sd' || src.kind === 'offline')) {
+        this.store.removeOfflineSession(src.id);
+        this._syncSource();
+      }
+      return;
+    }
 
     const handled = await handleSharedMeterAction(act, {
       store: this.store,
@@ -648,6 +721,75 @@ export class UsbMeterGraphWindow {
       if (this._syncingSlider) return;
       this._triggerViewportLoad({ immediate: true });
     });
+  }
+
+  _rebuildSdOpenSubmenu() {
+    const rows = this.store.sdLogs?.sessions || [];
+    const cur = this.store.getSource();
+    const items = [];
+    if (this.store.sdLogs?.scanning && !rows.length) {
+      items.push({ act: 'sd-scanning', label: 'Scanning SD card…', disabled: true });
+    } else if (!rows.length) {
+      items.push({ act: 'sd-none', label: 'No SD captures found', disabled: true });
+    } else {
+      const maxMenu = 20;
+      for (const r of rows.slice(0, maxMenu)) {
+        const key = `${r.serial || ''}/${r.session_id}`;
+        const id = `sd:${key}`;
+        const mb = (Number(r.mlog_bytes) || 0) / 1048576;
+        const sizeStr = mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round((Number(r.mlog_bytes) || 0) / 1024))} KB`;
+        const tag = r.active ? '● ' : '';
+        const who = r.model || r.serial || 'Meter';
+        items.push({
+          act: `sdopen:${key}`,
+          label: `${tag}${who} · ${r.session_id} (${sizeStr})`,
+          radio: 'sd-capture',
+          checked: cur?.id === id,
+        });
+      }
+      if (rows.length > maxMenu) {
+        items.push({ act: 'open-sd-dialog', label: `All ${rows.length} SD Captures…` });
+      }
+    }
+    items.push('-');
+    items.push({ act: 'sd-refresh', label: this.store.sdLogs?.scanning ? 'Scanning SD card…' : 'Refresh SD List', disabled: !!this.store.sdLogs?.scanning, keepOpen: true });
+    this.menuBar?.setSubmenuItems('file', 'sd-open', items);
+  }
+
+  async _onLocalFile() {
+    const file = this._fileIn?.files?.[0];
+    if (this._fileIn) this._fileIn.value = '';
+    if (!file) return;
+    try {
+      const cap = await openCaptureFile(file);
+      this.store.addOfflineCapture({
+        id: `offline:${file.name}:${Date.now()}`,
+        name: cap.meta?.name || file.name,
+        ring: cap.ring,
+        channels: cap.channels || cap.ring.channels,
+        pd: cap.pd,
+        meta: cap.meta,
+      });
+      toast(`Opened ${describeCapture(cap, file.name)}`);
+      this._syncSource();
+    } catch (err) {
+      toast(`Open failed: ${err?.message || err}`);
+    }
+  }
+
+  _fitSdSourceRange(cur) {
+    if (!cur || cur.kind !== 'sd') return;
+    const tStart = Number(cur.meta?.t_start_us || cur.captureT0Us || 0);
+    const tEnd = Number(cur.meta?.t_end_us || 0);
+    if (!(tEnd > tStart)) return;
+    this._sdNeedsInitialFit = '';
+    const t0 = cur.captureT0Us || tStart;
+    this.chart.setCaptureT0Us(t0);
+    const spanS = Math.max(0.05, (tEnd - tStart) * 1e-6);
+    this.chart.showWholeRange(spanS);
+    this._paintLiveBtn(this.chart.live);
+    this.menuBar?.sync();
+    this.chart.dirty = true;
   }
 
   _rebuildMetersSubmenu() {
@@ -926,18 +1068,35 @@ export class UsbMeterGraphWindow {
 
       if (changed) {
         if (cur.kind === 'meter') {
+          this._sdNeedsInitialFit = '';
+          this.chart.setCaptureT0Us(cur.captureT0Us || cur.desc?.logTStartUs || 0);
           this.chart.setLive(true);
           this._liveBtn.disabled = false;
           this._liveBtn.hidden = false;
+        } else if (cur.kind === 'sd') {
+          this._liveBtn.disabled = true;
+          this._liveBtn.hidden = true;
+          const tStart = Number(cur.meta?.t_start_us || cur.captureT0Us || 0);
+          const tEnd = Number(cur.meta?.t_end_us || 0);
+          if (tEnd > tStart) {
+            this._fitSdSourceRange(cur);
+          } else {
+            this._sdNeedsInitialFit = cur.id;
+            this.chart.setCaptureT0Us(tStart);
+            this.chart.live = false;
+            this.chart.dirty = true;
+          }
         } else {
-          const spanS = (cur.meta?.t_end_us > cur.meta?.t_start_us)
-            ? (cur.meta.t_end_us - cur.meta.t_start_us) * 1e-6
-            : (cur.ring.n > 1 ? (cur.ring.timeAt(cur.ring.n - 1) - cur.ring.timeAt(0)) * 1e-6 : 1);
+          this._sdNeedsInitialFit = '';
+          this.chart.setCaptureT0Us(cur.captureT0Us || (cur.ring.n > 0 ? cur.ring.timeAt(0) : 0));
+          const spanS = cur.ring.n > 1 ? (cur.ring.timeAt(cur.ring.n - 1) - cur.ring.timeAt(0)) * 1e-6 : 1;
           this.chart.showWholeRange(spanS);
           this._liveBtn.disabled = true;
           this._liveBtn.hidden = true;
         }
         this._paintLiveBtn(this.chart.live);
+      } else if (cur.kind === 'sd' && this._sdNeedsInitialFit === cur.id && cur.meta?.t_end_us > cur.meta?.t_start_us) {
+        this._fitSdSourceRange(cur);
       }
 
       if (cur.kind === 'meter' && this._visible && !cur.initialBackfillDone &&
@@ -957,6 +1116,7 @@ export class UsbMeterGraphWindow {
       }
     }
 
+    this._rebuildSdOpenSubmenu();
     this._rebuildMetersSubmenu();
     this._rebuildRatesSubmenu();
     this._rebuildHistorySubmenu();
@@ -1058,6 +1218,13 @@ export class UsbMeterGraphWindow {
           supersedeKey: `viewport-pd:${cur.devId}`,
           priority: 1,
         });
+      } else if (cur.kind === 'sd') {
+        const pol = this.store.transportPolicyForSource(cur);
+        this.store.querySdPdBacklog(cur, view.fromUs, view.toUs, {
+          maxPages: pol.maxPages,
+          supersedeKey: `viewport-pd:${cur.id}`,
+          priority: 1,
+        });
       }
     }
   }
@@ -1065,6 +1232,16 @@ export class UsbMeterGraphWindow {
   _triggerViewportLoad({ immediate = false } = {}) {
     const cur = this.store.getSource();
     if (!cur || (cur.kind !== 'meter' && cur.kind !== 'sd')) return;
+    if (cur.kind === 'sd' && !(cur.meta?.t_end_us > cur.meta?.t_start_us)) {
+      if (!this.store.viewportLoader.getActiveFetch(cur.id)) {
+        this._requestViewportWithContinue(cur, 0, 0, this.chart._shownWidth() || 600, {
+          chMask: this.chart.visibleChannelMask(),
+          immediate: true,
+          maxPages: 1,
+        });
+      }
+      return;
+    }
     const lv = this.chart.lastView;
     if (!lv || !(lv.b > lv.a)) return;
     this._requestViewportWithContinue(cur, lv.a, lv.b, lv.plotPx || this.chart._shownWidth() || 600, {

@@ -92,8 +92,8 @@ export function chooseTier(spanUs, plotPx, availMask = null, tierBias = 2.0, opt
 
 export function isViewportFetchRelevant(active, a, b, targetTier) {
   if (!active) return false;
-  if (targetTier && active.tier !== targetTier) return false;
   if (active.from === 0 && active.to === 0) return true;
+  if (targetTier && active.tier !== targetTier) return false;
   if (!(b > a)) return false;
   return active.from < b && active.to > a;
 }

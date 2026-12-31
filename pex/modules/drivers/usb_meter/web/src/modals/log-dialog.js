@@ -4,6 +4,7 @@
 //   3. Export: session / visible range selector, channel checkboxes, streaming 64 KiB ADC CSV + PD CSV
 
 import { Dialog, askConfirm, toast } from '../host-deps.js';
+import { WIN_IDS } from '../state.js';
 import { CH_ENERGY, chunkFromBatch } from '../log/planner.js';
 import { runExport, downloadBlob } from '../log/export.js';
 import * as idb from '../log/idb.js';
@@ -166,6 +167,23 @@ export class LogDialog {
     }
 
     this._q('sessions').addEventListener('click', async (e) => {
+      const openBtn = e.target.closest?.('[data-open]');
+      if (openBtn) {
+        const idx = Number(openBtn.dataset.open);
+        const s = this.store.sdLogs.sessions[idx];
+        if (!s) return;
+        openBtn.disabled = true;
+        try {
+          await this.store.openSdSession(s);
+          this.close();
+          this.app.show?.(WIN_IDS.GRAPH);
+        } catch (err) {
+          toast(`Open SD log failed: ${err?.message || err}`);
+        } finally {
+          openBtn.disabled = false;
+        }
+        return;
+      }
       const del = e.target.closest?.('[data-del]');
       if (del) {
         const idx = Number(del.dataset.del);
@@ -188,7 +206,7 @@ export class LogDialog {
     });
   }
 
-  open(source = this.store.getSource()) {
+  open(source = this.store.getSource(), opts = null) {
     this.source = source || this.store.getSource();
     const titleEl = this._dlg._overlay?.querySelector?.('.dlg-title');
     if (titleEl) {
@@ -203,6 +221,12 @@ export class LogDialog {
     this._paintExportSessions();
     this._paintUsage();
     this._dlg.open();
+    if (opts?.focus === 'sessions') {
+      const sessBox = this._q('sessions');
+      sessBox?.scrollIntoView?.({ block: 'nearest' });
+      const firstOpen = sessBox?.querySelector?.('[data-open]') || this._q('sess-refresh');
+      firstOpen?.focus?.();
+    }
     this.store.refreshAll();
     this.store.refreshSdLogs(false);
   }
@@ -282,14 +306,18 @@ export class LogDialog {
   _paintSessions() {
     const el = this._q('sessions');
     const rows = this.store.sdLogs?.sessions || [];
+    const scanning = !!this.store.sdLogs?.scanning;
     if (!rows.length) {
-      el.innerHTML = '<div class="dim">No recorded sessions found on board.</div>';
+      el.innerHTML = `<div class="dim">${scanning ? 'Scanning SD card…' : 'No recorded sessions found on board.'}</div>`;
       return;
     }
-    el.innerHTML = rows.map((r, idx) => {
-      const dur = r.dur_us ? fmtDuration(r.dur_us) : `${r.samples || 0} pts`;
+    const header = scanning ? '<div class="dim">Scanning SD card for more sessions…</div>' : '';
+    el.innerHTML = header + rows.map((r, idx) => {
+      const durUs = r.dur_us || (r.t_end_us > r.t_start_us ? (r.t_end_us - r.t_start_us) : 0);
+      const dur = durUs ? fmtDuration(durUs) : (r.samples ? `${r.samples} pts` : 'SD');
       const size = fmtBytes(r.mlog_bytes ?? r.bytes ?? 0);
       const state = r.active ? '<b>recording</b>' : esc(r.source || 'sd');
+      const openBtn = `<button type="button" class="pane-btn um-log-small" data-open="${idx}">Open</button>`;
       const del = r.active ? '' : `<button type="button" class="pane-btn um-log-small" data-del="${idx}">Delete</button>`;
       return `<div class="um-log-sess-row">`
         + `<span class="um-mono">${esc(r.session_id)}</span>`
@@ -297,7 +325,7 @@ export class LogDialog {
         + `<span>${esc(dur)}</span>`
         + `<span>${esc(size)}</span>`
         + `<span class="dim">${state}</span>`
-        + `${del}</div>`;
+        + `<span class="um-log-sess-acts">${openBtn}${del}</span></div>`;
     }).join('');
   }
 

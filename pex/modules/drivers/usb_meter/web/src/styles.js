@@ -277,6 +277,7 @@ const SCOPED_CSS = `
 .um-log-sessions { display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: 3px; padding: 4px 6px; }
 .um-log-sess-row { display: grid; grid-template-columns: 7em 1fr 5em 5.5em 5.5em auto; gap: 6px; align-items: center; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
 .um-log-sess-row:last-child { border-bottom: none; }
+.um-log-sess-acts { display: inline-flex; gap: 4px; justify-content: flex-end; }
 .um-log-small { padding: 1px 6px; font-size: 11px; }
 
 /* FUSB302B Registers popover */

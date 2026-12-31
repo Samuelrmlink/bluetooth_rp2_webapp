@@ -76,6 +76,7 @@ export class AdaptiveChartGroup {
     this.histProvider = null;
     this.bandsProvider = null;
     this.holesProvider = null;
+    this.boundsProvider = null;
 
     this._channels = [];
     this._groups = [];
@@ -90,9 +91,25 @@ export class AdaptiveChartGroup {
       getLiveRing: () => this._ring,
       getT0Us: () => this._captureT0Us,
       getBounds: () => {
+        if (this.boundsProvider) {
+          const b = this.boundsProvider();
+          if (b && b.endUs > b.startUs) return { startUs: b.startUs, endUs: b.endUs };
+        }
         const ring = this._ring;
         if (ring && ring.n > 0) {
           return { startUs: this._captureT0Us || ring.timeAt(0), endUs: ring.timeAt(ring.n - 1) };
+        }
+        if (this._histChunks.length) {
+          let lo = Infinity;
+          let hi = -Infinity;
+          for (const c of this._histChunks) {
+            if (!c) continue;
+            if (c.from < lo) lo = c.from;
+            if (c.to > hi) hi = c.to;
+          }
+          if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+            return { startUs: this._captureT0Us || lo, endUs: hi };
+          }
         }
         return { startUs: this._captureT0Us, endUs: this._captureT0Us };
       },
@@ -396,6 +413,11 @@ export class AdaptiveChartGroup {
       }
     }
     if (!this._core.live) this._core._notifyViewChange();
+  }
+  setCaptureT0Us(t0Us) {
+    const v = Number(t0Us) || 0;
+    this._captureT0Us = v;
+    if (this._core) this._core._t0Us = v;
   }
   showWholeRange(spanSeconds) { this._core.showWholeRange(spanSeconds); }
   resize() { this._core.resize(); }

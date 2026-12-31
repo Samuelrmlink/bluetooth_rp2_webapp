@@ -366,7 +366,7 @@ export class ViewportLoader {
     const sourceId = source.id || String(source.devId ?? '');
     const { startUs, endUs } = sessionBoundsFor(source);
 
-    const sdUnknownBounds = source.kind === 'sd' && startUs === 0 && endUs === 0 && (!(b > a));
+    const sdUnknownBounds = source.kind === 'sd' && !(endUs > startUs) && (!(b > a) || source.hist.chunks.size === 0);
     let reqA = 0;
     let reqB = 0;
     if (!sdUnknownBounds) {
@@ -751,9 +751,17 @@ export class ViewportLoader {
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {
-              const trueStart = fileTStart || decoded.t0Us || (isLastPage ? decoded.tStartUs : 0);
-              if (!source.meta.t_start_us && trueStart) source.meta.t_start_us = trueStart;
-              if (!source.meta.t_end_us && decoded.tEndUs) source.meta.t_end_us = decoded.tEndUs;
+              const trueStart = fileTStart || decoded.t0Us || (isLastPage ? decoded.tStartUs : 0) || dataStart;
+              const totalEnd = (Number(res.total) > 0 && decoded.bucketUs > 0)
+                ? ((decoded.t0Us || 0) + Number(res.total) * decoded.bucketUs)
+                : 0;
+              const trueEnd = Math.max(decoded.tEndUs || 0, dataEnd, totalEnd);
+              if (!source.meta.t_start_us && trueStart > 0) source.meta.t_start_us = trueStart;
+              if (trueEnd > (source.meta.t_end_us || 0)) source.meta.t_end_us = trueEnd;
+              if (source.desc) {
+                if (!source.desc.logTStartUs && source.meta.t_start_us > 0) source.desc.logTStartUs = source.meta.t_start_us;
+                if (source.meta.t_end_us > (source.desc.logTEndUs || 0)) source.desc.logTEndUs = source.meta.t_end_us;
+              }
             }
             const chunk = chunkFromRollup(decoded, channels, {
               from: cFrom,
@@ -802,9 +810,15 @@ export class ViewportLoader {
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {
-              const trueStart = fileTStart || (isLastPage ? dataStart : 0);
-              if (!source.meta.t_start_us && trueStart) source.meta.t_start_us = trueStart;
-              if (!source.meta.t_end_us && dataEnd) source.meta.t_end_us = dataEnd;
+              const trueStart = fileTStart || Number(res.t0_us || 0) || (isLastPage ? dataStart : 0) || dataStart;
+              const trueEnd = Math.max(dataEnd, Number(res.t_end_us || 0));
+              if (!source.meta.t_start_us && trueStart > 0) source.meta.t_start_us = trueStart;
+              if (trueEnd > (source.meta.t_end_us || 0)) source.meta.t_end_us = trueEnd;
+              if (Number(res.total) > 0 && !source.meta.samples) source.meta.samples = Number(res.total);
+              if (source.desc) {
+                if (!source.desc.logTStartUs && source.meta.t_start_us > 0) source.desc.logTStartUs = source.meta.t_start_us;
+                if (source.meta.t_end_us > (source.desc.logTEndUs || 0)) source.desc.logTEndUs = source.meta.t_end_us;
+              }
             }
             const chunk = chunkFromBatch(batch, channels, {
               from: cFrom,

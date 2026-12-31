@@ -172,6 +172,8 @@ export class UsbMeterStore {
     this._backfillActive = new Set();
     this._backfillRetryTimers = new Map();
     this._backfillRetries = new Map();
+    this._sdScanTimer = null;
+    this._sdScanRetries = 0;
     this._queryQueue = [];
     this._activeQuery = null;
     this._querySeq = 0;
@@ -199,7 +201,13 @@ export class UsbMeterStore {
     if (!this.viewportLoader) {
       this.viewportLoader = new deps.ViewportLoader({
         fetchPage: (source, params, vpSignal) => this._fetchViewportPage(source, params, vpSignal),
-        onUpdate: () => this.emit('backlog'),
+        onUpdate: (source) => {
+          if (source?.kind === 'sd' && source.meta?.t_end_us > source.meta?.t_start_us && !source._boundsNotified) {
+            source._boundsNotified = true;
+            this.emit('sd-bounds');
+          }
+          this.emit('backlog');
+        },
         onStatus: (source, note) => {
           if (!source) return;
           source.backlogBusy = !!note;
@@ -417,12 +425,12 @@ export class UsbMeterStore {
     return { ringBytes, histBytes, budgetBytes };
   }
 
-  openLogDialog(source = this.getSource()) {
+  openLogDialog(source = this.getSource(), opts = null) {
     if (!this._logDialog && typeof this._factories.createLogDialog === 'function') {
       this._logDialog = this._factories.createLogDialog(this);
     }
     if (this._logDialog) {
-      this._logDialog.open(source);
+      this._logDialog.open(source, opts);
       return;
     }
     if (this._logDialogLoader) {
@@ -432,7 +440,7 @@ export class UsbMeterStore {
           const LogDialogCtor = mod.LogDialog || mod.default;
           if (!LogDialogCtor) return;
           if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
-          this._logDialog.open(source);
+          this._logDialog.open(source, opts);
         })
         .catch(() => {});
       return;
@@ -444,7 +452,7 @@ export class UsbMeterStore {
           const LogDialogCtor = mod.LogDialog || (mod.loadLogDialog ? (await mod.loadLogDialog())?.LogDialog : null);
           if (this._disposed || !LogDialogCtor) return;
           if (!this._logDialog) this._logDialog = new LogDialogCtor(this);
-          this._logDialog.open(source);
+          this._logDialog.open(source, opts);
         })
         .catch(() => {});
     }
@@ -788,21 +796,141 @@ export class UsbMeterStore {
     this.refreshSdLogs(false).catch(() => {});
   }
 
+  _clearSdScanTimer() {
+    if (this._sdScanTimer) {
+      clearTimeout(this._sdScanTimer);
+      this._sdScanTimer = null;
+    }
+  }
+
+  async _fsListDir(path) {
+    try {
+      if (this.app?.peerFs?.list) return await this.app.peerFs.list(path);
+      if (typeof btgwFs?.list === 'function' && typeof fetch === 'function') {
+        return await btgwFs.list(path);
+      }
+    } catch {}
+    return null;
+  }
+
+  async _listSdMeterLogsFallback(existingSessions) {
+    const rootRes = await this._fsListDir('sd/meter_logs');
+    const dirs = (rootRes?.ok && Array.isArray(rootRes.files))
+      ? rootRes.files.filter((f) => f && f.dir && f.name)
+      : [];
+    if (!dirs.length) return [];
+
+    const modelBySerial = new Map();
+    for (const m of this.meters.values()) {
+      if (m?.desc?.serial && m?.desc?.model) modelBySerial.set(m.desc.serial, m.desc.model);
+    }
+    for (const s of existingSessions) {
+      if (s?.serial && s?.model) modelBySerial.set(s.serial, s.model);
+    }
+
+    const seen = new Set(existingSessions.map((s) => `${s.serial || ''}/${s.session_id}`));
+    const extras = [];
+
+    for (const d of dirs) {
+      if (this._disposed) break;
+      const serial = String(d.name);
+      const subRes = await this._fsListDir(`sd/meter_logs/${serial}`);
+      if (!subRes?.ok || !Array.isArray(subRes.files)) continue;
+      const byId = new Map();
+      for (const f of subRes.files) {
+        if (!f || f.dir || !f.name) continue;
+        const name = String(f.name);
+        const dot = name.lastIndexOf('.');
+        if (dot <= 0) continue;
+        const sid = name.slice(0, dot);
+        const ext = name.slice(dot + 1).toLowerCase();
+        if (!['mlog', 'm100ms', 'm1s', 'm10s', 'm1m', 'mpd'].includes(ext)) continue;
+        let rec = byId.get(sid);
+        if (!rec) {
+          rec = {
+            session_id: sid,
+            serial,
+            model: modelBySerial.get(serial) || '',
+            source: 'sd',
+            active: false,
+            has_pd: false,
+            mlog_bytes: 0,
+            mpd_bytes: 0,
+            rollup_bytes: 0,
+            tiers_mask: 0,
+            samples: 0,
+            t_start_us: 0,
+            t_end_us: 0,
+          };
+          byId.set(sid, rec);
+        }
+        const sz = Number(f.size) || 0;
+        if (ext === 'mlog') { rec.mlog_bytes = sz; rec.tiers_mask |= TIER_BITS.raw; }
+        else if (ext === 'm100ms') { rec.rollup_bytes += sz; rec.tiers_mask |= TIER_BITS.t100ms; }
+        else if (ext === 'm1s') { rec.rollup_bytes += sz; rec.tiers_mask |= TIER_BITS.t1s; }
+        else if (ext === 'm10s') { rec.rollup_bytes += sz; rec.tiers_mask |= TIER_BITS.t10s; }
+        else if (ext === 'm1m') { rec.rollup_bytes += sz; rec.tiers_mask |= TIER_BITS.t1m; }
+        else if (ext === 'mpd') { rec.mpd_bytes = sz; rec.has_pd = sz > 0; }
+      }
+      for (const rec of byId.values()) {
+        if (rec.mlog_bytes <= 0 && rec.rollup_bytes <= 0) continue;
+        if (!rec.tiers_mask) rec.tiers_mask = TIER_BITS.raw;
+        const key = `${rec.serial}/${rec.session_id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          extras.push(rec);
+        }
+      }
+    }
+
+    extras.sort((a, b) => (b.mlog_bytes - a.mlog_bytes) || String(b.session_id).localeCompare(String(a.session_id)));
+    return extras;
+  }
+
   async refreshSdLogs(refresh = false) {
     if (this._disposed || !this.ws?.connected) return;
+    if (refresh) this._sdScanRetries = 0;
+    this._clearSdScanTimer();
     try {
       const r = await this.ws.call('usb_meter.log_sessions', refresh ? { refresh: true } : {});
       if (this._disposed) return;
       const rawSessions = Array.isArray(r?.sessions) ? r.sessions : [];
+      const mapped = rawSessions.map((s) => {
+        const rm = Number(s?.tiers_mask ?? s?.tiersMask ?? 0);
+        return { ...s, tiers_mask: (Number.isFinite(rm) && rm > 0) ? (rm & 0x1f) : TIER_BITS.raw };
+      });
+      const scanning = !!r?.scanning;
+      const truncated = !!r?.truncated;
       this.sdLogs = {
-        sessions: rawSessions.map((s) => {
-          const rm = Number(s?.tiers_mask ?? s?.tiersMask ?? 0);
-          return { ...s, tiers_mask: (Number.isFinite(rm) && rm > 0) ? (rm & 0x1f) : TIER_BITS.raw };
-        }),
+        sessions: mapped,
         meter_recordings: Array.isArray(r?.meter_recordings) ? r.meter_recordings : [],
-        scanning: !!r?.scanning,
+        scanning,
+        truncated,
       };
+      this._syncDynamicWindows();
       this.emit('logs');
+
+      if (scanning && this._sdScanRetries < 15) {
+        this._sdScanRetries++;
+        this._sdScanTimer = setTimeout(() => {
+          this._sdScanTimer = null;
+          this.refreshSdLogs(false).catch(() => {});
+        }, 600);
+        this._sdScanTimer.unref?.();
+      } else {
+        this._sdScanRetries = 0;
+        if (truncated || (!mapped.length && (this.sdInfo?.state === 'ok' || this.sdInfo?.state === 'mounted'))) {
+          const extras = await this._listSdMeterLogsFallback(mapped);
+          if (!this._disposed && extras.length) {
+            this.sdLogs = {
+              ...this.sdLogs,
+              sessions: [...mapped, ...extras],
+            };
+            this._syncDynamicWindows();
+            this.emit('logs');
+          }
+        }
+      }
     } catch {}
   }
 
@@ -2168,15 +2296,76 @@ export class UsbMeterStore {
     this._syncDynamicWindows();
     this.emit('offline');
 
-    // Issue ONE lazy overview request via ViewportLoader (non-blocking)
+    // Issue ONE lazy overview request via ViewportLoader (non-blocking).
+    // When bounds were unknown (!(tEndUs > tStartUs)), pass (0, 0) to probe
+    // the file's true start/end timestamps so the graph can fit the full span.
     if (this.ws?.connected) {
-      this.requestViewport(session, tStartUs, tEndUs, this._lastPlotPx || 600, {
+      const probeA = tEndUs > tStartUs ? tStartUs : 0;
+      const probeB = tEndUs > tStartUs ? tEndUs : 0;
+      this.requestViewport(session, probeA, probeB, this._lastPlotPx || 600, {
         immediate: true,
         maxPages: 1,
+      }).then(() => {
+        if (this._disposed) return;
+        if (session.meta?.t_end_us > session.meta?.t_start_us && !session._boundsNotified) {
+          session._boundsNotified = true;
+          this.emit('sd-bounds');
+        }
       }).catch(() => {});
     }
 
     return session;
+  }
+
+  querySdPdBacklog(session, fromUs, toUs, opts = {}) {
+    if (!session || session.kind !== 'sd' || !this.ws?.connected) return Promise.resolve(0);
+    const supersedeKey = opts.supersedeKey !== undefined ? opts.supersedeKey : `viewport-pd:${session.id}`;
+    return this._enqueueQuery({
+      supersedeKey,
+      priority: opts.priority ?? 1,
+      cancellable: opts.cancellable !== false,
+      cancelledValue: 0,
+      run: async (signal) => {
+        if (!this.offlineSessions.has(session.id) || !this.ws?.connected) return 0;
+        const pol = this.transportPolicyForSource(session);
+        const effMaxPages = Number(opts.maxPages) > 0
+          ? Math.min(Number(opts.maxPages), Math.max(pol.maxPages, 24))
+          : pol.maxPages;
+        let totalAdded = 0;
+        try {
+          let cursor = 0;
+          for (let page = 0; page < effMaxPages; page++) {
+            if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            if (page > 0 && pol.queryDelayMs > 0) {
+              await this._sleep(pol.queryDelayMs, signal);
+              if (signal.cancelled || this._disposed || !this.ws?.connected) break;
+            }
+            const res = await this._callQueryPageWithRetry('pd', {
+              serial: session.desc.serial || session.serial || '',
+              session_id: session.logSessionId || session.sessionId || '',
+              source: session.meta?.source || 'sd',
+              t_start_us: Math.max(0, Math.floor(fromUs)),
+              t_end_us: Math.max(0, Math.ceil(toUs)),
+              max_events: 10,
+              cursor,
+            }, signal);
+            if (res?.__cancelled || res?.error) break;
+            const decoded = (Array.isArray(res?.events) ? res.events : []).map(decodePdEvent).filter(Boolean);
+            if (decoded.length) {
+              totalAdded += session.pdRing.mergeEvents(decoded);
+              session.pushSeq++;
+              this.emit('pd');
+            }
+            const nextCur = Number(res.cursor_next || 0);
+            if (res.done || !nextCur || nextCur <= cursor) break;
+            cursor = nextCur;
+          }
+          return totalAdded;
+        } catch {
+          return totalAdded;
+        }
+      },
+    });
   }
 
   addOfflineCapture({ id, name, ring, channels, pd, meta = {} }) {
@@ -2402,7 +2591,7 @@ export class UsbMeterStore {
   }
 
   wantGraphWindow() {
-    return this.meters.size > 0 || this.offlineSessions.size > 0;
+    return this.meters.size > 0 || this.offlineSessions.size > 0 || (this.sdLogs?.sessions?.length > 0);
   }
 
   wantPdWindow() {
@@ -2503,6 +2692,7 @@ export class UsbMeterStore {
     this.viewportLoader?.cancelAll();
     this._cancelAllQueries();
     this._clearBackfillTimers();
+    this._clearSdScanTimer();
 
     for (const s of this.meters.values()) s.hist?.dispose();
     for (const s of this.offlineSessions.values()) s.hist?.dispose();
