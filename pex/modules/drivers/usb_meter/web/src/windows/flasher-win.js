@@ -14,6 +14,7 @@ import { parseMencrypt, checkFirmwareCompat, bootGen, LEGACY_APP_CEILING } from 
 import { Cloud } from '../flash/cloud.js';
 import { fwLabel, buildLabel, cloudFileName } from '../flash/fw-name.js';
 import { askConfirm, copyWithToast, syncSelectOptions, toast } from '../host-deps.js';
+import { WIN_IDS } from '../state.js';
 
 const STAGE_BIN = 'var/km003c_fw.bin';
 const STAGE_META = 'var/km003c_fw.meta';
@@ -104,7 +105,7 @@ export class UsbMeterFlasherWindow {
 
           <div class="um-sec um-f-cloud-sec">
             <div class="um-row">
-              <button type="button" class="pane-btn um-f-cloud-btn">☁ Cloud firmware…</button>
+              <button type="button" class="pane-btn um-f-cloud-btn" aria-expanded="false">☁ Cloud firmware…</button>
               <span class="um-f-cloud-msg dim"></span>
             </div>
             <div class="um-f-cloud-list" hidden></div>
@@ -112,11 +113,11 @@ export class UsbMeterFlasherWindow {
 
           <div class="um-sec um-f-log-sec">
             <div class="um-row">
-              <button type="button" class="pane-btn um-f-log-toggle">Flash log</button>
+              <button type="button" class="pane-btn um-f-log-toggle" aria-expanded="false">Flash log</button>
               <button type="button" class="pane-btn um-f-log-copy" hidden>Copy</button>
               <span class="um-f-log-msg dim"></span>
             </div>
-            <pre class="um-f-log-pre" hidden></pre>
+            <pre class="um-f-log-pre" tabindex="0" hidden></pre>
           </div>
         </div>
       </div>`;
@@ -158,6 +159,12 @@ export class UsbMeterFlasherWindow {
       if (reason === 'samples' || reason === 'view-window' || reason === 'pd') return;
       this._dirty = true;
     });
+    this._disposeHints = this.app?.ui?.registerHints?.(WIN_IDS.FLASHER, [
+      { keys: 'H/J/K/L', label: 'controls' },
+      { keys: 'Space / Enter', label: 'press / toggle' },
+      { keys: 'Tab', label: 'step target meter' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ]) || null;
   }
 
   _wireEvents(q) {
@@ -217,6 +224,7 @@ export class UsbMeterFlasherWindow {
     this._logPre.hidden = !this._logOpen;
     this._logCopy.hidden = !this._logOpen || this._logLines.length === 0;
     this._logToggle.textContent = this._logOpen ? 'Flash log ✕' : 'Flash log';
+    this._logToggle.setAttribute('aria-expanded', this._logOpen ? 'true' : 'false');
   }
 
   // --- Last flash summary banner (localStorage) -----------------------------
@@ -347,6 +355,7 @@ export class UsbMeterFlasherWindow {
     this._cloudOpen = !this._cloudOpen;
     this._cloudList.hidden = !this._cloudOpen;
     this._cloudBtn.textContent = this._cloudOpen ? '☁ Cloud firmware ✕' : '☁ Cloud firmware…';
+    this._cloudBtn.setAttribute('aria-expanded', this._cloudOpen ? 'true' : 'false');
     if (this._cloudOpen) this._loadCloud();
     else {
       this._cloudList.replaceChildren();
@@ -704,6 +713,7 @@ export class UsbMeterFlasherWindow {
     clearInterval(this._pollTimer);
     this._pollTimer = null;
     this._releaseWakeLock();
+    this._disposeHints?.();
     this._unsub?.();
   }
 }

@@ -164,6 +164,23 @@ function installMockDom() {
     getBoundingClientRect() { return { left: 0, top: 0, width: this.width, height: this.height }; }
     setAttribute(k, v) { this.attributes[k] = String(v); }
     getAttribute(k) { return this.attributes[k] ?? null; }
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
+    removeAttribute(k) { delete this.attributes[k]; }
+    focus() { if (globalThis.document) globalThis.document.activeElement = this; }
+    blur() { if (globalThis.document && globalThis.document.activeElement === this) globalThis.document.activeElement = null; }
+    contains(el) {
+      for (let cur = el; cur; cur = cur.parentNode) if (cur === this) return true;
+      return false;
+    }
+    closest(sel) {
+      const match = (n) => {
+        if (sel === 'tr[data-row-key]') return n.tagName === 'TR' && n.dataset.rowKey !== undefined;
+        if (sel === '[data-el-idx]') return n.dataset.elIdx !== undefined;
+        return false;
+      };
+      for (let cur = this; cur; cur = cur.parentNode) if (match(cur)) return cur;
+      return null;
+    }
     appendChild(c) {
       if (c.parentNode) c.parentNode.removeChild(c);
       c.parentNode = this;
@@ -220,7 +237,7 @@ function makeMockApp(rpcImpl) {
   const subs = [];
   const added = [];
   const removed = [];
-  const uiCreated = { menuBarOpts: null, gridOpts: null, adaptivePanels: [], confirmCalls: [], dialogs: [] };
+  const uiCreated = { menuBarOpts: null, gridOpts: null, adaptivePanels: [], confirmCalls: [], dialogs: [], hints: new Map(), hintDisposed: 0, hintRefreshes: 0 };
 
   const ws = {
     async call(op, params) {
@@ -280,6 +297,13 @@ function makeMockApp(rpcImpl) {
     async confirm(opts) {
       uiCreated.confirmCalls.push(opts);
       return true;
+    },
+    registerHints(id, fn) {
+      uiCreated.hints.set(id, fn);
+      return () => { uiCreated.hints.delete(id); uiCreated.hintDisposed++; };
+    },
+    refreshHints() {
+      uiCreated.hintRefreshes++;
     },
   };
 
@@ -956,4 +980,161 @@ test('renderPuiScreen smoke tests across emery (200x228), gabbro (260x260 round)
   assert.ok(homeRes.hitboxes.some((h) => h.kind === 'widget' && h.target === '/anker'));
   assert.ok(homeRes.hitboxes.some((h) => h.kind === 'modal_btn' && h.id === 'up'));
   assert.ok(homeCtx.ops.some((o) => o.op === 'fillText' && o.text === '800 W'));
+});
+
+/* ---- 9. Keyboard Navigation, Graph Controls & Dynamic Hints --------------- */
+
+test('pebble_ui keyboard navigation: watch preview, graph +/-/[/]/f/y, focusable rows & dynamic registerHints cleanup', async () => {
+  installMockDom();
+  const navLists = new Map();
+  let navUnregistered = 0;
+
+  const env = makeMockApp((op) => {
+    if (op === 'pui.home') {
+      return {
+        deck: [['sys', 'status'], ['custom', 'power_bar']],
+        items: [
+          { mod: 'sys', wid: 'status', hit: false, hash: 1, target: '/sys', s: { title: 'System', size: 'compact' }, v: {} },
+          { mod: 'custom', wid: 'power_bar', hit: false, hash: 2, target: '/demo', s: { title: 'Power', size: 'bar' }, v: {} },
+        ],
+      };
+    }
+    if (op === 'pui.open') {
+      return {
+        hit: false,
+        path: '/demo',
+        hash: 0x3333,
+        s: {
+          kind: 'screen',
+          title: 'Graph Demo',
+          items: [
+            {
+              type: 'graph',
+              id: 'g_main',
+              title: 'Power',
+              min: 0,
+              max: 254,
+              series: [
+                { st: 1, c: 0xc3, pts: [10, 20, 30, 40, 50, 60, 70, 80] },
+                { st: 2, c: 0xcf, pts: [80, 70, 60, 50, 40, 30, 20, 10] },
+                { st: 3, c: 0xf8, pts: [25, 35, 45, 55, 65, 75, 85, 95] },
+              ],
+              y_lines: [{ id: 'lim', y: 180, st: 3, c: 0xf0, lbl: '100W' }],
+            },
+          ],
+        },
+        v: {},
+      };
+    }
+    return {};
+  });
+  env.app.keys = {
+    nav: {
+      registerList(el, ctl) { navLists.set(el, ctl); },
+      unregisterList(el) { if (navLists.delete(el)) navUnregistered++; },
+    },
+  };
+
+  register(env.app);
+  const win = env.added[0].win;
+
+  // Dynamic registerHints registered under WIN_ID
+  assert.equal(env.uiCreated.hints.has(WIN_ID), true);
+  const hintsFn = env.uiCreated.hints.get(WIN_ID);
+  assert.equal(typeof hintsFn, 'function');
+  const homeHints = hintsFn();
+  assert.ok(homeHints.some((h) => h.keys.includes('H/J/K/L')));
+
+  // Style includes body[data-kbd] green :focus-visible outline rules
+  const styleEl = document.getElementById('btgw-pebble-ui-style');
+  assert.ok(styleEl?.textContent.includes('body[data-kbd]'));
+  assert.ok(styleEl?.textContent.includes(':focus-visible'));
+
+  // Canvas is registered with nav.registerList
+  assert.equal(navLists.has(win._canvas), true);
+
+  // Load home deck & verify focusable grid rows + focus preservation across re-render
+  await win.openHome();
+  const rows = win._tbody.children;
+  assert.ok(rows.length >= 2);
+  assert.equal(rows[0].tabIndex, 0);
+  assert.equal(rows[0].getAttribute('aria-selected'), 'false');
+  rows[1].focus();
+  const prevRowKey = rows[1].dataset.rowKey;
+  win._renderGrid();
+  assert.equal(document.activeElement?.dataset?.rowKey, prevRowKey, 'grid re-render must preserve focused row');
+
+  // Watch preview keyboard nav: ArrowDown/ArrowUp move selection, Enter opens target, Backspace returns
+  assert.equal(win.selectedIdx, 0);
+  assert.equal(win._handleWatchKey({ key: 'ArrowDown', code: 'ArrowDown' }), true);
+  assert.equal(win.selectedIdx, 1);
+  assert.equal(win._handleWatchKey({ key: 'ArrowUp', code: 'ArrowUp' }), true);
+  assert.equal(win.selectedIdx, 0);
+  win._handleWatchKey({ key: 'ArrowDown', code: 'ArrowDown' });
+  await win.handleHardwareButton('select');
+  assert.equal(win.mode, 'screen');
+  assert.equal(win.currentPath, '/demo');
+
+  // On graph screen: hints reflect graph keys when watch preview is focused
+  document.activeElement = win._canvas;
+  const graphHints = hintsFn();
+  assert.ok(graphHints.some((h) => h.keys.includes('+ / -')));
+  assert.ok(graphHints.some((h) => h.keys.includes('[ / ]')));
+  assert.ok(graphHints.some((h) => h.keys === 'f'));
+  assert.ok(graphHints.some((h) => h.keys === 'y'));
+  assert.ok(graphHints.some((h) => h.keys === 'Esc'));
+
+  // Graph keyboard navigation: +, -, [, ], f, y
+  assert.equal(win.graphView.zoom, 1);
+  assert.equal(win._handleWatchKey({ key: '+', code: 'Equal' }), true);
+  assert.equal(win.graphView.zoom, 2);
+  assert.equal(win._handleWatchKey({ key: '[', code: 'BracketLeft' }), true);
+  assert.equal(win.graphView.live, false);
+  assert.ok(win.graphView.pan > 0);
+  assert.equal(win._handleWatchKey({ key: ']', code: 'BracketRight' }), true);
+  assert.equal(win.graphView.pan, 0);
+  assert.equal(win.graphView.live, true);
+  assert.equal(win._handleWatchKey({ key: 'f', code: 'KeyF' }), true);
+  assert.equal(win.graphView.live, false);
+  assert.equal(win._handleWatchKey({ key: 'f', code: 'KeyF' }), true);
+  assert.equal(win.graphView.live, true);
+  assert.equal(win._handleWatchKey({ key: '-', code: 'Minus' }), true);
+  assert.equal(win.graphView.zoom, 1);
+
+  // Y-axis channel toggling cycles All (-1) -> 0 -> 1 -> 2 -> All (-1)
+  assert.equal(win.graphView.soloSeries, -1);
+  assert.equal(win._handleWatchKey({ key: 'y', code: 'KeyY' }), true);
+  assert.equal(win.graphView.soloSeries, 0);
+  assert.equal(win._handleWatchKey({ key: 'y', code: 'KeyY' }), true);
+  assert.equal(win.graphView.soloSeries, 1);
+  assert.equal(win._handleWatchKey({ key: 'y', code: 'KeyY' }), true);
+  assert.equal(win.graphView.soloSeries, 2);
+  assert.equal(win._handleWatchKey({ key: 'y', code: 'KeyY' }), true);
+  assert.equal(win.graphView.soloSeries, -1);
+
+  // Verify renderPuiScreen honors soloSeries (only 1 series drawn instead of 3)
+  const scr = win.cache.screens.get('/demo');
+  const allCtx = makeMockCtx();
+  renderPuiScreen(allCtx, { mode: 'screen', screen: scr }, FACEPLATES.emery, { graphView: { zoom: 1, pan: 0, live: true, soloSeries: -1, showYLines: true } });
+  const soloCtx = makeMockCtx();
+  renderPuiScreen(soloCtx, { mode: 'screen', screen: scr }, FACEPLATES.emery, { graphView: { zoom: 1, pan: 0, live: true, soloSeries: 1, showYLines: true } });
+  assert.ok(soloCtx.ops.filter((o) => o.op === 'lineTo').length < allCtx.ops.filter((o) => o.op === 'lineTo').length);
+
+  // Esc leaves watch preview cleanly
+  win._canvas.setAttribute('data-nav-active', '');
+  assert.equal(win._handleWatchKey({ key: 'Escape', code: 'Escape' }), true);
+  assert.equal(win._canvas.getAttribute('data-nav-active'), null);
+  assert.equal(document.activeElement, null);
+
+  // Builder rows carry tabindex="0" and role="option"
+  win._renderBuilderPanel();
+  const bListHtml = win._builderEl.querySelector('[data-k="b-list"]').innerHTML;
+  assert.match(bListHtml, /tabindex="0"/);
+  assert.match(bListHtml, /role="option"/);
+
+  // Cleanup unregisters hints and nav list
+  unregister(env.app);
+  assert.equal(env.uiCreated.hints.has(WIN_ID), false);
+  assert.equal(env.uiCreated.hintDisposed, 1);
+  assert.equal(navUnregistered, 1);
 });

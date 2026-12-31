@@ -132,6 +132,7 @@ const SCOPED_CSS = `
 .um-item { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-bottom: 1px solid var(--border); cursor: pointer; }
 .um-item:last-child { border-bottom: none; }
 .um-item:hover { background: rgba(255,255,255,0.04); }
+.um-item:focus-visible, .um-rec-grid tbody tr:focus-visible, .um-ro-diag-pre:focus-visible, .um-f-log-pre:focus-visible { outline: 1px solid var(--green); outline-offset: -1px; }
 .um-item.sel { background: rgba(79,208,127,0.12); box-shadow: inset 2px 0 0 var(--green); }
 .um-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 

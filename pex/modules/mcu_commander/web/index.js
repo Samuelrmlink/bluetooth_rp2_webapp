@@ -17,6 +17,43 @@ const TABS = {
   io:      'pex://mcu-io',
 };
 
+const TAB_META = [
+  { key: 'flasher', path: TABS.flasher, label: 'Flasher' },
+  { key: 'rtt',     path: TABS.rtt,     label: 'RTT' },
+  { key: 'memory',  path: TABS.memory,  label: 'Memory' },
+  { key: 'io',      path: TABS.io,      label: 'Peripherals' },
+];
+
+let pendingTabFocus = null;
+
+function isEditableTarget(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === 'TEXTAREA') return true;
+  if (el.tagName === 'INPUT') {
+    return !['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'color', 'file'].includes(el.type);
+  }
+  return false;
+}
+
+function focusSafe(el) {
+  if (!el || el.disabled || el.hidden || el.closest?.('[hidden]')) return false;
+  el.focus?.({ preventScroll: true });
+  return typeof document === 'undefined' || document.activeElement === el;
+}
+
+async function confirmAction(app, { title = 'Confirm', message = '', ok = 'OK', danger = true } = {}) {
+  const prev = typeof document !== 'undefined' ? document.activeElement : null;
+  let res = true;
+  if (typeof app?.ui?.confirm === 'function') {
+    res = await app.ui.confirm({ title, message, ok, danger });
+  } else if (typeof globalThis.confirm === 'function') {
+    res = globalThis.confirm(message);
+  }
+  if (prev && prev.isConnected !== false) focusSafe(prev);
+  return !!res;
+}
+
 const TARGET_REGIONS = {
   rp2040:    [['Flash', '0x10000000'], ['SRAM', '0x20000000'], ['IO_BANK0', '0x40014000'], ['PADS_BANK0', '0x4001C000'], ['SIO', '0xD0000000']],
   rp2350:    [['Flash', '0x10000000'], ['SRAM', '0x20000000'], ['IO_BANK0', '0x40028000'], ['PADS_BANK0', '0x40038000'], ['SIO', '0xD0000000']],
@@ -56,6 +93,16 @@ function ensureStyle() {
 .mcu-bit.on { background: rgba(79,208,127,0.22); border-color: var(--green); color: var(--fg); }
 .mcu-bit b { font-size: 11px; }
 .mcu-bit span { font-size: 9px; opacity: 0.7; }
+.mcu-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px 8px 0; border-bottom: 1px solid var(--border); background: var(--bg2, transparent); }
+.mcu-tab { font: inherit; font-size: 11.5px; padding: 4px 10px; border: 1px solid transparent; border-bottom: 0; border-radius: 4px 4px 0 0; background: transparent; color: var(--dim); cursor: pointer; }
+.mcu-tab:hover { color: var(--fg); }
+.mcu-tab.active, .mcu-tab[aria-selected="true"] { color: var(--fg); background: var(--bg); border-color: var(--border); font-weight: 600; }
+body[data-kbd] .mcu-pane :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+body[data-kbd] .mcu-pane .mcu-file:focus-visible,
+body[data-kbd] .mcu-pane .mcu-bit:focus-visible,
+body[data-kbd] .mcu-pane .mcu-log:focus-visible,
+body[data-kbd] .mcu-pane .mcu-rtt-out:focus-visible,
+body[data-kbd] .mcu-pane .mcu-tab:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -2px; }
 `;
   document.head.appendChild(st);
 }
@@ -120,23 +167,32 @@ async function listVolumeImages(prefix, apiRoot, out, depth = 0) {
 
 /* ---- Shared Backend Selector & Target Connection Header Bar --------------- */
 class BackendBar {
-  constructor(root, ws, { filterCap = null, onLog = () => {}, onChange = () => {} } = {}) {
+  constructor(root, ws, { app = null, activeTab = null, filterCap = null, onLog = () => {}, onChange = () => {} } = {}) {
     this.ws = ws;
+    this.app = app;
+    this.activeTab = activeTab;
     this.filterCap = filterCap;
     this.onLog = onLog;
     this.onChange = onChange;
     this.backends = [];
     this.media = {};
 
+    const tabsHtml = activeTab ? `<div class="mcu-tabs" role="tablist" aria-label="MCU Commander tools">${
+      TAB_META.map((t) => {
+        const sel = t.key === activeTab;
+        return `<button type="button" class="mcu-tab${sel ? ' active' : ''}" role="tab" aria-selected="${sel}" data-mcu-tab="${t.key}">${t.label}</button>`;
+      }).join('')
+    }</div>` : '';
+
     const wrap = document.createElement('div');
-    wrap.innerHTML = `
+    wrap.innerHTML = `${tabsHtml}
       <div class="mcu-bar">
-        <select class="mb-sel" title="Target backend PEX module"></select>
-        <select class="mb-drv" title="SWD transport"><option value="pio">PIO SWD</option><option value="gpio">GPIO SWD</option></select>
-        <input class="mb-clk" type="number" value="21" style="width:48px" title="SWCLK GPIO">
-        <input class="mb-dio" type="number" value="20" style="width:48px" title="SWDIO GPIO">
-        <input class="mb-khz" type="number" value="4000" style="width:62px" title="SWD kHz">
-        <input class="mb-ble" type="text" placeholder="BLE name or MAC" style="width:130px" hidden>
+        <select class="mb-sel" aria-label="Target backend PEX module" title="Target backend PEX module"></select>
+        <select class="mb-drv" aria-label="SWD transport" title="SWD transport"><option value="pio">PIO SWD</option><option value="gpio">GPIO SWD</option></select>
+        <input class="mb-clk" type="number" value="21" style="width:48px" aria-label="SWCLK GPIO" title="SWCLK GPIO">
+        <input class="mb-dio" type="number" value="20" style="width:48px" aria-label="SWDIO GPIO" title="SWDIO GPIO">
+        <input class="mb-khz" type="number" value="4000" style="width:62px" aria-label="SWD kHz" title="SWD kHz">
+        <input class="mb-ble" type="text" placeholder="BLE name or MAC" aria-label="BLE device name or MAC" style="width:130px" hidden>
         <button type="button" class="pane-btn mb-conn">Connect</button>
         <button type="button" class="pane-btn mb-rst">Reset</button>
         <button type="button" class="pane-btn mb-halt">Halt</button>
@@ -147,6 +203,7 @@ class BackendBar {
       <div class="mcu-caps"></div>`;
     root.appendChild(wrap);
     const q = (s) => wrap.querySelector(s);
+    this._tabsEl = q('.mcu-tabs');
     this._sel = q('.mb-sel');
     this._drv = q('.mb-drv');
     this._clk = q('.mb-clk');
@@ -155,6 +212,49 @@ class BackendBar {
     this._ble = q('.mb-ble');
     this._caps = q('.mcu-caps');
 
+    if (this._tabsEl) {
+      this._tabsEl.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('.mcu-tab');
+        const key = btn?.dataset?.mcuTab;
+        if (key && TABS[key]) {
+          pendingTabFocus = key;
+          this.app?.openEditorTab?.(TABS[key]);
+        }
+      });
+      this._tabsEl.addEventListener('keydown', (e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        const btns = [...this._tabsEl.querySelectorAll('.mcu-tab')];
+        const idx = btns.indexOf(e.target);
+        if (idx < 0 || !btns.length) return;
+        let next = -1;
+        if (e.key === 'ArrowRight' || e.key === 'l') next = (idx + 1) % btns.length;
+        else if (e.key === 'ArrowLeft' || e.key === 'h') next = (idx - 1 + btns.length) % btns.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = btns.length - 1;
+        else if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          const key = btns[idx].dataset.mcuTab;
+          if (key && TABS[key]) {
+            pendingTabFocus = key;
+            this.app?.openEditorTab?.(TABS[key]);
+          }
+          return;
+        }
+        if (next >= 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          const targetBtn = btns[next];
+          focusSafe(targetBtn);
+          const key = targetBtn.dataset.mcuTab;
+          if (key && TABS[key] && key !== this.activeTab) {
+            pendingTabFocus = key;
+            this.app?.openEditorTab?.(TABS[key]);
+          }
+        }
+      });
+    }
+
     this._sel.addEventListener('change', () => this._sync());
     q('.mb-ref').addEventListener('click', () => this.refresh());
     q('.mb-conn').addEventListener('click', () => this.connect());
@@ -162,6 +262,13 @@ class BackendBar {
     q('.mb-halt').addEventListener('click', () => this.action('halt'));
     q('.mb-res').addEventListener('click', () => this.action('resume'));
     q('.mb-disc').addEventListener('click', () => this.action('disconnect'));
+  }
+
+  consumePendingTabFocus() {
+    if (!this._tabsEl || !this.activeTab || pendingTabFocus !== this.activeTab) return;
+    pendingTabFocus = null;
+    const btn = this._tabsEl.querySelector(`.mcu-tab[data-mcu-tab="${this.activeTab}"]`);
+    focusSafe(btn);
   }
 
   selected() {
@@ -197,12 +304,20 @@ class BackendBar {
       this.backends = this.filterCap ? all.filter((b) => hasCap(b, this.filterCap)) : all;
       this.media = r.media || {};
       const prev = this._sel.value;
-      this._sel.replaceChildren(...this.backends.map((b) => {
-        const o = document.createElement('option');
-        o.value = b.module;
-        o.textContent = `${b.family} (${b.module}: ${b.state})`;
-        return o;
-      }));
+      const wantOpts = this.backends.map((b) => [b.module, `${b.family} (${b.module}: ${b.state})`]);
+      const curOpts = [...(this._sel.options || [])];
+      const changed = curOpts.length !== wantOpts.length
+        || curOpts.some((o, i) => o.value !== wantOpts[i][0] || o.textContent !== wantOpts[i][1]);
+      if (changed) {
+        const wasFocused = typeof document !== 'undefined' && document.activeElement === this._sel;
+        this._sel.replaceChildren(...wantOpts.map(([val, txt]) => {
+          const o = document.createElement('option');
+          o.value = val;
+          o.textContent = txt;
+          return o;
+        }));
+        if (wasFocused) focusSafe(this._sel);
+      }
       if (r.active && this.backends.some((b) => b.module === r.active)) this._sel.value = r.active;
       else if (prev && this.backends.some((b) => b.module === prev)) this._sel.value = prev;
       else {
@@ -252,13 +367,16 @@ class BackendBar {
 class McuFlasherTab {
   constructor(el, ctx) {
     ensureStyle();
+    this.app = ctx.app || null;
+    this.path = ctx.path || TABS.flasher;
     this.ws = ctx.ws;
     this.bus = ctx.bus;
     this.el = el;
+    this._selectedPath = '';
     el.innerHTML = '<div class="mcu-pane"><div class="mf-head"></div><div class="mcu-body">'
       + '<div class="mcu-sec"><h4>Select Image from SD Card or LittleFS (.tar bundle or .bin)</h4>'
       + '<div class="mcu-row"><button type="button" class="pane-btn mf-scan">Scan SD &amp; LittleFS</button><span class="dim mf-media"></span></div>'
-      + '<div class="mcu-files mf-files"></div>'
+      + '<div class="mcu-files mf-files" role="listbox" aria-label="Firmware image files"></div>'
       + '<div class="mcu-row">'
       + '<label>Path <input class="mf-path" type="text" placeholder="sd:/firmware.tar or lfs:/firmware.tar" style="width:280px"></label>'
       + '<label>Addr (.bin) <input class="mf-addr" type="text" placeholder="auto (flash_base)" style="width:120px"></label>'
@@ -268,18 +386,23 @@ class McuFlasherTab {
       + '<button type="button" class="pane-btn mf-go">Flash Target</button>'
       + '<button type="button" class="pane-btn mf-abort">Abort</button>'
       + '</div>'
-      + '<div class="mcu-prog"><div class="mf-bar"></div></div>'
-      + '<pre class="mcu-log mf-log">Select a backend and image to flash.</pre>'
+      + '<div class="mcu-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="mf-bar"></div></div>'
+      + '<pre class="mcu-log mf-log" tabindex="0" role="log" aria-label="Flasher output log">Select a backend and image to flash.</pre>'
       + '</div></div></div>';
 
     const q = (s) => el.querySelector(s);
+    this._pane = q('.mcu-pane');
     this._media = q('.mf-media');
     this._files = q('.mf-files');
     this._path = q('.mf-path');
     this._addr = q('.mf-addr');
+    this._prog = q('.mcu-prog');
     this._bar = q('.mf-bar');
     this._log = q('.mf-log');
+    this._btnGo = q('.mf-go');
     this.bar = new BackendBar(q('.mf-head'), this.ws, {
+      app: this.app,
+      activeTab: 'flasher',
       filterCap: 'flash_bin',
       onLog: (m) => this.log(m),
       onChange: (bk, med) => {
@@ -290,37 +413,115 @@ class McuFlasherTab {
       },
     });
     q('.mf-scan').addEventListener('click', () => this.scanFiles());
-    q('.mf-go').addEventListener('click', () => this.startFlash());
+    this._btnGo.addEventListener('click', () => this.startFlash());
     q('.mf-abort').addEventListener('click', () => this.abortFlash());
+
+    this._files.addEventListener('focusin', (e) => {
+      const btn = e.target?.closest?.('.mcu-file');
+      if (btn) this._markFileRow(btn);
+    });
+    this._files.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const btns = [...this._files.querySelectorAll('.mcu-file')];
+      const idx = btns.indexOf(e.target);
+      if (idx < 0 || !btns.length) return;
+      let next = -1;
+      if (e.key === 'ArrowDown' || e.key === 'j') next = Math.min(btns.length - 1, idx + 1);
+      else if (e.key === 'ArrowUp' || e.key === 'k') next = Math.max(0, idx - 1);
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = btns.length - 1;
+      if (next >= 0 && next !== idx) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusSafe(btns[next]);
+      }
+    });
+
+    this._pane.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (isEditableTarget(e.target)) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          e.target.blur?.();
+          focusSafe(this._files.querySelector('.mcu-file.sel') || this._btnGo);
+        }
+        return;
+      }
+      if (e.key === 'r' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.scanFiles();
+      } else if (e.key === 'c' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        this._log.textContent = '';
+      }
+    });
+
+    this._disposeHints = this.app?.ui?.registerHints?.(this.path, () => [
+      { keys: 'H/J/K/L', label: 'tabs & controls' },
+      { keys: 'Space / Enter', label: 'select / press' },
+      { keys: 'r', label: 'scan files' },
+      { keys: 'c', label: 'clear log' },
+      { keys: 'Esc', label: 'leave input' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ], { inherit: 'editor' }) || null;
 
     this.bus.on('swd.job.step', (d) => {
       this.log(`step: ${JSON.stringify(d)}`);
-      if (d.total > 0) this._bar.style.width = `${Math.min(100, Math.round((100 * (d.step || 0)) / d.total))}%`;
+      if (d.total > 0) this._setProgress(Math.min(100, Math.round((100 * (d.step || 0)) / d.total)));
     });
     this.bus.on('swd.job.done', (d) => {
-      this._bar.style.width = d.rc === 0 || d.ok ? '100%' : '0%';
+      this._setProgress(d.rc === 0 || d.ok ? 100 : 0);
       this.log(`DONE: ${JSON.stringify(d)}`);
     });
     this.bus.on('mcumgr.progress', (d) => {
-      this._bar.style.width = `${Math.min(100, Number(d.pct) || 0)}%`;
+      this._setProgress(Math.min(100, Number(d.pct) || 0));
     });
     this.bus.on('mcumgr.done', (d) => {
-      this._bar.style.width = d.rc === 0 ? '100%' : '0%';
+      this._setProgress(d.rc === 0 ? 100 : 0);
       this.log(`BLE OTA DONE: ${JSON.stringify(d)}`);
     });
     this.bus.on('rl78.progress', (d) => {
       const pct = d.total ? Math.min(100, Math.round((Number(d.done) * 100) / Number(d.total))) : 5;
-      this._bar.style.width = `${pct}%`;
+      this._setProgress(pct);
       this.log(`RL78 ${d.stage} seg ${d.seg}/${d.nsegs}: ${d.done}/${d.total} B`);
     });
     this.bus.on('rl78.done', (d) => {
-      this._bar.style.width = d.ok ? '100%' : '0%';
+      this._setProgress(d.ok ? 100 : 0);
       this.log(`RL78 DONE: ${JSON.stringify(d)}`);
     });
   }
 
-  onShow() { this.bar.refresh(); this.scanFiles(); }
-  dispose() { this.bus?.dispose?.(); }
+  context() { return this.path; }
+
+  _setProgress(pct) {
+    const v = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    this._bar.style.width = `${v}%`;
+    this._prog?.setAttribute('aria-valuenow', String(v));
+  }
+
+  _markFileRow(btn) {
+    for (const x of this._files.querySelectorAll('.mcu-file')) {
+      const sel = x === btn;
+      x.classList.toggle('sel', sel);
+      x.setAttribute('aria-selected', String(sel));
+    }
+  }
+
+  onShow() {
+    this.bar.consumePendingTabFocus();
+    this.bar.refresh();
+    this.scanFiles();
+    this.app?.ui?.refreshHints?.();
+  }
+
+  dispose() {
+    this._disposeHints?.();
+    this._disposeHints = null;
+    this.bus?.dispose?.();
+  }
 
   log(line) {
     this._log.textContent = `${this._log.textContent}\n${line}`.slice(-16000);
@@ -328,23 +529,45 @@ class McuFlasherTab {
   }
 
   async scanFiles() {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    let focusSnap = null;
+    if (ae && this._files.contains(ae)) {
+      const btns = [...this._files.querySelectorAll('.mcu-file')];
+      focusSnap = { path: ae.dataset?.path || null, idx: btns.indexOf(ae) };
+    }
     const found = [];
     await listVolumeImages('sd:/', '/api/sd/files/', found);
     await listVolumeImages('lfs:/', '/api/fs/', found);
     this._files.replaceChildren();
     if (!found.length) {
       this._files.innerHTML = '<div class="dim" style="padding:6px 8px">No .tar or .bin files found on SD or LittleFS.</div>';
+      if (focusSnap) focusSafe(this.el.querySelector('.mf-scan'));
       return;
     }
+    const curPath = this._selectedPath || this._path.value.trim();
+    const btns = [];
     for (const f of found) {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'mcu-file';
+      b.setAttribute('role', 'option');
+      b.dataset.path = f.path;
+      const sel = curPath === f.path;
+      b.classList.toggle('sel', sel);
+      b.setAttribute('aria-selected', String(sel));
       b.innerHTML = `<span>${f.path}</span><span class="dim">${fmtBytes(f.size)}</span>`;
       b.addEventListener('click', () => {
+        this._selectedPath = f.path;
         this._path.value = f.path;
-        for (const x of this._files.querySelectorAll('.mcu-file')) x.classList.toggle('sel', x === b);
+        this._markFileRow(b);
       });
       this._files.appendChild(b);
+      btns.push(b);
+    }
+    if (focusSnap && btns.length) {
+      const target = (focusSnap.path && btns.find((b) => b.dataset.path === focusSnap.path))
+        || btns[Math.min(Math.max(focusSnap.idx, 0), btns.length - 1)]
+        || btns[0];
+      focusSafe(target);
     }
   }
 
@@ -352,7 +575,14 @@ class McuFlasherTab {
     const path = this._path.value.trim();
     if (!path) { this.log('Select or enter a .tar or .bin path first.'); return; }
     const bk = this.bar.selected();
-    this._bar.style.width = '2%';
+    const ok = await confirmAction(this.app, {
+      title: 'Flash target MCU?',
+      message: `Flash "${path}" to ${bk?.module || 'active target'}?`,
+      ok: 'Flash Target',
+      danger: true,
+    });
+    if (!ok) return;
+    this._setProgress(2);
     const params = {
       action: 'start',
       path,
@@ -379,6 +609,8 @@ class McuFlasherTab {
 class McuRttTab {
   constructor(el, ctx) {
     ensureStyle();
+    this.app = ctx.app || null;
+    this.path = ctx.path || TABS.rtt;
     this.ws = ctx.ws;
     this.bus = ctx.bus;
     this.el = el;
@@ -398,20 +630,23 @@ class McuRttTab {
           <label class="dim">poll_ms <input class="mr-poll" type="number" value="5" min="1" max="100" style="width:52px"></label>
           <label class="dim">RAM override <input class="mr-ram" type="text" placeholder="auto" style="width:92px"></label>
           <label class="dim">Len <input class="mr-len" type="text" placeholder="auto" style="width:74px"></label>
-          <span class="mr-status dim"></span>
+          <span class="mr-status dim" role="status"></span>
         </div>
-        <pre class="mcu-rtt-out"></pre>
+        <pre class="mcu-rtt-out" tabindex="0" role="log" aria-label="MCU RTT console output"></pre>
         <form class="mcu-rtt-in">
-          <input class="mr-cmd" type="text" placeholder="Send command to RTT ch0 (Up/Down for history)">
+          <input class="mr-cmd" type="text" aria-label="Send command to RTT channel 0" placeholder="Send command to RTT ch0 (Up/Down for history)">
           <button type="submit" class="pane-btn">Send</button>
         </form>
       </div>`;
 
     const q = (s) => el.querySelector(s);
+    this._pane = q('.mcu-pane');
     this._out = q('.mcu-rtt-out');
     this._st = q('.mr-status');
     this._cmd = q('.mr-cmd');
     this.bar = new BackendBar(q('.mr-head'), this.ws, {
+      app: this.app,
+      activeTab: 'rtt',
       filterCap: 'rtt',
       onLog: (m) => { this._st.textContent = m; },
       onChange: (bk) => {
@@ -435,8 +670,67 @@ class McuRttTab {
         e.preventDefault();
         this._hix = Math.max(-1, this._hix - 1);
         this._cmd.value = this._hix < 0 ? '' : this._hist[this._hist.length - 1 - this._hix];
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._cmd.blur();
+        focusSafe(this._out);
       }
     });
+    this._out.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'PageUp') {
+        e.preventDefault();
+        this._out.scrollTop = Math.max(0, this._out.scrollTop - Math.max(120, Math.round(this._out.clientHeight * 0.8)));
+      } else if (e.key === 'PageDown') {
+        e.preventDefault();
+        this._out.scrollTop += Math.max(120, Math.round(this._out.clientHeight * 0.8));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        this._out.scrollTop = 0;
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        this._out.scrollTop = this._out.scrollHeight;
+      } else if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusSafe(this._cmd);
+      }
+    });
+    this._pane.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (isEditableTarget(e.target)) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          e.target.blur?.();
+          focusSafe(this._out);
+        }
+        return;
+      }
+      if ((e.key === 'i' || e.key === '/') && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusSafe(this._cmd);
+      } else if (e.key === 'c' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        this._out.textContent = '';
+      } else if (e.key === 'G' || (e.code === 'KeyG' && e.shiftKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        this._out.scrollTop = this._out.scrollHeight;
+      }
+    });
+
+    this._disposeHints = this.app?.ui?.registerHints?.(this.path, () => [
+      { keys: 'H/J/K/L', label: 'tabs & controls' },
+      { keys: 'i / /', label: 'RTT input' },
+      { keys: 'c', label: 'clear' },
+      { keys: 'G', label: 'latest' },
+      { keys: 'Esc', label: 'leave input' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ], { inherit: 'editor' }) || null;
 
     this.bus.on('swd.rtt.attached', (d) => {
       this._st.textContent = `attached @ 0x${(Number(d.addr) >>> 0).toString(16)} (${d.up} up / ${d.down} down)`;
@@ -448,8 +742,17 @@ class McuRttTab {
     });
   }
 
-  onShow() { this.bar.refresh(); }
-  dispose() { this.bus?.dispose?.(); }
+  context() { return this.path; }
+  onShow() {
+    this.bar.consumePendingTabFocus();
+    this.bar.refresh();
+    this.app?.ui?.refreshHints?.();
+  }
+  dispose() {
+    this._disposeHints?.();
+    this._disposeHints = null;
+    this.bus?.dispose?.();
+  }
 
   _append(txt) {
     this._out.textContent = (this._out.textContent + txt).slice(-48000);
@@ -494,6 +797,8 @@ class McuRttTab {
 class McuMemoryTab {
   constructor(el, ctx) {
     ensureStyle();
+    this.app = ctx.app || null;
+    this.path = ctx.path || TABS.memory;
     this.ws = ctx.ws;
     this.el = el;
     this._curVal = 0;
@@ -515,7 +820,7 @@ class McuMemoryTab {
               <button type="button" class="pane-btn mm-wr32">Write32</button>
               <span class="dim mm-dec"></span>
             </div>
-            <div class="mcu-bits mm-bits"></div>
+            <div class="mcu-bits mm-bits" role="group" aria-label="32-bit register bitfield"></div>
           </div>
           <div class="mcu-sec" style="flex:1 1 auto">
             <h4>Arbitrary Block Read (Hex + ASCII) &amp; Write</h4>
@@ -526,12 +831,13 @@ class McuMemoryTab {
               <label>Write Hex <input class="mm-bhex" type="text" placeholder="deadbeef..." style="width:180px"></label>
               <button type="button" class="pane-btn mm-bwr">Write Block</button>
             </div>
-            <pre class="mcu-log mm-log">Enter any target address to inspect or modify memory / registers.</pre>
+            <pre class="mcu-log mm-log" tabindex="0" role="log" aria-label="Memory inspector log">Enter any target address to inspect or modify memory / registers.</pre>
           </div>
         </div>
       </div>`;
 
     const q = (s) => el.querySelector(s);
+    this._pane = q('.mcu-pane');
     this._addr = q('.mm-addr');
     this._val = q('.mm-val');
     this._dec = q('.mm-dec');
@@ -543,6 +849,8 @@ class McuMemoryTab {
     this._regions = q('.mm-regions');
 
     this.bar = new BackendBar(q('.mm-head'), this.ws, {
+      app: this.app,
+      activeTab: 'memory',
       filterCap: 'mem',
       onLog: (m) => this.log(m),
       onChange: (bk) => this._renderRegions(bk),
@@ -555,10 +863,72 @@ class McuMemoryTab {
       const v = parseNum(this._val.value);
       if (Number.isFinite(v)) this._renderBits(v >>> 0);
     });
+    this._bits.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const btns = [...this._bits.querySelectorAll('.mcu-bit')];
+      const idx = btns.indexOf(e.target);
+      if (idx < 0 || !btns.length) return;
+      let next = -1;
+      if (e.key === 'ArrowRight' || e.key === 'l') next = Math.min(btns.length - 1, idx + 1);
+      else if (e.key === 'ArrowLeft' || e.key === 'h') next = Math.max(0, idx - 1);
+      else if (e.key === 'ArrowDown' || e.key === 'j') next = idx + 16 < btns.length ? idx + 16 : -1;
+      else if (e.key === 'ArrowUp' || e.key === 'k') next = idx - 16 >= 0 ? idx - 16 : -1;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = btns.length - 1;
+      if (next >= 0 && next !== idx) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusSafe(btns[next]);
+      }
+    });
+    this._pane.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (isEditableTarget(e.target)) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          e.target.blur?.();
+          focusSafe(this._log);
+        }
+        return;
+      }
+      if (e.key === 'r' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.read32();
+      } else if (e.key === 'd' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.readBlock();
+      } else if (e.key === 'c' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        this._log.textContent = '';
+      }
+    });
+
+    this._disposeHints = this.app?.ui?.registerHints?.(this.path, () => [
+      { keys: 'H/J/K/L', label: 'tabs, bits & controls' },
+      { keys: 'Space', label: 'toggle bit / press' },
+      { keys: 'r', label: 'read32' },
+      { keys: 'd', label: 'dump block' },
+      { keys: 'c', label: 'clear log' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ], { inherit: 'editor' }) || null;
+
     this._renderBits(0);
   }
 
-  onShow() { this.bar.refresh(); }
+  context() { return this.path; }
+  onShow() {
+    this.bar.consumePendingTabFocus();
+    this.bar.refresh();
+    this.app?.ui?.refreshHints?.();
+  }
+  dispose() {
+    this._disposeHints?.();
+    this._disposeHints = null;
+  }
 
   log(line) {
     this._log.textContent = `${this._log.textContent}\n${line}`.slice(-24000);
@@ -566,25 +936,49 @@ class McuMemoryTab {
   }
 
   _renderRegions(bk) {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedRegion = ae && this._regions.contains(ae) ? ae.dataset?.region || null : null;
     const list = TARGET_REGIONS[bk?.family] || [['SRAM', '0x20000000'], ['Flash', '0x00000000']];
-    this._regions.replaceChildren(...list.map(([label, addr]) => {
+    const btns = list.map(([label, addr]) => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'pane-btn';
+      b.dataset.region = label;
       b.textContent = `${label} (${addr})`;
       b.addEventListener('click', () => { this._addr.value = addr; this._baddr.value = addr; });
       return b;
-    }));
+    });
+    this._regions.replaceChildren(...btns);
+    if (focusedRegion) {
+      focusSafe(btns.find((b) => b.dataset.region === focusedRegion) || btns[0]);
+    }
   }
 
   _renderBits(val) {
     this._curVal = val >>> 0;
     this._dec.textContent = `dec ${this._curVal}`;
+    const existing = [...this._bits.querySelectorAll('.mcu-bit')];
+    if (existing.length === 32) {
+      for (let i = 0; i < 32; i++) {
+        const bit = 31 - i;
+        const on = ((this._curVal >>> bit) & 1) !== 0;
+        const b = existing[i];
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', String(on));
+        b.setAttribute('aria-label', `Bit ${bit}: ${on ? '1' : '0'}`);
+        const bold = b.querySelector('b');
+        if (bold) bold.textContent = on ? '1' : '0';
+      }
+      return;
+    }
     const kids = [];
     for (let bit = 31; bit >= 0; bit--) {
       const on = ((this._curVal >>> bit) & 1) !== 0;
       const b = document.createElement('button');
       b.type = 'button';
       b.className = `mcu-bit${on ? ' on' : ''}`;
+      b.dataset.bit = String(bit);
+      b.setAttribute('aria-pressed', String(on));
+      b.setAttribute('aria-label', `Bit ${bit}: ${on ? '1' : '0'}`);
       b.title = `Toggle bit ${bit}`;
       b.innerHTML = `<span>${bit}</span><b>${on ? '1' : '0'}</b>`;
       b.addEventListener('click', () => {
@@ -642,6 +1036,8 @@ class McuMemoryTab {
 class McuIoTab {
   constructor(el, ctx) {
     ensureStyle();
+    this.app = ctx.app || null;
+    this.path = ctx.path || TABS.io;
     this.ws = ctx.ws;
     this.el = el;
     el.innerHTML = `
@@ -656,7 +1052,7 @@ class McuIoTab {
               <button type="button" class="pane-btn g-hi">Set High</button>
               <button type="button" class="pane-btn g-lo">Set Low</button>
               <button type="button" class="pane-btn g-rd">Read</button>
-              <span class="g-out dim"></span>
+              <span class="g-out dim" role="status"></span>
             </div>
           </div>
           <div class="mcu-sec">
@@ -670,7 +1066,7 @@ class McuIoTab {
               <label>TX hex <input class="s-tx" type="text" value="9f000000" style="width:120px"></label>
               <button type="button" class="pane-btn s-go">Transfer</button>
             </div>
-            <div class="s-out dim"></div>
+            <div class="s-out dim" role="status"></div>
           </div>
           <div class="mcu-sec">
             <h4>Target I2C Master (also via i2c.scan / i2c.xfer target:"mcu")</h4>
@@ -683,21 +1079,52 @@ class McuIoTab {
               <label>RX len <input class="i-rx" type="number" value="1" min="0" max="64" style="width:52px"></label>
               <button type="button" class="pane-btn i-go">Transfer</button>
             </div>
-            <div class="i-out dim"></div>
+            <div class="i-out dim" role="status"></div>
           </div>
         </div>
       </div>`;
     const q = (s) => el.querySelector(s);
-    this.bar = new BackendBar(q('.mio-head'), this.ws, { filterCap: 'gpio', onLog: (m) => { q('.g-out').textContent = m; } });
+    this._pane = q('.mcu-pane');
+    this.bar = new BackendBar(q('.mio-head'), this.ws, {
+      app: this.app,
+      activeTab: 'io',
+      filterCap: 'gpio',
+      onLog: (m) => { q('.g-out').textContent = m; },
+    });
     q('.g-hi').addEventListener('click', () => this._gpio('set', true));
     q('.g-lo').addEventListener('click', () => this._gpio('set', false));
     q('.g-rd').addEventListener('click', () => this._gpio('get'));
     q('.s-go').addEventListener('click', () => this._spi());
     q('.i-scan').addEventListener('click', () => this._i2cScan());
     q('.i-go').addEventListener('click', () => this._i2cXfer());
+    this._pane.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (isEditableTarget(e.target) && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.target.blur?.();
+        const secBtn = e.target.closest?.('.mcu-sec')?.querySelector?.('button:not(:disabled)');
+        focusSafe(secBtn || q('.g-hi'));
+      }
+    });
+    this._disposeHints = this.app?.ui?.registerHints?.(this.path, () => [
+      { keys: 'H/J/K/L', label: 'tabs & controls' },
+      { keys: 'Space / Enter', label: 'press / select' },
+      { keys: 'Esc', label: 'leave input' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ], { inherit: 'editor' }) || null;
   }
 
-  onShow() { this.bar.refresh(); }
+  context() { return this.path; }
+  onShow() {
+    this.bar.consumePendingTabFocus();
+    this.bar.refresh();
+    this.app?.ui?.refreshHints?.();
+  }
+  dispose() {
+    this._disposeHints?.();
+    this._disposeHints = null;
+  }
 
   async _gpio(op, val) {
     const q = (s) => this.el.querySelector(s);
@@ -770,5 +1197,8 @@ export function register(app) {
 
 export function unregister(app) {
   app.unregisterPexMenuItems?.('mcu_commander');
-  for (const path of Object.values(TABS)) app.unregisterEditorTab?.(path);
+  for (const path of Object.values(TABS)) {
+    app.ui?.unregisterHints?.(path);
+    app.unregisterEditorTab?.(path);
+  }
 }

@@ -1428,7 +1428,7 @@ function drawBarElement(ctx, item, vals, fp, x, y, w, fg) {
   return (curY - y) + barH + 4;
 }
 
-function drawGraphElement(ctx, item, vals, fp, x, y, w, availH, fg, bg) {
+function drawGraphElement(ctx, item, vals, fp, x, y, w, availH, fg, bg, graphView = null) {
   const gVal = vals?.g?.[item.id] || {};
   let gx = x;
   let gy = y;
@@ -1505,11 +1505,24 @@ function drawGraphElement(ctx, item, vals, fp, x, y, w, availH, fg, bg) {
   const ySpan = Math.max(1, yMax - yMin);
   const mapY = (v) => py + ph - 1 - (clamp((Number(v) - yMin) / ySpan, 0, 1) * (ph - 2));
 
+  const zoom = clamp(Number(graphView?.zoom) || 1, 1, 8);
+  const pan = graphView?.live === false ? clamp(Number(graphView?.pan) || 0, 0, 1) : 0;
+  const soloSeries = graphView?.soloSeries != null ? Number(graphView.soloSeries) : -1;
+  const showYLines = graphView?.showYLines !== false;
+
   for (let si = 0; si < count; si++) {
+    if (soloSeries >= 0 && soloSeries !== si) continue;
     const sDef = baseSeries[si] || {};
     const sVal = valSeries[si] || {};
-    const pts = Array.isArray(sVal.pts) && sVal.pts.length ? sVal.pts : (Array.isArray(sDef.pts) ? sDef.pts : []);
-    if (!pts.length) continue;
+    const rawPts = Array.isArray(sVal.pts) && sVal.pts.length ? sVal.pts : (Array.isArray(sDef.pts) ? sDef.pts : []);
+    if (!rawPts.length) continue;
+    let pts = rawPts;
+    if (zoom > 1 && rawPts.length >= 2) {
+      const winLen = Math.max(2, Math.round(rawPts.length / zoom));
+      const maxStart = Math.max(0, rawPts.length - winLen);
+      const start = Math.round(maxStart * (1 - pan));
+      pts = rawPts.slice(start, start + winLen);
+    }
 
     const st = Number(sVal.st ?? sDef.st ?? 1);
     const fillMode = Number(sVal.fill ?? sDef.fill ?? 0);
@@ -1569,7 +1582,9 @@ function drawGraphElement(ctx, item, vals, fp, x, y, w, availH, fg, bg) {
     }
   }
 
-  const yLines = (Array.isArray(gVal.y_lines) ? gVal.y_lines : (Array.isArray(item.y_lines) ? item.y_lines : [])).slice(0, MAX_YLINES);
+  const yLines = showYLines
+    ? (Array.isArray(gVal.y_lines) ? gVal.y_lines : (Array.isArray(item.y_lines) ? item.y_lines : [])).slice(0, MAX_YLINES)
+    : [];
   for (const yl of yLines) {
     if (!yl || yl.y == null) continue;
     const ly = Math.round(py + ph - 1 - (clamp(Number(yl.y), 0, 254) / 254) * (ph - 2)) + 0.5;
@@ -1632,7 +1647,7 @@ function drawAlertElement(ctx, item, vals, fp, x, y, w) {
   return h + 4;
 }
 
-function renderElementsList(ctx, items, vals, fp, startY, maxH, fg, bg, iconCache, hitboxes, target = null) {
+function renderElementsList(ctx, items, vals, fp, startY, maxH, fg, bg, iconCache, hitboxes, target = null, graphView = null) {
   let y = startY;
   const endY = startY + maxH;
   for (let i = 0; i < items.length && y < endY; i++) {
@@ -1664,7 +1679,7 @@ function renderElementsList(ctx, items, vals, fp, startY, maxH, fg, bg, iconCach
     } else if (it.type === 'bar') {
       y += drawBarElement(ctx, it, vals, fp, x, y, w, fg);
     } else if (it.type === 'graph') {
-      y += drawGraphElement(ctx, it, vals, fp, x, y, w, Math.max(44, endY - y), fg, bg);
+      y += drawGraphElement(ctx, it, vals, fp, x, y, w, Math.max(44, endY - y), fg, bg, graphView);
     } else if (it.type === 'alert') {
       y += drawAlertElement(ctx, it, vals, fp, x, y, w);
     } else if (it.type === 'card') {
@@ -2073,6 +2088,7 @@ function renderToastOverlay(ctx, toast, fp) {
 export function renderPuiScreen(ctx, state = {}, faceplate = FACEPLATES.emery, opts = {}) {
   const fp = typeof faceplate === 'string' ? (FACEPLATES[faceplate] || FACEPLATES.emery) : (faceplate || FACEPLATES.emery);
   const iconCache = opts.iconCache || state.iconCache || null;
+  const graphView = opts.graphView || state.graphView || null;
   const hitboxes = [];
 
   const screen = state.screen || null;
@@ -2104,7 +2120,7 @@ export function renderPuiScreen(ctx, state = {}, faceplate = FACEPLATES.emery, o
     const items = Array.isArray(schema.items) ? schema.items : (Array.isArray(schema.widgets) ? schema.widgets : []);
     const startY = fp.round ? 14 : 4;
     if (items.length) {
-      renderElementsList(ctx, items, vals, fp, startY, fp.h - startY - (fp.round ? 16 : 4), fg, bg, iconCache, hitboxes, screen?.path || null);
+      renderElementsList(ctx, items, vals, fp, startY, fp.h - startY - (fp.round ? 16 : 4), fg, bg, iconCache, hitboxes, screen?.path || null, graphView);
     } else {
       ctx.fillStyle = fg;
       ctx.font = 'bold 12px sans-serif';
@@ -2182,6 +2198,13 @@ function acquireStyle() {
 .pui-dlg-form textarea { font: 11px ui-monospace, monospace; width: 100%; min-height: 200px; resize: vertical; }
 .pui-dlg-sec { font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); border-top: 1px solid var(--border); padding-top: 6px; margin-top: 2px; }
 .pui-dlg-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 4px; }
+body[data-kbd] .pui-win :focus-visible,
+body[data-kbd] .pui-builder :focus-visible,
+body[data-kbd] .pui-insp :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+body[data-kbd] .pui-grid-tbl tr[data-row-key]:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -2px; background: rgba(79,208,127,0.14); }
+body[data-kbd] .pui-el-row:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; border-color: var(--green, #4fd07f); }
+body[data-kbd] .pui-canvas:focus-visible,
+.pui-canvas[data-nav-active] { outline: 2px solid var(--green, #4fd07f); outline-offset: 2px; }
 @media (max-width: 767px) {
   .pui-body { flex-direction: column; }
   .pui-sim-pane { border-right: none; border-bottom: 1px solid var(--border); padding: 8px; }
@@ -2241,6 +2264,7 @@ export class PebbleUiWindow {
     this._hitboxes = [];
     this._eventLog = [];
     this._dialogs = [];
+    this.graphView = { zoom: 1, pan: 0, live: true, soloSeries: -1, showYLines: true };
 
     this._buildDom();
     this._initPanels();
@@ -2287,7 +2311,7 @@ export class PebbleUiWindow {
                 <button type="button" class="pui-hw-btn" data-hw="back" title="Back button">←</button>
               </div>
               <div class="pui-bezel">
-                <canvas class="pui-canvas" width="200" height="228"></canvas>
+                <canvas class="pui-canvas" tabindex="0" role="application" aria-label="Pebble Watch Simulator Preview" width="200" height="228"></canvas>
               </div>
               <div class="pui-hw-col">
                 <button type="button" class="pui-hw-btn" data-hw="up" title="Up button">▲</button>
@@ -2349,6 +2373,39 @@ export class PebbleUiWindow {
       this.builderElemIdx = Number(row.dataset.elIdx);
       this._renderBuilderPanel();
       this.menuBar?.sync();
+    });
+    this._builderEl.addEventListener('focusin', (e) => {
+      const row = e.target?.closest?.('[data-el-idx]');
+      if (!row) return;
+      const idx = Number(row.dataset.elIdx);
+      if (idx !== this.builderElemIdx) {
+        this.builderElemIdx = idx;
+        this._syncBuilderSelectionClasses();
+        this.menuBar?.sync();
+      }
+    });
+    this._builderEl.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const row = e.target?.closest?.('[data-el-idx]');
+      if (!row) return;
+      const idx = Number(row.dataset.elIdx);
+      if (e.code === 'Space' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.builderElemIdx = idx;
+        this._syncBuilderSelectionClasses();
+        this._openElementDialog(this.builderElemIdx);
+      } else if (e.code === 'ArrowDown' || e.code === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const rows = [...(this._builderEl.querySelectorAll?.('[data-el-idx]') || [])];
+        const pos = rows.indexOf(row);
+        const dir = (e.code === 'ArrowDown' || e.key === 'ArrowDown') ? 1 : -1;
+        const next = rows[pos + dir];
+        if (next) {
+          e.preventDefault();
+          e.stopPropagation();
+          next.focus?.({ preventScroll: true });
+        }
+      }
     });
     this._builderEl.addEventListener('dblclick', (e) => {
       const row = e.target?.closest?.('[data-el-idx]');
@@ -2524,6 +2581,186 @@ export class PebbleUiWindow {
     } else {
       this.menuBar = null;
     }
+    this._disposeHints = this.ui?.registerHints?.(WIN_ID, () => this._getHints()) || null;
+  }
+
+  _activeGraphInfo() {
+    if (this.mode !== 'screen') return null;
+    const scr = this.cache.screens.get(this.currentPath);
+    const gSchema = scr ? findGraphSchema(scr.schema, null) : null;
+    if (!gSchema) return null;
+    const gVal = scr?.vals?.g?.[gSchema.id] || {};
+    const baseLen = Array.isArray(gSchema.series) ? gSchema.series.length : 0;
+    const valLen = Array.isArray(gVal.series) ? gVal.series.length : 0;
+    const yLines = Array.isArray(gVal.y_lines) ? gVal.y_lines : (Array.isArray(gSchema.y_lines) ? gSchema.y_lines : []);
+    return {
+      screen: scr,
+      gSchema,
+      gVal,
+      seriesCount: Math.min(MAX_SERIES, Math.max(baseLen, valLen)),
+      yLineCount: yLines.length,
+    };
+  }
+
+  _resetGraphView() {
+    this.graphView = { zoom: 1, pan: 0, live: true, soloSeries: -1, showYLines: true };
+  }
+
+  zoomGraph(factor) {
+    if (!this._activeGraphInfo()) return false;
+    const next = clamp(Math.round(this.graphView.zoom * factor * 100) / 100, 1, 8);
+    this.graphView.zoom = next;
+    if (next <= 1) {
+      this.graphView.pan = 0;
+      this.graphView.live = true;
+    }
+    this._renderCanvas();
+    this.ui?.refreshHints?.();
+    return true;
+  }
+
+  panGraph(delta) {
+    if (!this._activeGraphInfo()) return false;
+    if (delta > 0) {
+      this.graphView.live = false;
+      this.graphView.pan = clamp(Math.round((this.graphView.pan + delta) * 100) / 100, 0, 1);
+    } else {
+      this.graphView.pan = clamp(Math.round((this.graphView.pan + delta) * 100) / 100, 0, 1);
+      if (this.graphView.pan <= 0) this.graphView.live = true;
+    }
+    this._renderCanvas();
+    this.ui?.refreshHints?.();
+    return true;
+  }
+
+  toggleGraphLive() {
+    if (!this._activeGraphInfo()) return false;
+    if (!this.graphView.live || this.graphView.pan > 0) {
+      this.graphView.live = true;
+      this.graphView.pan = 0;
+    } else {
+      this.graphView.live = false;
+    }
+    this._renderCanvas();
+    this.ui?.refreshHints?.();
+    return true;
+  }
+
+  toggleGraphYChannel() {
+    const info = this._activeGraphInfo();
+    if (!info) return false;
+    if (info.seriesCount > 1) {
+      const next = this.graphView.soloSeries + 1;
+      this.graphView.soloSeries = next >= info.seriesCount ? -1 : next;
+    } else {
+      this.graphView.showYLines = !this.graphView.showYLines;
+    }
+    this._renderCanvas();
+    this.ui?.refreshHints?.();
+    return true;
+  }
+
+  _graphYChannelLabel() {
+    const info = this._activeGraphInfo();
+    if (!info) return 'Y-channels';
+    if (info.seriesCount > 1) {
+      return this.graphView.soloSeries < 0
+        ? 'Y-ch: All'
+        : `Y-ch: ${this.graphView.soloSeries + 1}/${info.seriesCount}`;
+    }
+    return this.graphView.showYLines ? 'Y-lines: on' : 'Y-lines: off';
+  }
+
+  _handleGraphKey(e) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (!this._activeGraphInfo()) return false;
+    const k = e.key || '';
+    const c = e.code || '';
+    if (k === '+' || k === '=' || c === 'Equal' || c === 'NumpadAdd') return this.zoomGraph(2);
+    if (k === '-' || k === '_' || c === 'Minus' || c === 'NumpadSubtract') return this.zoomGraph(0.5);
+    if (k === '[' || c === 'BracketLeft') return this.panGraph(0.2);
+    if (k === ']' || c === 'BracketRight') return this.panGraph(-0.2);
+    if (k === 'f' || k === 'F' || c === 'KeyF') return this.toggleGraphLive();
+    if (k === 'y' || k === 'Y' || c === 'KeyY') return this.toggleGraphYChannel();
+    return false;
+  }
+
+  _isWatchFocused() {
+    if (!this._canvas) return false;
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    return ae === this._canvas || !!this._canvas.getAttribute?.('data-nav-active') || this._canvas.hasAttribute?.('data-nav-active');
+  }
+
+  _leaveWatchPreview() {
+    this._canvas?.removeAttribute?.('data-nav-active');
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    if (ae === this._canvas) this._canvas?.blur?.();
+    this.ui?.refreshHints?.();
+  }
+
+  _handleWatchKey(e) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (this._handleGraphKey(e)) return true;
+    const k = e.key || '';
+    const c = e.code || '';
+    if (k === 'ArrowUp' || c === 'ArrowUp' || c === 'KeyK') {
+      this.handleHardwareButton('up');
+      return true;
+    }
+    if (k === 'ArrowDown' || c === 'ArrowDown' || c === 'KeyJ') {
+      this.handleHardwareButton('down');
+      return true;
+    }
+    if (k === 'Enter' || c === 'Enter' || c === 'NumpadEnter' || k === ' ' || c === 'Space') {
+      this.handleHardwareButton('select');
+      return true;
+    }
+    if (k === 'Backspace' || c === 'Backspace') {
+      this.handleHardwareButton('back');
+      return true;
+    }
+    if (k === 'Escape' || c === 'Escape') {
+      this._leaveWatchPreview();
+      return true;
+    }
+    return false;
+  }
+
+  _getHints() {
+    const hasGraph = !!this._activeGraphInfo();
+    if (this._isWatchFocused()) {
+      if (hasGraph) {
+        return [
+          { keys: '+ / -', label: 'zoom' },
+          { keys: '[ / ]', label: 'pan' },
+          { keys: 'f', label: this.graphView.live ? 'pause live' : 'live' },
+          { keys: 'y', label: this._graphYChannelLabel() },
+          { keys: '↑↓ / Enter / Bksp', label: 'watch nav' },
+          { keys: 'Esc', label: 'leave preview' },
+          { keys: 'Alt+HJKL', label: 'focus window' },
+        ];
+      }
+      return [
+        { keys: '↑ / ↓', label: 'watch up/down' },
+        { keys: 'Enter', label: 'select' },
+        { keys: 'Bksp', label: 'back' },
+        { keys: 'Esc', label: 'leave preview' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    if (hasGraph) {
+      return [
+        { keys: 'H/J/K/L', label: 'controls & rows' },
+        { keys: 'Space / Enter', label: 'select / open' },
+        { keys: '+/- [ ] f y', label: 'graph zoom/pan/ch' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    return [
+      { keys: 'H/J/K/L', label: 'controls & rows' },
+      { keys: 'Space / Enter', label: 'select / open' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ];
   }
 
   _activeBuilderScreen() {
@@ -2657,6 +2894,39 @@ export class PebbleUiWindow {
     }
   }
 
+  _activateGridRow(tr) {
+    if (!tr) return;
+    this.selectedGridKey = tr.dataset.rowKey;
+    const target = tr.dataset.target;
+    const scrIdx = (this.layout?.screens || []).findIndex((s) => s.path === target);
+    if (scrIdx >= 0) {
+      this.builderScreenIdx = scrIdx;
+      this._renderBuilderPanel();
+    }
+    if (target) this.openScreen(target, true);
+  }
+
+  _syncGridSelectionClasses() {
+    if (!this._tbody) return;
+    const rows = this._tbody.querySelectorAll?.('tr[data-row-key]') || this._tbody.children || [];
+    for (const tr of rows) {
+      const sel = tr.dataset?.rowKey === this.selectedGridKey;
+      tr.classList?.toggle?.('is-sel', sel);
+      tr.setAttribute?.('aria-selected', String(sel));
+    }
+  }
+
+  _syncBuilderSelectionClasses() {
+    const list = this._builderEl?.querySelector?.('[data-k="b-list"]');
+    if (!list) return;
+    const rows = list.querySelectorAll?.('[data-el-idx]') || list.children || [];
+    for (const row of rows) {
+      const sel = Number(row.dataset?.elIdx) === this.builderElemIdx;
+      row.classList?.toggle?.('is-sel', sel);
+      row.setAttribute?.('aria-selected', String(sel));
+    }
+  }
+
   _wireDom() {
     this.el.addEventListener('click', (e) => {
       const hw = e.target?.closest?.('[data-hw]');
@@ -2672,31 +2942,105 @@ export class PebbleUiWindow {
           this.selectedIdx = deckIdx;
           this._renderCanvas();
         }
-        this._renderGrid();
+        this._syncGridSelectionClasses();
         this.menuBar?.sync();
+      }
+    });
+
+    this.el.addEventListener('focusin', (e) => {
+      const tr = e.target?.closest?.('tr[data-row-key]');
+      if (tr && tr.dataset.rowKey !== this.selectedGridKey) {
+        this.selectedGridKey = tr.dataset.rowKey;
+        const deckIdx = this._selectedDeckIndex();
+        if (this.mode === 'home' && deckIdx >= 0) {
+          this.selectedIdx = deckIdx;
+          this._renderCanvas();
+        }
+        this._syncGridSelectionClasses();
+        this.menuBar?.sync();
+      }
+      this.ui?.refreshHints?.();
+    });
+
+    this.el.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const t = e.target;
+      const tag = t?.tagName || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const tr = t?.closest?.('tr[data-row-key]');
+      if (tr) {
+        const k = e.key || '';
+        const c = e.code || '';
+        if (c === 'Space' || c === 'Enter' || c === 'NumpadEnter' || k === ' ' || k === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._activateGridRow(tr);
+          return;
+        }
+        if (c === 'ArrowDown' || c === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowUp') {
+          const rows = [...(this._tbody?.querySelectorAll?.('tr[data-row-key]') || this._tbody?.children || [])];
+          const pos = rows.indexOf(tr);
+          const next = rows[pos + ((c === 'ArrowDown' || k === 'ArrowDown') ? 1 : -1)];
+          if (next) {
+            e.preventDefault();
+            e.stopPropagation();
+            next.focus?.({ preventScroll: true });
+          }
+          return;
+        }
+      }
+      if (t !== this._canvas && this._handleGraphKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
       }
     });
 
     this.el.addEventListener('dblclick', (e) => {
       const tr = e.target?.closest?.('tr[data-row-key]');
       if (!tr) return;
-      const target = tr.dataset.target;
-      const scrIdx = (this.layout?.screens || []).findIndex((s) => s.path === target);
-      if (scrIdx >= 0) {
-        this.builderScreenIdx = scrIdx;
-        this._renderBuilderPanel();
-      }
-      if (target) this.openScreen(target, true);
+      this._activateGridRow(tr);
     });
 
     this._canvas?.addEventListener('click', (e) => {
       if (!this._canvas) return;
+      this._canvas.focus?.({ preventScroll: true });
       const rect = this._canvas.getBoundingClientRect?.() || { left: 0, top: 0, width: this.faceplate.w, height: this.faceplate.h };
       const sx = this.faceplate.w / (rect.width || this.faceplate.w);
       const sy = this.faceplate.h / (rect.height || this.faceplate.h);
       const cx = (e.clientX - rect.left) * sx;
       const cy = (e.clientY - rect.top) * sy;
       this.handleCanvasTap(cx, cy);
+    });
+
+    this._canvas?.addEventListener('keydown', (e) => {
+      if (this._handleWatchKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+
+    this._canvas?.addEventListener('focus', () => this.ui?.refreshHints?.());
+    this._canvas?.addEventListener('blur', () => {
+      this._canvas?.removeAttribute?.('data-nav-active');
+      this.ui?.refreshHints?.();
+    });
+
+    this.app?.keys?.nav?.registerList?.(this._canvas, {
+      enter: () => { this.ui?.refreshHints?.(); },
+      move: (d) => { this.handleHardwareButton(d > 0 ? 'down' : 'up'); },
+      first: () => { this.selectedIdx = 0; this._renderCanvas(); },
+      last: () => {
+        const len = this.mode === 'home'
+          ? this.homeItems.length
+          : (this.cache.screens.get(this.currentPath)?.schema?.rows?.length || 1);
+        this.selectedIdx = Math.max(0, len - 1);
+        this._renderCanvas();
+      },
+      count: () => 1,
+      activate: () => { this.handleHardwareButton('select'); },
+      left: () => { this.handleHardwareButton('back'); },
+      right: () => { this.handleHardwareButton('select'); },
+      key: (e) => this._handleWatchKey(e),
     });
   }
 
@@ -2986,12 +3330,22 @@ export class PebbleUiWindow {
     }
     const list = this._builderEl.querySelector('[data-k="b-list"]');
     if (list) {
+      const ae = typeof document !== 'undefined' ? document.activeElement : null;
+      const activeRow = ae && list.contains?.(ae) ? ae.closest?.('[data-el-idx]') : null;
+      const focusedIdx = activeRow ? Number(activeRow.dataset?.elIdx) : -1;
       const els = this._activeBuilderElements();
+      list.setAttribute?.('role', 'listbox');
       list.innerHTML = els.map((el, i) => {
         const bindTxt = el.bind?.topic ? ` ← ${el.bind.topic}:${el.bind.field}` : '';
         const lbl = el.title || el.label || el.text || el.key || el.id || `#${i}`;
-        return `<div class="pui-el-row${i === this.builderElemIdx ? ' is-sel' : ''}" data-el-idx="${i}"><span><b>${escHtml(lbl)}</b><span class="dim">${escHtml(bindTxt)}</span></span><span class="pui-el-tag">${escHtml(el.type || 'row')}</span></div>`;
+        const sel = i === this.builderElemIdx;
+        return `<div class="pui-el-row${sel ? ' is-sel' : ''}" data-el-idx="${i}" tabindex="0" role="option" aria-selected="${sel ? 'true' : 'false'}"><span><b>${escHtml(lbl)}</b><span class="dim">${escHtml(bindTxt)}</span></span><span class="pui-el-tag">${escHtml(el.type || 'row')}</span></div>`;
       }).join('') || '<div class="dim">No elements yet — use Builder → Add Element…</div>';
+      if (focusedIdx >= 0 && els.length > 0) {
+        const clamped = clamp(focusedIdx, 0, els.length - 1);
+        const next = list.querySelector?.(`[data-el-idx="${clamped}"]`);
+        next?.focus?.({ preventScroll: true });
+      }
     }
   }
 
@@ -3034,6 +3388,7 @@ export class PebbleUiWindow {
     const gen = ++this._homeGen;
     this.mode = 'home';
     this.modal = null;
+    this._resetGraphView();
     try {
       const res = await this.cache.openHome(this.ws, this.faceplate);
       if (gen !== this._homeGen) return;
@@ -3048,6 +3403,7 @@ export class PebbleUiWindow {
     this._renderGrid();
     this._renderInspector();
     this.menuBar?.sync();
+    this.ui?.refreshHints?.();
   }
 
   async openScreen(path, pushHistory = true) {
@@ -3056,10 +3412,12 @@ export class PebbleUiWindow {
       if (this.mode === 'home') this.navStack.push({ mode: 'home' });
       else if (this.currentPath !== p) this.navStack.push({ mode: 'screen', path: this.currentPath });
     }
+    const pathChanged = this.mode !== 'screen' || this.currentPath !== p;
     this.mode = 'screen';
     this.currentPath = p;
     this.selectedIdx = 0;
     this.modal = null;
+    if (pathChanged) this._resetGraphView();
     try {
       const scr = await this.cache.openScreen(this.ws, p, this.faceplate);
       if (p === '/' && Array.isArray(scr?.schema?.rows)) this.mounts = scr.schema.rows;
@@ -3072,6 +3430,7 @@ export class PebbleUiWindow {
     this._renderGrid();
     this._renderInspector();
     this.menuBar?.sync();
+    this.ui?.refreshHints?.();
   }
 
   async handleHardwareButton(btn) {
@@ -3645,11 +4004,20 @@ export class PebbleUiWindow {
       modal: this.modal,
       toast: this.toast,
       iconCache: this.cache.icons,
-    }, fp);
+    }, fp, { graphView: this.graphView });
     this._hitboxes = res.hitboxes;
     if (this._simMeta) {
       const loc = this.mode === 'home' ? 'Home Deck' : `Path: ${this.currentPath}`;
-      this._simMeta.textContent = `${loc} · ${fp.w}×${fp.h} ${fp.round ? 'Round' : 'Rect'} ${fp.color ? '64-Color' : '1-Bit B&W'}`;
+      const gInfo = this._activeGraphInfo();
+      const gParts = [];
+      if (gInfo) {
+        if (this.graphView.zoom > 1) gParts.push(`${this.graphView.zoom}×`);
+        if (!this.graphView.live) gParts.push('PAUSED');
+        if (this.graphView.soloSeries >= 0) gParts.push(`Ch ${this.graphView.soloSeries + 1}/${gInfo.seriesCount}`);
+        else if (!this.graphView.showYLines) gParts.push('Y-lines off');
+      }
+      const gStr = gParts.length ? ` · ${gParts.join(' · ')}` : '';
+      this._simMeta.textContent = `${loc}${gStr} · ${fp.w}×${fp.h} ${fp.round ? 'Round' : 'Rect'} ${fp.color ? '64-Color' : '1-Bit B&W'}`;
     }
   }
 
@@ -3713,15 +4081,23 @@ export class PebbleUiWindow {
 
   _renderGrid() {
     if (!this._tbody) return;
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedRow = ae && this._tbody.contains?.(ae) ? ae.closest?.('tr[data-row-key]') : null;
+    const focusedKey = focusedRow?.dataset?.rowKey || null;
     const rawRows = this._buildGridRows();
     const sorted = this.grid ? this.grid.sort(rawRows) : rawRows;
     const cols = this.grid ? this.grid.visible : this.columns;
     this._tbody.innerHTML = '';
+    let restoreTr = null;
     for (const r of sorted) {
       const tr = document.createElement('tr');
       tr.dataset.rowKey = r.key;
+      tr.tabIndex = 0;
+      const isSel = r.key === this.selectedGridKey;
+      tr.setAttribute('aria-selected', String(isSel));
       if (r.target) tr.dataset.target = r.target;
-      if (r.key === this.selectedGridKey) tr.classList.add('is-sel');
+      if (isSel) tr.classList.add('is-sel');
+      if (focusedKey && r.key === focusedKey) restoreTr = tr;
       for (const c of cols) {
         const td = document.createElement('td');
         td.textContent = String(c.get(r) ?? '');
@@ -3729,6 +4105,10 @@ export class PebbleUiWindow {
       }
       this.grid?.appendSpacer?.(tr);
       this._tbody.appendChild(tr);
+    }
+    if (focusedKey) {
+      const next = restoreTr || this._tbody.querySelector?.('tr[data-row-key].is-sel') || this._tbody.children?.[0];
+      next?.focus?.({ preventScroll: true });
     }
   }
 
@@ -3799,7 +4179,10 @@ export class PebbleUiWindow {
     while (this._offs.length) {
       try { this._offs.pop()(); } catch { /* ignore */ }
     }
+    this.app?.keys?.nav?.unregisterList?.(this._canvas);
     this.menuBar?.destroy?.();
+    this._disposeHints?.();
+    this._disposeHints = null;
     this.inspectorPanel?.destroy?.();
     this.builderPanel?.destroy?.();
     for (const d of this._dialogs) {

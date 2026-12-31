@@ -144,3 +144,10 @@ export {
   TimeSeriesGraphView,
   createTimeSeriesGraph,
 } from './shell.js';
+
+export {
+  GraphKeyboard,
+  attachGraphKeyboard,
+  openChannelPicker,
+  standardGraphHints,
+} from './keyboard.js';

@@ -209,6 +209,12 @@ export class UsbMeterHubWindow {
         if (this._visible) this._syncLease();
       }
     });
+    this._disposeHints = this.app?.ui?.registerHints?.(WIN_IDS.HUB, [
+      { keys: 'H/J/K/L', label: 'controls & rows' },
+      { keys: 'Space / Enter', label: 'select / press' },
+      { keys: 'Tab', label: 'step dropdowns' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ]) || null;
   }
 
   _wireEvents(q) {
@@ -584,14 +590,24 @@ export class UsbMeterHubWindow {
     // Compact active meter summary
     this._paintSummary(cur);
 
-    // Connected meters roster
+    // Connected meters roster (keyboard focusable + preserves focus across live re-renders)
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedMeterId = activeEl && this._meterList.contains?.(activeEl)
+      ? (activeEl.dataset?.meterId || activeEl.closest?.('[data-meter-id]')?.dataset?.meterId || '')
+      : '';
     const meters = [...this.store.meters.values()];
     if (!meters.length) {
       this._meterList.innerHTML = '<div class="dim" style="padding:6px 8px">No USB meters connected. Plug a supported meter into the USB Host port or open a local CSV/.db/.sqlite file below.</div>';
     } else {
+      let restoreMeterRow = null;
       this._meterList.replaceChildren(...meters.map((m) => {
         const row = document.createElement('div');
-        row.className = `um-item${cur?.id === m.id ? ' sel' : ''}`;
+        const isSel = cur?.id === m.id;
+        row.className = `um-item${isSel ? ' sel' : ''}`;
+        row.tabIndex = 0;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', isSel ? 'true' : 'false');
+        row.dataset.meterId = m.id;
         const badge = m.desc.isBootloader
           ? '<span class="um-badge warn">bootloader</span>'
           : (m.desc.streaming ? `<span class="um-badge ok">${m.desc.sps} SPS</span>` : '<span class="um-badge">idle</span>');
@@ -601,12 +617,21 @@ export class UsbMeterHubWindow {
           + `<span class="dim">${m.desc.fwVer ? `fw ${m.desc.fwVer}` : ''}${m.desc.hwVer ? ` hw ${m.desc.hwVer}` : ''}</span>`
           + `<span class="um-spacer"></span>`
           + `${badge}`;
-        row.addEventListener('click', () => {
+        const selectMeter = () => {
           this.store.selectSource(m.id);
           this._syncLease();
+        };
+        row.addEventListener('click', selectMeter);
+        row.addEventListener('keydown', (e) => {
+          if (e.code === 'Space' || e.code === 'Enter' || e.key === ' ' || e.key === 'Enter') {
+            e.preventDefault();
+            selectMeter();
+          }
         });
+        if (focusedMeterId && m.id === focusedMeterId) restoreMeterRow = row;
         return row;
       }));
+      restoreMeterRow?.focus?.({ preventScroll: true });
     }
 
     // Stream controls for active meter
@@ -669,17 +694,35 @@ export class UsbMeterHubWindow {
     this._recSummary.textContent = st
       ? `Active ch: ${(st.active_group ?? 0) + 1} · ${st.recording ? 'RECORDING' : 'idle'} · speed ${st.speed || '?'}`
       : `${m.desc.model} (${m.desc.groups || 5} channels) — click Read Status to fetch counters.`;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedGrp = activeEl && this._recTbody.contains?.(activeEl)
+      ? activeEl.dataset?.recGroup
+      : undefined;
+    let restoreRow = null;
     const groups = Array.isArray(st?.groups) ? st.groups : Array.from({ length: m.desc.groups || 5 }, (_, i) => ({
       group: i, points: 0, mah: 0, mwh: 0, active: false,
     }));
     this._recTbody.replaceChildren(...groups.map((g, idx) => {
       const tr = document.createElement('tr');
-      if (idx === this._recGroup) tr.className = 'sel';
+      const isSel = idx === this._recGroup;
+      if (isSel) tr.className = 'sel';
+      tr.tabIndex = 0;
+      tr.setAttribute('aria-selected', isSel ? 'true' : 'false');
+      tr.dataset.recGroup = String(idx);
       tr.style.cursor = 'pointer';
       tr.innerHTML = `<td>Ch ${idx + 1}</td><td>${g.points ?? 0}</td><td>${Number(g.mah ?? 0).toFixed(2)}</td><td>${Number(g.mwh ?? 0).toFixed(2)}</td><td>${g.recording ? 'REC' : (g.active ? 'active' : '—')}</td>`;
-      tr.addEventListener('click', () => { this._recGroup = idx; this._dirty = true; });
+      const pick = () => { this._recGroup = idx; this._dirty = true; };
+      tr.addEventListener('click', pick);
+      tr.addEventListener('keydown', (e) => {
+        if (e.code === 'Space' || e.code === 'Enter' || e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          pick();
+        }
+      });
+      if (focusedGrp !== undefined && String(idx) === String(focusedGrp)) restoreRow = tr;
       return tr;
     }));
+    restoreRow?.focus?.({ preventScroll: true });
   }
 
   _paintSdLogs() {
@@ -718,6 +761,12 @@ export class UsbMeterHubWindow {
       this._sdMinFree.value = String(sd.min_free_pct);
     }
 
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedSdKey = activeEl && this._sdList.contains?.(activeEl)
+      ? (activeEl.dataset?.focusKey || '')
+      : '';
+    let restoreSdEl = null;
+
     const rows = [];
     for (const s of this.store.sdLogs.sessions) {
       const div = document.createElement('div');
@@ -730,27 +779,37 @@ export class UsbMeterHubWindow {
         + `<span class="um-spacer"></span>`
         + `<button type="button" class="pane-btn um-sd-open">Open</button>`
         + (s.active ? '' : '<button type="button" class="pane-btn um-sd-del">Delete</button>');
-      div.querySelector('.um-sd-open').addEventListener('click', async (e) => {
-        e.stopPropagation();
-        try {
-          await this.store.openSdSession(s);
-          this.app.show?.(WIN_IDS.GRAPH);
-        } catch (err) { toast(`Open SD log failed: ${err.message}`); }
-      });
-      div.querySelector('.um-sd-del')?.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const ok = await askConfirm(this.app, {
-          title: 'Delete SD Log?',
-          message: `Delete session "${s.session_id}" (${s.serial}) from the SD card?`,
-          ok: 'Delete',
-          danger: true,
+      const openBtn = div.querySelector('.um-sd-open');
+      if (openBtn) {
+        openBtn.dataset.focusKey = `sd-open:${s.serial}:${s.session_id}`;
+        if (focusedSdKey && openBtn.dataset.focusKey === focusedSdKey) restoreSdEl = openBtn;
+        openBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          try {
+            await this.store.openSdSession(s);
+            this.app.show?.(WIN_IDS.GRAPH);
+          } catch (err) { toast(`Open SD log failed: ${err.message}`); }
         });
-        if (!ok) return;
-        try {
-          await this.store.logDelete(s.serial, s.session_id, s.source || 'sd');
-          this.store.refreshSdLogs(true);
-        } catch (err) { toast(`Delete failed: ${err.message}`); }
-      });
+      }
+      const delBtn = div.querySelector('.um-sd-del');
+      if (delBtn) {
+        delBtn.dataset.focusKey = `sd-del:${s.serial}:${s.session_id}`;
+        if (focusedSdKey && delBtn.dataset.focusKey === focusedSdKey) restoreSdEl = delBtn;
+        delBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const ok = await askConfirm(this.app, {
+            title: 'Delete SD Log?',
+            message: `Delete session "${s.session_id}" (${s.serial}) from the SD card?`,
+            ok: 'Delete',
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            await this.store.logDelete(s.serial, s.session_id, s.source || 'sd');
+            this.store.refreshSdLogs(true);
+          } catch (err) { toast(`Delete failed: ${err.message}`); }
+        });
+      }
       rows.push(div);
     }
 
@@ -764,15 +823,25 @@ export class UsbMeterHubWindow {
         + `<span class="um-spacer"></span>`
         + `<button type="button" class="pane-btn um-off-show">View</button>`
         + `<button type="button" class="pane-btn um-off-close">&times;</button>`;
-      div.querySelector('.um-off-show').addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.store.selectSource(off.id);
-        this.app.show?.(WIN_IDS.GRAPH);
-      });
-      div.querySelector('.um-off-close').addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.store.removeOfflineSession(off.id);
-      });
+      const showBtn = div.querySelector('.um-off-show');
+      if (showBtn) {
+        showBtn.dataset.focusKey = `off-show:${off.id}`;
+        if (focusedSdKey && showBtn.dataset.focusKey === focusedSdKey) restoreSdEl = showBtn;
+        showBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.store.selectSource(off.id);
+          this.app.show?.(WIN_IDS.GRAPH);
+        });
+      }
+      const closeBtn = div.querySelector('.um-off-close');
+      if (closeBtn) {
+        closeBtn.dataset.focusKey = `off-close:${off.id}`;
+        if (focusedSdKey && closeBtn.dataset.focusKey === focusedSdKey) restoreSdEl = closeBtn;
+        closeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.store.removeOfflineSession(off.id);
+        });
+      }
       rows.push(div);
     }
 
@@ -780,6 +849,7 @@ export class UsbMeterHubWindow {
       this._sdList.innerHTML = '<div class="dim" style="padding:6px 8px">No SD log sessions or local captures opened.</div>';
     } else {
       this._sdList.replaceChildren(...rows);
+      restoreSdEl?.focus?.({ preventScroll: true });
     }
   }
 
@@ -822,6 +892,7 @@ export class UsbMeterHubWindow {
   dispose() {
     this._visible = false;
     this.store.releaseLease('hub');
+    this._disposeHints?.();
     this._unsub?.();
   }
 }

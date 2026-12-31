@@ -2,6 +2,7 @@
 // Every voltage-changing trigger action is gated behind BTGW's askConfirm high-voltage warning!
 
 import { askConfirm, syncSelectOptions, toast } from '../host-deps.js';
+import { WIN_IDS } from '../state.js';
 
 const QC_PROTOCOLS = [
   { id: 'qc2', label: 'QC 2.0', presets: [5000, 9000, 12000, 20000], stepMv: 0 },
@@ -113,6 +114,12 @@ export class UsbMeterTriggerWindow {
       if (reason === 'samples' || reason === 'view-window' || reason === 'pd') return;
       this._dirty = true;
     });
+    this._disposeHints = this.app?.ui?.registerHints?.(WIN_IDS.TRIGGER, [
+      { keys: 'H/J/K/L', label: 'controls & presets' },
+      { keys: 'Space / Enter', label: 'request (confirm)' },
+      { keys: 'Tab', label: 'step protocol / mode' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ]) || null;
   }
 
   _wireEvents(q) {
@@ -275,15 +282,21 @@ export class UsbMeterTriggerWindow {
   }
 
   _paintQcPresets() {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedMv = activeEl && this._qcPresets.contains?.(activeEl) ? activeEl.dataset?.qcMv : '';
+    let restoreBtn = null;
     const spec = QC_PROTOCOLS.find((p) => p.id === this._qcProto.value) || QC_PROTOCOLS[0];
     this._qcPresets.replaceChildren(...spec.presets.map((mv) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'pane-btn';
+      b.dataset.qcMv = String(mv);
       b.textContent = `${(mv / 1000).toFixed(0)} V`;
       b.addEventListener('click', () => this._qcSelect(spec.id, mv));
+      if (focusedMv && String(mv) === String(focusedMv)) restoreBtn = b;
       return b;
     }));
+    restoreBtn?.focus?.({ preventScroll: true });
     this._qcStepRow.hidden = spec.stepMv <= 0;
     this._qcStepLbl.textContent = spec.stepMv > 0 ? `${spec.stepMv} mV / step` : '';
   }
@@ -314,6 +327,9 @@ export class UsbMeterTriggerWindow {
     this._pdSt.textContent = this._pdStatus;
     this._qcSt.textContent = this._qcStatus;
 
+    const activePdoEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedPdoPos = activePdoEl && this._pdoList.contains?.(activePdoEl) ? activePdoEl.dataset?.pdoPos : '';
+    let restorePdoBtn = null;
     if (!this._pdos.length) {
       this._pdoList.innerHTML = '<div class="dim">Click "Query Source Caps" to inspect advertised PDOs.</div>';
     } else {
@@ -324,7 +340,10 @@ export class UsbMeterTriggerWindow {
         const row = document.createElement('div');
         row.className = 'um-pdo-row';
         row.innerHTML = `<span class="um-badge">PDO ${pos}</span><span>${pdo.label || `${(mv / 1000).toFixed(2)} V / ${(ma / 1000).toFixed(2)} A`}</span><span class="um-spacer"></span><button type="button" class="pane-btn">Request…</button>`;
-        row.querySelector('button').addEventListener('click', () => {
+        const reqBtn = row.querySelector('button');
+        reqBtn.dataset.pdoPos = String(pos);
+        if (focusedPdoPos && String(pos) === String(focusedPdoPos)) restorePdoBtn = reqBtn;
+        reqBtn.addEventListener('click', () => {
           this._pdoIdx.value = String(pos);
           this._pdoMv.value = String(mv);
           this._pdoMa.value = String(ma);
@@ -332,6 +351,7 @@ export class UsbMeterTriggerWindow {
         });
         return row;
       }));
+      restorePdoBtn?.focus?.({ preventScroll: true });
     }
 
     this._paintQcPresets();
@@ -339,6 +359,7 @@ export class UsbMeterTriggerWindow {
 
   dispose() {
     this._visible = false;
+    this._disposeHints?.();
     this._unsub?.();
   }
 }

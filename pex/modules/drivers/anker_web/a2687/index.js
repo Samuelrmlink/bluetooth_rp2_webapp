@@ -38,7 +38,8 @@ function acquireStyle() {
     '.p6 label{cursor:pointer}.p6 input[type=checkbox]{accent-color:#4fd07f}.p6 input[type=range]{accent-color:#61afef}' +
     '.p6 select,.p6 input[type=number]{font:inherit;background:var(--bg);color:var(--fg);border:var(--b);border-radius:4px;padding:3px 6px}.p6 input[type=number]{width:52px}' +
     '.p6 summary{cursor:pointer;font-size:11px;color:var(--dim)}.p6 table{width:100%;border-collapse:collapse;margin-top:4px;font:11px monospace}' +
-    '.p6 td{padding:2px 4px;border-top:var(--b);word-break:break-all}.p6 td:first-child{color:var(--dim);width:44%}';
+    '.p6 td{padding:2px 4px;border-top:var(--b);word-break:break-all}.p6 td:first-child{color:var(--dim);width:44%}' +
+    'body[data-kbd] .p6 :focus-visible{outline:2px solid var(--green,#4fd07f);outline-offset:1px}';
   doc.head.appendChild(st);
 }
 
@@ -101,20 +102,11 @@ const sel = (f, l, s) => `<div class="r"><span>${l}</span><select data-set="${f}
 
 export class Prime160Window {
   constructor(el, app, saved = null) {
-    this.el = el;
-    this.ws = app.ws;
-    this._offs = [];
-    this._disposed = false;
+    this.el = el; this.app = app; this.ws = app.ws; this._offs = []; this._disposed = false;
     this._tab = saved?.tab === 'display' ? 'display' : 'ports';
     this._addr = saved?.addr ? norm(saved.addr) : '';
-    this._devices = new Map();
-    this._sample = {};
-    this._customDirty = false;
-    this._resyncAt = 0;
-    this._render();
-    this._wire();
-    this._switchTab(this._tab);
-    this._snap();
+    this._devices = new Map(); this._devKey = ''; this._sample = {}; this._customDirty = false; this._resyncAt = 0;
+    this._render(); this._wire(); this._switchTab(this._tab); this._snap();
   }
 
   $(k) { return this.el.querySelector(`[data-k="${k}"]`); }
@@ -123,7 +115,7 @@ export class Prime160Window {
 
   _render() {
     const tmr = opts('0:Off,1800:30 min,3600:1 h,7200:2 h,10800:3 h');
-    const cards = [1, 2, 3].map((n) => `<div class="cd" data-k="cd${n}" data-st="idle">` +
+    const cards = [1, 2, 3].map((n) => `<div class="cd" tabindex="0" aria-label="USB-C${n}" data-k="cd${n}" data-st="idle">` +
       `<div class="chd"><strong>USB-C${n}</strong><span class="bd" data-k="st${n}">—</span><span class="sp"></span><span class="bd cbl" data-k="cbl${n}">—</span></div>` +
       `<div class="w" data-k="w${n}">— W</div><div class="dim m" data-k="va${n}">— V · — A</div>` +
       `<div class="r"><label><input type="checkbox" data-pon="${n}"><span data-k="on${n}">—</span></label><span class="dim" data-k="tr${n}">Off</span></div>` +
@@ -134,8 +126,8 @@ export class Prime160Window {
       `<div class="p6"><header><span class="pill" data-k="pill"><span class="dot"></span><span data-k="pillTxt">Waiting…</span></span>` +
       `<select data-k="devSel" hidden></select><span class="dim" data-k="devAddr"></span><span class="sp"></span>` +
       `<span class="tot" data-k="totW">0.0 W / 160 W</span><button type="button" data-act="snap">Refresh</button></header>` +
-      `<nav><button type="button" data-tab="ports">Ports &amp; Power</button><button type="button" data-tab="display">Display &amp; Settings</button></nav>` +
-      `<div class="nt" data-k="note"></div><main><div class="p" data-pane="ports"><div class="cds">${cards}</div>` +
+      `<nav role="tablist"><button type="button" role="tab" tabindex="0" aria-selected="true" data-tab="ports">Ports &amp; Power</button><button type="button" role="tab" tabindex="0" aria-selected="false" data-tab="display">Display &amp; Settings</button></nav>` +
+      `<div class="nt" data-k="note"></div><main><div class="p" role="tabpanel" data-pane="ports"><div class="cds">${cards}</div>` +
       `<section><h4>Power Mode &amp; Allocation</h4>` +
       `<div class="r"><span>Charging Mode</span><select data-k="modeSel">${opts('0:AI Mode 2.0,1:Standard,2:Custom')}</select></div>` +
       `<div class="r" data-k="fixedRow" hidden><span>Fixed Allocation</span><select data-set="fixed_allocation">${opts('c1_priority:C1 port priority,laptop_mode:Dual-laptop')}</select></div>` +
@@ -143,7 +135,7 @@ export class Prime160Window {
       `<section data-k="customBox" hidden><h4>Custom Allocation (0 or 15–140 W, max 160 W)</h4>${cw}` +
       `<div class="r"><span data-k="customTot">Total 0 W / 160 W</span><label><input type="checkbox" data-k="customAuto"> Auto-exit</label></div>` +
       `<div class="r"><span class="dim">Active profile</span><button type="button" data-act="applyCustom">Apply</button></div></section>` +
-      `</div><div class="p" data-pane="display"><section><h4>Display &amp; Settings</h4>` +
+      `</div><div class="p" role="tabpanel" data-pane="display"><section><h4>Display &amp; Settings</h4>` +
       `<div class="r"><span>Brightness (<strong data-k="blVal">—</strong>)</span><input type="range" min="25" max="100" step="5" data-k="blSlider"></div>` +
       `${sel('screen_off', 'Screen Off', '30s:30 s,1min:1 min,5min:5 min,30min:30 min,12h:12 h')}${sel('direction', 'Rotation', 'up:Up,left:Left,down:Down,right:Right')}` +
       `${sw('gyroscope', 'Auto-Rotate')}${sel('language', 'Language', 'en:English,zh:Chinese,ja:Japanese,de:German')}${sw('screensaver_enabled', 'Screensaver')}` +
@@ -164,6 +156,27 @@ export class Prime160Window {
       if (d?.k === 'blSlider') return this.t('blVal', `${el.value}%`);
       if (d?.cwr || d?.cwn) { this.q(d.cwr ? `[data-cwn="${d.cwr}"]` : `[data-cwr="${d.cwn}"]`).value = el.value; this._customDirty = true; this._updateCustom(); }
     });
+    this.el.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const t = e.target, c = e.code || e.key || '';
+      if (t?.dataset?.tab) {
+        const ts = [...this.el.querySelectorAll('[data-tab]')], i = ts.indexOf(t), d = { ArrowRight: 1, KeyL: 1, ArrowLeft: -1, KeyH: -1 }[c];
+        const n = d ? (i + d + ts.length) % ts.length : c === 'Home' ? 0 : c === 'End' ? ts.length - 1 : -1;
+        if (n >= 0 && ts[n]) { e.preventDefault(); e.stopPropagation(); this._switchTab(ts[n].dataset.tab); ts[n].focus?.({ preventScroll: true }); }
+        else if (c === 'Space' || c === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); this._switchTab(t.dataset.tab); }
+      } else if (t?.classList?.contains?.('cd') && (c === 'Space' || c === 'Enter' || e.key === ' ')) {
+        const cb = t.querySelector?.('input[data-pon]');
+        if (cb) { e.preventDefault(); e.stopPropagation(); cb.focus?.({ preventScroll: true }); }
+      } else if (c === 'Enter' && t?.dataset?.cwn) {
+        const v = this._readCustom();
+        if (!customProblem(v)) { e.preventDefault(); this._customDirty = false; this._write('custom_mode', v); }
+      }
+    });
+    const ask = (opts, onOk) => {
+      if (typeof this.app?.ui?.confirm === 'function') { this.app.ui.confirm(opts).then((ok) => (ok ? onOk() : this._sync())); return; }
+      if (typeof globalThis.confirm === 'function' && !globalThis.confirm(opts.message)) return this._sync();
+      onOk();
+    };
     this.el.addEventListener('change', (e) => {
       const el = e.target, d = el.dataset;
       if (d?.k === 'devSel') { this._addr = norm(el.value); this._customDirty = false; return this._sync(); }
@@ -172,12 +185,11 @@ export class Prime160Window {
       if (d?.k === 'modeSel') {
         const to = Number(el.value);
         if (this._sample.charging_protocol != null && Number(this._sample.charging_protocol) === to) return;
-        if (typeof globalThis.confirm === 'function' && !globalThis.confirm(`Switch mode to ${MODE_NAMES[to] || to}?`)) return this._sync();
-        return this._write('charging_protocol', to);
+        return ask({ title: 'Switch Charging Mode', message: `Switch mode to ${MODE_NAMES[to] || to}?`, ok: 'Switch' }, () => this._write('charging_protocol', to));
       }
       if (d?.pon) {
         const n = Number(d.pon), v = el.checked ? 1 : 0;
-        if (v === 0 && typeof globalThis.confirm === 'function' && !globalThis.confirm(`Turn off USB-C${n}?`)) return this._sync();
+        if (v === 0) return ask({ title: `Turn Off USB-C${n}`, message: `Turn off USB-C${n}?`, ok: 'Turn Off', danger: true }, () => this._write(`c${n}_on`, v));
         return this._write(`c${n}_on`, v);
       }
       if (d?.ptmr) return this._write(`c${d.ptmr}_timer_s`, Number(el.value));
@@ -202,16 +214,20 @@ export class Prime160Window {
     this._devices.set(addr, { sample: mergeTelemetry(prev?.sample, ev), online: true, hasFull: ev.delta === true ? hadFull : true });
     if (ev.delta === true && !hadFull && Date.now() - this._resyncAt > 2000) { this._resyncAt = Date.now(); this._snap(); }
     if (!this._addr || !this._devices.has(this._addr)) this._addr = addr;
-    const selEl = this.$('devSel'), addrs = [...this._devices.keys()];
+    const selEl = this.$('devSel'), addrs = [...this._devices.keys()], dk = addrs.join(',');
     selEl.hidden = addrs.length <= 1;
-    if (addrs.length > 1) { selEl.innerHTML = addrs.map((a) => `<option value="${esc(a)}">Prime 160W · ${esc(a)}</option>`).join(''); selEl.value = this._addr; }
+    if (addrs.length > 1) {
+      if (dk !== this._devKey) { this._devKey = dk; selEl.innerHTML = addrs.map((a) => `<option value="${esc(a)}">Prime 160W · ${esc(a)}</option>`).join(''); }
+      if (globalThis.document?.activeElement !== selEl) selEl.value = this._addr;
+    }
     if (this._addr === addr) this._sync();
   }
 
   _switchTab(tab) {
     this._tab = tab === 'display' ? 'display' : 'ports';
-    this.el.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === this._tab));
+    this.el.querySelectorAll('[data-tab]').forEach((b) => { const on = b.dataset.tab === this._tab; b.classList.toggle('on', on); b.setAttribute?.('aria-selected', String(on)); });
     this.el.querySelectorAll('[data-pane]').forEach((p) => p.classList.toggle('on', p.dataset.pane === this._tab));
+    this.app?.ui?.refreshHints?.();
   }
 
   _note(msg, kind = '') { const e = this.$('note'); if (e) { e.textContent = msg || ''; e.className = 'nt' + (kind ? ` ${kind}` : ''); } }
@@ -262,12 +278,13 @@ export class Prime160Window {
     this.$('fixedRow').hidden = Number(mode) !== 1;
     this.$('customBox').hidden = Number(mode) !== 2;
     this.t('modeNote', mode == null ? '' : Number(mode) === 0 ? 'AI shares 160 W dynamically.' : Number(mode) === 1 ? 'Standard uses fixed allocation.' : `Custom profile #${s.custom_mode_number ?? 1}.`);
+    const ae = globalThis.document?.activeElement;
     if (s.custom_power && typeof s.custom_power === 'object' && !this._customDirty) {
-      for (const n of [1, 2, 3]) { const w = s.custom_power[`c${n}_w`]; if (w != null) { this.q(`[data-cwr="${n}"]`).value = String(w); this.q(`[data-cwn="${n}"]`).value = String(w); } }
+      for (const n of [1, 2, 3]) { const w = s.custom_power[`c${n}_w`]; if (w != null) { const r = this.q(`[data-cwr="${n}"]`), num = this.q(`[data-cwn="${n}"]`); if (ae !== r) r.value = String(w); if (ae !== num) num.value = String(w); } }
       this.$('customAuto').checked = !!s.custom_power.auto_exit;
       this._updateCustom();
     }
-    if (s.backlight_pct != null) { this.$('blSlider').value = String(s.backlight_pct); this.t('blVal', `${s.backlight_pct}%`); }
+    if (s.backlight_pct != null) { const bl = this.$('blSlider'); if (ae !== bl) bl.value = String(s.backlight_pct); this.t('blVal', `${s.backlight_pct}%`); }
     this.el.querySelectorAll('[data-set]').forEach((c) => {
       const f = c.dataset.set;
       if (s[f] === undefined) return;
@@ -305,6 +322,11 @@ export function register(app, savedState) {
   app.addWindow?.(WIN_ID, { title: 'Prime 160W', short: 'Prime 160W', group: 'Anker' }, (el) => {
     const win = new Prime160Window(el, app, box.saved);
     box.win = win; box.saved = null;
+    const off = app.ui?.registerHints?.(WIN_ID, () => [
+      { keys: 'H/J/K/L', label: 'ports & controls' }, { keys: '←/→', label: 'tabs/slider' },
+      { keys: 'Space/Enter', label: win._tab === 'ports' ? 'toggle/select' : 'adjust/select' }, { keys: 'Alt+HJKL', label: 'window' },
+    ]);
+    if (off) win._offs.push(off);
     return win;
   });
   return box;

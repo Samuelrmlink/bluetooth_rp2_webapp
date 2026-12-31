@@ -30,6 +30,7 @@ export class LazyGraphWindow {
     this._disposed = false;
     this._loading = false;
     this._real = null;
+    this._keys = null;
     this._releaseTsStyle = null;
     this._renderPlaceholder('Meter Graph loads on demand when opened.', false);
   }
@@ -68,6 +69,7 @@ export class LazyGraphWindow {
       }
       this.el.innerHTML = '';
       this._real = new mod.UsbMeterGraphWindow(this.el, this.store);
+      if (this._keys) this._real.attachKeys?.(this._keys);
       if (this._visible) {
         this._real.onShow?.();
         this._real.render?.();
@@ -120,6 +122,20 @@ export class LazyGraphWindow {
 
   render(t) {
     this._real?.render?.(t);
+  }
+
+  attachKeys(keys) {
+    this._keys = keys;
+    this._real?.attachKeys?.(keys);
+  }
+
+  context() {
+    return this._real?.context?.();
+  }
+
+  openChannelPicker(anchor) {
+    if (this._real) return this._real.openChannelPicker?.(anchor);
+    this._ensureLoaded().then((r) => { if (this._visible) r?.openChannelPicker?.(anchor); });
   }
 
   openSettings() {

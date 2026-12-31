@@ -98,6 +98,13 @@ export class UsbMeterReadoutWindow {
     this._diagOpen = false;
     this._lastStaleCheck = 0;
     this._recTimer = null;
+    this._disposeHints = this.app?.ui?.registerHints?.(WIN_IDS.READOUT, [
+      { keys: 'H/J/K/L', label: 'controls' },
+      { keys: 'Space / Enter', label: 'start / stop / action' },
+      { keys: 'Tab', label: 'step meter / theme / rate' },
+      { keys: 'Alt+,', label: 'theme' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ]) || null;
     this._lastRecText = '';
     this._lastRecState = '';
 
@@ -125,7 +132,7 @@ export class UsbMeterReadoutWindow {
             <span class="um-spacer"></span>
             <button type="button" class="pane-btn um-ro-diag-refresh">Refresh</button>
           </div>
-          <pre class="um-ro-diag-pre">Click Refresh to query usb.info, usb.log, km003c.diag…</pre>
+          <pre class="um-ro-diag-pre" tabindex="0">Click Refresh to query usb.info, usb.log, km003c.diag…</pre>
         </div>
         <div class="um-readout-body values-body"></div>
       </div>`;
@@ -501,6 +508,7 @@ export class UsbMeterReadoutWindow {
     this._visible = false;
     this._stopRecTimer();
     this.store.releaseLease('readout');
+    this._disposeHints?.();
     this._unsub?.();
   }
 

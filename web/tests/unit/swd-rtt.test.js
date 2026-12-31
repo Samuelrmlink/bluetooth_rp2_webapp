@@ -61,8 +61,13 @@ test('swd_rtt formatHexDump formats 16-byte rows with printable ASCII', () => {
 test('swd_rtt register/unregister adds and removes standalone Debug window cleanly', () => {
   const added = [];
   const removed = [];
+  const unregisteredHints = [];
   const fakeApp = {
     ws: { connected: false, on() { return () => {}; }, async call() { return {}; } },
+    ui: {
+      registerHints() { return () => {}; },
+      unregisterHints(id) { unregisteredHints.push(id); },
+    },
     addWindow(id, meta, factory) { added.push({ id, meta, factory }); },
     removeWindow(id) { removed.push(id); },
   };
@@ -74,6 +79,7 @@ test('swd_rtt register/unregister adds and removes standalone Debug window clean
 
   unregister(fakeApp);
   assert.deepEqual(removed, ['swd_rtt']);
+  assert.deepEqual(unregisteredHints, ['swd_rtt']);
 });
 
 test('swd_rtt EFR32MG21 AN1190 unlock token builder signs and verifies with WebCrypto P-256', async () => {

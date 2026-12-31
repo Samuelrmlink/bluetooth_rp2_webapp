@@ -323,6 +323,7 @@ export class LockStepChartGroup {
     this._bandPatterns = new Map();
     this._captureT0Us = 0;
     this._tNow = 0;
+    this._liveEdgeX = null;
     this._xMin = 0;
     this._xMax = this.windowSeconds;
     this._viewA = 0;
@@ -344,6 +345,11 @@ export class LockStepChartGroup {
     this._gapAc = new AbortController();
     this._ro = null;
     if (plotAreaEl) {
+      if (!plotAreaEl.getAttribute?.('tabindex')) plotAreaEl.setAttribute?.('tabindex', '0');
+      if (!plotAreaEl.getAttribute?.('role')) plotAreaEl.setAttribute?.('role', 'application');
+      if (!plotAreaEl.getAttribute?.('aria-label')) {
+        plotAreaEl.setAttribute?.('aria-label', 'Interactive time-series graph');
+      }
       this._wireGapHover(plotAreaEl, this._gapAc.signal);
       this._wirePlotInteraction(plotAreaEl, this._gapAc.signal);
       if (typeof ResizeObserver === 'function') {
@@ -451,6 +457,34 @@ export class LockStepChartGroup {
     }
     this._syncHiddenSubplots();
     this.resize();
+  }
+
+  listChannels() {
+    return this.config.series.map((s, idx) => ({
+      id: s.id,
+      label: s.label,
+      chipLabel: s.chipLabel || s.label,
+      color: s.color,
+      unit: s.unit || '',
+      plotId: s.plotId,
+      axisId: s.axisId,
+      visible: this.isSeriesVisible(s.id),
+      index: idx + 1,
+      shortcut: idx < 9 ? String(idx + 1) : '',
+    }));
+  }
+
+  setChannelVisible(id, visible) {
+    if (!this.config.series.some((s) => s.id === id)) return false;
+    this.setSeriesVisible(id, !!visible);
+    return this.isSeriesVisible(id);
+  }
+
+  toggleChannel(id) {
+    if (!this.config.series.some((s) => s.id === id)) return null;
+    const next = !this.isSeriesVisible(id);
+    this.setSeriesVisible(id, next);
+    return next;
   }
 
   isMarkerVisible(markerId) {
@@ -652,6 +686,77 @@ export class LockStepChartGroup {
     this._applyXScales();
     this.onWindowChange?.(span);
     this._notifyViewChange();
+  }
+
+  getLiveEdgeX() {
+    const ds = this.dataSource;
+    const ring = ds?.getLiveRing?.() ?? null;
+    const bounds = ds?.getBounds?.() ?? null;
+    const ringEnd = ring && ring.n > 0 ? ring.tUs[ring.at(ring.n - 1)] : 0;
+    const boundsEnd = Number(bounds?.endUs) || 0;
+    const endUs = Math.max(ringEnd || 0, boundsEnd, this._tNow || 0);
+    if (endUs > 0) {
+      const t0 = this._captureT0Us || ds?.getT0Us?.() || bounds?.startUs || 0;
+      return (endUs - t0) * 1e-6;
+    }
+    return Number.isFinite(this._liveEdgeX) ? this._liveEdgeX : null;
+  }
+
+  zoomIn(factor = 1 / 1.4) {
+    const f = Number.isFinite(factor) && factor > 0 && factor < 1 ? factor : (1 / 1.4);
+    const anchor = this.live ? this._xMax : (this._xMin + this._xMax) / 2;
+    this._zoomAround(anchor, f);
+  }
+
+  zoomOut(factor = 1.4) {
+    const f = Number.isFinite(factor) && factor > 1 ? factor : 1.4;
+    const anchor = this.live ? this._xMax : (this._xMin + this._xMax) / 2;
+    this._zoomAround(anchor, f);
+  }
+
+  panFraction(fraction, { canFollowLive = true } = {}) {
+    const frac = Number(fraction);
+    if (!Number.isFinite(frac) || frac === 0) return false;
+    const span = Math.max(this.config.timeline.minSpanSec, (this._xMax - this._xMin) || this.windowSeconds || 10);
+    const delta = span * frac;
+    if (this.live) {
+      if (delta > 0) return true; // already at live edge
+      if (!this.config.timeline.allowUnlockOnPan) return false;
+      this._liveEdgeX = this._xMax;
+      this._panBy(delta);
+      return true;
+    }
+    if (delta > 0 && canFollowLive) {
+      const edge = this.getLiveEdgeX();
+      if (edge !== null && this._xMax + delta >= edge - 1e-6) {
+        this._xMax = edge;
+        this._xMin = edge - span;
+        this.setLiveLock(true);
+        this._applyXScales();
+        this._notifyViewChange();
+        return true;
+      }
+    }
+    this._panBy(delta);
+    return true;
+  }
+
+  followLive() {
+    const edge = this.getLiveEdgeX();
+    if (edge !== null) {
+      const span = Math.max(this.config.timeline.minSpanSec, this.windowSeconds || (this._xMax - this._xMin) || 10);
+      this._xMax = edge;
+      this._xMin = edge - span;
+    }
+    this.setLiveLock(true);
+    this._applyXScales();
+    this._notifyViewChange();
+    return true;
+  }
+
+  resetYAxes() {
+    this.resetAllAxisLimits();
+    return true;
   }
 
   _teardownSubplots() {
@@ -913,6 +1018,7 @@ export class LockStepChartGroup {
       this._tNow = bounds.endUs;
     }
     const tNow = this._tNow;
+    if (tNow > 0) this._liveEdgeX = (tNow - t0Us) * 1e-6;
     if (this.live && !tNow && !ring?.n && !(bounds.endUs > bounds.startUs)) return false;
 
     if (this.live) {

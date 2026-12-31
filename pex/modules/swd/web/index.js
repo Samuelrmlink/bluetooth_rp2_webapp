@@ -88,6 +88,12 @@ function acquireStyle() {
 .rtt-in .rtt-cmd { flex: 1 1 auto; min-width: 100px; font: 12px ui-monospace, monospace; padding: 4px 8px; }
 .rtt-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 3px 8px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); background: var(--bg2, transparent); }
 .rtt-spacer { flex: 1 1 auto; }
+.rtt-log-item { cursor: pointer; }
+.rtt-log-item.sel, .rtt-log-item:focus-within { border-color: var(--green, #4fd07f); background: rgba(79,208,127,0.08); }
+body[data-kbd] .rtt-win :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+body[data-kbd] .rtt-win .rtt-term:focus-visible,
+body[data-kbd] .rtt-win .rtt-log-item:focus-visible,
+body[data-kbd] .rtt-win .rtt-ch:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -2px; }
 `;
   document.head.appendChild(st);
 }
@@ -394,6 +400,22 @@ export function formatHexDump(bytes, baseOffset = 0) {
   return lines;
 }
 
+function isEditableTarget(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === 'TEXTAREA') return true;
+  if (el.tagName === 'INPUT') {
+    return !['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'color', 'file'].includes(el.type);
+  }
+  return false;
+}
+
+function focusSafe(el) {
+  if (!el || el.disabled || el.hidden || el.closest?.('[hidden]')) return false;
+  el.focus?.({ preventScroll: true });
+  return typeof document === 'undefined' || document.activeElement === el;
+}
+
 /* ---- RTT Viewer Window Class ---------------------------------------------- */
 
 export class RttViewerWindow {
@@ -435,10 +457,14 @@ export class RttViewerWindow {
     this._viewingFile = null; // path when viewing a saved log file
     this._liveSnapshot = null; // saved live buffer while viewing historical log
     this._loadedCertBytes = null;
+    this._selectedLogPath = null;
+    this._savedLogItems = [];
+    this._disposeHints = null;
 
     this._renderShell();
     this._wireDom();
     this._wireBus();
+    this._registerHints();
     if (savedState) this.restoreState(savedState);
 
     this._rateTimer = setInterval(() => {
@@ -446,6 +472,61 @@ export class RttViewerWindow {
       this._rxWindowBytes = 0;
       this._updateFooter();
     }, 1000);
+  }
+
+  _registerHints() {
+    const off = this.app?.ui?.registerHints?.(WIN_ID, () => this._kbdHints());
+    if (typeof off === 'function') {
+      this._disposeHints = off;
+      this._offs.push(off);
+    }
+  }
+
+  _kbdHints() {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    if (ae === this._cmd) {
+      return [
+        { keys: 'Enter', label: 'send' },
+        { keys: '↑/↓', label: 'history' },
+        { keys: 'Esc', label: 'leave input' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    if (ae === this._filter) {
+      return [
+        { keys: 'Esc', label: 'leave filter' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    if (ae && this._logsBox && !this._logsBox.hidden && this._logsBox.contains(ae)) {
+      return [
+        { keys: 'J/K / ↑↓', label: 'logs' },
+        { keys: 'Space / Enter', label: 'view log' },
+        { keys: 'Del', label: 'delete' },
+        { keys: 'Esc', label: 'close logs' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    if (ae && ((this._pinsBox && !this._pinsBox.hidden && this._pinsBox.contains(ae))
+        || (this._unlockBox && !this._unlockBox.hidden && this._unlockBox.contains(ae)))) {
+      return [
+        { keys: 'H/J/K/L', label: 'controls' },
+        { keys: 'Space / Enter', label: 'press / toggle' },
+        { keys: 'Esc', label: 'close drawer' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    const hints = [
+      { keys: 'H/J/K/L', label: 'controls' },
+      { keys: 'i', label: 'RTT input' },
+      { keys: '/', label: 'filter' },
+      { keys: 'p', label: this._paused ? 'resume' : 'pause' },
+      { keys: 'c', label: 'clear' },
+      { keys: 'G', label: 'latest' },
+    ];
+    if (this._viewingFile) hints.push({ keys: 'Esc', label: 'return to live' });
+    hints.push({ keys: 'Alt+HJKL', label: 'focus window' });
+    return hints;
   }
 
   _renderShell() {
@@ -458,15 +539,15 @@ export class RttViewerWindow {
           <button type="button" class="pane-btn rtt-rst" disabled title="Reset target MCU">Reset</button>
           <button type="button" class="pane-btn rtt-halt" disabled title="Halt target CPU">Halt</button>
           <button type="button" class="pane-btn rtt-res" disabled title="Resume target CPU">Resume</button>
-          <button type="button" class="pane-btn rtt-pins-btn" title="SWD target module, transport, pins, and clock">Setup ▾</button>
-          <button type="button" class="pane-btn rtt-unlock-btn" hidden title="EFR32MG21/MG24 Secure Debug Unlock (DCI)">Unlock ▾</button>
+          <button type="button" class="pane-btn rtt-pins-btn" aria-expanded="false" title="SWD target module, transport, pins, and clock">Setup ▾</button>
+          <button type="button" class="pane-btn rtt-unlock-btn" hidden aria-expanded="false" title="EFR32MG21/MG24 Secure Debug Unlock (DCI)">Unlock ▾</button>
           <span class="rtt-spacer"></span>
           <button type="button" class="pane-btn rtt-boot" disabled title="Reset-halt via SYSRESETREQ (preserves MG21 unlock), arm fast RTT capture, optionally start SD/LFS log, and resume from boot">Boot Capture</button>
           <button type="button" class="pane-btn rtt-start" disabled>Start RTT</button>
           <button type="button" class="pane-btn rtt-stop" disabled>Stop RTT</button>
           <button type="button" class="pane-btn rtt-rescan" disabled title="Re-scan target SRAM for _SEGGER_RTT">Rescan</button>
         </div>
-        <div class="rtt-pins" hidden>
+        <div class="rtt-pins" role="region" aria-label="SWD Setup" hidden>
           <label>Target Mod
             <select class="rp-mod">
               <option value="swd_efr32mg21">swd_efr32mg21</option>
@@ -506,9 +587,9 @@ export class RttViewerWindow {
           <button type="button" class="pane-btn rr-stop" disabled>Stop</button>
           <label title="Automatically start backend logging before releasing the target on Boot Capture / Unlock + Boot"><input class="rr-bootrec" type="checkbox" checked> Log on Boot Capture</label>
           <span class="rtt-spacer"></span>
-          <button type="button" class="pane-btn rr-logs-btn">Saved Logs ▾</button>
+          <button type="button" class="pane-btn rr-logs-btn" aria-expanded="false">Saved Logs ▾</button>
         </div>
-        <div class="rtt-drawer rtt-unlock-box" hidden>
+        <div class="rtt-drawer rtt-unlock-box" role="region" aria-label="EFR32 Secure Debug Unlock" hidden>
           <div class="rtt-drow">
             <strong>EFR32 Secure Debug Unlock (DCI)</strong>
             <span class="ru-summary rtt-mono"></span>
@@ -528,14 +609,14 @@ export class RttViewerWindow {
             <button type="button" class="pane-btn ru-unlock-boot" title="Unlock MG21 via DCI, reset-halt via SYSRESETREQ, start backend recording (if checked), and capture RTT from boot">Unlock + Boot Capture</button>
           </div>
         </div>
-        <div class="rtt-drawer rtt-logs-box" hidden>
+        <div class="rtt-drawer rtt-logs-box" role="region" aria-label="Saved Backend RTT Logs" hidden>
           <div class="rtt-drow">
             <strong>Saved Backend RTT Logs</strong>
             <span class="rl-meta" style="color:var(--dim)"></span>
             <span class="rtt-spacer"></span>
             <button type="button" class="pane-btn rl-refresh">Refresh</button>
           </div>
-          <div class="rtt-log-list"></div>
+          <div class="rtt-log-list" role="listbox" aria-label="Saved RTT log files"></div>
         </div>
         <div class="rtt-banner" hidden>
           <span class="rb-text">Viewing saved log</span>
@@ -561,7 +642,7 @@ export class RttViewerWindow {
           </label>
           <label><input class="rt-ts" type="checkbox"> Timestamps</label>
           <label><input class="rt-wrap" type="checkbox" checked> Wrap</label>
-          <span class="rtt-chans"></span>
+          <span class="rtt-chans" role="group" aria-label="RTT up channels"></span>
           <span class="rtt-spacer"></span>
           <input class="rt-filter" type="text" placeholder="Filter…" style="width:120px" aria-label="Filter RTT output">
           <button type="button" class="pane-btn rt-pause">Pause</button>
@@ -570,7 +651,7 @@ export class RttViewerWindow {
           <button type="button" class="pane-btn rt-save">Save .log</button>
         </div>
         <div class="rtt-stage">
-          <div class="rtt-term" tabindex="0" role="log" aria-live="off"></div>
+          <div class="rtt-term" tabindex="0" role="log" aria-live="off" aria-label="RTT terminal output"></div>
           <button type="button" class="rtt-jump" hidden>↓ Latest</button>
         </div>
         <form class="rtt-in">
@@ -585,7 +666,7 @@ export class RttViewerWindow {
             <option value="cr">CR</option>
             <option value="none">None</option>
           </select>
-          <input class="rtt-cmd" type="text" spellcheck="false" autocomplete="off" enterkeyhint="send"
+          <input class="rtt-cmd" type="text" spellcheck="false" autocomplete="off" enterkeyhint="send" aria-label="Send to RTT down channel"
                  placeholder="Send to RTT down channel 0 (Enter to send, ↑/↓ history)…">
           <button type="submit" class="pane-btn ri-send">Send</button>
           <button type="button" class="pane-btn ri-ctrlc" title="Send Ctrl-C (0x03)">^C</button>
@@ -602,6 +683,7 @@ export class RttViewerWindow {
   _q(sel) { return this.el.querySelector(sel); }
 
   _wireDom() {
+    this._win = this._q('.rtt-win');
     this._pill = this._q('.rtt-pill');
     this._stateEl = this._q('.rtt-state');
     this._btnConn = this._q('.rtt-conn');
@@ -609,6 +691,7 @@ export class RttViewerWindow {
     this._btnRst = this._q('.rtt-rst');
     this._btnHalt = this._q('.rtt-halt');
     this._btnRes = this._q('.rtt-res');
+    this._btnPins = this._q('.rtt-pins-btn');
     this._btnUnlock = this._q('.rtt-unlock-btn');
     this._btnBoot = this._q('.rtt-boot');
     this._btnStart = this._q('.rtt-start');
@@ -631,6 +714,7 @@ export class RttViewerWindow {
     this._btnRecPause = this._q('.rr-pause');
     this._btnRecStop = this._q('.rr-stop');
     this._chkBootRec = this._q('.rr-bootrec');
+    this._btnLogs = this._q('.rr-logs-btn');
 
     this._unlockBox = this._q('.rtt-unlock-box');
     this._ruSummary = this._q('.ru-summary');
@@ -666,13 +750,14 @@ export class RttViewerWindow {
     this._rfTx = this._q('.rf-tx');
     this._rfLines = this._q('.rf-lines');
 
-    this._q('.rtt-pins-btn').addEventListener('click', () => {
-      this._pinsBox.hidden = !this._pinsBox.hidden;
+    this._btnPins.addEventListener('click', () => {
+      this._setDrawerOpen(this._pinsBox, this._btnPins, this._pinsBox.hidden);
     });
     this._q('.rp-mod-load').addEventListener('click', () => this.switchTargetModule(this._modSel.value));
     this._btnUnlock.addEventListener('click', () => {
-      this._unlockBox.hidden = !this._unlockBox.hidden;
-      if (!this._unlockBox.hidden && this.caps?.connected) this.refreshSeStatus();
+      const open = this._unlockBox.hidden;
+      this._setDrawerOpen(this._unlockBox, this._btnUnlock, open);
+      if (open && this.caps?.connected) this.refreshSeStatus();
     });
     this._btnConn.addEventListener('click', () => this.connectTarget());
     this._btnDisc.addEventListener('click', () => this.disconnectTarget());
@@ -687,9 +772,10 @@ export class RttViewerWindow {
     this._btnRecStart.addEventListener('click', () => this.startBackendLog());
     this._btnRecPause.addEventListener('click', () => this.togglePauseBackendLog());
     this._btnRecStop.addEventListener('click', () => this.stopBackendLog());
-    this._q('.rr-logs-btn').addEventListener('click', () => {
-      this._logsBox.hidden = !this._logsBox.hidden;
-      if (!this._logsBox.hidden) this.refreshSavedLogs();
+    this._btnLogs.addEventListener('click', () => {
+      const open = this._logsBox.hidden;
+      this._setDrawerOpen(this._logsBox, this._btnLogs, open);
+      if (open) this.refreshSavedLogs();
     });
     this._q('.rl-refresh').addEventListener('click', () => this.refreshSavedLogs());
     this._q('.rb-live').addEventListener('click', () => this.returnToLive());
@@ -718,33 +804,95 @@ export class RttViewerWindow {
       this._term.classList.toggle('nowrap', !this._wrap.checked);
     });
     this._filter.addEventListener('input', () => this._fullRedraw());
-    this._btnPause.addEventListener('click', () => {
-      this._paused = !this._paused;
-      this._btnPause.textContent = this._paused ? 'Resume' : 'Pause';
-      if (!this._paused) {
-        this._pausedNew = 0;
-        this._stick = true;
-        this._fullRedraw();
-      }
-      this._updateJump();
-    });
+    this._btnPause.addEventListener('click', () => this._togglePause());
     this._q('.rt-clear').addEventListener('click', () => this.clear());
     this._q('.rt-copy').addEventListener('click', () => this.copyAll());
     this._q('.rt-save').addEventListener('click', () => this.downloadLog());
-    this._jump.addEventListener('click', () => {
-      this._paused = false;
-      this._pausedNew = 0;
-      this._btnPause.textContent = 'Pause';
-      this._stick = true;
-      this._fullRedraw();
-      this._toBottom();
-    });
+    this._jump.addEventListener('click', () => this._jumpLatest());
 
     this._term.addEventListener('scroll', () => {
       const l = this._term;
       if (Math.abs(l.scrollTop - this._ownTop) < 2) return;
       this._stick = l.scrollTop + l.clientHeight >= l.scrollHeight - 8;
       this._updateJump();
+    });
+    this._term.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'PageUp') {
+        e.preventDefault();
+        this._term.scrollTop = Math.max(0, this._term.scrollTop - Math.max(120, Math.round(this._term.clientHeight * 0.8)));
+      } else if (e.key === 'PageDown') {
+        e.preventDefault();
+        this._term.scrollTop += Math.max(120, Math.round(this._term.clientHeight * 0.8));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        this._term.scrollTop = 0;
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        this._jumpLatest();
+      } else if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusSafe(this._cmd);
+        this.app?.ui?.refreshHints?.();
+      }
+    });
+
+    this._chansEl.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const chips = [...this._chansEl.querySelectorAll('.rtt-ch')];
+      const idx = chips.indexOf(e.target);
+      if (idx < 0 || !chips.length) return;
+      let next = -1;
+      if (e.key === 'ArrowRight' || e.key === 'l') next = (idx + 1) % chips.length;
+      else if (e.key === 'ArrowLeft' || e.key === 'h') next = (idx - 1 + chips.length) % chips.length;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = chips.length - 1;
+      if (next >= 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        focusSafe(chips[next]);
+      }
+    });
+
+    this._logListEl.addEventListener('focusin', (e) => {
+      const row = e.target?.closest?.('.rtt-log-item');
+      if (row) this._selectLogRow(row);
+    });
+    this._logListEl.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const row = e.target?.closest?.('.rtt-log-item');
+      if (!row) return;
+      const rows = [...this._logListEl.querySelectorAll('.rtt-log-item')];
+      const idx = rows.indexOf(row);
+      if (e.target === row) {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          const it = this._savedLogItems.find((x) => x.pexPath === row.dataset.logPath);
+          if (it) this.openSavedLog(it);
+          return;
+        }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          e.stopPropagation();
+          const it = this._savedLogItems.find((x) => x.pexPath === row.dataset.logPath);
+          if (it) this.deleteSavedLog(it);
+          return;
+        }
+      }
+      if (!e.shiftKey && idx >= 0 && rows.length) {
+        let next = -1;
+        if (e.key === 'ArrowDown' || e.key === 'j') next = Math.min(rows.length - 1, idx + 1);
+        else if (e.key === 'ArrowUp' || e.key === 'k') next = Math.max(0, idx - 1);
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = rows.length - 1;
+        if (next >= 0 && next !== idx) {
+          e.preventDefault();
+          e.stopPropagation();
+          focusSafe(rows[next]);
+        }
+      }
     });
 
     this._q('.rtt-in').addEventListener('submit', (e) => { e.preventDefault(); this.sendInput(); });
@@ -761,8 +909,159 @@ export class RttViewerWindow {
         e.preventDefault();
         this._hix = Math.max(-1, this._hix - 1);
         this._cmd.value = this._hix < 0 ? '' : this._hist[this._hist.length - 1 - this._hix];
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._cmd.blur();
+        focusSafe(this._term);
+        this.app?.ui?.refreshHints?.();
       }
     });
+    this._filter.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._filter.blur();
+        focusSafe(this._term);
+        this.app?.ui?.refreshHints?.();
+      }
+    });
+
+    this._win.addEventListener('focusin', () => this.app?.ui?.refreshHints?.());
+    this._win.addEventListener('keydown', (e) => this._onWindowKey(e));
+  }
+
+  _setDrawerOpen(box, btn, open, { restoreFocus = false } = {}) {
+    if (!box) return;
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    const wasInside = !!(ae && box.contains(ae));
+    box.hidden = !open;
+    btn?.setAttribute('aria-expanded', String(!!open));
+    if (!open && (restoreFocus || wasInside)) {
+      focusSafe(btn);
+    }
+    this.app?.ui?.refreshHints?.();
+  }
+
+  _setDisabledPreserveFocus(btn, disabled, fallbackEl) {
+    if (!btn) return;
+    const hadFocus = typeof document !== 'undefined' && document.activeElement === btn;
+    btn.disabled = !!disabled;
+    if (disabled && hadFocus) focusSafe(fallbackEl);
+  }
+
+  _togglePause() {
+    this._paused = !this._paused;
+    this._btnPause.textContent = this._paused ? 'Resume' : 'Pause';
+    if (!this._paused) {
+      this._pausedNew = 0;
+      this._stick = true;
+      this._fullRedraw();
+    }
+    this._updateJump();
+    this.app?.ui?.refreshHints?.();
+  }
+
+  _jumpLatest() {
+    this._paused = false;
+    this._pausedNew = 0;
+    this._btnPause.textContent = 'Pause';
+    this._stick = true;
+    this._fullRedraw();
+    this._toBottom();
+    this.app?.ui?.refreshHints?.();
+  }
+
+  _selectLogRow(row) {
+    if (!row) return;
+    this._selectedLogPath = row.dataset.logPath || null;
+    for (const r of this._logListEl.querySelectorAll('.rtt-log-item')) {
+      const sel = r === row;
+      r.classList.toggle('sel', sel);
+      r.setAttribute('aria-selected', String(sel));
+    }
+  }
+
+  _onWindowKey(e) {
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (isEditableTarget(e.target)) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.target.blur?.();
+        if (this._pinsBox && !this._pinsBox.hidden && this._pinsBox.contains(e.target)) {
+          focusSafe(this._btnPins);
+        } else if (this._unlockBox && !this._unlockBox.hidden && this._unlockBox.contains(e.target)) {
+          focusSafe(this._btnUnlock);
+        } else {
+          focusSafe(this._term);
+        }
+        this.app?.ui?.refreshHints?.();
+      }
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      const drawers = [
+        [this._logsBox, this._btnLogs],
+        [this._unlockBox, this._btnUnlock],
+        [this._pinsBox, this._btnPins],
+      ];
+      const ae = typeof document !== 'undefined' ? document.activeElement : null;
+      const focusedDrawer = drawers.find(([box]) => box && !box.hidden && ae && box.contains(ae));
+      const openDrawer = focusedDrawer || drawers.find(([box]) => box && !box.hidden);
+      if (openDrawer) {
+        e.preventDefault();
+        e.stopPropagation();
+        this._setDrawerOpen(openDrawer[0], openDrawer[1], false, { restoreFocus: true });
+        return;
+      }
+      if (this._viewingFile) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.returnToLive();
+        focusSafe(this._term);
+        return;
+      }
+      return;
+    }
+
+    if (e.key === 'i' && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      focusSafe(this._cmd);
+      this.app?.ui?.refreshHints?.();
+    } else if (e.key === '/' && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      focusSafe(this._filter);
+      this._filter.select?.();
+      this.app?.ui?.refreshHints?.();
+    } else if (e.key === 'c' && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.clear();
+    } else if (e.key === 'p' && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      this._togglePause();
+    } else if (e.key === 'G' || (e.code === 'KeyG' && e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      this._jumpLatest();
+    }
+  }
+
+  async _confirm({ title = 'Confirm', message = '', ok = 'OK', danger = true } = {}) {
+    const prev = typeof document !== 'undefined' ? document.activeElement : null;
+    let res = true;
+    if (typeof this.app?.ui?.confirm === 'function') {
+      res = await this.app.ui.confirm({ title, message, ok, danger });
+    } else if (typeof globalThis.confirm === 'function') {
+      res = globalThis.confirm(message);
+    }
+    if (prev && prev.isConnected !== false) focusSafe(prev);
+    return !!res;
   }
 
   _wireBus() {
@@ -810,12 +1109,18 @@ export class RttViewerWindow {
     if (Array.isArray(caps.drivers) && caps.drivers.length) {
       const prev = this._drv.value;
       const opts = ['auto', ...caps.drivers];
-      this._drv.replaceChildren(...opts.map((d) => {
-        const o = document.createElement('option');
-        o.value = d;
-        o.textContent = d;
-        return o;
-      }));
+      const existing = [...(this._drv.options || [])].map((o) => o.value);
+      const changed = existing.length !== opts.length || existing.some((v, idx) => v !== opts[idx]);
+      if (changed) {
+        const wasFocused = typeof document !== 'undefined' && document.activeElement === this._drv;
+        this._drv.replaceChildren(...opts.map((d) => {
+          const o = document.createElement('option');
+          o.value = d;
+          o.textContent = d;
+          return o;
+        }));
+        if (wasFocused) focusSafe(this._drv);
+      }
       if (caps.connected && caps.driver && opts.includes(caps.driver)) {
         this._drv.value = caps.driver;
       } else if (!this._pinsSeeded && caps.drivers.includes('spi')) {
@@ -842,15 +1147,15 @@ export class RttViewerWindow {
     this._btnUnlock.hidden = !hasDci;
     this._btnUnlock.classList.toggle('rtt-warn-btn', !!caps.locked);
     this._btnUnlock.textContent = caps.locked ? 'LOCKED · Unlock ▾' : 'Unlock ▾';
-    this._btnDisc.disabled = !conn;
-    this._btnRst.disabled = !conn;
-    this._btnHalt.disabled = !conn;
-    this._btnRes.disabled = !conn;
-    this._btnBoot.disabled = !conn || !!caps.locked;
-    this._btnStart.disabled = !conn || !!caps.locked;
-    this._btnRescan.disabled = !conn || !!caps.locked;
+    this._setDisabledPreserveFocus(this._btnDisc, !conn, this._btnConn);
+    this._setDisabledPreserveFocus(this._btnRst, !conn, this._btnConn);
+    this._setDisabledPreserveFocus(this._btnHalt, !conn, this._btnConn);
+    this._setDisabledPreserveFocus(this._btnRes, !conn, this._btnConn);
+    this._setDisabledPreserveFocus(this._btnBoot, !conn || !!caps.locked, conn ? this._btnUnlock : this._btnConn);
+    this._setDisabledPreserveFocus(this._btnStart, !conn || !!caps.locked, conn ? this._btnUnlock : this._btnConn);
+    this._setDisabledPreserveFocus(this._btnRescan, !conn || !!caps.locked, conn ? this._btnUnlock : this._btnConn);
     if (!conn) {
-      this._btnStop.disabled = true;
+      this._setDisabledPreserveFocus(this._btnStop, true, this._btnConn);
       this._setStatusPill('', `Disconnected (${caps.target || 'swd'} · ${caps.arch || '?'})`);
     } else if (caps.locked) {
       this._setStatusPill('err', `Locked · ${caps.target} (open Unlock ▾)`);
@@ -878,10 +1183,10 @@ export class RttViewerWindow {
       const errTag = lg.error ? ` · ${lg.error}` : '';
       this._recStateEl.textContent = `Log: Idle · ${sdTag}${errTag}`;
     }
-    this._btnRecStart.disabled = active;
-    this._btnRecPause.disabled = !active;
+    this._setDisabledPreserveFocus(this._btnRecStart, active, this._btnRecStop);
+    this._setDisabledPreserveFocus(this._btnRecPause, !active, this._btnRecStart);
     this._btnRecPause.textContent = isPaused ? 'Resume' : 'Pause';
-    this._btnRecStop.disabled = !active;
+    this._setDisabledPreserveFocus(this._btnRecStop, !active, this._btnRecStart);
   }
 
   _applyRttStatus(st) {
@@ -890,7 +1195,7 @@ export class RttViewerWindow {
     if (st.log) this._applyLogStatus(st.log);
     const active = !!st.active;
     const attached = !!st.attached;
-    this._btnStop.disabled = !active;
+    this._setDisabledPreserveFocus(this._btnStop, !active, this._btnStart);
     if (Array.isArray(st.up_ch)) this._upMeta = st.up_ch;
     if (Array.isArray(st.down_ch)) this._downMeta = st.down_ch;
     this._renderChannelControls();
@@ -954,7 +1259,7 @@ export class RttViewerWindow {
       this._applyCaps(r);
       this._sysLine(`Connected to ${r.target} (${r.core || 'target'}, ${(r.driver || '').toUpperCase()} ${r.khz} kHz, RAM ${fmtBytes(r.ram_size)}${r.locked ? ', LOCKED' : ''})`);
       if (r.locked) {
-        this._unlockBox.hidden = false;
+        this._setDrawerOpen(this._unlockBox, this._btnUnlock, true);
         await this.refreshSeStatus();
       } else if (this._autoRtt.checked) {
         await this.startRtt(false);
@@ -1103,7 +1408,7 @@ export class RttViewerWindow {
       await this.refreshStatus();
       this._sysLine(`MG21 unlock result: unlocked=${res.unlocked} (RAM ${fmtBytes(res.ram_size)})`);
       if (res.unlocked) {
-        this._unlockBox.hidden = true;
+        this._setDrawerOpen(this._unlockBox, this._btnUnlock, false, { restoreFocus: true });
         if (thenBootCapture) {
           await this.bootCapture();
         }
@@ -1114,7 +1419,13 @@ export class RttViewerWindow {
   }
 
   async eraseEfr32Device() {
-    if (typeof confirm === 'function' && !confirm('Mass-erase the EFR32 device flash and remove debug lock?')) return;
+    const ok = await this._confirm({
+      title: 'Mass-erase EFR32 device?',
+      message: 'Mass-erase the EFR32 device flash and remove debug lock?',
+      ok: 'Erase Device',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await this.ws.call('swd.dci', { action: 'erase_device', confirm: true });
       this._sysLine('EFR32 device erased & unlocked');
@@ -1162,6 +1473,17 @@ export class RttViewerWindow {
 
   async refreshSavedLogs() {
     if (!this.ws?.connected) return;
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    let focusSnap = null;
+    if (ae && this._logListEl.contains(ae)) {
+      const row = ae.closest?.('.rtt-log-item');
+      const rows = [...this._logListEl.querySelectorAll('.rtt-log-item')];
+      focusSnap = {
+        path: row?.dataset?.logPath || null,
+        act: ae.dataset?.act || null,
+        idx: row ? rows.indexOf(row) : -1,
+      };
+    }
     this._logListEl.textContent = 'Loading…';
     const items = [];
     const dirs = [
@@ -1184,36 +1506,54 @@ export class RttViewerWindow {
       } catch { /* directory may not exist yet */ }
     }
     items.sort((a, b) => b.name.localeCompare(a.name));
+    this._savedLogItems = items;
     this._rlMeta.textContent = `${items.length} file${items.length === 1 ? '' : 's'}`;
     if (!items.length) {
       this._logListEl.textContent = 'No saved RTT logs yet. Click ● Rec or Boot Capture to record.';
+      if (focusSnap) focusSafe(this._q('.rl-refresh'));
       return;
     }
     const rows = items.map((it) => {
       const row = document.createElement('div');
       row.className = 'rtt-log-item';
+      row.tabIndex = 0;
+      row.setAttribute('role', 'option');
+      const isSel = this._selectedLogPath === it.pexPath;
+      row.classList.toggle('sel', isSel);
+      row.setAttribute('aria-selected', String(isSel));
+      row.dataset.logPath = it.pexPath;
       const p = document.createElement('span');
       p.className = 'rtt-log-path';
       p.textContent = `${it.pexPath} (${fmtBytes(it.size)})`;
       const bView = document.createElement('button');
       bView.type = 'button';
       bView.className = 'pane-btn';
+      bView.dataset.act = 'view';
       bView.textContent = 'View';
       bView.addEventListener('click', () => this.openSavedLog(it));
       const bDl = document.createElement('button');
       bDl.type = 'button';
       bDl.className = 'pane-btn';
+      bDl.dataset.act = 'dl';
       bDl.textContent = 'Download';
       bDl.addEventListener('click', () => this.downloadSavedLog(it));
       const bDel = document.createElement('button');
       bDel.type = 'button';
       bDel.className = 'pane-btn';
+      bDel.dataset.act = 'del';
       bDel.textContent = 'Delete';
       bDel.addEventListener('click', () => this.deleteSavedLog(it));
       row.append(p, bView, bDl, bDel);
       return row;
     });
     this._logListEl.replaceChildren(...rows);
+    if (focusSnap) {
+      const matchRow = (focusSnap.path && rows.find((r) => r.dataset.logPath === focusSnap.path))
+        || rows[Math.min(Math.max(focusSnap.idx, 0), rows.length - 1)]
+        || rows[0];
+      const target = (focusSnap.act && matchRow?.querySelector?.(`[data-act="${focusSnap.act}"]`)) || matchRow;
+      if (target) focusSafe(target);
+    }
   }
 
   async openSavedLog(item) {
@@ -1235,6 +1575,7 @@ export class RttViewerWindow {
       this._hexOff = 0;
       this._ingestBytes(0, bytes, false);
       this._fullRedraw();
+      this.app?.ui?.refreshHints?.();
     } catch (e) {
       this._sysLine(`Open saved log failed: ${e?.message || e}`, true);
     }
@@ -1253,6 +1594,7 @@ export class RttViewerWindow {
     this._stick = true;
     this._fullRedraw();
     this._updateFooter();
+    this.app?.ui?.refreshHints?.();
   }
 
   async downloadSavedLog(item) {
@@ -1272,6 +1614,13 @@ export class RttViewerWindow {
   }
 
   async deleteSavedLog(item) {
+    const ok = await this._confirm({
+      title: 'Delete saved log?',
+      message: `Delete saved RTT log "${item.pexPath}"?`,
+      ok: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await this.ws.call('swd.rtt', { action: 'log_delete', path: item.pexPath });
       this._sysLine(`Deleted ${item.pexPath}`);
@@ -1501,38 +1850,73 @@ export class RttViewerWindow {
   }
 
   _renderChannelControls() {
-    const nUp = Math.max(this._upMeta.length, Number(this.rttStatus?.up) || 0, 1);
-    const chips = [];
-    for (let i = 0; i < Math.min(nUp, 8); i++) {
-      const meta = this._upMeta[i];
-      const label = meta?.name ? `Ch ${i}: ${meta.name}` : `Ch ${i}`;
-      const rx = this._chanRx.get(i) || 0;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `rtt-ch${this._chanVisible.has(i) ? ' on' : ''}`;
-      btn.textContent = rx ? `${label} (${fmtBytes(rx)})` : label;
-      btn.addEventListener('click', () => {
-        if (this._chanVisible.has(i)) this._chanVisible.delete(i);
-        else this._chanVisible.add(i);
-        btn.classList.toggle('on', this._chanVisible.has(i));
-        this._fullRedraw();
-      });
-      chips.push(btn);
+    const nUp = Math.min(Math.max(this._upMeta.length, Number(this.rttStatus?.up) || 0, 1), 8);
+    const existingChips = [...this._chansEl.querySelectorAll('.rtt-ch')];
+    if (existingChips.length === nUp) {
+      for (let i = 0; i < nUp; i++) {
+        const meta = this._upMeta[i];
+        const label = meta?.name ? `Ch ${i}: ${meta.name}` : `Ch ${i}`;
+        const rx = this._chanRx.get(i) || 0;
+        const btn = existingChips[i];
+        const on = this._chanVisible.has(i);
+        btn.classList.toggle('on', on);
+        btn.setAttribute('aria-pressed', String(on));
+        const nextText = rx ? `${label} (${fmtBytes(rx)})` : label;
+        if (btn.textContent !== nextText) btn.textContent = nextText;
+      }
+    } else {
+      const ae = typeof document !== 'undefined' ? document.activeElement : null;
+      const focusedCh = ae && this._chansEl.contains(ae) && ae.dataset?.ch != null ? Number(ae.dataset.ch) : null;
+      const chips = [];
+      for (let i = 0; i < nUp; i++) {
+        const meta = this._upMeta[i];
+        const label = meta?.name ? `Ch ${i}: ${meta.name}` : `Ch ${i}`;
+        const rx = this._chanRx.get(i) || 0;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const on = this._chanVisible.has(i);
+        btn.className = `rtt-ch${on ? ' on' : ''}`;
+        btn.dataset.ch = String(i);
+        btn.setAttribute('aria-pressed', String(on));
+        btn.textContent = rx ? `${label} (${fmtBytes(rx)})` : label;
+        btn.addEventListener('click', () => {
+          if (this._chanVisible.has(i)) this._chanVisible.delete(i);
+          else this._chanVisible.add(i);
+          const nowOn = this._chanVisible.has(i);
+          btn.classList.toggle('on', nowOn);
+          btn.setAttribute('aria-pressed', String(nowOn));
+          this._fullRedraw();
+        });
+        chips.push(btn);
+      }
+      this._chansEl.replaceChildren(...chips);
+      if (focusedCh != null && chips.length) {
+        focusSafe(chips[Math.min(focusedCh, chips.length - 1)]);
+      }
     }
-    this._chansEl.replaceChildren(...chips);
 
-    const nDown = Math.max(this._downMeta.length, Number(this.rttStatus?.down) || 0, 1);
-    const prevDown = this._inCh.value;
-    const opts = [];
-    for (let i = 0; i < Math.min(nDown, 8); i++) {
-      const o = document.createElement('option');
-      o.value = String(i);
+    const nDown = Math.min(Math.max(this._downMeta.length, Number(this.rttStatus?.down) || 0, 1), 8);
+    const wantDown = [];
+    for (let i = 0; i < nDown; i++) {
       const name = this._downMeta[i]?.name;
-      o.textContent = name ? `Ch ${i}: ${name}` : `Ch ${i}`;
-      opts.push(o);
+      wantDown.push([String(i), name ? `Ch ${i}: ${name}` : `Ch ${i}`]);
     }
-    this._inCh.replaceChildren(...opts);
-    if ([...opts].some((o) => o.value === prevDown)) this._inCh.value = prevDown;
+    const curDown = [...(this._inCh.options || [])];
+    const downChanged = curDown.length !== wantDown.length
+      || curDown.some((o, i) => o.value !== wantDown[i][0] || o.textContent !== wantDown[i][1]);
+    if (downChanged) {
+      const prevDown = this._inCh.value;
+      const wasFocused = typeof document !== 'undefined' && document.activeElement === this._inCh;
+      const opts = wantDown.map(([val, txt]) => {
+        const o = document.createElement('option');
+        o.value = val;
+        o.textContent = txt;
+        return o;
+      });
+      this._inCh.replaceChildren(...opts);
+      if (opts.some((o) => o.value === prevDown)) this._inCh.value = prevDown;
+      if (wasFocused) focusSafe(this._inCh);
+    }
   }
 
   _scheduleDraw() {
@@ -1735,6 +2119,7 @@ export class RttViewerWindow {
       try { off(); } catch {}
     }
     this._offs = [];
+    this._disposeHints = null;
   }
 }
 
@@ -1770,6 +2155,7 @@ export function unregister(app) {
   try {
     box.win?.dispose?.();
   } finally {
+    app?.ui?.unregisterHints?.(WIN_ID);
     app?.removeWindow?.(WIN_ID);
     releaseStyle();
   }

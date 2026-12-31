@@ -12,6 +12,7 @@ import { WIN_IDS } from '../state.js';
 import { TIERS } from '../log/planner.js';
 import { chooseViewportTier, sourceTiersMask } from '../log/viewport-loader.js';
 import { formatSpanLabel, nearestWindowIndex } from '../../../../../../../web/js/libs/tsgraph/src/config.js';
+import { attachGraphKeyboard, standardGraphHints } from '../../../../../../../web/js/libs/tsgraph/src/keyboard.js';
 
 export { formatSpanLabel, nearestWindowIndex };
 
@@ -120,6 +121,35 @@ export class UsbMeterGraphWindow {
     this.chart.holesProvider = () => this.store.getSource()?.ringHoles || null;
 
     this._wireControls();
+    this._kbd = attachGraphKeyboard(this.chart, {
+      scopeEl: this.el,
+      plotEl: this._plotArea,
+      anchorEl: this._settingsBtn,
+      popoverHost: this.app?.popover || null,
+      paneId: `${WIN_IDS.GRAPH}-chpicker`,
+      canFollowLive: () => this.store.getSource()?.kind === 'meter',
+      onChannelsChange: ({ visible } = {}) => {
+        if (this._pwrCb) this._pwrCb.checked = !!this.chart.includeComputedPower;
+        this._rebuildSettingsControls();
+        this._rebuildLimitsControls();
+        if (visible) this._triggerViewportLoad({ immediate: false });
+      },
+      onLimitsReset: () => {
+        this._rebuildLimitsControls();
+        this._syncLimitsHighlight();
+        this._syncLockCheckboxes();
+      },
+      onViewAction: () => {
+        this._paintLiveBtn(this.chart.live);
+        this._syncWindowUi(this.chart.windowSeconds);
+        this._triggerViewportLoad({ immediate: false });
+      },
+      onActiveChange: () => {
+        this.app?.ui?.refreshHints?.();
+      },
+    });
+    if (this.app?.keys) this._kbd.attachKeys(this.app.keys);
+
     this._unsub = store.subscribe((reason) => {
       if (reason === 'view-window') return; // avoid redraw feedback loop from our own setViewWindow()
       if (reason === 'event-selection') {
@@ -146,6 +176,20 @@ export class UsbMeterGraphWindow {
       }
     });
     this._syncSource();
+    this._disposeHints = this.app?.ui?.registerHints?.(WIN_IDS.GRAPH, () => standardGraphHints({
+      active: !!this._kbd?.isActive,
+      hasChannels: true,
+      canFollow: this.store.getSource()?.kind === 'meter',
+      extra: [{ keys: 'Alt+,', label: 'settings' }],
+    })) || null;
+  }
+
+  attachKeys(keys) {
+    this._kbd?.attachKeys(keys);
+  }
+
+  openChannelPicker(anchor = null) {
+    return this._kbd?.openChannelPicker(anchor || this._settingsBtn || this._plotArea) || null;
   }
 
   _wireControls() {
@@ -645,7 +689,6 @@ export class UsbMeterGraphWindow {
         const nowSrc = this.store.getSource();
         if (!nowSrc || nowSrc.id !== cur.id) return;
         const pol = this.store.transportPolicyForSource(nowSrc);
-        if (pol.transport === 'ble' || pol.transport === 'serial') return;
         const lv = this.chart.lastView;
         if (!lv || !(lv.b > lv.a)) return;
         const curPx = lv.plotPx || this.chart._shownWidth() || 600;
@@ -654,11 +697,11 @@ export class UsbMeterGraphWindow {
         let delayMs;
         if (res.fetched > 0) {
           this._continueRetries = 0;
-          delayMs = pol.transport === 'ws' ? 50 : 60;
+          delayMs = pol.transport === 'ble' ? 350 : pol.transport === 'serial' ? 200 : pol.transport === 'ws' ? 50 : 60;
         } else {
           if (this._continueRetries >= 3) return;
           this._continueRetries++;
-          delayMs = 600 * this._continueRetries;
+          delayMs = (pol.transport === 'ble' ? 900 : 600) * this._continueRetries;
         }
         this._cancelContinue();
         this._continueTimer = setTimeout(() => {
@@ -725,6 +768,8 @@ export class UsbMeterGraphWindow {
 
   onHide() {
     this._visible = false;
+    this._kbd?.exitActive?.();
+    this._kbd?.closeChannelPicker?.({ restore: false });
     this._viewportReqGen++;
     this._cancelContinue();
     const cur = this.store.getSource();
@@ -828,6 +873,8 @@ export class UsbMeterGraphWindow {
       }
     }
     this.store.releaseLease('graph');
+    this._kbd?.dispose?.();
+    this._disposeHints?.();
     this._unsub?.();
     this.chart.destroy();
   }

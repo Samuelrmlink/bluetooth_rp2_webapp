@@ -11,7 +11,7 @@ const SUITE = [
   ['usb_meter.trigger', 'Protocol Trigger', 'Trigger'],
   ['usb_meter.flasher', 'KM003C DFU Flasher', 'DFU Flasher'],
 ];
-const FWD = ['onResize', 'onConnect', 'onDisconnect', 'onPrefs', 'render', 'context', 'action', 'saveState', 'restoreState'];
+const FWD = ['onResize', 'onConnect', 'onDisconnect', 'onPrefs', 'render', 'context', 'action', 'saveState', 'restoreState', 'openChannelPicker'];
 const CSS = '.uma{display:grid;place-items:center;height:100%;padding:12px;text-align:center;font-size:12px;background:var(--bg);color:var(--fg)}.uma .bx{max-width:270px;display:grid;gap:8px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg2,transparent)}.uma .dm{font-size:11px;color:var(--dim)}.uma .er{color:#e06c75}.uma .ok{color:#4fd07f}.uma .row{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}.uma button{font:inherit;padding:5px 10px;border-radius:5px;border:1px solid #4fd07f;background:var(--bg);color:#4fd07f;font-weight:600;cursor:pointer}.uma button.sec{border-color:var(--border);color:var(--fg);font-weight:500}.uma button:disabled{opacity:.55}';
 
 const hasWin = (a, id) => !!(a?.window?.(id) || a?.windows?.has?.(id));
@@ -120,7 +120,12 @@ function makeLauncher(el, app, box) {
   el.innerHTML = '<div class=uma><div class=bx><b>USB Meters (Advanced)</b><div class=dm>Readout, USB-PD &amp; DFU load fast; Meter Graph loads on demand.</div><div class=dm data-k=st>Ready.</div><button data-act=load data-k=lb>Load USB Meters Suite</button><div class=row><button class=sec data-act=readout>Readout</button><button class=sec data-act=pd>USB-PD</button><button class=sec data-act=graph>Meter Graph</button></div></div></div>';
   if (box.st) box.set(...box.st);
   el.addEventListener('click', (e) => { const a = (e.target?.closest?.('button') || e.target)?.dataset?.act; if (a) load(a === 'load' ? '' : `usb_meter.${a}`); });
-  return { onShow: () => !dead && loadAdv(app, box, true), load, dispose: () => { dead = true; box.set = null; } };
+  const offH = app?.ui?.registerHints?.(WIN_ID, [
+    { keys: 'H/J/K/L', label: 'buttons' },
+    { keys: 'Space / Enter', label: 'load suite' },
+    { keys: 'Alt+HJKL', label: 'focus window' },
+  ]) || null;
+  return { onShow: () => !dead && loadAdv(app, box, true), load, dispose: () => { dead = true; box.set = null; offH?.(); } };
 }
 
 export function register(app, savedState) {

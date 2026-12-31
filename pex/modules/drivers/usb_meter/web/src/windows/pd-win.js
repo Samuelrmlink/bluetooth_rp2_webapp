@@ -111,6 +111,8 @@ export class UsbMeterPdWindow {
     this._cursor = { row: -1, col: 0 };
     this._lastSig = '';
     this._autoBacklogSessions = new Set();
+    this._keys = null;
+    this._ac = new AbortController();
 
     el.innerHTML = `
       <div class="um-pane">
@@ -176,6 +178,27 @@ export class UsbMeterPdWindow {
       this._dirty = true;
     });
     this._buildHeader();
+    this._disposeHints = this.app?.ui?.registerHints?.(WIN_IDS.PD, () => (
+      this._wrap?.hasAttribute?.('data-nav-active')
+        ? [
+          { keys: 'H/J/K/L', label: 'cell' },
+          { keys: 'Shift+H/L', label: 'col width' },
+          { keys: 'Enter', label: 'cell menu' },
+          { keys: 'm', label: 'mark' },
+          { keys: '/', label: 'filter' },
+          { keys: 'c', label: 'columns' },
+          { keys: 'e', label: 'export' },
+          { keys: 'Esc', label: 'leave table' },
+        ]
+        : [
+          { keys: 'H/J/K/L', label: 'controls' },
+          { keys: 'Space', label: 'enter table / press' },
+          { keys: '/', label: 'filter' },
+          { keys: 'c', label: 'columns' },
+          { keys: 'e', label: 'export' },
+          { keys: 'Alt+HJKL', label: 'focus window' },
+        ]
+    )) || null;
   }
 
   _buildDialogs() {
@@ -319,6 +342,20 @@ export class UsbMeterPdWindow {
       if (this._visRows.length > FULL_PAINT) this._paintBody();
     }, { passive: true });
     this._tbody.addEventListener('click', (e) => this._onRowClick(e));
+    this._wrap.addEventListener('focusout', () => {
+      this._paintBody();
+      this.app?.ui?.refreshHints?.();
+    }, { signal: this._ac.signal });
+    this.el.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (this.app?.popover?.isOpen) return;
+      const ae = typeof document !== 'undefined' ? document.activeElement : null;
+      const tag = String(ae?.tagName || e.target?.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA' || (tag === 'INPUT' && !['checkbox', 'radio', 'button'].includes(String(ae?.type || '').toLowerCase()))) return;
+      if (e.key === '/') { e.preventDefault(); this._filterDlg?.open(); }
+      else if (e.code === 'KeyC' || e.key === 'c') { e.preventDefault(); this._colsDlg?.open(); }
+      else if (e.code === 'KeyE' || e.key === 'e') { e.preventDefault(); this._expDlg?.open(); }
+    }, { signal: this._ac.signal });
   }
 
   async _onImportFile() {
@@ -418,8 +455,12 @@ export class UsbMeterPdWindow {
   // Keyboard integration via BTGW's attachKeys hook (PeerApp-safe!)
   attachKeys(keys) {
     if (!keys?.nav?.registerList) return;
+    this._keys = keys;
     keys.nav.registerList(this._wrap, {
-      enter: () => this._moveCursor(this._cursor.row < 0 ? 0 : this._cursor.row, this._cursor.col),
+      enter: () => {
+        this._moveCursor(this._cursor.row < 0 ? 0 : this._cursor.row, this._cursor.col);
+        this.app?.ui?.refreshHints?.();
+      },
       move: (d) => this._moveCursor(this._cursor.row + d, this._cursor.col),
       first: () => this._moveCursor(0, this._cursor.col),
       last: () => this._moveCursor(Math.max(0, this._visRows.length - 1), this._cursor.col),
@@ -671,7 +712,11 @@ export class UsbMeterPdWindow {
 
   dispose() {
     this._visible = false;
+    this._ac?.abort?.();
+    this._keys?.nav?.unregisterList?.(this._wrap);
+    this._keys = null;
     this.store.releaseLease('pd');
+    this._disposeHints?.();
     this._unsubStore?.();
     this._unsubCols?.();
   }

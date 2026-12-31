@@ -158,6 +158,18 @@ export class AdaptiveChartGroup {
     return this._core.subplots;
   }
 
+  supportsComputedPower() {
+    let hasVolt = false;
+    let hasCurr = false;
+    let hasPower = false;
+    for (const ch of this._channels) {
+      if (ch.axis === METER_AXIS.VOLT) hasVolt = true;
+      if (ch.axis === METER_AXIS.CURR) hasCurr = true;
+      if (ch.axis === METER_AXIS.POWER) hasPower = true;
+    }
+    return hasVolt && hasCurr && !hasPower;
+  }
+
   supportsComputedEnergy() {
     let hasVolt = false;
     let hasCurr = false;
@@ -172,7 +184,57 @@ export class AdaptiveChartGroup {
 
   isChannelVisible(id) {
     if (id === ENERGY_CHANNEL_ID && !this._core._visibleBySeries.has(id)) return false;
+    if (id === 'power_calc' && !this._core._visibleBySeries.has(id)) return !!this.includeComputedPower;
     return this._core.isSeriesVisible(id);
+  }
+
+  listChannels() {
+    const out = [];
+    const seen = new Set();
+    for (const sub of this.subplots) {
+      for (const ch of sub.group?.channels || []) {
+        seen.add(ch.id);
+        out.push({
+          id: ch.id,
+          label: ch.label,
+          chipLabel: ch.chipLabel || ch.label,
+          color: ch.color,
+          unit: ch.unit || '',
+          plotId: sub.plot.id,
+          axisId: sub.plot.id,
+          visible: this.isChannelVisible(ch.id),
+        });
+      }
+    }
+    if (!seen.has('power_calc') && this.supportsComputedPower()) {
+      out.push({
+        id: 'power_calc',
+        label: 'Power',
+        chipLabel: 'Power (W)',
+        color: '#3f95e0',
+        unit: 'W',
+        plotId: 'power',
+        axisId: 'power',
+        visible: this.isChannelVisible('power_calc'),
+      });
+    }
+    if (!seen.has(ENERGY_CHANNEL_ID) && this.supportsComputedEnergy()) {
+      out.push({
+        id: ENERGY_CHANNEL_ID,
+        label: ENERGY_CHANNEL_SPEC.label,
+        chipLabel: ENERGY_CHANNEL_SPEC.chipLabel,
+        color: ENERGY_CHANNEL_SPEC.color,
+        unit: ENERGY_CHANNEL_SPEC.unit,
+        plotId: 'energy',
+        axisId: 'energy',
+        visible: this.isChannelVisible(ENERGY_CHANNEL_ID),
+      });
+    }
+    return out.map((ch, idx) => ({
+      ...ch,
+      index: idx + 1,
+      shortcut: idx < 9 ? String(idx + 1) : '',
+    }));
   }
 
   getAxisLimit(axisKey) { return this._core.getAxisLimit(axisKey); }
@@ -203,15 +265,30 @@ export class AdaptiveChartGroup {
   setChannelVisible(id, visible) {
     const on = !!visible;
     this._core._visibleBySeries.set(id, on);
+    if (id === 'power_calc' && this.supportsComputedPower() && on !== this.includeComputedPower) {
+      this.setSchema(this._channels, {
+        includeComputedPower: on,
+        includeComputedEnergy: this.includeComputedEnergy,
+        force: true,
+      });
+      return on;
+    }
     if (id === ENERGY_CHANNEL_ID && this.supportsComputedEnergy() && on !== this.includeComputedEnergy) {
       this.setSchema(this._channels, {
         includeComputedPower: this.includeComputedPower,
         includeComputedEnergy: on,
         force: true,
       });
-      return;
+      return on;
     }
     this._core.setSeriesVisible(id, on);
+    return this.isChannelVisible(id);
+  }
+
+  toggleChannel(id) {
+    const ch = this.listChannels().find((c) => c.id === id);
+    if (!ch) return null;
+    return this.setChannelVisible(id, !ch.visible);
   }
 
   setPdVisible(visible) {
@@ -241,6 +318,13 @@ export class AdaptiveChartGroup {
   }
 
   setWindowSeconds(s) { this._core.setWindowSeconds(s); }
+  setLiveLock(live) { this._core.setLiveLock(live); }
+  getLiveEdgeX() { return this._core.getLiveEdgeX(); }
+  zoomIn(factor) { this._core.zoomIn(factor); }
+  zoomOut(factor) { this._core.zoomOut(factor); }
+  panFraction(fraction, opts) { return this._core.panFraction(fraction, opts); }
+  followLive() { return this._core.followLive(); }
+  resetYAxes() { return this._core.resetYAxes(); }
   setLive(live) {
     const prev = this._core.live;
     this._core.live = !!live;

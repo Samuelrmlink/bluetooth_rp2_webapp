@@ -208,6 +208,7 @@ export class ViewportLoader {
     this.clientId = String(clientId || makeClientId());
     this._entries = new Map();
     this._lastReqAt = new Map();
+    this._nearLiveMiss = new Map();
     this._lastTier = new Map();
     this._gen = 0;
   }
@@ -604,12 +605,21 @@ export class ViewportLoader {
       this._onStatus?.(source, note, { tier: targetTier, isRefining });
       this._onUpdate?.(source, targetTier);
 
-      const [spanFrom, spanTo] = missing[missing.length - 1];
       const ringStart = (source.kind === 'meter' && source.ring?.n) ? source.ring.timeAt(0) : 0;
       const ringEnd = (source.kind === 'meter' && source.ring?.n) ? source.ring.timeAt(source.ring.n - 1) : 0;
       const liveTailRef = source.kind === 'meter'
         ? Math.max(ringEnd, ringStart, Number(source.lastLiveUs || 0), Number(source.desc?.logTEndUs || 0))
         : 0;
+      const nlKey = `${sourceId}:${targetTier}`;
+      const nlMissedAt = this._nearLiveMiss.get(nlKey) || 0;
+      const lastSpan = missing[missing.length - 1];
+      const lastIsNearLive = source.kind === 'meter' && liveTailRef > 0 && lastSpan[1] >= (liveTailRef - NEAR_LIVE_WINDOW_US);
+      // If the rightmost near-live seam just returned empty, fetch the older
+      // missing interval on the left instead of starving older history.
+      const pickIdx = (missing.length > 1 && lastIsNearLive && (Date.now() - nlMissedAt) < 2500)
+        ? missing.length - 2
+        : missing.length - 1;
+      const [spanFrom, spanTo] = missing[pickIdx];
       const isNearLive = source.kind === 'meter'
         && liveTailRef > 0
         && spanTo >= (liveTailRef - NEAR_LIVE_WINDOW_US);
@@ -681,6 +691,7 @@ export class ViewportLoader {
         const nextCur = Number(res.cursor_next || 0);
         const isLastPage = !!(res.done || !nextCur || nextCur <= cursor);
         const isDesc = res.order === 'desc';
+        const fileTStart = Number(res.file_t_start_us || 0);
 
         if (res.chunk && res.chunk.n > 0) {
           store.add(res.chunk);
@@ -695,6 +706,7 @@ export class ViewportLoader {
             const dataStart = decoded.t[0];
             const dataEnd = decoded.t[decoded.n - 1] + effBucket;
             const nearLiveGap = isNearLive && (spanTo - dataEnd > Math.max(seamSlackUs, effBucket));
+            const bridgeCap = Math.max(4 * effBucket, 10_000_000);
             let cFrom;
             let cTo;
             if (unknownSpan) {
@@ -702,28 +714,33 @@ export class ViewportLoader {
               cTo = decoded.tEndUs;
             } else if (isDesc) {
               cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
+              const canBridge = prevChunkFrom > dataEnd && (prevChunkFrom - dataEnd) <= bridgeCap;
               cTo = page === 0
                 ? (!nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd)
-                : Math.max(dataEnd, prevChunkFrom || dataEnd);
+                : (canBridge ? prevChunkFrom : dataEnd);
             } else {
               cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
               cTo = (isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd;
             }
-            if (!source.captureT0Us && (source.desc?.logTStartUs || decoded.t0Us || dataStart)) {
-              source.captureT0Us = source.desc?.logTStartUs || decoded.t0Us || dataStart;
+            if (!source.captureT0Us && (source.desc?.logTStartUs || fileTStart || decoded.t0Us || dataStart)) {
+              source.captureT0Us = source.desc?.logTStartUs || fileTStart || decoded.t0Us || dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {
-              if (!source.meta.t_start_us && decoded.tStartUs) source.meta.t_start_us = decoded.tStartUs;
+              const trueStart = fileTStart || decoded.t0Us || (isLastPage ? decoded.tStartUs : 0);
+              if (!source.meta.t_start_us && trueStart) source.meta.t_start_us = trueStart;
               if (!source.meta.t_end_us && decoded.tEndUs) source.meta.t_end_us = decoded.tEndUs;
             }
             const chunk = chunkFromRollup(decoded, channels, {
               from: cFrom,
               to: cTo,
-              t0Us: source.captureT0Us || decoded.t0Us,
+              t0Us: source.captureT0Us || fileTStart || decoded.t0Us,
             });
             if (chunk) {
               store.add(chunk);
+              if (chunk.tier && chunk.tier !== targetTier && cTo > cFrom) {
+                store.markAbsent(targetTier, cFrom, cTo);
+              }
               prevChunkFrom = chunk.from;
               prevChunkTo = chunk.to;
               totalFetched += decoded.n;
@@ -733,10 +750,13 @@ export class ViewportLoader {
           const batch = this._decodeSamples(res, channels);
           if (batch.length > 0) {
             const actualTier = res.tier || 'raw';
+            const decimate = Math.max(1, Number(res.decimate) || 1);
+            const decBucketUs = decimate > 1 ? Math.round(decimate * samplePeriodUs) : 0;
             const unknownSpan = spanFrom === 0 && spanTo === 0;
             const dataStart = batch[0].tUs;
-            const dataEnd = batch[batch.length - 1].tUs + 1;
-            const nearLiveGap = isNearLive && (spanTo - dataEnd > seamSlackUs);
+            const dataEnd = batch[batch.length - 1].tUs + Math.max(1, decBucketUs);
+            const nearLiveGap = isNearLive && (spanTo - dataEnd > Math.max(seamSlackUs, decBucketUs));
+            const bridgeCap = Math.max(4 * Math.max(samplePeriodUs, decBucketUs), 10_000_000);
             let cFrom;
             let cTo;
             if (unknownSpan) {
@@ -744,28 +764,34 @@ export class ViewportLoader {
               cTo = dataEnd;
             } else if (isDesc) {
               cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
+              const canBridge = prevChunkFrom > dataEnd && (prevChunkFrom - dataEnd) <= bridgeCap;
               cTo = page === 0
                 ? (!nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd)
-                : Math.max(dataEnd, prevChunkFrom || dataEnd);
+                : (canBridge ? prevChunkFrom : dataEnd);
             } else {
               cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
               cTo = (isLastPage && !nearLiveGap) ? Math.max(spanTo, dataEnd) : dataEnd;
             }
-            if (!source.captureT0Us && (source.desc?.logTStartUs || dataStart > 0)) {
-              source.captureT0Us = source.desc?.logTStartUs || dataStart;
+            if (!source.captureT0Us && (source.desc?.logTStartUs || fileTStart || dataStart > 0)) {
+              source.captureT0Us = source.desc?.logTStartUs || fileTStart || dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === 'sd' && unknownSpan && source.meta) {
-              if (!source.meta.t_start_us) source.meta.t_start_us = dataStart;
-              if (!source.meta.t_end_us) source.meta.t_end_us = dataEnd;
+              const trueStart = fileTStart || (isLastPage ? dataStart : 0);
+              if (!source.meta.t_start_us && trueStart) source.meta.t_start_us = trueStart;
+              if (!source.meta.t_end_us && dataEnd) source.meta.t_end_us = dataEnd;
             }
             const chunk = chunkFromBatch(batch, channels, {
               from: cFrom,
               to: cTo,
-              t0Us: source.captureT0Us || dataStart,
+              t0Us: source.captureT0Us || fileTStart || dataStart,
               tier: actualTier,
+              bucketUs: decBucketUs,
             });
             store.add(chunk);
+            if (actualTier !== targetTier && cTo > cFrom) {
+              store.markAbsent(targetTier, cFrom, cTo);
+            }
             prevChunkFrom = chunk.from;
             prevChunkTo = chunk.to;
             totalFetched += batch.length;
@@ -782,9 +808,15 @@ export class ViewportLoader {
         cursor = nextCur;
       }
 
-      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom && !isNearLive) {
-        store.markAbsent(targetTier, spanFrom, spanTo);
-        this._onUpdate?.(source, targetTier);
+      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom) {
+        if (isNearLive) {
+          this._nearLiveMiss.set(nlKey, Date.now());
+        } else {
+          store.markAbsent(targetTier, spanFrom, spanTo);
+          this._onUpdate?.(source, targetTier);
+        }
+      } else if (totalFetched > 0 && isNearLive) {
+        this._nearLiveMiss.delete(nlKey);
       }
 
       return { fetched: totalFetched, tier: targetTier, cancelled, remaining: entry.spans.length };

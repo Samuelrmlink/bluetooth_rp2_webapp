@@ -122,6 +122,44 @@ const TSGRAPH_CSS = `
   touch-action: none; overscroll-behavior: contain; overflow-y: auto; overflow-x: hidden;
   position: relative;
 }
+.tsg-plot-area:focus-visible, .tsg-plot-area[data-graph-active] {
+  outline: 2px solid var(--tsg-accent, var(--green, #4fd07f));
+  outline-offset: -2px;
+}
+.tsg-plot-area[data-graph-active] {
+  box-shadow: inset 0 0 0 1px rgba(79,208,127,0.35);
+}
+
+/* Standardized keyboard-navigable Y-axis channel picker */
+.tsg-ch-picker {
+  display: flex; flex-direction: column; gap: 4px; min-width: 220px; max-width: 340px;
+}
+.tsg-ch-picker-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding-bottom: 4px; border-bottom: 1px solid var(--tsg-border, var(--border, #2b323d));
+}
+.tsg-ch-picker-title { font-weight: 600; font-size: 12px; color: var(--tsg-fg, var(--fg, #e6edf3)); }
+.tsg-ch-picker-hint { font-size: 10.5px; color: var(--tsg-dim, var(--dim, #8b949e)); }
+.tsg-ch-picker-list { display: flex; flex-direction: column; gap: 2px; max-height: 280px; overflow-y: auto; }
+.tsg-ch-row {
+  display: flex; align-items: center; gap: 7px; padding: 4px 6px; border-radius: 4px;
+  cursor: pointer; user-select: none; border: 1px solid transparent;
+}
+.tsg-ch-row:hover { background: rgba(255,255,255,0.06); }
+.tsg-ch-row.is-on { background: rgba(79,208,127,0.08); }
+.tsg-ch-row:focus-within {
+  outline: 1px solid var(--tsg-accent, var(--green, #4fd07f));
+  background: rgba(79,208,127,0.14);
+}
+.tsg-ch-cb { margin: 0; accent-color: var(--tsg-accent, var(--green, #4fd07f)); cursor: pointer; }
+.tsg-ch-lbl { flex: 1 1 auto; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tsg-ch-unit { font-size: 11px; color: var(--tsg-dim, var(--dim, #8b949e)); }
+.tsg-ch-key {
+  font: 600 10px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 1px 4px; border: 1px solid var(--tsg-border, var(--border, #2b323d));
+  border-radius: 3px; color: var(--tsg-dim, var(--dim, #8b949e));
+}
+.tsg-ch-picker-empty { padding: 6px; font-size: 11.5px; color: var(--tsg-dim, var(--dim, #8b949e)); }
 .tsg-chart {
   width: 100%; overflow: hidden; min-height: 0;
   touch-action: none; overscroll-behavior: contain;

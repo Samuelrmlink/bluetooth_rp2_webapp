@@ -99,6 +99,8 @@ function acquireStyle() {
 .apair-empty { font-size: 11.5px; color: var(--dim); padding: 8px 4px; }
 .apair-win button.primary { border-color: #61afef; color: #7cc4fa; }
 .apair-win button.danger { border-color: rgba(224,108,117,0.5); color: #e06c75; }
+body[data-kbd] .apair-win :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+body[data-kbd] .apair-card:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; border-color: var(--green, #4fd07f); }
 `;
   document.head.appendChild(st);
 }
@@ -273,13 +275,51 @@ class AnkerPairWindow {
     this._cloudAvailable = null;
     this._cloudResult = null; // { user_id, region, devices: [...] }
     this._busy = false;
+    this._prefillKey = '';
+    this._cloudNearbyKey = '';
 
     this._render();
     this._wireDom();
     this._wireBus();
+    this._switchTab(this._tab);
+    const offHints = this.app?.ui?.registerHints?.(WIN_ID, () => this._getHints());
+    if (typeof offHints === 'function') this._offs.push(offHints);
     if (saved) this.restoreState(saved);
     this.refresh();
     this._probeCloudHost();
+  }
+
+  _getHints() {
+    if (this._tab === 'keys') {
+      return [
+        { keys: 'H/J/K/L', label: 'fields & actions' },
+        { keys: '← / →', label: 'tabs' },
+        { keys: 'Space / Enter', label: 'press / toggle' },
+        { keys: 'Esc', label: 'leave field' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    if (this._tab === 'cloud') {
+      return [
+        { keys: 'H/J/K/L', label: 'fields & actions' },
+        { keys: '← / →', label: 'tabs' },
+        { keys: 'Space / Enter', label: 'submit / import' },
+        { keys: 'Esc', label: 'leave field' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    return [
+      { keys: 'H/J/K/L', label: 'tabs & devices' },
+      { keys: '← / →', label: 'switch tabs' },
+      { keys: 'Space / Enter', label: 'pair / connect / press' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ];
+  }
+
+  async _confirmAction(opts) {
+    if (typeof this.app?.ui?.confirm === 'function') return !!(await this.app.ui.confirm(opts));
+    if (typeof globalThis.confirm === 'function') return !!globalThis.confirm(opts.message);
+    return true;
   }
 
   $(k) { return this.el.querySelector(`[data-k="${k}"]`); }
@@ -290,12 +330,12 @@ class AnkerPairWindow {
       <div class="apair-win">
         <div class="apair-bar">
           <span class="apair-pill" data-k="drvPill"><span class="apair-dot"></span><span data-k="drvText">Checking…</span></span>
-          <button data-k="startBtn" hidden>Start Driver</button>
-          <button class="primary" data-k="scanBtn">Scan Nearby (15s)</button>
-          <button data-k="refreshBtn">Refresh</button>
+          <button type="button" data-k="startBtn" hidden>Start Driver</button>
+          <button type="button" class="primary" data-k="scanBtn">Scan Nearby (15s)</button>
+          <button type="button" data-k="refreshBtn">Refresh</button>
           <span class="apair-spacer"></span>
-          <button data-k="gotoKeysBtn">Upload / Manage Keys</button>
-          <button data-k="gotoCloudBtn">Import from Anker Cloud</button>
+          <button type="button" data-k="gotoKeysBtn">Upload / Manage Keys</button>
+          <button type="button" data-k="gotoCloudBtn">Import from Anker Cloud</button>
         </div>
 
         <div class="apair-prompt" data-k="promptBox" hidden>
@@ -303,21 +343,21 @@ class AnkerPairWindow {
             <span class="apair-prompt-timer" data-k="promptTimer">30s</span>
             <strong data-k="promptTitle">Press button on device to pair</strong>
             <span class="apair-spacer"></span>
-            <button data-k="promptRetryBtn" class="primary" hidden>Retry</button>
-            <button data-k="promptCancelBtn">Cancel</button>
+            <button type="button" data-k="promptRetryBtn" class="primary" hidden>Retry</button>
+            <button type="button" data-k="promptCancelBtn">Cancel</button>
           </div>
           <div data-k="promptText"></div>
           <div class="apair-prompt-bar" data-k="promptBar"><div class="apair-prompt-fill" data-k="promptFill" style="width:100%"></div></div>
         </div>
 
-        <div class="apair-tabs">
-          <button class="apair-tab on" data-tab="devices">Devices &amp; Pairing</button>
-          <button class="apair-tab" data-tab="keys">Keys (Upload / Generate / Export)</button>
-          <button class="apair-tab" data-tab="cloud">Anker Cloud Import</button>
+        <div class="apair-tabs" role="tablist" aria-label="Anker Pairing Sections">
+          <button type="button" class="apair-tab on" role="tab" tabindex="0" aria-selected="true" data-tab="devices">Devices &amp; Pairing</button>
+          <button type="button" class="apair-tab" role="tab" tabindex="0" aria-selected="false" data-tab="keys">Keys (Upload / Generate / Export)</button>
+          <button type="button" class="apair-tab" role="tab" tabindex="0" aria-selected="false" data-tab="cloud">Anker Cloud Import</button>
         </div>
 
         <!-- TAB 1: DEVICES -->
-        <div class="apair-pane on" data-pane="devices">
+        <div class="apair-pane on" role="tabpanel" data-pane="devices">
           <div class="apair-note" data-k="devNote"></div>
 
           <div class="apair-sec">
@@ -338,7 +378,7 @@ class AnkerPairWindow {
         </div>
 
         <!-- TAB 2: KEYS -->
-        <div class="apair-pane" data-pane="keys">
+        <div class="apair-pane" role="tabpanel" data-pane="keys">
           <div class="apair-drop">
             <strong>Upload Key Bundle (.json)</strong>
             <input type="file" accept=".json,application/json" data-k="keyFile">
@@ -387,18 +427,18 @@ class AnkerPairWindow {
 
           <div class="apair-row">
             <label class="apair-toggle"><input type="checkbox" data-k="kAuto" checked> Auto-connect when discovered</label>
-            <button data-k="kGenBtn">Generate New Local Keys</button>
+            <button type="button" data-k="kGenBtn">Generate New Local Keys</button>
             <span class="apair-spacer"></span>
-            <button data-k="kExportBtn">Export Existing Keys</button>
-            <button class="primary" data-k="kSaveBtn">Save Keys</button>
-            <button class="primary" data-k="kSaveConnBtn">Save &amp; Connect</button>
+            <button type="button" data-k="kExportBtn">Export Existing Keys</button>
+            <button type="button" class="primary" data-k="kSaveBtn">Save Keys</button>
+            <button type="button" class="primary" data-k="kSaveConnBtn">Save &amp; Connect</button>
           </div>
 
           <div class="apair-note" data-k="keyNote"></div>
         </div>
 
         <!-- TAB 3: ANKER CLOUD IMPORT -->
-        <div class="apair-pane" data-pane="cloud">
+        <div class="apair-pane" role="tabpanel" data-pane="cloud">
           <div data-k="cloudHostBox" hidden>
             <div class="apair-sec">
               <div class="apair-sec-hd">
@@ -438,14 +478,14 @@ class AnkerPairWindow {
                 <span>Cloud Account Devices</span>
                 <span class="apair-sec-sub" data-k="cloudUidInfo"></span>
                 <span class="apair-spacer"></span>
-                <button class="primary" data-k="cImportAllBtn">Import All to Known Devices</button>
+                <button type="button" class="primary" data-k="cImportAllBtn">Import All to Known Devices</button>
               </div>
               <div class="apair-list" data-k="cloudDevList"></div>
               <div class="apair-row" style="margin-top:6px;">
                 <label>Apply cloud user_id to nearby BLE device:
                   <select data-k="cNearbySel"><option value="">— Select nearby device —</option></select>
                 </label>
-                <button data-k="cApplyNearbyBtn">Save Cloud Key for Selected Device</button>
+                <button type="button" data-k="cApplyNearbyBtn">Save Cloud Key for Selected Device</button>
               </div>
             </div>
           </div>
@@ -458,8 +498,8 @@ class AnkerPairWindow {
               </div>
               <div class="apair-code" data-k="cloudCliCmd">python3 tools/anker_account.py --out anker-cloud-keys.json</div>
               <div class="apair-row">
-                <button data-k="cCopyCliBtn">Copy Command</button>
-                <button class="primary" data-k="cGoUploadBtn">Go to Upload Key Bundle (.json)</button>
+                <button type="button" data-k="cCopyCliBtn">Copy Command</button>
+                <button type="button" class="primary" data-k="cGoUploadBtn">Go to Upload Key Bundle (.json)</button>
               </div>
               <div class="apair-note" data-k="cloudCliNote"></div>
             </div>
@@ -471,6 +511,42 @@ class AnkerPairWindow {
   _wireDom() {
     this.el.querySelectorAll('.apair-tab').forEach((btn) => {
       btn.addEventListener('click', () => this._switchTab(btn.dataset.tab));
+    });
+    this.el.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const t = e.target;
+      const k = e.key || '';
+      const c = e.code || '';
+      if (t?.dataset?.tab) {
+        const tabs = [...this.el.querySelectorAll('.apair-tab')];
+        const i = tabs.indexOf(t);
+        let next = -1;
+        if (k === 'ArrowRight' || c === 'ArrowRight' || c === 'KeyL') next = (i + 1) % tabs.length;
+        else if (k === 'ArrowLeft' || c === 'ArrowLeft' || c === 'KeyH') next = (i - 1 + tabs.length) % tabs.length;
+        else if (k === 'Home' || c === 'Home') next = 0;
+        else if (k === 'End' || c === 'End') next = tabs.length - 1;
+        if (next >= 0 && tabs[next]) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._switchTab(tabs[next].dataset.tab);
+          tabs[next].focus?.({ preventScroll: true });
+          return;
+        }
+        if (k === ' ' || k === 'Enter' || c === 'Space' || c === 'Enter' || c === 'NumpadEnter') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._switchTab(t.dataset.tab);
+          return;
+        }
+      }
+      if (t?.classList?.contains?.('apair-card') && (k === ' ' || k === 'Enter' || c === 'Space' || c === 'Enter' || c === 'NumpadEnter')) {
+        const btn = t.querySelector?.('button.primary, button, input[type="checkbox"]');
+        if (btn) {
+          e.preventDefault();
+          e.stopPropagation();
+          btn.focus?.({ preventScroll: true });
+        }
+      }
     });
     this.$('startBtn').addEventListener('click', () => this._startDriver());
     this.$('scanBtn').addEventListener('click', () => this._triggerScan());
@@ -522,10 +598,15 @@ class AnkerPairWindow {
 
   _switchTab(tab) {
     this._tab = tab || 'devices';
-    this.el.querySelectorAll('.apair-tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === this._tab));
+    this.el.querySelectorAll('.apair-tab').forEach((b) => {
+      const on = b.dataset.tab === this._tab;
+      b.classList.toggle('on', on);
+      b.setAttribute?.('aria-selected', String(on));
+    });
     this.el.querySelectorAll('.apair-pane').forEach((p) => p.classList.toggle('on', p.dataset.pane === this._tab));
     if (this._tab === 'keys') this._populatePrefillSelect();
     if (this._tab === 'cloud') this._populateCloudNearbySelect();
+    this.app?.ui?.refreshHints?.();
   }
 
   _setNote(key, msg, kind = '') {
@@ -752,6 +833,18 @@ class AnkerPairWindow {
     this.$('knownCount').textContent = `(${known.length})`;
 
     const unkList = this.$('unkList');
+    const knownList = this.$('knownList');
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    let snap = null;
+    if (ae && (unkList?.contains?.(ae) || knownList?.contains?.(ae))) {
+      const card = ae.closest?.('[data-card-mac]');
+      snap = {
+        list: unkList?.contains?.(ae) ? 'unk' : 'known',
+        act: ae.dataset?.act || '',
+        mac: ae.dataset?.mac || card?.dataset?.cardMac || '',
+      };
+    }
+
     if (!unk.length) {
       unkList.innerHTML = `<div class="apair-empty">No unknown or unconfigured Anker devices currently visible. Click <strong>Scan Nearby (15s)</strong> to search.</div>`;
     } else {
@@ -759,7 +852,7 @@ class AnkerPairWindow {
         const title = [d.product_code, d.model].filter(Boolean).join(' · ') || `Anker (${d.product_type || 'unknown'})`;
         const serialGuess = d.name && !d.name.startsWith('Anker ') ? d.name : '';
         return `
-          <div class="apair-card">
+          <div class="apair-card" tabindex="0" data-card-mac="${escHtml(d.mac)}">
             <div class="apair-card-top">
               <span class="apair-title">${escHtml(title)}</span>
               <span class="apair-badge unk">Unconfigured</span>
@@ -773,14 +866,13 @@ class AnkerPairWindow {
               <span>Cipher: ${d.gcm_hint ? 'GCM-128' : 'CBC-256'}</span>
             </div>
             <div class="apair-actions">
-              <button class="primary" data-act="pair-guest" data-mac="${escHtml(d.mac)}" data-code="${escHtml(d.product_code)}" data-model="${escHtml(d.model)}" data-pt="${escHtml(d.product_type)}" data-serial="${escHtml(serialGuess)}">Pair with Local Guest Keys</button>
-              <button data-act="cfg-unk" data-mac="${escHtml(d.mac)}" data-code="${escHtml(d.product_code)}" data-model="${escHtml(d.model)}" data-pt="${escHtml(d.product_type)}" data-serial="${escHtml(serialGuess)}">Upload / Configure Keys…</button>
+              <button type="button" class="primary" data-act="pair-guest" data-mac="${escHtml(d.mac)}" data-code="${escHtml(d.product_code)}" data-model="${escHtml(d.model)}" data-pt="${escHtml(d.product_type)}" data-serial="${escHtml(serialGuess)}">Pair with Local Guest Keys</button>
+              <button type="button" data-act="cfg-unk" data-mac="${escHtml(d.mac)}" data-code="${escHtml(d.product_code)}" data-model="${escHtml(d.model)}" data-pt="${escHtml(d.product_type)}" data-serial="${escHtml(serialGuess)}">Upload / Configure Keys…</button>
             </div>
           </div>`;
       }).join('');
     }
 
-    const knownList = this.$('knownList');
     if (!known.length) {
       knownList.innerHTML = `<div class="apair-empty">No known Anker devices configured yet. Pair a nearby device above, upload keys, or import from Anker Cloud.</div>`;
     } else {
@@ -800,7 +892,7 @@ class AnkerPairWindow {
           ? `<span class="apair-badge guest">Local Guest · ${escHtml(shortUid(d.user_id))}</span>`
           : `<span class="apair-badge cloud">Account / Custom · ${escHtml(shortUid(d.user_id))}</span>`;
         return `
-          <div class="${cardCls}">
+          <div class="${cardCls}" tabindex="0" data-card-mac="${escHtml(d.mac)}">
             <div class="apair-card-top">
               <span class="apair-title">${escHtml(title)}</span>
               <span class="apair-pill ${pillCls}"><span class="apair-dot"></span>${escHtml(stateLabel)}</span>
@@ -820,18 +912,33 @@ class AnkerPairWindow {
                 Auto-Connect
               </label>
               ${isActive
-                ? `<button data-act="disconnect" data-mac="${escHtml(d.mac)}">Disconnect</button>`
-                : `<button class="primary" data-act="connect" data-mac="${escHtml(d.mac)}">Connect</button>`}
-              <button data-act="edit-keys" data-mac="${escHtml(d.mac)}">Upload / Edit Keys</button>
-              <button data-act="regen-keys" data-mac="${escHtml(d.mac)}">Generate New Keys</button>
-              <button data-act="export-keys" data-mac="${escHtml(d.mac)}">Export Keys</button>
-              <button class="danger" data-act="delete" data-mac="${escHtml(d.mac)}">Remove</button>
+                ? `<button type="button" data-act="disconnect" data-mac="${escHtml(d.mac)}">Disconnect</button>`
+                : `<button type="button" class="primary" data-act="connect" data-mac="${escHtml(d.mac)}">Connect</button>`}
+              <button type="button" data-act="edit-keys" data-mac="${escHtml(d.mac)}">Upload / Edit Keys</button>
+              <button type="button" data-act="regen-keys" data-mac="${escHtml(d.mac)}">Generate New Keys</button>
+              <button type="button" data-act="export-keys" data-mac="${escHtml(d.mac)}">Export Keys</button>
+              <button type="button" class="danger" data-act="delete" data-mac="${escHtml(d.mac)}">Remove</button>
             </div>
           </div>`;
       }).join('');
     }
 
     this._bindDeviceListActions();
+    if (snap && snap.mac) {
+      const host = snap.list === 'unk' ? unkList : knownList;
+      const escAttr = (v) => String(v).replace(/["\\]/g, '\\$&');
+      const m = escAttr(snap.mac);
+      let next = null;
+      if (snap.act) {
+        next = host?.querySelector?.(`[data-act="${escAttr(snap.act)}"][data-mac="${m}"]`);
+        if (!next && (snap.act === 'connect' || snap.act === 'disconnect')) {
+          const alt = snap.act === 'connect' ? 'disconnect' : 'connect';
+          next = host?.querySelector?.(`[data-act="${alt}"][data-mac="${m}"]`);
+        }
+      }
+      next = next || host?.querySelector?.(`[data-card-mac="${m}"]`) || knownList?.querySelector?.('[data-card-mac]') || unkList?.querySelector?.('[data-card-mac]');
+      next?.focus?.({ preventScroll: true });
+    }
   }
 
   _bindDeviceListActions() {
@@ -941,7 +1048,12 @@ class AnkerPairWindow {
   async _regenKeysForKnown(mac) {
     const d = this._data.known.find((x) => x.mac === mac);
     const label = d ? `${d.product_code || d.model || mac} (${mac})` : mac;
-    if (typeof confirm === 'function' && !confirm(`Generate brand-new local P-256 key and guest UUID for ${label}? You will need to confirm once on the device button on next connect.`)) {
+    if (!await this._confirmAction({
+      title: 'Generate New Local Keys',
+      message: `Generate brand-new local P-256 key and guest UUID for ${label}? You will need to confirm once on the device button on next connect.`,
+      ok: 'Generate',
+      danger: true,
+    })) {
       return;
     }
     try {
@@ -977,7 +1089,12 @@ class AnkerPairWindow {
   }
 
   async _deleteKnown(mac) {
-    if (typeof confirm === 'function' && !confirm(`Remove known device ${mac} and delete its stored keys from the board?`)) {
+    if (!await this._confirmAction({
+      title: 'Remove Known Device',
+      message: `Remove known device ${mac} and delete its stored keys from the board?`,
+      ok: 'Remove',
+      danger: true,
+    })) {
       return;
     }
     try {
@@ -1005,8 +1122,11 @@ class AnkerPairWindow {
       const lbl = `[Nearby] ${d.product_code || d.model || 'Anker'} · ${d.name || 'no name'} · ${d.mac}`;
       opts.push(`<option value="u:${escHtml(d.mac)}">${escHtml(lbl)}</option>`);
     }
-    sel.innerHTML = opts.join('');
-    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+    const html = opts.join('');
+    if (html === this._prefillKey) return;
+    this._prefillKey = html;
+    sel.innerHTML = html;
+    if ([...(sel.options || [])].some((o) => o.value === prev)) sel.value = prev;
   }
 
   _applyPrefill() {
@@ -1227,7 +1347,7 @@ class AnkerPairWindow {
         const mac = normalizeMac(d.mac || '');
         const title = d.name || d.sku || 'Anker Device';
         return `
-          <div class="apair-card">
+          <div class="apair-card" tabindex="0">
             <div class="apair-card-top">
               <span class="apair-title">${escHtml(title)}</span>
               ${d.sku ? `<span class="apair-badge cloud">${escHtml(d.sku)}</span>` : ''}
@@ -1239,8 +1359,8 @@ class AnkerPairWindow {
             </div>
             <div class="apair-actions">
               ${mac
-                ? `<button class="primary" data-cimp="${idx}">Import to Known Devices</button>`
-                : `<button data-cfill="${idx}">Fill in Keys Tab (add MAC)</button>`}
+                ? `<button type="button" class="primary" data-cimp="${idx}">Import to Known Devices</button>`
+                : `<button type="button" data-cfill="${idx}">Fill in Keys Tab (add MAC)</button>`}
             </div>
           </div>`;
       }).join('');
@@ -1269,6 +1389,7 @@ class AnkerPairWindow {
   _populateCloudNearbySelect() {
     const sel = this.$('cNearbySel');
     if (!sel) return;
+    const prev = sel.value;
     const opts = ['<option value="">— Select nearby or known device —</option>'];
     const seen = new Set();
     for (const d of this._data.discovered) {
@@ -1279,7 +1400,11 @@ class AnkerPairWindow {
       if (seen.has(d.mac)) continue;
       opts.push(`<option value="${escHtml(d.mac)}">[Known] ${escHtml(d.product_code || d.model || 'Anker')} · ${escHtml(d.serial || '')} · ${escHtml(d.mac)}</option>`);
     }
-    sel.innerHTML = opts.join('');
+    const html = opts.join('');
+    if (html === this._cloudNearbyKey) return;
+    this._cloudNearbyKey = html;
+    sel.innerHTML = html;
+    if ([...(sel.options || [])].some((o) => o.value === prev)) sel.value = prev;
   }
 
   async _importCloudDevices(devs) {

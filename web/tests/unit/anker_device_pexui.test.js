@@ -389,3 +389,110 @@ test('a1761 timer increment buttons (-15m, +15m, +1h, Cancel) adjust from live r
     a1761.unregister(env.app);
   }
 });
+
+test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus-visible ring, and registerHints cleanup', async () => {
+  for (const [mod, winId, tab1, tab2, confirmField, confirmSample, confirmEv] of [
+    [
+      a1761, 'anker_a1761', 'power', 'settings',
+      'ac_output_enabled',
+      { full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761', ac_output_enabled: 1 },
+      { target: { dataset: { set: 'ac_output_enabled', b: '1' }, checked: false } },
+    ],
+    [
+      a2687, 'anker_a2687', 'ports', 'display',
+      'c1_on',
+      { full: true, addr: '7C:E9:13:00:00:01', product_code: 'A2687', c1_on: 1 },
+      { target: { dataset: { pon: '1' }, checked: false } },
+    ],
+  ]) {
+    const hints = new Map();
+    let disposedHints = 0;
+    let refreshedHints = 0;
+    let confirmReply = false;
+    const confirmCalls = [];
+
+    const env = makeMockApp(async () => ({ ok: true }));
+    env.app.ui = {
+      registerHints(id, fn) {
+        hints.set(id, fn);
+        return () => { hints.delete(id); disposedHints++; };
+      },
+      refreshHints() { refreshedHints++; },
+      async confirm(opts) {
+        confirmCalls.push(opts);
+        return confirmReply;
+      },
+    };
+
+    const el = makeMockEl();
+    const tabBtns = [
+      { dataset: { tab: tab1 }, attrs: {}, focused: false, classList: { toggle() {} }, setAttribute(k, v) { this.attrs[k] = v; }, focus() { this.focused = true; } },
+      { dataset: { tab: tab2 }, attrs: {}, focused: false, classList: { toggle() {} }, setAttribute(k, v) { this.attrs[k] = v; }, focus() { this.focused = true; } },
+    ];
+    el.querySelectorAll = (sel) => (sel === '[data-tab]' ? tabBtns : []);
+
+    mod.register(env.app);
+    const win = env.added[0].factory(el);
+
+    // Semantic tablist markup
+    assert.match(el.innerHTML, /role="tablist"/);
+    assert.match(el.innerHTML, /role="tab"/);
+    assert.match(el.innerHTML, /role="tabpanel"/);
+    assert.match(el.innerHTML, /tabindex="0"/);
+
+    // Dynamic hints registered
+    assert.equal(hints.has(winId), true);
+    const hintsFn = hints.get(winId);
+    assert.equal(typeof hintsFn, 'function');
+    assert.ok(hintsFn().some((h) => h.keys.includes('H/J/K/L')));
+
+    // ArrowRight on tab1 switches to tab2 and focuses it
+    let prevented = false;
+    el.dispatch('keydown', {
+      target: tabBtns[0],
+      key: 'ArrowRight',
+      code: 'ArrowRight',
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    });
+    assert.equal(prevented, true);
+    assert.equal(win._tab, tab2);
+    assert.equal(tabBtns[1].focused, true);
+    assert.equal(tabBtns[1].attrs['aria-selected'], 'true');
+    assert.equal(tabBtns[0].attrs['aria-selected'], 'false');
+    assert.ok(refreshedHints >= 1);
+
+    // KeyH switches back to tab1
+    el.dispatch('keydown', {
+      target: tabBtns[1],
+      key: 'h',
+      code: 'KeyH',
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    assert.equal(win._tab, tab1);
+    assert.equal(tabBtns[0].focused, true);
+
+    // Destructive toggle uses app.ui.confirm (declined -> no write; accepted -> writes)
+    env.emit('profile.anker.telemetry', confirmSample);
+    confirmReply = false;
+    el.dispatch('change', confirmEv);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(confirmCalls.length, 1);
+    assert.equal(env.calls.filter((c) => c.op === 'anker.set').length, 0);
+
+    confirmReply = true;
+    el.dispatch('change', confirmEv);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(confirmCalls.length, 2);
+    const sets = env.calls.filter((c) => c.op === 'anker.set');
+    assert.equal(sets.length, 1);
+    assert.equal(sets[0].params.field, confirmField);
+    assert.equal(sets[0].params.value, 0);
+
+    // Unregister cleans up hints
+    mod.unregister(env.app);
+    assert.equal(hints.has(winId), false);
+    assert.equal(disposedHints, 1);
+  }
+});

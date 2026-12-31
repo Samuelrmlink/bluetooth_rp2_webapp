@@ -61,6 +61,9 @@ function acquireStyle() {
 .asim-card { border: 1px solid var(--border); border-radius: 4px; padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--bg2, transparent); }
 .asim-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 3px 8px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); background: var(--bg2, transparent); }
 .asim-spacer { flex: 1 1 auto; }
+body[data-kbd] .asim-win :focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: 1px; }
+body[data-kbd] .asim-row:focus-visible,
+body[data-kbd] .asim-tbl tr[data-cat-idx]:focus-visible { outline: 2px solid var(--green, #4fd07f); outline-offset: -1px; background: rgba(79,208,127,0.12); }
 `;
   document.head.appendChild(st);
 }
@@ -107,12 +110,43 @@ class AnkerSimWindow {
     this._activeTab = saved?.tab || 'frames';
     this._stick = true;
     this._disposed = false;
+    this._expandedSeqs = new Set();
+    this._profKey = '';
 
     this._render();
     this._wireDom();
     this._wireBus();
+    this._selectTab(this._activeTab);
+    const offHints = this.app?.ui?.registerHints?.(WIN_ID, () => this._getHints());
+    if (typeof offHints === 'function') this._offs.push(offHints);
     if (saved) this.restoreState(saved);
     this.refreshAll();
+  }
+
+  _getHints() {
+    if (this._activeTab === 'catalog') {
+      return [
+        { keys: 'H/J/K/L', label: 'tabs & opcodes' },
+        { keys: '← / →', label: 'switch tabs' },
+        { keys: 'Space / Enter', label: 'filter frames by opcode' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    if (this._activeTab === 'sim' || this._activeTab === 'inject') {
+      return [
+        { keys: 'H/J/K/L', label: 'fields & actions' },
+        { keys: '← / →', label: 'switch tabs' },
+        { keys: 'Space / Enter', label: 'apply / send' },
+        { keys: 'Esc', label: 'leave field' },
+        { keys: 'Alt+HJKL', label: 'focus window' },
+      ];
+    }
+    return [
+      { keys: 'H/J/K/L', label: 'controls & frames' },
+      { keys: '← / →', label: 'switch tabs' },
+      { keys: 'Space / Enter', label: 'toggle hex / press' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ];
   }
 
   _render() {
@@ -139,34 +173,34 @@ class AnkerSimWindow {
           <label>Target MAC
             <input type="text" data-k="target" placeholder="auto or AA:BB:..." style="width:132px">
           </label>
-          <button data-k="scanBtn">Scan Anker</button>
+          <button type="button" data-k="scanBtn">Scan Anker</button>
           <select data-k="scanSel" style="max-width:170px;display:none"></select>
-          <button data-k="startBtn">Start</button>
-          <button data-k="stopBtn">Stop</button>
+          <button type="button" data-k="startBtn">Start</button>
+          <button type="button" data-k="stopBtn">Stop</button>
           <label><input type="checkbox" data-k="autoAck" checked> Auto-ACK unk</label>
           <label><input type="checkbox" data-k="autoProf" checked> Auto-profile</label>
           <span class="asim-spacer"></span>
-          <button data-k="clearBtn">Clear</button>
-          <button data-k="exportBtn">Export JSONL</button>
+          <button type="button" data-k="clearBtn">Clear</button>
+          <button type="button" data-k="exportBtn">Export JSONL</button>
         </div>
 
         <div class="asim-sub">
           <label>Mark <input type="text" data-k="markIn" placeholder="e.g. tap_ups_mode" style="width:170px"></label>
-          <button data-k="markBtn">Set Mark</button>
+          <button type="button" data-k="markBtn">Set Mark</button>
           <label>SD JSONL <input type="text" data-k="sdPath" placeholder="sd:/anker_mitm.jsonl" style="width:165px"></label>
-          <button data-k="applyCfgBtn">Apply Config</button>
+          <button type="button" data-k="applyCfgBtn">Apply Config</button>
           <span class="asim-spacer"></span>
           <span data-k="linkInfo" style="color:var(--dim)"></span>
         </div>
 
-        <div class="asim-tabs">
-          <button class="asim-tab on" data-tab="frames">Live Frames</button>
-          <button class="asim-tab" data-tab="catalog">Opcode Catalog</button>
-          <button class="asim-tab" data-tab="sim">Simulator State</button>
-          <button class="asim-tab" data-tab="inject">Inject</button>
+        <div class="asim-tabs" role="tablist" aria-label="Anker Sim Sections">
+          <button type="button" class="asim-tab on" role="tab" tabindex="0" aria-selected="true" data-tab="frames">Live Frames</button>
+          <button type="button" class="asim-tab" role="tab" tabindex="0" aria-selected="false" data-tab="catalog">Opcode Catalog</button>
+          <button type="button" class="asim-tab" role="tab" tabindex="0" aria-selected="false" data-tab="sim">Simulator State</button>
+          <button type="button" class="asim-tab" role="tab" tabindex="0" aria-selected="false" data-tab="inject">Inject</button>
         </div>
 
-        <div class="asim-pane on" data-pane="frames">
+        <div class="asim-pane on" role="tabpanel" data-pane="frames">
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
             <label><input type="checkbox" data-k="unkOnly"> Unknown opcodes/tags only</label>
             <label>Dir
@@ -180,14 +214,14 @@ class AnkerSimWindow {
             <label>Filter <input type="text" data-k="opFilt" placeholder="0x004a or tag..." style="width:130px"></label>
             <label><input type="checkbox" data-k="showHex"> Show plaintext hex</label>
             <span class="asim-spacer"></span>
-            <button data-k="pullFramesBtn">Sync Ring</button>
+            <button type="button" data-k="pullFramesBtn">Sync Ring</button>
           </div>
-          <div class="asim-log" data-k="log"></div>
+          <div class="asim-log" tabindex="0" role="log" aria-label="Live Frames Log" data-k="log"></div>
         </div>
 
-        <div class="asim-pane" data-pane="catalog">
+        <div class="asim-pane" role="tabpanel" data-pane="catalog">
           <div style="display:flex;gap:8px;align-items:center">
-            <button data-k="refreshCatBtn">Refresh Catalog</button>
+            <button type="button" data-k="refreshCatBtn">Refresh Catalog</button>
             <span data-k="catSummary" style="color:var(--dim)"></span>
           </div>
           <div style="overflow:auto;flex:1 1 auto">
@@ -200,7 +234,7 @@ class AnkerSimWindow {
           </div>
         </div>
 
-        <div class="asim-pane" data-pane="sim">
+        <div class="asim-pane" role="tabpanel" data-pane="sim">
           <div class="asim-grid">
             <div class="asim-card">
               <strong>Battery &amp; Thermal</strong>
@@ -231,12 +265,12 @@ class AnkerSimWindow {
             </div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
-            <button data-k="applySimBtn">Apply &amp; Push 0x0840</button>
+            <button type="button" data-k="applySimBtn">Apply &amp; Push 0x0840</button>
             <span data-k="simMsg" style="color:var(--dim)"></span>
           </div>
         </div>
 
-        <div class="asim-pane" data-pane="inject">
+        <div class="asim-pane" role="tabpanel" data-pane="inject">
           <div class="asim-card" style="max-width:560px">
             <strong>Inject Arbitrary Anker FF09 Frame</strong>
             <div style="display:flex;flex-wrap:wrap;gap:8px">
@@ -255,7 +289,7 @@ class AnkerSimWindow {
               <input type="text" data-k="injHex" value="a10121">
             </label>
             <div style="display:flex;gap:8px;align-items:center">
-              <button data-k="injSendBtn">Send Frame</button>
+              <button type="button" data-k="injSendBtn">Send Frame</button>
               <span data-k="injMsg" style="color:var(--dim)"></span>
             </div>
           </div>
@@ -274,6 +308,54 @@ class AnkerSimWindow {
   _wireDom() {
     this.el.querySelectorAll('.asim-tab').forEach((btn) => {
       btn.addEventListener('click', () => this._selectTab(btn.dataset.tab));
+    });
+    this.el.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const t = e.target;
+      const k = e.key || '';
+      const c = e.code || '';
+      if (t?.dataset?.tab) {
+        const tabs = [...this.el.querySelectorAll('.asim-tab')];
+        const i = tabs.indexOf(t);
+        let next = -1;
+        if (k === 'ArrowRight' || c === 'ArrowRight' || c === 'KeyL') next = (i + 1) % tabs.length;
+        else if (k === 'ArrowLeft' || c === 'ArrowLeft' || c === 'KeyH') next = (i - 1 + tabs.length) % tabs.length;
+        else if (k === 'Home' || c === 'Home') next = 0;
+        else if (k === 'End' || c === 'End') next = tabs.length - 1;
+        if (next >= 0 && tabs[next]) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._selectTab(tabs[next].dataset.tab);
+          tabs[next].focus?.({ preventScroll: true });
+          return;
+        }
+        if (k === ' ' || k === 'Enter' || c === 'Space' || c === 'Enter' || c === 'NumpadEnter') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._selectTab(t.dataset.tab);
+          return;
+        }
+      }
+      const row = t?.closest?.('.asim-row[data-seq]');
+      if (row && (k === ' ' || k === 'Enter' || c === 'Space' || c === 'Enter' || c === 'NumpadEnter')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const seq = String(row.dataset.seq);
+        if (this._expandedSeqs.has(seq)) this._expandedSeqs.delete(seq);
+        else this._expandedSeqs.add(seq);
+        this._renderFrames();
+        return;
+      }
+      const catTr = t?.closest?.('tr[data-cat-op]');
+      if (catTr && (k === ' ' || k === 'Enter' || c === 'Space' || c === 'Enter' || c === 'NumpadEnter')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const opHex = catTr.dataset.catOp || '';
+        if (this.$('opFilt')) this.$('opFilt').value = opHex;
+        this._selectTab('frames');
+        this._renderFrames();
+        return;
+      }
     });
 
     this.$('startBtn').addEventListener('click', () => this._start());
@@ -326,9 +408,14 @@ class AnkerSimWindow {
 
   _selectTab(name) {
     this._activeTab = name;
-    this.el.querySelectorAll('.asim-tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === name));
+    this.el.querySelectorAll('.asim-tab').forEach((b) => {
+      const on = b.dataset.tab === name;
+      b.classList.toggle('on', on);
+      b.setAttribute?.('aria-selected', String(on));
+    });
     this.el.querySelectorAll('.asim-pane').forEach((p) => p.classList.toggle('on', p.dataset.pane === name));
     if (name === 'catalog') this._refreshCatalog();
+    this.app?.ui?.refreshHints?.();
   }
 
   async _call(op, params) {
@@ -363,10 +450,14 @@ class AnkerSimWindow {
       this._profiles = r.profiles;
       const sel = this.$('profile');
       const prev = sel.value;
-      sel.innerHTML = r.profiles.map((p) =>
+      const html = r.profiles.map((p) =>
         `<option value="${escHtml(p.code)}">${escHtml(p.code)} (${escHtml(p.product_type)}) ${escHtml(p.default_adv_name)}${p.fam_gcm ? ' [GCM]' : ''}</option>`
       ).join('');
-      if (prev && r.profiles.some((p) => p.code === prev)) sel.value = prev;
+      if (html !== this._profKey) {
+        this._profKey = html;
+        sel.innerHTML = html;
+        if (prev && r.profiles.some((p) => p.code === prev)) sel.value = prev;
+      }
     }
   }
 
@@ -456,7 +547,7 @@ class AnkerSimWindow {
     } else {
       this.$('pillText').textContent = 'Idle';
     }
-    if (st.mode) this.$('mode').value = st.mode;
+    if (st.mode && document.activeElement !== this.$('mode')) this.$('mode').value = st.mode;
     if (st.profile && document.activeElement !== this.$('profile')) {
       this.$('profile').value = st.profile;
     }
@@ -498,6 +589,8 @@ class AnkerSimWindow {
   _renderFrames() {
     const log = this.$('log');
     if (!log) return;
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedSeq = ae && log.contains?.(ae) ? ae.closest?.('.asim-row[data-seq]')?.dataset?.seq : null;
     const unkOnly = this.$('unkOnly').checked;
     const dirFilt = this.$('dirFilt').value;
     const opFilt = this.$('opFilt').value.trim().toLowerCase();
@@ -505,8 +598,9 @@ class AnkerSimWindow {
 
     const rows = [];
     for (const f of this._frames) {
+      const seqKey = String(f.seq || 0);
       if (f.is_mark) {
-        rows.push(`<div class="asim-row mark">#${f.seq || 0} [${f.ts_ms || 0}ms] MARK: ${escHtml(f.mark || f.label || '(cleared)')}</div>`);
+        rows.push(`<div class="asim-row mark" tabindex="0" data-seq="${escHtml(seqKey)}">#${f.seq || 0} [${f.ts_ms || 0}ms] MARK: ${escHtml(f.mark || f.label || '(cleared)')}</div>`);
         continue;
       }
       const isUnk = !f.known || (f.unknown_tags || 0) > 0;
@@ -522,12 +616,12 @@ class AnkerSimWindow {
       const tlvsHtml = Array.isArray(f.tlvs) && f.tlvs.length
         ? `<div class="asim-tlvs">${f.tlvs.map((t) => `<span class="asim-tlv ${t.known ? '' : 'unk'}">${escHtml(formatTlvSummary(t))}</span>`).join('')}</div>`
         : '';
-      const hexHtml = (showHex || !Array.isArray(f.tlvs) || !f.tlvs.length) && f.pt_hex
+      const hexHtml = (showHex || this._expandedSeqs.has(seqKey) || !Array.isArray(f.tlvs) || !f.tlvs.length) && f.pt_hex
         ? `<div class="asim-hex">pt(${f.pt_hex.length / 2}B): ${escHtml(f.pt_hex)}</div>`
         : '';
 
       rows.push(`
-        <div class="asim-row ${isUnk ? 'unk' : ''}">
+        <div class="asim-row ${isUnk ? 'unk' : ''}" tabindex="0" data-seq="${escHtml(seqKey)}">
           <div class="asim-row-hd">
             <span style="color:#6c7a96">#${f.seq || 0} ${f.ts_ms || 0}ms</span>
             <span class="asim-dir ${escHtml(f.dir)}">${escHtml((f.dir || '?').toUpperCase())}</span>
@@ -544,16 +638,22 @@ class AnkerSimWindow {
       `);
     }
     log.innerHTML = rows.join('') || '<div style="padding:10px;color:#6c7a96">No frames captured yet. Start simulator or MITM and connect Anker app.</div>';
-    if (this._stick) log.scrollTop = log.scrollHeight;
+    if (focusedSeq) {
+      const next = log.querySelector?.(`.asim-row[data-seq="${focusedSeq.replace(/["\\]/g, '\\$&')}"]`) || log.querySelector?.('.asim-row[data-seq]');
+      next?.focus?.({ preventScroll: true });
+    }
+    if (this._stick && !focusedSeq) log.scrollTop = log.scrollHeight;
   }
 
   _renderCatalog() {
     const tbody = this.$('catBody');
     if (!tbody) return;
-    tbody.innerHTML = this._catalog.map((e) => {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedIdx = ae && tbody.contains?.(ae) ? ae.closest?.('tr[data-cat-idx]')?.dataset?.catIdx : null;
+    tbody.innerHTML = this._catalog.map((e, idx) => {
       const isUnk = !e.known || (e.unknown_tags && e.unknown_tags.length > 0);
       return `
-        <tr class="${isUnk ? 'unk' : ''}">
+        <tr class="${isUnk ? 'unk' : ''}" tabindex="0" data-cat-idx="${idx}" data-cat-op="${escHtml(e.op_hex || '')}">
           <td>${escHtml(e.dir)}</td>
           <td>0x${Number(e.ft || 0).toString(16).padStart(2, '0')}</td>
           <td><b>${escHtml(e.op_hex)}</b></td>
@@ -565,6 +665,10 @@ class AnkerSimWindow {
         </tr>
       `;
     }).join('') || '<tr><td colspan="8" style="color:var(--dim)">Catalog empty</td></tr>';
+    if (focusedIdx != null) {
+      const next = tbody.querySelector?.(`tr[data-cat-idx="${focusedIdx}"]`) || tbody.querySelector?.('tr[data-cat-idx]');
+      next?.focus?.({ preventScroll: true });
+    }
   }
 
   _exportJsonl() {

@@ -4,6 +4,7 @@
 
 import { acquireTsGraphStyle, releaseTsGraphStyle } from './styles.js';
 import { LockStepChartGroup } from './chart.js';
+import { attachGraphKeyboard } from './keyboard.js';
 import {
   formatSpanLabel,
   nearestWindowIndex,
@@ -59,6 +60,25 @@ export class TimeSeriesGraphView {
     this._wireControls();
     this._wireResponsive();
     this._bindDataSource(this.dataSource);
+    this.keyboard = opts.keyboard === false ? null : attachGraphKeyboard(this, {
+      scopeEl: this._root,
+      plotEl: this._plotArea,
+      anchorEl: this._channelsBtn,
+      popoverHost: this._popoverHost,
+      keys: opts.keys || null,
+      canFollowLive: opts.canFollowLive,
+      onActiveChange: opts.onActiveChange,
+      onChannelsChange: () => {
+        this._rebuildChannelsPopover();
+        this._rebuildLimitsPopover();
+        this.render({ force: true });
+      },
+      onLimitsReset: () => {
+        this._rebuildLimitsPopover();
+        this._syncLimitsHighlight();
+        this.render({ force: true });
+      },
+    });
     this._paintLiveBtn(this.chart.live);
     this._syncWindowUi(this.chart.windowSeconds);
     this._rebuildChannelsPopover();
@@ -571,6 +591,36 @@ export class TimeSeriesGraphView {
     this.render({ force: true });
   }
 
+  listChannels() {
+    return this.chart.listChannels();
+  }
+
+  setChannelVisible(id, vis) {
+    const res = this.chart.setChannelVisible(id, vis);
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+    return res;
+  }
+
+  toggleChannel(id) {
+    const res = this.chart.toggleChannel(id);
+    if (res !== null) {
+      this._rebuildChannelsPopover();
+      this._rebuildLimitsPopover();
+      this.render({ force: true });
+    }
+    return res;
+  }
+
+  openChannelPicker(anchor = null) {
+    return this.keyboard?.openChannelPicker(anchor || this._channelsBtn || this._plotArea) || null;
+  }
+
+  attachKeys(keys) {
+    this.keyboard?.attachKeys(keys);
+  }
+
   setMarkerVisible(id, vis) {
     this.chart.setMarkerVisible(id, vis);
     this.render({ force: true });
@@ -656,6 +706,8 @@ export class TimeSeriesGraphView {
   }
 
   dispose() {
+    this.keyboard?.dispose?.();
+    this.keyboard = null;
     this._ac.abort();
     this._ro?.disconnect?.();
     this._ro = null;

@@ -1753,6 +1753,44 @@ var TSGRAPH_CSS = `
   touch-action: none; overscroll-behavior: contain; overflow-y: auto; overflow-x: hidden;
   position: relative;
 }
+.tsg-plot-area:focus-visible, .tsg-plot-area[data-graph-active] {
+  outline: 2px solid var(--tsg-accent, var(--green, #4fd07f));
+  outline-offset: -2px;
+}
+.tsg-plot-area[data-graph-active] {
+  box-shadow: inset 0 0 0 1px rgba(79,208,127,0.35);
+}
+
+/* Standardized keyboard-navigable Y-axis channel picker */
+.tsg-ch-picker {
+  display: flex; flex-direction: column; gap: 4px; min-width: 220px; max-width: 340px;
+}
+.tsg-ch-picker-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding-bottom: 4px; border-bottom: 1px solid var(--tsg-border, var(--border, #2b323d));
+}
+.tsg-ch-picker-title { font-weight: 600; font-size: 12px; color: var(--tsg-fg, var(--fg, #e6edf3)); }
+.tsg-ch-picker-hint { font-size: 10.5px; color: var(--tsg-dim, var(--dim, #8b949e)); }
+.tsg-ch-picker-list { display: flex; flex-direction: column; gap: 2px; max-height: 280px; overflow-y: auto; }
+.tsg-ch-row {
+  display: flex; align-items: center; gap: 7px; padding: 4px 6px; border-radius: 4px;
+  cursor: pointer; user-select: none; border: 1px solid transparent;
+}
+.tsg-ch-row:hover { background: rgba(255,255,255,0.06); }
+.tsg-ch-row.is-on { background: rgba(79,208,127,0.08); }
+.tsg-ch-row:focus-within {
+  outline: 1px solid var(--tsg-accent, var(--green, #4fd07f));
+  background: rgba(79,208,127,0.14);
+}
+.tsg-ch-cb { margin: 0; accent-color: var(--tsg-accent, var(--green, #4fd07f)); cursor: pointer; }
+.tsg-ch-lbl { flex: 1 1 auto; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tsg-ch-unit { font-size: 11px; color: var(--tsg-dim, var(--dim, #8b949e)); }
+.tsg-ch-key {
+  font: 600 10px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 1px 4px; border: 1px solid var(--tsg-border, var(--border, #2b323d));
+  border-radius: 3px; color: var(--tsg-dim, var(--dim, #8b949e));
+}
+.tsg-ch-picker-empty { padding: 6px; font-size: 11.5px; color: var(--tsg-dim, var(--dim, #8b949e)); }
 .tsg-chart {
   width: 100%; overflow: hidden; min-height: 0;
   touch-action: none; overscroll-behavior: contain;
@@ -4498,6 +4536,7 @@ var ViewportLoader = class {
     this.clientId = String(clientId || makeClientId());
     this._entries = /* @__PURE__ */ new Map();
     this._lastReqAt = /* @__PURE__ */ new Map();
+    this._nearLiveMiss = /* @__PURE__ */ new Map();
     this._lastTier = /* @__PURE__ */ new Map();
     this._gen = 0;
   }
@@ -4857,10 +4896,15 @@ var ViewportLoader = class {
       const note = isRefining ? `Refining ${targetTier}\u2026` : `Loading ${targetTier}\u2026`;
       this._onStatus?.(source, note, { tier: targetTier, isRefining });
       this._onUpdate?.(source, targetTier);
-      const [spanFrom, spanTo] = missing[missing.length - 1];
       const ringStart = source.kind === "meter" && source.ring?.n ? source.ring.timeAt(0) : 0;
       const ringEnd = source.kind === "meter" && source.ring?.n ? source.ring.timeAt(source.ring.n - 1) : 0;
       const liveTailRef = source.kind === "meter" ? Math.max(ringEnd, ringStart, Number(source.lastLiveUs || 0), Number(source.desc?.logTEndUs || 0)) : 0;
+      const nlKey = `${sourceId}:${targetTier}`;
+      const nlMissedAt = this._nearLiveMiss.get(nlKey) || 0;
+      const lastSpan = missing[missing.length - 1];
+      const lastIsNearLive = source.kind === "meter" && liveTailRef > 0 && lastSpan[1] >= liveTailRef - NEAR_LIVE_WINDOW_US;
+      const pickIdx = missing.length > 1 && lastIsNearLive && Date.now() - nlMissedAt < 2500 ? missing.length - 2 : missing.length - 1;
+      const [spanFrom, spanTo] = missing[pickIdx];
       const isNearLive = source.kind === "meter" && liveTailRef > 0 && spanTo >= liveTailRef - NEAR_LIVE_WINDOW_US;
       const samplePeriodUs = Math.max(1e3, Math.round(1e6 / Math.max(1, Number(source.desc?.sps || source.sps) || 50)));
       const tierBucketUs = TIER_BUCKET_US[targetTier] || 0;
@@ -4923,6 +4967,7 @@ var ViewportLoader = class {
         const nextCur = Number(res.cursor_next || 0);
         const isLastPage = !!(res.done || !nextCur || nextCur <= cursor);
         const isDesc = res.order === "desc";
+        const fileTStart = Number(res.file_t_start_us || 0);
         if (res.chunk && res.chunk.n > 0) {
           store.add(res.chunk);
           prevChunkFrom = res.chunk.from;
@@ -4936,6 +4981,7 @@ var ViewportLoader = class {
             const dataStart = decoded.t[0];
             const dataEnd = decoded.t[decoded.n - 1] + effBucket;
             const nearLiveGap = isNearLive && spanTo - dataEnd > Math.max(seamSlackUs, effBucket);
+            const bridgeCap = Math.max(4 * effBucket, 1e7);
             let cFrom;
             let cTo;
             if (unknownSpan) {
@@ -4943,26 +4989,31 @@ var ViewportLoader = class {
               cTo = decoded.tEndUs;
             } else if (isDesc) {
               cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
-              cTo = page === 0 ? !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd : Math.max(dataEnd, prevChunkFrom || dataEnd);
+              const canBridge = prevChunkFrom > dataEnd && prevChunkFrom - dataEnd <= bridgeCap;
+              cTo = page === 0 ? !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd : canBridge ? prevChunkFrom : dataEnd;
             } else {
               cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
               cTo = isLastPage && !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd;
             }
-            if (!source.captureT0Us && (source.desc?.logTStartUs || decoded.t0Us || dataStart)) {
-              source.captureT0Us = source.desc?.logTStartUs || decoded.t0Us || dataStart;
+            if (!source.captureT0Us && (source.desc?.logTStartUs || fileTStart || decoded.t0Us || dataStart)) {
+              source.captureT0Us = source.desc?.logTStartUs || fileTStart || decoded.t0Us || dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === "sd" && unknownSpan && source.meta) {
-              if (!source.meta.t_start_us && decoded.tStartUs) source.meta.t_start_us = decoded.tStartUs;
+              const trueStart = fileTStart || decoded.t0Us || (isLastPage ? decoded.tStartUs : 0);
+              if (!source.meta.t_start_us && trueStart) source.meta.t_start_us = trueStart;
               if (!source.meta.t_end_us && decoded.tEndUs) source.meta.t_end_us = decoded.tEndUs;
             }
             const chunk = chunkFromRollup(decoded, channels, {
               from: cFrom,
               to: cTo,
-              t0Us: source.captureT0Us || decoded.t0Us
+              t0Us: source.captureT0Us || fileTStart || decoded.t0Us
             });
             if (chunk) {
               store.add(chunk);
+              if (chunk.tier && chunk.tier !== targetTier && cTo > cFrom) {
+                store.markAbsent(targetTier, cFrom, cTo);
+              }
               prevChunkFrom = chunk.from;
               prevChunkTo = chunk.to;
               totalFetched += decoded.n;
@@ -4972,10 +5023,13 @@ var ViewportLoader = class {
           const batch = this._decodeSamples(res, channels);
           if (batch.length > 0) {
             const actualTier = res.tier || "raw";
+            const decimate = Math.max(1, Number(res.decimate) || 1);
+            const decBucketUs = decimate > 1 ? Math.round(decimate * samplePeriodUs) : 0;
             const unknownSpan = spanFrom === 0 && spanTo === 0;
             const dataStart = batch[0].tUs;
-            const dataEnd = batch[batch.length - 1].tUs + 1;
-            const nearLiveGap = isNearLive && spanTo - dataEnd > seamSlackUs;
+            const dataEnd = batch[batch.length - 1].tUs + Math.max(1, decBucketUs);
+            const nearLiveGap = isNearLive && spanTo - dataEnd > Math.max(seamSlackUs, decBucketUs);
+            const bridgeCap = Math.max(4 * Math.max(samplePeriodUs, decBucketUs), 1e7);
             let cFrom;
             let cTo;
             if (unknownSpan) {
@@ -4983,26 +5037,32 @@ var ViewportLoader = class {
               cTo = dataEnd;
             } else if (isDesc) {
               cFrom = isLastPage ? Math.min(spanFrom, dataStart) : dataStart;
-              cTo = page === 0 ? !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd : Math.max(dataEnd, prevChunkFrom || dataEnd);
+              const canBridge = prevChunkFrom > dataEnd && prevChunkFrom - dataEnd <= bridgeCap;
+              cTo = page === 0 ? !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd : canBridge ? prevChunkFrom : dataEnd;
             } else {
               cFrom = page === 0 ? spanFrom : Math.min(prevChunkTo || dataStart, dataStart);
               cTo = isLastPage && !nearLiveGap ? Math.max(spanTo, dataEnd) : dataEnd;
             }
-            if (!source.captureT0Us && (source.desc?.logTStartUs || dataStart > 0)) {
-              source.captureT0Us = source.desc?.logTStartUs || dataStart;
+            if (!source.captureT0Us && (source.desc?.logTStartUs || fileTStart || dataStart > 0)) {
+              source.captureT0Us = source.desc?.logTStartUs || fileTStart || dataStart;
               if (!store.t0Us) store.t0Us = source.captureT0Us;
             }
             if (source.kind === "sd" && unknownSpan && source.meta) {
-              if (!source.meta.t_start_us) source.meta.t_start_us = dataStart;
-              if (!source.meta.t_end_us) source.meta.t_end_us = dataEnd;
+              const trueStart = fileTStart || (isLastPage ? dataStart : 0);
+              if (!source.meta.t_start_us && trueStart) source.meta.t_start_us = trueStart;
+              if (!source.meta.t_end_us && dataEnd) source.meta.t_end_us = dataEnd;
             }
             const chunk = chunkFromBatch(batch, channels, {
               from: cFrom,
               to: cTo,
-              t0Us: source.captureT0Us || dataStart,
-              tier: actualTier
+              t0Us: source.captureT0Us || fileTStart || dataStart,
+              tier: actualTier,
+              bucketUs: decBucketUs
             });
             store.add(chunk);
+            if (actualTier !== targetTier && cTo > cFrom) {
+              store.markAbsent(targetTier, cFrom, cTo);
+            }
             prevChunkFrom = chunk.from;
             prevChunkTo = chunk.to;
             totalFetched += batch.length;
@@ -5016,9 +5076,15 @@ var ViewportLoader = class {
         }
         cursor = nextCur;
       }
-      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom && !isNearLive) {
-        store.markAbsent(targetTier, spanFrom, spanTo);
-        this._onUpdate?.(source, targetTier);
+      if (totalFetched === 0 && !hadError && !cancelled && reachedEnd && spanTo > spanFrom) {
+        if (isNearLive) {
+          this._nearLiveMiss.set(nlKey, Date.now());
+        } else {
+          store.markAbsent(targetTier, spanFrom, spanTo);
+          this._onUpdate?.(source, targetTier);
+        }
+      } else if (totalFetched > 0 && isNearLive) {
+        this._nearLiveMiss.delete(nlKey);
       }
       return { fetched: totalFetched, tier: targetTier, cancelled, remaining: entry.spans.length };
     } catch {
@@ -5947,6 +6013,7 @@ var LockStepChartGroup = class {
     this._bandPatterns = /* @__PURE__ */ new Map();
     this._captureT0Us = 0;
     this._tNow = 0;
+    this._liveEdgeX = null;
     this._xMin = 0;
     this._xMax = this.windowSeconds;
     this._viewA = 0;
@@ -5965,6 +6032,11 @@ var LockStepChartGroup = class {
     this._gapAc = new AbortController();
     this._ro = null;
     if (plotAreaEl) {
+      if (!plotAreaEl.getAttribute?.("tabindex")) plotAreaEl.setAttribute?.("tabindex", "0");
+      if (!plotAreaEl.getAttribute?.("role")) plotAreaEl.setAttribute?.("role", "application");
+      if (!plotAreaEl.getAttribute?.("aria-label")) {
+        plotAreaEl.setAttribute?.("aria-label", "Interactive time-series graph");
+      }
       this._wireGapHover(plotAreaEl, this._gapAc.signal);
       this._wirePlotInteraction(plotAreaEl, this._gapAc.signal);
       if (typeof ResizeObserver === "function") {
@@ -6064,6 +6136,31 @@ var LockStepChartGroup = class {
     }
     this._syncHiddenSubplots();
     this.resize();
+  }
+  listChannels() {
+    return this.config.series.map((s, idx) => ({
+      id: s.id,
+      label: s.label,
+      chipLabel: s.chipLabel || s.label,
+      color: s.color,
+      unit: s.unit || "",
+      plotId: s.plotId,
+      axisId: s.axisId,
+      visible: this.isSeriesVisible(s.id),
+      index: idx + 1,
+      shortcut: idx < 9 ? String(idx + 1) : ""
+    }));
+  }
+  setChannelVisible(id, visible) {
+    if (!this.config.series.some((s) => s.id === id)) return false;
+    this.setSeriesVisible(id, !!visible);
+    return this.isSeriesVisible(id);
+  }
+  toggleChannel(id) {
+    if (!this.config.series.some((s) => s.id === id)) return null;
+    const next = !this.isSeriesVisible(id);
+    this.setSeriesVisible(id, next);
+    return next;
   }
   isMarkerVisible(markerId) {
     if (this._visibleByMarker.has(markerId)) return !!this._visibleByMarker.get(markerId);
@@ -6239,6 +6336,71 @@ var LockStepChartGroup = class {
     this._applyXScales();
     this.onWindowChange?.(span);
     this._notifyViewChange();
+  }
+  getLiveEdgeX() {
+    const ds = this.dataSource;
+    const ring = ds?.getLiveRing?.() ?? null;
+    const bounds = ds?.getBounds?.() ?? null;
+    const ringEnd = ring && ring.n > 0 ? ring.tUs[ring.at(ring.n - 1)] : 0;
+    const boundsEnd = Number(bounds?.endUs) || 0;
+    const endUs = Math.max(ringEnd || 0, boundsEnd, this._tNow || 0);
+    if (endUs > 0) {
+      const t0 = this._captureT0Us || ds?.getT0Us?.() || bounds?.startUs || 0;
+      return (endUs - t0) * 1e-6;
+    }
+    return Number.isFinite(this._liveEdgeX) ? this._liveEdgeX : null;
+  }
+  zoomIn(factor = 1 / 1.4) {
+    const f = Number.isFinite(factor) && factor > 0 && factor < 1 ? factor : 1 / 1.4;
+    const anchor = this.live ? this._xMax : (this._xMin + this._xMax) / 2;
+    this._zoomAround(anchor, f);
+  }
+  zoomOut(factor = 1.4) {
+    const f = Number.isFinite(factor) && factor > 1 ? factor : 1.4;
+    const anchor = this.live ? this._xMax : (this._xMin + this._xMax) / 2;
+    this._zoomAround(anchor, f);
+  }
+  panFraction(fraction, { canFollowLive = true } = {}) {
+    const frac = Number(fraction);
+    if (!Number.isFinite(frac) || frac === 0) return false;
+    const span = Math.max(this.config.timeline.minSpanSec, this._xMax - this._xMin || this.windowSeconds || 10);
+    const delta = span * frac;
+    if (this.live) {
+      if (delta > 0) return true;
+      if (!this.config.timeline.allowUnlockOnPan) return false;
+      this._liveEdgeX = this._xMax;
+      this._panBy(delta);
+      return true;
+    }
+    if (delta > 0 && canFollowLive) {
+      const edge = this.getLiveEdgeX();
+      if (edge !== null && this._xMax + delta >= edge - 1e-6) {
+        this._xMax = edge;
+        this._xMin = edge - span;
+        this.setLiveLock(true);
+        this._applyXScales();
+        this._notifyViewChange();
+        return true;
+      }
+    }
+    this._panBy(delta);
+    return true;
+  }
+  followLive() {
+    const edge = this.getLiveEdgeX();
+    if (edge !== null) {
+      const span = Math.max(this.config.timeline.minSpanSec, this.windowSeconds || this._xMax - this._xMin || 10);
+      this._xMax = edge;
+      this._xMin = edge - span;
+    }
+    this.setLiveLock(true);
+    this._applyXScales();
+    this._notifyViewChange();
+    return true;
+  }
+  resetYAxes() {
+    this.resetAllAxisLimits();
+    return true;
   }
   _teardownSubplots() {
     this._ac?.abort();
@@ -6476,6 +6638,7 @@ var LockStepChartGroup = class {
       this._tNow = bounds.endUs;
     }
     const tNow = this._tNow;
+    if (tNow > 0) this._liveEdgeX = (tNow - t0Us) * 1e-6;
     if (this.live && !tNow && !ring?.n && !(bounds.endUs > bounds.startUs)) return false;
     if (this.live) {
       this._xMax = (tNow - t0Us) * 1e-6;
@@ -7329,6 +7492,679 @@ var LockStepChartGroup = class {
   }
 };
 
+// web/js/libs/tsgraph/src/keyboard.js
+var DEFAULT_PAN_FRAC = 0.2;
+var FAST_PAN_FRAC = 0.5;
+var DEFAULT_ZOOM_STEP = 1.4;
+function isTextInput(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const t = String(el.type || "text").toLowerCase();
+    return !["checkbox", "radio", "range", "button", "submit", "reset", "color", "file"].includes(t);
+  }
+  return false;
+}
+function setAttr(el, name, val = "") {
+  el?.setAttribute?.(name, val);
+}
+function delAttr(el, name) {
+  if (!el) return;
+  if (typeof el.removeAttribute === "function") el.removeAttribute(name);
+  else el.attributes?.delete?.(name);
+}
+function digitFromEvent(e) {
+  const code = String(e.code || "");
+  if (/^Digit[1-9]$/.test(code)) return Number(code.slice(5));
+  if (/^Numpad[1-9]$/.test(code)) return Number(code.slice(6));
+  const key = String(e.key || "");
+  if (/^[1-9]$/.test(key)) return Number(key);
+  return 0;
+}
+function isZoomInKey(e) {
+  return e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd";
+}
+function isZoomOutKey(e) {
+  return !e.shiftKey && (e.key === "-" || e.code === "Minus") || e.code === "NumpadSubtract";
+}
+function isPanLeftKey(e) {
+  return e.key === "[" || e.code === "BracketLeft";
+}
+function isPanRightKey(e) {
+  return e.key === "]" || e.code === "BracketRight";
+}
+function isFollowKey(e) {
+  if (e.shiftKey) return false;
+  return e.key === "f" || e.key === "F" || e.code === "KeyF" || e.key === "End" || e.code === "End";
+}
+function isResetYKey(e) {
+  if (e.shiftKey) return false;
+  return e.key === "0" || e.code === "Digit0" || e.code === "Numpad0" || e.key === "r" || e.key === "R" || e.code === "KeyR";
+}
+function isChannelsKey(e) {
+  if (e.shiftKey) return false;
+  return e.key === "y" || e.key === "Y" || e.code === "KeyY";
+}
+function isActivateKey(e) {
+  if (e.shiftKey) return false;
+  return e.code === "Space" || e.key === " " || e.code === "Enter" || e.code === "NumpadEnter" || e.key === "Enter";
+}
+function isEscapeKey(e) {
+  return e.key === "Escape" || e.code === "Escape";
+}
+function focusEl(el) {
+  try {
+    el?.focus?.({ preventScroll: true });
+  } catch {
+    el?.focus?.();
+  }
+}
+function standardGraphHints({
+  active = false,
+  hasChannels = true,
+  canFollow = true,
+  extra = []
+} = {}) {
+  const tail = Array.isArray(extra) ? extra : [];
+  if (active) {
+    return [
+      { keys: "H/L / \u2190\u2192", label: "pan (Shift: fast)" },
+      { keys: "J/K / \u2191\u2193", label: "zoom" },
+      ...canFollow ? [{ keys: "f", label: "follow live" }] : [],
+      { keys: "0", label: "reset Y" },
+      ...hasChannels ? [{ keys: "y / 1\u20139", label: "Y channels" }] : [],
+      { keys: "Esc", label: "exit graph" },
+      ...tail
+    ];
+  }
+  return [
+    { keys: "H/J/K/L", label: "controls" },
+    { keys: "Space", label: "activate / plot nav" },
+    { keys: "+ / -", label: "zoom" },
+    { keys: "[ / ]", label: "pan" },
+    ...canFollow ? [{ keys: "f", label: "live" }] : [],
+    { keys: "0", label: "reset Y" },
+    ...hasChannels ? [{ keys: "y / 1\u20139", label: "Y channels" }] : [],
+    ...tail,
+    { keys: "Alt+HJKL", label: "focus window" }
+  ];
+}
+function resolveChart(target) {
+  if (!target) return null;
+  if (typeof target.listChannels === "function" || typeof target.zoomIn === "function") return target;
+  if (target.chart) return target.chart;
+  return target;
+}
+function openChannelPicker(target, opts = {}) {
+  if (typeof document === "undefined") return null;
+  const chart = resolveChart(target);
+  const getChannels = () => {
+    if (typeof opts.listChannels === "function") return opts.listChannels() || [];
+    if (typeof target?.listChannels === "function") return target.listChannels() || [];
+    if (typeof chart?.listChannels === "function") return chart.listChannels() || [];
+    return [];
+  };
+  const setVisible = (id, vis) => {
+    let res;
+    if (typeof opts.setChannelVisible === "function") res = opts.setChannelVisible(id, vis);
+    else if (typeof target?.setChannelVisible === "function") res = target.setChannelVisible(id, vis);
+    else if (typeof chart?.setChannelVisible === "function") res = chart.setChannelVisible(id, vis);
+    else if (typeof target?.setSeriesVisible === "function") {
+      target.setSeriesVisible(id, vis);
+      res = !!vis;
+    } else if (typeof chart?.setSeriesVisible === "function") {
+      chart.setSeriesVisible(id, vis);
+      res = !!vis;
+    }
+    opts.onChannelsChange?.({ id, visible: !!vis });
+    return res;
+  };
+  const toggleById = (id) => {
+    const ch = getChannels().find((c) => c.id === id);
+    if (!ch) return null;
+    const next = !ch.visible;
+    setVisible(id, next);
+    return next;
+  };
+  const anchor = opts.anchor || opts.plotEl || null;
+  const hostContainer = opts.hostEl || opts.scopeEl || document.body;
+  const popoverHost = opts.popoverHost || null;
+  const paneId = opts.paneId || "tsg-y-channels";
+  const prevFocused = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  const panel = document.createElement("div");
+  panel.className = "tsg-ch-picker";
+  panel.setAttribute("role", "menu");
+  panel.setAttribute("aria-label", opts.title || "Y-Axis Channels");
+  const head = document.createElement("div");
+  head.className = "tsg-ch-picker-head";
+  const titleEl = document.createElement("span");
+  titleEl.className = "tsg-ch-picker-title";
+  titleEl.textContent = opts.title || "Y-Axis Channels";
+  const hintEl = document.createElement("span");
+  hintEl.className = "tsg-ch-picker-hint";
+  hintEl.textContent = "j/k move \xB7 Space toggle \xB7 Esc close";
+  head.append(titleEl, hintEl);
+  const listEl = document.createElement("div");
+  listEl.className = "tsg-ch-picker-list";
+  panel.append(head, listEl);
+  let closed = false;
+  let inputs = [];
+  const getRows = () => inputs;
+  const syncCheckedStates = (focusId = null) => {
+    const channels = getChannels();
+    const curIds = inputs.map((i) => i.dataset.chId);
+    const sameOrder = curIds.length === channels.length && channels.every((c, idx) => curIds[idx] === c.id);
+    if (sameOrder) {
+      channels.forEach((ch, idx) => {
+        const cb = inputs[idx];
+        const row = cb.parentNode;
+        cb.checked = !!ch.visible;
+        row?.setAttribute?.("aria-checked", ch.visible ? "true" : "false");
+        row?.classList?.toggle?.("is-on", !!ch.visible);
+      });
+      if (focusId) {
+        const targetCb = inputs.find((i) => i.dataset.chId === focusId);
+        if (targetCb) focusEl(targetCb);
+      }
+      return;
+    }
+    buildRows(focusId);
+  };
+  const buildRows = (focusId = null) => {
+    const channels = getChannels();
+    inputs = [];
+    if (!channels.length) {
+      const empty = document.createElement("div");
+      empty.className = "tsg-ch-picker-empty";
+      empty.textContent = "No channels available";
+      listEl.replaceChildren(empty);
+      return;
+    }
+    const rows = channels.map((ch, idx) => {
+      const row = document.createElement("label");
+      row.className = `tsg-ch-row${ch.visible ? " is-on" : ""}`;
+      row.setAttribute("role", "menuitemcheckbox");
+      row.setAttribute("aria-checked", ch.visible ? "true" : "false");
+      row.dataset.chId = ch.id;
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "tsg-ch-cb";
+      cb.dataset.chId = ch.id;
+      cb.checked = !!ch.visible;
+      cb.setAttribute("aria-label", ch.chipLabel || ch.label || ch.id);
+      cb.addEventListener("change", () => {
+        setVisible(ch.id, cb.checked);
+        syncCheckedStates(ch.id);
+      });
+      const dot = document.createElement("span");
+      dot.className = "tsg-dot";
+      if (ch.color) dot.style.background = ch.color;
+      const name = document.createElement("span");
+      name.className = "tsg-ch-lbl";
+      name.textContent = ch.chipLabel || ch.label || ch.id;
+      row.append(cb, dot, name);
+      if (ch.unit && !String(name.textContent).includes(ch.unit)) {
+        const unit = document.createElement("span");
+        unit.className = "tsg-ch-unit";
+        unit.textContent = ch.unit;
+        row.append(unit);
+      }
+      if (idx < 9) {
+        const kbd = document.createElement("kbd");
+        kbd.className = "tsg-ch-key";
+        kbd.textContent = String(idx + 1);
+        row.append(kbd);
+      }
+      inputs.push(cb);
+      return row;
+    });
+    listEl.replaceChildren(...rows);
+    const targetCb = focusId && inputs.find((i) => i.dataset.chId === focusId) || inputs[0];
+    if (targetCb) focusEl(targetCb);
+  };
+  let ac = new AbortController();
+  const restoreFocus = () => {
+    const targetFocus = prevFocused && prevFocused.isConnected !== false ? prevFocused : opts.plotEl || anchor;
+    if (targetFocus) focusEl(targetFocus);
+  };
+  const close = ({ restore = true } = {}) => {
+    if (closed) return;
+    closed = true;
+    ac.abort();
+    if (popoverHost) {
+      if (popoverHost.isOpen && popoverHost.paneId === paneId) {
+        popoverHost.close();
+      }
+    } else {
+      panel.remove?.();
+    }
+    if (restore) restoreFocus();
+    opts.onClose?.();
+  };
+  const moveFocus = (delta) => {
+    const list = getRows();
+    if (!list.length) return false;
+    const cur = list.indexOf(document.activeElement);
+    const next = cur < 0 ? delta >= 0 ? 0 : list.length - 1 : (cur + delta + list.length) % list.length;
+    focusEl(list[next]);
+    return true;
+  };
+  const handleKey = (e) => {
+    if (closed || e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (isEscapeKey(e) || isChannelsKey(e)) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      close({ restore: true });
+      return true;
+    }
+    const list = getRows();
+    if (e.code === "ArrowDown" || e.code === "KeyJ" || e.key === "ArrowDown" || e.key === "j") {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      return moveFocus(1);
+    }
+    if (e.code === "ArrowUp" || e.code === "KeyK" || e.key === "ArrowUp" || e.key === "k") {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      return moveFocus(-1);
+    }
+    if (e.code === "Home" || e.key === "Home") {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      if (list[0]) focusEl(list[0]);
+      return true;
+    }
+    if (e.code === "End" || e.key === "End") {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      if (list.length) focusEl(list[list.length - 1]);
+      return true;
+    }
+    if (isActivateKey(e)) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const idx = list.indexOf(document.activeElement);
+      const cb = idx >= 0 ? list[idx] : list[0];
+      if (cb) {
+        const id = cb.dataset.chId;
+        toggleById(id);
+        syncCheckedStates(id);
+      }
+      return true;
+    }
+    const d = !e.shiftKey ? digitFromEvent(e) : 0;
+    if (d >= 1 && d <= 9) {
+      const channels = getChannels();
+      const ch = channels[d - 1];
+      if (ch) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        toggleById(ch.id);
+        syncCheckedStates(ch.id);
+        return true;
+      }
+    }
+    return false;
+  };
+  buildRows();
+  if (popoverHost && typeof popoverHost.open === "function") {
+    popoverHost.open(anchor || opts.plotEl || hostContainer, panel, paneId, {
+      title: opts.title || "Y-Axis Channels",
+      onKey: handleKey,
+      onClose: () => {
+        if (!closed) {
+          closed = true;
+          ac.abort();
+          restoreFocus();
+          opts.onClose?.();
+        }
+      }
+    });
+    if (inputs[0]) focusEl(inputs[0]);
+  } else {
+    panel.classList.add("tsg-popover");
+    hostContainer?.appendChild?.(panel);
+    panel.addEventListener("keydown", (e) => handleKey(e), { signal: ac.signal });
+    document.addEventListener("pointerdown", (e) => {
+      if (closed) return;
+      if (panel.contains?.(e.target)) return;
+      if (anchor && anchor.contains?.(e.target)) return;
+      close({ restore: false });
+    }, { capture: true, signal: ac.signal });
+    if (inputs[0]) focusEl(inputs[0]);
+  }
+  return {
+    el: panel,
+    get isOpen() {
+      return !closed;
+    },
+    handleKey,
+    sync: syncCheckedStates,
+    close
+  };
+}
+var GraphKeyboard = class {
+  constructor(target, opts = {}) {
+    this._target = target;
+    this._chart = resolveChart(target);
+    this._opts = opts;
+    this._scopeEl = opts.scopeEl || opts.plotEl || target?.plotAreaEl || target?._plotArea || null;
+    this._plotEl = opts.plotEl || target?.plotAreaEl || target?._plotArea || this._scopeEl;
+    this._anchorEl = opts.anchorEl || null;
+    this._popoverHost = opts.popoverHost || null;
+    this._paneId = opts.paneId || "tsg-y-channels";
+    this._panFrac = Number.isFinite(opts.panFraction) ? opts.panFraction : DEFAULT_PAN_FRAC;
+    this._fastPanFrac = Number.isFinite(opts.fastPanFraction) ? opts.fastPanFraction : FAST_PAN_FRAC;
+    this._zoomStep = Number.isFinite(opts.zoomStep) && opts.zoomStep > 1 ? opts.zoomStep : DEFAULT_ZOOM_STEP;
+    this._active = false;
+    this._picker = null;
+    this._keys = null;
+    this._disposed = false;
+    this._ac = new AbortController();
+    this._setupPlotAttrs();
+    this._wireDom();
+    if (opts.keys) this.attachKeys(opts.keys);
+  }
+  get isActive() {
+    return this._active;
+  }
+  get isPickerOpen() {
+    return !!this._picker?.isOpen;
+  }
+  get plotEl() {
+    return this._plotEl;
+  }
+  get scopeEl() {
+    return this._scopeEl;
+  }
+  _setupPlotAttrs() {
+    const p = this._plotEl;
+    if (!p) return;
+    if (!p.getAttribute?.("tabindex")) setAttr(p, "tabindex", "0");
+    if (!p.getAttribute?.("role")) setAttr(p, "role", "application");
+    if (!p.getAttribute?.("aria-label")) {
+      setAttr(p, "aria-label", this._opts.ariaLabel || "Interactive time-series graph. Press Space or Enter to pan and zoom, y for Y-axis channels.");
+    }
+  }
+  _canFollowLive() {
+    if (typeof this._opts.canFollowLive === "function") return !!this._opts.canFollowLive();
+    return true;
+  }
+  _setActive(next) {
+    const v = !!next;
+    if (this._active === v) return;
+    this._active = v;
+    if (this._plotEl) {
+      if (v) {
+        setAttr(this._plotEl, "data-graph-active", "");
+        if (this._keys) setAttr(this._plotEl, "data-nav-active", "");
+      } else {
+        delAttr(this._plotEl, "data-graph-active");
+        if (this._keys) delAttr(this._plotEl, "data-nav-active");
+      }
+    }
+    this._opts.onActiveChange?.(v);
+  }
+  enterActive() {
+    this._setActive(true);
+    return true;
+  }
+  exitActive() {
+    this._setActive(false);
+    return true;
+  }
+  listChannels() {
+    if (typeof this._opts.listChannels === "function") return this._opts.listChannels() || [];
+    if (typeof this._target?.listChannels === "function") return this._target.listChannels() || [];
+    if (typeof this._chart?.listChannels === "function") return this._chart.listChannels() || [];
+    return [];
+  }
+  setChannelVisible(id, visible) {
+    let res;
+    if (typeof this._opts.setChannelVisible === "function") {
+      res = this._opts.setChannelVisible(id, visible);
+    } else if (typeof this._target?.setChannelVisible === "function") {
+      res = this._target.setChannelVisible(id, visible);
+    } else if (typeof this._chart?.setChannelVisible === "function") {
+      res = this._chart.setChannelVisible(id, visible);
+    } else if (typeof this._target?.setSeriesVisible === "function") {
+      this._target.setSeriesVisible(id, visible);
+      res = !!visible;
+    } else if (typeof this._chart?.setSeriesVisible === "function") {
+      this._chart.setSeriesVisible(id, visible);
+      res = !!visible;
+    }
+    this._opts.onChannelsChange?.({ id, visible: !!visible });
+    this._picker?.sync?.();
+    return res;
+  }
+  toggleChannel(id) {
+    const ch = this.listChannels().find((c) => c.id === id);
+    if (!ch) return null;
+    const next = !ch.visible;
+    this.setChannelVisible(id, next);
+    return next;
+  }
+  toggleChannelByIndex(zeroBasedIdx) {
+    const list = this.listChannels();
+    const ch = list[zeroBasedIdx];
+    if (!ch) return null;
+    return this.toggleChannel(ch.id);
+  }
+  zoomIn() {
+    if (typeof this._opts.onZoomIn === "function") {
+      this._opts.onZoomIn();
+    } else if (typeof this._target?.zoomIn === "function") {
+      this._target.zoomIn(1 / this._zoomStep);
+    } else if (typeof this._chart?.zoomIn === "function") {
+      this._chart.zoomIn(1 / this._zoomStep);
+    } else if (typeof this._chart?._zoomAround === "function") {
+      const anchor = this._chart.live ? this._chart.xMax : (this._chart.xMin + this._chart.xMax) / 2;
+      this._chart._zoomAround(anchor, 1 / this._zoomStep);
+    }
+    this._target?.render?.({ force: true });
+    this._opts.onViewAction?.("zoomIn");
+    return true;
+  }
+  zoomOut() {
+    if (typeof this._opts.onZoomOut === "function") {
+      this._opts.onZoomOut();
+    } else if (typeof this._target?.zoomOut === "function") {
+      this._target.zoomOut(this._zoomStep);
+    } else if (typeof this._chart?.zoomOut === "function") {
+      this._chart.zoomOut(this._zoomStep);
+    } else if (typeof this._chart?._zoomAround === "function") {
+      const anchor = this._chart.live ? this._chart.xMax : (this._chart.xMin + this._chart.xMax) / 2;
+      this._chart._zoomAround(anchor, this._zoomStep);
+    }
+    this._target?.render?.({ force: true });
+    this._opts.onViewAction?.("zoomOut");
+    return true;
+  }
+  pan(fraction) {
+    const canFollowLive = this._canFollowLive();
+    if (typeof this._opts.onPan === "function") {
+      this._opts.onPan(fraction, { canFollowLive });
+    } else if (typeof this._target?.panFraction === "function") {
+      this._target.panFraction(fraction, { canFollowLive });
+    } else if (typeof this._chart?.panFraction === "function") {
+      this._chart.panFraction(fraction, { canFollowLive });
+    } else if (typeof this._chart?._panBy === "function") {
+      const span = Math.max(0.05, this._chart.xMax - this._chart.xMin || this._chart.windowSeconds || 10);
+      this._chart._panBy(span * fraction);
+    }
+    this._target?.render?.({ force: true });
+    this._opts.onViewAction?.(fraction < 0 ? "panLeft" : "panRight");
+    return true;
+  }
+  followLive() {
+    if (!this._canFollowLive()) return false;
+    if (typeof this._opts.onFollowLive === "function") {
+      this._opts.onFollowLive();
+    } else if (typeof this._target?.followLive === "function") {
+      this._target.followLive();
+    } else if (typeof this._chart?.followLive === "function") {
+      this._chart.followLive();
+    } else if (typeof this._target?.setLiveLock === "function") {
+      this._target.setLiveLock(true);
+    } else if (typeof this._chart?.setLiveLock === "function") {
+      this._chart.setLiveLock(true);
+    }
+    this._target?.render?.({ force: true });
+    this._opts.onViewAction?.("followLive");
+    return true;
+  }
+  resetYAxes() {
+    if (typeof this._opts.onResetY === "function") {
+      this._opts.onResetY();
+    } else if (typeof this._target?.resetYAxes === "function") {
+      this._target.resetYAxes();
+    } else if (typeof this._chart?.resetYAxes === "function") {
+      this._chart.resetYAxes();
+    } else if (typeof this._target?.resetAllAxisLimits === "function") {
+      this._target.resetAllAxisLimits();
+    } else if (typeof this._chart?.resetAllAxisLimits === "function") {
+      this._chart.resetAllAxisLimits();
+    }
+    this._target?.render?.({ force: true });
+    this._opts.onLimitsReset?.();
+    return true;
+  }
+  openChannelPicker(anchor = null) {
+    if (this._picker?.isOpen) {
+      this._picker.close({ restore: true });
+      this._picker = null;
+      return null;
+    }
+    this._picker = openChannelPicker(this._target, {
+      anchor: anchor || this._anchorEl || this._plotEl,
+      plotEl: this._plotEl,
+      scopeEl: this._scopeEl,
+      popoverHost: this._popoverHost,
+      paneId: this._paneId,
+      listChannels: () => this.listChannels(),
+      setChannelVisible: (id, vis) => this.setChannelVisible(id, vis),
+      onClose: () => {
+        this._picker = null;
+      }
+    });
+    return this._picker;
+  }
+  closeChannelPicker(opts) {
+    if (this._picker?.isOpen) this._picker.close(opts);
+    this._picker = null;
+  }
+  handleKey(e, { fromNavList = false } = {}) {
+    if (this._disposed || !e) return false;
+    if (e.defaultPrevented || e.isComposing) return false;
+    if (e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (this._picker?.isOpen) {
+      return this._picker.handleKey(e);
+    }
+    if (this._popoverHost?.isOpen) return false;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    if (isTextInput(activeEl) || isTextInput(e.target)) return false;
+    const onPlot = !!(this._plotEl && (activeEl === this._plotEl || e.target === this._plotEl || fromNavList));
+    if (onPlot && isActivateKey(e)) {
+      if (this._active) this.exitActive();
+      else this.enterActive();
+      return true;
+    }
+    if (this._active) {
+      if (isEscapeKey(e)) {
+        this.exitActive();
+        return true;
+      }
+      const step = e.shiftKey ? this._fastPanFrac : this._panFrac;
+      if (e.code === "ArrowLeft" || e.code === "KeyH" || e.key === "ArrowLeft" || e.key === "h" || e.key === "H") {
+        return this.pan(-step);
+      }
+      if (e.code === "ArrowRight" || e.code === "KeyL" || e.key === "ArrowRight" || e.key === "l" || e.key === "L") {
+        return this.pan(step);
+      }
+      if (e.code === "ArrowUp" || e.code === "KeyK" || e.key === "ArrowUp" || e.key === "k" || e.key === "K") {
+        return this.zoomIn();
+      }
+      if (e.code === "ArrowDown" || e.code === "KeyJ" || e.key === "ArrowDown" || e.key === "j" || e.key === "J") {
+        return this.zoomOut();
+      }
+    }
+    if (isZoomInKey(e)) return this.zoomIn();
+    if (isZoomOutKey(e)) return this.zoomOut();
+    if (isPanLeftKey(e)) return this.pan(-(e.shiftKey ? this._fastPanFrac : this._panFrac));
+    if (isPanRightKey(e)) return this.pan(e.shiftKey ? this._fastPanFrac : this._panFrac);
+    if (isFollowKey(e)) return this.followLive();
+    if (isResetYKey(e)) return this.resetYAxes();
+    if (isChannelsKey(e)) {
+      this.openChannelPicker();
+      return true;
+    }
+    if (!e.shiftKey) {
+      const d = digitFromEvent(e);
+      if (d >= 1 && d <= 9) {
+        const res = this.toggleChannelByIndex(d - 1);
+        if (res !== null) return true;
+      }
+    }
+    return false;
+  }
+  attachKeys(keys) {
+    if (!keys?.nav?.registerList || !this._plotEl) return;
+    if (this._keys === keys) return;
+    this._detachKeys();
+    this._keys = keys;
+    keys.nav.registerList(this._plotEl, {
+      enter: () => this.enterActive(),
+      move: (d) => d < 0 ? this.zoomIn() : this.zoomOut(),
+      first: () => {
+      },
+      last: () => this.followLive(),
+      count: () => 1,
+      activate: () => this.exitActive(),
+      key: (e) => this.handleKey(e, { fromNavList: true })
+    });
+  }
+  _detachKeys() {
+    if (this._keys && this._plotEl) {
+      this._keys.nav?.unregisterList?.(this._plotEl);
+    }
+    this._keys = null;
+  }
+  _wireDom() {
+    const sig = this._ac.signal;
+    if (this._scopeEl) {
+      this._scopeEl.addEventListener("keydown", (e) => {
+        if (this.handleKey(e)) {
+          e.preventDefault?.();
+          e.stopPropagation?.();
+        }
+      }, { signal: sig });
+    }
+    if (this._plotEl) {
+      this._plotEl.addEventListener("focusout", (e) => {
+        const rel = e?.relatedTarget;
+        if (rel && this._plotEl.contains?.(rel)) return;
+        if (this._active) this.exitActive();
+      }, { signal: sig });
+      this._plotEl.addEventListener("blur", () => {
+        if (this._active) this.exitActive();
+      }, { signal: sig });
+    }
+  }
+  dispose() {
+    this._disposed = true;
+    this.closeChannelPicker({ restore: false });
+    this._setActive(false);
+    this._detachKeys();
+    this._ac.abort();
+  }
+};
+function attachGraphKeyboard(target, opts = {}) {
+  return new GraphKeyboard(target, opts);
+}
+
 // web/js/libs/tsgraph/src/shell.js
 var TimeSeriesGraphView = class {
   constructor(container, config = {}, dataSource = null, opts = {}) {
@@ -7371,6 +8207,25 @@ var TimeSeriesGraphView = class {
     this._wireControls();
     this._wireResponsive();
     this._bindDataSource(this.dataSource);
+    this.keyboard = opts.keyboard === false ? null : attachGraphKeyboard(this, {
+      scopeEl: this._root,
+      plotEl: this._plotArea,
+      anchorEl: this._channelsBtn,
+      popoverHost: this._popoverHost,
+      keys: opts.keys || null,
+      canFollowLive: opts.canFollowLive,
+      onActiveChange: opts.onActiveChange,
+      onChannelsChange: () => {
+        this._rebuildChannelsPopover();
+        this._rebuildLimitsPopover();
+        this.render({ force: true });
+      },
+      onLimitsReset: () => {
+        this._rebuildLimitsPopover();
+        this._syncLimitsHighlight();
+        this.render({ force: true });
+      }
+    });
     this._paintLiveBtn(this.chart.live);
     this._syncWindowUi(this.chart.windowSeconds);
     this._rebuildChannelsPopover();
@@ -7836,6 +8691,31 @@ var TimeSeriesGraphView = class {
     this._rebuildLimitsPopover();
     this.render({ force: true });
   }
+  listChannels() {
+    return this.chart.listChannels();
+  }
+  setChannelVisible(id, vis) {
+    const res = this.chart.setChannelVisible(id, vis);
+    this._rebuildChannelsPopover();
+    this._rebuildLimitsPopover();
+    this.render({ force: true });
+    return res;
+  }
+  toggleChannel(id) {
+    const res = this.chart.toggleChannel(id);
+    if (res !== null) {
+      this._rebuildChannelsPopover();
+      this._rebuildLimitsPopover();
+      this.render({ force: true });
+    }
+    return res;
+  }
+  openChannelPicker(anchor = null) {
+    return this.keyboard?.openChannelPicker(anchor || this._channelsBtn || this._plotArea) || null;
+  }
+  attachKeys(keys) {
+    this.keyboard?.attachKeys(keys);
+  }
   setMarkerVisible(id, vis) {
     this.chart.setMarkerVisible(id, vis);
     this.render({ force: true });
@@ -7913,6 +8793,8 @@ var TimeSeriesGraphView = class {
     this.render({ force: true });
   }
   dispose() {
+    this.keyboard?.dispose?.();
+    this.keyboard = null;
     this._ac.abort();
     this._ro?.disconnect?.();
     this._ro = null;
@@ -7934,6 +8816,7 @@ export {
   DEFAULT_PALETTE,
   DESKTOP_RAM_LIMIT_BYTES,
   ENERGY_MAX_GAP_S,
+  GraphKeyboard,
   HistBudget,
   HistStore,
   LOADING,
@@ -7961,6 +8844,7 @@ export {
   addPlotToConfig,
   addSeriesToConfig,
   applyHighResCap,
+  attachGraphKeyboard,
   buildRollupChunkFromRaw,
   buildSeries,
   chooseOverviewTier,
@@ -8014,6 +8898,7 @@ export {
   normalizeMarker,
   normalizePlot,
   normalizeSeries,
+  openChannelPicker,
   overlaps,
   parseCsvDataset,
   persistPlotRatios,
@@ -8030,6 +8915,7 @@ export {
   sessKey,
   sessionBoundsFor,
   sourceTiersMask,
+  standardGraphHints,
   stepUs,
   subtractIntervals,
   tierIndex,
