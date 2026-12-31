@@ -26,6 +26,7 @@ typedef enum {
     PIPE_KIND_SERIAL = 3,  /* handle 0 = USB CDC/USJ, 1 = HW UART */
     PIPE_KIND_LORA   = 4,
     PIPE_KIND_PEER   = 5,
+    PIPE_KIND_LUA    = 6,  /* Lua script slot (0..LWAIT_MAX_OWNERS-1) */
 } pipe_kind_t;
 
 typedef enum {

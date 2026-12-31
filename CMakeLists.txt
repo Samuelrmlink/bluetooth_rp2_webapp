@@ -446,7 +446,7 @@ endif()
 if(CONFIG_LUA_ENABLE)
     add_subdirectory(third_party/lua)
     target_sources(btgw PRIVATE src/lua/lrt.c src/lua/lheap.c src/lua/lwait.c src/lua/ljson.c src/lua/lbind.c src/lua/lops.c
-        src/lua/lfile.c src/lua/lfile_path.c)
+        src/lua/lfile.c src/lua/lfile_path.c src/lua/lpipe.c)
     # The file module is bound by flash and card speed, not by its own code.
     set_property(SOURCE src/lua/lfile.c src/lua/lfile_path.c APPEND PROPERTY COMPILE_OPTIONS -Os)
     if(CONFIG_PROTO_ANKER)

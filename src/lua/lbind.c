@@ -36,6 +36,7 @@
 #include "lua/ljson.h"
 #include "lua/lfile.h"
 #include "lua/lhttp.h"
+#include "lua/lpipe.h"
 #include "net/sntp_time.h"
 #include "pico/time.h"
 #include "autoconf.h"
@@ -101,6 +102,256 @@ static int l_bus_emit(lua_State *L) {
     }
     api_emit(full, enc_buf);
     return 0;
+}
+
+static void push_decoded_json_or_raw(lua_State *L, const char *s, size_t len) {
+    const char *err = NULL;
+    if (!ljson_decode(L, s, len, &err)) {
+        lua_pushlstring(L, s, len);
+    }
+}
+
+static int push_sub_table(lua_State *L, int slot) {
+    char *buf = api_scratch();
+    size_t n = lpipe_format_sub_json(slot, buf, api_scratch_size());
+    push_decoded_json_or_raw(L, buf, n);
+    return 1;
+}
+
+/* bus.services([compact]) -> decoded Pipe Protocol v2 catalog (same as sys.services). */
+static int l_bus_services(lua_State *L) {
+    bool compact = lua_toboolean(L, 1);
+    char *buf = api_scratch();
+    size_t n = pipe_catalog_format_json(compact, buf, api_scratch_size());
+    const char *err = NULL;
+    if (!ljson_decode(L, buf, n, &err)) {
+        lua_pushnil(L);
+        lua_pushstring(L, err ? err : "decode failed");
+        return 2;
+    }
+    return 1;
+}
+
+static int l_bus_sub_common(lua_State *L, bool is_unsub) {
+    int slot = lrt_current_slot();
+    if (slot < 0 || slot >= LWAIT_MAX_OWNERS) {
+        return luaL_error(L, is_unsub ? "bus.unsub is only callable from a script"
+                                      : "bus.sub is only callable from a script");
+    }
+    int top = lua_gettop(L);
+    if (top == 0 || lua_isnil(L, 1)) {
+        if (is_unsub) {
+            lpipe_sub_reset(slot);
+        }
+        return push_sub_table(L, slot);
+    }
+    if (lua_istable(L, 1)) {
+        bool trunc = false;
+        enc_buf[0] = '\0';
+        ljson_encode(L, 1, enc_buf, sizeof(enc_buf), &trunc);
+        if (trunc) {
+            lua_pushnil(L);
+            lua_pushstring(L, "subscription spec too large");
+            return 2;
+        }
+        if (!lpipe_apply_sub(slot, enc_buf, is_unsub)) {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid subscription params");
+            return 2;
+        }
+        return push_sub_table(L, slot);
+    }
+    if (lua_isstring(L, 1)) {
+        for (int i = 1; i <= top; i++) {
+            size_t slen = 0;
+            const char *s = luaL_checklstring(L, i, &slen);
+            if (!lpipe_sub_shorthand(slot, s, slen, is_unsub)) {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid subscription target");
+                return 2;
+            }
+        }
+        return push_sub_table(L, slot);
+    }
+    return luaL_argerror(L, 1, "expected table, string, or nil");
+}
+
+static int l_bus_sub(lua_State *L)   { return l_bus_sub_common(L, false); }
+static int l_bus_unsub(lua_State *L) { return l_bus_sub_common(L, true); }
+
+static int bus_pop_event(lua_State *L, int slot) {
+    char topic[LPIPE_TOPIC_MAX];
+    size_t jlen = 0;
+    if (!lpipe_pop(slot, topic, sizeof(topic), enc_buf, sizeof(enc_buf), &jlen)) {
+        return 0;
+    }
+    lua_pushstring(L, topic);
+    push_decoded_json_or_raw(L, enc_buf, jlen);
+    return 2;
+}
+
+/* bus.take() -> topic, data | nil */
+static int l_bus_take(lua_State *L) {
+    int slot = lrt_current_slot();
+    if (slot < 0 || slot >= LWAIT_MAX_OWNERS) {
+        return luaL_error(L, "bus.take is only callable from a script");
+    }
+    int n = bus_pop_event(L, slot);
+    if (n > 0) { return n; }
+    lua_pushnil(L);
+    return 1;
+}
+
+static int bus_await_result(lua_State *L, lwait_reason_t why) {
+    int slot = lrt_current_slot();
+    if (why == LWAIT_DELIVERED && slot >= 0 && slot < LWAIT_MAX_OWNERS) {
+        int n = bus_pop_event(L, slot);
+        if (n > 0) { return n; }
+        lua_pushnil(L);
+        lua_pushstring(L, "timeout");
+        return 2;
+    }
+    lua_pushnil(L);
+    lua_pushstring(L, lwait_reason_name(why));
+    return 2;
+}
+
+static int bus_await_k(lua_State *L, int status, lua_KContext ctx) {
+    (void)status; (void)ctx;
+    return bus_await_result(L, lrt_wake_reason());
+}
+
+/* bus.await([timeout_ms]) -> topic, data | nil, reason */
+static int l_bus_await(lua_State *L) {
+    int slot = lrt_current_slot();
+    if (slot < 0 || slot >= LWAIT_MAX_OWNERS) {
+        return luaL_error(L, "bus.await is only callable from a script");
+    }
+    lua_Integer timeout = luaL_optinteger(L, 1, 0);
+    if (timeout < 0) { timeout = 0; }
+    int n = bus_pop_event(L, slot);
+    if (n > 0) { return n; }
+    lwait_reason_t r = lrt_block_current(LPIPE_WAIT_TOKEN(slot),
+                                         LWAIT_NO_LINK, (uint32_t)timeout);
+    if (r != LWAIT_PENDING) {
+        return bus_await_result(L, r);
+    }
+    return lua_yieldk(L, 0, 0, bus_await_k);
+}
+
+static int l_bus_flush(lua_State *L) {
+    int slot = lrt_current_slot();
+    if (slot < 0 || slot >= LWAIT_MAX_OWNERS) {
+        return luaL_error(L, "bus.flush is only callable from a script");
+    }
+    lpipe_flush(slot);
+    return 0;
+}
+
+static int l_bus_dropped(lua_State *L) {
+    int slot = lrt_current_slot();
+    if (slot < 0 || slot >= LWAIT_MAX_OWNERS) {
+        return luaL_error(L, "bus.dropped is only callable from a script");
+    }
+    lua_pushinteger(L, (lua_Integer)lpipe_dropped(slot));
+    return 1;
+}
+
+typedef struct {
+    lua_State *L;
+    int        reply_idx;
+} bus_call_cap_t;
+
+static void bus_call_reply_cb(const char *line, void *ctx) {
+    bus_call_cap_t *c = (bus_call_cap_t *)ctx;
+    if (!c || !c->L || c->reply_idx != 0) { return; }
+    lua_pushstring(c->L, line ? line : "");
+    c->reply_idx = lua_gettop(c->L);
+}
+
+/* bus.call(op [, params_table]) -> result | nil, err_code, err_msg */
+static int l_bus_call(lua_State *L) {
+    const char *op = luaL_checkstring(L, 1);
+    const char *params_json = "{}";
+    if (!lua_isnoneornil(L, 2)) {
+        if (lua_istable(L, 2)) {
+            bool trunc = false;
+            enc_buf[0] = '\0';
+            size_t plen = ljson_encode(L, 2, enc_buf, sizeof(enc_buf), &trunc);
+            if (trunc) {
+                lua_pushnil(L);
+                lua_pushstring(L, "bad_request");
+                lua_pushstring(L, "params too large");
+                return 3;
+            }
+            lua_pushlstring(L, enc_buf, plen);
+            params_json = lua_tostring(L, -1);
+        } else if (lua_isstring(L, 2)) {
+            params_json = lua_tostring(L, 2);
+        } else {
+            return luaL_argerror(L, 2, "expected table, string, or nil");
+        }
+    }
+
+    int slot = lrt_current_slot();
+    pipe_ref_t origin = { 0, 0, 0, 0 };
+    if (slot >= 0 && slot < LWAIT_MAX_OWNERS) {
+        origin = lpipe_pipe_ref(slot);
+    }
+    static long s_call_id = 0;
+    long id = ++s_call_id;
+    if (id <= 0) { id = s_call_id = 1; }
+
+    bus_call_cap_t cap = { .L = L, .reply_idx = 0 };
+    api_dispatch_op(origin, op, params_json, bus_call_reply_cb, &cap, id);
+
+    if (cap.reply_idx == 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, "no_reply");
+        lua_pushstring(L, "op produced no reply");
+        return 3;
+    }
+
+    size_t rlen = 0;
+    const char *rstr = lua_tolstring(L, cap.reply_idx, &rlen);
+    const char *err = NULL;
+    if (!ljson_decode(L, rstr, rlen, &err)) {
+        lua_pushnil(L);
+        lua_pushstring(L, "decode_error");
+        lua_pushstring(L, err ? err : "invalid reply JSON");
+        return 3;
+    }
+    if (rlen > 4096) { lrt_yield_soon(); }
+    if (!lua_istable(L, -1)) {
+        lua_pushnil(L);
+        lua_pushstring(L, "decode_error");
+        lua_pushstring(L, "reply is not an object");
+        return 3;
+    }
+
+    lua_getfield(L, -1, "ok");
+    bool ok = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+
+    if (ok) {
+        lua_getfield(L, -1, "result");
+        return 1;
+    }
+
+    lua_pushnil(L);
+    lua_getfield(L, -2, "error");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "code");
+        if (!lua_isstring(L, -1)) { lua_pop(L, 1); lua_pushstring(L, "error"); }
+        lua_getfield(L, -2, "message");
+        if (!lua_isstring(L, -1)) { lua_pop(L, 1); lua_pushstring(L, ""); }
+        lua_remove(L, -3);
+    } else {
+        lua_pop(L, 1);
+        lua_pushstring(L, "error");
+        lua_pushstring(L, "call failed");
+    }
+    return 3;
 }
 
 /* --- log ------------------------------------------------------------------ */
@@ -169,6 +420,8 @@ int lbind_release_ops(int slot) {
     lbind_release_net(slot);
     /* Its open files, and a storage job it was waiting on. */
     lfile_release(slot);
+    /* Its Pipe Protocol v2 subscriptions and event inbox. */
+    lpipe_release_owner(slot);
 #if CONFIG_NET_HTTP_CLIENT
     lhttp_release(slot);
 #endif
@@ -1751,7 +2004,17 @@ void lbind_open_all(lua_State *L) {
     lhttp_open(L);
 #endif
 
-    static const luaL_Reg bus[] = { { "emit", l_bus_emit }, { NULL, NULL } };
+    static const luaL_Reg bus[] = {
+        { "emit", l_bus_emit },
+        { "services", l_bus_services },
+        { "sub", l_bus_sub },
+        { "unsub", l_bus_unsub },
+        { "take", l_bus_take },
+        { "await", l_bus_await },
+        { "flush", l_bus_flush },
+        { "dropped", l_bus_dropped },
+        { "call", l_bus_call },
+        { NULL, NULL } };
     set_table(L, "bus", bus);
 
     static const luaL_Reg lg[] = {
@@ -1818,6 +2081,7 @@ void lbind_reset(void) {
     fwd_release_all_owned();
 #endif
     lfile_reset();
+    lpipe_reset();
 #if CONFIG_NET_HTTP_CLIENT
     lhttp_reset();       /* before the arena is reset: TLS sessions live in it */
 #endif

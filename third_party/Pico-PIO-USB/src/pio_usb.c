@@ -392,6 +392,7 @@ static __always_inline int receive_packet_and_handshake(
   uint32_t tx_launch_mask = 0;
   uint32_t bus_mask = 0;
   uint32_t idle_j = 0;
+  uint32_t fs_ack_turnaround_cycles = 0;
   if (direct_fs_ack) {
     tx_pio = pp->pio_usb_tx;
     tx_sm = &tx_pio->sm[pp->sm_tx];
@@ -401,8 +402,13 @@ static __always_inline int receive_packet_and_handshake(
     tx_launch_mask = tx_enable_mask | (tx_enable_mask << PIO_CTRL_CLKDIV_RESTART_LSB);
     idle_j = 1u << fs_ack_root->pin_dm;
     bus_mask = (1u << fs_ack_root->pin_dp) | idle_j;
+    // USB 2.0 Table 7-14: wait >= 2.0 FS bit times after SE0->J so the hub
+    // finishes driving its 1-bit EOP J and tri-states before we drive SYNC K.
+    // 1 FS bit time = 4 * clk_div_fs_tx.div_int -> 10 * div_int ~= 2.5 bit times.
+    fs_ack_turnaround_cycles = 10u * (uint32_t)pp->clk_div_fs_tx.div_int;
     __asm volatile("" : "+r"(tx_ctrl_set), "+r"(tx_launch_mask),
-                        "+r"(bus_mask), "+r"(idle_j));
+                        "+r"(bus_mask), "+r"(idle_j),
+                        "+r"(fs_ack_turnaround_cycles));
   }
 
   if (!pio_usb_bus_wait_for_rx_start(pp)) {
@@ -446,6 +452,7 @@ static __always_inline int receive_packet_and_handshake(
         if (idx >= 4 && crc == crc16_usb_residue) {
           if (direct_fs_ack) {
             if (!wait_for_fs_ack_start(bus_mask, idle_j)) break;
+            busy_wait_at_least_cycles(fs_ack_turnaround_cycles);
             *tx_ctrl_set = tx_launch_mask;
             wait_for_fs_ack_end(tx_pio, tx_sm, tx_stall_mask);
             restore_fs_tx(pp, true);

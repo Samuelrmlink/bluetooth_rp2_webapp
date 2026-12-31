@@ -837,6 +837,19 @@ def t_pipe_sub():
                    ["test/host/pipe_sub_test.c", "src/api/pipe_sub.c", "src/api/topic_mask.c"],
                    "btgw_pipe_sub", defs="")
 
+def t_lua_pipe():
+    """Lua Pipe Protocol v2 subscriber: default-deny, PEX filtering, lwait wake, throttling, rebind, overflow."""
+    return _host_c("lua_pipe",
+                   ["test/host/lua_pipe_test.c", "src/lua/lpipe.c", "src/lua/lwait.c",
+                    "src/api/pipe_sub.c", "src/api/topic_mask.c"],
+                   "btgw_lua_pipe", defs="-DBTGW_HOST_TEST -Itest/host")
+
+def t_fs_ops_sd():
+    """fs_ops_poll SD job lifecycle: abandoned fs.read/fs.list never wedge sd_jobs; paginated listing."""
+    return _host_c("fs_ops_sd",
+                   ["test/host/fs_ops_sd_test.c", "src/fs/fs_ops.c"],
+                   "btgw_fs_ops_sd", defs="-DCONFIG_SD=1 -DCONFIG_NET_HTTP_SERVER=0 -DFS_FLASH_OFF=0 -Itest/host")
+
 def t_pebble_ui():
     """PEX Pebble UI Protocol (PUI v1): ble_central_channel framing, root tree, icon/schema cache, graphs & Anker C1000."""
     return _host_c("pebble_ui",
@@ -2199,6 +2212,8 @@ def main():
     step(0, "BLE/Classic discoverable RPC & bt.smp across feature configs", t_bt_discoverable)
     step(0, "BLE peripheral: composable GATT, read modes, policy, 3-layer ADV", t_bt_peripheral)
     step(0, "Pipe Protocol v2: default-deny firewall, service catalog, throttling", t_pipe_sub)
+    step(0, "Lua Pipe Protocol v2 subscriber: firewall, lwait wake, rebind, overflow", t_lua_pipe)
+    step(0, "fs_ops_poll SD job lifecycle: abandoned reads/lists never wedge sd_jobs", t_fs_ops_sd)
     step(0, "PEX Pebble UI (PUI v1): channel framing, root tree, cache & graphs", t_pebble_ui)
     step(0, "OTA delta: streaming BTGD decoder, MCUboot envelope, host differ", t_ota_delta)
     step(0, "MCUmgr fs_mgmt: Group 8 mkdir & rename", t_fs_mgmt)

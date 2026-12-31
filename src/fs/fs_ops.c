@@ -473,6 +473,36 @@ static void sd_begin(const char *rel, const char *full, uint32_t offset, uint32_
     sw.phase = SW_IDLE;
 }
 
+/* Advance sw (fs.read/fs.write on SD) from the main loop so a completed
+ * sd_jobs slot is harvested immediately with sdj_finish() and multi-step
+ * OPEN -> SEEK -> READ/WRITE sequences do not stall waiting for client
+ * retries. Without this, a client that disconnects or aborts mid-transfer
+ * would leave s_state == SDJ_DONE forever, deadlocking every SD job user. */
+static void sw_poll(void) {
+    if (!sw.inited) {
+        return;
+    }
+    if (sw.phase == SW_POST) {
+        sdj_t out;
+        enum sdj_state st = sdj_poll(sw.token, &out);
+        if (st == SDJ_POSTED || st == SDJ_FILLING) {
+            return;
+        }
+        if (st != SDJ_DONE) {
+            sw.err = LS_EIO;
+            sw.phase = SW_READY;
+            sw.step = 0;
+        } else {
+            sd_on_done(&out);
+        }
+    }
+    if (sw.phase == SW_IDLE && sw.step != 0) {
+        if (sd_post()) {
+            sw.phase = SW_POST;
+        }
+    }
+}
+
 /* 1: caller answers busy. 0: sw is READY for this request. */
 static int sd_service(const char *rel, const char *full, uint32_t offset, uint32_t want,
                       int writing, const uint8_t *raw_in) {
@@ -481,17 +511,9 @@ static int sd_service(const char *rel, const char *full, uint32_t offset, uint32
         sw.inited = 1;
     }
     if (sw.phase == SW_POST) {
-        sdj_t out;
-        enum sdj_state st = sdj_poll(sw.token, &out);
-        if (st == SDJ_POSTED || st == SDJ_FILLING) {
+        sw_poll();
+        if (sw.phase == SW_POST) {
             return 1;
-        }
-        if (st != SDJ_DONE) {
-            sw.err = LS_EIO;
-            sw.phase = SW_READY;
-            sw.step = 0;
-        } else {
-            sd_on_done(&out);
         }
     }
     if (sw.phase == SW_READY) {
@@ -551,6 +573,8 @@ static void sd_fail(api_reply_fn reply, void *ctx, long id) {
     sd_fail_err(err, reply, ctx, id);
 }
 
+#define SDM_LIST_BUF 1024u
+
 static struct {
     int phase;
     int op;
@@ -558,36 +582,86 @@ static struct {
     uint32_t offset;
     char path[SDJ_PATH_MAX + 1];
     char path2[SDJ_PATH_MAX + 1];
+    sdj_t out;
+    uint32_t list_len;
+    uint8_t list_buf[SDM_LIST_BUF];
 } sdm;
 
-/* Poll or post a single-step SD metadata job (SDJ_LIST/REMOVE/MKDIR/RENAME).
- * Returns 1 when busy (caller answers busy), 0 when SDJ_DONE (out filled;
- * caller MUST call sdj_finish(sdm.token) and clear sdm.phase = SW_IDLE). */
+/* Copy SDJ_LIST records out of sdj_buf() and immediately release the shared
+ * sd_jobs slot via sdj_finish() so an abandoned client never wedges SD I/O. */
+static void sdm_harvest(const sdj_t *out) {
+    sdm.out = *out;
+    sdm.list_len = 0;
+    if (sdm.op == SDJ_LIST && out->rc > 0) {
+        const uint8_t *raw = sdj_buf();
+        uint32_t src_pos = 0;
+        uint32_t dst_pos = 0;
+        int copied = 0;
+        for (int i = 0; i < out->rc && raw && src_pos + SDJ_LIST_HDR <= SDJ_BUF; i++) {
+            uint8_t nl = raw[src_pos + 1];
+            uint32_t rec_len = (uint32_t)SDJ_LIST_HDR + (uint32_t)nl;
+            if (src_pos + rec_len > SDJ_BUF) {
+                break;
+            }
+            if (dst_pos + rec_len > SDM_LIST_BUF) {
+                sdm.out.more = true;
+                break;
+            }
+            memcpy(sdm.list_buf + dst_pos, raw + src_pos, rec_len);
+            dst_pos += rec_len;
+            src_pos += rec_len;
+            copied++;
+        }
+        sdm.out.rc = copied;
+        sdm.list_len = dst_pos;
+    }
+    sdj_finish(sdm.token);
+    sdm.phase = SW_READY;
+}
+
+static void sdm_poll(void) {
+    if (sdm.phase != SW_POST) {
+        return;
+    }
+    sdj_t out;
+    enum sdj_state st = sdj_poll(sdm.token, &out);
+    if (st == SDJ_POSTED || st == SDJ_FILLING) {
+        return;
+    }
+    if (st == SDJ_DONE) {
+        sdm_harvest(&out);
+    } else {
+        sdm.phase = SW_IDLE;
+    }
+}
+
+/* Poll or post a single-step SD metadata job (SDJ_LIST/REMOVE/MKDIR/RENAME/STAT).
+ * Returns 1 when busy (caller answers busy), 0 when SW_READY (out filled;
+ * sdj_finish() was ALREADY called by sdm_harvest(); caller clears sdm.phase = SW_IDLE). */
 static int sdm_service(int op, const char *rel, const char *rel2, uint32_t offset, sdj_t *out) {
+    bool match = (sdm.op == op &&
+                  strcmp(sdm.path, rel ? rel : "") == 0 &&
+                  strcmp(sdm.path2, rel2 ? rel2 : "") == 0 &&
+                  sdm.offset == offset);
     if (sdm.phase == SW_POST) {
-        enum sdj_state st = sdj_poll(sdm.token, out);
-        bool match = (sdm.op == op &&
-                      strcmp(sdm.path, rel ? rel : "") == 0 &&
-                      strcmp(sdm.path2, rel2 ? rel2 : "") == 0 &&
-                      sdm.offset == offset);
-        if (st == SDJ_POSTED || st == SDJ_FILLING) {
+        sdm_poll();
+        if (sdm.phase == SW_POST) {
             if (!match) {
                 sdj_abandon(sdm.token);
                 sdm.phase = SW_IDLE;
             }
             return 1;
         }
-        if (st == SDJ_DONE) {
-            if (match) {
-                return 0;
-            }
-            sdj_finish(sdm.token);
-            sdm.phase = SW_IDLE;
-        } else {
-            sdm.phase = SW_IDLE;
-        }
     }
-    if ((op == SDJ_REMOVE || op == SDJ_RENAME || op == SDJ_STAT || op == SDJ_LIST) && sw.inited && sw.file >= 0) {
+    if (sdm.phase == SW_READY) {
+        if (match) {
+            *out = sdm.out;
+            return 0;
+        }
+        sdm.phase = SW_IDLE;
+    }
+    if ((op == SDJ_REMOVE || op == SDJ_RENAME || op == SDJ_STAT || op == SDJ_LIST) &&
+        sw.inited && sw.file >= 0 && sw.phase != SW_POST && sw.step == 0) {
         sdj_close_async(sw.file);
         sw.file = -1;
         sw.held[0] = '\0';
@@ -624,7 +698,6 @@ static void op_fs_list_sd(const char *path, const char *rel, long offset, long m
     }
     if (out.rc < 0) {
         int err = out.rc;
-        sdj_finish(sdm.token);
         sdm.phase = SW_IDLE;
         sd_fail_err(err, reply, ctx, id);
         return;
@@ -652,9 +725,9 @@ static void op_fs_list_sd(const char *path, const char *rel, long offset, long m
     acc.ent = ent_buf;
     acc.ent_cap = ent_cap;
 
-    const uint8_t *raw = sdj_buf();
+    const uint8_t *raw = sdm.list_buf;
     uint32_t pos = 0;
-    for (int i = 0; i < out.rc && raw && pos + SDJ_LIST_HDR <= SDJ_BUF; i++) {
+    for (int i = 0; i < out.rc && pos + SDJ_LIST_HDR <= sdm.list_len; i++) {
         bool is_dir = raw[pos] != 0;
         uint8_t nl = raw[pos + 1];
         uint32_t sz = (uint32_t)raw[pos + 2] |
@@ -662,7 +735,7 @@ static void op_fs_list_sd(const char *path, const char *rel, long offset, long m
                       ((uint32_t)raw[pos + 4] << 16) |
                       ((uint32_t)raw[pos + 5] << 24);
         pos += SDJ_LIST_HDR;
-        if (pos + nl > SDJ_BUF) { break; }
+        if (pos + nl > sdm.list_len) { break; }
         char nm[FS_NAME_MAX + 1];
         uint8_t cpy = nl > FS_NAME_MAX ? FS_NAME_MAX : nl;
         memcpy(nm, raw + pos, cpy);
@@ -671,7 +744,6 @@ static void op_fs_list_sd(const char *path, const char *rel, long offset, long m
         list_acc_add(&acc, nm, is_dir, sz);
     }
     if (out.more) { acc.more = true; }
-    sdj_finish(sdm.token);
     sdm.phase = SW_IDLE;
 
     api_json_escape(s_esc1, sizeof s_esc1, path);
@@ -692,7 +764,6 @@ static void op_fs_rm_sd(const char *path, const char *rel, api_reply_fn reply, v
         return;
     }
     int err = out.rc;
-    sdj_finish(sdm.token);
     sdm.phase = SW_IDLE;
     if (err < 0) {
         sd_fail_err(err, reply, ctx, id);
@@ -715,7 +786,6 @@ static void op_fs_mkdir_sd(const char *path, const char *rel, api_reply_fn reply
         return;
     }
     int err = out.rc;
-    sdj_finish(sdm.token);
     sdm.phase = SW_IDLE;
     if (err < 0) {
         sd_fail_err(err, reply, ctx, id);
@@ -740,7 +810,6 @@ static void op_fs_rename_sd(const char *from, const char *to, const char *rel_fr
         return;
     }
     int err = out.rc;
-    sdj_finish(sdm.token);
     sdm.phase = SW_IDLE;
     if (err < 0) {
         sd_fail_err(err, reply, ctx, id);
@@ -804,7 +873,6 @@ static void op_fs_stat_one_sd(const char *path, const char *rel, api_reply_fn re
     int err = out.rc;
     bool is_dir = out.is_dir;
     uint64_t sz = out.size;
-    sdj_finish(sdm.token);
     sdm.phase = SW_IDLE;
     api_json_escape(s_esc1, sizeof s_esc1, path);
     char *b = api_scratch();
@@ -1194,6 +1262,13 @@ static void op_fs_info(const char *params, api_reply_fn reply, void *ctx, long i
              (unsigned long)total, (unsigned long)used, (unsigned long)free_b,
              (unsigned long)(total / 4096u), (unsigned long)(used / 4096u));
     api_reply_ok(reply, ctx, id, b);
+}
+
+void fs_ops_poll(void) {
+#if CONFIG_SD
+    sw_poll();
+    sdm_poll();
+#endif
 }
 
 static bool fs_ops_init(void) {

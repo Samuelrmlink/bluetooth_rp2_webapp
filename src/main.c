@@ -393,6 +393,7 @@ int main(void) {
         fs_remove_pump();
         fs_watch_poll();
         fs_job_poll();
+        fs_ops_poll();
 #if CONFIG_NET_HTTP_SERVER
         http_jobs_pump();
 #endif

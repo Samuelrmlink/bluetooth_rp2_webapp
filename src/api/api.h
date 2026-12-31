@@ -21,6 +21,10 @@ typedef void (*api_reply_fn)(const char *line, void *ctx);
  * module registry, and writes a reply through `reply`. */
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx);
 
+/* Dispatch one RPC op directly (built-in -> PEX -> Lua) under `origin` pipe identity. */
+void api_dispatch_op(pipe_ref_t origin, const char *op, const char *params,
+                     api_reply_fn reply, void *ctx, long id);
+
 /* Emit an unsolicited Class 3 core event to every subscribed client:
  *   {"evt":"<topic>","data":<json>}
  * `json` must already be a valid JSON value. */

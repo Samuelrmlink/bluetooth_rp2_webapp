@@ -263,6 +263,14 @@ bool serial_ws_get_sub_mask(void *ctx, uint16_t *out) __attribute__((weak));
 bool serial_ws_set_sub_mask(void *ctx, uint16_t mask) __attribute__((weak));
 pipe_sub_t *serial_ws_pipe_sub(void *ctx) __attribute__((weak));
 pipe_ref_t serial_ws_pipe_ref(void *ctx) __attribute__((weak));
+uint16_t lua_pipe_any_sub_mask(void) __attribute__((weak));
+bool lua_pipe_any_wants_pex(int mod_slot, int ev_id) __attribute__((weak));
+void lua_pipe_rebind_all_subs(void) __attribute__((weak));
+void lua_pipe_emit_core(uint16_t core_bit, pipe_rate_t rate, const char *topic, const char *json) __attribute__((weak));
+void lua_pipe_emit_pex(int mod_slot, int ev_id, pipe_rate_t rate, const char *topic, const char *json) __attribute__((weak));
+void lua_pipe_emit_raw_core(uint16_t core_bit, pipe_rate_t rate, const char *line) __attribute__((weak));
+bool lua_pipe_send_to_pipe(pipe_ref_t ref, const char *line) __attribute__((weak));
+pipe_sub_t *lua_pipe_sub_for_ref(pipe_ref_t ref) __attribute__((weak));
 
 static pipe_ref_t s_cur_pipe;
 static long       s_cur_rpc_id;
@@ -286,6 +294,10 @@ static pipe_ref_t resolve_pipe_ref(api_reply_fn reply, void *ctx) {
 }
 
 static pipe_sub_t *client_pipe_sub(api_reply_fn reply, void *ctx) {
+    if (s_cur_pipe.kind == PIPE_KIND_LUA && lua_pipe_sub_for_ref) {
+        pipe_sub_t *ls = lua_pipe_sub_for_ref(s_cur_pipe);
+        if (ls) { return ls; }
+    }
     pipe_sub_t *s = http_conn_pipe_sub(ctx);
     if (s) { return s; }
     if (serial_ws_pipe_sub) {
@@ -303,6 +315,7 @@ static uint16_t any_client_sub_mask(void) {
     uint16_t m = http_any_sub_mask();
     if (gatt_server_ws_any_sub_mask) { m |= gatt_server_ws_any_sub_mask(); }
     if (serial_ws_any_sub_mask)      { m |= serial_ws_any_sub_mask(); }
+    if (lua_pipe_any_sub_mask)       { m |= lua_pipe_any_sub_mask(); }
     return m;
 }
 
@@ -311,6 +324,7 @@ bool api_any_wants_pex(int mod_slot, int ev_id) {
     if (http_any_wants_pex(mod_slot, ev_id)) { return true; }
     if (gatt_server_ws_any_wants_pex && gatt_server_ws_any_wants_pex(mod_slot, ev_id)) { return true; }
     if (serial_ws_any_wants_pex && serial_ws_any_wants_pex(mod_slot, ev_id)) { return true; }
+    if (lua_pipe_any_wants_pex && lua_pipe_any_wants_pex(mod_slot, ev_id)) { return true; }
     return false;
 }
 
@@ -318,6 +332,7 @@ void api_rebind_all_subs(void) {
     http_rebind_all_subs();
     if (gatt_server_ws_rebind_all_subs) { gatt_server_ws_rebind_all_subs(); }
     if (serial_ws_rebind_all_subs)      { serial_ws_rebind_all_subs(); }
+    if (lua_pipe_rebind_all_subs)       { lua_pipe_rebind_all_subs(); }
 }
 
 static uint16_t client_get_sub_mask(api_reply_fn reply, void *ctx) {
@@ -339,6 +354,8 @@ bool api_send_line_to(pipe_ref_t origin, const char *line) {
         return serial_ws_send_to_pipe ? serial_ws_send_to_pipe(origin, line) : false;
     case PIPE_KIND_BLE:
         return gatt_server_ws_send_to_pipe ? gatt_server_ws_send_to_pipe(origin, line) : false;
+    case PIPE_KIND_LUA:
+        return lua_pipe_send_to_pipe ? lua_pipe_send_to_pipe(origin, line) : false;
     default:
         return false;
     }
@@ -371,6 +388,9 @@ void api_emit_raw_slow(uint16_t topic_bit, const char *line) {
         serial_ws_emit_core(topic_bit, PIPE_RATE_STATE, line);
     } else if (serial_ws_emit_masked) {
         serial_ws_emit_masked(topic_bit, line);
+    }
+    if (lua_pipe_emit_raw_core) {
+        lua_pipe_emit_raw_core(topic_bit, PIPE_RATE_STATE, line);
     }
 }
 
@@ -411,6 +431,7 @@ int api_emit_core_status(uint16_t core_bit, pipe_rate_t rate, const char *topic,
     int drops = http_broadcast_core_drops(core_bit, rate, now, out_buf);
     if (gatt_server_ws_emit_core) { gatt_server_ws_emit_core(core_bit, rate, out_buf); }
     if (serial_ws_emit_core)      { serial_ws_emit_core(core_bit, rate, out_buf); }
+    if (lua_pipe_emit_core)       { lua_pipe_emit_core(core_bit, rate, topic, json); }
     return drops;
 }
 
@@ -432,6 +453,7 @@ int api_emit_pex_status(int mod_slot, int ev_id, pipe_rate_t rate, const char *t
     int drops = http_broadcast_pex_drops(mod_slot, ev_id, rate, now, out_buf);
     if (gatt_server_ws_emit_pex) { gatt_server_ws_emit_pex(mod_slot, ev_id, rate, out_buf); }
     if (serial_ws_emit_pex)      { serial_ws_emit_pex(mod_slot, ev_id, rate, out_buf); }
+    if (lua_pipe_emit_pex)       { lua_pipe_emit_pex(mod_slot, ev_id, rate, topic, json); }
     return drops;
 }
 
@@ -444,6 +466,51 @@ void api_emit(const char *topic, const char *json) {
     (void)api_emit_status(topic, json);
 }
 
+void api_dispatch_op(pipe_ref_t origin, const char *op, const char *params,
+                     api_reply_fn reply, void *ctx, long id) {
+    if (!op || !op[0]) {
+        api_reply_err(reply, ctx, id, "bad_request", "missing \"op\"");
+        return;
+    }
+    if (!params || !params[0]) { params = "{}"; }
+
+    pipe_ref_t prev_pipe = s_cur_pipe;
+    long prev_id = s_cur_rpc_id;
+    s_cur_pipe = origin;
+    s_cur_rpc_id = id;
+
+    const op_def_t *def = ops_lookup(op);
+    if (def) {
+        def->fn(params, reply, ctx, id);
+        s_cur_pipe = prev_pipe;
+        s_cur_rpc_id = prev_id;
+        return;
+    }
+#if CONFIG_PEX
+    /* Native modules register ops on the bus. This stays outside the Lua
+     * block: a no-Lua image still runs printer_hub and the other PEX apps,
+     * and their ops have to answer. */
+    if (pex_gw_dispatch(op, params, reply, ctx, id)) {
+        s_cur_pipe = prev_pipe;
+        s_cur_rpc_id = prev_id;
+        return;
+    }
+#endif
+#if CONFIG_LUA_ENABLE
+    /* A script may have registered this name. Built-ins are checked first, and
+     * ops.register refuses to shadow one, so a client can trust that sys.info
+     * always means what the firmware says it means. */
+    if (lbind_dispatch(op, params, reply, ctx, id)) {
+        s_cur_pipe = prev_pipe;
+        s_cur_rpc_id = prev_id;
+        return;
+    }
+#endif
+    s_cur_pipe = prev_pipe;
+    s_cur_rpc_id = prev_id;
+    api_reply_err(reply, ctx, id, "unknown_op", op);
+}
+
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {
     long id = 0;
     (void)api_json_int(text, "id", &id);
@@ -454,41 +521,7 @@ void api_handle_text(const char *text, api_reply_fn reply, void *ctx) {
         return;
     }
 
-    pipe_ref_t prev_pipe = s_cur_pipe;
-    long prev_id = s_cur_rpc_id;
-    s_cur_pipe = resolve_pipe_ref(reply, ctx);
-    s_cur_rpc_id = id;
-
-    const op_def_t *def = ops_lookup(op);
-    if (def) {
-        def->fn(params_of(text), reply, ctx, id);
-        s_cur_pipe = prev_pipe;
-        s_cur_rpc_id = prev_id;
-        return;
-    }
-#if CONFIG_PEX
-    /* Native modules register ops on the bus. This stays outside the Lua
-     * block: a no-Lua image still runs printer_hub and the other PEX apps,
-     * and their ops have to answer. */
-    if (pex_gw_dispatch(op, params_of(text), reply, ctx, id)) {
-        s_cur_pipe = prev_pipe;
-        s_cur_rpc_id = prev_id;
-        return;
-    }
-#endif
-#if CONFIG_LUA_ENABLE
-    /* A script may have registered this name. Built-ins are checked first, and
-     * ops.register refuses to shadow one, so a client can trust that sys.info
-     * always means what the firmware says it means. */
-    if (lbind_dispatch(op, params_of(text), reply, ctx, id)) {
-        s_cur_pipe = prev_pipe;
-        s_cur_rpc_id = prev_id;
-        return;
-    }
-#endif
-    s_cur_pipe = prev_pipe;
-    s_cur_rpc_id = prev_id;
-    api_reply_err(reply, ctx, id, "unknown_op", op);
+    api_dispatch_op(resolve_pipe_ref(reply, ctx), op, params_of(text), reply, ctx, id);
 }
 
 /* ---- sys.* : the one module that is always present ---------------------- */

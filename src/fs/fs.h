@@ -123,6 +123,7 @@ void fs_remove_pump(void);
 /* 1 finished, 0 still running, -1 failed (*err set), -2 aborted. */
 int fs_remove_result(int *removed, int *total, char *err, size_t errcap);
 void fs_job_poll(void);
+void fs_ops_poll(void);
 /* Create a folder and its parents. */
 int fs_mkdir(const char *path);
 int fs_rename(const char *from, const char *to);
