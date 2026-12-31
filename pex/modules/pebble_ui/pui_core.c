@@ -863,15 +863,23 @@ void pui_core_prepend_meter_hist_slot(pui_core_t *st, uint8_t slot,
     if (ms->mounted) refresh_meter_graph_vals(st, slot);
 }
 
-int pui_core_set_sessions_menu_slot(pui_core_t *st, uint8_t slot,
-                                    const pui_sess_row_t *rows, uint8_t count) {
+int pui_core_set_sessions_menu_page_slot(pui_core_t *st, uint8_t slot, uint8_t page,
+                                         const pui_sess_row_t *rows, uint8_t count) {
     if (!st || slot >= PUI_MAX_METERS) return -1;
     char schema[PUI_SCHEMA_MAX];
+    char title[28];
+    if (page == 0u) {
+        snprintf(title, sizeof title, "SD Captures");
+    } else {
+        snprintf(title, sizeof title, "SD Captures p%u", (unsigned)(page + 1u));
+    }
     size_t o = 0;
-    o = append_s(schema, sizeof schema, o, "{\"kind\":\"menu\",\"title\":\"SD Captures\",\"rows\":[");
+    o = append_s(schema, sizeof schema, o, "{\"kind\":\"menu\",\"title\":\"");
+    o = append_s(schema, sizeof schema, o, title);
+    o = append_s(schema, sizeof schema, o, "\",\"rows\":[");
     bool first = true;
     for (uint8_t i = 0; i < count && i < 10u; i++) {
-        char item[160];
+        char item[200];
         size_t io = 0;
         char head[32];
         snprintf(head, sizeof head, "{\"id\":%u,\"t\":", (unsigned)i);
@@ -888,20 +896,37 @@ int pui_core_set_sessions_menu_slot(pui_core_t *st, uint8_t slot,
             snprintf(bc, sizeof bc, ",\"bc\":%u", (unsigned)(rows[i].badge_col ? rows[i].badge_col : 207u));
             io = append_s(item, sizeof item, io, bc);
         }
-        char tail[40];
-        snprintf(tail, sizeof tail, ",\"icon\":%u,\"act\":%ld}",
-                 (unsigned)(rows[i].act_id == 30 ? 1u : 21u), (long)rows[i].act_id);
-        io = append_s(item, sizeof item, io, tail);
-        /* Keep cold-open frame strictly < 920 B (leave ~100 B for envelope) */
-        if (o + io + (first ? 0u : 1u) + 4u >= 820u) break;
+        if (rows[i].open_path[0]) {
+            io = append_s(item, sizeof item, io, ",\"icon\":21,\"open\":");
+            io = append_jstr(item, sizeof item, io, rows[i].open_path);
+            io = append_s(item, sizeof item, io, "}");
+        } else {
+            char tail[40];
+            snprintf(tail, sizeof tail, ",\"icon\":%u,\"act\":%ld}",
+                     (unsigned)(rows[i].act_id == 30 ? 1u : 21u), (long)rows[i].act_id);
+            io = append_s(item, sizeof item, io, tail);
+        }
+        /* Keep cold-open BLE frame strictly < PUI_CHAN_MAX_MSG (1024 B) including envelope */
+        if (o + io + (first ? 0u : 1u) + 4u >= 740u) break;
         if (!first) o = append_s(schema, sizeof schema, o, ",");
         first = false;
         o = append_s(schema, sizeof schema, o, item);
     }
     o = append_s(schema, sizeof schema, o, "]}");
     char spath[40];
-    fmt_meter_path(slot, "/sessions", spath, sizeof spath);
+    if (page == 0u) {
+        fmt_meter_path(slot, "/sessions", spath, sizeof spath);
+    } else {
+        char suf[24];
+        snprintf(suf, sizeof suf, "/sessions/p%u", (unsigned)page);
+        fmt_meter_path(slot, suf, spath, sizeof spath);
+    }
     return pui_core_set_screen(st, spath, schema, "{}");
+}
+
+int pui_core_set_sessions_menu_slot(pui_core_t *st, uint8_t slot,
+                                    const pui_sess_row_t *rows, uint8_t count) {
+    return pui_core_set_sessions_menu_page_slot(st, slot, 0u, rows, count);
 }
 
 void pui_core_set_meter_meta_slot(pui_core_t *st, uint8_t slot,
@@ -1052,7 +1077,10 @@ void pui_core_unmount_meter_slot(pui_core_t *st, uint8_t slot) {
     fmt_meter_path(slot, "", p, sizeof p);          (void)pui_core_remove_screen(st, p);
     fmt_meter_path(slot, "/opts", p, sizeof p);     (void)pui_core_remove_screen(st, p);
     fmt_meter_path(slot, "/info", p, sizeof p);     (void)pui_core_remove_screen(st, p);
-    fmt_meter_path(slot, "/sessions", p, sizeof p); (void)pui_core_remove_screen(st, p);
+    fmt_meter_path(slot, "/sessions", p, sizeof p);    (void)pui_core_remove_screen(st, p);
+    fmt_meter_path(slot, "/sessions/p1", p, sizeof p); (void)pui_core_remove_screen(st, p);
+    fmt_meter_path(slot, "/sessions/p2", p, sizeof p); (void)pui_core_remove_screen(st, p);
+    fmt_meter_path(slot, "/sessions/p3", p, sizeof p); (void)pui_core_remove_screen(st, p);
 
     memset(ms, 0, sizeof *ms);
     ms->gmask = 0x03u;
@@ -1783,7 +1811,8 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
 
         uint8_t mslot = 0u;
         const char *msub = NULL;
-        if (parse_meter_path(path, &mslot, &msub) && strcmp(msub, "/sessions") == 0) {
+        if (parse_meter_path(path, &mslot, &msub) &&
+            (strcmp(msub, "/sessions") == 0 || strncmp(msub, "/sessions/p", 11) == 0)) {
             if (st->sessions_req_slot) {
                 st->sessions_req_slot(st, mslot, st->sessions_ctx);
             } else if (mslot == 0u && st->sessions_req) {
@@ -1989,7 +2018,7 @@ int pui_core_dispatch(pui_core_t *st, const char *op, const char *params,
         const char *msub = NULL;
         if (parse_meter_path(path, &mslot, &msub)) {
             pui_meter_slot_t *ms = &st->meters[mslot];
-            if (act_id >= 30 && act_id <= 39) {
+            if (act_id >= 30 && act_id <= 69) {
                 if (st->session_sel_slot) {
                     int rc = st->session_sel_slot(st, mslot, act_id, reply, cap, st->sessions_ctx);
                     if (rc > 0) return rc;

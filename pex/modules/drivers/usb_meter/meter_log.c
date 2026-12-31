@@ -1568,6 +1568,16 @@ static void io_dispatch(meter_logger_t *lg, int rc) {
     io_cb(lg, rc);
 }
 
+static int is_attached_serial_dir(const meter_logger_t *lg, const char *dir_name) {
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        if (!lg->streams[i].in_use) { continue; }
+        char safe[32];
+        meter_log_sanitize_id(lg->streams[i].desc.serial, safe, sizeof(safe));
+        if (strcmp(safe, dir_name) == 0) { return 1; }
+    }
+    return 0;
+}
+
 static void list_root_cb(void *arg, const meter_fs_entry_t *e) {
     meter_logger_t *lg = (meter_logger_t *)arg;
     if (!e) {
@@ -1575,6 +1585,21 @@ static void list_root_cb(void *arg, const meter_fs_entry_t *e) {
         lg->scan_dir_idx = 0u;
         if (lg->scan_n_dirs == 0u) {
             lg->scan_active = 0u;
+        } else {
+            /* Scan currently attached meters' directories first so their sessions
+             * are never crowded out by old detached meters. */
+            uint32_t front = 0u;
+            for (uint32_t i = 0u; i < lg->scan_n_dirs; i++) {
+                if (is_attached_serial_dir(lg, lg->scan_dirs[i])) {
+                    if (i != front) {
+                        char tmp[32];
+                        memcpy(tmp, lg->scan_dirs[front], sizeof(tmp));
+                        memcpy(lg->scan_dirs[front], lg->scan_dirs[i], sizeof(tmp));
+                        memcpy(lg->scan_dirs[i], tmp, sizeof(tmp));
+                    }
+                    front++;
+                }
+            }
         }
         return;
     }

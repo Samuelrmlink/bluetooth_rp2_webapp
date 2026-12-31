@@ -73,7 +73,8 @@ typedef struct {
     char    sub[28];
     char    badge[10];
     uint8_t badge_col;
-    int32_t act_id;   /* 30 = Live Capture, 31..39 = archived SD capture */
+    int32_t act_id;       /* 30 = Live Capture, 31..69 = archived SD capture */
+    char    open_path[40];/* optional: navigate to subpath (e.g. More... page) instead of act */
 } pui_sess_row_t;
 
 typedef struct {
@@ -261,6 +262,8 @@ void pui_core_feed_meter_slot(pui_core_t *st, uint8_t slot,
                               uint32_t cc1_mv, uint32_t cc2_mv, uint32_t pwr_mw);
 int  pui_core_set_sessions_menu_slot(pui_core_t *st, uint8_t slot,
                                      const pui_sess_row_t *rows, uint8_t count);
+int  pui_core_set_sessions_menu_page_slot(pui_core_t *st, uint8_t slot, uint8_t page,
+                                          const pui_sess_row_t *rows, uint8_t count);
 void pui_core_set_archive_mode_slot(pui_core_t *st, uint8_t slot, bool archive,
                                     const char *label, uint32_t total_hist_s);
 void pui_core_refresh_graph_slot(pui_core_t *st, uint8_t slot, bool emit_patch);

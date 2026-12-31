@@ -57,7 +57,9 @@ PEX_WEAK_IMPORT(pex_fs_seek);
 PEX_WEAK_IMPORT(pex_fs_size);
 PEX_WEAK_IMPORT(pex_fs_close);
 
-#define PUI_MAX_SESS_ROWS  9u
+#define PUI_MAX_SESS_ROWS  24u
+#define PUI_SESS_PAGE_CAP  6u   /* <= 6 archived rows/page (+ Live + More <= 8 rows < 740 B schema) */
+#define PUI_SESS_MAX_PAGES 4u
 
 typedef struct {
     bool               attached;
@@ -97,7 +99,7 @@ typedef struct {
     pui_meter_sess_t   prev_arch[PUI_MAX_SESS_ROWS];
     uint32_t           prev_dur_s[PUI_MAX_SESS_ROWS];
     uint8_t            prev_probed[PUI_MAX_SESS_ROWS];
-    pui_sess_row_t     menu_rows[PUI_MAX_SESS_ROWS + 1u];
+    pui_sess_row_t     menu_rows[10u];
     pui_meter_status_t poll_st[PUI_MAX_METERS];
     char               log_dir[48];
 
@@ -453,8 +455,16 @@ static void sd_finish(bool ok) {
                     s_mws->sess_dur_s[slot][probe_idx] = probe_dur_s;
                     s_mws->sess_probed[slot][probe_idx] = 1u;
                     populate_sessions_menu_slot(s_core, slot, false);
+                    uint8_t p_page = (uint8_t)(probe_idx / PUI_SESS_PAGE_CAP);
+                    uint8_t p_row  = (p_page == 0u) ? (uint8_t)(1u + probe_idx)
+                                                    : (uint8_t)(probe_idx % PUI_SESS_PAGE_CAP);
                     char spath[40];
-                    snprintf(spath, sizeof spath, "/meter/m_%u/sessions", (unsigned)slot);
+                    if (p_page == 0u) {
+                        snprintf(spath, sizeof spath, "/meter/m_%u/sessions", (unsigned)slot);
+                    } else {
+                        snprintf(spath, sizeof spath, "/meter/m_%u/sessions/p%u",
+                                 (unsigned)slot, (unsigned)p_page);
+                    }
                     if (strcmp(s_core->active_path, spath) == 0) {
                         const pui_meter_sess_t *se = &sw->arch_sessions[probe_idx];
                         char sub[28], patch[128];
@@ -463,7 +473,7 @@ static void sd_finish(bool ok) {
                                       strcmp(sw->active_sess.session_id, se->session_id) == 0;
                         snprintf(patch, sizeof patch,
                                  "{\"p\":\"%s\",\"r\":[[%u,\"%s\",\"%s\",%u]]}",
-                                 spath, (unsigned)(1u + probe_idx), sub,
+                                 spath, (unsigned)p_row, sub,
                                  is_sel ? "ON" : "SD", (unsigned)(is_sel ? 204u : 207u));
                         s_core->patches_sent++;
                         on_core_emit("pui.patch", patch, NULL);
@@ -858,6 +868,40 @@ static bool json_has_scanning_true(const char *s) {
     return false;
 }
 
+static uint64_t parse_s_unix_ts(const char *sid) {
+    if (!sid || sid[0] != 's') return 0ull;
+    uint64_t v = 0ull;
+    const char *p = sid + 1;
+    if (*p < '0' || *p > '9') return 0ull;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10ull + (uint64_t)(*p - '0');
+        p++;
+    }
+    return v;
+}
+
+/* Rank sessions so substantial no-NTP boot captures (e.g. b5068_1, b2065_1)
+ * are never buried behind older s<unix> captures, and s<unix> captures sort
+ * numerically newest-first. Returns true if `a` should appear BEFORE `b`. */
+static bool sess_comes_before(const pui_meter_sess_t *a, const pui_meter_sess_t *b) {
+    if (a->t_end_us != b->t_end_us) return a->t_end_us > b->t_end_us;
+    uint64_t ua = parse_s_unix_ts(a->session_id);
+    uint64_t ub = parse_s_unix_ts(b->session_id);
+    /* Priority buckets:
+     *   2 = substantial boot capture (no NTP clock at start, >= 256 KiB)
+     *   1 = wall-clock timestamped capture (s<unix_ts>_<seq>)
+     *   0 = short boot capture (< 256 KiB) */
+    uint8_t ga = (ua > 0ull) ? 1u : (a->mlog_bytes >= 262144u ? 2u : 0u);
+    uint8_t gb = (ub > 0ull) ? 1u : (b->mlog_bytes >= 262144u ? 2u : 0u);
+    if (ga != gb) return ga > gb;
+    if (ga == 1u) {
+        if (ua != ub) return ua > ub;
+    } else {
+        if (a->mlog_bytes != b->mlog_bytes) return a->mlog_bytes > b->mlog_bytes;
+    }
+    return strcmp(a->session_id, b->session_id) > 0;
+}
+
 static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch_rpc) {
     if (!st || !s_mws || slot >= PUI_MAX_METERS) return;
     pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
@@ -899,14 +943,11 @@ static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch
                     if (sw->live_sid[0] && strcmp(se->session_id, sw->live_sid) == 0) continue;
                     s_mws->sort_tmp[nt++] = *se;
                 }
-                /* Insertion sort newest-first by t_end_us, tie-break by session_id desc */
+                /* Insertion sort newest/most-relevant first */
                 for (uint8_t i = 1u; i < nt; i++) {
                     pui_meter_sess_t key = s_mws->sort_tmp[i];
                     int j = (int)i - 1;
-                    while (j >= 0 &&
-                           (s_mws->sort_tmp[j].t_end_us < key.t_end_us ||
-                            (s_mws->sort_tmp[j].t_end_us == key.t_end_us &&
-                             strcmp(s_mws->sort_tmp[j].session_id, key.session_id) < 0))) {
+                    while (j >= 0 && sess_comes_before(&key, &s_mws->sort_tmp[j])) {
                         s_mws->sort_tmp[j + 1] = s_mws->sort_tmp[j];
                         j--;
                     }
@@ -937,47 +978,79 @@ static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch
         }
     }
 
-    pui_sess_row_t *rows = s_mws->menu_rows;
-    memset(rows, 0, sizeof s_mws->menu_rows);
-    uint8_t nr = 0u;
+    uint8_t total_pages = (sw->n_arch_sessions == 0u)
+                        ? 1u
+                        : (uint8_t)((sw->n_arch_sessions + PUI_SESS_PAGE_CAP - 1u) / PUI_SESS_PAGE_CAP);
+    if (total_pages > PUI_SESS_MAX_PAGES) total_pages = PUI_SESS_MAX_PAGES;
 
-    /* Row 0 (act 30): Live Capture */
-    snprintf(rows[nr].title, sizeof rows[nr].title, "Live Capture");
-    if (sw->attached) {
-        char dstr[20];
-        uint32_t lspan = (sw->live_st.log_t_end_us > sw->live_st.log_t_start_us)
-                       ? (uint32_t)((sw->live_st.log_t_end_us - sw->live_st.log_t_start_us) / 1000000ull)
-                       : (uint32_t)st->meters[slot].hist_n;
-        pui_core_fmt_elapsed_dhms(lspan, dstr, sizeof dstr);
-        snprintf(rows[nr].sub, sizeof rows[nr].sub, "%s %s", dstr,
-                 sw->live_st.model[0] ? sw->live_st.model : "USB");
-    } else {
-        snprintf(rows[nr].sub, sizeof rows[nr].sub, "Detached");
-    }
-    snprintf(rows[nr].badge, sizeof rows[nr].badge, "%s",
-             sw->viewing_archive ? "LIVE" : "ON");
-    rows[nr].badge_col = 204u;
-    rows[nr].act_id = 30;
-    nr++;
-
-    /* Rows 1..9 (act 31..39): Archived SD captures newest-first for this meter */
-    for (uint8_t i = 0; i < sw->n_arch_sessions && nr <= PUI_MAX_SESS_ROWS; i++) {
-        const pui_meter_sess_t *se = &sw->arch_sessions[i];
-        fmt_short_sid(se->session_id, rows[nr].title, sizeof rows[nr].title);
-        uint32_t dur_s = sess_span_s(se);
-        if (dur_s == 0u && s_mws->sess_probed[slot][i] == 1u) {
-            dur_s = s_mws->sess_dur_s[slot][i];
+    for (uint8_t pg = 0u; pg < PUI_SESS_MAX_PAGES; pg++) {
+        if (pg >= total_pages) {
+            if (pg > 0u) {
+                char rm_path[40];
+                snprintf(rm_path, sizeof rm_path, "/meter/m_%u/sessions/p%u",
+                         (unsigned)slot, (unsigned)pg);
+                (void)pui_core_remove_screen(st, rm_path);
+            }
+            continue;
         }
-        fmt_sess_sub(se, dur_s, rows[nr].sub, sizeof rows[nr].sub);
-        bool is_sel = sw->viewing_archive &&
-                      strcmp(sw->active_sess.session_id, se->session_id) == 0;
-        snprintf(rows[nr].badge, sizeof rows[nr].badge, "%s", is_sel ? "ON" : "SD");
-        rows[nr].badge_col = is_sel ? 204u : 207u;
-        rows[nr].act_id = 31 + (int32_t)i;
-        nr++;
-    }
+        pui_sess_row_t *rows = s_mws->menu_rows;
+        memset(rows, 0, sizeof s_mws->menu_rows);
+        uint8_t nr = 0u;
 
-    (void)pui_core_set_sessions_menu_slot(st, slot, rows, nr);
+        if (pg == 0u) {
+            /* Row 0 (act 30): Live Capture */
+            snprintf(rows[nr].title, sizeof rows[nr].title, "Live Capture");
+            if (sw->attached) {
+                char dstr[20];
+                uint32_t lspan = (sw->live_st.log_t_end_us > sw->live_st.log_t_start_us)
+                               ? (uint32_t)((sw->live_st.log_t_end_us - sw->live_st.log_t_start_us) / 1000000ull)
+                               : (uint32_t)st->meters[slot].hist_n;
+                pui_core_fmt_elapsed_dhms(lspan, dstr, sizeof dstr);
+                snprintf(rows[nr].sub, sizeof rows[nr].sub, "%s %s", dstr,
+                         sw->live_st.model[0] ? sw->live_st.model : "USB");
+            } else {
+                snprintf(rows[nr].sub, sizeof rows[nr].sub, "Detached");
+            }
+            snprintf(rows[nr].badge, sizeof rows[nr].badge, "%s",
+                     sw->viewing_archive ? "LIVE" : "ON");
+            rows[nr].badge_col = 204u;
+            rows[nr].act_id = 30;
+            nr++;
+        }
+
+        uint8_t start_i = (uint8_t)(pg * PUI_SESS_PAGE_CAP);
+        uint8_t end_i   = (uint8_t)(start_i + PUI_SESS_PAGE_CAP);
+        if (end_i > sw->n_arch_sessions) end_i = sw->n_arch_sessions;
+
+        for (uint8_t i = start_i; i < end_i && nr < 9u; i++) {
+            const pui_meter_sess_t *se = &sw->arch_sessions[i];
+            fmt_short_sid(se->session_id, rows[nr].title, sizeof rows[nr].title);
+            uint32_t dur_s = sess_span_s(se);
+            if (dur_s == 0u && s_mws->sess_probed[slot][i] == 1u) {
+                dur_s = s_mws->sess_dur_s[slot][i];
+            }
+            fmt_sess_sub(se, dur_s, rows[nr].sub, sizeof rows[nr].sub);
+            bool is_sel = sw->viewing_archive &&
+                          strcmp(sw->active_sess.session_id, se->session_id) == 0;
+            snprintf(rows[nr].badge, sizeof rows[nr].badge, "%s", is_sel ? "ON" : "SD");
+            rows[nr].badge_col = is_sel ? 204u : 207u;
+            rows[nr].act_id = 31 + (int32_t)i;
+            nr++;
+        }
+
+        if (pg + 1u < total_pages && end_i < sw->n_arch_sessions && nr < 10u) {
+            uint8_t rem = (uint8_t)(sw->n_arch_sessions - end_i);
+            snprintf(rows[nr].title, sizeof rows[nr].title, "More Captures...");
+            snprintf(rows[nr].sub, sizeof rows[nr].sub, "%u more on SD", (unsigned)rem);
+            snprintf(rows[nr].badge, sizeof rows[nr].badge, "p%u", (unsigned)(pg + 2u));
+            rows[nr].badge_col = 207u;
+            snprintf(rows[nr].open_path, sizeof rows[nr].open_path,
+                     "/meter/m_%u/sessions/p%u", (unsigned)slot, (unsigned)(pg + 1u));
+            nr++;
+        }
+
+        (void)pui_core_set_sessions_menu_page_slot(st, slot, pg, rows, nr);
+    }
 
     if (fetch_rpc) {
         sd_kick_probe_next();
@@ -1026,7 +1099,7 @@ static int on_core_session_sel_slot(pui_core_t *st, uint8_t slot, int32_t act_id
         return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"Live Capture\",\"vibe\":\"short\"}");
     }
 
-    if (act_id >= 31 && act_id <= 39) {
+    if (act_id >= 31 && act_id < 31 + (int32_t)PUI_MAX_SESS_ROWS) {
         uint8_t idx = (uint8_t)(act_id - 31);
         if (idx >= sw->n_arch_sessions) {
             return snprintf(reply, cap, "{\"ok\":true,\"toast\":\"Not found\"}");

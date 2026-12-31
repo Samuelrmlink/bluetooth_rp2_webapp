@@ -59,7 +59,7 @@
 #define METER_LOG_PD_BUF_CAP  512u        /* 512 B (1 SD sector) PD staging buffer */
 #define METER_LOG_RAM_CAP     32u         /* per-meter in-RAM sample ring (SD holds full history) */
 #define METER_LOG_PD_RAM_CAP  16u         /* per-meter in-RAM PD ring */
-#define METER_LOG_MAX_SESSIONS 16u        /* cached SD session directory cap */
+#define METER_LOG_MAX_SESSIONS 32u        /* cached SD session directory cap */
 #endif
 #define METER_LOG_PSRAM_SD_CAP    (256u * 1024u) /* 256 KiB PSRAM circular SD staging buffer */
 #define METER_LOG_PSRAM_SD_TX_CAP (32u * 1024u)  /* 32 KiB (1 FAT32 cluster) inflight SD write chunk */

@@ -121,10 +121,11 @@ export class UsbMeterGraphWindow {
     this.chart.holesProvider = () => this.store.getSource()?.ringHoles || null;
 
     this._wireControls();
+    this._mountMenuBar();
     this._kbd = attachGraphKeyboard(this.chart, {
       scopeEl: this.el,
       plotEl: this._plotArea,
-      anchorEl: this._settingsBtn,
+      anchorEl: this.menuBar?.el || this._settingsBtn,
       popoverHost: this.app?.popover || null,
       paneId: `${WIN_IDS.GRAPH}-chpicker`,
       canFollowLive: () => this.store.getSource()?.kind === 'meter',
@@ -132,16 +133,19 @@ export class UsbMeterGraphWindow {
         if (this._pwrCb) this._pwrCb.checked = !!this.chart.includeComputedPower;
         this._rebuildSettingsControls();
         this._rebuildLimitsControls();
+        this.menuBar?.sync();
         if (visible) this._triggerViewportLoad({ immediate: false });
       },
       onLimitsReset: () => {
         this._rebuildLimitsControls();
         this._syncLimitsHighlight();
         this._syncLockCheckboxes();
+        this.menuBar?.sync();
       },
       onViewAction: () => {
         this._paintLiveBtn(this.chart.live);
         this._syncWindowUi(this.chart.windowSeconds);
+        this.menuBar?.sync();
         this._triggerViewportLoad({ immediate: false });
       },
       onActiveChange: () => {
@@ -189,7 +193,175 @@ export class UsbMeterGraphWindow {
   }
 
   openChannelPicker(anchor = null) {
-    return this._kbd?.openChannelPicker(anchor || this._settingsBtn || this._plotArea) || null;
+    return this._kbd?.openChannelPicker(anchor || this._menuAnchor() || this._plotArea) || null;
+  }
+
+  _menuAnchor() {
+    if (this.menuBar?.el?.isConnected) return this.menuBar.el;
+    return this._settingsBtn?.isConnected ? this._settingsBtn : this.el;
+  }
+
+  _mountMenuBar() {
+    if (typeof this.app?.ui?.createMenuBar !== 'function') {
+      this.menuBar = null;
+      return;
+    }
+    const bar = this.el.querySelector('.um-bar');
+    if (!bar) {
+      this.menuBar = null;
+      return;
+    }
+    const recWrap = document.createElement('span');
+    recWrap.className = 'um-g-rec-wrap';
+    recWrap.style.display = 'inline-flex';
+    recWrap.style.alignItems = 'center';
+    recWrap.style.gap = '3px';
+    recWrap.append(this._recBtn, this._recStopBtn);
+
+    const menus = [
+      {
+        id: 'graph',
+        label: 'Graph',
+        title: 'Channels, Y-axis limits, zoom, pan, and live follow',
+        items: [
+          { act: 'graph:channels', label: 'Channels & Axes…', keys: 'y' },
+          { act: 'graph:settings', label: 'Settings & Tiers…', keys: 'Alt+,' },
+          { act: 'graph:limits', label: 'Y-Axis Limits…' },
+          { act: 'graph:reset-y', label: 'Reset Y Limits', keys: '0' },
+          '-',
+          { act: 'graph:live', label: 'Follow Live', check: true, keys: 'f' },
+          { act: 'graph:zoom-in', label: 'Zoom In', keys: '+' },
+          { act: 'graph:zoom-out', label: 'Zoom Out', keys: '-' },
+          { act: 'graph:pan-left', label: 'Pan Earlier', keys: '[' },
+          { act: 'graph:pan-right', label: 'Pan Later', keys: ']' },
+        ],
+      },
+      {
+        id: 'capture',
+        label: 'Capture',
+        title: 'SD card recording, energy counter, and log export',
+        items: [
+          { act: 'capture:rec', label: 'Start / Pause Recording' },
+          { act: 'capture:stop', label: 'Stop & Save Session' },
+          '-',
+          { act: 'capture:reset-wh', label: 'Reset Energy (Wh)', danger: true },
+          { act: 'capture:log', label: 'Log & Export…' },
+        ],
+      },
+      {
+        id: 'view',
+        label: 'View',
+        title: 'Overlays, resolution tiers, and toolbar layout',
+        items: [
+          { act: 'view:pd', label: 'Show PD Markers', check: true, keepOpen: true },
+          { act: 'view:pwr', label: 'Computed Power (W)', check: true, keepOpen: true },
+          { act: 'view:hires', label: 'Stream High-Res on Zoom', check: true, keepOpen: true },
+          '-',
+          { act: 'custombar', label: 'Customize toolbar…' },
+        ],
+      },
+    ];
+
+    this.menuBar = this.app.ui.createMenuBar({
+      id: WIN_IDS.GRAPH,
+      prefKey: 'usbMeterGraphBar',
+      menus,
+      slots: {
+        src: this._srcSel,
+        rate: this._rateSel,
+        live: this._liveBtn,
+        rec: recWrap,
+        win: this._winLbl,
+        status: this._statusEl,
+      },
+      slotMeta: [
+        { id: 'src', label: 'Meter / capture selector', face: 'KM003C ▾' },
+        { id: 'rate', label: 'Sample rate', face: '10 SPS ▾' },
+        { id: 'live', label: 'Live follow toggle', face: 'Live' },
+        { id: 'rec', label: 'SD record / stop buttons', face: '● Rec ■' },
+        { id: 'win', label: 'Time window span', face: '10s' },
+        { id: 'status', label: 'Status text', face: 'Ready' },
+      ],
+      defaultLayout: {
+        left: ['m:graph', 'm:capture', 'm:view', 'src', 'rate'],
+        center: [],
+        right: ['live', 'rec', 'win', 'status'],
+      },
+      fixed: ['m:view'],
+      customizable: true,
+      getStates: () => this._menuStates(),
+      onAction: (act) => this._onMenuAction(act),
+    });
+    bar.replaceWith(this.menuBar.el);
+    this.menuBar.sync();
+  }
+
+  _menuStates() {
+    const cur = this.store.getSource();
+    const isMeter = cur?.kind === 'meter' && !cur.desc?.isBootloader;
+    const rs = cur?.desc?.recState || 'stopped';
+    const recLabel = rs === 'recording' ? 'Pause SD Recording'
+      : rs === 'paused' ? 'Resume SD Recording'
+      : 'Start SD Recording';
+    return new Map([
+      ['graph:limits', { checked: !!this.chart?.hasCustomLimits?.() }],
+      ['graph:reset-y', { disabled: !this.chart?.hasCustomLimits?.() }],
+      ['graph:live', { checked: !!this.chart?.live, disabled: !isMeter }],
+      ['capture:rec', { disabled: !isMeter, label: recLabel }],
+      ['capture:stop', { disabled: !isMeter || (rs !== 'recording' && rs !== 'paused') }],
+      ['capture:reset-wh', { disabled: !isMeter }],
+      ['view:pd', { checked: !!this._pdCb?.checked }],
+      ['view:pwr', { checked: !!this._pwrCb?.checked }],
+      ['view:hires', { checked: !!this._hiResCb?.checked }],
+    ]);
+  }
+
+  _onMenuAction(act) {
+    if (act === 'custombar') { this.menuBar?.openCustomize?.(); return; }
+    if (act === 'graph:channels') { this.openChannelPicker(this._menuAnchor()); return; }
+    if (act === 'graph:settings') { this.openSettings(); return; }
+    if (act === 'graph:limits') { this.openLimits(); return; }
+    if (act === 'graph:reset-y') {
+      this.chart.clearAllAxisLimits?.();
+      this._rebuildLimitsControls();
+      this._syncLimitsHighlight();
+      this._syncLockCheckboxes();
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'graph:live') {
+      const src = this.store.getSource();
+      if (src && src.kind !== 'meter') return;
+      this.chart.setLive(!this.chart.live);
+      this._paintLiveBtn(this.chart.live);
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'graph:zoom-in') { this._kbd?.zoom?.(0.5); return; }
+    if (act === 'graph:zoom-out') { this._kbd?.zoom?.(2.0); return; }
+    if (act === 'graph:pan-left') { this._kbd?.pan?.(-0.25); return; }
+    if (act === 'graph:pan-right') { this._kbd?.pan?.(0.25); return; }
+    if (act === 'capture:rec') { this._recBtn?.click(); return; }
+    if (act === 'capture:stop') { this._recStopBtn?.click(); return; }
+    if (act === 'capture:reset-wh') { this._resetWhBtn?.click(); return; }
+    if (act === 'capture:log') { this._logBtn?.click(); return; }
+    if (act === 'view:pd' && this._pdCb) {
+      this._pdCb.checked = !this._pdCb.checked;
+      this._pdCb.dispatchEvent(new Event('change'));
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'view:pwr' && this._pwrCb) {
+      this._pwrCb.checked = !this._pwrCb.checked;
+      this._pwrCb.dispatchEvent(new Event('change'));
+      this.menuBar?.sync();
+      return;
+    }
+    if (act === 'view:hires' && this._hiResCb) {
+      this._hiResCb.checked = !this._hiResCb.checked;
+      this._hiResCb.dispatchEvent(new Event('change'));
+      this.menuBar?.sync();
+    }
   }
 
   _wireControls() {
@@ -281,13 +453,13 @@ export class UsbMeterGraphWindow {
   openSettings() {
     if (!this.app.popover) return;
     this._rebuildSettingsControls();
-    this.app.popover.open(this._settingsBtn, this._settingsEl, WIN_IDS.GRAPH);
+    this.app.popover.open(this._menuAnchor(), this._settingsEl, WIN_IDS.GRAPH);
   }
 
   openLimits() {
     if (!this.app.popover) return;
     this._rebuildLimitsControls();
-    this.app.popover.open(this._limitsBtn, this._limitsEl, `${WIN_IDS.GRAPH}-limits`);
+    this.app.popover.open(this._menuAnchor(), this._limitsEl, `${WIN_IDS.GRAPH}-limits`);
   }
 
   _syncLimitsHighlight() {
@@ -624,6 +796,7 @@ export class UsbMeterGraphWindow {
     this._paintRateSel(cur);
     this._paintRecBtns(cur);
     this._syncLease();
+    this.menuBar?.sync();
     this.chart.dirty = true;
   }
 
@@ -873,6 +1046,7 @@ export class UsbMeterGraphWindow {
       }
     }
     this.store.releaseLease('graph');
+    this.menuBar?.destroy?.();
     this._kbd?.dispose?.();
     this._disposeHints?.();
     this._unsub?.();

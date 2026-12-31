@@ -13,7 +13,7 @@
  */
 
 #define PUI_METER_MAX_CH     8u
-#define PUI_METER_MAX_SESS   12u
+#define PUI_METER_MAX_SESS   32u
 
 /* Rollup tier bitmask (matches usb_meter/meter_log.h) */
 #define PUI_TIER_BIT_RAW     (1u << 0)
