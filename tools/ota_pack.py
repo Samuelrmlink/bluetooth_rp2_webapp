@@ -3628,7 +3628,11 @@ def cmd_pack(args: argparse.Namespace) -> int:
         pex_base_dir=pathlib.Path(args.pex_base) if args.pex_base else None,
         pex_uninstalls=args.pex_uninstall or [],
         coproc_path=pathlib.Path(args.coproc) if args.coproc else None,
-        coproc_zlib=args.coproc_zlib,
+        coproc_zlib=(
+            args.coproc_zlib
+            if args.coproc_zlib is not None
+            else (args.coproc_target == "esp32c6" and bool(args.coproc) and not str(args.coproc).endswith((".z", ".zlib")))
+        ),
         coproc_phase=args.coproc_phase,
         coproc_target=args.coproc_target,
         fw_path=pathlib.Path(args.fw) if args.fw else None,
@@ -4024,7 +4028,8 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--pex-autostart", action="store_true")
     pp.add_argument("--pex-uninstall", action="append", help="Obsolete PEX module name to uninstall (repeatable)")
     pp.add_argument("--coproc", help="Co-processor / RF module firmware binary")
-    pp.add_argument("--coproc-zlib", action="store_true", help="Compress co-processor binary with zlib")
+    pp.add_argument("--coproc-zlib", action=argparse.BooleanOptionalAction, default=None,
+                    help="Compress co-processor binary with zlib (default: auto-on for esp32c6, off for cyw43439)")
     pp.add_argument("--coproc-phase", choices=("pre_confirm", "post_confirm"), default="pre_confirm",
                     help="Execution phase for coproc_flash (default: pre_confirm)")
     pp.add_argument("--coproc-target", choices=("esp32c6", "cyw43439"), default="esp32c6",

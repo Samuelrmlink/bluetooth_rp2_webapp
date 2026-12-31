@@ -575,7 +575,9 @@ typedef struct {
 
     /* Fault injection knobs */
     int            corrupt_flash_once;
-    uint32_t       reject_baud;         /* e.g. 921600 to test baud fallback */
+    uint32_t       reject_baud;         /* reject exact baud or >= reject_baud_min */
+    uint32_t       reject_baud_min;
+    uint32_t       reject_block_over;   /* reject FLASH_BEGIN/DATA with block_size > this */
     int            defl_cmd_count;
     uint8_t        defl_expand_buf[MOCK_FLASH_SIZE];
     uint32_t       defl_expand_len;
@@ -597,10 +599,11 @@ typedef struct {
 
     /* ROM SLIP decoder (Host -> ROM) */
     esp_slip_dec_t dec;
-    uint8_t        pkt_buf[4200];
+    uint8_t        pkt_buf[4224];
 
     /* Stats */
     uint32_t       last_flash_baud;
+    uint32_t       last_flash_block_size;
     int            md5_checks;
 } mock_rom_t;
 
@@ -689,7 +692,8 @@ static void rom_handle_packet(const uint8_t *pkt, size_t len) {
         uint32_t new_baud = rd32(pay);
         rom_send_resp(op, 0u, NULL, 0u, 0u, 0u);
         /* Simulate framing failure at rejected baud by switching ROM to wrong rate */
-        if (g_rom.reject_baud && new_baud == g_rom.reject_baud) {
+        if ((g_rom.reject_baud && new_baud == g_rom.reject_baud) ||
+            (g_rom.reject_baud_min && new_baud >= g_rom.reject_baud_min)) {
             g_rom.rom_baud = new_baud + 12345u;
         } else {
             g_rom.rom_baud = new_baud;
@@ -707,7 +711,8 @@ static void rom_handle_packet(const uint8_t *pkt, size_t len) {
         uint32_t block_size = rd32(pay + 8);
         uint32_t offset     = rd32(pay + 12);
         uint32_t encrypted  = rd32(pay + 16);
-        if (encrypted != 0u || offset + erase_sz > MOCK_FLASH_SIZE) {
+        if (encrypted != 0u || offset + erase_sz > MOCK_FLASH_SIZE ||
+            (g_rom.reject_block_over && block_size > g_rom.reject_block_over)) {
             rom_send_resp(op, 0u, NULL, 0u, 1u, 0x05u);
             break;
         }
@@ -719,6 +724,7 @@ static void rom_handle_packet(const uint8_t *pkt, size_t len) {
         g_rom.fl_defl_mode  = (op == ESP_CMD_FLASH_DEFL_BEGIN);
         if (g_rom.fl_defl_mode) { g_rom.defl_cmd_count++; }
         g_rom.last_flash_baud = g_rom.rom_baud;
+        g_rom.last_flash_block_size = block_size;
         rom_send_resp(op, 0u, NULL, 0u, 0u, 0u);
         break;
     }
@@ -1006,6 +1012,8 @@ static void test_unit_slip_md5_pio(void) {
     }
 
     /* 1d. PIO clkdiv accuracy & PIO UART PHY open/DMA-RX/set_baud/close */
+    uint32_t d2m = pio_uart_calc_clkdiv(150000000u, 2000000u);
+    check(d2m == 2400u, "RP2350 2000000 baud clkdiv == 2400 (0.000% exact error)");
     uint32_t d921 = pio_uart_calc_clkdiv(150000000u, 921600u);
     check(d921 == 5208u, "RP2350 921600 baud clkdiv == 5208 (0.006% error)");
     uint32_t d115 = pio_uart_calc_clkdiv(150000000u, 115200u);
@@ -1067,7 +1075,8 @@ static void test_happy_path_autonomous_update(void) {
     pump_ms(9000u);
 
     check(memcmp(g_rom.flash, fw_v2, sizeof(fw_v2)) == 0, "ESP32-C6 flash matches update.bin byte-for-byte");
-    check(g_rom.last_flash_baud == 921600u, "flashed at 921600 baud");
+    check(g_rom.last_flash_baud == 2000000u, "flashed at 2000000 baud default");
+    check(g_rom.last_flash_block_size == 4096u, "flashed with 4096 B block size default");
     check(g_rom.md5_checks == 1, "SPI_FLASH_MD5 verified once");
     check(g_rom.normal_resets == 1, "normal reset pulse executed");
     check(!g_rom.is_open, "PIO UART released after flash");
@@ -1240,22 +1249,22 @@ static void test_md5_mismatch_baud_fallback_defl_rpcs(void) {
     mock_fs_put("sd:/fw/c6/active.bin", fw_good, sizeof(fw_good));
     mock_fs_put("sd:/fw/c6/update.bin", fw_corrupt, sizeof(fw_corrupt));
 
-    g_rom.corrupt_flash_once = 1; /* Corrupt first flash so MD5 mismatches */
-    g_rom.reject_baud = 921600u;  /* Reject 921600 so flasher falls back to 460800 */
+    g_rom.corrupt_flash_once = 1;    /* Corrupt first flash so MD5 mismatches */
+    g_rom.reject_baud_min = 921600u; /* Reject 2000000 & 921600 -> fall back 2M->921600->460800 */
 
     esp_flasher_set_uart_override(&g_mock_uart_ops, NULL);
     pex_main(NULL, PEX_INIT, NULL);
     pex_main(NULL, PEX_APP_RUN, "{\"boot_delay_ms\":20,\"health_timeout_ms\":2000,\"auto_stop\":false}");
 
-    pump_ms(8000u);
+    pump_ms(10000u);
 
-    check(g_rom.last_flash_baud == 460800u, "fell back cleanly from 921600 to 460800 baud");
+    check(g_rom.last_flash_baud == 460800u, "fell back cleanly 2000000 -> 921600 -> 460800 baud");
     check(memcmp(g_rom.flash, fw_good, sizeof(fw_good)) == 0,
           "MD5 mismatch triggered automatic rollback to prev.bin");
     check(has_event("esp_flasher.event", "\"rolled_back\""), "emitted rolled_back on MD5 mismatch");
 
-    /* 5b. Unmanaged compressed .z flash via esp_flasher.flash RPC */
-    uint8_t fake_z[1500], expanded[3000];
+    /* 5b. Unmanaged compressed .z flash via esp_flasher.flash RPC (multi-block 4 KB + block fallback) */
+    uint8_t fake_z[5000], expanded[6000];
     fill_pattern(fake_z, sizeof(fake_z), 0x55u);
     fill_pattern(expanded, sizeof(expanded), 0x66u);
     char exp_md5[33];
@@ -1264,21 +1273,26 @@ static void test_md5_mismatch_baud_fallback_defl_rpcs(void) {
     memcpy(g_rom.defl_expand_buf, expanded, sizeof(expanded));
     g_rom.defl_expand_len = sizeof(expanded);
     g_rom.reject_baud = 0u;
+    g_rom.reject_baud_min = 0u;
+    g_rom.reject_block_over = 1024u; /* Force 4096 -> 1024 automatic block-size fallback at 2M baud */
     g_rom.defl_cmd_count = 0;
 
     char req[256], reply[384];
     snprintf(req, sizeof(req),
-             "{\"path\":\"sd:/ext_esp.bin.z\",\"offset\":4096,\"baud\":921600,"
+             "{\"path\":\"sd:/ext_esp.bin.z\",\"offset\":4096,\"baud\":2000000,"
              "\"tx\":12,\"rx\":13,\"rst\":14,\"boot\":15,\"managed\":false,"
              "\"uncompressed_size\":%u,\"expect_md5\":\"%s\"}",
              (unsigned)sizeof(expanded), exp_md5);
     int rlen = call_registered_op("esp_flasher.flash", req, reply, sizeof(reply));
     check(rlen > 0 && strstr(reply, "\"started\":true") != NULL, "esp_flasher.flash .z accepted");
-    pump_ms(3000u);
-    check(g_rom.defl_cmd_count >= 4, "used FLASH_DEFL_BEGIN/DATA/END for .z image");
+    pump_ms(4000u);
+    check(g_rom.last_flash_baud == 2000000u, "kept 2000000 baud during 4096 -> 1024 block fallback");
+    check(g_rom.last_flash_block_size == 1024u, "automatically fell back from 4096 B to 1024 B blocks");
+    check(g_rom.defl_cmd_count >= 6, "used FLASH_DEFL_BEGIN/DATA/END for .z image");
     check(memcmp(g_rom.flash + 4096, expanded, sizeof(expanded)) == 0,
           "compressed .z image flashed at offset 4096 & MD5 verified");
     check(has_event("esp_flasher.event", "\"done\""), "emitted done for unmanaged flash");
+    g_rom.reject_block_over = 0u;
 
     /* 5c. Explicit esp_flasher.check + esp_flasher.confirm during testing window */
     uint8_t fw_v3[2500];

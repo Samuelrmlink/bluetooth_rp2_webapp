@@ -33,7 +33,7 @@ PEX_META_STR("description", "Autonomous PIO UART Espressif ROM SLIP flasher with
 
 /* ---- Constants ------------------------------------------------------------ */
 #define ESP_FL_DEFAULT_ROOT          "sd:/fw/c6"
-#define ESP_FL_DEFAULT_BAUD          921600u
+#define ESP_FL_DEFAULT_BAUD          2000000u
 #define ESP_FL_DEFAULT_HEALTH_MS     45000u
 #define ESP_FL_HEALTH_SOAK_POLLS     3u
 #define ESP_FL_HEALTH_SOAK_MS        3000u
@@ -570,9 +570,48 @@ static int poll_slip_resp(uint8_t expect_op, esp_slip_resp_t *resp) {
 }
 
 static uint32_t next_fallback_baud(uint32_t cur) {
+    if (cur > 921600u) { return 921600u; }
     if (cur > 460800u) { return 460800u; }
     if (cur > 115200u) { return 115200u; }
     return 0u;
+}
+
+static int retry_flash_with_fallback(const char *stage, int rom_err, int prefer_block_first) {
+    if (prefer_block_first && s_app.job_block_size > ESP_FLASH_BLOCK_FALLBACK) {
+        pex_log(PEX_LOG_WARN, "esp_flasher: %s err=%d @ blk=%u baud=%u, retrying @ blk=%u",
+                stage, rom_err, (unsigned)s_app.job_block_size,
+                (unsigned)s_app.job_active_baud, (unsigned)ESP_FLASH_BLOCK_FALLBACK);
+        close_fd(&s_app.img_fd);
+        s_app.job_block_size = ESP_FLASH_BLOCK_FALLBACK;
+        (void)active_uart()->set_baud(s_app.uart_ctx, 115200u);
+        s_app.job_active_baud = 115200u;
+        s_app.op = OP_FL_BOOT_ENTER_0;
+        return 1;
+    }
+    uint32_t fb = next_fallback_baud(s_app.job_active_baud);
+    if (fb > 0u) {
+        pex_log(PEX_LOG_WARN, "esp_flasher: %s err=%d @ %u baud (blk=%u), retrying @ %u",
+                stage, rom_err, (unsigned)s_app.job_active_baud,
+                (unsigned)s_app.job_block_size, (unsigned)fb);
+        close_fd(&s_app.img_fd);
+        s_app.job_try_baud = fb;
+        (void)active_uart()->set_baud(s_app.uart_ctx, 115200u);
+        s_app.job_active_baud = 115200u;
+        s_app.op = OP_FL_BOOT_ENTER_0;
+        return 1;
+    }
+    if (s_app.job_block_size > ESP_FLASH_BLOCK_FALLBACK) {
+        pex_log(PEX_LOG_WARN, "esp_flasher: %s err=%d @ 115200 blk=%u, retrying @ blk=%u",
+                stage, rom_err, (unsigned)s_app.job_block_size,
+                (unsigned)ESP_FLASH_BLOCK_FALLBACK);
+        close_fd(&s_app.img_fd);
+        s_app.job_block_size = ESP_FLASH_BLOCK_FALLBACK;
+        (void)active_uart()->set_baud(s_app.uart_ctx, 115200u);
+        s_app.job_active_baud = 115200u;
+        s_app.op = OP_FL_BOOT_ENTER_0;
+        return 1;
+    }
+    return 0;
 }
 
 static void begin_flash_engine(const char *path, uint32_t offset, uint32_t baud,
@@ -1430,10 +1469,16 @@ static int step_once(void) {
             return 1;
         }
         if (r < 0) {
+            if (retry_flash_with_fallback("flash_begin", (int)resp.err, 1)) {
+                return 1;
+            }
             flash_fail("flash_begin rom error");
             return 1;
         }
         if (time_reached(now, s_app.deadline)) {
+            if (retry_flash_with_fallback("flash_begin_timeout", -1, 0)) {
+                return 1;
+            }
             flash_fail("flash_begin timeout");
             return 1;
         }
@@ -1502,15 +1547,7 @@ static int step_once(void) {
             return 1;
         }
         if (r < 0) {
-            uint32_t fb = next_fallback_baud(s_app.job_active_baud);
-            if (fb > 0u) {
-                pex_log(PEX_LOG_WARN, "esp_flasher: flash_data err=%u @ %u baud, retrying @ %u",
-                        (unsigned)resp.err, (unsigned)s_app.job_active_baud, (unsigned)fb);
-                close_fd(&s_app.img_fd);
-                s_app.job_try_baud = fb;
-                (void)active_uart()->set_baud(s_app.uart_ctx, 115200u);
-                s_app.job_active_baud = 115200u;
-                s_app.op = OP_FL_BOOT_ENTER_0;
+            if (retry_flash_with_fallback("flash_data", (int)resp.err, s_app.blk_seq == 0u ? 1 : 0)) {
                 return 1;
             }
             char msg[64];
@@ -1519,15 +1556,7 @@ static int step_once(void) {
             return 1;
         }
         if (time_reached(now, s_app.deadline)) {
-            uint32_t fb = next_fallback_baud(s_app.job_active_baud);
-            if (fb > 0u) {
-                pex_log(PEX_LOG_WARN, "esp_flasher: flash_data timeout @ %u baud, retrying @ %u",
-                        (unsigned)s_app.job_active_baud, (unsigned)fb);
-                close_fd(&s_app.img_fd);
-                s_app.job_try_baud = fb;
-                (void)active_uart()->set_baud(s_app.uart_ctx, 115200u);
-                s_app.job_active_baud = 115200u;
-                s_app.op = OP_FL_BOOT_ENTER_0;
+            if (retry_flash_with_fallback("flash_data_timeout", -1, s_app.blk_seq == 0u ? 1 : 0)) {
                 return 1;
             }
             flash_fail("flash_data timeout");
@@ -1925,6 +1954,7 @@ static int op_status(void *arg, const char *params, char *reply, size_t cap) {
     pex_jw_int(&w, "offset", (int64_t)s_app.persisted_offset);
     pex_jw_int(&w, "baud", (int64_t)s_app.persisted_baud);
     pex_jw_int(&w, "active_baud", (int64_t)s_app.job_active_baud);
+    pex_jw_int(&w, "block_size", (int64_t)(s_app.job_block_size ? s_app.job_block_size : s_app.def_block_size));
     pex_jw_int(&w, "attempts", (int64_t)s_app.attempts);
     pex_jw_bool(&w, "busy", is_busy_op());
     pex_jw_bool(&w, "managed", s_app.job_managed != 0u);

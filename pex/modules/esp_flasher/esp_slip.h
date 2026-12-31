@@ -29,8 +29,9 @@
 /* XOR checksum initial seed */
 #define ESP_CHECKSUM_SEED         0xEFu
 
-/* Default uncompressed/compressed write block sizes */
-#define ESP_FLASH_BLOCK_DEFAULT   1024u
+/* Default uncompressed/compressed write block sizes (4 KB fast + 1 KB fallback) */
+#define ESP_FLASH_BLOCK_DEFAULT   4096u
+#define ESP_FLASH_BLOCK_FALLBACK  1024u
 #define ESP_FLASH_BLOCK_MAX       4096u
 
 /* Worst-case SLIP-encoded frame size for a 1024 B or 4096 B FLASH_DATA block:
