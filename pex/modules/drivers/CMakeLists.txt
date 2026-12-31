@@ -13,6 +13,7 @@ pex_add_module(usb_meter
     TARGETS ${PEX_DRIVER_TARGETS}
     MODEL reloc
     KIND app
+    LUA
     VERSION 1.0.0
     DESCRIPTION "USB Power Meter Coordinator & Logger"
     ${_drv_cflags}

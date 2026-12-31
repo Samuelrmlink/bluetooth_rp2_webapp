@@ -1662,15 +1662,30 @@ static void io_finish_slot(meter_logger_t *lg, meter_log_stream_t *st, int faile
     if (failed) {
         lg->write_errors++;
         if (st) {
-            if (st->sd_bytes_written == 0u) { st->sd_hdr_queued = 0u; }
-            if (st->pd_bytes_written == 0u) { st->pd_hdr_queued = 0u; }
+            if (st->sd_tx_len > 0u && st->sd_bytes_written == 0u) {
+                st->sd_hdr_queued = 0u;
+                st->sd_rd = 0u;
+                st->sd_fill = 0u;
+                st->sd_dirty = 0u;
+            }
+            if (st->pd_tx_len > 0u && st->pd_bytes_written == 0u) {
+                st->pd_hdr_queued = 0u;
+                st->pd_rd = 0u;
+                st->pd_fill = 0u;
+                st->pd_dirty = 0u;
+            }
             st->sd_tx_len = 0u;
             st->sd_tx_off = 0u;
             st->pd_tx_len = 0u;
             st->pd_tx_off = 0u;
             if (lg->mrol_tx_len > 0u && st->mrol && lg->io_tier < MLOG_NUM_ROLLUPS &&
                 st->mrol->tiers[lg->io_tier].bytes_written == 0u) {
-                st->mrol->tiers[lg->io_tier].hdr_queued = 0u;
+                mrol_tier_t *mt = &st->mrol->tiers[lg->io_tier];
+                mt->hdr_queued = 0u;
+                mt->rd = 0u;
+                mt->fill = 0u;
+                mt->dirty = 0u;
+                mt->force_flush = 0u;
             }
         }
         lg->mrol_tx_len = 0u;

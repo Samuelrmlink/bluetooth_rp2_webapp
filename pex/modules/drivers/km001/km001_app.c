@@ -38,12 +38,17 @@ enum {
     TAG_STR_PROD = 2,
     TAG_INTR_IN  = 3,
     TAG_TX_OUT   = 4,
+    TAG_SET_IDLE = 5,
+    TAG_HID_DESC = 6,
 };
 
 enum {
     KP_IDLE = 0,
     KP_STR_MFR,
     KP_STR_PROD,
+    KP_HID_DESC,
+    KP_SET_IDLE,
+    KP_HOLD,
     KP_BOOTLOADER,
     KP_HANDSHAKE,
     KP_CONFIG,
@@ -114,26 +119,35 @@ typedef struct {
     uint8_t  itf_num;
     uint8_t  ep_in;
     uint8_t  ep_out;
+    uint8_t  ep_in_int;
+    uint8_t  ep_out_int;
     uint8_t  idx_mfr;
     uint8_t  idx_prod;
 
     uint8_t  state;
     uint8_t  step;          /* handshake step: 2, 3, 4 */
+    uint8_t  hs3_sent;      /* count of step-3 handshakes sent */
+    uint8_t  in_inflight;   /* single-shot IN transfer in flight */
     uint8_t  is_bootloader;
     uint8_t  registered;
     uint32_t dev_id;        /* assigned by usb_meter.pex */
     uint8_t  streaming;
     uint32_t seq;
+    uint32_t attach_ms;
+    uint32_t tx_cnt;
+    uint32_t rx_cnt;
     uint64_t last_sample_us;
     int64_t  energy_nwh;
     int64_t  charge_nah;
 
     char     mfr[32];
+    char     prod[32];
     char     model[24];
     char     raw_serial[13];
     char     serial[32];
 
     uint64_t last_frame_us;
+    uint64_t last_rx_us;
     uint64_t last_keepalive_us;
     uint32_t str_deadline_ms;
     uint8_t  tx_pkt[KM001_PKT_LEN];
@@ -163,6 +177,41 @@ typedef struct {
     int16_t           *dl_mv_ma; /* 2 * dl_points int16s allocated on demand */
 } km001_dev_t;
 
+#define KM001_DIAG_RING 8u
+
+typedef struct {
+    uint32_t rel_ms;
+    uint8_t  len;
+    uint8_t  data[12];
+} km001_pkt_log_t;
+
+typedef struct {
+    uint32_t attaches;
+    uint32_t detaches;
+    uint32_t last_uptime_ms;
+    uint32_t tx_cnt;
+    uint32_t rx_cnt;
+    uint16_t vid;
+    uint16_t pid;
+    uint8_t  itf_num;
+    uint8_t  ep_in;
+    uint8_t  ep_out;
+    uint8_t  ep_in_int;
+    uint8_t  ep_out_int;
+    uint8_t  last_state;
+    int8_t   set_idle_rc;
+    char     mfr[32];
+    char     prod[32];
+    char     model[24];
+    char     serial[32];
+    uint32_t tx_n;
+    uint32_t rx_n;
+    km001_pkt_log_t tx_log[KM001_DIAG_RING];
+    km001_pkt_log_t rx_log[KM001_DIAG_RING];
+    uint8_t         last_rx_full[KM001_PKT_LEN];
+    uint8_t         last_rx_len;
+} km001_diag_t;
+
 static struct {
     uint8_t                    running;
     int                        usb_listener;
@@ -170,6 +219,21 @@ static struct {
     pex_mod_t                 *coord_mod;
     const meter_coord_vtable_t *coord_vt;
     km001_dev_t                devs[KM001_MAX_SLOTS];
+    /* Runtime protocol/diagnostic knobs (adjustable via km001.diag) */
+    uint8_t                    cfg_skip_f180;
+    uint8_t                    cfg_set_idle;
+    uint8_t                    cfg_double_hs3;
+    uint8_t                    cfg_hold_before_hs;
+    uint8_t                    cfg_block_jobs;
+    uint8_t                    cfg_no_reg;
+    uint8_t                    cfg_get_hid_desc;
+    uint8_t                    cfg_force_ep0;
+    uint8_t                    cfg_poll_f180;
+    uint8_t                    cfg_single_in;
+    uint32_t                   cfg_poll_ms;
+    uint32_t                   cfg_in_delay_ms;
+    km001_diag_t               diag;
+    km001_diag_t               last_dead;
 } s_km;
 
 static char s_ev_buf[1280];
@@ -249,16 +313,16 @@ static const char *default_model_for(uint16_t vid, uint16_t pid) {
     return "KM001-Pro";
 }
 
-/* Decode UTF-16LE USB string descriptor into ASCII */
-static void decode_usb_str_desc(const uint8_t *data, size_t len, char *out, size_t cap) {
+/* Copy UTF-8 string already decoded by host usbh_core.c (CTRL_OP_STRING) */
+static void copy_usb_str_utf8(const uint8_t *data, size_t len, char *out, size_t cap) {
     if (!out || cap == 0u) { return; }
     out[0] = '\0';
-    if (!data || len < 2u) { return; }
+    if (!data || len == 0u) { return; }
     size_t w = 0u;
-    for (size_t i = 2u; i + 1u < len && w + 1u < cap; i += 2u) {
-        uint16_t ch = (uint16_t)((uint16_t)data[i] | ((uint16_t)data[i + 1u] << 8));
-        if (ch == 0u) { break; }
-        out[w++] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : ' ';
+    for (size_t i = 0u; i < len && w + 1u < cap; i++) {
+        uint8_t c = data[i];
+        if (c == 0u) { break; }
+        out[w++] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : ' ';
     }
     out[w] = '\0';
 }
@@ -287,10 +351,13 @@ static void normalize_model_string(const char *prod, uint16_t vid, uint16_t pid,
 
 /* Parse standard USB configuration descriptor to find HID interface & endpoints */
 static void parse_hid_endpoints(const uint8_t *cfg, size_t len,
-                                uint8_t *itf_out, uint8_t *ep_in_out, uint8_t *ep_out_out) {
+                                uint8_t *itf_out, uint8_t *ep_in_out, uint8_t *ep_out_out,
+                                uint8_t *ep_in_int_out, uint8_t *ep_out_int_out) {
     *itf_out = 0u;
     *ep_in_out = 0x81u;
     *ep_out_out = 0u;
+    if (ep_in_int_out)  { *ep_in_int_out = 0u; }
+    if (ep_out_int_out) { *ep_out_int_out = 0u; }
     if (!cfg || len < 9u) { return; }
     int in_hid_itf = 0;
     int found_hid = 0;
@@ -313,9 +380,15 @@ static void parse_hid_endpoints(const uint8_t *cfg, size_t len,
         } else if (dtype == 0x05u && dlen >= 7u && in_hid_itf) { /* ENDPOINT */
             uint8_t addr = cfg[off + 2u];
             uint8_t attr = cfg[off + 3u] & 0x03u;
+            uint8_t iv   = cfg[off + 6u];
             if (attr == 0x03u) { /* Interrupt */
-                if ((addr & 0x80u) && *ep_in_out == 0u) { *ep_in_out = addr; }
-                else if (!(addr & 0x80u) && *ep_out_out == 0u) { *ep_out_out = addr; }
+                if ((addr & 0x80u) && *ep_in_out == 0u) {
+                    *ep_in_out = addr;
+                    if (ep_in_int_out) { *ep_in_int_out = iv; }
+                } else if (!(addr & 0x80u) && *ep_out_out == 0u) {
+                    *ep_out_out = addr;
+                    if (ep_out_int_out) { *ep_out_int_out = iv; }
+                }
             }
         }
         off += dlen;
@@ -328,20 +401,50 @@ static int km001_slot_idx(const km001_dev_t *d) {
     return (int)(d - s_km.devs);
 }
 
+static void diag_log_pkt(km001_pkt_log_t *ring, uint32_t *cnt, uint32_t attach_ms,
+                         const uint8_t *pkt, size_t len) {
+    uint32_t idx = (*cnt) % KM001_DIAG_RING;
+    (*cnt)++;
+    km001_pkt_log_t *e = &ring[idx];
+    e->rel_ms = pex_ms() - attach_ms;
+    e->len = (uint8_t)(len > 255u ? 255u : len);
+    size_t cp = len < sizeof(e->data) ? len : sizeof(e->data);
+    memset(e->data, 0, sizeof(e->data));
+    if (pkt && cp > 0u) { memcpy(e->data, pkt, cp); }
+}
+
+static void arm_single_in(km001_dev_t *d) {
+    if (!s_km.cfg_single_in || d->in_inflight || !d->in_use || d->usb_handle == 0u) { return; }
+    uintptr_t tag = TAG_MK(TAG_INTR_IN, km001_slot_idx(d));
+    if (pex_usb_xfer(d->usb_handle, d->ep_in, NULL, KM001_PKT_LEN, 350u, tag) == PEX_USB_OK) {
+        d->in_inflight = 1u;
+    }
+}
+
 static int km001_send_pkt(km001_dev_t *d, const uint8_t pkt[KM001_PKT_LEN]) {
     memcpy(d->tx_pkt, pkt, KM001_PKT_LEN);
+    d->tx_cnt++;
+    s_km.diag.tx_cnt = d->tx_cnt;
+    diag_log_pkt(s_km.diag.tx_log, &s_km.diag.tx_n, d->attach_ms, pkt,
+                 (size_t)pkt[1] + 4u <= KM001_PKT_LEN ? (size_t)pkt[1] + 4u : 12u);
     uintptr_t tag = TAG_MK(TAG_TX_OUT, km001_slot_idx(d));
-    if (d->ep_out != 0u) {
-        return pex_usb_xfer(d->usb_handle, d->ep_out, d->tx_pkt, KM001_PKT_LEN, 500u, tag);
+    int rc;
+    if (d->ep_out != 0u && !s_km.cfg_force_ep0) {
+        rc = pex_usb_xfer(d->usb_handle, d->ep_out, d->tx_pkt, KM001_PKT_LEN, 500u, tag);
+    } else {
+        /* HID SET_REPORT (Output report, Report ID = pkt[0] = 0x55) */
+        pex_usb_setup_t setup;
+        setup.bmRequestType = 0x21u;
+        setup.bRequest      = 0x09u;
+        setup.wValue        = (uint16_t)(0x0200u | pkt[0]);
+        setup.wIndex        = (uint16_t)d->itf_num;
+        setup.wLength       = KM001_PKT_LEN;
+        rc = pex_usb_control_xfer(d->usb_handle, &setup, d->tx_pkt, 500u, tag);
     }
-    /* HID SET_REPORT (Output report, Report ID = pkt[0] = 0x55) */
-    pex_usb_setup_t setup;
-    setup.bmRequestType = 0x21u;
-    setup.bRequest      = 0x09u;
-    setup.wValue        = (uint16_t)(0x0200u | pkt[0]);
-    setup.wIndex        = (uint16_t)d->itf_num;
-    setup.wLength       = KM001_PKT_LEN;
-    return pex_usb_control_xfer(d->usb_handle, &setup, d->tx_pkt, 500u, tag);
+    if (s_km.cfg_single_in && (s_km.cfg_in_delay_ms == 0u || d->state != KP_POLL)) {
+        arm_single_in(d);
+    }
+    return rc;
 }
 
 static void km001_submit(km001_dev_t *d, const uint8_t pkt[KM001_PKT_LEN], size_t len,
@@ -363,7 +466,9 @@ static void km001_submit(km001_dev_t *d, const uint8_t pkt[KM001_PKT_LEN], size_
 }
 
 static int req_matches(const km001_req_t *q, uint8_t type, uint16_t id, uint8_t sub) {
-    return q->active && q->type == type && q->id == id && (!q->match_sub || q->sub == sub);
+    if (!q->active || q->type != type) { return 0; }
+    if (type == KM001_TYPE_HANDSHAKE) { return (id & 0xFFu) == (q->id & 0xFFu); }
+    return q->id == id && (!q->match_sub || q->sub == sub);
 }
 
 static void req_done(km001_dev_t *d) {
@@ -809,8 +914,27 @@ static int job_on_report(km001_dev_t *d, const uint8_t *r, size_t n,
     return 0;
 }
 
+static void enter_poll(km001_dev_t *d) {
+    d->state = KP_POLL;
+    s_km.diag.last_state = d->state;
+    d->streaming = 1u;
+    d->last_keepalive_us = pex_us();
+    d->last_frame_us = pex_us();
+    if (!s_km.cfg_no_reg) { register_meter(d); }
+    send_read(d, s_km.cfg_poll_f180 ? KM001_ID_CONFIG : KM001_ID_MEASURE);
+}
+
 /* ---- Incoming HID report handler ----------------------------------------- */
 static void on_hid_report(km001_dev_t *d, const uint8_t *r, size_t n, uint64_t t_us) {
+    d->rx_cnt++;
+    d->last_rx_us = pex_us();
+    s_km.diag.rx_cnt = d->rx_cnt;
+    diag_log_pkt(s_km.diag.rx_log, &s_km.diag.rx_n, d->attach_ms, r, n);
+    if (r && n > 0u) {
+        size_t cp = n < KM001_PKT_LEN ? n : KM001_PKT_LEN;
+        memcpy(s_km.diag.last_rx_full, r, cp);
+        s_km.diag.last_rx_len = (uint8_t)cp;
+    }
     if (!r || n < 6u || r[0] != KM001_SYNC_IN) { return; }
     uint8_t type = r[2] & 0x3Fu;
     uint16_t id  = (uint16_t)((uint16_t)r[3] | ((uint16_t)r[4] << 8));
@@ -824,14 +948,28 @@ static void on_hid_report(km001_dev_t *d, const uint8_t *r, size_t n, uint64_t t
     switch (d->state) {
     case KP_HANDSHAKE:
         if (type == KM001_TYPE_HANDSHAKE && r[3] == d->step) {
-            if (d->step == 4u && n >= 14u) {
+            if (d->step == 3u && s_km.cfg_double_hs3 && d->hs3_sent < 2u) {
+                d->hs3_sent++;
+                send_handshake(d, 3u);
+            } else if (d->step == 4u && n >= 14u) {
                 km001_decode_serial(&r[6], d->raw_serial);
                 km001_clean_serial(d->raw_serial, d->serial, sizeof(d->serial));
+                cpy_str(s_km.diag.serial, sizeof(s_km.diag.serial), d->serial);
                 pex_log(PEX_LOG_INFO, "km001: connected %s serial=%s", d->model, d->serial);
-                d->state = KP_CONFIG;
-                send_read(d, KM001_ID_CONFIG);
+                if (s_km.cfg_hold_before_hs == 3u) {
+                    d->state = KP_HOLD;
+                    s_km.diag.last_state = d->state;
+                } else if (s_km.cfg_skip_f180) {
+                    enter_poll(d);
+                } else {
+                    d->state = KP_CONFIG;
+                    s_km.diag.last_state = d->state;
+                    send_read(d, KM001_ID_CONFIG);
+                }
             } else {
-                send_handshake(d, (uint8_t)(d->step + 1u));
+                uint8_t next = (uint8_t)(d->step + 1u);
+                if (next == 3u) { d->hs3_sent = 1u; }
+                send_handshake(d, next);
             }
         }
         break;
@@ -839,13 +977,8 @@ static void on_hid_report(km001_dev_t *d, const uint8_t *r, size_t n, uint64_t t
     case KP_CONFIG:
         if (type == KM001_TYPE_READ && id == KM001_ID_CONFIG) {
             if (km001_parse_config(r, n, &d->cfg) == 0) { d->have_cfg = 1u; }
+            enter_poll(d);
         }
-        d->state = KP_POLL;
-        d->streaming = 1u;
-        d->last_keepalive_us = pex_us();
-        d->last_frame_us = pex_us();
-        register_meter(d);
-        send_read(d, KM001_ID_MEASURE);
         break;
 
     case KP_POLL: {
@@ -890,6 +1023,10 @@ static void on_hid_report(km001_dev_t *d, const uint8_t *r, size_t n, uint64_t t
 
 /* ---- Control dispatch from usb_meter.pex --------------------------------- */
 static int start_job(km001_dev_t *d, uint8_t kind, char *out, size_t cap) {
+    if (s_km.cfg_block_jobs) {
+        pex_snprintf(out, cap, "{\"error\":\"blocked\",\"message\":\"KM001 jobs blocked for diag\"}");
+        return PEX_EBUSY;
+    }
     if (d->state != KP_POLL) {
         pex_snprintf(out, cap, "{\"error\":\"not_ready\",\"message\":\"KM001 not ready\"}");
         return PEX_ESTATE;
@@ -1012,7 +1149,7 @@ static int km001_ctrl(void *ctx, uint32_t dev_id, uint32_t cmd,
     case METER_CMD_OFFLINE_LIST: {
         int refresh = 0;
         if (params) { pex_json_bool(params, "refresh", &refresh); }
-        if ((refresh || !d->have_cfg) && d->state == KP_POLL && d->job.kind == JOB_NONE) {
+        if (!s_km.cfg_block_jobs && (refresh || !d->have_cfg) && d->state == KP_POLL && d->job.kind == JOB_NONE) {
             memset(&d->job, 0, sizeof(d->job));
             d->job.kind = JOB_OFFLINE_REFRESH;
             d->job.caller = pex_avail(pex_bus_caller) ? pex_bus_caller() : 0u;
@@ -1239,21 +1376,80 @@ static int km001_ctrl(void *ctx, uint32_t dev_id, uint32_t cmd,
 }
 
 /* ---- USB attach / detach & event callbacks ------------------------------- */
+static void start_hid_stream_and_hs(km001_dev_t *d) {
+    if (s_km.cfg_hold_before_hs == 1u) {
+        d->state = KP_HOLD;
+        s_km.diag.last_state = d->state;
+        return;
+    }
+    if (!s_km.cfg_single_in) {
+        uintptr_t tag = TAG_MK(TAG_INTR_IN, km001_slot_idx(d));
+        (void)pex_usb_intr_stream(d->usb_handle, d->ep_in, KM001_PKT_LEN, 1, tag);
+    }
+    if (s_km.cfg_hold_before_hs == 2u) {
+        d->state = KP_HOLD;
+        s_km.diag.last_state = d->state;
+        return;
+    }
+    d->state = KP_HANDSHAKE;
+    s_km.diag.last_state = d->state;
+    d->hs3_sent = 0u;
+    send_handshake(d, 2u);
+}
+
+static uint8_t s_hid_desc_buf[64];
+
+static void begin_set_idle_or_hs(km001_dev_t *d) {
+    if (s_km.cfg_set_idle) {
+        pex_usb_setup_t setup;
+        setup.bmRequestType = 0x21u; /* Host->Dev, Class, Interface */
+        setup.bRequest      = 0x0Au; /* HID SET_IDLE */
+        setup.wValue        = 0x0000u; /* duration=0 (indefinite), report_id=0 */
+        setup.wIndex        = (uint16_t)d->itf_num;
+        setup.wLength       = 0u;
+        int slot = km001_slot_idx(d);
+        if (pex_usb_control_xfer(d->usb_handle, &setup, NULL, 200u, TAG_MK(TAG_SET_IDLE, slot)) == PEX_USB_OK) {
+            d->state = KP_SET_IDLE;
+            s_km.diag.last_state = d->state;
+            d->str_deadline_ms = pex_ms() + 300u;
+            return;
+        }
+    }
+    start_hid_stream_and_hs(d);
+}
+
 static void begin_handshake(km001_dev_t *d) {
     if (strcmp(d->mfr, "BOOT") == 0) {
         d->is_bootloader = 1u;
         d->state = KP_BOOTLOADER;
+        s_km.diag.last_state = d->state;
         register_meter(d);
         return;
     }
-    uintptr_t tag = TAG_MK(TAG_INTR_IN, km001_slot_idx(d));
-    (void)pex_usb_intr_stream(d->usb_handle, d->ep_in, KM001_PKT_LEN, 1, tag);
-    d->state = KP_HANDSHAKE;
-    send_handshake(d, 2u);
+    if (s_km.cfg_get_hid_desc) {
+        pex_usb_setup_t setup;
+        setup.bmRequestType = 0x81u; /* Dev->Host, Standard, Interface */
+        setup.bRequest      = 0x06u; /* GET_DESCRIPTOR */
+        setup.wValue        = 0x2200u; /* HID Report Descriptor */
+        setup.wIndex        = (uint16_t)d->itf_num;
+        setup.wLength       = sizeof(s_hid_desc_buf);
+        int slot = km001_slot_idx(d);
+        if (pex_usb_control_xfer(d->usb_handle, &setup, s_hid_desc_buf, 300u, TAG_MK(TAG_HID_DESC, slot)) == PEX_USB_OK) {
+            d->state = KP_HID_DESC;
+            s_km.diag.last_state = d->state;
+            d->str_deadline_ms = pex_ms() + 400u;
+            return;
+        }
+    }
+    begin_set_idle_or_hs(d);
 }
 
 static void detach_slot(km001_dev_t *d, uint8_t reason) {
     if (!d->in_use) { return; }
+    s_km.diag.detaches++;
+    s_km.diag.last_uptime_ms = pex_ms() - d->attach_ms;
+    s_km.diag.last_state = d->state;
+    s_km.last_dead = s_km.diag;
     if (d->usb_handle != 0u) {
         (void)pex_usb_intr_stream(d->usb_handle, d->ep_in, KM001_PKT_LEN, 0,
                                   TAG_MK(TAG_INTR_IN, km001_slot_idx(d)));
@@ -1290,17 +1486,36 @@ static void attach_device(const pex_usb_dev_info_t *info) {
     d->hub_port   = info->hub_port;
     d->idx_mfr    = info->idx_mfr;
     d->idx_prod   = info->idx_prod;
+    d->attach_ms  = pex_ms();
     cpy_str(d->model, sizeof(d->model), default_model_for(info->vid, info->pid));
 
     uint8_t cfg[256];
     int clen = pex_usb_get_config_desc(info->handle, cfg, sizeof(cfg));
     if (clen > 0) {
-        parse_hid_endpoints(cfg, (size_t)clen, &d->itf_num, &d->ep_in, &d->ep_out);
+        parse_hid_endpoints(cfg, (size_t)clen, &d->itf_num, &d->ep_in, &d->ep_out,
+                            &d->ep_in_int, &d->ep_out_int);
     } else {
         d->itf_num = 0u;
         d->ep_in = 0x81u;
         d->ep_out = 0u;
     }
+    s_km.diag.attaches++;
+    s_km.diag.vid        = d->vid;
+    s_km.diag.pid        = d->pid;
+    s_km.diag.itf_num    = d->itf_num;
+    s_km.diag.ep_in      = d->ep_in;
+    s_km.diag.ep_out     = d->ep_out;
+    s_km.diag.ep_in_int  = d->ep_in_int;
+    s_km.diag.ep_out_int = d->ep_out_int;
+    s_km.diag.tx_cnt     = 0u;
+    s_km.diag.rx_cnt     = 0u;
+    s_km.diag.tx_n       = 0u;
+    s_km.diag.rx_n       = 0u;
+    s_km.diag.set_idle_rc = -1;
+    s_km.diag.mfr[0]     = '\0';
+    s_km.diag.prod[0]    = '\0';
+    s_km.diag.serial[0]  = '\0';
+    cpy_str(s_km.diag.model, sizeof(s_km.diag.model), d->model);
     if (pex_usb_claim_interface(info->handle, d->itf_num) != PEX_USB_OK) {
         pex_log(PEX_LOG_WARN, "km001: claim_interface(%u) failed for handle %u",
                 (unsigned)d->itf_num, (unsigned)info->handle);
@@ -1352,12 +1567,14 @@ static void on_usb_ev(const pex_usb_event_t *ev, const uint8_t *data, void *arg)
     km001_dev_t *d = &s_km.devs[slot];
 
     if (ev->kind == PEX_USB_EV_CTRL_DONE && kind == TAG_STR_MFR) {
-        if (ev->status == PEX_USB_OK && data && ev->actual_len >= 2u) {
-            decode_usb_str_desc(data, ev->actual_len, d->mfr, sizeof(d->mfr));
+        if (ev->status == PEX_USB_OK && data && ev->actual_len > 0u) {
+            copy_usb_str_utf8(data, ev->actual_len, d->mfr, sizeof(d->mfr));
+            cpy_str(s_km.diag.mfr, sizeof(s_km.diag.mfr), d->mfr);
         }
         if (d->idx_prod != 0u &&
             pex_usb_get_string(d->usb_handle, d->idx_prod, 0x0409u, TAG_MK(TAG_STR_PROD, slot)) == PEX_USB_OK) {
             d->state = KP_STR_PROD;
+            s_km.diag.last_state = d->state;
             d->str_deadline_ms = pex_ms() + 1000u;
         } else {
             begin_handshake(d);
@@ -1365,15 +1582,30 @@ static void on_usb_ev(const pex_usb_event_t *ev, const uint8_t *data, void *arg)
         return;
     }
     if (ev->kind == PEX_USB_EV_CTRL_DONE && kind == TAG_STR_PROD) {
-        if (ev->status == PEX_USB_OK && data && ev->actual_len >= 2u) {
-            char prod[32];
-            decode_usb_str_desc(data, ev->actual_len, prod, sizeof(prod));
-            normalize_model_string(prod, d->vid, d->pid, d->model, sizeof(d->model));
+        if (ev->status == PEX_USB_OK && data && ev->actual_len > 0u) {
+            copy_usb_str_utf8(data, ev->actual_len, d->prod, sizeof(d->prod));
+            cpy_str(s_km.diag.prod, sizeof(s_km.diag.prod), d->prod);
+            normalize_model_string(d->prod, d->vid, d->pid, d->model, sizeof(d->model));
+            cpy_str(s_km.diag.model, sizeof(s_km.diag.model), d->model);
         }
         begin_handshake(d);
         return;
     }
+    if (ev->kind == PEX_USB_EV_CTRL_DONE && kind == TAG_HID_DESC) {
+        if (d->state == KP_HID_DESC) {
+            begin_set_idle_or_hs(d);
+        }
+        return;
+    }
+    if (ev->kind == PEX_USB_EV_CTRL_DONE && kind == TAG_SET_IDLE) {
+        if (d->state == KP_SET_IDLE) {
+            s_km.diag.set_idle_rc = (int8_t)ev->status;
+            start_hid_stream_and_hs(d);
+        }
+        return;
+    }
     if (ev->kind == PEX_USB_EV_XFER_DONE && kind == TAG_INTR_IN) {
+        d->in_inflight = 0u;
         if (ev->status == PEX_USB_OK && data && ev->actual_len > 0u) {
             uint64_t ts = ev->timestamp_us ? ev->timestamp_us : pex_us();
             on_hid_report(d, data, ev->actual_len, ts);
@@ -1393,39 +1625,67 @@ static int km001_tick(void *arg) {
         km001_dev_t *d = &s_km.devs[i];
         if (!d->in_use) { continue; }
 
-        /* String fetch timeout fallback */
+        /* String / SET_IDLE fetch timeout fallback */
         if ((d->state == KP_STR_MFR || d->state == KP_STR_PROD) &&
             (int32_t)(now_ms - d->str_deadline_ms) >= 0) {
             begin_handshake(d);
             continue;
         }
-        if (d->state == KP_IDLE || d->state == KP_STOPPED || d->state == KP_BOOTLOADER) {
+        if (d->state == KP_HID_DESC && (int32_t)(now_ms - d->str_deadline_ms) >= 0) {
+            begin_set_idle_or_hs(d);
+            continue;
+        }
+        if (d->state == KP_SET_IDLE && (int32_t)(now_ms - d->str_deadline_ms) >= 0) {
+            s_km.diag.set_idle_rc = -2;
+            start_hid_stream_and_hs(d);
+            continue;
+        }
+        if (d->state == KP_IDLE || d->state == KP_STOPPED || d->state == KP_BOOTLOADER || d->state == KP_HOLD) {
             continue;
         }
 
-        /* 5 s keepalive + 1 s stall recovery (paused while a multi-step job runs) */
+        /* Keepalive / periodic poll + 1 s stall recovery (paused while a multi-step job runs) */
+        if (d->state == KP_POLL && s_km.cfg_single_in && !d->in_inflight) {
+            if (s_km.cfg_in_delay_ms == 0u || d->last_rx_us == 0u ||
+                (now_u > d->last_rx_us &&
+                 (now_u - d->last_rx_us) >= (uint64_t)s_km.cfg_in_delay_ms * 1000ull)) {
+                arm_single_in(d);
+            }
+        }
         if (d->state == KP_POLL && d->job.kind == JOB_NONE) {
-            if (now_u - d->last_keepalive_us >= KM001_KEEPALIVE_US) {
+            uint64_t poll_us = s_km.cfg_poll_ms ? (uint64_t)s_km.cfg_poll_ms * 1000ull : KM001_KEEPALIVE_US;
+            uint16_t pid_q = s_km.cfg_poll_f180 ? KM001_ID_CONFIG : KM001_ID_MEASURE;
+            if (now_u > d->last_keepalive_us && (now_u - d->last_keepalive_us) >= poll_us) {
                 d->last_keepalive_us = now_u;
-                send_read(d, KM001_ID_MEASURE);
-            } else if (d->last_frame_us && (now_u - d->last_frame_us) > KM001_STREAM_STALL_US) {
+                send_read(d, pid_q);
+                continue;
+            } else if (!s_km.cfg_poll_f180 && d->last_frame_us && now_u > d->last_frame_us &&
+                       (now_u - d->last_frame_us) > KM001_STREAM_STALL_US) {
                 d->last_frame_us = 0u;
                 d->last_keepalive_us = now_u;
                 send_read(d, KM001_ID_MEASURE);
+                continue;
             }
         }
 
         /* Retry outstanding request as itself */
-        if (d->req.active && (now_u - d->req.sent_us) > (uint64_t)d->req.timeout_ms * 1000ull) {
+        if (d->req.active && now_u > d->req.sent_us &&
+            (now_u - d->req.sent_us) > (uint64_t)d->req.timeout_ms * 1000ull) {
             if (d->req.tries >= d->req.max_tries) {
                 d->req.active = 0u;
                 if (d->job.kind != JOB_NONE) {
                     job_fail(d, "meter stopped answering");
                     continue;
                 }
+                if (d->state == KP_CONFIG) {
+                    pex_log(PEX_LOG_WARN, "km001: config 0xF180 timed out, entering poll anyway");
+                    enter_poll(d);
+                    continue;
+                }
                 pex_log(PEX_LOG_WARN, "km001: no reply after %u tries in state %u",
                         (unsigned)d->req.tries, (unsigned)d->state);
                 d->state = KP_STOPPED;
+                s_km.diag.last_state = d->state;
                 continue;
             }
             d->req.tries++;
@@ -1438,6 +1698,121 @@ static int km001_tick(void *arg) {
     }
 
     return PEX_TASK_AGAIN;
+}
+
+static int op_km001_diag(void *ctx, const char *params, char *out, size_t cap) {
+    (void)ctx;
+    if (params && params[0]) {
+        int bv = 0;
+        int64_t iv = 0;
+        if (pex_json_bool(params, "skip_cfg", &bv))       { s_km.cfg_skip_f180 = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "skip_cfg", &iv))   { s_km.cfg_skip_f180 = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "set_idle", &bv))       { s_km.cfg_set_idle = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "set_idle", &iv))   { s_km.cfg_set_idle = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "double_hs3", &bv))     { s_km.cfg_double_hs3 = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "double_hs3", &iv)) { s_km.cfg_double_hs3 = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "hold_before_hs", &bv))       { s_km.cfg_hold_before_hs = (uint8_t)(bv ? 1u : 0u); }
+        else if (pex_json_int(params, "hold_before_hs", &iv))   { s_km.cfg_hold_before_hs = (uint8_t)(iv & 0xFF); }
+        if (pex_json_bool(params, "block_jobs", &bv))           { s_km.cfg_block_jobs = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "block_jobs", &iv))       { s_km.cfg_block_jobs = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "no_reg", &bv))               { s_km.cfg_no_reg = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "no_reg", &iv))           { s_km.cfg_no_reg = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "get_hid_desc", &bv))         { s_km.cfg_get_hid_desc = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "get_hid_desc", &iv))     { s_km.cfg_get_hid_desc = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "force_ep0", &bv))            { s_km.cfg_force_ep0 = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "force_ep0", &iv))        { s_km.cfg_force_ep0 = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "poll_f180", &bv))            { s_km.cfg_poll_f180 = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "poll_f180", &iv))        { s_km.cfg_poll_f180 = (uint8_t)(iv != 0); }
+        if (pex_json_bool(params, "single_in", &bv))            { s_km.cfg_single_in = (uint8_t)(bv != 0); }
+        else if (pex_json_int(params, "single_in", &iv))        { s_km.cfg_single_in = (uint8_t)(iv != 0); }
+        if (pex_json_int(params, "poll_ms", &iv) && iv >= 0 && iv <= 60000) {
+            s_km.cfg_poll_ms = (uint32_t)iv;
+        }
+        if (pex_json_int(params, "in_delay_ms", &iv) && iv >= 0 && iv <= 5000) {
+            s_km.cfg_in_delay_ms = (uint32_t)iv;
+        }
+        int kick = 0;
+        if (pex_json_bool(params, "kick", &kick) && kick) {
+            for (uint32_t i = 0; i < KM001_MAX_SLOTS; i++) {
+                if (s_km.devs[i].in_use && s_km.devs[i].state == KP_HOLD) {
+                    if (s_km.devs[i].serial[0]) {
+                        if (s_km.cfg_single_in) {
+                            (void)pex_usb_intr_stream(s_km.devs[i].usb_handle, s_km.devs[i].ep_in,
+                                                      KM001_PKT_LEN, 0, TAG_MK(TAG_INTR_IN, i));
+                        }
+                        enter_poll(&s_km.devs[i]);
+                    } else {
+                        if (s_km.cfg_hold_before_hs == 1u || s_km.cfg_hold_before_hs == 2u) {
+                            s_km.cfg_hold_before_hs = 0u;
+                        }
+                        start_hid_stream_and_hs(&s_km.devs[i]);
+                    }
+                }
+            }
+        }
+    }
+    int want_dead = 0;
+    if (params && params[0]) { (void)pex_json_bool(params, "dead", &want_dead); }
+    const km001_diag_t *g = (want_dead && s_km.last_dead.attaches > 0u) ? &s_km.last_dead : &s_km.diag;
+    pex_jw_t w;
+    pex_jw_init(&w, out, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_int(&w, "attaches", (int64_t)g->attaches);
+    pex_jw_int(&w, "detaches", (int64_t)g->detaches);
+    pex_jw_int(&w, "last_uptime_ms", (int64_t)g->last_uptime_ms);
+    pex_jw_int(&w, "last_state", (int64_t)g->last_state);
+    pex_jw_int(&w, "vid", (int64_t)g->vid);
+    pex_jw_int(&w, "pid", (int64_t)g->pid);
+    pex_jw_int(&w, "itf", (int64_t)g->itf_num);
+    pex_jw_int(&w, "ep_in", (int64_t)g->ep_in);
+    pex_jw_int(&w, "ep_out", (int64_t)g->ep_out);
+    pex_jw_int(&w, "ep_in_int", (int64_t)g->ep_in_int);
+    pex_jw_int(&w, "ep_out_int", (int64_t)g->ep_out_int);
+    pex_jw_int(&w, "set_idle_rc", (int64_t)g->set_idle_rc);
+    pex_jw_int(&w, "tx_cnt", (int64_t)g->tx_cnt);
+    pex_jw_int(&w, "rx_cnt", (int64_t)g->rx_cnt);
+    pex_jw_str(&w, "mfr", g->mfr);
+    pex_jw_str(&w, "prod", g->prod);
+    pex_jw_str(&w, "model", g->model);
+    pex_jw_str(&w, "serial", g->serial);
+    pex_jw_obj(&w, "cfg");
+    pex_jw_bool(&w, "skip_cfg", s_km.cfg_skip_f180);
+    pex_jw_bool(&w, "set_idle", s_km.cfg_set_idle);
+    pex_jw_bool(&w, "double_hs3", s_km.cfg_double_hs3);
+    pex_jw_bool(&w, "hold_before_hs", s_km.cfg_hold_before_hs);
+    pex_jw_bool(&w, "single_in", s_km.cfg_single_in);
+    pex_jw_int(&w, "poll_ms", (int64_t)s_km.cfg_poll_ms);
+    pex_jw_int(&w, "in_delay_ms", (int64_t)s_km.cfg_in_delay_ms);
+    pex_jw_end(&w);
+    if (g->last_rx_len > 0u) {
+        pex_jw_hex(&w, "last_rx_full", g->last_rx_full, g->last_rx_len);
+    }
+    pex_jw_arr(&w, "tx");
+    uint32_t ntx = g->tx_n < KM001_DIAG_RING ? g->tx_n : KM001_DIAG_RING;
+    uint32_t stx = g->tx_n >= KM001_DIAG_RING ? (g->tx_n % KM001_DIAG_RING) : 0u;
+    for (uint32_t i = 0u; i < ntx; i++) {
+        const km001_pkt_log_t *e = &g->tx_log[(stx + i) % KM001_DIAG_RING];
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "ms", (int64_t)e->rel_ms);
+        pex_jw_int(&w, "n", (int64_t)e->len);
+        pex_jw_hex(&w, "h", e->data, e->len < 12u ? e->len : 12u);
+        pex_jw_end(&w);
+    }
+    pex_jw_end(&w);
+    pex_jw_arr(&w, "rx");
+    uint32_t nrx = g->rx_n < KM001_DIAG_RING ? g->rx_n : KM001_DIAG_RING;
+    uint32_t srx = g->rx_n >= KM001_DIAG_RING ? (g->rx_n % KM001_DIAG_RING) : 0u;
+    for (uint32_t i = 0u; i < nrx; i++) {
+        const km001_pkt_log_t *e = &g->rx_log[(srx + i) % KM001_DIAG_RING];
+        pex_jw_obj(&w, NULL);
+        pex_jw_int(&w, "ms", (int64_t)e->rel_ms);
+        pex_jw_int(&w, "n", (int64_t)e->len);
+        pex_jw_hex(&w, "h", e->data, e->len < 12u ? e->len : 12u);
+        pex_jw_end(&w);
+    }
+    pex_jw_end(&w);
+    pex_jw_end(&w);
+    return pex_jw_finish(&w);
 }
 
 static void km001_shutdown(void) {
@@ -1463,7 +1838,19 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     switch (reason) {
     case PEX_INIT:
         memset(&s_km, 0, sizeof(s_km));
-        s_km.usb_listener = -1;
+        s_km.usb_listener     = -1;
+        s_km.cfg_skip_f180    = 0u;
+        s_km.cfg_set_idle     = 0u;
+        s_km.cfg_double_hs3   = 0u;
+        s_km.cfg_hold_before_hs = 0u;
+        s_km.cfg_block_jobs   = 0u;
+        s_km.cfg_no_reg       = 0u;
+        s_km.cfg_get_hid_desc = 0u;
+        s_km.cfg_force_ep0    = 0u;
+        s_km.cfg_poll_f180    = 0u;
+        s_km.cfg_single_in    = 0u;
+        s_km.cfg_poll_ms      = 0u;
+        s_km.cfg_in_delay_ms  = 0u;
         if (pex_avail(pex_bus_declare_events)) {
             static const pex_ev_desc_t k_evs[] = {
                 { "usb_meter.ctrl_result", PEX_EV_RPC, 0u },
@@ -1474,6 +1861,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
 
     case PEX_APP_RUN:
         s_km.running = 1u;
+        (void)pex_bus_op("km001.diag", op_km001_diag, NULL);
         coord_bind();
         s_km.usb_listener = pex_usb_listen(0u, 0u, on_usb_ev, NULL);
         {
