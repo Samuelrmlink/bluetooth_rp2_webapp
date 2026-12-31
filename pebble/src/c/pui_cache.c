@@ -1,4 +1,5 @@
 #include "pui_cache.h"
+#include <stdio.h>
 #include <string.h>
 
 #ifdef PUI_HOST_TEST
@@ -99,6 +100,11 @@ static uint32_t          s_lru_clock;
 static pui_cache_stats_t s_stats;
 static pui_settings_t    s_settings;
 static pui_home_pins_t   s_pins;
+#if PUI_MULTI_BLE_BOARDS
+static pui_board_list_t  s_boards;
+_Static_assert(sizeof(pui_board_list_t) <= 256u, "pui_board_list_t exceeds Pebble persist max");
+_Static_assert(sizeof(pui_board_root_t) <= 256u, "pui_board_root_t exceeds Pebble persist max");
+#endif
 
 static uint32_t s_missing_icons[PUI_MAX_PENDING_ICONS];
 static uint8_t  s_missing_count;
@@ -131,6 +137,26 @@ void pui_cache_init(void) {
       s_pins = tmp;
     }
   }
+
+#if PUI_MULTI_BLE_BOARDS
+  memset(&s_boards, 0, sizeof(s_boards));
+  s_boards.version = 1;
+  if (p_exists(PUI_PERSIST_BOARDS)) {
+    pui_board_list_t tmp;
+    if (p_read(PUI_PERSIST_BOARDS, &tmp, sizeof(tmp)) == (int)sizeof(tmp) &&
+        tmp.version == 1 && tmp.count <= PUI_MAX_BOARDS) {
+      s_boards = tmp;
+      if (s_boards.count > 0 && s_boards.active_idx >= s_boards.count) {
+        s_boards.active_idx = 0;
+      }
+    }
+  }
+  if (s_boards.count == 0 && s_settings.has_target_mac) {
+    pui_cache_board_upsert(s_settings.target_mac, s_settings.target_addr_type,
+                           s_settings.target_name[0] ? s_settings.target_name : "BTGW",
+                           NULL, PUI_BOARD_FLAG_PUI_SVC, 0u);
+  }
+#endif
 }
 
 void pui_cache_clear_all(void) {
@@ -144,6 +170,11 @@ void pui_cache_clear_all(void) {
   for (uint32_t i = 0; i < PUI_PERSIST_SCHEMA_SLOTS; i++) {
     p_delete(PUI_PERSIST_SCHEMA_BASE + i);
   }
+#if PUI_MULTI_BLE_BOARDS
+  for (uint32_t i = 0; i < PUI_MAX_BOARDS; i++) {
+    p_delete(PUI_PERSIST_BROOT_BASE + i);
+  }
+#endif
 }
 
 const pui_cache_stats_t *pui_cache_stats(void) {
@@ -409,3 +440,185 @@ void pui_cache_settings_save(void) {
   s_settings.version = 1;
   p_write(PUI_PERSIST_SETTINGS, &s_settings, sizeof(s_settings));
 }
+
+#if PUI_MULTI_BLE_BOARDS
+/* ---- Saved BLE BTGW Boards & Cached Roots ---- */
+static void save_boards(void) {
+  s_boards.version = 1;
+  p_write(PUI_PERSIST_BOARDS, &s_boards, sizeof(s_boards));
+}
+
+static void sync_legacy_target(void) {
+  if (s_boards.count == 0) {
+    s_settings.has_target_mac = 0;
+    s_settings.target_name[0] = '\0';
+  } else {
+    uint8_t ai = s_boards.active_idx < s_boards.count ? s_boards.active_idx : 0;
+    const pui_saved_board_t *b = &s_boards.items[ai];
+    memcpy(s_settings.target_mac, b->mac, 6);
+    s_settings.target_addr_type = b->addr_type;
+    s_settings.has_target_mac = 1;
+    strncpy(s_settings.target_name, b->name, sizeof(s_settings.target_name) - 1);
+    s_settings.target_name[sizeof(s_settings.target_name) - 1] = '\0';
+  }
+  pui_cache_settings_save();
+}
+
+static void make_board_tag(const char *name, const char *tag_opt, uint8_t slot,
+                           char out[PUI_BOARD_TAG_CAP]) {
+  uint8_t len = 0;
+  const char *src = (tag_opt && tag_opt[0]) ? tag_opt : name;
+  if (src && !(tag_opt && tag_opt[0])) {
+    if ((src[0] == 'B' || src[0] == 'b') && (src[1] == 'T' || src[1] == 't') &&
+        (src[2] == 'G' || src[2] == 'g') && (src[3] == 'W' || src[3] == 'w')) {
+      src += 4;
+      while (*src == '-' || *src == '_' || *src == ' ') src++;
+    }
+  }
+  if (src) {
+    while (*src && len < (PUI_BOARD_TAG_CAP - 1)) {
+      char c = *src++;
+      if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+      if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out[len++] = c;
+    }
+  }
+  if (len == 0) {
+    out[0] = 'B';
+    out[1] = (char)('1' + (slot % 9u));
+    len = 2;
+  }
+  out[len] = '\0';
+
+  /* Disambiguate colliding tags across saved boards */
+  for (uint8_t i = 0; i < s_boards.count; i++) {
+    if (i != slot && strcmp(s_boards.items[i].tag, out) == 0) {
+      uint8_t pos = len < (PUI_BOARD_TAG_CAP - 1) ? len : (PUI_BOARD_TAG_CAP - 2);
+      out[pos] = (char)('1' + (slot % 9u));
+      out[pos + 1] = '\0';
+      break;
+    }
+  }
+}
+
+const pui_board_list_t *pui_cache_boards_get(void) { return &s_boards; }
+
+int8_t pui_cache_board_find_mac(const uint8_t mac[6]) {
+  if (!mac) return -1;
+  for (uint8_t i = 0; i < s_boards.count; i++) {
+    if (memcmp(s_boards.items[i].mac, mac, 6) == 0) return (int8_t)i;
+  }
+  return -1;
+}
+
+int8_t pui_cache_board_upsert(const uint8_t mac[6], uint8_t addr_type,
+                              const char *name, const char *tag_opt,
+                              uint8_t flags, uint32_t now_ts) {
+  if (!mac) return -1;
+  int8_t idx = pui_cache_board_find_mac(mac);
+  bool is_new = (idx < 0);
+  if (is_new) {
+    if (s_boards.count >= PUI_MAX_BOARDS) return -1;
+    idx = (int8_t)s_boards.count++;
+    memset(&s_boards.items[idx], 0, sizeof(s_boards.items[idx]));
+  }
+  pui_saved_board_t *b = &s_boards.items[idx];
+  memcpy(b->mac, mac, 6);
+  b->addr_type = addr_type;
+  b->flags |= flags;
+  if (now_ts) b->last_seen = now_ts;
+  if (name && name[0]) {
+    strncpy(b->name, name, sizeof(b->name) - 1);
+    b->name[sizeof(b->name) - 1] = '\0';
+  } else if (!b->name[0]) {
+    snprintf(b->name, sizeof(b->name), "BTGW %02X%02X", mac[4], mac[5]);
+  }
+  if (is_new || (tag_opt && tag_opt[0]) || !b->tag[0]) {
+    make_board_tag(b->name, tag_opt, (uint8_t)idx, b->tag);
+  }
+  s_boards.active_idx = (uint8_t)idx;
+  save_boards();
+  sync_legacy_target();
+  return idx;
+}
+
+bool pui_cache_board_remove(uint8_t idx) {
+  if (idx >= s_boards.count) return false;
+  pui_board_root_t tmp;
+  for (uint8_t i = idx; i + 1 < s_boards.count; i++) {
+    s_boards.items[i] = s_boards.items[i + 1];
+    uint32_t src_k = PUI_PERSIST_BROOT_BASE + (uint32_t)(i + 1);
+    uint32_t dst_k = PUI_PERSIST_BROOT_BASE + (uint32_t)i;
+    if (p_exists(src_k) && p_read(src_k, &tmp, sizeof(tmp)) == (int)sizeof(tmp)) {
+      p_write(dst_k, &tmp, sizeof(tmp));
+    } else {
+      p_delete(dst_k);
+    }
+  }
+  p_delete(PUI_PERSIST_BROOT_BASE + (uint32_t)(s_boards.count - 1));
+  s_boards.count--;
+  memset(&s_boards.items[s_boards.count], 0, sizeof(s_boards.items[0]));
+  if (s_boards.count == 0) {
+    s_boards.active_idx = 0;
+  } else if (s_boards.active_idx == idx) {
+    s_boards.active_idx = 0;
+  } else if (s_boards.active_idx > idx) {
+    s_boards.active_idx--;
+  }
+  save_boards();
+  sync_legacy_target();
+  return true;
+}
+
+bool pui_cache_board_set_active(uint8_t idx) {
+  if (idx >= s_boards.count) return false;
+  s_boards.active_idx = idx;
+  save_boards();
+  sync_legacy_target();
+  return true;
+}
+
+bool pui_cache_board_root_get(uint8_t idx, pui_board_root_t *out) {
+  if (!out || idx >= s_boards.count) return false;
+  uint32_t key = PUI_PERSIST_BROOT_BASE + (uint32_t)idx;
+  if (!p_exists(key)) return false;
+  pui_board_root_t tmp;
+  if (p_read(key, &tmp, sizeof(tmp)) != (int)sizeof(tmp)) return false;
+  if (tmp.version != 1 || tmp.count > PUI_BOARD_MAX_DEVS) return false;
+  if (memcmp(tmp.mac, s_boards.items[idx].mac, 6) != 0) return false;
+  *out = tmp;
+  return true;
+}
+
+void pui_cache_board_root_put(uint8_t idx, const pui_board_root_t *root) {
+  if (!root || idx >= s_boards.count) return;
+  pui_board_root_t rec = *root;
+  rec.version = 1;
+  if (rec.count > PUI_BOARD_MAX_DEVS) rec.count = PUI_BOARD_MAX_DEVS;
+  memcpy(rec.mac, s_boards.items[idx].mac, 6);
+  p_write(PUI_PERSIST_BROOT_BASE + (uint32_t)idx, &rec, sizeof(rec));
+}
+
+bool pui_ble_parse_vpath(const char *path, int8_t *out_bidx,
+                         char *out_local, size_t local_cap) {
+  if (out_bidx) *out_bidx = -1;
+  if (out_local && local_cap > 0) {
+    strncpy(out_local, (path && path[0]) ? path : "/", local_cap - 1);
+    out_local[local_cap - 1] = '\0';
+  }
+  if (!path || path[0] != '/' || path[1] < '0' || path[1] > '9') return false;
+  int val = 0;
+  const char *p = path + 1;
+  while (*p >= '0' && *p <= '9') {
+    if (val < 100) val = val * 10 + (*p - '0');
+    p++;
+  }
+  if (*p != '\0' && *p != '/') return false;
+  if (out_bidx) *out_bidx = (int8_t)(val > 127 ? 127 : val);
+  if (out_local && local_cap > 0) {
+    const char *lp = (*p == '/') ? p : "/";
+    strncpy(out_local, lp, local_cap - 1);
+    out_local[local_cap - 1] = '\0';
+  }
+  return true;
+}
+#endif

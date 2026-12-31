@@ -58,16 +58,20 @@ function b64EncodeBytes(bytes) {
 function normalizeConfig(raw) {
   var c = raw || {};
   var boards = [];
+  var seenIds = {};
   if (c.boards && c.boards.length) {
     for (var i = 0; i < c.boards.length; i++) {
       var b = c.boards[i];
       if (!b || !b.host) continue;
       var info = bcMod.normalizeHostInfo(b.host);
       if (!info.host) continue;
+      var bid = String(b.id || ('b' + i));
+      if (seenIds[bid]) bid = 'b' + i + '_' + boards.length;
+      seenIds[bid] = true;
       boards.push({
-        id: b.id || ('b' + i),
+        id: bid,
         name: String(b.name || info.host).slice(0, 24),
-        tag: String(b.tag || ('B' + i)).toUpperCase().slice(0, 4),
+        tag: String(b.tag || ('B' + boards.length)).toUpperCase().slice(0, 4),
         host: (info.secure ? 'https://' : '') + info.host,
         enabled: b.enabled !== false
       });
@@ -84,7 +88,7 @@ function normalizeConfig(raw) {
     });
   }
   if (!boards.length) {
-    boards.push({ id: 'b0', name: 'BTGW Bench', tag: 'RP2', host: DEFAULT_HOST, enabled: true });
+    boards.push({ id: 'b0', name: 'Fruit Jam', tag: 'FJ', host: DEFAULT_HOST, enabled: true });
   }
   var mode = (c.mode === 'ble' || c.mode === 'pkjs' || c.mode === 'auto') ? c.mode : 'auto';
   var power = (c.power === 'eco' || c.power === 'live' || c.power === 'balanced') ? c.power : 'balanced';
@@ -448,11 +452,13 @@ WatchBridge.prototype.onWebviewClosed = function (responseStr) {
     if (!got) return;
     this.cfg = normalizeConfig(got);
     this._saveConfig();
+    this.lastSent = {};
     this.agg.configure(this.cfg.boards, this.cfg.power);
     if (this.cfg.mode === 'ble') {
       this.pauseAll();
     } else if (!this.standby) {
       this.agg.resume();
+      this.enqueueWatchJson(JSON.stringify({ evt: 'pui.tree', data: { rev: this.agg.treeRev } }));
     }
     // Always push transport mode preference to watch (even if PKJS is about to pause)
     this.sendToWatch({ PUI_CFG_MODE: this.cfg.mode });

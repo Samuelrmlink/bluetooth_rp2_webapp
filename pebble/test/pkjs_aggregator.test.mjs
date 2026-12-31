@@ -9,7 +9,7 @@ const pkjsDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '.
 
 const { BoardClient, BACKOFF_LADDER } = require(path.join(pkjsDir, 'board_client.js'));
 const { PuiAggregator } = require(path.join(pkjsDir, 'aggregator.js'));
-const { WatchBridge, b64DecodeBytes, b64EncodeBytes, isRoutineZeroErrorDiag } = require(path.join(pkjsDir, 'index.js'));
+const { WatchBridge, normalizeConfig, b64DecodeBytes, b64EncodeBytes, isRoutineZeroErrorDiag } = require(path.join(pkjsDir, 'index.js'));
 const settingsPage = require(path.join(pkjsDir, 'settings.js'));
 
 // ---- Deterministic Virtual Clock & Mock Network Harness ----
@@ -789,4 +789,286 @@ test('Lifecycle: standby/pause/bye/3x-NACK teardown, idle/wake cadence, offline 
   assert.equal(bridge.standby, true);
   assert.equal(net.openSockets.size, 0);
   assert.equal(clock.activeCount(), 0);
+});
+
+// ---- Test 6: 4-Board Overlapping IDs, Exact Routing (open/act/graph.*), Partial/Full Offline & Error ID Preservation ----
+
+test('4-board overlapping device IDs, exact per-board routing (open/act/graph.*), offline resilience, and req.id preservation', () => {
+  const clock = new VirtualClock(20000);
+  const storage = new MemoryStorage();
+  const opLog = [];
+
+  const handlers = {
+    '10.255.255.32': {
+      manualWsOpen: true,
+      offline: false,
+      onOp(op, params) {
+        opLog.push({ board: 0, op, params });
+        if (op === 'pui.home') {
+          return {
+            deck: [['meter', 'm_0']],
+            items: [{
+              mod: 'meter', wid: 'm_0', title: 'KM003C', target: '/meter/m_0',
+              icon: 10, hash: 101, s: { el: [{ type: 'text' }] }, v: { t: [[0, '20.0V']] }
+            }]
+          };
+        }
+        if (op === 'pui.open' && params.path === '/') {
+          return {
+            hit: false, path: '/', hash: 10,
+            s: { kind: 'menu', title: 'BTGW Root', rows: [{ id: 0, title: 'KM003C', to: '/meter/m_0', lo: '/meter/m_0/opts', ih: 1111 }] },
+            v: {}
+          };
+        }
+        if (op === 'pui.open' && params.path === '/meter/m_0') {
+          return { hit: false, path: '/meter/m_0', hash: 11, s: { kind: 'canvas', title: 'KM003C', el: [] }, v: {} };
+        }
+        if (op === 'pui.act') return { ok: true, board: 0, path: params.path, gpath: params.gpath };
+        if (op === 'graph.window') return { samples: [1, 2, 3], path: params.path };
+        return { ok: true };
+      }
+    },
+    '10.255.255.23': {
+      manualWsOpen: true,
+      offline: false,
+      onOp(op, params) {
+        opLog.push({ board: 1, op, params });
+        if (op === 'pui.home') {
+          return {
+            deck: [['meter', 'm_0'], ['anker', 'c1000_0']],
+            items: [
+              { mod: 'meter', wid: 'm_0', title: 'KM003C', target: '/meter/m_0', icon: 10, hash: 201, s: { el: [{ type: 'text' }] }, v: { t: [[0, '5.0V']] } },
+              { mod: 'anker', wid: 'c1000_0', title: 'SOLIX C1000', target: '/anker/c1000_0', icon: 2, hash: 202, s: { el: [{ type: 'bar' }] }, v: { b: [[0, 75, 204, '75%']] } }
+            ]
+          };
+        }
+        if (op === 'pui.open' && params.path === '/') {
+          return {
+            hit: false, path: '/', hash: 20,
+            s: {
+              kind: 'menu', title: 'BTGW Root',
+              rows: [
+                { id: 0, title: 'KM003C', open: '/meter/m_0' },
+                { id: 1, title: 'C1000', open: '/anker/c1000_0' }
+              ]
+            },
+            v: {}
+          };
+        }
+        if (op === 'pui.act' && params.id === 999) return { __error: 'bad_param' };
+        if (op === 'pui.act') return { ok: true, board: 1, path: params.path };
+        if (op === 'graph.query') return { board: 1, mod: params.mod };
+        return { ok: true };
+      }
+    },
+    '10.255.255.33': {
+      manualWsOpen: true,
+      offline: false,
+      onOp(op, params) {
+        opLog.push({ board: 2, op, params });
+        if (op === 'pui.home') {
+          return {
+            deck: [['anker', 'c1000_0']],
+            items: [{
+              mod: 'anker', wid: 'c1000_0', title: 'SOLIX C1000', target: '/anker/c1000_0',
+              icon: 2, hash: 301, s: { el: [{ type: 'bar' }] }, v: { b: [[0, 50, 204, '50%']] }
+            }]
+          };
+        }
+        if (op === 'pui.open' && params.path === '/') {
+          return {
+            hit: false, path: '/', hash: 30,
+            s: { kind: 'menu', title: 'BTGW Root', rows: [{ id: 0, title: 'C1000', open: '/anker/c1000_0' }] },
+            v: {}
+          };
+        }
+        if (op === 'pui.act') return { ok: true, board: 2, path: params.path };
+        return { ok: true };
+      }
+    },
+    '10.255.255.34': {
+      manualWsOpen: true,
+      offline: true,
+      onOp() { return { ok: true }; }
+    }
+  };
+
+  const net = createMockNetwork(handlers);
+  const pushedFrames = [];
+  const agg = new PuiAggregator({
+    boards: [
+      { id: 'b0', name: 'Fruit Jam', tag: 'FJ', host: '10.255.255.32', enabled: true },
+      { id: 'b1', name: 'RP2 Webapp', tag: 'RP2', host: '10.255.255.23', enabled: true },
+      { id: 'b2', name: 'Lab C5', tag: 'C5', host: '10.255.255.33', enabled: true },
+      { id: 'b3', name: 'Desk C6', tag: 'C6', host: '10.255.255.34', enabled: true }
+    ],
+    XMLHttpRequest: net.MockXHR,
+    WebSocket: net.MockWebSocket,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    now: clock.now,
+    storage,
+    sendFrame: (txt) => pushedFrames.push(JSON.parse(txt))
+  });
+  agg.resume();
+
+  // 1. pui.home merges overlapping meter/m_0 (boards 0 & 1) and anker/c1000_0 (boards 1 & 2), tolerating offline board 3
+  let reply = null;
+  agg.handleWatchRpc({ id: 101, op: 'pui.home', params: {} }, (r) => { reply = r; });
+  assert.equal(reply.id, 101);
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.result.deck, [
+    ['0:meter', 'm_0'],
+    ['1:meter', 'm_0'],
+    ['1:anker', 'c1000_0'],
+    ['2:anker', 'c1000_0']
+  ]);
+  assert.equal(reply.result.items[0].title, 'FJ KM003C');
+  assert.equal(reply.result.items[1].title, 'RP2 KM003C');
+  assert.equal(reply.result.items[2].title, 'RP2 SOLIX C1000');
+  assert.equal(reply.result.items[3].title, 'C5 SOLIX C1000');
+
+  // 2. Merged Root "/" rewrites both `to` + `lo` and `open`, tags each row, and marks offline board 3
+  agg.handleWatchRpc({ id: 102, op: 'pui.open', params: { path: '/', have: 0 } }, (r) => { reply = r; });
+  assert.equal(reply.ok, true);
+  const rows = reply.result.s.rows;
+  assert.equal(rows.length, 5); // 1 (b0) + 2 (b1) + 1 (b2) + 1 offline (b3)
+  assert.equal(rows[0].to, '/0/meter/m_0');
+  assert.equal(rows[0].lo, '/0/meter/m_0/opts');
+  assert.equal(rows[0].badge, 'FJ');
+  assert.equal(rows[1].open, '/1/meter/m_0');
+  assert.equal(rows[1].badge, 'RP2');
+  assert.equal(rows[3].open, '/2/anker/c1000_0');
+  assert.equal(rows[3].badge, 'C5');
+  assert.equal(rows[4].sub, 'Offline');
+  assert.equal(rows[4].open, '/3');
+
+  // Opening board submenu /2 sets title to Board 2's name
+  agg.handleWatchRpc({ id: 103, op: 'pui.open', params: { path: '/2', have: 0 } }, (r) => { reply = r; });
+  assert.equal(reply.result.path, '/2');
+  assert.equal(reply.result.s.title, 'Lab C5');
+
+  // 3. pui.act routes to exact owning board and strips both path & gpath prefixes
+  opLog.length = 0;
+  agg.handleWatchRpc({ id: 104, op: 'pui.act', params: { path: '/0/meter/m_0/y0', gpath: '/0/meter/m_0', id: 'max', val: 250 } }, (r) => { reply = r; });
+  assert.equal(opLog[opLog.length - 1].board, 0);
+  assert.equal(opLog[opLog.length - 1].params.path, '/meter/m_0/y0');
+  assert.equal(opLog[opLog.length - 1].params.gpath, '/meter/m_0');
+
+  agg.handleWatchRpc({ id: 105, op: 'pui.act', params: { path: '/2/anker/c1000_0', id: 11 } }, (r) => { reply = r; });
+  assert.equal(opLog[opLog.length - 1].board, 2);
+  assert.equal(opLog[opLog.length - 1].params.path, '/anker/c1000_0');
+
+  // Protocol error preserves the watch's exact req.id (106), NOT BoardClient's internal id!
+  agg.handleWatchRpc({ id: 106, op: 'pui.act', params: { path: '/1/anker/c1000_0', id: 999 } }, (r) => { reply = r; });
+  assert.equal(reply.id, 106);
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error.code, 'bad_param');
+
+  // Out-of-range board index returns not_found with watch req.id
+  agg.handleWatchRpc({ id: 107, op: 'pui.act', params: { path: '/9/meter/m_0', id: 1 } }, (r) => { reply = r; });
+  assert.equal(reply.id, 107);
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error.code, 'not_found');
+
+  // 4. Generic graph.* pass-through routes by path or mod prefix and strips prefixes
+  agg.handleWatchRpc({ id: 108, op: 'graph.window', params: { path: '/0/meter/m_0', count: 64 } }, (r) => { reply = r; });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.result.path, '/meter/m_0');
+  assert.equal(opLog[opLog.length - 1].board, 0);
+
+  agg.handleWatchRpc({ id: 109, op: 'graph.query', params: { mod: '1:meter', wid: 'm_0' } }, (r) => { reply = r; });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.result.board, 1);
+  assert.equal(reply.result.mod, 'meter');
+
+  // 5. pui.tree on focused board 0 invalidates rootMenu and emits virtual pui.tree rev
+  agg.handleWatchRpc({ id: 110, op: 'pui.open', params: { path: '/0/meter/m_0' } }, () => {});
+  handlers['10.255.255.32'].lastWs.triggerOpen();
+  pushedFrames.length = 0;
+  handlers['10.255.255.32'].lastWs.pushEvent('pui.tree', { rev: 5 });
+  assert.equal(pushedFrames.length, 1);
+  assert.equal(pushedFrames[0].evt, 'pui.tree');
+  assert.equal(agg.boards[0].rootMenu, null);
+
+  // 6. All boards offline -> pui.home returns ok:false offline (with watch req.id) and keeps poll timer
+  handlers['10.255.255.32'].offline = true;
+  handlers['10.255.255.23'].offline = true;
+  handlers['10.255.255.33'].offline = true;
+  agg.handleWatchRpc({ id: 111, op: 'pui.home', params: {} }, (r) => { reply = r; });
+  assert.equal(reply.id, 111);
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error.code, 'offline');
+  assert.equal(agg.hasAnyTimer(), true);
+  agg.pause();
+});
+
+// ---- Test 7: Settings Presets (.32 FJ & .23 RP2), HTTPS Preservation & Live Reconfig ----
+
+test('Settings presets (.32 Fruit Jam, .23 RP2), HTTPS preservation, ID dedup, and live webview reconfig', () => {
+  const url = settingsPage({
+    boards: [
+      { id: 'b0', name: 'Fruit Jam', tag: 'FJ', host: '10.255.255.32', enabled: true },
+      { id: 'b1', name: 'RP2 Webapp', tag: 'RP2', host: '10.255.255.23', enabled: true }
+    ],
+    mode: 'pkjs',
+    power: 'balanced'
+  });
+  const html = decodeURIComponent(url.slice('data:text/html;charset=utf-8,'.length));
+  assert.ok(html.includes('Fruit Jam'));
+  assert.ok(html.includes('10.255.255.32'));
+  assert.ok(html.includes('10.255.255.23'));
+  assert.ok(html.includes('Test All'));
+  assert.ok(html.includes('oninput='));
+  assert.ok(html.includes('https://'));
+
+  // normalizeConfig preserves https:// and deduplicates colliding IDs
+  const norm = normalizeConfig({
+    boards: [
+      { id: 'dup', name: 'Secure GW', tag: 'sec', host: 'https://gw.example.com:8443/ws', enabled: true },
+      { id: 'dup', name: 'RP2', tag: 'rp2', host: '10.255.255.23', enabled: true },
+      { id: 'dis', name: 'Off', tag: 'off', host: '10.255.255.34', enabled: false }
+    ],
+    mode: 'pkjs',
+    power: 'live'
+  });
+  assert.equal(norm.boards.length, 3);
+  assert.equal(norm.boards[0].host, 'https://gw.example.com:8443');
+  assert.equal(norm.boards[0].tag, 'SEC');
+  assert.notEqual(norm.boards[0].id, norm.boards[1].id);
+  assert.equal(norm.boards[2].enabled, false);
+
+  // WatchBridge onWebviewClosed pushes pui.tree + PUI_CFG_MODE when active
+  const clock = new VirtualClock();
+  const storage = new MemoryStorage();
+  const pebble = createMockPebble();
+  const net = createMockNetwork({});
+  const bridge = new WatchBridge({
+    Pebble: pebble,
+    storage,
+    XMLHttpRequest: net.MockXHR,
+    WebSocket: net.MockWebSocket,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    now: clock.now
+  });
+  bridge.onAppMessage({ PUI_CTL: 'resume' });
+  pebble.sent.length = 0;
+
+  const resp = encodeURIComponent(JSON.stringify({
+    boards: [
+      { id: 'b0', name: 'Fruit Jam', tag: 'FJ', host: '10.255.255.32', enabled: true },
+      { id: 'b1', name: 'RP2 Webapp', tag: 'RP2', host: '10.255.255.23', enabled: true }
+    ],
+    mode: 'pkjs',
+    power: 'live'
+  }));
+  bridge.onWebviewClosed(resp);
+  assert.equal(bridge.agg.boards.length, 2);
+  assert.equal(bridge.agg.boards[1].host, '10.255.255.23');
+  const treeMsg = pebble.sent.find((m) => m.PUI_MSG && JSON.parse(m.PUI_MSG).evt === 'pui.tree');
+  const modeMsg = pebble.sent.find((m) => m.PUI_CFG_MODE === 'pkjs');
+  assert.ok(treeMsg, 'Reconfiguring boards while active must emit pui.tree');
+  assert.ok(modeMsg, 'Reconfiguring settings must push PUI_CFG_MODE');
+  bridge.pauseAll();
 });

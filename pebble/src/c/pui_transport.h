@@ -62,6 +62,11 @@ void pui_transport_set_pref(pui_xport_pref_t pref);
 void pui_transport_reconnect(void);
 void pui_transport_ble_scan_start(bool auto_connect);
 void pui_transport_ble_connect_idx(uint8_t idx);
+#if PUI_MULTI_BLE_BOARDS
+int8_t pui_transport_ble_active_board(void);
+bool   pui_transport_ble_connect_board(uint8_t board_idx);
+bool   pui_transport_ble_remove_board(uint8_t board_idx);
+#endif
 
 uint8_t                 pui_transport_scan_count(void);
 const pui_scan_board_t *pui_transport_scan_item(uint8_t idx);

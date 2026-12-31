@@ -932,6 +932,11 @@ static const BLECentralHandlers *g_ble_h = NULL;
 static bool g_ble_is_open = false;
 static uint32_t g_last_scan_ms = 0;
 static BLECentralStatus g_ble_open_rc = BLECentralStatusOk;
+static BLECentralStatus g_ble_connect_rc = BLECentralStatusOk;
+static uint8_t g_last_connect_mac[6];
+static int g_connect_count = 0;
+static int g_disconnect_count = 0;
+static int g_ch_close_count = 0;
 
 static BLECentralStatus ble_central_open(const BLECentralHandlers *h, void *ctx) {
   (void)ctx;
@@ -943,8 +948,14 @@ static BLECentralStatus ble_central_open(const BLECentralHandlers *h, void *ctx)
 static void ble_central_close(void) { g_ble_is_open = false; g_ble_h = NULL; }
 static BLECentralStatus ble_central_scan_start(uint32_t ms) { g_last_scan_ms = ms; return BLECentralStatusOk; }
 static void ble_central_scan_stop(void) {}
-static BLECentralStatus ble_central_connect(const BLECentralAddress *a, uint32_t ms) { (void)a; (void)ms; return BLECentralStatusOk; }
-static void ble_central_disconnect(void) {}
+static BLECentralStatus ble_central_connect(const BLECentralAddress *a, uint32_t ms) {
+  (void)ms;
+  if (a) memcpy(g_last_connect_mac, a->bytes, 6);
+  g_connect_count++;
+  return g_ble_connect_rc;
+}
+static void ble_central_disconnect(void) { g_disconnect_count++; }
+static BLECentralStatus ble_central_channel_close(void) { g_ch_close_count++; return BLECentralStatusOk; }
 static BLECentralStatus ble_central_channel_open_with_max_length(const Uuid *s, const Uuid *w, const Uuid *r, size_t m) {
   (void)s; (void)w; (void)r; (void)m; return BLECentralStatusOk;
 }
@@ -1091,6 +1102,185 @@ static int test_auto_failover_and_pui_ctl(void) {
   return 0;
 }
 
+static int test_watch_multiboard_persistence_and_routing(void) {
+  /* Reset simulated persist flash cleanly */
+  pui_cache_init();
+  pui_cache_clear_all();
+  while (pui_cache_boards_get()->count > 0) {
+    CHECK(pui_cache_board_remove(0));
+  }
+
+  /* 1. Legacy target_mac migration on boot */
+  pui_settings_t *st = pui_cache_settings_mut();
+  const uint8_t mac0[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03 };
+  memcpy(st->target_mac, mac0, 6);
+  st->target_addr_type = 0;
+  st->has_target_mac = 1;
+  strncpy(st->target_name, "BTGW-FJ", sizeof(st->target_name) - 1);
+  pui_cache_settings_save();
+  /* Re-init should migrate legacy MAC into board 0 with auto-tag "FJ" */
+  pui_cache_init();
+  CHECK(pui_cache_boards_get()->count == 1);
+  CHECK(memcmp(pui_cache_boards_get()->items[0].mac, mac0, 6) == 0);
+  CHECK(strcmp(pui_cache_boards_get()->items[0].tag, "FJ") == 0);
+
+  /* 2. Add boards up to PUI_MAX_BOARDS (6), verify auto-tags + collision disambiguation + cap */
+  const uint8_t mac1[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x04 };
+  const uint8_t mac2[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x05 };
+  const uint8_t mac3[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x06 };
+  const uint8_t mac4[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x07 };
+  const uint8_t mac5[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x08 };
+  const uint8_t mac6[6] = { 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x09 };
+
+  CHECK(pui_cache_board_upsert(mac1, 0, "BTGW_RP2", NULL, PUI_BOARD_FLAG_PUI_SVC, 100u) == 1);
+  CHECK(strcmp(pui_cache_boards_get()->items[1].tag, "RP2") == 0);
+  /* Duplicate tag "FJ" gets disambiguated */
+  CHECK(pui_cache_board_upsert(mac2, 1, "BTGW-FJ", NULL, PUI_BOARD_FLAG_PUI_SVC, 200u) == 2);
+  CHECK(strcmp(pui_cache_boards_get()->items[2].tag, "FJ") != 0);
+  CHECK(pui_cache_board_upsert(mac3, 0, "BTGW Lab", "C5", PUI_BOARD_FLAG_PUI_SVC, 300u) == 3);
+  CHECK(strcmp(pui_cache_boards_get()->items[3].tag, "C5") == 0);
+  CHECK(pui_cache_board_upsert(mac4, 0, "BTGW Desk", "C6", PUI_BOARD_FLAG_PUI_SVC, 400u) == 4);
+  CHECK(pui_cache_board_upsert(mac5, 0, "BTGW Six", "B6", PUI_BOARD_FLAG_PUI_SVC, 500u) == 5);
+  CHECK(pui_cache_boards_get()->count == PUI_MAX_BOARDS);
+  /* 7th distinct board rejected cleanly */
+  CHECK(pui_cache_board_upsert(mac6, 0, "Overflow", NULL, 0, 600u) == -1);
+  /* Updating existing board 1 in place succeeds */
+  CHECK(pui_cache_board_upsert(mac1, 0, "RP2 Webapp", NULL, PUI_BOARD_FLAG_PUI_SVC, 700u) == 1);
+  CHECK(strcmp(pui_cache_boards_get()->items[1].name, "RP2 Webapp") == 0);
+
+  /* 3. Per-board cached root device list persists across simulated reboot */
+  pui_board_root_t r0, r2, got;
+  memset(&r0, 0, sizeof(r0));
+  r0.count = 2;
+  strncpy(r0.devs[0].title, "KM003C", sizeof(r0.devs[0].title) - 1);
+  strncpy(r0.devs[0].path, "/meter/m_0", sizeof(r0.devs[0].path) - 1);
+  r0.devs[0].icon_id = 10;
+  strncpy(r0.devs[1].title, "System", sizeof(r0.devs[1].title) - 1);
+  strncpy(r0.devs[1].path, "/sys", sizeof(r0.devs[1].path) - 1);
+  pui_cache_board_root_put(0, &r0);
+
+  memset(&r2, 0, sizeof(r2));
+  r2.count = 1;
+  strncpy(r2.devs[0].title, "SOLIX C1000", sizeof(r2.devs[0].title) - 1);
+  strncpy(r2.devs[0].path, "/anker/c1000_0", sizeof(r2.devs[0].path) - 1);
+  pui_cache_board_root_put(2, &r2);
+
+  /* Simulate watchapp restart */
+  pui_cache_init();
+  CHECK(pui_cache_boards_get()->count == PUI_MAX_BOARDS);
+  CHECK(pui_cache_board_root_get(0, &got) && got.count == 2);
+  CHECK(strcmp(got.devs[0].path, "/meter/m_0") == 0);
+  CHECK(pui_cache_board_root_get(2, &got) && got.count == 1);
+  CHECK(strcmp(got.devs[0].path, "/anker/c1000_0") == 0);
+
+  /* 4. Remove board 1 -> board 2 shifts to slot 1 along with its cached root! */
+  CHECK(pui_cache_board_remove(1));
+  CHECK(pui_cache_boards_get()->count == PUI_MAX_BOARDS - 1);
+  CHECK(memcmp(pui_cache_boards_get()->items[1].mac, mac2, 6) == 0);
+  CHECK(pui_cache_board_root_get(1, &got) && got.count == 1);
+  CHECK(strcmp(got.devs[0].path, "/anker/c1000_0") == 0);
+
+  /* 5. Virtual path parser for Direct BLE device-to-board routing */
+  int8_t bidx = -1;
+  char local[32];
+  CHECK(pui_ble_parse_vpath("/0/meter/m_0", &bidx, local, sizeof(local)));
+  CHECK(bidx == 0 && strcmp(local, "/meter/m_0") == 0);
+  CHECK(pui_ble_parse_vpath("/2", &bidx, local, sizeof(local)));
+  CHECK(bidx == 2 && strcmp(local, "/") == 0);
+  CHECK(pui_ble_parse_vpath("/12/anker/c1000_0", &bidx, local, sizeof(local)));
+  CHECK(bidx == 12 && strcmp(local, "/anker/c1000_0") == 0);
+  CHECK(!pui_ble_parse_vpath("/", &bidx, local, sizeof(local)));
+  CHECK(bidx == -1 && strcmp(local, "/") == 0);
+  CHECK(!pui_ble_parse_vpath("/meter/m_0", &bidx, local, sizeof(local)));
+  CHECK(bidx == -1 && strcmp(local, "/meter/m_0") == 0);
+  return 0;
+}
+
+static int test_ble_multiboard_switch_and_scan_fallback(void) {
+  memset(g_mock_timers, 0, sizeof(g_mock_timers));
+  g_ctl_log_n = 0;
+  g_ble_open_rc = BLECentralStatusOk;
+  g_ble_connect_rc = BLECentralStatusOk;
+  g_connect_count = 0;
+  g_disconnect_count = 0;
+  g_ch_close_count = 0;
+  memset(g_last_connect_mac, 0, sizeof(g_last_connect_mac));
+
+  pui_cache_init();
+  while (pui_cache_boards_get()->count > 0) CHECK(pui_cache_board_remove(0));
+
+  const uint8_t macA[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x0A };
+  const uint8_t macB[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x0B };
+  const uint8_t macC[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x0C };
+  CHECK(pui_cache_board_upsert(macA, 0, "BTGW-FJ", "FJ", PUI_BOARD_FLAG_PUI_SVC, 10u) == 0);
+  CHECK(pui_cache_board_upsert(macB, 0, "BTGW-RP2", "RP2", PUI_BOARD_FLAG_PUI_SVC, 20u) == 1);
+  CHECK(pui_cache_board_upsert(macC, 0, "BTGW-C5", "C5", PUI_BOARD_FLAG_PUI_SVC, 30u) == 2);
+  CHECK(pui_cache_board_set_active(0));
+
+  pui_cache_settings_mut()->xport_pref = PUI_XPORT_PREF_AUTO;
+  pui_cache_settings_save();
+
+  /* 1. Startup auto-scan: active board A is missing, but saved boards B (-70) & C (-52) are seen -> connects to C on scan_done! */
+  pui_transport_init(mock_tr_rx, mock_tr_state);
+  CHECK(pui_transport_kind() == PUI_XPORT_BLE);
+  CHECK(pui_transport_state() == PUI_LINK_SCANNING);
+
+  const uint8_t adv_name_b[] = { 9, 0x09, 'B','T','G','W','-','R','P','2' };
+  const uint8_t adv_name_c[] = { 8, 0x09, 'B','T','G','W','-','C','5' };
+  BLECentralAdvertisement aB = { .address = { 0, {0x11,0x22,0x33,0x44,0x55,0x0B} }, .rssi = -70, .connectable = true, .length = sizeof(adv_name_b), .data = adv_name_b };
+  BLECentralAdvertisement aC = { .address = { 0, {0x11,0x22,0x33,0x44,0x55,0x0C} }, .rssi = -52, .connectable = true, .length = sizeof(adv_name_c), .data = adv_name_c };
+  g_ble_h->scan_report(&aB, NULL);
+  g_ble_h->scan_report(&aC, NULL);
+  CHECK(g_connect_count == 0); /* waited for active board A until scan timeout */
+
+  g_ble_h->scan_done(BLECentralScanDoneTimeout, NULL);
+  CHECK(pui_transport_kind() == PUI_XPORT_BLE); /* did NOT fail over to PKJS! */
+  CHECK(g_connect_count == 1);
+  CHECK(memcmp(g_last_connect_mac, macC, 6) == 0);
+  CHECK(pui_transport_ble_active_board() == 2);
+
+  /* Finish connect + channel open + sys.sub handshake on Board C */
+  BLECentralConnectionInfo ci;
+  memcpy(ci.address.bytes, macC, 6);
+  g_ble_h->connected(&ci, NULL);
+  g_ble_h->channel_opened(NULL);
+  char sub_ok[64];
+  snprintf(sub_ok, sizeof(sub_ok), "{\"id\":%lu,\"ok\":true,\"result\":{\"proto\":2}}", (unsigned long)s_tr.sub_rpc_id);
+  g_ble_h->channel_message((const uint8_t *)sub_ok, strlen(sub_ok), NULL);
+  CHECK(pui_transport_state() == PUI_LINK_READY);
+
+  /* 2. Seamless BLE switch from Board C (2) -> Board A (0): closes channel, disconnects, connects to macA! */
+  CHECK(pui_transport_ble_connect_board(0));
+  CHECK(g_ch_close_count == 1 && g_disconnect_count >= 1);
+  g_ble_h->disconnected(BLECentralDisconnectReasonLocal, NULL);
+  CHECK(pui_transport_kind() == PUI_XPORT_BLE);
+  CHECK(memcmp(g_last_connect_mac, macA, 6) == 0);
+  CHECK(pui_transport_ble_active_board() == 0);
+
+  memcpy(ci.address.bytes, macA, 6);
+  g_ble_h->connected(&ci, NULL);
+  g_ble_h->channel_opened(NULL);
+  snprintf(sub_ok, sizeof(sub_ok), "{\"id\":%lu,\"ok\":true,\"result\":{\"proto\":2}}", (unsigned long)s_tr.sub_rpc_id);
+  g_ble_h->channel_message((const uint8_t *)sub_ok, strlen(sub_ok), NULL);
+  CHECK(pui_transport_state() == PUI_LINK_READY);
+
+  /* 3. Switching to an offline board reports PUI_LINK_ERROR without failing over to PKJS */
+  g_ble_connect_rc = BLECentralStatusError;
+  CHECK(pui_transport_ble_connect_board(1));
+  g_ble_h->disconnected(BLECentralDisconnectReasonLocal, NULL);
+  CHECK(pui_transport_kind() == PUI_XPORT_BLE);
+  CHECK(pui_transport_state() == PUI_LINK_ERROR);
+  g_ble_connect_rc = BLECentralStatusOk;
+
+  /* 4. Removing active board disconnects cleanly and updates saved board list */
+  CHECK(pui_transport_ble_remove_board(1));
+  CHECK(pui_cache_boards_get()->count == 2);
+  CHECK(pui_cache_board_find_mac(macB) == -1);
+
+  pui_transport_deinit();
+  return 0;
+}
+
 int main(void) {
   if (test_fnv1a()) return 1;
   if (test_base64()) return 1;
@@ -1104,6 +1294,8 @@ int main(void) {
   if (test_graph_yscale_color_style_and_preview_modal()) return 1;
   if (test_multiboard_paths_and_widgets()) return 1;
   if (test_auto_failover_and_pui_ctl()) return 1;
+  if (test_watch_multiboard_persistence_and_routing()) return 1;
+  if (test_ble_multiboard_switch_and_scan_fallback()) return 1;
   printf("ALL %d PUI HOST TESTS PASSED!\n", g_pass);
   return 0;
 }

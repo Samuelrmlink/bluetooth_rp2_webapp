@@ -102,6 +102,9 @@ PuiAggregator.prototype.configure = function (boardCfgs, power) {
   this.pause();
   if (power && POWER_PROFILES[power]) this.power = power;
   this.boards = [];
+  this._lastWidgetVals = {};
+  this._iconOwner = {};
+  this.treeRev++;
   for (var i = 0; i < boardCfgs.length; i++) {
     var c = boardCfgs[i];
     if (!c || c.enabled === false || !c.host) continue;
@@ -121,6 +124,15 @@ PuiAggregator.prototype.configure = function (boardCfgs, power) {
     this.boards.push(client);
   }
   this.paused = wasPaused;
+};
+
+PuiAggregator.prototype._errorReply = function (reqId, raw, fallbackCode) {
+  if (raw && typeof raw === 'object' && raw.ok === false) {
+    var out = cloneJson(raw);
+    out.id = reqId;
+    return out;
+  }
+  return { id: reqId, ok: false, error: { code: fallbackCode || 'offline' } };
 };
 
 PuiAggregator.prototype.isMulti = function () {
@@ -597,15 +609,23 @@ PuiAggregator.prototype._pollHomeDiff = function () {
   this._fetchAllHomes(null, function (boardHomes) {
     if (self.paused || self.viewMode !== 'home') return;
     var items = self._collectHomeItems(boardHomes);
+    var newKeySeen = false;
     for (var i = 0; i < items.length; i++) {
       var it = items[i];
       var key = it.mod + '/' + it.wid;
       var vStr = JSON.stringify(it.v || {});
+      if (!Object.prototype.hasOwnProperty.call(self._lastWidgetVals, key)) {
+        newKeySeen = true;
+      }
       if (self._lastWidgetVals[key] === vStr) continue;
       self._lastWidgetVals[key] = vStr;
       var patch = cloneJson(it.v || {});
       patch.w = [it.mod, it.wid];
       self._sendFrame(JSON.stringify({ evt: 'pui.patch', data: patch }));
+    }
+    if (newKeySeen && self.isMulti()) {
+      self.treeRev++;
+      self._sendFrame(JSON.stringify({ evt: 'pui.tree', data: { rev: self.treeRev } }));
     }
     self._scheduleHomePoll();
   });
@@ -649,7 +669,16 @@ PuiAggregator.prototype._handleOpenMergedRoot = function (reqId, haveHash, reply
           var row = cloneJson(br.rows[j]);
           row.id = rid++;
           self._noteIcon(i, row.icon);
-          row.open = self.prefixPath(i, row.open || '/sys');
+          self._noteIcon(i, row.ih);
+          if (row.open) {
+            row.open = self.prefixPath(i, row.open);
+          } else if (row.to) {
+            row.to = self.prefixPath(i, row.to);
+          } else {
+            row.open = self.prefixPath(i, '/sys');
+          }
+          if (row.lo) row.lo = self._rewriteNavTarget(i, row.lo);
+          if (row.lopen) row.lopen = self._rewriteNavTarget(i, row.lopen);
           if (b.tag) {
             if (!row.badge) {
               row.badge = b.tag;
@@ -699,7 +728,7 @@ PuiAggregator.prototype._handleOpenMergedRoot = function (reqId, haveHash, reply
     (function (idx) {
       var b = self.boards[idx];
       if (!b.canPollNow()) {
-        boardRows[idx] = b.rootMenu;
+        boardRows[idx] = b.online ? b.rootMenu : null;
         done++;
         if (done === n) finish();
         return;
@@ -828,7 +857,7 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
       sp.stream = false;
       this.boards[0].callOp('pui.home', sp, function (err, res, raw) {
         if (err || !res) {
-          replyCb(raw || { id: id, ok: false, error: { code: 'offline' } });
+          replyCb(self._errorReply(id, raw, 'offline'));
           return;
         }
         if (res.items) {
@@ -846,6 +875,15 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
     }
 
     this._fetchAllHomes(parsedHave.perBoard, function (boardHomes) {
+      var anyOk = false;
+      for (var bi = 0; bi < boardHomes.length; bi++) {
+        if (boardHomes[bi]) { anyOk = true; break; }
+      }
+      if (!anyOk) {
+        replyCb(self._errorReply(id, null, 'offline'));
+        self._scheduleHomePoll();
+        return;
+      }
       var ordered = self._collectHomeItems(boardHomes);
       self._lastWidgetVals = {};
       for (var i = 0; i < ordered.length; i++) {
@@ -941,11 +979,14 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
       localParams.stream = false;
       board.callOp('pui.open', localParams, function (err, res, raw) {
         if (err || !res) {
-          replyCb(raw || { id: id, ok: false, error: { code: 'offline' } });
+          replyCb(self._errorReply(id, raw, 'offline'));
           return;
         }
         var rewritten = self.rewriteOpenResult(bidx, res);
-        if (parsed.isBoardMenu) rewritten.path = '/' + bidx;
+        if (parsed.isBoardMenu) {
+          rewritten.path = '/' + bidx;
+          if (rewritten.s && board.name) rewritten.s.title = board.name;
+        }
         replyCb({ id: id, ok: true, result: rewritten });
       });
       return;
@@ -970,13 +1011,20 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
         outEvt.data = self.rewriteOpenResult(bidx, outEvt.data);
       } else if (outEvt.evt === 'pui.modal' && outEvt.data) {
         outEvt.data = self.rewriteModal(bidx, outEvt.data);
+      } else if (outEvt.evt === 'pui.tree') {
+        board.rootHash = 0;
+        board.rootMenu = null;
+        if (self.isMulti()) {
+          self.treeRev++;
+          outEvt.data = { rev: self.treeRev };
+        }
       }
       self._sendFrame(JSON.stringify(outEvt));
     });
 
     board.sendWsOp('pui.open', localParams, function (err, res, raw) {
       if (err || !res) {
-        replyCb(raw || { id: id, ok: false, error: { code: 'offline' } });
+        replyCb(self._errorReply(id, raw, 'offline'));
         return;
       }
       if (res.hash) {
@@ -990,13 +1038,21 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
 
   if (op === 'pui.act') {
     var ap = this.parseVirtualPath(params.path || '/sys');
+    if (this.isMulti() && !ap.isRoot && (ap.boardIdx < 0 || ap.boardIdx >= this.boards.length)) {
+      replyCb(self._errorReply(id, null, 'not_found'));
+      return;
+    }
     var abidx = (ap.boardIdx >= 0 && ap.boardIdx < this.boards.length) ? ap.boardIdx : 0;
     var actParams = cloneJson(params);
     actParams.path = ap.localPath;
+    if (actParams.gpath) {
+      var agp = this.parseVirtualPath(actParams.gpath);
+      actParams.gpath = agp.localPath;
+    }
     var actBoard = this.boards[abidx];
     actBoard.sendWsOp('pui.act', actParams, function (err, res, raw) {
       if (err || !res) {
-        replyCb(raw || { id: id, ok: false, error: { code: 'offline' } });
+        replyCb(self._errorReply(id, raw, 'offline'));
         return;
       }
       replyCb({ id: id, ok: true, result: self.rewriteActResult(abidx, res) });
@@ -1004,12 +1060,38 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
     return;
   }
 
-  // Generic pass-through to focused board or board 0
+  // Generic pass-through (e.g. graph.*, usb_meter.*, anker.*) routed by path/mod/board or focused board
   var targetIdx = (this.focusedBoardIdx >= 0 && this.focusedBoardIdx < this.boards.length)
       ? this.focusedBoardIdx : 0;
-  this.boards[targetIdx].sendWsOp(op, params, function (err, res, raw) {
+  var fwdParams = cloneJson(params);
+  if (this.isMulti()) {
+    if (typeof fwdParams.board === 'number') {
+      if (fwdParams.board < 0 || fwdParams.board >= this.boards.length) {
+        replyCb(self._errorReply(id, null, 'not_found'));
+        return;
+      }
+      targetIdx = fwdParams.board;
+    } else if (typeof fwdParams.path === 'string' && /^\/\d+(\/|$)/.test(fwdParams.path)) {
+      var gp = this.parseVirtualPath(fwdParams.path);
+      if (gp.boardIdx < 0 || gp.boardIdx >= this.boards.length) {
+        replyCb(self._errorReply(id, null, 'not_found'));
+        return;
+      }
+      targetIdx = gp.boardIdx;
+      fwdParams.path = gp.localPath;
+    } else if (typeof fwdParams.mod === 'string' && /^\d+:/.test(fwdParams.mod)) {
+      var gm = this.parseVirtualMod(fwdParams.mod);
+      if (gm.boardIdx < 0 || gm.boardIdx >= this.boards.length) {
+        replyCb(self._errorReply(id, null, 'not_found'));
+        return;
+      }
+      targetIdx = gm.boardIdx;
+      fwdParams.mod = gm.localMod;
+    }
+  }
+  this.boards[targetIdx].sendWsOp(op, fwdParams, function (err, res, raw) {
     if (err || !res) {
-      replyCb(raw || { id: id, ok: false, error: { code: 'offline' } });
+      replyCb(self._errorReply(id, raw, 'offline'));
       return;
     }
     replyCb({ id: id, ok: true, result: res });

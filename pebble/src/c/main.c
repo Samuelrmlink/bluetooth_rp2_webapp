@@ -65,6 +65,7 @@ typedef enum {
   UTIL_ADD_WIDGET,
   UTIL_BLE_SCAN,
   UTIL_CACHE_STATS,
+  UTIL_BOARDS,
 } util_kind_t;
 
 #define DIAG_PERIOD_MS   30000u
@@ -144,6 +145,12 @@ static struct {
   bool        d_urgent;
   bool        d_local_err_new;
   bool        is_idle;
+#if PUI_MULTI_BLE_BOARDS
+  int8_t      ble_pend_board;
+  bool        ble_pend_bmenu;
+  bool        ble_in_bmenu;
+  char        ble_pend_path[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
+#endif
 
   char        scr_last_path[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
   char        saved_gpath[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
@@ -186,6 +193,13 @@ static bool rpc_take(uint32_t id, rpc_kind_t *out_kind, char out_path[PUI_W_PATH
 /* Forward declarations */
 static void send_pui_home(void);
 static void send_pui_open(const char *path, bool push_nav);
+#if PUI_MULTI_BLE_BOARDS
+static void send_pui_open_raw(const char *wire_path, const char *nav_path, bool push_nav);
+static bool ble_multi_active(void);
+static void ble_cache_root_from_menu(const pui_menu_t *m);
+static void ble_cache_root_from_home(const pui_home_t *h);
+static void ble_build_unified_root(const pui_menu_t *live_root_opt);
+#endif
 static uint32_t send_pui_act(const char *path, const char *id, const char *act,
                              bool has_val, int32_t val, bool has_ok, bool ok);
 static void send_pui_widgets(void);
@@ -414,28 +428,40 @@ static void open_timeout_cb(void *ctx) {
   refresh_active_ui();
 }
 
+#if PUI_MULTI_BLE_BOARDS
+static __attribute__((noinline)) void send_pui_open_raw(const char *wire_path, const char *nav_path, bool push_nav) {
+#else
 static __attribute__((noinline)) void send_pui_open(const char *path, bool push_nav) {
-  if (!path || !path[0]) path = "/";
+  const char *wire_path = path;
+  const char *nav_path = path;
+#endif
+  if (!wire_path || !wire_path[0]) wire_path = "/";
+  if (!nav_path || !nav_path[0]) nav_path = wire_path;
   if (!require_ready()) return;
 
   if (push_nav) {
-    pui_nav_push(&s_nav, path);
+    pui_nav_push(&s_nav, nav_path);
   } else {
-    copy_str(s_nav.want_path, sizeof(s_nav.want_path), path);
+    copy_str(s_nav.want_path, sizeof(s_nav.want_path), nav_path);
   }
 
-  /* Instant cache hit preview if layout is cached */
+  /* Instant cache hit preview if layout is cached (skip raw "/" in BLE multi-board mode) */
   uint32_t have = 0;
-  char *cbuf = malloc(PUI_SCHEMA_MAX_BYTES + 1);
-  if (cbuf) {
-    if (pui_cache_schema_get(path, &have, cbuf, PUI_SCHEMA_MAX_BYTES + 1)) {
-      if (pui_parse_screen(cbuf, strlen(cbuf), &s_screen)) {
-        copy_str(s_screen.path, sizeof(s_screen.path), path);
-        restore_saved_graph_view(false);
-        show_screen_window();
+#if PUI_MULTI_BLE_BOARDS
+  if (!(ble_multi_active() && strcmp(wire_path, "/") == 0))
+#endif
+  {
+    char *cbuf = malloc(PUI_SCHEMA_MAX_BYTES + 1);
+    if (cbuf) {
+      if (pui_cache_schema_get(nav_path, &have, cbuf, PUI_SCHEMA_MAX_BYTES + 1)) {
+        if (pui_parse_screen(cbuf, strlen(cbuf), &s_screen)) {
+          copy_str(s_screen.path, sizeof(s_screen.path), nav_path);
+          restore_saved_graph_view(false);
+          show_screen_window();
+        }
       }
+      free(cbuf);
     }
-    free(cbuf);
   }
 
   uint32_t id = pui_transport_next_id();
@@ -444,9 +470,157 @@ static __attribute__((noinline)) void send_pui_open(const char *path, bool push_
   s_st.open_timer = app_timer_register(4000, open_timeout_cb, NULL);
   int n = snprintf(s_tx_tmp, sizeof(s_tx_tmp),
                    "{\"id\":%lu,\"op\":\"pui.open\",\"params\":{\"path\":\"%s\",\"have\":%lu}}",
-                   (unsigned long)id, path, (unsigned long)have);
-  tx_send_tracked(n, id, RPC_OPEN, path);
+                   (unsigned long)id, wire_path, (unsigned long)have);
+  tx_send_tracked(n, id, RPC_OPEN, nav_path);
 }
+
+#if PUI_MULTI_BLE_BOARDS
+static bool ble_multi_active(void) {
+  return pui_transport_kind() == PUI_XPORT_BLE && pui_cache_boards_get()->count >= 2u;
+}
+
+static void ble_cache_root_from_menu(const pui_menu_t *m) {
+  int8_t bi = pui_transport_ble_active_board();
+  if (!m || bi < 0) return;
+  pui_board_root_t br;
+  memset(&br, 0, sizeof(br));
+  /* Prioritize non-/sys devices first, then /sys if space remains */
+  for (int pass = 0; pass < 2 && br.count < PUI_BOARD_MAX_DEVS; pass++) {
+    for (uint8_t i = 0; i < m->row_count && br.count < PUI_BOARD_MAX_DEVS; i++) {
+      const pui_menu_row_t *r = &m->rows[i];
+      if (!r->target[0]) continue;
+      bool is_sys = (strcmp(r->target, "/sys") == 0);
+      if ((pass == 0 && is_sys) || (pass == 1 && !is_sys)) continue;
+      pui_board_dev_t *d = &br.devs[br.count++];
+      copy_str(d->title, sizeof(d->title), r->title[0] ? r->title : r->target);
+      copy_str(d->path, sizeof(d->path), r->target);
+      d->icon_id = r->icon_id;
+      d->icon_color = r->icon_color;
+    }
+  }
+  pui_cache_board_root_put((uint8_t)bi, &br);
+}
+
+static void ble_cache_root_from_home(const pui_home_t *h) {
+  int8_t bi = pui_transport_ble_active_board();
+  if (!h || h->count == 0 || bi < 0) return;
+  pui_board_root_t existing;
+  if (pui_cache_board_root_get((uint8_t)bi, &existing) && existing.count > 0) return;
+  pui_board_root_t br;
+  memset(&br, 0, sizeof(br));
+  for (uint8_t i = 0; i < h->count && br.count < PUI_BOARD_MAX_DEVS; i++) {
+    const pui_widget_t *w = &h->widgets[i];
+    if (!w->path[0]) continue;
+    pui_board_dev_t *d = &br.devs[br.count++];
+    copy_str(d->title, sizeof(d->title), w->title[0] ? w->title : w->path);
+    copy_str(d->path, sizeof(d->path), w->path);
+    d->icon_id = w->icon_id;
+    d->icon_color = w->color;
+  }
+  if (br.count > 0) pui_cache_board_root_put((uint8_t)bi, &br);
+}
+
+static void ble_build_unified_root(const pui_menu_t *live_root_opt) {
+  if (live_root_opt) ble_cache_root_from_menu(live_root_opt);
+  const pui_board_list_t *bl = pui_cache_boards_get();
+  int8_t active = pui_transport_ble_active_board();
+  bool ready = (pui_transport_state() == PUI_LINK_READY);
+
+  uint16_t total = 0;
+  pui_board_root_t br;
+  for (uint8_t bi = 0; bi < bl->count; bi++) {
+    if (pui_cache_board_root_get(bi, &br) && br.count > 0) total += br.count;
+    else total += 1u;
+  }
+
+  memset(&s_screen, 0, sizeof(s_screen));
+  s_screen.kind = PUI_KIND_MENU;
+  copy_str(s_screen.path, sizeof(s_screen.path), "/");
+  copy_str(s_screen.u.menu.title, sizeof(s_screen.u.menu.title), "All Boards");
+
+  bool flat = (total <= PUI_MAX_MENU_ROWS);
+  uint8_t rn = 0;
+  for (uint8_t bi = 0; bi < bl->count && rn < PUI_MAX_MENU_ROWS; bi++) {
+    const pui_saved_board_t *b = &bl->items[bi];
+    bool is_live = (bi == active && ready);
+    bool has_r = pui_cache_board_root_get(bi, &br) && br.count > 0;
+    if (flat && has_r) {
+      for (uint8_t di = 0; di < br.count && rn < PUI_MAX_MENU_ROWS; di++) {
+        pui_menu_row_t *row = &s_screen.u.menu.rows[rn++];
+        copy_str(row->title, sizeof(row->title), br.devs[di].title);
+        if (is_live) copy_str(row->sub, sizeof(row->sub), b->name);
+        else snprintf(row->sub, sizeof(row->sub), "Switch -> %s", b->tag);
+        copy_str(row->badge, sizeof(row->badge), b->tag);
+        row->badge_color = is_live ? PUI_COLOR_GREEN : PUI_COLOR_COBALT;
+        row->icon_id = br.devs[di].icon_id ? br.devs[di].icon_id : 21;
+        row->icon_color = br.devs[di].icon_color ? br.devs[di].icon_color : PUI_COLOR_CYAN;
+        snprintf(row->target, sizeof(row->target), "/%u%s", (unsigned)bi, br.devs[di].path);
+      }
+    } else {
+      pui_menu_row_t *row = &s_screen.u.menu.rows[rn++];
+      copy_str(row->title, sizeof(row->title), b->name);
+      if (has_r) {
+        snprintf(row->sub, sizeof(row->sub), is_live ? "Live %u devs" : "%u devs · Tap", (unsigned)br.count);
+      } else {
+        copy_str(row->sub, sizeof(row->sub), is_live ? "Connected" : "Tap to connect");
+      }
+      copy_str(row->badge, sizeof(row->badge), b->tag);
+      row->badge_color = is_live ? PUI_COLOR_GREEN : PUI_COLOR_DARK_GRAY;
+      row->icon_id = 8;
+      row->icon_color = is_live ? PUI_COLOR_GREEN : PUI_COLOR_CYAN;
+      snprintf(row->target, sizeof(row->target), "/%u", (unsigned)bi);
+    }
+  }
+  s_screen.u.menu.row_count = rn;
+  show_screen_window();
+  refresh_active_ui();
+}
+static __attribute__((noinline)) void send_pui_open(const char *path, bool push_nav) {
+  if (!path || !path[0]) path = "/";
+  if (ble_multi_active()) {
+    if (strcmp(path, "/") == 0) {
+      s_st.ble_pend_board = -1;
+      s_st.ble_in_bmenu = false;
+      if (push_nav) pui_nav_push(&s_nav, "/");
+      else copy_str(s_nav.want_path, sizeof(s_nav.want_path), "/");
+      ble_build_unified_root(NULL);
+      if (pui_transport_state() == PUI_LINK_READY) {
+        send_pui_open_raw("/", "/", false);
+      }
+      return;
+    }
+    int8_t bidx = -1;
+    char local_path[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
+    if (pui_ble_parse_vpath(path, &bidx, local_path, sizeof(local_path))) {
+      const pui_board_list_t *bl = pui_cache_boards_get();
+      if (bidx < 0 || bidx >= (int8_t)bl->count) {
+        show_toast("Board not found", PUI_COLOR_RED, 1600);
+        return;
+      }
+      bool is_bmenu = (strcmp(local_path, "/") == 0);
+      const char *nav_p = is_bmenu ? path : local_path;
+      if (bidx == pui_transport_ble_active_board() && pui_transport_state() == PUI_LINK_READY) {
+        s_st.ble_pend_board = -1;
+        s_st.ble_in_bmenu = is_bmenu;
+        send_pui_open_raw(local_path, nav_p, push_nav);
+        return;
+      }
+      s_st.ble_pend_board = bidx;
+      s_st.ble_pend_bmenu = is_bmenu;
+      copy_str(s_st.ble_pend_path, sizeof(s_st.ble_pend_path), local_path);
+      if (push_nav) pui_nav_push(&s_nav, nav_p);
+      else copy_str(s_nav.want_path, sizeof(s_nav.want_path), nav_p);
+      char msg[28];
+      snprintf(msg, sizeof(msg), "Switch -> %s...", bl->items[bidx].tag);
+      show_toast(msg, PUI_COLOR_COBALT, 2500);
+      pui_transport_ble_connect_board((uint8_t)bidx);
+      return;
+    }
+    s_st.ble_in_bmenu = false;
+  }
+  send_pui_open_raw(path, path, push_nav);
+}
+#endif
 
 static bool is_digits_str(const char *s) {
   if (!s || !s[0]) return false;
@@ -592,7 +766,13 @@ static void scr_menu_activate(MenuIndex *idx, bool is_long) {
   if (r->flags & PUI_ROW_FLAG_DISABLED) return;
   const char *tgt = is_long ? r->ltarget : r->target;
   if (is_long && !tgt[0]) return;
-  if (!require_ready()) return;
+  bool allow_offline_switch = false;
+#if PUI_MULTI_BLE_BOARDS
+  if (!is_long && ble_multi_active() && tgt[0] == '/' && tgt[1] >= '0' && tgt[1] <= '9') {
+    allow_offline_switch = true;
+  }
+#endif
+  if (!allow_offline_switch && !require_ready()) return;
   if (is_long) vibes_short_pulse();
   bool do_act = is_long
       ? ((r->flags & PUI_ROW_FLAG_LACT) != 0)
@@ -1341,6 +1521,9 @@ static uint16_t util_num_rows(MenuLayer *ml, uint16_t section, void *ctx) {
     case UTIL_ADD_WIDGET:  return (s_catalog && s_catalog->count) ? s_catalog->count : 1;
     case UTIL_BLE_SCAN:    return (uint16_t)(1 + pui_transport_scan_count());
     case UTIL_CACHE_STATS: return 5;
+#if PUI_MULTI_BLE_BOARDS
+    case UTIL_BOARDS:      return (uint16_t)(1 + pui_cache_boards_get()->count);
+#endif
     default:               return 0;
   }
 }
@@ -1352,10 +1535,10 @@ static int16_t util_hdr_height(MenuLayer *ml, uint16_t section, void *ctx) {
 
 static void util_draw_hdr(GContext *ctx, const Layer *cell, uint16_t section, void *ctx2) {
   (void)section; (void)ctx2;
-  static const char * const k_hdr[5] = {
-    "Options", "Edit Home Deck", "Add Widget", "BTGW Boards", "Cache Stats"
+  static const char * const k_hdr[6] = {
+    "Options", "Edit Home Deck", "Add Widget", "Add BTGW Board", "Cache Stats", "BTGW Boards"
   };
-  menu_cell_basic_header_draw(ctx, cell, k_hdr[s_st.util_kind < 5u ? s_st.util_kind : 0u]);
+  menu_cell_basic_header_draw(ctx, cell, k_hdr[s_st.util_kind < 6u ? s_st.util_kind : 0u]);
 }
 
 static void util_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void *ctx2) {
@@ -1369,7 +1552,7 @@ static void util_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void
     static const struct { uint8_t ic; char title[14]; } k_deck[8] = {
       { 21, "Root Menu" },      { 24, "Add Widget" },
       { 22, "Move Up" },        { 22, "Move Down" },
-      { 12, "Remove Widget" },  {  8, "Scan BTGW" },
+      { 12, "Remove Widget" },  {  8, "BTGW Boards" },
       { 23, "Transport" },      { 16, "Cache Stats" },
     };
     if (idx->row < 8) {
@@ -1386,7 +1569,17 @@ static void util_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void
         copy_str(r.sub, sizeof(r.sub),
                  (s_st.home_sel < s_home.count) ? s_home.widgets[s_st.home_sel].title : "(none)");
       } else if (idx->row == 5) {
-        copy_str(r.sub, sizeof(r.sub), pui_transport_ble_available() ? "BLE scan" : "AppMsg only");
+#if PUI_MULTI_BLE_BOARDS
+        const pui_board_list_t *bl = pui_cache_boards_get();
+        if (bl->count > 0) {
+          snprintf(r.sub, sizeof(r.sub), "%u saved BLE", (unsigned)bl->count);
+          snprintf(r.badge, sizeof(r.badge), "%u", (unsigned)bl->count);
+        } else {
+          copy_str(r.sub, sizeof(r.sub), "Add via BLE");
+        }
+#else
+        copy_str(r.sub, sizeof(r.sub), pui_transport_ble_available() ? "BLE scan" : "PKJS / VPN");
+#endif
       } else if (idx->row == 6) {
         snprintf(r.sub, sizeof(r.sub), "%s (%s)", pui_transport_kind_str(), xm);
         copy_str(r.badge, sizeof(r.badge), xm);
@@ -1415,6 +1608,46 @@ static void util_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void
     return;
   }
 
+#if PUI_MULTI_BLE_BOARDS
+  if (s_st.util_kind == UTIL_BOARDS) {
+    if (idx->row == 0) {
+      r.icon_id = 24;
+      copy_str(r.title, sizeof(r.title), "Add Board");
+      copy_str(r.sub, sizeof(r.sub), "Scan BLE nearby");
+      copy_str(r.badge, sizeof(r.badge), "+");
+      pui_draw_menu_row(ctx, cell, &r);
+      return;
+    }
+    const pui_board_list_t *bl = pui_cache_boards_get();
+    uint8_t bi = (uint8_t)(idx->row - 1);
+    if (bi < bl->count) {
+      const pui_saved_board_t *b = &bl->items[bi];
+      int8_t act = pui_transport_ble_active_board();
+      bool is_live = (bi == act && pui_transport_state() == PUI_LINK_READY);
+      pui_board_root_t br;
+      bool has_r = pui_cache_board_root_get(bi, &br) && br.count > 0;
+      r.icon_id = 8;
+      r.icon_color = is_live ? PUI_COLOR_GREEN : PUI_COLOR_CYAN;
+      copy_str(r.title, sizeof(r.title), b->name);
+      if (is_live) {
+        if (has_r) snprintf(r.sub, sizeof(r.sub), "Live %u devs", (unsigned)br.count);
+        else copy_str(r.sub, sizeof(r.sub), "Connected");
+      } else if (bi == act && pui_transport_kind() == PUI_XPORT_BLE &&
+                 pui_transport_state() == PUI_LINK_CONNECTING) {
+        copy_str(r.sub, sizeof(r.sub), "Connecting...");
+      } else if (has_r) {
+        snprintf(r.sub, sizeof(r.sub), "%u devs Hold:Del", (unsigned)br.count);
+      } else {
+        copy_str(r.sub, sizeof(r.sub), "Tap:Go Hold:Del");
+      }
+      copy_str(r.badge, sizeof(r.badge), b->tag);
+      r.badge_color = is_live ? PUI_COLOR_GREEN : PUI_COLOR_COBALT;
+      pui_draw_menu_row(ctx, cell, &r);
+    }
+    return;
+  }
+#endif
+
   if (s_st.util_kind == UTIL_BLE_SCAN) {
     if (idx->row == 0) {
       menu_cell_basic_draw(ctx, cell, "Rescan BTGW", pui_transport_detail(), NULL);
@@ -1422,11 +1655,21 @@ static void util_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void
     }
     const pui_scan_board_t *b = pui_transport_scan_item((uint8_t)(idx->row - 1));
     if (b) {
-      char sub[28];
       const uint8_t *m = b->addr.bytes;
+#if PUI_MULTI_BLE_BOARDS
+      r.icon_id = 8;
+      copy_str(r.title, sizeof(r.title), b->name);
+      snprintf(r.sub, sizeof(r.sub), "%02X:%02X:%02X %ddB", m[3], m[4], m[5], (int)b->rssi);
+      bool saved = (pui_cache_board_find_mac(m) >= 0);
+      copy_str(r.badge, sizeof(r.badge), saved ? "SAVED" : "ADD");
+      r.badge_color = saved ? PUI_COLOR_GREEN : PUI_COLOR_COBALT;
+      pui_draw_menu_row(ctx, cell, &r);
+#else
+      char sub[28];
       snprintf(sub, sizeof(sub), "%02X:%02X:%02X:%02X:%02X:%02X %d",
                m[0], m[1], m[2], m[3], m[4], m[5], (int)b->rssi);
       menu_cell_basic_draw(ctx, cell, b->name, sub, NULL);
+#endif
     }
     return;
   }
@@ -1493,8 +1736,17 @@ static void util_select(MenuLayer *ml, MenuIndex *idx, void *ctx) {
         break;
       case 5:
         window_stack_pop(false);
+#if PUI_MULTI_BLE_BOARDS
+        if (pui_cache_boards_get()->count > 0) {
+          push_util_menu(UTIL_BOARDS);
+        } else {
+          pui_transport_ble_scan_start(false);
+          push_util_menu(UTIL_BLE_SCAN);
+        }
+#else
         pui_transport_ble_scan_start(false);
         push_util_menu(UTIL_BLE_SCAN);
+#endif
         break;
       case 6:
         pui_transport_set_pref((pui_xport_pref_t)((pui_cache_settings_get()->xport_pref + 1) % 3));
@@ -1518,11 +1770,37 @@ static void util_select(MenuLayer *ml, MenuIndex *idx, void *ctx) {
     return;
   }
 
+#if PUI_MULTI_BLE_BOARDS
+  if (s_st.util_kind == UTIL_BOARDS) {
+    if (idx->row == 0) {
+      window_stack_pop(false);
+      pui_transport_ble_scan_start(false);
+      push_util_menu(UTIL_BLE_SCAN);
+      return;
+    }
+    uint8_t bi = (uint8_t)(idx->row - 1);
+    const pui_board_list_t *bl = pui_cache_boards_get();
+    if (bi < bl->count) {
+      char msg[24];
+      snprintf(msg, sizeof(msg), "Conn %s...", bl->items[bi].tag);
+      s_st.ble_pend_board = -1;
+      s_st.ble_in_bmenu = false;
+      pui_transport_ble_connect_board(bi);
+      show_toast(msg, PUI_COLOR_COBALT, 1800);
+      window_stack_pop(true);
+    }
+    return;
+  }
+#endif
+
   if (s_st.util_kind == UTIL_BLE_SCAN) {
     if (idx->row == 0) {
       pui_transport_ble_scan_start(false);
     } else {
       pui_transport_ble_connect_idx((uint8_t)(idx->row - 1));
+#if PUI_MULTI_BLE_BOARDS
+      show_toast("Board saved", PUI_COLOR_GREEN, 1600);
+#endif
       window_stack_pop(true);
     }
     return;
@@ -1536,6 +1814,21 @@ static void util_select(MenuLayer *ml, MenuIndex *idx, void *ctx) {
   }
 }
 
+#if PUI_MULTI_BLE_BOARDS
+static void util_long_select(MenuLayer *ml, MenuIndex *idx, void *ctx) {
+  (void)ml; (void)ctx;
+  note_user_activity();
+  if (s_st.util_kind == UTIL_BOARDS && idx->row > 0) {
+    uint8_t bi = (uint8_t)(idx->row - 1);
+    if (pui_transport_ble_remove_board(bi)) {
+      vibes_short_pulse();
+      show_toast("Board removed", PUI_COLOR_ORANGE, 1400);
+      if (s_st.util_ml) menu_layer_reload_data(s_st.util_ml);
+    }
+  }
+}
+#endif
+
 static void util_load(Window *w) {
   Layer *root = window_get_root_layer(w);
   s_st.util_ml = menu_layer_create(layer_get_bounds(root));
@@ -1546,6 +1839,9 @@ static void util_load(Window *w) {
     .draw_header       = util_draw_hdr,
     .draw_row          = util_draw_row,
     .select_click      = util_select,
+#if PUI_MULTI_BLE_BOARDS
+    .select_long_click = util_long_select,
+#endif
   });
   menu_layer_set_click_config_onto_window(s_st.util_ml, w);
   layer_add_child(root, menu_layer_get_layer(s_st.util_ml));
@@ -1693,6 +1989,18 @@ static void home_draw(Layer *layer, GContext *ctx) {
   GColor hfg = PBL_IF_COLOR_ELSE(GColorWhite, GColorBlack);
   int16_t y;
 
+  char htitle[24];
+  copy_str(htitle, sizeof(htitle), s_home.title[0] ? s_home.title : (HOME_IS_ROUND ? "BTGW" : "BTGW UI"));
+#if PUI_MULTI_BLE_BOARDS
+  if (ble_multi_active()) {
+    int8_t act = pui_transport_ble_active_board();
+    if (act >= 0) {
+      const char *tg = pui_cache_boards_get()->items[act].tag;
+      if (tg[0]) snprintf(htitle, sizeof(htitle), "%.4s %.18s", tg, s_home.title[0] ? s_home.title : "BTGW");
+    }
+  }
+#endif
+
 #if HOME_IS_ROUND
   {
     const int16_t pw = HOME_IS_LARGE ? 148 : 116;
@@ -1701,9 +2009,7 @@ static void home_draw(Layer *layer, GContext *ctx) {
     GRect pill = GRect(b.size.w / 2 - pw / 2, py, pw, ph);
     fill_r(ctx, pill, ph / 2, hbg);
     char hdr[28];
-    snprintf(hdr, sizeof(hdr), "%s | %s",
-             s_home.title[0] ? s_home.title : "BTGW",
-             pui_transport_state_str());
+    snprintf(hdr, sizeof(hdr), "%s | %s", htitle, pui_transport_state_str());
     pui_draw_txt(ctx, hdr, 1,
                  GRect(pill.origin.x + 6, pill.origin.y + (HOME_IS_LARGE ? 1 : 0), pill.size.w - 12, 18),
                  GTextAlignmentCenter, hfg);
@@ -1713,7 +2019,7 @@ static void home_draw(Layer *layer, GContext *ctx) {
   {
     const int16_t hh = HOME_IS_LARGE ? 22 : 19;
     fill_r(ctx, GRect(0, 0, b.size.w, hh), 0, hbg);
-    pui_draw_txt(ctx, s_home.title[0] ? s_home.title : "BTGW UI",
+    pui_draw_txt(ctx, htitle,
                  HOME_IS_LARGE ? 3 : 1, GRect(4, 0, b.size.w - 52, hh), GTextAlignmentLeft, hfg);
     pui_draw_txt(ctx, pui_transport_state_str(), 1,
                  GRect(b.size.w - 50, 1, 46, hh), GTextAlignmentRight, hfg);
@@ -1940,6 +2246,12 @@ static void home_dn(ClickRecognizerRef r, void *ctx) {
 static void home_sel(ClickRecognizerRef r, void *ctx) {
   (void)r; (void)ctx;
   note_user_activity();
+#if PUI_MULTI_BLE_BOARDS
+  if (ble_multi_active() && pui_transport_state() != PUI_LINK_READY) {
+    send_pui_open("/", true);
+    return;
+  }
+#endif
   if (!require_ready()) return;
   if (s_home.count > 0 && s_st.home_sel < s_home.count && s_home.widgets[s_st.home_sel].path[0]) {
     send_pui_open(s_home.widgets[s_st.home_sel].path, true);
@@ -2113,7 +2425,13 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
     pui_json_get_uint(s_ptr, s_len, "hash", &hash);
   }
   if (hash == 0) hash = pui_fnv1a(s_ptr, s_len);
-  if (path[0] && s_len <= PUI_SCHEMA_MAX_BYTES) pui_cache_schema_put(path, hash, s_ptr, s_len);
+  bool skip_cache_put = false;
+#if PUI_MULTI_BLE_BOARDS
+  if (ble_multi_active() && strcmp(path, "/") == 0) skip_cache_put = true;
+#endif
+  if (path[0] && !skip_cache_put && s_len <= PUI_SCHEMA_MAX_BYTES) {
+    pui_cache_schema_put(path, hash, s_ptr, s_len);
+  }
 
   if (jget_t(s_ptr, s_len, "widgets", PUI_J_ARR, &wv) ||
       jget_t(s_ptr, s_len, "items", PUI_J_ARR, &wv)) {
@@ -2121,6 +2439,9 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
       if (s_st.home_sel >= s_home.count) s_st.home_sel = s_home.count ? (uint8_t)(s_home.count - 1) : 0;
       pui_cache_pins_sync_from_home(&s_home);
       if (has_v) pui_apply_values(vv.p, vv.len, NULL, &s_home);
+#if PUI_MULTI_BLE_BOARDS
+      if (pui_transport_kind() == PUI_XPORT_BLE) ble_cache_root_from_home(&s_home);
+#endif
       refresh_active_ui();
     } else {
       diag_record_err(&s_st.d_err_parse, "parse_home");
@@ -2134,6 +2455,25 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
     if (path[0]) copy_str(s_screen.path, sizeof(s_screen.path), path);
     s_screen.hash = hash;
     if (has_v) pui_apply_values(vv.p, vv.len, &s_screen, &s_home);
+#if PUI_MULTI_BLE_BOARDS
+    if (pui_transport_kind() == PUI_XPORT_BLE && s_screen.kind == PUI_KIND_MENU &&
+        strcmp(path, "/") == 0) {
+      ble_cache_root_from_menu(&s_screen.u.menu);
+      if (ble_multi_active()) {
+        if (s_st.ble_in_bmenu) {
+          int8_t act = pui_transport_ble_active_board();
+          if (act >= 0) {
+            copy_str(s_screen.u.menu.title, sizeof(s_screen.u.menu.title),
+                     pui_cache_boards_get()->items[act].name);
+            snprintf(s_screen.path, sizeof(s_screen.path), "/%u", (unsigned)act);
+          }
+        } else {
+          ble_build_unified_root(&s_screen.u.menu);
+          return;
+        }
+      }
+    }
+#endif
     restore_saved_graph_view(true);
     show_screen_window();
     refresh_active_ui();
@@ -2350,7 +2690,13 @@ static void on_pui_rx(const char *json, size_t len) {
       if (!pui_json_get_str(res.p, res.len, "path", opath, sizeof(opath)) && rpath[0]) {
         copy_str(opath, sizeof(opath), rpath);
       }
-      if (pui_nav_accept_open(&s_nav, rid, opath)) {
+      const char *chk_path = opath;
+#if PUI_MULTI_BLE_BOARDS
+      if (s_st.ble_in_bmenu && strcmp(opath, "/") == 0 && rpath[0] == '/' && rpath[1] >= '0' && rpath[1] <= '9') {
+        chk_path = rpath;
+      }
+#endif
+      if (pui_nav_accept_open(&s_nav, rid, chk_path)) {
         cancel_timer(&s_st.open_timer);
         handle_screen_payload(res.p, res.len, opath[0] ? opath : NULL, false);
       }
@@ -2368,6 +2714,32 @@ static void on_pui_rx(const char *json, size_t len) {
 static void on_link_state(pui_link_state_t st, pui_xport_kind_t kind) {
   (void)kind;
   if (st == PUI_LINK_READY) {
+#if PUI_MULTI_BLE_BOARDS
+    if (kind == PUI_XPORT_BLE && s_st.ble_pend_board >= 0 &&
+        pui_transport_ble_active_board() == s_st.ble_pend_board) {
+      char ppath[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
+      copy_str(ppath, sizeof(ppath), s_st.ble_pend_path);
+      bool pbmenu = s_st.ble_pend_bmenu;
+      int8_t pb = s_st.ble_pend_board;
+      s_st.ble_pend_board = -1;
+      s_st.ble_pend_bmenu = false;
+      s_st.ble_in_bmenu = pbmenu;
+      char nav_p[PUI_W_PATH_CAP + (PUI_PATH_EXTRA ? 4 : 0)];
+      if (pbmenu) snprintf(nav_p, sizeof(nav_p), "/%u", (unsigned)pb);
+      else copy_str(nav_p, sizeof(nav_p), ppath);
+      send_pui_open_raw(ppath, nav_p, false);
+      if (!s_st.d_timer) {
+        s_st.d_timer = app_timer_register(s_st.d_urgent ? DIAG_DEBOUNCE_MS : DIAG_PERIOD_MS,
+                                          diag_timer_cb, NULL);
+      }
+      refresh_active_ui();
+      return;
+    }
+    if (kind != PUI_XPORT_BLE) {
+      s_st.ble_pend_board = -1;
+      s_st.ble_in_bmenu = false;
+    }
+#endif
     if (s_st.scr_win && s_nav.want_path[0]) {
       send_pui_open(s_nav.want_path, false);
     } else {
@@ -2378,6 +2750,13 @@ static void on_link_state(pui_link_state_t st, pui_xport_kind_t kind) {
                                         diag_timer_cb, NULL);
     }
   } else {
+#if PUI_MULTI_BLE_BOARDS
+    if (kind == PUI_XPORT_BLE && st == PUI_LINK_ERROR && s_st.ble_pend_board >= 0) {
+      s_st.ble_pend_board = -1;
+      s_st.ble_pend_bmenu = false;
+      show_toast("Board offline", PUI_COLOR_RED, 2000);
+    }
+#endif
     cancel_timer(&s_st.d_timer);
     cancel_timer(&s_st.open_timer);
   }
@@ -2387,6 +2766,9 @@ static void on_link_state(pui_link_state_t st, pui_xport_kind_t kind) {
 static void init(void) {
 #if defined(PBL_TOUCH) && defined(_PBL_API_EXISTS_app_touch_navigation_enable)
   app_touch_navigation_enable(true);
+#endif
+#if PUI_MULTI_BLE_BOARDS
+  s_st.ble_pend_board = -1;
 #endif
   pui_cache_init();
 

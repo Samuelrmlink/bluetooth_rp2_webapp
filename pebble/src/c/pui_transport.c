@@ -53,6 +53,11 @@ static struct {
   uint8_t          scan_count;
   uint8_t          ble_fail_count;
   int8_t           am_cfg_mode;
+#if PUI_MULTI_BLE_BOARDS
+  int8_t           active_board;
+  int8_t           switch_target;
+  bool             switching;
+#endif
   bool             ble_supported;
   bool             ble_open;
   bool             appmsg_open;
@@ -99,6 +104,10 @@ static __attribute__((noinline)) void txq_clear(void) {
 static void txq_pump(void);
 static void arm_retry(uint32_t ms);
 static void start_appmsg_mode(void);
+static void ble_connect_addr(const BLECentralAddress *addr, const char *name, uint8_t flags);
+#if PUI_MULTI_BLE_BOARDS
+static void ble_connect_saved_now(uint8_t board_idx);
+#endif
 
 static bool is_auto_pref(void) {
   return pui_cache_settings_get()->xport_pref == PUI_XPORT_PREF_AUTO;
@@ -148,6 +157,14 @@ static __attribute__((noinline)) void arm_retry(uint32_t ms) {
 static void reconn_timer_cb(void *ctx) {
   (void)ctx;
   s_tr.reconn_timer = NULL;
+#if PUI_MULTI_BLE_BOARDS
+  if (s_tr.kind == PUI_XPORT_BLE && s_tr.switch_target >= 0) {
+    uint8_t next = (uint8_t)s_tr.switch_target;
+    s_tr.switch_target = -1;
+    ble_connect_saved_now(next);
+    return;
+  }
+#endif
   if (s_tr.kind == PUI_XPORT_BLE &&
       (s_tr.state == PUI_LINK_IDLE || s_tr.state == PUI_LINK_ERROR)) {
     if (is_auto_pref() && s_tr.ble_fail_count >= 1u) {
@@ -257,7 +274,12 @@ static void handle_incoming_json(const char *json, size_t len) {
   if (s_tr.state == PUI_LINK_SUBSCRIBING && s_tr.sub_sent) {
     uint32_t rid = 0;
     if (pui_json_get_uint(json, len, "id", &rid) && rid == s_tr.sub_rpc_id) {
-      if (s_tr.kind == PUI_XPORT_BLE) s_tr.ble_fail_count = 0;
+      if (s_tr.kind == PUI_XPORT_BLE) {
+        s_tr.ble_fail_count = 0;
+#if PUI_MULTI_BLE_BOARDS
+        s_tr.switching = false;
+#endif
+      }
       set_state(PUI_LINK_READY,
                 s_tr.kind == PUI_XPORT_BLE ? "BLE" : "PKJS");
     }
@@ -290,18 +312,31 @@ static void parse_adv(const BLECentralAdvertisement *adv, bool *has_pui, char na
   }
 }
 
-static void ble_connect_addr(const BLECentralAddress *addr, const char *name) {
+static void ble_connect_addr(const BLECentralAddress *addr, const char *name, uint8_t flags) {
   txq_clear();
   s_tr.sub_sent = false;
+#if PUI_MULTI_BLE_BOARDS
+  int8_t bidx = pui_cache_board_upsert(addr->bytes, addr->type, name, NULL, flags, 0u);
+  if (bidx >= 0) s_tr.active_board = bidx;
+#else
+  (void)flags;
   pui_settings_t *st = pui_cache_settings_mut();
   memcpy(st->target_mac, addr->bytes, 6);
   st->target_addr_type = addr->type;
   st->has_target_mac = 1;
   if (name && name[0]) tr_copy(st->target_name, sizeof(st->target_name), name);
   pui_cache_settings_save();
+#endif
 
   set_state(PUI_LINK_CONNECTING, name && name[0] ? name : "Conn");
   if (ble_central_connect(addr, CONN_TIMEOUT) != BLECentralStatusOk) {
+#if PUI_MULTI_BLE_BOARDS
+    if (s_tr.switching) {
+      s_tr.switching = false;
+      set_state(PUI_LINK_ERROR, "Board off");
+      return;
+    }
+#endif
     if (is_auto_pref()) {
       s_tr.ble_fail_count++;
       start_appmsg_mode();
@@ -310,6 +345,24 @@ static void ble_connect_addr(const BLECentralAddress *addr, const char *name) {
     }
   }
 }
+
+#if PUI_MULTI_BLE_BOARDS
+static void ble_connect_saved_now(uint8_t board_idx) {
+  const pui_board_list_t *bl = pui_cache_boards_get();
+  if (board_idx >= bl->count || !s_tr.ble_open) {
+    s_tr.switching = false;
+    return;
+  }
+  const pui_saved_board_t *b = &bl->items[board_idx];
+  BLECentralAddress addr;
+  memset(&addr, 0, sizeof(addr));
+  memcpy(addr.bytes, b->mac, 6);
+  addr.type = b->addr_type;
+  s_tr.active_board = (int8_t)board_idx;
+  pui_cache_board_set_active(board_idx);
+  ble_connect_addr(&addr, b->name, b->flags);
+}
+#endif
 
 static void prv_scan_report(const BLECentralAdvertisement *adv, void *ctx) {
   (void)ctx;
@@ -347,14 +400,26 @@ static void prv_scan_report(const BLECentralAdvertisement *adv, void *ctx) {
   }
 
   if (s_tr.auto_connect) {
+#if PUI_MULTI_BLE_BOARDS
+    const pui_board_list_t *bl = pui_cache_boards_get();
+    bool match = false;
+    if (bl->count == 0) {
+      match = (has_pui || name_btgw);
+    } else {
+      uint8_t ai = bl->active_idx < bl->count ? bl->active_idx : 0;
+      match = (memcmp(bl->items[ai].mac, adv->address.bytes, 6) == 0);
+    }
+#else
     const pui_settings_t *cfg = pui_cache_settings_get();
     bool match = cfg->has_target_mac
         ? (memcmp(cfg->target_mac, adv->address.bytes, 6) == 0)
         : (has_pui || name_btgw);
+#endif
     if (match) {
       s_tr.auto_connect = false;
       ble_central_scan_stop();
-      ble_connect_addr(&adv->address, name[0] ? name : "BTGW");
+      ble_connect_addr(&adv->address, name[0] ? name : "BTGW",
+                       has_pui ? PUI_BOARD_FLAG_PUI_SVC : 0u);
     }
   }
 }
@@ -362,6 +427,26 @@ static void prv_scan_report(const BLECentralAdvertisement *adv, void *ctx) {
 static void prv_scan_done(BLECentralScanDoneReason reason, void *ctx) {
   (void)ctx;
   if (s_tr.state == PUI_LINK_SCANNING) {
+#if PUI_MULTI_BLE_BOARDS
+    if (s_tr.auto_connect && s_scan && s_tr.scan_count > 0) {
+      /* Active board wasn't seen; fall back to strongest-RSSI saved board seen in scan */
+      int best_scan = -1;
+      int8_t best_rssi = -128;
+      for (uint8_t i = 0; i < s_tr.scan_count; i++) {
+        if (pui_cache_board_find_mac(s_scan[i].addr.bytes) >= 0 &&
+            (best_scan < 0 || s_scan[i].rssi > best_rssi)) {
+          best_scan = (int)i;
+          best_rssi = s_scan[i].rssi;
+        }
+      }
+      if (best_scan >= 0) {
+        s_tr.auto_connect = false;
+        ble_connect_addr(&s_scan[best_scan].addr, s_scan[best_scan].name,
+                         s_scan[best_scan].has_pui_svc ? PUI_BOARD_FLAG_PUI_SVC : 0u);
+        return;
+      }
+    }
+#endif
     if (is_auto_pref() && s_tr.auto_connect) {
       /* Fast 4 s scan found no matching BTGW (or BT off) -> automatic failover to PKJS VPN */
       s_tr.auto_connect = false;
@@ -398,6 +483,20 @@ static void prv_connected(const BLECentralConnectionInfo *info, void *ctx) {
 
 static void ble_handle_drop(bool local, pui_link_state_t st, const char *local_msg) {
   if (s_tr.kind != PUI_XPORT_BLE) return;
+#if PUI_MULTI_BLE_BOARDS
+  if (s_tr.switch_target >= 0) {
+    cancel_reconn();
+    uint8_t next = (uint8_t)s_tr.switch_target;
+    s_tr.switch_target = -1;
+    ble_connect_saved_now(next);
+    return;
+  }
+  if (s_tr.switching && !local) {
+    s_tr.switching = false;
+    set_state(PUI_LINK_ERROR, "Board off");
+    return;
+  }
+#endif
   if (local) {
     set_state(st, local_msg);
     return;
@@ -610,6 +709,10 @@ static void ensure_appmsg_open(void) {
 
 static void start_appmsg_mode(void) {
   cancel_reconn();
+#if PUI_MULTI_BLE_BOARDS
+  s_tr.switch_target = -1;
+  s_tr.switching = false;
+#endif
   if (s_tr.ble_open) {
     ble_central_close();
     s_tr.ble_open = false;
@@ -664,6 +767,11 @@ void pui_transport_init(pui_msg_rx_cb_t on_rx, pui_state_cb_t on_state) {
   s_tr.on_state = on_state;
   s_tr.rpc_id = 1;
   s_tr.am_cfg_mode = -1;
+#if PUI_MULTI_BLE_BOARDS
+  const pui_board_list_t *bl = pui_cache_boards_get();
+  s_tr.active_board = bl->count ? (int8_t)(bl->active_idx < bl->count ? bl->active_idx : 0) : -1;
+  s_tr.switch_target = -1;
+#endif
   ensure_appmsg_open();
   pui_transport_reconnect();
 }
@@ -739,9 +847,92 @@ void pui_transport_ble_scan_start(bool auto_connect) {
 void pui_transport_ble_connect_idx(uint8_t idx) {
   if (!s_scan || idx >= s_tr.scan_count || !s_tr.ble_open) return;
   s_tr.auto_connect = false;
+#if PUI_MULTI_BLE_BOARDS
+  s_tr.switching = true;
+  s_tr.switch_target = -1;
+#endif
   ble_central_scan_stop();
-  ble_connect_addr(&s_scan[idx].addr, s_scan[idx].name);
+  ble_connect_addr(&s_scan[idx].addr, s_scan[idx].name,
+                   s_scan[idx].has_pui_svc ? PUI_BOARD_FLAG_PUI_SVC : 0u);
 }
+
+#if PUI_MULTI_BLE_BOARDS
+int8_t pui_transport_ble_active_board(void) {
+  if (s_tr.kind != PUI_XPORT_BLE) return -1;
+  const pui_board_list_t *bl = pui_cache_boards_get();
+  if (s_tr.active_board < 0 || s_tr.active_board >= (int8_t)bl->count) return -1;
+  return s_tr.active_board;
+}
+
+bool pui_transport_ble_connect_board(uint8_t board_idx) {
+  const pui_board_list_t *bl = pui_cache_boards_get();
+  if (board_idx >= bl->count) return false;
+  if (s_tr.kind == PUI_XPORT_BLE && s_tr.state == PUI_LINK_READY &&
+      s_tr.active_board == (int8_t)board_idx) {
+    return true;
+  }
+  cancel_reconn();
+  s_tr.auto_connect = false;
+  s_tr.switching = true;
+  s_tr.switch_target = -1;
+  if (!s_tr.ble_open) {
+    txq_clear();
+    s_tr.kind = PUI_XPORT_BLE;
+    pui_transport_send_ctl("pause");
+    BLECentralStatus rc = ble_central_open(&s_ble_handlers, NULL);
+    if (rc != BLECentralStatusOk) {
+      s_tr.switching = false;
+      set_state(rc == BLECentralStatusNoConsent ? PUI_LINK_NO_CONSENT : PUI_LINK_ERROR,
+                rc == BLECentralStatusNoConsent ? "Allow BLE" : "BLE err");
+      return false;
+    }
+    s_tr.ble_supported = true;
+    s_tr.ble_open = true;
+  }
+  if (s_tr.state == PUI_LINK_SCANNING) {
+    ble_central_scan_stop();
+    ble_connect_saved_now(board_idx);
+    return true;
+  }
+  if (s_tr.state == PUI_LINK_READY || s_tr.state == PUI_LINK_CONNECTING ||
+      s_tr.state == PUI_LINK_OPENING_CH || s_tr.state == PUI_LINK_SUBSCRIBING) {
+    s_tr.switch_target = (int8_t)board_idx;
+    s_tr.active_board = (int8_t)board_idx;
+    pui_cache_board_set_active(board_idx);
+    txq_clear();
+    s_tr.sub_sent = false;
+    set_state(PUI_LINK_CONNECTING, bl->items[board_idx].tag);
+    ble_central_channel_close();
+    ble_central_disconnect();
+    arm_reconn(150);
+    return true;
+  }
+  ble_connect_saved_now(board_idx);
+  return true;
+}
+
+bool pui_transport_ble_remove_board(uint8_t board_idx) {
+  bool was_active = (s_tr.kind == PUI_XPORT_BLE && s_tr.active_board == (int8_t)board_idx);
+  if (!pui_cache_board_remove(board_idx)) return false;
+  if (s_tr.switch_target == (int8_t)board_idx) {
+    s_tr.switch_target = -1;
+    s_tr.switching = false;
+  } else if (s_tr.switch_target > (int8_t)board_idx) {
+    s_tr.switch_target--;
+  }
+  const pui_board_list_t *bl = pui_cache_boards_get();
+  if (was_active) {
+    s_tr.active_board = bl->count ? (int8_t)bl->active_idx : -1;
+    if (s_tr.ble_open) {
+      ble_central_channel_close();
+      ble_central_disconnect();
+    }
+  } else if (s_tr.active_board > (int8_t)board_idx) {
+    s_tr.active_board--;
+  }
+  return true;
+}
+#endif
 
 uint32_t pui_transport_next_id(void) {
   return s_tr.rpc_id++;
