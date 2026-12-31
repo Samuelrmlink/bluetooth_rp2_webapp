@@ -199,9 +199,11 @@ export class MenuBar {
   _btn(id) { return this._dynMenus.get(id)?.btn || this._barEls.get(`m:${id}`); }
 
   _onKey(e, menuEl, menuId) {
-    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target?.closest?.('input,select,textarea')) return false;
+    const f = e.target?.closest?.('input,select,textarea');
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || f?.hasAttribute?.('data-nav-editing')) return false;
     const k = e.key, c = e.code;
     if (k === 'Escape') { this.close(); this._btn(menuId)?.focus?.(); return true; }
+    if (f && (c === 'Space' || c === 'Enter')) return false;
     const r = k === 'ArrowRight' || k === 'l' || c === 'KeyL', l = k === 'ArrowLeft' || k === 'h' || c === 'KeyH';
     if (r || l) {
       const sb = document.activeElement?.closest?.('[data-sub-toggle]');

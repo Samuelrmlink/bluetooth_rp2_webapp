@@ -64,12 +64,189 @@ export function controlsIn(roots) {
   return out;
 }
 
+export function isNumericField(el) {
+  if (!el || el.tagName !== 'INPUT') return false;
+  if (el.type === 'number') return true;
+  if (el.hasAttribute?.('data-nav-numeric')) return true;
+  const im = el.getAttribute?.('inputmode');
+  return im === 'numeric' || im === 'decimal';
+}
+
+export function isRangeField(el) {
+  return !!(el && el.tagName === 'INPUT' && el.type === 'range');
+}
+
 export function isTextField(el) {
   if (!el) return false;
   if (el.isContentEditable) return true;
   if (el.tagName === 'TEXTAREA') return true;
   if (el.tagName === 'INPUT') return !['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'color', 'file'].includes(el.type);
   return false;
+}
+
+export function isStringTextField(el) {
+  return isTextField(el) && !isNumericField(el);
+}
+
+export function isFieldEditing(el) {
+  return !!(el && (el.hasAttribute?.('data-nav-editing') || el.hasAttribute?.('data-nav-always-edit')));
+}
+
+export function enterFieldEdit(el, mode = 'edit') {
+  if (!el) return;
+  el.setAttribute('data-nav-editing', mode);
+}
+
+export function exitFieldEdit(el, { commit = false } = {}) {
+  if (!el) return;
+  const was = el.getAttribute?.('data-nav-editing');
+  el.removeAttribute?.('data-nav-editing');
+  if (commit && was && (isNumericField(el) || isRangeField(el))) {
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+}
+
+function isNumericKey(e, el) {
+  if (e.key >= '0' && e.key <= '9') return true;
+  if (e.key === '.' || e.key === '-') {
+    if (e.key === '-' && el?.min !== '' && el?.min != null && Number(el.min) >= 0) return false;
+    return true;
+  }
+  return false;
+}
+
+function stepNumber(el, delta) {
+  const before = el.value;
+  if (typeof el.stepUp === 'function' && typeof el.stepDown === 'function') {
+    try {
+      if (delta > 0) el.stepUp();
+      else el.stepDown();
+    } catch {
+      const step = Number(el.step) || 1;
+      const cur = el.value === '' ? (Number(el.min) || 0) : Number(el.value);
+      let next = Number.isFinite(cur) ? cur + delta * step : 0;
+      if (el.min !== '' && el.min != null && Number.isFinite(Number(el.min))) next = Math.max(Number(el.min), next);
+      if (el.max !== '' && el.max != null && Number.isFinite(Number(el.max))) next = Math.min(Number(el.max), next);
+      el.value = String(Math.round(next * 1e9) / 1e9);
+    }
+  } else {
+    const step = Number(el.step) || 1;
+    const cur = el.value === '' ? (Number(el.min) || 0) : Number(el.value);
+    let next = Number.isFinite(cur) ? cur + delta * step : 0;
+    if (el.min !== '' && el.min != null && Number.isFinite(Number(el.min))) next = Math.max(Number(el.min), next);
+    if (el.max !== '' && el.max != null && Number.isFinite(Number(el.max))) next = Math.min(Number(el.max), next);
+    el.value = String(Math.round(next * 1e9) / 1e9);
+  }
+  if (el.value === before) return false;
+  announce(el);
+  return true;
+}
+
+// Browse-vs-Edit handler for textboxes, numeric fields, and range sliders.
+// Returns:
+//   'consumed' -> caller should preventDefault + stopPropagation (state/value changed)
+//   'suppress' -> caller should preventDefault + stopPropagation (blocked non-allowed key)
+//   false      -> let caller continue (navigation in Browse Mode, or native typing in Edit Mode)
+export function handleFieldKey(e, el) {
+  if (!el || e.altKey || e.ctrlKey || e.metaKey) return false;
+  const num = isNumericField(el);
+  const str = isStringTextField(el);
+  const rng = isRangeField(el);
+  if (!num && !str && !rng) return false;
+
+  const mode = el.getAttribute?.('data-nav-editing') || '';
+  const editing = !!mode || el.hasAttribute?.('data-nav-always-edit');
+  const dir = directionOf(e);
+
+  // --- Range slider ---
+  if (rng) {
+    if (!editing) {
+      if (e.code === 'Space' && !e.shiftKey) {
+        enterFieldEdit(el, 'adjust');
+        return 'consumed';
+      }
+      return false;
+    }
+    if (e.code === 'Space' || e.code === 'Escape' || e.code === 'Enter') {
+      exitFieldEdit(el, { commit: e.code !== 'Escape' });
+      return 'consumed';
+    }
+    if (dir === 'left' || dir === 'down') { stepRange(el, -1); return 'consumed'; }
+    if (dir === 'right' || dir === 'up') { stepRange(el, 1); return 'consumed'; }
+    return false;
+  }
+
+  // --- Numerical field ---
+  if (num) {
+    if (!editing) {
+      if (dir) return false; // hjkl / arrows keep navigating across page!
+      if (e.code === 'Space' && !e.shiftKey) {
+        enterFieldEdit(el, 'adjust');
+        return 'consumed';
+      }
+      if (isNumericKey(e, el)) {
+        // Pressing a number clears the existing value and begins multi-digit entry.
+        enterFieldEdit(el, 'typing');
+        if (e.key >= '0' && e.key <= '9') {
+          el.value = e.key;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return 'consumed';
+        }
+        el.value = '';
+        return false; // let browser insert leading '-' or '.' natively
+      }
+      if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete') return 'suppress';
+      return false;
+    }
+    if (e.key === 'Escape') {
+      exitFieldEdit(el, { commit: false });
+      return 'consumed';
+    }
+    if (e.code === 'Space' || e.code === 'Enter') {
+      exitFieldEdit(el, { commit: true });
+      return 'consumed';
+    }
+    if (mode === 'adjust') {
+      if (dir === 'down') { stepNumber(el, -1); return 'consumed'; }
+      if (dir === 'up') { stepNumber(el, 1); return 'consumed'; }
+      if (isNumericKey(e, el)) {
+        // Clear old value and switch into multi-digit typing mode.
+        enterFieldEdit(el, 'typing');
+        if (e.key >= '0' && e.key <= '9') {
+          el.value = e.key;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return 'consumed';
+        }
+        el.value = '';
+        return false; // let browser insert leading '-' or '.' natively
+      }
+      if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || dir) return 'suppress';
+      return false;
+    }
+    // mode === 'typing' (or pointer-entered 'edit'): allow multi-digit numbers + editing keys only.
+    if (isNumericKey(e, el) || e.key === 'Backspace' || e.key === 'Delete' ||
+        e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End' || e.key === 'Tab') {
+      return false; // native multi-digit editing
+    }
+    if (e.key.length === 1 || e.key === 'ArrowUp' || e.key === 'ArrowDown') return 'suppress';
+    return false;
+  }
+
+  // --- String textbox ---
+  if (!editing) {
+    if (dir) return false; // hjkl / arrows navigate across page!
+    if (e.code === 'Space' && !e.shiftKey) {
+      enterFieldEdit(el, 'edit');
+      return 'consumed';
+    }
+    if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete') return 'suppress';
+    return false;
+  }
+  if (e.key === 'Escape') {
+    exitFieldEdit(el, { commit: false });
+    return 'consumed';
+  }
+  return false; // native typing inside string textbox
 }
 
 const DIRS = {
@@ -91,6 +268,7 @@ function rectOf(el) {
 }
 
 function focusTo(el) {
+  el.removeAttribute?.('data-nav-editing');
   el.focus({ preventScroll: true });
   el.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   return document.activeElement === el;
@@ -152,6 +330,13 @@ export class Nav {
     // [data-navlist] element -> { enter, move, first, last, count }
     this._lists = new Map();
     this._pendingG = 0; // time of a first `g`, for `gg`
+    document.addEventListener('pointerdown', (e) => {
+      const t = e.target;
+      if (isTextField(t)) enterFieldEdit(t, isNumericField(t) ? 'typing' : 'edit');
+    }, true);
+    document.addEventListener('focusout', (e) => {
+      e.target?.removeAttribute?.('data-nav-editing');
+    }, true);
     document.addEventListener('focusin', (e) => {
       const roots = this._getRoots();
       const root = roots.find((r) => r && r.contains(e.target));
@@ -252,10 +437,6 @@ export class Nav {
 
     // Controls that own a direction.
     if (origin) {
-      if (origin.tagName === 'INPUT' && origin.type === 'range' && (dir === 'left' || dir === 'right')) {
-        stepRange(origin, dir === 'right' ? 1 : -1);
-        return true;
-      }
       if (origin.tagName === 'SUMMARY') {
         const details = origin.parentElement;
         if (dir === 'right') {

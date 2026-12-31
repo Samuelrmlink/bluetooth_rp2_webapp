@@ -57,7 +57,9 @@
 // second Esc reaches the app. Mod combos are handled everywhere; the one
 // native thing lost is Alt+Down opening a <select>.
 
-import { Nav, isTextField, stepSelect } from './nav.js';
+import {
+  Nav, isTextField, isNumericField, isRangeField, isFieldEditing, handleFieldKey, stepSelect,
+} from './nav.js';
 import { Dropdown } from './dropdown.js';
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || '');
@@ -325,7 +327,7 @@ export const HINTS = {
     { keys: 'Esc', label: 'clear, then close' },
   ],
   drag: [{ keys: 'Esc', label: 'cancel' }],
-  dropdown: [{ keys: 'J / K', label: 'move' }, { keys: 'Enter', label: 'pick' }, { keys: 'Esc', label: 'cancel' }],
+  dropdown: [{ keys: 'J / K', label: 'move' }, { keys: 'Space / Enter', label: 'pick' }, { keys: 'Esc', label: 'cancel' }],
 };
 
 // The Scanner is the workspace plus a way into its filters; inside one,
@@ -593,7 +595,9 @@ export class Keys {
 
   _onKey(e) {
     if (e.defaultPrevented || e.isComposing) return;
-    const typing = isTextField(document.activeElement);
+    const ae0 = document.activeElement;
+    const escOwned = this._escOwners.has(ae0);
+    const helpCtx = this.context() === 'help';
     // Ctrl+Alt counts too, now that the special resize uses it.
     const isAlt = e.altKey && !e.metaKey && e.key !== 'Alt';
     if (e.key === 'Tab' || e.key === '?' || isAlt) this._markKeyboardUser();
@@ -612,6 +616,21 @@ export class Keys {
         return;
       }
     }
+
+    // Browse-vs-Edit Mode on standard form fields (textboxes, numeric inputs, sliders).
+    // Full-pane editors (ownEscape) and Help filter keep direct typing semantics.
+    if (!escOwned && !helpCtx && !isAlt && (isTextField(ae0) || isRangeField(ae0))) {
+      const fRes = handleFieldKey(e, ae0);
+      if (fRes) {
+        e.preventDefault();
+        e.stopPropagation();
+        this._markKeyboardUser();
+        this.refreshHint();
+        return;
+      }
+    }
+
+    const typing = isTextField(ae0) && (isFieldEditing(ae0) || escOwned || helpCtx);
 
     // Esc in a text field leaves the field; the next Esc reaches the app.
     if (typing) {
@@ -710,10 +729,6 @@ export class Keys {
       const aeSel = ae?.tagName === 'SELECT' ? ae : ae?._select || null;
       if ((e.code === 'Space' || e.code === 'Enter') && !e.shiftKey && aeSel) {
         handled = this.dropdown.open(aeSel);
-      } else if (e.code === 'ArrowDown' && !e.shiftKey && ae?.classList?.contains('ed-m') && context !== 'popover') {
-        ae.click();
-        handled = true;
-        this._markKeyboardUser();
       } else if (context === 'popover' && this._onPopoverKey?.(e)) {
         handled = true;
         this._markKeyboardUser();
@@ -762,7 +777,29 @@ export class Keys {
     if (!this._hint) return;
     const context = this.context();
     const tabs = this._isTabs();
-    const items = resolveHints(context).filter((h) => h && !(h.tiled && tabs));
+    const ae = document.activeElement;
+    let items = null;
+    if (ae && !this._escOwners.has(ae) && context !== 'help' && context !== 'dropdown' && context !== 'drag') {
+      const em = ae.getAttribute?.('data-nav-editing') || '';
+      if (isNumericField(ae)) {
+        items = em === 'adjust'
+          ? [{ keys: 'j/k', label: 'step' }, { keys: '0-9', label: 'type' }, { keys: 'Space / Esc', label: 'done' }]
+          : em
+            ? [{ keys: '0-9', label: 'digits' }, { keys: 'Space / Enter / Esc', label: 'done' }]
+            : [{ keys: '0-9', label: 'type' }, { keys: 'Space', label: 'adjust' }, { keys: 'h j k l', label: 'move' }];
+      } else if (isRangeField(ae)) {
+        items = em
+          ? [{ keys: 'h j k l', label: 'adjust' }, { keys: 'Space / Esc', label: 'done' }]
+          : [{ keys: 'Space', label: 'adjust' }, { keys: 'h j k l', label: 'move' }];
+      } else if (isTextField(ae)) {
+        items = em
+          ? [{ keys: 'Esc', label: 'done editing' }]
+          : [{ keys: 'Space', label: 'edit text' }, { keys: 'h j k l', label: 'move' }];
+      } else if (ae.tagName === 'SELECT' || ae._select) {
+        items = [{ keys: 'Space', label: 'open dropdown' }, { keys: 'h j k l', label: 'move' }];
+      }
+    }
+    if (!items) items = resolveHints(context).filter((h) => h && !(h.tiled && tabs));
     const show = this.keyboardUser && items.length > 0;
     const sig = show ? `${context}|${tabs}|${items.map((h) => `${h.keys}:${h.label}`).join('\0')}` : '';
     if (sig === this._lastHint) return;

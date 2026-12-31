@@ -731,6 +731,11 @@ body[data-kbd] [data-navlist][data-nav-active] {
   outline-offset: -1px;
 }
 
+[data-nav-editing] {
+  outline: 2px solid var(--accent, #56b4e9) !important;
+  outline-offset: 1px;
+}
+
 /* --- Keybind banner ----------------------------------------------------- */
 
 .keyhint {
