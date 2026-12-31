@@ -136,7 +136,16 @@ int main(void) {
     busy_wait_ms(200);                   /* let RTT attach before the first line */
     printf("\n--- bluetooth_rp2_webapp ---\n");
 
-    boot_after_watchdog = watchdog_caused_reboot();
+    /* Require BOTH watchdog_caused_reboot() (excludes RP2350 FLASH_UPDATE /
+     * BOOTSEL / PC_SP boot types) AND watchdog_enable_caused_reboot() (checks
+     * WATCHDOG_NON_REBOOT_MAGIC in scratch[4], placed only by watchdog_enable).
+     *
+     * On RP2350 RISC-V (e.g. Fruit Jam), every cold power-on and RUN-pin reset
+     * starts in ARM and the bootrom switches to Hazard3 RISC-V via an internal
+     * watchdog reset (BOOT_TYPE_NORMAL, reason=FORCE, scratch[4]=0). Using
+     * watchdog_caused_reboot() alone falsely flagged every cold power-on as an
+     * unsolicited watchdog reboot and skipped autostart. */
+    boot_after_watchdog = watchdog_caused_reboot() && watchdog_enable_caused_reboot();
     launch_boot();
     if (crumb_last || crumb_last_fault_pc) {
         printf("main: previous boot stopped at crumb 0x%04lx, fault pc 0x%08lx\n",

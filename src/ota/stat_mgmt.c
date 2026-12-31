@@ -7,6 +7,7 @@
  */
 #include "ota/smp.h"
 #include "ota/ota_slot.h"
+#include "api/api.h"
 #include "autoconf.h"
 
 #include <stdio.h>
@@ -59,7 +60,7 @@ static void f_radio(cbor_enc_t *e) {
 }
 static void f_sys(cbor_enc_t *e) {
     cbor_kv_uint(e, "uptime_s", to_ms_since_boot(get_absolute_time()) / 1000);
-    cbor_kv_uint(e, "watchdog_reboot", watchdog_caused_reboot() ? 1 : 0);
+    cbor_kv_uint(e, "watchdog_reboot", boot_after_watchdog ? 1 : 0);
     cbor_kv_uint(e, "boot_type", ota_boot_type());
     cbor_kv_uint(e, "slot", ota_slot_active() < 0 ? 0xffffffffu : (uint32_t)ota_slot_active());
     cbor_kv_uint(e, "buy_pending", ota_buy_pending() ? 1 : 0);
