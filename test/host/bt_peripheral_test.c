@@ -42,7 +42,12 @@ typedef struct {
 static fake_attr_t g_db[128];
 static int g_db_n;
 static uint16_t g_next_handle;
-static uint8_t g_db_dummy[MAX_ATT_DB_SIZE];
+static uint8_t  g_db_dummy[MAX_ATT_DB_SIZE];
+static uint16_t g_db_bytes;
+static uint16_t g_fake_max_db_size = MAX_ATT_DB_SIZE;
+static const uint8_t *g_active_att_db;
+static int g_att_server_init_count;
+static int g_att_set_db_count;
 static att_read_callback_t g_att_read_cb;
 static att_write_callback_t g_att_write_cb;
 static btstack_packet_handler_t g_att_pkt_cb;
@@ -54,69 +59,235 @@ static uint8_t g_last_notify_val[256];
 static uint8_t g_notify_stream[8192];
 static size_t  g_notify_stream_len;
 static int g_ind_count;
+static int g_ind_collision_count;
 static uint16_t g_last_ind_con, g_last_ind_handle, g_last_ind_len;
 static uint8_t g_last_ind_val[256];
+static bool     g_bt_ind_active[8];
+static uint16_t g_bt_ind_con[8];
 static btstack_context_callback_registration_t *g_csn_cb;
 
-void att_db_util_init(void) {
-    memset(g_db, 0, sizeof g_db);
-    memset(g_db_dummy, 0, sizeof g_db_dummy);
-    g_db_n = 0;
-    g_next_handle = 1;
+static void fake_reverse_128(const uint8_t src[16], uint8_t dst[16]) {
+    for (int i = 0; i < 16; i++) { dst[i] = src[15 - i]; }
 }
-uint16_t att_db_util_add_service_uuid16(uint16_t uuid16) {
-    uint16_t h = g_next_handle++;
-    if (g_db_n < 128) {
-        g_db[g_db_n++] = (fake_attr_t){ .handle = h, .uuid16 = uuid16, .is_svc = true };
-    }
-    return h;
+
+static void fake_ind_reset(void) {
+    memset(g_bt_ind_active, 0, sizeof g_bt_ind_active);
+    memset(g_bt_ind_con, 0, sizeof g_bt_ind_con);
 }
-uint16_t att_db_util_add_service_uuid128(const uint8_t *uuid128) {
-    uint16_t h = g_next_handle++;
-    if (g_db_n < 128) {
-        fake_attr_t *a = &g_db[g_db_n++];
-        a->handle = h;
-        a->is_128 = true;
-        a->is_svc = true;
-        memcpy(a->uuid128, uuid128, 16);
-    }
-    return h;
-}
-static uint16_t add_chr_common(uint16_t uuid16, const uint8_t *uuid128, bool is_128, uint16_t props) {
-    g_next_handle++; /* characteristic declaration handle */
-    uint16_t vh = g_next_handle++;
-    if (g_db_n < 128) {
-        fake_attr_t *a = &g_db[g_db_n++];
-        a->handle = vh;
-        a->uuid16 = uuid16;
-        a->is_128 = is_128;
-        a->props = props;
-        if (is_128) { memcpy(a->uuid128, uuid128, 16); }
-    }
-    if (props & (ATT_PROPERTY_NOTIFY | ATT_PROPERTY_INDICATE)) {
-        uint16_t ch = g_next_handle++;
-        if (g_db_n < 128) {
-            g_db[g_db_n++] = (fake_attr_t){ .handle = ch, .uuid16 = 0x2902, .is_cccd = true };
+
+static void fake_ind_clear(hci_con_handle_t con) {
+    for (int i = 0; i < 8; i++) {
+        if (g_bt_ind_active[i] && g_bt_ind_con[i] == con) {
+            g_bt_ind_active[i] = false;
+            g_bt_ind_con[i] = 0;
         }
+    }
+}
+
+static bool fake_ind_is_active(hci_con_handle_t con) {
+    for (int i = 0; i < 8; i++) {
+        if (g_bt_ind_active[i] && g_bt_ind_con[i] == con) { return true; }
+    }
+    return false;
+}
+
+static void fake_ind_set_active(hci_con_handle_t con) {
+    for (int i = 0; i < 8; i++) {
+        if (!g_bt_ind_active[i]) {
+            g_bt_ind_active[i] = true;
+            g_bt_ind_con[i] = con;
+            return;
+        }
+    }
+}
+
+static void fake_att_db_set_end(void) {
+    g_db_dummy[g_db_bytes]     = 0u;
+    g_db_dummy[g_db_bytes + 1] = 0u;
+}
+
+static bool fake_att_db_assert_space(uint16_t sz) {
+    return (uint32_t)g_db_bytes + (uint32_t)sz + 2u <= (uint32_t)g_fake_max_db_size;
+}
+
+static void fake_add_attr_u16(uint16_t uuid16, uint16_t flags, const uint8_t *data, uint16_t len) {
+    uint16_t sz = (uint16_t)(8u + len);
+    if (!fake_att_db_assert_space(sz)) { return; }
+    little_endian_store_16(g_db_dummy, g_db_bytes, sz);     g_db_bytes += 2u;
+    little_endian_store_16(g_db_dummy, g_db_bytes, flags);  g_db_bytes += 2u;
+    little_endian_store_16(g_db_dummy, g_db_bytes, g_next_handle++); g_db_bytes += 2u;
+    little_endian_store_16(g_db_dummy, g_db_bytes, uuid16); g_db_bytes += 2u;
+    if (len && data) { memcpy(&g_db_dummy[g_db_bytes], data, len); }
+    g_db_bytes = (uint16_t)(g_db_bytes + len);
+    fake_att_db_set_end();
+}
+
+static void fake_add_attr_u128(const uint8_t *uuid128, uint16_t flags, const uint8_t *data, uint16_t len) {
+    uint16_t sz = (uint16_t)(22u + len);
+    if (!fake_att_db_assert_space(sz)) { return; }
+    uint16_t f = (uint16_t)(flags | 0x0200u /* ATT_PROPERTY_UUID128 */);
+    little_endian_store_16(g_db_dummy, g_db_bytes, sz);     g_db_bytes += 2u;
+    little_endian_store_16(g_db_dummy, g_db_bytes, f);      g_db_bytes += 2u;
+    little_endian_store_16(g_db_dummy, g_db_bytes, g_next_handle++); g_db_bytes += 2u;
+    fake_reverse_128(uuid128, &g_db_dummy[g_db_bytes]);     g_db_bytes += 16u;
+    if (len && data) { memcpy(&g_db_dummy[g_db_bytes], data, len); }
+    g_db_bytes = (uint16_t)(g_db_bytes + len);
+    fake_att_db_set_end();
+}
+
+void att_db_util_init(void) {
+    memset(g_db_dummy, 0, sizeof g_db_dummy);
+    g_db_dummy[0] = 0x01u; /* ATT_DB_VERSION */
+    g_db_bytes = 1u;
+    g_next_handle = 1u;
+    fake_att_db_set_end();
+}
+
+void att_db_util_set_next_handle(uint16_t handle) {
+    CHECK(handle >= g_next_handle, "att_db_util_set_next_handle monotonic");
+    g_next_handle = handle;
+}
+
+uint16_t att_db_util_add_service_uuid16(uint16_t uuid16) {
+    uint8_t buf[2];
+    little_endian_store_16(buf, 0, uuid16);
+    uint16_t h = g_next_handle;
+    fake_add_attr_u16(0x2800u, ATT_PROPERTY_READ, buf, sizeof buf);
+    return h;
+}
+
+uint16_t att_db_util_add_service_uuid128(const uint8_t *uuid128) {
+    uint8_t buf[16];
+    fake_reverse_128(uuid128, buf);
+    uint16_t h = g_next_handle;
+    fake_add_attr_u16(0x2800u, ATT_PROPERTY_READ, buf, sizeof buf);
+    return h;
+}
+
+uint16_t att_db_util_add_characteristic_uuid16(uint16_t uuid16, uint16_t props,
+                                               uint8_t rp, uint8_t wp, uint8_t *d, uint16_t dl) {
+    (void)rp; (void)wp;
+    uint8_t decl[5];
+    decl[0] = (uint8_t)(props & 0xFFu);
+    little_endian_store_16(decl, 1, (uint16_t)(g_next_handle + 1u));
+    little_endian_store_16(decl, 3, uuid16);
+    fake_add_attr_u16(0x2803u, ATT_PROPERTY_READ, decl, sizeof decl);
+    uint16_t vh = g_next_handle;
+    uint16_t flags = (uint16_t)(props & 0xFF4Eu);
+    fake_add_attr_u16(uuid16, flags, d, dl);
+    if (props & (ATT_PROPERTY_NOTIFY | ATT_PROPERTY_INDICATE)) {
+        uint8_t cccd[2] = { 0, 0 };
+        fake_add_attr_u16(0x2902u, ATT_PROPERTY_READ | ATT_PROPERTY_WRITE | ATT_PROPERTY_DYNAMIC, cccd, 2);
     }
     return vh;
 }
-uint16_t att_db_util_add_characteristic_uuid16(uint16_t uuid16, uint16_t props,
-                                               uint8_t rp, uint8_t wp, uint8_t *d, uint16_t dl) {
-    (void)rp; (void)wp; (void)d; (void)dl;
-    return add_chr_common(uuid16, NULL, false, props);
-}
+
 uint16_t att_db_util_add_characteristic_uuid128(const uint8_t *uuid128, uint16_t props,
                                                 uint8_t rp, uint8_t wp, uint8_t *d, uint16_t dl) {
-    (void)rp; (void)wp; (void)d; (void)dl;
-    return add_chr_common(0, uuid128, true, props);
+    (void)rp; (void)wp;
+    uint8_t decl[19];
+    decl[0] = (uint8_t)(props & 0xFFu);
+    little_endian_store_16(decl, 1, (uint16_t)(g_next_handle + 1u));
+    fake_reverse_128(uuid128, &decl[3]);
+    fake_add_attr_u16(0x2803u, ATT_PROPERTY_READ, decl, sizeof decl);
+    uint16_t vh = g_next_handle;
+    uint16_t flags = (uint16_t)(props & 0xFF4Eu);
+    fake_add_attr_u128(uuid128, flags, d, dl);
+    if (props & (ATT_PROPERTY_NOTIFY | ATT_PROPERTY_INDICATE)) {
+        uint8_t cccd[2] = { 0, 0 };
+        fake_add_attr_u16(0x2902u, ATT_PROPERTY_READ | ATT_PROPERTY_WRITE | ATT_PROPERTY_DYNAMIC, cccd, 2);
+    }
+    return vh;
 }
+
 uint8_t *att_db_util_get_address(void) { return g_db_dummy; }
-uint16_t att_db_util_get_size(void) { return (uint16_t)(g_db_n * 24u); }
+uint16_t att_db_util_get_size(void) { return (uint16_t)(g_db_bytes + 2u); }
+
+/* Parse the installed active ATT DB buffer into g_db[] so all test lookups
+ * inspect the real double-buffered active ATT DB (never the scratch buffer). */
+static void sync_active_db(const uint8_t *db) {
+    g_active_att_db = db;
+    memset(g_db, 0, sizeof g_db);
+    g_db_n = 0;
+    if (!db || db[0] != 0x01u) { return; }
+    uint16_t pos = 1u;
+    while (pos + 2u <= MAX_ATT_DB_SIZE) {
+        uint16_t sz = little_endian_read_16(db, (int)pos);
+        if (sz == 0u || sz < 8u || pos + sz > MAX_ATT_DB_SIZE) { break; }
+        uint16_t flags  = little_endian_read_16(db, (int)(pos + 2u));
+        uint16_t handle = little_endian_read_16(db, (int)(pos + 4u));
+        bool is_128     = (flags & 0x0200u) != 0u;
+        if (!is_128) {
+            uint16_t u16 = little_endian_read_16(db, (int)(pos + 6u));
+            uint16_t vlen = (uint16_t)(sz - 8u);
+            if (u16 == 0x2800u && g_db_n < 128) {
+                fake_attr_t *a = &g_db[g_db_n++];
+                a->handle = handle;
+                a->is_svc = true;
+                if (vlen == 2u) {
+                    a->uuid16 = little_endian_read_16(db, (int)(pos + 8u));
+                } else if (vlen == 16u) {
+                    a->is_128 = true;
+                    fake_reverse_128(&db[pos + 8u], a->uuid128);
+                }
+            } else if (u16 == 0x2803u) {
+                /* Characteristic declaration skipped in flat g_db view */
+            } else if (u16 == 0x2902u && g_db_n < 128) {
+                g_db[g_db_n++] = (fake_attr_t){ .handle = handle, .uuid16 = 0x2902u, .is_cccd = true };
+            } else if (g_db_n < 128) {
+                g_db[g_db_n++] = (fake_attr_t){ .handle = handle, .uuid16 = u16, .props = flags };
+            }
+        } else if (g_db_n < 128) {
+            fake_attr_t *a = &g_db[g_db_n++];
+            a->handle = handle;
+            a->is_128 = true;
+            a->props  = flags;
+            fake_reverse_128(&db[pos + 6u], a->uuid128);
+        }
+        pos = (uint16_t)(pos + sz);
+    }
+}
+
+/* Replicates BTstack att_db.c:gatt_server_get_database_hash() directly over
+ * the static bytes inside g_active_att_db (verifies static 16-byte storage). */
+static bool fake_read_static_db_hash(uint8_t out[16]) {
+    const uint8_t *db = g_active_att_db;
+    if (!db || db[0] != 0x01u) { return false; }
+    uint16_t pos = 1u;
+    uint16_t value_handle = 0xFFFFu;
+    while (pos + 2u <= MAX_ATT_DB_SIZE) {
+        uint16_t sz = little_endian_read_16(db, (int)pos);
+        if (sz == 0u || sz < 8u || pos + sz > MAX_ATT_DB_SIZE) { break; }
+        uint16_t flags  = little_endian_read_16(db, (int)(pos + 2u));
+        uint16_t handle = little_endian_read_16(db, (int)(pos + 4u));
+        if ((flags & 0x0200u) == 0u) {
+            uint16_t u16  = little_endian_read_16(db, (int)(pos + 6u));
+            uint16_t vlen = (uint16_t)(sz - 8u);
+            if (u16 == 0x2803u && vlen == 5u &&
+                little_endian_read_16(db, (int)(pos + 8u + 3u)) == 0x2B2Au) {
+                value_handle = little_endian_read_16(db, (int)(pos + 8u + 1u));
+            }
+            if (handle == value_handle && vlen == 16u) {
+                memcpy(out, &db[pos + 8u], 16u);
+                return true;
+            }
+        }
+        pos = (uint16_t)(pos + sz);
+    }
+    return false;
+}
 
 static uint16_t find_handle_u16(uint16_t u16) {
     for (int i = 0; i < g_db_n; i++) {
         if (!g_db[i].is_svc && !g_db[i].is_128 && g_db[i].uuid16 == u16) {
+            return g_db[i].handle;
+        }
+    }
+    return 0;
+}
+static uint16_t find_svc_handle_u16(uint16_t u16) {
+    for (int i = 0; i < g_db_n; i++) {
+        if (g_db[i].is_svc && !g_db[i].is_128 && g_db[i].uuid16 == u16) {
             return g_db[i].handle;
         }
     }
@@ -129,9 +300,14 @@ static int count_services(void) {
 }
 
 void att_server_init(const uint8_t *db, att_read_callback_t rcb, att_write_callback_t wcb) {
-    (void)db;
+    g_att_server_init_count++;
     g_att_read_cb = rcb;
     g_att_write_cb = wcb;
+    sync_active_db(db);
+}
+void att_set_db(const uint8_t *db) {
+    g_att_set_db_count++;
+    sync_active_db(db);
 }
 void att_server_register_packet_handler(btstack_packet_handler_t h) { g_att_pkt_cb = h; }
 int  att_server_can_send_packet_now(hci_con_handle_t con) { (void)con; return g_can_send; }
@@ -153,12 +329,26 @@ uint8_t att_server_notify(hci_con_handle_t con, uint16_t h, const uint8_t *v, ui
     return 0;
 }
 uint8_t att_server_indicate(hci_con_handle_t con, uint16_t h, const uint8_t *v, uint16_t len) {
+    if (fake_ind_is_active(con)) {
+        g_ind_collision_count++;
+        return ATT_HANDLE_VALUE_INDICATION_IN_PROGRESS;
+    }
+    fake_ind_set_active(con);
     g_ind_count++;
     g_last_ind_con = con;
     g_last_ind_handle = h;
     g_last_ind_len = len;
     if (len && len <= sizeof g_last_ind_val) { memcpy(g_last_ind_val, v, len); }
     return 0;
+}
+static void sim_ind_complete(hci_con_handle_t con, uint16_t h, uint8_t status) {
+    fake_ind_clear(con);
+    uint8_t pkt[7] = {
+        ATT_EVENT_HANDLE_VALUE_INDICATION_COMPLETE, 5, status,
+        (uint8_t)(con & 0xFFu), (uint8_t)(con >> 8),
+        (uint8_t)(h & 0xFFu), (uint8_t)(h >> 8)
+    };
+    if (g_att_pkt_cb) { g_att_pkt_cb(HCI_EVENT_PACKET, 0, pkt, sizeof pkt); }
 }
 uint8_t att_server_register_can_send_now_callback(btstack_context_callback_registration_t *cb, hci_con_handle_t con) {
     (void)con;
@@ -312,6 +502,7 @@ static void test_gatt_composable_and_rw(void) {
     const uint8_t peer2[6] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02 };
 
     memset(g_devs, 0, sizeof g_devs);
+    fake_ind_reset();
     g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0040, .role = 1 };
     memcpy(g_devs[0].addr, peer1, 6);
     g_devs[1] = (bt_device_t){ .connected = true, .con_handle = 0x0041, .role = 1 };
@@ -405,12 +596,12 @@ static void test_gatt_composable_and_rw(void) {
 
     /* Simulate ATT_EVENT_HANDLE_VALUE_INDICATION_COMPLETE -> PEX_BT_LOCAL_IND_DONE (28) */
     g_ev_n = 0;
-    uint8_t ind_pkt[7] = { ATT_EVENT_HANDLE_VALUE_INDICATION_COMPLETE, 5, 0, 0x41, 0x00, (uint8_t)(h_a_rw & 0xff), (uint8_t)(h_a_rw >> 8) };
-    g_att_pkt_cb(HCI_EVENT_PACKET, 0, ind_pkt, sizeof ind_pkt);
+    sim_ind_complete(0x0041, h_a_rw, 0);
     CHECK(g_ev_n == 1 && g_evs[0].kind == 28 && g_evs[0].chr == a_rw && g_evs[0].status == 0, "PEX_BT_LOCAL_IND_DONE emitted");
 
     /* Disconnect peer1 clears its CCCD and emits PEX_BT_LOCAL_SUB(0) */
     g_ev_n = 0;
+    fake_ind_clear(0x0040);
     gatt_server_on_disconnect(0x0040, peer1);
     CHECK(gatt_server_subs(modA, peer1, a_rw) == 0 && gatt_server_subs(modA, NULL, a_rw) == 1, "peer1 CCCD cleared on disconnect");
     CHECK(g_ev_n == 1 && g_evs[0].kind == 27 && g_evs[0].status == 0, "disconnect emits LOCAL_SUB(0)");
@@ -507,6 +698,7 @@ static void test_gatt_conflicts_and_service_changed(void) {
     const char *rej_msg = NULL;
 
     memset(g_devs, 0, sizeof g_devs);
+    fake_ind_reset();
     g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0040, .role = 1 };
     memcpy(g_devs[0].addr, peer1, 6);
 
@@ -1085,6 +1277,433 @@ static void test_ble_ws_tx_fifo_and_rpc_priority(void) {
     g_can_send = 1;
 }
 
+static uint16_t find_handle_u128_prefix(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    for (int i = 0; i < g_db_n; i++) {
+        if (!g_db[i].is_svc && g_db[i].is_128 &&
+            g_db[i].uuid128[0] == b0 && g_db[i].uuid128[1] == b1 &&
+            g_db[i].uuid128[2] == b2 && g_db[i].uuid128[3] == b3) {
+            return g_db[i].handle;
+        }
+    }
+    return 0;
+}
+
+static uint16_t find_svc_handle_u128_prefix(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    for (int i = 0; i < g_db_n; i++) {
+        if (g_db[i].is_svc && g_db[i].is_128 &&
+            g_db[i].uuid128[0] == b0 && g_db[i].uuid128[1] == b1 &&
+            g_db[i].uuid128[2] == b2 && g_db[i].uuid128[3] == b3) {
+            return g_db[i].handle;
+        }
+    }
+    return 0;
+}
+
+static void test_pinned_handles_double_buf_and_nus_invariance(void) {
+    void *pebble_ui = (void *)(uintptr_t)0xF001;
+    void *modA      = (void *)(uintptr_t)0xA901;
+    void *modB      = (void *)(uintptr_t)0xB902;
+    const uint8_t peer[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01 };
+    const char *err = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    fake_ind_reset();
+    g_fake_max_db_size = MAX_ATT_DB_SIZE;
+    g_att_server_init_count = 0;
+    g_att_set_db_count = 0;
+    g_ind_collision_count = 0;
+    g_can_send = 1;
+    g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0040, .role = 1 };
+    memcpy(g_devs[0].addr, peer, 6);
+
+    gatt_server_init("btgw-pin");
+    gatt_server_set_hooks(read_tramp, on_gatts_event);
+    gatt_server_set_ws_handler(on_ws_rx_test);
+
+    /* (a) att_server_init called EXACTLY ONCE on boot; subsequent rebuilds use att_set_db + double buffer */
+    CHECK(g_att_server_init_count == 1 && g_att_set_db_count == 0,
+          "att_server_init called exactly once on initial gatt_server_init");
+    const uint8_t *buf0 = g_active_att_db;
+    CHECK(buf0 != NULL, "initial active ATT DB pointer non-null");
+
+    /* Verify GAP (0x0001+) and GATT (0x0010+) pinned handles */
+    uint16_t gap_svc  = find_svc_handle_u16(0x1800);
+    uint16_t gap_name = find_handle_u16(0x2A00);
+    uint16_t gatt_svc = find_svc_handle_u16(0x1801);
+    uint16_t sc_h     = find_handle_u16(0x2A05);
+    uint16_t dh_h     = find_handle_u16(0x2B2A);
+    uint16_t csf_h    = find_handle_u16(0x2B29);
+    CHECK(gap_svc == GATTS_HANDLE_GAP_BASE && gap_name > gap_svc && gap_name < GATTS_HANDLE_GATT_BASE,
+          "GAP service pinned in 0x0001..0x000F");
+    CHECK(gatt_svc == GATTS_HANDLE_GATT_BASE && sc_h > gatt_svc && dh_h > sc_h &&
+          csf_h > dh_h && csf_h < GATTS_HANDLE_SMP_BASE,
+          "GATT service (0x2A05 + 0x2B2A + 0x2B29) pinned in 0x0010..0x001F");
+
+    /* Enable NUS first (with SMP disabled) -> NUS must still land at 0x0030..0x003F! */
+    CHECK(gatt_server_set_ws(true, &err), "enable NUS with SMP disabled");
+    CHECK(g_att_server_init_count == 1 && g_att_set_db_count == 1,
+          "rebuild uses att_set_db (never second att_server_init)");
+    const uint8_t *buf1 = g_active_att_db;
+    CHECK(buf1 != NULL && buf1 != buf0, "double-buffered atomic swap flipped to inactive buffer");
+
+    uint16_t nus_svc = find_svc_handle_u128_prefix(0x6e, 0x40, 0x00, 0x01);
+    uint16_t nus_rx  = find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x02);
+    uint16_t nus_tx  = find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x03);
+    CHECK(nus_svc == GATTS_HANDLE_NUS_BASE && nus_rx > nus_svc && nus_tx > nus_rx &&
+          nus_tx + 1u < GATTS_HANDLE_PEX_BASE,
+          "NUS pinned in 0x0030..0x003F even when SMP is disabled");
+
+    /* Subscribe peer to NUS TX + Service Changed, queue a NUS TX frame while controller busy */
+    uint8_t cccd_ntf[2] = { 0x01, 0x00 };
+    uint8_t cccd_ind[2] = { 0x02, 0x00 };
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(nus_tx + 1u), 0, 0, cccd_ntf, 2) == 0, "sub NUS TX");
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1u), 0, 0, cccd_ind, 2) == 0, "sub 0x2A05");
+    gatt_server_ws_set_sub_mask(0x0040, TOPIC_BIT_TEL);
+
+    g_can_send = 0;
+    g_csn_cb = NULL;
+    g_notify_stream_len = 0;
+    gatt_server_ws_send_line(0x0040, "{\"id\":77,\"msg\":\"queued_before_smp_and_pex\"}");
+    CHECK(g_notify_stream_len == 0 && g_csn_cb != NULL, "NUS frame queued before SMP/PEX toggles");
+    btstack_context_callback_registration_t *saved_nus_cb = g_csn_cb;
+
+    /* (b) Toggle SMP ON -> SMP lands at 0x0020..0x002F, NUS handles 100% INVARIANT! */
+    CHECK(gatt_server_set_smp(true, &err), "enable SMP while NUS has queued TX");
+    uint16_t smp_svc = find_svc_handle_u128_prefix(0x8d, 0x53, 0xdc, 0x1d);
+    uint16_t smp_chr = find_handle_u128_prefix(0xda, 0x2e, 0x78, 0x28);
+    CHECK(smp_svc == GATTS_HANDLE_SMP_BASE && smp_chr > smp_svc && smp_chr + 1u < GATTS_HANDLE_NUS_BASE,
+          "SMP pinned in 0x0020..0x002F");
+    CHECK(find_svc_handle_u128_prefix(0x6e, 0x40, 0x00, 0x01) == nus_svc &&
+          find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x02) == nus_rx &&
+          find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x03) == nus_tx,
+          "NUS handles 100% invariant when SMP enables");
+    CHECK(g_active_att_db == buf0, "double-buffer flips back to buf0 on next rebuild");
+
+    /* Register -> remove -> re-register pebble_ui PEX module while NUS frame is queued */
+    CHECK(gatt_server_begin_owner(pebble_ui, &err), "pebble_ui begin");
+    CHECK(gatt_server_add_service_owner(pebble_ui, "fe59", &err), "pebble_ui svc");
+    CHECK(gatt_server_add_chr_owner(pebble_ui, "fe5a", 0x02 | 0x08 | 0x10, NULL, 0, NULL, &err) >= 0, "pebble_ui chr");
+    CHECK(gatt_server_commit_owner(pebble_ui, &err), "pebble_ui commit");
+    uint16_t h_peb1 = find_handle_u16(0xFE5A);
+    CHECK(h_peb1 >= GATTS_HANDLE_PEX_BASE, "pebble_ui handle >= 0x0040");
+    CHECK(find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x02) == nus_rx &&
+          find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x03) == nus_tx &&
+          find_handle_u128_prefix(0xda, 0x2e, 0x78, 0x28) == smp_chr &&
+          find_handle_u16(0x2A05) == sc_h && find_handle_u16(0x2B2A) == dh_h &&
+          find_handle_u16(0x2B29) == csf_h,
+          "GAP/GATT/SMP/NUS handles 100% invariant after pebble_ui register");
+
+    CHECK(gatt_server_remove_owner(pebble_ui), "pebble_ui remove");
+    CHECK(find_handle_u16(0xFE5A) == 0, "pebble_ui removed from active ATT DB");
+    CHECK(find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x02) == nus_rx &&
+          find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x03) == nus_tx &&
+          find_handle_u128_prefix(0xda, 0x2e, 0x78, 0x28) == smp_chr,
+          "SMP/NUS handles 100% invariant after pebble_ui remove");
+
+    CHECK(gatt_server_begin_owner(pebble_ui, &err), "pebble_ui re-begin");
+    CHECK(gatt_server_add_service_owner(pebble_ui, "fe59", &err), "pebble_ui re-svc");
+    CHECK(gatt_server_add_chr_owner(pebble_ui, "fe5a", 0x02 | 0x08 | 0x10, NULL, 0, NULL, &err) >= 0, "pebble_ui re-chr");
+    CHECK(gatt_server_commit_owner(pebble_ui, &err), "pebble_ui re-commit");
+    CHECK(find_handle_u16(0xFE5A) == h_peb1, "pebble_ui re-register reclaims exact same ATT handle");
+
+    /* Disable SMP again -> NUS handles STILL 100% invariant */
+    CHECK(gatt_server_set_smp(false, &err), "disable SMP while NUS queued");
+    CHECK(find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x02) == nus_rx &&
+          find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x03) == nus_tx &&
+          find_handle_u16(0xFE5A) == h_peb1,
+          "NUS and PEX handles 100% invariant when SMP disables");
+
+    /* Drain queued NUS TX frame & send a fresh NUS RX command after all rebuilds */
+    g_can_send = 1;
+    saved_nus_cb->callback(saved_nus_cb->context);
+    g_notify_stream[g_notify_stream_len] = '\0';
+    CHECK(strstr((const char *)g_notify_stream, "queued_before_smp_and_pex") != NULL &&
+          g_last_notify_handle == nus_tx,
+          "queued NUS TX frame drained seamlessly on invariant handle after SMP+PEX churn");
+
+    g_ws_rx_count = 0;
+    uint8_t cmd[] = "{\"id\":88,\"op\":\"ping\"}\n";
+    CHECK(g_att_write_cb(0x0040, nus_rx, 0, 0, cmd, (uint16_t)(sizeof cmd - 1)) == 0,
+          "NUS RX write works seamlessly after PEX churn");
+    gatt_server_ws_poll();
+    CHECK(g_ws_rx_count == 1 && strcmp(g_ws_last_line, "{\"id\":88,\"op\":\"ping\"}") == 0,
+          "NUS RX command delivered cleanly after PEX churn");
+
+    CHECK(gatt_server_remove_owner(pebble_ui), "pebble_ui cleanup");
+
+    /* (c) Two PEX modules (modA, modB): removing modA does NOT shift modB's handles! */
+    CHECK(gatt_server_begin_owner(modA, &err) &&
+          gatt_server_add_service_owner(modA, "a100", &err) &&
+          gatt_server_add_chr_owner(modA, "a101", 0x02 | 0x10, NULL, 0, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modA, &err), "modA registered");
+    CHECK(gatt_server_begin_owner(modB, &err) &&
+          gatt_server_add_service_owner(modB, "b200", &err) &&
+          gatt_server_add_chr_owner(modB, "b201", 0x02 | 0x08 | 0x10, NULL, 0, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modB, &err), "modB registered");
+    uint16_t h_a_svc = find_svc_handle_u16(0xA100);
+    uint16_t h_a_chr = find_handle_u16(0xA101);
+    uint16_t h_b_svc = find_svc_handle_u16(0xB200);
+    uint16_t h_b_chr = find_handle_u16(0xB201);
+    CHECK(h_a_svc == GATTS_HANDLE_PEX_BASE &&
+          h_b_svc == (uint16_t)(GATTS_HANDLE_PEX_BASE + GATTS_HANDLE_PEX_STRIDE),
+          "modA and modB pinned to distinct per-slot handle blocks");
+
+    CHECK(gatt_server_remove_owner(modA), "remove modA");
+    CHECK(find_handle_u16(0xA101) == 0, "modA gone");
+    CHECK(find_svc_handle_u16(0xB200) == h_b_svc && find_handle_u16(0xB201) == h_b_chr,
+          "removing modA does NOT shift modB handles");
+
+    /* Re-register modA -> gets slot 0 back, modB STILL unshifted! */
+    CHECK(gatt_server_begin_owner(modA, &err) &&
+          gatt_server_add_service_owner(modA, "a100", &err) &&
+          gatt_server_add_chr_owner(modA, "a101", 0x02 | 0x10, NULL, 0, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modA, &err), "re-register modA");
+    CHECK(find_handle_u16(0xA101) == h_a_chr && find_handle_u16(0xB201) == h_b_chr,
+          "re-registering modA keeps both modA and modB handles invariant");
+
+    /* Verify att_server_init was STILL only called once across all rebuilds */
+    CHECK(g_att_server_init_count == 1 && g_att_set_db_count >= 8,
+          "att_server_init called once; all rebuilds used att_set_db");
+}
+
+static void test_concurrent_indication_serialization(void) {
+    void *modA = (void *)(uintptr_t)0xC001;
+    void *modB = (void *)(uintptr_t)0xC002;
+    const uint8_t peer[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    const char *err = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    fake_ind_reset();
+    g_fake_max_db_size = MAX_ATT_DB_SIZE;
+    g_ind_collision_count = 0;
+    g_can_send = 1;
+    g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0040, .role = 1 };
+    memcpy(g_devs[0].addr, peer, 6);
+
+    gatt_server_init("btgw-ind");
+    gatt_server_set_hooks(read_tramp, on_gatts_event);
+
+    uint16_t sc_h = find_handle_u16(0x2A05);
+    uint8_t cccd_ind[2] = { 0x02, 0x00 };
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1u), 0, 0, cccd_ind, 2) == 0, "sub 0x2A05");
+
+    /* Register modA with an indicate characteristic -> triggers 0x2A05 Service Changed IN FLIGHT */
+    g_ind_count = 0;
+    CHECK(gatt_server_begin_owner(modA, &err) &&
+          gatt_server_add_service_owner(modA, "d100", &err), "modA begin/svc");
+    int c_ind = gatt_server_add_chr_owner(modA, "d101", 0x02 | 0x20, NULL, 0, NULL, &err);
+    CHECK(c_ind >= 0 && gatt_server_commit_owner(modA, &err), "modA commit");
+    CHECK(g_ind_count == 1 && g_last_ind_handle == sc_h, "0x2A05 Service Changed sent & in flight");
+
+    uint16_t h_ind = find_handle_u16(0xD101);
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(h_ind + 1u), 0, 0, cccd_ind, 2) == 0, "sub d101 indicate");
+
+    /* Case 1: While 0x2A05 is in flight, PEX gatt_server_indicate MUST return -16 (PEX_EBUSY)
+     * and MUST NOT call att_server_indicate() (zero L2CAP buffer leak!). */
+    const uint8_t payload[] = { 0xAA, 0xBB };
+    int ind_before = g_ind_count;
+    CHECK(gatt_server_indicate(modA, peer, c_ind, payload, sizeof payload) == -16,
+          "PEX indicate returns -16 (PEX_EBUSY) while 0x2A05 indication is in flight");
+    CHECK(g_ind_count == ind_before && g_ind_collision_count == 0,
+          "att_server_indicate NOT called during in-flight 0x2A05 (0 collisions)");
+
+    /* Complete 0x2A05 -> now PEX indicate succeeds! */
+    sim_ind_complete(0x0040, sc_h, 0);
+    CHECK(gatt_server_indicate(modA, peer, c_ind, payload, sizeof payload) == 1,
+          "PEX indicate succeeds once 0x2A05 completes");
+    CHECK(g_ind_count == ind_before + 1 && g_last_ind_handle == h_ind && g_ind_collision_count == 0,
+          "PEX indication sent cleanly");
+
+    /* Case 2: While PEX indicate is in flight, a second PEX indicate returns -16 AND
+     * a PEX DB change (modB commit) defers 0x2A05 instead of colliding! */
+    CHECK(gatt_server_indicate(modA, peer, c_ind, payload, sizeof payload) == -16,
+          "second concurrent PEX indicate returns -16 (PEX_EBUSY)");
+
+    g_csn_cb = NULL;
+    int ind_before_sc = g_ind_count;
+    CHECK(gatt_server_begin_owner(modB, &err) &&
+          gatt_server_add_service_owner(modB, "d200", &err) &&
+          gatt_server_add_chr_owner(modB, "d201", 0x02, NULL, 0, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modB, &err), "modB commit while PEX indication in flight");
+    CHECK(g_ind_count == ind_before_sc && g_csn_cb != NULL && g_ind_collision_count == 0,
+          "0x2A05 deferred while PEX indication in flight (0 collisions)");
+
+    /* Even if BTstack invokes svc_changed_can_send_now early, it MUST still refuse to collide! */
+    btstack_context_callback_registration_t *sc_cb = g_csn_cb;
+    g_csn_cb = NULL;
+    sc_cb->callback(sc_cb->context);
+    CHECK(g_ind_count == ind_before_sc && g_csn_cb != NULL && g_ind_collision_count == 0,
+          "svc_changed_can_send_now guards against in-flight indication");
+
+    /* Complete PEX indication -> deferred 0x2A05 is re-requested and delivers cleanly! */
+    g_csn_cb = NULL;
+    sim_ind_complete(0x0040, h_ind, 0);
+    CHECK(g_csn_cb != NULL, "deferred 0x2A05 re-scheduled upon PEX indication completion");
+    sc_cb = g_csn_cb;
+    g_csn_cb = NULL;
+    sc_cb->callback(sc_cb->context);
+    CHECK(g_ind_count == ind_before_sc + 1 && g_last_ind_handle == sc_h && g_ind_collision_count == 0,
+          "deferred 0x2A05 delivered cleanly after PEX indication completed");
+    uint16_t sc_start = (uint16_t)(g_last_ind_val[0] | ((uint16_t)g_last_ind_val[1] << 8));
+    uint16_t sc_end   = (uint16_t)(g_last_ind_val[2] | ((uint16_t)g_last_ind_val[3] << 8));
+    CHECK(sc_start == GATTS_HANDLE_PEX_BASE && sc_end == 0xFFFFu,
+          "PEX Service Changed range is strictly 0x0040..0xFFFF");
+
+    sim_ind_complete(0x0040, sc_h, 0);
+    CHECK(g_ind_collision_count == 0, "zero indication collisions across full sequence");
+}
+
+static void test_db_hash_static_and_robust_caching(void) {
+    void *modA = (void *)(uintptr_t)0xE001;
+    const uint8_t peer[6] = { 0xAB, 0xCD, 0xEF, 0x01, 0x02, 0x03 };
+    const char *err = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    fake_ind_reset();
+    g_fake_max_db_size = MAX_ATT_DB_SIZE;
+    g_can_send = 1;
+    g_devs[0] = (bt_device_t){ .connected = true, .con_handle = 0x0040, .role = 1 };
+    memcpy(g_devs[0].addr, peer, 6);
+
+    gatt_server_init("btgw-rob");
+    CHECK(gatt_server_set_ws(true, &err), "enable NUS");
+
+    uint16_t sc_h   = find_handle_u16(0x2A05);
+    uint16_t dh_h   = find_handle_u16(0x2B2A);
+    uint16_t csf_h  = find_handle_u16(0x2B29);
+    uint16_t nus_rx = find_handle_u128_prefix(0x6e, 0x40, 0x00, 0x02);
+    CHECK(sc_h && dh_h && csf_h && nus_rx, "GATT 2A05/2B2A/2B29 + NUS RX present");
+
+    /* (e1) 0x2B2A Database Hash stored statically inside g_active_att_db (16 bytes) and matches att_read_cb */
+    uint8_t static_h1[16] = { 0 }, read_h1[16] = { 0 };
+    CHECK(fake_read_static_db_hash(static_h1), "0x2B2A 16-byte hash present statically inside active ATT DB");
+    CHECK(g_att_read_cb(0x0040, dh_h, 0, read_h1, 16) == 16 && memcmp(static_h1, read_h1, 16) == 0,
+          "static 0x2B2A bytes match att_read_cb output");
+
+    /* (e2) 0x2B29 Client Supported Features: initially 0x00, write 0x01 enables Robust Caching,
+     *      clearing bit 0 back to 0x00 is rejected with ATT_ERROR_VALUE_NOT_ALLOWED (0x13). */
+    uint8_t feat = 0xFF;
+    CHECK(g_att_read_cb(0x0040, csf_h, 0, NULL, 0) == 1, "0x2B29 length == 1");
+    CHECK(g_att_read_cb(0x0040, csf_h, 0, &feat, 1) == 1 && feat == 0x00u, "0x2B29 initially 0x00");
+    uint8_t en_rob = 0x01u, dis_rob = 0x00u;
+    CHECK(g_att_write_cb(0x0040, csf_h, 0, 0, &en_rob, 1) == 0, "enable Robust Caching via 0x2B29");
+    CHECK(g_att_read_cb(0x0040, csf_h, 0, &feat, 1) == 1 && feat == 0x01u, "0x2B29 reads back 0x01");
+    CHECK(g_att_write_cb(0x0040, csf_h, 0, 0, &dis_rob, 1) == 0x13, "clearing 0x2B29 bit 0 rejected with 0x13");
+
+    /* Register modA -> hash changes in static ATT DB, and peer 0x0040 becomes change-unaware! */
+    const uint8_t init_v[] = { 0x55 };
+    CHECK(gatt_server_begin_owner(modA, &err) &&
+          gatt_server_add_service_owner(modA, "e100", &err) &&
+          gatt_server_add_chr_owner(modA, "e101", 0x02 | 0x08, init_v, sizeof init_v, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modA, &err), "modA commit");
+
+    uint8_t static_h2[16] = { 0 };
+    CHECK(fake_read_static_db_hash(static_h2) && memcmp(static_h1, static_h2, 16) != 0,
+          "static 0x2B2A hash inside active ATT DB changes on PEX service add");
+
+    /* NUS RX write (< 0x0040) still works seamlessly while change-unaware for PEX! */
+    uint8_t nus_cmd[] = "{\"id\":1}\n";
+    CHECK(g_att_write_cb(0x0040, nus_rx, 0, 0, nus_cmd, (uint16_t)(sizeof nus_cmd - 1)) == 0,
+          "NUS RX write unaffected by PEX-only change for robust-caching client");
+
+    /* Reading PEX char returns ATT_ERROR_DATABASE_OUT_OF_SYNC (0x12) ONCE, then succeeds! */
+    uint16_t h_e101 = find_handle_u16(0xE101);
+    CHECK(g_att_read_cb(0x0040, h_e101, 0, NULL, 0) == (uint16_t)(ATT_READ_ERROR_CODE_OFFSET + 0x12u),
+          "change-unaware robust-caching client gets ATT_ERROR_DATABASE_OUT_OF_SYNC (0x12) once");
+    CHECK(g_att_read_cb(0x0040, h_e101, 0, NULL, 0) == 1,
+          "subsequent read succeeds after one 0x12 response");
+
+    /* Another PEX change -> reading 0x2B2A restores change-aware state without 0x12! */
+    CHECK(gatt_server_remove_owner(modA), "remove modA triggers second DB change");
+    uint8_t static_h3[16] = { 0 };
+    CHECK(fake_read_static_db_hash(static_h3) && memcmp(static_h2, static_h3, 16) != 0 &&
+          memcmp(static_h1, static_h3, 16) == 0,
+          "static 0x2B2A hash reverts deterministically when modA removed");
+
+    /* Re-add modA, then read 0x2B2A -> next PEX write succeeds directly (no 0x12)! */
+    CHECK(gatt_server_begin_owner(modA, &err) &&
+          gatt_server_add_service_owner(modA, "e100", &err) &&
+          gatt_server_add_chr_owner(modA, "e101", 0x02 | 0x08, init_v, sizeof init_v, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modA, &err), "re-add modA");
+    uint8_t read_h2[16] = { 0 };
+    CHECK(g_att_read_cb(0x0040, dh_h, 0, read_h2, 16) == 16 && memcmp(read_h2, static_h2, 16) == 0,
+          "reading 0x2B2A returns updated hash and marks client change-aware");
+    uint8_t wv = 0x77;
+    CHECK(g_att_write_cb(0x0040, find_handle_u16(0xE101), 0, 0, &wv, 1) == 0,
+          "PEX write succeeds without 0x12 after reading 0x2B2A");
+
+    /* Subscribe to 0x2A05 -> PEX change + 0x2A05 confirm also restores change-aware state! */
+    uint8_t cccd_ind[2] = { 0x02, 0x00 };
+    CHECK(g_att_write_cb(0x0040, (uint16_t)(sc_h + 1u), 0, 0, cccd_ind, 2) == 0, "sub 0x2A05");
+    CHECK(gatt_server_begin_owner(modA, &err) &&
+          gatt_server_add_service_owner(modA, "e100", &err) &&
+          gatt_server_add_chr_owner(modA, "e101", 0x02 | 0x08, init_v, sizeof init_v, NULL, &err) >= 0 &&
+          gatt_server_add_chr_owner(modA, "e102", 0x02, init_v, sizeof init_v, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modA, &err), "modA update triggers 0x2A05");
+    sim_ind_complete(0x0040, sc_h, 0);
+    CHECK(g_att_read_cb(0x0040, find_handle_u16(0xE102), 0, NULL, 0) == 1,
+          "confirming 0x2A05 marks client change-aware (no 0x12)");
+}
+
+static void test_att_db_overflow_preserves_active_db(void) {
+    void *modA = (void *)(uintptr_t)0xF101;
+    void *modB = (void *)(uintptr_t)0xF202;
+    const char *err = NULL;
+
+    memset(g_devs, 0, sizeof g_devs);
+    fake_ind_reset();
+    g_fake_max_db_size = MAX_ATT_DB_SIZE;
+    g_att_server_init_count = 0;
+    g_att_set_db_count = 0;
+
+    gatt_server_init("btgw-ovf");
+    CHECK(gatt_server_set_ws(true, &err), "enable NUS");
+    CHECK(gatt_server_begin_owner(modA, &err) &&
+          gatt_server_add_service_owner(modA, "f100", &err) &&
+          gatt_server_add_chr_owner(modA, "f101", 0x02 | 0x10, NULL, 0, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modA, &err), "modA baseline commit succeeds");
+
+    /* Snapshot the entire active ATT DB buffer and metadata before triggering overflow */
+    const uint8_t *active_before = g_active_att_db;
+    uint16_t size_before = gatt_server_db_size();
+    int set_db_before = g_att_set_db_count;
+    uint8_t snap[MAX_ATT_DB_SIZE];
+    memcpy(snap, active_before, sizeof snap);
+    uint8_t hash_before[16] = { 0 };
+    CHECK(fake_read_static_db_hash(hash_before), "baseline hash valid");
+
+    /* Tighten fake ATT DB limit so adding modB overflows MID-characteristic (after decl fits!) */
+    g_fake_max_db_size = (uint16_t)(size_before + 30u);
+
+    CHECK(gatt_server_begin_owner(modB, &err) &&
+          gatt_server_add_service_owner(modB, "f200", &err) &&
+          gatt_server_add_chr_owner(modB, "f201", 0x02 | 0x10, NULL, 0, NULL, &err) >= 0,
+          "modB staged");
+    CHECK(!gatt_server_commit_owner(modB, &err), "modB commit fails cleanly on ATT DB overflow");
+    CHECK(gatt_server_last_rej(NULL) == GATTS_REJ_FULL, "overflow reports GATTS_REJ_FULL");
+
+    /* (f) Active ATT DB pointer, size, hash, and EVERY SINGLE BYTE must be 100% untouched! */
+    CHECK(g_active_att_db == active_before, "active ATT DB pointer NOT swapped on overflow");
+    CHECK(g_att_set_db_count == set_db_before, "att_set_db NOT called on overflow");
+    CHECK(gatt_server_db_size() == size_before, "gatt_server_db_size() still reports active DB size");
+    CHECK(memcmp(g_active_att_db, snap, size_before) == 0,
+          "active ATT DB bytes 100% identical after aborted overflow rebuild");
+    CHECK(find_handle_u16(0xF101) != 0 && find_handle_u16(0xF201) == 0,
+          "modA intact and failed modB absent from active DB");
+    uint8_t hash_after[16] = { 0 };
+    CHECK(fake_read_static_db_hash(hash_after) && memcmp(hash_before, hash_after, 16) == 0,
+          "static 0x2B2A Database Hash unchanged after aborted overflow");
+
+    /* Restore normal limit -> subsequent commit works cleanly! */
+    g_fake_max_db_size = MAX_ATT_DB_SIZE;
+    CHECK(gatt_server_begin_owner(modB, &err) &&
+          gatt_server_add_service_owner(modB, "f200", &err) &&
+          gatt_server_add_chr_owner(modB, "f201", 0x02 | 0x10, NULL, 0, NULL, &err) >= 0 &&
+          gatt_server_commit_owner(modB, &err), "modB succeeds once space available");
+    CHECK(find_handle_u16(0xF101) != 0 && find_handle_u16(0xF201) != 0,
+          "both modA and modB present after recovery");
+}
+
 int main(void) {
     test_gatt_composable_and_rw();
     test_gatt_conflicts_and_service_changed();
@@ -1092,6 +1711,10 @@ int main(void) {
     test_nus_invalid_data_recovery();
     test_con_handle_zero();
     test_ble_ws_tx_fifo_and_rpc_priority();
+    test_pinned_handles_double_buf_and_nus_invariance();
+    test_concurrent_indication_serialization();
+    test_db_hash_static_and_robust_caching();
+    test_att_db_overflow_preserves_active_db();
     printf("bt_peripheral_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

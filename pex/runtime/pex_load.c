@@ -827,9 +827,10 @@ int pex_start(pex_mod_t *m, const char *cfg_json) {
     pex__err(PEX_OK, "ok");
     if (!is_mod(m)) { pex__err(PEX_ENOENT, "no such module"); return PEX_ENOENT; }
     if (m->state == PEX_ST_FAULTED) { pex__err(PEX_EFAULT, "%s faulted; unload it", m->name); return PEX_EFAULT; }
-    if (m->tasks > 0) { pex__err(PEX_ESTATE, "%s is already running", m->name); return PEX_ESTATE; }
+    if (m->tasks > 0 || m->state == PEX_ST_RUNNING) { pex__err(PEX_ESTATE, "%s is already running", m->name); return PEX_ESTATE; }
     if (!m->entry) { pex__err(PEX_ENOENT, "%s has no pex_main", m->name); return PEX_ENOENT; }
     m->exit_code = 0;
+    m->exit_pending = 0;
     int rc = pex_entry(m, PEX_APP_RUN, (void *)cfg_json);
     if (m->state == PEX_ST_FAULTED) { pex__err(PEX_EFAULT, "%s faulted starting", m->name); return PEX_EFAULT; }
     if (rc < 0) {
@@ -838,7 +839,17 @@ int pex_start(pex_mod_t *m, const char *cfg_json) {
         pex__err(rc, "%s: pex_main(APP_RUN) returned %d (%s)", m->name, rc, pex_strerror(rc));
         return rc;
     }
-    m->state = m->tasks > 0 ? PEX_ST_RUNNING : PEX_ST_EXITED;
+    /* Event-driven modules (e.g. BLE peripheral / GATT / bus ops) may register
+     * callbacks in PEX_APP_RUN without scheduling periodic tasks. Keep them
+     * RUNNING unless they explicitly exited (pex_app_exit) or opted into
+     * one-shot unload-on-exit, so pex_stop() invokes PEX_APP_STOP + on_stop. */
+    if (m->tasks > 0) {
+        m->state = PEX_ST_RUNNING;
+    } else if (m->exit_pending || (m->flags & PEX_F_UNLOAD_ON_EXIT)) {
+        m->state = PEX_ST_EXITED;
+    } else {
+        m->state = PEX_ST_RUNNING;
+    }
     pex__logf(PEX_LOG_INFO, "pex: started %s (%d task%s)", m->name, m->tasks, m->tasks == 1 ? "" : "s");
     return PEX_OK;
 }

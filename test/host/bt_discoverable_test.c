@@ -43,6 +43,7 @@ static int g_hci_cb_n;
 static int g_adv_enabled;
 static int g_adv_enable_calls;
 static int g_adv_disable_calls;
+static int g_adv_params_calls;
 static uint8_t g_last_adv[31];
 static uint8_t g_last_adv_len;
 static uint8_t g_last_scan[31];
@@ -60,6 +61,39 @@ static void emit_hci_state(uint8_t st) {
         g_hci_cbs[i]->callback(HCI_EVENT_PACKET, 0, pkt, sizeof pkt);
     }
 }
+#if CONFIG_BT_PERIPHERAL
+static void emit_hci_cmd_complete(uint16_t opcode, uint8_t status) {
+    uint8_t pkt[6] = {
+        HCI_EVENT_COMMAND_COMPLETE, 4, 1,
+        (uint8_t)(opcode & 0xFFu), (uint8_t)(opcode >> 8),
+        status
+    };
+    for (int i = 0; i < g_hci_cb_n; i++) {
+        g_hci_cbs[i]->callback(HCI_EVENT_PACKET, 0, pkt, sizeof pkt);
+    }
+}
+static void emit_hci_le_adv_set_terminated(void) {
+    uint8_t pkt[8] = { HCI_EVENT_LE_META, 6, 0x12u, 0x00u, 0x00u, 0x40u, 0x00u, 0x00u };
+    for (int i = 0; i < g_hci_cb_n; i++) {
+        g_hci_cbs[i]->callback(HCI_EVENT_PACKET, 0, pkt, sizeof pkt);
+    }
+}
+static bool ad_find(const uint8_t *buf, uint8_t len, uint8_t ad_type,
+                    const uint8_t **val_out, uint8_t *vlen_out) {
+    uint8_t i = 0;
+    while (i + 1 < len) {
+        uint8_t fl = buf[i];
+        if (fl == 0 || i + 1 + fl > len) { break; }
+        if (buf[i + 1] == ad_type) {
+            if (val_out)  { *val_out = buf + i + 2; }
+            if (vlen_out) { *vlen_out = (uint8_t)(fl - 1); }
+            return true;
+        }
+        i = (uint8_t)(i + 1 + fl);
+    }
+    return false;
+}
+#endif
 void hci_power_control(int mode) { (void)mode; }
 void l2cap_init(void) {}
 uint16_t l2cap_max_mtu(void) { return 255; }
@@ -83,6 +117,7 @@ void gap_advertisements_set_params(uint16_t imin, uint16_t imax, uint8_t type,
                                    uint8_t channel_map, uint8_t filter_policy) {
     (void)imin; (void)imax; (void)type; (void)own_addr_type;
     (void)direct_addr; (void)channel_map; (void)filter_policy;
+    g_adv_params_calls++;
 }
 void gap_advertisements_set_data(uint8_t len, uint8_t *data) {
     g_last_adv_len = len;
@@ -220,7 +255,14 @@ void le_on_connected(uint16_t h, const uint8_t *a, uint8_t t) { (void)h; (void)a
 void le_on_connect_failed(uint8_t s, const uint8_t *a) { (void)s; (void)a; }
 void le_on_disconnected(uint16_t h, uint8_t r) { (void)h; (void)r; }
 void le_on_incoming(uint16_t h, const uint8_t *a, uint8_t t) { (void)h; (void)a; (void)t; }
-int le_link_count(void) { return 0; }
+static int g_central_links;
+int le_link_count(void) {
+#if CONFIG_BT_PERIPHERAL
+    return g_central_links + bt_adv_periph_link_count();
+#else
+    return g_central_links;
+#endif
+}
 int le_role(const uint8_t *a) { (void)a; return 0; }
 gattdb_t *le_db_for(uint16_t h) { (void)h; return NULL; }
 int le_read(const uint8_t *a, uint8_t s, uint8_t c) { (void)a; (void)s; (void)c; return -1; }
@@ -249,8 +291,9 @@ bool bond_mitm(void) { return false; }
 size_t bond_list_json(char *o, size_t c) { snprintf(o, c, "[]"); return 2; }
 bool bond_forget(const char *a) { (void)a; return false; }
 static bool g_smp_on;
+static const char *g_gatt_name = CONFIG_NET_HOSTNAME;
 void gatt_server_init(const char *n) { (void)n; g_smp_on = false; }
-const char *gatt_server_get_name(void) { return CONFIG_NET_HOSTNAME; }
+const char *gatt_server_get_name(void) { return g_gatt_name; }
 bool gatt_server_set_smp(bool en, const char **e) { (void)e; g_smp_on = en; return true; }
 bool gatt_server_smp_enabled(void) { return g_smp_on; }
 static bool g_ws_on = true;
@@ -262,6 +305,8 @@ void gatt_server_ws_poll(void) {}
 void gatt_server_ws_send_line(uint16_t con, const char *line) { (void)con; (void)line; }
 bool gatt_server_ws_get_sub_mask(uint16_t con, uint16_t *out) { (void)con; if (out) { *out = 0; } return false; }
 bool gatt_server_ws_set_sub_mask(uint16_t con, uint16_t mask) { (void)con; (void)mask; return false; }
+pipe_sub_t *gatt_server_ws_pipe_sub(uint16_t con) { (void)con; return NULL; }
+pipe_ref_t gatt_server_ws_pipe_ref(uint16_t con) { (void)con; pipe_ref_t none = {0, 0, 0, 0}; return none; }
 void gatt_server_reset_all_links(void) {}
 void api_handle_text(const char *text, api_reply_fn reply, void *ctx) { (void)text; (void)reply; (void)ctx; }
 size_t gatt_server_json(char *o, size_t c) { snprintf(o, c, "{}"); return 2; }
@@ -429,6 +474,116 @@ int main(void) {
     CHECK(bt_adv_is_discoverable() && !bt_adv_is_active(), "loaded ble_discoverable=true before HCI working");
     emit_hci_state(HCI_STATE_WORKING);
     CHECK(bt_adv_is_active() && g_adv_enabled == 1, "persisted ble_discoverable=true starts adv on HCI_STATE_WORKING");
+
+    /* 3b. Primary ADV packs Shortened Local Name (0x08) alongside 128-bit UUID
+     *     while ScanRsp carries Complete Local Name (0x09). */
+    g_ws_on = true;
+    g_smp_on = false;
+    g_gatt_name = "btgw-fruitjam";
+    bt_adv_refresh();
+    {
+        const uint8_t *v = NULL;
+        uint8_t vl = 0;
+        CHECK(g_last_adv_len == 31, "primary ADV uses full 31 bytes with Flags + UUID128 + Short Name");
+        CHECK(ad_find(g_last_adv, g_last_adv_len, 0x07, &v, &vl) && vl == 16 && v[0] == 0x9e && v[15] == 0x6e,
+              "primary ADV includes NUS 128-bit UUID");
+        CHECK(ad_find(g_last_adv, g_last_adv_len, BLUETOOTH_DATA_TYPE_SHORTENED_LOCAL_NAME, &v, &vl) &&
+              vl == 8 && memcmp(v, "btgw-fru", 8) == 0,
+              "primary ADV includes 8-byte Shortened Local Name (0x08)");
+        CHECK(ad_find(g_last_scan, g_last_scan_len, BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME, &v, &vl) &&
+              vl == 13 && memcmp(v, "btgw-fruitjam", 13) == 0,
+              "ScanRsp carries full Complete Local Name (0x09)");
+    }
+    /* Short name (<= 8 bytes) uses Complete Local Name (0x09) in primary ADV too */
+    g_gatt_name = "fruit";
+    bt_adv_refresh();
+    {
+        const uint8_t *v = NULL;
+        uint8_t vl = 0;
+        CHECK(ad_find(g_last_adv, g_last_adv_len, BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME, &v, &vl) &&
+              vl == 5 && memcmp(v, "fruit", 5) == 0,
+              "primary ADV uses Complete Local Name (0x09) when name fits in <= 8 bytes");
+        CHECK(ad_find(g_last_scan, g_last_scan_len, BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME, &v, &vl) &&
+              vl == 5 && memcmp(v, "fruit", 5) == 0,
+              "ScanRsp also carries Complete Local Name (0x09)");
+    }
+    g_gatt_name = CONFIG_NET_HOSTNAME;
+    bt_adv_refresh();
+
+    /* 3c. HCI LE_Set_Advertising_Enable (0x200A) failure clears bt_adv_is_active()
+     *     and automatically retries/recovers after backoff in bt_peripheral_tick(). */
+    CHECK(bt_adv_is_active(), "adv active before HCI enable failure test");
+    {
+        int en0 = g_adv_enable_calls;
+        int dis0 = g_adv_disable_calls;
+        int prm0 = g_adv_params_calls;
+        emit_hci_cmd_complete(0x200Au, 0x0Cu /* Command Disallowed */);
+        CHECK(!bt_adv_is_active(), "0x200A failure clears bt_adv_is_active()");
+
+        /* Before 250ms backoff expires, tick must NOT re-enable yet */
+        g_now_ms += 100u;
+        bt_peripheral_tick();
+        CHECK(!bt_adv_is_active() && g_adv_enable_calls == en0, "backoff holds off retry before 250ms");
+
+        /* Once backoff elapses, tick automatically restarts via set_params + enable(1)
+         * without synchronous enable(0) before enable(1). */
+        g_now_ms += 200u;
+        bt_peripheral_tick();
+        CHECK(bt_adv_is_active() && g_adv_enabled == 1, "adv automatically recovered after 250ms backoff");
+        CHECK(g_adv_enable_calls == en0 + 1 && g_adv_params_calls == prm0 + 1,
+              "recovery re-issued set_params and enable(1)");
+        CHECK(g_adv_disable_calls == dis0, "recovery did not emit synchronous enable(0) before enable(1)");
+
+        /* Second consecutive failure doubles backoff to 500ms */
+        int en1 = g_adv_enable_calls;
+        emit_hci_cmd_complete(0x200Au, 0x07u /* Memory Capacity Exceeded */);
+        CHECK(!bt_adv_is_active(), "second 0x200A failure clears active flag");
+        g_now_ms += 300u;
+        bt_peripheral_tick();
+        CHECK(!bt_adv_is_active() && g_adv_enable_calls == en1, "second failure waits 500ms backoff");
+        g_now_ms += 250u;
+        bt_peripheral_tick();
+        CHECK(bt_adv_is_active() && g_adv_enable_calls == en1 + 1, "second failure recovered after 500ms backoff");
+
+        /* Command Complete success resets backoff */
+        emit_hci_cmd_complete(0x200Au, 0x00u);
+        CHECK(bt_adv_is_active(), "0x200A success keeps adv active");
+
+        /* LE Advertising Set Terminated (0x12) triggers clean restart */
+        int en2 = g_adv_enable_calls;
+        int prm2 = g_adv_params_calls;
+        emit_hci_le_adv_set_terminated();
+        CHECK(bt_adv_is_active() && g_adv_enable_calls == en2 + 1 && g_adv_params_calls == prm2 + 1,
+              "ADV_SET_TERMINATED (0x12) restarts advertising cleanly");
+    }
+
+    /* 3d. Total link count (central + peripheral >= CONFIG_BT_MAX_LINKS) pauses
+     *     connectable ADV cleanly and resumes immediately on disconnect. */
+    g_central_links = 0;
+    bt_adv_set_disc_mode(BT_DISC_ALWAYS);
+    CHECK(bt_adv_is_active(), "adv active at 0 links");
+    g_central_links = 2;
+    bt_adv_refresh();
+    CHECK(bt_adv_is_active(), "adv stays active with 2 central links (< CONFIG_BT_MAX_LINKS)");
+    int periph_slots = CONFIG_BT_MAX_LINKS - g_central_links;
+    for (int i = 0; i < periph_slots - 1; i++) {
+        bt_adv_on_periph_connect();
+        CHECK(bt_adv_is_active(), "adv restarts while total links < CONFIG_BT_MAX_LINKS");
+    }
+    /* Last slot fills CONFIG_BT_MAX_LINKS -> connectable ADV pauses cleanly */
+    bt_adv_on_periph_connect();
+    CHECK(!bt_adv_is_active() && g_adv_enabled == 0,
+          "connectable adv pauses when central + peripheral == CONFIG_BT_MAX_LINKS");
+    /* Disconnecting one peripheral resumes connectable ADV immediately */
+    bt_adv_on_periph_disconnect();
+    CHECK(bt_adv_is_active() && g_adv_enabled == 1,
+          "connectable adv resumes immediately when a link disconnects");
+    for (int i = 0; i < periph_slots - 1; i++) {
+        bt_adv_on_periph_disconnect();
+    }
+    g_central_links = 0;
+    bt_adv_refresh();
+    CHECK(bt_adv_is_active() && bt_adv_periph_link_count() == 0, "all test links cleaned up");
 #endif
 
     /* 4. Classic set / unsupported / NAP sync */

@@ -20,6 +20,15 @@
 
 #define GATTS_VAL_MAX 252u
 
+/* Permanently pinned ATT handle blocks so dynamic PEX service updates never
+ * shift GAP, GATT, SMP, NUS, or other PEX modules' ATT handles. */
+#define GATTS_HANDLE_GAP_BASE    0x0001u /* 0x0001..0x000F: GAP Service (0x1800) */
+#define GATTS_HANDLE_GATT_BASE   0x0010u /* 0x0010..0x001F: GATT Service (0x1801) */
+#define GATTS_HANDLE_SMP_BASE    0x0020u /* 0x0020..0x002F: System MCUmgr SMP */
+#define GATTS_HANDLE_NUS_BASE    0x0030u /* 0x0030..0x003F: System BLE-WS NUS */
+#define GATTS_HANDLE_PEX_BASE    0x0040u /* 0x0040+: Dynamic PEX/Host services */
+#define GATTS_HANDLE_PEX_STRIDE  0x0040u /* Per-service-slot handle block stride */
+
 /* Trampoline registered by pex_gw_bt.c so gattserver.c stays decoupled from
  * pex_call() and remains host-unit-testable. */
 typedef int (*gatts_read_trampoline_t)(void *owner, void *fn, void *arg,

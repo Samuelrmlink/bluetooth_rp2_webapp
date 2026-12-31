@@ -19,7 +19,9 @@
  */
 
 #define ANKER_PUI_HIST_MAX  128u
+#ifndef ANKER_PUI_MAX_DEVS
 #define ANKER_PUI_MAX_DEVS  4u
+#endif
 #define ANKER_P160_HIST_MAX 80u
 
 enum {
@@ -135,21 +137,25 @@ typedef struct {
     char     addr[20];
     char     label[24];          /* "SOLIX C1000", "Prime 160W", or " #2" suffix */
 
-    anker_c1000_state_t c1000;
-    anker_p160_state_t  p160;
-
-    /* C1000 rolling 1 Hz power history (raw Watts 0..2400W) */
-    uint16_t hist_in[ANKER_PUI_HIST_MAX];
-    uint16_t hist_out[ANKER_PUI_HIST_MAX];
-    uint16_t hist_solar[ANKER_PUI_HIST_MAX];
-    uint16_t hist_head;
-    uint16_t hist_n;
-    uint8_t  graph_mask;         /* bit 0=Input, 1=Output, 2=Solar (default 0x07) */
-
-    /* Prime 160W 6-hour 5-min history: index 0 = oldest, p160_hist_n-1 = newest */
-    uint16_t p160_hist[4][ANKER_P160_HIST_MAX]; /* 0=Total, 1=C1, 2=C2, 3=C3 in 0.1W units */
-    uint16_t p160_hist_n;
-    uint8_t  p160_gmask;         /* default 0x03 = Total W + C1 W */
+    union {
+        struct {
+            anker_c1000_state_t c1000;
+            /* C1000 rolling 1 Hz power history (raw Watts 0..2400W) */
+            uint16_t hist_in[ANKER_PUI_HIST_MAX];
+            uint16_t hist_out[ANKER_PUI_HIST_MAX];
+            uint16_t hist_solar[ANKER_PUI_HIST_MAX];
+            uint16_t hist_head;
+            uint16_t hist_n;
+            uint8_t  graph_mask;         /* bit 0=Input, 1=Output, 2=Solar (default 0x07) */
+        };
+        struct {
+            anker_p160_state_t  p160;
+            /* Prime 160W 6-hour 5-min history: index 0 = oldest, p160_hist_n-1 = newest */
+            uint16_t p160_hist[4][ANKER_P160_HIST_MAX]; /* 0=Total, 1=C1, 2=C2, 3=C3 in 0.1W units */
+            uint16_t p160_hist_n;
+            uint8_t  p160_gmask;         /* default 0x03 = Total W + C1 W */
+        };
+    };
 
     /* Generic Y-axis scaling & per-channel line appearance */
     bool     sep_y;

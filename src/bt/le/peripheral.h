@@ -70,6 +70,7 @@ void bt_adv_refresh(void);
 /* Dual-role lifecycle hooks from central.c / bt.c. */
 void bt_adv_on_periph_connect(void);
 void bt_adv_on_periph_disconnect(void);
+int  bt_adv_periph_link_count(void);
 
 /* Owner-tracked Layer-2 custom advertising, Layer-1 beacon bursts,
  * Layer-3 advertised service UUIDs, and PEX interval override.
@@ -89,6 +90,8 @@ int  bt_adv_data(const uint8_t *adv, uint16_t adv_len,
                  const uint8_t *scan_rsp, uint16_t scan_len);
 int  bt_adv_start(uint16_t interval_min, uint16_t interval_max);
 void bt_adv_stop(void);
+int  bt_adv_set_addr_owner(void *owner, const uint8_t addr[6]);
+int  bt_adv_set_public_addr_owner(void *owner, const uint8_t addr[6]);
 int  bt_adv_set_addr(const uint8_t addr[6]);
 int  bt_adv_set_public_addr(const uint8_t addr[6]);
 

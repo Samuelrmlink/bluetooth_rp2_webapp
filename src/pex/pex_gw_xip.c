@@ -20,6 +20,7 @@
  * compaction of the whole partition is several seconds of flash writes).
  */
 #include "pex/pex_gw.h"
+#include "pex_xip.h"
 #include "port/pex_port.h"
 
 #include <stdio.h>
@@ -41,6 +42,9 @@
 #include "sd/sd_jobs.h"
 #include "sd/sd_store.h"
 #endif
+
+/* main.c supplies the real one (services USB around flash ops, matching fs.c). */
+__attribute__((weak)) void btgw_boot_service(void) {}
 
 #if CONFIG_PEX_XIP
 
@@ -77,6 +81,7 @@ static int xjob(xjob_t *j) {
     bool sliced = pex_slice_active();
     if (sliced) { pex_port_slice_arm(5000); }
     watchdog_update();
+    btgw_boot_service();
     uint64_t t0 = time_us_64();
     int rc = flash_safe_execute(xjob_run, j, 2000);
     if (rc != PICO_OK) {                 /* core 1 never armed (diag/test builds), as fs.c does */
@@ -101,21 +106,24 @@ static int fl_erase(void *ctx, uint32_t off) {
     return xjob(&j);
 }
 
+static uint8_t s_prog_bounce[256] __attribute__((aligned(4)));
+
 static int fl_prog(void *ctx, uint32_t off, const void *src, uint32_t n) {
     (void)ctx;
     uintptr_t a = (uintptr_t)src;
     /* flash_range_program() turns off QMI XIP (both flash CS0 and PSRAM CS1),
      * so any source outside internal SRAM (e.g. PSRAM-backed PEX pool @0x11000000)
-     * must be bounced through an SRAM page buffer before entering flash_safe_execute. */
+     * must be bounced through an SRAM buffer before entering flash_safe_execute.
+     * pex_xip.c stages sectors and index commits in its internal-SRAM s_sec_buf,
+     * so this fallback is only needed for unexpected non-SRAM callers. */
     if (a < SRAM_BASE || a >= SRAM_END) {
         const uint8_t *p = (const uint8_t *)src;
-        uint8_t page[256];
         uint32_t done = 0;
         while (done < n) {
             uint32_t take = n - done;
-            if (take > sizeof page) { take = sizeof page; }
-            memcpy(page, p + done, take);
-            xjob_t j = { false, FS_PEX_OFF + off + done, page, take };
+            if (take > sizeof s_prog_bounce) { take = (uint32_t)sizeof s_prog_bounce; }
+            memcpy(s_prog_bounce, p + done, take);
+            xjob_t j = { false, FS_PEX_OFF + off + done, s_prog_bounce, take };
             int rc = xjob(&j);
             if (rc) { return rc; }
             done += take;
@@ -155,29 +163,277 @@ void pex_gw_xip_window(void) {}
 uint32_t pex_gw_xip_flash_ops(void) { return 0; }
 #endif
 
-/* ---- install from a path ------------------------------------------------------------ */
-/* lfs:/...  (or a bare name: lfs:/pex/<name>.<arch>.pex). sd:/ goes through
- * pex_gw_sd_begin (asynchronous). */
-int pex_gw_install_path(const char *name_or_path) {
-    char path[128];
-    if (!pex_gw_ensure()) { return PEX_ENOMEM; }
-    if (!strchr(name_or_path, '/') && !strchr(name_or_path, ':')) {
-        snprintf(path, sizeof path, "pex/%s.%s.pex", name_or_path, pex_gw_arch());
-    } else {
-        char rel[LFILE_PATH_MAX + 1];
-        int vol = lfile_parse_path(name_or_path, strlen(name_or_path), rel, sizeof rel);
-        if (vol == LFILE_SD) {
-            pex_seterr(PEX_EPENDING, "sd:/ is read asynchronously: use the pex.install op");
-            return PEX_ENOTSUP;
-        }
-        if (strncmp(name_or_path, "lfs:", 4) == 0 || name_or_path[0] == '/') {
-            if (!vol) { pex_seterr(PEX_EINVAL, "bad path"); return PEX_EINVAL; }
-            snprintf(path, sizeof path, "%s", rel);
-        } else {
-            snprintf(path, sizeof path, "%s", name_or_path);
-        }
+/* ---- install from a path & cooperative LFS/compact state machines ------------------ */
+extern int pex__errcode;
+void pex_gw_on_lfs_install_done(pipe_ref_t origin, long id, int slot);
+void pex_gw_on_compact_done(pipe_ref_t origin, long id, int rc);
+
+static int resolve_lfs_path(const char *name_or_path, char *out, size_t cap) {
+    if (!name_or_path || !name_or_path[0]) {
+        pex_seterr(PEX_EINVAL, "bad path");
+        return PEX_EINVAL;
     }
-    return pex_gw_with_file(path, NULL, NULL, true);
+    if (!strchr(name_or_path, '/') && !strchr(name_or_path, ':')) {
+        snprintf(out, cap, "pex/%s.%s.pex", name_or_path, pex_gw_arch());
+        return PEX_OK;
+    }
+    char rel[LFILE_PATH_MAX + 1];
+    int vol = lfile_parse_path(name_or_path, strlen(name_or_path), rel, sizeof rel);
+    if (vol == LFILE_SD) {
+        pex_seterr(PEX_EPENDING, "sd:/ is read asynchronously: use the pex.install op");
+        return PEX_ENOTSUP;
+    }
+    if (strncmp(name_or_path, "lfs:", 4) == 0 || name_or_path[0] == '/') {
+        if (!vol) { pex_seterr(PEX_EINVAL, "bad path"); return PEX_EINVAL; }
+        snprintf(out, cap, "%s", rel);
+    } else {
+        snprintf(out, cap, "%s", name_or_path);
+    }
+    return PEX_OK;
+}
+
+enum { LFSI_IDLE = 0, LFSI_STREAM, LFSI_COMPACT, LFSI_FINISH };
+
+typedef struct {
+    int stage;
+    int fh;
+    void *fmem;
+    uint32_t size, pos;
+    pex_install_t *sess;
+    bool compacted;
+    bool deferred;
+    pipe_ref_t origin;
+    long rid;
+    char rel[128];
+} lfs_inst_t;
+
+static lfs_inst_t s_lfsi = { .fh = -1 };
+static uint8_t s_lfs_rd[512];
+
+typedef struct {
+    bool active;
+    pipe_ref_t origin;
+    long rid;
+} gw_cmp_t;
+
+static gw_cmp_t s_gw_cmp;
+
+bool pex_gw_lfs_install_busy(void) { return s_lfsi.stage != LFSI_IDLE; }
+bool pex_gw_compact_busy(void) { return s_gw_cmp.active; }
+
+static void lfsi_cleanup(bool abort_sess) {
+    if (s_lfsi.sess) {
+        pex_install_t *s = s_lfsi.sess;
+        s_lfsi.sess = NULL;
+        if (abort_sess) { pex_install_abort(s); }
+    }
+    if (s_lfsi.stage == LFSI_COMPACT && abort_sess) {
+        pex_xip_compact_abort();
+    }
+    if (s_lfsi.fh >= 0) {
+        fs_fclose(s_lfsi.fh);
+        s_lfsi.fh = -1;
+    }
+    if (s_lfsi.fmem) {
+        pex_free(s_lfsi.fmem);
+        s_lfsi.fmem = NULL;
+    }
+    memset(&s_lfsi, 0, sizeof s_lfsi);
+    s_lfsi.fh = -1;
+}
+
+void pex_gw_lfs_install_abort(void) {
+    if (s_lfsi.stage == LFSI_IDLE) { return; }
+    lfsi_cleanup(true);
+}
+
+int pex_gw_lfs_install_begin(const char *name_or_path, pipe_ref_t origin, long rid, bool deferred) {
+    if (!pex_gw_ensure()) { return PEX_ENOMEM; }
+    if (s_lfsi.stage != LFSI_IDLE || s_gw_cmp.active || pex_xip_compact_busy() || pex_gw_sd_busy()) {
+        pex_seterr(PEX_EBUSY, "another install or compaction is in progress");
+        return PEX_EBUSY;
+    }
+    char rel[128];
+    int rc = resolve_lfs_path(name_or_path, rel, sizeof rel);
+    if (rc != PEX_OK) { return rc; }
+    size_t sz = 0;
+    if (!fs_stat(rel, &sz)) {
+        pex_seterr(PEX_ENOENT, "lfs:/%s not found", rel);
+        return PEX_ENOENT;
+    }
+    if (sz < PEX_HEADER_SIZE) {
+        pex_seterr(PEX_EFORMAT, "%lu bytes: not a module", (unsigned long)sz);
+        return PEX_EFORMAT;
+    }
+    void *fmem = pex_alloc_host(fs_file_mem());
+    if (!fmem) {
+        pex_seterr(PEX_ENOMEM, "PEX pool full");
+        return PEX_ENOMEM;
+    }
+    int fh = fs_fopen(rel, FS_O_READ, fmem);
+    if (fh < 0) {
+        pex_free(fmem);
+        pex_seterr(PEX_EIO, "cannot open lfs:/%s", rel);
+        return PEX_EIO;
+    }
+    pex_install_t *sess = pex_install_begin(PEX_INSTALL_NO_COMPACT);
+    if (!sess) {
+        int e = pex__errcode ? pex__errcode : PEX_ENOMEM;
+        fs_fclose(fh);
+        pex_free(fmem);
+        return e;
+    }
+    memset(&s_lfsi, 0, sizeof s_lfsi);
+    s_lfsi.stage = LFSI_STREAM;
+    s_lfsi.fh = fh;
+    s_lfsi.fmem = fmem;
+    s_lfsi.size = (uint32_t)sz;
+    s_lfsi.pos = 0;
+    s_lfsi.sess = sess;
+    s_lfsi.compacted = false;
+    s_lfsi.deferred = deferred;
+    s_lfsi.origin = origin;
+    s_lfsi.rid = rid;
+    snprintf(s_lfsi.rel, sizeof s_lfsi.rel, "%s", rel);
+    return PEX_EPENDING;
+}
+
+int pex_gw_lfs_install_step(void) {
+    if (s_lfsi.stage == LFSI_IDLE) {
+        pex_seterr(PEX_ESTATE, "no install in progress");
+        return PEX_ESTATE;
+    }
+    if (s_lfsi.stage == LFSI_COMPACT) {
+        int rc = pex_xip_compact_step();
+        if (rc == PEX_EPENDING) { return PEX_EPENDING; }
+        if (rc < 0) {
+            lfsi_cleanup(true);
+            return rc;
+        }
+        if (fs_fseek(s_lfsi.fh, 0) < 0) {
+            pex_seterr(PEX_EIO, "seek failed on lfs:/%s", s_lfsi.rel);
+            lfsi_cleanup(true);
+            return PEX_EIO;
+        }
+        s_lfsi.pos = 0;
+        s_lfsi.compacted = true;
+        s_lfsi.sess = pex_install_begin(PEX_INSTALL_NO_COMPACT);
+        if (!s_lfsi.sess) {
+            int e = pex__errcode ? pex__errcode : PEX_ENOMEM;
+            lfsi_cleanup(true);
+            return e;
+        }
+        s_lfsi.stage = LFSI_STREAM;
+        return PEX_EPENDING;
+    }
+    if (s_lfsi.stage == LFSI_STREAM) {
+        uint32_t budget = 4096u - (s_lfsi.pos % 4096u);
+        uint32_t left = s_lfsi.size - s_lfsi.pos;
+        if (budget > left) { budget = left; }
+        uint32_t fed = 0;
+        int wrc = PEX_OK;
+        while (fed < budget) {
+            uint32_t want = budget - fed;
+            if (want > sizeof s_lfs_rd) { want = (uint32_t)sizeof s_lfs_rd; }
+            int k = fs_fread(s_lfsi.fh, s_lfs_rd, want);
+            if (k <= 0) {
+                pex_seterr(PEX_EIO, "short read on lfs:/%s at %lu of %lu", s_lfsi.rel,
+                           (unsigned long)s_lfsi.pos, (unsigned long)s_lfsi.size);
+                lfsi_cleanup(true);
+                return PEX_EIO;
+            }
+            wrc = pex_install_write(s_lfsi.sess, s_lfs_rd, (uint32_t)k);
+            s_lfsi.pos += (uint32_t)k;
+            fed += (uint32_t)k;
+            if (wrc != PEX_OK) { break; }
+        }
+        if (wrc == PEX_DONE) {
+            s_lfsi.stage = LFSI_FINISH;
+            return PEX_EPENDING;
+        }
+        if (wrc == PEX_ENOSPC && !s_lfsi.compacted && pex_xip_needs_compact(s_lfsi.size)) {
+            pex_install_t *s = s_lfsi.sess;
+            s_lfsi.sess = NULL;
+            pex_install_abort(s);
+            int crc = pex_xip_compact_begin();
+            if (crc == PEX_EPENDING) {
+                s_lfsi.stage = LFSI_COMPACT;
+                return PEX_EPENDING;
+            }
+            if (crc < 0) {
+                lfsi_cleanup(true);
+                return crc;
+            }
+            lfsi_cleanup(true);
+            return PEX_ENOSPC;
+        }
+        if (wrc != PEX_OK) {
+            pex_install_t *s = s_lfsi.sess;
+            s_lfsi.sess = NULL;
+            int e = pex_install_end(s);
+            lfsi_cleanup(true);
+            return e < 0 ? e : wrc;
+        }
+        if (s_lfsi.pos >= s_lfsi.size) {
+            s_lfsi.stage = LFSI_FINISH;
+        }
+        return PEX_EPENDING;
+    }
+    if (s_lfsi.stage == LFSI_FINISH) {
+        pex_install_t *s = s_lfsi.sess;
+        s_lfsi.sess = NULL;
+        int slot = pex_install_end(s);
+        lfsi_cleanup(false);
+        return slot;
+    }
+    lfsi_cleanup(true);
+    return PEX_ESTATE;
+}
+
+void pex_gw_lfs_install_poll(void) {
+    if (s_lfsi.stage == LFSI_IDLE || !s_lfsi.deferred) { return; }
+    pipe_ref_t origin = s_lfsi.origin;
+    long rid = s_lfsi.rid;
+    int rc = pex_gw_lfs_install_step();
+    if (rc == PEX_EPENDING) { return; }
+    pex_gw_on_lfs_install_done(origin, rid, rc);
+}
+
+int pex_gw_compact_begin(pipe_ref_t origin, long rid) {
+    if (!pex_gw_ensure()) { return PEX_ENOMEM; }
+    if (s_lfsi.stage != LFSI_IDLE || s_gw_cmp.active || pex_xip_compact_busy() || pex_gw_sd_busy()) {
+        pex_seterr(PEX_EBUSY, "another install or compaction is in progress");
+        return PEX_EBUSY;
+    }
+    int rc = pex_xip_compact_begin();
+    if (rc == PEX_EPENDING) {
+        s_gw_cmp.active = true;
+        s_gw_cmp.origin = origin;
+        s_gw_cmp.rid = rid;
+    }
+    return rc;
+}
+
+void pex_gw_compact_poll(void) {
+    if (!s_gw_cmp.active) { return; }
+    int rc = pex_xip_compact_step();
+    if (rc == PEX_EPENDING) { return; }
+    pipe_ref_t origin = s_gw_cmp.origin;
+    long rid = s_gw_cmp.rid;
+    memset(&s_gw_cmp, 0, sizeof s_gw_cmp);
+    pex_gw_on_compact_done(origin, rid, rc);
+}
+
+/* Synchronous wrapper (HTTP /api/op, Lua bus.call, direct callers): drives the
+ * same sector-chunked state machine with USB/watchdog servicing per sector. */
+int pex_gw_install_path(const char *name_or_path) {
+    pipe_ref_t none = { 0, 0, 0, 0 };
+    int rc = pex_gw_lfs_install_begin(name_or_path, none, 0, false);
+    while (rc == PEX_EPENDING) {
+        btgw_boot_service();
+        rc = pex_gw_lfs_install_step();
+    }
+    return rc;
 }
 
 /* ---- the SD card ------------------------------------------------------------------- */
@@ -185,7 +441,6 @@ int pex_gw_install_path(const char *name_or_path) {
  * (at most SDJ_BUF) into pex_install_write and does not allocate the file.
  * A session with no completed read for 8 seconds is aborted. */
 #if CONFIG_SD
-extern int pex__errcode;
 
 typedef struct {
     int stage;                      /* 0 idle, 1 open, 2 read */
@@ -247,6 +502,10 @@ int pex_gw_sd_begin(const char *path, const char *as, bool install) {
         return PEX_EINVAL;
     }
     if (s_sd.stage) { pex_seterr(PEX_EBUSY, "another sd:/ load is in progress (sd:/%s)", s_sd.path); return PEX_EBUSY; }
+    if (install && (pex_gw_lfs_install_busy() || pex_gw_compact_busy() || pex_xip_compact_busy())) {
+        pex_seterr(PEX_EBUSY, "another install or compaction is in progress");
+        return PEX_EBUSY;
+    }
     if (strcmp(sd_card_state(), "ok") != 0) { pex_seterr(PEX_EIO, "SD card: %s", sd_card_state()); return PEX_EIO; }
     if (!pex_gw_ensure()) { return PEX_ENOMEM; }
     memset(&s_sd, 0, sizeof s_sd);

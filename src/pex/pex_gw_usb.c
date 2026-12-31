@@ -10,9 +10,13 @@
  *     releases claimed interfaces on module stop/unload/slice!
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "autoconf.h"
+#if CONFIG_PSRAM
+#include "mem/psram.h"
+#endif
 #include "pex/pex_gw.h"
 #include "usb/usb_role.h"
 #include "usb/usbh_core.h"
@@ -46,9 +50,26 @@ typedef struct {
 
 static usb_listener_t s_l[USB_LISTENERS];
 static int            s_next_id = 1;
+#if CONFIG_PSRAM
+static usb_qent_t    *s_q;
+#else
 static usb_qent_t     s_q[USB_QDEPTH];
+#endif
 static uint32_t       s_qhead, s_qtail, s_dropped;
 static bool           s_sink_installed;
+
+static bool usb_q_ready(void) {
+#if CONFIG_PSRAM
+    if (!s_q) {
+        size_t sz = sizeof(usb_qent_t) * (size_t)USB_QDEPTH;
+        s_q = (usb_qent_t *)psram_alloc(sz, (void *)&s_q);
+        if (!s_q) { s_q = (usb_qent_t *)calloc(USB_QDEPTH, sizeof(usb_qent_t)); }
+    }
+    return s_q != NULL;
+#else
+    return true;
+#endif
+}
 
 uint32_t pex_gw_usb_dropped(void) {
     return s_dropped;
@@ -85,6 +106,11 @@ static void on_core_event(void *owner, uint16_t vid, uint16_t pid,
                           const usbh_event_t *ev, const uint8_t *data,
                           size_t data_len) {
     if (!ev || !any_listener_matches(owner, vid, pid, ev->kind)) {
+        return;
+    }
+    if (!usb_q_ready()) {
+        s_dropped++;
+        usbh_core_note_event_drop();
         return;
     }
     if (s_qhead - s_qtail >= USB_QDEPTH) {
@@ -143,6 +169,7 @@ static void ensure_sink(void) {
 
 void pex_gw_usb_poll(void) {
     ensure_sink();
+    if (!usb_q_ready()) { return; }
     /* Static dispatch staging buffer to keep core0 stack lean. */
     static uint8_t s_dispatch_buf[USB_QDATA];
 

@@ -72,6 +72,58 @@ static bool s_connecting;
 static uint32_t s_connect_deadline_ms;
 static uint8_t s_connect_retries;
 
+#if CONFIG_BT_PERIPHERAL
+/* Active incoming peripheral connections tracked by con_handle so link count,
+ * advertising restart, and disconnect cleanup work even when bt_registry is full. */
+#define LE_PERIPH_CONS_MAX (CONFIG_BT_MAX_LINKS + 1)
+typedef struct {
+    bool     active;
+    uint16_t con_handle;
+    uint8_t  addr[BT_ADDR_LEN];
+} le_periph_con_t;
+static le_periph_con_t s_periph_cons[LE_PERIPH_CONS_MAX];
+
+static void periph_con_add(uint16_t con_handle, const uint8_t *addr) {
+    int free_i = -1;
+    for (int i = 0; i < LE_PERIPH_CONS_MAX; i++) {
+        if (s_periph_cons[i].active) {
+            if (s_periph_cons[i].con_handle == con_handle) {
+                memcpy(s_periph_cons[i].addr, addr, BT_ADDR_LEN);
+                return;
+            }
+        } else if (free_i < 0) {
+            free_i = i;
+        }
+    }
+    if (free_i >= 0) {
+        s_periph_cons[free_i].active = true;
+        s_periph_cons[free_i].con_handle = con_handle;
+        memcpy(s_periph_cons[free_i].addr, addr, BT_ADDR_LEN);
+    }
+}
+
+static bool periph_con_remove(uint16_t con_handle, uint8_t addr_out[BT_ADDR_LEN]) {
+    for (int i = 0; i < LE_PERIPH_CONS_MAX; i++) {
+        if (s_periph_cons[i].active && s_periph_cons[i].con_handle == con_handle) {
+            if (addr_out) {
+                memcpy(addr_out, s_periph_cons[i].addr, BT_ADDR_LEN);
+            }
+            memset(&s_periph_cons[i], 0, sizeof s_periph_cons[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int periph_con_count(void) {
+    int n = 0;
+    for (int i = 0; i < LE_PERIPH_CONS_MAX; i++) {
+        if (s_periph_cons[i].active) { n++; }
+    }
+    return n;
+}
+#endif
+
 /* System-wide BLE connect retry & busy-wait queue (cancellable via le_disconnect). */
 #define LE_CONNECT_MAX_RETRIES_CAP 5u
 #define LE_CONNECT_RETRY_DELAY     1000u
@@ -282,6 +334,13 @@ static void adv_handler(uint8_t type, uint16_t ch, uint8_t *pkt, uint16_t size) 
         case GAP_EVENT_ADVERTISING_REPORT:
             on_advertisement(pkt);
             break;
+#if CONFIG_BT_PERIPHERAL
+        case BTSTACK_EVENT_STATE:
+            if (btstack_event_state_get_state(pkt) != HCI_STATE_WORKING) {
+                memset(s_periph_cons, 0, sizeof s_periph_cons);
+            }
+            break;
+#endif
         default:
             break;
     }
@@ -748,10 +807,7 @@ int le_link_count(void) {
         for (int i = 0; i < CONFIG_BT_MAX_LINKS; i++) { if (links[i].active) n++; }
     }
 #if CONFIG_BT_PERIPHERAL
-    for (size_t i = 0; i < bt_registry_count(); i++) {
-        bt_device_t *d = bt_registry_at(i);
-        if (d && d->connected && d->role != 0) { n++; }
-    }
+    n += periph_con_count();
 #endif
     return n;
 }
@@ -759,8 +815,15 @@ int le_link_count(void) {
 int le_role(const uint8_t *addr) {
     if (!addr) { return 0; }
     bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
-    if (!d || !d->connected) { return 0; }
-    return d->role ? 2 : 1;
+    if (d && d->connected) { return d->role ? 2 : 1; }
+#if CONFIG_BT_PERIPHERAL
+    for (int i = 0; i < LE_PERIPH_CONS_MAX; i++) {
+        if (s_periph_cons[i].active && memcmp(s_periph_cons[i].addr, addr, BT_ADDR_LEN) == 0) {
+            return 2;
+        }
+    }
+#endif
+    return 0;
 }
 
 int le_diag_snap(le_link_snap_t *out, int cap, bool *scanning_out) {
@@ -1412,12 +1475,16 @@ void le_on_connect_failed(uint8_t status, const uint8_t *addr) {
 /* Called from bt.c's HCI handler. */
 void le_on_incoming(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type) {
     if (!addr) { return; }
+#if CONFIG_BT_PERIPHERAL
+    periph_con_add(con_handle, addr);
+#endif
     bt_device_t *d = bt_registry_get(addr, BT_TRANSPORT_LE);
-    if (!d) { return; }
-    d->connected = true;
-    d->role = 1;
-    d->con_handle = con_handle;
-    d->addr_type = addr_type;
+    if (d) {
+        d->connected = true;
+        d->role = 1;
+        d->con_handle = con_handle;
+        d->addr_type = addr_type;
+    }
     emit_device_event("dev.connected", addr);
     LE_PEX(16, addr, -1, NULL, 0, 1);
 #if CONFIG_BT_PERIPHERAL
@@ -1472,11 +1539,15 @@ void le_on_connected(uint16_t con_handle, const uint8_t *addr, uint8_t addr_type
 void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
     le_link_t *l = link_by_handle(con_handle);
     bt_device_t *d = bt_registry_by_handle(con_handle);
-    /* A Classic ACL drop, or a phone that connected to the peripheral, uses
-     * a handle this central never stored. Emitting that as a zero-address
-     * dev.disconnected is noise, and the Lua flush below would run on it. */
-    if (!l && !d) { return; }
     uint8_t addr[BT_ADDR_LEN] = {0};
+    bool tracked_periph = false;
+#if CONFIG_BT_PERIPHERAL
+    tracked_periph = periph_con_remove(con_handle, addr);
+#endif
+    /* A Classic ACL drop, or a handle this stack never stored, is ignored.
+     * Unregistered incoming peripheral links ARE tracked in s_periph_cons so
+     * GATT server cleanup and advertising restart never leak when bt_registry is full. */
+    if (!l && !d && !tracked_periph) { return; }
     if (l) {
         memcpy(addr, l->addr, BT_ADDR_LEN);
 #if CONFIG_LUA_ENABLE
@@ -1489,7 +1560,9 @@ void le_on_disconnected(uint16_t con_handle, uint8_t reason) {
 #endif
         memset(l, 0, sizeof(*l));
     }
-    bool was_periph = (d && d->role != 0);
+#if CONFIG_BT_PERIPHERAL
+    bool was_periph = (d && d->role != 0) || tracked_periph;
+#endif
     if (d) {
         d->connected = false;
         d->role = 0;
@@ -1625,16 +1698,33 @@ bool le_disconnect(const uint8_t *addr) {
         return true;
     }
     if (!addr) { return false; }
+    bool have_con = false;
+    uint16_t con_handle = 0;
     bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
-    if (!d || !d->connected) {
+    if (d && d->connected) {
+        have_con = true;
+        con_handle = d->con_handle;
+    }
+#if CONFIG_BT_PERIPHERAL
+    if (!have_con) {
+        for (int i = 0; i < LE_PERIPH_CONS_MAX; i++) {
+            if (s_periph_cons[i].active && memcmp(s_periph_cons[i].addr, addr, BT_ADDR_LEN) == 0) {
+                have_con = true;
+                con_handle = s_periph_cons[i].con_handle;
+                break;
+            }
+        }
+    }
+#endif
+    if (!have_con) {
         return false;
     }
-    if (gap_disconnect(d->con_handle) == ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER) {
+    if (gap_disconnect(con_handle) == ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER) {
         /* The controller has no such connection: a link we believed in that
          * is gone (or never was). Tear it down here -- no event will. */
         printf("bt: %s: handle 0x%04x unknown to the controller; dropping the link\n",
-               bd_addr_to_str((uint8_t *)addr), d->con_handle);
-        le_on_disconnected(d->con_handle, ERROR_CODE_CONNECTION_TERMINATED_BY_LOCAL_HOST);
+               bd_addr_to_str((uint8_t *)addr), con_handle);
+        le_on_disconnected(con_handle, ERROR_CODE_CONNECTION_TERMINATED_BY_LOCAL_HOST);
     }
     return true;
 }

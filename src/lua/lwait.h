@@ -59,7 +59,7 @@ const char *lwait_reason_name(lwait_reason_t r);
 #define LWAIT_DEFAULT_MS   5000u
 
 #define LWAIT_MAX_OWNERS  8      /* one wait per script; MAX_SCRIPTS in lrt.c */
-#define LWAIT_MAX_LINKS   4      /* CONFIG_BT_MAX_LINKS */
+#define LWAIT_MAX_LINKS   8      /* >= CONFIG_BT_MAX_LINKS (Kconfig range 1..8) */
 #define LWAIT_NO_LINK     0xFFu  /* a wait not tied to any link (a bare timer) */
 
 void lwait_reset(void);

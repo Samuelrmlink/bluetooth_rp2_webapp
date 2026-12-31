@@ -1,5 +1,6 @@
 /* The PEX runtime in the gateway: see pex_gw.h. */
 #include "pex/pex_gw.h"
+#include "pex_xip.h"
 
 #include <malloc.h>
 #include <stdio.h>
@@ -21,6 +22,13 @@
 
 int pex_sig_uecc_verify(uint16_t alg, uint16_t key_id, const uint8_t digest[32], const uint8_t *sig, uint32_t len);
 void pex_sig_uecc_set_keys(const uint8_t (*keys)[64], uint32_t n);
+int  pex_gw_lfs_install_begin(const char *name_or_path, pipe_ref_t origin, long rid, bool deferred);
+int  pex_gw_lfs_install_step(void);
+void pex_gw_lfs_install_poll(void);
+bool pex_gw_lfs_install_busy(void);
+int  pex_gw_compact_begin(pipe_ref_t origin, long rid);
+void pex_gw_compact_poll(void);
+bool pex_gw_compact_busy(void);
 #if CONFIG_PEX_LUA
 extern const pex_group_t pex_group_lua;
 int pexlua_before_unload(pex_mod_t *m);
@@ -197,6 +205,9 @@ static void on_unload(pex_mod_t *m) {
  * has stopped draining, and the pane goes away with the running app. */
 static void on_stop(pex_mod_t *m) {
     pex_gw_pio_stop(m);
+#if CONFIG_BT_LE
+    pex_gw_bt_unload(m);
+#endif
 #if CONFIG_RADIO_ESP_C6
     esp_c6_spi_quiesce_release_owner(m);
 #endif
@@ -637,6 +648,8 @@ void pex_gw_poll(void) {
     pex_gw_pio_poll();
     pex_gw_fs_poll();
     pex_gw_sd_poll();
+    pex_gw_lfs_install_poll();
+    pex_gw_compact_poll();
 #if CONFIG_NET_HTTP_CLIENT
     pex_gw_net_poll();
 #endif
@@ -793,6 +806,46 @@ static void reply_installed(api_reply_fn reply, void *ctx, long id, int slot) {
     api_reply_ok(reply, ctx, id, b);
 }
 
+static bool pipe_can_defer(pipe_ref_t r) {
+    return r.kind == PIPE_KIND_WS || r.kind == PIPE_KIND_BLE || r.kind == PIPE_KIND_SERIAL;
+}
+
+static void deferred_pipe_reply(const char *line, void *ctx) {
+    pipe_ref_t *origin = (pipe_ref_t *)ctx;
+    if (origin && pipe_ref_valid(*origin)) {
+        (void)api_send_line_to(*origin, line);
+    }
+}
+
+void pex_gw_on_lfs_install_done(pipe_ref_t origin, long id, int slot) {
+    if (slot < 0) {
+        if (slot == PEX_ENOENT) {
+            api_reply_err(deferred_pipe_reply, &origin, id, "not_found", pex_errmsg());
+        } else {
+            reply_err_pex(deferred_pipe_reply, &origin, id, slot);
+        }
+        return;
+    }
+    reply_installed(deferred_pipe_reply, &origin, id, slot);
+    pex_installed_t in;
+    const char *iname = (pex_installed(slot, &in) == PEX_OK) ? in.name : NULL;
+    pex_gw_emit_changed("install", iname);
+}
+
+void pex_gw_on_compact_done(pipe_ref_t origin, long id, int rc) {
+    if (rc < 0) {
+        reply_err_pex(deferred_pipe_reply, &origin, id, rc);
+        return;
+    }
+    pex_xip_stats_t st;
+    pex_xip_stats(&st);
+    char b[96];
+    snprintf(b, sizeof b, "{\"moved\":%d,\"free\":%lu,\"largest\":%lu}", rc,
+             (unsigned long)st.free, (unsigned long)st.largest);
+    api_reply_ok(deferred_pipe_reply, &origin, id, b);
+    pex_gw_emit_changed("compact", NULL);
+}
+
 static void op_install(const char *params, api_reply_fn reply, void *ctx, long id) {
     char nm[24] = "", path[128] = "";
     param_str(params, "name", nm, sizeof nm);
@@ -805,6 +858,14 @@ static void op_install(const char *params, api_reply_fn reply, void *ctx, long i
         int rc = pex_gw_sd_begin(path, NULL, true);
         if (rc != PEX_EPENDING) { reply_err_pex(reply, ctx, id, rc); return; }
         api_reply_ok(reply, ctx, id, "{\"pending\":true,\"event\":\"pex.sd_done\"}");
+        return;
+    }
+    pipe_ref_t origin = api_current_pipe();
+    if (pipe_can_defer(origin)) {
+        int rc = pex_gw_lfs_install_begin(path, origin, id, true);
+        if (rc == PEX_EPENDING) { return; }
+        if (rc == PEX_ENOENT) { api_reply_err(reply, ctx, id, "not_found", pex_errmsg()); return; }
+        reply_err_pex(reply, ctx, id, rc);
         return;
     }
     int slot = pex_gw_install_path(path);
@@ -861,6 +922,20 @@ static void op_radio_revoke(const char *params, api_reply_fn reply, void *ctx, l
 static void op_compact(const char *params, api_reply_fn reply, void *ctx, long id) {
     (void)params;
     if (!xip_up(reply, ctx, id)) { return; }
+    pipe_ref_t origin = api_current_pipe();
+    if (pipe_can_defer(origin)) {
+        int rc = pex_gw_compact_begin(origin, id);
+        if (rc == PEX_EPENDING) { return; }
+        if (rc < 0) { reply_err_pex(reply, ctx, id, rc); return; }
+        pex_xip_stats_t st;
+        pex_xip_stats(&st);
+        char b[96];
+        snprintf(b, sizeof b, "{\"moved\":%d,\"free\":%lu,\"largest\":%lu}", rc, (unsigned long)st.free,
+                 (unsigned long)st.largest);
+        api_reply_ok(reply, ctx, id, b);
+        pex_gw_emit_changed("compact", NULL);
+        return;
+    }
     int rc = pex_xip_compact();
     if (rc < 0) { reply_err_pex(reply, ctx, id, rc); return; }
     pex_xip_stats_t st;

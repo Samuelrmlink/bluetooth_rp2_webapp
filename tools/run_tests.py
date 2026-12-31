@@ -813,6 +813,38 @@ def t_pex_mem_align():
     last = [l for l in out.splitlines() if "checks" in l]
     return True, (last[-1] if last else "ok")[:80]
 
+def t_pex_coop_install():
+    """Cooperative non-starvation regression test for PEX XIP install, incremental
+    compaction, single-verify readback, and taskless BLE module pex_stop()."""
+    d = f"{BUILD_PREFIX}pexcoop"
+    os.makedirs(d, exist_ok=True)
+    groups = ("core", "log", "mem", "sched", "pex", "json")
+    tables = " && ".join(
+        f"python3 pex/tools/gen_host_api.py table pex/host_api.json {g} {d}/pex_host_{g}.c"
+        for g in groups
+    )
+    rt = " ".join(
+        f"pex/runtime/{f}"
+        for f in ("pex_core.c", "pex_load.c", "pex_mem.c", "pex_sched.c",
+                  "pex_hash.c", "pex_xip.c", "groups/pex_json.c")
+    )
+    rc, out = sh(
+        f"python3 pex/tools/gen_host_api.py header pex/host_api.json {d}/pex_api.h && "
+        f"{tables} && "
+        f"gcc -O1 -Wall -Wextra -Werror -DPEX_FORCE_TARGET=2 -DPEX_FORCE_FEATURES=5 "
+        f"-Ipex/runtime -Ipex/sdk/include -I{d} "
+        f"test/host/pex_coop_install_test.c {rt} "
+        + " ".join(f"{d}/pex_host_{g}.c" for g in groups)
+        + f" -o {d}/pex_coop_install_test && {d}/pex_coop_install_test"
+    )
+    if rc:
+        bad = [l for l in out.splitlines() if l.startswith("FAIL") or "error:" in l]
+        return False, (bad[-1] if bad else (out.strip().splitlines() or ["failed"])[-1])[:140]
+    m = re.search(r"(\d+)/(\d+) checks passed", out)
+    if not m or int(m.group(1)) != int(m.group(2)):
+        return False, (out.strip().splitlines() or ["no output"])[-1][:90]
+    return True, f"{m.group(1)}/{m.group(2)} checks passed"
+
 def t_pex_ui():
     """A PEX pane table: safe ids and paths, one owner, the ui.list shape."""
     return _host_c("pex_ui",
@@ -2219,6 +2251,7 @@ def main():
     step(0, "MCUmgr fs_mgmt: Group 8 mkdir & rename", t_fs_mgmt)
     step(0, "MCUmgr serial framing: CRC-16/XMODEM & multiplexed line classifier", t_smp_serial)
     step(0, "PEX: Lua unload notifies, detaches, and errors on use after", t_pex_lua_unload)
+    step(0, "PEX cooperative install, compaction & taskless stop non-starvation", t_pex_coop_install)
 
     if a.tier >= 1:
         # Both configs, because a compile gate that is never exercised rots:

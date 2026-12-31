@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "pex_internal.h"
+#include "pex_xip.h"
 
 #define SEC 4096u
 #define PAGE 256u
@@ -86,6 +87,7 @@ static uint8_t *s_area;             /* model A RW suffix: [pool end - s_area_siz
 static uint32_t s_area_size;
 static pex_install_t *s_open;       /* the push-install session, or NULL */
 static int s_nest;                  /* the session is inside pex_xip_compact */
+static uint8_t s_sec_buf[SEC] __attribute__((aligned(4)));
 static int index_locked(void);
 
 static uint32_t rd32(const void *p) {
@@ -133,7 +135,11 @@ static int commit(void) {
     memset(&s_ix->e[s_ix->h.n], 0, IX_BYTES - sizeof(ix_hdr_t) - s_ix->h.n * sizeof(ix_ent_t));
     s_ix->h.crc = ix_crc(s_ix);
     uint32_t t = s_cur == 0 ? 1u : 0u;
-    if (fl_erase(t * SEC) || fl_prog(t * SEC, s_ix, IX_BYTES) || memcmp(fptr(t * SEC), s_ix, IX_BYTES) != 0) {
+    /* Stage the 4 KB index into s_sec_buf (always in internal SRAM) so hosts
+     * whose PEX pool lives in PSRAM still commit in ONE flash_safe_execute()
+     * lockout without needing a second 4 KB PSRAM bounce buffer. */
+    memcpy(s_sec_buf, s_ix, IX_BYTES);
+    if (fl_erase(t * SEC) || fl_prog(t * SEC, s_sec_buf, IX_BYTES) || memcmp(fptr(t * SEC), s_ix, IX_BYTES) != 0) {
         if (s_cur >= 0) { memcpy(s_ix, fptr((uint32_t)s_cur * SEC), IX_BYTES); }
         pex__err(PEX_EIO, "flash write of the PEX index failed");
         return PEX_EIO;
@@ -334,47 +340,60 @@ static int wr_lower(const wr_t *w, uint32_t lo, uint32_t hi, uint32_t key, uint3
     return PEX_OK;
 }
 
-/* Erase dst_sec and write file sector k into it, relocated. */
-static int write_sector(const wr_t *w, uint32_t dst_sec, uint32_t k) {
+/* Erase dst_sec and program all non-blank 256-byte pages of s_sec_buf[0..valid)
+ * in at most one fl_prog() call (256-aligned offset & length <= 4096). */
+static int erase_and_prog_sec_buf(uint32_t dst_sec, uint32_t valid) {
     if (fl_erase(dst_sec * SEC)) { return PEX_EIO; }
-    bool reloc = w->n_ro && (w->code_base || w->rw_base);
-    uint32_t cur[2] = { 0, w->split }, end[2] = { w->split, w->n_ro };
+    if (valid < SEC) { memset(s_sec_buf + valid, 0xFF, SEC - valid); }
+    uint32_t npages = (valid + PAGE - 1u) / PAGE;
+    uint32_t first = npages, last = 0;
+    for (uint32_t p = 0; p < npages; p++) {
+        const uint8_t *pg = s_sec_buf + p * PAGE;
+        bool blank = true;
+        for (uint32_t i = 0; i < PAGE; i++) {
+            if (pg[i] != 0xFF) { blank = false; break; }
+        }
+        if (!blank) {
+            if (first == npages) { first = p; }
+            last = p;
+        }
+    }
+    if (first < npages) {
+        uint32_t off = dst_sec * SEC + first * PAGE;
+        uint32_t len = (last - first + 1u) * PAGE;
+        if (fl_prog(off, s_sec_buf + first * PAGE, len)) { return PEX_EIO; }
+    }
+    return PEX_OK;
+}
+
+/* Erase dst_sec and write file sector k into it, relocated, in <= 1 erase + <= 1 prog. */
+static int write_sector(const wr_t *w, uint32_t dst_sec, uint32_t k) {
     uint32_t s_lo = k * SEC, s_hi = s_lo + SEC;
+    uint32_t valid = w->file_size > s_lo ? w->file_size - s_lo : 0;
+    if (valid > SEC) { valid = SEC; }
+    if (valid && pex__rread(w->src, s_lo, s_sec_buf, valid)) { return PEX_EIO; }
+    bool reloc = valid && w->n_ro && (w->code_base || w->rw_base);
+    uint32_t cur[2] = { 0, w->split }, end[2] = { w->split, w->n_ro };
     if (reloc && s_hi > w->image_off && s_lo < w->image_off + w->code_size) {
         uint32_t key = s_lo > w->image_off ? s_lo - w->image_off : 0;
         for (int r = 0; r < 2; r++) {
             if (wr_lower(w, cur[r], end[r], key, &cur[r])) { return PEX_EIO; }
         }
-    } else {
-        reloc = false;
-    }
-    uint8_t buf[PAGE];
-    for (uint32_t p = 0; p < SEC / PAGE; p++) {
-        uint32_t off = s_lo + p * PAGE;
-        if (off >= w->file_size) { break; }
-        uint32_t n = w->file_size - off < PAGE ? w->file_size - off : PAGE;
-        memset(buf, 0xFF, sizeof buf);
-        if (pex__rread(w->src, off, buf, n)) { return PEX_EIO; }
-        if (reloc) {
-            for (int r = 0; r < 2; r++) {
-                while (cur[r] < end[r]) {
-                    uint32_t v;
-                    if (w->ro_at(w->ro_ctx, cur[r], &v)) { return PEX_EIO; }
-                    uint32_t fo = w->image_off + (v & 0x7FFFFFFFu);
-                    if (fo >= off + n) { break; }
-                    if (fo >= off && fo + 4 <= off + n) {
-                        uint32_t x = rd32(buf + (fo - off)) + (r ? w->rw_base : w->code_base);
-                        memcpy(buf + (fo - off), &x, 4);
-                    }
-                    cur[r]++;
+        for (int r = 0; r < 2; r++) {
+            while (cur[r] < end[r]) {
+                uint32_t v;
+                if (w->ro_at(w->ro_ctx, cur[r], &v)) { return PEX_EIO; }
+                uint32_t fo = w->image_off + (v & 0x7FFFFFFFu);
+                if (fo >= s_lo + valid) { break; }
+                if (fo >= s_lo && fo + 4 <= s_lo + valid) {
+                    uint32_t x = rd32(s_sec_buf + (fo - s_lo)) + (r ? w->rw_base : w->code_base);
+                    memcpy(s_sec_buf + (fo - s_lo), &x, 4);
                 }
+                cur[r]++;
             }
         }
-        bool blank = true;
-        for (uint32_t i = 0; i < PAGE && blank; i++) { blank = buf[i] == 0xFF; }
-        if (!blank && fl_prog(dst_sec * SEC + p * PAGE, buf, PAGE)) { return PEX_EIO; }
     }
-    return PEX_OK;
+    return erase_and_prog_sec_buf(dst_sec, valid);
 }
 
 /* ---- moving a copy (compaction, re-placing model A) --------------------------------- */
@@ -436,28 +455,221 @@ static int move_entry(int i, uint32_t dst, uint32_t rw_new, uint32_t aoff_new, u
     return PEX_OK;
 }
 
-int pex_xip_compact(void) {
+/* ---- incremental compaction (<= 1 flash erase + <= 1 flash prog per step) ----------- */
+enum { CMP_IDLE = 0, CMP_NEXT, CMP_SECTOR, CMP_COMMIT };
+
+typedef struct {
+    int state;
+    int order[IX_MAX];
+    int n, k, moved;
+    uint32_t next_sec;
+    int ent;
+    uint32_t src, dst, nsec;
+    uint32_t code_new, rw_new, aoff_new;
+    uint32_t j, committed;
+    bool overlap, journal;
+    xf_t xf;
+} cmp_state_t;
+
+static cmp_state_t s_cmp;
+
+static void cmp_reset(void) {
+    memset(&s_cmp, 0, sizeof s_cmp);
+    s_cmp.ent = -1;
+}
+
+static int cmp_start_entry(int i, uint32_t dst) {
+    ix_ent_t e = s_ix->e[i];
+    uint32_t n = nsec_of(&e), src = e.sec;
+    bool a = model_a(&e);
+    uint32_t code_new = a ? (uint32_t)(F->exec_base + dst * SEC + e.image_off) : 0;
+    uint32_t rw_new = a ? e.rw_base : 0;
+    uint32_t aoff_new = a ? e.aoff : 0;
+    bool overlap = dst < src + n && src < dst + n;
+    if (overlap && dst > src) { pex__err(PEX_EINVAL, "move up over itself"); return PEX_EINVAL; }
+    xf_of(&s_cmp.xf, &e);
+    s_cmp.xf.alt = dst;
+    s_cmp.xf.alt_code_base = code_new;
+    s_cmp.xf.alt_rw_base = rw_new;
+    s_cmp.xf.done = 0;
+    if (xf_setup(&s_cmp.xf) != PEX_OK) {
+        pex__err(PEX_EFORMAT, "installed copy of %s unreadable", e.name);
+        return PEX_EFORMAT;
+    }
+    s_cmp.ent = i;
+    s_cmp.src = src;
+    s_cmp.dst = dst;
+    s_cmp.nsec = n;
+    s_cmp.code_new = code_new;
+    s_cmp.rw_new = rw_new;
+    s_cmp.aoff_new = aoff_new;
+    s_cmp.j = 0;
+    s_cmp.committed = 0;
+    s_cmp.overlap = overlap;
+    s_cmp.journal = false;
+    s_cmp.state = CMP_SECTOR;
+    return PEX_OK;
+}
+
+bool pex_xip_compact_busy(void) { return s_cmp.state != CMP_IDLE; }
+
+bool pex_xip_needs_compact(uint32_t need_bytes) {
+    if (!s_mounted || !need_bytes) { return false; }
+    uint32_t nsec = (need_bytes + SEC - 1u) / SEC;
+    uint32_t ft = 0, lg = 0;
+    int run = find_run(nsec, -1, &ft, &lg);
+    return run < 0 && ft >= nsec;
+}
+
+int pex_xip_compact_begin(void) {
+    pex__err(PEX_OK, "ok");
     if (!s_mounted) { pex__err(PEX_ENOTSUP, "no PEX flash partition"); return PEX_ENOTSUP; }
+    if (s_cmp.state != CMP_IDLE) {
+        pex__err(PEX_EBUSY, "a PEX flash compaction is already in progress");
+        return PEX_EBUSY;
+    }
     if (index_locked()) { return PEX_EBUSY; }
-    int order[IX_MAX], n = s_ix->h.n, moved = 0;
-    for (int i = 0; i < n; i++) { order[i] = i; }
+    cmp_reset();
+    int n = s_ix->h.n;
+    for (int i = 0; i < n; i++) { s_cmp.order[i] = i; }
     for (int i = 1; i < n; i++) {
-        for (int j = i; j > 0 && s_ix->e[order[j]].sec < s_ix->e[order[j - 1]].sec; j--) {
-            int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
+        for (int j = i; j > 0 && s_ix->e[s_cmp.order[j]].sec < s_ix->e[s_cmp.order[j - 1]].sec; j--) {
+            int t = s_cmp.order[j]; s_cmp.order[j] = s_cmp.order[j - 1]; s_cmp.order[j - 1] = t;
         }
     }
-    uint32_t next = IX_SECTORS;
-    for (int k = 0; k < n; k++) {
-        int i = order[k];
+    s_cmp.n = n;
+    s_cmp.k = 0;
+    s_cmp.moved = 0;
+    s_cmp.next_sec = IX_SECTORS;
+    while (s_cmp.k < s_cmp.n) {
+        int i = s_cmp.order[s_cmp.k];
         const ix_ent_t *e = &s_ix->e[i];
-        if (e->sec > next && !in_use(i)) {
-            int rc = move_entry(i, next, e->rw_base, e->aoff, 0, false);
-            if (rc) { return rc; }
-            moved++;
+        if (e->sec > s_cmp.next_sec && !in_use(i)) {
+            int rc = cmp_start_entry(i, s_cmp.next_sec);
+            if (rc) { cmp_reset(); return rc; }
+            return PEX_EPENDING;
         }
-        next = s_ix->e[i].sec + nsec_of(&s_ix->e[i]);
+        s_cmp.next_sec = e->sec + nsec_of(e);
+        s_cmp.k++;
     }
-    return moved;
+    return 0;
+}
+
+int pex_xip_compact_step(void) {
+    if (!s_mounted) { cmp_reset(); pex__err(PEX_ENOTSUP, "no PEX flash partition"); return PEX_ENOTSUP; }
+    if (s_cmp.state == CMP_IDLE) { pex__err(PEX_ESTATE, "no compaction in progress"); return PEX_ESTATE; }
+
+    if (s_cmp.state == CMP_NEXT) {
+        while (s_cmp.k < s_cmp.n) {
+            int i = s_cmp.order[s_cmp.k];
+            const ix_ent_t *e = &s_ix->e[i];
+            if (e->sec > s_cmp.next_sec && !in_use(i)) {
+                int rc = cmp_start_entry(i, s_cmp.next_sec);
+                if (rc) { cmp_reset(); return rc; }
+                break;
+            }
+            s_cmp.next_sec = e->sec + nsec_of(e);
+            s_cmp.k++;
+        }
+        if (s_cmp.state == CMP_NEXT) {
+            int moved = s_cmp.moved;
+            cmp_reset();
+            return moved;
+        }
+    }
+
+    if (s_cmp.state == CMP_SECTOR) {
+        if (s_cmp.j >= s_cmp.nsec) {
+            s_cmp.state = CMP_COMMIT;
+        } else {
+            if (s_cmp.overlap) {
+                int64_t destroyed = (int64_t)s_cmp.dst + s_cmp.j - s_cmp.src;
+                if (destroyed >= 0 && destroyed < (int64_t)s_cmp.nsec &&
+                    (!s_cmp.journal || (int64_t)s_cmp.committed < destroyed + 1)) {
+                    s_ix->h.mv_active = 1;
+                    s_ix->h.mv_ent = (uint32_t)s_cmp.ent;
+                    s_ix->h.mv_dst = s_cmp.dst;
+                    s_ix->h.mv_done = s_cmp.j;
+                    s_ix->h.mv_code_base = s_cmp.code_new;
+                    s_ix->h.mv_rw_base = s_cmp.rw_new;
+                    s_ix->h.mv_aoff = s_cmp.aoff_new;
+                    int rc = commit();
+                    if (rc) { cmp_reset(); return rc; }
+                    s_cmp.journal = true;
+                    s_cmp.committed = s_cmp.j;
+                    /* Journal commit used 1 erase + 1 prog: yield before copying sector j. */
+                    return PEX_EPENDING;
+                }
+            }
+            s_cmp.xf.done = s_cmp.j;
+            pex_reader_t rd = { xf_read, &s_cmp.xf, s_cmp.xf.file_size };
+            wr_t w = { .src = &rd, .file_size = s_cmp.xf.file_size, .image_off = s_cmp.xf.image_off,
+                       .code_size = s_cmp.xf.code_size, .n_ro = s_cmp.xf.n_ro, .split = s_cmp.xf.split,
+                       .code_base = s_cmp.code_new, .rw_base = s_cmp.rw_new,
+                       .ro_at = ro_from_xf, .ro_ctx = &s_cmp.xf };
+            if (write_sector(&w, s_cmp.dst + s_cmp.j, s_cmp.j)) {
+                pex__err(PEX_EIO, "flash write failed moving %s", s_ix->e[s_cmp.ent].name);
+                cmp_reset();
+                return PEX_EIO;
+            }
+            s_cmp.j++;
+            if (s_cmp.j >= s_cmp.nsec) {
+                s_cmp.state = CMP_COMMIT;
+            }
+            return PEX_EPENDING;
+        }
+    }
+
+    if (s_cmp.state == CMP_COMMIT) {
+        int i = s_cmp.ent;
+        uint32_t src = s_cmp.src, dst = s_cmp.dst;
+        s_ix->e[i].sec = dst;
+        s_ix->e[i].code_base = s_cmp.code_new;
+        s_ix->e[i].rw_base = s_cmp.rw_new;
+        s_ix->e[i].aoff = s_cmp.aoff_new;
+        s_ix->h.mv_active = s_ix->h.mv_ent = s_ix->h.mv_dst = s_ix->h.mv_done = 0;
+        s_ix->h.mv_code_base = s_ix->h.mv_rw_base = s_ix->h.mv_aoff = 0;
+        int rc = commit();
+        if (rc) { cmp_reset(); return rc; }
+        s_moves++;
+        s_cmp.moved++;
+        pex__logf(PEX_LOG_INFO, "pex: xip: moved %s from sector %lu to %lu", s_ix->e[i].name,
+                  (unsigned long)src, (unsigned long)dst);
+        s_cmp.next_sec = s_ix->e[i].sec + nsec_of(&s_ix->e[i]);
+        s_cmp.ent = -1;
+        s_cmp.k++;
+        while (s_cmp.k < s_cmp.n) {
+            int ni = s_cmp.order[s_cmp.k];
+            const ix_ent_t *ne = &s_ix->e[ni];
+            if (ne->sec > s_cmp.next_sec && !in_use(ni)) {
+                s_cmp.state = CMP_NEXT;
+                return PEX_EPENDING;
+            }
+            s_cmp.next_sec = ne->sec + nsec_of(ne);
+            s_cmp.k++;
+        }
+        int moved = s_cmp.moved;
+        cmp_reset();
+        return moved;
+    }
+
+    cmp_reset();
+    return PEX_ESTATE;
+}
+
+void pex_xip_compact_abort(void) {
+    if (s_cmp.state == CMP_IDLE) { return; }
+    if (!s_cmp.journal) {
+        cmp_reset();
+    }
+}
+
+int pex_xip_compact(void) {
+    int rc = pex_xip_compact_begin();
+    while (rc == PEX_EPENDING) {
+        rc = pex_xip_compact_step();
+    }
+    return rc;
 }
 
 /* ---- model A: the RW area at the top of the pool ------------------------------------ */
@@ -535,18 +747,17 @@ enum { PH_HDR = 0, PH_BODY = 1, PH_EARLY = 2, PH_FAIL = 3 };
 
 struct pex_install {
     uint32_t flags;
-    int phase, err, maybe_same, same_hit, decided, ready, area_set, old, erased;
+    int phase, err, maybe_same, same_hit, decided, ready, area_set, old;
     int have_meta, name_set, ro_done;
     uint32_t got, prefix_got, prefix_need, meta_off, meta_end;
     uint32_t mp, mrec, mtotal, mlen;
     uint16_t mtag;
     uint8_t mhdr[4];
     uint32_t dst, nsec, code_base, rw_base, aoff, area_saved, crc_acc, n_ro, ro_off;
-    uint32_t page_off, page_n, sig_have;
+    uint32_t sec_off, sec_n, sig_have;
     char name[24];
     uint8_t sigb[68];
     uint8_t digest[32];
-    uint8_t page[PAGE];
     uint8_t prefix[PEX_HEADER_SIZE + PEX_MAX_SECTIONS * 12];
     pex__hdr_t hdr;
     pex_sha256_t sha;
@@ -554,9 +765,15 @@ struct pex_install {
 _Static_assert(sizeof(struct pex_install) <= 2048, "install session stays a small host block");
 
 static int index_locked(void) {
-    if (!s_open || s_nest) { return 0; }
-    pex__err(PEX_EBUSY, "an install of %s is in progress", s_open->name[0] ? s_open->name : "a module");
-    return PEX_EBUSY;
+    if (s_open && !s_nest) {
+        pex__err(PEX_EBUSY, "an install of %s is in progress", s_open->name[0] ? s_open->name : "a module");
+        return PEX_EBUSY;
+    }
+    if (s_cmp.state != CMP_IDLE && !s_nest) {
+        pex__err(PEX_EBUSY, "a PEX flash compaction is in progress");
+        return PEX_EBUSY;
+    }
+    return 0;
 }
 
 /* build id and file_crc32, and the installed copy is signed if the new file is.
@@ -657,10 +874,10 @@ static void meta_feed(pex_install_t *s, const uint8_t *p, uint32_t n, uint32_t o
 
 static int ro_fetch(const pex_install_t *s, uint32_t off, uint8_t *dst, uint32_t n) {
     while (n) {
-        if (s->page_n && off >= s->page_off && off < s->page_off + s->page_n) {
-            uint32_t k = s->page_off + s->page_n - off;
+        if (s->sec_n && off >= s->sec_off && off < s->sec_off + s->sec_n) {
+            uint32_t k = s->sec_off + s->sec_n - off;
             if (k > n) { k = n; }
-            memcpy(dst, s->page + (off - s->page_off), k);
+            memcpy(dst, s_sec_buf + (off - s->sec_off), k);
             off += k;
             dst += k;
             n -= k;
@@ -708,7 +925,7 @@ static int ro_prepare(pex_install_t *s) {
     return PEX_OK;
 }
 
-static int relocate_page(pex_install_t *s, uint32_t valid) {
+static int relocate_sector(pex_install_t *s, uint32_t valid) {
     if (!s->ro_done) {
         int rc = ro_prepare(s);
         if (rc) { return rc; }
@@ -718,48 +935,35 @@ static int relocate_page(pex_install_t *s, uint32_t valid) {
         uint32_t v;
         if (ro_word(s, i, &v)) { return PEX_EIO; }
         uint32_t fo = s->hdr.image_off + (v & 0x7FFFFFFFu);
-        if (fo + 4 <= s->page_off || fo >= s->page_off + valid) { continue; }
-        if (fo < s->page_off || fo + 4 > s->page_off + valid) {
-            pex__err(PEX_EFORMAT, "a relocation straddles a page: re-link with pexlink");
+        if (fo + 4 <= s->sec_off || fo >= s->sec_off + valid) { continue; }
+        if (fo < s->sec_off || fo + 4 > s->sec_off + valid) {
+            pex__err(PEX_EFORMAT, "a relocation straddles a sector: re-link with pexlink");
             return PEX_EFORMAT;
         }
         uint32_t base = (v & PEX_RELOC_TO_RW) ? s->rw_base : s->code_base;
-        uint32_t x = rd32(s->page + (fo - s->page_off)) + base;
-        memcpy(s->page + (fo - s->page_off), &x, 4);
+        uint32_t x = rd32(s_sec_buf + (fo - s->sec_off)) + base;
+        memcpy(s_sec_buf + (fo - s->sec_off), &x, 4);
     }
     return PEX_OK;
 }
 
-static int emit_page(pex_install_t *s, uint32_t valid) {
+static int emit_sector(pex_install_t *s, uint32_t valid) {
     if (!valid) { return PEX_OK; }
-    if (valid < PAGE) { memset(s->page + valid, 0xFF, PAGE - valid); }
     uint32_t img_lo = s->hdr.image_off;
     uint32_t img_hi = img_lo + s->hdr.image_size;
-    int overlaps = s->page_off < img_hi && s->page_off + valid > img_lo;
+    int overlaps = s->sec_off < img_hi && s->sec_off + valid > img_lo;
     if (overlaps && !s->ready) { pex__err(PEX_ESTATE, "image page before the module name was known"); return PEX_ESTATE; }
     /* Same words as write_sector: RO entries point into text/ro, and that
-     * range is fully received before an image page is emitted. A header page
-     * in the same sector is stored raw; the list is not read early. */
+     * range is fully received before an image sector is emitted. */
     uint32_t code_lo = s->hdr.image_off;
     uint32_t code_hi = code_lo + s->hdr.text + s->hdr.ro;
-    int code_page = s->page_off < code_hi && s->page_off + valid > code_lo;
-    if (code_page && (s->code_base || s->rw_base)) {
-        int rc = relocate_page(s, valid);
+    int code_sec = s->sec_off < code_hi && s->sec_off + valid > code_lo;
+    if (code_sec && (s->code_base || s->rw_base)) {
+        int rc = relocate_sector(s, valid);
         if (rc) { return rc; }
     }
-    uint32_t sec = s->page_off / SEC;
-    if (s->erased != (int)sec) {
-        if (fl_erase((s->dst + sec) * SEC)) {
-            pex__err(PEX_EIO, "flash write failed (sector %lu)", (unsigned long)(s->dst + sec));
-            return PEX_EIO;
-        }
-        s->erased = (int)sec;
-    }
-    int blank = 1;
-    for (uint32_t i = 0; i < PAGE; i++) {
-        if (s->page[i] != 0xFF) { blank = 0; break; }
-    }
-    if (!blank && fl_prog((s->dst + sec) * SEC + (s->page_off % SEC), s->page, PAGE)) {
+    uint32_t sec = s->sec_off / SEC;
+    if (erase_and_prog_sec_buf(s->dst + sec, valid)) {
         pex__err(PEX_EIO, "flash write failed (sector %lu)", (unsigned long)(s->dst + sec));
         return PEX_EIO;
     }
@@ -768,22 +972,22 @@ static int emit_page(pex_install_t *s, uint32_t valid) {
 
 static int sess_store(pex_install_t *s, const uint8_t *p, uint32_t n) {
     while (n) {
-        if (s->page_n == 0) {
-            s->page_off = s->got;
-            memset(s->page, 0xFF, PAGE);
+        if (s->sec_n == 0) {
+            s->sec_off = s->got;
+            memset(s_sec_buf, 0xFF, SEC);
         }
-        uint32_t filled = s->got - s->page_off;
-        uint32_t space = PAGE - filled;
+        uint32_t filled = s->got - s->sec_off;
+        uint32_t space = SEC - filled;
         uint32_t take = n < space ? n : space;
-        memcpy(s->page + filled, p, take);
-        s->page_n = filled + take;
+        memcpy(s_sec_buf + filled, p, take);
+        s->sec_n = filled + take;
         s->got += take;
         p += take;
         n -= take;
-        if (s->page_n == PAGE) {
-            int rc = emit_page(s, PAGE);
+        if (s->sec_n == SEC || (s->decided && s->ready && s->got == s->hdr.file_size)) {
+            int rc = emit_sector(s, s->sec_n);
             if (rc) { return rc; }
-            s->page_n = 0;
+            s->sec_n = 0;
         }
     }
     return PEX_OK;
@@ -971,10 +1175,10 @@ static int hdr_absorb(pex_install_t *s, const uint8_t *p, uint32_t n, uint32_t *
     return header_ready(s);
 }
 
-static int finish_page(pex_install_t *s) {
-    if (!s->page_n) { return PEX_OK; }
-    int rc = emit_page(s, s->page_n);
-    s->page_n = 0;
+static int finish_sector(pex_install_t *s) {
+    if (!s->sec_n) { return PEX_OK; }
+    int rc = emit_sector(s, s->sec_n);
+    s->sec_n = 0;
     return rc;
 }
 
@@ -1007,23 +1211,28 @@ static int check_stream(pex_install_t *s) {
     return PEX_OK;
 }
 
-/* The flash copy, un-relocated, must hash to the stream. No second signature check. */
-static int flash_matches(pex_install_t *s, const ix_ent_t *ne) {
+/* Read back the flash copy (un-relocated) and verify its CRC-32, SHA-256,
+ * and raw SIG section bytes against what was already signature-verified.
+ * Eliminates any redundant second ECDSA verify (~60 ms). */
+static int verify_flash_copy(const ix_ent_t *ne, const char *name, uint32_t sig_off,
+                             int has_sig, uint32_t sig_sec_off, uint32_t sig_sec_size,
+                             uint32_t want_crc, const uint8_t want_digest[32],
+                             const uint8_t want_sigb[68]) {
     xf_t x;
     xf_of(&x, ne);
     if (xf_setup(&x) || x.file_size != ne->file_size) {
-        pex__err(PEX_EIO, "%s: the installed copy does not read back", s->name);
+        pex__err(PEX_EIO, "%s: the installed copy does not read back", name);
         return PEX_EIO;
     }
     uint32_t crc = 0;
     pex_sha256_t sh;
     pex_sha256_init(&sh);
     uint8_t buf[128];
-    for (uint32_t off = 0; off < s->hdr.sig_off;) {
-        uint32_t n = s->hdr.sig_off - off;
+    for (uint32_t off = 0; off < sig_off;) {
+        uint32_t n = sig_off - off;
         if (n > sizeof buf) { n = (uint32_t)sizeof buf; }
         if (xf_read(&x, off, buf, n) != (int)n) {
-            pex__err(PEX_EIO, "%s: the installed copy does not read back", s->name);
+            pex__err(PEX_EIO, "%s: the installed copy does not read back", name);
             return PEX_EIO;
         }
         pex_sha256_update(&sh, buf, n);
@@ -1035,17 +1244,80 @@ static int flash_matches(pex_install_t *s, const ix_ent_t *ne) {
     }
     uint8_t dig[32];
     pex_sha256_final(&sh, dig);
-    if (crc != s->crc_acc || memcmp(dig, s->digest, 32) != 0) {
-        pex__err(PEX_ECRC, "%s: the installed copy does not match what was written", s->name);
+    if (crc != want_crc || memcmp(dig, want_digest, 32) != 0) {
+        pex__err(PEX_ECRC, "%s: the installed copy does not match what was written", name);
         return PEX_ECRC;
     }
     /* SIG is outside the hash. Compare the bytes; do not verify a second time. */
-    if (s->hdr.sig >= 0) {
-        const pex__sec_t *sg = &s->hdr.sec[s->hdr.sig];
+    if (has_sig) {
         uint8_t b[68];
-        if (sg->size != sizeof b || ro_fetch(s, sg->off, b, sizeof b) || memcmp(b, s->sigb, sizeof b) != 0) {
-            pex__err(PEX_ECRC, "%s: the installed copy does not match what was written", s->name);
+        if (sig_sec_size != sizeof b || sig_sec_off + sizeof b > ne->file_size) {
+            pex__err(PEX_ECRC, "%s: the installed copy does not match what was written", name);
             return PEX_ECRC;
+        }
+        xf_raw(&x, sig_sec_off, b, sizeof b);
+        if (memcmp(b, want_sigb, sizeof b) != 0) {
+            pex__err(PEX_ECRC, "%s: the installed copy does not match what was written", name);
+            return PEX_ECRC;
+        }
+    }
+    return PEX_OK;
+}
+
+/* The flash copy, un-relocated, must hash to the stream. No second signature check. */
+static int flash_matches(pex_install_t *s, const ix_ent_t *ne) {
+    uint32_t sig_sec_off = 0, sig_sec_size = 0;
+    if (s->hdr.sig >= 0) {
+        sig_sec_off = s->hdr.sec[s->hdr.sig].off;
+        sig_sec_size = s->hdr.sec[s->hdr.sig].size;
+    }
+    return verify_flash_copy(ne, s->name, s->hdr.sig_off, s->hdr.sig >= 0,
+                             sig_sec_off, sig_sec_size, s->crc_acc, s->digest, s->sigb);
+}
+
+/* Single-pass CRC-32 + SHA-256 + signature/policy check over a reader, returning
+ * the digest and raw SIG bytes so flash readback can verify by hash without
+ * running ECDSA a second time. */
+static int check_reader_integrity(const pex_reader_t *rd, const pex__hdr_t *h,
+                                  uint32_t *crc_out, uint8_t digest_out[32], uint8_t sigb_out[68]) {
+    uint8_t buf[128];
+    uint32_t crc = 0;
+    pex_sha256_t sha;
+    pex_sha256_init(&sha);
+    for (uint32_t off = 0; off < h->sig_off;) {
+        uint32_t n = h->sig_off - off < sizeof buf ? h->sig_off - off : (uint32_t)sizeof buf;
+        if (pex__rread(rd, off, buf, n)) { pex__err(PEX_EIO, "read error"); return PEX_EIO; }
+        pex_sha256_update(&sha, buf, n);
+        for (uint32_t k = 0; k < 4; k++) {
+            if (off <= 72u + k && 72u + k < off + n) { buf[72u + k - off] = 0; }
+        }
+        crc = pex_crc32_update(crc, buf, n);
+        off += n;
+    }
+    pex_sha256_final(&sha, digest_out);
+    if (crc != h->crc) {
+        pex__err(PEX_ECRC, "CRC 0x%08lx, header says 0x%08lx: the file is corrupted", (unsigned long)crc,
+                 (unsigned long)h->crc);
+        return PEX_ECRC;
+    }
+    *crc_out = crc;
+    if (h->sig >= 0) {
+        const pex__sec_t *sg = &h->sec[h->sig];
+        if (sg->size != 68 || pex__rread(rd, sg->off, sigb_out, 68)) {
+            pex__err(PEX_ESIG, "malformed SIG section");
+            return PEX_ESIG;
+        }
+        if (!pex__cfg.verify) { pex__err(PEX_ESIG, "signed, but this host has no signature verifier"); return PEX_ESIG; }
+        int rc = pex__cfg.verify(rd16(sigb_out), rd16(sigb_out + 2), digest_out, sigb_out + 4, 64);
+        if (rc != 0) {
+            pex__err(PEX_ESIG, "signature does not verify (alg %u, key %u)", rd16(sigb_out), rd16(sigb_out + 2));
+            return PEX_ESIG;
+        }
+    } else {
+        if (h->flags & PEX_F_NEEDS_SIG) { pex__err(PEX_EUNSIGNED, "module requires a signature and has none"); return PEX_EUNSIGNED; }
+        if (!(pex__cfg.policy & PEX_POLICY_ALLOW_UNSIGNED)) {
+            pex__err(PEX_EUNSIGNED, "unsigned, and this host loads signed modules only");
+            return PEX_EUNSIGNED;
         }
     }
     return PEX_OK;
@@ -1060,7 +1332,6 @@ pex_install_t *pex_install_begin(uint32_t flags) {
     memset(s, 0, sizeof *s);
     s->flags = flags;
     s->old = -1;
-    s->erased = -1;
     s->same_hit = -1;
     s_open = s;
     return s;
@@ -1137,7 +1408,7 @@ int pex_install_end(pex_install_t *s) {
     } else if (!s->decided || !s->ready) {
         pex__err(PEX_EFORMAT, "the stream ended before META");
         rc = PEX_EFORMAT;
-    } else if ((rc = finish_page(s)) == PEX_OK && (rc = check_stream(s)) == PEX_OK) {
+    } else if ((rc = finish_sector(s)) == PEX_OK && (rc = check_stream(s)) == PEX_OK) {
         int a = !(s->hdr.flags & PEX_F_PIC) && !pex__target_ram_only(s->hdr.target);
         ix_ent_t ne;
         memset(&ne, 0, sizeof ne);
@@ -1199,7 +1470,12 @@ int pex_install(const pex_reader_t *rd, uint32_t flags) {
         return PEX_ENOMEM;
     }
     int rc = pex__parse_header(rd, h);
-    if (!rc) { rc = pex__integrity(rd, h, false); }
+    uint32_t src_crc = 0;
+    uint8_t src_digest[32];
+    uint8_t src_sigb[68];
+    memset(src_digest, 0, sizeof src_digest);
+    memset(src_sigb, 0, sizeof src_sigb);
+    if (!rc) { rc = check_reader_integrity(rd, h, &src_crc, src_digest, src_sigb); }
     char name[24];
     memset(name, 0, sizeof name);
     if (!rc) {
@@ -1317,21 +1593,10 @@ int pex_install(const pex_reader_t *rd, uint32_t flags) {
         ne.rw_base = rw_base;
         ne.aoff = aoff;
         ne.state = (h->sig >= 0 ? ES_SIGNED : 0) | ES_VERIFIED;
-        xf_t x;
-        xf_of(&x, &ne);
-        pex__hdr_t *h2 = h;           /* reuse: the source header is no longer needed */
-        uint8_t bid[16];
-        memcpy(bid, h->build_id, 16);
-        if (xf_setup(&x) || x.file_size != ne.file_size) {
-            pex__err(PEX_EIO, "%s: the installed copy does not read back", name);
-            rc = PEX_EIO;
-        } else {
-            pex_reader_t xr = { xf_read, &x, x.file_size };
-            rc = pex__parse_header(&xr, h2);
-            if (!rc) { rc = pex__integrity(&xr, h2, false); }
-            if (!rc && memcmp(h2->build_id, bid, 16) != 0) { rc = PEX_ECRC; }
-            if (rc) { pex__err(rc, "%s: verification of the installed copy failed (%s)", name, pex_strerror(rc)); }
-        }
+        uint32_t sig_sec_off = h->sig >= 0 ? h->sec[h->sig].off : 0;
+        uint32_t sig_sec_size = h->sig >= 0 ? h->sec[h->sig].size : 0;
+        rc = verify_flash_copy(&ne, name, h->sig_off, h->sig >= 0, sig_sec_off, sig_sec_size,
+                               src_crc, src_digest, src_sigb);
         if (!rc) {
             if (old >= 0) {
                 memmove(&s_ix->e[old], &s_ix->e[old + 1], (s_ix->h.n - old - 1) * sizeof(ix_ent_t));
@@ -1405,6 +1670,11 @@ pex_mod_t *pex_load_installed(const char *name, const pex_load_opts_t *opts, int
     if (!s_mounted) { pex__err(PEX_ENOTSUP, "this host has no PEX flash partition"); *err = PEX_ENOTSUP; return NULL; }
     int i = name ? find_name(name) : -1;
     if (i < 0) { pex__err(PEX_ENOENT, "%s is not installed", name ? name : "?"); *err = PEX_ENOENT; return NULL; }
+    if (s_cmp.state != CMP_IDLE && s_cmp.ent == i) {
+        pex__err(PEX_EBUSY, "%s is being moved by compaction", name);
+        *err = PEX_EBUSY;
+        return NULL;
+    }
     pex__xload_t xl = { 0 };
     bool ram = false;
     const char *why = "";
@@ -1642,6 +1912,7 @@ int pex__xip_mount_cfg(void) {
     /* pex_init has already reset the pool, so a session block is gone. */
     s_open = NULL;
     s_nest = 0;
+    cmp_reset();
     F = pex__cfg.flash;
     s_ix = NULL;
     pex__pool_set_suffix(0);
@@ -1657,6 +1928,7 @@ int pex_xip_mount(void) {
     }
     if (s_open) { pex__free(s_open); s_open = NULL; }
     s_nest = 0;
+    cmp_reset();
     if (s_ix) { pex__free(s_ix); s_ix = NULL; }
     pex__pool_set_suffix(0);
     s_area = NULL;

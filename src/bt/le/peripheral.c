@@ -47,13 +47,28 @@ static bool     periph_wg_up(void)      { return periph_test_wg_up(); }
 static int      periph_link_count(void) { return periph_test_link_count(); }
 #endif
 
+#if !defined(BTGW_PERIPH_HOST_TEST) && !defined(BTGW_TEST_BTSTACK_H)
+#define PERIPH_HAVE_PUB_ADDR_HCI 1
+#else
+#define PERIPH_HAVE_PUB_ADDR_HCI 0
+#endif
+
 #ifndef CONFIG_BT_MAX_LINKS
 #define CONFIG_BT_MAX_LINKS 4
+#endif
+
+#ifndef HCI_OPCODE_HCI_LE_SET_ADVERTISING_ENABLE
+#define HCI_OPCODE_HCI_LE_SET_ADVERTISING_ENABLE 0x200Au
+#endif
+#ifndef HCI_SUBEVENT_LE_ADVERTISING_SET_TERMINATED
+#define HCI_SUBEVENT_LE_ADVERTISING_SET_TERMINATED 0x12u
 #endif
 
 #define ADV_INT_LO       0x0020u  /* 20 ms */
 #define ADV_INT_HI       0x4000u  /* 10.24 s */
 #define ADV_ROTATE_MS    1500u
+#define ADV_RETRY_MIN_MS 250u
+#define ADV_RETRY_MAX_MS 1000u
 #define ADV_SVC_MAX      8
 
 /* MCUmgr SMP 128-bit UUID in LE wire order: 8d53dc1d-1db7-4cd3-868b-8a527460aa84 */
@@ -77,9 +92,12 @@ typedef struct {
 } adv_svc_t;
 
 static btstack_packet_callback_registration_t s_hci;
-static char s_name[30];
-static int  s_hci_up;
-static int  s_adv_on;
+static char     s_name[30];
+static int      s_hci_up;
+static int      s_adv_on;
+static bool     s_adv_want_on;
+static uint32_t s_adv_retry_at_ms;
+static uint16_t s_adv_retry_backoff_ms;
 
 /* Discovery policy (Layer 3): new boards default to 5 minutes after boot. */
 static bt_disc_mode_t s_disc_mode     = BT_DISC_RECENT_BOOT;
@@ -128,7 +146,11 @@ static uint8_t        s_cur_type;
 static uint16_t       s_cur_imin;
 static uint16_t       s_cur_imax;
 
-#ifndef BTGW_PERIPH_HOST_TEST
+static void           *s_bd_addr_owner;
+static bool            s_bd_addr_modified;
+static bool            s_rand_addr_active;
+
+#if PERIPH_HAVE_PUB_ADDR_HCI
 /* Pending public BD_ADDR update (0xFC01 Write BD_ADDR -> 0x1009 Read BD_ADDR). */
 #define HCI_OPCODE_WRITE_BD_ADDR_VENDOR 0xFC01u
 #define PUB_ADDR_TIMEOUT_MS             1500u
@@ -307,6 +329,20 @@ static void build_layer3_payloads(uint8_t adv[31], uint8_t *adv_len,
             memcpy(adv + al, u128s[pick], 16);
             al = (uint8_t)(al + 16);
 
+            /* Pack Shortened (or Complete if it fits) Local Name into remaining
+             * primary ADV bytes so passive scans see the name immediately, while
+             * ScanRsp still carries the full Complete Local Name. */
+            if (nlen > 0 && al + 3 <= 31) {
+                size_t avail = (size_t)(31 - al - 2);
+                bool trunc = nlen > avail;
+                size_t take = trunc ? avail : nlen;
+                adv[al++] = (uint8_t)(take + 1);
+                adv[al++] = trunc ? BLUETOOTH_DATA_TYPE_SHORTENED_LOCAL_NAME
+                                  : BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
+                memcpy(adv + al, nm, take);
+                al = (uint8_t)(al + take);
+            }
+
             if (nlen > 29) { nlen = 29; }
             if (nlen > 0) {
                 scan[sl++] = (uint8_t)(nlen + 1);
@@ -377,10 +413,13 @@ static void program_adv(uint8_t adv_type, uint16_t imin, uint16_t imax,
         return;
     }
 
-    if (s_adv_on) {
-        gap_advertisements_enable(0);
-    }
+    /* Do not call gap_advertisements_enable(0) synchronously before enable(1):
+     * calling gap_advertisements_set_params() queues LE_ADVERTISEMENT_TASKS_SET_PARAMS
+     * so BTstack's hci_run() executes Enable(0) -> Set_Params -> Set_Data -> Enable(1)
+     * as a clean sequenced HCI state machine. */
     static bd_addr_t none;
+    s_adv_want_on = true;
+    s_adv_retry_at_ms = 0;
     gap_advertisements_set_params(imin, imax, adv_type, 0, none, 0x07, 0);
     gap_advertisements_set_data(adv_len, s_cur_adv);
     gap_scan_response_set_data(scan_len, s_cur_scan);
@@ -389,6 +428,9 @@ static void program_adv(uint8_t adv_type, uint16_t imin, uint16_t imax,
 }
 
 static void disable_adv_now(void) {
+    s_adv_want_on = false;
+    s_adv_retry_at_ms = 0;
+    s_adv_retry_backoff_ms = 0;
     if (s_hci_up) {
         gap_advertisements_enable(0);
     }
@@ -411,7 +453,7 @@ static void reconcile_adv(bool force_restart) {
         notify_state_if_changed();
         return;
     }
-#ifndef BTGW_PERIPH_HOST_TEST
+#if PERIPH_HAVE_PUB_ADDR_HCI
     if (s_pub_addr_state != 0) {
         return;
     }
@@ -430,7 +472,11 @@ static void reconcile_adv(bool force_restart) {
         }
     }
 
-    bool slot_free = periph_link_count() < CONFIG_BT_MAX_LINKS;
+    int total_links = periph_link_count();
+    if (s_periph_links > total_links) {
+        total_links = s_periph_links;
+    }
+    bool slot_free = total_links < CONFIG_BT_MAX_LINKS;
     uint16_t def_u = ms_to_adv_units(s_default_adv_ms);
     uint16_t base_min = s_int_min_units ? s_int_min_units : def_u;
     uint16_t base_max = s_int_max_units ? s_int_max_units : def_u;
@@ -483,7 +529,7 @@ static void reconcile_adv(bool force_restart) {
     notify_state_if_changed();
 }
 
-#ifndef BTGW_PERIPH_HOST_TEST
+#if PERIPH_HAVE_PUB_ADDR_HCI
 static void pump_pub_addr(void) {
     if (!s_hci_up || s_pub_addr_state == 0) { return; }
     uint32_t now = periph_now_ms();
@@ -517,39 +563,73 @@ static void pump_pub_addr(void) {
 #endif
 
 static void hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
-    (void)channel; (void)size;
-    if (type != HCI_EVENT_PACKET) { return; }
+    (void)channel;
+    if (type != HCI_EVENT_PACKET || size < 3) { return; }
     uint8_t ev = hci_event_packet_get_type(packet);
-#ifndef BTGW_PERIPH_HOST_TEST
-    if (ev == HCI_EVENT_COMMAND_COMPLETE && s_pub_addr_state != 0) {
-        uint16_t op = hci_event_command_complete_get_command_opcode(packet);
-        if (s_pub_addr_state == 2 && op == HCI_OPCODE_WRITE_BD_ADDR_VENDOR) {
-            uint8_t st = hci_event_command_complete_get_return_parameters(packet)[0];
+    if (ev == HCI_EVENT_COMMAND_COMPLETE && size >= 6) {
+        uint16_t op = little_endian_read_16(packet, 3);
+        uint8_t st = packet[5];
+        if (op == HCI_OPCODE_HCI_LE_SET_ADVERTISING_ENABLE) {
             if (st != ERROR_CODE_SUCCESS) {
-                printf("bt: Write BD_ADDR (0xFC01) failed status=0x%02x\n", (unsigned)st);
-                s_pub_addr_state = 0;
-                reconcile_adv(true);
+                if (s_adv_want_on) {
+                    printf("bt: adv enable failed status=0x%02x; will retry\n", (unsigned)st);
+                    s_adv_on = 0;
+                    uint16_t delay = s_adv_retry_backoff_ms
+                                     ? (uint16_t)(s_adv_retry_backoff_ms * 2u)
+                                     : ADV_RETRY_MIN_MS;
+                    if (delay > ADV_RETRY_MAX_MS) { delay = ADV_RETRY_MAX_MS; }
+                    s_adv_retry_backoff_ms = delay;
+                    s_adv_retry_at_ms = periph_now_ms() + delay;
+                    if (s_adv_retry_at_ms == 0) { s_adv_retry_at_ms = 1u; }
+                    notify_state_if_changed();
+                }
             } else {
-                s_pub_addr_state = 3;
-                s_pub_addr_ts_ms = periph_now_ms();
-                pump_pub_addr();
+                s_adv_retry_at_ms = 0;
+                s_adv_retry_backoff_ms = 0;
+                if (s_adv_want_on && !s_adv_on) {
+                    s_adv_on = 1;
+                    notify_state_if_changed();
+                }
             }
             return;
         }
-        if (s_pub_addr_state == 4 && op == HCI_OPCODE_HCI_READ_BD_ADDR) {
-            bd_addr_t cur;
-            gap_local_bd_addr(cur);
-            printf("bt: public BD_ADDR active: %s\n", bd_addr_to_str(cur));
-            s_pub_addr_state = 0;
-            reconcile_adv(true);
-            return;
+#if PERIPH_HAVE_PUB_ADDR_HCI
+        if (s_pub_addr_state != 0) {
+            if (s_pub_addr_state == 2 && op == HCI_OPCODE_WRITE_BD_ADDR_VENDOR) {
+                if (st != ERROR_CODE_SUCCESS) {
+                    printf("bt: Write BD_ADDR (0xFC01) failed status=0x%02x\n", (unsigned)st);
+                    s_pub_addr_state = 0;
+                    reconcile_adv(true);
+                } else {
+                    s_pub_addr_state = 3;
+                    s_pub_addr_ts_ms = periph_now_ms();
+                    pump_pub_addr();
+                }
+                return;
+            }
+            if (s_pub_addr_state == 4 && op == HCI_OPCODE_HCI_READ_BD_ADDR) {
+                bd_addr_t cur;
+                gap_local_bd_addr(cur);
+                printf("bt: public BD_ADDR active: %s\n", bd_addr_to_str(cur));
+                s_pub_addr_state = 0;
+                reconcile_adv(true);
+                return;
+            }
         }
+#endif
     }
+#if PERIPH_HAVE_PUB_ADDR_HCI
     if (ev == HCI_EVENT_TRANSPORT_PACKET_SENT && (s_pub_addr_state == 1 || s_pub_addr_state == 3)) {
         pump_pub_addr();
         return;
     }
 #endif
+    if (ev == HCI_EVENT_LE_META &&
+        hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_ADVERTISING_SET_TERMINATED) {
+        s_adv_on = 0;
+        reconcile_adv(true);
+        return;
+    }
     if (ev == HCI_EVENT_META_GAP &&
         hci_event_gap_meta_get_subevent_code(packet) == GAP_SUBEVENT_LE_CONNECTION_COMPLETE &&
         gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS &&
@@ -561,7 +641,7 @@ static void hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_
     if (ev != BTSTACK_EVENT_STATE) { return; }
     if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
         s_hci_up = 1;
-#ifndef BTGW_PERIPH_HOST_TEST
+#if PERIPH_HAVE_PUB_ADDR_HCI
         if (!s_have_factory_bd_addr) {
             gap_local_bd_addr(s_factory_bd_addr);
             s_have_factory_bd_addr = true;
@@ -576,7 +656,10 @@ static void hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_
         bool was_up = (s_hci_up != 0);
         s_hci_up = 0;
         s_adv_on = 0;
-#ifndef BTGW_PERIPH_HOST_TEST
+        s_adv_want_on = false;
+        s_adv_retry_at_ms = 0;
+        s_adv_retry_backoff_ms = 0;
+#if PERIPH_HAVE_PUB_ADDR_HCI
         s_pub_addr_state = 0;
 #endif
         if (was_up) {
@@ -609,7 +692,13 @@ void bt_peripheral_init(const char *name) {
     s_custom_flags    = BT_ADV_F_CONNECTABLE | BT_ADV_F_AUTO_RESTART;
     s_beacon_active   = false;
     s_adv_on          = 0;
+    s_adv_want_on     = false;
+    s_adv_retry_at_ms = 0;
+    s_adv_retry_backoff_ms = 0;
     s_periph_links    = 0;
+    s_bd_addr_owner   = NULL;
+    s_bd_addr_modified = false;
+    s_rand_addr_active = false;
     s_disc_mode       = BT_DISC_RECENT_BOOT;
     s_boot_timeout_s  = BT_BOOT_TIMEOUT_DEF_S;
     arm_boot_timer(periph_now_ms());
@@ -628,13 +717,21 @@ void bt_peripheral_init(const char *name) {
 
 void bt_peripheral_tick(void) {
     if (!s_hci_up) { return; }
-#ifndef BTGW_PERIPH_HOST_TEST
+#if PERIPH_HAVE_PUB_ADDR_HCI
     if (s_pub_addr_state != 0) {
         pump_pub_addr();
         return;
     }
 #endif
     uint32_t now = periph_now_ms();
+    if (s_adv_retry_at_ms != 0) {
+        if ((int32_t)(now - s_adv_retry_at_ms) < 0) {
+            return;
+        }
+        s_adv_retry_at_ms = 0;
+        reconcile_adv(true);
+        return;
+    }
 
     /* Rotate Layer-3 ScanRsp when multiple 128-bit advertised UUIDs are active. */
     if (!s_beacon_active && !s_user_start && policy_allows_layer3(now)) {
@@ -728,13 +825,15 @@ void bt_adv_on_periph_connect(void) {
     }
     if (s_user_start && !(s_custom_flags & BT_ADV_F_AUTO_RESTART)) {
         /* One-shot connectable adv: do not auto-restart until disconnect or explicit start. */
-        if (s_hci_up) {
-            gap_advertisements_enable(0);
-        }
+        disable_adv_now();
         notify_state_if_changed();
         return;
     }
     reconcile_adv(true);
+}
+
+int bt_adv_periph_link_count(void) {
+    return s_periph_links;
 }
 
 void bt_adv_on_periph_disconnect(void) {
@@ -760,6 +859,9 @@ int bt_adv_data_owner(void *owner, const uint8_t *adv, uint16_t adv_len,
     s_custom_scan_len = (uint8_t)scan_len;
     s_have_custom     = 1;
     s_adv_owner       = owner;
+    if (owner && !s_bd_addr_owner && (s_bd_addr_modified || s_rand_addr_active)) {
+        s_bd_addr_owner = owner;
+    }
     if (s_user_start) { reconcile_adv(false); }
     return 0;
 }
@@ -780,6 +882,9 @@ int bt_adv_start_owner(void *owner, uint16_t interval_min, uint16_t interval_max
     s_custom_imin = interval_min;
     s_custom_imax = interval_max ? interval_max : interval_min;
     s_adv_owner   = owner;
+    if (owner && !s_bd_addr_owner && (s_bd_addr_modified || s_rand_addr_active)) {
+        s_bd_addr_owner = owner;
+    }
     s_user_hold   = 0;
     s_user_start  = 1;
     reconcile_adv(true);
@@ -871,6 +976,7 @@ int bt_adv_beacon(const uint8_t *data, uint16_t len, uint32_t duration_ms, uint1
 void bt_adv_unload(void *owner) {
     if (!owner) { return; }
     bool changed = false;
+    bool was_adv_owner = (s_adv_owner == owner);
     for (int i = 0; i < ADV_SVC_MAX; i++) {
         if (s_adv_svcs[i].used && s_adv_svcs[i].owner == owner) {
             memset(&s_adv_svcs[i], 0, sizeof s_adv_svcs[i]);
@@ -883,12 +989,29 @@ void bt_adv_unload(void *owner) {
         s_int_max_units = 0;
         changed = true;
     }
-    if (s_adv_owner == owner) {
+    if (was_adv_owner) {
         s_user_start   = 0;
         s_have_custom  = 0;
         s_adv_owner    = NULL;
         s_custom_flags = BT_ADV_F_CONNECTABLE | BT_ADV_F_AUTO_RESTART;
         changed = true;
+    }
+    if (s_bd_addr_owner == owner || (!s_bd_addr_owner && was_adv_owner)) {
+        if (s_bd_addr_modified) {
+            static const uint8_t zero_addr[6] = { 0 };
+            s_bd_addr_owner = NULL;
+            s_bd_addr_modified = false;
+            (void)bt_adv_set_public_addr_owner(NULL, zero_addr);
+            changed = true;
+        } else if (s_rand_addr_active) {
+            s_bd_addr_owner = NULL;
+            s_rand_addr_active = false;
+#if PERIPH_HAVE_PUB_ADDR_HCI
+            if (s_adv_on) { disable_adv_now(); }
+            gap_random_address_set_mode(GAP_RANDOM_ADDRESS_TYPE_OFF);
+#endif
+            changed = true;
+        }
     }
     if (changed) { reconcile_adv(false); }
 }
@@ -905,21 +1028,36 @@ void bt_adv_stop(void) {
     (void)bt_adv_stop_owner(NULL);
 }
 
-int bt_adv_set_addr(const uint8_t addr[6]) {
+int bt_adv_set_addr_owner(void *owner, const uint8_t addr[6]) {
     if (!addr) { return -1; }
-#ifndef BTGW_PERIPH_HOST_TEST
+#if PERIPH_HAVE_PUB_ADDR_HCI
     s_pub_addr_state = 0;
 #endif
     bool was_on = (s_adv_on != 0);
     if (was_on) { disable_adv_now(); }
     gap_random_address_set(addr);
+    s_rand_addr_active = true;
+    s_bd_addr_modified = false;
+    s_bd_addr_owner = owner;
     if (was_on) { reconcile_adv(true); }
     return 0;
 }
 
-int bt_adv_set_public_addr(const uint8_t addr[6]) {
+int bt_adv_set_public_addr_owner(void *owner, const uint8_t addr[6]) {
     if (!addr) { return -1; }
-#ifndef BTGW_PERIPH_HOST_TEST
+    bool all_zero = true;
+    for (int i = 0; i < 6; i++) {
+        if (addr[i] != 0) { all_zero = false; break; }
+    }
+    s_rand_addr_active = false;
+    if (all_zero) {
+        s_bd_addr_modified = false;
+        s_bd_addr_owner = NULL;
+    } else {
+        s_bd_addr_modified = true;
+        s_bd_addr_owner = owner;
+    }
+#if PERIPH_HAVE_PUB_ADDR_HCI
     memcpy(s_pub_addr, addr, 6);
     if (s_adv_on) { disable_adv_now(); }
     gap_random_address_set_mode(GAP_RANDOM_ADDRESS_TYPE_OFF);
@@ -928,4 +1066,12 @@ int bt_adv_set_public_addr(const uint8_t addr[6]) {
     pump_pub_addr();
 #endif
     return 0;
+}
+
+int bt_adv_set_addr(const uint8_t addr[6]) {
+    return bt_adv_set_addr_owner(s_adv_owner, addr);
+}
+
+int bt_adv_set_public_addr(const uint8_t addr[6]) {
+    return bt_adv_set_public_addr_owner(s_adv_owner, addr);
 }

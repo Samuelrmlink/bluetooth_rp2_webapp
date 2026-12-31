@@ -25,6 +25,31 @@
 #include "bt/registry.h"
 #include "autoconf.h"
 
+#ifdef BTGW_PERIPH_HOST_TEST
+/* Declarations for BTstack symbols not yet present in test/host/bt_stub/btstack.h. */
+void att_db_util_set_next_handle(uint16_t handle);
+void att_set_db(uint8_t const *db);
+#endif
+
+#ifndef ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH
+#define ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH 0x2B2Au
+#endif
+#ifndef GATT_CLIENT_SUPPORTED_FEATURES
+#define GATT_CLIENT_SUPPORTED_FEATURES 0x2B29u
+#endif
+#ifndef ATT_ERROR_DATABASE_OUT_OF_SYNC
+#define ATT_ERROR_DATABASE_OUT_OF_SYNC 0x12u
+#endif
+#ifndef ATT_ERROR_VALUE_NOT_ALLOWED
+#define ATT_ERROR_VALUE_NOT_ALLOWED 0x13u
+#endif
+#ifndef HCI_CON_HANDLE_INVALID
+#define HCI_CON_HANDLE_INVALID 0xFFFFu
+#endif
+#ifndef ATT_PROPERTY_UUID128
+#define ATT_PROPERTY_UUID128 0x200u
+#endif
+
 #if CONFIG_BT_PERIPHERAL && CONFIG_BT_PERIPHERAL_SMP && (CONFIG_OTA || CONFIG_OTA_RP2040)
 #include "ota/smp.h"
 #define GATTS_HAS_SMP 1
@@ -45,6 +70,7 @@ void gatt_server_set_hooks(gatts_read_trampoline_t read_tramp, gatts_event_fn_t 
 
 const char *gatt_server_get_name(void) { return s_device_name; }
 
+#if CONFIG_BT_PERIPHERAL
 /* "180f" or canonical dashed 128-bit UUID -> u16 (if 16-bit) or u128 (big-endian for BTstack att_db_util). */
 static bool parse_uuid(const char *s, uint16_t *u16, uint8_t *u128) {
     if (!s) { return false; }
@@ -68,6 +94,7 @@ static bool parse_uuid(const char *s, uint16_t *u16, uint8_t *u128) {
     }
     return false;
 }
+#endif
 
 #if !CONFIG_BT_PERIPHERAL
 
@@ -83,9 +110,12 @@ static int att_write_cb(hci_con_handle_t c, uint16_t handle, uint16_t mode,
     return 0;
 }
 
+static bool s_min_att_inited;
+
 static void build_minimal_db(void) {
     static uint8_t appearance[2] = { 0x00, 0x00 };
     att_db_util_init();
+    att_db_util_set_next_handle(GATTS_HANDLE_GAP_BASE);
     att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ACCESS);
     att_db_util_add_characteristic_uuid16(
         ORG_BLUETOOTH_CHARACTERISTIC_GAP_DEVICE_NAME,
@@ -95,7 +125,12 @@ static void build_minimal_db(void) {
         ORG_BLUETOOTH_CHARACTERISTIC_GAP_APPEARANCE,
         ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
         appearance, sizeof appearance);
-    att_server_init(att_db_util_get_address(), att_read_cb, att_write_cb);
+    if (!s_min_att_inited) {
+        att_server_init(att_db_util_get_address(), att_read_cb, att_write_cb);
+        s_min_att_inited = true;
+    } else {
+        att_set_db(att_db_util_get_address());
+    }
 }
 
 void gatt_server_init(const char *name) {
@@ -268,10 +303,6 @@ static gatts_svc_t   s_svcs[GATTS_MAX_SVCS];
 static gatts_chr_t   s_chrs[GATTS_MAX_CHARS];
 static gatts_stage_t s_stage;
 
-#ifndef ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH
-#define ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH 0x2B2Au
-#endif
-
 #ifndef BTGW_PERIPH_HOST_TEST
 static uint32_t gatts_now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 #else
@@ -279,16 +310,112 @@ extern uint32_t periph_test_now_ms(void);
 static uint32_t gatts_now_ms(void) { return periph_test_now_ms(); }
 #endif
 
+/* Double-buffered ATT DB: rebuilds build into att_db_util, copy + patch 0x2B2A
+ * into s_att_db[next], and atomically flip s_att_active + att_set_db(). */
+static uint8_t  s_att_db[2][MAX_ATT_DB_SIZE];
+static uint8_t  s_att_active;
+static uint16_t s_att_db_len;
+static bool     s_att_server_inited;
+
 static uint16_t s_svc_changed_handle;
 static uint16_t s_db_hash_handle;
+static uint16_t s_csf_handle;
 static uint8_t  s_db_hash[16];
-static uint16_t s_gatt_end_handle;
-static uint16_t s_sys_end_handle;
 static uint16_t s_svc_changed_con[GATTS_MAX_LINKS];
 static uint8_t  s_svc_changed_sub[GATTS_MAX_LINKS];
 static bool     s_svc_changed_pending[GATTS_MAX_LINKS];
 static uint16_t s_svc_changed_start[GATTS_MAX_LINKS];
 static btstack_context_callback_registration_t s_svc_changed_cb[GATTS_MAX_LINKS];
+
+/* Per-connection Robust Caching (0x2B29) & in-flight indication state.
+ * Tracked with explicit used flags because con_handle == 0x0000 is valid (ESP32-C6). */
+static bool     s_link_used[GATTS_MAX_LINKS];
+static uint16_t s_link_con[GATTS_MAX_LINKS];
+static bool     s_rob_cache[GATTS_MAX_LINKS];
+static bool     s_change_aware[GATTS_MAX_LINKS];
+static uint16_t s_change_min_handle[GATTS_MAX_LINKS];
+static bool     s_ind_inflight[GATTS_MAX_LINKS];
+
+static int link_slot_find(hci_con_handle_t con) {
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_link_used[i] && s_link_con[i] == con) { return i; }
+    }
+    return -1;
+}
+
+static int link_slot_alloc(hci_con_handle_t con) {
+    int slot = link_slot_find(con);
+    if (slot >= 0) { return slot; }
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (!s_link_used[i]) {
+            s_link_used[i]         = true;
+            s_link_con[i]          = con;
+            s_rob_cache[i]         = false;
+            s_change_aware[i]      = true;
+            s_change_min_handle[i] = 0;
+            s_ind_inflight[i]      = false;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void link_slot_clear(hci_con_handle_t con) {
+    int slot = link_slot_find(con);
+    if (slot >= 0) {
+        s_link_used[slot]         = false;
+        s_link_con[slot]          = 0;
+        s_rob_cache[slot]         = false;
+        s_change_aware[slot]      = false;
+        s_change_min_handle[slot] = 0;
+        s_ind_inflight[slot]      = false;
+    }
+}
+
+static bool rob_cache_enabled(hci_con_handle_t con) {
+    int slot = link_slot_find(con);
+    return (slot >= 0) ? s_rob_cache[slot] : false;
+}
+
+static void rob_cache_mark_aware(hci_con_handle_t con) {
+    int slot = link_slot_find(con);
+    if (slot >= 0) {
+        s_change_aware[slot]      = true;
+        s_change_min_handle[slot] = 0;
+    }
+}
+
+static void rob_cache_mark_all_unaware(uint16_t min_handle) {
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_link_used[i] && s_rob_cache[i]) {
+            s_change_aware[i] = false;
+            if (s_change_min_handle[i] == 0u || min_handle < s_change_min_handle[i]) {
+                s_change_min_handle[i] = min_handle;
+            }
+        }
+    }
+}
+
+/* Returns true once if a robust-caching client is change-unaware for this handle,
+ * transitioning it to change-aware per Core Spec Vol 3 Part G Section 2.5.2.1. */
+static bool rob_cache_check_out_of_sync(hci_con_handle_t con, uint16_t handle) {
+    int slot = link_slot_find(con);
+    if (slot < 0 || !s_rob_cache[slot] || s_change_aware[slot]) { return false; }
+    if (handle < s_change_min_handle[slot]) { return false; }
+    s_change_aware[slot]      = true;
+    s_change_min_handle[slot] = 0;
+    return true;
+}
+
+static bool ind_is_inflight(hci_con_handle_t con) {
+    int slot = link_slot_find(con);
+    return (slot >= 0) ? s_ind_inflight[slot] : false;
+}
+
+static void ind_set_inflight(hci_con_handle_t con, bool inflight) {
+    int slot = inflight ? link_slot_alloc(con) : link_slot_find(con);
+    if (slot >= 0) { s_ind_inflight[slot] = inflight; }
+}
 
 static void svc_changed_can_send_now(void *ctx);
 
@@ -715,8 +842,17 @@ static void smp_ble_done(void *ctx, const uint8_t *rsp, size_t n) {
 
 static uint16_t att_read_cb(hci_con_handle_t con, uint16_t handle, uint16_t off,
                             uint8_t *buf, uint16_t sz) {
+    /* GATT Database Hash (0x2B2A): always readable; reading makes peer change-aware. */
     if (s_db_hash_handle && handle == s_db_hash_handle) {
+        if (con != (hci_con_handle_t)HCI_CON_HANDLE_INVALID) {
+            rob_cache_mark_aware(con);
+        }
         return att_read_callback_handle_blob(s_db_hash, sizeof s_db_hash, off, buf, sz);
+    }
+    /* Client Supported Features (0x2B29): always readable (1 byte, bit 0 = Robust Caching). */
+    if (s_csf_handle && handle == s_csf_handle) {
+        uint8_t feat = rob_cache_enabled(con) ? 0x01u : 0x00u;
+        return att_read_callback_handle_blob(&feat, 1u, off, buf, sz);
     }
     if (s_svc_changed_handle && handle == (uint16_t)(s_svc_changed_handle + 1u)) {
         uint8_t m = cccd_get(s_svc_changed_con, s_svc_changed_sub, con);
@@ -729,6 +865,9 @@ static uint16_t att_read_cb(hci_con_handle_t con, uint16_t handle, uint16_t off,
         return n;
     }
     if (s_smp_val_handle && handle == (uint16_t)(s_smp_val_handle + 1u)) {
+        if (!buf && rob_cache_check_out_of_sync(con, handle)) {
+            return (uint16_t)(ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_DATABASE_OUT_OF_SYNC);
+        }
         uint8_t m = cccd_get(s_smp_con, s_smp_sub, con);
         uint8_t raw[2] = { m, 0 };
         if (!buf) { return 2; }
@@ -739,6 +878,9 @@ static uint16_t att_read_cb(hci_con_handle_t con, uint16_t handle, uint16_t off,
         return n;
     }
     if (s_ws_tx_handle && handle == (uint16_t)(s_ws_tx_handle + 1u)) {
+        if (!buf && rob_cache_check_out_of_sync(con, handle)) {
+            return (uint16_t)(ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_DATABASE_OUT_OF_SYNC);
+        }
         uint8_t m = cccd_get(s_ws_con, s_ws_sub, con);
         uint8_t raw[2] = { m, 0 };
         if (!buf) { return 2; }
@@ -753,6 +895,9 @@ static uint16_t att_read_cb(hci_con_handle_t con, uint16_t handle, uint16_t off,
         gatts_chr_t *c = &s_chrs[i];
         if (!c->used) { continue; }
         if (c->cccd_handle && handle == c->cccd_handle) {
+            if (!buf && rob_cache_check_out_of_sync(con, handle)) {
+                return (uint16_t)(ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_DATABASE_OUT_OF_SYNC);
+            }
             uint8_t m = cccd_get(c->cccd_con, c->cccd_mode, con);
             uint8_t raw[2] = { m, 0 };
             if (!buf) { return 2; }
@@ -764,6 +909,9 @@ static uint16_t att_read_cb(hci_con_handle_t con, uint16_t handle, uint16_t off,
         }
         if (c->val_handle && handle == c->val_handle) {
             if (!buf) {
+                if (rob_cache_check_out_of_sync(con, handle)) {
+                    return (uint16_t)(ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_DATABASE_OUT_OF_SYNC);
+                }
                 uint8_t berr = gatts_bond_check(con, c->props, false);
                 if (berr != ATT_ERROR_SUCCESS) {
                     return (uint16_t)(ATT_READ_ERROR_CODE_OFFSET + berr);
@@ -815,6 +963,25 @@ static uint16_t att_read_cb(hci_con_handle_t con, uint16_t handle, uint16_t off,
 static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
                         uint16_t off, uint8_t *buf, uint16_t sz) {
     (void)mode;
+    /* Client Supported Features (0x2B29): 1 byte, bit 0 = Robust Caching (0->1 only). */
+    if (s_csf_handle && handle == s_csf_handle) {
+        if (off != 0) { return ATT_ERROR_INVALID_OFFSET; }
+        if (sz == 0) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }
+        bool was_rob = rob_cache_enabled(con);
+        bool want_rob = (buf[0] & 0x01u) != 0u;
+        if (was_rob && !want_rob) {
+            return ATT_ERROR_VALUE_NOT_ALLOWED;
+        }
+        if (want_rob && !was_rob) {
+            int slot = link_slot_alloc(con);
+            if (slot >= 0) {
+                s_rob_cache[slot]         = true;
+                s_change_aware[slot]      = true;
+                s_change_min_handle[slot] = 0;
+            }
+        }
+        return 0;
+    }
     if (s_svc_changed_handle && handle == (uint16_t)(s_svc_changed_handle + 1u)) {
         if (off != 0 || sz < 2) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }
         uint8_t sc_mode = (uint8_t)(buf[0] & 0x02u);
@@ -826,11 +993,13 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
         return 0;
     }
     if (s_smp_val_handle && handle == (uint16_t)(s_smp_val_handle + 1u)) {
+        if (rob_cache_check_out_of_sync(con, handle)) { return ATT_ERROR_DATABASE_OUT_OF_SYNC; }
         if (off != 0 || sz < 2) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }
         cccd_set(s_smp_con, s_smp_sub, con, (uint8_t)(buf[0] & 0x03u));
         return 0;
     }
     if (s_ws_tx_handle && handle == (uint16_t)(s_ws_tx_handle + 1u)) {
+        if (rob_cache_check_out_of_sync(con, handle)) { return ATT_ERROR_DATABASE_OUT_OF_SYNC; }
         if (off != 0 || sz < 2) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }
         uint8_t prev = cccd_get(s_ws_con, s_ws_sub, con);
         uint8_t next = (uint8_t)(buf[0] & 0x03u);
@@ -950,6 +1119,7 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
         gatts_chr_t *c = &s_chrs[i];
         if (!c->used) { continue; }
         if (c->cccd_handle && handle == c->cccd_handle) {
+            if (rob_cache_check_out_of_sync(con, handle)) { return ATT_ERROR_DATABASE_OUT_OF_SYNC; }
             if (off != 0 || sz < 2) { return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH; }
             uint8_t sub = (uint8_t)(buf[0] & 0x03u);
             cccd_set(c->cccd_con, c->cccd_mode, con, sub);
@@ -957,6 +1127,7 @@ static int att_write_cb(hci_con_handle_t con, uint16_t handle, uint16_t mode,
             return 0;
         }
         if (c->val_handle && handle == c->val_handle) {
+            if (rob_cache_check_out_of_sync(con, handle)) { return ATT_ERROR_DATABASE_OUT_OF_SYNC; }
             uint8_t berr = gatts_bond_check(con, c->props, true);
             if (berr != ATT_ERROR_SUCCESS) { return berr; }
             if (off != 0) { return ATT_ERROR_INVALID_OFFSET; }
@@ -977,6 +1148,25 @@ static void att_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
     uint8_t st = att_event_handle_value_indication_complete_get_status(packet);
     hci_con_handle_t con = att_event_handle_value_indication_complete_get_conn_handle(packet);
     uint16_t h = att_event_handle_value_indication_complete_get_attribute_handle(packet);
+
+    /* Clear per-connection in-flight indication gate before any retry or event. */
+    ind_set_inflight(con, false);
+
+    if (s_svc_changed_handle && h == s_svc_changed_handle && st == 0) {
+        rob_cache_mark_aware(con);
+    }
+
+    /* If a Service Changed indication was deferred while another indication was
+     * in flight on this connection, schedule it now that the bearer is idle. */
+    for (int i = 0; i < GATTS_MAX_LINKS; i++) {
+        if (s_svc_changed_sub[i] && s_svc_changed_con[i] == con && s_svc_changed_pending[i]) {
+            s_svc_changed_cb[i].callback = svc_changed_can_send_now;
+            s_svc_changed_cb[i].context  = (void *)(uintptr_t)i;
+            att_server_request_to_send_indication(&s_svc_changed_cb[i], con);
+            break;
+        }
+    }
+
     uint8_t zero[6];
     const uint8_t *addr = addr_for_con(con, zero);
     for (int i = 0; i < GATTS_MAX_CHARS; i++) {
@@ -996,17 +1186,24 @@ static void svc_changed_can_send_now(void *ctx) {
         s_svc_changed_start[idx] = 0;
         return;
     }
-    uint16_t start_h = s_svc_changed_start[idx] ? s_svc_changed_start[idx] : 0x0001u;
+    hci_con_handle_t con = s_svc_changed_con[idx];
+    /* Never call att_server_indicate() while ANY indication is already in flight
+     * on this connection (prevents BTstack att_server.c:1526 L2CAP buffer leak). */
+    if (ind_is_inflight(con)) {
+        att_server_request_to_send_indication(&s_svc_changed_cb[idx], con);
+        return;
+    }
+    uint16_t start_h = s_svc_changed_start[idx] ? s_svc_changed_start[idx] : GATTS_HANDLE_PEX_BASE;
     uint8_t range[4] = {
         (uint8_t)(start_h & 0xFFu), (uint8_t)(start_h >> 8), 0xFFu, 0xFFu
     };
-    uint8_t st = att_server_indicate(s_svc_changed_con[idx], s_svc_changed_handle,
-                                     range, sizeof range);
+    uint8_t st = att_server_indicate(con, s_svc_changed_handle, range, sizeof range);
     if (st == 0) {
+        ind_set_inflight(con, true);
         s_svc_changed_pending[idx] = false;
         s_svc_changed_start[idx] = 0;
     } else if (st == ATT_HANDLE_VALUE_INDICATION_IN_PROGRESS || st == BTSTACK_ACL_BUFFERS_FULL) {
-        att_server_request_to_send_indication(&s_svc_changed_cb[idx], s_svc_changed_con[idx]);
+        att_server_request_to_send_indication(&s_svc_changed_cb[idx], con);
     } else {
         s_svc_changed_pending[idx] = false;
         s_svc_changed_start[idx] = 0;
@@ -1017,17 +1214,18 @@ static void send_service_changed(uint16_t start_handle) {
     if (!s_svc_changed_handle || !start_handle) { return; }
     for (int i = 0; i < GATTS_MAX_LINKS; i++) {
         if (!s_svc_changed_sub[i]) { continue; }
+        hci_con_handle_t con = s_svc_changed_con[i];
         if (!s_svc_changed_pending[i] || start_handle < s_svc_changed_start[i]) {
             s_svc_changed_start[i] = start_handle;
         }
 #ifdef BTGW_PERIPH_HOST_TEST
-        uint16_t sh = s_svc_changed_start[i];
-        if (att_server_can_send_packet_now(s_svc_changed_con[i])) {
+        if (!ind_is_inflight(con) && att_server_can_send_packet_now(con)) {
+            uint16_t sh = s_svc_changed_start[i];
             uint8_t range[4] = {
                 (uint8_t)(sh & 0xFFu), (uint8_t)(sh >> 8), 0xFFu, 0xFFu
             };
-            if (att_server_indicate(s_svc_changed_con[i], s_svc_changed_handle,
-                                    range, sizeof range) == 0) {
+            if (att_server_indicate(con, s_svc_changed_handle, range, sizeof range) == 0) {
+                ind_set_inflight(con, true);
                 s_svc_changed_pending[i] = false;
                 s_svc_changed_start[i] = 0;
                 continue;
@@ -1037,192 +1235,475 @@ static void send_service_changed(uint16_t start_handle) {
         s_svc_changed_pending[i] = true;
         s_svc_changed_cb[i].callback = svc_changed_can_send_now;
         s_svc_changed_cb[i].context  = (void *)(uintptr_t)i;
-        att_server_request_to_send_indication(&s_svc_changed_cb[i], s_svc_changed_con[i]);
+        att_server_request_to_send_indication(&s_svc_changed_cb[i], con);
     }
 }
 
 enum {
     REBUILD_NO_NOTIFY   = 0,
-    REBUILD_NOTIFY_PEX  = 1, /* Only handles after system GAP/GATT/SMP/NUS changed */
-    REBUILD_NOTIFY_SYS  = 2, /* System SMP/NUS toggled: handles after GAP/GATT changed */
+    REBUILD_NOTIFY_PEX  = 1, /* Only handles >= 0x0040 changed (GAP/GATT/SMP/NUS invariant) */
+    REBUILD_NOTIFY_SYS  = 2, /* System SMP/NUS toggled: handles >= 0x0020 changed */
 };
 
-static void db_hash_mix(uint64_t *h0, uint64_t *h1, const uint8_t *data, size_t len) {
-    uint64_t a = *h0;
-    uint64_t b = *h1;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t v = data[i];
-        a ^= v;
-        a *= 1099511628211ULL;
-        b ^= (uint64_t)(v ^ (uint8_t)(i & 0xFFu));
-        b *= 14695981039346656037ULL;
-        b = (b << 13) | (b >> 51);
+/* Self-contained SHA-256 (FIPS 180-4) for synchronous 16-byte GATT Database Hash
+ * computation without external link dependencies in host tests. */
+typedef struct {
+    uint32_t h[8];
+    uint8_t  buf[64];
+    uint32_t buf_len;
+    uint64_t total_bits;
+} gatts_sha256_t;
+
+static const uint32_t s_sha256_k[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+
+static inline uint32_t sha_rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void gatts_sha256_block(gatts_sha256_t *c, const uint8_t b[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
+               ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
     }
-    *h0 = a;
-    *h1 = b;
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = c->h[0], b0 = c->h[1], cc = c->h[2], d = c->h[3];
+    uint32_t e = c->h[4], f = c->h[5], g = c->h[6], hh = c->h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + S1 + ch + s_sha256_k[i] + w[i];
+        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t maj = (a & b0) ^ (a & cc) ^ (b0 & cc);
+        uint32_t t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = cc; cc = b0; b0 = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b0; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f;  c->h[6] += g;  c->h[7] += hh;
 }
 
-static void compute_db_hash(void) {
-    uint64_t h0 = 0xcbf29ce484222325ULL;
-    uint64_t h1 = 0x84222325cbf29ce4ULL;
-    const uint8_t *db = att_db_util_get_address();
-    uint16_t db_sz = att_db_util_get_size();
-    if (db_sz > MAX_ATT_DB_SIZE) { db_sz = MAX_ATT_DB_SIZE; }
-    uint8_t meta[4] = {
-        (uint8_t)(db_sz & 0xFFu), (uint8_t)(db_sz >> 8),
-        (uint8_t)(s_smp_enabled ? 1u : 0u), (uint8_t)(s_ws_enabled ? 1u : 0u)
-    };
-    db_hash_mix(&h0, &h1, meta, sizeof meta);
-    if (db && db_sz) {
-        db_hash_mix(&h0, &h1, db, db_sz);
-    }
-    for (int si = 0; si < GATTS_MAX_SVCS; si++) {
-        if (!s_svcs[si].used) { continue; }
-        uint8_t sinfo[18];
-        sinfo[0] = (uint8_t)(s_svcs[si].uuid16 & 0xFFu);
-        sinfo[1] = (uint8_t)(s_svcs[si].uuid16 >> 8);
-        memcpy(sinfo + 2, s_svcs[si].uuid128, 16);
-        db_hash_mix(&h0, &h1, sinfo, sizeof sinfo);
-    }
-    for (int ci = 0; ci < GATTS_MAX_CHARS; ci++) {
-        if (!s_chrs[ci].used) { continue; }
-        uint8_t cinfo[22];
-        cinfo[0] = (uint8_t)(s_chrs[ci].uuid16 & 0xFFu);
-        cinfo[1] = (uint8_t)(s_chrs[ci].uuid16 >> 8);
-        memcpy(cinfo + 2, s_chrs[ci].uuid128, 16);
-        cinfo[18] = (uint8_t)(s_chrs[ci].props & 0xFFu);
-        cinfo[19] = (uint8_t)(s_chrs[ci].props >> 8);
-        cinfo[20] = (uint8_t)(s_chrs[ci].val_handle & 0xFFu);
-        cinfo[21] = (uint8_t)(s_chrs[ci].val_handle >> 8);
-        db_hash_mix(&h0, &h1, cinfo, sizeof cinfo);
-    }
-    for (int i = 0; i < 8; i++) {
-        s_db_hash[i]     = (uint8_t)((h0 >> (i * 8)) & 0xFFu);
-        s_db_hash[8 + i] = (uint8_t)((h1 >> (i * 8)) & 0xFFu);
+static void gatts_sha256_init(gatts_sha256_t *c) {
+    c->h[0] = 0x6a09e667u; c->h[1] = 0xbb67ae85u; c->h[2] = 0x3c6ef372u; c->h[3] = 0xa54ff53au;
+    c->h[4] = 0x510e527fu; c->h[5] = 0x9b05688cu; c->h[6] = 0x1f83d9abu; c->h[7] = 0x5be0cd19u;
+    c->buf_len = 0;
+    c->total_bits = 0;
+}
+
+static void gatts_sha256_update(gatts_sha256_t *c, const uint8_t *data, size_t len) {
+    c->total_bits += (uint64_t)len * 8u;
+    while (len > 0) {
+        size_t take = 64u - c->buf_len;
+        if (take > len) { take = len; }
+        memcpy(c->buf + c->buf_len, data, take);
+        c->buf_len += (uint32_t)take;
+        data += take;
+        len -= take;
+        if (c->buf_len == 64u) {
+            gatts_sha256_block(c, c->buf);
+            c->buf_len = 0;
+        }
     }
 }
 
-static bool rebuild_att_db(uint8_t notify_scope, const char **err) {
+static void gatts_sha256_final16(gatts_sha256_t *c, uint8_t out[16]) {
+    uint64_t bits = c->total_bits;
+    uint8_t pad = 0x80u;
+    gatts_sha256_update(c, &pad, 1u);
+    uint8_t zero = 0u;
+    while (c->buf_len != 56u) { gatts_sha256_update(c, &zero, 1u); }
+    uint8_t lenbe[8];
+    for (int i = 0; i < 8; i++) { lenbe[7 - i] = (uint8_t)((bits >> (i * 8)) & 0xFFu); }
+    gatts_sha256_update(c, lenbe, 8u);
+    for (int i = 0; i < 4; i++) {
+        out[i * 4 + 0] = (uint8_t)(c->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(c->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(c->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(c->h[i] & 0xFFu);
+    }
+}
+
+/* Compute 16-byte GATT Database Hash over Core Spec hashable attributes in db. */
+static void compute_db_hash_from_buf(const uint8_t *db, uint16_t db_sz, uint8_t out[16]) {
+    gatts_sha256_t sha;
+    gatts_sha256_init(&sha);
+    if (db && db_sz >= 3u) {
+        uint16_t pos = 1u;
+        while (pos + 8u <= db_sz) {
+            uint16_t rec_sz = little_endian_read_16(db, (int)pos);
+            if (rec_sz == 0u || rec_sz < 8u || (uint32_t)pos + rec_sz > db_sz) { break; }
+            uint16_t flags = little_endian_read_16(db, (int)(pos + 2u));
+            if ((flags & (uint16_t)ATT_PROPERTY_UUID128) == 0u) {
+                uint16_t uuid16 = little_endian_read_16(db, (int)(pos + 6u));
+                if (uuid16 == 0x2800u || uuid16 == 0x2801u || uuid16 == 0x2802u ||
+                    uuid16 == 0x2803u || uuid16 == 0x2900u) {
+                    /* Primary/Secondary/Include Service, Characteristic Decl, Ext Props:
+                     * hash handle + uuid16 + value (Core Spec Vol 3 Part G 7.3.1). */
+                    gatts_sha256_update(&sha, db + pos + 4u, (size_t)(rec_sz - 4u));
+                } else if (uuid16 == 0x2901u || uuid16 == 0x2902u || uuid16 == 0x2903u ||
+                           uuid16 == 0x2904u || uuid16 == 0x2905u) {
+                    /* Descriptors (CCCD, User Desc, etc.): hash handle + uuid16 only. */
+                    gatts_sha256_update(&sha, db + pos + 4u, 4u);
+                }
+            }
+            pos = (uint16_t)(pos + rec_sz);
+        }
+    }
+    gatts_sha256_final16(&sha, out);
+}
+
+/* Patch the 16-byte static 0x2B2A Database Hash value directly inside db. */
+static bool patch_db_hash_in_buf(uint8_t *db, uint16_t db_sz,
+                                 uint16_t db_hash_handle, const uint8_t hash[16]) {
+    if (!db || db_sz < 3u || !db_hash_handle) { return false; }
+    uint16_t pos = 1u;
+    while (pos + 8u <= db_sz) {
+        uint16_t rec_sz = little_endian_read_16(db, (int)pos);
+        if (rec_sz == 0u || rec_sz < 8u || (uint32_t)pos + rec_sz > db_sz) { break; }
+        uint16_t flags  = little_endian_read_16(db, (int)(pos + 2u));
+        uint16_t handle = little_endian_read_16(db, (int)(pos + 4u));
+        if (handle == db_hash_handle &&
+            (flags & (uint16_t)ATT_PROPERTY_UUID128) == 0u &&
+            rec_sz == (uint16_t)(8u + 16u)) {
+            memcpy(db + pos + 8u, hash, 16u);
+            return true;
+        }
+        pos = (uint16_t)(pos + rec_sz);
+    }
+    return false;
+}
+
+/* Check after every att_db_util_add_* call that BTstack did not silently drop
+ * any attribute due to att_db_util_assert_space() hitting MAX_ATT_DB_SIZE. */
+static bool db_add_ok(uint16_t prev_sz, uint16_t expect_bytes) {
+    uint16_t cur_sz = att_db_util_get_size();
+    return cur_sz > prev_sz &&
+           (uint32_t)(cur_sz - prev_sz) >= (uint32_t)expect_bytes &&
+           cur_sz <= MAX_ATT_DB_SIZE;
+}
+
+static bool db_add_svc16(uint16_t uuid16) {
+    uint16_t prev = att_db_util_get_size();
+    (void)att_db_util_add_service_uuid16(uuid16);
+    return db_add_ok(prev, 10u);
+}
+
+static bool db_add_svc128(const uint8_t u128[16]) {
+    uint16_t prev = att_db_util_get_size();
+    (void)att_db_util_add_service_uuid128(u128);
+    return db_add_ok(prev, 24u);
+}
+
+static bool db_add_chr16(uint16_t uuid16, uint16_t props, uint8_t rsec, uint8_t wsec,
+                         uint8_t *data, uint16_t data_len, uint16_t *out_vh) {
+    uint16_t prev = att_db_util_get_size();
+    uint16_t expect = (uint16_t)(21u + data_len +
+                                 ((props & (ATT_PROPERTY_NOTIFY | ATT_PROPERTY_INDICATE)) ? 10u : 0u));
+    uint16_t vh = att_db_util_add_characteristic_uuid16(uuid16, props, rsec, wsec, data, data_len);
+    if (!db_add_ok(prev, expect)) { return false; }
+    if (out_vh) { *out_vh = vh; }
+    return true;
+}
+
+static bool db_add_chr128(const uint8_t u128[16], uint16_t props, uint8_t rsec, uint8_t wsec,
+                          uint8_t *data, uint16_t data_len, uint16_t *out_vh) {
+    uint16_t prev = att_db_util_get_size();
+    uint16_t expect = (uint16_t)(49u + data_len +
+                                 ((props & (ATT_PROPERTY_NOTIFY | ATT_PROPERTY_INDICATE)) ? 10u : 0u));
+    uint16_t vh = att_db_util_add_characteristic_uuid128(u128, props, rsec, wsec, data, data_len);
+    if (!db_add_ok(prev, expect)) { return false; }
+    if (out_vh) { *out_vh = vh; }
+    return true;
+}
+
+/* Rebuild ATT DB atomically into the inactive double buffer.
+ * If stage_owner != NULL, builds with s_stage substituted for stage_owner's
+ * services/characteristics (using svc_map) and only commits s_stage into
+ * s_svcs/s_chrs if the entire build fits and succeeds. On any overflow/error,
+ * s_att_db[s_att_active], s_svcs, s_chrs, and all live handles remain untouched. */
+static bool rebuild_att_db_impl(uint8_t notify_scope, void *stage_owner,
+                                const int8_t *svc_map, const char **err) {
     static uint8_t appearance[2] = { 0x00, 0x00 };
-    uint16_t prev_sys_end  = s_sys_end_handle;
-    uint16_t prev_gatt_end = s_gatt_end_handle;
-    s_rd_valid = false;
+    uint8_t zero_hash[16];
+    memset(zero_hash, 0, sizeof zero_hash);
+
+    uint16_t new_sc_h   = 0;
+    uint16_t new_dh_h   = 0;
+    uint16_t new_csf_h  = 0;
+    uint16_t new_smp_h  = 0;
+    uint16_t new_ws_rx  = 0;
+    uint16_t new_ws_tx  = 0;
+    uint16_t new_chr_vh[GATTS_MAX_CHARS];
+    uint16_t new_chr_ch[GATTS_MAX_CHARS];
+    memset(new_chr_vh, 0, sizeof new_chr_vh);
+    memset(new_chr_ch, 0, sizeof new_chr_ch);
+
     att_db_util_init();
+    uint16_t next_h_floor = GATTS_HANDLE_GAP_BASE;
 
-    /* 1. GAP Service (0x1800) */
-    att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ACCESS);
-    att_db_util_add_characteristic_uuid16(
-        ORG_BLUETOOTH_CHARACTERISTIC_GAP_DEVICE_NAME,
-        ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
-        (uint8_t *)s_device_name, (uint16_t)strlen(s_device_name));
-    att_db_util_add_characteristic_uuid16(
-        ORG_BLUETOOTH_CHARACTERISTIC_GAP_APPEARANCE,
-        ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
-        appearance, sizeof appearance);
+    /* 1. GAP Service (0x1800) pinned at 0x0001..0x000F */
+    att_db_util_set_next_handle(GATTS_HANDLE_GAP_BASE);
+    if (!db_add_svc16(ORG_BLUETOOTH_SERVICE_GENERIC_ACCESS) ||
+        !db_add_chr16(ORG_BLUETOOTH_CHARACTERISTIC_GAP_DEVICE_NAME,
+                      ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+                      (uint8_t *)s_device_name, (uint16_t)strlen(s_device_name), NULL) ||
+        !db_add_chr16(ORG_BLUETOOTH_CHARACTERISTIC_GAP_APPEARANCE,
+                      ATT_PROPERTY_READ, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+                      appearance, sizeof appearance, NULL)) {
+        if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+        return false;
+    }
+    next_h_floor = 0x0006u;
 
-    /* 2. GATT Service (0x1801) with Service Changed (0x2A05) + Database Hash (0x2B2A) */
-    att_db_util_add_service_uuid16(ORG_BLUETOOTH_SERVICE_GENERIC_ATTRIBUTE);
-    s_svc_changed_handle = att_db_util_add_characteristic_uuid16(
-        ORG_BLUETOOTH_CHARACTERISTIC_GATT_SERVICE_CHANGED,
-        ATT_PROPERTY_INDICATE | ATT_PROPERTY_DYNAMIC,
-        ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0);
-    s_db_hash_handle = att_db_util_add_characteristic_uuid16(
-        ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH,
-        ATT_PROPERTY_READ | ATT_PROPERTY_DYNAMIC,
-        ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0);
-    s_gatt_end_handle = s_db_hash_handle ? s_db_hash_handle : (uint16_t)(s_svc_changed_handle + 1u);
-    s_sys_end_handle  = s_gatt_end_handle;
+    /* 2. GATT Service (0x1801) pinned at 0x0010..0x001F:
+     *    0x2A05 Service Changed (+ CCCD), 0x2B2A Database Hash (16B static + dynamic read),
+     *    0x2B29 Client Supported Features (Robust Caching). */
+    att_db_util_set_next_handle(GATTS_HANDLE_GATT_BASE);
+    if (!db_add_svc16(ORG_BLUETOOTH_SERVICE_GENERIC_ATTRIBUTE) ||
+        !db_add_chr16(ORG_BLUETOOTH_CHARACTERISTIC_GATT_SERVICE_CHANGED,
+                      ATT_PROPERTY_INDICATE | ATT_PROPERTY_DYNAMIC,
+                      ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0, &new_sc_h) ||
+        !db_add_chr16(ORG_BLUETOOTH_CHARACTERISTIC_GATT_DATABASE_HASH,
+                      ATT_PROPERTY_READ | ATT_PROPERTY_DYNAMIC,
+                      ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+                      zero_hash, sizeof zero_hash, &new_dh_h) ||
+        !db_add_chr16(GATT_CLIENT_SUPPORTED_FEATURES,
+                      ATT_PROPERTY_READ | ATT_PROPERTY_WRITE | ATT_PROPERTY_DYNAMIC,
+                      ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0, &new_csf_h)) {
+        if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+        return false;
+    }
+    next_h_floor = (uint16_t)(new_csf_h + 1u);
 
-    /* 3. Optional System MCUmgr SMP OTA Service */
-    s_smp_val_handle = 0;
+    /* 3. Optional System MCUmgr SMP OTA Service pinned at 0x0020..0x002F */
 #if GATTS_HAS_SMP
     if (s_smp_enabled) {
         uint16_t u16 = 0; uint8_t u128[16];
         if (parse_uuid(SMP_SVC_UUID, &u16, u128)) {
-            att_db_util_add_service_uuid128(u128);
+            att_db_util_set_next_handle(GATTS_HANDLE_SMP_BASE);
+            if (!db_add_svc128(u128)) {
+                if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+                return false;
+            }
             if (parse_uuid(SMP_CHR_UUID, &u16, u128)) {
                 uint16_t props = ATT_PROPERTY_DYNAMIC | ATT_PROPERTY_WRITE
                                | ATT_PROPERTY_WRITE_WITHOUT_RESPONSE | ATT_PROPERTY_NOTIFY;
-                s_smp_val_handle = att_db_util_add_characteristic_uuid128(
-                    u128, props, ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0);
-                if (s_smp_val_handle && (uint16_t)(s_smp_val_handle + 1u) > s_sys_end_handle) {
-                    s_sys_end_handle = (uint16_t)(s_smp_val_handle + 1u);
+                if (!db_add_chr128(u128, props, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+                                   NULL, 0, &new_smp_h)) {
+                    if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+                    return false;
                 }
+                next_h_floor = (uint16_t)(new_smp_h + 2u);
             }
         }
     }
 #endif
 
-    /* 3b. Optional System Nordic UART (NUS) BLE-WS Service */
-    s_ws_rx_handle = 0;
-    s_ws_tx_handle = 0;
+    /* 3b. Optional System Nordic UART (NUS) BLE-WS Service pinned at 0x0030..0x003F */
     if (s_ws_enabled) {
         uint16_t u16 = 0; uint8_t u128[16];
         if (parse_uuid(NUS_SVC_UUID, &u16, u128)) {
-            att_db_util_add_service_uuid128(u128);
+            att_db_util_set_next_handle(GATTS_HANDLE_NUS_BASE);
+            if (!db_add_svc128(u128)) {
+                if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+                return false;
+            }
             if (parse_uuid(NUS_RX_UUID, &u16, u128)) {
                 uint16_t props = ATT_PROPERTY_DYNAMIC | ATT_PROPERTY_WRITE
                                | ATT_PROPERTY_WRITE_WITHOUT_RESPONSE;
-                s_ws_rx_handle = att_db_util_add_characteristic_uuid128(
-                    u128, props, ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0);
-                if (s_ws_rx_handle > s_sys_end_handle) {
-                    s_sys_end_handle = s_ws_rx_handle;
+                if (!db_add_chr128(u128, props, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+                                   NULL, 0, &new_ws_rx)) {
+                    if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+                    return false;
                 }
             }
             if (parse_uuid(NUS_TX_UUID, &u16, u128)) {
                 uint16_t props = ATT_PROPERTY_DYNAMIC | ATT_PROPERTY_NOTIFY;
-                s_ws_tx_handle = att_db_util_add_characteristic_uuid128(
-                    u128, props, ATT_SECURITY_NONE, ATT_SECURITY_NONE, NULL, 0);
-                if (s_ws_tx_handle && (uint16_t)(s_ws_tx_handle + 1u) > s_sys_end_handle) {
-                    s_sys_end_handle = (uint16_t)(s_ws_tx_handle + 1u);
+                if (!db_add_chr128(u128, props, ATT_SECURITY_NONE, ATT_SECURITY_NONE,
+                                   NULL, 0, &new_ws_tx)) {
+                    if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+                    return false;
                 }
+                next_h_floor = (uint16_t)(new_ws_tx + 2u);
             }
         }
     }
 
-    /* 4. All active composable services (Host & PEX modules) */
+    /* 4. Active composable services (Host & PEX modules), each pinned to its own
+     *    deterministic handle block: 0x0040 + si * 0x0040. */
     for (int si = 0; si < GATTS_MAX_SVCS; si++) {
-        if (!s_svcs[si].used) { continue; }
-        if (s_svcs[si].uuid16) {
-            att_db_util_add_service_uuid16(s_svcs[si].uuid16);
-        } else {
-            att_db_util_add_service_uuid128(s_svcs[si].uuid128);
+        int stage_i = -1;
+        if (stage_owner && svc_map) {
+            for (int k = 0; k < s_stage.nsvc; k++) {
+                if (svc_map[k] == si) { stage_i = k; break; }
+            }
         }
+        bool use_stage = (stage_i >= 0);
+        bool use_live  = (!use_stage && s_svcs[si].used && s_svcs[si].owner != stage_owner);
+        if (!use_stage && !use_live) { continue; }
+
+        uint16_t slot_base = (uint16_t)(GATTS_HANDLE_PEX_BASE + (uint16_t)si * GATTS_HANDLE_PEX_STRIDE);
+        if (slot_base < next_h_floor) {
+            if (err) { *err = "service handle block overflow"; }
+            return false;
+        }
+        att_db_util_set_next_handle(slot_base);
+
+        const gatts_svc_t *sv = use_stage ? &s_stage.svc[stage_i] : &s_svcs[si];
+        bool ok = sv->uuid16 ? db_add_svc16(sv->uuid16) : db_add_svc128(sv->uuid128);
+        if (!ok) {
+            if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+            return false;
+        }
+        next_h_floor = (uint16_t)(slot_base + 1u);
+
         for (int ci = 0; ci < GATTS_MAX_CHARS; ci++) {
-            gatts_chr_t *c = &s_chrs[ci];
-            if (!c->used || c->svc_slot != si) { continue; }
-            uint16_t att_props = (uint16_t)((c->props & 0xFFu) | ATT_PROPERTY_DYNAMIC);
-            uint8_t rsec = perm_read_sec(c->props);
-            uint8_t wsec = perm_write_sec(c->props);
-            uint16_t vh = c->uuid16
-                ? att_db_util_add_characteristic_uuid16(c->uuid16, att_props, rsec, wsec, NULL, 0)
-                : att_db_util_add_characteristic_uuid128(c->uuid128, att_props, rsec, wsec, NULL, 0);
-            c->val_handle  = vh;
-            c->cccd_handle = (att_props & (ATT_PROPERTY_NOTIFY | ATT_PROPERTY_INDICATE))
+            uint16_t cu16 = 0;
+            const uint8_t *cu128 = NULL;
+            uint16_t cprops = 0;
+
+            if (use_stage) {
+                int found = -1;
+                for (int j = 0; j < s_stage.nchr; j++) {
+                    if (s_stage.chr[j].target_slot == ci && s_stage.chr[j].stage_svc == stage_i) {
+                        found = j;
+                        break;
+                    }
+                }
+                if (found < 0) { continue; }
+                cu16   = s_stage.chr[found].uuid16;
+                cu128  = s_stage.chr[found].uuid128;
+                cprops = s_stage.chr[found].props;
+            } else {
+                const gatts_chr_t *c = &s_chrs[ci];
+                if (!c->used || c->svc_slot != si) { continue; }
+                cu16   = c->uuid16;
+                cu128  = c->uuid128;
+                cprops = c->props;
+            }
+
+            uint16_t att_props = (uint16_t)((cprops & 0xFFu) | ATT_PROPERTY_DYNAMIC);
+            uint8_t rsec = perm_read_sec(cprops);
+            uint8_t wsec = perm_write_sec(cprops);
+            uint16_t vh = 0;
+            bool cok = cu16
+                ? db_add_chr16(cu16, att_props, rsec, wsec, NULL, 0, &vh)
+                : db_add_chr128(cu128, att_props, rsec, wsec, NULL, 0, &vh);
+            if (!cok) {
+                if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
+                return false;
+            }
+            new_chr_vh[ci] = vh;
+            new_chr_ch[ci] = (att_props & (ATT_PROPERTY_NOTIFY | ATT_PROPERTY_INDICATE))
                              ? (uint16_t)(vh + 1u) : 0u;
+            next_h_floor = new_chr_ch[ci] ? (uint16_t)(new_chr_ch[ci] + 1u) : (uint16_t)(vh + 1u);
         }
     }
 
-    if (att_db_util_get_size() > MAX_ATT_DB_SIZE) {
+    uint16_t db_sz = att_db_util_get_size();
+    const uint8_t *src = att_db_util_get_address();
+    if (!src || db_sz < 3u || db_sz > MAX_ATT_DB_SIZE) {
         if (err) { *err = "database exceeds MAX_ATT_DB_SIZE"; }
         return false;
     }
 
-    compute_db_hash();
+    /* Copy built DB into the INACTIVE double buffer, compute 16-byte SHA-256
+     * Database Hash, and patch 0x2B2A statically inside the inactive buffer. */
+    uint8_t next_buf = (uint8_t)(s_att_active ^ 1u);
+    uint8_t *dst = s_att_db[next_buf];
+    memcpy(dst, src, db_sz);
 
-    att_server_init(att_db_util_get_address(), att_read_cb, att_write_cb);
+    uint8_t new_hash[16];
+    compute_db_hash_from_buf(dst, db_sz, new_hash);
+    if (!patch_db_hash_in_buf(dst, db_sz, new_dh_h, new_hash)) {
+        if (err) { *err = "failed to patch database hash"; }
+        return false;
+    }
+
+    /* All checks passed — commit staged owner entries & live metadata atomically. */
+    if (stage_owner && svc_map) {
+        for (int i = 0; i < GATTS_MAX_SVCS; i++) {
+            if (s_svcs[i].used && s_svcs[i].owner == stage_owner) {
+                memset(&s_svcs[i], 0, sizeof s_svcs[i]);
+            }
+        }
+        for (int i = 0; i < GATTS_MAX_CHARS; i++) {
+            if (s_chrs[i].used && s_chrs[i].owner == stage_owner) {
+                memset(&s_chrs[i], 0, sizeof s_chrs[i]);
+            }
+        }
+        for (int i = 0; i < s_stage.nsvc; i++) {
+            s_svcs[svc_map[i]] = s_stage.svc[i];
+        }
+        for (int i = 0; i < s_stage.nchr; i++) {
+            int t = s_stage.chr[i].target_slot;
+            gatts_chr_t *c = &s_chrs[t];
+            memset(c, 0, sizeof *c);
+            c->used     = true;
+            c->owner    = stage_owner;
+            c->svc_slot = svc_map[s_stage.chr[i].stage_svc];
+            c->uuid16   = s_stage.chr[i].uuid16;
+            memcpy(c->uuid128, s_stage.chr[i].uuid128, 16);
+            snprintf(c->uuid_str, sizeof c->uuid_str, "%s", s_stage.chr[i].uuid_str);
+            c->props    = s_stage.chr[i].props;
+            c->val_len  = s_stage.chr[i].val_len;
+            if (c->val_len) { memcpy(c->val, s_stage.chr[i].val, c->val_len); }
+        }
+    }
+    for (int ci = 0; ci < GATTS_MAX_CHARS; ci++) {
+        if (s_chrs[ci].used) {
+            s_chrs[ci].val_handle  = new_chr_vh[ci];
+            s_chrs[ci].cccd_handle = new_chr_ch[ci];
+        }
+    }
+
+    s_rd_valid           = false;
+    s_svc_changed_handle = new_sc_h;
+    s_db_hash_handle     = new_dh_h;
+    s_csf_handle         = new_csf_h;
+    s_smp_val_handle     = new_smp_h;
+    s_ws_rx_handle       = new_ws_rx;
+    s_ws_tx_handle       = new_ws_tx;
+    memcpy(s_db_hash, new_hash, sizeof s_db_hash);
+    s_att_db_len         = db_sz;
+    s_att_active         = next_buf;
+
+    /* Call att_server_init() ONLY ONCE on first build; all subsequent updates
+     * swap atomically via att_set_db(). */
+    if (!s_att_server_inited) {
+        att_server_init(s_att_db[s_att_active], att_read_cb, att_write_cb);
+        s_att_server_inited = true;
+    } else {
+        att_set_db(s_att_db[s_att_active]);
+    }
     if (!s_att_cb_registered) {
         att_server_register_packet_handler(att_packet_handler);
         s_att_cb_registered = true;
     }
+
     if (notify_scope == REBUILD_NOTIFY_PEX) {
-        uint16_t base = (prev_sys_end && prev_sys_end < s_sys_end_handle) ? prev_sys_end : s_sys_end_handle;
-        send_service_changed((uint16_t)(base + 1u));
+        rob_cache_mark_all_unaware(GATTS_HANDLE_PEX_BASE);
+        send_service_changed(GATTS_HANDLE_PEX_BASE);
     } else if (notify_scope == REBUILD_NOTIFY_SYS) {
-        uint16_t base = (prev_gatt_end && prev_gatt_end < s_gatt_end_handle) ? prev_gatt_end : s_gatt_end_handle;
-        send_service_changed((uint16_t)(base + 1u));
+        rob_cache_mark_all_unaware(GATTS_HANDLE_SMP_BASE);
+        send_service_changed(GATTS_HANDLE_SMP_BASE);
     }
     return true;
+}
+
+static bool rebuild_att_db(uint8_t notify_scope, const char **err) {
+    return rebuild_att_db_impl(notify_scope, NULL, NULL, err);
 }
 
 void gatt_server_init(const char *name) {
@@ -1233,6 +1714,12 @@ void gatt_server_init(const char *name) {
     memset(s_svc_changed_sub, 0, sizeof s_svc_changed_sub);
     memset(s_svc_changed_pending, 0, sizeof s_svc_changed_pending);
     memset(s_svc_changed_start, 0, sizeof s_svc_changed_start);
+    memset(s_link_used, 0, sizeof s_link_used);
+    memset(s_link_con, 0, sizeof s_link_con);
+    memset(s_rob_cache, 0, sizeof s_rob_cache);
+    memset(s_change_aware, 0, sizeof s_change_aware);
+    memset(s_change_min_handle, 0, sizeof s_change_min_handle);
+    memset(s_ind_inflight, 0, sizeof s_ind_inflight);
     memset(s_smp_con, 0, sizeof s_smp_con);
     memset(s_smp_sub, 0, sizeof s_smp_sub);
     memset(s_ws_con, 0, sizeof s_ws_con);
@@ -1240,10 +1727,13 @@ void gatt_server_init(const char *name) {
     memset(s_ws_epoch, 0, sizeof s_ws_epoch);
     memset(s_ws_filter, 0, sizeof s_ws_filter);
     memset(s_ws_health, 0, sizeof s_ws_health);
+    memset(s_att_db, 0, sizeof s_att_db);
+    s_att_active = 0;
+    s_att_db_len = 0;
+    s_svc_changed_handle = 0;
     s_db_hash_handle = 0;
+    s_csf_handle = 0;
     memset(s_db_hash, 0, sizeof s_db_hash);
-    s_gatt_end_handle = 0;
-    s_sys_end_handle = 0;
     s_smp_enabled = false;
     s_ws_enabled = false;
     s_ws_rx_len = 0;
@@ -1253,12 +1743,15 @@ void gatt_server_init(const char *name) {
 #if GATTS_HAS_SMP && !defined(BTGW_PERIPH_HOST_TEST)
     s_smp_inflight_valid = false;
 #endif
+#ifdef BTGW_PERIPH_HOST_TEST
+    s_att_server_inited = false;
     s_att_cb_registered = false;
+#endif
     snprintf(s_default_name, sizeof s_default_name, "%s", name && *name ? name : "btgw");
     snprintf(s_device_name, sizeof s_device_name, "%s", s_default_name);
     (void)rebuild_att_db(REBUILD_NO_NOTIFY, NULL);
     printf("bt: local GATT database %u bytes (name \"%s\")\n",
-           att_db_util_get_size(), s_device_name);
+           s_att_db_len, s_device_name);
 }
 
 bool gatt_server_set_name(const char *name) {
@@ -1333,12 +1826,11 @@ bool gatt_server_set_smp(bool enabled, const char **err) {
     s_smp_enabled = enabled;
     if (!rebuild_att_db(REBUILD_NOTIFY_SYS, err)) {
         s_smp_enabled = prev;
-        (void)rebuild_att_db(REBUILD_NO_NOTIFY, NULL);
         return false;
     }
     set_rej(GATTS_REJ_NONE, NULL, NULL);
     printf("bt: system MCUmgr BLE SMP %s (%u bytes)\n",
-           enabled ? "enabled" : "disabled", att_db_util_get_size());
+           enabled ? "enabled" : "disabled", s_att_db_len);
     return true;
 #endif
 }
@@ -1369,12 +1861,11 @@ bool gatt_server_set_ws(bool enabled, const char **err) {
     s_ws_enabled = enabled;
     if (!rebuild_att_db(REBUILD_NOTIFY_SYS, err)) {
         s_ws_enabled = prev;
-        (void)rebuild_att_db(REBUILD_NO_NOTIFY, NULL);
         return false;
     }
     set_rej(GATTS_REJ_NONE, NULL, NULL);
     printf("bt: system NUS BLE-WS %s (%u bytes)\n",
-           enabled ? "enabled" : "disabled", att_db_util_get_size());
+           enabled ? "enabled" : "disabled", s_att_db_len);
     return true;
 }
 
@@ -1801,54 +2292,41 @@ bool gatt_server_commit_owner(void *owner, const char **err) {
         return false;
     }
 
-    /* Remove old entries owned by this owner. */
-    for (int i = 0; i < GATTS_MAX_SVCS; i++) {
-        if (s_svcs[i].used && s_svcs[i].owner == owner) {
-            memset(&s_svcs[i], 0, sizeof s_svcs[i]);
-        }
-    }
-    for (int i = 0; i < GATTS_MAX_CHARS; i++) {
-        if (s_chrs[i].used && s_chrs[i].owner == owner) {
-            memset(&s_chrs[i], 0, sizeof s_chrs[i]);
-        }
-    }
-
-    /* Install staged services into free slots and map stage_svc -> live svc slot. */
+    /* Assign deterministic service slots: prefer reusing this owner's existing
+     * slots first so re-committing keeps stable handles, then take free slots. */
     int8_t svc_map[GATTS_MAX_SVCS];
-    for (int i = 0; i < GATTS_MAX_SVCS; i++) { svc_map[i] = -1; }
+    bool   slot_used[GATTS_MAX_SVCS];
+    for (int i = 0; i < GATTS_MAX_SVCS; i++) {
+        svc_map[i]   = -1;
+        slot_used[i] = (s_svcs[i].used && s_svcs[i].owner != owner);
+    }
     for (int i = 0; i < s_stage.nsvc; i++) {
         int slot = -1;
         for (int k = 0; k < GATTS_MAX_SVCS; k++) {
-            if (!s_svcs[k].used) { slot = k; break; }
+            if (!slot_used[k] && s_svcs[k].used && s_svcs[k].owner == owner) {
+                slot = k;
+                break;
+            }
         }
-        s_svcs[slot] = s_stage.svc[i];
-        svc_map[i] = (int8_t)slot;
-    }
-
-    /* Install staged characteristics into their exact logical chr_id slots. */
-    for (int i = 0; i < s_stage.nchr; i++) {
-        int t = s_stage.chr[i].target_slot;
-        gatts_chr_t *c = &s_chrs[t];
-        memset(c, 0, sizeof *c);
-        c->used     = true;
-        c->owner    = owner;
-        c->svc_slot = svc_map[s_stage.chr[i].stage_svc];
-        c->uuid16   = s_stage.chr[i].uuid16;
-        memcpy(c->uuid128, s_stage.chr[i].uuid128, 16);
-        snprintf(c->uuid_str, sizeof c->uuid_str, "%s", s_stage.chr[i].uuid_str);
-        c->props    = s_stage.chr[i].props;
-        c->val_len  = s_stage.chr[i].val_len;
-        if (c->val_len) { memcpy(c->val, s_stage.chr[i].val, c->val_len); }
+        if (slot < 0) {
+            for (int k = 0; k < GATTS_MAX_SVCS; k++) {
+                if (!slot_used[k]) {
+                    slot = k;
+                    break;
+                }
+            }
+        }
+        svc_map[i]      = (int8_t)slot;
+        slot_used[slot] = true;
     }
 
     s_stage.active = false;
-    if (!rebuild_att_db(REBUILD_NOTIFY_PEX, err)) {
+    if (!rebuild_att_db_impl(REBUILD_NOTIFY_PEX, owner, svc_map, err)) {
         set_rej(GATTS_REJ_FULL, (err && *err) ? *err : "database exceeds MAX_ATT_DB_SIZE", err);
-        gatt_server_remove_owner(owner);
         return false;
     }
     set_rej(GATTS_REJ_NONE, NULL, NULL);
-    printf("bt: local GATT database rebuilt, %u bytes\n", att_db_util_get_size());
+    printf("bt: local GATT database rebuilt, %u bytes\n", s_att_db_len);
     return true;
 }
 
@@ -1945,9 +2423,18 @@ int gatt_server_indicate(void *owner, const uint8_t *addr, int chr_id, const voi
     bt_device_t *d = bt_registry_find(addr, BT_TRANSPORT_LE);
     if (!d || !d->connected) { return -3; }
     if (!(cccd_get(c->cccd_con, c->cccd_mode, d->con_handle) & 0x02u)) { return 0; }
+    /* Never call att_server_indicate() while another indication (e.g. 0x2A05 Service
+     * Changed or an earlier PEX indication) is in flight on this connection: BTstack's
+     * att_server.c:1526 only releases the L2CAP outgoing buffer on EATT bearers and
+     * leaks it permanently on normal LE ATT bearers. */
+    if (ind_is_inflight(d->con_handle)) { return -16; /* PEX_EBUSY */ }
     if (!att_server_can_send_packet_now(d->con_handle)) { return -11; /* PEX_EAGAIN */ }
     uint8_t st = att_server_indicate(d->con_handle, c->val_handle, c->val, c->val_len);
-    return st == 0 ? 1 : -12;
+    if (st == 0) {
+        ind_set_inflight(d->con_handle, true);
+        return 1;
+    }
+    return (st == ATT_HANDLE_VALUE_INDICATION_IN_PROGRESS) ? -16 : -12;
 }
 
 int gatt_server_subs(void *owner, const uint8_t *addr, int chr_id) {
@@ -1989,6 +2476,7 @@ void gatt_server_on_disconnect(uint16_t con_handle, const uint8_t *addr) {
             s_svc_changed_start[i] = 0;
         }
     }
+    link_slot_clear(con_handle);
     cccd_set(s_svc_changed_con, s_svc_changed_sub, con_handle, 0);
     cccd_set(s_smp_con, s_smp_sub, con_handle, 0);
     if (cccd_get(s_ws_con, s_ws_sub, con_handle)) {
@@ -2034,6 +2522,12 @@ void gatt_server_reset_all_links(void) {
     memset(s_svc_changed_sub, 0, sizeof s_svc_changed_sub);
     memset(s_svc_changed_pending, 0, sizeof s_svc_changed_pending);
     memset(s_svc_changed_start, 0, sizeof s_svc_changed_start);
+    memset(s_link_used, 0, sizeof s_link_used);
+    memset(s_link_con, 0, sizeof s_link_con);
+    memset(s_rob_cache, 0, sizeof s_rob_cache);
+    memset(s_change_aware, 0, sizeof s_change_aware);
+    memset(s_change_min_handle, 0, sizeof s_change_min_handle);
+    memset(s_ind_inflight, 0, sizeof s_ind_inflight);
     memset(s_smp_con, 0, sizeof s_smp_con);
     memset(s_smp_sub, 0, sizeof s_smp_sub);
     uint16_t ws_drop[GATTS_MAX_LINKS];
@@ -2084,7 +2578,7 @@ bool gatt_server_commit(const char **err) {
 size_t gatt_server_json(char *dst, size_t cap) {
     size_t n = (size_t)snprintf(dst, cap,
         "{\"bytes\":%u,\"max_bytes\":%u,\"smp\":%s,\"ws\":%s,\"entries\":[",
-        att_db_util_get_size(), MAX_ATT_DB_SIZE,
+        s_att_db_len, MAX_ATT_DB_SIZE,
         s_smp_enabled ? "true" : "false", s_ws_enabled ? "true" : "false");
     bool first = true;
     if (s_smp_enabled && n + 160 < cap) {
@@ -2119,6 +2613,6 @@ size_t gatt_server_json(char *dst, size_t cap) {
     return n + (size_t)snprintf(dst + n, cap - n, "]}");
 }
 
-uint16_t gatt_server_db_size(void) { return att_db_util_get_size(); }
+uint16_t gatt_server_db_size(void) { return s_att_db_len; }
 
 #endif /* CONFIG_BT_PERIPHERAL */
