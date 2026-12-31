@@ -264,15 +264,22 @@ export class JobList {
         <button type="button" class="pane-btn jobs-clear">Clear</button>
       </div>`;
     this.dlg = app.registerDialog(new Dialog({ id: 'jobs-dlg', title: 'Operations', body }));
+    this.dlg.context = () => 'jobs';
+    app.jobList = this;
     this.dlg._overlay.classList.add('jobs-dlg');
     const close = this.dlg._overlay.querySelector('.modal-close');
     if (close) {
       close.textContent = '–';
       close.setAttribute('aria-label', 'Minimize');
-      close.title = 'Minimize';
+      close.title = 'Minimize (Alt+A / Esc)';
+      close.setAttribute('data-nav-include', '1');
     }
+    this._closeBtn = close || null;
+    this._manualOpen = false;
+    this.dlg.onClose = () => { this._manualOpen = false; };
     this.list = body.querySelector('.jobs-list');
-    body.querySelector('.jobs-clear').addEventListener('click', () => jobs.clearDone());
+    this._clearBtn = body.querySelector('.jobs-clear');
+    this._clearBtn.addEventListener('click', () => this.clearDone());
     this.list.addEventListener('click', (e) => {
       const row = e.target.closest('[data-id]');
       if (!row) return;
@@ -280,10 +287,33 @@ export class JobList {
       if (e.target.closest('.jobs-abort')) jobs.requestAbort(id);
       else if (e.target.closest('.jobs-x')) jobs.dismiss(id);
     });
-    this.btn?.addEventListener('click', () => { if (!this.dlg.isOpen) this.dlg.open(); });
+    this.btn?.addEventListener('click', () => this.toggle());
     jobs.on(() => this.paint());
     this._n = 0;
     this.paint();
+  }
+
+  toggle() {
+    if (this.dlg.isOpen) {
+      this._manualOpen = false;
+      this.dlg.close();
+      return;
+    }
+    this._manualOpen = true;
+    this.dlg.open();
+    this._focusInitial();
+  }
+
+  clearDone() {
+    this.jobs.clearDone();
+  }
+
+  _focusInitial() {
+    const first = this.list.querySelector('.jobs-abort, .jobs-x')
+      || (this._clearBtn && !this._clearBtn.disabled ? this._clearBtn : null)
+      || this._closeBtn
+      || this.dlg.panel;
+    first?.focus?.({ preventScroll: true });
   }
 
   paint() {
@@ -299,7 +329,19 @@ export class JobList {
         ? (ring.showCount ? `${ring.count} operations` : '1 operation')
         : 'Operations';
       this.btn.setAttribute('aria-label', label);
-      this.btn.title = label;
+      this.btn.title = `${label} (Alt+A)`;
+    }
+    // Preserve keyboard focus inside the Operations modal across row updates.
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    const hadFocus = !!(ae && this.dlg.panel?.contains?.(ae));
+    let focusSnap = null;
+    if (hadFocus && this.list.contains?.(ae)) {
+      const row = ae.closest?.('[data-id]');
+      const rows = [...this.list.children];
+      focusSnap = {
+        id: row?.dataset?.id || null,
+        idx: row ? rows.indexOf(row) : -1,
+      };
     }
     // Rebuilding the row on every progress tick replaces the Abort button,
     // so a click that started on it never fires. The same id, state, and
@@ -316,6 +358,7 @@ export class JobList {
     const existing = [...this.list.children];
     const same = specs.length > 0 && existing.length === specs.length
       && existing.every((el, i) => el.dataset?.key === specs[i].key);
+    let rebuilt = false;
     if (same) {
       specs.forEach((s, i) => {
         const row = existing[i];
@@ -327,6 +370,7 @@ export class JobList {
     } else if (!specs.length) {
       if (existing.length !== 1 || !String(existing[0].className).includes('jobs-empty')) {
         this.list.innerHTML = '<li class="jobs-empty dim">Nothing running.</li>';
+        rebuilt = true;
       }
     } else {
       this.list.innerHTML = specs.map((s) => {
@@ -338,12 +382,30 @@ export class JobList {
         return `<li class="jobs-row is-${s.j.state}" data-id="${s.j.id}" data-key="${s.key}">`
           + `<span class="jobs-line">${escapeHtml(s.parts.head)}</span>${tail}${abort}${x}</li>`;
       }).join('');
+      rebuilt = true;
     }
-    const clear = this.dlg.body.querySelector('.jobs-clear');
+    const clear = this._clearBtn || this.dlg.body.querySelector('.jobs-clear');
     if (clear) {
       clear.disabled = !this.jobs.items.some((j) => j.state === 'done' || j.state === 'aborted' || j.state === 'error');
     }
-    if (!ring.visible && this.dlg.isOpen) this.dlg.close();
+    if (!ring.visible && this.dlg.isOpen && !this._manualOpen) {
+      this.dlg.close();
+      return;
+    }
+    if (hadFocus && this.dlg.isOpen && (rebuilt || (clear && ae === clear && clear.disabled))) {
+      let next = null;
+      if (focusSnap?.id) {
+        const sameRow = [...this.list.children].find((r) => r.dataset?.id === focusSnap.id);
+        next = sameRow?.querySelector?.('.jobs-abort, .jobs-x') || null;
+      }
+      if (!next && focusSnap && focusSnap.idx >= 0) {
+        const rows = [...this.list.children];
+        for (let i = Math.min(focusSnap.idx, rows.length - 1); i >= 0 && !next; i--) {
+          next = rows[i]?.querySelector?.('.jobs-abort, .jobs-x') || null;
+        }
+      }
+      (next || (clear && !clear.disabled ? clear : null) || this._closeBtn || this.dlg.panel)?.focus?.({ preventScroll: true });
+    }
   }
 }
 

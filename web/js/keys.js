@@ -70,8 +70,8 @@ export const BINDINGS = [
   { id: 'focus-down', group: 'Windows', keys: 'Alt+J / Alt+↓', combos: ['Mod+KeyJ', 'Mod+ArrowDown'], when: 'workspace', label: 'Focus the window below' },
   { id: 'focus-up', group: 'Windows', keys: 'Alt+K / Alt+↑', combos: ['Mod+KeyK', 'Mod+ArrowUp'], when: 'workspace', label: 'Focus the window above' },
   { id: 'focus-right', group: 'Windows', keys: 'Alt+L / Alt+→', combos: ['Mod+KeyL', 'Mod+ArrowRight'], when: 'workspace', label: 'Focus the window to the right (in tabbed view: the next tab)' },
-  { id: 'cycle-next', group: 'Windows', keys: 'Alt+N', combos: ['Mod+KeyN'], when: ['workspace', 'settings', 'popover'], label: 'Next window (tiled) / next tab (tabbed), and Settings when open' },
-  { id: 'cycle-prev', group: 'Windows', keys: 'Alt+Shift+N', combos: ['Mod+Shift+KeyN'], when: ['workspace', 'settings', 'popover'], label: 'Previous window (tiled) / previous tab (tabbed)' },
+  { id: 'cycle-next', group: 'Windows', keys: 'Alt+N', combos: ['Mod+KeyN'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Next window (tiled) / next tab (tabbed), and Settings when open' },
+  { id: 'cycle-prev', group: 'Windows', keys: 'Alt+Shift+N', combos: ['Mod+Shift+KeyN'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Previous window (tiled) / previous tab (tabbed)' },
   // Alt+1..9. One row in the help overlay for all nine: the other eight are
   // real bindings the matcher needs, but a table listing them one per line
   // would say the same thing nine times, and a binding with no `group` is
@@ -85,10 +85,10 @@ export const BINDINGS = [
     when: 'workspace',
   })),
   // Workspace: arrange
-  { id: 'move-left', group: 'Arrange', keys: 'Alt+Shift+H / Alt+Shift+←', combos: ['Mod+Shift+KeyH', 'Mod+Shift+ArrowLeft'], when: ['workspace', 'settings', 'popover'], label: 'Swap with the pane to the left (nudge a floating window)' },
-  { id: 'move-down', group: 'Arrange', keys: 'Alt+Shift+J / Alt+Shift+↓', combos: ['Mod+Shift+KeyJ', 'Mod+Shift+ArrowDown'], when: ['workspace', 'settings', 'popover'], label: 'Swap with the pane below (nudge a floating window)' },
-  { id: 'move-up', group: 'Arrange', keys: 'Alt+Shift+K / Alt+Shift+↑', combos: ['Mod+Shift+KeyK', 'Mod+Shift+ArrowUp'], when: ['workspace', 'settings', 'popover'], label: 'Swap with the pane above (nudge a floating window)' },
-  { id: 'move-right', group: 'Arrange', keys: 'Alt+Shift+L / Alt+Shift+→', combos: ['Mod+Shift+KeyL', 'Mod+Shift+ArrowRight'], when: ['workspace', 'settings', 'popover'], label: 'Swap with the pane to the right (nudge a floating window)' },
+  { id: 'move-left', group: 'Arrange', keys: 'Alt+Shift+H / Alt+Shift+←', combos: ['Mod+Shift+KeyH', 'Mod+Shift+ArrowLeft'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Swap with the pane to the left (nudge a floating window)' },
+  { id: 'move-down', group: 'Arrange', keys: 'Alt+Shift+J / Alt+Shift+↓', combos: ['Mod+Shift+KeyJ', 'Mod+Shift+ArrowDown'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Swap with the pane below (nudge a floating window)' },
+  { id: 'move-up', group: 'Arrange', keys: 'Alt+Shift+K / Alt+Shift+↑', combos: ['Mod+Shift+KeyK', 'Mod+Shift+ArrowUp'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Swap with the pane above (nudge a floating window)' },
+  { id: 'move-right', group: 'Arrange', keys: 'Alt+Shift+L / Alt+Shift+→', combos: ['Mod+Shift+KeyL', 'Mod+Shift+ArrowRight'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Swap with the pane to the right (nudge a floating window)' },
   { id: 'split-move-arm', group: 'Arrange', keys: 'Alt+Shift+S (hold)', combos: ['Mod+Shift+KeyS'], when: 'workspace', label: 'Move the pane INTO another window, sharing its room rather than swapping. Hold and pick the window with the direction keys; release, and the direction keys move it between that window\u2019s halves; Enter settles it' },
   // Phase one, while the chord is held. Alt+direction is accepted as well as
   // Alt+Shift+direction: Shift is easy to let go of a moment early, and
@@ -103,10 +103,10 @@ export const BINDINGS = [
   { id: 'split-side-up', combos: ['KeyK', 'ArrowUp'], when: 'split-side' },
   { id: 'split-side-right', combos: ['KeyL', 'ArrowRight'], when: 'split-side' },
   { id: 'split-confirm', combos: ['Enter', 'NumpadEnter', 'Space'], when: 'split-side' },
-  { id: 'shrink-x', group: 'Arrange', keys: 'Alt+-', combos: ['Mod+Minus', 'Mod+NumpadSubtract'], when: ['workspace', 'settings', 'popover'], label: 'Move the nearest vertical split left (a floating window: narrower)' },
-  { id: 'grow-x', group: 'Arrange', keys: 'Alt+=', combos: ['Mod+Equal', 'Mod+NumpadAdd'], when: ['workspace', 'settings', 'popover'], label: 'Move the nearest vertical split right (a floating window: wider)' },
-  { id: 'shrink-y', group: 'Arrange', keys: 'Alt+Shift+-', combos: ['Mod+Shift+Minus', 'Mod+Shift+NumpadSubtract'], when: ['workspace', 'settings', 'popover'], label: 'Move the nearest horizontal split up (a floating window: shorter)' },
-  { id: 'grow-y', group: 'Arrange', keys: 'Alt+Shift+=', combos: ['Mod+Shift+Equal', 'Mod+Shift+NumpadAdd'], when: ['workspace', 'settings', 'popover'], label: 'Move the nearest horizontal split down (a floating window: taller)' },
+  { id: 'shrink-x', group: 'Arrange', keys: 'Alt+-', combos: ['Mod+Minus', 'Mod+NumpadSubtract'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Move the nearest vertical split left (a floating window: narrower)' },
+  { id: 'grow-x', group: 'Arrange', keys: 'Alt+=', combos: ['Mod+Equal', 'Mod+NumpadAdd'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Move the nearest vertical split right (a floating window: wider)' },
+  { id: 'shrink-y', group: 'Arrange', keys: 'Alt+Shift+-', combos: ['Mod+Shift+Minus', 'Mod+Shift+NumpadSubtract'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Move the nearest horizontal split up (a floating window: shorter)' },
+  { id: 'grow-y', group: 'Arrange', keys: 'Alt+Shift+=', combos: ['Mod+Shift+Equal', 'Mod+Shift+NumpadAdd'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Move the nearest horizontal split down (a floating window: taller)' },
   { id: 'edge-out-x', group: 'Arrange', keys: 'Alt+Ctrl+=', combos: ['Mod+Ctrl+Equal', 'Mod+Ctrl+NumpadAdd'], when: 'workspace', label: 'Push this pane\u2019s right edge out past the next border, taking the room from the window beyond it \u2014 this pane alone gets wider. Once per border; refused where the ordinary resize already does it' },
   { id: 'edge-in-x', group: 'Arrange', keys: 'Alt+Ctrl+-', combos: ['Mod+Ctrl+Minus', 'Mod+Ctrl+NumpadSubtract'], when: 'workspace', label: 'Pull that right edge back in, giving the room back' },
   { id: 'edge-out-y', group: 'Arrange', keys: 'Alt+Ctrl+Shift+=', combos: ['Mod+Ctrl+Shift+Equal', 'Mod+Ctrl+Shift+NumpadAdd'], when: 'workspace', label: 'The same downwards: this pane alone gets taller' },
@@ -114,10 +114,10 @@ export const BINDINGS = [
   { id: 'split-h', group: 'Arrange', keys: 'Alt+Enter', combos: ['Mod+Enter', 'Mod+NumpadEnter'], when: 'workspace', label: 'Split horizontally (new tile to the right)' },
   { id: 'split-v', group: 'Arrange', keys: 'Alt+Shift+Enter', combos: ['Mod+Shift+Enter', 'Mod+Shift+NumpadEnter'], when: 'workspace', label: 'Split vertically (new tile below)' },
   { id: 'float', group: 'Arrange', keys: 'Alt+T', combos: ['Mod+KeyT'], when: 'workspace', label: 'Float the active tile / tile the active floating window' },
-  { id: 'close', group: 'Arrange', keys: 'Alt+W', combos: ['Mod+KeyW'], when: ['workspace', 'settings', 'popover'], label: 'Close the active window' },
+  { id: 'close', group: 'Arrange', keys: 'Alt+W', combos: ['Mod+KeyW'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Close the active window' },
   { id: 'pick-pane', group: 'Arrange', keys: 'Alt+P', combos: ['Mod+KeyP'], when: 'workspace', label: 'Focus the pane picker of the active tile' },
-  { id: 'swap-splits', group: 'Arrange', keys: 'Alt+R', combos: ['Mod+KeyR'], when: ['workspace', 'settings', 'popover'], label: 'Swap every split at once: side by side becomes top/bottom and back' },
-  { id: 'toggle-tabs', group: 'Arrange', keys: 'Alt+Shift+T', combos: ['Mod+Shift+KeyT'], when: ['workspace', 'settings', 'popover'], label: 'Tabbed view: one pane at a time, with a tab bar' },
+  { id: 'swap-splits', group: 'Arrange', keys: 'Alt+R', combos: ['Mod+KeyR'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Swap every split at once: side by side becomes top/bottom and back' },
+  { id: 'toggle-tabs', group: 'Arrange', keys: 'Alt+Shift+T', combos: ['Mod+Shift+KeyT'], when: ['workspace', 'settings', 'jobs', 'popover'], label: 'Tabbed view: one pane at a time, with a tab bar' },
   { id: 'pane-settings', group: 'Arrange', keys: 'Alt+,', combos: ['Mod+Comma'], when: ['workspace', 'popover'], label: "Open the active pane's own settings (its gear)" },
   // Inside a window: plain keys, handled by nav.js / dropdown.js. Listed
   // here for the help overlay; `combos` is empty because the handler for
@@ -129,7 +129,11 @@ export const BINDINGS = [
   { id: 'nav-section', group: 'Inside a window', keys: 'L / H on a heading', combos: [], when: 'workspace', label: 'Expand / collapse a Settings section' },
   { id: 'nav-esc', group: 'Inside a window', keys: 'Esc in a text field', combos: [], when: 'workspace', label: 'Leave the field' },
   // Everywhere
-  { id: 'settings', group: 'Everywhere', keys: 'Alt+S', combos: ['Mod+KeyS'], when: 'always', label: 'Open / close Settings' },
+  { id: 'settings', group: 'Everywhere', keys: 'Alt+I / Alt+S', combos: ['Mod+KeyI', 'Mod+KeyS'], when: 'always', label: 'Open / close Settings' },
+  { id: 'operations', group: 'Everywhere', keys: 'Alt+A', combos: ['Mod+KeyA'], when: 'always', label: 'Show / hide the Operations modal' },
+  { id: 'menubar', group: 'Everywhere', keys: 'Alt+U / F10', combos: ['Mod+KeyU', 'F10'], when: 'workspace', label: "Focus / leave the active window's menu bar (H/L or arrows between menus, Space/Enter/↓ to open, Esc to return)" },
+  { id: 'toolbar', group: 'Everywhere', keys: 'Alt+0 / Alt+M', combos: ['Mod+Digit0', 'Mod+Numpad0', 'Mod+KeyM'], when: 'always', label: 'Focus / leave the top bar (H/L or arrows to move, Space/Enter to press, Esc to return)' },
+  { id: 'jobs-clear', group: 'Everywhere', keys: 'c (in Operations)', combos: ['KeyC'], when: 'jobs', label: 'Clear finished operations' },
   // The editor's own. Context 'editor' is the workspace with the Editor
   // window active (see WORKSPACE_LIKE below), so these act only there: F5
   // still reloads the page from any other window. They are listed in the
@@ -229,7 +233,7 @@ export const BINDINGS = [
   // No combos: typing is not a binding, it goes to the filter box. Listed so
   // that the one place people look for what the keys do says so.
   { id: 'help-filter', group: 'Everywhere', keys: 'type', combos: [], when: 'help', label: 'While this list is open: filter it by any part of a key or of what it does' },
-  { id: 'escape', group: 'Everywhere', keys: 'Esc', combos: ['Escape'], when: ['settings', 'help', 'drag', 'popover'], label: "Close Settings, a pane's settings or this list; cancel a drag" },
+  { id: 'escape', group: 'Everywhere', keys: 'Esc', combos: ['Escape'], when: ['settings', 'jobs', 'confirm', 'toolbar', 'help', 'drag', 'popover'], label: "Close Settings, Operations, a pane's settings or this list; leave the top bar; cancel a drag" },
 ];
 
 export const EDITOR_SECTIONS = ['Help', 'Save and run', 'Editing', 'Files', 'Search in files', 'Tabs and split', 'Drag and drop', 'Vim'];
@@ -266,8 +270,25 @@ export const HINTS = {
     { keys: 'Alt+P', label: 'pick pane', tiled: true },
     { keys: 'Alt+T', label: 'float', tiled: true },
     { keys: 'Alt+W', label: 'close', tiled: true },
-    { keys: 'Alt+S', label: 'settings' },
+    { keys: 'Alt+U / F10', label: 'menu bar' },
+    { keys: 'Alt+0', label: 'top bar' },
+    { keys: 'Alt+A', label: 'operations' },
+    { keys: 'Alt+I / S', label: 'settings' },
     { keys: '?', label: 'help' },
+  ],
+  toolbar: [
+    { keys: 'H / L / arrows', label: 'top bar buttons' },
+    { keys: 'Space / Enter', label: 'press' },
+    { keys: 'Alt+I', label: 'settings' },
+    { keys: 'Alt+A', label: 'operations' },
+    { keys: 'Esc', label: 'back to window' },
+  ],
+  jobs: [
+    { keys: 'J / K / arrows', label: 'buttons & minimize' },
+    { keys: 'Space / Enter', label: 'press' },
+    { keys: 'c', label: 'clear done' },
+    { keys: 'Alt+Shift+HJKL', label: 'move panel' },
+    { keys: 'Alt+A / Esc', label: 'minimize' },
   ],
   'split-move': [
     { keys: 'Alt+Shift+HJKL', label: 'pick the window to split with' },
@@ -288,10 +309,15 @@ export const HINTS = {
     { keys: 'Esc', label: 'close' },
   ],
   popover: [
-    { keys: 'HJKL', label: 'controls' },
-    { keys: 'Space', label: 'press / open' },
-    { keys: 'Alt+,', label: 'close' },
+    { keys: 'J / K / ↑↓', label: 'items' },
+    { keys: 'H / L / ←→', label: 'menus / controls' },
+    { keys: 'Space / Enter', label: 'select' },
     { keys: 'Esc', label: 'close' },
+  ],
+  confirm: [
+    { keys: 'H / L / ←→', label: 'Cancel / Confirm' },
+    { keys: 'Space / Enter', label: 'press' },
+    { keys: 'Esc', label: 'cancel' },
   ],
   help: [
     { keys: 'type', label: 'filter' },
@@ -377,16 +403,58 @@ export function matches(e, combo) {
 // Contexts that are the workspace with something extra: every workspace
 // binding (Alt+hjkl and the rest) applies in them too, plus their own.
 // ('scanner-filter' is a box in a dialog, not the workspace: only its own keys.)
-const WORKSPACE_LIKE = new Set(['editor', 'editor-files', 'scanner', 'scanner-table', 'scanner-head', 'gatt', 'gatt-panel', 'events', 'events-table', 'events-head']);
+const WORKSPACE_LIKE = new Set(['toolbar', 'editor', 'editor-files', 'scanner', 'scanner-table', 'scanner-head', 'gatt', 'gatt-panel', 'events', 'events-table', 'events-head']);
 
 // A context that is another one plus more: everything bound there applies
 // here too (the editor's file list is still the editor -- Ctrl+S, Alt+B).
 const INHERITS = { 'editor-files': 'editor' };
 
+// Dynamic context hints registered at runtime by PEX UIs and windows (via
+// app.ui.registerHints / keys.registerHints). Stored separately from static
+// HINTS so unloading a PEX UI leaves zero residue.
+const CUSTOM_HINTS = new Map();       // contextId -> Array|{keys,label} | () => Array
+const CUSTOM_WORKSPACE = new Set();   // contextIds added as workspace-like
+const CUSTOM_INHERITS = new Map();    // contextId -> parentContextId
+
+export function registerContextHints(contextId, hints, { inherit = null, workspaceLike = true } = {}) {
+  if (!contextId || (typeof hints !== 'function' && !Array.isArray(hints))) return () => {};
+  CUSTOM_HINTS.set(contextId, hints);
+  if (workspaceLike) CUSTOM_WORKSPACE.add(contextId);
+  else CUSTOM_WORKSPACE.delete(contextId);
+  if (inherit) CUSTOM_INHERITS.set(contextId, inherit);
+  else CUSTOM_INHERITS.delete(contextId);
+  return () => unregisterContextHints(contextId);
+}
+
+export function unregisterContextHints(contextId) {
+  const had = CUSTOM_HINTS.delete(contextId);
+  CUSTOM_WORKSPACE.delete(contextId);
+  CUSTOM_INHERITS.delete(contextId);
+  return had;
+}
+
+export function hasContextHints(contextId) {
+  return CUSTOM_HINTS.has(contextId);
+}
+
+function resolveHints(context) {
+  const dyn = CUSTOM_HINTS.get(context);
+  if (dyn !== undefined) {
+    try {
+      const list = typeof dyn === 'function' ? dyn() : dyn;
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+  return HINTS[context] || [];
+}
+
 function applies(b, context) {
   const w = Array.isArray(b.when) ? b.when : [b.when];
-  return w.includes('always') || w.includes(context) || (INHERITS[context] && w.includes(INHERITS[context])) ||
-    (WORKSPACE_LIKE.has(context) && w.includes('workspace'));
+  const parent = INHERITS[context] || CUSTOM_INHERITS.get(context);
+  return w.includes('always') || w.includes(context) || (parent && w.includes(parent)) ||
+    ((WORKSPACE_LIKE.has(context) || CUSTOM_WORKSPACE.has(context)) && w.includes('workspace'));
 }
 
 // A context's own bindings come before the workspace's it inherits, so one
@@ -412,10 +480,11 @@ export class Keys {
     isTabs:      () => boolean — hides the tiled-only hints
     hintEl:      the banner element
   */
-  constructor({ actions, getContext, getNavRoots, isTabs, hintEl }) {
+  constructor({ actions, getContext, getNavRoots, onPopoverKey, isTabs, hintEl }) {
     this._actions = actions;
     this._escOwners = new WeakMap();    // text field -> (e) => took it?
     this._getContext = getContext;
+    this._onPopoverKey = onPopoverKey || null;
     // An armed context that owns the keyboard ahead of everything but the
     // dropdown. `sticky` ones last until something ends them (a key released,
     // Esc); the rest own exactly the next keystroke.
@@ -641,6 +710,13 @@ export class Keys {
       const aeSel = ae?.tagName === 'SELECT' ? ae : ae?._select || null;
       if ((e.code === 'Space' || e.code === 'Enter') && !e.shiftKey && aeSel) {
         handled = this.dropdown.open(aeSel);
+      } else if (e.code === 'ArrowDown' && !e.shiftKey && ae?.classList?.contains('ed-m') && context !== 'popover') {
+        ae.click();
+        handled = true;
+        this._markKeyboardUser();
+      } else if (context === 'popover' && this._onPopoverKey?.(e)) {
+        handled = true;
+        this._markKeyboardUser();
       } else if (this.nav.handle(e)) {
         handled = true;
         this._markKeyboardUser();
@@ -663,6 +739,22 @@ export class Keys {
     this._escOwners.set(el, fn);
   }
 
+  // Register contextual hints for a window or PEX UI sub-context.
+  // Returns a disposer that removes them and refreshes the hint bar.
+  registerHints(contextId, hints, opts) {
+    const off = registerContextHints(contextId, hints, opts);
+    this.refreshHint();
+    return () => { off(); this.refreshHint(); };
+  }
+
+  unregisterHints(contextId) {
+    if (unregisterContextHints(contextId)) this.refreshHint();
+  }
+
+  hasHints(contextId) {
+    return hasContextHints(contextId);
+  }
+
   // Rebuilds the banner for the current context. Cheap enough to call from
   // every focus change and layout pass: it compares the text it would
   // render and touches the DOM only when that changed.
@@ -670,9 +762,9 @@ export class Keys {
     if (!this._hint) return;
     const context = this.context();
     const tabs = this._isTabs();
-    const items = (HINTS[context] || []).filter((h) => !(h.tiled && tabs));
+    const items = resolveHints(context).filter((h) => h && !(h.tiled && tabs));
     const show = this.keyboardUser && items.length > 0;
-    const sig = show ? `${context}|${tabs}` : '';
+    const sig = show ? `${context}|${tabs}|${items.map((h) => `${h.keys}:${h.label}`).join('\0')}` : '';
     if (sig === this._lastHint) return;
     this._lastHint = sig;
     this._hint.hidden = !show;

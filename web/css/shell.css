@@ -711,7 +711,12 @@ body[data-kbd] .app-dialog .modal:focus-visible {
 }
 
 body[data-kbd] .modal-body :focus-visible,
-body[data-kbd] .tile-head :focus-visible {
+body[data-kbd] .modal-header :focus-visible,
+body[data-kbd] .tile-head :focus-visible,
+body[data-kbd] .btgw-bar :focus-visible,
+body[data-kbd] .um-bar :focus-visible,
+body[data-kbd] .pane-bar :focus-visible,
+body[data-kbd] #toolbar :focus-visible {
   outline: 2px solid var(--green);
   outline-offset: 1px;
 }

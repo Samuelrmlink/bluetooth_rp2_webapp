@@ -53,6 +53,7 @@ export class Popover {
     this._el = document.createElement('div');
     this._el.id = 'pane-popover';
     this._el.className = 'pane-popover';
+    this._el.tabIndex = -1;
     this._el.hidden = true;
 
     this._chrome = document.createElement('div');
@@ -250,6 +251,10 @@ export class Popover {
     return this._el.dataset.pane || '';
   }
 
+  handleKey(e) {
+    return this.isOpen && typeof this._onKey === 'function' ? !!this._onKey(e) : false;
+  }
+
   _applyMode() {
     const mobile = isMobileSheet();
     this._sheetMode = mobile;
@@ -267,6 +272,7 @@ export class Popover {
   open(anchor, content, paneId = '', opts = {}) {
     if (this.isOpen) this.close();
     this._onClose = opts.onClose || null;
+    this._onKey = opts.onKey || null;
     this._anchor = anchor;
     this._scrollers = [];
     for (let a = anchor?.parentElement; a; a = a.parentElement) this._scrollers.push(a);
@@ -283,8 +289,9 @@ export class Popover {
     this._applyMode();
     this.reposition();
     if (!this._sheetMode) {
-      const first = this._body.querySelector('input, select, button, [tabindex]:not([tabindex="-1"])');
-      first?.focus({ preventScroll: true });
+      const first = [...this._body.querySelectorAll('input:not([type="hidden"]), select, button, [tabindex]:not([tabindex="-1"])')]
+        .find((el) => !el.disabled && !el.hidden && !el.closest('[hidden]'));
+      (first || this._el).focus({ preventScroll: true });
     }
     return true;
   }
@@ -292,6 +299,7 @@ export class Popover {
   close() {
     if (!this.isOpen) return false;
     const anchor = this._anchor;
+    this._onKey = null;
     if (this._content && this._home) {
       this._content.hidden = true;
       this._home.appendChild(this._content);

@@ -28,10 +28,10 @@ import { luaShown } from '../settings/caps.js';
 import { initialState, handle as vimHandle, modeLabel, clampNormal, searchMatches } from '../editor/vim.js';
 import { copyText } from '../clipboard.js';
 import { openCellMenu } from '../controls/cellmenu.js';
-import { fileMenuItems, fileInfo, dirInfo, folderSize, sizeInfo, sizeProgressInfo, formatSizeErrors } from '../editor/filemenu.js';
+import { fileMenuItems, fileInfo, dirInfo, folderSize, sizeInfo, sizeProgressInfo, formatSizeErrors, isKnownFile } from '../editor/filemenu.js';
 import { pexNameOf, pexFileName, pexHomeOnSd, pexHomePaths, pexRunningPaths, isPexFile, startPex, stopPex } from '../editor/pexrun.js';
 import { buildIdOf } from '../editor/pexmap.js';
-import { PexPartition, PEX_PART, mergePartition } from '../editor/pexpart.js';
+import { PexPartition, PEX_PART, mergePartition, partitionActions } from '../editor/pexpart.js';
 import { buildButtonState, projectBuildItems } from '../editor/pexfile.js';
 import { LongPress } from '../editor/longpress.js';
 import { RestoreDialog } from '../editor/restore.js';
@@ -336,6 +336,7 @@ export class EditorWindow {
       this.registerVirtualTab(path, spec);
     }
 
+    this._disposePartHints = this.app.ui?.registerHints?.('editor-pexpart', () => this._pexPartHints(), { inherit: 'editor' }) || null;
     this._applySidebar(this.app.prefs.sidebar);
     this._barLive = true;
     this._renderTitle();
@@ -497,12 +498,14 @@ export class EditorWindow {
       onRemove: (name) => this._pexUninstall(name),
       onStart: (name) => this._pexStart(name),
       onStop: (name) => this._pexStop(name),
+      onToggle: (name) => this._pexToggleConfirm(name),
     });
     v.vtabHost = document.createElement('div');
     v.vtabHost.className = 'ed-vtab-host';
     v.vtabHost.hidden = true;
     surface.appendChild(v.vtabHost);
     v.core.readOnly = true;
+    this._vimSyncInputLock(v);
     const ta = v.core.ta;
     // Whichever half is touched or focused is the one keys and toolbar act on.
     el.addEventListener('pointerdown', () => this._focusGroup(id), true);
@@ -812,6 +815,7 @@ export class EditorWindow {
       v.core.setFind(null);
       this._partSig = '';
       this._paintPartition();
+      this.app.ui?.refreshHints?.();
       return;
     }
     if (p && this._vtabs?.has(p)) {
@@ -829,6 +833,7 @@ export class EditorWindow {
       if (vt.el.parentElement !== v.vtabHost) v.vtabHost.replaceChildren(vt.el);
       v.vtabHost.hidden = false;
       vt.inst?.onShow?.();
+      this.app.ui?.refreshHints?.();
       return;
     }
     v.vtabHost.hidden = true;
@@ -845,6 +850,7 @@ export class EditorWindow {
     }
     v.core.setValue(b.binary ? '' : b.text, b.lang);
     v.core.readOnly = b.binary;
+    this._vimSyncInputLock(v);
     if (force) v.saved.delete(p);
     else v.core.restoreView(v.saved.get(p));
     v.vcur = clampNormal(v.core.value, v.core.ta.selectionStart);
@@ -1049,12 +1055,18 @@ export class EditorWindow {
 
   // --- vim ---------------------------------------------------------------------
 
+  _vimSyncInputLock(v = this.v) {
+    if (!v) return;
+    v.core.inputLocked = this.vimOn && v.vst.mode !== 'insert';
+  }
+
   onPrefs(prefs) {
     this._renderBar();
     if (!!prefs.vim === this.vimOn) return;
     this.vimOn = !!prefs.vim;
     for (const v of this.views.values()) {
       v.vst = initialState();
+      this._vimSyncInputLock(v);
       const p = v.core.ta.selectionStart;
       v.core.ta.setSelectionRange(p, p);
       v.painted = null;
@@ -1100,6 +1112,7 @@ export class EditorWindow {
       this._ins = { index: h.length, text: this.core.value, sel: [this.core.ta.selectionStart, this.core.ta.selectionEnd] };
     }
     this.vst = r.state;
+    this._vimSyncInputLock(this.v);
     if (r.edit) this.core.replaceRange(r.edit.from, r.edit.to, r.edit.insert);
     if (!nowInsert && this._ins) {
       if (wasInsert) {
@@ -1250,6 +1263,7 @@ export class EditorWindow {
   }
 
   _vimPaintSel() {
+    this._vimSyncInputLock(this.v);
     const ta = this.core.ta;
     const t = ta.value;
     const c = Math.max(0, Math.min(this.vcur, t.length));
@@ -1275,11 +1289,39 @@ export class EditorWindow {
 
   // Active editor window -> the 'editor' context: the workspace bindings
   // plus the editor's own (Ctrl+S, F5, Alt+B).
-  // In the file list, its own keys (the hint bar shows them); everything the
-  // editor binds still applies there (keys.js: 'editor-files' inherits 'editor').
+  // In the file list, its own keys (the hint bar shows them); on the PEX
+  // partition tab, its registered 'editor-pexpart' hints apply. Both inherit
+  // 'editor' so editor shortcuts still work there.
   context() {
-    return this._files.hasAttribute('data-nav-active') && this._files.contains(document.activeElement)
-      ? 'editor-files' : 'editor';
+    if (this._files.hasAttribute('data-nav-active') && this._files.contains(document.activeElement)) {
+      return 'editor-files';
+    }
+    if (this.path === PEX_PART && this.v?.part?.shown) {
+      return 'editor-pexpart';
+    }
+    if (this.path && this._vtabs?.has(this.path)) {
+      const vt = this._vtabs.get(this.path);
+      const ctx = vt?.inst?.context?.();
+      if (ctx) return ctx;
+      if (this.keys?.hasHints?.(this.path)) return this.path;
+    }
+    return 'editor';
+  }
+
+  _pexPartHints() {
+    const name = this._selectedPexName();
+    const act = name ? this._pexStateFor(name) : null;
+    const spaceLabel = !act ? 'start / stop module'
+      : act.state === 'running' ? `stop ${name}`
+        : act.start ? `start ${name}` : 'start / stop module';
+    return [
+      { keys: 'J / K / ↑↓', label: 'modules & buttons' },
+      { keys: 'Space / Enter', label: spaceLabel },
+      { keys: 'F5 / Shift+F5', label: 'start / stop' },
+      { keys: 'Ctrl+H', label: 'files' },
+      { keys: 'Alt+[ ]', label: 'tabs' },
+      { keys: 'Alt+HJKL', label: 'focus window' },
+    ];
   }
 
   action(id) {
@@ -1319,6 +1361,11 @@ export class EditorWindow {
   }
 
   focusText() {
+    if (this.path === PEX_PART && this.v?.part?.shown) {
+      this.v.part.focusDefault();
+      this.app.ui?.refreshHints?.();
+      return;
+    }
     this.core.focus();
     this._vimSync();
   }
@@ -1381,6 +1428,8 @@ export class EditorWindow {
 
   dispose() {
     this.onHide();
+    this._disposePartHints?.();
+    this._disposePartHints = null;
     this.menuBar?.destroy?.();
     for (const off of this._wsOffs || []) off?.();
     this._wsOffs = [];
@@ -2162,12 +2211,64 @@ export class EditorWindow {
 
   async _pexUninstall(name) {
     if (!name) return;
-    if (!confirm(`Uninstall ${name} from the PEX partition? The .pex file stays. A running copy has to be stopped and unloaded first.`)) return;
+    const ok = await (this.app.ui?.confirm
+      ? this.app.ui.confirm({
+          title: `Uninstall ${name}?`,
+          message: `Uninstall ${name} from the PEX partition? The .pex file stays. A running copy has to be stopped and unloaded first.`,
+          ok: `Uninstall ${name}`,
+          danger: true,
+        })
+      : Promise.resolve(confirm(`Uninstall ${name} from the PEX partition? The .pex file stays. A running copy has to be stopped and unloaded first.`)));
+    if (!ok) return;
     return this._pexRun(`Uninstalling ${name}`, async (job) => {
       job.set(`Uninstalling ${name}`, 0.45);
       await this.ws.call('pex.uninstall', { name });
       return `Uninstalled ${name}`;
     });
+  }
+
+  _pexStateFor(name) {
+    if (!name) return null;
+    const inst = (this.pexPart?.modules || []).find((m) => m.name === name) || null;
+    let state = '';
+    for (const [path, st] of Object.entries(this.pexStates || {})) {
+      if (pexNameOf(path) === name) { state = st; break; }
+    }
+    if (!state && Array.isArray(this.pexList?.modules)) {
+      const lm = this.pexList.modules.find((m) => m && m.name === name);
+      if (lm?.state) state = lm.state;
+    }
+    const mod = inst || (state ? { name, loaded: true } : null);
+    if (!mod) return null;
+    return { ...partitionActions(mod, state), inst, mod };
+  }
+
+  async _pexToggleConfirm(name) {
+    if (!name) return;
+    this._selectPex(name);
+    const act = this._pexStateFor(name);
+    if (!act) return;
+    if (act.state === 'running') {
+      const ok = await (this.app.ui?.confirm
+        ? this.app.ui.confirm({
+            title: `Stop ${name}?`,
+            message: `Stop and unload PEX module "${name}"?`,
+            ok: `Stop ${name}`,
+            danger: true,
+          })
+        : Promise.resolve(confirm(`Stop and unload PEX module "${name}"?`)));
+      if (ok) await this._pexStop(name);
+    } else if (act.start) {
+      const ok = await (this.app.ui?.confirm
+        ? this.app.ui.confirm({
+            title: `Start ${name}?`,
+            message: `Start PEX module "${name}"${act.inst ? ' from the PEX partition' : ''}?`,
+            ok: `Start ${name}`,
+            danger: false,
+          })
+        : Promise.resolve(confirm(`Start PEX module "${name}"?`)));
+      if (ok) await this._pexStart(name);
+    }
   }
 
   async _pexCompact() {
@@ -2191,10 +2292,12 @@ export class EditorWindow {
     });
   }
 
-  // A .pex (and a gzipped copy) opens its menu. Editable files still open a tab.
+  // Known editable/previewable files open a tab; .pex and unknown files open
+  // the file's context menu (same as pressing 'm'), where Open is still offered.
   // The toolbar still follows the selected module: see _activePex.
   _activateFile(path) {
     if (isPexFile(path)) { this._rowMenu(path); return; }
+    if (!this.buffers.has(path) && !isKnownFile(path)) { this._rowMenu(path); return; }
     return this.open(path);
   }
 
@@ -2209,6 +2312,7 @@ export class EditorWindow {
   }
 
   _activePex() {
+    if (this.path === PEX_PART && this._pexFocus) return this._pexFocus;
     const selected = pexNameOf(this.tree?.sel);
     if (selected) return selected;
     const open = pexNameOf(this.path);
@@ -2217,6 +2321,7 @@ export class EditorWindow {
   }
 
   _selectedPexName() {
+    if (this.path === PEX_PART && this._pexFocus) return this._pexFocus;
     return pexNameOf(this.tree?.sel) || this._pexFocus || null;
   }
 
@@ -2239,7 +2344,9 @@ export class EditorWindow {
     b.fresh = false;
     this._openBuffer(PEX_PART, { force: true });
     if (!this.pexPart) this._poll();
-    this._say('PEX partition. Select a module. Start and Stop run that installed copy. Uninstall removes it. Pack slides the rest together.');
+    this.v?.part?.focusDefault?.();
+    this.app.ui?.refreshHints?.();
+    this._say('PEX partition. Select a module. Space starts or stops it. Uninstall removes it. Pack slides the rest together.');
     return true;
   }
 
@@ -2257,6 +2364,7 @@ export class EditorWindow {
     for (const v of this.views.values()) {
       if (v.shown === PEX_PART && v.part) v.part.show(this.pexPart, { selected, states, list });
     }
+    this.app.ui?.refreshHints?.();
   }
 
   _act_pexpart() { return this.open(PEX_PART); }
@@ -3508,6 +3616,7 @@ export class EditorWindow {
     this._openBuffer(name, { force: true });
     // A new file starts in insert mode: there is nothing to move over yet.
     this.vst = { ...this.vst, mode: 'insert' };
+    this._vimSyncInputLock(this.v);
     this.vcur = 0;
     this._say(`New file — Ctrl+S writes ${name} to the device`);
     this.tree.invalidate();
@@ -3694,107 +3803,6 @@ export class EditorWindow {
     }
     this._saveBlob(new Blob([out]), name);
     job.done(`Downloaded ${name}`);
-  }
-
-  openExportPopover(path = this.path, anchor = null) {
-    if (!path || this._isVirtual(path)) return;
-    if (!this._exportPop) {
-      const pop = document.createElement('div');
-      pop.className = 'pane-settings ed-export-pop';
-      pop.hidden = true;
-      pop.style.minWidth = '250px';
-      pop.innerHTML = `
-        <div class="row" style="font-weight:600;margin-bottom:6px;word-break:break-all" data-role="path"></div>
-        <div class="row" style="margin-bottom:6px;gap:8px;align-items:center">
-          <label style="min-width:52px">Format</label>
-          <select data-role="fmt" style="flex:1"></select>
-        </div>
-        <div class="row" style="margin-bottom:6px;gap:8px;align-items:center">
-          <label style="min-width:52px">Speed</label>
-          <select data-role="speed" style="flex:1"></select>
-        </div>
-        <div class="dim" data-role="via" style="margin-bottom:8px;font-size:11px"></div>
-        <div class="row" style="justify-content:flex-end;gap:6px">
-          <button type="button" class="pane-btn" data-role="cancel">Cancel</button>
-          <button type="button" class="pane-btn" data-role="go">Download</button>
-        </div>`;
-      const fmtSel = pop.querySelector('[data-role="fmt"]');
-      for (const f of Object.values(EXPORT_FORMATS)) {
-        const opt = document.createElement('option');
-        opt.value = f.id;
-        opt.textContent = f.label;
-        fmtSel.appendChild(opt);
-      }
-      const speedSel = pop.querySelector('[data-role="speed"]');
-      for (const m of Object.values(PACE_MODES)) {
-        const opt = document.createElement('option');
-        opt.value = m.id;
-        opt.textContent = m.id === 'auto' ? 'Auto (Adaptive)' : `${m.label} (${Math.round(m.maxBytesPerSec / 1024)} KB/s)`;
-        speedSel.appendChild(opt);
-      }
-      pop.querySelector('[data-role="cancel"]').addEventListener('click', () => this.app.popover?.close());
-      pop.querySelector('[data-role="go"]').addEventListener('click', () => {
-        const target = pop.dataset.path;
-        const format = fmtSel.value || 'raw';
-        const paceMode = speedSel.value || 'auto';
-        this.app.popover?.close();
-        if (target) this.startBackgroundExport(target, { format, paceMode });
-      });
-      this.el.appendChild(pop);
-      this._exportPop = pop;
-    }
-
-    const pop = this._exportPop;
-    pop.dataset.path = path;
-    pop.querySelector('[data-role="path"]').textContent = _peerTabs ? `${path} [${_peerTabs}]` : path;
-    const t = this.ws?.transport || 'ws';
-    const viaNote = t === 'ble' ? 'Paced over BLE (zero extra sockets)'
-      : t === 'serial' ? 'Paced over Serial (zero extra sockets)'
-      : this.app?.prefs?.preferHttpBulk ? 'Paced HTTP Range slices (16–48 KiB)'
-      : 'Paced over existing WebSocket (zero extra sockets)';
-    pop.querySelector('[data-role="via"]').textContent = viaNote;
-    const hostAnchor = (anchor && anchor.isConnected) ? anchor : (this._titlebar || this.el);
-    this.app.popover?.open(hostAnchor, pop, 'editor-export');
-  }
-
-  startBackgroundExport(path, { format = 'raw', paceMode = 'auto' } = {}) {
-    if (!path || this._isVirtual(path)) return null;
-    const filename = suggestedFilename(path, format);
-    const pacer = new TransferPacer({ mode: paceMode });
-    const ac = new AbortController();
-    const initialVia = this.ws?.transport === 'ble' ? 'BLE'
-      : this.ws?.transport === 'serial' ? 'Serial'
-      : this.app?.prefs?.preferHttpBulk ? 'HTTP Range' : 'WS';
-    const handle = getTransferBar().track({
-      filename,
-      via: initialVia,
-      pacer,
-      abortController: ac,
-    });
-    const run = exportBoardFile({
-      path,
-      peer: _peerTabs || '',
-      app: this.app,
-      ws: this.ws,
-      format,
-      paceMode,
-      pacer,
-      signal: ac.signal,
-      onProgress: (p) => handle.update(p),
-    }).then((res) => {
-      if (res.aborted) {
-        handle.aborted();
-        this._say(`Cancelled export of ${filename}`);
-      } else if (!res.ok) {
-        handle.fail(jobError(res.error));
-        this._say(`Export failed (${filename}): ${jobError(res.error)}`, 'err');
-      } else {
-        handle.done(`Saved ${res.filename} (${bytes(res.outputBytes)})`);
-        this._say(`Exported ${res.filename} (${bytes(res.outputBytes)} via ${res.via})`);
-      }
-      return res;
-    });
-    return run;
   }
 
   async uploadWs(files, dir = this.tree.currentDir, node) {

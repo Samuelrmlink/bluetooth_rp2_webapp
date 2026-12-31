@@ -115,6 +115,11 @@ function isWsNotFound(e) {
     || /\bnot[_\s]found\b|\benoent\b/i.test(String(e?.message || ''));
 }
 
+function isWsBusy(e) {
+  return e?.code === 'busy' || e?.code === 'peer_fwd_busy'
+    || /\bbusy\b/i.test(String(e?.message || e?.error || ''));
+}
+
 function mapWsFsErr(e) {
   if (e?.name === 'AbortError' || e?.aborted) return { ok: false, aborted: true, error: 'aborted' };
   const code = String(e?.code || '').toLowerCase();
@@ -165,10 +170,12 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       const fb = getFallback();
       if (unsupported.has('fs.list') && fb) return fb.list(dir);
       try {
+        const sdPath = isSdPath(clean);
+        const listRetries = (transport === 'ws' && sdPath && fb) ? 12 : 40;
         const rawEntries = [];
         let offset = 0;
         for (let guard = 0; guard < 1000; guard++) {
-          const r = await callWsRetryBusy('fs.list', { path: clean, offset, max: 64 });
+          const r = await callWsRetryBusy('fs.list', { path: clean, offset, max: 64 }, listRetries);
           const batch = Array.isArray(r?.entries) ? r.entries : (Array.isArray(r?.files) ? r.files : []);
           for (const entry of batch) {
             if (!entry || !entry.name) continue;
@@ -190,7 +197,6 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
             break;
           }
         }
-        const sdPath = isSdPath(clean);
         let files = rawEntries;
         if (!clean && sdOn) {
           files = files.filter((f) => f.name !== SD_ROOT).concat([{ name: SD_ROOT, dir: true, sd: true }]);
@@ -200,6 +206,10 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       } catch (e) {
         if (isWsUnknownOp(e)) {
           unsupported.add('fs.list');
+          const curFb = getFallback();
+          if (curFb) return curFb.list(dir);
+        }
+        if (transport === 'ws' && isSdPath(clean) && isWsBusy(e)) {
           const curFb = getFallback();
           if (curFb) return curFb.list(dir);
         }
@@ -215,17 +225,25 @@ export function createWsFsBackend(wsApi, { transport = 'ws', fallback = null } =
       let gzTried = false;
       const isPeerView = !!(wsApi && wsApi._node);
       const isSlow = transport === 'ble' || transport === 'serial';
-      const maxInflight = isSlow ? 1 : (isPeerView ? 6 : 12);
-      const readRaw = (isSlow || isSdPath(clean))
+      const sdPath = isSdPath(clean);
+      // Firmware's SD job slot is single-slot: keep SD reads strictly sequential (maxInflight=1)
+      // so concurrent offsets do not thrash or stall the SD state machine.
+      const maxInflight = (isSlow || sdPath) ? 1 : (isPeerView ? 6 : 12);
+      const readRaw = (isSlow || sdPath)
         ? FILE_RAW
         : (isPeerView ? FILE_PEER_READ_RAW : FILE_READ_RAW);
-      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: readRaw, pacer, maxInflight });
+      const busyCap = (transport === 'ws' && sdPath && fb) ? 24 : undefined;
+      let r = await readChunks(callWs, clean, { signal, onProgress: prog, raw: readRaw, pacer, maxInflight, ...(busyCap ? { busyCap } : {}) });
       if (!r.ok && r.aborted) return { ok: false, aborted: true, error: 'aborted' };
       if (!r.ok && isWsUnknownOp(r)) {
         unsupported.add('fs.read');
         const curFb = getFallback();
         if (curFb) return curFb.readFileStream(path, { signal, onProgress, raw });
         return mapWsFsErr(r);
+      }
+      if (!r.ok && transport === 'ws' && sdPath && isWsBusy(r)) {
+        const curFb = getFallback();
+        if (curFb) return curFb.readFileStream(path, { signal, onProgress, raw });
       }
       if (!r.ok && !raw && !isGz(clean) && isWsNotFound(r)) {
         gzTried = true;

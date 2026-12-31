@@ -186,3 +186,37 @@ test('G jumps to the end and the view follows; gg back to the top; jumps far dow
   await page.keyboard.type(':1\n');
   expect((await view()).top).toBe(0);
 });
+
+test('non-insert vim modes lock textarea readOnly/inputmode to suppress OS press-and-hold accent picker', async ({ page }) => {
+  await ready(page);
+  await open(page, 'lua/ac_pulse.lua');
+
+  // Normal mode: textarea is readonly + inputmode=none so macOS press-and-hold (e.g. holding k) repeats normally
+  expect(await ta(page).evaluate((el) => ({ ro: el.readOnly, im: el.getAttribute('inputmode') }))).toEqual({ ro: true, im: 'none' });
+
+  // Holding j down then holding k up (repeating keydown) moves lines cleanly
+  await keys(page, '5j');
+  const lineAfterDown = await ta(page).evaluate((el) => el.value.slice(0, el.selectionStart).split('\n').length);
+  expect(lineAfterDown).toBe(6);
+  await ta(page).evaluate((el) => {
+    for (let i = 0; i < 4; i++) {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', repeat: i > 0, bubbles: true, cancelable: true }));
+    }
+  });
+  const lineAfterHoldK = await ta(page).evaluate((el) => el.value.slice(0, el.selectionStart).split('\n').length);
+  expect(lineAfterHoldK).toBe(2);
+
+  // Entering insert mode unlocks textarea immediately so typing works normally
+  await keys(page, 'i');
+  await expect(mode(page)).toHaveText('-- INSERT --');
+  expect(await ta(page).evaluate((el) => ({ ro: el.readOnly, im: el.getAttribute('inputmode') }))).toEqual({ ro: false, im: null });
+
+  // Leaving insert mode locks textarea again
+  await keys(page, '<Esc>');
+  await expect(mode(page)).toHaveText('-- NORMAL --');
+  expect(await ta(page).evaluate((el) => ({ ro: el.readOnly, im: el.getAttribute('inputmode') }))).toEqual({ ro: true, im: 'none' });
+
+  // Turning Vim mode off unlocks textarea
+  await page.evaluate(() => window.__btgwApp.setPref('vim', false));
+  expect(await ta(page).evaluate((el) => ({ ro: el.readOnly, im: el.getAttribute('inputmode') }))).toEqual({ ro: false, im: null });
+});

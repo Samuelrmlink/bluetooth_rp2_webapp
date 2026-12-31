@@ -21,6 +21,7 @@ function build(app) {
       <button type="button" class="pane-btn cf-ok">OK</button>
     </div>`;
   const d = app.registerDialog(new Dialog({ id: 'confirm-dlg', title: 'Confirm', body }));
+  d.context = () => 'confirm';
   const end = (ok) => {
     const r = resolveFn;
     resolveFn = null;
@@ -46,6 +47,7 @@ export function askConfirm(app, { title = 'Confirm', message = '', ok = 'OK', da
   return new Promise((resolve) => {
     resolveFn = resolve;
     dlg.open();
-    setTimeout(() => dlg.q('.cf-cancel').focus(), 0);
+    dlg.q('.cf-cancel').focus({ preventScroll: true });
+    setTimeout(() => { if (dlg.isOpen && !dlg.panel.contains(document.activeElement)) dlg.q('.cf-cancel').focus({ preventScroll: true }); }, 0);
   });
 }

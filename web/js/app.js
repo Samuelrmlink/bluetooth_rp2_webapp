@@ -26,6 +26,7 @@ import { Bus } from './bus.js';
 import { Layout } from './tiles.js';
 import { LayoutManager } from './layout.js';
 import { Keys } from './keys.js';
+import { controlsIn } from './nav.js';
 import { Popover } from './popover.js';
 import { createUiKit } from './controls/ui.js';
 import { SettingsModal } from './modals/settings.js';
@@ -893,6 +894,7 @@ class App {
     if (this._visible.has(id)) w.win.onHide?.();
     this._visible.delete(id);
     w.win.dispose?.();
+    this.keys?.unregisterHints?.(id);
     this.windows.delete(id);
     this._layout.removePane(id);
     w.el.remove();
@@ -1192,7 +1194,8 @@ class App {
     const settings = this.settingsModal;
     const dirs = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] };
     const move = (dir) => {
-      if (this.getContext() === 'settings') {
+      const ctx = this.getContext();
+      if (ctx === 'settings' || ctx === 'jobs') {
         const [dx, dy] = dirs[dir];
         (this.activeDialog() || settings).nudge(dx * NUDGE_PX, dy * NUDGE_PX);
       } else {
@@ -1200,7 +1203,8 @@ class App {
       }
     };
     const resize = (axis, sign) => {
-      if (this.getContext() === 'settings') {
+      const ctx = this.getContext();
+      if (ctx === 'settings' || ctx === 'jobs') {
         (this.activeDialog() || settings).resizeBy(axis === 'x' ? sign * RESIZE_PX : 0, axis === 'y' ? sign * RESIZE_PX : 0);
       } else {
         layout.resizeActive(axis, sign);
@@ -1260,7 +1264,8 @@ class App {
       ),
       float: () => layout.toggleFloat(),
       close: () => {
-        if (this.getContext() === 'settings') this._closeSettingsByKey();
+        const ctx = this.getContext();
+        if (ctx === 'settings' || ctx === 'jobs') this._closeSettingsByKey();
         else layout.close();
       },
       'pick-pane': () => layout.focusPicker(),
@@ -1273,13 +1278,18 @@ class App {
           settings.open();
         }
       },
+      operations: () => this._toggleOperations(),
+      menubar: () => this._toggleWindowMenuBar(),
+      toolbar: () => this._toggleToolbar(),
+      'jobs-clear': () => this._getJobList()?.clearDone(),
       help: () => this.helpModal.toggle(),
       escape: () => {
         const ctx = this.getContext();
         if (ctx === 'help') this.helpModal.escape();
         else if (ctx === 'drag') layout.cancelDrag();
         else if (ctx === 'popover') this.popover.close();
-        else if (ctx === 'settings') this._closeSettingsByKey();
+        else if (ctx === 'toolbar') this._layout.focus(this._layout.activeId, { dom: true });
+        else if (ctx === 'settings' || ctx === 'jobs' || ctx === 'confirm') this._closeSettingsByKey();
       },
     };
     // Window-specific actions (the editor's save/run/sidebar) are looked up on
@@ -1297,9 +1307,12 @@ class App {
       actions,
       getContext: () => this.getContext(),
       getNavRoots: () => this.getNavRoots(),
+      onPopoverKey: (e) => this.popover.handleKey(e),
       isTabs: () => layout.mode === 'tabs',
       hintEl: document.getElementById('keyhint'),
     });
+    for (const [id, hints, opts] of this._pendingHints || []) this.keys.registerHints(id, hints, opts);
+    this._pendingHints = null;
     for (const [, w] of this.windows) w.win.attachKeys?.(this.keys);
   }
 
@@ -1307,8 +1320,9 @@ class App {
     const ctx = this.getContext();
     if (ctx === 'help') return [this.helpModal.panel];
     if (ctx === 'popover') return [this.popover.el];
+    if (ctx === 'toolbar') return [document.getElementById('toolbar')];
     const dlg = this.activeDialog();
-    if (dlg && (ctx === 'settings' || ctx === 'scanner-filter')) return [dlg.panel];
+    if (dlg && (ctx === 'settings' || ctx === 'jobs' || ctx === 'confirm' || ctx === 'scanner-filter')) return [dlg.panel];
     if (ctx === 'settings') return [this.settingsModal.panel];
     const roots = [this._layout.activeEl()];
     if (this._layout.mode === 'tabs') roots.push(document.getElementById('tabbar'));
@@ -1323,10 +1337,81 @@ class App {
     // the 'settings' context, unless it names one of its own.
     const dlg = this.activeDialog();
     if (dlg) return dlg.context?.() || 'settings';
-    // A window may claim a context of its own while it has focus (the editor
-    // does, so its bindings and banner apply only there).
-    const w = this.windows.get(this._layout?.activeEl()?.dataset.pane || '')?.win;
-    return w?.context?.() || 'workspace';
+    const tb = document.getElementById('toolbar');
+    if (tb && tb.contains(document.activeElement)) return 'toolbar';
+    // A window (core or PEX UI) may claim a context or have registered hints
+    // under its pane id — active only while navigation is within that window.
+    const activeEl = this._layout?.activeEl();
+    const paneId = activeEl?.dataset.pane || '';
+    const ae = document.activeElement;
+    const inWin = !!(activeEl && (!ae || ae === document.body || activeEl.contains(ae)));
+    if (inWin) {
+      const w = this.windows.get(paneId)?.win;
+      const custom = w?.context?.();
+      if (custom) return custom;
+      if (paneId && this.keys?.hasHints?.(paneId)) return paneId;
+    }
+    return 'workspace';
+  }
+
+  _getJobList() {
+    return this.jobList || this.windows.get('editor')?.win?.jobList || null;
+  }
+
+  _toggleOperations() {
+    const jl = this._getJobList();
+    if (jl) {
+      jl.toggle();
+      if (!jl.dlg.isOpen && (!document.activeElement || document.activeElement === document.body)) {
+        this._layout.focus(this._layout.activeId, { dom: true });
+      }
+      return;
+    }
+    const dlg = (this.dialogs || []).find((d) => d._overlay?.id === 'jobs-dlg');
+    if (dlg) {
+      dlg.toggle();
+      return;
+    }
+    if (this.features?.load && this.features.table?.files) {
+      this.features.load('files', this).then(() => {
+        const loaded = this._getJobList();
+        if (loaded && !loaded.dlg.isOpen) loaded.toggle();
+      }).catch(() => {});
+    }
+  }
+
+  _toggleWindowMenuBar() {
+    const tile = this._layout?.activeEl();
+    if (!tile) return;
+    const bar = tile.querySelector('[role="menubar"], .btgw-bar, .um-bar, .pane-bar');
+    if (!bar) return;
+    const ae = document.activeElement;
+    if (ae && bar.contains(ae)) {
+      const back = this._menuBarBack;
+      this._menuBarBack = null;
+      if (back && back.isConnected && tile.contains(back) && !bar.contains(back)) {
+        back.focus({ preventScroll: true });
+      } else {
+        this._layout.focus(this._layout.activeId, { dom: true });
+      }
+      return;
+    }
+    this._menuBarBack = ae && tile.contains(ae) ? ae : null;
+    const items = controlsIn([bar]);
+    const target = items.find((el) => el.classList?.contains('ed-m')) || items[0];
+    target?.focus?.({ preventScroll: true });
+  }
+
+  _toggleToolbar() {
+    const tb = document.getElementById('toolbar');
+    if (!tb) return;
+    if (tb.contains(document.activeElement)) {
+      this._layout.focus(this._layout.activeId, { dom: true });
+      return;
+    }
+    const items = controlsIn([tb]);
+    const target = items[0] || document.getElementById('settings-btn');
+    target?.focus?.({ preventScroll: true });
   }
 
   registerDialog(d) { (this.dialogs ||= []).push(d); return d; }
@@ -1361,13 +1446,19 @@ class App {
     if (this._layout.mode === 'tabs') { this._cycleTab(step); return; }
     const ring = this._layout.ring().map((id) => ({ kind: 'win', id }));
     if (this.settingsModal.isOpen) ring.push({ kind: 'settings' });
+    const jl = this._getJobList();
+    if (jl?.dlg?.isOpen) ring.push({ kind: 'jobs' });
     if (!ring.length) return;
+    const ctx = this.getContext();
     let i = ring.findIndex((r) =>
-      (this.getContext() === 'settings' ? r.kind === 'settings' : r.kind === 'win' && r.id === this._layout.activeId));
+      (ctx === 'settings' ? r.kind === 'settings'
+        : ctx === 'jobs' ? r.kind === 'jobs'
+          : r.kind === 'win' && r.id === this._layout.activeId));
     if (i < 0) i = 0;
     const n = ring.length;
     const next = ring[(((i + step) % n) + n) % n];
     if (next.kind === 'settings') this.settingsModal.focusPanel();
+    else if (next.kind === 'jobs') jl._focusInitial();
     else this._layout.focus(next.id, { dom: true });
   }
 

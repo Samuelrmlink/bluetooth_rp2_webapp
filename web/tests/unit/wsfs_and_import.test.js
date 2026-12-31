@@ -614,3 +614,92 @@ test('PeerHost learns a non-SMP board (btgw-fruitjam) via peer WS fs.*, loads gz
     else globalThis.window = origWindow;
   }
 });
+
+test('createWsFsBackend keeps SD fs.read strictly sequential (maxInflight=1)', async () => {
+  const payload = new Uint8Array(2048);
+  for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+  let inflight = 0;
+  let peakInflight = 0;
+  const mockWs = {
+    async call(op, params) {
+      assert.equal(op, 'fs.read');
+      inflight++;
+      if (inflight > peakInflight) peakInflight = inflight;
+      await new Promise((r) => setTimeout(r, 2));
+      inflight--;
+      const off = params.offset || 0;
+      const len = Math.min(params.len || 480, 480);
+      const slice = payload.subarray(off, off + len);
+      return {
+        path: params.path,
+        offset: off,
+        size: payload.length,
+        n: slice.length,
+        eof: off + slice.length >= payload.length,
+        data: b64encode(slice),
+      };
+    },
+  };
+  const backend = fs.createWsFsBackend(mockWs, { transport: 'ws' });
+  const r = await backend.readFileStream('sd/meter_logs/test.mlog');
+  assert.equal(r.ok, true);
+  assert.equal(r.bytes.length, payload.length);
+  assert.equal(peakInflight, 1, 'SD reads over WS must stay strictly sequential (maxInflight=1)');
+});
+
+test('createWsFsBackend falls back to HTTP on SD busy without permanently disabling WS', async () => {
+  let wsListCalls = 0;
+  let wsReadCalls = 0;
+  let busyMode = true;
+  const mockWs = {
+    async call(op, params) {
+      if (op === 'fs.list') {
+        wsListCalls++;
+        if (busyMode && String(params.path).startsWith('sd')) {
+          throw Object.assign(new Error('sd card is busy'), { code: 'busy' });
+        }
+        return { path: params.path, offset: 0, total: 1, more: false, entries: [{ name: 'ws_ok.txt', dir: false, size: 7 }] };
+      }
+      if (op === 'fs.read') {
+        wsReadCalls++;
+        if (busyMode && String(params.path).startsWith('sd')) {
+          throw Object.assign(new Error('sd card is busy'), { code: 'busy' });
+        }
+        return { path: params.path, offset: 0, size: 2, n: 2, eof: true, data: b64encode(new Uint8Array([65, 66])) };
+      }
+      throw Object.assign(new Error('unexpected'), { code: 'unknown_op' });
+    },
+  };
+  let fbListCalls = 0;
+  let fbReadCalls = 0;
+  const fallback = {
+    async list(dir) {
+      fbListCalls++;
+      return { ok: true, files: [{ name: 'b5068_1.mlog', dir: false, size: 3279492 }], sd: true };
+    },
+    async readFileStream(path) {
+      fbReadCalls++;
+      return { ok: true, bytes: new Uint8Array([1, 2, 3, 4]), total: 4, size: 4, decompressed: false };
+    },
+  };
+  const backend = fs.createWsFsBackend(mockWs, { transport: 'ws', fallback });
+
+  const listed = await backend.list('sd/meter_logs/022862');
+  assert.equal(listed.ok, true);
+  assert.equal(fbListCalls, 1, 'SD list busy over WS must fall back to HTTP');
+  assert.equal(listed.files[0].name, 'b5068_1.mlog');
+  assert.ok(wsListCalls >= 2, 'WS was retried before falling back');
+
+  const readRes = await backend.readFileStream('sd/meter_logs/022862/b5068_1.mlog');
+  assert.equal(readRes.ok, true);
+  assert.equal(fbReadCalls, 1, 'SD read busy over WS must fall back to HTTP');
+  assert.equal(readRes.bytes.length, 4);
+  assert.ok(wsReadCalls >= 2, 'WS fs.read was retried before falling back');
+
+  // Once SD is no longer busy, WS must still be used (not permanently added to unsupported).
+  busyMode = false;
+  const listed2 = await backend.list('sd/meter_logs/022862');
+  assert.equal(listed2.ok, true);
+  assert.equal(fbListCalls, 1, 'HTTP fallback not called when WS succeeds');
+  assert.equal(listed2.files[0].name, 'ws_ok.txt');
+});

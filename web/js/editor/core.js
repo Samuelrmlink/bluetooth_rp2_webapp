@@ -52,6 +52,8 @@ export class EditorCore {
     this.onCursor = null;          // (line, col) => void
     this._dirty = true;
     this._lines = 0;
+    this._readOnly = false;
+    this._inputLocked = false;
 
     this.ta.addEventListener('beforeinput', (e) => {
       // The context menu's Undo / Redo arrive here; route them to ours.
@@ -72,7 +74,7 @@ export class EditorCore {
     // Tab inserts two spaces rather than leaving the field -- inside an
     // editor, Tab is text. insertText keeps it on the native undo stack.
     this.ta.addEventListener('keydown', (e) => {
-      if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey && !this.readOnly) {
+      if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey && !this.readOnly && !this._inputLocked) {
         e.preventDefault();
         this.insert('  ');
         return;
@@ -165,8 +167,28 @@ export class EditorCore {
     else if (x + 3 * this._cw > sc.scrollLeft + sc.clientWidth) sc.scrollLeft = x + 3 * this._cw - sc.clientWidth;
   }
 
-  set readOnly(v) { this.ta.readOnly = !!v; }
-  get readOnly() { return this.ta.readOnly; }
+  _syncTaReadOnly() {
+    this.ta.readOnly = this._readOnly || this._inputLocked;
+    if (this._inputLocked && !this._readOnly) {
+      this.ta.setAttribute('inputmode', 'none');
+    } else {
+      this.ta.removeAttribute('inputmode');
+    }
+  }
+
+  set readOnly(v) { this._readOnly = !!v; this._syncTaReadOnly(); }
+  get readOnly() { return this._readOnly; }
+
+  // Suppress OS text-input/IME (notably macOS press-and-hold accent picker on
+  // k/l/e/...) while Vim is in a non-insert mode, without marking the buffer
+  // read-only so programmatic edits, undo/redo, keydown, and paste still run.
+  set inputLocked(v) {
+    const next = !!v;
+    if (next === this._inputLocked) return;
+    this._inputLocked = next;
+    this._syncTaReadOnly();
+  }
+  get inputLocked() { return this._inputLocked; }
 
   focus() { this.ta.focus({ preventScroll: true }); }
 

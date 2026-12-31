@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileMenuItems } from '../../js/editor/filemenu.js';
+import { fileMenuItems, isKnownFile } from '../../js/editor/filemenu.js';
 
 const ids = (items) => items.map((i) => i.id);
 
@@ -205,4 +205,13 @@ test('Calculate size stops cleanly when aborted via AbortSignal', async () => {
   }, 'lua', () => {}, { signal: ac.signal });
   assert.deepEqual(seen, ['lua', 'lua/a']);
   assert.equal(t.files, 0);
+});
+
+test('isKnownFile classifies editable text/code/config/image files vs unknown/binary files', () => {
+  for (const p of ['lua/a.lua', 'lua/a.lua.gz', 'index.html.gz', 'cfg/wifi.json', 'src/main.c', 'src/main.h', 'README.md', 'README', 'Pexfile', 'Makefile', '.config', 'logo.png', 'icon.svg', 'notes.txt', 'data.csv']) {
+    assert.equal(isKnownFile(p), true, `expected known: ${p}`);
+  }
+  for (const p of ['pex/anker.m33.pex', 'ota/fw.bin', 'sd/km003c.mencrypt', 'sd/capture.dat', 'backup.tar', 'archive.zip', 'mystery.xyz', 'sd/unknown_blob']) {
+    assert.equal(isKnownFile(p), false, `expected unknown: ${p}`);
+  }
 });

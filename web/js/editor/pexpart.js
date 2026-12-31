@@ -102,7 +102,7 @@ function el(tag, cls, text) {
 }
 
 export class PexPartition {
-  constructor(surface, { onPack, onUpload, onSelect, onRemove, onStart, onStop } = {}) {
+  constructor(surface, { onPack, onUpload, onSelect, onRemove, onStart, onStop, onToggle } = {}) {
     this.el = document.createElement('div');
     this.el.className = 'ed-pexpart';
     this.el.hidden = true;
@@ -113,6 +113,8 @@ export class PexPartition {
     this.onRemove = onRemove || (() => {});
     this.onStart = onStart || (() => {});
     this.onStop = onStop || (() => {});
+    this.onToggle = onToggle || null;
+    this._selected = null;
     this._fileIn = document.createElement('input');
     this._fileIn.type = 'file';
     this._fileIn.accept = '.pex';
@@ -139,16 +141,69 @@ export class PexPartition {
       const row = e.target.closest('[data-pex]');
       if (row?.dataset.pex) this.onSelect(row.dataset.pex);
     });
+    this.el.addEventListener('focusin', (e) => {
+      const row = e.target?.closest?.('tr[data-pex]');
+      if (row?.dataset.pex && row.dataset.pex !== this._selected) {
+        this.onSelect(row.dataset.pex);
+      }
+    });
+    this.el.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const row = e.target?.closest?.('tr[data-pex]');
+      if (!row?.dataset.pex) return;
+      if (e.code === 'Space' || e.code === 'Enter' || e.code === 'NumpadEnter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.onToggle) this.onToggle(row.dataset.pex);
+        else this.onSelect(row.dataset.pex);
+      }
+    });
   }
 
   get shown() { return !this.el.hidden; }
 
   hide() { this.el.hidden = true; }
 
+  focusDefault() {
+    if (this.el.hidden) return false;
+    const target = this.el.querySelector('tr[data-pex].is-sel')
+      || this.el.querySelector('tr[data-pex]')
+      || this.el.querySelector('.ed-px-head button:not(:disabled):not([hidden])');
+    target?.focus?.({ preventScroll: true });
+    return !!target;
+  }
+
   // list: pex.list (the modules in RAM and the pool), shown under the map.
   show(info, { selected = null, states = null, list = null } = {}) {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    let snap = null;
+    if (ae && this.el.contains(ae)) {
+      const row = ae.closest?.('tr[data-pex]');
+      if (row?.dataset.pex) {
+        snap = { kind: 'row', name: row.dataset.pex, loaded: !!row.closest('.ed-px-loaded') };
+      } else if (ae.tagName === 'BUTTON') {
+        const cls = ['ed-px-start', 'ed-px-stop', 'ed-px-remove', 'ed-px-upload', 'ed-px-pack'].find((c) => ae.classList.contains(c));
+        if (cls) snap = { kind: 'btn', cls };
+      }
+    }
+    this._selected = selected;
     this.el.hidden = false;
     this.el.replaceChildren(...this._nodes(info, selected, states || {}), ...this._loaded(info, list, selected));
+    if (snap) {
+      let next = null;
+      if (snap.kind === 'row') {
+        const sel = `[data-pex="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(snap.name) : snap.name}"]`;
+        next = this.el.querySelector(`${snap.loaded ? 'table.ed-px-loaded' : 'table.ed-px-table:not(.ed-px-loaded)'} tr${sel}`)
+          || this.el.querySelector(`tr${sel}`)
+          || this.el.querySelector('tr[data-pex]');
+      } else if (snap.kind === 'btn') {
+        const same = this.el.querySelector(`.${snap.cls}`);
+        next = same && !same.disabled && !same.hidden ? same
+          : this.el.querySelector('.ed-px-head button:not(:disabled):not([hidden])')
+            || this.el.querySelector('tr[data-pex]');
+      }
+      next?.focus?.({ preventScroll: true });
+    }
   }
 
   _loaded(info, list, selected) {
@@ -171,6 +226,8 @@ export class PexPartition {
     for (const r of rows) {
       const tr = document.createElement('tr');
       tr.dataset.pex = r.name;
+      tr.tabIndex = 0;
+      tr.setAttribute('aria-selected', String(r.name === selected));
       if (r.name === selected) tr.classList.add('is-sel');
       for (const v of [r.name, r.state || '—', r.version || '—', r.where || '—', bytes(r.code), bytes(r.rw), r.installed ? 'yes' : 'no']) {
         tr.appendChild(el('td', '', String(v)));
@@ -262,6 +319,8 @@ export class PexPartition {
     for (const rowMod of m.modules) {
       const tr = document.createElement('tr');
       tr.dataset.pex = rowMod.name;
+      tr.tabIndex = 0;
+      tr.setAttribute('aria-selected', String(rowMod.name === selected));
       if (rowMod.name === selected) tr.classList.add('is-sel');
       const rowAct = partitionActions(rowMod, states[rowMod.name]);
       for (const v of [rowMod.name, rowAct.state || '—', rowMod.version, bytes(rowMod.offset), bytes(rowMod.size), bytes(rowMod.code), bytes(rowMod.rw),

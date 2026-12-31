@@ -22,7 +22,23 @@
 //            top folder has none of copy, rename, or delete.
 //
 // The path itself is added by the menu as the last item, and copies.
-import { isGz, canCompress, imageKind } from '../gz.js';
+import { isGz, plainName, canCompress, imageKind } from '../gz.js';
+
+// Files the editor opens directly when selected in the file tree (known text /
+// source / config / doc formats and previewable images, plain or gzipped).
+// Unknown extensions and binary artifacts open the file context menu instead
+// (same as pressing 'm'), where Open is still offered explicitly.
+const KNOWN_TEXT_EXT = /\.(lua|js|mjs|cjs|ts|mts|jsx|tsx|json|jsonc|jsonl|html?|css|scss|xml|svg|md|markdown|txt|rst|csv|tsv|yaml|yml|toml|ini|cfg|conf|env|properties|c|h|cc|cpp|cxx|hpp|hh|s|asm|py|sh|bash|zsh|fish|cmake|mk|ld|map|log|diff|patch|kconfig|defconfig|webmanifest|pem|crt|pub|sql|glsl|wgsl)$/i;
+const KNOWN_BASENAMES = /^(pexfile|makefile|gnumakefile|cmakelists\.txt|kconfig|readme|license|copying|changelog|version|dockerfile|vagrantfile|\.config|\.gitignore|\.gitattributes|\.editorconfig|\.env)$/i;
+
+export function isKnownFile(path) {
+  const plain = plainName(path);
+  if (!plain) return false;
+  if (imageKind(plain)) return true;
+  if (KNOWN_TEXT_EXT.test(plain)) return true;
+  const base = plain.split('/').pop() || '';
+  return KNOWN_BASENAMES.test(base);
+}
 
 const onSd = (p) => /^sd(\/|$)/.test(p || '');
 

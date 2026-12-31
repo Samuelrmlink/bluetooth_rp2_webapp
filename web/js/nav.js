@@ -53,8 +53,9 @@ export function controlsIn(roots) {
       // match CONTROL whatever their tabindex, so it is asked here.
       if (el.getAttribute('tabindex') === '-1') continue;
       // A modal's title-bar close button is what Esc does; keep it out of
-      // the walk so entering a panel lands on its first real control.
-      if (el.closest('.modal-header')) continue;
+      // the walk so entering a panel lands on its first real control, unless
+      // the button explicitly opts in (e.g. Operations' Minimize button).
+      if (el.closest('.modal-header') && !el.hasAttribute('data-nav-include')) continue;
       const r = el.getBoundingClientRect();
       if (r.width === 0 && r.height === 0) continue;
       out.push(el);
