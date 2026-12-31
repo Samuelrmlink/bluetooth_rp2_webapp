@@ -485,8 +485,12 @@ static void add_identity(pex_jw_t *w, sess_t *s, int with_hex, const uint8_t *bo
     }
 }
 
+static PEX_PTR_TABLE anker_emit s_emit_ops = {
+    NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex
+};
+
 static int emit_full(sess_t *s, const uint8_t *body, size_t n, uint32_t seq, int cached) {
-    anker_emit em = { NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex };
+    anker_emit em = s_emit_ops;
     for (int pass = 0; pass < 2; pass++) {
         pex_jw_t w;
         pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
@@ -552,7 +556,7 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
             s->last_body_len = (uint16_t)n;
             /* Keep samp[] updated when Pebble UI is available/mounted (or first sample) so watch gets live C1000/A2687 telemetry without a browser open */
             if (s_dyn && (s_dyn->pui.any_mounted || s_pui_avail || !s->samp[0].used)) {
-                anker_emit em = { NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex };
+                anker_emit em = s_emit_ops;
                 pex_jw_t w;
                 pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
                 pex_jw_obj(&w, NULL);
@@ -610,7 +614,7 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
 
     if (n_emit > 0 || s->rb_dirty != 0 || s->force_emit) {
         uint32_t next_seq = s->seq + 1;
-        anker_emit em = { NULL, em_str, em_i64, em_num, em_bool, em_obj, em_end, em_hex };
+        anker_emit em = s_emit_ops;
         pex_jw_t w;
         pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
         pex_jw_obj(&w, NULL);
@@ -3940,7 +3944,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("anker.pair", op_pair, NULL);
         pex_bus_op("anker.pui_act", op_pui_act, NULL);
         if (pex_avail(pex_bus_declare_events)) {
-            static const pex_ev_desc_t k_evs[] = {
+            static PEX_PTR_TABLE pex_ev_desc_t k_evs[] = {
                 { "profile.anker.telemetry",   PEX_EV_MED,   0u },
                 { "profile.anker.gone",        PEX_EV_STATE, 0u },
                 { "profile.anker.devices",     PEX_EV_STATE, 0u },

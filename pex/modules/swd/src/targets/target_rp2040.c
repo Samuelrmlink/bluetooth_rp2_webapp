@@ -1,7 +1,8 @@
+#include "pex.h"
 #include "rp2_flash.h"
 #include <stddef.h>
 
-static const rp2_chip_cfg_t s_cfg = {
+static PEX_PTR_TABLE rp2_chip_cfg_t s_cfg = {
     .family             = "rp2040",
     .chip_part          = 0x0002u,
     .default_flash_size = 2048u * 1024u,
@@ -57,7 +58,7 @@ static int rp2040_reset(adiv5_ctx_t *dap, int halt_after, int use_nreset) {
     return rp2_reset(dap, &s_cfg, halt_after, use_nreset);
 }
 
-static const swd_target_ops_t s_rp2040 = {
+static PEX_PTR_TABLE swd_target_ops_t s_rp2040 = {
     .name           = "rp2040",
     .targetsel      = 0x01002927u,
     .ap_base        = 0u,

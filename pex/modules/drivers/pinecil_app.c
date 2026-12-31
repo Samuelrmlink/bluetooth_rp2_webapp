@@ -396,7 +396,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     case PEX_INIT:
         pex_bus_op("pinecil.set_temp", op_set_temp, NULL);
         if (pex_avail(pex_bus_declare_events)) {
-            static const pex_ev_desc_t k_evs[] = {
+            static PEX_PTR_TABLE pex_ev_desc_t k_evs[] = {
                 { "profile.pinecil.telemetry", PEX_EV_MED, 0u },
             };
             (void)pex_bus_declare_events(k_evs, 1u);

@@ -6,6 +6,9 @@
 #define snprintf pex_snprintf
 #else
 #include <stdio.h>
+#ifndef PEX_PTR_TABLE
+#define PEX_PTR_TABLE
+#endif
 #endif
 #include <string.h>
 
@@ -125,7 +128,7 @@ static uint8_t p160_quant_ch_dw(const anker_pui_dev_t *d, uint8_t ch, uint32_t d
 }
 
 static const char *ak_style_name(uint8_t st) {
-    static const char *const k_st[9] = {
+    static PEX_PTR_TABLE const char *k_st[9] = {
         "Solid 1px", "Solid 1px", "Solid 2px", "Dashed",
         "Dotted", "Dots", "Line+Dots", "Bars", "Step"
     };
@@ -159,13 +162,13 @@ typedef struct {
     uint8_t     def_color;
 } ak_ch_spec_t;
 
-static const ak_ch_spec_t K_C1000_CH[3] = {
+static PEX_PTR_TABLE ak_ch_spec_t K_C1000_CH[3] = {
     { "Input",  1u, 2u, COL_GREEN  },
     { "Output", 3u, 3u, COL_YELLOW },
     { "Solar",  5u, 7u, COL_CYAN   },
 };
 
-static const ak_ch_spec_t K_P160_CH[4] = {
+static PEX_PTR_TABLE ak_ch_spec_t K_P160_CH[4] = {
     { "Total", 1u, 2u, COL_ORANGE },
     { "C1",    4u, 3u, COL_CYAN   },
     { "C2",    4u, 1u, COL_GREEN  },
@@ -354,7 +357,7 @@ static const char *port_state_str(uint8_t st, uint16_t w) {
 }
 
 static const char *ambient_name(uint8_t v) {
-    static const char *const k[] = { "Off", "Low", "Med", "High", "SOS" };
+    static PEX_PTR_TABLE const char *k[] = { "Off", "Low", "Med", "High", "SOS" };
     return (v < 5u) ? k[v] : "Off";
 }
 
@@ -371,7 +374,7 @@ static const char *p160_mode_name(uint8_t m) {
 }
 
 static const char *p160_soff_name(uint8_t v) {
-    static const char *const k[] = { "30s", "1m", "5m", "30m", "12h" };
+    static PEX_PTR_TABLE const char *k[] = { "30s", "1m", "5m", "30m", "12h" };
     return (v < 5u) ? k[v] : "5m";
 }
 
@@ -1817,7 +1820,7 @@ int anker_pui_slot_mount(anker_pui_t *p, uint8_t slot) {
 }
 
 static void unmount_c1000_screens(anker_pui_t *p, const char *base) {
-    static const char *const k_sub[] = {
+    static PEX_PTR_TABLE const char *k_sub[] = {
         "", "/menu", "/usb", "/inverter", "/charging",
         "/display", "/system", "/graph", "/graph/opts",
         "/graph/y", "/graph/y0", "/graph/y1", "/graph/y2"
@@ -1830,7 +1833,7 @@ static void unmount_c1000_screens(anker_pui_t *p, const char *base) {
 }
 
 static void unmount_p160_screens(anker_pui_t *p, const char *base) {
-    static const char *const k_sub[] = {
+    static PEX_PTR_TABLE const char *k_sub[] = {
         "", "/menu", "/graph", "/graph/opts",
         "/graph/y", "/graph/y0", "/graph/y1", "/graph/y2", "/graph/y3"
     };
@@ -2152,7 +2155,7 @@ static int handle_p160_act(anker_pui_t *p, uint8_t slot, const char *base,
     case ACT_P160_G_C1:
     case ACT_P160_G_C2:
     case ACT_P160_G_C3: {
-        static const char *const k_n[4] = { "Total W", "C1 W", "C2 W", "C3 W" };
+        static PEX_PTR_TABLE const char *k_n[4] = { "Total W", "C1 W", "C2 W", "C3 W" };
         uint8_t bit = (uint8_t)(act_id - ACT_P160_G_TOTAL);
         uint8_t cur = d->p160_gmask ? (uint8_t)(d->p160_gmask & 0x0Fu) : 0x03u;
         uint8_t nm = (uint8_t)(cur ^ (1u << bit));
@@ -2423,7 +2426,7 @@ static int handle_c1000_act(anker_pui_t *p, uint8_t slot, const char *base,
     case ACT_GRAPH_IN:
     case ACT_GRAPH_OUT:
     case ACT_GRAPH_SOLAR: {
-        static const char *const k_n[3] = { "Input W", "Output W", "Solar W" };
+        static PEX_PTR_TABLE const char *k_n[3] = { "Input W", "Output W", "Solar W" };
         uint8_t bit = (uint8_t)(act_id - ACT_GRAPH_IN);
         uint8_t cur = d->graph_mask ? (uint8_t)(d->graph_mask & 0x07u) : 0x07u;
         uint8_t nm = (uint8_t)(cur ^ (1u << bit));

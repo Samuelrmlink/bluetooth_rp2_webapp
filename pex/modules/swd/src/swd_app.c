@@ -1060,7 +1060,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         if (rc < 0) { return rc; }
         (void)swd_stream_register();
         if (pex_avail(pex_bus_declare_events)) {
-            static const pex_ev_desc_t k_evs[] = {
+            static PEX_PTR_TABLE pex_ev_desc_t k_evs[] = {
                 { "swd.rtt.attached", PEX_EV_STATE, 0u },
                 { "swd.rtt.up",       PEX_EV_BURST, 0u },
                 { "swd.rtt.log",      PEX_EV_MED,   0u },

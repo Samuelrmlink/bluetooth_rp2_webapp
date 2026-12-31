@@ -57,8 +57,7 @@ endif()
 if(CONFIG_SWD_TARGET_LFS)
     list(APPEND _swd_srcs
         ${_swd_dir}/src/swd_lfs.c
-        ${_swd_dir}/../../../src/fs/littlefs/lfs.c
-        ${_swd_dir}/../../../src/fs/littlefs/lfs_util.c)
+        ${_swd_dir}/../../../src/fs/littlefs/lfs.c)
 endif()
 
 if(CONFIG_SWD_TARGET_SAMD21)
@@ -138,7 +137,7 @@ set(_swd_cflags -include ${_swd_gen}/swd_autoconf.h)
 set(_swd_incs ${_swd_dir}/include ${_swd_dir}/src ${_swd_gen})
 if(CONFIG_SWD_TARGET_LFS)
     list(APPEND _swd_cflags
-        -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NAME_MAX=255 -DLFS_COOPERATIVE_MOUNT)
+        -DLFS_CONFIG=swd_lfs_config.h -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NAME_MAX=255 -DLFS_COOPERATIVE_MOUNT)
     list(APPEND _swd_incs ${_swd_dir}/../../../src/fs/littlefs)
 endif()
 # A c5/c6 reloc module takes R_RISCV_32 only (no switch jump tables) and runs

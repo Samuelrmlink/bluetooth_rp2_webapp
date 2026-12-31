@@ -530,7 +530,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     switch (reason) {
     case PEX_INIT:
         if (pex_avail(pex_bus_declare_events)) {
-            static const pex_ev_desc_t k_evs[] = {
+            static PEX_PTR_TABLE pex_ev_desc_t k_evs[] = {
                 { "profile.ws2812.telemetry", PEX_EV_MED,   0u },
                 { "profile.ws2812.gone",      PEX_EV_STATE, 0u },
             };

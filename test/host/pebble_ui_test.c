@@ -1870,6 +1870,155 @@ static void test_focus_lease_stream_dedup_and_deadband(void) {
     CHK(g_evt_count == 1);
 }
 
+/* ---- 12. Compact Non-PSRAM Low-RAM Mode (28 screens, 6 widgets, 0 meters, right-sized strings) ---- */
+
+typedef struct {
+    size_t live_bytes;
+    size_t peak_bytes;
+    size_t live_allocs;
+} track_alloc_t;
+
+static void *track_alloc_fn(size_t sz, void *ctx) {
+    track_alloc_t *ta = (track_alloc_t *)ctx;
+    size_t *raw = (size_t *)malloc(sizeof(size_t) + sz);
+    if (!raw) return NULL;
+    raw[0] = sz;
+    ta->live_bytes += sz;
+    ta->live_allocs++;
+    if (ta->live_bytes > ta->peak_bytes) ta->peak_bytes = ta->live_bytes;
+    return (void *)(raw + 1);
+}
+
+static void track_free_fn(void *p, void *ctx) {
+    if (!p) return;
+    track_alloc_t *ta = (track_alloc_t *)ctx;
+    size_t *raw = ((size_t *)p) - 1;
+    ta->live_bytes -= raw[0];
+    ta->live_allocs--;
+    free(raw);
+}
+
+static void test_compact_low_ram_mode(void) {
+    static pui_core_t st;
+    static pui_screen_t screens[PUI_COMPACT_SCREENS];
+    static pui_widget_t widgets[PUI_COMPACT_WIDGETS];
+    track_alloc_t ta = { 0u, 0u, 0u };
+    pui_core_bufs_t bufs = {
+        .screens     = screens,
+        .max_screens = PUI_COMPACT_SCREENS,
+        .widgets     = widgets,
+        .max_widgets = PUI_COMPACT_WIDGETS,
+        .meters      = NULL,
+        .max_meters  = PUI_COMPACT_METERS,
+        .alloc_fn    = track_alloc_fn,
+        .free_fn     = track_free_fn,
+        .alloc_ctx   = &ta,
+    };
+
+    pui_core_init_ext(&st, &bufs, mock_emit, NULL, NULL);
+    CHK(st.max_screens == PUI_COMPACT_SCREENS);
+    CHK(st.max_widgets == PUI_COMPACT_WIDGETS);
+    CHK(st.max_meters == 0u && st.meters == NULL);
+
+    char reply[1024];
+    /* Boot state: /sys screen + sys/status widget work cleanly */
+    int n = pui_core_dispatch(&st, "pui.status", "{}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply));
+    CHK(strstr(reply, "\"screens\":1") != NULL);
+    CHK(strstr(reply, "\"widgets\":1") != NULL);
+    CHK(strstr(reply, "\"mounts\":1") != NULL);
+
+    /* Home deck & /sys open work */
+    n = pui_core_dispatch(&st, "pui.home", "{}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply));
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/sys\"}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply));
+
+    /* All meter APIs and RPCs are safe no-ops / ENOENT when meters == NULL */
+    pui_core_set_meter_meta_slot(&st, 0u, "KM003C", "SN-0", 100u, 10u, true, 100u, 10u);
+    pui_core_feed_meter_slot(&st, 0u, 5000u, 1000u, 0u, 0u, 5000u);
+    pui_core_push_meter_hist_slot(&st, 0u, 5000u, 1000u, 0u, 0u, 5000u);
+    pui_core_reset_meter_hist_slot(&st, 0u);
+    pui_core_set_archive_mode_slot(&st, 0u, true, "ARCH", 60u);
+    pui_core_refresh_graph_slot(&st, 0u, true);
+    pui_core_unmount_meter_slot(&st, 0u);
+    pui_core_tick(&st, 5000u, 45u, "OK", true);
+    CHK(pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0\"}", reply, sizeof reply) == -11);
+    CHK(pui_core_dispatch(&st, "pui.open", "{\"path\":\"/meter/m_0/y\"}", reply, sizeof reply) == -11);
+    CHK(pui_core_dispatch(&st, "pui.act", "{\"path\":\"/meter/m_0\",\"id\":20}", reply, sizeof reply) == -11);
+
+    /* Mount BOTH Anker SOLIX C1000 (13 screens) AND Prime 160W (9 screens) alongside /sys = 23 screens! */
+    g_ak_core = &st;
+    static anker_pui_t ap;
+    g_ak_pui = &ap;
+    anker_pui_init(&ap, test_ak_bus, test_ak_set, NULL);
+    anker_pui_seed_demo(&ap);
+    CHK(anker_pui_slot_mount(&ap, 0u) == 0);
+    configure_p160_slot1(&ap);
+    CHK(anker_pui_slot_mount(&ap, 1u) == 0);
+
+    n = pui_core_dispatch(&st, "pui.status", "{}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply));
+    CHK(strstr(reply, "\"screens\":23") != NULL);
+    CHK(strstr(reply, "\"widgets\":3") != NULL);
+    CHK(strstr(reply, "\"mounts\":3") != NULL);
+
+    /* Verify screens from BOTH devices open cleanly */
+    const char *check_paths[] = {
+        "/sys",
+        "/anker/c1000_0", "/anker/c1000_0/menu", "/anker/c1000_0/inverter",
+        "/anker/c1000_0/graph", "/anker/c1000_0/graph/y0",
+        "/anker/p160_1", "/anker/p160_1/menu",
+        "/anker/p160_1/graph", "/anker/p160_1/graph/y3"
+    };
+    for (size_t i = 0; i < sizeof(check_paths) / sizeof(check_paths[0]); i++) {
+        char req[96];
+        snprintf(req, sizeof req, "{\"path\":\"%s\"}", check_paths[i]);
+        n = pui_core_dispatch(&st, "pui.open", req, reply, sizeof reply);
+        CHK(n > 0 && is_valid_json(reply));
+    }
+
+    /* Right-sized dynamic strings + compact headers for 23 screens + 3 widgets stay well under 28 KB! */
+    size_t hdr_bytes = sizeof(pui_core_t) + sizeof(screens) + sizeof(widgets);
+    CHK(ta.live_bytes > 4000u && ta.live_bytes < 20000u);
+    CHK(hdr_bytes + ta.live_bytes < 28000u);
+
+    /* Empty-vals screen allocates 0 bytes for vals (vals == NULL, renders as {}) */
+    CHK(pui_core_set_screen(&st, "/empty_v", "{\"kind\":\"menu\",\"rows\":[]}", "{}") == 0);
+    n = pui_core_dispatch(&st, "pui.open", "{\"path\":\"/empty_v\"}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply) && strstr(reply, "\"v\":{}") != NULL);
+
+    /* Fill remaining spare slots up to PUI_COMPACT_SCREENS (28), 29th fails gracefully (-2) */
+    for (uint8_t i = 24u; i < PUI_COMPACT_SCREENS; i++) {
+        char sp[24];
+        snprintf(sp, sizeof sp, "/spare_%u", (unsigned)i);
+        CHK(pui_core_set_screen(&st, sp, "{\"kind\":\"canvas\",\"el\":[]}", "{}") == 0);
+    }
+    CHK(pui_core_set_screen(&st, "/overflow", "{\"kind\":\"canvas\",\"el\":[]}", "{}") == -2);
+    /* Updating an existing screen still succeeds (0) */
+    CHK(pui_core_set_screen(&st, "/anker/p160_1", "{\"kind\":\"canvas\",\"el\":[]}", "{}") == 0);
+
+    /* Widgets fill cleanly up to PUI_COMPACT_WIDGETS (6), 7th fails gracefully (-2) */
+    for (uint8_t i = 0; i < PUI_COMPACT_WIDGETS - 3u; i++) {
+        char wid[16];
+        snprintf(wid, sizeof wid, "w%u", (unsigned)i);
+        CHK(pui_core_set_widget(&st, "test", wid, wid, "compact", 1u, "/sys", "{\"el\":[]}", "{}") == 0);
+    }
+    CHK(pui_core_set_widget(&st, "test", "overflow", "ovf", "compact", 1u, "/sys", "{\"el\":[]}", "{}") == -2);
+
+    /* Verify live home & close work cleanly in compact mode */
+    pui_core_set_now_ms(&st, 10000u);
+    n = pui_core_dispatch(&st, "pui.home", "{}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply));
+    n = pui_core_dispatch(&st, "pui.close", "{}", reply, sizeof reply);
+    CHK(n > 0 && is_valid_json(reply));
+
+    /* Verify deinit frees 100% of dynamic string buffers (zero leaks) */
+    pui_core_deinit(&st);
+    CHK(ta.live_bytes == 0u && ta.live_allocs == 0u);
+    g_ak_core = NULL;
+}
+
 int main(void) {
     test_chan_framing();
     test_attached_only_empty_boot();
@@ -1882,6 +2031,7 @@ int main(void) {
     test_anker_remount_after_pui_restart();
     test_graph_yscale_and_line_style();
     test_focus_lease_stream_dedup_and_deadband();
+    test_compact_low_ram_mode();
     printf("pebble_ui_test: %d checks, 0 failed "
            "(empty_home=%zuB, 4dev_cold=%zuB, 4dev_warm=%zuB, max_screen=%zuB, max_act91=%zuB)\n",
            g_checks, g_empty_home_len, g_4dev_home_cold, g_4dev_home_warm,

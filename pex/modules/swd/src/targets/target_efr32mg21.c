@@ -1,7 +1,8 @@
+#include "pex.h"
 #include "efr32s2_flash.h"
 #include <stddef.h>
 
-static const efr32s2_cfg_t s_cfg = {
+static PEX_PTR_TABLE efr32s2_cfg_t s_cfg = {
     .family             = "efr32mg21",
     .flash_base         = 0x00000000u,
     .ram_base           = 0x20000000u,
@@ -54,7 +55,7 @@ static int efr32mg21_fill_lfs_stub(adiv5_ctx_t *dap, const swd_target_info_t *in
     return efr32s2_fill_lfs_stub(dap, info, &s_cfg, mb, stack_out);
 }
 
-static const swd_target_ops_t s_efr32mg21 = {
+static PEX_PTR_TABLE swd_target_ops_t s_efr32mg21 = {
     .name           = "efr32mg21",
     .targetsel      = 0u,
     .ap_base        = 0u,

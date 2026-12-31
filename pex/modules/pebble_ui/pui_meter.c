@@ -7,8 +7,8 @@
 #define snprintf pex_snprintf
 #else
 #include <stdio.h>
-#endif
 #include <string.h>
+#endif
 
 /* ---- Freestanding little-endian & JSON helpers ---- */
 

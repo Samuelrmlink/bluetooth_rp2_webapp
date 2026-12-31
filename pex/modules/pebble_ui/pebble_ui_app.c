@@ -21,8 +21,6 @@
 #include "pui_core.h"
 #include "pui_meter.h"
 
-#include <string.h>
-
 #define snprintf pex_snprintf
 
 PEX_META_STR("description", "Generic Dynamic Pebble UI Server & Dual-Role BLE Channel (PUI v1)");
@@ -77,12 +75,17 @@ typedef struct {
     uint32_t           sd_gen;
 } pui_meter_slot_ws_t;
 
-/* Dynamically allocated (PSRAM / pex_alloc_long) workspace so module BSS stays < 16 KB */
+/* Core + BLE framing slab allocated as one block (PSRAM full mode or compact heap mode). */
+typedef struct {
+    pui_core_t core;
+    char       tx_frame[PUI_CHAN_MAX_MSG + 1u];
+    char       rx_reply[PUI_CHAN_MAX_MSG + 1u];
+} pui_app_core_t;
+
+/* Lazily allocated USB meter + SD MROL workspace (PSRAM when available, 0 B without meters) */
 typedef struct {
     char               rpc_buf[8192];
     uint8_t            sd_buf[4096];
-    char               tx_frame[PUI_CHAN_MAX_MSG + 1u];
-    char               rx_reply[PUI_CHAN_MAX_MSG + 1u];
 
     /* Backfill / archive tail staging (up to 1024 samples x 5 channels, full-precision raw: mV/mA/10mW) */
     uint16_t           bf_ch[PUI_DEMO_CHANS][PUI_DEMO_HIST_MAX];
@@ -163,8 +166,11 @@ typedef struct {
     uint8_t       mask;
 } sd_pending_t;
 
+static pui_app_core_t *s_slab;
 static pui_core_t     *s_core;
+static pui_core_bufs_t s_core_bufs;
 static int             s_core_psram;
+static int             s_compact;
 static pui_meter_ws_t *s_mws;
 static int             s_mws_psram;
 static pui_chan_t      s_chan;
@@ -183,7 +189,7 @@ static int      s_sub_mode;
 static int      s_tx_retry_armed;
 static uint32_t s_tx_inflight_ms;
 
-static const pex_ev_desc_t K_PUI_EVENTS[] = {
+static PEX_PTR_TABLE pex_ev_desc_t K_PUI_EVENTS[] = {
     { "pui.patch",   PEX_EV_HIGH,  0u },
     { "pui.tree",    PEX_EV_STATE, 0u },
     { "pui.replace", PEX_EV_STATE, 0u },
@@ -193,7 +199,7 @@ static const pex_ev_desc_t K_PUI_EVENTS[] = {
     { "pui.status",  PEX_EV_STATE, 0u },
 };
 
-static const char *const K_PUI_OPS[] = {
+static const char K_PUI_OPS[][16] = {
     /* Top 11 core ops ordered first so all sibling drivers fit even on BUS_OPS=32 firmware */
     "pui.status",
     "pui.mount",
@@ -220,19 +226,41 @@ static void fmt_mac(const uint8_t a[6], char out[20]) {
              a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
-static void *alloc_prefer_psram(size_t sz, int *in_psram_out) {
-    *in_psram_out = 0;
-    void *p = NULL;
+static size_t align8(size_t n) {
+    return (n + 7u) & ~(size_t)7u;
+}
+
+static size_t calc_core_slab(uint8_t max_s, uint8_t max_w, uint8_t max_m,
+                             size_t *off_s, size_t *off_w, size_t *off_m) {
+    size_t o_s = align8(sizeof(pui_app_core_t));
+    size_t o_w = align8(o_s + (size_t)max_s * sizeof(pui_screen_t));
+    size_t o_m = align8(o_w + (size_t)max_w * sizeof(pui_widget_t));
+    size_t tot = align8(o_m + (size_t)max_m * sizeof(pui_meter_slot_t));
+    if (off_s) *off_s = o_s;
+    if (off_w) *off_w = o_w;
+    if (off_m) *off_m = o_m;
+    return tot;
+}
+
+static void *alloc_psram_only(size_t sz) {
     if (pex_has(PEX_GROUP_PSRAM) >= 0x00010000u &&
         pex_avail(pex_psram_info) && pex_avail(pex_psram_alloc)) {
         pex_psram_info_t pi;
         if (pex_psram_info(&pi) == PEX_OK && pi.present && pi.largest_free >= sz) {
-            p = pex_psram_alloc(sz);
-            if (p) *in_psram_out = 1;
+            return pex_psram_alloc(sz);
         }
     }
-    if (!p) p = pex_alloc_long(sz);
-    return p;
+    return NULL;
+}
+
+static void *alloc_prefer_psram(size_t sz, int *in_psram_out) {
+    *in_psram_out = 0;
+    void *p = alloc_psram_only(sz);
+    if (p) {
+        *in_psram_out = 1;
+        return p;
+    }
+    return pex_alloc_long(sz);
 }
 
 static void free_prefer_psram(void *p, int in_psram) {
@@ -241,17 +269,73 @@ static void free_prefer_psram(void *p, int in_psram) {
     else pex_free(p);
 }
 
+static bool ensure_mws(void) {
+    if (s_mws) return true;
+    if (!s_core || !s_core->meters || s_core->max_meters == 0u) return false;
+    s_mws = (pui_meter_ws_t *)alloc_prefer_psram(sizeof(*s_mws), &s_mws_psram);
+    if (!s_mws) return false;
+    memset(s_mws, 0, sizeof(*s_mws));
+    snprintf(s_mws->log_dir, sizeof s_mws->log_dir, "sd:/meter_logs");
+    return true;
+}
+
+static void *pui_psram_alloc_cb(size_t sz, void *ctx) {
+    (void)ctx;
+    return alloc_psram_only(sz);
+}
+
+static void pui_psram_free_cb(void *p, void *ctx) {
+    (void)ctx;
+    if (p && pex_avail(pex_psram_free)) pex_psram_free(p);
+}
+
+static void *pui_heap_alloc_cb(size_t sz, void *ctx) {
+    (void)ctx;
+    return pex_alloc_long(sz);
+}
+
+static void pui_heap_free_cb(void *p, void *ctx) {
+    (void)ctx;
+    if (p) pex_free(p);
+}
+
 static int alloc_state(void) {
-    if (!s_core) {
-        s_core = (pui_core_t *)alloc_prefer_psram(sizeof(*s_core), &s_core_psram);
-        if (!s_core) return PEX_ENOMEM;
+    if (s_slab) return PEX_OK;
+
+    uint8_t max_s = PUI_MAX_SCREENS;
+    uint8_t max_w = PUI_MAX_WIDGETS;
+    uint8_t max_m = PUI_MAX_METERS;
+    size_t off_s = 0u, off_w = 0u, off_m = 0u;
+    size_t full_sz = calc_core_slab(max_s, max_w, max_m, &off_s, &off_w, &off_m);
+
+    uint8_t *raw = (uint8_t *)alloc_psram_only(full_sz);
+    if (raw) {
+        s_core_psram = 1;
+        s_compact = 0;
+    } else {
+        /* PSRAM absent (or insufficient for full mode): compact low-RAM mode */
+        max_s = PUI_COMPACT_SCREENS;
+        max_w = PUI_COMPACT_WIDGETS;
+        max_m = PUI_COMPACT_METERS;
+        size_t compact_sz = calc_core_slab(max_s, max_w, max_m, &off_s, &off_w, &off_m);
+        raw = (uint8_t *)pex_alloc_long(compact_sz);
+        if (!raw) return PEX_ENOMEM;
+        s_core_psram = 0;
+        s_compact = 1;
     }
-    if (!s_mws) {
-        s_mws = (pui_meter_ws_t *)alloc_prefer_psram(sizeof(*s_mws), &s_mws_psram);
-        if (!s_mws) return PEX_ENOMEM;
-        memset(s_mws, 0, sizeof(*s_mws));
-        snprintf(s_mws->log_dir, sizeof s_mws->log_dir, "sd:/meter_logs");
-    }
+
+    s_slab = (pui_app_core_t *)raw;
+    s_core = &s_slab->core;
+    memset(&s_core_bufs, 0, sizeof s_core_bufs);
+    s_core_bufs.screens     = (max_s > 0u) ? (pui_screen_t *)(raw + off_s) : NULL;
+    s_core_bufs.max_screens = max_s;
+    s_core_bufs.widgets     = (max_w > 0u) ? (pui_widget_t *)(raw + off_w) : NULL;
+    s_core_bufs.max_widgets = max_w;
+    s_core_bufs.meters      = (max_m > 0u) ? (pui_meter_slot_t *)(raw + off_m) : NULL;
+    s_core_bufs.max_meters  = max_m;
+    s_core_bufs.alloc_fn    = s_core_psram ? pui_psram_alloc_cb : pui_heap_alloc_cb;
+    s_core_bufs.free_fn     = s_core_psram ? pui_psram_free_cb  : pui_heap_free_cb;
+    s_core_bufs.alloc_ctx   = NULL;
     return PEX_OK;
 }
 
@@ -259,12 +343,18 @@ static void sd_abort(void);
 
 static void free_state(void) {
     sd_abort();
+    if (s_core) {
+        pui_core_deinit(s_core);
+    }
     free_prefer_psram(s_mws, s_mws_psram);
     s_mws = NULL;
     s_mws_psram = 0;
-    free_prefer_psram(s_core, s_core_psram);
+    free_prefer_psram(s_slab, s_core_psram);
+    s_slab = NULL;
     s_core = NULL;
+    memset(&s_core_bufs, 0, sizeof s_core_bufs);
     s_core_psram = 0;
+    s_compact = 0;
 }
 
 /* ---- Formatting helpers for sessions menu & labels ---- */
@@ -487,7 +577,7 @@ static void sd_finish(bool ok) {
         return;
     }
 
-    if (ok && s_core && s_mws && slot < PUI_MAX_METERS &&
+    if (ok && s_core && s_core->meters && s_mws && slot < s_core->max_meters &&
         gen == s_mws->slots[slot].sd_gen) {
         pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
         if (kind == SD_JOB_BACKFILL_LIVE && !sw->viewing_archive && s_mws->bf_count > 0u) {
@@ -584,7 +674,8 @@ static void sd_step_once(int rc) {
             if (bs == 0u) bs = 1u;
             s_sd.bucket_s = bs;
         }
-        if (s_sd.kind == SD_JOB_LOAD_ARCHIVE && sw->viewing_archive && s_core) {
+        if (s_sd.kind == SD_JOB_LOAD_ARCHIVE && sw->viewing_archive &&
+            s_core && s_core->meters && s_sd.slot < s_core->max_meters) {
             uint32_t dur_s = pui_meter_calc_mrol_dur_s(&s_sd.hdr, s_sd.file_size);
             if (dur_s > 0u) {
                 for (uint8_t i = 0; i < sw->n_arch_sessions && i < PUI_MAX_SESS_ROWS; i++) {
@@ -813,7 +904,7 @@ static void on_ram_sec_bucket(uint32_t vbus_mv, uint32_t ibus_ma,
 }
 
 static void load_live_ram_and_sd_backfill_slot(uint8_t slot) {
-    if (!s_core || !s_mws || slot >= PUI_MAX_METERS) return;
+    if (!s_core || !s_core->meters || !s_mws || slot >= s_core->max_meters) return;
     pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
     if (!sw->attached) return;
 
@@ -846,7 +937,8 @@ static void load_live_ram_and_sd_backfill_slot(uint8_t slot) {
 static int on_core_hist_req_slot(uint8_t slot, uint32_t end_age_s, uint16_t stride_s,
                                  uint8_t n_pts, uint8_t mask, void *ctx) {
     (void)ctx;
-    if (!s_mws || slot >= PUI_MAX_METERS || !fs_async_ready()) return 0;
+    if (!s_core || !s_core->meters || slot >= s_core->max_meters || !fs_async_ready()) return 0;
+    if (!ensure_mws()) return 0;
     const pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
     if (!sw->active_sess.serial[0] || !sw->active_sess.session_id[0]) return 0;
     return sd_launch_job(slot, SD_JOB_FETCH_WINDOW, end_age_s, stride_s, n_pts, mask) ? 1 : 0;
@@ -898,7 +990,7 @@ static bool sess_comes_before(const pui_meter_sess_t *a, const pui_meter_sess_t 
 }
 
 static void populate_sessions_menu_slot(pui_core_t *st, uint8_t slot, bool fetch_rpc) {
-    if (!st || !s_mws || slot >= PUI_MAX_METERS) return;
+    if (!st || !st->meters || slot >= st->max_meters || !ensure_mws()) return;
     pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
 
     if (fetch_rpc && pex_avail(pex_bus_call)) {
@@ -1060,7 +1152,10 @@ static void on_core_sessions_req_slot(pui_core_t *st, uint8_t slot, void *ctx) {
 static int on_core_session_sel_slot(pui_core_t *st, uint8_t slot, int32_t act_id,
                                     char *reply, size_t cap, void *ctx) {
     (void)ctx;
-    if (!st || !s_mws || slot >= PUI_MAX_METERS) return -1;
+    if (!st || !st->meters || slot >= st->max_meters) return -1;
+    if (!ensure_mws()) {
+        return snprintf(reply, cap, "{\"ok\":false,\"err\":\"no_memory\"}");
+    }
     pui_meter_slot_ws_t *sw = &s_mws->slots[slot];
 
     if (act_id == 30) {
@@ -1124,13 +1219,21 @@ static int on_core_session_sel_slot(pui_core_t *st, uint8_t slot, int32_t act_id
 }
 
 static void poll_usb_meter(void) {
-    if (!s_core || !s_mws || !pex_avail(pex_bus_call)) return;
+    if (!s_core || !s_core->meters || s_core->max_meters == 0u || !pex_avail(pex_bus_call)) return;
+    if (!s_mws) {
+        char probe[32];
+        int pr = pex_bus_call("usb_meter.status", "{}", probe, sizeof(probe) - 1u);
+        if (pr == PEX_ENOENT) return;
+        if (!ensure_mws()) return;
+    }
     int n = pex_bus_call("usb_meter.status", "{}",
                          s_mws->rpc_buf, sizeof(s_mws->rpc_buf) - 1u);
     if (n <= 0) return;
     s_mws->rpc_buf[n] = '\0';
 
-    uint8_t cnt = pui_meter_parse_status_all(s_mws->rpc_buf, s_mws->poll_st, PUI_MAX_METERS);
+    uint8_t max_m = s_core->max_meters;
+    if (max_m > PUI_MAX_METERS) max_m = PUI_MAX_METERS;
+    uint8_t cnt = pui_meter_parse_status_all(s_mws->rpc_buf, s_mws->poll_st, max_m);
 
     bool slot_seen[PUI_MAX_METERS] = { false };
     int8_t poll_to_slot[PUI_MAX_METERS];
@@ -1262,15 +1365,15 @@ static void on_core_emit(const char *topic, const char *json, void *ctx) {
     if (!pex_avail(pex_bus_has_subs) || pex_bus_has_subs(topic)) {
         pex_bus_emit(topic, json);
     }
-    if (s_have_peer && s_sub_mode > 0 && s_mws) {
+    if (s_have_peer && s_sub_mode > 0 && s_slab) {
         /* Backpressure: never let 1 Hz patches pile up ahead of user RPC replies */
         if (strcmp(topic, "pui.patch") == 0 && s_chan.tx_count >= 2u) {
             return;
         }
-        int n = snprintf(s_mws->tx_frame, sizeof s_mws->tx_frame,
+        int n = snprintf(s_slab->tx_frame, sizeof s_slab->tx_frame,
                          "{\"evt\":\"%s\",\"data\":%s}", topic, json);
         if (n > 0 && (size_t)n <= PUI_CHAN_MAX_MSG) {
-            (void)pui_chan_send(&s_chan, (const uint8_t *)s_mws->tx_frame, (size_t)n);
+            (void)pui_chan_send(&s_chan, (const uint8_t *)s_slab->tx_frame, (size_t)n);
             sync_ble_status();
         }
     }
@@ -1304,13 +1407,13 @@ static void load_saved_deck(void) {
 /* Complete JSON-RPC message arrived from Pebble over PUI_TO_GW */
 static void on_chan_rx(const uint8_t *msg, size_t len, void *ctx) {
     (void)ctx;
-    if (!s_core || !s_mws || !msg || len == 0u) return;
+    if (!s_core || !s_slab || !msg || len == 0u) return;
     pui_core_set_now_ms(s_core, pex_ms());
     int n = pui_core_handle_rpc_frame(s_core, (const char *)msg,
-                                      s_mws->rx_reply, sizeof s_mws->rx_reply);
+                                      s_slab->rx_reply, sizeof s_slab->rx_reply);
     sync_ble_status();
     if (n > 0 && (size_t)n <= PUI_CHAN_MAX_MSG) {
-        (void)pui_chan_send(&s_chan, (const uint8_t *)s_mws->rx_reply, (size_t)n);
+        (void)pui_chan_send(&s_chan, (const uint8_t *)s_slab->rx_reply, (size_t)n);
     }
 }
 
@@ -1550,7 +1653,7 @@ static void on_watch_diag(const pui_watch_diag_t *d, void *ctx) {
 }
 
 static void init_core_hooks(void) {
-    pui_core_init(s_core, on_core_emit, on_deck_save, NULL);
+    pui_core_init_ext(s_core, &s_core_bufs, on_core_emit, on_deck_save, NULL);
     pui_core_set_act_handler(s_core, on_core_act, NULL);
     pui_core_set_hist_req_slot_handler(s_core, on_core_hist_req_slot, NULL);
     pui_core_set_sessions_req_slot_handler(s_core, on_core_sessions_req_slot,
@@ -1571,7 +1674,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
     }
 
     case PEX_APP_RUN:
-        if (!s_core || !s_mws) {
+        if (!s_core) {
             int rc = alloc_state();
             if (rc < 0) return rc;
             s_sd.fd = -1;
@@ -1596,8 +1699,13 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
             (void)try_register_ble();
         }
         pex_sched_after(1000u, on_tick, NULL);
-        pex_log(PEX_LOG_INFO, "pebble_ui: started (PUI v1, core=%s, ws=%s, deck=%u)",
-                s_core_psram ? "psram" : "heap", s_mws_psram ? "psram" : "heap",
+        pex_log(PEX_LOG_INFO,
+                "pebble_ui: started (PUI v1, mode=%s, core=%s, scr=%u, wid=%u, mtr=%u, deck=%u)",
+                s_compact ? "compact" : "full",
+                s_core_psram ? "psram" : "heap",
+                (unsigned)s_core->max_screens,
+                (unsigned)s_core->max_widgets,
+                (unsigned)s_core->max_meters,
                 (unsigned)s_core->deck_len);
         return PEX_OK;
 

@@ -64,13 +64,14 @@ static struct {
   bool             auto_connect;
   bool             sub_sent;
   bool             tx_inflight;
+  bool             tx_slot_inflight;
   bool             ctl_inflight;
   bool             has_pending_ctl;
   bool             am_state_pending;
   char             pending_ctl[8];
-  char             am_state_buf[16];
-  char             detail[16];
-  char             last_err[16];
+  char             am_state_buf[12];
+  char             detail[12];
+  char             last_err[12];
 } s_tr;
 
 static tx_slot_t        s_txq[TX_QUEUE_SLOTS];
@@ -97,13 +98,17 @@ static __attribute__((noinline)) void set_state(pui_link_state_t st, const char 
 static __attribute__((noinline)) void txq_clear(void) {
   s_tr.tx_head = 0;
   s_tr.tx_count = 0;
-  s_tr.tx_inflight = false;
-  s_tr.ctl_inflight = false;
+  s_tr.tx_slot_inflight = false;
+  if (s_tr.kind != PUI_XPORT_APPMESSAGE) {
+    s_tr.tx_inflight = false;
+    s_tr.ctl_inflight = false;
+  }
 }
 
 static void txq_pump(void);
 static void arm_retry(uint32_t ms);
 static void start_appmsg_mode(void);
+static void send_pipe_v2_handshake(void);
 static void ble_connect_addr(const BLECentralAddress *addr, const char *name, uint8_t flags);
 #if PUI_MULTI_BLE_BOARDS
 static void ble_connect_saved_now(uint8_t board_idx);
@@ -113,17 +118,19 @@ static bool is_auto_pref(void) {
   return pui_cache_settings_get()->xport_pref == PUI_XPORT_PREF_AUTO;
 }
 
-static AppMessageResult am_send_kv(uint32_t key, const char *val, bool is_ctl) {
+static __attribute__((noinline)) AppMessageResult am_send_kv(uint32_t key, const char *val, bool is_ctl) {
   if (!val || !val[0] || !s_tr.appmsg_open) return APP_MSG_BUSY;
   DictionaryIterator *iter = NULL;
   AppMessageResult res = app_message_outbox_begin(&iter);
   if (res != APP_MSG_OK || !iter) return res;
   dict_write_cstring(iter, key, val);
   s_tr.tx_inflight = true;
+  s_tr.tx_slot_inflight = !is_ctl;
   s_tr.ctl_inflight = is_ctl;
   res = app_message_outbox_send();
   if (res != APP_MSG_OK) {
     s_tr.tx_inflight = false;
+    s_tr.tx_slot_inflight = false;
     s_tr.ctl_inflight = false;
   }
   return res;
@@ -165,6 +172,11 @@ static void reconn_timer_cb(void *ctx) {
     return;
   }
 #endif
+  if (s_tr.kind == PUI_XPORT_APPMESSAGE && s_tr.state == PUI_LINK_SUBSCRIBING) {
+    pui_transport_send_ctl("resume");
+    send_pipe_v2_handshake();
+    return;
+  }
   if (s_tr.kind == PUI_XPORT_BLE &&
       (s_tr.state == PUI_LINK_IDLE || s_tr.state == PUI_LINK_ERROR)) {
     if (is_auto_pref() && s_tr.ble_fail_count >= 1u) {
@@ -187,7 +199,7 @@ static __attribute__((noinline)) void cancel_reconn(void) {
   }
 }
 
-static void txq_pump(void) {
+static __attribute__((noinline)) void txq_pump(void) {
   if (s_tr.tx_inflight) return;
 
   if (s_tr.has_pending_ctl && s_tr.appmsg_open) {
@@ -206,15 +218,19 @@ static void txq_pump(void) {
 
   if (s_tr.kind == PUI_XPORT_BLE) {
     if (s_tr.state != PUI_LINK_SUBSCRIBING && s_tr.state != PUI_LINK_READY) return;
+    s_tr.tx_inflight = 1;
+    s_tr.tx_slot_inflight = 1;
     BLECentralStatus st = ble_central_channel_send((const uint8_t *)slot->buf, slot->len);
-    if (st == BLECentralStatusOk) {
-      s_tr.tx_inflight = true;
-    } else if (st == BLECentralStatusBusy) {
-      arm_retry(120);
-    } else {
-      diag_set_err(&s_tr.err_tx, "ble_tx_err");
-      s_tr.tx_head = (uint8_t)((s_tr.tx_head + 1) % TX_QUEUE_SLOTS);
-      s_tr.tx_count--;
+    if (st != BLECentralStatusOk) {
+      s_tr.tx_inflight = 0;
+      s_tr.tx_slot_inflight = 0;
+      if (st == BLECentralStatusBusy) {
+        arm_retry(120);
+      } else {
+        diag_set_err(&s_tr.err_tx, "ble_tx");
+        s_tr.tx_head = (uint8_t)((s_tr.tx_head + 1) % TX_QUEUE_SLOTS);
+        s_tr.tx_count--;
+      }
     }
     return;
   }
@@ -222,7 +238,7 @@ static void txq_pump(void) {
   if (s_tr.kind == PUI_XPORT_APPMESSAGE && s_tr.appmsg_open) {
     AppMessageResult res = am_send_kv(MESSAGE_KEY_PUI_MSG, slot->buf, false);
     if (res != APP_MSG_OK) {
-      if (res != APP_MSG_BUSY) diag_set_err(&s_tr.err_tx, "am_tx_fail");
+      if (res != APP_MSG_BUSY) diag_set_err(&s_tr.err_tx, "am_tx");
       arm_retry(200);
     }
   }
@@ -235,14 +251,17 @@ static void txq_on_done(void) {
     txq_pump();
     return;
   }
-  if (s_tr.tx_count > 0) {
-    s_tr.tx_head = (uint8_t)((s_tr.tx_head + 1) % TX_QUEUE_SLOTS);
-    s_tr.tx_count--;
+  if (s_tr.tx_slot_inflight) {
+    s_tr.tx_slot_inflight = false;
+    if (s_tr.tx_count > 0) {
+      s_tr.tx_head = (uint8_t)((s_tr.tx_head + 1) % TX_QUEUE_SLOTS);
+      s_tr.tx_count--;
+    }
   }
   txq_pump();
 }
 
-static void send_pipe_v2_handshake(void) {
+static __attribute__((noinline)) void send_pipe_v2_handshake(void) {
   s_tr.sub_sent = true;
   s_tr.sub_rpc_id = pui_transport_next_id();
   char buf[TX_MSG_MAX];
@@ -263,17 +282,20 @@ static void send_pipe_v2_handshake(void) {
 #endif
   set_state(PUI_LINK_SUBSCRIBING, "Syncing");
   if (n > 0 && (size_t)n < sizeof(buf)) pui_transport_send(buf, (size_t)n);
+  if (s_tr.kind == PUI_XPORT_APPMESSAGE) arm_reconn(3500);
 }
 
 static void handle_incoming_json(const char *json, size_t len) {
   if (!json || len < 2 || json[0] != '{') {
-    diag_set_err(&s_tr.err_rx, s_tr.kind == PUI_XPORT_BLE ? "ble_rx_err" : "am_rx_err");
+    diag_set_err(&s_tr.err_rx, s_tr.kind == PUI_XPORT_BLE ? "ble_rx" : "am_rx");
     return;
   }
   /* Detect sys.sub reply to transition SUBSCRIBING -> READY */
   if (s_tr.state == PUI_LINK_SUBSCRIBING && s_tr.sub_sent) {
     uint32_t rid = 0;
-    if (pui_json_get_uint(json, len, "id", &rid) && rid == s_tr.sub_rpc_id) {
+    if (pui_json_get_uint(json, len, "id", &rid) &&
+        (rid == s_tr.sub_rpc_id || s_tr.kind == PUI_XPORT_APPMESSAGE)) {
+      cancel_reconn();
       if (s_tr.kind == PUI_XPORT_BLE) {
         s_tr.ble_fail_count = 0;
 #if PUI_MULTI_BLE_BOARDS
@@ -507,7 +529,7 @@ static void ble_handle_drop(bool local, pui_link_state_t st, const char *local_m
       return;
     }
     s_tr.ble_fail_count++;
-    set_state(st, "Retry BLE");
+    set_state(st, "Retry");
     arm_reconn(1500);
     return;
   }
@@ -530,17 +552,17 @@ static void prv_ch_opened(void *ctx) {
 
 static void prv_ch_sent(BLECentralStatus status, void *ctx) {
   (void)ctx;
-  if (status != BLECentralStatusOk) diag_set_err(&s_tr.err_tx, "ble_tx_err");
+  if (status != BLECentralStatusOk) diag_set_err(&s_tr.err_tx, "ble_tx");
   txq_on_done();
 }
 
 static void prv_ch_msg(const uint8_t *data, size_t length, void *ctx) {
   (void)ctx;
   if (!data || length == 0) {
-    diag_set_err(&s_tr.err_rx, "ble_rx_err");
+    diag_set_err(&s_tr.err_rx, "ble_rx");
     return;
   }
-  if (length >= BLE_CENTRAL_MESSAGE_MAX_LENGTH) diag_set_err(&s_tr.err_rx, "ble_rx_ovf");
+  if (length >= BLE_CENTRAL_MESSAGE_MAX_LENGTH) diag_set_err(&s_tr.err_rx, "ble_ovf");
   handle_incoming_json((const char *)data, length);
 }
 
@@ -548,21 +570,21 @@ static void prv_ch_closed(BLECentralChannelClosedReason reason, BLECentralStatus
   (void)st; (void)ctx;
   txq_clear();
   if (reason == BLECentralChannelClosedTooLong) {
-    diag_set_err(&s_tr.err_rx, "ble_rx_ovf");
+    diag_set_err(&s_tr.err_rx, "ble_ovf");
   } else if (reason == BLECentralChannelClosedSendFailed) {
-    diag_set_err(&s_tr.err_tx, "ble_tx_err");
+    diag_set_err(&s_tr.err_tx, "ble_tx");
   } else if (reason != BLECentralChannelClosedLocal) {
-    diag_set_err(&s_tr.err_rx, "ble_ch_cls");
+    diag_set_err(&s_tr.err_rx, "ble_cls");
   }
   if (reason != BLECentralChannelClosedLocal) ble_central_disconnect();
-  ble_handle_drop(reason == BLECentralChannelClosedLocal, PUI_LINK_ERROR, "BLE ch closed");
+  ble_handle_drop(reason == BLECentralChannelClosedLocal, PUI_LINK_ERROR, "Ch cls");
 }
 
 static void prv_events_lost(uint32_t count, void *ctx) {
   (void)ctx;
   uint32_t n = (uint32_t)s_tr.err_rx + (count ? count : 1u);
   s_tr.err_rx = (uint16_t)(n > 0xFFFFu ? 0xFFFFu : n);
-  diag_set_err(NULL, "ble_rx_ovf");
+  diag_set_err(NULL, "ble_ovf");
 }
 
 static void prv_session_free(void *ctx) {
@@ -617,8 +639,10 @@ static void prv_am_deferred_cb(void *ctx) {
     s_tr.am_state_pending = false;
     const char *st = s_tr.am_state_buf;
     if (st[0] == 'c') {
-      txq_clear();
-      send_pipe_v2_handshake();
+      if (s_tr.state != PUI_LINK_READY && !(s_tr.state == PUI_LINK_SUBSCRIBING && s_tr.sub_sent)) {
+        txq_clear();
+        send_pipe_v2_handshake();
+      }
     } else {
       set_state(st[0] == 'd' ? PUI_LINK_IDLE : s_tr.state,
                 st[0] == 'd' ? "VPN off" : st);
@@ -691,7 +715,7 @@ static void prv_outbox_sent(DictionaryIterator *iter, void *ctx) {
 
 static void prv_outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *ctx) {
   (void)iter; (void)reason; (void)ctx;
-  diag_set_err(&s_tr.err_tx, "am_tx_fail");
+  diag_set_err(&s_tr.err_tx, "am_tx");
   txq_on_done();
 }
 
@@ -721,9 +745,9 @@ static void start_appmsg_mode(void) {
   s_tr.scan_count = 0;
   txq_clear();
   s_tr.kind = PUI_XPORT_APPMESSAGE;
+  s_tr.sub_sent = false;
   ensure_appmsg_open();
   pui_transport_send_ctl("resume");
-  set_state(PUI_LINK_CONNECTING, "Wait PKJS");
   send_pipe_v2_handshake();
 }
 
@@ -805,7 +829,7 @@ void pui_transport_reconnect(void) {
     if (s_tr.kind == PUI_XPORT_APPMESSAGE) {
       pui_transport_send_ctl("retry");
       if (s_tr.state != PUI_LINK_READY) {
-        set_state(PUI_LINK_CONNECTING, "Retry VPN");
+        set_state(PUI_LINK_CONNECTING, "Retry");
       }
       return;
     }

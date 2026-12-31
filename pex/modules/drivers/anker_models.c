@@ -4,6 +4,14 @@
 #include "anker_models.h"
 #include <string.h>
 
+#ifndef PEX_PTR_TABLE
+#if defined(__ARM_ROPI)
+#define PEX_PTR_TABLE __attribute__((used))
+#else
+#define PEX_PTR_TABLE
+#endif
+#endif
+
 static int eq_ci(const char *a, const char *b) {
     if (!a || !b) { return 0; }
     while (*a && *b) {
@@ -17,7 +25,7 @@ static int eq_ci(const char *a, const char *b) {
     return *a == 0 && *b == 0;
 }
 
-static const struct {
+static PEX_PTR_TABLE struct {
     char pt[5];
     char code[8];
     const char *name;
@@ -175,15 +183,15 @@ static const int32_t V04[] = { 0, 1, 2, 3, 4 };
 static const int32_t V03[] = { 0, 1, 2, 3 };
 static const int32_t V_DEV_TO[] = { 0, 30, 60, 120, 240, 360, 720, 1440 };
 static const int32_t V_SCR_TO[] = { 20, 30, 60, 300, 1800 };
-static const char *const N_AI[] = { "ai", "standard" };
+static PEX_PTR_TABLE const char *N_AI[] = { "ai", "standard" };
 static const int32_t N_AI_V[] = { 0, 1 };
-static const char *const N_FIX[] = { "c1_priority", "laptop_mode" };
+static PEX_PTR_TABLE const char *N_FIX[] = { "c1_priority", "laptop_mode" };
 static const int32_t N_FIX_V[] = { 0, 1 };
-static const char *const N_SOFF[] = { "30s", "1min", "5min", "30min", "12h" };
-static const char *const N_DIR[] = { "up", "left", "down", "right" };
-static const char *const N_LANG[] = { "en", "zh", "ja", "de" };
+static PEX_PTR_TABLE const char *N_SOFF[] = { "30s", "1min", "5min", "30min", "12h" };
+static PEX_PTR_TABLE const char *N_DIR[] = { "up", "left", "down", "right" };
+static PEX_PTR_TABLE const char *N_LANG[] = { "en", "zh", "ja", "de" };
 
-static const anker_setter SET_A1761[] = {
+static PEX_PTR_TABLE anker_setter SET_A1761[] = {
     { "ac_output_enabled", 0x004A, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
     { "car_output_enabled", 0x004B, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
     { "ambient_light", 0x004F, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 5, 0, 0, 1, 0, V04, NULL, NULL, {{0}} },
@@ -201,7 +209,7 @@ static const anker_setter SET_A1761[] = {
     { "output_port_memory", 0x0079, ANKER_JOB_INT, ANKER_FE_TYPED, ANKER_V_U8, 0, 0, 1, 2, 0, 0, 1, 0, V01, NULL, NULL, {{0}} },
 };
 
-static const anker_setter SET_A2687[] = {
+static PEX_PTR_TABLE anker_setter SET_A2687[] = {
     { "c1_on", 0x0207, ANKER_JOB_ITEMS, ANKER_FE_BARE, 0, 0, 0, 1, 2, 0, 2, 1, 0, V01, NULL, NULL,
       { { 0xa2, ANKER_V_U8, 1, 0 }, { 0xa3, ANKER_V_U8, 0, 0 }, { 0 } } },
     { "c2_on", 0x0207, ANKER_JOB_ITEMS, ANKER_FE_BARE, 0, 0, 0, 1, 2, 0, 2, 1, 0, V01, NULL, NULL,
@@ -368,8 +376,8 @@ int anker_setter_check(const anker_setter *s, const anker_val *v, anker_job *job
             return -1;
         }
         int32_t c[3] = { v->c1, v->c2, v->c3 };
-        static const char *const bad[] = { "c1 takes 0..63", "c2 takes 0..63", "c3 takes 0..63" };
-        static const char *const pd[] = {
+        static PEX_PTR_TABLE const char *bad[] = { "c1 takes 0..63", "c2 takes 0..63", "c3 takes 0..63" };
+        static PEX_PTR_TABLE const char *pd[] = {
             "c1: at most three of PD 12V and the PPS ranges",
             "c2: at most three of PD 12V and the PPS ranges",
             "c3: at most three of PD 12V and the PPS ranges",
@@ -422,7 +430,7 @@ enum {
 
 typedef struct { uint8_t tag, kind; const char *name; } field_t;
 
-static const field_t F1761[] = {
+static PEX_PTR_TABLE field_t F1761[] = {
     { 0xa2, K_NUM, "ac_countdown_s" },
     { 0xa3, K_NUM, "car_countdown_s" },
     { 0xa4, K_TENTH, "remaining_time_h" },
@@ -492,7 +500,7 @@ static const field_t F1761[] = {
     { 0xfd, K_STR, "sub_package" },
 };
 
-static const field_t F2687[] = {
+static PEX_PTR_TABLE field_t F2687[] = {
     { 0xa2, K_NUM, "package_version" },
     { 0xa3, K_NUM, "support_function" },
     { 0xa4, K_NUM, "error_code" },
@@ -575,11 +583,11 @@ static void emit_lookup(const anker_emit *em, const char *key, uint32_t n, const
     else { em->i64(em->ctx, key, (int64_t)n); }
 }
 
-static const char *const SOFF_N[] = { "30s", "1min", "5min", "30min", "12h" };
-static const char *const DIR_N[] = { "up", "left", "down", "right" };
-static const char *const LANG_N[] = { "en", "zh", "ja", "de" };
-static const char *const CABLE_N[] = { "60W", "100W", "240W", "none" };
-static const char *const ABIL[] = {
+static PEX_PTR_TABLE const char *SOFF_N[] = { "30s", "1min", "5min", "30min", "12h" };
+static PEX_PTR_TABLE const char *DIR_N[] = { "up", "left", "down", "right" };
+static PEX_PTR_TABLE const char *LANG_N[] = { "en", "zh", "ja", "de" };
+static PEX_PTR_TABLE const char *CABLE_N[] = { "60W", "100W", "240W", "none" };
+static PEX_PTR_TABLE const char *ABIL[] = {
     "screensaver_local", "screensaver_text", "screensaver_network", "screensaver_custom",
     "screensaver_holiday", "tomato_clock", "custom_protocol"
 };

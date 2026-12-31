@@ -219,7 +219,7 @@ static int samd21_hw_crc32(adiv5_ctx_t *dap, uint32_t addr, uint32_t len, uint32
     }
 }
 
-static const swd_target_ops_t s_samd21 = {
+static PEX_PTR_TABLE swd_target_ops_t s_samd21 = {
     .name = "samd21",
     .probe = samd21_probe,
     .chip_erase = samd21_chip_erase,

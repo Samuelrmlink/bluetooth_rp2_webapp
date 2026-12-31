@@ -3,14 +3,13 @@
 #include "cm_debug.h"
 #include "rv_debug.h"
 #include <stddef.h>
-#include <string.h>
 
 #define RP2350_OTP_ARCHSEL        0x40120158u
 #define RP2350_OTP_ARCHSEL_STATUS 0x4012015Cu
 #define RP2350_PSM_FRCE_OFF       0x40018004u
 #define RP2350_PSM_PROC0_BIT      (1u << 23)
 
-static const rp2_chip_cfg_t s_cfg = {
+static PEX_PTR_TABLE rp2_chip_cfg_t s_cfg = {
     .family             = "rp2350",
     .chip_part          = 0x0004u,
     .default_flash_size = 4096u * 1024u,
@@ -331,7 +330,7 @@ static int rp2350_set_arch(adiv5_ctx_t *dap, const char *arch, int halt_after) {
     return PEX_EINVAL;
 }
 
-static const swd_target_ops_t s_rp2350 = {
+static PEX_PTR_TABLE swd_target_ops_t s_rp2350 = {
     .name           = "rp2350",
     .targetsel      = 0u,
     .ap_base        = 0x00002000u,

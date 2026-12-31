@@ -1,6 +1,5 @@
 #include "pex.h"
 #include "targets/efr32s2_dci.h"
-#include <string.h>
 
 typedef struct {
     uint8_t  ap_sel;

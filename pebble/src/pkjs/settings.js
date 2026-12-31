@@ -110,10 +110,15 @@ module.exports = function (cfg) {
     'var tm=setTimeout(function(){if(done)return;done=true;try{xhr.abort();}catch(e){}out.className="ping err";out.textContent="Timeout (4s)";},4000);' +
     'xhr.open("POST",url,true);xhr.setRequestHeader("Content-Type","application/json");' +
     'xhr.onreadystatechange=function(){if(xhr.readyState!==4||done)return;done=true;clearTimeout(tm);' +
-    'var ms=Date.now()-t0;if(xhr.status>=200&&xhr.status<300){out.className="ping ok";out.textContent="Online ("+ms+" ms)";}' +
+    'var ms=Date.now()-t0;if(xhr.status>=200&&xhr.status<300){' +
+    'var okPui=false;var puiMsg="Online ("+ms+" ms)";' +
+    'try{var j=JSON.parse(xhr.responseText||"{}");if(j.ok===true&&j.result&&j.result.s){okPui=true;var n=(j.result.s.rows&&j.result.s.rows.length)?j.result.s.rows.length:0;puiMsg="Online ("+ms+" ms, PUI "+n+" rows)";}' +
+    'else if(j.error&&j.error.code==="unknown_op"){puiMsg="Online ("+ms+" ms) - pebble_ui PEX not running!";}}' +
+    'catch(e){}' +
+    'out.className=okPui?"ping ok":"ping err";out.textContent=puiMsg;}' +
     'else{out.className="ping err";out.textContent="HTTP "+(xhr.status||"unreachable");}};' +
     'xhr.onerror=function(){if(done)return;done=true;clearTimeout(tm);out.className="ping err";out.textContent="Network error";};' +
-    'try{xhr.send(JSON.stringify({id:1,op:"sys.ping",params:{}}));}catch(e){done=true;clearTimeout(tm);out.className="ping err";out.textContent="Send failed";}}' +
+    'try{xhr.send(JSON.stringify({id:1,op:"pui.open",params:{path:"/"}}));}catch(e){done=true;clearTimeout(tm);out.className="ping err";out.textContent="Send failed";}}' +
     'function getReturnTo(){var m=/[?&]return_to=([^&]+)/.exec(location.search||"");return m?decodeURIComponent(m[1]):"pebblejs://close#";}' +
     'document.getElementById("save").onclick=function(){' +
     'var cleaned=[];var en=0;for(var i=0;i<state.boards.length;i++){var b=state.boards[i];var h=normHost(b.host);if(!h)continue;' +

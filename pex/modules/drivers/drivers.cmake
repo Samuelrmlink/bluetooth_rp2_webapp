@@ -11,11 +11,39 @@ if(NOT PEX_DRIVER_OUT)
 endif()
 # The targets anker and pinecil are built for. The Pico firmware leaves this
 # unset (m33). The ESP-IDF image sets c5 or c6. ws2812 drives PIO, so it is
-# built only when m33 is in the list.
+# built only when m33 or h3 is in the list.
 if(NOT PEX_DRIVER_TARGETS)
     set(PEX_DRIVER_TARGETS m33)
 endif()
-# A c5/c6 reloc module takes R_RISCV_32 only. A switch jump table emits
+# ARM targets (m33/m0p) default to Model B (pic: clang ROPI+RWPI) when clang
+# and ld.lld are available; RISC-V targets (h3/c5/c6) always use Model A
+# (reloc). Set PEX_DRIVER_MODEL=reloc to force Model A on ARM.
+if(NOT PEX_DRIVER_MODEL)
+    if(PEX_CLANG AND PEX_LLD)
+        set(PEX_DRIVER_MODEL pic)
+    else()
+        set(PEX_DRIVER_MODEL reloc)
+    endif()
+endif()
+# Clang bare-metal (-ffreestanding) does not ship libc headers like <string.h>
+# or <math.h>; point it at the newlib headers from PEX_GCC's sysroot when
+# building Model B (pic) modules that include them (shared codec/crypto, etc.).
+set(_drv_pic_cflags)
+if(PEX_DRIVER_MODEL STREQUAL "pic" AND PEX_GCC AND EXISTS "${PEX_GCC}")
+    execute_process(COMMAND ${PEX_GCC} -print-sysroot
+        OUTPUT_VARIABLE _drv_sysroot OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _drv_sr_rc)
+    if(_drv_sr_rc EQUAL 0 AND _drv_sysroot AND EXISTS "${_drv_sysroot}/include")
+        set(_drv_pic_cflags -isystem "${_drv_sysroot}/include")
+    else()
+        get_filename_component(_drv_gcc_bin "${PEX_GCC}" DIRECTORY)
+        get_filename_component(_drv_gcc_root "${_drv_gcc_bin}" DIRECTORY)
+        if(EXISTS "${_drv_gcc_root}/arm-none-eabi/include")
+            set(_drv_pic_cflags -isystem "${_drv_gcc_root}/arm-none-eabi/include")
+        endif()
+    endif()
+endif()
+# A c5/c6/h3 reloc module takes R_RISCV_32 only. A switch jump table emits
 # ADD32/SUB32 pairs, so RISC-V builds turn jump tables off.
 set(_drv_cflags)
 if(NOT PEX_DRIVER_TARGETS STREQUAL "m33")
@@ -65,52 +93,141 @@ if(PEX_ANKER_BUILTIN_CODEC)
     endif()
 endif()
 
-set(_anker_cflags_arg CFLAGS -DANKER_PUI_MAX_DEVS=2)
-if(_drv_cflags OR _anker_extra_cflags)
-    if(_drv_cflags)
-        list(SUBLIST _drv_cflags 1 -1 _dc_only)
-        list(APPEND _anker_cflags_arg ${_dc_only})
-    endif()
-    list(APPEND _anker_cflags_arg ${_anker_extra_cflags})
-endif()
+function(_drv_add_module name)
+    cmake_parse_arguments(D "LUA" "KIND;VERSION;DESCRIPTION;OUTPUT_DIR"
+        "SOURCES;TARGETS;CFLAGS;INCLUDES" ${ARGN})
+    set(_arm)
+    set(_rv)
+    foreach(_t ${D_TARGETS})
+        if(_t MATCHES "^(c[56]|h3)$")
+            list(APPEND _rv ${_t})
+        else()
+            list(APPEND _arm ${_t})
+        endif()
+    endforeach()
 
-pex_add_module(anker
+    set(_lua_arg)
+    if(D_LUA)
+        set(_lua_arg LUA)
+    endif()
+    set(_inc_arg)
+    if(D_INCLUDES)
+        set(_inc_arg INCLUDES ${D_INCLUDES})
+    endif()
+    set(_arm_cflags_arg)
+    set(_arm_cflags ${D_CFLAGS})
+    if(PEX_DRIVER_MODEL STREQUAL "pic" AND _drv_pic_cflags)
+        list(APPEND _arm_cflags ${_drv_pic_cflags})
+    endif()
+    if(_arm_cflags)
+        set(_arm_cflags_arg CFLAGS ${_arm_cflags})
+    endif()
+    set(_rv_cflags_arg CFLAGS -fno-jump-tables ${D_CFLAGS})
+
+    set(_all)
+    if(_arm AND NOT _rv)
+        pex_add_module(${name}
+            SOURCES ${D_SOURCES}
+            TARGETS ${_arm}
+            MODEL ${PEX_DRIVER_MODEL}
+            KIND ${D_KIND}
+            ${_lua_arg}
+            VERSION ${D_VERSION}
+            DESCRIPTION ${D_DESCRIPTION}
+            ${_arm_cflags_arg}
+            ${_inc_arg}
+            OUTPUT_DIR ${D_OUTPUT_DIR})
+        list(APPEND _all ${${name}_PEX_FILES})
+    elseif(_rv AND NOT _arm)
+        pex_add_module(${name}
+            SOURCES ${D_SOURCES}
+            TARGETS ${_rv}
+            MODEL reloc
+            KIND ${D_KIND}
+            ${_lua_arg}
+            VERSION ${D_VERSION}
+            DESCRIPTION ${D_DESCRIPTION}
+            ${_rv_cflags_arg}
+            ${_inc_arg}
+            OUTPUT_DIR ${D_OUTPUT_DIR})
+        list(APPEND _all ${${name}_PEX_FILES})
+    elseif(PEX_DRIVER_MODEL STREQUAL "reloc")
+        pex_add_module(${name}
+            SOURCES ${D_SOURCES}
+            TARGETS ${_arm} ${_rv}
+            MODEL reloc
+            KIND ${D_KIND}
+            ${_lua_arg}
+            VERSION ${D_VERSION}
+            DESCRIPTION ${D_DESCRIPTION}
+            ${_rv_cflags_arg}
+            ${_inc_arg}
+            OUTPUT_DIR ${D_OUTPUT_DIR})
+        list(APPEND _all ${${name}_PEX_FILES})
+    else()
+        # Mixed ARM (pic) + RISC-V (reloc) target list.
+        pex_add_module(${name}
+            SOURCES ${D_SOURCES}
+            TARGETS ${_arm}
+            MODEL ${PEX_DRIVER_MODEL}
+            KIND ${D_KIND}
+            ${_lua_arg}
+            VERSION ${D_VERSION}
+            DESCRIPTION ${D_DESCRIPTION}
+            ${_arm_cflags_arg}
+            ${_inc_arg}
+            OUTPUT_DIR ${D_OUTPUT_DIR})
+        list(APPEND _all ${${name}_PEX_FILES})
+        pex_add_module(${name}
+            TARGET_NAME pex_${name}_rv_reloc
+            SOURCES ${D_SOURCES}
+            TARGETS ${_rv}
+            MODEL reloc
+            KIND ${D_KIND}
+            ${_lua_arg}
+            VERSION ${D_VERSION}
+            DESCRIPTION ${D_DESCRIPTION}
+            ${_rv_cflags_arg}
+            ${_inc_arg}
+            OUTPUT_DIR ${D_OUTPUT_DIR})
+        list(APPEND _all ${${name}_PEX_FILES})
+    endif()
+    set(${name}_PEX_FILES ${_all} PARENT_SCOPE)
+endfunction()
+
+set(_anker_cflags -DANKER_PUI_MAX_DEVS=2 ${_anker_extra_cflags})
+_drv_add_module(anker
     SOURCES ${_d}/anker_app.c ${_d}/anker_adv.c ${_d}/anker_wire.c ${_d}/anker_models.c ${_d}/anker_pui.c ${_anker_extra_srcs}
     TARGETS ${PEX_DRIVER_TARGETS}
-    MODEL reloc
     KIND app
     LUA
     VERSION 1.1.0
     DESCRIPTION "Anker SOLIX / Prime driver"
-    ${_anker_cflags_arg}
+    CFLAGS ${_anker_cflags}
     ${_anker_extra_incs}
     OUTPUT_DIR ${PEX_DRIVER_OUT})
 
-pex_add_module(pinecil
+_drv_add_module(pinecil
     SOURCES ${_d}/pinecil_app.c ${_d}/pinecil_live.c
     TARGETS ${PEX_DRIVER_TARGETS}
-    MODEL reloc
     KIND app
     VERSION 1.0.0
     DESCRIPTION "Pinecil V2 driver"
-    ${_drv_cflags}
     OUTPUT_DIR ${PEX_DRIVER_OUT})
 
 if("m33" IN_LIST PEX_DRIVER_TARGETS OR "h3" IN_LIST PEX_DRIVER_TARGETS)
-set(_ws2812_targets)
-if("m33" IN_LIST PEX_DRIVER_TARGETS)
-    list(APPEND _ws2812_targets m33)
-endif()
-if("h3" IN_LIST PEX_DRIVER_TARGETS)
-    list(APPEND _ws2812_targets h3)
-endif()
-pex_add_module(ws2812
-    SOURCES ${_d}/ws2812_app.c
-    TARGETS ${_ws2812_targets}
-    MODEL reloc
-    KIND app
-    VERSION 1.0.0
-    DESCRIPTION "WS2812B strip"
-    ${_drv_cflags}
-    OUTPUT_DIR ${PEX_DRIVER_OUT})
+    set(_ws2812_targets)
+    if("m33" IN_LIST PEX_DRIVER_TARGETS)
+        list(APPEND _ws2812_targets m33)
+    endif()
+    if("h3" IN_LIST PEX_DRIVER_TARGETS)
+        list(APPEND _ws2812_targets h3)
+    endif()
+    _drv_add_module(ws2812
+        SOURCES ${_d}/ws2812_app.c
+        TARGETS ${_ws2812_targets}
+        KIND app
+        VERSION 1.0.0
+        DESCRIPTION "WS2812B strip"
+        OUTPUT_DIR ${PEX_DRIVER_OUT})
 endif()

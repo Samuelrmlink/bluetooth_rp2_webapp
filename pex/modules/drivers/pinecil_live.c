@@ -39,11 +39,23 @@ int pinecil_decode(const uint8_t *b, size_t n, pinecil_live_t *out) {
 }
 
 const char *pinecil_mode_name(uint32_t mode) {
-    static const char *const n[] = { "idle", "soldering", "boost", "sleeping", "settings", "debug" };
-    return mode < 6 ? n[mode] : NULL;
+    switch (mode) {
+    case 0: return "idle";
+    case 1: return "soldering";
+    case 2: return "boost";
+    case 3: return "sleeping";
+    case 4: return "settings";
+    case 5: return "debug";
+    default: return NULL;
+    }
 }
 
 const char *pinecil_power_name(uint32_t source) {
-    static const char *const n[] = { "DC", "QC", "PD-VBUS", "PD" };
-    return source < 4 ? n[source] : NULL;
+    switch (source) {
+    case 0: return "DC";
+    case 1: return "QC";
+    case 2: return "PD-VBUS";
+    case 3: return "PD";
+    default: return NULL;
+    }
 }

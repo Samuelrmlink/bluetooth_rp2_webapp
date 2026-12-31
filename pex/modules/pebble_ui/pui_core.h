@@ -17,12 +17,15 @@
  *   - Live differential value patches (text, bar/radial, menu row, graph append)
  */
 
-#define PUI_MAX_MOUNTS     12u
-#define PUI_MAX_SCREENS    40u
-#define PUI_MAX_WIDGETS    16u
-#define PUI_MAX_DECK       8u
-#define PUI_MAX_ICONS      12u
-#define PUI_MAX_METERS     4u
+#define PUI_MAX_MOUNTS      12u
+#define PUI_MAX_SCREENS     40u
+#define PUI_MAX_WIDGETS     16u
+#define PUI_MAX_DECK        8u
+#define PUI_MAX_ICONS       12u
+#define PUI_MAX_METERS      4u
+#define PUI_COMPACT_SCREENS 28u
+#define PUI_COMPACT_WIDGETS 6u
+#define PUI_COMPACT_METERS  0u
 #define PUI_ICON_RAW_BYTES 72u   /* 24 * 24 / 8 */
 #define PUI_ICON_B64_MAX   104u
 
@@ -39,6 +42,8 @@
 #define PUI_METER_HEARTBEAT_MS  5000u
 
 typedef struct pui_core_s pui_core_t;
+typedef void *(*pui_alloc_fn)(size_t size, void *ctx);
+typedef void  (*pui_free_fn)(void *ptr, void *ctx);
 typedef void (*pui_emit_fn)(const char *topic, const char *json, void *ctx);
 typedef void (*pui_deck_save_fn)(const char *deck_json, void *ctx);
 typedef int  (*pui_act_fn)(const char *mod, const char *path, const char *params,
@@ -98,8 +103,10 @@ typedef struct {
     char     path[40];
     uint32_t hash;
     uint32_t last_patch_hash;
-    char     schema[PUI_SCHEMA_MAX];
-    char     vals[PUI_VALS_MAX];
+    char    *schema;
+    char    *vals;
+    uint16_t schema_cap;
+    uint16_t vals_cap;
 } pui_screen_t;
 
 typedef struct {
@@ -112,8 +119,10 @@ typedef struct {
     char     target[40];
     uint32_t hash;
     uint32_t last_patch_hash;
-    char     schema[PUI_W_SCHEMA_MAX];
-    char     vals[PUI_W_VALS_MAX];
+    char    *schema;
+    char    *vals;
+    uint16_t schema_cap;
+    uint16_t vals_cap;
 } pui_widget_t;
 
 typedef struct {
@@ -165,16 +174,36 @@ typedef struct {
     char     hdr_label[28];  /* archive header label */
 } pui_meter_slot_t;
 
+typedef struct {
+    pui_screen_t     *screens;
+    uint8_t           max_screens;
+    pui_widget_t     *widgets;
+    uint8_t           max_widgets;
+    pui_meter_slot_t *meters;
+    uint8_t           max_meters;
+    pui_alloc_fn      alloc_fn;
+    pui_free_fn       free_fn;
+    void             *alloc_ctx;
+} pui_core_bufs_t;
+
 struct pui_core_s {
-    pui_mount_t     mounts[PUI_MAX_MOUNTS];
-    pui_screen_t    screens[PUI_MAX_SCREENS];
-    pui_widget_t    widgets[PUI_MAX_WIDGETS];
-    pui_deck_item_t deck[PUI_MAX_DECK];
-    uint8_t         deck_len;
-    bool            deck_custom;
-    pui_icon_t      icons[PUI_MAX_ICONS];
-    uint32_t        ico_radio;
-    uint32_t        ico_pulse;
+    pui_mount_t       mounts[PUI_MAX_MOUNTS];
+    pui_screen_t     *screens;
+    pui_widget_t     *widgets;
+    pui_meter_slot_t *meters;
+    uint8_t           max_screens;
+    uint8_t           max_widgets;
+    uint8_t           max_meters;
+    bool              own_bufs;
+    pui_alloc_fn      alloc_fn;
+    pui_free_fn       free_fn;
+    void             *alloc_ctx;
+    pui_deck_item_t   deck[PUI_MAX_DECK];
+    uint8_t           deck_len;
+    bool              deck_custom;
+    pui_icon_t        icons[PUI_MAX_ICONS];
+    uint32_t          ico_radio;
+    uint32_t          ico_pulse;
 
     char     active_path[40];
     bool     home_active;
@@ -189,9 +218,6 @@ struct pui_core_s {
     uint32_t cache_misses;
     uint32_t patches_sent;
     uint32_t tick_count;
-
-    /* Up to PUI_MAX_METERS simultaneous independent USB meters */
-    pui_meter_slot_t meters[PUI_MAX_METERS];
 
     /* BLE status snapshot for pui.status */
     bool     ble_registered;
@@ -225,6 +251,9 @@ uint32_t pui_fnv1a(const void *data, size_t len);
 size_t   pui_b64_encode(const uint8_t *in, size_t len, char *out, size_t cap);
 
 void pui_core_init(pui_core_t *st, pui_emit_fn emit, pui_deck_save_fn on_deck_save, void *ctx);
+void pui_core_init_ext(pui_core_t *st, const pui_core_bufs_t *bufs,
+                       pui_emit_fn emit, pui_deck_save_fn on_deck_save, void *ctx);
+void pui_core_deinit(pui_core_t *st);
 void pui_core_set_act_handler(pui_core_t *st, pui_act_fn on_act, void *ctx);
 void pui_core_set_hist_req_handler(pui_core_t *st, pui_hist_req_fn fn, void *ctx);
 void pui_core_set_hist_req_slot_handler(pui_core_t *st, pui_hist_req_slot_fn fn, void *ctx);

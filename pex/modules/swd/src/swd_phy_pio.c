@@ -383,7 +383,7 @@ static int pio_cold_plug(void) {
     return rc;
 }
 
-const swd_phy_ops_t swd_phy_pio = {
+PEX_PTR_TABLE swd_phy_ops_t swd_phy_pio = {
     .name = "pio",
     .init = pio_init_phy,
     .deinit = pio_deinit_phy,

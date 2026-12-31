@@ -210,7 +210,7 @@ static int spi_cold_plug(void) {
     return rc;
 }
 
-const swd_phy_ops_t swd_phy_spi = {
+PEX_PTR_TABLE swd_phy_ops_t swd_phy_spi = {
     .name         = "spi",
     .init         = spi_init_phy,
     .deinit       = spi_deinit_phy,

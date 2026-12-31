@@ -181,7 +181,7 @@ static int gpio_write_burst(uint8_t req, const uint32_t *words, uint32_t nwords)
     return pex_gpio_swd_write_burst(s_cfg.swclk_pin, s_cfg.swdio_pin, s_half_ns, req, words, nwords);
 }
 
-const swd_phy_ops_t swd_phy_gpio = {
+PEX_PTR_TABLE swd_phy_ops_t swd_phy_gpio = {
     .name = "gpio",
     .init = gpio_init_phy,
     .deinit = gpio_deinit_phy,

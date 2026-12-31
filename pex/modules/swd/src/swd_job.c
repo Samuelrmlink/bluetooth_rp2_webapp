@@ -2190,7 +2190,7 @@ int swd_stream_register(void) {
     if (!pex_avail(pex_bus_stream_reg)) {
         return PEX_ENOTSUP;
     }
-    static const pex_stream_ops_t ops = {
+    static PEX_PTR_TABLE pex_stream_ops_t ops = {
         .begin = swd_stream_begin,
         .data  = swd_stream_data,
         .poll  = swd_stream_poll,

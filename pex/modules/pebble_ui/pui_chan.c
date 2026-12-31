@@ -1,6 +1,11 @@
 #include "pui_chan.h"
 
+#if defined(PEX_TARGET_h3) || defined(PEX_TARGET_m33) || defined(PEX_TARGET_c5) || \
+    defined(PEX_TARGET_c6) || defined(PEX_TARGET_m0p)
+#include "pex.h"
+#else
 #include <string.h>
+#endif
 
 void pui_chan_init(pui_chan_t *c, pui_chan_rx_fn on_rx,
                    pui_chan_tx_chunk_fn on_tx_chunk, void *ctx) {

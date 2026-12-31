@@ -65,7 +65,7 @@ config SWD_HOST_C6
 
 config SWD_MODEL_PIC
     bool "Build Model B (ROPI+RWPI clang) for ARM targets"
-    default n
+    default y
     help
       Model B allows flash XIP relocation without rewriting code words.
       Requires clang and ld.lld. c5/c6 always build as Model A (reloc).

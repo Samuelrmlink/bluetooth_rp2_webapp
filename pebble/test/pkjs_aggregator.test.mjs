@@ -212,7 +212,8 @@ test('PKJS source files are pure ES5 and settings page generates valid data: URL
   const html = decodeURIComponent(url.slice('data:text/html;charset=utf-8,'.length));
   assert.ok(html.includes('10.255.255.32'));
   assert.ok(html.includes('/api/op'));
-  assert.ok(html.includes('sys.ping'));
+  assert.ok(html.includes('pui.open'));
+  assert.ok(html.includes('pebble_ui PEX not running'));
   assert.ok(html.includes('pebblejs://close#'));
 });
 

@@ -30,9 +30,9 @@ typedef struct swd_phy_ops {
     int  (*cold_plug)(void);
 } swd_phy_ops_t;
 
-extern const swd_phy_ops_t swd_phy_gpio;
-extern const swd_phy_ops_t swd_phy_pio;
-extern const swd_phy_ops_t swd_phy_spi;
+extern swd_phy_ops_t swd_phy_gpio;
+extern swd_phy_ops_t swd_phy_pio;
+extern swd_phy_ops_t swd_phy_spi;
 
 /* Build ADIv5 8-bit SWD request header (LSB-first). */
 static inline uint8_t swd_make_req(int ap, int rnw, uint8_t addr) {
