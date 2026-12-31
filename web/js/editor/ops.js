@@ -106,12 +106,14 @@ export function createJobs() {
   return {
     items,
     on(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    start({ title, progress = 0, boardId = 0, onAbort = null, onBoard = null } = {}) {
+    start({ title, progress = 0, indeterminate = false, boardId = 0, onAbort = null, onBoard = null } = {}) {
+      const hasNum = typeof progress === 'number' && Number.isFinite(progress) && progress > 0;
       const job = {
         id: seq++,
         title: title || 'Working',
         line: title || 'Working',
-        progress,
+        progress: hasNum ? Math.min(0.99, progress) : 0,
+        indeterminate: Boolean(indeterminate || !hasNum),
         state: 'run',
         error: '',
         boardId,
@@ -122,11 +124,18 @@ export function createJobs() {
       emit();
       return job.id;
     },
-    update(id, { line, progress } = {}) {
+    update(id, { line, progress, indeterminate } = {}) {
       const j = find(id);
       if (!j || TERMINAL.has(j.state)) return;
       if (line != null) j.line = line;
-      if (progress != null) j.progress = Math.max(0, Math.min(0.99, progress));
+      if (indeterminate === true) {
+        j.indeterminate = true;
+      } else if (progress != null && Number.isFinite(progress)) {
+        j.progress = Math.max(0, Math.min(0.99, progress));
+        j.indeterminate = indeterminate === false ? false : (j.progress <= 0);
+      } else if (indeterminate === false) {
+        j.indeterminate = false;
+      }
       emit();
     },
     requestAbort(id) {
@@ -141,12 +150,15 @@ export function createJobs() {
       if (!j || TERMINAL.has(j.state)) return;
       if (aborted || j.state === 'aborting') {
         j.state = 'aborted';
+        j.indeterminate = false;
       } else if (error) {
         j.state = 'error';
         j.error = String(error);
+        j.indeterminate = false;
       } else {
         j.state = 'done';
         j.progress = 1;
+        j.indeterminate = false;
       }
       emit();
     },
@@ -348,10 +360,15 @@ export class JobList {
     // tail presence keep the button; only the words and the ring move.
     const specs = this.jobs.items.map((j) => {
       const parts = lineParts(j);
+      const terminal = j.state === 'done' || j.state === 'aborted' || j.state === 'error';
+      const indet = !terminal && (j.indeterminate || !(j.progress > 0));
+      const pct = j.state === 'done' ? 100 : Math.round(Math.max(0, Math.min(1, j.progress || 0)) * 100);
       return {
         j,
         parts,
-        terminal: j.state === 'done' || j.state === 'aborted' || j.state === 'error',
+        terminal,
+        indet,
+        pct,
         key: `${j.id}:${j.state}:${parts.tail ? 1 : 0}`,
       };
     });
@@ -364,8 +381,16 @@ export class JobList {
         const row = existing[i];
         const line = row.querySelector('.jobs-line');
         const tail = row.querySelector('.jobs-tail');
+        const bar = row.querySelector('.jobs-bar');
+        const fill = row.querySelector('.jobs-bar-fill');
         if (line) line.textContent = s.parts.head;
         if (tail) tail.textContent = s.parts.tail;
+        if (bar) {
+          bar.className = s.indet ? 'jobs-bar is-indeterminate' : 'jobs-bar';
+          if (s.indet) bar.removeAttribute?.('aria-valuenow');
+          else bar.setAttribute?.('aria-valuenow', String(s.pct));
+        }
+        if (fill?.style) fill.style.width = `${s.pct}%`;
       });
     } else if (!specs.length) {
       if (existing.length !== 1 || !String(existing[0].className).includes('jobs-empty')) {
@@ -378,9 +403,17 @@ export class JobList {
           ? `<button type="button" class="jobs-abort" aria-label="Abort">Abort</button>` : '';
         const x = s.terminal
           ? `<button type="button" class="jobs-x" aria-label="Dismiss">&times;</button>` : '';
-        const tail = s.parts.tail ? `<span class="jobs-tail">${escapeHtml(s.parts.tail)}</span>` : '';
+        const tail = s.parts.tail ? `<div class="jobs-tail">${escapeHtml(s.parts.tail)}</div>` : '';
+        const barCls = s.indet ? 'jobs-bar is-indeterminate' : 'jobs-bar';
+        const ariaNow = s.indet ? '' : ` aria-valuenow="${s.pct}"`;
         return `<li class="jobs-row is-${s.j.state}" data-id="${s.j.id}" data-key="${s.key}">`
-          + `<span class="jobs-line">${escapeHtml(s.parts.head)}</span>${tail}${abort}${x}</li>`;
+          + `<div class="jobs-top"><span class="jobs-line">${escapeHtml(s.parts.head)}</span>`
+          + `<span class="jobs-ctrls">${abort}${x}</span></div>`
+          + `${tail}`
+          + `<div class="${barCls}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${ariaNow}>`
+          + `<div class="jobs-bar-fill" style="width:${s.pct}%"></div>`
+          + `<span class="jobs-dots" aria-hidden="true"><i></i><i></i><i></i></span>`
+          + `</div></li>`;
       }).join('');
       rebuilt = true;
     }

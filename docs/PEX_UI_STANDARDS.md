@@ -309,7 +309,13 @@ For compact tables embedded inside floating/bottom-sheet modals where horizontal
 
 ### 5.2 Operations Progress Integration (`app.ui.startJob`)
 Long-running transfers and exports (such as SD/live CSV/TSV/JSON exports) SHOULD register an operation via `app.ui.startJob(title, { onAbort })` (which lazily ensures `#jobs-dlg` and the `#jobs-btn` toolbar ring exist, even before Editor is opened):
-- Report incremental progress via `job.set(line, fraction)` (`0..0.99`), settle with `job.done(line)` / `job.fail(err)` / `job.aborted()`, and honor `onAbort` so clicking **Abort** inside the Operations dialog immediately cancels the export cleanly.
+- Report incremental progress via `job.set(line, fraction, { indeterminate })` (`0..0.99`, or `indeterminate: true` when total length is unknown), settle with `job.done(line)` / `job.fail(err)` / `job.aborted()`, and honor `onAbort` so clicking **Abort** inside the Operations dialog immediately cancels the export cleanly.
+- **Operations Card Row Anatomy (`.jobs-row`)**:
+  - **Wrapping Title & Controls**: Top line shows the operation title/filename (`.jobs-line`, `11.5px`, wrapping cleanly via `overflow-wrap: anywhere` — never clipping long filenames) alongside compact trailing `Abort` / `×` buttons.
+  - **Sub-line Progress Description**: Status/progress detail (`.jobs-tail`, `10.5px`, wrapping cleanly) sits on its own dedicated line directly below the title so descriptions (e.g., `PD 450 events`, `15,200 rows · Done`) never clip or collide with the dismiss button.
+  - **Progress Bar & Indeterminate Travelling Dots**: A compact progress bar (`.jobs-bar`) sits at the bottom of each card — filling smoothly (`0%–100%`) when progress is known, and showing animated travelling dots (`.jobs-bar.is-indeterminate`) when total duration/count is unknown (respecting `prefers-reduced-motion`).
+  - **State Highlighting**: Completed entries (`.jobs-row.is-done`) are distinctly highlighted with a green accent border, subtle green card tint, green status text, and full green progress bar; errors use orange accent/tint; aborted entries stay muted.
+- **Scroll-Box Focus-Ring Clearance**: Any scrollable list, table, or modal container (`overflow: auto` / `overflow: hidden`, including `.jobs-list` and `.um-log-sessions`) containing keyboard-focusable controls MUST provide at least `4px–6px` of inner padding on edges adjacent to controls (especially trailing action buttons such as Dismiss `×`, Abort, or Delete) so the standard `2px` `var(--green)` `body[data-kbd] :focus-visible` ring + `1px` `outline-offset` is never clipped by the scroll viewport.
 
 ---
 

@@ -33,6 +33,7 @@ test('board_import rewrites ALL imports in real minified usb_meter/web/dist/inde
   });
 
   const expected = [
+    '../../controls/blockgroups.js',
     '../../controls/cellmenu.js',
     '../../controls/confirm.js',
     '../../controls/gridmodel.js',
@@ -41,6 +42,7 @@ test('board_import rewrites ALL imports in real minified usb_meter/web/dist/inde
     '../../toast.js',
     '../../fs.js',
     '../../modals/dialog.js',
+    '../../modals/settings.js',
     './graph.js',
     './log-dialog.js',
     './sqlite.js',

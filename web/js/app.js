@@ -1398,13 +1398,14 @@ class App {
   // Starts a tracked operation in the global Operations dialog (#jobs-dlg) and
   // toolbar progress ring (#jobs-btn). Works synchronously even before the
   // Editor / JobList feature pack has loaded by buffering early ticks until ready.
-  startJob(title, { boardId = 0, progress = 0, onAbort = null, onBoard = null } = {}) {
+  startJob(title, { boardId = 0, progress = 0, indeterminate = false, onAbort = null, onBoard = null } = {}) {
     const ctl = new AbortController();
     let settled = false;
     let id = 0;
     let jobs = this.jobs || this.windows?.get?.('editor')?.win?.jobs || null;
     let pendingLine = title || 'Working';
     let pendingProgress = progress;
+    let pendingIndet = indeterminate;
     let pendingFinish = null;
     let abortRequested = false;
 
@@ -1414,16 +1415,17 @@ class App {
       id = jobs.start({
         title: title || 'Working',
         progress: pendingProgress,
+        indeterminate: pendingIndet,
         boardId,
         onAbort: () => { ctl.abort(); onAbort?.(); },
         onBoard,
       });
       if (pendingLine && pendingLine !== (title || 'Working')) {
-        jobs.update(id, { line: pendingLine, progress: pendingProgress });
+        jobs.update(id, { line: pendingLine, progress: pendingProgress, indeterminate: pendingIndet });
       }
       if (abortRequested && !pendingFinish) jobs.requestAbort(id);
       if (pendingFinish) {
-        if (pendingFinish.line) jobs.update(id, { line: pendingFinish.line, progress: 1 });
+        if (pendingFinish.line) jobs.update(id, { line: pendingFinish.line, progress: 1, indeterminate: false });
         jobs.finish(id, pendingFinish.opts);
       }
     };
@@ -1442,7 +1444,7 @@ class App {
       if (settled) return;
       settled = true;
       if (jobs && id) {
-        if (line && !opts?.aborted && !opts?.error) jobs.update(id, { line, progress: 1 });
+        if (line && !opts?.aborted && !opts?.error) jobs.update(id, { line, progress: 1, indeterminate: false });
         jobs.finish(id, opts);
       } else {
         pendingFinish = { opts, line };
@@ -1453,11 +1455,13 @@ class App {
       get id() { return id; },
       boardId,
       signal: ctl.signal,
-      set(line, frac) {
+      set(line, frac, opts = null) {
         if (settled) return;
+        const indet = opts?.indeterminate !== undefined ? !!opts.indeterminate : (frac === null ? true : undefined);
         if (line != null) pendingLine = line;
         if (frac != null) pendingProgress = frac;
-        if (jobs && id) jobs.update(id, { line, progress: frac });
+        if (indet !== undefined) pendingIndet = indet;
+        if (jobs && id) jobs.update(id, { line, progress: frac, indeterminate: indet });
       },
       done(line) {
         if (ctl.signal.aborted) settle({ aborted: true });

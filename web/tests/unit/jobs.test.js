@@ -135,6 +135,7 @@ function el(tag) {
       }
     },
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    removeAttribute(k) { delete this.attributes[k]; },
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
     removeEventListener() {},
     appendChild(kid) {
@@ -182,6 +183,12 @@ function el(tag) {
     remove(...cs) {
       const drop = new Set(cs);
       node.className = node.className.split(/\s+/).filter((c) => c && !drop.has(c)).join(' ');
+    },
+    toggle(c, force) {
+      const on = force === undefined ? !node.classList.contains(c) : Boolean(force);
+      if (on) node.classList.add(c);
+      else node.classList.remove(c);
+      return on;
     },
     contains(c) { return node.className.split(/\s+/).includes(c); },
   };
@@ -299,4 +306,46 @@ test('an archive line names the file, and a large file says how far the stream i
     fileLine('pex/anker.m33.dis', { index: 3, total: 12, got: 1200000, size: 4 * 1024 * 1024 }),
     'Adding pex/anker.m33.dis · 1.14 MB of 4.00 MB · 3 of 12',
   );
+});
+
+test('Operations rows show indeterminate dots when progress unknown, determinate bar width when known, and highlight Done at 100%', () => {
+  const { app } = jobsDom();
+  const jobs = createJobs();
+  const view = new JobList(app, jobs);
+  const id = jobs.start({ title: 'Exporting 022862-b3664_3.csv' });
+
+  // Initially progress=0 -> indeterminate travelling dots
+  let bar = view.list.querySelector('.jobs-bar');
+  assert.ok(bar, 'Progress bar rendered');
+  assert.ok(bar.classList.contains('is-indeterminate'), 'Starts indeterminate when progress is 0');
+  assert.ok(view.list.querySelector('.jobs-dots'), 'Indeterminate travelling dots rendered');
+
+  // Known progress -> switches to determinate width
+  jobs.update(id, { line: 'Exporting 022862-b3664_3.csv · 45% · 1200 pts', progress: 0.45 });
+  bar = view.list.querySelector('.jobs-bar');
+  assert.equal(bar.classList.contains('is-indeterminate'), false, 'Determinate progress clears is-indeterminate');
+  assert.equal(bar.getAttribute('aria-valuenow'), '45');
+  assert.equal(view.list.querySelector('.jobs-tail').textContent, '45% · 1200 pts');
+
+  // Subsequent determinate tick updates .jobs-bar-fill width in place without rebuilding DOM
+  const abortBtn = view.list.querySelector('.jobs-abort');
+  jobs.update(id, { line: 'Exporting 022862-b3664_3.csv · 72% · 2400 pts', progress: 0.72 });
+  assert.equal(view.list.querySelector('.jobs-abort'), abortBtn, 'In-place update preserves Abort button');
+  assert.equal(view.list.querySelector('.jobs-bar-fill').style.width, '72%');
+  assert.equal(view.list.querySelector('.jobs-bar').getAttribute('aria-valuenow'), '72');
+
+  // Explicit indeterminate during unknown-length PD paging
+  jobs.update(id, { line: 'Exporting 022862-b3664_3.csv · PD 450 events', indeterminate: true });
+  bar = view.list.querySelector('.jobs-bar');
+  assert.equal(bar.classList.contains('is-indeterminate'), true, 'Explicit indeterminate re-enables travelling dots');
+  assert.equal(view.list.querySelector('.jobs-tail').textContent, 'PD 450 events');
+
+  // Finish -> Done row highlighted (.is-done) with 100% bar
+  jobs.update(id, { line: 'Exporting 022862-b3664_3.csv · 1200 rows', progress: 1 });
+  jobs.finish(id);
+  const row = view.list.querySelector('.jobs-row');
+  assert.ok(row.classList.contains('is-done'), 'Completed job gets .is-done highlight class');
+  assert.equal(view.list.querySelector('.jobs-bar').classList.contains('is-indeterminate'), false);
+  assert.equal(view.list.querySelector('.jobs-bar').getAttribute('aria-valuenow'), '100');
+  assert.match(view.list.querySelector('.jobs-tail').textContent, /1200 rows · Done/);
 });

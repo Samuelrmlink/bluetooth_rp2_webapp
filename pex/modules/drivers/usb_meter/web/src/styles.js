@@ -323,7 +323,7 @@ const SCOPED_CSS = `
 .um-store-ico.um-store-sd { color: var(--fg); }
 .um-sess-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 auto; }
 .um-sess-dur, .um-sess-size { text-align: right; font-size: 10.5px; color: var(--dim); }
-.um-sess-act-cell { padding-right: 4px !important; text-align: right; }
+.um-sess-act-cell { padding-right: 6px !important; text-align: right; }
 .um-sess-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; flex-wrap: nowrap; }
 .um-sess-act {
   display: inline-flex; align-items: center; justify-content: center;

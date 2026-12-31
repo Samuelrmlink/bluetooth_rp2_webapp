@@ -578,20 +578,22 @@ export class ExportCsvDialog {
     let job = null;
     let exportFileName = '';
     const onAdcPage = ({ points, total, cursor, done }) => {
-      const frac = total > 0
-        ? Math.min(0.95, Math.max(0.02, (cursor > 0 ? cursor : points) / total))
-        : (done ? 0.92 : Math.min(0.9, 0.05 + points / (points + 2000)));
-      const pct = Math.round(frac * 100);
-      const label = total > 0
-        ? `${pct}% · ${points} pts`
-        : `${points} pts`;
-      msg.textContent = `Exporting… ${label}`;
-      job?.set(`Exporting ${exportFileName} · ${label}`, frac);
+      if (total > 0) {
+        const frac = Math.min(0.95, Math.max(0.02, (cursor > 0 ? cursor : points) / total));
+        const pct = Math.round(frac * 100);
+        const label = `${pct}% · ${points} pts`;
+        msg.textContent = `Exporting… ${label}`;
+        job?.set(`Exporting ${exportFileName} · ${label}`, frac, { indeterminate: false });
+      } else {
+        const label = `${points} pts`;
+        msg.textContent = `Exporting… ${label}`;
+        job?.set(`Exporting ${exportFileName} · ${label}`, done ? 0.92 : null, { indeterminate: !done });
+      }
     };
     const onPdPage = ({ events }) => {
       const label = `PD ${events} events`;
       msg.textContent = `Exporting… ${label}`;
-      job?.set(`Exporting ${exportFileName} · ${label}`, 0.96);
+      job?.set(`Exporting ${exportFileName} · ${label}`, null, { indeterminate: true });
     };
 
     if (t.kind === 'sd-entry') {
