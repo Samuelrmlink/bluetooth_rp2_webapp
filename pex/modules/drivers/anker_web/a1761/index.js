@@ -2,7 +2,7 @@
 export const MIN_SHELL_API=1,UI_VERSION='1.1.0',WIN_ID='anker_a1761';
 const SID='anker-a1761-pex-style',TMAX=86400,AL='ambient_light',CW='ac_charge_power_w',AC='aria-checked',NE='data-nav-editing',D=()=>globalThis.document,CODES=/^A17(61|53|70|71)$/i;
 const AC_OFF='Switch AC outlet OFF? Everything plugged into it loses power, including this gateway if powered by the C1000.';
-const CHG_W=Array.from({length:13},(_,i)=>`${++i*100}:${i*100} W`).join(',');
+const CHG_W=Array.from({length:25},(_,i)=>`${100+i*50}:${100+i*50} W`).join(',');
 const SW='ac_output_enabled:AC Output,car_output_enabled:Car Output,screen_enabled:Display,ultra_fast_charging:Ultra-Fast Charging,car_power_saving:Car Power Saving,smart_ac_output:Smart AC Output,output_port_memory:Output Port Memory'.split(',').map((p)=>p.split(':'));
 const AMB=['Off','Low','Mid','High','SOS'].map((label,value)=>value===4?{value,label,tone:'danger'}:{value,label});
 const TMRS=[['ac_countdown_s','acTmr'],['car_countdown_s','dcTmr']],ACF=TMRS[0][0],DCF=TMRS[1][0],STEPS=[[-900,'−15 m'],[900,'+15 m'],[3600,'+1 h'],[0,'Cancel']];
@@ -54,7 +54,7 @@ export class SolixC1000Window{
   const w=this,ui=w.app?.ui,use=(sel,c)=>{put(w.q(sel),c?.el);if(c?.destroy)w._offs.push(()=>c.destroy());return c;};
   if(fn(ui?.createSwitch))for(const[f,l]of SW)w._s.set(f,use(`[data-sw="${f}"]`,ui.createSwitch({checked:false,variant:'pill',ariaLabel:l,onChange:(v)=>w._tog(f,v?1:0)})));
   if(fn(ui?.createSegmented))w._g=use(`[data-seg="${AL}"]`,ui.createSegmented({style:'pill',ariaLabel:'Ambient Light',options:AMB,value:0,onChange:(v)=>w._w(AL,+v)}));else w._ambFb(0);
-  if(fn(ui?.createStepper))w._c=use(`[data-step="${CW}"]`,ui.createStepper({min:100,max:1300,step:100,unit:'W',variant:'compact',ariaLabel:'AC Charge Limit',onChange:(v)=>w._w(CW,+v)}));
+  if(fn(ui?.createStepper))w._c=use(`[data-step="${CW}"]`,ui.createStepper({min:100,max:1300,step:50,unit:'W',variant:'compact',ariaLabel:'AC Charge Limit',onChange:(v)=>w._w(CW,+v)}));
  }
  _ambFb(v){
   const w=this,i=Math.max(0,AMB.findIndex((o)=>o.value===+v)),o=AMB[i],g=w.q(`[data-seg-fb="${AL}"]`),th=w.$('ambTh');

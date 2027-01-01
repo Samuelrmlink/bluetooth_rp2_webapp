@@ -55,7 +55,7 @@ export const controls = [
   { kind: 'timer', field: 'ac_countdown_s', label: 'AC timer', max: 86400, tolerance: 20, verified: true },
   { kind: 'timer', field: 'car_countdown_s', label: 'DC timer', max: 86400, tolerance: 20, verified: true },
   // 0x0044, u16 watts, captured by the owner 2026-10-01 (700 W); read back on d1.
-  { kind: 'stepper', field: 'ac_charge_power_w', label: 'AC charge limit', unit: 'W', min: 100, max: 1300, step: 100,
+  { kind: 'stepper', field: 'ac_charge_power_w', label: 'AC charge limit', unit: 'W', min: 100, max: 1300, step: 50,
     verified: true },
   // 0x005E, u8 (1 on, 0 off), captured via anker_sim 2026-12-24; read back on e5.
   // Can only be enabled on the C1000 while AC charging is active.

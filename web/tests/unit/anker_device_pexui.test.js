@@ -830,7 +830,7 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.ok(createdStep, 'ac_charge_power_w must mount via app.ui.createStepper');
     assert.equal(createdStep.opts.min, 100);
     assert.equal(createdStep.opts.max, 1300);
-    assert.equal(createdStep.opts.step, 100);
+    assert.equal(createdStep.opts.step, 50);
     assert.equal(createdStep.opts.unit, 'W');
 
     // Telemetry sync updates switches, segmented control, and stepper
@@ -844,10 +844,10 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.equal(createdStep.get(), 700);
 
     // Stepper onChange sends ac_charge_power_w
-    createdStep.opts.onChange(900);
+    createdStep.opts.onChange(750);
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(env.calls.at(-1).params, {
-      device: 'E8:EE:CC:00:00:01', field: 'ac_charge_power_w', value: 900,
+      device: 'E8:EE:CC:00:00:01', field: 'ac_charge_power_w', value: 750,
     });
     env.calls.length = 0;
 
@@ -916,5 +916,5 @@ test('anker-pps legacy plugin swaps Input before Output, renames Solar to DC, an
   assert.equal(chg?.kind, 'stepper');
   assert.equal(chg?.min, 100);
   assert.equal(chg?.max, 1300);
-  assert.equal(chg?.step, 100);
+  assert.equal(chg?.step, 50);
 });
