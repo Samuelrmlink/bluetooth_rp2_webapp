@@ -22,11 +22,11 @@ function formatTemp(c, sample) {
 export const controls = [
   { kind: 'readout', field: 'battery_pct', label: 'Battery', unit: '%' },
   { kind: 'readout', field: 'remaining_time_h', label: 'Remaining', unit: 'h', digits: 1 },
-  { kind: 'readout', field: 'total_output_power_w', label: 'Output, total', unit: 'W' },
   { kind: 'readout', field: 'total_input_power_w', label: 'Input, total', unit: 'W' },
+  { kind: 'readout', field: 'total_output_power_w', label: 'Output, total', unit: 'W' },
   { kind: 'readout', field: 'ac_output_power_w', label: 'AC output power', unit: 'W' },
   { kind: 'readout', field: 'ac_input_power_w', label: 'AC input power', unit: 'W' },
-  { kind: 'readout', field: 'solar_input_power_w', label: 'Solar input power', unit: 'W' },
+  { kind: 'readout', field: 'solar_input_power_w', label: 'DC input power', unit: 'W' },
   { kind: 'readout', field: 'bms_temp_major_c', label: 'Battery temperature', deps: ['temp_unit'], format: formatTemp },
 
   // Writable: the four setters whose payloads were captured from the app
@@ -40,8 +40,14 @@ export const controls = [
   { kind: 'switch', field: 'ac_output_enabled', label: 'AC output', verified: true,
     confirm: { 0: 'Switch the AC outlet OFF?\n\nEverything plugged into it loses power. If the gateway or its network is powered from it, this page loses the connection and the outlet must be switched back on at the C1000.' } },
   { kind: 'switch', field: 'screen_enabled', label: 'Display', verified: true },
-  { kind: 'select', field: 'ambient_light', label: 'Ambient light', verified: true,
-    options: [[0, 'Off'], [1, 'Low'], [2, 'Mid'], [3, 'High'], [4, 'SOS']] },
+  { kind: 'segmented', style: 'pill', field: 'ambient_light', label: 'Ambient light', verified: true,
+    options: [
+      { value: 0, label: 'Off' },
+      { value: 1, label: 'Low' },
+      { value: 2, label: 'Mid' },
+      { value: 3, label: 'High' },
+      { value: 4, label: 'SOS', tone: 'danger' },
+    ] },
   // Shutoff timers: the output switches off when one runs out. Seconds on
   // the wire (0x0042 / 0x0043, read back on a2 / a3); 0 cancels. A sample
   // lands a second or two after the write, by when the timer has ticked, so
@@ -49,7 +55,7 @@ export const controls = [
   { kind: 'timer', field: 'ac_countdown_s', label: 'AC timer', max: 86400, tolerance: 20, verified: true },
   { kind: 'timer', field: 'car_countdown_s', label: 'DC timer', max: 86400, tolerance: 20, verified: true },
   // 0x0044, u16 watts, captured by the owner 2026-10-01 (700 W); read back on d1.
-  { kind: 'number', field: 'ac_charge_power_w', label: 'AC charge limit', unit: 'W', min: 100, max: 1300, step: 100,
+  { kind: 'stepper', field: 'ac_charge_power_w', label: 'AC charge limit', unit: 'W', min: 100, max: 1300, step: 100,
     verified: true },
   // 0x005E, u8 (1 on, 0 off), captured via anker_sim 2026-12-24; read back on e5.
   // Can only be enabled on the C1000 while AC charging is active.

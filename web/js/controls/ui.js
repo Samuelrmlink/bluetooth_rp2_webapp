@@ -6,6 +6,9 @@
 import { MenuBar } from './menubar.js';
 import { Grid } from './grid.js';
 import { BlockGroups, createBlockGroups } from './blockgroups.js';
+import { ToggleSwitch, createSwitch } from './switches.js';
+import { SegmentedControl, createSegmented } from './segmented.js';
+import { Stepper, createStepper } from './stepper.js';
 import { askConfirm } from './confirm.js';
 import { Dialog } from '../modals/dialog.js';
 
@@ -159,6 +162,9 @@ export function createUiKit(app) {
     MenuBar,
     Grid,
     BlockGroups,
+    ToggleSwitch,
+    SegmentedControl,
+    Stepper,
     Dialog,
     AdaptivePanel,
     isNarrowMobile,
@@ -166,6 +172,9 @@ export function createUiKit(app) {
     createMenuBar: (opts) => new MenuBar(app, { icon: iconHtml, ...opts }),
     createGrid: (table, opts) => new Grid(table, opts),
     createBlockGroups: (opts) => createBlockGroups(opts),
+    createSwitch: (opts) => createSwitch(opts),
+    createSegmented: (opts) => createSegmented(opts),
+    createStepper: (opts) => createStepper(opts),
     createDialog: (opts) => {
       const d = new Dialog(opts);
       return app?.registerDialog ? app.registerDialog(d) : d;

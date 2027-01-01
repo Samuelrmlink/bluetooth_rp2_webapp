@@ -12,20 +12,35 @@ const A1761_PATH = resolve(here, '../../../pex/modules/drivers/anker_web/a1761/i
 const A2687_PATH = resolve(here, '../../../pex/modules/drivers/anker_web/a2687/index.js');
 
 function makeMockEl() {
-  const mkNode = () => ({
-    value: '',
-    checked: false,
-    hidden: false,
-    disabled: false,
-    open: false,
-    textContent: '',
-    innerHTML: '',
-    className: '',
-    dataset: {},
-    style: {},
-    classList: { toggle() {}, add() {}, remove() {} },
-    addEventListener() {},
-  });
+  const mkNode = () => {
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+      value: '',
+      checked: false,
+      hidden: false,
+      disabled: false,
+      open: false,
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      dataset: {},
+      style: {},
+      _attrs: attrs,
+      _classes: classes,
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      classList: {
+        toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      addEventListener() {},
+    };
+  };
   const cache = new Map();
   const get = (sel) => {
     if (!cache.has(sel)) cache.set(sel, mkNode());
@@ -322,16 +337,23 @@ test('a1761 AC output OFF prompts confirm() and cancels write when declined', as
     ac_output_enabled: 1,
   });
 
+  const acSw = el.querySelector('[data-sw-fb="ac_output_enabled"]');
+  acSw.dataset.swFb = 'ac_output_enabled';
+  assert.equal(acSw.getAttribute('aria-checked'), 'true');
+  assert.equal(acSw.textContent, 'On');
+
   const origConfirm = globalThis.confirm;
   let asked = 0;
   try {
     globalThis.confirm = () => { asked++; return false; };
-    el.dispatch('change', { target: { dataset: { set: 'ac_output_enabled', b: '1' }, checked: false } });
+    el.dispatch('click', { target: acSw });
     assert.equal(asked, 1);
     assert.equal(env.calls.filter((c) => c.op === 'anker.set').length, 0);
+    assert.equal(acSw.getAttribute('aria-checked'), 'true');
+    assert.equal(acSw.textContent, 'On');
 
     globalThis.confirm = () => { asked++; return true; };
-    el.dispatch('change', { target: { dataset: { set: 'ac_output_enabled', b: '1' }, checked: false } });
+    el.dispatch('click', { target: acSw });
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(asked, 2);
     const sets = env.calls.filter((c) => c.op === 'anker.set');
@@ -391,17 +413,19 @@ test('a1761 timer increment buttons (-15m, +15m, +1h, Cancel) adjust from live r
 });
 
 test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus-visible ring, and registerHints cleanup', async () => {
-  for (const [mod, winId, tab1, tab2, confirmField, confirmSample, confirmEv] of [
+  for (const [mod, winId, tab1, tab2, confirmField, confirmSample, confirmEvType, confirmEv] of [
     [
       a1761, 'anker_a1761', 'power', 'settings',
       'ac_output_enabled',
       { full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761', ac_output_enabled: 1 },
-      { target: { dataset: { set: 'ac_output_enabled', b: '1' }, checked: false } },
+      'click',
+      { target: { dataset: { swFb: 'ac_output_enabled' }, getAttribute: () => 'true' } },
     ],
     [
       a2687, 'anker_a2687', 'ports', 'display',
       'c1_on',
       { full: true, addr: '7C:E9:13:00:00:01', product_code: 'A2687', c1_on: 1 },
+      'change',
       { target: { dataset: { pon: '1' }, checked: false } },
     ],
   ]) {
@@ -476,13 +500,13 @@ test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus
     // Destructive toggle uses app.ui.confirm (declined -> no write; accepted -> writes)
     env.emit('profile.anker.telemetry', confirmSample);
     confirmReply = false;
-    el.dispatch('change', confirmEv);
+    el.dispatch(confirmEvType, confirmEv);
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(confirmCalls.length, 1);
     assert.equal(env.calls.filter((c) => c.op === 'anker.set').length, 0);
 
     confirmReply = true;
-    el.dispatch('change', confirmEv);
+    el.dispatch(confirmEvType, confirmEv);
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(confirmCalls.length, 2);
     const sets = env.calls.filter((c) => c.op === 'anker.set');
@@ -600,4 +624,297 @@ test('Anker PEX UIs obey Browse-vs-Edit Mode: [data-nav-editing] styles, non-clo
       a2687.unregister(env.app);
     }
   }
+});
+
+test('a1761 batteryMode, charging bolt indicator, Remaining label, Input-before-Output order, and DC input rename', () => {
+  // Pure helper checks
+  assert.equal(a1761.batteryMode({ bms_state_major: 1 }), 'charging');
+  assert.equal(a1761.isCharging({ bms_state_major: 1 }), true);
+  assert.equal(a1761.batteryMode({ total_input_power_w: 350, total_output_power_w: 100 }), 'charging');
+  assert.equal(a1761.batteryMode({ bms_state_major: 2 }), 'discharging');
+  assert.equal(a1761.batteryMode({ total_input_power_w: 0, total_output_power_w: 220 }), 'discharging');
+  assert.equal(a1761.batteryMode({ bms_state_major: 0, total_input_power_w: 0, total_output_power_w: 0 }), 'idle');
+  assert.equal(a1761.batteryMode(null), 'idle');
+
+  const env = makeMockApp();
+  const el = makeMockEl();
+  a1761.register(env.app);
+  env.added[0].factory(el);
+  try {
+    // 3. Total Input card precedes Total Output card
+    const idxIn = el.innerHTML.indexOf('Total Input');
+    const idxOut = el.innerHTML.indexOf('Total Output');
+    assert.ok(idxIn > 0 && idxOut > 0, 'both Total Input and Total Output cards must be rendered');
+    assert.ok(idxIn < idxOut, 'Total Input card must precede Total Output card');
+
+    // 4. DC input label instead of Solar
+    assert.match(el.innerHTML, /AC — · DC —/);
+    assert.equal(/\bSolar\b/.test(el.innerHTML), false, 'Solar label must be replaced with DC');
+
+    // 1 & 2. Charging via bms_state_major === 1
+    env.emit('profile.anker.telemetry', {
+      full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761',
+      battery_pct: 72, bms_state_major: 1, remaining_time_h: 1.5,
+      total_input_power_w: 585, ac_input_power_w: 400, solar_input_power_w: 185,
+      total_output_power_w: 50, ac_output_power_w: 50, bms_temp_major_c: 26, temp_unit: 0,
+    });
+    assert.equal(el.querySelector('[data-k="chgBolt"]').hidden, false);
+    assert.equal(el.querySelector('[data-k="socCard"]').classList.contains('is-charging'), true);
+    assert.match(el.querySelector('[data-k="socBar"]').className, /\bis-charging\b/);
+    assert.equal(el.querySelector('[data-k="remLbl"]').textContent, 'Remaining · Charging');
+    assert.equal(el.querySelector('[data-k="rem"]').textContent, '1.5 h');
+    assert.equal(el.querySelector('[data-k="inSub"]').textContent, 'AC 400 W · DC 185 W');
+
+    // Charging via input > output even when bms_state_major is 0
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01',
+      bms_state_major: 0, total_input_power_w: 200, total_output_power_w: 20,
+    });
+    assert.equal(el.querySelector('[data-k="chgBolt"]').hidden, false);
+    assert.equal(el.querySelector('[data-k="remLbl"]').textContent, 'Remaining · Charging');
+
+    // Discharging
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01',
+      bms_state_major: 2, total_input_power_w: 0, total_output_power_w: 310, remaining_time_h: 3.2,
+    });
+    assert.equal(el.querySelector('[data-k="chgBolt"]').hidden, true);
+    assert.equal(el.querySelector('[data-k="socCard"]').classList.contains('is-charging'), false);
+    assert.equal(/\bis-charging\b/.test(el.querySelector('[data-k="socBar"]').className), false);
+    assert.equal(el.querySelector('[data-k="remLbl"]').textContent, 'Remaining · Runtime');
+    assert.equal(el.querySelector('[data-k="rem"]').textContent, '3.2 h');
+
+    // Idle
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01',
+      bms_state_major: 0, total_input_power_w: 0, total_output_power_w: 0,
+    });
+    assert.equal(el.querySelector('[data-k="chgBolt"]').hidden, true);
+    assert.equal(el.querySelector('[data-k="remLbl"]').textContent, 'Remaining');
+  } finally {
+    a1761.unregister(env.app);
+  }
+});
+
+test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient Light in both fallback and app.ui modes', async () => {
+  const SWITCH_FIELDS = [
+    'ac_output_enabled', 'car_output_enabled', 'screen_enabled',
+    'ultra_fast_charging', 'car_power_saving', 'smart_ac_output', 'output_port_memory',
+  ];
+
+  // --- Mode A: Fallback (no app.ui.createSwitch / createSegmented) ---
+  {
+    const env = makeMockApp(async () => ({ ok: true }));
+    const el = makeMockEl();
+    a1761.register(env.app);
+    env.added[0].factory(el);
+    try {
+      assert.equal(/type=["']?checkbox/i.test(el.innerHTML), false, 'C1000 UI must have zero checkboxes');
+      for (const f of SWITCH_FIELDS) {
+        assert.match(el.innerHTML, new RegExp(`role="switch"[^>]*data-sw-fb="${f}"`));
+      }
+      assert.equal(/<select[^>]*data-set="ambient_light"/.test(el.innerHTML), false, 'ambient_light must not use <select>');
+      assert.match(el.innerHTML, /role="radiogroup"[^>]*data-seg-fb="ambient_light"/);
+      assert.match(el.innerHTML, /role="radio"[^>]*data-seg-opt="4"[^>]*data-seg-tone="danger">SOS</);
+
+      env.emit('profile.anker.telemetry', {
+        full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761',
+        car_output_enabled: 0, ambient_light: 1,
+      });
+      const carSw = el.querySelector('[data-sw-fb="car_output_enabled"]');
+      carSw.dataset.swFb = 'car_output_enabled';
+      assert.equal(carSw.getAttribute('aria-checked'), 'false');
+      assert.equal(carSw.textContent, 'Off');
+
+      // Clicking fallback switch toggles 0 -> 1
+      el.dispatch('click', { target: carSw });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(env.calls.at(-1).params, {
+        device: 'E8:EE:CC:00:00:01', field: 'car_output_enabled', value: 1,
+      });
+
+      // Clicking SOS fallback segment writes ambient_light = 4 and marks danger tone
+      el.dispatch('click', { target: { dataset: { segOpt: '4' } } });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(env.calls.at(-1).params, {
+        device: 'E8:EE:CC:00:00:01', field: 'ambient_light', value: 4,
+      });
+      assert.equal(el.querySelector('[data-seg-fb="ambient_light"]').getAttribute('data-tone'), 'danger');
+    } finally {
+      a1761.unregister(env.app);
+    }
+  }
+
+  // --- Mode B: Shared app.ui.createSwitch + app.ui.createSegmented ---
+  {
+    const createdSwitches = [];
+    let createdSeg = null;
+    let createdStep = null;
+    let confirmReply = false;
+    let confirmCount = 0;
+
+    const env = makeMockApp(async () => ({ ok: true }));
+    env.app.ui = {
+      async confirm() { confirmCount++; return confirmReply; },
+      createSwitch(opts) {
+        let val = !!opts.checked;
+        let destroyed = false;
+        const setCalls = [];
+        const ctl = {
+          opts,
+          el: { role: 'switch' },
+          set(v) { val = !!v; setCalls.push(val); },
+          get() { return val; },
+          destroy() { destroyed = true; },
+          isDestroyed: () => destroyed,
+          setCalls,
+        };
+        createdSwitches.push(ctl);
+        return ctl;
+      },
+      createSegmented(opts) {
+        let val = opts.value;
+        let destroyed = false;
+        let layoutCalls = 0;
+        const setCalls = [];
+        const attrs = new Map();
+        const segEl = {
+          setAttribute(k, v) { attrs.set(k, String(v)); },
+          removeAttribute(k) { attrs.delete(k); },
+          hasAttribute(k) { return attrs.has(k); },
+          querySelector() { return null; },
+        };
+        createdSeg = {
+          opts,
+          el: segEl,
+          set(v) { val = v; setCalls.push(v); },
+          get() { return val; },
+          layout() { layoutCalls++; },
+          destroy() { destroyed = true; },
+          isDestroyed: () => destroyed,
+          setCalls,
+          getLayoutCalls: () => layoutCalls,
+        };
+        return createdSeg;
+      },
+      createStepper(opts) {
+        let val = opts.value ?? null;
+        let destroyed = false;
+        const attrs = new Map();
+        createdStep = {
+          opts,
+          el: {
+            setAttribute(k, v) { attrs.set(k, String(v)); },
+            removeAttribute(k) { attrs.delete(k); },
+            hasAttribute(k) { return attrs.has(k); },
+          },
+          set(v) { val = v; },
+          get() { return val; },
+          destroy() { destroyed = true; },
+          isDestroyed: () => destroyed,
+        };
+        return createdStep;
+      },
+    };
+
+    const el = makeMockEl();
+    a1761.register(env.app);
+    env.added[0].factory(el);
+
+    assert.equal(createdSwitches.length, 7);
+    assert.ok(createdSwitches.every((s) => s.opts.variant === 'pill'));
+    assert.ok(createdSeg, 'ambient_light must mount via app.ui.createSegmented');
+    assert.equal(createdSeg.opts.style, 'pill');
+    assert.equal(createdSeg.opts.ariaLabel, 'Ambient Light');
+    assert.deepEqual(createdSeg.opts.options[4], { value: 4, label: 'SOS', tone: 'danger' });
+    assert.ok(createdStep, 'ac_charge_power_w must mount via app.ui.createStepper');
+    assert.equal(createdStep.opts.min, 100);
+    assert.equal(createdStep.opts.max, 1300);
+    assert.equal(createdStep.opts.step, 100);
+    assert.equal(createdStep.opts.unit, 'W');
+
+    // Telemetry sync updates switches, segmented control, and stepper
+    env.emit('profile.anker.telemetry', {
+      full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761',
+      ac_output_enabled: 1, screen_enabled: 1, ambient_light: 2, ac_charge_power_w: 700,
+    });
+    const acCtl = createdSwitches[0];
+    assert.equal(acCtl.get(), true);
+    assert.equal(createdSeg.get(), 2);
+    assert.equal(createdStep.get(), 700);
+
+    // Stepper onChange sends ac_charge_power_w
+    createdStep.opts.onChange(900);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(env.calls.at(-1).params, {
+      device: 'E8:EE:CC:00:00:01', field: 'ac_charge_power_w', value: 900,
+    });
+    env.calls.length = 0;
+
+    // AC Output Off declined -> reverts switch back to true, no anker.set sent
+    confirmReply = false;
+    acCtl.set(false);
+    acCtl.opts.onChange(false);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(confirmCount, 1);
+    assert.equal(acCtl.get(), true, 'declined AC Off must revert switch state');
+    assert.equal(env.calls.filter((c) => c.op === 'anker.set').length, 0);
+
+    // AC Output Off accepted -> sends anker.set with 0
+    confirmReply = true;
+    acCtl.opts.onChange(false);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(confirmCount, 2);
+    assert.deepEqual(env.calls.at(-1).params, {
+      device: 'E8:EE:CC:00:00:01', field: 'ac_output_enabled', value: 0,
+    });
+
+    // Segmented control onChange sends ambient_light
+    createdSeg.opts.onChange(4);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(env.calls.at(-1).params, {
+      device: 'E8:EE:CC:00:00:01', field: 'ambient_light', value: 4,
+    });
+
+    // Telemetry must NOT stomp ambient_light while data-nav-editing is set
+    createdSeg.set(3);
+    createdSeg.el.setAttribute('data-nav-editing', '');
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', ambient_light: 0,
+    });
+    assert.equal(createdSeg.get(), 3, 'telemetry must not clobber segmented control during data-nav-editing');
+    createdSeg.el.removeAttribute('data-nav-editing');
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', ambient_light: 0,
+    });
+    assert.equal(createdSeg.get(), 0);
+
+    // Unregister disposes all switches and segmented control
+    a1761.unregister(env.app);
+    assert.ok(createdSwitches.every((s) => s.isDestroyed()), 'all switches must be destroyed on dispose');
+    assert.equal(createdSeg.isDestroyed(), true, 'segmented control must be destroyed on dispose');
+    assert.equal(createdStep.isDestroyed(), true, 'stepper must be destroyed on dispose');
+  }
+});
+
+test('anker-pps legacy plugin swaps Input before Output, renames Solar to DC, and uses segmented Ambient light + stepper AC charge limit', async () => {
+  const plugin = await import('../../js/devices/anker-pps/plugin.js');
+  const idxIn = plugin.controls.findIndex((c) => c.field === 'total_input_power_w');
+  const idxOut = plugin.controls.findIndex((c) => c.field === 'total_output_power_w');
+  assert.ok(idxIn >= 0 && idxOut >= 0);
+  assert.ok(idxIn < idxOut, 'Input, total must appear before Output, total');
+
+  const dc = plugin.controls.find((c) => c.field === 'solar_input_power_w');
+  assert.equal(dc?.label, 'DC input power');
+
+  const amb = plugin.controls.find((c) => c.field === 'ambient_light');
+  assert.equal(amb?.kind, 'segmented');
+  assert.equal(amb?.style, 'pill');
+  assert.deepEqual(amb?.options?.[4], { value: 4, label: 'SOS', tone: 'danger' });
+
+  const chg = plugin.controls.find((c) => c.field === 'ac_charge_power_w');
+  assert.equal(chg?.kind, 'stepper');
+  assert.equal(chg?.min, 100);
+  assert.equal(chg?.max, 1300);
+  assert.equal(chg?.step, 100);
 });

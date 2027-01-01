@@ -40,6 +40,7 @@ The framework is split into a **tiny boot-resident core** (loaded with `app.js` 
 | **Popover Host** | `web/js/popover.js` | Boot (`app.js`) | ≤ 3.0 KiB *(currently 2.5 KiB)* |
 | **MenuBar Core** | `web/js/controls/menubar.js` + `ui.js` | Boot (`app.js`) | **≤ 5.5 KiB** *(unminified gz, zero deps)* |
 | **Block-Groups Core** | `web/js/controls/blockgroups.js` | Boot (`app.js` via `ui.js`) | **≤ 5.5 KiB** *(unminified gz, currently ~5.1 KiB, zero deps)* |
+| **Switch, Segmented & Stepper** | `web/js/controls/switches.js` + `segmented.js` + `stepper.js` | Boot (`app.js` via `ui.js`) | **≤ 6.5 KiB** *(combined gz, zero deps)* |
 | **Data Grid Core** | `web/js/controls/grid.js` + `gridmodel.js` | Boot (`app.js`) or first grid window | **≤ 6.5 KiB** *(currently ~5.8 KiB)* |
 | **Toolbar Customizer** | `web/js/controls/barcustom.js` | Lazy `import()` on `Customize toolbar…` | ≤ 3.0 KiB *(0 B at boot)* |
 | **Columns Dialog** | `web/js/controls/columnsdialog.js` | Lazy `import()` on demand | ≤ 1.2 KiB *(0 B at boot)* |
@@ -53,6 +54,9 @@ The framework is split into a **tiny boot-resident core** (loaded with `app.js` 
 - **`app.ui.createMenuBar(opts)`** — Constructs a `MenuBar` wired directly to `app.popover`, `app.prefs`, `app.keys`, `app.registerDialog` (for lazy customizer), and `app.ui.icon`.
 - **`app.ui.createGrid(table, opts)`** — Constructs a `Grid` wired to `app.prefs.tables`, `nav.js` keyboard navigation, and optional `MenuBar` `View → Columns` binding.
 - **`app.ui.createBlockGroups(opts)`** — Constructs a `BlockGroups` multi-group draggable & keyboard-rearrangeable card control (`web/js/controls/blockgroups.js`) integrated with `nav.js` / `keys.js`.
+- **`app.ui.createSwitch(opts)`** — Constructs a standardized On/Off `ToggleSwitch` (`web/js/controls/switches.js`, `pill` or `track` variant).
+- **`app.ui.createSegmented(opts)`** — Constructs a sliding `SegmentedControl` radio bar (`web/js/controls/segmented.js`, 4 styles, per-option tones, Browse-vs-Edit keyboard contract).
+- **`app.ui.createStepper(opts)`** — Constructs an increment/decrement `Stepper` (`web/js/controls/stepper.js`, `compact` or `pill` variant, hold-to-repeat with single commit on release, direct numeric typing, Browse-vs-Edit keyboard contract).
 - **`app.ui.createDialog(opts)`** — Constructs and registers a floating/sheet `Dialog` (`web/js/modals/dialog.js`) with automatic z-index stacking and optional `headerExtra` header control slot.
 - **`app.ui.registerHints(contextId, hintsOrFn, opts?)`** — Registers contextual keyboard navigation instructions for a window or sub-context so the bottom `#keyhint` bar displays them **only while the user's navigation is inside that app/context** (`app.ui.unregisterHints(id)` / `app.ui.refreshHints()`).
 - **`app.ui.confirm({ title, message, ok, danger })`** — Keyboard-friendly confirmation dialog (`H/L/←→` between Cancel & Confirm, `Space`/`Enter` press, `Esc` cancel; never browser `window.confirm`).
@@ -406,6 +410,54 @@ Use **`app.ui.createBlockGroups(opts)`** (or `BlockGroups` / `createBlockGroups`
 | **Method 2 — `Ctrl` + nav** | **`Ctrl+↑/k`**, **`Ctrl+↓/j`**, **`Ctrl+←/h`**, **`Ctrl+→/l`** | Immediately move the focused card (even when not grabbed) and keep focus on the moved card |
 
 - **Validation (`canMove`)**: Supply `canMove(item, targetGroupId, targetIndex)` returning `{ ok: true } | { ok: false, error?: string }` (paired with optional `onReject(error, meta)`) to enforce capacity or invariant limits (e.g., Startup's `LAUNCH_MAX = 16`).
+
+### 7.5 On/Off Toggle Switch (`app.ui.createSwitch`)
+Use **`app.ui.createSwitch(opts)`** (`ToggleSwitch` from `web/js/controls/switches.js`) for binary On/Off device or feature controls:
+
+- **API**: `createSwitch({ checked = false, onLabel = 'On', offLabel = 'Off', variant = 'pill' | 'track', ariaLabel = '', disabled = false, onChange = (nextBool) => {} })` → `{ el, set(val), get(), setDisabled(d), setPending(p), destroy() }`.
+- **Visual Variants**:
+  - `variant: 'pill'` *(default)* — Matches the legacy `.ctl-switch` On/Off pill button (`<button type="button" class="ctl-switch btgw-sw" role="switch" data-sw-variant="pill">`), upgraded with crisp `--green` active fill/border and smooth state transitions.
+  - `variant: 'track'` — Compact sliding pill track (`.btgw-sw-track` + animated `.btgw-sw-thumb`) paired with an inline `On`/`Off` label.
+- **Unknown & Pending States**: Calling `set(null)` or `set(undefined)` renders `'—'` with `aria-checked="false"` (`.is-unknown`); `setPending(true)` dims the switch with `aria-busy="true"`.
+- **Keyboard & Confirmation Revert Pattern**:
+  - Single focus stop (`role="switch"`). Clicking or pressing **`Space`** / **`Enter`** toggles immediately and invokes `onChange(nextBool)` while leaving `hjkl`/arrows free for `nav.js`.
+  - When a state change requires user confirmation (for example, turning **AC Output Off**), call `app.ui.confirm(...)` inside `onChange(nextBool)` and invoke `sw.set(prev)` if cancelled to cleanly revert the switch.
+
+### 7.6 Sliding Segmented Control (`app.ui.createSegmented`)
+Use **`app.ui.createSegmented(opts)`** (`SegmentedControl` from `web/js/controls/segmented.js`, or `kind: 'segmented'` in `web/js/controls/kit.js`) for compact 2–6 option mode selectors (such as Light Mode `Off | Low | Mid | High | SOS`, Charge Mode, or Display Brightness):
+
+- **API**: `createSegmented({ options, value, style = 'pill', ariaLabel = '', disabled = false, onChange = (value, opt) => {} })` → `{ el, set(value), get(), setDisabled(d), setStyle(style), layout(), destroy() }`.
+  - Each option in `options` may be `{ value, label, tone?: 'default'|'accent'|'ok'|'warn'|'danger', color?: string, disabled?: boolean }` or a `[value, label]` tuple; `onChange(value, opt)` always passes back the original typed `opt.value`.
+- **Integrated Radio Bar & Sliding Thumb**:
+  - Renders `<div class="btgw-seg" role="radiogroup" tabindex="0">` containing a single animated `<span class="btgw-seg-thumb" aria-hidden="true">` beneath `<button class="btgw-seg-opt" role="radio" tabindex="-1">` segments.
+  - `layout()` tracks the active segment's `offsetLeft`/`offsetWidth` (via `ResizeObserver` when available, with percentage fallback before layout) so the highlight thumb glides smoothly between options (disabled under `@media (prefers-reduced-motion: reduce)`).
+- **Four Library Styles (`data-seg-style`)**:
+  - **`pill`** *(default)* — Rounded capsule bar with an elevated pill thumb.
+  - **`inset`** — Recessed dark trough with a softly raised inner thumb.
+  - **`underline`** — Flat tab-like bar with a glowing bottom indicator bar.
+  - **`outline`** — Transparent bordered bar with a crisp stroked sliding frame.
+- **Per-Option Semantic Tones (`data-seg-tone`) & Custom Color**:
+  - Selecting an option updates `data-seg-tone` on the root so the sliding thumb transitions to match the option's meaning: `default` (neutral), `accent` (`var(--accent, #56b4e9)`), `ok` (`var(--green)`), `warn` (`var(--orange)`), or `danger` (`var(--red)` — e.g., **SOS**). Setting `color` on an option overrides the thumb color via `--seg-custom`.
+- **Browse-vs-Edit Keyboard Contract (`nav.js` / `keys.js`)**:
+  - **Browse Mode** *(default)*: Root `.btgw-seg` is a single focus stop (`tabindex="0"`, inner options `tabindex="-1"`). Plain `h`/`j`/`k`/`l` and arrow keys are NOT consumed so `nav.js` navigates freely across the page.
+  - **Enter Edit Mode**: Pressing **`Space`** or **`Enter`** sets `data-nav-editing="select"` (cyan active outline; `nav.js` and `keys.js` yield plain keys and `Esc`) and snapshots the pre-edit value.
+  - **Slide / Commit / Cancel**: While in Edit Mode, **`←`/`h`** and **`→`/`l`** (plus **`Home`/`End`**) slide live across enabled options; **`Space`/`Enter`** commits (`onChange` if changed) and clears `data-nav-editing`; **`Esc`** reverts to the pre-edit value and clears `data-nav-editing`; `blur`/`focusout` exits Edit Mode cleanly.
+  - **Pointer Click/Tap**: Clicking or tapping any enabled segment immediately selects it, clears any pending edit mode, and invokes `onChange(opt.value, opt)`.
+
+### 7.7 Increment Stepper (`app.ui.createStepper`)
+Use **`app.ui.createStepper(opts)`** (`Stepper` from `web/js/controls/stepper.js`, or `kind: 'stepper'` in `web/js/controls/kit.js`) for stepped numeric limits and thresholds (such as AC Charge Limit `100–1300 W` by `100 W`, voltage/current limits, or timer/threshold settings):
+
+- **API**: `createStepper({ value = null, min = -Infinity, max = Infinity, step = 1, coarseStep = null, showCoarse = false, unit = '', digits = null, variant = 'compact' | 'pill', ariaLabel = '', disabled = false, holdRepeat = true, onChange = (value) => {} })` → `{ el, set(val), get(), setDisabled(d), setPending(p), setBounds({ min, max, step }), destroy() }`.
+- **DOM & Variants**:
+  - Renders `<div class="btgw-step" role="spinbutton" tabindex="0" aria-valuemin="..." aria-valuemax="..." aria-valuenow="..." aria-valuetext="..." data-step-variant="compact|pill">` with touch-friendly `−` / `+` buttons (`tabindex="-1"`, automatically disabled at `min`/`max`), optional coarse `«` / `»` buttons (`showCoarse && coarseStep`), and a tabular-nums `.btgw-step-val` display (`'—'` when `null`).
+  - `variant: 'compact'` *(default)* — Crisp bordered stepper with divided buttons; `variant: 'pill'` — Rounded pill housing with circular buttons.
+- **Pointer Hold-to-Repeat & Single-Commit-on-Release**:
+  - Single tap/click on `−`/`+` (or `«`/`»`) clamps and snaps cleanly (handling floating-point precision) and invokes `onChange(nextVal)` on release.
+  - When `holdRepeat: true` *(default)*, holding `pointerdown` steps once immediately, waits **`380 ms`**, then repeats every **`95 ms`** visually without spamming BLE/RPC writes, invoking **`onChange(finalVal)` once** on `pointerup` / `pointercancel`.
+- **Browse-vs-Edit Keyboard Contract & Direct Numeric Entry (`nav.js` / `keys.js`)**:
+  - **Browse Mode** *(default)*: Root `.btgw-step` is a single focus stop (`tabindex="0"`). Plain `h`/`j`/`k`/`l` and arrow keys pass through untouched so `nav.js` moves freely across the page.
+  - **Adjust Mode (`data-nav-editing="adjust"`)**: Pressing **`Space`** or **`Enter`** enters Adjust Mode and snapshots the pre-edit value. **`k`/`↑`/`l`/`→`** increment (`+step`, or `+coarseStep`/`+step*5` with **`Shift`**), **`j`/`↓`/`h`/`←`** decrement, **`Home`**→`min`, **`End`**→`max`. **`Space`/`Enter`** commits (`onChange` if changed); **`Esc`** or `focusout` reverts and exits.
+  - **Direct Numeric Typing (`data-nav-editing="typing"`)**: Pressing **`0`–`9`** (or **`-`** / **`.`** when allowed by `min`/`step`/`digits`) in Browse or Adjust Mode enters Typing Mode, collects multi-digit entry (with **`Backspace`**), and clamps, snaps, and commits on **`Space`/`Enter`** (or reverts on **`Esc`** / `focusout`).
 
 ---
 

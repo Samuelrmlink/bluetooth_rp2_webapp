@@ -1,6 +1,8 @@
 // The control kit: one builder per kind a device plugin can declare.
 //
 //   switch    on/off                         { on: 1, off: 0 }
+//   segmented sliding radio bar              { options: [...], style, ariaLabel }
+//   stepper   increment/decrement stepper    { min, max, step, coarseStep, showCoarse, unit, digits, variant }
 //   select    one of a list                  { options: [[value, label], ...] }
 //   number    a value you type               { min, max, step, unit }
 //   slider    a value you drag               { min, max, step, unit }
@@ -18,6 +20,8 @@
 // counts down locally, so the shown time does not stall for a second or two.
 
 import { parseDuration, formatDuration } from './duration.js';
+import { createSegmented } from './segmented.js';
+import { createStepper } from './stepper.js';
 
 function row(label, input, extra) {
   const r = document.createElement('div');
@@ -47,6 +51,8 @@ function fmt(c, v, sample) {
 export function buildControl(c, onWrite) {
   let input;
   let set;
+  let setDisabledCtrl = null;
+  let setPendingCtrl = null;
   let current;
   let lastSample;
   let tick = null;
@@ -67,6 +73,48 @@ export function buildControl(c, onWrite) {
         input.setAttribute('aria-checked', String(isOn));
         input.textContent = v == null ? '—' : isOn ? 'On' : 'Off';
       };
+      break;
+    }
+    case 'segmented': {
+      const seg = createSegmented({
+        options: c.options || [],
+        value: c.value,
+        style: c.style || 'pill',
+        ariaLabel: c.ariaLabel || c.label || c.field || '',
+        disabled: !!c.disabled,
+        onChange: (val) => onWrite(val),
+      });
+      input = seg.el;
+      set = (v, force) => {
+        if (v == null) return;
+        if (force || !seg.isEditing) seg.set(v);
+      };
+      setDisabledCtrl = (d) => seg.setDisabled(d);
+      setPendingCtrl = (p) => seg.setPending(p);
+      break;
+    }
+    case 'stepper': {
+      const st = createStepper({
+        value: c.value ?? null,
+        min: c.min ?? -Infinity,
+        max: c.max ?? Infinity,
+        step: c.step ?? 1,
+        coarseStep: c.coarseStep ?? null,
+        showCoarse: !!c.showCoarse,
+        unit: c.unit || '',
+        digits: c.digits ?? null,
+        variant: c.variant || 'compact',
+        ariaLabel: c.ariaLabel || c.label || c.field || '',
+        disabled: !!c.disabled,
+        holdRepeat: c.holdRepeat !== false,
+        onChange: (val) => onWrite(val),
+      });
+      input = st.el;
+      set = (v, force) => {
+        if (force || !st.isEditing) st.set(v);
+      };
+      setDisabledCtrl = (d) => st.setDisabled(d);
+      setPendingCtrl = (p) => st.setPending(p);
       break;
     }
     case 'select': {
@@ -219,18 +267,32 @@ export function buildControl(c, onWrite) {
 
   const api = {
     el: r,
-    set(v, sample) { current = v; if (sample) lastSample = sample; set(v, false); },
+    set(v, sampleOrForce) {
+      current = v;
+      if (sampleOrForce === true) {
+        set(v, true);
+      } else {
+        if (sampleOrForce) lastSample = sampleOrForce;
+        set(v, false);
+      }
+    },
     setPending(target) {
-      r.classList.toggle('is-pending', target != null);
-      if (target != null) set(target);
+      const pending = target != null;
+      r.classList.toggle('is-pending', pending);
+      if (setPendingCtrl) setPendingCtrl(pending);
+      if (pending) set(target, true);
       else set(current, true);
     },
     setEnabled(ok, reason = '') {
       if (c.kind === 'readout') return;
-      input.disabled = !ok;
+      if (setDisabledCtrl) setDisabledCtrl(!ok);
+      else input.disabled = !ok;
       for (const b of extraEls) b.disabled = !ok;
       why = reason;
       note.textContent = why;
+    },
+    setDisabled(d, reason = '') {
+      this.setEnabled(!d, reason);
     },
     flash(text) {
       note.textContent = text;
