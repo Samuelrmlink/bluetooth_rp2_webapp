@@ -52,8 +52,10 @@ export const controls = [
   // the wire (0x0042 / 0x0043, read back on a2 / a3); 0 cancels. A sample
   // lands a second or two after the write, by when the timer has ticked, so
   // it confirms within `tolerance` seconds of what was sent.
-  { kind: 'timer', field: 'ac_countdown_s', label: 'AC timer', max: 86400, tolerance: 20, verified: true },
-  { kind: 'timer', field: 'car_countdown_s', label: 'DC timer', max: 86400, tolerance: 20, verified: true },
+  { kind: 'timer', field: 'ac_countdown_s', label: 'AC timer', max: 86400, tolerance: 20, verified: true,
+    enabledWhen: (s) => (Number(s?.ac_output_enabled) ? true : 'AC output is off') },
+  { kind: 'timer', field: 'car_countdown_s', label: 'DC timer', max: 86400, tolerance: 20, verified: true,
+    enabledWhen: (s) => (Number(s?.car_output_enabled) ? true : 'DC output is off') },
   // 0x0044, u16 watts, captured by the owner 2026-10-01 (700 W); read back on d1.
   { kind: 'stepper', field: 'ac_charge_power_w', label: 'AC charge limit', unit: 'W', min: 100, max: 1300, step: 50,
     verified: true },

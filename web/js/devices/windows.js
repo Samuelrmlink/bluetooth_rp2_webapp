@@ -50,12 +50,14 @@ export class ControlsWindow {
 
     this.body = body;
     const writable = typeof this.plugin.write === 'function';
+    const initSample = this.dev.sample || {};
     for (const c of this.controlList()) {
       const ctl = buildControl(c, (v) => this._write(c, ctl, v));
       if (c.kind !== 'readout') {
         if (!writable) ctl.setEnabled(false, 'no write path yet');
         else if (c.blocked) ctl.setEnabled(false, c.blocked);
         else if (c.verified === false) ctl.setEnabled(false, c.why || 'not yet verified on hardware');
+        else if (typeof c.enabledWhen === 'function') this._syncEnabled(c, ctl, initSample);
       }
       this.controls.push({ c, ctl });
       this.place(c, ctl, body);
@@ -133,10 +135,18 @@ export class ControlsWindow {
     }
   }
 
+  _syncEnabled(c, ctl, sample) {
+    if (typeof c.enabledWhen !== 'function' || c.blocked || c.verified === false || typeof this.plugin.write !== 'function') return;
+    const res = c.enabledWhen(sample || {});
+    if (res === true) ctl.setEnabled(true);
+    else ctl.setEnabled(false, typeof res === 'string' ? res : '');
+  }
+
   update(sample) {
     const full = this.dev.sample || sample;
     const { confirmed, expired } = this.pending.observe(sample);
     for (const { c, ctl } of this.controls) {
+      if (typeof c.enabledWhen === 'function') this._syncEnabled(c, ctl, full);
       // `display`: the field shown, when it is not the one a write confirms
       // against (a timer shows the time left, and confirms the time set)
       const shown = c.display || c.field;

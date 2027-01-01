@@ -818,6 +818,7 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
       },
       createTimer(opts) {
         let val = opts.value ?? null;
+        let disabled = !!opts.disabled;
         let destroyed = false;
         const attrs = new Map();
         const t = {
@@ -829,6 +830,8 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
           },
           set(v) { val = v; },
           get() { return val; },
+          setDisabled(d) { disabled = !!d; },
+          isDisabled: () => disabled,
           tick() {},
           destroy() { destroyed = true; },
           isDestroyed: () => destroyed,
@@ -858,10 +861,14 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.equal(createdTimers[1].opts.ariaLabel, 'DC Timer');
     assert.equal(createdTimers[0].opts.max, 86400);
 
+    // Timers start disabled before telemetry confirms outputs are on
+    assert.equal(createdTimers[0].isDisabled(), true);
+    assert.equal(createdTimers[1].isDisabled(), true);
+
     // Telemetry sync updates switches, segmented control, stepper, and timers
     env.emit('profile.anker.telemetry', {
       full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761',
-      ac_output_enabled: 1, screen_enabled: 1, ambient_light: 2, ac_charge_power_w: 700,
+      ac_output_enabled: 1, car_output_enabled: 0, screen_enabled: 1, ambient_light: 2, ac_charge_power_w: 700,
       ac_countdown_s: 3600, car_countdown_s: 900,
     });
     const acCtl = createdSwitches[0];
@@ -870,6 +877,21 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.equal(createdStep.get(), 700);
     assert.equal(createdTimers[0].get(), 3600);
     assert.equal(createdTimers[1].get(), 900);
+    // AC inverter ON -> AC timer enabled; DC output OFF -> DC timer greyed out
+    assert.equal(createdTimers[0].isDisabled(), false);
+    assert.equal(createdTimers[1].isDisabled(), true);
+
+    // Toggle AC off & DC on -> AC timer disabled, DC timer enabled
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', ac_output_enabled: 0, car_output_enabled: 1,
+    });
+    assert.equal(createdTimers[0].isDisabled(), true);
+    assert.equal(createdTimers[1].isDisabled(), false);
+    // Restore AC on for subsequent assertions
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', ac_output_enabled: 1,
+    });
+    assert.equal(createdTimers[0].isDisabled(), false);
 
     // Timer onChange sends ac_countdown_s and car_countdown_s
     createdTimers[0].opts.onChange(5400);
@@ -960,4 +982,11 @@ test('anker-pps legacy plugin swaps Input before Output, renames Solar to DC, an
   assert.equal(chg?.min, 100);
   assert.equal(chg?.max, 1300);
   assert.equal(chg?.step, 50);
+
+  const acTmr = plugin.controls.find((c) => c.field === 'ac_countdown_s');
+  const dcTmr = plugin.controls.find((c) => c.field === 'car_countdown_s');
+  assert.equal(acTmr?.enabledWhen?.({ ac_output_enabled: 0 }), 'AC output is off');
+  assert.equal(acTmr?.enabledWhen?.({ ac_output_enabled: 1 }), true);
+  assert.equal(dcTmr?.enabledWhen?.({ car_output_enabled: 0 }), 'DC output is off');
+  assert.equal(dcTmr?.enabledWhen?.({ car_output_enabled: 1 }), true);
 });
