@@ -108,6 +108,7 @@ function makeDropdownDom() {
       }
       return false;
     }
+    querySelectorAll() { return []; }
     closest(sel) {
       let cur = this;
       while (cur) {
@@ -296,9 +297,15 @@ test('scrolling inside the Dropdown popup does not close it, while external scro
     dom.window._emit('scroll', { target: dd._items[0] }, true);
     assert.equal(dd.isOpen, true);
 
-    // Scroll targeting the outer page closes it.
-    const outer = dom.document.createElement('div');
-    dom.window._emit('scroll', { target: outer }, true);
+    // Scroll targeting an unrelated sibling pane (e.g. Console auto-scrolling when Anker
+    // registers/unregisters windows) MUST NOT close the open dropdown.
+    const siblingPane = dom.document.createElement('div');
+    dom.document.body.appendChild(siblingPane);
+    dom.window._emit('scroll', { target: siblingPane }, true);
+    assert.equal(dd.isOpen, true);
+
+    // Scroll targeting the document or an ancestor holding the select closes it.
+    dom.window._emit('scroll', { target: dom.document }, true);
     assert.equal(dd.isOpen, false);
   });
 });
@@ -571,5 +578,31 @@ test('Dropdown & Popover: mobile sheet mode matches Settings modal, and swiping/
     assert.equal(pop._el.classList.contains('is-sheet'), false, 'wide touch popover must not use phone sheet');
     assert.equal(pop._backdrop.hidden, true);
     pop.close();
+  });
+});
+
+test('desktop Dropdown stays open when an unrelated sibling pane scrolls (e.g. Console logging Anker window registration), and closes only when an ancestor scrolls', async () => {
+  const { Dropdown } = await import('../../js/dropdown.js');
+  withDom((dom) => {
+    const tile = dom.document.createElement('div');
+    const sel = makePicker(dom, [['Tools', [['console', 'Console']]]]);
+    tile.appendChild(sel);
+    dom.document.body.appendChild(tile);
+
+    const siblingConsole = dom.document.createElement('div');
+    dom.document.body.appendChild(siblingConsole);
+
+    const dd = new Dropdown();
+    assert.equal(dd.open(sel), true);
+    assert.equal(dd.isOpen, true);
+    assert.equal(dd._sheetMode, false);
+
+    // Unrelated sibling scroll (e.g. Console auto-scrolling on Anker window register/unregister)
+    dom.window._emit('scroll', { target: siblingConsole }, true);
+    assert.equal(dd.isOpen, true, 'Unrelated sibling pane scroll must NOT close open Dropdown');
+
+    // Ancestor scroll (e.g. scrolling a container holding the trigger) DOES close it
+    dom.window._emit('scroll', { target: tile }, true);
+    assert.equal(dd.isOpen, false, 'Scrolling an ancestor of the Dropdown trigger closes it');
   });
 });

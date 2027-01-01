@@ -356,6 +356,10 @@ export class Dropdown {
       if (!this.isOpen || this._sheetMode) return;
       const t = e.target;
       if (t === this._el || t === this._list || (typeof Node !== 'undefined' && t instanceof Node && this._el.contains(t))) return;
+      const anchor = this._select?._trigger || this._select;
+      const moves = t === window || t === document || t === document.documentElement || t === document.body
+        || !anchor || (typeof t?.contains === 'function' && t.contains(anchor));
+      if (!moves) return;
       this.close(false);
     }, true);
     this._list.addEventListener('click', (e) => {

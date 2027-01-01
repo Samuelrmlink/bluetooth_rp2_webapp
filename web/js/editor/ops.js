@@ -96,8 +96,9 @@ export function archivePlan(paths, isDir = () => false) {
 
 
 const TERMINAL = new Set(['done', 'aborted', 'error']);
+const BAR_SHOW_DELAY_MS = 1000;
 
-export function createJobs() {
+export function createJobs({ now = () => Date.now() } = {}) {
   let seq = 1;
   const items = [];
   const listeners = new Set();
@@ -114,6 +115,7 @@ export function createJobs() {
         line: title || 'Working',
         progress: hasNum ? Math.min(0.99, progress) : 0,
         indeterminate: Boolean(indeterminate || !hasNum),
+        startedAt: now(),
         state: 'run',
         error: '',
         boardId,
@@ -259,8 +261,19 @@ export function fileLine(path, { index = 0, total = 0, got = 0, size = 0 } = {})
 const CIRC = 2 * Math.PI * 6;
 
 export class JobList {
-  constructor(app, jobs) {
+  constructor(app, jobs, {
+    now = () => Date.now(),
+    setTimeout: setT = globalThis.setTimeout?.bind(globalThis),
+    clearTimeout: clearT = globalThis.clearTimeout?.bind(globalThis),
+  } = {}) {
+    this.app = app;
     this.jobs = jobs;
+    this._now = now;
+    this._setTimeout = setT;
+    this._clearTimeout = clearT;
+    this._barTimer = null;
+    this._dismissTimer = null;
+    this._prevStates = new Map();
     this.btn = document.getElementById('jobs-btn');
     this.arc = this.btn?.querySelector('.jobs-arc') || null;
     this.countEl = this.btn?.querySelector('.jobs-count') || null;
@@ -288,7 +301,12 @@ export class JobList {
     }
     this._closeBtn = close || null;
     this._manualOpen = false;
-    this.dlg.onClose = () => { this._manualOpen = false; };
+    this._openedAuto = false;
+    this.dlg.onClose = () => {
+      this._cancelAutoDismiss();
+      this._manualOpen = false;
+      this._openedAuto = false;
+    };
     this.list = body.querySelector('.jobs-list');
     this._clearBtn = body.querySelector('.jobs-clear');
     this._clearBtn.addEventListener('click', () => this.clearDone());
@@ -301,17 +319,67 @@ export class JobList {
     });
     this.btn?.addEventListener('click', () => this.toggle());
     jobs.on(() => this.paint());
-    this._n = 0;
     this.paint();
+  }
+
+  _prefs() {
+    const p = this.app?.prefs || {};
+    const sec = Number(p.opsAutoDismissSec);
+    return {
+      openStart: p.opsAutoOpenStart !== undefined ? Boolean(p.opsAutoOpenStart) : true,
+      openFinish: Boolean(p.opsAutoOpenFinish),
+      autoDismiss: Boolean(p.opsAutoDismiss),
+      dismissMs: Math.max(1000, Math.min(60000, Math.round((Number.isFinite(sec) && sec > 0 ? sec : 4) * 1000))),
+    };
+  }
+
+  _cancelBarTimer() {
+    if (this._barTimer != null) {
+      this._clearTimeout?.(this._barTimer);
+      this._barTimer = null;
+    }
+  }
+
+  _cancelAutoDismiss() {
+    if (this._dismissTimer != null) {
+      this._clearTimeout?.(this._dismissTimer);
+      this._dismissTimer = null;
+    }
+  }
+
+  _armAutoDismiss(ms) {
+    this._cancelAutoDismiss();
+    if (!this._setTimeout) return;
+    this._dismissTimer = this._setTimeout(() => {
+      this._dismissTimer = null;
+      const anyActive = this.jobs.items.some((j) => j.state === 'run' || j.state === 'aborting');
+      if (this.dlg.isOpen && this._openedAuto && !this._manualOpen && !anyActive && this._prefs().autoDismiss) {
+        this.dlg.close();
+      }
+    }, ms);
+  }
+
+  syncPrefs() {
+    const prefs = this._prefs();
+    const anyActive = this.jobs.items.some((j) => j.state === 'run' || j.state === 'aborting');
+    if (!this.dlg.isOpen || !this._openedAuto || this._manualOpen || !prefs.autoDismiss || anyActive || !this.jobs.items.length) {
+      this._cancelAutoDismiss();
+    } else if (this._dismissTimer == null) {
+      this._armAutoDismiss(prefs.dismissMs);
+    }
   }
 
   toggle() {
     if (this.dlg.isOpen) {
+      this._cancelAutoDismiss();
       this._manualOpen = false;
+      this._openedAuto = false;
       this.dlg.close();
       return;
     }
+    this._cancelAutoDismiss();
     this._manualOpen = true;
+    this._openedAuto = false;
     this.dlg.open();
     this._focusInitial();
   }
@@ -330,9 +398,30 @@ export class JobList {
 
   paint() {
     const ring = ringOf(this.jobs.items);
-    const n = this.jobs.items.length;
-    if (n > this._n && !this.dlg.isOpen) this.dlg.open();
-    this._n = n;
+    const prefs = this._prefs();
+    let anyStarted = false;
+    let anyFinished = false;
+    const nextStates = new Map();
+    for (const j of this.jobs.items) {
+      const prev = this._prevStates.get(j.id);
+      const isTerm = TERMINAL.has(j.state);
+      if (prev === undefined) {
+        anyStarted = true;
+        if (isTerm) anyFinished = true;
+      } else if (!TERMINAL.has(prev) && isTerm) {
+        anyFinished = true;
+      }
+      nextStates.set(j.id, j.state);
+    }
+    this._prevStates = nextStates;
+
+    const shouldAutoOpen = (anyStarted && prefs.openStart) || (anyFinished && prefs.openFinish);
+    if (shouldAutoOpen && !this.dlg.isOpen) {
+      this._manualOpen = false;
+      this._openedAuto = true;
+      this.dlg.open();
+    }
+
     if (this.btn) this.btn.hidden = !ring.visible;
     if (this.arc) this.arc.style.strokeDashoffset = String(CIRC * (1 - ring.progress));
     if (this.countEl) this.countEl.textContent = ring.showCount ? String(ring.count) : '';
@@ -355,23 +444,39 @@ export class JobList {
         idx: row ? rows.indexOf(row) : -1,
       };
     }
-    // Rebuilding the row on every progress tick replaces the Abort button,
-    // so a click that started on it never fires. The same id, state, and
-    // tail presence keep the button; only the words and the ring move.
+    // Only show a progress bar for active jobs that have run for more than 1s;
+    // omit progress bars for quick (<1s) jobs and all completed/terminal rows.
+    const nowMs = this._now();
+    let minBarWait = Infinity;
     const specs = this.jobs.items.map((j) => {
       const parts = lineParts(j);
-      const terminal = j.state === 'done' || j.state === 'aborted' || j.state === 'error';
-      const indet = !terminal && (j.indeterminate || !(j.progress > 0));
-      const pct = j.state === 'done' ? 100 : Math.round(Math.max(0, Math.min(1, j.progress || 0)) * 100);
+      const terminal = TERMINAL.has(j.state);
+      const elapsed = Math.max(0, nowMs - (j.startedAt || 0));
+      if (!terminal && elapsed < BAR_SHOW_DELAY_MS) {
+        const wait = BAR_SHOW_DELAY_MS - elapsed;
+        if (wait < minBarWait) minBarWait = wait;
+      }
+      const showBar = !terminal && elapsed >= BAR_SHOW_DELAY_MS;
+      const indet = showBar && (j.indeterminate || !(j.progress > 0));
+      const pct = Math.round(Math.max(0, Math.min(1, j.progress || 0)) * 100);
       return {
         j,
         parts,
         terminal,
+        showBar,
         indet,
         pct,
-        key: `${j.id}:${j.state}:${parts.tail ? 1 : 0}`,
+        key: `${j.id}:${j.state}:${parts.tail ? 1 : 0}:${showBar ? 1 : 0}`,
       };
     });
+    this._cancelBarTimer();
+    if (Number.isFinite(minBarWait) && this._setTimeout) {
+      this._barTimer = this._setTimeout(() => {
+        this._barTimer = null;
+        this.paint();
+      }, Math.max(1, minBarWait));
+    }
+
     const existing = [...this.list.children];
     const same = specs.length > 0 && existing.length === specs.length
       && existing.every((el, i) => el.dataset?.key === specs[i].key);
@@ -385,12 +490,12 @@ export class JobList {
         const fill = row.querySelector('.jobs-bar-fill');
         if (line) line.textContent = s.parts.head;
         if (tail) tail.textContent = s.parts.tail;
-        if (bar) {
+        if (bar && s.showBar) {
           bar.className = s.indet ? 'jobs-bar is-indeterminate' : 'jobs-bar';
           if (s.indet) bar.removeAttribute?.('aria-valuenow');
           else bar.setAttribute?.('aria-valuenow', String(s.pct));
         }
-        if (fill?.style) fill.style.width = `${s.pct}%`;
+        if (fill?.style && s.showBar) fill.style.width = `${s.pct}%`;
       });
     } else if (!specs.length) {
       if (existing.length !== 1 || !String(existing[0].className).includes('jobs-empty')) {
@@ -404,26 +509,39 @@ export class JobList {
         const x = s.terminal
           ? `<button type="button" class="jobs-x" aria-label="Dismiss">&times;</button>` : '';
         const tail = s.parts.tail ? `<div class="jobs-tail">${escapeHtml(s.parts.tail)}</div>` : '';
-        const barCls = s.indet ? 'jobs-bar is-indeterminate' : 'jobs-bar';
-        const ariaNow = s.indet ? '' : ` aria-valuenow="${s.pct}"`;
+        let barHtml = '';
+        if (s.showBar) {
+          const barCls = s.indet ? 'jobs-bar is-indeterminate' : 'jobs-bar';
+          const ariaNow = s.indet ? '' : ` aria-valuenow="${s.pct}"`;
+          barHtml = `<div class="${barCls}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${ariaNow}>`
+            + `<div class="jobs-bar-fill" style="width:${s.pct}%"></div>`
+            + `<span class="jobs-dots" aria-hidden="true"><i></i><i></i><i></i></span>`
+            + `</div>`;
+        }
         return `<li class="jobs-row is-${s.j.state}" data-id="${s.j.id}" data-key="${s.key}">`
           + `<div class="jobs-top"><span class="jobs-line">${escapeHtml(s.parts.head)}</span>`
           + `<span class="jobs-ctrls">${abort}${x}</span></div>`
           + `${tail}`
-          + `<div class="${barCls}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${ariaNow}>`
-          + `<div class="jobs-bar-fill" style="width:${s.pct}%"></div>`
-          + `<span class="jobs-dots" aria-hidden="true"><i></i><i></i><i></i></span>`
-          + `</div></li>`;
+          + `${barHtml}</li>`;
       }).join('');
       rebuilt = true;
     }
     const clear = this._clearBtn || this.dlg.body.querySelector('.jobs-clear');
     if (clear) {
-      clear.disabled = !this.jobs.items.some((j) => j.state === 'done' || j.state === 'aborted' || j.state === 'error');
+      clear.disabled = !this.jobs.items.some((j) => TERMINAL.has(j.state));
     }
     if (!ring.visible && this.dlg.isOpen && !this._manualOpen) {
       this.dlg.close();
       return;
+    }
+
+    const anyActive = this.jobs.items.some((j) => j.state === 'run' || j.state === 'aborting');
+    if (this.dlg.isOpen && this._openedAuto && !this._manualOpen && prefs.autoDismiss && !anyActive && this.jobs.items.length > 0) {
+      if (anyFinished || this._dismissTimer == null) {
+        this._armAutoDismiss(prefs.dismissMs);
+      }
+    } else {
+      this._cancelAutoDismiss();
     }
     if (hadFocus && this.dlg.isOpen && (rebuilt || (clear && ae === clear && clear.disabled))) {
       let next = null;

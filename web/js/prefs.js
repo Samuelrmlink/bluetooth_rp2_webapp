@@ -171,6 +171,10 @@ const PREF_DEFAULTS = {
   sidebar: true,          // editor sidebar open
   sidebarWidth: 220,      // px
   preferHttpBulk: false,  // off: reuse existing WS; on: HTTP Range slices for bulk transfers
+  opsAutoOpenStart: true,   // open Operations modal when a task starts
+  opsAutoOpenFinish: false, // open Operations modal when a task finishes
+  opsAutoDismiss: false,    // auto-dismiss Operations modal when it opened automatically
+  opsAutoDismissSec: 4,     // seconds after all operations finish before auto-dismissing
 };
 
 function touchFirst() {
@@ -190,6 +194,12 @@ export function readPrefs() {
   else if (typeof out.vim !== 'boolean') out.vim = PREF_DEFAULTS.vim;
   if (typeof out.sidebar !== 'boolean') out.sidebar = PREF_DEFAULTS.sidebar;
   if (typeof out.preferHttpBulk !== 'boolean') out.preferHttpBulk = PREF_DEFAULTS.preferHttpBulk;
+  if (typeof out.opsAutoOpenStart !== 'boolean') out.opsAutoOpenStart = PREF_DEFAULTS.opsAutoOpenStart;
+  if (typeof out.opsAutoOpenFinish !== 'boolean') out.opsAutoOpenFinish = PREF_DEFAULTS.opsAutoOpenFinish;
+  if (typeof out.opsAutoDismiss !== 'boolean') out.opsAutoDismiss = PREF_DEFAULTS.opsAutoDismiss;
+  if (!Number.isFinite(out.opsAutoDismissSec) || out.opsAutoDismissSec < 1 || out.opsAutoDismissSec > 60) {
+    out.opsAutoDismissSec = PREF_DEFAULTS.opsAutoDismissSec;
+  }
   if (!Number.isFinite(out.sidebarWidth) || out.sidebarWidth < 120 || out.sidebarWidth > 600) {
     out.sidebarWidth = PREF_DEFAULTS.sidebarWidth;
   }

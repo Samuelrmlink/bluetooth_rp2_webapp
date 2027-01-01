@@ -2336,6 +2336,7 @@ class App {
     this.prefs[key] = value;
     writePrefs({ [key]: value });
     if (key === 'preferHttpBulk') this._syncFsBackend();
+    if (key.startsWith('opsAuto')) this.jobList?.syncPrefs?.();
     for (const [, w] of this.windows) {
       // A remote window keeps its own copy. Writing scan filters here must
       // not repaint that board's scanner with this board's prefs.

@@ -279,10 +279,46 @@ function jobsDom() {
   return { app };
 }
 
+function makeClock(start = 10000) {
+  let t = start;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => t,
+    setTimeout: (fn, ms) => {
+      const id = nextId++;
+      timers.set(id, { fn, at: t + Math.max(0, ms || 0) });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    advance(ms) {
+      const target = t + ms;
+      while (true) {
+        let bestId = null;
+        let bestAt = Infinity;
+        for (const [id, entry] of timers) {
+          if (entry.at <= target && entry.at < bestAt) {
+            bestAt = entry.at;
+            bestId = id;
+          }
+        }
+        if (bestId == null) break;
+        const entry = timers.get(bestId);
+        timers.delete(bestId);
+        t = entry.at;
+        entry.fn();
+      }
+      t = target;
+    },
+    pendingCount: () => timers.size,
+  };
+}
+
 test('progress updates leave the Abort button in place, and a click still aborts', () => {
   const { app } = jobsDom();
-  const jobs = createJobs();
-  const view = new JobList(app, jobs);
+  const clock = makeClock();
+  const jobs = createJobs({ now: clock.now });
+  const view = new JobList(app, jobs, clock);
   const a = jobs.start({ title: 'Opening anker.m33.dis' });
   const b = jobs.start({ title: 'Opening other.txt' });
   jobs.update(a, { line: 'Opening anker.m33.dis · 4.0 KB of 1.50 MB', progress: 0.2 });
@@ -308,15 +344,22 @@ test('an archive line names the file, and a large file says how far the stream i
   );
 });
 
-test('Operations rows show indeterminate dots when progress unknown, determinate bar width when known, and highlight Done at 100%', () => {
+test('Operations rows omit progress bars for <1s and completed jobs, and show indeterminate/determinate bars after 1s', () => {
   const { app } = jobsDom();
-  const jobs = createJobs();
-  const view = new JobList(app, jobs);
+  const clock = makeClock();
+  const jobs = createJobs({ now: clock.now });
+  const view = new JobList(app, jobs, clock);
   const id = jobs.start({ title: 'Exporting 022862-b3664_3.csv' });
 
-  // Initially progress=0 -> indeterminate travelling dots
+  // Under 1s -> NO progress bar yet
+  assert.equal(view.list.querySelector('.jobs-bar'), null, 'No progress bar before 1 second');
+  clock.advance(900);
+  assert.equal(view.list.querySelector('.jobs-bar'), null, 'Still no progress bar at 900 ms');
+
+  // Crossing 1s -> indeterminate travelling dots appear automatically via timer
+  clock.advance(100);
   let bar = view.list.querySelector('.jobs-bar');
-  assert.ok(bar, 'Progress bar rendered');
+  assert.ok(bar, 'Progress bar rendered once running >= 1s');
   assert.ok(bar.classList.contains('is-indeterminate'), 'Starts indeterminate when progress is 0');
   assert.ok(view.list.querySelector('.jobs-dots'), 'Indeterminate travelling dots rendered');
 
@@ -340,12 +383,68 @@ test('Operations rows show indeterminate dots when progress unknown, determinate
   assert.equal(bar.classList.contains('is-indeterminate'), true, 'Explicit indeterminate re-enables travelling dots');
   assert.equal(view.list.querySelector('.jobs-tail').textContent, 'PD 450 events');
 
-  // Finish -> Done row highlighted (.is-done) with 100% bar
+  // Finish -> Done row highlighted (.is-done) with NO progress bar
   jobs.update(id, { line: 'Exporting 022862-b3664_3.csv · 1200 rows', progress: 1 });
   jobs.finish(id);
   const row = view.list.querySelector('.jobs-row');
   assert.ok(row.classList.contains('is-done'), 'Completed job gets .is-done highlight class');
-  assert.equal(view.list.querySelector('.jobs-bar').classList.contains('is-indeterminate'), false);
-  assert.equal(view.list.querySelector('.jobs-bar').getAttribute('aria-valuenow'), '100');
+  assert.equal(view.list.querySelector('.jobs-bar'), null, 'Completed job omits progress bar');
   assert.match(view.list.querySelector('.jobs-tail').textContent, /1200 rows · Done/);
+
+  // Failed & aborted jobs also omit progress bars even after running > 1s
+  const f = jobs.start({ title: 'Failing op' });
+  clock.advance(1200);
+  assert.ok(view.list.querySelector('.jobs-bar'), 'Active second job shows bar after 1s');
+  jobs.finish(f, { error: 'network' });
+  assert.equal(view.list.querySelector('.jobs-bar'), null, 'Failed job omits progress bar');
+});
+
+test('Operations modal auto-open (start/finish) and auto-dismiss apply only to auto-opened modals, never manually opened ones', () => {
+  const { app } = jobsDom();
+  app.prefs = {
+    opsAutoOpenStart: false,
+    opsAutoOpenFinish: true,
+    opsAutoDismiss: true,
+    opsAutoDismissSec: 3,
+  };
+  const clock = makeClock();
+  const jobs = createJobs({ now: clock.now });
+  const view = new JobList(app, jobs, clock);
+
+  // 1. opsAutoOpenStart=false -> stays closed when operation starts
+  const a = jobs.start({ title: 'Background export' });
+  assert.equal(view.dlg.isOpen, false, 'Does not auto-open on start when opsAutoOpenStart is false');
+
+  // 2. opsAutoOpenFinish=true -> auto-opens when operation finishes
+  jobs.finish(a);
+  assert.equal(view.dlg.isOpen, true, 'Auto-opens on finish when opsAutoOpenFinish is true');
+
+  // 3. Auto-dismisses after configured delay (3s) when auto-opened
+  clock.advance(2900);
+  assert.equal(view.dlg.isOpen, true, 'Still open just before auto-dismiss delay');
+  clock.advance(100);
+  assert.equal(view.dlg.isOpen, false, 'Auto-dismisses after 3s when opened automatically');
+
+  // 4. Starting a new job before auto-dismiss fires cancels auto-dismiss until it also finishes
+  app.prefs.opsAutoOpenStart = true;
+  const b = jobs.start({ title: 'First task' });
+  assert.equal(view.dlg.isOpen, true, 'Auto-opens on start when opsAutoOpenStart is true');
+  jobs.finish(b);
+  clock.advance(1500);
+  const c = jobs.start({ title: 'Second task' });
+  clock.advance(5000);
+  assert.equal(view.dlg.isOpen, true, 'Auto-dismiss stays cancelled while another task is running');
+  jobs.finish(c);
+  clock.advance(2900);
+  assert.equal(view.dlg.isOpen, true);
+  clock.advance(100);
+  assert.equal(view.dlg.isOpen, false, 'Auto-dismisses 3s after final task finishes');
+
+  // 5. Manually opened modal NEVER auto-dismisses
+  view.toggle();
+  assert.equal(view.dlg.isOpen, true, 'Manually opened via toggle()');
+  const d = jobs.start({ title: 'Manual-open task' });
+  jobs.finish(d);
+  clock.advance(10000);
+  assert.equal(view.dlg.isOpen, true, 'Manually opened Operations modal MUST NOT auto-dismiss');
 });
