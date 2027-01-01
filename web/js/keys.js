@@ -618,8 +618,9 @@ export class Keys {
     }
 
     // Browse-vs-Edit Mode on standard form fields (textboxes, numeric inputs, sliders).
-    // Full-pane editors (ownEscape) and Help filter keep direct typing semantics.
-    if (!escOwned && !helpCtx && !isAlt && (isTextField(ae0) || isRangeField(ae0))) {
+    // Full-pane editors (ownEscape), composite inline inputs (data-nav-own-edit), and Help filter keep direct typing semantics.
+    const ownEdit = !!ae0?.hasAttribute?.('data-nav-own-edit');
+    if (!escOwned && !helpCtx && !isAlt && !ownEdit && (isTextField(ae0) || isRangeField(ae0))) {
       const fRes = handleFieldKey(e, ae0);
       if (fRes) {
         e.preventDefault();
@@ -630,10 +631,11 @@ export class Keys {
       }
     }
 
-    const typing = isTextField(ae0) && (isFieldEditing(ae0) || escOwned || helpCtx);
+    const typing = isTextField(ae0) && (isFieldEditing(ae0) || ownEdit || escOwned || helpCtx);
 
     // Esc in a text field leaves the field; the next Esc reaches the app.
     if (typing) {
+      if (ownEdit && !isAlt) return;
       // A text field may own Esc for as long as it means something inside
       // it: the editor's vim layer drops from insert to normal mode on Esc,
       // and only a SECOND Esc (in normal mode) should leave the field. The
@@ -798,6 +800,22 @@ export class Keys {
         items = em
           ? [{ keys: 'h j k l', label: 'adjust' }, { keys: 'Space / Esc', label: 'done' }]
           : [{ keys: 'Space', label: 'adjust' }, { keys: 'h j k l', label: 'move' }];
+      } else if (ae.classList?.contains('btgw-tmr-input')) {
+        items = [{ keys: 'hh:mm:ss / 90m / 1h30m', label: 'type' }, { keys: 'Enter', label: 'apply' }, { keys: 'Esc', label: 'cancel' }];
+      } else if (ae.classList?.contains('btgw-tmr')) {
+        items = em === 'adjust'
+          ? [{ keys: 'h j k l', label: 'step (Shift coarse)' }, { keys: '0', label: 'clear' }, { keys: 'E / 1-9', label: 'type' }, { keys: 'Space / Esc', label: 'apply / cancel' }]
+          : [{ keys: 'Space', label: 'adjust' }, { keys: '0-9 / E', label: 'type time' }, { keys: 'h j k l', label: 'move' }];
+      } else if (ae.classList?.contains('btgw-step')) {
+        items = em === 'adjust'
+          ? [{ keys: 'h j k l', label: 'step (Shift coarse)' }, { keys: '0-9', label: 'type' }, { keys: 'Space / Esc', label: 'apply / cancel' }]
+          : em
+            ? [{ keys: '0-9', label: 'digits' }, { keys: 'Space / Enter / Esc', label: 'apply / cancel' }]
+            : [{ keys: 'Space', label: 'adjust' }, { keys: '0-9', label: 'type' }, { keys: 'h j k l', label: 'move' }];
+      } else if (ae.classList?.contains('btgw-seg')) {
+        items = em
+          ? [{ keys: 'h/l ←/→', label: 'slide' }, { keys: 'Space / Enter', label: 'apply' }, { keys: 'Esc', label: 'cancel' }]
+          : [{ keys: 'Space', label: 'select option' }, { keys: 'h j k l', label: 'move' }];
       } else if (isTextField(ae)) {
         items = em
           ? [{ keys: 'Esc', label: 'done editing' }]

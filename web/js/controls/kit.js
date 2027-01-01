@@ -19,9 +19,9 @@
 // A timer also has tick(), called every frame: between telemetry samples it
 // counts down locally, so the shown time does not stall for a second or two.
 
-import { parseDuration, formatDuration } from './duration.js';
 import { createSegmented } from './segmented.js';
 import { createStepper } from './stepper.js';
+import { createTimer, formatTimerHMS } from './timer.js';
 
 function row(label, input, extra) {
   const r = document.createElement('div');
@@ -185,62 +185,33 @@ export function buildControl(c, onWrite) {
       break;
     }
     case 'timer': {
-      // The time left, as h:mm:ss -- also the box to type a new one into.
-      // The steps start from the time left NOW, not the last sample.
-      input = document.createElement('input');
-      input.type = 'text';
-      input.className = 'ctl-timer';
-      input.inputMode = 'text';
-      input.autocomplete = 'off';
-      input.spellcheck = false;
-      input.title = 'Type a time: 1:30, 90m, 2h, 1h30m, or minutes. Enter sends it.';
       const max = c.max ?? 86400;
-      let left = null, at = 0, shown = '';
-      const now = () => (left == null ? null : Math.max(0, left - Math.floor((Date.now() - at) / 1000)));
-      const show = () => {
-        if (document.activeElement === input) return;
-        const t = now();
-        const txt = t == null ? '' : t ? formatDuration(t) : 'off';
-        if (txt !== shown) { shown = txt; input.value = txt; }
-      };
-      const send = (secs) => onWrite(Math.max(0, Math.min(max, Math.round(secs))));
-      input.addEventListener('focus', () => {
-        if (!document.body?.hasAttribute?.('data-kbd') || input.hasAttribute('data-nav-editing')) {
-          if (input.value === 'off') input.value = '';
-          input.select();
-        }
+      const tmr = createTimer({
+        min: c.min ?? 0,
+        max,
+        step: c.step ?? 900,
+        coarseStep: c.coarseStep !== undefined ? c.coarseStep : 3600,
+        showCoarse: c.showCoarse,
+        steps: c.steps,
+        absolute: !!c.absolute,
+        showClear: c.showClear,
+        countdown: c.countdown !== false,
+        variant: c.variant || 'compact',
+        ariaLabel: c.ariaLabel || c.label || c.field || '',
+        disabled: !!c.disabled,
+        onChange: (secs) => onWrite(secs),
+        onInvalid: (raw, reason) => api.flash(
+          reason === 'max' ? `at most ${formatTimerHMS(max)}` : `"${raw}" is not a time`,
+        ),
       });
-      input.addEventListener('nav-edit', () => { if (input.value === 'off') input.value = ''; input.select(); });
-      input.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && input.value !== shown) { e.stopPropagation(); input.value = shown; }
-      });
-      input.addEventListener('change', () => {
-        const v = input.value.trim() === 'off' ? 0 : parseDuration(input.value);
-        if (v == null) { shown = ''; input.blur(); show(); api.flash(`"${input.value}" is not a time`); return; }
-        if (v > max) { shown = ''; input.blur(); show(); api.flash(`at most ${formatDuration(max)}`); return; }
-        send(v);
-        input.blur();
-      });
-      input.addEventListener('blur', () => { shown = ''; show(); });
-      const steps = c.steps || [[-900, '\u221215 m'], [900, '+15 m'], [3600, '+1 h'], [0, 'Cancel']];
-      for (const [d, label] of steps) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'pane-btn ctl-step';
-        b.textContent = label;
-        b.dataset.step = String(d);
-        // c.absolute: the steps are presets (the A2687 app's Off / 1 / 2 / 3 h),
-        // not amounts to add to the time left
-        b.addEventListener('click', () => send(d === 0 ? 0 : c.absolute ? d : (now() || 0) + d));
-        extraEls.push(b);
-      }
-      set = (v) => {
+      input = tmr.el;
+      set = (v, force) => {
         if (v == null) return;
-        left = Number(v);
-        at = Date.now();
-        show();
+        if (force || !tmr.isEditing) tmr.set(v);
       };
-      tick = show;
+      setDisabledCtrl = (d) => tmr.setDisabled(d);
+      setPendingCtrl = (p) => tmr.setPending(p);
+      tick = () => tmr.tick();
       break;
     }
     default: {                                   // readout

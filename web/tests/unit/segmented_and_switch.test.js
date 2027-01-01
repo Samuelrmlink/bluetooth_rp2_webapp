@@ -1005,3 +1005,235 @@ test('kit.js kind: stepper and createUiKit Stepper facade exports', async () => 
   ctl.setEnabled(true);
   assert.equal(stepEl.classList.contains('is-disabled'), false);
 });
+
+test('TimerControl: hh:mm:ss display, hidden click-to-edit manual input, step & clear buttons, countdown, and budget', async () => {
+  const { doc } = installMockDom();
+  const { TimerControl, createTimer, formatTimerHMS, formatStepLabel } = await import('../../js/controls/timer.js');
+
+  // Combined 4-control gzipped budget <= 10.5 KiB (unminified)
+  const combined = ['switches.js', 'segmented.js', 'stepper.js', 'timer.js']
+    .map((f) => fs.readFileSync(new URL(`../../js/controls/${f}`, import.meta.url)))
+    .reduce((a, b) => Buffer.concat([a, b]));
+  const gzBytes = zlib.gzipSync(combined, { level: 9 }).length;
+  assert.ok(gzBytes <= 10.5 * 1024, `expected 4 controls combined <= 10.5 KiB gz, got ${gzBytes} B`);
+
+  assert.equal(formatTimerHMS(null), '--:--:--');
+  assert.equal(formatTimerHMS(0), '00:00:00');
+  assert.equal(formatTimerHMS(65), '00:01:05');
+  assert.equal(formatTimerHMS(5430), '01:30:30');
+  assert.equal(formatTimerHMS(86400), '24:00:00');
+  assert.equal(formatStepLabel(-3600), '−1h');
+  assert.equal(formatStepLabel(900), '+15m');
+  assert.equal(formatStepLabel(-30), '−30s');
+
+  const commits = [];
+  const invalids = [];
+  const tmr = createTimer({
+    value: 0,
+    min: 0,
+    max: 86400,
+    step: 900,
+    coarseStep: 3600,
+    ariaLabel: 'AC Timer',
+    autoTick: false,
+    onChange: (v) => commits.push(v),
+    onInvalid: (raw, reason) => invalids.push([raw, reason]),
+  });
+  assert.ok(tmr instanceof TimerControl);
+  doc.body.appendChild(tmr.el);
+
+  const valEl = tmr.el.querySelector('.btgw-tmr-val');
+  const inp = tmr.el.querySelector('.btgw-tmr-input');
+  assert.equal(valEl.textContent, '00:00:00');
+  assert.equal(tmr.el.classList.contains('is-off'), true);
+  assert.equal(inp.hidden, true, 'manual input must be hidden by default');
+  assert.equal(inp.getAttribute('tabindex'), '-1', 'hidden input must not be a focus stop');
+
+  // Step buttons: +15m, +1h, -15m, clear
+  const plus15 = tmr.el.querySelector('[data-tmr-delta="900"]');
+  const plus1h = tmr.el.querySelector('[data-tmr-delta="3600"]');
+  const minus15 = tmr.el.querySelector('[data-tmr-delta="-900"]');
+  const clearBtn = tmr.el.querySelector('[data-tmr-clear]');
+  assert.equal(minus15.disabled, true, 'decrease disabled at min 00:00:00');
+  assert.equal(clearBtn.disabled, true, 'clear disabled when off');
+
+  plus15.dispatchEvent(clickEv());
+  assert.equal(valEl.textContent, '00:15:00');
+  assert.equal(tmr.el.classList.contains('is-active'), true);
+  assert.equal(minus15.disabled, false);
+  assert.equal(clearBtn.disabled, false);
+
+  plus1h.dispatchEvent(clickEv());
+  assert.equal(valEl.textContent, '01:15:00');
+
+  minus15.dispatchEvent(clickEv());
+  assert.equal(valEl.textContent, '01:00:00');
+
+  // Click main hh:mm:ss display -> reveals inline manual input
+  valEl.dispatchEvent(clickEv());
+  assert.equal(tmr.isEditing, true);
+  assert.equal(valEl.hidden, true);
+  assert.equal(inp.hidden, false);
+  assert.equal(inp.getAttribute('data-nav-own-edit'), '1');
+  assert.equal(inp.value, '01:00:00');
+
+  // Esc cancels manual entry without committing and hides input
+  inp.value = '02:30:00';
+  inp.dispatchEvent(keyEv('Escape'));
+  assert.equal(tmr.isEditing, false);
+  assert.equal(inp.hidden, true);
+  assert.equal(valEl.hidden, false);
+  assert.equal(tmr.get(), 3600);
+  assert.equal(doc.activeElement, tmr.el, 'Esc restores focus to root timer control');
+
+  // Click display again -> type "1h30m" + Enter -> commits 5400s (01:30:00)
+  valEl.dispatchEvent(clickEv());
+  inp.value = '1h30m';
+  inp.dispatchEvent(keyEv('Enter'));
+  assert.equal(tmr.isEditing, false);
+  assert.equal(inp.hidden, true);
+  assert.equal(valEl.textContent, '01:30:00');
+  assert.equal(tmr.get(), 5400);
+
+  // Invalid format flashes invalid & does not commit
+  valEl.dispatchEvent(clickEv());
+  inp.value = 'nope';
+  inp.dispatchEvent(keyEv('Enter'));
+  assert.deepEqual(invalids, [['nope', 'format']]);
+  assert.equal(tmr.get(), 5400);
+
+  // Clear button resets to 00:00:00
+  clearBtn.dispatchEvent(clickEv());
+  assert.equal(valEl.textContent, '00:00:00');
+  assert.equal(tmr.get(), 0);
+  assert.deepEqual(commits, [900, 4500, 3600, 5400, 0]);
+
+  tmr.destroy();
+});
+
+test('TimerControl Browse-vs-Edit keyboard contract, direct typing, Nav.handle yielding, and holdRepeat', async () => {
+  const { doc } = installMockDom();
+  const { createTimer } = await import('../../js/controls/timer.js');
+  const { Nav } = await import('../../js/nav.js');
+
+  const commits = [];
+  const tmr = createTimer({
+    value: 1800,
+    min: 0,
+    max: 7200,
+    step: 900,
+    coarseStep: 3600,
+    autoTick: false,
+    onChange: (v) => commits.push(v),
+  });
+  const after = doc.createElement('button');
+  doc.body.append(tmr.el, after);
+
+  // Browse Mode: plain j/k/h/l do NOT get consumed by TimerControl
+  tmr.el.focus();
+  const jEv = keyEv('j', { code: 'KeyJ' });
+  tmr.el.dispatchEvent(jEv);
+  assert.equal(jEv.defaultPrevented, false);
+  assert.equal(tmr.isEditing, false);
+  assert.equal(tmr.get(), 1800);
+
+  // Space enters Adjust Mode (data-nav-editing="adjust"), Nav yields plain hjkl
+  tmr.el.dispatchEvent(keyEv(' ', { code: 'Space' }));
+  assert.equal(tmr.isEditing, true);
+  assert.equal(tmr.el.getAttribute('data-nav-editing'), 'adjust');
+
+  const nav = new Nav({ getRoots: () => [doc.body] });
+  assert.equal(nav.handle(keyEv('l', { code: 'KeyL' })), false, 'Nav must yield while timer is in adjust mode');
+
+  // k steps +15m (2700), Shift+k steps +1h (6300), 0 clears to 0, Esc reverts to 1800
+  tmr.el.dispatchEvent(keyEv('k', { code: 'KeyK' }));
+  assert.equal(tmr.get(), 2700);
+  tmr.el.dispatchEvent(keyEv('K', { code: 'KeyK', shiftKey: true }));
+  assert.equal(tmr.get(), 6300);
+  tmr.el.dispatchEvent(keyEv('0', { code: 'Digit0' }));
+  assert.equal(tmr.get(), 0);
+  assert.equal(commits.length, 0, 'adjust preview must not commit early');
+
+  tmr.el.dispatchEvent(keyEv('Escape'));
+  assert.equal(tmr.isEditing, false);
+  assert.equal(tmr.get(), 1800, 'Esc reverts adjust preview');
+  assert.equal(commits.length, 0);
+
+  // Space -> l (+900 -> 2700) -> Enter commits 2700
+  tmr.el.dispatchEvent(keyEv(' ', { code: 'Space' }));
+  tmr.el.dispatchEvent(keyEv('l', { code: 'KeyL' }));
+  tmr.el.dispatchEvent(keyEv('Enter'));
+  assert.equal(tmr.isEditing, false);
+  assert.deepEqual(commits, [2700]);
+
+  // Direct digit in Browse Mode opens hidden inline manual input pre-seeded
+  tmr.el.dispatchEvent(keyEv('2', { code: 'Digit2' }));
+  const inp = tmr.el.querySelector('.btgw-tmr-input');
+  assert.equal(tmr.isEditing, true);
+  assert.equal(inp.hidden, false);
+  assert.equal(inp.value, '2');
+  inp.value = '00:45:00';
+  inp.dispatchEvent(keyEv('Enter'));
+  assert.equal(inp.hidden, true);
+  assert.equal(tmr.get(), 2700); // unchanged so no duplicate commit
+
+  // Hold-to-repeat on +15m previews visually and commits once on pointerup
+  const holdCommits = [];
+  const ht = createTimer({
+    value: 0, min: 0, max: 7200, step: 900, coarseStep: null, autoTick: false,
+    onChange: (v) => holdCommits.push(v),
+  });
+  doc.body.appendChild(ht.el);
+  const incBtn = ht.el.querySelector('[data-tmr-delta="900"]');
+  incBtn.dispatchEvent({ type: 'pointerdown', button: 0, bubbles: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(ht.get(), 900);
+  assert.equal(holdCommits.length, 0);
+  await new Promise((r) => setTimeout(r, 600));
+  assert.ok(ht.get() >= 2700, `expected >= 2700 after hold, got ${ht.get()}`);
+  assert.equal(holdCommits.length, 0, 'holdRepeat must not commit until release');
+  ht.el.dispatchEvent({ type: 'pointerup', bubbles: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(holdCommits.length, 1);
+  assert.equal(holdCommits[0], ht.get());
+
+  tmr.destroy();
+  ht.destroy();
+});
+
+test('kit.js kind: timer (delta & absolute preset modes) and createUiKit TimerControl facade exports', async () => {
+  const { doc } = installMockDom();
+  const { createUiKit } = await import('../../js/controls/ui.js');
+  const { TimerControl } = await import('../../js/controls/timer.js');
+  const { buildControl } = await import('../../js/controls/kit.js');
+
+  const ui = createUiKit({});
+  assert.equal(ui.TimerControl, TimerControl);
+  const t = ui.createTimer({ value: 600, autoTick: false });
+  assert.ok(t instanceof TimerControl);
+  t.destroy();
+
+  // Delta mode (e.g. anker-pps AC/DC timer)
+  const writes = [];
+  const ctl = buildControl({
+    kind: 'timer', field: 'ac_countdown_s', label: 'AC timer', max: 86400,
+  }, (v) => writes.push(v));
+  doc.body.appendChild(ctl.el);
+  const tmrEl = ctl.el.querySelector('.btgw-tmr');
+  assert.ok(tmrEl);
+  ctl.set(3600);
+  assert.equal(tmrEl.querySelector('.btgw-tmr-val').textContent, '01:00:00');
+  tmrEl.querySelector('[data-tmr-delta="900"]').dispatchEvent(clickEv());
+  assert.deepEqual(writes, [4500]);
+
+  // Preset mode (e.g. anker-scp absolute: true)
+  const pWrites = [];
+  const pCtl = buildControl({
+    kind: 'timer', field: 'c1_timer_s', label: 'Auto-off', max: 86400, absolute: true,
+    steps: [[0, 'Off'], [3600, '1 h'], [7200, '2 h']],
+  }, (v) => pWrites.push(v));
+  doc.body.appendChild(pCtl.el);
+  const pEl = pCtl.el.querySelector('.btgw-tmr');
+  assert.equal(pEl.getAttribute('data-tmr-mode'), 'preset');
+  pEl.querySelector('[data-tmr-abs="7200"]').dispatchEvent(clickEv());
+  assert.equal(pEl.querySelector('.btgw-tmr-val').textContent, '02:00:00');
+  assert.deepEqual(pWrites, [7200]);
+});

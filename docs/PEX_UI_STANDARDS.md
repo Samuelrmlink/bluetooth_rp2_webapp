@@ -40,7 +40,7 @@ The framework is split into a **tiny boot-resident core** (loaded with `app.js` 
 | **Popover Host** | `web/js/popover.js` | Boot (`app.js`) | ≤ 3.0 KiB *(currently 2.5 KiB)* |
 | **MenuBar Core** | `web/js/controls/menubar.js` + `ui.js` | Boot (`app.js`) | **≤ 5.5 KiB** *(unminified gz, zero deps)* |
 | **Block-Groups Core** | `web/js/controls/blockgroups.js` | Boot (`app.js` via `ui.js`) | **≤ 5.5 KiB** *(unminified gz, currently ~5.1 KiB, zero deps)* |
-| **Switch, Segmented & Stepper** | `web/js/controls/switches.js` + `segmented.js` + `stepper.js` | Boot (`app.js` via `ui.js`) | **≤ 6.5 KiB** *(combined gz, zero deps)* |
+| **Switch, Segmented, Stepper & Timer** | `web/js/controls/switches.js` + `segmented.js` + `stepper.js` + `timer.js` | Boot (`app.js` via `ui.js`) | **≤ 10.5 KiB** *(combined unminified gz, ~3.5 KiB minified in pack)* |
 | **Data Grid Core** | `web/js/controls/grid.js` + `gridmodel.js` | Boot (`app.js`) or first grid window | **≤ 6.5 KiB** *(currently ~5.8 KiB)* |
 | **Toolbar Customizer** | `web/js/controls/barcustom.js` | Lazy `import()` on `Customize toolbar…` | ≤ 3.0 KiB *(0 B at boot)* |
 | **Columns Dialog** | `web/js/controls/columnsdialog.js` | Lazy `import()` on demand | ≤ 1.2 KiB *(0 B at boot)* |
@@ -57,6 +57,7 @@ The framework is split into a **tiny boot-resident core** (loaded with `app.js` 
 - **`app.ui.createSwitch(opts)`** — Constructs a standardized On/Off `ToggleSwitch` (`web/js/controls/switches.js`, `pill` or `track` variant).
 - **`app.ui.createSegmented(opts)`** — Constructs a sliding `SegmentedControl` radio bar (`web/js/controls/segmented.js`, 4 styles, per-option tones, Browse-vs-Edit keyboard contract).
 - **`app.ui.createStepper(opts)`** — Constructs an increment/decrement `Stepper` (`web/js/controls/stepper.js`, `compact` or `pill` variant, hold-to-repeat with single commit on release, direct numeric typing, Browse-vs-Edit keyboard contract).
+- **`app.ui.createTimer(opts)`** — Constructs a `hh:mm:ss` duration/countdown `TimerControl` (`web/js/controls/timer.js`, configurable dec/inc step buttons, click-to-edit hidden manual input, local 1 s countdown, hold-to-repeat, Browse-vs-Edit keyboard contract).
 - **`app.ui.createDialog(opts)`** — Constructs and registers a floating/sheet `Dialog` (`web/js/modals/dialog.js`) with automatic z-index stacking and optional `headerExtra` header control slot.
 - **`app.ui.registerHints(contextId, hintsOrFn, opts?)`** — Registers contextual keyboard navigation instructions for a window or sub-context so the bottom `#keyhint` bar displays them **only while the user's navigation is inside that app/context** (`app.ui.unregisterHints(id)` / `app.ui.refreshHints()`).
 - **`app.ui.confirm({ title, message, ok, danger })`** — Keyboard-friendly confirmation dialog (`H/L/←→` between Cancel & Confirm, `Space`/`Enter` press, `Esc` cancel; never browser `window.confirm`).
@@ -445,7 +446,7 @@ Use **`app.ui.createSegmented(opts)`** (`SegmentedControl` from `web/js/controls
   - **Pointer Click/Tap**: Clicking or tapping any enabled segment immediately selects it, clears any pending edit mode, and invokes `onChange(opt.value, opt)`.
 
 ### 7.7 Increment Stepper (`app.ui.createStepper`)
-Use **`app.ui.createStepper(opts)`** (`Stepper` from `web/js/controls/stepper.js`, or `kind: 'stepper'` in `web/js/controls/kit.js`) for stepped numeric limits and thresholds (such as AC Charge Limit `100–1300 W` by `100 W`, voltage/current limits, or timer/threshold settings):
+Use **`app.ui.createStepper(opts)`** (`Stepper` from `web/js/controls/stepper.js`, or `kind: 'stepper'` in `web/js/controls/kit.js`) for stepped numeric limits and thresholds (such as AC Charge Limit `100–1300 W` by `50 W`, voltage/current limits, or threshold settings):
 
 - **API**: `createStepper({ value = null, min = -Infinity, max = Infinity, step = 1, coarseStep = null, showCoarse = false, unit = '', digits = null, variant = 'compact' | 'pill', ariaLabel = '', disabled = false, holdRepeat = true, onChange = (value) => {} })` → `{ el, set(val), get(), setDisabled(d), setPending(p), setBounds({ min, max, step }), destroy() }`.
 - **DOM & Variants**:
@@ -458,6 +459,21 @@ Use **`app.ui.createStepper(opts)`** (`Stepper` from `web/js/controls/stepper.js
   - **Browse Mode** *(default)*: Root `.btgw-step` is a single focus stop (`tabindex="0"`). Plain `h`/`j`/`k`/`l` and arrow keys pass through untouched so `nav.js` moves freely across the page.
   - **Adjust Mode (`data-nav-editing="adjust"`)**: Pressing **`Space`** or **`Enter`** enters Adjust Mode and snapshots the pre-edit value. **`k`/`↑`/`l`/`→`** increment (`+step`, or `+coarseStep`/`+step*5` with **`Shift`**), **`j`/`↓`/`h`/`←`** decrement, **`Home`**→`min`, **`End`**→`max`. **`Space`/`Enter`** commits (`onChange` if changed); **`Esc`** or `focusout` reverts and exits.
   - **Direct Numeric Typing (`data-nav-editing="typing"`)**: Pressing **`0`–`9`** (or **`-`** / **`.`** when allowed by `min`/`step`/`digits`) in Browse or Adjust Mode enters Typing Mode, collects multi-digit entry (with **`Backspace`**), and clamps, snaps, and commits on **`Space`/`Enter`** (or reverts on **`Esc`** / `focusout`).
+
+### 7.8 Duration / Countdown Timer (`app.ui.createTimer`)
+Use **`app.ui.createTimer(opts)`** (`TimerControl` from `web/js/controls/timer.js`, or `kind: 'timer'` in `web/js/controls/kit.js`) for shutoff timers, auto-off countdowns, and stepped duration controls (such as AC Timer and DC Timer):
+
+- **API**: `createTimer({ value = null, min = 0, max = 86400, step = 900, coarseStep = 3600, showCoarse = true, stepLabel, coarseLabel, steps, absolute = false, showClear = true, countdown = true, autoTick = true, holdRepeat = true, variant = 'compact' | 'pill', ariaLabel = '', disabled = false, onChange = (seconds) => {}, onInvalid = (raw, reason) => {} })` → `{ el, set(secs), get(), tick(), openEdit(seed?), setDisabled(d), setPending(p), destroy() }`.
+- **Zero-Padded `hh:mm:ss` Display & Hidden Click-to-Edit Input**:
+  - Renders `<div class="btgw-tmr" role="spinbutton" tabindex="0">` displaying live remaining duration as tabular-nums **`hh:mm:ss`** (e.g., `01:30:00`, muted `00:00:00` when `.is-off`, `--:--:--` when unknown, green highlight when `.is-active`), flanked by configurable decrease/increase buttons (default `−1h`, `−15m` | `hh:mm:ss` | `+15m`, `+1h`, `×`) or `absolute: true` preset buttons.
+  - The manual `<input type="text" class="btgw-tmr-input" hidden>` stays hidden during normal viewing. Clicking or tapping the `hh:mm:ss` display reveals and focuses the inline input in place (accepting `hh:mm:ss`, `h:mm`, `90m`, `1h30m`, bare minutes, `0`, or `off`), committing on **`Enter`** / blur and cancelling on **`Esc`**.
+- **Local Countdown & Hold-to-Repeat**:
+  - When `countdown: true` *(default)*, `set(secs)` anchors a local 1-second clock so the displayed `hh:mm:ss` ticks smoothly between telemetry samples and relative step buttons adjust from live remaining seconds.
+  - Holding a relative step button steps visually (`380 ms` delay, `95 ms` repeat) and invokes `onChange(finalSeconds)` once on release.
+- **Browse-vs-Edit Keyboard Contract (`nav.js` / `keys.js`)**:
+  - **Browse Mode** *(default)*: Single focus stop (`tabindex="0"`); all inner buttons and the hidden input use `tabindex="-1"`. Plain `h`/`j`/`k`/`l` and arrow keys pass through untouched to `nav.js`.
+  - **Adjust Mode (`data-nav-editing="adjust"`)**: Pressing **`Space`** or **`Enter`** enters Adjust Mode. **`k`/`↑`/`l`/`→`** increase (`+step`, or `+coarseStep` with **`Shift`**); **`j`/`↓`/`h`/`←`** decrease; **`Home`/`0`/`Backspace`/`Delete`** clear to `min`; **`End`** jumps to `max`; **`Space`/`Enter`** commits; **`Esc`** reverts.
+  - **Direct Manual Entry (`data-nav-editing="typing"`)**: Pressing **`0`–`9`** or **`E`** in Browse Mode (or **`1`–`9`**, **`:`**, **`E`** in Adjust Mode) opens the inline `<input data-nav-own-edit="1">`. **`Enter`** parses, clamps, commits, hides the input, and restores focus to `.btgw-tmr`; **`Esc`** discards and restores focus without closing any parent modal.
 
 ---
 

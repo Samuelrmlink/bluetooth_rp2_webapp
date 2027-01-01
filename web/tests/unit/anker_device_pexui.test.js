@@ -748,6 +748,7 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
   // --- Mode B: Shared app.ui.createSwitch + app.ui.createSegmented ---
   {
     const createdSwitches = [];
+    const createdTimers = [];
     let createdSeg = null;
     let createdStep = null;
     let confirmReply = false;
@@ -815,6 +816,26 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
         };
         return createdStep;
       },
+      createTimer(opts) {
+        let val = opts.value ?? null;
+        let destroyed = false;
+        const attrs = new Map();
+        const t = {
+          opts,
+          el: {
+            setAttribute(k, v) { attrs.set(k, String(v)); },
+            removeAttribute(k) { attrs.delete(k); },
+            hasAttribute(k) { return attrs.has(k); },
+          },
+          set(v) { val = v; },
+          get() { return val; },
+          tick() {},
+          destroy() { destroyed = true; },
+          isDestroyed: () => destroyed,
+        };
+        createdTimers.push(t);
+        return t;
+      },
     };
 
     const el = makeMockEl();
@@ -832,16 +853,37 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.equal(createdStep.opts.max, 1300);
     assert.equal(createdStep.opts.step, 50);
     assert.equal(createdStep.opts.unit, 'W');
+    assert.equal(createdTimers.length, 2, 'AC Timer and DC Timer must mount via app.ui.createTimer');
+    assert.equal(createdTimers[0].opts.ariaLabel, 'AC Timer');
+    assert.equal(createdTimers[1].opts.ariaLabel, 'DC Timer');
+    assert.equal(createdTimers[0].opts.max, 86400);
 
-    // Telemetry sync updates switches, segmented control, and stepper
+    // Telemetry sync updates switches, segmented control, stepper, and timers
     env.emit('profile.anker.telemetry', {
       full: true, addr: 'E8:EE:CC:00:00:01', product_code: 'A1761',
       ac_output_enabled: 1, screen_enabled: 1, ambient_light: 2, ac_charge_power_w: 700,
+      ac_countdown_s: 3600, car_countdown_s: 900,
     });
     const acCtl = createdSwitches[0];
     assert.equal(acCtl.get(), true);
     assert.equal(createdSeg.get(), 2);
     assert.equal(createdStep.get(), 700);
+    assert.equal(createdTimers[0].get(), 3600);
+    assert.equal(createdTimers[1].get(), 900);
+
+    // Timer onChange sends ac_countdown_s and car_countdown_s
+    createdTimers[0].opts.onChange(5400);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(env.calls.at(-1).params, {
+      device: 'E8:EE:CC:00:00:01', field: 'ac_countdown_s', value: 5400,
+    });
+    // Telemetry must NOT stomp timer while data-nav-editing is active
+    createdTimers[0].el.setAttribute('data-nav-editing', 'adjust');
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', ac_countdown_s: 1200,
+    });
+    assert.equal(createdTimers[0].get(), 5400, 'telemetry must not clobber timer during edit');
+    createdTimers[0].el.removeAttribute('data-nav-editing');
 
     // Stepper onChange sends ac_charge_power_w
     createdStep.opts.onChange(750);
@@ -894,6 +936,7 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.ok(createdSwitches.every((s) => s.isDestroyed()), 'all switches must be destroyed on dispose');
     assert.equal(createdSeg.isDestroyed(), true, 'segmented control must be destroyed on dispose');
     assert.equal(createdStep.isDestroyed(), true, 'stepper must be destroyed on dispose');
+    assert.ok(createdTimers.every((t) => t.isDestroyed()), 'all timers must be destroyed on dispose');
   }
 });
 
