@@ -3,9 +3,9 @@ const SID='c1-pex-css',TMAX=86400,AL='ambient_light',ALB='Ambient Light',CW='ac_
 const AC_OFF='Switch AC outlet OFF? Everything plugged into it loses power, including this gateway if powered by the C1000.';
 const CHG_W=Array.from({length:25},(_,i)=>`${100+i*50}:${100+i*50} W`).join(',');
 const sp=(s)=>s.split(',').map((p)=>p.split(':')),tgl=(e,c,v)=>e?.classList?.toggle?.(c,v);
-const SW=sp('ac_output_enabled:AC Output,car_output_enabled:Car Output,screen_enabled:Display,ultra_fast_charging:Ultra-Fast Charging,car_power_saving:Car Power Saving,smart_ac_output:Smart AC Output,output_port_memory:Output Port Memory');
+const SW=sp('ac_output_enabled:AC Output,car_output_enabled:12v Output,screen_enabled:Display,ultra_fast_charging:Ultra-Fast Charging,car_power_saving:Car Power Saving,smart_ac_output:Smart AC Output,output_port_memory:Output Port Memory');
 const AMB=['Off','Low','Mid','High','SOS'].map((label,value)=>value===4?{value,label,tone:'danger'}:{value,label});
-const TMRS=[['ac_countdown_s','acTmr','AC Timer',SW[0][0]],['car_countdown_s','dcTmr','DC Timer',SW[1][0]]],ACF=TMRS[0][0],DCF=TMRS[1][0],STEPS=[[-900,'−15m'],[900,'+15m'],[3600,'+1h'],[0,'×']];
+const TMRS=[['ac_countdown_s','acTmr','AC Timer',SW[0][0]],['car_countdown_s','dcTmr','12v Timer',SW[1][0]]],ACF=TMRS[0][0],DCF=TMRS[1][0],STEPS=[[-900,'−15m'],[900,'+15m'],[3600,'+1h'],[0,'×']];
 let nCss=0;
 
 function addCss(){
@@ -46,7 +46,7 @@ export class SolixC1000Window{
  q(s){return Q(this.el,s);}qa(s){return this.el.querySelectorAll(s);}$(k){return this.q(`[data-k="${k}"]`);}t(k,v){const e=this.$(k);if(e)e.textContent=v;}
  _render(){
   const hdr=`<div class=st data-k=socCard><span class=dim>Battery</span><span class="v sv">${K('soc','—')}${BOLT}</span><div class=tr><div class=fl data-k=socBar style=width:0%></div></div></div>`+card('Remaining','rem',dm('temp','Temp —'),'remLbl')+card('Total Input','inW',dm('inSub','AC — · DC —'))+card('Total Output','outW',dm('outSub','AC —'));
-  const p1=sec('Outputs & Display',sws(0,3)+ambSeg())+sec('AC Charging',row('AC Charge Limit',`<span data-step="${CW}">${selBox(CW,CHG_W)}</span>`)+sws(3,4))+sec('Shutoff Timers',tmr(ACF,'AC Timer','acTmr','acIn')+tmr(DCF,'DC Timer','dcTmr','dcIn'));
+  const p1=sec('Outputs & Display',sws(0,1)+tmr(ACF,'AC Timer','acTmr','acIn')+sws(1,2)+tmr(DCF,'12v Timer','dcTmr','dcIn')+sws(2,3)+ambSeg())+sec('AC Charging',row('AC Charge Limit',`<span data-step="${CW}">${selBox(CW,CHG_W)}</span>`)+sws(3,4));
   const p2=sec('Timeouts & Display',sel('device_timeout_min','Device Auto-Off','0:Never,30:30 min,60:1 h,120:2 h,240:4 h,360:6 h,720:12 h,1440:24 h')+sel('screen_timeout_s','Screen Auto-Off','20:20 s,30:30 s,60:1 min,300:5 min,1800:30 min')+sel('lcd_brightness','Screen Brightness','1:Low,2:Mid,3:High')+sel('temp_unit','Temp Unit','0:°C,1:°F'))+sec('Power Behavior',sws(4,7));
   this.el.innerHTML=`<div class=c1><header class=hb><span class=pill data-k=pl><span class=dot></span>${K('pt','Waiting…')}</span><select data-k=ds hidden></select>${dm('da')}<span class=sp></span>${B('data-act=snap','Refresh')}</header><div class=hdr>${hdr}</div><nav class=hb role="tablist">${tab('power',1,'Outputs &amp; Charging')}${tab('settings',0,'Settings')}</nav><div class=nt data-k=nt></div><main>${pn('power',p1)}${pn('settings',p2)}<details data-k=rb><summary>Raw Telemetry (${K('rc','0')})</summary><table><tbody data-k=ry></tbody></table></details></main></div>`;
  }

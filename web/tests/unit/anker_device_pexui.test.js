@@ -849,12 +849,12 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     env.added[0].factory(el);
 
     assert.equal(createdSwitches.length, 7);
-    // AC & Car outputs -> animated inset switch (md), Display -> pill button (md), other 4 -> animated compact track switch (sm)
+    // AC & 12v outputs -> animated inset switch (md), Display -> pill button (md), other 4 -> animated compact track switch (sm)
     assert.deepEqual(
       createdSwitches.map((s) => [s.opts.ariaLabel, s.opts.variant, s.opts.size, s.opts.showLabel]),
       [
         ['AC Output', 'inset', 'md', false],
-        ['Car Output', 'inset', 'md', false],
+        ['12v Output', 'inset', 'md', false],
         ['Display', 'pill', 'md', true],
         ['Ultra-Fast Charging', 'track', 'sm', false],
         ['Car Power Saving', 'track', 'sm', false],
@@ -862,6 +862,15 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
         ['Output Port Memory', 'track', 'sm', false],
       ],
     );
+    // Each shutoff timer sits directly beneath its matching output switch
+    const html = el.innerHTML;
+    const iAcSw = html.indexOf('data-sw="ac_output_enabled"');
+    const iAcTm = html.indexOf('data-tmr="ac_countdown_s"');
+    const i12Sw = html.indexOf('data-sw="car_output_enabled"');
+    const i12Tm = html.indexOf('data-tmr="car_countdown_s"');
+    const iDisp = html.indexOf('data-sw="screen_enabled"');
+    assert.ok(iAcSw > 0 && iAcSw < iAcTm && iAcTm < i12Sw && i12Sw < i12Tm && i12Tm < iDisp,
+      'timers must sit directly below AC Output and 12v Output before Display');
     // Tabs must use Prime 160W folder-tab style (header buttons must NOT leak border/bg onto nav tab buttons)
     const cssSrc = await readFile(A1761_PATH, 'utf8');
     assert.equal(cssSrc.includes('.hb button'), false, 'nav tabs must not inherit header button chrome');
@@ -875,9 +884,9 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.equal(createdStep.opts.max, 1300);
     assert.equal(createdStep.opts.step, 50);
     assert.equal(createdStep.opts.unit, 'W');
-    assert.equal(createdTimers.length, 2, 'AC Timer and DC Timer must mount via app.ui.createTimer');
+    assert.equal(createdTimers.length, 2, 'AC Timer and 12v Timer must mount via app.ui.createTimer');
     assert.equal(createdTimers[0].opts.ariaLabel, 'AC Timer');
-    assert.equal(createdTimers[1].opts.ariaLabel, 'DC Timer');
+    assert.equal(createdTimers[1].opts.ariaLabel, '12v Timer');
     assert.equal(createdTimers[0].opts.max, 86400);
 
     // Timers start disabled before telemetry confirms outputs are on
@@ -1024,12 +1033,16 @@ test('anker-pps legacy plugin swaps Input before Output, renames Solar to DC, an
   const scrSw = plugin.controls.find((c) => c.field === 'screen_enabled');
   assert.equal(acSw?.variant, 'inset');
   assert.equal(dcSw?.variant, 'inset');
+  assert.equal(dcSw?.label, '12v output');
   assert.equal(scrSw?.variant, 'pill');
 
   const acTmr = plugin.controls.find((c) => c.field === 'ac_countdown_s');
   const dcTmr = plugin.controls.find((c) => c.field === 'car_countdown_s');
+  assert.equal(dcTmr?.label, '12v timer');
+  assert.equal(plugin.controls.indexOf(acTmr), plugin.controls.indexOf(acSw) + 1);
+  assert.equal(plugin.controls.indexOf(dcTmr), plugin.controls.indexOf(dcSw) + 1);
   assert.equal(acTmr?.enabledWhen?.({ ac_output_enabled: 0 }), 'AC output is off');
   assert.equal(acTmr?.enabledWhen?.({ ac_output_enabled: 1 }), true);
-  assert.equal(dcTmr?.enabledWhen?.({ car_output_enabled: 0 }), 'DC output is off');
+  assert.equal(dcTmr?.enabledWhen?.({ car_output_enabled: 0 }), '12v output is off');
   assert.equal(dcTmr?.enabledWhen?.({ car_output_enabled: 1 }), true);
 });

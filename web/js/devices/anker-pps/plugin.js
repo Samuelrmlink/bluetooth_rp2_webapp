@@ -33,12 +33,18 @@ export const controls = [
   // (A1761 rows in anker_models.c). `verified` is set once a
   // change from here has been seen to move the matching telemetry field on
   // the bench C1000.
-  { kind: 'switch', field: 'car_output_enabled', label: 'Car output', variant: 'inset', size: 'md', verified: true },
   // Verified 2026-09-30: off from here switched the outlet off (seen by the
   // owner; the network it powers dropped, so no telemetry got out). On was
   // switched by hand afterwards. Asks first: off can cut this gateway's link.
   { kind: 'switch', field: 'ac_output_enabled', label: 'AC output', variant: 'inset', size: 'md', verified: true,
     confirm: { 0: 'Switch the AC outlet OFF?\n\nEverything plugged into it loses power. If the gateway or its network is powered from it, this page loses the connection and the outlet must be switched back on at the C1000.' } },
+  // Shutoff timers: the output switches off when one runs out. Seconds on
+  // the wire (0x0042 / 0x0043, read back on a2 / a3); 0 cancels.
+  { kind: 'timer', field: 'ac_countdown_s', label: 'AC timer', max: 86400, tolerance: 20, verified: true,
+    enabledWhen: (s) => (Number(s?.ac_output_enabled) ? true : 'AC output is off') },
+  { kind: 'switch', field: 'car_output_enabled', label: '12v output', variant: 'inset', size: 'md', verified: true },
+  { kind: 'timer', field: 'car_countdown_s', label: '12v timer', max: 86400, tolerance: 20, verified: true,
+    enabledWhen: (s) => (Number(s?.car_output_enabled) ? true : '12v output is off') },
   { kind: 'switch', field: 'screen_enabled', label: 'Display', variant: 'pill', verified: true },
   { kind: 'segmented', style: 'pill', field: 'ambient_light', label: 'Ambient light', verified: true,
     options: [
@@ -48,14 +54,6 @@ export const controls = [
       { value: 3, label: 'High' },
       { value: 4, label: 'SOS', tone: 'danger' },
     ] },
-  // Shutoff timers: the output switches off when one runs out. Seconds on
-  // the wire (0x0042 / 0x0043, read back on a2 / a3); 0 cancels. A sample
-  // lands a second or two after the write, by when the timer has ticked, so
-  // it confirms within `tolerance` seconds of what was sent.
-  { kind: 'timer', field: 'ac_countdown_s', label: 'AC timer', max: 86400, tolerance: 20, verified: true,
-    enabledWhen: (s) => (Number(s?.ac_output_enabled) ? true : 'AC output is off') },
-  { kind: 'timer', field: 'car_countdown_s', label: 'DC timer', max: 86400, tolerance: 20, verified: true,
-    enabledWhen: (s) => (Number(s?.car_output_enabled) ? true : 'DC output is off') },
   // 0x0044, u16 watts, captured by the owner 2026-10-01 (700 W); read back on d1.
   { kind: 'stepper', field: 'ac_charge_power_w', label: 'AC charge limit', unit: 'W', min: 100, max: 1300, step: 50,
     verified: true },
