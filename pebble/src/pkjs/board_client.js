@@ -43,8 +43,8 @@ function BoardClient(opts) {
 
   this._XHR = opts.XMLHttpRequest || (typeof XMLHttpRequest !== 'undefined' ? XMLHttpRequest : null);
   this._WS = opts.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null);
-  this._setTimeout = opts.setTimeout || setTimeout;
-  this._clearTimeout = opts.clearTimeout || clearTimeout;
+  this._setTimeout = opts.setTimeout || function (fn, ms) { return setTimeout(fn, ms); };
+  this._clearTimeout = opts.clearTimeout || function (id) { return clearTimeout(id); };
   this._now = opts.now || function () { return Date.now(); };
 
   this._nextId = 1;

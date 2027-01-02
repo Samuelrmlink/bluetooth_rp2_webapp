@@ -171,12 +171,13 @@ function WatchBridge(opts) {
   opts = opts || {};
   this._pebble = opts.Pebble || (typeof Pebble !== 'undefined' ? Pebble : null);
   this._storage = opts.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
-  this._setTimeout = opts.setTimeout || setTimeout;
-  this._clearTimeout = opts.clearTimeout || clearTimeout;
+  this._setTimeout = opts.setTimeout || function (fn, ms) { return setTimeout(fn, ms); };
+  this._clearTimeout = opts.clearTimeout || function (id) { return clearTimeout(id); };
   this._now = opts.now || function () { return Date.now(); };
 
   this.cfg = this._loadConfig();
   this.standby = true;
+  this._blePaused = false;
   this._sawExplicitCtl = false;
   this._graceTimer = null;
   this._nackTimer = null;
@@ -239,6 +240,11 @@ WatchBridge.prototype.onReady = function () {
   this.standby = true;
   this._sawExplicitCtl = false;
   this._cancelGrace();
+  if (typeof console !== 'undefined' && console.log) {
+    var hs = [];
+    for (var i = 0; i < this.agg.boards.length; i++) hs.push(this.agg.boards[i].host);
+    console.log('[PUI] ready mode=' + this.cfg.mode + ' boards=' + hs.join(','));
+  }
   // 1.5 s legacy grace timer if watch never sends PUI_CTL pause/resume
   this._graceTimer = this._setTimeout(function () {
     self._graceTimer = null;
@@ -251,14 +257,16 @@ WatchBridge.prototype.onReady = function () {
 WatchBridge.prototype.activate = function () {
   this._cancelGrace();
   this.standby = false;
+  this._blePaused = false;
   this._nackStreak = 0;
   this.agg.resume();
   this.sendToWatch({ PUI_STATE: 'connected' });
 };
 
-WatchBridge.prototype.pauseAll = function () {
+WatchBridge.prototype.pauseAll = function (blePaused) {
   this._cancelGrace();
   this.standby = true;
+  if (blePaused !== undefined) this._blePaused = !!blePaused;
   this.agg.pause();
   this._clearQueue();
 };
@@ -357,6 +365,9 @@ WatchBridge.prototype._pumpWatch = function () {
   }, function () {
     self.watchSending = false;
     self._nackStreak++;
+    if (typeof console !== 'undefined' && console.log) {
+      console.log('[PUI] tx nack #' + self._nackStreak);
+    }
     if (self._nackStreak >= 3) {
       // 3 consecutive NACKs -> watch closed/unreachable; pause all polling & sockets!
       self.pauseAll();
@@ -381,8 +392,11 @@ WatchBridge.prototype.onAppMessage = function (payload) {
     var cmd = String(p.PUI_CTL);
     this._sawExplicitCtl = true;
     this._cancelGrace();
+    if (typeof console !== 'undefined' && console.log) {
+      console.log('[PUI] ctl=' + cmd + ' boards=' + this.agg.boards.length);
+    }
     if (cmd === 'pause' || cmd === 'bye') {
-      this.pauseAll();
+      this.pauseAll(cmd === 'pause');
       return;
     }
     if (cmd === 'resume') {
@@ -425,12 +439,17 @@ WatchBridge.prototype.onAppMessage = function (payload) {
     try { req = JSON.parse(String(p.PUI_MSG)); } catch (e) { return; }
     if (!req || !req.op) return;
 
-    // If watch explicitly sends RPC over AppMessage while still in standby, auto-activate
-    if (this.standby && !this._sawExplicitCtl) {
+    // If watch explicitly sends an RPC over AppMessage while in standby (e.g.
+    // initial boot or after 3-NACK sleep), wake PKJS unless paused for BLE mode.
+    if (this.standby && !this._blePaused) {
       this._sawExplicitCtl = true;
       this.activate();
     }
     if (this.standby) return;
+
+    if (typeof console !== 'undefined' && console.log && req.op !== 'pui.act') {
+      console.log('[PUI] rx op=' + req.op + ' id=' + (req.id || 0) + ' boards=' + this.agg.boards.length);
+    }
 
     // Locally absorb routine zero-error /sys id=99 diag pings (zero VPN traffic!)
     if (isRoutineZeroErrorDiag(req)) {
@@ -440,6 +459,11 @@ WatchBridge.prototype.onAppMessage = function (payload) {
     }
 
     this.agg.handleWatchRpc(req, function (replyObj) {
+      if (typeof console !== 'undefined' && console.log && req.op === 'pui.home') {
+        var r = replyObj || {};
+        console.log('[PUI] home reply ok=' + r.ok + ' items=' + (r.result && r.result.items ? r.result.items.length : 0) +
+          (r.error ? (' err=' + (r.error.code || '') + ':' + (r.error.message || '')) : ''));
+      }
       self.enqueueWatchJson(JSON.stringify(replyObj));
     });
   }
@@ -455,7 +479,7 @@ WatchBridge.prototype.onWebviewClosed = function (responseStr) {
     this.lastSent = {};
     this.agg.configure(this.cfg.boards, this.cfg.power);
     if (this.cfg.mode === 'ble') {
-      this.pauseAll();
+      this.pauseAll(true);
     } else if (!this.standby) {
       this.agg.resume();
       this.enqueueWatchJson(JSON.stringify({ evt: 'pui.tree', data: { rev: this.agg.treeRev } }));

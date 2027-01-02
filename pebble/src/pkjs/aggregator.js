@@ -49,8 +49,8 @@ function PuiAggregator(opts) {
   this._sendFrame = opts.sendFrame || function () {};
   this._onState = opts.onState || function () {};
   this._storage = opts.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
-  this._setTimeout = opts.setTimeout || setTimeout;
-  this._clearTimeout = opts.clearTimeout || clearTimeout;
+  this._setTimeout = opts.setTimeout || function (fn, ms) { return setTimeout(fn, ms); };
+  this._clearTimeout = opts.clearTimeout || function (id) { return clearTimeout(id); };
   this._now = opts.now || function () { return Date.now(); };
   this._ClientCtor = opts.BoardClient || BoardClient;
   this._netOpts = {

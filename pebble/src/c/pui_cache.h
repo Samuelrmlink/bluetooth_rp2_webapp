@@ -27,7 +27,7 @@
 #else
 #define PUI_ICON_RAM_SLOTS       2u
 #define PUI_SCHEMA_RAM_SLOTS     1u
-#define PUI_SCHEMA_MAX_BYTES     520u
+#define PUI_SCHEMA_MAX_BYTES     460u
 #define PUI_MAX_BOARDS           4u
 #define PUI_BOARD_MAX_DEVS       4u
 #endif

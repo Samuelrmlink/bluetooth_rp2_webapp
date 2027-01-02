@@ -1195,3 +1195,109 @@ test('Multi-board pui.home and Root "/" reply within grace window when one board
   agg.pause();
   assert.equal(agg.hasAnyTimer(), false, 'pause() must cancel all grace and poll timers');
 });
+
+test('WatchBridge wakes from 3-NACK standby when watch sends a new PUI_MSG RPC, but stays paused for BLE pause', () => {
+  const clock = new VirtualClock();
+  const storage = new MemoryStorage();
+  const pebble = createMockPebble();
+  const handlers = {
+    '10.255.255.32': {
+      onOp(op) {
+        if (op === 'pui.home') {
+          return {
+            deck: [['meter', 'm_0']],
+            items: [{
+              mod: 'meter', wid: 'm_0', title: 'KM003C', target: '/meter/m_0',
+              icon: 1, hash: 101, s: { el: [{ type: 'text' }] }, v: { t: [[0, '5.0V']] }
+            }]
+          };
+        }
+        return { ok: true };
+      }
+    }
+  };
+  const net = createMockNetwork(handlers);
+  const bridge = new WatchBridge({
+    Pebble: pebble,
+    storage,
+    XMLHttpRequest: net.MockXHR,
+    WebSocket: net.MockWebSocket,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    now: clock.now
+  });
+
+  // Boot with explicit resume, then simulate 3 NACKs putting PKJS into sleep standby
+  bridge.onAppMessage({ PUI_CTL: 'resume' });
+  assert.equal(bridge.standby, false);
+  pebble.setForceNack(true);
+  bridge.sendToWatch({ PUI_MSG: '{"evt":"pui.tree","data":{"rev":2}}' });
+  clock.advance(600);
+  assert.equal(bridge.standby, true, '3 consecutive NACKs must enter standby');
+
+  // Now phone link recovers and watch sends pui.home without a fresh resume -> must wake and reply!
+  pebble.setForceNack(false);
+  pebble.sent.length = 0;
+  bridge.onAppMessage({ PUI_MSG: JSON.stringify({ id: 42, op: 'pui.home', params: {} }) });
+  assert.equal(bridge.standby, false);
+  const homeReply = pebble.sent
+    .filter((m) => m.PUI_MSG)
+    .map((m) => JSON.parse(m.PUI_MSG))
+    .find((j) => j.id === 42);
+  assert.ok(homeReply && homeReply.ok === true, 'pui.home after NACK standby must auto-wake and reply');
+
+  // Explicit BLE pause MUST keep PKJS paused even if a stale PUI_MSG arrives
+  bridge.onAppMessage({ PUI_CTL: 'pause' });
+  assert.equal(bridge.standby, true);
+  pebble.sent.length = 0;
+  bridge.onAppMessage({ PUI_MSG: JSON.stringify({ id: 43, op: 'pui.home', params: {} }) });
+  assert.equal(bridge.standby, true);
+  assert.equal(pebble.sent.length, 0);
+  bridge.pauseAll();
+});
+
+test('Default setTimeout/clearTimeout wrappers never invoke with wrong receiver (Android WebView Illegal invocation)', () => {
+  const origSet = globalThis.setTimeout;
+  const origClear = globalThis.clearTimeout;
+  const ids = [];
+  // Simulate Android WebView WebIDL brand check on setTimeout/clearTimeout
+  globalThis.setTimeout = function strictSetTimeout(fn, ms) {
+    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+    const id = origSet(fn, ms);
+    ids.push(id);
+    return id;
+  };
+  globalThis.clearTimeout = function strictClearTimeout(id) {
+    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+    return origClear(id);
+  };
+  try {
+    const net = createMockNetwork({
+      '10.255.255.32': {
+        onOp(op) {
+          if (op === 'pui.home') return { deck: [['meter', 'm_0']], items: [{ mod: 'meter', wid: 'm_0', title: 'KM003C', target: '/meter/m_0', icon: 1, hash: 1, s: { el: [] }, v: {} }] };
+          return { ok: true };
+        }
+      }
+    });
+    const pebble = createMockPebble();
+    const bridge = new WatchBridge({
+      Pebble: pebble,
+      storage: new MemoryStorage(),
+      XMLHttpRequest: net.MockXHR,
+      WebSocket: net.MockWebSocket
+    });
+    // Must not throw TypeError: Illegal invocation in onReady, activate, or callOp!
+    bridge.onReady();
+    bridge.onAppMessage({ PUI_CTL: 'resume' });
+    bridge.onAppMessage({ PUI_MSG: JSON.stringify({ id: 1, op: 'sys.sub', params: {} }) });
+    bridge.onAppMessage({ PUI_MSG: JSON.stringify({ id: 2, op: 'pui.home', params: {} }) });
+    const home = pebble.sent.filter((m) => m.PUI_MSG).map((m) => JSON.parse(m.PUI_MSG)).find((j) => j.id === 2);
+    assert.ok(home && home.ok === true && home.result.items.length === 1);
+    bridge.pauseAll();
+  } finally {
+    for (const id of ids) origClear(id);
+    globalThis.setTimeout = origSet;
+    globalThis.clearTimeout = origClear;
+  }
+});

@@ -70,7 +70,7 @@
 #define PUI_ROW_SUB_CAP         26
 #define PUI_ROW_BADGE_CAP       10
 #else
-#define PUI_MAX_MENU_ROWS       10
+#define PUI_MAX_MENU_ROWS       9
 #define PUI_MAX_CANVAS_ELEMS    7
 #define PUI_MAX_CATALOG_WIDGETS 8
 #define PUI_GRAPH_MAX_PTS       20
@@ -90,7 +90,7 @@
 #define PUI_MODAL_BODY_CAP      48
 #define PUI_TOAST_CAP           32
 #define PUI_PATH_EXTRA          0
-#define PUI_MAX_HOME_WIDGETS    5
+#define PUI_MAX_HOME_WIDGETS    4
 #define PUI_MAX_NAV_DEPTH       5
 #define PUI_MODAL_MAX_PRESETS   12
 #define PUI_ROW_ID_CAP          10

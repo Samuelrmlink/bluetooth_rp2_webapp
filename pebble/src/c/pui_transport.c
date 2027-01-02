@@ -50,6 +50,7 @@ static struct {
   pui_link_state_t state;
   uint8_t          tx_head;
   uint8_t          tx_count;
+  uint8_t          tx_retries;
   uint8_t          scan_count;
   uint8_t          ble_fail_count;
   int8_t           am_cfg_mode;
@@ -710,12 +711,21 @@ static void prv_inbox_dropped(AppMessageResult reason, void *ctx) {
 
 static void prv_outbox_sent(DictionaryIterator *iter, void *ctx) {
   (void)iter; (void)ctx;
+  s_tr.tx_retries = 0;
   txq_on_done();
 }
 
 static void prv_outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *ctx) {
   (void)iter; (void)reason; (void)ctx;
   diag_set_err(&s_tr.err_tx, "am_tx");
+  if (s_tr.tx_slot_inflight && !s_tr.ctl_inflight && s_tr.tx_retries < 2u) {
+    s_tr.tx_retries++;
+    s_tr.tx_inflight = false;
+    s_tr.tx_slot_inflight = false;
+    arm_retry(200);
+    return;
+  }
+  s_tr.tx_retries = 0;
   txq_on_done();
 }
 

@@ -396,6 +396,12 @@ static void home_retry_cb(void *ctx) {
   s_st.home_retry_timer = NULL;
   if (!s_st.is_idle && s_home.count == 0 && !s_st.scr_win &&
       pui_transport_state() == PUI_LINK_READY) {
+    if (s_st.home_state == 0u) {
+      /* Previous pui.home got no reply within timeout -> show offline & retry */
+      s_st.home_state = 2u;
+      if (s_st.home_layer) layer_mark_dirty(s_st.home_layer);
+    }
+    if (pui_transport_kind() == PUI_XPORT_APPMESSAGE) pui_transport_send_ctl("resume");
     send_pui_home();
   }
 }
@@ -412,8 +418,11 @@ static __attribute__((noinline)) void home_empty_retry(void) {
 static void send_pui_home(void) {
   cancel_timer(&s_st.home_retry_timer);
   if (s_home.count == 0) {
-    s_st.home_state = 0u;
+    if (s_st.home_state != 2u) s_st.home_state = 0u;
     if (s_st.home_layer) layer_mark_dirty(s_st.home_layer);
+    if (!s_st.is_idle) {
+      s_st.home_retry_timer = app_timer_register(6000, home_retry_cb, NULL);
+    }
   }
   GRect b = s_st.home_win ? layer_get_bounds(window_get_root_layer(s_st.home_win))
                           : GRect(0, 0, PBL_DISPLAY_WIDTH, PBL_DISPLAY_HEIGHT);
