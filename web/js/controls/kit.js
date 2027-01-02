@@ -19,6 +19,7 @@
 // A timer also has tick(), called every frame: between telemetry samples it
 // counts down locally, so the shown time does not stall for a second or two.
 
+import { createSwitch } from './switches.js';
 import { createSegmented } from './segmented.js';
 import { createStepper } from './stepper.js';
 import { createTimer, formatTimerHMS } from './timer.js';
@@ -62,17 +63,25 @@ export function buildControl(c, onWrite) {
 
   switch (c.kind) {
     case 'switch': {
-      input = document.createElement('button');
-      input.type = 'button';
-      input.className = 'ctl-switch';
-      input.setAttribute('role', 'switch');
       const on = c.on ?? 1, off = c.off ?? 0;
-      input.addEventListener('click', () => onWrite(input.getAttribute('aria-checked') === 'true' ? off : on));
+      const sw = createSwitch({
+        checked: null,
+        onLabel: c.onLabel ?? 'On',
+        offLabel: c.offLabel ?? 'Off',
+        variant: c.variant || 'pill',
+        size: c.size || 'md',
+        showLabel: c.showLabel,
+        tone: c.tone || 'ok',
+        ariaLabel: c.ariaLabel || c.label || c.field || '',
+        disabled: !!c.disabled,
+        onChange: (next) => onWrite(next ? on : off),
+      });
+      input = sw.el;
       set = (v) => {
-        const isOn = v != null && !!Number(v === true ? 1 : v);
-        input.setAttribute('aria-checked', String(isOn));
-        input.textContent = v == null ? '—' : isOn ? 'On' : 'Off';
+        sw.set(v == null ? null : !!Number(v === true ? 1 : v));
       };
+      setDisabledCtrl = (d) => sw.setDisabled(d);
+      setPendingCtrl = (p) => sw.setPending(p);
       break;
     }
     case 'segmented': {

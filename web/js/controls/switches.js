@@ -1,12 +1,16 @@
-// Standardized On/Off Toggle Switch control ('pill' | 'track') for BTGW & PEX UIs.
-
-const setOrRm = (el, k, v) => (v ? el.setAttribute(k, v) : el.removeAttribute(k));
+// Standardized On/Off Toggle Switch ('pill' | 'track' | 'inset' | 'square', sizes 'xs'..'lg').
+const sa = (el, k, v) => (v ? el.setAttribute(k, v) : el.removeAttribute(k));
+const mk = (c, t) => { const e = document.createElement('span'); e.className = c; if (t != null) e.textContent = t; return e; };
+const pick = (v, list, def) => (list.includes(v) ? v : def);
 
 export class ToggleSwitch {
   constructor(opts = {}) {
     this._onLabel = opts.onLabel ?? 'On';
     this._offLabel = opts.offLabel ?? 'Off';
-    this._variant = opts.variant === 'track' ? 'track' : 'pill';
+    this._variant = pick(opts.variant, ['pill', 'track', 'inset', 'square'], 'pill');
+    this._size = pick(opts.size, ['xs', 'sm', 'md', 'lg'], 'md');
+    this._tone = pick(opts.tone, ['ok', 'accent', 'warn', 'danger'], 'ok');
+    this._showLabel = this._variant === 'pill' ? true : (opts.showLabel !== undefined ? !!opts.showLabel : this._variant === 'track');
     this._onChange = typeof opts.onChange === 'function' ? opts.onChange : null;
     this._disabled = !!opts.disabled;
     this._pending = false;
@@ -18,21 +22,25 @@ export class ToggleSwitch {
     btn.setAttribute('role', 'switch');
     btn.setAttribute('aria-checked', 'false');
     btn.setAttribute('data-sw-variant', this._variant);
+    btn.setAttribute('data-sw-size', this._size);
+    if (this._tone !== 'ok') btn.setAttribute('data-sw-tone', this._tone);
+    if (this._variant !== 'pill' && !this._showLabel) btn.setAttribute('data-sw-bare', '1');
     if (opts.ariaLabel) btn.setAttribute('aria-label', String(opts.ariaLabel));
     this.el = btn;
 
     this._lblEl = null;
-    if (this._variant === 'track') {
-      const track = document.createElement('span');
-      track.className = 'btgw-sw-track';
-      track.setAttribute('aria-hidden', 'true');
-      const thumb = document.createElement('span');
-      thumb.className = 'btgw-sw-thumb';
-      track.appendChild(thumb);
-      const lbl = document.createElement('span');
-      lbl.className = 'btgw-sw-lbl';
-      btn.append(track, lbl);
-      this._lblEl = lbl;
+    if (this._variant !== 'pill') {
+      const tr = mk('btgw-sw-track');
+      tr.setAttribute('aria-hidden', 'true');
+      if (this._variant === 'inset') {
+        tr.append(mk('btgw-sw-in btgw-sw-in-on', String(this._onLabel).toUpperCase()), mk('btgw-sw-in btgw-sw-in-off', String(this._offLabel).toUpperCase()));
+      }
+      tr.appendChild(mk('btgw-sw-thumb'));
+      btn.appendChild(tr);
+      if (this._showLabel) {
+        this._lblEl = mk('btgw-sw-lbl');
+        btn.appendChild(this._lblEl);
+      }
     }
 
     this._onClick = (e) => {
@@ -50,7 +58,6 @@ export class ToggleSwitch {
 
     btn.addEventListener('click', this._onClick);
     btn.addEventListener('keydown', this._onKeyDown);
-
     this.setDisabled(this._disabled);
     this.set(Object.prototype.hasOwnProperty.call(opts, 'checked') ? opts.checked : false);
   }
@@ -69,7 +76,7 @@ export class ToggleSwitch {
     this.el.setAttribute('aria-checked', String(isOn));
     this.el.classList.toggle('is-unknown', unknown);
     if (this._lblEl) this._lblEl.textContent = text;
-    else this.el.textContent = text;
+    else if (this._variant === 'pill') this.el.textContent = text;
     return this;
   }
 
@@ -78,14 +85,14 @@ export class ToggleSwitch {
   setDisabled(d) {
     this._disabled = !!d;
     this.el.disabled = this._disabled;
-    setOrRm(this.el, 'aria-disabled', this._disabled ? 'true' : '');
+    sa(this.el, 'aria-disabled', this._disabled ? 'true' : '');
     return this;
   }
 
   setPending(p) {
     this._pending = !!p;
     this.el.classList.toggle('is-pending', this._pending);
-    setOrRm(this.el, 'aria-busy', this._pending ? 'true' : '');
+    sa(this.el, 'aria-busy', this._pending ? 'true' : '');
     return this;
   }
 

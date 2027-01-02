@@ -413,13 +413,20 @@ Use **`app.ui.createBlockGroups(opts)`** (or `BlockGroups` / `createBlockGroups`
 - **Validation (`canMove`)**: Supply `canMove(item, targetGroupId, targetIndex)` returning `{ ok: true } | { ok: false, error?: string }` (paired with optional `onReject(error, meta)`) to enforce capacity or invariant limits (e.g., Startup's `LAUNCH_MAX = 16`).
 
 ### 7.5 On/Off Toggle Switch (`app.ui.createSwitch`)
-Use **`app.ui.createSwitch(opts)`** (`ToggleSwitch` from `web/js/controls/switches.js`) for binary On/Off device or feature controls:
+Use **`app.ui.createSwitch(opts)`** (`ToggleSwitch` from `web/js/controls/switches.js`, or `kind: 'switch'` in `web/js/controls/kit.js`) for binary On/Off device or feature controls:
 
-- **API**: `createSwitch({ checked = false, onLabel = 'On', offLabel = 'Off', variant = 'pill' | 'track', ariaLabel = '', disabled = false, onChange = (nextBool) => {} })` → `{ el, set(val), get(), setDisabled(d), setPending(p), destroy() }`.
-- **Visual Variants**:
-  - `variant: 'pill'` *(default)* — Matches the legacy `.ctl-switch` On/Off pill button (`<button type="button" class="ctl-switch btgw-sw" role="switch" data-sw-variant="pill">`), upgraded with crisp `--green` active fill/border and smooth state transitions.
-  - `variant: 'track'` — Compact sliding pill track (`.btgw-sw-track` + animated `.btgw-sw-thumb`) paired with an inline `On`/`Off` label.
-- **Unknown & Pending States**: Calling `set(null)` or `set(undefined)` renders `'—'` with `aria-checked="false"` (`.is-unknown`); `setPending(true)` dims the switch with `aria-busy="true"`.
+- **API**: `createSwitch({ checked = false, onLabel = 'On', offLabel = 'Off', variant = 'pill' | 'track' | 'inset' | 'square', size = 'xs' | 'sm' | 'md' | 'lg', showLabel, tone = 'ok' | 'accent' | 'warn' | 'danger', ariaLabel = '', disabled = false, onChange = (nextBool) => {} })` → `{ el, set(val), get(), setDisabled(d), setPending(p), destroy() }`.
+- **Visual Styles (`data-sw-variant`)**:
+  - `variant: 'pill'` *(default)* — Classic button-style On/Off pill toggle (`On` / `Off`, crisp active highlight). Use where a button feel is desired (e.g., Display On/Off).
+  - `variant: 'track'` — Smooth animated rounded capsule track + circular sliding thumb (`cubic-bezier(.22, 1, .36, 1)`); optional external `On`/`Off` text (`showLabel: true` by default; pass `showLabel: false` for bare track in compact rows).
+  - `variant: 'inset'` — Recessed hardware-style animated pill track with `ON` / `OFF` labels tucked directly inside the track opposite the sliding thumb (default `showLabel: false` — ideal for primary outputs like AC / DC Output).
+  - `variant: 'square'` — Compact industrial rounded-rectangle toggle switch with rectangular sliding thumb (default `showLabel: false` — ideal for tight toolbars and instrument panels).
+- **Four Sizes (`data-sw-size`)**:
+  - `'xs'` (`26×14 px` track) — Ultra-compact for dense tables & tight UIs.
+  - `'sm'` (`34×18 px` track) — Compact secondary settings switches.
+  - `'md'` *(default, `42×22 px` track / `52×22 px` inset)* — Standard primary switches.
+  - `'lg'` (`52×26 px` track) — Prominent touch-friendly master switches.
+- **Unknown & Pending States**: Calling `set(null)` or `set(undefined)` centers the sliding thumb with a dashed track (or `'—'` on `pill`) and `aria-checked="false"` (`.is-unknown`); `setPending(true)` dims the switch with `aria-busy="true"`.
 - **Keyboard & Confirmation Revert Pattern**:
   - Single focus stop (`role="switch"`). Clicking or pressing **`Space`** / **`Enter`** toggles immediately and invokes `onChange(nextBool)` while leaving `hjkl`/arrows free for `nav.js`.
   - When a state change requires user confirmation (for example, turning **AC Output Off**), call `app.ui.confirm(...)` inside `onChange(nextBool)` and invoke `sw.set(prev)` if cancelled to cleanly revert the switch.

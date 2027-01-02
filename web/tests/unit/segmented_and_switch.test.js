@@ -260,14 +260,14 @@ function ptrEv(type, opts = {}) {
   };
 }
 
-test('switches.js, segmented.js, and stepper.js stay lightweight (<= 6.5 KiB combined gzipped)', () => {
+test('switches.js, segmented.js, and stepper.js stay lightweight (<= 7.0 KiB combined gzipped)', () => {
   const swSrc = fs.readFileSync(new URL('../../js/controls/switches.js', import.meta.url));
   const segSrc = fs.readFileSync(new URL('../../js/controls/segmented.js', import.meta.url));
   const stepSrc = fs.readFileSync(new URL('../../js/controls/stepper.js', import.meta.url));
   const swSegGz = zlib.gzipSync(Buffer.concat([swSrc, segSrc]), { level: 9 }).length;
   const allGz = zlib.gzipSync(Buffer.concat([swSrc, segSrc, stepSrc]), { level: 9 }).length;
-  assert.ok(swSegGz <= 3584, `switches+segmented gz=${swSegGz} B exceeds 3584 B (3.5 KiB) budget`);
-  assert.ok(allGz <= 6656, `switches+segmented+stepper gz=${allGz} B exceeds 6656 B (6.5 KiB) budget`);
+  assert.ok(swSegGz <= 4096, `switches+segmented gz=${swSegGz} B exceeds 4096 B (4.0 KiB) budget`);
+  assert.ok(allGz <= 7168, `switches+segmented+stepper gz=${allGz} B exceeds 7168 B (7.0 KiB) budget`);
 });
 
 test('ToggleSwitch pill & track variants: click/Space/Enter toggle, set(null/true/false), revert, setDisabled, setPending', async () => {
@@ -1236,4 +1236,54 @@ test('kit.js kind: timer (delta & absolute preset modes) and createUiKit TimerCo
   pEl.querySelector('[data-tmr-abs="7200"]').dispatchEvent(clickEv());
   assert.equal(pEl.querySelector('.btgw-tmr-val').textContent, '02:00:00');
   assert.deepEqual(pWrites, [7200]);
+});
+
+test('ToggleSwitch styles (pill/track/inset/square), sizes (xs/sm/md/lg), tones, showLabel, and kit.js kind: switch', async () => {
+  const { doc } = installMockDom();
+  const { createSwitch } = await import('../../js/controls/switches.js');
+  const { buildControl } = await import('../../js/controls/kit.js');
+
+  const inset = createSwitch({ checked: false, variant: 'inset', size: 'md', ariaLabel: 'AC Output' });
+  assert.equal(inset.el.getAttribute('data-sw-variant'), 'inset');
+  assert.equal(inset.el.getAttribute('data-sw-size'), 'md');
+  assert.equal(inset.el.getAttribute('data-sw-bare'), '1');
+  assert.equal(inset.el.querySelector('.btgw-sw-in-on')?.textContent, 'ON');
+  assert.equal(inset.el.querySelector('.btgw-sw-in-off')?.textContent, 'OFF');
+  assert.ok(inset.el.querySelector('.btgw-sw-thumb'));
+  assert.equal(inset.el.querySelector('.btgw-sw-lbl'), null);
+  inset.destroy();
+
+  const sq = createSwitch({ checked: true, variant: 'square', size: 'xs', tone: 'accent', ariaLabel: 'Compact' });
+  assert.equal(sq.el.getAttribute('data-sw-variant'), 'square');
+  assert.equal(sq.el.getAttribute('data-sw-size'), 'xs');
+  assert.equal(sq.el.getAttribute('data-sw-tone'), 'accent');
+  assert.equal(sq.el.getAttribute('data-sw-bare'), '1');
+  assert.equal(sq.el.getAttribute('aria-checked'), 'true');
+  sq.destroy();
+
+  const bareTrack = createSwitch({ variant: 'track', size: 'sm', showLabel: false });
+  assert.equal(bareTrack.el.getAttribute('data-sw-variant'), 'track');
+  assert.equal(bareTrack.el.getAttribute('data-sw-size'), 'sm');
+  assert.equal(bareTrack.el.getAttribute('data-sw-bare'), '1');
+  assert.equal(bareTrack.el.querySelector('.btgw-sw-lbl'), null);
+  bareTrack.destroy();
+
+  const lg = createSwitch({ variant: 'pill', size: 'lg', tone: 'danger' });
+  assert.equal(lg.el.getAttribute('data-sw-size'), 'lg');
+  assert.equal(lg.el.getAttribute('data-sw-tone'), 'danger');
+  lg.destroy();
+
+  // kit.js kind: switch delegates to createSwitch with variant/size/showLabel
+  const writes = [];
+  const ctl = buildControl({
+    kind: 'switch', field: 'ac_output_enabled', label: 'AC output', variant: 'inset', size: 'md',
+  }, (v) => writes.push(v));
+  doc.body.appendChild(ctl.el);
+  const swEl = ctl.el.querySelector('.btgw-sw');
+  assert.equal(swEl.getAttribute('data-sw-variant'), 'inset');
+  assert.equal(swEl.getAttribute('data-sw-size'), 'md');
+  ctl.set(0);
+  assert.equal(swEl.getAttribute('aria-checked'), 'false');
+  swEl.dispatchEvent(clickEv());
+  assert.deepEqual(writes, [1]);
 });

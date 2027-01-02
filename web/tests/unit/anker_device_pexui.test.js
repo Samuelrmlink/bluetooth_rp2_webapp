@@ -846,7 +846,23 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     env.added[0].factory(el);
 
     assert.equal(createdSwitches.length, 7);
-    assert.ok(createdSwitches.every((s) => s.opts.variant === 'pill'));
+    // AC & Car outputs -> animated inset switch (md), Display -> pill button (md), other 4 -> animated compact track switch (sm)
+    assert.deepEqual(
+      createdSwitches.map((s) => [s.opts.ariaLabel, s.opts.variant, s.opts.size, s.opts.showLabel]),
+      [
+        ['AC Output', 'inset', 'md', false],
+        ['Car Output', 'inset', 'md', false],
+        ['Display', 'pill', 'md', true],
+        ['Ultra-Fast Charging', 'track', 'sm', false],
+        ['Car Power Saving', 'track', 'sm', false],
+        ['Smart AC Output', 'track', 'sm', false],
+        ['Output Port Memory', 'track', 'sm', false],
+      ],
+    );
+    // Tabs must use Prime 160W folder-tab style (header buttons must NOT leak border/bg onto nav tab buttons)
+    const cssSrc = await readFile(A1761_PATH, 'utf8');
+    assert.equal(cssSrc.includes('.hb button'), false, 'nav tabs must not inherit header button chrome');
+    assert.match(cssSrc, /& header button/);
     assert.ok(createdSeg, 'ambient_light must mount via app.ui.createSegmented');
     assert.equal(createdSeg.opts.style, 'pill');
     assert.equal(createdSeg.opts.ariaLabel, 'Ambient Light');
@@ -982,6 +998,13 @@ test('anker-pps legacy plugin swaps Input before Output, renames Solar to DC, an
   assert.equal(chg?.min, 100);
   assert.equal(chg?.max, 1300);
   assert.equal(chg?.step, 50);
+
+  const acSw = plugin.controls.find((c) => c.field === 'ac_output_enabled');
+  const dcSw = plugin.controls.find((c) => c.field === 'car_output_enabled');
+  const scrSw = plugin.controls.find((c) => c.field === 'screen_enabled');
+  assert.equal(acSw?.variant, 'inset');
+  assert.equal(dcSw?.variant, 'inset');
+  assert.equal(scrSw?.variant, 'pill');
 
   const acTmr = plugin.controls.find((c) => c.field === 'ac_countdown_s');
   const dcTmr = plugin.controls.find((c) => c.field === 'car_countdown_s');

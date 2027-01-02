@@ -1,6 +1,5 @@
-// SOLIX C1000 (A1761/53/70/71) PEX Window — zero imports.
 export const MIN_SHELL_API=1,UI_VERSION='1.1.0',WIN_ID='anker_a1761';
-const SID='c1-pex-css',TMAX=86400,AL='ambient_light',ALB='Ambient Light',CW='ac_charge_power_w',AC='aria-checked',NE='data-nav-editing',D=()=>globalThis.document,CODES=/^A17(61|53|70|71)$/i;
+const SID='c1-pex-css',TMAX=86400,AL='ambient_light',ALB='Ambient Light',CW='ac_charge_power_w',AC='aria-checked',NE='data-nav-editing',D=()=>globalThis.document,CODES=/^A17(61|53|70|71)$/i,Q=(e,s)=>e?.querySelector?.(s);
 const AC_OFF='Switch AC outlet OFF? Everything plugged into it loses power, including this gateway if powered by the C1000.';
 const CHG_W=Array.from({length:25},(_,i)=>`${100+i*50}:${100+i*50} W`).join(',');
 const sp=(s)=>s.split(',').map((p)=>p.split(':')),tgl=(e,c,v)=>e?.classList?.toggle?.(c,v);
@@ -12,7 +11,7 @@ let nCss=0;
 function addCss(){
  nCss++;const d=D();if(!d||d.getElementById(SID))return;
  const st=d.createElement('style');st.id=SID;
- st.textContent=`.c1{--b:1px solid var(--border);--g:#4fd07f;--r:#e06c75;height:100%;font-size:12px;&,& main,.p.on,& section,.st{display:flex;flex-flow:column}.hb,.hdr,& section,& details{background:var(--bg2)}.hb,.r,.g,.sv,.pill{display:flex;align-items:center}.hb,.r,.g{flex-wrap:wrap}.hb,.r{gap:6px}.g,.sv,& nav{gap:4px}.hb,.hdr,.nt,& h4{border-bottom:var(--b)}.hb{padding:5px 8px}.r{justify-content:space-between;&.off{opacity:.45}}& nav{padding-bottom:0;& button{padding:4px 10px;border:1px solid #0000;border-bottom:0;border-radius:4px 4px 0 0;color:var(--dim);&.on{border-color:var(--border)}}}& nav button,.sb{background:none}.c1,.tr{overflow:hidden}&,.st,& nav button.on,& select,& input,.hb button,.g button{background:var(--bg);color:var(--fg)}& nav button.on,.sb[aria-checked=true]{font-weight:600}.pill,.seg,.sth,.sb{border-radius:99px}.pill,.sb{padding:2px 8px}.pill,.nt,& summary{font-size:11px}.pill,.st,& section,& details,.seg{border:var(--b)}.pill{gap:5px}.dot{width:7px;height:7px;border-radius:50%;background:var(--dim)}.pill.on .dot,.fl{background:var(--g)}.pill.warn .dot,.fl.mid{background:#e5c07b}.sp,.sb{flex:1}.dim,.sb,& summary,& td:first-child{color:var(--dim)}.dim{font-size:10.5px}.hdr{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:6px;padding:7px 8px}.st,& section,& details{border-radius:6px;padding:6px 8px}.st{gap:2px;&.is-charging{border-color:#4fd07f8c}}.v{font:600 15px monospace}.bolt{animation:c1p 2s infinite}.bolt,.nt.ok{color:var(--g)}.bolt[hidden],.nt:empty,.p{display:none}.tr{height:5px;border-radius:3px;background:#8884}.fl{height:100%;&.low{background:var(--r)}&.is-charging{box-shadow:0 0 5px var(--g)}}.nt{padding:4px 8px}.nt.err,.sb[data-seg-tone=danger][aria-checked=true]{color:var(--r)}& main,.p.on,& section{gap:7px}& main{flex:1;min-height:0;overflow:auto;padding:8px}& h4{margin:0;font-size:11.5px;padding-bottom:3px}& button,& summary{cursor:pointer}& select,& input,.hb button,.g button,.sb{font:inherit}& select,& input,.hb button,.g button{border:var(--b);border-radius:4px;padding:3px 6px}& input{width:54px}.seg,.sb{position:relative}.seg{display:inline-flex;padding:2px;background:#8882;&[data-tone=danger] .sth{background:#e06c7552}}.sth{position:absolute;inset:2px auto 2px 2px;background:#56b4e938;transition:.18s;pointer-events:none}.sb{z-index:1;border:0;&[aria-checked=true]{color:var(--fg)}}& table{width:100%;border-collapse:collapse;margin:4px 0 0;font:11px monospace}& td{padding:2px 4px;border-top:var(--b);word-break:break-all;&:first-child{width:44%}}[data-nav-editing]{outline:2px solid var(--accent,#56b4e9)!important;outline-offset:1px}}@keyframes c1p{50%{opacity:.45}}body[data-kbd] .c1 :focus-visible{outline:2px solid var(--green,#4fd07f);outline-offset:1px}`;
+ st.textContent=`.c1{--b:1px solid var(--border);--g:#4fd07f;--r:#e06c75;height:100%;font-size:12px;&,& main,.p.on,& section,.st{display:flex;flex-flow:column}.hb,.hdr,& section,& details{background:var(--bg2)}.hb,.r,.g,.sv,.pill{display:flex;align-items:center}.hb,.r,.g{flex-wrap:wrap}.hb,.r{gap:6px}.g,.sv,& nav{gap:4px}.hb,.hdr,.nt,& h4{border-bottom:var(--b)}.hb{padding:5px 8px}.r{justify-content:space-between;&.off{opacity:.45}}& nav{padding-bottom:0;& button{padding:4px 10px;border:1px solid #0000;border-bottom:0;border-radius:4px 4px 0 0;color:var(--dim);&.on{border-color:var(--border)}}}& nav button,.sb{background:none}.c1,.tr{overflow:hidden}&,.st,& nav button.on,& select,& input,& header button,.g button{background:var(--bg);color:var(--fg)}& nav button.on,.sb[aria-checked=true]{font-weight:600}.pill,.seg,.sth,.sb{border-radius:99px}.pill,.sb{padding:2px 8px}.pill,.nt,& summary{font-size:11px}.pill,.st,& section,& details,.seg,& select,& input,& header button,.g button{border:var(--b)}.pill{gap:5px}.dot{width:7px;height:7px;border-radius:50%;background:var(--dim)}.pill.on .dot,.fl{background:var(--g)}.pill.warn .dot,.fl.mid{background:#e5c07b}.sp,.sb{flex:1}.dim,.sb,& summary,& td:first-child{color:var(--dim)}.dim{font-size:10.5px}.hdr{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:6px;padding:7px 8px}.st,& section,& details{border-radius:6px;padding:6px 8px}.st{gap:2px;&.is-charging{border-color:#4fd07f8c}}.v{font:600 15px monospace}.bolt{animation:c1p 2s infinite}.bolt,.nt.ok{color:var(--g)}.bolt[hidden],.nt:empty,.p{display:none}.tr{height:5px;border-radius:3px;background:#8884}.fl{height:100%;&.low{background:var(--r)}&.is-charging{box-shadow:0 0 5px var(--g)}}.nt{padding:4px 8px}.nt.err,.sb[data-seg-tone=danger][aria-checked=true]{color:var(--r)}& main,.p.on,& section{gap:7px}& main{flex:1;min-height:0;overflow:auto;padding:8px}& h4{margin:0;font-size:11.5px;padding-bottom:3px}& button,& summary{cursor:pointer}& select,& input,& header button,.g button,.sb{font:inherit}& select,& input,& header button,.g button{border-radius:4px;padding:3px 6px}& input{width:54px}.seg,.sb{position:relative}.seg{display:inline-flex;padding:2px;background:#8882;&[data-tone=danger] .sth{background:#e06c7552}}.sth{position:absolute;inset:2px auto 2px 2px;background:#56b4e938;transition:.18s;pointer-events:none}.sb{z-index:1;border:0;&[aria-checked=true]{color:var(--fg)}}& table{width:100%;border-collapse:collapse;margin:4px 0 0;font:11px monospace}& td{padding:2px 4px;border-top:var(--b);word-break:break-all;&:first-child{width:44%}}[data-nav-editing]{outline:2px solid var(--accent,#56b4e9)!important;outline-offset:1px}}@keyframes c1p{50%{opacity:.45}}body[data-kbd] .c1 :focus-visible{outline:2px solid var(--green,#4fd07f);outline-offset:1px}`;
  d.head.appendChild(st);
 }
 const delCss=()=>{if((nCss=Math.max(0,nCss-1))===0)D()?.getElementById(SID)?.remove();};
@@ -21,22 +20,21 @@ const obj=(x)=>x&&typeof x==='object',pos=(v)=>Math.max(0,Math.round(+v||0)),cl=
 export const matchesProduct=(c)=>CODES.test(c||'');
 export const batteryMode=(s)=>{if(!obj(s))return'idle';const t=+s.bms_state_major,i=+s.total_input_power_w||0,o=+s.total_output_power_w||0;return t===1||i>o?'charging':t===2||o>i?'discharging':'idle';};
 export const isCharging=(s)=>batteryMode(s)==='charging';
-export const formatTemp=(c,s)=>c==null||c===''?'—':Number.isFinite(+c)?+s?.temp_unit===1?`${Math.round(+c*9/5+32)} °F`:`${+c} °C`:String(c);
+export const formatTemp=(c,s)=>c==null||c===''?'—':isFinite(+c)?+s?.temp_unit===1?`${Math.round(+c*9/5+32)} °F`:`${+c} °C`:String(c);
 export const formatTimer=(sec)=>{const s=pos(sec),p=(n)=>(n<10?'0':'')+n;return`${p(s/3600|0)}:${p(s%3600/60|0)}:${p(s%60)}`;};
 export const mergeTelemetry=(p,ev)=>{if(!obj(ev))return{...p};const{delta,full,seq,hb,...f}=ev;return delta===true?hb===true?{...p}:{...p,...f}:f;};
 export const sendSet=async(ws,device,field,value)=>{const r=await ws.call('anker.set',{device,field,value});if(r?.error)throw new Error(r.message||r.error);return r;};
 
-const esc=(s)=>String(s??'').replace(/[&<>"]/g,(c)=>`&#${c.charCodeAt(0)};`),norm=(a)=>String(a||'').trim().toUpperCase();
-const put=(s,n)=>{if(s&&n)s.replaceChildren?s.replaceChildren(n):(s.innerHTML='',s.appendChild?.(n));};
+const esc=(s)=>String(s??'').replace(/[&<>"]/g,(c)=>`&#${c.charCodeAt(0)};`),norm=(a)=>String(a||'').trim().toUpperCase(),put=(s,n)=>{s&&n&&(s.replaceChildren?s.replaceChildren(n):(s.innerHTML='',s.appendChild?.(n)));};
 const step=(ls,t,c)=>{const i=ls.indexOf(t),d={ArrowRight:1,KeyL:1,ArrowLeft:-1,KeyH:-1}[c];return d?(i+d+ls.length)%ls.length:c==='Home'?0:c==='End'?ls.length-1:-1;};
-const B=(a,t)=>`<button type=button ${a}>${t}</button>`,row=(l,c,a='')=>`<div class=r${a}><span>${l}</span>${c}</div>`,sec=(h,b)=>`<section><h4>${h}</h4>${b}</section>`,dm=(k,t='')=>`<span class=dim data-k="${k}">${t}</span>`,K=(k,t='')=>`<span data-k="${k}">${t}</span>`;
-const sws=(a,b)=>SW.slice(a,b).map(([f,l])=>row(l,`<span data-sw="${f}">${B(`class="ctl-switch" role="switch" ${AC}="false" aria-label="${l}" data-sw-fb="${f}"`,'Off')}</span>`)).join('');
+const B=(a,t)=>`<button type=button ${a}>${t}</button>`,row=(l,c,a='')=>`<div class=r${a}><span>${l}</span>${c}</div>`,sec=(h,b)=>`<section><h4>${h}</h4>${b}</section>`,dm=(k,t='')=>`<span class=dim data-k=${k}>${t}</span>`,K=(k,t='')=>`<span data-k=${k}>${t}</span>`;
+const sws=(a,b)=>SW.slice(a,b).map(([f,l])=>row(l,`<span data-sw="${f}">${B(`class=ctl-switch role="switch" ${AC}="false" aria-label="${l}" data-sw-fb="${f}"`,'Off')}</span>`)).join('');
 const selBox=(f,s)=>`<select data-set="${f}">${sp(s).map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join('')}</select>`,sel=(f,l,s)=>row(l,selBox(f,s));
 const ambSeg=()=>row(ALB,`<span data-seg="${AL}"><div class="seg" role="radiogroup" aria-label="${ALB}" data-seg-fb="${AL}"><span class="sth" data-k="at"></span>${AMB.map((o,i)=>B(`class="sb" role="radio" ${AC}="${!i}" tabindex="${i?-1:0}" data-seg-opt="${o.value}"${o.tone?` data-seg-tone="${o.tone}"`:''}`,o.label)).join('')}</div></span>`);
 const card=(l,k,ex,lk)=>`<div class=st><span class=dim${lk?` data-k="${lk}"`:''}>${l}</span><span class=v data-k="${k}">—</span>${ex}</div>`;
-const tmr=(f,l,kv,ki)=>row(l,`<span data-tmr="${f}"><span class=g><strong data-k="${kv}">00:00:00</strong>${STEPS.map(([d,lb])=>B(`data-tf="${f}" data-tstep="${d}"`,lb)).join('')}<input type=number min=1 max=1440 placeholder=min data-k="${ki}">${B(`data-ts="${f}" data-ti="${ki}"`,'Set')}</span></span>`,` data-tr="${f}"`);
+const tmr=(f,l,kv,ki)=>row(l,`<span data-tmr="${f}"><span class=g><strong data-k=${kv}>00:00:00</strong>${STEPS.map(([d,lb])=>B(`data-tf="${f}" data-tstep="${d}"`,lb)).join('')}<input type=number min=1 max=1440 placeholder=min data-k=${ki}>${B(`data-ts="${f}" data-ti=${ki}`,'Set')}</span></span>`,` data-tr="${f}"`);
 const tab=(id,on,t)=>B(`role="tab" tabindex="0" aria-selected="${on}" data-tab="${id}"`,t),pn=(id,b)=>`<div class=p role="tabpanel" data-pane="${id}">${b}</div>`;
-const BOLT='<svg class="bolt" data-k="chgBolt" viewBox="0 0 16 16" width="14" height="14" hidden><path fill="currentColor" d="M9.5 1 3 9h4.5l-1 6L13 7H8.5z"/></svg>';
+const BOLT='<svg class=bolt data-k="chgBolt" viewBox="0 0 16 16" width=14 height=14 hidden><path fill=currentColor d="M9.5 1 3 9h4.5l-1 6L13 7H8.5z"/></svg>';
 
 export class SolixC1000Window{
  constructor(el,app,sv=null){
@@ -45,16 +43,16 @@ export class SolixC1000Window{
   this._i=setInterval(()=>this._tick(),1e3);this._i.unref?.();
   this._render();this._mount();this._wire();this._go(this._tab);this._sn();
  }
- q(s){return this.el.querySelector(s);}qa(s){return this.el.querySelectorAll(s);}$(k){return this.q(`[data-k="${k}"]`);}t(k,v){const e=this.$(k);if(e)e.textContent=v;}
+ q(s){return Q(this.el,s);}qa(s){return this.el.querySelectorAll(s);}$(k){return this.q(`[data-k="${k}"]`);}t(k,v){const e=this.$(k);if(e)e.textContent=v;}
  _render(){
   const hdr=`<div class=st data-k=socCard><span class=dim>Battery</span><span class="v sv">${K('soc','—')}${BOLT}</span><div class=tr><div class=fl data-k=socBar style=width:0%></div></div></div>`+card('Remaining','rem',dm('temp','Temp —'),'remLbl')+card('Total Input','inW',dm('inSub','AC — · DC —'))+card('Total Output','outW',dm('outSub','AC —'));
   const p1=sec('Outputs & Display',sws(0,3)+ambSeg())+sec('AC Charging',row('AC Charge Limit',`<span data-step="${CW}">${selBox(CW,CHG_W)}</span>`)+sws(3,4))+sec('Shutoff Timers',tmr(ACF,'AC Timer','acTmr','acIn')+tmr(DCF,'DC Timer','dcTmr','dcIn'));
   const p2=sec('Timeouts & Display',sel('device_timeout_min','Device Auto-Off','0:Never,30:30 min,60:1 h,120:2 h,240:4 h,360:6 h,720:12 h,1440:24 h')+sel('screen_timeout_s','Screen Auto-Off','20:20 s,30:30 s,60:1 min,300:5 min,1800:30 min')+sel('lcd_brightness','Screen Brightness','1:Low,2:Mid,3:High')+sel('temp_unit','Temp Unit','0:°C,1:°F'))+sec('Power Behavior',sws(4,7));
-  this.el.innerHTML=`<div class=c1><header class=hb><span class=pill data-k=pl><span class=dot></span>${K('pt','Waiting…')}</span><select data-k=ds hidden></select>${dm('da')}<span class=sp></span>${B('data-act=snap','Refresh')}</header><div class=hdr>${hdr}</div><nav class=hb role="tablist">${tab('power',true,'Outputs &amp; Charging')}${tab('settings',false,'Settings')}</nav><div class=nt data-k=nt></div><main>${pn('power',p1)}${pn('settings',p2)}<details data-k=rb><summary>Raw Telemetry (${K('rc','0')})</summary><table><tbody data-k=ry></tbody></table></details></main></div>`;
+  this.el.innerHTML=`<div class=c1><header class=hb><span class=pill data-k=pl><span class=dot></span>${K('pt','Waiting…')}</span><select data-k=ds hidden></select>${dm('da')}<span class=sp></span>${B('data-act=snap','Refresh')}</header><div class=hdr>${hdr}</div><nav class=hb role="tablist">${tab('power',1,'Outputs &amp; Charging')}${tab('settings',0,'Settings')}</nav><div class=nt data-k=nt></div><main>${pn('power',p1)}${pn('settings',p2)}<details data-k=rb><summary>Raw Telemetry (${K('rc','0')})</summary><table><tbody data-k=ry></tbody></table></details></main></div>`;
  }
  _mount(){
   const w=this,u=w.app?.ui,use=(sel,c)=>{put(w.q(sel),c?.el);c?.destroy&&w._offs.push(()=>c.destroy());return c;};
-  if(fn(u?.createSwitch))for(const[f,l]of SW)w._s.set(f,use(`[data-sw="${f}"]`,u.createSwitch({variant:'pill',ariaLabel:l,onChange:(v)=>w._tog(f,v?1:0)})));
+  if(fn(u?.createSwitch))SW.forEach(([f,l],i)=>{const v=i<2?'inset':i===2?'pill':'track';w._s.set(f,use(`[data-sw="${f}"]`,u.createSwitch({variant:v,size:i<3?'md':'sm',showLabel:v==='pill',ariaLabel:l,onChange:(x)=>w._tog(f,x?1:0)})));});
   if(fn(u?.createSegmented))w._g=use(`[data-seg="${AL}"]`,u.createSegmented({style:'pill',ariaLabel:ALB,options:AMB,value:0,onChange:(v)=>w._w(AL,+v)}));else w._ambFb(0);
   if(fn(u?.createStepper))w._c=use(`[data-step="${CW}"]`,u.createStepper({min:100,max:1300,step:50,unit:'W',ariaLabel:'AC Charge Limit',onChange:(v)=>w._w(CW,+v)}));
   if(fn(u?.createTimer))for(const[f,,l]of TMRS)w._tm.set(f,use(`[data-tmr="${f}"]`,u.createTimer({max:TMAX,disabled:1,ariaLabel:l,onChange:(v)=>w._w(f,v),onInvalid:(r,y)=>w._n(y==='max'?'Max 24:00:00.':`Invalid "${r}".`,'err')})));
@@ -93,11 +91,11 @@ export class SolixC1000Window{
     tb?w._go(hit.dataset.tab):amb(+hit.dataset.segOpt);
    }else if(c==='Enter'&&(d?.k==='acIn'||d?.k==='dcIn')){e.preventDefault();setT(d.k==='acIn'?ACF:DCF,t.value);}
   });
-  on('change',(e)=>{const el=e.target,d=el.dataset;if(d?.k==='ds'){w._a=norm(el.value);return w._sy();}if(d?.set)w._w(d.set,+el.value);});
-  w.$('rb')?.addEventListener('toggle',()=>{if(w.$('rb').open)w._raw();});
-  const sub=(t,f)=>{const o=w.ws?.on?.(t,f);if(fn(o))w._offs.push(o);};
-  sub('profile.anker.telemetry',(ev)=>w._onTel(ev));
-  sub('profile.anker.gone',(ev)=>{const a=norm(ev?.addr),r=a&&w._m.get(a);if(!w._d&&r){r.online=0;if(w._a===a)w._sy();}});
+  on('change',(e)=>{const t=e.target,d=t.dataset;if(d?.k==='ds'){w._a=norm(t.value);return w._sy();}if(d?.set)w._w(d.set,+t.value);});
+  const rb=w.$('rb');rb?.addEventListener('toggle',()=>{if(rb.open)w._raw();});
+  const P='profile.anker.',sub=(t,f)=>{const o=w.ws?.on?.(t,f);if(fn(o))w._offs.push(o);};
+  sub(P+'telemetry',(ev)=>w._onTel(ev));
+  sub(P+'gone',(ev)=>{const a=norm(ev?.addr),r=a&&w._m.get(a);if(!w._d&&r){r.online=0;if(w._a===a)w._sy();}});
   sub('_open',()=>w._sn());
  }
  _sn(){if(!this._d)this.ws?.call?.('anker.snapshot')?.catch?.(()=>{});}
@@ -110,8 +108,8 @@ export class SolixC1000Window{
   if(dl&&!hf&&now()-w._r>2e3){w._r=now();w._sn();}
   if(!w._a||!ds.has(w._a))w._a=a;
   const se=w.$('ds'),as=[...ds.keys()],dk=as.join(',');se.hidden=as.length<=1;
-  if(as.length>1){if(dk!==w._k){w._k=dk;se.innerHTML=as.map((x)=>`<option value="${esc(x)}">${esc(ds.get(x)?.sample?.product_code||'A1761')} · ${esc(x)}</option>`).join('');}if(D()?.activeElement!==se)se.value=w._a;}
-  if(w._a===a)w._sy();
+  if(as.length>1){if(dk!==w._k){w._k=dk;se.innerHTML=as.map((x)=>`<option value="${esc(x)}">${esc(ds.get(x)?.sample?.product_code||'A1761')} · ${esc(x)}</option>`).join('');}D()?.activeElement!==se&&(se.value=w._a);}
+  w._a===a&&w._sy();
  }
  _go(tab){
   const w=this;w._tab=tab==='settings'?'settings':'power';
@@ -139,7 +137,7 @@ export class SolixC1000Window{
   T('rem',s.remaining_time_h!=null?`${(+s.remaining_time_h).toFixed(1)} h`:'—');T('temp',`Temp ${formatTemp(s.bms_temp_major_c,s)}`);
   T('inW',W(s.total_input_power_w));T('inSub',`AC ${u(s.ac_input_power_w)} W · DC ${u(s.solar_input_power_w)} W`);T('outW',W(s.total_output_power_w));T('outSub',`AC ${u(s.ac_output_power_w)} W`);T('rc',''+Object.keys(s).length);
   for(const[f]of SW){if(s[f]===U)continue;const on=!!+s[f],c=w._s.get(f);if(c)c.set?.(on);else{const b=w.q(`[data-sw-fb="${f}"]`);if(b){sa(b,AC,''+on);b.textContent=on?'On':'Off';}}}
-  if(s[AL]!==U){const ar=w._g?.el||w.q(`[data-seg-fb="${AL}"]`);if(!w._g?.isEditing&&!ed(ar)&&!ar?.querySelector?.(`[${NE}]`))w._g?w._g.set?.(+s[AL]):w._ambFb(+s[AL]);}
+  if(s[AL]!==U){const ar=w._g?.el||w.q(`[data-seg-fb="${AL}"]`);if(!w._g?.isEditing&&!ed(ar)&&!Q(ar,`[${NE}]`))w._g?w._g.set?.(+s[AL]):w._ambFb(+s[AL]);}
   if(w._c&&s[CW]!==U&&!ed(w._c.el))w._c.set?.(+s[CW]);
   const ae=D()?.activeElement;w.qa('[data-set]').forEach((c)=>{const f=c.dataset.set;if(s[f]!==U&&ae!==c&&!ed(c))c.value=''+s[f];});
   const ts=now();for(const[f,k,,of]of TMRS){const tm=w._tm.get(f),dis=s[of]===U?!rec:!+s[of];tm?.setDisabled?.(dis);tgl(w.q(`[data-tr="${f}"]`),'off',dis);if(s[f]!==U){const v=pos(s[f]);w._t[f]={left:v,at:ts};if(tm){if(!tm.isEditing&&!ed(tm.el))tm.set?.(v);}else T(k,formatTimer(v));}else{delete w._t[f];if(!tm)T(k,formatTimer(w._lt(f)));}}
@@ -147,13 +145,13 @@ export class SolixC1000Window{
  }
  _raw(){this.$('ry').innerHTML=Object.entries(this._sample).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${esc(obj(v)?JSON.stringify(v):v)}</td></tr>`).join('');}
  saveState(){return{tab:this._tab,addr:this._a};}
- restoreState(st){if(!obj(st))return;if(typeof st.tab==='string')this._go(st.tab);if(st.addr){this._a=norm(st.addr);if(this._m.has(this._a))this._sy();}}
+ restoreState(st){if(!obj(st))return;if(st.tab)this._go(st.tab);if(st.addr){this._a=norm(st.addr);if(this._m.has(this._a))this._sy();}}
  dispose(){this._d=1;clearInterval(this._i);this._i=0;for(const o of this._offs.splice(0))try{o();}catch{}this._s.clear();this._tm.clear();this._g=this._c=null;}
 }
 
 const inst=new WeakMap(),TTL='SOLIX C1000',B0=(a)=>inst.get(a);
 export function register(app,saved){
- if(!app)throw new Error('app required');if(inst.has(app))unregister(app);addCss();
+ if(!app)throw new Error('app required');if(B0(app))unregister(app);addCss();
  const b={win:null,saved:saved??null};inst.set(app,b);
  app.addWindow?.(WIN_ID,{title:TTL,short:TTL,group:'Anker'},(el)=>{
   const w=new SolixC1000Window(el,app,b.saved);b.win=w;b.saved=null;

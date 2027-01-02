@@ -33,13 +33,13 @@ export const controls = [
   // (A1761 rows in anker_models.c). `verified` is set once a
   // change from here has been seen to move the matching telemetry field on
   // the bench C1000.
-  { kind: 'switch', field: 'car_output_enabled', label: 'Car output', verified: true },
+  { kind: 'switch', field: 'car_output_enabled', label: 'Car output', variant: 'inset', size: 'md', verified: true },
   // Verified 2026-09-30: off from here switched the outlet off (seen by the
   // owner; the network it powers dropped, so no telemetry got out). On was
   // switched by hand afterwards. Asks first: off can cut this gateway's link.
-  { kind: 'switch', field: 'ac_output_enabled', label: 'AC output', verified: true,
+  { kind: 'switch', field: 'ac_output_enabled', label: 'AC output', variant: 'inset', size: 'md', verified: true,
     confirm: { 0: 'Switch the AC outlet OFF?\n\nEverything plugged into it loses power. If the gateway or its network is powered from it, this page loses the connection and the outlet must be switched back on at the C1000.' } },
-  { kind: 'switch', field: 'screen_enabled', label: 'Display', verified: true },
+  { kind: 'switch', field: 'screen_enabled', label: 'Display', variant: 'pill', verified: true },
   { kind: 'segmented', style: 'pill', field: 'ambient_light', label: 'Ambient light', verified: true,
     options: [
       { value: 0, label: 'Off' },
@@ -61,7 +61,7 @@ export const controls = [
     verified: true },
   // 0x005E, u8 (1 on, 0 off), captured via anker_sim 2026-12-24; read back on e5.
   // Can only be enabled on the C1000 while AC charging is active.
-  { kind: 'switch', field: 'ultra_fast_charging', label: 'Ultra-fast charging', verified: true },
+  { kind: 'switch', field: 'ultra_fast_charging', label: 'Ultra-fast charging', variant: 'track', size: 'sm', showLabel: false, verified: true },
   // 0x0045 (u16 min -> d2), 0x0046 (u16 s -> d3), 0x004C (u8 1..3 -> d9), 0x0050 (u8 0/1 -> dd).
   { kind: 'select', field: 'device_timeout_min', label: 'Device auto-off', verified: true,
     options: [[0, 'Never'], [30, '30 min'], [60, '1 h'], [120, '2 h'], [240, '4 h'], [360, '6 h'], [720, '12 h'], [1440, '24 h']] },
@@ -73,9 +73,9 @@ export const controls = [
     options: [[0, '°C'], [1, '°F']] },
   // 0x0076 (f8[0]: 1 off / 2 on), 0x0077 (f8[1]: 1 off / 2 on), 0x0079 (f7 bit 0: 0/1);
   // verified via anker_sim active MITM 2026-12-25.
-  { kind: 'switch', field: 'car_power_saving', label: 'Car power saving', verified: true },
-  { kind: 'switch', field: 'smart_ac_output', label: 'Smart AC output', verified: true },
-  { kind: 'switch', field: 'output_port_memory', label: 'Output port memory', verified: true },
+  { kind: 'switch', field: 'car_power_saving', label: 'Car power saving', variant: 'track', size: 'sm', showLabel: false, verified: true },
+  { kind: 'switch', field: 'smart_ac_output', label: 'Smart AC output', variant: 'track', size: 'sm', showLabel: false, verified: true },
+  { kind: 'switch', field: 'output_port_memory', label: 'Output port memory', variant: 'track', size: 'sm', showLabel: false, verified: true },
 ];
 
 // A script op reports a refusal as a result carrying `error`, not as a
