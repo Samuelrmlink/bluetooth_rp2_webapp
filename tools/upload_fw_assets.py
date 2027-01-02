@@ -619,6 +619,15 @@ def upload(
             if manifest_bytes is not None:
                 batch.append((MANIFEST_PATH, manifest_bytes))
             _send_batch(http, batch, no_tar=no_tar, log=log)
+            # Delete any stale uncompressed shadow file (e.g. js/pexui/*/index.js)
+            # that would otherwise take precedence over index.js.gz in WS fs.read.
+            for rel, _ in todo:
+                if rel.endswith(".gz"):
+                    plain = rel[:-3]
+                    if plain and plain not in files and not is_asset(rel):
+                        st, _ = http.request(f"/api/fs/{plain}", method="DELETE", check=False)
+                        if 200 <= st < 300:
+                            log(f"  DELETE stale shadow {plain} -> {st}")
         elif need_manifest and manifest_bytes is not None:
             put(http, MANIFEST_PATH, manifest_bytes, log=log)
     finally:
