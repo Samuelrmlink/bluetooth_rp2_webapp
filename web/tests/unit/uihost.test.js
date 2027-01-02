@@ -180,3 +180,78 @@ test('pex ui modules: mcumgr_ble and mcu_commander register/unregister PEX dropd
   assert.equal(menus.size, 0, 'all PEX dropdown entries removed on unregister');
   assert.equal(tabs.size, 0, 'all virtual editor tabs removed on unregister');
 });
+
+test('uihost: serializes multi-pane ui.list sync to avoid MCU WS contention', async () => {
+  const events = new Map();
+  let active = 0;
+  let peak = 0;
+  const order = [];
+  const app = { log() {}, removeWindow() {} };
+  const rows = ['a', 'b', 'c', 'd'].map((id) => ({
+    id, title: id, entry: `js/pexui/${id}/index.js`, module: id,
+  }));
+  startUiHost(app, {
+    call: async () => ({ ui: rows }),
+    on: (t, fn) => events.set(t, fn),
+    importModule: async (entry) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 8));
+      active--;
+      order.push(entry);
+      return { register() {} };
+    },
+  });
+  await events.get('_open')();
+  assert.equal(peak, 1, 'ui.list imports must run serially by default (maxConcurrent=1)');
+  assert.equal(order.length, 4);
+});
+
+test('uihost: retries transient busy/network errors automatically, cancels on remove, does not retry 404/bad module', async () => {
+  const events = new Map();
+  const registered = [];
+  const logs = [];
+  const attempts = new Map();
+  const app = { log: (s, m) => logs.push([s, m]), removeWindow() {} };
+
+  const host = startUiHost(app, {
+    retryDelaysMs: [15, 25],
+    call: async () => ({
+      ui: [
+        { id: 'anker_a1761', title: 'SOLIX C1000', entry: 'js/pexui/anker_a1761/index.js', module: 'anker' },
+        { id: 'missing', title: 'Missing', entry: 'js/pexui/missing/index.js', module: 'm' },
+        { id: 'transient_drop', title: 'Drop', entry: 'js/pexui/drop/index.js', module: 'd' },
+      ],
+    }),
+    on: (t, fn) => events.set(t, fn),
+    importModule: async (entry) => {
+      const n = (attempts.get(entry) || 0) + 1;
+      attempts.set(entry, n);
+      if (entry.includes('anker_a1761')) {
+        if (n === 1) throw Object.assign(new Error('telemetry has the link'), { code: 'busy' });
+        if (n === 2) throw new TypeError('Load failed'); // iOS Safari transient fetch error
+        return { register: () => registered.push('anker_a1761') };
+      }
+      if (entry.includes('missing')) {
+        throw Object.assign(new Error('not found'), { status: 404, code: 'not_found' });
+      }
+      throw Object.assign(new Error('fs.read timed out'), { code: 'timeout' });
+    },
+  });
+
+  await events.get('_open')();
+  assert.equal(host.loaded.has('anker_a1761'), false, 'failed first attempt');
+  assert.equal(attempts.get('js/pexui/missing/index.js'), 1);
+
+  // Remove transient_drop while its retry timer is pending — must cancel retry!
+  events.get('ui.removed')({ id: 'transient_drop' });
+
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(host.loaded.has('anker_a1761'), true, 'anker_a1761 recovered via automatic retry');
+  assert.deepEqual(registered, ['anker_a1761']);
+  assert.equal(attempts.get('js/pexui/missing/index.js'), 1, '404 must not be retried');
+  assert.equal(attempts.get('js/pexui/drop/index.js'), 1, 'removed pane retry must be cancelled');
+  assert.ok(logs.some(([, m]) => /retrying in/.test(m)));
+
+  host.dispose();
+});

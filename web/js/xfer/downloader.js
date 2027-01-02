@@ -327,6 +327,7 @@ export async function* downloadFileChunks(opts = {}) {
         startOffset: offset,
         pacer: activePacer,
         maxInflight,
+        streamKey: targetWs || wsCall,
       })) {
         offset = step.offset + step.chunk.length;
         if (step.total > 0) total = step.total;

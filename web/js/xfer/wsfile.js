@@ -19,6 +19,11 @@ const yieldTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
 const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isBusyCode = (code) => code === 'busy' || code === 'peer_fwd_busy';
 const isTimeoutCode = (code) => code === 'timeout';
+const busyWaitMs = (code, hits) => (
+  code === 'peer_fwd_busy'
+    ? 40 * Math.min(hits, 6)
+    : Math.min(120, 10 * Math.min(hits, 12))
+);
 const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
   ? performance.now()
   : Date.now());
@@ -68,13 +73,17 @@ export async function* streamChunks(call, path, {
   maxBytesPerSec = 0,
   interChunkMs = 0,
   maxInflight = null,
+  streamKey = null,
 } = {}) {
   const activePacer = resolvePacer({ pacer, maxBytesPerSec, interChunkMs });
   const startOff = Math.max(0, Number(startOffset) || 0);
   const maxWin = Math.max(1, Number(maxInflight ?? defaultMaxInflight(path, node)) || 1);
+  const trackKey = (streamKey && (typeof streamKey === 'object' || typeof streamKey === 'function'))
+    ? streamKey
+    : (typeof call === 'function' ? call : null);
 
-  if (typeof call === 'function') {
-    activeStreamsByCall.set(call, (activeStreamsByCall.get(call) || 0) + 1);
+  if (trackKey) {
+    activeStreamsByCall.set(trackKey, (activeStreamsByCall.get(trackKey) || 0) + 1);
   }
   try {
 
@@ -110,11 +119,7 @@ export async function* streamChunks(call, path, {
           throw Object.assign(new Error(e.message || e.code), { code: e.code });
         }
         activePacer?.noteRpcLatency?.(250);
-        if (e.code === 'peer_fwd_busy') {
-          await waitMs(40 * Math.min(busy, 5));
-        } else {
-          await yieldTurn();
-        }
+        await waitMs(busyWaitMs(e.code, busy));
         continue;
       }
       if (isTimeoutCode(e?.code) && ++timeouts <= TIMEOUT_CAP) {
@@ -165,11 +170,7 @@ export async function* streamChunks(call, path, {
             throw Object.assign(new Error(e.message || e.code), { code: e.code });
           }
           activePacer?.noteRpcLatency?.(250);
-          if (e.code === 'peer_fwd_busy') {
-            await waitMs(40 * Math.min(busy, 5));
-          } else {
-            await yieldTurn();
-          }
+          await waitMs(busyWaitMs(e.code, busy));
           continue;
         }
         if (isTimeoutCode(e?.code) && ++timeouts <= TIMEOUT_CAP) {
@@ -245,7 +246,7 @@ export async function* streamChunks(call, path, {
     }
 
     const pacerCap = activePacer ? activePacer.suggestedWindow(softMaxWin) : softMaxWin;
-    const concurrentStreams = typeof call === 'function' ? (activeStreamsByCall.get(call) || 1) : 1;
+    const concurrentStreams = trackKey ? (activeStreamsByCall.get(trackKey) || 1) : 1;
     const streamCap = concurrentStreams > 1 ? 1 : softMaxWin;
     const effWin = backoffMs > 0 ? 0 : Math.min(cwnd, pacerCap, streamCap);
 
@@ -290,7 +291,7 @@ export async function* streamChunks(call, path, {
         if (busyHits >= 2) softMaxWin = Math.max(1, Math.min(softMaxWin, prevCwnd - 1));
         cleanSinceGrow = 0;
         pushRetry(done.off);
-        backoffMs = Math.max(backoffMs, e.code === 'peer_fwd_busy' ? 40 * Math.min(busy, 5) : 15);
+        backoffMs = Math.max(backoffMs, busyWaitMs(e.code, busy));
         continue;
       }
       if (isTimeoutCode(e?.code) && ++timeouts <= TIMEOUT_CAP) {
@@ -359,10 +360,10 @@ export async function* streamChunks(call, path, {
     }
   }
   } finally {
-    if (typeof call === 'function') {
-      const rem = (activeStreamsByCall.get(call) || 1) - 1;
-      if (rem <= 0) activeStreamsByCall.delete(call);
-      else activeStreamsByCall.set(call, rem);
+    if (trackKey) {
+      const rem = (activeStreamsByCall.get(trackKey) || 1) - 1;
+      if (rem <= 0) activeStreamsByCall.delete(trackKey);
+      else activeStreamsByCall.set(trackKey, rem);
     }
   }
 }

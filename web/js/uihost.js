@@ -106,7 +106,34 @@ function entryFolderName(entry) {
   return m ? m[1] : '';
 }
 
-export function startUiHost(app, { call, on, importModule, cacheScope = '', autoSync = true, clearOnClose = false } = {}) {
+const DEFAULT_RETRY_DELAYS_MS = [1500, 4000, 10000, 25000];
+
+function isTransientImportError(err, apiTooOld) {
+  if (apiTooOld || !err) return false;
+  const code = String(err.code || '').toLowerCase();
+  const status = Number(err.status) || 0;
+  const msg = String(err.message || err || '');
+  if (code === 'not_found' || code === 'enoent' || status === 404) return false;
+  if (/exports no register|404\b|not[\s_-]*found|no such file|enoent/i.test(msg)) return false;
+  if (err.name === 'SyntaxError' || err.name === 'ReferenceError') return false;
+  if (err.offline || code === 'busy' || code === 'peer_fwd_busy' || code === 'timeout') return true;
+  if (status >= 500 || status === 429) return true;
+  if (/telemetry has the link|timed out|timeout|busy|load failed|failed to fetch|network|could not fetch|disconnected/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+export function startUiHost(app, {
+  call,
+  on,
+  importModule,
+  cacheScope = '',
+  autoSync = true,
+  clearOnClose = false,
+  maxConcurrent = 1,
+  retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+} = {}) {
   const ws = app.ws;
   const doCall = call || ((op, params) => ws.call(op, params));
   const doOn = on || ((topic, fn) => ws.on(topic, fn));
@@ -119,9 +146,48 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
   const unregs = new Map();   // id -> optional unregister(app) hook
   const gen = new Map();      // id -> token, so a remove during import wins
   const inflight = new Map(); // id -> { entry, token, done }
+  const retries = new Map();  // id -> { timer, attempt, row }
   const offs = [];
   let disposed = false;
   let synced = false;
+
+  // Bounded FIFO queue so multi-pane ui.list syncs (e.g. 6 PEX UIs on Fruit Jam)
+  // don't stampede the MCU WebSocket / TCP send-buffer reserve all at once.
+  const limit = Math.max(1, Number(maxConcurrent) || 1);
+  let activeImports = 0;
+  const importQueue = [];
+  function runQueued(fn) {
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        activeImports++;
+        let p;
+        try {
+          p = Promise.resolve(fn());
+        } catch (err) {
+          p = Promise.reject(err);
+        }
+        p.then(resolve, reject).finally(() => {
+          activeImports--;
+          const next = importQueue.shift();
+          if (next) next();
+        });
+      };
+      if (activeImports < limit) start();
+      else importQueue.push(start);
+    });
+  }
+
+  function clearRetry(id) {
+    const r = retries.get(id);
+    if (!r) return;
+    clearTimeout(r.timer);
+    retries.delete(id);
+  }
+
+  function clearAllRetries() {
+    for (const r of retries.values()) clearTimeout(r.timer);
+    retries.clear();
+  }
 
   function bump(id) {
     const n = (gen.get(id) || 0) + 1;
@@ -162,11 +228,12 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     app.removeWindow(id);
   }
 
-  function add(row, { force = false, rev = null } = {}) {
+  function add(row, { force = false, rev = null, attempt = 0 } = {}) {
     if (!row || !ID_RE.test(row.id) || typeof row.entry !== 'string' || !row.entry) return;
     if (!force && loaded.get(row.id) === row.entry) return;
     const pending = inflight.get(row.id);
     if (!force && pending && pending.entry === row.entry) return pending.done;
+    clearRetry(row.id);
     const token = bump(row.id);
     const savedState = (force && loaded.has(row.id)) ? snapshotState(row.id) : undefined;
     if (loaded.has(row.id)) drop(row.id);
@@ -177,8 +244,11 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
       let apiTooOld = false;
       let reqApi = 0;
       try {
-        const mod = await doImport(row.entry, rev);
-        if (disposed || gen.get(row.id) !== token) return;
+        const mod = await runQueued(async () => {
+          if (disposed || gen.get(row.id) !== token) return null;
+          return doImport(row.entry, rev);
+        });
+        if (!mod || disposed || gen.get(row.id) !== token) return;
         reqApi = Number(mod.MIN_SHELL_API);
         apiTooOld = Number.isFinite(reqApi) && reqApi > SHELL_API;
         if (apiTooOld) {
@@ -199,10 +269,24 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
         if (disposed || gen.get(row.id) !== token) return;
         loaded.delete(row.id);
         drop(row.id);
-        const hint = apiTooOld
-          ? ` (requires shell API v${reqApi}, this page is v${SHELL_API} — open the board's newer web UI)`
-          : '';
-        app.log?.('!', `pex ui ${row.id}: ${e?.message || e}${hint}`);
+        const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+        const canRetry = attempt < delays.length && isTransientImportError(e, apiTooOld);
+        if (canRetry) {
+          const delay = Math.max(0, Number(delays[attempt]) || 0);
+          app.log?.('!', `pex ui ${row.id}: ${e?.message || e} (retrying in ${delay}ms)`);
+          const timer = setTimeout(() => {
+            retries.delete(row.id);
+            if (disposed || gen.get(row.id) !== token || loaded.get(row.id) === row.entry) return;
+            add(row, { force: false, rev, attempt: attempt + 1 });
+          }, delay);
+          timer.unref?.();
+          retries.set(row.id, { timer, attempt: attempt + 1, row });
+        } else {
+          const hint = apiTooOld
+            ? ` (requires shell API v${reqApi}, this page is v${SHELL_API} — open the board's newer web UI)`
+            : '';
+          app.log?.('!', `pex ui ${row.id}: ${e?.message || e}${hint}`);
+        }
       } finally {
         if (inflight.get(row.id)?.token === token) inflight.delete(row.id);
       }
@@ -213,6 +297,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
 
   function remove(id) {
     if (!id) return;
+    clearRetry(id);
     bump(id);
     const entry = loaded.get(id);
     loaded.delete(id);
@@ -272,6 +357,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
 
   function clearAll() {
     synced = false;
+    clearAllRetries();
     for (const id of [...inflight.keys()]) bump(id);
     inflight.clear();
     for (const id of [...loaded.keys()]) remove(id);
@@ -282,7 +368,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     if (typeof off === 'function') offs.push(off);
   }
 
-  sub('ui.added', (d) => { if (!disposed) add(d); });
+  sub('ui.added', (d) => (!disposed ? add(d) : undefined));
   sub('ui.removed', (d) => { if (!disposed && d && d.id) remove(d.id); });
   sub('_close', () => {
     if (disposed) return;
@@ -294,6 +380,7 @@ export function startUiHost(app, { call, on, importModule, cacheScope = '', auto
     // transient disconnects such as mobile tab backgrounding; only abort
     // in-flight fetches so reconnect reconciles cleanly via sync().
     synced = false;
+    clearAllRetries();
     for (const id of [...inflight.keys()]) bump(id);
     inflight.clear();
   });
