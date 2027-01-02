@@ -458,6 +458,10 @@ static int pexfs_mkdir_cb(const char *path, meter_fs_cb_t cb, void *arg) {
 static int pexfs_remove_cb(const char *path, meter_fs_cb_t cb, void *arg) {
     return pex_fs_remove(path, (pex_fs_cb)cb, arg);
 }
+static int pexfs_rename_cb(const char *from, const char *to, meter_fs_cb_t cb, void *arg) {
+    if (!pex_avail(pex_fs_rename)) { return PEX_ENOTSUP; }
+    return pex_fs_rename(from, to, (pex_fs_cb)cb, arg);
+}
 
 typedef struct {
     meter_fs_list_cb_t cb;
@@ -512,6 +516,7 @@ static PEX_PTR_TABLE meter_log_fs_t s_pex_fs_ops = {
     .close       = pexfs_close_cb,
     .mkdir       = pexfs_mkdir_cb,
     .remove      = pexfs_remove_cb,
+    .rename      = pexfs_rename_cb,
     .list        = pexfs_list_cb,
     .alloc       = pex_alloc_long,
     .free        = pex_free,
@@ -1196,6 +1201,7 @@ static void coord_update_state(uint32_t dev_id, uint8_t streaming, uint16_t sps,
     m->charge_nah = charge_nah;
     m->last_hb_ms = pex_ms();
     meter_log_set_stream_sps(&s_um.logger, dev_id, sps);
+    meter_log_set_stream_energy(&s_um.logger, dev_id, energy_nwh, charge_nah);
 }
 
 static PEX_PTR_TABLE meter_coord_vtable_t s_coord_vtable = {
@@ -1286,6 +1292,9 @@ static void write_meter_schema(pex_jw_t *w, const um_meter_t *m, int mode) {
         if (st) {
             pex_jw_str(w, "log_session_id", st->session_id);
             pex_jw_str(w, "rec_state", rec_state_str(st->rec_state));
+            if (st->pending_restart) {
+                pex_jw_bool(w, "pending_restart", 1);
+            }
             pex_jw_int(w, "log_samples", (int64_t)st->total_samples);
             pex_jw_int(w, "log_bytes", (int64_t)((uint64_t)st->sd_bytes_written +
                                                  (uint64_t)st->pd_bytes_written +
@@ -3345,6 +3354,22 @@ static void qjob_cb(void *arg, int rc) {
     }
 }
 
+static void reset_meter_energy(um_meter_t *m) {
+    if (!m) { return; }
+    if (m->ctrl) {
+        char tmp[64];
+        tmp[0] = '\0';
+        (void)m->ctrl(m->ctrl_ctx, m->dev_id, METER_CMD_ENERGY_RESET, 0u, "{}", tmp, sizeof(tmp));
+    }
+    m->energy_nwh = 0;
+    m->charge_nah = 0;
+    meter_live_batch_reset(&m->batch);
+    s_um.roster_dirty = 1u;
+    if (sub_matches_meter(m) && m->have_sample) {
+        emit_readout(m);
+    }
+}
+
 /* ---- Periodic cooperative tick (20 ms / 50 Hz) --------------------------- */
 static int um_tick(void *arg) {
     (void)arg;
@@ -3358,6 +3383,14 @@ static int um_tick(void *arg) {
                           !qjob_is_swappable(s_um.qjob.state));
     if (!qjob_in_flight) {
         meter_log_poll(&s_um.logger);
+    }
+    /* Detect any deferred stop->start session rotation completing after async SD drain */
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        um_meter_t *m = &s_um.meters[i];
+        if (!m->in_use) { continue; }
+        if (meter_log_take_restart_completed(&s_um.logger, m->dev_id)) {
+            reset_meter_energy(m);
+        }
     }
     if (s_um.logger.io_state == MLOG_IO_IDLE &&
         !meter_log_has_urgent_write(&s_um.logger)) {
@@ -3896,32 +3929,52 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
     pex_jw_init(&w, reply, cap);
     pex_jw_obj(&w, NULL);
 
-    /* SD & RAM sessions */
+    /* SD & RAM sessions: emit active sessions first so they are never truncated */
     int truncated = 0;
     pex_jw_arr(&w, "sessions");
-    for (uint32_t i = 0; i < s_um.logger.n_sessions; i++) {
-        const meter_log_session_t *se = &s_um.logger.sessions[i];
-        if (serial[0] && strcmp(se->serial, serial) != 0) { continue; }
-        /* Reserve headroom for the next session object + meter_recordings + closing envelope */
-        if (w.len + 384u >= cap) {
-            truncated = 1;
-            break;
+    for (int pass = 0; pass < 2 && !truncated; pass++) {
+        for (uint32_t i = 0; i < s_um.logger.n_sessions; i++) {
+            const meter_log_session_t *se = &s_um.logger.sessions[i];
+            if ((pass == 0) ? !se->active : se->active) { continue; }
+            if (serial[0] && strcmp(se->serial, serial) != 0) { continue; }
+            /* Reserve headroom for the next session object + meter_recordings + closing envelope */
+            if (w.len + 448u >= cap) {
+                truncated = 1;
+                break;
+            }
+            int64_t energy_nwh = se->energy_nwh;
+            int has_energy = se->has_energy ? 1 : 0;
+            uint64_t t_start_us = se->t_start_us;
+            uint64_t t_end_us = se->t_end_us;
+            uint32_t samples = se->sample_count;
+            if (se->active) {
+                const meter_log_stream_t *ast = find_active_stream_by_sid(se->session_id);
+                if (ast) {
+                    energy_nwh = ast->energy_nwh;
+                    has_energy = 1;
+                    if (ast->first_ts_us > 0u) { t_start_us = ast->first_ts_us; }
+                    if (ast->last_ts_us > 0u)  { t_end_us = ast->last_ts_us; }
+                    samples = (uint32_t)ast->total_samples;
+                }
+            }
+            pex_jw_obj(&w, NULL);
+            pex_jw_str(&w, "session_id", se->session_id);
+            pex_jw_str(&w, "serial", se->serial);
+            if (se->model[0]) { pex_jw_str(&w, "model", se->model); }
+            pex_jw_str(&w, "source", se->on_sd ? "sd" : "ram");
+            pex_jw_bool(&w, "active", se->active);
+            pex_jw_bool(&w, "has_pd", se->has_pd);
+            pex_jw_int(&w, "mlog_bytes", (int64_t)se->mlog_bytes);
+            pex_jw_int(&w, "mpd_bytes", (int64_t)se->mpd_bytes);
+            pex_jw_int(&w, "rollup_bytes", (int64_t)se->rollup_bytes);
+            pex_jw_int(&w, "tiers_mask", (int64_t)(se->tiers_mask ? se->tiers_mask : MLOG_TIER_BIT_RAW));
+            pex_jw_int(&w, "samples", (int64_t)samples);
+            pex_jw_int(&w, "t_start_us", (int64_t)t_start_us);
+            pex_jw_int(&w, "t_end_us", (int64_t)t_end_us);
+            pex_jw_int(&w, "energy_nwh", energy_nwh);
+            pex_jw_bool(&w, "has_energy", has_energy);
+            pex_jw_end(&w);
         }
-        pex_jw_obj(&w, NULL);
-        pex_jw_str(&w, "session_id", se->session_id);
-        pex_jw_str(&w, "serial", se->serial);
-        if (se->model[0]) { pex_jw_str(&w, "model", se->model); }
-        pex_jw_str(&w, "source", se->on_sd ? "sd" : "ram");
-        pex_jw_bool(&w, "active", se->active);
-        pex_jw_bool(&w, "has_pd", se->has_pd);
-        pex_jw_int(&w, "mlog_bytes", (int64_t)se->mlog_bytes);
-        pex_jw_int(&w, "mpd_bytes", (int64_t)se->mpd_bytes);
-        pex_jw_int(&w, "rollup_bytes", (int64_t)se->rollup_bytes);
-        pex_jw_int(&w, "tiers_mask", (int64_t)(se->tiers_mask ? se->tiers_mask : MLOG_TIER_BIT_RAW));
-        pex_jw_int(&w, "samples", (int64_t)se->sample_count);
-        pex_jw_int(&w, "t_start_us", (int64_t)se->t_start_us);
-        pex_jw_int(&w, "t_end_us", (int64_t)se->t_end_us);
-        pex_jw_end(&w);
     }
     pex_jw_end(&w);
 
@@ -4890,7 +4943,7 @@ static int op_log_config(void *arg, const char *params, char *reply, size_t cap)
     return n < 0 ? PEX_ENOSPC : n;
 }
 
-/* 9b. usb_meter.log_control (start / pause / resume / stop SD recording) */
+/* 9b. usb_meter.log_control (start / pause / resume / stop / restart SD recording) */
 static int op_log_control(void *arg, const char *params, char *reply, size_t cap) {
     (void)arg;
     char serial[32] = "", action_s[16] = "";
@@ -4901,17 +4954,24 @@ static int op_log_control(void *arg, const char *params, char *reply, size_t cap
         pex_json_int(params, "dev_id", &dev_id);
     }
     uint8_t act = 0xFFu;
-    if (strcmp(action_s, "start") == 0)       { act = MLOG_ACT_START; }
-    else if (strcmp(action_s, "pause") == 0)  { act = MLOG_ACT_PAUSE; }
-    else if (strcmp(action_s, "resume") == 0) { act = MLOG_ACT_RESUME; }
-    else if (strcmp(action_s, "stop") == 0)   { act = MLOG_ACT_STOP; }
+    if (strcmp(action_s, "start") == 0)         { act = MLOG_ACT_START; }
+    else if (strcmp(action_s, "pause") == 0)    { act = MLOG_ACT_PAUSE; }
+    else if (strcmp(action_s, "resume") == 0)   { act = MLOG_ACT_RESUME; }
+    else if (strcmp(action_s, "stop") == 0)     { act = MLOG_ACT_STOP; }
+    else if (strcmp(action_s, "restart") == 0)  { act = MLOG_ACT_RESTART; }
     if (act == 0xFFu) {
-        return reply_err(reply, cap, "bad_action", "expected start/pause/resume/stop");
+        return reply_err(reply, cap, "bad_action", "expected start/pause/resume/stop/restart");
     }
 
     um_meter_t *m = (dev_id > 0) ? meter_by_id((uint32_t)dev_id) : meter_by_serial(serial);
     if (!m) {
         return reply_err(reply, cap, "no_meter", "matching meter not found");
+    }
+
+    meter_log_stream_t *st_before = meter_log_stream_find(&s_um.logger, m->dev_id);
+    char prev_sid[32] = "";
+    if (st_before) {
+        cpy_str(prev_sid, sizeof(prev_sid), st_before->session_id);
     }
 
     int rc = meter_log_rec_control(&s_um.logger, m->dev_id, act);
@@ -4927,6 +4987,16 @@ static int op_log_control(void *arg, const char *params, char *reply, size_t cap
     s_um.roster_dirty = 1u;
 
     meter_log_stream_t *st = meter_log_stream_find(&s_um.logger, m->dev_id);
+    int new_session = meter_log_take_restart_completed(&s_um.logger, m->dev_id);
+    if (!new_session && st && st->rec_state == MLOG_REC_RECORDING &&
+        prev_sid[0] && strcmp(prev_sid, st->session_id) != 0) {
+        new_session = 1;
+    }
+    int pending_restart = (st && st->pending_restart) ? 1 : 0;
+    if (new_session || pending_restart) {
+        reset_meter_energy(m);
+    }
+
     pex_jw_t w;
     pex_jw_init(&w, reply, cap);
     pex_jw_obj(&w, NULL);
@@ -4935,6 +5005,10 @@ static int op_log_control(void *arg, const char *params, char *reply, size_t cap
     pex_jw_str(&w, "serial", m->desc.serial);
     pex_jw_str(&w, "rec_state", st ? rec_state_str(st->rec_state) : "stopped");
     pex_jw_str(&w, "session_id", st ? st->session_id : "");
+    pex_jw_bool(&w, "new_session", new_session);
+    pex_jw_bool(&w, "pending_restart", pending_restart);
+    pex_jw_int(&w, "energy_nwh", m->energy_nwh);
+    pex_jw_int(&w, "charge_nah", m->charge_nah);
     pex_jw_int(&w, "samples", st ? (int64_t)st->total_samples : 0);
     pex_jw_int(&w, "bytes_written", st ? (int64_t)((uint64_t)st->sd_bytes_written +
                                                    (uint64_t)st->pd_bytes_written +
@@ -4961,6 +5035,49 @@ static int op_dfu_status(void *arg, const char *params, char *reply, size_t cap)
         }
     }
     return dfu_status_fallback(params, reply, cap);
+}
+
+/* 10b. usb_meter.log_rename */
+static int op_log_rename(void *arg, const char *params, char *reply, size_t cap) {
+    (void)arg;
+    char serial[32] = "", session_id[32] = "", new_name[32] = "";
+    if (params) {
+        pex_json_str(params, "serial", serial, sizeof(serial));
+        pex_json_str(params, "session_id", session_id, sizeof(session_id));
+        if (!pex_json_str(params, "new_name", new_name, sizeof(new_name)) || !new_name[0]) {
+            pex_json_str(params, "new_session_id", new_name, sizeof(new_name));
+        }
+    }
+    if (!serial[0] || !session_id[0] || !new_name[0]) {
+        return reply_err(reply, cap, "bad_request", "serial, session_id and new_name required");
+    }
+    char sanitized[32] = "";
+    int rc = meter_log_rename_session(&s_um.logger, serial, session_id, new_name,
+                                      sanitized, sizeof(sanitized));
+    if (rc == -10) {
+        return reply_err(reply, cap, "busy", "session is active or rename in progress");
+    }
+    if (rc == -17) {
+        return reply_err(reply, cap, "exists", "a session with that name already exists");
+    }
+    if (rc < 0) {
+        return reply_err(reply, cap, "rename_failed", "invalid name or rename unsupported");
+    }
+    if (s_um.qjob.state == QJOB_IDLE || qjob_is_swappable(s_um.qjob.state)) {
+        meter_log_poll(&s_um.logger);
+    }
+    s_um.roster_dirty = 1u;
+
+    pex_jw_t w;
+    pex_jw_init(&w, reply, cap);
+    pex_jw_obj(&w, NULL);
+    pex_jw_bool(&w, "ok", 1);
+    pex_jw_str(&w, "serial", serial);
+    pex_jw_str(&w, "old_session_id", session_id);
+    pex_jw_str(&w, "session_id", sanitized);
+    pex_jw_end(&w);
+    int n = pex_jw_finish(&w);
+    return n < 0 ? PEX_ENOSPC : n;
 }
 
 /* 10. usb_meter.log_delete */
@@ -5528,6 +5645,7 @@ int pex_main(const pex_host_t *host, uint32_t reason, void *arg) {
         pex_bus_op("usb_meter.pd_query",     op_pd_query,     NULL);
         pex_bus_op("usb_meter.log_config",   op_log_config,   NULL);
         pex_bus_op("usb_meter.log_control",  op_log_control,  NULL);
+        pex_bus_op("usb_meter.log_rename",   op_log_rename,   NULL);
         pex_bus_op("usb_meter.log_delete",   op_log_delete,   NULL);
         pex_bus_op("usb_meter.dfu_status",   op_dfu_status,   NULL);
         if (pex_avail(pex_bus_declare_events)) {

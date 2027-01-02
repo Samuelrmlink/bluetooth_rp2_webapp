@@ -65,6 +65,144 @@ static void u64_to_dec(uint64_t v, char *out, size_t cap) {
     out[i] = '\0';
 }
 
+static void i64_to_dec(int64_t v, char *out, size_t cap) {
+    if (!out || cap == 0u) { return; }
+    if (v < 0) {
+        if (cap < 2u) { out[0] = '\0'; return; }
+        out[0] = '-';
+        uint64_t mag = (uint64_t)(-(v + 1)) + 1ull;
+        u64_to_dec(mag, out + 1, cap - 1u);
+        return;
+    }
+    u64_to_dec((uint64_t)v, out, cap);
+}
+
+static void build_meta_path(const meter_logger_t *lg, const char *serial,
+                            const char *session_id, char *out, size_t cap) {
+    char safe_ser[32];
+    meter_log_sanitize_id(serial, safe_ser, sizeof(safe_ser));
+    str_copy(out, cap, lg->cfg.root_dir);
+    str_append(out, cap, "/");
+    str_append(out, cap, safe_ser);
+    str_append(out, cap, "/");
+    str_append(out, cap, session_id);
+    str_append(out, cap, ".meta");
+}
+
+static uint16_t format_meta_json(const meter_log_stream_t *st, char *out, size_t cap) {
+    char num[28];
+    out[0] = '\0';
+    str_copy(out, cap, "{\"v\":1,\"energy_nwh\":");
+    i64_to_dec(st->energy_nwh, num, sizeof(num));
+    str_append(out, cap, num);
+    str_append(out, cap, ",\"charge_nah\":");
+    i64_to_dec(st->charge_nah, num, sizeof(num));
+    str_append(out, cap, num);
+    str_append(out, cap, ",\"t_start_us\":");
+    u64_to_dec(st->first_ts_us, num, sizeof(num));
+    str_append(out, cap, num);
+    str_append(out, cap, ",\"t_end_us\":");
+    u64_to_dec(st->last_ts_us, num, sizeof(num));
+    str_append(out, cap, num);
+    str_append(out, cap, ",\"samples\":");
+    u64_to_dec(st->total_samples, num, sizeof(num));
+    str_append(out, cap, num);
+    str_append(out, cap, ",\"pd\":");
+    u64_to_dec((uint64_t)st->total_pd, num, sizeof(num));
+    str_append(out, cap, num);
+    if (st->desc.model[0]) {
+        str_append(out, cap, ",\"model\":\"");
+        for (const char *p = st->desc.model; *p; p++) {
+            char c = *p;
+            if (c == '"' || c == '\\' || (unsigned char)c < 0x20u) { continue; }
+            char ch[2] = { c, '\0' };
+            str_append(out, cap, ch);
+        }
+        str_append(out, cap, "\"");
+    }
+    str_append(out, cap, "}");
+    return (uint16_t)strlen(out);
+}
+
+static const char *find_substr(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) { return NULL; }
+    size_t nlen = strlen(needle);
+    for (; *hay; hay++) {
+        if (*hay == needle[0] && strncmp(hay, needle, nlen) == 0) {
+            return hay;
+        }
+    }
+    return NULL;
+}
+
+static int meta_parse_i64(const char *json, const char *key, int64_t *out) {
+    if (!json || !key || !out) { return 0; }
+    char pat[36];
+    pat[0] = '"';
+    pat[1] = '\0';
+    str_append(pat, sizeof(pat), key);
+    str_append(pat, sizeof(pat), "\":");
+    const char *p = find_substr(json, pat);
+    if (!p) { return 0; }
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') { p++; }
+    int neg = 0;
+    if (*p == '-') { neg = 1; p++; }
+    if (*p < '0' || *p > '9') { return 0; }
+    uint64_t acc = 0u;
+    while (*p >= '0' && *p <= '9') {
+        acc = acc * 10u + (uint64_t)(*p - '0');
+        p++;
+    }
+    *out = neg ? -(int64_t)acc : (int64_t)acc;
+    return 1;
+}
+
+static int meta_parse_str(const char *json, const char *key, char *out, size_t cap) {
+    if (!json || !key || !out || cap == 0u) { return 0; }
+    char pat[36];
+    pat[0] = '"';
+    pat[1] = '\0';
+    str_append(pat, sizeof(pat), key);
+    str_append(pat, sizeof(pat), "\":\"");
+    const char *p = find_substr(json, pat);
+    if (!p) { return 0; }
+    p += strlen(pat);
+    size_t w = 0u;
+    while (*p && *p != '"' && w + 1u < cap) {
+        out[w++] = *p++;
+    }
+    out[w] = '\0';
+    return w > 0u;
+}
+
+static void apply_meta_json(meter_log_session_t *se, const char *json) {
+    if (!se || !json || !json[0]) { return; }
+    int64_t iv = 0;
+    if (meta_parse_i64(json, "energy_nwh", &iv)) {
+        se->energy_nwh = iv;
+        se->has_energy = 1u;
+    }
+    if (meta_parse_i64(json, "charge_nah", &iv)) {
+        se->charge_nah = iv;
+    }
+    if (meta_parse_i64(json, "t_start_us", &iv) && iv > 0) {
+        se->t_start_us = (uint64_t)iv;
+    }
+    if (meta_parse_i64(json, "t_end_us", &iv) && iv > 0) {
+        se->t_end_us = (uint64_t)iv;
+    }
+    if (meta_parse_i64(json, "samples", &iv) && iv >= 0) {
+        se->sample_count = (uint32_t)iv;
+    }
+    if (meta_parse_i64(json, "pd", &iv) && iv >= 0) {
+        se->pd_count = (uint32_t)iv;
+    }
+    if (!se->model[0]) {
+        (void)meta_parse_str(json, "model", se->model, sizeof(se->model));
+    }
+}
+
 static int ends_with(const char *s, const char *sfx) {
     size_t sl = strlen(s), xl = strlen(sfx);
     return sl >= xl && strcmp(s + sl - xl, sfx) == 0;
@@ -383,8 +521,8 @@ static void lg_refresh_media(meter_logger_t *lg) {
 }
 
 /* ---- Session directory registry helpers ---------------------------------- */
-static meter_log_session_t *session_upsert(meter_logger_t *lg, const char *serial,
-                                           const char *session_id) {
+static meter_log_session_t *session_upsert_ex(meter_logger_t *lg, const char *serial,
+                                              const char *session_id, int allow_evict_inactive) {
     for (uint32_t i = 0; i < lg->n_sessions; i++) {
         if (strcmp(lg->sessions[i].serial, serial) == 0 &&
             strcmp(lg->sessions[i].session_id, session_id) == 0) {
@@ -392,13 +530,36 @@ static meter_log_session_t *session_upsert(meter_logger_t *lg, const char *seria
         }
     }
     if (lg->n_sessions >= METER_LOG_MAX_SESSIONS) {
-        return NULL;
+        if (!allow_evict_inactive) {
+            return NULL;
+        }
+        /* Evict one inactive cached entry (without deleting any SD files) so
+         * newly started active recordings always appear in the session table. */
+        int victim = -1;
+        for (uint32_t i = 0; i < lg->n_sessions; i++) {
+            if (!lg->sessions[i].active) {
+                victim = (int)i;
+            }
+        }
+        if (victim < 0) {
+            return NULL;
+        }
+        meter_log_session_t *s = &lg->sessions[victim];
+        memset(s, 0, sizeof(*s));
+        str_copy(s->serial, sizeof(s->serial), serial);
+        str_copy(s->session_id, sizeof(s->session_id), session_id);
+        return s;
     }
     meter_log_session_t *s = &lg->sessions[lg->n_sessions++];
     memset(s, 0, sizeof(*s));
     str_copy(s->serial, sizeof(s->serial), serial);
     str_copy(s->session_id, sizeof(s->session_id), session_id);
     return s;
+}
+
+static meter_log_session_t *session_upsert(meter_logger_t *lg, const char *serial,
+                                           const char *session_id) {
+    return session_upsert_ex(lg, serial, session_id, 0);
 }
 
 static void build_session_paths(const meter_logger_t *lg, const char *serial,
@@ -867,25 +1028,42 @@ void meter_log_set_cfg(meter_logger_t *lg, const meter_log_cfg_t *cfg) {
 }
 
 /* ---- Stream open / close / lookup ---------------------------------------- */
-static void make_session_id(meter_logger_t *lg, char out[32]) {
-    lg->session_seq++;
+static int session_id_in_use(const meter_logger_t *lg, const char *prev_sid, const char *cand) {
+    if (prev_sid && prev_sid[0] && strcmp(prev_sid, cand) == 0) { return 1; }
+    for (uint32_t i = 0; i < lg->n_sessions; i++) {
+        if (strcmp(lg->sessions[i].session_id, cand) == 0) { return 1; }
+    }
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        if (lg->streams[i].in_use && strcmp(lg->streams[i].session_id, cand) == 0) { return 1; }
+    }
+    return 0;
+}
+
+static void make_session_id(meter_logger_t *lg, const char *prev_sid, char out[32]) {
     int64_t ux = lg_unix_s(lg);
+    uint32_t now_ms = lg_now_ms(lg);
     char num[24];
-    out[0] = '\0';
-    if (ux > 1700000000LL) {
-        str_copy(out, 32, "s");
-        u64_to_dec((uint64_t)ux, num, sizeof(num));
-        str_append(out, 32, num);
-        str_append(out, 32, "_");
-        u64_to_dec(lg->session_seq, num, sizeof(num));
-        str_append(out, 32, num);
-    } else {
-        str_copy(out, 32, "b");
-        u64_to_dec(lg_now_ms(lg), num, sizeof(num));
-        str_append(out, 32, num);
-        str_append(out, 32, "_");
-        u64_to_dec(lg->session_seq, num, sizeof(num));
-        str_append(out, 32, num);
+    for (uint32_t attempt = 0; attempt < 64u; attempt++) {
+        lg->session_seq++;
+        out[0] = '\0';
+        if (ux > 1700000000LL) {
+            str_copy(out, 32, "s");
+            u64_to_dec((uint64_t)ux, num, sizeof(num));
+            str_append(out, 32, num);
+            str_append(out, 32, "_");
+            u64_to_dec(lg->session_seq, num, sizeof(num));
+            str_append(out, 32, num);
+        } else {
+            str_copy(out, 32, "b");
+            u64_to_dec(now_ms, num, sizeof(num));
+            str_append(out, 32, num);
+            str_append(out, 32, "_");
+            u64_to_dec(lg->session_seq, num, sizeof(num));
+            str_append(out, 32, num);
+        }
+        if (!session_id_in_use(lg, prev_sid, out)) {
+            return;
+        }
     }
 }
 
@@ -1130,13 +1308,35 @@ void meter_log_set_stream_sps(meter_logger_t *lg, uint32_t dev_id, uint16_t sps)
     meter_log_stream_t *st = meter_log_stream_find(lg, dev_id);
     if (!st) { return; }
     st->cur_sps = sps;
-    /* Lazily activate t100ms when PSRAM is available and rate exceeds 10 SPS */
-    if (sps > 10u && st->mrol && st->mrol_in_psram &&
+    /* Lazily activate t100ms when PSRAM is available and rate exceeds 10 SPS
+     * (only while recording/paused so stopped sessions are never mutated) */
+    if (st->rec_state != MLOG_REC_STOPPED &&
+        sps > 10u && st->mrol && st->mrol_in_psram &&
         st->mrol->tiers[0].buf != NULL && !st->mrol->tiers[0].active) {
         st->mrol->tiers[0].active = 1u;
         st->mrol->tiers[0].last_flush_ms = lg_now_ms(lg);
         st->tiers_mask |= MLOG_TIER_BIT_100MS;
         sync_session_tiers_mask(lg, st);
+    }
+}
+
+void meter_log_set_stream_energy(meter_logger_t *lg, uint32_t dev_id,
+                                 int64_t energy_nwh, int64_t charge_nah) {
+    if (!lg || dev_id == 0u) { return; }
+    meter_log_stream_t *st = meter_log_stream_find(lg, dev_id);
+    if (!st || st->rec_state != MLOG_REC_RECORDING) { return; }
+    st->energy_nwh = energy_nwh;
+    st->charge_nah = charge_nah;
+    char safe_ser[32];
+    meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
+    for (uint32_t i = 0; i < lg->n_sessions; i++) {
+        if (strcmp(lg->sessions[i].serial, safe_ser) == 0 &&
+            strcmp(lg->sessions[i].session_id, st->session_id) == 0) {
+            lg->sessions[i].energy_nwh = energy_nwh;
+            lg->sessions[i].charge_nah = charge_nah;
+            lg->sessions[i].has_energy = 1u;
+            break;
+        }
     }
 }
 
@@ -1167,7 +1367,7 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
         slot->desc.n_channels = METER_MAX_CHANNELS;
     }
     slot->tiers_mask = MLOG_TIER_BIT_RAW;
-    make_session_id(lg, slot->session_id);
+    make_session_id(lg, NULL, slot->session_id);
     build_session_paths(lg, slot->desc.serial, slot->session_id,
                         slot->dir_path, sizeof(slot->dir_path),
                         slot->mlog_path, sizeof(slot->mlog_path),
@@ -1190,7 +1390,7 @@ meter_log_stream_t *meter_log_stream_open(meter_logger_t *lg, uint32_t dev_id,
     if (slot->rec_state == MLOG_REC_RECORDING) {
         char safe_ser[32];
         meter_log_sanitize_id(slot->desc.serial, safe_ser, sizeof(safe_ser));
-        meter_log_session_t *se = session_upsert(lg, safe_ser, slot->session_id);
+        meter_log_session_t *se = session_upsert_ex(lg, safe_ser, slot->session_id, 1);
         if (se) {
             str_copy(se->model, sizeof(se->model), slot->desc.model);
             str_copy(se->path, sizeof(se->path), slot->mlog_path);
@@ -1220,10 +1420,17 @@ void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id) {
             lg->sessions[i].pd_count = st->total_pd;
             lg->sessions[i].t_start_us = st->first_ts_us;
             lg->sessions[i].t_end_us = st->last_ts_us;
+            lg->sessions[i].energy_nwh = st->energy_nwh;
+            lg->sessions[i].charge_nah = st->charge_nah;
+            lg->sessions[i].has_energy = 1u;
             lg->sessions[i].rollup_bytes = meter_log_stream_rollup_bytes(st);
             lg->sessions[i].tiers_mask |= st->tiers_mask;
             break;
         }
+    }
+    if (st->rec_state != MLOG_REC_STOPPED &&
+        (st->sd_bytes_written > 0u || st->sd_fill > 0u || st->sd_tx_len > 0u || st->total_samples > 0u)) {
+        st->meta_dirty = 1u;
     }
 
     /* If we have buffered SD bytes pending, mark closing so poll() flushes & frees */
@@ -1231,7 +1438,7 @@ void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id) {
     if (sd_hw_ready(lg) &&
         ((st->sd_buf && st->sd_fill > 0u) || st->sd_tx_len > 0u ||
          (st->pd_buf && st->pd_fill > 0u) || st->pd_tx_len > 0u ||
-         stream_mrol_has_pending_bytes(st) ||
+         stream_mrol_has_pending_bytes(st) || st->meta_dirty ||
          (lg->io_slot == slot_idx && lg->mrol_tx_len > 0u))) {
         st->sd_closing = 1u;
         st->sd_dirty = st->sd_fill > 0u ? 1u : st->sd_dirty;
@@ -1240,7 +1447,7 @@ void meter_log_stream_close(meter_logger_t *lg, uint32_t dev_id) {
         /* If synchronous FS drained everything immediately, release now */
         if (st->sd_fill == 0u && st->sd_tx_len == 0u &&
             st->pd_fill == 0u && st->pd_tx_len == 0u &&
-            !stream_mrol_has_pending_bytes(st) &&
+            !stream_mrol_has_pending_bytes(st) && !st->meta_dirty &&
             lg->io_slot != slot_idx) {
             release_stream(lg, st);
         }
@@ -1383,7 +1590,9 @@ int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_
         alloc_pd_pair(lg, st);
     }
 
-    st->total_pd++;
+    if (st->rec_state == MLOG_REC_RECORDING) {
+        st->total_pd++;
+    }
     if (st->pd_ring && st->pd_cap > 0u) {
         st->pd_ring[st->pd_head] = *ev;
         st->pd_head = (st->pd_head + 1u) % st->pd_cap;
@@ -1412,15 +1621,151 @@ int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_
     return 0;
 }
 
+static int stream_has_pending_io(const meter_logger_t *lg, const meter_log_stream_t *st) {
+    if (!lg || !st || !st->in_use) { return 0; }
+    int slot_idx = (int)(st - lg->streams);
+    if (st->sd_fill > 0u || st->sd_tx_len > 0u) { return 1; }
+    if (st->pd_fill > 0u || st->pd_tx_len > 0u) { return 1; }
+    if (stream_mrol_has_pending_bytes(st)) { return 1; }
+    if (st->meta_dirty && sd_hw_ready(lg)) { return 1; }
+    if (lg->io_slot == slot_idx &&
+        (lg->io_state != MLOG_IO_IDLE || lg->mrol_tx_len > 0u)) {
+        return 1;
+    }
+    return 0;
+}
+
+int meter_log_stream_is_flushing(const meter_logger_t *lg, uint32_t dev_id) {
+    if (!lg || dev_id == 0u) { return 0; }
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        if (lg->streams[i].in_use && lg->streams[i].dev_id == dev_id) {
+            return stream_has_pending_io(lg, &lg->streams[i]);
+        }
+    }
+    return 0;
+}
+
+int meter_log_take_restart_completed(meter_logger_t *lg, uint32_t dev_id) {
+    if (!lg || dev_id == 0u) { return 0; }
+    meter_log_stream_t *st = meter_log_stream_find(lg, dev_id);
+    if (!st || !st->restart_completed) { return 0; }
+    st->restart_completed = 0u;
+    return 1;
+}
+
+static void stop_current_session(meter_logger_t *lg, meter_log_stream_t *st) {
+    char safe_ser[32];
+    meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
+    if (st->rec_state != MLOG_REC_STOPPED) {
+        st->rec_state = MLOG_REC_STOPPED;
+        mrol_finalize_stream(lg, st);
+        if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
+        if (st->pd_fill > 0u && st->pd_tx_len == 0u) { stage_pd_flush(st); }
+        for (uint32_t i = 0; i < lg->n_sessions; i++) {
+            if (strcmp(lg->sessions[i].serial, safe_ser) == 0 &&
+                strcmp(lg->sessions[i].session_id, st->session_id) == 0) {
+                lg->sessions[i].active = 0u;
+                lg->sessions[i].sample_count = (uint32_t)st->total_samples;
+                lg->sessions[i].pd_count = st->total_pd;
+                lg->sessions[i].t_start_us = st->first_ts_us;
+                lg->sessions[i].t_end_us = st->last_ts_us;
+                lg->sessions[i].energy_nwh = st->energy_nwh;
+                lg->sessions[i].charge_nah = st->charge_nah;
+                lg->sessions[i].has_energy = 1u;
+                lg->sessions[i].rollup_bytes = meter_log_stream_rollup_bytes(st);
+                lg->sessions[i].tiers_mask |= st->tiers_mask;
+                break;
+            }
+        }
+        if (st->sd_bytes_written > 0u || st->sd_fill > 0u || st->sd_tx_len > 0u || st->total_samples > 0u) {
+            st->meta_dirty = 1u;
+        }
+    }
+}
+
+static void start_fresh_session(meter_logger_t *lg, meter_log_stream_t *st) {
+    char safe_ser[32];
+    char prev_sid[32];
+    meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
+    str_copy(prev_sid, sizeof(prev_sid), st->session_id);
+
+    lg_refresh_media(lg);
+    make_session_id(lg, prev_sid, st->session_id);
+    build_session_paths(lg, st->desc.serial, st->session_id,
+                        st->dir_path, sizeof(st->dir_path),
+                        st->mlog_path, sizeof(st->mlog_path),
+                        st->mpd_path, sizeof(st->mpd_path));
+    st->total_samples = 0u;
+    st->first_ts_us = 0u;
+    st->last_ts_us = 0u;
+    st->total_pd = 0u;
+    st->energy_nwh = 0;
+    st->charge_nah = 0;
+    st->meta_dirty = 0u;
+    st->ram_head = 0u;
+    st->ram_count = 0u;
+    st->pd_head = 0u;
+    st->pd_count = 0u;
+    st->sd_rd = 0u;
+    st->sd_fill = 0u;
+    st->sd_tx_len = 0u;
+    st->sd_tx_off = 0u;
+    st->sd_bytes_written = 0u;
+    st->sd_hdr_queued = 0u;
+    st->sd_dirs_ready = 0u;
+    st->sd_dirty = 0u;
+    st->pd_rd = 0u;
+    st->pd_fill = 0u;
+    st->pd_tx_len = 0u;
+    st->pd_tx_off = 0u;
+    st->pd_bytes_written = 0u;
+    st->pd_hdr_queued = 0u;
+    st->pd_dirty = 0u;
+    st->pending_restart = 0u;
+    st->restart_completed = 1u;
+    st->last_flush_ms = lg_now_ms(lg);
+    st->pd_last_flush_ms = st->last_flush_ms;
+
+    if (sd_hw_ready(lg)) {
+        if (!st->sd_buf) { alloc_sd_pair(lg, st); }
+        if (!st->mrol) { alloc_mrol_state(lg, st); }
+        else { reset_mrol_state(lg, st); }
+        if ((st->desc.caps & METER_CAP_PD) && !st->pd_buf) {
+            alloc_pd_pair(lg, st);
+        }
+    } else {
+        st->tiers_mask = MLOG_TIER_BIT_RAW;
+    }
+    st->rec_state = MLOG_REC_RECORDING;
+    meter_log_session_t *se = session_upsert_ex(lg, safe_ser, st->session_id, 1);
+    if (se) {
+        str_copy(se->model, sizeof(se->model), st->desc.model);
+        str_copy(se->path, sizeof(se->path), st->mlog_path);
+        se->active = 1u;
+        se->on_sd = (st->sd_buf != NULL) ? 1u : 0u;
+        se->n_channels = st->desc.n_channels;
+        se->mlog_bytes = 0u;
+        se->mpd_bytes = 0u;
+        se->rollup_bytes = 0u;
+        se->sample_count = 0u;
+        se->pd_count = 0u;
+        se->t_start_us = 0u;
+        se->t_end_us = 0u;
+        se->energy_nwh = 0;
+        se->charge_nah = 0;
+        se->has_energy = 1u;
+        se->has_meta = 0u;
+        se->tiers_mask = st->tiers_mask;
+    }
+}
+
 int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
     if (!lg || dev_id == 0u) { return -1; }
     meter_log_stream_t *st = meter_log_stream_find(lg, dev_id);
     if (!st) { return -2; }
 
-    char safe_ser[32];
-    meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
-
     if (action == MLOG_ACT_PAUSE) {
+        st->pending_restart = 0u;
         if (st->rec_state == MLOG_REC_RECORDING) {
             st->rec_state = MLOG_REC_PAUSED;
             if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
@@ -1438,6 +1783,7 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
 
     if (action == MLOG_ACT_RESUME) {
         if (st->rec_state == MLOG_REC_PAUSED) {
+            st->pending_restart = 0u;
             st->rec_state = MLOG_REC_RECORDING;
             return 0;
         }
@@ -1447,94 +1793,37 @@ int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action) {
     }
 
     if (action == MLOG_ACT_STOP) {
-        if (st->rec_state != MLOG_REC_STOPPED) {
-            st->rec_state = MLOG_REC_STOPPED;
-            mrol_finalize_stream(lg, st);
-            if (st->sd_fill > 0u && st->sd_tx_len == 0u) { stage_sd_flush(st); }
-            if (st->pd_fill > 0u && st->pd_tx_len == 0u) { stage_pd_flush(st); }
-            for (uint32_t i = 0; i < lg->n_sessions; i++) {
-                if (strcmp(lg->sessions[i].serial, safe_ser) == 0 &&
-                    strcmp(lg->sessions[i].session_id, st->session_id) == 0) {
-                    lg->sessions[i].active = 0u;
-                    lg->sessions[i].sample_count = (uint32_t)st->total_samples;
-                    lg->sessions[i].pd_count = st->total_pd;
-                    lg->sessions[i].t_start_us = st->first_ts_us;
-                    lg->sessions[i].t_end_us = st->last_ts_us;
-                    lg->sessions[i].rollup_bytes = meter_log_stream_rollup_bytes(st);
-                    lg->sessions[i].tiers_mask |= st->tiers_mask;
-                    break;
-                }
-            }
+        st->pending_restart = 0u;
+        st->restart_completed = 0u;
+        stop_current_session(lg, st);
+        return 0;
+    }
+
+    if (action == MLOG_ACT_RESTART) {
+        stop_current_session(lg, st);
+        if (stream_has_pending_io(lg, st)) {
+            st->pending_restart = 1u;
+            return 0;
         }
+        start_fresh_session(lg, st);
         return 0;
     }
 
     if (action == MLOG_ACT_START) {
         if (st->rec_state == MLOG_REC_RECORDING) { return 0; }
         if (st->rec_state == MLOG_REC_PAUSED) {
+            st->pending_restart = 0u;
             st->rec_state = MLOG_REC_RECORDING;
             return 0;
         }
-        /* Starting fresh session from STOPPED: wait if previous session flush is still in flight */
-        int slot_idx = (int)(st - lg->streams);
-        if (st->sd_tx_len > 0u || st->pd_tx_len > 0u ||
-            stream_mrol_has_pending_bytes(st) || lg->io_slot == slot_idx) {
-            return -10; /* busy flushing previous session */
+        /* Starting fresh session from STOPPED: if previous session flush is still
+         * draining asynchronously, arm pending_restart so it rotates cleanly as soon
+         * as the stopped file closes — never dropping tail bytes or failing busy. */
+        if (stream_has_pending_io(lg, st)) {
+            st->pending_restart = 1u;
+            return 0;
         }
-        lg_refresh_media(lg);
-        make_session_id(lg, st->session_id);
-        build_session_paths(lg, st->desc.serial, st->session_id,
-                            st->dir_path, sizeof(st->dir_path),
-                            st->mlog_path, sizeof(st->mlog_path),
-                            st->mpd_path, sizeof(st->mpd_path));
-        st->total_samples = 0u;
-        st->first_ts_us = 0u;
-        st->last_ts_us = 0u;
-        st->total_pd = 0u;
-        st->sd_rd = 0u;
-        st->sd_fill = 0u;
-        st->sd_tx_len = 0u;
-        st->sd_tx_off = 0u;
-        st->sd_bytes_written = 0u;
-        st->sd_hdr_queued = 0u;
-        st->sd_dirty = 0u;
-        st->pd_rd = 0u;
-        st->pd_fill = 0u;
-        st->pd_tx_len = 0u;
-        st->pd_tx_off = 0u;
-        st->pd_bytes_written = 0u;
-        st->pd_hdr_queued = 0u;
-        st->pd_dirty = 0u;
-        st->last_flush_ms = lg_now_ms(lg);
-        st->pd_last_flush_ms = st->last_flush_ms;
-
-        if (sd_hw_ready(lg)) {
-            if (!st->sd_buf) { alloc_sd_pair(lg, st); }
-            if (!st->mrol) { alloc_mrol_state(lg, st); }
-            else { reset_mrol_state(lg, st); }
-            if ((st->desc.caps & METER_CAP_PD) && !st->pd_buf) {
-                alloc_pd_pair(lg, st);
-            }
-        } else {
-            st->tiers_mask = MLOG_TIER_BIT_RAW;
-        }
-        st->rec_state = MLOG_REC_RECORDING;
-        meter_log_session_t *se = session_upsert(lg, safe_ser, st->session_id);
-        if (se) {
-            str_copy(se->model, sizeof(se->model), st->desc.model);
-            str_copy(se->path, sizeof(se->path), st->mlog_path);
-            se->active = 1u;
-            se->on_sd = (st->sd_buf != NULL) ? 1u : 0u;
-            se->n_channels = st->desc.n_channels;
-            se->mlog_bytes = 0u;
-            se->mpd_bytes = 0u;
-            se->rollup_bytes = 0u;
-            se->sample_count = 0u;
-            se->pd_count = 0u;
-            se->t_start_us = 0u;
-            se->t_end_us = 0u;
-            se->tiers_mask = st->tiers_mask;
-        }
+        start_fresh_session(lg, st);
         return 0;
     }
 
@@ -1608,8 +1897,9 @@ static void list_root_cb(void *arg, const meter_fs_entry_t *e) {
     }
 }
 
-static const char *const k_del_exts[6] = {
-    ".mlog", ".mpd", ".m100ms", ".m1s", ".m10s", ".m1m"
+#define MLOG_NUM_EXTS 7u
+static const char *const k_del_exts[MLOG_NUM_EXTS] = {
+    ".mlog", ".mpd", ".m100ms", ".m1s", ".m10s", ".m1m", ".meta"
 };
 
 static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
@@ -1619,6 +1909,8 @@ static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
         lg->scan_dir_idx++;
         if (lg->scan_dir_idx >= lg->scan_n_dirs) {
             lg->scan_active = 0u;
+            lg->meta_scan_active = 1u;
+            lg->meta_scan_idx = 0u;
             meter_log_enforce_quota(lg);
         }
         return;
@@ -1650,6 +1942,17 @@ static void list_ser_cb(void *arg, const meter_fs_entry_t *e) {
         if (se) {
             se->mpd_bytes = e->size;
             se->has_pd = 1u;
+        }
+        lg->total_sd_bytes += e->size;
+    } else if (ends_with(e->name, ".meta")) {
+        char sid[32];
+        size_t nl = elen - 5u;
+        if (nl >= sizeof(sid)) { nl = sizeof(sid) - 1u; }
+        memcpy(sid, e->name, nl);
+        sid[nl] = '\0';
+        meter_log_session_t *se = session_upsert(lg, ser, sid);
+        if (se) {
+            se->has_meta = 1u;
         }
         lg->total_sd_bytes += e->size;
     } else {
@@ -1715,15 +2018,23 @@ static void io_finish_slot(meter_logger_t *lg, meter_log_stream_t *st, int faile
         }
         lg->mrol_tx_len = 0u;
         lg->mrol_tx_off = 0u;
+        if (st && (lg->io_state == MLOG_IO_OPEN_META || lg->io_state == MLOG_IO_WRITE_META)) {
+            st->meta_dirty = 0u;
+            lg->meta_len = 0u;
+            lg->meta_off = 0u;
+        }
     }
     if (st && st->sd_closing && st->sd_fill == 0u && st->sd_tx_len == 0u &&
         st->pd_fill == 0u && st->pd_tx_len == 0u &&
-        !stream_mrol_has_pending_bytes(st) && lg->mrol_tx_len == 0u) {
+        !stream_mrol_has_pending_bytes(st) && !st->meta_dirty && lg->mrol_tx_len == 0u) {
         release_stream(lg, st);
         st = NULL;
     }
     lg->io_state = MLOG_IO_IDLE;
     lg->io_slot = -1;
+    if (st && !st->sd_closing && st->pending_restart && !stream_has_pending_io(lg, st)) {
+        start_fresh_session(lg, st);
+    }
     /* Chain immediately on sustained high-rate SD backlogs instead of idling until next 20 ms tick */
     if (!failed && !lg->io_in_kick && st && st->sd_fill >= st->sd_tx_cap) {
         io_kick(lg);
@@ -1772,6 +2083,15 @@ static void io_cb(void *arg, int rc) {
             io_dispatch(lg, lg->fs.open(mrol_path, mode, io_cb, lg));
             return;
         }
+        if (st->meta_dirty) {
+            char meta_path[128];
+            build_meta_path(lg, st->desc.serial, st->session_id, meta_path, sizeof(meta_path));
+            lg->meta_len = format_meta_json(st, lg->meta_buf, sizeof(lg->meta_buf));
+            lg->meta_off = 0u;
+            lg->io_state = MLOG_IO_OPEN_META;
+            io_dispatch(lg, lg->fs.open(meta_path, METER_LOG_FS_WRITE, io_cb, lg));
+            return;
+        }
         io_finish_slot(lg, st, 0);
         return;
 
@@ -1805,7 +2125,8 @@ static void io_cb(void *arg, int rc) {
         {
             char safe_ser[32];
             meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
-            meter_log_session_t *se = session_upsert(lg, safe_ser, st->session_id);
+            meter_log_session_t *se = session_upsert_ex(lg, safe_ser, st->session_id,
+                                                        st->rec_state == MLOG_REC_RECORDING);
             if (se) {
                 se->mlog_bytes = st->sd_bytes_written;
                 se->sample_count = (uint32_t)st->total_samples;
@@ -1820,8 +2141,9 @@ static void io_cb(void *arg, int rc) {
         st->last_flush_ms = lg_now_ms(lg);
         /* Keep the open .mlog handle across consecutive full chunks (up to 128 KiB)
          * to amortize FAT32 f_open/f_close overhead under sustained 1000 SPS bursts,
-         * while still closing periodically so data is committed and readable. */
-        if (st->sd_in_psram && !st->sd_closing && st->sd_fill >= st->sd_tx_cap &&
+         * while closing promptly when stopped/closing so data is committed immediately. */
+        if (st->sd_in_psram && !st->sd_closing && st->rec_state == MLOG_REC_RECORDING &&
+            st->sd_fill >= st->sd_tx_cap &&
             st->pd_fill == 0u && lg->io_open_written < (128u * 1024u)) {
             stage_sd_flush(st);
             if (st->sd_tx_len > 0u) {
@@ -1922,10 +2244,43 @@ static void io_cb(void *arg, int rc) {
         io_finish_slot(lg, st, 0);
         return;
 
+    case MLOG_IO_OPEN_META:
+        if (rc < 0 || !st) { io_finish_slot(lg, st, 1); return; }
+        lg->io_fd = rc;
+        lg->io_state = MLOG_IO_WRITE_META;
+        io_dispatch(lg, lg->fs.write(lg->io_fd, lg->meta_buf + lg->meta_off,
+                                     (size_t)(lg->meta_len - lg->meta_off), io_cb, lg));
+        return;
+
+    case MLOG_IO_WRITE_META:
+        if (rc <= 0 || !st) { io_finish_slot(lg, st, 1); return; }
+        lg->meta_off = (uint16_t)(lg->meta_off + (uint16_t)rc);
+        if (lg->meta_off < lg->meta_len) {
+            io_dispatch(lg, lg->fs.write(lg->io_fd, lg->meta_buf + lg->meta_off,
+                                         (size_t)(lg->meta_len - lg->meta_off), io_cb, lg));
+            return;
+        }
+        {
+            char safe_ser[32];
+            meter_log_sanitize_id(st->desc.serial, safe_ser, sizeof(safe_ser));
+            meter_log_session_t *se = session_upsert(lg, safe_ser, st->session_id);
+            if (se) {
+                se->has_meta = 1u;
+                se->energy_nwh = st->energy_nwh;
+                se->charge_nah = st->charge_nah;
+                se->has_energy = 1u;
+            }
+        }
+        st->meta_dirty = 0u;
+        lg->meta_len = 0u;
+        lg->meta_off = 0u;
+        io_finish_slot(lg, st, 0);
+        return;
+
     case MLOG_IO_DEL_FILE:
-        /* Ignore ENOENT or success on individual extensions; remove all 6 files */
+        /* Ignore ENOENT or success on individual extensions; remove all 7 files */
         lg->del_file_idx++;
-        if (lg->del_file_idx < 6u && lg->del_base_path[0] && lg->fs.remove) {
+        if (lg->del_file_idx < MLOG_NUM_EXTS && lg->del_base_path[0] && lg->fs.remove) {
             char p[128];
             str_copy(p, sizeof(p), lg->del_base_path);
             str_append(p, sizeof(p), k_del_exts[lg->del_file_idx]);
@@ -1942,6 +2297,53 @@ static void io_cb(void *arg, int rc) {
         lg->del_base_path[0] = '\0';
         lg->del_file_idx = 0u;
         lg->io_state = MLOG_IO_IDLE;
+        return;
+
+    case MLOG_IO_REN_FILE:
+        /* Rename all 7 session extensions, ignoring ENOENT on absent optional files */
+        lg->ren_file_idx++;
+        if (lg->ren_file_idx < MLOG_NUM_EXTS && lg->ren_old_base[0] &&
+            lg->ren_new_base[0] && lg->fs.rename) {
+            char src[128], dst[128];
+            str_copy(src, sizeof(src), lg->ren_old_base);
+            str_append(src, sizeof(src), k_del_exts[lg->ren_file_idx]);
+            str_copy(dst, sizeof(dst), lg->ren_new_base);
+            str_append(dst, sizeof(dst), k_del_exts[lg->ren_file_idx]);
+            io_dispatch(lg, lg->fs.rename(src, dst, io_cb, lg));
+            return;
+        }
+        lg->ren_pending = 0u;
+        lg->ren_old_base[0] = '\0';
+        lg->ren_new_base[0] = '\0';
+        lg->ren_file_idx = 0u;
+        lg->io_state = MLOG_IO_IDLE;
+        return;
+
+    case MLOG_IO_READ_META_OPEN:
+        if (rc < 0 || !lg->fs.read) {
+            lg->io_state = MLOG_IO_IDLE;
+            lg->meta_scan_idx++;
+            return;
+        }
+        lg->io_fd = rc;
+        lg->meta_len = 0u;
+        lg->io_state = MLOG_IO_READ_META_DATA;
+        io_dispatch(lg, lg->fs.read(lg->io_fd, lg->meta_buf, sizeof(lg->meta_buf) - 1u, io_cb, lg));
+        return;
+
+    case MLOG_IO_READ_META_DATA:
+        if (rc > 0 && lg->meta_scan_idx < lg->n_sessions) {
+            size_t got = (size_t)rc;
+            if (got >= sizeof(lg->meta_buf)) { got = sizeof(lg->meta_buf) - 1u; }
+            lg->meta_buf[got] = '\0';
+            apply_meta_json(&lg->sessions[lg->meta_scan_idx], lg->meta_buf);
+        }
+        if (lg->io_fd >= 0 && lg->fs.close) {
+            lg->fs.close(lg->io_fd);
+            lg->io_fd = -1;
+        }
+        lg->io_state = MLOG_IO_IDLE;
+        lg->meta_scan_idx++;
         return;
 
     default:
@@ -1967,10 +2369,10 @@ static void io_kick(meter_logger_t *lg) {
     for (int iter = 0; iter < 64; iter++) {
         if (lg->io_state != MLOG_IO_IDLE) { break; }
 
-        /* 1. Pending SD writes (mlog / mpd first, then rollups) across streams take
+        /* 1. Pending SD writes (mlog / mpd / rollups / meta) across streams take
          * priority over background session pruning so 1000 SPS live logging never drops. */
         int found_tx = -1;
-        int tx_kind = 0; /* 0 = mlog, 1 = mpd, 2 = mrol */
+        int tx_kind = 0; /* 0 = mlog, 1 = mpd, 2 = mrol, 3 = meta */
         uint8_t tx_tier = 0u;
         uint32_t now = lg_now_ms(lg);
         for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
@@ -2008,9 +2410,16 @@ static void io_kick(meter_logger_t *lg) {
                 }
                 if (found_tx >= 0) { break; }
             }
+            if (st->meta_dirty && sd_hw_ready(lg)) {
+                found_tx = (int)i;
+                tx_kind = 3;
+                break;
+            }
             if (st->sd_closing && st->sd_fill == 0u && st->pd_fill == 0u &&
-                !stream_mrol_has_pending_bytes(st)) {
+                !stream_mrol_has_pending_bytes(st) && !st->meta_dirty) {
                 release_stream(lg, st);
+            } else if (!st->sd_closing && st->pending_restart && !stream_has_pending_io(lg, st)) {
+                start_fresh_session(lg, st);
             }
         }
         if (found_tx >= 0 && sd_hw_ready(lg)) {
@@ -2031,7 +2440,7 @@ static void io_kick(meter_logger_t *lg) {
                 lg->io_state = MLOG_IO_OPEN_MPD;
                 int mode = (st->pd_bytes_written == 0u) ? METER_LOG_FS_WRITE : METER_LOG_FS_APPEND;
                 io_dispatch(lg, lg->fs.open(st->mpd_path, mode, io_cb, lg));
-            } else {
+            } else if (tx_kind == 2) {
                 char mrol_path[128];
                 meter_log_build_tier_path(lg, st->desc.serial, st->session_id,
                                           (uint8_t)(tx_tier + 1u), mrol_path, sizeof(mrol_path));
@@ -2039,7 +2448,26 @@ static void io_kick(meter_logger_t *lg) {
                 int mode = (st->mrol->tiers[tx_tier].bytes_written == 0u)
                                ? METER_LOG_FS_WRITE : METER_LOG_FS_APPEND;
                 io_dispatch(lg, lg->fs.open(mrol_path, mode, io_cb, lg));
+            } else {
+                char meta_path[128];
+                build_meta_path(lg, st->desc.serial, st->session_id, meta_path, sizeof(meta_path));
+                lg->meta_len = format_meta_json(st, lg->meta_buf, sizeof(lg->meta_buf));
+                lg->meta_off = 0u;
+                lg->io_state = MLOG_IO_OPEN_META;
+                io_dispatch(lg, lg->fs.open(meta_path, METER_LOG_FS_WRITE, io_cb, lg));
             }
+            continue;
+        }
+
+        /* 1b. Pending non-blocking async session rename (all 7 extensions) */
+        if (lg->ren_pending && lg->fs.rename) {
+            char src[128], dst[128];
+            str_copy(src, sizeof(src), lg->ren_old_base);
+            str_append(src, sizeof(src), k_del_exts[lg->ren_file_idx]);
+            str_copy(dst, sizeof(dst), lg->ren_new_base);
+            str_append(dst, sizeof(dst), k_del_exts[lg->ren_file_idx]);
+            lg->io_state = MLOG_IO_REN_FILE;
+            io_dispatch(lg, lg->fs.rename(src, dst, io_cb, lg));
             continue;
         }
 
@@ -2104,9 +2532,34 @@ static void io_kick(meter_logger_t *lg) {
             if (rc != METER_LOG_EPENDING && lg->io_state == MLOG_IO_LIST_SER) {
                 lg->io_state = MLOG_IO_IDLE;
                 lg->scan_dir_idx++;
-                if (lg->scan_dir_idx >= lg->scan_n_dirs) { lg->scan_active = 0u; }
+                if (lg->scan_dir_idx >= lg->scan_n_dirs) {
+                    lg->scan_active = 0u;
+                    lg->meta_scan_active = 1u;
+                    lg->meta_scan_idx = 0u;
+                }
             }
             continue;
+        }
+
+        /* 4. Non-blocking .meta sidecar hydration pass after SD directory scan */
+        if (lg->meta_scan_active && lg->sd_present && lg->fs.open && lg->fs.read) {
+            while (lg->meta_scan_idx < lg->n_sessions) {
+                meter_log_session_t *se = &lg->sessions[lg->meta_scan_idx];
+                if (se->has_meta && !se->active && !se->has_energy) {
+                    char meta_path[128];
+                    build_meta_path(lg, se->serial, se->session_id, meta_path, sizeof(meta_path));
+                    lg->io_state = MLOG_IO_READ_META_OPEN;
+                    io_dispatch(lg, lg->fs.open(meta_path, METER_LOG_FS_READ, io_cb, lg));
+                    break;
+                }
+                lg->meta_scan_idx++;
+            }
+            if (lg->meta_scan_idx >= lg->n_sessions) {
+                lg->meta_scan_active = 0u;
+            }
+            if (lg->io_state != MLOG_IO_IDLE || lg->meta_scan_active) {
+                continue;
+            }
         }
 
         break;
@@ -2119,15 +2572,17 @@ int meter_log_has_urgent_write(const meter_logger_t *lg) {
     if (lg->io_state == MLOG_IO_MKDIR_ROOT || lg->io_state == MLOG_IO_MKDIR_SER ||
         lg->io_state == MLOG_IO_OPEN_MLOG  || lg->io_state == MLOG_IO_WRITE_MLOG ||
         lg->io_state == MLOG_IO_OPEN_MPD   || lg->io_state == MLOG_IO_WRITE_MPD ||
-        lg->io_state == MLOG_IO_OPEN_MROL  || lg->io_state == MLOG_IO_WRITE_MROL) {
+        lg->io_state == MLOG_IO_OPEN_MROL  || lg->io_state == MLOG_IO_WRITE_MROL ||
+        lg->io_state == MLOG_IO_OPEN_META  || lg->io_state == MLOG_IO_WRITE_META ||
+        lg->io_state == MLOG_IO_REN_FILE) {
         return 1;
     }
-    if (lg->mrol_tx_len > 0u) { return 1; }
+    if (lg->mrol_tx_len > 0u || lg->ren_pending) { return 1; }
     uint32_t now = lg_now_ms(lg);
     for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
         const meter_log_stream_t *st = &lg->streams[i];
         if (!st->in_use) { continue; }
-        if (st->sd_tx_len > 0u || st->pd_tx_len > 0u) { return 1; }
+        if (st->sd_tx_len > 0u || st->pd_tx_len > 0u || st->meta_dirty) { return 1; }
         if (st->sd_fill > 0u &&
             (st->sd_fill >= st->sd_tx_cap || st->sd_closing ||
              st->rec_state != MLOG_REC_RECORDING ||
@@ -2231,6 +2686,101 @@ static int enqueue_delete_session(meter_logger_t *lg, const char *serial,
     if (kick_now) {
         io_kick(lg);
     }
+    return 0;
+}
+
+int meter_log_rename_session(meter_logger_t *lg, const char *serial,
+                             const char *old_id, const char *new_id,
+                             char *sanitized_out, size_t sanitized_cap) {
+    if (!lg || !serial || !old_id || !new_id || !serial[0] || !old_id[0]) { return -1; }
+    if (!lg->fs.rename) { return -16; }
+    if (lg->ren_pending) { return -10; /* busy */ }
+
+    /* Trim leading/trailing ASCII whitespace before sanitizing */
+    while (*new_id == ' ' || *new_id == '\t' || *new_id == '\r' || *new_id == '\n') { new_id++; }
+    char trimmed[32];
+    str_copy(trimmed, sizeof(trimmed), new_id);
+    size_t tlen = strlen(trimmed);
+    while (tlen > 0u && (trimmed[tlen - 1u] == ' ' || trimmed[tlen - 1u] == '\t' ||
+                         trimmed[tlen - 1u] == '\r' || trimmed[tlen - 1u] == '\n')) {
+        trimmed[--tlen] = '\0';
+    }
+    if (tlen == 0u) { return -1; }
+
+    char clean_new[32];
+    meter_log_sanitize_id(trimmed, clean_new, sizeof(clean_new));
+    if (!clean_new[0]) { return -1; }
+    if (sanitized_out && sanitized_cap > 0u) {
+        str_copy(sanitized_out, sanitized_cap, clean_new);
+    }
+
+    char safe_ser[32];
+    meter_log_sanitize_id(serial, safe_ser, sizeof(safe_ser));
+
+    /* Refuse to rename a currently recording/paused/flushing stream */
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        const meter_log_stream_t *st = &lg->streams[i];
+        if (!st->in_use) { continue; }
+        char st_ser[32];
+        meter_log_sanitize_id(st->desc.serial, st_ser, sizeof(st_ser));
+        if (strcmp(st_ser, safe_ser) == 0 && strcmp(st->session_id, old_id) == 0) {
+            if (st->rec_state != MLOG_REC_STOPPED || stream_has_pending_io(lg, st) || st->sd_closing) {
+                return -10;
+            }
+        }
+    }
+
+    if (strcmp(old_id, clean_new) == 0) {
+        return 0;
+    }
+
+    /* Check target doesn't already exist in session table */
+    int found_idx = -1;
+    for (uint32_t i = 0; i < lg->n_sessions; i++) {
+        if (strcmp(lg->sessions[i].serial, safe_ser) != 0) { continue; }
+        if (strcmp(lg->sessions[i].session_id, clean_new) == 0) { return -17; /* exists */ }
+        if (strcmp(lg->sessions[i].session_id, old_id) == 0) { found_idx = (int)i; }
+    }
+    if (found_idx >= 0 && lg->sessions[found_idx].active) {
+        return -10;
+    }
+
+    /* Update in-memory session record & any stopped stream pointing to old_id */
+    if (found_idx >= 0) {
+        str_copy(lg->sessions[found_idx].session_id, sizeof(lg->sessions[found_idx].session_id), clean_new);
+        build_session_paths(lg, safe_ser, clean_new, NULL, 0,
+                            lg->sessions[found_idx].path, sizeof(lg->sessions[found_idx].path), NULL, 0);
+    }
+    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+        meter_log_stream_t *st = &lg->streams[i];
+        if (!st->in_use || st->rec_state != MLOG_REC_STOPPED) { continue; }
+        char st_ser[32];
+        meter_log_sanitize_id(st->desc.serial, st_ser, sizeof(st_ser));
+        if (strcmp(st_ser, safe_ser) == 0 && strcmp(st->session_id, old_id) == 0) {
+            str_copy(st->session_id, sizeof(st->session_id), clean_new);
+            build_session_paths(lg, st->desc.serial, clean_new,
+                                st->dir_path, sizeof(st->dir_path),
+                                st->mlog_path, sizeof(st->mlog_path),
+                                st->mpd_path, sizeof(st->mpd_path));
+        }
+    }
+
+    /* Queue async 7-extension rename on SD */
+    str_copy(lg->ren_old_base, sizeof(lg->ren_old_base), lg->cfg.root_dir);
+    str_append(lg->ren_old_base, sizeof(lg->ren_old_base), "/");
+    str_append(lg->ren_old_base, sizeof(lg->ren_old_base), safe_ser);
+    str_append(lg->ren_old_base, sizeof(lg->ren_old_base), "/");
+    str_append(lg->ren_old_base, sizeof(lg->ren_old_base), old_id);
+
+    str_copy(lg->ren_new_base, sizeof(lg->ren_new_base), lg->cfg.root_dir);
+    str_append(lg->ren_new_base, sizeof(lg->ren_new_base), "/");
+    str_append(lg->ren_new_base, sizeof(lg->ren_new_base), safe_ser);
+    str_append(lg->ren_new_base, sizeof(lg->ren_new_base), "/");
+    str_append(lg->ren_new_base, sizeof(lg->ren_new_base), clean_new);
+
+    lg->ren_file_idx = 0u;
+    lg->ren_pending = 1u;
+    io_kick(lg);
     return 0;
 }
 

@@ -1215,3 +1215,176 @@ test('10. Exporting reports live progress to Operations dialog (app.ui.startJob)
   expDlg.dispose();
   store.dispose();
 });
+
+test('11. Stored Sessions Wh column sorts asc/desc (unknown last) and supports quick inline rename', async () => {
+  resetGlobals();
+  const sessions = [
+    { session_id: 'run_mid', serial: '022862', model: 'KM003C', source: 'sd', active: false, mlog_bytes: 200_000, dur_us: 120_000_000, energy_nwh: 500_000_000, has_energy: true },
+    { session_id: 'run_none', serial: '022862', model: 'KM003C', source: 'sd', active: false, mlog_bytes: 100_000, dur_us: 60_000_000, energy_nwh: 0, has_energy: false },
+    { session_id: 'run_hi', serial: '022862', model: 'KM003C', source: 'sd', active: true, mlog_bytes: 500_000, dur_us: 300_000_000, energy_nwh: 2_450_000_000, has_energy: true },
+  ];
+  const renameCalls = [];
+  const ws = {
+    connected: true,
+    on() { return () => {}; },
+    async call(op, params) {
+      if (op === 'usb_meter.status') return { meters: [], sd: { state: 'ok', sessions: sessions.length } };
+      if (op === 'usb_meter.log_sessions') return { sessions, scanning: false };
+      if (op === 'usb_meter.log_rename') {
+        renameCalls.push(params);
+        const clean = String(params.new_name).trim().replace(/[^0-9A-Za-z_-]/g, '_');
+        const hit = sessions.find((s) => s.serial === params.serial && s.session_id === params.session_id);
+        if (hit) hit.session_id = clean;
+        return { ok: true, serial: params.serial, old_session_id: params.session_id, session_id: clean };
+      }
+      return { ok: true };
+    },
+  };
+  const { app } = makeFakeApp(ws);
+  const store = new UsbMeterStore(app, { graphDeps });
+  store.sdLogs = { sessions, meter_recordings: [], scanning: false };
+
+  const dlg = new LogDialog(store);
+  dlg.open();
+
+  const rowNames = () => dlg._q('sessions').querySelectorAll('tr.um-sess-row .um-sess-name').map((n) => n.textContent);
+  const whCells = () => dlg._q('sessions').querySelectorAll('tr.um-sess-row .um-sess-wh').map((n) => n.textContent);
+
+  assert.deepEqual(whCells(), ['0.50Wh', '--', '2.45Wh'], 'Wh column renders formatted Wh and -- when unknown');
+
+  // Sort by Wh ascending -> descending -> default
+  const whSortBtn = dlg._q('sessions').querySelector('[data-sort="energy"]');
+  assert.ok(whSortBtn, 'Wh sort header button exists');
+  whSortBtn.click();
+  assert.deepEqual(rowNames(), ['run_mid', 'run_hi', 'run_none'], 'Wh asc keeps unknown at bottom');
+  assert.equal(dlg._q('sessions').querySelector('th.um-sess-th-wh').getAttribute('aria-sort'), 'ascending');
+  dlg._q('sessions').querySelector('[data-sort="energy"]').click();
+  assert.deepEqual(rowNames(), ['run_hi', 'run_mid', 'run_none'], 'Wh desc keeps unknown at bottom');
+  assert.equal(dlg._q('sessions').querySelector('th.um-sess-th-wh').getAttribute('aria-sort'), 'descending');
+  dlg._q('sessions').querySelector('[data-sort="energy"]').click();
+  assert.deepEqual(rowNames(), ['run_mid', 'run_none', 'run_hi'], 'Wh sort cycles back to default');
+
+  // Active row disables rename button
+  const activeRenBtn = dlg._q('sessions').querySelector('[data-rename="2"]');
+  assert.equal(activeRenBtn.disabled, true, 'Active session cannot be renamed');
+
+  // Click Rename on inactive row 0 ('run_mid') -> inline input appears; Cancel closes cleanly
+  dlg._q('sessions').querySelector('[data-rename="0"]').click();
+  let inp = dlg._q('sessions').querySelector('.um-sess-rename-in');
+  assert.ok(inp, 'Inline rename input rendered');
+  assert.equal(inp.value, 'run_mid');
+  dlg._q('sessions').querySelector('[data-rename-cancel]').click();
+  assert.equal(dlg._q('sessions').querySelector('.um-sess-rename-in'), null, 'Cancel closes inline rename');
+
+  // Re-open inline rename and commit via ✓ button
+  dlg._q('sessions').querySelector('[data-rename="0"]').click();
+  inp = dlg._q('sessions').querySelector('.um-sess-rename-in');
+  inp.value = 'laptop charge 1';
+  dlg._q('sessions').querySelector('[data-rename-ok]').click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(renameCalls.length, 1);
+  assert.equal(renameCalls[0].session_id, 'run_mid');
+  assert.equal(renameCalls[0].new_name, 'laptop charge 1');
+  assert.deepEqual(rowNames(), ['laptop_charge_1', 'run_none', 'run_hi'], 'Table reflects renamed session');
+
+  dlg.dispose();
+  store.dispose();
+});
+
+test('12. Restarting/starting recording resets graph ring, HistStore, captureT0Us, and Wh (including 0 nWh sample batches)', async () => {
+  resetGlobals();
+  let recState = 'recording';
+  let sessionId = 's100_1';
+  let energyNwh = 1_500_000_000;
+  let chargeNah = 300_000_000;
+  const ctrlCalls = [];
+  const ws = {
+    connected: true,
+    on() { return () => {}; },
+    async call(op, params) {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', auto_log: true },
+          meters: [{
+            dev_id: 1,
+            model: 'KM003C',
+            serial: '022862',
+            sps: 10,
+            streaming: true,
+            rec_state: recState,
+            log_session_id: sessionId,
+            log_t_start_us: sessionId === 's100_1' ? 10_000_000 : 0,
+            log_t_end_us: sessionId === 's100_1' ? 50_000_000 : 0,
+            energy_nwh: energyNwh,
+            charge_nah: chargeNah,
+          }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') return { sessions: [], scanning: false };
+      if (op === 'usb_meter.log_control') {
+        ctrlCalls.push(params.action);
+        if (params.action === 'restart') {
+          recState = 'recording';
+          sessionId = 's200_2';
+          energyNwh = 0;
+          chargeNah = 0;
+          return { ok: true, rec_state: recState, session_id: sessionId, new_session: true, energy_nwh: 0, charge_nah: 0 };
+        }
+        return { ok: true, rec_state: recState, session_id: sessionId };
+      }
+      return { ok: true };
+    },
+  };
+  const { app } = makeFakeApp(ws);
+  const store = new UsbMeterStore(app, { graphDeps });
+  await store.refreshAll();
+  const sess = store.meters.get(1);
+  const origHist = sess.hist;
+  let resetEvents = 0;
+  store.subscribe((reason) => { if (reason === 'session-reset') resetEvents++; });
+
+  // Populate live ring + Wh before restart
+  store._onSamples({
+    dev_id: 1,
+    serial: '022862',
+    fmt: 1,
+    n_ch: 6,
+    n: 2,
+    energy_nwh: 1_500_000_000,
+    charge_nah: 300_000_000,
+    b64: encodeSampleBatch([
+      { tUs: 10_000_000, seq: 1, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+      { tUs: 10_100_000, seq: 2, values: [5_000_000, 1_000_000, 0, 0, 0, 0] },
+    ], 6),
+  });
+  assert.equal(sess.ring.n, 2);
+  assert.equal(sess.desc.energyNwh, 1_500_000_000);
+
+  // Trigger Restart Recording
+  await store.logControl(1, 'restart');
+  assert.deepEqual(ctrlCalls, ['restart']);
+  assert.equal(sess.logSessionId, 's200_2');
+  assert.equal(sess.ring.n, 0, 'Live SampleRing cleared on restart');
+  assert.equal(sess.captureT0Us, 0, 'captureT0Us reset on restart');
+  assert.equal(sess.desc.energyNwh, 0, 'Wh reset to 0 on restart');
+  assert.equal(sess.desc.chargeNah, 0, 'Ah reset to 0 on restart');
+  assert.notEqual(sess.hist, origHist, 'Old HistStore disposed and replaced with fresh session HistStore');
+  assert.ok(resetEvents >= 1, 'session-reset event emitted for GraphWindow');
+
+  // Regression: incoming sample batch with energy_nwh = 0 MUST NOT revert to old non-zero Wh!
+  sess.desc.energyNwh = 999_999;
+  store._onSamples({
+    dev_id: 1,
+    serial: '022862',
+    fmt: 1,
+    n_ch: 6,
+    n: 1,
+    energy_nwh: 0,
+    charge_nah: 0,
+    b64: encodeSampleBatch([{ tUs: 60_000_000, seq: 10, values: [5_000_000, 0, 0, 0, 0, 0] }], 6),
+  });
+  assert.equal(sess.desc.energyNwh, 0, '_onSamples accepts 0 nWh instead of falling back to stale Wh');
+
+  store.dispose();
+});

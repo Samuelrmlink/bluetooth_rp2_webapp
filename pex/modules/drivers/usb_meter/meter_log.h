@@ -109,6 +109,7 @@ typedef struct {
     int     (*close)(int fd);
     int     (*mkdir)(const char *path, meter_fs_cb_t cb, void *arg);
     int     (*remove)(const char *path, meter_fs_cb_t cb, void *arg);
+    int     (*rename)(const char *from, const char *to, meter_fs_cb_t cb, void *arg);
     int     (*list)(const char *dir, meter_fs_list_cb_t each, void *arg);
     void   *(*alloc)(size_t n);
     void    (*free)(void *p);
@@ -236,9 +237,13 @@ typedef struct {
     uint32_t pd_count;
     uint64_t t_start_us;
     uint64_t t_end_us;
+    int64_t  energy_nwh;
+    int64_t  charge_nah;
     uint8_t  active;         /* 1 = currently recording live */
     uint8_t  on_sd;          /* 1 = backed by .mlog on SD */
     uint8_t  has_pd;         /* 1 = has .mpd or RAM PD events */
+    uint8_t  has_energy;     /* 1 = energy_nwh is valid for this session */
+    uint8_t  has_meta;       /* 1 = .meta sidecar present on SD */
     uint8_t  n_channels;
     uint8_t  tiers_mask;     /* bit0=raw, bit1=t100ms, bit2=t1s, bit3=t10s, bit4=t1m */
 } meter_log_session_t;
@@ -251,6 +256,7 @@ typedef struct {
 #define MLOG_ACT_START        1u
 #define MLOG_ACT_PAUSE        2u
 #define MLOG_ACT_RESUME       3u
+#define MLOG_ACT_RESTART      4u
 
 /* Active logging stream bound to one connected meter */
 typedef struct {
@@ -320,6 +326,11 @@ typedef struct {
     uint16_t      cur_sps;
     uint8_t       mrol_in_psram;
     uint8_t       tiers_mask;
+    uint8_t       pending_restart;   /* 1 = start fresh session as soon as stop flush drains */
+    uint8_t       restart_completed; /* 1 = fresh session just opened (consumed by coordinator) */
+    uint8_t       meta_dirty;        /* 1 = write <session_id>.meta sidecar on SD */
+    int64_t       energy_nwh;
+    int64_t       charge_nah;
 } meter_log_stream_t;
 
 /* Decimated query result (compact packed records ready for base64 encoding) */
@@ -357,9 +368,14 @@ typedef enum {
     MLOG_IO_WRITE_MPD,
     MLOG_IO_OPEN_MROL,
     MLOG_IO_WRITE_MROL,
+    MLOG_IO_OPEN_META,
+    MLOG_IO_WRITE_META,
     MLOG_IO_LIST_ROOT,
     MLOG_IO_LIST_SER,
     MLOG_IO_DEL_FILE,
+    MLOG_IO_REN_FILE,
+    MLOG_IO_READ_META_OPEN,
+    MLOG_IO_READ_META_DATA,
 } meter_log_io_state_t;
 
 typedef struct {
@@ -397,13 +413,24 @@ typedef struct {
     uint32_t             scan_n_dirs;
     char                 scan_dirs[16][32];
     char                 del_base_path[112];
-    uint8_t              del_file_idx;     /* 0..5 across 6 session extensions */
+    uint8_t              del_file_idx;     /* 0..6 across 7 session extensions */
     uint8_t              del_pending;
     meter_log_del_req_t  del_q[METER_LOG_DEL_Q_CAP];
     uint8_t              del_q_head;
     uint8_t              del_q_cnt;
     uint64_t             del_cur_bytes;
     uint64_t             del_pending_bytes;
+    /* Non-blocking async session rename state (all 7 extensions) */
+    char                 ren_old_base[112];
+    char                 ren_new_base[112];
+    uint8_t              ren_file_idx;
+    uint8_t              ren_pending;
+    /* Non-blocking .meta sidecar write / scan-read buffers */
+    char                 meta_buf[224];
+    uint16_t             meta_len;
+    uint16_t             meta_off;
+    uint8_t              meta_scan_active;
+    uint32_t             meta_scan_idx;
     /* Shared rollup inflight write buffer (4 KiB PSRAM or 512 B SRAM) */
     uint8_t             *mrol_tx;
     uint32_t             mrol_tx_cap;
@@ -433,13 +460,20 @@ int meter_log_push_samples(meter_logger_t *lg, uint32_t dev_id,
                            const meter_sample_t *samples, size_t count);
 int meter_log_push_pd(meter_logger_t *lg, uint32_t dev_id, const meter_pd_event_t *ev);
 int meter_log_rec_control(meter_logger_t *lg, uint32_t dev_id, uint8_t action);
+int meter_log_stream_is_flushing(const meter_logger_t *lg, uint32_t dev_id);
+int meter_log_take_restart_completed(meter_logger_t *lg, uint32_t dev_id);
 void meter_log_set_stream_sps(meter_logger_t *lg, uint32_t dev_id, uint16_t sps);
+void meter_log_set_stream_energy(meter_logger_t *lg, uint32_t dev_id,
+                                 int64_t energy_nwh, int64_t charge_nah);
 void meter_log_finalize_all(meter_logger_t *lg);
 void meter_log_flush_all(meter_logger_t *lg);
 uint32_t meter_log_stream_rollup_bytes(const meter_log_stream_t *st);
 
-/* Directory scan & deletion */
+/* Directory scan, rename & deletion */
 void meter_log_request_scan(meter_logger_t *lg);
+int  meter_log_rename_session(meter_logger_t *lg, const char *serial,
+                              const char *old_id, const char *new_id,
+                              char *sanitized_out, size_t sanitized_cap);
 int  meter_log_delete_session(meter_logger_t *lg, const char *serial, const char *session_id);
 void meter_log_enforce_quota(meter_logger_t *lg);
 

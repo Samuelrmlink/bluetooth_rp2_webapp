@@ -274,6 +274,21 @@ export class UsbMeterGraphWindow {
         this.chart.dirty = true;
         return;
       }
+      if (reason === 'session-reset') {
+        this._viewportReqGen++;
+        this._cancelContinue();
+        this._healSig = '';
+        this._healAttempts = 0;
+        this._continueRetries = 0;
+        this.chart.reset();
+        const cur = this.store.getSource();
+        if (cur?.kind === 'meter') {
+          this.chart.setLive(true);
+          this._paintLiveBtn(true);
+        }
+        this.menuBar?.sync();
+        return;
+      }
       if (reason === 'resume' || reason === 'gap') {
         this._healSig = '';
         this._healAttempts = 0;

@@ -3,6 +3,7 @@
 // expose identical MenuBar semantics without duplicating logic.
 
 import { askConfirm } from '../../../../../../../web/js/controls/confirm.js';
+import { toast } from '../host-deps.js';
 
 export function sourceDisplayLabel(s) {
   if (!s) return '(none)';
@@ -186,29 +187,38 @@ export async function handleSharedMeterAction(act, {
     if (!isMeter) return true;
     const rs = cur.desc.recState;
     const cmd = rs === 'recording' ? 'pause' : (rs === 'paused' ? 'resume' : 'start');
-    store.logControl(cur.devId, cmd).catch(() => {});
+    try {
+      await store.logControl(cur.devId, cmd);
+    } catch (e) {
+      toast?.(`Recording ${cmd} failed: ${e?.message || e}`);
+    }
+    onSynced?.();
     return true;
   }
   if (act === 'rec-stop') {
     if (!isMeter) return true;
-    store.logControl(cur.devId, 'stop').catch(() => {});
+    try {
+      await store.logControl(cur.devId, 'stop');
+    } catch (e) {
+      toast?.(`Stop recording failed: ${e?.message || e}`);
+    }
+    onSynced?.();
     return true;
   }
   if (act === 'rec-restart') {
     if (!isMeter) return true;
     const ok = await doConfirm({
       title: 'Restart Recording',
-      message: 'Stop the current SD recording session and start a brand-new recording session now?',
+      message: 'Stop the current SD recording session, reset Wh and graph, and start a brand-new recording session now?',
       ok: 'Restart Recording',
       danger: true,
     });
     if (!ok) return true;
     try {
-      if (cur.desc.recState && cur.desc.recState !== 'stopped') {
-        await store.logControl(cur.devId, 'stop');
-      }
-      await store.logControl(cur.devId, 'start');
-    } catch {}
+      await store.logControl(cur.devId, 'restart');
+    } catch (e) {
+      toast?.(`Restart recording failed: ${e?.message || e}`);
+    }
     onSynced?.();
     return true;
   }

@@ -199,6 +199,7 @@ static pex_bus_op_fn m_op_control = NULL;
 static pex_bus_op_fn m_op_log_config = NULL;
 static pex_bus_op_fn m_op_log_sessions = NULL;
 static pex_bus_op_fn m_op_log_control = NULL;
+static pex_bus_op_fn m_op_log_rename = NULL;
 static pex_bus_op_fn m_op_log_query = NULL;
 static pex_bus_op_fn m_op_pd_query = NULL;
 
@@ -371,6 +372,7 @@ static int pex_bus_op(const char *name, pex_bus_op_fn fn, void *arg) {
     if (strcmp(name, "usb_meter.log_config") == 0)   { m_op_log_config = fn; }
     if (strcmp(name, "usb_meter.log_sessions") == 0) { m_op_log_sessions = fn; }
     if (strcmp(name, "usb_meter.log_control") == 0)  { m_op_log_control = fn; }
+    if (strcmp(name, "usb_meter.log_rename") == 0)   { m_op_log_rename = fn; }
     if (strcmp(name, "usb_meter.log_query") == 0)    { m_op_log_query = fn; }
     if (strcmp(name, "usb_meter.pd_query") == 0)     { m_op_pd_query = fn; }
     return PEX_OK;
@@ -561,6 +563,18 @@ static int pex_fs_mkdir(const char *p, pex_fs_cb cb, void *a) {
     return 0;
 }
 static int pex_fs_remove(const char *p, pex_fs_cb cb, void *a) { (void)p; (void)cb; (void)a; return -1; }
+static int pex_fs_rename(const char *from, const char *to, pex_fs_cb cb, void *a) {
+    int rc = PEX_ENOENT;
+    for (int i = 0; i < MOCK_MAX_VFILES; i++) {
+        if (m_vfiles[i].used && strcmp(m_vfiles[i].path, from) == 0) {
+            snprintf(m_vfiles[i].path, sizeof(m_vfiles[i].path), "%s", to);
+            rc = 0;
+            break;
+        }
+    }
+    if (cb) { mock_sd_push_cb(cb, a, rc); return PEX_EPENDING; }
+    return rc;
+}
 static int pex_fs_list(const char *d, pex_fs_list_cb cb, void *a) { (void)d; if (cb) cb(a, NULL); return 0; }
 
 int pex_usb_host_info(pex_usb_host_info_t *o) { memset(o, 0, sizeof(*o)); return PEX_USB_OK; }
@@ -3162,6 +3176,118 @@ static void test_lazy_t100ms_pre_switch_fallback_and_mrol_hdr_retry(void) {
     mock_sd_reset();
 }
 
+static int m_energy_reset_calls = 0;
+static int mock_energy_ctrl(void *ctx, uint32_t dev_id, uint32_t cmd, uint32_t arg0,
+                            const char *params_json, char *out_json, size_t out_cap) {
+    (void)ctx; (void)dev_id; (void)arg0; (void)params_json; (void)out_json; (void)out_cap;
+    if (cmd == METER_CMD_ENERGY_RESET) {
+        m_energy_reset_calls++;
+    }
+    return 0;
+}
+
+static void test_log_stop_restart_energy_reset_and_rename(void) {
+    mock_sd_reset();
+    m_psram_enabled = 1;
+    m_energy_reset_calls = 0;
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+
+    meter_desc_t d = make_desc("SDFIX1", 0);
+    const meter_coord_vtable_t *vt = meter_coord_api();
+    int dev_id = vt->dev_register(&d, mock_energy_ctrl, NULL);
+    CHECK(dev_id > 0, "SDFIX1 registered");
+    vt->update_state((uint32_t)dev_id, 1u, 10u, 1u, 2500000000LL, 123456000LL);
+
+    for (uint32_t i = 0; i < 20u; i++) {
+        meter_sample_t s = { .ts_us = (1000ull + i) * 100000ull, .seq = i,
+                             .values = { 5000000, 1000000, 0, 0, 0, 0 } };
+        vt->ingest_samples((uint32_t)dev_id, &s, 1u);
+    }
+    pump_ticks(20, 200u);
+
+    char reply[4096];
+    meter_log_stream_t *st = meter_log_stream_find(&s_um.logger, (uint32_t)dev_id);
+    CHECK(st != NULL, "stream found");
+    char sid1[32];
+    snprintf(sid1, sizeof(sid1), "%s", st->session_id);
+
+    /* Stop & Save */
+    int rc = m_op_log_control(NULL, "{\"serial\":\"SDFIX1\",\"action\":\"stop\"}", reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"rec_state\":\"stopped\"") != NULL, "log_control stop returned stopped");
+    pump_ticks(32, 50u);
+
+    /* Capture exact file length after stop */
+    char mlog_path1[128];
+    snprintf(mlog_path1, sizeof(mlog_path1), "sd:/meter_logs/SDFIX1/%s.mlog", sid1);
+    size_t len_after_stop = 0u;
+    for (int i = 0; i < MOCK_MAX_VFILES; i++) {
+        if (m_vfiles[i].used && strcmp(m_vfiles[i].path, mlog_path1) == 0) {
+            len_after_stop = m_vfiles[i].len;
+            break;
+        }
+    }
+    CHECK(len_after_stop > sizeof(mlog_file_hdr_t), "stopped mlog file has written data");
+
+    /* Push more samples & energy while stopped -> file MUST NOT grow */
+    for (uint32_t i = 0; i < 30u; i++) {
+        meter_sample_t s = { .ts_us = (5000ull + i) * 100000ull, .seq = 100u + i,
+                             .values = { 9000000, 2000000, 0, 0, 0, 0 } };
+        vt->ingest_samples((uint32_t)dev_id, &s, 1u);
+    }
+    vt->update_state((uint32_t)dev_id, 1u, 10u, 1u, 9999999999LL, 999999999LL);
+    pump_ticks(20, 200u);
+
+    size_t len_still = 0u;
+    for (int i = 0; i < MOCK_MAX_VFILES; i++) {
+        if (m_vfiles[i].used && strcmp(m_vfiles[i].path, mlog_path1) == 0) {
+            len_still = m_vfiles[i].len;
+            break;
+        }
+    }
+    CHECK(len_still == len_after_stop, "stopped mlog file did NOT grow after stop");
+
+    /* log_sessions reports frozen Wh total for stopped session */
+    rc = m_op_log_sessions(NULL, "{\"serial\":\"SDFIX1\"}", reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"energy_nwh\":2500000000") != NULL &&
+          strstr(reply, "\"has_energy\":true") != NULL,
+          "log_sessions reports frozen energy_nwh for stopped session");
+
+    /* Restart -> resets Wh (METER_CMD_ENERGY_RESET + m->energy_nwh=0) and rotates to new session */
+    rc = m_op_log_control(NULL, "{\"serial\":\"SDFIX1\",\"action\":\"restart\"}", reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"ok\":true") != NULL, "log_control restart ok");
+    pump_ticks(32, 50u);
+    CHECK(m_energy_reset_calls >= 1, "restart issued METER_CMD_ENERGY_RESET to driver");
+    CHECK(s_um.meters[0].energy_nwh == 0 && s_um.meters[0].charge_nah == 0, "coordinator zeroed energy/charge");
+    CHECK(st->rec_state == MLOG_REC_RECORDING, "restart entered recording state");
+    CHECK(strcmp(st->session_id, sid1) != 0, "restart rotated to brand-new session_id");
+
+    /* Rename stopped session sid1 -> sanitized "usb_pd_run_1" */
+    char ren_req[160];
+    snprintf(ren_req, sizeof(ren_req),
+             "{\"serial\":\"SDFIX1\",\"session_id\":\"%s\",\"new_name\":\"usb pd run 1\"}", sid1);
+    rc = m_op_log_rename(NULL, ren_req, reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"session_id\":\"usb_pd_run_1\"") != NULL,
+          "log_rename sanitized and succeeded");
+    pump_ticks(32, 50u);
+
+    rc = m_op_log_sessions(NULL, "{\"serial\":\"SDFIX1\"}", reply, sizeof(reply));
+    CHECK(rc > 0 && strstr(reply, "\"session_id\":\"usb_pd_run_1\"") != NULL,
+          "log_sessions lists renamed session");
+    int found_ren_file = 0;
+    for (int i = 0; i < MOCK_MAX_VFILES; i++) {
+        if (m_vfiles[i].used && strcmp(m_vfiles[i].path, "sd:/meter_logs/SDFIX1/usb_pd_run_1.mlog") == 0) {
+            found_ren_file = 1;
+            break;
+        }
+    }
+    CHECK(found_ren_file == 1, "SD .mlog file renamed on filesystem");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    m_psram_enabled = 0;
+    mock_sd_reset();
+}
+
 int main(void) {
     test_auto_log_auto_starts_and_respects_manual_stop();
     test_default_sps_persist_and_roster_dirty_and_on_alias();
@@ -3179,6 +3305,7 @@ int main(void) {
     test_raw_desc_tight_frames_zero_enospc();
     test_desc_mrol_stride_align_and_gt255_gap();
     test_lazy_t100ms_pre_switch_fallback_and_mrol_hdr_retry();
+    test_log_stop_restart_energy_reset_and_rename();
     printf("usb_meter host tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

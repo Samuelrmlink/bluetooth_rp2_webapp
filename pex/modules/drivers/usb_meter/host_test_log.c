@@ -152,6 +152,15 @@ static int host_remove(const char *path, meter_fs_cb_t cb, void *arg) {
     return rc;
 }
 
+static int host_rename(const char *from, const char *to, meter_fs_cb_t cb, void *arg) {
+    int rc = (rename(from, to) == 0) ? 0 : -11;
+    if (s_async_mode && cb) {
+        defer_push(cb, arg, rc);
+        return METER_LOG_EPENDING;
+    }
+    return rc;
+}
+
 static int host_list(const char *dir, meter_fs_list_cb_t each, void *arg) {
     DIR *d = opendir(dir);
     if (!d) { return -11; }
@@ -191,6 +200,7 @@ static meter_log_fs_t make_host_fs(void) {
     fs.close  = host_close;
     fs.mkdir  = host_mkdir;
     fs.remove = host_remove;
+    fs.rename = host_rename;
     fs.list   = host_list;
     fs.alloc  = malloc;
     fs.free   = free;
@@ -1141,6 +1151,176 @@ static void test_mrol_dir_scan_and_6file_quota_delete(const char *root_dir) {
     printf("PASS test_mrol_dir_scan_and_6file_quota_delete\n");
 }
 
+static void test_stop_zero_writes_restart_rotation_meta_and_rename(const char *root_dir, int async_mode) {
+    s_async_mode = async_mode;
+    s_max_write_chunk = 512u;
+    s_now_ms = 50000u;
+    s_unix_s = 1798900000LL;
+
+    meter_log_fs_t fs = make_host_fs();
+    fs.psram_alloc = host_psram_alloc;
+    fs.psram_free  = host_psram_free;
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    meter_log_set_cfg(&lg, &cfg);
+
+    meter_desc_t desc = make_km001_desc("ROT01");
+    desc.caps |= METER_CAP_PD;
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    meter_log_set_stream_sps(&lg, 1u, 10u);
+    char sid_a[32];
+    snprintf(sid_a, sizeof(sid_a), "%s", st->session_id);
+
+    /* 1. Push 25 samples + 2 PD events + energy while recording */
+    for (uint32_t i = 0; i < 25u; i++) {
+        meter_sample_t s = { .ts_us = (1000ull + i) * 100000ull, .seq = i,
+                             .values = { 5000000, 1000000, 0, 0, 0 } };
+        meter_log_push_samples(&lg, 1u, &s, 1u);
+    }
+    meter_pd_event_t pev;
+    memset(&pev, 0, sizeof(pev));
+    pev.ts_us = 100500000ull;
+    pev.kind = METER_PD_EV_MSG;
+    pev.data_len = 2u;
+    pev.data[0] = 0x41;
+    pev.data[1] = 0x00;
+    meter_log_push_pd(&lg, 1u, &pev);
+    meter_log_set_stream_energy(&lg, 1u, 1234567890LL, 45678900LL);
+
+    /* 2. Stop & Save -> drain all files completely */
+    assert(meter_log_rec_control(&lg, 1u, MLOG_ACT_STOP) == 0);
+    assert(st->rec_state == MLOG_REC_STOPPED);
+    for (int k = 0; k < 64; k++) { meter_log_poll(&lg); pump_deferred(); }
+    assert(meter_log_stream_is_flushing(&lg, 1u) == 0);
+
+    char path_a_mlog[160], path_a_mpd[160], path_a_m1s[160], path_a_meta[160];
+    snprintf(path_a_mlog, sizeof(path_a_mlog), "%s/ROT01/%s.mlog", root_dir, sid_a);
+    snprintf(path_a_mpd,  sizeof(path_a_mpd),  "%s/ROT01/%s.mpd",  root_dir, sid_a);
+    snprintf(path_a_m1s,  sizeof(path_a_m1s),  "%s/ROT01/%s.m1s",  root_dir, sid_a);
+    snprintf(path_a_meta, sizeof(path_a_meta), "%s/ROT01/%s.meta", root_dir, sid_a);
+    struct stat sa_mlog, sa_mpd, sa_m1s, sa_meta;
+    assert(stat(path_a_mlog, &sa_mlog) == 0 && sa_mlog.st_size > (off_t)sizeof(mlog_file_hdr_t));
+    assert(stat(path_a_mpd,  &sa_mpd)  == 0 && sa_mpd.st_size  > (off_t)sizeof(mpd_file_hdr_t));
+    assert(stat(path_a_m1s,  &sa_m1s)  == 0 && sa_m1s.st_size  > (off_t)sizeof(mrol_file_hdr_t));
+    assert(stat(path_a_meta, &sa_meta) == 0 && sa_meta.st_size > 10);
+
+    /* 3. Push 100 MORE samples + PD + energy while STOPPED -> ZERO bytes appended to file A! */
+    for (uint32_t i = 0; i < 100u; i++) {
+        meter_sample_t s = { .ts_us = (2000ull + i) * 100000ull, .seq = 100u + i,
+                             .values = { 9000000, 2000000, 0, 0, 0 } };
+        meter_log_push_samples(&lg, 1u, &s, 1u);
+    }
+    meter_log_push_pd(&lg, 1u, &pev);
+    meter_log_set_stream_energy(&lg, 1u, 9999999999LL, 88888888LL);
+    s_now_ms += 5000u;
+    for (int k = 0; k < 32; k++) { meter_log_poll(&lg); pump_deferred(); }
+
+    struct stat sa2_mlog, sa2_mpd, sa2_m1s, sa2_meta;
+    assert(stat(path_a_mlog, &sa2_mlog) == 0 && sa2_mlog.st_size == sa_mlog.st_size);
+    assert(stat(path_a_mpd,  &sa2_mpd)  == 0 && sa2_mpd.st_size  == sa_mpd.st_size);
+    assert(stat(path_a_m1s,  &sa2_m1s)  == 0 && sa2_m1s.st_size  == sa_m1s.st_size);
+    assert(stat(path_a_meta, &sa2_meta) == 0 && sa2_meta.st_size == sa_meta.st_size);
+    assert(st->energy_nwh == 1234567890LL);
+
+    /* 4. Start fresh session -> rotates to brand-new file B, clears RAM rings & resets energy */
+    assert(meter_log_rec_control(&lg, 1u, MLOG_ACT_START) == 0);
+    for (int k = 0; k < 32; k++) { meter_log_poll(&lg); pump_deferred(); }
+    assert(st->rec_state == MLOG_REC_RECORDING);
+    assert(strcmp(st->session_id, sid_a) != 0);
+    assert(st->ram_count == 0u && st->pd_count == 0u && st->total_samples == 0u);
+    assert(st->energy_nwh == 0 && st->charge_nah == 0);
+    char sid_b[32];
+    snprintf(sid_b, sizeof(sid_b), "%s", st->session_id);
+
+    /* Push samples into session B, then call atomic MLOG_ACT_RESTART WHILE flushing -> rotates cleanly to C! */
+    for (uint32_t i = 0; i < 15u; i++) {
+        meter_sample_t s = { .ts_us = (5000ull + i) * 100000ull, .seq = 500u + i,
+                             .values = { 12000000, 500000, 0, 0, 0 } };
+        meter_log_push_samples(&lg, 1u, &s, 1u);
+    }
+    meter_log_set_stream_energy(&lg, 1u, 500000000LL, 20000000LL);
+    assert(meter_log_rec_control(&lg, 1u, MLOG_ACT_RESTART) == 0);
+    for (int k = 0; k < 64; k++) { meter_log_poll(&lg); pump_deferred(); }
+    assert(st->rec_state == MLOG_REC_RECORDING);
+    assert(strcmp(st->session_id, sid_a) != 0 && strcmp(st->session_id, sid_b) != 0);
+    assert(st->energy_nwh == 0 && st->ram_count == 0u);
+    char sid_c[32];
+    snprintf(sid_c, sizeof(sid_c), "%s", st->session_id);
+
+    /* File A STILL untouched! */
+    assert(stat(path_a_mlog, &sa2_mlog) == 0 && sa2_mlog.st_size == sa_mlog.st_size);
+    /* File B has its 15 samples + .meta! */
+    char path_b_mlog[160], path_b_meta[160];
+    snprintf(path_b_mlog, sizeof(path_b_mlog), "%s/ROT01/%s.mlog", root_dir, sid_b);
+    snprintf(path_b_meta, sizeof(path_b_meta), "%s/ROT01/%s.meta", root_dir, sid_b);
+    struct stat sb;
+    assert(stat(path_b_mlog, &sb) == 0 && sb.st_size == (off_t)(sizeof(mlog_file_hdr_t) + 15u * meter_log_record_size(5u)));
+    assert(stat(path_b_meta, &sb) == 0 && sb.st_size > 10);
+
+    /* 5. Rename refuses active session C, succeeds on stopped session A */
+    char clean[32];
+    assert(meter_log_rename_session(&lg, "ROT01", sid_c, "nope", clean, sizeof(clean)) == -10);
+    assert(meter_log_rename_session(&lg, "ROT01", sid_a, "  charge test! ", clean, sizeof(clean)) == 0);
+    assert(strcmp(clean, "charge_test_") == 0);
+    for (int k = 0; k < 64; k++) { meter_log_poll(&lg); pump_deferred(); }
+    assert(lg.ren_pending == 0u);
+
+    /* Verify old A files gone and renamed files exist */
+    assert(stat(path_a_mlog, &sb) != 0);
+    char path_ren_mlog[160], path_ren_meta[160];
+    snprintf(path_ren_mlog, sizeof(path_ren_mlog), "%s/ROT01/charge_test_.mlog", root_dir);
+    snprintf(path_ren_meta, sizeof(path_ren_meta), "%s/ROT01/charge_test_.meta", root_dir);
+    assert(stat(path_ren_mlog, &sb) == 0 && sb.st_size == sa_mlog.st_size);
+    assert(stat(path_ren_meta, &sb) == 0);
+
+    /* 6. Fresh logger scans directory and hydrates persisted Wh from .meta! */
+    meter_log_deinit(&lg);
+    meter_log_init(&lg, &fs);
+    meter_log_set_cfg(&lg, &cfg);
+    meter_log_request_scan(&lg);
+    for (int k = 0; k < 128; k++) { meter_log_poll(&lg); pump_deferred(); }
+
+    int found_a = 0, found_b = 0;
+    for (uint32_t i = 0; i < lg.n_sessions; i++) {
+        if (strcmp(lg.sessions[i].session_id, "charge_test_") == 0) {
+            assert(lg.sessions[i].has_energy == 1u);
+            assert(lg.sessions[i].energy_nwh == 1234567890LL);
+            assert(lg.sessions[i].charge_nah == 45678900LL);
+            found_a = 1;
+        } else if (strcmp(lg.sessions[i].session_id, sid_b) == 0) {
+            assert(lg.sessions[i].has_energy == 1u);
+            assert(lg.sessions[i].energy_nwh == 500000000LL);
+            found_b = 1;
+        }
+    }
+    assert(found_a == 1 && found_b == 1);
+
+    /* 7. Session table cap eviction: fill to METER_LOG_MAX_SESSIONS, new active session still fits */
+    while (lg.n_sessions < METER_LOG_MAX_SESSIONS) {
+        meter_log_session_t *se = &lg.sessions[lg.n_sessions++];
+        memset(se, 0, sizeof(*se));
+        snprintf(se->serial, sizeof(se->serial), "ROT01");
+        snprintf(se->session_id, sizeof(se->session_id), "old_%u", (unsigned)lg.n_sessions);
+        se->on_sd = 1u;
+    }
+    meter_log_stream_t *st2 = meter_log_stream_open(&lg, 2u, &desc);
+    assert(st2 != NULL);
+    int found_new = 0;
+    for (uint32_t i = 0; i < lg.n_sessions; i++) {
+        if (strcmp(lg.sessions[i].session_id, st2->session_id) == 0 && lg.sessions[i].active) {
+            found_new = 1;
+        }
+    }
+    assert(found_new == 1);
+
+    s_async_mode = 0;
+    meter_log_deinit(&lg);
+    printf("PASS test_stop_zero_writes_restart_rotation_meta_and_rename (async=%d)\n", async_mode);
+}
+
 int main(void) {
     char tmp_sync[]  = "/tmp/mlog_test_sync_XXXXXX";
     char tmp_async[] = "/tmp/mlog_test_async_XXXXXX";
@@ -1152,6 +1332,8 @@ int main(void) {
     char tmp_mrol2[] = "/tmp/mlog_test_mrol2_XXXXXX";
     char tmp_mrol3[] = "/tmp/mlog_test_mrol3_XXXXXX";
     char tmp_mrol4[] = "/tmp/mlog_test_mrol4_XXXXXX";
+    char tmp_rot0[]  = "/tmp/mlog_test_rot0_XXXXXX";
+    char tmp_rot1[]  = "/tmp/mlog_test_rot1_XXXXXX";
     assert(mkdtemp(tmp_sync) != NULL);
     assert(mkdtemp(tmp_async) != NULL);
     assert(mkdtemp(tmp_quota) != NULL);
@@ -1162,6 +1344,8 @@ int main(void) {
     assert(mkdtemp(tmp_mrol2) != NULL);
     assert(mkdtemp(tmp_mrol3) != NULL);
     assert(mkdtemp(tmp_mrol4) != NULL);
+    assert(mkdtemp(tmp_rot0) != NULL);
+    assert(mkdtemp(tmp_rot1) != NULL);
 
     test_base64_vectors();
     test_mlog_write_seek_decimate_and_paginate(tmp_sync, 0);
@@ -1175,6 +1359,8 @@ int main(void) {
     test_mrol_conditional_t100ms_and_sram_fallback(tmp_mrol2);
     test_mrol_pause_sparse_probe_and_ram_tail(tmp_mrol3);
     test_mrol_dir_scan_and_6file_quota_delete(tmp_mrol4);
+    test_stop_zero_writes_restart_rotation_meta_and_rename(tmp_rot0, 0);
+    test_stop_zero_writes_restart_rotation_meta_and_rename(tmp_rot1, 1);
 
     printf("ALL meter_log host tests PASSED!\n");
     return 0;

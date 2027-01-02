@@ -437,6 +437,35 @@ export class AdaptiveChartGroup {
     this._core.update({ anchorEnergyNwh: this._anchorEnergyNwh, force: true });
   }
 
+  reset() {
+    this._histChunks = [];
+    this._captureT0Us = 0;
+    this._anchorEnergyNwh = 0;
+    const c = this._core;
+    if (!c) return;
+    c._t0Us = 0;
+    c._tNow = 0;
+    c._xMin = 0;
+    c._xMax = c.windowSeconds;
+    c._vA = 0;
+    c._vB = 0;
+    c._bands = [];
+    c._pinned = null;
+    c._lastSeries = null;
+    c.lastView = null;
+    c.dirty = true;
+    if (c._tip) c._tip.hidden = true;
+    if (c._inspectBar) c._inspectBar.hidden = true;
+    for (const s of c._subplots || []) {
+      s.chart.data = [new Float64Array(0), ...s.series.map(() => new Float64Array(0))];
+      s.chart.scales.x = { min: 0, max: c._xMax };
+      s.envelopes = [];
+      s.offscreen = [];
+      s.chart.cursor = { left: -10, top: -10, idx: null };
+      s.chart.redraw();
+    }
+  }
+
   destroy() {
     this._core.destroy();
   }

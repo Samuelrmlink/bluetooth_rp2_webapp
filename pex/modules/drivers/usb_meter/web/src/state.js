@@ -1083,11 +1083,20 @@ export class UsbMeterStore {
         session.captureT0Us = desc.logTStartUs;
       }
       if (raw?.log_session_id && String(raw.log_session_id) !== session.logSessionId) {
-        session.logSessionId = String(raw.log_session_id);
-        session.captureT0Us = desc.logTStartUs > 0 ? desc.logTStartUs : 0;
-        session.initialBackfillDone = false;
-        session.liveSeamSealed = false;
-        this._ensureHist(session);
+        const nextSid = String(raw.log_session_id);
+        const hadPrev = !!session.logSessionId;
+        if (hadPrev) {
+          this._resetForNewLogSession(session, nextSid, {
+            preserveDesc: true,
+            silent: true,
+          });
+        } else {
+          session.logSessionId = nextSid;
+          session.captureT0Us = desc.logTStartUs > 0 ? desc.logTStartUs : 0;
+          session.initialBackfillDone = false;
+          session.liveSeamSealed = false;
+          this._ensureHist(session);
+        }
       }
       if (chChanged) {
         session.ring = new SampleRing(desc.channels, 4096);
@@ -1148,7 +1157,7 @@ export class UsbMeterStore {
     void reason;
   }
 
-  // Called only on explicit fresh START when meter was idle.
+  // Called on explicit fresh START or when rotating to a new SD log session.
   clearSessionRings(devId) {
     const session = this.meters.get(Number(devId));
     if (!session) return;
@@ -1171,6 +1180,65 @@ export class UsbMeterStore {
     this.selectedPd = -1;
     this.selectedUsb = -1;
     this.emit('samples');
+  }
+
+  _resetForNewLogSession(session, newSessionId = '', { preserveDesc = false, silent = false } = {}) {
+    if (!session || session.kind !== 'meter') return;
+    this.viewportLoader?.cancel(session.id);
+    this._clearBackfillTimers(session.devId);
+    this._cancelQueriesByKey(`viewport:${session.id}`, { cancelActive: true });
+    this._cancelQueriesByKey(`backfill:${session.devId}`, { cancelActive: true });
+    this._cancelQueriesByKey(`viewport-pd:${session.devId}`, { cancelActive: true });
+
+    session.ring.clear();
+    session.pdRing.clear();
+    session.usbRing.clear();
+    session.ringHoles = [];
+    session.captureT0Us = preserveDesc && session.desc.logTStartUs > 0 ? session.desc.logTStartUs : 0;
+    session.lastLiveUs = 0;
+    session.lastLivePerfMs = 0;
+    session.haveAdcSeq = false;
+    session.lastAdcSeq = 0;
+    session.lastAdcUs = 0;
+    session.dropWinStartMs = 0;
+    session.dropWinCount = 0;
+    session.adaptiveMaxSps = 0;
+    session.lastSampleWallMs = 0;
+    session.initialBackfillDone = false;
+    session.liveSeamSealed = false;
+    session.backlogBusy = false;
+    session.backlogNote = '';
+
+    const sid = String(newSessionId || '');
+    session.logSessionId = sid;
+    session.desc.logSessionId = sid;
+    if (!preserveDesc) {
+      session.desc.energyNwh = 0;
+      session.desc.chargeNah = 0;
+      session.desc.logTStartUs = 0;
+      session.desc.logTEndUs = 0;
+      session.desc.logSamples = 0;
+      session.desc.logBytes = 0;
+    }
+
+    if (session.hist) {
+      session.hist.dispose();
+      session.hist = null;
+    }
+    this._ensureHist(session);
+
+    session.pushSeq++;
+    session.stateSeq++;
+    if (this.selectedSourceId === session.id) {
+      this.selectedPd = -1;
+      this.selectedUsb = -1;
+      this.viewWindow = { fromUs: 0, toUs: 0 };
+    }
+    this.emit('session-reset');
+    if (!silent) {
+      this.emit('meters');
+      this.emit('samples');
+    }
   }
 
   _maybeEvictRing(session, incomingCount = 1) {
@@ -1353,8 +1421,8 @@ export class UsbMeterStore {
     if (!session) return;
     const batch = decodeSampleBatch(d, session.desc.channels);
     if (!batch.length) return;
-    if (d.energy_nwh !== undefined) session.desc.energyNwh = Number(d.energy_nwh) || session.desc.energyNwh;
-    if (d.charge_nah !== undefined) session.desc.chargeNah = Number(d.charge_nah) || session.desc.chargeNah;
+    if (d.energy_nwh !== undefined) session.desc.energyNwh = Number(d.energy_nwh) || 0;
+    if (d.charge_nah !== undefined) session.desc.chargeNah = Number(d.charge_nah) || 0;
 
     if (!session.captureT0Us && batch[0].tUs > 0) {
       session.captureT0Us = batch[0].tUs;
@@ -2545,17 +2613,118 @@ export class UsbMeterStore {
   async logControl(devId, action) {
     const m = this.meters.get(Number(devId));
     const serial = m?.desc?.serial || '';
-    const r = await this.ws.call('usb_meter.log_control', { serial, dev_id: Number(devId) || 0, action });
-    if (m && r && typeof r === 'object') {
-      if (r.rec_state) m.desc.recState = String(r.rec_state);
-      if (r.session_id) {
-        m.desc.logSessionId = String(r.session_id);
-        m.logSessionId = String(r.session_id);
+    const prevSid = m?.logSessionId || '';
+    const prevState = String(m?.desc?.recState || '').toLowerCase();
+
+    const callAct = async (act) => {
+      const res = await this.ws.call('usb_meter.log_control', { serial, dev_id: Number(devId) || 0, action: act });
+      if (res && typeof res === 'object' && res.error) {
+        const err = new Error(res.message || res.error);
+        err.code = String(res.error);
+        throw err;
       }
+      return res;
+    };
+
+    let r;
+    try {
+      r = await callAct(action);
+    } catch (err) {
+      // Backwards-compatibility fallback if talking to older firmware without `restart`
+      if (action === 'restart' && (err?.code === 'bad_action' || String(err?.message || '').includes('bad_action'))) {
+        if (prevState && prevState !== 'stopped') {
+          await callAct('stop');
+        }
+        for (let attempt = 0; attempt < 8; attempt++) {
+          try {
+            r = await callAct('start');
+            break;
+          } catch (startErr) {
+            if (attempt < 7 && (startErr?.code === 'busy' || String(startErr?.message || '').toLowerCase().includes('busy'))) {
+              await new Promise((res) => setTimeout(res, 180));
+              continue;
+            }
+            throw startErr;
+          }
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    if (m && r && typeof r === 'object') {
+      const nextSid = r.session_id ? String(r.session_id) : prevSid;
+      const startedFresh = Boolean(
+        r.new_session
+        || r.pending_restart
+        || action === 'restart'
+        || (nextSid && nextSid !== prevSid)
+        || (prevState === 'stopped' && (action === 'start' || action === 'resume')),
+      );
+      if (r.rec_state) m.desc.recState = String(r.rec_state);
+      if (startedFresh) {
+        this._resetForNewLogSession(m, nextSid, { preserveDesc: false, silent: true });
+      } else if (nextSid) {
+        m.desc.logSessionId = nextSid;
+        m.logSessionId = nextSid;
+      }
+      if (r.energy_nwh !== undefined) m.desc.energyNwh = Number(r.energy_nwh) || 0;
+      if (r.charge_nah !== undefined) m.desc.chargeNah = Number(r.charge_nah) || 0;
       m.stateSeq++;
       this.emit('meters');
+      if (startedFresh) this.emit('samples');
+      if (r.pending_restart) {
+        const t = setTimeout(() => {
+          if (!this._disposed && this.ws?.connected) this.refreshAll();
+        }, 250);
+        t.unref?.();
+      }
     }
     this.refreshAll();
+    return r;
+  }
+
+  async logRename(serial, sessionId, newName) {
+    const r = await this.ws.call('usb_meter.log_rename', {
+      serial: String(serial || ''),
+      session_id: String(sessionId || ''),
+      new_name: String(newName || ''),
+    });
+    if (r && typeof r === 'object' && r.error) {
+      const err = new Error(r.message || r.error);
+      err.code = String(r.error);
+      throw err;
+    }
+    const nextSid = String(r?.session_id || newName || '').trim();
+    if (nextSid && nextSid !== sessionId) {
+      if (Array.isArray(this.sdLogs?.sessions)) {
+        this.sdLogs = {
+          ...this.sdLogs,
+          sessions: this.sdLogs.sessions.map((s) => (
+            (s.serial || '') === (serial || '') && s.session_id === sessionId
+              ? { ...s, session_id: nextSid }
+              : s
+          )),
+        };
+      }
+      const oldId = `sd:${serial || ''}/${sessionId}`;
+      const newId = `sd:${serial || ''}/${nextSid}`;
+      const opened = this.offlineSessions.get(oldId);
+      if (opened) {
+        this.offlineSessions.delete(oldId);
+        opened.id = newId;
+        opened.sessionId = nextSid;
+        opened.logSessionId = nextSid;
+        opened.name = `${opened.meta?.model || opened.serial || 'SD'} · ${nextSid}`;
+        if (opened.meta) opened.meta = { ...opened.meta, session_id: nextSid };
+        if (opened.desc) opened.desc.logSessionId = nextSid;
+        this.offlineSessions.set(newId, opened);
+        if (this.selectedSourceId === oldId) this.selectedSourceId = newId;
+        this.emit('offline');
+      }
+      this.emit('logs');
+    }
+    this.refreshSdLogs(false).catch(() => {});
     return r;
   }
 

@@ -1063,7 +1063,7 @@ test('ViewportLoader: coarse-first overview + newest-first order:desc + GraphWin
   gWin._confirm = async () => { confirmed++; return true; };
   await gWin._onMenuAction('rec-restart');
   assert.equal(confirmed, 2);
-  assert.ok(logActions.includes('start'), 'confirming Restart Recording restarts recording');
+  assert.ok(logActions.includes('restart'), 'confirming Restart Recording sends atomic restart');
   store.logControl = origLogCtrl;
 
   // Unticking 'raw' and 't1s' restricts effectiveTiersMask to t10s | t1m

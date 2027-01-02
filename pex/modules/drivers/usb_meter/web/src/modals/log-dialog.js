@@ -55,6 +55,28 @@ export function sessionSizeBytes(r) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+export function sessionEnergyNwh(r) {
+  if (!r) return null;
+  const raw = r.energy_nwh ?? r.energyNwh;
+  if (raw === undefined || raw === null) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  if (r.has_energy === false && n === 0) return null;
+  if (r.has_energy === undefined && n === 0) return null;
+  return n;
+}
+
+export function fmtWh(energyNwh) {
+  if (energyNwh === null || energyNwh === undefined || !Number.isFinite(Number(energyNwh))) return '--';
+  const wh = Number(energyNwh) * 1e-9;
+  const abs = Math.abs(wh);
+  if (abs < 0.001) return `${(wh * 1000).toFixed(2)}mWh`;
+  if (abs < 0.1) return `${(wh * 1000).toFixed(1)}mWh`;
+  if (abs < 10) return `${wh.toFixed(2)}Wh`;
+  if (abs < 100) return `${wh.toFixed(1)}Wh`;
+  return `${Math.round(wh)}Wh`;
+}
+
 export function nextSessionSort(cur, key) {
   if (!key) return { key: null, dir: 'asc' };
   if (cur?.key !== key) return { key, dir: 'asc' };
@@ -83,6 +105,13 @@ export function sortSessionEntries(rows, sort = null) {
       else if (ad <= 0) return 1; // keep unknown durations at the bottom
       else if (bd <= 0) return -1;
       else cmp = ad - bd;
+    } else if (key === 'energy') {
+      const ae = sessionEnergyNwh(a.row);
+      const be = sessionEnergyNwh(b.row);
+      if (ae === null && be === null) cmp = 0;
+      else if (ae === null) return 1; // keep unknown Wh at the bottom
+      else if (be === null) return -1;
+      else cmp = ae - be;
     } else if (key === 'size') {
       cmp = sessionSizeBytes(a.row) - sessionSizeBytes(b.row);
     }
@@ -99,8 +128,9 @@ const SVG_SD_CARD = `<svg class="um-store-ico um-store-sd" data-storage="sd" vie
 // Generic SPI flash QFP IC chip SVG (square body with leads on all 4 sides)
 const SVG_QFP_CHIP = `<svg class="um-store-ico um-store-flash" data-storage="flash" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-label="Internal flash" role="img"><title>Internal flash</title><rect x="4" y="4" width="8" height="8" rx="1"/><line x1="6" y1="1.5" x2="6" y2="4"/><line x1="8" y1="1.5" x2="8" y2="4"/><line x1="10" y1="1.5" x2="10" y2="4"/><line x1="6" y1="12" x2="6" y2="14.5"/><line x1="8" y1="12" x2="8" y2="14.5"/><line x1="10" y1="12" x2="10" y2="14.5"/><line x1="1.5" y1="6" x2="4" y2="6"/><line x1="1.5" y1="8" x2="4" y2="8"/><line x1="1.5" y1="10" x2="4" y2="10"/><line x1="12" y1="6" x2="14.5" y2="6"/><line x1="12" y1="8" x2="14.5" y2="8"/><line x1="12" y1="10" x2="14.5" y2="10"/></svg>`;
 
-// Action button icons (Open in Graph, Export, Delete)
+// Action button icons (Open in Graph, Rename, Export, Delete)
 const SVG_OPEN = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12.5V3.5"/><path d="M2 12.5h12"/><path d="M4.2 10.2l2.6-3.2 2.4 1.8 4-4.8"/></svg>`;
+const SVG_RENAME = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.3l2.4 2.4-7.8 7.8-3 .6.6-3 7.8-7.8z"/></svg>`;
 const SVG_EXPORT = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5"/><path d="M5 7.2L8 10.2l3-3"/><path d="M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5"/></svg>`;
 const SVG_TRASH = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h11"/><path d="M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4"/><path d="M4 4.2l.7 9a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.7-9"/><line x1="6.7" y1="6.8" x2="6.7" y2="11.5"/><line x1="9.3" y1="6.8" x2="9.3" y2="11.5"/></svg>`;
 
@@ -112,6 +142,8 @@ export class LogDialog {
     this._uid = ++dlgSeq;
     this._fallbackExportDlg = null;
     this._sort = { key: null, dir: 'asc' };
+    this._renaming = null; // { serial, sessionId } | null
+    this._renameBusy = false;
 
     const body = document.createElement('div');
     body.className = 'pd-dlg um-log-body';
@@ -194,7 +226,7 @@ export class LogDialog {
       if (!this._dlg?.isOpen) return;
       if (reason === 'list' || reason === 'logs' || reason === 'logcfg' || reason === 'meters') {
         this._paintDevice();
-        this._paintSessions();
+        if (!this._renaming) this._paintSessions();
         this._paintUsage();
       }
     });
@@ -230,6 +262,31 @@ export class LogDialog {
       el.addEventListener('change', () => this._applyClient());
     }
 
+    this._q('sessions').addEventListener('dblclick', (e) => {
+      const nameEl = e.target.closest?.('.um-sess-name');
+      if (!nameEl || this._renaming) return;
+      const tr = nameEl.closest?.('tr[data-sess-idx]');
+      if (!tr) return;
+      const idx = Number(tr.dataset.sessIdx);
+      const s = this.store.sdLogs.sessions[idx];
+      if (!s || s.active) return;
+      this._beginRename(s);
+    });
+
+    this._q('sessions').addEventListener('keydown', (e) => {
+      const inp = e.target.closest?.('.um-sess-rename-in');
+      if (!inp) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._commitRename(inp.value);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._cancelRename();
+      }
+    });
+
     this._q('sessions').addEventListener('click', async (e) => {
       const sortBtn = e.target.closest?.('[data-sort]');
       if (sortBtn) {
@@ -239,6 +296,26 @@ export class LogDialog {
         this._paintSessions();
         const nextBtn = this._q('sessions')?.querySelector?.(`[data-sort="${key}"]`);
         nextBtn?.focus?.({ preventScroll: true });
+        return;
+      }
+
+      if (e.target.closest?.('[data-rename-ok]')) {
+        const inp = this._q('sessions')?.querySelector?.('.um-sess-rename-in');
+        await this._commitRename(inp?.value ?? '');
+        return;
+      }
+      if (e.target.closest?.('[data-rename-cancel]')) {
+        this._cancelRename();
+        return;
+      }
+
+      const renBtn = e.target.closest?.('[data-rename]');
+      if (renBtn) {
+        if (renBtn.disabled) return;
+        const idx = Number(renBtn.dataset.rename);
+        const s = this.store.sdLogs.sessions[idx];
+        if (!s || s.active) return;
+        this._beginRename(s);
         return;
       }
 
@@ -342,7 +419,59 @@ export class LogDialog {
     this.store.refreshSdLogs(false);
   }
 
+  _beginRename(s) {
+    if (!s || s.active) return;
+    this._renaming = { serial: s.serial || '', sessionId: s.session_id };
+    this._paintSessions();
+    const inp = this._q('sessions')?.querySelector?.('.um-sess-rename-in');
+    if (inp) {
+      inp.focus?.({ preventScroll: true });
+      inp.select?.();
+    }
+  }
+
+  _cancelRename() {
+    const prev = this._renaming;
+    this._renaming = null;
+    this._paintSessions();
+    if (prev) {
+      const rows = this.store.sdLogs?.sessions || [];
+      const idx = rows.findIndex((r) => (r.serial || '') === prev.serial && r.session_id === prev.sessionId);
+      if (idx >= 0) {
+        this._q('sessions')?.querySelector?.(`[data-rename="${idx}"]`)?.focus?.({ preventScroll: true });
+      }
+    }
+  }
+
+  async _commitRename(rawName) {
+    if (!this._renaming || this._renameBusy) return;
+    const { serial, sessionId } = this._renaming;
+    const next = String(rawName ?? '').trim();
+    if (!next || next === sessionId) {
+      this._cancelRename();
+      return;
+    }
+    this._renameBusy = true;
+    const inp = this._q('sessions')?.querySelector?.('.um-sess-rename-in');
+    if (inp) inp.disabled = true;
+    try {
+      await this.store.logRename(serial, sessionId, next);
+      this._renaming = null;
+      this._paintSessions();
+    } catch (err) {
+      toast(`Rename failed: ${err?.message || err}`);
+      if (inp) {
+        inp.disabled = false;
+        inp.focus?.({ preventScroll: true });
+        inp.select?.();
+      }
+    } finally {
+      this._renameBusy = false;
+    }
+  }
+
   close() {
+    this._renaming = null;
     this._dlg.close();
   }
 
@@ -435,6 +564,7 @@ export class LogDialog {
     const bodyRows = sorted.map(({ row: r, origIdx: idx }) => {
       const durUs = sessionDurationUs(r);
       const durText = fmtHMSDuration(durUs);
+      const whText = fmtWh(sessionEnergyNwh(r));
       const sizeText = fmtBytes(sessionSizeBytes(r));
       const isSd = !r.source || r.source === 'sd';
       const storageSvg = isSd ? SVG_SD_CARD : SVG_QFP_CHIP;
@@ -442,17 +572,32 @@ export class LogDialog {
         ? '<span class="um-rec-dot" title="Recording" aria-label="Recording"></span>'
         : '';
       const metaTip = [r.session_id, r.model, r.serial].filter(Boolean).join(' · ');
-      const delDis = r.active ? ' disabled' : '';
+      const disActive = r.active ? ' disabled' : '';
+      const isEditing = !!(
+        this._renaming
+        && this._renaming.serial === (r.serial || '')
+        && this._renaming.sessionId === r.session_id
+      );
 
-      return `<tr class="um-sess-row${r.active ? ' is-active' : ''}" data-sess-idx="${idx}">`
+      const idCellHtml = isEditing
+        ? `<span class="um-sess-rename-wrap">`
+            + `<input type="text" class="um-sess-rename-in um-mono" maxlength="31" value="${esc(r.session_id)}" aria-label="New session name">`
+            + `<button type="button" class="pane-btn um-sess-act um-sess-ren-ok" data-rename-ok title="Save name" aria-label="Save name">✓</button>`
+            + `<button type="button" class="pane-btn um-sess-act um-sess-ren-cancel" data-rename-cancel title="Cancel rename" aria-label="Cancel rename">✕</button>`
+          + `</span>`
+        : `<span class="um-sess-id-wrap">${storageSvg}<span class="um-sess-name um-mono">${esc(r.session_id)}</span></span>`;
+
+      return `<tr class="um-sess-row${r.active ? ' is-active' : ''}${isEditing ? ' is-renaming' : ''}" data-sess-idx="${idx}">`
         + `<td class="um-sess-rec">${recCell}</td>`
-        + `<td class="um-sess-id" title="${esc(metaTip)}"><span class="um-sess-id-wrap">${storageSvg}<span class="um-sess-name um-mono">${esc(r.session_id)}</span></span></td>`
+        + `<td class="um-sess-id" title="${esc(metaTip)}">${idCellHtml}</td>`
         + `<td class="um-sess-dur um-mono">${esc(durText)}</td>`
+        + `<td class="um-sess-wh um-mono">${esc(whText)}</td>`
         + `<td class="um-sess-size um-mono">${esc(sizeText)}</td>`
         + `<td class="um-sess-act-cell"><span class="um-sess-acts">`
           + `<button type="button" class="pane-btn um-sess-act um-sess-open" data-open="${idx}" title="Open in Graph" aria-label="Open session in Graph">${SVG_OPEN}</button>`
+          + `<button type="button" class="pane-btn um-sess-act um-sess-ren" data-rename="${idx}"${disActive} title="Rename session" aria-label="Rename session">${SVG_RENAME}</button>`
           + `<button type="button" class="pane-btn um-sess-act um-sess-exp" data-export="${idx}" title="Export CSV…" aria-label="Export session">${SVG_EXPORT}</button>`
-          + `<button type="button" class="pane-btn um-sess-act um-sess-del" data-del="${idx}"${delDis} title="Delete session" aria-label="Delete session">${SVG_TRASH}</button>`
+          + `<button type="button" class="pane-btn um-sess-act um-sess-del" data-del="${idx}"${disActive} title="Delete session" aria-label="Delete session">${SVG_TRASH}</button>`
         + `</span></td>`
         + `</tr>`;
     }).join('');
@@ -462,6 +607,7 @@ export class LogDialog {
         + `<col class="um-sess-col-rec">`
         + `<col class="um-sess-col-id">`
         + `<col class="um-sess-col-dur">`
+        + `<col class="um-sess-col-wh">`
         + `<col class="um-sess-col-size">`
         + `<col class="um-sess-col-act">`
       + `</colgroup>`
@@ -469,6 +615,7 @@ export class LogDialog {
         + `<th class="um-sess-th-rec" scope="col" aria-label="Status"></th>`
         + `<th class="um-sess-th-id" scope="col" aria-sort="${ariaSort('name')}"><button type="button" class="um-sess-sort${this._sort?.key === 'name' ? ' is-sorted' : ''}" data-sort="name">Name${sortArrow('name')}</button></th>`
         + `<th class="um-sess-th-dur" scope="col" aria-sort="${ariaSort('duration')}"><button type="button" class="um-sess-sort um-sess-sort-r${this._sort?.key === 'duration' ? ' is-sorted' : ''}" data-sort="duration">Length${sortArrow('duration')}</button></th>`
+        + `<th class="um-sess-th-wh" scope="col" aria-sort="${ariaSort('energy')}"><button type="button" class="um-sess-sort um-sess-sort-r${this._sort?.key === 'energy' ? ' is-sorted' : ''}" data-sort="energy">Wh${sortArrow('energy')}</button></th>`
         + `<th class="um-sess-th-size" scope="col" aria-sort="${ariaSort('size')}"><button type="button" class="um-sess-sort um-sess-sort-r${this._sort?.key === 'size' ? ' is-sorted' : ''}" data-sort="size">Size${sortArrow('size')}</button></th>`
         + `<th class="um-sess-th-act" scope="col" aria-label="Actions"></th>`
       + `</tr></thead>`
