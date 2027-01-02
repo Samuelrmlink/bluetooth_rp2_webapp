@@ -612,7 +612,7 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
         }
     }
 
-    if (n_emit > 0 || s->rb_dirty != 0 || s->force_emit) {
+    if (n_emit > 0 || s->rb_dirty != 0) {
         uint32_t next_seq = s->seq + 1;
         anker_emit em = s_emit_ops;
         pex_jw_t w;
@@ -665,6 +665,7 @@ static void publish(sess_t *s, const uint8_t *body, size_t n) {
 
     s->sample_ms = now;
     s->have_sample = 1;
+    s->force_emit = 0;
     if ((now - s->last_emit_ms) >= ANKER_HB_MS) {
         pex_jw_t w;
         pex_jw_init(&w, s_io.emit, sizeof s_io.emit);
@@ -1897,6 +1898,9 @@ static void on_stream_result(sess_t *s, int ok) {
             pex_log(PEX_LOG_WARN, "anker: set %s failed", j->field);
         }
         s->force_emit = 1;
+        if (s->polling) {
+            s->next_poll = pex_ms() + 150u;
+        }
         if (s->qn) {
             s->qh = (uint8_t)((s->qh + 1) % 4);
             s->qn--;

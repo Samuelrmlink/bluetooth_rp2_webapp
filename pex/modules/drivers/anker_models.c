@@ -167,7 +167,7 @@ int anker_model_poll(int id, uint16_t *ft, uint16_t *op, uint16_t *want, uint32_
     if (ft) { *ft = 0x000F; }
     if (op) { *op = 0x0040; }
     if (want) { *want = 0x0840; }
-    if (period_ms) { *period_ms = 5000; }
+    if (period_ms) { *period_ms = 1500; }
     return 1;
 }
 
