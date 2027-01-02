@@ -803,6 +803,31 @@ test('Stepper holdRepeat: steps visually while held and invokes onChange once on
   win.dispatchEvent(ptrEv('pointercancel'));
   assert.deepEqual(committed, [heldVal, beforeTap + 100, beforeCancel + 100]);
 
+  // Hold-to-repeat + delayed synthetic click suppression (iOS Safari touch latency)
+  const tapCommits = [];
+  const tapSt = createStepper({
+    value: 700, min: 100, max: 1300, step: 50, unit: 'W',
+    onChange: (v) => tapCommits.push(v),
+  });
+  doc.body.appendChild(tapSt.el);
+  const dec = tapSt.el.querySelector('.btgw-step-dec');
+  dec.dispatchEvent(ptrEv('pointerdown'));
+  assert.equal(tapSt.isEditing, true, 'isEditing is true while holding pointer');
+  tapSt.el.dispatchEvent(ptrEv('pointerup'));
+  assert.equal(tapSt.isEditing, false);
+  assert.equal(tapSt.get(), 650);
+  // Delayed synthetic click 120ms later (e.g. iOS Safari) must NOT double-step
+  await new Promise((r) => setTimeout(r, 120));
+  dec.dispatchEvent(clickEv());
+  assert.equal(tapSt.get(), 650, 'delayed synthetic click after pointerup must not double-step');
+  assert.deepEqual(tapCommits, [650]);
+  // Deliberate second tap via pointerdown+pointerup steps cleanly to 600
+  dec.dispatchEvent(ptrEv('pointerdown'));
+  tapSt.el.dispatchEvent(ptrEv('pointerup'));
+  assert.equal(tapSt.get(), 600);
+  assert.deepEqual(tapCommits, [650, 600]);
+  tapSt.destroy();
+
   st.destroy();
 });
 

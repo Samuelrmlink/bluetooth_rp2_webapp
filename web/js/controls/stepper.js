@@ -91,7 +91,7 @@ export class Stepper {
     this.set(Object.prototype.hasOwnProperty.call(opts, 'value') ? opts.value : null);
   }
 
-  get isEditing() { return this._editMode !== null; }
+  get isEditing() { return this._editMode !== null || this._hold !== null; }
 
   _prec(extra = 0) {
     return Math.min(10, Math.max(
@@ -245,7 +245,7 @@ export class Stepper {
     if (fromUp) {
       this._suppressClick = true;
       clearTimeout(this._suppressTimer);
-      this._suppressTimer = setTimeout(() => { this._suppressClick = false; this._suppressTimer = 0; }, 50);
+      this._suppressTimer = setTimeout(() => { this._suppressClick = false; this._suppressTimer = 0; }, 400);
     }
     if (this._val !== startVal) this._onChange?.(this._val);
   }
@@ -258,6 +258,9 @@ export class Stepper {
     const info = this._dirInfo(btn);
     if (!info) return;
 
+    this._suppressClick = false;
+    clearTimeout(this._suppressTimer);
+    this._suppressTimer = 0;
     this._clearEditForPointer();
     this._cancelHold();
     const startVal = this._val;

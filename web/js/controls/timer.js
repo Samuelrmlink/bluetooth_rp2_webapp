@@ -177,7 +177,7 @@ export class TimerControl {
     }
   }
 
-  get isEditing() { return this._editMode !== null; }
+  get isEditing() { return this._editMode !== null || this._hold !== null; }
 
   _clamp(n) { return Math.max(this._min, Math.min(this._max, Math.round(Number(n) || 0))); }
 
@@ -299,7 +299,7 @@ export class TimerControl {
     if (fromUp) {
       this._suppressClick = true;
       clearTimeout(this._suppressTimer);
-      this._suppressTimer = setTimeout(() => { this._suppressClick = false; this._suppressTimer = 0; }, 50);
+      this._suppressTimer = setTimeout(() => { this._suppressClick = false; this._suppressTimer = 0; }, 400);
     }
     const finalVal = this._liveSeconds();
     this._syncAutoTick();
@@ -312,6 +312,9 @@ export class TimerControl {
     if (!btn || btn.disabled) return;
     const delta = Number(btn.getAttribute('data-tmr-delta'));
     if (!delta) return;
+    this._suppressClick = false;
+    clearTimeout(this._suppressTimer);
+    this._suppressTimer = 0;
     this._clearActiveEdit(false);
     const startVal = this._liveSeconds();
     this._applyDelta(delta);

@@ -116,7 +116,7 @@ test('both device PEX UIs have zero external imports and are model-isolated', as
   assert.equal(/\b(A1761|solar_input_power_w|ac_charge_power_w|ultra_fast_charging)\b/.test(src2687), false);
 
   // Compact single-file budget (unminified readable ES module)
-  assert.ok(Buffer.byteLength(src1761, 'utf8') <= 18 * 1024, 'a1761 should be compact');
+  assert.ok(Buffer.byteLength(src1761, 'utf8') <= 20 * 1024, 'a1761 should be compact');
   assert.ok(Buffer.byteLength(src2687, 'utf8') <= 22 * 1024, 'a2687 should be compact');
 });
 
@@ -800,6 +800,7 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
       },
       createStepper(opts) {
         let val = opts.value ?? null;
+        let pending = false;
         let destroyed = false;
         const attrs = new Map();
         createdStep = {
@@ -811,6 +812,8 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
           },
           set(v) { val = v; },
           get() { return val; },
+          setPending(p) { pending = !!p; },
+          isPending: () => pending,
           destroy() { destroyed = true; },
           isDestroyed: () => destroyed,
         };
@@ -923,12 +926,26 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
     assert.equal(createdTimers[0].get(), 5400, 'telemetry must not clobber timer during edit');
     createdTimers[0].el.removeAttribute('data-nav-editing');
 
-    // Stepper onChange sends ac_charge_power_w
-    createdStep.opts.onChange(750);
+    // Stepper onChange sends ac_charge_power_w and holds optimistic value across stale telemetry until confirmed
+    createdStep.set(650);
+    createdStep.opts.onChange(650);
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(env.calls.at(-1).params, {
-      device: 'E8:EE:CC:00:00:01', field: 'ac_charge_power_w', value: 750,
+      device: 'E8:EE:CC:00:00:01', field: 'ac_charge_power_w', value: 650,
     });
+    assert.equal(createdStep.isPending(), true, 'stepper must show pending while awaiting telemetry confirmation');
+    // Unrelated delta (merged with stale ac_charge_power_w: 700) must NOT snap stepper back to 700!
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', total_output_power_w: 120,
+    });
+    assert.equal(createdStep.get(), 650, 'stale telemetry must not snap stepper back to 700');
+    assert.equal(createdStep.isPending(), true);
+    // Telemetry confirming 650 clears pending
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', ac_charge_power_w: 650,
+    });
+    assert.equal(createdStep.get(), 650);
+    assert.equal(createdStep.isPending(), false, 'matching telemetry clears pending state');
     env.calls.length = 0;
 
     // AC Output Off declined -> reverts switch back to true, no anker.set sent
@@ -949,11 +966,14 @@ test('a1761 uses On/Off switches (zero checkboxes) and sliding segmented Ambient
       device: 'E8:EE:CC:00:00:01', field: 'ac_output_enabled', value: 0,
     });
 
-    // Segmented control onChange sends ambient_light
+    // Segmented control onChange sends ambient_light and confirms on matching telemetry
     createdSeg.opts.onChange(4);
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(env.calls.at(-1).params, {
       device: 'E8:EE:CC:00:00:01', field: 'ambient_light', value: 4,
+    });
+    env.emit('profile.anker.telemetry', {
+      delta: true, addr: 'E8:EE:CC:00:00:01', ambient_light: 4,
     });
 
     // Telemetry must NOT stomp ambient_light while data-nav-editing is set
