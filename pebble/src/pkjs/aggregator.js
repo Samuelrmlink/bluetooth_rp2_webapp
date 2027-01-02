@@ -15,6 +15,7 @@ var BoardClient = bcMod.BoardClient;
 var DECK_STORAGE_KEY = 'btgw-pui-deck';
 var HOME_SOFT_CAP = 920;
 var HOME_HARD_CAP = 948;
+var MULTI_GRACE_MS = 650;
 
 var POWER_PROFILES = {
   eco:      { homeMs: 6000, graphMs: 2000, idleMs: 15000 },
@@ -69,6 +70,8 @@ function PuiAggregator(opts) {
   this.treeRev = 1;
 
   this._homeTimer = null;
+  this._homeGraceTimer = null;
+  this._rootGraceTimer = null;
   this._lastWidgetVals = {}; // key: "mod/wid" -> JSON string of v
   this._iconOwner = {};      // hash -> boardIdx
   this._iconCache = {};      // hash -> { h, w, h_px, fmt, d }
@@ -130,9 +133,16 @@ PuiAggregator.prototype._errorReply = function (reqId, raw, fallbackCode) {
   if (raw && typeof raw === 'object' && raw.ok === false) {
     var out = cloneJson(raw);
     out.id = reqId;
+    if (out.error && !out.error.message) {
+      if (out.error.code === 'unknown_op') out.error.message = 'No pebble_ui';
+      else if (out.error.code === 'offline') out.error.message = this.isMulti() ? 'Boards offline' : 'Board offline';
+    }
     return out;
   }
-  return { id: reqId, ok: false, error: { code: fallbackCode || 'offline' } };
+  var code = fallbackCode || 'offline';
+  var msg = (code === 'offline') ? (this.isMulti() ? 'Boards offline' : 'Board offline')
+    : (code === 'unknown_op' ? 'No pebble_ui' : code);
+  return { id: reqId, ok: false, error: { code: code, message: msg } };
 };
 
 PuiAggregator.prototype.isMulti = function () {
@@ -312,6 +322,17 @@ PuiAggregator.prototype._stopHomePoll = function () {
     this._clearTimeout(this._homeTimer);
     this._homeTimer = null;
   }
+  if (this._homeGraceTimer) {
+    this._clearTimeout(this._homeGraceTimer);
+    this._homeGraceTimer = null;
+  }
+};
+
+PuiAggregator.prototype._clearRootGrace = function () {
+  if (this._rootGraceTimer) {
+    this._clearTimeout(this._rootGraceTimer);
+    this._rootGraceTimer = null;
+  }
 };
 
 PuiAggregator.prototype._scheduleHomePoll = function () {
@@ -338,6 +359,7 @@ PuiAggregator.prototype.unfocusAll = function (sendClose) {
 PuiAggregator.prototype.pause = function () {
   this.paused = true;
   this._stopHomePoll();
+  this._clearRootGrace();
   for (var i = 0; i < this.boards.length; i++) {
     this.boards[i].pause();
   }
@@ -403,7 +425,7 @@ PuiAggregator.prototype.hasAnySocket = function () {
 };
 
 PuiAggregator.prototype.hasAnyTimer = function () {
-  if (this._homeTimer) return true;
+  if (this._homeTimer || this._homeGraceTimer || this._rootGraceTimer) return true;
   for (var i = 0; i < this.boards.length; i++) {
     if (this.boards[i].hasTimers()) return true;
   }
@@ -508,20 +530,49 @@ PuiAggregator.prototype._parseHaveWidgets = function (params) {
   return { map: map, perBoard: perBoard };
 };
 
-PuiAggregator.prototype._fetchAllHomes = function (havePerBoard, cb) {
+PuiAggregator.prototype._fetchAllHomes = function (havePerBoard, cb, opts) {
   var self = this;
   var n = this.boards.length;
   if (n === 0) {
     cb([]);
     return;
   }
+  opts = opts || {};
   var done = 0;
+  var settled = false;
   var results = new Array(n);
+
+  function clearGrace() {
+    if (self._homeGraceTimer) {
+      self._clearTimeout(self._homeGraceTimer);
+      self._homeGraceTimer = null;
+    }
+  }
+
+  function finishNow() {
+    if (settled) return;
+    settled = true;
+    clearGrace();
+    cb(results);
+  }
 
   function onOne(idx, res) {
     results[idx] = res;
     done++;
-    if (done === n) cb(results);
+    if (done === n) {
+      if (!settled) {
+        finishNow();
+      } else if (res && opts.onLate) {
+        opts.onLate(idx, res, results);
+      }
+      return;
+    }
+    if (!settled && res && opts.graceMs > 0 && !self._homeGraceTimer) {
+      self._homeGraceTimer = self._setTimeout(function () {
+        self._homeGraceTimer = null;
+        if (!self.paused) finishNow();
+      }, opts.graceMs);
+    }
   }
 
   for (var i = 0; i < n; i++) {
@@ -623,7 +674,7 @@ PuiAggregator.prototype._pollHomeDiff = function () {
       patch.w = [it.mod, it.wid];
       self._sendFrame(JSON.stringify({ evt: 'pui.patch', data: patch }));
     }
-    if (newKeySeen && self.isMulti()) {
+    if (newKeySeen) {
       self.treeRev++;
       self._sendFrame(JSON.stringify({ evt: 'pui.tree', data: { rev: self.treeRev } }));
     }
@@ -637,9 +688,14 @@ PuiAggregator.prototype._handleOpenMergedRoot = function (reqId, haveHash, reply
   var self = this;
   var n = this.boards.length;
   var done = 0;
+  var settled = false;
   var boardRows = new Array(n);
+  this._clearRootGrace();
 
   function finish() {
+    if (settled) return;
+    settled = true;
+    self._clearRootGrace();
     var totalRows = 0;
     var i, j;
     for (i = 0; i < n; i++) {
@@ -724,13 +780,26 @@ PuiAggregator.prototype._handleOpenMergedRoot = function (reqId, haveHash, reply
     }
   }
 
+  function onRootOne(idx, menu) {
+    boardRows[idx] = menu;
+    done++;
+    if (done === n) {
+      if (!settled) finish();
+      return;
+    }
+    if (!settled && menu && !self._rootGraceTimer) {
+      self._rootGraceTimer = self._setTimeout(function () {
+        self._rootGraceTimer = null;
+        if (!self.paused) finish();
+      }, MULTI_GRACE_MS);
+    }
+  }
+
   for (var i = 0; i < n; i++) {
     (function (idx) {
       var b = self.boards[idx];
       if (!b.canPollNow()) {
-        boardRows[idx] = b.online ? b.rootMenu : null;
-        done++;
-        if (done === n) finish();
+        onRootOne(idx, b.online ? b.rootMenu : null);
         return;
       }
       b.callOp('pui.open', { path: '/', have: b.rootHash || 0, stream: false }, function (err, res) {
@@ -739,12 +808,10 @@ PuiAggregator.prototype._handleOpenMergedRoot = function (reqId, haveHash, reply
             b.rootHash = res.hash || 0;
             b.rootMenu = res.s;
           }
-          boardRows[idx] = b.rootMenu;
+          onRootOne(idx, b.rootMenu);
         } else {
-          boardRows[idx] = null;
+          onRootOne(idx, null);
         }
-        done++;
-        if (done === n) finish();
       });
     })(i);
   }
@@ -848,8 +915,17 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
 
   if (op === 'pui.home') {
     this.unfocusAll(true);
+    this._stopHomePoll();
     this.viewMode = 'home';
     var parsedHave = this._parseHaveWidgets(params);
+    // If every board is currently in backoff, reset backoffs so an explicit pui.home probes fresh
+    var anyReady = false;
+    for (var bi0 = 0; bi0 < this.boards.length; bi0++) {
+      if (this.boards[bi0].canPollNow()) { anyReady = true; break; }
+    }
+    if (!anyReady) {
+      for (var bi1 = 0; bi1 < this.boards.length; bi1++) this.boards[bi1].resetBackoff();
+    }
 
     if (!this.isMulti()) {
       // Single-board pass-through over stateless HTTP POST /api/op (stream: false)
@@ -857,7 +933,9 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
       sp.stream = false;
       this.boards[0].callOp('pui.home', sp, function (err, res, raw) {
         if (err || !res) {
+          self._lastWidgetVals = {};
           replyCb(self._errorReply(id, raw, 'offline'));
+          self._scheduleHomePoll();
           return;
         }
         if (res.items) {
@@ -880,6 +958,7 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
         if (boardHomes[bi]) { anyOk = true; break; }
       }
       if (!anyOk) {
+        self._lastWidgetVals = {};
         replyCb(self._errorReply(id, null, 'offline'));
         self._scheduleHomePoll();
         return;
@@ -892,6 +971,13 @@ PuiAggregator.prototype.handleWatchRpc = function (req, replyCb) {
       var result = self._buildBudgetedHome(ordered, parsedHave.map);
       replyCb({ id: id, ok: true, result: result });
       self._scheduleHomePoll();
+    }, {
+      graceMs: MULTI_GRACE_MS,
+      onLate: function () {
+        if (self.paused || self.viewMode !== 'home') return;
+        self.treeRev++;
+        self._sendFrame(JSON.stringify({ evt: 'pui.tree', data: { rev: self.treeRev } }));
+      }
     });
     return;
   }

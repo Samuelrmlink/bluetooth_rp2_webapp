@@ -103,6 +103,7 @@ static struct {
   AppTimer   *g_load_timer;
   AppTimer   *open_timer;
   AppTimer   *menu_open_timer;
+  AppTimer   *home_retry_timer;
   AppTimer   *d_timer;
   AppTimer   *idle_timer;
 
@@ -131,6 +132,7 @@ static struct {
 
   /* Compact flags & small indices */
   uint8_t     home_sel;
+  uint8_t     home_state;      /* 0=loading, 1=loaded ok, 2=offline/error */
   uint8_t     scr_mode;
   uint8_t     util_kind;
   uint8_t     g_hold_streak;
@@ -389,7 +391,30 @@ static void schedule_icon_fetch(void) {
 }
 
 /* ---- PUI v1 Outbound RPC Builders ---- */
+static void home_retry_cb(void *ctx) {
+  (void)ctx;
+  s_st.home_retry_timer = NULL;
+  if (!s_st.is_idle && s_home.count == 0 && !s_st.scr_win &&
+      pui_transport_state() == PUI_LINK_READY) {
+    send_pui_home();
+  }
+}
+
+static __attribute__((noinline)) void home_empty_retry(void) {
+  if (pui_transport_state() == PUI_LINK_READY) {
+    if (pui_transport_kind() == PUI_XPORT_APPMESSAGE) pui_transport_send_ctl("retry");
+    send_pui_home();
+  } else {
+    pui_transport_reconnect();
+  }
+}
+
 static void send_pui_home(void) {
+  cancel_timer(&s_st.home_retry_timer);
+  if (s_home.count == 0) {
+    s_st.home_state = 0u;
+    if (s_st.home_layer) layer_mark_dirty(s_st.home_layer);
+  }
   GRect b = s_st.home_win ? layer_get_bounds(window_get_root_layer(s_st.home_win))
                           : GRect(0, 0, PBL_DISPLAY_WIDTH, PBL_DISPLAY_HEIGHT);
   uint32_t id = pui_transport_next_id();
@@ -1176,6 +1201,7 @@ static void scr_canvas_back(ClickRecognizerRef r, void *ctx) {
   graph_stop_nav();
   cancel_timer(&s_st.open_timer);
   cancel_timer(&s_st.menu_open_timer);
+  cancel_timer(&s_st.home_retry_timer);
   s_st.menu_open_path[0] = '\0';
   const char *prev = pui_nav_pop(&s_nav);
   if (prev && prev[0]) {
@@ -1475,6 +1501,7 @@ static void scr_win_unload(Window *w) {
   graph_stop_nav();
   cancel_timer(&s_st.open_timer);
   cancel_timer(&s_st.menu_open_timer);
+  cancel_timer(&s_st.home_retry_timer);
   s_st.menu_open_path[0] = '\0';
 #ifdef PUI_HAS_TOUCH
   cancel_timer(&s_scr_touch_timer);
@@ -2029,15 +2056,18 @@ static void home_draw(Layer *layer, GContext *ctx) {
 
   if (s_home.count == 0) {
     bool ready = (pui_transport_state() == PUI_LINK_READY);
+    static const char * const k_hl[3] = { "Loading...", "No devices", "Board offline" };
+    static const char * const k_st[3] = { "Syncing boards...", "Press SEL for Root", "UP: Retry  SEL: Root" };
+    uint8_t hs = s_st.home_state < 3u ? s_st.home_state : 1u;
     GColor dim = PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
     graphics_context_set_text_color(ctx, GColorWhite);
-    graphics_draw_text(ctx, ready ? "No devices" : "BTGW Client",
+    graphics_draw_text(ctx, ready ? k_hl[hs] : "BTGW Client",
                        pui_font(HOME_IS_LARGE ? 4 : 3),
                        GRect(pad, y + (HOME_IS_ROUND ? 22 : 16), b.size.w - 2 * pad, 46),
                        GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
     char st[48];
     if (ready) {
-      copy_str(st, sizeof(st), "Press SEL for Root");
+      copy_str(st, sizeof(st), k_st[hs]);
     } else {
       snprintf(st, sizeof(st), "%s\n%s", pui_transport_kind_str(), pui_transport_detail());
     }
@@ -2230,7 +2260,7 @@ static void home_draw(Layer *layer, GContext *ctx) {
 static void home_up(ClickRecognizerRef r, void *ctx) {
   (void)r; (void)ctx;
   note_user_activity();
-  if (s_home.count == 0) return;
+  if (s_home.count == 0) { home_empty_retry(); return; }
   s_st.home_sel = (s_st.home_sel == 0) ? (uint8_t)(s_home.count - 1) : (uint8_t)(s_st.home_sel - 1);
   if (s_st.home_layer) layer_mark_dirty(s_st.home_layer);
 }
@@ -2238,7 +2268,7 @@ static void home_up(ClickRecognizerRef r, void *ctx) {
 static void home_dn(ClickRecognizerRef r, void *ctx) {
   (void)r; (void)ctx;
   note_user_activity();
-  if (s_home.count == 0) return;
+  if (s_home.count == 0) { home_empty_retry(); return; }
   s_st.home_sel = (uint8_t)((s_st.home_sel + 1) % s_home.count);
   if (s_st.home_layer) layer_mark_dirty(s_st.home_layer);
 }
@@ -2436,6 +2466,8 @@ static void handle_screen_payload(const char *obj, size_t len, const char *fallb
   if (jget_t(s_ptr, s_len, "widgets", PUI_J_ARR, &wv) ||
       jget_t(s_ptr, s_len, "items", PUI_J_ARR, &wv)) {
     if (pui_parse_home(s_ptr, s_len, &s_home)) {
+      s_st.home_state = 1u;
+      cancel_timer(&s_st.home_retry_timer);
       if (s_st.home_sel >= s_home.count) s_st.home_sel = s_home.count ? (uint8_t)(s_home.count - 1) : 0;
       pui_cache_pins_sync_from_home(&s_home);
       if (has_v) pui_apply_values(vv.p, vv.len, NULL, &s_home);
@@ -2617,7 +2649,17 @@ static void on_pui_rx(const char *json, size_t len) {
       pui_jval_t ev;
       char err_msg[36] = {0};
       if (jget_t(json, len, "error", PUI_J_OBJ, &ev)) {
-        pui_json_get_str(ev.p, ev.len, "message", err_msg, sizeof(err_msg));
+        if (!pui_json_get_str(ev.p, ev.len, "message", err_msg, sizeof(err_msg))) {
+          pui_json_get_str(ev.p, ev.len, "code", err_msg, sizeof(err_msg));
+        }
+      }
+      if (rkind == RPC_HOME && s_home.count == 0) {
+        s_st.home_state = 2u;
+        cancel_timer(&s_st.home_retry_timer);
+        if (!s_st.is_idle && pui_transport_state() == PUI_LINK_READY) {
+          s_st.home_retry_timer = app_timer_register(5000, home_retry_cb, NULL);
+        }
+        refresh_active_ui();
       }
       show_toast(err_msg[0] ? err_msg : "RPC error", PUI_COLOR_RED, 2000);
       return;
@@ -2759,6 +2801,7 @@ static void on_link_state(pui_link_state_t st, pui_xport_kind_t kind) {
 #endif
     cancel_timer(&s_st.d_timer);
     cancel_timer(&s_st.open_timer);
+    cancel_timer(&s_st.home_retry_timer);
   }
   refresh_active_ui();
 }
@@ -2800,6 +2843,7 @@ static void deinit(void) {
   cancel_timer(&s_st.d_timer);
   cancel_timer(&s_st.open_timer);
   cancel_timer(&s_st.menu_open_timer);
+  cancel_timer(&s_st.home_retry_timer);
   graph_stop_nav();
   cancel_timer(&s_st.toast_timer);
   cancel_timer(&s_st.icon_timer);

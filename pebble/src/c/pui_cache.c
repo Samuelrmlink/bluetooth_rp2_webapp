@@ -1,5 +1,6 @@
 #include "pui_cache.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef PUI_HOST_TEST
@@ -94,8 +95,6 @@ typedef struct {
 
 static icon_ram_slot_t   s_icon_ram[PUI_ICON_RAM_SLOTS];
 static schema_ram_slot_t s_schema_ram[PUI_SCHEMA_RAM_SLOTS];
-static schema_flash_rec_t s_schema_flash_tmp;
-static icon_flash_rec_t   s_icon_flash_tmp;
 static uint32_t          s_lru_clock;
 static pui_cache_stats_t s_stats;
 static pui_settings_t    s_settings;
@@ -220,11 +219,15 @@ const uint8_t *pui_cache_icon_get(uint32_t hash) {
   /* Tier 2: Flash persist slot (direct-mapped by hash % 16) */
   uint32_t key = PUI_PERSIST_ICON_BASE + (hash % PUI_PERSIST_ICON_SLOTS);
   if (p_exists(key)) {
-    if (p_read(key, &s_icon_flash_tmp, sizeof(s_icon_flash_tmp)) == (int)sizeof(s_icon_flash_tmp) &&
-        s_icon_flash_tmp.hash == hash) {
-      uint8_t slot = icon_ram_insert(hash, s_icon_flash_tmp.bits);
-      s_stats.icon_flash_hits++;
-      return s_icon_ram[slot].bits;
+    icon_flash_rec_t *tmp = (icon_flash_rec_t *)malloc(sizeof(*tmp));
+    if (tmp) {
+      bool ok = (p_read(key, tmp, sizeof(*tmp)) == (int)sizeof(*tmp) && tmp->hash == hash);
+      uint8_t slot = ok ? icon_ram_insert(hash, tmp->bits) : 0u;
+      free(tmp);
+      if (ok) {
+        s_stats.icon_flash_hits++;
+        return s_icon_ram[slot].bits;
+      }
     }
   }
   s_stats.icon_misses++;
@@ -234,10 +237,13 @@ const uint8_t *pui_cache_icon_get(uint32_t hash) {
 void pui_cache_icon_put(uint32_t hash, const uint8_t bits[PUI_ICON_BYTES]) {
   if (hash == 0 || !bits) return;
   icon_ram_insert(hash, bits);
-  s_icon_flash_tmp.hash = hash;
-  memcpy(s_icon_flash_tmp.bits, bits, PUI_ICON_BYTES);
+  icon_flash_rec_t *tmp = (icon_flash_rec_t *)malloc(sizeof(*tmp));
+  if (!tmp) return;
+  tmp->hash = hash;
+  memcpy(tmp->bits, bits, PUI_ICON_BYTES);
   uint32_t key = PUI_PERSIST_ICON_BASE + (hash % PUI_PERSIST_ICON_SLOTS);
-  p_write(key, &s_icon_flash_tmp, sizeof(s_icon_flash_tmp));
+  p_write(key, tmp, sizeof(*tmp));
+  free(tmp);
 }
 
 uint8_t pui_cache_icon_ram_used(void) {
@@ -327,18 +333,23 @@ bool pui_cache_schema_get(const char *path, uint32_t *out_hash, char *out_json, 
   /* Tier 2: Flash persist slot */
   uint32_t key = PUI_PERSIST_SCHEMA_BASE + (ph % PUI_PERSIST_SCHEMA_SLOTS);
   if (p_exists(key)) {
-    int got = p_read(key, &s_schema_flash_tmp, sizeof(s_schema_flash_tmp));
-    if (got >= (int)(sizeof(uint32_t) * 2 + sizeof(uint16_t)) &&
-        s_schema_flash_tmp.path_hash == ph && s_schema_flash_tmp.len <= PUI_SCHEMA_FLASH_BYTES) {
-      schema_ram_insert(ph, s_schema_flash_tmp.schema_hash, s_schema_flash_tmp.json, s_schema_flash_tmp.len);
-      s_stats.schema_flash_hits++;
-      if (out_hash) *out_hash = s_schema_flash_tmp.schema_hash;
-      if (out_json && cap > 0) {
-        size_t n = s_schema_flash_tmp.len < cap - 1 ? s_schema_flash_tmp.len : cap - 1;
-        memcpy(out_json, s_schema_flash_tmp.json, n);
-        out_json[n] = '\0';
+    schema_flash_rec_t *tmp = (schema_flash_rec_t *)malloc(sizeof(*tmp));
+    if (tmp) {
+      int got = p_read(key, tmp, sizeof(*tmp));
+      bool ok = (got >= (int)(sizeof(uint32_t) * 2 + sizeof(uint16_t)) &&
+                 tmp->path_hash == ph && tmp->len <= PUI_SCHEMA_FLASH_BYTES);
+      if (ok) {
+        schema_ram_insert(ph, tmp->schema_hash, tmp->json, tmp->len);
+        s_stats.schema_flash_hits++;
+        if (out_hash) *out_hash = tmp->schema_hash;
+        if (out_json && cap > 0) {
+          size_t n = tmp->len < cap - 1 ? tmp->len : cap - 1;
+          memcpy(out_json, tmp->json, n);
+          out_json[n] = '\0';
+        }
       }
-      return true;
+      free(tmp);
+      if (ok) return true;
     }
   }
 
@@ -359,13 +370,15 @@ void pui_cache_schema_put(const char *path, uint32_t hash, const char *json, siz
 
   /* Persist compact schemas (<= 240 B) to Pebble flash; larger ones stay in RAM LRU */
   if (len <= PUI_SCHEMA_FLASH_BYTES) {
-    memset(&s_schema_flash_tmp, 0, sizeof(s_schema_flash_tmp));
-    s_schema_flash_tmp.path_hash = ph;
-    s_schema_flash_tmp.schema_hash = hash;
-    s_schema_flash_tmp.len = (uint16_t)len;
-    memcpy(s_schema_flash_tmp.json, json, len);
+    schema_flash_rec_t *tmp = (schema_flash_rec_t *)calloc(1, sizeof(*tmp));
+    if (!tmp) return;
+    tmp->path_hash = ph;
+    tmp->schema_hash = hash;
+    tmp->len = (uint16_t)len;
+    memcpy(tmp->json, json, len);
     uint32_t key = PUI_PERSIST_SCHEMA_BASE + (ph % PUI_PERSIST_SCHEMA_SLOTS);
-    p_write(key, &s_schema_flash_tmp, sizeof(uint32_t) * 2 + sizeof(uint16_t) + len);
+    p_write(key, tmp, sizeof(uint32_t) * 2 + sizeof(uint16_t) + len);
+    free(tmp);
   }
 }
 

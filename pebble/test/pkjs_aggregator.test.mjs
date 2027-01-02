@@ -1073,3 +1073,125 @@ test('Settings presets (.32 Fruit Jam, .23 RP2), HTTPS preservation, ID dedup, a
   assert.ok(modeMsg, 'Reconfiguring settings must push PUI_CFG_MODE');
   bridge.pauseAll();
 });
+
+// ---- Test 8: Single-Board Offline Recovery & Multi-Board Non-Blocking Early Reply ----
+
+test('Single-board pui.home offline recovery schedules poll and emits pui.tree when board returns', () => {
+  const clock = new VirtualClock();
+  const storage = new MemoryStorage();
+  const pushed = [];
+  const handlers = {
+    '10.255.255.32': {
+      offline: true,
+      onOp(op) {
+        if (op === 'pui.home') {
+          return {
+            deck: [['meter', 'm_0']],
+            items: [{
+              mod: 'meter', wid: 'm_0', title: 'KM003C', target: '/meter/m_0',
+              icon: 1, hash: 101, s: { el: [{ type: 'text' }] }, v: { t: [[0, '5.00V']] }
+            }]
+          };
+        }
+        return { ok: true };
+      }
+    }
+  };
+  const net = createMockNetwork(handlers);
+  const agg = new PuiAggregator({
+    boards: [{ id: 'b0', name: 'Fruit Jam', tag: 'FJ', host: '10.255.255.32', enabled: true }],
+    XMLHttpRequest: net.MockXHR,
+    WebSocket: net.MockWebSocket,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    now: clock.now,
+    storage,
+    sendFrame: (txt) => pushed.push(JSON.parse(txt))
+  });
+  agg.resume();
+
+  let reply = null;
+  agg.handleWatchRpc({ id: 201, op: 'pui.home', params: {} }, (r) => { reply = r; });
+  assert.equal(reply.id, 201);
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error.code, 'offline');
+  assert.equal(reply.error.message, 'Board offline');
+  assert.equal(agg.hasAnyTimer(), true, 'single-board offline pui.home must schedule recovery poll');
+
+  // Board comes back online; next home poll detects new device and pushes pui.tree!
+  handlers['10.255.255.32'].offline = false;
+  clock.advance(4500);
+  const treeEvt = pushed.find((m) => m.evt === 'pui.tree');
+  assert.ok(treeEvt, 'single-board recovery must emit pui.tree so watch reloads home');
+
+  // Subsequent explicit pui.home succeeds immediately even if board had been in backoff
+  agg.handleWatchRpc({ id: 202, op: 'pui.home', params: {} }, (r) => { reply = r; });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.result.items[0].title, 'KM003C');
+
+  agg.pause();
+  assert.equal(agg.hasAnyTimer(), false);
+});
+
+test('Multi-board pui.home and Root "/" reply within grace window when one board hangs (no 4s stall)', () => {
+  const clock = new VirtualClock();
+  const storage = new MemoryStorage();
+  const pushed = [];
+
+  class HangingXHR {
+    constructor() { this.readyState = 0; this.status = 0; this.responseText = ''; }
+    open(method, url) { this.url = url; this.host = url.replace(/^https?:\/\//i, '').split('/')[0]; }
+    setRequestHeader() {}
+    abort() { this.aborted = true; }
+    send(body) {
+      const req = JSON.parse(body);
+      if (this.host === '10.255.255.32') {
+        this.readyState = 4;
+        this.status = 200;
+        const result = req.op === 'pui.home'
+          ? { deck: [['meter', 'm_0']], items: [{ mod: 'meter', wid: 'm_0', title: 'KM003C', target: '/meter/m_0', icon: 1, hash: 101, s: { el: [{ type: 'text' }] }, v: { t: [[0, '5.0V']] } }] }
+          : { hit: false, path: '/', hash: 11, s: { kind: 'menu', title: 'BTGW Root', rows: [{ id: 0, title: 'KM003C', open: '/meter/m_0' }] }, v: {} };
+        this.responseText = JSON.stringify({ id: req.id, ok: true, result });
+        if (this.onreadystatechange) this.onreadystatechange();
+      }
+      // 10.255.255.23 hangs silently until BoardClient's 4000 ms timeout fires!
+    }
+  }
+
+  const agg = new PuiAggregator({
+    boards: [
+      { id: 'b0', name: 'Fruit Jam', tag: 'FJ', host: '10.255.255.32', enabled: true },
+      { id: 'b1', name: 'RP2 Webapp', tag: 'RP2', host: '10.255.255.23', enabled: true }
+    ],
+    XMLHttpRequest: HangingXHR,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    now: clock.now,
+    storage,
+    sendFrame: (txt) => pushed.push(JSON.parse(txt))
+  });
+  agg.resume();
+
+  // 1. pui.home replies after 650 ms grace (well before 4000 ms hang timeout!)
+  let homeReply = null;
+  agg.handleWatchRpc({ id: 301, op: 'pui.home', params: {} }, (r) => { homeReply = r; });
+  assert.equal(homeReply, null);
+  clock.advance(700);
+  assert.ok(homeReply, 'pui.home must reply within grace window instead of waiting 4s');
+  assert.equal(homeReply.ok, true);
+  assert.equal(homeReply.result.items.length, 1);
+  assert.equal(homeReply.result.items[0].title, 'FJ KM003C');
+
+  // 2. Merged Root "/" also replies within 650 ms grace with board 1 marked Offline
+  let rootReply = null;
+  agg.handleWatchRpc({ id: 302, op: 'pui.open', params: { path: '/', have: 0 } }, (r) => { rootReply = r; });
+  clock.advance(700);
+  assert.ok(rootReply, 'merged root must reply within grace window');
+  assert.equal(rootReply.ok, true);
+  assert.equal(rootReply.result.s.rows.length, 2);
+  assert.equal(rootReply.result.s.rows[0].badge, 'FJ');
+  assert.equal(rootReply.result.s.rows[1].sub, 'Offline');
+
+  agg.pause();
+  assert.equal(agg.hasAnyTimer(), false, 'pause() must cancel all grace and poll timers');
+});

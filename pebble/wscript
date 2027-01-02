@@ -31,7 +31,8 @@ def build(ctx):
         ctx.env = ctx.all_envs[platform]
         ctx.set_group(ctx.env.PLATFORM_NAME)
 
-        ctx.env.append_value('CFLAGS', ['-Os'])
+        ctx.env.append_value('CFLAGS', ['-Os', '-ffunction-sections', '-fdata-sections'])
+        ctx.env.append_value('LINKFLAGS', ['-Wl,--gc-sections'])
         ctx.env.append_value('INCLUDES', [
             ctx.path.find_node('src/c').abspath(),
             ctx.path.find_node('src/c/sdk_compat').abspath(),
