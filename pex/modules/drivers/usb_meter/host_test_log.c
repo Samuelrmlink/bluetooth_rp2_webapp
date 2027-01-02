@@ -1321,6 +1321,71 @@ static void test_stop_zero_writes_restart_rotation_meta_and_rename(const char *r
     printf("PASS test_stop_zero_writes_restart_rotation_meta_and_rename (async=%d)\n", async_mode);
 }
 
+static void test_legacy_mrol_wh_and_duration_hydration(const char *root_dir, int async_mode) {
+    s_async_mode = async_mode;
+    s_max_write_chunk = 512u;
+    s_now_ms = 60000u;
+    s_unix_s = 1798910000LL;
+
+    meter_log_fs_t fs = make_host_fs();
+    fs.psram_alloc = host_psram_alloc;
+    fs.psram_free  = host_psram_free;
+    meter_logger_t lg;
+    meter_log_init(&lg, &fs);
+    meter_log_cfg_t cfg = lg.cfg;
+    snprintf(cfg.root_dir, sizeof(cfg.root_dir), "%s", root_dir);
+    meter_log_set_cfg(&lg, &cfg);
+
+    /* Record 120 seconds at 10 V * 1 A = 10 W -> expected 0.3333 Wh (333,333,333 nWh) */
+    meter_desc_t desc = make_km001_desc("LEG01");
+    meter_log_stream_t *st = meter_log_stream_open(&lg, 1u, &desc);
+    assert(st != NULL);
+    meter_log_set_stream_sps(&lg, 1u, 10u);
+    char sid[32];
+    snprintf(sid, sizeof(sid), "%s", st->session_id);
+
+    for (uint32_t s = 0; s < 120u; s++) {
+        meter_sample_t smp = { .ts_us = (1000ull + s) * 1000000ull, .seq = s,
+                               .values = { 10000000, 1000000, 0, 0, 0 } };
+        meter_log_push_samples(&lg, 1u, &smp, 1u);
+    }
+    meter_log_stream_close(&lg, 1u);
+    for (int k = 0; k < 128; k++) { meter_log_poll(&lg); pump_deferred(); }
+    meter_log_deinit(&lg);
+
+    /* Delete the .meta file to simulate a legacy SD recording created before .meta existed */
+    char meta_path[160];
+    snprintf(meta_path, sizeof(meta_path), "%s/LEG01/%s.meta", root_dir, sid);
+    (void)unlink(meta_path);
+
+    /* Fresh logger scans directory: MUST hydrate duration & Wh from coarsest MROL tier (.m1m) */
+    meter_log_init(&lg, &fs);
+    meter_log_set_cfg(&lg, &cfg);
+    meter_log_request_scan(&lg);
+    for (int k = 0; k < 128; k++) { meter_log_poll(&lg); pump_deferred(); }
+    assert(lg.scan_active == 0u && lg.meta_scan_active == 0u);
+
+    int found = 0;
+    for (uint32_t i = 0; i < lg.n_sessions; i++) {
+        if (strcmp(lg.sessions[i].session_id, sid) == 0) {
+            found = 1;
+            assert(lg.sessions[i].has_meta == 0u);
+            assert(lg.sessions[i].has_energy == 1u);
+            assert(lg.sessions[i].meta_checked == 1u);
+            uint64_t dur_s = (lg.sessions[i].t_end_us - lg.sessions[i].t_start_us) / 1000000ull;
+            assert(dur_s >= 120ull && dur_s <= 180ull);
+            /* 10 V * 1 A over 2-3 minute buckets -> ~0.33-0.50 Wh (positive & realistic) */
+            assert(lg.sessions[i].energy_nwh >= 300000000LL && lg.sessions[i].energy_nwh <= 550000000LL);
+            assert(lg.sessions[i].sample_count == 120u);
+        }
+    }
+    assert(found == 1);
+
+    s_async_mode = 0;
+    meter_log_deinit(&lg);
+    printf("PASS test_legacy_mrol_wh_and_duration_hydration (async=%d)\n", async_mode);
+}
+
 int main(void) {
     char tmp_sync[]  = "/tmp/mlog_test_sync_XXXXXX";
     char tmp_async[] = "/tmp/mlog_test_async_XXXXXX";
@@ -1334,6 +1399,8 @@ int main(void) {
     char tmp_mrol4[] = "/tmp/mlog_test_mrol4_XXXXXX";
     char tmp_rot0[]  = "/tmp/mlog_test_rot0_XXXXXX";
     char tmp_rot1[]  = "/tmp/mlog_test_rot1_XXXXXX";
+    char tmp_leg0[]  = "/tmp/mlog_test_leg0_XXXXXX";
+    char tmp_leg1[]  = "/tmp/mlog_test_leg1_XXXXXX";
     assert(mkdtemp(tmp_sync) != NULL);
     assert(mkdtemp(tmp_async) != NULL);
     assert(mkdtemp(tmp_quota) != NULL);
@@ -1346,6 +1413,8 @@ int main(void) {
     assert(mkdtemp(tmp_mrol4) != NULL);
     assert(mkdtemp(tmp_rot0) != NULL);
     assert(mkdtemp(tmp_rot1) != NULL);
+    assert(mkdtemp(tmp_leg0) != NULL);
+    assert(mkdtemp(tmp_leg1) != NULL);
 
     test_base64_vectors();
     test_mlog_write_seek_decimate_and_paginate(tmp_sync, 0);
@@ -1361,6 +1430,8 @@ int main(void) {
     test_mrol_dir_scan_and_6file_quota_delete(tmp_mrol4);
     test_stop_zero_writes_restart_rotation_meta_and_rename(tmp_rot0, 0);
     test_stop_zero_writes_restart_rotation_meta_and_rename(tmp_rot1, 1);
+    test_legacy_mrol_wh_and_duration_hydration(tmp_leg0, 0);
+    test_legacy_mrol_wh_and_duration_hydration(tmp_leg1, 1);
 
     printf("ALL meter_log host tests PASSED!\n");
     return 0;

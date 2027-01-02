@@ -3288,6 +3288,59 @@ static void test_log_stop_restart_energy_reset_and_rename(void) {
     mock_sd_reset();
 }
 
+static void test_log_sessions_pagination_and_active_first(void) {
+    mock_sd_reset();
+    pex_main(NULL, PEX_INIT, NULL);
+    pex_main(NULL, PEX_APP_RUN, NULL);
+
+    /* Populate 16 sessions: 15 inactive followed by 1 active at the end */
+    s_um.logger.n_sessions = 0u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        meter_log_session_t *se = &s_um.logger.sessions[s_um.logger.n_sessions++];
+        memset(se, 0, sizeof(*se));
+        snprintf(se->serial, sizeof(se->serial), "PAG1");
+        snprintf(se->session_id, sizeof(se->session_id), i == 15u ? "live_act" : "old_%02u", (unsigned)i);
+        se->on_sd = 1u;
+        se->active = (i == 15u) ? 1u : 0u;
+        se->mlog_bytes = 10000u + i * 1000u;
+        se->energy_nwh = (int64_t)(i + 1u) * 100000000LL;
+        se->has_energy = 1u;
+        se->tiers_mask = MLOG_TIER_BIT_RAW | MLOG_TIER_BIT_1S;
+    }
+
+    /* Use a tight 1600 B reply buffer so pagination spans multiple pages */
+    char reply[1600];
+    int64_t offset = 0, total = 0;
+    int pages = 0, saw_active_first = 0, saw_old14 = 0;
+    for (int guard = 0; guard < 16; guard++) {
+        char req[64];
+        snprintf(req, sizeof(req), "{\"offset\":%lld}", (long long)offset);
+        int rc = m_op_log_sessions(NULL, req, reply, sizeof(reply));
+        CHECK(rc > 0, "log_sessions page returned ok");
+        pages++;
+        if (guard == 0) {
+            const char *p_act = strstr(reply, "\"session_id\":\"live_act\"");
+            const char *p_old = strstr(reply, "\"session_id\":\"old_00\"");
+            saw_active_first = (p_act != NULL && (p_old == NULL || p_act < p_old));
+        }
+        if (strstr(reply, "\"session_id\":\"old_14\"") != NULL) { saw_old14 = 1; }
+        (void)pex_json_int(reply, "total", &total);
+        int64_t next_off = 0;
+        if (strstr(reply, "\"truncated\":true") != NULL && pex_json_int(reply, "next_offset", &next_off) && next_off > offset) {
+            offset = next_off;
+        } else {
+            break;
+        }
+    }
+    CHECK(total == 16, "log_sessions reports exact total=16");
+    CHECK(pages >= 2, "tight buffer paginated across >=2 pages");
+    CHECK(saw_active_first == 1, "active session always emitted first on page 0");
+    CHECK(saw_old14 == 1, "later pages reach final inactive session old_14");
+
+    pex_main(NULL, PEX_APP_STOP, NULL);
+    mock_sd_reset();
+}
+
 int main(void) {
     test_auto_log_auto_starts_and_respects_manual_stop();
     test_default_sps_persist_and_roster_dirty_and_on_alias();
@@ -3306,6 +3359,7 @@ int main(void) {
     test_desc_mrol_stride_align_and_gt255_gap();
     test_lazy_t100ms_pre_switch_fallback_and_mrol_hdr_retry();
     test_log_stop_restart_energy_reset_and_rename();
+    test_log_sessions_pagination_and_active_first();
     printf("usb_meter host tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

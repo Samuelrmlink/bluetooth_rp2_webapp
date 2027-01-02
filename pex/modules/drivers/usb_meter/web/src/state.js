@@ -931,18 +931,41 @@ export class UsbMeterStore {
     if (refresh) this._sdScanRetries = 0;
     this._clearSdScanTimer();
     try {
-      const r = await this.ws.call('usb_meter.log_sessions', refresh ? { refresh: true } : {});
-      if (this._disposed) return;
-      const rawSessions = Array.isArray(r?.sessions) ? r.sessions : [];
-      const mapped = rawSessions.map((s) => {
+      const mapRow = (s) => {
         const rm = Number(s?.tiers_mask ?? s?.tiersMask ?? 0);
         return { ...s, tiers_mask: (Number.isFinite(rm) && rm > 0) ? (rm & 0x1f) : TIER_BITS.raw };
-      });
-      const scanning = !!r?.scanning;
-      const truncated = !!r?.truncated;
+      };
+      const r = await this.ws.call('usb_meter.log_sessions', refresh ? { refresh: true } : {});
+      if (this._disposed) return;
+      const mapped = (Array.isArray(r?.sessions) ? r.sessions : []).map(mapRow);
+      const seenKeys = new Set(mapped.map((s) => `${s.serial || ''}/${s.session_id}`));
+      let scanning = !!r?.scanning;
+      let truncated = !!r?.truncated;
+      let nextOffset = Number(r?.next_offset || 0);
+      const meterRecs = Array.isArray(r?.meter_recordings) ? r.meter_recordings : [];
+
+      // Paginate through all coordinator-cached sessions (each with hydrated Wh & length)
+      for (let page = 0; page < 8 && truncated && nextOffset > 0 && !this._disposed && this.ws?.connected; page++) {
+        const r2 = await this.ws.call('usb_meter.log_sessions', { offset: nextOffset });
+        if (this._disposed || !r2) break;
+        const more = (Array.isArray(r2.sessions) ? r2.sessions : []).map(mapRow);
+        for (const row of more) {
+          const k = `${row.serial || ''}/${row.session_id}`;
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            mapped.push(row);
+          }
+        }
+        if (r2.scanning) scanning = true;
+        truncated = !!r2.truncated;
+        const next2 = Number(r2.next_offset || 0);
+        if (!more.length || next2 <= nextOffset) break;
+        nextOffset = next2;
+      }
+
       this.sdLogs = {
         sessions: mapped,
-        meter_recordings: Array.isArray(r?.meter_recordings) ? r.meter_recordings : [],
+        meter_recordings: meterRecs,
         scanning,
         truncated,
       };

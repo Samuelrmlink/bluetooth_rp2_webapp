@@ -581,7 +581,7 @@ export class LogDialog {
 
       const idCellHtml = isEditing
         ? `<span class="um-sess-rename-wrap">`
-            + `<input type="text" class="um-sess-rename-in um-mono" maxlength="31" value="${esc(r.session_id)}" aria-label="New session name">`
+            + `<input type="text" class="um-sess-rename-in um-mono" data-nav-own-edit maxlength="31" value="${esc(r.session_id)}" aria-label="New session name">`
             + `<button type="button" class="pane-btn um-sess-act um-sess-ren-ok" data-rename-ok title="Save name" aria-label="Save name">✓</button>`
             + `<button type="button" class="pane-btn um-sess-act um-sess-ren-cancel" data-rename-cancel title="Cancel rename" aria-label="Cancel rename">✕</button>`
           + `</span>`

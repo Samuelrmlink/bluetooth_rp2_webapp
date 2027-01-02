@@ -244,6 +244,7 @@ typedef struct {
     uint8_t  has_pd;         /* 1 = has .mpd or RAM PD events */
     uint8_t  has_energy;     /* 1 = energy_nwh is valid for this session */
     uint8_t  has_meta;       /* 1 = .meta sidecar present on SD */
+    uint8_t  meta_checked;   /* 1 = .meta or MROL fallback scan attempted */
     uint8_t  n_channels;
     uint8_t  tiers_mask;     /* bit0=raw, bit1=t100ms, bit2=t1s, bit3=t10s, bit4=t1m */
 } meter_log_session_t;
@@ -376,6 +377,9 @@ typedef enum {
     MLOG_IO_REN_FILE,
     MLOG_IO_READ_META_OPEN,
     MLOG_IO_READ_META_DATA,
+    MLOG_IO_SCAN_MROL_OPEN,
+    MLOG_IO_SCAN_MROL_HDR,
+    MLOG_IO_SCAN_MROL_DATA,
 } meter_log_io_state_t;
 
 typedef struct {
@@ -425,12 +429,20 @@ typedef struct {
     char                 ren_new_base[112];
     uint8_t              ren_file_idx;
     uint8_t              ren_pending;
-    /* Non-blocking .meta sidecar write / scan-read buffers */
-    char                 meta_buf[224];
+    /* Non-blocking .meta sidecar write / scan-read & legacy MROL hydration buffers */
+    char                 meta_buf[256];
     uint16_t             meta_len;
     uint16_t             meta_off;
     uint8_t              meta_scan_active;
     uint32_t             meta_scan_idx;
+    mrol_file_hdr_t      scan_mrol_hdr;
+    uint32_t             scan_mrol_first_idx;
+    uint32_t             scan_mrol_last_idx;
+    uint32_t             scan_mrol_recs;
+    uint32_t             scan_mrol_samples;
+    int64_t              scan_mrol_energy_nwh;
+    int64_t              scan_mrol_charge_nah;
+    uint16_t             scan_mrol_carry;
     /* Shared rollup inflight write buffer (4 KiB PSRAM or 512 B SRAM) */
     uint8_t             *mrol_tx;
     uint32_t             mrol_tx_cap;

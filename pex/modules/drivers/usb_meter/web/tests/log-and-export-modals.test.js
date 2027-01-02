@@ -1388,3 +1388,83 @@ test('12. Restarting/starting recording resets graph ring, HistStore, captureT0U
 
   store.dispose();
 });
+
+test('13. refreshSdLogs paginates truncated usb_meter.log_sessions, logRename re-keys opened SD session, and logControl falls back on older firmware', async () => {
+  resetGlobals();
+  const pageCalls = [];
+  const allRows = [
+    { session_id: 'live_1', serial: '022862', model: 'KM003C', source: 'sd', active: true, mlog_bytes: 50_000, t_start_us: 1e6, t_end_us: 61e6, energy_nwh: 120_000_000, has_energy: true },
+    { session_id: 'old_a', serial: '022862', model: 'KM003C', source: 'sd', active: false, mlog_bytes: 200_000, t_start_us: 1e6, t_end_us: 301e6, energy_nwh: 850_000_000, has_energy: true },
+    { session_id: 'old_b', serial: '022862', model: 'KM003C', source: 'sd', active: false, mlog_bytes: 300_000, t_start_us: 1e6, t_end_us: 601e6, energy_nwh: 1_900_000_000, has_energy: true },
+  ];
+  let legacyBusyOnce = true;
+  let curSid = 'live_1';
+  const ctrlActs = [];
+  const ws = {
+    connected: true,
+    on() { return () => {}; },
+    async call(op, params = {}) {
+      if (op === 'usb_meter.status') {
+        return {
+          sd: { state: 'ok', sessions: allRows.length },
+          meters: [{ dev_id: 1, model: 'KM003C', serial: '022862', sps: 10, streaming: true, rec_state: 'recording', log_session_id: curSid, energy_nwh: curSid === 'live_1' ? 120_000_000 : 0 }],
+        };
+      }
+      if (op === 'usb_meter.log_sessions') {
+        const off = Number(params.offset || 0);
+        pageCalls.push(off);
+        const slice = allRows.slice(off, off + 2);
+        const more = off + slice.length < allRows.length;
+        return {
+          sessions: slice,
+          scanning: false,
+          total: allRows.length,
+          offset: off,
+          truncated: more,
+          ...(more ? { next_offset: off + slice.length } : {}),
+        };
+      }
+      if (op === 'usb_meter.log_rename') {
+        const clean = String(params.new_name).trim().replace(/[^0-9A-Za-z_-]/g, '_');
+        return { ok: true, serial: params.serial, old_session_id: params.session_id, session_id: clean };
+      }
+      if (op === 'usb_meter.log_control') {
+        ctrlActs.push(params.action);
+        if (params.action === 'restart') return { error: 'bad_action', message: 'expected start/pause/resume/stop' };
+        if (params.action === 'stop') return { ok: true, rec_state: 'stopped', session_id: curSid };
+        if (params.action === 'start') {
+          if (legacyBusyOnce) {
+            legacyBusyOnce = false;
+            return { error: 'busy', message: 'flushing previous session' };
+          }
+          curSid = 'live_2';
+          return { ok: true, rec_state: 'recording', session_id: curSid };
+        }
+      }
+      return { ok: true };
+    },
+  };
+  const { app } = makeFakeApp(ws);
+  const store = new UsbMeterStore(app, { graphDeps });
+  await store.refreshAll();
+  await store.refreshSdLogs(false);
+
+  assert.ok(pageCalls.includes(0) && pageCalls.includes(2), 'refreshSdLogs paginated across offset 0 and 2');
+  assert.deepEqual(store.sdLogs.sessions.map((s) => s.session_id), ['live_1', 'old_a', 'old_b']);
+
+  // Open SD session 'old_a' then rename it -> offlineSessions & selectedSourceId re-key cleanly
+  await store.openSdSession(store.sdLogs.sessions[1]);
+  assert.equal(store.selectedSourceId, 'sd:022862/old_a');
+  await store.logRename('022862', 'old_a', 'usb c desk');
+  assert.equal(store.selectedSourceId, 'sd:022862/usb_c_desk');
+  assert.ok(store.offlineSessions.has('sd:022862/usb_c_desk'));
+  assert.equal(store.offlineSessions.has('sd:022862/old_a'), false);
+
+  // Older firmware fallback for restart: bad_action -> stop -> retry start across busy
+  await store.logControl(1, 'restart');
+  assert.deepEqual(ctrlActs, ['restart', 'stop', 'start', 'start']);
+  assert.equal(store.meters.get(1).logSessionId, 'live_2');
+  assert.equal(store.meters.get(1).desc.energyNwh, 0);
+
+  store.dispose();
+});

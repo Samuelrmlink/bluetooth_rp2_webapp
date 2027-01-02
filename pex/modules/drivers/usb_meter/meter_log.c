@@ -2321,6 +2321,9 @@ static void io_cb(void *arg, int rc) {
 
     case MLOG_IO_READ_META_OPEN:
         if (rc < 0 || !lg->fs.read) {
+            if (lg->meta_scan_idx < lg->n_sessions) {
+                lg->sessions[lg->meta_scan_idx].meta_checked = 1u;
+            }
             lg->io_state = MLOG_IO_IDLE;
             lg->meta_scan_idx++;
             return;
@@ -2337,10 +2340,125 @@ static void io_cb(void *arg, int rc) {
             if (got >= sizeof(lg->meta_buf)) { got = sizeof(lg->meta_buf) - 1u; }
             lg->meta_buf[got] = '\0';
             apply_meta_json(&lg->sessions[lg->meta_scan_idx], lg->meta_buf);
+            lg->sessions[lg->meta_scan_idx].meta_checked = 1u;
+        } else if (lg->meta_scan_idx < lg->n_sessions) {
+            lg->sessions[lg->meta_scan_idx].meta_checked = 1u;
         }
         if (lg->io_fd >= 0 && lg->fs.close) {
             lg->fs.close(lg->io_fd);
             lg->io_fd = -1;
+        }
+        lg->io_state = MLOG_IO_IDLE;
+        lg->meta_scan_idx++;
+        return;
+
+    case MLOG_IO_SCAN_MROL_OPEN:
+        if (rc < 0 || !lg->fs.read) {
+            if (lg->meta_scan_idx < lg->n_sessions) {
+                lg->sessions[lg->meta_scan_idx].meta_checked = 1u;
+            }
+            lg->io_state = MLOG_IO_IDLE;
+            lg->meta_scan_idx++;
+            return;
+        }
+        lg->io_fd = rc;
+        lg->meta_len = 0u;
+        lg->scan_mrol_first_idx = 0u;
+        lg->scan_mrol_last_idx = 0u;
+        lg->scan_mrol_recs = 0u;
+        lg->scan_mrol_samples = 0u;
+        lg->scan_mrol_energy_nwh = 0;
+        lg->scan_mrol_charge_nah = 0;
+        lg->scan_mrol_carry = 0u;
+        lg->io_state = MLOG_IO_SCAN_MROL_HDR;
+        io_dispatch(lg, lg->fs.read(lg->io_fd, &lg->scan_mrol_hdr, sizeof(mrol_file_hdr_t), io_cb, lg));
+        return;
+
+    case MLOG_IO_SCAN_MROL_HDR:
+        if (rc != (int)sizeof(mrol_file_hdr_t) ||
+            lg->scan_mrol_hdr.magic != MROL_MAGIC ||
+            lg->scan_mrol_hdr.version != MROL_VERSION ||
+            lg->scan_mrol_hdr.n_channels == 0u ||
+            lg->scan_mrol_hdr.n_channels > METER_MAX_CHANNELS ||
+            lg->scan_mrol_hdr.minmax_ch > MROL_MINMAX_CH ||
+            lg->scan_mrol_hdr.bucket_us == 0u ||
+            lg->scan_mrol_hdr.rec_size != meter_log_mrol_rec_size(lg->scan_mrol_hdr.n_channels,
+                                                                  lg->scan_mrol_hdr.minmax_ch) ||
+            lg->scan_mrol_hdr.rec_size > sizeof(lg->meta_buf)) {
+            if (lg->io_fd >= 0 && lg->fs.close) { lg->fs.close(lg->io_fd); lg->io_fd = -1; }
+            if (lg->meta_scan_idx < lg->n_sessions) {
+                lg->sessions[lg->meta_scan_idx].meta_checked = 1u;
+            }
+            lg->io_state = MLOG_IO_IDLE;
+            lg->meta_scan_idx++;
+            return;
+        }
+        lg->io_state = MLOG_IO_SCAN_MROL_DATA;
+        {
+            uint32_t rsz = lg->scan_mrol_hdr.rec_size;
+            uint32_t chunk = (uint32_t)(sizeof(lg->meta_buf) / rsz) * rsz;
+            if (chunk == 0u) { chunk = rsz; }
+            io_dispatch(lg, lg->fs.read(lg->io_fd, lg->meta_buf, chunk, io_cb, lg));
+        }
+        return;
+
+    case MLOG_IO_SCAN_MROL_DATA:
+        if (rc > 0) {
+            uint32_t rsz = lg->scan_mrol_hdr.rec_size;
+            uint32_t avail = (uint32_t)lg->scan_mrol_carry + (uint32_t)rc;
+            uint32_t pos = 0u;
+            while (pos + rsz <= avail) {
+                mrol_record_t mr;
+                meter_log_unpack_mrol((const uint8_t *)lg->meta_buf + pos,
+                                      lg->scan_mrol_hdr.n_channels,
+                                      lg->scan_mrol_hdr.minmax_ch, &mr);
+                if (lg->scan_mrol_recs == 0u) {
+                    lg->scan_mrol_first_idx = mr.bucket_idx;
+                }
+                lg->scan_mrol_last_idx = mr.bucket_idx;
+                lg->scan_mrol_recs++;
+                lg->scan_mrol_samples += (uint32_t)mr.count;
+                if (lg->scan_mrol_hdr.n_channels >= 2u) {
+                    int64_t p_uw = ((int64_t)mr.mean[0] * (int64_t)mr.mean[1]) / 1000000LL;
+                    lg->scan_mrol_energy_nwh += (p_uw * (int64_t)lg->scan_mrol_hdr.bucket_us) / 3600000LL;
+                    lg->scan_mrol_charge_nah += ((int64_t)mr.mean[1] * (int64_t)lg->scan_mrol_hdr.bucket_us) / 3600000LL;
+                }
+                pos += rsz;
+            }
+            uint32_t rem = avail - pos;
+            if (rem > 0u && pos > 0u) {
+                for (uint32_t k = 0u; k < rem; k++) {
+                    lg->meta_buf[k] = lg->meta_buf[pos + k];
+                }
+            }
+            lg->scan_mrol_carry = (uint16_t)rem;
+            uint32_t space = (uint32_t)sizeof(lg->meta_buf) - rem;
+            uint32_t want = (space / rsz) * rsz;
+            if (want == 0u) { want = space; }
+            io_dispatch(lg, lg->fs.read(lg->io_fd, lg->meta_buf + rem, want, io_cb, lg));
+            return;
+        }
+        /* EOF or read error: finalize hydrated duration, samples, and Wh total */
+        if (lg->io_fd >= 0 && lg->fs.close) {
+            lg->fs.close(lg->io_fd);
+            lg->io_fd = -1;
+        }
+        if (lg->meta_scan_idx < lg->n_sessions) {
+            meter_log_session_t *se = &lg->sessions[lg->meta_scan_idx];
+            if (lg->scan_mrol_recs > 0u) {
+                uint64_t bus = (uint64_t)lg->scan_mrol_hdr.bucket_us;
+                se->t_start_us = lg->scan_mrol_hdr.t0_us + (uint64_t)lg->scan_mrol_first_idx * bus;
+                se->t_end_us   = lg->scan_mrol_hdr.t0_us + (uint64_t)(lg->scan_mrol_last_idx + 1u) * bus;
+                if (se->sample_count == 0u) {
+                    se->sample_count = lg->scan_mrol_samples;
+                }
+                if (lg->scan_mrol_hdr.n_channels >= 2u) {
+                    se->energy_nwh = lg->scan_mrol_energy_nwh;
+                    se->charge_nah = lg->scan_mrol_charge_nah;
+                    se->has_energy = 1u;
+                }
+            }
+            se->meta_checked = 1u;
         }
         lg->io_state = MLOG_IO_IDLE;
         lg->meta_scan_idx++;
@@ -2541,16 +2659,47 @@ static void io_kick(meter_logger_t *lg) {
             continue;
         }
 
-        /* 4. Non-blocking .meta sidecar hydration pass after SD directory scan */
+        /* 4. Non-blocking .meta sidecar & legacy MROL hydration pass after SD dir scan */
         if (lg->meta_scan_active && lg->sd_present && lg->fs.open && lg->fs.read) {
             while (lg->meta_scan_idx < lg->n_sessions) {
                 meter_log_session_t *se = &lg->sessions[lg->meta_scan_idx];
-                if (se->has_meta && !se->active && !se->has_energy) {
-                    char meta_path[128];
-                    build_meta_path(lg, se->serial, se->session_id, meta_path, sizeof(meta_path));
-                    lg->io_state = MLOG_IO_READ_META_OPEN;
-                    io_dispatch(lg, lg->fs.open(meta_path, METER_LOG_FS_READ, io_cb, lg));
-                    break;
+                if (!se->active && !se->has_energy && !se->meta_checked) {
+                    if (se->has_meta) {
+                        char meta_path[128];
+                        build_meta_path(lg, se->serial, se->session_id, meta_path, sizeof(meta_path));
+                        lg->io_state = MLOG_IO_READ_META_OPEN;
+                        io_dispatch(lg, lg->fs.open(meta_path, METER_LOG_FS_READ, io_cb, lg));
+                        break;
+                    }
+                    /* Legacy session without .meta: hydrate length & Wh from an appropriately
+                     * sized MROL tier (use .m1s for short captures so a 2s clip isn't rounded
+                     * up to a 60s .m1m bucket, .m10s for medium, and .m1m for multi-hour logs). */
+                    uint8_t tier = 0u;
+                    if (se->mlog_bytes <= 100000u) {
+                        if (se->tiers_mask & MLOG_TIER_BIT_1S)         { tier = MLOG_TIER_1S; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_10S)   { tier = MLOG_TIER_10S; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_1M)    { tier = MLOG_TIER_1M; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_100MS) { tier = MLOG_TIER_100MS; }
+                    } else if (se->mlog_bytes <= 1000000u) {
+                        if (se->tiers_mask & MLOG_TIER_BIT_10S)        { tier = MLOG_TIER_10S; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_1M)    { tier = MLOG_TIER_1M; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_1S)    { tier = MLOG_TIER_1S; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_100MS) { tier = MLOG_TIER_100MS; }
+                    } else {
+                        if (se->tiers_mask & MLOG_TIER_BIT_1M)         { tier = MLOG_TIER_1M; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_10S)   { tier = MLOG_TIER_10S; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_1S)    { tier = MLOG_TIER_1S; }
+                        else if (se->tiers_mask & MLOG_TIER_BIT_100MS) { tier = MLOG_TIER_100MS; }
+                    }
+                    if (tier != 0u) {
+                        char mrol_path[128];
+                        meter_log_build_tier_path(lg, se->serial, se->session_id, tier,
+                                                  mrol_path, sizeof(mrol_path));
+                        lg->io_state = MLOG_IO_SCAN_MROL_OPEN;
+                        io_dispatch(lg, lg->fs.open(mrol_path, METER_LOG_FS_READ, io_cb, lg));
+                        break;
+                    }
+                    se->meta_checked = 1u;
                 }
                 lg->meta_scan_idx++;
             }

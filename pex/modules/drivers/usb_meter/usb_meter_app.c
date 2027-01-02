@@ -3917,10 +3917,13 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
     (void)arg;
     char serial[32] = "";
     int refresh = 0;
+    int64_t offset = 0;
     if (params) {
         pex_json_str(params, "serial", serial, sizeof(serial));
         pex_json_bool(params, "refresh", &refresh);
+        pex_json_int(params, "offset", &offset);
     }
+    if (offset < 0) { offset = 0; }
     if (refresh) {
         meter_log_request_scan(&s_um.logger);
     }
@@ -3929,18 +3932,23 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
     pex_jw_init(&w, reply, cap);
     pex_jw_obj(&w, NULL);
 
-    /* SD & RAM sessions: emit active sessions first so they are never truncated */
+    /* SD & RAM sessions: emit active sessions first with offset pagination */
     int truncated = 0;
+    uint32_t total_matching = 0u;
+    uint32_t emitted = 0u;
     pex_jw_arr(&w, "sessions");
-    for (int pass = 0; pass < 2 && !truncated; pass++) {
+    for (int pass = 0; pass < 2; pass++) {
         for (uint32_t i = 0; i < s_um.logger.n_sessions; i++) {
             const meter_log_session_t *se = &s_um.logger.sessions[i];
             if ((pass == 0) ? !se->active : se->active) { continue; }
             if (serial[0] && strcmp(se->serial, serial) != 0) { continue; }
+            uint32_t match_idx = total_matching++;
+            if ((int64_t)match_idx < offset) { continue; }
+            if (truncated) { continue; }
             /* Reserve headroom for the next session object + meter_recordings + closing envelope */
             if (w.len + 448u >= cap) {
                 truncated = 1;
-                break;
+                continue;
             }
             int64_t energy_nwh = se->energy_nwh;
             int has_energy = se->has_energy ? 1 : 0;
@@ -3974,13 +3982,14 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
             pex_jw_int(&w, "energy_nwh", energy_nwh);
             pex_jw_bool(&w, "has_energy", has_energy);
             pex_jw_end(&w);
+            emitted++;
         }
     }
     pex_jw_end(&w);
 
-    /* On-meter flash recordings via METER_CMD_OFFLINE_LIST */
+    /* On-meter flash recordings via METER_CMD_OFFLINE_LIST (only on first page) */
     pex_jw_arr(&w, "meter_recordings");
-    for (uint32_t i = 0; i < METER_MAX_DEVICES; i++) {
+    for (uint32_t i = 0; offset == 0 && i < METER_MAX_DEVICES; i++) {
         um_meter_t *m = &s_um.meters[i];
         if (!m->in_use || !m->ctrl || !(m->desc.caps & METER_CAP_OFFLINE)) { continue; }
         if (serial[0] && strcmp(m->desc.serial, serial) != 0) { continue; }
@@ -3999,8 +4008,13 @@ static int op_log_sessions(void *arg, const char *params, char *reply, size_t ca
     }
     pex_jw_end(&w);
 
-    pex_jw_bool(&w, "scanning", s_um.logger.scan_active);
-    if (truncated) { pex_jw_bool(&w, "truncated", 1); }
+    pex_jw_bool(&w, "scanning", s_um.logger.scan_active || s_um.logger.meta_scan_active);
+    pex_jw_int(&w, "total", (int64_t)total_matching);
+    pex_jw_int(&w, "offset", offset);
+    if (truncated) {
+        pex_jw_bool(&w, "truncated", 1);
+        pex_jw_int(&w, "next_offset", offset + (int64_t)emitted);
+    }
     pex_jw_end(&w);
     int n = pex_jw_finish(&w);
     return n < 0 ? PEX_ENOSPC : n;
