@@ -135,10 +135,26 @@ export class SegmentedControl {
     this._thumb.style.opacity = '';
     const btn = this._btns[idx];
     const w = Number(btn.offsetWidth) || 0;
+    const h = Number(btn.offsetHeight) || 0;
     const x = Number(btn.offsetLeft) || 0;
+    const y = Number(btn.offsetTop) || 0;
     if (w > 0) {
       this._thumb.style.width = `${w}px`;
-      this._thumb.style.transform = `translate3d(${x}px, 0, 0)`;
+      if (h > 0) {
+        if (this._style === 'underline') {
+          this._thumb.style.top = `${y + h - 2}px`;
+          this._thumb.style.bottom = 'auto';
+          this._thumb.style.height = '2px';
+          this._thumb.style.transform = `translate3d(${x}px, 0, 0)`;
+        } else {
+          this._thumb.style.top = '0px';
+          this._thumb.style.bottom = 'auto';
+          this._thumb.style.height = `${h}px`;
+          this._thumb.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+        }
+      } else {
+        this._thumb.style.transform = `translate3d(${x}px, 0, 0)`;
+      }
     } else {
       this._thumb.style.width = `${100 / n}%`;
       this._thumb.style.transform = `translate3d(${idx * 100}%, 0, 0)`;

@@ -1,4 +1,4 @@
-// Standardized Duration / Countdown Timer control ('compact' | 'pill') for BTGW & PEX UIs.
+// Standardized Duration / Countdown Timer control ('compact' | 'pill' | 'mini') for BTGW & PEX UIs.
 // Displays live remaining time as zero-padded hh:mm:ss (00:00:00 when off, --:--:-- unknown)
 // flanked by configurable decrease/increase step buttons (or absolute presets) and optional clear.
 // Manual <input> stays hidden until clicking the hh:mm:ss display or pressing 0-9 / E.
@@ -33,7 +33,10 @@ function mkBtn(cls, text, attr, val, ariaLabel) {
   b.className = `btgw-tmr-btn ${cls}`;
   b.setAttribute('tabindex', '-1');
   b.setAttribute(attr, String(val));
-  if (ariaLabel) b.setAttribute('aria-label', ariaLabel);
+  if (ariaLabel) {
+    b.setAttribute('aria-label', ariaLabel);
+    b.setAttribute('title', ariaLabel);
+  }
   b.textContent = text;
   return b;
 }
@@ -46,12 +49,14 @@ export class TimerControl {
     this._coarseStep = opts.coarseStep === null || opts.coarseStep === 0
       ? null
       : (opts.coarseStep > 0 ? Math.round(Number(opts.coarseStep)) : 3600);
-    this._showCoarse = opts.showCoarse !== undefined ? !!(opts.showCoarse && this._coarseStep) : !!this._coarseStep;
+    this._variant = opts.variant === 'pill' || opts.variant === 'mini' ? opts.variant : 'compact';
+    this._showCoarse = opts.showCoarse !== undefined
+      ? !!(opts.showCoarse && this._coarseStep)
+      : (this._variant !== 'mini' && !!this._coarseStep);
     this._absolute = !!opts.absolute;
     this._countdown = opts.countdown !== false;
     this._autoTick = opts.autoTick !== false;
     this._holdRepeat = opts.holdRepeat !== false && !this._absolute;
-    this._variant = opts.variant === 'pill' ? 'pill' : 'compact';
     this._disabled = !!opts.disabled;
     this._pending = false;
     this._onChange = typeof opts.onChange === 'function' ? opts.onChange : null;
@@ -153,14 +158,15 @@ export class TimerControl {
         this._clearBtn = mkBtn('btgw-tmr-clear', '\u00d7', 'data-tmr-clear', 1, 'Clear timer');
       }
     } else {
-      const addPair = (mag, lbl, cls) => {
-        const dl = lbl ? `\u2212${lbl}` : formatStepLabel(-mag);
-        const il = lbl ? `+${lbl}` : formatStepLabel(mag);
-        dec.push({ el: mkBtn(`btgw-tmr-dec${cls}`, dl, 'data-tmr-delta', -mag, `Decrease by ${dl.slice(1)}`), delta: -mag, kind: 'delta' });
-        inc.unshift({ el: mkBtn(`btgw-tmr-inc${cls}`, il, 'data-tmr-delta', mag, `Increase by ${il.slice(1)}`), delta: mag, kind: 'delta' });
+      const addPair = (mag, lbl, cls, miniSym = false) => {
+        const amt = lbl || formatStepLabel(mag).slice(1);
+        const dl = miniSym ? '\u2212' : `\u2212${amt}`;
+        const il = miniSym ? '+' : `+${amt}`;
+        dec.push({ el: mkBtn(`btgw-tmr-dec${cls}`, dl, 'data-tmr-delta', -mag, `Decrease by ${amt}`), delta: -mag, kind: 'delta' });
+        inc.unshift({ el: mkBtn(`btgw-tmr-inc${cls}`, il, 'data-tmr-delta', mag, `Increase by ${amt}`), delta: mag, kind: 'delta' });
       };
       if (this._showCoarse && this._coarseStep) addPair(this._coarseStep, opts.coarseLabel, ' btgw-tmr-coarse');
-      addPair(this._step, opts.stepLabel, '');
+      addPair(this._step, opts.stepLabel, '', this._variant === 'mini' && !opts.stepLabel);
       if (opts.showClear !== false && this._min === 0) {
         this._clearBtn = mkBtn('btgw-tmr-clear', '\u00d7', 'data-tmr-clear', 1, 'Clear timer');
       }

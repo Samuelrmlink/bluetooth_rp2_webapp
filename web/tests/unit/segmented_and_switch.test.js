@@ -1312,3 +1312,51 @@ test('ToggleSwitch styles (pill/track/inset/square), sizes (xs/sm/md/lg), tones,
   swEl.dispatchEvent(clickEv());
   assert.deepEqual(writes, [1]);
 });
+
+test('TimerControl mini variant: compact +/-/clear buttons, click-to-edit hh:mm:ss, and Shift coarse keyboard step', async () => {
+  const { doc } = installMockDom();
+  const { createTimer } = await import('../../js/controls/timer.js');
+
+  const commits = [];
+  const mini = createTimer({
+    variant: 'mini',
+    value: 1800,
+    min: 0,
+    max: 86400,
+    step: 900,
+    coarseStep: 3600,
+    ariaLabel: 'USB-C1 Timer',
+    autoTick: false,
+    onChange: (v) => commits.push(v),
+  });
+  doc.body.appendChild(mini.el);
+
+  assert.equal(mini.el.getAttribute('data-tmr-variant'), 'mini');
+  assert.equal(mini.el.querySelectorAll('.btgw-tmr-coarse').length, 0, 'mini hides coarse buttons by default');
+  const dec = mini.el.querySelector('.btgw-tmr-dec');
+  const inc = mini.el.querySelector('.btgw-tmr-inc');
+  const clr = mini.el.querySelector('.btgw-tmr-clear');
+  const val = mini.el.querySelector('.btgw-tmr-val');
+  assert.equal(dec.textContent, '−');
+  assert.equal(inc.textContent, '+');
+  assert.equal(dec.getAttribute('title'), 'Decrease by 15m');
+  assert.equal(inc.getAttribute('title'), 'Increase by 15m');
+  assert.equal(val.textContent, '00:30:00');
+
+  inc.dispatchEvent(clickEv());
+  assert.equal(val.textContent, '00:45:00');
+  assert.deepEqual(commits, [2700]);
+
+  // Keyboard Adjust Mode still supports Shift coarse step (+1h)
+  mini.el.focus();
+  mini.el.dispatchEvent(keyEv(' ', { code: 'Space' }));
+  mini.el.dispatchEvent(keyEv('K', { code: 'KeyK', shiftKey: true }));
+  mini.el.dispatchEvent(keyEv('Enter'));
+  assert.equal(mini.get(), 6300);
+  assert.deepEqual(commits, [2700, 6300]);
+
+  clr.dispatchEvent(clickEv());
+  assert.equal(mini.get(), 0);
+  assert.equal(val.textContent, '00:00:00');
+  mini.destroy();
+});

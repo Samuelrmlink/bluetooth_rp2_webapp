@@ -221,7 +221,7 @@ def a2687_set(st, f, v):
     return None
 
 C1000_SETTERS = {"ac_output_enabled": (0, 1), "car_output_enabled": (0, 1),
-                 "ambient_light": (0, 1, 3), "screen_enabled": (0, 1),
+                 "ambient_light": (0, 1, 2, 3, 4), "screen_enabled": (0, 1),
                  # the countdown timers: seconds, 0 cancels (a range, not a list)
                  "ac_countdown_s": range(0, 86401), "car_countdown_s": range(0, 86401),
                  "ac_charge_power_w": range(100, 1301)}

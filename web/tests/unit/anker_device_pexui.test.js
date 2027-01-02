@@ -318,7 +318,7 @@ test('mounted windows request anker.snapshot, merge delta telemetry, preserve st
   assert.equal(win2._sample.backlight_pct, 80);
 
   a2687.restoreState(env2.app, { tab: 'display', addr: '7c:e9:13:00:00:01' });
-  assert.deepEqual(a2687.saveState(env2.app), { tab: 'display', addr: '7C:E9:13:00:00:01' });
+  assert.deepEqual(a2687.saveState(env2.app), { addr: '7C:E9:13:00:00:01' });
 
   a2687.unregister(env2.app);
   assert.ok(env2.getUnsubCount() >= 2, 'all bus listeners must be unsubscribed');
@@ -412,7 +412,7 @@ test('a1761 timer increment buttons (-15m, +15m, +1h, Cancel) adjust from live r
   }
 });
 
-test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus-visible ring, and registerHints cleanup', async () => {
+test('a1761 tablist navigation and a1761/a2687 app.ui.confirm, focus-visible ring, and registerHints cleanup', async () => {
   for (const [mod, winId, tab1, tab2, confirmField, confirmSample, confirmEvType, confirmEv] of [
     [
       a1761, 'anker_a1761', 'power', 'settings',
@@ -422,11 +422,11 @@ test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus
       { target: { dataset: { swFb: 'ac_output_enabled' }, getAttribute: () => 'true' } },
     ],
     [
-      a2687, 'anker_a2687', 'ports', 'display',
+      a2687, 'anker_a2687', null, null,
       'c1_on',
       { full: true, addr: '7C:E9:13:00:00:01', product_code: 'A2687', c1_on: 1 },
-      'change',
-      { target: { dataset: { pon: '1' }, checked: false } },
+      'click',
+      { target: { dataset: { swFb: 'c1_on' }, getAttribute: () => 'true' } },
     ],
   ]) {
     const hints = new Map();
@@ -449,20 +449,31 @@ test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus
     };
 
     const el = makeMockEl();
-    const tabBtns = [
+    const tabBtns = tab1 ? [
       { dataset: { tab: tab1 }, attrs: {}, focused: false, classList: { toggle() {} }, setAttribute(k, v) { this.attrs[k] = v; }, focus() { this.focused = true; } },
       { dataset: { tab: tab2 }, attrs: {}, focused: false, classList: { toggle() {} }, setAttribute(k, v) { this.attrs[k] = v; }, focus() { this.focused = true; } },
-    ];
+    ] : [];
     el.querySelectorAll = (sel) => (sel === '[data-tab]' ? tabBtns : []);
 
     mod.register(env.app);
     const win = env.added[0].factory(el);
 
-    // Semantic tablist markup
-    assert.match(el.innerHTML, /role="tablist"/);
-    assert.match(el.innerHTML, /role="tab"/);
-    assert.match(el.innerHTML, /role="tabpanel"/);
-    assert.match(el.innerHTML, /tabindex="0"/);
+    if (tab1) {
+      assert.match(el.innerHTML, /role="tablist"/);
+      assert.match(el.innerHTML, /role="tab"/);
+      assert.match(el.innerHTML, /role="tabpanel"/);
+      assert.match(el.innerHTML, /tabindex="0"/);
+    } else {
+      // Prime 160W has no tabs: USB-C cards -> Display & Settings -> Power Mode -> Custom -> Raw
+      assert.equal(/role="tablist"/.test(el.innerHTML), false, 'Prime 160W must have no tabs');
+      const iPorts = el.innerHTML.indexOf('USB-C1');
+      const iDisp = el.innerHTML.indexOf('Display &amp; Settings');
+      const iMode = el.innerHTML.indexOf('Power Mode &amp; Allocation');
+      const iCust = el.innerHTML.indexOf('Custom Allocation');
+      const iRaw = el.innerHTML.indexOf('Raw Telemetry');
+      assert.ok(iPorts > 0 && iPorts < iDisp && iDisp < iMode && iMode < iCust && iCust < iRaw,
+        'Prime 160W sections must be ordered: USB-C1..3 -> Display & Settings -> Power Mode -> Custom -> Raw');
+    }
 
     // Dynamic hints registered
     assert.equal(hints.has(winId), true);
@@ -470,32 +481,32 @@ test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus
     assert.equal(typeof hintsFn, 'function');
     assert.ok(hintsFn().some((h) => h.keys.includes('H/J/K/L')));
 
-    // ArrowRight on tab1 switches to tab2 and focuses it
-    let prevented = false;
-    el.dispatch('keydown', {
-      target: tabBtns[0],
-      key: 'ArrowRight',
-      code: 'ArrowRight',
-      preventDefault() { prevented = true; },
-      stopPropagation() {},
-    });
-    assert.equal(prevented, true);
-    assert.equal(win._tab, tab2);
-    assert.equal(tabBtns[1].focused, true);
-    assert.equal(tabBtns[1].attrs['aria-selected'], 'true');
-    assert.equal(tabBtns[0].attrs['aria-selected'], 'false');
-    assert.ok(refreshedHints >= 1);
+    if (tab1) {
+      let prevented = false;
+      el.dispatch('keydown', {
+        target: tabBtns[0],
+        key: 'ArrowRight',
+        code: 'ArrowRight',
+        preventDefault() { prevented = true; },
+        stopPropagation() {},
+      });
+      assert.equal(prevented, true);
+      assert.equal(win._tab, tab2);
+      assert.equal(tabBtns[1].focused, true);
+      assert.equal(tabBtns[1].attrs['aria-selected'], 'true');
+      assert.equal(tabBtns[0].attrs['aria-selected'], 'false');
+      assert.ok(refreshedHints >= 1);
 
-    // KeyH switches back to tab1
-    el.dispatch('keydown', {
-      target: tabBtns[1],
-      key: 'h',
-      code: 'KeyH',
-      preventDefault() {},
-      stopPropagation() {},
-    });
-    assert.equal(win._tab, tab1);
-    assert.equal(tabBtns[0].focused, true);
+      el.dispatch('keydown', {
+        target: tabBtns[1],
+        key: 'h',
+        code: 'KeyH',
+        preventDefault() {},
+        stopPropagation() {},
+      });
+      assert.equal(win._tab, tab1);
+      assert.equal(tabBtns[0].focused, true);
+    }
 
     // Destructive toggle uses app.ui.confirm (declined -> no write; accepted -> writes)
     env.emit('profile.anker.telemetry', confirmSample);
@@ -519,6 +530,137 @@ test('a1761 and a2687 support tablist keyboard navigation, app.ui.confirm, focus
     assert.equal(hints.has(winId), false);
     assert.equal(disposedHints, 1);
   }
+});
+
+test('a2687 uses On/Off switches (zero checkboxes), mini timers in port boxes, tabless order, and cleans up on dispose', async () => {
+  const createdSwitches = [];
+  const createdTimers = [];
+  let confirmReply = false;
+  let confirmCount = 0;
+
+  const env = makeMockApp(async () => ({ ok: true }));
+  env.app.ui = {
+    async confirm() { confirmCount++; return confirmReply; },
+    createSwitch(opts) {
+      let val = !!opts.checked;
+      let pending = false;
+      let destroyed = false;
+      const ctl = {
+        opts,
+        el: { role: 'switch' },
+        set(v) { val = !!v; },
+        get() { return val; },
+        setPending(p) { pending = !!p; },
+        isPending: () => pending,
+        destroy() { destroyed = true; },
+        isDestroyed: () => destroyed,
+      };
+      createdSwitches.push(ctl);
+      return ctl;
+    },
+    createTimer(opts) {
+      let val = opts.value ?? null;
+      let disabled = !!opts.disabled;
+      let pending = false;
+      let destroyed = false;
+      const attrs = new Map();
+      const t = {
+        opts,
+        el: {
+          setAttribute(k, v) { attrs.set(k, String(v)); },
+          removeAttribute(k) { attrs.delete(k); },
+          hasAttribute(k) { return attrs.has(k); },
+        },
+        set(v) { val = v; },
+        get() { return val; },
+        setDisabled(d) { disabled = !!d; },
+        isDisabled: () => disabled,
+        setPending(p) { pending = !!p; },
+        isPending: () => pending,
+        tick() {},
+        destroy() { destroyed = true; },
+        isDestroyed: () => destroyed,
+      };
+      createdTimers.push(t);
+      return t;
+    },
+  };
+
+  const el = makeMockEl();
+  a2687.register(env.app);
+  env.added[0].factory(el);
+
+  assert.equal(/type=["']?checkbox/i.test(el.innerHTML), false, 'Prime 160W must have zero checkboxes');
+  assert.equal(/role="tablist"/.test(el.innerHTML), false, 'Prime 160W must have no tabs');
+  assert.equal(createdSwitches.length, 6);
+  assert.deepEqual(
+    createdSwitches.map((s) => [s.opts.ariaLabel, s.opts.variant, s.opts.size, s.opts.showLabel]),
+    [
+      ['USB-C1 Output', 'inset', 'sm', false],
+      ['USB-C2 Output', 'inset', 'sm', false],
+      ['USB-C3 Output', 'inset', 'sm', false],
+      ['Auto-Rotate', 'track', 'sm', false],
+      ['Screensaver', 'track', 'sm', false],
+      ['Auto-exit', 'track', 'sm', false],
+    ],
+  );
+  assert.equal(createdTimers.length, 3);
+  assert.deepEqual(
+    createdTimers.map((t) => [t.opts.ariaLabel, t.opts.variant, t.opts.step, t.opts.max]),
+    [
+      ['USB-C1 Timer', 'mini', 900, 86400],
+      ['USB-C2 Timer', 'mini', 900, 86400],
+      ['USB-C3 Timer', 'mini', 900, 86400],
+    ],
+  );
+  assert.ok(createdTimers.every((t) => t.isDisabled()), 'timers start disabled before telemetry');
+
+  // Telemetry enables timers for ON ports and disables for OFF ports
+  env.emit('profile.anker.telemetry', {
+    full: true, addr: '7C:E9:13:00:00:01', product_code: 'A2687',
+    c1_on: 1, c2_on: 0, c3_on: 1,
+    c1_timer_remain_s: 1800, c2_timer_remain_s: 0, c3_timer_remain_s: 3600,
+    gyroscope: 1, screensaver_enabled: 0,
+  });
+  assert.equal(createdSwitches[0].get(), true);
+  assert.equal(createdSwitches[1].get(), false);
+  assert.equal(createdTimers[0].isDisabled(), false);
+  assert.equal(createdTimers[1].isDisabled(), true);
+  assert.equal(createdTimers[2].isDisabled(), false);
+  assert.equal(createdTimers[0].get(), 1800);
+  assert.equal(createdTimers[2].get(), 3600);
+
+  // Mini timer onChange writes c1_timer_s and holds optimistic value across stale deltas
+  createdTimers[0].opts.onChange(2700);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(env.calls.at(-1).params, {
+    device: '7C:E9:13:00:00:01', field: 'c1_timer_s', value: 2700,
+  });
+  assert.equal(createdTimers[0].isPending(), true);
+  env.emit('profile.anker.telemetry', { delta: true, addr: '7C:E9:13:00:00:01', c1_w: 45 });
+  assert.equal(createdTimers[0].get(), 2700, 'stale delta must not snap mini timer back');
+  env.emit('profile.anker.telemetry', { delta: true, addr: '7C:E9:13:00:00:01', c1_timer_s: 2700, c1_timer_remain_s: 2699 });
+  assert.equal(createdTimers[0].isPending(), false);
+
+  // Turning off USB-C1 prompts confirm and reverts if declined
+  confirmReply = false;
+  createdSwitches[0].set(false);
+  createdSwitches[0].opts.onChange(false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(confirmCount, 1);
+  assert.equal(createdSwitches[0].get(), true);
+
+  confirmReply = true;
+  createdSwitches[0].opts.onChange(false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(confirmCount, 2);
+  assert.deepEqual(env.calls.at(-1).params, {
+    device: '7C:E9:13:00:00:01', field: 'c1_on', value: 0,
+  });
+
+  a2687.unregister(env.app);
+  assert.ok(createdSwitches.every((s) => s.isDestroyed()), 'all switches must be destroyed');
+  assert.ok(createdTimers.every((t) => t.isDestroyed()), 'all mini timers must be destroyed');
 });
 
 test('Anker PEX UIs obey Browse-vs-Edit Mode: [data-nav-editing] styles, non-clobbering telemetry, numeric Enter submit, and Space slider adjust', async () => {
